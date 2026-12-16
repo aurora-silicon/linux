@@ -3836,7 +3836,7 @@ static const struct of_device_id dcp_ext_display_ids[] = {
 
 /*
  * The external processor images the 14.7 external path speaks to: the
- * T6030 image, and on T6034 external processors the M3 Max 14.7 image
+ * T6030 image, and on T6031/T6034 external processors the M3 Max 14.7 image
  * (shared with the J514C/J516C/J514M/J516M internal panel).
  */
 bool dcp_ext_firmware_admitted(const struct device_node *np)
@@ -3847,7 +3847,8 @@ bool dcp_ext_firmware_admitted(const struct device_node *np)
 		return false;
 	if (!strcmp(uuid, "DDF38191-93B3-324A-BC8F-643006F5AC82"))
 		return true;
-	return of_device_is_compatible(np, "apple,t6034-dcpext") &&
+	return (of_device_is_compatible(np, "apple,t6031-dcpext") ||
+		of_device_is_compatible(np, "apple,t6034-dcpext")) &&
 	       !strcmp(uuid, "F493F03E-CC40-3D89-9A08-5F259BA2B246");
 }
 
@@ -8994,7 +8995,9 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 	if (of_device_is_compatible(dev->of_node, "apple,t6031-dcpext")) {
 		if (apple_t6031_dcpext_v27_2(dev->of_node))
 			return dcp_v27_method_table(dev, compat_str);
-		dev_err(dev, "T6031 external display not started: DCP firmware-compat %s is not the 27.2 image\n",
+		if (!strcmp(compat_str, "14.7.0"))
+			return DCP_FIRMWARE_V_14_7;
+		dev_err(dev, "T6031 external display not started: DCP firmware-compat %s is neither 14.7.0 nor the 27.2 image\n",
 			compat_str);
 		return DCP_FIRMWARE_UNKNOWN;
 	}
@@ -11227,8 +11230,9 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	dcp->dcpext = of_device_is_compatible(dev->of_node, "apple,dcpext");
 	dcp->external = hw->ext_session_14_7 &&
 			!(fw_compat == DCP_FIRMWARE_V_27_0 &&
-			  apple_t6030_dcpext_v27_2(dev->of_node) &&
-			  dcp_t6030_ext_native(dev->of_node));
+			  ((apple_t6030_dcpext_v27_2(dev->of_node) &&
+			    dcp_t6030_ext_native(dev->of_node)) ||
+			   apple_t6031_dcpext_v27_2(dev->of_node)));
 	dcp->desktop_external = dcp_desktop_external_node(dev);
 	dcp->external_native = dcp->external && dcp_t6030_ext_native(dev->of_node);
 	/*
@@ -18931,6 +18935,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6031_dcpext = {
 	.afk_name_fallback = true,
 	.no_ext_idle = true,
 	.ext_failsafe = true,
+	.ext_session_14_7 = true,
 	.fw27_no_clock_ids = true,
 };
 

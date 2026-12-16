@@ -2071,6 +2071,7 @@ static void dcp_firmware_27_t8140_external_profile(struct kunit *test)
 static void dcp_firmware_t6034_ext_admission(struct kunit *test)
 {
 	static const char t6030_ext[] = "apple,t6030-dcpext\0apple,dcpext";
+	static const char t6031_ext[] = "apple,t6031-dcpext\0apple,dcpext";
 	static const char t6034_ext[] = "apple,t6034-dcpext\0apple,t6030-dcpext\0apple,dcpext";
 	static const char t6030_uuid[] = "DDF38191-93B3-324A-BC8F-643006F5AC82";
 	static const char m3_max_uuid[] = "F493F03E-CC40-3D89-9A08-5F259BA2B246";
@@ -2097,6 +2098,20 @@ static void dcp_firmware_t6034_ext_admission(struct kunit *test)
 
 	props[1].length = sizeof(t6030_uuid);
 	props[1].value = (void *)t6030_uuid;
+	KUNIT_EXPECT_TRUE(test, dcp_ext_firmware_admitted(&node));
+
+	props[1].length = sizeof(bad_uuid);
+	props[1].value = (void *)bad_uuid;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_firmware_admitted(&node));
+
+	/* T6031 external nodes also match 14.7 and admit the M3 Max image. */
+	props[2].length = sizeof(t6031_ext);
+	props[2].value = (void *)t6031_ext;
+	props[1].length = sizeof(m3_max_uuid);
+	props[1].value = (void *)m3_max_uuid;
+	KUNIT_EXPECT_PTR_EQ(test, of_device_get_match_data(&dev), &apple_dcp_hw_t6031_dcpext);
+	KUNIT_EXPECT_TRUE(test, apple_dcp_hw_t6031_dcpext.ext_session_14_7);
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&dev), DCP_FIRMWARE_V_14_7);
 	KUNIT_EXPECT_TRUE(test, dcp_ext_firmware_admitted(&node));
 
 	props[1].length = sizeof(bad_uuid);
