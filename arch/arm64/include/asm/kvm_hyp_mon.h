@@ -110,14 +110,19 @@ struct kvm_hyp_at_req {
  * @s2_free_table:  Release an intermediate stage-2 table page at @phys for
  *                  @level before returning it to the host allocator.
  * @s2_clear_pte:   Clear a stage-2 PTE at @ptep (table @level) to zero.
- * @s2_set_pte:     Exclusive (non-shared) store of @new to stage-2 @ptep.
+ * @s2_set_pte:     Exclusive (non-shared) store of @new to stage-2 @ptep;
+ *                  returns 0 on success or a negative errno if refused.
  * @s2_cmpxchg_pte: Atomic compare-and-exchange of stage-2 @ptep from @old to
- *                  @new; returns true iff the exchange succeeded.
+ *                  @new; returns 0 on success, -EAGAIN on mismatch, or another
+ *                  negative errno if refused.
  * @s2_make_pte:    Release-ordered store of @new finalizing a locked stage-2
- *                  @ptep.
+ *                  @ptep; returns 0 on success or a negative errno if refused.
  * @s2_bbm_set_pte: Combined break-before-make replacement of stage-2 @ptep
  *                  from @old to @new (with TLB invalidation on @mmu/@addr
- *                  unless @skip_bbm_tlbi is set); returns true on success.
+ *                  unless @skip_bbm_tlbi is set); returns 0 on success,
+ *                  -EAGAIN on mismatch, or another negative errno if refused.
+ *                  If a valid @old was broken and could not be restored after
+ *                  @new failed, clears @ptep to 0 and sets *@old_evicted.
  * @load_stage2:    Install stage-2 translation context (@vtcr, @vttbr).
  *                  Returns 0 on success or a negative errno if refused.
  * @enter_guest:    Enter guest EL2 control state (@hcr, and @hcrx when
@@ -178,13 +183,13 @@ struct kvm_hyp_mon_ops {
 	void (*s2_free_table)(phys_addr_t phys, s8 level);
 
 	void (*s2_clear_pte)(kvm_pte_t *ptep, s8 level);
-	void (*s2_set_pte)(kvm_pte_t *ptep, kvm_pte_t new, s8 level);
-	bool (*s2_cmpxchg_pte)(kvm_pte_t *ptep, kvm_pte_t old,
-			       kvm_pte_t new, s8 level);
-	void (*s2_make_pte)(kvm_pte_t *ptep, kvm_pte_t new, s8 level);
-	bool (*s2_bbm_set_pte)(kvm_pte_t *ptep, kvm_pte_t old, kvm_pte_t new,
-			       s8 level, bool shared, struct kvm_s2_mmu *mmu,
-			       u64 addr, bool skip_bbm_tlbi);
+	int (*s2_set_pte)(kvm_pte_t *ptep, kvm_pte_t new, s8 level);
+	int (*s2_cmpxchg_pte)(kvm_pte_t *ptep, kvm_pte_t old,
+			      kvm_pte_t new, s8 level);
+	int (*s2_make_pte)(kvm_pte_t *ptep, kvm_pte_t new, s8 level);
+	int (*s2_bbm_set_pte)(kvm_pte_t *ptep, kvm_pte_t old, kvm_pte_t new,
+			      s8 level, bool shared, struct kvm_s2_mmu *mmu,
+			      u64 addr, bool skip_bbm_tlbi, bool *old_evicted);
 
 	int (*load_stage2)(u64 vtcr, u64 vttbr);
 	int (*enter_guest)(u64 hcr, u64 hcrx, bool set_hcrx);
@@ -347,13 +352,14 @@ int __kvm_hyp_mon_s2_alloc_table(phys_addr_t phys, s8 level);
 void __kvm_hyp_mon_s2_free_table(phys_addr_t phys, s8 level);
 
 void __kvm_hyp_mon_s2_clear_pte(kvm_pte_t *ptep, s8 level);
-void __kvm_hyp_mon_s2_set_pte(kvm_pte_t *ptep, kvm_pte_t new, s8 level);
-bool __kvm_hyp_mon_s2_cmpxchg_pte(kvm_pte_t *ptep, kvm_pte_t old,
-				  kvm_pte_t new, s8 level);
-void __kvm_hyp_mon_s2_make_pte(kvm_pte_t *ptep, kvm_pte_t new, s8 level);
-bool __kvm_hyp_mon_s2_bbm_set_pte(kvm_pte_t *ptep, kvm_pte_t old, kvm_pte_t new,
-				  s8 level, bool shared, struct kvm_s2_mmu *mmu,
-				  u64 addr, bool skip_bbm_tlbi);
+int __kvm_hyp_mon_s2_set_pte(kvm_pte_t *ptep, kvm_pte_t new, s8 level);
+int __kvm_hyp_mon_s2_cmpxchg_pte(kvm_pte_t *ptep, kvm_pte_t old,
+				 kvm_pte_t new, s8 level);
+int __kvm_hyp_mon_s2_make_pte(kvm_pte_t *ptep, kvm_pte_t new, s8 level);
+int __kvm_hyp_mon_s2_bbm_set_pte(kvm_pte_t *ptep, kvm_pte_t old, kvm_pte_t new,
+				 s8 level, bool shared, struct kvm_s2_mmu *mmu,
+				 u64 addr, bool skip_bbm_tlbi,
+				 bool *old_evicted);
 
 static __always_inline int kvm_hyp_mon_s2_alloc_root(phys_addr_t phys,
 						     size_t size,
@@ -396,32 +402,34 @@ static __always_inline void kvm_hyp_mon_s2_clear_pte(kvm_pte_t *ptep, s8 level)
 		WRITE_ONCE(*ptep, 0);
 }
 
-static __always_inline void kvm_hyp_mon_s2_set_pte(kvm_pte_t *ptep,
-						   kvm_pte_t new, s8 level)
+static __always_inline int kvm_hyp_mon_s2_set_pte(kvm_pte_t *ptep,
+						  kvm_pte_t new, s8 level)
 {
 	if (kvm_hyp_mon_is_enabled())
-		__kvm_hyp_mon_s2_set_pte(ptep, new, level);
-	else
-		WRITE_ONCE(*ptep, new);
+		return __kvm_hyp_mon_s2_set_pte(ptep, new, level);
+
+	WRITE_ONCE(*ptep, new);
+	return 0;
 }
 
-static __always_inline bool kvm_hyp_mon_s2_cmpxchg_pte(kvm_pte_t *ptep,
-						       kvm_pte_t old,
-						       kvm_pte_t new, s8 level)
+static __always_inline int kvm_hyp_mon_s2_cmpxchg_pte(kvm_pte_t *ptep,
+						      kvm_pte_t old,
+						      kvm_pte_t new, s8 level)
 {
 	if (kvm_hyp_mon_is_enabled())
 		return __kvm_hyp_mon_s2_cmpxchg_pte(ptep, old, new, level);
-	return cmpxchg(ptep, old, new) == old;
+	return cmpxchg(ptep, old, new) == old ? 0 : -EAGAIN;
 }
 
-static __always_inline void kvm_hyp_mon_s2_make_pte(kvm_pte_t *ptep,
-						    kvm_pte_t new, s8 level)
+static __always_inline int kvm_hyp_mon_s2_make_pte(kvm_pte_t *ptep,
+						   kvm_pte_t new, s8 level)
 {
 	if (kvm_hyp_mon_is_enabled())
-		__kvm_hyp_mon_s2_make_pte(ptep, new, level);
-	else
-		/* Order table writes and refcounts before publishing the PTE */
-		smp_store_release(ptep, new);
+		return __kvm_hyp_mon_s2_make_pte(ptep, new, level);
+
+	/* Order table writes and refcounts before publishing the PTE */
+	smp_store_release(ptep, new);
+	return 0;
 }
 
 int __kvm_hyp_mon_load_stage2(u64 vtcr, u64 vttbr);
@@ -537,32 +545,34 @@ static __always_inline void kvm_hyp_mon_s2_clear_pte(kvm_pte_t *ptep, s8 level)
 	WRITE_ONCE(*ptep, 0);
 }
 
-static __always_inline void kvm_hyp_mon_s2_set_pte(kvm_pte_t *ptep,
-						   kvm_pte_t new, s8 level)
+static __always_inline int kvm_hyp_mon_s2_set_pte(kvm_pte_t *ptep,
+						  kvm_pte_t new, s8 level)
 {
 	WRITE_ONCE(*ptep, new);
+	return 0;
 }
 
-static __always_inline bool kvm_hyp_mon_s2_cmpxchg_pte(kvm_pte_t *ptep,
-						       kvm_pte_t old,
-						       kvm_pte_t new, s8 level)
+static __always_inline int kvm_hyp_mon_s2_cmpxchg_pte(kvm_pte_t *ptep,
+						      kvm_pte_t old,
+						      kvm_pte_t new, s8 level)
 {
-	return cmpxchg(ptep, old, new) == old;
+	return cmpxchg(ptep, old, new) == old ? 0 : -EAGAIN;
 }
 
-static __always_inline void kvm_hyp_mon_s2_make_pte(kvm_pte_t *ptep,
-						    kvm_pte_t new, s8 level)
+static __always_inline int kvm_hyp_mon_s2_make_pte(kvm_pte_t *ptep,
+						   kvm_pte_t new, s8 level)
 {
 	/* Order table writes and refcounts before publishing the PTE */
 	smp_store_release(ptep, new);
+	return 0;
 }
 
-static __always_inline bool
+static __always_inline int
 __kvm_hyp_mon_s2_bbm_set_pte(kvm_pte_t *ptep, kvm_pte_t old, kvm_pte_t new,
 			     s8 level, bool shared, struct kvm_s2_mmu *mmu,
-			     u64 addr, bool skip_bbm_tlbi)
+			     u64 addr, bool skip_bbm_tlbi, bool *old_evicted)
 {
-	return false;
+	return -EAGAIN;
 }
 
 static __always_inline int kvm_hyp_mon_load_stage2(u64 vtcr, u64 vttbr)

@@ -122,54 +122,58 @@ void __kvm_hyp_mon_s2_clear_pte(kvm_pte_t *ptep, s8 level)
 	WRITE_ONCE(*ptep, 0);
 }
 
-void __kvm_hyp_mon_s2_set_pte(kvm_pte_t *ptep, kvm_pte_t new, s8 level)
+int __kvm_hyp_mon_s2_set_pte(kvm_pte_t *ptep, kvm_pte_t new, s8 level)
 {
 	kvm_hyp_mon_count(KVM_HYP_MON_S2_SET_PTE);
 
-	if (kvm_hyp_mon_ops->s2_set_pte) {
-		kvm_hyp_mon_ops->s2_set_pte(ptep, new, level);
-		return;
-	}
+	if (kvm_hyp_mon_ops->s2_set_pte)
+		return kvm_hyp_mon_ops->s2_set_pte(ptep, new, level);
 
 	WRITE_ONCE(*ptep, new);
+	return 0;
 }
 
-bool __kvm_hyp_mon_s2_cmpxchg_pte(kvm_pte_t *ptep, kvm_pte_t old,
-				  kvm_pte_t new, s8 level)
+int __kvm_hyp_mon_s2_cmpxchg_pte(kvm_pte_t *ptep, kvm_pte_t old,
+				 kvm_pte_t new, s8 level)
 {
 	kvm_hyp_mon_count(KVM_HYP_MON_S2_CMPXCHG_PTE);
 
 	if (kvm_hyp_mon_ops->s2_cmpxchg_pte)
 		return kvm_hyp_mon_ops->s2_cmpxchg_pte(ptep, old, new, level);
 
-	return cmpxchg(ptep, old, new) == old;
+	return cmpxchg(ptep, old, new) == old ? 0 : -EAGAIN;
 }
 
-void __kvm_hyp_mon_s2_make_pte(kvm_pte_t *ptep, kvm_pte_t new, s8 level)
+int __kvm_hyp_mon_s2_make_pte(kvm_pte_t *ptep, kvm_pte_t new, s8 level)
 {
 	kvm_hyp_mon_count(KVM_HYP_MON_S2_MAKE_PTE);
 
-	if (kvm_hyp_mon_ops->s2_make_pte) {
-		kvm_hyp_mon_ops->s2_make_pte(ptep, new, level);
-		return;
-	}
+	if (kvm_hyp_mon_ops->s2_make_pte)
+		return kvm_hyp_mon_ops->s2_make_pte(ptep, new, level);
 
 	/* Order table writes and refcounts before publishing the PTE */
 	smp_store_release(ptep, new);
+	return 0;
 }
 
-bool __kvm_hyp_mon_s2_bbm_set_pte(kvm_pte_t *ptep, kvm_pte_t old, kvm_pte_t new,
-				  s8 level, bool shared, struct kvm_s2_mmu *mmu,
-				  u64 addr, bool skip_bbm_tlbi)
+int __kvm_hyp_mon_s2_bbm_set_pte(kvm_pte_t *ptep, kvm_pte_t old, kvm_pte_t new,
+				 s8 level, bool shared, struct kvm_s2_mmu *mmu,
+				 u64 addr, bool skip_bbm_tlbi,
+				 bool *old_evicted)
 {
 	kvm_pte_t locked_pte;
+	int ret;
+
+	if (old_evicted)
+		*old_evicted = false;
 
 	kvm_hyp_mon_count(KVM_HYP_MON_S2_BBM_SET_PTE);
 
 	if (kvm_hyp_mon_ops->s2_bbm_set_pte)
 		return kvm_hyp_mon_ops->s2_bbm_set_pte(ptep, old, new, level,
 						       shared, mmu, addr,
-						       skip_bbm_tlbi);
+						       skip_bbm_tlbi,
+						       old_evicted);
 
 	/*
 	 * When replacing an invalid descriptor, callers have already completed
@@ -180,32 +184,36 @@ bool __kvm_hyp_mon_s2_bbm_set_pte(kvm_pte_t *ptep, kvm_pte_t old, kvm_pte_t new,
 	if (!kvm_pte_valid(old)) {
 		if (!shared) {
 			if (kvm_hyp_mon_ops->s2_make_pte)
-				kvm_hyp_mon_ops->s2_make_pte(ptep, new, level);
-			else
-				smp_store_release(ptep, new);
-			return true;
+				return kvm_hyp_mon_ops->s2_make_pte(ptep, new,
+								    level);
+			smp_store_release(ptep, new);
+			return 0;
 		}
 		if (kvm_hyp_mon_ops->s2_cmpxchg_pte)
 			return kvm_hyp_mon_ops->s2_cmpxchg_pte(ptep, old, new,
 							       level);
-		return cmpxchg(ptep, old, new) == old;
+		return cmpxchg(ptep, old, new) == old ? 0 : -EAGAIN;
 	}
 
 	locked_pte = FIELD_PREP(KVM_INVALID_PTE_TYPE_MASK,
 				KVM_INVALID_PTE_TYPE_LOCKED);
 	if (!shared) {
 		if (kvm_hyp_mon_ops->s2_set_pte)
-			kvm_hyp_mon_ops->s2_set_pte(ptep, locked_pte, level);
-		else
+			ret = kvm_hyp_mon_ops->s2_set_pte(ptep, locked_pte,
+							  level);
+		else {
 			WRITE_ONCE(*ptep, locked_pte);
+			ret = 0;
+		}
+		if (unlikely(ret))
+			return ret;
 	} else {
-		bool ok = kvm_hyp_mon_ops->s2_cmpxchg_pte ?
-			  kvm_hyp_mon_ops->s2_cmpxchg_pte(ptep, old,
-							  locked_pte, level) :
-			  (cmpxchg(ptep, old, locked_pte) == old);
-
-		if (!ok)
-			return false;
+		ret = kvm_hyp_mon_ops->s2_cmpxchg_pte ?
+		      kvm_hyp_mon_ops->s2_cmpxchg_pte(ptep, old, locked_pte,
+						      level) :
+		      (cmpxchg(ptep, old, locked_pte) == old ? 0 : -EAGAIN);
+		if (ret)
+			return ret;
 	}
 
 	if (!skip_bbm_tlbi) {
@@ -222,10 +230,44 @@ bool __kvm_hyp_mon_s2_bbm_set_pte(kvm_pte_t *ptep, kvm_pte_t old, kvm_pte_t new,
 
 	/* Order table writes and TLB invalidation before publishing the PTE */
 	if (kvm_hyp_mon_ops->s2_make_pte)
-		kvm_hyp_mon_ops->s2_make_pte(ptep, new, level);
-	else
+		ret = kvm_hyp_mon_ops->s2_make_pte(ptep, new, level);
+	else {
 		smp_store_release(ptep, new);
-	return true;
+		ret = 0;
+	}
+	if (unlikely(ret)) {
+		/*
+		 * Restore the previously valid descriptor so existing mappings
+		 * and child table links stay intact. If restoration itself
+		 * fails (e.g. a writable leaf racing into refcount overflow),
+		 * clear the LOCKED marker to 0 and tell the caller to drop
+		 * @old's table-page refcount.
+		 */
+		int restore_ret;
+
+		if (kvm_hyp_mon_ops->s2_make_pte) {
+			restore_ret = kvm_hyp_mon_ops->s2_make_pte(ptep, old,
+								   level);
+		} else {
+			smp_store_release(ptep, old);
+			restore_ret = 0;
+		}
+
+		if (unlikely(restore_ret)) {
+			WARN_ON_ONCE(level != KVM_PGTABLE_LAST_LEVEL &&
+				     FIELD_GET(KVM_PTE_TYPE, old) ==
+				     KVM_PTE_TYPE_TABLE);
+			if (kvm_hyp_mon_ops->s2_clear_pte)
+				kvm_hyp_mon_ops->s2_clear_pte(ptep, level);
+			else
+				WRITE_ONCE(*ptep, 0);
+			if (old_evicted)
+				*old_evicted = true;
+		}
+		return ret;
+	}
+
+	return 0;
 }
 
 static __always_inline void __direct_load_stage2(u64 vtcr, u64 vttbr)
