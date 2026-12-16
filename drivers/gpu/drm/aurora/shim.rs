@@ -877,7 +877,7 @@ pub(crate) fn fence_leaves(
 }
 
 #[inline]
-pub(crate) fn fence_wait(fence: *mut bindings::dma_fence, slice_ms: u32) -> Result {
+fn fence_wait_inner(fence: *mut bindings::dma_fence, slice_ms: u32, intr: bool) -> Result {
     if fence_is_signaled(fence) {
         return Ok(());
     }
@@ -885,7 +885,7 @@ pub(crate) fn fence_wait(fence: *mut bindings::dma_fence, slice_ms: u32) -> Resu
     let ret = unsafe {
         bindings::dma_fence_wait_timeout(
             fence,
-            true,
+            intr,
             bindings::__msecs_to_jiffies(slice_ms) as isize,
         )
     };
@@ -894,6 +894,16 @@ pub(crate) fn fence_wait(fence: *mut bindings::dma_fence, slice_ms: u32) -> Resu
         0 => Err(EAGAIN),
         _ => Ok(()),
     }
+}
+
+#[inline]
+pub(crate) fn fence_wait(fence: *mut bindings::dma_fence, slice_ms: u32) -> Result {
+    fence_wait_inner(fence, slice_ms, true)
+}
+
+#[inline]
+pub(crate) fn fence_wait_uninterruptible(fence: *mut bindings::dma_fence, slice_ms: u32) -> Result {
+    fence_wait_inner(fence, slice_ms, false)
 }
 
 pub(crate) fn fence_stub() -> kernel::dma_fence::Fence {

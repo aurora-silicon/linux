@@ -11027,4 +11027,89 @@ mod tests {
             uat::validate_reserved_extents(&[(lim - 0x4000, 0x8000)], oas).is_err(),
         );
     }
+
+    #[test]
+    fn test_idle_fl_slot_state_machine() {
+        use fw::{IdleFlClaim, IdleFlEntry, IdleFlSlot, IdleFlTable};
+        let (j813, j704) = (chip::select_t8142(false), chip::select_t8142(true));
+        checks!(
+            fw::sksm_idle_render_freelist_release(j813),
+            fw::sksm_idle_render_freelist_release(j704),
+            fw::sksm_idle_render_freelist_release(ok!(chip::lookup_by_id(0x8142))),
+            !fw::sksm_idle_render_freelist_release(ok!(chip::lookup_by_id(0x6050))),
+            !fw::sksm_idle_render_freelist_release(ok!(chip::lookup_by_id(0x8140))),
+            fw::is_sksm_render_qid(0), fw::is_sksm_render_qid(1),
+            fw::is_sksm_render_qid(31), !fw::is_sksm_render_qid(32),
+            !fw::is_sksm_render_qid(63), fw::is_sksm_render_qid(64),
+            fw::is_sksm_render_qid(95), !fw::is_sksm_render_qid(96),
+        );
+
+        let entry = |ta_qid, fs_qid, fl_gen, fl_slot, ta_prod, fs_prod| IdleFlEntry {
+            ta_qid, fs_qid, fl_gen, fl_slot, ta_prod, fs_prod,
+        };
+
+        /* Armed -> Queued -> Cancelled in place before worker starts posting. */
+        let mut tbl = IdleFlTable::new();
+        let e0 = entry(0, 1, 7, 3, 6, 6);
+        tbl.arm(0, entry(0, 1, 0, 3, 6, 6));
+        eqs!(tbl.slot(0) => IdleFlSlot::Inactive);
+        tbl.arm(0, e0);
+        checks!(!tbl.has_pending(), tbl.queue_armed_if(|q| q == 1), tbl.has_pending());
+        eqs!(
+            tbl.slot(0) => IdleFlSlot::Queued(e0),
+            tbl.claim_fast(0) => IdleFlClaim::StillActive,
+            tbl.slot(0) => IdleFlSlot::Inactive,
+            tbl.begin_next_queued() => None,
+        );
+        checks!(!tbl.has_pending());
+
+        /* Armed -> Queued -> Posting -> Posted(seq) -> Claimed(Released(seq)). */
+        let e2 = entry(4, 5, 9, 4, 12, 12);
+        let e3 = entry(6, 7, 11, 6, 18, 18);
+        tbl.arm(2, e2);
+        tbl.arm(3, e3);
+        /* Busy fs_qid=7 stays Armed while idle fs_qid=5 transitions to Queued. */
+        checks!(tbl.queue_armed_if(|q| q != 7));
+        eqs!(
+            tbl.slot(2) => IdleFlSlot::Queued(e2),
+            tbl.slot(3) => IdleFlSlot::Armed(e3),
+            tbl.begin_next_queued() => Some((2, e2)),
+            tbl.slot(2) => IdleFlSlot::Posting,
+            tbl.claim_fast(2) => IdleFlClaim::WaitPosting,
+        );
+        checks!(tbl.has_pending());
+        tbl.finish_posting(2, Some(42));
+        checks!(!tbl.has_pending());
+        eqs!(
+            tbl.slot(2) => IdleFlSlot::Posted { posted_seq: 42 },
+            tbl.claim_fast(2) => IdleFlClaim::Released(42),
+            tbl.slot(2) => IdleFlSlot::Inactive,
+            tbl.claim_fast(2) => IdleFlClaim::StillActive,
+        );
+
+        /* Error or unconsumed inner queues roll Posting back to Inactive. */
+        checks!(tbl.queue_armed_if(|_| true));
+        eqs!(tbl.begin_next_queued() => Some((3, e3)));
+        tbl.finish_posting(3, None);
+        eqs!(
+            tbl.slot(3) => IdleFlSlot::Inactive,
+            tbl.claim_fast(3) => IdleFlClaim::StillActive,
+        );
+
+        /* Armed slot cancelled directly by claim_fast without queueing. */
+        let e4 = entry(8, 9, 13, 5, 24, 24);
+        tbl.arm(4, e4);
+        eqs!(
+            tbl.claim_fast(4) => IdleFlClaim::StillActive,
+            tbl.slot(4) => IdleFlSlot::Inactive,
+        );
+
+        /* clear_slot and clear_all reset slots cleanly. */
+        tbl.arm(1, entry(2, 3, 2, 1, 3, 3));
+        tbl.arm(5, entry(10, 11, 15, 7, 9, 9));
+        tbl.clear_slot(1);
+        eqs!(tbl.slot(1) => IdleFlSlot::Inactive);
+        tbl.clear_all();
+        eqs!(tbl.slot(5) => IdleFlSlot::Inactive);
+    }
 }

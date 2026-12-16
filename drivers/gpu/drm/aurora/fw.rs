@@ -294,6 +294,135 @@ const _: () = {
     assert!(SKSM_COMP_GRAPH_SLOTS <= 32 && SKSM_RENDER_GRAPH_SLOTS <= 32);
 };
 
+#[inline]
+pub(crate) const fn sksm_idle_render_freelist_release(spec: &ChipSpec) -> bool {
+    spec.is_j813_forms()
+}
+
+#[inline]
+pub(crate) const fn is_sksm_render_qid(qid: u32) -> bool {
+    qid < SKSM_COMP_QID_BASE
+        || (qid >= SKSM_COMP_QID_BASE + SKSM_COMP_GRAPH_SLOTS as u32
+            && qid
+                < SKSM_COMP_QID_BASE
+                    + SKSM_COMP_GRAPH_SLOTS as u32
+                    + 2 * (SKSM_RENDER_GRAPH_SLOTS as u32 - SKSM_LOW_RENDER_PAIRS))
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IdleFlEntry {
+    pub(crate) ta_qid: u32,
+    pub(crate) fs_qid: u32,
+    pub(crate) fl_gen: u64,
+    pub(crate) fl_slot: u32,
+    pub(crate) ta_prod: u32,
+    pub(crate) fs_prod: u32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IdleFlSlot {
+    Inactive,
+    Armed(IdleFlEntry),
+    Queued(IdleFlEntry),
+    Posting,
+    Posted { posted_seq: u64 },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IdleFlClaim {
+    StillActive,
+    WaitPosting,
+    Released(u64),
+}
+
+pub(crate) struct IdleFlTable {
+    slots: [IdleFlSlot; SKSM_RENDER_GRAPH_SLOTS],
+}
+
+impl IdleFlTable {
+    pub(crate) const fn new() -> Self {
+        Self { slots: [IdleFlSlot::Inactive; SKSM_RENDER_GRAPH_SLOTS] }
+    }
+
+    pub(crate) fn arm(&mut self, slot_id: u32, entry: IdleFlEntry) {
+        let idx = slot_id as usize;
+        if idx < SKSM_RENDER_GRAPH_SLOTS && entry.fl_gen != 0 {
+            self.slots[idx] = IdleFlSlot::Armed(entry);
+        }
+    }
+
+    pub(crate) fn queue_armed_if(&mut self, mut is_idle: impl FnMut(u32) -> bool) -> bool {
+        let mut queued = false;
+        for slot in &mut self.slots {
+            if let IdleFlSlot::Armed(entry) = *slot {
+                if is_idle(entry.fs_qid) {
+                    *slot = IdleFlSlot::Queued(entry);
+                    queued = true;
+                }
+            }
+        }
+        queued
+    }
+
+    pub(crate) fn begin_next_queued(&mut self) -> Option<(u32, IdleFlEntry)> {
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if let IdleFlSlot::Queued(entry) = *slot {
+                *slot = IdleFlSlot::Posting;
+                return Some((idx as u32, entry));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn finish_posting(&mut self, slot_id: u32, posted: Option<u64>) {
+        let idx = slot_id as usize;
+        if idx < SKSM_RENDER_GRAPH_SLOTS && matches!(self.slots[idx], IdleFlSlot::Posting) {
+            self.slots[idx] = match posted {
+                Some(posted_seq) => IdleFlSlot::Posted { posted_seq },
+                None => IdleFlSlot::Inactive,
+            };
+        }
+    }
+
+    pub(crate) fn claim_fast(&mut self, slot_id: u32) -> IdleFlClaim {
+        let idx = slot_id as usize;
+        if idx >= SKSM_RENDER_GRAPH_SLOTS {
+            return IdleFlClaim::StillActive;
+        }
+        match self.slots[idx] {
+            IdleFlSlot::Posting => IdleFlClaim::WaitPosting,
+            IdleFlSlot::Posted { posted_seq } => {
+                self.slots[idx] = IdleFlSlot::Inactive;
+                IdleFlClaim::Released(posted_seq)
+            }
+            IdleFlSlot::Inactive | IdleFlSlot::Armed(_) | IdleFlSlot::Queued(_) => {
+                self.slots[idx] = IdleFlSlot::Inactive;
+                IdleFlClaim::StillActive
+            }
+        }
+    }
+
+    pub(crate) fn clear_slot(&mut self, slot_id: u32) {
+        let idx = slot_id as usize;
+        if idx < SKSM_RENDER_GRAPH_SLOTS {
+            self.slots[idx] = IdleFlSlot::Inactive;
+        }
+    }
+
+    pub(crate) fn clear_all(&mut self) {
+        self.slots = [IdleFlSlot::Inactive; SKSM_RENDER_GRAPH_SLOTS];
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.slots.iter().any(|s| matches!(s, IdleFlSlot::Queued(_) | IdleFlSlot::Posting))
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn slot(&self, slot_id: u32) -> IdleFlSlot {
+        self.slots[slot_id as usize]
+    }
+}
+
 pub(crate) const fn render_checkout_slot(in_use: u32, warm: u32, pooled: u32) -> Option<u32> {
     let free = !in_use & (u32::MAX >> (u32::BITS - SKSM_RENDER_GRAPH_SLOTS as u32));
     let pick = if free & warm != 0 {
@@ -2099,7 +2228,13 @@ impl ActiveSlotMask {
         }
     }
 
-    #[cfg(CONFIG_KUNIT)]
+    #[inline]
+    pub(crate) fn is_set(&self, slot: u32) -> bool {
+        let idx = slot as usize;
+        idx < MAX_QIDS as usize
+            && (self.words[idx / 64].load(Ordering::Acquire) & (1u64 << (idx % 64))) != 0
+    }
+
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.words.iter().all(|w| w.load(Ordering::Acquire) == 0)
@@ -2232,6 +2367,7 @@ fw_work_cb! {
     sksm_event_work_cb => |fw| {
         fw.post_channel_error_acks();
         fw.run_sksm_tvb_grow();
+        fw.run_idle_fl_releases();
         fw.reclaim_quarantined_sksm();
     };
     channel_ack_work_cb => |fw| { fw.post_channel_error_acks(); fw.reclaim_quarantined_sksm(); };
@@ -3368,6 +3504,10 @@ pub(crate) struct Firmware {
     channel_acks: SpinLockIrq<ChannelAcks>,
     #[pin]
     channel_ack_post: Mutex<()>,
+    #[pin]
+    idle_fl: SpinLockIrq<IdleFlTable>,
+    #[pin]
+    idle_fl_post: Mutex<()>,
     event7_logged: AtomicBool,
     #[pin]
     slots: SpinLockIrq<[Option<SlotEntry>; MAX_QIDS as usize]>,
@@ -3678,6 +3818,8 @@ impl Firmware {
                     overflow: [0; MAX_QIDS as usize], consumed_at: 0, next_report_s: 0,
                 }),
                 channel_ack_post <- new_mutex!(()),
+                idle_fl <- new_spinlock_irq!(IdleFlTable::new()),
+                idle_fl_post <- new_mutex!(()),
                 event7_logged: AtomicBool::new(false),
                 slots <- new_spinlock_irq!([const { None }; MAX_QIDS as usize]),
                 active_slots: ActiveSlotMask::new(),
@@ -4700,6 +4842,33 @@ impl Firmware {
         false
     }
 
+    #[inline]
+    fn any_render_in_flight_locked(&self, slots: &[Option<SlotEntry>; MAX_QIDS as usize]) -> bool {
+        for idx in self.active_slots.snapshot().iter() {
+            if !is_sksm_render_qid(idx as u32) {
+                continue;
+            }
+            let Some(ent) = slots[idx].as_ref() else {
+                self.active_slots.clear(idx as u32);
+                continue;
+            };
+            if ent.slot.in_flight() > 0 {
+                return true;
+            }
+            self.clear_slot_if_idle(idx as u32, &ent.slot);
+        }
+        false
+    }
+
+    #[inline]
+    fn maybe_queue_idle_fl_locked(&self, slots: &[Option<SlotEntry>; MAX_QIDS as usize]) -> bool {
+        if !sksm_idle_render_freelist_release(self.spec) || self.any_render_in_flight_locked(slots)
+        {
+            return false;
+        }
+        let queued = self.idle_fl.lock().queue_armed_if(|q| !self.active_slots.is_set(q));
+        queued
+    }
     fn retire_ready_sksm_slots_locked(&self, skip_mask: u128) {
         const_assert!(MAX_QIDS <= u128::BITS);
         let active = self.active_slots.snapshot_without_u128(skip_mask);
@@ -4726,6 +4895,7 @@ impl Firmware {
         let gpu_ts = shim::timer_counter();
         let now_ns = crate::fence::now_ns();
         let slots = self.slots.lock();
+        let mut render_retired = false;
         let mut retired = 0u32;
         for idx in self.active_slots.snapshot_without_u128(skip_mask).iter() {
             let Some(ent) = slots[idx].as_ref() else {
@@ -4741,17 +4911,21 @@ impl Firmware {
                 & 0x00ff_ffff;
             if delta == 0 || delta >= 0x0080_0000 { continue; }
             let asid = ent.asid;
-            retired += ent.slot.retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
-                    self.feed.note(asid, start, end, now_ns);
-                });
+            let r = ent.slot.retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
+                self.feed.note(asid, start, end, now_ns);
+            });
+            retired += r;
+            if r != 0 && is_sksm_render_qid(idx as u32) { render_retired = true; }
             if ent.slot.in_flight() == 0 {
                 self.clear_slot_if_idle(idx as u32, &ent.slot);
             }
         }
         let drained = retired != 0 && !self.any_active_in_flight_locked(&slots);
+        let queue_idle_fl = render_retired && self.maybe_queue_idle_fl_locked(&slots);
         drop(slots);
         if drained { self.maybe_clear_pmp_gpu_busy(); }
         if retired != 0 { self.note_m5_busy(); }
+        if queue_idle_fl { queue_work(&self.sksm_event_work); }
     }
 
     fn drain_event_ring_hardirq(&self, is_secondary: bool) { {
@@ -5398,9 +5572,9 @@ impl Firmware {
         })
     }
 
-    fn sksm_devctl_try_post(
+    fn sksm_devctl_publish_ring(
         &self, asserts_power: bool, fill: impl FnOnce(&mut [u8]) -> Result,
-    ) -> Result<(u32, u64)> {
+    ) -> Result<(u32, u64, RtkGuard<'_>)> {
         if !self.is_healthy() { return Err(EIO); }
         let Some(rtk) = self.acquire_rtk_pri() else { return Err(ENODEV); };
         let (ctrl_st, ring) = {
@@ -5409,7 +5583,7 @@ impl Firmware {
             (owned.data.pri_ctrl_state, owned.data.pri_devctl_ring)
         };
         if ctrl_st.is_null() || ring.is_null() { return Err(ENODEV); }
-        let next = {
+        let (next, posted) = {
             let mut tx = self.sksm_tx.lock();
             let prod = tx.devctl_prod & 0xff;
             shim::flush_inval_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
@@ -5434,9 +5608,16 @@ impl Firmware {
             }
             (next, posted)
         };
+        Ok((next, posted, rtk))
+    }
+
+    fn sksm_devctl_try_post(
+        &self, asserts_power: bool, fill: impl FnOnce(&mut [u8]) -> Result,
+    ) -> Result<(u32, u64)> {
+        let (next, posted, rtk) = self.sksm_devctl_publish_ring(asserts_power, fill)?;
         // SAFETY: `rtk.ptr` is kept live by `RtkGuard` until after this call returns.
         unsafe { rtkit_send(rtk.ptr, regs::EP_DOORBELL, CLASSIC_DEVCTL_DB) }?;
-        Ok(next)
+        Ok((next, posted))
     }
 
     fn sksm_devctl_post_waiting(
@@ -5650,6 +5831,8 @@ impl Firmware {
         });
         let drained = (self.spec.is_classic() || retired != 0)
             && !self.any_active_in_flight_locked(&slots);
+        let queue_idle_fl =
+            retired != 0 && is_sksm_render_qid(ev) && self.maybe_queue_idle_fl_locked(&slots);
         drop(slots);
         if self.spec.is_classic() && retired != 0 {
             self.classic_wake_next_waiter();
@@ -5658,6 +5841,7 @@ impl Firmware {
             if self.spec.is_classic() { self.classic_power_drained(); }
             self.maybe_clear_pmp_gpu_busy();
         }
+        if queue_idle_fl { queue_work(&self.sksm_event_work); }
         self.note_m5_busy();
         retired
     }
@@ -6971,6 +7155,140 @@ impl Firmware {
             fsleep(Delta::from_micros(50));
         }
         false
+    }
+
+    pub(crate) fn wait_sksm_devctl_seq_consumed(&self, posted_seq: u64) -> bool {
+        /* Normal wakeup is IRQ-driven via `self.progress.notify()` from
+         * `finish_event_pass_hardirq()`, `fail_stop_with()`, or `shutdown()`;
+         * the 200 ms deadline and 10 ms progress slice are a hang guard only. */
+        const HANG_GUARD_NS: u64 = 200_000_000;
+        const PROGRESS_SLICE_NS: u64 = 10_000_000;
+        if !self.is_healthy() { return false; }
+        if self.sksm_control_witnessed() >= posted_seq { return true; }
+        let deadline = shim::timer_ns().saturating_add(HANG_GUARD_NS);
+        loop {
+            let seen = self.progress.observe();
+            if !self.is_healthy() { return false; }
+            if self.sksm_control_witnessed() >= posted_seq { return true; }
+            let left_ns = deadline.saturating_sub(shim::timer_ns());
+            if left_ns == 0 { return false; }
+            let slice_ns = left_ns.min(PROGRESS_SLICE_NS);
+            let slice_ms = slice_ns.div_ceil(1_000_000).max(1) as u32;
+            match self.progress.wait(seen, slice_ns) {
+                Ok(None) => continue,
+                Ok(Some(fence)) => {
+                    let _ = shim::fence_wait_uninterruptible(fence.raw(), slice_ms);
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+
+    pub(crate) fn arm_idle_fl_slot(&self, slot_id: u32, entry: IdleFlEntry) {
+        if sksm_idle_render_freelist_release(self.spec) {
+            self.idle_fl.lock().arm(slot_id, entry);
+        }
+    }
+
+    pub(crate) fn claim_idle_fl_slot(&self, slot_id: u32) -> Option<u64> {
+        if !sksm_idle_render_freelist_release(self.spec) {
+            return None;
+        }
+        let claim = self.idle_fl.lock().claim_fast(slot_id);
+        match claim {
+            IdleFlClaim::StillActive => return None,
+            IdleFlClaim::Released(posted_seq) => return Some(posted_seq),
+            IdleFlClaim::WaitPosting => {}
+        }
+        let _post = self.idle_fl_post.lock();
+        let claim = self.idle_fl.lock().claim_fast(slot_id);
+        match claim {
+            IdleFlClaim::Released(posted_seq) => Some(posted_seq),
+            IdleFlClaim::StillActive | IdleFlClaim::WaitPosting => None,
+        }
+    }
+
+    pub(crate) fn clear_idle_fl_slot(&self, slot_id: u32) {
+        if !sksm_idle_render_freelist_release(self.spec) {
+            return;
+        }
+        let claim = self.idle_fl.lock().claim_fast(slot_id);
+        if claim == IdleFlClaim::WaitPosting {
+            let _post = self.idle_fl_post.lock();
+            self.idle_fl.lock().clear_slot(slot_id);
+        }
+    }
+
+    pub(crate) fn clear_idle_fl_slots(&self) {
+        self.idle_fl.lock().clear_all();
+    }
+
+    fn sksm_render_queues_consumed(
+        &self, ta_qid: u32, fs_qid: u32, ta_prod: u32, fs_prod: u32,
+    ) -> bool {
+        if ta_qid >= MAX_QIDS || fs_qid >= MAX_QIDS {
+            return false;
+        }
+        let ta_pb = load_ptr::<u8>(&self.sksm_pblock_cpu[ta_qid as usize]);
+        let fs_pb = load_ptr::<u8>(&self.sksm_pblock_cpu[fs_qid as usize]);
+        if ta_pb.is_null() || fs_pb.is_null() {
+            return false;
+        }
+        shim::dsb_ld();
+        // SAFETY: `sksm_pblock_cpu[qid]` points to the live 0x80-byte WC
+        // `PointerBlock` owned by the render graph, kept alive across
+        // `Posting` because `clear_idle_fl_slot` waits for `idle_fl_post`.
+        unsafe {
+            let d_ta = u32::from_le(core::ptr::read_volatile(ta_pb.cast::<u32>()));
+            let r_ta = u32::from_le(core::ptr::read_volatile(ta_pb.add(0x30).cast::<u32>()));
+            let d_fs = u32::from_le(core::ptr::read_volatile(fs_pb.cast::<u32>()));
+            let r_fs = u32::from_le(core::ptr::read_volatile(fs_pb.add(0x30).cast::<u32>()));
+            d_ta == ta_prod && r_ta == ta_prod && d_fs == fs_prod && r_fs == fs_prod
+        }
+    }
+
+    fn run_idle_fl_releases(&self) {
+        if !sksm_idle_render_freelist_release(self.spec)
+            || !self.is_healthy()
+            || self.sksm_parked.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let _post = self.idle_fl_post.lock();
+        loop {
+            if !self.is_healthy() || self.sksm_parked.load(Ordering::Acquire) { break; }
+            let next = self.idle_fl.lock().begin_next_queued();
+            let Some((slot_id, entry)) = next else { break; };
+            let ready = !self.active_slots.is_set(entry.fs_qid)
+                && self.sksm_render_queues_consumed(
+                    entry.ta_qid, entry.fs_qid, entry.ta_prod, entry.fs_prod,
+                )
+                && !self.active_slots.is_set(entry.fs_qid);
+            let posted = if ready {
+                match self.sksm_devctl_publish_ring(false, |r| {
+                    put_u32(r, 0x00, abi::DEVCTL_FREELIST_RELEASE);
+                    put_u64(r, 0x04, entry.fl_gen);
+                    put_u32(r, 0x0c, entry.fl_slot);
+                    Ok(())
+                }) {
+                    Ok((_, seq, rtk)) => {
+                        /* Once published into the device control ring, keep
+                         * `Posted { posted_seq: seq }` even if the doorbell
+                         * send fails so the slot never rolls back to
+                         * `Inactive` after advancing `producer`. */
+                        // SAFETY: `rtk.ptr` is kept live by `RtkGuard` until after this call.
+                        let _ = unsafe {
+                            rtkit_send(rtk.ptr, regs::EP_DOORBELL, CLASSIC_DEVCTL_DB)
+                        };
+                        Some(seq)
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            self.idle_fl.lock().finish_posting(slot_id, posted);
+        }
     }
 
     pub(crate) fn sksm_release_freelist(&self, fl_gen: u64, fl_slot: u32) -> bool {
@@ -9031,6 +9349,7 @@ impl Firmware {
 
     pub(crate) fn fail_stop_with(&self, err: Error, why: &str) {
         if !self.healthy.swap(false, Ordering::AcqRel) { return; }
+        self.clear_idle_fl_slots();
         self.unpause_sleep();
         let dev = self.dev();
         if let Some(dev) = dev {
@@ -9261,6 +9580,9 @@ impl Firmware {
         let tvb = self.sksm_tvb_queue.lock();
         let pending = pending || tvb.head != tvb.tail;
         drop(tvb);
+        let idle_fl_pending =
+            sksm_idle_render_freelist_release(self.spec) && self.idle_fl.lock().has_pending();
+        let pending = pending || idle_fl_pending;
         if pending || self.any_work_in_flight() { return Err(EBUSY); }
         let phase_off = sksm_recovery_phase_off(self.spec);
         let store = self.init_store.lock();
@@ -9422,6 +9744,7 @@ impl Firmware {
             // SAFETY: the provider owns this live mailbox and commit stopped its CPU.
             to_result(unsafe { bindings::apple_mbox_ascwrap_v6_cpu_stopped(mbox.cast()) })?;
         }
+        self.clear_idle_fl_slots();
         self.sksm_comp_graphs.lock().clear();
         self.sksm_render_graphs.lock().graphs.clear();
         self.killed_sched_pages.lock().pages.clear();
@@ -9896,6 +10219,7 @@ impl Firmware {
                 let _ = unsafe { KBox::from_raw(c) };
             }
         }
+        self.clear_idle_fl_slots();
         for slot in self.sksm_pblock_cpu.iter() { slot.store(0, Ordering::Release); }
         self.sksm_comp_graphs.lock().clear();
         {

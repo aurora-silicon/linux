@@ -32,7 +32,8 @@ use crate::fence::{
 };
 use crate::file::{AuroraFile, FileQuota, QuotaClaim, QuotaKind};
 use crate::fw::{
-    ClassicClaim, ClassicCompPipe, Firmware, FwObj, KickGateGuard, MeshAdmission, PooledGraph,
+    ClassicClaim, ClassicCompPipe, Firmware, FwObj, IdleFlEntry, KickGateGuard, MeshAdmission,
+    PooledGraph,
     RingRoom, SubmitRing, CL_FW_STAMP_OFF, CL_NOTIFIER_OFF, CL_QINFO_OFF, CL_QSTATE_OFF,
     CL_RING_OFF, CL_R_FS_FW_STAMP_OFF, CL_R_FS_NOTIFIER_OFF, CL_R_FS_QINFO_OFF, CL_R_FS_QSTATE_OFF,
     CL_R_FS_RING_OFF, CL_R_FS_USER_STAMP_OFF, CL_R_TA_FW_STAMP_OFF, CL_R_TA_NOTIFIER_OFF,
@@ -3572,6 +3573,15 @@ impl SksmRenderGraph {
     fn g17p_pool_blocks(&self) -> usize {
         self.plan_pool.as_ref().map_or(SKSM_G17P_RENDER_BLOCKS, |p| p.blocks)
     }
+    fn release_freelist_if_needed(&self) -> bool {
+        if let Some(posted_seq) = self.fw.claim_idle_fl_slot(self.slot_id) {
+            let released = self.fw.wait_sksm_devctl_seq_consumed(posted_seq);
+            if !released { self.ctx.poison(); }
+            released
+        } else {
+            self.ctx.release_freelist(self.fl_gen, self.fl_slot)
+        }
+    }
     fn install_render_pool_unlocked(
         &mut self, vm_id: u32, asid: u32, obj: &mut Option<GrownObj>, blocks: usize,
         pool: SksmPoolLayout,
@@ -3583,7 +3593,7 @@ impl SksmRenderGraph {
         if already { return Ok(None); }
         if self.plan_pool_used && !self.is_drained() { return Err(EAGAIN); }
         if self.plan_pool_used {
-            if !self.ctx.release_freelist(self.fl_gen, self.fl_slot) { return Err(EIO); }
+            if !self.release_freelist_if_needed() { return Err(EIO); }
             self.fl_gen = next_freelist_gen(self.fl_gen);
             self.needs_reconfig = true;
         }
@@ -4265,11 +4275,13 @@ impl SksmRenderGraph {
         self.fs_rec_item_end = [None; SKSM_RENDER_REC_SLOTS];
         self.pb_initialized = false;
         self.needs_reconfig = true;
+        fw.clear_idle_fl_slot(self.slot_id);
     }
     pub(crate) fn leave_quarantine(mut g: KBox<Self>, fw: &Firmware, stopped: bool) {
         let slot_id = g.slot_id;
         match quarantine_exit(stopped, || g.items_consumed()) {
             QuarantineExit::Free => {
+                fw.clear_idle_fl_slot(slot_id);
                 fw.finish_slot(g.fs_qid);
                 g.unbind_pinned_vm();
                 drop(g);
@@ -4277,8 +4289,7 @@ impl SksmRenderGraph {
             }
             QuarantineExit::Keep => fw.quarantine_sksm_render_graph(slot_id, g),
             QuarantineExit::Recycle => {
-                if g.queues_published() && g.plan_pool_used
-                    && !g.ctx.release_freelist(g.fl_gen, g.fl_slot) {
+                if g.queues_published() && g.plan_pool_used && !g.release_freelist_if_needed() {
                     g.held_until_stop = true;
                     fw.quarantine_sksm_render_graph(slot_id, g);
                     return;
@@ -4350,6 +4361,7 @@ impl PooledGraph for SksmRenderGraph {
 
 impl Drop for SksmRenderGraph {
     fn drop(&mut self) {
+        self.fw.clear_idle_fl_slot(self.slot_id);
         self.unpublish_tvb();
         self.fw.finish_slot(self.fs_qid);
         self.unbind_pinned_vm();
@@ -7218,6 +7230,11 @@ impl Queue {
         let rec_slot = (ordinal as usize) % SKSM_RENDER_REC_SLOTS;
         if render_power.is_some() { self.fw.sksm_render_powered()?; }
         rollback.commit();
+        if crate::fw::sksm_idle_render_freelist_release(self.spec)
+            && self.fw.claim_idle_fl_slot(sr.slot_id).is_some()
+        {
+            sr.fl_gen = next_freelist_gen(sr.fl_gen);
+        }
         if !sr.tvb_published { sr.publish_tvb(&self.vm); sr.tvb_published = true; }
         attach_cmd_timestamps(rend_slot, stamp_val, cmd, has_replay, head, prepared_ts);
         let (wn_held, wn_kicks) = wn_turn.commit(
@@ -7642,6 +7659,19 @@ impl Queue {
             sr.publish_item_prods(RenderProducers::Both);
             sr.ta_rec_item_end[rec_slot] = Some(sr.ta_item_prod);
             sr.fs_rec_item_end[rec_slot] = Some(sr.fs_item_prod);
+            if crate::fw::sksm_idle_render_freelist_release(self.spec) {
+                self.fw.arm_idle_fl_slot(
+                    sr.slot_id,
+                    IdleFlEntry {
+                        ta_qid: sr.ta_qid,
+                        fs_qid: sr.fs_qid,
+                        fl_gen: sr.fl_gen,
+                        fl_slot: sr.fl_slot,
+                        ta_prod: sr.ta_item_prod,
+                        fs_prod: sr.fs_item_prod,
+                    },
+                );
+            }
             let ring = 1u8 << prio;
             self.fw.submit_sksm_work_pair_m5(
                 sk_room, sr.fs_qva, sr.fs_qid, sr.fs_item_prod as u16, sr.ta_qva, sr.ta_qid,
@@ -10421,6 +10451,7 @@ impl Queue {
         );
         let quarantine = match route {
             GraphRelease::Release if !sr.queues_published() => {
+                fw.clear_idle_fl_slot(slot_id);
                 fw.finish_slot(sr.fs_qid);
                 sr.unbind_vm(vm);
                 fw.return_sksm_render_graph(slot_id, Some(sr));
@@ -10428,7 +10459,7 @@ impl Queue {
             }
             GraphRelease::Release => {
                 sr.ctx.note_published();
-                if !sr.plan_pool_used || sr.ctx.release_freelist(sr.fl_gen, sr.fl_slot) {
+                if !sr.plan_pool_used || sr.release_freelist_if_needed() {
                     fw.finish_slot(sr.fs_qid);
                     sr.reset_for_pool(fw);
                     sr.unbind_vm(vm);
@@ -10440,8 +10471,18 @@ impl Queue {
                 }
                 (true, true)
             }
-            GraphRelease::Quarantine { kill } => (kill, drained),
+            GraphRelease::Quarantine { kill } => {
+                if let Some(posted_seq) = fw.claim_idle_fl_slot(slot_id) {
+                    if fw.wait_sksm_devctl_seq_consumed(posted_seq) {
+                        sr.plan_pool_used = false;
+                    } else {
+                        sr.ctx.poison();
+                    }
+                }
+                (kill, drained)
+            }
             GraphRelease::Free => {
+                fw.clear_idle_fl_slot(slot_id);
                 fw.finish_slot(sr.fs_qid);
                 sr.unbind_vm(vm);
                 drop(sr);
