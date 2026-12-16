@@ -16,6 +16,17 @@ config DEBUG_EFI
 	  the kernel that are only useful when using a debug build of the
 	  UEFI firmware
 
+config ARM64_PGTABLE_WRITE_AUDIT
+	bool "Audit arm64 page-table writes and table-page ownership"
+	depends on ARM64_PGTABLE_WRITE_HOOKS
+	help
+	  Provide a debug backend for CONFIG_ARM64_PGTABLE_WRITE_HOOKS that
+	  tracks page-table page ownership and hardware translation levels
+	  and verifies every hooked entry write against those invariants.
+
+	  Disabled by default at runtime; enable with arm64_pgtable_audit=on.
+	  Counters are exposed under debugfs at arm64_pgtable_audit/.
+
 config ARM64_RELOC_TEST
 	depends on m
 	tristate "Relocation testing module"

@@ -503,3 +503,40 @@ file-backed PTEs in the same L3 table (256-byte ``old_ptes[]`` buffer on a
 atomically exchange each slot with 0 and return all pre-clear values in
 ``old_vals[]``, and then feeds each returned descriptor into the shared
 ``__zap_present_folio_ptes()`` accounting path.
+
+Audit Backend
+=============
+
+``CONFIG_ARM64_PGTABLE_WRITE_AUDIT`` provides a non-intrusive debug backend
+that can be enabled at boot with ``arm64_pgtable_audit=on``. At
+``early_initcall()`` (before SMP bring-up, avoiding concurrent boot-time table
+modifications) it allocates a per-PFN tracking table, registers itself with
+``arm64_pgtable_write_hooks_register()`` (including ``write_batch`` and
+``clear_batch``), walks existing page tables, and then checks every hooked
+single-entry, range, and batched update for slot ownership, slot level, child
+table level, zero-on-alloc invariants, contiguous-bit break-before-make
+invariants, and any active format restrictions. Hooked writes to non-table
+slots (such as kernel stack temporaries or vmalloc addresses) are classified
+separately under ``non_table_slot`` (and ``non_table_stack_slot`` when
+``object_is_on_stack()`` is true), with per-caller attribution exposed at
+``/sys/kernel/debug/arm64_pgtable_audit/violation_callers``.
+
+Violations increment counters, capture the first violation's class, level,
+stack indicator, slot address, physical address, descriptor value, and caller
+for ``summary``, emit ``WARN_ONCE()`` (or ``printk_deferred_once()`` from
+``write_batch()``), and then perform the write anyway. Operation, batch-queue,
+and violation counters are exposed under
+``/sys/kernel/debug/arm64_pgtable_audit/``, along with a top-N caller
+attribution table at ``/sys/kernel/debug/arm64_pgtable_audit/callers``
+(writing to ``callers`` or ``violation_callers`` resets the table between
+workloads).
+
+An isolated, fail-soft in-kernel self-test exercises THP split/collapse,
+hugetlb PMD and contiguous-PTE map/unmap, page-table-spanning moves, huge
+vmalloc mappings, and batched file-backed clearing (each step in its own
+temporary ``mm`` so precondition failures skip cleanly without leaving state
+behind). It can be triggered either at boot via
+``arm64_pgtable_audit_selftest=on`` (``late_initcall_sync()``) or after boot
+by writing to ``/sys/kernel/debug/arm64_pgtable_audit/selftest``; per-step
+status, violation deltas, and observed call counts are logged to ``dmesg`` and
+readable from ``/sys/kernel/debug/arm64_pgtable_audit/selftest``.

@@ -709,6 +709,11 @@ static __always_inline void arm64_pgtable_page_free_if_marked(phys_addr_t pa,
 
 #endif /* CONFIG_ARM64_PGTABLE_WRITE_HOOKS */
 
+#ifdef CONFIG_ARM64_PGTABLE_WRITE_AUDIT
+void arm64_pgtable_audit_request(void);
+void arm64_pgtable_audit_request_selftest(void);
+#endif
+
 #endif /* !__ASSEMBLER__ */
 
 #endif /* __ASM_PGTABLE_HOOKS_H */
