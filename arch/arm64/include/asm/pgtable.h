@@ -34,6 +34,7 @@
 
 #include <asm/cmpxchg.h>
 #include <asm/fixmap.h>
+#include <asm/pgtable-hooks.h>
 #include <asm/por.h>
 #include <linux/mmdebug.h>
 #include <linux/mm_types.h>
@@ -361,9 +362,15 @@ static inline pte_t pte_clear_uffd(pte_t pte)
 }
 #endif /* CONFIG_HAVE_ARCH_USERFAULTFD_WP */
 
+static __always_inline void __set_pte_nosync_level(pte_t *ptep, pte_t pte,
+						   int level)
+{
+	arm64_pgtable_write(&pte_val(*ptep), pte_val(pte), level);
+}
+
 static inline void __set_pte_nosync(pte_t *ptep, pte_t pte)
 {
-	WRITE_ONCE(*ptep, pte);
+	__set_pte_nosync_level(ptep, pte, ARM64_PGTABLE_LEVEL_L3);
 }
 
 static inline void __set_pte_complete(pte_t pte)
@@ -376,10 +383,15 @@ static inline void __set_pte_complete(pte_t pte)
 		queue_pte_barriers();
 }
 
+static __always_inline void __set_pte_level(pte_t *ptep, pte_t pte, int level)
+{
+	__set_pte_nosync_level(ptep, pte, level);
+	__set_pte_complete(pte);
+}
+
 static inline void __set_pte(pte_t *ptep, pte_t pte)
 {
-	__set_pte_nosync(ptep, pte);
-	__set_pte_complete(pte);
+	__set_pte_level(ptep, pte, ARM64_PGTABLE_LEVEL_L3);
 }
 
 static inline pte_t __ptep_get(pte_t *ptep)
@@ -678,6 +690,7 @@ static inline void __set_ptes_anysz(struct mm_struct *mm, unsigned long addr,
 				    unsigned long pgsize)
 {
 	unsigned long stride = pgsize >> PAGE_SHIFT;
+	int level = ARM64_PGTABLE_LEVEL_L3;
 
 	switch (pgsize) {
 	case PAGE_SIZE:
@@ -686,11 +699,13 @@ static inline void __set_ptes_anysz(struct mm_struct *mm, unsigned long addr,
 	case PMD_SIZE:
 		page_table_check_pmds_set(mm, addr, (pmd_t *)ptep,
 					  pte_pmd(pte), nr);
+		level = ARM64_PGTABLE_LEVEL_L2;
 		break;
 #ifndef __PAGETABLE_PMD_FOLDED
 	case PUD_SIZE:
 		page_table_check_puds_set(mm, addr, (pud_t *)ptep,
 					  pte_pud(pte), nr);
+		level = ARM64_PGTABLE_LEVEL_L1;
 		break;
 #endif
 	default:
@@ -699,9 +714,25 @@ static inline void __set_ptes_anysz(struct mm_struct *mm, unsigned long addr,
 
 	__sync_cache_and_tags(pte, nr * stride);
 
+	if (nr > 1 && arm64_pgtable_write_hooks_enabled()) {
+		if (IS_ENABLED(CONFIG_DEBUG_VM)) {
+			pte_t check_pte = pte;
+			unsigned int i;
+
+			for (i = 0; i < nr; i++) {
+				__check_safe_pte_update(mm, ptep + i, check_pte);
+				check_pte = pte_advance_pfn(check_pte, stride);
+			}
+		}
+		__arm64_pgtable_write_range(&pte_val(*ptep), pte_val(pte),
+					    pgsize, nr, level);
+		__set_pte_complete(pte);
+		return;
+	}
+
 	for (;;) {
 		__check_safe_pte_update(mm, ptep, pte);
-		__set_pte_nosync(ptep, pte);
+		__set_pte_nosync_level(ptep, pte, level);
 		if (--nr == 0)
 			break;
 		ptep++;
@@ -720,6 +751,24 @@ static inline void __set_ptes(struct mm_struct *mm, unsigned long addr,
 
 		page_table_check_ptes_set(mm, addr, ptep, pte, nr);
 		__sync_cache_and_tags(pte, native_pages);
+		if (nr > 1 && arm64_pgtable_write_hooks_enabled()) {
+			if (IS_ENABLED(CONFIG_DEBUG_VM)) {
+				pte_t check_pte = pte;
+				unsigned int i;
+
+				for (i = 0; i < nr; i++) {
+					__check_safe_pte_update(mm, ptep + i,
+								check_pte);
+					check_pte = pte_advance_pfn_mm(mm, check_pte, 1);
+				}
+			}
+			__arm64_pgtable_write_range(&pte_val(*ptep),
+						    pte_val(pte),
+						    mm_page_size(mm), nr,
+						    ARM64_PGTABLE_LEVEL_L3);
+			__set_pte_complete(pte);
+			return;
+		}
 		for (;;) {
 			__check_safe_pte_update(mm, ptep, pte);
 			__set_pte_nosync(ptep, pte);
@@ -850,7 +899,8 @@ static inline void set_pmd(pmd_t *pmdp, pmd_t pmd)
 	}
 #endif /* __PAGETABLE_PMD_FOLDED */
 
-	WRITE_ONCE(*pmdp, pmd);
+	arm64_pgtable_write(&pmd_val(*pmdp), pmd_val(pmd),
+			    ARM64_PGTABLE_LEVEL_L2);
 
 	if (pmd_valid(pmd))
 		queue_pte_barriers();
@@ -914,7 +964,8 @@ static inline void set_pud(pud_t *pudp, pud_t pud)
 		return;
 	}
 
-	WRITE_ONCE(*pudp, pud);
+	arm64_pgtable_write(&pud_val(*pudp), pud_val(pud),
+			    ARM64_PGTABLE_LEVEL_L1);
 
 	if (pud_valid(pud))
 		queue_pte_barriers();
@@ -999,7 +1050,8 @@ static inline void set_p4d(p4d_t *p4dp, p4d_t p4d)
 		return;
 	}
 
-	WRITE_ONCE(*p4dp, p4d);
+	arm64_pgtable_write(&p4d_val(*p4dp), p4d_val(p4d),
+			    ARM64_PGTABLE_LEVEL_L0);
 	queue_pte_barriers();
 }
 
@@ -1129,7 +1181,8 @@ static inline void set_pgd(pgd_t *pgdp, pgd_t pgd)
 		return;
 	}
 
-	WRITE_ONCE(*pgdp, pgd);
+	arm64_pgtable_write(&pgd_val(*pgdp), pgd_val(pgd),
+			    ARM64_PGTABLE_LEVEL_LM1);
 	queue_pte_barriers();
 }
 
@@ -1330,8 +1383,7 @@ static inline void __pte_clear(struct mm_struct *mm,
 	__set_pte(ptep, __pte(0));
 }
 
-static inline bool __ptep_test_and_clear_young(struct vm_area_struct *vma,
-		unsigned long address, pte_t *ptep)
+static __always_inline bool ___ptep_test_and_clear_young(pte_t *ptep, int level)
 {
 	pte_t old_pte, pte;
 
@@ -1339,11 +1391,20 @@ static inline bool __ptep_test_and_clear_young(struct vm_area_struct *vma,
 	do {
 		old_pte = pte;
 		pte = pte_mkold(pte);
-		pte_val(pte) = cmpxchg_relaxed(&pte_val(*ptep),
-					       pte_val(old_pte), pte_val(pte));
+		pte_val(pte) = arm64_pgtable_cmpxchg_relaxed(&pte_val(*ptep),
+							     pte_val(old_pte),
+							     pte_val(pte),
+							     level);
 	} while (pte_val(pte) != pte_val(old_pte));
 
 	return pte_young(pte);
+}
+
+static inline bool __ptep_test_and_clear_young(struct vm_area_struct *vma,
+					       unsigned long address,
+					       pte_t *ptep)
+{
+	return ___ptep_test_and_clear_young(ptep, ARM64_PGTABLE_LEVEL_L3);
 }
 
 static inline bool __ptep_clear_flush_young(struct vm_area_struct *vma,
@@ -1373,7 +1434,8 @@ static inline bool pmdp_test_and_clear_young(struct vm_area_struct *vma,
 {
 	/* Operation applies to PMD table entry only if FEAT_HAFT is enabled */
 	VM_WARN_ON(pmd_table(READ_ONCE(*pmdp)) && !system_supports_haft());
-	return __ptep_test_and_clear_young(vma, address, (pte_t *)pmdp);
+	return ___ptep_test_and_clear_young((pte_t *)pmdp,
+					    ARM64_PGTABLE_LEVEL_L2);
 }
 #endif /* CONFIG_TRANSPARENT_HUGEPAGE || CONFIG_ARCH_HAS_NONLEAF_PMD_YOUNG */
 
@@ -1382,7 +1444,17 @@ static inline pte_t __ptep_get_and_clear_anysz(struct mm_struct *mm,
 					       pte_t *ptep,
 					       unsigned long pgsize)
 {
-	pte_t pte = __pte(xchg_relaxed(&pte_val(*ptep), 0));
+	int level = ARM64_PGTABLE_LEVEL_L3;
+	pte_t pte;
+
+	if (pgsize == PMD_SIZE)
+		level = ARM64_PGTABLE_LEVEL_L2;
+#ifndef __PAGETABLE_PMD_FOLDED
+	else if (pgsize == PUD_SIZE)
+		level = ARM64_PGTABLE_LEVEL_L1;
+#endif
+
+	pte = __pte(arm64_pgtable_xchg_relaxed(&pte_val(*ptep), 0, level));
 
 	switch (pgsize) {
 	case PAGE_SIZE:
@@ -1412,6 +1484,19 @@ static inline pte_t __ptep_get_and_clear(struct mm_struct *mm,
 static inline void __clear_full_ptes(struct mm_struct *mm, unsigned long addr,
 				pte_t *ptep, unsigned int nr, int full)
 {
+	if (nr > 1 && arm64_pgtable_write_hooks_enabled()) {
+		if (IS_ENABLED(CONFIG_PAGE_TABLE_CHECK)) {
+			unsigned int i;
+
+			for (i = 0; i < nr; i++)
+				page_table_check_pte_clear(mm, addr + i * mm_page_size(mm),
+							   __ptep_get(ptep + i));
+		}
+		__arm64_pgtable_clear_range(&pte_val(*ptep), nr,
+					    ARM64_PGTABLE_LEVEL_L3);
+		return;
+	}
+
 	for (;;) {
 		__ptep_get_and_clear(mm, addr, ptep);
 		if (--nr == 0)
@@ -1426,6 +1511,18 @@ static inline pte_t __get_and_clear_full_ptes(struct mm_struct *mm,
 				unsigned int nr, int full)
 {
 	pte_t pte, tmp_pte;
+
+	if (nr > 1 && arm64_pgtable_write_hooks_enabled()) {
+		if (IS_ENABLED(CONFIG_PAGE_TABLE_CHECK)) {
+			unsigned int i;
+
+			for (i = 0; i < nr; i++)
+				page_table_check_pte_clear(mm, addr + i * mm_page_size(mm),
+							   __ptep_get(ptep + i));
+		}
+		return __pte(__arm64_pgtable_clear_range(&pte_val(*ptep), nr,
+							 ARM64_PGTABLE_LEVEL_L3));
+	}
 
 	pte = __ptep_get_and_clear(mm, addr, ptep);
 	while (--nr) {
@@ -1449,18 +1546,26 @@ static inline pmd_t pmdp_huge_get_and_clear(struct mm_struct *mm,
 }
 #endif /* CONFIG_TRANSPARENT_HUGEPAGE */
 
-static inline void ___ptep_set_wrprotect(struct mm_struct *mm,
-					unsigned long address, pte_t *ptep,
-					pte_t pte)
+static __always_inline void ___ptep_set_wrprotect_level(pte_t *ptep, pte_t pte,
+							int level)
 {
 	pte_t old_pte;
 
 	do {
 		old_pte = pte;
 		pte = pte_wrprotect(pte);
-		pte_val(pte) = cmpxchg_relaxed(&pte_val(*ptep),
-					       pte_val(old_pte), pte_val(pte));
+		pte_val(pte) = arm64_pgtable_cmpxchg_relaxed(&pte_val(*ptep),
+							     pte_val(old_pte),
+							     pte_val(pte),
+							     level);
 	} while (pte_val(pte) != pte_val(old_pte));
+}
+
+static inline void ___ptep_set_wrprotect(struct mm_struct *mm,
+					 unsigned long address, pte_t *ptep,
+					 pte_t pte)
+{
+	___ptep_set_wrprotect_level(ptep, pte, ARM64_PGTABLE_LEVEL_L3);
 }
 
 /*
@@ -1477,6 +1582,12 @@ static inline void __wrprotect_ptes(struct mm_struct *mm, unsigned long address,
 				pte_t *ptep, unsigned int nr)
 {
 	unsigned int i;
+
+	if (nr > 1 && arm64_pgtable_write_hooks_enabled()) {
+		__arm64_pgtable_wrprotect_range(&pte_val(*ptep), nr,
+						ARM64_PGTABLE_LEVEL_L3);
+		return;
+	}
 
 	for (i = 0; i < nr; i++, address += mm_page_size(mm), ptep++)
 		__ptep_set_wrprotect(mm, address, ptep);
@@ -1496,8 +1607,10 @@ static inline void __clear_young_dirty_pte(struct vm_area_struct *vma,
 		if (flags & CYDP_CLEAR_DIRTY)
 			pte = pte_mkclean(pte);
 
-		pte_val(pte) = cmpxchg_relaxed(&pte_val(*ptep),
-					       pte_val(old_pte), pte_val(pte));
+		pte_val(pte) = arm64_pgtable_cmpxchg_relaxed(&pte_val(*ptep),
+							     pte_val(old_pte),
+							     pte_val(pte),
+							     ARM64_PGTABLE_LEVEL_L3);
 	} while (pte_val(pte) != pte_val(old_pte));
 }
 
@@ -1527,7 +1640,8 @@ static inline void __clear_young_dirty_ptes(struct vm_area_struct *vma,
 static inline void pmdp_set_wrprotect(struct mm_struct *mm,
 				      unsigned long address, pmd_t *pmdp)
 {
-	__ptep_set_wrprotect(mm, address, (pte_t *)pmdp);
+	___ptep_set_wrprotect_level((pte_t *)pmdp, __ptep_get((pte_t *)pmdp),
+				    ARM64_PGTABLE_LEVEL_L2);
 }
 
 #define pmdp_establish pmdp_establish
@@ -1535,7 +1649,8 @@ static inline pmd_t pmdp_establish(struct vm_area_struct *vma,
 		unsigned long address, pmd_t *pmdp, pmd_t pmd)
 {
 	page_table_check_pmd_set(vma->vm_mm, address, pmdp, pmd);
-	return __pmd(xchg_relaxed(&pmd_val(*pmdp), pmd_val(pmd)));
+	return __pmd(arm64_pgtable_xchg_relaxed(&pmd_val(*pmdp), pmd_val(pmd),
+						ARM64_PGTABLE_LEVEL_L2));
 }
 #endif
 
@@ -1685,6 +1800,8 @@ extern void __contpte_try_fold(struct mm_struct *mm, unsigned long addr,
 				pte_t *ptep, pte_t pte);
 extern void __contpte_try_unfold(struct mm_struct *mm, unsigned long addr,
 				pte_t *ptep, pte_t pte);
+void contpte_try_unfold_partial(struct mm_struct *mm, unsigned long addr,
+				pte_t *ptep, unsigned int nr);
 extern pte_t contpte_ptep_get(pte_t *ptep, pte_t orig_pte);
 extern pte_t contpte_ptep_get_lockless(pte_t *orig_ptep);
 extern void contpte_set_ptes(struct mm_struct *mm, unsigned long addr,
@@ -1868,7 +1985,8 @@ static inline bool ptep_try_set(pte_t *ptep, pte_t new_pte)
 {
 	pteval_t old = 0;
 
-	if (!try_cmpxchg(&pte_val(*ptep), &old, pte_val(new_pte)))
+	if (!arm64_pgtable_try_cmpxchg(&pte_val(*ptep), &old, pte_val(new_pte),
+				       ARM64_PGTABLE_LEVEL_L3))
 		return false;
 
 	/*

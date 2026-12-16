@@ -227,9 +227,23 @@ int __ptep_set_access_flags_anysz(struct vm_area_struct *vma,
 	pteval_t old_pteval, pteval;
 	pte_t pte = __ptep_get(ptep);
 	int level;
+	int hook_level = ARM64_PGTABLE_LEVEL_L3;
 
 	if (pte_same(pte, entry))
 		return 0;
+
+	if (arm64_pgtable_write_hooks_enabled()) {
+		if (pgsize == mm_page_size(vma->vm_mm))
+			hook_level = ARM64_PGTABLE_LEVEL_L3;
+		else if (pgsize == pmd_size_mm(vma->vm_mm))
+			hook_level = ARM64_PGTABLE_LEVEL_L2;
+#ifndef __PAGETABLE_PMD_FOLDED
+		else if (pgsize == pud_size_mm(vma->vm_mm))
+			hook_level = ARM64_PGTABLE_LEVEL_L1;
+#endif
+		else
+			WARN_ON_ONCE(1);
+	}
 
 	/* only preserve the access flags and write permission */
 	pte_val(entry) &= PTE_RDONLY | PTE_AF | PTE_WRITE | PTE_DIRTY;
@@ -247,7 +261,9 @@ int __ptep_set_access_flags_anysz(struct vm_area_struct *vma,
 		pteval ^= PTE_RDONLY;
 		pteval |= pte_val(entry);
 		pteval ^= PTE_RDONLY;
-		pteval = cmpxchg_relaxed(&pte_val(*ptep), old_pteval, pteval);
+		pteval = arm64_pgtable_cmpxchg_relaxed(&pte_val(*ptep),
+						       old_pteval, pteval,
+						       hook_level);
 	} while (pteval != old_pteval);
 
 	/*

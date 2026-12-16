@@ -65,8 +65,8 @@ static inline pte_t *contpte_align_addr_ptep(struct mm_struct *mm, unsigned long
 	return ptep;
 }
 
-static void contpte_try_unfold_partial(struct mm_struct *mm, unsigned long addr,
-					pte_t *ptep, unsigned int nr)
+void contpte_try_unfold_partial(struct mm_struct *mm, unsigned long addr,
+				pte_t *ptep, unsigned int nr)
 {
 	unsigned int cont_bytes = sizeof(*ptep) * cont_ptes_mm(mm);
 
@@ -101,14 +101,27 @@ static void contpte_convert(struct mm_struct *mm, unsigned long addr,
 	pte = phys_pte_mm(mm, ALIGN_DOWN(pte_phys_mm(mm, pte), cont_pte_size_mm(mm)),
 			  pte_pgprot_mm(mm, pte));
 
-	for (i = 0; i < cont_ptes_mm(mm); i++, ptep++, addr += mm_page_size(mm)) {
-		pte_t ptent = __ptep_get_and_clear(mm, addr, ptep);
+	if (arm64_pgtable_write_hooks_enabled()) {
+		pte_t ptent = __get_and_clear_full_ptes(mm, start_addr,
+							start_ptep,
+							cont_ptes_mm(mm), 0);
 
 		if (pte_dirty(ptent))
 			pte = pte_mkdirty(pte);
-
 		if (pte_young(ptent))
 			pte = pte_mkyoung(pte);
+		addr = start_addr + cont_pte_size_mm(mm);
+		ptep = start_ptep + cont_ptes_mm(mm);
+	} else {
+		for (i = 0; i < cont_ptes_mm(mm); i++, ptep++, addr += mm_page_size(mm)) {
+			pte_t ptent = __ptep_get_and_clear(mm, addr, ptep);
+
+			if (pte_dirty(ptent))
+				pte = pte_mkdirty(pte);
+
+			if (pte_young(ptent))
+				pte = pte_mkyoung(pte);
+		}
 	}
 
 	/*

@@ -75,7 +75,8 @@ void noinstr set_swapper_pgd(pgd_t *pgdp, pgd_t pgd)
 	 * writable in the kernel mapping.
 	 */
 	if (rodata_is_rw) {
-		WRITE_ONCE(*pgdp, pgd);
+		arm64_pgtable_write(&pgd_val(*pgdp), pgd_val(pgd),
+				    arm64_pgtable_root_level());
 		dsb(ishst);
 		isb();
 		return;
@@ -83,7 +84,8 @@ void noinstr set_swapper_pgd(pgd_t *pgdp, pgd_t pgd)
 
 	spin_lock(&swapper_pgdir_lock);
 	fixmap_pgdp = pgd_set_fixmap(__pa_symbol(pgdp));
-	WRITE_ONCE(*fixmap_pgdp, pgd);
+	arm64_pgtable_write(&pgd_val(*fixmap_pgdp), pgd_val(pgd),
+			    arm64_pgtable_root_level());
 	/*
 	 * We need dsb(ishst) here to ensure the page-table-walker sees
 	 * our new entry before set_p?d() returns. The fixmap's
@@ -634,8 +636,17 @@ static int split_pmd(pmd_t *pmdp, pmd_t pmd, gfp_t gfp, bool to_cont)
 	if (to_cont)
 		prot = __pgprot(pgprot_val(prot) | PTE_CONT);
 
-	for (i = 0; i < PTRS_PER_PTE; i++, ptep++, pfn++)
-		__set_pte(ptep, pfn_pte(pfn, prot));
+	if (arm64_pgtable_write_hooks_enabled()) {
+		pte_t first = pfn_pte(pfn, prot);
+
+		__arm64_pgtable_write_range(&pte_val(*ptep), pte_val(first),
+					    PAGE_SIZE, PTRS_PER_PTE,
+					    ARM64_PGTABLE_LEVEL_L3);
+		__set_pte_complete(first);
+	} else {
+		for (i = 0; i < PTRS_PER_PTE; i++, ptep++, pfn++)
+			__set_pte(ptep, pfn_pte(pfn, prot));
+	}
 
 	/*
 	 * Ensure the pte entries are visible to the table walker by the time
@@ -681,8 +692,16 @@ static int split_pud(pud_t *pudp, pud_t pud, gfp_t gfp, bool to_cont)
 	if (to_cont)
 		prot = __pgprot(pgprot_val(prot) | PTE_CONT);
 
-	for (i = 0; i < PTRS_PER_PMD; i++, pmdp++, pfn += step)
-		set_pmd(pmdp, pfn_pmd(pfn, prot));
+	if (arm64_pgtable_write_hooks_enabled()) {
+		pmd_t first = pfn_pmd(pfn, prot);
+
+		__arm64_pgtable_write_range(&pmd_val(*pmdp), pmd_val(first),
+					    PMD_SIZE, PTRS_PER_PMD,
+					    ARM64_PGTABLE_LEVEL_L2);
+	} else {
+		for (i = 0; i < PTRS_PER_PMD; i++, pmdp++, pfn += step)
+			set_pmd(pmdp, pfn_pmd(pfn, prot));
+	}
 
 	/*
 	 * Ensure the pmd entries are visible to the table walker by the time
@@ -2297,7 +2316,29 @@ early_initcall(prevent_memory_remove_init);
 pte_t modify_prot_start_ptes(struct vm_area_struct *vma, unsigned long addr,
 			     pte_t *ptep, unsigned int nr)
 {
-	pte_t pte = get_and_clear_ptes(vma->vm_mm, addr, ptep, nr);
+	struct mm_struct *mm = vma->vm_mm;
+	pte_t pte;
+
+	if (arm64_pgtable_write_hooks_enabled()) {
+#ifdef CONFIG_ARM64_CONTPTE
+		if (nr == 1)
+			contpte_try_unfold(mm, addr, ptep, __ptep_get(ptep));
+		else
+			contpte_try_unfold_partial(mm, addr, ptep, nr);
+#endif
+		if (IS_ENABLED(CONFIG_PAGE_TABLE_CHECK)) {
+			unsigned int i;
+
+			for (i = 0; i < nr; i++)
+				page_table_check_pte_clear(mm, addr + i * mm_page_size(mm),
+							   __ptep_get(ptep + i));
+		}
+		pte = __pte(__arm64_pgtable_modify_prot_start_range(&pte_val(*ptep),
+								    nr,
+								    ARM64_PGTABLE_LEVEL_L3));
+	} else {
+		pte = get_and_clear_ptes(mm, addr, ptep, nr);
+	}
 
 	if (alternative_has_cap_unlikely(ARM64_WORKAROUND_2645198)) {
 		/*
@@ -2305,9 +2346,9 @@ pte_t modify_prot_start_ptes(struct vm_area_struct *vma, unsigned long addr,
 		 * when the permission changes from executable to non-executable
 		 * in cases where cpu is affected with errata #2645198.
 		 */
-		if (pte_accessible(vma->vm_mm, pte) && pte_user_exec(pte))
-			__flush_tlb_range(vma, addr, addr + nr * mm_page_size(vma->vm_mm),
-					  mm_page_size(vma->vm_mm), 3, TLBF_NOWALKCACHE);
+		if (pte_accessible(mm, pte) && pte_user_exec(pte))
+			__flush_tlb_range(vma, addr, addr + nr * mm_page_size(mm),
+					  mm_page_size(mm), 3, TLBF_NOWALKCACHE);
 	}
 
 	return pte;
@@ -2318,11 +2359,81 @@ pte_t ptep_modify_prot_start(struct vm_area_struct *vma, unsigned long addr, pte
 	return modify_prot_start_ptes(vma, addr, ptep, 1);
 }
 
+static void __modify_prot_commit_range(struct mm_struct *mm, unsigned long addr,
+				       pte_t *ptep, pte_t pte, unsigned int nr)
+{
+	unsigned int pages;
+
+	if (arm64_mm_alt_granule(mm))
+		pages = DIV_ROUND_UP((pte_phys_mm(mm, pte) & ~PAGE_MASK) +
+				     ((unsigned long)nr << mm_page_shift(mm)),
+				     PAGE_SIZE);
+	else
+		pages = nr;
+
+	page_table_check_ptes_set(mm, addr, ptep, pte, nr);
+	__sync_cache_and_tags(pte, pages);
+	if (IS_ENABLED(CONFIG_DEBUG_VM)) {
+		pte_t check_pte = pte;
+		unsigned int i;
+
+		for (i = 0; i < nr; i++) {
+			__check_safe_pte_update(mm, ptep + i, check_pte);
+			check_pte = pte_advance_pfn_mm(mm, check_pte, 1);
+		}
+	}
+	__arm64_pgtable_modify_prot_commit_range(&pte_val(*ptep), pte_val(pte),
+						 mm_page_size(mm), nr,
+						 ARM64_PGTABLE_LEVEL_L3);
+	__set_pte_complete(pte);
+}
+
 void modify_prot_commit_ptes(struct vm_area_struct *vma, unsigned long addr,
 			     pte_t *ptep, pte_t old_pte, pte_t pte,
 			     unsigned int nr)
 {
-	set_ptes(vma->vm_mm, addr, ptep, pte, nr);
+	struct mm_struct *mm = vma->vm_mm;
+
+	if (!arm64_pgtable_write_hooks_enabled()) {
+		set_ptes(mm, addr, ptep, pte, nr);
+		return;
+	}
+
+	pte = pte_mknoncont(pte);
+
+#ifdef CONFIG_ARM64_CONTPTE
+	if (mm != &init_mm) {
+		if (nr == 1) {
+			__modify_prot_commit_range(mm, addr, ptep, pte, 1);
+			contpte_try_fold(mm, addr, ptep, pte);
+			return;
+		}
+		{
+			unsigned long end = addr + (nr << mm_page_shift(mm));
+			unsigned long pfn = pte_phys_mm(mm, pte) >> mm_page_shift(mm);
+			pgprot_t prot = pte_pgprot_mm(mm, pte);
+
+			do {
+				unsigned long next = pte_cont_addr_end_mm(mm, addr, end);
+				unsigned int chunk = (next - addr) >> mm_page_shift(mm);
+
+				pte = phys_pte_mm(mm, pfn << mm_page_shift(mm), prot);
+				if (((addr | next | (pfn << mm_page_shift(mm))) &
+				     (cont_pte_size_mm(mm) - 1)) == 0)
+					pte = pte_mkcont(pte);
+				else
+					pte = pte_mknoncont(pte);
+				__modify_prot_commit_range(mm, addr, ptep, pte, chunk);
+				addr = next;
+				ptep += chunk;
+				pfn += chunk;
+			} while (addr != end);
+			return;
+		}
+	}
+#endif
+
+	__modify_prot_commit_range(mm, addr, ptep, pte, nr);
 }
 
 void ptep_modify_prot_commit(struct vm_area_struct *vma, unsigned long addr, pte_t *ptep,
