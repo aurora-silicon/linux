@@ -402,9 +402,18 @@ void cpu_do_switch_mm(phys_addr_t pgd_phys, struct mm_struct *mm)
 {
 	unsigned long ttbr0, ttbr1;
 	unsigned long asid = ASID(mm);
+	unsigned long tg0 = 0;
 
-	if (vmsa_try_switch_user_root(pgd_phys, asid,
-				      system_supports_cnp() && asid)) {
+	if (unlikely(cpu_mm_tg0_mismatch(mm, &tg0))) {
+		if (vmsa_try_switch_user_root_tcr(pgd_phys, asid,
+						  system_supports_cnp() && asid,
+						  TCR_EL1_TG0_MASK, tg0)) {
+			post_ttbr_update_workaround();
+			return;
+		}
+		cpu_set_mm_tg0(mm);
+	} else if (vmsa_try_switch_user_root(pgd_phys, asid,
+					     system_supports_cnp() && asid)) {
 		post_ttbr_update_workaround();
 		return;
 	}
@@ -434,7 +443,6 @@ void cpu_do_switch_mm(phys_addr_t pgd_phys, struct mm_struct *mm)
 	ttbr1 |= FIELD_PREP(TTBRx_EL1_ASID_MASK, asid);
 
 	cpu_set_reserved_ttbr0_nosync();
-	cpu_set_mm_tg0(mm);
 	write_sysreg(ttbr1, ttbr1_el1);
 	write_sysreg(ttbr0, ttbr0_el1);
 	isb();
