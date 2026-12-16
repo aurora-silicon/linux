@@ -2565,6 +2565,20 @@ config ARM64_VMSA_OPS
 
 	  If unsure, say N.
 
+config ARM64_VMSA_OPS_DEBUG
+	bool "VMSA register ops call-counting debug backend"
+	depends on ARM64_VMSA_OPS && DEBUG_FS
+	help
+	  Provide a pass-through arm64_vmsa_ops backend that performs the
+	  direct architectural register writes while counting calls per hook
+	  and exposing the counters under debugfs (arm64_vmsa_ops/stats and
+	  arm64_vmsa_ops/enabled).
+
+	  Enable at boot with arm64_vmsa_ops_debug=1 or toggle at runtime
+	  via debugfs. Intended for verifying hook coverage on hardware.
+
+	  If unsure, say N.
+
 config ARM64_APPLE_SPRR
 	bool "Experimental Apple VHE permission remapping"
 	depends on ARCH_APPLE && ARM64_16K_PAGES && STRICT_KERNEL_RWX
