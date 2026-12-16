@@ -137,6 +137,7 @@ kernel::of_device_table!(
         (of::DeviceId::new(c"apple,agx-t6040"), 0x6040u32),
         (of::DeviceId::new(c"apple,agx-t6041"), 0x6041u32),
         (of::DeviceId::new(c"apple,agx-t8140"), 0x8140u32),
+        (of::DeviceId::new(c"apple,agx-t8142"), 0x8142u32),
         /* Every T6050 GPU node lists one of these (an M5 Max's starts with
          * "apple,agx-g17c"); the ID registers select the board (stock driver.rs:218-224). */
         (of::DeviceId::new(c"apple,agx-t6050"), 0x6050u32),
@@ -300,7 +301,11 @@ impl platform::Driver for AuroraPlatformDriver {
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         let res: Result<Self::Data<'bound>> = (|| {
             let chip_id = *id_info.ok_or(ENODEV)?;
-            let mut spec = chip::lookup_by_id(chip_id).ok_or(ENODEV)?;
+            let mut spec = if chip_id == 0x8142 {
+                chip::select_t8142(crate::shim::of_machine_is_compatible(c"apple,j704"))
+            } else {
+                chip::lookup_by_id(chip_id).ok_or(ENODEV)?
+            };
             let dev = pdev.as_ref();
             let raw_dev = dev.as_raw();
             crate::abi::validate_device_handoff(spec, raw_dev)?;
@@ -325,7 +330,7 @@ impl platform::Driver for AuroraPlatformDriver {
             );
             let pm = PmGuard::attach(
                 raw_dev,
-                spec.has_flag(chip::CHIP_F_CLASSIC_PM),
+                spec.has_flag(chip::CHIP_F_CLASSIC_PM) || spec.is_j813_forms(),
                 spec.has_flag(chip::CHIP_F_PMP_GPU_PREP),
             )?;
 
@@ -364,9 +369,9 @@ impl platform::Driver for AuroraPlatformDriver {
                         ENODEV
                     },
                 )?;
-                chip::select_m5_board(spec);
             }
             if let Some(board) = spec.m5 {
+                chip::select_m5_board(spec);
                 dev_info!(
                     dev,
                     "Aurora GPU: {} (board {}, ID variant {}, {} die(s)): {} clusters x {} cores, {} of {} cores enabled, revision {:#x}\n",
