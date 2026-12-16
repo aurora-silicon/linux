@@ -11196,7 +11196,9 @@ mod tests {
         /* Simulate user_stamp lagging at s1 while fw_stamp already reached s3. */
         let raw_user = (s1 as u32) << 8;
         let raw_fw = (s3 as u32) << 8;
+        eqs!(slot.flight_snapshot() => (3, s3, 0));
         eqs!(slot.retire_hardirq(v27_2_rt::Tier3Runtime::decode_tier3_stamp(raw_user), 100) => 1);
+        eqs!(slot.flight_snapshot() => (2, s3, s1));
         checks!(
             shim::fence_is_signaled(f1.raw()),
             !shim::fence_is_signaled(f2.raw()),
@@ -11207,7 +11209,7 @@ mod tests {
             shim::fence_is_signaled(f2.raw()),
             shim::fence_is_signaled(f3.raw())
         );
-        eqs!(slot.in_flight() => 0);
+        eqs!(slot.flight_snapshot() => (0, s3, s3));
     }
 
     #[test]

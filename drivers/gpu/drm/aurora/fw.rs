@@ -9653,8 +9653,8 @@ impl Firmware {
         for i in 0..(MAX_QIDS as usize) {
             let slots = self.slots.lock();
             if let Some(ent) = slots[i].as_ref() {
-                let in_flight = ent.slot.in_flight();
                 if lost {
+                    let (in_flight, issued, retired) = ent.slot.flight_snapshot();
                     ent.slot.note_fault_hardirq(
                         kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_LOST,
                     );
@@ -9662,8 +9662,8 @@ impl Firmware {
                         told |= 1u64 << (ent.asid & 63);
                         if let Some(dev) = self.dev() {
                             dev_warn!(dev,
-                                "GPU work of a client failed ({:?}, asid {}, {} commands in flight on event {}); the client sees a lost device\n",
-                                err, ent.asid, in_flight, i,
+                                "GPU work of a client failed ({:?}, asid {}, {} commands in flight on event {}, issued stamp {}, retired stamp {}); the client sees a lost device\n",
+                                err, ent.asid, in_flight, i, issued, retired,
                             );
                         }
                     }
