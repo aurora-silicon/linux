@@ -486,6 +486,7 @@ alternative_else_nop_endif
 SYM_FUNC_END(secondary_startup)
 
 	.text
+	.pushsection ".cpuinit.text", "ax"
 SYM_FUNC_START_LOCAL(__secondary_switched)
 	mov	x0, x20
 	bl	set_cpu_boot_mode_flag
@@ -517,6 +518,7 @@ SYM_FUNC_START_LOCAL(__secondary_too_slow)
 	wfi
 	b	__secondary_too_slow
 SYM_FUNC_END(__secondary_too_slow)
+	.popsection
 
 /*
  * Sets the __boot_cpu_mode flag depending on the CPU boot mode passed

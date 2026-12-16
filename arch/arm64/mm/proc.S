@@ -129,6 +129,7 @@ SYM_FUNC_END(cpu_do_suspend)
  *
  * x0: Address of context pointer
  */
+	.pushsection ".cpuinit.text", "ax"
 SYM_FUNC_START(cpu_do_resume)
 	ldp	x2, x3, [x0]
 	ldp	x4, x5, [x0, #16]
@@ -187,6 +188,7 @@ alternative_else_nop_endif
 	isb
 	ret
 SYM_FUNC_END(cpu_do_resume)
+	.popsection
 #endif
 
 	.pushsection ".idmap.text", "a"
