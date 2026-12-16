@@ -10,15 +10,29 @@
 #include <linux/jump_label.h>
 #include <linux/types.h>
 
-/* ABI v1.4+ constants matching Aura's src/gl2_ptmon_abi.h (up to v1.7) */
+/* ABI v1.4+ constants matching Aura's src/gl2_ptmon_abi.h (up to v1.8) */
 #define GL2_PT_ABI_MIN_VERSION		0x00010004U
 #define GL2_PT_ABI_V1_6			0x00010006U
+#define GL2_PT_ABI_V1_8			0x00010008U
 #define GL2_PT_MAX_CPUS			32U
 #define GL2_PT_DIAG_OP_SLOTS		32U
 #define GL2_PT_DIAG_MAGIC		0x474c3244U /* "GL2D" */
 #define GL2_PT_DIAG_RO_OFF		0x4000U
+#define GL2_PT_DIAG_RESET_OFF		10304U
+#define GL2_PT_DIAG_V1_7_SIZE		GL2_PT_DIAG_RESET_OFF
 #define GL2_PT_BREADCRUMB_OP_MASK	0xFFFFULL
 #define GL2_PT_BREADCRUMB_SEQ_SHIFT	16U
+
+#define GL2_PT_RESET_ST_MASK		0xFFULL
+#define GL2_PT_RESET_ST_NONE		0U
+#define GL2_PT_RESET_ST_WAITING		1U
+#define GL2_PT_RESET_ST_PREP_MMU	2U
+#define GL2_PT_RESET_ST_TRAMPOLINE	3U
+#define GL2_PT_RESET_ST_IN_GL2		4U
+#define GL2_PT_RESET_ST_ARMED		5U
+#define GL2_PT_RESET_ST_FAILED		0x80U
+#define GL2_PT_RESET_REASON_SHIFT	8U
+#define GL2_PT_RESET_DETAIL_SHIFT	16U
 
 #define GL2_PT_CRASH_MAGIC		0x474c3243U /* "GL2C" */
 #define GL2_PT_CRASH_VERSION		1U
@@ -221,6 +235,13 @@ struct gl2_pt_cpu_diag {
 
 static_assert(sizeof(struct gl2_pt_cpu_diag) == 320);
 
+struct gl2_pt_cpu_reset_diag {
+	u64 status;
+	u64 mpidr;
+};
+
+static_assert(sizeof(struct gl2_pt_cpu_reset_diag) == 16);
+
 struct gl2_pt_diag_view {
 	u32 magic;
 	u32 abi_version;
@@ -230,9 +251,11 @@ struct gl2_pt_diag_view {
 	u32 cpu_stride;
 	u64 reserved[5];
 	struct gl2_pt_cpu_diag cpus[GL2_PT_MAX_CPUS];
+	struct gl2_pt_cpu_reset_diag cpu_reset[GL2_PT_MAX_CPUS];
 };
 
-static_assert(sizeof(struct gl2_pt_diag_view) == 10304);
+static_assert(offsetof(struct gl2_pt_diag_view, cpu_reset) == GL2_PT_DIAG_RESET_OFF);
+static_assert(sizeof(struct gl2_pt_diag_view) == 10816);
 
 struct gl2_pt_crash_record {
 	u32 magic;
@@ -369,12 +392,14 @@ u64 apple_gl2_ptmon_tcr_set_only_mask(void);
 u64 apple_gl2_ptmon_sctlr_mutable_mask(void);
 u64 apple_gl2_ptmon_sctlr_clr_only_mask(void);
 const struct gl2_pt_diag_view *apple_gl2_ptmon_diag_view(void);
+bool apple_gl2_ptmon_has_reset_diag(void);
 const struct gl2_pt_crash_record *apple_gl2_ptmon_crash_record(void);
 void apple_gl2_ptmon_read_kstats(struct apple_gl2_ptmon_kstats *total);
 void apple_gl2_ptmon_read_last_refusal(struct apple_gl2_ptmon_refusal *out);
 const char *apple_gl2_ptmon_op_name(u32 slot);
 const char *apple_gl2_ptmon_vec_name(u32 vector_slot);
 const char *apple_gl2_ptmon_abort_name(u32 check_failed);
+const char *apple_gl2_ptmon_reset_st_name(u32 status_byte);
 const struct apple_gl2_ptmon_trace *apple_gl2_ptmon_get_trace(void);
 const char *apple_gl2_ptmon_stage_name(enum apple_gl2_ptmon_stage stage);
 const char *apple_gl2_ptmon_step_name(enum apple_gl2_ptmon_step_id step);

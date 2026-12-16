@@ -66,6 +66,7 @@ static u64 ptmon_sctlr_mutable_mask __ro_after_init;
 static u64 ptmon_sctlr_set_only_mask __ro_after_init;
 static u64 ptmon_sctlr_clr_only_mask __ro_after_init;
 static const struct gl2_pt_diag_view *ptmon_diag_view __ro_after_init;
+static u64 ptmon_diag_size __ro_after_init;
 static const struct gl2_pt_crash_record *ptmon_crash_rec __ro_after_init;
 
 struct apple_gl2_ptmon_cpu_vmsa {
@@ -322,6 +323,26 @@ const char *apple_gl2_ptmon_abort_name(u32 check_failed)
 	}
 }
 
+const char *apple_gl2_ptmon_reset_st_name(u32 status_byte)
+{
+	switch (status_byte & ~GL2_PT_RESET_ST_FAILED) {
+	case GL2_PT_RESET_ST_NONE:
+		return "NONE";
+	case GL2_PT_RESET_ST_WAITING:
+		return "WAITING";
+	case GL2_PT_RESET_ST_PREP_MMU:
+		return "PREP_MMU";
+	case GL2_PT_RESET_ST_TRAMPOLINE:
+		return "TRAMPOLINE";
+	case GL2_PT_RESET_ST_IN_GL2:
+		return "IN_GL2";
+	case GL2_PT_RESET_ST_ARMED:
+		return "ARMED";
+	default:
+		return "unknown";
+	}
+}
+
 static const char *const ptmon_stage_names[] = {
 	[APPLE_GL2_PTMON_STAGE_NONE]	= "none",
 	[APPLE_GL2_PTMON_STAGE_PROBE]	= "probe",
@@ -415,6 +436,12 @@ u64 apple_gl2_ptmon_sctlr_clr_only_mask(void)
 const struct gl2_pt_diag_view *apple_gl2_ptmon_diag_view(void)
 {
 	return ptmon_diag_view;
+}
+
+bool apple_gl2_ptmon_has_reset_diag(void)
+{
+	return ptmon_diag_view &&
+	       ptmon_diag_size >= sizeof(struct gl2_pt_diag_view);
 }
 
 const struct gl2_pt_crash_record *apple_gl2_ptmon_crash_record(void)
@@ -633,6 +660,31 @@ int apple_gl2_ptmon_set_user_perm(u64 perm)
 					 perm, 0, 0, 0, 0).rc;
 }
 
+static void ptmon_log_cpu_reset_diag(unsigned int cpu, const char *ctx)
+{
+	const struct gl2_pt_diag_view *dv = ptmon_diag_view;
+	u64 status, mpidr, detail;
+	u32 st_byte, reason;
+
+	if (!apple_gl2_ptmon_has_reset_diag() || cpu >= GL2_PT_MAX_CPUS)
+		return;
+	if (READ_ONCE(dv->magic) != GL2_PT_DIAG_MAGIC ||
+	    cpu >= READ_ONCE(dv->max_cpus))
+		return;
+
+	status = READ_ONCE(dv->cpu_reset[cpu].status);
+	mpidr = READ_ONCE(dv->cpu_reset[cpu].mpidr);
+	st_byte = (u32)(status & GL2_PT_RESET_ST_MASK);
+	reason = (u32)((status >> GL2_PT_RESET_REASON_SHIFT) & 0xFFULL);
+	detail = status >> GL2_PT_RESET_DETAIL_SHIFT;
+
+	pr_err("CPU%u: %s reset_diag: status=%#llx stage=%s%s reason=%u(%s) detail=%#llx mpidr=%#llx\n",
+	       cpu, ctx, status, apple_gl2_ptmon_reset_st_name(st_byte),
+	       (st_byte & GL2_PT_RESET_ST_FAILED) ? "+FAILED" : "",
+	       reason, reason ? apple_gl2_ptmon_abort_name(reason) : "none",
+	       detail, mpidr);
+}
+
 int apple_gl2_ptmon_set_cpu_start(unsigned int cpu,
 				  const struct gl2_pt_cpu_start_req *req)
 {
@@ -650,6 +702,8 @@ int apple_gl2_ptmon_set_cpu_start(unsigned int cpu,
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_SET_CPU_START, cpu,
 				   __pa_symbol(&ptmon_start_reqs[cpu]),
 				   0, 0, 0);
+	if (unlikely(ret.rc < 0))
+		ptmon_log_cpu_reset_diag(cpu, "SET_CPU_START failed");
 	return (int)ret.rc;
 }
 
@@ -1025,6 +1079,8 @@ static void ptmon_cpu_boot_timeout(unsigned int cpu)
 	       ptmon_start_reqs[cpu].sctlr_el1,
 	       ptmon_start_reqs[cpu].entry_va);
 
+	ptmon_log_cpu_reset_diag(cpu, "secondary timeout");
+
 	if (cr && READ_ONCE(cr->magic) == GL2_PT_CRASH_MAGIC &&
 	    READ_ONCE(cr->seq))
 		ptmon_dump_crash_record(cr, "secondary timeout crash_record");
@@ -1090,6 +1146,8 @@ static int ptmon_cpu_ops_boot(unsigned int cpu)
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_SET_CPU_START, cpu,
 				   __pa_symbol(&ptmon_start_reqs[cpu]),
 				   0, 0, 0);
+	if (unlikely(ret.rc < 0))
+		ptmon_log_cpu_reset_diag(cpu, "SET_CPU_START failed");
 	return (int)ret.rc;
 }
 
@@ -1544,14 +1602,16 @@ static int __init apple_gl2_ptmon_early_init(void)
 	if ((ptmon_features & GL2_PT_FEAT_DIAG) &&
 	    !ptmon_get_cap(GL2_PT_CAP_DIAG_RO_OFF, &diag_off) &&
 	    !ptmon_get_cap(GL2_PT_CAP_DIAG_RO_SIZE, &diag_size) &&
-	    diag_size >= sizeof(struct gl2_pt_diag_view) &&
+	    diag_size >= GL2_PT_DIAG_V1_7_SIZE &&
 	    diag_off <= GL2_FTPM_RO_SIZE &&
 	    diag_size <= GL2_FTPM_RO_SIZE - diag_off) {
 		const struct gl2_pt_diag_view *dv =
 			(const struct gl2_pt_diag_view *)(va_base + GL2_FTPM_RO_OFF + diag_off);
 
-		if (dv->magic == GL2_PT_DIAG_MAGIC)
+		if (dv->magic == GL2_PT_DIAG_MAGIC) {
 			ptmon_diag_view = dv;
+			ptmon_diag_size = diag_size;
+		}
 	}
 
 	if ((ptmon_features & GL2_PT_FEAT_CRASH_REC) &&

@@ -119,6 +119,43 @@ static void ptmon_info_show_breadcrumbs(struct seq_file *m,
 	}
 }
 
+static void ptmon_info_show_cpu_reset(struct seq_file *m,
+				      const struct gl2_pt_diag_view *dv)
+{
+	u32 max_cpus, cpu;
+	bool any = false;
+
+	if (!apple_gl2_ptmon_has_reset_diag() ||
+	    READ_ONCE(dv->magic) != GL2_PT_DIAG_MAGIC)
+		return;
+
+	max_cpus = min_t(u32, READ_ONCE(dv->max_cpus), GL2_PT_MAX_CPUS);
+	for (cpu = 0; cpu < max_cpus; cpu++) {
+		u64 status = READ_ONCE(dv->cpu_reset[cpu].status);
+		u64 mpidr = READ_ONCE(dv->cpu_reset[cpu].mpidr);
+		u32 st_byte, reason;
+		u64 detail;
+
+		if (!status && !mpidr)
+			continue;
+
+		any = true;
+		st_byte = (u32)(status & GL2_PT_RESET_ST_MASK);
+		reason = (u32)((status >> GL2_PT_RESET_REASON_SHIFT) & 0xFFULL);
+		detail = status >> GL2_PT_RESET_DETAIL_SHIFT;
+
+		seq_printf(m, "cpu%u.reset: status=%#llx stage=%s%s reason=%u(%s) detail=%#llx mpidr=%#llx\n",
+			   cpu, status,
+			   apple_gl2_ptmon_reset_st_name(st_byte),
+			   (st_byte & GL2_PT_RESET_ST_FAILED) ? "+FAILED" : "",
+			   reason,
+			   reason ? apple_gl2_ptmon_abort_name(reason) : "none",
+			   detail, mpidr);
+	}
+	if (!any)
+		seq_puts(m, "cpu_reset: none\n");
+}
+
 static int ptmon_info_show(struct seq_file *m, void *v)
 {
 	u32 ver = apple_gl2_ptmon_abi_version();
@@ -163,6 +200,8 @@ static int ptmon_info_show(struct seq_file *m, void *v)
 	seq_printf(m, "sctlr_clr_only_mask: %#llx\n",
 		   apple_gl2_ptmon_sctlr_clr_only_mask());
 	seq_printf(m, "monitor_diag_view: %s\n", dv ? "present" : "absent");
+	seq_printf(m, "monitor_reset_diag: %s\n",
+		   apple_gl2_ptmon_has_reset_diag() ? "present" : "absent");
 	seq_printf(m, "monitor_crash_record: %s\n", cr ? "present" : "absent");
 
 	for (i = 0; i < PTMON_STEP_COUNT; i++) {
@@ -199,6 +238,7 @@ static int ptmon_info_show(struct seq_file *m, void *v)
 
 	ptmon_info_show_crash(m, cr);
 	ptmon_info_show_breadcrumbs(m, dv);
+	ptmon_info_show_cpu_reset(m, dv);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(ptmon_info);
