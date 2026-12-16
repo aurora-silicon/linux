@@ -61,8 +61,8 @@
 #include <asm/arch_timer.h>
 #endif
 
-#if IS_REACHABLE(CONFIG_APPLE_PMP)
 #include <linux/soc/apple/pmp.h>
+#if IS_REACHABLE(CONFIG_APPLE_PMP)
 #include <linux/soc/apple/pmp-display.h>
 #endif
 #include <linux/soc/apple/pmp-report.h>
