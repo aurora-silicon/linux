@@ -155,6 +155,12 @@ struct arm64_pgtable_batch_entry {
  *               must not sleep, acquire non-raw locks, wake tasks, or call
  *               synchronous printk()/WARN*() (use printk_deferred() if
  *               reporting diagnostics).
+ * @clear_batch: Optional; atomically clear a contiguous run of @nr entries
+ *               (1 <= @nr <= %ARM64_PGTABLE_BATCH_MAX) starting at @slot at
+ *               @level, writing each slot's atomic pre-clear descriptor value
+ *               into @old_vals[i]. Bounded to a single page table. Providing
+ *               this enables batched file-backed PTE clearing in zap paths
+ *               without losing accessed/dirty bits.
  * @table_alloc: Optional; called when a 2^@order page allocation at physical
  *               address @pa becomes a page-table page at hardware level @level.
  * @table_free: Optional; called before a 2^@order page-table allocation at
@@ -189,6 +195,8 @@ struct arm64_pgtable_write_ops {
 					 unsigned long caller);
 	void (*write_batch)(const struct arm64_pgtable_batch_entry *entries,
 			    unsigned int nr, unsigned long caller);
+	void (*clear_batch)(ptval_t *slot, ptval_t *old_vals, unsigned int nr,
+			    int level, unsigned long caller);
 	void (*table_alloc)(phys_addr_t pa, unsigned int order, int level,
 			    unsigned long caller);
 	void (*table_free)(phys_addr_t pa, unsigned int order,
@@ -199,6 +207,7 @@ struct arm64_pgtable_write_ops {
 
 DECLARE_STATIC_KEY_FALSE(arm64_pgtable_write_hooks_key);
 DECLARE_STATIC_KEY_FALSE(arm64_pgtable_write_batch_key);
+DECLARE_STATIC_KEY_FALSE(arm64_pgtable_clear_batch_key);
 DECLARE_PER_CPU(unsigned int, arm64_pgtable_batch_nr);
 DECLARE_STATIC_KEY_FALSE(arm64_pgtable_no_table_attrs_key);
 DECLARE_STATIC_KEY_FALSE(arm64_pgtable_no_cont_bit_key);
@@ -231,6 +240,8 @@ void __arm64_pgtable_modify_prot_commit_range(ptval_t *slot, ptval_t val,
 					      enum arm64_pgtable_batch_op op);
 void __arm64_pgtable_flush_batch(void);
 void __arm64_pgtable_flush_if_queued(const ptval_t *slot, unsigned int nr);
+void __arm64_pgtable_clear_batch(ptval_t *slot, ptval_t *old_vals,
+				 unsigned int nr, int level);
 void __arm64_pgtable_page_alloc(phys_addr_t pa, unsigned int order, int level);
 void __arm64_pgtable_page_free(phys_addr_t pa, unsigned int order);
 void __arm64_pgtable_page_free_if_marked(phys_addr_t pa, unsigned int order);
@@ -254,6 +265,17 @@ static __always_inline bool arm64_pgtable_write_hooks_enabled(void)
 static __always_inline bool arm64_pgtable_write_batch_enabled(void)
 {
 	return static_branch_unlikely(&arm64_pgtable_write_batch_key);
+}
+
+/**
+ * arm64_pgtable_clear_batch_enabled() - Check whether batched clear-and-read
+ * is active for the registered backend.
+ *
+ * Return: %true if a backend providing @clear_batch is active.
+ */
+static __always_inline bool arm64_pgtable_clear_batch_enabled(void)
+{
+	return static_branch_unlikely(&arm64_pgtable_clear_batch_key);
 }
 
 /**
@@ -530,6 +552,18 @@ static __always_inline bool arm64_pgtable_write_hooks_enabled(void)
 static __always_inline bool arm64_pgtable_write_batch_enabled(void)
 {
 	return false;
+}
+
+static __always_inline bool arm64_pgtable_clear_batch_enabled(void)
+{
+	return false;
+}
+
+static __always_inline void __arm64_pgtable_clear_batch(ptval_t *slot,
+							ptval_t *old_vals,
+							unsigned int nr,
+							int level)
+{
 }
 
 static __always_inline void __arm64_pgtable_flush_batch(void)

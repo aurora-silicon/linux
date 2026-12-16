@@ -2221,6 +2221,36 @@ static inline void clear_young_dirty_ptes(struct vm_area_struct *vma,
 
 #endif /* CONFIG_ARM64_CONTPTE */
 
+#ifdef CONFIG_ARM64_PGTABLE_WRITE_HOOKS
+#define arch_can_batch_clear_ptes arch_can_batch_clear_ptes
+static __always_inline bool arch_can_batch_clear_ptes(void)
+{
+	return arm64_pgtable_clear_batch_enabled();
+}
+
+#define get_and_clear_full_ptes_batch get_and_clear_full_ptes_batch
+static inline void get_and_clear_full_ptes_batch(struct mm_struct *mm,
+				unsigned long addr, pte_t *ptep,
+				pte_t *old_ptes, unsigned int nr, int full)
+{
+#ifdef CONFIG_ARM64_CONTPTE
+	if (nr == 1)
+		contpte_try_unfold(mm, addr, ptep, __ptep_get(ptep));
+	else
+		contpte_try_unfold_partial(mm, addr, ptep, nr);
+#endif
+	__arm64_pgtable_clear_batch(&pte_val(*ptep), (ptval_t *)old_ptes,
+				    nr, ARM64_PGTABLE_LEVEL_L3);
+	if (IS_ENABLED(CONFIG_PAGE_TABLE_CHECK)) {
+		unsigned int i;
+
+		for (i = 0; i < nr; i++)
+			page_table_check_pte_clear(mm, addr + i * PAGE_SIZE,
+						   old_ptes[i]);
+	}
+}
+#endif /* CONFIG_ARM64_PGTABLE_WRITE_HOOKS */
+
 #endif /* !__ASSEMBLER__ */
 
 #endif /* __ASM_PGTABLE_H */

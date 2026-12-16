@@ -31,6 +31,8 @@ DEFINE_STATIC_KEY_FALSE(arm64_pgtable_write_hooks_key);
 EXPORT_SYMBOL_GPL(arm64_pgtable_write_hooks_key);
 DEFINE_STATIC_KEY_FALSE(arm64_pgtable_write_batch_key);
 EXPORT_SYMBOL_GPL(arm64_pgtable_write_batch_key);
+DEFINE_STATIC_KEY_FALSE(arm64_pgtable_clear_batch_key);
+EXPORT_SYMBOL_GPL(arm64_pgtable_clear_batch_key);
 DEFINE_STATIC_KEY_FALSE(arm64_pgtable_no_table_attrs_key);
 EXPORT_SYMBOL_GPL(arm64_pgtable_no_table_attrs_key);
 DEFINE_STATIC_KEY_FALSE(arm64_pgtable_no_cont_bit_key);
@@ -274,6 +276,8 @@ int arm64_pgtable_write_hooks_register(const struct arm64_pgtable_write_ops *ops
 	static_branch_enable(&arm64_pgtable_write_hooks_key);
 	if (ops->write_batch)
 		static_branch_enable(&arm64_pgtable_write_batch_key);
+	if (ops->clear_batch)
+		static_branch_enable(&arm64_pgtable_clear_batch_key);
 	return 0;
 }
 
@@ -699,6 +703,41 @@ ptval_t __arm64_pgtable_clear_range(ptval_t *slot, unsigned int nr, int level)
 	return pgtable_clear_range_fallback(slot, nr, level, _RET_IP_);
 }
 EXPORT_SYMBOL_GPL(__arm64_pgtable_clear_range);
+
+void __arm64_pgtable_clear_batch(ptval_t *slot, ptval_t *old_vals,
+				 unsigned int nr, int level)
+{
+	unsigned int i;
+
+	if (unlikely(!nr))
+		return;
+
+	if (arm64_pgtable_write_batch_enabled()) {
+		if (level < ARM64_PGTABLE_LEVEL_L3)
+			pgtable_batch_flush_now(_RET_IP_);
+		else
+			pgtable_batch_flush_if_queued_at(slot, nr, _RET_IP_);
+	}
+
+	if (pgtable_write_ops->clear_batch) {
+		while (nr) {
+			unsigned int chunk = min_t(unsigned int, nr,
+						   ARM64_PGTABLE_BATCH_MAX);
+
+			pgtable_write_ops->clear_batch(slot, old_vals, chunk,
+						       level, _RET_IP_);
+			slot += chunk;
+			old_vals += chunk;
+			nr -= chunk;
+		}
+		return;
+	}
+
+	for (i = 0; i < nr; i++)
+		old_vals[i] = pgtable_write_ops->xchg_entry(slot + i, 0, level,
+							    _RET_IP_);
+}
+EXPORT_SYMBOL_GPL(__arm64_pgtable_clear_batch);
 
 void __arm64_pgtable_wrprotect_range(ptval_t *slot, unsigned int nr, int level)
 {

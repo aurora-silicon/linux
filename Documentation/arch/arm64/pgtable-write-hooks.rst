@@ -355,3 +355,24 @@ The per-CPU queue is flushed at every ordering boundary:
    ``__set_fixmap()`` in ``ghes_iounmap_irq()`` or RCU table-free callbacks)
    bypass the queue completely and execute synchronously, preventing re-entrant
    corruption of a task's in-progress queue.
+
+Batched Clear-and-Return-Old (File-Backed Zap)
+----------------------------------------------
+
+Anonymous page zaps discard accessed/dirty state via ``clear_full_ptes()``
+(queued into ``write_batch``), whereas file-backed zaps in
+``zap_present_ptes()`` must inspect each cleared PTE's exact accessed and dirty
+bits for ``folio_mark_accessed()`` and ``folio_mark_dirty()``. For order-0
+file folios (such as executable text and shared libraries), ``folio_pte_batch()``
+stops at ``nr == 1`` whenever adjacent PTEs map distinct folios.
+
+When a backend provides ``struct arm64_pgtable_write_ops::clear_batch``, the
+hook layer enables ``arm64_pgtable_clear_batch_key`` and arm64 overrides
+``arch_can_batch_clear_ptes()`` and ``get_and_clear_full_ptes_batch()``.
+``zap_present_ptes()`` pre-scans up to 32 consecutive present order-0
+file-backed PTEs in the same L3 table (256-byte ``old_ptes[]`` buffer on a
+``noinline`` leaf frame, bounded by current ``mmu_gather`` batch room so
+``delayed_rmap`` never spans extra batches), calls ``clear_batch()`` once to
+atomically exchange each slot with 0 and return all pre-clear values in
+``old_vals[]``, and then feeds each returned descriptor into the shared
+``__zap_present_folio_ptes()`` accounting path.

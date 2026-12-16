@@ -2140,18 +2140,21 @@ zap_install_uffd_wp_if_needed(struct vm_area_struct *vma,
 	return cond_install_uffd_wp_ptes(vma, addr, pte, pteval, nr);
 }
 
-static __always_inline void zap_present_folio_ptes(struct mmu_gather *tlb,
+static __always_inline void __zap_present_folio_ptes(struct mmu_gather *tlb,
 		struct vm_area_struct *vma, struct folio *folio,
 		struct page *page, pte_t *pte, pte_t ptent, unsigned int nr,
 		unsigned long addr, struct zap_details *details, int *rss,
-		bool *force_flush, bool *force_break, bool *any_skipped)
+		bool *force_flush, bool *force_break, bool *any_skipped,
+		bool cleared)
 {
 	struct mm_struct *mm = tlb->mm;
 	unsigned int nr_native = nr * mm_pte_native_pages(mm);
 	bool delay_rmap = false;
 
 	if (!folio_test_anon(folio)) {
-		ptent = get_and_clear_full_ptes(mm, addr, pte, nr, tlb->fullmm);
+		if (!cleared)
+			ptent = get_and_clear_full_ptes(mm, addr, pte, nr,
+							tlb->fullmm);
 		mm_subpage_file_map_del(vma, pte_phys_mm(mm, ptent));
 		if (pte_dirty(ptent)) {
 			folio_mark_dirty(folio);
@@ -2165,12 +2168,14 @@ static __always_inline void zap_present_folio_ptes(struct mmu_gather *tlb,
 		rss[mm_counter(folio)] -= nr;
 	} else {
 		/* We don't need up-to-date accessed/dirty bits. */
-		clear_full_ptes(mm, addr, pte, nr, tlb->fullmm);
+		if (!cleared)
+			clear_full_ptes(mm, addr, pte, nr, tlb->fullmm);
 		rss[MM_ANONPAGES] -= nr;
 	}
 	/* Checking a single PTE in a batch is sufficient. */
 	arch_check_zapped_pte(vma, ptent);
-	tlb_remove_tlb_entries(tlb, pte, nr, addr);
+	if (!cleared)
+		tlb_remove_tlb_entries(tlb, pte, nr, addr);
 	if (unlikely(userfaultfd_pte_wp(vma, ptent)))
 		*any_skipped = zap_install_uffd_wp_if_needed(vma, addr, pte,
 							     nr, details, ptent);
@@ -2186,6 +2191,17 @@ static __always_inline void zap_present_folio_ptes(struct mmu_gather *tlb,
 		*force_flush = true;
 		*force_break = true;
 	}
+}
+
+static __always_inline void zap_present_folio_ptes(struct mmu_gather *tlb,
+		struct vm_area_struct *vma, struct folio *folio,
+		struct page *page, pte_t *pte, pte_t ptent, unsigned int nr,
+		unsigned long addr, struct zap_details *details, int *rss,
+		bool *force_flush, bool *force_break, bool *any_skipped)
+{
+	__zap_present_folio_ptes(tlb, vma, folio, page, pte, ptent, nr, addr,
+				 details, rss, force_flush, force_break,
+				 any_skipped, false);
 }
 
 #ifdef CONFIG_MM_SUBPAGE
@@ -2263,6 +2279,69 @@ static int zap_present_subpage_batch(struct mmu_gather *tlb,
 }
 #endif
 
+#define ZAP_FILE_BATCH_MAX	32
+
+static noinline int zap_present_file_ptes_batch(struct mmu_gather *tlb,
+		struct vm_area_struct *vma, pte_t *pte, pte_t ptent,
+		unsigned int max_nr, unsigned long addr,
+		struct zap_details *details, int *rss, bool *force_flush,
+		bool *force_break, bool *any_skipped)
+{
+	struct mm_struct *mm = tlb->mm;
+	pte_t old_ptes[ZAP_FILE_BATCH_MAX];
+	unsigned int limit, nr, i;
+
+	limit = min_t(unsigned int, max_nr, ZAP_FILE_BATCH_MAX);
+	limit = tlb_folio_batch_room(tlb, limit, 1);
+	if (limit <= 1)
+		return 0;
+
+	/*
+	 * Pre-scan consecutive present order-0 file-backed PTEs in the same
+	 * L3 table under PTL. Order-0 folios never carry PTE_CONT, so each
+	 * slot can be atomically exchanged with 0 and accounted individually
+	 * through __zap_present_folio_ptes() from old_ptes[i] with exact
+	 * accessed/dirty semantics.
+	 */
+	for (nr = 1; nr < limit; nr++) {
+		unsigned long cur_addr = addr + nr * PAGE_SIZE;
+		pte_t cur = ptep_get(pte + nr);
+		struct page *p;
+		struct folio *f;
+
+		if (!pte_present(cur) || userfaultfd_pte_wp(vma, cur))
+			break;
+		p = vm_normal_page(vma, cur_addr, cur);
+		if (!p)
+			break;
+		f = page_folio(p);
+		if (folio_test_anon(f) || folio_test_large(f) ||
+		    !should_zap_folio(details, f))
+			break;
+	}
+
+	if (nr <= 1)
+		return 0;
+
+	get_and_clear_full_ptes_batch(mm, addr, pte, old_ptes, nr, tlb->fullmm);
+	tlb_remove_tlb_entries(tlb, pte, nr, addr);
+
+	for (i = 0; i < nr; i++) {
+		unsigned long cur_addr = addr + i * PAGE_SIZE;
+		pte_t cur = old_ptes[i];
+		struct page *p = vm_normal_page(vma, cur_addr, cur);
+
+		if (WARN_ON_ONCE(!p))
+			continue;
+		__zap_present_folio_ptes(tlb, vma, page_folio(p), p, pte + i,
+					 cur, 1, cur_addr, details, rss,
+					 force_flush, force_break, any_skipped,
+					 true);
+	}
+
+	return nr;
+}
+
 /*
  * Zap or skip at least one present PTE, trying to batch-process subsequent
  * PTEs that map consecutive pages of the same folio.
@@ -2316,6 +2395,17 @@ static inline int zap_present_ptes(struct mmu_gather *tlb,
 		max_nr = 1;
 	}
 #endif
+
+	if (arch_can_batch_clear_ptes() && max_nr > 1 &&
+	    !folio_test_anon(folio) && !folio_test_large(folio) &&
+	    !userfaultfd_pte_wp(vma, ptent)) {
+		nr = zap_present_file_ptes_batch(tlb, vma, pte, ptent, max_nr,
+						 addr, details, rss,
+						 force_flush, force_break,
+						 any_skipped);
+		if (nr)
+			return nr;
+	}
 
 	/*
 	 * Make sure that the common "small folio" case is as fast as possible
