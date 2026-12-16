@@ -10095,11 +10095,10 @@ mod tests {
         assert!(classic_compute_is_long(25_000, base, base + 50_000_000));
         assert!(classic_compute_is_long(50_000, base, base));
 
-        /* Chip capability flag: T6030 permits same-VM overlap, T8132 separates them. */
-        let t6030 = ok!(chip::lookup_by_id(0x6030));
-        let t8132 = ok!(chip::lookup_by_id(0x8132));
-        assert!(t6030.has_flag(chip::CHIP_F_RENDER_BESIDE_LONG_COMPUTE));
-        assert!(!t8132.has_flag(chip::CHIP_F_RENDER_BESIDE_LONG_COMPUTE));
+        // Cover all four Classic policies carried over from drm/asahi.
+        for (id, overlap) in [(0x6030, true), (0x6031, true), (0x8122, false), (0x8132, false)] {
+            assert_eq!(ok!(chip::lookup_by_id(id)).render_beside_long_compute, overlap);
+        }
     }
 
     #[test]

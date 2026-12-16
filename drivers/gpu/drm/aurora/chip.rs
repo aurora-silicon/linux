@@ -106,10 +106,6 @@ pub(crate) const CHIP_F_T6040_CAL: u32 = 1 << 27;
 pub(crate) const CHIP_F_ZLS_DEPTH_ONLY: u32 = 1 << 28;
 /// Renders participate in cross-queue firmware waits (`T6041` and M5).
 pub(crate) const CHIP_F_RENDER_CROSS_WAITS: u32 = 1 << 29;
-/// Classic: a VM's renders may run concurrently with its own long compute dispatches
-/// (stock `Config::render_beside_long_compute`, linux#5575 / linux#5589). Left unset on parts
-/// where same-VM render + long compute loses the device (T8132, T8122).
-pub(crate) const CHIP_F_RENDER_BESIDE_LONG_COMPUTE: u32 = 1 << 30;
 
 /// Where the Classic 27.2 firmware that powers the GPU off while idle records on the PPL handoff
 /// page whether it is powered, under the handoff lock (stock g16/hw.rs:1155-1159).
@@ -475,6 +471,9 @@ pub(crate) struct ChipSpec {
     /// on two pipes at once stalls one of them and firmware recovers the GPU about half a second
     /// later (linux#5416); stock's `MAX_VM_COMPUTE_PIPES`, 2, on the T8132. 0 for SKSM.
     pub(crate) vm_compute_pipes: u8,
+    /// Whether a render can overlap a long compute dispatch in the same VM.
+    /// Matches the Classic scheduler policy in drm/asahi/g16/hw.rs.
+    pub(crate) render_beside_long_compute: bool,
     pub(crate) max_power_budget: u32,
     pub(crate) vm_start: u64,
     pub(crate) vm_end: u64,
@@ -1440,6 +1439,11 @@ pub(crate) fn select_m5_board(spec: &ChipSpec) {
 }
 
 impl ChipSpec {
+    const fn with_render_beside_long_compute(mut self) -> Self {
+        self.render_beside_long_compute = true;
+        self
+    }
+
     pub(crate) const fn with_sleep_prepare(mut self, sram: SleepSram) -> Self {
         self.sleep_stop = SleepStop::Prepare;
         self.sleep_sram = Some(sram);
@@ -2215,6 +2219,7 @@ const fn classic_42(
         max_tile_buffer_bytes: max_tile,
         max_mesh_workgroups: classic.max_mesh_workgroups,
         vm_compute_pipes,
+        render_beside_long_compute: false,
         max_power_budget: 0,
         vm_start: VM_START_DEFAULT,
         vm_end: VM_END_42BIT,
@@ -2284,6 +2289,7 @@ const fn sksm_spec(
         max_tile_buffer_bytes,
         max_mesh_workgroups,
         vm_compute_pipes: 0,
+        render_beside_long_compute: false,
         max_power_budget,
         vm_start: VM_START_DEFAULT,
         vm_end: VM_END_42BIT,
@@ -2342,12 +2348,13 @@ pub(crate) static CHIPS: [ChipSpec; 15] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         49152,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY | CHIP_F_RENDER_BESIDE_LONG_COMPUTE,
+        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
         1,
         0x02_9000_0000,
         &MMIO_PROFILE_G15X,
         &CLASSIC_LAYOUT_G15S,
     )
+    .with_render_beside_long_compute()
     .with_sleep_prepare(SleepSram {
         offset: 0xd6_0000,
         save_len: 0x2_0000,
@@ -2368,7 +2375,8 @@ pub(crate) static CHIPS: [ChipSpec; 15] = [
         0x04_0800_0000,
         &MMIO_PROFILE_G15C,
         &CLASSIC_LAYOUT_G15C,
-    ),
+    )
+    .with_render_beside_long_compute(),
     classic_42(
         "Apple G15D (M3 Ultra)",
         0x6032,

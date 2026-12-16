@@ -20,8 +20,7 @@ use crate::admission::{Admission, Job, Ticket};
 use crate::chip::{
     ChipSpec, HostBlockMode, OppTable, Topology, UatMode, CHIP_F_AXI2AF, CHIP_F_DUAL_ASC,
     CHIP_F_FABRIC_BRIDGE, CHIP_F_IDLE_POWER_OFF, CHIP_F_M5_FW_PREP,
-    CHIP_F_RENDER_BESIDE_LONG_COMPUTE, CHIP_F_SKSM_AWAIT_ACK, CLASSIC_HANDOFF_POWERED, MAX_QIDS,
-    PAGE_SIZE,
+    CHIP_F_SKSM_AWAIT_ACK, CLASSIC_HANDOFF_POWERED, MAX_QIDS, PAGE_SIZE,
 };
 use crate::fence::StampSlot;
 use crate::file::QuotaClaim;
@@ -7563,7 +7562,7 @@ impl Firmware {
         let kind = ClassicWaitKind::Compute { rt };
         let now = shim::timer_ns();
         let now_mono = crate::fence::now_ns();
-        let sep_long = !self.spec.has_flag(CHIP_F_RENDER_BESIDE_LONG_COMPUTE);
+        let sep_long = !self.spec.render_beside_long_compute;
         let is_long = sep_long && classic_sends_long_compute(ewma_us);
         let mut wakes: [Option<Fence>; CLASSIC_WAKE_BATCH] =
             [const { None }; CLASSIC_WAKE_BATCH];
@@ -7679,7 +7678,7 @@ impl Firmware {
         let kind = ClassicWaitKind::Render { mesh, initbm };
         let now = shim::timer_ns();
         let now_mono = crate::fence::now_ns();
-        let sep_long = !self.spec.has_flag(CHIP_F_RENDER_BESIDE_LONG_COMPUTE);
+        let sep_long = !self.spec.render_beside_long_compute;
         let mut wakes: [Option<Fence>; CLASSIC_WAKE_BATCH] =
             [const { None }; CLASSIC_WAKE_BATCH];
         let mut wake_n = 0usize;
@@ -7754,7 +7753,7 @@ impl Firmware {
         &self, vm_id: u32, fence: Fence, rt: bool, slot: &Arc<StampSlot>,
     ) {
         let now_mono = crate::fence::now_ns();
-        let sep_long = !self.spec.has_flag(CHIP_F_RENDER_BESIDE_LONG_COMPUTE);
+        let sep_long = !self.spec.render_beside_long_compute;
         let mut tr = self.classic_engine_track.lock();
         let mut i = 0usize;
         while i < tr.active_comps.len() {
