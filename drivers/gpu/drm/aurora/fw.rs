@@ -4180,12 +4180,17 @@ impl Firmware {
         Ok(())
     }
 
+    pub(crate) fn tier3_recovery_gen(&self) -> Option<u64> {
+        self.tier3.lock().as_ref().map(|rt| rt.recovery_gen())
+    }
+
     pub(crate) fn submit_tier3_compute(
         &self,
         vm: &Arc<crate::vm::Vm>,
         usc_exec_base: u64,
         decoded: &crate::ring::DecodedCmd,
         ts_node: &mut Option<KBox<crate::fence::TsDropNode>>,
+        fw_wait: Option<crate::v27_2_rt::Tier3FwWait>,
         pending_db: &mut u8,
     ) -> Result<crate::v27_2_rt::Tier3Submit> {
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
@@ -4194,7 +4199,7 @@ impl Firmware {
          * IRQ can neither miss active_slots nor race ahead of the busy edge. */
         self.note_slot_active(crate::v27_2_rt::COMPUTE_EVENT_SLOT);
         self.note_pmp_gpu_busy();
-        let res = rt.submit_compute(vm, usc_exec_base, decoded, ts_node, pending_db);
+        let res = rt.submit_compute(vm, usc_exec_base, decoded, ts_node, fw_wait, pending_db);
         if matches!(res, Ok(crate::v27_2_rt::Tier3Submit::Submitted(_))) {
             self.note_slot_active(crate::v27_2_rt::COMPUTE_EVENT_SLOT);
         } else {
@@ -4210,13 +4215,14 @@ impl Firmware {
         usc_exec_base: u64,
         decoded: &crate::ring::DecodedCmd,
         ts_node: &mut Option<KBox<crate::fence::TsDropNode>>,
+        fw_wait: Option<crate::v27_2_rt::Tier3FwWait>,
         pending_db: &mut u8,
     ) -> Result<crate::v27_2_rt::Tier3Submit> {
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
         let _ = self.retire_tier3_slots_hardirq(&rt);
         self.note_slot_active(crate::v27_2_rt::FS_EVENT_SLOT);
         self.note_pmp_gpu_busy();
-        let res = rt.submit_render(vm, usc_exec_base, decoded, ts_node, pending_db);
+        let res = rt.submit_render(vm, usc_exec_base, decoded, ts_node, fw_wait, pending_db);
         if matches!(res, Ok(crate::v27_2_rt::Tier3Submit::Submitted(_))) {
             self.note_slot_active(crate::v27_2_rt::FS_EVENT_SLOT);
         } else {

@@ -516,7 +516,7 @@ mod tests {
         }
         for spec in chip::CHIPS.iter().filter(|s| s.m5.is_none()) {
             let cross = spec.has_flag(chip::CHIP_F_RENDER_CROSS_WAITS);
-            eqs!(compute(spec) => (1, !spec.is_classic_or_tier3(), false, cross));
+            eqs!(compute(spec) => (1, !spec.is_classic(), false, cross));
         }
         checks!([(0x0b06_1100, 0x0001_040a), (0x0b04_1100, 0x0002_040a), (0x0a04_1100, 0x0001_040a)]
             .iter().all(|&(id, cnt)| chip::select_t6050(id, cnt).is_none()),
@@ -10661,6 +10661,52 @@ mod tests {
             shim::fence_is_signaled(f3.raw())
         );
         eqs!(slot.in_flight() => 0);
+    }
+
+    #[test]
+    fn test_tier3_fw_wait_plan() {
+        use v27_2_rt::{plan_tier3_fw_wait, Tier3FwWait};
+
+        /* Empty waits: no barrier needed for either engine. */
+        eqs!(plan_tier3_fw_wait(&[], 7, true, false) => Some(None));
+        eqs!(plan_tier3_fw_wait(&[], 7, false, false) => Some(None));
+
+        /* Compute waiting on compute: satisfied by compute DM queue FIFO alone. */
+        eqs!(plan_tier3_fw_wait(&[(false, 12, 7, false)], 7, true, false) => Some(None));
+
+        /* Compute waiting on render(s): picks max FS stamp for BARRIER op 4. */
+        eqs!(
+            plan_tier3_fw_wait(&[(true, 5, 7, false), (true, 9, 7, false)], 7, true, false)
+            => Some(Some(Tier3FwWait::Render { stamp_val: 9, recovery_gen: 7 }))
+        );
+        /* Compute waiting on both compute and render: compute is FIFO, BARRIER waits on FS. */
+        eqs!(
+            plan_tier3_fw_wait(&[(false, 40, 7, false), (true, 9, 7, false)], 7, true, false)
+            => Some(Some(Tier3FwWait::Render { stamp_val: 9, recovery_gen: 7 }))
+        );
+
+        /* Render waiting on compute(s): picks max compute stamp for TA BARRIER op 4. */
+        eqs!(
+            plan_tier3_fw_wait(&[(false, 11, 7, false), (false, 19, 7, false)], 7, false, false)
+            => Some(Some(Tier3FwWait::Compute { stamp_val: 19, recovery_gen: 7 }))
+        );
+        /* Render waiting on foreign render: TA BARRIER waits on FS stamp. */
+        eqs!(
+            plan_tier3_fw_wait(&[(true, 14, 7, false)], 7, false, false)
+            => Some(Some(Tier3FwWait::Render { stamp_val: 14, recovery_gen: 7 }))
+        );
+        /* Render waiting on both compute and render exceeds single cross-barrier slot: fallback. */
+        eqs!(
+            plan_tier3_fw_wait(&[(false, 11, 7, false), (true, 14, 7, false)], 7, false, false)
+            => None
+        );
+
+        /* Stale recovery_gen, CPU-published source timestamps, or timestamped consumer fallback. */
+        eqs!(plan_tier3_fw_wait(&[(true, 9, 6, false)], 7, true, false) => None);
+        eqs!(plan_tier3_fw_wait(&[(true, 9, 7, true)], 7, true, false) => None);
+        eqs!(plan_tier3_fw_wait(&[(false, 12, 7, true)], 7, false, false) => None);
+        eqs!(plan_tier3_fw_wait(&[(true, 9, 7, false)], 7, true, true) => None);
+        eqs!(plan_tier3_fw_wait(&[(false, 12, 7, false)], 7, false, true) => None);
     }
 
     #[test]

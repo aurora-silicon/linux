@@ -248,6 +248,31 @@ impl FwWaits {
         self.has_host_ts = false;
         Ok(())
     }
+    fn tier3_sources(
+        &mut self,
+        cur_rgen: u64,
+        out: &mut [(bool, u64, u64, bool); FW_WAITS],
+    ) -> Option<usize> {
+        if !self.adopted {
+            return Some(0);
+        }
+        if !self.settled(true, 0, cur_rgen) {
+            return None;
+        }
+        let mut n = 0;
+        for s in self.srcs.iter().flatten() {
+            out[n] = (s.render, s.ts, s.gen, s.has_host_ts);
+            n += 1;
+        }
+        Some(n)
+    }
+    fn clear_tier3_consumed(&mut self) {
+        self.srcs = [None; FW_WAITS];
+        self.fences = [const { None }; FW_WAITS];
+        self.taken = [0; 2];
+        self.adopted = false;
+        self.has_host_ts = false;
+    }
 }
 
 pub(crate) const FOREIGN_TS_MAX: usize = 3;
@@ -7518,24 +7543,58 @@ impl Queue {
         g: &mut QueueInner,
         cmd: &DecodedCmd,
         ts_list: &mut KVec<(u32, KBox<TsDropNode>)>,
+        extra_srcs: &[(bool, u64, u64, bool)],
         pending_db: &mut u8,
     ) -> Result<crate::v27_2_rt::Tier3Submit> {
-        use crate::v27_2_rt::Tier3Submit;
+        use crate::v27_2_rt::{plan_tier3_fw_wait, Tier3Submit};
         let pkt = u32::from(cmd.pkt_type);
         let is_compute = pkt == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE;
         let is_render = pkt == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER;
         if !is_compute && !is_render {
             return Ok(Tier3Submit::Submitted(shim::fence_stub()));
         }
-        /* Keep strict per-queue FIFO ordering across compute <-> render transitions. */
+        let cmd_has_ts = cmd.has_timestamps
+            || ts_list.iter().any(|(end, _)| *end == cmd.end_cons);
+        let mut srcs = [(false, 0u64, 0u64, false); FW_WAITS + 1];
+        let mut nsrcs = extra_srcs.len().min(FW_WAITS);
+        srcs[..nsrcs].copy_from_slice(&extra_srcs[..nsrcs]);
+
+        /* Keep strict per-queue FIFO ordering across compute <-> render transitions.
+         * Use firmware BARRIER op 4 when both sides carry no CPU-published timestamps;
+         * otherwise fall back to a CPU fence wait in Backlog. */
         let other = if is_compute {
             &g.tier3_render_fence
         } else {
             &g.tier3_comp_fence
         };
-        if let Some(f) = other.as_ref().filter(|f| !shim::fence_is_signaled(f.raw())) {
-            return Ok(Tier3Submit::Wait(f.clone()));
+        let other_live = other
+            .as_ref()
+            .filter(|f| !shim::fence_is_signaled(f.raw()))
+            .cloned();
+        if let Some(ref f) = other_live {
+            // SAFETY: `f` holds a live reference to the dma_fence.
+            let Some(src) = (unsafe { fence::fw_source(f.raw()) }) else {
+                return Ok(Tier3Submit::Wait(f.clone()));
+            };
+            srcs[nsrcs] = (src.render, src.ts, src.gen, src.has_host_ts);
+            nsrcs += 1;
         }
+        let fw_wait = if nsrcs > 0 {
+            let Some(cur_rgen) = self.fw.tier3_recovery_gen() else {
+                return Err(ENODEV);
+            };
+            match plan_tier3_fw_wait(&srcs[..nsrcs], cur_rgen, is_compute, cmd_has_ts) {
+                Some(w) => w,
+                None => {
+                    if let Some(f) = other_live {
+                        return Ok(Tier3Submit::Wait(f));
+                    }
+                    return Ok(Tier3Submit::Retry);
+                }
+            }
+        } else {
+            None
+        };
         let mut ts_node = ts_list
             .iter()
             .position(|(end, _)| *end == cmd.end_cons)
@@ -7546,6 +7605,7 @@ impl Queue {
                 self.usc_exec_base,
                 cmd,
                 &mut ts_node,
+                fw_wait,
                 pending_db,
             )
         } else {
@@ -7554,6 +7614,7 @@ impl Queue {
                 self.usc_exec_base,
                 cmd,
                 &mut ts_node,
+                fw_wait,
                 pending_db,
             )
         };
@@ -7574,11 +7635,12 @@ impl Queue {
 
     /// Tier 3 (G13/G14 firmware 27.2): async submission through `Tier3Runtime`'s IRQ-retired
     /// `StampSlot`s with non-blocking deferral onto `Queue`'s existing `Backlog` on waits,
-    /// cross-engine transitions, VM handovers, or pool backpressure.
+    /// VM handovers, or pool backpressure, and firmware `BARRIER` op 4 across compute <-> render
+    /// and same-VM cross-queue transitions.
     fn kick_tier3(
-        &self, ring_prod: Option<u32>, mut waits: KVec<Fence>, inputs: KVec<Fence>,
-        prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>, outputs: &mut KickOutputs,
-        out: &mut OutFenceLease<'_>,
+        &self, ring_prod: Option<u32>, fw_waits: &mut FwWaits, mut waits: KVec<Fence>,
+        mut inputs: KVec<Fence>, prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>,
+        outputs: &mut KickOutputs, out: &mut OutFenceLease<'_>,
     ) -> Result<Next> {
         use crate::v27_2_rt::Tier3Submit;
         let _gate = match self.fw.enter_kick_gate() {
@@ -7627,7 +7689,7 @@ impl Queue {
             let mut last_fence: Option<Fence> = None;
             while d.next < d.cmds.len() {
                 let cmd = d.cmds[d.next].clone();
-                match self.submit_tier3_cmd(&mut g, &cmd, &mut d.ts_writes, &mut pending_db) {
+                match self.submit_tier3_cmd(&mut g, &cmd, &mut d.ts_writes, &[], &mut pending_db) {
                     Ok(Tier3Submit::Submitted(f)) => {
                         last_fence = Some(f);
                         d.next += 1;
@@ -7716,14 +7778,73 @@ impl Queue {
         let mut exec_res: Result = Ok(());
         let mut pending_db = 0u8;
 
+        let mut fw_srcs = [(false, 0u64, 0u64, false); FW_WAITS];
+        let mut fw_src_len = 0usize;
+        let can_try_fw_waits = waits.is_empty()
+            && inputs.is_empty()
+            && g.backlog[0].is_empty()
+            && !cmds.is_empty();
+        if fw_waits.has_pending() {
+            let adopted_ok = if can_try_fw_waits {
+                if let Some(cur_rgen) = self.fw.tier3_recovery_gen() {
+                    if let Some(n) = fw_waits.tier3_sources(cur_rgen, &mut fw_srcs) {
+                        let first_pkt = u32::from(cmds[0].pkt_type);
+                        let first_is_compute =
+                            first_pkt == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE;
+                        let first_is_render =
+                            first_pkt == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER;
+                        let first_has_ts = cmds[0].has_timestamps
+                            || prepared_ts.iter().any(|(end, _)| *end == cmds[0].end_cons);
+                        if (first_is_compute || first_is_render)
+                            && crate::v27_2_rt::plan_tier3_fw_wait(
+                                &fw_srcs[..n],
+                                cur_rgen,
+                                first_is_compute,
+                                first_has_ts,
+                            )
+                            .is_some()
+                        {
+                            fw_src_len = n;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !adopted_ok {
+                if let Err(e) = fw_waits.drain_into(&mut inputs) {
+                    g.cmds_scratch = cmds;
+                    g.pkt_buf = pkt_buf;
+                    drop(g);
+                    return self.kick_failed(e, false, outputs, out).map(|()| Next::Done);
+                }
+            }
+        }
+
         if !waits.is_empty() || !inputs.is_empty() || !g.backlog[0].is_empty() {
             defer_from = Some((0, None));
         } else if !cmds.is_empty() {
             self.fw.poke_clpc();
             self.vm.mark_binding_published();
             for (ci, cmd) in cmds.iter().enumerate() {
-                match self.submit_tier3_cmd(&mut g, cmd, prepared_ts, &mut pending_db) {
+                let extra = if ci == 0 {
+                    &fw_srcs[..fw_src_len]
+                } else {
+                    &[][..]
+                };
+                match self.submit_tier3_cmd(&mut g, cmd, prepared_ts, extra, &mut pending_db) {
                     Ok(Tier3Submit::Submitted(f)) => {
+                        if ci == 0 && fw_src_len > 0 {
+                            fw_waits.clear_tier3_consumed();
+                            fw_src_len = 0;
+                        }
                         any_submitted = true;
                         last_fence = Some(f);
                     }
@@ -7764,6 +7885,9 @@ impl Queue {
 
         if let Some((start_idx, gate)) = defer_from {
             let defer_res: Result<Fence> = (|| {
+                if start_idx == 0 {
+                    fw_waits.drain_into(&mut inputs)?;
+                }
                 let out_fence = out.fence.take().ok_or(ENOMEM)?;
                 g.backlog[0].reserve_for_nowait(1)?;
                 for f in inputs {
@@ -7826,7 +7950,7 @@ impl Queue {
         out: &mut OutFenceLease<'_>, resumed: bool,
     ) -> Result<Next> {
         if self.spec.is_tier3() {
-            return self.kick_tier3(ring_prod, waits, inputs, prepared_ts, outputs, out);
+            return self.kick_tier3(ring_prod, fw_waits, waits, inputs, prepared_ts, outputs, out);
         }
         let wait_ms = self.wait_timeout_ms();
         let mut db = KickDoorbells::new(&*self.fw);
