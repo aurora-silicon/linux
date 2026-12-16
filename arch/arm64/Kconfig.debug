@@ -32,6 +32,15 @@ config ARM64_INSN_SCAN_KUNIT_TEST
 	  and permitted VHE alias encodings, multi-table scans, and
 	  unaligned or truncated instruction buffers.
 
+config ARM64_TEXT_PROTECT_DEBUGFS
+	bool "Debugfs statistics for arm64 executable text protection"
+	depends on ARM64_TEXT_PROTECT && DEBUG_FS
+	help
+	  Expose invocation, refusal, and report counters for the arm64
+	  executable text protection funnel under
+	  /sys/kernel/debug/arm64_text_protect/, including patch and
+	  executable-mapping counts and total executable pages scanned.
+
 source "drivers/hwtracing/coresight/Kconfig"
 
 config ARM64_USER4K_EXPERIMENTAL

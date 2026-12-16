@@ -8,11 +8,13 @@
 
 #include <linux/array_size.h>
 #include <linux/atomic.h>
+#include <linux/debugfs.h>
 #include <linux/errno.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kprobes.h>
 #include <linux/kstrtox.h>
+#include <linux/math.h>
 #include <linux/mutex.h>
 #include <linux/printk.h>
 #include <linux/string.h>
@@ -35,6 +37,52 @@ static size_t scan_nr_tables;
 static u32 scan_enforce_mask;
 static u32 scan_report_mask;
 static bool text_protect_scan_cmdline __initdata;
+
+#ifdef CONFIG_ARM64_TEXT_PROTECT_DEBUGFS
+struct arm64_text_protect_stats {
+	atomic64_t patch_allowed;
+	atomic64_t patch_rejected;
+	atomic64_t patch_reported;
+	atomic64_t exec_allowed;
+	atomic64_t exec_rejected;
+	atomic64_t exec_reported;
+	atomic64_t exec_pages_scanned;
+};
+
+static struct arm64_text_protect_stats tp_stats;
+
+static void notrace __kprobes tp_stat_patch(int ret)
+{
+	if (ret < 0)
+		atomic64_inc(&tp_stats.patch_rejected);
+	else
+		atomic64_inc(&tp_stats.patch_allowed);
+}
+
+static void notrace __kprobes tp_stat_reported(bool is_exec)
+{
+	if (is_exec)
+		atomic64_inc(&tp_stats.exec_reported);
+	else
+		atomic64_inc(&tp_stats.patch_reported);
+}
+
+static void tp_stat_exec(int ret, size_t len)
+{
+	if (ret < 0)
+		atomic64_inc(&tp_stats.exec_rejected);
+	else
+		atomic64_inc(&tp_stats.exec_allowed);
+
+	if (len)
+		atomic64_add(DIV_ROUND_UP(len, PAGE_SIZE),
+			     &tp_stats.exec_pages_scanned);
+}
+#else
+static inline void tp_stat_patch(int ret) { }
+static inline void tp_stat_reported(bool is_exec) { }
+static inline void tp_stat_exec(int ret, size_t len) { }
+#endif
 
 static int __init text_protect_parse_scan(char *str)
 {
@@ -60,13 +108,15 @@ static int notrace __kprobes sw_check_word(const char *op, const void *addr,
 		return -EPERM;
 	}
 
+	tp_stat_reported(false);
 	pr_info_ratelimited("reported %s at %p+%#zx: %#010x (%s)\n",
 			    op, addr, offset, insn, rule->name);
 	return 0;
 }
 
 static int notrace __kprobes sw_scan_buffer(const char *op, const void *label,
-					    const void *buf, size_t len)
+					    const void *buf, size_t len,
+					    bool is_exec)
 {
 	const u8 *bytes = buf;
 	size_t pos = 0;
@@ -86,6 +136,7 @@ static int notrace __kprobes sw_scan_buffer(const char *op, const void *label,
 			return -EPERM;
 		}
 
+		tp_stat_reported(is_exec);
 		pr_info_ratelimited("reported %s at %p+%#zx: %#010x (%s)\n",
 				    op, label, pos + hit.offset, hit.insn,
 				    hit.rule->name);
@@ -127,7 +178,7 @@ static int notrace __kprobes sw_write_literal_u64(void *addr, u64 val)
 {
 	__le64 le = cpu_to_le64(val);
 
-	return sw_scan_buffer("u64 literal", addr, &le, sizeof(le));
+	return sw_scan_buffer("u64 literal", addr, &le, sizeof(le), false);
 }
 
 static int notrace __kprobes sw_copy_insn(void *dst, const void *src, size_t len)
@@ -137,7 +188,7 @@ static int notrace __kprobes sw_copy_insn(void *dst, const void *src, size_t len
 	int ret;
 
 	if (aligned_len) {
-		ret = sw_scan_buffer("text copy", dst, src, aligned_len);
+		ret = sw_scan_buffer("text copy", dst, src, aligned_len, false);
 		if (ret)
 			return ret;
 	}
@@ -193,7 +244,7 @@ static int notrace __kprobes sw_check_patch_batch(void *addrs[],
 static int sw_prepare_exec(unsigned long addr, size_t len)
 {
 	return sw_scan_buffer("exec mapping", (const void *)addr,
-			      (const void *)addr, len);
+			      (const void *)addr, len, true);
 }
 
 static int sw_check_exec_phys(phys_addr_t phys, size_t len)
@@ -208,7 +259,7 @@ static int sw_check_exec_phys(phys_addr_t phys, size_t len)
 		return -ENOMEM;
 	}
 
-	ret = sw_scan_buffer("phys exec range", vaddr, vaddr, len);
+	ret = sw_scan_buffer("phys exec range", vaddr, vaddr, len, true);
 	memunmap(vaddr);
 	return ret;
 }
@@ -280,40 +331,52 @@ int arm64_text_protect_enable_scan(const struct arm64_insn_table *const *tables,
 int notrace __kprobes __arm64_text_protect_write_insn(void *addr, u32 insn)
 {
 	const struct arm64_text_protect_ops *ops = READ_ONCE(active_ops);
+	int ret;
 
 	if (!ops)
 		return 0;
-	return ops->write_insn(addr, insn);
+	ret = ops->write_insn(addr, insn);
+	tp_stat_patch(ret);
+	return ret;
 }
 
 int notrace __kprobes __arm64_text_protect_write_literal_u64(void *addr,
 							     u64 val)
 {
 	const struct arm64_text_protect_ops *ops = READ_ONCE(active_ops);
+	int ret;
 
 	if (!ops)
 		return 0;
-	return ops->write_literal_u64(addr, val);
+	ret = ops->write_literal_u64(addr, val);
+	tp_stat_patch(ret);
+	return ret;
 }
 
 int notrace __kprobes __arm64_text_protect_copy_insn(void *dst, const void *src,
 						     size_t len)
 {
 	const struct arm64_text_protect_ops *ops = READ_ONCE(active_ops);
+	int ret;
 
 	if (!ops)
 		return 0;
-	return ops->copy_insn(dst, src, len);
+	ret = ops->copy_insn(dst, src, len);
+	tp_stat_patch(ret);
+	return ret;
 }
 
 int notrace __kprobes __arm64_text_protect_set_insn(void *dst, u32 insn,
 						    size_t len)
 {
 	const struct arm64_text_protect_ops *ops = READ_ONCE(active_ops);
+	int ret;
 
 	if (!ops)
 		return 0;
-	return ops->set_insn(dst, insn, len);
+	ret = ops->set_insn(dst, insn, len);
+	tp_stat_patch(ret);
+	return ret;
 }
 
 int notrace __kprobes __arm64_text_protect_check_patch_batch(void *addrs[],
@@ -321,29 +384,81 @@ int notrace __kprobes __arm64_text_protect_check_patch_batch(void *addrs[],
 							     int cnt)
 {
 	const struct arm64_text_protect_ops *ops = READ_ONCE(active_ops);
+	int ret;
 
 	if (!ops)
 		return 0;
-	return ops->check_patch_batch(addrs, insns, cnt);
+	ret = ops->check_patch_batch(addrs, insns, cnt);
+	tp_stat_patch(ret);
+	return ret;
 }
 
 int __arm64_text_protect_prepare_exec(unsigned long addr, size_t len)
 {
 	const struct arm64_text_protect_ops *ops = READ_ONCE(active_ops);
+	int ret;
 
 	if (!ops)
 		return 0;
-	return ops->prepare_exec(addr, len);
+	ret = ops->prepare_exec(addr, len);
+	tp_stat_exec(ret, len);
+	return ret;
 }
 
 int __arm64_text_protect_check_exec_phys(phys_addr_t phys, size_t len)
 {
 	const struct arm64_text_protect_ops *ops = READ_ONCE(active_ops);
+	int ret;
 
 	if (!ops)
 		return 0;
-	return ops->check_exec_phys(phys, len);
+	ret = ops->check_exec_phys(phys, len);
+	tp_stat_exec(ret, len);
+	return ret;
 }
+
+#ifdef CONFIG_ARM64_TEXT_PROTECT_DEBUGFS
+static int tp_stat_get(void *data, u64 *val)
+{
+	*val = atomic64_read((atomic64_t *)data);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(tp_stat_fops, tp_stat_get, NULL, "%llu\n");
+
+static int tp_active_get(void *data, u64 *val)
+{
+	*val = static_branch_unlikely(&arm64_text_protect_key) ? 1 : 0;
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(tp_active_fops, tp_active_get, NULL, "%llu\n");
+
+static int __init arm64_text_protect_debugfs_init(void)
+{
+	struct dentry *dir;
+
+	dir = debugfs_create_dir("arm64_text_protect", NULL);
+	if (IS_ERR_OR_NULL(dir))
+		return 0;
+
+	debugfs_create_file("active", 0444, dir, NULL, &tp_active_fops);
+	debugfs_create_file("patch_allowed", 0444, dir,
+			    &tp_stats.patch_allowed, &tp_stat_fops);
+	debugfs_create_file("patch_rejected", 0444, dir,
+			    &tp_stats.patch_rejected, &tp_stat_fops);
+	debugfs_create_file("patch_reported", 0444, dir,
+			    &tp_stats.patch_reported, &tp_stat_fops);
+	debugfs_create_file("exec_allowed", 0444, dir,
+			    &tp_stats.exec_allowed, &tp_stat_fops);
+	debugfs_create_file("exec_rejected", 0444, dir,
+			    &tp_stats.exec_rejected, &tp_stat_fops);
+	debugfs_create_file("exec_reported", 0444, dir,
+			    &tp_stats.exec_reported, &tp_stat_fops);
+	debugfs_create_file("exec_pages_scanned", 0444, dir,
+			    &tp_stats.exec_pages_scanned, &tp_stat_fops);
+	return 0;
+}
+late_initcall(arm64_text_protect_debugfs_init);
+#endif
 
 /*
  * Opt-in generic activation via arm64_text_protect_scan=1 after boot-time
