@@ -61,6 +61,23 @@ config KVM_ARM_VHE_ONLY
 config KVM_ARM_NVHE
 	def_bool !KVM_ARM_VHE_ONLY
 
+config KVM_ARM_HYP_MEDIATION
+	bool "Mediate VHE EL2 host-control and stage-2 operations"
+	depends on KVM_ARM_VHE_ONLY
+	default n
+	help
+	  Route KVM stage-2 page-table lifecycle and mutation operations
+	  and host-affecting EL2 control register writes through a neutral
+	  out-of-line mediation interface selectable via a static key.
+
+	  This allows a higher-privilege platform monitor to validate and
+	  perform stage-2 updates and EL2 context switches while keeping
+	  KVM (including nested virtualization) in the VHE EL2 host kernel.
+	  When no platform backend is registered, the built-in backend
+	  performs the same operations directly in the kernel.
+
+	  If unsure, say N.
+
 config PTDUMP_STAGE2_DEBUGFS
 	bool "Present the stage-2 pagetables to debugfs"
 	depends on DEBUG_KERNEL

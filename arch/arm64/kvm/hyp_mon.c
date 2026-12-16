@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Neutral out-of-line frontend for VHE EL2 KVM mediation.
+ *
+ * When no platform backend is registered (or for any NULL callback), each
+ * hook executes the standard in-kernel operation so that call paths and
+ * rates can be verified before plugging in a higher-privilege monitor.
+ */
+
+#include <linux/align.h>
+#include <linux/bitfield.h>
+#include <linux/init.h>
+#include <linux/jump_label.h>
+#include <linux/kprobes.h>
+#include <linux/kvm_host.h>
+#include <linux/string.h>
+
+#include <asm/alternative.h>
+#include <asm/barrier.h>
+#include <asm/kvm_arm.h>
+#include <asm/kvm_hyp_mon.h>
+#include <asm/kvm_mmu.h>
+#include <asm/kvm_pgtable.h>
+#include <asm/sysreg.h>
+
+DEFINE_STATIC_KEY_FALSE(kvm_hyp_mon_enabled);
+
+static const struct kvm_hyp_mon_ops kvm_hyp_mon_default_ops;
+static const struct kvm_hyp_mon_ops *kvm_hyp_mon_ops __ro_after_init =
+	&kvm_hyp_mon_default_ops;
+static bool kvm_hyp_mon_registered __ro_after_init;
+static bool kvm_hyp_mon_boot_enable __initdata;
+
+int __init kvm_hyp_mon_register(const struct kvm_hyp_mon_ops *ops)
+{
+	if (!ops)
+		return -EINVAL;
+	if (kvm_hyp_mon_registered)
+		return -EBUSY;
+
+	kvm_hyp_mon_ops = ops;
+	kvm_hyp_mon_registered = true;
+	static_branch_enable(&kvm_hyp_mon_enabled);
+
+	return 0;
+}
+
+static int __init early_kvm_hyp_mediation(char *arg)
+{
+	return kstrtobool(arg, &kvm_hyp_mon_boot_enable);
+}
+early_param("kvm-arm.hyp_mediation", early_kvm_hyp_mediation);
+
+static int __init kvm_hyp_mon_init(void)
+{
+	if (kvm_hyp_mon_boot_enable && !kvm_hyp_mon_registered)
+		static_branch_enable(&kvm_hyp_mon_enabled);
+
+	return 0;
+}
+core_initcall(kvm_hyp_mon_init);
+
+int __kvm_hyp_mon_s2_alloc_root(phys_addr_t phys, size_t size,
+				s8 start_level, u64 vtcr)
+{
+	if (kvm_hyp_mon_ops->s2_alloc_root)
+		return kvm_hyp_mon_ops->s2_alloc_root(phys, size,
+						      start_level, vtcr);
+	return 0;
+}
+
+void __kvm_hyp_mon_s2_free_root(phys_addr_t phys, size_t size, s8 start_level)
+{
+	if (kvm_hyp_mon_ops->s2_free_root)
+		kvm_hyp_mon_ops->s2_free_root(phys, size, start_level);
+}
+
+int __kvm_hyp_mon_s2_alloc_table(phys_addr_t phys, s8 level)
+{
+	if (kvm_hyp_mon_ops->s2_alloc_table)
+		return kvm_hyp_mon_ops->s2_alloc_table(phys, level);
+	return 0;
+}
+
+void __kvm_hyp_mon_s2_free_table(phys_addr_t phys, s8 level)
+{
+	if (kvm_hyp_mon_ops->s2_free_table)
+		kvm_hyp_mon_ops->s2_free_table(phys, level);
+}
+
+void __kvm_hyp_mon_s2_clear_pte(kvm_pte_t *ptep, s8 level)
+{
+	if (kvm_hyp_mon_ops->s2_clear_pte) {
+		kvm_hyp_mon_ops->s2_clear_pte(ptep, level);
+		return;
+	}
+
+	WRITE_ONCE(*ptep, 0);
+}
+
+void __kvm_hyp_mon_s2_set_pte(kvm_pte_t *ptep, kvm_pte_t new, s8 level)
+{
+	if (kvm_hyp_mon_ops->s2_set_pte) {
+		kvm_hyp_mon_ops->s2_set_pte(ptep, new, level);
+		return;
+	}
+
+	WRITE_ONCE(*ptep, new);
+}
+
+bool __kvm_hyp_mon_s2_cmpxchg_pte(kvm_pte_t *ptep, kvm_pte_t old,
+				  kvm_pte_t new, s8 level)
+{
+	if (kvm_hyp_mon_ops->s2_cmpxchg_pte)
+		return kvm_hyp_mon_ops->s2_cmpxchg_pte(ptep, old, new, level);
+
+	return cmpxchg(ptep, old, new) == old;
+}
+
+void __kvm_hyp_mon_s2_make_pte(kvm_pte_t *ptep, kvm_pte_t new, s8 level)
+{
+	if (kvm_hyp_mon_ops->s2_make_pte) {
+		kvm_hyp_mon_ops->s2_make_pte(ptep, new, level);
+		return;
+	}
+
+	/* Order table writes and refcounts before publishing the PTE */
+	smp_store_release(ptep, new);
+}
+
+bool __kvm_hyp_mon_s2_bbm_set_pte(kvm_pte_t *ptep, kvm_pte_t old, kvm_pte_t new,
+				  s8 level, bool shared, struct kvm_s2_mmu *mmu,
+				  u64 addr, bool skip_bbm_tlbi)
+{
+	kvm_pte_t locked_pte;
+
+	if (kvm_hyp_mon_ops->s2_bbm_set_pte)
+		return kvm_hyp_mon_ops->s2_bbm_set_pte(ptep, old, new, level,
+						       shared, mmu, addr,
+						       skip_bbm_tlbi);
+
+	locked_pte = FIELD_PREP(KVM_INVALID_PTE_TYPE_MASK,
+				KVM_INVALID_PTE_TYPE_LOCKED);
+	if (!shared)
+		WRITE_ONCE(*ptep, locked_pte);
+	else if (cmpxchg(ptep, old, locked_pte) != old)
+		return false;
+
+	if (!skip_bbm_tlbi) {
+		if (level != KVM_PGTABLE_LAST_LEVEL &&
+		    kvm_pte_valid(old) &&
+		    FIELD_GET(KVM_PTE_TYPE, old) == KVM_PTE_TYPE_TABLE) {
+			u64 size = kvm_granule_size(level);
+			u64 base = ALIGN_DOWN(addr, size);
+
+			kvm_tlb_flush_vmid_range(mmu, base, size);
+		} else if (kvm_pte_valid(old)) {
+			kvm_call_hyp(__kvm_tlb_flush_vmid_ipa, mmu, addr, level);
+		}
+	}
+
+	/* Order table writes and TLB invalidation before publishing the PTE */
+	smp_store_release(ptep, new);
+	return true;
+}
+
+static __always_inline void __direct_load_stage2(u64 vtcr, u64 vttbr)
+{
+	write_sysreg(vtcr, vtcr_el2);
+	write_sysreg(vttbr, vttbr_el2);
+
+	/*
+	 * ARM errata 1165522 and 1530923 require the actual execution of the
+	 * above before we can switch to the EL1/EL0 translation regime used by
+	 * the guest.
+	 */
+	asm(ALTERNATIVE("nop", "isb", ARM64_WORKAROUND_SPECULATIVE_AT));
+}
+
+void kvm_hyp_mon_load_stage2(u64 vtcr, u64 vttbr)
+{
+	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
+		if (kvm_hyp_mon_ops->load_stage2) {
+			kvm_hyp_mon_ops->load_stage2(vtcr, vttbr);
+			return;
+		}
+	}
+
+	__direct_load_stage2(vtcr, vttbr);
+}
+NOKPROBE_SYMBOL(kvm_hyp_mon_load_stage2);
+
+void kvm_hyp_mon_enter_guest(u64 hcr, u64 hcrx, bool set_hcrx)
+{
+	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
+		if (kvm_hyp_mon_ops->enter_guest) {
+			kvm_hyp_mon_ops->enter_guest(hcr, hcrx, set_hcrx);
+			return;
+		}
+	}
+
+	write_sysreg_hcr(hcr);
+	if (set_hcrx)
+		write_sysreg_s(hcrx, SYS_HCRX_EL2);
+}
+NOKPROBE_SYMBOL(kvm_hyp_mon_enter_guest);
+
+void kvm_hyp_mon_leave_guest(u64 hcr, u64 hcrx, bool set_hcrx)
+{
+	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
+		if (kvm_hyp_mon_ops->leave_guest) {
+			kvm_hyp_mon_ops->leave_guest(hcr, hcrx, set_hcrx);
+			return;
+		}
+	}
+
+	if (set_hcrx)
+		write_sysreg_s(hcrx, SYS_HCRX_EL2);
+	write_sysreg_hcr(hcr);
+}
+NOKPROBE_SYMBOL(kvm_hyp_mon_leave_guest);
+
+void kvm_hyp_mon_write_por_el0(u64 val)
+{
+	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
+		if (kvm_hyp_mon_ops->write_por_el0) {
+			kvm_hyp_mon_ops->write_por_el0(val);
+			return;
+		}
+	}
+
+	write_sysreg_s(val, SYS_POR_EL0);
+}
+NOKPROBE_SYMBOL(kvm_hyp_mon_write_por_el0);

@@ -8,6 +8,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <asm/kvm_hyp_mon.h>
 #include <asm/kvm_pgtable.h>
 #include <asm/stage2_pgtable.h>
 
@@ -802,29 +803,40 @@ static bool stage2_pte_is_locked(kvm_pte_t pte)
 
 static void stage2_clear_pte(const struct kvm_pgtable_visit_ctx *ctx)
 {
-	kvm_clear_pte(ctx->ptep);
+	kvm_hyp_mon_s2_clear_pte(ctx->ptep, ctx->level);
 }
 
 static void *stage2_alloc_table_page(struct kvm_pgtable_mm_ops *mm_ops,
 				     void *mc, s8 level)
 {
-	return mm_ops->zalloc_page(mc);
+	void *table = mm_ops->zalloc_page(mc);
+
+	if (!table)
+		return NULL;
+
+	if (kvm_hyp_mon_s2_alloc_table(mm_ops->virt_to_phys(table), level)) {
+		mm_ops->put_page(table);
+		return NULL;
+	}
+
+	return table;
 }
 
 static void stage2_free_table_page(struct kvm_pgtable_mm_ops *mm_ops,
 				   void *table, s8 level)
 {
+	kvm_hyp_mon_s2_free_table(mm_ops->virt_to_phys(table), level);
 	mm_ops->put_page(table);
 }
 
 static bool stage2_try_set_pte(const struct kvm_pgtable_visit_ctx *ctx, kvm_pte_t new)
 {
 	if (!kvm_pgtable_walk_shared(ctx)) {
-		WRITE_ONCE(*ctx->ptep, new);
+		kvm_hyp_mon_s2_set_pte(ctx->ptep, new, ctx->level);
 		return true;
 	}
 
-	return cmpxchg(ctx->ptep, ctx->old, new) == ctx->old;
+	return kvm_hyp_mon_s2_cmpxchg_pte(ctx->ptep, ctx->old, new, ctx->level);
 }
 
 /**
@@ -892,7 +904,7 @@ static void stage2_make_pte(const struct kvm_pgtable_visit_ctx *ctx, kvm_pte_t n
 	if (stage2_pte_is_counted(new))
 		mm_ops->get_page(ctx->ptep);
 
-	smp_store_release(ctx->ptep, new);
+	kvm_hyp_mon_s2_make_pte(ctx->ptep, new, ctx->level);
 }
 
 static bool stage2_unmap_defer_tlb_flush(struct kvm_pgtable *pgt)
@@ -1010,6 +1022,38 @@ stage2_try_replace_pte(const struct kvm_pgtable_visit_ctx *ctx,
 		       struct kvm_s2_mmu *mmu, kvm_pte_t new,
 		       bool do_cmo, struct kvm_pgtable *pgt, u64 granule)
 {
+	if (kvm_hyp_mon_is_enabled()) {
+		struct kvm_pgtable_mm_ops *mm_ops = ctx->mm_ops;
+		bool old_counted = stage2_pte_is_counted(ctx->old);
+		bool new_counted = stage2_pte_is_counted(new);
+
+		if (stage2_pte_is_locked(ctx->old)) {
+			WARN_ON(!kvm_pgtable_walk_shared(ctx));
+			return false;
+		}
+
+		if (do_cmo)
+			stage2_map_cmo(ctx, pgt, new, granule);
+
+		if (new_counted && !old_counted)
+			mm_ops->get_page(ctx->ptep);
+
+		if (!__kvm_hyp_mon_s2_bbm_set_pte(ctx->ptep, ctx->old, new,
+						  ctx->level,
+						  kvm_pgtable_walk_shared(ctx),
+						  mmu, ctx->addr,
+						  kvm_pgtable_walk_skip_bbm_tlbi(ctx))) {
+			if (new_counted && !old_counted)
+				mm_ops->put_page(ctx->ptep);
+			return false;
+		}
+
+		if (old_counted && !new_counted)
+			mm_ops->put_page(ctx->ptep);
+
+		return true;
+	}
+
 	if (!stage2_try_break_pte(ctx, mmu))
 		return false;
 
@@ -1664,15 +1708,26 @@ int __kvm_pgtable_stage2_init(struct kvm_pgtable *pgt, struct kvm_s2_mmu *mmu,
 			      kvm_pgtable_force_pte_cb_t force_pte_cb)
 {
 	size_t pgd_sz;
+	void *pgd;
 	u64 vtcr = mmu->vtcr;
 	u32 ia_bits = VTCR_EL2_IPA(vtcr);
 	u32 sl0 = FIELD_GET(VTCR_EL2_SL0_MASK, vtcr);
 	s8 start_level = VTCR_EL2_TGRAN_SL0_BASE - sl0;
+	int ret;
 
 	pgd_sz = kvm_pgd_pages(ia_bits, start_level) * PAGE_SIZE;
-	pgt->pgd = (kvm_pteref_t)mm_ops->zalloc_pages_exact(pgd_sz);
-	if (!pgt->pgd)
+	pgd = mm_ops->zalloc_pages_exact(pgd_sz);
+	if (!pgd)
 		return -ENOMEM;
+
+	ret = kvm_hyp_mon_s2_alloc_root(mm_ops->virt_to_phys(pgd), pgd_sz,
+					start_level, vtcr);
+	if (ret) {
+		mm_ops->free_pages_exact(pgd, pgd_sz);
+		return ret;
+	}
+
+	pgt->pgd		= (kvm_pteref_t)pgd;
 
 	pgt->ia_bits		= ia_bits;
 	pgt->start_level	= start_level;
@@ -1752,6 +1807,7 @@ void kvm_pgtable_stage2_destroy_range(struct kvm_pgtable *pgt,
 void kvm_pgtable_stage2_destroy_pgd(struct kvm_pgtable *pgt)
 {
 	size_t pgd_sz;
+	void *pgd;
 
 	pgd_sz = kvm_pgd_pages(pgt->ia_bits, pgt->start_level) * PAGE_SIZE;
 
@@ -1759,7 +1815,10 @@ void kvm_pgtable_stage2_destroy_pgd(struct kvm_pgtable *pgt)
 	 * Since the pgtable is unlinked at this point, and not shared with
 	 * other walkers, safely deference pgd with kvm_dereference_pteref_raw()
 	 */
-	pgt->mm_ops->free_pages_exact(kvm_dereference_pteref_raw(pgt->pgd), pgd_sz);
+	pgd = kvm_dereference_pteref_raw(pgt->pgd);
+	kvm_hyp_mon_s2_free_root(pgt->mm_ops->virt_to_phys(pgd), pgd_sz,
+				 pgt->start_level);
+	pgt->mm_ops->free_pages_exact(pgd, pgd_sz);
 	pgt->pgd = NULL;
 }
 

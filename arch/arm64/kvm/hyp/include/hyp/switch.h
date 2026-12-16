@@ -25,6 +25,7 @@
 #include <asm/kvm_asm.h>
 #include <asm/kvm_emulate.h>
 #include <asm/kvm_hyp.h>
+#include <asm/kvm_hyp_mon.h>
 #include <asm/kvm_mmu.h>
 #include <asm/kvm_nested.h>
 #include <asm/fpsimd.h>
@@ -381,7 +382,8 @@ static inline void __activate_traps_common(struct kvm_vcpu *vcpu)
 
 	if (cpus_have_final_cap(ARM64_HAS_HCX)) {
 		ctxt_sys_reg(hctxt, HCRX_EL2) = read_sysreg_s(SYS_HCRX_EL2);
-		write_sysreg_s(__compute_hcrx(vcpu), SYS_HCRX_EL2);
+		if (!IS_ENABLED(CONFIG_KVM_ARM_HYP_MEDIATION))
+			write_sysreg_s(__compute_hcrx(vcpu), SYS_HCRX_EL2);
 	}
 
 	__activate_traps_hfgxtr(vcpu);
@@ -399,7 +401,8 @@ static inline void __deactivate_traps_common(struct kvm_vcpu *vcpu)
 		vcpu_clear_flag(vcpu, PMUSERENR_ON_CPU);
 	}
 
-	if (cpus_have_final_cap(ARM64_HAS_HCX))
+	if (cpus_have_final_cap(ARM64_HAS_HCX) &&
+	    !IS_ENABLED(CONFIG_KVM_ARM_HYP_MEDIATION))
 		write_sysreg_s(ctxt_sys_reg(hctxt, HCRX_EL2), SYS_HCRX_EL2);
 
 	__deactivate_traps_hfgxtr(vcpu);

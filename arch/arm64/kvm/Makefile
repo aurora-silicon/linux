@@ -31,6 +31,7 @@ kvm-$(CONFIG_ARM64_PTR_AUTH)  += pauth.o
 kvm-$(CONFIG_PTDUMP_STAGE2_DEBUGFS) += ptdump.o
 
 kvm-$(CONFIG_KVM_ARM_NVHE) += pkvm.o stacktrace.o
+kvm-$(CONFIG_KVM_ARM_HYP_MEDIATION) += hyp_mon.o
 kvm-$(CONFIG_NVHE_EL2_TRACING) += hyp_trace.o
 
 always-y := hyp_constants.h hyp-constants.s

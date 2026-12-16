@@ -249,7 +249,7 @@ static inline void __sysreg_restore_common_state(struct kvm_cpu_context *ctxt)
 
 	// POR_EL0 can affect uaccess, so must be saved/restored early.
 	if (ctxt_has_s1poe(ctxt))
-		write_sysreg_s(ctxt_sys_reg(ctxt, POR_EL0),	SYS_POR_EL0);
+		kvm_hyp_mon_write_por_el0(ctxt_sys_reg(ctxt, POR_EL0));
 }
 
 static inline void __sysreg_restore_user_state(struct kvm_cpu_context *ctxt)

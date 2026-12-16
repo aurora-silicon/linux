@@ -116,14 +116,24 @@ static u64 __compute_hcr(struct kvm_vcpu *vcpu)
 	return hcr | (guest_hcr & ~NV_HCR_GUEST_EXCLUDE);
 }
 
-static __always_inline void vhe_enter_guest_context(u64 hcr)
+static __always_inline void vhe_enter_guest_context(struct kvm_vcpu *vcpu,
+						    u64 hcr)
 {
-	write_sysreg_hcr(hcr);
+	bool set_hcrx = IS_ENABLED(CONFIG_KVM_ARM_HYP_MEDIATION) &&
+			cpus_have_final_cap(ARM64_HAS_HCX);
+	u64 hcrx = set_hcrx ? __compute_hcrx(vcpu) : 0;
+
+	kvm_hyp_mon_enter_guest(hcr, hcrx, set_hcrx);
 }
 
 static __always_inline void vhe_leave_guest_context(u64 hcr)
 {
-	write_sysreg_hcr(hcr);
+	bool set_hcrx = IS_ENABLED(CONFIG_KVM_ARM_HYP_MEDIATION) &&
+			cpus_have_final_cap(ARM64_HAS_HCX);
+	u64 hcrx = set_hcrx ?
+		   ctxt_sys_reg(host_data_ptr(host_ctxt), HCRX_EL2) : 0;
+
+	kvm_hyp_mon_leave_guest(hcr, hcrx, set_hcrx);
 }
 
 static void __activate_traps(struct kvm_vcpu *vcpu)
@@ -131,7 +141,7 @@ static void __activate_traps(struct kvm_vcpu *vcpu)
 	u64 val, hcr;
 
 	hcr = ___activate_traps_hcr(__compute_hcr(vcpu));
-	vhe_enter_guest_context(hcr);
+	vhe_enter_guest_context(vcpu, hcr);
 	___activate_traps_vsesr(vcpu, hcr);
 
 	if (has_cntpoff()) {
