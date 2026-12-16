@@ -9764,4 +9764,100 @@ mod tests {
         check_words!(rd32, &cfg_steady; 0x26 => 0, 0x52 => 0);
         check_words!(rd64, &cfg_steady; 0x2a => 0);
     }
+
+    #[test]
+    fn test_sksm_gating_tables_and_tally() {
+        let j813 = chip::select_t8142(false);
+        let j704 = chip::select_t8142(true);
+        let t6050_pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
+        let t6050_max = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
+        let t6050_ultra = ok!(chip::select_t6050(0x0b06_1100, 0x0002_040a));
+        let t8140 = ok!(chip::lookup_by_id(0x8140));
+        let t6040 = ok!(chip::lookup_by_id(0x6040));
+        let t6041 = ok!(chip::lookup_by_id(0x6041));
+
+        /* SGX_G17_GATING_CTRL clear stage matches drm/asahi across all SKSM families. */
+        eqs!(
+            fw::sksm_gating_clear_stage(j813) => fw::SksmGatingClear::PostAsc,
+            fw::sksm_gating_clear_stage(j704) => fw::SksmGatingClear::PostAsc,
+            fw::sksm_gating_clear_stage(t6050_pro) => fw::SksmGatingClear::PostInit,
+            fw::sksm_gating_clear_stage(t6050_max) => fw::SksmGatingClear::PostInit,
+            fw::sksm_gating_clear_stage(t6050_ultra) => fw::SksmGatingClear::PostInit,
+            fw::sksm_gating_clear_stage(t8140) => fw::SksmGatingClear::PostInit,
+            fw::sksm_gating_clear_stage(t6040) => fw::SksmGatingClear::None,
+            fw::sksm_gating_clear_stage(t6041) => fw::SksmGatingClear::None,
+        );
+
+        /* Region C power-assert tally offsets match drm/asahi across all SKSM families. */
+        eqs!(
+            fw::sksm_power_assert_tally_off_for(j813) => 0x0e75,
+            fw::sksm_power_assert_tally_off_for(j704) => 0x0e75,
+            fw::sksm_power_assert_tally_off_for(t6050_pro) => 0x1c99,
+            fw::sksm_power_assert_tally_off_for(t6050_max) => 0x1c99,
+            fw::sksm_power_assert_tally_off_for(t6050_ultra) => 0x1c99,
+            fw::sksm_power_assert_tally_off_for(t8140) => 0x0e51,
+            fw::sksm_power_assert_tally_off_for(t6040) => 0x0e55,
+            fw::sksm_power_assert_tally_off_for(t6041) => 0x0e55,
+        );
+
+        /* Common26 status_config 16x16 tables populated on T8142 (27.0 & 27.2), zero on T6050. */
+        use core::ptr::null_mut as nul;
+        let opp = chip::OppTable::load(nul(), false, 720);
+        let mk = |v: &mut KVVec<u8>, gpu_va: u64| initdata::FwBuf {
+            cpu: v.as_mut_ptr(), pages_ptr: core::ptr::null(), nr_pages: 0, gpu_va, size: v.len(),
+        };
+        let empty = initdata::FwBuf::empty;
+        let va = |gpu_va| initdata::FwBuf { gpu_va, ..empty() };
+        let run_priv = |spec: &'static chip::ChipSpec, prof: &'static abi::AbiProfile| {
+            let topo = chip::Topology::discover(spec, nul(), 0, false);
+            let (mut root, mut reg_a, mut bundle, mut priv_c, mut policy) = (
+                wire_buf(0xc000), wire_buf(0x4000), wire_buf(0x34000),
+                wire_buf(0x180000), wire_buf(0x4000),
+            );
+            let mut data = initdata::InitData {
+                profile: prof, root: mk(&mut root, 0xffff_fc20_0000_0000),
+                region_a: mk(&mut reg_a, 0xffff_fc20_0010_0000), fwctl: va(0xffff_fc20_0011_8000),
+                log_buf: empty(), bundle: mk(&mut bundle, 0xffff_fc20_0020_0000),
+                priv_cluster: mk(&mut priv_c, 0xffff_fc20_0030_0000), hwdata_b: empty(),
+                policy: mk(&mut policy, 0xffff_fc20_0012_0000), qos: va(0xffff_fc20_0051_0000),
+                zero_page: va(0xffff_fc20_0052_0000), pb_desc: empty(), page_pool_desc: empty(),
+                comp_ring0: va(0xffff_fc20_0060_0000), comp_ring1: empty(),
+                lower_uma: va(0xffff_fc20_0050_0000), lower_param: empty(),
+                pri_ctrl_state: nul(), sec_ctrl_state: nul(), pri_devctl_ring: nul(),
+                sec_devctl_ring: nul(), event_state: nul(), event_ring: nul(),
+                sec_event_state: nul(), sec_event_ring: nul(), work_states: [nul(); 12],
+                work_rings: [nul(); 12], ready_ctrl_word: nul(), pri_devctl_prod: 0,
+            };
+            initdata::populate_sksm_bundle(spec, &topo, None, &opp, &mut data);
+            priv_c
+        };
+        let sc_off = 0x00ea80usize;
+        for (spec, prof) in [
+            (j813, &abi::PROFILE_HAL300_27_0),
+            (j813, &abi::PROFILE_HAL300_27_2),
+            (j704, &abi::PROFILE_HAL300_27_2),
+        ] {
+            let p = run_priv(spec, prof);
+            eqs!(rd32(&p, sc_off + 0x4e8) => 0x0001_0001);
+            for row in 0..16usize {
+                for col in 0..16usize {
+                    let active = row != 0 && col != 0;
+                    let exp16 = if active { (col * 0x1000 - 1) as u16 } else { 0 };
+                    let exp8 = if active { (col * 0x10 - 1) as u8 } else { 0 };
+                    eqs!(
+                        rd16(&p, sc_off + 0x1e8 + 2 * (row * 16 + col)) => exp16,
+                        p[sc_off + 0x3e8 + row * 16 + col] => exp8,
+                    );
+                }
+            }
+        }
+        for (spec, prof) in [
+            (t6050_pro, &abi::PROFILE_HAL300_27_0),
+            (t6050_max, &abi::PROFILE_HAL300_27_2),
+        ] {
+            let p = run_priv(spec, prof);
+            eqs!(rd32(&p, sc_off + 0x4e8) => 0);
+            checks!(p[sc_off + 0x1e8..sc_off + 0x4e8].iter().all(|&b| b == 0));
+        }
+    }
 }
