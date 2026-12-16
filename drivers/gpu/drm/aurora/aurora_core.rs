@@ -8690,25 +8690,49 @@ mod tests {
         assert_eq!(ctl.on_complete(true, true, true, 7, true), CA::DeferDarkWake);
         checks!(matches!(ctl.state(), St::Stopped { .. }));
         assert_eq!(ctl.begin_prepare(true, quiet, 7), Ok(PA::KeepParked));
-        let (mut failed, mut aborted) = (ctl, ctl);
+        let (mut failed, mut aborted, parked) = (ctl, ctl, ctl);
         failed.park_failed();
         checks!(matches!(failed.state(), St::FailedPinned { .. }));
         eqs!(failed.cancel() => Err(EBUSY),
-             aborted.on_complete(false, false, true, 7, false)
-                 => CA::PinFailed { reason: "no_physical_wake" },
+             aborted.on_complete(false, false, false, 7, false)
+                 => CA::WarmRestart { generation: gen4 },
              ctl.on_complete(false, false, true, 8, false) => CA::WarmRestart { generation: gen4 });
+        aborted.finish_restart(true);
+        eqs!(aborted.state() => St::Running, aborted.restart_count() => 2);
+        checks!(aborted.allows_open());
+        for (via_fw, post) in [(true, 6), (false, 6), (false, 5)] {
+            let mut stale = parked;
+            eqs!(stale.on_complete(false, false, via_fw, post, false)
+                     => CA::PinFailed { reason: "no_physical_wake" });
+            checks!(!stale.allows_open());
+        }
         ctl.finish_restart(true);
         assert_eq!(ctl.restart_count(), 2);
+        let mut multi = Ctl::new();
+        let gen_m = ok!(multi.arm(true, quiet, 0));
+        eqs!(multi.begin_prepare(true, quiet, 0) => Ok(PA::ArmCommitStop { generation: gen_m }),
+             multi.on_complete(true, true, true, 1, true) => CA::DeferDarkWake,
+             multi.begin_prepare(true, quiet, 1) => Ok(PA::KeepParked),
+             multi.on_complete(false, false, true, 2, true) => CA::DeferDarkWake,
+             multi.begin_prepare(true, quiet, 2) => Ok(PA::KeepParked),
+             multi.on_complete(false, false, false, 2, false)
+                 => CA::WarmRestart { generation: gen_m });
+        multi.finish_restart(true);
+        eqs!(multi.state() => St::Running, multi.restart_count() => 1);
         let armed_prep = |c| {
             let mut x = Ctl::new();
             checks!(x.arm(true, quiet, c).is_ok(), x.begin_prepare(true, quiet, c).is_ok());
             x
         };
-        let mut ctl_ab = armed_prep(10);
-        eqs!(ctl_ab.on_complete(true, true, true, 10, false)
-                 => CA::PinFailed { reason: "no_physical_wake" },
-             ctl_ab.cancel() => Err(EBUSY), ctl_ab.arm(true, quiet, 11) => Err(EBUSY));
-        checks!(!ctl_ab.allows_open());
+        for dark in [false, true] {
+            for (via_fw, post) in [(true, 10), (false, 11), (false, 10)] {
+                let mut ctl_ab = armed_prep(10);
+                eqs!(ctl_ab.on_complete(true, true, via_fw, post, dark)
+                         => CA::PinFailed { reason: "no_physical_wake" },
+                     ctl_ab.cancel() => Err(EBUSY), ctl_ab.arm(true, quiet, 11) => Err(EBUSY));
+                checks!(!ctl_ab.allows_open());
+            }
+        }
         for dark in [false, true] {
             let mut ce = armed_prep(10);
             eqs!(ce.on_complete(true, false, true, 11, dark)
