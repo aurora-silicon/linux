@@ -4479,7 +4479,7 @@ impl Firmware {
 
     fn start_sksm_asc(
         rtk: *mut bindings::apple_rtkit, mbox: *mut AppleMbox, asc: Option<&IoRegion>,
-        start_eps: bool,
+        start_eps: bool, use_boot: bool,
     ) -> Result {
         // SAFETY: `rtk` is live.
         unsafe { bindings::apple_rtkit_set_recv_enabled(rtk, true) };
@@ -4490,7 +4490,13 @@ impl Firmware {
             asc.write32(regs::ASC_CPU_CONTROL, v | regs::ASC_CPU_RUN);
         }
         // SAFETY: `rtk` is live.
-        unsafe { to_result(bindings::apple_rtkit_wake(rtk))? };
+        unsafe {
+            to_result(if use_boot {
+                bindings::apple_rtkit_boot(rtk)
+            } else {
+                bindings::apple_rtkit_wake(rtk)
+            })?
+        };
         if start_eps {
             Self::start_sksm_eps(rtk)?;
         }
@@ -4506,8 +4512,10 @@ impl Firmware {
         let rtk_pri = self.init_rtkit_instance(0, false, false)?;
         let rtk_sec = dual_asc.then(|| self.init_rtkit_instance(1, true, false)).transpose()?;
         if j813 {
-            if let Some(sec) = rtk_sec { Self::start_sksm_asc(sec, self.mbox_sec, None, false)?; }
-            Self::start_sksm_asc(rtk_pri, self.mbox_pri, Some(asc), false)?;
+            if let Some(sec) = rtk_sec {
+                Self::start_sksm_asc(sec, self.mbox_sec, None, false, hal400)?;
+            }
+            Self::start_sksm_asc(rtk_pri, self.mbox_pri, Some(asc), false, hal400)?;
             if sksm_gating_clear_stage(self.spec) == SksmGatingClear::PostAsc
                 && !self.sgx_base.is_null()
                 && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64 {
@@ -4515,8 +4523,10 @@ impl Firmware {
                 shim::dsb_sy();
             }
         } else {
-            Self::start_sksm_asc(rtk_pri, self.mbox_pri, Some(asc), true)?;
-            if let Some(sec) = rtk_sec { Self::start_sksm_asc(sec, self.mbox_sec, None, true)?; }
+            Self::start_sksm_asc(rtk_pri, self.mbox_pri, Some(asc), true, false)?;
+            if let Some(sec) = rtk_sec {
+                Self::start_sksm_asc(sec, self.mbox_sec, None, true, false)?;
+            }
         }
         /* 5. Adopt PublishedRoots L1[2] BEFORE allocating & mapping InitData */
         if self.spec.uat_mode == UatMode::PublishedRoots {
@@ -4642,10 +4652,17 @@ impl Firmware {
             })?;
         if hal400 {
             /* Wake GPU cores via IdlePowerOff(0), then restore ordinary idle power-off (1). */
-            let wake_next = self.sksm_post_idle_power(false, true)?;
-            self.poll_boot(1000, 1000, || retired_at(pri_ctrl, wake_next))?;
-            let idle_next = self.sksm_post_idle_power(true, true)?;
-            self.poll_boot(1000, 1000, || retired_at(pri_ctrl, idle_next))?;
+            self.healthy.store(true, Ordering::Release);
+            let wake_res = (|| -> Result {
+                let wake_next = self.sksm_post_idle_power(false, true)?;
+                self.poll_boot(1000, 1000, || retired_at(pri_ctrl, wake_next))?;
+                let idle_next = self.sksm_post_idle_power(true, true)?;
+                self.poll_boot(1000, 1000, || retired_at(pri_ctrl, idle_next))
+            })();
+            if let Err(e) = wake_res {
+                self.healthy.store(false, Ordering::Release);
+                return Err(e);
+            }
         }
         Ok(())
     }
