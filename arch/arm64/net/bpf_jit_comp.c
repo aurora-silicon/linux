@@ -23,6 +23,7 @@
 #include <asm/debug-monitors.h>
 #include <asm/insn.h>
 #include <asm/text-patching.h>
+#include <asm/text-protect.h>
 
 #include "bpf_jit.h"
 
@@ -2322,8 +2323,9 @@ skip_init_ctx:
 				    ctx.idx, jit_data->ctx.idx);
 			goto out_free_hdr;
 		}
-		if (WARN_ON(bpf_jit_binary_pack_finalize(ro_header, header))) {
+		if (bpf_jit_binary_pack_finalize(ro_header, header)) {
 			/* ro_header and header has been freed */
+			WARN_ON(!arm64_text_protect_enabled());
 			ro_header = NULL;
 			header = NULL;
 			goto out_free_hdr;

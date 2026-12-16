@@ -11,6 +11,7 @@
 #include <asm/insn.h>
 #include <asm/kprobes.h>
 #include <asm/text-patching.h>
+#include <asm/text-protect.h>
 #include <asm/sections.h>
 
 static DEFINE_RAW_SPINLOCK(patch_lock);
@@ -82,6 +83,11 @@ static int __kprobes __aarch64_insn_write(void *addr, __le32 insn)
 
 int __kprobes aarch64_insn_write(void *addr, u32 insn)
 {
+	int ret = arm64_text_protect_write_insn(addr, insn);
+
+	if (ret)
+		return ret > 0 ? 0 : ret;
+
 	return __aarch64_insn_write(addr, cpu_to_le32(insn));
 }
 
@@ -90,6 +96,10 @@ noinstr int aarch64_insn_write_literal_u64(void *addr, u64 val)
 	u64 *waddr;
 	unsigned long flags;
 	int ret;
+
+	ret = arm64_text_protect_write_literal_u64(addr, val);
+	if (ret)
+		return ret > 0 ? 0 : ret;
 
 	raw_spin_lock_irqsave(&patch_lock, flags);
 	waddr = patch_map(addr, FIX_TEXT_POKE0);
@@ -153,9 +163,19 @@ static void text_poke_memset(void *dst, void *src, size_t patched, size_t len)
  */
 noinstr void *aarch64_insn_copy(void *dst, void *src, size_t len)
 {
+	int ret;
+
 	/* A64 instructions must be word aligned */
 	if ((uintptr_t)dst & 0x3)
 		return NULL;
+
+	ret = arm64_text_protect_copy_insn(dst, src, len);
+	if (ret) {
+		if (ret < 0)
+			return NULL;
+		flush_icache_range((uintptr_t)dst, (uintptr_t)dst + len);
+		return dst;
+	}
 
 	return __text_poke(text_poke_memcpy, dst, src, len);
 }
@@ -170,8 +190,18 @@ noinstr void *aarch64_insn_copy(void *dst, void *src, size_t len)
  */
 noinstr void *aarch64_insn_set(void *dst, u32 insn, size_t len)
 {
+	int ret;
+
 	if ((uintptr_t)dst & 0x3)
 		return NULL;
+
+	ret = arm64_text_protect_set_insn(dst, insn, len);
+	if (ret) {
+		if (ret < 0)
+			return NULL;
+		flush_icache_range((uintptr_t)dst, (uintptr_t)dst + len);
+		return dst;
+	}
 
 	return __text_poke(text_poke_memset, dst, &insn, len);
 }
@@ -230,8 +260,14 @@ int __kprobes aarch64_insn_patch_text(void *addrs[], u32 insns[], int cnt)
 		.cpu_count = ATOMIC_INIT(0),
 	};
 
+	int ret;
+
 	if (cnt <= 0)
 		return -EINVAL;
+
+	ret = arm64_text_protect_check_patch_batch(addrs, insns, cnt);
+	if (ret < 0)
+		return ret;
 
 	return stop_machine_cpuslocked(aarch64_insn_patch_text_cb, &patch,
 				       cpu_online_mask);

@@ -20,6 +20,7 @@
 #include <asm/trans_pgd.h>
 #include <asm/pgalloc.h>
 #include <asm/pgtable.h>
+#include <asm/text-protect.h>
 #include <linux/suspend.h>
 #include <linux/bug.h>
 #include <linux/mm.h>
@@ -218,7 +219,11 @@ int trans_pgd_idmap_page(struct trans_pgd_info *info, phys_addr_t *trans_ttbr0,
 	int max_msb = (dst_addr & GENMASK(52, 48)) ? 51 : 47;
 	int bits_mapped = PAGE_SHIFT - 4;
 	unsigned long level_mask, prev_level_entry, *levels[4];
-	int this_level, index, level_lsb, level_msb;
+	int this_level, index, level_lsb, level_msb, ret;
+
+	ret = arm64_text_protect_prepare_exec((unsigned long)page, PAGE_SIZE);
+	if (ret < 0)
+		return ret;
 
 	dst_addr &= PAGE_MASK;
 	prev_level_entry = pte_val(pfn_pte(pfn, PAGE_KERNEL_ROX));
