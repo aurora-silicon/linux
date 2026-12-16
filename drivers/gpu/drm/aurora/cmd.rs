@@ -3105,8 +3105,6 @@ pub(crate) fn encode_sksm_render_m5_for(
     let samples = 1u32 << d.samples_log2;
     let isp_sample_ctrl: u64 = if samples <= 1 {
         0
-    } else if hal400 {
-        u64::from(samples) << 16
     } else {
         let sb = (u32::from(p.sample_size_bytes).max(8) + 7) & !7;
         let groups = sb.div_ceil(32);

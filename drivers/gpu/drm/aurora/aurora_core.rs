@@ -10622,12 +10622,31 @@ mod tests {
         eqs!(
             reg_val(&cd, 0x40, n_main, 0xa5e1) => Some(hal400::DEFAULT_RESOURCE_WORD),
             reg_val(&cd, 0x40, n_main, 0xa111) => Some(0xffff_0000_0000),
+            reg_val(&cd, 0x40, n_main, 0x1a079) => Some(0),
+            reg_val(&cd, 0x40, n_main, 0x1a081) => Some(0),
+            reg_val(&cd, 0x40, n_main, 0x1a049) => Some(0),
+            reg_val(&cd, 0x40, n_main, 0x1a051) => Some(0),
+            reg_val(&cd, 0x40, n_main, 0x1a0a9) => Some(0),
+            reg_val(&cd, 0x40, n_main, 0x1a0b1) => Some(0),
+            reg_val(&cd, 0x40, n_main, 0x1a0d9) => Some(8),
+            reg_val(&cd, 0x40, n_main, 0x1a109) => Some(1),
             reg_val(&cd, 0x40, n_main, 0x11209) => Some(0x0000_0001_0000_0001),
             reg_val(&cd, 0x40, n_main, 0x10241) => Some(u64::from(cargs.free_list_slot)),
             reg_val(&cd, 0x40, n_main, 0xa611) => Some(0),
             reg_val(&cd, 0x40, n_main, 0x10229)
                 => Some(((cargs.operand_gva + 2 * 0x18400) & 0x7ff_ffff_ffc0) | (1u64 << 60)),
             reg_val(&cd, 0x40, n_main, 0x107a1) => Some(0x00ff_0000),
+        );
+        /* Verify HAL400 matrix_ops pre/post registers (0x81f9 / 0x81f1) and bit 25. */
+        let mut cd_mat = kbuf!(hal400::COMPUTE_CMD_BYTES);
+        let cargs_mat = cmd::SksmComputeArgs { matrix_ops: true, ..cargs };
+        let ckpt_mat = cmd::encode_sksm_compute_m5_for(&mut cd_mat, &cargs_mat, true, 6);
+        let n_mat = rd16(&cd_mat, 0x748) as usize;
+        eqs!(
+            ckpt_mat => 38,
+            reg_val(&cd_mat, 0x40, n_mat, 0x81f9) => Some(1),
+            reg_val(&cd_mat, 0x40, n_mat, 0x81f1) => Some(1),
+            reg_val(&cd_mat, 0x40, n_mat, 0x107a1) => Some(0x02ff_0000),
         );
         check_words!(rd64, &cd; 0xfb5 => cargs.free_list_control_va, 0x1006 => 0x00ff_0000);
         eqs!(cd[0xfb4] => 1);
@@ -10685,6 +10704,7 @@ mod tests {
             ta_regs.iter().any(|&(r, _)| r == 0x1c041),
             ta_regs.iter().any(|&(r, v)| r == 0x0a619 && v == 0),
             fs_regs.first() == Some(&(0x8139, 1)),
+            fs_regs.iter().any(|&(r, v)| r == 0x10051 && v == 0x4_0000),
             fs_regs.iter().any(|&(r, v)| r == 0xa5f1 && v == msaa4_rw),
             fs_regs.iter().any(|&(r, v)| r == 0x10791 && v == 0x2000_00ff_03ef),
             fs_regs.iter().any(|&(r, v)| r == 0x160a8 && v == 0),
@@ -10699,5 +10719,18 @@ mod tests {
         check_words!(rd32, &ta; 0x892 => 1);
         check_words!(rd32, &fs; 0x21f9 => 1);
         eqs!(fs[0x21fd] => 1);
+
+        /* Verify HAL400 shares M5's 0x10051 partition scaling across MRT/utile shapes. */
+        for (uw, uh, sb, want) in [(32, 16, 48, 0x8_0000u64), (16, 16, 32, 0x2_0000u64)] {
+            let wide_pkt = uapi::drm_aurora_pkt_render {
+                utile_width_px: uw, utile_height_px: uh, sample_size_bytes: sb, ..rpkt
+            };
+            let wide_args = cmd::SksmRenderArgs {
+                num_clusters: 2, j813: true, ..render_args(&wide_pkt)
+            };
+            let _ = cmd::encode_sksm_render_m5_for(&mut ta, &mut fs, &wide_args, true);
+            let wregs = descriptor_regs(&fs, 0xa0, rd32(&fs, 0x7a8) as usize);
+            checks!(wregs.iter().any(|&(r, v)| r == 0x10051 && v == want));
+        }
     }
 }
