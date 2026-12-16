@@ -2283,7 +2283,7 @@ static inline int zap_present_ptes(struct mmu_gather *tlb,
 	page = vm_normal_page(vma, addr, ptent);
 	if (!page) {
 		/* We don't need up-to-date accessed/dirty bits. */
-		ptep_get_and_clear_full(mm, addr, pte, tlb->fullmm);
+		clear_full_ptes(mm, addr, pte, 1, tlb->fullmm);
 		arch_check_zapped_pte(vma, ptent);
 		tlb_remove_tlb_entry(tlb, pte, addr);
 		if (userfaultfd_pte_wp(vma, ptent))
