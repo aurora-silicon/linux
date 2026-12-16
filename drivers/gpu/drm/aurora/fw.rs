@@ -2580,7 +2580,6 @@ pub(crate) struct FeedDetector {
     busy: AtomicU64,
     streak: AtomicU32,
     until: AtomicU64,
-    rescan_until: AtomicU64,
     bound_until: AtomicU64,
     active: AtomicBool,
     pending: AtomicBool,
@@ -2615,7 +2614,6 @@ impl FeedDetector {
             busy: AtomicU64::new(0),
             streak: AtomicU32::new(0),
             until: AtomicU64::new(0),
-            rescan_until: AtomicU64::new(0),
             bound_until: AtomicU64::new(0),
             active: AtomicBool::new(false),
             pending: AtomicBool::new(false),
@@ -2716,8 +2714,6 @@ impl FeedDetector {
         let turnaround_exposed = busy_sum <= self.turnaround_busy_sum_ticks
             && idle_sum.saturating_mul(turnaround_div) >= busy_sum;
         if refill_bound || turnaround_exposed {
-            self.rescan_until
-                .fetch_max(now_ns.saturating_add(Self::BOUND_LINGER_NS), Ordering::AcqRel);
             if ctx_sustained {
                 self.until.fetch_max(now_ns.saturating_add(Self::FEED_LINGER_NS), Ordering::AcqRel);
                 if !self.active.swap(true, Ordering::AcqRel) {
@@ -2733,13 +2729,6 @@ impl FeedDetector {
     #[inline]
     pub(crate) fn wanted(&self, now_ns: u64) -> bool {
         !self.stopping.load(Ordering::Acquire) && now_ns < self.until.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    #[allow(dead_code)]
-    pub(crate) fn rescan_wanted(&self, now_ns: u64) -> bool {
-        !self.stopping.load(Ordering::Acquire)
-            && now_ns < self.rescan_until.load(Ordering::Acquire)
     }
 
     #[inline]

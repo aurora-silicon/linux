@@ -10455,7 +10455,7 @@ mod tests {
     }
 
     #[test]
-    fn test_feed_detector_no_mod16_eviction_and_independent_rescan() {
+    fn test_feed_detector_no_mod16_eviction() {
         let hz = 24_000_000u64;
         let det = fw::FeedDetector::new_gated(hz);
         let pass_ticks = 4_800u64;
@@ -10468,11 +10468,10 @@ mod tests {
             t += pass_ticks + gap_ticks;
             now_ns += 300_000;
         }
-        assert!(det.wanted(now_ns));
-        assert!(det.rescan_wanted(now_ns));
-        assert!(!det.wanted(now_ns + fw::FeedDetector::FEED_LINGER_NS + 1));
-        assert!(det.rescan_wanted(now_ns + fw::FeedDetector::FEED_LINGER_NS + 1));
-        assert!(!det.rescan_wanted(now_ns + fw::FeedDetector::BOUND_LINGER_NS + 1));
+        let last_now = now_ns - 300_000;
+        assert!(det.wanted(last_now));
+        assert!(det.wanted(last_now + fw::FeedDetector::FEED_LINGER_NS - 1));
+        assert!(!det.wanted(last_now + fw::FeedDetector::FEED_LINGER_NS));
     }
 
     #[test]
