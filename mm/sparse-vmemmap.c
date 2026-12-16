@@ -238,6 +238,7 @@ static pgd_t * __meminit vmemmap_pgd_populate(unsigned long addr, int node)
 		void *p = vmemmap_alloc_block_zero(PAGE_SIZE, node);
 		if (!p)
 			return NULL;
+		p4d_init(p);
 		pgd_populate_kernel(addr, pgd, p);
 	}
 	return pgd;

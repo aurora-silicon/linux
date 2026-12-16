@@ -3936,6 +3936,19 @@ static inline bool ptlock_init(struct ptdesc *ptdesc) { return true; }
 static inline void ptlock_free(struct ptdesc *ptdesc) {}
 #endif /* defined(CONFIG_SPLIT_PTE_PTLOCKS) */
 
+#ifndef arch_pagetable_ctor
+static inline void arch_pagetable_ctor(struct ptdesc *ptdesc,
+				       enum pgtable_level level)
+{
+}
+#endif
+
+#ifndef arch_pagetable_dtor
+static inline void arch_pagetable_dtor(struct ptdesc *ptdesc)
+{
+}
+#endif
+
 static inline void __pagetable_ctor(struct ptdesc *ptdesc)
 {
 	struct folio *folio = ptdesc_folio(ptdesc);
@@ -3948,6 +3961,7 @@ static inline void pagetable_dtor(struct ptdesc *ptdesc)
 {
 	struct folio *folio = ptdesc_folio(ptdesc);
 
+	arch_pagetable_dtor(ptdesc);
 	ptlock_free(ptdesc);
 	__folio_clear_pgtable(folio);
 	lruvec_stat_sub_folio(folio, NR_PAGETABLE);
@@ -3965,6 +3979,7 @@ static inline bool pagetable_pte_ctor(struct mm_struct *mm,
 	if (mm != &init_mm && !ptlock_init(ptdesc))
 		return false;
 	__pagetable_ctor(ptdesc);
+	arch_pagetable_ctor(ptdesc, PGTABLE_LEVEL_PTE);
 	return true;
 }
 
@@ -4070,6 +4085,7 @@ static inline bool pagetable_pmd_ctor(struct mm_struct *mm,
 		return false;
 	ptdesc_pmd_pts_init(ptdesc);
 	__pagetable_ctor(ptdesc);
+	arch_pagetable_ctor(ptdesc, PGTABLE_LEVEL_PMD);
 	return true;
 }
 
@@ -4095,16 +4111,19 @@ static inline spinlock_t *pud_lock(struct mm_struct *mm, pud_t *pud)
 static inline void pagetable_pud_ctor(struct ptdesc *ptdesc)
 {
 	__pagetable_ctor(ptdesc);
+	arch_pagetable_ctor(ptdesc, PGTABLE_LEVEL_PUD);
 }
 
 static inline void pagetable_p4d_ctor(struct ptdesc *ptdesc)
 {
 	__pagetable_ctor(ptdesc);
+	arch_pagetable_ctor(ptdesc, PGTABLE_LEVEL_P4D);
 }
 
 static inline void pagetable_pgd_ctor(struct ptdesc *ptdesc)
 {
 	__pagetable_ctor(ptdesc);
+	arch_pagetable_ctor(ptdesc, PGTABLE_LEVEL_PGD);
 }
 
 extern void __init pagecache_init(void);

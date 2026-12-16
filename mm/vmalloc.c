@@ -3193,12 +3193,14 @@ void __init vm_area_register_early(struct vm_struct *vm, size_t align)
 	BUG_ON(vmap_initialized);
 
 	for (p = &vmlist; (cur = *p) != NULL; p = &cur->next) {
-		if ((unsigned long)cur->addr - addr >= vm->size)
+		if ((unsigned long)cur->addr > addr &&
+		    (unsigned long)cur->addr - addr >= vm->size)
 			break;
-		addr = ALIGN((unsigned long)cur->addr + cur->size, align);
+		if ((unsigned long)cur->addr + cur->size > addr)
+			addr = ALIGN((unsigned long)cur->addr + cur->size, align);
 	}
 
-	BUG_ON(addr > VMALLOC_END - vm->size);
+	BUG_ON(addr < VMALLOC_START || addr > VMALLOC_END - vm->size);
 	vm->addr = (void *)addr;
 	vm->next = *p;
 	*p = vm;

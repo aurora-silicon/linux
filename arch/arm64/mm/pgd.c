@@ -36,56 +36,117 @@ static bool pgdir_is_page_size(void)
 pgd_t *pgd_alloc(struct mm_struct *mm)
 {
 	gfp_t gfp = GFP_PGTABLE_USER;
+	pgd_t *pgd;
 
 #ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
-	if (arm64_context_user4k(&mm->context))
-		return kmem_cache_alloc(user4k_pgd_cache, gfp);
-	if (arm64_mm_alt_granule(mm) && mm_page_shift(mm) == 14)
-		return kmem_cache_alloc(user16k_pgd_cache, gfp);
-	if (arm64_mm_alt_granule(mm) && mm_page_shift(mm) == 16)
-		return kmem_cache_alloc(user64k_pgd_cache, gfp);
+	if (arm64_context_user4k(&mm->context)) {
+		if (arm64_pgtable_page_sized_pgd())
+			pgd = (pgd_t *)__get_free_page(gfp);
+		else
+			pgd = kmem_cache_alloc(user4k_pgd_cache, gfp);
+		if (pgd)
+			arm64_pgtable_page_alloc(virt_to_phys(pgd), 0,
+						 ARM64_PGTABLE_LEVEL_L0);
+		return pgd;
+	}
+	if (arm64_mm_alt_granule(mm) && mm_page_shift(mm) == 14) {
+		if (arm64_pgtable_page_sized_pgd())
+			pgd = (pgd_t *)__get_free_page(gfp);
+		else
+			pgd = kmem_cache_alloc(user16k_pgd_cache, gfp);
+		if (pgd)
+			arm64_pgtable_page_alloc(virt_to_phys(pgd), 0,
+						 ARM64_PGTABLE_LEVEL_L0);
+		return pgd;
+	}
+	if (arm64_mm_alt_granule(mm) && mm_page_shift(mm) == 16) {
+		unsigned int order = get_order(SZ_64K);
+
+		if (arm64_pgtable_page_sized_pgd())
+			pgd = (pgd_t *)__get_free_pages(gfp, order);
+		else
+			pgd = kmem_cache_alloc(user64k_pgd_cache, gfp);
+		if (pgd)
+			arm64_pgtable_page_alloc(virt_to_phys(pgd), order,
+						 ARM64_PGTABLE_LEVEL_L1);
+		return pgd;
+	}
 #endif
-	if (pgdir_is_page_size())
+	if (pgdir_is_page_size() || arm64_pgtable_page_sized_pgd())
 		return __pgd_alloc(mm, 0);
-	else
-		return kmem_cache_alloc(pgd_cache, gfp);
+
+	pgd = kmem_cache_alloc(pgd_cache, gfp);
+	if (pgd)
+		arm64_pgtable_page_alloc(virt_to_phys(pgd), 0,
+					 arm64_pgtable_root_level());
+	return pgd;
 }
 
 void pgd_free(struct mm_struct *mm, pgd_t *pgd)
 {
+	if (!pgd)
+		return;
+
 #ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
 	if (arm64_context_user4k(&mm->context)) {
-		kmem_cache_free(user4k_pgd_cache, pgd);
+		arm64_pgtable_page_free(virt_to_phys(pgd), 0);
+		if (arm64_pgtable_page_sized_pgd() && PAGE_ALIGNED(pgd) &&
+		    !folio_test_slab(virt_to_folio(pgd)))
+			free_page((unsigned long)pgd);
+		else if (!WARN_ON_ONCE(!user4k_pgd_cache))
+			kmem_cache_free(user4k_pgd_cache, pgd);
 		return;
 	}
 	if (arm64_mm_alt_granule(mm) && mm_page_shift(mm) == 14) {
-		kmem_cache_free(user16k_pgd_cache, pgd);
+		arm64_pgtable_page_free(virt_to_phys(pgd), 0);
+		if (arm64_pgtable_page_sized_pgd() && PAGE_ALIGNED(pgd) &&
+		    !folio_test_slab(virt_to_folio(pgd)))
+			free_page((unsigned long)pgd);
+		else if (!WARN_ON_ONCE(!user16k_pgd_cache))
+			kmem_cache_free(user16k_pgd_cache, pgd);
 		return;
 	}
 	if (arm64_mm_alt_granule(mm) && mm_page_shift(mm) == 16) {
-		kmem_cache_free(user64k_pgd_cache, pgd);
+		unsigned int order = get_order(SZ_64K);
+
+		arm64_pgtable_page_free(virt_to_phys(pgd), order);
+		if (arm64_pgtable_page_sized_pgd() && PAGE_ALIGNED(pgd) &&
+		    !folio_test_slab(virt_to_folio(pgd)))
+			free_pages((unsigned long)pgd, order);
+		else if (!WARN_ON_ONCE(!user64k_pgd_cache))
+			kmem_cache_free(user64k_pgd_cache, pgd);
 		return;
 	}
 #endif
-	if (pgdir_is_page_size())
+	if (pgdir_is_page_size() ||
+	    (arm64_pgtable_page_sized_pgd() && PAGE_ALIGNED(pgd) &&
+	     !folio_test_slab(virt_to_folio(pgd)))) {
 		__pgd_free(mm, pgd);
-	else
-		kmem_cache_free(pgd_cache, pgd);
+	} else {
+		arm64_pgtable_page_free(virt_to_phys(pgd), 0);
+		if (!WARN_ON_ONCE(!pgd_cache))
+			kmem_cache_free(pgd_cache, pgd);
+	}
 }
 
 void __init pgtable_cache_init(void)
 {
 #ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
-	if (PAGE_SHIFT < 16)
-		user64k_pgd_cache = kmem_cache_create("user64k_pgd_cache", SZ_64K, SZ_64K,
-						 SLAB_PANIC, NULL);
-	if (PAGE_SHIFT != 14)
-		user16k_pgd_cache = kmem_cache_create("user16k_pgd_cache", SZ_16K, SZ_16K,
-						 SLAB_PANIC, NULL);
-	user4k_pgd_cache = kmem_cache_create("user4k_pgd_cache", SZ_4K, SZ_4K,
-					   SLAB_PANIC, NULL);
+	if (!arm64_pgtable_page_sized_pgd()) {
+		if (PAGE_SHIFT < 16)
+			user64k_pgd_cache = kmem_cache_create("user64k_pgd_cache",
+							      SZ_64K, SZ_64K,
+							      SLAB_PANIC, NULL);
+		if (PAGE_SHIFT != 14)
+			user16k_pgd_cache = kmem_cache_create("user16k_pgd_cache",
+							      SZ_16K, SZ_16K,
+							      SLAB_PANIC, NULL);
+		user4k_pgd_cache = kmem_cache_create("user4k_pgd_cache",
+						     SZ_4K, SZ_4K,
+						     SLAB_PANIC, NULL);
+	}
 #endif
-	if (pgdir_is_page_size())
+	if (pgdir_is_page_size() || arm64_pgtable_page_sized_pgd())
 		return;
 
 #ifdef CONFIG_ARM64_PA_BITS_52

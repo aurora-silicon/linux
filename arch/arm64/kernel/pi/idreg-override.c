@@ -270,6 +270,8 @@ static const struct ftr_set_desc sw_features __prel64_initconst = {
 		FIELD("nokaslr", ARM64_SW_FEATURE_OVERRIDE_NOKASLR, NULL),
 		FIELD("hvhe", ARM64_SW_FEATURE_OVERRIDE_HVHE, hvhe_filter),
 		FIELD("rodataoff", ARM64_SW_FEATURE_OVERRIDE_RODATA_OFF, NULL),
+		FIELD("notblattr", ARM64_SW_FEATURE_OVERRIDE_NO_TABLE_ATTRS, NULL),
+		FIELD("nocontpte", ARM64_SW_FEATURE_OVERRIDE_NO_CONT_PTE, NULL),
 		{}
 	},
 };
@@ -311,6 +313,12 @@ static const struct {
 	{ "arm64.nolva",		"id_aa64mmfr2.varange=0" },
 	{ "arm64.no32bit_el0",		"id_aa64pfr0.el0=1" },
 	{ "arm64.nompam",		"id_aa64pfr0.mpam=0 id_aa64pfr1.mpam_frac=0" },
+	{ "arm64.no_table_attrs",	"arm64_sw.notblattr=1" },
+	{ "arm64.no_cont_pte",		"arm64_sw.nocontpte=1" },
+#ifdef CONFIG_ARM64_APPLE_PTMON
+	{ "apple_ptmon=audit_strict",
+	  "arm64_sw.notblattr=1 arm64_sw.nocontpte=1"		   },
+#endif
 };
 
 static int __init parse_hexdigit(const char *p, u64 *v)

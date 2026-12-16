@@ -25,6 +25,7 @@
 #include <asm/mmu.h>
 #include <asm/mmu_context.h>
 #include <asm/page.h>
+#include <asm/pgtable-hooks.h>
 #include <asm/sections.h>
 #include <asm/trans_pgd.h>
 #include <asm/vmsa_ops.h>
@@ -46,7 +47,13 @@ static void _kexec_image_info(const char *func, int line,
 
 void machine_kexec_cleanup(struct kimage *kimage)
 {
-	/* Empty routine needed to avoid build errors. */
+	if (arm64_pgtable_write_hooks_enabled()) {
+		struct page *page;
+
+		list_for_each_entry(page, &kimage->control_pages, lru)
+			arm64_pgtable_page_free_if_marked(page_to_phys(page),
+							  0);
+	}
 }
 
 /**
