@@ -715,6 +715,31 @@ config APPLE_AURORA_BOOT_SECURITY_KUNIT_TEST
 
 	  If unsure, say N.
 
+config APPLE_AURORA_ATTEST
+	tristate "Aurora monitor attestation v1 guest transport (/dev/aurora-attest)"
+	depends on OF && HAVE_ARM_SMCCC
+	default y if ARCH_APPLE
+	help
+	  Guest transport for the Aurora attestation v1 protocol exposing a
+	  root-only character device (/dev/aurora-attest) for single
+	  fresh-challenge #89 attestation exchanges. Supports both the SMCCC64
+	  EL2 monitor ("aurora,monitor-attest-v1") and the resident GL2+SPRR
+	  fTPM + Apple SEP DAK backend ("aurora,gl2-ftpm-v1").
+
+	  No raw signing primitive, caller-chosen digest, or key import is
+	  exposed. If unsure, say N.
+
+config APPLE_AURORA_ATTEST_KUNIT_TEST
+	bool "KUnit tests for Aurora monitor attestation v1 transport" if !KUNIT_ALL_TESTS
+	depends on APPLE_AURORA_ATTEST=y && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Unit tests for the /dev/aurora-attest v1 state machine, chunked
+	  bounce-page framing, guaranteed CLOSE cleanup, and fail-closed
+	  validation against an in-memory mock monitor. Touches no hardware.
+
+	  If unsure, say N.
+
 endmenu
 
 endif

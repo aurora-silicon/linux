@@ -20,6 +20,32 @@ extern "C" {
     fn sep_store_sync(handle: *mut c_void) -> c_int;
     fn sep_store_sync_parent(handle: *mut c_void) -> c_int;
     fn sep_random_bytes(buf: *mut c_void, len: usize) -> c_int;
+    fn sep_gl2_ftpm_active() -> bool;
+    fn sep_gl2_register_attest(
+        ctx: *mut c_void,
+        fn_ptr: Option<unsafe extern "C" fn(*mut c_void, *const u8, *mut u8, usize, *mut usize) -> c_int>,
+    );
+    fn sep_gl2_unregister_attest(ctx: *mut c_void);
+}
+
+pub(crate) fn gl2_ftpm_active() -> bool {
+    // SAFETY: reads an atomic/bool exported by tpm_apple_gl2 (or inline false stub).
+    unsafe { sep_gl2_ftpm_active() }
+}
+
+/// # Safety
+/// `ctx` must stay valid until `gl2_unregister_attest(ctx)` returns.
+pub(crate) unsafe fn gl2_register_attest(
+    ctx: *mut c_void,
+    fn_ptr: unsafe extern "C" fn(*mut c_void, *const u8, *mut u8, usize, *mut usize) -> c_int,
+) {
+    // SAFETY: caller upholds `ctx` lifetime and callback safety.
+    unsafe { sep_gl2_register_attest(ctx, Some(fn_ptr)) };
+}
+
+pub(crate) fn gl2_unregister_attest(ctx: *mut c_void) {
+    // SAFETY: synchronized by gl2_sep_cb_lock before returning.
+    unsafe { sep_gl2_unregister_attest(ctx) };
 }
 
 pub(crate) fn random_bytes(buf: &mut [u8]) -> Result<()> {

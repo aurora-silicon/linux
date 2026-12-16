@@ -2785,6 +2785,17 @@ impl SepData {
                 may_create_machine_key(crate::shim::capable_admin(), crate::shim::current_euid())?;
                 let attested = {
                     let (blob, salt, data) = check_attest(&req)?;
+                    /*
+                     * When the resident GL2 fTPM is active, userspace DAK
+                     * oska(9,2) requests are gated so only GL2-bound
+                     * /dev/aurora-attest bundles can request DAK proofs.
+                     */
+                    if crate::shim::gl2_ftpm_active()
+                        && req.system_key_type == ATTEST_KEY_DAK
+                        && req.system_key_gen == ATTEST_GEN_COMMITTED
+                    {
+                        return Err(EKEYREJECTED);
+                    }
                     self.user_key_attest(blob, req.system_key_type, req.system_key_gen, salt, data)?
                 };
                 put_attestation(&attested, &mut req)?;
@@ -2801,6 +2812,12 @@ impl SepData {
                 may_create_machine_key(crate::shim::capable_admin(), crate::shim::current_euid())?;
                 let cert_blob = {
                     let (skt, skg, salt) = check_syskey_cert(&req)?;
+                    if crate::shim::gl2_ftpm_active()
+                        && skt == ATTEST_KEY_DAK
+                        && skg == ATTEST_GEN_COMMITTED
+                    {
+                        return Err(EKEYREJECTED);
+                    }
                     self.user_syskey_cert(skt, skg, salt)?
                 };
                 put_syskey_cert(&cert_blob, &mut req)?;
