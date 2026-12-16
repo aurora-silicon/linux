@@ -330,6 +330,19 @@ struct apple_gl2_ptmon_selfcheck {
 	u64 last_err_summary;
 };
 
+struct apple_gl2_ptmon_cpu_vmsa_sample {
+	u64 hw_tcr;
+	u64 hw_ttbr0;
+	u64 hw_ttbr1;
+	u64 exp_tcr;
+	u64 exp_ttbr0;
+	u64 mm_pgd_pa;
+	u64 mm_asid;
+	unsigned int mm_page_shift;
+	bool exp_valid;
+	bool mm_is_init;
+};
+
 struct apple_gl2_ptmon_trace {
 	enum apple_gl2_ptmon_stage reached;
 	const char *stop_reason;
@@ -365,12 +378,15 @@ const char *apple_gl2_ptmon_abort_name(u32 check_failed);
 const struct apple_gl2_ptmon_trace *apple_gl2_ptmon_get_trace(void);
 const char *apple_gl2_ptmon_stage_name(enum apple_gl2_ptmon_stage stage);
 const char *apple_gl2_ptmon_step_name(enum apple_gl2_ptmon_step_id step);
+int apple_gl2_ptmon_sample_cpu_vmsa(unsigned int cpu,
+				    struct apple_gl2_ptmon_cpu_vmsa_sample *out);
 
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
 const char *apple_gl2_ptmon_stop_stage_name(void);
 const char *apple_gl2_ptmon_arm_mode_name(void);
 int apple_gl2_ptmon_max_secondaries(void);
 u64 apple_gl2_ptmon_ttbr0_mismatches(void);
+u64 apple_gl2_ptmon_tcr_mismatches(void);
 int apple_gl2_ptmon_late_arm(void);
 #endif
 

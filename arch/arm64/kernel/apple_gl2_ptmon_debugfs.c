@@ -9,6 +9,8 @@
  *   - last_refused:  last refused call from both kernel and monitor views
  */
 
+#include <linux/bitfield.h>
+#include <linux/cpumask.h>
 #include <linux/debugfs.h>
 #include <linux/fs.h>
 #include <linux/init.h>
@@ -18,6 +20,7 @@
 #include <linux/uaccess.h>
 
 #include <asm/apple_gl2_ptmon.h>
+#include <asm/pgtable-hwdef.h>
 
 static const char *ptmon_mode_str(u32 mode)
 {
@@ -141,6 +144,8 @@ static int ptmon_info_show(struct seq_file *m, void *v)
 		seq_puts(m, "debug_max_secondaries: unlimited\n");
 	seq_printf(m, "debug_ttbr0_mismatches: %llu\n",
 		   apple_gl2_ptmon_ttbr0_mismatches());
+	seq_printf(m, "debug_tcr_mismatches: %llu\n",
+		   apple_gl2_ptmon_tcr_mismatches());
 #endif
 	if (tr->stop_reason)
 		seq_printf(m, "stop_reason: %s\n", tr->stop_reason);
@@ -330,6 +335,83 @@ static int ptmon_last_refused_show(struct seq_file *m, void *v)
 }
 DEFINE_SHOW_ATTRIBUTE(ptmon_last_refused);
 
+static const char *ptmon_tg0_str(u64 tcr)
+{
+	switch (tcr & TCR_EL1_TG0_MASK) {
+	case TCR_TG0_4K:
+		return "4K";
+	case TCR_TG0_16K:
+		return "16K";
+	case TCR_TG0_64K:
+		return "64K";
+	default:
+		return "res";
+	}
+}
+
+static unsigned int ptmon_tg0_shift(u64 tcr)
+{
+	switch (tcr & TCR_EL1_TG0_MASK) {
+	case TCR_TG0_4K:
+		return 12;
+	case TCR_TG0_16K:
+		return 14;
+	case TCR_TG0_64K:
+		return 16;
+	default:
+		return 0;
+	}
+}
+
+static int ptmon_cpu_vmsa_show(struct seq_file *m, void *v)
+{
+	unsigned int cpu;
+
+	for_each_online_cpu(cpu) {
+		struct apple_gl2_ptmon_cpu_vmsa_sample s = {};
+		u64 hw_asid, hw_baddr, mm_ttbr0;
+		bool tcr_bad, ttbr0_bad, gran_bad;
+		int rc;
+
+		rc = apple_gl2_ptmon_sample_cpu_vmsa(cpu, &s);
+		if (rc) {
+			seq_printf(m, "cpu%u: sample failed (%d)\n", cpu, rc);
+			continue;
+		}
+
+		hw_asid = (s.hw_tcr & TCR_A1) ?
+			  FIELD_GET(TTBRx_EL1_ASID_MASK, s.hw_ttbr1) :
+			  FIELD_GET(TTBRx_EL1_ASID_MASK, s.hw_ttbr0);
+		hw_baddr = s.hw_ttbr0 & GENMASK_ULL(47, 1);
+		mm_ttbr0 = (s.hw_tcr & TCR_A1) ? s.mm_pgd_pa :
+			   (FIELD_PREP(TTBRx_EL1_ASID_MASK, s.mm_asid) |
+			    s.mm_pgd_pa);
+
+		gran_bad = !s.mm_is_init &&
+			   ptmon_tg0_shift(s.hw_tcr) != s.mm_page_shift;
+		tcr_bad = s.exp_valid && s.hw_tcr != s.exp_tcr;
+		ttbr0_bad = s.exp_valid && s.hw_ttbr0 != s.exp_ttbr0;
+
+		seq_printf(m, "cpu%u: hw_tcr=%#llx(tg0=%s t0sz=%llu epd0=%u ha=%u hd=%u) exp_tcr=%#llx(tg0=%s valid=%u) mm_gran=%uK%s%s | hw_ttbr0=%#llx(asid=%#llx baddr=%#llx cnp=%u) exp_ttbr0=%#llx mm_ttbr0=%#llx%s\n",
+			   cpu, s.hw_tcr, ptmon_tg0_str(s.hw_tcr),
+			   s.hw_tcr & TCR_T0SZ_MASK,
+			   !!(s.hw_tcr & TCR_EPD0_MASK),
+			   !!(s.hw_tcr & TCR_HA),
+			   !!(s.hw_tcr & TCR_HD),
+			   s.exp_tcr, ptmon_tg0_str(s.exp_tcr),
+			   s.exp_valid ? 1 : 0,
+			   1U << (s.mm_page_shift - 10),
+			   gran_bad ? " [GRANULE_MISMATCH]" : "",
+			   tcr_bad ? " [TCR_MISMATCH]" : "",
+			   s.hw_ttbr0, hw_asid, hw_baddr,
+			   !!(s.hw_ttbr0 & TTBRx_EL1_CnP),
+			   s.exp_ttbr0, mm_ttbr0,
+			   ttbr0_bad ? " [TTBR0_MISMATCH]" : "");
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(ptmon_cpu_vmsa);
+
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
 static ssize_t ptmon_arm_write(struct file *file, const char __user *ubuf,
 			       size_t count, loff_t *ppos)
@@ -372,6 +454,8 @@ static int __init apple_gl2_ptmon_debugfs_init(void)
 			    &ptmon_monitor_stats_fops);
 	debugfs_create_file("last_refused", 0444, dir, NULL,
 			    &ptmon_last_refused_fops);
+	debugfs_create_file("cpu_vmsa", 0444, dir, NULL,
+			    &ptmon_cpu_vmsa_fops);
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
 	debugfs_create_file("arm", 0200, dir, NULL, &ptmon_arm_fops);
 #endif
