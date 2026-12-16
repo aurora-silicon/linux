@@ -433,3 +433,156 @@ impl ClpcBusyShare {
         }
     }
 }
+
+/// Region C word holding the M5 host GPU power budget (mW) (`drm/asahi` `g17/thermal.rs`).
+pub(crate) const REGION_C_POWER_BUDGET: usize = 0x88;
+/// Policy reason written alongside a CLPC low-power target in M5 `status_config`.
+pub(crate) const POWER_TARGET_REASON_LOW_POWER: u32 = 0x3120_0003;
+/// Policy reason written when restoring the M5 `status_config`'s initial maximum target.
+pub(crate) const POWER_TARGET_REASON_RESTORE: u32 = 0x3000_001d;
+
+/// Fast host power-target offsets in M5 `status_config`: `[enable, target_mw, reason]`.
+/// The common26 graph places the block at `+0x128/+0x12c/+0x144`. Other graphs, including
+/// the mailbox-only J813 graph, use `+0x150/+0x154/+0x16c`
+/// in both 26A428 and 26B123 layouts (`drm/asahi` `#5738` `6f5eaa7770d1`).
+pub(crate) const fn m5_power_target_words(common26: bool) -> [usize; 3] {
+    if common26 {
+        [0x128, 0x12c, 0x144]
+    } else {
+        [0x150, 0x154, 0x16c]
+    }
+}
+
+/// Fast host power-target state machine backed by M5 `status_config` words (`drm/asahi`
+/// `d66564acbf5f`, `fbc9a7d6f44c`). Keeps low-power capping decoupled from Region C when the
+/// firmware populates a non-zero initial target, while re-publishing if firmware initdata is
+/// re-initialized after wake or recovery.
+pub(crate) struct PowerTarget {
+    maximum_mw: u32,
+    published: Option<(u32, u32)>,
+    engaged: bool,
+}
+
+impl PowerTarget {
+    pub(crate) const fn new() -> Self {
+        Self {
+            maximum_mw: 0,
+            published: None,
+            engaged: false,
+        }
+    }
+
+    pub(crate) fn apply(&mut self, cap_mw: u32, current_mw: u32) -> Option<(u32, u32)> {
+        if !self.engaged {
+            if cap_mw == 0 || current_mw == 0 || cap_mw >= current_mw {
+                return None;
+            }
+            self.engaged = true;
+            self.maximum_mw = current_mw;
+            self.published = Some((current_mw, POWER_TARGET_REASON_RESTORE));
+        } else if let Some((published_mw, _)) = self.published {
+            if current_mw != published_mw {
+                self.published = None;
+            }
+        }
+        let desired = if cap_mw > 0 && cap_mw < self.maximum_mw {
+            (cap_mw, POWER_TARGET_REASON_LOW_POWER)
+        } else {
+            (self.maximum_mw, POWER_TARGET_REASON_RESTORE)
+        };
+        if desired.1 == POWER_TARGET_REASON_RESTORE {
+            self.engaged = false;
+        }
+        if self.published == Some(desired) {
+            return None;
+        }
+        self.published = Some(desired);
+        Some(desired)
+    }
+
+    pub(crate) const fn engaged(&self) -> bool {
+        self.engaged
+    }
+}
+
+/// Coordinated M5 CLPC low-power GPU cap controller combining `status_config` (`PowerTarget`)
+/// with the Region C `+0x88` budget fallback when the firmware ships an unset (0) status-config
+/// target as on M5 Pro/Max (`drm/asahi` `#5738` `fbc9a7d6f44c`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct M5CapWrites {
+    pub(crate) status_target: Option<(u32, u32)>,
+    pub(crate) region_c_budget: Option<u32>,
+}
+
+pub(crate) struct M5PowerCap {
+    target: PowerTarget,
+    region_c_max_mw: u32,
+    region_c_published: Option<u32>,
+    region_c_capped: bool,
+}
+
+impl M5PowerCap {
+    pub(crate) const fn new() -> Self {
+        Self {
+            target: PowerTarget::new(),
+            region_c_max_mw: 0,
+            region_c_published: None,
+            region_c_capped: false,
+        }
+    }
+
+    pub(crate) const fn is_active(&self) -> bool {
+        self.target.engaged() || self.region_c_capped
+    }
+
+    /// Evaluate the writes needed for CLPC `cap_mw` (0 when uncapped or idle), given the live
+    /// `status_config` target word `status_mw` and Region C `+0x88` word `region_c_mw`.
+    pub(crate) fn evaluate(
+        &mut self,
+        cap_mw: u32,
+        status_mw: u32,
+        region_c_mw: u32,
+    ) -> M5CapWrites {
+        /* Prefer status_config when firmware populates a non-zero target or a prior
+         * status_config cap still needs restore; otherwise fall back to Region C (+0x88) so
+         * M5 Pro/Max firmware images that ship +0x154 == 0 still honor CLPC low-power caps. */
+        let use_status = status_mw != 0 || self.target.engaged();
+        let status_target = if use_status {
+            self.target.apply(cap_mw, status_mw)
+        } else {
+            None
+        };
+        let rc_cap = if use_status { 0 } else { cap_mw };
+        let region_c_budget = self.apply_region_c(rc_cap, region_c_mw);
+        M5CapWrites {
+            status_target,
+            region_c_budget,
+        }
+    }
+
+    fn apply_region_c(&mut self, cap_mw: u32, current_mw: u32) -> Option<u32> {
+        if !self.region_c_capped {
+            if cap_mw == 0 || current_mw == 0 || cap_mw >= current_mw {
+                return None;
+            }
+            self.region_c_capped = true;
+            self.region_c_max_mw = current_mw;
+            self.region_c_published = Some(current_mw);
+        } else if let Some(published_mw) = self.region_c_published {
+            if current_mw != published_mw {
+                self.region_c_published = None;
+            }
+        }
+        let desired = if cap_mw > 0 && cap_mw < self.region_c_max_mw {
+            cap_mw
+        } else {
+            self.region_c_capped = false;
+            self.region_c_max_mw
+        };
+        if self.region_c_published == Some(desired) {
+            return None;
+        }
+        self.region_c_published = Some(desired);
+        Some(desired)
+    }
+}

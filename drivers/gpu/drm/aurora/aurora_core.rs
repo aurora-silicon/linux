@@ -10437,6 +10437,62 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_clpc_power_target_and_region_c_fallback() {
+        assert_eq!(power::m5_power_target_words(true), [0x128, 0x12c, 0x144]);
+        assert_eq!(power::m5_power_target_words(false), [0x150, 0x154, 0x16c]);
+
+        let mut cap = power::M5PowerCap::new();
+        assert!(!cap.is_active());
+        assert_eq!(
+            cap.evaluate(0, 30_000, 98_884),
+            power::M5CapWrites { status_target: None, region_c_budget: None }
+        );
+        assert_eq!(
+            cap.evaluate(15_000, 30_000, 98_884),
+            power::M5CapWrites {
+                status_target: Some((15_000, power::POWER_TARGET_REASON_LOW_POWER)),
+                region_c_budget: None,
+            }
+        );
+        assert!(cap.is_active());
+        assert_eq!(
+            cap.evaluate(15_000, 15_000, 98_884),
+            power::M5CapWrites { status_target: None, region_c_budget: None }
+        );
+        assert_eq!(
+            cap.evaluate(15_000, 30_000, 98_884),
+            power::M5CapWrites {
+                status_target: Some((15_000, power::POWER_TARGET_REASON_LOW_POWER)),
+                region_c_budget: None,
+            }
+        );
+        assert_eq!(
+            cap.evaluate(0, 15_000, 98_884),
+            power::M5CapWrites {
+                status_target: Some((30_000, power::POWER_TARGET_REASON_RESTORE)),
+                region_c_budget: None,
+            }
+        );
+        assert!(!cap.is_active());
+
+        let mut cap_pro = power::M5PowerCap::new();
+        assert_eq!(
+            cap_pro.evaluate(25_000, 0, 98_884),
+            power::M5CapWrites { status_target: None, region_c_budget: Some(25_000) }
+        );
+        assert!(cap_pro.is_active());
+        assert_eq!(
+            cap_pro.evaluate(25_000, 0, 25_000),
+            power::M5CapWrites { status_target: None, region_c_budget: None }
+        );
+        assert_eq!(
+            cap_pro.evaluate(0, 0, 25_000),
+            power::M5CapWrites { status_target: None, region_c_budget: Some(98_884) }
+        );
+        assert!(!cap_pro.is_active());
+    }
+
+    #[test]
     fn test_g17p_open_compute_pool_vacate_policy() {
         use queue::{
             g17p_open_compute_pool_vacate_due, OpenComputePoolVacateState, OpenPoolVacate,
@@ -10767,6 +10823,24 @@ mod tests {
             0x9dc => 50, 0xe0c => 250,
         );
         check_words!(rd32, &a2; 0x2000 => j704.aon_ptd_records[0][0]);
+
+        for (spec, priv_c, policy) in [(j813, &p0, &c0), (j704, &p2, &c2)] {
+            // Mailbox forms do not imply the common26 power-target layout. Exercise the
+            // actual initial words, including the board's own Region C restore value.
+            let [_, target, _] = power::m5_power_target_words(spec.is_common26_graph());
+            let status = rd32(priv_c, initdata::M5_STATUS_CONFIG_OFF + target);
+            let budget = rd32(policy, power::REGION_C_POWER_BUDGET);
+            assert_eq!(status, 0);
+            assert!(budget > 1);
+            let mut cap = power::M5PowerCap::new();
+            let limit = budget / 2;
+            assert_eq!(
+                cap.evaluate(limit, status, budget),
+                power::M5CapWrites { status_target: None, region_c_budget: Some(limit) }
+            );
+            assert_eq!(cap.evaluate(0, status, limit).region_c_budget, Some(budget));
+            assert!(!cap.is_active());
+        }
 
         /* J813 compute descriptor + kick entry. */
         let mut cd = kbuf!(0x1000);
