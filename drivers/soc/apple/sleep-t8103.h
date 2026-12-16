@@ -567,6 +567,7 @@ static struct t8103_sleep {
 	int gfx_wake_err;
 	/* Each coprocessor's stop result */
 	bool pmp_bound;
+	bool aop_bound;
 	u8 pmp_result, sio_result, dcp_result, dcpext_result;
 	/* The t8103_commit_off and t8103_cg_commit_off words found or taken off */
 	u16 commit_off, cg_commit_off;
@@ -588,6 +589,7 @@ static struct t8103_sleep {
 	u32 wanted[T8103_WAKE_WORDS];
 	struct platform_device *gpu;
 	struct platform_device *pmp;
+	struct platform_device *aop;
 
 	/* As prepare_regs found them, for the wake */
 	bool saved;
@@ -1035,6 +1037,14 @@ static int t8103_sleep_map_regs(struct apple_sleep *s)
 	    devm_add_action_or_reset(s->dev, apple_sleep_put_device, &t->pmp->dev))
 		return -ENOMEM;
 
+	np = of_find_compatible_node(NULL, NULL, "apple,t8103-aop");
+	if (np && of_device_is_available(np))
+		t->aop = of_find_device_by_node(np);
+	of_node_put(np);
+	if (t->aop &&
+	    devm_add_action_or_reset(s->dev, apple_sleep_put_device, &t->aop->dev))
+		return -ENOMEM;
+
 	/*
 	 * The AP pins' controller stays powered through the noirq phase: SEP answers its sleep
 	 * request at 0x85 only with the GPIO domain on, and the commit retains it.
@@ -1117,6 +1127,7 @@ static int t8103_sleep_begin(struct apple_sleep *s)
 	t->aic_masked = false;
 	t->sep_pg_cleared = false;
 	t->pmp_bound = false;
+	t->aop_bound = t->aop && device_is_bound(&t->aop->dev);
 	t->pmp_result = 0;
 	t->mux_timeouts = 0;
 	t->mux_wake_timeouts = 0;
@@ -1328,12 +1339,12 @@ static u8 t8103_asc_stop(void __iomem *asc, void __iomem *m)
 	return result | BIT(2);
 }
 
-static bool t8103_should_keep_ddr(bool pmp_bound, u8 pmp_result,
+static bool t8103_should_keep_ddr(bool aop_bound, bool pmp_bound, u8 pmp_result,
 				  bool slp_ddr_crashed, bool slp_ddr_deep_once)
 {
 	if (slp_ddr_crashed || slp_ddr_deep_once)
 		return false;
-	if (pmp_bound && pmp_result == 7)
+	if (aop_bound && pmp_bound && pmp_result == 7)
 		return false;
 	return true;
 }
@@ -1859,12 +1870,13 @@ static void t8103_sleep_commit_regs(struct apple_sleep *s)
 
 	/*
 	 * E1: drop SLP_DDR to allow DRAM self-refresh once the bound T8103 PMP
-	 * driver stops cleanly (or on crash/deep_once); keep SLP_DDR raised on
-	 * unbound boards (e.g. without bootloader PMP handoff).
+	 * driver stops cleanly on a board with a bound AOP (or on crash/deep_once);
+	 * boards without a bound AOP (such as J274 Mac mini) or without PMP
+	 * handoff must keep SLP_DDR raised or the commit resets immediately.
 	 */
 	t->wake_slp_ddr = readl(s->wake + T8103_WAKE_SLP_DDR);
 	t->wake_slp_ddr_changed = false;
-	if (t8103_should_keep_ddr(t->pmp_bound, t->pmp_result,
+	if (t8103_should_keep_ddr(t->aop_bound, t->pmp_bound, t->pmp_result,
 				  sleep_slp_ddr_crashed,
 				  sleep_slp_ddr_deep_once)) {
 		writel(t->wake_slp_ddr | T8103_WAKE_SLP_DDR_ON, s->wake + T8103_WAKE_SLP_DDR);
