@@ -2659,21 +2659,36 @@ static const struct drm_framebuffer_funcs v27_multi_surface_fb_funcs = {
 
 static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
 {
-	struct v27_idle_test *t = v27_idle_test_init(test, false);
-	struct apple_dcp *dcp = &t->dcp;
-	struct dcp_swap_submit_req_h17p *req = kunit_kzalloc(test, sizeof(*req), GFP_KERNEL);
-	struct drm_plane *primary = kunit_kzalloc(test, sizeof(*primary), GFP_KERNEL);
-	struct drm_plane *overlay = kunit_kzalloc(test, sizeof(*overlay), GFP_KERNEL);
-	struct drm_crtc *crtc = kunit_kzalloc(test, sizeof(*crtc), GFP_KERNEL);
-	struct drm_crtc_state *cs = kunit_kzalloc(test, sizeof(*cs), GFP_KERNEL);
-	struct drm_framebuffer *fb = kunit_kzalloc(test, sizeof(*fb), GFP_KERNEL);
+	struct v27_idle_test *t;
+	struct apple_dcp *dcp;
+	struct dcp_swap_submit_req_h17p *req;
+	struct drm_plane *primary;
+	struct drm_plane *overlay;
+	struct drm_crtc *crtc;
+	struct drm_crtc_state *cs;
+	struct drm_framebuffer *fb;
+
+	/*
+	 * Allocate fb before v27_idle_test_init() registers its exit action:
+	 * KUnit runs actions LIFO, so v27_idle_test_exit() must drop
+	 * dcp->v27_blm_fb and dcp->v27_blm_pending_fb before fb is freed.
+	 */
+	fb = kunit_kzalloc(test, sizeof(*fb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fb);
+
+	t = v27_idle_test_init(test, false);
+	dcp = &t->dcp;
+	req = kunit_kzalloc(test, sizeof(*req), GFP_KERNEL);
+	primary = kunit_kzalloc(test, sizeof(*primary), GFP_KERNEL);
+	overlay = kunit_kzalloc(test, sizeof(*overlay), GFP_KERNEL);
+	crtc = kunit_kzalloc(test, sizeof(*crtc), GFP_KERNEL);
+	cs = kunit_kzalloc(test, sizeof(*cs), GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, req);
 	KUNIT_ASSERT_NOT_NULL(test, primary);
 	KUNIT_ASSERT_NOT_NULL(test, overlay);
 	KUNIT_ASSERT_NOT_NULL(test, crtc);
 	KUNIT_ASSERT_NOT_NULL(test, cs);
-	KUNIT_ASSERT_NOT_NULL(test, fb);
 
 	primary->index = 0;
 	overlay->index = 1;

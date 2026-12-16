@@ -5301,7 +5301,6 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		if (dcp->camera_ind.has_surf)
 			req->swap.swap_enabled |= BIT(dcp->camera_ind.surf);
 		req->swap.bg_color = 0xFF000000;
-		dcp->surfaces_cleared = true;
 	}
 
 	for_each_oldnew_plane_in_state(commit, plane, old_state, new_state, plane_idx) {
@@ -5492,6 +5491,9 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->swap.bg_color = 0xFF000000;
 		req->clear = 1;
 	}
+
+	if (!surfaces_cleared)
+		dcp->surfaces_cleared = true;
 
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
 	{
