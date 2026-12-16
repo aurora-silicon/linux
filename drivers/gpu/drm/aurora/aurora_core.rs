@@ -10437,6 +10437,44 @@ mod tests {
     }
 
     #[test]
+    fn test_footprint_same_vm_aliases_and_overflow() {
+        let att = |start: u64, end: u64| {
+            let mut a = ring::Attachments { ranges: [(0, 0); ring::MAX_ATTACHMENTS], count: 1 };
+            a.ranges[0] = (start, end);
+            a
+        };
+
+        let mut obj_a = vm::ObjectSpans::empty();
+        obj_a.push(0x100, 0, 0x1000);
+        let fa = queue::Footprint::with_objects(att(0x1_0000, 0x1_1000), obj_a);
+
+        let mut obj_disjoint_off = vm::ObjectSpans::empty();
+        obj_disjoint_off.push(0x100, 0x1000, 0x2000);
+        let fb = queue::Footprint::with_objects(att(0x8_0000, 0x8_1000), obj_disjoint_off);
+        assert!(!fa.overlaps(&fb) && !fb.overlaps(&fa));
+
+        let mut obj_alias = vm::ObjectSpans::empty();
+        obj_alias.push(0x100, 0x0fff, 0x1fff);
+        let fc = queue::Footprint::with_objects(att(0x9_0000, 0x9_1000), obj_alias);
+        assert!(fa.overlaps(&fc) && fc.overlaps(&fa));
+
+        let mut full = vm::ObjectSpans::empty();
+        for i in 1..=(vm::MAX_FOOTPRINT_OBJECTS + 1) {
+            full.push(i * 0x100, 0, 0x1000);
+        }
+        assert!(full.overflow);
+        let f_full = queue::Footprint::with_objects(att(0x10_0000, 0x10_1000), full);
+        let mut omitted = vm::ObjectSpans::empty();
+        omitted.push((vm::MAX_FOOTPRINT_OBJECTS + 1) * 0x100, 0, 0x1000);
+        let f_omitted = queue::Footprint::with_objects(att(0x20_0000, 0x20_1000), omitted);
+        assert!(f_full.overlaps(&f_omitted) && f_omitted.overlaps(&f_full));
+
+        let f_unbacked =
+            queue::Footprint::with_objects(att(0x30_0000, 0x30_1000), vm::ObjectSpans::empty());
+        assert!(!f_full.overlaps(&f_unbacked) && !f_unbacked.overlaps(&f_full));
+    }
+
+    #[test]
     fn test_g17p_open_compute_pool_vacate_policy() {
         use queue::{
             g17p_open_compute_pool_vacate_due, OpenComputePoolVacateState, OpenPoolVacate,
