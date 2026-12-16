@@ -9424,22 +9424,6 @@ mod tests {
     }
 
     #[test]
-    fn test_tier3_stamp_rescan_policy() {
-        checks!(
-            !fw::tier3_needs_stamp_rescan(0),
-            fw::tier3_needs_stamp_rescan(1),
-            fw::tier3_needs_stamp_rescan(4)
-        );
-        let step = core::sync::atomic::AtomicU32::new(0);
-        let ns1 = fw::next_stamp_rescan_ns(&step, fw::tier3_needs_stamp_rescan(1), false);
-        let ns2 = fw::next_stamp_rescan_ns(&step, fw::tier3_needs_stamp_rescan(1), false);
-        let ns_ret = fw::next_stamp_rescan_ns(&step, fw::tier3_needs_stamp_rescan(1), true);
-        let ns_done = fw::next_stamp_rescan_ns(&step, fw::tier3_needs_stamp_rescan(0), true);
-        checks!(ns1 > 0, ns2 >= ns1, ns_ret > 0, ns_ret <= ns1);
-        eqs!(ns_done => 0);
-    }
-
-    #[test]
     fn test_tier3_render_double_buffer_spare_side() {
         let mut pub_side = [0usize; v27_2_rt::RENDER_PASS_SLOTS];
         for s in 0..v27_2_rt::RENDER_PASS_SLOTS {

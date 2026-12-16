@@ -2505,77 +2505,95 @@ impl Tier3Runtime {
 
     /// Service incoming RX event records (Stamp, TVB Grow, Fault, Timeout), reap retired
     /// flights, and drain telemetry rings so firmware rings never fill.
-    pub(crate) fn service_events(&self) {
+    ///
+    /// Drains the event ring in a Dekker-ordered loop (`wr(cons); dsb_sy(); rd(prod)`)
+    /// so any event published by firmware while the ring was non-empty (and thus had its
+    /// mailbox IRQ coalesced) is observed before exiting. Returns `true` only when the
+    /// per-pass record budget was exhausted with more unread records still pending.
+    pub(crate) fn service_events(&self) -> bool {
         let _ev_guard = self.event_lock.lock();
         let st = &self.channels[2 * V27_2_CHAN_EVENT];
         let ring = &self.channels[2 * V27_2_CHAN_EVENT + 1];
         shim::dsb_ld();
         let mut cons = rd32_vol(st.cpu, 0x00);
-        let prod = rd32_vol(st.cpu, 0x20);
         let mut processed = 0u32;
         let mut need_reap = false;
-        while cons != prod && processed < V27_2_RING_RECORDS {
-            let at = ((cons % V27_2_RING_RECORDS) as usize) * v27_2_root::V27_2_RX_BYTES;
-            let rec = &slice_ref(ring)[at..at + v27_2_root::V27_2_RX_BYTES];
-            if let Some(ev) = v27_2_sched::decode_event_record(rec) {
-                match ev {
-                    DecodedEvent::Notification(_) => {
-                        need_reap = true;
-                    }
-                    DecodedEvent::Grow(req) => {
-                        if !self.devctl_ring_has_space() {
-                            break;
+        let mut blocked = false;
+        loop {
+            shim::dsb_ld();
+            let prod = rd32_vol(st.cpu, 0x20);
+            if cons == prod {
+                break;
+            }
+            let batch_start = cons;
+            while cons != prod && processed < V27_2_RING_RECORDS {
+                let at = ((cons % V27_2_RING_RECORDS) as usize) * v27_2_root::V27_2_RX_BYTES;
+                let rec = &slice_ref(ring)[at..at + v27_2_root::V27_2_RX_BYTES];
+                if let Some(ev) = v27_2_sched::decode_event_record(rec) {
+                    match ev {
+                        DecodedEvent::Notification(_) => {
+                            need_reap = true;
                         }
-                        let granted = {
-                            let mut s = self.submit.lock();
-                            s.render.grow_blocks(&self.pool, 16, true)
-                        };
-                        let reply = req.reply(granted);
-                        if self.send_devctl_record(&reply) == Err(EBUSY) {
-                            break;
-                        }
-                    }
-                    DecodedEvent::Fault
-                    | DecodedEvent::Timeout { .. }
-                    | DecodedEvent::ChannelError => {
-                        if !self.raw_dev.is_null() {
-                            let (finfo, faddr) = self.read_fault_regs();
-                            let phase = rd32_vol(self.control.cpu, self.layout.recovery_phase);
-                            let mut snap = [(0u32, 0u32); 4];
-                            for (i, entry) in snap.iter_mut().enumerate() {
-                                let off = self.layout.recovery_snapshot + 8 * i;
-                                let flags = rd32_vol(self.control.cpu, off);
-                                if (flags & 1) == 0 {
-                                    break;
-                                }
-                                let target = rd32_vol(self.control.cpu, off + 4);
-                                *entry = (flags, target);
+                        DecodedEvent::Grow(req) => {
+                            if !self.devctl_ring_has_space() {
+                                blocked = true;
+                                break;
                             }
-                            // SAFETY: `raw_dev` is live.
-                            let dev: &kernel::device::Device =
-                                unsafe { kernel::device::Device::from_raw(self.raw_dev) };
-                            dev_err!(
-                                dev,
-                                "Tier 3 fw event: {:?} phase={} rec={} fender={:?} fault_info={:#x?} fault_addr={:#x?} snap={:#x?}\n",
-                                ev,
-                                phase,
-                                self.recovery_gen.load(Ordering::Acquire),
-                                self.fender_word(),
-                                finfo,
-                                faddr,
-                                snap,
-                            );
+                            let granted = {
+                                let mut s = self.submit.lock();
+                                s.render.grow_blocks(&self.pool, 16, true)
+                            };
+                            let reply = req.reply(granted);
+                            if self.send_devctl_record(&reply) == Err(EBUSY) {
+                                blocked = true;
+                                break;
+                            }
                         }
-                        self.answer_recovery_if_open();
+                        DecodedEvent::Fault
+                        | DecodedEvent::Timeout { .. }
+                        | DecodedEvent::ChannelError => {
+                            if !self.raw_dev.is_null() {
+                                let (finfo, faddr) = self.read_fault_regs();
+                                let phase = rd32_vol(self.control.cpu, self.layout.recovery_phase);
+                                let mut snap = [(0u32, 0u32); 4];
+                                for (i, entry) in snap.iter_mut().enumerate() {
+                                    let off = self.layout.recovery_snapshot + 8 * i;
+                                    let flags = rd32_vol(self.control.cpu, off);
+                                    if (flags & 1) == 0 {
+                                        break;
+                                    }
+                                    let target = rd32_vol(self.control.cpu, off + 4);
+                                    *entry = (flags, target);
+                                }
+                                // SAFETY: `raw_dev` is live.
+                                let dev: &kernel::device::Device =
+                                    unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                                dev_err!(
+                                    dev,
+                                    "Tier 3 fw event: {:?} phase={} rec={} fender={:?} fault_info={:#x?} fault_addr={:#x?} snap={:#x?}\n",
+                                    ev,
+                                    phase,
+                                    self.recovery_gen.load(Ordering::Acquire),
+                                    self.fender_word(),
+                                    finfo,
+                                    faddr,
+                                    snap,
+                                );
+                            }
+                            self.answer_recovery_if_open();
+                        }
                     }
                 }
+                cons = (cons + 1) % V27_2_RING_RECORDS;
+                processed += 1;
             }
-            cons = (cons + 1) % V27_2_RING_RECORDS;
-            processed += 1;
-        }
-        if processed != 0 {
-            wr32_vol(st.cpu, 0x00, cons);
-            shim::dsb_sy();
+            if cons != batch_start {
+                wr32_vol(st.cpu, 0x00, cons);
+                shim::dsb_sy();
+            }
+            if blocked || processed >= V27_2_RING_RECORDS {
+                break;
+            }
         }
         if self.retire_slots_if_ready() || need_reap {
             let mut s = self.submit.lock();
@@ -2583,6 +2601,10 @@ impl Tier3Runtime {
         }
         self.drain_retired_ts();
         self.drain_telemetry_rings();
+        !blocked && processed >= V27_2_RING_RECORDS && {
+            shim::dsb_ld();
+            rd32_vol(st.cpu, 0x20) != cons
+        }
     }
 
     fn answer_recovery_if_open(&self) {
