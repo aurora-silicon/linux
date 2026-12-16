@@ -798,45 +798,6 @@ unsafe impl Send for Tier3Runtime {}
 // SAFETY: Shared access uses mutexes and atomics; DMA allocations live for device lifetime.
 unsafe impl Sync for Tier3Runtime {}
 
-fn compute_preempt1_for_chip(chip_id: u32) -> u64 {
-    match chip_id {
-        0x8103 => 0x7f80,
-        0x6000 | 0x6001 => 0x3bd00,
-        0x8112 => 0x10000,
-        0x6020 | 0x6021 => 0x25980,
-        _ => 0x10000,
-    }
-}
-
-fn tiling_control_for_chip(chip_id: u32) -> u32 {
-    match chip_id {
-        0x8103 | 0x8112 => 0xa041,
-        0x6000 | 0x6001 => 0xa540,
-        0x6020 | 0x6021 => 0x18_0340,
-        _ => 0xa041,
-    }
-}
-
-fn clustering_config_for_chip(chip_id: u32) -> Option<v27_2_buffer::ClusteringConfig> {
-    match chip_id {
-        0x6000 | 0x6001 => Some(v27_2_buffer::ClusteringConfig {
-            max_splits: 16,
-            meta1_blocksize: 0x44,
-            meta2_size: 0xc0 * 8,
-            meta3_size: 0x280 * 8,
-            meta4_size: 0x30 * 16,
-        }),
-        0x6020 | 0x6021 => Some(v27_2_buffer::ClusteringConfig {
-            max_splits: 64,
-            meta1_blocksize: 0x44,
-            meta2_size: 0xc0 * 16,
-            meta3_size: 0x280 * 16,
-            meta4_size: 0x10 * 128,
-        }),
-        _ => None,
-    }
-}
-
 fn map_uapi_render_flags(uapi_flags: u32) -> u32 {
     let mut out = 0u32;
     if (uapi_flags & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_VERTEX_SCRATCH) != 0 {
@@ -1351,7 +1312,7 @@ impl Tier3Runtime {
 
         let dt = V27_2DtConfig::load(raw_dev, soc)?;
         let pwr = dt.as_power_params();
-        let preempt1 = compute_preempt1_for_chip(spec.chip_id);
+        let preempt1 = soc.compute_preempt1;
 
         let mut channels = KVec::new();
         let mut chan_vas = [0u64; V27_2_CHANNEL_COUNT];
@@ -1393,6 +1354,7 @@ impl Tier3Runtime {
             total_active_cores: topo.num_cores_total,
             core_mask_wide: topo.core_mask_wide,
             id_unk18: topo.id_unk18_raw,
+            id_clusters: topo.id_clusters_raw,
             copy_bytes: dt.copy_bytes,
             has_sram_table: dt.has_sram_table,
             pwr: &pwr,
@@ -1570,8 +1532,7 @@ impl Tier3Runtime {
                 render: Tier3RenderState::new(
                     &pool,
                     layout,
-                    topo.num_clusters_total > 1
-                        && clustering_config_for_chip(spec.chip_id).is_some(),
+                    topo.num_clusters_total > 1 && soc.clustering.is_some(),
                 )?,
                 comp_slot_stamp: [0; v27_2_abi::POOL_SLOTS],
                 comp_slot_vm: [const { None }; v27_2_abi::POOL_SLOTS],
@@ -1978,7 +1939,7 @@ impl Tier3Runtime {
         let r = &decoded.render;
         let mapped_flags = map_uapi_render_flags(r.render_flags);
         let family = gpu_family_for_chip(self.soc);
-        let cluster_cfg = clustering_config_for_chip(self.spec.chip_id);
+        let cluster_cfg = self.soc.clustering;
         let mut eff_clusters = v27_2_tiling::effective_clusters(
             self.topo.num_clusters_total,
             mapped_flags,
@@ -2292,11 +2253,11 @@ impl Tier3Runtime {
             };
 
             let core_masks = [
-                self.topo.core_masks[0] as u32,
-                self.topo.core_masks[1] as u32,
+                self.topo.core_mask_wide as u32,
+                (self.topo.core_mask_wide >> 32) as u32,
             ];
-            let tiling_control = tiling_control_for_chip(self.spec.chip_id)
-                | if eff_clusters == 1 { 1 } else { 0 };
+            let tiling_control =
+                self.soc.tiling_control | if eff_clusters == 1 { 1 } else { 0 };
             let prep_r = RenderPrep {
                 scene: scene_refs,
                 tile: t_out.tile,

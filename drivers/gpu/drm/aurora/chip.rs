@@ -1502,13 +1502,15 @@ const CHIP_F_M5_COMMON: u32 = CHIP_F_DUAL_ASC
     | CHIP_F_RENDER_ATTACHMENTS
     | CHIP_F_NONZERO_ASID_GEN;
 
-pub(crate) static CHIPS: [ChipSpec; 14] = [
+pub(crate) static CHIPS: [ChipSpec; 16] = [
     tier3_39("Apple G13G (M1)", 0x8103, 13, 'G', 40, 0x02_0400_0000),
     tier3_39("Apple G13S (M1 Pro)", 0x6000, 13, 'S', 42, 0x04_0400_0000),
     tier3_39("Apple G13C (M1 Max)", 0x6001, 13, 'C', 42, 0x04_0400_0000),
+    tier3_39("Apple G13D (M1 Ultra)", 0x6002, 13, 'D', 42, 0x04_0400_0000),
     tier3_39("Apple G14G (M2)", 0x8112, 14, 'G', 40, 0x02_0400_0000),
     tier3_39("Apple G14S (M2 Pro)", 0x6020, 14, 'S', 42, 0x04_0400_0000),
     tier3_39("Apple G14C (M2 Max)", 0x6021, 14, 'C', 42, 0x04_0400_0000),
+    tier3_39("Apple G14D (M2 Ultra)", 0x6022, 14, 'D', 42, 0x04_0400_0000),
     classic_42(
         "Apple G15S (M3 Pro)",
         0x6030,
@@ -1743,19 +1745,23 @@ const _: () = {
     /* Tier 3 (G13/G14), Classic (G15S/G16G), T6040/T6041 (G16S/G16C) and M5 use 100% feed
      * floor; G17P uses 50%. */
     let mut j = 0;
-    while j < 6 {
+    while j < 8 {
         assert!(CHIPS[j].is_tier3() && CHIPS[j].uat_ias_bits == 39);
         assert!(CHIPS[j].feed_floor_pct == 100 && CHIPS[j].gpu_bound_rx_util_min.is_none());
         j += 1;
     }
-    assert!(CHIPS[6].feed_floor_pct == 100 && CHIPS[6].gpu_bound_rx_util_min.is_none());
-    assert!(CHIPS[7].feed_floor_pct == 100 && CHIPS[7].gpu_bound_rx_util_min.is_none());
-    assert!(CHIPS[8].feed_floor_pct == 100 && CHIPS[8].gpu_bound_rx_util_min.is_none());
-    assert!(CHIPS[9].feed_floor_pct == 100 && CHIPS[9].gpu_bound_rx_util_min.is_none());
-    assert!(CHIPS[10].feed_floor_pct == 50 && matches!(CHIPS[10].gpu_bound_rx_util_min, Some(256)));
-    assert!(CHIPS[11].feed_floor_pct == 100 && CHIPS[11].gpu_bound_rx_util_min.is_none());
-    assert!(CHIPS[12].feed_floor_pct == 100 && CHIPS[12].gpu_bound_rx_util_min.is_none());
-    assert!(CHIPS[13].feed_floor_pct == 100 && CHIPS[13].gpu_bound_rx_util_min.is_none());
+    let mut k = 8;
+    while k < CHIPS.len() {
+        if CHIPS[k].chip_id == 0x8140 {
+            assert!(
+                CHIPS[k].feed_floor_pct == 50
+                    && matches!(CHIPS[k].gpu_bound_rx_util_min, Some(256))
+            );
+        } else {
+            assert!(CHIPS[k].feed_floor_pct == 100 && CHIPS[k].gpu_bound_rx_util_min.is_none());
+        }
+        k += 1;
+    }
 };
 
 /// The first spec with `chip_id`: for 0x6050 the M5 Pro's, which [`select_t6050`] refines.
@@ -1786,6 +1792,7 @@ pub(crate) struct Topology {
     pub(crate) id_version_raw: u32,
     pub(crate) id_counts_raw: u32,
     pub(crate) id_unk18_raw: u32,
+    pub(crate) id_clusters_raw: u32,
     pub(crate) core_mask_wide: u128,
     pub(crate) num_dies: u32,
     pub(crate) num_clusters_total: u32,
@@ -1812,6 +1819,7 @@ impl Topology {
             id_version_raw: 0,
             id_counts_raw: 0,
             id_unk18_raw: 0,
+            id_clusters_raw: 0,
             core_mask_wide: 0,
             num_dies: 1,
             num_clusters_total: 1,
@@ -1837,12 +1845,14 @@ impl Topology {
             /* Only Tier 3 (G13/G14) reads these extra ID words; G15+ keeps its register reads. */
             let tier3 = spec.is_tier3();
             let id_unk18 = if tier3 { rd(regs::SGX_ID_UNK18) } else { 0 };
+            let id_clusters = if tier3 { rd(regs::SGX_ID_CLUSTERS) } else { 0 };
             let family = (id_ver >> 24) & 0xff;
             let cores_per_cl = counts & 0xff;
 
             t.id_version_raw = id_ver;
             t.id_counts_raw = counts;
             t.id_unk18_raw = id_unk18;
+            t.id_clusters_raw = id_clusters;
             t.gpu_revision = (id_ver >> 8) & 0xff;
             t.gpu_rev_id = match t.gpu_revision {
                 0x00 => 1,
@@ -1861,7 +1871,10 @@ impl Topology {
             if tier3 && matches!(family, 4 | 5) {
                 /* G13 and G14G store core masks at 0xd01500/0xd01514 and cluster count in
                  * SGX_ID_CLUSTERS[19:12]. */
-                let clusters = (rd(regs::SGX_ID_CLUSTERS) >> 12) & 0xff;
+                t.num_dies = crate::v27_2_root::lookup_v27_2_soc(spec.chip_id)
+                    .map_or(1, |s| s.num_dies)
+                    .clamp(1, MAX_DIES);
+                let clusters = (id_clusters >> 12) & 0xff;
                 if clusters != 0 {
                     t.num_clusters_total = clusters.clamp(1, MAX_CLUSTERS as u32);
                 }

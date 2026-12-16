@@ -3,9 +3,9 @@
 //! Hardware register tables and 60-slot MMIO descriptor encoder for G13/G14
 //! Apple Silicon GPUs running firmware 27.2 (39-bit IAS, 40/42-bit OAS UAT):
 //!   - T8103 (M1, G13G)
-//!   - T6000 (M1 Pro, G13S) / T6001 (M1 Max, G13C)
+//!   - T6000 (M1 Pro, G13S) / T6001 (M1 Max, G13C) / T6002 (M1 Ultra, G13D)
 //!   - T8112 (M2, G14G)
-//!   - T6020 (M2 Pro, G14S) / T6021 (M2 Max, G14C)
+//!   - T6020 (M2 Pro, G14S) / T6021 (M2 Max, G14C) / T6022 (M2 Ultra, G14D)
 //!
 //! Pure data tables: per-SoC differences live here rather than in chip
 //! conditionals across the runtime.
@@ -15,8 +15,9 @@
 use kernel::prelude::*;
 
 use crate::abi::{put_u32, put_u64, FwRegmapEntry};
-use crate::chip::{PAGE_MASK, PAGE_SIZE};
+use crate::chip::PAGE_SIZE;
 use crate::uat::{Uat, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW};
+use crate::v27_2_abi::register_window_layout;
 
 /// 39-bit IAS TTB1 kernel base VA (G13/G14).
 pub(crate) const TTB1_BASE_39BIT: u64 = 0xffff_ff80_0000_0000;
@@ -43,6 +44,9 @@ pub(crate) enum RegisterBaseV27_2 {
     Sgx(u64),
 }
 
+/// Die-to-die MMIO physical address stride on dual-die SoCs (T6002, T6022).
+pub(crate) const DIE_STRIDE_V27_2: u64 = 0x20_0000_0000;
+
 /// One record of the 60-slot G13/G14 firmware 27.2 register table.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct RegisterV27_2 {
@@ -55,6 +59,9 @@ pub(crate) struct RegisterV27_2 {
     /// unmapped, `Some(0)` allocates the next contiguous MMIO VA, and
     /// `Some(offset)` maps at `V27_2_MMIO_VA_BASE + offset`.
     pub(crate) install: Option<u64>,
+    /// Non-zero on dual-die contiguous windows: physical stride between die 0
+    /// and die 1 (`DIE_STRIDE_V27_2`).
+    pub(crate) die_stride: u64,
 }
 
 /// Per-SoC firmware 27.2 hardware configuration for G13/G14 GPUs.
@@ -90,6 +97,24 @@ const fn reg(
         size,
         relative,
         install,
+        die_stride: 0,
+    }
+}
+
+const fn reg_dual(
+    slot: usize,
+    base: RegisterBaseV27_2,
+    size: u32,
+    relative: u64,
+    install: Option<u64>,
+) -> RegisterV27_2 {
+    RegisterV27_2 {
+        slot,
+        base,
+        size,
+        relative,
+        install,
+        die_stride: DIE_STRIDE_V27_2,
     }
 }
 
@@ -112,7 +137,9 @@ const fn writable_mask_base(with_slot9: bool, with_t602x_extra: bool) -> u64 {
 
 const WRITABLE_T8103: u64 = writable_mask_base(false, false);
 const WRITABLE_T8112_T600X: u64 = writable_mask_base(true, false);
+const WRITABLE_T6002: u64 = WRITABLE_T8112_T600X | (1u64 << 13);
 const WRITABLE_T602X: u64 = writable_mask_base(true, true);
+const WRITABLE_T6022: u64 = WRITABLE_T602X | (1u64 << 13);
 
 const REGISTERS_T8103: &[RegisterV27_2] = {
     use RegisterBaseV27_2::{Physical, Sgx};
@@ -165,6 +192,29 @@ const REGISTERS_T6001: &[RegisterV27_2] = {
         reg(9, Physical(0x28e3d0000), 0x1000, 0, Some(0x10_0000)),
         reg(10, Physical(0x28e3c0000), 0x2000, 0, Some(0)),
         reg(12, Physical(0x28545c000), 0x4000, 0, None),
+        reg(17, Sgx(0), 0x20000, 0, Some(0)),
+        reg(31, Sgx(0xd04000), 0xc000, 0xd04000, Some(0)),
+        reg(32, Sgx(0xd61000), 0x1000, 0xd61000, Some(0)),
+        reg(34, Sgx(0xd10000), 0x4000, 0xd10000, Some(0)),
+        reg(37, Sgx(0xe10000), 0x1000, 0xe10000, Some(0)),
+        reg(38, Sgx(0xd18000), 0x4000, 0xd18000, Some(0)),
+        reg(40, Sgx(0xd00000), 0x4000, 0xd00000, Some(0)),
+        reg(44, Sgx(0xd80000), 0x8000, 0, Some(0)),
+    ]
+};
+
+const REGISTERS_T6002: &[RegisterV27_2] = {
+    use RegisterBaseV27_2::{Physical, Sgx};
+    &[
+        reg(0, Physical(0x28e104000), 0x4000, 0, Some(0)),
+        reg_dual(1, Physical(0x28e494000), 0x4000, 0, Some(0)),
+        reg(3, Physical(0x200004000), 0x14000, 0, None),
+        reg(6, Physical(0x2643c4000), 0x1000, 0, Some(0)),
+        reg(7, Physical(0x22643c4000), 0x1000, 0, Some(0)),
+        reg(9, Physical(0x28e3d0000), 0x1000, 0, Some(0x10_0000)),
+        reg(10, Physical(0x28e3c0000), 0x2000, 0, Some(0)),
+        reg(12, Physical(0x28545c000), 0x4000, 0, None),
+        reg(13, Physical(0x228545c000), 0x4000, 0, None),
         reg(17, Sgx(0), 0x20000, 0, Some(0)),
         reg(31, Sgx(0xd04000), 0xc000, 0xd04000, Some(0)),
         reg(32, Sgx(0xd61000), 0x1000, 0xd61000, Some(0)),
@@ -249,7 +299,34 @@ const REGISTERS_T6021: &[RegisterV27_2] = {
     ]
 };
 
-pub(crate) static V27_2_HW_CONFIGS: [HwConfigV27_2; 6] = [
+const REGISTERS_T6022: &[RegisterV27_2] = {
+    use RegisterBaseV27_2::{Physical, Sgx};
+    &[
+        reg(0, Physical(0x28e106000), 0x4000, 0, Some(0)),
+        reg_dual(1, Physical(0x28e478000), 0x4000, 0, Some(0)),
+        reg(3, Physical(0x2001c4000), 0x18000, 0, None),
+        reg(4, Physical(0x28e118000), 0x4000, 0, Some(0)),
+        reg(9, Physical(0x28e3d0000), 0x4000, 0, Some(0x10_0000)),
+        reg(10, Physical(0x28e3c0000), 0x4000, 0, Some(0)),
+        reg(11, Physical(0x28e3d8000), 0x4000, 0, Some(0)),
+        reg(12, Physical(0x28545c000), 0x4000, 0, None),
+        reg(13, Physical(0x228545c000), 0x4000, 0, None),
+        reg(17, Sgx(0), 0x20000, 0, Some(0)),
+        reg_dual(18, Sgx(0xeac000), 0x4000, 0, Some(0)),
+        reg(31, Sgx(0xd04000), 0x8000, 0xd04000, Some(0)),
+        reg(33, Sgx(0xd50000), 0x4000, 0xd50000, Some(0)),
+        reg(34, Sgx(0xd10000), 0x4000, 0xd10000, Some(0)),
+        reg(36, Sgx(0xd40000), 0x4000, 0xd40000, Some(0)),
+        reg(37, Sgx(0xd60000), 0x20000, 0xd60000, Some(0)),
+        reg(38, Sgx(0xd44000), 0x4000, 0xd44000, Some(0)),
+        reg(39, Sgx(0xd4c000), 0x200, 0xd4c000, Some(0)),
+        reg(40, Sgx(0xe40000), 0x4000, 0xe40000, Some(0)),
+        reg(42, Sgx(0xe00000), 0x4000, 0xe00000, Some(0)),
+        reg(44, Sgx(0xe08000), 0x8000, 0, Some(0)),
+    ]
+};
+
+pub(crate) static V27_2_HW_CONFIGS: [HwConfigV27_2; 8] = [
     HwConfigV27_2 {
         chip_id: 0x8103,
         name: "Apple G13G (M1)",
@@ -287,6 +364,18 @@ pub(crate) static V27_2_HW_CONFIGS: [HwConfigV27_2; 6] = [
         sram: None,
     },
     HwConfigV27_2 {
+        chip_id: 0x6002,
+        name: "Apple G13D (M1 Ultra)",
+        gpu_gen: 13,
+        gpu_variant: b'D' as u32,
+        uat_ias_bits: 39,
+        uat_oas_bits: 42,
+        registers: REGISTERS_T6002,
+        writable: WRITABLE_T6002,
+        active_mccs: Some(0xffff),
+        sram: None,
+    },
+    HwConfigV27_2 {
         chip_id: 0x8112,
         name: "Apple G14G (M2)",
         gpu_gen: 14,
@@ -320,6 +409,18 @@ pub(crate) static V27_2_HW_CONFIGS: [HwConfigV27_2; 6] = [
         registers: REGISTERS_T6021,
         writable: WRITABLE_T602X,
         active_mccs: Some(0xff),
+        sram: Some((0xd60000, 0x20000)),
+    },
+    HwConfigV27_2 {
+        chip_id: 0x6022,
+        name: "Apple G14D (M2 Ultra)",
+        gpu_gen: 14,
+        gpu_variant: b'D' as u32,
+        uat_ias_bits: 39,
+        uat_oas_bits: 42,
+        registers: REGISTERS_T6022,
+        writable: WRITABLE_T6022,
+        active_mccs: Some(0xffff),
         sram: Some((0xd60000, 0x20000)),
     },
 ];
@@ -377,8 +478,11 @@ pub(crate) fn populate_v27_2_regmap(
             RegisterBaseV27_2::Physical(pa) => pa,
             RegisterBaseV27_2::Sgx(offset) => sgx_base_pa.checked_add(offset).ok_or(EOVERFLOW)?,
         };
-        let subpage = physical & ((PAGE_SIZE as u64) - 1);
-        let span = (subpage + u64::from(r.size) + (PAGE_SIZE as u64) - 1) & PAGE_MASK;
+        let win = register_window_layout(physical, r.size, r.die_stride, PAGE_SIZE - 1)
+            .ok_or(EINVAL)?;
+        let subpage = win.subpage as u64;
+        let range_span = win.range_span as u64;
+        let total_span = win.total_span as u64;
         let page_start = physical - subpage;
         let va = if va_offset == 0 {
             io_va
@@ -387,7 +491,7 @@ pub(crate) fn populate_v27_2_regmap(
                 .checked_add(va_offset)
                 .ok_or(EOVERFLOW)?
         };
-        if va.checked_add(span).ok_or(EOVERFLOW)? > V27_2_MMIO_VA_END {
+        if va.checked_add(total_span).ok_or(EOVERFLOW)? > V27_2_MMIO_VA_END {
             return Err(ENOMEM);
         }
         let mode = slot_mode(r.slot);
@@ -397,19 +501,27 @@ pub(crate) fn populate_v27_2_regmap(
             } else {
                 PTE_FW_MMIO_RO
             };
-            u.map_kernel_fw_range(va - TTB1_BASE_39BIT, page_start, span, pte_attr)?;
+            u.map_kernel_fw_range(va - TTB1_BASE_39BIT, page_start, range_span, pte_attr)?;
+            if let Some(pa2) = win.second_physical {
+                u.map_kernel_fw_range(
+                    va - TTB1_BASE_39BIT + range_span,
+                    pa2,
+                    range_span,
+                    pte_attr,
+                )?;
+            }
         }
         let off = V27_2_REGMAP_OFFSET + r.slot * entry_sz;
         put_u64(hw, off, physical);
         put_u64(hw, off + 0x08, va + subpage);
-        put_u32(hw, off + 0x10, r.size);
-        put_u32(hw, off + 0x14, r.size);
+        put_u32(hw, off + 0x10, win.total_size);
+        put_u32(hw, off + 0x14, win.range_size);
         put_u64(hw, off + 0x18, r.relative);
         put_u32(hw, off + 0x20, mode);
         put_u32(hw, off + 0x24, 0);
 
         if va_offset == 0 {
-            io_va = io_va.checked_add(span).ok_or(EOVERFLOW)?;
+            io_va = io_va.checked_add(total_span).ok_or(EOVERFLOW)?;
         }
     }
 

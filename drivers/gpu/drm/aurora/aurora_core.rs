@@ -484,10 +484,12 @@ mod tests {
 
     #[test]
     fn test_chip_table_coverage() {
-        /* 6 Tier 3 G13/G14 + 2 Classic G15S/G16G + T6040/T6041 + G17P + 3 T6050 boards. */
-        eqs!(chip::CHIPS.len() => 14, ok!(chip::lookup_by_id(0x6050)).gpu_variant => 'S' as u32);
-        checks!([0x8103, 0x6000, 0x6001, 0x8112, 0x6020, 0x6021, 0x6030, 0x8132, 0x6040, 0x6041,
-                 0x8140, 0x6050].iter().all(|&id| chip::lookup_by_id(id).is_some()),
+        /* 8 Tier 3 G13/G14 + 2 Classic G15S/G16G + T6040/T6041 + G17P + 3 T6050 boards. */
+        eqs!(chip::CHIPS.len() => 16, ok!(chip::lookup_by_id(0x6050)).gpu_variant => 'S' as u32);
+        checks!([0x8103, 0x6000, 0x6001, 0x6002, 0x8112, 0x6020, 0x6021, 0x6022,
+                 0x6030, 0x8132, 0x6040, 0x6041, 0x8140, 0x6050]
+                    .iter()
+                    .all(|&id| chip::lookup_by_id(id).is_some()),
                 chip::lookup_by_id(0x8122).is_none(), chip::lookup_by_id(0xdead).is_none());
         let compute = |s: &chip::ChipSpec| (s.compute_channels(), s.firmware_cross_waits(),
             s.compute_visible_completion(), s.firmware_render_cross_waits());
@@ -8827,15 +8829,17 @@ mod tests {
             V27_2_REGMAP_OFFSET, V27_2_REGMAP_SLOTS, V27_2_SGX_SRAM_PTR_OFFSET,
         };
 
-        /* All six G13/G14 SoCs are present with 39-bit IAS and 40/42-bit OAS geometry. */
-        assert_eq!(V27_2_HW_CONFIGS.len(), 6);
+        /* All eight G13/G14 SoCs are present with 39-bit IAS and 40/42-bit OAS geometry. */
+        assert_eq!(V27_2_HW_CONFIGS.len(), 8);
         for (id, gen, var, oas) in [
             (0x8103u32, 13u32, b'G' as u32, 40u32),
             (0x6000, 13, b'S' as u32, 42),
             (0x6001, 13, b'C' as u32, 42),
+            (0x6002, 13, b'D' as u32, 42),
             (0x8112, 14, b'G' as u32, 40),
             (0x6020, 14, b'S' as u32, 42),
             (0x6021, 14, b'C' as u32, 42),
+            (0x6022, 14, b'D' as u32, 42),
         ] {
             let cfg = ok!(lookup_v27_2_hw(id));
             assert_eq!((cfg.gpu_gen, cfg.gpu_variant), (gen, var));
@@ -8849,16 +8853,25 @@ mod tests {
         assert!(lookup_v27_2_hw(0x8132).is_none());
 
         /* Writable bitmasks: slot 1 is RO everywhere; slot 9 is RW on T8112/T600x/T602x
-         * and RO on T8103; slots 11 & 18 are RW only on T602x. */
+         * and RO on T8103; slots 11 & 18 are RW only on T602x; slot 13 (ANE1) is RW only
+         * on dual-die T6002 and T6022. */
         let t8103 = ok!(lookup_v27_2_hw(0x8103));
+        let t6002 = ok!(lookup_v27_2_hw(0x6002));
         let t8112 = ok!(lookup_v27_2_hw(0x8112));
         let t6020 = ok!(lookup_v27_2_hw(0x6020));
+        let t6022 = ok!(lookup_v27_2_hw(0x6022));
         assert_eq!(t8103.writable & (1u64 << 1), 0);
         assert_eq!(t8103.writable & (1u64 << 9), 0);
         assert_ne!(t8112.writable & (1u64 << 9), 0);
         assert_eq!(t8112.writable & (1u64 << 11), 0);
+        assert_eq!(t8112.writable & (1u64 << 13), 0);
+        assert_ne!(t6002.writable & (1u64 << 13), 0);
+        assert_eq!(t6002.writable & (1u64 << 18), 0);
         assert_ne!(t6020.writable & (1u64 << 11), 0);
         assert_ne!(t6020.writable & (1u64 << 18), 0);
+        assert_eq!(t6020.writable & (1u64 << 13), 0);
+        assert_ne!(t6022.writable & (1u64 << 13), 0);
+        assert_ne!(t6022.writable & (1u64 << 18), 0);
 
         /* Populate T8112 (M2) 60-slot regmap without live UAT and verify wire encoding. */
         let entry_sz = core::mem::size_of::<abi::FwRegmapEntry>();
@@ -8919,6 +8932,48 @@ mod tests {
         let sram_va = read_u64(&hw, V27_2_SGX_SRAM_PTR_OFFSET);
         assert!(sram_va >= V27_2_MMIO_VA_BASE);
         assert_eq!(next_t6020, sram_va + 0x2_0000);
+
+        /* Dual-die T6002 encodes slot 1 (temp sensor) as total=0x8000 / range=0x4000,
+         * maps die-1 NIA idle in slot 7, and leaves slot 13 (ANE1) unmapped RW. */
+        let next_t6002 = ok!(populate_v27_2_regmap(
+            t6002,
+            0x4_0400_0000,
+            0x0200_0000,
+            None,
+            &mut hw
+        ));
+        assert!(next_t6002 > V27_2_MMIO_VA_BASE);
+        assert_eq!(read_u64(&hw, s1), 0x2_8e49_4000);
+        assert_eq!(read_u32(&hw, s1 + 0x10), 0x8000);
+        assert_eq!(read_u32(&hw, s1 + 0x14), 0x4000);
+        let s7 = V27_2_REGMAP_OFFSET + 7 * entry_sz;
+        assert_eq!(read_u64(&hw, s7), 0x22_643c_4000);
+        assert_ne!(read_u64(&hw, s7 + 0x08), 0);
+        let s13 = V27_2_REGMAP_OFFSET + 13 * entry_sz;
+        assert_eq!(read_u64(&hw, s13 + 0x08), 0);
+        assert_eq!(read_u32(&hw, s13 + 0x20), 2);
+
+        /* Dual-die T6022 encodes both slot 1 (temp) and slot 18 (AFR) as dual-die
+         * 0x8000 / 0x4000 windows, plus Fender SRAM at +0xfa0. */
+        let next_t6022 = ok!(populate_v27_2_regmap(
+            t6022,
+            0x4_0400_0000,
+            0x0200_0000,
+            None,
+            &mut hw
+        ));
+        assert_eq!(read_u64(&hw, s1), 0x2_8e47_8000);
+        assert_eq!(read_u32(&hw, s1 + 0x10), 0x8000);
+        assert_eq!(read_u32(&hw, s1 + 0x14), 0x4000);
+        let s18 = V27_2_REGMAP_OFFSET + 18 * entry_sz;
+        assert_eq!(read_u64(&hw, s18), 0x4_04ea_c000);
+        assert_eq!(read_u32(&hw, s18 + 0x10), 0x8000);
+        assert_eq!(read_u32(&hw, s18 + 0x14), 0x4000);
+        assert_eq!(read_u32(&hw, s18 + 0x20), 2);
+        assert_eq!(read_u64(&hw, s13 + 0x08), 0);
+        assert_eq!(read_u32(&hw, s13 + 0x20), 2);
+        let sram_va_t6022 = read_u64(&hw, V27_2_SGX_SRAM_PTR_OFFSET);
+        assert_eq!(next_t6022, sram_va_t6022 + 0x2_0000);
     }
 
     #[test]
@@ -9090,27 +9145,61 @@ mod tests {
         let rd32 = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
         let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
 
-        for (chip_id, clusters, cores, wide, id18, expected_oas_mask) in [
-            (0x8103u32, 1u32, 8u32, 0xffu128, 0u32, 0x0000_00ff_ffff_c000u64),
-            (0x6000, 2, 16, 0xffffu128, 0, 0x0000_03ff_ffff_c000),
-            (0x8112, 1, 10, 0x3ffu128, 0, 0x0000_00ff_ffff_c000),
-            (0x6020, 2, 19, 0x7_ffffu128, 0x0112_2412, 0x0000_03ff_ffff_c000),
+        /* Verify full 27.2 wire layout builders across ALL eight M1/M2 SoCs. */
+        assert_eq!(v27_2_root::V27_2_SOC_PARAMS.len(), 8);
+        for (chip_id, dies, clusters, cores, wide, id18, id_cl, expected_oas_mask) in [
+            (0x8103u32, 1u32, 1u32, 8u32, 0xffu128, 0u32, 0u32, 0x0000_00ff_ffff_c000u64),
+            (0x6000, 1, 2, 16, 0xffffu128, 0x0132_0200, 0x0020_2311, 0x0000_03ff_ffff_c000),
+            (0x6001, 1, 4, 32, 0xffff_ffffu128, 0x0132_0200, 0x0040_2311, 0x0000_03ff_ffff_c000),
+            (
+                0x6002,
+                2,
+                8,
+                64,
+                0xffff_ffff_ffff_ffffu128,
+                0x0264_0200,
+                0x0080_2311,
+                0x0000_03ff_ffff_c000,
+            ),
+            (0x8112, 1, 1, 10, 0x3ffu128, 0, 0, 0x0000_00ff_ffff_c000),
+            (0x6020, 1, 2, 19, 0x7_ffffu128, 0x0112_2412, 0, 0x0000_03ff_ffff_c000),
+            (0x6021, 1, 4, 38, 0x3f_ffff_ffffu128, 0x0112_2412, 0, 0x0000_03ff_ffff_c000),
+            (
+                0x6022,
+                2,
+                8,
+                76,
+                0x0fff_ffff_ffff_ffff_ffffu128,
+                0x0224_2412,
+                0,
+                0x0000_03ff_ffff_c000,
+            ),
         ] {
             let soc = ok!(lookup_v27_2_soc(chip_id));
             let hw_cfg = ok!(v27_2_hw::lookup_v27_2_hw(chip_id));
+            assert_eq!(soc.num_dies, dies);
+            assert_eq!(soc.max_num_clusters, clusters);
+            assert_eq!(soc.clustering.is_some(), clusters > 1);
+            assert!(soc.compute_preempt1 >= 0x7f80);
+            assert_ne!(soc.tiling_control, 0);
             let layout = soc.layout;
             let board = V27_2BoardInput {
                 soc,
                 hw_cfg,
-                sgx_base_pa: 0x2_0400_0000,
+                sgx_base_pa: if expected_oas_mask > 0xff_ffff_c000 {
+                    0x4_0400_0000
+                } else {
+                    0x2_0400_0000
+                },
                 sgx_size: 0x0200_0000,
                 uat_ttb_base: 0x8_0000_0000,
                 gpu_rev_id: v27_2_root::GPU_REV_B1,
                 num_clusters: clusters,
-                num_frags: 8,
+                num_frags: soc.max_num_cores,
                 total_active_cores: cores,
                 core_mask_wide: wide,
                 id_unk18: id18,
+                id_clusters: id_cl,
                 copy_bytes: 0x10000,
                 has_sram_table: !soc.is_g13,
                 pwr: &pwr,
@@ -9120,9 +9209,25 @@ mod tests {
             ok!(hw.resize(layout.hardware_bytes, 0, GFP_KERNEL));
             assert!(populate_v27_2_hwdata(&board, None, &mut hw).is_ok());
             assert_eq!(rd32(&hw, v27_2_root::HW_CHIP_ID_OFF), chip_id);
+            assert_eq!(rd32(&hw, 0x10d4), soc.gpu_core_id);
             assert_eq!(rd32(&hw, 0x10dc), cores);
             assert_eq!(rd32(&hw, 0x10e0), 2);
-            /* T6020 B1 normalizes to B0; G14G keeps B1. */
+            if chip_id == 0x6002 {
+                /* Dual-die G13D kick masks (4 TA, 6 3D, 6 CL) and 16-MCC mask. */
+                assert_eq!(
+                    (rd32(&hw, 0x2668), rd32(&hw, 0x266c), rd32(&hw, 0x2670)),
+                    (0xf, 0x3f, 0x3f)
+                );
+                assert_eq!(rd64(&hw, 0x10a8), 0xffff);
+                assert_eq!(rd64(&hw, 0x267c), wide as u64);
+            }
+            if chip_id == 0x6022 {
+                /* Dual-die G14D wide 128-bit core mask, 16-MCC mask, and core ID 18. */
+                assert_eq!(rd64(&hw, 0x267c), wide as u64);
+                assert_eq!(rd64(&hw, 0x2684), (wide >> 64) as u64);
+                assert_eq!(rd64(&hw, ok!(layout.hardware_at(0x10a8))), 0xffff);
+            }
+            /* T602x B1 normalizes to B0; G13/G14G keep B1. */
             if layout.wide_core_mask {
                 assert_eq!(rd32(&hw, 0x10d8), v27_2_root::GPU_REV_B0);
             } else {
@@ -9137,6 +9242,11 @@ mod tests {
                 ok!(KVec::with_capacity(layout.controller_bytes, GFP_KERNEL));
             ok!(ctrl_buf.resize(layout.controller_bytes, 0, GFP_KERNEL));
             assert!(populate_v27_2_controller(&board, 0xffff_ff80_0100_0080, &mut ctrl_buf).is_ok());
+            if let Some([fast1, alarm1, inv1]) = layout.die1_words {
+                assert_eq!(rd64(&ctrl_buf, fast1), soc.fast_sensor_mask[1]);
+                assert_eq!(rd64(&ctrl_buf, alarm1), soc.fast_sensor_mask[1]);
+                assert_eq!(rd64(&ctrl_buf, inv1), soc.fast_sensor_mask_alt[1]);
+            }
 
             let mut glob: KVec<u8> = ok!(KVec::with_capacity(layout.globals_bytes, GFP_KERNEL));
             ok!(glob.resize(layout.globals_bytes, 0, GFP_KERNEL));
@@ -9213,9 +9323,11 @@ mod tests {
             (0x8103u32, 40u32),
             (0x6000, 42),
             (0x6001, 42),
+            (0x6002, 42),
             (0x8112, 40),
             (0x6020, 42),
             (0x6021, 42),
+            (0x6022, 42),
         ] {
             let spec = ok!(chip::lookup_by_id(id));
             assert!(spec.is_tier3());
@@ -9272,7 +9384,10 @@ mod tests {
         assert!(queue::tier3_empty_backlog_terminates());
 
         /* Shutdown must never touch G17-only SGX_G17_GATING_CTRL on Tier 3, Classic, or M5. */
-        for id in [0x8103u32, 0x6000, 0x6001, 0x8112, 0x6020, 0x6021, 0x6030, 0x8132, 0x6040, 0x6050] {
+        for id in [
+            0x8103u32, 0x6000, 0x6001, 0x6002, 0x8112, 0x6020, 0x6021, 0x6022, 0x6030, 0x8132,
+            0x6040, 0x6050,
+        ] {
             let spec = ok!(chip::lookup_by_id(id));
             assert!(!fw::shutdown_writes_g17_gating(spec));
         }
@@ -9357,7 +9472,7 @@ mod tests {
         /* All Tier 3 (G13/G14) firmware 27.2 chips share kernel TTB1 in user ASIDs so
          * gPM_SP(0) can read/write KernelGpu parameter-buffer page_list/block_list, while
          * Classic G15/G16 keep user TTB1 isolated on empty_ttb1_dma. */
-        for id in [0x8103u32, 0x6000, 0x6001, 0x8112, 0x6020, 0x6021] {
+        for id in [0x8103u32, 0x6000, 0x6001, 0x6002, 0x8112, 0x6020, 0x6021, 0x6022] {
             assert!(ok!(chip::lookup_by_id(id)).tier3_shares_kernel_ttb1());
         }
         for id in [0x6030u32, 0x8132, 0x6040, 0x6041, 0x8140, 0x6050] {
