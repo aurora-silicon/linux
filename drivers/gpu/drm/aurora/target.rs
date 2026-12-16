@@ -973,7 +973,7 @@ impl SksmTargets {
             self.retired = new_retired;
         }
         if let (Some(geometry), Some(obj)) = (alloc.geometry, alloc.tpc.take()) {
-            let need_tpc = geometry.bytes(self.is_m5) > self.geometry.bytes(self.is_m5);
+            let need_tpc = geometry.bytes(self.has_gtp) > self.geometry.bytes(self.has_gtp);
             if need_tpc {
                 if let Some(old) = self.tpc.replace(obj) {
                     self.retire_noalloc(old, busy, discard_out);

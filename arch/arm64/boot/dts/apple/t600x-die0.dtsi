@@ -1071,9 +1071,15 @@
 		#mbox-cells = <0>;
 	};
 
+	/*
+	 * The ISP's CPU DART. Its address filter is the page at
+	 * 0x3860ec000 (ADT dart-isp0 reg[5]), which the bootloader programs.
+	 */
 	isp_dart0: iommu@3860e8000 {
 		compatible = "apple,t6000-dart";
-		reg = <0x3 0x860e8000 0x0 0x4000>;
+		reg = <0x3 0x860e8000 0x0 0x4000>,
+		      <0x3 0x860ec000 0x0 0x4000>;
+		reg-names = "dart", "dapf";
 		#iommu-cells = <1>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 543 IRQ_TYPE_LEVEL_HIGH>;

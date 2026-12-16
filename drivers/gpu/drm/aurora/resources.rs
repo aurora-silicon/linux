@@ -53,6 +53,9 @@ const GPU_PAGE: usize = 0x4000;
 const _: () = {
     assert!(crate::chip::M5_J714.block_bytes().is_power_of_two());
     assert!(crate::chip::M5_J716C.block_bytes().is_power_of_two());
+    assert!(crate::chip::M5_J775D.block_bytes().is_power_of_two());
+    assert!(crate::chip::M5_J813.block_bytes().is_power_of_two());
+    assert!(crate::chip::M5_J704.block_bytes().is_power_of_two());
     assert!(core::mem::size_of::<uapi::drm_aurora_compute_program>() == 32);
     assert!(core::mem::size_of::<uapi::drm_aurora_render_program>() == 40);
 };
@@ -757,7 +760,8 @@ impl PoolGeometry {
         }
         let directory_bytes =
             round_page((directory_entries as usize).checked_mul(8).ok_or(EINVAL)?)?;
-        let freelist_bytes = round_page(blocks.checked_mul(8).ok_or(EINVAL)?)?;
+        let stride = if board.j813_forms { 0x40 } else { 8 };
+        let freelist_bytes = round_page(blocks.checked_mul(stride).ok_or(EINVAL)?)?;
         if freelist_bytes >> 12 >= 1 << 20 {
             return Err(EINVAL);
         }

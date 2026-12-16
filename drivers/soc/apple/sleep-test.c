@@ -2017,18 +2017,24 @@ static void apple_sleep_test_t6031_ane(struct kunit *test)
 
 static void apple_sleep_test_t8103_slp_ddr_policy(struct kunit *test)
 {
-	/* Unbound PMP keeps DRAM powered unless crashed or deep_once. */
-	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(false, 0, false, false));
-	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(false, 7, false, false));
-	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(false, 0, true, false));
-	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(false, 0, false, true));
+	/* Boards without a bound AOP (e.g. J274 Mac mini) keep DRAM powered. */
+	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(false, false, 0, false, false));
+	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(false, true, 7, false, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(false, true, 7, true, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(false, true, 7, false, true));
 
-	/* Bound PMP drops SLP_DDR only when its commit stop succeeded. */
-	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(true, 0, false, false));
-	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(true, 3, false, false));
-	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(true, 7, false, false));
-	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(true, 0, true, false));
-	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(true, 0, false, true));
+	/* Unbound PMP keeps DRAM powered unless crashed or deep_once. */
+	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(true, false, 0, false, false));
+	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(true, false, 7, false, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(true, false, 0, true, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(true, false, 0, false, true));
+
+	/* Bound AOP + PMP drops SLP_DDR only when PMP commit stop succeeded. */
+	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(true, true, 0, false, false));
+	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(true, true, 3, false, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(true, true, 7, false, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(true, true, 0, true, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(true, true, 0, false, true));
 }
 
 static struct kunit_case apple_sleep_test_cases[] = {
