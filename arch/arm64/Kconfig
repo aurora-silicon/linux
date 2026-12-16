@@ -2606,6 +2606,26 @@ config UNWIND_PATCH_PAC_INTO_SCS
 config ARM64_INSN_SCAN
 	bool
 
+config ARM64_TEXT_PROTECT
+	bool "Kernel executable text protection hooks"
+	depends on STRICT_KERNEL_RWX
+	select ARM64_INSN_SCAN
+	help
+	  Route runtime kernel text patching and transitions that make kernel
+	  memory executable through a static-key-guarded architecture
+	  interface. A hypervisor or privileged monitor can register a backend
+	  that performs the write or permission change itself (returning
+	  ARM64_TEXT_PROTECT_HANDLED) to enforce text integrity.
+
+	  This option also includes an opt-in software instruction scanner
+	  (arm64_text_protect_scan=1). The software scanner is advisory only:
+	  it inspects the source buffer or range before the mapping changes,
+	  and the memory can still be modified afterwards through another
+	  mapping or directly by the kernel it runs in.
+
+	  When no backend is active, each hook compiles to a single patched
+	  branch. Say N unless using a text-protection backend or testing.
+
 config ARM64_CONTPTE
 	bool "Contiguous PTE mappings for user memory" if EXPERT
 	depends on TRANSPARENT_HUGEPAGE
