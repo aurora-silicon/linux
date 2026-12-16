@@ -173,11 +173,57 @@ static void apple_pcie_radio_sleep_managed_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_radio_sleep_owned(&pdev->dev));
 }
 
+static void apple_pcie_adopted_link_up_test(struct kunit *test)
+{
+	/* CLKREQ#-capable port: L0 and ASPM L1/L1.2 (BUSY set) are live; L2 or UP=0 are not. */
+	KUNIT_EXPECT_TRUE(test, apple_pcie_adopted_link_up(true, PORT_LINKSTS_UP));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_adopted_link_up(true, PORT_LINKSTS_UP |
+								 PORT_LINKSTS_BUSY));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_adopted_link_up(true, PORT_LINKSTS_UP |
+								  PORT_LINKSTS_L2));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_adopted_link_up(true, 0));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_adopted_link_up(true, PORT_LINKSTS_BUSY));
+
+	/* Non-CLKREQ# port preserves the stricter UP-without-BUSY check. */
+	KUNIT_EXPECT_TRUE(test, apple_pcie_adopted_link_up(false, PORT_LINKSTS_UP));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_adopted_link_up(false, PORT_LINKSTS_UP |
+								   PORT_LINKSTS_BUSY));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_adopted_link_up(false, 0));
+}
+
+static void apple_pcie_is_t6050_n1_control_test(struct kunit *test)
+{
+	struct pci_dev *dev;
+
+	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+
+	dev->vendor = PCI_VENDOR_ID_APPLE;
+	dev->device = 0x1900;
+	KUNIT_EXPECT_TRUE(test, apple_pcie_is_t6050_n1_control(dev));
+
+	dev->device = 0x1901;
+	KUNIT_EXPECT_TRUE(test, apple_pcie_is_t6050_n1_control(dev));
+
+	dev->device = 0x1902;
+	KUNIT_EXPECT_FALSE(test, apple_pcie_is_t6050_n1_control(dev));
+
+	dev->vendor = 0x17a0;
+	dev->device = 0x9755;
+	KUNIT_EXPECT_FALSE(test, apple_pcie_is_t6050_n1_control(dev));
+
+	dev->vendor = 0x1234;
+	dev->device = 0x1900;
+	KUNIT_EXPECT_FALSE(test, apple_pcie_is_t6050_n1_control(dev));
+}
+
 static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_remove_quiesces_neo_sleep_test),
 	KUNIT_CASE(apple_pcie_remove_quiesces_t6050_sleep_test),
 	KUNIT_CASE(apple_pcie_shutdown_quiesces_sleep_works_test),
 	KUNIT_CASE(apple_pcie_radio_sleep_managed_test),
+	KUNIT_CASE(apple_pcie_adopted_link_up_test),
+	KUNIT_CASE(apple_pcie_is_t6050_n1_control_test),
 	{}
 };
 
