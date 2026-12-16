@@ -294,6 +294,30 @@ unlock:
 	return 0;
 }
 
+/* Append each unsubmitted metadata surface in @pool_type; buf_lock held. */
+static struct isp_buflist_buffer *
+isp_append_meta(struct isp_buflist_buffer *bufd, struct isp_surf **surfs,
+		unsigned int count, u32 pool_type, unsigned int *num_buffers)
+{
+	for (unsigned int i = 0; i < count; i++) {
+		struct isp_surf *meta = surfs[i];
+
+		if (meta->submitted)
+			continue;
+
+		bufd->num_planes = 1;
+		bufd->pool_type = pool_type;
+		bufd->iovas[0] = meta->iova;
+		bufd->flags[0] = 0x40000000;
+		bufd++;
+		(*num_buffers)++;
+
+		meta->submitted = true;
+	}
+
+	return bufd;
+}
+
 /*
  * With a capture metadata pool, the firmware takes the metadata buffers
  * before CH_START and the capture metadata and capture buffers after it,
@@ -325,43 +349,14 @@ static int isp_submit_buffers(struct apple_isp *isp, bool pre_start)
 	bl->type = 1;
 
 	spin_lock_irqsave(&isp->buf_lock, flags);
-	for (int i = 0; i < isp_num_meta(isp); i++) {
-		struct isp_surf *meta = isp->meta_surfs[i];
-
-		if (meta->submitted)
-			continue;
-
-		/* printk("Submit: 0x%llx .. 0x%llx (meta)\n", meta->iova,
-		       meta->iova + meta->size); */
-
-		bufd->num_planes = 1;
-		bufd->pool_type = 0;
-		bufd->iovas[0] = meta->iova;
-		bufd->flags[0] = 0x40000000;
-		bufd++;
-		num_buffers++;
-
-		meta->submitted = true;
-	}
+	bufd = isp_append_meta(bufd, isp->meta_surfs, isp_num_meta(isp), 0,
+			       &num_buffers);
 
 	if (isp_num_capmeta(isp) && pre_start)
 		goto send;
 
-	for (int i = 0; i < isp_num_capmeta(isp); i++) {
-		struct isp_surf *meta = isp->capmeta_surfs[i];
-
-		if (meta->submitted)
-			continue;
-
-		bufd->num_planes = 1;
-		bufd->pool_type = ISP_BUFLIST_POOL_CAPTURE_META;
-		bufd->iovas[0] = meta->iova;
-		bufd->flags[0] = 0x40000000;
-		bufd++;
-		num_buffers++;
-
-		meta->submitted = true;
-	}
+	bufd = isp_append_meta(bufd, isp->capmeta_surfs, isp_num_capmeta(isp),
+			       ISP_BUFLIST_POOL_CAPTURE_META, &num_buffers);
 
 	/* One rendered pool per batch; the rest stays pending for the next. */
 	while (num_rendered < isp_num_rendered(isp) &&
