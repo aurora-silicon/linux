@@ -32,7 +32,7 @@ use crate::shim::{self, PinnedPages};
 use crate::target::{target_arena_end, target_arena_start, VaArena};
 use crate::uat::{
     encode_user_pte, PgTable, Uat, CONST_SCRATCH, CONST_ZERO, PTE_GPU_FW_SHARED_RW,
-    PTE_GPU_SHARED_RO, PTE_GPU_SHARED_RW, PTE_NG,
+    PTE_GPU_FW_USER_RW, PTE_GPU_SHARED_RO, PTE_GPU_SHARED_RW, PTE_NG,
 };
 
 const DEFAULT_KERNEL_HOLE_START: u64 = 0x70_0000_0000;
@@ -965,6 +965,11 @@ impl WnTable {
 // SAFETY: the leases' pointers stay valid while held (`WnLease::completed`); the table is only
 unsafe impl Send for WnTable {}
 
+struct VmTier3RenderScratch {
+    mem: PinnedPages,
+    multi_cluster: bool,
+}
+
 #[pin_data(PinnedDrop)]
 pub(crate) struct Vm {
     pub(crate) id: u32,
@@ -1003,6 +1008,9 @@ pub(crate) struct Vm {
     #[pin]
     tier3_comp_preempt: Mutex<Option<PinnedPages>>,
     tier3_comp_preempt_mapped: AtomicBool,
+    #[pin]
+    tier3_render_scratch: Mutex<Option<VmTier3RenderScratch>>,
+    tier3_render_epoch: AtomicU64,
     #[pin]
     classic_scs: Mutex<Option<KBox<VmClassicScs>>>,
     classic_scs_seeds: AtomicU32,
@@ -1133,6 +1141,8 @@ impl Vm {
                 classic_compute_mapped: AtomicBool::new(false),
                 tier3_comp_preempt <- new_mutex!(None),
                 tier3_comp_preempt_mapped: AtomicBool::new(false),
+                tier3_render_scratch <- new_mutex!(None),
+                tier3_render_epoch: AtomicU64::new(u64::MAX),
                 classic_scs <- new_mutex!(None),
                 classic_scs_seeds: AtomicU32::new(0),
                 classic_scs_render <- new_mutex!(None),
@@ -3145,6 +3155,126 @@ impl Vm {
         Ok(())
     }
 
+    /// Lazily allocate and map private per-VM Tier 3 render scratch buffers
+    /// (`scene_scratch`, `tpc_buf`, `tilemap_buf`, `aux_fb`, plus multi-cluster buffers)
+    /// across all `RENDER_PASS_SLOTS` slots so cross-VM switches require zero WC scrubbing.
+    /// When `recovery_epoch` advances after a GPU recovery, zeroes the VM's scratch outside
+    /// the device submit lock before reuse.
+    pub(crate) fn ensure_tier3_render_scratch(
+        &self,
+        multi_cluster: bool,
+        recovery_epoch: u64,
+    ) -> Result {
+        if self.tier3_render_epoch.load(Ordering::Acquire) == recovery_epoch {
+            return Ok(());
+        }
+        let mut slot = self.tier3_render_scratch.lock();
+        if self.tier3_render_epoch.load(Ordering::Acquire) == recovery_epoch {
+            return Ok(());
+        }
+        if let Some(ref sc) = *slot {
+            sc.mem.zero(0, sc.mem.size())?;
+            self.tier3_render_epoch
+                .store(recovery_epoch, Ordering::Release);
+            return Ok(());
+        }
+        use crate::v27_2_rt as t3;
+        let slot_bytes = t3::tier3_render_scratch_slot_bytes(multi_cluster);
+        let total_bytes = t3::tier3_render_scratch_total_bytes(multi_cluster);
+        let mem = PinnedPages::new(self.raw_dev, total_bytes)?;
+        let entries = t3::RENDER_PASS_SLOTS * if multi_cluster { 6 } else { 4 };
+        let mut batch: KVec<(u64, &[u64], u64)> = KVec::with_capacity(entries, GFP_KERNEL)?;
+        for s in 0..t3::RENDER_PASS_SLOTS {
+            let base = s * slot_bytes;
+            let va_off = (s as u64) * t3::TIER3_RENDER_SLOT_STRIDE;
+            batch.push(
+                (
+                    t3::TIER3_RENDER_SCENE_SCRATCH_VA + va_off,
+                    mem.range(base, t3::RENDER_SCENE_SCRATCH_BYTES)?,
+                    PTE_GPU_SHARED_RW,
+                ),
+                GFP_KERNEL,
+            )?;
+            /* `tpc_buf` is FW-writable while staying per-ASID in user TTB0. */
+            batch.push(
+                (
+                    t3::TIER3_RENDER_TPC_VA + va_off,
+                    mem.range(base + t3::RENDER_SCRATCH_TPC_OFF, t3::RENDER_TPC_BYTES)?,
+                    PTE_GPU_FW_USER_RW,
+                ),
+                GFP_KERNEL,
+            )?;
+            batch.push(
+                (
+                    t3::TIER3_RENDER_TILEMAP_VA + va_off,
+                    mem.range(
+                        base + t3::RENDER_SCRATCH_TILEMAP_OFF,
+                        t3::RENDER_TILEMAP_BYTES,
+                    )?,
+                    PTE_GPU_SHARED_RW,
+                ),
+                GFP_KERNEL,
+            )?;
+            batch.push(
+                (
+                    t3::TIER3_RENDER_AUX_FB_VA + va_off,
+                    mem.range(
+                        base + t3::RENDER_SCRATCH_AUX_FB_OFF,
+                        t3::RENDER_AUX_FB_BYTES,
+                    )?,
+                    PTE_GPU_SHARED_RW,
+                ),
+                GFP_KERNEL,
+            )?;
+            if multi_cluster {
+                batch.push(
+                    (
+                        t3::TIER3_RENDER_CLUSTER_TILEMAPS_VA + va_off,
+                        mem.range(
+                            base + t3::RENDER_SCRATCH_CL_TILEMAPS_OFF,
+                            t3::RENDER_CLUSTER_TILEMAPS_BYTES,
+                        )?,
+                        PTE_GPU_SHARED_RW,
+                    ),
+                    GFP_KERNEL,
+                )?;
+                batch.push(
+                    (
+                        t3::TIER3_RENDER_CLUSTER_META_VA + va_off,
+                        mem.range(
+                            base + t3::RENDER_SCRATCH_CL_META_OFF,
+                            t3::RENDER_CLUSTER_META_BYTES,
+                        )?,
+                        PTE_GPU_SHARED_RW,
+                    ),
+                    GFP_KERNEL,
+                )?;
+            }
+        }
+        self.map_internal_batch(&batch)?;
+        drop(batch);
+        *slot = Some(VmTier3RenderScratch { mem, multi_cluster });
+        self.tier3_render_epoch
+            .store(recovery_epoch, Ordering::Release);
+        Ok(())
+    }
+
+    /// Zero all pipelined `tpc_buf` slots for this VM before answering a Tier 3
+    /// recovery round that reports a stopped tiler.
+    pub(crate) fn zero_tier3_render_tpc(&self) -> Result {
+        use crate::v27_2_rt as t3;
+        let slot = self.tier3_render_scratch.lock();
+        let Some(ref sc) = *slot else {
+            return Ok(());
+        };
+        let slot_bytes = t3::tier3_render_scratch_slot_bytes(sc.multi_cluster);
+        for s in 0..t3::RENDER_PASS_SLOTS {
+            sc.mem
+                .zero(s * slot_bytes + t3::RENDER_SCRATCH_TPC_OFF, t3::RENDER_TPC_BYTES)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn map_internal_pages(&self, gva: u64, pages: &[u64]) -> Result {
         self.map_internal_pages_with_prot(gva, pages, PTE_GPU_SHARED_RW)
     }
@@ -3370,6 +3500,14 @@ impl PinnedDrop for Vm {
                 crate::v27_2_rt::TIER3_COMP_PREEMPT_LOWER_BASE,
                 pre.size() as u64,
             )]);
+        }
+        if let Some(sc) = self.tier3_render_scratch.lock().take() {
+            let mut ranges = [(0u64, 0u64); crate::v27_2_rt::RENDER_PASS_SLOTS * 6];
+            let n = crate::v27_2_rt::tier3_render_scratch_unmap_ranges(
+                sc.multi_cluster,
+                &mut ranges,
+            );
+            self.unmap_internal_ranges(&ranges[..n]);
         }
         if let Some(scs) = self.classic_scs.lock().take() {
             self.unmap_classic_scs(scs.seeds);

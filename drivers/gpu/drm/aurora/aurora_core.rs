@@ -9629,16 +9629,35 @@ mod tests {
             !v27_2_rt::tier3_vm_busy(false, 7, 7, true),
             !v27_2_rt::tier3_vm_busy(false, 9, 7, false)
         );
-        /* Lazy dirty-slot render scratch scrub: clean slots (0) are skipped; foreign or
-         * recovery-poisoned slots (u64::MAX) are scrubbed before another VM runs. */
-        checks!(
-            !v27_2_rt::tier3_render_slot_needs_scrub(0, 8, false),
-            !v27_2_rt::tier3_render_slot_needs_scrub(0, 8, true),
-            !v27_2_rt::tier3_render_slot_needs_scrub(8, 8, false),
-            v27_2_rt::tier3_render_slot_needs_scrub(7, 8, false),
-            v27_2_rt::tier3_render_slot_needs_scrub(8, 8, true),
-            v27_2_rt::tier3_render_slot_needs_scrub(u64::MAX, 8, false)
+        /* Per-VM private Tier 3 render scratch layout is page-aligned and produces
+         * exact non-overlapping unmap ranges for single- and multi-cluster SoCs. */
+        let pg = chip::PAGE_SIZE;
+        eqs!(
+            v27_2_rt::RENDER_SCRATCH_TPC_OFF % pg => 0,
+            v27_2_rt::RENDER_SCRATCH_TILEMAP_OFF % pg => 0,
+            v27_2_rt::RENDER_SCRATCH_AUX_FB_OFF % pg => 0,
+            v27_2_rt::RENDER_SCRATCH_SINGLE_SLOT_BYTES % pg => 0,
+            v27_2_rt::RENDER_SCRATCH_CL_TILEMAPS_OFF % pg => 0,
+            v27_2_rt::RENDER_SCRATCH_CL_META_OFF % pg => 0,
+            v27_2_rt::RENDER_SCRATCH_MULTI_SLOT_BYTES % pg => 0
         );
+        let mut ranges = [(0u64, 0u64); v27_2_rt::RENDER_PASS_SLOTS * 6];
+        let n_single = v27_2_rt::tier3_render_scratch_unmap_ranges(false, &mut ranges);
+        eqs!(n_single => v27_2_rt::RENDER_PASS_SLOTS * 4);
+        let mut single_bytes = 0u64;
+        for &(va, sz) in &ranges[..n_single] {
+            assert!(va >= v27_2_rt::TIER3_RENDER_SCENE_SCRATCH_VA);
+            single_bytes += sz;
+        }
+        eqs!(single_bytes => v27_2_rt::tier3_render_scratch_total_bytes(false) as u64);
+        let n_multi = v27_2_rt::tier3_render_scratch_unmap_ranges(true, &mut ranges);
+        eqs!(n_multi => v27_2_rt::RENDER_PASS_SLOTS * 6);
+        let mut multi_bytes = 0u64;
+        for &(va, sz) in &ranges[..n_multi] {
+            assert!(va >= v27_2_rt::TIER3_RENDER_SCENE_SCRATCH_VA);
+            multi_bytes += sz;
+        }
+        eqs!(multi_bytes => v27_2_rt::tier3_render_scratch_total_bytes(true) as u64);
     }
 
     #[test]
