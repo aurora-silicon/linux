@@ -1522,6 +1522,7 @@ static int apple_soc_cpufreq_unpark(struct apple_cpu_priv *priv, bool last)
 	u32 timeout = apple_soc_cpufreq_timeout(priv->info);
 	unsigned int pstate, expected = priv->expected_pstate;
 	u64 reg = readq_relaxed(priv->reg_base + APPLE_DVFS_CMD);
+	bool restored = false;
 
 	if (reg & APPLE_DVFS_CMD_BUSY) {
 		ktime_t now = ktime_get();
@@ -1555,13 +1556,18 @@ static int apple_soc_cpufreq_unpark(struct apple_cpu_priv *priv, bool last)
 		apple_soc_cpufreq_lazy_issue(priv, reg, pstate);
 		apple_soc_cpufreq_park_flush(priv);
 		priv->restores++;
+		restored = true;
 	}
 	if (priv->pending_pstate >= 0 || pstate != expected)
 		apple_soc_cpufreq_publish_cur(priv, pstate, true);
 	priv->pending_pstate = -1;
 	WRITE_ONCE(priv->parked, false);
-	/* Checks the restore, and reports a failed park. */
-	if (!hrtimer_is_queued(&priv->verify_timer))
+	/*
+	 * Verify a written restore or report a refused park; skip the timer
+	 * when the cluster already holds the target state after a clean park.
+	 */
+	if ((restored || priv->park_unreported) &&
+	    !hrtimer_is_queued(&priv->verify_timer))
 		apple_soc_cpufreq_verify_later(priv);
 	return 0;
 }

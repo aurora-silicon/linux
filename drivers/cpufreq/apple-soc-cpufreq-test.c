@@ -2193,6 +2193,55 @@ static void cft_test_park_fast_switch(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, priv->restores, 1);
 }
 
+/*
+ * Unparking directly into the already-active park state writes nothing and
+ * has no failed park to report, so it must not arm the verify timer.
+ */
+static void cft_test_park_noop_unpark(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_park_setup(test);
+	struct apple_cpu_priv *priv = ctx->priv;
+	unsigned int freq;
+	int moved;
+
+	/* Fast switch down to park_pstate while parked: no write, no timer. */
+	KUNIT_ASSERT_TRUE(test, cft_park_both(ctx));
+	KUNIT_EXPECT_FALSE(test, cft_lazy_request(ctx, 0, &freq));
+	KUNIT_EXPECT_EQ(test, freq, 600000);
+	KUNIT_EXPECT_FALSE(test, cft_parked(ctx));
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), CFT_PARK_CMD);
+	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 1);
+	KUNIT_EXPECT_EQ(test, priv->pending_pstate, -1);
+	KUNIT_EXPECT_EQ(test, priv->restores, 0);
+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 600000);
+	cft_park_wake(ctx);
+	cft_park_wake(ctx);
+
+	/* Cap lowered to park_pstate while parked, then CPU wakes: no timer. */
+	ctx = cft_park_setup(test);
+	priv = ctx->priv;
+	KUNIT_ASSERT_TRUE(test, cft_park_both(ctx));
+	KUNIT_EXPECT_FALSE(test, cft_lazy_cap(ctx, 1, 600000, &moved));
+	KUNIT_EXPECT_EQ(test, moved, 1);
+	KUNIT_EXPECT_FALSE(test, cft_park_wake(ctx));
+	KUNIT_EXPECT_FALSE(test, cft_parked(ctx));
+	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 1);
+	KUNIT_EXPECT_EQ(test, priv->restores, 0);
+	cft_park_wake(ctx);
+
+	/* Refused park already at target still arms verify timer to report it. */
+	ctx = cft_park_setup(test);
+	priv = ctx->priv;
+	KUNIT_ASSERT_TRUE(test, cft_park_both(ctx));
+	cft_set_cmd(ctx->regs, 10);
+	KUNIT_EXPECT_TRUE(test, cft_park_wake(ctx));
+	KUNIT_EXPECT_TRUE(test, priv->park_unreported);
+	KUNIT_EXPECT_EQ(test, priv->restores, 0);
+	KUNIT_EXPECT_FALSE(test, cft_verify(ctx));
+	KUNIT_EXPECT_FALSE(test, priv->park_unreported);
+	cft_park_wake(ctx);
+}
+
 /* A waited-for request supersedes parking, and parking stops until a fast switch. */
 static void cft_test_park_set_target(struct kunit *test)
 {
@@ -2955,6 +3004,7 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_park_conditions),
 	KUNIT_CASE(cft_test_park_woken_since),
 	KUNIT_CASE(cft_test_park_fast_switch),
+	KUNIT_CASE(cft_test_park_noop_unpark),
 	KUNIT_CASE(cft_test_park_set_target),
 	KUNIT_CASE(cft_test_park_drain_unlocked),
 	KUNIT_CASE(cft_test_park_limit),
