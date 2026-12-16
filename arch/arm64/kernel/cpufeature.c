@@ -2068,9 +2068,7 @@ static struct cpumask dbm_cpus __read_mostly;
 
 static inline void __cpu_enable_hw_dbm(void)
 {
-	u64 tcr = read_sysreg(tcr_el1) | TCR_EL1_HD;
-
-	write_sysreg(tcr, tcr_el1);
+	sysreg_clear_set(tcr_el1, 0, TCR_EL1_HD);
 	isb();
 	local_flush_tlb_all();
 }
