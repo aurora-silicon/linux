@@ -10472,25 +10472,47 @@ mod tests {
 
     #[test]
     fn test_tier3_tracking_pair_reap_semantics() {
-        let mut trk = [0u8; 0x100];
-        let mut cur = [0u8; 0x10];
-        /* seq == 0 must not be treated as acknowledged even when +0x94 is 0. */
+        let mut trk = [0u8; v27_2_abi::TRACKING_STRIDE];
+        let mut cur = [0u8; v27_2_abi::CURSOR_STRIDE];
+        let cur_va: u64 = 0xffff_ffae_1234_5600;
+        trk[..8].copy_from_slice(&cur_va.to_le_bytes());
+        /* Fill non-header bytes with noise to verify init_tier3_notifier clears them. */
+        trk[8..].fill(0x5a);
+        cur.fill(0xa5);
+
+        v27_2_rt::init_tier3_notifier(&mut trk, &mut cur, 7);
+        eqs!(
+            u64::from_le_bytes(trk[..8].try_into().unwrap()) => cur_va,
+            u32::from_le_bytes(trk[0x08..0x0c].try_into().unwrap()) => 0,
+            u32::from_le_bytes(trk[0x0c..0x10].try_into().unwrap()) => 0,
+            u32::from_le_bytes(trk[0x10..0x14].try_into().unwrap()) => 0x50,
+            u32::from_le_bytes(trk[0x24..0x28].try_into().unwrap()) => 7,
+            u32::from_le_bytes(trk[0x94..0x98].try_into().unwrap()) => 0,
+            u64::from_le_bytes(cur[..8].try_into().unwrap()) => 1
+        );
+        checks!(
+            trk[0xa8..0xb0] == [0xff; 8],
+            cur[8..].iter().all(|&b| b == 0)
+        );
+
+        /* seq == 0 must not be treated as acknowledged even when cursor == 1. */
         assert!(!v27_2_rt::Tier3Runtime::try_reap_tracking_pair(
             trk.as_mut_ptr(),
             cur.as_mut_ptr(),
         ));
-        eqs!(u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]) => 0);
+        eqs!(u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]) => 1);
 
-        /* Once firmware writes +0x0c != 0, cursor advances even while +0x94 stays linked. */
-        trk[0x0c..0x10].copy_from_slice(&3u32.to_le_bytes());
-        trk[0x94..0x98].copy_from_slice(&1u32.to_le_bytes());
+        /* Single-command completion writes +0x0c = 1; cursor already matches. */
+        trk[0x0c..0x10].copy_from_slice(&1u32.to_le_bytes());
         assert!(v27_2_rt::Tier3Runtime::try_reap_tracking_pair(
             trk.as_mut_ptr(),
             cur.as_mut_ptr(),
         ));
-        eqs!(u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]) => 3);
+        eqs!(u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]) => 1);
 
-        /* Re-running once cursor == seq stays acknowledged without altering cursor. */
+        /* If firmware advances +0x0c past 1, try_reap_tracking_pair catches cursor up. */
+        trk[0x0c..0x10].copy_from_slice(&3u32.to_le_bytes());
+        trk[0x94..0x98].copy_from_slice(&1u32.to_le_bytes());
         assert!(v27_2_rt::Tier3Runtime::try_reap_tracking_pair(
             trk.as_mut_ptr(),
             cur.as_mut_ptr(),
