@@ -708,7 +708,8 @@ void brcmf_cfg80211_awdl_stop(struct brcmf_cfg80211_info *cfg)
  * The join watchdog holds up the primary interface, which brcmf_detach()
  * removes before it detaches cfg80211; a timer that fires from then on has no
  * interface to give the join up on. brcmf_detach() stops it before its
- * interface loop, and brcmf_cfg80211_detach() once more for every other path.
+ * interface loop, and brcmf_cfg80211_detach() once more, after
+ * wiphy_unregister(), for every path: until then a connect can arm it again.
  */
 void brcmf_cfg80211_join_watchdog_stop(struct brcmf_cfg80211_info *cfg)
 {
@@ -10985,10 +10986,14 @@ void brcmf_cfg80211_detach(struct brcmf_cfg80211_info *cfg)
 	if (!cfg)
 		return;
 
-	brcmf_cfg80211_join_watchdog_stop(cfg);
 	brcmf_pno_detach(cfg);
 	brcmf_btcoex_detach(cfg);
 	wiphy_unregister(cfg->wiphy);
+	/*
+	 * Not before: wiphy_unregister() is what stops a connect from arming
+	 * the timer again, and it leaves a pending one armed.
+	 */
+	brcmf_cfg80211_join_watchdog_stop(cfg);
 	cancel_delayed_work_sync(&cfg->ps_nap.work);
 	wl_deinit_priv(cfg);
 	cancel_work_sync(&cfg->escan_timeout_work);
