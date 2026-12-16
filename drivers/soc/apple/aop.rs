@@ -3735,20 +3735,14 @@ const HW_CFG_T6040: AopHwConfig = AopHwConfig {
     without_fw_regions: None,
     s2r_notice: AOP_S2R_ENDPOINTS | AOP_S2R_AP_IDLE,
 };
-/// T6040 (J616s) AFK sleep and wake order: the same endpoint sequence T6041
-/// uses. T6040 already used that order under the shared t604x compatible
-/// `apple,t6041-aop`. HW_CFG_T6040 itself stays empty so SoCs that copy it
-/// do not inherit a T604x-only sequence.
+/// T6040 (J616s) and T6041 (J616C) AFK sleep and wake order, as macOS 26.6.2
+/// uses it on the J616C (trace, 8 Nov 2026: sleep to these endpoints in this
+/// order, then the AP idle notice). T6040 already used that order under the
+/// shared t604x compatible `apple,t6041-aop`. HW_CFG_T6040 itself stays empty
+/// so SoCs that copy it do not inherit a T604x-only sequence.
 const HW_CFG_T6040_AFK: AopHwConfig = AopHwConfig {
     sleep_endpoints: &[0x2b, 0x2a, 0x24, 0x20, 0x27, 0x26, 0x28, 0x25, 0x21, 0x29, 0x23, 0x22],
     wake_endpoints: &[0x22, 0x23, 0x29, 0x21, 0x25, 0x28, 0x26, 0x27, 0x20, 0x24, 0x2a, 0x2b],
-    ..HW_CFG_T6040
-};
-/// T6041 (J616C): as T6040, with the AFK sleep and wake order macOS 26.6.2 uses on the J616C
-/// (trace, 8 Nov 2026: sleep to these endpoints in this order, then the AP idle notice).
-const HW_CFG_T6041: AopHwConfig = AopHwConfig {
-    sleep_endpoints: HW_CFG_T6040_AFK.sleep_endpoints,
-    wake_endpoints: HW_CFG_T6040_AFK.wake_endpoints,
     ..HW_CFG_T6040
 };
 /// T8132 (J713): as T6040. The bootloader hands the AOP over the same way, with
@@ -4027,7 +4021,7 @@ kernel::of_device_table!(
         (of::DeviceId::new(c_str!("apple,t6020-aop")), &HW_CFG_T6020),
         (of::DeviceId::new(c_str!("apple,t8140-aop")), &HW_CFG_T8140),
         (of::DeviceId::new(c_str!("apple,t6040-aop")), &HW_CFG_T6040_AFK),
-        (of::DeviceId::new(c_str!("apple,t6041-aop")), &HW_CFG_T6041),
+        (of::DeviceId::new(c_str!("apple,t6041-aop")), &HW_CFG_T6040_AFK),
         (of::DeviceId::new(c_str!("apple,t8132-aop")), &HW_CFG_T8132),
         (of::DeviceId::new(c_str!("apple,t6050-aop")), &HW_CFG_T6050),
         (of::DeviceId::new(c_str!("apple,t8142-aop")), &HW_CFG_T8142),

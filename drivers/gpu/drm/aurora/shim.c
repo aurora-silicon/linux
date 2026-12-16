@@ -200,6 +200,9 @@ int aurora_shim_of_read_u32_array_exact(struct device *dev, const char *prop,
 					u32 *out, size_t count);
 int aurora_shim_of_read_u64_array_exact(struct device *dev, const char *prop,
 					u64 *out, size_t count);
+bool aurora_shim_of_machine_is_compatible(const char *compat);
+int aurora_shim_of_read_chosen_string(const char *prop, char *out,
+				      size_t max_len);
 struct aurora_clpc_ctx;
 int aurora_shim_of_read_opps(struct device *dev, u32 *freq_mhz, u32 *volt_mv,
 			     u32 *sram_mv, u32 *volt1_mv, u32 *sram1_mv,
@@ -527,7 +530,13 @@ int aurora_shim_of_mem_region(struct device *dev, const char *name,
 
 void *aurora_shim_memremap(u64 phys, size_t size, bool is_wb)
 {
-	return memremap(phys, size, is_wb ? MEMREMAP_WB : MEMREMAP_WC);
+	unsigned long flags = is_wb ? MEMREMAP_WB : MEMREMAP_WC;
+
+	if (!is_wb &&
+	    region_intersects(phys, size, IORESOURCE_SYSTEM_RAM,
+			      IORES_DESC_NONE) == REGION_INTERSECTS)
+		flags = MEMREMAP_WB;
+	return memremap(phys, size, flags);
 }
 
 void aurora_shim_mem_unmap(void *cpu, bool is_wb)
@@ -2598,6 +2607,31 @@ int aurora_shim_of_read_u64_array_exact(struct device *dev, const char *prop,
 	return of_property_read_u64_array(dev->of_node, prop, out, count);
 }
 
+bool aurora_shim_of_machine_is_compatible(const char *compat)
+{
+	return compat && of_machine_is_compatible(compat);
+}
+
+int aurora_shim_of_read_chosen_string(const char *prop, char *out,
+				      size_t max_len)
+{
+	const char *val = NULL;
+	int ret;
+
+	if (!prop || !out || !max_len)
+		return -EINVAL;
+	if (!of_chosen)
+		return -ENOENT;
+	ret = of_property_read_string(of_chosen, prop, &val);
+	if (ret)
+		return ret;
+	if (!val || !*val)
+		return -ENOENT;
+	if (strscpy(out, val, max_len) < 0)
+		return -E2BIG;
+	return 0;
+}
+
 int aurora_shim_of_read_opps(struct device *dev, u32 *freq_mhz, u32 *volt_mv,
 			     u32 *sram_mv, u32 *volt1_mv, u32 *sram1_mv,
 			     u32 *lanes_out, size_t max_count)
@@ -4217,7 +4251,8 @@ int aurora_shim_g16_tvm_enable(struct device *dev)
 	of_node_put(gfx);
 	if (!tvm)
 		return 0;
-	if (!of_device_is_compatible(tvm, "apple,t8132-gfx-tvm")) {
+	if (!of_device_is_compatible(tvm, "apple,t8132-gfx-tvm") &&
+	    !of_device_is_compatible(tvm, "apple,t8122-gfx-tvm")) {
 		of_node_put(tvm);
 		return 0;
 	}
@@ -4325,6 +4360,54 @@ int aurora_shim_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *cpu)
 	return apple_rtkit_sleep_return(rtk, cpu);
 }
 
+int aurora_shim_rtkit_prepare_restart(struct apple_rtkit *rtk, void __iomem *cpu)
+{
+	int ret;
+
+	if (!rtk || !cpu)
+		return -EINVAL;
+	ret = apple_rtkit_warm_restart(rtk);
+	apple_rtkit_resume_rx(rtk);
+	if (ret)
+		return ret;
+	ret = apple_rtkit_mbox_restore(rtk);
+	if (ret)
+		return ret;
+	writel(readl(cpu) | AURORA_ASC_CPU_RUN, cpu);
+	/* Order ASC RUN release before RTKit boot handshake. */
+	mb();
+	return apple_rtkit_boot(rtk);
+}
+
+int aurora_shim_sleep_pmp_restore_opt(struct device *dev)
+{
+#if IS_REACHABLE(CONFIG_APPLE_PMP_REPORT)
+	struct device_node *np;
+	int ret;
+
+	if (!dev || !dev->of_node)
+		return 0;
+	np = of_parse_phandle(dev->of_node, "apple,pmp-report-entry", 0);
+	if (!np)
+		return 0;
+	ret = apple_pmp_report_entry_request(np, true);
+	of_node_put(np);
+	return ret;
+#else
+	return 0;
+#endif
+}
+
+u64 aurora_shim_readq(const void __iomem *ptr)
+{
+	return readq(ptr);
+}
+
+void aurora_shim_writeq(u64 val, void __iomem *ptr)
+{
+	writeq(val, ptr);
+}
+
 static bool aurora_sleep_topology_supported(bool classic, int domains, int mailboxes)
 {
 	return domains == 1 && mailboxes == (classic ? 1 : 2);
@@ -4341,11 +4424,17 @@ static bool aurora_sleep_g16_resources(struct device_node *gpu, struct device_no
 	    resource_size(&res) < AURORA_ASC_CPU_CONTROL + 8)
 		return false;
 
-	/* GFX may have no outer gate. If present, it must be restorable. */
+	/*
+	 * GFX may have no outer gate, or regular PMGR parents (e.g. T6030
+	 * ps_gpx/ps_afr). If a TVM gate is present, it must be restorable.
+	 */
 	if (!tvm)
 		return !of_property_present(ps, "power-domains");
+	if (of_device_is_compatible(tvm, "apple,t8103-pmgr-pwrstate"))
+		return true;
 	return of_device_is_available(tvm) &&
-	       of_device_is_compatible(tvm, "apple,t8132-gfx-tvm") &&
+	       (of_device_is_compatible(tvm, "apple,t8132-gfx-tvm") ||
+		of_device_is_compatible(tvm, "apple,t8122-gfx-tvm")) &&
 	       !of_address_to_resource(tvm, 0, &res) && resource_size(&res) >= sizeof(u32);
 }
 
@@ -4691,6 +4780,82 @@ void *aurora_shim_sleep_commit_prepare(struct device *dev, const struct aurora_s
 err:
 	aurora_sleep_commit_free(c);
 	return ERR_PTR(ret);
+#else
+	return ERR_PTR(-EOPNOTSUPP);
+#endif
+}
+
+void *aurora_shim_sleep_stop_now(struct device *dev, const struct aurora_sleep_peer *peers)
+{
+#if IS_REACHABLE(CONFIG_APPLE_SOC_SLEEP)
+	struct aurora_sleep_commit *c;
+	struct device_node *np;
+	unsigned int i;
+	u32 offset, val, mbox = 0;
+
+	if (!aurora_shim_stage_a_supported(dev, true, peers))
+		return ERR_PTR(-EOPNOTSUPP);
+	c = kzalloc_obj(*c);
+	if (!c)
+		return ERR_PTR(-ENOMEM);
+	c->dev = dev;
+	memcpy(c->peer, peers, sizeof(c->peer));
+	c->count = 1;
+	c->ran = true;
+
+	np = aurora_sleep_ps_node(dev);
+	if (np && !of_property_read_u32(np, "reg", &offset) && np->parent)
+		c->ps = aurora_sleep_map_res(np->parent, NULL, offset, 4);
+	of_node_put(np);
+	if (!c->ps) {
+		aurora_sleep_commit_free(c);
+		return ERR_PTR(-ENODEV);
+	}
+	c->cpu[0] = aurora_sleep_map_res(dev->of_node, "asc", AURORA_ASC_CPU_CONTROL, 8);
+	if (!c->cpu[0]) {
+		aurora_sleep_commit_free(c);
+		return ERR_PTR(-ENODEV);
+	}
+
+	c->saved = readl(c->ps);
+	c->idle_ret[0] = apple_rtkit_sleep_idle_polled(c->peer[0].rtk, NULL, &c->idle_us[0]);
+
+	apple_rtkit_mailbox_recv_off(c->peer[0].rtk);
+	for (i = 0; i < 1000; i++) {
+		mbox = apple_rtkit_mailbox_status(c->peer[0].rtk);
+		if (mbox & BIT(1))
+			break;
+		usleep_range(10, 20);
+	}
+	apple_rtkit_hold_rx(c->peer[0].rtk);
+
+	c->status[0] = readl(c->cpu[0]);
+	writel(0, c->cpu[0]);
+	readl(c->cpu[0]);
+	writel(0, c->cpu[0]);
+
+#if IS_REACHABLE(CONFIG_APPLE_PMP_REPORT)
+	np = of_parse_phandle(dev->of_node, "apple,pmp-report-entry", 0);
+	if (np) {
+		c->request_ret = apple_pmp_report_entry_request(np, false);
+		of_node_put(np);
+	}
+#endif
+
+	val = readl(c->ps);
+	writel(val & ~(AURORA_PS_AUTO_ENABLE | AURORA_PS_BUSY | AURORA_PS_FLAGS), c->ps);
+	val = readl(c->ps);
+	writel((val & ~(AURORA_PS_AUTO_ENABLE | AURORA_PS_BUSY | AURORA_PS_FLAGS |
+			AURORA_PS_TARGET)) | AURORA_PS_FLAGS, c->ps);
+	c->lower_ret = readl_poll_timeout(c->ps, c->lowered,
+					  !FIELD_GET(AURORA_PS_ACTUAL, c->lowered) &&
+					  !(c->lowered & AURORA_PS_BUSY),
+					  AURORA_PS_POLL_US, AURORA_PS_TIMEOUT_US);
+	dev_info(dev,
+		 "Stage C prepare stop: idle=%d in %u us mbox=%#x ctl=%#x pmp=%d ps=%#x->%#x (%d)\n",
+		 c->idle_ret[0], c->idle_us[0], mbox, c->status[0],
+		 c->request_ret, c->saved, c->lowered, c->lower_ret);
+	return c;
 #else
 	return ERR_PTR(-EOPNOTSUPP);
 #endif

@@ -830,19 +830,6 @@ module_param(t6050_ext_sleep, int, 0644);
 MODULE_PARM_DESC(t6050_ext_sleep,
 		 "T6050: release a USB-C display for a firmware sleep and plug it again after the wake (default 1; 0: refuse the sleep)");
 
-/*
- * What a T6050 external display processor gained outside the firmware 27 sleep itself (the
- * Type-C reconnect skipped for a crashed one, a crashed one refusing a deep sleep before
- * anything is stopped, the link line) is in force where the sleep's description has the
- * display coprocessors sleep by their method table (apple,display-method-sleep). Elsewhere,
- * other boards with the same SoC included, these are as before.
- */
-static bool dcp_j714s_ext(struct apple_dcp *dcp)
-{
-	return dcp->hw.external_processor &&
-	       apple_t6050_sleep_property("apple,display-method-sleep");
-}
-
 static bool dcp_s2r_sleep_tested(const char *compat)
 {
 	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_sleep_tested, compat);
@@ -3849,7 +3836,7 @@ static const struct of_device_id dcp_ext_display_ids[] = {
 
 /*
  * The external processor images the 14.7 external path speaks to: the
- * T6030 image, and on T6034 external processors the M3 Max 14.7 image
+ * T6030 image, and on T6031/T6034 external processors the M3 Max 14.7 image
  * (shared with the J514C/J516C/J514M/J516M internal panel).
  */
 bool dcp_ext_firmware_admitted(const struct device_node *np)
@@ -3860,7 +3847,8 @@ bool dcp_ext_firmware_admitted(const struct device_node *np)
 		return false;
 	if (!strcmp(uuid, "DDF38191-93B3-324A-BC8F-643006F5AC82"))
 		return true;
-	return of_device_is_compatible(np, "apple,t6034-dcpext") &&
+	return (of_device_is_compatible(np, "apple,t6031-dcpext") ||
+		of_device_is_compatible(np, "apple,t6034-dcpext")) &&
 	       !strcmp(uuid, "F493F03E-CC40-3D89-9A08-5F259BA2B246");
 }
 
@@ -4827,7 +4815,7 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 	 * A crashed processor answers nothing: each call of a connect would run to its limit
 	 * (five tries, a dozen seconds of them). Its port is left alone instead, once and said.
 	 */
-	if (READ_ONCE(dcp->crashed) && dcp_j714s_ext(dcp)) {
+	if (READ_ONCE(dcp->crashed) && dcp->hw.external_processor) {
 		dev_warn(dcp->dev, "Type-C DPTX connect skipped: the display processor has crashed; its port is left alone until a reboot\n");
 		return;
 	}
@@ -8885,9 +8873,10 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 	/*
 	 * T6041 (M4 Pro/Max) uses its desktop IOMFB instance on 26.5.2 and
 	 * 26.6.2 firmware, where boot firmware and compatibility versions must
-	 * match. The pinned 27.2 (26B123) T6041 DCP image uses the firmware-27
+	 * match. Firmware 27.2+ with 27.2.0 compatibility uses the firmware-27
 	 * backend on internal and external display processors. Keep ahead of
-	 * dcp_firmware_27() so the T6041 image UUID pin remains enforced.
+	 * dcp_firmware_27() so other 27.x builds without a 27.2 handoff are
+	 * refused cleanly.
 	 */
 	if (of_device_is_compatible(dev->of_node, "apple,t6041-dcp") ||
 	    of_device_is_compatible(dev->of_node, "apple,t6041-dcpext")) {
@@ -8907,10 +8896,10 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 	}
 
 	/*
-	 * T8122 (M3 MacBook Air) internal and external DCPs pin the 27.2
-	 * (26B123) image UUID on firmware 27.x: any wrong or missing UUID on a
-	 * firmware 27+ build is terminally refused rather than falling through
-	 * to generic firmware-27 or legacy 14.x selection.
+	 * T8122 (M3 MacBook Air) internal and external DCPs require a 27.2
+	 * firmware handoff on firmware 27.x: any other 27+ build is terminally
+	 * refused rather than falling through to generic firmware-27 or legacy
+	 * 14.x selection.
 	 */
 	if ((of_device_is_compatible(dev->of_node, "apple,t8122-dcp") ||
 	     of_device_is_compatible(dev->of_node, "apple,t8122-dcpext")) &&
@@ -8918,7 +8907,7 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 		if (apple_t8122_dcp_v27_2(dev->of_node) ||
 		    apple_t8122_dcpext_v27_2(dev->of_node))
 			return version;
-		dev_err(dev, "T8122 display not started: unpinned 27.x DCP firmware UUID\n");
+		dev_err(dev, "T8122 display not started: unsupported 27.x DCP firmware\n");
 		return DCP_FIRMWARE_UNKNOWN;
 	}
 
@@ -8926,7 +8915,7 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 	    dcp_firmware_27(dev, &version)) {
 		if (apple_t6031_dcpext_v27_2(dev->of_node))
 			return version;
-		dev_err(dev, "T6031 external display not started: unpinned 27.x DCP firmware\n");
+		dev_err(dev, "T6031 external display not started: unsupported 27.x DCP firmware\n");
 		return DCP_FIRMWARE_UNKNOWN;
 	}
 
@@ -8943,7 +8932,7 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 		     (apple_t6030_dcpext_v27_2(dev->of_node) &&
 		      dcp_t6030_ext_native(dev->of_node))))
 			return version;
-		dev_err(dev, "T6030 external display processor not started: unpinned or incomplete 27.x DCP handoff\n");
+		dev_err(dev, "T6030 external display processor not started: incomplete or unsupported 27.x DCP handoff\n");
 		return DCP_FIRMWARE_UNKNOWN;
 	}
 
@@ -9006,7 +8995,9 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 	if (of_device_is_compatible(dev->of_node, "apple,t6031-dcpext")) {
 		if (apple_t6031_dcpext_v27_2(dev->of_node))
 			return dcp_v27_method_table(dev, compat_str);
-		dev_err(dev, "T6031 external display not started: DCP firmware-compat %s is not the 27.2 image\n",
+		if (!strcmp(compat_str, "14.7.0"))
+			return DCP_FIRMWARE_V_14_7;
+		dev_err(dev, "T6031 external display not started: DCP firmware-compat %s is neither 14.7.0 nor the 27.2 image\n",
 			compat_str);
 		return DCP_FIRMWARE_UNKNOWN;
 	}
@@ -11239,8 +11230,9 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	dcp->dcpext = of_device_is_compatible(dev->of_node, "apple,dcpext");
 	dcp->external = hw->ext_session_14_7 &&
 			!(fw_compat == DCP_FIRMWARE_V_27_0 &&
-			  apple_t6030_dcpext_v27_2(dev->of_node) &&
-			  dcp_t6030_ext_native(dev->of_node));
+			  ((apple_t6030_dcpext_v27_2(dev->of_node) &&
+			    dcp_t6030_ext_native(dev->of_node)) ||
+			   apple_t6031_dcpext_v27_2(dev->of_node)));
 	dcp->desktop_external = dcp_desktop_external_node(dev);
 	dcp->external_native = dcp->external && dcp_t6030_ext_native(dev->of_node);
 	/*
@@ -11289,9 +11281,6 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	 */
 	if (dcp->hw.v27_early_stop && fw_compat != DCP_FIRMWARE_V_27_0)
 		dcp->hw.s2r_layout = NULL;
-	/* The link report: on the board it has run on (dcp_j714s_ext()). */
-	if (!dcp_j714s_ext(dcp))
-		dcp->hw.link_report = false;
 	/*
 	 * T8142 on firmware 27 runs as the T6050's firmware-27 instance, with
 	 * the default method profile: with H17G every swap fails with status 4.
@@ -12781,11 +12770,19 @@ static void dcp_s2r_t6020_ext_init(struct apple_dcp *dcp)
 	/*
 	 * DISPEXT2/3 have their own PMGR bank. Take the three words from this
 	 * processor's domain chain only when its display-power window agrees.
-	 * This is a 13.5 restart layout, not a firmware-27 stop or idle layout.
+	 * On firmware 27, populate the T602x DART streams and arm s2r_ext under
+	 * the same s2r_sleep_tested_compat gate as DISPEXT0/1.
 	 */
 	if ((dcp->index == 3 || dcp->index == 4) &&
-	    dcp->fw_compat == DCP_FIRMWARE_V_13_5 && !dcp_s2r_layout_from_dt(dcp, true))
+	    (dcp->fw_compat == DCP_FIRMWARE_V_13_5 ||
+	     dcp->fw_compat == DCP_FIRMWARE_V_27_0) &&
+	    !dcp_s2r_layout_from_dt(dcp, true)) {
+		dcp->s2r_dt_layout.dcp_streams = BIT(5);
+		dcp->s2r_dt_layout.disp_streams = BIT(0) | BIT(4);
 		dcp->hw.s2r_layout = &dcp->s2r_dt_layout;
+		if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
+			dcp->hw.s2r_ext = true;
+	}
 }
 
 /*
@@ -15639,12 +15636,12 @@ static int dcp_s2r_pm_notify(struct notifier_block *nb, unsigned long action, vo
 			dcp_ext_idle_kick(dcp);
 	}
 	/*
-	 * A J714s external display processor that has crashed cannot take its sleep calls, and
+	 * An external display processor that has crashed cannot take its sleep calls, and
 	 * the SoC cannot power down around it: the sleep is refused here, before the tasks
 	 * freeze and before any device or port controller is told of it, so nothing has to be
 	 * brought back. The processor stays as it is until a reboot.
 	 */
-	if (action == PM_SUSPEND_PREPARE && dcp_j714s_ext(dcp) &&
+	if (action == PM_SUSPEND_PREPARE && dcp->hw.external_processor &&
 	    !pm_suspend_default_s2idle() && !pm_suspend_no_platform() &&
 	    READ_ONCE(dcp->crashed) && !dcp_ext_idle_failed_dark(dcp)) {
 		dev_warn(dcp->dev, "the external display processor has crashed: sleep refused before anything is stopped (a reboot brings it back)\n");
@@ -15670,7 +15667,8 @@ static int dcp_s2r_pm_register(struct apple_dcp *dcp)
 
 	if (dcp->s2r_pm_nb_registered)
 		return 0;
-	if (!dcp_s2r_ext_capable(dcp) && !dcp_j714s_ext(dcp) && !dcp->ext272)
+	if (!dcp_s2r_ext_capable(dcp) && !dcp->hw.external_processor &&
+	    !dcp->ext272)
 		return 0;
 	dcp->s2r_pm_nb.notifier_call = dcp_s2r_pm_notify;
 	ret = register_pm_notifier(&dcp->s2r_pm_nb);
@@ -18937,6 +18935,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6031_dcpext = {
 	.afk_name_fallback = true,
 	.no_ext_idle = true,
 	.ext_failsafe = true,
+	.ext_session_14_7 = true,
 	.fw27_no_clock_ids = true,
 };
 
