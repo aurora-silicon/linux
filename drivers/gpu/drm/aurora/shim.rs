@@ -110,6 +110,11 @@ extern "C" {
     fn aurora_shim_sleep_commit_prepare(
         dev: *mut bindings::device, peers: *const SleepPeer, bridge: *mut u8, gating: *mut u8,
     ) -> *mut c_void;
+    fn aurora_shim_sleep_stop_now(
+        dev: *mut bindings::device, peers: *const SleepPeer,
+    ) -> *mut c_void;
+    fn aurora_shim_readq(ptr: *const u8) -> u64;
+    fn aurora_shim_writeq(val: u64, ptr: *mut u8);
     fn aurora_shim_sleep_commit_finish(
         ptr: *mut c_void, saved: *mut u32, ok_out: *mut bool,
     ) -> bool;
@@ -385,6 +390,12 @@ shim_result!(
     ): i32;
     fn rtkit_sleep_return => aurora_shim_rtkit_sleep_return(
         rtk: *mut bindings::apple_rtkit, cpu: *mut u8,
+    ): i32;
+    fn rtkit_prepare_restart => aurora_shim_rtkit_prepare_restart(
+        rtk: *mut bindings::apple_rtkit, cpu: *mut u8,
+    ): i32;
+    fn sleep_pmp_restore_opt => aurora_shim_sleep_pmp_restore_opt(
+        dev: *mut bindings::device,
     ): i32;
     fn g17_pmp_restore => aurora_shim_g17_pmp_restore(dev: *mut bindings::device): i32;
     fn stage_a_sysfs_register => aurora_shim_stage_a_sysfs_register(
@@ -1775,6 +1786,26 @@ pub(crate) fn sleep_commit_prepare(
     // SAFETY: copies both records. The bound GPU owns the handles and optional SGX mappings.
     let ptr = unsafe { aurora_shim_sleep_commit_prepare(dev, peers.as_ptr(), bridge, gating) };
     kernel::error::from_err_ptr(ptr)
+}
+
+pub(crate) fn sleep_stop_now(
+    dev: *mut bindings::device, peers: [SleepPeer; 2],
+) -> Result<*mut c_void> {
+    // SAFETY: copies both records. The bound GPU owns the RTKit handle.
+    let ptr = unsafe { aurora_shim_sleep_stop_now(dev, peers.as_ptr()) };
+    kernel::error::from_err_ptr(ptr)
+}
+
+#[inline]
+pub(crate) unsafe fn readq(ptr: *const u8) -> u64 {
+    // SAFETY: caller guarantees `ptr` is a valid 8-byte aligned MMIO address.
+    unsafe { aurora_shim_readq(ptr) }
+}
+
+#[inline]
+pub(crate) unsafe fn writeq(val: u64, ptr: *mut u8) {
+    // SAFETY: caller guarantees `ptr` is a valid 8-byte aligned MMIO address.
+    unsafe { aurora_shim_writeq(val, ptr) }
 }
 
 pub(crate) fn sleep_commit_finish(ptr: *mut c_void, saved: &mut u32) -> (bool, bool) {
