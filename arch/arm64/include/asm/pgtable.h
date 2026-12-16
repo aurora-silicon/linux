@@ -2245,7 +2245,8 @@ static inline void get_and_clear_full_ptes_batch(struct mm_struct *mm,
 		unsigned int i;
 
 		for (i = 0; i < nr; i++)
-			page_table_check_pte_clear(mm, addr + i * PAGE_SIZE,
+			page_table_check_pte_clear(mm,
+						   addr + i * mm_page_size(mm),
 						   old_ptes[i]);
 	}
 }

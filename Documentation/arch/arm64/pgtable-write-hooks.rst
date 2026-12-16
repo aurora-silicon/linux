@@ -213,6 +213,133 @@ slot address) and hardware ``level``, which suffices for the backend to reject
 overwrites of any pinned parent-table slot while allowing writes to sibling
 slots.
 
+Alternate-Granule User Table Geometry (``CONFIG_ARM64_USER4K_EXPERIMENTAL``)
+=============================================================================
+
+On a 16 KiB host kernel (``PAGE_SHIFT == 14``, 48-bit VA, ``TCR_EL1.T0SZ == 16``),
+downstream mixed-granule userspace (enabled by default unless ``user4k=off``)
+allows individual user ``mm_struct`` instances to run with 4 KiB, 16 KiB
+(native), or 64 KiB ``TTBR0_EL1`` page tables. Every alternative-granule
+address space uses 48-bit user VAs (``TCR_EL1.T0SZ == 16``).
+
+Table Sizes, Packing, and Hook Level Mapping (16 KiB Host Kernel)
+-----------------------------------------------------------------
+
+.. list-table::
+   :header-rows: 1
+
+   * - User granule
+     - Hardware levels (root -> leaf)
+     - Root table size & backing
+     - Non-root table size per level
+     - Tables per 16 KiB host page & placement
+     - Hook ``level`` argument
+   * - **4 KiB** (``mm_page_shift == 12``)
+     - 4 levels: ``L0 -> L1 -> L2 -> L3`` (9 bits/level, 512 entries/table)
+     - 4 KiB (512 entries) from ``user4k_pgd_cache`` (4/page, 4 KiB-aligned); or 1 whole 16 KiB page (``order=0``, +12 KiB/mm) under ``ARM64_PGTABLE_PAGE_SIZED_PGD``
+     - L1 (PUD): 4 KiB; L2 (PMD): 4 KiB; L3 (PTE): 4 KiB
+     - **4 sub-tables per 16 KiB host page** (``order=0``) of the **same level and same mm**, packed at offsets ``+0x0000``, ``+0x1000``, ``+0x2000``, ``+0x3000`` via per-mm, per-level ``struct fragment_pool``
+     - Exact 1:1 with 4 KiB hardware levels: L0 (``0``), L1 (``1``), L2 (``2``), L3 (``3``)
+   * - **16 KiB** (native, ``mm_page_shift == 14``)
+     - 4 levels: ``L0 -> L1 -> L2 -> L3`` (1 + 11 + 11 + 11 bits)
+     - 16 B (2 entries) from ``pgd_cache`` (up to 1024/page, 16 B-aligned); or 1 whole 16 KiB page (``order=0``, +16,368 B/mm) under ``ARM64_PGTABLE_PAGE_SIZED_PGD``
+     - L1 (PUD): 16 KiB (2048 entries); L2 (PMD): 16 KiB (2048); L3 (PTE): 16 KiB (2048)
+     - 1 table per 16 KiB host page (``order=0``)
+     - Exact 1:1 with 16 KiB hardware levels: L0 (``0``), L1 (``1``), L2 (``2``), L3 (``3``)
+   * - **64 KiB** (``mm_page_shift == 16``)
+     - 3 levels: ``L1 -> L2 -> L3`` (L0/PUD folded, ``mm_pud_folded(mm) == true``; 6 + 13 + 13 bits)
+     - 64 KiB allocation (``order=2``, 4 contiguous 16 KiB host pages, 64 KiB-aligned; 64 active entries = 512 B) from ``user64k_pgd_cache`` or ``__get_free_pages(order=2)`` under ``ARM64_PGTABLE_PAGE_SIZED_PGD`` (+0 B/mm)
+     - L2 (PMD): 64 KiB (8192 entries, ``order=2``); L3 (PTE): 64 KiB (8192 entries, ``order=2``)
+     - No sub-table sharing; each table occupies 4 contiguous 16 KiB host pages (``order=2``, 64 KiB-aligned)
+     - Exact 1:1 with 64 KiB hardware levels: root = L1 (``1``), PMD = L2 (``2``), PTE = L3 (``3``); L1 entries are written via ``pud_populate()`` -> ``set_pud()`` (level ``1``)
+
+Sub-Table Pool Lifecycle (``arch/arm64/mm/user4k-pgalloc.c``)
+-------------------------------------------------------------
+
+- For 4 KiB user spaces on a 16 KiB kernel (``shift < PAGE_SHIFT``),
+  ``arm64_user_pt_alloc_granule()`` maintains three separate
+  ``struct fragment_pool`` lists per ``mm_struct``
+  (``mm->context.user4k_pt_frag[USER4K_PT_{PTE,PMD,PUD}]``).
+- Each backing 16 KiB host page (``struct ptdesc`` with ``PT_fragmented`` set
+  and ``pt_frag_shift == 12``) holds 4 sub-tables at ``base + 0x0000``,
+  ``+0x1000``, ``+0x2000``, ``+0x3000``, all belonging to the same hardware
+  level (L1, L2, or L3).
+- ``table_alloc(pa, order=0, level)`` is called **once** when the 16 KiB owner
+  page is allocated and zeroed via ``pagetable_{pte,pmd,pud}_ctor()``;
+  ``table_free(pa, order=0)`` is called **once** when the last of the 4 slots
+  is released and ``pt_frag_refcount`` reaches zero.
+- When a previously freed 4 KiB slot is recycled from a live owner page, the
+  owner page remains marked at its level and the recycled 4 KiB slice (512
+  entries) is cleared through a single
+  ``write_range(slots, 0, 0, 512, hook_level)`` call.
+- Table descriptors in L0, L1, and L2 of a 4 KiB user ``mm`` carry **4 KiB-aligned**
+  next-table addresses (``desc & GENMASK_ULL(47, 12)``): bits ``[13:12]``
+  select sub-table slot ``0..3`` inside the 16 KiB owner frame. A monitor
+  validating a 4 KiB table descriptor must check that the containing 16 KiB
+  frame ``(target_pa & PAGE_MASK)`` is owned at ``level + 1`` and that
+  ``target_pa`` is 4 KiB-aligned (not necessarily 16 KiB-aligned).
+- For 64 KiB user spaces (``shift > PAGE_SHIFT``), ``fragment_pt_alloc()``
+  allocates an ``order = 2`` (64 KiB) contiguous block directly; ``table_alloc``
+  and ``table_free`` receive ``order = 2`` covering all 4 host frames.
+
+Entry Formats Observed Per User Granule
+---------------------------------------
+
+- **4 KiB user:**
+  - L3 page leaves: 4 KiB pages (``PTE_TYPE_PAGE``), 4 KiB-aligned output
+    address (bits ``[47:12]``).
+  - L3 contiguous hint: 64 KiB (16 consecutive 4 KiB PTEs, ``PTE_CONT``);
+    disabled when ``ARM64_PGTABLE_NO_CONT_BIT`` is set.
+  - L2 block leaves: 2 MiB anonymous THP blocks (``PMD_TYPE_SECT``) via
+    ``do_anonymous_subpage_pmd()`` (``subpage_pmd_mm(mm) == true``); disabled
+    when ``ARM64_PGTABLE_NO_PMD_BLOCK`` is set.
+  - L1 block leaves: never used.
+  - HugeTLB: refused in ``mm/mmap.c`` (``-EINVAL`` whenever
+    ``mm_page_size(mm) != PAGE_SIZE``).
+- **16 KiB user (native):**
+  - L3 page leaves: 16 KiB pages (``PTE_TYPE_PAGE``), 16 KiB-aligned OA.
+  - L3 contiguous hint: 2 MiB (128 PTEs, ``PTE_CONT``) for ``contpte`` and
+    HugeTLB; disabled by ``ARM64_PGTABLE_NO_CONT_BIT``.
+  - L2 block leaves: 32 MiB blocks (``PMD_TYPE_SECT``) for THP and HugeTLB;
+    disabled by ``ARM64_PGTABLE_NO_PMD_BLOCK``.
+  - L2 contiguous hint: 1 GiB (32 PMDs, ``PMD_SECT_CONT``) for HugeTLB;
+    disabled by ``ARM64_PGTABLE_NO_CONT_BIT``.
+  - L1 block leaves: never used on 16 KiB granule.
+- **64 KiB user:**
+  - L3 page leaves: 64 KiB pages (``PTE_TYPE_PAGE``), 64 KiB-aligned OA
+    (bits ``[47:16]``).
+  - L3 contiguous hint: 2 MiB (32 PTEs, ``PTE_CONT``); disabled by
+    ``ARM64_PGTABLE_NO_CONT_BIT``.
+  - L2 / L1 block leaves: never used (``subpage_pmd_mm(mm) == false`` and
+    HugeTLB refused).
+
+``TCR_EL1`` Changes Across Granule Context Switches
+---------------------------------------------------
+
+Between user address spaces of different granules (``cpu_do_switch_mm()`` in
+``arch/arm64/mm/context.c`` and ``cpu_set_mm_tg0()`` in
+``arch/arm64/include/asm/mmu_context.h``), **only ``TCR_EL1.TG0`` (bits
+``[15:14]``) changes**:
+
+- 4 KiB user: ``TCR_TG0_4K`` (``0b00``)
+- 64 KiB user: ``TCR_TG0_64K`` (``0b01``)
+- 16 KiB user: ``TCR_TG0_16K`` (``0b10``)
+
+``TCR_EL1.T0SZ`` remains fixed at ``TCR_T0SZ(vabits_actual)`` (``16`` for
+48-bit VA) across all three user granules; ``TG1``, ``T1SZ``, ``IPS``, ``A1``,
+``EPD0``/``EPD1``, ``IRGN0``/``ORGN0``/``SH0``, and ``HA``/``HD`` do not change
+on user granule transitions. (``__cpu_set_tcr_t0sz()`` changes ``T0SZ`` and
+restores native ``TG0`` only when installing/uninstalling ``idmap_pg_dir``.)
+
+The exact switch sequence when ``TG0`` changes is:
+
+1. Install ``reserved_pg_dir`` in ``TTBR0_EL1`` (``cpu_set_reserved_ttbr0_nosync()``).
+2. ``isb()``, write the new ``TCR_EL1.TG0``, ``isb()``, then
+   ``local_flush_tlb_all()`` (because hardware TLBs may cache ``TG0``
+   independently of ASID).
+3. Update ``TTBR1_EL1`` ASID (``TCR_EL1.A1 == 1``), ``isb()``, then install the
+   next ``mm->pgd`` in ``TTBR0_EL1``, ``isb()``.
+
 Unhooked Early-Boot Sites
 =========================
 

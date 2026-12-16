@@ -2217,7 +2217,7 @@ static void zap_present_subpage(struct mmu_gather *tlb,
 		*any_skipped = true;
 		return;
 	}
-	ptep_get_and_clear_full(tlb->mm, addr, pte, tlb->fullmm);
+	clear_full_ptes(tlb->mm, addr, pte, 1, tlb->fullmm);
 	arch_check_zapped_pte(vma, ptent);
 	tlb_remove_tlb_entry(tlb, pte, addr);
 	mm_subpage_remove_anon_rmap(slot, vma);
@@ -2288,11 +2288,13 @@ static noinline int zap_present_file_ptes_batch(struct mmu_gather *tlb,
 		bool *force_break, bool *any_skipped)
 {
 	struct mm_struct *mm = tlb->mm;
+	unsigned long pgsz = mm_page_size(mm);
+	unsigned int nr_native = mm_pte_native_pages(mm);
 	pte_t old_ptes[ZAP_FILE_BATCH_MAX];
 	unsigned int limit, nr, i;
 
 	limit = min_t(unsigned int, max_nr, ZAP_FILE_BATCH_MAX);
-	limit = tlb_folio_batch_room(tlb, limit, 1);
+	limit = tlb_folio_batch_room(tlb, limit, nr_native);
 	if (limit <= 1)
 		return 0;
 
@@ -2304,7 +2306,7 @@ static noinline int zap_present_file_ptes_batch(struct mmu_gather *tlb,
 	 * accessed/dirty semantics.
 	 */
 	for (nr = 1; nr < limit; nr++) {
-		unsigned long cur_addr = addr + nr * PAGE_SIZE;
+		unsigned long cur_addr = addr + nr * pgsz;
 		pte_t cur = ptep_get(pte + nr);
 		struct page *p;
 		struct folio *f;
@@ -2327,7 +2329,7 @@ static noinline int zap_present_file_ptes_batch(struct mmu_gather *tlb,
 	tlb_remove_tlb_entries(tlb, pte, nr, addr);
 
 	for (i = 0; i < nr; i++) {
-		unsigned long cur_addr = addr + i * PAGE_SIZE;
+		unsigned long cur_addr = addr + i * pgsz;
 		pte_t cur = old_ptes[i];
 		struct page *p = vm_normal_page(vma, cur_addr, cur);
 
@@ -2378,6 +2380,17 @@ static inline int zap_present_ptes(struct mmu_gather *tlb,
 		return 1;
 	}
 
+	if (arch_can_batch_clear_ptes() && max_nr > 1 &&
+	    !folio_test_anon(folio) && !folio_test_large(folio) &&
+	    !userfaultfd_pte_wp(vma, ptent)) {
+		nr = zap_present_file_ptes_batch(tlb, vma, pte, ptent, max_nr,
+						 addr, details, rss,
+						 force_flush, force_break,
+						 any_skipped);
+		if (nr)
+			return nr;
+	}
+
 #ifdef CONFIG_MM_SUBPAGE
 	if (mm_page_size(mm) < PAGE_SIZE) {
 		if (folio_test_anon(folio)) {
@@ -2395,17 +2408,6 @@ static inline int zap_present_ptes(struct mmu_gather *tlb,
 		max_nr = 1;
 	}
 #endif
-
-	if (arch_can_batch_clear_ptes() && max_nr > 1 &&
-	    !folio_test_anon(folio) && !folio_test_large(folio) &&
-	    !userfaultfd_pte_wp(vma, ptent)) {
-		nr = zap_present_file_ptes_batch(tlb, vma, pte, ptent, max_nr,
-						 addr, details, rss,
-						 force_flush, force_break,
-						 any_skipped);
-		if (nr)
-			return nr;
-	}
 
 	/*
 	 * Make sure that the common "small folio" case is as fast as possible
