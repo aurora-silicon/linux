@@ -1415,7 +1415,9 @@ ASAHI_TESTS = {
                                    'skip-warm-irq-hw',
                                    'rc-ctl-only',
                                    'block-non-pipe-rst',
-                                   'noirq-skip-rc-check'), []),
+                                   'noirq-skip-rc-check',
+                                   'noirq-port-failed-no-disconnect',
+                                   'noirq-rc-stopped-keep-hib-saved'), []),
     'pcie-apple-storm-guard-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-gated-count', 'no-stop-flag'), []),
     'pcie-apple-phased-resume-tests.py': [([], PASS)]
