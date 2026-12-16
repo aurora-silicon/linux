@@ -107,6 +107,13 @@ jiffies = jiffies_64;
 	. = ALIGN(PAGE_SIZE);				\
 	__hyp_text_end = .;
 
+#define CPUINIT_TEXT					\
+	. = ALIGN(PAGE_SIZE);				\
+	__cpuinit_text_start = .;			\
+	*(.cpuinit.text)				\
+	. = ALIGN(PAGE_SIZE);				\
+	__cpuinit_text_end = .;
+
 #define IDMAP_TEXT					\
 	. = ALIGN(SZ_4K);				\
 	__idmap_text_start = .;				\
@@ -203,6 +210,7 @@ SECTIONS
 			LOCK_TEXT
 			KPROBES_TEXT
 			HYPERVISOR_TEXT
+			CPUINIT_TEXT
 			STATIC_CALL_TEXT
 			*(.gnu.warning)
 	}

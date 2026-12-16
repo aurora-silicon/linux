@@ -57,6 +57,7 @@
 #include <asm/tlbflush.h>
 #include <asm/ptrace.h>
 #include <asm/virt.h>
+#include <asm/vmsa_ops.h>
 
 #include <trace/events/ipi.h>
 
@@ -124,6 +125,12 @@ int __cpu_up(unsigned int cpu, struct task_struct *idle)
 	 */
 	secondary_data.task = idle;
 	update_cpu_boot_status(CPU_MMU_OFF);
+
+	ret = arm64_vmsa_prepare_cpu_boot(cpu, idle);
+	if (ret) {
+		pr_err("CPU%u: VMSA boot prepare failed: %d\n", cpu, ret);
+		return ret;
+	}
 
 	/* Now bring the CPU into our world */
 	ret = boot_secondary(cpu, idle);
@@ -206,7 +213,7 @@ static void init_gic_priority_masking(void)
  * This is the secondary CPU boot entry.  We're using this CPUs
  * idle thread stack, but a set of temporary page tables.
  */
-asmlinkage notrace void secondary_start_kernel(void)
+static notrace void __secondary_start_kernel(bool vmsa_ready)
 {
 	u64 mpidr = read_cpuid_mpidr() & MPIDR_HWID_BITMASK;
 	struct mm_struct *mm = &init_mm;
@@ -221,10 +228,14 @@ asmlinkage notrace void secondary_start_kernel(void)
 	current->active_mm = mm;
 
 	/*
-	 * TTBR0 is only used for the identity mapping at this stage. Make it
-	 * point to zero page to avoid speculatively fetching new entries.
+	 * On the normal boot path, TTBR0 is only used for the identity
+	 * mapping at this stage: point it at the reserved page table to
+	 * avoid speculatively fetching new entries. A pre-established CPU
+	 * enters with reserved_pg_dir and the final T0SZ already installed.
 	 */
-	cpu_uninstall_idmap();
+	if (!vmsa_ready)
+		cpu_uninstall_idmap();
+	sctlr_user_cpu_reset();
 
 	if (system_uses_irq_prio_masking())
 		init_gic_priority_masking();
@@ -284,6 +295,18 @@ asmlinkage notrace void secondary_start_kernel(void)
 	 */
 	cpu_startup_entry(CPUHP_AP_ONLINE_IDLE);
 }
+
+asmlinkage notrace void secondary_start_kernel(void)
+{
+	__secondary_start_kernel(false);
+}
+
+#ifdef CONFIG_ARM64_VMSA_OPS
+asmlinkage notrace void secondary_start_kernel_vmsa_ready(void)
+{
+	__secondary_start_kernel(true);
+}
+#endif
 
 #ifdef CONFIG_HOTPLUG_CPU
 static int op_cpu_disable(unsigned int cpu)

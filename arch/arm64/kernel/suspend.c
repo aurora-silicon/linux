@@ -17,6 +17,7 @@
 #include <asm/mte.h>
 #include <asm/memory.h>
 #include <asm/mmu_context.h>
+#include <linux/processor.h>
 #include <asm/smp_plat.h>
 #include <asm/suspend.h>
 
@@ -86,6 +87,7 @@ void notrace __cpu_suspend_exit(void)
 
 	/* Restore additional feature-specific configuration */
 	ptrauth_suspend_exit();
+	sctlr_user_cpu_reset();
 
 	/*
 	 * A firmware-driven system suspend really reset this CPU. Nothing else on

@@ -486,6 +486,7 @@ alternative_else_nop_endif
 SYM_FUNC_END(secondary_startup)
 
 	.text
+	.pushsection ".cpuinit.text", "ax"
 SYM_FUNC_START_LOCAL(__secondary_switched)
 	mov	x0, x20
 	bl	set_cpu_boot_mode_flag
@@ -517,6 +518,52 @@ SYM_FUNC_START_LOCAL(__secondary_too_slow)
 	wfi
 	b	__secondary_too_slow
 SYM_FUNC_END(__secondary_too_slow)
+	.popsection
+
+#ifdef CONFIG_ARM64_VMSA_OPS
+/*
+ * Secondary CPU entry when a more privileged layer has already established
+ * the translation regime (MMU on, TTBR1_EL1 = swapper_pg_dir, TTBR0_EL1 =
+ * reserved_pg_dir, TCR_EL1 / TCR2_EL1 / MAIR_EL1 / SCTLR_EL1 / VBAR_EL1 /
+ * HCR_EL2 / HCRX_EL2 installed, DAIF masked).
+ *
+ *   x0 = struct task_struct *idle (or NULL to read secondary_data.task)
+ *   x1 = boot mode word (e.g. BOOT_CPU_MODE_EL2 | BOOT_CPU_FLAG_E2H)
+ *
+ * Must not write any VMSA control register directly.
+ */
+SYM_FUNC_START(secondary_entry_vmsa_ready)
+	mov	x20, x0
+	mov	x0, x1
+	bl	set_cpu_boot_mode_flag
+
+	msr	cpacr_el1, xzr
+	mov	x2, #MDSCR_EL1_TDCC
+	msr	mdscr_el1, x2
+	reset_pmuserenr_el0 x2
+	reset_amuserenr_el0 x2
+	isb
+
+	str_l	xzr, __early_cpu_boot_status, x3
+
+	cbnz	x20, 1f
+	adr_l	x0, secondary_data
+	ldr	x20, [x0, #CPU_BOOT_TASK]
+	cbnz	x20, 1f
+2:	wfe
+	wfi
+	b	2b
+1:
+	init_cpu_task x20, x1, x3
+
+#ifdef CONFIG_ARM64_PTR_AUTH_KERNEL
+	ptrauth_keys_install_kernel x20, x3, x4, x5
+#endif
+
+	bl	secondary_start_kernel_vmsa_ready
+	ASM_BUG()
+SYM_FUNC_END(secondary_entry_vmsa_ready)
+#endif
 
 /*
  * Sets the __boot_cpu_mode flag depending on the CPU boot mode passed

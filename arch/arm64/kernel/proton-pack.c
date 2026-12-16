@@ -32,6 +32,7 @@
 #include <asm/traps.h>
 #include <asm/vectors.h>
 #include <asm/virt.h>
+#include <asm/vmsa_ops.h>
 
 /*
  * We try to ensure that the mitigation state can never change as the result of
@@ -542,7 +543,7 @@ static enum mitigation_state spectre_v4_enable_hw_mitigation(void)
 		return state;
 
 	if (spectre_v4_mitigations_off()) {
-		sysreg_clear_set(sctlr_el1, 0, SCTLR_ELx_DSSBS);
+		vmsa_sctlr_clear_set(0, SCTLR_ELx_DSSBS);
 		set_pstate_ssbs(1);
 		return SPECTRE_VULNERABLE;
 	}

@@ -266,9 +266,15 @@ alternative_if ARM64_HAS_ADDRESS_AUTH
 	__ptrauth_keys_install_kernel_nosync tsk, x20, x22, x23
 	b	2f
 1:
+#ifdef CONFIG_ARM64_VMSA_OPS
+	mov	x22, x30
+	bl	__arm64_vmsa_entry_sctlr_set_enia
+	mov	x30, x22
+#else
 	mrs	x0, sctlr_el1
 	orr	x0, x0, SCTLR_ELx_ENIA
 	msr	sctlr_el1, x0
+#endif
 2:
 alternative_else_nop_endif
 #endif
@@ -430,9 +436,13 @@ alternative_if ARM64_HAS_ADDRESS_AUTH
 	__ptrauth_keys_install_user tsk, x0, x1, x2
 	b	2f
 1:
+#ifdef CONFIG_ARM64_VMSA_OPS
+	bl	__arm64_vmsa_exit_sctlr_clear_enia
+#else
 	mrs	x0, sctlr_el1
 	bic	x0, x0, SCTLR_ELx_ENIA
 	msr	sctlr_el1, x0
+#endif
 2:
 alternative_else_nop_endif
 #endif

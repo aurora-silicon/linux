@@ -25,6 +25,7 @@
 #include <asm/mte.h>
 #include <asm/ptrace.h>
 #include <asm/sysreg.h>
+#include <asm/vmsa_ops.h>
 
 static DEFINE_PER_CPU_READ_MOSTLY(u64, mte_tcf_preferred);
 
@@ -118,8 +119,8 @@ int memcmp_pages(struct page *page1, struct page *page2)
 static inline void __mte_enable_kernel(const char *mode, unsigned long tcf)
 {
 	/* Enable MTE Sync Mode for EL1. */
-	sysreg_clear_set(sctlr_el1, SCTLR_EL1_TCF_MASK,
-			 SYS_FIELD_PREP(SCTLR_EL1, TCF, tcf));
+	vmsa_sctlr_clear_set(SCTLR_EL1_TCF_MASK,
+			     SYS_FIELD_PREP(SCTLR_EL1, TCF, tcf));
 	isb();
 
 	pr_info_once("MTE: enabled in %s mode at EL1\n", mode);
@@ -194,8 +195,8 @@ int mte_enable_kernel_store_only(void)
 	if (!cpus_have_cap(ARM64_MTE_STORE_ONLY))
 		return -EINVAL;
 
-	sysreg_clear_set(sctlr_el1, SCTLR_EL1_TCSO_MASK,
-			 SYS_FIELD_PREP(SCTLR_EL1, TCSO, 1));
+	vmsa_sctlr_clear_set(SCTLR_EL1_TCSO_MASK,
+			     SYS_FIELD_PREP(SCTLR_EL1, TCSO, 1));
 	isb();
 
 	pr_info_once("MTE: enabled store only mode at EL1\n");
@@ -349,10 +350,9 @@ void mte_cpu_setup(void)
 	BUG_ON(read_sysreg(ttbr1_el1) & TTBRx_EL1_CnP);
 
 	/* Normal Tagged memory type at the corresponding MAIR index */
-	sysreg_clear_set(mair_el1,
-			 MAIR_ATTRIDX(MAIR_ATTR_MASK, MT_NORMAL_TAGGED),
-			 MAIR_ATTRIDX(MAIR_ATTR_NORMAL_TAGGED,
-				      MT_NORMAL_TAGGED));
+	vmsa_mair_clear_set(MAIR_ATTRIDX(MAIR_ATTR_MASK, MT_NORMAL_TAGGED),
+			    MAIR_ATTRIDX(MAIR_ATTR_NORMAL_TAGGED,
+					 MT_NORMAL_TAGGED));
 
 	write_sysreg_s(KERNEL_GCR_EL1, SYS_GCR_EL1);
 

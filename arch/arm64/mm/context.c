@@ -17,6 +17,7 @@
 #include <asm/mmu_context.h>
 #include <asm/smp.h>
 #include <asm/tlbflush.h>
+#include <asm/vmsa_ops.h>
 
 static u32 asid_bits;
 static DEFINE_RAW_SPINLOCK(cpu_asid_lock);
@@ -262,7 +263,7 @@ void check_and_switch_context(struct mm_struct *mm)
 	unsigned int cpu;
 	u64 asid, old_active_asid;
 
-	if (system_supports_cnp())
+	if (system_supports_cnp() && arm64_vmsa_user_cnp_allowed())
 		cpu_set_reserved_ttbr0();
 
 	asid = atomic64_read(&mm->context.id);
@@ -399,13 +400,39 @@ asmlinkage void post_ttbr_update_workaround(void)
 
 void cpu_do_switch_mm(phys_addr_t pgd_phys, struct mm_struct *mm)
 {
-	unsigned long ttbr1 = read_sysreg(ttbr1_el1);
+	unsigned long ttbr0, ttbr1;
 	unsigned long asid = ASID(mm);
-	unsigned long ttbr0 = phys_to_ttbr(pgd_phys);
+	unsigned long tg0 = 0;
+
+	if (unlikely(cpu_mm_tg0_mismatch(mm, &tg0))) {
+		if (vmsa_try_switch_user_root_tcr(pgd_phys, asid,
+						  system_supports_cnp() && asid,
+						  TCR_EL1_TG0_MASK, tg0)) {
+			post_ttbr_update_workaround();
+			return;
+		}
+		cpu_set_mm_tg0(mm);
+	} else if (vmsa_try_switch_user_root(pgd_phys, asid,
+					     system_supports_cnp() && asid)) {
+		post_ttbr_update_workaround();
+		return;
+	}
+
+	ttbr0 = phys_to_ttbr(pgd_phys);
 
 	/* Skip CNP for the reserved ASID */
 	if (system_supports_cnp() && asid)
 		ttbr0 |= TTBRx_EL1_CnP;
+
+	if (arm64_asid_in_ttbr0()) {
+		ttbr0 |= FIELD_PREP(TTBRx_EL1_ASID_MASK, asid);
+		write_sysreg(ttbr0, ttbr0_el1);
+		isb();
+		post_ttbr_update_workaround();
+		return;
+	}
+
+	ttbr1 = read_sysreg(ttbr1_el1);
 
 	/* SW PAN needs a copy of the ASID in TTBR0 for entry */
 	if (IS_ENABLED(CONFIG_ARM64_SW_TTBR0_PAN))
@@ -416,7 +443,6 @@ void cpu_do_switch_mm(phys_addr_t pgd_phys, struct mm_struct *mm)
 	ttbr1 |= FIELD_PREP(TTBRx_EL1_ASID_MASK, asid);
 
 	cpu_set_reserved_ttbr0_nosync();
-	cpu_set_mm_tg0(mm);
 	write_sysreg(ttbr1, ttbr1_el1);
 	write_sysreg(ttbr0, ttbr0_el1);
 	isb();

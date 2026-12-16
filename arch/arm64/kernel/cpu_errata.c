@@ -14,6 +14,7 @@
 #include <asm/fpsimd.h>
 #include <asm/kvm_asm.h>
 #include <asm/smp_plat.h>
+#include <asm/vmsa_ops.h>
 
 static u64 target_impl_cpu_num;
 static struct target_impl_cpu *target_impl_cpus;
@@ -185,7 +186,7 @@ cpu_enable_trap_ctr_access(const struct arm64_cpu_capabilities *cap)
 		enable_uct_trap = true;
 
 	if (enable_uct_trap)
-		sysreg_clear_set(sctlr_el1, SCTLR_EL1_UCT, 0);
+		vmsa_sctlr_clear_set(SCTLR_EL1_UCT, 0);
 }
 
 #ifdef CONFIG_ARM64_ERRATUM_1463225
@@ -200,7 +201,7 @@ has_cortex_a76_erratum_1463225(const struct arm64_cpu_capabilities *entry,
 static void __maybe_unused
 cpu_enable_cache_maint_trap(const struct arm64_cpu_capabilities *__unused)
 {
-	sysreg_clear_set(sctlr_el1, SCTLR_EL1_UCI, 0);
+	vmsa_sctlr_clear_set(SCTLR_EL1_UCI, 0);
 }
 
 #define CAP_MIDR_RANGE(model, v_min, r_min, v_max, r_max)	\

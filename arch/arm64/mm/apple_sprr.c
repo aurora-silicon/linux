@@ -15,6 +15,7 @@
 #include <asm/processor.h>
 #include <asm/sysreg.h>
 #include <asm/virt.h>
+#include <asm/vmsa_ops.h>
 
 bool apple_sprr_active __ro_after_init;
 EXPORT_SYMBOL_GPL(apple_sprr_active);
@@ -31,9 +32,9 @@ static inline void apple_sprr_set_tidcp(bool trap_el0_impdef)
 		return;
 
 	if (trap_el0_impdef)
-		sysreg_clear_set(sctlr_el1, 0, SCTLR_EL1_TIDCP);
+		vmsa_sctlr_clear_set(0, SCTLR_EL1_TIDCP);
 	else
-		sysreg_clear_set(sctlr_el1, SCTLR_EL1_TIDCP, 0);
+		vmsa_sctlr_clear_set(SCTLR_EL1_TIDCP, 0);
 }
 
 void apple_sprr_check_cpu(bool boot)

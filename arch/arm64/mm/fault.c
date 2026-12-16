@@ -51,6 +51,7 @@
 #include <asm/tlbflush.h>
 #include <asm/traps.h>
 #include <asm/virt.h>
+#include <asm/vmsa_ops.h>
 
 struct fault_info {
 	int	(*fn)(unsigned long far, unsigned long esr,
@@ -393,8 +394,8 @@ static void do_tag_recovery(unsigned long addr, unsigned long esr,
 	 * It will be done lazily on the other CPUs when they will hit a
 	 * tag fault.
 	 */
-	sysreg_clear_set(sctlr_el1, SCTLR_EL1_TCF_MASK,
-			 SYS_FIELD_PREP_ENUM(SCTLR_EL1, TCF, NONE));
+	vmsa_sctlr_clear_set(SCTLR_EL1_TCF_MASK,
+			     SYS_FIELD_PREP_ENUM(SCTLR_EL1, TCF, NONE));
 	isb();
 }
 

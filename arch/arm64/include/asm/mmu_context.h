@@ -25,6 +25,7 @@
 #include <asm/cputype.h>
 #include <asm/sysreg.h>
 #include <asm/tlbflush.h>
+#include <asm/vmsa_ops.h>
 
 #ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
 #define arch_mm_init_exec arch_mm_init_exec
@@ -52,13 +53,26 @@ static inline void contextidr_thread_switch(struct task_struct *next)
 }
 
 /*
+ * Keep the active ASID in TTBR0_EL1 (TCR_EL1.A1 = 0) when neither KPTI
+ * nor software TTBR0 PAN is built in. Both features rely on TTBR1_EL1
+ * holding the ASID while TTBR0_EL1 points at reserved_pg_dir or the KPTI
+ * entry trampoline; without them, cpu_do_switch_mm() can update the user
+ * page table base and ASID atomically in a single TTBR0_EL1 write.
+ */
+static inline bool arm64_asid_in_ttbr0(void)
+{
+	return !IS_ENABLED(CONFIG_UNMAP_KERNEL_AT_EL0) &&
+	       !IS_ENABLED(CONFIG_ARM64_SW_TTBR0_PAN);
+}
+
+/*
  * Set TTBR0 to reserved_pg_dir. No translations will be possible via TTBR0.
  */
 static inline void cpu_set_reserved_ttbr0_nosync(void)
 {
 	unsigned long ttbr = phys_to_ttbr(__pa_symbol(reserved_pg_dir));
 
-	write_sysreg(ttbr, ttbr0_el1);
+	vmsa_set_reserved_ttbr0_nosync(ttbr);
 }
 
 static inline void cpu_set_reserved_ttbr0(void)
@@ -67,10 +81,27 @@ static inline void cpu_set_reserved_ttbr0(void)
 	isb();
 }
 
+static inline bool cpu_mm_tg0_mismatch(struct mm_struct *mm,
+				       unsigned long *tg0_out)
+{
+#ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
+	unsigned long tcr = read_sysreg(tcr_el1);
+	unsigned int shift = mm_page_shift(mm);
+	unsigned long tg0 = shift == 12 ? TCR_TG0_4K :
+		(shift == 14 ? TCR_TG0_16K : TCR_TG0_64K);
+
+	if ((tcr & TCR_EL1_TG0_MASK) != tg0) {
+		*tg0_out = tg0;
+		return true;
+	}
+#endif
+	return false;
+}
+
 /*
- * The caller has installed reserved_pg_dir in TTBR0 and excludes preemption.
- * On a granule transition, complete that installation before changing TG0,
- * then synchronise the new walk geometry before installing a user root.
+ * On a granule transition, point TTBR0 at reserved_pg_dir and complete that
+ * installation before changing TG0, then synchronise the new walk geometry
+ * before installing a user root. Caller excludes preemption.
  *
  * TG0 is one of the TCR_EL1 fields the architecture permits a TLB to cache,
  * so ASID tagging does not keep entries walked under the old granule apart
@@ -89,8 +120,8 @@ static inline void cpu_set_mm_tg0(struct mm_struct *mm)
 	if ((tcr & TCR_EL1_TG0_MASK) == tg0)
 		return;
 
-	isb();
-	write_sysreg((tcr & ~TCR_EL1_TG0_MASK) | tg0, tcr_el1);
+	cpu_set_reserved_ttbr0();
+	vmsa_tcr_clear_set(TCR_EL1_TG0_MASK, tg0);
 	isb();
 	local_flush_tlb_all();
 #endif
@@ -119,9 +150,7 @@ static inline void __cpu_set_tcr_t0sz(unsigned long t0sz)
 	if ((tcr & mask) == t0sz)
 		return;
 
-	tcr &= ~mask;
-	tcr |= t0sz;
-	write_sysreg(tcr, tcr_el1);
+	vmsa_tcr_clear_set(mask, t0sz);
 	isb();
 }
 
@@ -180,7 +209,7 @@ static inline void cpu_install_ttbr0(phys_addr_t ttbr0, unsigned long t0sz)
 	__cpu_set_tcr_t0sz(t0sz);
 
 	/* avoid cpu_switch_mm() and its SW-PAN and CNP interactions */
-	write_sysreg(ttbr0, ttbr0_el1);
+	vmsa_install_ttbr0(ttbr0);
 	isb();
 }
 
@@ -303,6 +332,13 @@ static inline void __switch_mm(struct mm_struct *next)
 	 * active for kernel addresses in TTBR1. Just set the reserved TTBR0.
 	 */
 	if (next == &init_mm) {
+		unsigned long tg0 = 0;
+
+		if (unlikely(cpu_mm_tg0_mismatch(next, &tg0)) &&
+		    vmsa_try_switch_user_root_tcr(__pa_symbol(reserved_pg_dir),
+						  0, false,
+						  TCR_EL1_TG0_MASK, tg0))
+			return;
 		cpu_set_reserved_ttbr0();
 		cpu_set_mm_tg0(next);
 		return;

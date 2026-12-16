@@ -64,6 +64,7 @@
 #include <asm/stacktrace.h>
 #include <asm/switch_to.h>
 #include <asm/system_misc.h>
+#include <asm/vmsa_ops.h>
 
 #if defined(CONFIG_STACKPROTECTOR) && !defined(CONFIG_STACKPROTECTOR_PER_TASK)
 #include <linux/stackprotector.h>
@@ -731,22 +732,73 @@ static void permission_overlay_switch(struct task_struct *next)
 	}
 }
 
+#define SCTLR_USER_UNSET	(~0ULL)
+static DEFINE_PER_CPU(u64, cpu_sctlr_user) = SCTLR_USER_UNSET;
+
+void sctlr_user_cpu_reset(void)
+{
+	__this_cpu_write(cpu_sctlr_user, SCTLR_USER_UNSET);
+}
+
+static inline u64 cpu_sctlr_user_read(void)
+{
+	u64 installed = __this_cpu_read(cpu_sctlr_user);
+
+	if (unlikely(installed == SCTLR_USER_UNSET)) {
+		installed = read_sysreg(sctlr_el1) & SCTLR_USER_MASK;
+		__this_cpu_write(cpu_sctlr_user, installed);
+	}
+	return installed;
+}
+
+static inline void __update_sctlr_el1_bits(u64 clear, u64 set, u64 installed)
+{
+	vmsa_sctlr_clear_set(clear, set);
+	__this_cpu_write(cpu_sctlr_user, installed);
+
+	/* ISB required for the kernel uaccess routines when setting TCF0. */
+	isb();
+}
+
 /*
- * __switch_to() checks current->thread.sctlr_user as an optimisation. Therefore
- * this function must be called with preemption disabled and the update to
- * sctlr_user must be made in the same preemption disabled block so that
- * __switch_to() does not see the variable update before the SCTLR_EL1 one.
+ * Synchronise SCTLR_EL1's per-task user bits with @sctlr on the current CPU.
+ * Must be called with preemption disabled so the per-CPU cache and hardware
+ * stay in sync across context switches.
  */
 void update_sctlr_el1(u64 sctlr)
 {
+	u64 installed = cpu_sctlr_user_read();
 	/*
 	 * EnIA must not be cleared while in the kernel as this is necessary for
 	 * in-kernel PAC. It will be cleared on kernel exit if needed.
 	 */
-	sysreg_clear_set(sctlr_el1, SCTLR_USER_MASK & ~SCTLR_ELx_ENIA, sctlr);
+	u64 want = (sctlr & SCTLR_USER_HW_MASK) |
+		   ((installed | sctlr) & SCTLR_ELx_ENIA);
 
-	/* ISB required for the kernel uaccess routines when setting TCF0. */
-	isb();
+	if (installed == want)
+		return;
+
+	__update_sctlr_el1_bits(SCTLR_USER_HW_MASK, want, want);
+}
+
+static void sctlr_user_thread_switch(struct task_struct *next)
+{
+	u64 sctlr = next->thread.sctlr_user;
+
+	if (next->flags & PF_KTHREAD) {
+		u64 installed = cpu_sctlr_user_read();
+		u64 want_uaccess = sctlr & SCTLR_USER_UACCESS_MASK;
+
+		if ((installed & SCTLR_USER_UACCESS_MASK) == want_uaccess)
+			return;
+
+		__update_sctlr_el1_bits(SCTLR_USER_UACCESS_MASK, want_uaccess,
+					(installed & ~SCTLR_USER_UACCESS_MASK) |
+					want_uaccess);
+		return;
+	}
+
+	update_sctlr_el1(sctlr);
 }
 
 static inline void debug_switch_state(void)
@@ -1039,9 +1091,7 @@ struct task_struct *__switch_to(struct task_struct *prev,
 	 * registers.
 	 */
 	mte_thread_switch(next);
-	/* avoid expensive SCTLR_EL1 accesses if no change */
-	if (prev->thread.sctlr_user != next->thread.sctlr_user)
-		update_sctlr_el1(next->thread.sctlr_user);
+	sctlr_user_thread_switch(next);
 
 	/*
 	 * MPAM thread switch happens after the DSB to ensure prev's accesses
