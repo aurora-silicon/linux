@@ -212,6 +212,7 @@ impl FwTimes {
         }
     }
 
+    #[cfg(CONFIG_KUNIT)]
     fn finished(self, t: &[u64; 4]) -> bool {
         let stage_ok = |s: u64, e: u64| s != 0 && e >= s;
         match self {
@@ -741,8 +742,6 @@ impl StampSlotInner {
 
 const LATE_KICKS: usize = 16;
 
-const EVENT_NOTED_GRACE_NS: u64 = 500_000;
-
 const fn stamp_covers(raw: u32, published: u64) -> bool {
     let delta = raw.wrapping_sub((published as u32) << 8);
     delta & 0xff == 0 && delta < 0x8000_0000
@@ -802,7 +801,6 @@ pub(crate) struct StampSlot {
     running_mark: AtomicU64,
     newest_executed: AtomicU64,
     heavy_run: AtomicU8,
-    noted_ns: AtomicU64,
 }
 
 const SIBLING_EXECUTION_TICKS: u64 = 100_000 * COMMAND_TIMESTAMP_HZ / 1_000_000_000;
@@ -884,20 +882,7 @@ impl StampSlot {
             running_mark: AtomicU64::new(0),
             newest_executed: AtomicU64::new(0),
             heavy_run: AtomicU8::new(0),
-            noted_ns: AtomicU64::new(0),
         })
-    }
-
-    pub(crate) fn request_rescan(&self, now: u64) {
-        self.noted_ns.store(now.max(1), Ordering::Relaxed);
-    }
-
-    pub(crate) fn needs_rescan(&self, hw_stamp: u64, now: u64) -> bool {
-        let noted = self.noted_ns.load(Ordering::Relaxed);
-        if noted != 0 && now.saturating_sub(noted) < EVENT_NOTED_GRACE_NS {
-            return self.in_flight() != 0;
-        }
-        self.front_finished(hw_stamp)
     }
 
     pub(crate) fn ended_fence(&self, err: Error) -> Result<Fence> {
@@ -1658,6 +1643,7 @@ impl StampSlot {
         self.heavy_run.load(Ordering::Relaxed) >= SIBLING_SUSTAINED_KICKS
     }
 
+    #[cfg(CONFIG_KUNIT)]
     pub(crate) fn front_finished(&self, hw_stamp: u64) -> bool {
         let g = self.inner.lock();
         if g.head == g.tail {
@@ -1924,12 +1910,7 @@ impl StampSlot {
             }
             if retired != 0 {
                 let now = now_ns();
-                let since = if g.head == g.tail {
-                    self.noted_ns.store(0, Ordering::Relaxed);
-                    0
-                } else {
-                    now
-                };
+                let since = if g.head == g.tail { 0 } else { now };
                 self.progress_ns.store(since, Ordering::Relaxed);
                 self.newest_retired.fetch_max(newest, Ordering::Relaxed);
                 self.newest_executed.fetch_max(executed, Ordering::Release);

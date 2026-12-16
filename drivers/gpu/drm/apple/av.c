@@ -1400,7 +1400,7 @@ void av_service_connect(struct apple_dcp *dcp)
 		scoped_guard(mutex, &asrv->plug_lock) {
 			if (asrv->open_commits == commits) {
 				asrv->open_refused = ret;
-				mod_delayed_work(system_wq, &asrv->open_check_wq,
+				mod_delayed_work(system_dfl_wq, &asrv->open_check_wq,
 						 msecs_to_jiffies(AV_AUDIOSRV_REPLACE_MS));
 			}
 		}
