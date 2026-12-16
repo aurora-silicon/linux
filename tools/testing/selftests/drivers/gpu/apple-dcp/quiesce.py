@@ -79,6 +79,8 @@ static void ordinary_usb2_check(void);
 static void event(char c) { assert(count+1<sizeof(events));events[count++]=c;events[count]=0; }
 /* This fixture covers M1/M2 role removal, never T8142 DP admission. */
 static bool dcp_t8142_ext(struct apple_dcp *d) { (void)d;return false; }
+static bool dcp_is_t8132_ext(const struct apple_dcp *d) { (void)d;return false; }
+static int dcp_t8132_hdmi_connect_locked(struct apple_dcp *d) { (void)d;return 0; }
 static int dcp_typec_route_apply(struct typec_mux_dev *m,struct typec_mux_state *s)
 { (void)m;(void)s;assert(!"unexpected T8142 route admission");return -EINVAL; }
 static bool dcp_is_external_h17p(struct apple_dcp *d) { return d->external; }
