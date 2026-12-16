@@ -1523,6 +1523,12 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-wake-reasons', 'drop-sleep-ssps', 'wrong-wake-bit',
                                    'drop-sleep-tested', 'drop-pcie-axi2af', 'drop-pmp-dart-dapf'),
                     out('--output') + ['--dtc', '{dtc}']),
+    't8103-j313-thermal-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-cooling-cells', 'drop-sensor-cells',
+                                   'wrong-sensor-index', 'drop-sustainable-power',
+                                   'drop-integral-tc', 'wrong-e-cap',
+                                   'spill-other-board'),
+                    out('--output') + ['--dtc', '{dtc}']),
     't8132-apcie-sleep-tests.py': [([], PASS)],
     't8132-display-gate-tests.py': [([], PASS)],
     't8132-sleep-refuse-tests.py': [([], PASS)],
