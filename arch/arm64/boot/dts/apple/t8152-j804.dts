@@ -1346,6 +1346,7 @@
 #include "t8152-j873-usb4.dtsi"
 #include "t8152-j804-dcpext.dtsi"
 #include "t8152-j804-sleep.dtsi"
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"
 
 &stockholm {
 	enable-gpios = <&smc_pcio 2 GPIO_ACTIVE_HIGH>;
