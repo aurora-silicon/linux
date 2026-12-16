@@ -3605,13 +3605,15 @@ impl PinnedDrop for Vm {
                 self.spec.classic_compute_ctx_bytes(),
             ));
         }
-        if let Some(pre) = self.tier3_comp_preempt.lock().take() {
+        let tier3_comp_preempt = self.tier3_comp_preempt.lock().take();
+        if let Some(pre) = tier3_comp_preempt {
             self.unmap_internal_ranges(&[(
                 crate::v27_2_rt::TIER3_COMP_PREEMPT_LOWER_BASE,
                 pre.size() as u64,
             )]);
         }
-        if let Some(sc) = self.tier3_render_scratch.lock().take() {
+        let tier3_render_scratch = self.tier3_render_scratch.lock().take();
+        if let Some(sc) = tier3_render_scratch {
             let mut ranges = [(0u64, 0u64); crate::v27_2_rt::RENDER_PASS_SLOTS * 6];
             let n = crate::v27_2_rt::tier3_render_scratch_unmap_ranges(
                 sc.multi_cluster,
