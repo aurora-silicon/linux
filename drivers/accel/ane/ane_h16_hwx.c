@@ -849,7 +849,7 @@ static int hwx_symbols(struct hwx_parser *p)
 			found |= BIT(j);
 		}
 	}
-	return found == BIT(p->info.surface_count) - 1 ? 0 : -ENOEXEC;
+	return found == BIT(p->info.surface_count) - 1 ? 0 : hwx_fail(p);
 }
 
 /* The stream has already passed the complete structural walk. Clear every

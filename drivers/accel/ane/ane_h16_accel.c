@@ -489,12 +489,12 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 		ret = ane_h16_hwx_snapshot_from_user(u64_to_user_ptr(args->hwx_ptr),
 						     args->hwx_size, snapshot);
 	/* Import may have raced unplug. Only use a live session for diagnostics. */
-	if (ret == -ENOEXEC && drm_dev_enter(drm, &idx)) {
+	if (snapshot && (ret == 0 || ret == -ENOEXEC) && drm_dev_enter(drm, &idx)) {
 		struct ane_h16_session *s = a->session;
 
 		if (s && s->ops && s->ops->log && __ratelimit(&h16_load_ioctl_reject_rs))
-			s->ops->log(s->ctx, "LOAD rejected: hwx",
-				    snapshot->info.fail_at, args->hwx_size);
+			s->ops->log(s->ctx, "LOAD: hwx",
+				    snapshot->info.fail_at, (u64)-ret);
 		drm_dev_exit(idx);
 	}
 	if (!ret && !(args->flags & DRM_ANE_H16_LOAD_SURFACES))
