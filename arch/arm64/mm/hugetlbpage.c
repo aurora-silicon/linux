@@ -53,6 +53,9 @@ unsigned int arch_hugetlb_cma_order(void)
 
 static bool __hugetlb_valid_size(unsigned long size)
 {
+	if (!hugepages_supported())
+		return false;
+
 	switch (size) {
 #ifndef __PAGETABLE_PMD_FOLDED
 	case PUD_SIZE:
@@ -606,6 +609,9 @@ static int __init hugetlbpage_init(void)
 	 * HUGE_MAX_HSTATE as well.
 	 */
 	BUILD_BUG_ON(HUGE_MAX_HSTATE < 4);
+	if (!hugepages_supported())
+		return 0;
+
 	if (pud_sect_supported())
 		hugetlb_add_hstate(PUD_SHIFT - PAGE_SHIFT);
 
