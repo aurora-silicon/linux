@@ -4187,6 +4187,16 @@ static int aurora_sleep_ps_regmap(struct device *dev, struct regmap **regmap, u3
 	return ret;
 }
 
+static struct device_node *aurora_sleep_pmp_report_node(struct device_node *gpu)
+{
+	struct device_node *np = of_parse_phandle(gpu, "power-domains", 0);
+
+	if (np && of_device_is_compatible(np, "apple,t6000-pmp-v2-report-entry"))
+		return np;
+	of_node_put(np);
+	return of_parse_phandle(gpu, "apple,pmp-report-entry", 0);
+}
+
 static u32 aurora_sleep_ps_on(struct device *dev, u32 val, u32 saved)
 {
 	u32 ps_auto, ps_min;
@@ -4195,6 +4205,8 @@ static u32 aurora_sleep_ps_on(struct device *dev, u32 val, u32 saved)
 		 AURORA_PS_FLAGS | AURORA_PS_ACTUAL | AURORA_PS_TARGET);
 	if (!of_property_read_u32(dev->of_node, "apple,sleep-ps-min", &ps_min))
 		val = (val & ~AURORA_PS_MIN) | FIELD_PREP(AURORA_PS_MIN, ps_min & 0xf);
+	else
+		val = (val & ~AURORA_PS_MIN) | (saved & AURORA_PS_MIN);
 	if (!of_property_read_u32(dev->of_node, "apple,sleep-ps-auto", &ps_auto))
 		return val | FIELD_PREP(AURORA_PS_AUTO, ps_auto) |
 		       FIELD_PREP(AURORA_PS_TARGET, AURORA_PS_ACTIVE);
@@ -4350,23 +4362,29 @@ static bool aurora_sleep_g16_resources(struct device_node *gpu, struct device_no
 }
 
 static bool aurora_sleep_g17_resources(struct device_node *gpu, struct device_node *ps,
+				       bool require_pmp_report,
 				       const struct aurora_sleep_peer *peers)
 {
-	struct device_node *request __free(device_node) =
-		of_parse_phandle(gpu, "apple,pmp-report-entry", 0);
+	struct device_node *request __free(device_node) = aurora_sleep_pmp_report_node(gpu);
 	struct device_node *power __free(device_node) = NULL;
 
-	if (!IS_REACHABLE(CONFIG_APPLE_PMP_REPORT) || !request || !of_device_is_available(request))
+	if (request) {
+		if (!IS_REACHABLE(CONFIG_APPLE_PMP_REPORT) || !of_device_is_available(request))
+			return false;
+		power = of_parse_phandle(request, "power-domains", 0);
+		if (power != ps)
+			return false;
+	} else if (require_pmp_report) {
 		return false;
+	}
 
-	power = of_parse_phandle(request, "power-domains", 0);
-	return power == ps && peers[1].rtk && peers[0].rtk != peers[1].rtk &&
+	return peers[1].rtk && peers[0].rtk != peers[1].rtk &&
 	       peers[0].mbox != peers[1].mbox &&
 	       apple_mbox_ascwrap_v6_cpu_control(peers[0].mbox) &&
 	       apple_mbox_ascwrap_v6_cpu_control(peers[1].mbox);
 }
 
-bool aurora_shim_stage_a_supported(struct device *dev, bool classic,
+bool aurora_shim_stage_a_supported(struct device *dev, bool classic, bool has_bridge,
 				   const struct aurora_sleep_peer *peers)
 {
 	struct device_node *ps __free(device_node) = NULL;
@@ -4397,7 +4415,7 @@ bool aurora_shim_stage_a_supported(struct device *dev, bool classic,
 
 	if (classic)
 		return !peers[0].mbox && !peers[1].rtk && aurora_sleep_g16_resources(gpu, ps);
-	return aurora_sleep_g17_resources(gpu, ps, peers);
+	return aurora_sleep_g17_resources(gpu, ps, has_bridge, peers);
 }
 
 int aurora_shim_g17_pmp_restore(struct device *dev)
@@ -4405,9 +4423,9 @@ int aurora_shim_g17_pmp_restore(struct device *dev)
 	struct device_node *np;
 	int ret;
 
-	np = of_parse_phandle(dev->of_node, "apple,pmp-report-entry", 0);
+	np = aurora_sleep_pmp_report_node(dev->of_node);
 	if (!np)
-		return -ENODEV;
+		return 0;
 	ret = apple_pmp_report_entry_request(np, true);
 	of_node_put(np);
 	return ret;
@@ -4545,11 +4563,77 @@ static struct kunit_suite aurora_sleep_suite = {
 kunit_test_suite(aurora_sleep_suite);
 #endif
 
+static int aurora_sleep_commit_stop_m5(struct aurora_sleep_commit *c)
+{
+	unsigned int i;
+	u32 val, automatic, ctrl;
+	int raise_ret = 0;
+
+	c->ran = true;
+	c->saved = readl(c->ps);
+	if (!aurora_sleep_mmio_valid(c->saved)) {
+		c->lower_ret = -EIO;
+		return aurora_sleep_commit_error(c);
+	}
+	automatic = c->saved & AURORA_PS_AUTO_ENABLE;
+	if (!FIELD_GET(AURORA_PS_ACTUAL, c->saved) && automatic &&
+	    FIELD_GET(AURORA_PS_TARGET, c->saved)) {
+		writel((c->saved & ~(AURORA_PS_AUTO_ENABLE | AURORA_PS_AUTO | AURORA_PS_BUSY |
+				     AURORA_PS_FLAGS | AURORA_PS_ACTUAL | AURORA_PS_TARGET)) |
+		       FIELD_PREP(AURORA_PS_AUTO, AURORA_PS_ACTIVE) |
+		       FIELD_PREP(AURORA_PS_TARGET, AURORA_PS_ACTIVE), c->ps);
+		raise_ret = readl_poll_timeout_atomic(c->ps, val,
+						      FIELD_GET(AURORA_PS_ACTUAL, val) ==
+						      AURORA_PS_ACTIVE,
+						      10, AURORA_PS_TIMEOUT_US);
+		c->saved = val;
+	}
+	if (raise_ret || !aurora_sleep_mmio_valid(c->saved) ||
+	    (FIELD_GET(AURORA_PS_ACTUAL, c->saved) != AURORA_PS_ACTIVE &&
+	     (!FIELD_GET(AURORA_PS_ACTUAL, c->saved) || !automatic))) {
+		c->idle_ret[0] = -ENODEV;
+		c->idle_ret[1] = -ENODEV;
+	} else {
+		for (i = 0; i < c->count; i++) {
+			c->idle_ret[i] = apple_rtkit_sleep_idle_polled(c->peer[i].rtk,
+								       c->cpu[i],
+								       &c->idle_us[i]);
+			c->status[i] = readl(c->cpu[i] + AURORA_ASC_CPU_STATUS);
+			apple_rtkit_mailbox_recv_off(c->peer[i].rtk);
+			apple_mbox_ascwrap_v6_stop_cpu_atomic(c->peer[i].mbox);
+			ctrl = readl(c->cpu[i]);
+			if ((!aurora_sleep_mmio_valid(ctrl) || (ctrl & AURORA_ASC_CPU_RUN)) &&
+			    !c->idle_ret[i])
+				c->idle_ret[i] = -EIO;
+		}
+		c->saved = readl(c->ps);
+	}
+	c->saved = (c->saved & ~AURORA_PS_AUTO_ENABLE) | automatic;
+	if (c->request)
+		c->request_ret = apple_pmp_report_entry_withdraw_polled(c->request);
+	writel(c->saved & ~(AURORA_PS_AUTO_ENABLE | AURORA_PS_BUSY | AURORA_PS_FLAGS), c->ps);
+	val = readl(c->ps);
+	if (!aurora_sleep_mmio_valid(val)) {
+		c->lower_ret = -EIO;
+		return aurora_sleep_commit_error(c);
+	}
+	writel((val & ~(AURORA_PS_AUTO_ENABLE | AURORA_PS_BUSY |
+			AURORA_PS_FLAGS | AURORA_PS_TARGET)) |
+	       AURORA_PS_FLAGS, c->ps);
+	c->lower_ret = readl_poll_timeout_atomic(c->ps, c->lowered,
+						 aurora_sleep_ps_lowered(c->lowered, false),
+						 10, AURORA_PS_TIMEOUT_US);
+	return aurora_sleep_commit_error(c);
+}
+
 static int aurora_sleep_commit_stop(void *data)
 {
 	struct aurora_sleep_commit *c = data;
 	unsigned int i;
 	u32 val, ctrl;
+
+	if (c->count == 2 && !c->bridge)
+		return aurora_sleep_commit_stop_m5(c);
 
 	c->ran = true;
 	for (i = 0; i < c->count; i++)
@@ -4633,7 +4717,8 @@ static int aurora_sleep_commit_stop(void *data)
 }
 #endif
 
-void *aurora_shim_sleep_commit_prepare(struct device *dev, const struct aurora_sleep_peer *peers,
+void *aurora_shim_sleep_commit_prepare(struct device *dev, bool classic,
+				       const struct aurora_sleep_peer *peers,
 				       void __iomem *bridge, void __iomem *gating)
 {
 #if IS_REACHABLE(CONFIG_APPLE_SOC_SLEEP)
@@ -4644,7 +4729,7 @@ void *aurora_shim_sleep_commit_prepare(struct device *dev, const struct aurora_s
 	int ret = -ENODEV;
 
 	if (!apple_sleep_commit_stops_coprocs() ||
-	    !aurora_shim_stage_a_supported(dev, !bridge, peers))
+	    !aurora_shim_stage_a_supported(dev, classic, !!bridge, peers))
 		return ERR_PTR(-EOPNOTSUPP);
 	c = kzalloc_obj(*c);
 	if (!c)
@@ -4657,26 +4742,28 @@ void *aurora_shim_sleep_commit_prepare(struct device *dev, const struct aurora_s
 	of_node_put(np);
 	if (!c->ps)
 		goto err;
-	if (bridge) {
+	if (!classic) {
 		c->count = 2;
 		c->bridge = bridge;
 		c->gating = gating;
-		if (!gating || !peers[1].rtk)
+		if ((bridge && !gating) || !peers[1].rtk)
 			goto err;
 		for (i = 0; i < c->count; i++) {
 			c->cpu[i] = apple_mbox_ascwrap_v6_cpu_control(peers[i].mbox);
 			if (!c->cpu[i])
 				goto err;
 		}
-		np = of_parse_phandle(dev->of_node, "apple,pmp-report-entry", 0);
-		if (!np)
+		np = aurora_sleep_pmp_report_node(dev->of_node);
+		if (bridge && !np)
 			goto err;
-		ret = apple_pmp_report_entry_commit_owned(np, true);
-		if (ret) {
-			of_node_put(np);
-			goto err;
+		if (np) {
+			ret = apple_pmp_report_entry_commit_owned(np, true);
+			if (ret) {
+				of_node_put(np);
+				goto err;
+			}
+			c->request = np;
 		}
-		c->request = np;
 	} else {
 		c->count = 1;
 		c->cpu[0] = aurora_sleep_map_res(dev->of_node, "asc", AURORA_ASC_CPU_CONTROL, 8);

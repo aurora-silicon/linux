@@ -8079,13 +8079,13 @@ mod tests {
         ctl.fabric = FabricSnapshot::capture(classic, 0x0100_1000, |_| 1);
         checks!(ctl.arm(ctl.can_restart(classic), quiet, 0).is_ok()); ok!(ctl.cancel());
         for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
-            assert_eq!(ctl.arm(ctl.can_restart(spec), quiet, 0), Err(EOPNOTSUPP));
+            checks!(ctl.arm(ctl.can_restart(spec), quiet, 0).is_ok()); ok!(ctl.cancel());
         }
     }
 
     #[test]
     fn test_stage_b_capabilities() {
-        use chip::{CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE};
+        use chip::{CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE, CHIP_F_M5_FW_PREP};
         let mut classic = *ok!(chip::lookup_by_id(0x8132));
         let mut dual = *ok!(chip::lookup_by_id(0x8140));
         classic.chip_id = 0; dual.chip_id = 0;
@@ -8098,8 +8098,13 @@ mod tests {
         }
         dual.hal_gen = 300; checks!(!sleep::supported(&dual));
         for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
-            let mut b = *spec; b.flags |= CHIP_F_FABRIC_BRIDGE | CHIP_F_DUAL_ASC;
+            checks!(sleep::supported(spec));
+            let mut b = *spec; b.flags |= CHIP_F_FABRIC_BRIDGE;
             checks!(!sleep::supported(&b));
+            let mut no_prep = *spec; no_prep.flags &= !CHIP_F_M5_FW_PREP;
+            checks!(!sleep::supported(&no_prep));
+            let mut no_dual = *spec; no_dual.flags &= !CHIP_F_DUAL_ASC;
+            checks!(!sleep::supported(&no_dual));
         }
     }
 
@@ -8108,10 +8113,15 @@ mod tests {
         let (classic, dual) = (ok!(chip::lookup_by_id(0x8132)), ok!(chip::lookup_by_id(0x8140)));
         let (asc, fab) = ((regs::ASC_CPU_STATUS + 4) as u64, 0x0100_1000);
         let br = (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64;
+        let m5_sgx = (regs::SGX_G17_M5_PREP.max(regs::SGX_G17_GATING_CTRL) + 4) as u64;
         checks!(sleep::mmio_supported(classic, asc, fab),
                 !sleep::mmio_supported(classic, asc - 1, fab),
                 !sleep::mmio_supported(classic, asc, fab - 1), sleep::mmio_supported(dual, 0, br),
                 !sleep::mmio_supported(dual, 0, br - 1), !sleep::mmio_supported(dual, asc, 0));
+        for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
+            checks!(sleep::mmio_supported(spec, 0, m5_sgx),
+                    !sleep::mmio_supported(spec, 0, m5_sgx - 1));
+        }
     }
 
     #[test]
@@ -8326,7 +8336,7 @@ mod tests {
                 sleep::live_clients_supported(ok!(chip::lookup_by_id(0x8140))),
                 !sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6030))));
         for s in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
-            checks!(!sleep::live_clients_supported(s));
+            checks!(sleep::live_clients_supported(s));
         }
         let live = Q { open_files: 6, live_vms: 2, healthy: true, ..Default::default() };
         checks!(!live.is_quiescent(), live.is_quiescent_live());

@@ -1999,6 +1999,7 @@ struct RtkitCookie {
 const CLASSIC_PSTATE_SELECTORS: [usize; 3] = [0x8c, 0x90, 0x9c];
 const CLASSIC_FLOOR_SELECTOR: u32 = 100;
 const G17P_RECOVERY_PHASE_OFF: usize = 0x340 + 0x4900;
+const M5_RECOVERY_PHASE_OFF: usize = 0x340 + 0x4ae0;
 const CLASSIC_RECOVERY_PHASE_OFF: usize = 0x18000 + 0x5190;
 pub(crate) const STAMP_RESCAN_NS: u64 = 8_000;
 pub(crate) const STAMP_RESCAN_STEPS_NS: [u64; 3] = [STAMP_RESCAN_NS, 20_000, 50_000];
@@ -4338,7 +4339,7 @@ impl Firmware {
     fn sksm_postboot_hw_setup(&self) {
         if self.sgx_base.is_null() { return; }
         if self.spec.has_flag(CHIP_F_M5_FW_PREP)
-            && self.sgx_size > (regs::SGX_G17_M5_PREP + 4) as u64 {
+            && self.sgx_size >= (regs::SGX_G17_M5_PREP + 4) as u64 {
             self.sgx_rmw32(regs::SGX_G17_M5_PREP, 0, 1, false);
         }
         if self.spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
@@ -7326,7 +7327,7 @@ impl Firmware {
             let (gen_off, phase_off, kind): (usize, usize, &str) = if is_classic {
                 (0x18000 + 0x5180, CLASSIC_RECOVERY_PHASE_OFF, "Classic 27.2")
             } else if is_m5 {
-                (0x340 + 0x4ad0, 0x340 + 0x4ae0, "M5 HAL300")
+                (0x340 + 0x4ad0, M5_RECOVERY_PHASE_OFF, "M5 HAL300")
             } else if self.spec.is_sksm_v26b123() {
                 (v26::STATUS_B_OFF + 0x48f0, v26::STATUS_B_OFF + 0x4900, "SKSM 26B123")
             } else { (0x340 + 0x48f0, G17P_RECOVERY_PHASE_OFF, "G17P HAL200") };
@@ -8986,7 +8987,7 @@ impl Firmware {
 
     fn stage_a_supported(&self) -> bool {
         self.stage_a_mmio_supported() && shim::stage_a_supported(
-            self.raw_dev, self.spec.is_classic(),
+            self.raw_dev, self.spec.is_classic(), self.spec.has_flag(CHIP_F_FABRIC_BRIDGE),
             crate::sleep::STOP_ORDER.map(|role| self.sleep_peer(role)),
         )
     }
@@ -9056,7 +9057,7 @@ impl Firmware {
             if self.any_work_in_flight() || self.kick_in_flight.load(Ordering::Acquire) != 0 {
                 return Err(EBUSY);
             }
-            return shim::sleep_commit_prepare(self.raw_dev, peers, null, null);
+            return shim::sleep_commit_prepare(self.raw_dev, true, peers, null, null);
         }
         let ack = self.channel_acks.lock();
         let pending = ack.head != ack.tail || ack.overflow.iter().any(|&v| v != 0);
@@ -9067,11 +9068,17 @@ impl Firmware {
         if pending || self.any_work_in_flight() { return Err(EBUSY); }
         let store = self.init_store.lock();
         let data = &store.as_ref().ok_or(ENODEV)?.data;
-        // SAFETY: the HAL200 private cluster contains the recovery word and both
+        let phase_off = if self.spec.is_m5_family() {
+            M5_RECOVERY_PHASE_OFF
+        } else {
+            G17P_RECOVERY_PHASE_OFF
+        };
+        // SAFETY: the SKSM private cluster contains the recovery word and both
         // device-lifetime event states. Neither event consumer runs while parked.
         unsafe {
-            let phase = data.priv_cluster.cpu.add(G17P_RECOVERY_PHASE_OFF).cast::<u32>();
-            if core::ptr::read_volatile(phase) != 0 { return Err(EBUSY); }
+            let phase = data.priv_cluster.cpu.add(phase_off).cast::<u32>();
+            shim::flush_inval_range(phase.cast::<u8>(), 64);
+            if u32::from_le(core::ptr::read_volatile(phase)) != 0 { return Err(EBUSY); }
             for st in [data.event_state, data.sec_event_state] {
                 if st.is_null() || core::ptr::read_volatile(&raw const (*st).consumer)
                         != core::ptr::read_volatile(&raw const (*st).producer) {
@@ -9105,15 +9112,19 @@ impl Firmware {
         } else {
             q.is_quiescent()
         }) { return Err(EBUSY); }
-        // SAFETY: both bridge words and the lower gating offset are inside the
-        // bound SGX mapping, which stays pinned until after commit_finish.
-        let (bridge, gating) = unsafe {
-            (
-                self.sgx_base.add(regs::SGX_G17_BRIDGE_CTRL_0),
-                self.sgx_base.add(regs::SGX_G17_GATING_CTRL),
-            )
+        let (bridge, gating) = if self.spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
+            // SAFETY: both bridge words and the lower gating offset are inside the
+            // bound SGX mapping, which stays pinned until after commit_finish.
+            unsafe {
+                (
+                    self.sgx_base.add(regs::SGX_G17_BRIDGE_CTRL_0),
+                    self.sgx_base.add(regs::SGX_G17_GATING_CTRL),
+                )
+            }
+        } else {
+            (null, null)
         };
-        shim::sleep_commit_prepare(self.raw_dev, peers, bridge, gating)
+        shim::sleep_commit_prepare(self.raw_dev, false, peers, bridge, gating)
     }
 
     fn stage_a_pause_sksm(&self) {
@@ -9126,10 +9137,14 @@ impl Firmware {
         shim::work_flush(load_ptr(&self.classic_recovery_work));
         shim::hrtimer_cancel(self.stamp_rescan());
         self.stamp_rescan_step.store(0, Ordering::Relaxed);
-        for dw in [self.channel_ack_work(), self.sksm_scrub_work(), self.sksm_shrink_work()] {
+        for dw in [
+            self.channel_ack_work(), self.sksm_scrub_work(), self.sksm_shrink_work(),
+            self.m5_idle_work(),
+        ] {
             shim::delayed_work_cancel(dw);
         }
         self.stop_m5_thermal();
+        self.release_m5_gating_hold();
         if let Some(ctx) = self.clpc_ctx.lock().clone() {
             shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut());
         }
@@ -9160,11 +9175,16 @@ impl Firmware {
         let rings = [
             owned._comp_ring0.as_ref().ok_or(ENODEV)?, owned._comp_ring1.as_ref().ok_or(ENODEV)?,
         ];
-        if rings.map(|r| r.lower_va) != initdata::LOW_COMPLETION_RINGS { return Err(EIO); }
+        let has_lower = !self.spec.is_m5_family();
+        if has_lower && rings.map(|r| r.lower_va) != initdata::LOW_COMPLETION_RINGS {
+            return Err(EIO);
+        }
         let (bundle, completion) = sksm_ring_ptes(self.spec);
         let upper = [(&owned._bundle, bundle), (rings[0], completion), (rings[1], completion)];
         let unmap = || {
-            self.uat.unmap_lower_fw_ranges(&rings.map(|r| (r.lower_va, r.size as u64)));
+            if has_lower {
+                self.uat.unmap_lower_fw_ranges(&rings.map(|r| (r.lower_va, r.size as u64)));
+            }
             for (obj, _) in upper {
                 self.uat.unmap_kernel_fw_range(
                     obj.gpu_va.wrapping_sub(self.spec.ttb1_base), obj.size as u64,
@@ -9181,9 +9201,11 @@ impl Firmware {
             let va = obj.gpu_va.wrapping_sub(self.spec.ttb1_base);
             self.uat.map_kernel_fw_pages(va, &obj.pages, attrs).inspect_err(|_| unmap())?;
         }
-        for ring in rings {
-            self.uat.map_lower_fw_pages(ring.lower_va, &ring.pages, PTE_GPU_SHARED_RW)
-                .inspect_err(|_| unmap())?;
+        if has_lower {
+            for ring in rings {
+                self.uat.map_lower_fw_pages(ring.lower_va, &ring.pages, PTE_GPU_SHARED_RW)
+                    .inspect_err(|_| unmap())?;
+            }
         }
         self.uat.sync_and_mirror();
         Ok(())
@@ -9215,17 +9237,26 @@ impl Firmware {
             match step {
                 WakeStep::Raise => shim::sleep_power_raise(self.raw_dev, saved)?,
                 WakeStep::Bridge => {
-                    self.sksm_preboot_hw_setup();
-                    for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {
-                        // SAFETY: stage_a_register_stop checked both SGX offsets.
-                        if unsafe { bindings::readl(self.sgx_base.add(off).cast()) } & 1 == 0 {
-                            return Err(EIO);
+                    if self.spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
+                        self.sksm_preboot_hw_setup();
+                        for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {
+                            // SAFETY: stage_a_register_stop checked both SGX offsets.
+                            if unsafe { bindings::readl(self.sgx_base.add(off).cast()) } & 1 == 0 {
+                                return Err(EIO);
+                            }
                         }
                     }
                 }
                 WakeStep::Auto => shim::sleep_power_auto_on(self.raw_dev, saved)?,
                 WakeStep::Pmp => shim::g17_pmp_restore(self.raw_dev)?,
-                WakeStep::Gating => self.sksm_postboot_hw_setup(),
+                WakeStep::Gating => {
+                    self.sksm_postboot_hw_setup();
+                    if self.spec.is_m5_family() {
+                        self.m5_gating_held.store(false, Ordering::Release);
+                        self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0x6, 0, false);
+                        shim::dsb_sy();
+                    }
+                }
                 WakeStep::Rings => self.stage_a_sksm_rings(true)?,
                 WakeStep::Restart(role) => {
                     let peer = peer_for(role);

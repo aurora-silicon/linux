@@ -9,29 +9,38 @@
 
 use kernel::prelude::*;
 
-use crate::chip::{ChipSpec, CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE};
+use crate::chip::{
+    ChipSpec, CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE, CHIP_F_M5_FW_PREP,
+};
 use crate::regs;
 
-/// HAL300 needs a different power sequence and firmware recovery layout.
+/// Capability-driven S2R warm-restart eligibility for Classic HAL200 (G16G),
+/// SKSM HAL200 (G17P), and SKSM HAL300 (M5 / T6050).
 pub(crate) fn supported(spec: &ChipSpec) -> bool {
-    if spec.hal_gen != 200 {
-        return false;
-    }
-    if spec.is_classic() {
-        spec.is_classic_g16()
-            && spec.has_flag(CHIP_F_AXI2AF)
-            && !spec.has_flag(CHIP_F_DUAL_ASC | CHIP_F_FABRIC_BRIDGE)
-    } else {
-        spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
+    if spec.hal_gen == 200 {
+        if spec.is_classic() {
+            spec.is_classic_g16()
+                && spec.has_flag(CHIP_F_AXI2AF)
+                && !spec.has_flag(CHIP_F_DUAL_ASC | CHIP_F_FABRIC_BRIDGE)
+        } else {
+            spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
+                && spec.has_flag(CHIP_F_DUAL_ASC)
+                && spec.has_flag(CHIP_F_FABRIC_BRIDGE)
+        }
+    } else if spec.hal_gen == 300 {
+        spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL300
             && spec.has_flag(CHIP_F_DUAL_ASC)
-            && spec.has_flag(CHIP_F_FABRIC_BRIDGE)
+            && spec.has_flag(CHIP_F_M5_FW_PREP)
+            && !spec.has_flag(CHIP_F_FABRIC_BRIDGE)
+    } else {
+        false
     }
 }
 
 /// Whether automatic live-client deep sleep (Stage C) is supported on `spec`.
-/// Both Classic HAL200 (G16G) and SKSM HAL200 (G17P) preserve UAT page tables and per-VM
-/// queues in DRAM across warm RTKit restart, requiring only submission quiescence and
-/// post-wake pool / render-pair registration invalidation.
+/// Classic HAL200 (G16G), SKSM HAL200 (G17P), and SKSM HAL300 (M5) preserve UAT
+/// page tables and per-VM queues in DRAM across warm RTKit restart, requiring only
+/// submission quiescence and post-wake pool / render-pair registration invalidation.
 pub(crate) fn live_clients_supported(spec: &ChipSpec) -> bool {
     supported(spec)
 }
@@ -40,8 +49,11 @@ pub(crate) fn live_clients_supported(spec: &ChipSpec) -> bool {
 pub(crate) fn mmio_supported(spec: &ChipSpec, asc: u64, sgx: u64) -> bool {
     if spec.is_classic() {
         asc >= (regs::ASC_CPU_STATUS + 4) as u64 && FabricSnapshot::supported(spec, sgx)
-    } else {
+    } else if spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
         let last = regs::SGX_G17_BRIDGE_CTRL_1.max(regs::SGX_G17_GATING_CTRL);
+        sgx >= (last + 4) as u64
+    } else {
+        let last = regs::SGX_G17_M5_PREP.max(regs::SGX_G17_GATING_CTRL);
         sgx >= (last + 4) as u64
     }
 }

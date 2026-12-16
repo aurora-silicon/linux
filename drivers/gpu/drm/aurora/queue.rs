@@ -1913,6 +1913,7 @@ pub(crate) struct SksmComputeGraph {
     is_v26b123: bool,
     clusters: u32,
     registered: Option<u8>,
+    registered_sleep_epoch: u64,
     mapped_vm_id: u32,
     mapped_asid: u32,
     stamp_base: u64,
@@ -2839,7 +2840,8 @@ impl SksmComputeGraph {
         graph.clean_all();
         let mut g = KBox::<Self>::new_uninit(GFP_KERNEL)?.write(Self {
             fw, _retained_charge: retained_charge, qid, is_m5, is_v26b123, clusters, registered: None,
-            mapped_vm_id: 0, mapped_asid: vm.asid(), stamp_base: 0, last_reset_gen: 0,
+            registered_sleep_epoch: 0, mapped_vm_id: 0, mapped_asid: vm.asid(), stamp_base: 0,
+            last_reset_gen: 0,
             needs_reconfig: false, needs_steady_cfg: false, kick_ring, kick_gva, descriptors,
             desc_gva, graph, support, records, cfg_records, m5_ticks,
             ctx: ContextBinding::new(ctx.clone()), preempt, preempt_gva, usage, usage_gva, operand,
@@ -2865,6 +2867,7 @@ impl SksmComputeGraph {
             qid, g.graph.gpu_va, (g.graph.cpu as usize) + SKSM_GRAPH_CURSORS_OFF,
         );
         g.last_reset_gen = g.fw.reset_generation();
+        g.registered_sleep_epoch = g.fw.sleep_epoch();
         Ok(g)
     }
     fn append_item(&mut self, item_va: u64) {
@@ -6399,10 +6402,17 @@ impl Queue {
                 self.fw.ring_sksm_mailbox_doorbell(2, prio), "compute doorbell refused",
             );
         } else {
+            let cur_sleep_epoch = self.fw.sleep_epoch();
+            if sc.registered_sleep_epoch != cur_sleep_epoch {
+                sc.registered = None;
+                sc.registered_sleep_epoch = cur_sleep_epoch;
+            }
+            let configure = is_first || sc.registered != Some(prio);
             self.fw.published_or_lost(
-                self.fw.sksm_submit_m5_compute(comp_qid, sc.kick_gva, prio, is_first, true),
+                self.fw.sksm_submit_m5_compute(comp_qid, sc.kick_gva, prio, configure, true),
                 "M5 compute host port refused",
             );
+            sc.registered = Some(prio);
             self.fw.note_m5_submission_history(1);
             db.publish(
                 DoorbellKey { compute: true, dm: 2, prio },
@@ -7236,6 +7246,11 @@ impl Queue {
         } else {
             shim::dsb_sy();
             publish_qos(sr);
+            let cur_sleep_epoch = self.fw.sleep_epoch();
+            if sr.registered_sleep_epoch != cur_sleep_epoch {
+                sr.registered = None;
+                sr.registered_sleep_epoch = cur_sleep_epoch;
+            }
             let configure = sr.registered != Some(prio);
             let host_only_done = if m5_pair_busy && !configure && !g17d {
                 db.flush();

@@ -105,10 +105,11 @@ extern "C" {
     fn aurora_shim_pm_post_fw_ready(ctx: *mut PmCtx);
     fn aurora_shim_set_auto_pm(dev: *mut bindings::device, enable: bool) -> c_int;
     fn aurora_shim_stage_a_supported(
-        dev: *mut bindings::device, classic: bool, peers: *const SleepPeer,
+        dev: *mut bindings::device, classic: bool, has_bridge: bool, peers: *const SleepPeer,
     ) -> bool;
     fn aurora_shim_sleep_commit_prepare(
-        dev: *mut bindings::device, peers: *const SleepPeer, bridge: *mut u8, gating: *mut u8,
+        dev: *mut bindings::device, classic: bool, peers: *const SleepPeer,
+        bridge: *mut u8, gating: *mut u8,
     ) -> *mut c_void;
     fn aurora_shim_sleep_commit_finish(
         ptr: *mut c_void, saved: *mut u32, ok_out: *mut bool,
@@ -1738,10 +1739,11 @@ pub(crate) type StageAStoreFn = unsafe extern "C" fn(*mut c_void, *const u8, usi
 pub(crate) fn stage_a_supported(
     dev: *mut bindings::device,
     classic: bool,
+    has_bridge: bool,
     peers: [SleepPeer; 2],
 ) -> bool {
     // SAFETY: the bound device owns both records' handles. The check retains no pointers.
-    unsafe { aurora_shim_stage_a_supported(dev, classic, peers.as_ptr()) }
+    unsafe { aurora_shim_stage_a_supported(dev, classic, has_bridge, peers.as_ptr()) }
 }
 
 #[repr(C)]
@@ -1752,10 +1754,13 @@ pub(crate) struct SleepPeer {
 }
 
 pub(crate) fn sleep_commit_prepare(
-    dev: *mut bindings::device, peers: [SleepPeer; 2], bridge: *mut u8, gating: *mut u8,
+    dev: *mut bindings::device, classic: bool, peers: [SleepPeer; 2],
+    bridge: *mut u8, gating: *mut u8,
 ) -> Result<*mut c_void> {
     // SAFETY: copies both records. The bound GPU owns the handles and optional SGX mappings.
-    let ptr = unsafe { aurora_shim_sleep_commit_prepare(dev, peers.as_ptr(), bridge, gating) };
+    let ptr = unsafe {
+        aurora_shim_sleep_commit_prepare(dev, classic, peers.as_ptr(), bridge, gating)
+    };
     kernel::error::from_err_ptr(ptr)
 }
 
