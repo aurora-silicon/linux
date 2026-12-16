@@ -364,7 +364,7 @@ static int ptmon_cpu_boot_prepare(unsigned int cpu,
 	return 0;
 }
 
-static const struct arm64_vmsa_ops apple_gl2_vmsa_ops = {
+static struct arm64_vmsa_ops apple_gl2_vmsa_ops __ro_after_init = {
 	.caps = ARM64_VMSA_CAP_NO_USER_CNP |
 		ARM64_VMSA_CAP_NO_DISABLE_ENIA |
 		ARM64_VMSA_CAP_NO_KEXEC |
@@ -563,7 +563,12 @@ static int __init apple_gl2_ptmon_early_init(void)
 		return 0;
 	}
 
-	ptmon_get_cap(GL2_PT_CAP_MON_ASID, &ptmon_mon_asid);
+	rc = ptmon_get_cap(GL2_PT_CAP_MON_ASID, &ptmon_mon_asid);
+	if (rc || ptmon_mon_asid > GL2_PT_SWITCH_ASID_MASK) {
+		pr_err("invalid monitor reserved ASID (rc=%d, val=%#llx); staying inactive\n",
+		       rc, ptmon_mon_asid);
+		return 0;
+	}
 	ptmon_get_cap(GL2_PT_CAP_MAX_CPUS, &ptmon_max_cpus);
 	ptmon_get_cap(GL2_PT_CAP_TCR_MUTABLE_MASK, &ptmon_tcr_mutable_mask);
 	ptmon_get_cap(GL2_PT_CAP_SCTLR_MUTABLE_MASK, &ptmon_sctlr_mutable_mask);
@@ -612,6 +617,7 @@ static int __init apple_gl2_ptmon_early_init(void)
 		return 0;
 	}
 
+	apple_gl2_vmsa_ops.reserved_asid = (u16)ptmon_mon_asid;
 	rc = arm64_vmsa_ops_register(&apple_gl2_vmsa_ops);
 	if (rc)
 		panic("apple_gl2_ptmon: boot CPU armed but arm64_vmsa_ops_register failed (%d)",
