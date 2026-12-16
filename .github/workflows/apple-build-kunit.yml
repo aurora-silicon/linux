@@ -64,6 +64,7 @@ on:
       - 'tools/aurora-bindgen/**'
       - 'tools/testing/kunit/**'
       - 'scripts/ci/apple-kunit.py'
+      - 'scripts/ci/apple-apt-update.sh'
       - '.github/workflows/apple-build-kunit.yml'
   # Same paths as pull_request, so an unrelated merge does not start the jobs.
   push:
@@ -119,6 +120,7 @@ on:
       - 'tools/aurora-bindgen/**'
       - 'tools/testing/kunit/**'
       - 'scripts/ci/apple-kunit.py'
+      - 'scripts/ci/apple-apt-update.sh'
       - '.github/workflows/apple-build-kunit.yml'
   workflow_dispatch:
     inputs:
@@ -158,7 +160,7 @@ jobs:
           if [ -d /etc/apt/sources.list.d ]; then
             sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete
           fi
-          sudo apt-get update -o APT::Update::Error-Mode=any -o Acquire::Retries=3
+          bash scripts/ci/apple-apt-update.sh
           sudo apt-get install -y -o Acquire::Retries=3 clang lld llvm libclang-dev libelf-dev libssl-dev \
             flex bison bc pkg-config make perl
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rust-src --no-self-update
@@ -262,7 +264,7 @@ jobs:
           if [ -d /etc/apt/sources.list.d ]; then
             sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete
           fi
-          sudo apt-get update -o APT::Update::Error-Mode=any -o Acquire::Retries=3
+          bash scripts/ci/apple-apt-update.sh
           sudo apt-get install -y -o Acquire::Retries=3 clang lld llvm libclang-dev libelf-dev libssl-dev \
             flex bison bc pkg-config make perl qemu-system-arm
       - name: Pin the Rust toolchain and prepare bindgen
