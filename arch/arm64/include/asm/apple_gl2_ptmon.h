@@ -216,6 +216,66 @@ struct apple_gl2_ptmon_refusal {
 	int cpu;
 };
 
+enum apple_gl2_ptmon_stage {
+	APPLE_GL2_PTMON_STAGE_NONE = 0,
+	APPLE_GL2_PTMON_STAGE_PROBE,
+	APPLE_GL2_PTMON_STAGE_SETUP,
+	APPLE_GL2_PTMON_STAGE_VERSION,
+	APPLE_GL2_PTMON_STAGE_CAPS,
+	APPLE_GL2_PTMON_STAGE_LAYOUT,
+	APPLE_GL2_PTMON_STAGE_ARM,
+	APPLE_GL2_PTMON_STAGE_ACTIVE,
+};
+
+enum apple_gl2_ptmon_step_id {
+	PTMON_STEP_MAP = 0,
+	PTMON_STEP_SETUP_CPU,
+	PTMON_STEP_VERSION,
+	PTMON_STEP_GET_CAPS,
+	PTMON_STEP_SET_LAYOUT,
+	PTMON_STEP_ARM_CPU,
+	PTMON_STEP_REGISTER,
+	PTMON_STEP_COUNT,
+};
+
+struct apple_gl2_ptmon_step {
+	bool done;
+	s64 rc;
+	u64 val;
+	u64 ns;
+};
+
+struct apple_gl2_ptmon_selfcheck {
+	bool valid;
+	bool has_hcrx;
+	u32 changed_mask;
+	u64 gxf_config;
+	u64 sprr_config;
+	u64 sprr_kernel;
+	u64 sprr_user;
+	u64 sctlr_el1;
+	u64 tcr_el1;
+	u64 ttbr0_el1;
+	u64 ttbr1_el1;
+	u64 mair_el1;
+	u64 hcr_el2;
+	u64 hcrx_el2;
+	u64 vbar_el1;
+	s64 stats_calls_rc;
+	u64 stats_calls;
+	s64 stats_errs_rc;
+	u64 stats_errs;
+	s64 last_err_rc;
+	u64 last_err_summary;
+};
+
+struct apple_gl2_ptmon_trace {
+	enum apple_gl2_ptmon_stage reached;
+	const char *stop_reason;
+	struct apple_gl2_ptmon_step steps[PTMON_STEP_COUNT];
+	struct apple_gl2_ptmon_selfcheck selfcheck;
+};
+
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON
 DECLARE_STATIC_KEY_FALSE(apple_gl2_ptmon_enabled);
 
@@ -236,6 +296,9 @@ const struct gl2_pt_diag_view *apple_gl2_ptmon_diag_view(void);
 void apple_gl2_ptmon_read_kstats(struct apple_gl2_ptmon_kstats *total);
 void apple_gl2_ptmon_read_last_refusal(struct apple_gl2_ptmon_refusal *out);
 const char *apple_gl2_ptmon_op_name(u32 slot);
+const struct apple_gl2_ptmon_trace *apple_gl2_ptmon_get_trace(void);
+const char *apple_gl2_ptmon_stage_name(enum apple_gl2_ptmon_stage stage);
+const char *apple_gl2_ptmon_step_name(enum apple_gl2_ptmon_step_id step);
 
 int apple_gl2_ptmon_set_user_perm(u64 perm);
 int apple_gl2_ptmon_set_cpu_start(unsigned int cpu,

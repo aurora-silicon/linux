@@ -35,8 +35,15 @@ static int ptmon_info_show(struct seq_file *m, void *v)
 	u32 ver = apple_gl2_ptmon_abi_version();
 	u32 mode = apple_gl2_ptmon_mode();
 	const struct gl2_pt_diag_view *dv = apple_gl2_ptmon_diag_view();
+	const struct apple_gl2_ptmon_trace *tr = apple_gl2_ptmon_get_trace();
+	const struct apple_gl2_ptmon_selfcheck *sc = &tr->selfcheck;
+	unsigned int i;
 
 	seq_printf(m, "active: %d\n", apple_gl2_ptmon_active() ? 1 : 0);
+	seq_printf(m, "reached_stage: %s\n",
+		   apple_gl2_ptmon_stage_name(tr->reached));
+	if (tr->stop_reason)
+		seq_printf(m, "stop_reason: %s\n", tr->stop_reason);
 	seq_printf(m, "mode: %s (%u)\n", ptmon_mode_str(mode), mode);
 	seq_printf(m, "abi_version: %u.%u (%#08x)\n",
 		   ver >> 16, ver & 0xffff, ver);
@@ -47,6 +54,38 @@ static int ptmon_info_show(struct seq_file *m, void *v)
 	seq_printf(m, "sctlr_mutable_mask: %#llx\n",
 		   apple_gl2_ptmon_sctlr_mutable_mask());
 	seq_printf(m, "monitor_diag_view: %s\n", dv ? "present" : "absent");
+
+	for (i = 0; i < PTMON_STEP_COUNT; i++) {
+		if (!tr->steps[i].done)
+			continue;
+		seq_printf(m, "step.%s: rc=%lld val=%#llx ns=%llu\n",
+			   apple_gl2_ptmon_step_name(i),
+			   tr->steps[i].rc, tr->steps[i].val,
+			   tr->steps[i].ns);
+	}
+
+	if (sc->valid) {
+		seq_printf(m, "selfcheck.changed_mask: %#x\n", sc->changed_mask);
+		seq_printf(m, "selfcheck.gxf_config: %#llx\n", sc->gxf_config);
+		seq_printf(m, "selfcheck.sprr_config: %#llx\n", sc->sprr_config);
+		seq_printf(m, "selfcheck.sprr_kernel: %#llx\n", sc->sprr_kernel);
+		seq_printf(m, "selfcheck.sprr_user: %#llx\n", sc->sprr_user);
+		seq_printf(m, "selfcheck.sctlr_el1: %#llx\n", sc->sctlr_el1);
+		seq_printf(m, "selfcheck.tcr_el1: %#llx\n", sc->tcr_el1);
+		seq_printf(m, "selfcheck.ttbr0_el1: %#llx\n", sc->ttbr0_el1);
+		seq_printf(m, "selfcheck.ttbr1_el1: %#llx\n", sc->ttbr1_el1);
+		seq_printf(m, "selfcheck.mair_el1: %#llx\n", sc->mair_el1);
+		seq_printf(m, "selfcheck.hcr_el2: %#llx\n", sc->hcr_el2);
+		if (sc->has_hcrx)
+			seq_printf(m, "selfcheck.hcrx_el2: %#llx\n", sc->hcrx_el2);
+		seq_printf(m, "selfcheck.vbar_el1: %#llx\n", sc->vbar_el1);
+		seq_printf(m, "selfcheck.mon_calls: rc=%lld val=%llu\n",
+			   sc->stats_calls_rc, sc->stats_calls);
+		seq_printf(m, "selfcheck.mon_errs: rc=%lld val=%llu\n",
+			   sc->stats_errs_rc, sc->stats_errs);
+		seq_printf(m, "selfcheck.mon_last_err: rc=%lld summary=%#llx\n",
+			   sc->last_err_rc, sc->last_err_summary);
+	}
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(ptmon_info);

@@ -91,6 +91,7 @@ struct gl2_ftpm_priv {
 static struct gl2_ftpm_priv *gl2_ftpm_global;
 
 static DEFINE_STATIC_KEY_FALSE(apple_gl2_gxf_armed);
+static bool apple_gl2_gxf_armed_flag;
 static DEFINE_MUTEX(apple_gl2_map_lock);
 static struct vm_struct *apple_gl2_shared_area;
 static phys_addr_t apple_gl2_shared_phys;
@@ -98,12 +99,14 @@ static unsigned long apple_gl2_shared_va;
 
 void apple_gl2_set_gxf_armed(void)
 {
+	WRITE_ONCE(apple_gl2_gxf_armed_flag, true);
 	static_branch_enable(&apple_gl2_gxf_armed);
 }
 
 bool apple_gl2_is_gxf_armed(void)
 {
-	return static_branch_unlikely(&apple_gl2_gxf_armed);
+	return static_branch_unlikely(&apple_gl2_gxf_armed) ||
+	       unlikely(READ_ONCE(apple_gl2_gxf_armed_flag));
 }
 
 unsigned long apple_gl2_get_va_base(void)
@@ -146,7 +149,8 @@ noinline struct apple_gl2_ret apple_gl2_call(u64 op, u64 a0, u64 a1,
 	unsigned long flags;
 
 	local_irq_save(flags);
-	if (static_branch_likely(&apple_gl2_gxf_armed)) {
+	if (static_branch_likely(&apple_gl2_gxf_armed) ||
+	    unlikely(READ_ONCE(apple_gl2_gxf_armed_flag))) {
 		ret = apple_gl2_genter(op, a0, a1, a2, a3, a4);
 		local_irq_restore(flags);
 		return ret;
@@ -161,7 +165,7 @@ noinline struct apple_gl2_ret apple_gl2_call(u64 op, u64 a0, u64 a1,
 }
 NOKPROBE_SYMBOL(apple_gl2_call);
 
-struct apple_gl2_ret __init apple_gl2_call_arm_cpu(u64 op, u64 arm_flags)
+struct apple_gl2_ret apple_gl2_call_arm_cpu(u64 op, u64 arm_flags)
 {
 	struct apple_gl2_ret ret;
 	unsigned long flags;
@@ -170,7 +174,9 @@ struct apple_gl2_ret __init apple_gl2_call_arm_cpu(u64 op, u64 arm_flags)
 	write_sysreg_s(APPLE_GXF_EN, SYS_APPLE_GXF_CONFIG);
 	isb();
 	ret = apple_gl2_genter(op, arm_flags, 0, 0, 0, 0);
-	if (ret.rc != 0) {
+	if (ret.rc == 0) {
+		WRITE_ONCE(apple_gl2_gxf_armed_flag, true);
+	} else {
 		/* Failed before locking GXF; leave GXF disabled. */
 		write_sysreg_s(0, SYS_APPLE_GXF_CONFIG);
 		isb();
