@@ -20,6 +20,18 @@ config ARM64_RELOC_TEST
 	depends on m
 	tristate "Relocation testing module"
 
+config ARM64_INSN_SCAN_KUNIT_TEST
+	bool "KUnit tests for arm64 forbidden-instruction scanner" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y
+	default KUNIT_ALL_TESTS
+	select ARM64_INSN_SCAN
+	help
+	  Build KUnit tests for the arm64 table-driven instruction scanner.
+	  Covers every entry in the architectural VHE translation-control
+	  table across register encodings, rule class selection, near-miss
+	  and permitted VHE alias encodings, multi-table scans, and
+	  unaligned or truncated instruction buffers.
+
 source "drivers/hwtracing/coresight/Kconfig"
 
 config ARM64_USER4K_EXPERIMENTAL

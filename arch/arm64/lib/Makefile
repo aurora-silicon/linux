@@ -16,3 +16,8 @@ obj-$(CONFIG_FUNCTION_ERROR_INJECTION) += error-inject.o
 obj-$(CONFIG_ARM64_MTE) += mte.o
 
 obj-$(CONFIG_KASAN_SW_TAGS) += kasan_sw_tags.o
+
+CFLAGS_REMOVE_insn_scan.o = $(CC_FLAGS_FTRACE)
+KCOV_INSTRUMENT_insn_scan.o := n
+obj-$(CONFIG_ARM64_INSN_SCAN) += insn_scan.o
+obj-$(CONFIG_ARM64_INSN_SCAN_KUNIT_TEST) += insn_scan_kunit.o
