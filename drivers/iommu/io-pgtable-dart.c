@@ -109,6 +109,17 @@ static phys_addr_t iopte_to_paddr(dart_iopte pte,
 	return paddr;
 }
 
+static inline void dart_write_pte(dart_iopte *ptep, dart_iopte pte)
+{
+	WRITE_ONCE(*ptep, pte);
+}
+
+static inline dart_iopte dart_cmpxchg_pte(dart_iopte *ptep, dart_iopte old,
+					  dart_iopte new)
+{
+	return cmpxchg64_relaxed(ptep, old, new);
+}
+
 static int dart_init_pte(struct dart_io_pgtable *data,
 			     unsigned long iova, phys_addr_t paddr,
 			     dart_iopte prot, int num_entries,
@@ -132,8 +143,8 @@ static int dart_init_pte(struct dart_io_pgtable *data,
 	pte |= APPLE_DART_PTE_VALID;
 
 	for (i = 0; i < num_entries; i++)
-		WRITE_ONCE(ptep[i],
-			   pte | paddr_to_iopte(paddr + i * sz, data));
+		dart_write_pte(&ptep[i],
+			       pte | paddr_to_iopte(paddr + i * sz, data));
 
 	return 0;
 }
@@ -154,7 +165,7 @@ static dart_iopte dart_install_table(dart_iopte *table,
 	 */
 	dma_wmb();
 
-	old = cmpxchg64_relaxed(ptep, curr, new);
+	old = dart_cmpxchg_pte(ptep, curr, new);
 
 	return old;
 }
@@ -345,7 +356,7 @@ static size_t dart_unmap_pages(struct io_pgtable_ops *ops, unsigned long iova,
 			break;
 
 		/* clear pte */
-		WRITE_ONCE(*ptep, 0);
+		dart_write_pte(ptep, 0);
 
 		if (!iommu_iotlb_gather_queued(gather))
 			io_pgtable_tlb_add_page(&data->iop, gather,
