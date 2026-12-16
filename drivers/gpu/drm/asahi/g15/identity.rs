@@ -69,8 +69,8 @@ impl From<&FirmwareBuild> for Measured {
     }
 }
 
-/// Identifies the loaded firmware build: the pinned build, or `None` for a build admitted by
-/// its digest prefix (`g15_accept_text_prefix`).
+/// Identifies the loaded firmware build: the pinned or size-matched fallback build, or `None`
+/// for a build admitted by its digest prefix (`g15_accept_text_prefix`).
 pub(crate) fn firmware(
     dev: &device::Device,
     adt: &super::adt::GpuAdt,
@@ -135,18 +135,13 @@ pub(crate) fn firmware(
         }
         Verdict::Refused => {}
     }
-    let fallback = builds
-        .iter()
-        .rfind(|b| {
-            b.machine.is_none_or(glue::machine)
-                && b.text_size == m.text_size
-                && b.data_size == data_size
-        })
-        .or_else(|| {
-            builds
-                .iter()
-                .rfind(|b| b.machine.is_none_or(glue::machine) && b.data_size == data_size)
-        });
+    let fallback = lookup::fallback(
+        &m,
+        builds
+            .iter()
+            .map(|b| (Measured::from(b), b.machine.is_none_or(glue::machine))),
+    )
+    .and_then(|i| builds.get(i));
     if let Some(build) = fallback {
         dev_warn!(
             dev,
@@ -158,7 +153,7 @@ pub(crate) fn firmware(
             build.name,
             lookup::REPORT_HINT
         );
-        return Ok(None);
+        return Ok(Some(build));
     }
     dev_err!(
         dev,

@@ -2628,10 +2628,10 @@ impl Gpu {
     /// Returns the variant of the loaded firmware build and the configuration it runs with, if
     /// it has its own.
     ///
-    /// Exact SHA-256 matches are always preferred. If no pinned digest matches, falls back to the
-    /// closest build in `builds` for the reported macOS version (matching `major.minor` first,
-    /// then the highest compatible build in the same major series) and logs a warning with the
-    /// measured identity. Refuses images with no matching major series before writing to the GPU.
+    /// Exact SHA-256 matches are always preferred. If no pinned digest matches, falls back only
+    /// within the reported macOS `major.minor` (and matching core layout) when every pinned build
+    /// in that scope uses the same `variant`, logging a warning with the measured identity.
+    /// Refuses cross-minor, ambiguous-variant, and unversioned images before writing to the GPU.
     ///
     /// Builds can admit the same image with configurations measured on different core layouts.
     /// The first identified build whose configuration admits `cores` (clusters and enabled
@@ -2702,49 +2702,39 @@ impl Gpu {
         let identity = measured.identity(builds.iter().flat_map(|build| build.images));
         let reported = version.or_else(Self::chosen_os_version);
         if let Some(reported) = reported {
-            let pick = |same_minor: bool| {
-                let mut best: Option<(&'static fw::variant::Build, bool)> = None;
-                for build in builds.iter() {
-                    if build.os_version[0] != reported[0] {
-                        continue;
+            let mut same_minor = builds.iter().filter(|build| {
+                build.os_version[0] == reported[0]
+                    && build.os_version[1] == reported[1]
+                    && admits(build)
+            });
+            if let Some(first) = same_minor.next() {
+                let mut best = first;
+                let mut uniform_variant = true;
+                for build in same_minor {
+                    if !core::ptr::eq(build.variant, first.variant) {
+                        uniform_variant = false;
+                        break;
                     }
-                    if same_minor && build.os_version[1] != reported[1] {
-                        continue;
-                    }
-                    let build_admits = admits(build);
-                    let replace = match best {
-                        None => true,
-                        Some((cur, cur_admits)) => {
-                            if build_admits != cur_admits {
-                                build_admits
-                            } else {
-                                let b_le = build.os_version <= reported;
-                                let c_le = cur.os_version <= reported;
-                                if b_le != c_le {
-                                    b_le
-                                } else {
-                                    build.os_version > cur.os_version
-                                }
-                            }
-                        }
-                    };
-                    if replace {
-                        best = Some((build, build_admits));
+                    let b_le = build.os_version <= reported;
+                    let c_le = best.os_version <= reported;
+                    if (b_le != c_le && b_le)
+                        || (b_le == c_le && build.os_version > best.os_version)
+                    {
+                        best = build;
                     }
                 }
-                best.map(|(build, _)| build)
-            };
-            if let Some(build) = pick(true).or_else(|| pick(false)) {
-                dev_warn!(
-                    dev.as_ref(),
-                    "GPU firmware build {} not pinned; falling back to {} (macOS {}.{}.{})\n",
-                    identity,
-                    build.name,
-                    reported[0],
-                    reported[1],
-                    reported[2]
-                );
-                return Ok((build.variant, build.config));
+                if uniform_variant {
+                    dev_warn!(
+                        dev.as_ref(),
+                        "GPU firmware build {} not pinned; falling back to {} (macOS {}.{}.{})\n",
+                        identity,
+                        best.name,
+                        reported[0],
+                        reported[1],
+                        reported[2]
+                    );
+                    return Ok((best.variant, best.config));
+                }
             }
         }
         dev_err!(dev.as_ref(), "unsupported GPU firmware build: {}\n", identity);

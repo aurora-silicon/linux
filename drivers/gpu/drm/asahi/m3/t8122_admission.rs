@@ -69,10 +69,10 @@ pub(crate) fn loaded_profile(pdev:&kernel::platform::Device<kernel::device::Core
     let node=pdev.as_ref().of_node().ok_or(ENODEV)?;
     let compat:KVec<u32>=node.get_property(c_str!("apple,firmware-compat"))?;
     #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
-    let t8122 = super::m3_board::board_is(b"apple,t8122");
+    let j613 = super::m3_board::board_is(b"apple,j613");
     #[cfg(not(CONFIG_DRM_ASAHI_M3_T8122))]
-    let t8122 = false;
-    profile_for(&compat, t8122).ok_or(ENODEV)
+    let j613 = false;
+    profile_for(&compat, j613).ok_or(ENODEV)
 }
 
 /// Shape of the voltage-sorted running-state tables: one entry per distinct millivolt,

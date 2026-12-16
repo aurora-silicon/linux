@@ -494,6 +494,7 @@ pub(crate) fn identify(
     dev: &device::Device,
     text: &[u8],
     stkg_sha256: &[u8; 32],
+    resources: &Resources,
     images: &'static [KnownImage],
 ) -> Option<&'static KnownImage> {
     let info = image_info(text);
@@ -525,7 +526,7 @@ pub(crate) fn identify(
             Some(image)
         }
         None => {
-            let fallback = images.iter().find(|image| image.initdata_magic.is_some());
+            let fallback = crate::m3::m3_firmware::fallback_image(images, text.len(), resources);
             match fallback {
                 Some(image) => dev_warn!(
                     dev,
