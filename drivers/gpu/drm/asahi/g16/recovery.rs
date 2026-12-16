@@ -285,11 +285,167 @@ impl Firmware {
                     self.dev(),
                     "M4 GPU administrative command deadline exceeded without firmware recovery; retaining owners and fail-stop (not proof of quiescence)\n"
                 );
+                self.log_stall(now);
                 self.fail_stop(ETIMEDOUT, done);
                 return Err(ETIMEDOUT);
             }
         }
         Ok(())
+    }
+
+    /// Names the stalled stage before a deadline fail-stop: the firmware's recovery state, and
+    /// for the oldest flight of every busy render pair and compute pipe its stage stamps against
+    /// its targets, the work-queue cursors, its PB words and how long ago that stage last
+    /// signalled. Reads shared memory and, while the GPU is powered, the engine status
+    /// registers; writes nothing the firmware reads. Then prints the firmware log records the
+    /// firmware still holds, within the recovery log budget.
+    #[cold]
+    #[inline(never)]
+    fn log_stall(&mut self, now: u64) {
+        use super::fw::graph::qstate;
+        use super::hw::sizes;
+        const BAD: u32 = 0xdead_beef;
+        let rd = |o: &super::object::FwObject, at: usize| o.r32(at).unwrap_or(BAD);
+        let data = self.init.firmware_data();
+        let (busy, fault) = match self.session.engine_state() {
+            Ok(Some(state)) => (state.busy as i64, state.fault() as i64),
+            // Powered down (no register read) or unreadable.
+            Ok(None) => (-1, -1),
+            Err(_) => (-2, -2),
+        };
+        dev_err!(
+            self.dev(),
+            "G16: stall: firmware phase {} generation {:#x} busy {} fault {:#x}; errors {} (answered {}), recovery statistics {} (answered {}), channel errors {}, recoveries {}; {} flights, {} pending, {} long commands\n",
+            self.firmware_r32(data.phase).unwrap_or(BAD),
+            self.firmware_generation().unwrap_or(u64::MAX),
+            busy,
+            fault,
+            self.events.errors,
+            self.recovery.errors_seen,
+            self.events.recovery_statistics,
+            self.recovery.statistics_seen,
+            self.events.channel_errors,
+            self.recovery.recoveries,
+            self.engine.flights.len(),
+            self.engine.pending.len(),
+            self.recovery.long_commands
+        );
+        for pair in 0..sizes::RENDER_PAIRS {
+            let Some(f) = self
+                .engine
+                .flights
+                .iter()
+                .find(|f| f.renders != 0 && f.render_pair as usize == pair)
+            else {
+                continue;
+            };
+            let r = &self.graph.render[pair];
+            let ta = rd(&r.fw_stamp[0], 0);
+            let fs = rd(&r.user_stamp[1], 0);
+            let stuck = logic::Stuck::render(
+                ta,
+                f.ta_target,
+                self.engine.ta_target[pair],
+                fs,
+                f.fs_target,
+                self.engine.fs_target[pair],
+            );
+            let (comm, pid) = f.job.vm.status.client();
+            let (ring0, ring1, counter) = f
+                .pb
+                .as_ref()
+                .map_or((BAD, BAD, u64::MAX), |pb| pb.stall_words());
+            dev_err!(
+                self.dev(),
+                "G16: stall: render pair {}: {}; client {}[{}] ctx {} renders {} published {} ms ago{}{}; TA {:#x}/{:#x} last event {} ms ago, queue done {} read {} write {} start {} end {}; FS {:#x}/{:#x} last event {} ms ago, queue done {} read {} write {} start {} end {}; PB slot {} heap {} blocks ring {}/{} counter {}\n",
+                pair,
+                stuck.describe(),
+                comm,
+                pid,
+                f.job.vm.slot,
+                f.renders,
+                logic::ms_since(now, f.published_ns),
+                if f.doomed { ", doomed" } else { "" },
+                if f.recovery_suspect { ", recovery suspect" } else { "" },
+                ta,
+                f.ta_target,
+                logic::ms_since(now, self.events.event_ns[sizes::render_stage(pair, 0)]),
+                rd(&r.qstate[0], qstate::DONE),
+                rd(&r.qstate[0], qstate::READ),
+                rd(&r.qstate[0], qstate::WRITE),
+                f.ta_start,
+                f.ta_head,
+                fs,
+                f.fs_target,
+                logic::ms_since(now, self.events.event_ns[sizes::render_stage(pair, 1)]),
+                rd(&r.qstate[1], qstate::DONE),
+                rd(&r.qstate[1], qstate::READ),
+                rd(&r.qstate[1], qstate::WRITE),
+                f.fs_start,
+                f.fs_head,
+                f.pb_slot,
+                f.pb.as_ref().map_or(0, |pb| pb.heap_blocks()),
+                ring0,
+                ring1,
+                counter
+            );
+            let members = (f.renders as usize).min(f.r_ta_stamp.len());
+            for m in 0..members {
+                dev_err!(
+                    self.dev(),
+                    "G16: stall:   render {} of {}: TA target {:#x}, FS target {:#x}\n",
+                    m,
+                    members,
+                    f.r_ta_stamp[m],
+                    f.r_fs_stamp[m]
+                );
+            }
+        }
+        for pipe in 0..sizes::COMPUTE_PIPES {
+            let Some(f) = self
+                .engine
+                .flights
+                .iter()
+                .find(|f| f.computes != 0 && f.compute_pipe as usize == pipe)
+            else {
+                continue;
+            };
+            let g = &self.graph.compute[pipe];
+            let stamp = rd(&g.user_stamp, 0);
+            let stuck = logic::Stuck::compute(stamp, f.target, self.engine.target[pipe]);
+            let (comm, pid) = f.job.vm.status.client();
+            let members = (f.computes as usize).min(f.cwait.len());
+            let fs_waits = f.cwait[..members].iter().filter(|&&w| w != 0).count();
+            dev_err!(
+                self.dev(),
+                "G16: stall: compute pipe {}: {}; client {}[{}] ctx {} computes {} ({} wait on a fragment stamp) published {} ms ago{}{}; stamp {:#x} fw {:#x} target {:#x} last event {} ms ago, queue done {} read {} write {} start {} end {}\n",
+                pipe,
+                stuck.describe(),
+                comm,
+                pid,
+                f.job.vm.slot,
+                f.computes,
+                fs_waits,
+                logic::ms_since(now, f.published_ns),
+                if f.doomed { ", doomed" } else { "" },
+                if f.recovery_suspect { ", recovery suspect" } else { "" },
+                stamp,
+                rd(&g.fw_stamp, 0),
+                f.target,
+                logic::ms_since(now, self.events.event_ns[2 + pipe]),
+                rd(&g.qstate, qstate::DONE),
+                rd(&g.qstate, qstate::READ),
+                rd(&g.qstate, qstate::WRITE),
+                f.c_start,
+                f.head
+            );
+        }
+        // The deadline path normally drains the log rings silently; keep what the firmware
+        // logged about the stall.
+        let dev = self.session.dev.clone();
+        let _ = self
+            .channels
+            .drain_auxiliary_rings_with_log(&dev, Some(&mut self.recovery.fwlog_remaining));
     }
 
     /// Class-local exhaustion is terminal until reboot but does not fault a healthy VM or
