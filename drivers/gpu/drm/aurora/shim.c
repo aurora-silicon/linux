@@ -432,9 +432,7 @@ err:
 
 int aurora_shim_set_auto_pm(struct device *dev, bool enable)
 {
-	int ret = apple_pmgr_ps_set_auto_pm(dev, enable);
-
-	return ret == -EOPNOTSUPP ? 0 : ret;
+	return apple_pmgr_ps_set_auto_pm(dev, enable);
 }
 
 void aurora_shim_pm_post_fw_ready(struct aurora_pm_ctx *ctx)
@@ -4899,6 +4897,14 @@ static int aurora_sleep_commit_stop(void *data)
 	unsigned int i;
 
 	c->ran = true;
+	/* The GPU is already idle-off. Leave the power domain to platform sleep. */
+	if (c->flags & AURORA_SLEEP_F_IDLE_OFF) {
+		c->idle_ret[0] = apple_rtkit_sleep_idle_polled(c->peer[0].rtk, c->cpu[0],
+							       &c->idle_us[0]);
+		if (!c->idle_ret[0])
+			aurora_sleep_stop_peer(c, 0);
+		return aurora_sleep_commit_error(c);
+	}
 	if (raise) {
 		val = readl(c->ps);
 		c->saved = val;
@@ -5166,6 +5172,8 @@ bool aurora_shim_sleep_commit_finish(void *ptr, u32 *saved, bool *ok_out)
 		return false;
 #if IS_REACHABLE(CONFIG_APPLE_SOC_SLEEP)
 	stopped = apple_sleep_coproc_stopped(c->dev) || c->ran;
+	if (c->ran && (c->flags & AURORA_SLEEP_F_IDLE_OFF))
+		c->lower_ret = apple_sleep_coproc_wake_error(c->dev);
 	apple_sleep_coproc_unregister(c->dev);
 	if (c->ran) {
 		*saved = c->saved;
