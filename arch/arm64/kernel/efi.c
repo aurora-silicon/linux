@@ -19,6 +19,7 @@
 #include <asm/efi.h>
 #include <asm/stacktrace.h>
 #include <asm/vmap_stack.h>
+#include <asm/vmsa_ops.h>
 
 static bool region_is_misaligned(const efi_memory_desc_t *md)
 {
@@ -293,6 +294,12 @@ static int __init arm64_efi_rt_init(void)
 
 	if (!efi_enabled(EFI_RUNTIME_SERVICES))
 		return 0;
+
+	if (arm64_vmsa_has_cap(ARM64_VMSA_CAP_NO_EFI_RUNTIME)) {
+		pr_info("EFI runtime services disabled by active VMSA ops backend.\n");
+		clear_bit(EFI_RUNTIME_SERVICES, &efi.flags);
+		return 0;
+	}
 
 	if (!ctxr_exec_efi_runtime_ok() || !sprr_efi_runtime_ok()) {
 		clear_bit(EFI_RUNTIME_SERVICES, &efi.flags);

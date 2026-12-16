@@ -31,6 +31,25 @@
  */
 #define ARM64_VMSA_CAP_NO_DISABLE_ENIA	BIT(1)
 
+/**
+ * ARM64_VMSA_CAP_NO_KEXEC - Refuse kexec and kdump image load/execution
+ *
+ * When declared in struct arm64_vmsa_ops.caps, machine_kexec_prepare()
+ * refuses kexec and crash-kernel loads with -EPERM, because tearing down
+ * the MMU and switching to a kexec transition page table is incompatible
+ * with an enforcing VMSA backend.
+ */
+#define ARM64_VMSA_CAP_NO_KEXEC		BIT(2)
+
+/**
+ * ARM64_VMSA_CAP_NO_EFI_RUNTIME - Disable EFI runtime services
+ *
+ * When declared in struct arm64_vmsa_ops.caps, EFI runtime services are
+ * disabled so firmware never runs under a separate TTBR0_EL1 runtime page
+ * table or expects unmediated VMSA state changes.
+ */
+#define ARM64_VMSA_CAP_NO_EFI_RUNTIME	BIT(3)
+
 #ifdef CONFIG_ARM64_VMSA_OPS
 
 /**

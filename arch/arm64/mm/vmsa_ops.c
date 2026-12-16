@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/bitfield.h>
+#include <linux/efi.h>
 #include <linux/errno.h>
 #include <linux/jump_label.h>
 #include <linux/mmu_context.h>
@@ -316,6 +317,14 @@ int arm64_vmsa_ops_register(const struct arm64_vmsa_ops *ops)
 		if (system_supports_cnp())
 			on_each_cpu(vmsa_sync_user_cnp_local, NULL, 1);
 	}
+
+#ifdef CONFIG_EFI
+	if ((ops->caps & ARM64_VMSA_CAP_NO_EFI_RUNTIME) &&
+	    efi_enabled(EFI_RUNTIME_SERVICES)) {
+		pr_info("arm64_vmsa_ops: disabling EFI runtime services\n");
+		clear_bit(EFI_RUNTIME_SERVICES, &efi.flags);
+	}
+#endif
 out:
 	mutex_unlock(&vmsa_ops_lock);
 	return ret;
