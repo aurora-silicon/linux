@@ -123,6 +123,9 @@ extern "C" {
         dev: *mut bindings::device, name: *const c_char, phys_out: *mut u64, size_out: *mut u64,
         cpu_out: *mut *mut c_void, is_wb_out: *mut bool,
     ) -> c_int;
+    fn aurora_shim_of_mem_region_bounds(
+        dev: *mut bindings::device, name: *const c_char, phys_out: *mut u64, size_out: *mut u64,
+    ) -> c_int;
     fn aurora_shim_ioremap_res(
         pdev: *mut bindings::platform_device, idx: c_int, name: *const c_char, phys_out: *mut u64,
         size_out: *mut u64,
@@ -469,6 +472,17 @@ pub(crate) struct ReservedRegion {
 }
 
 impl ReservedRegion {
+    pub(crate) fn bounds(dev: *mut bindings::device, name: &CStr) -> Result<(u64, u64)> {
+        let mut phys = 0u64;
+        let mut size = 0u64;
+        // SAFETY: `dev` and `name` are valid; output pointers are valid stack locals.
+        let ret = unsafe {
+            aurora_shim_of_mem_region_bounds(dev, name.as_char_ptr(), &mut phys, &mut size)
+        };
+        to_result(ret)?;
+        Ok((phys, size))
+    }
+
     pub(crate) fn map(dev: *mut bindings::device, name: &CStr) -> Option<Self> {
         let mut phys = 0u64;
         let mut size = 0u64;

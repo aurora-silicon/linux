@@ -21,6 +21,52 @@ pub(crate) const L3_SHIFT: u32 = 14;
 pub(crate) const UAT_OAS_BITS: u32 = 42;
 pub(crate) const L1_ENTRIES: usize = 64;
 
+/// Physical base of T8152 DRAM.
+pub(crate) const T8152_DRAM_BASE: u64 = 0x100_0000_0000;
+
+/// Bootloader-reserved T8152 firmware data and shared-RO regions (26A428 / 26B123).
+pub(crate) const T8152_FW_REGIONS: [(&CStr, u64); 4] = [
+    (c"gfx-data", 0xbc000),
+    (c"gfx1-data", 0xb4000),
+    (c"gfx-data-shared-ro", 0x8000),
+    (c"gfx1-data-shared-ro", 0x8000),
+];
+
+/// Validate a T8152 firmware reserved-memory extent against the SoC's UAT output address space
+/// (`1u64 << uat_oas`), returning its exclusive end address.
+pub(crate) fn validate_t8152_reserved_region(
+    start: u64,
+    size: u64,
+    expected_size: u64,
+    uat_oas: u32,
+) -> Result<u64> {
+    let end = start.checked_add(size).ok_or(EOVERFLOW)?;
+    let oas_limit = 1u64.checked_shl(uat_oas).ok_or(EINVAL)?;
+    if start < T8152_DRAM_BASE
+        || size != expected_size
+        || (start & ((PAGE_SIZE as u64) - 1)) != 0
+        || end > oas_limit
+    {
+        return Err(EINVAL);
+    }
+    Ok(end)
+}
+
+/// Validate all four T8152 bootloader firmware reservations in DT for exact size, 16 KiB
+/// alignment, 42-bit UAT OAS bounds, and pairwise non-overlap.
+pub(crate) fn validate_t8152_firmware_regions(dev: *mut bindings::device, uat_oas: u32) -> Result {
+    let mut regions = [(0u64, 0u64); T8152_FW_REGIONS.len()];
+    for (index, &(name, expected_size)) in T8152_FW_REGIONS.iter().enumerate() {
+        let (start, size) = ReservedRegion::bounds(dev, name)?;
+        let end = validate_t8152_reserved_region(start, size, expected_size, uat_oas)?;
+        if regions[..index].iter().any(|&(s, e)| start < e && s < end) {
+            return Err(EINVAL);
+        }
+        regions[index] = (start, end);
+    }
+    Ok(())
+}
+
 /* Exact Apple UAT PTE bitfields */
 pub(crate) const PTE_VALID: u64 = 1 << 0;
 pub(crate) const PTE_TABLE: u64 = 1 << 1;
@@ -1225,6 +1271,9 @@ impl Uat {
         dev: *mut bindings::device,
         spec: &'static ChipSpec,
     ) -> Result<kernel::sync::Arc<Self>> {
+        if spec.has_flag(crate::chip::CHIP_F_T8152_FW_REGIONS) {
+            validate_t8152_firmware_regions(dev, spec.uat_oas)?;
+        }
         let mem_ttbs = ReservedRegion::map(dev, c"ttbs");
         let mem_handoff = ReservedRegion::map(dev, c"handoff");
         let mem_pagetables = ReservedRegion::map(dev, c"pagetables");

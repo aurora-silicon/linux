@@ -106,6 +106,8 @@ pub(crate) const CHIP_F_T6040_CAL: u32 = 1 << 27;
 pub(crate) const CHIP_F_ZLS_DEPTH_ONLY: u32 = 1 << 28;
 /// Renders participate in cross-queue firmware waits (`T6041` and M5).
 pub(crate) const CHIP_F_RENDER_CROSS_WAITS: u32 = 1 << 29;
+/// Validate T8152 bootloader firmware reserved-memory regions against the 42-bit UAT OAS.
+pub(crate) const CHIP_F_T8152_FW_REGIONS: u32 = 1 << 30;
 
 /// Where the Classic 27.2 firmware that powers the GPU off while idle records on the PPL handoff
 /// page whether it is powered, under the handoff lock (stock g16/hw.rs:1155-1159).
@@ -449,6 +451,7 @@ pub(crate) struct ChipSpec {
     pub(crate) vm_start: u64,
     pub(crate) vm_end: u64,
     pub(crate) vm_kernel_min_size: u64,
+    pub(crate) uat_oas: u32,
     pub(crate) ttb1_base: u64,
     pub(crate) fw_host_va_base: u64,
     pub(crate) sparse_ro_offset: u64,
@@ -1891,6 +1894,7 @@ const fn classic_42(
         vm_start: VM_START_DEFAULT,
         vm_end: VM_END_42BIT,
         vm_kernel_min_size: VM_KERNEL_MIN_DEFAULT,
+        uat_oas: crate::uat::UAT_OAS_BITS,
         ttb1_base: TTB1_BASE_42BIT,
         fw_host_va_base: HOST_VA_42BIT,
         sparse_ro_offset: 0,
@@ -1960,6 +1964,7 @@ const fn sksm_spec(
         vm_start: VM_START_DEFAULT,
         vm_end: VM_END_42BIT,
         vm_kernel_min_size: VM_KERNEL_MIN_DEFAULT,
+        uat_oas: crate::uat::UAT_OAS_BITS,
         ttb1_base: TTB1_BASE_42BIT,
         fw_host_va_base: HOST_VA_42BIT,
         sparse_ro_offset: sparse_ro,

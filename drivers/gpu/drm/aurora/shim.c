@@ -93,6 +93,8 @@ void aurora_shim_pm_detach(struct aurora_pm_ctx *ctx);
 int aurora_shim_of_mem_region(struct device *dev, const char *name,
 			      u64 *phys_out, u64 *size_out, void **cpu_out,
 			      bool *is_wb_out);
+int aurora_shim_of_mem_region_bounds(struct device *dev, const char *name,
+				     u64 *phys_out, u64 *size_out);
 void *aurora_shim_memremap(u64 phys, size_t size, bool is_wb);
 void aurora_shim_mem_unmap(void *cpu, bool is_wb);
 void *aurora_shim_ioremap_res(struct platform_device *pdev, int idx,
@@ -474,9 +476,9 @@ void aurora_shim_pm_detach(struct aurora_pm_ctx *ctx)
 	kfree(ctx);
 }
 
-int aurora_shim_of_mem_region(struct device *dev, const char *name,
-			      u64 *phys_out, u64 *size_out, void **cpu_out,
-			      bool *is_wb_out)
+static int aurora_shim_of_mem_region_lookup(struct device *dev,
+					    const char *name, u64 *phys_out,
+					    u64 *size_out, bool *no_map_out)
 {
 	struct device_node *np;
 	struct reserved_mem *rmem;
@@ -484,7 +486,6 @@ int aurora_shim_of_mem_region(struct device *dev, const char *name,
 	int idx;
 	u64 phys, size;
 	bool no_map;
-	void *cpu;
 
 	if (!dev || !dev->of_node)
 		return -ENODEV;
@@ -513,6 +514,34 @@ int aurora_shim_of_mem_region(struct device *dev, const char *name,
 
 	if (!size)
 		return -EINVAL;
+
+	*phys_out = phys;
+	*size_out = size;
+	if (no_map_out)
+		*no_map_out = no_map;
+	return 0;
+}
+
+int aurora_shim_of_mem_region_bounds(struct device *dev, const char *name,
+				     u64 *phys_out, u64 *size_out)
+{
+	return aurora_shim_of_mem_region_lookup(dev, name, phys_out, size_out,
+						NULL);
+}
+
+int aurora_shim_of_mem_region(struct device *dev, const char *name,
+			      u64 *phys_out, u64 *size_out, void **cpu_out,
+			      bool *is_wb_out)
+{
+	u64 phys, size;
+	bool no_map = false;
+	void *cpu;
+	int ret;
+
+	ret = aurora_shim_of_mem_region_lookup(dev, name, &phys, &size,
+					       &no_map);
+	if (ret)
+		return ret;
 
 	if (no_map)
 		cpu = memremap(phys, size, MEMREMAP_WC);
