@@ -567,7 +567,7 @@ static u16 xe_pt_effective_pat_index(struct xe_device *xe, struct xe_bo *bo,
 	 * leaf PTEs so GPU accesses remain coherent with CPU WB mappings.
 	 */
 	if (IS_DGFX(xe) && !is_null_or_purged && !is_vram &&
-	    bo && bo->ttm.ttm && bo->ttm.ttm->caching == ttm_cached &&
+	    bo && bo->ttm.ttm &&
 	    xe_pat_index_get_coh_mode(xe, pat_index) == XE_COH_NONE)
 		return xe_cache_pat_idx(xe, XE_CACHE_WB);
 
