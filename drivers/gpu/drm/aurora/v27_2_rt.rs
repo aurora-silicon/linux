@@ -158,13 +158,13 @@ pub(crate) struct Tier3CursorGate {
     render_retired_stamp: u64,
 }
 
-/// Whether a service pass that found no further stamp must look at compute again.
+/// Whether a service pass that found no further stamp must look at compute or render again.
 ///
-/// Compute commands share one notification slot, so a wakeup can cover a batch of which
-/// only the first command has retired, and the next stamp or cursor update then arrives
-/// without another notification. Recheck only while a compute flight is outstanding and
-/// its queue made progress within the hang window, so an idle or fully drained queue
-/// arms nothing and a stalled one is left to the watchdog and recovery.
+/// Pipelined compute and render commands each share one notification slot, so a wakeup can
+/// cover a batch of which only a prefix has retired, and the next stamp or cursor update
+/// then arrives without another notification. Recheck only while a flight is outstanding and
+/// its queue made progress within the hang window, so an idle or fully drained queue arms
+/// nothing and a stalled one is left to the watchdog and recovery.
 pub(crate) const fn tier3_recheck_due(
     healthy: bool,
     outstanding: bool,
@@ -233,6 +233,11 @@ impl Tier3CursorGate {
     /// True while a compute flight has not retired.
     pub(crate) const fn compute_outstanding(&self) -> bool {
         self.comp_len != 0
+    }
+
+    /// True while a render flight has not retired.
+    pub(crate) const fn render_outstanding(&self) -> bool {
+        self.render_len != 0
     }
 
     /// Returns `(completed_stamp, epilogue_pending)` for the compute DM queue.
@@ -605,41 +610,132 @@ impl Tier3CompPool {
     }
 }
 
-/// Per-pass double-buffered render scratch (`TA` or `3D`), heap-boxed to keep
-/// `Tier3RenderState::new` kernel stack usage small.
-struct Tier3PassBufs {
-    cmd: FwObj,
-    stream: FwObj,
-    tracking: FwObj,
-    cursor: FwObj,
-    timestamps: FwObj,
+/// Number of rotating heavy render client-scratch slots (4 allows TA/FS pipelining).
+pub(crate) const RENDER_PASS_SLOTS: usize = 4;
+/// Number of double-buffered firmware command/tracking slots for Tier 3 render.
+///
+/// Decoupled from [`RENDER_PASS_SLOTS`] because firmware unlinks a retired slot's
+/// `tracking[0x94]` only on a subsequent command pass (never on an empty doorbell):
+/// with `RENDER_CMD_SLOTS > RENDER_PASS_SLOTS`, retiring all active render passes
+/// together can never exhaust unlinked command slots.
+pub(crate) const RENDER_CMD_SLOTS: usize = 16;
+pub(crate) const RENDER_CMD_BUFFERS: usize = 2;
+pub(crate) const RENDER_SCENE_STRIDE: usize = 0x80;
+pub(crate) const RENDER_CTL_STRIDE: usize = 0x80;
+
+pub(crate) const RENDER_CMD_POOL_COMMANDS_BYTES: usize =
+    RENDER_CMD_SLOTS * RENDER_CMD_BUFFERS * 2 * v27_2_abi::COMMAND_STRIDE;
+pub(crate) const RENDER_CMD_POOL_STREAMS_BYTES: usize =
+    RENDER_CMD_SLOTS * RENDER_CMD_BUFFERS * 2 * v27_2_abi::STREAM_STRIDE;
+pub(crate) const RENDER_CMD_POOL_TRACKING_BYTES: usize =
+    RENDER_CMD_SLOTS * RENDER_CMD_BUFFERS * 2 * v27_2_abi::TRACKING_STRIDE;
+pub(crate) const RENDER_CMD_POOL_CURSORS_BYTES: usize =
+    RENDER_CMD_SLOTS * RENDER_CMD_BUFFERS * 2 * v27_2_abi::CURSOR_STRIDE;
+pub(crate) const RENDER_CMD_POOL_STAMPS_BYTES: usize =
+    RENDER_CMD_SLOTS * RENDER_CMD_BUFFERS * 2 * v27_2_abi::STAMPS_STRIDE;
+pub(crate) const RENDER_CMD_POOL_SCENES_BYTES: usize =
+    RENDER_CMD_SLOTS * RENDER_CMD_BUFFERS * RENDER_SCENE_STRIDE;
+pub(crate) const RENDER_CMD_POOL_CTLS_BYTES: usize =
+    RENDER_CMD_SLOTS * RENDER_CMD_BUFFERS * RENDER_CTL_STRIDE;
+
+/// Byte offsets inside [`Tier3RenderCmdPool`] for one `(slot, buf)` double-buffered
+/// TA + 3D command pair and its companion 27.2 scene / control word.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RenderCmdOffsets {
+    pub(crate) ta_cmd: usize,
+    pub(crate) fs_cmd: usize,
+    pub(crate) ta_stream: usize,
+    pub(crate) fs_stream: usize,
+    pub(crate) ta_tracking: usize,
+    pub(crate) fs_tracking: usize,
+    pub(crate) ta_cursor: usize,
+    pub(crate) fs_cursor: usize,
+    pub(crate) ta_stamps: usize,
+    pub(crate) fs_stamps: usize,
+    pub(crate) scene: usize,
+    pub(crate) control_word: usize,
 }
 
-impl Tier3PassBufs {
+/// Computes packed [`Tier3RenderCmdPool`] offsets for `(slot, buf)`.
+pub(crate) const fn render_cmd_offsets(slot: usize, buf: usize) -> Option<RenderCmdOffsets> {
+    if slot >= RENDER_CMD_SLOTS || buf >= RENDER_CMD_BUFFERS {
+        return None;
+    }
+    let pair = slot * RENDER_CMD_BUFFERS + buf;
+    let ta = pair * 2;
+    let fs = ta + 1;
+    Some(RenderCmdOffsets {
+        ta_cmd: ta * v27_2_abi::COMMAND_STRIDE,
+        fs_cmd: fs * v27_2_abi::COMMAND_STRIDE,
+        ta_stream: ta * v27_2_abi::STREAM_STRIDE,
+        fs_stream: fs * v27_2_abi::STREAM_STRIDE,
+        ta_tracking: ta * v27_2_abi::TRACKING_STRIDE,
+        fs_tracking: fs * v27_2_abi::TRACKING_STRIDE,
+        ta_cursor: ta * v27_2_abi::CURSOR_STRIDE,
+        fs_cursor: fs * v27_2_abi::CURSOR_STRIDE,
+        ta_stamps: ta * v27_2_abi::STAMPS_STRIDE,
+        fs_stamps: fs * v27_2_abi::STAMPS_STRIDE,
+        scene: pair * RENDER_SCENE_STRIDE,
+        control_word: pair * RENDER_CTL_STRIDE,
+    })
+}
+
+/// Compact 16-slot double-buffered Tier 3 render command/tracking/scene pool.
+struct Tier3RenderCmdPool {
+    commands: FwObj,
+    streams: FwObj,
+    tracking: FwObj,
+    cursors: FwObj,
+    stamps: FwObj,
+    scenes: FwObj,
+    control_words: FwObj,
+}
+
+impl Tier3RenderCmdPool {
     #[inline(never)]
     fn new(pool: &Arc<FwPool>, cmd_pte: u64) -> Result<KBox<Self>> {
-        let p = KBox::new(
-            Self {
-                cmd: pool.alloc_raw_wc(PAGE_SIZE, cmd_pte, true)?,
-                stream: pool.alloc_raw_wc(PAGE_SIZE, PTE_FW_SHARED_RW, true)?,
-                tracking: pool.alloc_raw_wc(PAGE_SIZE, PTE_FW_SHARED_RW, true)?,
-                cursor: pool.alloc_raw_wc(PAGE_SIZE, PTE_FW_SHARED_RW, true)?,
-                timestamps: pool.alloc_raw_wc(PAGE_SIZE, PTE_FW_SHARED_RW, true)?,
-            },
+        let rp = KBox::init(
+            try_init!(Self {
+                commands: pool.alloc_raw_wc(RENDER_CMD_POOL_COMMANDS_BYTES, cmd_pte, true)?,
+                streams: pool.alloc_raw_wc(RENDER_CMD_POOL_STREAMS_BYTES, PTE_FW_SHARED_RW, true)?,
+                tracking: pool.alloc_raw_wc(
+                    RENDER_CMD_POOL_TRACKING_BYTES,
+                    PTE_FW_SHARED_RW,
+                    true,
+                )?,
+                cursors: pool.alloc_raw_wc(RENDER_CMD_POOL_CURSORS_BYTES, PTE_FW_SHARED_RW, true)?,
+                stamps: pool.alloc_raw_wc(RENDER_CMD_POOL_STAMPS_BYTES, PTE_FW_SHARED_RW, true)?,
+                scenes: pool.alloc_raw_wc(
+                    RENDER_CMD_POOL_SCENES_BYTES,
+                    PTE_GPU_FW_SHARED_RW,
+                    true,
+                )?,
+                control_words: pool.alloc_raw_wc(
+                    RENDER_CMD_POOL_CTLS_BYTES,
+                    PTE_GPU_FW_SHARED_RW,
+                    true,
+                )?,
+            }),
             GFP_KERNEL,
         )?;
-        put_u64(slice_mut(&p.tracking), 0, p.cursor.gpu_va);
-        Ok(p)
+        let cursors_va = rp.cursors.gpu_va;
+        let trk = slice_mut(&rp.tracking);
+        for slot in 0..RENDER_CMD_SLOTS {
+            for buf in 0..RENDER_CMD_BUFFERS {
+                if let Some(off) = render_cmd_offsets(slot, buf) {
+                    put_u64(trk, off.ta_tracking, cursors_va + off.ta_cursor as u64);
+                    put_u64(trk, off.fs_tracking, cursors_va + off.fs_cursor as u64);
+                }
+            }
+        }
+        shim::dsb_sy();
+        Ok(rp)
     }
 }
 
-/// Per-buffer render metadata & client scratch (`scene`, `control_word`, `aux_fb`,
-/// `scene_scratch`, `tpc_buf`, `tilemap_buf`), one set per pipelined pass slot.
-/// `scene` and `control_word` are double-buffered alongside `ta`/`fs` so reusing a slot
-/// never overwrites firmware-readable retired metadata before the next pass unlinks it.
+/// Per-buffer heavy render client scratch (`aux_fb`, `scene_scratch`, `tpc_buf`,
+/// `tilemap_buf`, optional multi-cluster buffers), one set per pipelined pass slot.
 struct Tier3MetaBufs {
-    scene: [FwObj; 2],
-    control_word: [FwObj; 2],
     aux_fb: FwObj,
     scene_scratch: FwObj,
     tpc_buf: FwObj,
@@ -665,14 +761,6 @@ impl Tier3MetaBufs {
         };
         Ok(KBox::new(
             Self {
-                scene: [
-                    pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?,
-                    pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?,
-                ],
-                control_word: [
-                    pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?,
-                    pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?,
-                ],
                 aux_fb: pool.alloc_raw_wc(PB_AUX_FB_BYTES, PTE_GPU_FW_SHARED_RW, true)?,
                 scene_scratch: pool.alloc_raw_wc(0x20_0000, PTE_GPU_FW_SHARED_RW, true)?,
                 tpc_buf: pool.alloc_raw_wc(0x10_0000, PTE_GPU_FW_SHARED_RW, true)?,
@@ -730,12 +818,15 @@ impl Tier3PbBufs {
     }
 }
 
-/// Number of rotating render pass scratch slots (4 allows TA/FS pipelining while unlinking).
-pub(crate) const RENDER_PASS_SLOTS: usize = 4;
-
 enum RenderSlotState {
     Free,
     InFlight { fs_stamp: u64, _vm: Arc<Vm> },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum RenderCmdSlotState {
+    Free,
+    InFlight { fs_stamp: u64 },
     Unacked,
 }
 
@@ -778,15 +869,16 @@ pub(crate) const fn tier3_render_slot_unlinked(
     pub_ta_reg == 0 && pub_fs_reg == 0 && spare_ta_reg == 0 && spare_fs_reg == 0
 }
 
-/// Device-scoped Tier 3 parameter buffer & 4-slot rotating render scratch.
+/// Device-scoped Tier 3 parameter buffer, 16-slot command pool, and 4-slot render scratch.
 struct Tier3RenderState {
     pb_slots: KBox<PbSlotAllocator>,
     pb_token: Option<SlotToken>,
     pb: KBox<Tier3PbBufs>,
     tvb_blocks: KVec<FwObj>,
-    ta: [[KBox<Tier3PassBufs>; 2]; RENDER_PASS_SLOTS],
-    fs: [[KBox<Tier3PassBufs>; 2]; RENDER_PASS_SLOTS],
-    pub_side: [usize; RENDER_PASS_SLOTS],
+    cmd_pool: KBox<Tier3RenderCmdPool>,
+    cmd_pub_side: [usize; RENDER_CMD_SLOTS],
+    cmd_state: [RenderCmdSlotState; RENDER_CMD_SLOTS],
+    next_cmd_slot: usize,
     meta: [KBox<Tier3MetaBufs>; RENDER_PASS_SLOTS],
     slot_state: [RenderSlotState; RENDER_PASS_SLOTS],
     active_scenes: usize,
@@ -818,18 +910,7 @@ impl Tier3RenderState {
             PTE_FW_SHARED_RW
         };
         let pb = Tier3PbBufs::new(pool)?;
-        let ta = [
-            [Tier3PassBufs::new(pool, cmd_pte)?, Tier3PassBufs::new(pool, cmd_pte)?],
-            [Tier3PassBufs::new(pool, cmd_pte)?, Tier3PassBufs::new(pool, cmd_pte)?],
-            [Tier3PassBufs::new(pool, cmd_pte)?, Tier3PassBufs::new(pool, cmd_pte)?],
-            [Tier3PassBufs::new(pool, cmd_pte)?, Tier3PassBufs::new(pool, cmd_pte)?],
-        ];
-        let fs = [
-            [Tier3PassBufs::new(pool, cmd_pte)?, Tier3PassBufs::new(pool, cmd_pte)?],
-            [Tier3PassBufs::new(pool, cmd_pte)?, Tier3PassBufs::new(pool, cmd_pte)?],
-            [Tier3PassBufs::new(pool, cmd_pte)?, Tier3PassBufs::new(pool, cmd_pte)?],
-            [Tier3PassBufs::new(pool, cmd_pte)?, Tier3PassBufs::new(pool, cmd_pte)?],
-        ];
+        let cmd_pool = Tier3RenderCmdPool::new(pool, cmd_pte)?;
         let meta = [
             Tier3MetaBufs::new(pool, multi_cluster)?,
             Tier3MetaBufs::new(pool, multi_cluster)?,
@@ -869,9 +950,10 @@ impl Tier3RenderState {
                 pb_token: None,
                 pb,
                 tvb_blocks,
-                ta,
-                fs,
-                pub_side: [0; RENDER_PASS_SLOTS],
+                cmd_pool,
+                cmd_pub_side: [0; RENDER_CMD_SLOTS],
+                cmd_state: [RenderCmdSlotState::Free; RENDER_CMD_SLOTS],
+                next_cmd_slot: 0,
                 meta,
                 slot_state: [const { RenderSlotState::Free }; RENDER_PASS_SLOTS],
                 active_scenes: 0,
@@ -1182,17 +1264,31 @@ impl Tier3Runtime {
         gate.completed_compute(raw_pos, fw)
     }
 
-    /// True when the last service pass left compute outstanding and the queue is still
-    /// inside its progress window: the caller arms one delayed service pass.
-    pub(crate) fn compute_recheck_due(&self) -> bool {
-        let outstanding = self.cursor_gate.lock().compute_outstanding();
+    /// True when the last service pass left compute or render outstanding and that queue
+    /// is still inside its progress window: the caller arms one delayed service pass.
+    pub(crate) fn recheck_due(&self) -> bool {
+        let (comp_out, render_out) = {
+            let gate = self.cursor_gate.lock();
+            (gate.compute_outstanding(), gate.render_outstanding())
+        };
+        if !comp_out && !render_out {
+            return false;
+        }
+        let healthy = self.healthy.load(Ordering::Acquire);
+        let now = crate::fence::now_ns();
         let timeout_ns =
             u64::from(crate::module_parameters::hang_timeout_ms.value().max(1)) * 1_000_000;
         tier3_recheck_due(
-            self.healthy.load(Ordering::Acquire),
-            outstanding,
+            healthy,
+            comp_out,
             self.comp_slot.progress_since(),
-            crate::fence::now_ns(),
+            now,
+            timeout_ns,
+        ) || tier3_recheck_due(
+            healthy,
+            render_out,
+            self.render_slot.progress_since(),
+            now,
             timeout_ns,
         )
     }
@@ -1481,38 +1577,54 @@ impl Tier3Runtime {
 
         let render_retired = self.render_slot.retired_lockless();
         for bidx in 0..RENDER_PASS_SLOTS {
-            let reap = match &s.render.slot_state[bidx] {
-                RenderSlotState::InFlight { fs_stamp, .. } => render_retired >= *fs_stamp,
-                RenderSlotState::Unacked => true,
-                RenderSlotState::Free => false,
+            let retired = matches!(
+                &s.render.slot_state[bidx],
+                RenderSlotState::InFlight { fs_stamp, .. } if render_retired >= *fs_stamp
+            );
+            if !retired {
+                continue;
+            }
+            s.render.slot_state[bidx] = RenderSlotState::Free;
+            s.render.active_scenes = s.render.active_scenes.saturating_sub(1);
+            if s.render.active_scenes == 0 {
+                s.render.active_render_vm = None;
+                if let Some(tok) = s.render.pb_token {
+                    s.render.pb_slots.release(tok);
+                }
+            }
+        }
+
+        for cidx in 0..RENDER_CMD_SLOTS {
+            let reap = match s.render.cmd_state[cidx] {
+                RenderCmdSlotState::InFlight { fs_stamp } => render_retired >= fs_stamp,
+                RenderCmdSlotState::Unacked => true,
+                RenderCmdSlotState::Free => false,
             };
             if !reap {
                 continue;
             }
-            let was_flight = matches!(s.render.slot_state[bidx], RenderSlotState::InFlight { .. });
-            if was_flight {
-                s.render.active_scenes = s.render.active_scenes.saturating_sub(1);
-                if s.render.active_scenes == 0 {
-                    s.render.active_render_vm = None;
-                    if let Some(tok) = s.render.pb_token {
-                        s.render.pb_slots.release(tok);
-                    }
-                }
-            }
-            let side = s.render.pub_side[bidx];
-            let ta_acked = Self::try_reap_tracking_pair(
-                s.render.ta[bidx][side].tracking.cpu,
-                s.render.ta[bidx][side].cursor.cpu,
-            );
-            let fs_acked = Self::try_reap_tracking_pair(
-                s.render.fs[bidx][side].tracking.cpu,
-                s.render.fs[bidx][side].cursor.cpu,
-            );
-            let acked = ta_acked && fs_acked;
-            s.render.slot_state[bidx] = if acked {
-                RenderSlotState::Free
+            let side = s.render.cmd_pub_side[cidx];
+            let Some(off) = render_cmd_offsets(cidx, side) else {
+                continue;
+            };
+            // SAFETY: `off` lies within `cmd_pool.tracking` / `cmd_pool.cursors`.
+            let ta_acked = unsafe {
+                Self::try_reap_tracking_pair(
+                    s.render.cmd_pool.tracking.cpu.add(off.ta_tracking),
+                    s.render.cmd_pool.cursors.cpu.add(off.ta_cursor),
+                )
+            };
+            // SAFETY: as above.
+            let fs_acked = unsafe {
+                Self::try_reap_tracking_pair(
+                    s.render.cmd_pool.tracking.cpu.add(off.fs_tracking),
+                    s.render.cmd_pool.cursors.cpu.add(off.fs_cursor),
+                )
+            };
+            s.render.cmd_state[cidx] = if ta_acked && fs_acked {
+                RenderCmdSlotState::Free
             } else {
-                RenderSlotState::Unacked
+                RenderCmdSlotState::Unacked
             };
         }
     }
@@ -1539,7 +1651,12 @@ impl Tier3Runtime {
             s.comp_in_flight = 0;
             for bidx in 0..RENDER_PASS_SLOTS {
                 if matches!(s.render.slot_state[bidx], RenderSlotState::InFlight { .. }) {
-                    s.render.slot_state[bidx] = RenderSlotState::Unacked;
+                    s.render.slot_state[bidx] = RenderSlotState::Free;
+                }
+            }
+            for cidx in 0..RENDER_CMD_SLOTS {
+                if matches!(s.render.cmd_state[cidx], RenderCmdSlotState::InFlight { .. }) {
+                    s.render.cmd_state[cidx] = RenderCmdSlotState::Unacked;
                 }
             }
             if s.render.active_scenes != 0 {
@@ -2532,43 +2649,80 @@ impl Tier3Runtime {
         let mut bidx = None;
         for i in 0..RENDER_PASS_SLOTS {
             let idx = (start + i) % RENDER_PASS_SLOTS;
-            if !matches!(s.render.slot_state[idx], RenderSlotState::Free) {
-                continue;
+            if matches!(s.render.slot_state[idx], RenderSlotState::Free) {
+                bidx = Some(idx);
+                break;
             }
-            let pub_s = s.render.pub_side[idx];
-            let spare = render_spare_side(pub_s);
-            shim::dsb_ld();
-            let pub_ta_reg = rd32_vol(s.render.ta[idx][pub_s].tracking.cpu, 0x94);
-            let pub_fs_reg = rd32_vol(s.render.fs[idx][pub_s].tracking.cpu, 0x94);
-            let spare_ta_reg = rd32_vol(s.render.ta[idx][spare].tracking.cpu, 0x94);
-            let spare_fs_reg = rd32_vol(s.render.fs[idx][spare].tracking.cpu, 0x94);
-            if !tier3_render_slot_unlinked(pub_ta_reg, pub_fs_reg, spare_ta_reg, spare_fs_reg) {
-                if pub_ta_reg != 0 || pub_fs_reg != 0 {
-                    let _ = Self::try_reap_tracking_pair(
-                        s.render.ta[idx][pub_s].tracking.cpu,
-                        s.render.ta[idx][pub_s].cursor.cpu,
-                    );
-                    let _ = Self::try_reap_tracking_pair(
-                        s.render.fs[idx][pub_s].tracking.cpu,
-                        s.render.fs[idx][pub_s].cursor.cpu,
-                    );
-                }
-                if spare_ta_reg != 0 || spare_fs_reg != 0 {
-                    let _ = Self::try_reap_tracking_pair(
-                        s.render.ta[idx][spare].tracking.cpu,
-                        s.render.ta[idx][spare].cursor.cpu,
-                    );
-                    let _ = Self::try_reap_tracking_pair(
-                        s.render.fs[idx][spare].tracking.cpu,
-                        s.render.fs[idx][spare].cursor.cpu,
-                    );
-                }
-                continue;
-            }
-            bidx = Some(idx);
-            break;
         }
         let Some(bidx) = bidx else {
+            return Ok(self
+                .render_slot
+                .oldest_pending()
+                .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+        };
+
+        let cmd_start = s.render.next_cmd_slot;
+        let mut cidx = None;
+        for i in 0..RENDER_CMD_SLOTS {
+            let idx = (cmd_start + i) % RENDER_CMD_SLOTS;
+            if s.render.cmd_state[idx] != RenderCmdSlotState::Free {
+                continue;
+            }
+            let pub_s = s.render.cmd_pub_side[idx];
+            let spare_s = render_spare_side(pub_s);
+            let (Some(pub_off), Some(spare_off)) = (
+                render_cmd_offsets(idx, pub_s),
+                render_cmd_offsets(idx, spare_s),
+            ) else {
+                continue;
+            };
+            shim::dsb_ld();
+            // SAFETY: offsets lie within `cmd_pool.tracking` / `cmd_pool.cursors`.
+            let (pub_ta_trk, pub_fs_trk, spare_ta_trk, spare_fs_trk) = unsafe {
+                (
+                    s.render.cmd_pool.tracking.cpu.add(pub_off.ta_tracking),
+                    s.render.cmd_pool.tracking.cpu.add(pub_off.fs_tracking),
+                    s.render.cmd_pool.tracking.cpu.add(spare_off.ta_tracking),
+                    s.render.cmd_pool.tracking.cpu.add(spare_off.fs_tracking),
+                )
+            };
+            let pub_ta_reg = rd32_vol(pub_ta_trk, 0x94);
+            let pub_fs_reg = rd32_vol(pub_fs_trk, 0x94);
+            let spare_ta_reg = rd32_vol(spare_ta_trk, 0x94);
+            let spare_fs_reg = rd32_vol(spare_fs_trk, 0x94);
+            if !tier3_render_slot_unlinked(pub_ta_reg, pub_fs_reg, spare_ta_reg, spare_fs_reg) {
+                if pub_ta_reg != 0 || pub_fs_reg != 0 {
+                    // SAFETY: offsets lie within `cmd_pool.cursors`.
+                    unsafe {
+                        let _ = Self::try_reap_tracking_pair(
+                            pub_ta_trk,
+                            s.render.cmd_pool.cursors.cpu.add(pub_off.ta_cursor),
+                        );
+                        let _ = Self::try_reap_tracking_pair(
+                            pub_fs_trk,
+                            s.render.cmd_pool.cursors.cpu.add(pub_off.fs_cursor),
+                        );
+                    }
+                }
+                if spare_ta_reg != 0 || spare_fs_reg != 0 {
+                    // SAFETY: offsets lie within `cmd_pool.cursors`.
+                    unsafe {
+                        let _ = Self::try_reap_tracking_pair(
+                            spare_ta_trk,
+                            s.render.cmd_pool.cursors.cpu.add(spare_off.ta_cursor),
+                        );
+                        let _ = Self::try_reap_tracking_pair(
+                            spare_fs_trk,
+                            s.render.cmd_pool.cursors.cpu.add(spare_off.fs_cursor),
+                        );
+                    }
+                }
+                continue;
+            }
+            cidx = Some(idx);
+            break;
+        }
+        let Some(cidx) = cidx else {
             if let Some(f) = self.render_slot.oldest_pending() {
                 return Ok(Tier3Submit::Wait(f));
             }
@@ -2624,11 +2778,14 @@ impl Tier3Runtime {
             (tok, false, false)
         };
 
-        let spare = render_spare_side(s.render.pub_side[bidx]);
-        slice_mut(&s.render.ta[bidx][spare].timestamps)[..16].fill(0);
-        slice_mut(&s.render.fs[bidx][spare].timestamps)[..16].fill(0);
-        let ta_ts_cpu = s.render.ta[bidx][spare].timestamps.cpu;
-        let fs_ts_cpu = s.render.fs[bidx][spare].timestamps.cpu;
+        let spare = render_spare_side(s.render.cmd_pub_side[cidx]);
+        let off = render_cmd_offsets(cidx, spare).ok_or(EIO)?;
+        slice_mut(&s.render.cmd_pool.stamps)[off.ta_stamps..off.ta_stamps + 16].fill(0);
+        slice_mut(&s.render.cmd_pool.stamps)[off.fs_stamps..off.fs_stamps + 16].fill(0);
+        // SAFETY: `off.{ta,fs}_stamps` lie within `cmd_pool.stamps`.
+        let ta_ts_cpu = unsafe { s.render.cmd_pool.stamps.cpu.add(off.ta_stamps) };
+        // SAFETY: as above.
+        let fs_ts_cpu = unsafe { s.render.cmd_pool.stamps.cpu.add(off.fs_stamps) };
         let (fence, fs_stamp_val) = match self.render_slot.push_full(
             &mut prep,
             ts_node.take(),
@@ -2681,36 +2838,46 @@ impl Tier3Runtime {
 
             let ta_stamp = s.ta_queue.next_stamp();
             let fs_stamp = (fs_stamp_val as u32) << 8;
-            let ta_cmd_va = s.render.ta[bidx][spare].cmd.gpu_va;
-            let ta_stream_va = s.render.ta[bidx][spare].stream.gpu_va;
-            let ta_trk_va = s.render.ta[bidx][spare].tracking.gpu_va;
-            let ta_ts_va = s.render.ta[bidx][spare].timestamps.gpu_va;
-            let fs_cmd_va = s.render.fs[bidx][spare].cmd.gpu_va;
-            let fs_stream_va = s.render.fs[bidx][spare].stream.gpu_va;
-            let fs_trk_va = s.render.fs[bidx][spare].tracking.gpu_va;
-            let fs_ts_va = s.render.fs[bidx][spare].timestamps.gpu_va;
-            let scene27_va = s.render.meta[bidx].scene[spare].gpu_va;
+            let ta_cmd_va = s.render.cmd_pool.commands.gpu_va + off.ta_cmd as u64;
+            let ta_stream_va = s.render.cmd_pool.streams.gpu_va + off.ta_stream as u64;
+            let ta_trk_va = s.render.cmd_pool.tracking.gpu_va + off.ta_tracking as u64;
+            let ta_ts_va = s.render.cmd_pool.stamps.gpu_va + off.ta_stamps as u64;
+            let fs_cmd_va = s.render.cmd_pool.commands.gpu_va + off.fs_cmd as u64;
+            let fs_stream_va = s.render.cmd_pool.streams.gpu_va + off.fs_stream as u64;
+            let fs_trk_va = s.render.cmd_pool.tracking.gpu_va + off.fs_tracking as u64;
+            let fs_ts_va = s.render.cmd_pool.stamps.gpu_va + off.fs_stamps as u64;
+            let scene27_va = s.render.cmd_pool.scenes.gpu_va + off.scene as u64;
             let info_va = s.render.pb.pb_info.gpu_va;
             let control_word_va = if !self.layout.render.scene_control_words.is_empty() {
-                Some(s.render.meta[bidx].control_word[spare].gpu_va)
+                Some(s.render.cmd_pool.control_words.gpu_va + off.control_word as u64)
             } else {
                 None
             };
 
-            slice_mut(&s.render.ta[bidx][spare].cmd).fill(0);
-            slice_mut(&s.render.ta[bidx][spare].stream).fill(0);
+            slice_mut(&s.render.cmd_pool.commands)
+                [off.ta_cmd..off.fs_cmd + v27_2_abi::COMMAND_STRIDE]
+                .fill(0);
+            slice_mut(&s.render.cmd_pool.streams)
+                [off.ta_stream..off.fs_stream + v27_2_abi::STREAM_STRIDE]
+                .fill(0);
             reset_tier3_tracking(
-                slice_mut(&s.render.ta[bidx][spare].tracking),
-                slice_mut(&s.render.ta[bidx][spare].cursor),
+                &mut slice_mut(&s.render.cmd_pool.tracking)
+                    [off.ta_tracking..off.ta_tracking + v27_2_abi::TRACKING_STRIDE],
+                &mut slice_mut(&s.render.cmd_pool.cursors)
+                    [off.ta_cursor..off.ta_cursor + v27_2_abi::CURSOR_STRIDE],
             );
-            slice_mut(&s.render.fs[bidx][spare].cmd).fill(0);
-            slice_mut(&s.render.fs[bidx][spare].stream).fill(0);
             reset_tier3_tracking(
-                slice_mut(&s.render.fs[bidx][spare].tracking),
-                slice_mut(&s.render.fs[bidx][spare].cursor),
+                &mut slice_mut(&s.render.cmd_pool.tracking)
+                    [off.fs_tracking..off.fs_tracking + v27_2_abi::TRACKING_STRIDE],
+                &mut slice_mut(&s.render.cmd_pool.cursors)
+                    [off.fs_cursor..off.fs_cursor + v27_2_abi::CURSOR_STRIDE],
             );
-            slice_mut(&s.render.meta[bidx].scene[spare]).fill(0);
-            slice_mut(&s.render.meta[bidx].control_word[spare]).fill(0);
+            let scene_sl = &mut slice_mut(&s.render.cmd_pool.scenes)
+                [off.scene..off.scene + RENDER_SCENE_STRIDE];
+            let ctl_sl = &mut slice_mut(&s.render.cmd_pool.control_words)
+                [off.control_word..off.control_word + RENDER_CTL_STRIDE];
+            scene_sl.fill(0);
+            ctl_sl.fill(0);
 
             let scratch_base = Tier3RenderState::slot_va(TIER3_RENDER_SCENE_SCRATCH_VA, bidx);
             let heapmeta_va = scratch_base + RENDER_SCENE_HEAPMETA_OFF as u64;
@@ -2736,7 +2903,7 @@ impl Tier3Runtime {
                 cluster_meta_va,
             );
             v27_2_render::encode_scene27(
-                slice_mut(&s.render.meta[bidx].scene[spare]),
+                scene_sl,
                 &self.layout.render,
                 scene_refs.user_buffer,
                 scene_refs.statistics,
@@ -2877,9 +3044,16 @@ impl Tier3Runtime {
             }
             att.count = att_idx as u8;
 
+            let (ta_cmd_sl, fs_cmd_sl) = slice_mut(&s.render.cmd_pool.commands)
+                [off.ta_cmd..off.fs_cmd + v27_2_abi::COMMAND_STRIDE]
+                .split_at_mut(v27_2_abi::COMMAND_STRIDE);
+            let (ta_stream_sl, fs_stream_sl) = slice_mut(&s.render.cmd_pool.streams)
+                [off.ta_stream..off.fs_stream + v27_2_abi::STREAM_STRIDE]
+                .split_at_mut(v27_2_abi::STREAM_STRIDE);
+
             if let Some(op) = pb_op {
                 v27_2_render::encode_buffer_op(
-                    &mut slice_mut(&s.render.ta[bidx][spare].cmd)[v27_2_render::INITBUF_AT..],
+                    &mut ta_cmd_sl[v27_2_render::INITBUF_AT..],
                     &ta_common,
                     tok.slot,
                     info_va,
@@ -2890,8 +3064,8 @@ impl Tier3Runtime {
 
             let empty_att = Attachments::default();
             v27_2_render::encode_vertex(
-                slice_mut(&s.render.ta[bidx][spare].cmd),
-                slice_mut(&s.render.ta[bidx][spare].stream),
+                ta_cmd_sl,
+                ta_stream_sl,
                 &ta_common,
                 &ta_qinfo,
                 self.tiler_state_va,
@@ -2904,15 +3078,15 @@ impl Tier3Runtime {
             )
             .map_err(|_| EINVAL)?;
             v27_2_render::encode_own_barrier(
-                &mut slice_mut(&s.render.fs[bidx][spare].cmd)[v27_2_render::OWN_BARRIER_AT..],
+                &mut fs_cmd_sl[v27_2_render::OWN_BARRIER_AT..],
                 &ta_qinfo,
                 ta_stamp,
                 fs_stamp,
             )
             .map_err(|_| EINVAL)?;
             v27_2_render::encode_fragment(
-                slice_mut(&s.render.fs[bidx][spare].cmd),
-                slice_mut(&s.render.fs[bidx][spare].stream),
+                fs_cmd_sl,
+                fs_stream_sl,
                 &fs_common,
                 &fs_qinfo,
                 self.frag_state_va,
@@ -2990,7 +3164,11 @@ impl Tier3Runtime {
             return Err(e);
         }
 
-        s.render.pub_side[bidx] = spare;
+        s.render.cmd_pub_side[cidx] = spare;
+        s.render.cmd_state[cidx] = RenderCmdSlotState::InFlight {
+            fs_stamp: fs_stamp_val,
+        };
+        s.render.next_cmd_slot = (cidx + 1) % RENDER_CMD_SLOTS;
         s.render.slot_state[bidx] = RenderSlotState::InFlight {
             fs_stamp: fs_stamp_val,
             _vm: vm.clone(),
