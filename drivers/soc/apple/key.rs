@@ -2785,6 +2785,18 @@ impl SepData {
                 may_create_machine_key(crate::shim::capable_admin(), crate::shim::current_euid())?;
                 let attested = {
                     let (blob, salt, data) = check_attest(&req)?;
+                    /*
+                     * When firmware publishes the GL2 fTPM carveout node in DT,
+                     * keep userspace committed-DAK oska(9,2) requests closed for
+                     * the life of the boot (independent of runtime activation,
+                     * probe failure, or auto_init=0).
+                     */
+                    if crate::shim::gl2_dak_gated()
+                        && req.system_key_type == ATTEST_KEY_DAK
+                        && req.system_key_gen == ATTEST_GEN_COMMITTED
+                    {
+                        return Err(EKEYREJECTED);
+                    }
                     self.user_key_attest(blob, req.system_key_type, req.system_key_gen, salt, data)?
                 };
                 put_attestation(&attested, &mut req)?;
@@ -2801,6 +2813,12 @@ impl SepData {
                 may_create_machine_key(crate::shim::capable_admin(), crate::shim::current_euid())?;
                 let cert_blob = {
                     let (skt, skg, salt) = check_syskey_cert(&req)?;
+                    if crate::shim::gl2_dak_gated()
+                        && skt == ATTEST_KEY_DAK
+                        && skg == ATTEST_GEN_COMMITTED
+                    {
+                        return Err(EKEYREJECTED);
+                    }
                     self.user_syskey_cert(skt, skg, salt)?
                 };
                 put_syskey_cert(&cert_blob, &mut req)?;

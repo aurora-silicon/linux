@@ -805,6 +805,20 @@ impl SepData {
         })
     }
 
+    /// Kernel-internal DAK `oska(9,2)` attestation for GL2 fTPM attestation
+    /// bundles. Lazily creates and caches one ephemeral identity-bag ref-key
+    /// blob.
+    pub(crate) fn kernel_attest_dak(&self, digest: &[u8; 32]) -> Result<KVec<u8>> {
+        self.wait_for_trusted_ready()?;
+        let mut guard = self.gl2_attest_refkey.lock();
+        if guard.is_none() {
+            let (blob, _pub) = self.user_key_create(None)?;
+            *guard = Some(blob);
+        }
+        let blob = guard.as_ref().ok_or(EIO)?;
+        self.user_key_attest(blob, ATTEST_KEY_DAK, ATTEST_GEN_COMMITTED, digest, &[])
+    }
+
     /// `/dev/sep-key` syskey public key: strictly read-only `oskgp` query for
     /// an allowlisted committed/factory system key.
     pub(crate) fn user_syskey_pub(&self, skt: u32, skg: u32) -> Result<KVec<u8>> {

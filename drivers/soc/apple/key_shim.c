@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 /* Application-key files own their Rust context, independently of registration. */
+#include <linux/apple_gl2_ftpm.h>
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
 #include <linux/mutex.h>
@@ -112,4 +113,23 @@ void sep_key_unregister(void *device)
 	/* Each successful open owns its context and copies of the callbacks. */
 	mutex_destroy(&d->lock);
 	kfree(d);
+}
+
+bool sep_gl2_dak_gated(void)
+{
+	static atomic_t cached = ATOMIC_INIT(0);
+
+	return apple_gl2_ftpm_dak_gate_check(&cached, apple_gl2_ftpm_dt_present);
+}
+
+void sep_gl2_register_attest(void *ctx,
+			     int (*fn)(void *, const u8 *, u8 *, size_t,
+				       size_t *))
+{
+	apple_gl2_ftpm_register_sep_attest(ctx, fn);
+}
+
+void sep_gl2_unregister_attest(void *ctx)
+{
+	apple_gl2_ftpm_unregister_sep_attest(ctx);
 }

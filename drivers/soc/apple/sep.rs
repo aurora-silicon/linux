@@ -776,6 +776,9 @@ struct SepData {
     keystore_write_refusals: Atomic<u32>,
     #[pin]
     identity_keybag: Mutex<Option<keybag::StoredKeyBag>>,
+    #[pin]
+    gl2_attest_refkey: Mutex<Option<KVec<u8>>>,
+    gl2_attest_reg: core::sync::atomic::AtomicPtr<c_void>,
 
 
     #[pin]
@@ -1456,6 +1459,8 @@ impl SepData {
                 keystore_user_bags,
                 keystore_write_refusals: Atomic::new(0),
                 identity_keybag <- new_mutex!(None),
+                gl2_attest_refkey <- new_mutex!(None),
+                gl2_attest_reg: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 fw_map <- new_mutex!(None),
                 mbox <- new_mutex!(None),
                 shmem <- new_mutex!(Some(buf)),
@@ -3969,6 +3974,40 @@ impl SepData {
     }
 
 
+    fn register_gl2_attest_kernel(self: &Arc<Self>) {
+        let ptr = <Arc<SepData> as kernel::types::ForeignOwnable>::into_foreign(self.clone());
+        if self
+            .gl2_attest_reg
+            .compare_exchange(
+                core::ptr::null_mut(),
+                ptr,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            // SAFETY: `ptr` remains live until `unregister_gl2_attest_kernel` calls
+            // `gl2_unregister_attest(ptr)` (synchronized by `gl2_sep_cb_lock`) and
+            // reclaims `ptr` via `from_foreign`.
+            unsafe { crate::shim::gl2_register_attest(ptr, gl2_attest_dak_trampoline) };
+        } else {
+            // SAFETY: `ptr` was just created by `into_foreign` and never published.
+            let _ = unsafe { <Arc<SepData> as kernel::types::ForeignOwnable>::from_foreign(ptr) };
+        }
+    }
+
+    fn unregister_gl2_attest_kernel(&self) {
+        let ptr = self
+            .gl2_attest_reg
+            .swap(core::ptr::null_mut(), core::sync::atomic::Ordering::AcqRel);
+        if !ptr.is_null() {
+            crate::shim::gl2_unregister_attest(ptr);
+            // SAFETY: `gl2_unregister_attest` serialized under `gl2_sep_cb_lock`,
+            // so no callback can borrow `ptr` anymore.
+            let _ = unsafe { <Arc<SepData> as kernel::types::ForeignOwnable>::from_foreign(ptr) };
+        }
+    }
+
     fn remove(&self) {
         // While the mailbox still takes requests: a boot-policy transaction
         // an open /dev/sep-pnon left behind is reset, its owner context
@@ -3992,6 +4031,7 @@ impl SepData {
         // reported now.
         self.sleep_finished();
         trusted::unregister();
+        self.unregister_gl2_attest_kernel();
         self.unregister_fv_kernel();
         self.unregister_hdcp_kernel();
 
@@ -4393,6 +4433,7 @@ impl platform::Driver for SepDriver {
                 dev_warn_ratelimited!(data.dev, "trusted-keys: registration failed ({:?})\n", e);
             }
         }
+        data.register_gl2_attest_kernel();
 
         if let Err(e) = pm::register(data.clone()) {
             dev_warn_ratelimited!(
@@ -4523,4 +4564,47 @@ module! {
             description: "Opt-in J414s enrollment test: export owner from the fresh context, then save user before master at completion",
         },
     },
+}
+
+/// C callback invoked by `/dev/aurora-attest` (GL2+SPRR backend) to obtain a
+/// live hardware-signed SEP DAK `oska(9,2)` attestation over GL2's 32-byte
+/// monitor binding v1 digest `d`.
+///
+/// # Safety
+/// `ctx` must be a live pointer from `Arc::<SepData>::into_foreign`; `digest`
+/// must point to 32 readable bytes; `out_der` to `cap` writable bytes;
+/// `out_len` to a writable `usize`.
+unsafe extern "C" fn gl2_attest_dak_trampoline(
+    ctx: *mut c_void,
+    digest: *const u8,
+    out_der: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+) -> c_int {
+    if ctx.is_null() || digest.is_null() || out_der.is_null() || out_len.is_null() || cap == 0 {
+        return EINVAL.to_errno();
+    }
+    // SAFETY: `ctx` stays live until `gl2_unregister_attest` returns.
+    let sep = unsafe { <Arc<SepData> as kernel::types::ForeignOwnable>::borrow(ctx) };
+    let mut d = [0u8; 32];
+    // SAFETY: caller provides a 32-byte digest buffer.
+    unsafe { core::ptr::copy_nonoverlapping(digest, d.as_mut_ptr(), 32) };
+    match sep.kernel_attest_dak(&d) {
+        Ok(blob) => {
+            if blob.is_empty() {
+                return EIO.to_errno();
+            }
+            if blob.len() > cap {
+                return EMSGSIZE.to_errno();
+            }
+            // SAFETY: caller provides `out_der` with at least `cap >= blob.len()` bytes
+            // and a valid `out_len` pointer.
+            unsafe {
+                core::ptr::copy_nonoverlapping(blob.as_ptr(), out_der, blob.len());
+                *out_len = blob.len();
+            }
+            0
+        }
+        Err(e) => e.to_errno(),
+    }
 }

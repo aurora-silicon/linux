@@ -25,6 +25,10 @@ void *sep_key_register(const char *name, u16 mode, void *ctx,
 		       void (*release)(void *),
 		       long (*ioctl)(void *, unsigned int, unsigned long));
 void sep_key_unregister(void *device);
+bool sep_gl2_dak_gated(void);
+void sep_gl2_register_attest(void *ctx,
+			     int (*fn)(void *, const u8 *, u8 *, size_t, size_t *));
+void sep_gl2_unregister_attest(void *ctx);
 void *sep_key_event_new(void);
 void sep_key_event_free(void *event);
 u64 sep_key_event_sequence(void *event);

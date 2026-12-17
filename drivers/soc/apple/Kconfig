@@ -715,6 +715,36 @@ config APPLE_AURORA_BOOT_SECURITY_KUNIT_TEST
 
 	  If unsure, say N.
 
+config APPLE_AURORA_ATTEST
+	tristate "Aurora attestation v1 transport (/dev/aurora-attest)"
+	depends on OF
+	help
+	  Transport for the Aurora attestation v1 protocol exposing a
+	  root-only character device (/dev/aurora-attest) for single
+	  fresh-challenge attestation exchanges backed by the resident
+	  GL2+SPRR fTPM + Apple SEP DAK ("aurora,gl2-ftpm-v1").
+
+	  No raw signing primitive, caller-chosen digest, or key import is
+	  exposed. When the device tree carries the "aurora,gl2-ftpm-v1"
+	  node, direct userspace access to the committed SEP device
+	  attestation key on /dev/sep-key is latched closed for the life of
+	  that boot. On a boot without that node the enclave key remains
+	  reachable from userspace as before, so attestation only means
+	  something to a verifier that also checks measured boot.
+
+	  If unsure, say N.
+
+config APPLE_AURORA_ATTEST_KUNIT_TEST
+	bool "KUnit tests for Aurora attestation v1 transport" if !KUNIT_ALL_TESTS
+	depends on APPLE_AURORA_ATTEST=y && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Unit tests for the /dev/aurora-attest v1 bundle framing, GL2
+	  collect path, and DT-latched SEP DAK gate helper against in-memory
+	  mocks. Touches no hardware.
+
+	  If unsure, say N.
+
 endmenu
 
 endif
