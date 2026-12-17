@@ -405,6 +405,15 @@ int __arm64_text_protect_prepare_exec(unsigned long addr, size_t len)
 	return ret;
 }
 
+void __arm64_text_protect_revoke_exec(unsigned long addr, size_t len)
+{
+	const struct arm64_text_protect_ops *ops = READ_ONCE(active_ops);
+
+	if (!ops || !ops->revoke_exec || !len)
+		return;
+	ops->revoke_exec(addr, len);
+}
+
 int __arm64_text_protect_check_exec_phys(phys_addr_t phys, size_t len)
 {
 	const struct arm64_text_protect_ops *ops = READ_ONCE(active_ops);
@@ -415,6 +424,13 @@ int __arm64_text_protect_check_exec_phys(phys_addr_t phys, size_t len)
 	ret = ops->check_exec_phys(phys, len);
 	tp_stat_exec(ret, len);
 	return ret;
+}
+
+bool arm64_text_protect_refusal_is_fatal(void)
+{
+	const struct arm64_text_protect_ops *ops = READ_ONCE(active_ops);
+
+	return !ops || !ops->allow_refused_alternatives;
 }
 
 #ifdef CONFIG_ARM64_TEXT_PROTECT_DEBUGFS

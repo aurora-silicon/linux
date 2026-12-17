@@ -91,8 +91,15 @@ struct arm64_insn_table;
  * @check_patch_batch: Pre-validate @cnt (addr, insn) pairs before stop_machine.
  * @prepare_exec:      Validate or mark a kernel virtual range [@addr, +@len)
  *                     as kernel-executable.
+ * @revoke_exec:       Optional callback invoked after executable permissions
+ *                     have been removed and flushed for [@addr, +@len) so an
+ *                     enforcing backend can demote pages back to ordinary RAM.
  * @check_exec_phys:   Validate a physical range [@phys, +@len) mapped
  *                     kernel-executable outside init_mm (e.g. EFI runtime).
+ * @allow_refused_alternatives: If %true, a refused boot/system alternative
+ *                     leaves the original instruction sequence intact and
+ *                     masks that capability out of applied_alternatives
+ *                     instead of panicking (intended for bring-up debug only).
  *
  * Only a backend that performs the write or permission change itself in a
  * more-privileged context and returns ARM64_TEXT_PROTECT_HANDLED enforces
@@ -111,7 +118,9 @@ struct arm64_text_protect_ops {
 	int (*set_insn)(void *dst, u32 insn, size_t len);
 	int (*check_patch_batch)(void *addrs[], const u32 insns[], int cnt);
 	int (*prepare_exec)(unsigned long addr, size_t len);
+	void (*revoke_exec)(unsigned long addr, size_t len);
 	int (*check_exec_phys)(phys_addr_t phys, size_t len);
+	bool allow_refused_alternatives;
 };
 
 DECLARE_STATIC_KEY_FALSE(arm64_text_protect_key);
@@ -123,7 +132,9 @@ int __arm64_text_protect_set_insn(void *dst, u32 insn, size_t len);
 int __arm64_text_protect_check_patch_batch(void *addrs[], const u32 insns[],
 					   int cnt);
 int __arm64_text_protect_prepare_exec(unsigned long addr, size_t len);
+void __arm64_text_protect_revoke_exec(unsigned long addr, size_t len);
 int __arm64_text_protect_check_exec_phys(phys_addr_t phys, size_t len);
+bool arm64_text_protect_refusal_is_fatal(void);
 
 /**
  * arm64_text_protect_register_ops - Install and activate a text-protect backend
@@ -209,6 +220,13 @@ static __always_inline int arm64_text_protect_prepare_exec(unsigned long addr,
 	return 0;
 }
 
+static __always_inline void arm64_text_protect_revoke_exec(unsigned long addr,
+							   size_t len)
+{
+	if (static_branch_unlikely(&arm64_text_protect_key))
+		__arm64_text_protect_revoke_exec(addr, len);
+}
+
 static __always_inline int arm64_text_protect_check_exec_phys(phys_addr_t phys,
 							      size_t len)
 {
@@ -260,10 +278,20 @@ static __always_inline int arm64_text_protect_prepare_exec(unsigned long addr,
 	return 0;
 }
 
+static __always_inline void arm64_text_protect_revoke_exec(unsigned long addr,
+							   size_t len)
+{
+}
+
 static __always_inline int arm64_text_protect_check_exec_phys(phys_addr_t phys,
 							      size_t len)
 {
 	return 0;
+}
+
+static __always_inline bool arm64_text_protect_refusal_is_fatal(void)
+{
+	return true;
 }
 
 #endif /* CONFIG_ARM64_TEXT_PROTECT */
