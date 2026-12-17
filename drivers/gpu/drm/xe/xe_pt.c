@@ -560,14 +560,16 @@ static u16 xe_pt_effective_pat_index(struct xe_device *xe, struct xe_bo *bo,
 				     u16 pat_index)
 {
 	/*
-	 * Discrete GPUs override DRM_XE_GEM_CPU_CACHING_WC to ttm_cached (CPU
-	 * WB) for system-memory TTs on DMA-coherent hosts while VM_BIND still
-	 * permits XE_COH_NONE PAT indices for VRAM-capable BOs. Promote a
-	 * non-coherent PAT index to XE_CACHE_WB on CPU-cached system-memory
-	 * leaf PTEs so GPU accesses remain coherent with CPU WB mappings.
+	 * Discrete GPUs allow XE_COH_NONE PAT indices in VM_BIND for
+	 * VRAM-capable BOs even when the BO is backed by system memory (via
+	 * placement, eviction, or CPU-fault migration behind non-posted BARs).
+	 * Promote XE_COH_NONE leaf PTEs to XE_CACHE_WB on discrete system
+	 * memory mappings so GPU accesses remain coherent and ordered across
+	 * both coherent (ttm_cached) and non-coherent (ttm_write_combined)
+	 * hosts, while leaving VRAM and iGPU PTEs untouched.
 	 */
 	if (IS_DGFX(xe) && !is_null_or_purged && !is_vram &&
-	    bo && bo->ttm.ttm && bo->ttm.ttm->caching == ttm_cached &&
+	    bo && bo->ttm.ttm &&
 	    xe_pat_index_get_coh_mode(xe, pat_index) == XE_COH_NONE)
 		return xe_cache_pat_idx(xe, XE_CACHE_WB);
 

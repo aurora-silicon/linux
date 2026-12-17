@@ -392,21 +392,24 @@ int main(void)
 	/* 2. DGFX (DG2) VRAM keeps requested PAT[1] even if ttm is cached */
 	assert(run_stage_bind(&dg2, &bo_wb, false, true, 1) == 1);
 
-	/* 3. DGFX (DG2) SMEM on non-coherent host (ttm_write_combined) keeps PAT[1] */
-	assert(run_stage_bind(&dg2, &bo_wc, false, false, 1) == 1);
+	/* 3. DGFX (DG2) SMEM on non-coherent host (ttm_write_combined) is also promoted to PAT[0] (XE_CACHE_WB) */
+	assert(run_stage_bind(&dg2, &bo_wc, false, false, 1) == 0);
+	assert(run_stage_bind(&dg2, &bo_wc, false, true, 1) == 1);
 
 	/* 4. iGPU keeps requested PAT[1] untouched */
 	assert(run_stage_bind(&igpu, &bo_wb, false, false, 1) == 1);
 
-	/* 5. DGFX null / purged VMAs keep requested PAT untouched */
+	/* 5. DGFX null / purged / non-BO VMAs keep requested PAT untouched */
 	assert(run_stage_bind(&dg2, &bo_purged, false, false, 1) == 1);
 	assert(run_stage_bind(&dg2, NULL, true, false, 1) == 1);
+	assert(run_stage_bind(&dg2, NULL, false, false, 1) == 1);
 
 	/* 6. DGFX (Xe2/BMG): XE_COH_NONE promoted to PAT[2] (XE_CACHE_WB), but XE_COH_1WAY PAT[1] preserved */
 	assert(run_stage_bind(&bmg, &bo_wb, false, false, 0) == 2);
+	assert(run_stage_bind(&bmg, &bo_wc, false, false, 0) == 2);
 	assert(run_stage_bind(&bmg, &bo_wb, false, false, 1) == 1);
 	assert(run_stage_bind(&bmg, &bo_wb, false, true, 0) == 0);
 
-	printf("xe-dgfx-smem-pat: PASS (9/9 assertions)\n");
+	printf("xe-dgfx-smem-pat: PASS (12/12 assertions)\n");
 	return 0;
 }

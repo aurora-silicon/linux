@@ -384,7 +384,7 @@ ASAHI_TESTS = {
                                    'drop-xe-nonposted-io', 'drop-xe-fault-migrate'), out()),
     'xe-dgfx-smem-pat-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-dgfx-guard', 'drop-null-guard',
-                                   'drop-vram-guard', 'drop-caching-guard',
+                                   'drop-vram-guard', 'drop-bo-guard',
                                    'drop-coh-guard', 'bypass-effective-pat'), out()),
     'dcpext26-crossbar-union-tests.py': [([], PASS), (['--drop-native26'], KILL), (['--drop-t8132'], KILL),
                                          (['--drop-on-link'], KILL)],

@@ -33,9 +33,9 @@ def mutate(code, name):
         new = "if (IS_DGFX(xe) && !is_null_or_purged && (!is_vram || true) &&"
         assert old in code
         return code.replace(old, new, 1)
-    if name == "drop-caching-guard":
-        old = "bo && bo->ttm.ttm && bo->ttm.ttm->caching == ttm_cached &&"
-        new = "bo && bo->ttm.ttm &&"
+    if name == "drop-bo-guard":
+        old = "\t    bo && bo->ttm.ttm &&\n"
+        new = "\t    ((void)bo, true) &&\n"
         assert old in code
         return code.replace(old, new, 1)
     if name == "drop-coh-guard":
@@ -58,7 +58,7 @@ def main():
         "drop-dgfx-guard",
         "drop-null-guard",
         "drop-vram-guard",
-        "drop-caching-guard",
+        "drop-bo-guard",
         "drop-coh-guard",
         "bypass-effective-pat",
     ))
