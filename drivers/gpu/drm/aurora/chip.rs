@@ -2889,7 +2889,7 @@ pub(crate) static CHIPS: [ChipSpec; 16] = [
         &KLPT_PREALLOC_M5,
         0xffff,
         1,
-        65536,
+        98304,
         0,
         5,
         62,

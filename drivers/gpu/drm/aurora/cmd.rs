@@ -3181,8 +3181,6 @@ pub(crate) fn encode_sksm_render_m5_for(
         (u64::from(p.sample_size_bytes) * uw * uh * u64::from(samples)).div_ceil(2048)
     } else if samples <= 1 {
         0
-    } else if hal400 {
-        u64::from(samples) << 16
     } else {
         let sb = (u32::from(p.sample_size_bytes).max(8) + 7) & !7;
         let groups = sb.div_ceil(32);
@@ -3397,7 +3395,7 @@ pub(crate) fn encode_sksm_render_m5_for(
             0x15049 => 0x10_0000, 0x10051 => isp_sample_ctrl,
         );
         if hal400 {
-            let fs_rw = if samples >= 4 {
+            let fs_rw = if isp_sample_ctrl != 0 {
                 crate::hal400::MSAA4_FRAGMENT_RESOURCE_WORD
             } else {
                 crate::hal400::DEFAULT_RESOURCE_WORD
