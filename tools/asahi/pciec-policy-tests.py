@@ -10,8 +10,9 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def function(source, name):
-    start = re.search(r'^(?:static\s+)?(?:bool|int|u16|u32|unsigned long|void)\s+' + name + r'\([^{;]*\)\s*\{',
+def function(source, name, allow_inline=False):
+    inline = r'(?:inline\s+)?' if allow_inline else ''
+    start = re.search(r'^(?:static\s+)?' + inline + r'(?:bool|int|u16|u32|unsigned long|void)\s+' + name + r'\([^{;]*\)\s*\{',
                       source, re.M).start()
     end = source.index('{', start) + 1
     depth = 1
@@ -399,6 +400,7 @@ struct apple_pcie_port {
     unsigned int pme_irq;
     bool pme_irq_disabled;
     bool link_failed;
+    bool supports_clkreq;
     u8 regs[0x900];
 };
 static void disable_irq(unsigned int irq) { (void)irq; }
@@ -1182,6 +1184,17 @@ int main(void)
 
     RESET_ADOPTED();
     writel(PORT_LINKSTS_UP | PORT_LINKSTS_BUSY, p1.regs + PORT_LINKSTS);
+    assert(apple_pcie_prepare(&dev) == -ENOLINK && radio_prepare_calls == 0 && warn_calls == 1);
+
+    /* CLKREQ#-capable port tolerates ASPM L1 BUSY, but still refuses L2. */
+    RESET_ADOPTED();
+    p1.supports_clkreq = true;
+    writel(PORT_LINKSTS_UP | PORT_LINKSTS_BUSY, p1.regs + PORT_LINKSTS);
+    assert(apple_pcie_prepare(&dev) == 0 && radio_prepare_calls == 1 && warn_calls == 0);
+
+    RESET_ADOPTED();
+    p1.supports_clkreq = true;
+    writel(PORT_LINKSTS_UP | PORT_LINKSTS_L2, p1.regs + PORT_LINKSTS);
     assert(apple_pcie_prepare(&dev) == -ENOLINK && radio_prepare_calls == 0 && warn_calls == 1);
 
     RESET_ADOPTED();
@@ -2663,6 +2676,9 @@ CIO_STOP_FIXTURE = r'''
 #include <stdint.h>
 #include <stdio.h>
 typedef uint64_t u64;
+typedef struct { int v; } atomic_t;
+#define atomic_read(a) ((a)->v)
+#define atomic_set(a, val) ((a)->v = (val))
 #define ENODEV 19
 #define EIO 5
 #define APPLE_DPIN_MAX 2
@@ -2694,6 +2710,9 @@ struct apple_cio {
     struct apple_dpin_ctx dpin[APPLE_DPIN_MAX];
     bool pcie_tunnel_populated, pcie_quiesce_pending;
     bool resume_link_failed, link_lost_restart, link_lost_recheck;
+    unsigned int link_lost_cycles;
+    u64 link_lost_cycle_activity;
+    atomic_t fw_dead_end, fw_dead_end_logged;
     void *rtk;
     void *t6040_phy;
     char *rc_base;
@@ -2771,13 +2790,16 @@ int main(void)
     /* Link-lost restart records a post-start re-check; normal stop clears it. */
     acio = (struct apple_cio){ .hw = &plain, .dev = &dev, .nhi_pdev = &nhi,
                                .current_cable_info = 0x51, .rtk = &rtk,
-                               .link_lost_restart = true };
+                               .link_lost_restart = true,
+                               .link_lost_cycles = 2 };
     assert(apple_cio_stop(&acio, APPLE_CIO_AWAKE_KEEP) == 0);
     assert(!acio.link_lost_restart && acio.link_lost_recheck);
+    assert(acio.link_lost_cycles == 2);
     acio.current_cable_info = 0x51;
     acio.rtk = &rtk;
     assert(apple_cio_stop(&acio, APPLE_CIO_AWAKE_KEEP) == 0);
     assert(!acio.link_lost_restart && !acio.link_lost_recheck);
+    assert(acio.link_lost_cycles == 0);
 
     puts("PASS: ACIO stop keeps the port or its domains up for a router that does not sleep");
     return 0;
@@ -2828,6 +2850,8 @@ CIO_SWITCH_RECHECK_FIXTURE = r'''
 #include <stdio.h>
 typedef uint32_t u32;
 typedef uint64_t u64;
+typedef struct { int v; } atomic_t;
+#define atomic_read(a) ((a)->v)
 #define EBUSY 16
 #define EINVAL 22
 #define EOPNOTSUPP 95
@@ -2898,6 +2922,7 @@ struct apple_cio {
     bool sleep_restart_owed, sleep_peer_wanted;
     bool resume_recovery_active, resume_recovery_failed;
     bool link_lost_restart, link_lost_recheck;
+    atomic_t fw_dead_end;
 };
 static int system_freezable_wq;
 static int start_ret, start_calls, stop_calls;
@@ -3052,7 +3077,8 @@ def test_cio_tbt_switch_recheck(out, acio):
             '\t\t\tacio->link_lost_recheck = false;',
             ''),
         'cio-switch-drop-recheck-arm': (
-            '\t\t\t} else if (recheck && !acio->hw->strict_power_cycle) {',
+            '\t\t\t} else if (recheck && !acio->hw->strict_power_cycle &&\n'
+            '\t\t\t\t   !atomic_read(&acio->fw_dead_end)) {',
             '\t\t\t} else if (false && recheck && !acio->hw->strict_power_cycle) {'),
     }
     cases = {'cio-switch-recheck-production': code}
@@ -3067,6 +3093,8 @@ CIO_LINK_RETRY_FIXTURE = r'''
 #include <stdbool.h>
 #include <stdio.h>
 typedef unsigned long long u64;
+typedef struct { int v; } atomic_t;
+#define atomic_read(a) ((a)->v)
 struct work_struct { int unused; };
 struct apple_cio {
     struct work_struct link_lost_work;
@@ -3074,6 +3102,7 @@ struct apple_cio {
     unsigned current_cable_info, target_cable_info, start_gen, link_lost_gen;
     unsigned link_lost_cycles;
     u64 link_lost_cycle_activity;
+    atomic_t fw_dead_end;
     bool removing, resume_recovery_failed, sleep_peer_wanted, link_lost_restart;
 };
 #define container_of(p, type, member) ((type *)(p))
@@ -3216,6 +3245,7 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
     l1ss_structs = pci[pci.index('struct apple_pcie_hib_l1ss {'):
                        pci.index('static int apple_pcie_cfg_read_u32(')]
     s2idle_prod = '\n'.join((defines, info, matches, aspm_prod, l1ss_structs,
+                             function(pci, 'apple_pcie_adopted_link_up', allow_inline=True),
                              *(function(pci, n) for n in (
                                  'apple_pcie_pd_notify',
                                  'apple_pcie_release_domains',

@@ -52,6 +52,7 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// The G17 GPU, whose coprocessors must be stopped when the driver is unbound.
     g17: Option<Arc<g17::Gpu>>,
     legacy: Option<Arc<dyn gpu::Gpu>>,
+    legacy_pmgr: Option<crate::pmgr::GpuTracking>,
     asc: Option<regs::AscControl<'bound>>,
     #[cfg(CONFIG_DRM_ASAHI_G16)]
     pub(crate) g16: Option<Arc<crate::g16::Gpu>>,
@@ -160,7 +161,7 @@ pub(crate) enum ProbeConfig {
     /// M5 Pro, Max and Ultra: the ID registers select the configuration.
     G17M5,
     M3(crate::m3::Chip),
-    /// The M5 (T8142) backend, refused unless it is built.
+    /// Apple M5 (T8142): G17 on 27.0/27.2 firmware, or the 25G76 M5 backend when built.
     M5,
 }
 
@@ -215,6 +216,10 @@ macro_rules! asahi_of_device_table {
                 ),
                 (
                     of::DeviceId::new(c"gpu,t6050"),
+                    ProbeConfig::G17M5
+                ),
+                (
+                    of::DeviceId::new(c"apple,agx-t6050"),
                     ProbeConfig::G17M5
                 ),
                 (
@@ -309,10 +314,23 @@ unsafe extern "C" fn sleep_prepare(dev: *mut bindings::device) -> core::ffi::c_i
     if let Some(backend) = data.m3.as_ref() {
         return kernel::error::from_result(|| backend.sleep_prepare(deep).map(|_| 0));
     }
+    // Pause legacy GPU scheduling after freeze_processes() (across s2idle, deep, and
+    // hibernation) so every admitted job drains before apple-pmgr-misc's .suspend /
+    // .freeze / .poweroff closes GPU busy admission, without ever stalling userspace
+    // before the freezer. During hibernation (!pm_suspend_in_progress()), cold restore
+    // resets firmware and EventManager, so drain all queued drm_sched jobs before
+    // closing SleepGateFence.
+    if let Some(gpu) = data.legacy.as_ref() {
+        // SAFETY: Reads a global PM state variable.
+        let drain_queued = !unsafe { bindings::pm_suspend_in_progress() };
+        if let Err(err) = gpu.sleep_pause(drain_queued) {
+            return err.to_errno();
+        }
+    }
     if !deep {
         return 0;
     }
-    if let Some(gpu) = data.g17.as_ref() {
+    let ret = if let Some(gpu) = data.g17.as_ref() {
         kernel::error::from_result(|| gpu.sleep_prepare().map(|_| 0))
     } else if legacy_sleep(data).is_some() {
         // A GPU whose firmware is parked at .suspend and restarted at .resume has nothing to
@@ -329,7 +347,13 @@ unsafe extern "C" fn sleep_prepare(dev: *mut bindings::device) -> core::ffi::c_i
             "GPU: deep sleep refused, legacy firmware backend has no deep-sleep support\n"
         );
         EBUSY.to_errno()
+    };
+    if ret != 0 {
+        if let Some(gpu) = data.legacy.as_ref() {
+            gpu.sleep_unpause();
+        }
     }
+    ret
 }
 
 #[cfg(CONFIG_APPLE_SOC_SLEEP)]
@@ -410,8 +434,9 @@ fn sleep_pd_init(dev: &kernel::device::Device<Core<'_>>) -> Result {
 }
 
 /// Holds the GPU's attached power domain across `suspend_noirq` when the active backend keeps
-/// its firmware alive past `suspend_noirq` (all backends in s2idle, and backends that defer
-/// stopping firmware until commit in firmware-driven sleep).
+/// its firmware alive past `suspend_noirq` (all backends in s2idle, backends that defer
+/// stopping firmware until commit in firmware-driven sleep, and a dry run of a backend that
+/// parks its firmware, where `sleep_suspend()` leaves the firmware running).
 unsafe extern "C" fn sleep_suspend_noirq_driver(
     dev: *mut bindings::device,
 ) -> core::ffi::c_int {
@@ -424,8 +449,9 @@ unsafe extern "C" fn sleep_suspend_noirq_driver(
             }
         }
     }
-    let hold_firmware = legacy_sleep(data).is_none()
-        && data.legacy.as_ref().is_some_and(|gpu| gpu.sleep_holds_pd());
+    let hold_firmware = (legacy_sleep(data).is_some() && sleep_dry_run())
+        || (legacy_sleep(data).is_none()
+            && data.legacy.as_ref().is_some_and(|gpu| gpu.sleep_holds_pd()));
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
     let hold_firmware = hold_firmware
         || data.g14_v27_2
@@ -475,6 +501,9 @@ unsafe extern "C" fn sleep_complete(dev: *mut bindings::device) {
             gpu.sleep_complete(&|| asc.start_cpu());
         }
     }
+    if let Some(gpu) = data.legacy.as_ref() {
+        gpu.sleep_unpause();
+    }
 }
 
 /// Hibernation restore, on the restored kernel only. The firmware captured in the image is gone
@@ -483,6 +512,13 @@ unsafe extern "C" fn sleep_complete(dev: *mut bindings::device) {
 /// [`gpu::HibRestoreContain`]; a generation that has not opted in no-ops. Suspend resume and a
 /// hibernating kernel's own thaw never reach here, so no gating on the sleep kind is needed.
 unsafe extern "C" fn sleep_restore_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    let mut hold_pd = false;
+    // SAFETY: Called by the PM core with a bound GPU device.
+    unsafe { for_each_backend(dev, |gpu| hold_pd |= gpu.holds_pd_across_freeze()) };
+    if hold_pd {
+        // SAFETY: Releases the freeze power-domain hold for backends that took one.
+        unsafe { asahi_sleep_pd_resume_noirq(dev.cast()) };
+    }
     // SAFETY: Called by the PM core with a bound GPU device.
     unsafe { for_each_backend(dev, |gpu| gpu.hib_restore_contain()) };
     0
@@ -497,6 +533,11 @@ unsafe extern "C" fn sleep_restore_noirq(dev: *mut bindings::device) -> core::ff
 unsafe fn for_each_backend(dev: *mut bindings::device, mut f: impl FnMut(&dyn HibRestoreContain)) {
     // SAFETY: The caller's obligation.
     let data = unsafe { sleep_data(dev) };
+    if let Some(gpu) = data.legacy.as_ref() {
+        if let Some(hib) = gpu.hib_ops() {
+            f(hib);
+        }
+    }
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
     if let Some(backend) = data.g14_v27_2.as_ref() {
         f(&**backend);
@@ -525,17 +566,76 @@ unsafe extern "C" fn sleep_freeze(dev: *mut bindings::device) -> core::ffi::c_in
     result.map_or_else(|error| error.to_errno(), |_| 0)
 }
 
-/// The last device step before the image is taken.
+/// The last device step before the image is taken: capture reserved UAT tables and, for backends
+/// whose firmware stays live across freeze, hold the GPU's power domain so `genpd_freeze_noirq()`
+/// does not cut power before thaw/snapshot writeout.
 unsafe extern "C" fn sleep_freeze_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    let mut hold_pd = false;
     // SAFETY: Called by the PM core with a bound GPU device.
-    unsafe { for_each_backend(dev, |gpu| gpu.hib_freeze_late()) };
-    0
+    unsafe {
+        for_each_backend(dev, |gpu| {
+            gpu.hib_freeze_late();
+            hold_pd |= gpu.holds_pd_across_freeze();
+        })
+    };
+    if hold_pd {
+        // SAFETY: Called by the PM core with a bound GPU device.
+        unsafe { asahi_sleep_pd_suspend_noirq_hold(dev.cast(), true) }
+    } else {
+        0
+    }
+}
+
+/// Releases any hibernation freeze power-domain hold taken during `freeze_noirq`.
+unsafe extern "C" fn sleep_thaw_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    let mut hold_pd = false;
+    // SAFETY: Called by the PM core with a bound GPU device.
+    unsafe { for_each_backend(dev, |gpu| hold_pd |= gpu.holds_pd_across_freeze()) };
+    if hold_pd {
+        // SAFETY: Called by the PM core with a bound GPU device.
+        unsafe { asahi_sleep_pd_resume_noirq(dev.cast()) }
+    } else {
+        0
+    }
 }
 
 /// The image is written or the hibernation failed: the firmware's memory is intact.
 unsafe extern "C" fn sleep_thaw(dev: *mut bindings::device) -> core::ffi::c_int {
     // SAFETY: Called by the PM core with a bound GPU device.
     unsafe { for_each_backend(dev, |gpu| gpu.hib_thaw()) };
+    0
+}
+
+/// Before powering off for hibernation: backends that opt in quiesce again.
+unsafe extern "C" fn sleep_poweroff(dev: *mut bindings::device) -> core::ffi::c_int {
+    let mut result = Ok(());
+    // SAFETY: Called by the PM core with a bound GPU device.
+    unsafe {
+        for_each_backend(dev, |gpu| {
+            if result.is_ok() {
+                result = gpu.hib_poweroff();
+            }
+        })
+    };
+    result.map_or_else(|error| error.to_errno(), |_| 0)
+}
+
+/// Normal-context hibernation restore: resumes in-place `test_resume` or cold-restarts firmware.
+unsafe extern "C" fn sleep_restore(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: Called by the PM core with a bound GPU device.
+    let data = unsafe { sleep_data(dev) };
+    let start_cpu = || {
+        if let Some(asc) = data.asc.as_ref() {
+            asc.start_cpu();
+        }
+    };
+    let stop_cpu = || {
+        if let Some(asc) = data.asc.as_ref() {
+            asc.stop_cpu();
+        }
+    };
+    // SAFETY: As above.
+    unsafe { for_each_backend(dev, |gpu| gpu.hib_restore(&start_cpu, &stop_cpu)) };
     0
 }
 
@@ -548,8 +648,11 @@ static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
     resume_noirq: Some(sleep_resume_noirq),
     freeze: Some(sleep_freeze),
     freeze_noirq: Some(sleep_freeze_noirq),
+    thaw_noirq: Some(sleep_thaw_noirq),
     thaw: Some(sleep_thaw),
+    poweroff: Some(sleep_poweroff),
     restore_noirq: Some(sleep_restore_noirq),
+    restore: Some(sleep_restore),
     // SAFETY: All-zero is the absence of every other callback.
     ..unsafe { core::mem::zeroed() }
 });
@@ -605,6 +708,12 @@ impl platform::Driver for AsahiPlatformDriver {
         if let Some(backend) = this.g14_v27_2.as_ref() {
             backend.stop();
         }
+        if let Some(gpu) = this.legacy.as_ref() {
+            gpu.sleep_unpause();
+        }
+        if let Some(tracking) = this.legacy_pmgr.as_ref() {
+            tracking.stop();
+        }
         this.close_binding();
     }
 
@@ -613,13 +722,19 @@ impl platform::Driver for AsahiPlatformDriver {
         pdev: &'bound platform::Device<Core<'_>>,
         info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
+        // Do not start GPU firmware in a restore kernel while a resume-from-disk attempt
+        // is pending: the restored kernel expects a cold-staged ASC on cold restore.
+        // SAFETY: Only reads a global hibernation state flag.
+        if unsafe { bindings::pm_hibernate_resume_pending() } {
+            return Err(EPROBE_DEFER);
+        }
         debug::update_debug_flags();
         crate::memacct::LEDGER.configure();
 
         // SAFETY: Takes no arguments, process context. Lets the T6001 AGX vote run again after an earlier unbind released it; a no-op everywhere else.
         unsafe { bindings::apple_pmp_agx_activity_resume() };
 
-        dev_info!(pdev.as_ref(), "Probing...\n");
+        dev_dbg!(pdev.as_ref(), "Probing...\n");
 
         let info = info.ok_or(ENODEV)?;
         sleep_pd_init(pdev.as_ref())?;
@@ -640,10 +755,7 @@ impl platform::Driver for AsahiPlatformDriver {
                 return AsahiPlatformDriver::probe_t8122(pdev);
             }
             ProbeConfig::M3(chip) => return Err(crate::m3::refuse_probe(pdev, *chip)),
-            #[cfg(CONFIG_DRM_ASAHI_M5)]
             ProbeConfig::M5 => return AsahiPlatformDriver::probe_m5(pdev),
-            #[cfg(not(CONFIG_DRM_ASAHI_M5))]
-            ProbeConfig::M5 => return Err(ENODEV),
         };
 
         let fwnode = pdev.as_ref().fwnode().ok_or(EIO)?;
@@ -711,6 +823,7 @@ impl platform::Driver for AsahiPlatformDriver {
             }
         };
         gpu.init()?;
+        let legacy_pmgr = crate::pmgr::GpuTracking::start();
 
         let stats = gpu.stats_snapshot();
         let debug_stats = gpu.raw_stats_snapshot();
@@ -744,6 +857,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _reg: reg,
             g17: None,
             legacy,
+            legacy_pmgr: Some(legacy_pmgr),
             asc: Some(asc),
             m3: None,
             #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
@@ -791,6 +905,7 @@ impl AsahiPlatformDriver {
             _reg: reg,
             g17: None,
             legacy: None,
+            legacy_pmgr: None,
             asc: None,
             #[cfg(CONFIG_DRM_ASAHI_G16)]
             g16: None,
@@ -838,6 +953,7 @@ impl AsahiPlatformDriver {
             _reg: reg,
             g17: None,
             legacy: None,
+            legacy_pmgr: None,
             asc: None,
             m3: None,
             #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
@@ -898,6 +1014,7 @@ impl AsahiPlatformDriver {
             _reg: reg,
             g17: None,
             legacy: None,
+            legacy_pmgr: None,
             asc: None,
             m3: Some(backend),
             #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
@@ -916,7 +1033,8 @@ impl AsahiPlatformDriver {
         let probe = g17::power_for_probe(pdev.as_ref())?;
         let res = regs::G17Resources::new(pdev)?;
         let id = res.get_g17_id()?;
-        // Every T6050 board binds gpu,t6050. Let the ID registers choose its configuration.
+        // Every T6050 board binds gpu,t6050, apple,agx-t6050, or apple,agx-g17s. Let the ID registers
+        // choose the configuration.
         let cfg = cfg.or_else(|| hw::t6050::config(&id)).ok_or_else(|| {
             dev_err!(pdev.as_ref(), "No M5 configuration for GPU variant {:#x} with {} dies\n",
                 id.variant, id.num_dies);
@@ -980,6 +1098,7 @@ impl AsahiPlatformDriver {
             _reg: reg,
             g17: Some(gpu),
             legacy: None,
+            legacy_pmgr: None,
             asc: None,
             m3: None,
             #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
@@ -993,13 +1112,12 @@ impl AsahiPlatformDriver {
     }
 }
 
-#[cfg(CONFIG_DRM_ASAHI_M5)]
 impl AsahiPlatformDriver {
     fn probe_m5<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,
     ) -> Result<AsahiPlatformDriverData<'bound>> {
-        // Without aura's 25G76 profile (the macOS 27.0 stub's 26A428 firmware), take the M5
-        // graph's G17 path (J813 bring-up).
+        // Without aura's 25G76 profile (the macOS 27.0/27.2 stubs' 26A428/26B123 firmware),
+        // take the M5 graph's G17 path (J813/J704).
         let has_25g76 = of::chosen().is_some_and(|chosen| {
             matches!(
                 chosen.get_opt_property::<KVec<u8>>(c"aurora,m5-gpu-firmware-profile"),
@@ -1009,38 +1127,46 @@ impl AsahiPlatformDriver {
         if !has_25g76 {
             return Self::probe_g17(pdev, Some(hw::t8142::config()));
         }
-        // SAFETY: The M5 UAT has 42 output bits.
-        unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(42)?)? };
-        let resources = regs::Resources::new(pdev)?;
-        let res = regs::G17Resources::new(pdev)?;
-        let drm = drm::UnregisteredDevice::<AsahiDrmDriver>::new(pdev, Ok(()))?;
-        // SAFETY: Every adapter calls close_binding in unbind before devres;
-        // probe errors drop this local owner while the bound callback is live.
-        let binding = unsafe { crate::binding::Owner::new(pdev.as_ref(), &drm)? };
-        let gpu = crate::m5::probe(pdev, &drm, res)?;
-        let data = try_pin_init!(AsahiDrmRegistrationData {
-            gpu: gpu as Arc<dyn gpu::Gpu>,
-            resources,
-        });
-        // SAFETY: The registration is stored and unregistered by platform data destruction.
-        // The M5 firmware session retains its firmware-visible state until reboot.
-        let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0)? };
-        Ok(AsahiPlatformDriverData {
-            binding,
-            _device: reg.device().into(),
-            _reg: reg,
-            g17: None,
-            legacy: None,
-            asc: None,
-            m3: None,
-            #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
-            g14_v27_2: None,
-            #[cfg(CONFIG_DRM_ASAHI_G16)]
-            g16: None,
-            raw_dev: core::ptr::null_mut(),
-            raw_stats: core::ptr::null_mut(),
-            stats: None,
-        })
+        #[cfg(CONFIG_DRM_ASAHI_M5)]
+        {
+            // SAFETY: The M5 UAT has 42 output bits.
+            unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(42)?)? };
+            let resources = regs::Resources::new(pdev)?;
+            let res = regs::G17Resources::new(pdev)?;
+            let drm = drm::UnregisteredDevice::<AsahiDrmDriver>::new(pdev, Ok(()))?;
+            // SAFETY: Every adapter calls close_binding in unbind before devres;
+            // probe errors drop this local owner while the bound callback is live.
+            let binding = unsafe { crate::binding::Owner::new(pdev.as_ref(), &drm)? };
+            let gpu = crate::m5::probe(pdev, &drm, res)?;
+            let data = try_pin_init!(AsahiDrmRegistrationData {
+                gpu: gpu as Arc<dyn gpu::Gpu>,
+                resources,
+            });
+            // SAFETY: The registration is stored and unregistered by platform data destruction.
+            // The M5 firmware session retains its firmware-visible state until reboot.
+            let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0)? };
+            Ok(AsahiPlatformDriverData {
+                binding,
+                _device: reg.device().into(),
+                _reg: reg,
+                g17: None,
+                legacy: None,
+                legacy_pmgr: None,
+                asc: None,
+                m3: None,
+                #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+                g14_v27_2: None,
+                #[cfg(CONFIG_DRM_ASAHI_G16)]
+                g16: None,
+                raw_dev: core::ptr::null_mut(),
+                raw_stats: core::ptr::null_mut(),
+                stats: None,
+            })
+        }
+        #[cfg(not(CONFIG_DRM_ASAHI_M5))]
+        {
+            Err(ENODEV)
+        }
     }
 }
 
@@ -1082,6 +1208,7 @@ impl AsahiPlatformDriver {
             _reg: reg,
             g17: None,
             legacy: None,
+            legacy_pmgr: None,
             asc: None,
             m3: None,
             #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
@@ -1156,6 +1283,7 @@ impl AsahiPlatformDriver {
                 _reg: reg,
                 g17: None,
                 legacy: None,
+                legacy_pmgr: None,
                 asc: None,
                 m3: None,
                 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
@@ -1194,6 +1322,12 @@ impl Drop for AsahiPlatformDriverData<'_> {
         #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
         if let Some(m3) = self.m3.as_ref() {
             m3.stop();
+        }
+        if let Some(gpu) = self.legacy.as_ref() {
+            gpu.sleep_unpause();
+        }
+        if let Some(tracking) = self.legacy_pmgr.as_ref() {
+            tracking.stop();
         }
         #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
         if let Some(backend) = self.g14_v27_2.as_ref() {

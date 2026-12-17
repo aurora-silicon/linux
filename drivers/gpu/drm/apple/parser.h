@@ -27,6 +27,14 @@ struct dcp_parse_ctx {
 	bool automatic_1080p180_rgb8;
 	bool ambiguous_180hz;
 	/*
+	 * An external display's ColorElements, serialized, for timings that
+	 * list no ColorModes of their own. Set only by a processor that opts
+	 * in (M3 Max dcpext, firmware 14.7: shared_colors in iomfb_v14_7.c),
+	 * which rebuilds its catalog when either is published or withdrawn.
+	 */
+	const void *shared_colors;
+	u32 shared_colors_len;
+	/*
 	 * The firmware reports an unreported VRR range of the internal panel
 	 * as zero placeholders (dcp_fw_vrr_live()).
 	 */
@@ -244,6 +252,15 @@ struct dimension {
  */
 #define DCP_MAX_TIMING_MODES 1024
 
+/*
+ * The range of a backlight the DCP drives, in nits, as the display's
+ * DisplayAttributes give it (dcp_display_backlight_nits()); a @max_nits of 0
+ * for a display without one.
+ */
+struct dcp_display_backlight {
+	u32 min_nits, max_nits;
+};
+
 int parse(const void *blob, size_t size, struct dcp_parse_ctx *ctx);
 bool dcp_property_complete(const void *blob, size_t received, size_t advertised);
 #if IS_ENABLED(CONFIG_KUNIT)
@@ -277,6 +294,7 @@ int dcp_attributes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *handle,
 u64 dcp_modes_transfer_begin(struct apple_dcp *dcp);
 int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *handle,
 		      u64 generation);
+int dcp_modes_withdraw(struct apple_dcp *dcp, u64 generation);
 
 int parse_array_count(const struct dcp_parse_ctx *handle, u32 *count);
 
@@ -291,6 +309,8 @@ int parse_panel_product_metadata(struct dcp_parse_ctx *handle,
 int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
 			     int *height_mm, bool *backlight_control,
 			     u32 *bl_min, u32 *bl_max);
+struct dcp_display_backlight dcp_display_backlight_nits(bool backlight_control,
+							u32 bl_min, u32 bl_max);
 int parse_epic_service_init(struct dcp_parse_ctx *handle, const char **name,
 			    const char **class, s64 *unit, bool h17p_keys,
 			    bool epic_unit_first);

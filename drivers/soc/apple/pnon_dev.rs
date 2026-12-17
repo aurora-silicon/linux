@@ -30,8 +30,8 @@
 
 use super::*;
 use crate::pnon::{
-    commit_frame_ok, user_op, Outcome, HEADER_LEN, OP_BEGIN_LOCAL, OP_COMMIT_LOCAL, OP_RESET_LOCAL,
-    REQUEST_SIGNATURE, TXN_REQUEST_LEN,
+    commit_frame_ok, header_only_ok, user_op, Outcome, HEADER_LEN, OP_BEGIN_LOCAL, OP_COMMIT_LOCAL,
+    OP_READ_BOOTED_POLICY, OP_READ_OIC, OP_RESET_LOCAL, REQUEST_SIGNATURE, TXN_REQUEST_LEN,
 };
 use crate::scrd::SCRD_ACM_HANDLE_LEN;
 use kernel::ffi::{c_int, c_long, c_uint, c_ulong, c_void};
@@ -167,6 +167,7 @@ fn gate(op: u32, req: &[u8], st: State) -> Result<()> {
         return Err(EBUSY);
     }
     match op {
+        OP_READ_OIC | OP_READ_BOOTED_POLICY if !header_only_ok(req) => Err(EINVAL),
         OP_BEGIN_LOCAL | OP_RESET_LOCAL if req.len() != TXN_REQUEST_LEN => Err(EINVAL),
         OP_COMMIT_LOCAL if !commit_frame_ok(req) => Err(EINVAL),
         OP_BEGIN_LOCAL | OP_RESET_LOCAL | OP_COMMIT_LOCAL if !st.owner => Err(ENOKEY),
@@ -811,12 +812,67 @@ mod tests {
         ] {
             assert!(rewrites_policy_record(op));
         }
-        for op in [0x0b, 0x0d, 0x0e, 0x0f, 0x10, 0x2d, 0x3e, 0x44, 0x3d] {
+        for op in [
+            0x0b,
+            0x0d,
+            0x0e,
+            0x0f,
+            0x10,
+            OP_READ_OIC,
+            0x2d,
+            OP_READ_BOOTED_POLICY,
+            0x3e,
+            0x44,
+            0x3d,
+        ] {
             assert!(!rewrites_policy_record(op));
         }
         // Every operation that carries the owner context rewrites the record.
         for op in USER_OPS {
             assert!(!needs_owner(op) || rewrites_policy_record(op));
+        }
+    }
+
+    #[test]
+    fn oic_and_booted_policy_reads_are_read_only_header_queries() {
+        let none = State::default();
+        let stray = State {
+            stray: true,
+            ..none
+        };
+        for op in [OP_READ_OIC, OP_READ_BOOTED_POLICY] {
+            assert!(!needs_owner(op));
+            assert!(!rewrites_policy_record(op));
+
+            let ok = request(op, HEADER_LEN);
+            assert_eq!(user_op(&ok), Some(op));
+            assert_eq!(gate(op, &ok, none), Ok(()));
+            assert_eq!(gate(op, &ok, stray), Err(EBUSY));
+
+            // Extra trailing bytes or nonzero reserved header words fail closed.
+            let oversized = request(op, HEADER_LEN + 1);
+            assert_eq!(gate(op, &oversized, none), Err(EINVAL));
+
+            let mut dirty = request(op, HEADER_LEN);
+            dirty[8] = 1;
+            assert_eq!(gate(op, &dirty, none), Err(EINVAL));
+
+            // Read-only queries never mutate nonce transaction state.
+            for (cur, signed) in [
+                (TxnState::Idle, false),
+                (TxnState::Open, false),
+                (TxnState::Open, true),
+                (TxnState::Cleanup, false),
+            ] {
+                for outcome in [
+                    Outcome::Reply { result: 0 },
+                    Outcome::Refused(1),
+                    Outcome::NoReply,
+                    Outcome::Malformed,
+                ] {
+                    assert_eq!(next_txn_state(cur, signed, op, outcome), (cur, signed));
+                }
+            }
         }
     }
 }

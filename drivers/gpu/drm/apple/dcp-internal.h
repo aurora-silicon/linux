@@ -14,6 +14,7 @@
 #include <drm/drm_mode.h>
 #include <linux/atomic.h>
 #include <linux/backlight.h>
+#include <linux/bitmap.h>
 #include <linux/device.h>
 #include <linux/ioport.h>
 #include <linux/list.h>
@@ -39,6 +40,7 @@
 #include "dcp-announce.h"
 #include "dcp-color.h"
 #include "dcp-display-metadata.h"
+#include "dcp-prc-cal.h"
 #include "dcp-metadata-epoch.h"
 #include "dcp-180hz.h"
 #include "dcp-refresh.h"
@@ -341,6 +343,8 @@ struct dcp_s2r_layout {
 	u32 disp_streams;
 	/* "pmc-dcp" counts the powered DCPs: T8132 and T8140 only */
 	bool pmc_dcp;
+	/* Firmware 27 power chain from leaf to root: FE, CPU, SYS on T6031. */
+	bool fe_first;
 	/*
 	 * From the device tree (dcp_s2r_layout_from_dt()): only the @*_mask bits of a
 	 * retention word are written, @*_off while off and the value read at probe back on.
@@ -469,8 +473,7 @@ struct apple_dcp_hw_data {
 	/*
 	 * One info line per connection of an external display with its link, sink and mode,
 	 * see dcp_link_report(). With it come a search of every firmware log line and the
-	 * EDID's CRC at get_modes; without it none of the three is done. Cleared at probe on
-	 * every board but the one it has run on (dcp.c, dcp_j714s_ext()).
+	 * EDID's CRC at get_modes; without it none of the three is done.
 	 */
 	bool link_report;
 	/*
@@ -525,10 +528,26 @@ struct apple_dcp_hw_data {
 	 * dcp_v27_early_suspend(). Needs @s2r_layout.
 	 */
 	bool v27_early_stop;
+	/*
+	 * 13.5 firmware S2R stop/restart retains RTKit context and saves/restores
+	 * T8020 DART state across DISP_CPU power-off (dcp_s2r_13_5_t8103_*).
+	 */
+	bool s2r_13_5_retaining_context;
+	/*
+	 * 13.5 firmware supports cold hibernation restart: reuses IOMFB shmem,
+	 * re-enables mailbox RX before RTKit wake, and recommits display/backlight.
+	 */
+	bool hib_restart_13_5;
 	/* Required with @s2r */
 	const struct dcp_s2r_layout *s2r_layout;
-	/* @s2r with derived power words: firmware 27.0 only, off with appledrm.s2r_untested=0 */
-	bool s2r_untested;
+	/* Internal @s2r stop requires firmware 27.0. */
+	bool s2r_v27_only;
+	/*
+	 * If set, firmware 27 may use the static layout for @s2r or @s2r_ext only if
+	 * an available sleep-controller node matching this compatible carries
+	 * apple,sleep-tested (matching sleep.c's per-board gate for .untested SoCs).
+	 */
+	const char *s2r_sleep_tested_compat;
 	/*
 	 * @s2r without a secure mailbox: the SoC's ADT has no dcp-exclave-mailbox (T8142, on
 	 * firmware 27.0 and 27.2.1), so there is no secure port to idle before the IOP.
@@ -591,16 +610,14 @@ struct apple_dcp_hw_data {
 	/*
 	 * Firmware 27 static-frame idle caching ("replay"): enabled only on
 	 * shared hardware profiles where active replay (state 4) has been
-	 * verified. Firmware on other platforms (such as T6050) can accept
-	 * applyProperty(138, 2) and swap_intent = 8 into setup state 2 with
-	 * periodic refreshes and zero transitions to active replay state 4,
-	 * allocating a cache surface and retaining a live session without
-	 * obtaining replay.
+	 * verified; unverified profiles can sit in setup state 2 with a live
+	 * session and no transitions to active replay.
 	 */
 	bool v27_idle_cache;
 	/*
-	 * Qualified for DRM_FORMAT_MOD_APPLE_INTERCHANGE scanout on
-	 * DCP_FIRMWARE_H17P profiles. Other H17P targets stay linear-only
+	 * Qualified for single-surface DRM_FORMAT_MOD_APPLE_INTERCHANGE
+	 * scanout on DCP_FIRMWARE_H17P profiles; see
+	 * dcp_supports_interchange(). Other H17P targets stay linear-only
 	 * until qualified on hardware.
 	 */
 	bool supports_interchange;
@@ -1293,6 +1310,23 @@ struct apple_dcp {
 	 * power off and sleep clear it.
 	 */
 	bool panel_curve_checked;
+	/*
+	 * Panel refresh compensation (PRC) calibration state for firmware 27
+	 * mini-LED panels. prc_cal is loaded from firmware storage when
+	 * available and uploaded via A119 ahead of display power-on; when no
+	 * calibration file is present, runtime property 114 is cleared instead.
+	 */
+	struct mutex prc_cal_lock;
+	struct delayed_work prc_cal_load_work;
+	struct dcp_prc_cal *prc_cal;
+	struct dcp_iomfb_set_block_req *prc_start_req;
+	u32 prc_start_idx;
+	u8 prc_cal_retries;
+	bool prc_cal_work_initialized;
+	bool prc_cal_work_scheduled;
+	bool prc_cal_checked_running;
+	bool prc_cal_uploaded;
+	bool prc_disabled_in_fw;
 	/*
 	 * EDR headroom the panel was last given, x1000 (0: not in use), the
 	 * SDR white in nits it was given for, and a power off since, after
@@ -2231,6 +2265,7 @@ int iomfb_opaque_x_state(struct apple_dcp *dcp);
 int iomfb_enqueue_opaque_x(struct apple_dcp *dcp);
 void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 			enum dcp_firmware_version fw_compat);
+int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp);
 #endif
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
@@ -2240,7 +2275,6 @@ int iomfb_test_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 			    const struct dcp_method_entry *call, u32 in_len,
 			    u32 out_len, void *data, dcp_callback_t cb,
 			    void *cookie, bool unwind_on_err);
-int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp);
 struct dcp_swap_v13_3;
 void iomfb_test_edr_prepare_v13_5(struct apple_dcp *dcp,
 				  struct dcp_swap_v13_3 *swap,
@@ -2345,11 +2379,59 @@ static inline bool dcp_vrr_live_armed(struct apple_dcp *dcp)
 	return READ_ONCE(dcp->vrr_enabled) && dcp_vrr_live(dcp);
 }
 
-static inline bool dcp_v27_idle_cache_supported(struct apple_dcp *dcp)
+#define DCP_IOMFB_BLOCK_MAX_DATA	4096U
+
+/* The arguments the IOMFB block get and set calls both start with. */
+struct dcp_iomfb_block_args {
+	__le64 task;
+	__le32 block_type;
+	__le32 block_index;
+	__le64 params[8];
+	__le32 param_count;
+} __packed;
+
+struct dcp_iomfb_set_block_req {
+	struct dcp_iomfb_block_args args;
+	u8 data[DCP_IOMFB_BLOCK_MAX_DATA];
+	__le64 data_size;
+	u8 reserved[16];
+} __packed;
+
+static_assert(sizeof(struct dcp_iomfb_set_block_req) == 0x106c);
+static_assert(offsetof(struct dcp_iomfb_set_block_req, data_size) == 0x1054);
+
+int dcp_v27_load_prc_cal(struct apple_dcp *dcp);
+void dcp_v27_prc_cal_load_work(struct work_struct *work);
+int dcp_v27_upload_prc_cal(struct apple_dcp *dcp);
+int dcp_v27_upload_prc_cal_locked(struct apple_dcp *dcp, bool during_wake);
+void iomfb_v27_prc_restarted(struct apple_dcp *dcp);
+
+static inline bool dcp_v27_prc_cal_needed(const struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-	       dcp->hw.v27_idle_cache && dcp->main_display &&
-	       dcp_has_panel(dcp);
+	       dcp->hw.v27_idle_cache && !dcp->external &&
+	       dcp->panel.has_mini_led && dcp->v27_methods &&
+	       iomfb_v27_prc_property(dcp->v27_methods);
+}
+
+static inline u32 dcp_v27_prc_property(const struct apple_dcp *dcp)
+{
+	if (!dcp_v27_prc_cal_needed(dcp) || !dcp->v27_methods ||
+	    !dcp->v27_methods[dcpep_pipe_set_352].tag[0])
+		return 0;
+	return iomfb_v27_prc_property(dcp->v27_methods);
+}
+
+static inline bool dcp_v27_idle_cache_supported(struct apple_dcp *dcp)
+{
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 ||
+	    !dcp->hw.v27_idle_cache || !dcp->main_display ||
+	    !dcp_has_panel(dcp))
+		return false;
+	if (dcp->panel.has_mini_led &&
+	    !READ_ONCE(dcp->prc_cal_uploaded) && !dcp_v27_prc_property(dcp))
+		return false;
+	return true;
 }
 
 /*
@@ -2364,6 +2446,43 @@ static inline bool dcp_v27_blm_settle_supported(struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 	       dcp->main_display && dcp->panel.has_mini_led;
+}
+
+/*
+ * Disable firmware 27 panel refresh compensation when calibration tables have
+ * not been uploaded to DCP: leaving compensation enabled without calibration
+ * keeps static-frame idle caching in setup state 2 instead of entering active
+ * replay state 4.
+ */
+static inline bool dcp_v27_idle_cache_disable_prc(const struct apple_dcp *dcp)
+{
+	return !READ_ONCE(dcp->prc_cal_uploaded) && dcp_v27_prc_property(dcp);
+}
+
+/*
+ * Return whether an A352 PRC property update is needed ahead of display
+ * power-on, and the value to write:
+ * - calibration uploaded after PRC was previously disabled -> write 1
+ * - calibration not uploaded on a verified build -> write 0
+ * - calibration already active or build unverified -> no write needed
+ */
+static inline bool dcp_v27_prc_poweron_update(const struct apple_dcp *dcp,
+					      u32 *prop_id, u32 *val)
+{
+	u32 id = dcp_v27_prc_property(dcp);
+
+	if (!id)
+		return false;
+	if (READ_ONCE(dcp->prc_cal_uploaded)) {
+		if (!READ_ONCE(dcp->prc_disabled_in_fw))
+			return false;
+		*prop_id = id;
+		*val = 1;
+		return true;
+	}
+	*prop_id = id;
+	*val = 0;
+	return true;
 }
 
 static inline bool dcp_v27_idle_work_supported(struct apple_dcp *dcp)
@@ -2463,8 +2582,7 @@ static inline bool dcp_ext_dptx_607(const struct apple_dcp *dcp)
 /*
  * A fixed DP2HDMI output whose connect needs no link configuration: the
  * 13.5 firmware never sends one for it, and a session a boot stage handed
- * over has a link it already trained (dcp_dptx_connect_raw()). Such a
- * connect also copes with a converter that is still booting.
+ * over has a link it already trained (dcp_dptx_connect_raw()).
  */
 static inline bool dcp_dp2hdmi_link_optional(struct apple_dcp *dcp)
 {
@@ -2486,6 +2604,26 @@ static inline bool dcp_surface_element_geometry(const struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 ||
 	       dcp->hw.surface_element_geometry;
+}
+
+/*
+ * Whether this DCP may advertise DRM_FORMAT_MOD_APPLE_INTERCHANGE on its
+ * scanout planes. Non-H17P profiles support Interchange across multi-surface
+ * swaps (bounded by zpos <= 1 in apple_probe_per_dcp()). On H17P firmware
+ * (DCP_FIRMWARE_H17P), submitting any second swap surface (such as the
+ * reserved capture indicator slot) over an Interchange primary surface
+ * triggers a per-frame display FIFO underrun (LTR monitor FIFO level 0) that
+ * blanks most of the panel. Restrict H17P Interchange to single-surface
+ * pipelines that opt in via hw.supports_interchange.
+ */
+static inline bool dcp_supports_interchange(const struct apple_dcp *dcp)
+{
+	if (dcp->fw_compat != DCP_FIRMWARE_H17P)
+		return true;
+	if (dcp->camera_ind.has_surf ||
+	    bitmap_weight(dcp->iomfb_surfaces, DCP_MAX_PLANES) > 1)
+		return false;
+	return dcp->hw.supports_interchange;
 }
 
 /*
