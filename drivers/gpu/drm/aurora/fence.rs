@@ -430,6 +430,8 @@ struct StampEntry {
     fw_times: FwTimes,
     kick: u64,
     published: u64,
+    /// Monotonic timestamp (`now_ns`) when the entry was committed to the slot.
+    published_ns: u64,
     unstarted_at_restart: bool,
     qos: [QosOwner; 2],
     qos_owners: u8,
@@ -465,6 +467,7 @@ impl StampEntry {
             fw_times: FwTimes::None,
             kick: 0,
             published: 0,
+            published_ns: 0,
             unstarted_at_restart: false,
             qos: [QosOwner::NONE; 2],
             qos_owners: 0,
@@ -801,6 +804,26 @@ pub(crate) struct StampSlot {
     running_mark: AtomicU64,
     newest_executed: AtomicU64,
     heavy_run: AtomicU8,
+    /// EWMA of recent retired compute execution duration in microseconds (50% step,
+    /// stock `QueueState::compute_ewma_us`, linux#5575 / linux#5589).
+    compute_ewma_us: AtomicU32,
+}
+
+/// Update a queue's compute execution duration EWMA (microseconds) using stock's symmetric 50%
+/// step clamped to `1..=100_000` us (`QueueState::note_compute_us`, g16/queue.rs).
+pub(crate) const fn note_compute_ewma_us(prev: u32, us: u32) -> u32 {
+    let clamped = if us < 1 {
+        1
+    } else if us > 100_000 {
+        100_000
+    } else {
+        us
+    };
+    if prev == 0 {
+        clamped
+    } else {
+        prev.saturating_add(clamped) / 2
+    }
 }
 
 const SIBLING_EXECUTION_TICKS: u64 = 100_000 * COMMAND_TIMESTAMP_HZ / 1_000_000_000;
@@ -882,7 +905,18 @@ impl StampSlot {
             running_mark: AtomicU64::new(0),
             newest_executed: AtomicU64::new(0),
             heavy_run: AtomicU8::new(0),
+            compute_ewma_us: AtomicU32::new(0),
         })
+    }
+
+    /// Recent retired compute execution duration EWMA in microseconds (0 before any completion).
+    pub(crate) fn compute_ewma_us(&self) -> u32 {
+        self.compute_ewma_us.load(Ordering::Relaxed)
+    }
+
+    /// Monotonic timestamp (`now_ns`) when this slot last retired a command (0 before any).
+    pub(crate) fn retired_at_ns(&self) -> u64 {
+        self.retired_at_ns.load(Ordering::Relaxed)
     }
 
     pub(crate) fn ended_fence(&self, err: Error) -> Result<Fence> {
@@ -1020,6 +1054,7 @@ impl StampSlot {
                 fw_times,
                 kick: 0,
                 published: PUBLICATIONS.fetch_add(1, Ordering::Relaxed) + 1,
+                published_ns: now_ns(),
                 unstarted_at_restart: false,
                 qos: [QosOwner::NONE; 2],
                 qos_owners: 0,
@@ -1848,6 +1883,30 @@ impl StampSlot {
                     };
                     if let Some((start, end)) = pass {
                         on_pass(start, end);
+                    }
+                    if is_compute {
+                        let dur_us = match pass {
+                            Some((start, end)) => {
+                                (shim::counter_to_ns(end - start, shim::timer_freq()) / 1000)
+                                    .min(u64::from(u32::MAX)) as u32
+                            }
+                            None => {
+                                let started = inner.ring[idx]
+                                    .published_ns
+                                    .max(self.retired_at_ns.load(Ordering::Relaxed));
+                                if started != 0 {
+                                    (now_ns().saturating_sub(started) / 1000)
+                                        .min(u64::from(u32::MAX)) as u32
+                                } else {
+                                    0
+                                }
+                            }
+                        };
+                        if dur_us != 0 {
+                            let prev = self.compute_ewma_us.load(Ordering::Relaxed);
+                            self.compute_ewma_us
+                                .store(note_compute_ewma_us(prev, dur_us), Ordering::Relaxed);
+                        }
                     }
                 }
                 if failed.is_none()

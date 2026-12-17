@@ -6399,7 +6399,7 @@ impl Queue {
             Err(e) => self.fw.published_or_lost(Err(e), "compute doorbell refused"),
         }
         pipe.registered = true;
-        self.fw.classic_note_compute(self.vm.id, fence.clone(), classic_rt);
+        self.fw.classic_note_compute(self.vm.id, fence.clone(), classic_rt, &self.stamp_slot);
         *manager_freed = match unit {
             Some(k) => self.fw.classic_scs_bind(k, &manager, &fence),
             None => self.fw.classic_base_bind(&manager, &fence),
@@ -8529,8 +8529,10 @@ impl Queue {
                         };
                         let claim = if is_compute {
                             let pipe = shim::fence_context_seqno(self.failed.raw()).0;
-                            match self.fw.classic_begin_compute(self.vm.id, pipe, turn, classic_rt)
-                            {
+                            match self.fw.classic_begin_compute(
+                                self.vm.id, pipe, turn, classic_rt,
+                                self.stamp_slot.compute_ewma_us(),
+                            ) {
                                 Ok(c) => c,
                                 Err(e) => {
                                     if e == ENOMEM && head.is_some() { stamp_nowait_oom = true; }

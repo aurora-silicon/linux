@@ -242,10 +242,17 @@ void aurora_shim_userptr_unpin(struct device *dev, struct page **pages,
 			       unsigned long nr_pages, struct sg_table *sgt,
 			       bool readonly, struct mm_struct *mm);
 struct aurora_sg_cursor;
+struct aurora_sg_seek_cache;
 int aurora_shim_sg_cursor_init(struct aurora_sg_cursor *c, struct sg_table *sgt,
 			       size_t start, size_t count);
+int aurora_shim_sg_cursor_init_indexed(struct aurora_sg_cursor *c,
+				       struct aurora_sg_seek_cache *cache,
+				       struct sg_table *sgt,
+				       size_t start, size_t count);
+void aurora_shim_sg_seek_cache_free(struct aurora_sg_seek_cache *cache);
 void aurora_shim_sg_cursor_fill(struct aurora_sg_cursor *c, u64 *out, size_t n);
 int aurora_shim_sg_cursor_selftest(void);
+int aurora_shim_sg_seek_index_selftest(void);
 void aurora_shim_gem_set_ro_mmap(struct drm_gem_object *obj);
 int aurora_shim_vma_allow(struct drm_gem_object *obj, struct drm_file *file);
 void aurora_shim_vma_revoke(struct drm_gem_object *obj, struct drm_file *file);
@@ -4094,6 +4101,209 @@ int aurora_shim_sg_cursor_selftest(void)
 	}
 	if (!ret && aurora_shim_sg_cursor_init(&c, &sgt, 0, 7) != -EINVAL)
 		ret = 8;
+	sg_free_table(&sgt);
+	return ret;
+}
+
+/*
+ * Lazy O(log n) cumulative segment-end index for repeated nonzero seeks into a
+ * multi-segment sg_table (linux#5438). Mirrored by shim.rs SgSeekCache.
+ */
+struct aurora_sg_seek_cache {
+	struct sg_table *sgt;
+	struct scatterlist **sgs;
+	u64 *ends;
+	unsigned int nents;
+	unsigned int indexed;
+	u64 prefix_bytes;
+	u64 total_bytes;
+	u8 nonzero_seeks;
+};
+
+void aurora_shim_sg_seek_cache_free(struct aurora_sg_seek_cache *cache)
+{
+	if (!cache)
+		return;
+	kvfree(cache->sgs);
+	kvfree(cache->ends);
+	memset(cache, 0, sizeof(*cache));
+}
+
+static void aurora_sg_seek_build(struct aurora_sg_seek_cache *cache,
+				 struct sg_table *sgt)
+{
+	struct scatterlist **sgs;
+	u64 *ends;
+	struct scatterlist *sg;
+	unsigned int i, indexed = 0;
+	u64 seen = 0, prefix = 0;
+	bool valid_prefix = true;
+
+	if (!sgt || sgt->nents <= 1)
+		return;
+
+	sgs = kvcalloc(sgt->nents, sizeof(*sgs), GFP_KERNEL_ACCOUNT);
+	if (!sgs)
+		return;
+	ends = kvcalloc(sgt->nents, sizeof(*ends), GFP_KERNEL_ACCOUNT);
+	if (!ends) {
+		kvfree(sgs);
+		return;
+	}
+
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		u64 len = sg_dma_len(sg);
+
+		if (valid_prefix &&
+		    (len == 0 || !IS_ALIGNED(len, PAGE_SIZE) ||
+		     len > U64_MAX - seen)) {
+			valid_prefix = false;
+		}
+		if (len > U64_MAX - seen) {
+			seen = U64_MAX;
+		} else {
+			seen += len;
+		}
+		if (valid_prefix) {
+			sgs[indexed] = sg;
+			ends[indexed] = seen;
+			indexed++;
+			prefix = seen;
+		}
+	}
+
+	cache->sgt = sgt;
+	cache->sgs = sgs;
+	cache->ends = ends;
+	cache->nents = sgt->nents;
+	cache->indexed = indexed;
+	cache->prefix_bytes = prefix;
+	cache->total_bytes = seen;
+}
+
+int aurora_shim_sg_cursor_init_indexed(struct aurora_sg_cursor *c,
+				       struct aurora_sg_seek_cache *cache,
+				       struct sg_table *sgt,
+				       size_t start, size_t count)
+{
+	u64 skip, need;
+	unsigned int lo, hi;
+
+	if (!sgt || !count)
+		return -EINVAL;
+
+	/* Fast paths: zero-offset, single-segment, or no cache stay allocation-free. */
+	if (!cache || start == 0 || sgt->nents <= 1)
+		return aurora_shim_sg_cursor_init(c, sgt, start, count);
+
+	if (cache->sgt != sgt || cache->nents != sgt->nents) {
+		aurora_shim_sg_seek_cache_free(cache);
+		cache->sgt = sgt;
+		cache->nents = sgt->nents;
+	}
+
+	/* Keep the first nonzero seek linear without index allocation. */
+	if (!cache->ends) {
+		if (!cache->nonzero_seeks) {
+			cache->nonzero_seeks = 1;
+			return aurora_shim_sg_cursor_init(c, sgt, start, count);
+		}
+		aurora_sg_seek_build(cache, sgt);
+		if (!cache->ends)
+			return aurora_shim_sg_cursor_init(c, sgt, start, count);
+	}
+
+	if (start > (size_t)(U64_MAX >> PAGE_SHIFT) ||
+	    count > (size_t)(U64_MAX >> PAGE_SHIFT) - start)
+		return -EINVAL;
+	skip = (u64)start * PAGE_SIZE;
+	need = ((u64)start + count) * PAGE_SIZE;
+
+	if (need > cache->total_bytes)
+		return -EINVAL;
+
+	if (cache->indexed > 0 && skip < cache->prefix_bytes) {
+		lo = 0;
+		hi = cache->indexed;
+		while (lo < hi) {
+			unsigned int mid = lo + (hi - lo) / 2;
+
+			if (cache->ends[mid] <= skip)
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+		c->sg = cache->sgs[lo];
+		c->left = cache->nents - lo;
+		c->off = skip - (lo ? cache->ends[lo - 1] : 0);
+		return 0;
+	}
+
+	/* Past the valid prefix: fall back to linear scan for identical error semantics. */
+	return aurora_shim_sg_cursor_init(c, sgt, start, count);
+}
+
+int aurora_shim_sg_seek_index_selftest(void)
+{
+	struct sg_table sgt;
+	struct aurora_sg_seek_cache cache = {};
+	struct aurora_sg_cursor c_idx, c_lin;
+	struct scatterlist *sg;
+	const unsigned int segs = 32;
+	unsigned int i, total_pages = 0;
+	u64 addr_idx, addr_lin;
+	int ret = 0;
+
+	if (sg_alloc_table(&sgt, segs, GFP_KERNEL))
+		return -ENOMEM;
+
+	for_each_sg(sgt.sgl, sg, segs, i) {
+		unsigned int np = (i % 4) + 1;
+
+		sg_dma_address(sg) = (u64)(i + 1) * SZ_1G;
+		sg_dma_len(sg) = np * PAGE_SIZE;
+		total_pages += np;
+	}
+	sgt.nents = segs;
+
+	/* Zero-offset seek must NOT allocate index. */
+	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 0, 1) || cache.ends) {
+		ret = 1;
+		goto out;
+	}
+	/* First nonzero seek must stay linear (no index yet). */
+	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 1, 1) || cache.ends) {
+		ret = 2;
+		goto out;
+	}
+	/* Second nonzero seek lazily builds the index covering all 32 segments. */
+	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 2, 1) ||
+	    !cache.ends || cache.indexed != segs) {
+		ret = 3;
+		goto out;
+	}
+	/* Verify exact equivalence with linear cursor across every single page offset. */
+	for (i = 0; i < total_pages; i++) {
+		if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, i, 1) ||
+		    aurora_shim_sg_cursor_init(&c_lin, &sgt, i, 1)) {
+			ret = 10 + (int)i;
+			goto out;
+		}
+		aurora_shim_sg_cursor_fill(&c_idx, &addr_idx, 1);
+		aurora_shim_sg_cursor_fill(&c_lin, &addr_lin, 1);
+		if (addr_idx != addr_lin) {
+			ret = 1000 + (int)i;
+			goto out;
+		}
+	}
+	/* Out-of-range request must return -EINVAL. */
+	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, total_pages, 1) != -EINVAL) {
+		ret = 4;
+		goto out;
+	}
+
+out:
+	aurora_shim_sg_seek_cache_free(&cache);
 	sg_free_table(&sgt);
 	return ret;
 }
