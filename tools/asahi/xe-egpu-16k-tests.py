@@ -47,7 +47,7 @@ def mutate(code, name):
         return code.replace(old, new, 1)
     if name == "drop-dumb-nonposted-sys":
         old = "flags |= XE_BO_FLAG_SYSTEM;"
-        new = "/* mutated: drop system fallback */"
+        new = "; /* mutated: drop system fallback */"
         assert old in code
         return code.replace(old, new, 1)
     if name == "dg2-force-probe-always":
