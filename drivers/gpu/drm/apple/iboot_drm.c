@@ -211,7 +211,9 @@ static const struct iboot_color_mode *iboot_find_color(struct dcp_iboot *ib)
 
 static bool iboot_has_usable_modes(struct dcp_iboot *ib)
 {
-	if (!iboot_find_color(ib))
+	const struct iboot_color_mode *c = iboot_find_color(ib);
+
+	if (!c || le32_to_cpu(c->bpp) > 32)
 		return false;
 
 	for (unsigned int i = 0; i < ib->nr_tmodes; i++) {
@@ -2071,7 +2073,7 @@ struct iboot_hdmi_test_state {
 	int audio_idle_ret;
 	int rtkit_stop_ret;
 	struct iboot_timing_mode tmode;
-	struct iboot_color_mode cmode;
+	struct iboot_color_mode cmodes[2];
 	unsigned int nr_tmodes;
 	unsigned int nr_cmodes;
 	unsigned int phy_activates;
@@ -2160,7 +2162,7 @@ static int iboot_hdmi_stub_get_modes(struct dcp_iboot *ib)
 	if (st->get_modes_ret)
 		return st->get_modes_ret;
 	ib->tmodes = &st->tmode;
-	ib->cmodes = &st->cmode;
+	ib->cmodes = st->cmodes;
 	ib->nr_tmodes = st->nr_tmodes;
 	ib->nr_cmodes = st->nr_cmodes;
 	return 0;
@@ -2246,8 +2248,8 @@ iboot_hdmi_test_setup(struct kunit *test, const char *name,
 	st->tmode.width = cpu_to_le32(1920);
 	st->tmode.height = cpu_to_le32(1080);
 	st->tmode.fps = cpu_to_le32(60 << 16);
-	st->cmode.valid = cpu_to_le32(1);
-	st->cmode.bpp = cpu_to_le32(24);
+	st->cmodes[0].valid = cpu_to_le32(1);
+	st->cmodes[0].bpp = cpu_to_le32(24);
 	st->nr_tmodes = 1;
 	st->nr_cmodes = 1;
 
@@ -2257,7 +2259,7 @@ iboot_hdmi_test_setup(struct kunit *test, const char *name,
 	ib->disp.phy = &iboot_hdmi_test_phy_ops;
 	ib->scan[0].size = 32 * 1024 * 1024;
 	ib->tmodes = &st->tmode;
-	ib->cmodes = &st->cmode;
+	ib->cmodes = st->cmodes;
 	/* Non-NULL sentinel; redirected via iboot_hpd_gpio_value(). */
 	ib->disp.hpd_gpio = (struct gpio_desc *)st;
 	ib->pending = -1;
@@ -2398,7 +2400,7 @@ static void iboot_test_hdmi_slow_sink_recovery(struct kunit *test)
 	 */
 	ib->disp.hpd = 0;
 	ib->hdmi_link_needs_recovery = true;
-	st->cmode.valid = 0;
+	st->cmodes[0].valid = 0;
 	i = st->reprobe_schedules;
 	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, true),
 			connector_status_disconnected);
@@ -2408,7 +2410,7 @@ static void iboot_test_hdmi_slow_sink_recovery(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ib->nr_cmodes, 0U);
 	KUNIT_EXPECT_EQ(test, st->reprobe_schedules, i + 1);
 
-	st->cmode.valid = cpu_to_le32(1);
+	st->cmodes[0].valid = cpu_to_le32(1);
 	ib->hdmi_reprobe_time = jiffies - IBOOT_HDMI_REPROBE_DELAY - 1;
 	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
 			connector_status_connected);
@@ -2454,6 +2456,48 @@ static void iboot_test_hdmi_slow_sink_recovery(struct kunit *test)
 			connector_status_connected);
 	KUNIT_EXPECT_FALSE(test, ib->hdmi_link_needs_recovery);
 	KUNIT_EXPECT_EQ(test, ib->nr_tmodes, 1U);
+
+	/*
+	 * 2e. Deep-color-only reply (> 32 bpp) stays pending and retries on
+	 * unchanged HPD until a <= 32 bpp color arrives.
+	 */
+	ib->disp.hpd = 0;
+	ib->hdmi_link_needs_recovery = true;
+	st->cmodes[0].valid = cpu_to_le32(1);
+	st->cmodes[0].bpp = cpu_to_le32(36);
+	st->nr_cmodes = 1;
+	i = st->reprobe_schedules;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, true),
+			connector_status_disconnected);
+	KUNIT_EXPECT_EQ(test, ib->disp.hpd, 1);
+	KUNIT_EXPECT_TRUE(test, ib->hdmi_link_needs_recovery);
+	KUNIT_EXPECT_EQ(test, ib->nr_tmodes, 0U);
+	KUNIT_EXPECT_EQ(test, ib->nr_cmodes, 0U);
+	KUNIT_EXPECT_EQ(test, st->reprobe_schedules, i + 1);
+
+	st->cmodes[0].bpp = cpu_to_le32(24);
+	ib->hdmi_reprobe_time = jiffies - IBOOT_HDMI_REPROBE_DELAY - 1;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_connected);
+	KUNIT_EXPECT_FALSE(test, ib->hdmi_link_needs_recovery);
+	KUNIT_EXPECT_NOT_NULL(test, iboot_find_color(ib));
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(iboot_find_color(ib)->bpp), 24U);
+
+	/* 2f. Mixed color list (36 bpp + 24 bpp) selects 24 bpp and connects. */
+	ib->disp.hpd = 0;
+	ib->hdmi_link_needs_recovery = true;
+	st->cmodes[0].valid = cpu_to_le32(1);
+	st->cmodes[0].bpp = cpu_to_le32(36);
+	st->cmodes[1].valid = cpu_to_le32(1);
+	st->cmodes[1].bpp = cpu_to_le32(24);
+	st->nr_cmodes = 2;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, true),
+			connector_status_connected);
+	KUNIT_EXPECT_FALSE(test, ib->hdmi_link_needs_recovery);
+	KUNIT_EXPECT_NOT_NULL(test, iboot_find_color(ib));
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(iboot_find_color(ib)->bpp), 24U);
+	st->cmodes[0].bpp = cpu_to_le32(24);
+	st->nr_cmodes = 1;
 
 	/* 3. Physical HPD low while recovery is pending still releases the link. */
 	ib->disp.hpd = 0;
