@@ -196,6 +196,8 @@ static const struct {
 #define PS_APCIE_GP		0x100
 #define PS_APCIE_SYS_GP		0x390
 #define GP_PIN_DATA		BIT(0)
+#define APCIE_PORT_PHY_REFCLKCGEN	(BIT(30) | BIT(31))
+#define T6040_L2_WAIT_US	50000
 /* The PMC's DCP voters: the count of DCPs powered (+0) and a second voter (+4), both 0 at sleep */
 #define PMC_DCP_SIZE		12
 
@@ -303,6 +305,7 @@ struct t6040_sleep {
 	void __iomem *gp_pins;
 	int gp_perst[T6040_GP_PORTS];
 	bool gp_perst_low[T6040_GP_PORTS];
+	bool gp_perst_on_ap;
 	void __iomem *spmi0;
 	void __iomem *spmi_a0;
 	void __iomem *mastermini;
@@ -1494,14 +1497,23 @@ static void t6040_gp_port_stop(struct t6040_sleep *s, int p)
 					      !(val & APCIE_PORT_L2_BUSY), 10,
 					      APCIE_PORT_STOP_US))
 			s->poll_timeouts++;
+		if (readl_poll_timeout_atomic(port + APCIE_PORT_LINKSTS, val,
+					      val & SLEEP_PCIE_PORT_LINKSTS_L2, 10,
+					      T6040_L2_WAIT_US))
+			s->poll_timeouts++;
 	}
 	if (s->gp_pins && s->gp_perst[p] >= 0) {
 		void __iomem *reg = s->gp_pins + 4 * s->gp_perst[p];
 
 		val = readl(reg);
-		writel(s->gp_perst_low[p] ? val & ~GP_PIN_DATA : val | GP_PIN_DATA, reg);
+		val = s->gp_perst_low[p] ? (val & ~GP_PIN_DATA) : (val | GP_PIN_DATA);
+		writel(val, reg);
+		if (s->gp_perst_on_ap && s->core && s->core->pins_saved_valid &&
+		    s->gp_perst[p] < s->core->npins &&
+		    !test_bit(s->gp_perst[p], s->core->pins_skip))
+			s->core->pins_saved[s->gp_perst[p]] = val;
 	}
-	writel(readl(phy) & ~APCIE_PORT_PHY_LINK, phy);
+	writel(readl(phy) & ~APCIE_PORT_PHY_REFCLKCGEN, phy);
 	/* PERST# held for 1 ms (CEM T_PERST is at least 100 us), as T8140's port stop does. */
 	udelay(T6040_PERST_HOLD_US);
 	/* The guard bit around the PERST write, as T8140's port stop in sleep.c sets it. */
@@ -1611,7 +1623,7 @@ static void t6040_gp_pcie_clk(struct t6040_sleep *s)
 			udelay(1);
 		}
 		writel(readl(phy) | (cfg & (APCIE_PORT_PHY_EN0 | APCIE_PORT_PHY_EN1)), phy);
-		writel(readl(phy) | (cfg & APCIE_PORT_PHY_LINK), phy);
+		writel(readl(phy) | (cfg & APCIE_PORT_PHY_REFCLKCGEN), phy);
 		writel((readl(port + APCIE_PORT_APPCLK) & ~appclk) | (app & appclk),
 		       port + APCIE_PORT_APPCLK);
 		/*
@@ -2103,6 +2115,11 @@ static void t6040_sleep_map_gp(struct t6040_sleep *s)
 		of_node_put(args.np);
 	}
 	if (pins) {
+		struct device_node *ap_pins = of_parse_phandle(s->dev->of_node,
+							       "apple,pinctrl", 0);
+
+		s->gp_perst_on_ap = ap_pins && ap_pins == pins;
+		of_node_put(ap_pins);
 		if (!of_address_to_resource(pins, 0, &res))
 			s->gp_pins = t6040_ioremap_np(s->dev, res.start, resource_size(&res));
 		of_node_put(pins);
