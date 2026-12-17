@@ -4,7 +4,7 @@
 Build-time forbidden-instruction scanner for Apple Silicon GL2 page-table
 monitor kernels (CONFIG_ARM64_APPLE_GL2_PTMON).
 
-Mirrors the 44 FORBID rules from Aura's gl2_pt_insn_scan.c and scans every
+Mirrors all 66 FORBID rules from Aura's gl2_pt_insn_scan.c and scans every
 4-byte word in the vmlinux regions that remain mapped executable in
 swapper_pg_dir when GL2_PT_OP_ADOPT runs:
 
@@ -41,61 +41,85 @@ def enc_sys(op1, crn, crm, op2):
     return enc_msr(1, op1, crn, crm, op2)
 
 
-# Exact 44 FORBID rules from Aura src/gl2_pt_insn_scan.c
+# Exact 66 FORBID rules from Aura src/gl2_pt_insn_scan.{h,c}
 FORBID_RULES = [
-    # Apple SPRR and GL2/GXF control registers
-    (2,  "APPLE_GXF_CONFIG",   enc_msr(3, 6, 15, 1, 2)),
-    (3,  "APPLE_SPRR_USER",    enc_msr(3, 6, 15, 1, 5)),
-    (5,  "APPLE_SPRR_UMASK0",  enc_msr(3, 6, 15, 3, 0)),
-    (6,  "APPLE_GXF_STATUS",   enc_msr(3, 6, 15, 8, 0)),
-    (7,  "APPLE_GXF_ENTER",    enc_msr(3, 6, 15, 8, 1)),
-    (8,  "APPLE_GXF_ABORT",    enc_msr(3, 6, 15, 8, 2)),
-    (9,  "APPLE_VBAR_GL1",     enc_msr(3, 6, 15, 10, 2)),
+    # SPRR, GXF, and GL-banked control registers (op0=3, op1=6/4, CRn=15)
+    (2,  "APPLE_GXF_CONFIG",      enc_msr(3, 6, 15, 1, 2)),
+    (3,  "APPLE_SPRR_USER",       enc_msr(3, 6, 15, 1, 5)),
+    (5,  "APPLE_SPRR_UMASK0",     enc_msr(3, 6, 15, 3, 0)),
+    (6,  "APPLE_GXF_STATUS",      enc_msr(3, 6, 15, 8, 0)),
+    (7,  "APPLE_GXF_ENTER",       enc_msr(3, 6, 15, 8, 1)),
+    (8,  "APPLE_GXF_ABORT",       enc_msr(3, 6, 15, 8, 2)),
+    (9,  "APPLE_VBAR_GL1",        enc_msr(3, 6, 15, 10, 2)),
+    # GL1/GL12-banked stack pointer and exception/fault context
+    (10, "APPLE_SP_GL12",         enc_msr(3, 6, 15, 10, 0)),
+    (11, "APPLE_TPIDR_GL1",       enc_msr(3, 6, 15, 10, 1)),
+    (12, "APPLE_SPSR_GL1",        enc_msr(3, 6, 15, 10, 3)),
+    (13, "APPLE_ASPSR_GL1",       enc_msr(3, 6, 15, 10, 4)),
+    (14, "APPLE_ESR_GL1",         enc_msr(3, 6, 15, 10, 5)),
+    (15, "APPLE_ELR_GL1",         enc_msr(3, 6, 15, 10, 6)),
+    (16, "APPLE_FAR_GL1",         enc_msr(3, 6, 15, 10, 7)),
+    (17, "APPLE_VBAR_GL12",       enc_msr(3, 6, 15, 9, 2)),
+    (18, "APPLE_SPSR_GL12",       enc_msr(3, 6, 15, 9, 3)),
+    (19, "APPLE_ASPSR_GL12",      enc_msr(3, 6, 15, 9, 4)),
+    (20, "APPLE_ESR_GL12",        enc_msr(3, 6, 15, 9, 5)),
+    (21, "APPLE_ELR_GL12",        enc_msr(3, 6, 15, 9, 6)),
+    (22, "APPLE_FAR_GL12",        enc_msr(3, 6, 15, 9, 7)),
+    (23, "APPLE_AFSR1_GL1",       enc_msr(3, 6, 15, 0, 1)),
+    (24, "APPLE_AFSR1_GL12",      enc_msr(3, 6, 15, 0, 3)),
+    # GXF/SPRR EL12/EL02 aliases and SPR/hypervisor lockdown controls
+    (25, "APPLE_GXF_ENTER_EL12",  enc_msr(3, 6, 15, 15, 2)),
+    (26, "APPLE_GXF_ABORT_EL12",  enc_msr(3, 6, 15, 15, 3)),
+    (27, "APPLE_SPRR_PERM_EL12",  enc_msr(3, 6, 15, 15, 7)),
+    (28, "APPLE_SPRR_PERM_EL02",  enc_msr(3, 4, 15, 5, 2)),
+    (29, "APPLE_SPR_LOCKDOWN_EL2", enc_msr(3, 4, 15, 0, 5)),
+    (30, "APPLE_SPR_LOCKDOWN_EL1", enc_msr(3, 4, 15, 0, 6)),
+    (31, "APPLE_AHCR_EL2",        enc_msr(3, 4, 15, 12, 1)),
     # Stage-1 Permission Indirection (FEAT_S1PIE)
-    (10, "PIRE0_EL1",          enc_msr(3, 0, 10, 2, 2)),
-    (11, "PIR_EL1",            enc_msr(3, 0, 10, 2, 3)),
-    (12, "PIRE0_EL2",          enc_msr(3, 4, 10, 2, 2)),
-    (13, "PIR_EL2",            enc_msr(3, 4, 10, 2, 3)),
+    (32, "PIRE0_EL1",             enc_msr(3, 0, 10, 2, 2)),
+    (33, "PIR_EL1",               enc_msr(3, 0, 10, 2, 3)),
+    (34, "PIRE0_EL2",             enc_msr(3, 4, 10, 2, 2)),
+    (35, "PIR_EL2",               enc_msr(3, 4, 10, 2, 3)),
     # Stage-1 TTBR (EL2 and FEAT_D128 MSRR)
-    (16, "TTBR0_EL2",          enc_msr(3, 4, 2, 0, 0)),
-    (17, "TTBR1_EL2",          enc_msr(3, 4, 2, 0, 1)),
-    (18, "MSRR_TTBR0_EL1",     enc_msrr(3, 0, 2, 0, 0)),
-    (19, "MSRR_TTBR1_EL1",     enc_msrr(3, 0, 2, 0, 1)),
-    (20, "MSRR_TTBR0_EL2",     enc_msrr(3, 4, 2, 0, 0)),
-    (21, "MSRR_TTBR1_EL2",     enc_msrr(3, 4, 2, 0, 1)),
+    (38, "TTBR0_EL2",             enc_msr(3, 4, 2, 0, 0)),
+    (39, "TTBR1_EL2",             enc_msr(3, 4, 2, 0, 1)),
+    (40, "MSRR_TTBR0_EL1",        enc_msrr(3, 0, 2, 0, 0)),
+    (41, "MSRR_TTBR1_EL1",        enc_msrr(3, 0, 2, 0, 1)),
+    (42, "MSRR_TTBR0_EL2",        enc_msrr(3, 4, 2, 0, 0)),
+    (43, "MSRR_TTBR1_EL2",        enc_msrr(3, 4, 2, 0, 1)),
     # TCR / TCR2 / aliases
-    (23, "TCR_EL2",            enc_msr(3, 4, 2, 0, 2)),
-    (24, "TCR2_EL1",           enc_msr(3, 0, 2, 0, 3)),
-    (25, "TCR2_EL2",           enc_msr(3, 4, 2, 0, 3)),
-    (26, "TCRALIAS_EL1",       enc_msr(3, 0, 2, 7, 6)),
-    (27, "TCR2ALIAS_EL1",      enc_msr(3, 0, 2, 7, 7)),
+    (45, "TCR_EL2",               enc_msr(3, 4, 2, 0, 2)),
+    (46, "TCR2_EL1",              enc_msr(3, 0, 2, 0, 3)),
+    (47, "TCR2_EL2",              enc_msr(3, 4, 2, 0, 3)),
+    (48, "TCRALIAS_EL1",          enc_msr(3, 0, 2, 7, 6)),
+    (49, "TCR2ALIAS_EL1",         enc_msr(3, 0, 2, 7, 7)),
     # SCTLR / SCTLR2 / aliases
-    (29, "SCTLR_EL2",          enc_msr(3, 4, 1, 0, 0)),
-    (30, "SCTLR2_EL1",         enc_msr(3, 0, 1, 0, 3)),
-    (31, "SCTLR2_EL2",         enc_msr(3, 4, 1, 0, 3)),
-    (32, "SCTLRALIAS_EL1",     enc_msr(3, 0, 1, 4, 6)),
-    (33, "SCTLR2ALIAS_EL1",    enc_msr(3, 0, 1, 4, 7)),
+    (51, "SCTLR_EL2",             enc_msr(3, 4, 1, 0, 0)),
+    (52, "SCTLR2_EL1",            enc_msr(3, 0, 1, 0, 3)),
+    (53, "SCTLR2_EL2",            enc_msr(3, 4, 1, 0, 3)),
+    (54, "SCTLRALIAS_EL1",        enc_msr(3, 0, 1, 4, 6)),
+    (55, "SCTLR2ALIAS_EL1",       enc_msr(3, 0, 1, 4, 7)),
     # Exception vector base registers
-    (34, "VBAR_EL1",           enc_msr(3, 0, 12, 0, 0)),
-    (35, "VBAR_EL2",           enc_msr(3, 4, 12, 0, 0)),
+    (56, "VBAR_EL1",              enc_msr(3, 0, 12, 0, 0)),
+    (57, "VBAR_EL2",              enc_msr(3, 4, 12, 0, 0)),
     # MAIR / AMAIR / FEAT_AIE
-    (37, "MAIR_EL2",           enc_msr(3, 4, 10, 2, 0)),
-    (38, "MAIR2_EL1",          enc_msr(3, 0, 10, 2, 1)),
-    (39, "MAIR2_EL2",          enc_msr(3, 4, 10, 1, 1)),
-    (40, "AMAIR_EL1",          enc_msr(3, 0, 10, 3, 0)),
-    (41, "AMAIR_EL2",          enc_msr(3, 4, 10, 3, 0)),
-    (42, "AMAIR2_EL1",         enc_msr(3, 0, 10, 3, 1)),
-    (43, "AMAIR2_EL2",         enc_msr(3, 4, 10, 3, 1)),
+    (59, "MAIR_EL2",              enc_msr(3, 4, 10, 2, 0)),
+    (60, "MAIR2_EL1",             enc_msr(3, 0, 10, 2, 1)),
+    (61, "MAIR2_EL2",             enc_msr(3, 4, 10, 1, 1)),
+    (62, "AMAIR_EL1",             enc_msr(3, 0, 10, 3, 0)),
+    (63, "AMAIR_EL2",             enc_msr(3, 4, 10, 3, 0)),
+    (64, "AMAIR2_EL1",            enc_msr(3, 0, 10, 3, 1)),
+    (65, "AMAIR2_EL2",            enc_msr(3, 4, 10, 3, 1)),
     # Stage-2 MSRR and secure/permission controls
-    (45, "MSRR_VTTBR_EL2",     enc_msrr(3, 4, 2, 1, 0)),
-    (47, "VSTTBR_EL2",         enc_msr(3, 4, 2, 6, 0)),
-    (48, "MSRR_VSTTBR_EL2",    enc_msrr(3, 4, 2, 6, 0)),
-    (49, "VSTCR_EL2",          enc_msr(3, 4, 2, 6, 2)),
-    (50, "S2PIR_EL2",          enc_msr(3, 4, 10, 2, 5)),
+    (67, "MSRR_VTTBR_EL2",        enc_msrr(3, 4, 2, 1, 0)),
+    (69, "VSTTBR_EL2",            enc_msr(3, 4, 2, 6, 0)),
+    (70, "MSRR_VSTTBR_EL2",       enc_msrr(3, 4, 2, 6, 0)),
+    (71, "VSTCR_EL2",             enc_msr(3, 4, 2, 6, 2)),
+    (72, "S2PIR_EL2",             enc_msr(3, 4, 10, 2, 5)),
     # Set/way invalidate-only data cache maintenance
-    (53, "DC_ISW",             enc_sys(0, 7, 6, 2)),
-    (54, "DC_IGSW",            enc_sys(0, 7, 6, 4)),
-    (55, "DC_IGDSW",           enc_sys(0, 7, 6, 6)),
+    (75, "DC_ISW",                enc_sys(0, 7, 6, 2)),
+    (76, "DC_IGSW",               enc_sys(0, 7, 6, 4)),
+    (77, "DC_IGDSW",              enc_sys(0, 7, 6, 6)),
 ]
 
 RULE_MAP = {val: (rid, name) for rid, name, val in FORBID_RULES}
