@@ -1803,15 +1803,16 @@ pub(crate) const fn tvb_step(
     }
 }
 
-pub(crate) const fn g17p_tvb_auto_target(used_pages: usize, current: usize) -> Option<usize> {
-    const MAX: usize = cmd::G17P_PB_NORMAL_BLOCKS;
+pub(crate) const fn g17p_tvb_auto_target(
+    used_pages: usize, current: usize, max_blocks: usize,
+) -> Option<usize> {
     const PAGES: usize = cmd::G17P_PB_BLOCK_PAGES;
-    if current >= MAX { return None; }
+    if current >= max_blocks { return None; }
     let need = used_pages.saturating_mul(2).div_ceil(PAGES);
-    let need = if need > MAX { MAX } else { need };
+    let need = if need > max_blocks { max_blocks } else { need };
     if need <= current { return None; }
     let target = used_pages.saturating_mul(3).div_ceil(PAGES);
-    Some(if target > MAX { MAX } else { target })
+    Some(if target > max_blocks { max_blocks } else { target })
 }
 
 pub(crate) const fn tvb_auto_step(
@@ -3934,7 +3935,8 @@ impl SksmRenderGraph {
     }
     fn g17p_auto_tvb_target(&self) -> Option<usize> {
         let blocks = self.tvb_blocks + self.tvb_growth.lock().grown;
-        if blocks >= cmd::G17P_PB_NORMAL_BLOCKS { return None; }
+        let max_blocks = self.pb_layout.normal_blocks;
+        if blocks >= max_blocks { return None; }
         let since_bind = self.submitted.wrapping_sub(self.binding_start);
         if since_bind == 0 || (since_bind >= 8 && since_bind % 8 != 0) { return None; }
         if self.tvb_deferred.is_some_and(|t| Instant::<Monotonic>::now() - t < TVB_GROWTH_RETRY) {
@@ -3947,7 +3949,7 @@ impl SksmRenderGraph {
                 self.pb_graph .cpu .add(cmd::G17P_PB_MAX_PAGES_OFF) .cast::<u32>(),
             ))
         };
-        g17p_tvb_auto_target(used_pages as usize, blocks)
+        g17p_tvb_auto_target(used_pages as usize, blocks, max_blocks)
     }
     fn tvb_growth(
         &mut self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, required: usize,
