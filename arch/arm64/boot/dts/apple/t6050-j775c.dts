@@ -4689,7 +4689,7 @@
 				0x8000 0x23 0x88000000 0x00 0x8000>;
 			#clock-cells = <0x01>;
 			apple,pmgr = <&pmgr0>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		spmi@28a054000 {

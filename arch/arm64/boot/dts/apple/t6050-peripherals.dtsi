@@ -1331,7 +1331,7 @@
 		      <0x23 0x88000000 0x0 0x8000>;
 		#clock-cells = <1>;
 		apple,pmgr = <&pmgr0>;
-		status = "disabled";
+		status = "okay";
 	};
 };
 

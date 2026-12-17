@@ -816,12 +816,11 @@
 };
 
 / {
-	/* Keep disabled: no clock driver yet; consumers like scaler0 would defer. */
 	peripheral_clocks: clock-controller {
 		compatible = "apple,t8103-pmgr-clocks", "apple,pmgr-clocks";
 		#clock-cells = <1>;
 		apple,pmgr = <&pmgr>;
-		status = "disabled";
+		status = "okay";
 	};
 };
 
