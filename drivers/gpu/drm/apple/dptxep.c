@@ -872,6 +872,8 @@ dptxport_call_activate(struct apple_epic_service *service,
 {
 	struct dptx_port *dptx = service->cookie;
 	struct apple_dcp *dcp = service->ep->dcp;
+	struct phy *phy = dcp_fabric_dptx_phy(READ_ONCE(dptx->atcphy), dcp->fixed_phy,
+					      dcp->fixed_phy_managed_by_typec);
 	int ret;
 
 	/*
@@ -881,8 +883,8 @@ dptxport_call_activate(struct apple_epic_service *service,
 	 * Activate replies success to DCP, except that firmware 27 is told
 	 * when the PHY could not switch to DisplayPort.
 	 */
-	if (dptx->atcphy && !dcp->phy_managed_by_typec) {
-		ret = phy_set_mode_ext(dptx->atcphy, PHY_MODE_DP, dcp->index);
+	if (phy) {
+		ret = phy_set_mode_ext(phy, PHY_MODE_DP, dcp->index);
 		if (ret && dcp->fw_compat == DCP_FIRMWARE_V_27_0)
 			return ret;
 	}
@@ -915,6 +917,8 @@ dptxport_call_deactivate(struct apple_epic_service *service,
 {
 	struct dptx_port *dptx = service->cookie;
 	struct apple_dcp *dcp = service->ep->dcp;
+	struct phy *phy = dcp_fabric_dptx_phy(READ_ONCE(dptx->atcphy), dcp->fixed_phy,
+					      dcp->fixed_phy_managed_by_typec);
 
 	dcp_180hz_invalidate(dcp);
 	dev_dbg(dcp->dev, "DPTXPort: DEACTIVATE\n");
@@ -922,8 +926,8 @@ dptxport_call_deactivate(struct apple_epic_service *service,
 		dcp_tunnel_dpin_activate(dcp, dptx->unit, false);
 	else
 		dcp_direct_crossbar_link(dcp, false);
-	if (dptx->atcphy && !dcp->phy_managed_by_typec)
-		phy_set_mode_ext(dptx->atcphy, PHY_MODE_INVALID, 0);
+	if (phy)
+		phy_set_mode_ext(phy, PHY_MODE_INVALID, 0);
 
 	memcpy(reply, data, min(reply_size, data_size));
 	if (reply_size >= 4)

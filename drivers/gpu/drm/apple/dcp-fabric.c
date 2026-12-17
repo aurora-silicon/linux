@@ -2110,7 +2110,7 @@ static void dcp_fixed_hdmi_reinit_locked(struct apple_dcp *dcp, const char *why)
 		gpiod_set_value_cansleep(dcp->hdmi_pwren, 1);
 	if (dcp->dp2hdmi_pwren)
 		gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);
-	if (dcp->typec_mux && dcp->phy_managed_by_typec) {
+	if (dcp->typec_mux && dcp->fixed_phy_managed_by_typec) {
 		struct typec_altmode alt = { .svid = USB_TYPEC_DP_SID };
 		struct typec_mux_state state = { .mode = TYPEC_STATE_SAFE };
 
@@ -6264,12 +6264,8 @@ static int dcp_register_typec_routes_present(void *data)
 		dcp->nr_typec_routes++;
 	}
 
-	if (!dcp->nr_typec_routes) {
+	if (!dcp->nr_typec_routes)
 		dev_info(dev, "no usable Type-C display routes\n");
-		return 0;
-	}
-
-	dcp->phy_managed_by_typec = true;
 	return 0;
 }
 

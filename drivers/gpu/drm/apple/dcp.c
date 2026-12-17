@@ -3479,7 +3479,7 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	dcp->dptxport[port].tunnel_drive_count = 0;
 	dcp->dptxport[port].link_rate = 0;
 	dcp->dptxport[port].pending_link_rate = 0;
-	dcp->dptxport[port].atcphy = dcp->phy;
+	WRITE_ONCE(dcp->dptxport[port].atcphy, dcp->phy);
 	/* A desktop 26.x route powers its PHY when the display connects. */
 	ret = dcp_typec_phy_on(dcp);
 	if (ret)
@@ -4284,7 +4284,7 @@ static int dcp_desktop_dptx_connect(struct apple_dcp *dcp, u32 port)
 		goto out_unlock;
 
 	reinit_completion(&dptx->linkcfg_completion);
-	dptx->atcphy = dcp->phy;
+	WRITE_ONCE(dptx->atcphy, dcp->phy);
 	ret = dptxport_connect(dptx->service, 0, dcp->dptx_phy, dcp->dptx_die, true);
 	if (ret) {
 		dev_warn(dcp->dev, "DPTX port %u: connect failed: %d\n", port, ret);
@@ -10537,7 +10537,7 @@ static int dcp_fixed_output_error(struct apple_dcp *dcp, int err, const char *wh
 	if (!IS_ERR_OR_NULL(dcp->typec_mux))
 		typec_mux_put(dcp->typec_mux);
 	dcp->typec_mux = NULL;
-	dcp->phy_managed_by_typec = false;
+	dcp->fixed_phy_managed_by_typec = false;
 	/* A requested HPD interrupt stays disabled: nothing enables it now. */
 	dcp->hdmi_hpd_irq = 0;
 	dcp->hdmi_hpd = NULL;
@@ -11844,7 +11844,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 				int ret = typec_mux_set(dcp->typec_mux, &state);
 				dev_info(dev, "typec_mux_set() returned: %d\n", ret);
 				if (!ret)
-					dcp->phy_managed_by_typec = true;
+					dcp->fixed_phy_managed_by_typec = true;
 			} else {
 				dev_info(dev, "fwnode_typec_mux_get() returned: %ld\n",
 						IS_ERR(dcp->typec_mux) ? PTR_ERR(dcp->typec_mux) : 0);
