@@ -241,6 +241,10 @@ struct dchid_iface {
 	size_t fw_size;
 	void *fw_buf;
 	dma_addr_t fw_dma;
+
+	/* Powered off for a firmware-driven sleep: started again after the wake. */
+	bool off_for_sleep;
+	struct work_struct restart_work;
 };
 
 struct dockchannel_hid {
@@ -326,6 +330,7 @@ static ssize_t apple_layout_id_show(struct device *dev,
 static DEVICE_ATTR_RO(apple_layout_id);
 
 static void dchid_create_interface_work(struct work_struct *ws);
+static void dchid_restart_work(struct work_struct *work);
 
 static struct dchid_iface *
 dchid_get_interface(struct dockchannel_hid *dchid, int index, const char *name)
@@ -429,6 +434,7 @@ dchid_get_interface(struct dockchannel_hid *dchid, int index, const char *name)
 	mutex_init(&iface->out_mutex);
 	spin_lock_init(&iface->resp_lock);
 	INIT_WORK(&iface->create_work, dchid_create_interface_work);
+	INIT_WORK(&iface->restart_work, dchid_restart_work);
 	iface->wq = alloc_ordered_workqueue("dchid-%s", WQ_MEM_RECLAIM, iface->name);
 	if (!iface->wq)
 		goto err_put_node;
@@ -1277,6 +1283,39 @@ static int dchid_wait_ready(struct dchid_iface *iface, unsigned int timeout_ms)
 	}
 	iface->starting = false;
 	return 0;
+}
+
+/*
+ * An interface that has its own power and reset lines and takes firmware from
+ * the host (kiwi) loses that firmware in a firmware-driven sleep. Its GPIO
+ * lines keep their levels, but the chip comes back in its boot state, and the
+ * MTP firmware, which keeps running, reports it as crashed after the wake.
+ * Nothing in the MTP sends the firmware again. Such an interface, once started,
+ * is powered off for the sleep and started again after the wake.
+ */
+static bool dchid_needs_restart_after_sleep(struct dchid_iface *iface)
+{
+	return dchid_has_own_lines(iface) && iface->fw_data &&
+	       completion_done(&iface->ready);
+}
+
+/* The start sequence of dchid_open(), run again after a firmware-driven sleep. */
+static void dchid_restart_work(struct work_struct *work)
+{
+	struct dchid_iface *iface = container_of(work, struct dchid_iface, restart_work);
+	struct dockchannel_hid *dchid = iface->dchid;
+	int ret;
+
+	iface->off_for_sleep = false;
+	if (READ_ONCE(dchid->stopping))
+		return;
+
+	ret = dchid_start_interface(iface);
+	if (!ret)
+		ret = dchid_wait_ready(iface, PM2_START_TIMEOUT_MS);
+	if (ret < 0)
+		dev_err(dchid->dev, "%s: not started again after the sleep: %d\n",
+			iface->name, ret);
 }
 
 static int dchid_open(struct hid_device *hdev)
@@ -2728,6 +2767,35 @@ static void dchid_send_sleep_reports(struct dockchannel_hid *dchid)
 }
 
 /*
+ * Power off, through the MTP, each interface that a firmware-driven sleep
+ * leaves without its firmware (see dchid_needs_restart_after_sleep()), and
+ * mark it for a restart after the wake.
+ */
+static void dchid_power_off_for_sleep(struct dockchannel_hid *dchid)
+{
+	int i, ret;
+
+	for (i = 0; i < MAX_INTERFACES; i++) {
+		struct dchid_iface *iface = dchid->ifaces[i];
+
+		if (!iface)
+			continue;
+		/* A restart from the last wake may still be waiting for the chip. */
+		flush_work(&iface->restart_work);
+		if (!dchid_needs_restart_after_sleep(iface))
+			continue;
+
+		/* Its power goes either way: restart it after the wake even if this fails. */
+		reinit_completion(&iface->ready);
+		iface->off_for_sleep = true;
+		ret = dchid_pm2_set_power(iface, DCHID_POWER_STATE_OFF);
+		if (ret < 0)
+			dev_warn(dchid->dev, "%s: not powered off for the sleep: %d\n",
+				 iface->name, ret);
+	}
+}
+
+/*
  * The coprocessor keeps running across suspend-to-idle, and its RTKit session
  * and the trackpad AFE power sequence are not restartable. Mark the sleep
  * window, in which input may wake the system and requests from the HID core
@@ -2752,6 +2820,7 @@ static int dockchannel_hid_suspend(struct device *dev)
 			goto unwind;
 	}
 	if (pm_suspend_via_firmware()) {
+		dchid_power_off_for_sleep(dchid);
 		dchid_send_sleep_reports(dchid);
 		/* A firmware that doesn't answer isn't a reason to stay awake. */
 		ret = dchid_host_state(dchid, HOST_STATE_SLEEP);
@@ -2792,6 +2861,9 @@ static int dockchannel_hid_resume(struct device *dev)
 		struct dchid_iface *iface = dchid->ifaces[i];
 		int err;
 
+		/* Off since the suspend: its start waits on the chip, so not here. */
+		if (iface && iface->off_for_sleep)
+			queue_work(iface->wq, &iface->restart_work);
 		if (!iface || !iface->hid)
 			continue;
 		err = hid_driver_resume(iface->hid);
