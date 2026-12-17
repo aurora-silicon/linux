@@ -10136,6 +10136,90 @@ mod tests {
     }
 
     #[test]
+    fn test_classic_cooling_and_clpc_ceilings() {
+        assert_eq!(power::effective_pmp_cooling_level(0, 5, 2), 5);
+        assert_eq!(
+            power::effective_pmp_cooling_level(0, power::COOLING_MAX, 0),
+            power::COOLING_MAX
+        );
+        assert_eq!(power::effective_pmp_cooling_level(6, 2, 3), 6);
+        assert_eq!(power::effective_pmp_cooling_level(1, 2, 7), 7);
+        assert_eq!(power::cooling_ceiling(9, 0), 9);
+        assert_eq!(power::cooling_ceiling(9, 1), 8);
+        assert_eq!(power::cooling_ceiling(9, 7), 2);
+        assert_eq!(power::cooling_ceiling(9, power::COOLING_MAX), 1);
+        assert_eq!(power::cooling_ceiling(10, power::COOLING_MAX), 1);
+        assert_eq!(power::next_cooling_sample_ns(None, 10_000_000), power::SAMPLE_NS);
+        assert_eq!(
+            power::next_cooling_sample_ns(Some(10_000_000), 10_000_000),
+            power::SAMPLE_NS
+        );
+        assert_eq!(
+            power::next_cooling_sample_ns(Some(10_000_000), 12_000_000),
+            3_000_000
+        );
+        assert_eq!(
+            power::next_cooling_sample_ns(Some(10_000_000), 15_000_000),
+            1_000_000
+        );
+        assert_eq!(power::cooling_ceiling(7, power::COOLING_MAX), 1);
+
+        assert_eq!(power::clpc_cap_ceiling(9, 0, 8), 9);
+        assert_eq!(power::clpc_cap_ceiling(9, 0, 0), 9);
+        assert_eq!(power::clpc_cap_ceiling(9, 8, 8), 1);
+        assert_eq!(power::clpc_cap_ceiling(9, 12, 8), 1);
+        let mut prev = 9u32;
+        for lvl in 1..=8 {
+            let cur = power::clpc_cap_ceiling(9, lvl, 8);
+            assert!(cur <= prev && cur >= 1);
+            prev = cur;
+        }
+        assert_eq!(prev, 1);
+
+        let limits = power::ZoneLimits {
+            release_mc: 85_000,
+            hot_mc: 95_000,
+            critical_mc: 105_000,
+        };
+        assert!(limits.is_valid());
+        let mut zb = power::ZoneBackstop::new();
+        assert!(zb.is_unsettled());
+        let mut now = 1_000_000_000u64;
+        for _ in 0..12 {
+            assert_eq!(zb.sample(now, 1, 50_000, Some(limits), false), power::COOLING_MAX);
+            now += power::ZONE_CONFIRM_NS;
+        }
+        assert!(zb.is_unsettled());
+        let mut seq = 2u64;
+        for _ in 0..power::ZONE_CONFIRM_READS {
+            now += power::ZONE_CONFIRM_NS;
+            let _ = zb.sample(now, seq, 50_000, Some(limits), false);
+            seq += 1;
+        }
+        for expected in (0..power::COOLING_MAX).rev() {
+            now += power::ZONE_RELEASE_NS;
+            assert_eq!(
+                zb.sample(now, seq, 50_000, Some(limits), false),
+                expected
+            );
+            seq += 1;
+        }
+        assert!(!zb.is_unsettled());
+
+        now += power::ZONE_CONFIRM_NS;
+        assert_eq!(
+            zb.sample_cached(now, seq, 45_000, Some(limits), false, true),
+            power::COOLING_MAX
+        );
+        assert!(zb.is_unsettled());
+        zb.observe(now, 6);
+        assert_eq!(
+            zb.sample(now + power::ZONE_CONFIRM_NS, seq + 1, 105_000, Some(limits), false),
+            power::COOLING_MAX
+        );
+    }
+
+    #[test]
     fn test_j700_26b123_profile_initdata_pools_and_commands() {
         fn rd32(b: &[u8], off: usize) -> u32 {
             u32::from_le_bytes(ok!((*ok!(b.get(off..off + 4))).try_into()))

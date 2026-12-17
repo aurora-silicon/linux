@@ -22,7 +22,7 @@ use crate::file::AuroraFile;
 use crate::fw::Firmware;
 use crate::gem::AuroraGemData;
 use crate::resources::M5Policy;
-use crate::shim::{ClpcGuard, IoRegion, PmGuard};
+use crate::shim::{ClpcGuard, CoolingGuard, IoRegion, PmGuard};
 use crate::uat::Uat;
 
 pub(crate) struct AuroraDrmDriver;
@@ -106,6 +106,7 @@ pub(crate) struct AuroraPlatformData<'bound> {
     reg: Option<drm::Registration<'bound, AuroraDrmDriver>>,
     fw: Arc<Firmware>,
     _uat: Arc<Uat>,
+    _cooling: Option<CoolingGuard>,
     _clpc: Arc<ClpcGuard>,
     _pm: PmGuard,
 }
@@ -119,6 +120,7 @@ impl Drop for AuroraPlatformData<'_> {
     fn drop(&mut self) {
         /* Unregister the DRM device first so no new ioctls can enter before firmware shutdown. */
         drop(self.reg.take());
+        self.fw.set_cooling_ctx(core::ptr::null_mut());
         self.fw.set_clpc_ctx(None);
         self.fw.shutdown();
     }
@@ -402,6 +404,13 @@ impl platform::Driver for AuroraPlatformDriver {
             /* Acquire optional CLPC GPU demand handle before powering GPU (honors -EPROBE_DEFER) */
             let clpc = Arc::new(ClpcGuard::get(raw_dev)?, GFP_KERNEL)?;
             crate::shim::sleep_pd_init(raw_dev)?;
+            /* Acquire optional thermal cooling / PMP telemetry backstop for Classic GPUs
+             * (honors -EPROBE_DEFER when an enabled apple,pmp telemetry provider has not probed). */
+            let cooling = if spec.is_classic() {
+                Some(CoolingGuard::register(raw_dev)?)
+            } else {
+                None
+            };
 
             /* Stage 1: Power domains & runtime PM */
             let family = if spec.has_flag(chip::CHIP_F_ID_SELECT) {
@@ -633,8 +642,15 @@ impl platform::Driver for AuroraPlatformDriver {
                 return Err(e);
             }
             fw.set_clpc_ctx(Some(clpc.clone()));
+            if let Some(ref c) = cooling {
+                if let Err(e) = c.bind_cdev(raw_dev) {
+                    dev_warn!(dev, "Aurora GPU: thermal cooling device not bound: {:?}\n", e);
+                }
+                fw.set_cooling_ctx(c.raw());
+            }
             pm.post_fw_ready();
             if !fw.is_healthy() {
+                fw.set_cooling_ctx(core::ptr::null_mut());
                 fw.set_clpc_ctx(None);
                 fw.shutdown();
                 return Err(EIO);
@@ -666,6 +682,7 @@ impl platform::Driver for AuroraPlatformDriver {
             })() {
                 Ok(pair) => pair,
                 Err(e) => {
+                    fw.set_cooling_ctx(core::ptr::null_mut());
                     fw.set_clpc_ctx(None);
                     fw.shutdown();
                     return Err(e);
@@ -717,6 +734,7 @@ impl platform::Driver for AuroraPlatformDriver {
                 reg: Some(reg),
                 fw,
                 _uat: uat,
+                _cooling: cooling,
                 _clpc: clpc,
                 _pm: pm,
             })

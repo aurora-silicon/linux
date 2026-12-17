@@ -1569,6 +1569,20 @@ pub(crate) struct ClassicPower {
     ready: bool,
 }
 
+/// Task-context Classic thermal cooling / backstop telemetry state. Serialized under its own
+/// sleepable mutex (`Firmware::classic_cooling`) so `aurora_cooling_sample()` and
+/// `apple_pmp_gpu_power_state()` (which takes a HARDIRQ-UNSAFE spinlock) never nest inside
+/// `Firmware::classic_power` (`SpinLockIrq`, taken in hardirq by `classic_power_drained`).
+struct ClassicCooling {
+    cooling: *mut shim::CoolingCtx,
+    zone_backstop: power::ZoneBackstop,
+    last_cooling_ns: Option<u64>,
+    cached_cooling_level: u32,
+}
+
+// SAFETY: `cooling` is only accessed under `Firmware::classic_cooling` and cleared before teardown.
+unsafe impl Send for ClassicCooling {}
+
 pub(crate) struct RenderPowerHold<'a>(&'a Firmware);
 
 impl Drop for RenderPowerHold<'_> {
@@ -3449,6 +3463,8 @@ pub(crate) struct Firmware {
     classic_reclaim_work: AtomicU64,
     #[pin]
     classic_power: SpinLockIrq<ClassicPower>,
+    #[pin]
+    classic_cooling: Mutex<ClassicCooling>,
     classic_power_work: AtomicU64,
     classic_scrub_work: AtomicU64,
     classic_waiter_work: AtomicU64,
@@ -3780,6 +3796,12 @@ impl Firmware {
                     clpc_busy: power::ClpcBusyShare::new(),
                     effective: 1,
                     ready: false,
+                }),
+                classic_cooling <- new_mutex!(ClassicCooling {
+                    cooling: core::ptr::null_mut(),
+                    zone_backstop: power::ZoneBackstop::new(),
+                    last_cooling_ns: None,
+                    cached_cooling_level: 0,
                 }),
                 classic_power_work: AtomicU64::new(0), classic_scrub_work: AtomicU64::new(0),
                 classic_waiter_work: AtomicU64::new(0),
@@ -5990,6 +6012,33 @@ impl Firmware {
         }
     }
 
+    /// Attach or detach the Classic thermal cooling / backstop context in task context. Passing
+    /// null clears the pointer under `classic_cooling` so no concurrent sampling pass can observe
+    /// a freed context.
+    pub(crate) fn set_cooling_ctx(&self, cooling: *mut shim::CoolingCtx) {
+        let attach = {
+            let mut c = self.classic_cooling.lock();
+            c.cooling = cooling;
+            c.last_cooling_ns = None;
+            if !cooling.is_null() {
+                c.zone_backstop = power::ZoneBackstop::new();
+                c.cached_cooling_level = power::COOLING_MAX;
+                let _ = shim::cooling_arm_startup(cooling);
+                true
+            } else {
+                c.cached_cooling_level = 0;
+                false
+            }
+        };
+        if attach {
+            self.classic_power_steady.store(0, Ordering::Release);
+            let ready = self.classic_power.lock().ready;
+            if ready {
+                shim::delayed_work_arm(self.classic_power_work(), 1);
+            }
+        }
+    }
+
     fn apply_classic_clpc_busy(&self, action: Option<power::ClpcBusyAction>) {
         let Some(action) = action else { return; };
         if self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
@@ -6007,11 +6056,70 @@ impl Firmware {
     pub(crate) fn classic_power_service(&self, publishing: bool) {
         let now = self.power_now();
         if publishing && now < self.classic_power_steady.load(Ordering::Acquire) { return; }
-        let (next, clpc_action) = {
+        let mut c = self.classic_cooling.lock();
+        let (ready, was_busy) = {
+            let p = self.classic_power.lock();
+            (p.ready, p.gov.is_busy())
+        };
+        if !ready { return; }
+        let cooling_now = crate::fence::now_ns();
+        let (has_cooling, cooling_level, cooling_due_ns, idle_poll_ns) = if c.cooling.is_null() {
+            (false, 0u32, None, None)
+        } else {
+            if power::read_due(c.last_cooling_ns, cooling_now) || (publishing && !was_busy) {
+                let s = shim::cooling_sample(c.cooling, cooling_now, !was_busy && !publishing);
+                let level = if shim::cooling_has_pmp(c.cooling) {
+                    power::effective_pmp_cooling_level(s.governor, s.power, s.backstop)
+                } else {
+                    let limits = s.limits_valid.then_some(power::ZoneLimits {
+                        release_mc: s.release_mc,
+                        hot_mc: s.hot_mc,
+                        critical_mc: s.critical_mc,
+                    });
+                    let z = c.zone_backstop.sample_cached(
+                        cooling_now, s.zone_seq, s.temperature, limits,
+                        s.err != 0, s.zone_reconfirm,
+                    );
+                    c.zone_backstop.observe(cooling_now, s.governor);
+                    z.max(s.governor)
+                };
+                c.cached_cooling_level = level;
+                c.last_cooling_ns = Some(cooling_now);
+            }
+            let poll_ns = if shim::cooling_has_pmp(c.cooling) {
+                let ms = shim::cooling_startup_poll_ms(c.cooling);
+                (ms > 0).then_some(u64::from(ms) * 1_000_000)
+            } else {
+                c.zone_backstop.is_unsettled().then_some(power::ZONE_POLL_FAST_NS)
+            };
+            (
+                true,
+                c.cached_cooling_level,
+                Some(power::next_cooling_sample_ns(c.last_cooling_ns, cooling_now)),
+                poll_ns,
+            )
+        };
+        let (cap_level, cap_max) = {
+            let guard = {
+                let slot = self.clpc_ctx.lock();
+                slot.as_ref().cloned()
+            };
+            match guard {
+                Some(clpc) => shim::clpc_power_cap_level(clpc.raw().cast_const()),
+                None => (0, 0),
+            }
+        };
+        let (next, steady, clpc_action) = {
             let mut p = self.classic_power.lock();
             if !p.ready { return; }
-            let limit = p.gov.top;
             let busy = p.gov.is_busy();
+            let cooling_ceil = if has_cooling {
+                power::cooling_ceiling(p.gov.top, cooling_level)
+            } else {
+                p.gov.top
+            };
+            let clpc_ceil = power::clpc_cap_ceiling(p.gov.top, cap_level, cap_max);
+            let limit = p.gov.top.min(cooling_ceil).min(clpc_ceil).max(1);
             let target = p.gov.govern(now, limit, busy);
             if target != p.effective {
                 self.classic_publish_pstate(target);
@@ -6023,19 +6131,45 @@ impl Firmware {
             } else {
                 p.clpc_busy.on_service(now, busy)
             };
-            let next = power::classic_next_check(
+            let mut next = power::classic_next_check(
                 p.gov.next_check(now, limit),
                 p.clpc_busy.next_check(now),
             );
-            let steady = p.gov.steady_until(limit)
-                .zip(p.clpc_busy.steady_until())
-                .map(|(a, b)| a.min(b))
-                .unwrap_or(0);
-            self.classic_power_steady.store(steady, Ordering::Release);
-            (next, clpc_action)
+            if p.gov.is_busy() {
+                if let Some(ns) = cooling_due_ns {
+                    next = Some(next.map_or(ns, |cur| cur.min(ns)));
+                }
+            }
+            if let Some(ns) = idle_poll_ns {
+                next = Some(next.map_or(ns, |cur| cur.min(ns)));
+            }
+            let steady = if limit < p.gov.top {
+                0
+            } else {
+                p.gov.steady_until(limit)
+                    .zip(p.clpc_busy.steady_until())
+                    .map(|(a, b)| a.min(b))
+                    .map_or(0, |until| {
+                        if let Some(ns) = cooling_due_ns {
+                            until.min(now.wrapping_add(ns))
+                        } else {
+                            until
+                        }
+                    })
+            };
+            (next, steady, clpc_action)
         };
         self.apply_classic_clpc_busy(clpc_action);
-        self.arm_classic_power(next);
+        if let Some(ns) = next {
+            let delay_ms = ns.div_ceil(1_000_000).min(u64::from(u32::MAX)) as u32;
+            if has_cooling {
+                shim::delayed_work_mod(self.classic_power_work(), delay_ms);
+            } else {
+                shim::delayed_work_arm(self.classic_power_work(), delay_ms);
+            }
+        }
+        self.classic_power_steady.store(steady, Ordering::Release);
+        drop(c);
     }
 
     fn classic_power_drained(&self) {
