@@ -27,10 +27,15 @@ typedef uint64_t resource_size_t;
 #define XE_VRAM_FLAGS_NEED64K (1U << 0)
 #define XE_BO_FLAG_SYSTEM (1U << 0)
 #define XE_BO_FLAG_VRAM0 (1U << 1)
-#define XE_BO_FLAG_VRAM_MASK XE_BO_FLAG_VRAM0
-#define XE_BO_FLAG_STOLEN (1U << 2)
-#define XE_BO_FLAG_PINNED (1U << 3)
+#define XE_BO_FLAG_VRAM1 (1U << 2)
+#define XE_BO_FLAG_VRAM_MASK (XE_BO_FLAG_VRAM0 | XE_BO_FLAG_VRAM1)
+#define XE_BO_FLAG_STOLEN (1U << 3)
+#define XE_BO_FLAG_PINNED (1U << 4)
 #define XE_BO_FLAG_NEEDS_CPU_ACCESS (1U << 13)
+#define READ_ONCE(x) (x)
+#define for_each_set_bo_vram_flag(bit__, bo_flags__) \
+	for (unsigned int __bit_tmp = XE_BO_FLAG_VRAM0; __bit_tmp <= XE_BO_FLAG_VRAM1; __bit_tmp <<= 1) \
+		if (((bit__) = __bit_tmp) & (bo_flags__) & XE_BO_FLAG_VRAM_MASK)
 #define DRM_XE_ATOMIC_GLOBAL 1
 #define DRM_XE_ATOMIC_CPU 2
 #define LMEM_BAR 2
@@ -176,6 +181,7 @@ struct xe_bo {
 	struct xe_device *xe;
 	u32 flags;
 	bool pinned;
+	bool prefer_smem;
 	struct ttm_place placements[4];
 	struct ttm_placement placement;
 	struct {
@@ -276,6 +282,20 @@ static void try_add_stolen(struct xe_device *xe, struct xe_bo *bo,
 		};
 		*c += 1;
 	}
+}
+
+static bool mem_type_is_vram(u32 mem_type)
+{
+	return mem_type >= XE_PL_VRAM0 && mem_type != XE_PL_STOLEN;
+}
+
+static u32 bo_vram_flags_to_vram_placement(struct xe_device *xe, u32 bo_flags,
+					   u32 vram_flag, enum ttm_bo_type type)
+{
+	(void)xe;
+	(void)bo_flags;
+	(void)type;
+	return vram_flag == XE_BO_FLAG_VRAM1 ? XE_PL_VRAM1 : XE_PL_VRAM0;
 }
 
 static int __xe_bo_placement_for_flags(struct xe_device *xe, struct xe_bo *bo,
@@ -424,11 +444,38 @@ static void test_nonposted_smem_placement(void)
 	assert(xe_bo_fault_migrate(&bo, &ctx, &exec) == 0);
 	assert(mock_migrate_calls == 1);
 	assert(mock_migrate_target == XE_PL_TT);
-	assert(bo.flags & XE_BO_FLAG_NEEDS_CPU_ACCESS);
+	assert(bo.prefer_smem);
+	assert(!(bo.flags & XE_BO_FLAG_NEEDS_CPU_ACCESS));
 	assert(bo.placements[0].mem_type == XE_PL_TT);
 	assert(!(bo.placements[0].flags & TTM_PL_FLAG_FALLBACK));
 	assert(bo.placements[1].mem_type == XE_PL_VRAM0);
 	assert(bo.placements[1].flags & TTM_PL_FLAG_FALLBACK);
+
+	/*
+	 * Lockless xe_bo_can_migrate() must rely on immutable bo->flags rather
+	 * than bo->placements[], even mid-rewrite when both slots temporarily
+	 * hold the same mem_type.
+	 */
+	bo.placements[0].mem_type = XE_PL_TT;
+	bo.placements[1].mem_type = XE_PL_TT;
+	assert(xe_bo_can_migrate(&bo, XE_PL_VRAM0));
+	assert(xe_bo_can_migrate(&bo, XE_PL_TT));
+	assert(!xe_bo_can_migrate(&bo, XE_PL_VRAM1));
+	assert(!xe_bo_can_migrate(&bo, XE_PL_STOLEN));
+	bo.placements[0].mem_type = XE_PL_VRAM0;
+	bo.placements[1].mem_type = XE_PL_VRAM0;
+	assert(xe_bo_can_migrate(&bo, XE_PL_TT));
+	assert(xe_bo_can_migrate(&bo, XE_PL_VRAM0));
+	bo.flags = XE_BO_FLAG_VRAM0;
+	assert(xe_bo_can_migrate(&bo, XE_PL_VRAM0));
+	assert(!xe_bo_can_migrate(&bo, XE_PL_TT));
+	bo.flags = XE_BO_FLAG_STOLEN;
+	assert(xe_bo_can_migrate(&bo, XE_PL_STOLEN));
+	assert(!xe_bo_can_migrate(&bo, XE_PL_VRAM0));
+	bo.ttm.type = ttm_bo_type_kernel;
+	assert(xe_bo_can_migrate(&bo, XE_PL_VRAM1));
+	bo.ttm.type = ttm_bo_type_sg;
+	assert(!xe_bo_can_migrate(&bo, XE_PL_TT));
 
 	/* Posted BAR keeps VRAM primary */
 	pdev.bar_flags[LMEM_BAR] = 0;
