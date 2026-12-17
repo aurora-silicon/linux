@@ -469,10 +469,13 @@ noinline int __unmediated_text apple_gl2_setup_boot_cpu(u64 lock_mode)
 
 /*
  * Caller must hold IRQs disabled with APPLE_GXF_EN set so reads of
- * GXF_ENTER, GXF_ABORT, and VBAR_GL1 are legal.
+ * GXF_ENTER and GXF_ABORT are legal.
  *
  * This compares every EL2-readable register programmed by gl2_ftpm_setup().
  * It does not cover:
+ *  - VBAR_GL1: not readable from EL2 with the GXF_CONFIG the kernel uses;
+ *    the read is an undefined instruction. Every GL2 write of it also
+ *    writes GXF_ABORT with the same base, so GXF_ABORT stands in for it.
  *  - SP_GL1: GL2-only and unreadable from EL2. On a core power-down reset,
  *    the GXF register block resets together; if SP_GL1 alone were zeroed,
  *    the first stack store on the next genter faults into VBAR_GL1 ->
@@ -497,8 +500,6 @@ static __always_inline bool gl2_ftpm_cpu_state_intact(unsigned long va_base)
 		       va_base + GL2_FTPM_ENTRY_OFF &&
 	       read_sysreg_s(SYS_APPLE_GXF_ABORT) ==
 		       va_base + GL2_FTPM_ABORT_OFF &&
-	       read_sysreg_s(SYS_APPLE_VBAR_GL1) ==
-		       va_base + GL2_FTPM_VECTORS_OFF &&
 	       (read_sysreg_s(SYS_APPLE_SPRR_CONFIG) & sprr_mask) == sprr_mask;
 }
 
