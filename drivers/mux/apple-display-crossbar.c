@@ -1260,6 +1260,10 @@ static int apple_dpxbar_set_t8142(struct mux_control *mux, int state)
 	    (state < 0 || state >= 8 || (index == MUX_DPPHY && (state & 1))))
 		return -EINVAL;
 
+	guard(mutex)(&xbar->rpm_lock);
+	if (xbar->removed)
+		return state == MUX_IDLE_DISCONNECT ? 0 : -ENODEV;
+
 	if (xbar->common_pd && state >= 0 && !test_bit(index, &xbar->rpm_held)) {
 		ret = pm_runtime_resume_and_get(xbar->common_pd);
 		if (ret < 0)
@@ -1273,6 +1277,11 @@ static int apple_dpxbar_set_t8142(struct mux_control *mux, int state)
 		goto out;
 	}
 	if (xbar->aux_active[index]) {
+		if (state == MUX_IDLE_DISCONNECT) {
+			xbar->pclk[index] = 0;
+			xbar->selected_dispext[index] = state;
+			goto out;
+		}
 		ret = -EBUSY;
 		goto out;
 	}
@@ -1444,7 +1453,8 @@ int apple_dpxbar_aux_acquire(struct mux_control *mux, unsigned int aux_src)
 	spin_lock_irqsave(&xbar->lock, flags);
 	if (xbar->faulted) {
 		ret = -EIO;
-	} else if (xbar->enabled[index] || xbar->aux_active[index]) {
+	} else if (xbar->selected_dispext[index] >= 0 || xbar->enabled[index] ||
+		   xbar->aux_active[index]) {
 		ret = -EBUSY;
 	} else {
 		for (i = 0; i < T8142_MUX_MAX; i++) {
@@ -1775,16 +1785,38 @@ static void apple_dpxbar_rpm_release(void *data)
 static void apple_dpxbar_common_domain_release(void *data)
 {
 	struct apple_dpxbar *xbar = data;
-	unsigned int i;
+	struct device *pd;
+	unsigned long flags;
+	unsigned int i, rpm_puts = 0;
 
+	guard(mutex)(&xbar->rpm_lock);
+	spin_lock_irqsave(&xbar->lock, flags);
+	xbar->removed = true;
 	for (i = 0; i < T8142_MUX_MAX; i++) {
+		if (xbar->aux_active[i]) {
+			if (!xbar->faulted)
+				t8142_route_disable(xbar, i,
+						    xbar->aux_clk_state[i],
+						    xbar->aux_pclk[i]);
+			xbar->aux_active[i] = false;
+			xbar->aux_src[i] = 0;
+			xbar->aux_clk_state[i] = -1;
+			xbar->aux_pclk[i] = 0;
+		}
 		if (test_and_clear_bit(i, &xbar->rpm_held))
-			pm_runtime_put_sync_suspend(xbar->common_pd);
+			rpm_puts++;
 		if (test_and_clear_bit(i, &xbar->aux_rpm_held))
-			pm_runtime_put_sync_suspend(xbar->common_pd);
+			rpm_puts++;
 	}
-	dev_pm_domain_detach(xbar->common_pd, true);
+	pd = xbar->common_pd;
 	xbar->common_pd = NULL;
+	spin_unlock_irqrestore(&xbar->lock, flags);
+
+	if (pd) {
+		while (rpm_puts--)
+			pm_runtime_put_sync_suspend(pd);
+		dev_pm_domain_detach(pd, true);
+	}
 }
 
 static int apple_dpxbar_domains(struct device *dev, struct apple_dpxbar *xbar)
@@ -1941,6 +1973,12 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
  * down before the sleep commit, and re-acquire it and rewrite the selected
  * routes on resume.
  */
+static bool apple_dpxbar_suspend_via_firmware(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_dpxbar_suspend_via_firmware);
+	return pm_suspend_via_firmware();
+}
+
 static int apple_dpxbar_suspend(struct device *dev)
 {
 	struct apple_dpxbar *xbar = dev_get_drvdata(dev);
@@ -1949,11 +1987,21 @@ static int apple_dpxbar_suspend(struct device *dev)
 	int ret = 0;
 
 	if (!xbar || xbar->hw->ops != &apple_dpxbar_t8142_ops ||
-	    !xbar->common_pd || !pm_suspend_via_firmware())
+	    !apple_dpxbar_suspend_via_firmware())
 		return 0;
 
 	guard(mutex)(&xbar->rpm_lock);
 	spin_lock_irqsave(&xbar->lock, flags);
+	for (i = 0; i < T8142_MUX_MAX; i++) {
+		if (xbar->aux_active[i] || test_bit(i, &xbar->aux_rpm_held)) {
+			spin_unlock_irqrestore(&xbar->lock, flags);
+			return -EBUSY;
+		}
+	}
+	if (!xbar->common_pd) {
+		spin_unlock_irqrestore(&xbar->lock, flags);
+		return 0;
+	}
 	for (i = 0; i < T8142_MUX_MAX; i++) {
 		if (!test_bit(i, &xbar->rpm_held))
 			continue;
@@ -2419,9 +2467,18 @@ MODULE_LICENSE("GPL v2");
 #include <kunit/test.h>
 
 struct apple_dpxbar_pm_test_flags {
+	bool fw_suspend;
 	bool fw_resume;
 	bool cold_restore;
 };
+
+static bool apple_dpxbar_test_suspend_via_firmware(void)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_dpxbar_pm_test_flags *flags = test->priv;
+
+	return flags->fw_suspend;
+}
 
 static bool apple_dpxbar_test_resume_via_firmware(void)
 {
@@ -2581,51 +2638,79 @@ static void apple_dpxbar_hibernation_restore_test(struct kunit *test)
 
 static void apple_dpxbar_t8142_aux_acquire_test(struct kunit *test)
 {
+	struct apple_dpxbar_pm_test_flags flags = { .fw_suspend = true };
 	struct apple_dpxbar *xbar;
 	void *regs;
 
+	test->priv = &flags;
+	kunit_activate_static_stub(test, apple_dpxbar_suspend_via_firmware,
+				   apple_dpxbar_test_suspend_via_firmware);
+
 	xbar = apple_dpxbar_test_alloc(test, "apple-dpxbar-t6050",
 				       &apple_dpxbar_hw_t6050, &regs);
-	/* Preselect DCP source 2 on DPPHY (index 0), link still inactive. */
+	/* Preselected DCP source 2 on DPPHY (index 0) owns the output: AUX refused. */
 	KUNIT_ASSERT_EQ(test, apple_dpxbar_set_t8142(&xbar->chip->mux[0], 2), 0);
 	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x44), 0x00200200U);
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_aux_acquire(&xbar->chip->mux[0],
+						       APPLE_DPXBAR_SRC_AUX0), -EBUSY);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x44), 0x00200200U);
+
+	/* Deselecting the DCP route makes DPPHY available for AP-side AUX. */
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_set_t8142(&xbar->chip->mux[0],
+						     MUX_IDLE_DISCONNECT), 0);
 
 	/* Invalid AUX selector rejected without touching +0x44. */
 	KUNIT_EXPECT_EQ(test, apple_dpxbar_aux_acquire(&xbar->chip->mux[0], 8), -EINVAL);
 	KUNIT_EXPECT_EQ(test, apple_dpxbar_aux_acquire(&xbar->chip->mux[0], 11), -EINVAL);
 	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x44), 0x00200200U);
 
-	/* Acquire AUX0 (9) writes 0x00900900, activates route clocks, and blocks link/mux ops. */
+	/* Acquire AUX0 (9): route +0x44, enable clocks, block link/mux/sleep. */
 	KUNIT_EXPECT_EQ(test, apple_dpxbar_aux_acquire(&xbar->chip->mux[0],
 						       APPLE_DPXBAR_SRC_AUX0), 0);
 	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x44), 0x00900900U);
-	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x00) & BIT(2), BIT(2));
-	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x08) & BIT(2), BIT(2));
-	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x0c) & BIT(2), BIT(2));
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x00) & BIT(0), BIT(0));
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x08) & BIT(0), BIT(0));
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x0c) & BIT(0), BIT(0));
 	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x24) & BIT(8), BIT(8));
-	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x3c) & BIT(2), BIT(2));
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x3c) & BIT(0), BIT(0));
 	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x4c) & BIT(8), BIT(8));
 	KUNIT_EXPECT_EQ(test, apple_dpxbar_aux_acquire(&xbar->chip->mux[1],
 						       APPLE_DPXBAR_SRC_AUX0), -EBUSY);
 	KUNIT_EXPECT_EQ(test, apple_dpxbar_link_configure(&xbar->chip->mux[0], 1, false),
 			-EBUSY);
 	KUNIT_EXPECT_EQ(test, apple_dpxbar_set_t8142(&xbar->chip->mux[0], 4), -EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_suspend(xbar->dev), -EBUSY);
+	/* Idle disconnect never stalls with -EBUSY and preserves the active AUX route. */
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_set_t8142(&xbar->chip->mux[0],
+						     MUX_IDLE_DISCONNECT), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x44), 0x00900900U);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x00) & BIT(0), BIT(0));
 
-	/* Release tears down route clocks, re-asserts resets, and restores DCP selector 2. */
+	/* Release tears down route clocks, re-asserts resets, and unblocks suspend. */
 	apple_dpxbar_aux_release(&xbar->chip->mux[0]);
-	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x44), 0x00200200U);
-	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x00) & BIT(2), 0U);
-	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x08) & BIT(2), 0U);
-	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x3c) & BIT(2), 0U);
-	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x04) & BIT(2), BIT(2));
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_suspend(xbar->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x00) & BIT(0), 0U);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x08) & BIT(0), 0U);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x3c) & BIT(0), 0U);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x04) & BIT(0), BIT(0));
 	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x34) & BIT(8), BIT(8));
 
 	/* Active video link refuses AUX acquire (-EBUSY). */
 	xbar->enabled[0] = true;
 	KUNIT_EXPECT_EQ(test, apple_dpxbar_aux_acquire(&xbar->chip->mux[0],
 						       APPLE_DPXBAR_SRC_AUX0), -EBUSY);
-	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x44), 0x00200200U);
 	xbar->enabled[0] = false;
+
+	/* Unbind tears down active AUX, sets removed, and rejects new acquires. */
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_aux_acquire(&xbar->chip->mux[0],
+						       APPLE_DPXBAR_SRC_AUX0), 0);
+	apple_dpxbar_common_domain_release(xbar);
+	KUNIT_EXPECT_TRUE(test, xbar->removed);
+	KUNIT_EXPECT_FALSE(test, xbar->aux_active[0]);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x00) & BIT(0), 0U);
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_aux_acquire(&xbar->chip->mux[0],
+						       APPLE_DPXBAR_SRC_AUX0), -ENODEV);
+	apple_dpxbar_aux_release(&xbar->chip->mux[0]);
 
 	/* Non-T8142 crossbar returns -EOPNOTSUPP. */
 	xbar = apple_dpxbar_test_alloc(test, "apple-dpxbar-t6000-aux",

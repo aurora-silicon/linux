@@ -156,10 +156,11 @@ int apple_dpxbar_link_up(struct mux_control *mux);
 
 /*
  * Display crossbar AUX-only routing (T8142/T6050 layout): temporarily point
- * an inactive output at an AP AUX source (9 = AUX0, 10 = AUX1) while no link
- * clocks are active, then restore the previously selected DCP route on release.
- * Returns -EBUSY if the output's video link is active or AUX is already held,
- * -EINVAL for unsupported source selectors, and -EOPNOTSUPP on other layouts.
+ * an unselected output at an AP AUX source (9 = AUX0, 10 = AUX1) and enable
+ * its route clocks for AUX transfers, then tear them down on release.
+ * Returns -EBUSY if a DCP source is selected on the output, its video link
+ * is active, or AUX is already held; -EINVAL for unsupported selectors;
+ * -ENODEV if the crossbar is unbound; and -EOPNOTSUPP on other layouts.
  */
 #define APPLE_DPXBAR_SRC_AUX0	9U
 #define APPLE_DPXBAR_SRC_AUX1	10U
