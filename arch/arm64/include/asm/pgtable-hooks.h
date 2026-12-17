@@ -106,6 +106,42 @@ enum arm64_pgtable_batch_op {
 };
 
 struct arm64_pgtable_write_ops;
+struct mm_struct;
+struct ptdesc;
+
+enum arm64_pgtable_cache_kind {
+	ARM64_PTCACHE_NONE = 0,
+	ARM64_PTCACHE_PTE = 1,
+	ARM64_PTCACHE_PMD = 2,
+	ARM64_PTCACHE_PUD = 3,
+	ARM64_PTCACHE_PGD = 4,
+	ARM64_PTCACHE_NR_KINDS = 4,
+};
+
+/*
+ * mmu_gather token tag encoding for PTE/PMD/PUD ptdesc pointers:
+ *   bit 0:    user4k fragment VA token (not a ptdesc)
+ *   bits 2:1: enum arm64_pgtable_cache_kind (1=PTE, 2=PMD, 3=PUD) when bit 0==0
+ * struct ptdesc is at least 64-byte aligned, so bits [2:0] are always free.
+ */
+#define ARM64_TLB_PTCACHE_SHIFT		1
+#define ARM64_TLB_PTCACHE_MASK		(0x3UL << ARM64_TLB_PTCACHE_SHIFT)
+
+static __always_inline void *
+arm64_pgtable_tlb_token(struct ptdesc *ptdesc,
+			enum arm64_pgtable_cache_kind kind)
+{
+	return (void *)((unsigned long)ptdesc |
+			((unsigned long)kind << ARM64_TLB_PTCACHE_SHIFT));
+}
+
+struct arm64_pgtable_cache_stats {
+	u64 hits;
+	u64 misses;
+	u64 frees_cached;
+	u64 evicts;
+	u64 shrunk;
+};
 
 #ifdef CONFIG_ARM64_PGTABLE_WRITE_HOOKS
 
@@ -180,6 +216,8 @@ struct arm64_pgtable_batch_entry {
  * @table_free_if_marked: Optional; like @table_free, but silently ignores pages
  *                        that are not tracked as page-table pages (used when
  *                        freeing mixed control-page lists such as kexec).
+ * @use_table_cache: Optional; opt in to the per-CPU pre-typed user page-table
+ *                   page cache. Requires @table_alloc and @table_free.
  *
  * All callbacks may be invoked from atomic, spinlock-held, or hard-IRQ context
  * (for example __set_fixmap() in ghes_iounmap_irq()) and must not sleep.
@@ -215,11 +253,13 @@ struct arm64_pgtable_write_ops {
 			   unsigned int flags, unsigned long caller);
 	void (*table_free_if_marked)(phys_addr_t pa, unsigned int order,
 				     unsigned long caller);
+	bool use_table_cache;
 };
 
 DECLARE_STATIC_KEY_FALSE(arm64_pgtable_write_hooks_key);
 DECLARE_STATIC_KEY_FALSE(arm64_pgtable_write_batch_key);
 DECLARE_STATIC_KEY_FALSE(arm64_pgtable_clear_batch_key);
+DECLARE_STATIC_KEY_FALSE(arm64_pgtable_table_cache_key);
 DECLARE_PER_CPU(unsigned int, arm64_pgtable_batch_nr);
 DECLARE_STATIC_KEY_FALSE(arm64_pgtable_no_table_attrs_key);
 DECLARE_STATIC_KEY_FALSE(arm64_pgtable_no_cont_bit_key);
@@ -261,6 +301,11 @@ void __arm64_pgtable_page_alloc(phys_addr_t pa, unsigned int order, int level,
 void __arm64_pgtable_page_free(phys_addr_t pa, unsigned int order,
 			       unsigned int flags);
 void __arm64_pgtable_page_free_if_marked(phys_addr_t pa, unsigned int order);
+struct ptdesc *__arm64_pgtable_cache_alloc(struct mm_struct *mm,
+					   enum arm64_pgtable_cache_kind kind);
+bool __arm64_pgtable_cache_free_ptdesc(struct ptdesc *ptdesc,
+				       enum arm64_pgtable_cache_kind kind);
+void arm64_pgtable_cache_read_stats(struct arm64_pgtable_cache_stats *out);
 
 /**
  * arm64_pgtable_write_hooks_enabled() - Check whether a write backend is active.
@@ -292,6 +337,27 @@ static __always_inline bool arm64_pgtable_write_batch_enabled(void)
 static __always_inline bool arm64_pgtable_clear_batch_enabled(void)
 {
 	return static_branch_unlikely(&arm64_pgtable_clear_batch_key);
+}
+
+static __always_inline bool arm64_pgtable_table_cache_enabled(void)
+{
+	return static_branch_unlikely(&arm64_pgtable_table_cache_key);
+}
+
+static __always_inline struct ptdesc *
+arm64_pgtable_cache_alloc(struct mm_struct *mm,
+			  enum arm64_pgtable_cache_kind kind)
+{
+	return __arm64_pgtable_cache_alloc(mm, kind);
+}
+
+static __always_inline bool
+arm64_pgtable_cache_free_ptdesc(struct ptdesc *ptdesc,
+				enum arm64_pgtable_cache_kind kind)
+{
+	if (static_branch_unlikely(&arm64_pgtable_table_cache_key))
+		return __arm64_pgtable_cache_free_ptdesc(ptdesc, kind);
+	return false;
 }
 
 /**
@@ -588,6 +654,37 @@ static __always_inline bool arm64_pgtable_write_batch_enabled(void)
 static __always_inline bool arm64_pgtable_clear_batch_enabled(void)
 {
 	return false;
+}
+
+static __always_inline bool arm64_pgtable_table_cache_enabled(void)
+{
+	return false;
+}
+
+static __always_inline struct ptdesc *
+arm64_pgtable_cache_alloc(struct mm_struct *mm,
+			  enum arm64_pgtable_cache_kind kind)
+{
+	return NULL;
+}
+
+static __always_inline bool
+arm64_pgtable_cache_free_ptdesc(struct ptdesc *ptdesc,
+				enum arm64_pgtable_cache_kind kind)
+{
+	return false;
+}
+
+static __always_inline void
+arm64_pgtable_cache_read_stats(struct arm64_pgtable_cache_stats *out)
+{
+	if (out) {
+		out->hits = 0;
+		out->misses = 0;
+		out->frees_cached = 0;
+		out->evicts = 0;
+		out->shrunk = 0;
+	}
 }
 
 static __always_inline void __arm64_pgtable_clear_batch(ptval_t *slot,

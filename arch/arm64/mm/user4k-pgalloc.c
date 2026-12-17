@@ -265,16 +265,22 @@ void arm64_user4k_pt_free(void *table)
 	}
 }
 
-void arm64_pgtable_free(void *table)
+void arm64_pgtable_free_kind(void *table, enum arm64_pgtable_cache_kind kind)
 {
 	struct ptdesc *pt = virt_to_ptdesc(table);
 
-	if (test_bit(PT_fragmented, &pt->pt_flags.f))
+	if (test_bit(PT_fragmented, &pt->pt_flags.f)) {
 		arm64_user4k_pt_free(table);
-	else {
+	} else {
 		VM_BUG_ON(!PAGE_ALIGNED(table));
-		pagetable_dtor_free(pt);
+		if (!kind || !arm64_pgtable_cache_free_ptdesc(pt, kind))
+			pagetable_dtor_free(pt);
 	}
+}
+
+void arm64_pgtable_free(void *table)
+{
+	arm64_pgtable_free_kind(table, ARM64_PTCACHE_NONE);
 }
 
 void arm64_user4k_pt_cache_destroy(struct mm_struct *mm)
@@ -303,6 +309,14 @@ static void fragment_slot_free_rcu(struct rcu_head *rcu)
 	arm64_user4k_pt_free(slot->table);
 }
 
+static void arm64_pte_free_rcu(struct rcu_head *rcu)
+{
+	struct ptdesc *pt = container_of(rcu, struct ptdesc, pt_rcu_head);
+
+	if (!arm64_pgtable_cache_free_ptdesc(pt, ARM64_PTCACHE_PTE))
+		pagetable_dtor_free(pt);
+}
+
 void arm64_pte_free_defer(struct mm_struct *mm, pgtable_t table)
 {
 	struct ptdesc *pt = virt_to_ptdesc(table);
@@ -319,6 +333,8 @@ void arm64_pte_free_defer(struct mm_struct *mm, pgtable_t table)
 			set_bit(PT_frag_defer, &pt->pt_flags.f);
 			arm64_user4k_pt_free(table);
 		}
+	} else if (mm != &init_mm && arm64_pgtable_table_cache_enabled()) {
+		call_rcu(&pt->pt_rcu_head, arm64_pte_free_rcu);
 	} else {
 		call_rcu(&pt->pt_rcu_head, fragment_owner_free_rcu);
 	}
@@ -326,8 +342,17 @@ void arm64_pte_free_defer(struct mm_struct *mm, pgtable_t table)
 
 void __tlb_remove_table(void *token)
 {
-	if ((unsigned long)token & 1)
-		arm64_user4k_pt_free((void *)((unsigned long)token & ~1UL));
-	else
-		pagetable_dtor_free(token);
+	unsigned long raw = (unsigned long)token;
+
+	if (raw & 1UL) {
+		arm64_user4k_pt_free((void *)(raw & ~1UL));
+	} else {
+		enum arm64_pgtable_cache_kind kind =
+			(raw & ARM64_TLB_PTCACHE_MASK) >> ARM64_TLB_PTCACHE_SHIFT;
+		struct ptdesc *pt =
+			(struct ptdesc *)(raw & ~ARM64_TLB_PTCACHE_MASK);
+
+		if (!kind || !arm64_pgtable_cache_free_ptdesc(pt, kind))
+			pagetable_dtor_free(pt);
+	}
 }

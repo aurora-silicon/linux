@@ -16,7 +16,7 @@
 
 #define __HAVE_ARCH_PGD_FREE
 #define __HAVE_ARCH_PUD_FREE
-#ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
+#if defined(CONFIG_ARM64_USER4K_EXPERIMENTAL) || defined(CONFIG_ARM64_PGTABLE_WRITE_HOOKS)
 #define __HAVE_ARCH_PTE_ALLOC_ONE
 #define __HAVE_ARCH_PTE_FREE
 #define __HAVE_ARCH_PMD_ALLOC_ONE
@@ -25,6 +25,63 @@
 #endif
 #include <asm-generic/pgalloc.h>
 #include <asm/user-pgalloc.h>
+
+#if !defined(CONFIG_ARM64_USER4K_EXPERIMENTAL) && defined(CONFIG_ARM64_PGTABLE_WRITE_HOOKS)
+static inline pgtable_t pte_alloc_one_noprof(struct mm_struct *mm)
+{
+	if (mm != &init_mm && arm64_pgtable_table_cache_enabled()) {
+		struct ptdesc *pt = arm64_pgtable_cache_alloc(mm, ARM64_PTCACHE_PTE);
+
+		return pt ? pgtable_from_page(ptdesc_page(pt)) : NULL;
+	}
+	return __pte_alloc_one_noprof(mm, GFP_PGTABLE_USER);
+}
+#define pte_alloc_one(...) alloc_hooks(pte_alloc_one_noprof(__VA_ARGS__))
+
+static inline void pte_free(struct mm_struct *mm, pgtable_t pte_page)
+{
+	struct ptdesc *ptdesc = page_ptdesc(pgtable_to_page(pte_page));
+
+	if (mm == &init_mm ||
+	    !arm64_pgtable_cache_free_ptdesc(ptdesc, ARM64_PTCACHE_PTE))
+		pagetable_dtor_free(ptdesc);
+}
+
+#if CONFIG_PGTABLE_LEVELS > 2
+static inline pmd_t *pmd_alloc_one_noprof(struct mm_struct *mm, unsigned long addr)
+{
+	if (mm != &init_mm && arm64_pgtable_table_cache_enabled()) {
+		struct ptdesc *pt = arm64_pgtable_cache_alloc(mm, ARM64_PTCACHE_PMD);
+
+		return pt ? ptdesc_address(pt) : NULL;
+	}
+	return __pmd_alloc_one_noprof(mm, addr);
+}
+#define pmd_alloc_one(...) alloc_hooks(pmd_alloc_one_noprof(__VA_ARGS__))
+
+static inline void pmd_free(struct mm_struct *mm, pmd_t *pmd)
+{
+	struct ptdesc *ptdesc = virt_to_ptdesc(pmd);
+
+	if (mm == &init_mm ||
+	    !arm64_pgtable_cache_free_ptdesc(ptdesc, ARM64_PTCACHE_PMD))
+		pagetable_dtor_free(ptdesc);
+}
+#endif
+
+#if CONFIG_PGTABLE_LEVELS > 3
+static inline pud_t *pud_alloc_one_noprof(struct mm_struct *mm, unsigned long addr)
+{
+	if (mm != &init_mm && arm64_pgtable_table_cache_enabled()) {
+		struct ptdesc *pt = arm64_pgtable_cache_alloc(mm, ARM64_PTCACHE_PUD);
+
+		return pt ? ptdesc_address(pt) : NULL;
+	}
+	return __pud_alloc_one_noprof(mm, addr);
+}
+#define pud_alloc_one(...) alloc_hooks(pud_alloc_one_noprof(__VA_ARGS__))
+#endif
+#endif
 
 #define PGD_SIZE	(PTRS_PER_PGD * sizeof(pgd_t))
 
@@ -84,9 +141,13 @@ static inline void pud_free(struct mm_struct *mm, pud_t *pud)
 	if (mm_pud_folded(mm))
 		return;
 #ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
-	arm64_pgtable_free(pud);
+	arm64_pgtable_free_kind(pud, mm != &init_mm ? ARM64_PTCACHE_PUD :
+						      ARM64_PTCACHE_NONE);
 #else
-	__pud_free(mm, pud);
+	if (mm == &init_mm ||
+	    !arm64_pgtable_cache_free_ptdesc(virt_to_ptdesc(pud),
+					     ARM64_PTCACHE_PUD))
+		__pud_free(mm, pud);
 #endif
 }
 #else
