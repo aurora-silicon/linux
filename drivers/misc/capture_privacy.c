@@ -1518,6 +1518,7 @@ static int cp_ioctl_set_sprite(struct capture_privacy_sprite_upload __user *argp
 	sprite = kvzalloc(struct_size(sprite, pixels, pixel_count), GFP_KERNEL);
 	if (!sprite)
 		return -ENOMEM;
+	sprite->pixel_count = pixel_count;
 
 	src = u64_to_user_ptr(u.pixels);
 	if (stride == row_bytes) {
@@ -1527,7 +1528,7 @@ static int cp_ioctl_set_sprite(struct capture_privacy_sprite_upload __user *argp
 		}
 	} else {
 		for (y = 0; y < u.height; y++) {
-			if (copy_from_user(sprite->pixels + (size_t)y * u.width,
+			if (copy_from_user(&sprite->pixels[(size_t)y * u.width],
 					   src + (size_t)y * stride, row_bytes)) {
 				kvfree(sprite);
 				return -EFAULT;
@@ -1551,7 +1552,6 @@ static int cp_ioctl_set_sprite(struct capture_privacy_sprite_upload __user *argp
 	sprite->solid_pixels = metrics.solid_pixels;
 	sprite->has_internal_contrast = metrics.has_internal_contrast;
 	sprite->has_chromatic_vis = metrics.has_chromatic_vis;
-	sprite->pixel_count = pixel_count;
 	return cp_commit_sprite(u.slot, sprite);
 }
 
