@@ -513,11 +513,44 @@ static int centauri_t6050_cycle(struct centauri_t6050 *c)
 	return ret;
 }
 
+#define CENTAURI_T6050_ASPM_STATES \
+	(PCIE_LINK_STATE_L1 | PCIE_LINK_STATE_L1_1 | PCIE_LINK_STATE_L1_2 | \
+	 PCIE_LINK_STATE_L1_1_PCIPM | PCIE_LINK_STATE_L1_2_PCIPM)
+
+static void centauri_t6050_aspm_enable(struct centauri_t6050 *c)
+{
+	struct pci_dev *bridge = c->pdev->bus->self;
+	struct device_node *np = bridge ? pci_device_to_OF_node(bridge) : NULL;
+
+	if (!np || !of_property_read_bool(np, "supports-clkreq"))
+		return;
+	if (atomic_cmpxchg(&c->aspm_enabled, 0, 1))
+		return;
+	/*
+	 * Operational firmware is up and sibling functions have been rescanned:
+	 * release the host's ROM-personality ASPM hold and enable L1/L1SS across
+	 * all functions on the link.
+	 */
+	pci_enable_link_state(c->pdev, CENTAURI_T6050_ASPM_STATES);
+	pcie_aspm_sleep_restore(c->pdev, PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1);
+}
+
+static void centauri_t6050_aspm_disable(struct centauri_t6050 *c)
+{
+	int ret;
+
+	if (!atomic_xchg(&c->aspm_enabled, 0))
+		return;
+	ret = pcie_aspm_sleep_disable(c->pdev, PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1);
+	if (ret)
+		pci_warn(c->pdev, "failed to suppress ASPM: %d\n", ret);
+}
+
 static void centauri_t6050_boot_worker(struct work_struct *work)
 {
 	struct centauri_t6050 *c = container_of(to_delayed_work(work), struct centauri_t6050, boot_work);
 	struct pci_dev *beta = NULL;
-	bool retry = false, fault = false;
+	bool retry = false, fault = false, ready_aspm = false;
 	int ret;
 
 	mutex_lock(&c->boot_lock);
@@ -536,8 +569,10 @@ static void centauri_t6050_boot_worker(struct work_struct *work)
 			break;
 		case CEN_BOOT_IPC:
 			ret = centauri_t6050_start_ipc(c, &beta);
-			if (!ret)
+			if (!ret) {
 				c->boot_phase = CEN_BOOT_READY;
+				ready_aspm = true;
+			}
 			break;
 		default:
 			goto out;
@@ -561,6 +596,8 @@ out:
 	mutex_unlock(&c->boot_lock);
 	if (beta)
 		centauri_t6050_attach_beta(c, beta);
+	if (ready_aspm && !READ_ONCE(c->removing))
+		centauri_t6050_aspm_enable(c);
 	if (fault)
 		centauri_t6050_fault_report(c, "startup failed");
 	if (retry && !READ_ONCE(c->removing))
@@ -880,6 +917,7 @@ static int centauri_t6050_quiesce(struct centauri_t6050 *c)
 	/* Pairs with control_ready: no new consumer can attach. */
 	smp_store_release(&c->ready, false);
 	cancel_delayed_work_sync(&c->boot_work);
+	centauri_t6050_aspm_disable(c);
 	/* Never hold boot_lock over an HCI close or Bluetooth work cancellation. */
 	ret = centauri_t6050_beta_call(c->recovery, false);
 	mutex_lock(&c->boot_lock);
@@ -1222,6 +1260,8 @@ void centauri_t6050_fault_report(struct centauri_t6050 *c, const char *why)
 	struct centauri_t6050_rewake *rw = c ? c->recovery : NULL;
 	bool queued;
 
+	if (c)
+		centauri_t6050_aspm_disable(c);
 	if (!rw || !c->warm_reset || READ_ONCE(c->removing))
 		return;
 	guard(mutex)(&cen_recovery_lock);
@@ -1696,6 +1736,7 @@ static int centauri_t6050_resume(struct device *dev)
 			ret, id0, id1,
 			id0 == c->saved_pci_id[0] ? readl(c->bar + 0x8000) : ~0U,
 			id0 == c->saved_pci_id[0] ? readl(c->bar + 0x8050) : ~0U);
+		centauri_t6050_aspm_disable(c);
 		apple_centauri_sleep_recovery_needed(pdev, ret);
 		return 0;
 	}

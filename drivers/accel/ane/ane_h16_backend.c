@@ -245,11 +245,27 @@ static void ane_h16_delay(void *ctx, unsigned int us)
 		usleep_range(us, us + 50);
 }
 
+static bool ane_h16_log_is_failure(const char *item)
+{
+	return strstr(item, "failed") || strstr(item, "FAILED") ||
+	       strstr(item, "refused") || strstr(item, "refusal") ||
+	       strstr(item, "quarantine") || strstr(item, "timeout") ||
+	       strstr(item, "no register table") ||
+	       strstr(item, "no process pool") ||
+	       strstr(item, "differs") ||
+	       strstr(item, "lost across sleep") ||
+	       strstr(item, "EXECUTE ") ||
+	       strstr(item, "fwlog");
+}
+
 static void ane_h16_log(void *ctx, const char *item, u64 a, u64 b)
 {
 	struct ane_h16_device *h = ctx;
 
-	dev_info(h->dev, "H16 %s %llx %llx\n", item, a, b);
+	if (ane_h16_log_is_failure(item))
+		dev_info(h->dev, "H16 %s %llx %llx\n", item, a, b);
+	else
+		dev_dbg(h->dev, "H16 %s %llx %llx\n", item, a, b);
 }
 
 /* Engines that cycle cold across sleep park through runtime PM between requests. */
@@ -476,7 +492,7 @@ static int ane_h16_power_down(struct ane_h16_device *h)
 			pm_runtime_put_sync(h->power[0]);
 		h->sys_on = false;
 	}
-	dev_info(h->dev, "H16 ANE: powered down\n");
+	dev_dbg(h->dev, "H16 ANE: powered down\n");
 	return 0;
 }
 
@@ -1048,7 +1064,7 @@ int ane_h16_backend_runtime_suspend(struct device *dev)
 	WRITE_ONCE(h->parked, true);
 	WRITE_ONCE(h->session.parked, true);
 	wake_up_all(&h->session.wake);
-	dev_info(dev, "H16 ANE: idle: parked until the next request\n");
+	dev_dbg(dev, "H16 ANE: idle: parked until the next request\n");
 	return 0;
 }
 
@@ -1566,7 +1582,7 @@ static int ane_h16_map_heap_tail(struct ane_h16_device *h)
 	if (ret)
 		return ret;
 	h->heap_tail = s;
-	dev_info(h->dev, "H16 firmware heap tail mapped at %llx bytes %llx writable\n",
+	dev_dbg(h->dev, "H16 firmware heap tail mapped at %llx bytes %llx writable\n",
 		 tail, end - tail);
 	return 0;
 }
@@ -1629,7 +1645,7 @@ static int ane_h16_map(void *ctx)
 					IOMMU_READ | IOMMU_CACHE | (i ? IOMMU_WRITE : 0));
 		if (ret)
 			return ret;
-		dev_info(h->dev, "H16 preload %s mapped at %llx bytes %llx\n",
+		dev_dbg(h->dev, "H16 preload %s mapped at %llx bytes %llx\n",
 			 i ? "DATA" : "TEXT", b->soc->preload_dva[i], b->soc->preload_size[i]);
 	}
 	ret = ane_h16_map_heap_tail(h);
@@ -1652,7 +1668,7 @@ static int ane_h16_map(void *ctx)
 					IOMMU_READ | IOMMU_WRITE | IOMMU_MMIO);
 		if (ret)
 			return ret;
-		dev_info(h->dev, "H16 identity MMIO %llx mapped\n", page);
+		dev_dbg(h->dev, "H16 identity MMIO %llx mapped\n", page);
 	}
 	return 0;
 }
@@ -1972,7 +1988,7 @@ static int ane_h16_alloc_shared(void *ctx, size_t size, u32 tag, struct ane_fw_s
 	ret = ane_h16_alloc_prot(h, ANE_H16_SHARED_ANY, size,
 				 IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE, out);
 	if (!ret)
-		dev_info(h->dev, "H16 SHAREDMALLOC bytes %zx tag %08x DVA %llx\n",
+		dev_dbg(h->dev, "H16 SHAREDMALLOC bytes %zx tag %08x DVA %llx\n",
 			 size, tag, out->dva);
 	return ret;
 }
@@ -1989,7 +2005,7 @@ static void ane_h16_shared_note(void *ctx, const char *event, u64 dva, u64 size,
 {
 	struct ane_h16_device *h = ctx;
 
-	dev_info(h->dev, "H16 SHAREDMALLOC %s bytes %llx tag %08x DVA %llx\n",
+	dev_dbg(h->dev, "H16 SHAREDMALLOC %s bytes %llx tag %08x DVA %llx\n",
 		 event, size, tag, dva);
 }
 
@@ -3043,7 +3059,7 @@ static int ane_h16_preload_identity(struct ane_h16_device *h)
 	h->shared_next = b->build->shared_dva;
 	h->program_start = b->build->shared_dva + ANE_FW_SHARED_TOTAL;
 	h->program_end = h->program_start + ANE_H16_PROGRAM_WINDOW;
-	dev_info(h->dev, "H16 preload identity %s accepted\n", identity);
+	dev_dbg(h->dev, "H16 preload identity %s accepted\n", identity);
 out:
 	vfree(second);
 	vfree(snap[0]);
@@ -3080,7 +3096,7 @@ static int ane_h16_program_stage(struct ane_h16_device *h)
 	}
 	WRITE_ONCE(h->program_ready, true);
 	ane_h16_irq_wait_set(h, true);
-	dev_info(h->dev, "H16 stage 5 program window %llx..%llx%s\n", h->program_start,
+	dev_dbg(h->dev, "H16 stage 5 program window %llx..%llx%s\n", h->program_start,
 		 h->program_end - 1, h->clpc ? ", CLPC input attached" : "");
 	return 0;
 }
@@ -3117,9 +3133,9 @@ static int ane_h16_advance(struct ane_h16_device *h, enum ane_h16_stage stage)
 			return ret;
 		}
 		if (h->boot.stage == ANE_H16_STARTUP)
-			print_hex_dump(KERN_INFO, "H16 RESOURCE_INFO ", DUMP_PREFIX_OFFSET, 16, 1,
-				       h->boot.resource_info, sizeof(h->boot.resource_info),
-				       false);
+			print_hex_dump_debug("H16 RESOURCE_INFO ", DUMP_PREFIX_OFFSET, 16, 1,
+					     h->boot.resource_info, sizeof(h->boot.resource_info),
+					     false);
 	}
 	if (stage == ANE_H16_PROGRAM) {
 		ret = ane_h16_program_stage(h);
@@ -3129,7 +3145,7 @@ static int ane_h16_advance(struct ane_h16_device *h, enum ane_h16_stage stage)
 		}
 		ane_h16_rpm_idle(h);
 	}
-	dev_info(h->dev, "H16 stage %s complete%s\n", ane_h16_stage_name(stage),
+	dev_dbg(h->dev, "H16 stage %s complete%s\n", ane_h16_stage_name(stage),
 		 h->boot.ran ? "; held until reboot" : "");
 	return 0;
 refuse:

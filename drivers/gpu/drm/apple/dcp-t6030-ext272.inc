@@ -191,7 +191,8 @@ static int dcp_ext272_map(struct apple_dcp *dcp, struct dcp_ext272 *x)
 			return -ENOMEM;
 	}
 
-	x->fe_first = of_device_is_compatible(dev->of_node, "apple,t6031-dcpext");
+	x->fe_first = of_device_is_compatible(dev->of_node, "apple,t6031-dcpext") ||
+		      of_device_is_compatible(dev->of_node, "apple,t6034-dcpext");
 	if (x->fe_first) {
 		ret = of_parse_phandle_with_fixed_args(dev->of_node, "apple,ext-idle-power",
 						       2, 0, &win);
@@ -962,6 +963,12 @@ static int dcp_ext272_resume(struct apple_dcp *dcp)
 						 msecs_to_jiffies(EXT272_PLUG_MS));
 		}
 		dcp_s2r_hdmi_irq_enable(dcp);
+		/*
+		 * The reinit powers the HDMI converter up, display or not, and the
+		 * suspend dropped a pending power-down with the Type-C work it
+		 * disabled: down again if no display is attached.
+		 */
+		dcp_fabric_hdmi_converter_idle(dcp);
 	}
 	dcp_ext272_gates_log(dcp, "after the restart");
 	dev_info(dcp->dev, "TEST ext272: firmware restarted warm (%s)%s\n",
