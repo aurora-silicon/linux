@@ -215,6 +215,10 @@ impl FwWaits {
     }
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn live_count(&self) -> usize { self.live_foreign_count(None) }
+    pub(crate) fn first_unsignalled(&self) -> Option<Fence> {
+        if !self.adopted { return None; }
+        self.fences.iter().flatten().find(|f| !shim::fence_is_signaled(f.raw())).cloned()
+    }
     pub(crate) fn first_foreign_fence(&self, own_qid: Option<u32>) -> Option<Fence> {
         if !self.adopted { return None; }
         self.srcs.iter().zip(self.fences.iter()).find_map(|(src, f)| {
@@ -576,14 +580,30 @@ fn render_covered(cmd: &ring::DecodedCmd) -> bool {
     cmd.render.ta_prior_render != 0 || cmd.render.frag_prior_render != 0
 }
 
+fn backlog_max_fw_waits(
+    is_m5: bool, render_cross_waits: bool, is_compute: bool, local_render_busy: bool,
+) -> usize {
+    if is_m5 && render_cross_waits {
+        FW_WAITS
+    } else if !is_compute && render_cross_waits {
+        1
+    } else if is_compute && !local_render_busy {
+        1
+    } else {
+        0
+    }
+}
 fn render_prefix_target(cmd: &DecodedCmd) -> u64 {
-    let r = &cmd.render;
-    let back = match (r.ta_prior_render, r.frag_prior_render) {
-        (0, 0) => return 0,
-        (a, 0) | (0, a) => a,
-        (a, b) => a.min(b),
+    let stage = |prior: u64| {
+        if prior == 0 {
+            0
+        } else if prior >= cmd.rseq {
+            cmd.rseq.saturating_sub(1)
+        } else {
+            cmd.rseq - prior
+        }
     };
-    cmd.rseq.saturating_sub(back)
+    stage(cmd.render.ta_prior_render).max(stage(cmd.render.frag_prior_render))
 }
 
 fn renders_independent(cmds: &[DecodedCmd], i: usize, j: usize) -> bool {
@@ -3903,6 +3923,7 @@ impl SksmRenderGraph {
                 self.pb_discard_gva, self.pb_slot,
             );
             self.pb_graph.clean_all();
+            self.cluster_affinity = 0;
         }
     }
     fn bind_vm(&mut self, vm: &Vm) -> Result {
@@ -5110,11 +5131,18 @@ impl RenderLog {
         if overlap.is_some() && overlap == last { return last; }
         overlap.max(fs_kick_through(last, self.through(target, pair)))
     }
+    pub(crate) fn clear_pair(&mut self, pair: usize) {
+        for m in self.marks.iter_mut() {
+            if m.seq != 0 && usize::from(m.pair) == pair {
+                *m = RenderMark::EMPTY;
+            }
+        }
+    }
     pub(crate) fn through(&self, target: u64, pair: usize) -> Through {
         let floor = self.newest.saturating_sub(RENDER_LOG as u64);
         let at = self.marks
             .iter().filter(|m| m.seq > floor && m.seq <= target && usize::from(m.pair) == pair)
-            .max_by_key(|m| m.kick);
+            .max_by_key(|m| m.seq);
         match at {
             Some(m) => Through::At(*m),
             None if self.newest > RENDER_LOG as u64 => Through::Newest,
@@ -7986,6 +8014,7 @@ impl Queue {
                 let mut waiting: [Option<Fence>; LANES] = [const { None }; LANES];
                 let mut chosen = None;
                 let rend0_busy = self.render_stamp_slot.in_flight() > 0;
+                let rend1_busy = g.render_sibling.as_ref().is_some_and(|s| s.slot.in_flight() > 0);
                 let g17p_own_qid = (!self.spec.is_m5_family() && !self.spec.is_classic())
                     .then(|| g.sksm_compute.as_ref().map(|sc| sc.qid)).flatten();
                 for (lane, (backlog, wait)) in
@@ -8008,12 +8037,15 @@ impl Queue {
                             == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
                     let max_waits = if first.next >= first.cmds.len() {
                         0
-                    } else if self.spec.firmware_render_cross_waits() {
-                        FW_WAITS
-                    } else if is_first_compute
-                        && !(ring::render_target(&first.cmds[first.next]).is_some() && rend0_busy) {
-                        1
-                    } else { 0 };
+                    } else {
+                        let local_render_busy = is_first_compute
+                            && ring::render_target(&first.cmds[first.next]).is_some()
+                            && (rend0_busy || rend1_busy);
+                        backlog_max_fw_waits(
+                            self.spec.is_m5_family(), self.spec.firmware_render_cross_waits(),
+                            is_first_compute, local_render_busy,
+                        )
+                    };
                     let own_qid = if is_first_compute { g17p_own_qid } else { None };
                     let no_query_access =
                         deferred_no_query_access(first.no_query_access, &first.cmds[first.next..]);
@@ -8502,7 +8534,29 @@ impl Queue {
                         let host_ts_blocked = is_compute && query_access && fw_waits.has_host_ts();
                         if (!can_fw_wait && fw_waits.has_pending())
                             || (can_fw_wait && (!settled || !representable || host_ts_blocked)) {
-                            blocked = Some((ci, tmp_cons, None, KeepReason::FwSettle));
+                            let blocker = fw_waits.first_unsignalled().or_else(|| {
+                                if is_compute {
+                                    primary.then(|| self.render_stamp_slot.latest_pending())
+                                        .flatten()
+                                        .or_else(|| {
+                                            sibling.then(|| {
+                                                g.render_sibling.as_ref()
+                                                    .and_then(|s| s.slot.latest_pending())
+                                            }).flatten()
+                                        })
+                                } else {
+                                    let other = 1 - rend_pair;
+                                    self.render_busy(&g, other).then(|| {
+                                        if other == 0 {
+                                            self.render_stamp_slot.latest_pending()
+                                        } else {
+                                            g.render_sibling.as_ref()
+                                                .and_then(|s| s.slot.latest_pending())
+                                        }
+                                    }).flatten().or_else(|| self.stamp_slot.latest_pending())
+                                }
+                            });
+                            blocked = Some((ci, tmp_cons, blocker, KeepReason::FwSettle));
                             continue 'cmds;
                         }
                         if can_fw_wait && fw_waits.has_host_ts()
@@ -10543,6 +10597,7 @@ impl Queue {
                             g.last_fs_kick[1] = None;
                             g.render_order[1] = 0;
                             g.forget_live(1, q.render_pairs);
+                            g.render_log.clear_pair(1);
                             Some((g.take_render_sibling(), q.vm.clone(), q.fw.clone()))
                         }
                         _ => None,
@@ -10945,6 +11000,60 @@ mod render_overlap_tests {
         assert!(paired_waits_fit(1, 1, false));
         assert!(!paired_waits_fit(1, 1, true));
         assert_eq!(render_engine(1), RETAINED_SIBLING);
+    }
+    #[test]
+    fn test_hal200_review_fixes() {
+        // 1. render_prefix_target keeps full wait when prior >= rseq, and takes max of stages.
+        let mut a = DecodedCmd::zeroed();
+        a.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+        a.rseq = 1;
+        a.attachments.count = 1;
+        a.attachments.ranges[0] = (0x1000, 0x2000);
+        let mut b = DecodedCmd::zeroed();
+        b.pkt_type = a.pkt_type;
+        b.rseq = 2;
+        b.attachments.count = 1;
+        b.attachments.ranges[0] = (0x4000, 0x5000);
+        assert_eq!(render_prefix_target(&b), 0);
+        b.render.ta_prior_render = 2;
+        assert_eq!(render_prefix_target(&b), 1);
+        assert!(!renders_independent(&[a.clone(), b.clone()], 0, 1));
+        b.render.ta_prior_render = 5;
+        assert_eq!(render_prefix_target(&b), 1);
+        assert!(!renders_independent(&[a.clone(), b.clone()], 0, 1));
+        let mut c = b.clone();
+        c.rseq = 3;
+        c.render.ta_prior_render = 5;
+        c.render.frag_prior_render = 2;
+        assert_eq!(render_prefix_target(&c), 2);
+        c.render.ta_prior_render = 0;
+        assert_eq!(render_prefix_target(&c), 1);
+        let mut first = a.clone();
+        first.render.ta_prior_render = 1;
+        assert_eq!(render_prefix_target(&first), 0);
+
+        // 2. RenderLog::clear_pair drops reclaimed sibling entries and through() orders by seq.
+        let mut log = RenderLog::new().unwrap();
+        log.note(RenderMark { seq: 1, kick: 500, stamp: 1, pair: 1, initbm: false });
+        log.note(RenderMark { seq: 2, kick: 100, stamp: 2, pair: 0, initbm: false });
+        log.clear_pair(1);
+        assert_eq!(log.through(2, 1), Through::Nothing);
+        assert_eq!(
+            log.through(2, 0),
+            Through::At(RenderMark { seq: 2, kick: 100, stamp: 2, pair: 0, initbm: false }),
+        );
+        log.note(RenderMark { seq: 3, kick: 900, stamp: 3, pair: 1, initbm: false });
+        log.note(RenderMark { seq: 4, kick: 10, stamp: 1, pair: 1, initbm: false });
+        assert_eq!(
+            log.through(4, 1),
+            Through::At(RenderMark { seq: 4, kick: 10, stamp: 1, pair: 1, initbm: false }),
+        );
+
+        // 3. Non-M5 backlog caps firmware waits at 1 and rejects compute with busy local render.
+        assert_eq!(backlog_max_fw_waits(true, true, false, false), FW_WAITS);
+        assert_eq!(backlog_max_fw_waits(false, true, false, false), 1);
+        assert_eq!(backlog_max_fw_waits(false, true, true, false), 1);
+        assert_eq!(backlog_max_fw_waits(false, true, true, true), 0);
     }
     #[test]
     fn test_hal200_fragment_wait() {
