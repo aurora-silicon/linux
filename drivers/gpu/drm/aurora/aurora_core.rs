@@ -4924,6 +4924,31 @@ mod tests {
             !abi::PROFILE_HAL300_27_3.compute_ti_spill_launch);
     }
     #[test]
+    fn test_sksm_v26b123_refuses_older_firmware() {
+        /* The T6040 and T6041 have only their 27.2 (26B123) profile: 25G83 (26.6.2), 26.5.2, an
+         * unfilled <0 0 0> and anything before 27.2 are refused, 27.2 and later are not. */
+        for id in [0x6040, 0x6041] {
+            let spec = ok!(chip::lookup_by_id(id));
+            let spec = chip::select_sksm_for_fw(spec, [26, 6, 2]);
+            let prof = abi::select_profile(spec, core::ptr::null_mut());
+            checks!(spec.is_sksm_v26b123(), [prof.major, prof.minor, prof.patch] == [27, 2, 0]);
+            for old in [[26, 6, 2], [26, 5, 2], [0, 0, 0], [27, 1, 9], [27, 0, 0]] {
+                checks!(abi::firmware_predates_profile(spec, prof, old));
+            }
+            for new in [[27, 2, 0], [27, 2, 1], [27, 3, 0], [28, 0, 0]] {
+                checks!(!abi::firmware_predates_profile(spec, prof, new));
+            }
+        }
+        /* Specs with a profile for older firmware, or none of this protocol, are not refused:
+         * the J700 on 26.6.2 keeps its HAL200 spec. */
+        let j700 = chip::select_sksm_for_fw(ok!(chip::lookup_by_id(0x8140)), [26, 6, 2]);
+        checks!(!abi::firmware_predates_profile(
+            j700, abi::select_profile(j700, core::ptr::null_mut()), [26, 6, 2]));
+        for spec in chip::CHIPS.iter().filter(|s| !s.is_sksm_v26b123()) {
+            checks!(!abi::firmware_predates_profile(spec, &abi::PROFILE_HAL300_27_2, [0, 0, 0]));
+        }
+    }
+    #[test]
     fn test_classic_fragment_attachments() {
         for (id, classic) in [(0x8122, true), (0x8132, true), (0x6030, true), (0x8140, false)] {
             eqs!(ring::RenderLimits::of(ok!(chip::lookup_by_id(id))).attachments => classic);
