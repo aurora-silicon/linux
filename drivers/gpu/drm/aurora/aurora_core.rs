@@ -61,6 +61,10 @@ kernel::module_platform_driver! {
             default: 5000,
             description: "Hardware hang timeout in milliseconds",
         },
+        render_pairs: u8 {
+            default: 0,
+            description: "Render pairs per queue on the 32-core M4 Max (0=auto: two, 1=one)",
+        },
     },
 }
 
@@ -11906,8 +11910,18 @@ mod tests {
             spec.gpu_gen => 16,
             spec.gpu_variant => 'C' as u32,
             spec.hal_gen => 200,
-            spec.render_pairs() => 1,
             spec.max_tile_buffer_bytes => 49152
+        );
+        /* Two render pairs on the 32-core four-cluster part only (stock multi_pair_render on
+         * BUILD_26B123_32CORE), one with render_pairs=1, on the 40-core part and on T6040. */
+        let t6040 = ok!(chip::lookup_by_id(0x6040));
+        eqs!(
+            chip::g17p_render_pairs_for(spec, 4, 32, 0) => 2,
+            chip::g17p_render_pairs_for(spec, 4, 32, 2) => 2,
+            chip::g17p_render_pairs_for(spec, 4, 32, 1) => 1,
+            chip::g17p_render_pairs_for(spec, 4, 40, 0) => 1,
+            chip::g17p_render_pairs_for(spec, 2, 16, 0) => 1,
+            chip::g17p_render_pairs_for(t6040, 2, 20, 0) => 1
         );
         checks!(
             spec.is_sksm_v26b123(),
@@ -11994,6 +12008,28 @@ mod tests {
             pb4.grow_step => cmd::G17P_PB_GROW_FOUR_CLUSTERS,
             tvb4.firmware_step(48) => 32
         );
+        /* Both render pairs of every queue have a graph slot: the 32 wide-pool control blocks
+         * (kick rings and 32 descriptor slots each) stay disjoint, below the second pool window. */
+        let wide = pb4.with_wide_render_pool(true);
+        let mut ctrl = KVec::new();
+        for pair in 0..crate::fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
+            let lay = queue::SksmRenderLayout::new_for_compact_hal(wide, true, true, false, pair);
+            eqs!(lay.slots() => queue::render_depth(false, 2));
+            for obj in [
+                queue::RendObj::TaKickRing, queue::RendObj::FsKickRing, queue::RendObj::Descriptors,
+            ] {
+                let (va, sz) = lay.range(obj);
+                checks!(
+                    va >= target::G17P_WIDE_RENDER_CTRL_BASE,
+                    va + sz <= target::G17P_WIDE_POOL_WINDOW[1].start
+                );
+                ok!(ctrl.push((va, sz), GFP_KERNEL));
+            }
+            eqs!(lay.range(queue::RendObj::Pool) => (0, 0));
+        }
+        assert_disjoint_aligned(&ctrl);
+        /* Each G17P render pair's graph has a pool of its own: no extra scratch per pair. */
+        eqs!(ok!(queue::g17p_pool_pairs(spec)) => 1);
     }
 
     #[test]

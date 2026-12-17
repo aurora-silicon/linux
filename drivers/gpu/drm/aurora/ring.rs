@@ -154,7 +154,9 @@ impl RenderLimits {
             zls_depth_only: spec.supports_zls_depth_only(),
             render_flags,
             compute_flags,
-            attachments: spec.has_flag(crate::chip::CHIP_F_RENDER_ATTACHMENTS),
+            /* A queue with a second render pair orders its renders across pairs by them. */
+            attachments: spec.has_flag(crate::chip::CHIP_F_RENDER_ATTACHMENTS)
+                || spec.render_pairs() > 1,
             compute_attachments: spec.has_flag(crate::chip::CHIP_F_COMPUTE_MCACHE),
             render_prior: spec.render_pairs() > 1,
             ray: rt_tier(spec),

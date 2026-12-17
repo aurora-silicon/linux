@@ -1567,6 +1567,39 @@ pub(crate) fn m5_operand_for(clusters: u32, g17p_regs: bool) -> M5Operand {
     }
 }
 
+/// Render pairs one queue of a non-M5 GPU may hold, chosen at probe by
+/// [`select_g17p_render_pairs`]: one until then.
+static G17P_RENDER_PAIRS: AtomicUsize = AtomicUsize::new(1);
+
+/// Render pairs a non-M5 GPU of `clusters` clusters and `cores` enabled cores gives one queue
+/// (`limit` 1 keeps one, any other value the default): two on the 32-core four-cluster T6041
+/// with the 26B123 firmware, as stock gives that build (`Variant::multi_pair_render`,
+/// `pairs::select_clusters`), one elsewhere. Two pairs need renders that wait in firmware for
+/// another queue's fragment work (`CHIP_F_RENDER_CROSS_WAITS`), which orders a render after an
+/// overlapping one of the other pair. The 40-core part stays at one pair until measured there.
+pub(crate) const fn g17p_render_pairs_for(
+    spec: &ChipSpec, clusters: u32, cores: u32, limit: u8,
+) -> usize {
+    if spec.m5.is_none()
+        && !spec.is_classic()
+        && spec.is_sksm_v26b123()
+        && spec.has_flag(CHIP_F_RENDER_CROSS_WAITS)
+        && clusters >= 4
+        && cores <= 32
+        && limit != 1
+    {
+        2
+    } else {
+        1
+    }
+}
+
+/// Set the render pairs of a non-M5 GPU ([`g17p_render_pairs_for`]). Called once, at probe,
+/// before any queue or file exists.
+pub(crate) fn select_g17p_render_pairs(spec: &ChipSpec, clusters: u32, cores: u32, limit: u8) {
+    G17P_RENDER_PAIRS.store(g17p_render_pairs_for(spec, clusters, cores, limit), Ordering::Relaxed);
+}
+
 /// Make `spec`'s board the one [`m5_board`] returns. Called once, at probe, before any queue
 /// exists.
 pub(crate) fn select_m5_board(spec: &ChipSpec) {
@@ -1794,9 +1827,14 @@ impl ChipSpec {
     }
 
     /// Render pairs one command queue may run its renders on: its M5 board's
-    /// (`render_pairs_for_clusters`), one elsewhere.
+    /// (`render_pairs_for_clusters`), the probed GPU's on the 32-core four-cluster T6041
+    /// ([`g17p_render_pairs_for`]), one elsewhere.
     pub(crate) fn render_pairs(&self) -> usize {
-        self.m5.map_or(1, |board| render_pairs_for_clusters(board.clusters))
+        match self.m5 {
+            Some(board) => render_pairs_for_clusters(board.clusters),
+            None if self.is_sksm_v26b123() => G17P_RENDER_PAIRS.load(Ordering::Relaxed).min(2),
+            None => 1,
+        }
     }
 }
 
