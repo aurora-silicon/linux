@@ -241,6 +241,38 @@ const struct ave_variant ave_t6022 = {
 };
 
 /*
+ * The M1 (T8103) with the macOS 13.5 (22G74) stub, as on the MacBook Air
+ * (J313): the bootloader preloads TEXT 0xcc000 and DATA 0x128000 of
+ * AppleAVE2FW 6070.11.1, filling the 64-bit link cell at TEXT 0x423c with
+ * the firmware's alias of DATA (0xf000cc000 on J313, low 32 bits matching
+ * DATA's DART address 0xcc000); with that cell (and any per-boot word at
+ * 0x4224) zeroed the TEXT CRC is a82dae1d. It starts like the M1 Pro's
+ * 6070.11.1 build with M1's physical TEXT code base (checked against the
+ * CPU DART filter), MHz timebase, SVE idle clear at mailbox +0x38, and
+ * reg[3] ("pmgr") mapped as extra0 for pipe clock gating.
+ */
+static const struct ave_fw_build ave_t8103_22g74_builds[] = {
+	{ "22G74", 0xcc000, 0x128000, AVE_FW_TEXT_CRC_T8103_22G74, 0x4224 },
+};
+
+static const struct ave_variant ave_t8103_22g74 = {
+	.regs = &ave_coproc_6070,
+	.builds = ave_t8103_22g74_builds,
+	.build_count = ARRAY_SIZE(ave_t8103_22g74_builds),
+	.boot_device_id = 10,
+	.device_type = 7,
+	.lfs_ref_scale = 1,
+	.boot_arg_value = 0x400,
+	.timebase_multiplier = 1000000,
+	.vcbar_text_phys = true,
+	.text_link_cell = 0x423c,
+	.mbox_idle = 0x38,
+	.restore_data_first = true,
+	.extra0_size = 0x24,
+	.boot_qualified = true,
+};
+
+/*
  * The M1 (T8103) with the macOS 27.2 stub, as on the MacBook Air (J313) and
  * Mac mini (J274): the bootloader preloads TEXT 0x114000 and DATA 0x128000
  * and, as it does for the M1 Pro's and M2's 6070 builds, fills the 64-bit
@@ -277,6 +309,7 @@ const struct ave_variant ave_t8103 = {
 	.mbox_idle = 0x38,
 	.restore_data_first = true,
 	.boot_qualified = true,
+	.next_build = &ave_t8103_22g74,
 };
 
 /*
@@ -1063,6 +1096,7 @@ static int ave_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_pm;
 	ave_debugfs_init(ave);
+	device_enable_async_suspend(dev);
 	return 0;
 
 err_pm:

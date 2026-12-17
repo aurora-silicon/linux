@@ -24,7 +24,8 @@ MEDIA = 'drivers/media/platform/apple/'
 # name, kunitconfig, Rust, paths, extra kunit.py arguments. Suites with similar
 # configurations sit next to each other, so a shared build dir rebuilds less.
 SUITES = [
-    ('ane-boot', 'drivers/accel/ane/boot.kunitconfig', False, ['drivers/accel/ane/', 'include/uapi/drm/ane*'], []),
+    ('ane-boot', 'drivers/accel/ane/boot.kunitconfig', False,
+     ['drivers/accel/ane/', 'include/uapi/drm/ane*'], ['--qemu_args=-smp 4']),
     ('capture-privacy', 'drivers/misc/capture_privacy.kunitconfig', False,
      ['drivers/misc/capture_privacy*', 'include/linux/capture_privacy.h'], []),
     ('clpc', 'drivers/soc/apple/clpc.kunitconfig', False, ['drivers/soc/apple/clpc*', 'drivers/pmdomain/apple/pmc*'], []),
@@ -113,6 +114,7 @@ SUITES = [
       'include/linux/soc/apple/pci-apple-piodma.h', 'net/wireless/', 'include/net/cfg80211.h'],
      ['--kernel_args=panic_on_warn=1']),
     ('asahi', 'drivers/gpu/drm/asahi/.kunitconfig', True, ['drivers/gpu/drm/asahi/', 'include/uapi/drm/asahi_drm.h', 'rust/'], []),
+    ('aurora', 'drivers/gpu/drm/aurora/.kunitconfig', True, ['drivers/gpu/drm/aurora/', 'include/uapi/drm/aurora_drm.h', 'rust/'], ['aurora_*']),
     ('sep', 'drivers/soc/apple/sep.kunitconfig', True,
      ['drivers/soc/apple/*.rs', 'drivers/soc/apple/*_shim*', 'drivers/soc/apple/sep*', 'include/linux/apple-sep*',
       'include/uapi/linux/apple-sep.h', 'rust/'], ['apple_sep*']),
@@ -127,7 +129,8 @@ SHARED = ['include/', 'rust/', 'arch/arm64/', 'tools/testing/kunit/', 'scripts/'
           'init/', 'drivers/base/', 'drivers/of/', '*/Kconfig*', 'Kconfig*', '*/Makefile', 'Makefile']
 # Shared, but checked by other workflows and never built into these kernels.
 IGNORE = ['arch/arm64/boot/dts/', 'scripts/dtc/', 'scripts/ci/', 'include/dt-bindings/', 'Documentation/']
-SELF = ['.github/workflows/apple-build-kunit.yml', 'scripts/ci/apple-kunit.py']
+SELF = ['.github/workflows/apple-build-kunit.yml', 'scripts/ci/apple-kunit.py',
+        'scripts/ci/apple-apt-update.sh']
 BY_NAME = {s[0]: s for s in SUITES}
 
 

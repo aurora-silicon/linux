@@ -677,7 +677,12 @@ static int apple_gpio_pinctrl_probe(struct platform_device *pdev)
 					     "Failed to register function.");
 	}
 
-	return apple_gpio_register(pctl);
+	res = apple_gpio_register(pctl);
+	if (res)
+		return res;
+
+	device_enable_async_suspend(&pdev->dev);
+	return 0;
 }
 
 static const struct of_device_id apple_gpio_pinctrl_of_match[] = {

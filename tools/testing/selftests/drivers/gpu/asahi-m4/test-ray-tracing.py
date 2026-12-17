@@ -133,9 +133,11 @@ assert render_scs == {'t8132': True, 't8122': True, 't6030': True, 't6031': True
 print(f'render SCS admission {render_scs}')
 # Their core slots, where both render stages of Mesa's layout have to fit one SCS pool.
 render_scs_cores = {}
+render_scs_clusters = {}
 for chip in (chip for chip, admits in render_scs.items() if admits):
     module = re.search(r'pub\(crate\) mod ' + chip + r' \{(.*?)\n\}', hw, re.S)[1]
-    render_scs_cores[chip] = (int(re.search(r'num_clusters: (\d+),', module)[1])
+    render_scs_clusters[chip] = int(re.search(r'num_clusters: (\d+),', module)[1])
+    render_scs_cores[chip] = (render_scs_clusters[chip]
                               * int(re.search(r'num_cores_per_cluster: (\d+),', module)[1]))
 assert render_scs_cores == {'t8132': 10, 't8122': 10, 't6030': 20, 't6031': 40}, render_scs_cores
 # The context-0 work range of lower aliases (object.rs), which no client window may reach.
@@ -191,7 +193,7 @@ struct Context<'a> {
 }
 mod queue_test {
     use super::*;
-    pub(super) struct Config { pub(super) chip_id: u32, pub(super) supports_render_scs: bool }
+    pub(super) struct Config { pub(super) num_clusters: u32, pub(super) supports_render_scs: bool }
     impl Config { @WIDE@ }
     struct Queue { cfg: Config, accepted: [u64; 2], active_cores: u32, render_scs: [u16; 2] }
     const EBUSY: i32 = -16;
@@ -274,18 +276,18 @@ mod queue_test {
 
     #[test]
     fn wide_render_selector() {
-        for chip_id in [0x6031, 0x6030, 0x8122, 0x8132] {
-            let mut cfg = Config { chip_id, supports_render_scs: false };
-            assert!(!cfg.wide_render_scs(), "{chip_id:#x}");
+        for num_clusters in [4, 2, 1] {
+            let mut cfg = Config { num_clusters, supports_render_scs: false };
+            assert!(!cfg.wide_render_scs(), "{num_clusters}");
             cfg.supports_render_scs = true;
-            assert_eq!(cfg.wide_render_scs(), chip_id == 0x6031, "{chip_id:#x}");
+            assert_eq!(cfg.wide_render_scs(), num_clusters >= 4, "{num_clusters}");
         }
     }
 
     #[test]
     fn wide_render_reservation() {
         let mut q = Queue {
-            cfg: Config { chip_id: 0x6031, supports_render_scs: false },
+            cfg: Config { num_clusters: 4, supports_render_scs: false },
             accepted: [0; 2], active_cores: 40, render_scs: [0; 2],
         };
         let word = 0x0130000060010070;
@@ -330,7 +332,7 @@ mod queue_test {
         assert_eq!(rt_scs::pool_seeds(&geometry, 40, [1510, 0]), Ok(69632));
         assert_eq!(rt_scs::required_seeds(&geometry, u32::MAX, &[u16::MAX; 2]), Err(E2BIG));
         assert_eq!(rt_scs::required_seeds(&geometry, 0, &[989; 2]), Err(EINVAL));
-        q.cfg.chip_id = 0x6030;
+        q.cfg.num_clusters = 2;
         assert!(!q.submit_context(&vm).wide_render_scs);
         assert_eq!(q.reserve_render_scs([word; 2]), Err(E2BIG));
     }
@@ -769,8 +771,8 @@ fn mesa_ray_query_render_stages_fit_on_every_core_count() {
     // J516s: 52 rows for one stage, 87 for both.
     assert_eq!(rt::required_seeds(18, &[0, pages]), Ok(26624));
     assert_eq!(rt::required_seeds(18, &[pages, pages]), Ok(44544));
-    for (chip_id, cores) in [(0x6030, 18), @RENDER_SCS_CORES@] {
-        let cfg = queue_test::Config { chip_id, supports_render_scs: true };
+    for (num_clusters, cores) in [(2, 18), @RENDER_SCS_CORES@] {
+        let cfg = queue_test::Config { num_clusters, supports_render_scs: true };
         let wide = cfg.wide_render_scs();
         let geometry = rt::render_geometry(wide);
         let both = rt_scs::required_seeds(&geometry, cores, &[pages, pages]);
@@ -785,9 +787,10 @@ fn mesa_ray_query_render_stages_fit_on_every_core_count() {
     }
     // Two compute windows from SCS_POOLS up to the CT window, two render windows after the PB
     // heap window and below the context-0 work range of lower aliases.
-    assert_eq!(hw::client::scs_compute_pool(2), hw::client::CT);
+    assert_eq!(hw::client::scs_compute_pool(2), hw::client::compute_base(2));
     assert_eq!(hw::client::scs_render_pool(0), hw::client::pb_heap(1));
-    assert!(hw::client::scs_render_pool(2) <= @LOWER_WORK@);
+    assert_eq!(hw::client::scs_render_pool(2), hw::client::CT);
+    assert!(hw::client::CT + hw::client::CT_SIZE <= @LOWER_WORK@);
 }
 
 #[test]
@@ -848,7 +851,7 @@ with tempfile.TemporaryDirectory(prefix='m4-rust-rt-') as name:
     # Existing synthetic queues model the standard window, including the 40-core
     # negative control. Only the explicit T6031 fixture gets the wide map.
     source = harness.replace('Config { supports_render_scs:',
-                             'Config { chip_id: 0, supports_render_scs:')
+                             'Config { num_clusters: 1, supports_render_scs:')
     source = source.replace('Context { vm: &vm, usc_base:',
                             'Context { wide_render_scs: false, vm: &vm, usc_base:')
     source = source.replace('@WIDE@', function(hw, 'wide_render_scs'))
@@ -859,7 +862,7 @@ with tempfile.TemporaryDirectory(prefix='m4-rust-rt-') as name:
     source = source.replace('#[path = "@BACKEND@/encode.rs"]', '#[path = "' + str(staged / 'encode.rs') + '"]')
     source = source.replace('@BACKEND@', str(BACKEND))
     source = source.replace('@RENDER_SCS_CORES@', ', '.join(
-        f'(0x{chip[1:]}, {cores})' for chip, cores in render_scs_cores.items()))
+        f'({render_scs_clusters[chip]}, {cores})' for chip, cores in render_scs_cores.items()))
     source = source.replace('@LOWER_WORK@', lower_work[0][0])
     source += '\n#[test] fn render_gate_is_on() { assert!(encode::render_encoder_gate()); }\n'
     test = directory / 'test.rs'

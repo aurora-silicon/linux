@@ -309,7 +309,7 @@ static void cp_rearm(struct cp_panel *panel)
 	if (ret && ret != -ENODEV)
 		pr_warn("indicator re-arm failed: %d\n", ret);
 	/* A present that already confirmed it queued the watch to run now. */
-	queue_delayed_work(system_wq, &panel->watch, cp_timeout);
+	queue_delayed_work(system_dfl_wq, &panel->watch, cp_timeout);
 }
 
 /*
@@ -500,7 +500,7 @@ static void cp_watch(struct work_struct *work)
 		return;
 	}
 	if (time_before(jiffies, panel->deadline)) {
-		mod_delayed_work(system_wq, &panel->watch, panel->deadline - jiffies);
+		mod_delayed_work(system_dfl_wq, &panel->watch, panel->deadline - jiffies);
 		return;
 	}
 	panel->rearming = false;
@@ -517,7 +517,7 @@ static void cp_watch(struct work_struct *work)
 
 static void cp_queue_event(struct cp_panel *panel)
 {
-	queue_work(system_wq, &panel->event);
+	queue_work(system_dfl_wq, &panel->event);
 }
 
 /*
@@ -611,7 +611,7 @@ void capture_privacy_presented(struct capture_privacy_provider *p, u64 gen)
 		if (woke) {
 			wake_up_all(&panel->wq);
 			/* A re-arm is done: let the watch report the cover now. */
-			mod_delayed_work(system_wq, &panel->watch, 0);
+			mod_delayed_work(system_dfl_wq, &panel->watch, 0);
 		}
 	}
 	spin_unlock_irqrestore(&cp_prov_lock, flags);

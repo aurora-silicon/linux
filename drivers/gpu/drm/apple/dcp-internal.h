@@ -469,8 +469,7 @@ struct apple_dcp_hw_data {
 	/*
 	 * One info line per connection of an external display with its link, sink and mode,
 	 * see dcp_link_report(). With it come a search of every firmware log line and the
-	 * EDID's CRC at get_modes; without it none of the three is done. Cleared at probe on
-	 * every board but the one it has run on (dcp.c, dcp_j714s_ext()).
+	 * EDID's CRC at get_modes; without it none of the three is done.
 	 */
 	bool link_report;
 	/*
@@ -524,6 +523,16 @@ struct apple_dcp_hw_data {
 	 * dcp_v27_early_suspend(). Needs @s2r_layout.
 	 */
 	bool v27_early_stop;
+	/*
+	 * 13.5 firmware S2R stop/restart retains RTKit context and saves/restores
+	 * T8020 DART state across DISP_CPU power-off (dcp_s2r_13_5_t8103_*).
+	 */
+	bool s2r_13_5_retaining_context;
+	/*
+	 * 13.5 firmware supports cold hibernation restart: reuses IOMFB shmem,
+	 * re-enables mailbox RX before RTKit wake, and recommits display/backlight.
+	 */
+	bool hib_restart_13_5;
 	/* Required with @s2r */
 	const struct dcp_s2r_layout *s2r_layout;
 	/* Internal @s2r stop requires firmware 27.0. */
@@ -1942,6 +1951,10 @@ struct apple_dcp {
 	bool hdmi_edge_seen;
 	struct delayed_work hdmi_settle_wq;
 	struct delayed_work hdmi_recheck_wq;
+	/* The DP-to-HDMI converter is powered down while no display is attached. */
+	struct mutex hdmi_converter_lock;
+	struct delayed_work hdmi_converter_off_wq;
+	bool hdmi_converter_on;
 	/* T6030 HDMI converter service requests, see dcp-hdmi.c */
 	struct dcp_hdmi *hdmi;
 
@@ -2225,6 +2238,7 @@ int iomfb_opaque_x_state(struct apple_dcp *dcp);
 int iomfb_enqueue_opaque_x(struct apple_dcp *dcp);
 void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 			enum dcp_firmware_version fw_compat);
+int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp);
 #endif
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
@@ -2234,7 +2248,6 @@ int iomfb_test_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 			    const struct dcp_method_entry *call, u32 in_len,
 			    u32 out_len, void *data, dcp_callback_t cb,
 			    void *cookie, bool unwind_on_err);
-int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp);
 struct dcp_swap_v13_3;
 void iomfb_test_edr_prepare_v13_5(struct apple_dcp *dcp,
 				  struct dcp_swap_v13_3 *swap,
@@ -2452,6 +2465,17 @@ static inline bool dcp_ext_dptx_607(const struct apple_dcp *dcp)
 	/* Not the generic M1/M2 DCPs this tree also runs on the template. */
 	return (dcp->fw_compat == DCP_FIRMWARE_V_14_7_TEMPLATE &&
 		dcp->hw.fw_14_7_endpoints) || dcp->clamshell;
+}
+
+/*
+ * A fixed DP2HDMI output whose connect needs no link configuration: the
+ * 13.5 firmware never sends one for it, and a session a boot stage handed
+ * over has a link it already trained (dcp_dptx_connect_raw()).
+ */
+static inline bool dcp_dp2hdmi_link_optional(struct apple_dcp *dcp)
+{
+	return dcp->hdmi_hpd && !dcp_is_typec_output(dcp) &&
+	       (dcp->fw_compat == DCP_FIRMWARE_V_13_5 || dcp->rtkit_adopted);
 }
 
 /*

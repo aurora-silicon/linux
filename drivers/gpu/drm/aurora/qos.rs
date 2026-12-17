@@ -79,7 +79,7 @@ pub(crate) struct SksmQos {
 
 /// `counter` ticks of a `frequency` Hz timer, in firmware's 24 MHz domain (stock
 /// `time_from_host`).
-fn firmware_time(counter: u64, frequency: u64) -> u64 {
+pub(crate) fn firmware_time(counter: u64, frequency: u64) -> u64 {
     if frequency == 0 {
         return counter;
     }

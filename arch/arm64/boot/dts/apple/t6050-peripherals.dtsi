@@ -673,8 +673,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "i2c0";
-		power-domains = <&ps_sio>;
-		status = "disabled";
 	};
 	ps_i2c3: power-controller@2d8 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -691,8 +689,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "i2c4";
-		power-domains = <&ps_sio>;
-		status = "disabled";
 	};
 	ps_i2c5: power-controller@2e8 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -700,8 +696,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "i2c5";
-		power-domains = <&ps_sio>;
-		status = "disabled";
 	};
 	ps_i2c6: power-controller@2f0 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -709,8 +703,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "i2c6";
-		power-domains = <&ps_sio>;
-		status = "disabled";
 	};
 	ps_i2c7: power-controller@2f8 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -718,8 +710,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "i2c7";
-		power-domains = <&ps_sio>;
-		status = "disabled";
 	};
 	ps_i2c8: power-controller@300 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -727,8 +717,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "i2c8";
-		power-domains = <&ps_sio>;
-		status = "disabled";
 	};
 	ps_uart_p: power-controller@310 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -1388,10 +1376,9 @@
 		reg = <0x5 0x5024000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1380 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_i2c5>;
-		clocks = <&peripheral_clocks 4>;
+		clocks = <&clkref>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 #endif
 
@@ -1401,10 +1388,9 @@
 		reg = <0x5 0x502c000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1382 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_i2c7>;
-		clocks = <&peripheral_clocks 4>;
+		clocks = <&clkref>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 #endif
 
@@ -1413,10 +1399,9 @@
 		reg = <0x5 0x5010000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1375 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_i2c0>;
-		clocks = <&peripheral_clocks 4>;
+		clocks = <&clkref>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 
 #if defined(T6050_J714C) || defined(T6050_J714S) || defined(T6050_J716C) || defined(T6050_J716S) || defined(T6050_K114C) || defined(T6050_K114S) || defined(T6050_K116C) || defined(T6050_K116S)
@@ -1438,10 +1423,9 @@
 		reg = <0x5 0x5020000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1379 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_i2c4>;
-		clocks = <&peripheral_clocks 4>;
+		clocks = <&clkref>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 #endif
 
@@ -1450,10 +1434,9 @@
 		reg = <0x5 0x5028000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1381 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_i2c6>;
-		clocks = <&peripheral_clocks 4>;
+		clocks = <&clkref>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 
 	i2c8: i2c@505030000 {
@@ -1461,10 +1444,9 @@
 		reg = <0x5 0x5030000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1383 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_i2c8>;
-		clocks = <&peripheral_clocks 4>;
+		clocks = <&clkref>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 
 #if defined(T6050_J714C) || defined(T6050_J714S) || defined(T6050_J716C) || defined(T6050_J716S) || defined(T6050_K114C) || defined(T6050_K114S) || defined(T6050_K116C) || defined(T6050_K116S)
@@ -1710,7 +1692,7 @@
 	aic_timebase: aic-timebase@280580000 {
 		compatible = "apple,t6050-aic-timebase", "apple,aic-timebase";
 		reg = <0x2 0x80580000 0x0 0x1000>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	error_handler: error-handler@2220000000 {

@@ -684,6 +684,7 @@
 #include "t604x-j575-j773-hdmi.dtsi"
 #include "t604x-dcpext1-mem.dtsi"
 #include "t6040-extdisp-usbc.dtsi"
+#include "t6040-j773s-usbc-dcpext2.dtsi"
 
 /* The video encoder, its DARTs and its power domains. */
 &ps_venc0_sys {
@@ -798,6 +799,15 @@
 
 &t6040_sleep {
 	apple,gp-pcie = <&pcie0>;
+};
+
+/* Aquantia 10GbE sideband I2C bus (J773s ADT /arm-io/i2c5/aqc-a). */
+&i2c5 {
+	status = "okay";
+};
+
+&ps_i2c5 {
+	status = "okay";
 };
 
 /*
