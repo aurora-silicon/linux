@@ -5188,6 +5188,53 @@ mod tests {
         checks!(work_end <= 0x70_0400_0000);
     }
     #[test]
+    fn test_classic_compute_slot_va_layout() {
+        eqs!(
+            fw::CL_WORK_SLOTS => 64,
+            fw::CL_WORK_TOTAL_BYTES => 64 * fw::CL_WORK_SLOT_STRIDE,
+            fw::CLASSIC_MAX_COMP_RING_ENTRIES => 2
+        );
+        checks!(
+            fw::CL_WORK_SLOTS <= fence::STAMP_RING_SIZE,
+            fw::CL_WORK_SLOTS * (fw::CLASSIC_MAX_COMP_RING_ENTRIES as usize) < 0x100,
+            fw::CL_WORK_SLOT_STRIDE >= 0x3040,
+            fw::CL_QSTATE_OFF + 0x80 <= fw::CL_PIPE_SCRATCH_BYTES,
+            initdata::CLASSIC_LOWER_UMA_VA + 0x8000 <= initdata::CLASSIC_LOWER_PARAM_VA,
+            initdata::CLASSIC_LOWER_PARAM_VA + 0x8000 <= fw::CL_WORK_BASE_GVA
+        );
+        let comp_stride = fw::CL_WORK_TOTAL_BYTES as u64;
+        for qid in 0..fw::CLASSIC_COMP_MAX_PIPES {
+            let base = fw::CL_WORK_BASE_GVA + (qid as u64) * comp_stride;
+            checks!(
+                base % (chip::PAGE_SIZE as u64) == 0,
+                base + comp_stride <= fw::CL_R_WORK_BASE_GVA
+            );
+            if qid + 1 < fw::CLASSIC_COMP_MAX_PIPES {
+                let next = fw::CL_WORK_BASE_GVA + ((qid + 1) as u64) * comp_stride;
+                checks!(base + comp_stride <= next);
+            }
+        }
+        let comp_end = fw::CL_WORK_BASE_GVA + (fw::CLASSIC_COMP_MAX_PIPES as u64) * comp_stride;
+        let rend_end = fw::CL_R_WORK_BASE_GVA
+            + (fw::CLASSIC_RENDER_MAX_PAIRS as u64) * (fw::CL_R_WORK_TOTAL_BYTES as u64);
+        checks!(comp_end <= fw::CL_R_WORK_BASE_GVA, rend_end <= 0x70_0400_0000);
+        checks!(
+            fw::classic_comp_ring_ready(128, 0, 0, true),
+            !fw::classic_comp_ring_ready(128, 0, 2, true),
+            fw::classic_comp_ring_ready(128, 2, 2, true),
+            !fw::classic_comp_ring_ready(128, 2, 4, true),
+            fw::classic_comp_ring_ready(10, 140, 138, true),
+            fw::classic_comp_ring_ready(10, 140, 140, true),
+            !fw::classic_comp_ring_ready(10, 140, 142, true),
+            !fw::classic_comp_ring_ready(10, 140, 0, true),
+            fw::classic_comp_ring_ready(253, 0, 0, true),
+            !fw::classic_comp_ring_ready(254, 0, 0, true),
+            !fw::classic_comp_ring_ready(255, 0, 0, true),
+            fw::classic_comp_ring_ready(128, 0, 126, false),
+            !fw::classic_comp_ring_ready(254, 0, 0, false)
+        );
+    }
+    #[test]
     fn test_fw_wait_timeline_leaves() {
         use kernel::dma_fence::{FenceChain, RawDmaFence};
         use shim::fence_leaves as leaves;

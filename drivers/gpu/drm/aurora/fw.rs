@@ -118,9 +118,12 @@ pub(crate) const CL_QINFO_OFF: usize = 0x2000;
 const _: () = assert!(CL_QSTATE_OFF + 0x80 <= CL_PIPE_SCRATCH_BYTES);
 const _: () = assert!(CL_RING_OFF + 256 * 8 <= CL_NOTIFIER_OFF);
 const _: () = assert!(CL_QINFO_OFF + 0x24c0 <= CL_PIPE_CACHED_BYTES);
-pub(crate) const CL_WORK_SLOTS: usize = 32;
+pub(crate) const CL_WORK_BASE_GVA: u64 = 0x70_0010_0000;
+pub(crate) const CL_WORK_SLOTS: usize = 64;
 pub(crate) const CL_WORK_SLOT_STRIDE: usize = 0x4000;
 pub(crate) const CL_WORK_TOTAL_BYTES: usize = CL_WORK_SLOTS * CL_WORK_SLOT_STRIDE;
+/// Maximum ring entries a single Classic compute submit can append (1 optional barrier + 1 work).
+pub(crate) const CLASSIC_MAX_COMP_RING_ENTRIES: u32 = 2;
 
 /* Classic render pipe: uncached WC status/TA-notifier page vs ASC-cached (0x443) graph. */
 pub(crate) const CL_R_GRAPH_BYTES: usize = 0x4000;
@@ -144,7 +147,7 @@ const _: () = assert!(CL_R_TA_NOTIFIER_OFF + 0x1000 <= CL_R_GRAPH_BYTES);
 const _: () = assert!(CL_R_FS_RING_OFF + 256 * 8 <= CL_R_FS_NOTIFIER_OFF);
 const _: () = assert!(CL_R_TA_QINFO_OFF + 0x24c0 <= CL_R_FS_QINFO_OFF);
 const _: () = assert!(CL_R_FS_QINFO_OFF + 0x24c0 <= CL_R_CACHED_BYTES);
-pub(crate) const CL_R_WORK_BASE_GVA: u64 = 0x70_0200_0000;
+pub(crate) const CL_R_WORK_BASE_GVA: u64 = 0x70_0210_0000;
 pub(crate) const CL_R_WORK_SLOT_STRIDE: usize = 0x8000;
 pub(crate) const CL_R_WORK_TOTAL_BYTES: usize =
     crate::vm::CLASSIC_RENDER_SLOTS * CL_R_WORK_SLOT_STRIDE;
@@ -163,6 +166,19 @@ pub(crate) const fn classic_boot_reg_pte(page: usize) -> u64 {
 
 pub(crate) const CLASSIC_DRAIN_POLL_US: i64 = 250;
 
+/// Returns `true` when the Classic 256-entry compute work ring has headroom for one submit and
+/// (when `slot_used`) firmware has dequeued the previous occupant of that slot.
+#[inline]
+pub(crate) const fn classic_comp_ring_ready(
+    head: u32, rd: u32, slot_head: u32, slot_used: bool,
+) -> bool {
+    if slot_used {
+        crate::vm::Vm::classic_ring_slot_ready(head, rd, slot_head, CLASSIC_MAX_COMP_RING_ENTRIES)
+    } else {
+        (head.wrapping_sub(rd) & 0xff) <= 0xff - CLASSIC_MAX_COMP_RING_ENTRIES
+    }
+}
+
 pub(crate) struct ClassicCompPipe {
     pub(crate) qid: u32,
     pub(crate) event_id: u32,
@@ -175,7 +191,30 @@ pub(crate) struct ClassicCompPipe {
     pub(crate) stamp_base: u64,
     pub(crate) last_target: u32,
     pub(crate) last_rgen: u64,
+    pub(crate) slot_head: [u32; CL_WORK_SLOTS],
+    pub(crate) slot_used: u64,
     pub(crate) registered: bool,
+}
+
+impl ClassicCompPipe {
+    #[inline]
+    pub(crate) fn clear_slots(&mut self) {
+        self.slot_used = 0;
+        self.slot_head = [0; CL_WORK_SLOTS];
+    }
+
+    #[inline]
+    pub(crate) fn ring_slot_ready(&self, cslot: usize) -> bool {
+        let s = cslot % CL_WORK_SLOTS;
+        // SAFETY: `CL_QSTATE_OFF + 0x30 + 4 <= CL_PIPE_SCRATCH_BYTES`.
+        let rd = unsafe {
+            u32::from_le(core::ptr::read_volatile(
+                self.fw_scratch.cpu.add(CL_QSTATE_OFF + 0x30).cast::<u32>(),
+            ))
+        };
+        let used = (self.slot_used & (1u64 << s)) != 0;
+        classic_comp_ring_ready(self.head, rd, self.slot_head[s], used)
+    }
 }
 
 pub(crate) struct ClassicRenderPipe {
@@ -204,14 +243,22 @@ pub(crate) struct ClassicRenderPipe {
 }
 
 pub(crate) const CLASSIC_RENDER_MAX_PAIRS: usize = 20;
+pub(crate) const CLASSIC_COMP_MAX_PIPES: usize = 32;
 const _: () = {
+    assert!(CL_WORK_SLOTS <= 64);
+    assert!(CL_WORK_SLOTS <= crate::fence::STAMP_RING_SIZE);
+    assert!(CL_WORK_SLOTS * (CLASSIC_MAX_COMP_RING_ENTRIES as usize) < 0x100);
+    assert!(crate::initdata::CLASSIC_LOWER_PARAM_VA + 0x8000 <= CL_WORK_BASE_GVA);
+    assert!(
+        CL_WORK_BASE_GVA + (CLASSIC_COMP_MAX_PIPES as u64) * (CL_WORK_TOTAL_BYTES as u64)
+            <= CL_R_WORK_BASE_GVA
+    );
     assert!(
         CL_R_WORK_BASE_GVA
             + (CLASSIC_RENDER_MAX_PAIRS as u64) * (CL_R_WORK_TOTAL_BYTES as u64)
             <= 0x70_0400_0000
     );
 };
-pub(crate) const CLASSIC_COMP_MAX_PIPES: usize = 32;
 pub(crate) const SKSM_COMP_QID_BASE: u32 = 32;
 pub(crate) const SKSM_COMP_GRAPH_SLOTS: usize = 32;
 
@@ -8216,7 +8263,7 @@ impl Firmware {
         if let Some(pipe) = self.classic_comp_pipes.lock()[qid as usize].take() { return Ok(pipe); }
         let is_g15_abi = self.spec.is_classic_g15();
         let event_id = 15 + qid;
-        let work_gva = 0x70_0010_0000 + u64::from(qid) * (CL_WORK_TOTAL_BYTES as u64);
+        let work_gva = CL_WORK_BASE_GVA + u64::from(qid) * (CL_WORK_TOTAL_BYTES as u64);
         let fw_scratch = self.alloc_fw_obj_wc_nosync(CL_PIPE_SCRATCH_BYTES, true)?;
         let fw_cached = self.alloc_fw_obj_wb_fw_cached_nosync(CL_PIPE_CACHED_BYTES)?;
         /* Keep compute work_obj upper alias uncached so host reads of CL_COMPUTE_TICKS_OFF
@@ -8255,13 +8302,15 @@ impl Firmware {
         Ok(KBox::new(
             ClassicCompPipe {
                 qid, event_id, fw_scratch, fw_cached, work_obj, work_gva, head: 0, submitted: 0,
-                stamp_base: 0, last_target: 0, last_rgen: 0, registered: false,
+                stamp_base: 0, last_target: 0, last_rgen: 0, slot_head: [0; CL_WORK_SLOTS],
+                slot_used: 0, registered: false,
             },
             GFP_KERNEL,
         )?)
     }
 
-    pub(crate) fn return_classic_comp_pipe(&self, pipe: KBox<ClassicCompPipe>) {
+    pub(crate) fn return_classic_comp_pipe(&self, mut pipe: KBox<ClassicCompPipe>) {
+        pipe.clear_slots();
         let qid = pipe.qid as usize;
         if qid < CLASSIC_COMP_MAX_PIPES { self.classic_comp_pipes.lock()[qid] = Some(pipe); }
     }
