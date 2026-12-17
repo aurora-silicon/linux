@@ -469,7 +469,7 @@ static void fw_unmap(void *ctx, const struct ane_fw_surface *s)
 {
 	struct prog_fw *f = ctx;
 
-	KUNIT_EXPECT_FALSE(f->test, f->s.asleep || f->s.parked);
+	KUNIT_EXPECT_FALSE(f->test, f->s.asleep || f->s.parked || f->s.quarantined);
 	KUNIT_EXPECT_GE(f->test, f->live, (u64)s->size);
 	f->live -= s->size;
 	f->unmaps++;
@@ -5037,6 +5037,68 @@ static void program_unmap_refused_load_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fw_cycle(f), 0);
 }
 
+/*
+ * Releasing an exported surface while the session is quarantined must not
+ * call ops->unmap() while the hung firmware may still DMA from it; the
+ * surface stays queued as a spare and is trimmed cleanly after recovery.
+ */
+static void program_unmap_quarantined_export_test(struct kunit *test)
+{
+	struct prog_fw *f = fw_create(test);
+	struct ane_h16_program *p = NULL, *q = NULL;
+	struct ane_h16_export *exp = NULL;
+	struct mutex *lock = kunit_kzalloc(test, sizeof(*lock), GFP_KERNEL);
+	unsigned int i, unmaps_before;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, lock);
+	mutex_init(lock);
+	f->s.ops = &fw_session_ops_unmap;
+	f->s.lock = lock;
+
+	KUNIT_ASSERT_EQ(test, fw_load_program(f, &p), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_export(&f->s, p, 0, &exp), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_close(&f->s, p), 0);
+	ane_h16_session_put(&f->s, p);
+
+	/* Fill spares above the keep limit so trimming would unmap if permitted. */
+	for (i = 0; i < ANE_H16_SPARES_KEEP + 4; i++)
+		KUNIT_ASSERT_TRUE(test, fw_foreign_spare(f, FW_FOREIGN(i)));
+
+	/* Quarantine the session via a refused LOAD. */
+	f->mode = FW_LOAD_NAK;
+	KUNIT_EXPECT_NE(test, fw_load_program(f, &q), 0);
+	KUNIT_EXPECT_NULL(test, q);
+	KUNIT_ASSERT_TRUE(test, f->s.quarantined);
+	unmaps_before = f->unmaps;
+
+	/* Releasing the export while quarantined must not invoke ops->unmap(). */
+	ane_h16_export_put(exp);
+	ane_h16_session_flush_exports(&f->s);
+	KUNIT_EXPECT_EQ(test, f->unmaps, unmaps_before);
+	KUNIT_EXPECT_GT(test, f->s.spare_count, ANE_H16_SPARES_KEEP);
+
+	/* Recover the engine; spares trim once the session reopens awake. */
+	ane_h16_session_sleep(&f->s, true);
+	fw_cold_boot(f);
+	memset(f->head, 0, sizeof(f->head));
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_init(&f->t, &f->soc, &fw_ops, f, f->ipc, f->pool,
+						    SZ_16K, f->ipc.dva, ANE_FW_TABLE_SIZE), 0);
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_arm(&f->t), 0);
+	f->mode = FW_OK;
+	ane_h16_session_restart(&f->s);
+	ane_h16_session_recovered(&f->s);
+	KUNIT_EXPECT_EQ(test, f->unmaps, unmaps_before);
+	ane_h16_session_sleep(&f->s, false);
+
+	KUNIT_EXPECT_TRUE(test, list_empty(&f->s.held));
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+	KUNIT_EXPECT_GT(test, f->unmaps, unmaps_before);
+	KUNIT_EXPECT_LE(test, f->s.spare_count, ANE_H16_SPARES_KEEP);
+	KUNIT_EXPECT_EQ(test, f->live, (u64)f->s.spare_bytes);
+	f->s.lock = NULL;
+}
+
 /* A LOAD that comes in while the backend recovers the engine, as a client does. */
 struct recover_client {
 	struct prog_fw *f;
@@ -5729,6 +5791,7 @@ static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_unmap_parked_test),
 	KUNIT_CASE(program_unmap_failed_map_test),
 	KUNIT_CASE(program_unmap_refused_load_test),
+	KUNIT_CASE(program_unmap_quarantined_export_test),
 	KUNIT_CASE(program_hung_recovery_test),
 	KUNIT_CASE(program_pipeline_out_of_order_test),
 	KUNIT_CASE(program_pipeline_same_program_test),

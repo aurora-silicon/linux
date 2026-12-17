@@ -1069,12 +1069,14 @@ void ane_h16_session_sync(struct ane_h16_session *s, struct ane_h16_program *p,
 EXPORT_SYMBOL_GPL(ane_h16_session_sync);
 
 /*
- * Spare memory can go back to the backend: it has ops->unmap and the engine
- * is up, so the DART invalidation that comes with the unmap reaches it.
+ * Spare memory can go back to the backend: it has ops->unmap, the engine
+ * is up so the DART invalidation that comes with the unmap reaches it,
+ * and the session is not quarantined (a hung firmware could still DMA
+ * from a surface whose export was just released).
  */
 static bool h16_can_unmap(const struct ane_h16_session *s)
 {
-	return s->ops->unmap && !s->asleep && !s->parked;
+	return s->ops->unmap && !s->asleep && !s->parked && !s->quarantined;
 }
 
 static struct ane_fw_surface h16_spare_remove(struct ane_h16_session *s, unsigned int i)
@@ -3223,6 +3225,7 @@ void ane_h16_session_sleep(struct ane_h16_session *s, bool asleep)
 			if (!ane_h16_session_close(s, p))
 				ane_h16_session_put(s, p);
 		}
+		h16_spares_trim(s, ANE_H16_SPARES_KEEP, ANE_H16_SPARE_BYTES);
 	}
 	mutex_unlock(s->lock);
 	if (!asleep)
@@ -3288,6 +3291,7 @@ void ane_h16_session_recovered(struct ane_h16_session *s)
 			    p->key.program, p->key.process);
 		ane_h16_session_put(s, p);
 	}
+	h16_spares_trim(s, ANE_H16_SPARES_KEEP, ANE_H16_SPARE_BYTES);
 	if (s->lock)
 		mutex_unlock(s->lock);
 }
