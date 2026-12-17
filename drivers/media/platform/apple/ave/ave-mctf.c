@@ -326,8 +326,11 @@ static const struct ave_mctf_layout ave_mctf_layouts[] = {
 	 * chip, whose H.264 and HEVC sessions use the Neo's command layout
 	 */
 	AVE_MCTF_25G83(AVE_FW_TEXT_CRC_T6040_25G83, 12, true),
-	/* M4 Max (J575c): same build, no capture yet */
-	AVE_MCTF_25G83(AVE_FW_TEXT_CRC_T6041_25G83, 12, false),
+	/*
+	 * M4 Max (T6041): the same 25G83 build as the M4 Pro, built for its
+	 * chip; captured at 1080p on both encoders of a J614c.
+	 */
+	AVE_MCTF_25G83(AVE_FW_TEXT_CRC_T6041_25G83, 12, true),
 	/*
 	 * M4 (T8132), 25G83 (9003.78.0): DART stream 15, same 25G83 command
 	 * layout as Neo and T6040.

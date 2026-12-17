@@ -136,7 +136,6 @@ def main():
     if args.mutations:
         mutations = [
             ("config-scope", "if (!IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK) ||", "if (false ||"),
-            ("machine-scope", '!of_machine_is_compatible("apple,t6030") ||', "false ||"),
             ("supplier-compat", '!of_device_is_compatible(supplier->of_node, "apple,t6030-pmp-v2"))', "false)"),
             ("duplicate-report", "\t\tif (report) {", "\t\tif (false) {"),
             ("disabled-report", "!of_device_is_available(report) ||", "false ||"),

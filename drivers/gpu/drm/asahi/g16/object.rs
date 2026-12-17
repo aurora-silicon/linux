@@ -407,6 +407,7 @@ pub(crate) struct Factory {
     pb_record_pool: Arc<super::resources::PbRecordPool>,
     compute_layout: &'static super::fw::work::compute::Layout,
     pub(crate) wide_render_scs: bool,
+    pub(crate) cluster_meta_size: usize,
 }
 
 impl Factory {
@@ -626,6 +627,7 @@ impl Objects {
         pb_record_pool: Arc<super::resources::PbRecordPool>,
         compute_layout: &'static super::fw::work::compute::Layout,
         wide_render_scs: bool,
+        cluster_meta_size: usize,
     ) -> Factory {
         self.sealed = true;
         Factory {
@@ -640,6 +642,7 @@ impl Objects {
             pb_record_pool,
             compute_layout,
             wide_render_scs,
+            cluster_meta_size,
         }
     }
 

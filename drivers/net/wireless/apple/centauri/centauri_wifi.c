@@ -21,6 +21,7 @@
 #include <net/regulatory.h>
 #include <net/sock.h>
 #include "centauri.h"
+#include "centauri_eht.h"
 
 #define CR_BASE 0x100000
 #define TR_BASE 0x400000
@@ -1815,8 +1816,13 @@ static bool band_caps_from_firmware(struct centauri_wifi *wifi)
 {
 	const u8 *caps = wifi->system_caps;
 	const u8 *ht_elem = NULL, *vht_elem = NULL, *he_elem = NULL;
-	size_t size = wifi->system_caps_blob.size, pos = 0, mcs;
+	const u8 *eht_elem = NULL;
+	size_t size = wifi->system_caps_blob.size, pos = 0, mcs, ppe;
+	struct ieee80211_sta_he_cap base_he = {};
+	struct ieee80211_sta_eht_cap base_eht = {};
+	unsigned int band, eht_mcs = 0;
 	u32 vht_cap = 0;
+	u8 ampdu_density = 0;
 
 	while (pos + 4 <= size) {
 		u16 tag = get_unaligned_le16(caps + pos);
@@ -1837,8 +1843,14 @@ static bool band_caps_from_firmware(struct centauri_wifi *wifi)
 			vht_elem = value;
 		if (tag == WLAN_EID_EXTENSION && length >= 3 + 6 + 11 + 4 &&
 		    value[0] == WLAN_EID_EXTENSION && value[1] == length - 2 &&
-		    value[2] == WLAN_EID_EXT_HE_CAPABILITY)
+		    value[2] == WLAN_EID_EXT_HE_CAPABILITY &&
+		    ieee80211_he_capa_size_ok(value + 3, value[1] - 1))
 			he_elem = value;
+		if (tag == WLAN_EID_EXTENSION &&
+		    length >= 3 + sizeof(struct ieee80211_eht_cap_elem_fixed) &&
+		    value[0] == WLAN_EID_EXTENSION && value[1] == length - 2 &&
+		    value[2] == WLAN_EID_EXT_EHT_CAPABILITY)
+			eht_elem = value;
 		pos += 4 + length;
 	}
 
@@ -1857,6 +1869,7 @@ static bool band_caps_from_firmware(struct centauri_wifi *wifi)
 		ht_cap.mcs = ht->mcs;
 		wifi->bands[0].ht_cap = ht_cap;
 		wifi->bands[1].ht_cap = ht_cap;
+		ampdu_density = ht_cap.ampdu_density;
 	}
 
 	if (vht_elem) {
@@ -1871,66 +1884,72 @@ static bool band_caps_from_firmware(struct centauri_wifi *wifi)
 	if (!he_elem)
 		return false;
 
-	{
-		struct ieee80211_sta_he_cap base_he = {};
-		unsigned int band;
+	memcpy(&base_he.he_cap_elem, he_elem + 3, sizeof(base_he.he_cap_elem));
+	memset(&base_he.he_mcs_nss_supp, 0xff, sizeof(base_he.he_mcs_nss_supp));
+	mcs = ieee80211_he_mcs_nss_size(&base_he.he_cap_elem);
+	memcpy(&base_he.he_mcs_nss_supp,
+	       he_elem + 3 + sizeof(base_he.he_cap_elem), mcs);
+	ppe = he_elem[1] - 1 - sizeof(base_he.he_cap_elem) - mcs;
+	if (base_he.he_cap_elem.phy_cap_info[6] &
+	    IEEE80211_HE_PHY_CAP6_PPE_THRESHOLD_PRESENT)
+		memcpy(base_he.ppe_thres,
+		       he_elem + 3 + sizeof(base_he.he_cap_elem) + mcs,
+		       min(ppe, sizeof(base_he.ppe_thres)));
+	base_he.has_he = true;
+	if (eht_elem)
+		eht_mcs = centauri_eht_caps_from_elem(&base_he.he_cap_elem, eht_elem,
+					     &base_eht);
 
-		memcpy(&base_he.he_cap_elem, he_elem + 3,
-		       sizeof(base_he.he_cap_elem));
-		mcs = he_elem[1] - 1 - sizeof(base_he.he_cap_elem);
-		memcpy(&base_he.he_mcs_nss_supp,
-		       he_elem + 3 + sizeof(base_he.he_cap_elem),
-		       min(mcs, sizeof(base_he.he_mcs_nss_supp)));
-		if (mcs > sizeof(base_he.he_mcs_nss_supp))
-			memcpy(base_he.ppe_thres,
-			       he_elem + 3 + sizeof(base_he.he_cap_elem) +
-				       sizeof(base_he.he_mcs_nss_supp),
-			       min(mcs - sizeof(base_he.he_mcs_nss_supp),
-				   sizeof(base_he.ppe_thres)));
-		base_he.has_he = true;
+	for (band = 0; band < ARRAY_SIZE(wifi->iftype_data); band++) {
+		struct ieee80211_sband_iftype_data *data =
+			&wifi->iftype_data[band];
+		struct ieee80211_he_mcs_nss_supp *he_mcs =
+			&data->he_cap.he_mcs_nss_supp;
 
-		for (band = 0; band < 3; band++) {
-			struct ieee80211_sband_iftype_data *data =
-				&wifi->iftype_data[band];
+		memset(data, 0, sizeof(*data));
+		data->types_mask = BIT(NL80211_IFTYPE_STATION);
+		data->he_cap = base_he;
+		if (band == 0) {
+			u8 *phy = data->he_cap.he_cap_elem.phy_cap_info;
 
-			memset(data, 0, sizeof(*data));
-			data->types_mask = BIT(NL80211_IFTYPE_STATION);
-			data->he_cap = base_he;
-			if (band == 0) {
-				data->he_cap.he_cap_elem.phy_cap_info[0] &=
-					IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G;
-				data->he_cap.he_mcs_nss_supp.rx_mcs_160 =
-					cpu_to_le16(0xffff);
-				data->he_cap.he_mcs_nss_supp.tx_mcs_160 =
-					cpu_to_le16(0xffff);
-				data->he_cap.he_mcs_nss_supp.rx_mcs_80p80 =
-					cpu_to_le16(0xffff);
-				data->he_cap.he_mcs_nss_supp.tx_mcs_80p80 =
-					cpu_to_le16(0xffff);
-			} else {
-				data->he_cap.he_cap_elem.phy_cap_info[0] &=
-					~IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G;
-			}
-			if (band == 2) {
-				u32 ampdu_exp = u32_get_bits(vht_cap,
-					IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK);
-				u16 capa;
-
-				capa = u16_encode_bits(ampdu_exp,
-						       IEEE80211_HE_6GHZ_CAP_MAX_AMPDU_LEN_EXP) |
-				       u16_encode_bits(vht_cap & IEEE80211_VHT_CAP_MAX_MPDU_MASK,
-						       IEEE80211_HE_6GHZ_CAP_MAX_MPDU_LEN) |
-				       u16_encode_bits(WLAN_HT_CAP_SM_PS_DISABLED,
-						       IEEE80211_HE_6GHZ_CAP_SM_PS);
-				if (vht_cap & IEEE80211_VHT_CAP_RX_ANTENNA_PATTERN)
-					capa |= IEEE80211_HE_6GHZ_CAP_RX_ANTPAT_CONS;
-				if (vht_cap & IEEE80211_VHT_CAP_TX_ANTENNA_PATTERN)
-					capa |= IEEE80211_HE_6GHZ_CAP_TX_ANTPAT_CONS;
-				data->he_6ghz_capa.capa = cpu_to_le16(capa);
-			}
-			_ieee80211_set_sband_iftype_data(&wifi->bands[band],
-							 data, 1);
+			phy[0] &= IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G |
+				  IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_RU_MAPPING_IN_2G;
+			phy[1] &= ~IEEE80211_HE_PHY_CAP1_PREAMBLE_PUNC_RX_MASK;
+			phy[4] &= ~IEEE80211_HE_PHY_CAP4_BEAMFORMEE_MAX_STS_ABOVE_80MHZ_MASK;
+			phy[5] &= ~IEEE80211_HE_PHY_CAP5_BEAMFORMEE_NUM_SND_DIM_ABOVE_80MHZ_MASK;
+			phy[8] &= ~(IEEE80211_HE_PHY_CAP8_20MHZ_IN_160MHZ_HE_PPDU |
+				    IEEE80211_HE_PHY_CAP8_80MHZ_IN_160MHZ_HE_PPDU);
+			he_mcs->rx_mcs_160 = cpu_to_le16(0xffff);
+			he_mcs->tx_mcs_160 = cpu_to_le16(0xffff);
+			he_mcs->rx_mcs_80p80 = cpu_to_le16(0xffff);
+			he_mcs->tx_mcs_80p80 = cpu_to_le16(0xffff);
+		} else {
+			data->he_cap.he_cap_elem.phy_cap_info[0] &=
+				~(IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G |
+				  IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_RU_MAPPING_IN_2G);
 		}
+		if (band == 2) {
+			u32 ampdu_exp = u32_get_bits(vht_cap,
+				IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK);
+			u16 capa;
+
+			capa = u16_encode_bits(ampdu_exp,
+					       IEEE80211_HE_6GHZ_CAP_MAX_AMPDU_LEN_EXP) |
+			       u16_encode_bits(ampdu_density,
+					       IEEE80211_HE_6GHZ_CAP_MIN_MPDU_START) |
+			       u16_encode_bits(vht_cap & IEEE80211_VHT_CAP_MAX_MPDU_MASK,
+					       IEEE80211_HE_6GHZ_CAP_MAX_MPDU_LEN) |
+			       u16_encode_bits(WLAN_HT_CAP_SM_PS_DISABLED,
+					       IEEE80211_HE_6GHZ_CAP_SM_PS);
+			if (vht_cap & IEEE80211_VHT_CAP_RX_ANTENNA_PATTERN)
+				capa |= IEEE80211_HE_6GHZ_CAP_RX_ANTPAT_CONS;
+			if (vht_cap & IEEE80211_VHT_CAP_TX_ANTENNA_PATTERN)
+				capa |= IEEE80211_HE_6GHZ_CAP_TX_ANTPAT_CONS;
+			data->he_6ghz_capa.capa = cpu_to_le16(capa);
+		}
+		if (eht_mcs)
+			centauri_eht_band_caps(data, &base_eht, eht_mcs, band);
+		_ieee80211_set_sband_iftype_data(&wifi->bands[band], data, 1);
 	}
 	return true;
 }
