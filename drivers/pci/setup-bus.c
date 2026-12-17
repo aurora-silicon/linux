@@ -2300,9 +2300,9 @@ void pci_assign_unassigned_bridge_resources(struct pci_dev *bridge)
 }
 EXPORT_SYMBOL_GPL(pci_assign_unassigned_bridge_resources);
 
-static struct pci_dev *pbus_find_bridge_for_window(struct pci_bus *bus,
-						   struct resource *win,
-						   unsigned int *resno)
+static struct pci_dev *pbus_find_bridge_for_resource(struct pci_bus *bus,
+						     struct resource *res,
+						     unsigned int *resno)
 {
 	struct pci_dev *dev;
 	unsigned int i;
@@ -2310,8 +2310,8 @@ static struct pci_dev *pbus_find_bridge_for_window(struct pci_bus *bus,
 	list_for_each_entry(dev, &bus->devices, bus_list) {
 		if (!dev->subordinate)
 			continue;
-		for (i = PCI_BRIDGE_RESOURCES; i <= PCI_BRIDGE_RESOURCE_END; i++) {
-			if (&dev->resource[i] == win) {
+		for (i = 0; i <= PCI_BRIDGE_RESOURCE_END; i++) {
+			if (&dev->resource[i] == res) {
 				*resno = i;
 				return dev;
 			}
@@ -2322,12 +2322,89 @@ static struct pci_dev *pbus_find_bridge_for_window(struct pci_bus *bus,
 }
 
 /*
- * Return true only if every assigned child inside @win belongs to a
- * downstream PCI bridge whose own window subtree contains no endpoint
- * resources and no fixed windows.
+ * Return true if any device under @bus (other than @resize_dev, whose
+ * memory decoding is disabled by pci_resize_resource()) may actively use
+ * MMIO. Clearing PCI_COMMAND_MEMORY on an ancestor bridge while updating
+ * a 64-bit bridge BAR would interrupt downstream memory forwarding.
  */
-static bool pbus_window_has_only_empty_bridges(struct pci_bus *bus,
-					       struct resource *win)
+static bool pbus_has_active_mem_devices(struct pci_bus *bus,
+					struct pci_dev *resize_dev)
+{
+	struct pci_dev *dev;
+
+	list_for_each_entry(dev, &bus->devices, bus_list) {
+		struct pci_driver *drv;
+		unsigned int i;
+
+		if (dev == resize_dev)
+			continue;
+
+		drv = READ_ONCE(dev->driver);
+		if (dev->subordinate) {
+			if (drv && strcmp(drv->name, "pcieport"))
+				return true;
+		} else if (drv) {
+			return true;
+		}
+
+		for (i = 0; i < PCI_BRIDGE_RESOURCES; i++) {
+			struct resource *r = &dev->resource[i];
+
+			if (!(r->flags & IORESOURCE_MEM))
+				continue;
+			if (r->child || (r->flags & IORESOURCE_BUSY))
+				return true;
+		}
+
+		if (dev->subordinate &&
+		    pbus_has_active_mem_devices(dev->subordinate, resize_dev))
+			return true;
+	}
+
+	return false;
+}
+
+static bool pdev_bridge_bar_is_releasable(struct pci_dev *dev,
+					  struct resource *res,
+					  unsigned int idx,
+					  struct pci_dev *resize_dev)
+{
+	struct pci_driver *drv;
+
+	if (!dev->subordinate || dev->hdr_type != PCI_HEADER_TYPE_BRIDGE)
+		return false;
+
+	if (idx > PCI_STD_RESOURCE_END)
+		return false;
+
+	if (res->child ||
+	    (res->flags & (IORESOURCE_BUSY | IORESOURCE_PCI_FIXED)))
+		return false;
+
+	/*
+	 * Only relocate BARs on bridges with no driver or the generic
+	 * pcieport driver (which never maps bridge BARs).
+	 */
+	drv = READ_ONCE(dev->driver);
+	if (drv && strcmp(drv->name, "pcieport"))
+		return false;
+
+	if ((res->flags & IORESOURCE_MEM_64) && !dev->mmio_always_on &&
+	    pbus_has_active_mem_devices(dev->subordinate, resize_dev))
+		return false;
+
+	return true;
+}
+
+/*
+ * Return true only if every assigned child inside @win belongs to a
+ * downstream PCI bridge and is either an empty bridge window (recursively
+ * containing no fixed windows or non-releasable resources) or an unclaimed
+ * standard bridge BAR that is safe to relocate.
+ */
+static bool pbus_window_children_releasable(struct pci_bus *bus,
+					    struct resource *win,
+					    struct pci_dev *resize_dev)
 {
 	struct resource *r;
 
@@ -2335,24 +2412,34 @@ static bool pbus_window_has_only_empty_bridges(struct pci_bus *bus,
 		struct pci_dev *dev;
 		unsigned int idx;
 
-		dev = pbus_find_bridge_for_window(bus, r, &idx);
-		if (!dev || (r->flags & IORESOURCE_PCI_FIXED))
+		dev = pbus_find_bridge_for_resource(bus, r, &idx);
+		if (!dev)
 			return false;
-		if (!pbus_window_has_only_empty_bridges(dev->subordinate, r))
+
+		if (pci_resource_is_bridge_win(idx)) {
+			if (r->flags & IORESOURCE_PCI_FIXED)
+				return false;
+			if (!pbus_window_children_releasable(dev->subordinate,
+							     r, resize_dev))
+				return false;
+		} else if (!pdev_bridge_bar_is_releasable(dev, r, idx,
+							  resize_dev)) {
 			return false;
+		}
 	}
 
 	return true;
 }
 
 /*
- * Release every empty downstream bridge window beneath @win bottom-up and
- * record it on @saved. Because pci_dev_res_add_to_list() prepends, releasing
- * children before parents keeps @saved in parent-first order for restore.
+ * Release every releasable downstream bridge window and unclaimed bridge BAR
+ * beneath @win bottom-up and record it on @saved. Because
+ * pci_dev_res_add_to_list() prepends, releasing children before parents keeps
+ * @saved in parent-first order for restore.
  */
-static int pbus_release_empty_child_bridges(struct pci_bus *bus,
-					    struct resource *win,
-					    struct list_head *saved)
+static int pbus_release_child_resources(struct pci_bus *bus,
+					struct resource *win,
+					struct list_head *saved)
 {
 	struct resource *r, *next;
 	int ret;
@@ -2362,13 +2449,16 @@ static int pbus_release_empty_child_bridges(struct pci_bus *bus,
 		unsigned int idx;
 
 		next = r->sibling;
-		dev = pbus_find_bridge_for_window(bus, r, &idx);
+		dev = pbus_find_bridge_for_resource(bus, r, &idx);
 		if (WARN_ON_ONCE(!dev))
 			return -EINVAL;
 
-		ret = pbus_release_empty_child_bridges(dev->subordinate, r, saved);
-		if (ret)
-			return ret;
+		if (pci_resource_is_bridge_win(idx)) {
+			ret = pbus_release_child_resources(dev->subordinate,
+							   r, saved);
+			if (ret)
+				return ret;
+		}
 
 		ret = pci_dev_res_add_to_list(saved, dev, r, 0, 0);
 		if (ret)
@@ -2383,13 +2473,16 @@ static int pbus_release_empty_child_bridges(struct pci_bus *bus,
 /*
  * Walk to the root bus, find the bridge window relevant for @res and
  * release it when possible. If the bridge window contains assigned
- * resources, it cannot be released unless every remaining child belongs
- * to an empty downstream bridge (such as an unoccupied Thunderbolt
- * hotplug downstream port).
+ * resources, it cannot be released unless every remaining child is either
+ * an empty downstream bridge window (such as an unoccupied Thunderbolt
+ * hotplug downstream port) or an unclaimed downstream bridge BAR that can
+ * be safely relocated (such as an integrated PCIe switch port BAR).
  */
-static int pbus_reassign_bridge_resources(struct pci_bus *bus, struct resource *res,
+static int pbus_reassign_bridge_resources(struct pci_dev *pdev,
+					  struct resource *res,
 					  struct list_head *saved)
 {
+	struct pci_bus *bus = pdev->bus;
 	unsigned long type = res->flags;
 	struct pci_dev_resource *dev_res;
 	struct pci_dev *bridge = NULL;
@@ -2406,8 +2499,8 @@ static int pbus_reassign_bridge_resources(struct pci_bus *bus, struct resource *
 
 		i = pci_resource_num(bridge, res);
 
-		if (res->child && pbus_window_has_only_empty_bridges(bus, res)) {
-			ret = pbus_release_empty_child_bridges(bus, res, saved);
+		if (res->child && pbus_window_children_releasable(bus, res, pdev)) {
+			ret = pbus_release_child_resources(bus, res, saved);
 			if (ret)
 				return ret;
 		}
@@ -2448,12 +2541,13 @@ static int pbus_reassign_bridge_resources(struct pci_bus *bus, struct resource *
 
 	list_for_each_entry(dev_res, saved, list) {
 		struct pci_dev *dev = dev_res->dev;
+		unsigned int idx = pci_resource_num(dev, dev_res->res);
 
 		/* Skip the bridge we just assigned resources for */
 		if (bridge == dev)
 			continue;
 
-		if (!dev->subordinate)
+		if (!dev->subordinate || !pci_resource_is_bridge_win(idx))
 			continue;
 
 		pci_setup_bridge(dev->subordinate);
@@ -2507,7 +2601,7 @@ int pci_do_resource_release_and_resize(struct pci_dev *pdev, int resno, int size
 	pci_resize_resource_set_size(pdev, resno, size);
 
 	if (bridge) {
-		ret = pbus_reassign_bridge_resources(bus, res, &saved);
+		ret = pbus_reassign_bridge_resources(pdev, res, &saved);
 		if (ret)
 			goto restore;
 	} else {
@@ -2559,9 +2653,9 @@ restore:
 			pci_update_resource(dev, i);
 			pci_info(dev, "%s %pR: old value restored\n",
 				 res_name, res);
-		}
-		if (dev->subordinate)
+		} else if (dev->subordinate && pci_resource_is_bridge_win(i)) {
 			pci_setup_bridge(dev->subordinate);
+		}
 	}
 	goto out;
 }
