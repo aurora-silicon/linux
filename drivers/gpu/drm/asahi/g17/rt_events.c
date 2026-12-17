@@ -13,7 +13,6 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
-#include <linux/mutex.h>
 
 #include "rt_events.h"
 

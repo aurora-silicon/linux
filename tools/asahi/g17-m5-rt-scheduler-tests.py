@@ -43,7 +43,7 @@ def build_harness(mutation=None):
     has_dfl_wq = "queue_delayed_work(system_dfl_wq," in rt_c
     has_shared_wq = (
         'alloc_workqueue("aurora_g17_sub",' in rt_c
-        and "WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM, 0" in rt_c
+        and "WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM, 6" in rt_c
         and "asahi_max_capacity_cpus(max_cpus)" in rt_c
         and "asahi_g17_wq_restrict(rt_sub_wq, max_cpus);" in rt_c
     )
