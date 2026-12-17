@@ -2236,6 +2236,22 @@ mod tests {
         let _ = s3.on_publish(T0);
         let _ = s3.on_drain(T0 + 5_000_000);
         eqs!(s3.on_publish(T0 + 5_000_000 + IDLE_RST) => Some(A::Clear));
+
+        // High-duty partial window (>= 800 permille over >= LONG_NS) lifts immediately to 1000
+        // even with brief drain gaps that prevent a single unbroken LONG_NS run (SKSM/G18 #5366).
+        let mut s4 = ClpcBusyShare::new();
+        eqs!(s4.on_publish(T0) => None);
+        eqs!(s4.on_drain(T0 + 20_000_000) => None);
+        eqs!(s4.on_publish(T0 + 110_000_000) => None);
+        eqs!(s4.on_drain(T0 + 120_000_000) => None);
+        eqs!(s4.on_service(T0 + WIN, false) => Some(A::Set(150)));
+        let t1 = T0 + WIN + 1_000_000;
+        eqs!(s4.on_publish(t1) => None);
+        eqs!(s4.on_drain(t1 + 25_000_000) => None);
+        eqs!(s4.on_publish(t1 + 27_000_000) => None);
+        eqs!(s4.on_service(t1 + LONG_NS, true) => Some(A::Set(1000)));
+        s4.clear_active();
+        eqs!(s4.next_check(t1 + LONG_NS) => None);
     }
 
     #[test]

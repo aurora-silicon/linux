@@ -2436,7 +2436,13 @@ fw_work_cb! {
     channel_ack_work_cb => |fw| { fw.post_channel_error_acks(); fw.reclaim_quarantined_sksm(); };
     classic_scrub_work_cb => |fw| fw.run_classic_scrub();
     classic_waiter_work_cb => |fw| fw.classic_wake_next_waiter();
-    classic_power_work_cb => |fw| fw.classic_power_service(false);
+    classic_power_work_cb => |fw| {
+        if fw.spec.is_classic() {
+            fw.classic_power_service(false);
+        } else {
+            fw.sksm_clpc_busy_service();
+        }
+    };
     m5_gating_idle_work_cb => |fw| fw.run_m5_gating_idle();
     m5_thermal_work_cb => |fw| fw.run_m5_thermal_tick();
     sksm_idle_shrink_work_cb => |fw| fw.run_sksm_idle_shrink();
@@ -3928,11 +3934,11 @@ impl Firmware {
         add_work(&fw.classic_recovery_work, classic_recovery_work_cb)?;
         add_work(&fw.wedged_work, report_wedged_work_cb)?;
         add_dwork(&fw.progress_watchdog, progress_watchdog_cb)?;
+        add_dwork(&fw.classic_power_work, classic_power_work_cb)?;
         add_work(&fw.feed_work, feed_work_cb)?;
         store_ptr(&fw.feed_qos, shim::feed_qos_alloc(u32::from(spec.feed_floor_pct)));
         if spec.is_classic() {
             add_work(&fw.classic_reclaim_work, classic_reclaim_work_cb)?;
-            add_dwork(&fw.classic_power_work, classic_power_work_cb)?;
             add_dwork(&fw.classic_scrub_work, classic_scrub_work_cb)?;
             add_dwork(&fw.classic_waiter_work, classic_waiter_work_cb)?;
             fw.boot_classic(topo, opp, &fw._asc)?;
@@ -5062,7 +5068,10 @@ impl Firmware {
         let drained = retired != 0 && !self.any_active_in_flight_locked(&slots);
         let queue_idle_fl = render_retired && self.maybe_queue_idle_fl_locked(&slots);
         drop(slots);
-        if drained { self.maybe_clear_pmp_gpu_busy(); }
+        if drained {
+            self.maybe_clear_pmp_gpu_busy();
+            self.sksm_clpc_busy_drained();
+        }
         if retired != 0 { self.note_m5_busy(); }
         if queue_idle_fl { queue_work(&self.sksm_event_work); }
     }
@@ -6803,8 +6812,55 @@ impl Firmware {
         }
     }
 
+    fn sksm_clpc_busy_publish(&self) {
+        if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
+        let now = self.power_now();
+        let (action, next) = {
+            let mut p = self.classic_power.lock();
+            let action = p.clpc_busy.on_publish(now);
+            let next = p.clpc_busy.next_check(now);
+            (action, next)
+        };
+        self.apply_classic_clpc_busy(action);
+        self.arm_classic_power(next);
+    }
+
+    fn sksm_clpc_busy_drained(&self) {
+        if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
+        let now = self.power_now();
+        let (action, next) = {
+            let mut p = self.classic_power.lock();
+            let action = p.clpc_busy.on_drain(now);
+            let next = p.clpc_busy.next_check(now);
+            (action, next)
+        };
+        self.apply_classic_clpc_busy(action);
+        self.arm_classic_power(next);
+    }
+
+    fn sksm_clpc_busy_service(&self) {
+        if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
+        let now = self.power_now();
+        let active = self.any_work_in_flight();
+        let (action, next) = {
+            let mut p = self.classic_power.lock();
+            let action = p.clpc_busy.on_service(now, active);
+            let next = p.clpc_busy.next_check(now);
+            (action, next)
+        };
+        self.apply_classic_clpc_busy(action);
+        self.arm_classic_power(next);
+    }
+
+    fn sksm_clpc_busy_clear(&self) {
+        if self.spec.is_classic() { return; }
+        self.classic_power.lock().clpc_busy.clear_active();
+        self.apply_classic_clpc_busy(Some(power::ClpcBusyAction::Clear));
+    }
+
     #[inline]
     pub(crate) fn poke_clpc(&self) {
+        self.sksm_clpc_busy_publish();
         if self.clpc_raw.load(Ordering::Relaxed) != 0 {
             self.clpc_poking.fetch_add(1, Ordering::SeqCst);
             let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
@@ -6937,6 +6993,7 @@ impl Firmware {
     }
 
     pub(crate) fn ring_sksm_mailbox_doorbell(&self, dm: u32, prio: u8) -> Result {
+        self.sksm_clpc_busy_publish();
         let rtk = self.acquire_rtk_pri().ok_or(ENODEV)?;
         let msg = (0x83u64 << 48) | u64::from(dm) | (u64::from(prio) << 2);
         self.send_traced_doorbell(rtk.ptr, msg, dm, prio)
@@ -10132,6 +10189,8 @@ impl Firmware {
             self.classic_power_steady.store(0, Ordering::Release);
             shim::work_disable(load_ptr(&self.feed_work));
             let _ = shim::feed_qos_apply(load_ptr(&self.feed_qos), false);
+        } else {
+            self.sksm_clpc_busy_clear();
         }
         self.force_clear_pmp_gpu_busy();
         let ctx = self.clpc_ctx.lock().clone();
@@ -10411,6 +10470,7 @@ impl Firmware {
         shim::delayed_work_cancel(self.m5_idle_work());
         self.stop_m5_thermal();
         shim::delayed_work_cancel(self.classic_power_work());
+        self.sksm_clpc_busy_clear();
         shim::delayed_work_cancel(self.classic_scrub_work());
         shim::delayed_work_cancel(self.classic_waiter_work());
         self.abort_all_slots(ENODEV);
