@@ -176,6 +176,10 @@ struct arm64_vmsa_ops {
 	int (*cpu_boot_prepare)(unsigned int cpu,
 				const struct arm64_vmsa_cpu_init *init);
 	void (*cpu_boot_timeout)(unsigned int cpu);
+	int (*cpu_suspend_prepare)(unsigned int cpu,
+				   const struct arm64_vmsa_cpu_init *init);
+	int (*cpu_suspend_enter)(unsigned long flags);
+	void (*cpu_suspend_exit)(void);
 };
 
 DECLARE_STATIC_KEY_FALSE(arm64_vmsa_ops_active);
@@ -187,11 +191,17 @@ bool arm64_vmsa_has_cap(unsigned long cap);
 unsigned int __arm64_vmsa_reserved_asid(void);
 int arm64_vmsa_prepare_cpu_boot(unsigned int cpu, struct task_struct *idle);
 void arm64_vmsa_cpu_boot_timeout(unsigned int cpu);
+int arm64_vmsa_prepare_cpu_suspend(unsigned int cpu);
+int arm64_vmsa_cpu_suspend_enter(unsigned long flags);
+void arm64_vmsa_cpu_suspend_exit(void);
 void arm64_asid_sync_reserved(void);
 
 asmlinkage void secondary_entry_vmsa_ready(struct task_struct *idle,
 					   unsigned long boot_mode);
 asmlinkage void secondary_start_kernel_vmsa_ready(void);
+asmlinkage void cpu_resume_vmsa_ready(void);
+asmlinkage void cpu_do_resume_vmsa_sysregs(u64 saved_tcr, u64 saved_sctlr,
+					   u64 saved_tcr2);
 
 void arm64_vmsa_direct_switch_user_root(phys_addr_t pgd_phys,
 					unsigned long asid, bool cnp);
@@ -388,6 +398,20 @@ static __always_inline int arm64_vmsa_prepare_cpu_boot(unsigned int cpu,
 }
 
 static __always_inline void arm64_vmsa_cpu_boot_timeout(unsigned int cpu)
+{
+}
+
+static __always_inline int arm64_vmsa_prepare_cpu_suspend(unsigned int cpu)
+{
+	return 0;
+}
+
+static __always_inline int arm64_vmsa_cpu_suspend_enter(unsigned long flags)
+{
+	return 0;
+}
+
+static __always_inline void arm64_vmsa_cpu_suspend_exit(void)
 {
 }
 

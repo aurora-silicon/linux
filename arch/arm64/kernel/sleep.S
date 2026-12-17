@@ -3,6 +3,9 @@
 #include <linux/linkage.h>
 #include <asm/asm-offsets.h>
 #include <asm/assembler.h>
+#ifdef CONFIG_ARM64_VMSA_OPS
+#include <asm/el2_setup.h>
+#endif
 #include <asm/smp.h>
 
 	.text
@@ -156,3 +159,48 @@ SYM_FUNC_START(_cpu_resume)
 	mov	x0, #0
 	ret
 SYM_FUNC_END(_cpu_resume)
+
+#ifdef CONFIG_ARM64_VMSA_OPS
+/*
+ * Resume entry point for platforms whose privileged VMSA layer has already
+ * re-armed register locking, installed swapper_pg_dir/TCR/MAIR/SCTLR/VBAR,
+ * and enabled the MMU before transferring control here with DAIF masked.
+ */
+SYM_FUNC_START(cpu_resume_vmsa_ready)
+	mrs	x0, CurrentEL
+	cmp	x0, #CurrentEL_EL2
+	b.ne	1f
+	init_el2_state_vmsa_ready
+	finalise_el2_state_vmsa_ready
+1:
+	mrs	x1, mpidr_el1
+	adr_l	x8, mpidr_hash
+
+	ldr	x2, [x8, #MPIDR_HASH_MASK]
+	ldp	w3, w4, [x8, #MPIDR_HASH_SHIFTS]
+	ldp	w5, w6, [x8, #(MPIDR_HASH_SHIFTS + 8)]
+	compute_mpidr_hash x7, x3, x4, x5, x6, x1, x2
+
+	ldr_l	x0, sleep_save_stash
+	ldr	x0, [x0, x7, lsl #3]
+	add	x29, x0, #SLEEP_STACK_DATA_CALLEE_REGS
+	add	x0, x0, #SLEEP_STACK_DATA_SYSTEM_REGS
+	ldr	x2, [x0, #CPU_CTX_SP]
+	mov	sp, x2
+	bl	cpu_do_resume_vmsa_ready
+
+#if defined(CONFIG_KASAN) && defined(CONFIG_KASAN_STACK)
+	mov	x0, sp
+	bl	kasan_unpoison_task_stack_below
+#endif
+
+	ldp	x19, x20, [x29, #16]
+	ldp	x21, x22, [x29, #32]
+	ldp	x23, x24, [x29, #48]
+	ldp	x25, x26, [x29, #64]
+	ldp	x27, x28, [x29, #80]
+	ldp	x29, lr, [x29]
+	mov	x0, #0
+	ret
+SYM_FUNC_END(cpu_resume_vmsa_ready)
+#endif

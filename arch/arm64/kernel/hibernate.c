@@ -38,6 +38,7 @@
 #include <asm/sysreg.h>
 #include <asm/trans_pgd.h>
 #include <asm/virt.h>
+#include <asm/vmsa_ops.h>
 
 /*
  * Hibernate core relies on this value being 0 on resume, and marks it
@@ -255,6 +256,11 @@ int arch_hibernation_header_save(void *addr, unsigned int max_size)
 		hdr->__hyp_stub_vectors = 0;
 
 	/* Save the mpidr of the cpu we called cpu_suspend() on... */
+	if (arm64_vmsa_has_cap(ARM64_VMSA_CAP_NO_TTBR1_REPLACE)) {
+		pr_err("Can't resume from hibernate: active VMSA backend forbids TTBR1 replacement.\n");
+		return -EPERM;
+	}
+
 	if (sleep_cpu < 0) {
 		pr_err("Failing to hibernate on an unknown CPU.\n");
 		return -ENODEV;
@@ -290,6 +296,11 @@ int arch_hibernation_header_restore(void *addr)
 	sleep_cpu = get_logical_index(hdr->sleep_cpu_mpidr);
 	pr_info("Hibernated on CPU %d [mpidr:0x%llx]\n", sleep_cpu,
 		hdr->sleep_cpu_mpidr);
+	if (arm64_vmsa_has_cap(ARM64_VMSA_CAP_NO_TTBR1_REPLACE)) {
+		pr_err("Can't resume from hibernate: active VMSA backend forbids TTBR1 replacement.\n");
+		return -EPERM;
+	}
+
 	if (sleep_cpu < 0) {
 		pr_crit("Hibernated on a CPU not known to this kernel!\n");
 		sleep_cpu = -EINVAL;
@@ -497,6 +508,11 @@ int swsusp_arch_suspend(void)
 	unsigned long flags;
 	struct sleep_stack_data state;
 
+	if (arm64_vmsa_has_cap(ARM64_VMSA_CAP_NO_TTBR1_REPLACE)) {
+		pr_err("Can't hibernate: active VMSA backend forbids TTBR1 replacement.\n");
+		return -EPERM;
+	}
+
 	if (cpus_are_stuck_in_kernel() || spin_table_hibernate_cpus_stuck()) {
 		pr_err("Can't hibernate: no mechanism to offline secondary CPUs.\n");
 		return -EBUSY;
@@ -582,6 +598,11 @@ int __nocfi swsusp_arch_resume(void)
 		.trans_alloc_arg	= (__force void *)GFP_ATOMIC,
 	};
 
+	if (arm64_vmsa_has_cap(ARM64_VMSA_CAP_NO_TTBR1_REPLACE)) {
+		pr_err("Can't resume from hibernate: active VMSA backend forbids TTBR1 replacement.\n");
+		return -EPERM;
+	}
+
 	/*
 	 * Restoring the memory image will overwrite the ttbr1 page tables.
 	 * Create a second copy of just the linear map, and use this when
@@ -653,6 +674,11 @@ int __nocfi swsusp_arch_resume(void)
 int hibernate_resume_nonboot_cpu_disable(void)
 {
 	int ret;
+
+	if (arm64_vmsa_has_cap(ARM64_VMSA_CAP_NO_TTBR1_REPLACE)) {
+		pr_err("Can't resume from hibernate: active VMSA backend forbids TTBR1 replacement.\n");
+		return -EPERM;
+	}
 
 	if (sleep_cpu < 0) {
 		pr_err("Failing to resume from hibernate on an unknown CPU.\n");
