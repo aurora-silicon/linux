@@ -11,7 +11,7 @@ use kernel::prelude::*;
 
 use crate::chip::{
     ChipSpec, SleepSram, SleepStop, CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE,
-    CHIP_F_M5_FW_PREP, CHIP_F_SLEEP_PREPARE_NO_AUTO,
+    CHIP_F_M5_FW_PREP, CHIP_F_PSD_POWER, CHIP_F_SLEEP_PREPARE_NO_AUTO,
 };
 use crate::regs;
 
@@ -79,6 +79,7 @@ pub(crate) fn supported(spec: &ChipSpec) -> bool {
             && spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL300
             && spec.has_flag(CHIP_F_DUAL_ASC)
             && spec.has_flag(CHIP_F_M5_FW_PREP)
+            && !spec.has_flag(CHIP_F_PSD_POWER)
     }
 }
 

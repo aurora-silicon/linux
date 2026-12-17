@@ -1301,6 +1301,7 @@ const _: () = assert!(
 const _: () = assert!(SKSM_COMP_WINDOW <= SKSM_COMP_REC_SLOTS);
 const _: () = assert!(SKSM_RENDER_SLOTS_MAX <= crate::fence::STAMP_RING_SIZE);
 const _: () = assert!(SKSM_COMP_WINDOW <= crate::fence::STAMP_RING_SIZE);
+const _: () = assert!(CL_WORK_SLOTS <= crate::fence::STAMP_RING_SIZE);
 const _: () = assert!(
     (4 * SKSM_COMP_WINDOW) as u32 <= SKSM_ITEM_RING_ENTRIES
         && (4 * SKSM_RENDER_SLOTS_MAX) as u32 <= SKSM_ITEM_RING_ENTRIES
@@ -6318,6 +6319,8 @@ impl Queue {
         let cl_room = room.as_mut().ok_or(ENODEV)?;
         rollback.commit();
         attach_cmd_timestamps(&self.stamp_slot, stamp_val, cmd, has_replay, head, prepared_ts);
+        let cur_rgen = self.fw.reset_generation();
+        if pipe.last_rgen != cur_rgen { pipe.clear_slots(); }
         let cwork = &pipe.work_obj;
         let scratch = &pipe.fw_scratch;
         let cached = &pipe.fw_cached;
@@ -6337,7 +6340,7 @@ impl Queue {
         let is_first = !pipe.registered;
         pipe.submitted = pipe.submitted.wrapping_add(1);
         pipe.last_target = target_stamp;
-        pipe.last_rgen = self.fw.reset_generation();
+        pipe.last_rgen = cur_rgen;
         let p = ComputeEncodeParams {
             desc_low_va: work_low_va, desc_fw_va: work_fw_va, seq_fw_va, qinfo_fw_va: qinfo_va,
             notifier_fw_va: notifier_va, fw_stamp_va,
@@ -6379,6 +6382,8 @@ impl Queue {
         unsafe {
             push_classic_ring(cached, CL_RING_OFF, &mut c_head, work_fw_va);
             pipe.head = c_head;
+            pipe.slot_head[cslot] = c_head;
+            pipe.slot_used |= 1u64 << cslot;
             core::ptr::write_volatile(
                 scratch.cpu.add(CL_THRESHOLD_OFF).cast::<u32>(), (stamp_val as u32).to_le(),
             );
@@ -8200,7 +8205,7 @@ impl Queue {
                     };
                     if !self.spec.is_classic() || is_compute {
                         let (slot_ref, cap): (&StampSlot, usize) = if self.spec.is_classic() {
-                            (&self.stamp_slot, CL_WORK_SLOTS.saturating_sub(1).max(1))
+                            (&self.stamp_slot, CL_WORK_SLOTS)
                         } else if is_compute { (&*comp_slot, SKSM_COMP_WINDOW) } else {
                             (
                                 &*rend_slot,
@@ -8320,8 +8325,32 @@ impl Queue {
                                 Through::Newest => self.vm.classic_render_barrier_info(),
                             };
                         }
+                        let mut comp_wait_slot = None;
+                        if is_compute {
+                            let pipe = g.classic_comp.as_mut().ok_or(ENODEV)?;
+                            if pipe.last_rgen != prep_rgen {
+                                pipe.clear_slots();
+                            } else if pipe.registered {
+                                let cslot = (pipe.submitted as usize) % CL_WORK_SLOTS;
+                                if !pipe.ring_slot_ready(cslot) {
+                                    if !self.fw.is_healthy() { return Err(EIO); }
+                                    if let Some(old_f) = self.stamp_slot.oldest_pending() {
+                                        blocked = Some((
+                                            ci, tmp_cons, Some(old_f), KeepReason::Window,
+                                        ));
+                                        continue 'cmds;
+                                    }
+                                    comp_wait_slot = Some(cslot);
+                                }
+                            }
+                        }
+                        let comp_pipe_ref = comp_wait_slot
+                            .and_then(|s| g.classic_comp.as_deref().map(|p| (p, s)));
                         let (first, second) = classic_room_rings(is_compute);
                         let (r, since) = self.await_fw(|| {
+                                if let Some((p, cslot)) = comp_pipe_ref {
+                                    if !p.ring_slot_ready(cslot) { return Ok(None); }
+                                }
                                 let Some(a) = self.fw.try_reserve_room(first, 1)? else {
                                     return Ok(None);
                                 };

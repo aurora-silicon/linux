@@ -24,7 +24,8 @@ MEDIA = 'drivers/media/platform/apple/'
 # name, kunitconfig, Rust, paths, extra kunit.py arguments. Suites with similar
 # configurations sit next to each other, so a shared build dir rebuilds less.
 SUITES = [
-    ('ane-boot', 'drivers/accel/ane/boot.kunitconfig', False, ['drivers/accel/ane/', 'include/uapi/drm/ane*'], []),
+    ('ane-boot', 'drivers/accel/ane/boot.kunitconfig', False,
+     ['drivers/accel/ane/', 'include/uapi/drm/ane*'], ['--qemu_args=-smp 4']),
     ('capture-privacy', 'drivers/misc/capture_privacy.kunitconfig', False,
      ['drivers/misc/capture_privacy*', 'include/linux/capture_privacy.h'], []),
     ('clpc', 'drivers/soc/apple/clpc.kunitconfig', False, ['drivers/soc/apple/clpc*', 'drivers/pmdomain/apple/pmc*'], []),
@@ -62,6 +63,9 @@ SUITES = [
     ('macsmc-reboot', 'drivers/power/reset/macsmc-reboot.kunitconfig', False,
      ['drivers/power/reset/macsmc-reboot*', 'drivers/mfd/macsmc*'], []),
     ('rtc-macsmc', 'drivers/rtc/rtc-macsmc.kunitconfig', False, ['drivers/rtc/rtc-macsmc*', 'drivers/mfd/macsmc*'], []),
+    ('macsmc-hwmon', 'drivers/hwmon/macsmc-hwmon.kunitconfig', False,
+     ['drivers/hwmon/macsmc-hwmon*', 'drivers/mfd/macsmc*'], []),
+    ('apple-aon-ptd', 'drivers/hwmon/apple-aon-ptd.kunitconfig', False, ['drivers/hwmon/apple-aon-ptd*'], []),
     ('avd-pm', MEDIA + 'avd/avd-pm.kunitconfig', False, [MEDIA + 'avd/'], []),
     ('centauri-t6050', 'drivers/net/wireless/apple/centauri/t6050/.kunitconfig', False,
      ['drivers/net/wireless/apple/centauri/'], []),
@@ -73,6 +77,8 @@ SUITES = [
     ('apple-pmp', 'drivers/pmdomain/apple/.kunitconfig.apple-pmp', False, ['drivers/pmdomain/apple/pmp*'], []),
     ('apple-pmp-start', 'drivers/pmdomain/apple/.kunitconfig.apple-pmp-start', False,
      ['drivers/pmdomain/apple/pmp*'], []),
+    ('apple-pmp-misc', 'drivers/pmdomain/apple/.kunitconfig.apple-pmp-misc', False,
+     ['drivers/pmdomain/apple/pmp*', 'drivers/pmdomain/apple/pmc*'], []),
     ('pwm-apple', 'drivers/pwm/pwm-apple.kunitconfig', False, ['drivers/pwm/pwm-apple*'], []),
     ('reset-apple-cio', 'drivers/reset/reset-apple-cio.kunitconfig', False, ['drivers/reset/reset-apple-cio*'], []),
     ('adt-sysfs', 'drivers/soc/apple/adt-sysfs.kunitconfig', False, ['drivers/soc/apple/adt-sysfs*'], []),
@@ -85,8 +91,12 @@ SUITES = [
     ('rtkit-helper', 'drivers/soc/apple/rtkit-helper.kunitconfig', False, RTKIT, []),
     ('rtkit', 'drivers/soc/apple/rtkit.kunitconfig', False, RTKIT, []),
     ('sart', 'drivers/soc/apple/sart.kunitconfig', False, ['drivers/soc/apple/sart*'], []),
+    ('apple-sleep', 'drivers/soc/apple/sleep.kunitconfig', False,
+     ['drivers/soc/apple/sleep*', 'drivers/soc/apple/t6041-sleep*'], []),
+    ('t8132-platform', 'drivers/soc/apple/t8132-platform.kunitconfig', False, ['drivers/soc/apple/t8132-platform*'], []),
     ('t6050-aop', 'drivers/soc/apple/t6050-aop.kunitconfig', False, ['drivers/soc/apple/t6050-aop*'], []),
     ('tunable', 'drivers/soc/apple/tunable.kunitconfig', False, ['drivers/soc/apple/tunable*'], []),
+    ('tipd', 'drivers/usb/typec/tipd/tipd.kunitconfig', False, ['drivers/usb/typec/tipd/'], []),
     ('apple-dpin', 'drivers/thunderbolt/.kunitconfig.apple-dpin', False, ['drivers/thunderbolt/apple-dpin*'], []),
     ('apple-dockchannel-uart', 'drivers/tty/serial/apple_dockchannel_uart.kunitconfig', False,
      ['drivers/tty/serial/apple_dockchannel_uart*'], []),
@@ -107,7 +117,7 @@ SUITES = [
     ('isp', MEDIA + 'isp/.kunitconfig', False, [MEDIA + 'isp/'], []),
     ('apple-sio', 'drivers/dma/apple-sio.kunitconfig', False, ['drivers/dma/apple-sio*'], []),
     ('centauri', 'drivers/net/wireless/apple/centauri/centauri.kunitconfig', False,
-     ['drivers/net/wireless/apple/centauri/'], ['apple-centauri-wifi*']),
+     ['drivers/net/wireless/apple/centauri/'], ['apple-centauri-*']),
     ('mt7932', 'drivers/net/wireless/mediatek/mt7932/mt7932.kunitconfig', False,
      ['drivers/net/wireless/mediatek/mt7932/', 'drivers/pci/controller/pcie-apple*', 'include/linux/mt7932.h',
       'include/linux/soc/apple/pci-apple-piodma.h', 'net/wireless/', 'include/net/cfg80211.h'],
@@ -128,7 +138,8 @@ SHARED = ['include/', 'rust/', 'arch/arm64/', 'tools/testing/kunit/', 'scripts/'
           'init/', 'drivers/base/', 'drivers/of/', '*/Kconfig*', 'Kconfig*', '*/Makefile', 'Makefile']
 # Shared, but checked by other workflows and never built into these kernels.
 IGNORE = ['arch/arm64/boot/dts/', 'scripts/dtc/', 'scripts/ci/', 'include/dt-bindings/', 'Documentation/']
-SELF = ['.github/workflows/apple-build-kunit.yml', 'scripts/ci/apple-kunit.py']
+SELF = ['.github/workflows/apple-build-kunit.yml', 'scripts/ci/apple-kunit.py',
+        'scripts/ci/apple-apt-update.sh']
 BY_NAME = {s[0]: s for s in SUITES}
 
 

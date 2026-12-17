@@ -106,8 +106,10 @@ pub(crate) const CHIP_F_T6040_CAL: u32 = 1 << 27;
 pub(crate) const CHIP_F_ZLS_DEPTH_ONLY: u32 = 1 << 28;
 /// Renders participate in cross-queue firmware waits (`T6041` and M5).
 pub(crate) const CHIP_F_RENDER_CROSS_WAITS: u32 = 1 << 29;
+/// Power GPU blocks via PMGR2 PSD MMIO services (`psd-sgx`, `psd-gfx1-asc`, `psd-gfx-asc`).
+pub(crate) const CHIP_F_PSD_POWER: u32 = 1 << 30;
 /// Disable PMGR auto-PM and wait for active power during sleep `.prepare()` (`T6041`).
-pub(crate) const CHIP_F_SLEEP_PREPARE_NO_AUTO: u32 = 1 << 30;
+pub(crate) const CHIP_F_SLEEP_PREPARE_NO_AUTO: u32 = 1 << 31;
 
 /// Where the Classic 27.2 firmware that powers the GPU off while idle records on the PPL handoff
 /// page whether it is powered, under the handoff lock (stock g16/hw.rs:1155-1159).
@@ -124,6 +126,7 @@ pub(crate) enum CmdAbi {
     Classic,
     SksmHal200,
     SksmHal300,
+    SksmHal400,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -677,6 +680,10 @@ pub(crate) struct M5Board {
     pub(crate) default_render_resources: bool,
 }
 
+pub(crate) const J873_STATE_MHZ: [u32; 14] = [
+    0, 502, 669, 834, 1002, 1090, 1178, 1266, 1354, 1442, 1530, 1620, 1680, 1735,
+];
+
 /// The main-domain state frequencies of every T6050 board, MHz (stock g17/fw/m5/initdata.rs:3643
 /// `J714_GPU_PERF_STATES`, 3704 `J716C_GPU_PERF_STATES`, 3722 `J775D_GPU_PERF_STATES`).
 pub(crate) const M5_STATE_MHZ: [u32; 14] = [
@@ -732,6 +739,12 @@ const OPERAND_ONE_BY_SIX: M5Operand = M5Operand {
     bank: 0x9000,
     tail: 0x13000,
     size: 0x14000,
+};
+/// The two-cluster six-core operand state (T8152 / G18G).
+const OPERAND_TWO_BY_SIX: M5Operand = M5Operand {
+    bank: 0x18400,
+    tail: 0x31800,
+    size: 0x34000,
 };
 /// The one-cluster operand state (stock `g17/fw/compute.rs:213` `OperandState::ONE_BY_TEN`).
 const OPERAND_ONE_BY_TEN: M5Operand = M5Operand {
@@ -1320,6 +1333,128 @@ pub(crate) static M5_J704: M5Board = M5Board {
     ..M5_J813
 };
 
+static J873_GPU_PERF_STATES: [M5PerfState; 14] = one_table([
+    (0, 125, 775),
+    (502, 675, 775),
+    (669, 700, 775),
+    (834, 720, 775),
+    (1002, 755, 775),
+    (1090, 770, 775),
+    (1178, 795, 795),
+    (1266, 810, 810),
+    (1354, 840, 840),
+    (1442, 875, 875),
+    (1530, 915, 915),
+    (1620, 960, 960),
+    (1680, 975, 975),
+    (1735, 990, 990),
+]);
+
+/// J873 G18G relative-performance ladder A (IEEE-754 float32 bits, HW data +0x19e4).
+pub(crate) static J873_RELATIVE_POWER: [[u32; 14]; 2] = [
+    [
+        0, 1_100_735_714, 1_103_989_076, 1_107_351_648, 1_109_719_030, 1_110_992_894,
+        1_112_721_914, 1_114_199_739, 1_116_076_971, 1_117_492_892, 1_119_211_535, 1_120_006_268,
+        1_120_204_862, 1_120_403_456,
+    ],
+    [0; 14],
+];
+
+/// J873 G18G relative-performance ladder B (IEEE-754 float32 bits, HW data +0x1a24).
+pub(crate) const J873_PERF_RELATIVE_B: [u32; 16] = [
+    0, 0, 1_096_332_557, 1_104_636_123, 1_109_537_981, 1_111_408_920, 1_113_279_858,
+    1_115_150_797, 1_116_353_300, 1_117_288_769, 1_118_224_238, 1_119_180_968, 1_119_818_789,
+    1_120_403_456, 0, 0,
+];
+
+/// J873 G18G Common26 policy overrides over the J813 baseline (ADT tunables + 26A428 calibration).
+#[rustfmt::skip]
+static J873_POLICY_WORDS: &[(usize, u32)] = &[
+    (0x0b38, 75), (0x0b6c, 0x3f92_e148), (0x0b70, 0x3f92_e148), (0x0b7c, 0x4092_e148),
+    (0x0b80, 0x4092_e148), (0x22d4, 1300), (0x2928, 1300), (0x2e1c, 1300),
+    (0x0048, 0x0000_0514), (0x0088, 0x0000_0514), (0x009c, 1), (0x00a0, 1), (0x00a4, 1),
+    (0x00a8, 1), (0x0104, 0x3f82_8f5c), (0x09f0, 0x470f_1600), (0x09fc, 0xbd11_5e00),
+    (0x0a04, 0x0000_0514), (0x0a08, 0x0000_0514), (0x0a14, 0x0000_8f16), (0x0a48, 0x0000_0514),
+    (0x0abc, 0x0000_0514), (0x0acc, 0x0000_8f16), (0x0b4c, 1), (0x0b84, 0x414a_1af3),
+    (0x0b8c, 0x0000_0514), (0x0ca0, 0), (0x22ac, 0x42c8_0000), (0x22b0, 0x44a2_8000),
+    (0x22b4, 0x0000_06c7), (0x22c8, 0x0000_0064), (0x2320, 0xff00_3f80), (0x234c, 0x3d20_045e),
+    (0x235c, 0x41a7_70a4), (0x236c, 0x0000_0514), (0x2370, 0x0000_0514), (0x23b0, 0x0000_0514),
+    (0x25c8, 0x0000_0020), (0x2810, 0x0514_0000), (0x2854, 0x0514_0000), (0x298c, 0x0004_0000),
+    (0x2a88, 0x7148_0000), (0x2a90, 0x0064_0000), (0x2aa0, 0x0000_8f16), (0x2aa4, 0x0000_8f16),
+    (0x2aa8, 0x0000_8f16), (0x2bd0, 0x0000_0514), (0x2bd4, 0x0000_0514), (0x2bdc, 0x470f_1600),
+    (0x2be0, 0x0000_8f16), (0x2c14, 0x0000_0514), (0x2d60, 0x0000_0514), (0x2f08, 0x0000_000c),
+    (0x2f0c, 0x0000_1388), (0x2f10, 0x0000_07d0), (0x2f14, 0x0000_1388), (0x2fb4, 0x0000_0514),
+    (0x2fb8, 0x0000_0514), (0x2fc8, 0), (0x301c, 0x0000_04b0), (0x3020, 0x0000_0514),
+    (0x3024, 0x0000_0514), (0x3030, 0x0000_0514), (0x3064, 0x0000_0514), (0x30ac, 0),
+    (0x30b0, 0x42c8_0000), (0x30c0, 0xff00_3f80), (0x3d38, 0xff00_3f80), (0x64e0, 0x6730_5452),
+    (0x6520, 1), (0x6c6c, 0x4336_6667), (0x6cac, 0x44e5_c000), (0x6cec, 0x42f0_0000),
+];
+
+/// J873 G18G Common26 Region-C overrides: idle policy 0 (managed via DevCtl), ADT tunables,
+/// and detailed TA/CL progress sampler (0x232 at +0x9ac).
+static J873_REGION_C_WORDS: [(usize, u32); 8] = [
+    (0x0030, 0),
+    (0x0088, 0x8f16),
+    (0x008c, 1300),
+    (0x0090, 1300),
+    (0x009c, 1300),
+    (0x07c8, 1500),
+    (0x07e4, 0x3f4c_cccd),
+    (0x09ac, 0x0232),
+];
+
+const J873_MAX_POWER_MW: u32 = 0x8f16;
+
+/// with HAL400 execution engine.
+pub(crate) static M5_J873: M5Board = M5Board {
+    board: "J873",
+    id_variant: 2,
+    num_dies: 1,
+    clusters: 2,
+    gpu_cores: 12,
+    core_revision: (0x1b, 4),
+    perf_state_count: 13,
+    perf_tables: 1,
+    perf_states: Some(&J873_GPU_PERF_STATES),
+    aux_perf_states: None,
+    min_parameter_buffer: 0x0018_0000,
+    render_pool: (0x10_0000, 1 << 30),
+    idle_standby_us: 1500,
+    mcc_mask: Some(0x1),
+    topology_words: None,
+    operand: OPERAND_TWO_BY_SIX,
+    page_tlbi: false,
+    max_power_f32: 0x470f_1600,
+    controller_words: &[],
+    rel_freq: J873_PERF_RELATIVE_B,
+    firmware_cross_waits: true,
+    g17d_forms: false,
+    j813_forms: true,
+    hw_data_insert: false,
+    /* hw_data+0x2724 = 0 selects firmware-owned KSMFE queue setup (no host KSMFE MMIO). */
+    hw_words: &[
+        (0x0fa8, 0x8000),
+        (0x0fac, 0),
+        (0x1044, 12),
+        (0x2710, 0),
+        (0x2720, 0),
+        (0x2724, 0),
+        (0x281e, 1),
+    ],
+    policy_words: J873_POLICY_WORDS,
+    region_c_words: &J873_REGION_C_WORDS,
+    rel_power: Some(&J873_RELATIVE_POWER),
+    compute_channels: 1,
+    loader_rows: None,
+    loader_sram_floor_mv: 720,
+    loader_required: false,
+    common26_graph: false,
+    aon_ptd: true,
+    secondary_kind: 0x0c,
+    g17p_regs: false,
+    default_render_resources: false,
+};
+
 const _: () = {
     let mut i = 0;
     while i < 14 {
@@ -1378,14 +1513,15 @@ const _: () = {
     assert!(M5_J813.firmware_cross_waits && M5_J704.firmware_cross_waits);
 };
 
-/// The boards of `CHIPS`' M5/common-26B123 specs, in the order [`select_m5_board`] indexes them.
-static M5_BOARDS: [&M5Board; 6] = [
+/// The boards of `CHIPS`' M5/M6/common-26B123 specs, in the order [`select_m5_board`] indexes them.
+static M5_BOARDS: [&M5Board; 7] = [
     &M5_J714,
     &M5_J716C,
     &M5_J775D,
     &M5_J813,
     &M5_J704,
     &M5_J700_26B123,
+    &M5_J873,
 ];
 /// Index into `M5_BOARDS` of the probed GPU's board (stock `pool::select_render_pool` keeps the
 /// probed board's pool geometry the same way). The J714 until a probe selects another.
@@ -1557,6 +1693,11 @@ impl ChipSpec {
             Some(board) => board.common26_graph,
             None => false,
         }
+    }
+
+        #[inline]
+    pub(crate) const fn is_hal400(&self) -> bool {
+        self.hal_gen >= 400
     }
 
     /// Whether the GPU runs the single-ASC SKSM 26B123 (`V25F84`/`V25G83`) firmware protocol
@@ -2131,6 +2272,39 @@ static MMIO_PROFILE_G17G: MmioProfile = MmioProfile {
     empty_rw_mask: 0x04f1_2cc8_0e00_00e4,
 };
 
+/// SGX base 0x5_8000_0000, slot 41 zeroed).
+#[rustfmt::skip]
+static MMIO_G18G_WINS: [MmioWin; 21] = [
+    w(0, 1, true, false, 0x3_0101_4000, 0x04000, 0, 0),
+    w(3, 1, true, false, 0x2_2010_4000, 0x18000, 0, 0),
+    w(9, 1, true, false, 0x3_003d_0000, 0x04000, 0, 0),
+    w(10, 1, false, false, 0x3_003c_0000, 0x04000, 0, 0),
+    w(14, 1, false, false, 0x3_0028_0000, 0x14f54, 0, 0),
+    w(15, 1, true, false, 0x3_0c84_0000, 0x24000, 0, 0),
+    w(17, 1, true, true, 0x0000_0000, 0x36000, 0, 0),
+    w(22, 1, true, true, 0x0100_0000, 0x08000, 0, 0),
+    w(29, 1, false, true, 0x0000_1800, 0x027f8, 0, 0),
+    w(30, 1, false, true, 0x00ec_2200, 0x000fc, 0, 0),
+    w(31, 1, true, true, 0x00d0_4000, 0x08000, 0, 0x00d0_4000),
+    w(32, 1, true, true, 0x00d0_d000, 0x01000, 0, 0x00d0_d000),
+    w(33, 1, true, true, 0x00d5_0000, 0x10000, 0, 0x00d5_0000),
+    w(34, 1, true, true, 0x00d1_0000, 0x04000, 0, 0x00d1_0000),
+    w(35, 1, true, true, 0x00d2_8000, 0x04000, 0, 0x00d2_8000),
+    w(36, 1, true, true, 0x00d4_0000, 0x04000, 0, 0x00d4_0000),
+    w(37, 1, true, true, 0x00d6_0000, 0x08000, 0, 0x00d6_0000),
+    w(40, 1, true, true, 0x00e0_0000, 0x04000, 0, 0x00e0_0000),
+    w(44, 1, true, true, 0x00de_0000, 0x15000, 0, 0),
+    w(46, 1, true, true, 0x00e3_3800, 0x04000, 0, 0),
+    w(49, 1, false, true, 0x00e1_8000, 0x04000, 0, 0x00e1_8000),
+];
+static MMIO_PROFILE_G18G: MmioProfile = MmioProfile {
+    windows: &MMIO_G18G_WINS,
+    max_slots: 60,
+    force_rw_pte: false,
+    /* Unmapped RW-flag slots: [2,5,6,7,8,25,26,27,38,39,42,43,45,47,48,52,53,54,55,58]. */
+    empty_rw_mask: 0x04f1_acc0_0e00_01e4,
+};
+
 static AON_PTD_EMPTY: [[u32; 3]; 0] = [];
 /// J813 row tagged RT0g (one GPU cluster, stock `J813_AON_RECORDS`).
 static AON_PTD_J813: [[u32; 3]; 1] = [[0x6730_5452, 0x001d_0001, 0x0000_1401]];
@@ -2314,7 +2488,7 @@ const CHIP_F_M5_COMMON: u32 = CHIP_F_DUAL_ASC
     | CHIP_F_RENDER_ATTACHMENTS
     | CHIP_F_NONZERO_ASID_GEN;
 
-pub(crate) static CHIPS: [ChipSpec; 15] = [
+pub(crate) static CHIPS: [ChipSpec; 16] = [
     classic_42(
         "Apple G15G (M3)",
         0x8122,
@@ -2698,6 +2872,36 @@ pub(crate) static CHIPS: [ChipSpec; 15] = [
         &MMIO_PROFILE_G17G,
         &AON_PTD_J704,
         Some(&M5_J704),
+    ),
+    /* M6 (T8152, G18G, J873/J804/J833ct) on Common26 27.2/27.0 firmware with HAL400 engine. */
+    sksm_spec(
+        "Apple G18G (M6)",
+        0x8152,
+        18,
+        'G',
+        400,
+        TIER_HAL300,
+        CmdAbi::SksmHal400,
+        crate::rt::Tier::M5,
+        (CHIP_F_M5_COMMON & !(CHIP_F_ID_SELECT | CHIP_F_M5_COMPUTE_RESOURCES))
+
+            | CHIP_F_PSD_POWER,
+        100,
+        None,
+        &KLPT_PREALLOC_M5,
+        0xffff,
+        1,
+        65536,
+        0,
+        5,
+        62,
+        SPARSE_RO_OFFSET_G17,
+        0x40000,
+        J873_MAX_POWER_MW,
+        0x05_8000_0000,
+        &MMIO_PROFILE_G18G,
+        &AON_PTD_J813,
+        Some(&M5_J873),
     ),
 ];
 
