@@ -3040,6 +3040,15 @@ static int sio_probe(struct platform_device *pdev)
 	if (IS_ERR(sio->base))
 		return PTR_ERR(sio->base);
 
+	sio->rtk = devm_apple_rtkit_init(&pdev->dev, sio, NULL, 0, &sio_rtkit_ops);
+	if (IS_ERR(sio->rtk)) {
+		err = PTR_ERR(sio->rtk);
+		dev_err(&pdev->dev, "couldn't initialize rtkit\n");
+		return err;
+	}
+	if (hw->oslog_echo)
+		apple_rtkit_set_oslog_echo(sio->rtk, true);
+
 	pm_runtime_get_noresume(&pdev->dev);
 	pm_runtime_set_active(&pdev->dev);
 	err = devm_pm_runtime_enable(&pdev->dev);
@@ -3047,15 +3056,6 @@ static int sio_probe(struct platform_device *pdev)
 		dev_err_probe(&pdev->dev, err, "pm_runtime_enable failed: %d\n", err);
 		goto err_rpm_put;
 	}
-
-	sio->rtk = devm_apple_rtkit_init(&pdev->dev, sio, NULL, 0, &sio_rtkit_ops);
-	if (IS_ERR(sio->rtk)) {
-		err = PTR_ERR(sio->rtk);
-		dev_err(&pdev->dev, "couldn't initialize rtkit\n");
-		goto err_rpm_put;
-	}
-	if (hw->oslog_echo)
-		apple_rtkit_set_oslog_echo(sio->rtk, true);
 	mutex_init(&sio->config_lock);
 	sio_init_tags(sio);
 
@@ -3192,6 +3192,7 @@ err_unregister_coproc:
 	if (sio->commit_stop_registered)
 		apple_sleep_coproc_unregister(&pdev->dev);
 err_rpm_put:
+	WRITE_ONCE(sio->removing, true);
 	pm_runtime_put_noidle(&pdev->dev);
 	return err;
 }
@@ -3316,7 +3317,7 @@ static __maybe_unused int sio_suspend(struct device *dev)
 	if (!sio_can_runtime_suspend(sio) || sio->asleep || sio->rpm_stopped ||
 	    READ_ONCE(sio->hib_off))
 		return 0;
-	if (READ_ONCE(sio->removing))
+	if (READ_ONCE(sio->removing) || !sio->rtk || IS_ERR(sio->rtk))
 		return -EBUSY;
 
 	for (i = 0; i < sio->nchannels; i++) {
