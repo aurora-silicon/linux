@@ -3964,6 +3964,30 @@ static void apple_dart_test_mtp_narrow_validation(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, apple_dart_mtp_region_valid(dart, 0x100fffe8000ULL, 0x4000));
 	KUNIT_EXPECT_TRUE(test, apple_dart_mtp_region_valid(dart, 0x100fffec000ULL, 0x4000));
 
+	/* Stream binding validation: stream 0 required, remap targets must be bound. */
+	{
+		DECLARE_BITMAP(dt_sids, DART_MAX_STREAMS) = {};
+
+		dart->num_streams = 16;
+		/* Stale J713 DTB: binds stream 1 without stream 0 -> refuse narrowing. */
+		__set_bit(1, dt_sids);
+		KUNIT_EXPECT_FALSE(test, apple_dart_mtp_streams_valid(dart, dt_sids));
+
+		/* Updated T8132/T604x DTB: stream 0 bound, streams 1..3 remapped to 0 -> allow. */
+		bitmap_zero(dt_sids, DART_MAX_STREAMS);
+		__set_bit(0, dt_sids);
+		for (unsigned int s = 1; s <= 3; s++) {
+			__set_bit(s, dart->remapped);
+			dart->remap_target[s] = 0;
+		}
+		KUNIT_EXPECT_TRUE(test, apple_dart_mtp_streams_valid(dart, dt_sids));
+
+		/* Remap pointing to an unbound stream must be refused. */
+		dart->remap_target[3] = 2;
+		KUNIT_EXPECT_FALSE(test, apple_dart_mtp_streams_valid(dart, dt_sids));
+		bitmap_zero(dart->remapped, DART_MAX_STREAMS);
+	}
+
 	/* Unaligned, zero-size, out-of-window, non-zero offset, or too narrow IAS refused. */
 	KUNIT_EXPECT_FALSE(test, apple_dart_mtp_region_valid(dart, 0x100fffe0000ULL, 0));
 	KUNIT_EXPECT_FALSE(test, apple_dart_mtp_region_valid(dart, 0x100fffe1000ULL, 0x4000));

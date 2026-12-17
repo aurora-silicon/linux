@@ -6003,9 +6003,32 @@ static bool apple_dart_mtp_region_valid(const struct apple_dart *dart,
  * replace the open hardware bypass with a strict 1:1 DMA domain over only
  * those reserved carveouts.
  */
+static bool apple_dart_mtp_streams_valid(const struct apple_dart *dart,
+					 const unsigned long *dt_sids)
+{
+	unsigned int sid;
+
+	if (!dart || !dt_sids || !dart->num_streams)
+		return false;
+	/*
+	 * Live mtp-live-v1 handoffs (T604x/T8132/T8140/T8142) DMA on stream 0;
+	 * an older Stage 2 DTB that still binds stream 1 without stream 0 or
+	 * apple,remap-streams would disable stream 0 during narrowing and crash
+	 * the live MTP coprocessor.
+	 */
+	if (!test_bit(0, dt_sids))
+		return false;
+	for_each_set_bit(sid, dart->remapped, dart->num_streams) {
+		if (!test_bit(dart->remap_target[sid], dt_sids))
+			return false;
+	}
+	return true;
+}
+
 static bool apple_dart_mtp_can_narrow(const struct apple_dart *dart)
 {
 	struct device_node *client __free(device_node) = NULL;
+	DECLARE_BITMAP(dt_sids, DART_MAX_STREAMS) = {};
 	struct resource regions[8];
 	u32 cells[4 * 5];
 	int i, j, count, mem_count, n_regions = 0;
@@ -6019,6 +6042,22 @@ static bool apple_dart_mtp_can_narrow(const struct apple_dart *dart)
 	client = apple_dart_find_live_rtkit_client(dart->dev->of_node);
 	if (!client)
 		return false;
+
+	for (i = 0; ; i++) {
+		struct of_phandle_args spec;
+
+		if (of_parse_phandle_with_args(client, "iommus", "#iommu-cells", i, &spec))
+			break;
+		if (spec.np == dart->dev->of_node && spec.args_count >= 1 &&
+		    spec.args[0] < dart->num_streams)
+			__set_bit(spec.args[0], dt_sids);
+		of_node_put(spec.np);
+	}
+	if (!apple_dart_mtp_streams_valid(dart, dt_sids)) {
+		dev_warn(dart->dev,
+			 "Skipping live MTP narrowing: DT iommus do not cover stream 0 (stale Stage 2 DTB?); keeping bypass\n");
+		return false;
+	}
 
 	count = of_property_count_u32_elems(client, "apple,rtkit-buffers");
 	if (count <= 0 || count > ARRAY_SIZE(cells) || count % 5)
