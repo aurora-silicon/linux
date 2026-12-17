@@ -6,6 +6,7 @@
 #define __ASM_SECTIONS_H
 
 #include <linux/compiler_attributes.h>
+#include <linux/compiler_types.h>
 #include <asm-generic/sections.h>
 
 extern char __alt_instructions[], __alt_instructions_end[];
@@ -31,9 +32,10 @@ extern char __relocate_new_kernel_start[], __relocate_new_kernel_end[];
 /*
  * Direct-mode system-register helpers that stay executable on unmediated
  * boots but can be marked non-executable before a privileged monitor adopts
- * swapper_pg_dir.
+ * swapper_pg_dir. Marked notrace so ftrace never emits patchable call sites
+ * inside a section that becomes non-executable.
  */
-#define __unmediated_text	__section(".unmediated.text")
+#define __unmediated_text	notrace __section(".unmediated.text")
 
 static inline size_t entry_tramp_text_size(void)
 {

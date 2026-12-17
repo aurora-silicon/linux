@@ -148,6 +148,11 @@ static int __apply_alternatives(const struct alt_region *region,
 	__le32 *origptr, *updptr;
 	alternative_cb_t alt_cb;
 	bool need_icache_inval = false;
+	unsigned int refused = 0;
+	int first_err = 0;
+	DECLARE_BITMAP(refused_caps, ARM64_NCAPS);
+
+	bitmap_zero(refused_caps, ARM64_NCAPS);
 
 	for (alt = region->begin; alt < region->end; alt++) {
 		int nr_inst;
@@ -188,9 +193,17 @@ static int __apply_alternatives(const struct alt_region *region,
 
 			ret = arm64_text_protect_copy_insn(origptr, buf, len);
 			if (ret < 0) {
-				pr_err("text-protect refused alternative at %pS (%d)\n",
-				       origptr, ret);
-				return ret;
+				if (arm64_text_protect_refusal_is_fatal())
+					panic("arm64: text-protect refused alternative at %pS (cap=%d, rc=%d)",
+					      origptr, cap, ret);
+				if (!first_err)
+					first_err = ret;
+				refused++;
+				__set_bit(cap, refused_caps);
+				if (refused <= 8)
+					pr_err("text-protect refused alternative at %pS (cap=%d, rc=%d); skipping site\n",
+					       origptr, cap, ret);
+				continue;
 			}
 			if (ret == ARM64_TEXT_PROTECT_HANDLED)
 				continue;
@@ -226,9 +239,15 @@ static int __apply_alternatives(const struct alt_region *region,
 			  cpucap_mask, ARM64_NCAPS);
 		bitmap_and(applied_alternatives, applied_alternatives,
 			   system_cpucaps, ARM64_NCAPS);
+		bitmap_andnot(applied_alternatives, applied_alternatives,
+			      refused_caps, ARM64_NCAPS);
 	}
 
-	return 0;
+	if (refused)
+		pr_err("%u alternative(s) refused by text-protect (first rc=%d); remaining alternatives applied\n",
+		       refused, first_err);
+
+	return first_err;
 }
 
 static void __init apply_alternatives_vdso(void)
