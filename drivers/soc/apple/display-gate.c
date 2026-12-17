@@ -2453,7 +2453,7 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 		if (routes || !share_dart || of_property_present(np, "phys") ||
 		    of_property_present(np, "apple,connector-type") ||
 		    of_property_present(np, "hdmi-hpd-gpios") || of_graph_is_present(np) ||
-		    !apple_dcp_image_v27_2(dcp, "apple,t6031-dcp", APPLE_T6031_DCP_26B123_UUID)) {
+		    !apple_t6031_dcp_peer_image(dcp)) {
 			of_node_put(routes);
 			gate_ext_refuse(np, "expected an unrouted peer on the 26B123 image");
 			goto put;

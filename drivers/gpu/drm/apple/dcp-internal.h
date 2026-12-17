@@ -2281,7 +2281,6 @@ int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp);
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) || IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 bool dcp_test_session_retained(struct device *dev);
 void dcp_test_release_retained_session(struct device *dev);
-int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp);
 #endif
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)

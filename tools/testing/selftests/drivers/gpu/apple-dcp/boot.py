@@ -1135,6 +1135,8 @@ struct device_node {
         return 1;
     }
     int cells = of_property_count_u32_elems(np, name);""", 1)
+    display_h = (root / 'include/linux/soc/apple/display.h').read_text()
+    prelude += block(display_h, 'static inline bool apple_t6031_dcp_peer_image(') + '\n'
     funcs = '\n'.join(block(gate, marker) for marker in (
         'static bool __init gate_disabled(', 'static struct device_node *__init gate_target(',
         'static bool __init gate_ps_is(', 'static bool __init gate_node_in(',
@@ -1353,6 +1355,9 @@ int main(void)
     peer(); ext.index_cells = 2; expect(true, false);
     peer(); ext.dcpext_ready_cells = 2; expect(true, false);
     peer(); panel.uuid = APPLE_T6031_DCP_26B131_UUID; expect(true, false);
+    peer(); panel.uuid = "11111111-2222-3333-4444-555555555555"; expect(true, false);
+    peer(); panel.uuid_count = 0; expect(true, false);
+    peer(); panel.uuid_count = 2; expect(true, false);
     peer(); cpu.label = "dispext0_cpu"; expect(true, false);
     peer(); fe.label = "dispext0_fe"; expect(true, false);
     peer(); report_name = "report@11"; expect(true, false);

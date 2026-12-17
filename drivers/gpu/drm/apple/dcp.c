@@ -5483,8 +5483,10 @@ int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port)
 	}
 	/* Fixed HDMI and a fabric handover can bypass the OOB unplug path. */
 	if (!port && dcp->hw.v27_peer_role == DCP_PEER_PRIMARY) {
-		guard(mutex)(&dcp->peer_link_lock);
-		return dcp_peer_disconnect_locked(dcp);
+		scoped_guard(mutex, &dcp->peer_link_lock)
+			ret = dcp_peer_disconnect_locked(dcp);
+		dcp_fabric_pmp_idle(dcp);
+		return ret;
 	}
 	/* Release the caller's RemotePort service, not the downstream DFP port. */
 	dev_info(dcp->dev, "%s(port=%d)\n", __func__, port);
@@ -11228,7 +11230,7 @@ dcp_t6031_alias_role(struct device_node *np, struct device_node *internal,
 	u32 index;
 
 	if ((np != primary && np != peer) ||
-	    !apple_dcp_image_v27_2(internal, "apple,t6031-dcp", APPLE_T6031_DCP_26B123_UUID) ||
+	    !apple_t6031_dcp_peer_image(internal) ||
 	    !of_device_is_available(primary) || !of_device_is_available(peer) ||
 	    !of_device_is_compatible(primary, "apple,t6031-dcpext") ||
 	    !of_device_is_compatible(peer, "apple,t6031-dcpext") ||
