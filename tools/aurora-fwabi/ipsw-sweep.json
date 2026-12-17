@@ -1388,6 +1388,16 @@
   },
   {
    "builds": [
+    "22G74"
+   ],
+   "file": "drivers/media/platform/apple/ave/ave.h",
+   "kind": "ave-crc",
+   "name": "AVE_FW_TEXT_CRC_T8103_22G74",
+   "value": "0xa82dae1d",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
     "26B123",
     "26B131"
    ],

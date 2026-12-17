@@ -12,6 +12,7 @@
 #include "t8103.dtsi"
 #include "t8103-jxxx.dtsi"
 #include <dt-bindings/leds/common.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	compatible = "apple,j313", "apple,t8103", "apple,arm-platform";
@@ -270,6 +271,8 @@
  */
 
 &smc_hwmon {
+	#thermal-sensor-cells = <1>;
+
 	temperature-TCMb {
 		apple,key-id = "TCMb";
 		label = "SoC Die TCMb";
@@ -373,6 +376,70 @@
 	power-Pb0f {
 		apple,key-id = "Pb0f";
 		label = "PMU Pb0f";
+	};
+};
+
+/ {
+	/*
+	 * Fanless: CPUs are the only cooling devices, and both clusters share
+	 * one die and passive heat spreader. TCMb tracks the hottest calibrated
+	 * CPU die offset sensor (Te3b, Tp2b..Tp9b) across single-core and
+	 * all-core loads, at temperature-* channel index 4 (0: TH0x, 1: TB0T,
+	 * 2: TCHP, 3: TW0P, 4: TCMb).
+	 *
+	 * The T8103 OPP energy model totals 21.46 W at full speed (19.81 W P +
+	 * 1.65 W E) and closely tracks SMC heatpipe power (PHPC) across OPPs.
+	 * With sustainable-power = 10 W, switch-on = 65 C (above idle 40-60 C),
+	 * control = 95 C and a 20 s integral time constant, full-speed bursts
+	 * stay unthrottled up to ~78 C and taper smoothly into passive
+	 * equilibrium around 95 C. E is weighted 3:1 over P and capped at
+	 * cooling state 3 (972 MHz) to avoid the 600 MHz floor's wake latency.
+	 * No critical trip: the SMC keeps its own hardware protection.
+	 */
+	thermal-zones {
+		soc-die-thermal {
+			polling-delay-passive = <500>;
+			polling-delay = <500>;
+			integral-time-constant-ms = <20000>;
+			thermal-sensors = <&smc_hwmon 4>;	/* TCMb */
+			sustainable-power = <10000>;
+
+			trips {
+				soc_die_switch_on: trip-switch-on {
+					temperature = <65000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				soc_die_control: trip-control {
+					temperature = <95000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc_die_control>;
+					cooling-device =
+						<&cpu_p0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <1024>;
+				};
+
+				map1 {
+					trip = <&soc_die_control>;
+					cooling-device =
+						<&cpu_e0 THERMAL_NO_LIMIT 3>,
+						<&cpu_e1 THERMAL_NO_LIMIT 3>,
+						<&cpu_e2 THERMAL_NO_LIMIT 3>,
+						<&cpu_e3 THERMAL_NO_LIMIT 3>;
+					contribution = <3072>;
+				};
+			};
+		};
 	};
 };
 
