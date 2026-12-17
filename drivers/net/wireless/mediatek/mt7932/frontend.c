@@ -813,34 +813,41 @@ void mt_packet_receive(struct mt7932 *m, const u8 *packet, size_t length)
 				    memcmp(&ap, &m->six_ap, sizeof(ap))) {
 					m->connected = false;
 					m->disconnecting = true;
+					m->disconnect_seen = false;
+					m->disconnect_event_received = false;
 					m->six_ap_valid = false;
 					m->disconnect_local = true;
 					m->disconnect_reason =
 						WLAN_REASON_DEAUTH_LEAVING;
 					netif_carrier_off(m->netdev);
 					netif_stop_queue(m->netdev);
+					reinit_completion(&m->disconnect_done);
 					mt_queue_disconnect_locked(m);
 				}
 			}
-			if (!m->idle.requested)
-				mt_cqm_signal(m, mt7932_rx_signal(&frame, m->antenna_mask));
-			if (m->connected && leaving) {
-				m->connected = false;
-				m->disconnecting = true;
-				m->disconnect_seen = false;
-				m->disconnect_event_received = false;
-				m->disconnect_local = true;
-				m->disconnect_reason = WLAN_REASON_DISASSOC_STA_HAS_LEFT;
-				netif_carrier_off(m->netdev);
-				netif_stop_queue(m->netdev);
-				reinit_completion(&m->disconnect_done);
-				mt_queue_disconnect_locked(m);
-				dev_info(&m->pdev->dev, "RADAR_CHANNEL_SWITCH: AP announced a switch; leaving channel %u\n",
-					 m->connect_channel);
-			} else if (tim && tim->datalen >= 4 && !m->power_tim) {
-				m->power_tim = true;
+			if (m->connected) {
 				if (!m->idle.requested)
-					schedule_work(&m->power_work);
+					mt_cqm_signal(m, mt7932_rx_signal(&frame,
+									  m->antenna_mask));
+				if (leaving) {
+					m->connected = false;
+					m->disconnecting = true;
+					m->disconnect_seen = false;
+					m->disconnect_event_received = false;
+					m->disconnect_local = true;
+					m->disconnect_reason = WLAN_REASON_DISASSOC_STA_HAS_LEFT;
+					netif_carrier_off(m->netdev);
+					netif_stop_queue(m->netdev);
+					reinit_completion(&m->disconnect_done);
+					mt_queue_disconnect_locked(m);
+					dev_info(&m->pdev->dev,
+						 "RADAR_CHANNEL_SWITCH: AP announced a switch; leaving channel %u\n",
+						 m->connect_channel);
+				} else if (tim && tim->datalen >= 4 && !m->power_tim) {
+					m->power_tim = true;
+					if (!m->idle.requested)
+						schedule_work(&m->power_work);
+				}
 			}
 		}
 		spin_unlock_irqrestore(&m->response_lock, flags);

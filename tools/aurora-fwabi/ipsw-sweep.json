@@ -1388,6 +1388,16 @@
   },
   {
    "builds": [
+    "22G74"
+   ],
+   "file": "drivers/media/platform/apple/ave/ave.h",
+   "kind": "ave-crc",
+   "name": "AVE_FW_TEXT_CRC_T8103_22G74",
+   "value": "0xa82dae1d",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
     "26B123",
     "26B131"
    ],
@@ -1980,6 +1990,28 @@
    "kind": "uuid",
    "name": "char",
    "value": "C042E95C-B9D8-3F0E-94B3-582A08AA6FDD",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "23J220",
+    "23J30"
+   ],
+   "file": "drivers/gpu/drm/apple/dcp.c",
+   "kind": "uuid",
+   "name": "char",
+   "value": "DDF38191-93B3-324A-BC8F-643006F5AC82",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "23J220",
+    "23J30"
+   ],
+   "file": "drivers/gpu/drm/apple/dcp.c",
+   "kind": "uuid",
+   "name": "char",
+   "value": "F493F03E-CC40-3D89-9A08-5F259BA2B246",
    "verdict": "MATCH"
   },
   {

@@ -255,6 +255,7 @@ static void dcp_indicator_publish(struct apple_dcp *dcp,
 #define dev_warn_ratelimited(d, ...) ((void)(d))
 #define dev_err(d, ...) ((void)(d))
 #define dev_info(d, ...) ((void)(d))
+#define dev_dbg(d, ...) ((void)(d))
 static bool dcp_present_complete_h17p(void *s, u32 id) { (void)s; (void)id; abort(); }
 static bool dcp_present_was_aborted_h17p(void *s, u32 id) { (void)s; (void)id; abort(); }
 static bool dcp_present_was_retired_h17p(void *s, u32 id) { (void)s; (void)id; abort(); }
@@ -1358,6 +1359,7 @@ typedef uint64_t u64;
 #define DCP_FIRMWARE_V_27_0 6
 #define dev_warn(...) ((void)0)
 #define dev_info(...) ((void)0)
+#define dev_dbg(...) ((void)0)
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
 #define to_delayed_work(p) container_of(p,struct delayed_work,work)
 #define msecs_to_jiffies(n) (n)
