@@ -122,7 +122,8 @@ enum arm64_pgtable_cache_kind {
  * mmu_gather token tag encoding for PTE/PMD/PUD ptdesc pointers:
  *   bit 0:    user4k fragment VA token (not a ptdesc)
  *   bits 2:1: enum arm64_pgtable_cache_kind (1=PTE, 2=PMD, 3=PUD) when bit 0==0
- * struct ptdesc is at least 64-byte aligned, so bits [2:0] are always free.
+ * struct ptdesc is at least 8-byte aligned (verified by static_assert), so
+ * bits [2:0] are always free.
  */
 #define ARM64_TLB_PTCACHE_SHIFT		1
 #define ARM64_TLB_PTCACHE_MASK		(0x3UL << ARM64_TLB_PTCACHE_SHIFT)
