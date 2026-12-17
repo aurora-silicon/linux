@@ -113,6 +113,9 @@ def main():
         'abort-mark-skips-recurse': (
             '\t\tif (tb_port_has_remote(port))\n\t\t\ttb_cio_mark_unplugged(port->remote->sw);\n',
             '\t\tif (false)\n\t\t\ttb_cio_mark_unplugged(port->remote->sw);\n'),
+        'retire-gone-unplugs-twice': (
+            '\t\t\ttb_cio_mark_unplugged(peer);\n',
+            '\t\t\ttb_sw_set_unplugged(peer);\n'),
         'abort-keeps-bw-pending': (
             '\t\ttcm->cio_dp_released = false;\n'
             '\t\ttcm->cio_bw_pending = 0;\n',

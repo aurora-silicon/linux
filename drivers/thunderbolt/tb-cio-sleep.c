@@ -212,6 +212,26 @@ static int tb_cio_wait_links(struct tb *tb)
 }
 
 /*
+ * Like tb_sw_set_unplugged(), but skip routers already marked unplugged earlier
+ * during the same wake (including nested routers) so tb_sw_WARN() does not
+ * fire.
+ */
+static void tb_cio_mark_unplugged(struct tb_switch *sw)
+{
+	struct tb_port *port;
+
+	if (sw->is_unplugged)
+		return;
+	sw->is_unplugged = true;
+	tb_switch_for_each_port(sw, port) {
+		if (tb_port_has_remote(port))
+			tb_cio_mark_unplugged(port->remote->sw);
+		else if (port->xdomain)
+			port->xdomain->is_unplugged = true;
+	}
+}
+
+/*
  * Return the number of routers lost during replay, or a negative error if
  * we could not check the topology. A failed local request says nothing
  * about whether a peer is still connected.
@@ -235,7 +255,7 @@ static int tb_cio_retire_gone(struct tb_switch *sw)
 		ret = tb_sw_read(peer, &id, TB_CFG_SWITCH, 0, 1);
 		if (ret == -ENOTCONN || ret == -ETIMEDOUT) {
 			tb_port_warn(port, "lost during the CIO wake, disconnecting\n");
-			tb_sw_set_unplugged(peer);
+			tb_cio_mark_unplugged(peer);
 			gone++;
 			continue;
 		}
@@ -573,26 +593,6 @@ int tb_cio_wake(struct tb *tb, bool *host_pci_lost)
 	return tb_cio_wake_locked(tb, host_pci_lost);
 }
 EXPORT_SYMBOL_FOR_MODULES(tb_cio_wake, "thunderbolt_apple");
-
-/*
- * Like tb_sw_set_unplugged(), but skip routers already marked unplugged earlier
- * during the same failed wake (including nested routers) so tb_sw_WARN() does
- * not fire.
- */
-static void tb_cio_mark_unplugged(struct tb_switch *sw)
-{
-	struct tb_port *port;
-
-	if (sw->is_unplugged)
-		return;
-	sw->is_unplugged = true;
-	tb_switch_for_each_port(sw, port) {
-		if (tb_port_has_remote(port))
-			tb_cio_mark_unplugged(port->remote->sw);
-		else if (port->xdomain)
-			port->xdomain->is_unplugged = true;
-	}
-}
 
 /*
  * Retire downstream routers and close the CIO sleep transaction after a failed

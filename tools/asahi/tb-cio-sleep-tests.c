@@ -472,6 +472,8 @@ static void tb_sw_set_unplugged(struct tb_switch *s)
 			tb_sw_set_unplugged(p->remote->sw);
 	}
 }
+
+static struct tb_switch *resume_unplug;
 /* As the real one: a peer that did not come back is marked unplugged. */
 static int tb_switch_resume(struct tb_switch *s, bool runtime)
 {
@@ -480,6 +482,8 @@ static int tb_switch_resume(struct tb_switch *s, bool runtime)
 	if (fail(8))
 		return -EIO;
 	child.is_unplugged = dock_lost;
+	if (resume_unplug)
+		resume_unplug->is_unplugged = true;
 	return 0;
 }
 
@@ -883,6 +887,7 @@ static void setup(void)
 	nth = 1;
 	physical = ctl = clients_awake = true;
 	uid_wrong = dock_lost = false;
+	resume_unplug = NULL;
 	peer_read_error = 0;
 	host_gone = false;
 	link_waits = router_wakes = enumerated = 0;
@@ -1424,6 +1429,38 @@ int main(void)
 	clients_awake = true;
 	tb_cio_sleep_complete(&tb);
 	assert(!allocated && !cm.cio_prepared && !cm.hotplug_active);
+	cases++;
+	/*
+	 * Nested already-unplugged router during replay: tb_switch_resume()
+	 * marks a hub behind the dock unplugged, then the dock itself drops
+	 * during tunnel replay so tb_cio_retire_gone() retires it without
+	 * warning on the already-unplugged hub.
+	 */
+	setup();
+	{
+		struct tb_switch rg_gone = { .usb4 = true, .uid = 5 };
+		struct tb_switch rg_live = { .usb4 = true, .uid = 6 };
+		struct tb_port rg_up_gone = { .sw = &rg_gone, .null = true };
+		struct tb_port rg_up_live = { .sw = &rg_live, .null = true };
+		struct tb_port rc_down_gone = { .sw = &child, .remote = &rg_up_gone, .null = true };
+		struct tb_port rc_down_live = { .sw = &child, .remote = &rg_up_live, .null = true,
+						.next = &rc_down_gone };
+		bool pci_lost = false;
+
+		child.ports = &rc_down_live;
+		assert(!tb_cio_sleep_prepare(&tb));
+		clients_awake = false;
+		assert(!tb_cio_sleep(&tb));
+		poweroff();
+		physical = true;
+		resume_unplug = &rg_gone;
+		peer_read_error = -ENOTCONN;
+		inject(4, 1);
+		assert(!tb_cio_wake(&tb, &pci_lost));
+		assert(pci_lost && child.is_unplugged && rg_gone.is_unplugged &&
+		       rg_live.is_unplugged);
+		complete();
+	}
 	cases++;
 	/*
 	 * tb_complete() after an aborted CIO wake runs software-only cleanup:
