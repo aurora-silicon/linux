@@ -83,6 +83,21 @@ def main():
         'wake-fail-keeps-degraded': ('WRITE_ONCE(acio->wake_restart_degraded, false);',
                                      '(void)0;'),
         'wake-fail-skip-link-lost': ('apple_nhi_link_lost(&anhi->nhi);', '(void)0;'),
+        'restart-fail-skip-degrade': ('} else if (!anhi->cio_t6050 && anhi->cio_restart_failed) {',
+                                      '} else if (false) {'),
+        'restart-fail-skip-going-away': ('if (anhi->cio_restart_failed)\n\t\tanhi->nhi.going_away = true;',
+                                         '(void)0;'),
+        'restart-fail-skip-rtk-off': ('WRITE_ONCE(acio->rtk_off, true);', '(void)0;'),
+        'restart-fail-skip-mbox-off-lstx': ('ret = apple_cio_lstx_release(acio);\n\t\tif (ret) {\n\t\t\tapple_rtkit_mailbox_off(acio->rtk);',
+                                            'ret = apple_cio_lstx_release(acio);\n\t\tif (ret) {'),
+        'restart-fail-skip-mbox-off-m3': ('apple_cio_log_state(acio, "CIO firmware not ready");\n\t\t\tapple_rtkit_mailbox_off(acio->rtk);',
+                                          'apple_cio_log_state(acio, "CIO firmware not ready");'),
+        'restart-fail-logs-unclocked': ('if (anhi->cio_cpu_started)\n\t\t\t\tapple_cio_log_state(acio, "CIO restart failed");',
+                                        'apple_cio_log_state(acio, "CIO restart failed");'),
+        'complete-ignores-all-dart-err': ('if (anhi->cio_restart_failed && dart == -EIO)',
+                                          'if (anhi->cio_restart_failed && dart)'),
+        'complete-shortcircuits-phy': ('int phy = apple_nhi_cio_phy(anhi, CIO_PHY_FINISH);\n\n\t\t/*\n\t\t * A degraded',
+                                       'int phy = dart ? 0 : apple_nhi_cio_phy(anhi, CIO_PHY_FINISH);\n\n\t\t/*\n\t\t * A degraded'),
     }
     variants = {'real': fixture}
     for name, (old, new) in mutations.items():

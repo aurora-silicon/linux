@@ -838,6 +838,7 @@ static void setup(void)
 	xd_unconfigured_port = NULL;
 	nhi.ops = &nhi_ops;
 	nhi.quirks = 0;
+	nhi.going_away = false;
 	tb = (struct tb){ .cm_ops = &tb_cm_ops,
 			  .nhi = &nhi,
 			  .root_switch = &root };
@@ -1405,6 +1406,21 @@ int main(void)
 	       !cm.groups[0].release_work.pending && !bw_requeued);
 	for (int i = 0; i < 2; i++)
 		assert(!paths[i].sleep_hops && !tunnels[i].sleep_paused);
+	cases++;
+	/* Abort path when NHI is going_away keeps tb_ctl stopped. */
+	setup();
+	assert(!tb_cio_sleep_prepare(&tb));
+	clients_awake = false;
+	assert(!tb_cio_sleep(&tb));
+	assert(!ctl && cm.cio_ctl_stopped);
+	nhi.going_away = true;
+	tb_cio_wake_abort_to_lost(&tb);
+	assert(!ctl && !cm.cio_ctl_stopped && child.is_unplugged &&
+	       !cm.cio_router.valid && !cm.cio_host_slept && !cm.cio_changed &&
+	       cm.cio_wake_aborted);
+	clients_awake = true;
+	tb_cio_sleep_complete(&tb);
+	assert(!allocated && !cm.cio_prepared && !cm.hotplug_active);
 	cases++;
 	/*
 	 * Nested already-unplugged router: tb_cio_mark_unplugged() marks the

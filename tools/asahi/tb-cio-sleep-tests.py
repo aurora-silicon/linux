@@ -98,6 +98,8 @@ def main():
                                       'tb_port_unconfigure_xdomain(port);'),
         'abort-keeps-ctl-stopped': ('if (tcm->cio_ctl_stopped) {\n\t\tif (!tb->nhi->going_away)\n\t\t\ttb_ctl_start(tb->ctl);\n\t\ttcm->cio_ctl_stopped = false;\n\t}\n\ttb_switch_for_each_port',
                                     'if (false) {\n\t\tif (!tb->nhi->going_away)\n\t\t\ttb_ctl_start(tb->ctl);\n\t\ttcm->cio_ctl_stopped = false;\n\t}\n\ttb_switch_for_each_port'),
+        'abort-starts-ctl-going-away': ('if (!tb->nhi->going_away)\n\t\t\ttb_ctl_start(tb->ctl);',
+                                        'tb_ctl_start(tb->ctl);'),
         'abort-keeps-child-plugged': ('if (tb_port_is_null(port) && tb_port_has_remote(port))\n\t\t\ttb_cio_mark_unplugged(port->remote->sw);',
                                       '(void)port;'),
         'abort-keeps-changed': ('tcm->cio_router.valid = false;\n\ttcm->cio_host_slept = false;\n\ttcm->cio_changed = false;',

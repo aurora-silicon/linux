@@ -196,7 +196,8 @@ static unsigned long sids = 3;
 static u32 reg[2048], rid[4], rc[0x100 / 4];
 static int pm_suspend_target_state = PM_SUSPEND_MEM;
 static int fault, polls, maps, checks, balances[4], resets, finished, callbacks,
-	link_lost_calls, dp_aux_rearmed;
+	link_lost_calls, dp_aux_rearmed, mbox_off_calls, log_state_calls,
+	phy_finish_calls;
 static bool pending_fault, expect_panic, cpu_reset;
 static bool port_setup, aperture;
 static jmp_buf fatal;
@@ -265,6 +266,8 @@ static int apple_dart_cio_finish(struct apple_dart_cio *d)
 	assert(d->active);
 	d->active = false;
 	finished++;
+	if (!d->id && d->off && fail(41))
+		return -EINVAL;
 	return d->off ? -EIO : 0;
 }
 static u32 apple_pcie_port_readl(struct apple_pcie_port *p, u32 off)
@@ -540,6 +543,9 @@ static int apple_atcphy_cio_on(struct phy *p)
 static int apple_atcphy_cio_finish(struct phy *p)
 {
 	assert(p->prepared && (!p->changed || p->restored));
+	phy_finish_calls++;
+	if (fail(42))
+		return -EIO;
 	*p = (struct phy){};
 	return 0;
 }
@@ -602,12 +608,14 @@ static void apple_rtkit_mailbox_off(struct rtkit *r)
 {
 	assert(r->off || nhi.cio_rtk_off);
 	r->off = true;
+	mbox_off_calls++;
 }
 
 static void apple_cio_log_state(struct apple_cio *a, const char *when)
 {
 	(void)a;
 	(void)when;
+	log_state_calls++;
 }
 static int apple_cio_lstx_hold(struct apple_cio *a, bool high)
 {
@@ -634,6 +642,8 @@ static void dev_pm_genpd_resume(struct device *d)
 static int apple_pmgr_ps_verify_state(struct device *d, bool on)
 {
 	assert(d->on == on);
+	if (on && d->index == 1 && fail(40))
+		return -EIO;
 	return fail(on ? 35 : 24) ? -EIO : 0;
 }
 /* The ACIO reset only deasserts: its domains going off are what reset the CPU. */
@@ -645,6 +655,8 @@ static void usleep_range(unsigned long min, unsigned long max)
 static int reset_control_deassert(void *r)
 {
 	assert(phy.restored);
+	if (fail(37))
+		return -ETIMEDOUT;
 	rtk.off = false;
 	return 0;
 }
@@ -652,16 +664,25 @@ static int reset_control_deassert(void *r)
 static int apple_rtkit_cold_restart(struct rtkit *r, int (*start)(void *),
 				    void *p)
 {
+	int ret;
+
 	for (unsigned int i = 0; i < 4; i++)
 		assert(pd[i].on);
 	assert(cpu_reset);
 	cpu_reset = false;
+	ret = start(p);
+	if (ret)
+		return ret;
+	if (fail(36)) {
+		r->off = true;
+		return -ETIME;
+	}
 	tb.restarted = true;
-	return start(p);
+	return 0;
 }
 static int apple_cio_lstx_release(struct apple_cio *a)
 {
-	return 0;
+	return fail(38) ? -EIO : 0;
 }
 static void apple_tunable_apply(void *p, void *t)
 {
@@ -703,6 +724,9 @@ static void setup(void)
 	memset(rid, 0, sizeof(rid));
 	fault = polls = maps = checks = resets = finished = callbacks =
 		link_lost_calls = dp_aux_rearmed = 0;
+	mbox_off_calls = 0;
+	log_state_calls = 0;
+	phy_finish_calls = 0;
 	pending_fault = expect_panic = cpu_reset = false;
 	j714s = false;
 	t6050_sleep = false;
@@ -936,8 +960,8 @@ int main(void)
 	clean();
 	cases++;
 	/* Host-side power-on failures (PHY, NHI DART, domain verify) still panic. */
-	for (int point = 30; point <= 35; point++) {
-		if (point == 32 || point == 33 || point == 34)
+	for (int point = 30; point <= 40; point++) {
+		if (point != 30 && point != 31 && point != 35 && point != 40)
 			continue;
 		setup();
 		assert(!apple_nhi_cio_prepare(&nhi));
@@ -951,6 +975,125 @@ int main(void)
 		}
 		cases++;
 	}
+	/*
+	 * A failed controller restart after PHY and all four domains are back
+	 * degrades cleanly instead of panicking: marks NHI going_away, skips
+	 * NHI DART restore, aborts the router transaction, marks PCIe-C lost,
+	 * sets rtk_off and wake_restart_owed, schedules link_lost, and finishes
+	 * PCIe-C, DART (accepting -EIO), and PHY at complete without panicking.
+	 */
+	setup();
+	nhi.dp_aux_armed = true;
+	cio.wake_restart_refused = true;
+	cio.wake_restart_degraded = true;
+	assert(!apple_nhi_cio_prepare(&nhi));
+	assert(!apple_pcie_cio_suspend(&pc));
+	assert(!apple_nhi_cio_suspend(&nhi));
+	mbox_off_calls = 0;
+	inject(36);
+	assert(!apple_nhi_cio_resume(&nhi));
+	assert(nhi.cio_restart_failed && nhi.nhi.going_away && darts[0].off &&
+	       cio.rtk_off && rtk.off && !mbox_off_calls && log_state_calls == 1 &&
+	       tb.aborts == 1 && pc.cio_lost && link_lost_calls == 1 &&
+	       !nhi.dp_aux_armed && cio.wake_restart_owed &&
+	       !cio.wake_restart_refused && !cio.wake_restart_degraded &&
+	       !nhi.cio_cycled && !nhi.cio_pd_suspended);
+	assert(apple_pcie_cio_resume(&pc) == -ENOTCONN);
+	pc.resume_failed = true;
+	apple_nhi_cio_complete(&nhi);
+	assert(!pc.cio_prepared && !darts[0].active && !darts[1].active &&
+	       darts[0].off && !tb.prepared && !nhi.cio_prepared &&
+	       !nhi.cio_restart_failed && phy_finish_calls == 1 && !dp_aux_rearmed);
+	cases++;
+	/* The same without a PCIe tunnel behind the router. */
+	setup();
+	inject(4);
+	assert(!apple_nhi_cio_prepare(&nhi) && !nhi.cio_pcie);
+	assert(!apple_nhi_cio_suspend(&nhi));
+	inject(36);
+	assert(!apple_nhi_cio_resume(&nhi));
+	assert(nhi.cio_restart_failed && nhi.nhi.going_away && darts[0].off &&
+	       cio.rtk_off && !pc.cio_lost && link_lost_calls == 1 &&
+	       cio.wake_restart_owed);
+	apple_nhi_cio_complete(&nhi);
+	assert(!darts[0].active && !tb.prepared && !nhi.cio_restart_failed &&
+	       phy_finish_calls == 1);
+	cases++;
+	/* reset_control_deassert() failure skips apple_cio_log_state() (unclocked). */
+	setup();
+	assert(!apple_nhi_cio_prepare(&nhi));
+	assert(!apple_pcie_cio_suspend(&pc));
+	assert(!apple_nhi_cio_suspend(&nhi));
+	inject(37);
+	assert(!apple_nhi_cio_resume(&nhi));
+	assert(nhi.cio_restart_failed && !nhi.cio_cpu_started && !log_state_calls &&
+	       nhi.nhi.going_away && cio.rtk_off && darts[0].off);
+	assert(apple_pcie_cio_resume(&pc) == -ENOTCONN);
+	pc.resume_failed = true;
+	apple_nhi_cio_complete(&nhi);
+	assert(!nhi.cio_restart_failed && phy_finish_calls == 1);
+	cases++;
+	/* LSTX release failure after cold restart quiesces mailbox and degrades. */
+	setup();
+	assert(!apple_nhi_cio_prepare(&nhi));
+	assert(!apple_pcie_cio_suspend(&pc));
+	assert(!apple_nhi_cio_suspend(&nhi));
+	mbox_off_calls = 0;
+	inject(38);
+	assert(!apple_nhi_cio_resume(&nhi));
+	assert(nhi.cio_restart_failed && mbox_off_calls == 1 && rtk.off &&
+	       cio.rtk_off && nhi.nhi.going_away && darts[0].off);
+	assert(apple_pcie_cio_resume(&pc) == -ENOTCONN);
+	pc.resume_failed = true;
+	apple_nhi_cio_complete(&nhi);
+	assert(!nhi.cio_restart_failed && phy_finish_calls == 1);
+	cases++;
+	/* M3_STAT timeout / CODE_VALID after cold restart logs, quiesces mailbox, degrades. */
+	setup();
+	assert(!apple_nhi_cio_prepare(&nhi));
+	assert(!apple_pcie_cio_suspend(&pc));
+	assert(!apple_nhi_cio_suspend(&nhi));
+	rc[APPLE_CIO_M3_STAT / 4] = 0;
+	mbox_off_calls = 0;
+	assert(!apple_nhi_cio_resume(&nhi));
+	assert(nhi.cio_restart_failed && mbox_off_calls == 1 && log_state_calls == 1 &&
+	       rtk.off && cio.rtk_off && nhi.nhi.going_away && darts[0].off);
+	assert(apple_pcie_cio_resume(&pc) == -ENOTCONN);
+	pc.resume_failed = true;
+	apple_nhi_cio_complete(&nhi);
+	assert(!nhi.cio_restart_failed && phy_finish_calls == 1);
+	cases++;
+	/* Unexpected DART error (-EINVAL) or PHY finish failure still panics. */
+	for (int point = 41; point <= 42; point++) {
+		setup();
+		assert(!apple_nhi_cio_prepare(&nhi));
+		assert(!apple_pcie_cio_suspend(&pc));
+		assert(!apple_nhi_cio_suspend(&nhi));
+		inject(36);
+		assert(!apple_nhi_cio_resume(&nhi));
+		assert(apple_pcie_cio_resume(&pc) == -ENOTCONN);
+		pc.resume_failed = true;
+		inject(point);
+		expect_panic = true;
+		if (!setjmp(fatal)) {
+			apple_nhi_cio_complete(&nhi);
+			assert(false);
+		}
+		assert(phy_finish_calls == 1);
+		cases++;
+	}
+	/* Suspend unwind still panics if controller restart fails. */
+	setup();
+	assert(!apple_nhi_cio_prepare(&nhi));
+	assert(!apple_pcie_cio_suspend(&pc));
+	rc[APPLE_CIO_M3_STAT / 4] = 0;
+	inject(25);
+	expect_panic = true;
+	if (!setjmp(fatal)) {
+		apple_nhi_cio_suspend(&nhi);
+		assert(false);
+	}
+	cases++;
 	/*
 	 * T6050 PCIe-C where apple,t6050-sleep is described (including non-J714s boards such as
 	 * J716c, K114s, K116s): a port DART that could not be saved refuses the sleep before

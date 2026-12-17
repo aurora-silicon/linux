@@ -240,7 +240,9 @@ static int warn_logs, degraded_logs;
 
 static void *dev_get_drvdata(struct device *d) { return d->drvdata; }
 static void put_device(struct device *d) { (void)d; }
-static u32 readl(const void *p) { (void)p; return 0; }
+static int readl_calls, poweroff_calls, lstx_hold_calls;
+static bool lstx_hold_last_high;
+static u32 readl(const void *p) { (void)p; readl_calls++; return 0; }
 
 static int system_freezable_wq, system_dfl_wq;
 static bool s2idle_teardown, router_sleep, resume_recovery, ratelimit_allow, peer_present, tears_down_flag;
@@ -303,11 +305,16 @@ static int apple_cio_remove_children(struct apple_cio *acio, enum apple_cio_awak
 	(void)acio; (void)a;
 	return 0;
 }
-static int apple_rtkit_poweroff(void *rtk) { (void)rtk; return 0; }
+static int apple_rtkit_poweroff(void *rtk) { (void)rtk; poweroff_calls++; return 0; }
 static void apple_rtkit_mailbox_off(void *rtk) { (void)rtk; }
 static void apple_rtkit_free(void *rtk) { (void)rtk; }
 static void apple_cio_cpu_halt(struct apple_cio *acio) { (void)acio; }
-static void apple_cio_lstx_hold(struct apple_cio *acio, bool h) { (void)acio; (void)h; }
+static void apple_cio_lstx_hold(struct apple_cio *acio, bool h)
+{
+	(void)acio;
+	lstx_hold_calls++;
+	lstx_hold_last_high = h;
+}
 static void apple_cio_test_log_guards(struct apple_cio *acio) { (void)acio; }
 static void apple_cio_power_down(struct apple_cio *acio) { (void)acio; }
 static void apple_t6040_cio_router_stopped(void *p) { (void)p; }
@@ -375,6 +382,10 @@ static void reset_env(struct apple_cio *acio, struct apple_nhi *anhi,
 	restore_notifies = 0;
 	domain_suspend_calls = 0;
 	domain_resume_calls = 0;
+	readl_calls = 0;
+	poweroff_calls = 0;
+	lstx_hold_calls = 0;
+	lstx_hold_last_high = false;
 }
 
 int main(void)
@@ -527,6 +538,43 @@ int main(void)
 	assert(apple_cio_pm_notify(&acio.pm_notifier, PM_SUSPEND_PREPARE, NULL) == NOTIFY_DONE);
 	cases++;
 
+	/*
+	 * 11. apple_cio_stop() skips apple_rtkit_poweroff() when rtk_off is set,
+	 * clears rtk_off, and reuses lstx_high without reading M3_CTRL when
+	 * lstx_gpio is already held (driving low if target_cable_info is 0).
+	 */
+	{
+		static const struct apple_cio_hw lstx_hw = { .lstx_after_boot = true };
+		int dummy_gpio = 1;
+
+		reset_env(&acio, &anhi, &dev, &nhi_pdev, &sw, &lstx_hw);
+		acio.rtk_off = true;
+		acio.lstx_gpio = &dummy_gpio;
+		acio.lstx_high = true;
+		scoped_guard(mutex, &acio.lock)
+			assert(apple_cio_stop(&acio, APPLE_CIO_AWAKE_KEEP) == 0);
+		assert(!poweroff_calls && !acio.rtk_off && !readl_calls &&
+		       lstx_hold_calls == 1 && lstx_hold_last_high);
+
+		reset_env(&acio, &anhi, &dev, &nhi_pdev, &sw, &lstx_hw);
+		acio.rtk_off = true;
+		acio.lstx_gpio = &dummy_gpio;
+		acio.lstx_high = true;
+		acio.target_cable_info = 0;
+		scoped_guard(mutex, &acio.lock)
+			assert(apple_cio_stop(&acio, APPLE_CIO_AWAKE_KEEP) == 0);
+		assert(!poweroff_calls && !readl_calls &&
+		       lstx_hold_calls == 1 && !lstx_hold_last_high);
+
+		/* Without rtk_off or lstx_gpio, normal poweroff and M3_CTRL read run. */
+		reset_env(&acio, &anhi, &dev, &nhi_pdev, &sw, &lstx_hw);
+		scoped_guard(mutex, &acio.lock)
+			assert(apple_cio_stop(&acio, APPLE_CIO_AWAKE_KEEP) == 0);
+		assert(poweroff_calls == 1 && readl_calls == 1 &&
+		       lstx_hold_calls == 1 && !lstx_hold_last_high);
+	}
+	cases++;
+
 	/* 8. Worker trylock contention uses short 50 ms retry when owed, 3000 ms otherwise. */
 	reset_env(&acio, &anhi, &dev, &nhi_pdev, &sw, &t8132);
 	acio.wake_restart_owed = true;
@@ -560,6 +608,43 @@ int main(void)
 	assert(!acio.wake_restart_owed && !acio.wake_restart_refused &&
 	       !acio.wake_restart_degraded);
 	assert(apple_cio_pm_notify(&acio.pm_notifier, PM_SUSPEND_PREPARE, NULL) == NOTIFY_DONE);
+	cases++;
+
+	/*
+	 * 11. apple_cio_stop() skips apple_rtkit_poweroff() when rtk_off is set,
+	 * clears rtk_off, and reuses lstx_high without reading M3_CTRL when
+	 * lstx_gpio is already held (driving low if target_cable_info is 0).
+	 */
+	{
+		static const struct apple_cio_hw lstx_hw = { .lstx_after_boot = true };
+		int dummy_gpio = 1;
+
+		reset_env(&acio, &anhi, &dev, &nhi_pdev, &sw, &lstx_hw);
+		acio.rtk_off = true;
+		acio.lstx_gpio = &dummy_gpio;
+		acio.lstx_high = true;
+		scoped_guard(mutex, &acio.lock)
+			assert(apple_cio_stop(&acio, APPLE_CIO_AWAKE_KEEP) == 0);
+		assert(!poweroff_calls && !acio.rtk_off && !readl_calls &&
+		       lstx_hold_calls == 1 && lstx_hold_last_high);
+
+		reset_env(&acio, &anhi, &dev, &nhi_pdev, &sw, &lstx_hw);
+		acio.rtk_off = true;
+		acio.lstx_gpio = &dummy_gpio;
+		acio.lstx_high = true;
+		acio.target_cable_info = 0;
+		scoped_guard(mutex, &acio.lock)
+			assert(apple_cio_stop(&acio, APPLE_CIO_AWAKE_KEEP) == 0);
+		assert(!poweroff_calls && !readl_calls &&
+		       lstx_hold_calls == 1 && !lstx_hold_last_high);
+
+		/* Without rtk_off or lstx_gpio, normal poweroff and M3_CTRL read run. */
+		reset_env(&acio, &anhi, &dev, &nhi_pdev, &sw, &lstx_hw);
+		scoped_guard(mutex, &acio.lock)
+			assert(apple_cio_stop(&acio, APPLE_CIO_AWAKE_KEEP) == 0);
+		assert(poweroff_calls == 1 && readl_calls == 1 &&
+		       lstx_hold_calls == 1 && !lstx_hold_last_high);
+	}
 	cases++;
 
 	printf("PASS %u CIO wake-restart cases\n", cases);
@@ -659,6 +744,18 @@ MUTATIONS = {
     'nhi-resumes-dead-domain': (
         'if (anhi->cio_aborted_sleep) {\n\t\tanhi->cio_aborted_sleep = false;\n\t\treturn 0;\n\t}',
         'if (false) {\n\t\tanhi->cio_aborted_sleep = false;\n\t\treturn 0;\n\t}',
+    ),
+    'stop-poweroffs-when-rtk-off': (
+        'if (!READ_ONCE(acio->rtk_off)) {\n\t\tret = apple_rtkit_poweroff(acio->rtk);',
+        'if (true) {\n\t\tret = apple_rtkit_poweroff(acio->rtk);',
+    ),
+    'stop-keeps-rtk-off': (
+        '\tacio->rtk = NULL;\n\tWRITE_ONCE(acio->rtk_off, false);',
+        '\tacio->rtk = NULL;',
+    ),
+    'stop-reads-m3-ctrl-when-lstx-held': (
+        '(acio->lstx_gpio ? acio->lstx_high :',
+        '(false ? acio->lstx_high :',
     ),
 }
 
