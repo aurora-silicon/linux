@@ -1112,7 +1112,10 @@ static void print_load_status_err(struct xe_gt *gt, u32 status)
 		xe_gt_err(gt, "firmware signature verification failed\n");
 		break;
 	case XE_BOOTROM_STATUS_PROD_KEY_CHECK_FAILURE:
-		xe_gt_err(gt, "firmware production part check failure\n");
+		xe_gt_err(gt, "firmware production part check failure (header=0x%08X wopcm_off=0x%08X wopcm_size=0x%08X)\n",
+			  xe_mmio_read32(mmio, GUC_HEADER_INFO),
+			  xe_mmio_read32(mmio, DMA_GUC_WOPCM_OFFSET),
+			  xe_mmio_read32(mmio, GUC_WOPCM_SIZE));
 		break;
 	}
 

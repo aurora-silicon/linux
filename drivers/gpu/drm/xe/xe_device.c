@@ -224,15 +224,18 @@ static long xe_drm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	struct xe_device *xe = to_xe_device(file_priv->minor->dev);
 	long ret;
 
+	if (drm_dev_is_unplugged(&xe->drm))
+		return -ENODEV;
+
 	if (xe_device_wedged(xe))
 		return -ECANCELED;
 
 	ACQUIRE(xe_pm_runtime_ioctl, pm)(xe);
 	ret = ACQUIRE_ERR(xe_pm_runtime_ioctl, &pm);
-	if (ret >= 0)
-		ret = drm_ioctl(file, cmd, arg);
+	if (ret < 0)
+		return drm_dev_is_unplugged(&xe->drm) ? -ENODEV : ret;
 
-	return ret;
+	return drm_ioctl(file, cmd, arg);
 }
 
 #ifdef CONFIG_COMPAT
@@ -242,15 +245,18 @@ static long xe_drm_compat_ioctl(struct file *file, unsigned int cmd, unsigned lo
 	struct xe_device *xe = to_xe_device(file_priv->minor->dev);
 	long ret;
 
+	if (drm_dev_is_unplugged(&xe->drm))
+		return -ENODEV;
+
 	if (xe_device_wedged(xe))
 		return -ECANCELED;
 
 	ACQUIRE(xe_pm_runtime_ioctl, pm)(xe);
 	ret = ACQUIRE_ERR(xe_pm_runtime_ioctl, &pm);
-	if (ret >= 0)
-		ret = drm_compat_ioctl(file, cmd, arg);
+	if (ret < 0)
+		return drm_dev_is_unplugged(&xe->drm) ? -ENODEV : ret;
 
-	return ret;
+	return drm_compat_ioctl(file, cmd, arg);
 }
 #else
 /* similarly to drm_compat_ioctl, let's it be assigned to .compat_ioct unconditionally */
@@ -604,6 +610,9 @@ int xe_device_init_early(struct xe_device *xe)
 static bool xe_driver_flr_disabled(struct xe_device *xe)
 {
 	if (IS_SRIOV_VF(xe))
+		return true;
+
+	if (!pci_device_is_present(to_pci_dev(xe->drm.dev)))
 		return true;
 
 	if (xe_mmio_read32(xe_root_tile_mmio(xe), GU_CNTL_PROTECTED) & DRIVERINT_FLR_DIS) {
@@ -998,6 +1007,9 @@ int xe_device_probe(struct xe_device *xe)
 	err = devm_add_action_or_reset(xe->drm.dev, xe_driver_flr_fini, xe);
 	if (err)
 		return err;
+
+	if (IS_DGFX(xe))
+		xe->needs_flr_on_fini = true;
 
 	err = probe_has_flat_ccs(xe);
 	if (err)
