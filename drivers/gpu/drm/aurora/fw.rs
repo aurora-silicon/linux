@@ -4597,7 +4597,7 @@ impl Firmware {
         if self.spec.has_flag(CHIP_F_PSD_POWER) {
             if !self.sgx_base.is_null()
                 && self.spec.has_flag(CHIP_F_M5_FW_PREP)
-                && self.sgx_size > (regs::SGX_G17_M5_PREP + 4) as u64
+                && self.sgx_size >= (regs::SGX_G17_M5_PREP + 4) as u64
             {
                 self.sgx_rmw32(regs::SGX_G17_M5_PREP, 0, 1, false);
                 shim::dsb_sy();
@@ -9860,7 +9860,14 @@ impl Firmware {
         let has_bridge = self.spec.has_flag(CHIP_F_FABRIC_BRIDGE);
         crate::sleep::wake_sksm(self.spec, |step| {
             match step {
-                WakeStep::Raise => shim::sleep_power_raise(self.raw_dev, saved, policy)?,
+                WakeStep::Raise => {
+                    if self.spec.has_flag(CHIP_F_PSD_POWER) {
+                        shim::psd_set(self.raw_dev, c"psd-sgx", 0)?;
+                        self.sksm_preboot_hw_setup()?;
+                    } else {
+                        shim::sleep_power_raise(self.raw_dev, saved, policy)?;
+                    }
+                }
                 WakeStep::Bridge => {
                     self.sksm_preboot_hw_setup()?;
                     for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {

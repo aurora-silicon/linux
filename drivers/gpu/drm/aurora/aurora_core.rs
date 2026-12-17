@@ -8451,17 +8451,10 @@ mod tests {
         checks!(ctl.arm(ctl.can_restart(neo), quiet, 0).is_ok()); ok!(ctl.cancel());
         ctl.fabric = FabricSnapshot::capture(classic, 0x0100_1000, |_| 1);
         checks!(ctl.arm(ctl.can_restart(classic), quiet, 0).is_ok()); ok!(ctl.cancel());
-        for spec in chip::CHIPS
-            .iter()
-            .filter(|s| s.is_m5_family() && !s.has_flag(chip::CHIP_F_PSD_POWER))
-        {
+        for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
             checks!(ctl.arm(ctl.can_restart(spec), quiet, 0).is_ok());
             ok!(ctl.cancel());
         }
-        assert_eq!(
-            ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(0x8152))), quiet, 0),
-            Err(EOPNOTSUPP)
-        );
     }
 
     #[test]
@@ -8486,17 +8479,13 @@ mod tests {
             let mut m = dual; m.flags &= !flag; checks!(!sleep::supported(&m));
         }
         dual.hal_gen = 300; checks!(!sleep::supported(&dual));
-        for spec in chip::CHIPS
-            .iter()
-            .filter(|s| s.hal_gen >= 300 && !s.has_flag(chip::CHIP_F_PSD_POWER))
-        {
+        for spec in chip::CHIPS.iter().filter(|s| s.hal_gen >= 300) {
             checks!(sleep::supported(spec));
             let mut b = *spec; b.flags |= CHIP_F_FABRIC_BRIDGE | CHIP_F_DUAL_ASC;
             checks!(!sleep::supported(&b));
             let mut no_prep = *spec; no_prep.flags &= !CHIP_F_M5_FW_PREP;
             checks!(!sleep::supported(&no_prep));
         }
-        checks!(!sleep::supported(ok!(chip::lookup_by_id(0x8152))));
         eqs!(
             sleep::policy_flags(t6030) => sleep::SLEEP_F_CLASSIC | sleep::SLEEP_F_STRICT_RAISE_POLL,
             sleep::policy_flags(ok!(chip::lookup_by_id(0x8132))) =>
@@ -8510,6 +8499,8 @@ mod tests {
                 sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_COMMIT_RAISES,
             sleep::policy_flags(chip::select_t8142(true)) =>
                 sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_COMMIT_RAISES,
+            sleep::policy_flags(ok!(chip::lookup_by_id(0x8152))) =>
+                sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_PSD_POWER,
         );
     }
 
@@ -8517,15 +8508,18 @@ mod tests {
     fn test_stage_b_mmio_bounds() {
         let (classic, dual) = (ok!(chip::lookup_by_id(0x8132)), ok!(chip::lookup_by_id(0x8140)));
         let (m5, t8142) = (ok!(chip::lookup_by_id(0x6050)), ok!(chip::lookup_by_id(0x8142)));
+        let t8152 = ok!(chip::lookup_by_id(0x8152));
         let (asc, fab) = ((regs::ASC_CPU_STATUS + 4) as u64, 0x0100_1000);
         let br = (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64;
         let gate = (regs::SGX_G17_GATING_CTRL + 4) as u64;
+        let prep = (regs::SGX_G17_M5_PREP + 4) as u64;
         checks!(sleep::mmio_supported(classic, asc, fab),
                 !sleep::mmio_supported(classic, asc - 1, fab),
                 !sleep::mmio_supported(classic, asc, fab - 1), sleep::mmio_supported(dual, 0, br),
                 !sleep::mmio_supported(dual, 0, br - 1), !sleep::mmio_supported(dual, asc, 0),
                 sleep::mmio_supported(m5, 0, gate), !sleep::mmio_supported(m5, 0, gate - 1),
-                sleep::mmio_supported(t8142, 0, gate), !sleep::mmio_supported(t8142, 0, gate - 1));
+                sleep::mmio_supported(t8142, 0, gate), !sleep::mmio_supported(t8142, 0, gate - 1),
+                sleep::mmio_supported(t8152, 0, prep), !sleep::mmio_supported(t8152, 0, prep - 1));
     }
 
     #[test]
@@ -8585,6 +8579,27 @@ mod tests {
                 Ok(())
             }));
             eqs!(m5_count => m5_expected.len(), &m5_seen[..m5_count] => &m5_expected.map(Some)[..]);
+        }
+        let g18 = ok!(chip::lookup_by_id(0x8152));
+        let g18_expected = [
+            Raise, Restart(Gfx1), Restart(Gfx), PowerOnDone(Gfx), PowerOnDone(Gfx1),
+        ];
+        for fail in 0..=g18_expected.len() {
+            let (mut attempt, mut seen, mut count) = (ctl, [None; 5], 0);
+            let res = sleep::wake_sksm(g18, |step| {
+                if let Some(slot) = seen.get_mut(count) { *slot = Some(step); }
+                count += 1;
+                if count == fail + 1 { Err(EIO) } else { Ok(()) }
+            });
+            let n = (fail + 1).min(g18_expected.len());
+            eqs!(count => n, &seen[..n] => &g18_expected.map(Some)[..n]);
+            attempt.finish_restart(res.is_ok());
+            if fail == g18_expected.len() {
+                eqs!(attempt.state() => St::Running, attempt.epoch() => 1);
+            } else {
+                checks!(matches!(attempt.state(), St::FailedPinned { .. }), !attempt.allows_open());
+                assert_eq!(attempt.epoch(), 0);
+            }
         }
     }
 

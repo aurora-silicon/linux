@@ -22,6 +22,7 @@ pub(crate) const SLEEP_F_FABRIC_BRIDGE: u32 = 1 << 2;
 pub(crate) const SLEEP_F_COMMIT_RAISES: u32 = 1 << 3;
 pub(crate) const SLEEP_F_STRICT_RAISE_POLL: u32 = 1 << 4;
 pub(crate) const SLEEP_F_BUSY_TOLERANT_LOWER: u32 = 1 << 5;
+pub(crate) const SLEEP_F_PSD_POWER: u32 = 1 << 7;
 
 /// Derive the C shim sleep-policy bitmask from `spec` architectural capabilities.
 pub(crate) const fn policy_flags(spec: &ChipSpec) -> u32 {
@@ -37,6 +38,8 @@ pub(crate) const fn policy_flags(spec: &ChipSpec) -> u32 {
         }
         if spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
             flags |= SLEEP_F_FABRIC_BRIDGE;
+        } else if spec.has_flag(CHIP_F_PSD_POWER) {
+            flags |= SLEEP_F_PSD_POWER;
         } else if spec.is_m5_family() {
             flags |= SLEEP_F_COMMIT_RAISES;
         }
@@ -62,7 +65,6 @@ pub(crate) fn supported(spec: &ChipSpec) -> bool {
             && spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL300
             && spec.has_flag(CHIP_F_DUAL_ASC)
             && spec.has_flag(CHIP_F_M5_FW_PREP)
-            && !spec.has_flag(CHIP_F_PSD_POWER)
     }
 }
 
@@ -86,6 +88,8 @@ pub(crate) fn mmio_supported(spec: &ChipSpec, asc: u64, sgx: u64) -> bool {
     } else {
         let last = if spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
             regs::SGX_G17_BRIDGE_CTRL_1.max(regs::SGX_G17_GATING_CTRL)
+        } else if spec.has_flag(CHIP_F_PSD_POWER) {
+            regs::SGX_G17_M5_PREP
         } else {
             regs::SGX_G17_GATING_CTRL
         };
@@ -117,6 +121,13 @@ pub(crate) enum WakeStep {
 /// Both RTKit handshakes must complete before either POWER_ON_DONE notification.
 pub(crate) fn wake_sksm(spec: &ChipSpec, mut run: impl FnMut(WakeStep) -> Result) -> Result {
     use WakeStep::*;
+    if spec.has_flag(CHIP_F_PSD_POWER) {
+        run(Raise)?;
+        run(Restart(Asc::Gfx1))?;
+        run(Restart(Asc::Gfx))?;
+        run(PowerOnDone(Asc::Gfx))?;
+        return run(PowerOnDone(Asc::Gfx1));
+    }
     let bridge = spec.has_flag(CHIP_F_FABRIC_BRIDGE);
 
     run(Raise)?;
