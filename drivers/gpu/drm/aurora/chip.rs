@@ -1706,10 +1706,11 @@ impl ChipSpec {
     }
 
     /// Whether SKSM render targets carry the multi-cluster GTP tiler parameter slices
-    /// (`gtp[1,2,4,5,6,7]`) after the TPC: multi-cluster M5 HAL300 (T6050) and T604x `V25G83`.
+    /// (`gtp[1,2,4,5,6,7]`) after the TPC: multi-cluster M5 HAL300 (T6050), HAL400 (T8152),
+    /// and T604x `V25G83`.
     #[inline]
     pub(crate) const fn has_sksm_gtp_slices(&self) -> bool {
-        (self.is_m5_family() && !self.is_j813_forms()) || self.is_sksm_v26b123()
+        (self.is_m5_family() && !self.is_j813_forms()) || self.is_hal400() || self.is_sksm_v26b123()
     }
 
     /// Whether cross-queue compute firmware waits require DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
