@@ -133,7 +133,7 @@ impl RenderLimits {
                 };
                 (RENDER_FLAGS | clustering, AS_BUILD | NO_QUERY_ACCESS)
             }
-            crate::chip::CmdAbi::SksmHal300 => {
+            crate::chip::CmdAbi::SksmHal300 | crate::chip::CmdAbi::SksmHal400 => {
                 let hints = if spec.compute_visible_completion() {
                     COST_MASK
                 } else {
@@ -252,7 +252,11 @@ pub(crate) fn rt_tier(spec: &crate::chip::ChipSpec) -> rt::Tier {
 /// `supports_render_scs`: the T6030 and T8132, 303, 495, every Classic GPU here), never on M5
 /// (`render_ray_query: false`).
 pub(crate) fn render_ray(spec: &crate::chip::ChipSpec) -> bool {
-    matches!(rt_tier(spec), rt::Tier::G17p | rt::Tier::Classic)
+    match rt_tier(spec) {
+        rt::Tier::G17p => true,
+        rt::Tier::Classic => spec.classic_layout().supports_render_scs,
+        rt::Tier::M5 | rt::Tier::None => false,
+    }
 }
 
 /// What a queue can plan from a compute or render packet's `DRM_AURORA_SUB_RESOURCES`: the
@@ -709,6 +713,18 @@ pub(crate) fn decode_packet(
                 .plan(&demand, res.priority, ray.gen2.pages(), ray.auxiliary)?;
     } else if out.compute_ray.gen2.enabled() {
         return Err(EINVAL);
+    }
+
+    if u32::from(hdr.type_) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER && !out.has_resources
+    {
+        if let Some(res) = resources {
+            if res.policy.board().default_render_resources {
+                out.render_plan = res
+                    .policy
+                    .plan_render_pass_floor(&out.render, res.priority)?;
+                out.has_resources = true;
+            }
+        }
     }
 
     Ok(out)

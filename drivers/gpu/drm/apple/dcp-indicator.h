@@ -28,6 +28,8 @@ typedef int64_t s64;
 struct dcp_ind_presentation {
 	/* The capture privacy core's generation of the request. */
 	u64 gen;
+	/* The capture privacy v3 theme sequence (0: built-in default). */
+	u64 theme_seq;
 	u32 mask;
 	/* Resolved enum dcp_ind_shape. */
 	u32 shape;
@@ -78,20 +80,23 @@ struct dcp_ind_geometry {
 	u16 mode_width, mode_height;
 	u16 scanout_y;
 	bool premultiplied;
+	bool force_default;
 };
 
 static inline bool dcp_ind_same_geometry(struct dcp_ind_geometry a, struct dcp_ind_geometry b)
 {
 	return a.mode_width == b.mode_width && a.mode_height == b.mode_height &&
-	       a.scanout_y == b.scanout_y && a.premultiplied == b.premultiplied;
+	       a.scanout_y == b.scanout_y && a.premultiplied == b.premultiplied &&
+	       a.force_default == b.force_default;
 }
 
 /* Whether an image drawn as @have can be presented for the request @want (and its look). */
 static inline bool dcp_ind_image_current(struct dcp_ind_presentation have,
 					 struct dcp_ind_presentation want)
 {
-	return have.mask && have.gen == want.gen && have.mask == want.mask &&
-	       have.shape == want.shape && have.dx_pt == want.dx_pt && have.dy_pt == want.dy_pt;
+	return have.mask && have.gen == want.gen && have.theme_seq == want.theme_seq &&
+	       have.mask == want.mask && have.shape == want.shape &&
+	       have.dx_pt == want.dx_pt && have.dy_pt == want.dy_pt;
 }
 
 /*
@@ -133,6 +138,7 @@ enum dcp_ind_visible_style {
 	DCP_IND_VISIBLE_DOT,
 	DCP_IND_VISIBLE_OUTLINE,
 	DCP_IND_VISIBLE_BAR,
+	DCP_IND_VISIBLE_CUSTOM,
 };
 
 /* Snapshot of what is currently visible on the panel, in active-mode pixels. */
@@ -143,8 +149,9 @@ struct dcp_ind_visible {
 };
 
 static inline struct dcp_ind_visible
-dcp_ind_visible_from_frame(u32 mask, bool used_dot, enum dcp_ind_panel panel,
-			   u16 scanout_y, u16 x, u16 y, u16 width, u16 height)
+dcp_ind_visible_from_frame_ex(u32 mask, bool used_dot, bool used_custom,
+			      enum dcp_ind_panel panel, u16 scanout_y,
+			      u16 x, u16 y, u16 width, u16 height)
 {
 	bool cam = !!(mask & DCP_IND_MASK_CAMERA);
 	bool mic = !!(mask & DCP_IND_MASK_MIC);
@@ -160,7 +167,9 @@ dcp_ind_visible_from_frame(u32 mask, bool used_dot, enum dcp_ind_panel panel,
 	else
 		state = DCP_IND_STATE_MIC;
 
-	if (used_dot)
+	if (used_custom)
+		style = DCP_IND_VISIBLE_CUSTOM;
+	else if (used_dot)
 		style = DCP_IND_VISIBLE_DOT;
 	else if (panel == DCP_IND_PANEL_BASIC || scanout_y)
 		style = DCP_IND_VISIBLE_BAR;
@@ -175,6 +184,14 @@ dcp_ind_visible_from_frame(u32 mask, bool used_dot, enum dcp_ind_panel panel,
 		.width = width,
 		.height = height,
 	};
+}
+
+static inline struct dcp_ind_visible
+dcp_ind_visible_from_frame(u32 mask, bool used_dot, enum dcp_ind_panel panel,
+			   u16 scanout_y, u16 x, u16 y, u16 width, u16 height)
+{
+	return dcp_ind_visible_from_frame_ex(mask, used_dot, false, panel,
+					     scanout_y, x, y, width, height);
 }
 
 static inline bool dcp_ind_visible_equal(struct dcp_ind_visible a,
@@ -208,6 +225,8 @@ static inline const char *dcp_ind_visible_style_name(u8 style)
 		return "outline";
 	case DCP_IND_VISIBLE_BAR:
 		return "bar";
+	case DCP_IND_VISIBLE_CUSTOM:
+		return "custom";
 	default:
 		return "none";
 	}

@@ -26,20 +26,38 @@
 
 #include "apple-scaler-hw.h"
 
+/*
+ * RDMA/WDMA component crossbar: byte k selects component 0..3 of the engine's
+ * native B,G,R,A (or Y,Cb,Cr) pipe. 0x03020100 keeps native memory order
+ * [B, G, R, A] (V4L2 ABGR32/XBGR32); self-inverse 0x00010203 reverses it to
+ * [A, R, G, B] (V4L2 ARGB32/XRGB32).
+ */
 #define ASC_SWIZZLE_IDENTITY	0x03020100
 #define ASC_SWIZZLE_CBCR	0x03000102
+#define ASC_SWIZZLE_ARGB	0x00010203
 /* Compression word value for the lossless formats */
 #define ASC_LOSSLESS		0x40
 
 static const struct asc_format asc_formats[] = {
 	{
-		/* Bytes B, G, R, A in memory. */
-		.fourcc = V4L2_PIX_FMT_ARGB32, .layout = 0x1, .code = 0x1e,
+		/* Bytes B, G, R, A in memory (V4L2 ABGR32, DRM ARGB8888). */
+		.fourcc = V4L2_PIX_FMT_ABGR32, .layout = 0x1, .code = 0x1e,
 		.sampling = 0x0, .swizzle = ASC_SWIZZLE_IDENTITY, .planes = 1,
 		.bpp = { 4 }, .hsub = 1, .vsub = 1, .alpha = true,
 	}, {
-		.fourcc = V4L2_PIX_FMT_XRGB32, .layout = 0x1, .code = 0x1e,
+		/* Bytes B, G, R, X in memory (V4L2 XBGR32, DRM XRGB8888). */
+		.fourcc = V4L2_PIX_FMT_XBGR32, .layout = 0x1, .code = 0x1e,
 		.sampling = 0x0, .swizzle = ASC_SWIZZLE_IDENTITY, .planes = 1,
+		.bpp = { 4 }, .hsub = 1, .vsub = 1,
+	}, {
+		/* Bytes A, R, G, B in memory (V4L2 ARGB32), via DMA swizzle. */
+		.fourcc = V4L2_PIX_FMT_ARGB32, .layout = 0x1, .code = 0x1e,
+		.sampling = 0x0, .swizzle = ASC_SWIZZLE_ARGB, .planes = 1,
+		.bpp = { 4 }, .hsub = 1, .vsub = 1, .alpha = true,
+	}, {
+		/* Bytes X, R, G, B in memory (V4L2 XRGB32), via DMA swizzle. */
+		.fourcc = V4L2_PIX_FMT_XRGB32, .layout = 0x1, .code = 0x1e,
+		.sampling = 0x0, .swizzle = ASC_SWIZZLE_ARGB, .planes = 1,
 		.bpp = { 4 }, .hsub = 1, .vsub = 1,
 	}, {
 		.fourcc = V4L2_PIX_FMT_NV12M, .layout = 0xc, .code = 0x1,
@@ -54,17 +72,6 @@ static const struct asc_format asc_formats[] = {
 		.fourcc = V4L2_PIX_FMT_P010, .layout = 0xc, .code = 0x2,
 		.sampling = 0x12, .swizzle = ASC_SWIZZLE_CBCR, .planes = 2,
 		.bpp = { 2, 4 }, .hsub = 2, .vsub = 2, .yuv = true, .wide = true,
-	}, {
-		/*
-		 * Bytes B, G, R, A with the alpha carried through (V4L2 ABGR32).
-		 * MSR23 (M5) only: its jobs write the source's alpha byte to a
-		 * BGRA output (J815 outputs matched the reference byte for byte,
-		 * alpha included). How the earlier engines treat alpha is not
-		 * checked, so they offer only ARGB32 and XRGB32.
-		 */
-		.fourcc = V4L2_PIX_FMT_ABGR32, .layout = 0x1, .code = 0x1e,
-		.sampling = 0x0, .swizzle = ASC_SWIZZLE_IDENTITY, .planes = 1,
-		.bpp = { 4 }, .hsub = 1, .vsub = 1, .alpha = true, .msr23_only = true,
 	}, {
 		/*
 		 * MSR23 only. .code is the MSR23 plane code; MSR23 uses neither
@@ -827,9 +834,9 @@ int asc_job_build(const struct asc_job *job, struct asc_reg *w, unsigned int max
 	asc_emit_memory(&e, job);
 	/*
 	 * Alpha fill: constant opaque alpha for R'G'B' written from a source
-	 * without alpha. macOS sets it for every such job in our capture, and
-	 * the engine writes the fourth byte of XRGB32 as it does that of ARGB32,
-	 * so an XRGB32 destination is programmed exactly like ARGB32.
+	 * without alpha. The engine applies fill on internal channel 3 before
+	 * WDMA swizzle (byte 3 for ABGR32/XBGR32, byte 0 for ARGB32/XRGB32),
+	 * and writes XBGR32/XRGB32 destinations just like ABGR32/ARGB32.
 	 */
 	asc_emit(&e, 0x8c, (!d->yuv && !s->alpha ? BIT(31) : 0) | 0xffff);
 	asc_emit_chroma(&e, job);

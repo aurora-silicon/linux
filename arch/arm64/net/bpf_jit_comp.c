@@ -2385,6 +2385,7 @@ out_free_hdr:
 		} else {
 			bpf_jit_binary_pack_free(ro_header, header);
 		}
+		ro_header = NULL;
 	}
 	goto out_off;
 }
@@ -3395,16 +3396,18 @@ void bpf_jit_free(struct bpf_prog *prog)
 		 * before freeing it.
 		 */
 		if (jit_data) {
+			int ret;
+
 			/*
 			 * If finalize fails, it has already freed ro_header
 			 * and header and uncharged modmem.
 			 */
-			if (bpf_jit_binary_pack_finalize(jit_data->ro_header,
-							 jit_data->header)) {
-				kfree(jit_data);
-				goto free_priv_stack;
-			}
+			ret = bpf_jit_binary_pack_finalize(jit_data->ro_header,
+							   jit_data->header);
+			kvfree(jit_data->ctx.offset);
 			kfree(jit_data);
+			if (ret)
+				goto free_priv_stack;
 		}
 		prog->bpf_func = (void *)prog->bpf_func - cfi_get_offset();
 		hdr = bpf_jit_binary_pack_hdr(prog);

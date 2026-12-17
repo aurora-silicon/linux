@@ -93,8 +93,8 @@ macro_rules! shim_nonnull {
 }
 
 opaque_types!(
-    PmCtx, AppleMbox, ClpcCtx, FeedQosCtx, FwMemHandle,
-    RtWorkerCtx, WorkCtx, DelayedWorkCtx, HrTimerCtx, GemVmapCookie,
+    PmCtx, AppleMbox, ClpcCtx, CoolingCtx, FeedQosCtx, FwMemHandle,
+    RtWorkerCtx, WorkCtx, DelayedWorkCtx, GemVmapCookie,
 );
 
 #[allow(improper_ctypes)]
@@ -105,18 +105,29 @@ extern "C" {
     fn aurora_shim_pm_post_fw_ready(ctx: *mut PmCtx);
     fn aurora_shim_set_auto_pm(dev: *mut bindings::device, enable: bool) -> c_int;
     fn aurora_shim_stage_a_supported(
-        dev: *mut bindings::device, classic: bool, peers: *const SleepPeer,
+        dev: *mut bindings::device, flags: u32, peers: *const SleepPeer,
     ) -> bool;
     fn aurora_shim_sleep_commit_prepare(
-        dev: *mut bindings::device, peers: *const SleepPeer, bridge: *mut u8, gating: *mut u8,
+        dev: *mut bindings::device, flags: u32, peers: *const SleepPeer, bridge: *mut u8,
+        gating: *mut u8,
     ) -> *mut c_void;
+    fn aurora_shim_sleep_stop_now(
+        dev: *mut bindings::device, flags: u32, peers: *const SleepPeer,
+    ) -> *mut c_void;
+    fn aurora_shim_readq(ptr: *const u8) -> u64;
+    fn aurora_shim_writeq(val: u64, ptr: *mut u8);
     fn aurora_shim_sleep_commit_finish(
         ptr: *mut c_void, saved: *mut u32, ok_out: *mut bool,
     ) -> bool;
+    fn aurora_shim_classic_vertex_clustering() -> u32;
     fn aurora_shim_pm_detach(ctx: *mut PmCtx);
     fn aurora_shim_of_mem_region(
         dev: *mut bindings::device, name: *const c_char, phys_out: *mut u64, size_out: *mut u64,
         cpu_out: *mut *mut c_void, is_wb_out: *mut bool,
+    ) -> c_int;
+    fn aurora_shim_of_mem_region_count(dev: *mut bindings::device) -> c_int;
+    fn aurora_shim_of_mem_region_at(
+        dev: *mut bindings::device, idx: c_int, phys_out: *mut u64, size_out: *mut u64,
     ) -> c_int;
     fn aurora_shim_ioremap_res(
         pdev: *mut bindings::platform_device, idx: c_int, name: *const c_char, phys_out: *mut u64,
@@ -150,9 +161,6 @@ extern "C" {
     fn aurora_shim_delayed_work_alloc(
         fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void,
     ) -> *mut DelayedWorkCtx;
-    fn aurora_shim_hrtimer_alloc(
-        fn_cb: unsafe extern "C" fn(*mut c_void) -> u64, ctx: *mut c_void, period_ns: u64,
-    ) -> *mut HrTimerCtx;
     fn aurora_shim_gem_vmap(
         obj: *mut bindings::drm_gem_object, cookie_out: *mut *mut GemVmapCookie,
     ) -> *mut c_void;
@@ -224,8 +232,27 @@ extern "C" {
         shmem_ready: *const core::sync::atomic::AtomicI32,
         crashed: *const core::sync::atomic::AtomicI32,
     ) -> c_int;
+    fn aurora_shim_psd_set(dev: *mut bindings::device, name: *const c_char, target: u32) -> c_int;
     fn aurora_shim_of_read_u32_array(
         dev: *mut bindings::device, prop: *const c_char, out: *mut u32, count: usize,
+    ) -> c_int;
+    fn aurora_shim_of_read_u32_array_exact(
+        dev: *mut bindings::device,
+        prop: *const c_char,
+        out: *mut u32,
+        count: usize,
+    ) -> c_int;
+    fn aurora_shim_of_read_u64_array_exact(
+        dev: *mut bindings::device,
+        prop: *const c_char,
+        out: *mut u64,
+        count: usize,
+    ) -> c_int;
+    fn aurora_shim_of_machine_is_compatible(compat: *const c_char) -> bool;
+    fn aurora_shim_of_read_chosen_string(
+        prop: *const c_char,
+        out: *mut u8,
+        max_len: usize,
     ) -> c_int;
     fn aurora_shim_of_read_opps(
         dev: *mut bindings::device, freq_mhz: *mut u32, volt_mv: *mut u32, sram_mv: *mut u32,
@@ -240,12 +267,14 @@ extern "C" {
         sram_uv: *mut u32, cells: *mut u32, sram_cells: *mut u32, max_cells: usize,
         max_count: usize,
     ) -> c_int;
+    fn aurora_shim_adt_read_gpu_classic(out: *mut AdtGpuClassic) -> c_int;
     fn aurora_shim_adt_read_gpu_opps(
         freq_mhz: *mut u32, aux_freq_mhz: *mut u32, volt_mv: *mut u32, sram_mv: *mut u32,
         max_count: usize,
     ) -> c_int;
     fn aurora_shim_clpc_get(dev: *mut bindings::device, out: *mut *mut ClpcCtx) -> c_int;
     fn aurora_shim_clpc_has_gpu(ctx: *const ClpcCtx) -> bool;
+    fn aurora_shim_clpc_power_cap_level(ctx: *const ClpcCtx, max_level: *mut u32) -> u32;
     fn aurora_shim_clpc_power_cap(ctx: *mut ClpcCtx) -> u32;
     fn aurora_shim_zone_temp(name: *const c_char, temp: *mut c_int) -> c_int;
     fn aurora_shim_zone_passive(name: *const c_char, temp: *mut c_int) -> c_int;
@@ -253,6 +282,18 @@ extern "C" {
         dev: *mut bindings::device, permille: c_uint, min_step_rpm: c_uint,
     ) -> c_int;
     fn aurora_shim_clpc_put(ctx: *mut ClpcCtx);
+    fn aurora_cooling_register(dev: *mut bindings::device, out: *mut *mut CoolingCtx) -> c_int;
+    fn aurora_cooling_bind_cdev(cooling: *mut CoolingCtx, dev: *mut bindings::device) -> c_int;
+    fn aurora_cooling_unregister(cooling: *mut CoolingCtx);
+    fn aurora_cooling_has_pmp(cooling: *const CoolingCtx) -> bool;
+    fn aurora_cooling_arm_startup(cooling: *mut CoolingCtx) -> bool;
+    fn aurora_cooling_startup_poll_ms(cooling: *const CoolingCtx) -> u32;
+    fn aurora_cooling_sample(
+        cooling: *mut CoolingCtx, now: u64, idle: bool, temperature: *mut i64,
+        governor: *mut u32, power: *mut u32, backstop: *mut u32, zone_seq: *mut u64,
+        release_mc: *mut i64, hot_mc: *mut i64, critical_mc: *mut i64,
+        limits_valid: *mut bool, zone_reconfirm: *mut bool,
+    ) -> c_int;
     fn aurora_shim_rtkit_set_rx_util_min(
         rtk: *mut bindings::apple_rtkit, util_min: c_int,
     ) -> c_int;
@@ -343,11 +384,16 @@ shim_pass!(
     fn pm_dark_wake => aurora_shim_pm_dark_wake() -> bool;
     fn sleep_resume_count => aurora_shim_sleep_resume_count() -> u64;
     fn clpc_quiesce => aurora_shim_clpc_quiesce(ctx: *mut ClpcCtx);
+    fn clpc_set_busy => aurora_shim_clpc_set_busy(ctx: *mut ClpcCtx, permille: u32);
+    fn clpc_clear_busy => aurora_shim_clpc_clear_busy(ctx: *mut ClpcCtx);
     fn stage_a_sysfs_unregister => aurora_shim_stage_a_sysfs_unregister(
         dev: *mut bindings::device,
     );
 );
 shim_result!(
+    fn mbox_check_lifecycle => aurora_shim_mbox_check_lifecycle(
+        dev: *mut bindings::device, idx: i32,
+    ): c_int;
     fn mbox_start_cpu => aurora_shim_mbox_start_cpu(mbox: *mut AppleMbox): c_int;
     fn vma_allow => aurora_shim_vma_allow(
         obj: *mut bindings::drm_gem_object, file: *mut bindings::drm_file,
@@ -357,9 +403,11 @@ shim_result!(
     fn g16_hold_for_snapshot => aurora_shim_g16_hold_for_snapshot(
         dev: *mut bindings::device,
     ): i32;
-    fn sleep_power_lower => aurora_shim_sleep_power_lower(dev: *mut bindings::device): i32;
+    fn sleep_power_lower => aurora_shim_sleep_power_lower(
+        dev: *mut bindings::device, flags: u32,
+    ): i32;
     fn sleep_power_raise => aurora_shim_sleep_power_raise(
-        dev: *mut bindings::device, saved: u32,
+        dev: *mut bindings::device, saved: u32, flags: u32,
     ): i32;
     fn sleep_power_auto_on => aurora_shim_sleep_power_auto_on(
         dev: *mut bindings::device, saved: u32,
@@ -367,7 +415,12 @@ shim_result!(
     fn rtkit_sleep_return => aurora_shim_rtkit_sleep_return(
         rtk: *mut bindings::apple_rtkit, cpu: *mut u8,
     ): i32;
-    fn g17_pmp_restore => aurora_shim_g17_pmp_restore(dev: *mut bindings::device): i32;
+    fn rtkit_prepare_restart => aurora_shim_rtkit_prepare_restart(
+        rtk: *mut bindings::apple_rtkit, cpu: *mut u8,
+    ): i32;
+    fn sleep_pmp_restore => aurora_shim_sleep_pmp_restore(
+        dev: *mut bindings::device, required: bool,
+    ): i32;
     fn stage_a_sysfs_register => aurora_shim_stage_a_sysfs_register(
         dev: *mut bindings::device, ctx: *mut c_void, show: StageAShowFn, store: StageAStoreFn,
     ): i32;
@@ -381,9 +434,6 @@ shim_nonnull!(
     fn work_destroy => aurora_shim_work_destroy(work_ctx: *mut WorkCtx);
     fn delayed_work_cancel => aurora_shim_delayed_work_cancel(dwork_ctx: *mut DelayedWorkCtx);
     fn delayed_work_destroy => aurora_shim_delayed_work_destroy(dwork_ctx: *mut DelayedWorkCtx);
-    fn hrtimer_arm => aurora_shim_hrtimer_arm(hrtimer_ctx: *mut HrTimerCtx);
-    fn hrtimer_cancel => aurora_shim_hrtimer_cancel(hrtimer_ctx: *mut HrTimerCtx);
-    fn hrtimer_destroy => aurora_shim_hrtimer_destroy(hrtimer_ctx: *mut HrTimerCtx);
     fn clpc_poke => aurora_shim_clpc_poke(ctx: *mut ClpcCtx);
     fn clpc_set_power_mw => aurora_shim_clpc_set_power_mw(ctx: *mut ClpcCtx, power_mw: u32);
 );
@@ -398,8 +448,13 @@ shim_nonnull!(
 );
 unsafe_send_sync!(
     PmGuard, ReservedRegion, IoRegion, PinnedPages, ProgressTimeline,
-    Backlog, Progress, MemCgroup, ClpcGuard, UserptrPin,
+    Backlog, Progress, MemCgroup, ClpcGuard, CoolingGuard, UserptrPin,
 );
+
+pub(crate) fn psd_set(dev: *mut bindings::device, name: &CStr, target: u32) -> Result {
+    // SAFETY: `dev` is a live platform device pointer and `name` is NUL-terminated.
+    to_result(unsafe { aurora_shim_psd_set(dev, name.as_char_ptr(), target) })
+}
 
 pub(crate) struct PmGuard(*mut PmCtx);
 
@@ -439,6 +494,25 @@ pub(crate) struct ReservedRegion {
 }
 
 impl ReservedRegion {
+    pub(crate) fn count(dev: *mut bindings::device) -> usize {
+        // SAFETY: `dev` is a valid platform device pointer (or null, handled in C).
+        let n = unsafe { aurora_shim_of_mem_region_count(dev) };
+        if n > 0 { n as usize } else { 0 }
+    }
+
+    pub(crate) fn bounds_at(dev: *mut bindings::device, idx: usize) -> Result<Option<(u64, u64)>> {
+        let idx = c_int::try_from(idx).map_err(|_| EINVAL)?;
+        let mut phys = 0u64;
+        let mut size = 0u64;
+        // SAFETY: `dev` is a valid device pointer; output pointers are valid stack locals.
+        let ret = unsafe { aurora_shim_of_mem_region_at(dev, idx, &mut phys, &mut size) };
+        if ret == -(bindings::ENODEV as c_int) {
+            return Ok(None);
+        }
+        to_result(ret)?;
+        Ok(Some((phys, size)))
+    }
+
     pub(crate) fn map(dev: *mut bindings::device, name: &CStr) -> Option<Self> {
         let mut phys = 0u64;
         let mut size = 0u64;
@@ -781,16 +855,6 @@ pub(crate) fn delayed_work_alloc(
 }
 
 #[inline]
-pub(crate) fn hrtimer_alloc(
-    fn_cb: unsafe extern "C" fn(*mut c_void) -> u64,
-    ctx: *mut c_void,
-    period_ns: u64,
-) -> *mut HrTimerCtx {
-    // SAFETY: caller ensures `ctx` remains valid until `hrtimer_destroy` completes.
-    unsafe { aurora_shim_hrtimer_alloc(fn_cb, ctx, period_ns) }
-}
-
-#[inline]
 pub(crate) fn gem_vmap(
     obj: *mut bindings::drm_gem_object,
 ) -> Option<(*mut u8, *mut GemVmapCookie)> {
@@ -835,7 +899,7 @@ pub(crate) fn fence_leaves(
 }
 
 #[inline]
-pub(crate) fn fence_wait(fence: *mut bindings::dma_fence, slice_ms: u32) -> Result {
+fn fence_wait_inner(fence: *mut bindings::dma_fence, slice_ms: u32, intr: bool) -> Result {
     if fence_is_signaled(fence) {
         return Ok(());
     }
@@ -843,7 +907,7 @@ pub(crate) fn fence_wait(fence: *mut bindings::dma_fence, slice_ms: u32) -> Resu
     let ret = unsafe {
         bindings::dma_fence_wait_timeout(
             fence,
-            true,
+            intr,
             bindings::__msecs_to_jiffies(slice_ms) as isize,
         )
     };
@@ -852,6 +916,16 @@ pub(crate) fn fence_wait(fence: *mut bindings::dma_fence, slice_ms: u32) -> Resu
         0 => Err(EAGAIN),
         _ => Ok(()),
     }
+}
+
+#[inline]
+pub(crate) fn fence_wait(fence: *mut bindings::dma_fence, slice_ms: u32) -> Result {
+    fence_wait_inner(fence, slice_ms, true)
+}
+
+#[inline]
+pub(crate) fn fence_wait_uninterruptible(fence: *mut bindings::dma_fence, slice_ms: u32) -> Result {
+    fence_wait_inner(fence, slice_ms, false)
 }
 
 pub(crate) fn fence_stub() -> kernel::dma_fence::Fence {
@@ -1323,6 +1397,42 @@ pub(crate) fn of_read_u32_array(dev: *mut bindings::device, prop: &CStr, out: &m
 }
 
 #[inline]
+pub(crate) fn of_read_u32_array_exact(
+    dev: *mut bindings::device,
+    prop: &CStr,
+    out: &mut [u32],
+) -> i32 {
+    // SAFETY: `dev` is valid or null; `out` slice provides valid writable buffer.
+    unsafe {
+        aurora_shim_of_read_u32_array_exact(dev, prop.as_char_ptr(), out.as_mut_ptr(), out.len())
+    }
+}
+
+#[inline]
+pub(crate) fn of_read_u64_array_exact(
+    dev: *mut bindings::device,
+    prop: &CStr,
+    out: &mut [u64],
+) -> i32 {
+    // SAFETY: `dev` is valid or null; `out` slice provides valid writable buffer.
+    unsafe {
+        aurora_shim_of_read_u64_array_exact(dev, prop.as_char_ptr(), out.as_mut_ptr(), out.len())
+    }
+}
+
+#[inline]
+pub(crate) fn of_machine_is_compatible(compat: &CStr) -> bool {
+    // SAFETY: `compat` is a valid NUL-terminated C string.
+    unsafe { aurora_shim_of_machine_is_compatible(compat.as_char_ptr()) }
+}
+
+#[inline]
+pub(crate) fn of_read_chosen_string(prop: &CStr, out: &mut [u8]) -> i32 {
+    // SAFETY: `prop` is a valid NUL-terminated C string and `out` is valid for `out.len()` bytes.
+    unsafe { aurora_shim_of_read_chosen_string(prop.as_char_ptr(), out.as_mut_ptr(), out.len()) }
+}
+
+#[inline]
 pub(crate) fn of_read_opps(
     dev: *mut bindings::device, freq: &mut [u32], volt: &mut [u32], sram: &mut [u32],
     volt1: &mut [u32], sram1: &mut [u32],
@@ -1406,6 +1516,42 @@ pub(crate) fn of_read_aux_opps(
     }
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub(crate) struct AdtGpuClassic {
+    pub(crate) rows: u32,
+    pub(crate) tables: u32,
+    pub(crate) freq_mhz: [u32; 16],
+    pub(crate) aux_freq_mhz: [u32; 16],
+    pub(crate) volt_mv: [[u32; 16]; 8],
+    pub(crate) sram_mv: [[u32; 16]; 8],
+    pub(crate) cs_dies: u32,
+    pub(crate) cs_count: u32,
+    pub(crate) cs_sram_floor_mv: [u32; 2],
+    pub(crate) cs_freq_mhz: [u32; 16],
+    pub(crate) cs_volt_mv: [[u32; 16]; 2],
+    pub(crate) afr_dies: u32,
+    pub(crate) afr_count: u32,
+    pub(crate) afr_sram_floor_mv: [u32; 2],
+    pub(crate) afr_freq_mhz: [u32; 16],
+    pub(crate) afr_volt_mv: [[u32; 16]; 2],
+    pub(crate) memory_controllers: u32,
+    pub(crate) power_sample_clks: u32,
+    pub(crate) avg_power_filter_tc_ms: u32,
+}
+
+#[inline]
+pub(crate) fn adt_read_gpu_classic() -> Option<AdtGpuClassic> {
+    let mut out = AdtGpuClassic::default();
+    // SAFETY: `out` is a valid `#[repr(C)]` struct matching `struct aurora_adt_gpu_classic`.
+    let n = unsafe { aurora_shim_adt_read_gpu_classic(&mut out) };
+    if n >= 2 && out.tables >= 1 && out.tables <= 8 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 #[inline]
 pub(crate) fn adt_read_gpu_opps(
     freq: &mut [u32], aux_freq: &mut [u32], volt: &mut [u32], sram: &mut [u32],
@@ -1467,6 +1613,106 @@ pub(crate) fn clpc_power_cap(ctx: *mut ClpcCtx) -> u32 {
     }
     // SAFETY: `ctx` is held alive by the caller's `ClpcGuard`.
     unsafe { aurora_shim_clpc_power_cap(ctx) }
+}
+
+#[inline]
+pub(crate) fn clpc_power_cap_level(ctx: *const ClpcCtx) -> (u32, u32) {
+    let mut max_level = 0u32;
+    // SAFETY: `ctx` is null or a live `ClpcCtx`; `aurora_shim_clpc_power_cap_level` is lockless.
+    let level = unsafe { aurora_shim_clpc_power_cap_level(ctx, &mut max_level) };
+    (level, max_level)
+}
+
+pub(crate) struct CoolingSample {
+    pub(crate) err: i32,
+    pub(crate) temperature: i64,
+    pub(crate) governor: u32,
+    pub(crate) power: u32,
+    pub(crate) backstop: u32,
+    pub(crate) zone_seq: u64,
+    pub(crate) release_mc: i64,
+    pub(crate) hot_mc: i64,
+    pub(crate) critical_mc: i64,
+    pub(crate) limits_valid: bool,
+    pub(crate) zone_reconfirm: bool,
+}
+
+pub(crate) struct CoolingGuard(*mut CoolingCtx);
+
+impl CoolingGuard {
+    pub(crate) fn register(dev: *mut bindings::device) -> Result<Self> {
+        let mut ctx = core::ptr::null_mut();
+        // SAFETY: `dev` is a valid platform device pointer during probe.
+        to_result(unsafe { aurora_cooling_register(dev, &mut ctx) })?;
+        Ok(Self(ctx))
+    }
+
+    pub(crate) fn bind_cdev(&self, dev: *mut bindings::device) -> Result {
+        if self.0.is_null() {
+            return Ok(());
+        }
+        // SAFETY: `self.0` and `dev` are live during probe.
+        to_result(unsafe { aurora_cooling_bind_cdev(self.0, dev) })
+    }
+
+    #[inline]
+    pub(crate) fn raw(&self) -> *mut CoolingCtx {
+        self.0
+    }
+}
+
+impl Drop for CoolingGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was returned by `aurora_cooling_register`.
+            unsafe { aurora_cooling_unregister(self.0) };
+            self.0 = core::ptr::null_mut();
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn cooling_has_pmp(ctx: *const CoolingCtx) -> bool {
+    // SAFETY: `ctx` is null or a live `CoolingCtx`.
+    unsafe { aurora_cooling_has_pmp(ctx) }
+}
+
+#[inline]
+pub(crate) fn cooling_arm_startup(ctx: *mut CoolingCtx) -> bool {
+    // SAFETY: `ctx` is null or a live `CoolingCtx`.
+    unsafe { aurora_cooling_arm_startup(ctx) }
+}
+
+#[inline]
+pub(crate) fn cooling_startup_poll_ms(ctx: *const CoolingCtx) -> u32 {
+    // SAFETY: `ctx` is null or a live `CoolingCtx`.
+    unsafe { aurora_cooling_startup_poll_ms(ctx) }
+}
+
+#[inline]
+pub(crate) fn cooling_sample(ctx: *mut CoolingCtx, now: u64, idle: bool) -> CoolingSample {
+    let mut temperature = 0i64;
+    let mut governor = 0u32;
+    let mut power = 0u32;
+    let mut backstop = 0u32;
+    let mut zone_seq = 0u64;
+    let mut release_mc = 0i64;
+    let mut hot_mc = 0i64;
+    let mut critical_mc = 0i64;
+    let mut limits_valid = false;
+    let mut zone_reconfirm = false;
+    // SAFETY: `ctx` is null or a live `CoolingCtx` serialized by caller's lock.
+    let err = unsafe {
+        aurora_cooling_sample(
+            ctx, now, idle, &mut temperature, &mut governor, &mut power, &mut backstop,
+            &mut zone_seq, &mut release_mc, &mut hot_mc, &mut critical_mc,
+            &mut limits_valid, &mut zone_reconfirm,
+        )
+    };
+    CoolingSample {
+        err, temperature, governor, power, backstop, zone_seq,
+        release_mc, hot_mc, critical_mc, limits_valid, zone_reconfirm,
+    }
 }
 
 pub(crate) fn zone_temp(name: &CStr) -> Option<i32> {
@@ -1666,11 +1912,11 @@ pub(crate) type StageAStoreFn = unsafe extern "C" fn(*mut c_void, *const u8, usi
 
 pub(crate) fn stage_a_supported(
     dev: *mut bindings::device,
-    classic: bool,
+    flags: u32,
     peers: [SleepPeer; 2],
 ) -> bool {
     // SAFETY: the bound device owns both records' handles. The check retains no pointers.
-    unsafe { aurora_shim_stage_a_supported(dev, classic, peers.as_ptr()) }
+    unsafe { aurora_shim_stage_a_supported(dev, flags, peers.as_ptr()) }
 }
 
 #[repr(C)]
@@ -1681,11 +1927,34 @@ pub(crate) struct SleepPeer {
 }
 
 pub(crate) fn sleep_commit_prepare(
-    dev: *mut bindings::device, peers: [SleepPeer; 2], bridge: *mut u8, gating: *mut u8,
+    dev: *mut bindings::device, flags: u32, peers: [SleepPeer; 2], bridge: *mut u8,
+    gating: *mut u8,
 ) -> Result<*mut c_void> {
     // SAFETY: copies both records. The bound GPU owns the handles and optional SGX mappings.
-    let ptr = unsafe { aurora_shim_sleep_commit_prepare(dev, peers.as_ptr(), bridge, gating) };
+    let ptr = unsafe {
+        aurora_shim_sleep_commit_prepare(dev, flags, peers.as_ptr(), bridge, gating)
+    };
     kernel::error::from_err_ptr(ptr)
+}
+
+pub(crate) fn sleep_stop_now(
+    dev: *mut bindings::device, flags: u32, peers: [SleepPeer; 2],
+) -> Result<*mut c_void> {
+    // SAFETY: copies both records. The bound GPU owns the RTKit handle.
+    let ptr = unsafe { aurora_shim_sleep_stop_now(dev, flags, peers.as_ptr()) };
+    kernel::error::from_err_ptr(ptr)
+}
+
+#[inline]
+pub(crate) unsafe fn readq(ptr: *const u8) -> u64 {
+    // SAFETY: caller guarantees `ptr` is a valid 8-byte aligned MMIO address.
+    unsafe { aurora_shim_readq(ptr) }
+}
+
+#[inline]
+pub(crate) unsafe fn writeq(val: u64, ptr: *mut u8) {
+    // SAFETY: caller guarantees `ptr` is a valid 8-byte aligned MMIO address.
+    unsafe { aurora_shim_writeq(val, ptr) }
 }
 
 pub(crate) fn sleep_commit_finish(ptr: *mut c_void, saved: &mut u32) -> (bool, bool) {
@@ -1693,4 +1962,10 @@ pub(crate) fn sleep_commit_finish(ptr: *mut c_void, saved: &mut u32) -> (bool, b
     // SAFETY: `ptr` came from `sleep_commit_prepare` and is finished at most once.
     let stopped = unsafe { aurora_shim_sleep_commit_finish(ptr, saved, &mut ok) };
     (stopped, ok)
+}
+
+#[inline]
+pub(crate) fn classic_vertex_clustering() -> u32 {
+    // SAFETY: Reads a module parameter via READ_ONCE; no other effect.
+    unsafe { aurora_shim_classic_vertex_clustering() }
 }
