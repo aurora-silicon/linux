@@ -176,13 +176,16 @@ static void apple_pcie_radio_sleep_managed_test(struct kunit *test)
 static void apple_pcie_t8103_s2r_noirq_match_test(struct kunit *test)
 {
 	const struct of_device_id *id;
-	const struct hw_info *t8103 = NULL, *fallback = NULL;
-	int t8103_idx = -1, fallback_idx = -1, i = 0;
+	const struct hw_info *t8103 = NULL, *t6000 = NULL, *fallback = NULL;
+	int t8103_idx = -1, t6000_idx = -1, fallback_idx = -1, i = 0;
 
 	for (id = apple_pcie_of_match; id->compatible[0]; id++, i++) {
 		if (!strcmp(id->compatible, "apple,t8103-pcie")) {
 			t8103 = id->data;
 			t8103_idx = i;
+		} else if (!strcmp(id->compatible, "apple,t6000-pcie")) {
+			t6000 = id->data;
+			t6000_idx = i;
 		} else if (!strcmp(id->compatible, "apple,pcie")) {
 			fallback = id->data;
 			fallback_idx = i;
@@ -191,7 +194,10 @@ static void apple_pcie_t8103_s2r_noirq_match_test(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, t8103);
 	KUNIT_ASSERT_NOT_NULL(test, fallback);
+	KUNIT_ASSERT_NOT_NULL(test, t6000);
 	KUNIT_EXPECT_LT(test, t8103_idx, fallback_idx);
+	KUNIT_EXPECT_LT(test, t6000_idx, fallback_idx);
+	KUNIT_EXPECT_PTR_EQ(test, t6000, t8103);
 	KUNIT_EXPECT_TRUE(test, t8103->s2r_noirq);
 	KUNIT_EXPECT_FALSE(test, fallback->s2r_noirq);
 	KUNIT_EXPECT_EQ(test, t8103->phy_lane_ctl, fallback->phy_lane_ctl);
