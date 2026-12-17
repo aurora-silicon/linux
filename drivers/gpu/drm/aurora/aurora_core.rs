@@ -11385,33 +11385,33 @@ mod tests {
         let mut cur = [0u8; v27_2_abi::CURSOR_STRIDE];
         let cur_va: u64 = 0xffff_ffae_1234_5600;
         trk[..8].copy_from_slice(&cur_va.to_le_bytes());
-        /* Fill non-header bytes with noise to verify init_tier3_notifier clears them. */
+        /* Fill non-header bytes with noise to verify reset_tier3_tracking clears them. */
         trk[8..].fill(0x5a);
         cur.fill(0xa5);
 
-        v27_2_rt::init_tier3_notifier(&mut trk, &mut cur, 7);
+        v27_2_rt::reset_tier3_tracking(&mut trk, &mut cur);
         eqs!(
             u64::from_le_bytes(trk[..8].try_into().unwrap()) => cur_va,
             u32::from_le_bytes(trk[0x08..0x0c].try_into().unwrap()) => 0,
             u32::from_le_bytes(trk[0x0c..0x10].try_into().unwrap()) => 0,
-            u32::from_le_bytes(trk[0x10..0x14].try_into().unwrap()) => 0x50,
-            u32::from_le_bytes(trk[0x24..0x28].try_into().unwrap()) => 7,
+            u32::from_le_bytes(trk[0x10..0x14].try_into().unwrap()) => 0,
+            u32::from_le_bytes(trk[0x24..0x28].try_into().unwrap()) => 0,
             u32::from_le_bytes(trk[0x94..0x98].try_into().unwrap()) => 0,
-            u64::from_le_bytes(cur[..8].try_into().unwrap()) => 1
+            u64::from_le_bytes(cur[..8].try_into().unwrap()) => 0
         );
         checks!(
-            trk[0xa8..0xb0] == [0xff; 8],
-            cur[8..].iter().all(|&b| b == 0)
+            trk[8..].iter().all(|&b| b == 0),
+            cur.iter().all(|&b| b == 0)
         );
 
-        /* seq == 0 must not be treated as acknowledged even when cursor == 1. */
+        /* seq == 0 must not be treated as acknowledged; cursor remains 0. */
         assert!(!v27_2_rt::Tier3Runtime::try_reap_tracking_pair(
             trk.as_mut_ptr(),
             cur.as_mut_ptr(),
         ));
-        eqs!(u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]) => 1);
+        eqs!(u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]) => 0);
 
-        /* Single-command completion writes +0x0c = 1; cursor already matches. */
+        /* Single-command completion writes +0x0c = 1; cursor advances 0 -> 1. */
         trk[0x0c..0x10].copy_from_slice(&1u32.to_le_bytes());
         assert!(v27_2_rt::Tier3Runtime::try_reap_tracking_pair(
             trk.as_mut_ptr(),
@@ -11419,7 +11419,7 @@ mod tests {
         ));
         eqs!(u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]) => 1);
 
-        /* If firmware advances +0x0c past 1, try_reap_tracking_pair catches cursor up. */
+        /* If firmware advances +0x0c past 1 while still linked, cursor catches up. */
         trk[0x0c..0x10].copy_from_slice(&3u32.to_le_bytes());
         trk[0x94..0x98].copy_from_slice(&1u32.to_le_bytes());
         assert!(v27_2_rt::Tier3Runtime::try_reap_tracking_pair(
@@ -11427,6 +11427,15 @@ mod tests {
             cur.as_mut_ptr(),
         ));
         eqs!(u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]) => 3);
+
+        /* Render slot reuse requires both published and spare buffers unlinked (+0x94 == 0). */
+        checks!(
+            v27_2_rt::tier3_render_slot_unlinked(0, 0, 0, 0),
+            !v27_2_rt::tier3_render_slot_unlinked(1, 0, 0, 0),
+            !v27_2_rt::tier3_render_slot_unlinked(0, 1, 0, 0),
+            !v27_2_rt::tier3_render_slot_unlinked(0, 0, 1, 0),
+            !v27_2_rt::tier3_render_slot_unlinked(0, 0, 0, 1)
+        );
     }
 
     #[test]

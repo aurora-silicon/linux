@@ -301,24 +301,22 @@ pub(crate) struct Tier3CursorSnapshot {
     pub(crate) render_retired_stamp: u64,
 }
 
-/// Initializes a single-command Tier 3 `Notifier` (`tracking`) and its `Threshold` (`cursor`)
-/// before submission, preserving the `threshold` GPU VA pointer at `tracking[0..8]`.
+/// Resets a single-command Tier 3 `tracking` record and its `cursor` before submission,
+/// preserving the `cursor` GPU VA pointer at `tracking[0..8]`.
 ///
-/// Matches 13.5 `fw::event::raw::Notifier` and Classic 27.2 `encode_classic_notifier`:
-/// `unk_10 (+0x10) = 0x50`, `vm_slot (+0x24) = context`, `unk_buf (+0xa8..+0xb0) = [0xff; 8]`,
-/// and `*threshold = 1` before ringing the doorbell so firmware flushes `user_stamp`, emits the
-/// completion notification IRQ, and unlinks the notifier immediately on command completion.
-pub(crate) fn init_tier3_notifier(tracking: &mut [u8], cursor: &mut [u8], context: u32) {
+/// Tier 3 firmware 27.2 expects `tracking[8..TRACKING_STRIDE]` and `cursor[..CURSOR_STRIDE]`
+/// to start zeroed at submission: firmware writes `tracking[0x0c]` during post-processing and
+/// host retirement advances `cursor` to match so firmware unlinks `tracking[0x94]` on a
+/// subsequent pass. Pre-initializing `cursor` to 1 or writing Classic notifier fields lets
+/// firmware unlink immediately and allows a slot's command buffer to be zeroed while firmware
+/// still holds deferred stamp-store references to its `JobMeta`.
+pub(crate) fn reset_tier3_tracking(tracking: &mut [u8], cursor: &mut [u8]) {
     if tracking.len() < v27_2_abi::TRACKING_STRIDE || cursor.len() < 8 {
         return;
     }
     tracking[8..v27_2_abi::TRACKING_STRIDE].fill(0);
     let cur_len = cursor.len().min(v27_2_abi::CURSOR_STRIDE);
     cursor[..cur_len].fill(0);
-    put_u32(tracking, 0x10, 0x50);
-    put_u32(tracking, 0x24, context);
-    tracking[0xa8..0xb0].fill(0xff);
-    put_u64(cursor, 0, 1);
 }
 /// Event slots assigned to the Tier 3 compute / TA / 3D DM queues.
 pub(crate) const COMPUTE_EVENT_SLOT: u32 = 0;
@@ -738,6 +736,18 @@ pub(crate) const fn tier3_vm_busy(
 /// Returns the spare double-buffer index (`0` or `1`) opposite the currently published side.
 pub(crate) const fn render_spare_side(pub_side: usize) -> usize {
     1 - (pub_side & 1)
+}
+
+/// Returns true only when firmware has unlinked (`tracking[0x94] == 0`) both TA and FS on the
+/// slot's last published side (guaranteeing an extra unlink pass has elapsed since the spare
+/// side was retired) as well as defensively on the spare side itself.
+pub(crate) const fn tier3_render_slot_unlinked(
+    pub_ta_reg: u32,
+    pub_fs_reg: u32,
+    spare_ta_reg: u32,
+    spare_fs_reg: u32,
+) -> bool {
+    pub_ta_reg == 0 && pub_fs_reg == 0 && spare_ta_reg == 0 && spare_fs_reg == 0
 }
 
 /// Device-scoped Tier 3 parameter buffer & 4-slot rotating render scratch.
@@ -1361,7 +1371,7 @@ impl Tier3Runtime {
     /// advancing the stamp, so returning true while `+0x0c == 0` would leave the cursor behind
     /// and keep the slot linked in firmware's tracking list. Firmware clears `tracking[0x94]`
     /// asynchronously on a subsequent pass once `cursor == seq`, so callers check `+0x94 == 0`
-    /// on the spare buffer before zeroing and reusing it.
+    /// on the published buffer before flipping and reusing the spare buffer.
     pub(crate) fn try_reap_tracking_pair(tracking_cpu: *mut u8, cursor_cpu: *mut u8) -> bool {
         shim::dsb_ld();
         let seq = rd32_vol(tracking_cpu, 0x0c);
@@ -2158,11 +2168,10 @@ impl Tier3Runtime {
         slice_mut(&s.comp_pool.commands)[off.command..off.command + v27_2_abi::COMMAND_STRIDE]
             .fill(0);
         slice_mut(&s.comp_pool.streams)[off.stream..off.stream + v27_2_abi::STREAM_STRIDE].fill(0);
-        init_tier3_notifier(
+        reset_tier3_tracking(
             &mut slice_mut(&s.comp_pool.tracking)
                 [off.tracking..off.tracking + v27_2_abi::TRACKING_STRIDE],
             &mut slice_mut(&s.comp_pool.cursors)[off.cursor..off.cursor + v27_2_abi::CURSOR_STRIDE],
-            0,
         );
 
         let cmd = ComputeCommand {
@@ -2291,6 +2300,16 @@ impl Tier3Runtime {
                     continue;
                 }
             }
+            // SAFETY: `cand.tracking` and `cand.cursor` lie within pool allocations.
+            let spare_trk_cpu = unsafe { s.comp_pool.tracking.cpu.add(cand.tracking) };
+            // SAFETY: as above.
+            let spare_cur_cpu = unsafe { s.comp_pool.cursors.cpu.add(cand.cursor) };
+            shim::dsb_ld();
+            if rd32_vol(spare_trk_cpu, 0x94) != 0 {
+                let _ = Self::try_reap_tracking_pair(spare_trk_cpu, spare_cur_cpu);
+                s.comp_pool.state.retire(cand.slot, true);
+                continue;
+            }
             break cand;
         };
         if s.last_comp_vm_uid != vm_uid {
@@ -2316,11 +2335,10 @@ impl Tier3Runtime {
             .fill(0);
         slice_mut(&s.comp_pool.streams)[off.stream..off.stream + v27_2_abi::STREAM_STRIDE].fill(0);
         slice_mut(&s.comp_pool.stamps)[off.stamps..off.stamps + 16].fill(0);
-        init_tier3_notifier(
+        reset_tier3_tracking(
             &mut slice_mut(&s.comp_pool.tracking)
                 [off.tracking..off.tracking + v27_2_abi::TRACKING_STRIDE],
             &mut slice_mut(&s.comp_pool.cursors)[off.cursor..off.cursor + v27_2_abi::CURSOR_STRIDE],
-            vm_asid,
         );
 
         let (fence, stamp_val) = match self.comp_slot.push_full(
@@ -2513,19 +2531,34 @@ impl Tier3Runtime {
             if !matches!(s.render.slot_state[idx], RenderSlotState::Free) {
                 continue;
             }
-            let spare = render_spare_side(s.render.pub_side[idx]);
+            let pub_s = s.render.pub_side[idx];
+            let spare = render_spare_side(pub_s);
             shim::dsb_ld();
-            let ta_reg = rd32_vol(s.render.ta[idx][spare].tracking.cpu, 0x94);
-            let fs_reg = rd32_vol(s.render.fs[idx][spare].tracking.cpu, 0x94);
-            if ta_reg != 0 || fs_reg != 0 {
-                let _ = Self::try_reap_tracking_pair(
-                    s.render.ta[idx][spare].tracking.cpu,
-                    s.render.ta[idx][spare].cursor.cpu,
-                );
-                let _ = Self::try_reap_tracking_pair(
-                    s.render.fs[idx][spare].tracking.cpu,
-                    s.render.fs[idx][spare].cursor.cpu,
-                );
+            let pub_ta_reg = rd32_vol(s.render.ta[idx][pub_s].tracking.cpu, 0x94);
+            let pub_fs_reg = rd32_vol(s.render.fs[idx][pub_s].tracking.cpu, 0x94);
+            let spare_ta_reg = rd32_vol(s.render.ta[idx][spare].tracking.cpu, 0x94);
+            let spare_fs_reg = rd32_vol(s.render.fs[idx][spare].tracking.cpu, 0x94);
+            if !tier3_render_slot_unlinked(pub_ta_reg, pub_fs_reg, spare_ta_reg, spare_fs_reg) {
+                if pub_ta_reg != 0 || pub_fs_reg != 0 {
+                    let _ = Self::try_reap_tracking_pair(
+                        s.render.ta[idx][pub_s].tracking.cpu,
+                        s.render.ta[idx][pub_s].cursor.cpu,
+                    );
+                    let _ = Self::try_reap_tracking_pair(
+                        s.render.fs[idx][pub_s].tracking.cpu,
+                        s.render.fs[idx][pub_s].cursor.cpu,
+                    );
+                }
+                if spare_ta_reg != 0 || spare_fs_reg != 0 {
+                    let _ = Self::try_reap_tracking_pair(
+                        s.render.ta[idx][spare].tracking.cpu,
+                        s.render.ta[idx][spare].cursor.cpu,
+                    );
+                    let _ = Self::try_reap_tracking_pair(
+                        s.render.fs[idx][spare].tracking.cpu,
+                        s.render.fs[idx][spare].cursor.cpu,
+                    );
+                }
                 continue;
             }
             bidx = Some(idx);
@@ -2662,17 +2695,15 @@ impl Tier3Runtime {
 
             slice_mut(&s.render.ta[bidx][spare].cmd).fill(0);
             slice_mut(&s.render.ta[bidx][spare].stream).fill(0);
-            init_tier3_notifier(
+            reset_tier3_tracking(
                 slice_mut(&s.render.ta[bidx][spare].tracking),
                 slice_mut(&s.render.ta[bidx][spare].cursor),
-                vm_asid,
             );
             slice_mut(&s.render.fs[bidx][spare].cmd).fill(0);
             slice_mut(&s.render.fs[bidx][spare].stream).fill(0);
-            init_tier3_notifier(
+            reset_tier3_tracking(
                 slice_mut(&s.render.fs[bidx][spare].tracking),
                 slice_mut(&s.render.fs[bidx][spare].cursor),
-                vm_asid,
             );
             slice_mut(&s.render.meta[bidx].scene[spare]).fill(0);
             slice_mut(&s.render.meta[bidx].control_word[spare]).fill(0);
