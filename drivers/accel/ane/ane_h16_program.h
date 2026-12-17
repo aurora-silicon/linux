@@ -292,8 +292,7 @@ struct ane_h16_bank {
 };
 
 struct ane_h16_program {
-	struct ane_h16_hwx_snapshot snapshot;
-	/* Parsed again from the authenticated bytes, never the cached info. */
+	/* Parsed from the authenticated snapshot at LOAD, never cached metadata. */
 	struct ane_h16_hwx hwx;
 	struct ane_h16_load_plan plan;
 	struct ane_fw_surface regions[ANE_H16_REGIONS];
@@ -583,18 +582,18 @@ int ane_h16_session_init_parked(struct ane_h16_session *s,
 				const struct ane_h16_session_ops *ops, void *ctx,
 				u64 timeout_ns);
 int ane_h16_session_load(struct ane_h16_session *s,
-			 struct ane_h16_hwx_snapshot *snapshot,
+			 const struct ane_h16_hwx_snapshot *snapshot,
 			 const void *const aux[ANE_H16_AUX_COUNT],
 			 const size_t aux_size[ANE_H16_AUX_COUNT],
 			 struct ane_h16_program **program);
 /* Caller holds s->lock; drops s->lock around reclaim-capable allocations. */
 int ane_h16_session_load_unlocked(struct ane_h16_session *s,
-				  struct ane_h16_hwx_snapshot *snapshot,
+				  const struct ane_h16_hwx_snapshot *snapshot,
 				  const void *const aux[ANE_H16_AUX_COUNT],
 				  const size_t aux_size[ANE_H16_AUX_COUNT],
 				  struct ane_h16_program **program);
 int ane_h16_session_load_banks_unlocked(struct ane_h16_session *s,
-					struct ane_h16_hwx_snapshot *snapshot,
+					const struct ane_h16_hwx_snapshot *snapshot,
 					const void *const aux[ANE_H16_AUX_COUNT],
 					const size_t aux_size[ANE_H16_AUX_COUNT],
 					unsigned int bank_count,

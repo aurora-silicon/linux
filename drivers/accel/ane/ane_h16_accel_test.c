@@ -2702,11 +2702,115 @@ static void ane_h16_postclose_parked_coalesce_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, w->deferred_at_wake, (unsigned int)ARRAY_SIZE(filps));
 }
 
+/*
+ * GET_CAPS reports cap_flags with DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT for
+ * callers using the full 48-byte struct, and drm_ioctl() cleanly truncates
+ * without overflowing when callers pass legacy 40-byte or 32-byte structs.
+ */
+static void ane_h16_get_caps_test(struct kunit *test)
+{
+	static const struct ane_fw_platform soc = {
+		.chip_family = DRM_ANE_CHIP_H16,
+	};
+	static const size_t legacy_sizes[] = {
+		offsetof(struct drm_ane_get_caps, cap_flags),
+		offsetof(struct drm_ane_get_caps, h16_max_surfaces),
+	};
+	struct ane_fw_transport *tr;
+	struct ane_h16_session *s;
+	struct ane_h16_accel *a;
+	struct platform_device *pdev;
+	struct inode *inode;
+	struct file *filp;
+	struct drm_ane_get_caps caps;
+	u8 buf[64];
+	unsigned long user;
+	unsigned int i;
+	int ret;
+
+	KUNIT_EXPECT_EQ(test, sizeof(struct drm_ane_get_caps), 48UL);
+	KUNIT_EXPECT_EQ(test, offsetof(struct drm_ane_get_caps, h16_max_surfaces), 32UL);
+	KUNIT_EXPECT_EQ(test, offsetof(struct drm_ane_get_caps, cap_flags), 40UL);
+
+	tr = kunit_kzalloc(test, sizeof(*tr), GFP_KERNEL);
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	inode = kunit_kzalloc(test, sizeof(*inode), GFP_KERNEL);
+	filp = kunit_kzalloc(test, sizeof(*filp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tr);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, inode);
+	KUNIT_ASSERT_NOT_NULL(test, filp);
+	tr->soc = &soc;
+	s->transport = tr;
+
+	pdev = platform_device_register_simple("ane-h16-get-caps",
+					       PLATFORM_DEVID_AUTO, NULL, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, ane_h16_test_pdev_unregister, pdev), 0);
+	a = ane_h16_accel_register_dev(&pdev->dev, s);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, a);
+	KUNIT_ASSERT_NOT_NULL(test, a->drm.accel);
+	inode->i_rdev = MKDEV(ACCEL_MAJOR, a->drm.accel->index);
+	filp->f_op = &ane_h16_fops;
+	filp->f_flags = O_RDWR;
+	filp->f_mode = FMODE_READ | FMODE_WRITE;
+
+	ret = ane_h16_fops.open(inode, filp);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	user = kunit_vm_mmap(test, NULL, 0, PAGE_SIZE, PROT_READ | PROT_WRITE,
+			     MAP_ANONYMOUS | MAP_PRIVATE, 0);
+	KUNIT_ASSERT_TRUE(test, user && !IS_ERR_VALUE(user));
+
+	/* Full 48-byte struct returns cap_flags and leaves trailing canary intact. */
+	memset(buf, 0x5a, sizeof(buf));
+	memset(buf, 0, sizeof(caps));
+	KUNIT_ASSERT_EQ(test, copy_to_user((void __user *)user, buf, sizeof(buf)), 0);
+	KUNIT_ASSERT_EQ(test, drm_ioctl(filp, DRM_IOCTL_ANE_GET_CAPS, user), 0L);
+	KUNIT_ASSERT_EQ(test, copy_from_user(buf, (void __user *)user, sizeof(buf)), 0);
+	memcpy(&caps, buf, sizeof(caps));
+	KUNIT_EXPECT_EQ(test, caps.size, (u32)sizeof(caps));
+	KUNIT_EXPECT_EQ(test, caps.abi_version, (u32)DRM_ANE_ABI_V3);
+	KUNIT_EXPECT_EQ(test, caps.chip_family, (u32)DRM_ANE_CHIP_H16);
+	KUNIT_EXPECT_GT(test, caps.h16_max_surfaces, 0U);
+	KUNIT_EXPECT_GT(test, caps.h16_max_outputs, 0U);
+	KUNIT_EXPECT_TRUE(test, (caps.cap_flags & DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT) != 0);
+	KUNIT_EXPECT_FALSE(test, memchr_inv(buf + sizeof(caps), 0x5a,
+					    sizeof(buf) - sizeof(caps)));
+
+	/* Legacy 40-byte and 32-byte callers receive clean truncation with zero overflow. */
+	for (i = 0; i < ARRAY_SIZE(legacy_sizes); i++) {
+		size_t sz = legacy_sizes[i];
+		unsigned int cmd = _IOC(_IOC_READ | _IOC_WRITE, DRM_IOCTL_BASE,
+					DRM_COMMAND_BASE + DRM_ANE_GET_CAPS, sz);
+
+		memset(buf, 0x5a, sizeof(buf));
+		memset(buf, 0, sz);
+		KUNIT_ASSERT_EQ(test, copy_to_user((void __user *)user, buf, sizeof(buf)), 0);
+		KUNIT_ASSERT_EQ(test, drm_ioctl(filp, cmd, user), 0L);
+		KUNIT_ASSERT_EQ(test, copy_from_user(buf, (void __user *)user, sizeof(buf)), 0);
+		memset(&caps, 0, sizeof(caps));
+		memcpy(&caps, buf, sz);
+		KUNIT_EXPECT_EQ(test, caps.size, (u32)sizeof(caps));
+		KUNIT_EXPECT_EQ(test, caps.abi_version, (u32)DRM_ANE_ABI_V3);
+		KUNIT_EXPECT_EQ(test, caps.chip_family, (u32)DRM_ANE_CHIP_H16);
+		if (sz >= offsetof(struct drm_ane_get_caps, cap_flags)) {
+			KUNIT_EXPECT_GT(test, caps.h16_max_surfaces, 0U);
+			KUNIT_EXPECT_GT(test, caps.h16_max_outputs, 0U);
+		}
+		KUNIT_EXPECT_FALSE(test, memchr_inv(buf + sz, 0x5a, sizeof(buf) - sz));
+	}
+
+	KUNIT_EXPECT_EQ(test, ane_h16_fops.release(inode, filp), 0);
+}
+
 static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_load_admission_test),
 	KUNIT_CASE(ane_h16_load_size_test),
 	KUNIT_CASE(ane_h16_accel_fops_test),
 	KUNIT_CASE(ane_h16_accel_open_test),
+	KUNIT_CASE(ane_h16_get_caps_test),
 	KUNIT_CASE(ane_h16_accel_user_pages_test),
 	KUNIT_CASE(ane_h16_accel_user_bounce_test),
 	KUNIT_CASE(ane_h16_accel_sysfs_test),

@@ -1423,6 +1423,7 @@ struct h16_load_work {
 
 /* Pure checks of the program and its process descriptors; nothing is mapped. */
 static int h16_program_bind(const struct ane_h16_program *p,
+			    const struct ane_h16_hwx_snapshot *snapshot,
 			    const void *const aux[ANE_H16_AUX_COUNT],
 			    const size_t aux_size[ANE_H16_AUX_COUNT],
 			    struct h16_program_binds *b)
@@ -1435,7 +1436,7 @@ static int h16_program_bind(const struct ane_h16_program *p,
 					       aux_size[ANE_H16_AUX_GENERIC], b->bindings,
 					       &b->count, &b->scratch);
 	if (!ret)
-		ret = ane_h16_operation_validate(&p->snapshot, &p->hwx,
+		ret = ane_h16_operation_validate(snapshot, &p->hwx,
 						 aux[ANE_H16_AUX_OPERATION],
 						 aux_size[ANE_H16_AUX_OPERATION],
 						 b->bindings, b->count, &b->scratch);
@@ -1494,6 +1495,7 @@ static void h16_exec_buffers(struct ane_h16_session *s, struct ane_h16_program *
 }
 
 static int h16_program_map(struct ane_h16_session *s, struct ane_h16_program *p,
+			   const struct ane_h16_hwx_snapshot *snapshot,
 			   const void *const aux[ANE_H16_AUX_COUNT],
 			   const size_t aux_size[ANE_H16_AUX_COUNT],
 			   struct h16_program_binds *b,
@@ -1509,15 +1511,25 @@ static int h16_program_map(struct ane_h16_session *s, struct ane_h16_program *p,
 		const struct ane_h16_hwx_region *r = &p->plan.regions[i];
 
 		if (r->file_size > p->plan.allocation[i] ||
-		    r->file_offset > p->snapshot.size ||
-		    r->file_size > p->snapshot.size - r->file_offset)
+		    r->file_offset > snapshot->size ||
+		    r->file_size > snapshot->size - r->file_offset)
+			return -ENOEXEC;
+		/*
+		 * Only read-only code and weight segments (__TEXT, __KERN_0)
+		 * carry file bytes; writable scratch and surfaces are zero-init,
+		 * so replay can keep read-only regions intact without retaining
+		 * the HWX snapshot.
+		 */
+		if (WARN_ON_ONCE((r->permissions & 2) && r->file_size))
 			return -ENOEXEC;
 		ret = h16_map(s, p->plan.allocation[i], r->permissions & 2,
 			      unlock_session, &p->regions[i]);
 		if (ret)
 			return ret;
-		memcpy(p->regions[i].cpu, (const u8 *)p->snapshot.bytes + r->file_offset,
-		       r->file_size);
+		if (r->file_size)
+			memcpy(p->regions[i].cpu,
+			       (const u8 *)snapshot->bytes + r->file_offset,
+			       r->file_size);
 		/* Weights, text and the zeroed scratch reach memory before LOAD. */
 		h16_sync(s, &p->regions[i], true);
 		layout->regions[i] = (struct ane_h16_load_mapping) {
@@ -1537,7 +1549,7 @@ static int h16_program_map(struct ane_h16_session *s, struct ane_h16_program *p,
 		layout->aux_dva[i] = p->aux[i].dva;
 		layout->aux_size[i] = aux_size[i];
 	}
-	/* p->hwx and p->plan were parsed from the snapshot that p now holds. */
+	/* p->hwx and p->plan were parsed from the authenticated snapshot. */
 	ret = ane_h16_load_resources_build(hwx, &p->plan, layout->regions,
 					   layout->region_count, bindings, count,
 					   p->resources);
@@ -1579,13 +1591,12 @@ static int h16_program_map(struct ane_h16_session *s, struct ane_h16_program *p,
 
 				j = p->surface_region[i];
 				r = &p->plan.regions[j];
+				if (WARN_ON_ONCE(r->file_size))
+					return -ENOEXEC;
 				ret = h16_map(s, p->plan.allocation[j], r->permissions & 2,
 					      unlock_session, &bk->surfaces[i]);
 				if (ret)
 					return ret;
-				memcpy(bk->surfaces[i].cpu,
-				       (const u8 *)p->snapshot.bytes + r->file_offset,
-				       r->file_size);
 				h16_sync(s, &bk->surfaces[i], true);
 				bk->resources[i] = p->resources[i];
 				bk->resources[i].buffer.mapping_dva = bk->surfaces[i].dva;
@@ -1628,7 +1639,7 @@ static int h16_program_map(struct ane_h16_session *s, struct ane_h16_program *p,
 	p->bar_count = 0;
 	if (s->transport->soc->chip_family >= 17)
 		return 0;
-	return ane_h16_custom_bars(&p->snapshot, hwx, s->dsid, p->bars, &p->bar_count);
+	return ane_h16_custom_bars(snapshot, hwx, s->dsid, p->bars, &p->bar_count);
 }
 
 /*
@@ -1686,7 +1697,7 @@ static void h16_log_reply(struct ane_h16_session *s, const char *what, const u8 
  * firmware no longer uses it (see h16_give_back()).
  */
 static int h16_session_load(struct ane_h16_session *s,
-			    struct ane_h16_hwx_snapshot *snapshot,
+			    const struct ane_h16_hwx_snapshot *snapshot,
 			    const void *const aux[ANE_H16_AUX_COUNT],
 			    const size_t aux_size[ANE_H16_AUX_COUNT],
 			    unsigned int bank_count,
@@ -1776,13 +1787,12 @@ static int h16_session_load(struct ane_h16_session *s,
 	}
 	if (ret)
 		goto relock_free;
-	p->snapshot = *snapshot;
 	/*
 	 * Refuse a program whose process descriptors do not validate before the
 	 * session owns it: nothing is mapped yet, so it can still be freed and
 	 * the next LOAD is not blocked by it.
 	 */
-	ret = h16_program_bind(p, aux, aux_size, &work->binds);
+	ret = h16_program_bind(p, snapshot, aux, aux_size, &work->binds);
 	if (ret)
 		goto relock_free;
 
@@ -1818,11 +1828,10 @@ static int h16_session_load(struct ane_h16_session *s,
 	p->epoch = s->epoch;
 	INIT_LIST_HEAD(&p->deferred);
 	INIT_LIST_HEAD(&p->node);
-	memset(snapshot, 0, sizeof(*snapshot));
 	p->session = s;
 	s->program = p;
-	ret = h16_program_map(s, p, aux, aux_size, &work->binds, &work->layout,
-			      unlock_session);
+	ret = h16_program_map(s, p, snapshot, aux, aux_size, &work->binds,
+			      &work->layout, unlock_session);
 	s->mapping--;
 	wake_up_all(&s->wake);
 
@@ -1910,7 +1919,7 @@ free:
 }
 
 int ane_h16_session_load(struct ane_h16_session *s,
-			 struct ane_h16_hwx_snapshot *snapshot,
+			 const struct ane_h16_hwx_snapshot *snapshot,
 			 const void *const aux[ANE_H16_AUX_COUNT],
 			 const size_t aux_size[ANE_H16_AUX_COUNT],
 			 struct ane_h16_program **program)
@@ -1920,7 +1929,7 @@ int ane_h16_session_load(struct ane_h16_session *s,
 EXPORT_SYMBOL_GPL(ane_h16_session_load);
 
 int ane_h16_session_load_unlocked(struct ane_h16_session *s,
-				  struct ane_h16_hwx_snapshot *snapshot,
+				  const struct ane_h16_hwx_snapshot *snapshot,
 				  const void *const aux[ANE_H16_AUX_COUNT],
 				  const size_t aux_size[ANE_H16_AUX_COUNT],
 				  struct ane_h16_program **program)
@@ -1930,7 +1939,7 @@ int ane_h16_session_load_unlocked(struct ane_h16_session *s,
 EXPORT_SYMBOL_GPL(ane_h16_session_load_unlocked);
 
 int ane_h16_session_load_banks_unlocked(struct ane_h16_session *s,
-					struct ane_h16_hwx_snapshot *snapshot,
+					const struct ane_h16_hwx_snapshot *snapshot,
 					const void *const aux[ANE_H16_AUX_COUNT],
 					const size_t aux_size[ANE_H16_AUX_COUNT],
 					unsigned int bank_count,
@@ -2563,10 +2572,9 @@ static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p,
 	if (!res)
 		return -EINVAL;
 	/*
-	 * The snapshot was hashed and parsed at LOAD, everything the firmware
-	 * reads was copied out of it then, and it stays private and unchanged
-	 * until the program is freed. Hashing it again here (8.4 MB for
-	 * MobileNet, about 2.9 ms) protected nothing per request.
+	 * The snapshot was hashed, parsed and copied into read-only private
+	 * mappings at LOAD (and released before LOAD returned); p->hwx and
+	 * those mappings stay private and unchanged until the program is freed.
 	 */
 	ret = ane_h16_resources_validate(&p->hwx, res, p->resource_count);
 	if (ret)
@@ -3299,11 +3307,13 @@ EXPORT_SYMBOL_GPL(ane_h16_session_recovered);
 
 /*
  * Put one program back on a firmware booted again from the preload, behind
- * its existing handle: its regions are rewritten from the HWX snapshot as at
- * its first LOAD (the aux sections and every mapping kept their DVAs), then
- * LOAD and CREATE are sent again and the firmware's new program and process
- * IDs replace the old ones. The firmware sees exactly the image it saw at
- * the first LOAD, so the program computes the same outputs.
+ * its existing handle: read-only code, weight and aux sections (__TEXT,
+ * __KERN_0, aux[]) were mapped without IOMMU_WRITE and never exported, so
+ * their backing pages stay intact without retaining a second HWX copy.
+ * Writable scratch (__DATA) and non-exported surfaces carry no file bytes
+ * (ane_h16_hwx_validate() enforces file_size == 0) and are zeroed in place;
+ * exported surfaces are preserved. Then LOAD and CREATE are sent again and
+ * the firmware's new program and process IDs replace the old ones.
  */
 static int h16_replay(struct ane_h16_session *s, struct ane_h16_program *p)
 {
@@ -3329,6 +3339,21 @@ static int h16_replay(struct ane_h16_session *s, struct ane_h16_program *p)
 		const struct ane_h16_hwx_region *r = &p->plan.regions[i];
 
 		/*
+		 * Read-only __TEXT and __KERN_0 mappings are hardware
+		 * write-protected in the DART and never exported to userspace:
+		 * preserve their contents in place and sync for non-coherent
+		 * engines (e.g. after hibernation restore).
+		 */
+		if (r->kind == ANE_H16_REGION_TEXT ||
+		    r->kind == ANE_H16_REGION_KERNEL) {
+			if (WARN_ON_ONCE(r->permissions & 2)) {
+				kfree(command);
+				return -ENOEXEC;
+			}
+			h16_sync(s, &p->regions[i], true);
+			continue;
+		}
+		/*
 		 * Live surface regions exported via mmap or dma-buf may already
 		 * hold producer writes or have an external DMA producer writing
 		 * ahead of an input fence; preserve their contents across cold
@@ -3337,10 +3362,10 @@ static int h16_replay(struct ane_h16_session *s, struct ane_h16_program *p)
 		if (r->kind == ANE_H16_REGION_SURFACE && p->exports[i])
 			continue;
 		memset(p->regions[i].cpu, 0, p->regions[i].size);
-		memcpy(p->regions[i].cpu, (const u8 *)p->snapshot.bytes + r->file_offset,
-		       r->file_size);
 		h16_sync(s, &p->regions[i], true);
 	}
+	for (i = 0; i < ANE_H16_AUX_COUNT; i++)
+		h16_sync(s, &p->aux[i], true);
 	if (p->extra_banks) {
 		unsigned int b;
 
@@ -3348,15 +3373,9 @@ static int h16_replay(struct ane_h16_session *s, struct ane_h16_program *p)
 			struct ane_h16_bank *bk = &p->extra_banks[b - 1];
 
 			for (i = 0; i < p->resource_count; i++) {
-				const struct ane_h16_hwx_region *r =
-					&p->plan.regions[p->surface_region[i]];
-
 				if (bk->exports[i] || !bk->surfaces[i].cpu)
 					continue;
 				memset(bk->surfaces[i].cpu, 0, bk->surfaces[i].size);
-				memcpy(bk->surfaces[i].cpu,
-				       (const u8 *)p->snapshot.bytes + r->file_offset,
-				       r->file_size);
 				h16_sync(s, &bk->surfaces[i], true);
 			}
 		}
@@ -3421,7 +3440,7 @@ int ane_h16_session_replay(struct ane_h16_session *s, unsigned int *replayed,
 EXPORT_SYMBOL_GPL(ane_h16_session_replay);
 
 /*
- * The caller's last reference: free a closed program and its HWX snapshot.
+ * The caller's last reference: free a closed program.
  * A program whose teardown failed keeps everything until reset.
  */
 void ane_h16_session_put(struct ane_h16_session *s, struct ane_h16_program *p)
@@ -3433,7 +3452,6 @@ void ane_h16_session_put(struct ane_h16_session *s, struct ane_h16_program *p)
 	list_del_init(&p->node);
 	kfree(p->extra_banks);
 	p->extra_banks = NULL;
-	ane_h16_hwx_snapshot_destroy(&p->snapshot);
 	kfree(p);
 }
 EXPORT_SYMBOL_GPL(ane_h16_session_put);
