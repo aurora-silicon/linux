@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/module.h>
 #include <linux/completion.h>
@@ -5975,6 +5976,753 @@ static void program_operation_dma_direction_test(struct kunit *test)
 							 count, &scratch), -ENOEXEC);
 }
 
+/*
+ * External ping-pong surfaces: allocate larger session-scoped RW surfaces
+ * (testing prefix slicing), bind them as Program A's output and Program B's
+ * input (and vice versa), run ping-pong executions, verify cold replay
+ * preserves contents without zeroing, and verify refcounting works whether
+ * programs close before or after the caller drops its surface reference.
+ */
+static void program_external_surface_pingpong_test(struct kunit *test)
+{
+	struct prog_fw *f = fw_create(test);
+	struct ane_h16_hwx_snapshot *snapshot;
+	struct ane_h16_hwx *hwx;
+	struct ane_h16_export *ping = NULL, *pong = NULL;
+	struct ane_h16_program *pa = NULL, *pb = NULL;
+	struct mutex *lock = kunit_kzalloc(test, sizeof(*lock), GFP_KERNEL);
+	struct ane_h16_external_surface ext_a[2], ext_b[2];
+	unsigned int replayed = 0;
+	u64 first_ns = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, lock);
+	mutex_init(lock);
+	f->s.ops = &fw_session_ops_unmap;
+	f->s.lock = lock;
+
+	snapshot = fw_snapshot(test, false, false);
+	KUNIT_ASSERT_NOT_NULL(test, snapshot);
+	hwx = &snapshot->info;
+	KUNIT_ASSERT_EQ(test, hwx->surface_count, 2U);
+	test_aux_size[ANE_H16_AUX_GENERIC] =
+		generic_fill(test_aux[ANE_H16_AUX_GENERIC], hwx, TEST_GENERIC_BASE);
+	test_aux_size[ANE_H16_AUX_OPERATION] =
+		operation_fill(test_aux[ANE_H16_AUX_OPERATION], snapshot, hwx,
+			       TEST_GENERIC_BASE);
+	fixed_fill(hwx);
+
+	/* Allocate oversized ping/pong surfaces (2x required allocation) for prefix slicing. */
+	mutex_lock(lock);
+	KUNIT_ASSERT_EQ(test,
+			ane_h16_session_surface_create_unlocked(&f->s,
+								hwx->surfaces[1].allocation * 2,
+								true, &ping), 0);
+	KUNIT_ASSERT_EQ(test,
+			ane_h16_session_surface_create_unlocked(&f->s,
+								hwx->surfaces[0].allocation * 2,
+								true, &pong), 0);
+	KUNIT_ASSERT_NOT_NULL(test, ping);
+	KUNIT_ASSERT_NOT_NULL(test, pong);
+	KUNIT_EXPECT_TRUE(test, ping->external);
+	KUNIT_EXPECT_TRUE(test, ping->write);
+	KUNIT_EXPECT_EQ(test, ping->surface.size, hwx->surfaces[1].allocation * 2);
+
+	/* Pre-fill pong so we verify LOAD and replay preserve caller data. */
+	memset(pong->surface.cpu, 0x3c, hwx->surfaces[0].span);
+
+	/* Program A: input = pong, output = ping. Program B: input = ping, output = pong. */
+	ext_a[0] = (struct ane_h16_external_surface) { .export = pong, .writable = true };
+	ext_a[1] = (struct ane_h16_external_surface) { .export = ping, .writable = true };
+	ext_b[0] = (struct ane_h16_external_surface) { .export = ping, .writable = true };
+	ext_b[1] = (struct ane_h16_external_surface) { .export = pong, .writable = true };
+
+	KUNIT_ASSERT_EQ(test,
+			ane_h16_session_load_external_unlocked(&f->s, snapshot,
+							       test_aux_ptr,
+							       test_aux_size, 1,
+							       ext_a, 2, &pa), 0);
+	KUNIT_ASSERT_EQ(test,
+			ane_h16_session_load_external_unlocked(&f->s, snapshot,
+							       test_aux_ptr,
+							       test_aux_size, 1,
+							       ext_b, 2, &pb), 0);
+
+	/* Verify DVAs match and LOAD did not zero pong's contents. */
+	KUNIT_EXPECT_EQ(test, pa->resources[0].buffer.mapping_dva, pong->surface.dva);
+	KUNIT_EXPECT_EQ(test, pa->resources[1].buffer.mapping_dva, ping->surface.dva);
+	KUNIT_EXPECT_EQ(test, pb->resources[0].buffer.mapping_dva, ping->surface.dva);
+	KUNIT_EXPECT_EQ(test, pb->resources[1].buffer.mapping_dva, pong->surface.dva);
+	/* Firmware receives declared/section size, not oversized backing size. */
+	KUNIT_EXPECT_LT(test, pa->exec_buffers[1].size, ping->surface.size);
+	KUNIT_EXPECT_EQ(test, ((u8 *)pong->surface.cpu)[0], 0x3c);
+
+	/* Execute A then B (ping-pong). */
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, pa), 0);
+	memset(ping->surface.cpu, 0x5a, hwx->surfaces[1].span);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, pb), 0);
+	mutex_unlock(lock);
+
+	/* Cold sleep + restart + replay preserves both shared surfaces in place. */
+	ane_h16_session_sleep(&f->s, true);
+	fw_cold_boot(f);
+	memset(f->head, 0, sizeof(f->head));
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_init(&f->t, &f->soc, &fw_ops, f, f->ipc, f->pool,
+						    SZ_16K, f->ipc.dva, ANE_FW_TABLE_SIZE), 0);
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_arm(&f->t), 0);
+	ane_h16_session_restart(&f->s);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_replay(&f->s, &replayed, &first_ns), 0);
+	KUNIT_EXPECT_EQ(test, replayed, 2U);
+	ane_h16_session_sleep(&f->s, false);
+
+	KUNIT_EXPECT_FALSE(test, memchr_inv(pong->surface.cpu, 0x3c, hwx->surfaces[0].span));
+	KUNIT_EXPECT_FALSE(test, memchr_inv(ping->surface.cpu, 0x5a, hwx->surfaces[1].span));
+
+	mutex_lock(lock);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, pa), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, pb), 0);
+
+	/* Drop caller's ref on ping BEFORE closing pa/pb: ping stays alive for pb. */
+	ane_h16_export_put(ping);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_close(&f->s, pa), 0);
+	ane_h16_session_put(&f->s, pa);
+	/* pb still runs cleanly after pa closed and caller dropped ping. */
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, pb), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_close(&f->s, pb), 0);
+	ane_h16_session_put(&f->s, pb);
+	mutex_unlock(lock);
+
+	/* Caller still holds pong; releasing pong returns it via export_work. */
+	ane_h16_session_flush_exports(&f->s);
+	KUNIT_EXPECT_EQ(test, refcount_read(&pong->ref), 1U);
+	ane_h16_export_put(pong);
+	ane_h16_session_flush_exports(&f->s);
+	f->s.lock = NULL;
+}
+
+struct ext_busy_waiter {
+	struct ane_h16_session *s;
+	struct ane_h16_program *p;
+	struct completion started;
+	struct completion done;
+	int ret;
+};
+
+static int ext_busy_waiter_fn(void *data)
+{
+	struct ext_busy_waiter *w = data;
+
+	mutex_lock(w->s->lock);
+	complete(&w->started);
+	w->ret = ane_h16_session_acquire(w->s, w->p, false);
+	if (!w->ret)
+		ane_h16_session_release(w->s, w->p);
+	mutex_unlock(w->s->lock);
+	complete(&w->done);
+	return 0;
+}
+
+/*
+ * Two programs sharing an external surface cannot execute concurrently even
+ * when session->depth == 2: export->busy gates h16_available_bank() and wakes
+ * waiters on release.
+ */
+static void program_external_surface_busy_depth2_test(struct kunit *test)
+{
+	struct prog_fw *f = fw_create(test);
+	struct ane_h16_hwx_snapshot *snapshot;
+	struct ane_h16_hwx *hwx;
+	struct ane_h16_export *shared = NULL;
+	struct ane_h16_program *pa = NULL, *pb = NULL;
+	struct mutex *lock = kunit_kzalloc(test, sizeof(*lock), GFP_KERNEL);
+	struct ane_h16_external_surface ext_a[2], ext_b[2];
+	struct ext_busy_waiter w;
+	struct task_struct *th;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, lock);
+	mutex_init(lock);
+	f->s.lock = lock;
+	f->s.depth = 2;
+
+	snapshot = fw_snapshot(test, false, false);
+	KUNIT_ASSERT_NOT_NULL(test, snapshot);
+	hwx = &snapshot->info;
+	test_aux_size[ANE_H16_AUX_GENERIC] =
+		generic_fill(test_aux[ANE_H16_AUX_GENERIC], hwx, TEST_GENERIC_BASE);
+	test_aux_size[ANE_H16_AUX_OPERATION] =
+		operation_fill(test_aux[ANE_H16_AUX_OPERATION], snapshot, hwx,
+			       TEST_GENERIC_BASE);
+	fixed_fill(hwx);
+
+	mutex_lock(lock);
+	KUNIT_ASSERT_EQ(test,
+			ane_h16_session_surface_create_unlocked(&f->s,
+								max(hwx->surfaces[0].allocation,
+								    hwx->surfaces[1].allocation),
+								true, &shared), 0);
+	ext_a[0] = (struct ane_h16_external_surface) {};
+	ext_a[1] = (struct ane_h16_external_surface) { .export = shared, .writable = true };
+	ext_b[0] = (struct ane_h16_external_surface) { .export = shared, .writable = true };
+	ext_b[1] = (struct ane_h16_external_surface) {};
+
+	KUNIT_ASSERT_EQ(test,
+			ane_h16_session_load_external_unlocked(&f->s, snapshot,
+							       test_aux_ptr,
+							       test_aux_size, 1,
+							       ext_a, 2, &pa), 0);
+	KUNIT_ASSERT_EQ(test,
+			ane_h16_session_load_external_unlocked(&f->s, snapshot,
+							       test_aux_ptr,
+							       test_aux_size, 1,
+							       ext_b, 2, &pb), 0);
+
+	/* Acquire pa: s->active == 1 < depth == 2, yet pb is refused (-EAGAIN). */
+	KUNIT_ASSERT_EQ(test, ane_h16_session_acquire(&f->s, pa, true), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(shared->busy));
+	KUNIT_EXPECT_EQ(test, ane_h16_session_acquire(&f->s, pb, true), -EAGAIN);
+
+	/* Blocking acquire on pb waits until pa releases shared. */
+	w = (struct ext_busy_waiter) { .s = &f->s, .p = pb };
+	init_completion(&w.started);
+	init_completion(&w.done);
+	th = kthread_run(ext_busy_waiter_fn, &w, "ane-ext-busy");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, th);
+	mutex_unlock(lock);
+	KUNIT_ASSERT_GT(test, wait_for_completion_timeout(&w.started, HZ * 2), 0UL);
+	usleep_range(2000, 4000);
+	KUNIT_EXPECT_FALSE(test, completion_done(&w.done));
+
+	mutex_lock(lock);
+	ane_h16_session_release(&f->s, pa);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(shared->busy));
+	mutex_unlock(lock);
+
+	KUNIT_ASSERT_GT(test, wait_for_completion_timeout(&w.done, HZ * 2), 0UL);
+	KUNIT_EXPECT_EQ(test, w.ret, 0);
+
+	mutex_lock(lock);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_close(&f->s, pa), 0);
+	ane_h16_session_put(&f->s, pa);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_close(&f->s, pb), 0);
+	ane_h16_session_put(&f->s, pb);
+	mutex_unlock(lock);
+	ane_h16_export_put(shared);
+	ane_h16_session_flush_exports(&f->s);
+	f->s.lock = NULL;
+}
+
+/*
+ * Negative external surface cases at session level: RO output (-EACCES),
+ * cross-session (-EINVAL), undersized (-EINVAL), intra-program aliasing
+ * (input==output and cross-bank -> -EINVAL), OOM (-ENOMEM), and quarantine
+ * safety on standalone external surface release.
+ */
+static void program_external_surface_negative_test(struct kunit *test)
+{
+	struct prog_fw *f = fw_create(test);
+	struct prog_fw *other = fw_create(test);
+	struct ane_h16_hwx_snapshot *snapshot;
+	struct ane_h16_hwx *hwx;
+	u8 *hwx_bytes, *generic, *operation;
+	struct ane_h16_export *rw = NULL, *ro = NULL, *small = NULL, *foreign = NULL;
+	struct ane_h16_export *oom = NULL;
+	struct ane_h16_program *p = NULL;
+	struct mutex *lock = kunit_kzalloc(test, sizeof(*lock), GFP_KERNEL);
+	struct mutex *other_lock = kunit_kzalloc(test, sizeof(*other_lock), GFP_KERNEL);
+	struct ane_h16_external_surface ext[6];
+	const void *aux_ptr[ANE_H16_AUX_COUNT];
+	size_t aux_size[ANE_H16_AUX_COUNT];
+	unsigned int i, in_idx = 0, out_idx = 0, unmaps_before;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, other);
+	KUNIT_ASSERT_NOT_NULL(test, lock);
+	KUNIT_ASSERT_NOT_NULL(test, other_lock);
+	mutex_init(lock);
+	mutex_init(other_lock);
+	f->s.ops = &fw_session_ops_unmap;
+	f->s.lock = lock;
+	other->s.lock = other_lock;
+
+	/* Use add128 (32 KiB surfaces: 2 inputs + 1 output) so 16 KiB is genuinely undersized. */
+	hwx_bytes = sparse_bytes(test, add128_hwx_runs, ARRAY_SIZE(add128_hwx_runs),
+				 ADD128_HWX_SIZE);
+	generic = sparse_bytes(test, add128_generic_runs, ARRAY_SIZE(add128_generic_runs),
+			       ADD128_GENERIC_SIZE);
+	operation = sparse_bytes(test, add128_operation_runs,
+				 ARRAY_SIZE(add128_operation_runs), ADD128_OPERATION_SIZE);
+	snapshot = kunit_kzalloc(test, sizeof(*snapshot), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hwx_bytes);
+	KUNIT_ASSERT_NOT_NULL(test, generic);
+	KUNIT_ASSERT_NOT_NULL(test, operation);
+	KUNIT_ASSERT_NOT_NULL(test, snapshot);
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_snapshot_create(hwx_bytes, ADD128_HWX_SIZE, snapshot), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, snapshot_free, snapshot), 0);
+	hwx = &snapshot->info;
+	KUNIT_ASSERT_EQ(test, hwx->surface_count, 3U);
+	KUNIT_ASSERT_EQ(test, hwx->surfaces[0].allocation, (u64)SZ_32K);
+	for (i = 0; i < hwx->surface_count; i++) {
+		if (hwx->surfaces[i].direction == 1)
+			in_idx = i;
+		else if (hwx->surfaces[i].direction == 2)
+			out_idx = i;
+	}
+	KUNIT_ASSERT_EQ(test, hwx->surfaces[in_idx].direction, 1U);
+	KUNIT_ASSERT_EQ(test, hwx->surfaces[out_idx].direction, 2U);
+	fixed_fill(hwx);
+	aux_ptr[ANE_H16_AUX_GENERIC] = generic;
+	aux_size[ANE_H16_AUX_GENERIC] = ADD128_GENERIC_SIZE;
+	aux_ptr[ANE_H16_AUX_OPERATION] = operation;
+	aux_size[ANE_H16_AUX_OPERATION] = ADD128_OPERATION_SIZE;
+	aux_ptr[ANE_H16_AUX_PROCEDURE] = test_aux[ANE_H16_AUX_PROCEDURE];
+	aux_size[ANE_H16_AUX_PROCEDURE] = test_aux_size[ANE_H16_AUX_PROCEDURE];
+	aux_ptr[ANE_H16_AUX_TEXT_PROPERTIES] = test_aux[ANE_H16_AUX_TEXT_PROPERTIES];
+	aux_size[ANE_H16_AUX_TEXT_PROPERTIES] = test_aux_size[ANE_H16_AUX_TEXT_PROPERTIES];
+
+	mutex_lock(lock);
+	KUNIT_ASSERT_EQ(test,
+			ane_h16_session_surface_create_unlocked(&f->s, SZ_32K,
+								true, &rw), 0);
+	KUNIT_ASSERT_EQ(test,
+			ane_h16_session_surface_create_unlocked(&f->s, SZ_32K,
+								false, &ro), 0);
+	KUNIT_ASSERT_EQ(test,
+			ane_h16_session_surface_create_unlocked(&f->s, SZ_16K,
+								true, &small), 0);
+	KUNIT_ASSERT_EQ(test,
+			ane_h16_session_surface_create(&other->s, SZ_32K,
+						       true, &foreign), 0);
+
+	/* 1. DART-RO surface bound as output -> -EACCES. */
+	memset(ext, 0, sizeof(ext));
+	ext[out_idx] = (struct ane_h16_external_surface) { .export = ro, .writable = true };
+	KUNIT_EXPECT_EQ(test,
+			ane_h16_session_load_external_unlocked(&f->s, snapshot,
+							       aux_ptr, aux_size, 1,
+							       ext, 3, &p), -EACCES);
+
+	/* 2. DART-RW surface imported via O_RDONLY fd bound as output -> -EACCES. */
+	memset(ext, 0, sizeof(ext));
+	ext[out_idx] = (struct ane_h16_external_surface) { .export = rw, .writable = false };
+	KUNIT_EXPECT_EQ(test,
+			ane_h16_session_load_external_unlocked(&f->s, snapshot,
+							       aux_ptr, aux_size, 1,
+							       ext, 3, &p), -EACCES);
+
+	/* 3. Cross-session surface -> -EINVAL. */
+	memset(ext, 0, sizeof(ext));
+	ext[in_idx] = (struct ane_h16_external_surface) { .export = foreign, .writable = true };
+	KUNIT_EXPECT_EQ(test,
+			ane_h16_session_load_external_unlocked(&f->s, snapshot,
+							       aux_ptr, aux_size, 1,
+							       ext, 3, &p), -EINVAL);
+
+	/* 4. Undersized surface (16 KiB for 32 KiB slot) -> -EINVAL. */
+	memset(ext, 0, sizeof(ext));
+	ext[in_idx] = (struct ane_h16_external_surface) { .export = small, .writable = true };
+	KUNIT_EXPECT_EQ(test,
+			ane_h16_session_load_external_unlocked(&f->s, snapshot,
+							       aux_ptr, aux_size, 1,
+							       ext, 3, &p), -EINVAL);
+
+	/* 5. Intra-program aliasing: input == output -> -EINVAL. */
+	memset(ext, 0, sizeof(ext));
+	ext[in_idx] = (struct ane_h16_external_surface) { .export = rw, .writable = true };
+	ext[out_idx] = (struct ane_h16_external_surface) { .export = rw, .writable = true };
+	KUNIT_EXPECT_EQ(test,
+			ane_h16_session_load_external_unlocked(&f->s, snapshot,
+							       aux_ptr, aux_size, 1,
+							       ext, 3, &p), -EINVAL);
+
+	/* 6. Cross-bank aliasing across 2 banks of one program -> -EINVAL. */
+	memset(ext, 0, sizeof(ext));
+	ext[in_idx] = (struct ane_h16_external_surface) { .export = rw, .writable = true };
+	ext[3 + in_idx] = (struct ane_h16_external_surface) { .export = rw, .writable = true };
+	KUNIT_EXPECT_EQ(test,
+			ane_h16_session_load_external_unlocked(&f->s, snapshot,
+							       aux_ptr, aux_size, 2,
+							       ext, 6, &p), -EINVAL);
+
+	/* 7. Surface create OOM via backend map failure -> -ENOMEM. */
+	f->map_fail_at = f->maps + 1;
+	KUNIT_EXPECT_EQ(test,
+			ane_h16_session_surface_create_unlocked(&f->s, SZ_128K,
+								true, &oom), -ENOMEM);
+	KUNIT_EXPECT_NULL(test, oom);
+	f->map_fail_at = 0;
+
+	/* 8. Quarantine safety: releasing standalone surface while quarantined skips unmap. */
+	for (i = 0; i < ANE_H16_SPARES_KEEP + 4; i++)
+		KUNIT_ASSERT_TRUE(test, fw_foreign_spare(f, FW_FOREIGN(i)));
+	f->s.quarantined = true;
+	unmaps_before = f->unmaps;
+	mutex_unlock(lock);
+
+	ane_h16_export_put(rw);
+	ane_h16_export_put(ro);
+	ane_h16_export_put(small);
+	ane_h16_session_flush_exports(&f->s);
+	KUNIT_EXPECT_EQ(test, f->unmaps, unmaps_before);
+
+	/* Recovery clears quarantine and trims spares cleanly. */
+	ane_h16_session_recovered(&f->s);
+	KUNIT_EXPECT_GT(test, f->unmaps, unmaps_before);
+
+	ane_h16_export_put(foreign);
+	ane_h16_session_flush_exports(&other->s);
+	other->s.lock = NULL;
+	f->s.lock = NULL;
+}
+
+/*
+ * Releasing more than ANE_H16_SPARES (64) external surfaces while parked or
+ * quarantined defers the overflow onto s->deferred_exports instead of leaking
+ * pages/DVAs, and drains every deferred export once unmapping is allowed again.
+ * Also checks -EPROTO invalid backend surfaces do not poison spares[], and H14
+ * external input tail-pad protection for read-only and prefix-sliced inputs.
+ */
+static void program_external_surface_deferred_overflow_test(struct kunit *test)
+{
+	struct prog_fw *f = fw_create_family(test, 16);
+	struct prog_fw *h14 = fw_create_family(test, 14);
+	struct ane_h16_export **surfs;
+	struct ane_h16_export *bad = NULL, *ro_in = NULL, *big_in = NULL, *exact_in = NULL;
+	struct ane_h16_hwx_snapshot *snapshot;
+	struct ane_h16_hwx *hwx;
+	struct ane_h16_external_surface ext[3] = {};
+	struct ane_h16_program *p = NULL;
+	struct mutex *lock = kunit_kzalloc(test, sizeof(*lock), GFP_KERNEL);
+	const unsigned int count = ANE_H16_SPARES + 4;
+	unsigned int i, unmaps_before;
+	u64 saved_dva, declared;
+	u8 *e_entry;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, h14);
+	KUNIT_ASSERT_NOT_NULL(test, lock);
+	mutex_init(lock);
+	f->s.ops = &fw_session_ops_unmap;
+	f->s.lock = lock;
+
+	surfs = kunit_kcalloc(test, count, sizeof(*surfs), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, surfs);
+
+	/* 1. -EPROTO invalid backend mapping must be unmapped directly, never cached in spares. */
+	saved_dva = f->next_dva;
+	f->next_dva |= 0x100;
+	mutex_lock(lock);
+	KUNIT_EXPECT_EQ(test,
+			ane_h16_session_surface_create_unlocked(&f->s, SZ_16K, true, &bad),
+			-EPROTO);
+	mutex_unlock(lock);
+	KUNIT_EXPECT_NULL(test, bad);
+	KUNIT_EXPECT_EQ(test, f->s.spare_count, 0U);
+	KUNIT_EXPECT_EQ(test, f->unmaps, f->maps);
+	f->next_dva = saved_dva;
+
+	/* 2. >64 surfaces closed while parked: overflow deferred, zero leaks on wake. */
+	mutex_lock(lock);
+	for (i = 0; i < count; i++) {
+		KUNIT_ASSERT_EQ(test,
+				ane_h16_session_surface_create_unlocked(&f->s, SZ_16K,
+									true, &surfs[i]),
+				0);
+	}
+	WRITE_ONCE(f->s.parked, true);
+	unmaps_before = f->unmaps;
+	mutex_unlock(lock);
+
+	for (i = 0; i < count; i++) {
+		ane_h16_export_put(surfs[i]);
+		surfs[i] = NULL;
+	}
+	ane_h16_session_flush_exports(&f->s);
+	KUNIT_EXPECT_EQ(test, f->unmaps, unmaps_before);
+	KUNIT_EXPECT_EQ(test, f->s.spare_count, (unsigned int)ANE_H16_SPARES);
+	KUNIT_EXPECT_FALSE(test, list_empty(&f->s.deferred_exports));
+
+	/* Wake reopens the session and drains deferred_exports + trims spares. */
+	WRITE_ONCE(f->s.parked, false);
+	ane_h16_session_sleep(&f->s, false);
+	KUNIT_EXPECT_TRUE(test, list_empty(&f->s.deferred_exports));
+	KUNIT_EXPECT_EQ(test, f->s.spare_count, (unsigned int)ANE_H16_SPARES_KEEP);
+	KUNIT_EXPECT_EQ(test, f->unmaps + f->s.spare_count, f->maps);
+
+	/* 3. >64 surfaces closed while quarantined: deferred until recovery + wake. */
+	mutex_lock(lock);
+	for (i = 0; i < count; i++) {
+		KUNIT_ASSERT_EQ(test,
+				ane_h16_session_surface_create_unlocked(&f->s, SZ_16K,
+									true, &surfs[i]),
+				0);
+	}
+	WRITE_ONCE(f->s.quarantined, true);
+	unmaps_before = f->unmaps;
+	mutex_unlock(lock);
+
+	for (i = 0; i < count; i++) {
+		ane_h16_export_put(surfs[i]);
+		surfs[i] = NULL;
+	}
+	ane_h16_session_flush_exports(&f->s);
+	KUNIT_EXPECT_EQ(test, f->unmaps, unmaps_before);
+	KUNIT_EXPECT_EQ(test, f->s.spare_count, (unsigned int)ANE_H16_SPARES);
+	KUNIT_EXPECT_FALSE(test, list_empty(&f->s.deferred_exports));
+
+	ane_h16_session_sleep(&f->s, true);
+	ane_h16_session_restart(&f->s);
+	ane_h16_session_recovered(&f->s);
+	ane_h16_session_sleep(&f->s, false);
+	KUNIT_EXPECT_TRUE(test, list_empty(&f->s.deferred_exports));
+	KUNIT_EXPECT_EQ(test, f->s.spare_count, (unsigned int)ANE_H16_SPARES_KEEP);
+	KUNIT_EXPECT_EQ(test, f->unmaps + f->s.spare_count, f->maps);
+
+	/* 4. H14 external input tail-pad protection (RO -> -EACCES, prefix-sliced -> -EINVAL). */
+	h14->soc.hwx_subtype = ANE_HWX_SUBTYPE_H16;
+	snapshot = fw_snapshot(test, false, false);
+	hwx = kunit_kzalloc(test, sizeof(*hwx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, snapshot);
+	KUNIT_ASSERT_NOT_NULL(test, hwx);
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_validate(snapshot->bytes, snapshot->size, hwx), 0);
+	declared = hwx->surfaces[0].allocation;
+	KUNIT_ASSERT_GT(test, declared, hwx->surfaces[0].span);
+
+	test_aux_size[ANE_H16_AUX_GENERIC] =
+		generic_fill(test_aux[ANE_H16_AUX_GENERIC], hwx, TEST_GENERIC_BASE);
+	e_entry = test_aux[ANE_H16_AUX_GENERIC] + ANE_H16_GENERIC_HEADER;
+	put_unaligned_le64(declared, e_entry + 0x20);
+	test_aux_size[ANE_H16_AUX_OPERATION] =
+		operation_fill(test_aux[ANE_H16_AUX_OPERATION], snapshot, hwx,
+			       TEST_GENERIC_BASE);
+	fixed_fill(hwx);
+
+	KUNIT_ASSERT_EQ(test,
+			ane_h16_session_surface_create(&h14->s, declared, false, &ro_in), 0);
+	KUNIT_ASSERT_EQ(test,
+			ane_h16_session_surface_create(&h14->s, declared + SZ_16K, true, &big_in),
+			0);
+	KUNIT_ASSERT_EQ(test,
+			ane_h16_session_surface_create(&h14->s, declared, true, &exact_in), 0);
+
+	/* Read-only external input on H14 with declared > span -> -EACCES. */
+	memset(ext, 0, sizeof(ext));
+	ext[0] = (struct ane_h16_external_surface) { .export = ro_in, .writable = false };
+	KUNIT_EXPECT_EQ(test,
+			ane_h16_session_load_external_unlocked(&h14->s, snapshot,
+							       test_aux_ptr, test_aux_size,
+							       1, ext, hwx->surface_count, &p),
+			-EACCES);
+
+	/* Prefix-sliced writable external input on H14 with declared > span -> -EINVAL. */
+	memset(ext, 0, sizeof(ext));
+	ext[0] = (struct ane_h16_external_surface) { .export = big_in, .writable = true };
+	KUNIT_EXPECT_EQ(test,
+			ane_h16_session_load_external_unlocked(&h14->s, snapshot,
+							       test_aux_ptr, test_aux_size,
+							       1, ext, hwx->surface_count, &p),
+			-EINVAL);
+
+	/* Exact-sized writable external input on H14 with declared > span succeeds. */
+	memset(ext, 0, sizeof(ext));
+	ext[0] = (struct ane_h16_external_surface) { .export = exact_in, .writable = true };
+	KUNIT_ASSERT_EQ(test,
+			ane_h16_session_load_external_unlocked(&h14->s, snapshot,
+							       test_aux_ptr, test_aux_size,
+							       1, ext, hwx->surface_count, &p),
+			0);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_close(&h14->s, p), 0);
+	ane_h16_session_put(&h14->s, p);
+
+	h14->s.lock = lock;
+	ane_h16_export_put(ro_in);
+	ane_h16_export_put(big_in);
+	ane_h16_export_put(exact_in);
+	ane_h16_session_flush_exports(&h14->s);
+	h14->s.lock = NULL;
+	f->s.lock = NULL;
+}
+
+struct ext_headroom_ctx {
+	struct prog_fw *f;
+	u64 budget;
+	unsigned int checks;
+};
+
+static bool ext_headroom_stub(u64 bytes)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct ext_headroom_ctx *ctx = test->priv;
+
+	ctx->checks++;
+	return ctx->f->live <= ctx->budget && bytes <= ctx->budget - ctx->f->live;
+}
+
+/*
+ * On a spare cache miss under tight memory headroom, h16_session_surface_create()
+ * trims non-matching idle spares (different size or write permission) and
+ * re-checks headroom before failing with -ENOMEM.
+ */
+static void program_external_surface_headroom_reclaim_test(struct kunit *test)
+{
+	struct prog_fw *f = fw_create_family(test, 16);
+	struct mutex *lock = kunit_kzalloc(test, sizeof(*lock), GFP_KERNEL);
+	struct ext_headroom_ctx ctx = {
+		.f = f,
+		.budget = SZ_1M,
+	};
+	struct ane_h16_export *e = NULL;
+	unsigned int maps_before, unmaps_before;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, lock);
+	mutex_init(lock);
+	f->s.ops = &fw_session_ops_unmap;
+	f->s.lock = lock;
+	KUNIT_ASSERT_EQ(test, f->live, 0ULL);
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, ane_h16_surface_has_headroom,
+				   ext_headroom_stub);
+
+	/* Seed one 64 KiB writable spare in s->spares[]. */
+	mutex_lock(lock);
+	KUNIT_ASSERT_EQ(test,
+			ane_h16_session_surface_create_unlocked(&f->s, SZ_64K,
+								true, &e), 0);
+	mutex_unlock(lock);
+	ane_h16_export_put(e);
+	e = NULL;
+	ane_h16_session_flush_exports(&f->s);
+	KUNIT_ASSERT_EQ(test, f->s.spare_count, 1U);
+	KUNIT_ASSERT_EQ(test, f->live, (u64)SZ_64K);
+
+	/*
+	 * 1. Different size (128 KiB vs cached 64 KiB) with budget == 128 KiB:
+	 * first headroom check sees 64 KiB < 128 KiB, trims the 64 KiB spare,
+	 * re-checks with 128 KiB free, and succeeds.
+	 */
+	ctx.budget = SZ_128K;
+	ctx.checks = 0;
+	unmaps_before = f->unmaps;
+	mutex_lock(lock);
+	KUNIT_ASSERT_EQ(test,
+			ane_h16_session_surface_create_unlocked(&f->s, SZ_128K,
+								true, &e), 0);
+	KUNIT_ASSERT_NOT_NULL(test, e);
+	KUNIT_EXPECT_EQ(test, e->surface.size, (size_t)SZ_128K);
+	KUNIT_EXPECT_TRUE(test, e->write);
+	KUNIT_EXPECT_EQ(test, f->s.spare_count, 0U);
+	KUNIT_EXPECT_EQ(test, f->unmaps, unmaps_before + 1);
+	KUNIT_EXPECT_EQ(test, ctx.checks, 2U);
+	mutex_unlock(lock);
+
+	/* Return the 128 KiB writable surface to spares[]. */
+	ane_h16_export_put(e);
+	e = NULL;
+	ane_h16_session_flush_exports(&f->s);
+	KUNIT_ASSERT_EQ(test, f->s.spare_count, 1U);
+	KUNIT_ASSERT_EQ(test, f->live, (u64)SZ_128K);
+
+	/*
+	 * 2. Same size (128 KiB) but different write flag (RO vs cached RW):
+	 * misses h16_take_spare(), trims the RW spare to free 128 KiB, and succeeds.
+	 */
+	ctx.budget = SZ_128K;
+	ctx.checks = 0;
+	unmaps_before = f->unmaps;
+	mutex_lock(lock);
+	KUNIT_ASSERT_EQ(test,
+			ane_h16_session_surface_create_unlocked(&f->s, SZ_128K,
+								false, &e), 0);
+	KUNIT_ASSERT_NOT_NULL(test, e);
+	KUNIT_EXPECT_EQ(test, e->surface.size, (size_t)SZ_128K);
+	KUNIT_EXPECT_FALSE(test, e->write);
+	KUNIT_EXPECT_EQ(test, f->s.spare_count, 0U);
+	KUNIT_EXPECT_EQ(test, f->unmaps, unmaps_before + 1);
+	KUNIT_EXPECT_EQ(test, ctx.checks, 2U);
+	mutex_unlock(lock);
+
+	/* Return the 128 KiB RO surface to spares[]. */
+	ane_h16_export_put(e);
+	e = NULL;
+	ane_h16_session_flush_exports(&f->s);
+	KUNIT_ASSERT_EQ(test, f->s.spare_count, 1U);
+
+	/*
+	 * 3. Still insufficient headroom after trimming the non-matching spare:
+	 * trims the spare, re-checks headroom, and returns -ENOMEM without map().
+	 */
+	ctx.budget = SZ_64K;
+	ctx.checks = 0;
+	maps_before = f->maps;
+	unmaps_before = f->unmaps;
+	mutex_lock(lock);
+	KUNIT_EXPECT_EQ(test,
+			ane_h16_session_surface_create_unlocked(&f->s, SZ_128K,
+								true, &e), -ENOMEM);
+	KUNIT_EXPECT_NULL(test, e);
+	KUNIT_EXPECT_EQ(test, f->s.spare_count, 0U);
+	KUNIT_EXPECT_EQ(test, f->unmaps, unmaps_before + 1);
+	KUNIT_EXPECT_EQ(test, f->maps, maps_before);
+	KUNIT_EXPECT_EQ(test, ctx.checks, 2U);
+	mutex_unlock(lock);
+
+	/*
+	 * 4. Exact spare match still succeeds with zero headroom (no trim, no check).
+	 */
+	ctx.budget = SZ_1M;
+	mutex_lock(lock);
+	KUNIT_ASSERT_EQ(test,
+			ane_h16_session_surface_create_unlocked(&f->s, SZ_32K,
+								true, &e), 0);
+	mutex_unlock(lock);
+	ane_h16_export_put(e);
+	e = NULL;
+	ane_h16_session_flush_exports(&f->s);
+	KUNIT_ASSERT_EQ(test, f->s.spare_count, 1U);
+
+	ctx.budget = 0;
+	ctx.checks = 0;
+	maps_before = f->maps;
+	unmaps_before = f->unmaps;
+	mutex_lock(lock);
+	KUNIT_ASSERT_EQ(test,
+			ane_h16_session_surface_create_unlocked(&f->s, SZ_32K,
+								true, &e), 0);
+	KUNIT_ASSERT_NOT_NULL(test, e);
+	KUNIT_EXPECT_EQ(test, f->maps, maps_before);
+	KUNIT_EXPECT_EQ(test, f->unmaps, unmaps_before);
+	KUNIT_EXPECT_EQ(test, ctx.checks, 0U);
+	mutex_unlock(lock);
+
+	ane_h16_export_put(e);
+	e = NULL;
+	ane_h16_session_flush_exports(&f->s);
+	KUNIT_ASSERT_EQ(test, f->s.spare_count, 1U);
+
+	/*
+	 * 5. Non-matching spare when backend has no ops->unmap fails with -ENOMEM
+	 * without attempting trim or map().
+	 */
+	f->s.ops = &fw_session_ops;
+	ctx.budget = SZ_64K;
+	ctx.checks = 0;
+	maps_before = f->maps;
+	mutex_lock(lock);
+	KUNIT_EXPECT_EQ(test,
+			ane_h16_session_surface_create_unlocked(&f->s, SZ_64K,
+								true, &e), -ENOMEM);
+	KUNIT_EXPECT_NULL(test, e);
+	KUNIT_EXPECT_EQ(test, f->s.spare_count, 1U);
+	KUNIT_EXPECT_EQ(test, f->maps, maps_before);
+	KUNIT_EXPECT_EQ(test, ctx.checks, 1U);
+	mutex_unlock(lock);
+
+	f->s.ops = &fw_session_ops_unmap;
+	f->s.lock = NULL;
+}
+
 static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_endpoint_encode_test),
 	KUNIT_CASE(program_peer_endpoint_test),
@@ -6066,6 +6814,11 @@ static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_pool_recycle_test),
 	KUNIT_CASE(program_gate_hold_pool_recycle_test),
 	KUNIT_CASE(program_export_test),
+	KUNIT_CASE(program_external_surface_pingpong_test),
+	KUNIT_CASE(program_external_surface_busy_depth2_test),
+	KUNIT_CASE(program_external_surface_negative_test),
+	KUNIT_CASE(program_external_surface_deferred_overflow_test),
+	KUNIT_CASE(program_external_surface_headroom_reclaim_test),
 	KUNIT_CASE(program_h17_hwx_test),
 	KUNIT_CASE(program_h17_sections_test),
 	KUNIT_CASE(program_h17_mobilenet_test),
@@ -6085,3 +6838,4 @@ static struct kunit_suite program_suite = {
 kunit_test_suite(program_suite);
 MODULE_DESCRIPTION("KUnit tests for the H16 program lifecycle");
 MODULE_LICENSE("Dual MIT/GPL");
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");
