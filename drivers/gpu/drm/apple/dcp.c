@@ -11492,6 +11492,8 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	dcp->fixed_connector_type = dcp_connector_type_from_dt(dev->of_node);
+	dcp->hdmi_cec = dcp->fixed_connector_type == DRM_MODE_CONNECTOR_HDMIA &&
+			of_property_read_bool(dev->of_node, "apple,hdmi-cec");
 	dcp->connector_type = dcp->fixed_connector_type;
 	dcp->scaling_mode = dcp_default_scaling_mode(dcp->fixed_connector_type);
 	of_property_read_u32(dev->of_node, "apple,dcp-index", &dcp->index);
