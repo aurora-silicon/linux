@@ -675,7 +675,6 @@ static void topology_sleep_release_tunnel_test(struct kunit *test)
 }
 
 struct topology_hdmi_notify_ctx {
-	bool saved_param;
 	unsigned int calls;
 	bool last_hpd;
 	int raw_ret;
@@ -685,9 +684,6 @@ static struct topology_hdmi_notify_ctx *topology_hdmi_notify_cur;
 
 static void topology_hdmi_notify_restore(void *data)
 {
-	struct topology_hdmi_notify_ctx *ctx = data;
-
-	hdmi_hpd_notify = ctx->saved_param;
 	topology_hdmi_notify_cur = NULL;
 }
 
@@ -711,20 +707,12 @@ static int topology_hdmi_set_hpd_raw_stub(struct apple_epic_service *service,
 
 static void topology_hdmi_hpd_notified_test(struct kunit *test)
 {
-	struct topology_hdmi_notify_ctx *ctx;
 	struct apple_dcp *dcp;
 	struct apple_dcp_typec_route route = {};
 	struct gpio_desc *fake_gpio = (struct gpio_desc *)1;
 
-	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
 	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, ctx);
 	KUNIT_ASSERT_NOT_NULL(test, dcp);
-
-	ctx->saved_param = hdmi_hpd_notify;
-	KUNIT_ASSERT_EQ(test,
-			kunit_add_action_or_reset(test, topology_hdmi_notify_restore, ctx), 0);
-	hdmi_hpd_notify = true;
 
 	dcp->hdmi_hpd = fake_gpio;
 	dcp->dp2hdmi_pwren = fake_gpio;
@@ -736,11 +724,6 @@ static void topology_hdmi_hpd_notified_test(struct kunit *test)
 	dcp->rtkit_adopted = true;
 	KUNIT_EXPECT_TRUE(test, dcp_fabric_hdmi_hpd_notified(dcp));
 	dcp->rtkit_adopted = false;
-
-	/* Module parameter off disables immediate notification. */
-	hdmi_hpd_notify = false;
-	KUNIT_EXPECT_FALSE(test, dcp_fabric_hdmi_hpd_notified(dcp));
-	hdmi_hpd_notify = true;
 
 	/* Missing converter power or HPD GPIO opts out. */
 	dcp->hdmi_hpd = NULL;
@@ -791,7 +774,6 @@ static void topology_hdmi_hpd_observed_notify_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pdev), 0);
 	dcp->dev = &pdev->dev;
 
-	ctx->saved_param = hdmi_hpd_notify;
 	topology_hdmi_notify_cur = ctx;
 	KUNIT_ASSERT_EQ(test,
 			kunit_add_action_or_reset(test, topology_hdmi_notify_restore, ctx), 0);
@@ -844,11 +826,9 @@ static void topology_hdmi_fw_hpd_low_test(struct kunit *test)
 	dcp->dev = &pdev->dev;
 	mutex_init(&dcp->hpd_mutex);
 
-	ctx->saved_param = hdmi_hpd_notify;
 	topology_hdmi_notify_cur = ctx;
 	KUNIT_ASSERT_EQ(test,
 			kunit_add_action_or_reset(test, topology_hdmi_notify_restore, ctx), 0);
-	hdmi_hpd_notify = true;
 	kunit_activate_static_stub(test, dcp_hdmi_set_hpd_raw,
 				   topology_hdmi_set_hpd_raw_stub);
 

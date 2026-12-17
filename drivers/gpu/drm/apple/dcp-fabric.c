@@ -43,11 +43,6 @@ module_param(tiled_split, bool, 0644);
 MODULE_PARM_DESC(tiled_split,
 		 "Drive both halves of a tiled Thunderbolt display (LG UltraFine 5K) on one pipeline, through its two DPTX ports (default: on)");
 
-static bool hdmi_hpd_notify = true;
-module_param(hdmi_hpd_notify, bool, 0644);
-MODULE_PARM_DESC(hdmi_hpd_notify,
-		 "Tell the display firmware at once when an HDMI display drops HPD, so a waking HPD pulse relinks without a five second wait (default: on)");
-
 /*
  * The hybrid pipeline (dcpext0: fixed HDMI PHY + Type-C routes) normally
  * comes last for a Type-C port, kept for an HDMI display.  On the J616s it
@@ -1952,7 +1947,7 @@ static void dcp_hybrid_work(struct work_struct *work);
 
 bool dcp_fabric_hdmi_hpd_notified(struct apple_dcp *dcp)
 {
-	return hdmi_hpd_notify && dcp->hdmi_hpd && dcp->dp2hdmi_pwren &&
+	return dcp->hdmi_hpd && dcp->dp2hdmi_pwren &&
 	       !dcp->external_native && !READ_ONCE(dcp->active_typec_route) &&
 	       !dcp_is_typec_output(dcp) &&
 	       dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&

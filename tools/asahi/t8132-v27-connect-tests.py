@@ -734,7 +734,6 @@ static bool dcp_is_typec_output(struct apple_dcp *d) { (void)d; return true; }
 static bool dcp_is_usb4_output(struct apple_dcp *d) { return d->dptx_tunnel; }
 static bool dcp_ext_dptx_607(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_dp2hdmi_link_optional(struct apple_dcp *d) { (void)d; return false; }
-static bool hdmi_hpd_notify = true;
 static bool dcp_uses_t6020_tunnel_flow(struct apple_dcp *d) { (void)d; return false; }
 /* A Type-C output: dcp_assert_hpd_before_link_wait() never reads a fixed HDMI HPD here. */
 static int gpiod_get_value_cansleep(void *gpio) { (void)gpio; assert(!"fixed HDMI HPD on a Type-C output"); return 0; }
