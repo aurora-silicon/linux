@@ -1194,6 +1194,16 @@ IBOOT_S2R_TESTABLE int dcp_iboot_s2r_set_power(struct apple_dcp *dcp, bool on)
 	return ibootep_set_power(dcp, on);
 }
 
+IBOOT_S2R_TESTABLE void dcp_iboot_s2r_rtkit_quiesce(struct apple_rtkit *rtk)
+{
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(dcp_iboot_s2r_rtkit_quiesce, rtk);
+#endif
+	usleep_range(15000, 20000);
+	apple_rtkit_poll(rtk);
+	apple_rtkit_flush_rx(rtk);
+}
+
 IBOOT_S2R_TESTABLE void dcp_iboot_s2r_darts_dark(struct dcp_iboot *ib, bool dark)
 {
 #if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
@@ -1208,9 +1218,6 @@ IBOOT_S2R_TESTABLE int dcp_iboot_s2r_rtkit_stop(struct apple_rtkit *rtk,
 #if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
 	KUNIT_STATIC_STUB_REDIRECT(dcp_iboot_s2r_rtkit_stop, rtk, ctrl);
 #endif
-	usleep_range(15000, 20000);
-	apple_rtkit_poll(rtk);
-	apple_rtkit_flush_rx(rtk);
 	return apple_rtkit_sleep_stop(rtk, ctrl);
 }
 
@@ -1338,6 +1345,8 @@ int dcp_iboot_suspend(struct apple_dcp *dcp)
 		ib->nr_cmodes = 0;
 	}
 	mutex_unlock(&ib->lock);
+
+	dcp_iboot_s2r_rtkit_quiesce(dcp->rtk);
 
 	/* Mark display DARTs dark while the coprocessor still holds power. */
 	dcp_iboot_s2r_darts_dark(ib, true);

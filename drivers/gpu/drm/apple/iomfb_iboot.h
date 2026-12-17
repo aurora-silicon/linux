@@ -167,6 +167,7 @@ bool dcp_iboot_s2r_resume_via_firmware(void);
 int dcp_iboot_s2r_audio_idle(struct apple_dcp *dcp);
 int dcp_iboot_s2r_dptx_disconnect(struct t8152_display *disp);
 int dcp_iboot_s2r_set_power(struct apple_dcp *dcp, bool on);
+void dcp_iboot_s2r_rtkit_quiesce(struct apple_rtkit *rtk);
 void dcp_iboot_s2r_darts_dark(struct dcp_iboot *ib, bool dark);
 int dcp_iboot_s2r_rtkit_stop(struct apple_rtkit *rtk, void __iomem *ctrl);
 int dcp_iboot_s2r_rtkit_return(struct apple_rtkit *rtk, void __iomem *ctrl);
