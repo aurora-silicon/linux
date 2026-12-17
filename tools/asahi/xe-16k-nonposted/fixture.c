@@ -43,7 +43,6 @@ typedef uint64_t resource_size_t;
 #define TTM_PL_FLAG_FALLBACK (1U << 2)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define IS_DGFX(xe) ((xe)->info.is_dgfx)
-#define MAX_PTE_PER_SDI 64U
 #define MI_STORE_DATA_IMM 0x20000000U
 #define MI_SDI_NUM_QW(n) ((n) * 2U)
 #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
