@@ -96,6 +96,9 @@ pub(crate) const QUEUE_CAPACITY: u32 = 0x500;
 /// Bounded synchronous wait (in microseconds) for firmware's post-processing epilogue
 /// to advance `positions[0x00]` (`retired_cursor`) once `fw_stamp` has already advanced.
 const TIER3_EPILOGUE_WAIT_US: i64 = 2000;
+/// Delay (milliseconds) before rechecking a compute queue that a service pass left with
+/// flights outstanding. Matches drm/asahi `RESOURCE_RETRY_MS`.
+pub(crate) const TIER3_RECHECK_MS: u32 = 10;
 /// Recovery handshake timeout (milliseconds), matching `drm/asahi/g14_v27_2.rs` (`HANDSHAKE_MS`).
 const TIER3_RECOVERY_HANDSHAKE_MS: i64 = 1000;
 /// Bounded wait (milliseconds) for stopped commands to leave DM queues after phase 3 -> 0.
@@ -155,6 +158,26 @@ pub(crate) struct Tier3CursorGate {
     render_retired_stamp: u64,
 }
 
+/// Whether a service pass that found no further stamp must look at compute again.
+///
+/// Compute commands share one notification slot, so a wakeup can cover a batch of which
+/// only the first command has retired, and the next stamp or cursor update then arrives
+/// without another notification. Recheck only while a compute flight is outstanding and
+/// its queue made progress within the hang window, so an idle or fully drained queue
+/// arms nothing and a stalled one is left to the watchdog and recovery.
+pub(crate) const fn tier3_recheck_due(
+    healthy: bool,
+    outstanding: bool,
+    progress_since: Option<u64>,
+    now_ns: u64,
+    timeout_ns: u64,
+) -> bool {
+    match progress_since {
+        Some(since) => healthy && outstanding && now_ns.saturating_sub(since) < timeout_ns,
+        None => false,
+    }
+}
+
 impl Tier3CursorGate {
     pub(crate) const fn new(comp_base: u64, render_base: u64) -> Self {
         Self {
@@ -205,6 +228,11 @@ impl Tier3CursorGate {
     // cycle. Compare in wire units and retire the original sequence.
     fn covers(fw_stamp: u64, stamp: u64) -> bool {
         crate::fence::stamp_covers((fw_stamp as u32) << 8, stamp)
+    }
+
+    /// True while a compute flight has not retired.
+    pub(crate) const fn compute_outstanding(&self) -> bool {
+        self.comp_len != 0
     }
 
     /// Returns `(completed_stamp, epilogue_pending)` for the compute DM queue.
@@ -1191,6 +1219,21 @@ impl Tier3Runtime {
         let raw_pos = rd32_vol(self.comp_pos_cpu as *mut u8, 0);
         let fw = Self::decode_tier3_stamp(rd32_vol(self.comp_user_stamp_cpu as *mut u8, 0));
         gate.completed_compute(raw_pos, fw)
+    }
+
+    /// True when the last service pass left compute outstanding and the queue is still
+    /// inside its progress window: the caller arms one delayed service pass.
+    pub(crate) fn compute_recheck_due(&self) -> bool {
+        let outstanding = self.cursor_gate.lock().compute_outstanding();
+        let timeout_ns =
+            u64::from(crate::module_parameters::hang_timeout_ms.value().max(1)) * 1_000_000;
+        tier3_recheck_due(
+            self.healthy.load(Ordering::Acquire),
+            outstanding,
+            self.comp_slot.progress_since(),
+            crate::fence::now_ns(),
+            timeout_ns,
+        )
     }
 
     /// Returns `(completed_stamp, epilogue_pending)` for render, gated on both TA and 3D

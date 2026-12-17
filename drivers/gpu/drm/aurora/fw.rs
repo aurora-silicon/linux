@@ -2450,9 +2450,19 @@ fw_work_cb! {
             let more = rt.service_events(|cs, rs| fw.retire_tier3_slots_values(cs, rs));
             if more {
                 queue_work(&fw.tier3_event_work);
+            } else if rt.compute_recheck_due() {
+                // A wakeup can cover a compute batch of which only a prefix has
+                // retired, and the rest may arrive without another notification.
+                // Armed only while compute is outstanding, so idle and fully
+                // drained passes add no timer.
+                shim::delayed_work_arm(
+                    load_ptr(&fw.tier3_recheck_work),
+                    crate::v27_2_rt::TIER3_RECHECK_MS,
+                );
             }
         }
     };
+    tier3_recheck_work_cb => |fw| queue_work(&fw.tier3_event_work);
 }
 
 const M5_BUNDLE_POLICY_OFF: usize = 0x5380;
@@ -3487,6 +3497,7 @@ pub(crate) struct Firmware {
     #[pin]
     tier3: SpinLockIrq<Option<Arc<crate::v27_2_rt::Tier3Runtime>>>,
     tier3_event_work: AtomicU64,
+    tier3_recheck_work: AtomicU64,
     progress_watchdog: AtomicU64,
     wedged_work: AtomicU64,
     kick_in_flight: AtomicU32,
@@ -3833,6 +3844,7 @@ impl Firmware {
                 classic_power_steady: AtomicU64::new(0), classic_globals_cpu: AtomicU64::new(0),
                 power_epoch: Instant::now(), classic_recovery_active: AtomicBool::new(false),
                 tier3 <- new_spinlock_irq!(None), tier3_event_work: AtomicU64::new(0),
+                tier3_recheck_work: AtomicU64::new(0),
                 kick_in_flight: AtomicU32::new(0), classic_last_fault_info: AtomicU64::new(0),
                 classic_last_fault_addr: AtomicU64::new(0),
                 classic_last_blamed_qid: AtomicI32::new(-1),
@@ -3958,6 +3970,7 @@ impl Firmware {
         store_ptr(&fw.feed_qos, shim::feed_qos_alloc(u32::from(spec.feed_floor_pct)));
         if spec.is_tier3() {
             add_work(&fw.tier3_event_work, tier3_event_work_cb)?;
+            add_dwork(&fw.tier3_recheck_work, tier3_recheck_work_cb)?;
             fw.boot_tier3(topo, &fw._asc, &fw._sgx)?;
         } else if spec.is_classic() {
             add_work(&fw.classic_reclaim_work, classic_reclaim_work_cb)?;
@@ -10634,7 +10647,7 @@ impl Firmware {
         shim::feed_qos_destroy(feed_qos);
         for dw in [
             &self.sksm_shrink_work, &self.sksm_scrub_work,
-            &self.channel_ack_work, &self.progress_watchdog,
+            &self.channel_ack_work, &self.progress_watchdog, &self.tier3_recheck_work,
         ] { shim::delayed_work_cancel(load_ptr(dw)); }
         let ww: *mut shim::WorkCtx = swap_ptr(&self.wedged_work);
         shim::work_disable(ww);
@@ -10809,7 +10822,8 @@ impl PinnedDrop for Firmware {
         self.shutdown();
         for dw in [
             &self.sksm_shrink_work, &self.sksm_scrub_work, &self.channel_ack_work,
-            &self.progress_watchdog, &self.m5_idle_work, &self.m5_thermal_work,
+            &self.progress_watchdog, &self.tier3_recheck_work,
+            &self.m5_idle_work, &self.m5_thermal_work,
             &self.classic_power_work, &self.classic_scrub_work, &self.classic_waiter_work,
         ] { shim::delayed_work_destroy(swap_ptr(dw)); }
         self.force_clear_pmp_gpu_busy();

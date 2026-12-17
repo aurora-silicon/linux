@@ -10838,6 +10838,43 @@ mod tests {
     }
 
     #[test]
+    fn test_tier3_compute_partial_wakeup_recheck() {
+        let mut g = v27_2_rt::Tier3CursorGate::new(1, 0);
+        checks!(!g.compute_outstanding());
+        // Two commands in one submission: stamps 2 and 3, cursor ordinals 2 and 3.
+        g.push_compute(2, 2);
+        g.push_compute(3, 3);
+        checks!(g.compute_outstanding());
+        // The only wakeup sees the first command retired and the second stamp absent.
+        // Nothing is pending an epilogue, so only the outstanding flight asks for a recheck.
+        eqs!(g.completed_compute(2, 2) => (2, false));
+        checks!(g.compute_outstanding());
+        // The stamp arrives without a notification, then the cursor.
+        eqs!(g.completed_compute(2, 3) => (2, true));
+        checks!(g.compute_outstanding());
+        eqs!(g.completed_compute(3, 3) => (3, false));
+        checks!(!g.compute_outstanding());
+        // A later batch that retires in one pass leaves nothing to recheck.
+        g.push_compute(4, 4);
+        g.push_compute(5, 5);
+        eqs!(g.completed_compute(5, 5) => (5, false));
+        checks!(!g.compute_outstanding());
+
+        // The recheck is armed only while healthy, outstanding and inside the
+        // hang window of the last progress.
+        let ms = 1_000_000u64;
+        checks!(
+            v27_2_rt::tier3_recheck_due(true, true, Some(100 * ms), 105 * ms, 10_000 * ms),
+            !v27_2_rt::tier3_recheck_due(true, false, Some(100 * ms), 105 * ms, 10_000 * ms),
+            !v27_2_rt::tier3_recheck_due(false, true, Some(100 * ms), 105 * ms, 10_000 * ms),
+            !v27_2_rt::tier3_recheck_due(true, true, None, 105 * ms, 10_000 * ms),
+            !v27_2_rt::tier3_recheck_due(true, true, Some(100 * ms), 10_100 * ms, 10_000 * ms),
+            v27_2_rt::tier3_recheck_due(true, true, Some(100 * ms), 10_099 * ms, 10_000 * ms),
+            v27_2_rt::tier3_recheck_due(true, true, Some(200 * ms), 100 * ms, 10_000 * ms)
+        );
+    }
+
+    #[test]
     fn test_g13_g14_v27_2_hw_tables_and_regmap() {
         use v27_2_hw::{
             lookup_v27_2_hw, populate_v27_2_regmap, V27_2_HW_CONFIGS, V27_2_MMIO_VA_BASE,
