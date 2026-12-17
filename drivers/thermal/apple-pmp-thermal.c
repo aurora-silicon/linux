@@ -559,7 +559,7 @@ static int apple_pmp_sample(bool cpus_idle)
 		break;
 	}
 	if (old_level != pmp_thermal.guard_level || old_reason != cooling->reason)
-		pr_info_ratelimited("apple-pmp-thermal: decision ns=%llu mc=%ld channel=%d error=%d previous_mc=%ld dt_ns=%llu projected_mc=%ld reason=%s hard=%d prediction=%u level=%u qos_error=%d\n",
+		pr_debug_ratelimited("apple-pmp-thermal: decision ns=%llu mc=%ld channel=%d error=%d previous_mc=%ld dt_ns=%llu projected_mc=%ld reason=%s hard=%d prediction=%u level=%u qos_error=%d\n",
 			snapshot.finished_ns, value, channel, ret, cooling->previous_mc,
 			cooling->dt_ns, cooling->projected_mc, reason, cooling->hard,
 			cooling->prediction, pmp_thermal.guard_level, guard_ret);

@@ -58,6 +58,8 @@ impl Exchange for AtomicBool {
 macro_rules! dev_err_ratelimited { ($($args:tt)*) => {} }
 macro_rules! dev_warn_ratelimited { ($($args:tt)*) => {} }
 macro_rules! dev_info_ratelimited { ($($args:tt)*) => {} }
+#[allow(unused_macros)]
+macro_rules! dev_dbg { ($($args:tt)*) => {} }
 
 const LATE_ATTACH_DELAY_MS: u32 = 10_000;
 const BRINGUP_PAUSE_STEP_MS: u32 = 100;
@@ -592,6 +594,8 @@ use std::ffi::CStr;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 macro_rules! dev_warn_ratelimited { ($($args:tt)*) => {} }
 macro_rules! dev_info_ratelimited { ($($args:tt)*) => {} }
+#[allow(unused_macros)]
+macro_rules! dev_dbg { ($($args:tt)*) => {} }
 
 const LIFT_WAIT_MS: u32 = 60_000;
 const LIFT_IRQ_WAIT_MS: u32 = 250;

@@ -3302,6 +3302,166 @@ int of_genpd_add_subdomains(struct device_node *np,
 }
 EXPORT_SYMBOL_GPL(of_genpd_add_subdomains);
 
+/*
+ * Unlink a subdomain link just created by of_genpd_attach_subdomains() during
+ * error unwind, even when @subdomain already has its own child subdomains or
+ * devices attached (which would cause pm_genpd_remove_subdomain() to refuse
+ * with -EBUSY).
+ */
+static void genpd_unlink_subdomain(struct generic_pm_domain *genpd,
+				   struct generic_pm_domain *subdomain)
+{
+	struct gpd_link *l, *link;
+
+	genpd_lock(subdomain);
+	genpd_lock_nested(genpd, SINGLE_DEPTH_NESTING);
+
+	list_for_each_entry_safe(link, l, &genpd->parent_links, parent_node) {
+		if (link->child != subdomain)
+			continue;
+
+		list_del(&link->parent_node);
+		list_del(&link->child_node);
+		kfree(link);
+		if (genpd_status_on(subdomain))
+			genpd_sd_counter_dec(genpd);
+		break;
+	}
+
+	genpd_unlock(genpd);
+	genpd_unlock(subdomain);
+}
+
+/**
+ * of_genpd_attach_subdomains - Attach multiple OF subdomains to a parent domain.
+ * @parent: Initialized parent PM domain (need not have an OF provider)
+ * @specs: Array of OF phandle args identifying the subdomains to attach
+ * @count: Number of entries in @specs
+ *
+ * Resolves every subdomain provider in @specs before creating any parent-child
+ * link, without requiring @parent to have registered an OF provider first.
+ * This lets drivers defer probe on missing subdomains before attaching any
+ * subdomain whose own children or devices would cause
+ * pm_genpd_remove_subdomain() to fail with -EBUSY on unwind, and avoids
+ * registering an OF provider before a deferred probe.
+ *
+ * When a subdomain provider is not found (-ENOENT), returns -ENODEV if the
+ * subdomain node is disabled and -EPROBE_DEFER otherwise. Uses all-or-nothing
+ * semantics: if linking fails partway through, every link created by this call
+ * is detached before returning.
+ *
+ * Returns 0 on success (or when @count is 0), or a negative error code.
+ */
+int of_genpd_attach_subdomains(struct generic_pm_domain *parent,
+			       const struct of_phandle_args *specs,
+			       unsigned int count)
+{
+	struct generic_pm_domain **subdomains;
+	unsigned int i, j;
+	int ret = 0;
+
+	if (!parent || (count && !specs))
+		return -EINVAL;
+	if (!count)
+		return 0;
+
+	if (!genpd_present(parent))
+		return -EINVAL;
+
+	subdomains = kmalloc_objs(*subdomains, count);
+	if (!subdomains)
+		return -ENOMEM;
+
+	mutex_lock(&gpd_list_lock);
+
+	for (i = 0; i < count; i++) {
+		struct generic_pm_domain *sd;
+
+		if (!specs[i].np) {
+			mutex_unlock(&gpd_list_lock);
+			kfree(subdomains);
+			return -EINVAL;
+		}
+
+		sd = genpd_get_from_provider(&specs[i]);
+		if (IS_ERR(sd)) {
+			ret = PTR_ERR(sd);
+			mutex_unlock(&gpd_list_lock);
+			if (ret == -ENOENT)
+				ret = of_device_is_available(specs[i].np) ?
+				      -EPROBE_DEFER : -ENODEV;
+			kfree(subdomains);
+			return ret;
+		}
+
+		if (sd == parent) {
+			ret = -EINVAL;
+			goto out_unlock;
+		}
+
+		if (!genpd_is_irq_safe(parent) && genpd_is_irq_safe(sd)) {
+			WARN(1, "Parent %s of subdomain %s must be IRQ safe\n",
+			     dev_name(&parent->dev), sd->name);
+			ret = -EINVAL;
+			goto out_unlock;
+		}
+
+		for (j = 0; j < i; j++) {
+			if (subdomains[j] == sd) {
+				ret = -EINVAL;
+				goto out_unlock;
+			}
+		}
+
+		subdomains[i] = sd;
+	}
+
+	for (i = 0; i < count; i++) {
+		ret = genpd_add_subdomain(parent, subdomains[i]);
+		if (ret) {
+			while (i--)
+				genpd_unlink_subdomain(parent, subdomains[i]);
+			break;
+		}
+	}
+
+out_unlock:
+	mutex_unlock(&gpd_list_lock);
+	kfree(subdomains);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(of_genpd_attach_subdomains);
+
+/**
+ * of_genpd_detach_subdomains - Detach multiple OF subdomains from a parent domain.
+ * @parent: Parent PM domain to detach subdomains from
+ * @specs: Array of OF phandle args identifying the subdomains to detach
+ * @count: Number of entries in @specs
+ */
+void of_genpd_detach_subdomains(struct generic_pm_domain *parent,
+				const struct of_phandle_args *specs,
+				unsigned int count)
+{
+	unsigned int i;
+
+	if (!parent || !specs || !count)
+		return;
+
+	mutex_lock(&gpd_list_lock);
+	for (i = 0; i < count; i++) {
+		struct generic_pm_domain *subdomain;
+
+		if (!specs[i].np)
+			continue;
+		subdomain = genpd_get_from_provider(&specs[i]);
+		if (IS_ERR(subdomain))
+			continue;
+		pm_genpd_remove_subdomain(parent, subdomain);
+	}
+	mutex_unlock(&gpd_list_lock);
+}
+EXPORT_SYMBOL_GPL(of_genpd_detach_subdomains);
+
 /**
  * of_genpd_remove_subdomain - Remove a subdomain from an I/O PM domain.
  * @parent_spec: OF phandle args to use for parent PM domain look-up
