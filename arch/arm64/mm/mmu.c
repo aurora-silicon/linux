@@ -1327,6 +1327,8 @@ void mark_rodata_ro(void)
 {
 	unsigned long section_size;
 
+	arm64_pgtable_late_init();
+
 	/*
 	 * mark .rodata as read only. Use __init_begin rather than __end_rodata
 	 * to cover NOTES and EXCEPTION_TABLE.

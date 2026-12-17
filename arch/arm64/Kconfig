@@ -2610,18 +2610,24 @@ config ARM64_APPLE_TEXT_PROTECT
 	  If unsure, say N.
 
 config ARM64_APPLE_GL2_PTMON
-	bool "Apple Silicon GL2 monitor register-level mediation backend"
+	bool "Apple Silicon GL2 monitor mediation backend"
 	depends on ARM64_APPLE_SPRR && TCG_APPLE_GL2_FTPM
 	depends on ARM64_VMSA_OPS
 	help
 	  Connect the arm64 VMSA register ops, pre-established secondary CPU
-	  start, and (when enabled) KVM VHE EL2 mediation interfaces to the
-	  resident GL2 monitor in the boot loader at register level.
+	  start, KVM VHE EL2 mediation, and (when booted in full mode with
+	  ARM64_PGTABLE_WRITE_HOOKS and ARM64_TEXT_PROTECT enabled) stage-1
+	  page-table and executable-text mediation to the resident GL2 monitor
+	  in the boot loader.
 
 	  Discovers the monitor from /firmware/gl2-ptmon and queries its active
 	  mode through GL2_PT_OP_VERSION and GL2_PT_OP_GET_CAPS. When the
 	  monitor is absent or disabled, registers nothing and leaves kernel
 	  behavior unchanged.
+
+	  Note: in full mode, executable EFI runtime mappings outside init_mm
+	  are refused (efivars/efibootmgr are unavailable) and kexec is
+	  disabled.
 
 	  If unsure, say N.
 
@@ -2634,8 +2640,9 @@ config ARM64_APPLE_GL2_PTMON_DEBUG
 	  activation from userspace on hardware without a serial console.
 
 	  Adds the kernel command-line parameters:
-	    - apple_gl2_ptmon.stop=probe|version|layout|arm
+	    - apple_gl2_ptmon.stop=probe|version|layout|adopt|arm|pre_init
 	    - apple_gl2_ptmon.arm=early|late_init|late
+	    - apple_gl2_ptmon.max_secondaries=N
 	  and the writable /sys/kernel/debug/apple_gl2_ptmon/arm trigger for
 	  arm=late mode (requires maxcpus=1).
 

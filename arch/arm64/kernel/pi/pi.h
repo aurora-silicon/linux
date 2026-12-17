@@ -25,6 +25,15 @@ extern pgd_t init_idmap_pg_dir[], init_idmap_pg_end[];
 extern pgd_t init_pg_dir[], init_pg_end[];
 
 void init_feature_override(u64 boot_status, const void *fdt, int chosen);
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON
+const char *pi_platform_pgtable_overrides(const void *fdt, int chosen);
+#else
+static inline const char *pi_platform_pgtable_overrides(const void *fdt,
+							int chosen)
+{
+	return NULL;
+}
+#endif
 u64 kaslr_early_init(void *fdt, int chosen);
 void relocate_kernel(u64 offset);
 int scs_patch(const u8 eh_frame[], int size, bool skip_dry_run);

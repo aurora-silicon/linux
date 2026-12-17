@@ -285,6 +285,8 @@ void arm64_pgtable_write_hooks_unregister(const struct arm64_pgtable_write_ops *
 int arm64_pgtable_request_reserved_va(size_t size, size_t align);
 void arm64_pgtable_reserve_early_va(void);
 unsigned long arm64_pgtable_reserved_va(size_t *size);
+int arm64_pgtable_register_late_init(void (*fn)(void));
+void arm64_pgtable_late_init(void);
 
 void __arm64_pgtable_write(ptval_t *slot, ptval_t val, int level);
 ptval_t __arm64_pgtable_xchg(ptval_t *slot, ptval_t val, int level);
@@ -760,6 +762,15 @@ arm64_pgtable_write_hooks_unregister(const struct arm64_pgtable_write_ops *ops)
 }
 
 static __always_inline void arm64_pgtable_apply_early_overrides(void)
+{
+}
+
+static __always_inline int arm64_pgtable_register_late_init(void (*fn)(void))
+{
+	return -EOPNOTSUPP;
+}
+
+static __always_inline void arm64_pgtable_late_init(void)
 {
 }
 

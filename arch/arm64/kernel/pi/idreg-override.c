@@ -527,6 +527,7 @@ void __init init_feature_override(u64 boot_status, const void *fdt,
 	static const char nosme[] __initconst = "arm64.nosme";
 	struct arm64_ftr_override *override;
 	const struct ftr_set_desc *reg;
+	const char *pgtable_ov;
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(regs); i++) {
@@ -546,6 +547,10 @@ void __init init_feature_override(u64 boot_status, const void *fdt,
 
 	if (apple_sme_without_sve(fdt))
 		__parse_cmdline(nosme, true);
+
+	pgtable_ov = pi_platform_pgtable_overrides(fdt, chosen);
+	if (pgtable_ov)
+		__parse_cmdline(pgtable_ov, true);
 
 	for (i = 0; i < ARRAY_SIZE(regs); i++) {
 		reg = prel64_pointer(regs[i].reg);

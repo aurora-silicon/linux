@@ -10,11 +10,20 @@
 #include <linux/jump_label.h>
 #include <linux/types.h>
 
-/* ABI v1.4+ constants matching Aura's src/gl2_ptmon_abi.h (up to v1.8) */
+/* ABI v1.4+ constants matching Aura's src/gl2_ptmon_abi.h (up to v1.13) */
 #define GL2_PT_ABI_MIN_VERSION		0x00010004U
 #define GL2_PT_ABI_V1_6			0x00010006U
 #define GL2_PT_ABI_V1_8			0x00010008U
+#define GL2_PT_ABI_V1_9			0x00010009U
+#define GL2_PT_ABI_V1_10		0x0001000AU
+#define GL2_PT_ABI_V1_11		0x0001000BU
+#define GL2_PT_ABI_V1_12		0x0001000CU
+#define GL2_PT_ABI_V1_13		0x0001000DU
+#define GL2_PT_ABI_FULL_MIN_VERSION	GL2_PT_ABI_V1_13
 #define GL2_PT_MAX_CPUS			32U
+#define GL2_PT_MAX_BATCH		32U
+#define GL2_PT_MAX_RANGE		512U
+#define GL2_PT_MAX_PATCH_WORDS		64U
 #define GL2_PT_DIAG_OP_SLOTS		32U
 #define GL2_PT_DIAG_MAGIC		0x474c3244U /* "GL2D" */
 #define GL2_PT_DIAG_RO_OFF		0x4000U
@@ -56,7 +65,7 @@
 #define GL2_PT_CRASH_F_FROM_GUARDED	BIT(1)
 #define GL2_PT_CRASH_F_INTACT_FRAME	BIT(2)
 
-/* Opcodes (0x0100..0x011D) */
+/* Opcodes (0x0100..0x011F, 0x0150; 0x0120..0x014F reserved for DMA) */
 #define GL2_PT_OP_BASE			0x0100ULL
 #define GL2_PT_OP_VERSION		0x0100ULL
 #define GL2_PT_OP_GET_CAPS		0x0101ULL
@@ -89,12 +98,20 @@
 #define GL2_PT_OP_GET_STATS		0x011CULL
 #define GL2_PT_OP_GET_LAST_ERR		0x011DULL
 #define GL2_PT_OP_SET_PANIC_ENTRY	0x011EULL
+#define GL2_PT_OP_PATCH_EXEC		0x011FULL
+#define GL2_PT_OP_SET_GUEST_VBAR	0x0150ULL
 
 /* Feature flags returned in x1 by GL2_PT_OP_VERSION */
+#define GL2_PT_FEAT_L2_BLOCKS		BIT_ULL(0)
+#define GL2_PT_FEAT_BATCH		BIT_ULL(1)
+#define GL2_PT_FEAT_XCHG		BIT_ULL(2)
+#define GL2_PT_FEAT_EXEC_APPROVE	BIT_ULL(3)
 #define GL2_PT_FEAT_READY		BIT_ULL(4)
 #define GL2_PT_FEAT_ACTIVE		BIT_ULL(5)
 #define GL2_PT_FEAT_LOCKED_EL1		BIT_ULL(6)
+#define GL2_PT_FEAT_EXEC_REVOKE		BIT_ULL(7)
 #define GL2_PT_FEAT_MON_TTBR0		BIT_ULL(8)
+#define GL2_PT_FEAT_PARK		BIT_ULL(9)
 #define GL2_PT_FEAT_ARM_GXF		BIT_ULL(10)
 #define GL2_PT_FEAT_REG_OPS		BIT_ULL(11)
 #define GL2_PT_FEAT_STAGE2		BIT_ULL(12)
@@ -102,10 +119,15 @@
 #define GL2_PT_FEAT_LOCKED_EL0		BIT_ULL(14)
 #define GL2_PT_FEAT_HCRX		BIT_ULL(15)
 #define GL2_PT_FEAT_ALT_GRANULES	BIT_ULL(16)
+#define GL2_PT_FEAT_WRITE_RANGE		BIT_ULL(17)
 #define GL2_PT_FEAT_AT_EXEC		BIT_ULL(18)
 #define GL2_PT_FEAT_REGS_MODE		BIT_ULL(19)
 #define GL2_PT_FEAT_DIAG		BIT_ULL(20)
 #define GL2_PT_FEAT_CRASH_REC		BIT_ULL(21)
+/* Bits 22..23 reserved for ABI v1.9 DMA isolation (DART/SART) */
+#define GL2_PT_FEAT_PATCH_EXEC		BIT_ULL(24)
+#define GL2_PT_FEAT_ADOPT_DIAG		BIT_ULL(25)
+#define GL2_PT_FEAT_GUEST_VBAR		BIT_ULL(26)
 
 /* Capability selectors for GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		0ULL
@@ -130,21 +152,68 @@
 #define GL2_PT_CAP_SCTLR_CLR_ONLY_MASK	19ULL
 #define GL2_PT_CAP_CRASH_RO_OFF		20ULL
 #define GL2_PT_CAP_CRASH_RO_SIZE	21ULL
+/* Capability keys 22..24 reserved for ABI v1.9 DMA isolation (DART/SART) */
+#define GL2_PT_CAP_MAX_PATCH_WORDS	25ULL
+#define GL2_PT_CAP_GUEST_VBAR_SLOTS	26ULL
 
 /* Monitor modes returned by GL2_PT_CAP_MODE */
 #define GL2_PT_MODE_OFF			0U
 #define GL2_PT_MODE_REGS		1U
 #define GL2_PT_MODE_FULL		2U
 
+/* Physical frame types for GL2_PT_OP_RETYPE */
+#define GL2_PT_FRAME_ORDINARY		0ULL
+#define GL2_PT_FRAME_PT			1ULL
+#define GL2_PT_FRAME_KERNEL_EXEC	2ULL
+#define GL2_PT_FRAME_MONITOR		3ULL
+#define GL2_PT_FRAME_S2_PT		4ULL
+#define GL2_PT_FRAME_USER_4K_PT		5ULL
+#define GL2_PT_FRAME_USER_64K_PT	6ULL
+
 /* GL2_PT_OP_SET_LAYOUT flags */
 #define GL2_PT_LAYOUT_USER_LVL_SHIFT	0U
 #define GL2_PT_LAYOUT_KERN_LVL_SHIFT	2U
 #define GL2_PT_LAYOUT_ASID_IN_TTBR1	BIT_ULL(4)
 
+/* GL2_PT_OP_ADOPT flags (x2) */
+#define GL2_PT_ADOPT_LEVEL_MASK		0x3ULL
+#define GL2_PT_ADOPT_KERNEL		BIT_ULL(2)
+#define GL2_PT_ADOPT_PIN_ROOT		BIT_ULL(3)
+#define GL2_PT_ADOPT_ALLOW_MONITOR_GL	BIT_ULL(4)
+
+/* GL2_PT_OP_RETYPE flags (x4) */
+#define GL2_PT_RETYPE_KERNEL		BIT_ULL(0)
+#define GL2_PT_RETYPE_IS_ROOT		BIT_ULL(1)
+
+/* GL2_PT_OP_WRITE_RANGE modes (x5[15:8]) and accumulated return bits (x1) */
+#define GL2_PT_RANGE_SET		0ULL
+#define GL2_PT_RANGE_CLEAR		1ULL
+#define GL2_PT_RANGE_CHPROT		2ULL
+#define GL2_PT_RANGE_LEVEL_MASK		0x3ULL
+#define GL2_PT_RANGE_MODE_SHIFT		8U
+#define GL2_PT_RANGE_ACC_AF		BIT_ULL(0)
+#define GL2_PT_RANGE_ACC_DIRTY		BIT_ULL(1)
+#define GL2_PT_RANGE_ACC_DBM		BIT_ULL(2)
+#define GL2_PT_RANGE_ACC_CNT_SHIFT	32U
+
+/* GL2_PT_OP_PATCH_EXEC flags (x4, ABI v1.11) */
+#define GL2_PT_PATCH_F_RANGE		BIT_ULL(0)
+#define GL2_PT_PATCH_F_FILL		BIT_ULL(1)
+#define GL2_PT_PATCH_F_LITERAL64	BIT_ULL(2)
+
 /* GL2_PT_OP_SWITCH_USER_ROOT x2 flags */
 #define GL2_PT_SWITCH_ASID_MASK		0xFFFFULL
 #define GL2_PT_SWITCH_F_CNP		BIT_ULL(16)
 #define GL2_PT_SWITCH_F_TCR_MASK	BIT_ULL(17)
+
+/* GL2_PT_OP_PREPARE_SLEEP x1 flags (ABI v1.10) */
+#define GL2_PT_SLEEP_F_DISABLE_DCACHE	BIT_ULL(0)
+#define GL2_PT_SLEEP_F_ABORT		BIT_ULL(1)
+
+/* GL2_PT_OP_ENTER_GUEST_CTX guest VBAR slot selector (x2[2:1], ABI v1.13) */
+#define GL2_PT_MAX_GUEST_VBAR_SLOTS	4U
+#define GL2_PT_ENTER_VBAR_SLOT_SHIFT	1U
+#define GL2_PT_ENTER_VBAR_SLOT_MASK	(0x3ULL << GL2_PT_ENTER_VBAR_SLOT_SHIFT)
 
 /* GL2_PT_OP_LEAVE_GUEST_CTX x1 flags */
 #define GL2_PT_LEAVE_UNPIN_S2		BIT_ULL(0)
@@ -160,6 +229,9 @@
 #define GL2_PT_S2_TLBI_F_LEAF		BIT_ULL(0)
 #define GL2_PT_S2_TLBI_F_SKIP_S1	BIT_ULL(1)
 #define GL2_PT_S2_TLBI_MAX_PAGES	512U
+#define GL2_PT_S2_TLBI_OP_MASK		0xFFULL
+#define GL2_PT_S2_TLBI_OP_HAS_VTCR	BIT_ULL(31) /* ABI v1.10 */
+#define GL2_PT_S2_TLBI_VTCR_SHIFT	32U
 
 /* Sub-op selectors for GL2_PT_S2_TLBI_S1E2 (x5) */
 #define GL2_PT_S1E2_TLBI_VMALLE1IS	0ULL
@@ -194,6 +266,30 @@
 #define GL2_PT_ERR_INFO_SEQ		3ULL
 #define GL2_PT_ERR_INFO_CODE		4ULL
 #define GL2_PT_ERR_INFO_OP		5ULL
+#define GL2_PT_ERR_INFO_ADOPT_PA	6ULL
+#define GL2_PT_ERR_INFO_ADOPT_VA	7ULL
+#define GL2_PT_ERR_INFO_ADOPT_RULE	8ULL
+#define GL2_PT_ERR_INFO_ADOPT_INSN	9ULL
+#define GL2_PT_ERR_INFO_ADOPT_PTE	10ULL
+
+#define GL2_PT_ADOPT_REASON_NONE	0U
+#define GL2_PT_ADOPT_REASON_PRECOND	1U
+#define GL2_PT_ADOPT_REASON_MONITOR_WIN	2U
+#define GL2_PT_ADOPT_REASON_TABLE_ATTR	3U
+#define GL2_PT_ADOPT_REASON_TABLE_CLAIM	4U
+#define GL2_PT_ADOPT_REASON_LEAF_GEOM	5U
+#define GL2_PT_ADOPT_REASON_LEAF_WX	6U
+#define GL2_PT_ADOPT_REASON_LEAF_FRAME	7U
+#define GL2_PT_ADOPT_REASON_FORBID_INSN	8U
+
+struct gl2_pt_batch_entry {
+	u64 table_pa;
+	u64 new_pte;
+	u32 index;
+	u32 expected_level;
+};
+
+static_assert(sizeof(struct gl2_pt_batch_entry) == 24);
 
 struct gl2_pt_cpu_start_req {
 	u64 kernel_root_pa;
@@ -285,6 +381,11 @@ static_assert(offsetof(struct gl2_pt_crash_record, spsr_gl1) == 0x50);
 struct apple_gl2_ptmon_kstats {
 	u64 op_counts[GL2_PT_DIAG_OP_SLOTS];
 	u64 op_errors[GL2_PT_DIAG_OP_SLOTS];
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+	u64 op_ticks[GL2_PT_DIAG_OP_SLOTS];
+	u64 op_max_ticks[GL2_PT_DIAG_OP_SLOTS];
+	u64 total_ticks;
+#endif
 	u64 total_calls;
 	u64 total_errors;
 };
@@ -306,6 +407,7 @@ enum apple_gl2_ptmon_stage {
 	APPLE_GL2_PTMON_STAGE_VERSION,
 	APPLE_GL2_PTMON_STAGE_CAPS,
 	APPLE_GL2_PTMON_STAGE_LAYOUT,
+	APPLE_GL2_PTMON_STAGE_ADOPT,
 	APPLE_GL2_PTMON_STAGE_ARM,
 	APPLE_GL2_PTMON_STAGE_ACTIVE,
 };
@@ -316,6 +418,7 @@ enum apple_gl2_ptmon_step_id {
 	PTMON_STEP_VERSION,
 	PTMON_STEP_GET_CAPS,
 	PTMON_STEP_SET_LAYOUT,
+	PTMON_STEP_ADOPT,
 	PTMON_STEP_SET_PANIC_ENTRY,
 	PTMON_STEP_ARM_CPU,
 	PTMON_STEP_REGISTER,
@@ -366,9 +469,40 @@ struct apple_gl2_ptmon_cpu_vmsa_sample {
 	bool mm_is_init;
 };
 
+struct apple_gl2_ptmon_boot_refusal {
+	bool valid;
+	const char *step;
+	s64 rc;
+	u64 detail;
+	bool has_mon_err;
+	s64 mon_err;
+	u64 mon_op;
+	u64 mon_arg0;
+	u64 mon_arg1;
+	bool has_adopt_diag;
+	u32 adopt_reason;
+	u32 adopt_level;
+	u32 adopt_rule;
+	u32 adopt_insn;
+	u64 adopt_pa;
+	u64 adopt_va;
+	u64 adopt_pte;
+};
+
+struct apple_gl2_ptmon_sleep_stats {
+	u64 entries;
+	u64 wakes;
+	u64 last_wake_reset_status;
+	u64 last_wake_mpidr;
+	s64 last_sleep_rc;
+	s64 last_wake_ping_rc;
+	bool wake_rearm_failed;
+};
+
 struct apple_gl2_ptmon_trace {
 	enum apple_gl2_ptmon_stage reached;
 	const char *stop_reason;
+	struct apple_gl2_ptmon_boot_refusal boot_refusal;
 	struct apple_gl2_ptmon_step steps[PTMON_STEP_COUNT];
 	struct apple_gl2_ptmon_selfcheck selfcheck;
 };
@@ -399,6 +533,7 @@ void apple_gl2_ptmon_read_last_refusal(struct apple_gl2_ptmon_refusal *out);
 const char *apple_gl2_ptmon_op_name(u32 slot);
 const char *apple_gl2_ptmon_vec_name(u32 vector_slot);
 const char *apple_gl2_ptmon_abort_name(u32 check_failed);
+const char *apple_gl2_ptmon_adopt_reason_name(u32 reason);
 const char *apple_gl2_ptmon_reset_st_name(u32 status_byte);
 const struct apple_gl2_ptmon_trace *apple_gl2_ptmon_get_trace(void);
 const char *apple_gl2_ptmon_stage_name(enum apple_gl2_ptmon_stage stage);
@@ -406,29 +541,165 @@ const char *apple_gl2_ptmon_step_name(enum apple_gl2_ptmon_step_id step);
 int apple_gl2_ptmon_sample_cpu_vmsa(unsigned int cpu,
 				    struct apple_gl2_ptmon_cpu_vmsa_sample *out);
 
+struct apple_gl2_pgtable_stats {
+	u64 write_entry_calls;
+	u64 xchg_entry_calls;
+	u64 cmpxchg_entry_calls;
+	u64 write_range_calls;
+	u64 write_range_entries;
+	u64 clear_range_calls;
+	u64 clear_range_entries;
+	u64 wrprotect_range_calls;
+	u64 wrprotect_range_entries;
+	u64 write_batch_calls;
+	u64 write_batch_entries;
+	u64 write_batch_range_coalesced;
+	u64 write_batch_mon_batches;
+	u64 clear_batch_calls;
+	u64 clear_batch_entries;
+	u64 clear_batch_range_calls;
+	u64 clear_batch_xchg_fallbacks;
+	u64 table_alloc_calls;
+	u64 table_free_calls;
+	u64 approve_exec_calls;
+	u64 approve_exec_pages;
+	u64 revoke_exec_calls;
+	u64 revoke_exec_pages;
+	u64 patch_exec_calls;
+	u64 patch_exec_words;
+	u64 nx_skipped_patches;
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+	u64 lin_prot_walk_ticks;
+	u64 lin_prot_mon_ticks;
+	u64 lin_tlbi_ticks;
+	u64 lin_tlbi_calls;
+	u64 table_alloc_retype_ticks;
+	u64 table_free_retype_ticks;
+	u64 write_batch_total_ticks;
+	u64 write_batch_mon_ticks;
+	u64 clear_batch_total_ticks;
+	u64 clear_batch_mon_ticks;
+#endif
+};
+
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+#define __ptmon_init
+#else
+#define __ptmon_init	__init
+#endif
+
+int __ptmon_init apple_gl2_pgtable_full_activate(u32 kern_lvl, u32 user_lvl,
+						 u64 features,
+						 phys_addr_t *res_4k_pa,
+						 phys_addr_t *res_64k_pa,
+						 s64 *adopt_rc_out,
+						 u64 *adopt_detail_out);
+bool apple_gl2_pgtable_is_adopted(void);
+void apple_gl2_pgtable_set_linear_prot(phys_addr_t pa, unsigned int npages,
+				       bool ro, unsigned long caller);
+void apple_gl2_pgtable_read_stats(struct apple_gl2_pgtable_stats *total);
+
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+enum apple_gl2_ptmon_we_kind {
+	PTMON_WE_DIRECT = 0,
+	PTMON_WE_BATCH1,
+	PTMON_WE_LIN_RO,
+	PTMON_WE_LIN_RW,
+	PTMON_WE_NR_KINDS,
+};
+
+struct apple_gl2_ptmon_we_site {
+	unsigned long ip;
+	u64 calls;
+	u64 ticks;
+	s8 level;
+	u8 kind;
+};
+
+struct apple_gl2_ptmon_we_snapshot {
+	unsigned int nr;
+	unsigned int cap;
+	u64 total_calls;
+	u64 total_ticks;
+	u64 overflow_calls;
+	u64 overflow_ticks;
+	u64 kind_calls[PTMON_WE_NR_KINDS];
+	u64 kind_ticks[PTMON_WE_NR_KINDS];
+	struct apple_gl2_ptmon_we_site *sites;
+};
+
 const char *apple_gl2_ptmon_stop_stage_name(void);
 const char *apple_gl2_ptmon_arm_mode_name(void);
+const char *apple_gl2_ptmon_adopt_mode_name(void);
+const char *apple_gl2_ptmon_on_refuse_name(void);
+bool apple_gl2_ptmon_on_refuse_continue(void);
+bool apple_gl2_ptmon_stop_is_adopt(void);
 int apple_gl2_ptmon_max_secondaries(void);
 u64 apple_gl2_ptmon_ttbr0_mismatches(void);
 u64 apple_gl2_ptmon_tcr_mismatches(void);
 int apple_gl2_ptmon_late_arm(void);
+bool apple_gl2_ptmon_is_late_adopt_pending(void);
+void apple_gl2_ptmon_late_adopt(void);
+void apple_gl2_ptmon_reset_kstats(void);
+void apple_gl2_pgtable_reset_stats(void);
+void apple_gl2_pgtable_read_we_sites(struct apple_gl2_ptmon_we_snapshot *snap);
+#else
+static inline bool apple_gl2_ptmon_on_refuse_continue(void)
+{
+	return false;
+}
+
+static inline bool apple_gl2_ptmon_stop_is_adopt(void)
+{
+	return false;
+}
+
+static inline bool apple_gl2_ptmon_is_late_adopt_pending(void)
+{
+	return false;
+}
+
+static inline void apple_gl2_ptmon_late_adopt(void)
+{
+}
 #endif
 
 #ifdef CONFIG_KVM_ARM_HYP_MEDIATION
 int __init apple_gl2_kvm_mon_register(void);
+void __ptmon_init apple_gl2_kvm_register_guest_vbars(void);
 #else
 static inline int __init apple_gl2_kvm_mon_register(void)
 {
 	return 0;
 }
+
+static inline void __ptmon_init apple_gl2_kvm_register_guest_vbars(void)
+{
+}
 #endif
+
+struct spin_table_power_ops;
+struct cpumask;
 
 int apple_gl2_ptmon_set_user_perm(u64 perm);
 int apple_gl2_ptmon_set_cpu_start(unsigned int cpu,
 				  const struct gl2_pt_cpu_start_req *req);
-int apple_gl2_ptmon_prepare_sleep(void);
+void apple_gl2_ptmon_read_sleep_stats(unsigned int cpu,
+				      struct apple_gl2_ptmon_sleep_stats *out);
+void apple_gl2_ptmon_log_resume_summary(void);
+int apple_gl2_ptmon_set_power_ops(const struct spin_table_power_ops *ops);
+int apple_gl2_ptmon_hold_parked(void);
+void apple_gl2_ptmon_unhold_parked(void);
+int apple_gl2_ptmon_stop_parked(void);
+void apple_gl2_ptmon_release_stopped(void);
+void apple_gl2_ptmon_release_cpus(const struct cpumask *cpus);
+void apple_gl2_ptmon_stop_finished(void);
+bool apple_gl2_ptmon_cpu_tracked_off(unsigned int cpu);
+bool apple_gl2_ptmon_devmem_allowed(phys_addr_t pa);
 #else
+struct spin_table_power_ops;
+struct cpumask;
+
 static __always_inline bool apple_gl2_ptmon_active(void)
 {
 	return false;
@@ -445,9 +716,44 @@ static inline int apple_gl2_ptmon_set_cpu_start(unsigned int cpu,
 	return -EOPNOTSUPP;
 }
 
-static inline int apple_gl2_ptmon_prepare_sleep(void)
+static inline void apple_gl2_ptmon_log_resume_summary(void)
+{
+}
+
+static inline int apple_gl2_ptmon_set_power_ops(const struct spin_table_power_ops *ops)
 {
 	return -EOPNOTSUPP;
+}
+
+static inline int apple_gl2_ptmon_hold_parked(void)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void apple_gl2_ptmon_unhold_parked(void)
+{
+}
+
+static inline int apple_gl2_ptmon_stop_parked(void)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void apple_gl2_ptmon_release_stopped(void)
+{
+}
+
+static inline void apple_gl2_ptmon_release_cpus(const struct cpumask *cpus)
+{
+}
+
+static inline void apple_gl2_ptmon_stop_finished(void)
+{
+}
+
+static inline bool apple_gl2_ptmon_cpu_tracked_off(unsigned int cpu)
+{
+	return false;
 }
 #endif /* CONFIG_ARM64_APPLE_GL2_PTMON */
 
