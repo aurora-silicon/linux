@@ -208,6 +208,7 @@ struct iomfb_m4 {
 	/* The realtime bandwidth mailbox from the DT (0: none), see dcp_m4_bw_mailbox() */
 	u64 bw_mailbox;
 	struct delayed_work backlight_work;
+	bool bl_enable_resend;
 	/* When the last frame or CTM swap completed (dcp->lock); 0 before the first */
 	ktime_t last_flip;
 	void __iomem *coproc;
@@ -365,6 +366,12 @@ struct iomfb_m4 {
 	bool ext_catalog_open;
 	struct dcp_timing_id ext_pref[8];
 	unsigned int ext_pref_count;
+	/*
+	 * Its backlight, and the level chosen for this output in nits (-1 before
+	 * one is), which stays for the next sink; also under ext_modes_lock
+	 */
+	struct dcp_display_backlight ext_bl;
+	int ext_bl_level;
 	/* what iomfb_m4_ext_get_modes() last logged */
 	unsigned int ext_logged_modes, ext_logged_link;
 	int ext_logged_pick;
@@ -404,6 +411,8 @@ static void dcp_m4_runtime_wake(struct iomfb_m4 *dcp);
 struct dcp_m4_runtime;
 static void dcp_m4_ext_async_work(struct work_struct *work);
 static int dcp_m4_set_power_state(struct iomfb_m4 *dcp, bool on);
+static void iomfb_m4_backlight_kick(struct apple_dcp *owner);
+static void iomfb_m4_backlight_kick_defer(struct apple_dcp *owner);
 static int iomfb_m4_power_gate(struct iomfb_m4 *dcp);
 static int iomfb_m4_power_ungate(struct iomfb_m4 *dcp);
 static void iomfb_m4_gate_work(struct work_struct *work);
@@ -1178,6 +1187,8 @@ struct dcp_m4_runtime {
 	u32 ext_orphan_start;
 	/* The last DRM enable failed: no frame until one succeeds */
 	bool ext_mode_stale;
+	/* The backlight level last sent since the enable (0: none) */
+	u32 ext_bl_sent;
 	int ext_swap_surface;
 	int ext_front;
 	u32 ext_buf_lost[2];
@@ -1324,13 +1335,16 @@ static int dcp_m4_runtime_call(void *cookie, unsigned int method, bool remote,
  * An external DCP's sink description arrives as properties: chunked ones
  * (D127 start, D128 chunks, D129 end with the name), strings (D567) and
  * 4 KiB dictionaries (D552/D561). They are stored as on the internal DCP;
- * the sink's timing catalog (TimingElements, PreferredTimingElements) is
- * taken from them for its DRM connector.
+ * the sink's timing catalog (TimingElements, PreferredTimingElements) and its
+ * backlight (DisplayAttributes) are taken from them for its DRM connector.
  */
 static bool dcp_m4_ext_cache_modes(struct iomfb_m4 *dcp, const void *blob, u32 size, int gen);
 static bool dcp_m4_ext_cache_preferred(struct iomfb_m4 *dcp, const void *blob, u32 size,
 				       int gen);
+static bool dcp_m4_ext_cache_backlight(struct iomfb_m4 *dcp, const void *blob, u32 size,
+				       int gen);
 static void dcp_m4_ext_sink_gone(struct iomfb_m4 *dcp, bool route);
+static u32 dcp_m4_ext_backlight_nits(struct iomfb_m4 *dcp);
 
 static void dcp_m4_ext_property(struct dcp_m4_runtime *r, unsigned int method,
 				const u8 *in)
@@ -1373,6 +1387,12 @@ static void dcp_m4_ext_property(struct dcp_m4_runtime *r, unsigned int method,
 		    dcp_m4_ext_cache_preferred(dcp, props->raw[slot].data, props->raw[slot].size,
 					       gen))
 			t8132_ext_drm_hotplug(dcp->dev);
+		/* The connector's backlight device. */
+		if (slot >= 0 && !strcmp(props->raw[slot].name, "DisplayAttributes") &&
+		    props->raw[slot].data &&
+		    dcp_m4_ext_cache_backlight(dcp, props->raw[slot].data, props->raw[slot].size,
+					       gen))
+			t8132_ext_drm_backlight(dcp->dev);
 		break;
 	}
 }
@@ -1632,6 +1652,35 @@ static int dcp_m4_runtime_bandwidth(void *cookie, void *output)
 	return 0;
 }
 
+static int dcp_m4_runtime_backlight_enable(void *cookie, bool enabled)
+{
+	struct dcp_m4_runtime *r = cookie;
+	struct iomfb_m4 *dcp = r->dcp;
+
+	if (dcp->external || !dcp->owner || !enabled)
+		return 0;
+	WRITE_ONCE(dcp->owner->edr_bl_off, false);
+	if (dcp_has_panel(dcp->owner)) {
+		int ret = dcp_backlight_try_resend(dcp->owner);
+
+		if (ret > 0) {
+			iomfb_m4_backlight_kick_defer(dcp->owner);
+		} else if (ret == -EBUSY) {
+			WRITE_ONCE(dcp->bl_enable_resend, true);
+			/*
+			 * Re-check in case dcp_backlight_complete() finished
+			 * before bl_enable_resend became visible.
+			 */
+			smp_mb();
+			if (dcp_backlight_try_resend(dcp->owner) > 0) {
+				WRITE_ONCE(dcp->bl_enable_resend, false);
+				iomfb_m4_backlight_kick_defer(dcp->owner);
+			}
+		}
+	}
+	return 0;
+}
+
 static const struct dcp_m4_callback_ops dcp_m4_runtime_ops = {
 	.call = dcp_m4_runtime_call,
 	.property = dcp_m4_runtime_property,
@@ -1640,6 +1689,7 @@ static const struct dcp_m4_callback_ops dcp_m4_runtime_ops = {
 	.swap_done = dcp_m4_runtime_swap_done,
 	.idle = dcp_m4_runtime_idle_cache,
 	.bandwidth = dcp_m4_runtime_bandwidth,
+	.backlight_enable = dcp_m4_runtime_backlight_enable,
 };
 
 static void dcp_m4_runtime_bad_word(struct dcp_m4_runtime *r, u64 word, int error)
@@ -2406,6 +2456,8 @@ struct dcp_m4_edr_plan {
 	bool active;
 	bool tag_pq;
 	bool encode;
+	bool clear_edr;
+	bool clear_restart;
 	bool set_headroom;
 	bool set_limit;
 	u32 bri_nits;
@@ -2430,7 +2482,7 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
 	if (dcp->external || !owner)
 		return;
 	output_edr = READ_ONCE(owner->output_edr);
-	if (!output_edr && !owner->edr_hm)
+	if (!output_edr && !owner->edr_hm && !owner->edr_sent)
 		return;
 
 	peak = READ_ONCE(owner->panel.peak_nits);
@@ -2444,9 +2496,40 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
 	plan->next_sdr = owner->edr_sdr;
 	plan->next_sent = owner->edr_sent;
 
+	/*
+	 * Power-off clear swap: wind raised EDR scale and headroom down to 1.0
+	 * without setting BL_UPDATE or BL_NITS, and preserve any pending
+	 * restart for the first lit present after wake.
+	 */
+	if (!has_frame) {
+		if (owner->edr_hm > DCP_EDR_UNITY || owner->edr_sent) {
+			plan->clear_edr = true;
+			plan->next_hm = 0;
+			plan->next_sent = false;
+		}
+		return;
+	}
+
 	sdr = carries ? nits : fallback_sdr;
 	if (!sdr)
 		return;
+	/*
+	 * After a power-off, hold EDR at 1.0 (SDR white, scale 1/1, headroom
+	 * 1/1) until D594 reports the backlight gate enabled (edr_bl_off
+	 * cleared), keeping edr_restart armed so the first present after D594
+	 * ramps normally from 1.0.
+	 */
+	if (restart && READ_ONCE(owner->edr_bl_off)) {
+		plan->encode = true;
+		plan->bri_nits = sdr;
+		plan->scale_f64 = dcp_binary64_ratio(1, 1);
+		plan->set_headroom = true;
+		plan->headroom_f64 = dcp_binary64_ratio(1, 1);
+		plan->next_sdr = sdr;
+		plan->next_hm = output_edr ? DCP_EDR_UNITY : 0;
+		plan->next_sent = false;
+		return;
+	}
 	if (output_edr)
 		target = dcp_edr_target(peak, sdr, owner->panel.edr_ceiling);
 	if (restart && output_edr) {
@@ -2463,6 +2546,7 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
 		bri = min(bri, peak);
 
 	plan->encode = true;
+	plan->clear_restart = true;
 	plan->bri_nits = bri;
 	plan->scale_f64 = dcp_binary64_ratio(DCP_EDR_UNITY, next);
 	if (output_edr) {
@@ -2503,6 +2587,7 @@ static int dcp_m4_runtime_swap_submit(struct dcp_m4_runtime *r, bool primary,
 	/* The link this swap is for, and whether only its D590 was missing */
 	int link_gen = ext ? atomic_read(&r->ext_link_gen) : 0;
 	bool d590_missing = false;
+	u32 bl_nits = 0;
 	u8 *input;
 	u32 id;
 	u64 word;
@@ -2568,6 +2653,12 @@ static int dcp_m4_runtime_swap_submit(struct dcp_m4_runtime *r, bool primary,
 		ret = dcp_m4_swap_encode_on(input, DCP_M4_SWAP_SIZE, id, primary, frame, upper,
 					    keep, (edr && edr->encode) ? false : brightness_change,
 					    (edr && edr->encode) ? 0 : nits, check, width, height);
+	/* The backlight level, with a frame, when it changed or after an enable. */
+	if (!ret && ext && primary && frame) {
+		bl_nits = dcp_m4_ext_backlight_nits(dcp);
+		if (bl_nits && bl_nits != r->ext_bl_sent)
+			dcp_m4_swap_set_nits(input, bl_nits);
+	}
 	if (!ret && ext)
 		dcp_m4_swap_set_colorspace(input, primary && frame, upper,
 					   READ_ONCE(dcp->ext_colorspace));
@@ -2582,6 +2673,8 @@ static int dcp_m4_runtime_swap_submit(struct dcp_m4_runtime *r, bool primary,
 			dcp_m4_swap_set_edr(input, edr->bri_nits, edr->scale_f64,
 					    edr->set_headroom, edr->headroom_f64,
 					    edr->set_limit, edr->limit_f64);
+		else if (edr->clear_edr)
+			dcp_m4_swap_clear_edr(input);
 	}
 	if (!ret && intent)
 		dcp_m4_swap_set_intent(input, intent, surface_id);
@@ -2601,6 +2694,8 @@ static int dcp_m4_runtime_swap_submit(struct dcp_m4_runtime *r, bool primary,
 					 submitted, sizeof(submitted));
 	if (!ret)
 		ret = dcp_m4_swap_record_reply(&r->swap, submitted, sizeof(submitted));
+	if (!ret && bl_nits)
+		r->ext_bl_sent = bl_nits;
 	/*
 	 * A direct swap does not wait for its D590: it joins the swaps in flight
 	 * and is tracked there (r->swap may begin the next one) until its D590,
@@ -3124,6 +3219,7 @@ int iomfb_m4_init(struct apple_dcp *owner)
 	INIT_DELAYED_WORK(&dcp->gate_work, iomfb_m4_gate_work);
 	INIT_DELAYED_WORK(&dcp->ext_idle_work, iomfb_m4_ext_idle_work);
 	INIT_DELAYED_WORK(&dcp->ext_edid_retry, iomfb_m4_ext_edid_retry_work);
+	dcp->ext_bl_level = -1;
 	if (!request_mem_region(res->start, resource_size(res), dev_name(dev))) {
 		ret = -EBUSY;
 		goto release;
@@ -3507,12 +3603,13 @@ int iomfb_m4_ext_detect(struct apple_dcp *owner)
 
 /*
  * The sink's modes for its DRM connector: the cached 8-bpc RGB SDR timings that
- * fit the DPTX link at 24 bits per pixel, when the link rate and lane count
- * are known (8b/10b coding); the firmware's own judgement is in the colour
- * elements it marks unsafe or DSC-only, which are never used. The preferred
- * one is the highest refresh rate at the sink's native size that fits, else
- * the largest sink-preferred timing that fits, both at 50 Hz or more (see
- * dcp_m4_ext_pick_preferred()), else 1920x1080 at 60 Hz (else the first).
+ * the host can scan out and that fit the DPTX link at 24 bits per pixel, when
+ * the link rate and lane count are known (8b/10b coding); the firmware's own
+ * judgement is in the colour elements it marks unsafe or DSC-only, which are
+ * never used. The preferred one is the highest refresh rate at the sink's
+ * native size that fits, else the largest sink-preferred timing that fits,
+ * both at 50 Hz or more (see dcp_m4_ext_pick_preferred()), else 1920x1080 at
+ * 60 Hz (else the first).
  * Takes ext_modes_lock only, never the session.
  */
 /* The DPTX link's capacity in kbit/s at 8b/10b, 0 while not known. */
@@ -3529,18 +3626,22 @@ static u64 dcp_m4_ext_capacity(struct apple_dcp *owner)
 }
 
 /*
- * Whether a cached mode fits the link: at 24 bpp uncompressed, at 8 bpp (the
- * lowest DSC target) with a colour that needs DSC, whose rate the firmware
- * picks itself.
+ * Whether a cached mode can be shown: no larger than the host can scan out
+ * (DCP_M4_EXT_MAX_WIDTH x DCP_M4_EXT_MAX_HEIGHT), and within the link: at
+ * 24 bpp uncompressed, at 8 bpp (the lowest DSC target) with a colour that
+ * needs DSC, whose rate the firmware picks itself.
  */
 static bool dcp_m4_ext_fits(const struct iomfb_m4_ext_mode *e, u64 capacity)
 {
+	if (!dcp_m4_ext_size_ok(e->mode.hdisplay, e->mode.vdisplay))
+		return false;
 	return !capacity || (u64)e->mode.clock * (e->dsc ? 8 : 24) <= capacity;
 }
 
 /*
  * The firmware's IDs of a mode iomfb_m4_ext_get_modes()
- * offered: -ENOENT for any other mode, -ENOSPC for one over the link.
+ * offered: -ENOENT for any other mode, -ENOSPC for one over the link or
+ * larger than the host can scan out.
  */
 int iomfb_m4_ext_mode_ids(struct apple_dcp *owner, const struct drm_display_mode *mode,
 			  struct iomfb_m4_ext_ids *ids)
@@ -3670,7 +3771,7 @@ static int dcp_m4_ext_pick_preferred(struct iomfb_m4 *dcp, u64 capacity, const c
 			best = i;
 	}
 	if (best >= 0)
-		*why = "the native size is over the link: the largest preferred timing within it";
+		*why = "the native size does not fit: the largest preferred timing that does";
 	return best;
 }
 
@@ -3723,7 +3824,7 @@ int iomfb_m4_ext_get_modes(struct apple_dcp *owner, struct drm_connector *connec
 		dcp->ext_logged_modes = added << 16 | skipped;
 		dcp->ext_logged_link = lanes << 16 | rate;
 		dcp->ext_logged_pick = pick;
-		dev_dbg(dcp->dev, "modes: %u of %u (%u over link %u x %u Mbit/s)%s; preferred %ux%u@%d Hz, %d kHz (%s)\n",
+		dev_dbg(dcp->dev, "modes: %u of %u (%u over the scanout or link %u x %u Mbit/s)%s; preferred %ux%u@%d Hz, %d kHz (%s)\n",
 			added, total, skipped, lanes, rate * 270,
 			capacity ? "" : ", link not known: not checked",
 			p ? p->hdisplay : 0, p ? p->vdisplay : 0, p ? drm_mode_vrefresh(p) : 0,
@@ -3992,8 +4093,12 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
 					    edr.active ? &edr : NULL);
 	if (!prepared)
 		dcp_backlight_complete(dcp->owner, present.sequence, !ret);
+	if (xchg(&dcp->bl_enable_resend, false) && !ret &&
+	    dcp_has_panel(dcp->owner) &&
+	    dcp_backlight_try_resend(dcp->owner) > 0)
+		iomfb_m4_backlight_kick_defer(dcp->owner);
 	if (!ret && edr.active) {
-		if (edr.encode)
+		if (edr.clear_restart)
 			dcp->owner->edr_restart = false;
 		dcp->owner->edr_hm = edr.next_hm;
 		dcp->owner->edr_sdr = edr.next_sdr;
@@ -4018,6 +4123,18 @@ static void iomfb_m4_matrix_lost(struct iomfb_m4 *dcp)
 		dcp->ctm_pending = true;
 	if (dcp->adapt_active)
 		dcp->adapt_pending = true;
+}
+
+static void iomfb_m4_panel_power_off(struct iomfb_m4 *dcp)
+{
+	iomfb_m4_matrix_lost(dcp);
+	if (!dcp->external && dcp->owner) {
+		dcp->owner->edr_restart = true;
+		dcp->owner->edr_ramping = false;
+		WRITE_ONCE(dcp->owner->edr_bl_off, true);
+		WRITE_ONCE(dcp->bl_enable_resend, false);
+		dcp_backlight_reset_resend(dcp->owner);
+	}
 }
 
 /*
@@ -4468,11 +4585,8 @@ static int dcp_m4_set_power_state(struct iomfb_m4 *dcp, bool on)
 		dcp_m4_failed(dcp, ret);
 	}
 	/* The firmware may lose the panel's matrix and EDR state with the display off. */
-	if (!ret && !on) {
-		iomfb_m4_matrix_lost(dcp);
-		dcp->owner->edr_restart = true;
-		dcp->owner->edr_ramping = false;
-	}
+	if (!ret && !on)
+		iomfb_m4_panel_power_off(dcp);
 	/* A display powered back up starts outside the idle cache. */
 	if (!ret && on) {
 		dcp->runtime->idle_state = 0;
@@ -4899,11 +5013,98 @@ static bool dcp_m4_ext_cache_preferred(struct iomfb_m4 *dcp, const void *blob, u
 }
 
 /*
+ * The backlight of the sink's DisplayAttributes, with the generation rule of its
+ * modes. True if it changed.
+ */
+static bool dcp_m4_ext_cache_backlight(struct iomfb_m4 *dcp, const void *blob, u32 size,
+				       int gen)
+{
+	struct dcp_display_backlight bl = {};
+	struct dcp_parse_ctx ctx;
+	int width_mm, height_mm, ret = parse(blob, size, &ctx);
+	bool control, changed;
+	u32 bl_min, bl_max;
+
+	if (!ret)
+		ret = parse_display_attributes(&ctx, &width_mm, &height_mm, &control,
+					       &bl_min, &bl_max);
+	if (!ret)
+		bl = dcp_display_backlight_nits(control, bl_min, bl_max);
+	else
+		dev_dbg(dcp->dev, "DisplayAttributes not read: %d\n", ret);
+	mutex_lock(&dcp->ext_modes_lock);
+	changed = gen == atomic_read(&dcp->ext_sink_gen) &&
+		  memcmp(&dcp->ext_bl, &bl, sizeof(bl));
+	if (changed)
+		dcp->ext_bl = bl;
+	mutex_unlock(&dcp->ext_modes_lock);
+	if (changed && bl.max_nits)
+		dev_dbg(dcp->dev, "sink's backlight: %u to %u nits\n", bl.min_nits, bl.max_nits);
+	return changed;
+}
+
+u32 iomfb_m4_ext_backlight_max(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+	u32 max;
+
+	if (!dcp || !dcp->external)
+		return 0;
+	mutex_lock(&dcp->ext_modes_lock);
+	max = dcp->ext_bl.max_nits;
+	mutex_unlock(&dcp->ext_modes_lock);
+	return max;
+}
+
+int iomfb_m4_ext_backlight_level(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+	int level;
+
+	if (!dcp || !dcp->external)
+		return -1;
+	mutex_lock(&dcp->ext_modes_lock);
+	level = dcp->ext_bl_level;
+	mutex_unlock(&dcp->ext_modes_lock);
+	return level;
+}
+
+void iomfb_m4_ext_backlight_set(struct apple_dcp *owner, u32 nits)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+
+	if (!dcp || !dcp->external)
+		return;
+	mutex_lock(&dcp->ext_modes_lock);
+	dcp->ext_bl_level = min_t(u32, nits, INT_MAX);
+	mutex_unlock(&dcp->ext_modes_lock);
+}
+
+/*
+ * The level a frame carries: the one chosen, in the sink's range, or the
+ * sink's maximum until one is (what the device reports); 0 for no range.
+ */
+static u32 dcp_m4_ext_backlight_nits(struct iomfb_m4 *dcp)
+{
+	u32 nits = 0;
+
+	mutex_lock(&dcp->ext_modes_lock);
+	if (dcp->ext_bl.max_nits && dcp->ext_bl_level < 0)
+		nits = dcp->ext_bl.max_nits;
+	else if (dcp->ext_bl.max_nits)
+		nits = clamp_t(u32, dcp->ext_bl_level, dcp->ext_bl.min_nits,
+			       dcp->ext_bl.max_nits);
+	mutex_unlock(&dcp->ext_modes_lock);
+	return nits;
+}
+
+/*
  * The sink went: in the firmware's own order (D575(0)), or with its
  * route (@route), which runs beside the firmware's messages: then words
  * already received publish nothing more (a new sink generation). Its
  * PreferredTimingElements go, and none are taken until its next
- * TimingElements. The mode list stays until then.
+ * TimingElements. The mode list stays until then. Its backlight goes too: no
+ * level is sent before the next sink reports one.
  */
 static void dcp_m4_ext_sink_gone(struct iomfb_m4 *dcp, bool route)
 {
@@ -4912,6 +5113,7 @@ static void dcp_m4_ext_sink_gone(struct iomfb_m4 *dcp, bool route)
 		atomic_inc(&dcp->ext_sink_gen);
 	dcp->ext_catalog_open = false;
 	dcp->ext_pref_count = 0;
+	dcp->ext_bl = (struct dcp_display_backlight){};
 	mutex_unlock(&dcp->ext_modes_lock);
 }
 
@@ -5317,6 +5519,7 @@ int iomfb_m4_ext_enable(struct apple_dcp *owner, const struct iomfb_m4_ext_ids *
 	}
 	r->ext_width = width;
 	r->ext_height = height;
+	r->ext_bl_sent = 0;
 	/* After a swap given up on a live link, one swap may try (a probe). */
 	if (r->ext_hold_id && !r->ext_hold_probe)
 		dev_dbg(dcp->dev, "enable: swaps held for swap %u: one may try\n",
@@ -7555,6 +7758,21 @@ static void iomfb_m4_backlight_kick(struct apple_dcp *owner)
 	if (dcp && dcp->runtime && !READ_ONCE(owner->quiescing))
 		queue_delayed_work(dcp->runtime->wq, &dcp->backlight_work,
 				   msecs_to_jiffies(DCP_M4_BL_FLIP_WAIT_MS));
+}
+
+/*
+ * Reset the delayed-work deadline to a full wait window on D594 wake resends:
+ * dcp_backlight_dpms(true) pre-queues backlight_work before Swap #1, so plain
+ * queue_delayed_work() would be a no-op and let Swap #2 fire within a frame of
+ * DCP enabling LTM.
+ */
+static void iomfb_m4_backlight_kick_defer(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+
+	if (dcp && dcp->runtime && !READ_ONCE(owner->quiescing))
+		mod_delayed_work(dcp->runtime->wq, &dcp->backlight_work,
+				 msecs_to_jiffies(DCP_M4_BL_FLIP_WAIT_MS));
 }
 
 void iomfb_m4_configure_backlight(struct apple_dcp *owner)

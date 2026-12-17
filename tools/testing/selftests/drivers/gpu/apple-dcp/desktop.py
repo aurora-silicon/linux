@@ -254,7 +254,8 @@ static bool pm_suspend_via_firmware(void) {return firmware_sleep;}
 #define spin_unlock_irqrestore(p,f) do {assert(*(p));*(p)=false;(void)(f);} while(0)
 struct device {int unused;};
 struct backlight_properties {int type,brightness,max_brightness,scale,state,power;};
-struct backlight_device {struct backlight_properties props;void *data;bool ops_lock,ops;};
+struct backlight_device {struct backlight_properties props;void *data;bool ops_lock,ops;struct device dev;};
+static void device_enable_async_suspend(struct device *dev) {(void)dev;}
 struct apple_dcp {
     int fw_compat;bool quiescing,crashed;
     struct {int iomfb_method_profile;} hw;
@@ -618,7 +619,7 @@ def panel_identity(root, output=None):
 struct apple_dcp {
     int fw_compat;bool has_panel;struct {bool lock;} metadata;
     struct dcp_panel_identity *panel_identity;
-    struct {u32 width_mm,height_mm,adj_height_mm,peak_nits;const struct dcp_color_space *color_target;} panel;void *connector;
+    struct {u32 width_mm,height_mm,full_height_mm,adj_height_mm,peak_nits;const struct dcp_color_space *color_target;} panel;void *connector;
 };
 static unsigned notifications __attribute__((unused));
 static bool dcp_has_panel(struct apple_dcp *d) {return d->has_panel;}

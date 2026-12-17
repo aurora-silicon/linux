@@ -82,6 +82,7 @@ def main():
         ('display', 'panel-brightness-takeover', display.takeover, ((),), ()),
         ('display', 'panel-mode-catalog', display.modes, ((),), ()),
         ('display', 'panel-notch-geometry', display.notch, ((),), ()),
+        ('display', 'panel-corner-radius', display.panel_corner_radius, ((),), ()),
         ('display', 'panel-notch-console', display.notch_console, ((),), ()),
         ('display', 'desktop-brightness-notifications', desktop.brightness_notifications, ((),), ()),
         ('display', 'j616s-panel-identity', lambda r: j616s.identity(r, output), ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
@@ -159,6 +160,7 @@ def main():
         ('lifecycle', 'vrr-rejection', lifecycle.vrr, ((),), ()),
         ('lifecycle', 'power-reply', lifecycle.power_reply, ((),), ()),
         ('lifecycle', 'dispatcher-scope', lifecycle.dispatcher, ((),), ()),
+        ('lifecycle', 'hdmi-converter-power', lifecycle.converter, ((),), ()),
     ]
     transaction_tests = transaction.controls(root) + accounting.controls(root)
     tests.extend(('lifecycle', name, lambda r, u=unit: u, cases, flags)

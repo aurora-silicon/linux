@@ -575,6 +575,7 @@
 		compatible = "jedec,spi-nor";
 		reg = <0>;
 		spi-max-frequency = <25000000>;
+		spi-rx-bus-width = <2>;
 		vcc-supply = <&nor_flash_vcc>;
 
 		partitions {
@@ -625,6 +626,9 @@
 	 */
 	apple,camera-indicator-surface = <1>;
 	apple,panel-camera-above-active-area;
+	apple,panel-size = <2408 1506>;
+	/* Top corners rounded (~3.96 mm at 219 ppi); bottom corners square. */
+	apple,panel-corner-radius = <34 0>;
 
 	/* 2408x1506 at 219 ppi; 525 nits peak from the backlight node */
 	panel: panel {

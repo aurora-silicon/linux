@@ -987,11 +987,12 @@ impl Peer {{
 struct AscControl;
 impl AscControl {{
     fn halt(&self) {{}}
+    fn fender(&self) -> u32 {{ 0 }}
 }}
 
 struct FaultStatus;
 impl FaultStatus {{
-    fn log(&self, _dev: &()) {{}}
+    fn log(&self, _dev: &(), _fender: u32) {{}}
 }}
 
 fn set_idle_policy(_root: &RootV27_2, _peer: &mut Peer, _allow_off: bool) -> Result {{ Ok(()) }}
@@ -1201,6 +1202,7 @@ struct Runtime {{
     state: Mutex<Option<State>>,
     idle: CondVar,
     retry: DelayedWork,
+    render_recovery_logs: AtomicUsize,
 }}
 
 impl Runtime {{
@@ -1261,6 +1263,7 @@ impl Runtime {{
             }})),
             idle: CondVar::new(),
             retry: DelayedWork,
+            render_recovery_logs: AtomicUsize::new(0),
         }})
     }}
 
@@ -1268,6 +1271,9 @@ impl Runtime {{
     fn fail_doomed(&self, _state: &mut State, _packet: &Arc<Packet>, _err: Error) {{}}
     fn keep<T>(&self, _list: &mut KVec<T>, _flight: T) {{}}
     fn recover(&self, _state: &mut State, _error: Error, _slot: i32) -> Result<bool> {{ Ok(false) }}
+    fn log_render_recovery(&self, _state: &State) {{
+        self.render_recovery_logs.fetch_add(1, Ordering::SeqCst);
+    }}
 
 {rt_body}
 }}
@@ -1417,6 +1423,50 @@ fn test_render_transient_ebusy_after_prepare_unwinds_cleanly() {{
     assert_eq!(pkt.outcome(), Some(Ok(())));
     assert_eq!(rq.active_scenes.load(Ordering::SeqCst), 0);
     assert_eq!(vm.vm_status.count(), 0);
+    assert!(rt.healthy());
+}}
+
+fn test_compute_tail_retirement_without_another_notification() {{
+    reset_clock();
+    let rt = Runtime::new();
+    let pkt = Packet::compute(mmu::Vm::new(3), 2);
+    assert_eq!(rt.submit(pkt.clone()), Ok(()));
+    let (retired, stamp) = {{
+        let g = rt.state.lock();
+        let s = g.as_ref().unwrap();
+        (s.root.compute_retired.clone(), s.root.compute_stamp.clone())
+    }};
+
+    assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 0, "submission needs no timer");
+    // The only wakeup arrives before the second stamp or cursor update.
+    stamp.store(0x100, Ordering::SeqCst);
+    retired.store(1, Ordering::SeqCst);
+    rt.service();
+    assert_eq!(rt.state.lock().as_ref().unwrap().inflight.len(), 1);
+    assert!(pkt.outcome().is_none(), "the first command cannot release the packet");
+    assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 1, "late tail needs another service pass");
+
+    // A delayed pass sees the second stamp but still cannot release the packet.
+    stamp.store(0x200, Ordering::SeqCst);
+    advance_ms(RESOURCE_RETRY_MS as i64);
+    rt.service();
+    assert!(pkt.outcome().is_none(), "a stamp alone cannot release the packet");
+    assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 2);
+
+    retired.store(2, Ordering::SeqCst);
+    advance_ms(RESOURCE_RETRY_MS as i64);
+    rt.service();
+    assert_eq!(pkt.outcome(), Some(Ok(())));
+    assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 2, "stop polling once drained");
+
+    // A subsequent batch retires in one pass without arming more delayed work.
+    let next = Packet::compute(mmu::Vm::new(4), 2);
+    assert_eq!(rt.submit(next.clone()), Ok(()));
+    stamp.store(0x400, Ordering::SeqCst);
+    retired.store(4, Ordering::SeqCst);
+    rt.service();
+    assert_eq!(next.outcome(), Some(Ok(())));
+    assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 2);
     assert!(rt.healthy());
 }}
 
@@ -1745,9 +1795,11 @@ fn test_silent_fragment_timeout_reports_device_loss_once() {{
     assert!(pkt.guard_quarantined.load(Ordering::SeqCst));
     assert!(!rt.healthy());
     assert_eq!(device_loss_reports(), 1);
+    assert_eq!(rt.render_recovery_logs.load(Ordering::SeqCst), 1);
     assert_eq!(rt.submit(Packet::compute(mmu::Vm::new(2), 1)), Err(EIO));
     rt.service();
     assert_eq!(device_loss_reports(), 1);
+    assert_eq!(rt.render_recovery_logs.load(Ordering::SeqCst), 1);
 }}
 
 fn test_multi_command_packet_inflight_prefix_hang_still_poisons_vm() {{
@@ -1769,6 +1821,7 @@ fn test_multi_command_packet_inflight_prefix_hang_still_poisons_vm() {{
     assert!(pkt.guard_quarantined.load(Ordering::SeqCst));
     assert!(vm.vm_status.errors().contains(&ETIMEDOUT));
     assert_eq!(device_loss_reports(), 1);
+    assert_eq!(rt.render_recovery_logs.load(Ordering::SeqCst), 0);
 }}
 
 fn test_withdraw_front_and_nonfront_during_ebusy_wait() {{
@@ -2097,6 +2150,7 @@ fn main() {{
     test_clpc_cap_holds_the_performance_ceiling();
     test_render_transient_ebusy_precheck_retries_without_prepare_churn();
     test_render_transient_ebusy_after_prepare_unwinds_cleanly();
+    test_compute_tail_retirement_without_another_notification();
     test_compute_transient_ebusy_idle_and_running();
     test_render_persistent_ebusy_timeout_leaves_vm_and_runtime_healthy();
     test_compute_persistent_ebusy_timeout_leaves_vm_and_runtime_healthy();
@@ -2113,7 +2167,7 @@ fn main() {{
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 19 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 20 cases passed");
 }}
 '''
 

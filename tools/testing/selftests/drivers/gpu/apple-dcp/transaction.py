@@ -73,6 +73,7 @@ def controls(ROOT):
     struct apple_dcp;
     static bool dcp_is_t8132_ext(const struct apple_dcp *dcp) { (void)dcp; return false; }
     static bool dcp_t6041_ext_v27(const struct apple_dcp *dcp) { (void)dcp; return false; }
+    static bool __attribute__((unused)) dcp_is_v14_7_external(const struct apple_dcp *dcp) { (void)dcp; return false; }
     #define dcp_queue_typec_reconnect(dcp,delay) ((void)(dcp),(void)(delay))
     #define dev_info_once(...) ((void)0)
     #define USB_TYPEC_DP_SID 0xff01
@@ -144,6 +145,9 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     static void __attribute__((unused)) dcp_bind_connector(struct apple_dcp *d,struct apple_connector *c) { WRITE_ONCE(d->connector,c); }
     '''+''.join(apple_function(ROOT,name) for name in ('apple_connector_invalidate_edid','apple_connector_set_pipeline','dcp_modes_end_typec','dcp_typec_port_busy','dcp_tb_events_retire'))
     pos=actual.index('static int dcp_typec_route_deactivate(')
+    if 'dcp_fabric_hdmi_converter_idle(' in block(dcp,dcp.rindex('static int dcp_typec_route_deactivate(')):
+        # No pipeline in these scenarios has an HDMI converter to power down.
+        extra+='    static void dcp_fabric_hdmi_converter_idle(struct apple_dcp *d) { (void)d; }\n'
     actual=actual[:pos]+extra+actual[pos:]
     # The fabric core split: availability is the real dcp_fabric_available() over
     # the real ownership (SAFE lease included) and HDMI presence of the pipeline.
@@ -515,7 +519,7 @@ def probe(root):
 #define enable_irq_wake(...) ((void)0)
 #define dev_err_probe(...) (-EINVAL)
 struct fwnode_handle { int unused; };
-static int connect_error,irq_error,register_error,node_puts,mux_get_error,controller_mode;
+static int connect_error,irq_error,register_error,node_puts,mux_get_error,role_get_error,hw_reads,controller_mode;
 #define EPROBE_DEFER 517
 /* Real OF/profile combinations are covered by j613-mux-order-tests.py. */
 static bool gate_pending;
@@ -523,7 +527,7 @@ static bool cd321x_display_gate_pending(struct tps6598x *tps) { return gate_pend
 static void *devm_gpiod_get_optional(void *d,const char *s,int v) { (void)d;(void)s;(void)v;return NULL; }
 static void msleep(unsigned ms) { (void)ms; }
 static bool device_is_compatible(void *d,const char *s) { (void)d;(void)s;return false; }
-static int tps6598x_read32(struct tps6598x *t,int reg,u32 *v) { (void)t;(void)reg;*v=1;return 0; }
+static int tps6598x_read32(struct tps6598x *t,int reg,u32 *v) { (void)t;(void)reg;hw_reads++;*v=1;return 0; }
 static int tps6598x_check_mode(struct tps6598x *t) { (void)t;return controller_mode; }
 static int apply_patch(struct tps6598x *t) { (void)t;return 0; }
 static int tps6598x_write64(struct tps6598x *t,int reg,unsigned v) { (void)t;(void)reg;(void)v;return 0; }
@@ -532,7 +536,7 @@ static bool tps6598x_read_power_status(struct tps6598x *t) { (void)t;return true
 static struct fwnode_handle node;
 static struct fwnode_handle *device_get_named_child_node(void *d,const char *s) { (void)d;(void)s;return &node; }
 static void fw_devlink_purge_absent_suppliers(struct fwnode_handle *f) { (void)f; }
-static void *fwnode_usb_role_switch_get(struct fwnode_handle *f) { (void)f;return (void *)1; }
+static void *fwnode_usb_role_switch_get(struct fwnode_handle *f) { (void)f;return role_get_error?(void *)(intptr_t)role_get_error:(void *)1; }
 static struct typec_mux *fwnode_typec_mux_get(struct fwnode_handle *f) { (void)f;return mux_get_error?(struct typec_mux *)(intptr_t)mux_get_error:&mux; }
 static void fwnode_handle_put(struct fwnode_handle *f) { (void)f;node_puts++; }
 static int devm_tps6598_psy_register(struct tps6598x *t) { (void)t;return 0; }
@@ -556,13 +560,14 @@ static int __attribute__((unused)) tipd_boot_power_on(struct tps6598x *t,u32 *s)
     helpers += block(core, 'static bool cd321x_uses_dp_sid(') + '\n' + block(core, 'static u64 cd321x_irq_mask(') + '\n'
     helpers += ''.join(line + '\n' for line in core.splitlines() if line.startswith('#define TIPD_PROBE_READ_'))
     helpers += block(core, 'static int tipd_read_plug_state(') + '\n'
+    helpers += 'struct usb_role_switch;\n' + block(core, 'static int tipd_suppliers_ready(') + '\n'
     unit += helpers + block(core, 'int tipd_init(') + r"""
 static int power_reads_failing;
 static bool flaky_power_status(struct tps6598x *t) { (void)t;return !(power_reads_failing&&power_reads_failing--); }
 static void ready(struct tps6598x *t) { (void)t; }
 static void probe_initial(struct cd321x *c) {
  initial(c);ordinary_port=true;phy_provider.safe_after_role=true;c->tps.irq=1;data.register_port=register_port;data.read_data_status=read_data_status;data.read_power_status=tps6598x_read_power_status;data.connect=connect;
- connect_error=irq_error=register_error=node_puts=mux_get_error=0;
+ connect_error=irq_error=register_error=node_puts=mux_get_error=role_get_error=hw_reads=0;
  /* tipd_init() resets only a controller it patched (stable a2b95607926d, mainline c5df31f10880) */
  controller_mode=TPS_MODE_PTCH;data.init=apply_patch;
 }
@@ -572,7 +577,7 @@ int main(void) {
  assert(tipd_init(&c.tps)==-EPROBE_DEFER&&!node_puts&&!reset_calls&&!gpio_calls);
  gate_pending=false;
  probe_initial(&c);irq_error=-ENOSPC;phy_error=-ETIMEDOUT;
- assert(tipd_init(&c.tps)==-ENOSPC&&reset_calls==0&&gpio_calls==0&&port.owner==&route&&port.safe_pending&&unregisters==1&&node_puts==1);
+ assert(tipd_init(&c.tps)==-ENOSPC&&reset_calls==0&&gpio_calls==0&&port.owner==&route&&port.safe_pending&&unregisters==1&&node_puts==2);
  probe_initial(&c);connect_error=-EAGAIN;role_error=-EBUSY;
  assert(tipd_init(&c.tps)==-EAGAIN&&reset_calls==0&&gpio_calls==0&&phy_calls==0&&port.owner==&route&&port.safe_pending);
  probe_initial(&c);irq_error=-ENOSPC;
@@ -580,7 +585,12 @@ int main(void) {
  probe_initial(&c);irq_error=-ENOSPC;controller_mode=0;
  assert(tipd_init(&c.tps)==-ENOSPC&&reset_calls==0&&!port.owner&&!port.safe_pending&&unregisters==1);
  probe_initial(&c);mux_get_error=-ENODEV;
- assert(tipd_init(&c.tps)==-ENODEV&&reset_calls==0&&stops==0&&phy_calls==0&&unregisters==0&&node_puts==1);
+ assert(tipd_init(&c.tps)==-ENODEV&&reset_calls==0&&stops==0&&phy_calls==0&&unregisters==0&&node_puts==2);
+ /* A supplier that is not registered yet defers before the controller is touched or anything is registered */
+ probe_initial(&c);role_get_error=-EPROBE_DEFER;
+ assert(tipd_init(&c.tps)==-EPROBE_DEFER&&node_puts==1&&!hw_reads&&!reset_calls&&!gpio_calls&&!phy_calls&&!unregisters);
+ probe_initial(&c);mux_get_error=-EPROBE_DEFER;
+ assert(tipd_init(&c.tps)==-EPROBE_DEFER&&node_puts==1&&!hw_reads&&!reset_calls&&!gpio_calls&&!phy_calls&&!unregisters);
  probe_initial(&c);register_error=-EIO;
  assert(tipd_init(&c.tps)==-EIO&&reset_calls==0&&stops==0&&phy_calls==0&&unregisters==0);
  /* A plug present at probe whose status reads fail: retried, then left to ->ready() where there is one */
@@ -591,7 +601,7 @@ int main(void) {
  probe_initial(&c);data.read_power_status=flaky_power_status;power_reads_failing=100;data.ready=ready;
  assert(!tipd_init(&c.tps)&&!(c.tps.status&TPS_STATUS_PLUG_PRESENT));
  data.ready=NULL;power_reads_failing=0;
- puts("PASS actual probe rollback preserves primary errors, blocks reset after SAFE/role/registration errors and resets only a patched controller");
+ puts("PASS actual probe rollback preserves primary errors, blocks reset after SAFE/role/registration errors, resets only a patched controller and defers on missing suppliers before touching it");
 }
 """
     return unit

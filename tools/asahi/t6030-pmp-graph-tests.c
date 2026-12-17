@@ -12,6 +12,7 @@
 #include <string.h>
 #include <unistd.h>
 typedef unsigned long long u64;
+typedef u64 resource_size_t;
 typedef uint32_t u32;
 typedef uint16_t u16;
 typedef uint8_t u8;
@@ -35,6 +36,7 @@ typedef uint8_t u8;
 #define PMP_ANE_ID 10
 #define __iomem
 #define __force
+#define __maybe_unused __attribute__((__unused__))
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
@@ -50,6 +52,8 @@ static void host_log(const char *format, ...)
 #define dev_warn dev_err
 #define dev_err_probe(dev, err, ...) ((void)(dev), (err))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define max_t(type, x, y) ({ type __x = (x); type __y = (y); __x > __y ? __x : __y; })
+#define max3(x, y, z) max_t(u64, max_t(u64, (x), (y)), (z))
 struct device_node {
 	const char *name, *compatible;
 	bool available, always_on, no_ack, deferred, irq_safe, uuid, soc_record, release_sleep;
@@ -171,6 +175,8 @@ struct apple_pmp_report {
 	struct apple_pmp_start *start;
 	/* Requests held until the PMP runs; T6030 does not defer them. */
 	u64 shadow, known;
+	u64 replayed_orig, replayed_mask;
+	resource_size_t reg_size;
 	/* Always-on entries: a sleep doesn't wait for their acknowledgment. */
 	u64 always_on;
 	/* Entries the PMP never acknowledges: a wake doesn't wait for them. */
@@ -342,6 +348,13 @@ static void msleep(unsigned int n)
 {
 	jiffies += n ? n : 1;
 }
+
+/* The bind poll sleeps 5-10 ms a turn; advance simulated time the same way. */
+static void usleep_range(unsigned long min, unsigned long max)
+{
+	(void)max;
+	msleep(min / 1000);
+}
 static void init_completion(struct completion *c)
 {
 	c->done = false;
@@ -472,10 +485,6 @@ static bool of_device_is_available(const struct device_node *n)
 static bool of_device_is_compatible(const struct device_node *n, const char *s)
 {
 	return n && n->compatible && !strcmp(n->compatible, s);
-}
-static bool of_machine_is_compatible(const char *s)
-{
-	return !strcmp(s, "apple,t6030");
 }
 static bool of_property_read_bool(const struct device_node *n, const char *p)
 {
@@ -685,10 +694,14 @@ static int of_property_match_string(const struct device_node *n,
 	(void)n; (void)p; (void)s;
 	return -EINVAL;
 }
+
+static struct resource report_res = { .start = 0, .end = SZ_128K - 1 };
+
 static struct resource *platform_get_resource(struct platform_device *p,
 					      unsigned int t, unsigned int i)
 {
-	(void)p; (void)t; (void)i;
+	if (p == &report_dev && t == IORESOURCE_MEM && !i)
+		return &report_res;
 	assert(!"T6030 reports have no ANE window");
 	return NULL;
 }
@@ -706,11 +719,14 @@ static u64 resource_size(const struct resource *r)
 }
 static void *devm_ioremap_resource(struct device *d, struct resource *r)
 {
-	(void)d; (void)r;
+	if (d == &report_dev.dev && r == &report_res)
+		return regs;
 	assert(!"T6030 reports have no ANE window");
 	return NULL;
 }
-static void *devm_platform_ioremap_resource(struct platform_device *p, int i)
+
+static void *__maybe_unused
+devm_platform_ioremap_resource(struct platform_device *p, int i)
 {
 	assert(p == &report_dev && !i);
 	return regs;

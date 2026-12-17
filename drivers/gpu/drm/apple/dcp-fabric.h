@@ -185,6 +185,7 @@ enum dcp_pmp_req_state {
 void dcp_fabric_init(struct apple_dcp *dcp);
 int dcp_fabric_pmp_probe(struct apple_dcp *dcp);
 int dcp_fabric_pmp_assert(struct apple_dcp *dcp, const char *why);
+int dcp_fabric_pmp_withdraw(struct apple_dcp *dcp, const char *why);
 int dcp_fabric_pmp_crtc_on(struct apple_dcp *dcp);
 void dcp_fabric_pmp_crtc_off(struct apple_dcp *dcp, bool stop_confirmed);
 void dcp_fabric_pmp_idle(struct apple_dcp *dcp);
@@ -198,6 +199,8 @@ void dcp_fabric_hdmi_resume(struct apple_dcp *dcp);
 void dcp_fabric_hdmi_reinit(struct apple_dcp *dcp, const char *why);
 void dcp_fabric_hdmi_retry(struct apple_dcp *dcp);
 void dcp_dp2hdmi_record_edge(struct apple_dcp *dcp);
+bool dcp_fabric_hdmi_converter_wake(struct apple_dcp *dcp);
+void dcp_fabric_hdmi_converter_idle(struct apple_dcp *dcp);
 irqreturn_t dcp_dp2hdmi_hpd_edge(int irq, void *data);
 irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data);
 void dcp_fabric_shutdown_dptx(struct apple_dcp *dcp);

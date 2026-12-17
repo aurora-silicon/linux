@@ -13,6 +13,7 @@ compile_error!("apple_sep requires CONFIG_OF_DYNAMIC: the SEP and DART nodes shi
 mod ratelimit;
 mod apfs_read;
 mod attach;
+mod attest;
 mod bio;
 mod capture;
 mod catacomb;
@@ -21,6 +22,7 @@ mod der;
 mod diag;
 mod dt;
 mod fv;
+mod handoff;
 mod hdcp;
 mod hibe;
 mod hwrng;
@@ -289,8 +291,8 @@ struct OolPair {
     allocated: usize,
     declared_in: usize,
     declared_out: usize,
-    inbound: shmem::ShMem,
-    outbound: shmem::ShMem,
+    inbound: handoff::Buffer,
+    outbound: handoff::Buffer,
     registered: bool,
 }
 
@@ -301,6 +303,25 @@ fn sks_declared_sizes() -> (usize, usize) {
 fn boottime_ms() -> u64 {
     shim::boottime_ns() / 1_000_000
 }
+
+/// Locks `m` once it is free, waiting no later than `deadline_ms` (boot
+/// time); `None` if it is still held then. Polls every `poll_ms`, so it suits
+/// locks whose holders keep them briefly. A free lock is taken even when the
+/// deadline has already passed.
+fn lock_until<T>(m: &Mutex<T>, deadline_ms: u64, poll_ms: i64) -> Option<MutexGuard<'_, T>> {
+    loop {
+        if let Some(guard) = m.try_lock() {
+            return Some(guard);
+        }
+        if boottime_ms() >= deadline_ms {
+            return None;
+        }
+        kernel::time::delay::fsleep(kernel::time::Delta::from_millis(poll_ms));
+    }
+}
+
+/// How often a deadline-bound caller looks at a busy buffer-slot lock again.
+const OOL_LOCK_POLL_MS: i64 = 1;
 
 struct Hex<'a>(&'a [u8]);
 
@@ -747,6 +768,8 @@ struct SepData {
 
     profile: &'static profile::PlatformProfile,
 
+    handoff: Option<handoff::SepHandoff>,
+
     // Serialises completion, including concurrent sysfs writers and retries.
     #[pin]
     attach_phase: Mutex<attach::Phase>,
@@ -901,6 +924,11 @@ struct SepData {
     // match operation and drops the sensor, so the next try brings it up.
     sensor_reset_in_capture: Atomic<bool>,
 
+    // The last verify capture timed out without a frame: no finger came, so
+    // there is no touch to pause and the sensor is still armed and waiting.
+    // The verify idles it and waits for STATE_IDLE before the next capture.
+    no_frame_in_capture: Atomic<bool>,
+
     // The enclave announced (SBIO tag 0x03) that a background operation
     // result is ready; it waits for the host to collect it with 0x21.
     bg_ops_ready: Atomic<bool>,
@@ -1013,8 +1041,10 @@ struct SepData {
     // whether that file holds a nonce transaction and its owner context.
     #[pin]
     pnon_dev: Mutex<Option<shim::BioChardev>>,
+    #[pin]
+    attest_dev: Mutex<Option<shim::BioChardev>>,
     pnon_open: Atomic<bool>,
-    pnon_txn: Atomic<bool>,
+    pnon_txn: Atomic<u32>,
     /// A policy create or re-sign got result 0 in the open transaction.
     pnon_signed: Atomic<bool>,
     #[pin]
@@ -1283,18 +1313,33 @@ unsafe impl Sync for SepData {}
 impl SepData {
     fn new(pdev: &platform::Device<device::Core<'_>>) -> Result<Arc<SepData>> {
         let profile = profile::detect()?;
-        let built = shmem::build(pdev, profile.shmem_capacity, profile.shmem_first_item)?;
         let dev: &device::Device<device::Core<'_>> = pdev.as_ref();
         dev_info_ratelimited!(dev, "SEP platform profile: {}\n", profile.name);
 
-        let buf = built.buf;
-
-        let ool_xarm = Self::alloc_ool(
-            dev,
-            xarm::EP_XARM,
-            OOL_SIZE_XARM,
-            (OOL_SIZE_XARM, OOL_SIZE_XARM),
-        )?;
+        let mut endpoints = EndpointTable::new();
+        let handoff = handoff::SepHandoff::load(dev, &mut endpoints).inspect_err(|e| {
+            dev_err_ratelimited!(
+                dev,
+                "invalid SEP handoff ({:?}), refusing to repeat registration\n",
+                e
+            );
+        })?;
+        let sks_seq = handoff.as_ref().map_or(0, |h| h.sks_seq);
+        let buf = if handoff.is_some() {
+            // The table stays in reserved memory. No CPU access is needed.
+            None
+        } else {
+            Some(shmem::build(pdev, profile.shmem_capacity, profile.shmem_first_item)?.buf)
+        };
+        let pair = |ep, size, declared| {
+            if let Some(h) = &handoff {
+                if let Some(pair) = h.pair(dev, ep)? {
+                    return Ok(pair);
+                }
+            }
+            Self::alloc_ool(dev, ep, size, declared)
+        };
+        let ool_xarm = pair(xarm::EP_XARM, OOL_SIZE_XARM, (OOL_SIZE_XARM, OOL_SIZE_XARM))?;
         let ool_sbio = Self::alloc_ool(
             dev,
             proto::EP_SBIO,
@@ -1302,7 +1347,7 @@ impl SepData {
             (OOL_SIZE_SBIO, OOL_SIZE_SBIO),
         )?;
         let sks_declared = sks_declared_sizes();
-        let ool_sks = Self::alloc_ool(dev, proto::EP_SKS, SKS_ALLOC, sks_declared)?;
+        let ool_sks = pair(proto::EP_SKS, SKS_ALLOC, sks_declared)?;
         let ool_scrd = Self::alloc_ool(
             dev,
             proto::EP_SCRD,
@@ -1434,12 +1479,13 @@ impl SepData {
                 identity_keybag <- new_mutex!(None),
                 fw_map <- new_mutex!(None),
                 mbox <- new_mutex!(None),
-                shmem <- new_mutex!(Some(buf)),
-                endpoints <- new_mutex!(EndpointTable::new()),
+                handoff,
+                shmem <- new_mutex!(buf),
+                endpoints <- new_mutex!(endpoints),
                 trusted_ready <- new_condvar!("SepData::trusted_ready"),
                 control <- new_mutex!(control::ControlState::new()),
                 control_wq <- new_condvar!("SepData::control_wq"),
-                sks_seq: Atomic::new(0),
+                sks_seq: Atomic::new(sks_seq),
                 sks_header_version: Atomic::new(1),
                 sks_initialized: Atomic::new(false),
                 sks_wedged: Atomic::new(0),
@@ -1473,6 +1519,7 @@ impl SepData {
                 bio_subject <- new_mutex!(None),
                 sensor_kept: Atomic::new(false),
                 sensor_reset_in_capture: Atomic::new(false),
+                no_frame_in_capture: Atomic::new(false),
                 bg_ops_ready: Atomic::new(false),
                 persistence_owed: Atomic::new(false),
                 enrol_identity_candidates <- new_mutex!(KVec::new()),
@@ -1516,8 +1563,9 @@ impl SepData {
                 pnon_done: Atomic::new(false),
                 pnon_serial <- new_mutex!(()),
                 pnon_dev <- new_mutex!(None),
+                attest_dev <- new_mutex!(None),
                 pnon_open: Atomic::new(false),
-                pnon_txn: Atomic::new(false),
+                pnon_txn: Atomic::new(pnon_dev::TxnState::Idle as u32),
                 pnon_signed: Atomic::new(false),
                 pnon_owner <- new_mutex!(None),
                 hibe_rx <- new_mutex!(hibe::Exchange::new()),
@@ -1618,6 +1666,12 @@ impl SepData {
 
     /// Bring the shared-memory table to the SEP using the profile's bootstrap.
     fn attach(&self, sep_node: &dt::DtNode) -> Result<()> {
+        if let Some(h) = &self.handoff {
+            diag::endpoints(self.endpoint_count());
+            dt::mark_registration_sent(sep_node, h.shmem_iova())?;
+            self.registered.store(true, Relaxed);
+            return Ok(());
+        }
         match self.profile.bootstrap {
             profile::Bootstrap::WarmRegister => self.attach_warm(sep_node),
             profile::Bootstrap::Boot => self.attach_m1(sep_node),
@@ -1680,6 +1734,9 @@ impl SepData {
 
     /// Handle a message from the boot endpoint during the cold-boot handshake.
     fn on_boot(&self, msg: Message) {
+        if self.handoff.is_some() {
+            return;
+        }
         let ty = (msg.msg0 >> proto::MSG_TYPE_SHIFT) & 0xff;
         match ty {
             proto::MSG_BOOT_TZ0_ACK1 => {
@@ -1799,6 +1856,35 @@ impl SepData {
         }
     }
 
+    /// Every endpoint out-of-line buffer pair held by this bind. Kept in one
+    /// list so teardown and hibernation rebind never drop an endpoint.
+    fn ool_slots(&self) -> [&Mutex<Option<OolPair>>; 9] {
+        [
+            &self.ool_xarm,
+            &self.ool_xars,
+            &self.ool_sbio,
+            &self.ool_sks,
+            &self.ool_scrd,
+            &self.ool_stac,
+            &self.ool_hdcp,
+            &self.ool_pnon,
+            &self.ool_hibe,
+        ]
+    }
+
+    /// Wakes every endpoint reply waiter once `shutting_down` has been set.
+    fn wake_all_waiters(&self) {
+        self.control_wq.notify_all();
+        self.sbio_wq.notify_all();
+        self.sks_wq.notify_all();
+        self.scrd_wq.notify_all();
+        self.stac_wq.notify_all();
+        self.pnon_wq.notify_all();
+        self.hibe_wq.notify_all();
+        self.xars_wq.notify_all();
+        self.hdcp_wq.notify_all();
+    }
+
     /// The system has just resumed from a hibernation image. The boot that
     /// restored it started the enclave again, so the session this instance
     /// holds (its registration, buffers, endpoints and bring-up state) belongs
@@ -1816,16 +1902,7 @@ impl SepData {
         // keeping them for it.
         this.registered.store(false, Relaxed);
         this.sbio_ready.store(false, Relaxed);
-        for slot in [
-            &this.ool_xarm,
-            &this.ool_sbio,
-            &this.ool_sks,
-            &this.ool_scrd,
-            &this.ool_stac,
-            &this.ool_hdcp,
-            &this.ool_pnon,
-            &this.ool_hibe,
-        ] {
+        for slot in this.ool_slots() {
             let mut guard = slot.lock();
             let pair: &mut Option<OolPair> = &mut guard;
             if let Some(b) = pair.as_mut() {
@@ -1836,7 +1913,7 @@ impl SepData {
             let _guard = this.endpoints.lock();
             this.trusted_ready.notify_all();
         }
-        this.control_wq.notify_all();
+        this.wake_all_waiters();
 
         let Some(sep_node) = dt::sep_node() else {
             dev_err_ratelimited!(
@@ -2556,7 +2633,7 @@ impl SepData {
         match next {
             control::Survey::Registered => {
                 diag::hwrng(true);
-                dev_info_ratelimited!(
+                dev_dbg!(
                     this.dev,
                     "hwrng: registered after ready-phase survey (attempt {})\n",
                     attempt
@@ -2607,8 +2684,8 @@ impl SepData {
             allocated,
             declared_in: declared.0,
             declared_out: declared.1,
-            inbound,
-            outbound,
+            inbound: handoff::Buffer::Allocated(inbound),
+            outbound: handoff::Buffer::Allocated(outbound),
             registered: false,
         })
     }
@@ -2654,7 +2731,14 @@ impl SepData {
     /// request is sent only while its whole reply timeout still ends by the
     /// deadline, so the caller's budget bounds the registration.
     fn register_ool_by(&self, slot: &Mutex<Option<OolPair>>, deadline_ms: Option<u64>) -> Result<()> {
-        let guard = slot.lock();
+        // With a deadline, a competing holder of the slot may delay us only
+        // until the deadline. Every holder keeps it for a bounded copy or a
+        // field update, never across a mailbox exchange, so in practice this
+        // waits for at most one such holder.
+        let guard = match deadline_ms {
+            None => slot.lock(),
+            Some(d) => lock_until(slot, d, OOL_LOCK_POLL_MS).ok_or(ETIMEDOUT)?,
+        };
         if guard.as_ref().is_some_and(|b| b.registered) {
             return Ok(());
         }
@@ -2691,6 +2775,9 @@ impl SepData {
         }
 
         {
+            // No deadline here: the enclave now holds the buffers, so they
+            // must be marked registered (teardown then never frees them) even
+            // if that costs one short holder's wait past the deadline.
             // deref first, or the guard's inherent as_mut wins over Option::as_mut
             let mut guard = slot.lock();
             let pair: &mut Option<OolPair> = &mut guard;
@@ -2733,13 +2820,13 @@ impl SepData {
                 self.xarm.lock().os_uuid = Some(uuid);
                 diag::identity_source(diag::IdentitySource::Override);
                 diag::os_identity(diag::OsIdentity::Explicit);
-                dev_info_ratelimited!(self.dev, "xART: using explicit OS identity\n");
+                dev_dbg!(self.dev, "xART: using explicit OS identity\n");
             }
             os_identity::Selection::Chosen(uuid) => {
                 self.xarm.lock().os_uuid = Some(uuid);
                 diag::identity_source(diag::IdentitySource::DeviceTree);
                 diag::os_identity(diag::OsIdentity::Chosen);
-                dev_info_ratelimited!(self.dev, "xART: using /chosen/apfs-preboot-uuid\n");
+                dev_dbg!(self.dev, "xART: using /chosen/apfs-preboot-uuid\n");
             }
             os_identity::Selection::Unavailable => {
                 self.xarm.lock().os_uuid = None;
@@ -3267,7 +3354,7 @@ impl SepData {
             }
             None => self.cold_match_contexts.lock().len(),
         };
-        dev_info_ratelimited!(self.dev, "scrd: cold-match credential established {} ({} live)\n", ok, live);
+        dev_dbg!(self.dev, "scrd: cold-match credential established {} ({} live)\n", ok, live);
         ok
     }
 
@@ -3338,7 +3425,7 @@ impl SepData {
             let answer = crate::scrd::parse_policy_answer(&out);
             let generation = self.match_context_generation.load(Relaxed).wrapping_add(1);
             match answer {
-                Some(a) => dev_info_ratelimited!(
+                Some(a) => dev_dbg!(
                     self.dev,
                     "scrd: unlock preflight: policy device-owner-biometry, user {}, request {:#x}, parameters 1, status {}, satisfied {}, requirement {:?}, generation {}\n",
                     user.value(),
@@ -3366,7 +3453,7 @@ impl SepData {
                 return None;
             }
             if a.requirement.is_some_and(|(_, _, flags)| flags & 1 != 0) {
-                dev_info_ratelimited!(self.dev, "scrd: unlock preflight: requirement carries acm-mechanism-bit0\n");
+                dev_dbg!(self.dev, "scrd: unlock preflight: requirement carries acm-mechanism-bit0\n");
             }
             Some(())
         })();
@@ -3556,7 +3643,7 @@ impl SepData {
             ready::publish(&**this, false, false, || {});
             return;
         }
-        dev_info_ratelimited!(
+        dev_dbg!(
             this.dev,
             "attach: {} endpoints advertised in {} messages\n",
             this.endpoint_count(),
@@ -3904,6 +3991,7 @@ impl SepData {
         // Refresh attach-only endpoint diagnostics if discovery arrived after
         // bring-up settled (with `self.endpoints` released).
         match late_ep {
+            Some(hdcp::EP_HDCP) => self.hdcp_attach(),
             Some(sse::EP_SSE) => self.sse_attach(),
             Some(hibe::EP_HIBE) => self.hibe_attach(),
             Some(skdl::EP_SKDL) => self.skdl_attach(),
@@ -3926,12 +4014,7 @@ impl SepData {
         bio::release(&mut self.bio_session.lock());
         self.worker_gone.notify_all();
         self.rng_shutdown.store(true, Relaxed);
-        self.control_wq.notify_all();
-        self.sbio_wq.notify_all();
-        self.sks_wq.notify_all();
-        self.scrd_wq.notify_all();
-        self.xars_wq.notify_all();
-        self.hdcp_wq.notify_all();
+        self.wake_all_waiters();
         pm::unregister();
         self.cancel_key(ENODEV);
         self.cancel_context_commands(ENODEV);
@@ -3948,6 +4031,8 @@ impl SepData {
         drop(dev);
         let dev = self.rearm_dev.lock().take();
         drop(dev);
+        let dev = self.attest_dev.lock().take();
+        drop(dev);
         let dev = self.key_dev.lock().take();
         drop(dev);
         // Files outlive the registration; their calls end before the
@@ -3958,14 +4043,7 @@ impl SepData {
         self.remove_key_contexts();
 
         self.rng_shutdown.store(true, Relaxed);
-        self.control_wq.notify_all();
-        self.sbio_wq.notify_all();
-        self.sks_wq.notify_all();
-        self.scrd_wq.notify_all();
-        self.stac_wq.notify_all();
-        self.pnon_wq.notify_all();
-        self.hibe_wq.notify_all();
-        self.xars_wq.notify_all();
+        self.wake_all_waiters();
         if let Some(mut handle) = self.rng.lock().take() {
             handle.unregister();
         }
@@ -3996,19 +4074,10 @@ impl SepData {
         let _ = self.store.lock().take();
         let _ = self.host_store.lock().take();
 
-        for slot in [
-            &self.ool_xarm,
-            &self.ool_xars,
-            &self.ool_sbio,
-            &self.ool_sks,
-            &self.ool_scrd,
-            &self.ool_stac,
-            &self.ool_hdcp,
-            &self.ool_pnon,
-            &self.ool_hibe,
-        ] {
+        for slot in self.ool_slots() {
             if let Some(buffers) = slot.lock().take() {
-                if buffers.registered {
+                // Firmware pages stay reserved without retaining CPU mappings.
+                if buffers.registered && matches!(buffers.inbound, handoff::Buffer::Allocated(_)) {
                     core::mem::forget(buffers);
                 }
             }
@@ -4144,6 +4213,7 @@ unsafe extern "C" fn hwrng_read_trampoline(
 
 impl ready::Bringup for SepData {
     fn attach_idle_endpoints(&self) {
+        self.hdcp_attach();
         self.sse_attach();
         self.hibe_attach();
         self.skdl_attach();
@@ -4337,6 +4407,11 @@ impl platform::Driver for SepDriver {
             dev_warn_ratelimited!(dev, "diag: could not add the sysfs attributes ({:?})\n", e);
         }
 
+        // Restore names and layouts before new mailbox traffic can supersede
+        // them and before the settle worker starts endpoint bring-up.
+        if let Some(h) = &data.handoff {
+            h.replay(|msg, fields| data.on_discovery(msg, fields));
+        }
         *data.mbox.lock() = Some(Mailbox::new_byname(dev, c"mbox", data.clone())?);
 
         data.attach(&sep_node)?;
@@ -4378,12 +4453,19 @@ impl platform::Driver for SepDriver {
                 return Err(e);
             }
         };
+        if let Err(e) = data.publish_handoff() {
+            dev_warn_ratelimited!(dev, "could not publish SEP boot attributes ({:?})\n", e);
+        }
+        if let Err(e) = data.register_attest() {
+            dev_warn_ratelimited!(dev, "could not register sep-attest ({:?})\n", e);
+        }
         Ok(SepDriver(data, attribute))
     }
 }
 
 impl Drop for SepDriver {
     fn drop(&mut self) {
+        self.0.unpublish_handoff();
         self.1.unregister();
         self.0.remove();
     }

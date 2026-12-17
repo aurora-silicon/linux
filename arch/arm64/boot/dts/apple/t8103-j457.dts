@@ -25,6 +25,8 @@
 
 &dcp {
 	apple,camera-indicator-surface = <3>;
+	apple,panel-size = <4480 2520>;
+	apple,panel-corner-radius = <0 0>;
 
 	panel: panel {
 		compatible = "apple,panel-j457", "apple,panel";
@@ -148,4 +150,4 @@
 /* One fan on the 2-port model, from the product spec, not an ADT. */
 #include "hwmon-fan.dtsi"
 
-#include "t8103-j457-control.dtsi"
+#include "t8103-j45x-control.dtsi"
