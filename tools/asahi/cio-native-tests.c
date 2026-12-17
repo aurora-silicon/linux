@@ -146,7 +146,7 @@ struct apple_cio {
 	atomic_t fw_at_answers, fw_at_timeouts, fw_wake_seen, fw_lane_action;
 	int lock, pcie_tunnel_lock;
 	bool removing, native_sleep, lstx_high, wake_restart_owed,
-		wake_restart_refused, wake_restart_degraded;
+		wake_restart_refused, wake_restart_degraded, rtk_off;
 	u32 current_cable_info, target_cable_info;
 	struct rtkit *rtk;
 	struct pd_list *pd_list;
@@ -157,6 +157,7 @@ struct apple_cio {
 };
 struct ring_nhi {
 	void *tx_rings[2], *rx_rings[2];
+	bool going_away;
 };
 struct apple_nhi {
 	struct apple_cio *acio;
@@ -173,7 +174,8 @@ struct apple_nhi {
 	struct tb *tb;
 	struct ring_nhi nhi;
 	unsigned int n_rings, cio_pd_suspended;
-	bool cio_prepared, cio_rtk_off, cio_cycled, dp_aux_armed;
+	bool cio_prepared, cio_rtk_off, cio_cycled, dp_aux_armed,
+		cio_restart_failed, cio_cpu_started;
 	int dp_aux_work;
 	void *nhi_base, *nhi_tunable;
 };
@@ -598,7 +600,14 @@ static int apple_rtkit_poweroff(struct rtkit *r)
 }
 static void apple_rtkit_mailbox_off(struct rtkit *r)
 {
-	assert(r->off);
+	assert(r->off || nhi.cio_rtk_off);
+	r->off = true;
+}
+
+static void apple_cio_log_state(struct apple_cio *a, const char *when)
+{
+	(void)a;
+	(void)when;
 }
 static int apple_cio_lstx_hold(struct apple_cio *a, bool high)
 {

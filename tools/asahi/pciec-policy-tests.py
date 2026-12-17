@@ -2716,6 +2716,9 @@ struct apple_cio {
     u64 link_lost_cycle_activity;
     atomic_t fw_dead_end, fw_dead_end_logged;
     void *rtk;
+    bool rtk_off;
+    void *lstx_gpio;
+    bool lstx_high;
     void *t6040_phy;
     char *rc_base;
 };

@@ -695,6 +695,7 @@ struct apple_cio {
 	bool wake_restart_owed;
 	bool wake_restart_refused;
 	bool wake_restart_degraded;
+	bool rtk_off; /* RTKit failed to restart on wake; skip poweroff in stop */
 	bool sleep_t6050; /* powered off for a T6050 firmware sleep; protected by lock */
 	bool sleep_in_place; /* T6050: the bound NHI sleeps the router in place */
 	/* TEST: what the router firmware's log said last, for the sleep in place's lines */
@@ -1683,6 +1684,7 @@ struct apple_nhi {
 	struct device *cio_pcie;
 	u8 cio_pd_suspended;
 	bool cio_prepared, cio_rtk_off, cio_cycled, cio_aborted_sleep;
+	bool cio_restart_failed, cio_cpu_started;
 	/* ATC2_CIO is down for a router's sleep in place, until the PHY's CIO mode is up again */
 	bool cio_router_pd_down;
 	void __iomem *pdf_base;
@@ -3948,6 +3950,10 @@ static int apple_cio_lstx_hold(struct apple_cio *acio, bool high)
 		acio->pinctrl = NULL;
 		acio->lstx_pins = NULL;
 	}
+	if (acio->lstx_gpio) {
+		gpiod_set_value_cansleep(acio->lstx_gpio, high);
+		return 0;
+	}
 	gpio = devm_gpiod_get(acio->dev, "lstx",
 			      high ? GPIOD_OUT_HIGH : GPIOD_OUT_LOW);
 	if (IS_ERR(gpio)) {
@@ -4149,21 +4155,28 @@ static int apple_cio_stop(struct apple_cio *acio, enum apple_cio_awake awake)
 		dev_err(acio->dev, "powering off its domains with the router awake\n");
 
 	/* Try to shut down and power off the co-processor gracefully */
-	ret = apple_rtkit_poweroff(acio->rtk);
-	if (ret)
-		dev_warn(acio->dev,
-			 "Failed to shutdown M3 RTKit, continuing ACIO shutdown anyway\n");
-	if (acio->hw->sleep_router_on_stop)
-		apple_rtkit_mailbox_off(acio->rtk);
+	if (!READ_ONCE(acio->rtk_off)) {
+		ret = apple_rtkit_poweroff(acio->rtk);
+		if (ret)
+			dev_warn(acio->dev,
+				 "Failed to shutdown M3 RTKit, continuing ACIO shutdown anyway\n");
+		if (acio->hw->sleep_router_on_stop)
+			apple_rtkit_mailbox_off(acio->rtk);
+	}
 	apple_rtkit_free(acio->rtk);
 	acio->rtk = NULL;
+	WRITE_ONCE(acio->rtk_off, false);
 	apple_cio_cpu_halt(acio);
 
 	/* High only if the router left it driven high with the cable still in */
-	if (acio->hw->lstx_after_boot)
-		apple_cio_lstx_hold(acio, acio->target_cable_info &&
-				    (readl(acio->rc_base + APPLE_CIO_M3_CTRL) &
-				     APPLE_CIO_LSTX_CTRL_LEVEL));
+	if (acio->hw->lstx_after_boot) {
+		bool high = acio->target_cable_info &&
+			    (acio->lstx_gpio ? acio->lstx_high :
+			     !!(readl(acio->rc_base + APPLE_CIO_M3_CTRL) &
+				APPLE_CIO_LSTX_CTRL_LEVEL));
+
+		apple_cio_lstx_hold(acio, high);
+	}
 
 	apple_cio_test_log_guards(acio);
 
@@ -4381,6 +4394,7 @@ static int apple_cio_start(struct apple_cio *acio)
 	atomic_set(&acio->fw_at_read_timeout_logged, 0);
 	atomic_set(&acio->fw_dead_end, 0);
 	atomic_set(&acio->fw_dead_end_logged, 0);
+	WRITE_ONCE(acio->rtk_off, false);
 	acio->rtk = apple_rtkit_init(acio->dev, acio, NULL, 0, &apple_cio_rtkit_ops);
 	if (IS_ERR(acio->rtk)) {
 		ret = PTR_ERR(acio->rtk);

@@ -621,6 +621,8 @@ static int apple_nhi_cio_prepare(struct apple_nhi *anhi)
 	anhi->cio_pd_suspended = 0;
 	anhi->cio_rtk_off = false;
 	anhi->cio_cycled = false;
+	anhi->cio_restart_failed = false;
+	anhi->cio_cpu_started = false;
 	return 0;
 release_dart:
 	/*
@@ -658,8 +660,11 @@ release_cable:
 static int apple_nhi_cio_start_cpu(void *data)
 {
 	struct apple_nhi *anhi = data;
+	int ret = reset_control_deassert(anhi->acio->reset);
 
-	return reset_control_deassert(anhi->acio->reset);
+	if (!ret)
+		anhi->cio_cpu_started = true;
+	return ret;
 }
 
 static int apple_nhi_cio_power_on(struct apple_nhi *anhi)
@@ -692,29 +697,44 @@ static int apple_nhi_cio_power_on(struct apple_nhi *anhi)
 		if (!anhi->cio_cycled)
 			return -EUCLEAN;
 		dev_info(anhi->dev, "CIO restart controller\n");
+		anhi->cio_cycled = false;
+		anhi->cio_cpu_started = false;
 		ret = apple_rtkit_cold_restart(acio->rtk, apple_nhi_cio_start_cpu, anhi);
-		if (ret)
-			return ret;
+		if (ret) {
+			if (anhi->cio_cpu_started)
+				apple_cio_log_state(acio, "CIO restart failed");
+			goto restart_fail;
+		}
 		ret = apple_cio_lstx_release(acio);
-		if (ret)
-			return ret;
+		if (ret) {
+			apple_rtkit_mailbox_off(acio->rtk);
+			goto restart_fail;
+		}
 		ret = readl_poll_timeout(acio->rc_base + APPLE_CIO_M3_STAT, state,
 					 (state & APPLE_CIO_M3_STAT_CODE_VALID) ||
 					 FIELD_GET(APPLE_CIO_M3_STAT_STATE, state) ==
 					 APPLE_CIO_M3_STAT_STATE_READY, 100, 500000);
-		if (ret || (state & APPLE_CIO_M3_STAT_CODE_VALID))
-			return ret ?: -EIO;
+		if (ret || (state & APPLE_CIO_M3_STAT_CODE_VALID)) {
+			apple_cio_log_state(acio, "CIO firmware not ready");
+			apple_rtkit_mailbox_off(acio->rtk);
+			ret = ret ?: -EIO;
+			goto restart_fail;
+		}
 		apple_tunable_apply(acio->rc_base, acio->rc_tunable);
 		if (acio->pcie_adapter_tunable)
 			apple_tunable_apply(acio->pcie_adapter_base, acio->pcie_adapter_tunable);
 		apple_tunable_apply(acio->router_ap_fw_base, acio->router_ap_fw_tunable);
 		apple_tunable_apply(anhi->nhi_base, anhi->nhi_tunable);
 		anhi->cio_rtk_off = false;
-		anhi->cio_cycled = false;
 	}
 	/* The CPU and domains are back before the DART opens the NHI streams. */
 	dev_info(anhi->dev, "CIO restore NHI DART\n");
 	return apple_dart_cio_on(anhi->cio_dart);
+
+restart_fail:
+	WRITE_ONCE(acio->rtk_off, true);
+	anhi->cio_restart_failed = true;
+	return ret;
 }
 
 /* Does the host router still have a router behind one of its lane adapters? */
@@ -737,6 +757,25 @@ static bool apple_nhi_cio_peer(struct apple_nhi *anhi)
  * router's USB3 tunnel, because the port controller may stop this router next with that
  * host still running.
  */
+static void apple_nhi_cio_degrade(struct apple_nhi *anhi, const char *what, int ret)
+{
+	struct apple_cio *acio = anhi->acio;
+
+	dev_warn(anhi->dev,
+		 "%s failed (%d); retiring downstream routers and scheduling port restart\n",
+		 what, ret);
+	if (anhi->cio_restart_failed)
+		anhi->nhi.going_away = true;
+	tb_cio_wake_abort_to_lost(anhi->tb);
+	anhi->dp_aux_armed = false;
+	if (anhi->cio_pcie)
+		apple_pcie_tunnel_cio_lost(anhi->cio_pcie);
+	WRITE_ONCE(acio->wake_restart_refused, false);
+	WRITE_ONCE(acio->wake_restart_degraded, false);
+	WRITE_ONCE(acio->wake_restart_owed, true);
+	apple_nhi_link_lost(&anhi->nhi);
+}
+
 static int apple_nhi_cio_wake(struct apple_nhi *anhi)
 {
 	struct apple_cio *acio = anhi->acio;
@@ -749,17 +788,7 @@ static int apple_nhi_cio_wake(struct apple_nhi *anhi)
 
 	ret = tb_cio_wake(anhi->tb, &pci_lost);
 	if (ret && !anhi->cio_t6050) {
-		dev_warn(anhi->dev,
-			 "CIO wake failed (%d); retiring downstream routers and scheduling port restart\n",
-			 ret);
-		tb_cio_wake_abort_to_lost(anhi->tb);
-		anhi->dp_aux_armed = false;
-		if (anhi->cio_pcie)
-			apple_pcie_tunnel_cio_lost(anhi->cio_pcie);
-		WRITE_ONCE(acio->wake_restart_refused, false);
-		WRITE_ONCE(acio->wake_restart_degraded, false);
-		WRITE_ONCE(acio->wake_restart_owed, true);
-		apple_nhi_link_lost(&anhi->nhi);
+		apple_nhi_cio_degrade(anhi, "CIO wake", ret);
 		return 0;
 	}
 	if (!ret && pci_lost) {
@@ -1189,8 +1218,15 @@ static int apple_nhi_cio_resume(struct apple_nhi *anhi)
 {
 	ktime_t start = ktime_get();
 	/* A lost dock is an unplug; only the host side must come back. */
-	int ret = (anhi->cio_t6050 ? apple_nhi_cio_power_on_t6050(anhi) :
-		   apple_nhi_cio_power_on(anhi)) ?: apple_nhi_cio_wake(anhi);
+	int ret = anhi->cio_t6050 ? apple_nhi_cio_power_on_t6050(anhi) :
+		  apple_nhi_cio_power_on(anhi);
+
+	if (!ret) {
+		ret = apple_nhi_cio_wake(anhi);
+	} else if (!anhi->cio_t6050 && anhi->cio_restart_failed) {
+		apple_nhi_cio_degrade(anhi, "CIO controller restart", ret);
+		return 0;
+	}
 
 	if (anhi->cio_t6050)
 		dev_info(anhi->dev, "T6050 sleep: the router's part of the resume took %lld ms: %d\n",
@@ -1223,9 +1259,18 @@ static void apple_nhi_cio_complete(struct apple_nhi *anhi)
 				pcie, dart, phy);
 		ret = 0;
 	} else {
-		ret = (anhi->cio_pcie ? apple_pcie_tunnel_cio_finish(anhi->cio_pcie) : 0) ?:
-		      apple_dart_cio_finish(anhi->cio_dart) ?:
-		      apple_nhi_cio_phy(anhi, CIO_PHY_FINISH);
+		int pcie = anhi->cio_pcie ? apple_pcie_tunnel_cio_finish(anhi->cio_pcie) : 0;
+		int dart = apple_dart_cio_finish(anhi->cio_dart);
+		int phy = apple_nhi_cio_phy(anhi, CIO_PHY_FINISH);
+
+		/*
+		 * A degraded controller restart skipped apple_dart_cio_on(), so the
+		 * NHI DART stays closed and finishes with -EIO until the scheduled
+		 * port restart removes and reprobes it.
+		 */
+		if (anhi->cio_restart_failed && dart == -EIO)
+			dart = 0;
+		ret = pcie ?: dart ?: phy;
 	}
 	if (ret)
 		panic("Apple CIO: incomplete recovery at complete: %d", ret);
@@ -1233,6 +1278,7 @@ static void apple_nhi_cio_complete(struct apple_nhi *anhi)
 	put_device(anhi->cio_pcie);
 	anhi->cio_pcie = NULL;
 	anhi->cio_prepared = false;
+	anhi->cio_restart_failed = false;
 	scoped_guard(mutex, &acio->lock) {
 		WRITE_ONCE(acio->native_sleep, false);
 		if (acio->target_cable_info != acio->current_cable_info)

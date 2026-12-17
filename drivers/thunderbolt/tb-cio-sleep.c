@@ -596,9 +596,10 @@ EXPORT_SYMBOL_FOR_MODULES(tb_cio_wake, "thunderbolt_apple");
 
 /*
  * Retire downstream routers and close the CIO sleep transaction after a failed
- * tb_cio_wake() once the host controller's power and DART are back, so system
- * resume can finish without panicking and the lost-link path can restart the
- * port.
+ * tb_cio_wake() or controller restart so system resume can finish without
+ * panicking and the lost-link path can restart the port. When the NHI is
+ * already marked going_away (controller or DART did not come back), leave the
+ * control channel stopped so later teardown touches no NHI rings.
  */
 void tb_cio_wake_abort_to_lost(struct tb *tb)
 {
@@ -609,7 +610,8 @@ void tb_cio_wake_abort_to_lost(struct tb *tb)
 	if (!tcm->cio_prepared)
 		return;
 	if (tcm->cio_ctl_stopped) {
-		tb_ctl_start(tb->ctl);
+		if (!tb->nhi->going_away)
+			tb_ctl_start(tb->ctl);
 		tcm->cio_ctl_stopped = false;
 	}
 	tb_switch_for_each_port(tb->root_switch, port) {

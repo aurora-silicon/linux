@@ -176,6 +176,7 @@ struct tb_nhi_ops {
 struct tb_nhi {
 	const struct tb_nhi_ops *ops;
 	unsigned int quirks;
+	bool going_away;
 };
 struct tb {
 	int lock;

@@ -29,7 +29,7 @@ def main():
     sources = {p: (ROOT / p).read_text() for p in paths}
     names = ['apple_nhi_cio_phy',
              'apple_nhi_cio_prepare', 'apple_nhi_cio_start_cpu', 'apple_nhi_cio_power_on',
-             'apple_nhi_cio_wake', 'apple_nhi_cio_domains_off', 'apple_nhi_cio_dart_off',
+             'apple_nhi_cio_degrade', 'apple_nhi_cio_wake', 'apple_nhi_cio_domains_off', 'apple_nhi_cio_dart_off',
              'apple_nhi_cio_suspend', 'apple_nhi_cio_resume', 'apple_nhi_cio_complete']
     # The PHY's steps, as T8132's lane PHY handle takes them (T6050's calls are not modelled).
     steps = re.search(r'^enum \{ CIO_PHY_PREPARE,[^\n]+', sources[paths[1]], re.M).group()
@@ -74,7 +74,7 @@ def main():
         'panic-on-wake-fail': ('if (ret && !anhi->cio_t6050) {', 'if (false) {'),
         'wake-fail-skip-abort': ('tb_cio_wake_abort_to_lost(anhi->tb);', '(void)0;'),
         'wake-fail-keeps-dp-aux-armed': ('anhi->dp_aux_armed = false;', '(void)0;'),
-        'wake-fail-skip-pci-lost': ('anhi->dp_aux_armed = false;\n\t\tif (anhi->cio_pcie)\n\t\t\tapple_pcie_tunnel_cio_lost(anhi->cio_pcie);',
+        'wake-fail-skip-pci-lost': ('anhi->dp_aux_armed = false;\n\tif (anhi->cio_pcie)\n\t\tapple_pcie_tunnel_cio_lost(anhi->cio_pcie);',
                                     'anhi->dp_aux_armed = false;'),
         'wake-fail-skip-wake-restart-owed': ('WRITE_ONCE(acio->wake_restart_owed, true);',
                                              '(void)0;'),

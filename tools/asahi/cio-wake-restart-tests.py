@@ -166,6 +166,9 @@ struct apple_cio {
 	bool pcie_tunnel_populated;
 	int pcie_bind_retries;
 	void *rtk;
+	bool rtk_off;
+	void *lstx_gpio;
+	bool lstx_high;
 	char *rc_base;
 	void *t6040_phy;
 };
