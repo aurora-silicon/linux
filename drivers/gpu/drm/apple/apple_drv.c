@@ -2831,11 +2831,11 @@ static int apple_probe_per_dcp(struct device *dev,
 	 * Those connectors are created per port once every pipeline is known,
 	 * so a pipeline whose only output is Type-C gets no connector here --
 	 * and no encoder either, because the port's encoder spans every
-	 * pipeline that can drive it.
+	 * pipeline that can drive it. Desktop 26.x drives its own route.
+	 * A dedicated merge peer also needs just the CRTC for discovery.
 	 */
-	/* Desktop 26.x drives its Type-C route itself, as a pipeline output. */
-	if (connector_type == DRM_MODE_CONNECTOR_USB &&
-	    !dcp_fw_compat_is_desktop(dcp)) {
+	if (dcp_data->hw.v27_peer_role == DCP_PEER_SECONDARY ||
+	    (connector_type == DRM_MODE_CONNECTOR_USB && !dcp_fw_compat_is_desktop(dcp))) {
 		dcp_link(dcp, crtc, NULL);
 		*encoder = NULL;
 		dcp_indicator_bind(dcp_data);
@@ -3190,7 +3190,7 @@ static const struct of_device_id apple_dcp_id_tbl[] = {
  */
 static bool apple_dcp_usable(struct device_node *np)
 {
-	return of_device_is_available(np) &&
+	return of_device_is_available(np) && dcp_t6031_output_usable(np) &&
 	       (!of_device_is_compatible(np, "apple,t6030-dcpext") ||
 		dcp_t6030_ext_native(np)) &&
 	       (!of_device_is_compatible(np, "apple,t8140-dcpext") ||

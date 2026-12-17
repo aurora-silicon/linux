@@ -159,7 +159,9 @@ struct dptx_port {
 	int linkcfg_completion;
 };
 ''' + relink + r'''
+enum { DCP_PEER_NONE, DCP_PEER_AUTO, DCP_PEER_PRIMARY, DCP_PEER_SECONDARY };
 struct apple_dcp {
+	struct { int v27_peer_role; } hw;
 	struct device *dev;
 	struct platform_device *pdev;
 	unsigned int fw_compat;
@@ -249,7 +251,11 @@ static bool dcp_t8132_tunnel_gone(struct apple_dcp *d, u32 p)
 { (void)d; (void)p; return false; }
 static void dcp_t8132_dptx_teardown_log(struct apple_dcp *d, u32 p, const char *op, int ret)
 { (void)d; (void)p; (void)op; (void)ret; }
-static int dcp_peer_unplug_v27(struct apple_dcp *d) { (void)d; return 0; }
+static bool peer_busy;
+static int peer_error;
+static void dcp_peer_retire_link(struct apple_dcp *d) { assert(d->hw.v27_peer_role == DCP_PEER_PRIMARY); }
+static bool dcp_peer_link_busy_v27(struct apple_dcp *d) { (void)d; return peer_busy; }
+static int dcp_peer_unplug_v27(struct apple_dcp *d) { (void)d; return peer_error; }
 static void av_service_disconnect(struct apple_dcp *d) { (void)d; }
 static int dcp_desktop_dptx_disconnect_oob(struct apple_dcp *d, u32 p) { (void)d; (void)p; return 0; }
 static int dcp_external_disconnect(struct apple_dcp *d, bool p) { (void)d; (void)p; return 0; }
@@ -362,6 +368,8 @@ static void unlock(void) { locks_busy = false; }
 static void reset(void)
 {
 	releases = hotplugs = detaches = connects = 0;
+	peer_busy = false;
+	peer_error = 0;
 	drm.master = NULL;
 	during_wait = NULL;
 	locks_busy = false;
@@ -407,6 +415,18 @@ int main(void)
 {
 	struct apple_dcp_typec_route route = { .dcp = &dcp };
 	struct apple_dcp_typec_port port = { .hpd = true };
+
+	reset(); dcp.hw.v27_peer_role = DCP_PEER_PRIMARY;
+	peer_busy = true;
+	check("a busy pair leaves its unplug pending",
+	      dcp_dptx_unplug_oob(&pdev, 0) == -EBUSY && dcp.typec_unplug_pending && !detaches);
+	peer_busy = false;
+	check("a successful retry clears the pending unplug",
+	      !dcp_dptx_unplug_oob(&pdev, 0) && !dcp.typec_unplug_pending && detaches == 1);
+	reset(); dcp.hw.v27_peer_role = DCP_PEER_PRIMARY;
+	peer_error = -EIO;
+	check("a refused paired unplug retains the route for retry",
+	      dcp_dptx_unplug_oob(&pdev, 0) == -EIO && dcp.typec_unplug_pending && !detaches);
 
 	reset(); unplug();
 	check("an unplug gives the CRTC back and tells userspace", released());

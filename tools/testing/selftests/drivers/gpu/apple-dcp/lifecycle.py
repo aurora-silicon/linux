@@ -795,7 +795,7 @@ def bounce(root):
          ' int dptx_die, dptx_phy, dptx_dfp_port, connector_type;\n'
          ' bool external, external_link_ready, crashed, rtkit_adopted, clamshell;\n'
          ' bool ext_idle_paused, ext272;' + ('' if '\n int fw_compat;' in unit else ' int fw_compat;') +
-         ' struct { bool fw_14_7_endpoints; } hw;\n'
+         ' struct { bool fw_14_7_endpoints; int v27_peer_role; } hw;\n'
          ' struct { bool active; } split;\n'
          ' bool hdmi_hpd;')
     old_raw = unit[unit.index('static int dcp_dptx_connect_raw('):]
@@ -826,6 +826,9 @@ typedef uint8_t u8;
 #define dev_dbg(...) ((void)0)
 #define dev_info(...) ((void)0)
 #define DRM_MODE_CONNECTOR_DisplayPort 10
+/* H17P must never enter the T6031 dedicated-peer connect path. */
+#define DCP_PEER_PRIMARY 2
+#define dcp_peer_connect_v27(...) (assert(!"T6031 connect on H17P"), -EINVAL)
 #define DCP_FIRMWARE_H17P 17
 #define DCP_FIRMWARE_V_13_5 2
 #define DPTX_CONNECT_TIMEOUT 2000
@@ -2153,6 +2156,8 @@ def readiness(root):
         function(dcp, 'bool dcp_h17p_external_ready('),
         # A failed T8122 dcpext stays bound without a pipeline; none fails here.
         apple_function(root, 'dcp_ext_unusable'),
+        # These synthetic H17P nodes have no T6031 display aliases.
+        '#define dcp_t6031_output_usable(np) true',
         function(drm, 'static bool apple_dcp_usable('),
         function(drm, 'static int add_dcp_components('),
         boot_display,

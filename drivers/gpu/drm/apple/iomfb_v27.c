@@ -727,6 +727,8 @@ static bool trampoline_hotplug_h17p(struct apple_dcp *dcp, int tag,
 		dcp_peer_display_ids_v27(dcp,
 			get_unaligned_le32(request->tiled_display + 0x3b),
 			get_unaligned_le32(request->tiled_display + 0x47));
+	else if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY)
+		dcp_peer_display_ids_v27(dcp, 0, 0);
 	if (!(request->tiled_display_null & 1))
 		memcpy(out, request->tiled_display,
 		       sizeof(request->tiled_display));

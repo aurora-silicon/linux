@@ -37,13 +37,15 @@ def extract_fn(src: str, name: str) -> str:
 
 
 h17p_slice = H17P[H17P.index('#define IOMFB_DROPPED_MAX'):H17P.index('\n/* The H17P swap boundary')]
-forget_fn = extract_fn(V26, 'dcp_peer_forget')
+forget_fn = '\n'.join((extract_fn(V26, 'dcp_peer_quarantine_locked'),
+                       extract_fn(RUNTIME, 'dcp_peer_timeout_v27'),
+                       extract_fn(V26, 'dcp_peer_forget')))
 sync_fn = extract_fn(V26, 'dcp_peer_retire_sync')
 record_fn = extract_fn(RUNTIME, 'dcp_peer_record_retired_v27')
 transition_end_fn = extract_fn(RUNTIME, 'dcp_peer_transition_end')
-stop_once_fn = extract_fn(RUNTIME, 'dcp_peer_stop_v27_once')
+stop_once_fn = extract_fn(RUNTIME, 'dcp_peer_stop_needed_v27') + '\n' + extract_fn(RUNTIME, 'dcp_peer_stop_v27_once')
 stop_fn = extract_fn(RUNTIME, 'dcp_peer_stop_v27')
-stop_wait_fn = extract_fn(RUNTIME, 'dcp_peer_stop_wait_v27')
+stop_wait_fn = extract_fn(RUNTIME, 'dcp_peer_drain_v27') + '\n' + extract_fn(RUNTIME, 'dcp_peer_stop_wait_v27')
 
 if '--drop-retire-sync' in sys.argv:
     sync_fn = 'static void dcp_peer_retire_sync(void) { (void)down_write; (void)up_write; }\n'
@@ -60,6 +62,7 @@ TEST = r'''
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+typedef uint8_t u8; typedef int64_t ktime_t;
 typedef uint32_t u32; typedef int32_t s32; typedef uint64_t u64;
 
 #define DCP_FIRMWARE_V_27_0 27
@@ -161,6 +164,7 @@ static struct mutex_mock dcp_peer_lock = { .m = PTHREAD_MUTEX_INITIALIZER, .is_p
 static struct rwsem_mock dcp_peer_retire_rwsem = { .rw = PTHREAD_RWLOCK_INITIALIZER };
 
 static _Thread_local bool tls_holding_peer_lock;
+#define lockdep_assert_held(m) assert((m) == &dcp_peer_lock && tls_holding_peer_lock)
 static atomic_bool g_peer_lock_attempted;
 static void (*pre_iomfb_lock_hook)(struct mutex_mock *m);
 
@@ -231,8 +235,9 @@ static void mutex_unlock_guard(struct mutex_guard *g)
 
 ''' + HEADER.replace('#include <linux/types.h>', '') + '\n' + h17p_slice + r'''
 
+enum { DCP_PEER_NONE, DCP_PEER_AUTO, DCP_PEER_PRIMARY, DCP_PEER_SECONDARY };
 struct dcp_peer_tiling {
-	bool active;
+	bool active, vftg;
 };
 
 struct apple_dcp {
@@ -242,7 +247,10 @@ struct apple_dcp {
 	struct apple_dcp *peer_owner;
 	struct dcp_peer_tiling peer_tiling;
 	struct dcp_peer_frames_v27 peer_frames;
-	bool peer_unbinding;
+	bool peer_unbinding, peer_stop_owed, peer_quarantined, peer_release_pending, crashed;
+	struct { int v27_peer_role; } hw;
+	bool mode_state;
+	void *peer_session;
 	bool peer_transition_active;
 	u32 peer_transition_seq;
 	struct {
@@ -253,6 +261,18 @@ struct apple_dcp {
 	struct dcp_present_state_h17p present_state_h17p;
 };
 
+/* Automatic pairs in these tests have no dedicated link or retained DMA session. */
+static void dcp_mode_invalidate(bool *valid) { *valid = false; }
+static void dcp_peer_dma_end_locked(struct apple_dcp *d, bool retain)
+{
+	(void)retain;
+	assert(!d->peer_session);
+}
+static struct apple_dcp *dcp_peer_release_locked(struct apple_dcp *d)
+{
+	assert(!d->peer_release_pending);
+	return NULL;
+}
 static void (*g_quiesce_hook)(struct apple_dcp *dcp, struct apple_dcp *peer, int *ret);
 static int g_settle_ret;
 static atomic_uint g_quiesce_calls;
@@ -519,7 +539,9 @@ static void hook_modeset_between_acquire(const volatile void *ptr)
 {
 	struct split_modeset_ctx *ctx = g_split_ctx;
 
-	if (!ctx || ptr != &ctx->owner->peer_frames.active)
+	/* Inject the racing modeset only at the unlocked wait predicate. */
+	if (!ctx || tls_holding_peer_lock || ptr != &ctx->owner->peer_frames.active ||
+	    READ_ONCE(ctx->owner->peer_transition_active))
 		return;
 	g_acquire_hook = NULL;
 	mutex_lock_impl(&dcp_peer_lock);

@@ -423,14 +423,16 @@ struct dptx_port {
 	struct completion linkcfg_completion;
 };
 struct apple_connector { struct platform_device *dcp; struct work_struct hotplug_wq; };
+enum { DCP_PEER_NONE, DCP_PEER_AUTO, DCP_PEER_PRIMARY, DCP_PEER_SECONDARY };
 struct apple_dcp {
 	struct device *dev;
 	int fw_compat;
-	struct { u32 num_dptx_ports; u8 dptx_endpoint; bool sink_metadata_edid, external_processor; } hw;
+	struct { int v27_peer_role; u32 num_dptx_ports; u8 dptx_endpoint; bool sink_metadata_edid, external_processor; } hw;
 	struct mutex hpd_mutex, tb_lock, dptx_gate_lock;
 	struct task_struct *dptx_gate_task;
 	u64 dptx_gate_cookie;
 	void *phy, *avep, *relink_lock, *relink;
+	struct mutex peer_link_lock;
 	struct { bool ext_pipe_off; } *desktop;
 	struct apple_connector *connector;
 	bool external, external_native, dptx_tunnel, typec_cable_connected, typec_crtc_off,
@@ -733,6 +735,11 @@ static void dcp_t8132_dptx_teardown_log(struct apple_dcp *d, u32 port, const cha
 static void dcp_t8132_hpd_low(struct apple_dcp *d, u32 port) { (void)d; (void)port; abort(); }
 static void iomfb_m4_external_link_gone(struct apple_dcp *d) { (void)d; }
 static void iomfb_m4_ext_relink_lost(struct apple_dcp *d) { (void)d; }
+static int dcp_peer_connect_v27(struct apple_dcp *d, const struct dcp_fabric_session *session,
+				bool cable, bool recovery) { abort(); }
+static int dcp_peer_disconnect_locked(struct apple_dcp *d) { abort(); }
+static void dcp_peer_retire_link(struct apple_dcp *d) { (void)d; assert(false); }
+static bool dcp_peer_link_busy_v27(struct apple_dcp *d) { (void)d; return false; }
 static int dcp_peer_unplug_v27(struct apple_dcp *d) { (void)d; return 0; }
 static void disconnected_hpd_event(struct apple_connector *c) { (void)c; }
 static void apple_connector_queue_release_crtc(struct apple_connector *c) { (void)c; }

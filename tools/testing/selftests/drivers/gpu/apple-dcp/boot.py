@@ -303,6 +303,7 @@ struct device_node {
     bool has_dcp_ready;
     u32 dcp_ready;
     bool has_dcpext_ready;
+    int dcpext_ready_cells;
     u32 dcpext_ready;
 };
 struct device {
@@ -363,6 +364,16 @@ static int of_property_read_variable_u32_array(const struct device_node *np, con
     int cells = of_property_count_u32_elems(np, name);
     const u32 *src;
 
+    if (np && !strcmp(name, "apple,t6031-dcpext-firmware-ready")) {
+        if (!np->has_dcpext_ready)
+            return -ENOENT;
+        cells = np->dcpext_ready_cells;
+        if (cells < min || (max && cells > max))
+            return -EINVAL;
+        assert(min == 1);
+        *out = np->dcpext_ready;
+        return 1;
+    }
     if (cells < min || (max && cells > max))
         return -EINVAL;
     /* A zero maximum reads just the requested prefix, as in drivers/of/property.c. */
@@ -1094,7 +1105,9 @@ def t6031_dcpext_v27_admission(root):
     gate = (root / 'drivers/soc/apple/display-gate.c').read_text()
     prelude = _v27_prelude(root).replace('struct device_node {', '''
 struct device_node {
-    unsigned phandle, sid;
+    unsigned phandle, sid, index, index_cells;
+    bool phy, graph, connector, hpd;
+    uint64_t reg, size, base, length;
     const char *label, *status;
     bool reserved;
 ''', 1)
@@ -1104,23 +1117,36 @@ struct device_node {
     assert(!strcmp(name, "apple,firmware-uuid"));
     if (!np ||''', 1)
     prelude = prelude.replace('    if (!strcmp(name, "apple,clock-ids"))', '''
+    if (!strcmp(name, "apple,t6031-dcpext-firmware-ready"))
+        return np->has_dcpext_ready;
+    if (!strcmp(name, "apple,connector-type"))
+        return np->connector;
+    if (!strcmp(name, "hdmi-hpd-gpios"))
+        return np->hpd;
+    if (!strcmp(name, "phys"))
+        return np->phy;
     if (!strcmp(name, "memory-region"))
         return np->reserved;
     if (!strcmp(name, "apple,clock-ids"))''', 1)
-    prelude = prelude.replace('    if (np && !strcmp(name, "apple,t8132-dcp-firmware-ready")',
-                              '''    if (!strcmp(name, "apple,t6031-dcpext-firmware-ready")) {
-        *out = np->dcpext_ready;
-        return np->has_dcpext_ready ? 0 : -ENOENT;
+    prelude = prelude.replace('    int cells = of_property_count_u32_elems(np, name);', """
+    if (!strcmp(name, "apple,dcp-index")) {
+        if (np->index_cells != 1 || min != 1 || max != 1) return -EINVAL;
+        *out = np->index;
+        return 1;
     }
-    if (np && !strcmp(name, "apple,t8132-dcp-firmware-ready")''', 1)
+    int cells = of_property_count_u32_elems(np, name);""", 1)
+    display_h = (root / 'include/linux/soc/apple/display.h').read_text()
+    prelude += block(display_h, 'static inline bool apple_t6031_dcp_peer_image(') + '\n'
     funcs = '\n'.join(block(gate, marker) for marker in (
         'static bool __init gate_disabled(', 'static struct device_node *__init gate_target(',
         'static bool __init gate_ps_is(', 'static bool __init gate_node_in(',
         'static int __init gate_ext_routes(', 'static int __init gate_t8122_dcpext_shares_dart(',
+        'static __always_inline bool gate_t6031_dpin_valid(',
+        'static bool __init gate_t6031_peer_dart(',
         'static void __init gate_t8122_dcpext_one(', 'static void __init gate_t8122_dcpext('))
     return prelude + r'''
 #define __init
-#define GATE_T8122_XBARS 3
+''' + re.search(r'^#define GATE_T8122_XBARS.*', gate, re.M)[0] + r'''
 #define PMGR_PS_ACTIVE 15
 #define IS_ENABLED(x) 1
 #define gate_warn(...)
@@ -1137,7 +1163,7 @@ struct device_node {
 #define gate_cs_alloc() (&changes)
 #define gate_cs_free(cs) ((void)(cs))
 #define gate_report_entry(r,e) NULL
-#define gate_report_entry_any(r,e) get(&report)
+#define gate_report_entry_any(r,e) (!strcmp(e, report_name) ? get(&report) : NULL)
 #define gate_ps_parent(n) get(&cpu)
 #define gate_t8122_atc_common(n) get(&common_node)
 #define of_get_available_child_by_name(n,k) NULL
@@ -1146,12 +1172,51 @@ struct device_node {
 #define for_each_child_of_node(n,c) for ((c)=route_nodes; (n) && (c)<route_nodes+3; (c)++)
 struct of_changeset { unsigned routes, applied, aliases; };
 struct of_phandle_args { int args_count; u32 args[1]; struct device_node *np; };
-static struct of_changeset changes, *gate_t8122_dcpext_cs;
+static struct of_changeset changes, active, *gate_t8122_dcpext_cs, *gate_t6031_peer_cs;
+typedef uint64_t u64;
+#define SZ_16K 0x4000
+#define SZ_1T 0x10000000000ULL
+#define SZ_64G 0x1000000000ULL
+#define of_node_get get
+#define of_graph_is_present(np) ((np)->graph)
+#define of_property_read_u32(np,key,out) (of_property_read_variable_u32_array(np,key,out,1,1) == 1 ? 0 : -EINVAL)
+static int of_property_read_variable_u64_array(struct device_node *np, const char *key,
+                                                u64 *out, int min, int max)
+{
+    assert(min == 2 && max == 2);
+    if (!strcmp(key, "reg")) {
+        out[0] = np->reg;
+        out[1] = np->size;
+    } else {
+        assert(!strcmp(key, "apple,dma-range"));
+        out[0] = np->base;
+        out[1] = np->length;
+    }
+    return 2;
+}
 static const struct { const char *pwrstate_compat, *dispext_entry; }
     gate_t6031 = {"apple,t6031-pmgr-pwrstate", "report@11"}, *gate_soc = &gate_t6031;
 static struct { bool report; } gate_reuse;
 static struct device_node panel, ext, io, data_dart, display_dart, mailbox, fe, cpu, report;
-static struct device_node xbars[3], common_node, route_nodes[3], route_parent;
+static struct device_node xbars[4], common_node, route_nodes[3], route_parent;
+static int mux_count;
+static const char *report_name;
+static bool routed;
+static const char *mux_names[] = {
+    "dp-xbar", "typec0", "typec1", "typec2", "typec0-dpin0", "typec0-dpin1",
+    "typec1-dpin0", "typec1-dpin1", "typec2-dpin0", "typec2-dpin1"
+};
+static int bad_cell, bad_provider, bad_name, bad_parse;
+#define of_property_match_string match_mux
+static unsigned enabled_xbars;
+static int match_mux(const struct device_node *np, const char *prop, const char *name)
+{
+    assert(np == &ext && !strcmp(prop, "mux-control-names"));
+    for (int i = 0; i < mux_count && i < 10; i++)
+        if (i != bad_name && !strcmp(name, mux_names[i]))
+            return i;
+    return -ENOENT;
+}
 static unsigned refusals;
 static bool nomodeset;
 static struct device_node *get(struct device_node *np) { of_node_refs++; return np; }
@@ -1160,7 +1225,7 @@ static struct device_node *of_get_child_by_name(struct device_node *np, const ch
     assert(np == &ext);
     if (!strcmp(name, "piodma")) return get(&io);
     assert(!strcmp(name, "typec-routes"));
-    return get(&route_parent);
+    return routed ? get(&route_parent) : NULL;
 }
 static struct device_node *of_parse_phandle(struct device_node *np, const char *name, int index)
 {
@@ -1169,14 +1234,20 @@ static struct device_node *of_parse_phandle(struct device_node *np, const char *
 }
 static int of_count_phandle_with_args(const struct device_node *np, const char *list, const char *cells)
 {
-    return !strcmp(list, "mux-controls") ? 3 : 1;
+    return !strcmp(list, "mux-controls") ? mux_count : 1;
 }
 static int of_parse_phandle_with_args(const struct device_node *np, const char *list,
                                       const char *cells, int i, struct of_phandle_args *a)
 {
     a->args_count = 1;
     a->args[0] = 0;
-    if (!strcmp(list, "mux-controls")) a->np = get(&xbars[i]);
+    if (!strcmp(list, "mux-controls")) {
+        assert(i >= 0 && i < 10);
+        if (i == bad_parse) return -EINVAL;
+        int provider = i < 4 ? i : 1 + (i - 4) / 2;
+        a->np = get(&xbars[i == bad_provider ? 0 : provider]);
+        a->args[0] = i == bad_cell ? 3 : i < 4 ? 0 : 1 + (i - 4) % 2;
+    }
     else if (!strcmp(list, "mboxes")) { a->np = get(&mailbox); a->args_count = 0; }
     else {
         assert(!strcmp(list, "iommus"));
@@ -1196,6 +1267,11 @@ static int of_changeset_update_prop_string(struct of_changeset *cs, struct devic
                                            const char *name, const char *value)
 {
     assert(!strcmp(name, "status") && !strcmp(value, "okay"));
+    for (unsigned i=0; i<4; i++)
+        if (np == &xbars[i]) {
+            assert(!(enabled_xbars & (1U << i)));
+            enabled_xbars |= 1U << i;
+        }
     for (unsigned i=0; i<3; i++)
         if (np == &route_nodes[i]) cs->routes |= 1U << i;
     return 0;
@@ -1209,7 +1285,8 @@ static void reset(void)
         .fw = {27,2,0}, .fw_cells = 3, .compat = {27,2,0}, .compat_cells = 3 };
     ext = (struct device_node){ .compatible = "apple,t6031-dcpext", .status = "disabled",
         .fw = {27,2,0}, .fw_cells = 3, .compat = {27,2,0}, .compat_cells = 3,
-        .reserved = true, .has_dcpext_ready = true, .dcpext_ready = 1, .sid = 5 };
+        .reserved = true, .has_dcpext_ready = true, .dcpext_ready_cells = 1,
+        .dcpext_ready = 1, .sid = 5 };
     of_nodes[0] = &panel;
     of_nodes[1] = &ext;
     io.sid = 4;
@@ -1222,12 +1299,37 @@ static void reset(void)
     gate_reuse.report = true;
     for (unsigned i=0; i<3; i++) {
         route_nodes[i].status = "disabled";
+    }
+    ext.index = 1;
+    ext.index_cells = 1;
+    report_name = "report@11";
+    routed = true;
+    mux_count = 3;
+    bad_cell = bad_provider = bad_name = bad_parse = -1;
+    enabled_xbars = 0;
+    for (unsigned i=0; i<4; i++) {
         xbars[i] = (struct device_node){ .compatible = "apple,t6020-display-crossbar", .status = "disabled" };
     }
     changes = (struct of_changeset){};
-    gate_t8122_dcpext_cs = NULL;
+    gate_t8122_dcpext_cs = gate_t6031_peer_cs = NULL;
     refusals = 0;
     nomodeset = false;
+}
+static void peer(void)
+{
+    reset();
+    gate_t8122_dcpext_cs = &active;
+    data_dart.reg = 0x44930c000ULL;
+    display_dart.reg = 0x449304000ULL;
+    data_dart.size = display_dart.size = SZ_16K;
+    data_dart.base = display_dart.base = SZ_1T;
+    data_dart.length = display_dart.length = SZ_64G;
+    ext.index = 2;
+    report_name = "report@12";
+    fe.label = "dispext1_fe";
+    cpu.label = "dispext1_cpu";
+    routed = false;
+    mux_count = -ENOENT;
 }
 static void expect(bool image, bool admitted)
 {
@@ -1237,13 +1339,57 @@ static void expect(bool image, bool admitted)
     assert(dcp_check_firmware_version(&dev) == (image ? DCP_FIRMWARE_V_27_0 : DCP_FIRMWARE_UNKNOWN));
     gate_t8122_dcpext(of_nodes[0], true);
     assert(!of_node_refs);
+    assert(enabled_xbars == (admitted && routed ? (mux_count == 3 ? 7 : 15) : 0));
     assert(changes.applied == admitted && refusals == !admitted);
-    assert(changes.routes == (admitted ? 7 : 0) && changes.aliases == admitted);
-    assert(!!gate_t8122_dcpext_cs == admitted);
+    assert(changes.routes == (admitted && routed ? 7 : 0) && changes.aliases == admitted);
+    if (gate_t8122_dcpext_cs == &active)
+        assert(!!gate_t6031_peer_cs == admitted);
+    else
+        assert(!!gate_t8122_dcpext_cs == admitted && !gate_t6031_peer_cs);
 }
 int main(void)
 {
     reset(); expect(true, true);
+    peer(); expect(true, true);
+    peer(); ext.index = 1; expect(true, false);
+    peer(); ext.index_cells = 2; expect(true, false);
+    peer(); ext.dcpext_ready_cells = 2; expect(true, false);
+    peer(); panel.uuid = APPLE_T6031_DCP_26B131_UUID; expect(true, false);
+    peer(); panel.uuid = "11111111-2222-3333-4444-555555555555"; expect(true, false);
+    peer(); panel.uuid_count = 0; expect(true, false);
+    peer(); panel.uuid_count = 2; expect(true, false);
+    peer(); cpu.label = "dispext0_cpu"; expect(true, false);
+    peer(); fe.label = "dispext0_fe"; expect(true, false);
+    peer(); report_name = "report@11"; expect(true, false);
+    peer(); data_dart.size--; expect(true, false);
+    peer(); data_dart.base = 0; expect(true, false);
+    peer(); display_dart.reg = data_dart.reg; expect(true, false);
+    peer(); display_dart.length++; expect(true, false);
+    peer(); ext.graph = true; expect(true, false);
+    peer(); ext.connector = true; expect(true, false);
+    peer(); ext.hpd = true; expect(true, false);
+    peer(); ext.phy = true; expect(true, false);
+    peer(); routed = true; expect(true, false);
+    peer(); mux_count = 3; expect(true, false);
+    peer(); display_dart.status = "okay"; expect(true, false);
+    peer(); ext.reserved = false; expect(true, false);
+    reset(); ext.index = 2;
+    gate_t8122_dcpext(&panel, true);
+    assert(!changes.applied && !gate_t8122_dcpext_cs && !gate_t6031_peer_cs && !of_node_refs);
+    reset(); mux_count = 4; expect(true, true);
+    reset(); mux_count = 10; expect(true, true);
+    for (int n = 5; n <= 11; n++) {
+        if (n == 10) continue;
+        reset(); mux_count = n; expect(true, false);
+    }
+    for (int i = 0; i < 10; i++) {
+        reset(); mux_count = 10; bad_cell = i; expect(true, false);
+        reset(); mux_count = 10; bad_parse = i; expect(true, false);
+        reset(); mux_count = 10; bad_name = i; expect(true, false);
+        if (i) {
+            reset(); mux_count = 10; bad_provider = i; expect(true, false);
+        }
+    }
     reset(); ext.dcpext_ready = 2; expect(true, true);
     /* Linux admits 26B131, newer point-release, and absent UUIDs on 27.2.0. */
     reset(); panel.uuid = APPLE_T6031_DCP_26B131_UUID; expect(true, true);
@@ -1261,6 +1407,8 @@ int main(void)
     reset(); ext.compat[1] = 0; expect(false, false);
     reset(); ext.dcpext_ready = 0; expect(true, false);
     reset(); ext.dcpext_ready = 3; expect(true, false);
+    reset(); ext.dcpext_ready_cells = 0; expect(true, false);
+    reset(); ext.dcpext_ready_cells = 2; expect(true, false);
     reset(); ext.has_dcpext_ready = false; expect(true, false);
     reset(); ext.reserved = false; expect(true, false);
     reset(); ext.sid = 4; expect(true, false);

@@ -209,6 +209,7 @@ struct dcp_swap_submit_req_test {
 };
 #define DCP_FW_SWAP(d) ((d)->swap_req)
 enum { DCP_IOMFB_METHODS_DEFAULT = 0, DCP_IOMFB_METHODS_H17G = 1 };
+enum { DCP_PEER_NONE, DCP_PEER_AUTO, DCP_PEER_PRIMARY };
 struct apple_dcp {
     unsigned long iomfb_surfaces[1];
     struct dcp_camera_indicator {
@@ -221,7 +222,7 @@ struct apple_dcp {
         u32 surf;
         bool has_surf;
     } camera_ind;
-    struct { int iomfb_method_profile; } hw;
+    struct { int iomfb_method_profile, v27_peer_role; } hw;
     struct { ktime_t last_complete; void *next_scanout; } iomfb;
     struct { struct drm_crtc base; } *crtc;
     struct dcp_swap_submit_req_test swap_req;

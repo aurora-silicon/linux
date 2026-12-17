@@ -42,6 +42,7 @@ functions = '\n'.join(function(f, n) for f, n in (
     ('dcp_backlight.c', 'dcp_backlight_retry_delay_locked'),
     ('dcp_backlight.c', 'dcp_backlight_retry_delay'),
     ('iomfb.c', 'iomfb_present_failed_h17p'),
+    ('iomfb.c', 'iomfb_release_dropped_h17p'),
     ('iomfb.c', 'iomfb_present_complete_h17p'),
     ('iomfb.c', 'iomfb_queue_advance'), ('iomfb.c', 'iomfb_backlight_retry')))
 prefix = r'''

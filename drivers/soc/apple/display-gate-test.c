@@ -157,6 +157,7 @@ static int gt_fixture_t6041 __initdata = -1;
 static int gt_live_soc __initdata = -1;
 
 struct gate_test {
+	bool applied;
 	const struct gt_soc *s;
 	struct of_changeset cs;	/* this case's own edits to the test tree */
 	const char *pmp_uuid;	/* the PMP image the values name: the fixture's unless set */
@@ -219,11 +220,17 @@ static void __init gt_detach(struct kunit *test, const char *path)
 	KUNIT_ASSERT_EQ(test, of_changeset_detach_node(&t->cs, gt_node(test, path)), 0);
 }
 
-static void __init gt_run(struct kunit *test)
+static void __init gt_apply_edits(struct kunit *test)
 {
 	struct gate_test *t = test->priv;
 
 	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	t->applied = true;
+}
+
+static void __init gt_run(struct kunit *test)
+{
+	gt_apply_edits(test);
 	gate_run(true);
 }
 
@@ -326,6 +333,8 @@ static void __init gt_expect_enabled(struct kunit *test)
 		KUNIT_EXPECT_NE(test, gate_pmp_ovcs, 0);
 	}
 
+	aic = gt_node(test, s->aic);
+
 	/* The DCP waits for the internal display request. */
 	entry = of_parse_phandle(gt_node(test, s->dcp), "apple,pmp-report", 0);
 	KUNIT_ASSERT_NOT_NULL(test, entry);
@@ -333,6 +342,7 @@ static void __init gt_expect_enabled(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, of_device_is_available(entry));
 	report = of_get_parent(entry);
 	of_node_put(entry);
+	KUNIT_ASSERT_NOT_NULL(test, report);
 	KUNIT_EXPECT_TRUE(test, of_device_is_compatible(report, s->report_compat));
 
 	/* The PMP holds this Mac's values and stays halted for the report driver. */
@@ -341,19 +351,22 @@ static void __init gt_expect_enabled(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, pmp);
 	KUNIT_EXPECT_TRUE(test, of_device_is_compatible(pmp, s->pmp_compat));
 	KUNIT_EXPECT_FALSE(test, of_device_is_available(pmp));
-	KUNIT_ASSERT_EQ(test, of_property_read_string(pmp, "apple,tunable-uuid", &uuid), 0);
-	KUNIT_EXPECT_STREQ(test, uuid, t->pmp_uuid);
+	KUNIT_EXPECT_EQ(test, of_property_read_string(pmp, "apple,tunable-uuid", &uuid), 0);
+	if (uuid)
+		KUNIT_EXPECT_STREQ(test, uuid, t->pmp_uuid);
 	KUNIT_EXPECT_TRUE(test, of_property_present(pmp, "apple,tunable-test"));
 	KUNIT_EXPECT_TRUE(test, of_property_present(pmp, "apple,board-id"));
 	KUNIT_EXPECT_TRUE(test, of_property_present(pmp, "apple,dram-vendor-id"));
 
 	/* Its DART and mailbox interrupt through the DCP mailbox's parent. */
-	aic = gt_node(test, s->aic);
 	dart = of_parse_phandle(pmp, "iommus", 0);
 	mbox = of_parse_phandle(pmp, "mboxes", 0);
 	of_node_put(pmp);
-	KUNIT_ASSERT_NOT_NULL(test, dart);
-	KUNIT_ASSERT_NOT_NULL(test, mbox);
+	KUNIT_EXPECT_NOT_NULL(test, dart);
+	KUNIT_EXPECT_NOT_NULL(test, mbox);
+	if (!dart || !mbox)
+		goto put_nodes;
+
 	KUNIT_EXPECT_STREQ(test, of_node_full_name(dart), s->pmp_dart);
 	KUNIT_EXPECT_STREQ(test, of_node_full_name(mbox), s->pmp_mbox);
 	/* The overlay's stay disabled; the reused ones stay as described. */
@@ -366,6 +379,7 @@ static void __init gt_expect_enabled(struct kunit *test)
 	parent = 0;
 	KUNIT_EXPECT_EQ(test, of_property_read_u32(mbox, "interrupt-parent", &parent), 0);
 	KUNIT_EXPECT_EQ(test, parent, aic->phandle);
+put_nodes:
 	of_node_put(mbox);
 	of_node_put(dart);
 
@@ -409,9 +423,9 @@ static int __init gt_init(struct kunit *test, const struct gt_soc *s)
 {
 	struct gate_test *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
 
+	test->priv = t;
 	if (!t)
 		return -ENOMEM;
-	test->priv = t;
 	t->s = s;
 	t->pmp_uuid = s->pmp_uuid;
 	of_changeset_init(&t->cs);
@@ -420,6 +434,7 @@ static int __init gt_init(struct kunit *test, const struct gt_soc *s)
 	gate_pmp_ovcs = 0;
 	gate_pmp_reused = false;
 	gate_t8122_dcpext_cs = NULL;
+	gate_t6031_peer_cs = NULL;
 	if (gt_live_soc)
 		kunit_skip(test, "the booted device tree has its own /soc");
 	return 0;
@@ -444,7 +459,15 @@ static void __init gt_exit(struct kunit *test)
 {
 	struct gate_test *t = test->priv;
 
-	/* The T8122 dcpext's changes build on the display's: reverted first. */
+	if (!t)
+		return;
+
+	/* Each display stream appends to the list left by its predecessor. */
+	if (gate_t6031_peer_cs) {
+		of_changeset_revert(gate_t6031_peer_cs);
+		gate_cs_free(gate_t6031_peer_cs);
+		gate_t6031_peer_cs = NULL;
+	}
 	if (gate_t8122_dcpext_cs) {
 		of_changeset_revert(gate_t8122_dcpext_cs);
 		gate_cs_free(gate_t8122_dcpext_cs);
@@ -465,7 +488,8 @@ static void __init gt_exit(struct kunit *test)
 		of_changeset_revert(&gate_cs);
 		of_changeset_destroy(&gate_cs);
 	}
-	of_changeset_revert(&t->cs);
+	if (t->applied)
+		KUNIT_EXPECT_EQ(test, of_changeset_revert(&t->cs), 0);
 	of_changeset_destroy(&t->cs);
 	of_node_put(gate_pmp_values);
 	gate_pmp_values = NULL;
@@ -638,11 +662,10 @@ static void __init gt_t6031_ext_prepare(struct kunit *test)
 
 static void __init gate_t6031_ext_fe_before_cpu(struct kunit *test)
 {
-	struct gate_test *t = test->priv;
 	struct gate_ext ext = {};
 
 	gt_t6031_ext_prepare(test);
-	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	gt_apply_edits(test);
 
 	ext.dcp = of_node_get(gt_node(test, "/soc/dcpext@38ac00000"));
 	KUNIT_EXPECT_EQ(test, gate_ext_resolve(&ext), 0);
@@ -660,13 +683,12 @@ static void __init gate_t6031_ext_fe_before_cpu(struct kunit *test)
 
 static void __init gate_t6031_ext_cpu_first_rejected(struct kunit *test)
 {
-	struct gate_test *t = test->priv;
 	struct gate_ext ext = {};
 
 	gt_t6031_ext_prepare(test);
 	gt_set_u32(test, "/soc/dcpext@38ac00000", "power-domains",
 		   gt_node(test, "/soc/power-management@292280000/power-controller@318")->phandle);
-	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	gt_apply_edits(test);
 
 	ext.dcp = of_node_get(gt_node(test, "/soc/dcpext@38ac00000"));
 	KUNIT_EXPECT_EQ(test, gate_ext_resolve(&ext), -EINVAL);
@@ -675,13 +697,12 @@ static void __init gate_t6031_ext_cpu_first_rejected(struct kunit *test)
 
 static void __init gate_t6031_ext_dart_on_fe_rejected(struct kunit *test)
 {
-	struct gate_test *t = test->priv;
 	struct gate_ext ext = {};
 
 	gt_t6031_ext_prepare(test);
 	gt_set_u32(test, "/soc/iommu@38930c000", "power-domains",
 		   gt_node(test, "/soc/power-management@292280000/power-controller@310")->phandle);
-	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	gt_apply_edits(test);
 
 	ext.dcp = of_node_get(gt_node(test, "/soc/dcpext@38ac00000"));
 	KUNIT_EXPECT_EQ(test, gate_ext_resolve(&ext), -EINVAL);
@@ -707,7 +728,7 @@ static void __init gate_t6031_ext_cpu_before_fe(struct kunit *test)
 		   gt_node(test, "/soc/power-management@292280000/power-controller@310")->phandle);
 	gt_set_u32(test, "/soc/power-management@292280000/power-controller@310", "power-domains",
 		   gt_node(test, "/soc/power-management@292280000/power-controller@300")->phandle);
-	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	gt_apply_edits(test);
 
 	ext.dcp = of_node_get(gt_node(test, "/soc/dcpext@38ac00000"));
 	gate_soc = &cpu_first;
@@ -1056,6 +1077,169 @@ static void __init gt_set_u32_array(struct kunit *test, const char *path, const 
 	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(&t->cs, np, name, val, n), 0);
 }
 
+#define GT_T6031_DCPEXT		"/soc/dcp@306c00000"
+#define GT_T6031_READY		"apple,t6031-dcpext-firmware-ready"
+#define GT_T6031_ENTRY		"/soc/pmp_report@2903c0000/report@11"
+
+static const struct gt_t6031_marker {
+	const char *name;
+	unsigned int bytes;
+	u32 value;
+	bool enable;
+} gt_t6031_markers[] = {
+	{ "empty", 0, 0, false },
+	{ "short", 3, 0, false },
+	{ "trailing_byte", 5, 1, false },
+	{ "trailing_cell", 8, 2, false },
+	{ "zero", 4, 0, false },
+	{ "three", 4, 3, false },
+	{ "requested", 4, 1, true },
+	{ "default", 4, 2, true },
+};
+
+KUNIT_ARRAY_PARAM_DESC(gt_t6031_marker, gt_t6031_markers, name);
+
+static void __init gate_t6031_dcpext_ready(struct kunit *test)
+{
+	static const char * const nodes[] = {
+		GT_T6031_DCPEXT, GT_T6031_DCPEXT "/typec-routes/route", GT_T6031_ENTRY,
+		"/soc/ext-dart", "/soc/ext-disp", "/soc/ext-mbox", "/soc/ext-mux0",
+		"/soc/ext-mux1", "/soc/ext-mux2", "/soc/ext-mux3",
+	};
+	const struct gt_t6031_marker *m = test->param_value;
+	struct device_node *ext = gt_node(test, GT_T6031_DCPEXT);
+	struct device_node *display = gt_node(test, gt_t6031.display);
+	u32 cells[] = { m->value, 0xdeadbeef };
+	int len, i;
+
+	gt_set_string(test, gt_t6031.dcp, "apple,firmware-uuid", APPLE_T6031_DCP_26B123_UUID);
+	gt_set_u32_array(test, gt_t6031.dcp, "apple,firmware-version", gt_v27_2, 3);
+	gt_set_u32_array(test, gt_t6031.dcp, "apple,firmware-compat", gt_v27_2, 3);
+	switch (m->bytes) {
+	case 0:
+		gt_remove(test, GT_T6031_DCPEXT, GT_T6031_READY);
+		gt_add_bool(test, GT_T6031_DCPEXT, GT_T6031_READY);
+		break;
+	case 3:
+		gt_set_string(test, GT_T6031_DCPEXT, GT_T6031_READY, "xx");
+		break;
+	case 5:
+		break; /* Use the compiled property unchanged. */
+	default:
+		gt_set_u32_array(test, GT_T6031_DCPEXT, GT_T6031_READY, cells,
+				 m->bytes / sizeof(u32));
+	}
+	gt_run(test);
+	gt_expect_enabled(test);
+	KUNIT_ASSERT_NOT_NULL(test, of_find_property(ext, GT_T6031_READY, &len));
+	KUNIT_ASSERT_EQ(test, len, m->bytes);
+	if (len >= sizeof(u32))
+		KUNIT_ASSERT_EQ(test, gt_u32(test, GT_T6031_DCPEXT, GT_T6031_READY), m->value);
+	KUNIT_ASSERT_EQ(test, of_count_phandle_with_args(ext, "mux-controls",
+							 "#mux-control-cells"), 4);
+	KUNIT_EXPECT_EQ(test, !!gate_t8122_dcpext_cs, m->enable);
+	for (i = 0; i < ARRAY_SIZE(nodes); i++)
+		KUNIT_EXPECT_EQ_MSG(test, gt_okay(test, nodes[i]), m->enable, "%s", nodes[i]);
+	KUNIT_EXPECT_EQ(test, of_count_phandle_with_args(display, "iommus", "#iommu-cells"),
+			m->enable ? 2 : 1);
+	KUNIT_EXPECT_EQ(test, of_property_present(gt_node(test, GT_T6031_ENTRY),
+						  "apple,always-on"), m->enable);
+	KUNIT_EXPECT_EQ(test, of_property_present(gt_node(test, "/soc/ext-common"),
+						  "apple,always-on"), m->enable);
+	if (m->enable) {
+		KUNIT_EXPECT_EQ(test, gt_u32(test, "/soc/ext-fe", "apple,min-state"),
+				PMGR_PS_ACTIVE);
+		KUNIT_EXPECT_EQ(test, gt_u32(test, "/soc/ext-cpu", "apple,min-state"),
+				PMGR_PS_ACTIVE);
+	} else {
+		KUNIT_EXPECT_FALSE(test, of_property_present(gt_node(test, "/soc/ext-fe"),
+							     "apple,min-state"));
+		KUNIT_EXPECT_FALSE(test, of_property_present(gt_node(test, "/soc/ext-cpu"),
+							     "apple,min-state"));
+	}
+}
+
+#define GT_T6031_PEER		"/soc/dcp@44ac00000"
+#define GT_T6031_PEER_DISP	"/soc/iommu@449304000"
+#define GT_T6031_PEER_DART	"/soc/iommu@44930c000"
+
+static const struct gt_peer_case {
+	const char *name;
+	bool primary, peer;
+} gt_peer_cases[] = {
+	{ "merged", true, true },
+	{ "no_primary", false, false },
+	{ "wrong_sid", true, false },
+	{ "no_window", true, false },
+	{ "swapped_darts", true, false },
+	{ "wrong_report", true, false },
+	{ "routed", true, false },
+	{ "wrong_image", true, false },
+	{ "merged_again", true, true },
+};
+
+KUNIT_ARRAY_PARAM_DESC(gt_peer_case, gt_peer_cases, name);
+
+static void __init gate_t6031_peer_streams(struct kunit *test)
+{
+	static const char * const paths[] = {
+		"/soc/iommu@385304000", "/soc/ext-disp", GT_T6031_PEER_DISP,
+	};
+	const struct gt_peer_case *c = test->param_value;
+	struct device_node *display = gt_node(test, gt_t6031.display);
+	const char *uuid = APPLE_T6031_DCP_26B123_UUID;
+	int i, count = 1 + c->primary + c->peer;
+	struct of_phandle_args args;
+	u32 pair[2];
+
+	if (!strcmp(c->name, "wrong_image"))
+		uuid = APPLE_T6031_DCP_26B131_UUID;
+	gt_set_string(test, gt_t6031.dcp, "apple,firmware-uuid", uuid);
+	gt_set_u32_array(test, gt_t6031.dcp, "apple,firmware-version", gt_v27_2, 3);
+	gt_set_u32_array(test, gt_t6031.dcp, "apple,firmware-compat", gt_v27_2, 3);
+	if (c->primary)
+		gt_set_u32(test, GT_T6031_DCPEXT, GT_T6031_READY, 1);
+	gt_add_u32(test, GT_T6031_PEER, GT_T6031_READY, 1);
+	if (!strcmp(c->name, "wrong_sid")) {
+		pair[0] = gt_node(test, GT_T6031_PEER_DISP)->phandle;
+		pair[1] = 5;
+		gt_set_u32_array(test, GT_T6031_PEER "/piodma", "iommus", pair, 2);
+	} else if (!strcmp(c->name, "no_window")) {
+		gt_remove(test, GT_T6031_PEER_DART, "apple,dma-range");
+	} else if (!strcmp(c->name, "swapped_darts")) {
+		pair[0] = gt_node(test, GT_T6031_PEER_DISP)->phandle;
+		pair[1] = 5;
+		gt_set_u32_array(test, GT_T6031_PEER, "iommus", pair, 2);
+		pair[0] = gt_node(test, GT_T6031_PEER_DART)->phandle;
+		pair[1] = 4;
+		gt_set_u32_array(test, GT_T6031_PEER "/piodma", "iommus", pair, 2);
+	} else if (!strcmp(c->name, "wrong_report")) {
+		gt_set_u32(test, GT_T6031_PEER, "apple,pmp-report",
+			   gt_node(test, GT_T6031_ENTRY)->phandle);
+	} else if (!strcmp(c->name, "routed")) {
+		gt_add_bool(test, GT_T6031_PEER, "phys");
+	}
+
+	gt_run(test);
+	gt_expect_enabled(test);
+	KUNIT_EXPECT_EQ(test, gt_okay(test, GT_T6031_DCPEXT), c->primary);
+	KUNIT_EXPECT_EQ(test, gt_okay(test, GT_T6031_PEER), c->peer);
+	KUNIT_EXPECT_EQ(test, gt_okay(test, GT_T6031_PEER_DISP), c->peer);
+	KUNIT_EXPECT_EQ(test, gt_okay(test, GT_T6031_PEER_DART), c->peer);
+	KUNIT_EXPECT_EQ(test, gt_okay(test, "/soc/peer-mbox"), c->peer);
+	KUNIT_EXPECT_EQ(test, gt_okay(test, "/soc/pmp_report@2903c0000/report@12"), c->peer);
+	KUNIT_ASSERT_EQ(test, of_count_phandle_with_args(display, "iommus", "#iommu-cells"),
+			count);
+	for (i = 0; i < count; i++) {
+		KUNIT_ASSERT_EQ(test, of_parse_phandle_with_args(display, "iommus", "#iommu-cells",
+								 i, &args), 0);
+		KUNIT_EXPECT_PTR_EQ(test, args.np, gt_node(test, paths[i]));
+		KUNIT_EXPECT_EQ(test, args.args_count, 1);
+		KUNIT_EXPECT_EQ(test, args.args[0], 0);
+		of_node_put(args.np);
+	}
+}
+
 /* The dcpext as the boot loader marks it, with these firmware versions. */
 static void __init gt_t8122_dcpext_firmware(struct kunit *test, const u32 version[3],
 					    const u32 compat[3])
@@ -1128,10 +1312,12 @@ static void __init gt_expect_dcpext_mode(struct kunit *test, bool enabled, bool 
 			(enabled && shared) ? 2 : 1);
 	if (enabled) {
 		if (shared) {
+			struct device_node *dart = gt_node(test, GT_T8122_DISPEXT_DART);
+
 			KUNIT_ASSERT_EQ(test, of_parse_phandle_with_args(display, "iommus",
 									 "#iommu-cells", 1, &args),
 					0);
-			KUNIT_EXPECT_PTR_EQ(test, args.np, gt_node(test, GT_T8122_DISPEXT_DART));
+			KUNIT_EXPECT_PTR_EQ(test, args.np, dart);
 			of_node_put(args.np);
 		}
 		KUNIT_EXPECT_EQ(test, gt_okay(test, GT_T8122_DCPEXT "/fbdma"), !shared);
@@ -1173,12 +1359,11 @@ static void __init gate_t8122_dcpext_piodma_own_window(struct kunit *test)
 	struct device_node *piodma = gt_node(test, GT_T8122_DCPEXT "/piodma");
 	struct device_node *disp_dart = gt_node(test, GT_T8122_DISPEXT_DART);
 	static const u32 own[4] __initconst = { 0x8, 0x0, 0x7, 0xffff0000 };
-	struct gate_test *t = test->priv;
 	struct of_changeset cs, none;
 
 	gt_set_u32_array(test, GT_T8122_DCPEXT "/piodma", "apple,dma-range",
 			 own, ARRAY_SIZE(own));
-	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	gt_apply_edits(test);
 	of_changeset_init(&cs);
 	KUNIT_ASSERT_EQ(test, gate_t8122_dcpext_piodma_window(&cs, piodma, disp_dart), 0);
 	KUNIT_ASSERT_EQ(test, of_changeset_apply(&cs), 0);
@@ -1227,6 +1412,19 @@ static void __init gate_t8122_dcpext_loader_default_marker(struct kunit *test)
 	gt_add_bool(test, GT_T8122_DCPEXT, "apple,no-shared-display-dart");
 	gt_run(test);
 	gt_expect_dcpext_mode(test, true, false, NULL);
+}
+
+/* T8122 still accepts a valid first cell followed by another cell. */
+static void __init gate_t8122_dcpext_ready_prefix(struct kunit *test)
+{
+	const u32 ready[] = { 2, 0xdeadbeef };
+
+	gt_set_u32_array(test, GT_T8122_DCPEXT, "apple,t8122-dcpext-firmware-ready",
+			 ready, ARRAY_SIZE(ready));
+	gt_set_u32_array(test, GT_T8122_DCPEXT, "apple,firmware-version", gt_v14_7, 3);
+	gt_set_u32_array(test, GT_T8122_DCPEXT, "apple,firmware-compat", gt_v14_7, 3);
+	gt_run(test);
+	gt_expect_dcpext(test, true, NULL);
 }
 
 /* Any marker value other than 1 or 2 is refused. */
@@ -1346,7 +1544,6 @@ static void __init gate_t8122_dcpext_alias_window(struct kunit *test)
 	struct device_node *dart = gt_node(test, GT_T8122_DCPEXT_DART);
 	struct device_node *disp_dart = gt_node(test, GT_T8122_DISPEXT_DART);
 	static const u32 short_window[2] __initconst = { 0x100, 0x0 };
-	struct gate_test *t = test->priv;
 	struct of_changeset cs;
 
 	of_changeset_init(&cs);
@@ -1362,7 +1559,7 @@ static void __init gate_t8122_dcpext_alias_window(struct kunit *test)
 	/* A window that is not one start and one size is refused. */
 	gt_set_u32_array(test, "/t8122-soc/iommu@28d30c000", "apple,dma-range",
 			 short_window, ARRAY_SIZE(short_window));
-	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	gt_apply_edits(test);
 	of_changeset_init(&cs);
 	KUNIT_EXPECT_EQ(test, gate_t8122_dcpext_alias(&cs, dart, disp_dart), -ENODEV);
 	KUNIT_EXPECT_TRUE(test, list_empty(&cs.entries));
@@ -1428,6 +1625,8 @@ static struct kunit_case gate_t6031_cases[] __refdata = {
 	KUNIT_CASE(gate_t6031_dcp_links_storage),
 	KUNIT_CASE(gate_t6031_disp_not_always_on),
 	KUNIT_CASE(gate_t6031_no_storage_request),
+	KUNIT_CASE_PARAM(gate_t6031_dcpext_ready, gt_t6031_marker_gen_params),
+	KUNIT_CASE_PARAM(gate_t6031_peer_streams, gt_peer_case_gen_params),
 	KUNIT_CASE(gate_t6031_ext_fe_before_cpu),
 	KUNIT_CASE(gate_t6031_ext_cpu_first_rejected),
 	KUNIT_CASE(gate_t6031_ext_dart_on_fe_rejected),
@@ -1485,6 +1684,7 @@ static struct kunit_case gate_t8122_cases[] __refdata = {
 	KUNIT_CASE(gate_t8122_dcpext_panel_route_no_crossbar),
 	KUNIT_CASE(gate_t8122_dcpext_piodma_own_window),
 	KUNIT_CASE(gate_t8122_dcpext_loader_default_marker),
+	KUNIT_CASE(gate_t8122_dcpext_ready_prefix),
 	KUNIT_CASE(gate_t8122_dcpext_other_marker),
 	KUNIT_CASE(gate_t8122_dcpext_board_mirrors),
 	KUNIT_CASE(gate_t8122_dcpext_board_no_fbdma),
@@ -1639,10 +1839,9 @@ static void __init gt_max_exit(struct kunit *test)
 /* The test's edits, then the gate; the display subsystem's status property is noted before. */
 static void __init gt_max_run(struct kunit *test)
 {
-	struct gate_test *t = test->priv;
 	unsigned int i;
 
-	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	gt_apply_edits(test);
 	for (i = 0; i < ARRAY_SIZE(t6041_max_cs); i++)
 		of_changeset_init(&t6041_max_cs[i]);
 	gt_max_display_status = of_find_property(gt_node(test, "/display-subsystem"), "status",
@@ -1965,7 +2164,7 @@ static void __init gate_t6041_iommus_drop_disabled(struct kunit *test)
 
 	KUNIT_ASSERT_EQ(test, of_changeset_update_prop_string(&t->cs, internal, "status",
 							      "disabled"), 0);
-	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	gt_apply_edits(test);
 	KUNIT_EXPECT_EQ(test, gt_iommus_append_dropping(test, display, dart), 1);
 	/* Reverted, the display subsystem names the internal DART again. */
 	KUNIT_EXPECT_EQ(test, of_count_phandle_with_args(display, "iommus", "#iommu-cells"), 1);
@@ -2034,12 +2233,11 @@ static void __init gate_t6041_max_v27_2(struct kunit *test)
  */
 static void __init gate_t6041_hdmi_select_dcpext0(struct kunit *test)
 {
-	struct gate_test *t = test->priv;
 	const struct gate_staged *hdmi;
 
 	gt_max_fill(test, 0);
 	gt_max_fill(test, 1);
-	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	gt_apply_edits(test);
 	hdmi = t6041_select_hdmi_stage();
 	KUNIT_ASSERT_NOT_NULL(test, hdmi);
 	KUNIT_EXPECT_PTR_EQ(test, hdmi, &t6041_hdmi_candidates[0]);
@@ -2049,12 +2247,11 @@ static void __init gate_t6041_hdmi_select_dcpext0(struct kunit *test)
 
 static void __init gate_t6041_hdmi_select_dcpext2(struct kunit *test)
 {
-	struct gate_test *t = test->priv;
 	const struct gate_staged *hdmi;
 
 	gt_max_fill(test, 1);
 	gt_max_fill(test, 2);
-	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	gt_apply_edits(test);
 	hdmi = t6041_select_hdmi_stage();
 	KUNIT_ASSERT_NOT_NULL(test, hdmi);
 	KUNIT_EXPECT_PTR_EQ(test, hdmi, &t6041_hdmi_candidates[1]);
@@ -2064,22 +2261,19 @@ static void __init gate_t6041_hdmi_select_dcpext2(struct kunit *test)
 
 static void __init gate_t6041_hdmi_select_none(struct kunit *test)
 {
-	struct gate_test *t = test->priv;
-
 	gt_max_fill(test, 1);
 	gt_set_string(test, "/reserved-memory/dcpext0-data", "status", "okay");
-	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	gt_apply_edits(test);
 	KUNIT_EXPECT_NULL(test, t6041_select_hdmi_stage());
 }
 
 static void __init gate_t6041_hdmi_select_partial_dcpext0_falls_back(struct kunit *test)
 {
-	struct gate_test *t = test->priv;
 	const struct gate_staged *hdmi;
 
 	gt_set_string(test, "/reserved-memory/dcpext0-data", "status", "okay");
 	gt_max_fill(test, 2);
-	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	gt_apply_edits(test);
 	hdmi = t6041_select_hdmi_stage();
 	KUNIT_ASSERT_NOT_NULL(test, hdmi);
 	KUNIT_EXPECT_PTR_EQ(test, hdmi, &t6041_hdmi_candidates[1]);
@@ -2087,12 +2281,11 @@ static void __init gate_t6041_hdmi_select_partial_dcpext0_falls_back(struct kuni
 
 static void __init gate_t6041_hdmi_select_both_prefers_dcpext0(struct kunit *test)
 {
-	struct gate_test *t = test->priv;
 	const struct gate_staged *hdmi;
 
 	gt_max_fill(test, 0);
 	gt_max_fill(test, 2);
-	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	gt_apply_edits(test);
 	hdmi = t6041_select_hdmi_stage();
 	KUNIT_ASSERT_NOT_NULL(test, hdmi);
 	KUNIT_EXPECT_PTR_EQ(test, hdmi, &t6041_hdmi_candidates[0]);
@@ -2164,7 +2357,6 @@ static void __init gt_t8132_check_uuid(struct kunit *test, unsigned int handoff,
 						    "typec-mailbox" };
 	struct device_node *display = gt_node(test, M4_TEST "display");
 	struct device_node *internal = gt_node(test, M4_TEST "panel");
-	struct gate_test *t = test->priv;
 	bool laptop = handoff & M4_PANEL;
 	bool hybrid = handoff & M4_HYBRID;
 	unsigned int expected = (handoff & ~M4_HYBRID) & (typec_driver ? ~0U : ~M4_EXT1);
@@ -2197,7 +2389,7 @@ static void __init gt_t8132_check_uuid(struct kunit *test, unsigned int handoff,
 			gt_set_string(test, path, "status", "okay");
 		}
 	}
-	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	gt_apply_edits(test);
 	of_changeset_init(&cs);
 	KUNIT_ASSERT_EQ(test, gate_t8132_prepare(&cs, display, internal, false, true,
 						 typec_driver), 0);

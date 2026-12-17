@@ -4834,10 +4834,16 @@ void dcp_tb_event_work(struct work_struct *work)
 		return;
 	}
 	if (changed) {
+		u64 generation = READ_ONCE(dcp->typec_generation);
+
 		dcp->tb_hpd_count++;
 		ret = dptxport_set_hpd(service, hpd);
 		dev_info(dcp->dev, "DP tunnel: HPD %s (#%u) passed to the firmware: %d\n",
 			 hpd ? "high" : "low", dcp->tb_hpd_count, ret);
+		if (ret && hpd && dcp->hw.v27_peer_role == DCP_PEER_PRIMARY) {
+			dcp_peer_retry_hpd_v27(dcp, generation);
+			return;
+		}
 	}
 	if (irq && hpd) {
 		s64 since = dcp->tb_irq_hpd_count ?

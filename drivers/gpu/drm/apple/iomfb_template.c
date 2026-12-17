@@ -1037,6 +1037,10 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 #if DCP_FW_H17(DCP_FW_VER)
 	if (dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G &&
 	    !dcp_present_complete_h17p(&dcp->present_state_h17p, id)) {
+		/* A duplicate of the final paired D594 can cross a clean stop. */
+		if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY &&
+		    dcp->have_swap_complete && dcp->last_swap_id == id)
+			return;
 		/*
 		 * Abort semantics are not captured on H17P.  If an aborted
 		 * present completes after all, its framebuffers were already
@@ -1124,6 +1128,8 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 }
 
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+static void dcp_peer_result_on_owner(struct apple_dcp *owner, void *data, void *cookie);
+
 struct dcp_peer_completion { u32 id; ktime_t time; bool shown; };
 
 static void dcp_peer_report_on_owner(struct apple_dcp *owner, void *data, void *cookie)
@@ -1151,6 +1157,9 @@ static void dcp_swap_complete_id(struct apple_dcp *dcp, u32 swap_id, bool shown)
 	dcp_note_swap_complete(dcp, swap_id, shown);
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 	if (iomfb_v27_idle_cache_swap_complete(dcp, swap_id))
+		return;
+	if (dcp_peer_swap_event_v27(dcp, swap_id, DCP_PEER_COMPLETE, shown,
+				    dcp_peer_result_on_owner))
 		return;
 	if (dcp_peer_swap_complete_v27(dcp, swap_id, now, shown,
 				      dcp_peer_queue_completion))
@@ -3847,6 +3856,9 @@ dcpep_cb_abort_swap_ap_gated(struct apple_dcp *dcp, u32 *swap_id)
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 	if (iomfb_v27_idle_cache_swap_complete(dcp, *swap_id))
 		return;
+	if (dcp_peer_swap_event_v27(dcp, *swap_id, DCP_PEER_ABORT, false,
+				    dcp_peer_result_on_owner))
+		return;
 #endif
 #if DCP_FW_H17(DCP_FW_VER)
 	if (dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G)
@@ -5122,7 +5134,8 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 	if ((ret = dcp_peer_modeset_v27(dcp, mode->timing_mode_id,
 				      mode->color_mode_id,
-				      crtc_state->vrr_enabled && mode->vrr ? mode->min_vrr : 0)) != -EOPNOTSUPP) {
+				      crtc_state->vrr_enabled && mode->vrr ? mode->min_vrr : 0,
+				      mode->mode.clock)) != -EOPNOTSUPP) {
 		cookie->status = ret;
 		paired = true;
 		if (!ret)

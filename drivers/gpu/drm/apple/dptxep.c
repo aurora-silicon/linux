@@ -161,6 +161,8 @@ int dptxport_validate_connection(struct apple_epic_service *service, u8 core,
 	 */
 	u32 attrs = 0x100 | dptxport_tunnel_attrs(service->ep->dcp, core);
 
+	if (dcp_peer_link_busy_v27(service->ep->dcp))
+		return -EBUSY;
 	trace_dptxport_validate_connection(dptx, core, atc, die);
 
 	cmd.target = cpu_to_le32(target);
@@ -255,10 +257,22 @@ int dptxport_release_display(struct apple_epic_service *service)
 int dptxport_set_hpd_timeout(struct apple_epic_service *service, bool hpd,
 			     unsigned int timeout_ms)
 {
+	struct apple_dcp *dcp = service->ep->dcp;
+
+	if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY && service->cookie == &dcp->dptxport[0])
+		return dcp_peer_hpd_v27(dcp, hpd, timeout_ms);
+	return dptxport_send_hpd(service, hpd, timeout_ms);
+}
+
+int dptxport_send_hpd(struct apple_epic_service *service, bool hpd, unsigned int timeout_ms)
+{
 	struct dcpdptx_hotplug_cmd cmd, resp;
 	size_t received;
 	int ret;
 
+	/* An unacknowledged paired stop still owns the primary's link. */
+	if (!hpd && dcp_peer_link_busy_v27(service->ep->dcp))
+		return -EBUSY;
 	/* Close active AV and CEC clients before telling firmware HPD went low. */
 	if (!hpd) {
 		dcpavserv_v14_close(service->ep->dcp);
@@ -1234,9 +1248,17 @@ static void dptxport_init_props(struct apple_epic_service *service, s64 unit,
 	struct dcp_parse_ctx ctx;
 	struct dcp_dptx_caps caps;
 
-	if (unit < 0 || unit >= ARRAY_SIZE(dcp->dptxport) ||
-	    parse(props, size, &ctx) || parse_dptx_caps(&ctx, &caps))
+	if (unit < 0 || unit >= ARRAY_SIZE(dcp->dptxport))
 		return;
+	if (parse(props, size, &ctx) || parse_dptx_caps(&ctx, &caps)) {
+		if (!unit && dcp->hw.v27_fallback_clock_khz) {
+			WRITE_ONCE(dcp->dptxport[0].caps.total_rate, 0);
+			WRITE_ONCE(dcp->dptxport[0].caps.active_rate, 0);
+			WRITE_ONCE(dcp->dptxport[0].caps.width, 0);
+			dev_warn(dcp->dev, "missing port capabilities, merged timings disabled\n");
+		}
+		return;
+	}
 	WRITE_ONCE(dcp->dptxport[unit].caps.width, caps.width);
 	WRITE_ONCE(dcp->dptxport[unit].caps.total_rate, caps.total_rate);
 	WRITE_ONCE(dcp->dptxport[unit].caps.active_rate, caps.active_rate);
@@ -1502,6 +1524,9 @@ static void dptxport_teardown(struct apple_epic_service *service)
 {
 	dcp_180hz_invalidate(service->ep->dcp);
 	dptx_service_unbind(service);
+	if (service->cookie == &service->ep->dcp->dptxport[0] &&
+	    READ_ONCE(service->ep->dcp->dptxport[0].service) == service)
+		dcp_peer_service_lost_v27(service->ep->dcp);
 }
 
 static const struct apple_epic_service_ops dptxep_ops[] = {

@@ -21,6 +21,8 @@
 	model = "Apple MacBook Pro (16-inch, M3 Max, 16 CPU cores, Nov 2023)";
 
 	aliases {
+		atcphy3 = &atcphy3;
+		dcpext1 = &dcpext1;
 		sep = &sep;
 	};
 };
@@ -182,11 +184,103 @@
 	};
 };
 
+/* The fourth ATC is a DP-only connection to the on-board HDMI converter. */
+&atcphy3 {
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@2 {
+			reg = <2>;
+
+			atcphy3_dp: endpoint {
+				remote-endpoint = <&dcpext0_dpout>;
+			};
+		};
+	};
+};
+
+/*
+ * dcpext1 supplies the second half of a merged frame on dcpext0.
+ * Only the primary drives a connector. Leave the peer and both DARTs
+ * disabled until the display gate verifies the firmware handoff.
+ */
+&dispext1_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext1_fe>;
+};
+
+&dcpext1_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext1_fe>;
+};
+
+&dcpext1_mbox {
+	power-domains = <&ps_dispext1_fe>;
+};
+
+&dcpext1 {
+	iommus = <&dcpext1_dart 5>;
+	power-domains = <&ps_dispext1_fe>;
+	apple,pmp-report = <&pmp_report_dispext1>;
+	apple,dcp-index = <2>;
+
+	/* DISPEXT1 retention words from t6031_dispext_info[1]. */
+	apple,ext-idle-power = <&dispext_power 0xe34 0xe58>;
+	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+
+	piodma {
+		iommus = <&dispext1_dart 4>;
+	};
+};
+
+/*
+ * dcpext0 drives HDMI or one of the three USB-C ports. Keep all four
+ * crossbars disabled until the display gate admits the firmware.
+ */
 &dcpext0 {
+	apple,connector-type = "HDMI-A";
+	hdmi-hpd-gpios = <&pinctrl_aop 42 GPIO_ACTIVE_HIGH>;
+	hdmi-pwren-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
+	dp2hdmi-pwren-gpios = <&smc_gpio 26 GPIO_ACTIVE_HIGH>;
+
+	phys = <&atcphy3 PHY_TYPE_DP>, <&atcphy0 PHY_TYPE_DP>,
+	       <&atcphy1 PHY_TYPE_DP>, <&atcphy2 PHY_TYPE_DP>;
+	phy-names = "dp-phy", "typec0", "typec1", "typec2";
+	mux-controls = <&atcphy3_xbar 0>, <&atcphy0_xbar 0>,
+		       <&atcphy1_xbar 0>, <&atcphy2_xbar 0>,
+		       <&atcphy0_xbar 1>, <&atcphy0_xbar 2>,
+		       <&atcphy1_xbar 1>, <&atcphy1_xbar 2>,
+		       <&atcphy2_xbar 1>, <&atcphy2_xbar 2>;
+	mux-control-names = "dp-xbar", "typec0", "typec1", "typec2",
+			    "typec0-dpin0", "typec0-dpin1",
+			    "typec1-dpin0", "typec1-dpin1",
+			    "typec2-dpin0", "typec2-dpin1";
+	mux-index = <0>;
+	apple,dptx-phy = <3>;
+
 	/* J516c on 27.2, DCPEXT0's own A534, A550, and ext272 sleep power. */
 	apple,ext-idle-power = <&dispext_power 0xab4 0xad8>;
 	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
 	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@1 {
+			reg = <1>;
+
+			dcpext0_dpout: endpoint {
+				remote-endpoint = <&atcphy3_dp>;
+			};
+		};
+	};
 };
 
 &ane0_dart0 {
@@ -211,7 +305,8 @@
 };
 
 &smc_gpio {
-	apple,output-templates = <0xe 0x00800000>, <19 0x00800000>;
+	apple,output-templates = <0xe 0x00800000>, <0xf 0x00800000>,
+				 <19 0x00800000>, <0x1a 0>;
 };
 
 &nub_spmi {

@@ -83,7 +83,7 @@ int main(void) {
  d=fresh(false);dcp_swap_started(&d,&start,NULL);assert(!d.crashed&&!sent);
  d=fresh(true);start=(struct dcp_swap_start_resp){0,0};dcp_swap_started(&d,&start,NULL);assert(d.crashed&&!sent);
  d=fresh(true);start.swap_id=8;begin_allowed=false;dcp_swap_started(&d,&start,NULL);assert(d.crashed&&!sent&&!armed);
- d=fresh(true);dcp_swap_started(&d,&start,NULL);assert(!d.crashed&&sent==1&&armed==1&&d.swap.h17p.swap.swap_id==8);
+ d=fresh(true);dcp_swap_started(&d,&start,NULL);assert(!d.crashed&&ind_started==1&&sent==1&&armed==1&&d.swap.h17p.swap.swap_id==8);
  puts("PASS actual native DRM start/submit rejection, classic controls, original-time early D590 joining and notch publish on accepted swaps only");
 }
 '''
