@@ -1208,6 +1208,8 @@ int iomfb_queue_settle(struct apple_dcp *dcp, unsigned long timeout)
 
 static void iomfb_v27_sleep_start(struct apple_dcp *dcp,
 				  struct iomfb_transaction *transaction);
+static void dcp_block_rpc_wake_start(struct apple_dcp *dcp,
+				     struct iomfb_transaction *transaction);
 
 /*
  * With @direct the caller may sleep and holds no lock the start can wait on:
@@ -1223,7 +1225,8 @@ static int iomfb_queue_admit(struct apple_dcp *dcp, struct iomfb_transaction *tr
 	if (READ_ONCE(dcp->crashed) || dcp->iomfb.stopped) {
 		ret = -EIO;
 	} else if (READ_ONCE(dcp->sleep_v27_closed) &&
-		   transaction->start != iomfb_v27_sleep_start) {
+		   transaction->start != iomfb_v27_sleep_start &&
+		   transaction->start != dcp_block_rpc_wake_start) {
 		ret = -EBUSY;
 	} else if (transaction->presentation &&
 		   (dcp->iomfb.presentation_paused || dcp->iomfb.peer_paused)) {
@@ -1262,7 +1265,7 @@ struct iomfb_v27_sleep_rpc {
 	struct dcp_method_entry method;
 	u8 data[16];
 	u32 input, output, status, power_state;
-	bool oob, flags_form, any_reply, inout, a442;
+	bool oob, flags_form, any_reply, status_u32, inout, a442;
 	u8 a442_key;	/* an external processor's A442 rides this call, with this key */
 };
 
@@ -1283,12 +1286,16 @@ static void iomfb_v27_sleep_done(struct apple_dcp *dcp, void *out, void *cookie)
 {
 	struct iomfb_v27_sleep_rpc *rpc = cookie;
 
-	rpc->status = rpc->any_reply ? 0 :
-		      rpc->output ? (out ? get_unaligned_le32(out + 4) : ~0U) : 0;
-	/* With the sleep's flags the reply's first word is not the state. */
-	if (!rpc->any_reply && rpc->output && !rpc->status && !rpc->flags_form) {
-		if (get_unaligned_le32(out) != rpc->power_state)
-			rpc->status = ~0U;
+	if (rpc->status_u32) {
+		rpc->status = out ? get_unaligned_le32(out) : ~0U;
+	} else {
+		rpc->status = rpc->any_reply ? 0 :
+			      rpc->output ? (out ? get_unaligned_le32(out + 4) : ~0U) : 0;
+		/* With the sleep's flags the reply's first word is not the state. */
+		if (!rpc->any_reply && rpc->output && !rpc->status && !rpc->flags_form) {
+			if (get_unaligned_le32(out) != rpc->power_state)
+				rpc->status = ~0U;
+		}
 	}
 	complete(&rpc->done);
 }
@@ -1389,6 +1396,9 @@ static bool v27_a442 = true;
 module_param(v27_a442, bool, 0644);
 MODULE_PARM_DESC(v27_a442, "Firmware 27 wake: macOS's out-of-band A442 alongside the plain A484(1)");
 
+static int iomfb_v27_call_status(struct apple_dcp *dcp, const char *tag,
+				 const void *in, u32 in_len, u32 out_len,
+				 bool inout, u8 a442_key, bool check_status_u32);
 static int iomfb_v27_call(struct apple_dcp *dcp, const char *tag, const void *in,
 			  u32 in_len, u32 out_len, bool inout, u8 a442_key);
 static int iomfb_v27_rpc(struct apple_dcp *dcp, bool a500, bool on, bool flags);
@@ -1410,15 +1420,28 @@ static void iomfb_v27_prepare_prc(struct apple_dcp *dcp)
 {
 	struct dcp_apply_property_h17p prop;
 	u32 prop_id, val;
+	int ret;
+
+	/*
+	 * Re-upload parsed PRC calibration before A484(1) if a warm restart
+	 * dropped firmware tables or an earlier deferred upload failed.
+	 */
+	if (READ_ONCE(dcp->prc_cal) && !READ_ONCE(dcp->prc_cal_uploaded))
+		dcp_v27_upload_prc_cal_locked(dcp, true);
 
 	if (!dcp_v27_prc_poweron_update(dcp, &prop_id, &val))
 		return;
 	prop.property = prop_id;
 	prop.value = val;
 
-	/* Best effort: keep display power-on working if refused. */
-	if (!iomfb_v27_call(dcp, "A352", &prop, sizeof(prop), sizeof(u32),
-			    false, 0) || !val)
+	/*
+	 * Best effort: keep display power-on working if refused, but only
+	 * clear prc_disabled_in_fw when firmware accepts A352(114, 1) with
+	 * a zero status reply so a refused/unwound re-enable is retried.
+	 */
+	ret = iomfb_v27_call_status(dcp, "A352", &prop, sizeof(prop),
+				    sizeof(u32), false, 0, true);
+	if (!ret || !val)
 		WRITE_ONCE(dcp->prc_disabled_in_fw, !val);
 }
 
@@ -1525,8 +1548,9 @@ int iomfb_v27_sleep_a115(struct apple_dcp *dcp, bool awake)
 	return iomfb_v27_call(dcp, "A115", &v, 0, sizeof(v), true, 0);
 }
 
-static int iomfb_v27_call(struct apple_dcp *dcp, const char *tag, const void *in,
-			  u32 in_len, u32 out_len, bool inout, u8 a442_key)
+static int iomfb_v27_call_status(struct apple_dcp *dcp, const char *tag,
+				 const void *in, u32 in_len, u32 out_len,
+				 bool inout, u8 a442_key, bool check_status_u32)
 {
 	struct dcp_method_entry method = { .name = "v27_display_stage" };
 	struct iomfb_v27_sleep_rpc *rpc;
@@ -1545,7 +1569,8 @@ static int iomfb_v27_call(struct apple_dcp *dcp, const char *tag, const void *in
 	kref_init(&rpc->ref);
 	init_completion(&rpc->done);
 	rpc->status = ~0U;
-	rpc->any_reply = true;
+	rpc->any_reply = !check_status_u32;
+	rpc->status_u32 = check_status_u32;
 	rpc->transaction.start = iomfb_v27_sleep_start;
 	rpc->transaction.release = iomfb_v27_sleep_release;
 	rpc->method = method;
@@ -1561,8 +1586,17 @@ static int iomfb_v27_call(struct apple_dcp *dcp, const char *tag, const void *in
 		iomfb_v27_sleep_release(&rpc->transaction);
 	else if (!wait_for_completion_timeout(&rpc->done, msecs_to_jiffies(1000)))
 		ret = -ETIMEDOUT;
+	else if (check_status_u32 && rpc->status)
+		ret = -EIO;
 	kref_put(&rpc->ref, iomfb_v27_sleep_free);
 	return ret;
+}
+
+static int iomfb_v27_call(struct apple_dcp *dcp, const char *tag, const void *in,
+			  u32 in_len, u32 out_len, bool inout, u8 a442_key)
+{
+	return iomfb_v27_call_status(dcp, tag, in, in_len, out_len, inout,
+				     a442_key, false);
 }
 
 #define DCP_V27_IDLE_CACHING_METHOD		138
@@ -5958,8 +5992,15 @@ static void dcp_block_rpc_start(struct apple_dcp *dcp,
 		complete(&rpc->done);
 }
 
-static int dcp_block_call(struct apple_dcp *dcp, enum dcpep_method method,
-			  const void *in, u32 in_len, void *out, u32 out_len)
+static void dcp_block_rpc_wake_start(struct apple_dcp *dcp,
+				     struct iomfb_transaction *transaction)
+{
+	dcp_block_rpc_start(dcp, transaction);
+}
+
+static int dcp_block_call_flags(struct apple_dcp *dcp, enum dcpep_method method,
+				const void *in, u32 in_len, void *out,
+				u32 out_len, bool during_wake)
 {
 	struct dcp_block_rpc *rpc;
 	int ret;
@@ -5969,7 +6010,8 @@ static int dcp_block_call(struct apple_dcp *dcp, enum dcpep_method method,
 		return -ENOMEM;
 	kref_init(&rpc->ref);
 	init_completion(&rpc->done);
-	rpc->transaction.start = dcp_block_rpc_start;
+	rpc->transaction.start = during_wake ? dcp_block_rpc_wake_start :
+					       dcp_block_rpc_start;
 	rpc->transaction.release = dcp_block_rpc_release;
 	rpc->method = &dcp->v27_methods[method];
 	rpc->in_len = in_len;
@@ -5989,8 +6031,15 @@ static int dcp_block_call(struct apple_dcp *dcp, enum dcpep_method method,
 	return ret;
 }
 
+static int dcp_block_call(struct apple_dcp *dcp, enum dcpep_method method,
+			  const void *in, u32 in_len, void *out, u32 out_len)
+{
+	return dcp_block_call_flags(dcp, method, in, in_len, out, out_len,
+				    false);
+}
+
 #define DCP_V27_PRC_CAL_FW_PATH		"apple/display/adcl.bin"
-#define DCP_V27_PRC_CAL_MAX_RETRIES	4U
+#define DCP_V27_PRC_CAL_MAX_RETRIES	7U
 
 MODULE_FIRMWARE(DCP_V27_PRC_CAL_FW_PATH);
 
@@ -6086,7 +6135,8 @@ void dcp_v27_prc_cal_load_work(struct work_struct *work)
 
 	/*
 	 * SYSTEM_RUNNING begins before initramfs switches to rootfs, so retry
-	 * with bounded backoff (1s, 2s, 4s, 8s) on -ENOENT before latching.
+	 * with bounded backoff (1s..64s, ~127s total) on -ENOENT before
+	 * latching, covering slow LUKS rootfs unlocks.
 	 */
 	if (ret == -ENOENT && dcp->prc_cal_retries < DCP_V27_PRC_CAL_MAX_RETRIES) {
 		unsigned int delay_ms = 1000U << dcp->prc_cal_retries++;
@@ -6099,18 +6149,31 @@ void dcp_v27_prc_cal_load_work(struct work_struct *work)
 }
 
 /*
+ * Warm-restarted firmware drops runtime A119 PRC calibration tables and
+ * resets property 114 to its boot default; clear cached state so the wake
+ * power-on path re-uploads parsed tables (or disables PRC if uncalibrated).
+ */
+void iomfb_v27_prc_restarted(struct apple_dcp *dcp)
+{
+	WRITE_ONCE(dcp->prc_cal_uploaded, false);
+	WRITE_ONCE(dcp->prc_disabled_in_fw, false);
+}
+
+/*
  * Synchronously upload the parsed PRC table config and LUTs through A119
  * (set_block). Uses a private request buffer so dcp->prc_start_req remains
- * exclusive to the serialized iomfb_template_start() chain.
+ * exclusive to the serialized iomfb_template_start() chain. Callers must
+ * already be serialized against runtime DPMS off / firmware stop (holding
+ * s2r_prewarm_lock or running on the frozen-wq PM resume path).
  */
-int dcp_v27_upload_prc_cal(struct apple_dcp *dcp)
+int dcp_v27_upload_prc_cal_locked(struct apple_dcp *dcp, bool during_wake)
 {
 	struct dcp_iomfb_set_block_req *req __free(kfree) = NULL;
 	const struct dcp_prc_cal *cal;
 	__le32 status;
 	int ret;
 
-	if (!dcp_v27_prc_cal_needed(dcp) ||
+	if (!dcp_v27_prc_cal_needed(dcp) || !dcp->v27_methods ||
 	    !dcp->v27_methods[dcpep_v27_set_block_a119].tag[0])
 		return -EOPNOTSUPP;
 
@@ -6132,8 +6195,9 @@ int dcp_v27_upload_prc_cal(struct apple_dcp *dcp)
 	}
 
 	dcp_prc_cal_fill_config_req(cal, req);
-	ret = dcp_block_call(dcp, dcpep_v27_set_block_a119, req, sizeof(*req),
-			     &status, sizeof(status));
+	ret = dcp_block_call_flags(dcp, dcpep_v27_set_block_a119, req,
+				   sizeof(*req), &status, sizeof(status),
+				   during_wake);
 	if (!ret && status)
 		ret = -EREMOTEIO;
 	if (ret) {
@@ -6146,8 +6210,9 @@ int dcp_v27_upload_prc_cal(struct apple_dcp *dcp)
 
 	for (u32 i = 0; i < cal->nr_luts; i++) {
 		dcp_prc_cal_fill_lut_req(cal, i, req);
-		ret = dcp_block_call(dcp, dcpep_v27_set_block_a119, req,
-				     sizeof(*req), &status, sizeof(status));
+		ret = dcp_block_call_flags(dcp, dcpep_v27_set_block_a119, req,
+					   sizeof(*req), &status,
+					   sizeof(status), during_wake);
 		if (!ret && status)
 			ret = -EREMOTEIO;
 		if (ret) {
@@ -6165,6 +6230,23 @@ int dcp_v27_upload_prc_cal(struct apple_dcp *dcp)
 		 cal->nr_luts);
 	mutex_unlock(&dcp->prc_cal_lock);
 	return 0;
+}
+
+int dcp_v27_upload_prc_cal(struct apple_dcp *dcp)
+{
+	if (!dcp_v27_prc_cal_needed(dcp) || !dcp->v27_methods ||
+	    !dcp->v27_methods[dcpep_v27_set_block_a119].tag[0])
+		return -EOPNOTSUPP;
+
+	guard(mutex)(&dcp->s2r_prewarm_lock);
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->iomfb.stopped) ||
+	    READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->quiescing) ||
+	    READ_ONCE(dcp->sleep_v27_closed) ||
+	    dcp->dpms_powered_off || dcp->v27_dpms_soft_off ||
+	    dcp->v27_dpms_pm_suspend)
+		return -EAGAIN;
+
+	return dcp_v27_upload_prc_cal_locked(dcp, false);
 }
 
 /* Layer 0, slot 0 of the colour curve block, for the channels in @mask. */

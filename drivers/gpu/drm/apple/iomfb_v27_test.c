@@ -2749,6 +2749,123 @@ static void v27_prc_cal_parse_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, cal);
 }
 
+struct v27_prc_upload_ctx {
+	struct apple_dcp dcp;
+	unsigned int calls;
+	u32 reply_status;
+	bool unwind;
+};
+
+static void v27_prc_upload_test_push(struct apple_dcp *dcp,
+				     const struct dcp_method_entry *call,
+				     dcp_callback_t cb, void *cookie)
+{
+	struct v27_prc_upload_ctx *ctx =
+		container_of(dcp, struct v27_prc_upload_ctx, dcp);
+	__le32 reply = cpu_to_le32(ctx->reply_status);
+
+	ctx->calls++;
+	if (cb)
+		cb(dcp, ctx->unwind ? NULL : &reply, cookie);
+}
+
+static void v27_prc_upload_test_exit(void *data)
+{
+	struct v27_prc_upload_ctx *ctx = data;
+
+	iomfb_queue_stop(&ctx->dcp);
+}
+
+static void v27_prc_restart_and_dpms_guard_test(struct kunit *test)
+{
+	struct v27_prc_upload_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct dcp_prc_cal *cal;
+	struct apple_dcp *dcp;
+	struct device *dev;
+	u32 prop_id = 0, val = 99;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dev = drm_kunit_helper_alloc_device(test);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	cal = kunit_kzalloc(test, struct_size(cal, luts, 1), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cal);
+	cal->nr_luts = 1;
+
+	dcp = &ctx->dcp;
+	dcp->dev = dev;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hw.v27_idle_cache = true;
+	dcp->main_display = true;
+	dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
+	dcp->panel.width_mm = 345;
+	dcp->panel.has_mini_led = true;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
+	dcp->prc_cal = cal;
+	mutex_init(&dcp->s2r_prewarm_lock);
+	mutex_init(&dcp->prc_cal_lock);
+	v27_test_queue_init(dcp);
+	dcp->test_push = v27_prc_upload_test_push;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, v27_prc_upload_test_exit, ctx), 0);
+
+	/* Background upload skips with -EAGAIN across DPMS off / sleep / fw-down states. */
+	dcp->v27_dpms_soft_off = true;
+	KUNIT_EXPECT_EQ(test, dcp_v27_upload_prc_cal(dcp), -EAGAIN);
+	dcp->v27_dpms_soft_off = false;
+
+	dcp->dpms_powered_off = true;
+	KUNIT_EXPECT_EQ(test, dcp_v27_upload_prc_cal(dcp), -EAGAIN);
+	dcp->dpms_powered_off = false;
+
+	dcp->s2r_fw_down = true;
+	KUNIT_EXPECT_EQ(test, dcp_v27_upload_prc_cal(dcp), -EAGAIN);
+	dcp->s2r_fw_down = false;
+
+	dcp->v27_dpms_pm_suspend = true;
+	KUNIT_EXPECT_EQ(test, dcp_v27_upload_prc_cal(dcp), -EAGAIN);
+	dcp->v27_dpms_pm_suspend = false;
+
+	dcp->sleep_v27_closed = DCP_V27_TX_PANEL_OPEN;
+	KUNIT_EXPECT_EQ(test, dcp_v27_upload_prc_cal(dcp), -EAGAIN);
+	dcp->sleep_v27_closed = DCP_V27_TX_LIVE;
+	KUNIT_EXPECT_EQ(test, ctx->calls, 0U);
+	KUNIT_EXPECT_FALSE(test, dcp->prc_cal_uploaded);
+
+	/* Failed upload (non-zero status or unwound) keeps prc_cal_uploaded false for retry. */
+	ctx->reply_status = 1;
+	KUNIT_EXPECT_EQ(test, dcp_v27_upload_prc_cal(dcp), -EREMOTEIO);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->prc_cal_uploaded);
+
+	ctx->reply_status = 0;
+	ctx->unwind = true;
+	KUNIT_EXPECT_EQ(test, dcp_v27_upload_prc_cal(dcp), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 2U);
+	KUNIT_EXPECT_FALSE(test, dcp->prc_cal_uploaded);
+
+	/* Retry succeeds once firmware answers 0, sending config + 1 LUT. */
+	ctx->unwind = false;
+	KUNIT_EXPECT_EQ(test, dcp_v27_upload_prc_cal(dcp), 0);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 4U);
+	KUNIT_EXPECT_TRUE(test, dcp->prc_cal_uploaded);
+
+	/* Warm restart clears uploaded + disabled flags so wake must re-upload or disable PRC. */
+	dcp->prc_disabled_in_fw = true;
+	iomfb_v27_prc_restarted(dcp);
+	KUNIT_EXPECT_FALSE(test, dcp->prc_cal_uploaded);
+	KUNIT_EXPECT_FALSE(test, dcp->prc_disabled_in_fw);
+	KUNIT_EXPECT_TRUE(test, dcp_v27_prc_poweron_update(dcp, &prop_id, &val));
+	KUNIT_EXPECT_EQ(test, prop_id, 114U);
+	KUNIT_EXPECT_EQ(test, val, 0U);
+
+	/* Wake-path re-upload succeeds even while sleep_v27_closed == DCP_V27_TX_PANEL_OPEN. */
+	dcp->sleep_v27_closed = DCP_V27_TX_PANEL_OPEN;
+	KUNIT_EXPECT_EQ(test, dcp_v27_upload_prc_cal_locked(dcp, true), 0);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 6U);
+	KUNIT_EXPECT_TRUE(test, dcp->prc_cal_uploaded);
+	KUNIT_EXPECT_FALSE(test, dcp_v27_prc_poweron_update(dcp, &prop_id, &val));
+}
+
 static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_complete_table_admits_test),
 	KUNIT_CASE(v27_unusable_table_refuses_test),
@@ -2793,6 +2910,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_panel_edr_poweroff_sdr_no_boost_test),
 	KUNIT_CASE(v27_idle_cache_disable_prc_gating_test),
 	KUNIT_CASE(v27_prc_cal_parse_test),
+	KUNIT_CASE(v27_prc_restart_and_dpms_guard_test),
 	{}
 };
 

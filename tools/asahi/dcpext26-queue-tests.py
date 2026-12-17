@@ -87,6 +87,7 @@ struct apple_dcp {
  int fw_compat;bool boot_surface_pending;struct work_struct vblank_wq,bl_update_wq;
 };
 static void iomfb_v27_sleep_start(struct apple_dcp *d, struct iomfb_transaction *t) { }
+static void dcp_block_rpc_wake_start(struct apple_dcp *d, struct iomfb_transaction *t) { }
 #define DCP_FIRMWARE_V_27_0 27
 static bool dcp_is_ext26(struct apple_dcp *d){return d->native;}
 static bool iomfb_channels_idle(struct apple_dcp *d){return true;}

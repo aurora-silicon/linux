@@ -14781,8 +14781,9 @@ static int dcp_s2r_warm_restart(struct apple_dcp *dcp)
 	/* Not over domains an earlier failed start left up: see dcp_s2r_start_stuck(). */
 	if (dcp->s2r_start_stuck)
 		return -EIO;
-	/* The restarted firmware has lost the opaque-X property. */
+	/* The restarted firmware has lost the opaque-X property and PRC tables. */
 	iomfb_opaque_x_restarted(dcp);
+	iomfb_v27_prc_restarted(dcp);
 	iomfb_edr_poweroff_v27(dcp);
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
@@ -14857,6 +14858,9 @@ static int dcp_s2r_display_on(struct apple_dcp *dcp)
 	WRITE_ONCE(dcp->s2r_dart_err, 0);
 	reinit_completion(&dcp->s2r_dart_done);
 	WRITE_ONCE(dcp->s2r_active, true);
+
+	if (READ_ONCE(dcp->prc_cal) && !READ_ONCE(dcp->prc_cal_uploaded))
+		dcp_v27_upload_prc_cal_locked(dcp, true);
 
 	/* Out of band; either channel answered on macOS. */
 	ret = dcp_s2r_power(dcp, true, true, true);
@@ -15913,6 +15917,8 @@ static void dcp_s2r_light_running(struct apple_dcp *dcp)
 
 	/* A pipe powered on outside iomfb_poweron(): the property is sent again. */
 	iomfb_opaque_x_restarted(dcp);
+	if (READ_ONCE(dcp->prc_cal) && !READ_ONCE(dcp->prc_cal_uploaded))
+		dcp_v27_upload_prc_cal_locked(dcp, true);
 	dcp_s2r_find_darts(dcp);
 	WRITE_ONCE(dcp->s2r_dart_err, 0);
 	reinit_completion(&dcp->s2r_dart_done);
@@ -20271,8 +20277,9 @@ static int dcp_t6041_start_internal_hw(struct apple_dcp *dcp, bool cold)
 	WRITE_ONCE(dcp->crashed, false);
 	WRITE_ONCE(dcp->ext_dead, false);
 	iomfb_v27_idle_cache_reset(dcp);
-	/* The restarted firmware has lost the opaque-X property. */
+	/* The restarted firmware has lost the opaque-X property and PRC tables. */
 	iomfb_opaque_x_restarted(dcp);
+	iomfb_v27_prc_restarted(dcp);
 	iomfb_edr_poweroff_v27(dcp);
 	if (cold) {
 		WRITE_ONCE(dcp_t6041_internal_down, false);

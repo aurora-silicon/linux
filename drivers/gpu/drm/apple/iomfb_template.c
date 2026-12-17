@@ -2807,6 +2807,17 @@ static void dcp_on_set_parameter(struct apple_dcp *dcp, void *out, void *cookie)
 }
 #endif
 
+#if !DCP_FW_DESKTOP_26(DCP_FW_VER) && DCP_FW_H17(DCP_FW_VER) && \
+	DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0)
+static void dcp_on_after_prc_enable(struct apple_dcp *dcp, void *out,
+				    void *cookie)
+{
+	if (out && !get_unaligned_le32(out))
+		WRITE_ONCE(dcp->prc_disabled_in_fw, false);
+	dcp_on_set_power_state(dcp, out, cookie);
+}
+#endif
+
 void DCP_FW_NAME(iomfb_poweron)(struct apple_dcp *dcp)
 {
 	struct dcp_wait_cookie *cookie;
@@ -2866,15 +2877,20 @@ void DCP_FW_NAME(iomfb_poweron)(struct apple_dcp *dcp)
 		{
 			u32 prop_id, val;
 
+			if (READ_ONCE(dcp->prc_cal) &&
+			    !READ_ONCE(dcp->prc_cal_uploaded))
+				dcp_v27_upload_prc_cal(dcp);
 			if (dcp_v27_prc_poweron_update(dcp, &prop_id, &val)) {
 				struct dcp_apply_property_h17p prop = {
 					.property = prop_id,
 					.value = val,
 				};
 
-				WRITE_ONCE(dcp->prc_disabled_in_fw, !val);
+				if (!val)
+					WRITE_ONCE(dcp->prc_disabled_in_fw, true);
 				dcp_pipe_set_352(dcp, false, &prop,
-						 dcp_on_set_power_state,
+						 val ? dcp_on_after_prc_enable :
+						       dcp_on_set_power_state,
 						 cookie);
 			} else {
 				dcp_on_set_power_state(dcp, NULL, cookie);
@@ -2965,6 +2981,18 @@ static const u8 dcp_s2r_seq[] = {
 	DCP_S2R_A473,
 };
 
+static void dcp_s2r_run(struct apple_dcp *dcp, void *out, void *cookie);
+
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+static void dcp_s2r_after_prc_enable(struct apple_dcp *dcp, void *out,
+				     void *cookie)
+{
+	if (out && !get_unaligned_le32(out))
+		WRITE_ONCE(dcp->prc_disabled_in_fw, false);
+	dcp_s2r_run(dcp, out, cookie);
+}
+#endif
+
 static void dcp_s2r_run(struct apple_dcp *dcp, void *out, void *cookie)
 {
 	unsigned int step = dcp->s2r_step++;
@@ -2999,8 +3027,12 @@ static void dcp_s2r_run(struct apple_dcp *dcp, void *out, void *cookie)
 				.value = val,
 			};
 
-			WRITE_ONCE(dcp->prc_disabled_in_fw, !val);
-			dcp_pipe_set_352(dcp, false, &prop, dcp_s2r_run, cookie);
+			if (!val)
+				WRITE_ONCE(dcp->prc_disabled_in_fw, true);
+			dcp_pipe_set_352(dcp, false, &prop,
+					 val ? dcp_s2r_after_prc_enable :
+					       dcp_s2r_run,
+					 cookie);
 			break;
 		}
 		dcp_s2r_run(dcp, NULL, cookie);

@@ -2387,6 +2387,8 @@ static_assert(offsetof(struct dcp_iomfb_set_block_req, data_size) == 0x1054);
 int dcp_v27_load_prc_cal(struct apple_dcp *dcp);
 void dcp_v27_prc_cal_load_work(struct work_struct *work);
 int dcp_v27_upload_prc_cal(struct apple_dcp *dcp);
+int dcp_v27_upload_prc_cal_locked(struct apple_dcp *dcp, bool during_wake);
+void iomfb_v27_prc_restarted(struct apple_dcp *dcp);
 
 static inline bool dcp_v27_prc_cal_needed(const struct apple_dcp *dcp)
 {
