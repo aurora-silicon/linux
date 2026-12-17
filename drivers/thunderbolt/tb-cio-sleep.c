@@ -524,6 +524,34 @@ int tb_cio_wake(struct tb *tb, bool *host_pci_lost)
 }
 EXPORT_SYMBOL_FOR_MODULES(tb_cio_wake, "thunderbolt_apple");
 
+/*
+ * Retire downstream routers and close the CIO sleep transaction after a failed
+ * tb_cio_wake() once the host controller's power and DART are back, so system
+ * resume can finish without panicking and the lost-link path can restart the
+ * port.
+ */
+void tb_cio_wake_abort_to_lost(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_port *port;
+
+	guard(mutex)(&tb->lock);
+	if (!tcm->cio_prepared)
+		return;
+	if (tcm->cio_ctl_stopped) {
+		tb_ctl_start(tb->ctl);
+		tcm->cio_ctl_stopped = false;
+	}
+	tb_switch_for_each_port(tb->root_switch, port) {
+		if (tb_port_is_null(port) && tb_port_has_remote(port))
+			tb_sw_set_unplugged(port->remote->sw);
+	}
+	tcm->cio_router.valid = false;
+	tcm->cio_host_slept = false;
+	tcm->cio_changed = false;
+}
+EXPORT_SYMBOL_FOR_MODULES(tb_cio_wake_abort_to_lost, "thunderbolt_apple");
+
 void tb_cio_sleep_complete(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);

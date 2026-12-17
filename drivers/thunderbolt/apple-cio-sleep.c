@@ -747,6 +747,16 @@ static int apple_nhi_cio_wake(struct apple_nhi *anhi)
 	int ret, phy = 0;
 
 	ret = tb_cio_wake(anhi->tb, &pci_lost);
+	if (ret && !anhi->cio_t6050) {
+		dev_warn(anhi->dev,
+			 "CIO wake failed (%d); retiring downstream routers and scheduling port restart\n",
+			 ret);
+		tb_cio_wake_abort_to_lost(anhi->tb);
+		if (anhi->cio_pcie)
+			apple_pcie_tunnel_cio_lost(anhi->cio_pcie);
+		apple_nhi_link_lost(&anhi->nhi);
+		return 0;
+	}
 	if (!ret && pci_lost) {
 		dev_warn(anhi->dev, "CIO dock lost during sleep; retiring its tunnels\n");
 		if (anhi->cio_pcie)

@@ -2941,8 +2941,8 @@ static bool apple_nhi_add_links(struct tb_nhi *nhi)
 }
 
 /*
- * Called with the domain lock held when the peer on a host router lane
- * adapter went away: only (re)arm the check.
+ * Called when the peer on a host router lane adapter went away, or when a
+ * wake from the CIO sleep failed: only (re)arm the check.
  */
 static void apple_nhi_link_lost(struct tb_nhi *nhi)
 {
