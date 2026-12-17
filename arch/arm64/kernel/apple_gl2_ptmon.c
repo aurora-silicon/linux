@@ -49,6 +49,7 @@
 
 #include <asm/apple_gl2_ptmon.h>
 #include <asm/apple_sprr.h>
+#include <asm/arch_timer.h>
 #include <asm/cacheflush.h>
 #include <asm/cpu_ops.h>
 #include <asm/cpufeature.h>
@@ -825,11 +826,33 @@ void apple_gl2_ptmon_read_kstats(struct apple_gl2_ptmon_kstats *total)
 		for (i = 0; i < GL2_PT_DIAG_OP_SLOTS; i++) {
 			total->op_counts[i] += READ_ONCE(s->op_counts[i]);
 			total->op_errors[i] += READ_ONCE(s->op_errors[i]);
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+			total->op_ticks[i] += READ_ONCE(s->op_ticks[i]);
+			total->op_max_ticks[i] = max(total->op_max_ticks[i],
+						     READ_ONCE(s->op_max_ticks[i]));
+#endif
 		}
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+		total->total_ticks += READ_ONCE(s->total_ticks);
+#endif
 		total->total_calls += READ_ONCE(s->total_calls);
 		total->total_errors += READ_ONCE(s->total_errors);
 	}
 }
+
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+void apple_gl2_ptmon_reset_kstats(void)
+{
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		struct apple_gl2_ptmon_kstats *s =
+			per_cpu_ptr(&ptmon_kstats, cpu);
+
+		memset(s, 0, sizeof(*s));
+	}
+}
+#endif
 
 void apple_gl2_ptmon_read_last_refusal(struct apple_gl2_ptmon_refusal *out)
 {
@@ -872,8 +895,22 @@ struct apple_gl2_ret apple_gl2_ptmon_call(u64 op, u64 a0, u64 a1,
 	struct apple_gl2_ret ret;
 	u64 slot = (op >= GL2_PT_OP_BASE) ?
 		   (op - GL2_PT_OP_BASE) : GL2_PT_DIAG_OP_SLOTS;
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+	u64 t0 = __arch_counter_get_cntvct();
+	u64 dt;
+#endif
 
 	ret = apple_gl2_call(op, a0, a1, a2, a3, a4);
+
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+	dt = __arch_counter_get_cntvct() - t0;
+	raw_cpu_add(ptmon_kstats.total_ticks, dt);
+	if (slot < GL2_PT_DIAG_OP_SLOTS) {
+		raw_cpu_add(ptmon_kstats.op_ticks[slot], dt);
+		if (dt > raw_cpu_read(ptmon_kstats.op_max_ticks[slot]))
+			raw_cpu_write(ptmon_kstats.op_max_ticks[slot], dt);
+	}
+#endif
 
 	if (slot < GL2_PT_DIAG_OP_SLOTS)
 		raw_cpu_inc(ptmon_kstats.op_counts[slot]);

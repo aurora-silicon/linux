@@ -27,6 +27,7 @@
 
 #include <asm/apple_gl2_ptmon.h>
 #include <asm/apple_sprr.h>
+#include <asm/arch_timer.h>
 #include <asm/barrier.h>
 #include <asm/fixmap.h>
 #include <asm/memory.h>
@@ -47,6 +48,16 @@ static bool ptmon_full_adopted __read_mostly;
 static u64 ptmon_full_features __ro_after_init;
 
 static DEFINE_PER_CPU(struct apple_gl2_pgtable_stats, ptmon_pg_stats);
+
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+#define ptmon_dbg_now()		__arch_counter_get_cntvct()
+#define ptmon_dbg_add(field, v)	raw_cpu_add(ptmon_pg_stats.field, (v))
+#define ptmon_dbg_inc(field)	raw_cpu_inc(ptmon_pg_stats.field)
+#else
+#define ptmon_dbg_now()		0ULL
+#define ptmon_dbg_add(field, v)	do { (void)(v); } while (0)
+#define ptmon_dbg_inc(field)	do { } while (0)
+#endif
 
 /*
  * Static BSS staging buffers addressed by __pa_symbol(). Never use
@@ -518,6 +529,7 @@ static void ptmon_pt_clear_batch(ptval_t *slot, ptval_t *old_vals,
 	u64 table_pa;
 	u32 idx;
 	unsigned int i;
+	u64 t_total, mon_ticks = 0;
 
 	if (unlikely(!nr))
 		return;
@@ -528,6 +540,7 @@ static void ptmon_pt_clear_batch(ptval_t *slot, ptval_t *old_vals,
 		return;
 	}
 
+	t_total = ptmon_dbg_now();
 	raw_cpu_inc(ptmon_pg_stats.clear_batch_calls);
 	raw_cpu_add(ptmon_pg_stats.clear_batch_entries, nr);
 
@@ -550,13 +563,18 @@ static void ptmon_pt_clear_batch(ptval_t *slot, ptval_t *old_vals,
 		ptmon_slot_to_table_pa_idx(slot, &table_pa, &idx);
 		while (done < nr) {
 			u32 chunk = min_t(u32, nr - done, GL2_PT_MAX_RANGE);
+			u64 tm = ptmon_dbg_now();
 
 			raw_cpu_inc(ptmon_pg_stats.clear_batch_range_calls);
 			ptmon_mon_write_range(table_pa, idx + done, chunk,
 					      0, 0, level, GL2_PT_RANGE_CLEAR,
 					      caller);
+			mon_ticks += ptmon_dbg_now() - tm;
 			done += chunk;
 		}
+		ptmon_dbg_add(clear_batch_mon_ticks, mon_ticks);
+		ptmon_dbg_add(clear_batch_total_ticks,
+			      ptmon_dbg_now() - t_total);
 		return;
 	}
 
@@ -566,8 +584,14 @@ static void ptmon_pt_clear_batch(ptval_t *slot, ptval_t *old_vals,
 	 * an asynchronous hardware access update.
 	 */
 	raw_cpu_inc(ptmon_pg_stats.clear_batch_xchg_fallbacks);
-	for (i = 0; i < nr; i++)
+	for (i = 0; i < nr; i++) {
+		u64 tm = ptmon_dbg_now();
+
 		old_vals[i] = ptmon_pt_xchg_entry(slot + i, 0, level, caller);
+		mon_ticks += ptmon_dbg_now() - tm;
+	}
+	ptmon_dbg_add(clear_batch_mon_ticks, mon_ticks);
+	ptmon_dbg_add(clear_batch_total_ticks, ptmon_dbg_now() - t_total);
 }
 
 static bool ptmon_can_coalesce_step(unsigned int gran_shift, u64 first_pte,
@@ -704,6 +728,7 @@ static void ptmon_pt_write_batch(const struct arm64_pgtable_batch_entry *entries
 	unsigned long irq_flags;
 	unsigned int cpu, i = 0;
 	u32 pending = 0;
+	u64 t_total, mon_ticks = 0;
 
 	if (unlikely(!nr))
 		return;
@@ -727,6 +752,7 @@ static void ptmon_pt_write_batch(const struct arm64_pgtable_batch_entry *entries
 		return;
 	}
 
+	t_total = ptmon_dbg_now();
 	raw_cpu_inc(ptmon_pg_stats.write_batch_calls);
 	raw_cpu_add(ptmon_pg_stats.write_batch_entries, nr);
 
@@ -789,6 +815,7 @@ static void ptmon_pt_write_batch(const struct arm64_pgtable_batch_entry *entries
 			if (ptmon_prefer_write_range(run, pending, i + run, nr)) {
 				u64 set_mask = PTE_RDONLY |
 					       (need_dirty ? PTE_DIRTY : 0ULL);
+				u64 tm = ptmon_dbg_now();
 
 				ptmon_mon_flush_batch_buf(cpu, pending, caller);
 				pending = 0;
@@ -798,6 +825,7 @@ static void ptmon_pt_write_batch(const struct arm64_pgtable_batch_entry *entries
 						      e->level,
 						      GL2_PT_RANGE_CHPROT,
 						      caller);
+				mon_ticks += ptmon_dbg_now() - tm;
 				i += run;
 				continue;
 			}
@@ -819,6 +847,7 @@ static void ptmon_pt_write_batch(const struct arm64_pgtable_batch_entry *entries
 
 			if (unlikely(hw_af && (cur & PTE_VALID) && !(val & PTE_AF))) {
 				ptval_t old_v, new_v;
+				u64 tm = ptmon_dbg_now();
 
 				ptmon_mon_flush_batch_buf(cpu, pending, caller);
 				pending = 0;
@@ -835,6 +864,7 @@ static void ptmon_pt_write_batch(const struct arm64_pgtable_batch_entry *entries
 								     new_v, e->level,
 								     caller);
 				} while (cur != old_v);
+				mon_ticks += ptmon_dbg_now() - tm;
 				i++;
 				continue;
 			}
@@ -885,6 +915,8 @@ static void ptmon_pt_write_batch(const struct arm64_pgtable_batch_entry *entries
 					}
 
 					if (ptmon_prefer_write_range(run, pending, i + run, nr)) {
+						u64 tm = ptmon_dbg_now();
+
 						ptmon_mon_flush_batch_buf(cpu, pending, caller);
 						pending = 0;
 						raw_cpu_inc(ptmon_pg_stats.write_batch_range_coalesced);
@@ -898,6 +930,7 @@ static void ptmon_pt_write_batch(const struct arm64_pgtable_batch_entry *entries
 									      val, step, e->level,
 									      GL2_PT_RANGE_SET,
 									      caller);
+						mon_ticks += ptmon_dbg_now() - tm;
 						i += run;
 						continue;
 					}
@@ -912,14 +945,24 @@ static void ptmon_pt_write_batch(const struct arm64_pgtable_batch_entry *entries
 		pending++;
 
 		if (pending == GL2_PT_MAX_BATCH) {
+			u64 tm = ptmon_dbg_now();
+
 			ptmon_mon_flush_batch_buf(cpu, pending, caller);
+			mon_ticks += ptmon_dbg_now() - tm;
 			pending = 0;
 		}
 		i++;
 	}
 
-	ptmon_mon_flush_batch_buf(cpu, pending, caller);
+	if (pending) {
+		u64 tm = ptmon_dbg_now();
+
+		ptmon_mon_flush_batch_buf(cpu, pending, caller);
+		mon_ticks += ptmon_dbg_now() - tm;
+	}
 	local_irq_restore(irq_flags);
+	ptmon_dbg_add(write_batch_mon_ticks, mon_ticks);
+	ptmon_dbg_add(write_batch_total_ticks, ptmon_dbg_now() - t_total);
 }
 
 /* --- Linear-map RO/RW helper for table_alloc / table_free --- */
@@ -929,6 +972,7 @@ static void ptmon_set_linear_pages_prot(phys_addr_t pa, unsigned int npages,
 {
 	unsigned long va_start = (unsigned long)__va(pa);
 	unsigned int i = 0;
+	u64 walk_ticks = 0, mon_ticks = 0, t_tlbi;
 
 	while (i < npages) {
 		unsigned long va = va_start + ((unsigned long)i << PAGE_SHIFT);
@@ -936,6 +980,7 @@ static void ptmon_set_linear_pages_prot(phys_addr_t pa, unsigned int npages,
 		unsigned int idx = 0;
 		ptval_t pte = 0;
 		unsigned int run = 1;
+		u64 t0 = ptmon_dbg_now();
 
 		if (!ptmon_swapper_find_l3(va, &l3_pa, &idx, &pte))
 			panic("apple_gl2_ptmon: linear VA %#lx (pa=%pa) not L3-mapped",
@@ -955,10 +1000,13 @@ static void ptmon_set_linear_pages_prot(phys_addr_t pa, unsigned int npages,
 		if (run > 1) {
 			u64 clr = ro ? PTE_WRITE : PTE_RDONLY;
 			u64 set = ro ? PTE_RDONLY : PTE_WRITE;
+			u64 tm = ptmon_dbg_now();
 
+			walk_ticks += tm - t0;
 			ptmon_mon_write_range((u64)l3_pa, idx, run, clr, set,
 					      ARM64_PGTABLE_LEVEL_L3,
 					      GL2_PT_RANGE_CHPROT, caller);
+			mon_ticks += ptmon_dbg_now() - tm;
 		} else {
 			ptval_t new_pte = ro ?
 					  ((pte & ~PTE_WRITE) | PTE_RDONLY) :
@@ -966,25 +1014,36 @@ static void ptmon_set_linear_pages_prot(phys_addr_t pa, unsigned int npages,
 
 			if (new_pte != pte) {
 				struct apple_gl2_ret ret;
+				u64 tm = ptmon_dbg_now();
 
+				walk_ticks += tm - t0;
 				ret = apple_gl2_ptmon_call(GL2_PT_OP_WRITE_ENTRY,
 							   (u64)l3_pa, idx,
 							   new_pte,
 							   ARM64_PGTABLE_LEVEL_L3,
 							   0);
+				mon_ticks += ptmon_dbg_now() - tm;
 				if (unlikely(ret.rc < 0))
 					ptmon_pt_fail_closed("WRITE_ENTRY(lin)",
 							     ret.rc, (u64)l3_pa,
 							     idx,
 							     ARM64_PGTABLE_LEVEL_L3,
 							     new_pte, caller);
+			} else {
+				walk_ticks += ptmon_dbg_now() - t0;
 			}
 		}
 
 		i += run;
 	}
 
+	ptmon_dbg_add(lin_prot_walk_ticks, walk_ticks);
+	ptmon_dbg_add(lin_prot_mon_ticks, mon_ticks);
+
+	t_tlbi = ptmon_dbg_now();
 	flush_tlb_kernel_range(va_start, va_start + ((unsigned long)npages << PAGE_SHIFT));
+	ptmon_dbg_add(lin_tlbi_ticks, ptmon_dbg_now() - t_tlbi);
+	ptmon_dbg_inc(lin_tlbi_calls);
 }
 
 static void ptmon_pt_table_alloc(phys_addr_t pa, unsigned int order, int level,
@@ -992,6 +1051,7 @@ static void ptmon_pt_table_alloc(phys_addr_t pa, unsigned int order, int level,
 {
 	unsigned int npages = 1U << order;
 	struct apple_gl2_ret ret;
+	u64 t_retype;
 
 	if (unlikely(!READ_ONCE(ptmon_full_adopted)))
 		return;
@@ -999,12 +1059,15 @@ static void ptmon_pt_table_alloc(phys_addr_t pa, unsigned int order, int level,
 	raw_cpu_inc(ptmon_pg_stats.table_alloc_calls);
 	ptmon_set_linear_pages_prot(pa, npages, true, caller);
 
+	t_retype = ptmon_dbg_now();
 	if (flags & ARM64_PGTABLE_ALLOC_4K) {
 		if (flags & ARM64_PGTABLE_ALLOC_ROOT) {
 			ret = apple_gl2_ptmon_call(GL2_PT_OP_RETYPE, (u64)pa,
 						   GL2_PT_FRAME_USER_4K_PT,
 						   (u64)level,
 						   GL2_PT_RETYPE_IS_ROOT, 0);
+			ptmon_dbg_add(table_alloc_retype_ticks,
+				      ptmon_dbg_now() - t_retype);
 			if (unlikely(ret.rc < 0))
 				ptmon_pt_fail_closed("RETYPE(4K_ROOT)", ret.rc,
 						     (u64)pa, 0, level, flags,
@@ -1025,6 +1088,8 @@ static void ptmon_pt_table_alloc(phys_addr_t pa, unsigned int order, int level,
 							     level, flags,
 							     caller);
 			}
+			ptmon_dbg_add(table_alloc_retype_ticks,
+				      ptmon_dbg_now() - t_retype);
 		}
 		return;
 	}
@@ -1036,6 +1101,8 @@ static void ptmon_pt_table_alloc(phys_addr_t pa, unsigned int order, int level,
 		ret = apple_gl2_ptmon_call(GL2_PT_OP_RETYPE, (u64)pa,
 					   GL2_PT_FRAME_USER_64K_PT,
 					   (u64)level, rflags, 0);
+		ptmon_dbg_add(table_alloc_retype_ticks,
+			      ptmon_dbg_now() - t_retype);
 		if (unlikely(ret.rc < 0))
 			ptmon_pt_fail_closed("RETYPE(64K)", ret.rc, (u64)pa, 0,
 					     level, flags, caller);
@@ -1053,6 +1120,8 @@ static void ptmon_pt_table_alloc(phys_addr_t pa, unsigned int order, int level,
 		ret = apple_gl2_ptmon_call(GL2_PT_OP_RETYPE, (u64)pa,
 					   GL2_PT_FRAME_PT, (u64)level,
 					   rflags, 0);
+		ptmon_dbg_add(table_alloc_retype_ticks,
+			      ptmon_dbg_now() - t_retype);
 		if (unlikely(ret.rc < 0))
 			ptmon_pt_fail_closed("RETYPE(PT)", ret.rc, (u64)pa, 0,
 					     level, rflags, caller);
@@ -1064,14 +1133,17 @@ static void ptmon_pt_table_free(phys_addr_t pa, unsigned int order,
 {
 	unsigned int npages = 1U << order;
 	struct apple_gl2_ret ret;
+	u64 t_retype;
 
 	if (unlikely(!READ_ONCE(ptmon_full_adopted)))
 		return;
 
 	raw_cpu_inc(ptmon_pg_stats.table_free_calls);
 
+	t_retype = ptmon_dbg_now();
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_RETYPE, (u64)pa,
 				   GL2_PT_FRAME_ORDINARY, 0, 0, 0);
+	ptmon_dbg_add(table_free_retype_ticks, ptmon_dbg_now() - t_retype);
 	if (unlikely(ret.rc < 0))
 		ptmon_pt_fail_closed("RETYPE(ORDINARY)", ret.rc, (u64)pa, 0, 0,
 				     flags, caller);
@@ -1084,12 +1156,15 @@ static void ptmon_pt_table_free_if_marked(phys_addr_t pa, unsigned int order,
 {
 	unsigned int npages = 1U << order;
 	struct apple_gl2_ret ret;
+	u64 t_retype;
 
 	if (unlikely(!READ_ONCE(ptmon_full_adopted)))
 		return;
 
+	t_retype = ptmon_dbg_now();
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_RETYPE, (u64)pa,
 				   GL2_PT_FRAME_ORDINARY, 0, 0, 0);
+	ptmon_dbg_add(table_free_retype_ticks, ptmon_dbg_now() - t_retype);
 	if (ret.rc == 0) {
 		raw_cpu_inc(ptmon_pg_stats.table_free_calls);
 		ptmon_set_linear_pages_prot(pa, npages, false, caller);
@@ -2565,8 +2640,40 @@ void apple_gl2_pgtable_read_stats(struct apple_gl2_pgtable_stats *total)
 		total->patch_exec_calls += READ_ONCE(s->patch_exec_calls);
 		total->patch_exec_words += READ_ONCE(s->patch_exec_words);
 		total->nx_skipped_patches += READ_ONCE(s->nx_skipped_patches);
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+		total->lin_prot_walk_ticks += READ_ONCE(s->lin_prot_walk_ticks);
+		total->lin_prot_mon_ticks += READ_ONCE(s->lin_prot_mon_ticks);
+		total->lin_tlbi_ticks += READ_ONCE(s->lin_tlbi_ticks);
+		total->lin_tlbi_calls += READ_ONCE(s->lin_tlbi_calls);
+		total->table_alloc_retype_ticks +=
+			READ_ONCE(s->table_alloc_retype_ticks);
+		total->table_free_retype_ticks +=
+			READ_ONCE(s->table_free_retype_ticks);
+		total->write_batch_total_ticks +=
+			READ_ONCE(s->write_batch_total_ticks);
+		total->write_batch_mon_ticks +=
+			READ_ONCE(s->write_batch_mon_ticks);
+		total->clear_batch_total_ticks +=
+			READ_ONCE(s->clear_batch_total_ticks);
+		total->clear_batch_mon_ticks +=
+			READ_ONCE(s->clear_batch_mon_ticks);
+#endif
 	}
 }
+
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+void apple_gl2_pgtable_reset_stats(void)
+{
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		struct apple_gl2_pgtable_stats *s =
+			per_cpu_ptr(&ptmon_pg_stats, cpu);
+
+		memset(s, 0, sizeof(*s));
+	}
+}
+#endif
 
 #else /* !(CONFIG_ARM64_PGTABLE_WRITE_HOOKS && CONFIG_ARM64_TEXT_PROTECT) */
 
@@ -2594,5 +2701,11 @@ void apple_gl2_pgtable_read_stats(struct apple_gl2_pgtable_stats *total)
 {
 	memset(total, 0, sizeof(*total));
 }
+
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+void apple_gl2_pgtable_reset_stats(void)
+{
+}
+#endif
 
 #endif

@@ -20,8 +20,27 @@
 #include <linux/uaccess.h>
 
 #include <asm/apple_gl2_ptmon.h>
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+#include <linux/time64.h>
+#include <asm/arch_timer.h>
+#endif
 #include <asm/pgtable-hooks.h>
 #include <asm/pgtable-hwdef.h>
+
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+static u64 ptmon_ticks_to_ns(u64 ticks, u32 freq)
+{
+	if (!freq)
+		return 0;
+	return (ticks / freq) * NSEC_PER_SEC +
+	       ((ticks % freq) * NSEC_PER_SEC) / freq;
+}
+
+static u64 ptmon_ticks_to_us(u64 ticks, u32 freq)
+{
+	return ptmon_ticks_to_ns(ticks, freq) / NSEC_PER_USEC;
+}
+#endif
 
 static const char *ptmon_mode_str(u32 mode)
 {
@@ -270,22 +289,47 @@ DEFINE_SHOW_ATTRIBUTE(ptmon_info);
 static int ptmon_kernel_stats_show(struct seq_file *m, void *v)
 {
 	struct apple_gl2_ptmon_kstats total;
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+	u32 freq = arch_timer_get_cntfrq();
+#endif
 	u32 i;
 
 	apple_gl2_ptmon_read_kstats(&total);
 
 	seq_printf(m, "total_calls: %llu\n", total.total_calls);
 	seq_printf(m, "total_errors: %llu\n", total.total_errors);
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+	seq_printf(m, "cntfrq_hz: %u\n", freq);
+	seq_printf(m, "total_time_us: %llu\n",
+		   ptmon_ticks_to_us(total.total_ticks, freq));
+#endif
 	for (i = 0; i < GL2_PT_DIAG_OP_SLOTS; i++) {
 		const char *name = apple_gl2_ptmon_op_name(i);
 
 		if (!name && !total.op_counts[i] && !total.op_errors[i])
 			continue;
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+		{
+			u64 total_ns = ptmon_ticks_to_ns(total.op_ticks[i], freq);
+			u64 avg_ns = total.op_counts[i] ?
+				     total_ns / total.op_counts[i] : 0;
+			u64 max_ns = ptmon_ticks_to_ns(total.op_max_ticks[i], freq);
+
+			seq_printf(m, "0x%04llx %-18s calls=%llu errors=%llu total_us=%llu avg_ns=%llu max_ns=%llu\n",
+				   GL2_PT_OP_BASE + i,
+				   name ? name : "UNKNOWN",
+				   total.op_counts[i],
+				   total.op_errors[i],
+				   total_ns / NSEC_PER_USEC,
+				   avg_ns, max_ns);
+		}
+#else
 		seq_printf(m, "0x%04llx %-18s calls=%llu errors=%llu\n",
 			   GL2_PT_OP_BASE + i,
 			   name ? name : "UNKNOWN",
 			   total.op_counts[i],
 			   total.op_errors[i]);
+#endif
 	}
 	return 0;
 }
@@ -476,6 +520,37 @@ static int ptmon_cpu_vmsa_show(struct seq_file *m, void *v)
 }
 DEFINE_SHOW_ATTRIBUTE(ptmon_cpu_vmsa);
 
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+static struct arm64_pgtable_cache_stats ptmon_tc_baseline;
+
+static u64 ptmon_delta_u64(u64 cur, u64 base)
+{
+	return cur >= base ? cur - base : 0;
+}
+
+static void ptmon_tc_apply_baseline(struct arm64_pgtable_cache_stats *cs)
+{
+	unsigned int i;
+
+	cs->hits = ptmon_delta_u64(cs->hits, ptmon_tc_baseline.hits);
+	cs->misses = ptmon_delta_u64(cs->misses, ptmon_tc_baseline.misses);
+	cs->frees_cached = ptmon_delta_u64(cs->frees_cached,
+					   ptmon_tc_baseline.frees_cached);
+	cs->evicts = ptmon_delta_u64(cs->evicts, ptmon_tc_baseline.evicts);
+	cs->shrunk = ptmon_delta_u64(cs->shrunk, ptmon_tc_baseline.shrunk);
+	cs->shared_refills = ptmon_delta_u64(cs->shared_refills,
+					     ptmon_tc_baseline.shared_refills);
+	cs->shared_spills = ptmon_delta_u64(cs->shared_spills,
+					    ptmon_tc_baseline.shared_spills);
+	for (i = 0; i < ARM64_PTCACHE_NR_KINDS; i++) {
+		cs->bucket_hits[i] = ptmon_delta_u64(cs->bucket_hits[i],
+						     ptmon_tc_baseline.bucket_hits[i]);
+		cs->bucket_misses[i] = ptmon_delta_u64(cs->bucket_misses[i],
+						       ptmon_tc_baseline.bucket_misses[i]);
+	}
+}
+#endif
+
 static int ptmon_pgtable_stats_show(struct seq_file *m, void *v)
 {
 	struct apple_gl2_pgtable_stats s;
@@ -483,6 +558,9 @@ static int ptmon_pgtable_stats_show(struct seq_file *m, void *v)
 
 	apple_gl2_pgtable_read_stats(&s);
 	arm64_pgtable_cache_read_stats(&cs);
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+	ptmon_tc_apply_baseline(&cs);
+#endif
 	seq_printf(m, "adopted: %d\n", apple_gl2_pgtable_is_adopted() ? 1 : 0);
 	seq_printf(m, "write_entry_calls: %llu\n", s.write_entry_calls);
 	seq_printf(m, "xchg_entry_calls: %llu\n", s.xchg_entry_calls);
@@ -520,6 +598,34 @@ static int ptmon_pgtable_stats_show(struct seq_file *m, void *v)
 	seq_printf(m, "patch_exec_calls: %llu (words=%llu)\n",
 		   s.patch_exec_calls, s.patch_exec_words);
 	seq_printf(m, "nx_skipped_patches: %llu\n", s.nx_skipped_patches);
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+	{
+		u32 freq = arch_timer_get_cntfrq();
+		u64 wb_setup = (s.write_batch_total_ticks > s.write_batch_mon_ticks) ?
+			       (s.write_batch_total_ticks - s.write_batch_mon_ticks) : 0;
+		u64 cb_setup = (s.clear_batch_total_ticks > s.clear_batch_mon_ticks) ?
+			       (s.clear_batch_total_ticks - s.clear_batch_mon_ticks) : 0;
+		u64 tlbi_ns = ptmon_ticks_to_ns(s.lin_tlbi_ticks, freq);
+
+		seq_printf(m, "overhead.lin_prot: walk_us=%llu mon_us=%llu tlbi_us=%llu tlbi_calls=%llu tlbi_avg_ns=%llu\n",
+			   ptmon_ticks_to_us(s.lin_prot_walk_ticks, freq),
+			   ptmon_ticks_to_us(s.lin_prot_mon_ticks, freq),
+			   tlbi_ns / NSEC_PER_USEC,
+			   s.lin_tlbi_calls,
+			   s.lin_tlbi_calls ? tlbi_ns / s.lin_tlbi_calls : 0);
+		seq_printf(m, "overhead.retype: alloc_us=%llu free_us=%llu\n",
+			   ptmon_ticks_to_us(s.table_alloc_retype_ticks, freq),
+			   ptmon_ticks_to_us(s.table_free_retype_ticks, freq));
+		seq_printf(m, "overhead.write_batch: total_us=%llu mon_us=%llu setup_us=%llu\n",
+			   ptmon_ticks_to_us(s.write_batch_total_ticks, freq),
+			   ptmon_ticks_to_us(s.write_batch_mon_ticks, freq),
+			   ptmon_ticks_to_us(wb_setup, freq));
+		seq_printf(m, "overhead.clear_batch: total_us=%llu mon_us=%llu setup_us=%llu\n",
+			   ptmon_ticks_to_us(s.clear_batch_total_ticks, freq),
+			   ptmon_ticks_to_us(s.clear_batch_mon_ticks, freq),
+			   ptmon_ticks_to_us(cb_setup, freq));
+	}
+#endif
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(ptmon_pgtable_stats);
@@ -595,6 +701,31 @@ static const struct file_operations ptmon_arm_fops = {
 	.write	= ptmon_arm_write,
 	.llseek	= noop_llseek,
 };
+
+static ssize_t ptmon_reset_stats_write(struct file *file,
+				       const char __user *ubuf,
+				       size_t count, loff_t *ppos)
+{
+	char buf[16];
+	size_t len = min(count, sizeof(buf) - 1);
+
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = '\0';
+
+	if (!sysfs_streq(buf, "1") && !sysfs_streq(buf, "reset"))
+		return -EINVAL;
+
+	apple_gl2_ptmon_reset_kstats();
+	apple_gl2_pgtable_reset_stats();
+	arm64_pgtable_cache_read_stats(&ptmon_tc_baseline);
+	return count;
+}
+
+static const struct file_operations ptmon_reset_stats_fops = {
+	.write	= ptmon_reset_stats_write,
+	.llseek	= noop_llseek,
+};
 #endif
 
 static int __init apple_gl2_ptmon_debugfs_init(void)
@@ -620,6 +751,8 @@ static int __init apple_gl2_ptmon_debugfs_init(void)
 			    &ptmon_sleep_stats_fops);
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
 	debugfs_create_file("arm", 0200, dir, NULL, &ptmon_arm_fops);
+	debugfs_create_file("reset_stats", 0200, dir, NULL,
+			    &ptmon_reset_stats_fops);
 #endif
 	return 0;
 }

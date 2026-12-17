@@ -381,6 +381,11 @@ static_assert(offsetof(struct gl2_pt_crash_record, spsr_gl1) == 0x50);
 struct apple_gl2_ptmon_kstats {
 	u64 op_counts[GL2_PT_DIAG_OP_SLOTS];
 	u64 op_errors[GL2_PT_DIAG_OP_SLOTS];
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+	u64 op_ticks[GL2_PT_DIAG_OP_SLOTS];
+	u64 op_max_ticks[GL2_PT_DIAG_OP_SLOTS];
+	u64 total_ticks;
+#endif
 	u64 total_calls;
 	u64 total_errors;
 };
@@ -563,6 +568,18 @@ struct apple_gl2_pgtable_stats {
 	u64 patch_exec_calls;
 	u64 patch_exec_words;
 	u64 nx_skipped_patches;
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+	u64 lin_prot_walk_ticks;
+	u64 lin_prot_mon_ticks;
+	u64 lin_tlbi_ticks;
+	u64 lin_tlbi_calls;
+	u64 table_alloc_retype_ticks;
+	u64 table_free_retype_ticks;
+	u64 write_batch_total_ticks;
+	u64 write_batch_mon_ticks;
+	u64 clear_batch_total_ticks;
+	u64 clear_batch_mon_ticks;
+#endif
 };
 
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
@@ -595,6 +612,8 @@ u64 apple_gl2_ptmon_tcr_mismatches(void);
 int apple_gl2_ptmon_late_arm(void);
 bool apple_gl2_ptmon_is_late_adopt_pending(void);
 void apple_gl2_ptmon_late_adopt(void);
+void apple_gl2_ptmon_reset_kstats(void);
+void apple_gl2_pgtable_reset_stats(void);
 #else
 static inline bool apple_gl2_ptmon_on_refuse_continue(void)
 {
