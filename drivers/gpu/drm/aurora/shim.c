@@ -947,14 +947,46 @@ static void aurora_rt_work_trampoline(struct kthread_work *w)
 		item->fn(item->ctx);
 }
 
+/*
+ * Sets @mask to the possible CPUs of the highest capacity. Returns whether that is a strict,
+ * non-empty subset of the possible CPUs: false where every CPU has the same capacity.
+ */
+static bool aurora_max_capacity_cpus(struct cpumask *mask)
+{
+	unsigned long top = 0;
+	unsigned int cpu;
+
+	for_each_possible_cpu(cpu)
+		top = max(top, arch_scale_cpu_capacity(cpu));
+	cpumask_clear(mask);
+	for_each_possible_cpu(cpu)
+		if (arch_scale_cpu_capacity(cpu) == top)
+			cpumask_set_cpu(cpu, mask);
+	return !cpumask_empty(mask) && !cpumask_equal(mask, cpu_possible_mask);
+}
+
 void *aurora_shim_rt_worker_alloc(void)
 {
 	struct kthread_worker *worker;
+	cpumask_var_t top_cpus;
 
 	worker = kthread_create_worker(0, "aurora_rt_ev");
 	if (IS_ERR(worker))
 		return NULL;
 	sched_set_fifo_low(worker->task);
+	/*
+	 * Event retirement runs on the highest-capacity CPUs where the SoC has smaller ones too,
+	 * so a wakeup does not land on an efficiency core while the performance cores are busy.
+	 * A preferred affinity (unlike a bound one) follows CPU hotplug and isolation: with none
+	 * of these CPUs online the worker runs on the housekeeping CPUs. Without the mask the
+	 * worker keeps the default affinity.
+	 */
+	if (zalloc_cpumask_var(&top_cpus, GFP_KERNEL)) {
+		if (aurora_max_capacity_cpus(top_cpus) &&
+		    cpumask_intersects(top_cpus, cpu_online_mask))
+			kthread_affine_preferred(worker->task, top_cpus);
+		free_cpumask_var(top_cpus);
+	}
 	wake_up_process(worker->task);
 	return worker;
 }
