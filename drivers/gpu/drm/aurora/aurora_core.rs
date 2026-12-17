@@ -10860,6 +10860,17 @@ mod tests {
         eqs!(g.completed_compute(5, 5) => (5, false));
         checks!(!g.compute_outstanding());
 
+        // Pipelined render passes share FS_EVENT_SLOT too: a partial wakeup
+        // keeps render_outstanding() true until the remaining render retires.
+        checks!(!g.render_outstanding());
+        g.push_render(1, 2, 2);
+        g.push_render(2, 3, 4);
+        checks!(g.render_outstanding());
+        eqs!(g.completed_render(2, 2, 1) => (1, false));
+        checks!(g.render_outstanding());
+        eqs!(g.completed_render(3, 4, 2) => (2, false));
+        checks!(!g.render_outstanding());
+
         // The recheck is armed only while healthy, outstanding and inside the
         // hang window of the last progress.
         let ms = 1_000_000u64;
@@ -11682,8 +11693,9 @@ mod tests {
 
     #[test]
     fn test_tier3_render_double_buffer_spare_side() {
-        let mut pub_side = [0usize; v27_2_rt::RENDER_PASS_SLOTS];
-        for s in 0..v27_2_rt::RENDER_PASS_SLOTS {
+        let mut pub_side = [0usize; v27_2_rt::RENDER_CMD_SLOTS];
+        checks!(v27_2_rt::RENDER_CMD_SLOTS > v27_2_rt::RENDER_PASS_SLOTS);
+        for s in 0..v27_2_rt::RENDER_CMD_SLOTS {
             let spare0 = v27_2_rt::render_spare_side(pub_side[s]);
             eqs!(spare0 => 1);
             assert_ne!(spare0, pub_side[s]);
@@ -11692,6 +11704,55 @@ mod tests {
             let spare1 = v27_2_rt::render_spare_side(pub_side[s]);
             eqs!(spare1 => 0);
             assert_ne!(spare1, pub_side[s]);
+        }
+
+        /* Verify packed Tier3RenderCmdPool geometry, alignment, bounds, and TA/FS separation. */
+        checks!(
+            v27_2_rt::render_cmd_offsets(v27_2_rt::RENDER_CMD_SLOTS, 0).is_none(),
+            v27_2_rt::render_cmd_offsets(0, v27_2_rt::RENDER_CMD_BUFFERS).is_none(),
+            v27_2_render::INITBUF_AT + 0x40 <= v27_2_abi::COMMAND_STRIDE,
+            v27_2_render::OWN_BARRIER_AT + v27_2_render::OWN_BARRIER_SIZE
+                <= v27_2_abi::COMMAND_STRIDE,
+            v27_2_abi::VERTEX_STREAM_BYTES <= v27_2_abi::STREAM_STRIDE,
+            v27_2_abi::FRAGMENT_STREAM_BYTES <= v27_2_abi::STREAM_STRIDE,
+            v27_2_abi::LAYOUT_G14G.render.scene_bytes <= v27_2_rt::RENDER_SCENE_STRIDE,
+            v27_2_abi::LAYOUT_G14X.render.scene_bytes <= v27_2_rt::RENDER_SCENE_STRIDE
+        );
+        for s in 0..v27_2_rt::RENDER_CMD_SLOTS {
+            for b in 0..v27_2_rt::RENDER_CMD_BUFFERS {
+                let off = v27_2_rt::render_cmd_offsets(s, b).unwrap();
+                checks!(
+                    off.ta_cmd + v27_2_abi::COMMAND_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_COMMANDS_BYTES,
+                    off.fs_cmd + v27_2_abi::COMMAND_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_COMMANDS_BYTES,
+                    off.ta_stream + v27_2_abi::STREAM_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_STREAMS_BYTES,
+                    off.fs_stream + v27_2_abi::STREAM_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_STREAMS_BYTES,
+                    off.ta_tracking + v27_2_abi::TRACKING_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_TRACKING_BYTES,
+                    off.fs_tracking + v27_2_abi::TRACKING_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_TRACKING_BYTES,
+                    off.ta_cursor + v27_2_abi::CURSOR_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_CURSORS_BYTES,
+                    off.fs_cursor + v27_2_abi::CURSOR_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_CURSORS_BYTES,
+                    off.ta_stamps + v27_2_abi::STAMPS_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_STAMPS_BYTES,
+                    off.fs_stamps + v27_2_abi::STAMPS_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_STAMPS_BYTES,
+                    off.scene + v27_2_rt::RENDER_SCENE_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_SCENES_BYTES,
+                    off.control_word + v27_2_rt::RENDER_CTL_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_CTLS_BYTES,
+                    off.ta_cmd + v27_2_abi::COMMAND_STRIDE == off.fs_cmd,
+                    off.ta_tracking + v27_2_abi::TRACKING_STRIDE == off.fs_tracking,
+                    off.ta_cursor + v27_2_abi::CURSOR_STRIDE == off.fs_cursor,
+                    off.scene % 0x80 == 0,
+                    off.control_word % 0x80 == 0
+                );
+            }
         }
     }
 

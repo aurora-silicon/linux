@@ -2450,11 +2450,11 @@ fw_work_cb! {
             let more = rt.service_events(|cs, rs| fw.retire_tier3_slots_values(cs, rs));
             if more {
                 queue_work(&fw.tier3_event_work);
-            } else if rt.compute_recheck_due() {
-                // A wakeup can cover a compute batch of which only a prefix has
-                // retired, and the rest may arrive without another notification.
-                // Armed only while compute is outstanding, so idle and fully
-                // drained passes add no timer.
+            } else if rt.recheck_due() {
+                // A wakeup can cover a compute or render batch of which only a prefix
+                // has retired, and the rest may arrive without another notification.
+                // Armed only while a flight is outstanding, so idle and fully drained
+                // passes add no timer.
                 shim::delayed_work_arm(
                     load_ptr(&fw.tier3_recheck_work),
                     crate::v27_2_rt::TIER3_RECHECK_MS,
