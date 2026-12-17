@@ -300,6 +300,8 @@ def main():
             start = header.index("/* The first AKM")
             end = header.index("struct mt7932_peer_ids")
             header = header[:start] + header[end:]
+            # Nor the open-connect IE check, which walks elements with cfg80211's iterators.
+            header = header.replace(function(header, "mt7932_open_ies"), "")
         headers.append(header)
     cal=(root/DRIVER/"calibration.h").read_text()
     headers.append(cal[cal.index("struct mt7932_cal_completion {"):cal.index("struct mt7932_cal_segment {")])
