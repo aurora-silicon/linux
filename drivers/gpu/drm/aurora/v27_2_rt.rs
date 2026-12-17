@@ -874,6 +874,92 @@ pub(crate) const fn tier3_render_slot_unlinked(
     pub_ta_reg == 0 && pub_fs_reg == 0 && spare_ta_reg == 0 && spare_fs_reg == 0
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Tier3PendingFs {
+    pub(crate) fs_stamp_val: u64,
+    pub(crate) ta_ord: u64,
+    pub(crate) fs_cmd_va: u64,
+}
+
+/// Bounded FIFO holding encoded 3D (fragment) passes whose TA (vertex) half has already
+/// been submitted to firmware, while at most one FS pass is published in `fs_queue`.
+///
+/// Firmware 27.2 coalesces completion notifications on `FS_EVENT_SLOT` when multiple FS
+/// commands sit in `fs_queue` concurrently, leaving later passes waiting for the delayed
+/// recheck timer. Keeping at most one FS published at a time (while pipelining up to
+/// `RENDER_PASS_SLOTS` TA passes ahead) ensures every FS completion transitions `fs_queue`
+/// from 1 to 0 and triggers an immediate hardware IRQ.
+pub(crate) struct Tier3PendingFsQueue {
+    published: Option<u64>,
+    entries: [Option<Tier3PendingFs>; RENDER_PASS_SLOTS],
+    head: usize,
+    len: usize,
+}
+
+impl Tier3PendingFsQueue {
+    pub(crate) const fn new() -> Self {
+        Self {
+            published: None,
+            entries: [None; RENDER_PASS_SLOTS],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    pub(crate) const fn should_defer(&self) -> bool {
+        self.published.is_some()
+    }
+
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn mark_published(&mut self, fs_stamp_val: u64) {
+        self.published = Some(fs_stamp_val);
+    }
+
+    pub(crate) fn on_retire(&mut self, render_retired: u64) {
+        if self.published.is_some_and(|st| render_retired >= st) {
+            self.published = None;
+        }
+    }
+
+    pub(crate) fn push(&mut self, entry: Tier3PendingFs) -> bool {
+        if self.len >= RENDER_PASS_SLOTS {
+            return false;
+        }
+        let idx = (self.head + self.len) % RENDER_PASS_SLOTS;
+        self.entries[idx] = Some(entry);
+        self.len += 1;
+        true
+    }
+
+    pub(crate) fn peek_ready(&self) -> Option<Tier3PendingFs> {
+        if self.published.is_some() || self.len == 0 {
+            return None;
+        }
+        self.entries[self.head]
+    }
+
+    pub(crate) fn commit_front(&mut self) -> Option<Tier3PendingFs> {
+        if self.published.is_some() || self.len == 0 {
+            return None;
+        }
+        let entry = self.entries[self.head].take()?;
+        self.head = (self.head + 1) % RENDER_PASS_SLOTS;
+        self.len -= 1;
+        self.published = Some(entry.fs_stamp_val);
+        Some(entry)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.published = None;
+        self.entries = [None; RENDER_PASS_SLOTS];
+        self.head = 0;
+        self.len = 0;
+    }
+}
+
 /// Device-scoped Tier 3 parameter buffer and 16-slot render command pool (per-VM render
 /// scratch lives in `Vm::ensure_tier3_render_scratch` so VM switches never scrub).
 struct Tier3RenderState {
@@ -886,6 +972,7 @@ struct Tier3RenderState {
     cmd_state: [RenderCmdSlotState; RENDER_CMD_SLOTS],
     next_cmd_slot: usize,
     slot_state: [RenderSlotState; RENDER_PASS_SLOTS],
+    fs_fifo: Tier3PendingFsQueue,
     active_scenes: usize,
     next_buf: usize,
     pb_initialized: bool,
@@ -953,6 +1040,7 @@ impl Tier3RenderState {
                 cmd_state: [RenderCmdSlotState::Free; RENDER_CMD_SLOTS],
                 next_cmd_slot: 0,
                 slot_state: [const { RenderSlotState::Free }; RENDER_PASS_SLOTS],
+                fs_fifo: Tier3PendingFsQueue::new(),
                 active_scenes: 0,
                 next_buf: 0,
                 pb_initialized: false,
@@ -1484,9 +1572,9 @@ impl Tier3Runtime {
             let (cs, _) = self.completed_compute_stamp();
             let (rs, _) = self.completed_render_stamp();
             let _ = retire(cs, rs);
-            let done = {
+            let (done, fs_kicked) = {
                 let mut s = self.submit.lock();
-                self.reap_retired_locked(&mut s);
+                let (kicked, _) = self.reap_retired_locked(&mut s);
                 let comp_slot_busy = s
                     .comp_slot_vm
                     .iter()
@@ -1501,8 +1589,11 @@ impl Tier3Runtime {
                     && s.fs_queue.retired_cursor() == s.fs_queue.head;
                 let rend_busy =
                     tier3_vm_busy(rend_slot_busy, s.render.last_vm_uid, vm_uid, rend_drained);
-                !comp_busy && !rend_busy
+                (!comp_busy && !rend_busy, kicked)
             };
+            if fs_kicked {
+                let _ = self.send_doorbell(FS_DOORBELL);
+            }
             if done {
                 return true;
             }
@@ -1515,9 +1606,52 @@ impl Tier3Runtime {
         }
     }
 
-    /// Reaps every retired compute/render flight whose stamp has been retired by `StampSlot`
-    /// and reclaims unacked tracking slots once firmware unlinks them (`tracking[0x94] == 0`).
-    fn reap_retired_locked(&self, s: &mut Tier3SubmitInner) {
+    /// Promotes the next queued FS command onto `fs_queue` once the active FS has retired.
+    /// Returns `(fs_kicked, fs_pending_blocked)`.
+    fn pump_pending_fs_locked(&self, s: &mut Tier3SubmitInner) -> (bool, bool) {
+        let Some(next) = s.render.fs_fifo.peek_ready() else {
+            return (false, false);
+        };
+        if !self.healthy.load(Ordering::Acquire) {
+            return (false, false);
+        }
+        if !self.tx_ring_has_space(FS_SUBMISSION_RING) || !s.fs_queue.can_push(2) {
+            return (false, true);
+        }
+        let fs_first = !s.fs_queue.announced;
+        let Ok((fs_head, fs_ord)) = s.fs_queue.push_commands(&[
+            next.fs_cmd_va + v27_2_render::OWN_BARRIER_AT as u64,
+            next.fs_cmd_va,
+        ]) else {
+            return (false, true);
+        };
+        self.cursor_gate
+            .lock()
+            .push_render(next.fs_stamp_val, next.ta_ord, fs_ord);
+        if self
+            .publish_tx_submission(
+                FS_SUBMISSION_RING,
+                1,
+                s.fs_queue.queue.gpu_va,
+                fs_head as u16,
+                s.fs_queue.event_slot as u8,
+                fs_first,
+            )
+            .is_err()
+        {
+            self.cursor_gate.lock().pop_back_render();
+            return (false, true);
+        }
+        s.fs_queue.announced = true;
+        let _ = s.render.fs_fifo.commit_front();
+        (true, false)
+    }
+
+    /// Reaps every retired compute/render flight whose stamp has been retired by `StampSlot`,
+    /// reclaims unacked tracking slots once firmware unlinks them (`tracking[0x94] == 0`),
+    /// and promotes the next deferred FS pass when `fs_queue` drains.
+    /// Returns `(fs_kicked, fs_pending_blocked)`.
+    fn reap_retired_locked(&self, s: &mut Tier3SubmitInner) -> (bool, bool) {
         let comp_retired = self.comp_slot.retired_lockless();
         let mut busy = s.comp_pool.state.busy_mask();
         while busy != 0 {
@@ -1615,6 +1749,8 @@ impl Tier3Runtime {
                 RenderCmdSlotState::Unacked
             };
         }
+        s.render.fs_fifo.on_retire(render_retired);
+        self.pump_pending_fs_locked(s)
     }
 
     fn drain_retired_ts(&self) {
@@ -1647,6 +1783,7 @@ impl Tier3Runtime {
                     s.render.cmd_state[cidx] = RenderCmdSlotState::Unacked;
                 }
             }
+            s.render.fs_fifo.clear();
             if s.render.active_scenes != 0 {
                 s.render.active_scenes = 0;
                 s.render.active_render_vm = None;
@@ -2350,7 +2487,9 @@ impl Tier3Runtime {
         let vm_uid = vm.uid();
         let c = &decoded.compute;
         let mut s = self.submit.lock();
-        self.reap_retired_locked(&mut s);
+        if self.reap_retired_locked(&mut s).0 {
+            *pending_db |= TIER3_DB_FS;
+        }
 
         if !self.tx_ring_has_space(V27_2_CHAN_COMPUTE_PRIO2)
             || !s.compute_queue.can_push(1)
@@ -2593,7 +2732,9 @@ impl Tier3Runtime {
         if scratch_epoch != self.render_recovery_epoch.load(Ordering::Relaxed) {
             return Ok(Tier3Submit::Retry);
         }
-        self.reap_retired_locked(&mut s);
+        if self.reap_retired_locked(&mut s).0 {
+            *pending_db |= TIER3_DB_FS;
+        }
 
         if s.render.last_vm_uid != vm_uid
             && tier3_vm_switch_blocked(
@@ -2700,9 +2841,9 @@ impl Tier3Runtime {
             return Ok(Tier3Submit::Retry);
         };
 
-        if !self.tx_ring_has_space(FS_SUBMISSION_RING)
+        let defer_fs = s.render.fs_fifo.should_defer();
+        if (!defer_fs && (!self.tx_ring_has_space(FS_SUBMISSION_RING) || !s.fs_queue.can_push(2)))
             || !self.tx_ring_has_space(TA_SUBMISSION_RING)
-            || !s.fs_queue.can_push(2)
             || !s.ta_queue.can_push(2)
             || self.render_slot.in_flight() >= RENDER_PASS_SLOTS
         {
@@ -2768,7 +2909,7 @@ impl Tier3Runtime {
             }
         };
 
-        let submit_res: Result<()> = (|| {
+        let submit_res: Result<Option<Tier3PendingFs>> = (|| {
             let prev_vm_uid = s.render.last_vm_uid;
             let vm_changed = prev_vm_uid != vm_uid;
             s.render.last_vm_uid = vm_uid;
@@ -3078,13 +3219,10 @@ impl Tier3Runtime {
             wr32_vol(s.render.pb.counter.cpu, 0, s.render.counter_seq);
             shim::dsb_sy();
 
-            /* Push FS (with TA->3D barrier) and TA pointer rings, record ordinals before
-             * publishing TX entries so a fast IRQ can never race ahead of cursor_gate. */
-            let fs_first = !s.fs_queue.announced;
-            let (fs_head, fs_ord) = s.fs_queue.push_commands(&[
-                fs_cmd_va + v27_2_render::OWN_BARRIER_AT as u64,
-                fs_cmd_va,
-            ])?;
+            /* Push TA immediately so vertex work pipelines across up to RENDER_PASS_SLOTS.
+             * Publish FS now only when fs_queue is idle; otherwise hold FS in `fs_fifo`
+             * until the active FS retires so firmware always sends an immediate IRQ on
+             * FS_EVENT_SLOT instead of coalescing back-to-back fragment notifications. */
             let ta_first = !s.ta_queue.announced;
             let (ta_head, ta_ord) = if pb_op.is_some() {
                 s.ta_queue.push_commands(&[
@@ -3094,50 +3232,76 @@ impl Tier3Runtime {
             } else {
                 s.ta_queue.push_command(ta_cmd_va)?
             };
-            self.cursor_gate
-                .lock()
-                .push_render(fs_stamp_val, ta_ord, fs_ord);
-            if let Err(e) = self.publish_tx_submission(
-                FS_SUBMISSION_RING,
-                1,
-                s.fs_queue.queue.gpu_va,
-                fs_head as u16,
-                s.fs_queue.event_slot as u8,
-                fs_first,
-            ) {
-                self.cursor_gate.lock().pop_back_render();
-                return Err(e);
-            }
-            s.fs_queue.announced = true;
+            let deferred = if defer_fs {
+                self.publish_tx_submission(
+                    TA_SUBMISSION_RING,
+                    0,
+                    s.ta_queue.queue.gpu_va,
+                    ta_head as u16,
+                    s.ta_queue.event_slot as u8,
+                    ta_first,
+                )?;
+                s.ta_queue.announced = true;
+                Some(Tier3PendingFs {
+                    fs_stamp_val,
+                    ta_ord,
+                    fs_cmd_va,
+                })
+            } else {
+                let fs_first = !s.fs_queue.announced;
+                let (fs_head, fs_ord) = s.fs_queue.push_commands(&[
+                    fs_cmd_va + v27_2_render::OWN_BARRIER_AT as u64,
+                    fs_cmd_va,
+                ])?;
+                self.cursor_gate
+                    .lock()
+                    .push_render(fs_stamp_val, ta_ord, fs_ord);
+                if let Err(e) = self.publish_tx_submission(
+                    FS_SUBMISSION_RING,
+                    1,
+                    s.fs_queue.queue.gpu_va,
+                    fs_head as u16,
+                    s.fs_queue.event_slot as u8,
+                    fs_first,
+                ) {
+                    self.cursor_gate.lock().pop_back_render();
+                    return Err(e);
+                }
+                s.fs_queue.announced = true;
 
-            if let Err(e) = self.publish_tx_submission(
-                TA_SUBMISSION_RING,
-                0,
-                s.ta_queue.queue.gpu_va,
-                ta_head as u16,
-                s.ta_queue.event_slot as u8,
-                ta_first,
-            ) {
-                self.cursor_gate.lock().pop_back_render();
-                return Err(e);
-            }
-            s.ta_queue.announced = true;
+                if let Err(e) = self.publish_tx_submission(
+                    TA_SUBMISSION_RING,
+                    0,
+                    s.ta_queue.queue.gpu_va,
+                    ta_head as u16,
+                    s.ta_queue.event_slot as u8,
+                    ta_first,
+                ) {
+                    self.cursor_gate.lock().pop_back_render();
+                    return Err(e);
+                }
+                s.ta_queue.announced = true;
+                None
+            };
             if pb_op.is_some() {
                 s.render.pb_initialized = true;
                 s.render.published_blocks = s.render.allocated_blocks;
             }
-            Ok(())
+            Ok(deferred)
         })();
 
-        if let Err(e) = submit_res {
-            self.render_slot.rollback(fs_stamp_val, e);
-            if acquired_tok {
-                s.render.pb_initialized = false;
-                s.render.active_render_vm = None;
-                s.render.pb_slots.release(tok);
+        let deferred_fs = match submit_res {
+            Ok(d) => d,
+            Err(e) => {
+                self.render_slot.rollback(fs_stamp_val, e);
+                if acquired_tok {
+                    s.render.pb_initialized = false;
+                    s.render.active_render_vm = None;
+                    s.render.pb_slots.release(tok);
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
+        };
 
         s.render.cmd_pub_side[cidx] = spare;
         s.render.cmd_state[cidx] = RenderCmdSlotState::InFlight {
@@ -3150,7 +3314,13 @@ impl Tier3Runtime {
         };
         s.render.active_scenes += 1;
         s.render.next_buf = (bidx + 1) % RENDER_PASS_SLOTS;
-        *pending_db |= TIER3_DB_FS | TIER3_DB_TA;
+        if let Some(p) = deferred_fs {
+            let _ = s.render.fs_fifo.push(p);
+            *pending_db |= TIER3_DB_TA;
+        } else {
+            s.render.fs_fifo.mark_published(fs_stamp_val);
+            *pending_db |= TIER3_DB_FS | TIER3_DB_TA;
+        }
         Ok(Tier3Submit::Submitted(fence))
     }
 
@@ -3308,9 +3478,12 @@ impl Tier3Runtime {
                 }
             }
         }
-        {
+        let (fs_kicked, fs_pending_blocked) = {
             let mut s = self.submit.lock();
-            self.reap_retired_locked(&mut s);
+            self.reap_retired_locked(&mut s)
+        };
+        if fs_kicked {
+            let _ = self.send_doorbell(FS_DOORBELL);
         }
         self.drain_retired_ts();
         self.drain_telemetry_rings();
@@ -3319,7 +3492,7 @@ impl Tier3Runtime {
             shim::dsb_ld();
             rd32_vol(st.cpu, 0x20) != rd32_vol(st.cpu, 0x00)
         };
-        if blocked || ring_more {
+        if blocked || ring_more || fs_pending_blocked {
             return !blocked;
         }
         // A stopped DM can leave its stamp ahead of its cursor indefinitely.

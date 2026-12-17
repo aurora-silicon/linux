@@ -11803,6 +11803,42 @@ mod tests {
                 );
             }
         }
+
+        /* Verify Tier3PendingFsQueue keeps at most one FS published and promotes FIFO. */
+        let mut fifo = v27_2_rt::Tier3PendingFsQueue::new();
+        checks!(!fifo.should_defer(), fifo.peek_ready().is_none());
+        eqs!(fifo.len() => 0);
+        fifo.mark_published(10);
+        checks!(fifo.should_defer(), fifo.peek_ready().is_none());
+        let p1 = v27_2_rt::Tier3PendingFs {
+            fs_stamp_val: 11,
+            ta_ord: 3,
+            fs_cmd_va: 0x1000,
+        };
+        let p2 = v27_2_rt::Tier3PendingFs {
+            fs_stamp_val: 12,
+            ta_ord: 4,
+            fs_cmd_va: 0x2000,
+        };
+        checks!(fifo.push(p1), fifo.push(p2));
+        eqs!(fifo.len() => 2);
+        /* Still blocked until stamp 10 retires. */
+        fifo.on_retire(9);
+        checks!(fifo.should_defer(), fifo.peek_ready().is_none());
+        /* Retiring stamp 10 promotes p1 in FIFO order and blocks p2 until stamp 11 retires. */
+        fifo.on_retire(10);
+        checks!(!fifo.should_defer());
+        eqs!(fifo.peek_ready() => Some(p1));
+        eqs!(fifo.commit_front() => Some(p1));
+        checks!(fifo.should_defer(), fifo.peek_ready().is_none());
+        eqs!(fifo.len() => 1);
+        /* Retiring stamp 11 promotes p2; clear resets all state on abort. */
+        fifo.on_retire(11);
+        eqs!(fifo.commit_front() => Some(p2));
+        eqs!(fifo.len() => 0);
+        checks!(fifo.should_defer());
+        fifo.clear();
+        checks!(!fifo.should_defer(), fifo.peek_ready().is_none());
     }
 
     #[test]
