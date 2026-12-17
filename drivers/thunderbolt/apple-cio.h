@@ -200,12 +200,15 @@ struct apple_cio {
 	/*
 	 * The port's USB controller, at the connector's USB 2.0 port, and the
 	 * cable partner's own USB devices on it, which hold a link-lost restart
-	 * back (apple-link-lost.h). @link_lost_usb_held is written under lock
-	 * and read by @usb_nb; @usb_left and @usb_left_at are written by @usb_nb.
+	 * back (apple-link-lost.h). usb_lock nests inside lock. The USB
+	 * notifier takes only usb_lock, including when it queues a check.
 	 */
 	struct device_node *usb_np;
 	struct notifier_block usb_nb;
-	bool link_lost_usb_held;
+	spinlock_t usb_lock; /* protects USB presence, hold and PM pause below */
+	unsigned long usb_ports[2]; /* root port bits on the USB 2 and USB 3 buses */
+	bool usb_paused; /* PM prepare through complete */
+	bool link_lost_usb_held; /* waiting for disconnect or its settle time */
 	bool usb_left;
 	unsigned long usb_left_at;
 	struct notifier_block pm_notifier;

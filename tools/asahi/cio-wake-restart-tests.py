@@ -137,6 +137,9 @@ struct apple_cio {
 	u64 link_lost_cycle_activity;
 	bool link_lost_restart;
 	bool link_lost_recheck;
+	struct mutex usb_lock;
+	bool usb_paused;
+	bool link_lost_usb_held;
 	struct notifier_block pm_notifier;
 	bool sleep_peer_wanted;
 	struct delayed_work sleep_restart_work;
@@ -354,6 +357,22 @@ static bool apple_nhi_has_pcie_tunnel(struct apple_cio *acio) { (void)acio; retu
 static int tb_domain_suspend_noirq(struct tb *tb) { (void)tb; domain_suspend_calls++; return 0; }
 static int tb_domain_resume_noirq(struct tb *tb) { (void)tb; domain_resume_calls++; return 0; }
 static bool tb_cio_wake_aborted(struct tb *tb) { (void)tb; return domain_aborted; }
+enum apple_link_lost_gate {
+	APPLE_LINK_LOST_PROCEED,
+	APPLE_LINK_LOST_HOLD,
+	APPLE_LINK_LOST_SETTLE,
+};
+static void apple_cio_clear_usb_hold(struct apple_cio *acio)
+{
+	acio->link_lost_usb_held = false;
+}
+static enum apple_link_lost_gate apple_cio_link_lost_usb(struct apple_cio *acio,
+							 unsigned long *delay)
+{
+	(void)acio;
+	(void)delay;
+	return APPLE_LINK_LOST_PROCEED;
+}
 
 /* ACTUAL_CODE */
 
@@ -682,8 +701,8 @@ MUTATIONS = {
         '!acio->resume_recovery_failed;',
     ),
     'prepare-ignores-owed': (
-        'if (apple_cio_defer_sleep_for_wake_restart(acio, false))\n\t\treturn -EBUSY;',
-        'if (false)\n\t\treturn -EBUSY;',
+        'if (apple_cio_defer_sleep_for_wake_restart(acio, false)) {\n\t\tscoped_guard(spinlock, &acio->usb_lock)\n\t\t\tacio->usb_paused = false;\n\t\treturn -EBUSY;\n\t}',
+        'if (false) {\n\t\treturn -EBUSY;\n\t}',
     ),
     'complete-skips-wake-restart': (
         'if (apple_cio_wake_restart_eligible(acio)) {\n\t\t\tWRITE_ONCE(acio->link_lost_gen, acio->start_gen);\n\t\t\tqueue_wake_restart = true;\n\t\t}',
