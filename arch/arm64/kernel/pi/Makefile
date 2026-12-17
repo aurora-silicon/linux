@@ -41,4 +41,5 @@ obj-y					:= idreg-override.pi.o \
 obj-$(CONFIG_RELOCATABLE)		+= relocate.pi.o
 obj-$(CONFIG_RANDOMIZE_BASE)		+= kaslr_early.pi.o
 obj-$(CONFIG_UNWIND_PATCH_PAC_INTO_SCS)	+= patch-scs.pi.o
+obj-$(CONFIG_ARM64_APPLE_GL2_PTMON)	+= apple-gl2-ptmon.pi.o
 targets					:= $(patsubst %.pi.o,%.o,$(obj-y))

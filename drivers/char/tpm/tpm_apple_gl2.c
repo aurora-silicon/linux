@@ -34,6 +34,7 @@
 #include <asm/apple_sprr.h>
 #include <asm/cacheflush.h>
 #include <asm/pgtable.h>
+#include <asm/pgtable-hooks.h>
 #include <asm/sysreg.h>
 #include <asm/tlbflush.h>
 
@@ -45,6 +46,8 @@
 	__pgprot((_PAGE_KERNEL & ~(PTE_RDONLY | PTE_USER | PTE_UXN | PTE_WRITE)) | PTE_PXN)
 #define PAGE_APPLE_GL2_RW_EL_RO \
 	__pgprot((_PAGE_KERNEL & ~(PTE_USER | PTE_UXN | PTE_PXN | PTE_WRITE)) | PTE_RDONLY)
+#define PAGE_APPLE_GL2_RW_EL_RW \
+	__pgprot(_PAGE_KERNEL & ~PTE_WRITE)
 
 static bool auto_init = true;
 module_param(auto_init, bool, 0444);
@@ -216,7 +219,7 @@ static int gl2_ftpm_map_pte(pte_t *ptep, unsigned long addr, void *data)
 	else if (off < GL2_FTPM_RO_OFF + GL2_FTPM_RO_SIZE)
 		prot = PAGE_APPLE_GL2_RW_EL_RO;
 	else if (off < GL2_FTPM_MBOX_OFF + GL2_FTPM_MBOX_SIZE)
-		prot = PAGE_KERNEL;
+		prot = PAGE_APPLE_GL2_RW_EL_RW;
 	else
 		prot = PAGE_APPLE_GL2_RW;
 
@@ -236,6 +239,7 @@ int apple_gl2_map_carveout(phys_addr_t phys_base, unsigned long *va_out)
 	struct vm_struct *area;
 	struct gl2_map_ctx mctx;
 	unsigned long va_base;
+	size_t res_size = 0;
 	u32 ro_magic = 0, ro_ver = 0;
 	int rc;
 
@@ -243,7 +247,7 @@ int apple_gl2_map_carveout(phys_addr_t phys_base, unsigned long *va_out)
 		return -EINVAL;
 
 	guard(mutex)(&apple_gl2_map_lock);
-	if (apple_gl2_shared_area) {
+	if (apple_gl2_shared_va) {
 		if (apple_gl2_shared_phys != phys_base)
 			return -EBUSY;
 		if (va_out)
@@ -252,16 +256,22 @@ int apple_gl2_map_carveout(phys_addr_t phys_base, unsigned long *va_out)
 	}
 
 	/*
-	 * Use VM_IOREMAP (not VM_ALLOC) so vread_iter() / /proc/kcore treats
-	 * the GL2 carveout as an I/O hole instead of dereferencing guarded-only
-	 * CODE/STATE/STACKS pages, which would route to GXF_ABORT_EL1 once
-	 * GXF is armed and locked.
+	 * Prefer an early-reserved PMD-aligned VA window when present so the
+	 * monitor carveout owns its level-3 page table exclusively and the
+	 * monitor can freeze that table without affecting unrelated vmalloc
+	 * allocations. Otherwise fall back to VM_IOREMAP so vread_iter() and
+	 * /proc/kcore treat the carveout as an I/O hole instead of touching
+	 * guarded-only CODE/STATE/STACKS pages.
 	 */
-	area = get_vm_area(GL2_FTPM_TOTAL_SIZE, VM_IOREMAP);
-	if (!area)
-		return -ENOMEM;
-
-	va_base = (unsigned long)area->addr;
+	va_base = arm64_pgtable_reserved_va(&res_size);
+	if (va_base && res_size >= GL2_FTPM_TOTAL_SIZE) {
+		area = NULL;
+	} else {
+		area = get_vm_area(GL2_FTPM_TOTAL_SIZE, VM_IOREMAP);
+		if (!area)
+			return -ENOMEM;
+		va_base = (unsigned long)area->addr;
+	}
 	mctx.va_base = va_base;
 	mctx.phys_base = phys_base;
 
@@ -300,7 +310,8 @@ int apple_gl2_map_carveout(phys_addr_t phys_base, unsigned long *va_out)
 
 err_vm:
 	vunmap_range(va_base, va_base + GL2_FTPM_TOTAL_SIZE);
-	free_vm_area(area);
+	if (area)
+		free_vm_area(area);
 	return rc;
 }
 
