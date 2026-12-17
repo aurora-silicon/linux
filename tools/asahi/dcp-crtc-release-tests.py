@@ -309,6 +309,7 @@ static void dcp_tb_clear_owner_locked(struct apple_dcp_typec_port *p, struct app
 { (void)p; *s = NULL; }
 static int gpiod_get_value_cansleep(void *g) { (void)g; return 0; }
 static void dcp_typec_pipeline_freed(void) { }
+static void dcp_fabric_hdmi_link_result(struct apple_dcp *d, int r) { (void)d; (void)r; }
 '''
 
 body = ''

@@ -2106,11 +2106,15 @@ static const struct dcp_fabric_resume_sample_ops dcp_resume_sample_ops = {
 	.sample = dcp_resume_presence_sample,
 };
 
+static void dcp_hdmi_link_reset(struct apple_dcp *dcp);
+
 void dcp_fabric_hdmi_resume(struct apple_dcp *dcp)
 {
 	if (!dcp_hdmi_settle_enabled(dcp))
 		return;
 	guard(mutex)(&dcp_typec_fabric_lock);
+	/* The display may have been swapped during sleep: it starts afresh. */
+	dcp_hdmi_link_reset(dcp);
 	dcp_fabric_run_resume_sample(true, &dcp_resume_sample_ops, dcp);
 }
 
@@ -2585,16 +2589,18 @@ static int dcp_tb_release_locked(struct apple_dcp_typec_port *port,
 
 /*
  * A desktop external processor on firmware 27 whose fixed HDMI port shares
- * its pipeline with Type-C routes; in today's trees only the J773g's dcpext0
- * (its HDMI port and the rear Type-C ports). A live HDMI display keeps it at
- * boot, and it comes last for a Type-C display: an HDMI display that arrives
- * while it is lent takes it back (dcp_fabric_hdmi_takes_back()). Laptop
- * hybrids on firmware 27 keep their HDMI display waiting until a hardware
+ * its pipeline with Type-C routes (nr_typec_routes): in today's trees only
+ * the J773g's dcpext0, with its HDMI port and the rear Type-C ports. A live
+ * HDMI display keeps it at boot, and it comes last for a Type-C display: an
+ * HDMI display that arrives while it is lent takes it back
+ * (dcp_fabric_hdmi_takes_back()). HDMI pipelines without Type-C routes, and
+ * laptop hybrids on firmware 27, keep today's behaviour until a hardware
  * row covers them.
  */
 static bool dcp_typec_hdmi_first(struct apple_dcp *dcp)
 {
-	return dcp->fixed_phy && dcp->hdmi_hpd && dcp_t6041_ext_v27(dcp);
+	return dcp->fixed_phy && dcp->hdmi_hpd && dcp->nr_typec_routes &&
+	       dcp_t6041_ext_v27(dcp);
 }
 
 /*
@@ -2678,7 +2684,9 @@ static void dcp_hdmi_link_retry_work(struct work_struct *work)
 		return;
 	}
 	guard(mutex)(&dcp_typec_fabric_lock);
-	if (READ_ONCE(dcp->hdmi_link_failed) || READ_ONCE(dcp->active_typec_route) ||
+	/* A reconnect may have brought the link up since (dcp_hdmi_link_reset()). */
+	if (atomic_read(&dcp->hdmi_link_retries) <= DCP_HDMI_LINK_RETRIES ||
+	    READ_ONCE(dcp->hdmi_link_failed) || READ_ONCE(dcp->active_typec_route) ||
 	    dcp_hdmi_hpd_value(dcp) <= 0)
 		return;
 	/* Releases the half-made connection, as each retry does first. */
