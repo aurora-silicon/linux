@@ -29,8 +29,11 @@ const NO_VERTEX_CLUSTERING: u32 =
     uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING;
 const WHOLE_ATTACHMENTS: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS;
 const MESH_OUTPUT: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT;
-/// Render flags every tier takes (stock g16/command.rs:573-592, g17/command.rs:65-72).
-const RENDER_FLAGS: u32 = PROCESS_EMPTY_TILES | DBIAS_IS_INT | FEW_PRIMITIVES | MESH_OUTPUT;
+/// Render flags every tier takes before capability checks (stock g16/command.rs:573-592,
+/// g17/command.rs:65-72).
+const BASE_RENDER_FLAGS: u32 = PROCESS_EMPTY_TILES | DBIAS_IS_INT | FEW_PRIMITIVES;
+/// Render flags every SKSM tier takes.
+const RENDER_FLAGS: u32 = BASE_RENDER_FLAGS | MESH_OUTPUT;
 /// Render flags only the HAL300 command set takes (stock g17/command.rs:69, 842-849).
 const M5_RENDER_FLAGS: u32 = SHADER_WRITES | WHOLE_ATTACHMENTS;
 
@@ -131,7 +134,9 @@ impl RenderLimits {
                 } else {
                     0
                 };
-                (RENDER_FLAGS | clustering, AS_BUILD | NO_QUERY_ACCESS)
+                /* Unify Classic mesh-output admission with advertised max_mesh_workgroups (linux#5972). */
+                let mesh = if spec.max_mesh_workgroups != 0 { MESH_OUTPUT } else { 0 };
+                (BASE_RENDER_FLAGS | mesh | clustering, AS_BUILD | NO_QUERY_ACCESS)
             }
             crate::chip::CmdAbi::SksmHal300 | crate::chip::CmdAbi::SksmHal400 => {
                 let hints = if spec.compute_visible_completion() {

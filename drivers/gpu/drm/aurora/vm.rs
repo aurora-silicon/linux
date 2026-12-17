@@ -1061,6 +1061,21 @@ impl WnLease {
 pub(crate) struct WnTable {
     claimed: u64,
     lease: [Option<WnLease>; SKSM_WN_COUNT],
+    words: [u32; SKSM_WN_COUNT],
+    owners: [u64; SKSM_WN_COUNT],
+}
+
+#[inline]
+fn next_wn_word(word: u32) -> u32 {
+    let next = word.wrapping_add(1);
+    if next < 0x40 { 0x40 } else { next }
+}
+
+/// Number of `next_wn_word` steps from `tail` to `head` (skipping the reserved `0..0x40` band).
+#[inline]
+fn wn_distance(head: u32, tail: u32) -> u32 {
+    let raw = head.wrapping_sub(tail);
+    if head < tail { raw.wrapping_sub(0x40) } else { raw }
 }
 
 impl WnTable {
@@ -1068,27 +1083,62 @@ impl WnTable {
         Self {
             claimed: 0,
             lease: [None; SKSM_WN_COUNT],
+            words: [0; SKSM_WN_COUNT],
+            owners: [0; SKSM_WN_COUNT],
         }
     }
 
-    pub(crate) fn claim(&mut self, wn_next: &mut u32) -> Option<(usize, u32)> {
-        for _ in 0..64 {
-            let word = *wn_next;
-            let next = word.wrapping_add(1);
-            *wn_next = if next < 0x40 { 0x40 } else { next };
-            let idx = (word & 63) as usize;
-            if idx >= SKSM_WN_COUNT {
-                continue;
-            }
-            let bit = 1u64 << idx;
-            if self.claimed & bit != 0 {
-                if !self.lease[idx].is_some_and(|l| l.completed()) {
-                    continue;
-                }
+    /// `Vm::claim_sksm_wn` on this table for context `owner` (linux#6056): keep each context's
+    /// WorkNode allocation within the non-wrapping window `[next .. oldest_live + 64)` so a
+    /// completed node linked behind an older live node on firmware's work list cannot be
+    /// overwritten, and advance `wn_next` only on a successful claim.
+    pub(crate) fn claim_for(&mut self, owner: u64, wn_next: &mut u32) -> Option<(usize, u32)> {
+        let mut live = self.claimed;
+        while live != 0 {
+            let idx = live.trailing_zeros() as usize;
+            live &= live - 1;
+            if idx < SKSM_WN_COUNT && self.lease[idx].is_some_and(|l| l.completed()) {
+                self.claimed &= !(1u64 << idx);
                 self.lease[idx] = None;
             }
-            self.claimed |= bit;
-            return Some((idx, word));
+        }
+
+        let start = *wn_next;
+        let mut oldest: Option<u32> = None;
+        let mut max_dist: u32 = 0;
+        let mut rem = self.claimed;
+        while rem != 0 {
+            let idx = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            if idx < SKSM_WN_COUNT && self.owners[idx] == owner {
+                let w = self.words[idx];
+                let d = wn_distance(start, w);
+                if oldest.is_none() || d > max_dist {
+                    oldest = Some(w);
+                    max_dist = d;
+                }
+            }
+        }
+
+        let mut word = start;
+        for _ in 0..64 {
+            if let Some(old) = oldest {
+                if wn_distance(word, old) >= 64 {
+                    return None;
+                }
+            }
+            let idx = (word & 63) as usize;
+            if idx < SKSM_WN_COUNT {
+                let bit = 1u64 << idx;
+                if self.claimed & bit == 0 {
+                    self.claimed |= bit;
+                    self.words[idx] = word;
+                    self.owners[idx] = owner;
+                    *wn_next = next_wn_word(word);
+                    return Some((idx, word));
+                }
+            }
+            word = next_wn_word(word);
         }
         None
     }
@@ -1394,8 +1444,8 @@ impl Vm {
         drop(claim);
     }
 
-    pub(crate) fn claim_sksm_wn(&self, wn_next: &mut u32) -> Option<(usize, u32)> {
-        self.sksm_wn.lock().claim(wn_next)
+    pub(crate) fn claim_sksm_wn(&self, owner: u64, wn_next: &mut u32) -> Option<(usize, u32)> {
+        self.sksm_wn.lock().claim_for(owner, wn_next)
     }
 
     pub(crate) fn release_sksm_wn(&self, idx: usize) {
