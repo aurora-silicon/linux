@@ -1074,6 +1074,14 @@ static int dchid_request_gpio(struct dchid_iface *iface)
 	return 0;
 }
 
+/* Only an interface with its own reset line may power-cycle it. */
+static bool dchid_has_own_lines(const struct dchid_iface *iface)
+{
+	return iface->power_method == DCHID_POWER_METHOD_2 &&
+	       !iface->firmware_managed_reset &&
+	       iface->reset != iface->dchid->afe_reset;
+}
+
 static int dchid_start_interface(struct dchid_iface *iface)
 {
 	void *fw;
@@ -1086,10 +1094,7 @@ static int dchid_start_interface(struct dchid_iface *iface)
 		return -EINPROGRESS;
 	}
 
-	/* Only an interface with its own reset line may power-cycle it. */
-	own_lines = iface->power_method == DCHID_POWER_METHOD_2 &&
-		    !iface->firmware_managed_reset &&
-		    iface->reset != iface->dchid->afe_reset;
+	own_lines = dchid_has_own_lines(iface);
 
 	dev_dbg(iface->dchid->dev, "Starting interface %s\n", iface->name);
 
