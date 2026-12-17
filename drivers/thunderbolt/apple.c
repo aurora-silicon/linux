@@ -669,12 +669,15 @@ struct apple_cio {
 	/*
 	 * The port's USB controller, at the connector's USB 2.0 port, and the
 	 * cable partner's own USB devices on it, which hold a link-lost restart
-	 * back (apple-link-lost.h). @link_lost_usb_held is written under lock
-	 * and read by @usb_nb; @usb_left and @usb_left_at are written by @usb_nb.
+	 * back (apple-link-lost.h). usb_lock nests inside lock. The USB
+	 * notifier takes only usb_lock, including when it queues a check.
 	 */
 	struct device_node *usb_np;
 	struct notifier_block usb_nb;
-	bool link_lost_usb_held;
+	spinlock_t usb_lock; /* protects USB presence, hold and PM pause below */
+	unsigned long usb_ports[2]; /* root port bits on the USB 2 and USB 3 buses */
+	bool usb_paused; /* PM prepare through complete */
+	bool link_lost_usb_held; /* waiting for disconnect or its settle time */
 	bool usb_left;
 	unsigned long usb_left_at;
 	struct notifier_block pm_notifier;
@@ -4113,6 +4116,12 @@ static void apple_cio_power_down(struct apple_cio *acio)
 		dev_info(acio->dev, "ACIO reset boundary: PMGR domains off\n");
 }
 
+static void apple_cio_clear_usb_hold(struct apple_cio *acio)
+{
+	guard(spinlock)(&acio->usb_lock);
+	acio->link_lost_usb_held = false;
+}
+
 /**
  * apple_cio_stop - Stop and power down the ACIO complex
  * @acio: ACIO complex to stop
@@ -4176,7 +4185,7 @@ static int apple_cio_stop(struct apple_cio *acio, enum apple_cio_awake awake)
 	if (!acio->link_lost_restart)
 		acio->link_lost_cycles = 0;
 	acio->link_lost_restart = false;
-	WRITE_ONCE(acio->link_lost_usb_held, false);
+	apple_cio_clear_usb_hold(acio);
 	return 0;
 }
 
@@ -4660,67 +4669,89 @@ static enum apple_link_lost_gate apple_cio_link_lost_usb(struct apple_cio *acio,
 {
 	struct apple_cio_usb_scan scan = { .acio = acio };
 	enum apple_link_lost_gate gate;
-	unsigned long left_at = 0;
-	bool held, left;
+	bool held;
 
 	lockdep_assert_held(&acio->lock);
 	if (!IS_ENABLED(CONFIG_USB) || !acio->usb_np)
 		return APPLE_LINK_LOST_PROCEED;
 
-	held = READ_ONCE(acio->link_lost_usb_held);
-	WRITE_ONCE(acio->link_lost_usb_held, true);
 	/*
-	 * Hold, then look. Pairs with smp_mb() in apple_cio_usb_notify():
-	 * either the look sees a partner device go, or its disconnect sees the
-	 * hold and asks for another check.
+	 * The scan also sees devices still probing. A disconnect drops off
+	 * the bus list before USB_DEVICE_REMOVE, so keep counting notified
+	 * partners until the notifier records their departure under usb_lock.
 	 */
-	smp_mb();
 	usb_for_each_dev(&scan, apple_cio_usb_scan_one);
-	/* Pairs with smp_store_release() in apple_cio_usb_notify() */
-	left = smp_load_acquire(&acio->usb_left);
-	if (left)
-		left_at = READ_ONCE(acio->usb_left_at);
-	gate = apple_link_lost_usb_gate(scan.usb, left, left_at, jiffies, delay);
-	if (gate != APPLE_LINK_LOST_HOLD) {
-		WRITE_ONCE(acio->link_lost_usb_held, false);
-		if (gate == APPLE_LINK_LOST_SETTLE)
-			dev_dbg(acio->dev,
-				"peer link still down, the partner's USB device left: next check in %u ms\n",
-				jiffies_to_msecs(*delay));
-		return gate;
+	scoped_guard(spinlock, &acio->usb_lock) {
+		if (acio->usb_ports[0] || acio->usb_ports[1])
+			scan.usb = APPLE_LINK_LOST_USB_PRESENT;
+		else if (scan.usb == APPLE_LINK_LOST_USB_PRESENT)
+			/* REMOVE raced the scan, or ADD has yet to arrive. */
+			scan.usb = APPLE_LINK_LOST_USB_LEAVING;
+		gate = apple_link_lost_usb_gate(scan.usb, acio->usb_left,
+						acio->usb_left_at, jiffies, delay);
+		held = acio->link_lost_usb_held;
+		acio->link_lost_usb_held = gate != APPLE_LINK_LOST_PROCEED;
 	}
-	if (!held)
+	if (gate == APPLE_LINK_LOST_SETTLE)
+		dev_dbg(acio->dev,
+			"peer link still down, the partner's USB device left: next check in %u ms\n",
+			jiffies_to_msecs(*delay));
+	if (gate == APPLE_LINK_LOST_HOLD && !held)
 		dev_info(acio->dev,
 			 "%s with the cable attached; the partner's USB device %s is connected, leaving the port up\n",
 			 atomic_read(&acio->fw_dead_end) ?
 			 "router firmware entered dead-end state" : "peer link lost",
-			 scan.name);
+			 scan.name[0] ? scan.name : "(tracked)");
 	return gate;
 }
 
-/*
- * A USB device of the cable partner's own went from this port's xHCI. If
- * it held a link-lost restart back, look at the link again once the partner
- * has had time to come back, as another USB device or with its link. Called
- * for every USB device in the system, from the USB core: take no lock of
- * this driver's here.
- */
+/* ADD and the initial scan may see the same device. Each root port has one child. */
 static int apple_cio_usb_notify(struct notifier_block *nb, unsigned long action,
 				void *data)
 {
 	struct apple_cio *acio = container_of(nb, struct apple_cio, usb_nb);
+	struct usb_device *udev = data;
+	unsigned long *ports;
 
-	if (action != USB_DEVICE_REMOVE || !apple_cio_usb_partner(acio, data))
+	if ((action != USB_DEVICE_ADD && action != USB_DEVICE_REMOVE) ||
+	    !apple_cio_usb_partner(acio, udev))
 		return NOTIFY_DONE;
-	WRITE_ONCE(acio->usb_left_at, jiffies);
-	/* Pairs with smp_load_acquire() in apple_cio_link_lost_usb(): the time first */
-	smp_store_release(&acio->usb_left, true);
-	/* Pairs with smp_mb() in apple_cio_link_lost_usb(): see the hold there */
-	smp_mb();
-	if (READ_ONCE(acio->link_lost_usb_held))
+
+	ports = &acio->usb_ports[udev->speed >= USB_SPEED_SUPER];
+	guard(spinlock)(&acio->usb_lock);
+	if (action == USB_DEVICE_ADD) {
+		*ports |= BIT(udev->portnum - 1);
+		return NOTIFY_OK;
+	}
+
+	*ports &= ~BIT(udev->portnum - 1);
+	acio->usb_left_at = jiffies;
+	acio->usb_left = true;
+	if (acio->link_lost_usb_held && !acio->usb_paused)
 		mod_delayed_work(system_freezable_wq, &acio->link_lost_work,
 				 msecs_to_jiffies(APPLE_LINK_LOST_USB_SETTLE_MS));
 	return NOTIFY_OK;
+}
+
+static int apple_cio_usb_seed(struct usb_device *udev, void *data)
+{
+	struct apple_cio *acio = data;
+	struct device_driver *driver;
+
+	if (!apple_cio_usb_partner(acio, udev))
+		return 0;
+
+	/*
+	 * Serialize with probe and unbind. Only the generic USB driver and
+	 * its subclasses pair an ADD with a REMOVE on unbind.
+	 */
+	usb_lock_device(udev);
+	driver = udev->dev.driver;
+	if (driver && (!strcmp(driver->name, "usb") ||
+		       to_usb_device_driver(driver)->generic_subclass))
+		apple_cio_usb_notify(&acio->usb_nb, USB_DEVICE_ADD, udev);
+	usb_unlock_device(udev);
+	return 0;
 }
 
 /*
@@ -4752,7 +4783,7 @@ static void apple_cio_link_lost_work(struct work_struct *work)
 					 acio->link_lost_cycles);
 			acio->sleep_peer_wanted = false;
 			acio->link_lost_cycles = 0;
-			WRITE_ONCE(acio->link_lost_usb_held, false);
+			apple_cio_clear_usb_hold(acio);
 			return;
 		}
 		switch (apple_cio_link_lost_usb(acio, &delay)) {
@@ -4865,7 +4896,9 @@ static int apple_cio_prepare(struct device *dev)
 {
 	struct apple_cio *acio = dev_get_drvdata(dev);
 
-	/* Drain before taking lock; the worker acquires it to check the link. */
+	/* Close the notifier's queueing window before draining either worker. */
+	scoped_guard(spinlock, &acio->usb_lock)
+		acio->usb_paused = true;
 	cancel_delayed_work_sync(&acio->resume_link_work);
 	cancel_delayed_work_sync(&acio->link_lost_work);
 	scoped_guard(mutex, &acio->lock) {
@@ -4873,7 +4906,6 @@ static int apple_cio_prepare(struct device *dev)
 		acio->resume_link_failed = false;
 		acio->link_lost_restart = false;
 		acio->link_lost_recheck = false;
-		WRITE_ONCE(acio->link_lost_usb_held, false);
 		/* A cycle CD321x did not take up is not carried into this sleep. */
 		acio->resume_recovery_active = false;
 	}
@@ -4891,6 +4923,23 @@ static void apple_cio_complete(struct device *dev)
 	 */
 	if (acio->sleep_phase == APPLE_CIO_SLEEP_CLOSED && !acio->sleep_hibernation)
 		acio->sleep_phase = APPLE_CIO_SLEEP_RESUMED;
+	/*
+	 * A USB hold can survive a sleep without teardown or an aborted
+	 * suspend, even when NHI has no peer to recover. Recheck the link
+	 * and the remaining settle time on that same live port only.
+	 */
+	scoped_guard(spinlock, &acio->usb_lock) {
+		acio->usb_paused = false;
+		if (acio->link_lost_usb_held) {
+			if (!acio->removing && acio->current_cable_info &&
+			    acio->target_cable_info && !acio->resume_recovery_failed &&
+			    acio->sleep_phase == APPLE_CIO_SLEEP_OPEN &&
+			    acio->start_gen == READ_ONCE(acio->link_lost_gen))
+				mod_delayed_work(system_freezable_wq, &acio->link_lost_work, 0);
+			else
+				acio->link_lost_usb_held = false;
+		}
+	}
 	if (!READ_ONCE(acio->resume_link_pending))
 		return;
 	WRITE_ONCE(acio->resume_link_pending, false);
@@ -5866,6 +5915,7 @@ static int apple_cio_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	spin_lock_init(&acio->pcie_req_lock);
+	spin_lock_init(&acio->usb_lock);
 	INIT_DELAYED_WORK(&acio->pcie_tunnel_work,
 			  apple_cio_pcie_tunnel_work);
 	INIT_DELAYED_WORK(&acio->resume_link_work, apple_cio_resume_link_work);
@@ -6132,12 +6182,20 @@ static int apple_cio_probe(struct platform_device *pdev)
 		/* ... for the sleeps that power the port off, as the notifier decides. */
 		.sleep_stop = apple_cio_tbt_switch_sleep_stop,
 	};
+	if (IS_ENABLED(CONFIG_USB) && acio->usb_np) {
+		acio->usb_nb.notifier_call = apple_cio_usb_notify;
+		usb_register_notify(&acio->usb_nb);
+		usb_for_each_dev(acio, apple_cio_usb_seed);
+	}
+
 	/* A consumer cannot start a host before its failure listener is ready. */
 	scoped_guard(mutex, &acio->lock) {
 		acio->tbt_switch = typec_thunderbolt_switch_register(dev, &desc);
-		if (IS_ERR(acio->tbt_switch))
-			return dev_err_probe(dev, PTR_ERR(acio->tbt_switch),
-					     "Unable to register thunderbolt switch\n");
+		if (IS_ERR(acio->tbt_switch)) {
+			ret = dev_err_probe(dev, PTR_ERR(acio->tbt_switch),
+					    "Unable to register thunderbolt switch\n");
+			goto err_usb;
+		}
 
 		acio->pcie_notifier.notifier_call = apple_cio_pcie_notify;
 		ret = apple_pcie_tunnel_register_notifier(&acio->pcie_notifier);
@@ -6148,7 +6206,7 @@ static int apple_cio_probe(struct platform_device *pdev)
 	}
 	if (ret) {
 		typec_thunderbolt_switch_unregister(acio->tbt_switch);
-		return ret;
+		goto err_usb;
 	}
 
 	acio->pm_notifier.notifier_call = apple_cio_pm_notify;
@@ -6174,11 +6232,12 @@ static int apple_cio_probe(struct platform_device *pdev)
 		acio->reboot_notifier.notifier_call = apple_cio_reboot_notify;
 		register_reboot_notifier(&acio->reboot_notifier);
 	}
-	if (IS_ENABLED(CONFIG_USB) && acio->usb_np) {
-		acio->usb_nb.notifier_call = apple_cio_usb_notify;
-		usb_register_notify(&acio->usb_nb);
-	}
 	return 0;
+
+err_usb:
+	if (IS_ENABLED(CONFIG_USB) && acio->usb_np)
+		usb_unregister_notify(&acio->usb_nb);
+	return ret;
 }
 
 static void apple_cio_shutdown(struct platform_device *pdev)
