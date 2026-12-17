@@ -22,7 +22,7 @@ pub(crate) const SLEEP_F_FABRIC_BRIDGE: u32 = 1 << 2;
 pub(crate) const SLEEP_F_COMMIT_RAISES: u32 = 1 << 3;
 pub(crate) const SLEEP_F_STRICT_RAISE_POLL: u32 = 1 << 4;
 pub(crate) const SLEEP_F_BUSY_TOLERANT_LOWER: u32 = 1 << 5;
-pub(crate) const SLEEP_F_PSD_POWER: u32 = 1 << 6;
+pub(crate) const SLEEP_F_PSD_POWER: u32 = 1 << 7;
 
 /// Derive the C shim sleep-policy bitmask from `spec` architectural capabilities.
 pub(crate) const fn policy_flags(spec: &ChipSpec) -> u32 {
