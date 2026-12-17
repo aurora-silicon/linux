@@ -10235,9 +10235,9 @@ mod tests {
             assert_eq!(pick.len(), 11);
             let mut hz = [0u64; 16];
             let mut core = [[0u32; chip::M5_PERF_TABLES]; 16];
-            let sram = [[0u32; chip::M5_PERF_TABLES]; 16];
+            let mut sram = [[0u32; chip::M5_PERF_TABLES]; 16];
             let cells = [1u32; 16];
-            let sram_cells = [0u32; 16];
+            let mut sram_cells = [1u32; 16];
             {
                 let empty = chip::M5PerfRows::with_loader_voltages(
                     board,
@@ -10253,11 +10253,15 @@ mod tests {
                 );
                 assert_eq!(empty.loader, Err(chip::LoaderOppError::NotFilled));
             }
+            /* The loader fills one core and one SRAM cell a state, the SRAM voltage being the
+             * board's 765 mV SRAM floor or the core voltage above it. */
             for (state, &src) in pick.iter().enumerate() {
                 hz[src] = u64::from(table[state].0) * 1_000_000;
                 let delta = if state > 0 { 5 } else { 0 };
                 core[src][0] = (table[state].1[0] + delta) * 1000;
+                sram[src][0] = core[src][0].max(765_000);
             }
+            check_loader_refusals(board, &hz, &mut core, &mut sram, &cells, &mut sram_cells);
             {
                 let short_rows = chip::M5PerfRows::with_loader_voltages(
                     board,
@@ -10297,6 +10301,62 @@ mod tests {
             assert_eq!(rows.states[6].1[0], 805);
             assert_eq!(rows.states[6].2[0], 805);
             *out = Some(ok!(KVBox::new(rows, GFP_KERNEL)));
+        }
+
+        #[inline(never)]
+        fn loader_of(
+            board: &chip::M5Board,
+            hz: &[u64],
+            core: &[[u32; chip::M5_PERF_TABLES]],
+            sram: &[[u32; chip::M5_PERF_TABLES]],
+            cells: &[u32],
+            sram_cells: &[u32],
+        ) -> Result<usize, chip::LoaderOppError> {
+            let opps = chip::LoaderOpps { hz, core_uv: core, sram_uv: sram, cells, sram_cells };
+            let table = board.perf_states.ok_or(chip::LoaderOppError::Shape)?;
+            chip::M5PerfRows::with_loader_voltages(board, table, opps, None).loader
+        }
+
+        /* A loader-required board starts only on the machine's own voltages: no SRAM floor
+         * stands in for SRAM cells the DT lacks or the loader left at zero, and a voltage may
+         * lie 100 mV (not 50) from the board's table. Every case is undone before the next. */
+        #[inline(never)]
+        fn check_loader_refusals(
+            board: &chip::M5Board,
+            hz: &[u64; 16],
+            core: &mut [[u32; chip::M5_PERF_TABLES]; 16],
+            sram: &mut [[u32; chip::M5_PERF_TABLES]; 16],
+            cells: &[u32; 16],
+            sram_cells: &mut [u32; 16],
+        ) {
+            use chip::LoaderOppError as E;
+            let pick = ok!(board.loader_rows);
+            assert!(board.loader_required);
+            assert_eq!(loader_of(board, hz, core, sram, cells, sram_cells), Ok(10));
+            /* A device tree without SRAM cells. */
+            sram_cells[pick[3]] = 0;
+            assert_eq!(loader_of(board, hz, core, sram, cells, sram_cells), Err(E::Shape));
+            sram_cells[pick[3]] = 1;
+            /* SRAM cells no loader filled, under core voltages it did. */
+            let saved = *sram;
+            *sram = [[0; chip::M5_PERF_TABLES]; 16];
+            assert_eq!(loader_of(board, hz, core, sram, cells, sram_cells), Err(E::Voltage(0)));
+            sram[pick[0]][0] = saved[pick[0]][0];
+            assert_eq!(loader_of(board, hz, core, sram, cells, sram_cells), Err(E::Voltage(1)));
+            *sram = saved;
+            /* Another part's bin 75 mV from the board's table is taken, 115 mV is not. */
+            core[pick[5]][0] -= 80_000;
+            assert_eq!(loader_of(board, hz, core, sram, cells, sram_cells), Ok(10));
+            core[pick[5]][0] -= 40_000;
+            assert_eq!(loader_of(board, hz, core, sram, cells, sram_cells), Err(E::Voltage(5)));
+            core[pick[5]][0] += 120_000;
+            /* The same slack on the SRAM voltage. */
+            sram[pick[7]][0] += 95_000;
+            assert_eq!(loader_of(board, hz, core, sram, cells, sram_cells), Ok(10));
+            sram[pick[7]][0] += 10_000;
+            assert_eq!(loader_of(board, hz, core, sram, cells, sram_cells), Err(E::Voltage(7)));
+            sram[pick[7]][0] -= 105_000;
+            assert_eq!(loader_of(board, hz, core, sram, cells, sram_cells), Ok(10));
         }
 
         #[inline(never)]
@@ -10552,7 +10612,7 @@ mod tests {
         assert_eq!(abi::root_version_word(j700, prof), abi::ROOT_VER_SKSM_26B123);
         assert!(sleep::supported(j700) && sleep::live_clients_supported(j700));
 
-        /* 2. Loader OPP rows: J700 DT has 16 rows, picked at J700_LOADER_ROWS with 765 mV SRAM floor. */
+        /* 2. Loader OPP rows: 16 DT rows of core and SRAM cells, picked at J700_LOADER_ROWS. */
         let board = ok!(j700.m5);
         assert!(
             board.loader_required

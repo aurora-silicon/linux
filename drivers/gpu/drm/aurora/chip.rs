@@ -659,9 +659,9 @@ pub(crate) struct M5Board {
     /// Optional row indices selecting the main performance table from a loader-filled DT table
     /// containing multiple tables (e.g. J700's 16-row table A + B -> 11 table-A rows).
     pub(crate) loader_rows: Option<&'static [usize]>,
-    /// Minimum SRAM voltage (mV) applied when loader DT OPPs omit or zero `opp-microvolt-sram`.
-    pub(crate) loader_sram_floor_mv: u32,
-    /// Whether the board refuses to start without valid boot-loader DT voltages.
+    /// Whether the GPU starts only on voltages the boot loader read from this machine (stock
+    /// `Board::loader_required`): the board's own tables then only check them, and a board
+    /// voltage may lie [`LOADER_REQUIRED_SLACK_MV`] from them.
     pub(crate) loader_required: bool,
     /// Whether the board uses the G17P common 26B123 policy/Region-C InitData graph (J700 27.2)
     /// rather than the M5 policy/Region-C templates.
@@ -799,7 +799,6 @@ pub(crate) static M5_J714: M5Board = M5Board {
      * (stock initdata.rs:2990-2992). */
     compute_channels: 3,
     loader_rows: None,
-    loader_sram_floor_mv: 720,
     loader_required: false,
     common26_graph: false,
     aon_ptd: true,
@@ -904,7 +903,6 @@ pub(crate) static M5_J716C: M5Board = M5Board {
     /* One (stock initdata.rs:3029). */
     compute_channels: 1,
     loader_rows: None,
-    loader_sram_floor_mv: 720,
     loader_required: false,
     common26_graph: false,
     aon_ptd: true,
@@ -1077,7 +1075,6 @@ pub(crate) static M5_J775D: M5Board = M5Board {
     /* One (stock initdata.rs:3080). */
     compute_channels: 1,
     loader_rows: None,
-    loader_sram_floor_mv: 720,
     loader_required: false,
     common26_graph: false,
     aon_ptd: true,
@@ -1091,8 +1088,8 @@ pub(crate) const J700_STATE_MHZ: [u32; 14] = [
     0, 338, 492, 618, 796, 928, 1056, 1170, 1278, 1338, 1470, 1470, 1470, 1470,
 ];
 
-/// J700 ADT table-A perf-states (MHz, core mV, SRAM mV), used to validate boot-loader DT voltages
-/// (stock `J700_GPU_PERF_STATES`).
+/// J700 ADT table-A perf-states (MHz, core mV, SRAM mV) (stock `J700_GPU_PERF_STATES`). They only
+/// check the boot loader's DT voltages: 26B123 runs on the machine's own voltages or not at all.
 #[rustfmt::skip]
 static J700_GPU_PERF_STATES: [M5PerfState; 14] = one_table([
     (0, 125, 765), (338, 605, 765), (492, 630, 765), (618, 650, 765),
@@ -1169,7 +1166,6 @@ pub(crate) static M5_J700_26B123: M5Board = M5Board {
     compute_channels: 1,
     perf_state_count: 10,
     loader_rows: Some(&J700_LOADER_ROWS),
-    loader_sram_floor_mv: 765,
     loader_required: true,
     common26_graph: true,
     aon_ptd: false,
@@ -1298,7 +1294,6 @@ pub(crate) static M5_J813: M5Board = M5Board {
     rel_power: Some(&J813_RELATIVE_POWER),
     compute_channels: 1,
     loader_rows: None,
-    loader_sram_floor_mv: 720,
     loader_required: false,
     common26_graph: false,
     aon_ptd: true,
@@ -1444,7 +1439,6 @@ pub(crate) static M5_J873: M5Board = M5Board {
     rel_power: Some(&J873_RELATIVE_POWER),
     compute_channels: 1,
     loader_rows: None,
-    loader_sram_floor_mv: 720,
     loader_required: false,
     common26_graph: false,
     aon_ptd: true,
@@ -3430,9 +3424,13 @@ pub(crate) enum LoaderOppError {
 /// How far a loader voltage may lie from the board's table (stock `LOADER_VOLTAGE_SLACK_MV`).
 const LOADER_VOLTAGE_SLACK_MV: u32 = 50;
 
-fn loader_mv(uv: u32, board_mv: u32) -> Option<u32> {
+/// The same on a board that starts only on the loader's voltages, where a refusal costs the GPU
+/// (stock `LOADER_REQUIRED_SLACK_MV`): the J700 measured is already 45 mV from its board's table.
+const LOADER_REQUIRED_SLACK_MV: u32 = 100;
+
+fn loader_mv(uv: u32, board_mv: u32, slack_mv: u32) -> Option<u32> {
     let mv = uv / 1000;
-    (uv % 1000 == 0 && mv != 0 && mv.abs_diff(board_mv) <= LOADER_VOLTAGE_SLACK_MV).then_some(mv)
+    (uv % 1000 == 0 && mv != 0 && mv.abs_diff(board_mv) <= slack_mv).then_some(mv)
 }
 
 /// One operating-point table the loader filled, in DT order (stock `LoaderOpp`): per state its
@@ -3518,6 +3516,11 @@ impl M5PerfRows {
         let mut rows = *table;
         let main_n = main.states()?;
         let used = (board.perf_state_count as usize + 1).min(rows.len());
+        let slack = if board.loader_required {
+            LOADER_REQUIRED_SLACK_MV
+        } else {
+            LOADER_VOLTAGE_SLACK_MV
+        };
         if let Some(pick) = board.loader_rows {
             if pick.is_empty() || pick.len() > rows.len() {
                 return Err(LoaderOppError::Shape);
@@ -3527,29 +3530,21 @@ impl M5PerfRows {
                     return Err(LoaderOppError::Shape);
                 }
                 let row = &mut rows[state];
-                if main.cells[src] as usize != board.perf_tables {
-                    return Err(LoaderOppError::Shape);
-                }
-                let sc = main.sram_cells[src] as usize;
-                if sc != 0 && sc != board.perf_tables {
+                /* One core and one SRAM cell a voltage table: the loader fills both from this
+                 * machine's ADT, and an SRAM cell it left at zero fails as a voltage. */
+                if main.cells[src] as usize != board.perf_tables
+                    || main.sram_cells[src] as usize != board.perf_tables
+                {
                     return Err(LoaderOppError::Shape);
                 }
                 if main.hz[src] != u64::from(row.0) * 1_000_000 {
                     return Err(LoaderOppError::State(state));
                 }
                 for t in 0..board.perf_tables {
-                    let core = loader_mv(main.core_uv[src][t], row.1[t])
+                    let core = loader_mv(main.core_uv[src][t], row.1[t], slack)
                         .ok_or(LoaderOppError::Voltage(state))?;
-                    let sram_raw = if sc > t { main.sram_uv[src][t] } else { 0 };
-                    let sram = if sram_raw >= 100_000 {
-                        loader_mv(sram_raw, row.2[t]).ok_or(LoaderOppError::Voltage(state))?
-                    } else {
-                        let floor_sram = core.max(board.loader_sram_floor_mv);
-                        if floor_sram.abs_diff(row.2[t]) > LOADER_VOLTAGE_SLACK_MV {
-                            return Err(LoaderOppError::Voltage(state));
-                        }
-                        floor_sram
-                    };
+                    let sram = loader_mv(main.sram_uv[src][t], row.2[t], slack)
+                        .ok_or(LoaderOppError::Voltage(state))?;
                     row.1[t] = core;
                     row.2[t] = sram;
                 }
@@ -3573,9 +3568,9 @@ impl M5PerfRows {
                     return Err(LoaderOppError::State(state));
                 }
                 for t in 0..board.perf_tables {
-                    row.1[t] = loader_mv(main.core_uv[state][t], row.1[t])
+                    row.1[t] = loader_mv(main.core_uv[state][t], row.1[t], slack)
                         .ok_or(LoaderOppError::Voltage(state))?;
-                    row.2[t] = loader_mv(main.sram_uv[state][t], row.2[t])
+                    row.2[t] = loader_mv(main.sram_uv[state][t], row.2[t], slack)
                         .ok_or(LoaderOppError::Voltage(state))?;
                 }
             }
@@ -3609,12 +3604,12 @@ impl M5PerfRows {
                 return Err(LoaderOppError::State(state));
             }
             for lane in 0..lanes {
-                let core = loader_mv(opps.core_uv[state][lane], row.1[lane])
+                let core = loader_mv(opps.core_uv[state][lane], row.1[lane], slack)
                     .ok_or(LoaderOppError::Voltage(state))?;
                 /* The SRAM rule the board tables follow: the floor, or the core voltage above
                  * it. A floor far from the board's (zero, or misread) shows in the result. */
                 let sram = core.max(floor);
-                if sram.abs_diff(row.2[lane]) > LOADER_VOLTAGE_SLACK_MV {
+                if sram.abs_diff(row.2[lane]) > slack {
                     return Err(LoaderOppError::Voltage(state));
                 }
                 row.1[lane] = core;
