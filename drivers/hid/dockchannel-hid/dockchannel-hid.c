@@ -232,6 +232,15 @@ struct dchid_iface {
 	/* Power method 2: the line that resets this interface, and its optional supply. */
 	struct gpio_desc *reset;
 	struct gpio_desc *power;
+
+	/*
+	 * The firmware payload from the first start, and the DMA buffer it goes
+	 * out in. Kept so a later start sends it again without a file lookup.
+	 */
+	void *fw_data;
+	size_t fw_size;
+	void *fw_buf;
+	dma_addr_t fw_dma;
 };
 
 struct dockchannel_hid {
@@ -935,14 +944,18 @@ static int dchid_send_firmware(struct dchid_iface *iface, void *firmware, size_t
 		.iface = iface->index,
 		.size = size,
 	};
-	dma_addr_t addr;
-	void *buf = dmam_alloc_coherent(iface->dchid->dev, size, &addr, GFP_KERNEL);
+	/* One buffer per interface: a restart reuses it rather than adding another. */
+	if (!iface->fw_buf) {
+		void *buf = dmam_alloc_coherent(iface->dchid->dev, size,
+						&iface->fw_dma, GFP_KERNEL);
 
-	if (IS_ERR_OR_NULL(buf))
-		return buf ? PTR_ERR(buf) : -ENOMEM;
+		if (IS_ERR_OR_NULL(buf))
+			return buf ? PTR_ERR(buf) : -ENOMEM;
+		iface->fw_buf = buf;
+	}
 
-	msg.addr = addr;
-	memcpy(buf, firmware, size);
+	msg.addr = iface->fw_dma;
+	memcpy(iface->fw_buf, firmware, size);
 	wmb();
 
 	return dchid_comm_cmd(iface->dchid, &msg, sizeof(msg));
@@ -955,6 +968,13 @@ static int dchid_get_firmware(struct dchid_iface *iface, void **firmware, size_t
 	const struct firmware *fw;
 	struct fw_header *hdr;
 	u8 *fw_data;
+
+	/* A restart, such as the one after a deep sleep, sends the same image. */
+	if (iface->fw_data) {
+		*firmware = iface->fw_data;
+		*size = iface->fw_size;
+		return 0;
+	}
 
 	ret = of_property_read_string(iface->of_node, "firmware-name", &fw_name);
 	if (ret) {
@@ -997,6 +1017,8 @@ static int dchid_get_firmware(struct dchid_iface *iface, void **firmware, size_t
 	if (hdr->iface_offset)
 		fw_data[hdr->iface_offset] = iface->index;
 
+	iface->fw_data = fw_data;
+	iface->fw_size = hdr->data_length;
 	*firmware = fw_data;
 	*size = hdr->data_length;
 

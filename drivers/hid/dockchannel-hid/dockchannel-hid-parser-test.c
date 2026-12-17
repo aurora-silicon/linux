@@ -512,6 +512,23 @@ static void dchid_pm2_fallback_binds_afe_reset_test(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, iface->reset, fake_afe_reset);
 }
 
+static void dchid_firmware_kept_after_first_load_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	static u8 image[] = { 0x10, 0x20, 0x30 };
+	void *fw = NULL;
+	size_t size = 0;
+
+	/* No node to look a name up in: only the kept image can answer. */
+	iface->of_node = NULL;
+	iface->fw_data = image;
+	iface->fw_size = sizeof(image);
+
+	KUNIT_EXPECT_EQ(test, dchid_get_firmware(iface, &fw, &size), 0);
+	KUNIT_EXPECT_PTR_EQ(test, fw, (void *)image);
+	KUNIT_EXPECT_EQ(test, size, sizeof(image));
+}
+
 static void dchid_wait_ready_timeout_clears_starting_test(struct kunit *test)
 {
 	struct dchid_iface *iface = test->priv;
@@ -746,6 +763,7 @@ static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_ring_wrap_test),
 	KUNIT_CASE(dchid_ring_bad_header_test),
 	KUNIT_CASE(dchid_pm2_fallback_binds_afe_reset_test),
+	KUNIT_CASE(dchid_firmware_kept_after_first_load_test),
 	KUNIT_CASE(dchid_wait_ready_timeout_clears_starting_test),
 	KUNIT_CASE(dchid_report_ts_wake_test),
 	KUNIT_CASE(dchid_report_ts_short_packet_test),
