@@ -490,7 +490,7 @@ def prepare(root):
     return PREFIX + r'''
 #include <stdlib.h>
 struct drm_framebuffer { unsigned refs; };
-struct apple_dcp { bool v26_6; };
+struct apple_dcp { bool v26_6, h17p_external, queued; };
 struct drm_crtc { struct apple_dcp *dcp; };
 struct drm_atomic_commit;
 struct drm_plane_state {
@@ -509,6 +509,8 @@ struct apple_plane_state {
 #define to_apple_crtc(c) (c)
 static struct apple_dcp *platform_get_drvdata(struct apple_dcp *p) { return p; }
 static bool iomfb_is_m4(struct apple_dcp *dcp) { return dcp->v26_6; }
+static bool dcp_is_external_h17p(const struct apple_dcp *dcp) { return dcp->h17p_external; }
+static bool iomfb_uses_queue(struct apple_dcp *dcp) { return dcp->queued; }
 static unsigned prepare_calls, allocations, frees;
 static int prepare_error;
 static bool fail_alloc;
@@ -553,8 +555,27 @@ int main(void)
     state.old=NULL;
     assert(!apple_plane_prepare_fb(&plane,&next.base) && !next.retirement);
     assert(prepare_calls==6);
+    /* Only the queued H17P external path owns its own scanout snapshots here. */
+    state.old=&old;
+    next.base.fb=&fb2;
+    dcp.h17p_external=true;
+    dcp.queued=true;
+    unsigned before=allocations;
+    assert(!apple_plane_prepare_fb(&plane,&next.base));
+    assert(prepare_calls==7 && allocations==before && !next.retirement && fb1.refs==1);
+    dcp.queued=false;
+    assert(!apple_plane_prepare_fb(&plane,&next.base));
+    assert(next.retirement && next.retirement->fb==&fb1 && fb1.refs==2);
+    apple_plane_cleanup_fb(&plane,&next.base);
+    dcp.h17p_external=false;
+    dcp.queued=true;
+    assert(!apple_plane_prepare_fb(&plane,&next.base));
+    assert(next.retirement && next.retirement->fb==&fb1 && fb1.refs==2);
+    apple_plane_cleanup_fb(&plane,&next.base);
+    assert(!next.retirement && fb1.refs==1 && prepare_calls==9 && frees==3);
     puts("PASS v26_6 keeps real GEM producer preparation without redundant old-FB retirement");
     puts("PASS legacy retirement keeps its reference, cleanup and allocation error behavior");
+    puts("PASS H17P retirement exemption requires both external profile and queue");
     return 0;
 }
 '''
