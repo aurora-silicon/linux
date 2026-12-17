@@ -684,7 +684,6 @@ struct cpumask;
 int apple_gl2_ptmon_set_user_perm(u64 perm);
 int apple_gl2_ptmon_set_cpu_start(unsigned int cpu,
 				  const struct gl2_pt_cpu_start_req *req);
-int apple_gl2_ptmon_prepare_sleep(void);
 void apple_gl2_ptmon_read_sleep_stats(unsigned int cpu,
 				      struct apple_gl2_ptmon_sleep_stats *out);
 void apple_gl2_ptmon_log_resume_summary(void);
@@ -713,11 +712,6 @@ static inline int apple_gl2_ptmon_set_user_perm(u64 perm)
 
 static inline int apple_gl2_ptmon_set_cpu_start(unsigned int cpu,
 						const struct gl2_pt_cpu_start_req *req)
-{
-	return -EOPNOTSUPP;
-}
-
-static inline int apple_gl2_ptmon_prepare_sleep(void)
 {
 	return -EOPNOTSUPP;
 }

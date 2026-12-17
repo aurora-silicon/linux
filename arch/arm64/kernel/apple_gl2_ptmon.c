@@ -992,11 +992,6 @@ int apple_gl2_ptmon_set_cpu_start(unsigned int cpu,
 	return (int)ret.rc;
 }
 
-int apple_gl2_ptmon_prepare_sleep(void)
-{
-	return ptmon_cpu_suspend_enter(0);
-}
-
 void apple_gl2_ptmon_read_sleep_stats(unsigned int cpu,
 				      struct apple_gl2_ptmon_sleep_stats *out)
 {
