@@ -492,6 +492,7 @@
 &clpc {
 	apple,high-power-mode;
 	apple,low-power-smc-notice;
+	apple,low-power-gpu-cap;
 };
 
 &aop_accel {
