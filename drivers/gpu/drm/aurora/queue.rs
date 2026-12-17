@@ -1258,6 +1258,28 @@ pub(crate) fn pool_va_room(grown: Result) -> Result<Option<()>> {
     }
 }
 
+/// Whether render graphs of this GPU grow their USC render pool to the GPU-shape floor instead
+/// of keeping the fixed 44-block pool in their slot: G17P parts with more than two clusters
+/// (T6041). Four-cluster tiling runs vertex work on every cluster beside fragment work; with 44
+/// blocks the firmware restarts the GPU on small depth/stencil passes that make no progress
+/// (reason 0), and stock sizes the pool at three blocks per enabled core
+/// (`render_rt::base_blocks`, g17/fw/render_rt.rs:70-88).
+pub(crate) const fn g17p_wide_render_pools(spec: &crate::chip::ChipSpec, clusters: u32) -> bool {
+    spec.is_sksm_v26b123() && clusters > 2
+}
+
+/// The two G17P pool windows of this GPU (`target::G17P_POOL_WINDOW`, or
+/// `target::G17P_WIDE_POOL_WINDOW` with [`g17p_wide_render_pools`]).
+pub(crate) fn g17p_pool_window(
+    spec: &crate::chip::ChipSpec, clusters: u32,
+) -> [core::ops::Range<u64>; 2] {
+    if g17p_wide_render_pools(spec, clusters) {
+        crate::target::G17P_WIDE_POOL_WINDOW
+    } else {
+        crate::target::G17P_POOL_WINDOW
+    }
+}
+
 pub(crate) fn g17p_pool_fits(blocks: usize) -> Result {
     let total = u64::try_from(SksmPoolLayout::g17p_with_blocks(false, 0, blocks).total)
         .map_err(|_| E2BIG)?;
@@ -1905,7 +1927,13 @@ impl SksmRenderLayout {
         let is_m5 = pb.m5;
         let slot = u64::from(pair_idx) & 31;
         let cbase = SKSM_RENDER_COMPACT_BASE + slot * sksm_render_compact_slice(is_m5, g17p_compact);
-        let (ctrl_base, pool_gva) = if is_m5 { (0x81_0000_0000u64 + slot * 0x0800_0000, 0) } else {
+        let (ctrl_base, pool_gva) = if is_m5 { (0x81_0000_0000u64 + slot * 0x0800_0000, 0) } else if pb.wide_render_pool {
+            (
+                crate::target::G17P_WIDE_RENDER_CTRL_BASE
+                    + slot * crate::target::G17P_WIDE_RENDER_CTRL_STRIDE,
+                0,
+            )
+        } else {
             let rb = 0x70_6000_0000u64 + slot * 0x0400_0000;
             (rb, rb + 0x0020_0000)
         };
@@ -1925,7 +1953,8 @@ impl SksmRenderLayout {
     }
     #[inline]
     fn pool(&self) -> Option<SksmPoolLayout> {
-        (!self.is_m5).then(|| SksmPoolLayout::new(false, true, self.pool_gva))
+        (!self.is_m5 && !self.pb.wide_render_pool)
+            .then(|| SksmPoolLayout::new(false, true, self.pool_gva))
     }
     pub(crate) fn range(&self, obj: RendObj) -> (u64, u64) {
         let slots = self.slots() as u64;
@@ -3778,7 +3807,10 @@ impl SksmRenderGraph {
         Ok(())
     }
     fn g17p_pool_blocks(&self) -> usize {
-        self.plan_pool.as_ref().map_or(SKSM_G17P_RENDER_BLOCKS, |p| p.blocks)
+        match self.plan_pool.as_ref() {
+            Some(p) => p.blocks,
+            None => self.layout().pool().map_or(0, |p| p.blocks),
+        }
     }
     fn release_freelist_if_needed(&self) -> bool {
         if let Some(posted_seq) = self.fw.claim_idle_fl_slot(self.slot_id) {
@@ -3822,6 +3854,11 @@ impl SksmRenderGraph {
             }
             self.fw.sync_and_tlbi_fw();
             self.fw.log_m5_render_pool_grown(self.fs_qid, asid, blocks, gva);
+        } else if self.plan_pool.is_none() && self.layout().pool().is_none() {
+            /* A wide-pool graph's first pool on this VM: nothing was installed for its freelist
+             * slot yet (`bind_vm` installs only a fixed pool), so install it afresh. */
+            pool.install(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+            self.fw.sync_and_tlbi_fw();
         } else {
             pool.reinstall_g17p(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
             self.fw.sync_and_tlbi_fw();
@@ -4286,7 +4323,7 @@ impl SksmRenderGraph {
             ));
             let pb_layout = cmd::PbLayout::new_for(
                 is_m5, ram, is_v26b123 && clusters >= 4 && cores <= 32,
-            );
+            ).with_wide_render_pool(g17p_wide_render_pools(spec, clusters));
             let lay = SksmRenderLayout::new_for_compact_hal(
                 pb_layout, g17p_compact, has_gtp, is_hal400, pair_idx,
             );
@@ -6048,7 +6085,10 @@ impl Queue {
         crate::rt::g17p_render_blocks(self.num_cores, self.num_clusters, pages, pairs)
     }
     fn g17p_render_need(&self) -> Result<usize> {
-        if self.spec.is_classic() || self.spec.is_m5_family() || self.render_scs == [0; 2] {
+        if self.spec.is_classic() || self.spec.is_m5_family() {
+            return Ok(0);
+        }
+        if self.render_scs == [0; 2] && !g17p_wide_render_pools(self.spec, self.num_clusters) {
             return Ok(0);
         }
         self.g17p_render_blocks(self.render_scs)
