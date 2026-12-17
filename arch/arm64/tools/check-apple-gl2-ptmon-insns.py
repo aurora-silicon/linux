@@ -4,7 +4,7 @@
 Build-time forbidden-instruction scanner for Apple Silicon GL2 page-table
 monitor kernels (CONFIG_ARM64_APPLE_GL2_PTMON).
 
-Mirrors all 66 FORBID rules from Aura's gl2_pt_insn_scan.c and scans every
+Mirrors all 68 FORBID rules from Aura's gl2_pt_insn_scan.c and scans every
 4-byte word in the vmlinux regions that remain mapped executable in
 swapper_pg_dir when GL2_PT_OP_ADOPT runs:
 
@@ -41,7 +41,7 @@ def enc_sys(op1, crn, crm, op2):
     return enc_msr(1, op1, crn, crm, op2)
 
 
-# Exact 66 FORBID rules from Aura src/gl2_pt_insn_scan.{h,c}
+# Exact 68 FORBID rules from Aura src/gl2_pt_insn_scan.{h,c}
 FORBID_RULES = [
     # SPRR, GXF, and GL-banked control registers (op0=3, op1=6/4, CRn=15)
     (2,  "APPLE_GXF_CONFIG",      enc_msr(3, 6, 15, 1, 2)),
@@ -120,6 +120,9 @@ FORBID_RULES = [
     (75, "DC_ISW",                enc_sys(0, 7, 6, 2)),
     (76, "DC_IGSW",               enc_sys(0, 7, 6, 4)),
     (77, "DC_IGDSW",              enc_sys(0, 7, 6, 6)),
+    # Apple VMSA lock controls (appended to preserve existing rule IDs)
+    (78, "APPLE_VMSA_LOCK_EL1",   enc_msr(3, 4, 15, 1, 2)),
+    (79, "APPLE_VMSA_LOCK_EL12",  enc_msr(3, 4, 15, 2, 6)),
 ]
 
 RULE_MAP = {val: (rid, name) for rid, name, val in FORBID_RULES}
