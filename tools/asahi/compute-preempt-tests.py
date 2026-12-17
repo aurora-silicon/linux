@@ -34,6 +34,7 @@ def main():
         end = text.index(tail, start) + len(tail)
         return text[start:end]
     queue = read('drivers/gpu/drm/asahi/workqueue.rs', args.ref)
+    initdata = read('drivers/gpu/drm/asahi/initdata.rs', args.ref)
     macro = read('rust/macros/versions.rs', args.ref)
     fw = read('drivers/gpu/drm/asahi/fw/workqueue.rs', args.ref)
     table = re.search(r'pub\(crate\) const PRIORITY: \[Priority; 4\] = \[.*?\n    \];', fw, re.S).group()
@@ -138,7 +139,64 @@ fn main() {
         (args.out/f'{name}.log').write_text(run.stdout+run.stderr)
         assert (run.returncode==0)==(name=='positive'), (name,run.returncode)
         results[name]={'returncode':run.returncode,'policy_sha256':sha(body),'compiled_source_sha256':sha(source.read_text())}
-    receipt={'g15_backend_available':g15_available,'results':results,'policy_sha256':sha(selected),'priority_table_sha256':sha(table),'versions_sha256':sha(macro),'scope':'Actual priority policy, priority table and version macro; controlled parameter/debug inputs. No GPU allocation, firmware scheduling, cancellation or hardware execution.'}
+    def watchdog(text):
+        marker = 'if !dyncfg.hw_globals.is_empty()'
+        check_pos = text.index(marker)
+        start = text.index('                    raw.cl_context_switch_timeout_ms = ', check_pos)
+        tail = '                    Ok(())\n'
+        end = text.index(tail, start)
+        return text[start:end]
+    wd_snippet = watchdog(initdata)
+    wd_prefix = '''#![allow(dead_code)]
+use versions::versions;
+struct Globals { cl_context_switch_timeout_ms: u32, cl_kill_timeout_ms: u32 }
+#[versions(AGX)] struct Watchdog;
+#[versions(AGX)] impl Watchdog::ver {
+    fn apply(raw: &mut Globals) {
+'''
+    wd_suffix = '''    }
+}
+fn main() {
+    let mut g = Globals { cl_context_switch_timeout_ms: 40, cl_kill_timeout_ms: 50 };
+    WatchdogG13V12_3::apply(&mut g);
+    assert_eq!(g.cl_context_switch_timeout_ms, 750);
+    assert_eq!(g.cl_kill_timeout_ms, 50);
+    let mut g = Globals { cl_context_switch_timeout_ms: 40, cl_kill_timeout_ms: 50 };
+    WatchdogG14V12_4::apply(&mut g);
+    assert_eq!(g.cl_context_switch_timeout_ms, 750);
+    assert_eq!(g.cl_kill_timeout_ms, 50);
+    let mut g = Globals { cl_context_switch_timeout_ms: 40, cl_kill_timeout_ms: 50 };
+    WatchdogG13V13_5::apply(&mut g);
+    assert_eq!(g.cl_context_switch_timeout_ms, 750);
+    assert_eq!(g.cl_kill_timeout_ms, 800);
+    let mut g = Globals { cl_context_switch_timeout_ms: 40, cl_kill_timeout_ms: 50 };
+    WatchdogG14V13_5::apply(&mut g);
+    assert_eq!(g.cl_context_switch_timeout_ms, 750);
+    assert_eq!(g.cl_kill_timeout_ms, 800);
+    let mut g = Globals { cl_context_switch_timeout_ms: 40, cl_kill_timeout_ms: 50 };
+    WatchdogG14XV13_5::apply(&mut g);
+    assert_eq!(g.cl_context_switch_timeout_ms, 750);
+    assert_eq!(g.cl_kill_timeout_ms, 800);
+    println!("DM2 compute watchdog thresholds PASS");
+}
+'''
+    wd_sources = {
+        'watchdog-positive': wd_snippet,
+        'watchdog-switch-40': wd_snippet.replace('= 750;', '= 40;', 1),
+        'watchdog-kill-50': wd_snippet.replace('= 800;', '= 50;', 1),
+    }
+    assert wd_sources['watchdog-switch-40'] != wd_snippet
+    assert wd_sources['watchdog-kill-50'] != wd_snippet
+    for name, body in wd_sources.items():
+        source = args.out / f'{name}.rs'
+        source.write_text(wd_prefix + body + wd_suffix)
+        binary = args.out / name
+        subprocess.run([args.rustc, '--edition=2021', str(source), '--extern', f'versions={args.out / "libversions.so"}', '-o', str(binary)], check=True)
+        run = subprocess.run([str(binary)], capture_output=True, text=True)
+        (args.out / f'{name}.log').write_text(run.stdout + run.stderr)
+        assert (run.returncode == 0) == (name == 'watchdog-positive'), (name, run.returncode)
+        results[name] = {'returncode': run.returncode, 'watchdog_sha256': sha(body), 'compiled_source_sha256': sha(source.read_text())}
+    receipt={'g15_backend_available':g15_available,'results':results,'policy_sha256':sha(selected),'watchdog_sha256':sha(wd_snippet),'priority_table_sha256':sha(table),'versions_sha256':sha(macro),'scope':'Actual priority policy, priority table, legacy DM2 watchdog override and version macro; controlled parameter/debug inputs. No GPU allocation, firmware scheduling, cancellation or hardware execution.'}
     (args.out/'results.json').write_text(json.dumps(receipt,indent=2)+'\n')
     print(json.dumps(receipt,indent=2))
 
