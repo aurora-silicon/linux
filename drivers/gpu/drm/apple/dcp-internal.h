@@ -40,6 +40,7 @@
 #include "dcp-announce.h"
 #include "dcp-color.h"
 #include "dcp-display-metadata.h"
+#include "dcp-prc-cal.h"
 #include "dcp-metadata-epoch.h"
 #include "dcp-180hz.h"
 #include "dcp-refresh.h"
@@ -605,11 +606,8 @@ struct apple_dcp_hw_data {
 	/*
 	 * Firmware 27 static-frame idle caching ("replay"): enabled only on
 	 * shared hardware profiles where active replay (state 4) has been
-	 * verified. Firmware on other platforms (such as T6050) can accept
-	 * applyProperty(138, 2) and swap_intent = 8 into setup state 2 with
-	 * periodic refreshes and zero transitions to active replay state 4,
-	 * allocating a cache surface and retaining a live session without
-	 * obtaining replay.
+	 * verified; unverified profiles can sit in setup state 2 with a live
+	 * session and no transitions to active replay.
 	 */
 	bool v27_idle_cache;
 	/*
@@ -757,6 +755,7 @@ struct dcp_indicator_frame {
 	/* Visible indicator bounds in native scanout coordinates (no min-surface pad). */
 	struct dcp_rect vis;
 	bool used_dot;
+	bool used_custom;
 };
 
 /* Kernel-owned capture indicator surface; see dcp-indicator.c. */
@@ -777,6 +776,8 @@ struct dcp_camera_indicator {
 	struct dcp_ind_visible visible;
 	/* What every swap must carry, as the capture privacy core asked. */
 	struct dcp_ind_presentation want;
+	/* Active v3 validated theme reference (NULL: built-in default). */
+	struct capture_privacy_theme *want_theme;
 	unsigned int style;
 	/* The image drawn for want and the current geometry; NULL: none yet. */
 	struct dcp_indicator_frame *cur;
@@ -1307,6 +1308,23 @@ struct apple_dcp {
 	 */
 	bool panel_curve_checked;
 	/*
+	 * Panel refresh compensation (PRC) calibration state for firmware 27
+	 * mini-LED panels. prc_cal is loaded from firmware storage when
+	 * available and uploaded via A119 ahead of display power-on; when no
+	 * calibration file is present, runtime property 114 is cleared instead.
+	 */
+	struct mutex prc_cal_lock;
+	struct delayed_work prc_cal_load_work;
+	struct dcp_prc_cal *prc_cal;
+	struct dcp_iomfb_set_block_req *prc_start_req;
+	u32 prc_start_idx;
+	u8 prc_cal_retries;
+	bool prc_cal_work_initialized;
+	bool prc_cal_work_scheduled;
+	bool prc_cal_checked_running;
+	bool prc_cal_uploaded;
+	bool prc_disabled_in_fw;
+	/*
 	 * EDR headroom the panel was last given, x1000 (0: not in use), the
 	 * SDR white in nits it was given for, and a power off since, after
 	 * which the ramp starts again from 1.0 (see dcp_edr_prepare()), once
@@ -1609,6 +1627,8 @@ struct apple_dcp {
 	/* Attributes of the connector */
 	int connector_type;
 	int fixed_connector_type;
+	/* The fixed HDMI port has its CEC line wired (DT apple,hdmi-cec) */
+	bool hdmi_cec;
 
 	/* Attributes of the connected display */
 	int width_mm, height_mm;
@@ -2352,11 +2372,59 @@ static inline bool dcp_vrr_live_armed(struct apple_dcp *dcp)
 	return READ_ONCE(dcp->vrr_enabled) && dcp_vrr_live(dcp);
 }
 
-static inline bool dcp_v27_idle_cache_supported(struct apple_dcp *dcp)
+#define DCP_IOMFB_BLOCK_MAX_DATA	4096U
+
+/* The arguments the IOMFB block get and set calls both start with. */
+struct dcp_iomfb_block_args {
+	__le64 task;
+	__le32 block_type;
+	__le32 block_index;
+	__le64 params[8];
+	__le32 param_count;
+} __packed;
+
+struct dcp_iomfb_set_block_req {
+	struct dcp_iomfb_block_args args;
+	u8 data[DCP_IOMFB_BLOCK_MAX_DATA];
+	__le64 data_size;
+	u8 reserved[16];
+} __packed;
+
+static_assert(sizeof(struct dcp_iomfb_set_block_req) == 0x106c);
+static_assert(offsetof(struct dcp_iomfb_set_block_req, data_size) == 0x1054);
+
+int dcp_v27_load_prc_cal(struct apple_dcp *dcp);
+void dcp_v27_prc_cal_load_work(struct work_struct *work);
+int dcp_v27_upload_prc_cal(struct apple_dcp *dcp);
+int dcp_v27_upload_prc_cal_locked(struct apple_dcp *dcp, bool during_wake);
+void iomfb_v27_prc_restarted(struct apple_dcp *dcp);
+
+static inline bool dcp_v27_prc_cal_needed(const struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-	       dcp->hw.v27_idle_cache && dcp->main_display &&
-	       dcp_has_panel(dcp);
+	       dcp->hw.v27_idle_cache && !dcp->external &&
+	       dcp->panel.has_mini_led && dcp->v27_methods &&
+	       iomfb_v27_prc_property(dcp->v27_methods);
+}
+
+static inline u32 dcp_v27_prc_property(const struct apple_dcp *dcp)
+{
+	if (!dcp_v27_prc_cal_needed(dcp) || !dcp->v27_methods ||
+	    !dcp->v27_methods[dcpep_pipe_set_352].tag[0])
+		return 0;
+	return iomfb_v27_prc_property(dcp->v27_methods);
+}
+
+static inline bool dcp_v27_idle_cache_supported(struct apple_dcp *dcp)
+{
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 ||
+	    !dcp->hw.v27_idle_cache || !dcp->main_display ||
+	    !dcp_has_panel(dcp))
+		return false;
+	if (dcp->panel.has_mini_led &&
+	    !READ_ONCE(dcp->prc_cal_uploaded) && !dcp_v27_prc_property(dcp))
+		return false;
+	return true;
 }
 
 /*
@@ -2371,6 +2439,43 @@ static inline bool dcp_v27_blm_settle_supported(struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 	       dcp->main_display && dcp->panel.has_mini_led;
+}
+
+/*
+ * Disable firmware 27 panel refresh compensation when calibration tables have
+ * not been uploaded to DCP: leaving compensation enabled without calibration
+ * keeps static-frame idle caching in setup state 2 instead of entering active
+ * replay state 4.
+ */
+static inline bool dcp_v27_idle_cache_disable_prc(const struct apple_dcp *dcp)
+{
+	return !READ_ONCE(dcp->prc_cal_uploaded) && dcp_v27_prc_property(dcp);
+}
+
+/*
+ * Return whether an A352 PRC property update is needed ahead of display
+ * power-on, and the value to write:
+ * - calibration uploaded after PRC was previously disabled -> write 1
+ * - calibration not uploaded on a verified build -> write 0
+ * - calibration already active or build unverified -> no write needed
+ */
+static inline bool dcp_v27_prc_poweron_update(const struct apple_dcp *dcp,
+					      u32 *prop_id, u32 *val)
+{
+	u32 id = dcp_v27_prc_property(dcp);
+
+	if (!id)
+		return false;
+	if (READ_ONCE(dcp->prc_cal_uploaded)) {
+		if (!READ_ONCE(dcp->prc_disabled_in_fw))
+			return false;
+		*prop_id = id;
+		*val = 1;
+		return true;
+	}
+	*prop_id = id;
+	*val = 0;
+	return true;
 }
 
 static inline bool dcp_v27_idle_work_supported(struct apple_dcp *dcp)

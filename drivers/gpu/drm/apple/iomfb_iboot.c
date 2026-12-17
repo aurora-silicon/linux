@@ -747,6 +747,15 @@ static int dcp_iboot_start(struct dcp_iboot *ib)
 	ret = ibootep_set_power(dcp, false);
 	if (ret)
 		return dev_err_probe(dev, ret, "display power off failed\n");
+	/*
+	 * Attach the scanout DART only after the display pipe is powered off:
+	 * when the bootloader left an external display lit across U-Boot/GRUB
+	 * on an unlocked disp0 DART, attaching earlier drops its framebuffer
+	 * mapping while the pipe is still scanning out (IOMFB axi_rd_err).
+	 */
+	ret = dcp_iboot_scanout_init(ib);
+	if (ret)
+		return dev_err_probe(dev, ret, "no scanout DART stream\n");
 	ret = dcp_iboot_start_ep(dcp, DPTX_CONTROLLER_ENDPOINT,
 				 &dcp->dptx_controller_ep, &dcp_iboot_dpav_ops, 4);
 	if (ret)
@@ -1005,10 +1014,6 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 	dcp->afk_live_endpoints = live;
 	mutex_init(&ib->lock);
 	INIT_DELAYED_WORK(&ib->av_work, dcp_iboot_av_work);
-
-	ret = dcp_iboot_scanout_init(ib);
-	if (ret)
-		return dev_err_probe(dev, ret, "no scanout DART stream\n");
 
 	disp->hdmi = source >= 0 && source == disp->dp_source;
 	if (disp->hdmi && dev->of_node != hdmi_np)

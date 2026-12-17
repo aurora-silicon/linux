@@ -19,8 +19,8 @@ use crate::abi::{
 use crate::admission::{Admission, Job, Ticket};
 use crate::chip::{
     ChipSpec, HostBlockMode, OppTable, Topology, UatMode, CHIP_F_AXI2AF, CHIP_F_DUAL_ASC,
-    CHIP_F_FABRIC_BRIDGE, CHIP_F_IDLE_POWER_OFF, CHIP_F_M5_FW_PREP, CHIP_F_SKSM_AWAIT_ACK,
-    CLASSIC_HANDOFF_POWERED, MAX_QIDS, PAGE_SIZE,
+    CHIP_F_FABRIC_BRIDGE, CHIP_F_IDLE_POWER_OFF, CHIP_F_M5_FW_PREP, CHIP_F_PSD_POWER,
+    CHIP_F_SKSM_AWAIT_ACK, CLASSIC_HANDOFF_POWERED, MAX_QIDS, PAGE_SIZE,
 };
 use crate::fence::StampSlot;
 use crate::file::QuotaClaim;
@@ -118,9 +118,12 @@ pub(crate) const CL_QINFO_OFF: usize = 0x2000;
 const _: () = assert!(CL_QSTATE_OFF + 0x80 <= CL_PIPE_SCRATCH_BYTES);
 const _: () = assert!(CL_RING_OFF + 256 * 8 <= CL_NOTIFIER_OFF);
 const _: () = assert!(CL_QINFO_OFF + 0x24c0 <= CL_PIPE_CACHED_BYTES);
-pub(crate) const CL_WORK_SLOTS: usize = 32;
+pub(crate) const CL_WORK_BASE_GVA: u64 = 0x70_0010_0000;
+pub(crate) const CL_WORK_SLOTS: usize = 64;
 pub(crate) const CL_WORK_SLOT_STRIDE: usize = 0x4000;
 pub(crate) const CL_WORK_TOTAL_BYTES: usize = CL_WORK_SLOTS * CL_WORK_SLOT_STRIDE;
+/// Maximum ring entries a single Classic compute submit can append (1 optional barrier + 1 work).
+pub(crate) const CLASSIC_MAX_COMP_RING_ENTRIES: u32 = 2;
 
 /* Classic render pipe: uncached WC status/TA-notifier page vs ASC-cached (0x443) graph. */
 pub(crate) const CL_R_GRAPH_BYTES: usize = 0x4000;
@@ -144,7 +147,7 @@ const _: () = assert!(CL_R_TA_NOTIFIER_OFF + 0x1000 <= CL_R_GRAPH_BYTES);
 const _: () = assert!(CL_R_FS_RING_OFF + 256 * 8 <= CL_R_FS_NOTIFIER_OFF);
 const _: () = assert!(CL_R_TA_QINFO_OFF + 0x24c0 <= CL_R_FS_QINFO_OFF);
 const _: () = assert!(CL_R_FS_QINFO_OFF + 0x24c0 <= CL_R_CACHED_BYTES);
-pub(crate) const CL_R_WORK_BASE_GVA: u64 = 0x70_0200_0000;
+pub(crate) const CL_R_WORK_BASE_GVA: u64 = 0x70_0210_0000;
 pub(crate) const CL_R_WORK_SLOT_STRIDE: usize = 0x8000;
 pub(crate) const CL_R_WORK_TOTAL_BYTES: usize =
     crate::vm::CLASSIC_RENDER_SLOTS * CL_R_WORK_SLOT_STRIDE;
@@ -163,6 +166,19 @@ pub(crate) const fn classic_boot_reg_pte(page: usize) -> u64 {
 
 pub(crate) const CLASSIC_DRAIN_POLL_US: i64 = 250;
 
+/// Returns `true` when the Classic 256-entry compute work ring has headroom for one submit and
+/// (when `slot_used`) firmware has dequeued the previous occupant of that slot.
+#[inline]
+pub(crate) const fn classic_comp_ring_ready(
+    head: u32, rd: u32, slot_head: u32, slot_used: bool,
+) -> bool {
+    if slot_used {
+        crate::vm::Vm::classic_ring_slot_ready(head, rd, slot_head, CLASSIC_MAX_COMP_RING_ENTRIES)
+    } else {
+        (head.wrapping_sub(rd) & 0xff) <= 0xff - CLASSIC_MAX_COMP_RING_ENTRIES
+    }
+}
+
 pub(crate) struct ClassicCompPipe {
     pub(crate) qid: u32,
     pub(crate) event_id: u32,
@@ -175,7 +191,30 @@ pub(crate) struct ClassicCompPipe {
     pub(crate) stamp_base: u64,
     pub(crate) last_target: u32,
     pub(crate) last_rgen: u64,
+    pub(crate) slot_head: [u32; CL_WORK_SLOTS],
+    pub(crate) slot_used: u64,
     pub(crate) registered: bool,
+}
+
+impl ClassicCompPipe {
+    #[inline]
+    pub(crate) fn clear_slots(&mut self) {
+        self.slot_used = 0;
+        self.slot_head = [0; CL_WORK_SLOTS];
+    }
+
+    #[inline]
+    pub(crate) fn ring_slot_ready(&self, cslot: usize) -> bool {
+        let s = cslot % CL_WORK_SLOTS;
+        // SAFETY: `CL_QSTATE_OFF + 0x30 + 4 <= CL_PIPE_SCRATCH_BYTES`.
+        let rd = unsafe {
+            u32::from_le(core::ptr::read_volatile(
+                self.fw_scratch.cpu.add(CL_QSTATE_OFF + 0x30).cast::<u32>(),
+            ))
+        };
+        let used = (self.slot_used & (1u64 << s)) != 0;
+        classic_comp_ring_ready(self.head, rd, self.slot_head[s], used)
+    }
 }
 
 pub(crate) struct ClassicRenderPipe {
@@ -198,20 +237,36 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) slot_fs_head: [u32; crate::vm::CLASSIC_RENDER_SLOTS],
     pub(crate) registered: bool,
     pub(crate) pool: Option<KBox<crate::vm::ClassicRenderPool>>,
+    /// The managers of a trimmed `pool`, for the next one.
+    pub(crate) managers: Option<crate::vm::ClassicRenderManagers>,
     pub(crate) idle_since: Option<Instant<Monotonic>>,
     pub(crate) scs_mode: bool,
     pub(crate) scs_bound: ScsBinding,
 }
 
 pub(crate) const CLASSIC_RENDER_MAX_PAIRS: usize = 20;
+
+/// How long a scrubbed render pair stays cached with its pool (about 250 MiB) before the scrub
+/// work frees the pool. The lowest such pair keeps it, as [`IdlePool::shrink_step`] keeps a
+/// graph, so a new client usually needn't wait for one to be built.
+pub(crate) const CLASSIC_RENDER_TRIM_IDLE: Delta = Delta::from_millis(5000);
+
+pub(crate) const CLASSIC_COMP_MAX_PIPES: usize = 32;
 const _: () = {
+    assert!(CL_WORK_SLOTS <= 64);
+    assert!(CL_WORK_SLOTS <= crate::fence::STAMP_RING_SIZE);
+    assert!(CL_WORK_SLOTS * (CLASSIC_MAX_COMP_RING_ENTRIES as usize) < 0x100);
+    assert!(crate::initdata::CLASSIC_LOWER_PARAM_VA + 0x8000 <= CL_WORK_BASE_GVA);
+    assert!(
+        CL_WORK_BASE_GVA + (CLASSIC_COMP_MAX_PIPES as u64) * (CL_WORK_TOTAL_BYTES as u64)
+            <= CL_R_WORK_BASE_GVA
+    );
     assert!(
         CL_R_WORK_BASE_GVA
             + (CLASSIC_RENDER_MAX_PAIRS as u64) * (CL_R_WORK_TOTAL_BYTES as u64)
             <= 0x70_0400_0000
     );
 };
-pub(crate) const CLASSIC_COMP_MAX_PIPES: usize = 32;
 pub(crate) const SKSM_COMP_QID_BASE: u32 = 32;
 pub(crate) const SKSM_COMP_GRAPH_SLOTS: usize = 32;
 
@@ -296,7 +351,7 @@ const _: () = {
 
 #[inline]
 pub(crate) const fn sksm_idle_render_freelist_release(spec: &ChipSpec) -> bool {
-    spec.is_j813_forms()
+    spec.is_j813_forms() && !spec.is_hal400()
 }
 
 #[inline]
@@ -677,6 +732,48 @@ pub(crate) fn classic_pair_pick(pairs: &[PairLease], uid: u64) -> Option<(usize,
     if let Some(i) = classic_pair_ready(pairs, uid) { return Some((i, false)); }
     pairs.iter()
         .position(|p| *p != PairLease::Taken).map(|i| (i, matches!(pairs[i], PairLease::Owned(_))))
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CachedPairStep {
+    Scrub(usize),
+    Trim(usize),
+    Wait(Option<Delta>),
+}
+
+/// What the scrub work does next with the cached render pairs. `pairs[i]` is the owner of
+/// cached pair `i`'s pool (0 once scrubbed) and how long the pair has been idle, or `None` if it
+/// is leased, has no pool or was never built. A pair a VM rendered on is scrubbed
+/// `CLASSIC_REINIT_IDLE` after it came back; a scrubbed one but the lowest loses its pool
+/// `CLASSIC_RENDER_TRIM_IDLE` after it came back, if `trim` allows it then, else it is tried
+/// again that much later.
+pub(crate) fn cached_pair_step(pairs: &[Option<(u64, Delta)>], trim: bool) -> CachedPairStep {
+    let mut next: Option<Delta> = None;
+    let mut due = None;
+    let mut warm_kept = false;
+    for (id, pair) in pairs.iter().enumerate() {
+        let Some((owner, idle)) = *pair else { continue; };
+        let left = if owner != 0 {
+            let left = crate::vm::CLASSIC_REINIT_IDLE - idle;
+            if left <= Delta::ZERO { return CachedPairStep::Scrub(id); }
+            left
+        } else if !warm_kept {
+            warm_kept = true;
+            continue;
+        } else {
+            let left = CLASSIC_RENDER_TRIM_IDLE - idle;
+            if left > Delta::ZERO {
+                left
+            } else if !trim {
+                CLASSIC_RENDER_TRIM_IDLE
+            } else {
+                due = due.or(Some(id));
+                continue;
+            }
+        };
+        next = Some(next.map_or(left, |n| n.min(left)));
+    }
+    due.map_or(CachedPairStep::Wait(next), CachedPairStep::Trim)
 }
 
 #[derive(Copy, Clone, Default, PartialEq, Eq)]
@@ -1522,6 +1619,20 @@ pub(crate) struct ClassicPower {
     ready: bool,
 }
 
+/// Task-context Classic thermal cooling / backstop telemetry state. Serialized under its own
+/// sleepable mutex (`Firmware::classic_cooling`) so `aurora_cooling_sample()` and
+/// `apple_pmp_gpu_power_state()` (which takes a HARDIRQ-UNSAFE spinlock) never nest inside
+/// `Firmware::classic_power` (`SpinLockIrq`, taken in hardirq by `classic_power_drained`).
+struct ClassicCooling {
+    cooling: *mut shim::CoolingCtx,
+    zone_backstop: power::ZoneBackstop,
+    last_cooling_ns: Option<u64>,
+    cached_cooling_level: u32,
+}
+
+// SAFETY: `cooling` is only accessed under `Firmware::classic_cooling` and cleared before teardown.
+unsafe impl Send for ClassicCooling {}
+
 pub(crate) struct RenderPowerHold<'a>(&'a Firmware);
 
 impl Drop for RenderPowerHold<'_> {
@@ -2143,20 +2254,12 @@ impl FwPool {
     pub(crate) fn map_pages(&self, pages: &[u64], pte_attrs: u64) -> Result<u64> {
         let size = pages.len().checked_mul(PAGE_SIZE).ok_or(EINVAL)?;
         if size == 0 { return Err(EINVAL); }
-        let gpu_va = {
-            let mut g = self.inner.lock();
-            let va = g.cursor_va;
-            g.cursor_va = va + (size as u64) + (PAGE_SIZE as u64); /* 16 KiB guard page */
-            va
-        };
+        let gpu_va = self.inner.lock().alloc_va(size)?;
         let base_rel = gpu_va.wrapping_sub(self.spec.ttb1_base);
         for (i, &pa) in pages.iter().enumerate() {
             let rel = base_rel + (i as u64) * (PAGE_SIZE as u64);
             if let Err(e) = self.uat.map_kernel_fw_range(rel, pa, PAGE_SIZE as u64, pte_attrs) {
-                if i > 0 {
-                    self.uat.unmap_kernel_fw_range(base_rel, (i as u64) * (PAGE_SIZE as u64));
-                    self.uat.sync_and_mirror();
-                }
+                self.recycle(gpu_va, size);
                 return Err(e);
             }
         }
@@ -2310,7 +2413,7 @@ pub(crate) const fn sksm_j813_defer_eps(spec: &ChipSpec) -> bool {
 /// - `PostAsc`: right after both ASCs start (T8142 / J813 / J704).
 /// - `PostInit`: before InitData publication (T6050 via `prepare_m5_firmware`, T8140 via
 ///   `fabric_bridge`).
-/// - `None`: untouched (T6040 / T6041 and Classic).
+/// - `None`: untouched (T6040 / T6041, T8152 / HAL400, and Classic).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SksmGatingClear {
     None,
@@ -2320,7 +2423,9 @@ pub(crate) enum SksmGatingClear {
 
 #[inline]
 pub(crate) const fn sksm_gating_clear_stage(spec: &ChipSpec) -> SksmGatingClear {
-    if spec.is_j813_forms() {
+    if spec.is_hal400() {
+        SksmGatingClear::None
+    } else if spec.is_j813_forms() {
         SksmGatingClear::PostAsc
     } else if spec.has_flag(CHIP_F_M5_FW_PREP | CHIP_F_FABRIC_BRIDGE) {
         SksmGatingClear::PostInit
@@ -3380,6 +3485,8 @@ pub(crate) struct Firmware {
     backlog_pool: Arc<shim::BacklogPool>,
     sgx_2104: AtomicU32,
     sgx_210c: AtomicU32,
+    g18_sma_masks: [u64; 4],
+    g18_cores_per_cluster: u32,
     sksm_compute_active: AtomicBool,
     m5_gating_held: AtomicBool,
 
@@ -3398,6 +3505,8 @@ pub(crate) struct Firmware {
     classic_reclaim_work: AtomicU64,
     #[pin]
     classic_power: SpinLockIrq<ClassicPower>,
+    #[pin]
+    classic_cooling: Mutex<ClassicCooling>,
     classic_power_work: AtomicU64,
     classic_scrub_work: AtomicU64,
     classic_waiter_work: AtomicU64,
@@ -3683,7 +3792,10 @@ impl Firmware {
                 trace_state_ptr: AtomicU64::new(0), sec_trace_state_ptr: AtomicU64::new(0),
                 stats_state_ptr: AtomicU64::new(0), sec_stats_state_ptr: AtomicU64::new(0),
                 stats_draining: AtomicBool::new(false), last_report_drain_ns: AtomicU64::new(0),
-                state_mhz: if spec.is_g17p_silicon() && spec.is_m5_family() {
+                state_mhz: if spec.is_hal400() {
+                    let n = spec.m5.map_or(14, |b| (b.perf_state_count as usize + 1).min(14));
+                    Some(&crate::chip::J873_STATE_MHZ[..n])
+                } else if spec.is_g17p_silicon() && spec.is_m5_family() {
                     Some(&crate::chip::J700_STATE_MHZ[..11])
                 } else if spec.is_m5_family() {
                     let n = spec.m5.map_or(14, |b| (b.perf_state_count as usize + 1).min(14));
@@ -3706,7 +3818,12 @@ impl Firmware {
                 rx_util_applied: AtomicI32::new(-1),
                 wait_util_min, backlog_util_min,
                 backlog_pool, sgx_2104: AtomicU32::new(sgx_2104_val),
-                sgx_210c: AtomicU32::new(sgx_210c_val), sksm_compute_active: AtomicBool::new(false),
+                sgx_210c: AtomicU32::new(sgx_210c_val),
+                g18_sma_masks: crate::hal400::sma_masks_from_topology(
+                    &topo.core_masks, topo.num_clusters_total, topo.num_cores_per_cluster,
+                ),
+                g18_cores_per_cluster: topo.num_cores_per_cluster,
+                sksm_compute_active: AtomicBool::new(false),
                 m5_gating_held: AtomicBool::new(false), shmem_ready: AtomicI32::new(0),
                 crashed: AtomicI32::new(0), init_acked: AtomicBool::new(false),
                 power_on_done: AtomicBool::new(false), healthy: AtomicBool::new(false),
@@ -3721,6 +3838,12 @@ impl Firmware {
                     clpc_busy: power::ClpcBusyShare::new(),
                     effective: 1,
                     ready: false,
+                }),
+                classic_cooling <- new_mutex!(ClassicCooling {
+                    cooling: core::ptr::null_mut(),
+                    zone_backstop: power::ZoneBackstop::new(),
+                    last_cooling_ns: None,
+                    cached_cooling_level: 0,
                 }),
                 classic_power_work: AtomicU64::new(0), classic_scrub_work: AtomicU64::new(0),
                 classic_waiter_work: AtomicU64::new(0),
@@ -4154,7 +4277,11 @@ impl Firmware {
         }
         let desc = || { self.pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true) };
         let pb_desc = desc()?;
-        let page_pool_desc = desc()?;
+        let page_pool_desc = if self.spec.is_hal400() {
+            self.pool.alloc_raw_wc(0x8000, PTE_GPU_FW_SHARED_RW, true)?
+        } else {
+            desc()?
+        };
         let alloc_ring = |low_va, size| -> Result<FwObj> {
             let mut ring = self.pool.alloc(size, completion_pte)?;
             if !is_m5 && cal.is_none() {
@@ -4577,8 +4704,18 @@ impl Firmware {
         }
     }
 
-    fn sksm_preboot_hw_setup(&self) {
-        if self.spec.is_j813_forms() && !self.sgx_base.is_null() {
+    fn sksm_preboot_hw_setup(&self) -> Result {
+        if self.spec.has_flag(CHIP_F_PSD_POWER) {
+            if !self.sgx_base.is_null()
+                && self.spec.has_flag(CHIP_F_M5_FW_PREP)
+                && self.sgx_size > (regs::SGX_G17_M5_PREP + 4) as u64
+            {
+                self.sgx_rmw32(regs::SGX_G17_M5_PREP, 0, 1, false);
+                shim::dsb_sy();
+            }
+            shim::psd_set(self.raw_dev, c"psd-gfx1-asc", 2)?;
+            shim::psd_set(self.raw_dev, c"psd-gfx-asc", 2)?;
+        } else if self.spec.is_j813_forms() && !self.sgx_base.is_null() {
             self.t8142_power_on_gfx();
             if self.spec.has_flag(CHIP_F_M5_FW_PREP)
                 && self.sgx_size > (regs::SGX_G17_M5_PREP + 4) as u64 {
@@ -4593,6 +4730,7 @@ impl Firmware {
             }
             shim::dsb_sy();
         }
+        Ok(())
     }
 
     fn sksm_postboot_hw_setup(&self) {
@@ -4625,7 +4763,7 @@ impl Firmware {
 
     fn start_sksm_asc(
         rtk: *mut bindings::apple_rtkit, mbox: *mut AppleMbox, asc: Option<&IoRegion>,
-        start_eps: bool,
+        start_eps: bool, use_boot: bool,
     ) -> Result {
         // SAFETY: `rtk` is live.
         unsafe { bindings::apple_rtkit_set_recv_enabled(rtk, true) };
@@ -4636,7 +4774,13 @@ impl Firmware {
             asc.write32(regs::ASC_CPU_CONTROL, v | regs::ASC_CPU_RUN);
         }
         // SAFETY: `rtk` is live.
-        unsafe { to_result(bindings::apple_rtkit_wake(rtk))? };
+        unsafe {
+            to_result(if use_boot {
+                bindings::apple_rtkit_boot(rtk)
+            } else {
+                bindings::apple_rtkit_wake(rtk)
+            })?
+        };
         if start_eps {
             Self::start_sksm_eps(rtk)?;
         }
@@ -4647,12 +4791,15 @@ impl Firmware {
         let dual_asc = self.spec.has_flag(CHIP_F_DUAL_ASC);
         let await_ack = self.spec.has_flag(CHIP_F_SKSM_AWAIT_ACK);
         let j813 = sksm_j813_defer_eps(self.spec);
-        self.sksm_preboot_hw_setup();
+        let hal400 = self.spec.is_hal400();
+        self.sksm_preboot_hw_setup()?;
         let rtk_pri = self.init_rtkit_instance(0, false, false)?;
         let rtk_sec = dual_asc.then(|| self.init_rtkit_instance(1, true, false)).transpose()?;
         if j813 {
-            if let Some(sec) = rtk_sec { Self::start_sksm_asc(sec, self.mbox_sec, None, false)?; }
-            Self::start_sksm_asc(rtk_pri, self.mbox_pri, Some(asc), false)?;
+            if let Some(sec) = rtk_sec {
+                Self::start_sksm_asc(sec, self.mbox_sec, None, false, hal400)?;
+            }
+            Self::start_sksm_asc(rtk_pri, self.mbox_pri, Some(asc), false, hal400)?;
             if sksm_gating_clear_stage(self.spec) == SksmGatingClear::PostAsc
                 && !self.sgx_base.is_null()
                 && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64 {
@@ -4660,8 +4807,10 @@ impl Firmware {
                 shim::dsb_sy();
             }
         } else {
-            Self::start_sksm_asc(rtk_pri, self.mbox_pri, Some(asc), true)?;
-            if let Some(sec) = rtk_sec { Self::start_sksm_asc(sec, self.mbox_sec, None, true)?; }
+            Self::start_sksm_asc(rtk_pri, self.mbox_pri, Some(asc), true, false)?;
+            if let Some(sec) = rtk_sec {
+                Self::start_sksm_asc(sec, self.mbox_sec, None, true, false)?;
+            }
         }
         /* 5. Adopt PublishedRoots L1[2] BEFORE allocating & mapping InitData */
         if self.spec.uat_mode == UatMode::PublishedRoots {
@@ -4695,7 +4844,20 @@ impl Firmware {
         *self.init_store.lock() = Some(owned);
         self.uat.sync_and_mirror();
         self.sksm_postboot_hw_setup();
-        if j813 {
+        if hal400 {
+            Self::start_sksm_eps(rtk_pri)?;
+            self.send_sksm_initdata(rtk_pri, root_va, await_ack)?;
+            if let Some(sec) = rtk_sec {
+                Self::start_sksm_eps(sec)?;
+                self.send_sksm_initdata(sec, root_va + 0x8000, await_ack)?;
+            }
+            for rtk in [Some(rtk_pri), rtk_sec].into_iter().flatten() {
+                // SAFETY: both RTKit instances are live during boot.
+                unsafe {
+                    rtkit_send(rtk, regs::EP_DOORBELL, regs::RTKIT_MSG_POWER_ON_DONE)
+                }?;
+            }
+        } else if j813 {
             /* Publish T8142 crashlog buffers (0x8000 each) in secondary-then-primary order. */
             if let Some(sec) = rtk_sec {
                 // SAFETY: `sec` is live and `log_va` is a mapped 64 KiB FW buffer.
@@ -4751,23 +4913,42 @@ impl Firmware {
                 }
             }
         }
-        let retired = |ctrl: *mut FwRingState| {
+        let retired_at = |ctrl: *mut FwRingState, target: u32| {
             if ctrl.is_null() { return true; }
             shim::flush_inval_range(ctrl.cast::<u8>(), core::mem::size_of::<FwRingState>());
             // SAFETY: both controllers point into live coherent ring state during boot.
             unsafe {
-                u32::from_le(core::ptr::read_volatile(&raw const (*ctrl).consumer)) == 1
-                    && u32::from_le(core::ptr::read_volatile(&raw const (*ctrl).completion)) == 1
+                u32::from_le(core::ptr::read_volatile(&raw const (*ctrl).consumer)) == target
+                    && u32::from_le(core::ptr::read_volatile(&raw const (*ctrl).completion))
+                        == target
             }
         };
-        self.poll_boot(100, 1000, || retired(pri_ctrl) && (!dual_asc || retired(sec_ctrl)))
+        let retire_polls = if hal400 { 1000 } else { 100 };
+        self.poll_boot(retire_polls, 1000, || {
+            retired_at(pri_ctrl, 1) && (!dual_asc || retired_at(sec_ctrl, 1))
+        })
             .inspect_err(|&e| {
                 if e == ETIMEDOUT {
                     if let Some(dev) = self.dev() {
                         dev_err!(dev, "Firmware did not retire its opening records\n");
                     }
                 }
-            })
+            })?;
+        if hal400 {
+            /* Wake GPU cores via IdlePowerOff(0), then restore ordinary idle power-off (1). */
+            self.healthy.store(true, Ordering::Release);
+            let wake_res = (|| -> Result {
+                let wake_next = self.sksm_post_idle_power(false, true)?;
+                self.poll_boot(1000, 1000, || retired_at(pri_ctrl, wake_next))?;
+                let idle_next = self.sksm_post_idle_power(true, true)?;
+                self.poll_boot(1000, 1000, || retired_at(pri_ctrl, idle_next))
+            })();
+            if let Err(e) = wake_res {
+                self.healthy.store(false, Ordering::Release);
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     fn send_sksm_initdata(
@@ -5873,6 +6054,33 @@ impl Firmware {
         }
     }
 
+    /// Attach or detach the Classic thermal cooling / backstop context in task context. Passing
+    /// null clears the pointer under `classic_cooling` so no concurrent sampling pass can observe
+    /// a freed context.
+    pub(crate) fn set_cooling_ctx(&self, cooling: *mut shim::CoolingCtx) {
+        let attach = {
+            let mut c = self.classic_cooling.lock();
+            c.cooling = cooling;
+            c.last_cooling_ns = None;
+            if !cooling.is_null() {
+                c.zone_backstop = power::ZoneBackstop::new();
+                c.cached_cooling_level = power::COOLING_MAX;
+                let _ = shim::cooling_arm_startup(cooling);
+                true
+            } else {
+                c.cached_cooling_level = 0;
+                false
+            }
+        };
+        if attach {
+            self.classic_power_steady.store(0, Ordering::Release);
+            let ready = self.classic_power.lock().ready;
+            if ready {
+                shim::delayed_work_arm(self.classic_power_work(), 1);
+            }
+        }
+    }
+
     fn apply_classic_clpc_busy(&self, action: Option<power::ClpcBusyAction>) {
         let Some(action) = action else { return; };
         if self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
@@ -5890,11 +6098,70 @@ impl Firmware {
     pub(crate) fn classic_power_service(&self, publishing: bool) {
         let now = self.power_now();
         if publishing && now < self.classic_power_steady.load(Ordering::Acquire) { return; }
-        let (next, clpc_action) = {
+        let mut c = self.classic_cooling.lock();
+        let (ready, was_busy) = {
+            let p = self.classic_power.lock();
+            (p.ready, p.gov.is_busy())
+        };
+        if !ready { return; }
+        let cooling_now = crate::fence::now_ns();
+        let (has_cooling, cooling_level, cooling_due_ns, idle_poll_ns) = if c.cooling.is_null() {
+            (false, 0u32, None, None)
+        } else {
+            if power::read_due(c.last_cooling_ns, cooling_now) || (publishing && !was_busy) {
+                let s = shim::cooling_sample(c.cooling, cooling_now, !was_busy && !publishing);
+                let level = if shim::cooling_has_pmp(c.cooling) {
+                    power::effective_pmp_cooling_level(s.governor, s.power, s.backstop)
+                } else {
+                    let limits = s.limits_valid.then_some(power::ZoneLimits {
+                        release_mc: s.release_mc,
+                        hot_mc: s.hot_mc,
+                        critical_mc: s.critical_mc,
+                    });
+                    let z = c.zone_backstop.sample_cached(
+                        cooling_now, s.zone_seq, s.temperature, limits,
+                        s.err != 0, s.zone_reconfirm,
+                    );
+                    c.zone_backstop.observe(cooling_now, s.governor);
+                    z.max(s.governor)
+                };
+                c.cached_cooling_level = level;
+                c.last_cooling_ns = Some(cooling_now);
+            }
+            let poll_ns = if shim::cooling_has_pmp(c.cooling) {
+                let ms = shim::cooling_startup_poll_ms(c.cooling);
+                (ms > 0).then_some(u64::from(ms) * 1_000_000)
+            } else {
+                c.zone_backstop.is_unsettled().then_some(power::ZONE_POLL_FAST_NS)
+            };
+            (
+                true,
+                c.cached_cooling_level,
+                Some(power::next_cooling_sample_ns(c.last_cooling_ns, cooling_now)),
+                poll_ns,
+            )
+        };
+        let (cap_level, cap_max) = {
+            let guard = {
+                let slot = self.clpc_ctx.lock();
+                slot.as_ref().cloned()
+            };
+            match guard {
+                Some(clpc) => shim::clpc_power_cap_level(clpc.raw().cast_const()),
+                None => (0, 0),
+            }
+        };
+        let (next, steady, clpc_action) = {
             let mut p = self.classic_power.lock();
             if !p.ready { return; }
-            let limit = p.gov.top;
             let busy = p.gov.is_busy();
+            let cooling_ceil = if has_cooling {
+                power::cooling_ceiling(p.gov.top, cooling_level)
+            } else {
+                p.gov.top
+            };
+            let clpc_ceil = power::clpc_cap_ceiling(p.gov.top, cap_level, cap_max);
+            let limit = p.gov.top.min(cooling_ceil).min(clpc_ceil).max(1);
             let target = p.gov.govern(now, limit, busy);
             if target != p.effective {
                 self.classic_publish_pstate(target);
@@ -5906,19 +6173,45 @@ impl Firmware {
             } else {
                 p.clpc_busy.on_service(now, busy)
             };
-            let next = power::classic_next_check(
+            let mut next = power::classic_next_check(
                 p.gov.next_check(now, limit),
                 p.clpc_busy.next_check(now),
             );
-            let steady = p.gov.steady_until(limit)
-                .zip(p.clpc_busy.steady_until())
-                .map(|(a, b)| a.min(b))
-                .unwrap_or(0);
-            self.classic_power_steady.store(steady, Ordering::Release);
-            (next, clpc_action)
+            if p.gov.is_busy() {
+                if let Some(ns) = cooling_due_ns {
+                    next = Some(next.map_or(ns, |cur| cur.min(ns)));
+                }
+            }
+            if let Some(ns) = idle_poll_ns {
+                next = Some(next.map_or(ns, |cur| cur.min(ns)));
+            }
+            let steady = if limit < p.gov.top {
+                0
+            } else {
+                p.gov.steady_until(limit)
+                    .zip(p.clpc_busy.steady_until())
+                    .map(|(a, b)| a.min(b))
+                    .map_or(0, |until| {
+                        if let Some(ns) = cooling_due_ns {
+                            until.min(now.wrapping_add(ns))
+                        } else {
+                            until
+                        }
+                    })
+            };
+            (next, steady, clpc_action)
         };
         self.apply_classic_clpc_busy(clpc_action);
-        self.arm_classic_power(next);
+        if let Some(ns) = next {
+            let delay_ms = ns.div_ceil(1_000_000).min(u64::from(u32::MAX)) as u32;
+            if has_cooling {
+                shim::delayed_work_mod(self.classic_power_work(), delay_ms);
+            } else {
+                shim::delayed_work_arm(self.classic_power_work(), delay_ms);
+            }
+        }
+        self.classic_power_steady.store(steady, Ordering::Release);
+        drop(c);
     }
 
     fn classic_power_drained(&self) {
@@ -6301,6 +6594,26 @@ impl Firmware {
         // SAFETY: aligned cache clean.
         unsafe { shim::clean_range(pp_cpu.add(off & !63), 64) };
     }
+
+    pub(crate) fn sksm_install_page_pool_g18(&self, slot: u32, desc: &[u64; 16]) {
+        let pp_cpu = load_ptr::<u8>(&self.sksm_pp_cpu);
+        let stride = crate::hal400::UMA_DESC_BYTES;
+        let off = (slot as usize) * stride;
+        if pp_cpu.is_null() || off + stride > 0x8000 { return; }
+        // SAFETY: `off + 0x80 <= 0x8000` inside HAL400 `page_pool_desc`.
+        unsafe {
+            let p = core::slice::from_raw_parts_mut(pp_cpu.add(off), stride);
+            for (i, &w) in desc.iter().enumerate() {
+                put_u64(p, i * 8, w);
+            }
+            shim::clean_range(pp_cpu.add(off), stride);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn g18_sma_masks(&self) -> [u64; 4] { self.g18_sma_masks }
+    #[inline]
+    pub(crate) fn g18_cores_per_cluster(&self) -> u32 { self.g18_cores_per_cluster }
 
     pub(crate) fn sksm_qos_publish(
         &self, slot: &StampSlot, stamp: u64, owners: &[QosOwner], scheduler_va: u64, qos_class: u8,
@@ -6718,12 +7031,13 @@ impl Firmware {
     }
 
     fn sksm_post_idle_power(&self, allow: bool, wait: bool) -> Result<u32> {
+        let asserts_power = !self.spec.is_hal400();
         let fill = |r: &mut [u8]| {
             put_u32(r, 0x00, abi::DEVCTL_IDLE_POWER_OFF);
             put_u32(r, 0x04, u32::from(allow));
         };
-        if wait { return self.sksm_devctl_post_waiting(true, fill); }
-        self.sksm_devctl_post(true, fill).map_err(|e| if e == EBUSY { EAGAIN } else { e })
+        if wait { return self.sksm_devctl_post_waiting(asserts_power, fill); }
+        self.sksm_devctl_post(asserts_power, fill).map_err(|e| if e == EBUSY { EAGAIN } else { e })
     }
 
     fn sksm_wait_idle_power(&self, next: u32, powered: bool) -> Result {
@@ -7894,6 +8208,13 @@ impl Firmware {
                         restart_counts.1 += kept;
                     }
                 }
+                if is_classic {
+                    /* Firmware may advance cancelled compute stamps at the restart; retire
+                     * what already completed, then only ticks prove the rest ran. */
+                    let slots = self.slots.lock();
+                    Self::retire_all_slots_locked(&slots[..]);
+                    for ent in slots.iter().flatten() { ent.slot.mark_classic_restart(); }
+                }
                 if !is_classic { self.publish_sksm_recovery_targets(); }
                 write_phase(2);
                 let max_ack_ms: u32 = if is_classic { 500 } else { 10_000 };
@@ -8216,7 +8537,7 @@ impl Firmware {
         if let Some(pipe) = self.classic_comp_pipes.lock()[qid as usize].take() { return Ok(pipe); }
         let is_g15_abi = self.spec.is_classic_g15();
         let event_id = 15 + qid;
-        let work_gva = 0x70_0010_0000 + u64::from(qid) * (CL_WORK_TOTAL_BYTES as u64);
+        let work_gva = CL_WORK_BASE_GVA + u64::from(qid) * (CL_WORK_TOTAL_BYTES as u64);
         let fw_scratch = self.alloc_fw_obj_wc_nosync(CL_PIPE_SCRATCH_BYTES, true)?;
         let fw_cached = self.alloc_fw_obj_wb_fw_cached_nosync(CL_PIPE_CACHED_BYTES)?;
         /* Keep compute work_obj upper alias uncached so host reads of CL_COMPUTE_TICKS_OFF
@@ -8255,13 +8576,15 @@ impl Firmware {
         Ok(KBox::new(
             ClassicCompPipe {
                 qid, event_id, fw_scratch, fw_cached, work_obj, work_gva, head: 0, submitted: 0,
-                stamp_base: 0, last_target: 0, last_rgen: 0, registered: false,
+                stamp_base: 0, last_target: 0, last_rgen: 0, slot_head: [0; CL_WORK_SLOTS],
+                slot_used: 0, registered: false,
             },
             GFP_KERNEL,
         )?)
     }
 
-    pub(crate) fn return_classic_comp_pipe(&self, pipe: KBox<ClassicCompPipe>) {
+    pub(crate) fn return_classic_comp_pipe(&self, mut pipe: KBox<ClassicCompPipe>) {
+        pipe.clear_slots();
         let qid = pipe.qid as usize;
         if qid < CLASSIC_COMP_MAX_PIPES { self.classic_comp_pipes.lock()[qid] = Some(pipe); }
     }
@@ -8357,7 +8680,8 @@ impl Firmware {
                     slot_target: [0; crate::vm::CLASSIC_RENDER_SLOTS],
                     slot_ta_head: [0; crate::vm::CLASSIC_RENDER_SLOTS],
                     slot_fs_head: [0; crate::vm::CLASSIC_RENDER_SLOTS], registered: false,
-                    pool: None, idle_since: None, scs_mode: false, scs_bound: ScsBinding::NONE,
+                    pool: None, managers: None, idle_since: None, scs_mode: false,
+                    scs_bound: ScsBinding::NONE,
                 },
                 GFP_KERNEL,
             )?)
@@ -8371,52 +8695,70 @@ impl Firmware {
 
     pub(crate) fn return_classic_render_pipe(&self, mut pipe: KBox<ClassicRenderPipe>) {
         pipe.idle_since = Some(Instant::now());
-        let dirty = pipe.pool.as_ref().is_some_and(|rp| rp.owner() != 0);
+        let owner = pipe.pool.as_ref().map(|rp| rp.owner());
         let id = pipe.pair_id as usize;
         if id < CLASSIC_RENDER_MAX_PAIRS {
             let mut pool = self.classic_render_pipes.lock();
             pool.pipes[id] = Some(pipe);
             pool.in_use &= !(1u32 << id);
         }
-        if dirty {
-            let ms = crate::vm::CLASSIC_REINIT_IDLE.as_millis_ceil().clamp(1, 1000) as u32;
-            shim::delayed_work_arm(self.classic_scrub_work(), ms);
+        let ms = |d: Delta| d.as_millis_ceil().clamp(1, i64::from(u32::MAX)) as u32;
+        match owner {
+            /* A trim armed earlier must not hold the scrub back. */
+            Some(o) if o != 0 => {
+                let delay = ms(crate::vm::CLASSIC_REINIT_IDLE);
+                shim::delayed_work_mod(self.classic_scrub_work(), delay);
+            }
+            Some(_) => {
+                shim::delayed_work_arm(self.classic_scrub_work(), ms(CLASSIC_RENDER_TRIM_IDLE));
+            }
+            None => {}
         }
     }
 
+    fn classic_render_quarantined(&self) -> bool {
+        self.quarantined_classic_render.lock().iter().any(Option::is_some)
+    }
+
+    /// Scrubs the cached render pairs VMs rendered on and frees the pools of the idle ones
+    /// ([`cached_pair_step`]). None is freed while a render pair is quarantined after a hang. The
+    /// kick gate keeps GPU recovery and system sleep out meanwhile.
     fn run_classic_scrub(&self) {
-        let mut next: Option<Delta> = None;
-        loop {
+        let next = loop {
             if self.shutdown_done.load(Ordering::Acquire) || !self.is_healthy() { return; }
             let Some(_gate) = self.try_enter_kick_gate() else { return; };
+            let trim = !self.classic_render_quarantined();
             let now = Instant::now();
-            let taken = {
+            let (step, mut pipe) = {
                 let mut pool = self.classic_render_pipes.lock();
-                let mut found = None;
-                for id in 0..CLASSIC_RENDER_MAX_PAIRS {
+                let mut pairs = [None; CLASSIC_RENDER_MAX_PAIRS];
+                for (id, pair) in pairs.iter_mut().enumerate() {
                     if (pool.in_use & (1u32 << id)) != 0 { continue; }
                     let Some(pipe) = pool.pipes[id].as_ref() else { continue; };
-                    if pipe.pool.as_ref().is_none_or(|rp| rp.owner() == 0) { continue; }
                     let idle = pipe.idle_since.map_or(Delta::ZERO, |t| now - t);
-                    let left = crate::vm::CLASSIC_REINIT_IDLE - idle;
-                    if left.is_negative() || left.is_zero() {
-                        pool.in_use |= 1u32 << id;
-                        found = pool.pipes[id].take();
-                        break;
-                    }
-                    next = Some(next.map_or(left, |n| n.min(left)));
+                    *pair = pipe.pool.as_ref().map(|rp| (rp.owner(), idle));
                 }
-                found
+                let step = cached_pair_step(&pairs, trim);
+                let id = match step {
+                    CachedPairStep::Scrub(id) | CachedPairStep::Trim(id) => id,
+                    CachedPairStep::Wait(next) => break next,
+                };
+                let Some(pipe) = pool.pipes[id].take() else { break None; };
+                pool.in_use |= 1u32 << id;
+                (step, pipe)
             };
-            let Some(pipe) = taken else { break; };
-            if let Some(rp) = pipe.pool.as_deref() {
+            if let CachedPairStep::Trim(_) = step {
+                if let Some(rp) = pipe.pool.take() {
+                    pipe.managers = Some(crate::vm::ClassicRenderPool::trim(rp));
+                }
+            } else if let Some(rp) = pipe.pool.as_deref() {
                 let _ = crate::vm::Vm::scrub_classic_render_pair(rp);
             }
             let id = pipe.pair_id as usize;
             let mut pool = self.classic_render_pipes.lock();
             pool.pipes[id] = Some(pipe);
             pool.in_use &= !(1u32 << id);
-        }
+        };
         if let Some(delay) = next {
             let ms = delay.as_millis_ceil().clamp(1, i64::from(u32::MAX)) as u32;
             shim::delayed_work_arm(self.classic_scrub_work(), ms);
@@ -8936,11 +9278,9 @@ impl Firmware {
         self.pool.map_pages(pages, pte)
     }
 
+    /// Unmaps what [`Self::map_fw_pages`] mapped and gives its VA back once no TLB holds it.
     pub(crate) fn unmap_fw_pages(&self, gpu_va: u64, size: usize) {
-        if gpu_va != 0 && size != 0 {
-            self.uat.unmap_kernel_fw_range(gpu_va.wrapping_sub(self.spec.ttb1_base), size as u64);
-            self.uat.sync_and_mirror();
-        }
+        if gpu_va != 0 { self.pool.recycle(gpu_va, size); }
     }
 
     #[inline]
@@ -9771,7 +10111,7 @@ impl Firmware {
             match step {
                 WakeStep::Raise => shim::sleep_power_raise(self.raw_dev, saved, policy)?,
                 WakeStep::Bridge => {
-                    self.sksm_preboot_hw_setup();
+                    self.sksm_preboot_hw_setup()?;
                     for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {
                         // SAFETY: stage_a_register_stop checked both SGX offsets.
                         if unsafe { bindings::readl(self.sgx_base.add(off).cast()) } & 1 == 0 {

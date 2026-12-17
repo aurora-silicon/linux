@@ -280,6 +280,7 @@ static int dcp_v27_warm_restart(struct apple_dcp *dcp, bool strict)
 	}
 	iomfb_v27_idle_cache_reset(dcp);
 	iomfb_opaque_x_restarted(dcp);
+	iomfb_v27_prc_restarted(dcp);
 	return strict ? apple_rtkit_warm_restart_strict(dcp->rtk) :
 			apple_rtkit_warm_restart_stopped(dcp->rtk);
 }
@@ -3929,6 +3930,7 @@ static int dcp_v27_early_rtkit_cycle(struct apple_dcp *dcp, struct dcp_v27_early
 	WRITE_ONCE(dcp->sleep_v27_closed, DCP_V27_TX_PANEL_OPEN);
 	dcp_s2r_forget_crash(dcp);
 	iomfb_opaque_x_restarted(dcp);
+	iomfb_v27_prc_restarted(dcp);
 	ret = dcp_v27_early_step(e, "cyc-rtk", apple_rtkit_warm_restart(dcp->rtk));
 	if (ret)
 		return ret;
@@ -4032,6 +4034,7 @@ static int dcp_v27_early_restart(struct apple_dcp *dcp, struct dcp_v27_early *e)
 		dcp_s2r_forget_crash(dcp);
 		iomfb_v27_idle_cache_reset(dcp);
 		iomfb_opaque_x_restarted(dcp);
+		iomfb_v27_prc_restarted(dcp);
 		ret = apple_rtkit_warm_restart(dcp->rtk);
 		if (ret)
 			goto lost;
@@ -4050,10 +4053,10 @@ static int dcp_v27_early_restart(struct apple_dcp *dcp, struct dcp_v27_early *e)
 	ret = iomfb_queue_settle(dcp, msecs_to_jiffies(1000));
 	if (ret)
 		goto stop;
-	WRITE_ONCE(dcp->v27_keep_mode, true);
+	WRITE_ONCE(dcp->v27_keep_mode, !READ_ONCE(dcp->v27_dpms_was_soft_off));
 	WRITE_ONCE(dcp->s2r_fw_down, false);
 	dcp_v27_early_reopen(dcp, e);
-	if (READ_ONCE(dcp->pipe_enabled_h17p))
+	if (READ_ONCE(dcp->v27_keep_mode) && READ_ONCE(dcp->pipe_enabled_h17p))
 		iomfb_v27_wake_present(dcp);
 	dcp_s2r_put_darts(dcp);
 	dev_info(dcp->dev, "V27 wake: firmware %s:%s\n",
@@ -4229,7 +4232,7 @@ undo:
 		dcp_s2r_put_darts(dcp);
 		return -EBUSY;
 	}
-	WRITE_ONCE(dcp->v27_keep_mode, true);
+	WRITE_ONCE(dcp->v27_keep_mode, !READ_ONCE(dcp->v27_dpms_was_soft_off));
 reopen:
 	dcp_v27_early_reopen(dcp, e);
 	if (READ_ONCE(dcp->v27_keep_mode) && READ_ONCE(dcp->pipe_enabled_h17p))
