@@ -409,8 +409,15 @@ static int xe_tt_map_sg(struct xe_device *xe, struct ttm_tt *tt)
 		return ret;
 
 	xe_tt->sg = &xe_tt->sgt;
+	/*
+	 * On non-coherent hosts, TTM allocates and zeroes system pages through
+	 * the cached linear map (and ttm_pool_apply_caching() is a no-op
+	 * outside x86). Sync CPU caches when mapping so dirty linear-map lines
+	 * cannot later evict over Normal-NC CPU or GPU DMA writes.
+	 */
 	ret = dma_map_sgtable(xe->drm.dev, xe_tt->sg, DMA_BIDIRECTIONAL,
-			      DMA_ATTR_SKIP_CPU_SYNC);
+			      dev_is_dma_coherent(xe->drm.dev) ?
+			      DMA_ATTR_SKIP_CPU_SYNC : 0);
 	if (ret) {
 		sg_free_table(xe_tt->sg);
 		xe_tt->sg = NULL;
