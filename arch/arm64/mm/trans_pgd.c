@@ -37,7 +37,10 @@ static void *trans_alloc_table(struct trans_pgd_info *info, int level)
 	void *page = trans_alloc(info);
 
 	if (page)
-		arm64_pgtable_page_alloc(virt_to_phys(page), 0, level);
+		arm64_pgtable_page_alloc(virt_to_phys(page), 0, level,
+					 ARM64_PGTABLE_ALLOC_KERNEL |
+					 (level == arm64_pgtable_root_level() ?
+					  ARM64_PGTABLE_ALLOC_ROOT : 0));
 	return page;
 }
 

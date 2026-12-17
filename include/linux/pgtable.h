@@ -929,6 +929,13 @@ static __always_inline bool arch_can_batch_clear_ptes(void)
 }
 #endif
 
+#ifndef arch_wants_lazy_mmu_filemap
+static __always_inline bool arch_wants_lazy_mmu_filemap(void)
+{
+	return false;
+}
+#endif
+
 #ifndef get_and_clear_full_ptes_batch
 /**
  * get_and_clear_full_ptes_batch - Atomically clear consecutive PTEs and return

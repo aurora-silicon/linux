@@ -86,7 +86,7 @@ obj-$(CONFIG_ARM64_PTR_AUTH)		+= pointer_auth.o
 obj-$(CONFIG_ARM64_MPAM)		+= mpam.o
 obj-$(CONFIG_ARM64_MTE)			+= mte.o
 obj-$(CONFIG_ARM64_APPLE_TEXT_PROTECT)	+= apple_insn_rules.o apple_text_protect.o
-obj-$(CONFIG_ARM64_APPLE_GL2_PTMON)	+= apple_gl2_ptmon.o apple_gl2_ptmon_asm.o
+obj-$(CONFIG_ARM64_APPLE_GL2_PTMON)	+= apple_gl2_ptmon.o apple_gl2_ptmon_asm.o apple_gl2_pgtable.o
 obj-$(CONFIG_ARM64_APPLE_GL2_DMA)	+= apple_gl2_dma.o
 ifeq ($(CONFIG_DEBUG_FS),y)
 obj-$(CONFIG_ARM64_APPLE_GL2_PTMON)	+= apple_gl2_ptmon_debugfs.o

@@ -139,12 +139,16 @@ static int apple_isp_map_fw_mmio(struct apple_isp *isp)
 			err = -EINVAL;
 		} else {
 			/*
-			 * Cacheable: with the no-cache attribute, the ISP took
-			 * an SError on its first write to the PMP scratch
-			 * register when streaming started.
+			 * Peripheral MMIO windows mapped cacheable: with the
+			 * no-cache attribute, the ISP took an SError on its
+			 * first write to the PMP scratch register when
+			 * streaming started. Keep IOMMU_MMIO set so DMA
+			 * mediation distinguishes these peripheral windows
+			 * from ordinary DRAM while IOMMU_CACHE preserves the
+			 * cacheable DART PTE attribute.
 			 */
 			err = iommu_map(isp->domain, w->base, w->base, w->size,
-					IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE,
+					IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE | IOMMU_MMIO,
 					GFP_KERNEL);
 			if (err)
 				dev_err(isp->dev,

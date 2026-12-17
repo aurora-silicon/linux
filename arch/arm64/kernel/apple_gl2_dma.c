@@ -3,13 +3,14 @@
  * Apple Silicon GL2 monitor DMA isolation backend (DART & SART).
  *
  * Connects the neutral apple_gl2_dma_ops interface to Aura's resident GL2
- * monitor (ABI v1.9+) when the monitor is active in GL2_PT_MODE_FULL and
+ * monitor (ABI v1.14+) when the monitor is active in GL2_PT_MODE_FULL and
  * advertises GL2_PT_FEAT_DMA_DART and/or GL2_PT_FEAT_DMA_SART.
  *
  * Registered DART and SART MMIO windows are downgraded via arm64's
- * ioremap_prot hook to SPRR slot 8 (G:RW, N:RO) preserving the requested
- * Device memory attributes so EL2 reads run natively while all 32-bit writes
- * are mediated inside GL2.
+ * ioremap_prot hook to pure read-only SPRR slot 11 (G:RO, N:RO) preserving the
+ * requested Device memory attributes so EL2 reads run natively while all
+ * 32-bit writes pass physical addresses to GL2 (which accesses MMIO exclusively
+ * through monitor-private TTBR0).
  */
 
 #define pr_fmt(fmt) "apple_gl2_dma: " fmt
@@ -31,6 +32,7 @@
 struct apple_gl2_dma_mmio_entry {
 	phys_addr_t start;
 	size_t size;
+	unsigned long va_start;
 };
 
 static DEFINE_RAW_SPINLOCK(gl2_dma_mmio_lock);
@@ -74,16 +76,61 @@ static int gl2_dma_record_mmio_range(phys_addr_t pa_base, size_t size)
 	}
 	gl2_dma_mmio_ranges[gl2_dma_mmio_count].start = pa_base;
 	gl2_dma_mmio_ranges[gl2_dma_mmio_count].size = size;
+	gl2_dma_mmio_ranges[gl2_dma_mmio_count].va_start = 0;
 	smp_store_release(&gl2_dma_mmio_count, gl2_dma_mmio_count + 1);
 out:
 	raw_spin_unlock_irqrestore(&gl2_dma_mmio_lock, flags);
 	return ret;
 }
 
+static void gl2_dma_mmio_bind_va(phys_addr_t pa_base, size_t size,
+				 void __iomem *va_base)
+{
+	unsigned long flags;
+	unsigned int i;
+
+	raw_spin_lock_irqsave(&gl2_dma_mmio_lock, flags);
+	for (i = 0; i < gl2_dma_mmio_count; i++) {
+		phys_addr_t r_start = gl2_dma_mmio_ranges[i].start;
+		size_t r_size = gl2_dma_mmio_ranges[i].size;
+
+		if (pa_base >= r_start && pa_base - r_start <= r_size &&
+		    size <= r_size - (pa_base - r_start)) {
+			unsigned long aligned_va = (unsigned long)va_base -
+						   (unsigned long)(pa_base - r_start);
+
+			WRITE_ONCE(gl2_dma_mmio_ranges[i].va_start, aligned_va);
+			break;
+		}
+	}
+	raw_spin_unlock_irqrestore(&gl2_dma_mmio_lock, flags);
+}
+
+static bool gl2_dma_va_to_pa(void __iomem *addr, phys_addr_t *pa_out)
+{
+	unsigned long va = (unsigned long)addr;
+	unsigned int cnt = smp_load_acquire(&gl2_dma_mmio_count);
+	unsigned int i;
+
+	for (i = 0; i < cnt; i++) {
+		unsigned long va_start = READ_ONCE(gl2_dma_mmio_ranges[i].va_start);
+		size_t size = gl2_dma_mmio_ranges[i].size;
+
+		if (!va_start)
+			continue;
+		if (va >= va_start && (va - va_start) < size) {
+			*pa_out = gl2_dma_mmio_ranges[i].start + (va - va_start);
+			return true;
+		}
+	}
+	return false;
+}
+
 /*
  * Remap any ioremap() covering a registered DART or SART MMIO window into
- * SPRR slot 8 (AP[2]=1, AP[1]=0, UXN=0, PXN=0 => G:RW, N:RO), keeping the
- * caller's Device memory attribute index (nGnRE vs nGnRnE) intact.
+ * pure read-only SPRR slot 11 (AP[2]=1, AP[1]=0, UXN=1, PXN=1 => G:RO, N:RO),
+ * keeping the caller's Device memory attribute index (nGnRE vs nGnRnE) intact.
+ * GL2 accesses registered MMIO windows exclusively via monitor-private TTBR0.
  */
 static int apple_gl2_dma_ioremap_hook(phys_addr_t phys_addr, size_t size,
 				      pgprot_t *prot)
@@ -97,8 +144,8 @@ static int apple_gl2_dma_ioremap_hook(phys_addr_t phys_addr, size_t size,
 					   gl2_dma_mmio_ranges[i].size)) {
 			pteval_t val = pgprot_val(*prot);
 
-			val &= ~(PTE_USER | PTE_UXN | PTE_PXN | PTE_WRITE | PTE_DBM);
-			val |= PTE_RDONLY;
+			val &= ~(PTE_USER | PTE_WRITE | PTE_DBM);
+			val |= PTE_RDONLY | PTE_PXN | PTE_UXN;
 			*prot = __pgprot(val);
 			return 0;
 		}
@@ -216,12 +263,18 @@ static int gl2_dma_dart_register_mmio(phys_addr_t pa_base, size_t size,
 static int gl2_dma_dart_write_mmio32(void __iomem *addr, u32 val)
 {
 	struct apple_gl2_ret ret;
+	phys_addr_t pa;
 
+	if (unlikely(!gl2_dma_va_to_pa(addr, &pa))) {
+		pr_err_ratelimited("DART MMIO write for unbound VA %p (val=%#x)\n",
+				   addr, val);
+		return -EFAULT;
+	}
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_DART_WRITE_MMIO32,
-				   (u64)(uintptr_t)addr, val, 0, 0, 0);
+				   (u64)pa, val, 0, 0, 0);
 	if (unlikely(ret.rc != 0))
-		pr_err_ratelimited("DART MMIO write refused (va=%p val=%#x rc=%lld)\n",
-				   addr, val, ret.rc);
+		pr_err_ratelimited("DART MMIO write refused (pa=%pa val=%#x rc=%lld)\n",
+				   &pa, val, ret.rc);
 	return (int)ret.rc;
 }
 
@@ -246,12 +299,18 @@ static int gl2_dma_sart_register_mmio(phys_addr_t pa_base, size_t size,
 static int gl2_dma_sart_write_mmio32(void __iomem *addr, u32 val)
 {
 	struct apple_gl2_ret ret;
+	phys_addr_t pa;
 
+	if (unlikely(!gl2_dma_va_to_pa(addr, &pa))) {
+		pr_err_ratelimited("SART MMIO write for unbound VA %p (val=%#x)\n",
+				   addr, val);
+		return -EFAULT;
+	}
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_SART_WRITE_MMIO32,
-				   (u64)(uintptr_t)addr, val, 0, 0, 0);
+				   (u64)pa, val, 0, 0, 0);
 	if (unlikely(ret.rc != 0))
-		pr_err_ratelimited("SART MMIO write refused (va=%p val=%#x rc=%lld)\n",
-				   addr, val, ret.rc);
+		pr_err_ratelimited("SART MMIO write refused (pa=%pa val=%#x rc=%lld)\n",
+				   &pa, val, ret.rc);
 	return (int)ret.rc;
 }
 
@@ -274,6 +333,7 @@ static const struct apple_gl2_dma_ops apple_gl2_dma_backend_ops = {
 	.dart_write_mmio32	= gl2_dma_dart_write_mmio32,
 	.sart_register_mmio	= gl2_dma_sart_register_mmio,
 	.sart_write_mmio32	= gl2_dma_sart_write_mmio32,
+	.mmio_bind_va		= gl2_dma_mmio_bind_va,
 	.dma_check_pa		= gl2_dma_check_pa,
 };
 

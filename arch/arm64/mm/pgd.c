@@ -46,7 +46,9 @@ pgd_t *pgd_alloc(struct mm_struct *mm)
 			pgd = kmem_cache_alloc(user4k_pgd_cache, gfp);
 		if (pgd)
 			arm64_pgtable_page_alloc(virt_to_phys(pgd), 0,
-						 ARM64_PGTABLE_LEVEL_L0);
+						 ARM64_PGTABLE_LEVEL_L0,
+						 ARM64_PGTABLE_ALLOC_ROOT |
+						 ARM64_PGTABLE_ALLOC_4K);
 		return pgd;
 	}
 	if (arm64_mm_alt_granule(mm) && mm_page_shift(mm) == 14) {
@@ -56,7 +58,8 @@ pgd_t *pgd_alloc(struct mm_struct *mm)
 			pgd = kmem_cache_alloc(user16k_pgd_cache, gfp);
 		if (pgd)
 			arm64_pgtable_page_alloc(virt_to_phys(pgd), 0,
-						 ARM64_PGTABLE_LEVEL_L0);
+						 ARM64_PGTABLE_LEVEL_L0,
+						 ARM64_PGTABLE_ALLOC_ROOT);
 		return pgd;
 	}
 	if (arm64_mm_alt_granule(mm) && mm_page_shift(mm) == 16) {
@@ -68,17 +71,27 @@ pgd_t *pgd_alloc(struct mm_struct *mm)
 			pgd = kmem_cache_alloc(user64k_pgd_cache, gfp);
 		if (pgd)
 			arm64_pgtable_page_alloc(virt_to_phys(pgd), order,
-						 ARM64_PGTABLE_LEVEL_L1);
+						 ARM64_PGTABLE_LEVEL_L1,
+						 ARM64_PGTABLE_ALLOC_ROOT |
+						 ARM64_PGTABLE_ALLOC_64K);
 		return pgd;
 	}
 #endif
-	if (pgdir_is_page_size() || arm64_pgtable_page_sized_pgd())
+	if (pgdir_is_page_size() || arm64_pgtable_page_sized_pgd()) {
+		if (mm != &init_mm && arm64_pgtable_table_cache_enabled()) {
+			struct ptdesc *pt =
+				arm64_pgtable_cache_alloc(mm, ARM64_PTCACHE_PGD);
+
+			return pt ? ptdesc_address(pt) : NULL;
+		}
 		return __pgd_alloc(mm, 0);
+	}
 
 	pgd = kmem_cache_alloc(pgd_cache, gfp);
 	if (pgd)
 		arm64_pgtable_page_alloc(virt_to_phys(pgd), 0,
-					 arm64_pgtable_root_level());
+					 arm64_pgtable_root_level(),
+					 ARM64_PGTABLE_ALLOC_ROOT);
 	return pgd;
 }
 
@@ -89,7 +102,9 @@ void pgd_free(struct mm_struct *mm, pgd_t *pgd)
 
 #ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
 	if (arm64_context_user4k(&mm->context)) {
-		arm64_pgtable_page_free(virt_to_phys(pgd), 0);
+		arm64_pgtable_page_free(virt_to_phys(pgd), 0,
+					ARM64_PGTABLE_ALLOC_ROOT |
+					ARM64_PGTABLE_ALLOC_4K);
 		if (arm64_pgtable_page_sized_pgd() && PAGE_ALIGNED(pgd) &&
 		    !folio_test_slab(virt_to_folio(pgd)))
 			free_page((unsigned long)pgd);
@@ -98,7 +113,8 @@ void pgd_free(struct mm_struct *mm, pgd_t *pgd)
 		return;
 	}
 	if (arm64_mm_alt_granule(mm) && mm_page_shift(mm) == 14) {
-		arm64_pgtable_page_free(virt_to_phys(pgd), 0);
+		arm64_pgtable_page_free(virt_to_phys(pgd), 0,
+					ARM64_PGTABLE_ALLOC_ROOT);
 		if (arm64_pgtable_page_sized_pgd() && PAGE_ALIGNED(pgd) &&
 		    !folio_test_slab(virt_to_folio(pgd)))
 			free_page((unsigned long)pgd);
@@ -109,7 +125,9 @@ void pgd_free(struct mm_struct *mm, pgd_t *pgd)
 	if (arm64_mm_alt_granule(mm) && mm_page_shift(mm) == 16) {
 		unsigned int order = get_order(SZ_64K);
 
-		arm64_pgtable_page_free(virt_to_phys(pgd), order);
+		arm64_pgtable_page_free(virt_to_phys(pgd), order,
+					ARM64_PGTABLE_ALLOC_ROOT |
+					ARM64_PGTABLE_ALLOC_64K);
 		if (arm64_pgtable_page_sized_pgd() && PAGE_ALIGNED(pgd) &&
 		    !folio_test_slab(virt_to_folio(pgd)))
 			free_pages((unsigned long)pgd, order);
@@ -121,9 +139,13 @@ void pgd_free(struct mm_struct *mm, pgd_t *pgd)
 	if (pgdir_is_page_size() ||
 	    (arm64_pgtable_page_sized_pgd() && PAGE_ALIGNED(pgd) &&
 	     !folio_test_slab(virt_to_folio(pgd)))) {
-		__pgd_free(mm, pgd);
+		if (mm == &init_mm ||
+		    !arm64_pgtable_cache_free_ptdesc(virt_to_ptdesc(pgd),
+						     ARM64_PTCACHE_PGD))
+			__pgd_free(mm, pgd);
 	} else {
-		arm64_pgtable_page_free(virt_to_phys(pgd), 0);
+		arm64_pgtable_page_free(virt_to_phys(pgd), 0,
+					ARM64_PGTABLE_ALLOC_ROOT);
 		if (!WARN_ON_ONCE(!pgd_cache))
 			kmem_cache_free(pgd_cache, pgd);
 	}

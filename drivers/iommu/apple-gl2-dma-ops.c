@@ -187,6 +187,18 @@ int apple_gl2_dma_sart_write_mmio32(void __iomem *addr, u32 val)
 }
 EXPORT_SYMBOL_GPL(apple_gl2_dma_sart_write_mmio32);
 
+void apple_gl2_dma_mmio_bind_va(phys_addr_t pa_base, size_t size,
+				void __iomem *va_base)
+{
+	const struct apple_gl2_dma_ops *ops = READ_ONCE(apple_gl2_dma_active_ops);
+
+	if ((!apple_gl2_dma_dart_active() && !apple_gl2_dma_sart_active()) ||
+	    !ops || !ops->mmio_bind_va || !va_base)
+		return;
+	ops->mmio_bind_va(pa_base, size, va_base);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_dma_mmio_bind_va);
+
 int apple_gl2_dma_check_pa(phys_addr_t pa, size_t size)
 {
 	const struct apple_gl2_dma_ops *ops = READ_ONCE(apple_gl2_dma_active_ops);

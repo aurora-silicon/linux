@@ -23,12 +23,14 @@
 #include <asm/kvm_hyp_mon.h>
 #include <asm/kvm_mmu.h>
 #include <asm/kvm_pgtable.h>
+#include <asm/sections.h>
 #include <asm/sysreg.h>
 #include <asm/tlbflush.h>
 
 #include "hyp_mon.h"
 
 DEFINE_STATIC_KEY_FALSE(kvm_hyp_mon_enabled);
+DEFINE_STATIC_KEY_FALSE(kvm_hyp_mon_manages_vbar);
 
 static const struct kvm_hyp_mon_ops kvm_hyp_mon_default_ops;
 static const struct kvm_hyp_mon_ops *kvm_hyp_mon_ops __ro_after_init =
@@ -50,6 +52,8 @@ int __init kvm_hyp_mon_register(const struct kvm_hyp_mon_ops *ops)
 
 	kvm_hyp_mon_ops = ops;
 	kvm_hyp_mon_registered = true;
+	if (ops->manages_vbar)
+		static_branch_enable(&kvm_hyp_mon_manages_vbar);
 	static_branch_enable(&kvm_hyp_mon_enabled);
 
 	return 0;
@@ -118,78 +122,152 @@ void __kvm_hyp_mon_s2_clear_pte(kvm_pte_t *ptep, s8 level)
 	WRITE_ONCE(*ptep, 0);
 }
 
-void __kvm_hyp_mon_s2_set_pte(kvm_pte_t *ptep, kvm_pte_t new, s8 level)
+int __kvm_hyp_mon_s2_set_pte(kvm_pte_t *ptep, kvm_pte_t new, s8 level)
 {
 	kvm_hyp_mon_count(KVM_HYP_MON_S2_SET_PTE);
 
-	if (kvm_hyp_mon_ops->s2_set_pte) {
-		kvm_hyp_mon_ops->s2_set_pte(ptep, new, level);
-		return;
-	}
+	if (kvm_hyp_mon_ops->s2_set_pte)
+		return kvm_hyp_mon_ops->s2_set_pte(ptep, new, level);
 
 	WRITE_ONCE(*ptep, new);
+	return 0;
 }
 
-bool __kvm_hyp_mon_s2_cmpxchg_pte(kvm_pte_t *ptep, kvm_pte_t old,
-				  kvm_pte_t new, s8 level)
+int __kvm_hyp_mon_s2_cmpxchg_pte(kvm_pte_t *ptep, kvm_pte_t old,
+				 kvm_pte_t new, s8 level)
 {
 	kvm_hyp_mon_count(KVM_HYP_MON_S2_CMPXCHG_PTE);
 
 	if (kvm_hyp_mon_ops->s2_cmpxchg_pte)
 		return kvm_hyp_mon_ops->s2_cmpxchg_pte(ptep, old, new, level);
 
-	return cmpxchg(ptep, old, new) == old;
+	return cmpxchg(ptep, old, new) == old ? 0 : -EAGAIN;
 }
 
-void __kvm_hyp_mon_s2_make_pte(kvm_pte_t *ptep, kvm_pte_t new, s8 level)
+int __kvm_hyp_mon_s2_make_pte(kvm_pte_t *ptep, kvm_pte_t new, s8 level)
 {
 	kvm_hyp_mon_count(KVM_HYP_MON_S2_MAKE_PTE);
 
-	if (kvm_hyp_mon_ops->s2_make_pte) {
-		kvm_hyp_mon_ops->s2_make_pte(ptep, new, level);
-		return;
-	}
+	if (kvm_hyp_mon_ops->s2_make_pte)
+		return kvm_hyp_mon_ops->s2_make_pte(ptep, new, level);
 
 	/* Order table writes and refcounts before publishing the PTE */
 	smp_store_release(ptep, new);
+	return 0;
 }
 
-bool __kvm_hyp_mon_s2_bbm_set_pte(kvm_pte_t *ptep, kvm_pte_t old, kvm_pte_t new,
-				  s8 level, bool shared, struct kvm_s2_mmu *mmu,
-				  u64 addr, bool skip_bbm_tlbi)
+int __kvm_hyp_mon_s2_bbm_set_pte(kvm_pte_t *ptep, kvm_pte_t old, kvm_pte_t new,
+				 s8 level, bool shared, struct kvm_s2_mmu *mmu,
+				 u64 addr, bool skip_bbm_tlbi,
+				 bool *old_evicted)
 {
 	kvm_pte_t locked_pte;
+	int ret;
+
+	if (old_evicted)
+		*old_evicted = false;
 
 	kvm_hyp_mon_count(KVM_HYP_MON_S2_BBM_SET_PTE);
 
 	if (kvm_hyp_mon_ops->s2_bbm_set_pte)
 		return kvm_hyp_mon_ops->s2_bbm_set_pte(ptep, old, new, level,
 						       shared, mmu, addr,
-						       skip_bbm_tlbi);
+						       skip_bbm_tlbi,
+						       old_evicted);
+
+	/*
+	 * When replacing an invalid descriptor, callers have already completed
+	 * any CMOs and page refcount updates before invoking us and no TLB
+	 * invalidation is required. Install @new directly in a single write or
+	 * cmpxchg rather than transitioning through KVM_INVALID_PTE_TYPE_LOCKED.
+	 */
+	if (!kvm_pte_valid(old)) {
+		if (!shared) {
+			if (kvm_hyp_mon_ops->s2_make_pte)
+				return kvm_hyp_mon_ops->s2_make_pte(ptep, new,
+								    level);
+			smp_store_release(ptep, new);
+			return 0;
+		}
+		if (kvm_hyp_mon_ops->s2_cmpxchg_pte)
+			return kvm_hyp_mon_ops->s2_cmpxchg_pte(ptep, old, new,
+							       level);
+		return cmpxchg(ptep, old, new) == old ? 0 : -EAGAIN;
+	}
 
 	locked_pte = FIELD_PREP(KVM_INVALID_PTE_TYPE_MASK,
 				KVM_INVALID_PTE_TYPE_LOCKED);
-	if (!shared)
-		WRITE_ONCE(*ptep, locked_pte);
-	else if (cmpxchg(ptep, old, locked_pte) != old)
-		return false;
+	if (!shared) {
+		if (kvm_hyp_mon_ops->s2_set_pte)
+			ret = kvm_hyp_mon_ops->s2_set_pte(ptep, locked_pte,
+							  level);
+		else {
+			WRITE_ONCE(*ptep, locked_pte);
+			ret = 0;
+		}
+		if (unlikely(ret))
+			return ret;
+	} else {
+		ret = kvm_hyp_mon_ops->s2_cmpxchg_pte ?
+		      kvm_hyp_mon_ops->s2_cmpxchg_pte(ptep, old, locked_pte,
+						      level) :
+		      (cmpxchg(ptep, old, locked_pte) == old ? 0 : -EAGAIN);
+		if (ret)
+			return ret;
+	}
 
 	if (!skip_bbm_tlbi) {
 		if (level != KVM_PGTABLE_LAST_LEVEL &&
-		    kvm_pte_valid(old) &&
 		    FIELD_GET(KVM_PTE_TYPE, old) == KVM_PTE_TYPE_TABLE) {
 			u64 size = kvm_granule_size(level);
 			u64 base = ALIGN_DOWN(addr, size);
 
 			kvm_tlb_flush_vmid_range(mmu, base, size);
-		} else if (kvm_pte_valid(old)) {
+		} else {
 			kvm_call_hyp(__kvm_tlb_flush_vmid_ipa, mmu, addr, level);
 		}
 	}
 
 	/* Order table writes and TLB invalidation before publishing the PTE */
-	smp_store_release(ptep, new);
-	return true;
+	if (kvm_hyp_mon_ops->s2_make_pte)
+		ret = kvm_hyp_mon_ops->s2_make_pte(ptep, new, level);
+	else {
+		smp_store_release(ptep, new);
+		ret = 0;
+	}
+	if (unlikely(ret)) {
+		/*
+		 * Restore the previously valid descriptor so existing mappings
+		 * and child table links stay intact. If restoration itself
+		 * fails (e.g. a writable leaf racing into refcount overflow),
+		 * clear the LOCKED marker to 0 and tell the caller to drop
+		 * @old's table-page refcount.
+		 */
+		int restore_ret;
+
+		if (kvm_hyp_mon_ops->s2_make_pte) {
+			restore_ret = kvm_hyp_mon_ops->s2_make_pte(ptep, old,
+								   level);
+		} else {
+			smp_store_release(ptep, old);
+			restore_ret = 0;
+		}
+
+		if (unlikely(restore_ret)) {
+			WARN_ON_ONCE(level != KVM_PGTABLE_LAST_LEVEL &&
+				     FIELD_GET(KVM_PTE_TYPE, old) ==
+				     KVM_PTE_TYPE_TABLE);
+			if (kvm_hyp_mon_ops->s2_clear_pte)
+				kvm_hyp_mon_ops->s2_clear_pte(ptep, level);
+			else
+				WRITE_ONCE(*ptep, 0);
+			if (old_evicted)
+				*old_evicted = true;
+		}
+		return ret;
+	}
+
+	return 0;
 }
 
 static __always_inline void __direct_load_stage2(u64 vtcr, u64 vttbr)
@@ -205,50 +283,42 @@ static __always_inline void __direct_load_stage2(u64 vtcr, u64 vttbr)
 	asm(ALTERNATIVE("nop", "isb", ARM64_WORKAROUND_SPECULATIVE_AT));
 }
 
-int kvm_hyp_mon_load_stage2(u64 vtcr, u64 vttbr)
+int __kvm_hyp_mon_load_stage2(u64 vtcr, u64 vttbr)
 {
-	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
-		kvm_hyp_mon_count(KVM_HYP_MON_LOAD_STAGE2);
-		if (kvm_hyp_mon_ops->load_stage2)
-			return kvm_hyp_mon_ops->load_stage2(vtcr, vttbr);
-	}
+	kvm_hyp_mon_count(KVM_HYP_MON_LOAD_STAGE2);
+	if (kvm_hyp_mon_ops->load_stage2)
+		return kvm_hyp_mon_ops->load_stage2(vtcr, vttbr);
 
 	__direct_load_stage2(vtcr, vttbr);
 	return 0;
 }
-NOKPROBE_SYMBOL(kvm_hyp_mon_load_stage2);
+NOKPROBE_SYMBOL(__kvm_hyp_mon_load_stage2);
 
-int kvm_hyp_mon_enter_guest(u64 hcr, u64 hcrx, bool set_hcrx)
+int __kvm_hyp_mon_enter_guest(u64 hcr, u64 hcrx, bool set_hcrx)
 {
-	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
-		kvm_hyp_mon_count(KVM_HYP_MON_ENTER_GUEST);
-		if (kvm_hyp_mon_ops->enter_guest)
-			return kvm_hyp_mon_ops->enter_guest(hcr, hcrx,
-							    set_hcrx);
-	}
+	kvm_hyp_mon_count(KVM_HYP_MON_ENTER_GUEST);
+	if (kvm_hyp_mon_ops->enter_guest)
+		return kvm_hyp_mon_ops->enter_guest(hcr, hcrx, set_hcrx);
 
 	write_sysreg_hcr(hcr);
 	if (set_hcrx)
 		write_sysreg_s(hcrx, SYS_HCRX_EL2);
 	return 0;
 }
-NOKPROBE_SYMBOL(kvm_hyp_mon_enter_guest);
+NOKPROBE_SYMBOL(__kvm_hyp_mon_enter_guest);
 
-int kvm_hyp_mon_leave_guest(u64 hcr, u64 hcrx, bool set_hcrx)
+int __kvm_hyp_mon_leave_guest(u64 hcr, u64 hcrx, bool set_hcrx)
 {
-	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
-		kvm_hyp_mon_count(KVM_HYP_MON_LEAVE_GUEST);
-		if (kvm_hyp_mon_ops->leave_guest)
-			return kvm_hyp_mon_ops->leave_guest(hcr, hcrx,
-							    set_hcrx);
-	}
+	kvm_hyp_mon_count(KVM_HYP_MON_LEAVE_GUEST);
+	if (kvm_hyp_mon_ops->leave_guest)
+		return kvm_hyp_mon_ops->leave_guest(hcr, hcrx, set_hcrx);
 
 	if (set_hcrx)
 		write_sysreg_s(hcrx, SYS_HCRX_EL2);
 	write_sysreg_hcr(hcr);
 	return 0;
 }
-NOKPROBE_SYMBOL(kvm_hyp_mon_leave_guest);
+NOKPROBE_SYMBOL(__kvm_hyp_mon_leave_guest);
 
 int kvm_hyp_mon_tlb_exec(const struct kvm_hyp_tlb_req *req)
 {
@@ -319,18 +389,33 @@ int kvm_hyp_mon_tlb_exec(const struct kvm_hyp_tlb_req *req)
 }
 NOKPROBE_SYMBOL(kvm_hyp_mon_tlb_exec);
 
-int kvm_hyp_mon_write_por_el0(u64 val)
+int __kvm_hyp_mon_write_por_el0(u64 val)
 {
-	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
-		kvm_hyp_mon_count(KVM_HYP_MON_WRITE_POR_EL0);
-		if (kvm_hyp_mon_ops->write_por_el0)
-			return kvm_hyp_mon_ops->write_por_el0(val);
-	}
+	kvm_hyp_mon_count(KVM_HYP_MON_WRITE_POR_EL0);
+	if (kvm_hyp_mon_ops->write_por_el0)
+		return kvm_hyp_mon_ops->write_por_el0(val);
 
 	write_sysreg_s(val, SYS_POR_EL0);
 	return 0;
 }
-NOKPROBE_SYMBOL(kvm_hyp_mon_write_por_el0);
+NOKPROBE_SYMBOL(__kvm_hyp_mon_write_por_el0);
+
+noinline void __unmediated_text kvm_hyp_direct_write_vbar(u64 vbar)
+{
+	write_sysreg(vbar, vbar_el1);
+}
+NOKPROBE_SYMBOL(kvm_hyp_direct_write_vbar);
+
+int __kvm_hyp_mon_write_vbar(u64 vbar)
+{
+	kvm_hyp_mon_count(KVM_HYP_MON_WRITE_VBAR);
+	if (kvm_hyp_mon_ops->write_vbar)
+		return kvm_hyp_mon_ops->write_vbar(vbar);
+
+	kvm_hyp_direct_write_vbar(vbar);
+	return 0;
+}
+NOKPROBE_SYMBOL(__kvm_hyp_mon_write_vbar);
 
 static bool __direct_at_s1e1p(u32 op, u64 vaddr, u64 pstate_pan)
 {

@@ -1043,6 +1043,10 @@ static struct apple_dart_domain *to_dart_domain(struct iommu_domain *dom)
  */
 static bool apple_dart_remaps_streams(struct apple_dart *dart, unsigned int target)
 {
+	/* GL2 DMA mediation forbids stream remapping; use per-stream TTBR/TCR instead. */
+	if (apple_gl2_dma_dart_active() && !dart->gl2_unmediated)
+		return false;
+
 	/* T8110 can address 256 streams but its TCR names only 16 targets. */
 	if (dart->hw->type == DART_T8110 && target > FIELD_GET(DART_T8110_TCR_REMAP, U32_MAX))
 		return false;
@@ -1191,6 +1195,39 @@ static bool apple_dart_display_scanout(struct device_node *np)
 			of_node_put(args.np);
 			if (match)
 				return true;
+		}
+	}
+	return false;
+}
+
+static bool apple_dart_serves_dcp(struct device_node *np)
+{
+	/*
+	 * Match display-subsystem and DCP/DCPEXT consumers even while staged
+	 * display bring-up (display-gate) still holds their DT status disabled
+	 * during early DART probe: their locked firmware-owned roots require
+	 * range/firmware TLB invalidation rather than v1.9 full-SID mediation.
+	 */
+	static const char *const compats[] = {
+		"apple,display-subsystem",
+		"apple,dcp",
+		"apple,dcpext",
+	};
+	struct of_phandle_args args;
+	unsigned int c;
+	bool match;
+	int i;
+
+	for (c = 0; c < ARRAY_SIZE(compats); c++) {
+		for_each_compatible_node_scoped(client, NULL, compats[c]) {
+			for (i = 0; !of_parse_phandle_with_args(client, "iommus",
+								"#iommu-cells",
+								i, &args); i++) {
+				match = args.np == np;
+				of_node_put(args.np);
+				if (match)
+					return true;
+			}
 		}
 	}
 	return false;
@@ -7585,8 +7622,10 @@ static int apple_dart_probe(struct platform_device *pdev)
 		dart->dcp_instance != NULL || dart->managed_sids != 0 ||
 		dart->cold_ane || dart->v27_provider ||
 		apple_dart_display_scanout(dev->of_node) ||
+		apple_dart_serves_dcp(dev->of_node) ||
 		of_property_present(dev->of_node, "apple,bypass-sids") ||
 		of_property_present(dev->of_node, "apple,bypass-handoff-streams") ||
+		of_property_present(dev->of_node, "apple,remap-streams") ||
 		of_property_present(dev->of_node, "apple,retain-translation") ||
 		apple_dart_has_live_rtkit_client(dev->of_node);
 
@@ -7630,6 +7669,10 @@ static int apple_dart_probe(struct platform_device *pdev)
 							     &res);
 	if (IS_ERR(dart->regs))
 		return PTR_ERR(dart->regs);
+
+	if (res && resource_size(res) >= 0x4000 && !dart->gl2_unmediated)
+		apple_gl2_dma_mmio_bind_va(res->start, resource_size(res),
+					   dart->regs);
 
 	if (resource_size(res) < 0x4000) {
 		dev_err(dev, "MMIO region too small (%pr)\n", res);

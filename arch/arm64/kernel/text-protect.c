@@ -17,6 +17,8 @@
 #include <linux/math.h>
 #include <linux/mutex.h>
 #include <linux/printk.h>
+#include <linux/rcupdate.h>
+#include <linux/smp.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 
@@ -288,6 +290,17 @@ int arm64_text_protect_register_ops(const struct arm64_text_protect_ops *ops)
 	return 0;
 }
 
+void arm64_text_protect_unregister_ops(const struct arm64_text_protect_ops *ops)
+{
+	if (!ops || READ_ONCE(active_ops) != ops)
+		return;
+
+	static_branch_disable(&arm64_text_protect_key);
+	synchronize_rcu();
+	kick_all_cpus_sync();
+	cmpxchg(&active_ops, ops, NULL);
+}
+
 int arm64_text_protect_enable_scan(const struct arm64_insn_table *const *tables,
 				   size_t nr_tables, u32 enforce_mask,
 				   u32 report_mask)
@@ -405,6 +418,15 @@ int __arm64_text_protect_prepare_exec(unsigned long addr, size_t len)
 	return ret;
 }
 
+void __arm64_text_protect_revoke_exec(unsigned long addr, size_t len)
+{
+	const struct arm64_text_protect_ops *ops = READ_ONCE(active_ops);
+
+	if (!ops || !ops->revoke_exec || !len)
+		return;
+	ops->revoke_exec(addr, len);
+}
+
 int __arm64_text_protect_check_exec_phys(phys_addr_t phys, size_t len)
 {
 	const struct arm64_text_protect_ops *ops = READ_ONCE(active_ops);
@@ -415,6 +437,13 @@ int __arm64_text_protect_check_exec_phys(phys_addr_t phys, size_t len)
 	ret = ops->check_exec_phys(phys, len);
 	tp_stat_exec(ret, len);
 	return ret;
+}
+
+bool arm64_text_protect_refusal_is_fatal(void)
+{
+	const struct arm64_text_protect_ops *ops = READ_ONCE(active_ops);
+
+	return !ops || !ops->allow_refused_alternatives;
 }
 
 #ifdef CONFIG_ARM64_TEXT_PROTECT_DEBUGFS

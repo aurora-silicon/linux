@@ -17,6 +17,7 @@
 #include <asm/insn.h>
 #include <asm/module.h>
 #include <asm/sections.h>
+#include <asm/text-protect.h>
 #include <asm/vdso.h>
 #include <linux/stop_machine.h>
 
@@ -139,6 +140,25 @@ static noinstr void clean_dcache_range_nopatch(u64 start, u64 end)
 	} while (cur += d_size, cur < end);
 }
 
+static bool is_kernel_image_text(unsigned long addr)
+{
+	if (addr >= (unsigned long)_stext && addr < (unsigned long)_etext)
+		return true;
+
+	/*
+	 * Cover the full [__inittext_begin, __inittext_end) mapping rather
+	 * than only core_kernel_text() ([_sinittext, _einittext)): sections
+	 * such as .init.boot.text and .exit.text are mapped alongside init
+	 * text and share its read-only linear alias until free_initmem().
+	 */
+	if (system_state < SYSTEM_FREEING_INITMEM &&
+	    addr >= (unsigned long)__inittext_begin &&
+	    addr < (unsigned long)__inittext_end)
+		return true;
+
+	return false;
+}
+
 static int __apply_alternatives(const struct alt_region *region,
 				bool is_module,
 				unsigned long *cpucap_mask)
@@ -146,6 +166,12 @@ static int __apply_alternatives(const struct alt_region *region,
 	struct alt_instr *alt;
 	__le32 *origptr, *updptr;
 	alternative_cb_t alt_cb;
+	bool need_icache_inval = false;
+	unsigned int refused = 0;
+	int first_err = 0;
+	DECLARE_BITMAP(refused_caps, ARM64_NCAPS);
+
+	bitmap_zero(refused_caps, ARM64_NCAPS);
 
 	for (alt = region->begin; alt < region->end; alt++) {
 		int nr_inst;
@@ -174,11 +200,48 @@ static int __apply_alternatives(const struct alt_region *region,
 			alt_cb = patch_alternative;
 		}
 
+		if (!is_module && nr_inst > 0 && arm64_text_protect_enabled() &&
+		    is_kernel_image_text((unsigned long)origptr)) {
+			__le32 buf[64];
+			size_t len = (size_t)nr_inst * AARCH64_INSN_SIZE;
+			int ret;
+
+			BUG_ON(nr_inst > ARRAY_SIZE(buf));
+			memcpy(buf, origptr, len);
+			alt_cb(alt, origptr, buf, nr_inst);
+			if (!memcmp(buf, origptr, len))
+				continue;
+
+			ret = arm64_text_protect_copy_insn(origptr, buf, len);
+			if (ret < 0) {
+				if (arm64_text_protect_refusal_is_fatal())
+					panic("arm64: text-protect refused alternative at %pS (cap=%d, rc=%d)",
+					      origptr, cap, ret);
+				if (!first_err)
+					first_err = ret;
+				refused++;
+				__set_bit(cap, refused_caps);
+				if (refused <= 8)
+					pr_err("text-protect refused alternative at %pS (cap=%d, rc=%d); skipping site\n",
+					       origptr, cap, ret);
+				continue;
+			}
+			if (ret == ARM64_TEXT_PROTECT_HANDLED)
+				continue;
+
+			memcpy(updptr, buf, len);
+			clean_dcache_range_nopatch((u64)origptr,
+						   (u64)(origptr + nr_inst));
+			need_icache_inval = true;
+			continue;
+		}
+
 		alt_cb(alt, origptr, updptr, nr_inst);
 
 		if (!is_module) {
 			clean_dcache_range_nopatch((u64)origptr,
 						   (u64)(origptr + nr_inst));
+			need_icache_inval = true;
 		}
 	}
 
@@ -187,17 +250,25 @@ static int __apply_alternatives(const struct alt_region *region,
 	 * flush_module_icache().
 	 */
 	if (!is_module) {
-		dsb(ish);
-		icache_inval_all_pou();
-		isb();
+		if (need_icache_inval) {
+			dsb(ish);
+			icache_inval_all_pou();
+			isb();
+		}
 
 		bitmap_or(applied_alternatives, applied_alternatives,
 			  cpucap_mask, ARM64_NCAPS);
 		bitmap_and(applied_alternatives, applied_alternatives,
 			   system_cpucaps, ARM64_NCAPS);
+		bitmap_andnot(applied_alternatives, applied_alternatives,
+			      refused_caps, ARM64_NCAPS);
 	}
 
-	return 0;
+	if (refused)
+		pr_err("%u alternative(s) refused by text-protect (first rc=%d); remaining alternatives applied\n",
+		       refused, first_err);
+
+	return first_err;
 }
 
 static void __init apply_alternatives_vdso(void)

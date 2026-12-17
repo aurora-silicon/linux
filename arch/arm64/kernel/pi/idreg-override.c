@@ -272,6 +272,10 @@ static const struct ftr_set_desc sw_features __prel64_initconst = {
 		FIELD("rodataoff", ARM64_SW_FEATURE_OVERRIDE_RODATA_OFF, NULL),
 		FIELD("notblattr", ARM64_SW_FEATURE_OVERRIDE_NO_TABLE_ATTRS, NULL),
 		FIELD("nocontpte", ARM64_SW_FEATURE_OVERRIDE_NO_CONT_PTE, NULL),
+		FIELD("nopmdblk", ARM64_SW_FEATURE_OVERRIDE_NO_PMD_BLOCK, NULL),
+		FIELD("nopudblk", ARM64_SW_FEATURE_OVERRIDE_NO_PUD_BLOCK, NULL),
+		FIELD("pgszpgd", ARM64_SW_FEATURE_OVERRIDE_PAGE_SIZED_PGD, NULL),
+		FIELD("rsvva", ARM64_SW_FEATURE_OVERRIDE_RESERVE_VA, NULL),
 		{}
 	},
 };
@@ -315,6 +319,10 @@ static const struct {
 	{ "arm64.nompam",		"id_aa64pfr0.mpam=0 id_aa64pfr1.mpam_frac=0" },
 	{ "arm64.no_table_attrs",	"arm64_sw.notblattr=1" },
 	{ "arm64.no_cont_pte",		"arm64_sw.nocontpte=1" },
+	{ "arm64.no_pmd_block",		"arm64_sw.nopmdblk=1" },
+	{ "arm64.no_pud_block",		"arm64_sw.nopudblk=1" },
+	{ "arm64.page_sized_pgd",	"arm64_sw.pgszpgd=1" },
+	{ "arm64.pgtable_reserve_va",	"arm64_sw.rsvva=1" },
 #ifdef CONFIG_ARM64_APPLE_PTMON
 	{ "apple_ptmon=audit_strict",
 	  "arm64_sw.notblattr=1 arm64_sw.nocontpte=1"		   },
@@ -519,6 +527,7 @@ void __init init_feature_override(u64 boot_status, const void *fdt,
 	static const char nosme[] __initconst = "arm64.nosme";
 	struct arm64_ftr_override *override;
 	const struct ftr_set_desc *reg;
+	const char *pgtable_ov;
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(regs); i++) {
@@ -538,6 +547,10 @@ void __init init_feature_override(u64 boot_status, const void *fdt,
 
 	if (apple_sme_without_sve(fdt))
 		__parse_cmdline(nosme, true);
+
+	pgtable_ov = pi_platform_pgtable_overrides(fdt, chosen);
+	if (pgtable_ov)
+		__parse_cmdline(pgtable_ov, true);
 
 	for (i = 0; i < ARRAY_SIZE(regs); i++) {
 		reg = prel64_pointer(regs[i].reg);

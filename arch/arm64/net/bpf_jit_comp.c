@@ -2375,9 +2375,16 @@ out_free_hdr:
 		prog->jited_len = 0;
 	}
 	if (header) {
-		bpf_arch_text_copy(&ro_header->size, &header->size,
-				   sizeof(header->size));
-		bpf_jit_binary_pack_free(ro_header, header);
+		if (IS_ERR(bpf_arch_text_copy(&ro_header->size, &header->size,
+					      sizeof(header->size)))) {
+			u32 size = header->size;
+
+			bpf_prog_pack_free(ro_header, size);
+			kvfree(header);
+			bpf_jit_uncharge_modmem(size);
+		} else {
+			bpf_jit_binary_pack_free(ro_header, header);
+		}
 	}
 	goto out_off;
 }
@@ -3388,12 +3395,21 @@ void bpf_jit_free(struct bpf_prog *prog)
 		 * before freeing it.
 		 */
 		if (jit_data) {
-			bpf_jit_binary_pack_finalize(jit_data->ro_header, jit_data->header);
+			/*
+			 * If finalize fails, it has already freed ro_header
+			 * and header and uncharged modmem.
+			 */
+			if (bpf_jit_binary_pack_finalize(jit_data->ro_header,
+							 jit_data->header)) {
+				kfree(jit_data);
+				goto free_priv_stack;
+			}
 			kfree(jit_data);
 		}
 		prog->bpf_func = (void *)prog->bpf_func - cfi_get_offset();
 		hdr = bpf_jit_binary_pack_hdr(prog);
 		bpf_jit_binary_pack_free(hdr, NULL);
+free_priv_stack:
 		priv_stack_ptr = prog->aux->priv_stack_ptr;
 		if (priv_stack_ptr) {
 			priv_stack_alloc_sz = round_up(prog->aux->stack_depth, 16) +

@@ -132,6 +132,8 @@ struct apple_gl2_ret apple_gl2_call_arm_cpu(u64 op, u64 arm_flags);
 int apple_gl2_map_carveout(phys_addr_t phys_base, unsigned long *va_out);
 unsigned long apple_gl2_get_va_base(void);
 int apple_gl2_setup_boot_cpu(u64 lock_mode);
+void apple_gl2_gxf_hold_enable(void);
+void apple_gl2_gxf_release_enable(void);
 void apple_gl2_set_gxf_armed(void);
 bool apple_gl2_is_gxf_armed(void);
 #else

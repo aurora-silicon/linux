@@ -62,6 +62,16 @@ struct task_struct;
  */
 #define ARM64_VMSA_CAP_NO_TTBR1_REPLACE	BIT(4)
 
+/**
+ * ARM64_VMSA_CAP_NO_HW_DBM - Suppress hardware dirty-bit management (TCR.HD)
+ *
+ * When declared in struct arm64_vmsa_ops.caps, cpu_enable_hw_dbm() does not
+ * set TCR_EL1.HD even on CPUs reporting FEAT_HAFDBS >= 2. Required by
+ * page-table-enforcing backends whose permission encoding or read-only table
+ * invariants are incompatible with autonomous hardware clears of PTE AP[2].
+ */
+#define ARM64_VMSA_CAP_NO_HW_DBM	BIT(5)
+
 #ifdef CONFIG_ARM64_VMSA_OPS
 
 /**
@@ -166,10 +176,15 @@ struct arm64_vmsa_ops {
 	int (*cpu_boot_prepare)(unsigned int cpu,
 				const struct arm64_vmsa_cpu_init *init);
 	void (*cpu_boot_timeout)(unsigned int cpu);
+	int (*cpu_suspend_prepare)(unsigned int cpu,
+				   const struct arm64_vmsa_cpu_init *init);
+	int (*cpu_suspend_enter)(unsigned long flags);
+	void (*cpu_suspend_exit)(void);
 };
 
 DECLARE_STATIC_KEY_FALSE(arm64_vmsa_ops_active);
 DECLARE_STATIC_KEY_FALSE(arm64_vmsa_no_user_cnp);
+DECLARE_STATIC_KEY_FALSE(arm64_vmsa_no_hw_dbm);
 
 int arm64_vmsa_ops_register(const struct arm64_vmsa_ops *ops);
 void arm64_vmsa_ops_unregister(const struct arm64_vmsa_ops *ops);
@@ -177,11 +192,17 @@ bool arm64_vmsa_has_cap(unsigned long cap);
 unsigned int __arm64_vmsa_reserved_asid(void);
 int arm64_vmsa_prepare_cpu_boot(unsigned int cpu, struct task_struct *idle);
 void arm64_vmsa_cpu_boot_timeout(unsigned int cpu);
+int arm64_vmsa_prepare_cpu_suspend(unsigned int cpu);
+int arm64_vmsa_cpu_suspend_enter(unsigned long flags);
+void arm64_vmsa_cpu_suspend_exit(void);
 void arm64_asid_sync_reserved(void);
 
 asmlinkage void secondary_entry_vmsa_ready(struct task_struct *idle,
 					   unsigned long boot_mode);
 asmlinkage void secondary_start_kernel_vmsa_ready(void);
+asmlinkage void cpu_resume_vmsa_ready(void);
+asmlinkage void cpu_do_resume_vmsa_sysregs(u64 saved_tcr, u64 saved_sctlr,
+					   u64 saved_tcr2);
 
 void arm64_vmsa_direct_switch_user_root(phys_addr_t pgd_phys,
 					unsigned long asid, bool cnp);
@@ -215,6 +236,17 @@ void __arm64_vmsa_mair_clear_set(u64 clear, u64 set);
 static __always_inline bool arm64_vmsa_user_cnp_allowed(void)
 {
 	return !static_branch_unlikely(&arm64_vmsa_no_user_cnp);
+}
+
+/**
+ * arm64_vmsa_hw_dbm_disabled() - Check if hardware DBM is suppressed by backend
+ *
+ * Return: true if an active backend declares ARM64_VMSA_CAP_NO_HW_DBM,
+ * false otherwise.
+ */
+static __always_inline bool arm64_vmsa_hw_dbm_disabled(void)
+{
+	return static_branch_unlikely(&arm64_vmsa_no_hw_dbm);
 }
 
 /**
@@ -342,7 +374,7 @@ static __always_inline void vmsa_tcr2_clear_set(u64 clear, u64 set)
 		__arm64_vmsa_tcr2_clear_set(clear, set);
 		return;
 	}
-	sysreg_clear_set(REG_TCR2_EL1, clear, set);
+	arm64_vmsa_direct_tcr2_clear_set(clear, set);
 }
 
 /**
@@ -381,9 +413,28 @@ static __always_inline void arm64_vmsa_cpu_boot_timeout(unsigned int cpu)
 {
 }
 
+static __always_inline int arm64_vmsa_prepare_cpu_suspend(unsigned int cpu)
+{
+	return 0;
+}
+
+static __always_inline int arm64_vmsa_cpu_suspend_enter(unsigned long flags)
+{
+	return 0;
+}
+
+static __always_inline void arm64_vmsa_cpu_suspend_exit(void)
+{
+}
+
 static __always_inline bool arm64_vmsa_user_cnp_allowed(void)
 {
 	return true;
+}
+
+static __always_inline bool arm64_vmsa_hw_dbm_disabled(void)
+{
+	return false;
 }
 
 static __always_inline bool vmsa_try_switch_user_root(phys_addr_t pgd_phys,

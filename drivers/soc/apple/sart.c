@@ -280,6 +280,10 @@ static int apple_sart_probe(struct platform_device *pdev)
 	if (IS_ERR(sart->regs))
 		return PTR_ERR(sart->regs);
 
+	if (apple_gl2_dma_sart_active() && res)
+		apple_gl2_dma_mmio_bind_va(res->start, resource_size(res),
+					   sart->regs);
+
 	for (i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
 		u8 flags;
 		size_t size;

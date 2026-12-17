@@ -36,31 +36,55 @@
 #include <asm/fixmap.h>
 #include <asm/pgtable-hooks.h>
 #include <asm/por.h>
+#include <asm/vmsa_ops.h>
 #include <linux/mmdebug.h>
 #include <linux/mm_types.h>
 #include <linux/sched.h>
 #include <linux/page_table_check.h>
 
 #ifdef CONFIG_ARM64_PGTABLE_WRITE_HOOKS
+#ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
+#define __arm64_pgtable_frag_flags(__pt)				\
+	(test_bit(PT_fragmented, &(__pt)->pt_flags.f) ?			\
+		((__pt)->pt_frag_shift == 12 ? ARM64_PGTABLE_ALLOC_4K :	\
+		 (__pt)->pt_frag_shift == 16 ? ARM64_PGTABLE_ALLOC_64K : 0U) : 0U)
+#else
+#define __arm64_pgtable_frag_flags(__pt)	0U
+#endif
+
 #define arch_pagetable_ctor(pt, level)					\
 	do {								\
 		struct ptdesc *__pt = (pt);				\
 									\
-		if (arm64_pgtable_write_hooks_enabled())		\
+		if (arm64_pgtable_write_hooks_enabled()) {		\
+			unsigned int __flags =				\
+				__arm64_pgtable_frag_flags(__pt);	\
+			if (ptdesc_test_kernel(__pt))			\
+				__flags |= ARM64_PGTABLE_ALLOC_KERNEL;	\
+			if ((level) == PGTABLE_LEVEL_PGD)		\
+				__flags |= ARM64_PGTABLE_ALLOC_ROOT;	\
 			__arm64_pgtable_page_alloc(			\
 				page_to_phys(ptdesc_page(__pt)),	\
 				folio_order(ptdesc_folio(__pt)),	\
-				arm64_pgtable_level_from_generic(level)); \
+				arm64_pgtable_level_from_generic(level),\
+				__flags);				\
+		}							\
 	} while (0)
 
 #define arch_pagetable_dtor(pt)						\
 	do {								\
 		struct ptdesc *__pt = (pt);				\
 									\
-		if (arm64_pgtable_write_hooks_enabled())		\
+		if (arm64_pgtable_write_hooks_enabled()) {		\
+			unsigned int __flags =				\
+				__arm64_pgtable_frag_flags(__pt);	\
+			if (ptdesc_test_kernel(__pt))			\
+				__flags |= ARM64_PGTABLE_ALLOC_KERNEL;	\
 			__arm64_pgtable_page_free(			\
 				page_to_phys(ptdesc_page(__pt)),	\
-				folio_order(ptdesc_folio(__pt)));	\
+				folio_order(ptdesc_folio(__pt)),	\
+				__flags);				\
+		}							\
 	} while (0)
 
 #define kernel_pte_init kernel_pte_init
@@ -68,7 +92,8 @@ static inline void kernel_pte_init(void *addr)
 {
 	if (arm64_pgtable_write_hooks_enabled())
 		__arm64_pgtable_page_alloc(__pa(addr), 0,
-					   ARM64_PGTABLE_LEVEL_L3);
+					   ARM64_PGTABLE_LEVEL_L3,
+					   ARM64_PGTABLE_ALLOC_KERNEL);
 }
 
 #define pmd_init pmd_init
@@ -76,7 +101,8 @@ static inline void pmd_init(void *addr)
 {
 	if (arm64_pgtable_write_hooks_enabled())
 		__arm64_pgtable_page_alloc(__pa(addr), 0,
-					   ARM64_PGTABLE_LEVEL_L2);
+					   ARM64_PGTABLE_LEVEL_L2,
+					   ARM64_PGTABLE_ALLOC_KERNEL);
 }
 
 #define pud_init pud_init
@@ -84,7 +110,8 @@ static inline void pud_init(void *addr)
 {
 	if (arm64_pgtable_write_hooks_enabled())
 		__arm64_pgtable_page_alloc(__pa(addr), 0,
-					   ARM64_PGTABLE_LEVEL_L1);
+					   ARM64_PGTABLE_LEVEL_L1,
+					   ARM64_PGTABLE_ALLOC_KERNEL);
 }
 
 #define p4d_init p4d_init
@@ -92,9 +119,16 @@ static inline void p4d_init(void *addr)
 {
 	if (arm64_pgtable_write_hooks_enabled())
 		__arm64_pgtable_page_alloc(__pa(addr), 0,
-					   ARM64_PGTABLE_LEVEL_L0);
+					   ARM64_PGTABLE_LEVEL_L0,
+					   ARM64_PGTABLE_ALLOC_KERNEL);
 }
 #endif /* CONFIG_ARM64_PGTABLE_WRITE_HOOKS */
+
+static inline pgprot_t arm64_fixmap_pgtable_prot(void)
+{
+	return arm64_pgtable_ro_tables() ?
+		FIXMAP_PAGE_RO : FIXMAP_PAGE_NORMAL;
+}
 
 static inline void emit_pte_barriers(void)
 {
@@ -981,7 +1015,7 @@ static inline unsigned long pmd_page_vaddr(pmd_t pmd)
 /* Find an entry in the third-level page table. */
 #define pte_offset_phys(dir,addr)	(pmd_page_paddr(READ_ONCE(*(dir))) + pte_index(addr) * sizeof(pte_t))
 
-#define pte_set_fixmap(addr)		((pte_t *)set_fixmap_offset(FIX_PTE, addr))
+#define pte_set_fixmap(addr)		((pte_t *)__set_fixmap_offset(FIX_PTE, addr, arm64_fixmap_pgtable_prot()))
 #define pte_set_fixmap_offset(pmd, addr)	pte_set_fixmap(pte_offset_phys(pmd, addr))
 #define pte_clear_fixmap()		clear_fixmap(FIX_PTE)
 
@@ -1046,7 +1080,7 @@ static inline pmd_t *pud_pgtable(pud_t pud)
 /* Find an entry in the second-level page table. */
 #define pmd_offset_phys(dir, addr)	(pud_page_paddr(READ_ONCE(*(dir))) + pmd_index(addr) * sizeof(pmd_t))
 
-#define pmd_set_fixmap(addr)		((pmd_t *)set_fixmap_offset(FIX_PMD, addr))
+#define pmd_set_fixmap(addr)		((pmd_t *)__set_fixmap_offset(FIX_PMD, addr, arm64_fixmap_pgtable_prot()))
 #define pmd_set_fixmap_offset(pud, addr)	pmd_set_fixmap(pmd_offset_phys(pud, addr))
 #define pmd_clear_fixmap()		clear_fixmap(FIX_PMD)
 
@@ -1166,7 +1200,8 @@ static inline pud_t *pud_set_fixmap(unsigned long addr)
 {
 	if (!pgtable_l4_enabled())
 		return NULL;
-	return (pud_t *)set_fixmap_offset(FIX_PUD, addr);
+	return (pud_t *)__set_fixmap_offset(FIX_PUD, addr,
+					    arm64_fixmap_pgtable_prot());
 }
 
 static inline pud_t *pud_set_fixmap_offset(p4d_t *p4dp, unsigned long addr)
@@ -1289,7 +1324,8 @@ static inline p4d_t *p4d_set_fixmap(unsigned long addr)
 {
 	if (!pgtable_l5_enabled())
 		return NULL;
-	return (p4d_t *)set_fixmap_offset(FIX_P4D, addr);
+	return (p4d_t *)__set_fixmap_offset(FIX_P4D, addr,
+					    arm64_fixmap_pgtable_prot());
 }
 
 static inline p4d_t *p4d_set_fixmap_offset(pgd_t *pgdp, unsigned long addr)
@@ -1357,7 +1393,7 @@ p4d_t *p4d_offset_lockless_folded(pgd_t *pgdp, pgd_t pgd, unsigned long addr)
 #define pgd_ERROR(e)	\
 	pr_err("%s:%d: bad pgd %016llx.\n", __FILE__, __LINE__, pgd_val(e))
 
-#define pgd_set_fixmap(addr)	((pgd_t *)set_fixmap_offset(FIX_PGD, addr))
+#define pgd_set_fixmap(addr)	((pgd_t *)__set_fixmap_offset(FIX_PGD, addr, arm64_fixmap_pgtable_prot()))
 #define pgd_clear_fixmap()	clear_fixmap(FIX_PGD)
 
 static inline pte_t pte_modify(pte_t pte, pgprot_t newprot)
@@ -1581,6 +1617,46 @@ static inline pte_t __get_and_clear_full_ptes(struct mm_struct *mm,
 				unsigned int nr, int full)
 {
 	pte_t pte, tmp_pte;
+
+	if (arm64_pgtable_write_batch_enabled() && is_lazy_mmu_mode_active() &&
+	    (arm64_vmsa_hw_dbm_disabled() || !(read_sysreg(tcr_el1) & TCR_HD))) {
+		bool hw_af = IS_ENABLED(CONFIG_ARM64_HW_AFDBM);
+		bool can_defer = true;
+		unsigned int i;
+
+		pte = __ptep_get(ptep);
+		if ((pte_val(pte) & PTE_CONT) ||
+		    (hw_af && (pte_val(pte) & PTE_VALID) &&
+		     !(pte_val(pte) & PTE_AF))) {
+			can_defer = false;
+		} else {
+			for (i = 1; i < nr; i++) {
+				tmp_pte = __ptep_get(ptep + i);
+				if ((pte_val(tmp_pte) & PTE_CONT) ||
+				    (hw_af && (pte_val(tmp_pte) & PTE_VALID) &&
+				     !(pte_val(tmp_pte) & PTE_AF))) {
+					can_defer = false;
+					break;
+				}
+				if (pte_dirty(tmp_pte))
+					pte = pte_mkdirty(pte);
+				if (pte_young(tmp_pte))
+					pte = pte_mkyoung(pte);
+			}
+		}
+
+		if (can_defer) {
+			if (IS_ENABLED(CONFIG_PAGE_TABLE_CHECK)) {
+				for (i = 0; i < nr; i++)
+					page_table_check_pte_clear(mm,
+						addr + i * mm_page_size(mm),
+						__ptep_get(ptep + i));
+			}
+			__arm64_pgtable_write_range(&pte_val(*ptep), 0, 0, nr,
+						    ARM64_PGTABLE_LEVEL_L3);
+			return pte;
+		}
+	}
 
 	if (nr > 1 && arm64_pgtable_write_hooks_enabled()) {
 		if (IS_ENABLED(CONFIG_PAGE_TABLE_CHECK)) {
@@ -2226,6 +2302,12 @@ static inline void clear_young_dirty_ptes(struct vm_area_struct *vma,
 static __always_inline bool arch_can_batch_clear_ptes(void)
 {
 	return arm64_pgtable_clear_batch_enabled();
+}
+
+#define arch_wants_lazy_mmu_filemap arch_wants_lazy_mmu_filemap
+static __always_inline bool arch_wants_lazy_mmu_filemap(void)
+{
+	return arm64_pgtable_write_batch_enabled();
 }
 
 #define get_and_clear_full_ptes_batch get_and_clear_full_ptes_batch

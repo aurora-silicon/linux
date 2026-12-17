@@ -20,6 +20,7 @@
 #include <linux/processor.h>
 #include <asm/smp_plat.h>
 #include <asm/suspend.h>
+#include <asm/vmsa_ops.h>
 
 /*
  * This is allocated by cpu_suspend_init(), and used to store a pointer to
@@ -43,11 +44,44 @@ void __init cpu_suspend_set_dbg_restorer(int (*hw_bp_restore)(unsigned int))
 	hw_breakpoint_restore = hw_bp_restore;
 }
 
+#ifdef CONFIG_ARM64_VMSA_OPS
+asmlinkage void notrace cpu_do_resume_vmsa_sysregs(u64 saved_tcr,
+						   u64 saved_sctlr,
+						   u64 saved_tcr2)
+{
+	u64 cur_tcr = read_sysreg(tcr_el1);
+	u64 keep_tcr = TCR_EL1_T0SZ_MASK | TCR_EPD0_MASK;
+	u64 want_tcr, cur_sctlr;
+
+#ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
+	keep_tcr |= TCR_EL1_TG0_MASK;
+#endif
+	want_tcr = (saved_tcr & ~keep_tcr) | (cur_tcr & keep_tcr);
+	if (want_tcr != cur_tcr)
+		vmsa_tcr_clear_set(cur_tcr & ~want_tcr, want_tcr & ~cur_tcr);
+
+	if (alternative_has_cap_unlikely(ARM64_HAS_TCR2)) {
+		u64 cur_tcr2 = read_sysreg_s(SYS_TCR2_EL1);
+
+		if (saved_tcr2 != cur_tcr2)
+			vmsa_tcr2_clear_set(cur_tcr2 & ~saved_tcr2,
+					    saved_tcr2 & ~cur_tcr2);
+	}
+
+	cur_sctlr = read_sysreg(sctlr_el1);
+	if (saved_sctlr != cur_sctlr)
+		vmsa_sctlr_clear_set(cur_sctlr & ~saved_sctlr,
+				     saved_sctlr & ~cur_sctlr);
+	isb();
+}
+#endif
+
 void notrace __cpu_suspend_exit(void)
 {
 	unsigned int cpu = smp_processor_id();
 
 	mte_suspend_exit();
+	arm64_vmsa_cpu_suspend_exit();
 
 	/*
 	 * We are resuming from reset with the idmap active in TTBR0_EL1.
@@ -57,7 +91,8 @@ void notrace __cpu_suspend_exit(void)
 	cpu_uninstall_idmap();
 
 	/* Restore CnP bit in TTBR1_EL1 */
-	if (system_supports_cnp())
+	if (system_supports_cnp() &&
+	    !arm64_vmsa_has_cap(ARM64_VMSA_CAP_NO_TTBR1_REPLACE))
 		cpu_enable_swapper_cnp();
 
 	/*

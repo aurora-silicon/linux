@@ -3927,6 +3927,8 @@ static vm_fault_t filemap_map_user_pages(struct vm_fault *vmf,
 	vm_fault_t ret = 0;
 	unsigned short miss = 0, saved;
 
+	bool use_lazy;
+
 	rcu_read_lock();
 	folio = next_uptodate_folio(&xas, mapping, last);
 	if (!folio)
@@ -3940,6 +3942,9 @@ static vm_fault_t filemap_map_user_pages(struct vm_fault *vmf,
 		folio_put(folio);
 		goto out;
 	}
+	use_lazy = arch_wants_lazy_mmu_filemap();
+	if (use_lazy)
+		lazy_mmu_mode_enable();
 	do {
 		ret |= map_file_user_pages(vmf, folio, first, last, false);
 		if (!folio_test_workingset(folio))
@@ -3948,6 +3953,8 @@ static vm_fault_t filemap_map_user_pages(struct vm_fault *vmf,
 		folio_unlock(folio);
 		folio_put(folio);
 	} while ((folio = next_uptodate_folio(&xas, mapping, last)) != NULL);
+	if (use_lazy)
+		lazy_mmu_mode_disable();
 	pte_unmap_unlock(vmf->pte, vmf->ptl);
 	trace_mm_filemap_map_pages(mapping, first, last);
 out:
@@ -3971,6 +3978,7 @@ vm_fault_t filemap_map_pages(struct vm_fault *vmf,
 	vm_fault_t ret = 0;
 	unsigned long rss = 0;
 	unsigned int nr_pages = 0, folio_type;
+	bool use_lazy;
 
 #ifdef CONFIG_MM_SUBPAGE
 	if (mm_page_size(vma->vm_mm) != PAGE_SIZE)
@@ -4013,6 +4021,9 @@ vm_fault_t filemap_map_pages(struct vm_fault *vmf,
 	}
 
 	folio_type = mm_counter_file(folio);
+	use_lazy = arch_wants_lazy_mmu_filemap();
+	if (use_lazy)
+		lazy_mmu_mode_enable();
 	do {
 		unsigned long end;
 		vm_fault_t map_ret;
@@ -4060,6 +4071,8 @@ vm_fault_t filemap_map_pages(struct vm_fault *vmf,
 
 		folio_unlock(folio);
 	} while ((folio = next_uptodate_folio(&xas, mapping, end_pgoff)) != NULL);
+	if (use_lazy)
+		lazy_mmu_mode_disable();
 	add_mm_counter(vma->vm_mm, folio_type, rss);
 	pte_unmap_unlock(vmf->pte, vmf->ptl);
 	trace_mm_filemap_map_pages(mapping, start_pgoff, end_pgoff);

@@ -41,6 +41,7 @@ struct apple_gl2_dma_ops {
 	int (*dart_write_mmio32)(void __iomem *addr, u32 val);
 	int (*sart_register_mmio)(phys_addr_t pa_base, size_t size, u32 version_flag);
 	int (*sart_write_mmio32)(void __iomem *addr, u32 val);
+	void (*mmio_bind_va)(phys_addr_t pa_base, size_t size, void __iomem *va_base);
 	int (*dma_check_pa)(phys_addr_t pa, size_t size);
 };
 
@@ -82,6 +83,8 @@ int apple_gl2_dma_dart_write_mmio32(void __iomem *addr, u32 val);
 int apple_gl2_dma_sart_register_mmio(phys_addr_t pa_base, size_t size,
 				     u32 version_flag);
 int apple_gl2_dma_sart_write_mmio32(void __iomem *addr, u32 val);
+void apple_gl2_dma_mmio_bind_va(phys_addr_t pa_base, size_t size,
+				void __iomem *va_base);
 int apple_gl2_dma_check_pa(phys_addr_t pa, size_t size);
 
 static __always_inline int apple_gl2_dma_dart_writel(u32 val, void __iomem *addr)
@@ -174,6 +177,11 @@ static inline int apple_gl2_dma_sart_write_mmio32(void __iomem *addr, u32 val)
 {
 	writel(val, addr);
 	return 0;
+}
+
+static inline void apple_gl2_dma_mmio_bind_va(phys_addr_t pa_base, size_t size,
+					      void __iomem *va_base)
+{
 }
 
 static inline int apple_gl2_dma_check_pa(phys_addr_t pa, size_t size)

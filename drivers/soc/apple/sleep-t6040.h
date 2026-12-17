@@ -375,6 +375,15 @@ static void __iomem *t6040_ioremap_np(struct device *dev, phys_addr_t pa, size_t
 	return p;
 }
 
+static void __iomem *t6040_ioremap_np_ro(struct device *dev, phys_addr_t pa, size_t size)
+{
+	void __iomem *p = ioremap_prot(pa, size, pgprot_noncached(PAGE_KERNEL_RO));
+
+	if (!p || devm_add_action_or_reset(dev, t6040_iounmap, (void __force *)p))
+		return NULL;
+	return p;
+}
+
 /*
  * In the power-state check, a sub-block is on while its TARGET is not 0. A
  * pipe's CPU word never counts: it stays under automatic power gating (taking it out
@@ -1944,6 +1953,19 @@ static void __iomem *t6040_sleep_map_min(struct device *dev, const char *name, s
 	return t6040_ioremap_np(dev, res.start, resource_size(&res));
 }
 
+static void __iomem *t6040_sleep_map_min_ro(struct device *dev, const char *name, size_t min)
+{
+	struct device_node *np = dev->of_node;
+	struct resource res;
+	int index;
+
+	index = of_property_match_string(np, "reg-names", name);
+	if (index < 0 || of_address_to_resource(np, index, &res) || resource_size(&res) < min)
+		return NULL;
+
+	return t6040_ioremap_np_ro(dev, res.start, resource_size(&res));
+}
+
 static void __iomem *t6040_sleep_map(struct device *dev, const char *name)
 {
 	return t6040_sleep_map_min(dev, name, 0);
@@ -2133,7 +2155,8 @@ static int t6040_sleep_map_regs(struct apple_sleep *c)
 			return ret;
 	}
 	t6040_sleep_map_apcie(s);
-	s->dcp_dart = t6040_sleep_map_min(dev, "disp-dart", 0x1000);
+	/* disp-dart is only polled for idle counts in t6040_dcp_dart_idle(). */
+	s->dcp_dart = t6040_sleep_map_min_ro(dev, "disp-dart", 0x1000);
 	s->disp_pwrgate = t6040_sleep_map_min(dev, "disp-pwrgate", 0x100);
 	s->pmc_dcp = t6040_sleep_map_min(dev, "pmc-dcp", PMC_DCP_SIZE);
 	s->pmc_bwr = t6040_sleep_map_min(dev, "pmc-bwr", 0x10);

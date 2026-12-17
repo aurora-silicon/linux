@@ -1198,6 +1198,19 @@ static void dart_test_gl2_direct_map_ro_rw(struct kunit *test)
 	preempt_enable();
 	KUNIT_EXPECT_EQ(test, rc, 0);
 
+	/* IRQ-disabled spinlock context (matches GFP_ATOMIC under spin_lock_irqsave). */
+	{
+		DEFINE_SPINLOCK(irq_lock);
+		unsigned long flags;
+
+		spin_lock_irqsave(&irq_lock, flags);
+		rc = set_direct_map_ro_range((unsigned long)tbl, SZ_16K);
+		if (!rc)
+			rc = set_direct_map_rw_range((unsigned long)tbl, SZ_16K);
+		spin_unlock_irqrestore(&irq_lock, flags);
+		KUNIT_EXPECT_EQ(test, rc, 0);
+	}
+
 	iommu_free_pages(tbl);
 }
 #endif

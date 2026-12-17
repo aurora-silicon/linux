@@ -90,6 +90,7 @@
 #include <dt-bindings/gpio/gpio.h>
 #include <asm/arch_timer.h>
 #include <asm/apple_gl2_ptmon.h>
+#include <asm/vmsa_ops.h>
 #include <asm/barrier.h>
 #include <asm/cpu_ops.h>
 #include <asm/cputype.h>
@@ -1068,6 +1069,9 @@ struct apple_sleep {
 	void __iomem *dvfm[SLEEP_CLUSTERS];
 	struct aura_s2r_mailbox *mbox;
 	u64 mbox_pa;
+	u64 boot_mpidr;
+	/* True when Aura uses /chosen/aurora,s2r-method = "aurora,gl2-ptmon". */
+	bool ptmon_s2r;
 	/* After a resume from disk: no mailbox of this boot, so no deep sleep */
 	bool mbox_lost;
 
@@ -2580,6 +2584,49 @@ static int apple_sleep_coprocs_check(struct apple_sleep *s)
 	return 0;
 }
 
+static int sleep_cpus_set_power_ops(struct apple_sleep *s,
+				    const struct spin_table_power_ops *ops)
+{
+	return s->ptmon_s2r ? apple_gl2_ptmon_set_power_ops(ops) :
+	       spin_table_set_power_ops(ops);
+}
+
+static int sleep_cpus_hold_parked(struct apple_sleep *s)
+{
+	return s->ptmon_s2r ? apple_gl2_ptmon_hold_parked() :
+	       spin_table_hold_parked();
+}
+
+static void sleep_cpus_unhold_parked(struct apple_sleep *s)
+{
+	if (s->ptmon_s2r)
+		apple_gl2_ptmon_unhold_parked();
+	else
+		spin_table_unhold_parked();
+}
+
+static int sleep_cpus_stop_parked(struct apple_sleep *s)
+{
+	return s->ptmon_s2r ? apple_gl2_ptmon_stop_parked() :
+	       spin_table_stop_parked();
+}
+
+static void sleep_cpus_release_stopped(struct apple_sleep *s)
+{
+	if (s->ptmon_s2r)
+		apple_gl2_ptmon_release_stopped();
+	else
+		spin_table_release_stopped();
+}
+
+static void sleep_cpus_stop_finished(struct apple_sleep *s)
+{
+	if (s->ptmon_s2r)
+		apple_gl2_ptmon_stop_finished();
+	else
+		spin_table_stop_finished();
+}
+
 /*
  * The other cores stop at the commit, and one left awake there keeps the engine waiting
  * until WD2 resets the SoC. Each answers here, before the display goes off, and waits for the
@@ -2587,12 +2634,24 @@ static int apple_sleep_coprocs_check(struct apple_sleep *s)
  */
 static int apple_sleep_cpus_hold(struct apple_sleep *s)
 {
-	int ret = spin_table_hold_parked();
+	int ret = sleep_cpus_hold_parked(s);
 
-	if (ret)
+	if (ret) {
 		dev_err(s->dev, "refused: a CPU didn't answer the hold: %d\n", ret);
+		return ret;
+	}
+	if (s->ptmon_s2r) {
+		ret = arm64_vmsa_prepare_cpu_suspend(0);
+		if (ret) {
+			dev_err(s->dev,
+				"refused: VMSA boot-CPU suspend prepare failed: %d\n",
+				ret);
+			sleep_cpus_unhold_parked(s);
+			return ret;
+		}
+	}
 
-	return ret;
+	return 0;
 }
 
 /* A nonzero result must mean no SLEEP was sent; post-send errors are fatal. */
@@ -4677,7 +4736,7 @@ static int apple_sleep_refuse(struct apple_sleep *s)
 	}
 
 	if (num_online_cpus() != 1 ||
-	    (read_cpuid_mpidr() & MPIDR_HWID_BITMASK) != s->mbox->boot_mpidr) {
+	    (read_cpuid_mpidr() & MPIDR_HWID_BITMASK) != s->boot_mpidr) {
 		dev_err(s->dev, "refused: wrong CPU, or other CPUs online\n");
 		refused = true;
 	}
@@ -7227,12 +7286,13 @@ static int apple_sleep_commit(unsigned long unused)
 	early = s->soc->early_cpu_wfi && READ_ONCE(sleep_early_wfi);
 	if (early) {
 		/* Released before the stop: each core goes from its stop bit to its deep WFI. */
-		spin_table_pen_deep_el1(s->soc->pen_deep && is_kernel_in_hyp_mode() &&
-					(s->soc->el1_wfi || READ_ONCE(sleep_el1_wfi) >= 2));
-		spin_table_release_stopped();
+		if (!s->ptmon_s2r)
+			spin_table_pen_deep_el1(s->soc->pen_deep && is_kernel_in_hyp_mode() &&
+						(s->soc->el1_wfi || READ_ONCE(sleep_el1_wfi) >= 2));
+		sleep_cpus_release_stopped(s);
 	}
 	if (!s->soc->commit_stops_cpus)
-		s->cpus_stop_ret = spin_table_stop_parked();
+		s->cpus_stop_ret = sleep_cpus_stop_parked(s);
 	if (early)
 		udelay(SLEEP_EARLY_WFI_SETTLE_US);
 
@@ -7253,10 +7313,20 @@ static int apple_sleep_commit(unsigned long unused)
 		s->soc->ops->last_mile(s);
 	}
 
-	/* aura reads this with the MMU off. */
-	s->resumes_before = READ_ONCE(s->mbox->resumes);
-	WRITE_ONCE(s->mbox->resume_pa, __pa_symbol(s->soc->ops->resume));
-	dcache_clean_poc((unsigned long)s->mbox, (unsigned long)(s->mbox + 1));
+	if (s->ptmon_s2r) {
+		int vret = arm64_vmsa_prepare_cpu_suspend(0);
+
+		if (vret)
+			panic("apple-sleep: boot CPU suspend SET_CPU_START failed: %d", vret);
+		vret = arm64_vmsa_cpu_suspend_enter(0);
+		if (vret)
+			panic("apple-sleep: boot CPU PREPARE_SLEEP failed: %d", vret);
+	} else {
+		/* aura reads this with the MMU off. */
+		s->resumes_before = READ_ONCE(s->mbox->resumes);
+		WRITE_ONCE(s->mbox->resume_pa, __pa_symbol(s->soc->ops->resume));
+		dcache_clean_poc((unsigned long)s->mbox, (unsigned long)(s->mbox + 1));
+	}
 	if (s->soc->ops->pre_commit)
 		s->soc->ops->pre_commit(s);
 	dsb(sy);
@@ -7271,9 +7341,10 @@ static int apple_sleep_commit(unsigned long unused)
 
 	/* Each core's deep WFI comes after the commit, this one last. No SPMI from here on. */
 	if (!early) {
-		spin_table_pen_deep_el1(s->soc->pen_deep && is_kernel_in_hyp_mode() &&
-					(s->soc->el1_wfi || READ_ONCE(sleep_el1_wfi) >= 2));
-		spin_table_release_stopped();
+		if (!s->ptmon_s2r)
+			spin_table_pen_deep_el1(s->soc->pen_deep && is_kernel_in_hyp_mode() &&
+						(s->soc->el1_wfi || READ_ONCE(sleep_el1_wfi) >= 2));
+		sleep_cpus_release_stopped(s);
 	}
 	if (s->soc->boot_wfi_delay_ms)
 		mdelay(s->soc->boot_wfi_delay_ms);
@@ -7551,13 +7622,23 @@ static void apple_sleep_return(struct apple_sleep *s)
 	/* This core takes the AIC's IRQs, and a reset may have changed that. */
 	write_sysreg_s(s->siq_cfg, SYS_APL_SIQ_CFG_EL1);
 
-	spin_table_stop_finished();
+	/*
+	 * Under aurora,gl2-ptmon the monitor enters cpu_resume_vmsa_ready()
+	 * directly (skipping the MMU-off SoC resume stub that bumps WD2 from
+	 * 5 s to 60 s). Refresh WD2 immediately before waking the SoC.
+	 */
+	if (s->ptmon_s2r && !s->soc->no_wd2 && s->wdt)
+		apple_sleep_set_wd2(s, WDT_SUSPEND_SECS);
+
+	sleep_cpus_stop_finished(s);
 	s->soc->ops->aic_restore();
 
 	s->soc->ops->wake(s);
 
-	dcache_inval_poc((unsigned long)s->mbox, (unsigned long)(s->mbox + 1));
-	s->resumes_after = READ_ONCE(s->mbox->resumes);
+	if (s->mbox) {
+		dcache_inval_poc((unsigned long)s->mbox, (unsigned long)(s->mbox + 1));
+		s->resumes_after = READ_ONCE(s->mbox->resumes);
+	}
 
 	if (!s->soc->own_wake)
 		for (i = 0; i < s->soc->wake_words; i++)
@@ -7889,7 +7970,7 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 	}
 	if (ret) {
 		dev_dbg(s->dev, "refused before any commit coprocessor stop: %d\n", ret);
-		spin_table_unhold_parked();
+		sleep_cpus_unhold_parked(s);
 		apple_sleep_enter_cleanup(s);
 		return ret;
 	}
@@ -7956,7 +8037,7 @@ static int apple_sleep_enter_saved(unsigned long unused)
 	 * takes locks, logs and looks at work items: RCU watches until then.
 	 */
 	ct_cpuidle_exit();
-	ret = s->soc->ops->cpu_prepare(s->mbox->boot_mpidr);
+	ret = s->soc->ops->cpu_prepare(s->boot_mpidr);
 	if (!ret)
 		ret = apple_sleep_enter_prepare(s);
 	if (!ret)
@@ -7985,7 +8066,7 @@ static int apple_sleep_enter_early(struct apple_sleep *s)
 	}
 	if (s->entry_prepared)
 		apple_sleep_enter_cleanup(s);
-	s->soc->ops->cpu_restore(s->mbox->boot_mpidr);
+	s->soc->ops->cpu_restore(s->boot_mpidr);
 	return ret;
 }
 
@@ -8294,7 +8375,7 @@ static int apple_sleep_enter(suspend_state_t state)
 	}
 	if (ret) {
 		dev_dbg(s->dev, "refused before any commit coprocessor stop: %d\n", ret);
-		spin_table_unhold_parked();
+		sleep_cpus_unhold_parked(s);
 		sleep_dispext_restore(s);
 		sleep_boot_auto_undo(s);
 		apple_sleep_stray_restore(s);
@@ -8464,6 +8545,8 @@ static void apple_sleep_end(void)
 	} else if (pm_suspend_via_firmware() && !apple_sleep->soc->no_wd2) {
 		apple_sleep_wdt_end(apple_sleep->wdt);
 	}
+	if (pm_suspend_via_firmware() && apple_sleep->ptmon_s2r)
+		apple_gl2_ptmon_log_resume_summary();
 }
 
 /*
@@ -9700,12 +9783,29 @@ static int apple_sleep_map_regs(struct apple_sleep *s)
 static int apple_sleep_map_mailbox(struct apple_sleep *s)
 {
 	struct device_node *chosen;
+	const char *method = NULL;
 	u64 pa;
 	int ret;
 
 	chosen = of_find_node_by_path("/chosen");
 	if (!chosen)
 		return -ENODEV;
+	if (!of_property_read_string(chosen, "aurora,s2r-method", &method) &&
+	    !strcmp(method, "aurora,gl2-ptmon")) {
+		of_node_put(chosen);
+		if (!apple_gl2_ptmon_active()) {
+			WRITE_ONCE(apple_sleep_unavailable, true);
+			dev_info(s->dev,
+				 "aurora,s2r-method=aurora,gl2-ptmon but GL2 monitor is inactive: no deep sleep\n");
+			return -ENODEV;
+		}
+		s->ptmon_s2r = true;
+		s->boot_mpidr = cpu_logical_map(0);
+		s->mbox = NULL;
+		s->mbox_pa = 0;
+		dev_info(s->dev, "using aurora,gl2-ptmon S2R wake path (no s2r-mailbox)\n");
+		return 0;
+	}
 	ret = of_property_read_u64(chosen, "aurora,s2r-mailbox", &pa);
 	of_node_put(chosen);
 	if (ret) {
@@ -9732,6 +9832,7 @@ static int apple_sleep_map_mailbox(struct apple_sleep *s)
 				     "mailbox is for CPU %llx, not this boot CPU\n",
 				     s->mbox->boot_mpidr);
 	}
+	s->boot_mpidr = s->mbox->boot_mpidr;
 
 	return 0;
 }
@@ -9750,7 +9851,7 @@ static int apple_sleep_restore(struct device *dev)
 	u64 pa;
 	int ret;
 
-	if (!IS_ENABLED(CONFIG_APPLE_AURA_HIBERNATE))
+	if (!IS_ENABLED(CONFIG_APPLE_AURA_HIBERNATE) || s->ptmon_s2r)
 		return 0;
 
 	ret = aura_hibernate_boot_chosen_u64("aurora,s2r-mailbox", &pa);
@@ -10828,11 +10929,12 @@ static int apple_sleep_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, s);
 
-	ret = spin_table_set_power_ops(s->soc->ops->cpu_prepare ? &sleep_cpu_prepared_power_ops :
+	ret = sleep_cpus_set_power_ops(s, s->soc->ops->cpu_prepare ?
+				       &sleep_cpu_prepared_power_ops :
 				       &sleep_cpu_power_ops);
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot control CPU power\n");
-	if (s->soc->pen_deep)
+	if (s->soc->pen_deep && !s->ptmon_s2r)
 		spin_table_pen_deep_arm(true);
 	if (s->soc->el1_wfi)
 		dcache_clean_poc((unsigned long)t8142_el1_wfi_stub,
@@ -10906,7 +11008,8 @@ static int apple_sleep_probe(struct platform_device *pdev)
 
 	dev_info(dev, "deep sleep %s: boot object resumes %llu\n",
 		 s->ps_unread ? "is off" : mem_sleep_current == PM_SUSPEND_MEM ?
-		 "is the default" : "available, not the default", READ_ONCE(s->mbox->resumes));
+		 "is the default" : "available, not the default",
+		 s->mbox ? READ_ONCE(s->mbox->resumes) : 0ULL);
 
 	return 0;
 }
@@ -11202,7 +11305,9 @@ static const u32 t8132_ps_aon_macos_on[] = {
 
 /*
  * Strictly non-wake T8132 power words used across suspend-to-idle:
- *  - s2idle_ps_off: fpwm1, dpa_p, qspi, dptx_phy, dpa4 (no wake sources)
+ *  - s2idle_ps_off: fpwm1, qspi, dptx_phy, dpa4 (no wake sources; active
+ *    DT-enabled dpa_p (0x2e0), the always-on parent of ps_sio_cpu and
+ *    ps_dpa0..4, is excluded)
  *  - s2idle_ps_extra: pms_c1ppt, soc_rc, spi0/1/3/5
  *    (disabled/unowned-in-DT non-wake words left on by the wake engine after
  *    deep sleep. Active DT domains such as i2c0-4, aes, spi2/4 are excluded.)
@@ -11210,7 +11315,7 @@ static const u32 t8132_ps_aon_macos_on[] = {
  *  - s2idle_aon_auto: AON AUTO_ENABLE-capable blocks that wake on bus access
  */
 static const u32 t8132_s2idle_ps_off[] = {
-	0x278, 0x2e0, 0x3c0, 0x3c8, 0x4c0,
+	0x278, 0x3c0, 0x3c8, 0x4c0,
 };
 
 static const u32 t8132_s2idle_ps_extra[] = {

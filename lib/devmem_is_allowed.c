@@ -20,6 +20,8 @@
  */
 int devmem_is_allowed(unsigned long pfn)
 {
+	if (!arch_devmem_is_allowed(pfn))
+		return 0;
 	if (iomem_is_exclusive(PFN_PHYS(pfn)))
 		return 0;
 	if (!page_is_ram(pfn))

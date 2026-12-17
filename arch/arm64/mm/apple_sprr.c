@@ -14,6 +14,7 @@
 #include <asm/apple_sprr.h>
 #include <asm/cpufeature.h>
 #include <asm/processor.h>
+#include <asm/sections.h>
 #include <asm/sysreg.h>
 #include <asm/virt.h>
 #include <asm/vmsa_ops.h>
@@ -27,14 +28,27 @@ static bool apple_sprr_fast_jit_available(void)
 	return apple_sprr_fast_jit && cpus_have_final_cap(ARM64_HAS_TIDCP1);
 }
 
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON
+static noinline void __unmediated_text apple_sprr_direct_write_user(u64 perm)
+{
+	write_sysreg_s(perm, SYS_APPLE_SPRR_USER);
+	isb();
+}
+#else
+static inline void apple_sprr_direct_write_user(u64 perm)
+{
+	write_sysreg_s(perm, SYS_APPLE_SPRR_USER);
+	isb();
+}
+#endif
+
 static inline void apple_sprr_write_user(u64 perm)
 {
 	if (apple_gl2_ptmon_active()) {
 		apple_gl2_ptmon_set_user_perm(perm);
 		return;
 	}
-	write_sysreg_s(perm, SYS_APPLE_SPRR_USER);
-	isb();
+	apple_sprr_direct_write_user(perm);
 }
 
 static inline void apple_sprr_set_tidcp(bool trap_el0_impdef)
