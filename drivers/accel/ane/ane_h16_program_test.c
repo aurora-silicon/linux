@@ -2701,32 +2701,31 @@ static void program_const_slot_operation_test(struct kunit *test)
 							 count, &scratch), -ENOEXEC);
 }
 
-static u8 *fw_sparse_large(struct kunit *test, const struct ane_h16_sparse_run *runs,
-			   unsigned int count, size_t size)
-{
-	u8 *bytes = fw_zalloc(test, size);
-	unsigned int i;
-
-	if (!bytes)
-		return NULL;
-	for (i = 0; i < count; i++) {
-		if (runs[i].offset + runs[i].length > size)
-			return NULL;
-		memcpy(bytes + runs[i].offset, runs[i].bytes, runs[i].length);
-	}
-	return bytes;
-}
-
 static struct ane_h16_hwx_snapshot *mobilenet_snapshot(struct kunit *test)
 {
 	struct ane_h16_hwx_snapshot *snapshot = kunit_kzalloc(test, sizeof(*snapshot),
 							      GFP_KERNEL);
-	u8 *hwx = fw_sparse_large(test, mobilenet_hwx_runs, ARRAY_SIZE(mobilenet_hwx_runs),
-				  MOBILENET_HWX_SIZE);
+	u8 *hwx = kvzalloc(MOBILENET_HWX_SIZE, GFP_KERNEL);
+	unsigned int i;
+	int ret;
 
-	if (!snapshot || !hwx ||
-	    ane_h16_hwx_snapshot_create(hwx, MOBILENET_HWX_SIZE, snapshot) ||
-	    kunit_add_action_or_reset(test, snapshot_free, snapshot))
+	if (!snapshot || !hwx) {
+		kvfree(hwx);
+		return NULL;
+	}
+	for (i = 0; i < ARRAY_SIZE(mobilenet_hwx_runs); i++) {
+		if (mobilenet_hwx_runs[i].offset + mobilenet_hwx_runs[i].length >
+		    MOBILENET_HWX_SIZE) {
+			kvfree(hwx);
+			return NULL;
+		}
+		memcpy(hwx + mobilenet_hwx_runs[i].offset,
+		       mobilenet_hwx_runs[i].bytes,
+		       mobilenet_hwx_runs[i].length);
+	}
+	ret = ane_h16_hwx_snapshot_create(hwx, MOBILENET_HWX_SIZE, snapshot);
+	kvfree(hwx);
+	if (ret || kunit_add_action_or_reset(test, snapshot_free, snapshot))
 		return NULL;
 	return snapshot;
 }
@@ -3341,9 +3340,9 @@ static void program_h17_cycle_test(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
 	mobilenet_sections(test, aux, aux_size);
+	snapshot = mobilenet_snapshot(test);
+	KUNIT_ASSERT_NOT_NULL(test, snapshot);
 	for (i = 0; i < 50; i++) {
-		snapshot = mobilenet_snapshot(test);
-		KUNIT_ASSERT_NOT_NULL(test, snapshot);
 		p = NULL;
 		KUNIT_ASSERT_EQ(test, ane_h16_session_load(&f->s, snapshot, aux, aux_size, &p), 0);
 		if (!i)
@@ -4079,10 +4078,14 @@ static struct prog_fw *pipeline_create(struct kunit *test, unsigned int family,
 		if (!ret)
 			ret = fw_load_program(f, b);
 	} else {
+		struct ane_h16_hwx_snapshot *snapshot = mobilenet_snapshot(test);
+
+		if (!snapshot)
+			return NULL;
 		mobilenet_sections(test, aux, sizes);
-		ret = ane_h16_session_load(&f->s, mobilenet_snapshot(test), aux, sizes, a);
+		ret = ane_h16_session_load(&f->s, snapshot, aux, sizes, a);
 		if (!ret)
-			ret = ane_h16_session_load(&f->s, mobilenet_snapshot(test), aux, sizes, b);
+			ret = ane_h16_session_load(&f->s, snapshot, aux, sizes, b);
 	}
 	mutex_init(lock);
 	f->s.lock = lock;
