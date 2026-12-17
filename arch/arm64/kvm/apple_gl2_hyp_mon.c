@@ -770,27 +770,42 @@ static struct kvm_hyp_mon_ops apple_gl2_kvm_mon_ops __ro_after_init = {
 	.at_exec	= apple_gl2_kvm_at_exec,
 };
 
-#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
-static int apple_gl2_kvm_late_adopt_refuse_s2_root(phys_addr_t phys,
-						   size_t size,
-						   s8 start_level, u64 vtcr)
+static const char *apple_gl2_kvm_refuse_reason __ro_after_init;
+
+static int apple_gl2_kvm_refuse_s2_root(phys_addr_t phys, size_t size,
+					s8 start_level, u64 vtcr)
 {
-	pr_warn_once("KVM is refused under debug apple_gl2_ptmon.adopt=late; boot with adopt=early for KVM\n");
+	pr_warn_once("KVM guest creation refused; GL2 monitor KVM mediation is unavailable (%s)\n",
+		     apple_gl2_kvm_refuse_reason ?: "unknown");
 	return -EOPNOTSUPP;
 }
 
-static int apple_gl2_kvm_late_adopt_refuse_vbar(u64 vbar)
+static int apple_gl2_kvm_refuse_vbar(u64 vbar)
 {
 	return -EOPNOTSUPP;
 }
 
-static const struct kvm_hyp_mon_ops apple_gl2_kvm_late_adopt_stub_ops = {
-	.s2_alloc_root	= apple_gl2_kvm_late_adopt_refuse_s2_root,
-	.write_vbar	= apple_gl2_kvm_late_adopt_refuse_vbar,
+static const struct kvm_hyp_mon_ops apple_gl2_kvm_refuse_stub_ops = {
+	.s2_alloc_root	= apple_gl2_kvm_refuse_s2_root,
+	.write_vbar	= apple_gl2_kvm_refuse_vbar,
 };
-#endif
 
 static bool apple_gl2_kvm_registered __initdata;
+
+static int __init apple_gl2_kvm_register_refuse_stub(const char *reason)
+{
+	int rc;
+
+	apple_gl2_kvm_refuse_reason = reason;
+	rc = kvm_hyp_mon_register(&apple_gl2_kvm_refuse_stub_ops);
+	if (rc) {
+		pr_err("kvm_hyp_mon_register(refuse stub, %s) failed: %d\n",
+		       reason, rc);
+		return rc;
+	}
+	apple_gl2_kvm_registered = true;
+	return 0;
+}
 
 int __init apple_gl2_kvm_mon_register(void)
 {
@@ -802,13 +817,9 @@ int __init apple_gl2_kvm_mon_register(void)
 
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
 	if (apple_gl2_ptmon_is_late_adopt_pending()) {
-		rc = kvm_hyp_mon_register(&apple_gl2_kvm_late_adopt_stub_ops);
-		if (rc) {
-			pr_err("kvm_hyp_mon_register(late-adopt stub) failed: %d\n",
-			       rc);
+		rc = apple_gl2_kvm_register_refuse_stub("adopt=late");
+		if (rc)
 			return rc;
-		}
-		apple_gl2_kvm_registered = true;
 		pr_warn("WARNING: apple_gl2_ptmon.adopt=late defers monitor activation past pure_initcall; KVM guest creation will be refused (-EOPNOTSUPP); use adopt=early for KVM\n");
 		return 0;
 	}
@@ -823,6 +834,10 @@ int __init apple_gl2_kvm_mon_register(void)
 	}
 
 	if (!(apple_gl2_ptmon_features() & GL2_PT_FEAT_STAGE2)) {
+		if (adopted) {
+			pr_err("GL2 monitor lacks GL2_PT_FEAT_STAGE2 in full mode; refusing KVM guest creation (-EOPNOTSUPP)\n");
+			return apple_gl2_kvm_register_refuse_stub("missing GL2_PT_FEAT_STAGE2");
+		}
 		pr_warn("GL2 monitor lacks GL2_PT_FEAT_STAGE2; KVM mediation not registered\n");
 		return 0;
 	}
@@ -853,6 +868,10 @@ int __init apple_gl2_kvm_mon_register(void)
 	rc = kvm_hyp_mon_register(&apple_gl2_kvm_mon_ops);
 	if (rc) {
 		pr_err("kvm_hyp_mon_register failed: %d\n", rc);
+		if (adopted && rc != -EBUSY) {
+			pr_err("full mode: refusing KVM guest creation (-EOPNOTSUPP) after registration failure\n");
+			apple_gl2_kvm_register_refuse_stub("registration failed");
+		}
 		return rc;
 	}
 
