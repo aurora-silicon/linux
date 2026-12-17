@@ -221,6 +221,114 @@ static void apple_pmgr_clk_test_parse_dual_die_and_pmgr_child(struct kunit *test
 	apple_pmgr_clk_free_adt(adt);
 }
 
+static void apple_pmgr_clk_test_parse_t6032_no_die_count(struct kunit *test)
+{
+	struct adt_builder b;
+	struct apple_pmgr_clk_adt *adt;
+	struct apple_pmgr_clk d0_clks[4] = {};
+	struct apple_pmgr_clk d1_clks[4] = {};
+	struct apple_pmgr_clk_die dies[2] = {
+		{ .table_clks = d0_clks, .die_id = 0 },
+		{ .table_clks = d1_clks, .die_id = 1 },
+	};
+	struct apple_pmgr_clk_provider prov = {
+		.dies = dies,
+		.first_die = 0,
+		.multi_die_specifier = true,
+	};
+	__le64 ranges[3] = {
+		cpu_to_le64(0x0ULL),
+		cpu_to_le64(0x200000000ULL),
+		cpu_to_le64(0x400000000ULL),
+	};
+	__le32 freqs[4] = {
+		cpu_to_le32(24000000U),
+		cpu_to_le32(300000000U),
+		cpu_to_le32(600000000U),
+		cpu_to_le32(648000000U),
+	};
+	__le32 scaler0_ids[1] = { cpu_to_le32(258U) };
+	__le32 scaler2_ids[1] = { cpu_to_le32((1U << 28) | 258U) };
+	__le32 jpeg2_ids[2] = {
+		cpu_to_le32((1U << 28) | 257U),
+		cpu_to_le32((1U << 28) | 259U),
+	};
+	__le32 bogus_ids[1] = { cpu_to_le32(0xffffffffU) };
+	__le32 ref_die1_ids[1] = { cpu_to_le32((1U << 28) | APPLE_PMGR_CLK_REF_ID) };
+
+	adt = kunit_kzalloc(test, sizeof(*adt), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, adt);
+
+	/*
+	 * T6032 single-tree ADT: /arm-io omits die-count, and die-1 devices
+	 * appear in the same /arm-io tree with bit 28 set in clock-ids.
+	 */
+	adt_init(test, &b, 4096);
+	adt_put_node(test, &b, 2, 1);
+	adt_put_str(test, &b, "name", "device-tree");
+	adt_put_u32(test, &b, "#address-cells", 2);
+
+	adt_put_node(test, &b, 5, 4);
+	adt_put_str(test, &b, "name", "arm-io");
+	adt_put_u32(test, &b, "#address-cells", 2);
+	adt_put_u32(test, &b, "#size-cells", 2);
+	adt_put_prop(test, &b, "ranges", ranges, sizeof(ranges));
+	adt_put_prop(test, &b, "clock-frequencies", freqs, sizeof(freqs));
+
+	adt_put_node(test, &b, 2, 0);
+	adt_put_str(test, &b, "name", "scaler0");
+	adt_put_prop(test, &b, "clock-ids", scaler0_ids, sizeof(scaler0_ids));
+
+	/* Same local ID as scaler0 (hint already occupied), die 1 in bit 28 */
+	adt_put_node(test, &b, 2, 0);
+	adt_put_str(test, &b, "name", "scaler2");
+	adt_put_prop(test, &b, "clock-ids", scaler2_ids, sizeof(scaler2_ids));
+
+	adt_put_node(test, &b, 2, 0);
+	adt_put_str(test, &b, "name", "jpeg2");
+	adt_put_prop(test, &b, "clock-ids", jpeg2_ids, sizeof(jpeg2_ids));
+
+	/* Out-of-range sentinel must not inflate die_count */
+	adt_put_node(test, &b, 2, 0);
+	adt_put_str(test, &b, "name", "dummy");
+	adt_put_prop(test, &b, "clock-ids", bogus_ids, sizeof(bogus_ids));
+
+	KUNIT_ASSERT_EQ(test, apple_pmgr_clk_parse_adt(b.buf, b.pos, adt), 0);
+	KUNIT_EXPECT_EQ(test, adt->die_count, 2U);
+	KUNIT_EXPECT_EQ(test, adt->num_clks, 4U);
+	KUNIT_EXPECT_STREQ(test, adt->hints[2], "scaler0");
+	KUNIT_EXPECT_STREQ(test, adt->hints[1], "jpeg2");
+	KUNIT_EXPECT_STREQ(test, adt->hints[3], "jpeg2");
+
+	/* Multi-die provider translates both die-0 and die-1 specifiers cleanly */
+	prov.num_dies = adt->die_count;
+	prov.num_table_clks = adt->num_clks;
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_clk_xlate(&prov, 1, 258U), &d0_clks[2].hw);
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_clk_xlate(&prov, 1, (1U << 28) | 258U),
+			    &d1_clks[2].hw);
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_clk_xlate(&prov, 1, (1U << 28) | 257U),
+			    &d1_clks[1].hw);
+	KUNIT_EXPECT_EQ(test, PTR_ERR(apple_pmgr_clk_xlate(&prov, 1, (2U << 28) | 258U)),
+			-EINVAL);
+
+	apple_pmgr_clk_free_adt(adt);
+
+	/* Die-1 reference clock ID alone also raises die_count when table is absent */
+	adt_init(test, &b, 1024);
+	adt_put_node(test, &b, 1, 1);
+	adt_put_str(test, &b, "name", "device-tree");
+	adt_put_node(test, &b, 1, 1);
+	adt_put_str(test, &b, "name", "arm-io");
+	adt_put_node(test, &b, 2, 0);
+	adt_put_str(test, &b, "name", "i2c-die1");
+	adt_put_prop(test, &b, "clock-ids", ref_die1_ids, sizeof(ref_die1_ids));
+
+	KUNIT_ASSERT_EQ(test, apple_pmgr_clk_parse_adt(b.buf, b.pos, adt), 0);
+	KUNIT_EXPECT_EQ(test, adt->die_count, 2U);
+	KUNIT_EXPECT_EQ(test, adt->num_clks, 0U);
+	apple_pmgr_clk_free_adt(adt);
+}
+
 static void apple_pmgr_clk_test_parse_malformed(struct kunit *test)
 {
 	struct adt_builder b;
@@ -360,6 +468,19 @@ static void apple_pmgr_clk_test_resolve_provider_die(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_pmgr_clk_resolve_provider_die(adt, true,
 								  0x23b700000ULL, &die), 0);
 	KUNIT_EXPECT_EQ(test, die, 0U);
+
+	/* Missing ADT falls back to default die stride (t6002 degraded path) */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_clk_resolve_provider_die(NULL, false, 0, &die), 0);
+	KUNIT_EXPECT_EQ(test, die, 0U);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_clk_resolve_provider_die(NULL, true,
+								  0x28e080000ULL, &die), 0);
+	KUNIT_EXPECT_EQ(test, die, 0U);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_clk_resolve_provider_die(NULL, true,
+								  0x228e080000ULL, &die), 0);
+	KUNIT_EXPECT_EQ(test, die, 1U);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_clk_resolve_provider_die(NULL, true,
+								  0x20000000000ULL, &die),
+			-ERANGE);
 }
 
 static void apple_pmgr_clk_test_classify(struct kunit *test)
@@ -370,6 +491,13 @@ static void apple_pmgr_clk_test_classify(struct kunit *test)
 	};
 	static const struct apple_pmgr_clk_aperture ncos[] = {
 		{ .start = 0x23b044000ULL, .size = 0x14000ULL },
+	};
+	static const struct apple_pmgr_clk_aperture trunc_aps[] = {
+		{ .start = 0x23b048000ULL, .size = sizeof(u32) },
+	};
+	static const struct apple_pmgr_clk_aperture overlap_aps[] = {
+		{ .start = 0x23b048000ULL, .size = sizeof(u32) },
+		{ .start = 0x23b048000ULL, .size = APPLE_PMGR_NCO_REGSIZE },
 	};
 	int ap_idx;
 
@@ -423,6 +551,20 @@ static void apple_pmgr_clk_test_classify(struct kunit *test)
 						      ncos, ARRAY_SIZE(ncos), &ap_idx),
 			APPLE_PMGR_CLK_NCO);
 	KUNIT_EXPECT_EQ(test, ap_idx, 0);
+
+	/* NCO channel whose full register block overflows the PMGR aperture is rejected */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_clk_classify(900000000U, 0xb40000023b048000ULL, true,
+						      trunc_aps, ARRAY_SIZE(trunc_aps),
+						      ncos, ARRAY_SIZE(ncos), &ap_idx),
+			APPLE_PMGR_CLK_ADT_ONLY);
+	KUNIT_EXPECT_EQ(test, ap_idx, -1);
+
+	/* Overlapping full-size aperture still classifies the NCO channel cleanly */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_clk_classify(900000000U, 0xb40000023b048000ULL, true,
+						      overlap_aps, ARRAY_SIZE(overlap_aps),
+						      ncos, ARRAY_SIZE(ncos), &ap_idx),
+			APPLE_PMGR_CLK_NCO);
+	KUNIT_EXPECT_EQ(test, ap_idx, 1);
 
 	/* Unaligned address inside aperture rejected to ADT_ONLY */
 	KUNIT_EXPECT_EQ(test, apple_pmgr_clk_classify(600000000U, 0xac0000023b0400c9ULL, true,
@@ -659,6 +801,7 @@ static void apple_pmgr_clk_test_ccf_live_ops(struct kunit *test)
 static struct kunit_case apple_pmgr_clk_test_cases[] = {
 	KUNIT_CASE(apple_pmgr_clk_test_parse_t8103),
 	KUNIT_CASE(apple_pmgr_clk_test_parse_dual_die_and_pmgr_child),
+	KUNIT_CASE(apple_pmgr_clk_test_parse_t6032_no_die_count),
 	KUNIT_CASE(apple_pmgr_clk_test_parse_malformed),
 	KUNIT_CASE(apple_pmgr_clk_test_resolve_provider_die),
 	KUNIT_CASE(apple_pmgr_clk_test_classify),

@@ -49,6 +49,7 @@
 struct apple_pmgr_clk_soc_data {
 	bool has_mmio_readback;
 	bool multi_die_specifier;
+	u8 min_dies;
 };
 
 struct apple_pmgr_adt_node {
@@ -315,27 +316,38 @@ static int adt_parse_pmgr_node(const struct apple_pmgr_adt_node *pmgr,
 	return 0;
 }
 
-static void adt_record_child_hints(const struct apple_pmgr_adt_node *child,
-				   struct apple_pmgr_clk_adt *out)
+static void adt_scan_child_clocks(const struct apple_pmgr_adt_node *child,
+				  struct apple_pmgr_clk_adt *out)
 {
 	const u8 *name, *ids;
-	u32 name_len, ids_len, i;
+	u32 name_len = 0, ids_len, i;
 
-	if (!out->num_clks || !out->hints)
+	ids = adt_get_prop(child, "clock-ids", &ids_len);
+	if (!ids || !ids_len || (ids_len % sizeof(u32)))
 		return;
 
 	name = adt_get_prop(child, "name", &name_len);
-	ids = adt_get_prop(child, "clock-ids", &ids_len);
-	if (!name || !name_len || !ids || !ids_len || (ids_len % sizeof(u32)))
-		return;
 
 	for (i = 0; i < ids_len / sizeof(u32); i++) {
 		u32 cid = get_unaligned_le32(ids + i * sizeof(u32));
+		u32 die = FIELD_GET(APPLE_PMGR_CLK_DIE_MASK, cid);
 		u32 local_id = FIELD_GET(APPLE_PMGR_CLK_ID_MASK, cid);
+		bool valid_local;
 		u32 idx;
 
-		if (local_id < APPLE_PMGR_CLK_TABLE_BASE)
+		valid_local = local_id == APPLE_PMGR_CLK_REF_ID ||
+			      (local_id >= APPLE_PMGR_CLK_TABLE_BASE &&
+			       local_id - APPLE_PMGR_CLK_TABLE_BASE < out->num_clks);
+		if (!valid_local)
 			continue;
+
+		out->die_count = max_t(u32, out->die_count,
+				       min_t(u32, die + 1, APPLE_PMGR_CLK_MAX_DIES));
+
+		if (!out->num_clks || !out->hints || !name || !name_len ||
+		    local_id < APPLE_PMGR_CLK_TABLE_BASE)
+			continue;
+
 		idx = local_id - APPLE_PMGR_CLK_TABLE_BASE;
 		if (idx >= out->num_clks || out->hints[idx][0])
 			continue;
@@ -466,7 +478,7 @@ int apple_pmgr_clk_parse_adt(const void *adt, size_t size,
 			if (is_pmgr)
 				found_primary_pmgr = true;
 		} else {
-			adt_record_child_hints(&child, out);
+			adt_scan_child_clocks(&child, out);
 		}
 
 		ret = adt_skip_subtree(buf, size, &pos);
@@ -492,7 +504,19 @@ int apple_pmgr_clk_resolve_provider_die(const struct apple_pmgr_clk_adt *adt,
 		return -EINVAL;
 
 	*out_die = 0;
-	if (!has_pmgr_phys || !adt || adt->die_count <= 1)
+	if (!has_pmgr_phys)
+		return 0;
+
+	if (!adt) {
+		u64 q = div64_u64(pmgr_phys, APPLE_PMGR_CLK_DEFAULT_STRIDE);
+
+		if (q >= APPLE_PMGR_CLK_MAX_DIES)
+			return -ERANGE;
+		*out_die = (u32)q;
+		return 0;
+	}
+
+	if (adt->die_count <= 1)
 		return 0;
 
 	if (!adt->die_stride)
@@ -564,28 +588,32 @@ apple_pmgr_clk_classify(u32 adt_rate, u64 raw_reg, bool has_reg,
 	addr = raw_reg & APPLE_PMGR_CLK_REG_ADDR_MASK;
 
 	if (IS_ALIGNED(addr, sizeof(u32))) {
-		for (i = 0; i < num_aps; i++) {
-			unsigned int j;
+		bool is_nco = false;
+		unsigned int j;
 
-			if (!addr_in_aperture(addr, sizeof(u32), &aps[i]))
-				continue;
-
-			for (j = 0; j < num_nco; j++) {
-				if (!addr_in_aperture(addr, APPLE_PMGR_NCO_REGSIZE,
-						      &nco_wins[j]))
-					continue;
-				if (!IS_ALIGNED(addr - nco_wins[j].start,
-						APPLE_PMGR_NCO_STRIDE))
-					continue;
-				if (out_ap_idx)
-					*out_ap_idx = i;
-				return APPLE_PMGR_CLK_NCO;
+		for (j = 0; j < num_nco; j++) {
+			if (addr_in_aperture(addr, APPLE_PMGR_NCO_REGSIZE,
+					     &nco_wins[j]) &&
+			    IS_ALIGNED(addr - nco_wins[j].start,
+				       APPLE_PMGR_NCO_STRIDE)) {
+				is_nco = true;
+				break;
 			}
+		}
+
+		for (i = 0; i < num_aps; i++) {
+			u64 span = is_nco ? APPLE_PMGR_NCO_REGSIZE : sizeof(u32);
+
+			if (!addr_in_aperture(addr, span, &aps[i]))
+				continue;
 
 			if (out_ap_idx)
 				*out_ap_idx = i;
-			return APPLE_PMGR_CLK_CLKCFG;
+			return is_nco ? APPLE_PMGR_CLK_NCO : APPLE_PMGR_CLK_CLKCFG;
 		}
+
+		if (is_nco)
+			return APPLE_PMGR_CLK_ADT_ONLY;
 	}
 
 	if (adt_rate && addr == adt_rate && addr < BIT_ULL(32))
@@ -1105,7 +1133,8 @@ static int apple_pmgr_clk_probe(struct platform_device *pdev)
 	}
 
 	has_pmgr_phys = apple_pmgr_clk_get_pmgr_phys(np, &pmgr_phys);
-	ret = apple_pmgr_clk_resolve_provider_die(adt, has_pmgr_phys,
+	ret = apple_pmgr_clk_resolve_provider_die(has_adt ? adt : NULL,
+						  has_pmgr_phys,
 						  pmgr_phys, &provider_die);
 	if (ret) {
 		dev_err(dev, "unable to resolve provider die for pmgr 0x%llx: %d\n",
@@ -1122,7 +1151,8 @@ static int apple_pmgr_clk_probe(struct platform_device *pdev)
 	prov->dev = dev;
 	prov->multi_die_specifier = soc->multi_die_specifier;
 	prov->first_die = soc->multi_die_specifier ? 0 : provider_die;
-	prov->num_dies = soc->multi_die_specifier ? adt->die_count : 1;
+	prov->num_dies = soc->multi_die_specifier ?
+			 max_t(unsigned int, adt->die_count, soc->min_dies) : 1;
 	prov->num_table_clks = adt->num_clks;
 
 	prov->dies = devm_kcalloc(dev, prov->num_dies, sizeof(*prov->dies),
@@ -1255,7 +1285,7 @@ static int apple_pmgr_clk_probe(struct platform_device *pdev)
 
 	dev_info(dev, "registered %u clocks (%u clkcfg, %u nco) for %u die(s) (base die %u, mmio=%s)\n",
 		 total_clks, n_clkcfg, n_nco, prov->num_dies, prov->first_die,
-		 (soc->has_mmio_readback && prov->first_die == 0) ? "ro" : "adt");
+		 (soc->has_mmio_readback && prov->first_die == 0 && has_adt) ? "ro" : "adt");
 
 out_free_ap:
 	kfree(ap_indices);
@@ -1268,16 +1298,19 @@ out_free_adt:
 static const struct apple_pmgr_clk_soc_data apple_pmgr_clk_m1_data = {
 	.has_mmio_readback = true,
 	.multi_die_specifier = false,
+	.min_dies = 1,
 };
 
 static const struct apple_pmgr_clk_soc_data apple_pmgr_clk_t6032_data = {
 	.has_mmio_readback = false,
 	.multi_die_specifier = true,
+	.min_dies = 2,
 };
 
 static const struct apple_pmgr_clk_soc_data apple_pmgr_clk_adt_data = {
 	.has_mmio_readback = false,
 	.multi_die_specifier = false,
+	.min_dies = 1,
 };
 
 static const struct of_device_id apple_pmgr_clk_of_match[] = {
