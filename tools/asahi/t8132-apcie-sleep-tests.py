@@ -29,6 +29,7 @@ actual = [table.group(), define.group()] + [
     for name in (
         "apple_pcie_t8132_port_lost",
         "apple_pcie_t8132_dbi",
+        "apple_pcie_t8132_save_port",
         "apple_pcie_t8132_suspend_noirq",
         "apple_pcie_t8132_port_clock",
         "apple_pcie_t8132_port_limits",

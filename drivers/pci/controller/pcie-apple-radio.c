@@ -857,7 +857,14 @@ static void apple_radio_ports_save(struct apple_radio_sleep *s)
 		struct apple_pcie_port *port = o->port;
 		int idx;
 
+		if (port->sd_off) {
+			o->up = false;
+			continue;
+		}
 		o->up = apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP;
+		if (port->card_detect && o->up && !READ_ONCE(port->link_failed) &&
+		    apple_pcie_sd_uses_t8132_restore(s->pcie, port))
+			apple_pcie_t8132_save_port(port);
 		port->saved_intmask = apple_pcie_port_readl(port, PORT_INTMSK);
 		for_each_set_bit(idx, port->sid_map, port->sid_map_sz)
 			port->saved_rid2sid[idx] =

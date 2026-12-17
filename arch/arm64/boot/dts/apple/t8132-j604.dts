@@ -446,9 +446,12 @@
 
 /*
  * The SD card reader, a GL9755 (ADT pci-bridge2/pcie-sdreader), powered by
- * the SMC's gP19 (function-sd_pwr_en). Its stream is SID 1 on dart-apcie2
- * (ADT pcie-sdreader iommu-parent mapper-apcie2, reg 1); the port runs
- * ordinary RID-to-SID routing next to the managed radio port.
+ * the SMC's gP19 (function-sd_pwr_en). Its card detect is the SMC's gP09
+ * (ADT pcie-sdreader: interrupt-parent smc-pmu, interrupts <9>,
+ * card-detect-polarity 1), which reports a card while the reader is off.
+ * Its stream is SID 1 on dart-apcie2 (ADT pcie-sdreader iommu-parent
+ * mapper-apcie2, reg 1); the port runs ordinary RID-to-SID routing next
+ * to the managed radio port.
  *
  * Explicit status = "okay" is required on ps_apcie_gp and ps_apcie_sys_gp
  * so t8132_pmgr_policy() does not inject status = "disabled" from the J713
@@ -470,6 +473,7 @@
 
 &port02 {
 	pwren-gpios = <&smc_gpio 0x19 GPIO_ACTIVE_HIGH>;
+	card-detect-gpios = <&smc_gpio 0x09 GPIO_ACTIVE_HIGH>;
 	status = "okay";
 
 	sdhci0: mmc@0,0 {
@@ -478,6 +482,11 @@
 		cd-inverted;
 		wp-inverted;
 	};
+};
+
+&smc_gpio {
+	interrupt-controller;
+	#interrupt-cells = <2>;
 };
 
 &dart_apcie2 {

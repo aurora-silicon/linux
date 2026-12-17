@@ -126,7 +126,7 @@ struct apple_pcie_port {
 	struct apple_pcie *pcie;
 	char *base, *phy;
 	int idx, sid_map_sz;
-	bool link_failed, irq_disabled;
+	bool link_failed, irq_disabled, sd_off, sd_lost_power;
 	u32 saved_intmask, saved_rid2sid[RIDS];
 	struct gpio_desc *sleep_perst, *sleep_clkreq;
 	struct device *sleep_dart;
@@ -630,6 +630,32 @@ int main(void)
 	}
 	s2idle_apcie_lowered = false;
 	s2idle_ans_failed = false;
+
+	/* Empty sd_off port stays off across deep sleeps, keeps saved state, sets sd_lost_power */
+	boot();
+	apple_pcie_t8132_save_port(&ports[1]);
+	ports[1].sd_off = true;
+	ports[1].link_failed = true;
+	ports[1].sd_lost_power = false;
+	sleep_and_wake();
+	check_up(0);
+	assert(ports[1].sd_off && ports[1].link_failed && ports[1].sd_lost_power);
+	assert(!reads[1] && !writes[1] && !dbi_writes[1] && !ups[1] && !darts[1].resumed);
+	assert(ports[1].saved_intmask == 0xfb512f1u);
+	assert(ups[0] == 1);
+	/* A second consecutive sleep keeps saved_intmask intact without touching port MMIO */
+	sleep_and_wake();
+	assert(ports[1].sd_off && ports[1].sd_lost_power);
+	assert(!reads[1] && !writes[1] && !dbi_writes[1] && !ups[1] && !darts[1].resumed);
+	assert(ports[1].saved_intmask == 0xfb512f1u);
+	assert(ups[0] == 2);
+	/* Refused/retained s2idle does not set sd_lost_power */
+	ports[1].sd_lost_power = false;
+	via_firmware = false;
+	s2idle_apcie_lowered = false;
+	assert(!apple_pcie_t8132_suspend_noirq(&pcie));
+	assert(!apple_pcie_t8132_resume_noirq(&pcie));
+	assert(!ports[1].sd_lost_power);
 
 	puts("PASS: T8132 APCIe deep sleep, failed restores and the sleep after them");
 	return 0;
