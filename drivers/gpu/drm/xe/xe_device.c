@@ -224,15 +224,18 @@ static long xe_drm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	struct xe_device *xe = to_xe_device(file_priv->minor->dev);
 	long ret;
 
+	if (drm_dev_is_unplugged(&xe->drm))
+		return -ENODEV;
+
 	if (xe_device_wedged(xe))
 		return -ECANCELED;
 
 	ACQUIRE(xe_pm_runtime_ioctl, pm)(xe);
 	ret = ACQUIRE_ERR(xe_pm_runtime_ioctl, &pm);
-	if (ret >= 0)
-		ret = drm_ioctl(file, cmd, arg);
+	if (ret < 0)
+		return drm_dev_is_unplugged(&xe->drm) ? -ENODEV : ret;
 
-	return ret;
+	return drm_ioctl(file, cmd, arg);
 }
 
 #ifdef CONFIG_COMPAT
@@ -242,15 +245,18 @@ static long xe_drm_compat_ioctl(struct file *file, unsigned int cmd, unsigned lo
 	struct xe_device *xe = to_xe_device(file_priv->minor->dev);
 	long ret;
 
+	if (drm_dev_is_unplugged(&xe->drm))
+		return -ENODEV;
+
 	if (xe_device_wedged(xe))
 		return -ECANCELED;
 
 	ACQUIRE(xe_pm_runtime_ioctl, pm)(xe);
 	ret = ACQUIRE_ERR(xe_pm_runtime_ioctl, &pm);
-	if (ret >= 0)
-		ret = drm_compat_ioctl(file, cmd, arg);
+	if (ret < 0)
+		return drm_dev_is_unplugged(&xe->drm) ? -ENODEV : ret;
 
-	return ret;
+	return drm_compat_ioctl(file, cmd, arg);
 }
 #else
 /* similarly to drm_compat_ioctl, let's it be assigned to .compat_ioct unconditionally */
