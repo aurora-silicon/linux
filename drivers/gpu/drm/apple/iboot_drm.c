@@ -434,10 +434,10 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 		disp->hpd = hpd;
 		link_changed = true;
 		/*
-		 * USB-C: the DPTX port's HPD follows the port's Type-C state,
-		 * and a new plug may come the other way round.
+		 * USB-C and inherited HDMI: reconnect DPTX and re-activate the
+		 * PHY on plug or after deep sleep disconnected the link.
 		 */
-		if (disp->usbc) {
+		if (disp->usbc || disp->hdmi) {
 			if (!hpd || ib->powered) {
 				int pwret;
 
@@ -1325,7 +1325,8 @@ int dcp_iboot_kms_init(struct dcp_iboot *ib)
 	drm_connector_helper_add(&ib->connector, &iboot_connector_helper);
 	if (ib->disp.hpd_gpio || ib->disp.usbc)
 		ib->connector.polled = DRM_CONNECTOR_POLL_CONNECT |
-				       DRM_CONNECTOR_POLL_DISCONNECT;
+				       DRM_CONNECTOR_POLL_DISCONNECT |
+				       (ib->disp.hdmi ? DRM_CONNECTOR_POLL_HPD : 0);
 	if (ib->disp.usbc)
 		ib->connector.polled = DRM_CONNECTOR_POLL_HPD;
 	ret = drm_connector_attach_encoder(&ib->connector, &ib->encoder);
