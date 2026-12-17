@@ -137,7 +137,7 @@ impl RenderLimits {
                 let as_build = if spec.gpu_gen >= 15 { AS_BUILD } else { 0 };
                 ((RENDER_FLAGS & !MESH_OUTPUT) | mesh | clustering, as_build | NO_QUERY_ACCESS)
             }
-            crate::chip::CmdAbi::SksmHal300 => {
+            crate::chip::CmdAbi::SksmHal300 | crate::chip::CmdAbi::SksmHal400 => {
                 let hints = if spec.compute_visible_completion() {
                     COST_MASK
                 } else {
@@ -717,6 +717,18 @@ pub(crate) fn decode_packet(
                 .plan(&demand, res.priority, ray.gen2.pages(), ray.auxiliary)?;
     } else if out.compute_ray.gen2.enabled() {
         return Err(EINVAL);
+    }
+
+    if u32::from(hdr.type_) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER && !out.has_resources
+    {
+        if let Some(res) = resources {
+            if res.policy.board().default_render_resources {
+                out.render_plan = res
+                    .policy
+                    .plan_render_pass_floor(&out.render, res.priority)?;
+                out.has_resources = true;
+            }
+        }
     }
 
     Ok(out)

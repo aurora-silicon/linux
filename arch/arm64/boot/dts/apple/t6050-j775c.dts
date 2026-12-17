@@ -1394,7 +1394,6 @@
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				power-domains = <&ps_fab5_soc>;
-				apple,always-on;
 				status = "okay";
 			};
 
@@ -4626,6 +4625,7 @@
 
 		sep: sep@502600000 {
 			compatible = "apple,t6050-sep", "apple,sep";
+			aurora,sep-handoff-version = <1>;
 			reg = <0x05 0x2600000 0x00 0x88000 0x05 0x2050000 0x00 0x4000>;
 			mboxes = <&{/soc/mailbox@502608000}>;
 			mbox-names = "mbox";

@@ -661,6 +661,7 @@
 
 	sep: sep@396400000 {
 		compatible = "apple,sep";
+		aurora,sep-handoff-version = <1>;
 		reg = <0x3 0x96400000 0x0 0x6C000>;
 		mboxes = <&sep_mbox>;
 		mbox-names = "mbox";
@@ -853,7 +854,6 @@
 		power-domains = <&ps_i2c4>;
 		#address-cells = <0x1>;
 		#size-cells = <0x0>;
-		status = "disabled";
 	};
 
 	i2c5: i2c@39b054000 {

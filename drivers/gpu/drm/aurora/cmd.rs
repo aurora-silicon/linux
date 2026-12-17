@@ -14,7 +14,7 @@ use kernel::uapi;
 pub(crate) const COMPACT_USER_BASE: u64 = 0x10_0000_0000;
 
 #[inline]
-const fn compact_va(va: u64) -> u64 {
+pub(crate) const fn compact_va(va: u64) -> u64 {
     if va >= COMPACT_USER_BASE {
         va - COMPACT_USER_BASE
     } else {
@@ -22,14 +22,14 @@ const fn compact_va(va: u64) -> u64 {
     }
 }
 
-struct RegWriter<'a> {
+pub(crate) struct RegWriter<'a> {
     buf: &'a mut [u8],
     base: usize,
-    count: u32,
+    pub(crate) count: u32,
 }
 
 impl<'a> RegWriter<'a> {
-    fn new(buf: &'a mut [u8], base: usize) -> Self {
+    pub(crate) fn new(buf: &'a mut [u8], base: usize) -> Self {
         Self {
             buf,
             base,
@@ -38,7 +38,7 @@ impl<'a> RegWriter<'a> {
     }
 
     #[inline]
-    fn push(&mut self, reg: u32, val: u64) {
+    pub(crate) fn push(&mut self, reg: u32, val: u64) {
         let off = self.base + (self.count as usize) * 12;
         put_u32(self.buf, off, reg);
         put_u64(self.buf, off + 4, val);
@@ -52,7 +52,7 @@ impl<'a> RegWriter<'a> {
     }
 
     #[inline]
-    fn finish_m5(self, desc_low_va: u64) -> u32 {
+    pub(crate) fn finish_m5(self, desc_low_va: u64) -> u32 {
         put_u64(self.buf, self.base + 0x700, desc_low_va + self.base as u64);
         put_u32(self.buf, self.base + 0x708, self.count);
         self.count
@@ -227,6 +227,7 @@ pub(crate) struct SksmComputeArgs {
     pub(crate) resource_policy: u64,
     pub(crate) g17d: bool,
     pub(crate) j813: bool,
+    pub(crate) g17p_regs: bool,
     pub(crate) ray: crate::rt::ComputeRay,
 }
 
@@ -385,15 +386,68 @@ pub(crate) fn set_sksm_kick_entry_mcache(dst: &mut [u8], mcache_va: u64, count: 
     );
 }
 
+struct HalComputeRegs {
+    ray_pre: u32,
+    mat_pre: u32,
+    ift: [u32; 6],
+    stack: u32,
+    driver: u32,
+    obj_id: u32,
+    fl_slot: u32,
+    ray_post: u32,
+    mat_post: u32,
+}
+
+const HAL300_COMPUTE_REGS: HalComputeRegs = HalComputeRegs {
+    ray_pre: 0x17e1, mat_pre: 0x17f1,
+    ift: [0x1a089, 0x1a091, 0x1a059, 0x1a061, 0x1a0b9, 0x1a0c1],
+    stack: 0x1a0e9, driver: 0x1a141, obj_id: 0x014a9, fl_slot: 0x14028,
+    ray_post: 0x17d9, mat_post: 0x17e9,
+};
+
+const HAL400_COMPUTE_REGS: HalComputeRegs = HalComputeRegs {
+    ray_pre: 0x81e9, mat_pre: 0x81f9,
+    ift: [0x1a079, 0x1a081, 0x1a049, 0x1a051, 0x1a0a9, 0x1a0b1],
+    stack: 0x1a0d9, driver: 0x1a109, obj_id: 0x11209, fl_slot: 0x10241,
+    ray_post: 0x81e1, mat_post: 0x81f1,
+};
+
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
-    d[..0x1000].fill(0);
+    let _ = encode_sksm_compute_m5_for(d, a, false, 0);
+}
+
+/// Shared HAL300 (M5) / HAL400 (M6) compute command descriptor encoder.
+/// Returns the main register checkpoint count for HAL400 kick entries.
+pub(crate) fn encode_sksm_compute_m5_for(
+    d: &mut [u8], a: &SksmComputeArgs, hal400: bool, cores_per_cluster: u32,
+) -> u16 {
+    let hr = if hal400 { &HAL400_COMPUTE_REGS } else { &HAL300_COMPUTE_REGS };
+    d[..if hal400 { crate::hal400::COMPUTE_CMD_BYTES } else { 0x1000 }].fill(0);
     let key = (u64::from(a.context_id) << 8) | u64::from(a.work_state_word & 0x3f);
     let pre = a.preempt_gva;
     let op = a.operand_gva;
-    let operand = crate::chip::m5_operand(a.num_clusters);
-    let region: u64 = operand.bank;
-    let aux_off: u64 = operand.tail;
-    let dispatch: u64 = if a.j813 {
+    let (op_a, op_a_end, op_b, op_b_end, support_ctrl, aux_off) = if hal400 {
+        let clusters = a.num_clusters.clamp(1, 16);
+        let width = cores_per_cluster.clamp(1, 16);
+        let extent = u64::from(width + 10 * clusters - 10) * 0x1800;
+        let stride = (extent + u64::from(clusters) * 64 + 0x3ff) & !0x3ff;
+        let a_base = (op + stride) & 0x7ff_ffff_fc00;
+        let b_base = op & 0x7ff_ffff_fc00;
+        let sc = ((op + 2 * stride) & 0x7ff_ffff_ffc0) | (1u64 << 60);
+        (a_base, a_base + extent, b_base, b_base + extent, sc, 0u64)
+    } else {
+        let operand = crate::chip::m5_operand_for(a.num_clusters, a.g17p_regs);
+        let region: u64 = operand.bank;
+        (
+            op + region + 0x400, op + region * 2 + 0x400, op, op + region,
+            op + region * 2 + 0x800, operand.tail,
+        )
+    };
+    let dispatch: u64 = if hal400 {
+        let clusters = a.num_clusters.clamp(1, 16);
+        0x14c0_8a60 | if clusters > 2 || a.sampler_heap_va != 0 { 0x1c } else { 0 }
+    } else if a.j813 {
         0x14c0_8a60
     } else if a.num_clusters > 4 {
         0x10c0_88fc
@@ -404,92 +458,146 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
     let m5_ordinal = a.kick_count.wrapping_add(1);
     let pred_id = if a.kick_count == 0 { 1u32 } else { a.kick_count };
     let curr_id = if m5_ordinal == 0 { 1u32 } else { m5_ordinal };
-    let (obj_ids, pred_id, curr_id, submit_seq, ordinal, preempt_state, aux_control) = if a.g17d {
-        (
-            0x0000_0001_0000_0001u64,
-            1,
-            1,
-            0,
-            a.kick_count,
-            0x1480u64,
-            0,
-        )
-    } else if a.j813 {
-        /* Stock `J813_TUPLE` + 1-based submit_sequence + 0-based completion_ordinal. */
-        (
-            0x0000_0001_0000_0001u64,
-            1,
-            1,
-            u64::from(a.kick_count) + 1,
-            a.kick_count,
-            0x1480u64,
-            0,
-        )
-    } else {
-        (
-            (u64::from(pred_id) << 32) | u64::from(curr_id),
-            pred_id,
-            curr_id,
-            u64::from(m5_ordinal),
-            m5_ordinal,
-            0x1b80,
-            u64::from(a.parent_pipelined),
-        )
-    };
+    let (obj_ids, pred_id, curr_id, submit_seq, ordinal, preempt_state, aux_control) =
+        if a.g17d || a.g17p_regs {
+            (0x0000_0001_0000_0001u64, 1, 1, 0, a.kick_count, 0x1480u64, 0)
+        } else if hal400 || a.j813 {
+            /* Common26 / J813 / G18G tuple + 1-based submit_sequence + 0-based ordinal. */
+            (
+                0x0000_0001_0000_0001u64, 1, 1, u64::from(a.kick_count) + 1, a.kick_count,
+                0x1480u64, 0,
+            )
+        } else {
+            (
+                (u64::from(pred_id) << 32) | u64::from(curr_id), pred_id, curr_id,
+                u64::from(m5_ordinal), m5_ordinal, 0x1b80, u64::from(a.parent_pipelined),
+            )
+        };
 
     let scratch = a.ray.gen2;
     let scs = scratch.enabled();
     let ift = a.ray.tables.m5_words();
-    let ckpt_add: u16 = 2 * u16::from(a.matrix_ops) + 2 * u16::from(scs);
-    wr!(d;
-        d 0x000 => 3, q 0x004 => submit_seq, d 0x00c => a.context_id, q 0x010 => a.work_state_va,
-        w 0x018 => 37 + ckpt_add, w 0x01a => 39 + ckpt_add, w 0x01c => 39 + ckpt_add,
-        w 0x01e => 40 + ckpt_add,
-    );
+    let window_disp = (if hal400 && !scs { 0x00ff_0000 } else { scratch.window_word() })
+        | (u64::from(a.matrix_ops) << 25);
+    let driver_val = if hal400 {
+        let next = scratch.driver_word().wrapping_add(1);
+        if next < 32 { next } else { 0 }
+    } else {
+        scratch.driver_word()
+    };
+    let stack_val = if hal400 { scratch.stack_word() & 0xffff_fff8 } else { scratch.stack_word() };
+    let fl_slot_val = if hal400 {
+        i64::from(a.free_list_slot as i32) as u64
+    } else {
+        u64::from(a.free_list_slot)
+    };
 
-    {
+    let (ckpt, total) = if a.g17p_regs {
         let mut rw = RegWriter::new(d, 0x040);
         if scs {
-            rw.push(0x17e1, 1);
+            rw.push(0x17d9, 1);
         }
-        if a.matrix_ops {
-            rw.push(0x17f1, 1);
-        }
+        let aux_word = if a.ray.auxiliary != 0 {
+            u64::from(a.ray.auxiliary)
+        } else if scs {
+            8
+        } else {
+            0
+        };
+        regs!(rw;
+            0x1a510 => pre, 0x1a420 => a.cdm_base_va, 0x1a4d0 => pre + preempt_state,
+            0x1a4d8 => pre + preempt_state + 8, 0x1a4e0 => pre + preempt_state + 16,
+            0x1a4e8 => pre + preempt_state + 24, 0x1a440 => 0x1_5402_4201, 0x1a458 => dispatch,
+            0x101d9 => 0x1c, 0x1a089 => ift[0], 0x1a091 => ift[1], 0x1a059 => ift[2],
+            0x1a061 => ift[3], 0x1a0b9 => ift[4], 0x1a0c1 => ift[5],
+            0x101d1 => scratch.size_word(), 0x0d479 => aux_word,
+            0x1a0e9 => scratch.stack_word(), 0x107a1 => scratch.window_word(),
+            0x0a599 => a.resource_policy, 0x0d411 => 0x0002_0000_0001, 0x1a540 => obj_ids,
+            0x014a9 => obj_ids, 0x0a351 => obj_ids, 0x10201 => key, 0x10428 => key,
+            0x14028 => u64::from(a.free_list_slot), 0x14070 => a.usage_gva | 1,
+            0x10229 => support_ctrl, 0x140a8 => op + aux_off,
+            0x10099 => op_a | 5, 0x10091 => op_a_end,
+            0x0a5c1 => op_b | 5, 0x0a5c9 => op_b_end, 0x1a440 => 0x1_5402_4209,
+            0x0a599 => 0x0060_0040_0020,
+        );
+        let total = rw.finish_m5(a.desc_low_va) as u16;
+        (34 + u16::from(scs), total)
+    } else {
+        let mut rw = RegWriter::new(d, 0x040);
+        if scs { rw.push(hr.ray_pre, 1); }
+        if a.matrix_ops { rw.push(hr.mat_pre, 1); }
         regs!(rw;
             0x1a510 => pre, 0x1a420 => a.cdm_base_va, 0x1a4d0 => pre + preempt_state,
             0x1a4d8 => pre + preempt_state + 8, 0x1a4e0 => pre + preempt_state + 16,
             0x1a4e8 => pre + preempt_state + 24, 0x1a440 => 0x1_5402_4201,
-            0x0d4a1 => a.resource_control, 0x0d411 => 0x0002_0000_0001,
-            0x0a599 => a.resource_policy, 0x1a458 => dispatch, 0x101d9 => 0x1c, 0x1a089 => ift[0],
-            0x1a091 => ift[1], 0x1a059 => ift[2], 0x1a061 => ift[3], 0x1a0b9 => ift[4],
-            0x1a0c1 => ift[5], 0x101d1 => scratch.size_word(),
-            0x0d479 => u64::from(a.ray.auxiliary), 0x1a0e9 => scratch.stack_word(),
-            0x1a141 => scratch.driver_word(),
-            0x107a1 => scratch.window_word() | (u64::from(a.matrix_ops) << 25),
-            0x1a540 => obj_ids, 0x014a9 => obj_ids, 0x0a351 => obj_ids, 0x0a731 => aux_control,
-            0x10201 => key, 0x10428 => key, 0x14028 => u64::from(a.free_list_slot),
-            0x14070 => a.usage_gva | 1, 0x10229 => op + region * 2 + 0x800,
-            0x140a8 => op + aux_off,
         );
-        if scs {
-            rw.push(0x17d9, 1);
+        if hal400 {
+            rw.push(0xa5e1, crate::hal400::DEFAULT_RESOURCE_WORD);
+            if a.sampler_heap_va != 0 { rw.push(0xa0f1, a.sampler_heap_va & !0xfff); }
+        } else {
+            regs!(rw;
+                0x0d4a1 => a.resource_control, 0x0d411 => 0x0002_0000_0001,
+                0x0a599 => a.resource_policy,
+            );
         }
-        if a.matrix_ops {
-            rw.push(0x17e9, 1);
+        regs!(rw; 0x1a458 => dispatch, 0x101d9 => 0x1c);
+        if hal400 {
+            let aw = crate::hal400::ADDRESS_WINDOWS;
+            regs!(rw; 0xa111 => aw[0], 0xa131 => aw[1], 0xa151 => aw[2]);
         }
         regs!(rw;
-            0x10099 => op + region + 0x405, 0x10091 => op + region * 2 + 0x400, 0x0a5c1 => op + 5,
-            0x0a5c9 => op + region, 0x0a731 => 0, 0x1a440 => 0x1_5402_4209,
-            0x0a599 => 0x0060_0040_0020,
+            hr.ift[0] => ift[0], hr.ift[1] => ift[1], hr.ift[2] => ift[2],
+            hr.ift[3] => ift[3], hr.ift[4] => ift[4], hr.ift[5] => ift[5],
+            0x101d1 => scratch.size_word(),
         );
-        let _ = rw.finish_m5(a.desc_low_va);
+        if !hal400 { rw.push(0x0d479, u64::from(a.ray.auxiliary)); }
+        regs!(rw;
+            hr.stack => stack_val, hr.driver => driver_val, 0x107a1 => window_disp,
+            0x1a540 => obj_ids, hr.obj_id => obj_ids, 0x0a351 => obj_ids,
+            0x0a731 => aux_control, 0x10201 => key, 0x10428 => key,
+            hr.fl_slot => fl_slot_val,
+        );
+        if hal400 {
+            regs!(rw; 0xa611 => 0, 0x10229 => support_ctrl);
+        } else {
+            regs!(rw; 0x14070 => a.usage_gva | 1, 0x10229 => support_ctrl, 0x140a8 => op + aux_off);
+        }
+        if scs { rw.push(hr.ray_post, 1); }
+        if a.matrix_ops { rw.push(hr.mat_post, 1); }
+        regs!(rw;
+            0x10099 => op_a | 5, 0x10091 => op_a_end, 0x0a5c1 => op_b | 5, 0x0a5c9 => op_b_end,
+        );
+        let ckpt = rw.count as u16;
+        regs!(rw; 0x0a731 => 0, 0x1a440 => 0x1_5402_4209);
+        if !hal400 { rw.push(0x0a599, 0x0060_0040_0020); }
+        let total = rw.finish_m5(a.desc_low_va) as u16;
+        (ckpt, total)
+    };
+
+    wr!(d;
+        d 0x000 => 3, q 0x004 => submit_seq, d 0x00c => a.context_id,
+        q 0x010 => a.work_state_va,
+    );
+    if a.g17p_regs {
+        let scs_add = u16::from(scs);
+        wr!(d;
+            w 0x018 => 34 + scs_add, w 0x01a => 35 + scs_add, w 0x01c => 35 + scs_add,
+            w 0x01e => 36 + scs_add,
+        );
+    } else if hal400 {
+        wr!(d; w 0x018 => ckpt, w 0x01a => total, w 0x01c => total);
+    } else {
+        let ckpt_add: u16 = 2 * u16::from(a.matrix_ops) + 2 * u16::from(scs);
+        wr!(d;
+            w 0x018 => 37 + ckpt_add, w 0x01a => 39 + ckpt_add, w 0x01c => 39 + ckpt_add,
+            w 0x01e => 40 + ckpt_add,
+        );
     }
 
     {
         let mut rw = RegWriter::new(d, 0x760);
         regs!(rw;
-            0x10099 => op + 5, 0x10091 => op + region, 0x0a5c1 => op + region + 0x405,
-            0x0a5c9 => op + region * 2 + 0x400,
+            0x10099 => op_b | 5, 0x10091 => op_b_end, 0x0a5c1 => op_a | 5, 0x0a5c9 => op_a_end,
         );
         let _ = rw.finish_m5(a.desc_low_va);
     }
@@ -503,17 +611,27 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
         q 0xf94 => a.ts_end_va,
     );
 
-    let tail = if a.j813 { 0xfb2usize } else { 0xfacusize };
-    wr!(d;
-        q tail => a.free_list_control_va, b tail + 0x08 => u8::from(a.free_list_control_va != 0),
-        q tail + 0x19 => a.usage_fw_va,
-        q tail + 0x21 => if a.j813 { 0x0400_0000_0000_0002 } else { 1 },
-    );
-    if a.j813 {
-        const J813_EVENT_META: [u8; 16] =
-            [0, 0, 0x55, 0x01, 0, 0, 0, 0, 0, 0, 0x85, 0, 0, 0, 0, 0];
-        d[tail + 0x09..tail + 0x19].copy_from_slice(&J813_EVENT_META);
+    if hal400 {
+        wr!(d;
+            b 0xfb4 => u8::from(a.free_list_control_va != 0),
+            q 0xfb5 => a.free_list_control_va,
+            q 0x1006 => window_disp,
+        );
+    } else {
+        let tail = if a.j813 { 0xfb2usize } else { 0xfacusize };
+        wr!(d;
+            q tail => a.free_list_control_va,
+            b tail + 0x08 => u8::from(a.free_list_control_va != 0),
+            q tail + 0x19 => a.usage_fw_va,
+            q tail + 0x21 => if a.j813 { 0x0400_0000_0000_0002 } else { 1 },
+        );
+        if a.j813 {
+            const J813_EVENT_META: [u8; 16] =
+                [0, 0, 0x55, 0x01, 0, 0, 0, 0, 0, 0, 0x85, 0, 0, 0, 0, 0];
+            d[tail + 0x09..tail + 0x19].copy_from_slice(&J813_EVENT_META);
+        }
     }
+    ckpt
 }
 
 #[cfg(CONFIG_KUNIT = "y")]
@@ -525,7 +643,7 @@ pub(crate) fn encode_sksm_kick_entry(
 ) {
     encode_sksm_kick_entry_for(
         dst, qid, prio, ts, parent_ts, parent_pipelined, extra_deps, desc_fw_va, desc_low_va,
-        queue_va, qos_slot, context_id, is_m5, g17d, false, matrix_ops, scs,
+        queue_va, qos_slot, context_id, is_m5, g17d, false, false, matrix_ops, scs,
     );
 }
 
@@ -533,11 +651,25 @@ pub(crate) fn encode_sksm_kick_entry(
 pub(crate) fn encode_sksm_kick_entry_for(
     dst: &mut [u8], qid: u32, prio: u8, ts: u64, parent_ts: u64, parent_pipelined: bool,
     extra_deps: &[(u32, u64, u64)], desc_fw_va: u64, desc_low_va: u64, queue_va: u64,
-    qos_slot: u32, context_id: u32, is_m5: bool, g17d: bool, j813: bool, matrix_ops: bool, scs: bool,
+    qos_slot: u32, context_id: u32, is_m5: bool, g17d: bool, j813: bool, g17p_regs: bool,
+    matrix_ops: bool, scs: bool,
 ) {
     encode_sksm_compute_kick::<false>(
         dst, qid, prio, ts, parent_ts, parent_pipelined, extra_deps, desc_fw_va, desc_low_va,
-        queue_va, qos_slot, context_id, is_m5, g17d, j813, matrix_ops, scs,
+        queue_va, qos_slot, context_id, is_m5, g17d, j813, g17p_regs, matrix_ops, scs, None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_sksm_kick_entry_g18(
+    dst: &mut [u8], qid: u32, prio: u8, ts: u64, parent_ts: u64,
+    extra_deps: &[(u32, u64, u64)], desc_fw_va: u64, desc_low_va: u64, queue_va: u64,
+    qos_slot: u32, context_id: u32, matrix_ops: bool, scs: bool, main_count: u16,
+) {
+    encode_sksm_compute_kick::<false>(
+        dst, qid, prio, ts, parent_ts, false, extra_deps, desc_fw_va, desc_low_va,
+        queue_va, qos_slot, context_id, true, false, true, false, matrix_ops, scs,
+        Some(main_count),
     );
 }
 
@@ -548,7 +680,7 @@ pub(crate) fn encode_sksm_kick_entry_v25f84(
 ) {
     encode_sksm_compute_kick::<true>(
         dst, qid, prio, ts, parent_ts, false, extra_deps, desc_fw_va, desc_low_va, queue_va,
-        qos_slot, context_id, false, false, false, false, scs,
+        qos_slot, context_id, false, false, false, false, false, scs, None,
     );
 }
 
@@ -557,7 +689,8 @@ pub(crate) fn encode_sksm_kick_entry_v25f84(
 fn encode_sksm_compute_kick<const V25F84: bool>(
     dst: &mut [u8], qid: u32, prio: u8, ts: u64, parent_ts: u64, parent_pipelined: bool,
     extra_deps: &[(u32, u64, u64)], desc_fw_va: u64, desc_low_va: u64, queue_va: u64,
-    qos_slot: u32, context_id: u32, is_m5: bool, g17d: bool, j813: bool, matrix_ops: bool, scs: bool,
+    qos_slot: u32, context_id: u32, is_m5: bool, g17d: bool, j813: bool, g17p_regs: bool,
+    matrix_ops: bool, scs: bool, hal400_ckpt: Option<u16>,
 ) {
     dst[..0x200].fill(0);
     let mut header = (ts << 2) | (u64::from(qid) << 42) | ((u64::from(prio)) << 59);
@@ -593,7 +726,7 @@ fn encode_sksm_compute_kick<const V25F84: bool>(
     put_u64(dst, 0x020, dep_ctrl);
 
     if is_m5 {
-        if j813 {
+        if j813 && hal400_ckpt.is_none() {
             /* J813 compute waits on event 64 + context_id (word 1 at 0x130, no gate). */
             put_u64(dst, 0x130, 1u64 << (context_id & 63));
         } else {
@@ -606,7 +739,11 @@ fn encode_sksm_compute_kick<const V25F84: bool>(
         put_u64(dst, 0x138, 4);
     }
 
-    let ckpt0: u64 = if is_m5 {
+    let ckpt0: u64 = if let Some(ckpt) = hal400_ckpt {
+        u64::from(ckpt)
+    } else if is_m5 && g17p_regs {
+        34 + u64::from(scs)
+    } else if is_m5 {
         37 + 2 * u64::from(scs) + 2 * u64::from(matrix_ops)
     } else {
         u64::from(compute_checkpoint::<V25F84>(scs))
@@ -748,6 +885,22 @@ pub(crate) fn encode_sksm_queue_config(
     scheduler_va: u64, qos_slot: u32, qos_update: bool, owner_pid: u32, pb_va: u64, pb_token: u64,
     pb_slot: u32, fragment_qid: u32, comp_seed: Option<u64>, context_update: bool,
 ) {
+    encode_sksm_queue_config_for(
+        dst, kick_ring_va, kick_ring_fw_va, qid, install, prio, dm, policy, context_id, fl_va,
+        fl_gen, fl_slot, scheduler_va, qos_slot, qos_update, owner_pid, pb_va, pb_token, pb_slot,
+        fragment_qid, comp_seed, context_update, false,
+    );
+}
+
+/// Shared tag-15 queue configuration encoder for HAL200/HAL300 (`pb_off = 0x6e`)
+/// and HAL400 (`pb_off = 0x7a`, 12-byte extension slot at `+0x6e..+0x7a`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_sksm_queue_config_for(
+    dst: &mut [u8], kick_ring_va: u64, kick_ring_fw_va: u64, qid: u32, install: bool, prio: u8,
+    dm: u16, policy: u16, context_id: u32, fl_va: u64, fl_gen: u64, fl_slot: u32,
+    scheduler_va: u64, qos_slot: u32, qos_update: bool, owner_pid: u32, pb_va: u64, pb_token: u64,
+    pb_slot: u32, fragment_qid: u32, comp_seed: Option<u64>, context_update: bool, hal400: bool,
+) {
     dst[..0xc0].fill(0);
     wr!(dst;
         d 0x00 => 0x0f, q 0x08 => kick_ring_va, q 0x10 => kick_ring_fw_va, w 0x18 => qid as u16,
@@ -756,11 +909,13 @@ pub(crate) fn encode_sksm_queue_config(
     if let Some(seed) = comp_seed {
         wr!(dst; d 0x26 => 1, q 0x2a => seed);
     }
+    let pb_off = if hal400 { 0x7ausize } else { 0x6eusize };
     wr!(dst;
-        w 0x32 => context_id as u16, q 0x36 => fl_va, q 0x3e => fl_gen, d 0x46 => fl_slot,
-        q 0x4a => scheduler_va, d 0x52 => u32::from(qos_update), w 0x56 => qos_slot as u16,
+        d 0x32 => context_id, q 0x36 => fl_va, q 0x3e => fl_gen, d 0x46 => fl_slot,
+        q 0x4a => scheduler_va, d 0x52 => u32::from(qos_update), d 0x56 => qos_slot,
         d 0x5a => owner_pid, w 0x5e => policy, w 0x62 => u16::from(context_update), w 0x66 => 1,
-        q 0x6e => pb_va, q 0x76 => pb_token, d 0x7e => pb_slot, d 0x82 => fragment_qid,
+        q pb_off => pb_va, q pb_off + 0x08 => pb_token, d pb_off + 0x10 => pb_slot,
+        d pb_off + 0x14 => fragment_qid,
     );
 }
 
@@ -829,7 +984,7 @@ pub(crate) fn encode_sksm_freelist_m5(
     }
 }
 
-/// J813 G17P-form pool control (stock `g17/fw/m5/pool.rs:372` `encode_j813_state`):
+/// J813 / Common 26B123 G17P-form pool control (stock `g17/fw/m5/pool.rs:372` `encode_j813_state`):
 /// 0x68-byte control with run cursor +0x48 (`blocks * 8`), submitted ptr +0x4c, completed +0x54.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_sksm_freelist_j813(
@@ -844,6 +999,18 @@ pub(crate) fn encode_sksm_freelist_j813(
         d 0x1c => dir_entries, d 0x24 => pages, d 0x2c => pages, q 0x30 => freelist_va,
         d 0x48 => blocks * 8, q 0x4c => submitted_va, d 0x5c => u32::from(compute),
         d 0x60 => if compute { 1 } else { 2 },
+    );
+}
+
+/// Encode a G17P-silicon `PagePoolDescriptor` row (`g17p_regs`) for Common 26B123.
+pub(crate) fn encode_sksm_page_pool_g17p_m5(
+    row: &mut [u8], dir_va: u64, blocks: usize, dir_entries: u32, block_bytes: usize,
+) {
+    let pages = (blocks as u64) * ((block_bytes as u64) >> 12);
+    row[..0x40].fill(0);
+    wr!(row;
+        q 0x00 => (u64::from(dir_entries) << 41) | (dir_va >> 7),
+        q 0x08 => pages << 33, q 0x10 => pages,
     );
 }
 
@@ -1242,7 +1409,8 @@ impl ClassicClusterLayout {
         num_clusters: u32,
         pb_heap_bytes: u64,
     ) -> Option<Self> {
-        const CLUSTER_M4_MIN: u64 = 0x8 * 128;
+        // Minimum M4 (0x16c41/0x1ca40) metadata size matching macOS (covers partial renders).
+        const CLUSTER_M4_MIN: u64 = 0x1c00;
         const CLUSTER_4C_M2_SIZE: u64 = 0x1180;
         const CLUSTER_4C_M3_SIZE: u64 = 0x2800;
         const CLUSTER_4C_M4_MIN: u64 = 0x10 * 128;
@@ -1293,24 +1461,35 @@ impl ClassicClusterLayout {
     }
 }
 
-/// Clustered TA eligibility for multi-cluster Classic G15 GPUs: 1 layer, 1 sample, 32x32 utiles
-/// (`utile_config == 0xa000`), excluding `NO_VERTEX_CLUSTERING` and `FEW_PRIMITIVES` (which sets
-/// `ISP_CONTROL` bit 0 and is hardware-incompatible with clustered tilemaps).
+/// Clustered TA eligibility for multi-cluster Classic G15 GPUs, gated by `mode`:
+/// `0` = disabled, `1` = 1 layer / 1 sample / 32x32 utiles (`utile_config == 0xa000`),
+/// `2` = 1 layer / 1 sample / any utile size, `3` = 1 layer / any utile and sample count.
+/// Always excludes `NO_VERTEX_CLUSTERING` and `FEW_PRIMITIVES` (hardware-incompatible with
+/// clustered tilemaps).
 #[inline]
 pub(crate) fn classic_cluster_eligible(
     pkt: &uapi::drm_aurora_pkt_render,
     geo: &ClassicGeometry,
     is_g15s: bool,
     num_clusters: u32,
+    mode: u32,
 ) -> bool {
     const EXCLUDE_FLAGS: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING
         | uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES;
-    is_g15s
-        && num_clusters > 1
-        && ClassicClusterLayout::cluster_control(num_clusters).is_some()
-        && pkt.layers == 1
-        && geo.utile_config == 0xa000
-        && (pkt.render_flags & EXCLUDE_FLAGS) == 0
+    if mode == 0
+        || !is_g15s
+        || num_clusters <= 1
+        || ClassicClusterLayout::cluster_control(num_clusters).is_none()
+        || pkt.layers != 1
+        || (pkt.render_flags & EXCLUDE_FLAGS) != 0
+    {
+        return false;
+    }
+    match mode {
+        1 => geo.utile_config == 0xa000,
+        2 => pkt.samples == 1,
+        _ => true,
+    }
 }
 
 pub(crate) fn encode_classic_scene(
@@ -2360,6 +2539,7 @@ pub(crate) struct SksmRenderArgs<'a> {
     pub(crate) stages: [crate::resources::StagePlan; 2],
     pub(crate) g17d: bool,
     pub(crate) j813: bool,
+    pub(crate) g17p_regs: bool,
     pub(crate) mesh_class: u8,
     pub(crate) mesh_storage: u64,
     pub(crate) ray: [crate::rt::StageRay; 2],
@@ -2378,22 +2558,22 @@ const fn ptc_control(maximum: u32) -> u64 {
     ((maximum as u64) << 32) | 0x40_0020
 }
 
-struct SksmRenderPassDerived {
-    tiles_x: u64,
-    tiles_y: u64,
-    region_size: u64,
-    macro_tiles: u64,
-    utile_slots: u64,
+pub(crate) struct SksmRenderPassDerived {
+    pub(crate) tiles_x: u64,
+    pub(crate) tiles_y: u64,
+    pub(crate) region_size: u64,
+    pub(crate) macro_tiles: u64,
+    pub(crate) utile_slots: u64,
     x_blocks_9: u64,
     y_blocks_9: u64,
-    x_blocks_10: u64,
-    y_blocks_10: u64,
-    screen: u64,
-    pixels: u64,
-    macro_size: u64,
-    utile_config: u64,
-    tile_config: u64,
-    layer_mode: u64,
+    pub(crate) x_blocks_10: u64,
+    pub(crate) y_blocks_10: u64,
+    pub(crate) screen: u64,
+    pub(crate) pixels: u64,
+    pub(crate) macro_size: u64,
+    pub(crate) utile_config: u64,
+    pub(crate) tile_config: u64,
+    pub(crate) layer_mode: u64,
     tib_blocks: u64,
     partial_zls_ctrl: u64,
     partial_zls_reload: u64,
@@ -2403,11 +2583,11 @@ struct SksmRenderPassDerived {
     pbg_va: u64,
     peot_va: u64,
     stencil_clear: u32,
-    samples_log2: u8,
+    pub(crate) samples_log2: u8,
 }
 
 impl SksmRenderPassDerived {
-    fn compute(pkt: &uapi::drm_aurora_pkt_render, usc_base: u64) -> Self {
+    pub(crate) fn compute(pkt: &uapi::drm_aurora_pkt_render, usc_base: u64) -> Self {
         let w = u64::from(pkt.width_px.max(1));
         let h = u64::from(pkt.height_px.max(1));
         let layers = u64::from(pkt.layers).max(1);
@@ -2884,7 +3064,7 @@ impl SksmRenderDynamic {
         Self::with(a, &SksmRenderPassDerived::compute(a.pkt, a.usc_exec_base), is_m5)
     }
 
-    fn with(a: &SksmRenderArgs<'_>, d: &SksmRenderPassDerived, is_m5: bool) -> Self {
+    pub(crate) fn with(a: &SksmRenderArgs<'_>, d: &SksmRenderPassDerived, is_m5: bool) -> Self {
         let p = a.pkt;
         let (deflake_base, deflake_aux, deflake_stream) = if is_m5 {
             let (aux_off, stream_off): (u64, u64) = match a.num_clusters.max(1) {
@@ -2936,11 +3116,21 @@ pub(crate) fn encode_sksm_render_m5(
     fs: &mut [u8],
     a: &SksmRenderArgs<'_>,
 ) -> (KickSlots, KickSlots) {
+    encode_sksm_render_m5_for(ta, fs, a, false)
+}
+
+/// Shared HAL300 (M5) / HAL400 (M6) TA + 3D render command descriptor encoder.
+pub(crate) fn encode_sksm_render_m5_for(
+    ta: &mut [u8],
+    fs: &mut [u8],
+    a: &SksmRenderArgs<'_>,
+    hal400: bool,
+) -> (KickSlots, KickSlots) {
     let p = a.pkt;
     let d = SksmRenderPassDerived::compute(p, a.usc_exec_base);
     let v = SksmRenderDynamic::with(a, &d, true);
-    ta[..0x9a0].fill(0);
-    fs[..0x2240].fill(0);
+    ta[..if hal400 { crate::hal400::TA_CMD_BYTES } else { 0x9a0 }].fill(0);
+    fs[..if hal400 { crate::hal400::FS_CMD_BYTES } else { 0x2240 }].fill(0);
     if a.g17d {
         put_u32(ta, 0x892, 1);
         put_u32(fs, 0x20fc, 1);
@@ -2960,7 +3150,13 @@ pub(crate) fn encode_sksm_render_m5(
         8 => (0x0030_0640, 4),
         _ => (0x0020_0440, 4),
     };
-    let disp_ctrl: u64 = if clusters > 4 { 0x10c0_88fc } else { 0x10c0_8860 };
+    let disp_ctrl: u64 = if a.g17p_regs {
+        0x8860
+    } else if clusters > 4 {
+        0x10c0_88fc
+    } else {
+        0x10c0_8860
+    };
     let frag_disp: u64 = if clusters > 4 { 0x88fc } else { 0x8860 };
 
     let tilemap = v.tilemap;
@@ -2978,30 +3174,32 @@ pub(crate) fn encode_sksm_render_m5(
     let deflake_stream = v.deflake_stream;
     let vdm = v.vdm;
 
-    let isp_sample_ctrl: u64 = {
-        let s = 1u32 << d.samples_log2;
-        if s <= 1 {
-            0
-        } else {
-            let sb = (u32::from(p.sample_size_bytes).max(8) + 7) & !7;
-            let groups = sb.div_ceil(32);
-            let uw = if p.utile_width_px == 16 { 16u32 } else { 32u32 };
-            let uh = if p.utile_height_px == 16 { 16u32 } else { 32u32 };
-            let units = (uw >> 3) * (uh >> 2) * groups;
-            let v = match s {
-                2 => units.max(8) >> 3,
-                4 => units >> 1,
-                8 => units,
-                _ => 0,
-            };
-            let v = if s == 2 && uw == 16 && uh == 16 { v } else { v >> 1 };
-            u64::from(v & 0x1f) << 16
-        }
+    let samples = 1u32 << d.samples_log2;
+    let isp_sample_ctrl: u64 = if a.g17p_regs {
+        let uw = if p.utile_width_px == 16 { 16u64 } else { 32u64 };
+        let uh = if p.utile_height_px == 16 { 16u64 } else { 32u64 };
+        (u64::from(p.sample_size_bytes) * uw * uh * u64::from(samples)).div_ceil(2048)
+    } else if samples <= 1 {
+        0
+    } else if hal400 {
+        u64::from(samples) << 16
+    } else {
+        let sb = (u32::from(p.sample_size_bytes).max(8) + 7) & !7;
+        let groups = sb.div_ceil(32);
+        let uw = if p.utile_width_px == 16 { 16u32 } else { 32u32 };
+        let uh = if p.utile_height_px == 16 { 16u32 } else { 32u32 };
+        let units = (uw >> 3) * (uh >> 2) * groups;
+        let v = match samples {
+            2 => units.max(8) >> 3,
+            4 => units >> 1,
+            8 => units,
+            _ => 0,
+        };
+        let v = if samples == 2 && uw == 16 && uh == 16 { v } else { v >> 1 };
+        u64::from(v & 0x1f) << 16
     };
-    let m5_aux_flags: u64 = 0x10_c000
-        | u64::from(
-            (p.render_flags & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES) != 0,
-        )
+    let m5_aux_flags: u64 = (if a.g17p_regs { 0xc000 } else { 0x10_c000 })
+        | u64::from(few_primitives)
         | (u64::from(
             (p.render_flags & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_DBIAS_IS_INT) != 0,
         ) << 18);
@@ -3016,19 +3214,29 @@ pub(crate) fn encode_sksm_render_m5(
             p.stencil_base != 0 && ((p.zls_ctrl & (1 << 14)) != 0 || (p.zls_ctrl & (1 << 18)) == 0),
         ) << 19);
 
-    let m5_tile_state: u64 = 0x20_0003_6011
-        | ((d.tiles_x - 1) << 42)
-        | ((d.tiles_y - 1) << 52)
-        | ((d.utile_config & 0xf000) << 26)
-        | if p.layers > 1 { 1u64 << 32 } else { 0 };
+    let m5_tile_state: u64 = if a.g17p_regs {
+        0x3717fu64
+            | (1u64 << 37)
+            | ((d.utile_config & 0xf000) << 28)
+            | ((d.tiles_x - 1) << 44)
+            | ((d.tiles_y - 1) << 53)
+            | if p.layers > 1 { 1u64 << 32 } else { 0 }
+    } else {
+        0x20_0003_6011
+            | ((d.tiles_x - 1) << 42)
+            | ((d.tiles_y - 1) << 52)
+            | ((d.utile_config & 0xf000) << 26)
+            | if p.layers > 1 { 1u64 << 32 } else { 0 }
+    };
+    let emit_gtp = !a.j813 || hal400;
 
     let n_ta = {
         let mut rw = RegWriter::new(ta, 0x060);
-        if a.j813 {
+        if a.j813 && !hal400 {
             rw.push(0x1748, 1);
         }
         regs!(rw; 0x10141 => 0x200, 0x1c039 => tilemap, 0x1c9c8 => tilemap);
-        if !a.j813 {
+        if emit_gtp {
             regs!(rw; 0x1c041 => gtp(1), 0x1c9d0 => gtp(1));
         }
         regs!(rw;
@@ -3038,13 +3246,13 @@ pub(crate) fn encode_sksm_render_m5(
             0x10119 => deflake_aux, 0x1c9b8 => deflake_aux, 0x1c958 => 1, 0x1c950 => v.deflake,
             0x1c930 => 0, 0x1c880 => vdm,
         );
-        if !a.j813 {
+        if emit_gtp {
             regs!(rw;
                 0x1c948 => gtp(4), 0x1c888 => gtp(5), 0x1c890 => seg_ctrl, 0x1c918 => seg_idx,
             );
         }
         regs!(rw; 0x1c079 => layermeta, 0x1c9d8 => layermeta);
-        if !a.j813 {
+        if emit_gtp {
             regs!(rw;
                 0x1c089 => gtp(2), 0x1c9e0 => gtp(2), 0x16c41 => gtp(6) & !0x7f,
                 0x1ca40 => gtp(6) & !0x7f, 0x1c9a8 => min_free_tvb, 0x1c920 => gtp(7) & !0x3f,
@@ -3052,32 +3260,76 @@ pub(crate) fn encode_sksm_render_m5(
         }
         regs!(rw;
             0x10151 => 0, 0x1c199 => 0, 0x1c1a1 => 0, 0x1c1a9 => 0, 0x1c1b1 => 0, 0x1c1b9 => 0,
-            0x0d499 => a.stages[0].resource_flags, 0x0d419 => 0x2_0000_0001,
-            0x0a5a1 => ptc_control(a.stages[0].ptc_max), 0x1c8f8 => disp_ctrl,
-            0x1c0b1 => d.region_size, 0x1c850 => d.region_size, 0x10131 => 0x88,
-            0x10121 => p.ppp_ctrl, 0x10129 => d.pixels, 0x101b9 => d.screen,
-            0x1c069 => d.x_blocks_10, 0x1c071 => d.y_blocks_10, 0x1c081 => d.macro_tiles,
-            0x1c0a9 => d.utile_slots, 0x1ca50 => d.screen, 0x1ca58 => d.utile_config,
-            0x1ca60 => 0x200, 0x1ca70 => d.x_blocks_10, 0x1ca78 => d.y_blocks_10,
-            0x1ca68 => d.macro_tiles, 0x10171 => 0x100, 0x10169 => d.layer_mode,
-            0x1c8e0 => u64::MAX, 0x1c8e8 => u64::MAX, 0x1c898 => 0x700, 0x101e1 => 0x1c,
-            0x1c9e8 => d.layer_mode & 0x47ff, 0x1a099 => 0, 0x1a0a1 => 0, 0x1a069 => 0,
-            0x1a071 => 0, 0x1a0c9 => 0, 0x1a0d1 => 0, 0x101c9 => 0, 0x0d471 => 0, 0x1a0f1 => 8,
-            0x1a149 => 0, 0x10799 => 0x00ff_0000,
         );
+        if hal400 {
+            rw.push(0xa5e9, crate::hal400::DEFAULT_RESOURCE_WORD);
+        } else {
+            regs!(rw;
+                0x0d499 => a.stages[0].resource_flags, 0x0d419 => 0x2_0000_0001,
+                0x0a5a1 => ptc_control(a.stages[0].ptc_max),
+            );
+        }
+        regs!(rw;
+            0x1c8f8 => disp_ctrl, 0x1c0b1 => d.region_size, 0x1c850 => d.region_size,
+            0x10131 => if a.g17p_regs { p.ppp_multisamplectl } else { 0x88 },
+            0x10121 => p.ppp_ctrl | if hal400 { 0x200 } else { 0 },
+            0x10129 => d.pixels, 0x101b9 => d.screen,
+            0x1c069 => if a.g17p_regs { d.x_blocks_9 } else { d.x_blocks_10 },
+            0x1c071 => if a.g17p_regs { d.y_blocks_9 } else { d.y_blocks_10 },
+            0x1c081 => d.macro_tiles, 0x1c0a9 => d.utile_slots,
+        );
+        if !a.g17p_regs {
+            regs!(rw;
+                0x1ca50 => d.screen, 0x1ca58 => d.utile_config, 0x1ca60 => 0x200,
+                0x1ca70 => d.x_blocks_10, 0x1ca78 => d.y_blocks_10, 0x1ca68 => d.macro_tiles,
+            );
+        }
+        regs!(rw; 0x10171 => 0x100, 0x10169 => d.layer_mode);
+        if hal400 {
+            let aw = crate::hal400::ADDRESS_WINDOWS;
+            regs!(rw; 0xa109 => aw[0], 0xa129 => aw[1], 0xa149 => aw[2]);
+        }
+        regs!(rw;
+            0x1c8e0 => u64::MAX, 0x1c8e8 => u64::MAX,
+            0x1c898 => if a.g17p_regs { 0 } else { 0x700 },
+            0x101e1 => 0x1c, 0x1c9e8 => d.layer_mode & 0x47ff,
+        );
+        if hal400 {
+            regs!(rw;
+                0x1a089 => 0, 0x1a091 => 0, 0x1a059 => 0, 0x1a061 => 0, 0x1a0b9 => 0,
+                0x1a0c1 => 0, 0x101c9 => 0, 0x1a0e1 => 8, 0x1a111 => 1, 0x10799 => 0x00ff_0000,
+            );
+        } else {
+            regs!(rw;
+                0x1a099 => 0, 0x1a0a1 => 0, 0x1a069 => 0, 0x1a071 => 0, 0x1a0c9 => 0,
+                0x1a0d1 => 0, 0x101c9 => 0, 0x0d471 => 0, 0x1a0f1 => 8, 0x1a149 => 0,
+                0x10799 => 0x00ff_0000,
+            );
+        }
         if a.mesh_storage != 0 {
             rw.push(0x1ca48, a.mesh_storage);
         }
+        let pm_scratch = if hal400 { a.pm_scratch & !63 } else { a.pm_scratch };
         regs!(rw;
-            0x1c830 => u64::from(a.pb_slot), 0x1ca30 => a.pm_scratch, 0x16c39 => a.pm_scratch,
-            0x1c910 => a.pm_metric, 0x1ca10 => a.ta_ids, 0x014a1 => a.ta_ids, 0x0a349 => a.ta_ids,
-            0x0a739 => 0, 0x10209 => key, 0x1c9f0 => key, 0x14320 => key,
-            0x14308 => u64::from(a.fl_slot), 0x14318 => a.ta_status_va | 1,
+            0x1c830 => u64::from(a.pb_slot), 0x1ca30 => pm_scratch, 0x16c39 => pm_scratch,
+            0x1c910 => a.pm_metric, 0x1ca10 => a.ta_ids,
+            if hal400 { 0x11201 } else { 0x014a1 } => a.ta_ids, 0x0a349 => a.ta_ids,
+            0x0a739 => 0, 0x10209 => key, 0x1c9f0 => key,
         );
-        if a.j813 {
-            rw.push(0x1740, 1);
+        if hal400 {
+            regs!(rw; 0x10249 => u64::from(a.fl_slot), 0x0a619 => 0);
+        } else {
+            regs!(rw;
+                0x14320 => key, 0x14308 => u64::from(a.fl_slot), 0x14318 => a.ta_status_va | 1,
+            );
+            if a.j813 {
+                rw.push(0x1740, 1);
+            }
         }
-        regs!(rw; 0x0a739 => 0, 0x1c880 => deflake_stream, 0x1c898 => 0x701);
+        regs!(rw;
+            0x0a739 => 0, 0x1c880 => deflake_stream,
+            0x1c898 => if a.g17p_regs { 1 } else { 0x701 },
+        );
         rw.count
     };
     let ta_rce = (n_ta - 3) as u16;
@@ -3089,7 +3341,8 @@ pub(crate) fn encode_sksm_render_m5(
         q 0x060 + 0x700 => a.ta_desc_low_va + 0x060, d 0x060 + 0x708 => n_ta, q 0x780 => a.tpc_va,
         q 0x788 => a.tpc_size, d 0x79c => a.fs_qid, d 0x7a0 => a.stamp_val,
         d 0x7a4 => u32::from(a.fragment_busy), q 0x7a8 => a.fs_kick_ts & 0x00ff_ffff_ffff,
-        b 0x7b0 => a.pass_seq, b 0x7b1 => a.pass_seq, q 0x7d6 => deflake_stream, q 0x85e => 0x700,
+        b 0x7b0 => a.pass_seq, b 0x7b1 => a.pass_seq, q 0x7d6 => deflake_stream,
+        q 0x85e => if a.g17p_regs { 0 } else { 0x700 },
         d 0x86e => (a.ta_ids >> 32) as u32, d 0x876 => u32::MAX,
         d 0x89a => u32::from(
             (p.render_flags & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SHADER_WRITES) != 0
@@ -3098,26 +3351,66 @@ pub(crate) fn encode_sksm_render_m5(
         d 0x8ba => a.ta_qid, d 0x8be => a.render_channel, q 0x8c6 => v.ta_completion,
         q 0x8ce => a.ta_ids & 0xffff_ffff, q 0x8fe => a.timestamp_va,
         q 0x906 => a.timestamp_va + 8, q 0x92e => a.fl_ctrl_va, b 0x936 => 1,
-        q 0x937 => v.tail_descriptor, q 0x93f => a.ta_usage_fw_va, q 0x947 => ctx_token,
+        q 0x937 => v.tail_descriptor,
     );
+    if hal400 {
+        wr!(ta; d 0x892 => 1, q 0x91e => crate::hal400::RENDER_USC_REQUIRED[0]);
+    } else {
+        wr!(ta; q 0x93f => a.ta_usage_fw_va, q 0x947 => ctx_token);
+    }
 
     let stencil_word = v.stencil_word;
 
     let n_f0 = {
         let mut rw = RegWriter::new(fs, 0x0a0);
         regs!(rw;
-            0x01739 => 1, 0x10009 => d.utile_config, 0x15379 => p.eot.rsrc_spec,
-            0x15381 => v.eot_va, 0x153b1 => p.eot.rsrc_spec << 32, 0x153b9 => v.eot_va,
+            if hal400 { 0x8139 } else { 0x01739 } => 1, 0x10009 => d.utile_config,
+            0x15379 => p.eot.rsrc_spec, 0x15381 => v.eot_va,
+        );
+        if !a.g17p_regs {
+            regs!(rw; 0x153b1 => p.eot.rsrc_spec << 32, 0x153b9 => v.eot_va);
+        }
+        regs!(rw;
             0x15369 => p.bg.rsrc_spec, 0x15371 => v.bg_va,
             0x15131 => u64::from(p.isp_merge_upper_x), 0x15139 => u64::from(p.isp_merge_upper_y),
             0x100a1 => 0, 0x15069 => 0, 0x15071 => 0, 0x16058 => 0,
-            0x10019 => p.ppp_multisamplectl, 0x16469 => d.macro_size, 0x16030 => d.macro_size,
-            0x16471 => d.screen, 0x10791 => 0x2000_00ff_0200, 0x16098 => a.heapmeta_va,
+            0x10019 => p.ppp_multisamplectl,
+            if a.g17p_regs { 0x100b1 } else { 0x16469 } => d.macro_size, 0x16030 => d.macro_size,
+            if a.g17p_regs { 0x100d9 } else { 0x16471 } => d.screen,
+        );
+        if hal400 {
+            let aw = crate::hal400::ADDRESS_WINDOWS;
+            regs!(rw;
+                0xa101 => aw[0], 0xa121 => aw[1], 0xa141 => aw[2],
+                0x10791 => 0x2000_00ff_03ef,
+            );
+        } else {
+            rw.push(0x10791, if a.g17p_regs { 0x00ff_0200 } else { 0x2000_00ff_0200 });
+        }
+        rw.push(0x16098, a.heapmeta_va);
+        if a.g17p_regs {
+            regs!(rw; 0x15109 => p.isp_scissor_base, 0x15101 => p.isp_dbias_base);
+        }
+        regs!(rw;
             0x15021 => m5_aux_flags,
             0x15211 => (u64::from(p.height_px) << 32) | u64::from(p.width_px),
             0x15049 => 0x10_0000, 0x10051 => isp_sample_ctrl,
-            0x0d491 => a.stages[1].resource_flags, 0x0d429 => 0x2_0000_0001,
-            0x0a5a9 => ptc_control(a.stages[1].ptc_max), 0x15321 => u64::from(p.isp_zls_pixels),
+        );
+        if hal400 {
+            let fs_rw = if samples >= 4 {
+                crate::hal400::MSAA4_FRAGMENT_RESOURCE_WORD
+            } else {
+                crate::hal400::DEFAULT_RESOURCE_WORD
+            };
+            rw.push(0xa5f1, fs_rw);
+        } else {
+            regs!(rw;
+                0x0d491 => a.stages[1].resource_flags, 0x0d429 => 0x2_0000_0001,
+                0x0a5a9 => ptc_control(a.stages[1].ptc_max),
+            );
+        }
+        regs!(rw;
+            0x15321 => u64::from(p.isp_zls_pixels),
             0x15301 => u64::from(p.depth_clear_value), 0x15309 => stencil_word,
             0x15311 => p.isp_oclqry_base, 0x15319 => p.zls_ctrl, 0x15349 => 0x0404_0404,
             0x15351 => 0, 0x15329 => p.depth_base, 0x15331 => p.depth_base,
@@ -3132,52 +3425,87 @@ pub(crate) fn encode_sksm_render_m5(
             0x15439 => u64::from(p.stencil_comp_stride_bytes), 0x16429 => a.tilemap_va,
             0x16060 => v.fs_layermeta, 0x16431 => (4 * d.region_size) << 24,
             0x10039 => m5_main_tile_cfg, 0x16020 => 0, 0x16451 => 0, 0x15359 => 0,
-            0x16138 => frag_disp, 0x16461 => a.aux_fb_va, 0x16090 => a.aux_fb_va, 0x101e9 => 0x1c,
+            if a.g17p_regs { 0x100b8 } else { 0x16138 } => frag_disp, 0x16461 => a.aux_fb_va,
+            0x16090 => a.aux_fb_va, 0x101e9 => 0x1c,
         );
-        if !a.j813 {
+        if emit_gtp {
             rw.push(0x160a8, 0);
         }
+        rw.push(0x16068, m5_tile_state);
+        if hal400 {
+            regs!(rw;
+                0x1a099 => 0, 0x1a0a1 => 0, 0x1a069 => 0, 0x1a071 => 0, 0x1a0c9 => 0,
+                0x1a0d1 => 0, 0x101c1 => 0, 0x1a0e9 => 8, 0x1a119 => 1,
+            );
+        } else {
+            regs!(rw;
+                0x1a0a9 => 0, 0x1a0b1 => 0, 0x1a079 => 0, 0x1a081 => 0, 0x1a0d9 => 0,
+                0x1a0e1 => 0, 0x101c1 => 0, 0x0d469 => 0, 0x1a0f9 => 8, 0x1a151 => 0,
+            );
+        }
+        let pm_scratch = if hal400 { a.pm_scratch & !15 } else { a.pm_scratch };
         regs!(rw;
-            0x16068 => m5_tile_state, 0x1a0a9 => 0, 0x1a0b1 => 0, 0x1a079 => 0, 0x1a081 => 0,
-            0x1a0d9 => 0, 0x1a0e1 => 0, 0x101c1 => 0, 0x0d469 => 0, 0x1a0f9 => 8, 0x1a151 => 0,
-            0x160e0 => a.fs_ids, 0x01499 => a.fs_ids, 0x0a341 => a.fs_ids,
-            0x1c838 => u64::from(a.pb_slot), 0x1ca28 => a.pm_scratch,
-            0x0a741 => if a.j813 { 0 } else { a.fs_aux_control },
-            0x10211 => key, 0x10420 => key, 0x14048 => u64::from(a.fl_slot),
-            0x14080 => a.fs_status_va | 1, 0x01731 => 1, 0x0a741 => 0, 0x16020 => 1,
+            0x160e0 => a.fs_ids, if hal400 { 0x111f9 } else { 0x01499 } => a.fs_ids,
+            0x0a341 => a.fs_ids, 0x1c838 => u64::from(a.pb_slot), 0x1ca28 => pm_scratch,
+            0x0a741 => if hal400 || a.j813 { 0 } else { a.fs_aux_control },
+            0x10211 => key, 0x10420 => key,
         );
-        if !a.j813 {
+        if hal400 {
+            regs!(rw; 0x10251 => u64::from(a.fl_slot), 0x0a621 => 0, 0x8131 => 1);
+        } else {
+            regs!(rw;
+                0x14048 => u64::from(a.fl_slot), 0x14080 => a.fs_status_va | 1, 0x01731 => 1,
+            );
+        }
+        regs!(rw; 0x0a741 => 0, 0x16020 => 1);
+        if emit_gtp {
             rw.push(0x160a8, 0x20);
         }
         rw.push(0x16068, 0x4_0000);
         rw.finish_m5(a.fs_desc_low_va)
     };
 
-    let mut m5_p_both = p.zls_ctrl;
-    if p.depth_base != 0 {
-        m5_p_both |= (1 << 15) | (1 << 19);
-    }
-    if p.stencil_base != 0 {
-        m5_p_both |= (1 << 14) | (1 << 18);
-    }
-    let m5_p_store_zls =
-        (m5_p_both & !((1 << 14) | (1 << 15))) | (p.zls_ctrl & ((1 << 14) | (1 << 15)));
-    let m5_p_load_zls =
-        (m5_p_both & !((1 << 18) | (1 << 19))) | (p.zls_ctrl & ((1 << 18) | (1 << 19)));
+    let (m5_p_store_zls, m5_p_both, m5_p_load_zls) = if hal400 {
+        let store = p.zls_ctrl
+            | if p.depth_base != 0 { 1 << 19 } else { 0 }
+            | if p.depth_base != 0 && p.depth_comp_base != 0 { 1 << 6 } else { 0 }
+            | if p.stencil_base != 0 { 1 << 18 } else { 0 }
+            | if p.stencil_base != 0 && p.stencil_comp_base != 0 { 1 << 8 } else { 0 };
+        let load = p.zls_ctrl
+            | if p.depth_base != 0 { 1 << 15 } else { 0 }
+            | if p.depth_base != 0 && p.depth_comp_base != 0 { 1 << 2 } else { 0 }
+            | if p.stencil_base != 0 { 1 << 14 } else { 0 };
+        (store, store | load, load)
+    } else {
+        let mut both = p.zls_ctrl;
+        if p.depth_base != 0 { both |= (1 << 15) | (1 << 19); }
+        if p.stencil_base != 0 { both |= (1 << 14) | (1 << 18); }
+        let store = (both & !((1 << 14) | (1 << 15))) | (p.zls_ctrl & ((1 << 14) | (1 << 15)));
+        let load = (both & !((1 << 18) | (1 << 19))) | (p.zls_ctrl & ((1 << 18) | (1 << 19)));
+        (store, both, load)
+    };
     let store_flag = if d.samples_log2 == 0 {
         empty_flag
     } else {
         empty_flag && (p.bg.rsrc_spec & (1 << 6)) != 0
     };
     let store_empty = store_flag || p.depth_base != 0 || p.stencil_base != 0;
-    let load_empty = d.samples_log2 > 0 && empty_flag;
+    let load_empty = if hal400 {
+        d.samples_log2 > 0 || empty_flag
+    } else {
+        d.samples_log2 > 0 && empty_flag
+    };
+    let partial_tile_cfg = if hal400 { d.tile_config & 0x1_ffff } else { d.tile_config };
 
     let n_f1 = {
         let mut rw = RegWriter::new(fs, 0x7c0);
+        regs!(rw; 0x15379 => p.partial_eot.rsrc_spec, 0x15381 => v.peot_va);
+        if !a.g17p_regs {
+            regs!(rw; 0x153b1 => p.partial_eot.rsrc_spec << 32, 0x153b9 => v.peot_va);
+        }
         regs!(rw;
-            0x15379 => p.partial_eot.rsrc_spec, 0x15381 => v.peot_va,
-            0x153b1 => p.partial_eot.rsrc_spec << 32, 0x153b9 => v.peot_va,
-            0x10039 => ((d.tile_config | 0x20_0000) & !(1 << 16)) | (u64::from(store_empty) << 16),
+            0x10039 => ((partial_tile_cfg | 0x20_0000) & !(1 << 16))
+                | (u64::from(store_empty) << 16),
             0x15331 => p.depth_base, 0x153c9 => p.depth_comp_base, 0x15341 => p.stencil_base,
             0x153d9 => p.stencil_comp_base, 0x15421 => u64::from(p.depth_stride_bytes),
             0x15431 => u64::from(p.depth_comp_stride_bytes),
@@ -3190,11 +3518,13 @@ pub(crate) fn encode_sksm_render_m5(
 
     let n_f2 = {
         let mut rw = RegWriter::new(fs, 0xee0);
+        regs!(rw; 0x15379 => p.partial_eot.rsrc_spec, 0x15381 => v.peot_va);
+        if !a.g17p_regs {
+            regs!(rw; 0x153b1 => p.partial_eot.rsrc_spec << 32, 0x153b9 => v.peot_va);
+        }
         regs!(rw;
-            0x15379 => p.partial_eot.rsrc_spec, 0x15381 => v.peot_va,
-            0x153b1 => p.partial_eot.rsrc_spec << 32, 0x153b9 => v.peot_va,
             0x15369 => p.partial_bg.rsrc_spec, 0x15371 => v.pbg_va,
-            0x10039 => (d.tile_config & !(1 << 16)) | 0x20_0000, 0x15331 => p.depth_base,
+            0x10039 => (partial_tile_cfg & !(1 << 16)) | 0x20_0000, 0x15331 => p.depth_base,
             0x153c9 => p.depth_comp_base, 0x15341 => p.stencil_base,
             0x153d9 => p.stencil_comp_base, 0x15421 => u64::from(p.depth_stride_bytes),
             0x15431 => u64::from(p.depth_comp_stride_bytes),
@@ -3211,8 +3541,14 @@ pub(crate) fn encode_sksm_render_m5(
         let mut rw = RegWriter::new(fs, 0x1600);
         regs!(rw;
             0x15369 => p.partial_bg.rsrc_spec, 0x15371 => v.pbg_va,
-            0x10039 => ((d.tile_config | 0x20_0000) & !(1 << 16)) | (u64::from(load_empty) << 16),
-            0x15309 => stencil_word, 0x153b1 => p.eot.rsrc_spec << 32, 0x153b9 => v.eot_va,
+            0x10039 => ((partial_tile_cfg | 0x20_0000) & !(1 << 16))
+                | (u64::from(load_empty) << 16),
+            0x15309 => stencil_word,
+        );
+        if !a.g17p_regs {
+            regs!(rw; 0x153b1 => p.eot.rsrc_spec << 32, 0x153b9 => v.eot_va);
+        }
+        regs!(rw;
             0x15329 => p.depth_base, 0x153c1 => p.depth_comp_base, 0x15339 => p.stencil_base,
             0x153d1 => p.stencil_comp_base, 0x15319 => m5_p_load_zls, 0x15349 => 0x0404_0404,
         );
@@ -3223,7 +3559,7 @@ pub(crate) fn encode_sksm_render_m5(
         d 0x000 => 1, q 0x004 => v.fs_sequence, d 0x00c => a.context_id,
         q 0x020 => a.kick_record_va, q 0x028 => a.pb_va, q 0x030 => a.scene_va,
         q 0x038 => a.scene_end_va, q 0x040 => a.tilemap_va, q 0x048 => p.ppp_multisamplectl,
-        d 0x050 => 1u32 << d.samples_log2, d 0x054 => d.macro_size as u32,
+        d 0x050 => samples, d 0x054 => d.macro_size as u32,
         q 0x068 => u64::from(p.isp_merge_upper_x) | (u64::from(p.isp_merge_upper_y) << 32),
         d 0x078 => (d.tiles_x * d.tiles_y) as u32, w 0x080 => (n_f0 - 4) as u16,
         w 0x082 => (n_f0 - 2) as u16, w 0x084 => (n_f0 - 2) as u16, w 0x088 => n_f0 as u16,
@@ -3257,14 +3593,24 @@ pub(crate) fn encode_sksm_render_m5(
         d 0x2158 => a.render_channel, q 0x2160 => v.fs_completion,
         q 0x2168 => a.fs_ids & 0xffff_ffff, q 0x2198 => a.timestamp_va + 16,
         q 0x21a0 => a.timestamp_va + 24, q 0x21c8 => a.fl_ctrl_va, b 0x21d0 => 1,
-        q 0x21d9 => a.fs_usage_fw_va, q 0x21e1 => ctx_token, d 0x2209 => 1, b 0x220d => 1,
     );
-    if a.j813 {
-        /* Common 26A428/26B123 inserts 6 zero bytes before the UMA pointer in both tails. */
-        ta.copy_within(0x92e..0x990, 0x934);
-        ta[0x92e..0x934].fill(0);
-        fs.copy_within(0x21c8..0x2233, 0x21ce);
-        fs[0x21c8..0x21ce].fill(0);
+    if hal400 {
+        wr!(fs;
+            q 0x21b8 => crate::hal400::RENDER_USC_REQUIRED[1],
+            d 0x21f9 => 1,
+            b 0x21fd => 1,
+        );
+    } else {
+        wr!(fs;
+            q 0x21d9 => a.fs_usage_fw_va, q 0x21e1 => ctx_token, d 0x2209 => 1, b 0x220d => 1,
+        );
+        if a.j813 {
+            /* Common 26A428/26B123 inserts 6 zero bytes before the UMA pointer in both tails. */
+            ta.copy_within(0x92e..0x990, 0x934);
+            ta[0x92e..0x934].fill(0);
+            fs.copy_within(0x21c8..0x2233, 0x21ce);
+            fs[0x21c8..0x21ce].fill(0);
+        }
     }
 
     (

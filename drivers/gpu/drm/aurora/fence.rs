@@ -774,7 +774,7 @@ impl StampSlotInner {
 
 const LATE_KICKS: usize = 16;
 
-const fn stamp_covers(raw: u32, published: u64) -> bool {
+pub(crate) const fn stamp_covers(raw: u32, published: u64) -> bool {
     let delta = raw.wrapping_sub((published as u32) << 8);
     delta & 0xff == 0 && delta < 0x8000_0000
 }
@@ -1444,6 +1444,12 @@ impl StampSlot {
     pub(crate) fn in_flight(&self) -> usize {
         let g = self.inner.lock();
         g.head.wrapping_sub(g.tail)
+    }
+
+    /// Pending count and last issued and retired stamps at the same instant.
+    pub(crate) fn flight_snapshot(&self) -> (usize, u64, u64) {
+        let g = self.inner.lock();
+        (g.head.wrapping_sub(g.tail), g.next_stamp, g.retired_stamp)
     }
 
     pub(crate) fn progress_since(&self) -> Option<u64> {

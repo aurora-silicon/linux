@@ -96,6 +96,9 @@ pub(crate) const QUEUE_CAPACITY: u32 = 0x500;
 /// Bounded synchronous wait (in microseconds) for firmware's post-processing epilogue
 /// to advance `positions[0x00]` (`retired_cursor`) once `fw_stamp` has already advanced.
 const TIER3_EPILOGUE_WAIT_US: i64 = 2000;
+/// Delay (milliseconds) before rechecking a compute queue that a service pass left with
+/// flights outstanding. Matches drm/asahi `RESOURCE_RETRY_MS`.
+pub(crate) const TIER3_RECHECK_MS: u32 = 10;
 /// Recovery handshake timeout (milliseconds), matching `drm/asahi/g14_v27_2.rs` (`HANDSHAKE_MS`).
 const TIER3_RECOVERY_HANDSHAKE_MS: i64 = 1000;
 /// Bounded wait (milliseconds) for stopped commands to leave DM queues after phase 3 -> 0.
@@ -155,6 +158,26 @@ pub(crate) struct Tier3CursorGate {
     render_retired_stamp: u64,
 }
 
+/// Whether a service pass that found no further stamp must look at compute again.
+///
+/// Compute commands share one notification slot, so a wakeup can cover a batch of which
+/// only the first command has retired, and the next stamp or cursor update then arrives
+/// without another notification. Recheck only while a compute flight is outstanding and
+/// its queue made progress within the hang window, so an idle or fully drained queue
+/// arms nothing and a stalled one is left to the watchdog and recovery.
+pub(crate) const fn tier3_recheck_due(
+    healthy: bool,
+    outstanding: bool,
+    progress_since: Option<u64>,
+    now_ns: u64,
+    timeout_ns: u64,
+) -> bool {
+    match progress_since {
+        Some(since) => healthy && outstanding && now_ns.saturating_sub(since) < timeout_ns,
+        None => false,
+    }
+}
+
 impl Tier3CursorGate {
     pub(crate) const fn new(comp_base: u64, render_base: u64) -> Self {
         Self {
@@ -200,26 +223,32 @@ impl Tier3CursorGate {
         }
     }
 
+    // Flights carry the full sequence, but only its low 24 bits are on
+    // the wire. The bounded flight rings keep comparisons within half a
+    // cycle. Compare in wire units and retire the original sequence.
+    fn covers(fw_stamp: u64, stamp: u64) -> bool {
+        crate::fence::stamp_covers((fw_stamp as u32) << 8, stamp)
+    }
+
+    /// True while a compute flight has not retired.
+    pub(crate) const fn compute_outstanding(&self) -> bool {
+        self.comp_len != 0
+    }
+
     /// Returns `(completed_stamp, epilogue_pending)` for the compute DM queue.
     pub(crate) fn completed_compute(&mut self, raw_pos: u32, fw_stamp: u64) -> (u64, bool) {
         let retired_ord = self.comp_cursor.advance_raw(raw_pos, QUEUE_CAPACITY);
         while self.comp_len != 0 {
             let (stamp, ord) = self.comp_flights[self.comp_head];
-            if ord <= retired_ord && stamp <= fw_stamp {
-                if stamp > self.comp_retired_stamp {
-                    self.comp_retired_stamp = stamp;
-                }
-                self.comp_head = (self.comp_head + 1) & (COMP_FLIGHT_RING - 1);
-                self.comp_len -= 1;
-            } else {
-                break;
+            let covered = Self::covers(fw_stamp, stamp);
+            if !covered || ord > retired_ord {
+                return (self.comp_retired_stamp, covered);
             }
+            self.comp_retired_stamp = self.comp_retired_stamp.max(stamp);
+            self.comp_head = (self.comp_head + 1) & (COMP_FLIGHT_RING - 1);
+            self.comp_len -= 1;
         }
-        let epilogue = self.comp_len != 0 && {
-            let (stamp, ord) = self.comp_flights[self.comp_head];
-            stamp <= fw_stamp && ord > retired_ord
-        };
-        (self.comp_retired_stamp, epilogue)
+        (self.comp_retired_stamp, false)
     }
 
     /// Returns `(completed_stamp, epilogue_pending)` for the TA + 3D render DM queues.
@@ -233,21 +262,15 @@ impl Tier3CursorGate {
         let fs_ord = self.fs_cursor.advance_raw(raw_fs, QUEUE_CAPACITY);
         while self.render_len != 0 {
             let (stamp, need_ta, need_fs) = self.render_flights[self.render_head];
-            if need_ta <= ta_ord && need_fs <= fs_ord && stamp <= fw_stamp {
-                if stamp > self.render_retired_stamp {
-                    self.render_retired_stamp = stamp;
-                }
-                self.render_head = (self.render_head + 1) & (RENDER_FLIGHT_RING - 1);
-                self.render_len -= 1;
-            } else {
-                break;
+            let covered = Self::covers(fw_stamp, stamp);
+            if !covered || need_ta > ta_ord || need_fs > fs_ord {
+                return (self.render_retired_stamp, covered);
             }
+            self.render_retired_stamp = self.render_retired_stamp.max(stamp);
+            self.render_head = (self.render_head + 1) & (RENDER_FLIGHT_RING - 1);
+            self.render_len -= 1;
         }
-        let epilogue = self.render_len != 0 && {
-            let (stamp, need_ta, need_fs) = self.render_flights[self.render_head];
-            stamp <= fw_stamp && (need_ta > ta_ord || need_fs > fs_ord)
-        };
-        (self.render_retired_stamp, epilogue)
+        (self.render_retired_stamp, false)
     }
 
     /// Synchronize cursors and discard aborted in-flight entries after firmware recovery.
@@ -306,24 +329,22 @@ pub(crate) struct Tier3CursorSnapshot {
     pub(crate) render_retired_stamp: u64,
 }
 
-/// Initializes a single-command Tier 3 `Notifier` (`tracking`) and its `Threshold` (`cursor`)
-/// before submission, preserving the `threshold` GPU VA pointer at `tracking[0..8]`.
+/// Resets a single-command Tier 3 `tracking` record and its `cursor` before submission,
+/// preserving the `cursor` GPU VA pointer at `tracking[0..8]`.
 ///
-/// Matches 13.5 `fw::event::raw::Notifier` and Classic 27.2 `encode_classic_notifier`:
-/// `unk_10 (+0x10) = 0x50`, `vm_slot (+0x24) = context`, `unk_buf (+0xa8..+0xb0) = [0xff; 8]`,
-/// and `*threshold = 1` before ringing the doorbell so firmware flushes `user_stamp`, emits the
-/// completion notification IRQ, and unlinks the notifier immediately on command completion.
-pub(crate) fn init_tier3_notifier(tracking: &mut [u8], cursor: &mut [u8], context: u32) {
+/// Tier 3 firmware 27.2 expects `tracking[8..TRACKING_STRIDE]` and `cursor[..CURSOR_STRIDE]`
+/// to start zeroed at submission: firmware writes `tracking[0x0c]` during post-processing and
+/// host retirement advances `cursor` to match so firmware unlinks `tracking[0x94]` on a
+/// subsequent pass. Pre-initializing `cursor` to 1 or writing Classic notifier fields lets
+/// firmware unlink immediately and allows a slot's command buffer to be zeroed while firmware
+/// still holds deferred stamp-store references to its `JobMeta`.
+pub(crate) fn reset_tier3_tracking(tracking: &mut [u8], cursor: &mut [u8]) {
     if tracking.len() < v27_2_abi::TRACKING_STRIDE || cursor.len() < 8 {
         return;
     }
     tracking[8..v27_2_abi::TRACKING_STRIDE].fill(0);
     let cur_len = cursor.len().min(v27_2_abi::CURSOR_STRIDE);
     cursor[..cur_len].fill(0);
-    put_u32(tracking, 0x10, 0x50);
-    put_u32(tracking, 0x24, context);
-    tracking[0xa8..0xb0].fill(0xff);
-    put_u64(cursor, 0, 1);
 }
 /// Event slots assigned to the Tier 3 compute / TA / 3D DM queues.
 pub(crate) const COMPUTE_EVENT_SLOT: u32 = 0;
@@ -745,6 +766,18 @@ pub(crate) const fn render_spare_side(pub_side: usize) -> usize {
     1 - (pub_side & 1)
 }
 
+/// Returns true only when firmware has unlinked (`tracking[0x94] == 0`) both TA and FS on the
+/// slot's last published side (guaranteeing an extra unlink pass has elapsed since the spare
+/// side was retired) as well as defensively on the spare side itself.
+pub(crate) const fn tier3_render_slot_unlinked(
+    pub_ta_reg: u32,
+    pub_fs_reg: u32,
+    spare_ta_reg: u32,
+    spare_fs_reg: u32,
+) -> bool {
+    pub_ta_reg == 0 && pub_fs_reg == 0 && spare_ta_reg == 0 && spare_fs_reg == 0
+}
+
 /// Device-scoped Tier 3 parameter buffer & 4-slot rotating render scratch.
 struct Tier3RenderState {
     pb_slots: KBox<PbSlotAllocator>,
@@ -1149,6 +1182,21 @@ impl Tier3Runtime {
         gate.completed_compute(raw_pos, fw)
     }
 
+    /// True when the last service pass left compute outstanding and the queue is still
+    /// inside its progress window: the caller arms one delayed service pass.
+    pub(crate) fn compute_recheck_due(&self) -> bool {
+        let outstanding = self.cursor_gate.lock().compute_outstanding();
+        let timeout_ns =
+            u64::from(crate::module_parameters::hang_timeout_ms.value().max(1)) * 1_000_000;
+        tier3_recheck_due(
+            self.healthy.load(Ordering::Acquire),
+            outstanding,
+            self.comp_slot.progress_since(),
+            crate::fence::now_ns(),
+            timeout_ns,
+        )
+    }
+
     /// Returns `(completed_stamp, epilogue_pending)` for render, gated on both TA and 3D
     /// `positions[0x00]` (`retired_cursor`) and `fs_fw_stamp`. Hardirq-safe.
     pub(crate) fn completed_render_stamp(&self) -> (u64, bool) {
@@ -1300,11 +1348,6 @@ impl Tier3Runtime {
         );
     }
 
-    fn has_epilogue_pending(&self) -> bool {
-        (self.comp_slot.in_flight() != 0 && self.completed_compute_stamp().1)
-            || (self.render_slot.in_flight() != 0 && self.completed_render_stamp().1)
-    }
-
     /// Retire any completed compute or render stamps whose DM `retired_cursor` and `fw_stamp`
     /// have both advanced. Must run before `reap_retired_locked` so `StampSlot` reads hardware
     /// timestamp buffers before any command/pass slot is reused.
@@ -1332,7 +1375,7 @@ impl Tier3Runtime {
     /// advancing the stamp, so returning true while `+0x0c == 0` would leave the cursor behind
     /// and keep the slot linked in firmware's tracking list. Firmware clears `tracking[0x94]`
     /// asynchronously on a subsequent pass once `cursor == seq`, so callers check `+0x94 == 0`
-    /// on the spare buffer before zeroing and reusing it.
+    /// on the published buffer before flipping and reusing the spare buffer.
     pub(crate) fn try_reap_tracking_pair(tracking_cpu: *mut u8, cursor_cpu: *mut u8) -> bool {
         shim::dsb_ld();
         let seq = rd32_vol(tracking_cpu, 0x0c);
@@ -2129,11 +2172,10 @@ impl Tier3Runtime {
         slice_mut(&s.comp_pool.commands)[off.command..off.command + v27_2_abi::COMMAND_STRIDE]
             .fill(0);
         slice_mut(&s.comp_pool.streams)[off.stream..off.stream + v27_2_abi::STREAM_STRIDE].fill(0);
-        init_tier3_notifier(
+        reset_tier3_tracking(
             &mut slice_mut(&s.comp_pool.tracking)
                 [off.tracking..off.tracking + v27_2_abi::TRACKING_STRIDE],
             &mut slice_mut(&s.comp_pool.cursors)[off.cursor..off.cursor + v27_2_abi::CURSOR_STRIDE],
-            0,
         );
 
         let cmd = ComputeCommand {
@@ -2262,6 +2304,16 @@ impl Tier3Runtime {
                     continue;
                 }
             }
+            // SAFETY: `cand.tracking` and `cand.cursor` lie within pool allocations.
+            let spare_trk_cpu = unsafe { s.comp_pool.tracking.cpu.add(cand.tracking) };
+            // SAFETY: as above.
+            let spare_cur_cpu = unsafe { s.comp_pool.cursors.cpu.add(cand.cursor) };
+            shim::dsb_ld();
+            if rd32_vol(spare_trk_cpu, 0x94) != 0 {
+                let _ = Self::try_reap_tracking_pair(spare_trk_cpu, spare_cur_cpu);
+                s.comp_pool.state.retire(cand.slot, true);
+                continue;
+            }
             break cand;
         };
         if s.last_comp_vm_uid != vm_uid {
@@ -2287,11 +2339,10 @@ impl Tier3Runtime {
             .fill(0);
         slice_mut(&s.comp_pool.streams)[off.stream..off.stream + v27_2_abi::STREAM_STRIDE].fill(0);
         slice_mut(&s.comp_pool.stamps)[off.stamps..off.stamps + 16].fill(0);
-        init_tier3_notifier(
+        reset_tier3_tracking(
             &mut slice_mut(&s.comp_pool.tracking)
                 [off.tracking..off.tracking + v27_2_abi::TRACKING_STRIDE],
             &mut slice_mut(&s.comp_pool.cursors)[off.cursor..off.cursor + v27_2_abi::CURSOR_STRIDE],
-            vm_asid,
         );
 
         let (fence, stamp_val) = match self.comp_slot.push_full(
@@ -2484,19 +2535,34 @@ impl Tier3Runtime {
             if !matches!(s.render.slot_state[idx], RenderSlotState::Free) {
                 continue;
             }
-            let spare = render_spare_side(s.render.pub_side[idx]);
+            let pub_s = s.render.pub_side[idx];
+            let spare = render_spare_side(pub_s);
             shim::dsb_ld();
-            let ta_reg = rd32_vol(s.render.ta[idx][spare].tracking.cpu, 0x94);
-            let fs_reg = rd32_vol(s.render.fs[idx][spare].tracking.cpu, 0x94);
-            if ta_reg != 0 || fs_reg != 0 {
-                let _ = Self::try_reap_tracking_pair(
-                    s.render.ta[idx][spare].tracking.cpu,
-                    s.render.ta[idx][spare].cursor.cpu,
-                );
-                let _ = Self::try_reap_tracking_pair(
-                    s.render.fs[idx][spare].tracking.cpu,
-                    s.render.fs[idx][spare].cursor.cpu,
-                );
+            let pub_ta_reg = rd32_vol(s.render.ta[idx][pub_s].tracking.cpu, 0x94);
+            let pub_fs_reg = rd32_vol(s.render.fs[idx][pub_s].tracking.cpu, 0x94);
+            let spare_ta_reg = rd32_vol(s.render.ta[idx][spare].tracking.cpu, 0x94);
+            let spare_fs_reg = rd32_vol(s.render.fs[idx][spare].tracking.cpu, 0x94);
+            if !tier3_render_slot_unlinked(pub_ta_reg, pub_fs_reg, spare_ta_reg, spare_fs_reg) {
+                if pub_ta_reg != 0 || pub_fs_reg != 0 {
+                    let _ = Self::try_reap_tracking_pair(
+                        s.render.ta[idx][pub_s].tracking.cpu,
+                        s.render.ta[idx][pub_s].cursor.cpu,
+                    );
+                    let _ = Self::try_reap_tracking_pair(
+                        s.render.fs[idx][pub_s].tracking.cpu,
+                        s.render.fs[idx][pub_s].cursor.cpu,
+                    );
+                }
+                if spare_ta_reg != 0 || spare_fs_reg != 0 {
+                    let _ = Self::try_reap_tracking_pair(
+                        s.render.ta[idx][spare].tracking.cpu,
+                        s.render.ta[idx][spare].cursor.cpu,
+                    );
+                    let _ = Self::try_reap_tracking_pair(
+                        s.render.fs[idx][spare].tracking.cpu,
+                        s.render.fs[idx][spare].cursor.cpu,
+                    );
+                }
                 continue;
             }
             bidx = Some(idx);
@@ -2633,17 +2699,15 @@ impl Tier3Runtime {
 
             slice_mut(&s.render.ta[bidx][spare].cmd).fill(0);
             slice_mut(&s.render.ta[bidx][spare].stream).fill(0);
-            init_tier3_notifier(
+            reset_tier3_tracking(
                 slice_mut(&s.render.ta[bidx][spare].tracking),
                 slice_mut(&s.render.ta[bidx][spare].cursor),
-                vm_asid,
             );
             slice_mut(&s.render.fs[bidx][spare].cmd).fill(0);
             slice_mut(&s.render.fs[bidx][spare].stream).fill(0);
-            init_tier3_notifier(
+            reset_tier3_tracking(
                 slice_mut(&s.render.fs[bidx][spare].tracking),
                 slice_mut(&s.render.fs[bidx][spare].cursor),
-                vm_asid,
             );
             slice_mut(&s.render.meta[bidx].scene[spare]).fill(0);
             slice_mut(&s.render.meta[bidx].control_word[spare]).fill(0);
@@ -2949,7 +3013,6 @@ impl Tier3Runtime {
         let st = &self.channels[2 * V27_2_CHAN_EVENT];
         let ring = &self.channels[2 * V27_2_CHAN_EVENT + 1];
         let mut processed = 0u32;
-        let mut need_reap = true;
         let mut need_recovery = false;
         let mut blocked = false;
         while processed < V27_2_RING_RECORDS {
@@ -2978,9 +3041,7 @@ impl Tier3Runtime {
             };
             if let Some(ev) = ev {
                 match ev {
-                    DecodedEvent::Notification(_) => {
-                        need_reap = true;
-                    }
+                    DecodedEvent::Notification(_) => {}
                     DecodedEvent::Grow(req) => {
                         if !self.devctl_ring_has_space() {
                             blocked = true;
@@ -3056,17 +3117,27 @@ impl Tier3Runtime {
         self.drain_telemetry_rings();
         if need_recovery || self.recovery_phase_open() {
             self.answer_recovery_if_open(need_recovery);
-            need_reap = true;
         }
-        let (cs, _) = self.completed_compute_stamp();
-        let (rs, _) = self.completed_render_stamp();
-        if retire(cs, rs) != 0 {
-            need_reap = true;
-        }
-        if self.has_epilogue_pending() {
+
+        // Sampling a cursor can consume the last flight. Always deliver the stamps
+        // from that sample before deciding whether to wait or requeue. Advancing
+        // the retired cursor alone does not generate another notification.
+        let mut delivered = None;
+        let mut sample = || {
+            let (cs, comp_pending) = self.completed_compute_stamp();
+            let (rs, render_pending) = self.completed_render_stamp();
+            if delivered != Some((cs, rs)) {
+                // An IRQ may have retired these stamps already. Its count
+                // cannot tell us whether the next flight is still pending.
+                let _ = retire(cs, rs);
+                delivered = Some((cs, rs));
+            }
+            (comp_pending, render_pending)
+        };
+        let (mut comp_pending, mut render_pending) = sample();
+        if comp_pending || render_pending {
             let ep_start = Instant::<Monotonic>::now();
-            while self.has_epilogue_pending()
-                && self.healthy.load(Ordering::Acquire)
+            while self.healthy.load(Ordering::Acquire)
                 && ep_start.elapsed() < Delta::from_micros(TIER3_EPILOGUE_WAIT_US)
             {
                 let has_event = {
@@ -3078,14 +3149,13 @@ impl Tier3Runtime {
                     break;
                 }
                 fsleep(Delta::from_micros(20));
-            }
-            let (cs, _) = self.completed_compute_stamp();
-            let (rs, _) = self.completed_render_stamp();
-            if retire(cs, rs) != 0 {
-                need_reap = true;
+                (comp_pending, render_pending) = sample();
+                if !comp_pending && !render_pending {
+                    break;
+                }
             }
         }
-        if need_reap {
+        {
             let mut s = self.submit.lock();
             self.reap_retired_locked(&mut s);
         }
@@ -3096,8 +3166,23 @@ impl Tier3Runtime {
             shim::dsb_ld();
             rd32_vol(st.cpu, 0x20) != rd32_vol(st.cpu, 0x00)
         };
-        !blocked
-            && (ring_more || (self.healthy.load(Ordering::Acquire) && self.has_epilogue_pending()))
+        if blocked || ring_more {
+            return !blocked;
+        }
+        // A stopped DM can leave its stamp ahead of its cursor indefinitely.
+        // Limit self-requeues to the existing progress window for each queue.
+        // New IRQs and the recovery path can still service both queues.
+        if !(comp_pending || render_pending) || !self.healthy.load(Ordering::Acquire) {
+            return false;
+        }
+        let timeout_ms = crate::module_parameters::hang_timeout_ms.value().max(1);
+        let timeout_ns = u64::from(timeout_ms) * 1_000_000;
+        let now = crate::fence::now_ns();
+        let recent = |slot: &StampSlot| {
+            slot.progress_since()
+                .is_some_and(|since| now.saturating_sub(since) < timeout_ns)
+        };
+        (comp_pending && recent(&self.comp_slot)) || (render_pending && recent(&self.render_slot))
     }
 
     fn read_recovery_gen(&self) -> u64 {

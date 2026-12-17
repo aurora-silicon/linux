@@ -2037,11 +2037,7 @@ impl Uat {
             (free, generation)
         };
 
-        /* Tier 3 (G13/G14 27.2) user ASIDs see kernel TTB1 so the Parameter Manager can reach
-         * KernelGpu parameter-buffer lists (`CHIP_F_TIER3_SHARE_KERNEL_TTB1`). */
-        let ttb1_val = if self.spec.uat_mode == UatMode::PublishedRoots
-            || self.spec.tier3_shares_kernel_ttb1()
-        {
+        let ttb1_val = if self.spec.shares_kernel_ttb1() {
             let kpt_dma = self.kernel_pt.lock().l1_dma;
             kpt_dma | PTE_VALID | ((slot as u64) << 48)
         } else {

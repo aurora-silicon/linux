@@ -780,6 +780,22 @@ static int macsmc_power_scale(s64 value, int scale)
 	return clamp_t(s64, value * scale, INT_MIN, INT_MAX);
 }
 
+/*
+ * Read an unsigned 16-bit milli-unit SMC key (mV, mA, mAh) into the micro-unit
+ * power supply ABI. *val is left unchanged when the read fails.
+ */
+static int macsmc_read_u16_milli(struct apple_smc *smc, smc_key key, int *val)
+{
+	u16 v;
+	int ret;
+
+	ret = apple_smc_read_u16(smc, key, &v);
+	if (ret < 0)
+		return ret;
+	*val = v * 1000;
+	return 0;
+}
+
 static int macsmc_battery_get_property(struct power_supply *psy,
 				       enum power_supply_property psp,
 				       union power_supply_propval *val)
@@ -847,10 +863,7 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 		ret = 0;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
-		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0AV), &vu16);
-		if (ret < 0)
-			break;
-		val->intval = vu16 * 1000;
+		ret = macsmc_read_u16_milli(power->smc, SMC_KEY(B0AV), &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		ret = apple_smc_read_s16(power->smc, SMC_KEY(B0AC), &vs16);
@@ -865,10 +878,7 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 		val->intval = macsmc_power_scale(vs32, 1000);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN:
-		ret = apple_smc_read_u16(power->smc, SMC_KEY(BITV), &vu16);
-		if (ret < 0)
-			break;
-		val->intval = vu16 * 1000;
+		ret = macsmc_read_u16_milli(power->smc, SMC_KEY(BITV), &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
 		/* Calculate total max design voltage from per-cell maximum voltage */
@@ -892,34 +902,19 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 		val->intval = vs16 * 1000;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
-		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0RC), &vu16);
-		if (ret < 0)
-			break;
-		val->intval = vu16 * 1000;
+		ret = macsmc_read_u16_milli(power->smc, SMC_KEY(B0RC), &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
-		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0RI), &vu16);
-		if (ret < 0)
-			break;
-		val->intval = vu16 * 1000;
+		ret = macsmc_read_u16_milli(power->smc, SMC_KEY(B0RI), &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
-		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0RV), &vu16);
-		if (ret < 0)
-			break;
-		val->intval = vu16 * 1000;
+		ret = macsmc_read_u16_milli(power->smc, SMC_KEY(B0RV), &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
-		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0DC), &vu16);
-		if (ret < 0)
-			break;
-		val->intval = vu16 * 1000;
+		ret = macsmc_read_u16_milli(power->smc, SMC_KEY(B0DC), &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
-		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0FC), &vu16);
-		if (ret < 0)
-			break;
-		val->intval = vu16 * 1000;
+		ret = macsmc_read_u16_milli(power->smc, SMC_KEY(B0FC), &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0RM), &vu16);
@@ -1161,7 +1156,6 @@ static int macsmc_ac_get_property(struct power_supply *psy,
 {
 	struct macsmc_power *power = power_supply_get_drvdata(psy);
 	int ret = 0;
-	u16 vu16;
 	u32 vu32;
 
 	switch (psp) {
@@ -1172,16 +1166,10 @@ static int macsmc_ac_get_property(struct power_supply *psy,
 		val->intval = !!vu32;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
-		ret = apple_smc_read_u16(power->smc, SMC_KEY(AC-n), &vu16);
-		if (ret < 0)
-			break;
-		val->intval = vu16 * 1000;
+		ret = macsmc_read_u16_milli(power->smc, SMC_KEY(AC-n), &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
-		ret = apple_smc_read_u16(power->smc, SMC_KEY(AC-i), &vu16);
-		if (ret < 0)
-			break;
-		val->intval = vu16 * 1000;
+		ret = macsmc_read_u16_milli(power->smc, SMC_KEY(AC-i), &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_INPUT_POWER_LIMIT:
 		ret = apple_smc_read_u32(power->smc, SMC_KEY(ACPW), &vu32);
