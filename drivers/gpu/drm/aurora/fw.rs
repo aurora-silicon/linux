@@ -239,12 +239,20 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) slot_fs_head: [u32; crate::vm::CLASSIC_RENDER_SLOTS],
     pub(crate) registered: bool,
     pub(crate) pool: Option<KBox<crate::vm::ClassicRenderPool>>,
+    /// The managers of a trimmed `pool`, for the next one.
+    pub(crate) managers: Option<crate::vm::ClassicRenderManagers>,
     pub(crate) idle_since: Option<Instant<Monotonic>>,
     pub(crate) scs_mode: bool,
     pub(crate) scs_bound: ScsBinding,
 }
 
 pub(crate) const CLASSIC_RENDER_MAX_PAIRS: usize = 20;
+
+/// How long a scrubbed render pair stays cached with its pool (about 250 MiB) before the scrub
+/// work frees the pool. The lowest such pair keeps it, as [`IdlePool::shrink_step`] keeps a
+/// graph, so a new client usually needn't wait for one to be built.
+pub(crate) const CLASSIC_RENDER_TRIM_IDLE: Delta = Delta::from_millis(5000);
+
 pub(crate) const CLASSIC_COMP_MAX_PIPES: usize = 32;
 const _: () = {
     assert!(CL_WORK_SLOTS <= 64);
@@ -726,6 +734,48 @@ pub(crate) fn classic_pair_pick(pairs: &[PairLease], uid: u64) -> Option<(usize,
     if let Some(i) = classic_pair_ready(pairs, uid) { return Some((i, false)); }
     pairs.iter()
         .position(|p| *p != PairLease::Taken).map(|i| (i, matches!(pairs[i], PairLease::Owned(_))))
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CachedPairStep {
+    Scrub(usize),
+    Trim(usize),
+    Wait(Option<Delta>),
+}
+
+/// What the scrub work does next with the cached render pairs. `pairs[i]` is the owner of
+/// cached pair `i`'s pool (0 once scrubbed) and how long the pair has been idle, or `None` if it
+/// is leased, has no pool or was never built. A pair a VM rendered on is scrubbed
+/// `CLASSIC_REINIT_IDLE` after it came back; a scrubbed one but the lowest loses its pool
+/// `CLASSIC_RENDER_TRIM_IDLE` after it came back, if `trim` allows it then, else it is tried
+/// again that much later.
+pub(crate) fn cached_pair_step(pairs: &[Option<(u64, Delta)>], trim: bool) -> CachedPairStep {
+    let mut next: Option<Delta> = None;
+    let mut due = None;
+    let mut warm_kept = false;
+    for (id, pair) in pairs.iter().enumerate() {
+        let Some((owner, idle)) = *pair else { continue; };
+        let left = if owner != 0 {
+            let left = crate::vm::CLASSIC_REINIT_IDLE - idle;
+            if left <= Delta::ZERO { return CachedPairStep::Scrub(id); }
+            left
+        } else if !warm_kept {
+            warm_kept = true;
+            continue;
+        } else {
+            let left = CLASSIC_RENDER_TRIM_IDLE - idle;
+            if left > Delta::ZERO {
+                left
+            } else if !trim {
+                CLASSIC_RENDER_TRIM_IDLE
+            } else {
+                due = due.or(Some(id));
+                continue;
+            }
+        };
+        next = Some(next.map_or(left, |n| n.min(left)));
+    }
+    due.map_or(CachedPairStep::Wait(next), CachedPairStep::Trim)
 }
 
 #[derive(Copy, Clone, Default, PartialEq, Eq)]
@@ -2206,20 +2256,12 @@ impl FwPool {
     pub(crate) fn map_pages(&self, pages: &[u64], pte_attrs: u64) -> Result<u64> {
         let size = pages.len().checked_mul(PAGE_SIZE).ok_or(EINVAL)?;
         if size == 0 { return Err(EINVAL); }
-        let gpu_va = {
-            let mut g = self.inner.lock();
-            let va = g.cursor_va;
-            g.cursor_va = va + (size as u64) + (PAGE_SIZE as u64); /* 16 KiB guard page */
-            va
-        };
+        let gpu_va = self.inner.lock().alloc_va(size)?;
         let base_rel = gpu_va.wrapping_sub(self.spec.ttb1_base);
         for (i, &pa) in pages.iter().enumerate() {
             let rel = base_rel + (i as u64) * (PAGE_SIZE as u64);
             if let Err(e) = self.uat.map_kernel_fw_range(rel, pa, PAGE_SIZE as u64, pte_attrs) {
-                if i > 0 {
-                    self.uat.unmap_kernel_fw_range(base_rel, (i as u64) * (PAGE_SIZE as u64));
-                    self.uat.sync_and_mirror();
-                }
+                self.recycle(gpu_va, size);
                 return Err(e);
             }
         }
@@ -8235,6 +8277,13 @@ impl Firmware {
                         restart_counts.1 += kept;
                     }
                 }
+                if is_classic {
+                    /* Firmware may advance cancelled compute stamps at the restart; retire
+                     * what already completed, then only ticks prove the rest ran. */
+                    let slots = self.slots.lock();
+                    Self::retire_all_slots_locked(&slots[..]);
+                    for ent in slots.iter().flatten() { ent.slot.mark_classic_restart(); }
+                }
                 if !is_classic { self.publish_sksm_recovery_targets(); }
                 write_phase(2);
                 let max_ack_ms: u32 = if is_classic { 500 } else { 10_000 };
@@ -8700,7 +8749,8 @@ impl Firmware {
                     slot_target: [0; crate::vm::CLASSIC_RENDER_SLOTS],
                     slot_ta_head: [0; crate::vm::CLASSIC_RENDER_SLOTS],
                     slot_fs_head: [0; crate::vm::CLASSIC_RENDER_SLOTS], registered: false,
-                    pool: None, idle_since: None, scs_mode: false, scs_bound: ScsBinding::NONE,
+                    pool: None, managers: None, idle_since: None, scs_mode: false,
+                    scs_bound: ScsBinding::NONE,
                 },
                 GFP_KERNEL,
             )?)
@@ -8714,52 +8764,70 @@ impl Firmware {
 
     pub(crate) fn return_classic_render_pipe(&self, mut pipe: KBox<ClassicRenderPipe>) {
         pipe.idle_since = Some(Instant::now());
-        let dirty = pipe.pool.as_ref().is_some_and(|rp| rp.owner() != 0);
+        let owner = pipe.pool.as_ref().map(|rp| rp.owner());
         let id = pipe.pair_id as usize;
         if id < CLASSIC_RENDER_MAX_PAIRS {
             let mut pool = self.classic_render_pipes.lock();
             pool.pipes[id] = Some(pipe);
             pool.in_use &= !(1u32 << id);
         }
-        if dirty {
-            let ms = crate::vm::CLASSIC_REINIT_IDLE.as_millis_ceil().clamp(1, 1000) as u32;
-            shim::delayed_work_arm(self.classic_scrub_work(), ms);
+        let ms = |d: Delta| d.as_millis_ceil().clamp(1, i64::from(u32::MAX)) as u32;
+        match owner {
+            /* A trim armed earlier must not hold the scrub back. */
+            Some(o) if o != 0 => {
+                let delay = ms(crate::vm::CLASSIC_REINIT_IDLE);
+                shim::delayed_work_mod(self.classic_scrub_work(), delay);
+            }
+            Some(_) => {
+                shim::delayed_work_arm(self.classic_scrub_work(), ms(CLASSIC_RENDER_TRIM_IDLE));
+            }
+            None => {}
         }
     }
 
+    fn classic_render_quarantined(&self) -> bool {
+        self.quarantined_classic_render.lock().iter().any(Option::is_some)
+    }
+
+    /// Scrubs the cached render pairs VMs rendered on and frees the pools of the idle ones
+    /// ([`cached_pair_step`]). None is freed while a render pair is quarantined after a hang. The
+    /// kick gate keeps GPU recovery and system sleep out meanwhile.
     fn run_classic_scrub(&self) {
-        let mut next: Option<Delta> = None;
-        loop {
+        let next = loop {
             if self.shutdown_done.load(Ordering::Acquire) || !self.is_healthy() { return; }
             let Some(_gate) = self.try_enter_kick_gate() else { return; };
+            let trim = !self.classic_render_quarantined();
             let now = Instant::now();
-            let taken = {
+            let (step, mut pipe) = {
                 let mut pool = self.classic_render_pipes.lock();
-                let mut found = None;
-                for id in 0..CLASSIC_RENDER_MAX_PAIRS {
+                let mut pairs = [None; CLASSIC_RENDER_MAX_PAIRS];
+                for (id, pair) in pairs.iter_mut().enumerate() {
                     if (pool.in_use & (1u32 << id)) != 0 { continue; }
                     let Some(pipe) = pool.pipes[id].as_ref() else { continue; };
-                    if pipe.pool.as_ref().is_none_or(|rp| rp.owner() == 0) { continue; }
                     let idle = pipe.idle_since.map_or(Delta::ZERO, |t| now - t);
-                    let left = crate::vm::CLASSIC_REINIT_IDLE - idle;
-                    if left.is_negative() || left.is_zero() {
-                        pool.in_use |= 1u32 << id;
-                        found = pool.pipes[id].take();
-                        break;
-                    }
-                    next = Some(next.map_or(left, |n| n.min(left)));
+                    *pair = pipe.pool.as_ref().map(|rp| (rp.owner(), idle));
                 }
-                found
+                let step = cached_pair_step(&pairs, trim);
+                let id = match step {
+                    CachedPairStep::Scrub(id) | CachedPairStep::Trim(id) => id,
+                    CachedPairStep::Wait(next) => break next,
+                };
+                let Some(pipe) = pool.pipes[id].take() else { break None; };
+                pool.in_use |= 1u32 << id;
+                (step, pipe)
             };
-            let Some(pipe) = taken else { break; };
-            if let Some(rp) = pipe.pool.as_deref() {
+            if let CachedPairStep::Trim(_) = step {
+                if let Some(rp) = pipe.pool.take() {
+                    pipe.managers = Some(crate::vm::ClassicRenderPool::trim(rp));
+                }
+            } else if let Some(rp) = pipe.pool.as_deref() {
                 let _ = crate::vm::Vm::scrub_classic_render_pair(rp);
             }
             let id = pipe.pair_id as usize;
             let mut pool = self.classic_render_pipes.lock();
             pool.pipes[id] = Some(pipe);
             pool.in_use &= !(1u32 << id);
-        }
+        };
         if let Some(delay) = next {
             let ms = delay.as_millis_ceil().clamp(1, i64::from(u32::MAX)) as u32;
             shim::delayed_work_arm(self.classic_scrub_work(), ms);
@@ -9279,11 +9347,9 @@ impl Firmware {
         self.pool.map_pages(pages, pte)
     }
 
+    /// Unmaps what [`Self::map_fw_pages`] mapped and gives its VA back once no TLB holds it.
     pub(crate) fn unmap_fw_pages(&self, gpu_va: u64, size: usize) {
-        if gpu_va != 0 && size != 0 {
-            self.uat.unmap_kernel_fw_range(gpu_va.wrapping_sub(self.spec.ttb1_base), size as u64);
-            self.uat.sync_and_mirror();
-        }
+        if gpu_va != 0 { self.pool.recycle(gpu_va, size); }
     }
 
     #[inline]

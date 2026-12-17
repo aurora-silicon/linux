@@ -6193,9 +6193,12 @@ CAPTURE PRIVACY INDICATOR CORE
 M:	Ryan Murray <ryan@aurorasilicon.org>
 L:	asahi@lists.linux.dev
 S:	Maintained
+F:	Documentation/ABI/testing/dev-capture-privacy
 F:	Documentation/ABI/testing/sysfs-module-capture-privacy
 F:	drivers/misc/capture_privacy*
 F:	include/linux/capture_privacy.h
+F:	include/uapi/linux/capture_privacy.h
+F:	tools/asahi/capture-privacy-v3-tests.py
 
 CAPELLA MICROSYSTEMS LIGHT SENSOR DRIVER
 M:	Kevin Tsai <ktsai@capellamicro.com>
