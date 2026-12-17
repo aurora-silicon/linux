@@ -1204,10 +1204,8 @@ struct ptdesc *__arm64_pgtable_cache_alloc(struct mm_struct *mm,
 
 		if (ptdesc) {
 			memset(&ptdesc->pt_list, 0, sizeof(ptdesc->pt_list));
-#ifdef CONFIG_DEBUG_VM
 			VM_WARN_ON_ONCE(memchr_inv(ptdesc_address(ptdesc), 0,
 						   PAGE_SIZE));
-#endif
 			if (unlikely(memcg_kmem_charge_page(ptdesc_page(ptdesc),
 							    GFP_PGTABLE_USER, 0))) {
 				pgtable_cache_push_raw(ptdesc, kind);
@@ -1301,9 +1299,7 @@ bool __arm64_pgtable_cache_free_ptdesc(struct ptdesc *ptdesc,
 	if (arm64_pgtable_write_batch_enabled() && in_task())
 		arm64_pgtable_flush_batch();
 
-#ifdef CONFIG_DEBUG_VM
 	VM_WARN_ON_ONCE(memchr_inv(ptdesc_address(ptdesc), 0, PAGE_SIZE));
-#endif
 
 	idx = kind - 1;
 	ptlock_free(ptdesc);
