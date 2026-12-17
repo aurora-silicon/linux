@@ -846,3 +846,50 @@ pub(crate) fn read_next(
     let is_nop = u32::from(cmd.pkt_type) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_NOP;
     Ok(Some((cmd, is_nop)))
 }
+
+/// Packets a KICK's prepare pass decoded with [`read_next`] from `ring`, in ring order from
+/// `start` towards `prod`, so its submit pass copies and checks each packet once.
+#[derive(Clone, Copy)]
+pub(crate) struct DecodedRun<'a> {
+    pub(crate) ring: RingView,
+    pub(crate) start: u32,
+    pub(crate) prod: u32,
+    pub(crate) cmds: &'a [(DecodedCmd, bool)],
+}
+
+impl<'a> DecodedRun<'a> {
+    /// The packet this run decoded at `cons` of `ring` for a read up to `prod`, if any.
+    pub(crate) fn at(
+        &self, ring: RingView, cons: u32, prod: u32,
+    ) -> Option<&'a (DecodedCmd, bool)> {
+        if prod != self.prod || ring.ptr != self.ring.ptr || ring.len != self.ring.len {
+            return None;
+        }
+        let off = cons.wrapping_sub(self.start);
+        if off == 0 {
+            return self.cmds.first();
+        }
+        let ends = |(cmd, _): &(DecodedCmd, bool)| cmd.end_cons.wrapping_sub(self.start);
+        let i = self.cmds.binary_search_by_key(&off, ends).ok()?;
+        self.cmds.get(i + 1)
+    }
+}
+
+/// [`read_next`], taking the packet at `*cons` from `run` when the prepare pass decoded it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_next_in(
+    run: Option<DecodedRun<'_>>,
+    ring_data: RingView,
+    ring_mask: u32,
+    cons: &mut u32,
+    prod: u32,
+    pkt_buf: &mut [u8],
+    limits: &RenderLimits,
+    resources: Option<&PlanResources<'_>>,
+) -> Result<Option<(DecodedCmd, bool)>> {
+    if let Some((cmd, is_nop)) = run.and_then(|r| r.at(ring_data, *cons, prod)) {
+        *cons = cmd.end_cons;
+        return Ok(Some((cmd.clone(), *is_nop)));
+    }
+    read_next(ring_data, ring_mask, cons, prod, pkt_buf, limits, resources)
+}

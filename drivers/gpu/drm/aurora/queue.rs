@@ -1437,6 +1437,24 @@ struct PendingKick {
     fence: Option<shim::OutFence>,
 }
 
+/// Most packets one KICK's prepare pass keeps decoded for its submit pass; later packets are
+/// copied and decoded again from the ring.
+const KICK_DECODED_MAX: usize = KICK_BATCH;
+
+/// `KICK` state that `pending_kick` serializes: a retried request and the scratch its prepare
+/// pass reuses across KICKs (packet copy buffer and the packets it decoded).
+struct KickSlot {
+    saved: Option<PendingKick>,
+    pkt_buf: KVec<u8>,
+    decoded: KVec<(DecodedCmd, bool)>,
+}
+
+impl KickSlot {
+    fn run(&self, ring: ring::RingView, start: u32, prod: u32) -> ring::DecodedRun<'_> {
+        ring::DecodedRun { ring, start, prod, cmds: &self.decoded }
+    }
+}
+
 impl PendingKick {
     fn matches(&self, args: &uapi::drm_aurora_kick) -> bool {
         let old = &self.request;
@@ -4923,7 +4941,7 @@ pub(crate) struct Queue {
     pub(crate) render_stamp_slot: Arc<StampSlot>,
     failed: Fence,
     #[pin]
-    pending_kick: Mutex<Option<PendingKick>>,
+    pending_kick: Mutex<KickSlot>,
     out_fence: core::sync::atomic::AtomicPtr<core::ffi::c_void>,
     g17p_comp_pool_claimed: AtomicU32,
     #[pin]
@@ -5780,6 +5798,8 @@ impl Queue {
         let total_ring_bo_size = ring_bytes as usize;
         let mut pkt_buf = KVec::with_capacity(ring::MAX_PKT_BYTES as usize, GFP_KERNEL)?;
         pkt_buf.resize(ring::MAX_PKT_BYTES as usize, 0, GFP_KERNEL)?;
+        let mut kick_pkt_buf = KVec::with_capacity(ring::MAX_PKT_BYTES as usize, GFP_KERNEL)?;
+        kick_pkt_buf.resize(ring::MAX_PKT_BYTES as usize, 0, GFP_KERNEL)?;
         let cmds_scratch = KVec::with_capacity(KICK_BATCH, GFP_KERNEL)?;
         let sksm_siblings = KVec::with_capacity(COMPUTE_CHANNELS_MAX, GFP_KERNEL)?;
         let backlog = [Fifo::with_capacity(FIFO_KEEP)?, Fifo::with_capacity(FIFO_KEEP)?];
@@ -5896,7 +5916,9 @@ impl Queue {
                 stamp_slot,
                 render_stamp_slot,
                 failed,
-                pending_kick <- new_mutex!(None),
+                pending_kick <- new_mutex!(KickSlot {
+                    saved: None, pkt_buf: kick_pkt_buf, decoded: KVec::new(),
+                }),
                 out_fence: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 g17p_comp_pool_claimed: AtomicU32::new(0),
                 inner <- new_mutex!(QueueInner {
@@ -6256,7 +6278,7 @@ impl Queue {
         file: &kernel::drm::File<AuroraFile>, args: &uapi::drm_aurora_kick,
     ) -> Result {
         let mut pending = self.pending_kick.lock();
-        let (mut outputs, mut out) = match pending.take() {
+        let (mut outputs, mut out) = match pending.saved.take() {
             Some(saved) if saved.matches(args) => (
                 saved.outputs, OutFenceLease { queue: self, fence: saved.fence },
             ),
@@ -6265,15 +6287,17 @@ impl Queue {
                 (KickOutputs::default(), OutFenceLease { queue: self, fence: None })
             }
         };
+        let slot = &mut *pending;
         let res = AuroraFile::with_kick_syncs(args, |inputs, signals| {
             self.kick_syncs(
                 ddev, file, args.prod_bytes, args.flags, inputs, signals, &mut outputs, &mut out,
+                slot,
             )
         });
         let Err(e) = res else { return res };
         if !outputs.published { return Err(e); }
         if retry_kick(e) {
-            *pending = Some(PendingKick {
+            pending.saved = Some(PendingKick {
                 caller: ARef::from(&**kernel::current!()),
                 request: *args,
                 outputs,
@@ -6292,7 +6316,7 @@ impl Queue {
         &'a self, ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         file: &kernel::drm::File<AuroraFile>, prod_bytes: u32, kick_flags: u64,
         in_syncs: &[uapi::drm_aurora_sync], out_syncs: &[uapi::drm_aurora_sync],
-        outputs: &mut KickOutputs, out: &mut OutFenceLease<'a>,
+        outputs: &mut KickOutputs, out: &mut OutFenceLease<'a>, slot: &mut KickSlot,
     ) -> Result {
         if in_syncs.len() > MAX_IN_SYNCS || out_syncs.len() > MAX_OUT_SYNCS { return Err(EINVAL); }
         self.stamp_slot.drain_retired_timestamps();
@@ -6382,14 +6406,15 @@ impl Queue {
             if let Err(e) = pushed { return self.kick_failed(e, resumed, outputs, out); }
         }
         let _pool_claim = self.claim_g17p_comp_pool();
-        let mut prepared_ts = match self.mem
-            .charging(|| self.prepare_kick_unlocked(ddev, prod_bytes)) {
-            Ok(ts) => ts,
+        let (mut prepared_ts, run) = match self.mem
+            .charging(|| self.prepare_kick_unlocked(ddev, prod_bytes, slot)) {
+            Ok(prepared) => prepared,
             Err(e) => return self.kick_failed(e, resumed, outputs, out),
         };
+        let run = run.map(|(ring, start)| slot.run(ring, start, prod_bytes));
         self.kick_core(
             ddev, Some(prod_bytes), no_query_access, &mut fw_waits, waits, inputs, &mut prepared_ts,
-            outputs, out, resumed,
+            outputs, out, resumed, run,
         )?;
         if let Some((util_min, duration_ms)) = self.fw.syncobj_wait_hint() {
             file.set_syncobj_wait_hint(util_min, duration_ms);
@@ -7987,7 +8012,7 @@ impl Queue {
         &self, _ddev: &AuroraDrmDevice<kernel::drm::Registered>, ring_prod: Option<u32>,
         kick_no_query_access: bool, fw_waits: &mut FwWaits, waits: KVec<Fence>, inputs: KVec<Fence>,
         prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>, outputs: &mut KickOutputs,
-        out: &mut OutFenceLease<'_>, resumed: bool,
+        out: &mut OutFenceLease<'_>, resumed: bool, run: Option<ring::DecodedRun<'_>>,
     ) -> Result<Next> {
         let wait_ms = self.wait_timeout_ms();
         let mut db = KickDoorbells::new(&*self.fw);
@@ -8145,7 +8170,7 @@ impl Queue {
             let mut index = 0;
             let kept = self.plan_ring(
                     &mut plan, &mut g, (cons, prod_bytes), (why, &mut index), ring_view, ring_mask,
-                    &render_limits, compute_resources.as_ref(), &mut pkt_buf,
+                    &render_limits, compute_resources.as_ref(), &mut pkt_buf, run,
                 ).and_then(|()| {
                     self.keep_parts(
                         &mut g, plan, waits, inputs, prepared_ts, fw_waits, kick_no_query_access,
@@ -8193,8 +8218,8 @@ impl Queue {
             }
             let mut renders = g.ring_renders;
             let mut computes = g.ring_computes;
-            while let Some((mut cmd, is_nop)) = ring::read_next(
-                ring_view, ring_mask, &mut tmp_cons, prod_bytes, &mut pkt_buf, &render_limits,
+            while let Some((mut cmd, is_nop)) = ring::read_next_in(
+                run, ring_view, ring_mask, &mut tmp_cons, prod_bytes, &mut pkt_buf, &render_limits,
                 compute_resources.as_ref(),
             )? {
                 self.plan_fits(&cmd)?;
@@ -8916,6 +8941,7 @@ impl Queue {
                 self.plan_ring(
                     &mut plan, &mut g, (cons, prod_bytes), (KeepReason::Room, &mut kick_index),
                     ring_view, ring_mask, &render_limits, compute_resources.as_ref(), &mut pkt_buf,
+                    run,
                 )
             }
             other => other,
@@ -9089,14 +9115,14 @@ impl Queue {
         &self, plan: &mut KeepPlan, g: &mut QueueInner, span: (u32, u32),
         why: (KeepReason, &mut usize), ring_view: ring::RingView, ring_mask: u32,
         render_limits: &ring::RenderLimits, compute_resources: Option<&ring::PlanResources<'_>>,
-        pkt_buf: &mut [u8],
+        pkt_buf: &mut [u8], run: Option<ring::DecodedRun<'_>>,
     ) -> Result {
         let (mut cons, prod) = span;
         let (reason, index) = why;
         let mut renders = g.ring_renders;
         let mut computes = g.ring_computes;
-        while let Some((mut cmd, is_nop)) = ring::read_next(
-            ring_view, ring_mask, &mut cons, prod, pkt_buf, render_limits, compute_resources,
+        while let Some((mut cmd, is_nop)) = ring::read_next_in(
+            run, ring_view, ring_mask, &mut cons, prod, pkt_buf, render_limits, compute_resources,
         )? {
             self.plan_fits(&cmd)?;
             if is_nop { continue; }
@@ -9306,7 +9332,7 @@ impl Queue {
             let mut no_ts = KVec::new();
             match self.kick_core(
                 &reg, None, false, &mut FwWaits::new(), KVec::new(), KVec::new(), &mut no_ts,
-                &mut outputs, &mut out, false,
+                &mut outputs, &mut out, false, None,
             ) {
                 Ok(Next::Done) => continue,
                 Ok(next) => return next,
@@ -9667,19 +9693,24 @@ impl Queue {
         )?;
         Ok(RenderSibling { graph, slot, claim: Some(claim) })
     }
+    /// Prepares a KICK's packets without the queue lock and returns their timestamp writes, with
+    /// the ring and start of the packets it kept decoded in `slot` for `kick_core`.
+    #[allow(clippy::type_complexity)]
     fn prepare_kick_unlocked(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, prod_bytes: u32,
-    ) -> Result<KVec<(u32, KBox<TsDropNode>)>> {
+        slot: &mut KickSlot,
+    ) -> Result<(KVec<(u32, KBox<TsDropNode>)>, Option<(ring::RingView, u32)>)> {
+        slot.decoded.clear();
         let (cons_start, ring_vmap_ptr) = {
             let g = self.inner.lock();
             if g.destroyed || g.closed != Closed::Open
                 || self.vm.is_faulted() || prod_bytes.wrapping_sub(g.cons_bytes) > self.ring_bytes {
-                return Ok(KVec::new());
+                return Ok((KVec::new(), None));
             }
             (g.cons_bytes, g.ring_vmap_ptr)
         };
-        let mut pkt_buf = KVec::with_capacity(ring::MAX_PKT_BYTES as usize, GFP_KERNEL)?;
-        pkt_buf.resize(ring::MAX_PKT_BYTES as usize, 0, GFP_KERNEL)?;
+        let KickSlot { pkt_buf, decoded, .. } = slot;
+        let mut keep_decoded = true;
         // SAFETY: the ring BO's vmap covers `self.ring_bytes` bytes of the pinned shmem BO and
         // `self.pending_kick` serializes all `KICK` ioctls (only `KICK` advances `cons_bytes`).
         let ring_view =
@@ -9711,12 +9742,19 @@ impl Queue {
         let mut need_m5_mesh = false;
         let mut large_m5_render = false;
         let mut prepared_ts: KVec<(u32, KBox<TsDropNode>)> = KVec::new();
+        let mut keep = |cmd: DecodedCmd, is_nop: bool| {
+            keep_decoded = keep_decoded && decoded.len() < KICK_DECODED_MAX
+                && decoded.push((cmd, is_nop), GFP_KERNEL).is_ok();
+        };
         while let Some((cmd, is_nop)) = ring::read_next(
-            ring_view, ring_mask, &mut cons, prod_bytes, &mut pkt_buf, &render_limits,
+            ring_view, ring_mask, &mut cons, prod_bytes, pkt_buf, &render_limits,
             compute_resources.as_ref(),
         )? {
             self.plan_fits(&cmd)?;
-            if is_nop { continue; }
+            if is_nop {
+                keep(cmd, true);
+                continue;
+            }
             cmd_count += 1;
             let is_compute = cmd.pkt_type == compute_pkt;
             if cmd.has_timestamps {
@@ -9779,7 +9817,9 @@ impl Queue {
                     }
                 }
             }
+            keep(cmd, false);
         }
+        let run = (!decoded.is_empty()).then_some((ring_view, cons_start));
         let min_room = cmd_count.max(1);
         for l in 0..LANES {
             let grow_cap = self.inner.lock().backlog[l].needs_grow(min_room);
@@ -9815,7 +9855,7 @@ impl Queue {
                     }
                 }
             }
-            return Ok(prepared_ts);
+            return Ok((prepared_ts, run));
         }
         let (bl_tpc, bl_rec, bl_seg) = {
             let g = self.inner.lock();
@@ -10021,7 +10061,7 @@ impl Queue {
                 )?;
             }
         }
-        Ok(prepared_ts)
+        Ok((prepared_ts, run))
     }
     fn presize_new_compute_sibling(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, sc: &mut SksmComputeGraph,
@@ -10896,7 +10936,7 @@ impl Queue {
 #[pinned_drop]
 impl PinnedDrop for Queue {
     fn drop(self: Pin<&mut Self>) {
-        let saved = self.pending_kick.lock().take();
+        let saved = self.pending_kick.lock().saved.take();
         if let Some(saved) = saved { self.abandon_kick(saved); }
         self.close_backlog();
         self.unclaim_render_sibling();

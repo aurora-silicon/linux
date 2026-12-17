@@ -10,7 +10,7 @@ use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence
 use kernel::error::to_result;
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
-use kernel::sync::{new_mutex, new_spinlock_irq, Arc, Mutex, SpinLockIrq};
+use kernel::sync::{new_mutex, new_spinlock, new_spinlock_irq, Arc, Mutex, SpinLock, SpinLockIrq};
 use kernel::time::{delay::fsleep, Delta, Instant, Monotonic};
 
 use crate::abi::{
@@ -3467,6 +3467,9 @@ pub(crate) struct Firmware {
     m5_hist_gen: AtomicU32,
     m5_hist_period: AtomicU64,
     m5_hist_count: AtomicU64,
+    /// Serializes the host read-modify-write of an M5 submission-history slot across queues.
+    #[pin]
+    m5_hist_slot: SpinLock<()>,
     #[pin]
     clpc_ctx: SpinLockIrq<Option<Arc<shim::ClpcGuard>>>,
     #[pin]
@@ -3808,7 +3811,7 @@ impl Firmware {
                 sksm_bundle_cpu: AtomicU64::new(0), sksm_policy_cpu: AtomicU64::new(0),
                 m5_status_cfg_cpu: AtomicU64::new(0), m5_hist_seq: AtomicU32::new(0),
                 m5_hist_gen: AtomicU32::new(0), m5_hist_period: AtomicU64::new(0),
-                m5_hist_count: AtomicU64::new(0),
+                m5_hist_count: AtomicU64::new(0), m5_hist_slot <- new_spinlock!(()),
                 clpc_ctx <- new_spinlock_irq!(None),
                 clpc_set_lock <- new_mutex!(()),
                 clpc_raw: AtomicU64::new(0), clpc_poking: AtomicU32::new(0),
@@ -6910,8 +6913,12 @@ impl Firmware {
                     m5_history_slot(shim::timer_counter(), shim::timer_freq(), period, count)
                 else { return; };
                 let slot_ptr = base.add(off_slots + idx);
-                let cur = core::ptr::read_volatile(slot_ptr);
-                core::ptr::write_volatile(slot_ptr, cur.wrapping_add(submissions));
+                {
+                    // Kicks on other queues add to the same slot.
+                    let _slot = self.m5_hist_slot.lock();
+                    let cur = core::ptr::read_volatile(slot_ptr);
+                    core::ptr::write_volatile(slot_ptr, cur.wrapping_add(submissions));
+                }
                 shim::dsb_sy();
                 return;
             }
