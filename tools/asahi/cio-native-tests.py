@@ -76,6 +76,12 @@ def main():
         'wake-fail-keeps-dp-aux-armed': ('anhi->dp_aux_armed = false;', '(void)0;'),
         'wake-fail-skip-pci-lost': ('anhi->dp_aux_armed = false;\n\t\tif (anhi->cio_pcie)\n\t\t\tapple_pcie_tunnel_cio_lost(anhi->cio_pcie);',
                                     'anhi->dp_aux_armed = false;'),
+        'wake-fail-skip-wake-restart-owed': ('WRITE_ONCE(acio->wake_restart_owed, true);',
+                                             '(void)0;'),
+        'wake-fail-keeps-refused': ('WRITE_ONCE(acio->wake_restart_refused, false);',
+                                    '(void)0;'),
+        'wake-fail-keeps-degraded': ('WRITE_ONCE(acio->wake_restart_degraded, false);',
+                                     '(void)0;'),
         'wake-fail-skip-link-lost': ('apple_nhi_link_lost(&anhi->nhi);', '(void)0;'),
     }
     variants = {'real': fixture}

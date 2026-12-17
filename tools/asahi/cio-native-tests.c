@@ -893,13 +893,16 @@ int main(void)
 	 */
 	setup();
 	nhi.dp_aux_armed = true;
+	cio.wake_restart_refused = true;
+	cio.wake_restart_degraded = true;
 	assert(!apple_nhi_cio_prepare(&nhi));
 	assert(!apple_pcie_cio_suspend(&pc));
 	assert(!apple_nhi_cio_suspend(&nhi));
 	inject(34);
 	assert(!apple_nhi_cio_resume(&nhi));
 	assert(tb.aborts == 1 && !tb.stopped && pc.cio_lost && link_lost_calls == 1 &&
-	       !nhi.dp_aux_armed);
+	       !nhi.dp_aux_armed && cio.wake_restart_owed &&
+	       !cio.wake_restart_refused && !cio.wake_restart_degraded);
 	assert(apple_pcie_cio_resume(&pc) == -ENOTCONN);
 	assert(!darts[1].off && pc.cio_changed && !(reg[PORT_LINKSTS / 4] & PORT_LINKSTS_UP));
 	assert(port.needs_stop && !port.started);
@@ -910,12 +913,16 @@ int main(void)
 	cases++;
 	/* The same without a PCIe tunnel behind the router. */
 	setup();
+	cio.wake_restart_refused = true;
+	cio.wake_restart_degraded = true;
 	inject(4);
 	assert(!apple_nhi_cio_prepare(&nhi) && !nhi.cio_pcie);
 	assert(!apple_nhi_cio_suspend(&nhi));
 	inject(34);
 	assert(!apple_nhi_cio_resume(&nhi));
-	assert(tb.aborts == 1 && !tb.stopped && !pc.cio_lost && link_lost_calls == 1);
+	assert(tb.aborts == 1 && !tb.stopped && !pc.cio_lost && link_lost_calls == 1 &&
+	       cio.wake_restart_owed && !cio.wake_restart_refused &&
+	       !cio.wake_restart_degraded);
 	apple_nhi_cio_complete(&nhi);
 	clean();
 	cases++;
