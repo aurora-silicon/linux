@@ -10803,6 +10803,8 @@ mod tests {
             fw::sksm_v26b123_defer_eps(ok!(chip::lookup_by_id(0x6040))),
             !fw::sksm_v26b123_defer_eps(ok!(chip::lookup_by_id(0x8140))),
             !fw::sksm_v26b123_defer_eps(ok!(chip::lookup_by_id(0x6050))),
+            v::PM_METRICS_VA == 0x10_0008_0000,
+            v::PM_METRICS_SIZE == 0x8000,
             spec.has_flag(chip::CHIP_F_T6040_CAL),
             spec.firmware_render_cross_waits(),
             spec.firmware_cross_waits()
