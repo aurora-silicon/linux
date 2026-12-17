@@ -67,6 +67,7 @@ def build_harness(mutation=None):
     mmu_src = (ASAHI / 'mmu.rs').read_text()
     slot_src = (ASAHI / 'slotalloc.rs').read_text()
     g14_src = (ASAHI / 'g14_v27_2.rs').read_text()
+    pmgr_src = (ASAHI / 'pmgr.rs').read_text()
     # The CLPC cap's ceiling steps, as production computes them.
     clpc_ceiling_fn = extract_item((ASAHI / 'g14_v27_2_abi.rs').read_text(),
                                    'pub(crate) const fn clpc_ceiling(').replace('pub(crate) ', 'pub ', 1)
@@ -111,10 +112,10 @@ def build_harness(mutation=None):
     vm_failed_fn = extract_item(g14_src, 'fn vm_failed(packet: &Packet) -> bool {')
     # The fabric/DCS busy hooks: their apple-pmgr-misc calls are configured out on the host.
     pmgr_hooks = '\n'.join([
-        extract_item(g14_src, 'fn pmgr_gpu_tracking_start() {'),
-        extract_item(g14_src, 'fn pmgr_gpu_tracking_stop() {'),
-        extract_item(g14_src, 'fn pmgr_gpu_busy_get() -> Result {'),
-        extract_item(g14_src, 'fn pmgr_gpu_busy_put() {'),
+        extract_item(pmgr_src, 'fn pmgr_gpu_tracking_start() {'),
+        extract_item(pmgr_src, 'fn pmgr_gpu_tracking_stop() {'),
+        extract_item(pmgr_src, 'fn pmgr_gpu_busy_get() -> Result {'),
+        extract_item(pmgr_src, 'fn pmgr_gpu_busy_put() {'),
     ])
     fw_wait = '\n'.join([
         extract_item(g14_src, 'struct FirmwareWait {'),

@@ -51,8 +51,110 @@ use kernel::{
     },
     time::{delay::fsleep, Delta, Instant, Monotonic},
     transmute::AsBytes,
+    types::ForeignOwnable,
     workqueue::{OwnedQueue, Work, WorkItem},
 };
+
+unsafe extern "C" {
+    fn apple_aop_vt_privacy_init(
+        dev: *mut c_void,
+        revoke_cb: Option<unsafe extern "C" fn(*mut c_void)>,
+        cb_data: *mut c_void,
+    ) -> *mut c_void;
+    fn apple_aop_vt_privacy_shutdown(p: *mut c_void);
+    fn apple_aop_vt_privacy_exit(p: *mut c_void);
+    fn apple_aop_vt_privacy_acquire(p: *mut c_void) -> i32;
+    fn apple_aop_vt_privacy_release(p: *mut c_void);
+}
+
+struct VtPrivacy {
+    ctx: Atomic<usize>,
+    cb_arc: Atomic<usize>,
+}
+
+impl VtPrivacy {
+    fn new() -> Self {
+        Self {
+            ctx: Atomic::new(0),
+            cb_arc: Atomic::new(0),
+        }
+    }
+
+    fn init(
+        &self,
+        dev: &Device,
+        vt: &Arc<VoiceTrigger>,
+        revoke_cb: unsafe extern "C" fn(*mut c_void),
+    ) -> Result {
+        let cb_data = vt.clone().into_foreign();
+        // SAFETY: `dev` is valid and `cb_data` is an `Arc::into_foreign` pointer kept alive until
+        // `VtPrivacy::shutdown` reclaims it after releasing any `capture_privacy` handle.
+        let p = unsafe {
+            apple_aop_vt_privacy_init(dev.as_raw().cast(), Some(revoke_cb), cb_data)
+        };
+        if p.is_null() {
+            // SAFETY: `cb_data` was just produced by `Arc::into_foreign` and was not stored.
+            unsafe { drop(Arc::<VoiceTrigger>::from_foreign(cb_data)) };
+            return Err(ENOMEM);
+        }
+        self.cb_arc.store(cb_data as usize, Release);
+        self.ctx.store(p as usize, Release);
+        Ok(())
+    }
+
+    fn acquire(&self) -> Result {
+        let p = self.ctx.load(Acquire) as *mut c_void;
+        if p.is_null() {
+            return Err(EAGAIN);
+        }
+        // SAFETY: `p` is valid until `Drop`.
+        to_result(unsafe { apple_aop_vt_privacy_acquire(p) })
+    }
+
+    fn release(&self) {
+        let p = self.ctx.load(Acquire) as *mut c_void;
+        if !p.is_null() {
+            // SAFETY: `p` is valid until `Drop`.
+            unsafe { apple_aop_vt_privacy_release(p) };
+        }
+    }
+
+    fn shutdown(&self) {
+        let p = self.ctx.load(Acquire) as *mut c_void;
+        if !p.is_null() {
+            // SAFETY: `p` is valid until `Drop`.
+            unsafe { apple_aop_vt_privacy_shutdown(p) };
+        }
+        let cb_data = self.cb_arc.xchg(0, Acquire) as *mut c_void;
+        if !cb_data.is_null() {
+            // SAFETY: `cb_data` was produced by `Arc::into_foreign`, and `shutdown()` above
+            // released any `capture_privacy` handle so `revoke_cb` can no longer be called.
+            unsafe { drop(Arc::<VoiceTrigger>::from_foreign(cb_data)) };
+        }
+    }
+}
+
+impl Drop for VtPrivacy {
+    fn drop(&mut self) {
+        self.shutdown();
+        let p = self.ctx.load(Acquire) as *mut c_void;
+        if !p.is_null() {
+            // SAFETY: `p` was returned by `apple_aop_vt_privacy_init`.
+            unsafe { apple_aop_vt_privacy_exit(p) };
+        }
+    }
+}
+
+/// # Safety
+///
+/// Called from the capture privacy core with `cb_data = Arc::into_foreign(vt)`.
+unsafe extern "C" fn vt_privacy_revoke_cb(cb_data: *mut c_void) {
+    // SAFETY: `cb_data` is `Arc::into_foreign(vt)`, kept alive until `VtPrivacy::shutdown()`
+    // releases any `capture_privacy` handle before reclaiming the `Arc`.
+    let vt = unsafe { Arc::<VoiceTrigger>::borrow(cb_data) };
+    vt.revoked.store(true, Release);
+    let _ = vt.workqueue.enqueue(Arc::from(vt));
+}
 
 /// EPIC call: reads a property of the service; its argument is `{0, property}`.
 const SUBTYPE_GET_PROPERTY: u16 = 0xa;
@@ -259,6 +361,9 @@ struct EventQueue {
     /// Setting the engine up again after a resume failed: nothing listens. Reported once, by
     /// read() (EIO) and poll() (POLLERR); a new model clears it.
     failed: bool,
+    /// Capture privacy revoked the indicator: nothing listens. Reported once, by read() (EPIPE)
+    /// and poll() (POLLERR); a new model clears it.
+    revoked: bool,
 }
 
 impl EventQueue {
@@ -323,7 +428,12 @@ struct VoiceTrigger {
     power_sequence: Atomic<u32>,
     /// A resume asked for the engine to be set up again; a new model clears it.
     rearm_needed: Atomic<bool>,
-    /// Sets the engine up again after a system resume.
+    /// Capture privacy revoked the indicator; cleared by `workqueue` or a new model.
+    revoked: Atomic<bool>,
+    privacy: VtPrivacy,
+    /// Ordered workqueue for resume re-arm and capture privacy revoke work.
+    workqueue: OwnedQueue,
+    /// Sets the engine up again after a system resume, or stops it on privacy revoke.
     #[pin]
     resume_work: Work<VoiceTrigger>,
 }
@@ -337,6 +447,16 @@ impl WorkItem for VoiceTrigger {
 
     fn run(vt: Arc<Self>) {
         let mut eng = vt.engine.lock();
+        if vt.revoked.xchg(false, Acquire) {
+            vt.rearm_needed.store(false, Relaxed);
+            if !eng.gone && eng.listening {
+                dev_info!(vt.dev, "capture privacy revoked: stopping\n");
+                vt.stop(&mut eng);
+                vt.queue.lock().revoked = true;
+                vt.queue_cv.notify_all();
+            }
+            return;
+        }
         if !vt.rearm_needed.xchg(false, Relaxed) || eng.gone || !eng.listening {
             return;
         }
@@ -455,7 +575,11 @@ impl VoiceTrigger {
     /// Also after a `listen` that failed past configure: the engine may hold the buffer then.
     fn stop(&self, eng: &mut Engine) {
         // Unbinding stopped it last: past that the AOP may be gone.
-        if eng.gone || (!eng.listening && eng.model.is_none() && !eng.input_on) {
+        if eng.gone {
+            return;
+        }
+        if !eng.listening && eng.model.is_none() && !eng.input_on {
+            self.privacy.release();
             return;
         }
         eng.listening = false;
@@ -464,11 +588,14 @@ impl VoiceTrigger {
             Ok(()) => eng.input_on = false,
             Err(e) => dev_warn!(self.dev, "input not powered off: {:?}\n", e),
         }
-        match self
+        let reset_ok = match self
             .control(SUBTYPE_RESET)
             .and_then(|()| self.wait_state(STATE_CONFIGURED))
         {
-            Ok(()) => drop(eng.model.take()),
+            Ok(()) => {
+                drop(eng.model.take());
+                true
+            }
             Err(e) => {
                 dev_err!(
                     self.dev,
@@ -478,7 +605,11 @@ impl VoiceTrigger {
                 if let Some(buf) = eng.model.take() {
                     core::mem::forget(buf);
                 }
+                false
             }
+        };
+        if !eng.input_on && reset_ok {
+            self.privacy.release();
         }
     }
 
@@ -529,7 +660,16 @@ impl VoiceTrigger {
             return Err(ENODEV);
         }
         self.rearm_needed.store(false, Relaxed);
-        self.queue.lock().failed = false;
+        self.revoked.store(false, Release);
+        {
+            let mut q = self.queue.lock();
+            q.failed = false;
+            q.revoked = false;
+        }
+        if let Err(e) = self.privacy.acquire() {
+            self.stop(&mut eng);
+            return Err(e);
+        }
         let buf = match self.prepare_configure(&contents) {
             Ok(buf) => buf,
             Err(e) => {
@@ -558,6 +698,10 @@ impl VoiceTrigger {
         if let Err(e) = self.start(&mut eng) {
             self.stop(&mut eng);
             return Err(e);
+        }
+        if self.revoked.load(Acquire) {
+            self.stop(&mut eng);
+            return Err(EPIPE);
         }
         dev_info!(self.dev, "listening ({} byte model)\n", model.len());
         Ok(())
@@ -665,6 +809,7 @@ impl MiscDevice for VtFile {
             q.len = 0;
             q.last_start = None;
             q.failed = false;
+            q.revoked = false;
         }
         Ok(file)
     }
@@ -691,6 +836,10 @@ impl MiscDevice for VtFile {
             while q.len == 0 {
                 if q.gone {
                     return Err(ENODEV);
+                }
+                if q.revoked {
+                    q.revoked = false;
+                    return Err(EPIPE);
                 }
                 if q.failed {
                     q.failed = false;
@@ -739,7 +888,7 @@ impl MiscDevice for VtFile {
             bindings::POLLIN | bindings::POLLRDNORM
         } else if q.gone {
             bindings::POLLERR | bindings::POLLHUP
-        } else if q.failed {
+        } else if q.failed || q.revoked {
             bindings::POLLERR
         } else {
             0
@@ -777,8 +926,6 @@ struct VtDriver {
     /// Declared first so that it is dropped first: once deregistered, no open() can reach `vt`.
     #[pin]
     misc: MiscDeviceRegistration<VtFile>,
-    /// Runs the resume work; dropped (waiting for it) before `vt`.
-    resume_queue: OwnedQueue,
     vt: Arc<VoiceTrigger>,
 }
 
@@ -792,6 +939,8 @@ impl PinnedDrop for VtDriver {
             vt.stop(&mut eng);
             eng.gone = true;
         }
+        vt.privacy.shutdown();
+        vt.workqueue.drain();
         vt.aop.remove_report_listener(&vt.service, SUBTYPE_TRIGGER);
         // SAFETY: `vt.dev` is a valid device, held by the reference.
         unsafe { bindings::device_init_wakeup(vt.dev.as_raw(), false) };
@@ -809,7 +958,7 @@ unsafe extern "C" fn vt_resume(dev: *mut bindings::device) -> c_int {
     // The AOP, the parent, has resumed. Its calls block, so the engine is set up off the resume
     // path; an item already queued is enough.
     drv.vt.rearm_needed.store(true, Relaxed);
-    let _ = drv.resume_queue.enqueue(drv.vt.clone());
+    let _ = drv.vt.workqueue.enqueue(drv.vt.clone());
     0
 }
 
@@ -820,7 +969,7 @@ unsafe extern "C" fn vt_suspend(dev: *mut bindings::device) -> c_int {
     // SAFETY: by this function's contract, drvdata is the `VtDriver` probe made.
     let drv = unsafe { &*bindings::dev_get_drvdata(dev).cast::<VtDriver>() };
     // A sleep does not begin while the engine is being set up after the last resume.
-    drv.resume_queue.drain();
+    drv.vt.workqueue.drain();
     0
 }
 
@@ -861,6 +1010,7 @@ impl platform::Driver for VtDriver {
             // SAFETY: The record lives as long as this device.
             let service = unsafe { *service };
 
+            let workqueue = OwnedQueue::new_ordered(c_str!("aop_voicetrigger"))?;
             let vt = Arc::pin_init(
                 pin_init!(VoiceTrigger {
                     dev: dev.into(),
@@ -879,11 +1029,15 @@ impl platform::Driver for VtDriver {
                         last_start: None,
                         gone: false,
                         failed: false,
+                        revoked: false,
                     }),
                     queue_cv <- new_poll_condvar!(),
                     open: Atomic::new(false),
                     power_sequence: Atomic::new(0),
                     rearm_needed: Atomic::new(false),
+                    revoked: Atomic::new(false),
+                    privacy: VtPrivacy::new(),
+                    workqueue,
                     resume_work <- new_work!("VoiceTrigger::resume_work"),
                 }),
                 GFP_KERNEL,
@@ -897,7 +1051,6 @@ impl platform::Driver for VtDriver {
 
         try_pin_init!(VtDriver {
             vt: vt?,
-            resume_queue: OwnedQueue::new_ordered(c_str!("aop_voicetrigger"))?,
             misc <- MiscDeviceRegistration::register(MiscDeviceOptions {
                 name: c_str!("aop-voicetrigger"),
             }),
@@ -906,6 +1059,7 @@ impl platform::Driver for VtDriver {
         // (PinnedDrop), which removes the listener if it was added.
         .pin_chain(|this| {
             let vt = &this.vt;
+            vt.privacy.init(&vt.dev, vt, vt_privacy_revoke_cb)?;
             vt.aop
                 .add_report_listener(vt.service, SUBTYPE_TRIGGER, vt.clone())?;
             // A detection wakes the system by default, as on macOS; power/wakeup turns it off.

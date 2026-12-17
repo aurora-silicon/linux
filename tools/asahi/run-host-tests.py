@@ -460,6 +460,24 @@ ASAHI_TESTS = {
                                    'omit-rebind-tvb-init',
                                    'late-rebind-latch',
                                    'record-intra-ioctl-barrier'), []),
+    'legacy-pmgr-gpu-tracking-tests.py': [([], PASS)]
+        + mutations('--mutation', ('double-stop-tracking',
+                                   'busy-in-submit',
+                                   'drop-order-op-first',
+                                   'drop-order-active-before-put',
+                                   'drop-order-admit-before-busy',
+                                   'no-rollback-on-eagain',
+                                   'start-tracking-before-init',
+                                   'duplicate-extern-in-g14',
+                                   'inline-parks-on-sleep-gate',
+                                   'pmgr-guard-attached-after-run-job',
+                                   'no-dpm-prepare-pause',
+                                   'pause-in-pm-notifier',
+                                   'pmgr-gpu-sleep-in-prepare',
+                                   'admit-outside-sleep-gate',
+                                   'op-guard-in-submit',
+                                   'no-queued-job-in-submit',
+                                   'no-hib-drain-queued'), []),
     # 11eccbedc3ed writes frames without a transport-wide lock.
     'mtp-tx-frame-tests.py': [(out(), PASS),
                               (out() + ['--old-transport', '11eccbedc3ed'], PASS)],
@@ -739,6 +757,9 @@ ASAHI_TESTS = {
                                      'leak-device', 'leak-node', 'ignore-dcp'), out())
         + [(out() + ['--ref', 'a7638d51880ce077cfb3edfa7ff638de2be74c85'], KILL)],
     'sio-engine-reset-tests.py': [([], PASS)],
+    'pmp-t8103-sram-tests.py': [([], PASS)]
+        + mutations('--mutation', ('fixed-2f000', 'include-text', 'drop-verify',
+                                   'ignore-sram-keep', 'drop-hi-check'), []),
     'sio-rpm-issue-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('publish-while-suspended', 'skip-rpm-get',
                                      'drop-tx-pm-early', 'skip-issue-flush',
@@ -827,6 +848,11 @@ ASAHI_TESTS = {
     'clpc-ane-cpu-opp-tests.py': [([], PASS)] + mutations('--mutation', ('any-cpu', 'hz', 'leak', 'u32', 'no-parent'), []),
     'clpc-high-power-cleanup-tests.py': [(out(), PASS),
         (out() + ['--old-ref', '677be395b9d2e15d98696107ebf88191f08efbf9'], PASS)],
+    't8103-clpc-dt-tests.py': [(out() + ['--dtc', '{dtc}'], PASS)] + mutations(
+        '--mutation', ('drop-clpc-compat', 'drop-generic-compat', 'drop-smc',
+                       'wrong-power-key', 'hardcode-lpm-mhz',
+                       'drop-j313-notice', 'spill-other-board'),
+        out() + ['--dtc', '{dtc}']),
     # The old policy always disabled compute preemption.
     'compute-preempt-tests.py': [(out(), PASS),
                                  (out() + ['--old-ref', '6dbfbcb21eb09d07ae59037a1ceca8cc3500841f'], PASS)],
@@ -1414,7 +1440,10 @@ ASAHI_TESTS = {
                                    'require-fw-resume',
                                    'skip-warm-irq-hw',
                                    'rc-ctl-only',
-                                   'block-non-pipe-rst'), []),
+                                   'block-non-pipe-rst',
+                                   'noirq-skip-rc-check',
+                                   'noirq-port-failed-no-disconnect',
+                                   'noirq-rc-stopped-keep-hib-saved'), []),
     'pcie-apple-storm-guard-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-gated-count', 'no-stop-flag'), []),
     'pcie-apple-phased-resume-tests.py': [([], PASS)]
@@ -1433,7 +1462,8 @@ ASAHI_TESTS = {
                                    'restore-perst-high-while-unpowered',
                                    'pre-commit-port-quiesce',
                                    'quiesce-after-perst',
-                                   'wrong-pme-turn-off-offset'), []),
+                                   'wrong-pme-turn-off-offset',
+                                   'drop-t8103-s2r-noirq'), []),
     'pciec-policy-tests.py': [(out(), PASS)],
     'pmgr-bus-tests.py': [([], PASS)],
     'sep-suspend-errors-tests.py': [(out(), PASS)]
@@ -1522,6 +1552,12 @@ ASAHI_TESTS = {
     't8112-j473-sleep-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('drop-wake-reasons', 'drop-sleep-ssps', 'wrong-wake-bit',
                                    'drop-sleep-tested', 'drop-pcie-axi2af', 'drop-pmp-dart-dapf'),
+                    out('--output') + ['--dtc', '{dtc}']),
+    't8103-j313-thermal-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-cooling-cells', 'drop-sensor-cells',
+                                   'wrong-sensor-index', 'drop-sustainable-power',
+                                   'drop-integral-tc', 'wrong-e-cap',
+                                   'spill-other-board'),
                     out('--output') + ['--dtc', '{dtc}']),
     't8132-apcie-sleep-tests.py': [([], PASS)],
     't8132-display-gate-tests.py': [([], PASS)],

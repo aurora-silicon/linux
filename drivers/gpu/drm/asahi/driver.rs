@@ -52,6 +52,7 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// The G17 GPU, whose coprocessors must be stopped when the driver is unbound.
     g17: Option<Arc<g17::Gpu>>,
     legacy: Option<Arc<dyn gpu::Gpu>>,
+    legacy_pmgr: Option<crate::pmgr::GpuTracking>,
     asc: Option<regs::AscControl<'bound>>,
     #[cfg(CONFIG_DRM_ASAHI_G16)]
     pub(crate) g16: Option<Arc<crate::g16::Gpu>>,
@@ -313,10 +314,23 @@ unsafe extern "C" fn sleep_prepare(dev: *mut bindings::device) -> core::ffi::c_i
     if let Some(backend) = data.m3.as_ref() {
         return kernel::error::from_result(|| backend.sleep_prepare(deep).map(|_| 0));
     }
+    // Pause legacy GPU scheduling after freeze_processes() (across s2idle, deep, and
+    // hibernation) so every admitted job drains before apple-pmgr-misc's .suspend /
+    // .freeze / .poweroff closes GPU busy admission, without ever stalling userspace
+    // before the freezer. During hibernation (!pm_suspend_in_progress()), cold restore
+    // resets firmware and EventManager, so drain all queued drm_sched jobs before
+    // closing SleepGateFence.
+    if let Some(gpu) = data.legacy.as_ref() {
+        // SAFETY: Reads a global PM state variable.
+        let drain_queued = !unsafe { bindings::pm_suspend_in_progress() };
+        if let Err(err) = gpu.sleep_pause(drain_queued) {
+            return err.to_errno();
+        }
+    }
     if !deep {
         return 0;
     }
-    if let Some(gpu) = data.g17.as_ref() {
+    let ret = if let Some(gpu) = data.g17.as_ref() {
         kernel::error::from_result(|| gpu.sleep_prepare().map(|_| 0))
     } else if legacy_sleep(data).is_some() {
         // A GPU whose firmware is parked at .suspend and restarted at .resume has nothing to
@@ -333,7 +347,13 @@ unsafe extern "C" fn sleep_prepare(dev: *mut bindings::device) -> core::ffi::c_i
             "GPU: deep sleep refused, legacy firmware backend has no deep-sleep support\n"
         );
         EBUSY.to_errno()
+    };
+    if ret != 0 {
+        if let Some(gpu) = data.legacy.as_ref() {
+            gpu.sleep_unpause();
+        }
     }
+    ret
 }
 
 #[cfg(CONFIG_APPLE_SOC_SLEEP)]
@@ -480,6 +500,9 @@ unsafe extern "C" fn sleep_complete(dev: *mut bindings::device) {
         if let (Some(gpu), Some(asc)) = (data.legacy.as_ref(), data.asc.as_ref()) {
             gpu.sleep_complete(&|| asc.start_cpu());
         }
+    }
+    if let Some(gpu) = data.legacy.as_ref() {
+        gpu.sleep_unpause();
     }
 }
 
@@ -685,6 +708,12 @@ impl platform::Driver for AsahiPlatformDriver {
         if let Some(backend) = this.g14_v27_2.as_ref() {
             backend.stop();
         }
+        if let Some(gpu) = this.legacy.as_ref() {
+            gpu.sleep_unpause();
+        }
+        if let Some(tracking) = this.legacy_pmgr.as_ref() {
+            tracking.stop();
+        }
         this.close_binding();
     }
 
@@ -794,6 +823,7 @@ impl platform::Driver for AsahiPlatformDriver {
             }
         };
         gpu.init()?;
+        let legacy_pmgr = crate::pmgr::GpuTracking::start();
 
         let stats = gpu.stats_snapshot();
         let debug_stats = gpu.raw_stats_snapshot();
@@ -827,6 +857,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _reg: reg,
             g17: None,
             legacy,
+            legacy_pmgr: Some(legacy_pmgr),
             asc: Some(asc),
             m3: None,
             #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
@@ -874,6 +905,7 @@ impl AsahiPlatformDriver {
             _reg: reg,
             g17: None,
             legacy: None,
+            legacy_pmgr: None,
             asc: None,
             #[cfg(CONFIG_DRM_ASAHI_G16)]
             g16: None,
@@ -921,6 +953,7 @@ impl AsahiPlatformDriver {
             _reg: reg,
             g17: None,
             legacy: None,
+            legacy_pmgr: None,
             asc: None,
             m3: None,
             #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
@@ -981,6 +1014,7 @@ impl AsahiPlatformDriver {
             _reg: reg,
             g17: None,
             legacy: None,
+            legacy_pmgr: None,
             asc: None,
             m3: Some(backend),
             #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
@@ -1064,6 +1098,7 @@ impl AsahiPlatformDriver {
             _reg: reg,
             g17: Some(gpu),
             legacy: None,
+            legacy_pmgr: None,
             asc: None,
             m3: None,
             #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
@@ -1116,6 +1151,7 @@ impl AsahiPlatformDriver {
                 _reg: reg,
                 g17: None,
                 legacy: None,
+                legacy_pmgr: None,
                 asc: None,
                 m3: None,
                 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
@@ -1172,6 +1208,7 @@ impl AsahiPlatformDriver {
             _reg: reg,
             g17: None,
             legacy: None,
+            legacy_pmgr: None,
             asc: None,
             m3: None,
             #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
@@ -1246,6 +1283,7 @@ impl AsahiPlatformDriver {
                 _reg: reg,
                 g17: None,
                 legacy: None,
+                legacy_pmgr: None,
                 asc: None,
                 m3: None,
                 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
@@ -1284,6 +1322,12 @@ impl Drop for AsahiPlatformDriverData<'_> {
         #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
         if let Some(m3) = self.m3.as_ref() {
             m3.stop();
+        }
+        if let Some(gpu) = self.legacy.as_ref() {
+            gpu.sleep_unpause();
+        }
+        if let Some(tracking) = self.legacy_pmgr.as_ref() {
+            tracking.stop();
         }
         #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
         if let Some(backend) = self.g14_v27_2.as_ref() {
