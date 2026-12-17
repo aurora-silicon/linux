@@ -382,6 +382,13 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
                                    'emit-pte-page-size', 'query-min-align-4k',
                                    'drop-xe-nonposted-io', 'drop-xe-fault-migrate'), out()),
+    'xe-dg2-hold-ccs-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-ccs-gate',
+                                   'drop-ring-call',
+                                   'wrong-pphwsp-offset',
+                                   'drop-atomic-cs-stall',
+                                   'wrong-sem-compare-val',
+                                   'small-max-job-size'), out()),
     'dcpext26-crossbar-union-tests.py': [([], PASS), (['--drop-native26'], KILL), (['--drop-t8132'], KILL),
                                          (['--drop-on-link'], KILL)],
     'dcpext26-suspend-route-tests.py': [([], PASS), (['--native-parks'], KILL), (['--drop-h17p-park'], KILL)],
