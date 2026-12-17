@@ -200,13 +200,19 @@
 		iommus = <&sio_dart 1>;
 	};
 
-	pwm0: pwm@235040000 {
-		compatible = "apple,t8103-pwm", "apple,pwm";
+	/*
+	 * The FPWM0 instance, next to the keyboard backlight's FPWM1. No board
+	 * wires it to a consumer; bind it to pwm-apple so ps_fpwm0 completes
+	 * sync_state() and stays runtime-suspended.
+	 */
+	fpwm0: pwm@235040000 {
+		compatible = "apple,t8103-fpwm", "apple,s5l-fpwm";
 		reg = <0x2 0x35040000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 632 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_fpwm0>;
-		status = "disabled";
+		clocks = <&clkref>;
+		#pwm-cells = <2>;
 	};
 
 	spi4: spi@235110000 {
