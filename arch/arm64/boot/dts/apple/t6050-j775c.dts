@@ -2550,7 +2550,6 @@
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				label = "global-aux-hpd-0";
-				status = "disabled";
 			};
 
 			power-controller@110 {
@@ -2560,7 +2559,6 @@
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				label = "global-aux-hpd-1";
-				status = "disabled";
 			};
 
 			ps_apcie_gp: power-controller@118 {
@@ -4259,15 +4257,19 @@
 		aux@29c260000 {
 			compatible = "apple,t6050-dptx-aux", "apple,dptx-aux";
 			reg = <0x02 0x9c260000 0x00 0x4000 0x02 0x9c260000 0x00 0x4000>;
+			interrupts = <0x00 0x00 0x920 0x04>;
 			power-domains = <&{/soc/power-management@280900000/power-controller@108}>;
-			status = "disabled";
+			resets = <&{/soc/power-management@280900000/power-controller@108}>;
+			apple,ufp-endpoint = <5>;
 		};
 
 		aux@29c264000 {
 			compatible = "apple,t6050-dptx-aux", "apple,dptx-aux";
 			reg = <0x02 0x9c264000 0x00 0x4000 0x02 0x9c264000 0x00 0x4000>;
+			interrupts = <0x00 0x00 0x921 0x04>;
 			power-domains = <&{/soc/power-management@280900000/power-controller@110}>;
-			status = "disabled";
+			resets = <&{/soc/power-management@280900000/power-controller@110}>;
+			apple,ufp-endpoint = <6>;
 		};
 
 		iommu@48a300000 {
