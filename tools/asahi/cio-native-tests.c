@@ -140,7 +140,7 @@ struct rtkit {
 };
 struct tb {
 	bool prepared, stopped, lost, restarted;
-	int prepares, refusals;
+	int prepares, refusals, aborts;
 };
 struct apple_cio {
 	atomic_t fw_at_answers, fw_at_timeouts, fw_wake_seen, fw_lane_action;
@@ -192,7 +192,8 @@ static struct tb tb;
 static unsigned long sids = 3;
 static u32 reg[2048], rid[4], rc[0x100 / 4];
 static int pm_suspend_target_state = PM_SUSPEND_MEM;
-static int fault, polls, maps, checks, balances[4], resets, finished, callbacks;
+static int fault, polls, maps, checks, balances[4], resets, finished, callbacks,
+	link_lost_calls;
 static bool pending_fault, expect_panic, cpu_reset;
 static bool port_setup, aperture;
 static jmp_buf fatal;
@@ -566,6 +567,12 @@ static int tb_cio_wake(struct tb *t, bool *pci_lost)
 		*pci_lost = t->lost;
 	return 0;
 }
+static void tb_cio_wake_abort_to_lost(struct tb *t)
+{
+	assert(t->prepared);
+	t->stopped = false;
+	t->aborts++;
+}
 static void tb_cio_sleep_complete(struct tb *t)
 {
 	assert(t->prepared && !t->stopped);
@@ -647,6 +654,11 @@ static int apple_cio_lstx_release(struct apple_cio *a)
 static void apple_tunable_apply(void *p, void *t)
 {
 }
+static void apple_nhi_link_lost(struct ring_nhi *n)
+{
+	assert(n == &nhi.nhi);
+	link_lost_calls++;
+}
 /* T6050's sleep in place (J714s) is not modelled: this NHI is T8132's (cio_t6050 unset). */
 static bool apple_nhi_cio_peer(struct apple_nhi *a)
 {
@@ -677,7 +689,8 @@ static void setup(void)
 	memset(&rtk, 0, sizeof(rtk));
 	memset(balances, 0, sizeof(balances));
 	memset(rid, 0, sizeof(rid));
-	fault = polls = maps = checks = resets = finished = callbacks = 0;
+	fault = polls = maps = checks = resets = finished = callbacks =
+		link_lost_calls = 0;
 	pending_fault = expect_panic = cpu_reset = false;
 	j714s = false;
 	t6050_sleep = false;
@@ -870,8 +883,40 @@ int main(void)
 		assert(!pc.cio_prepared && !darts[0].active && !darts[1].active);
 		cases++;
 	}
+	/*
+	 * A failed tb_cio_wake() after host power-on succeeded retires downstream
+	 * routers, notifies PCIe-C that its peer is lost, schedules link_lost, and
+	 * returns 0 so system resume finishes without panicking.
+	 */
+	setup();
+	assert(!apple_nhi_cio_prepare(&nhi));
+	assert(!apple_pcie_cio_suspend(&pc));
+	assert(!apple_nhi_cio_suspend(&nhi));
+	inject(34);
+	assert(!apple_nhi_cio_resume(&nhi));
+	assert(tb.aborts == 1 && !tb.stopped && pc.cio_lost && link_lost_calls == 1);
+	assert(apple_pcie_cio_resume(&pc) == -ENOTCONN);
+	assert(!darts[1].off && pc.cio_changed && !(reg[PORT_LINKSTS / 4] & PORT_LINKSTS_UP));
+	assert(port.needs_stop && !port.started);
+	pc.resume_failed = true;
+	apple_nhi_cio_complete(&nhi);
+	assert(!pc.cio_prepared && !darts[0].active && !darts[1].active && !tb.prepared &&
+	       !tb.stopped);
+	cases++;
+	/* The same without a PCIe tunnel behind the router. */
+	setup();
+	inject(4);
+	assert(!apple_nhi_cio_prepare(&nhi) && !nhi.cio_pcie);
+	assert(!apple_nhi_cio_suspend(&nhi));
+	inject(34);
+	assert(!apple_nhi_cio_resume(&nhi));
+	assert(tb.aborts == 1 && !tb.stopped && !pc.cio_lost && link_lost_calls == 1);
+	apple_nhi_cio_complete(&nhi);
+	clean();
+	cases++;
+	/* Host-side power-on failures (PHY, NHI DART, domain verify) still panic. */
 	for (int point = 30; point <= 35; point++) {
-		if (point == 32 || point == 33)
+		if (point == 32 || point == 33 || point == 34)
 			continue;
 		setup();
 		assert(!apple_nhi_cio_prepare(&nhi));

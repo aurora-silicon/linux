@@ -411,6 +411,10 @@ static unsigned long tb_route(struct tb_switch *s)
 {
 	return s != &root;
 }
+static void tb_sw_set_unplugged(struct tb_switch *s)
+{
+	s->is_unplugged = true;
+}
 /* As the real one: a peer that did not come back is marked unplugged. */
 static int tb_switch_resume(struct tb_switch *s, bool runtime)
 {
@@ -1105,6 +1109,36 @@ int main(void)
 	tb_cio_sleep_refused(&tb);
 	assert(!cm.cio_dp_released && cm.dp_tunnel_pending && dp_restores == 1);
 	assert(rescans == 1 && dp_tunnel_queued == 1 && !dp_tunnel_sync);
+	cases++;
+	/*
+	 * After a failed tb_cio_wake(), tb_cio_wake_abort_to_lost() retires
+	 * downstream routers and clears the CIO transaction so complete() can
+	 * finish without panicking (including restarting ctl if still stopped).
+	 */
+	setup();
+	assert(!tb_cio_sleep_prepare(&tb));
+	clients_awake = false;
+	assert(!tb_cio_sleep(&tb));
+	poweroff();
+	physical = true;
+	inject(12, 1);
+	assert(tb_cio_wake(&tb, NULL) < 0);
+	assert(cm.cio_changed && cm.cio_host_slept && cm.cio_router.valid &&
+	       !child.is_unplugged);
+	tb_cio_wake_abort_to_lost(&tb);
+	assert(ctl && !cm.cio_ctl_stopped && child.is_unplugged &&
+	       !cm.cio_router.valid && !cm.cio_host_slept && !cm.cio_changed);
+	complete();
+	cases++;
+	setup();
+	assert(!tb_cio_sleep_prepare(&tb));
+	clients_awake = false;
+	assert(!tb_cio_sleep(&tb));
+	assert(!ctl && cm.cio_ctl_stopped);
+	tb_cio_wake_abort_to_lost(&tb);
+	assert(ctl && !cm.cio_ctl_stopped && child.is_unplugged &&
+	       !cm.cio_router.valid && !cm.cio_host_slept && !cm.cio_changed);
+	complete();
 	cases++;
 	printf("PASS %u native tunnel replay cases\n", cases);
 }

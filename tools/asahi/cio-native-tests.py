@@ -71,6 +71,11 @@ def main():
                                   'false'),
         'skip-planned-s2idle': ('(pm_suspend_target_state != PM_SUSPEND_TO_IDLE || !READ_ONCE(anhi->cio_s2idle))',
                                 'true'),
+        'panic-on-wake-fail': ('if (ret && !anhi->cio_t6050) {', 'if (false) {'),
+        'wake-fail-skip-abort': ('tb_cio_wake_abort_to_lost(anhi->tb);', '(void)0;'),
+        'wake-fail-skip-pci-lost': ('tb_cio_wake_abort_to_lost(anhi->tb);\n\t\tif (anhi->cio_pcie)\n\t\t\tapple_pcie_tunnel_cio_lost(anhi->cio_pcie);',
+                                    'tb_cio_wake_abort_to_lost(anhi->tb);'),
+        'wake-fail-skip-link-lost': ('apple_nhi_link_lost(&anhi->nhi);', '(void)0;'),
     }
     variants = {'real': fixture}
     for name, (old, new) in mutations.items():
