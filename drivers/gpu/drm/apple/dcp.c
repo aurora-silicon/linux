@@ -12528,6 +12528,7 @@ static const char *dcp_external_sleep_vetoed(struct apple_dcp *dcp)
  * same HPD lock serializes this gate against explicit firmware startup.
  */
 static bool dcp_v27_sleep_selected(struct apple_dcp *dcp);
+static bool dcp_v27_early_selected(struct apple_dcp *dcp);
 static bool dcp_v27_sleep_active(struct apple_dcp *dcp);
 static void dcp_v27_sleep_invalidate(struct apple_dcp *dcp);
 
@@ -12535,7 +12536,8 @@ static int dcp_platform_prepare(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 	const char *why;
-	bool deep_v27 = dcp && pm_suspend_via_firmware() && dcp_v27_sleep_selected(dcp);
+	bool deep = dcp && pm_suspend_via_firmware();
+	bool deep_v27 = deep && dcp_v27_sleep_selected(dcp);
 	int ret;
 
 #ifdef CONFIG_HIBERNATION
@@ -12554,7 +12556,10 @@ static int dcp_platform_prepare(struct device *dev)
 		return 0;
 
 	if (dcp) {
-		ret = dcp_v27_dpms_prepare(dcp, deep_v27);
+		/* Both stop paths power the panel back on before PM complete. */
+		bool early = deep && dcp_v27_early_selected(dcp);
+
+		ret = dcp_v27_dpms_prepare(dcp, deep_v27 || early);
 		if (ret)
 			return ret;
 	}
