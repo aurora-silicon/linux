@@ -129,7 +129,7 @@ int tb_cio_sleep_prepare(struct tb *tb)
 	tb_cio_release_xdomains(tb, tb->root_switch);
 	tcm->hotplug_active = false;
 	tcm->cio_prepared = true;
-	tcm->cio_wake_aborted = false;
+	WRITE_ONCE(tcm->cio_wake_aborted, false);
 	/*
 	 * Displays do not survive the host router's power cycle: release them
 	 * now, while their owners still run, and pair them again afterwards as
@@ -526,6 +526,26 @@ int tb_cio_wake(struct tb *tb, bool *host_pci_lost)
 EXPORT_SYMBOL_FOR_MODULES(tb_cio_wake, "thunderbolt_apple");
 
 /*
+ * Like tb_sw_set_unplugged(), but skip routers already marked unplugged earlier
+ * during the same failed wake (including nested routers) so tb_sw_WARN() does
+ * not fire.
+ */
+static void tb_cio_mark_unplugged(struct tb_switch *sw)
+{
+	struct tb_port *port;
+
+	if (sw->is_unplugged)
+		return;
+	sw->is_unplugged = true;
+	tb_switch_for_each_port(sw, port) {
+		if (tb_port_has_remote(port))
+			tb_cio_mark_unplugged(port->remote->sw);
+		else if (port->xdomain)
+			port->xdomain->is_unplugged = true;
+	}
+}
+
+/*
  * Retire downstream routers and close the CIO sleep transaction after a failed
  * tb_cio_wake() once the host controller's power and DART are back, so system
  * resume can finish without panicking and the lost-link path can restart the
@@ -545,14 +565,22 @@ void tb_cio_wake_abort_to_lost(struct tb *tb)
 	}
 	tb_switch_for_each_port(tb->root_switch, port) {
 		if (tb_port_is_null(port) && tb_port_has_remote(port))
-			tb_sw_set_unplugged(port->remote->sw);
+			tb_cio_mark_unplugged(port->remote->sw);
 	}
 	tcm->cio_router.valid = false;
 	tcm->cio_host_slept = false;
 	tcm->cio_changed = false;
-	tcm->cio_wake_aborted = true;
+	WRITE_ONCE(tcm->cio_wake_aborted, true);
 }
 EXPORT_SYMBOL_FOR_MODULES(tb_cio_wake_abort_to_lost, "thunderbolt_apple");
+
+bool tb_cio_wake_aborted(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+
+	return tb->cm_ops == &tb_cm_ops && READ_ONCE(tcm->cio_wake_aborted);
+}
+EXPORT_SYMBOL_FOR_MODULES(tb_cio_wake_aborted, "thunderbolt_apple");
 
 void tb_cio_sleep_complete(struct tb *tb)
 {

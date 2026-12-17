@@ -4830,6 +4830,9 @@ static int tb_resume_noirq(struct tb *tb)
 	unsigned int usb3_delay = 0;
 	LIST_HEAD(tunnels);
 
+	if (tcm->cio_wake_aborted)
+		return 0;
+
 	tb_dbg(tb, "resuming...\n");
 
 	/*
@@ -4908,6 +4911,9 @@ static int tb_freeze_noirq(struct tb *tb)
 static int tb_thaw_noirq(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);
+
+	if (tcm->cio_wake_aborted)
+		return 0;
 
 	tcm->hotplug_active = true;
 	if (tcm->dp_tunnel_pending)

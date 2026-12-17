@@ -24,6 +24,8 @@ static bool of_machine_is_compatible(const char *compat)
 	return false;
 }
 #define BIT(n) (1UL << (n))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define GFP_KERNEL 0
 #define TB_PATH_MAX_HOPS 16

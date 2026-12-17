@@ -80,13 +80,13 @@ def main():
                                       'tb_port_unconfigure_xdomain(port);'),
         'abort-keeps-ctl-stopped': ('if (tcm->cio_ctl_stopped) {\n\t\ttb_ctl_start(tb->ctl);\n\t\ttcm->cio_ctl_stopped = false;\n\t}\n\ttb_switch_for_each_port',
                                     'if (false) {\n\t\ttb_ctl_start(tb->ctl);\n\t\ttcm->cio_ctl_stopped = false;\n\t}\n\ttb_switch_for_each_port'),
-        'abort-keeps-child-plugged': ('if (tb_port_is_null(port) && tb_port_has_remote(port))\n\t\t\ttb_sw_set_unplugged(port->remote->sw);',
+        'abort-keeps-child-plugged': ('if (tb_port_is_null(port) && tb_port_has_remote(port))\n\t\t\ttb_cio_mark_unplugged(port->remote->sw);',
                                       '(void)port;'),
         'abort-keeps-changed': ('tcm->cio_router.valid = false;\n\ttcm->cio_host_slept = false;\n\ttcm->cio_changed = false;',
                                 'tcm->cio_router.valid = false;\n\ttcm->cio_host_slept = false;'),
-        'abort-skip-wake-aborted-flag': ('tcm->cio_wake_aborted = true;', ''),
+        'abort-skip-wake-aborted-flag': ('WRITE_ONCE(tcm->cio_wake_aborted, true);', ''),
         'abort-restores-dp-at-complete': ('if (tcm->cio_wake_aborted) {', 'if (false) {'),
-        'prepare-keeps-wake-aborted': ('tcm->cio_wake_aborted = false;', ''),
+        'prepare-keeps-wake-aborted': ('WRITE_ONCE(tcm->cio_wake_aborted, false);', ''),
     }
     variants = {'real': unit}
     for name, (old, new) in mutations.items():

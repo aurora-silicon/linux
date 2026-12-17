@@ -825,6 +825,7 @@ int tb_cio_sleep_prepare(struct tb *tb);
 int tb_cio_sleep(struct tb *tb);
 int tb_cio_wake(struct tb *tb, bool *host_pci_lost);
 void tb_cio_wake_abort_to_lost(struct tb *tb);
+bool tb_cio_wake_aborted(struct tb *tb);
 void tb_cio_sleep_complete(struct tb *tb);
 void tb_cio_sleep_refused(struct tb *tb);
 int tb_domain_freeze_noirq(struct tb *tb);

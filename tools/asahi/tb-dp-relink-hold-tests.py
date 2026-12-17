@@ -523,7 +523,7 @@ struct tb_tunnel {
 };
 struct tb_cm {
     struct list_head tunnel_list, dp_resources;
-    bool hotplug_active, stopping;
+    bool hotplug_active, stopping, cio_wake_aborted;
     struct work_struct dp_tunnel_work;
     bool dp_tunnel_pending;
     struct delayed_work dp_relink_work;

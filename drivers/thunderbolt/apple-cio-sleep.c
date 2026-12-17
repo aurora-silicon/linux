@@ -87,6 +87,7 @@ static bool apple_nhi_cio_s2idle_wanted(struct apple_nhi *anhi)
 
 	lockdep_assert_held(&acio->lock);
 	if (!anhi->cio_dart || acio->removing || acio->resume_recovery_failed ||
+	    READ_ONCE(acio->wake_restart_owed) || tb_cio_wake_aborted(anhi->tb) ||
 	    !acio->current_cable_info)
 		return false;
 	scoped_guard(mutex, &acio->pcie_tunnel_lock)
@@ -755,6 +756,9 @@ static int apple_nhi_cio_wake(struct apple_nhi *anhi)
 		anhi->dp_aux_armed = false;
 		if (anhi->cio_pcie)
 			apple_pcie_tunnel_cio_lost(anhi->cio_pcie);
+		WRITE_ONCE(acio->wake_restart_refused, false);
+		WRITE_ONCE(acio->wake_restart_degraded, false);
+		WRITE_ONCE(acio->wake_restart_owed, true);
 		apple_nhi_link_lost(&anhi->nhi);
 		return 0;
 	}

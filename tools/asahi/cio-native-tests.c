@@ -145,7 +145,8 @@ struct tb {
 struct apple_cio {
 	atomic_t fw_at_answers, fw_at_timeouts, fw_wake_seen, fw_lane_action;
 	int lock, pcie_tunnel_lock;
-	bool removing, native_sleep, lstx_high;
+	bool removing, native_sleep, lstx_high, wake_restart_owed,
+		wake_restart_refused, wake_restart_degraded;
 	u32 current_cable_info, target_cable_info;
 	struct rtkit *rtk;
 	struct pd_list *pd_list;
