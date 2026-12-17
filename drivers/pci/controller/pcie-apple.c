@@ -351,7 +351,10 @@ static const struct hw_info t8103_hw = {
 	.max_rid2sid		= 64,
 };
 
-/* Legacy layout, with ports set up again in the noirq resume after a sleep. */
+/*
+ * T8103, T8112 and T600x: the legacy layout, with ports set up again in the
+ * noirq resume after a sleep.
+ */
 static const struct hw_info t8103_s2r_hw = {
 	.phy_lane_ctl		= PHY_LANE_CTL,
 	.port_msiaddr		= PORT_MSIADDR,
@@ -12068,6 +12071,7 @@ static const struct of_device_id apple_pcie_of_match[] = {
 	{ .compatible = "apple,t6050-pcie",	.data = &t6050_hw },
 	{ .compatible = "apple,t8112-pcie",	.data = &t8103_s2r_hw },
 	{ .compatible = "apple,t8103-pcie",	.data = &t8103_s2r_hw },
+	{ .compatible = "apple,t6000-pcie",	.data = &t8103_s2r_hw },
 	{ .compatible = "apple,pcie",		.data = &t8103_hw },
 	{ }
 };
