@@ -269,10 +269,22 @@ static void dcp_release_dma_domain(void *data)
 		iommu_device_unuse_default_domain(dcp->dev);
 }
 
+static void dcp_prc_cal_cancel_work(void *data)
+{
+	struct apple_dcp *dcp = data;
+
+	if (dcp->prc_cal_work_initialized)
+		cancel_delayed_work_sync(&dcp->prc_cal_load_work);
+}
+
 static void dcp_release_context(void *data)
 {
 	struct apple_dcp *dcp = data;
 
+	kfree(dcp->prc_start_req);
+	dcp->prc_start_req = NULL;
+	kvfree(dcp->prc_cal);
+	dcp->prc_cal = NULL;
 	if (!dcp->retain_dma)
 		kfree(dcp);
 }
@@ -9893,6 +9905,7 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 		of_node_put(panel_np);
 		/* Read target metadata for H17P and desktop firmware alike. */
 		dcp_panel_read_adt(dcp);
+		dcp_v27_load_prc_cal(dcp);
 		dcp->fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
 		dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
 		dcp->scaling_mode = dcp_default_scaling_mode(dcp->fixed_connector_type);
@@ -10226,6 +10239,8 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 	dcp_hdcp_fini(dcp);
 	if (IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
 		apple_sleep_v27_unregister(dev);
+	if (dcp->prc_cal_work_initialized)
+		cancel_delayed_work_sync(&dcp->prc_cal_load_work);
 	/* Restore a soft-off panel while the IOMFB queue is still active. */
 	dcp_v27_dpms_handoff(dcp);
 	dcp_indicator_release(dcp);
@@ -11311,6 +11326,12 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		return ret;
 	mutex_init(&dcp->hpd_mutex);
 	mutex_init(&dcp->external_lock);
+	mutex_init(&dcp->prc_cal_lock);
+	INIT_DELAYED_WORK(&dcp->prc_cal_load_work, dcp_v27_prc_cal_load_work);
+	dcp->prc_cal_work_initialized = true;
+	ret = devm_add_action_or_reset(dev, dcp_prc_cal_cancel_work, dcp);
+	if (ret)
+		return ret;
 	INIT_WORK(&dcp->external_stop_work, dcp_external_stop_work);
 	INIT_DELAYED_WORK(&dcp->external_stop_retry_wq, dcp_external_stop_retry);
 	mutex_init(&dcp->tb_lock);
@@ -14818,8 +14839,9 @@ static int dcp_s2r_warm_restart(struct apple_dcp *dcp)
 	/* Not over domains an earlier failed start left up: see dcp_s2r_start_stuck(). */
 	if (dcp->s2r_start_stuck)
 		return -EIO;
-	/* The restarted firmware has lost the opaque-X property. */
+	/* The restarted firmware has lost the opaque-X property and PRC tables. */
 	iomfb_opaque_x_restarted(dcp);
+	iomfb_v27_prc_restarted(dcp);
 	iomfb_edr_poweroff_v27(dcp);
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
@@ -14894,6 +14916,9 @@ static int dcp_s2r_display_on(struct apple_dcp *dcp)
 	WRITE_ONCE(dcp->s2r_dart_err, 0);
 	reinit_completion(&dcp->s2r_dart_done);
 	WRITE_ONCE(dcp->s2r_active, true);
+
+	if (READ_ONCE(dcp->prc_cal) && !READ_ONCE(dcp->prc_cal_uploaded))
+		dcp_v27_upload_prc_cal_locked(dcp, true);
 
 	/* Out of band; either channel answered on macOS. */
 	ret = dcp_s2r_power(dcp, true, true, true);
@@ -15952,6 +15977,8 @@ static void dcp_s2r_light_running(struct apple_dcp *dcp)
 
 	/* A pipe powered on outside iomfb_poweron(): the property is sent again. */
 	iomfb_opaque_x_restarted(dcp);
+	if (READ_ONCE(dcp->prc_cal) && !READ_ONCE(dcp->prc_cal_uploaded))
+		dcp_v27_upload_prc_cal_locked(dcp, true);
 	dcp_s2r_find_darts(dcp);
 	WRITE_ONCE(dcp->s2r_dart_err, 0);
 	reinit_completion(&dcp->s2r_dart_done);
@@ -19080,10 +19107,11 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6050 = {
 	.firmware_compat = DCP_FIRMWARE_V_27_0,
 	.only_120hz_modes = true,
 	/*
-	 * v27_idle_cache stays off: T6050 firmware accepts applyProperty(138, 2)
-	 * and swap_intent = 8 into setup state 2 with zero transitions to active
-	 * replay state 4.
+	 * Active replay (state 4) requires clearing panel refresh compensation
+	 * (property 114) before display power-on when no panel calibration
+	 * tables are loaded; see dcp_v27_idle_cache_disable_prc().
 	 */
+	.v27_idle_cache = true,
 	.fw27_xrgb_x_alpha = true,
 	.v27_sleep_transport = true,
 };
@@ -20312,8 +20340,9 @@ static int dcp_t6041_start_internal_hw(struct apple_dcp *dcp, bool cold)
 	WRITE_ONCE(dcp->crashed, false);
 	WRITE_ONCE(dcp->ext_dead, false);
 	iomfb_v27_idle_cache_reset(dcp);
-	/* The restarted firmware has lost the opaque-X property. */
+	/* The restarted firmware has lost the opaque-X property and PRC tables. */
 	iomfb_opaque_x_restarted(dcp);
+	iomfb_v27_prc_restarted(dcp);
 	iomfb_edr_poweroff_v27(dcp);
 	if (cold) {
 		WRITE_ONCE(dcp_t6041_internal_down, false);
