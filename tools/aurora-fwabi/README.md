@@ -37,7 +37,11 @@ that must fail.
   each hand table to the fact it models (allocation arrays, version words, the
   u16 interface-version array, fixed-size structs) across `g17/fw/m5/`,
   `g18/fw/` and `g17/fw/initdata/v26b123.rs`. `--coverage` lists the facts no
-  driver table carries yet. On 27.2 the G17P driver encodes the common
+  driver table carries yet. Run `--check-aurora drivers/gpu/drm/aurora` to
+  verify that driver's InitData root words separately. It checks the shared
+  G17P and G16X words against both GPU profiles, including the second G16X
+  copy in the 27.2 root writer. Coverage here refers only to root words.
+  On 27.2 the G17P driver encodes the common
   policy, so its 23-entry table takes the G18G policy extent from the same
   build. The generator preserves the G17P region C size and omits the AON
   PTD. Both checks reject a different policy extent. A build marked
@@ -85,6 +89,10 @@ that must fail.
   default only. It cannot verify a live `active-mcc-bit-vector`. The M1
   Pro/Max/Ultra class (G13X) carries the same SGX-relative slots as the M1
   (G13G); its chips get facts with its 27.2 table.
+  For the G17P common graph, both GPU drivers must place the nine
+  SGX-relative windows at the same slots, offsets and sizes as the 27.2
+  facts. The zero-offset window is included. This check excludes fixed
+  physical addresses, host-placed windows and access flags.
 
 - `gpu-cluster-check.py`: the `clusters` entry of
   `drivers/gpu/drm/asahi/gpu-fw-facts.json` (the objects of the two shared

@@ -65,7 +65,7 @@ const C_PREEMPT_GVA: u64 = 0x70_0603_0000;
 const C_AUX_GVA: u64 = 0x70_0604_0000;
 const C_CTX_STORE_GVA: u64 = 0x70_0608_0000;
 
-pub(crate) const CLASSIC_RENDER_SLOTS: usize = 16;
+pub(crate) const CLASSIC_RENDER_SLOTS: usize = 48;
 pub(crate) const CLASSIC_TPC_BYTES: usize = 0x0020_0000;
 pub(crate) const CLASSIC_TILEMAP_BYTES: usize = 0x0010_0000;
 const PB_HEAP_BLOCKS: u32 = 512;
@@ -136,14 +136,17 @@ pub(crate) const CLASSIC_RENDER_CLIENT_RANGES: [(u64, u64); 6 + CLASSIC_RENDER_S
     r
 };
 
+/// Maximum TA/FS ring entries a single Classic render pass can append.
+pub(crate) const CLASSIC_MAX_TA_RING_ENTRIES: u32 = 5;
+pub(crate) const CLASSIC_MAX_FS_RING_ENTRIES: u32 = 3;
+
 const _: () = {
     assert!(CLASSIC_RENDER_SLOTS >= 16);
-    assert!(CLASSIC_RENDER_SLOTS.is_power_of_two());
     assert!(R_PASS_SPAN_BYTES <= R_PASS_STRIDE_GVA);
     assert!(
         R_PASS_BASE_GVA + (CLASSIC_RENDER_SLOTS as u64) * R_PASS_STRIDE_GVA <= 0x70_6000_0000
     );
-    assert!(CLASSIC_RENDER_SLOTS * 4 < 0x80);
+    assert!(CLASSIC_RENDER_SLOTS * (CLASSIC_MAX_TA_RING_ENTRIES as usize) < 0x100);
 };
 
 /// Every client-VM range of a VM's private Classic compute pool (`ensure_classic_compute_mapped`),
@@ -259,6 +262,38 @@ struct ClassicRenderPassSlot {
     ct_meta_bytes: usize,
 }
 
+/// The firmware objects of a Classic render pool that firmware addresses directly: the UMA and
+/// PB managers and the pages, blocks, ring and counters they point to (about 100 KiB). A pair
+/// keeps them when its idle pool is trimmed and builds its next pool on them, so a manager of a
+/// pair never moves and firmware never sees a freed one. A VM's next render on the pair reseeds
+/// them in place, as a handover to another VM does.
+pub(crate) struct ClassicRenderManagers {
+    uma_aux_fw: FwObj,
+    uma_desc_fw: FwObj,
+    uma_submitted_fw: FwObj,
+    pb_pages_fw: FwObj,
+    pb_blocks_fw: FwObj,
+    pb_ring_fw: FwObj,
+    pb_counter_fw: FwObj,
+    pb_mgr_fw: FwObj,
+}
+
+impl ClassicRenderManagers {
+    fn new(fw: &Firmware) -> Result<Self> {
+        Ok(Self {
+            uma_aux_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, true)?,
+            /* Keep uma_desc_fw and pb_mgr_fw uncached: VM handover reseeds them from CPU. */
+            uma_desc_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
+            uma_submitted_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
+            pb_pages_fw: fw.alloc_fw_obj_wc_nosync(0x8000, true)?,
+            pb_blocks_fw: fw.alloc_fw_obj_wb_fw_cached_nosync(0x8000)?,
+            pb_ring_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
+            pb_counter_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
+            pb_mgr_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
+        })
+    }
+}
+
 pub(crate) struct ClassicRenderPool {
     fw: Arc<Firmware>,
     pb_heap: PinnedPages,
@@ -367,6 +402,22 @@ impl ClassicRenderPool {
 
     pub(crate) fn owner(&self) -> u64 {
         self.owner_vm_uid.load(Ordering::Acquire)
+    }
+
+    /// Frees the pool of a cached pair that no VM maps and firmware has finished with, keeping
+    /// its managers for the pair's next pool. The pass slots, PB heap and UMA pool (about
+    /// 250 MiB) reach the GPU only through the VM that holds the pair, which unmapped them
+    /// before the pair was returned; firmware reads a pass slot's scene and TPC only for a render
+    /// queued on it, and the pair came back only after its stamp slot was finished.
+    pub(crate) fn trim(pool: KBox<Self>) -> ClassicRenderManagers {
+        let Self {
+            uma_aux_fw, uma_desc_fw, uma_submitted_fw, pb_pages_fw, pb_blocks_fw, pb_ring_fw,
+            pb_counter_fw, pb_mgr_fw, ..
+        } = KBox::into_inner(pool);
+        ClassicRenderManagers {
+            uma_aux_fw, uma_desc_fw, uma_submitted_fw, pb_pages_fw, pb_blocks_fw, pb_ring_fw,
+            pb_counter_fw, pb_mgr_fw,
+        }
     }
 
     /// Zeroes any bytes dirtied by a previous clustered render on pass slot `rslot` and records
@@ -2653,7 +2704,10 @@ impl Vm {
             }
         };
         if st.pipe.pool.is_none() {
-            match Self::create_classic_render_pool(ddev, fw, self.spec, st.pipe.pair_id) {
+            let pair_id = st.pipe.pair_id;
+            match Self::create_classic_render_pool(
+                ddev, fw, self.spec, pair_id, &mut st.pipe.managers,
+            ) {
                 Ok(pool) => st.pipe.pool = Some(pool),
                 Err(e) => return (Some(st), Err(e)),
             }
@@ -2750,6 +2804,17 @@ impl Vm {
         Ok(())
     }
 
+    /// Returns `true` when firmware has retired pass slot `rslot` and both TA/FS 256-entry work
+    /// rings have headroom for the next pass without lapping unread entries.
+    #[inline]
+    pub(crate) const fn classic_ring_slot_ready(
+        head: u32, rd: u32, slot_head: u32, max_entries: u32,
+    ) -> bool {
+        let used = head.wrapping_sub(rd) & 0xff;
+        let age = head.wrapping_sub(slot_head) & 0xff;
+        used <= 0xff - max_entries && age >= used
+    }
+
     fn classic_pass_slot_retired(pipe: &ClassicRenderPipe, rslot: usize) -> bool {
         let target = pipe.slot_target[rslot];
         let rg = pipe.rgraph.cpu;
@@ -2765,8 +2830,23 @@ impl Vm {
         };
         ta_st.wrapping_sub(target) < 0x8000_0000
             && fs_st.wrapping_sub(target) < 0x8000_0000
-            && (ta_rd.wrapping_sub(pipe.slot_ta_head[rslot]) & 0xff) < 0x80
-            && (fs_rd.wrapping_sub(pipe.slot_fs_head[rslot]) & 0xff) < 0x80
+            && Self::classic_ring_slot_ready(
+                pipe.ta_head, ta_rd, pipe.slot_ta_head[rslot], CLASSIC_MAX_TA_RING_ENTRIES,
+            )
+            && Self::classic_ring_slot_ready(
+                pipe.fs_head, fs_rd, pipe.slot_fs_head[rslot], CLASSIC_MAX_FS_RING_ENTRIES,
+            )
+    }
+
+    fn classic_ring_has_room(pipe: &ClassicRenderPipe) -> bool {
+        let rg = pipe.rgraph.cpu;
+        // SAFETY: offsets lie within `rgraph` (`CL_R_GRAPH_BYTES`).
+        let (ta_rd, fs_rd) = unsafe {
+            let rd = |off: usize| u32::from_le(core::ptr::read_volatile(rg.add(off).cast::<u32>()));
+            (rd(CL_R_TA_QSTATE_OFF + 0x30), rd(CL_R_FS_QSTATE_OFF + 0x30))
+        };
+        (pipe.ta_head.wrapping_sub(ta_rd) & 0xff) <= 0xff - CLASSIC_MAX_TA_RING_ENTRIES
+            && (pipe.fs_head.wrapping_sub(fs_rd) & 0xff) <= 0xff - CLASSIC_MAX_FS_RING_ENTRIES
     }
 
     pub(crate) fn lock_classic_render_noalloc(
@@ -2802,9 +2882,11 @@ impl Vm {
             }
             let rp = st.pipe.pool.as_deref().ok_or(ENOMEM)?;
             let rslot = (st.pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
-            let busy = st.pipe.slot_target[rslot] != 0
-                && rp.last_reset_gen.load(Ordering::Acquire) == fw.reset_generation()
-                && !Self::classic_pass_slot_retired(&st.pipe, rslot);
+            let same_gen = rp.last_reset_gen.load(Ordering::Acquire) == fw.reset_generation();
+            let busy = same_gen
+                && ((st.pipe.slot_target[rslot] != 0
+                    && !Self::classic_pass_slot_retired(&st.pipe, rslot))
+                    || (st.pipe.registered && !Self::classic_ring_has_room(&st.pipe)));
             if !busy {
                 let prepared_rgen = Self::classic_render_prepare(rp)?;
                 *slot_since = None;
@@ -3048,7 +3130,7 @@ impl Vm {
 
     fn create_classic_render_pool(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>, fw: &Arc<Firmware>,
-        spec: &'static ChipSpec, pair_id: u32,
+        spec: &'static ChipSpec, pair_id: u32, managers: &mut Option<ClassicRenderManagers>,
     ) -> Result<KBox<ClassicRenderPool>> {
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
 
@@ -3085,16 +3167,6 @@ impl Vm {
         let uma_pool = PinnedPages::new(dev, COMPUTE_POOL_BYTES)?;
         let uma_state = PinnedPages::new(dev, COMPUTE_STATE_BYTES)?;
         let uma_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
-
-        let uma_aux_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, true)?;
-        /* Keep uma_desc_fw and pb_mgr_fw uncached: VM handover reseeds them from CPU. */
-        let uma_desc_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
-        let uma_submitted_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
-        let pb_pages_fw = fw.alloc_fw_obj_wc_nosync(0x8000, true)?;
-        let pb_blocks_fw = fw.alloc_fw_obj_wb_fw_cached_nosync(0x8000)?;
-        let pb_ring_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
-        let pb_counter_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
-        let pb_mgr_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
 
         let mut slots: KVec<ClassicRenderPassSlot> =
             KVec::with_capacity(CLASSIC_RENDER_SLOTS, GFP_KERNEL)?;
@@ -3171,38 +3243,46 @@ impl Vm {
             )?;
         }
 
+        let pool = KBox::<ClassicRenderPool>::new_uninit(GFP_KERNEL)?;
+        let ClassicRenderManagers {
+            uma_aux_fw, uma_desc_fw, uma_submitted_fw, pb_pages_fw, pb_blocks_fw, pb_ring_fw,
+            pb_counter_fw, pb_mgr_fw,
+        } = match managers.take() {
+            Some(kept) => kept,
+            None => ClassicRenderManagers::new(fw)?,
+        };
         fw.sync_and_tlbi_fw();
 
-        let pool = KBox::new(
-            ClassicRenderPool {
-                fw: fw.clone(),
-                pb_heap,
-                uma_pool,
-                uma_state,
-                uma_list,
-                uma_aux_fw,
-                uma_desc_fw,
-                uma_submitted_fw,
-                pb_pages_fw,
-                pb_blocks_fw,
-                pb_ring_fw,
-                pb_counter_fw,
-                pb_mgr_fw,
-                parameter_id: param_id,
-                is_g15_abi,
-                uma_submitted: AtomicU64::new(0),
-                last_reset_gen: AtomicU64::new(fw.reset_generation()),
-                scrubbed_rgen: AtomicU64::new(fw.reset_generation()),
-                last_vm_id: AtomicU32::new(0),
-                owner_vm_uid: AtomicU64::new(0),
-                ct,
-                ct_meta_dirty: [const { AtomicU64::new(0) }; CLASSIC_RENDER_SLOTS],
-                slots,
-                _charge: charge,
-            },
-            GFP_KERNEL,
-        )?;
-        Self::init_classic_render_allocators(&pool)?;
+        let pool = pool.write(ClassicRenderPool {
+            fw: fw.clone(),
+            pb_heap,
+            uma_pool,
+            uma_state,
+            uma_list,
+            uma_aux_fw,
+            uma_desc_fw,
+            uma_submitted_fw,
+            pb_pages_fw,
+            pb_blocks_fw,
+            pb_ring_fw,
+            pb_counter_fw,
+            pb_mgr_fw,
+            parameter_id: param_id,
+            is_g15_abi,
+            uma_submitted: AtomicU64::new(0),
+            last_reset_gen: AtomicU64::new(fw.reset_generation()),
+            scrubbed_rgen: AtomicU64::new(fw.reset_generation()),
+            last_vm_id: AtomicU32::new(0),
+            owner_vm_uid: AtomicU64::new(0),
+            ct,
+            ct_meta_dirty: [const { AtomicU64::new(0) }; CLASSIC_RENDER_SLOTS],
+            slots,
+            _charge: charge,
+        });
+        if let Err(e) = Self::init_classic_render_allocators(&pool) {
+            *managers = Some(ClassicRenderPool::trim(pool));
+            return Err(e);
+        }
         Ok(pool)
     }
 
