@@ -22,8 +22,9 @@ Where the bytes come from, read-only:
       comb { fdrd: IMG4 { IM4P, [0] seal-<CHIP>-<ECID> }, secb: trust bundle }
     The seal must name this Mac's CHIP, ECID and serial number and cover the
     record. The root key is rebuilt the same way from the MSRk record.
-  - Other Macs (M1, M2) keep a comb record in the container, which is
-    installed as carved.
+  - Other Macs (M1, M2) keep an FSCl comb record in the container: read from
+    the Hardware volume's factory cache when present (so fragmented APFS
+    extents stay intact), falling back to carving the container otherwise.
 The enclave alone verifies the signatures; these are provenance and
 structure checks.
 
@@ -822,6 +823,20 @@ def carve(fd, extractor, work=None):
         return output.read_bytes()
 
 
+def admit_fscl(records):
+    """The FSCl comb calibration read from the Hardware volume's factory cache."""
+    calibrations = [name for name in records if name.startswith('FSCl-')]
+    if len(calibrations) != 1:
+        raise Refused(f'expected exactly one FSCl record, found {len(calibrations)}')
+    source = records[calibrations[0]]
+    if len(source) > SOURCE_LIMIT:
+        raise Refused('oversized calibration')
+    return fscl_record(source), {
+        'source': calibrations[0],
+        'source_sha384': hashlib.sha384(source).hexdigest(),
+    }
+
+
 def build(fd, extractor, identity, names, work=None):
     """The files this Mac's sensor loads, built from its own factory data."""
     calibration = Wanted('calibration', names[0])
@@ -831,13 +846,16 @@ def build(fd, extractor, identity, names, work=None):
         if any(name.startswith('FSC2-') for name in records):
             calibration.data, calibration.evidence = admit(records, identity, b'FSC2')
             calibration.source = 'resealed from the factory records'
+        elif any(name.startswith('FSCl-') for name in records):
+            calibration.data, calibration.evidence = admit_fscl(records)
+            calibration.source = 'read from the factory records'
         else:
             source = carve(fd, extractor, work)
             try:
                 calibration.data = fscl_record(source)
             except Refused:
                 raise Refused('the factory cache does not hold this calibration ('
-                              + (unreadable or 'no FSC2 record')
+                              + (unreadable or 'no FSC2 or FSCl record')
                               + ') and the container holds no FSCl comb record') from None
             calibration.source = 'carved from the iBoot System Container'
             calibration.evidence = {'source_sha384': hashlib.sha384(source).hexdigest()}
@@ -864,7 +882,7 @@ def self_check(item):
     """Read a built record back the way the checks above read a source."""
     if len(item.data) > RECORD_LIMIT:
         raise Refused('oversized record')
-    if item.source.startswith('carved'):
+    if item.source.startswith(('carved', 'read from')):
         fscl_record(item.data)
     else:
         fdrd, _ = combined(item.data)

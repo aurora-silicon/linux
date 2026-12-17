@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -186,7 +187,7 @@ def fs_key(oid, kind, rest=b''):
 
 
 def apfs(files, *, role=helper.APFS_ROLE_HARDWARE, flags=1, bsd_flags=0, path=None,
-         hashed=True, extra_volume=True, newer=None):
+         hashed=True, extra_volume=True, newer=None, fragment=False):
     """A container whose Hardware volume holds `files` in its factory cache.
     `newer` maps to a second, newer checkpoint superblock pointing at another
     container built from those files."""
@@ -206,11 +207,18 @@ def apfs(files, *, role=helper.APFS_ROLE_HARDWARE, flags=1, bsd_flags=0, path=No
         entries.append((fs_key(oid, 3), inode(oid, len(data), bsd_flags)))
         if data:
             count = (len(data) + BS - 1) // BS
-            for index in range(count):
-                blocks[next_block + index] = data[index * BS:(index + 1) * BS].ljust(BS, b'\0')
-            entries.append((fs_key(oid, 8, struct.pack('<Q', 0)),
-                            struct.pack('<QQQ', count * BS, next_block, 0)))
-            next_block += count
+            if fragment and count > 1:
+                for index in range(count):
+                    blocks[next_block] = data[index * BS:(index + 1) * BS].ljust(BS, b'\0')
+                    entries.append((fs_key(oid, 8, struct.pack('<Q', index * BS)),
+                                    struct.pack('<QQQ', BS, next_block, 0)))
+                    next_block += 2  # leave a zeroed gap block between extents
+            else:
+                for index in range(count):
+                    blocks[next_block + index] = data[index * BS:(index + 1) * BS].ljust(BS, b'\0')
+                entries.append((fs_key(oid, 8, struct.pack('<Q', 0)),
+                                struct.pack('<QQQ', count * BS, next_block, 0)))
+                next_block += count
     entries.sort(key=lambda e: e[0])
     blocks[10] = node(entries, False, oid=1027)
     blocks[9] = node([(struct.pack('<QQ', 1027, 1), struct.pack('<IIQ', 0, BS, 10))], True, oid=9)
@@ -701,6 +709,52 @@ class SetupTests(unittest.TestCase):
                 self.assertEqual(self.actions(result), {'calibration': 'install'})
                 self.assertEqual(self.target.read_bytes(), fscl)
                 self.assertEqual(result['files'][0]['source'], 'carved from the iBoot System Container')
+
+    def test_fragmented_fscl_in_factory_cache_is_read_via_apfs(self):
+        # Multi-block synthetic FSCl comb record split across non-contiguous APFS
+        # extents: linear raw carving fails on the zeroed gap block, while reading
+        # from the Hardware volume APFS factory cache reassembles it intact.
+        fscl = comb(img4(im4p(b'CALB' + bytes(2 * BS), b'FSCl'), im4m({b'MANP': {}})), TRUST)
+        self.assertGreater(len(fscl), 2 * BS)
+        self.image = apfs({f'FSCl-{SENSOR}': fscl, 'HmCA-0': b'unrelated'}, fragment=True)
+        real_extractor = PACKAGE / 'extract-mesa-calibration.py'
+        self.device.write_bytes(self.image)
+        carve_out = self.root / 'carve-check.bin'
+        carve_run = subprocess.run(
+            [sys.executable, str(real_extractor), str(self.device), '--output', str(carve_out)],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(carve_run.returncode, 0)
+        self.assertFalse(carve_out.exists())
+
+        result = self.setup()
+        self.assertEqual(result['status'], 'changed')
+        self.assertEqual(self.actions(result), {'calibration': 'install'})
+        self.assertEqual(result['files'][0]['source'], 'read from the factory records')
+        self.assertEqual(self.target.read_bytes(), fscl)
+        # Re-running keeps the installed FSCl record cleanly.
+        again = self.setup()
+        self.assertEqual(again['status'], 'ok')
+        self.assertEqual(self.actions(again), {'calibration': 'keep'})
+
+    def test_multiple_fscl_records_in_factory_cache_are_refused(self):
+        fscl = FSCL_RECORDS[0]
+        self.image = apfs({'FSCl-A': fscl, 'FSCl-B': fscl})
+        self.carved.write_bytes(fscl)
+        result = self.setup()
+        self.assertEqual(result['status'], 'failed')
+        self.assertEqual(self.actions(result), {'calibration': 'fail'})
+        self.assertIn('expected exactly one FSCl record, found 2', result['files'][0]['reason'])
+        self.assertFalse(self.target.exists())
+
+    def test_malformed_fscl_in_factory_cache_is_refused(self):
+        self.image = apfs({f'FSCl-{SENSOR}': img4(im4p(b'CALB' + bytes(40), b'FSCl'), im4m({b'MANP': {}}))})
+        self.carved.write_bytes(FSCL_RECORDS[0])
+        result = self.setup()
+        self.assertEqual(result['status'], 'failed')
+        self.assertEqual(self.actions(result), {'calibration': 'fail'})
+        self.assertIn('not a combined record', result['files'][0]['reason'])
+        self.assertFalse(self.target.exists())
 
     def test_fscl_extractor_reads_the_verified_container_after_path_replacement(self):
         self.image, decoy = FSCL_RECORDS
