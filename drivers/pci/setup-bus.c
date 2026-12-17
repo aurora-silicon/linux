@@ -2321,14 +2321,70 @@ static struct pci_dev *pbus_find_bridge_for_resource(struct pci_bus *bus,
 	return NULL;
 }
 
+struct pci_locked_dev {
+	struct list_head list;
+	struct pci_dev *dev;
+};
+
+static bool pci_dev_in_locked_list(struct list_head *locked,
+				   struct pci_dev *dev)
+{
+	struct pci_locked_dev *entry;
+
+	list_for_each_entry(entry, locked, list) {
+		if (entry->dev == dev)
+			return true;
+	}
+
+	return false;
+}
+
+static bool pci_trylock_dev_add(struct pci_dev *dev, struct list_head *held,
+				struct list_head *newly_locked)
+{
+	struct pci_locked_dev *entry;
+
+	if (pci_dev_in_locked_list(held, dev) ||
+	    pci_dev_in_locked_list(newly_locked, dev))
+		return true;
+
+	entry = kmalloc_obj(*entry);
+	if (!entry)
+		return false;
+
+	if (!device_trylock(&dev->dev)) {
+		kfree(entry);
+		return false;
+	}
+
+	entry->dev = dev;
+	list_add(&entry->list, newly_locked);
+	return true;
+}
+
+static void pci_unlock_dev_list(struct list_head *locked)
+{
+	struct pci_locked_dev *entry, *tmp;
+
+	list_for_each_entry_safe(entry, tmp, locked, list) {
+		device_unlock(&entry->dev->dev);
+		list_del(&entry->list);
+		kfree(entry);
+	}
+}
+
 /*
- * Return true if any device under @bus (other than @resize_dev, whose
- * memory decoding is disabled by pci_resize_resource()) may actively use
- * MMIO. Clearing PCI_COMMAND_MEMORY on an ancestor bridge while updating
- * a 64-bit bridge BAR would interrupt downstream memory forwarding.
+ * Return true if any device under @bus (other than @resize_dev when its
+ * PCI_COMMAND_MEMORY is clear) may actively use MMIO or cannot be locked.
+ * Clearing PCI_COMMAND_MEMORY on an ancestor bridge while updating a 64-bit
+ * bridge BAR would interrupt downstream memory forwarding. Newly acquired
+ * device locks are recorded on @newly_locked so callers can hold them across
+ * the BAR update (and rollback) or release them if the check fails.
  */
 static bool pbus_has_active_mem_devices(struct pci_bus *bus,
-					struct pci_dev *resize_dev)
+					struct pci_dev *resize_dev,
+					struct list_head *held,
+					struct list_head *newly_locked)
 {
 	struct pci_dev *dev;
 
@@ -2336,10 +2392,27 @@ static bool pbus_has_active_mem_devices(struct pci_bus *bus,
 		struct pci_driver *drv;
 		unsigned int i;
 
-		if (dev == resize_dev)
-			continue;
+		if (dev == resize_dev) {
+			u16 cmd;
 
-		drv = READ_ONCE(dev->driver);
+			if (pci_read_config_word(dev, PCI_COMMAND, &cmd) ||
+			    (cmd & PCI_COMMAND_MEMORY))
+				return true;
+			if (dev->subordinate &&
+			    pbus_has_active_mem_devices(dev->subordinate,
+							resize_dev, held,
+							newly_locked))
+				return true;
+			continue;
+		}
+
+		if (!pci_trylock_dev_add(dev, held, newly_locked))
+			return true;
+
+		if (dev->msix_enabled)
+			return true;
+
+		drv = dev->driver;
 		if (dev->subordinate) {
 			if (drv && strcmp(drv->name, "pcieport"))
 				return true;
@@ -2357,7 +2430,8 @@ static bool pbus_has_active_mem_devices(struct pci_bus *bus,
 		}
 
 		if (dev->subordinate &&
-		    pbus_has_active_mem_devices(dev->subordinate, resize_dev))
+		    pbus_has_active_mem_devices(dev->subordinate, resize_dev,
+						held, newly_locked))
 			return true;
 	}
 
@@ -2367,7 +2441,9 @@ static bool pbus_has_active_mem_devices(struct pci_bus *bus,
 static bool pdev_bridge_bar_is_releasable(struct pci_dev *dev,
 					  struct resource *res,
 					  unsigned int idx,
-					  struct pci_dev *resize_dev)
+					  struct pci_dev *resize_dev,
+					  struct list_head *held,
+					  struct list_head *newly_locked)
 {
 	struct pci_driver *drv;
 
@@ -2382,15 +2458,31 @@ static bool pdev_bridge_bar_is_releasable(struct pci_dev *dev,
 		return false;
 
 	/*
-	 * Only relocate BARs on bridges with no driver or the generic
-	 * pcieport driver (which never maps bridge BARs).
+	 * Take device_trylock() so dev->driver and MSI-X state cannot change
+	 * concurrently and remain pinned across BAR relocation and rollback.
 	 */
-	drv = READ_ONCE(dev->driver);
+	if (!pci_trylock_dev_add(dev, held, newly_locked))
+		return false;
+
+	/*
+	 * MSI-X maps its table directly via ioremap() without setting
+	 * IORESOURCE_BUSY or attaching a child resource; relocating the BAR
+	 * would leave dev->msix_base pointing at stale MMIO space.
+	 */
+	if (dev->msix_enabled)
+		return false;
+
+	/*
+	 * Only relocate BARs on bridges with no driver or the generic
+	 * pcieport driver (which never maps bridge BARs outside MSI-X).
+	 */
+	drv = dev->driver;
 	if (drv && strcmp(drv->name, "pcieport"))
 		return false;
 
 	if ((res->flags & IORESOURCE_MEM_64) && !dev->mmio_always_on &&
-	    pbus_has_active_mem_devices(dev->subordinate, resize_dev))
+	    pbus_has_active_mem_devices(dev->subordinate, resize_dev,
+					held, newly_locked))
 		return false;
 
 	return true;
@@ -2404,7 +2496,9 @@ static bool pdev_bridge_bar_is_releasable(struct pci_dev *dev,
  */
 static bool pbus_window_children_releasable(struct pci_bus *bus,
 					    struct resource *win,
-					    struct pci_dev *resize_dev)
+					    struct pci_dev *resize_dev,
+					    struct list_head *held,
+					    struct list_head *newly_locked)
 {
 	struct resource *r;
 
@@ -2420,10 +2514,13 @@ static bool pbus_window_children_releasable(struct pci_bus *bus,
 			if (r->flags & IORESOURCE_PCI_FIXED)
 				return false;
 			if (!pbus_window_children_releasable(dev->subordinate,
-							     r, resize_dev))
+							     r, resize_dev,
+							     held,
+							     newly_locked))
 				return false;
 		} else if (!pdev_bridge_bar_is_releasable(dev, r, idx,
-							  resize_dev)) {
+							  resize_dev, held,
+							  newly_locked)) {
 			return false;
 		}
 	}
@@ -2480,7 +2577,8 @@ static int pbus_release_child_resources(struct pci_bus *bus,
  */
 static int pbus_reassign_bridge_resources(struct pci_dev *pdev,
 					  struct resource *res,
-					  struct list_head *saved)
+					  struct list_head *saved,
+					  struct list_head *locked)
 {
 	struct pci_bus *bus = pdev->bus;
 	unsigned long type = res->flags;
@@ -2499,10 +2597,20 @@ static int pbus_reassign_bridge_resources(struct pci_dev *pdev,
 
 		i = pci_resource_num(bridge, res);
 
-		if (res->child && pbus_window_children_releasable(bus, res, pdev)) {
-			ret = pbus_release_child_resources(bus, res, saved);
-			if (ret)
-				return ret;
+		if (res->child) {
+			LIST_HEAD(level_locked);
+
+			if (pbus_window_children_releasable(bus, res, pdev,
+							    locked,
+							    &level_locked)) {
+				list_splice(&level_locked, locked);
+				ret = pbus_release_child_resources(bus, res,
+								   saved);
+				if (ret)
+					return ret;
+			} else {
+				pci_unlock_dev_list(&level_locked);
+			}
 		}
 
 		/* Ignore BARs which are still in use */
@@ -2539,6 +2647,25 @@ static int pbus_reassign_bridge_resources(struct pci_dev *pdev,
 		/* Only resources with unrelated types failed (again) */
 	}
 
+	/*
+	 * Verify every non-optional released resource was reassigned, even
+	 * when its PCI_RES_TYPE_MASK flags differ from the resized BAR and
+	 * pci_required_resource_failed() therefore skipped it.
+	 */
+	list_for_each_entry(dev_res, saved, list) {
+		unsigned int idx = pci_resource_num(dev_res->dev, dev_res->res);
+
+		if (resource_assigned(dev_res->res) ||
+		    pci_resource_is_optional(dev_res->dev, idx))
+			continue;
+
+		if (pci_resource_is_bridge_win(idx) &&
+		    (dev_res->res->flags & IORESOURCE_DISABLED))
+			continue;
+
+		return -ENOSPC;
+	}
+
 	list_for_each_entry(dev_res, saved, list) {
 		struct pci_dev *dev = dev_res->dev;
 		unsigned int idx = pci_resource_num(dev, dev_res->res);
@@ -2565,6 +2692,7 @@ int pci_do_resource_release_and_resize(struct pci_dev *pdev, int resno, int size
 	struct pci_dev *bridge = pci_upstream_bridge(pdev);
 	struct resource *b_win, *r;
 	LIST_HEAD(saved);
+	LIST_HEAD(locked);
 	unsigned int i;
 	int old, ret;
 
@@ -2601,7 +2729,8 @@ int pci_do_resource_release_and_resize(struct pci_dev *pdev, int resno, int size
 	pci_resize_resource_set_size(pdev, resno, size);
 
 	if (bridge) {
-		ret = pbus_reassign_bridge_resources(pdev, res, &saved);
+		ret = pbus_reassign_bridge_resources(pdev, res, &saved,
+						     &locked);
 		if (ret)
 			goto restore;
 	} else {
@@ -2617,6 +2746,7 @@ int pci_do_resource_release_and_resize(struct pci_dev *pdev, int resno, int size
 	}
 
 out:
+	pci_unlock_dev_list(&locked);
 	up_read(&pci_bus_sem);
 	pci_dev_res_free_list(&saved);
 	return ret;
