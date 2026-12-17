@@ -424,6 +424,7 @@ struct apple_dart {
 	bool display_unpowered;
 	bool display_irq_disabled;
 	bool restore_pending;
+	bool restore_resume_pending;
 	bool sleep_clears_lock;
 	DECLARE_BITMAP(display_tcr_four, DART_MAX_STREAMS);
 	bool display_tcr_cached;
@@ -3133,7 +3134,10 @@ static int __apple_dart_dcp_domain_flush(struct apple_dart_domain *domain);
  */
 static bool apple_dart_restore_deferred(struct apple_dart *dart)
 {
-	return IS_ENABLED(CONFIG_HIBERNATION) && READ_ONCE(dart->restore_pending);
+	if (!IS_ENABLED(CONFIG_HIBERNATION))
+		return false;
+	/* Pairs with smp_store_release() in apple_dart_display_restore(). */
+	return smp_load_acquire(&dart->restore_pending);
 }
 
 static int apple_dart_dcp_domain_flush(struct apple_dart_domain *domain)
@@ -9941,7 +9945,9 @@ static int apple_dart_restore(struct device *dev)
 	 */
 	if (READ_ONCE(dart->display_unpowered) ||
 	    (dart->locked && apple_dart_hib_defer_reimport(dev->of_node))) {
-		WRITE_ONCE(dart->restore_pending, true);
+		dart->restore_resume_pending = true;
+		/* Publish restore_resume_pending before restore_pending. */
+		smp_store_release(&dart->restore_pending, true);
 		apple_dart_display_irq_disable(dart);
 		dev_info(dev, "hibernation restore deferred until the consumer is up\n");
 		return 0;
@@ -9984,35 +9990,41 @@ int apple_dart_display_restore(struct device *dev)
 		return -ENODEV;
 	WRITE_ONCE(dart->display_unpowered, false);
 #ifdef CONFIG_HIBERNATION
-	if (!dart->restore_pending) {
+	/* Pairs with smp_store_release() in apple_dart_restore(). */
+	if (!smp_load_acquire(&dart->restore_pending)) {
 		apple_dart_display_irq_enable(dart);
 		return 0;
 	}
-	WRITE_ONCE(dart->restore_pending, false);
 	{
 		ktime_t adopt_start = ktime_get();
 
-		ret = apple_dart_system_resume(dev);
-		if (ret || !dart->locked) {
+		if (dart->restore_resume_pending) {
+			dart->restore_resume_pending = false;
+			ret = apple_dart_system_resume(dev);
 			if (ret) {
-				WRITE_ONCE(dart->restore_pending, true);
 				dev_err(dev, "deferred hibernation restore failed: %d\n", ret);
-			} else {
-				apple_dart_display_irq_enable(dart);
+				return ret;
 			}
-			return ret;
+			if (!dart->locked) {
+				/* Publish restored DART state before clearing. */
+				smp_store_release(&dart->restore_pending, false);
+				apple_dart_display_irq_enable(dart);
+				return 0;
+			}
 		}
 		ret = pm_runtime_resume_and_get(dev);
 		if (ret < 0) {
-			WRITE_ONCE(dart->restore_pending, true);
+			dev_err(dev, "deferred hibernation runtime resume failed: %d\n", ret);
 			return ret;
 		}
-		ret = apple_dart_reimport_locked(dart);
+		if (dart->locked)
+			ret = apple_dart_reimport_locked(dart);
 		pm_runtime_put(dev);
-		if (ret)
-			WRITE_ONCE(dart->restore_pending, true);
-		else
+		if (!ret) {
+			/* Publish re-imported roots before clearing. */
+			smp_store_release(&dart->restore_pending, false);
 			apple_dart_display_irq_enable(dart);
+		}
 		dev_info(dev, "hibernation restore at consumer power-up: %d in %lld us\n",
 			 ret, ktime_to_us(ktime_sub(ktime_get(), adopt_start)));
 	}
