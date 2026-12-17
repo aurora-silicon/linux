@@ -241,6 +241,12 @@ enum ave_opcode {
  */
 #define AVE_FW_TEXT_CRC_T8103_26B123 0xb6616340
 /*
+ * The M1 (T8103) build of encoder firmware 6070.11.1, as the macOS 13.5
+ * (22G74) stub preloads it: TEXT 0xcc000, DATA 0x128000, with the DATA link
+ * cell at TEXT 0x423c zeroed.
+ */
+#define AVE_FW_TEXT_CRC_T8103_22G74 0xa82dae1d
+/*
  * The M5 build of macOS 27.2 (26B123; 27.2.1 26B131 ships it unchanged),
  * AppleAVE2FW 9013.55.1: TEXT 0x154000, DATA 0x12c000, as 26A428's.
  */

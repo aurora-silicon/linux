@@ -187,8 +187,10 @@ void aurora_shim_tlbi_rvae1os_range(u32 asid, u64 va, u64 size);
 void aurora_shim_tlbi_pages(u32 asid, u64 va, u64 size);
 void aurora_shim_zero_wc(void *ptr, size_t len);
 struct apple_mbox *aurora_shim_mbox_get(struct device *dev, int idx);
+int aurora_shim_mbox_check_lifecycle(struct device *dev, int idx);
 int aurora_shim_mbox_start_cpu(struct apple_mbox *mbox);
 bool aurora_shim_mbox_stop_cpu(struct apple_mbox *mbox);
+int aurora_shim_psd_set(struct device *dev, const char *name, u32 target);
 int aurora_shim_rtkit_boot_with_log(struct apple_rtkit *rtk, u64 log_msg,
 				    const atomic_t *shmem_ready,
 				    const atomic_t *crashed);
@@ -226,6 +228,8 @@ int aurora_shim_of_read_u32_var(struct device *dev, const char *prop,
 int aurora_shim_pmp_t602x_agx_vote(bool enable);
 int aurora_shim_clpc_get(struct device *dev, struct aurora_clpc_ctx **out);
 bool aurora_shim_clpc_has_gpu(const struct aurora_clpc_ctx *ctx);
+u32 aurora_shim_clpc_power_cap_level(const struct aurora_clpc_ctx *ctx,
+				     u32 *max_level);
 void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr);
 void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx);
 void aurora_shim_clpc_set_power_mw(struct aurora_clpc_ctx *ctx, u32 power_mw);
@@ -1216,7 +1220,11 @@ void aurora_shim_dsb_ld(void) { smp_rmb(); }
 
 bool aurora_shim_fence_is_signaled(struct dma_fence *fence)
 {
-	return fence && dma_fence_is_signaled(fence);
+	if (!fence || !dma_fence_is_signaled(fence))
+		return false;
+	/* Pair with setting SIGNALED_BIT before the caller reads fence->error. */
+	smp_rmb();
+	return true;
 }
 
 #define AURORA_OUT_CHILDREN 8
@@ -2264,6 +2272,7 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 		dma_fence_unwrap_for_each(f, &iter, cur) {
 			u64 b, s;
 			unsigned int i, m;
+			bool signaled;
 
 			if (iter.chain && iter.chain != last_chain) {
 				if (READ_ONCE(iter.chain->error) < 0) {
@@ -2296,23 +2305,39 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 				ret = -ENOSPC;
 				goto err_cleanup;
 			}
+			/* The signaled callback may itself publish an error. */
+			signaled = aurora_shim_fence_is_signaled(f);
 			if (READ_ONCE(f->error) < 0) {
 				dma_fence_put(iter.chain);
 				dma_fence_put(cur);
 				ret = -ECANCELED;
 				goto err_cleanup;
 			}
-			if (dma_fence_is_signaled(f))
+			if (signaled)
 				continue;
 			/* @b is non-zero only for @f itself, a kept fence not resolved. */
 			m = aurora_out_expand(f, sub, &b, &s);
+			/* Resolve can publish an error with otherwise healthy children.
+			 * Check again after taking the snapshot under the output lock.
+			 */
+			if (m && READ_ONCE(f->error) < 0) {
+				while (m)
+					dma_fence_put(sub[--m]);
+				dma_fence_put(iter.chain);
+				dma_fence_put(cur);
+				ret = -ECANCELED;
+				goto err_cleanup;
+			}
 			if (!m) {
 				sub[0] = dma_fence_get(f);
 				m = 1;
 			}
 			for (i = 0; i < m; i++) {
+				bool nested = sub[i] != f && aurora_fence_is_container(sub[i]);
 				int j;
 
+				/* A signaled chain can still contain a failed member. */
+				signaled = !nested && aurora_shim_fence_is_signaled(sub[i]);
 				if (READ_ONCE(sub[i]->error) < 0) {
 					while (i < m)
 						dma_fence_put(sub[i++]);
@@ -2321,7 +2346,7 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 					ret = -ECANCELED;
 					goto err_cleanup;
 				}
-				if (sub[i] != f && aurora_fence_is_container(sub[i])) {
+				if (nested) {
 					if (sp >= AURORA_FENCE_STACK_MAX) {
 						while (i < m)
 							dma_fence_put(sub[i++]);
@@ -2333,7 +2358,7 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 					stack[sp++] = sub[i];
 					continue;
 				}
-				if (dma_fence_is_signaled(sub[i])) {
+				if (signaled) {
 					dma_fence_put(sub[i]);
 					continue;
 				}
@@ -2472,6 +2497,15 @@ struct apple_mbox *aurora_shim_mbox_get(struct device *dev, int idx)
 	return IS_ERR(mb) ? NULL : mb;
 }
 
+int aurora_shim_mbox_check_lifecycle(struct device *dev, int idx)
+{
+	struct apple_mbox *mb = apple_mbox_get(dev, idx);
+
+	if (IS_ERR(mb))
+		return PTR_ERR(mb);
+	return apple_mbox_ascwrap_v6_require_safe_cpu_lifecycle(mb);
+}
+
 int aurora_shim_mbox_start_cpu(struct apple_mbox *mbox)
 {
 	return mbox ? apple_mbox_ascwrap_v6_start_cpu(mbox) : 0;
@@ -2483,9 +2517,53 @@ bool aurora_shim_mbox_stop_cpu(struct apple_mbox *mbox)
 }
 #else
 struct apple_mbox *aurora_shim_mbox_get(struct device *dev, int idx) { return NULL; }
+int aurora_shim_mbox_check_lifecycle(struct device *dev, int idx) { return -ENODEV; }
 int aurora_shim_mbox_start_cpu(struct apple_mbox *mbox) { return 0; }
 bool aurora_shim_mbox_stop_cpu(struct apple_mbox *mbox) { return false; }
 #endif
+
+int aurora_shim_psd_set(struct device *dev, const char *name, u32 target)
+{
+	struct resource *res;
+	void __iomem *base;
+	int i, ret = -ETIMEDOUT;
+
+	if (!dev || !name)
+		return -EINVAL;
+	res = platform_get_resource_byname(to_platform_device(dev),
+					   IORESOURCE_MEM, name);
+	if (!res || resource_size(res) < 0xc0)
+		return -ENODEV;
+
+	base = (res->flags & IORESOURCE_MEM_NONPOSTED) ?
+		ioremap_np(res->start, resource_size(res)) :
+		ioremap(res->start, resource_size(res));
+	if (!base)
+		return -ENOMEM;
+
+	if ((readl(base + 0x80) & 7) == target) {
+		ret = 0;
+		goto out;
+	}
+
+	writel(target, base + 0x90);
+	/* Reading +0x80 clears +0xbc ack; poll ack first, then sample state. */
+	for (i = 0; i < 1000; i++) {
+		if ((readl(base + 0xbc) & BIT(0)) || i >= 5) {
+			if ((readl(base + 0x80) & 7) == target) {
+				ret = 0;
+				break;
+			}
+		}
+		usleep_range(1000, 1200);
+	}
+	if (ret)
+		dev_err(dev, "Aurora GPU: PSD %s -> %u timed out\n",
+			name, target);
+out:
+	iounmap(base);
+	return ret;
+}
 
 #if IS_ENABLED(CONFIG_APPLE_RTKIT)
 struct aurora_boot_log_ctx {
@@ -3585,6 +3663,19 @@ int aurora_shim_clpc_get(struct device *dev, struct aurora_clpc_ctx **out)
 bool aurora_shim_clpc_has_gpu(const struct aurora_clpc_ctx *ctx)
 {
 	return ctx && ctx->gpu;
+}
+
+u32 aurora_shim_clpc_power_cap_level(const struct aurora_clpc_ctx *ctx,
+				     u32 *max_level)
+{
+	unsigned int max_lvl = 0;
+	unsigned int lvl = 0;
+
+	if (ctx && ctx->gpu)
+		lvl = apple_clpc_gpu_power_cap_level(ctx->gpu, &max_lvl);
+	if (max_level)
+		*max_level = max_lvl;
+	return lvl;
 }
 
 void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr)

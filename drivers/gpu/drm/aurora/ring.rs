@@ -137,7 +137,7 @@ impl RenderLimits {
                 let as_build = if spec.gpu_gen >= 15 { AS_BUILD } else { 0 };
                 ((RENDER_FLAGS & !MESH_OUTPUT) | mesh | clustering, as_build | NO_QUERY_ACCESS)
             }
-            crate::chip::CmdAbi::SksmHal300 => {
+            crate::chip::CmdAbi::SksmHal300 | crate::chip::CmdAbi::SksmHal400 => {
                 let hints = if spec.compute_visible_completion() {
                     COST_MASK
                 } else {

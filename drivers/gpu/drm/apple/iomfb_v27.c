@@ -449,6 +449,18 @@ bool iomfb_v27_opaque_x_verified(const struct dcp_method_entry *methods)
 }
 
 /*
+ * Firmware 27 panel refresh compensation runtime property id. Runtime
+ * property numbering can shift between firmware builds, so only report an id
+ * for builds where 114 is verified to control refresh compensation (27.2).
+ */
+u32 iomfb_v27_prc_property(const struct dcp_method_entry *methods)
+{
+	if (methods == dcp_methods_27_2)
+		return 114;
+	return 0;
+}
+
+/*
  * Translate @tag, a 27.0 ID named directly by sleep or paired-mode callers,
  * into the build of @methods (4 bytes in @out). On 27.0 (including the J714s
  * copy) the tag is sent unchanged. On a renumbered build every ID must come
