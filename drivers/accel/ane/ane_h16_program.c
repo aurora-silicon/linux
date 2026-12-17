@@ -502,6 +502,7 @@ int ane_h16_operation_validate(const struct ane_h16_hwx_snapshot *snapshot,
 	const u8 *o = operation, *c;
 	unsigned int r, records, i, j;
 	bool kernel_bound = false;
+	u64 writable_slots = 0;
 	u64 *bound;
 	int ret;
 
@@ -539,6 +540,7 @@ int ane_h16_operation_validate(const struct ane_h16_hwx_snapshot *snapshot,
 			u32 slot = get_unaligned_le32(rec + 0xc + i * 8);
 			u32 tag = get_unaligned_le32(rec + 0x10 + i * 8);
 			u64 base, want = 0, size = 0;
+			bool writable = false;
 
 			if (slot >= ANE_HX_DMA_SLOTS || (seen & BIT_ULL(slot)))
 				goto out;
@@ -557,16 +559,22 @@ int ane_h16_operation_validate(const struct ane_h16_hwx_snapshot *snapshot,
 			} else if (scratch && hwx->scratch.size && tag == scratch->index) {
 				want = scratch->hwx_vm;
 				size = hwx->scratch.size;
+				writable = true;
 			} else {
 				for (j = 0; j < count; j++)
 					if (tag == bindings[j].index) {
 						want = bindings[j].hwx_vm;
 						size = bindings[j].bytes;
+						writable = hwx->surfaces[j].direction == 2;
 					}
 			}
 			if (!want || base != want)
 				goto out;
 			bound[slot] = size;
+			if (writable)
+				writable_slots |= BIT_ULL(slot);
+			else
+				writable_slots &= ~BIT_ULL(slot);
 		}
 	}
 	if (hwx->kernel.size && !kernel_bound)
@@ -574,11 +582,13 @@ int ane_h16_operation_validate(const struct ane_h16_hwx_snapshot *snapshot,
 	if (hwx->subtype == ANE_HWX_SUBTYPE_H14)
 		ret = ane_h14_task_stream_dma_validate((const u8 *)snapshot->bytes +
 						       hwx->text.offset, hwx->text.size,
-						       hwx->task_header_words, bound);
+						       hwx->task_header_words, bound,
+						       writable_slots);
 	else
 		ret = ane_hx_task_stream_dma_validate((const u8 *)snapshot->bytes +
 						      hwx->text.offset, hwx->text.size,
-						      hwx->task_header_words, bound);
+						      hwx->task_header_words, bound,
+						      writable_slots);
 out:
 	kfree(bound);
 	return ret;

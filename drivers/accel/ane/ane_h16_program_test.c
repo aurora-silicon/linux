@@ -5862,6 +5862,119 @@ static void program_rpm_s2r_while_parked_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
 }
 
+/*
+ * Verify ane_h16_operation_validate() enforces slot direction: a destination
+ * tile DMA (0x5108) targeting an input slot or __KERN_0 / __TEXT,__const slot
+ * is refused with -ENOEXEC, while valid output and __DATA scratch writes pass.
+ */
+static void program_operation_dma_direction_test(struct kunit *test)
+{
+	struct ane_h16_process_binding bindings[ANE_H16_SURFACES_MAX], scratch = {};
+	struct ane_h16_hwx_snapshot *snapshot;
+	u8 *hwx, *generic, *operation;
+	unsigned int count;
+	size_t at, dst_at;
+	u32 dst_hdr = 0, refs;
+
+	hwx = sparse_bytes(test, add128_hwx_runs, ARRAY_SIZE(add128_hwx_runs),
+			   ADD128_HWX_SIZE);
+	generic = sparse_bytes(test, add128_generic_runs, ARRAY_SIZE(add128_generic_runs),
+			       ADD128_GENERIC_SIZE);
+	operation = sparse_bytes(test, add128_operation_runs,
+				 ARRAY_SIZE(add128_operation_runs), ADD128_OPERATION_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, hwx);
+	KUNIT_ASSERT_NOT_NULL(test, generic);
+	KUNIT_ASSERT_NOT_NULL(test, operation);
+
+	for (dst_at = 0; dst_at + 12 <= ADD128_HWX_SIZE; dst_at += 4) {
+		u32 h = get_unaligned_le32(hwx + dst_at);
+
+		if (!(h & BIT(31)) && (h & BIT(29)) &&
+		    (h & 0x7fffU) == (0x5108 / 4) &&
+		    ((h >> 15) & 0x3fU) == 1) {
+			dst_hdr = h;
+			break;
+		}
+	}
+	KUNIT_ASSERT_NE(test, dst_hdr, 0U);
+
+	/* 1. Redirect destination DMA (0x5108) to input slot 6. */
+	put_unaligned_le32((dst_hdr & ~(0x3fU << 23)) | 6 << 23, hwx + dst_at);
+	snapshot = kunit_kzalloc(test, sizeof(*snapshot), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, snapshot);
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_snapshot_create(hwx, ADD128_HWX_SIZE, snapshot), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, snapshot_free, snapshot), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_process_bindings(&snapshot->info, generic,
+						       ADD128_GENERIC_SIZE, bindings,
+						       &count, &scratch), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_operation_validate(snapshot, &snapshot->info, operation,
+							 ADD128_OPERATION_SIZE, bindings,
+							 count, &scratch), -ENOEXEC);
+
+	/* 2. Redirect destination DMA (0x5108) to bound constants/kernel slot 1. */
+	refs = get_unaligned_le32(operation + 4 + 0x08);
+	put_unaligned_le32(refs + 1, operation + 4 + 0x08);
+	put_unaligned_le32(1, operation + 4 + 0x0c + refs * 8);
+	put_unaligned_le32(ANE_H16_RESOURCE_KERNEL, operation + 4 + 0x10 + refs * 8);
+	put_unaligned_le32((dst_hdr & ~(0x3fU << 23)) | 1 << 23, hwx + dst_at);
+	snapshot = kunit_kzalloc(test, sizeof(*snapshot), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, snapshot);
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_snapshot_create(hwx, ADD128_HWX_SIZE, snapshot), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, snapshot_free, snapshot), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_process_bindings(&snapshot->info, generic,
+						       ADD128_GENERIC_SIZE, bindings,
+						       &count, &scratch), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_operation_validate(snapshot, &snapshot->info, operation,
+							 ADD128_OPERATION_SIZE, bindings,
+							 count, &scratch), -ENOEXEC);
+
+	/* 3. MobileNet (__KERN_0 + __DATA scratch): kernel write refused, unmodified passes. */
+	snapshot = mobilenet_snapshot(test);
+	KUNIT_ASSERT_NOT_NULL(test, snapshot);
+	KUNIT_ASSERT_GT(test, snapshot->info.kernel.size, 0ULL);
+	KUNIT_ASSERT_GT(test, snapshot->info.scratch.size, 0ULL);
+	generic = sparse_bytes(test, mobilenet_generic_runs, ARRAY_SIZE(mobilenet_generic_runs),
+			       MOBILENET_GENERIC_SIZE);
+	operation = sparse_bytes(test, mobilenet_operation_runs,
+				 ARRAY_SIZE(mobilenet_operation_runs),
+				 MOBILENET_OPERATION_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, generic);
+	KUNIT_ASSERT_NOT_NULL(test, operation);
+	KUNIT_ASSERT_EQ(test, ane_h16_process_bindings(&snapshot->info, generic,
+						       MOBILENET_GENERIC_SIZE, bindings,
+						       &count, &scratch), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_operation_validate(snapshot, &snapshot->info, operation,
+							 MOBILENET_OPERATION_SIZE, bindings,
+							 count, &scratch), 0);
+
+	/* Mutate MobileNet's first 0x5108 record to target __KERN_0 (slot 1). */
+	hwx = kvzalloc(MOBILENET_HWX_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hwx);
+	memcpy(hwx, snapshot->bytes, MOBILENET_HWX_SIZE);
+	for (at = snapshot->info.text.offset;
+	     at + 12 <= snapshot->info.text.offset + snapshot->info.text.size; at += 4) {
+		u32 h = get_unaligned_le32(hwx + at);
+
+		if (!(h & BIT(31)) && (h & BIT(29)) &&
+		    (h & 0x7fffU) == (0x5108 / 4) &&
+		    ((h >> 15) & 0x3fU) == 1) {
+			put_unaligned_le32((h & ~(0x3fU << 23)) | 1 << 23, hwx + at);
+			put_unaligned_le64(0, hwx + at + 4);
+			break;
+		}
+	}
+	KUNIT_ASSERT_LT(test, at + 12,
+			(size_t)(snapshot->info.text.offset + snapshot->info.text.size));
+	snapshot = kunit_kzalloc(test, sizeof(*snapshot), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, snapshot);
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_snapshot_create(hwx, MOBILENET_HWX_SIZE, snapshot), 0);
+	kvfree(hwx);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, snapshot_free, snapshot), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_operation_validate(snapshot, &snapshot->info, operation,
+							 MOBILENET_OPERATION_SIZE, bindings,
+							 count, &scratch), -ENOEXEC);
+}
+
 static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_endpoint_encode_test),
 	KUNIT_CASE(program_peer_endpoint_test),
@@ -5929,6 +6042,7 @@ static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_h14_chain_hwx_test),
 	KUNIT_CASE(program_h14_add_refused_test),
 	KUNIT_CASE(program_add128_dma_test),
+	KUNIT_CASE(program_operation_dma_direction_test),
 	KUNIT_CASE(program_const_slot_operation_test),
 	KUNIT_CASE(program_sections_exact_test),
 	KUNIT_CASE(program_load_reply_logged_test),
