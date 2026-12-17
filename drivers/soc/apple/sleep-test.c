@@ -3,6 +3,7 @@
  * Included by sleep.c: each matched SoC's data. A word a list names but the SoC's full list
  * lacks is skipped silently at the wake, and a duplicate splits its books.
  */
+#include <kunit/device.h>
 #include <kunit/test.h>
 
 /* Qualified, commit-gated and explicitly unavailable inventory-only profiles. */
@@ -337,7 +338,7 @@ static void apple_sleep_test_j716c_inventory(struct kunit *test)
 	}
 }
 
-/* T6001 runs T6000's profile, untested, with its own CPU count and SEP required. */
+/* T6001 runs T6000's profile, untested, with its own CPU count; both require SEP. */
 static void apple_sleep_test_t6001_inventory(struct kunit *test)
 {
 	const struct apple_sleep_soc *max = &t6001_sleep_soc;
@@ -352,11 +353,10 @@ static void apple_sleep_test_t6001_inventory(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, max->cpu_count, 10U);
 	KUNIT_EXPECT_FALSE(test, max->display_no_restart);
 	KUNIT_EXPECT_TRUE(test, max->require_enclave);
-	KUNIT_EXPECT_FALSE(test, t6000_sleep_soc.require_enclave);
+	KUNIT_EXPECT_TRUE(test, t6000_sleep_soc.require_enclave);
 	memcpy(copy, max, sizeof(*copy));
 	copy->untested = t6000_sleep_soc.untested;
 	copy->cpu_count = t6000_sleep_soc.cpu_count;
-	copy->require_enclave = t6000_sleep_soc.require_enclave;
 	KUNIT_EXPECT_MEMEQ(test, copy, &t6000_sleep_soc, sizeof(*copy));
 }
 
@@ -580,6 +580,41 @@ static void apple_sleep_test_wdt_handoff(struct kunit *test)
 							       apple_sleep_test_wdt_restore_cb,
 							       &ctx), 0);
 	apple_sleep_wdt_unregister(&st->dev2);
+}
+
+static void apple_sleep_test_t6030_spmi_parity(struct kunit *test)
+{
+	u32 regs[SPMI_NOTIFY_ACK / sizeof(u32) + 1] = {};
+	void __iomem *spmi = (void __iomem __force *)regs;
+	const u8 untouched[8] = { [0 ... 7] = 0xa5 };
+	const u8 op = T6030_SPMI_EXT_READL, sid = 0xb;
+	unsigned int len, i;
+	u8 bytes[8];
+	u32 reply;
+	int ret;
+
+	/* The RAM-backed reply register repeats the header as each data word. */
+	writel(T6030_SPMI_DONE, spmi + SPMI_NOTIFY_ACK);
+	for (len = 1; len <= sizeof(bytes); len++) {
+		/* A short read needs only the requested frames to pass parity. */
+		reply = GENMASK(15 + len, 16) | (sid << 8) | op | (len - 1);
+		writel(reply, spmi + SPMI_REPLY);
+		memcpy(bytes, untouched, sizeof(bytes));
+		ret = t6030_spmi_xfer(spmi, sid, 0, op, T6030_RTC_COUNTER, NULL, bytes, len);
+		KUNIT_EXPECT_EQ_MSG(test, ret, 0, "len=%u", len);
+		for (i = 0; i < len; i++)
+			KUNIT_EXPECT_EQ(test, bytes[i], (u8)(reply >> (8 * (i % 4))));
+
+		/* Even a bad frame in the second word must leave the first untouched. */
+		for (i = 0; i < len; i++) {
+			writel(reply & ~BIT(16 + i), spmi + SPMI_REPLY);
+			memcpy(bytes, untouched, sizeof(bytes));
+			ret = t6030_spmi_xfer(spmi, sid, 0, op, T6030_RTC_COUNTER,
+					      NULL, bytes, len);
+			KUNIT_EXPECT_EQ_MSG(test, ret, -EIO, "len=%u frame=%u", len, i);
+			KUNIT_EXPECT_MEMEQ(test, bytes, untouched, sizeof(bytes));
+		}
+	}
 }
 
 static bool apple_sleep_test_spmi_wake_armed(struct device *dev, unsigned int hwirq)
@@ -1703,6 +1738,248 @@ static void apple_sleep_test_ave_boot_cycle(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_sleep_ave_boot_cycle(s), 0);
 }
 
+static void apple_sleep_test_ave_pd_quiesced_callbacks(struct kunit *test)
+{
+	struct apple_sleep_ave_pd ave = {};
+
+	RCU_INIT_POINTER(ave.sleep, NULL);
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_pd_on(&ave.genpd), -ENODEV);
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_pd_off(&ave.genpd), -ENODEV);
+}
+
+#if IS_ENABLED(CONFIG_OF_DYNAMIC) && IS_ENABLED(CONFIG_PM_GENERIC_DOMAINS_OF)
+struct apple_sleep_test_cs {
+	struct of_changeset cs;
+	bool applied;
+};
+
+static void apple_sleep_test_cs_release(void *data)
+{
+	struct apple_sleep_test_cs *t = data;
+
+	if (t->applied)
+		of_changeset_revert(&t->cs);
+	of_changeset_destroy(&t->cs);
+}
+
+KUNIT_DEFINE_ACTION_WRAPPER(apple_sleep_test_node_put, of_node_put, struct device_node *);
+
+static struct device_node *apple_sleep_test_node(struct kunit *test, struct of_changeset *cs,
+						 struct device_node *parent, const char *name)
+{
+	struct device_node *np = of_changeset_create_node(cs, parent, name);
+
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_node_put, np), 0);
+	return np;
+}
+
+struct apple_sleep_test_genpd {
+	struct generic_pm_domain pd;
+	struct device_node *np;
+	struct generic_pm_domain *parent;
+	bool provider;
+	bool active;
+};
+
+static void apple_sleep_test_genpd_release(void *data)
+{
+	struct apple_sleep_test_genpd *g = data;
+
+	if (g->parent) {
+		WARN_ON(pm_genpd_remove_subdomain(g->parent, &g->pd));
+		g->parent = NULL;
+	}
+	if (g->provider) {
+		of_genpd_del_provider(g->np);
+		g->provider = false;
+	}
+	if (g->active) {
+		WARN_ON(pm_genpd_remove(&g->pd));
+		g->active = false;
+	}
+}
+
+static struct apple_sleep_test_genpd *
+apple_sleep_test_add_genpd(struct kunit *test, struct device_node *np, const char *name,
+			   bool is_off)
+{
+	struct apple_sleep_test_genpd *g;
+
+	g = kunit_kzalloc(test, sizeof(*g), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, g);
+	g->pd.name = kunit_kstrdup(test, name, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, g->pd.name);
+	g->pd.flags = GENPD_FLAG_IRQ_SAFE | GENPD_FLAG_NO_STAY_ON | GENPD_FLAG_NO_SYNC_STATE;
+	g->np = np;
+	KUNIT_ASSERT_EQ(test, pm_genpd_init(&g->pd, NULL, is_off), 0);
+	g->active = true;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_genpd_release, g),
+			0);
+	KUNIT_ASSERT_EQ(test, of_genpd_add_provider_simple(np, &g->pd), 0);
+	g->provider = true;
+	return g;
+}
+
+static void apple_sleep_test_pdev_unregister(void *data)
+{
+	platform_device_unregister(data);
+}
+
+static void apple_sleep_test_restore_ave_cycled(void *data)
+{
+	bool *saved = data;
+
+	apple_sleep_ave_boot_cycled = *saved;
+}
+
+/*
+ * Reproduces the T8140 probe order where PMGR domains (with ps_venc0_dma
+ * already linked under ps_venc0_sys) are registered before apple-sleep probes,
+ * while apple-pmc has not registered pmc_venc_cluster yet.
+ *
+ * apple_sleep_ave_pd_init() must defer cleanly without attaching ps_venc0_sys
+ * or leaving a freed ave_pd on gpd_list / child_links, and then link both
+ * subdomains cleanly once pmc_venc_cluster arrives.
+ */
+static void apple_sleep_test_ave_pd_defer_no_uaf(struct kunit *test)
+{
+	static atomic_t instance = ATOMIC_INIT(0);
+	const phys_addr_t pmgr_base = 0x7f100000;
+	struct device_node *box, *pmgr, *venc_sys_np, *venc_dma_np, *pmc, *pmc_venc_np;
+	struct apple_sleep_test_genpd *venc_sys, *venc_dma, *pmc_venc;
+	struct apple_sleep_test_cs *tree;
+	struct platform_device *pdev;
+	struct apple_sleep *s;
+	u32 *fake_cluster;
+	bool *saved_cycled;
+	u32 pmgr_reg[2] = { pmgr_base, 0x10000 };
+	u32 venc_sys_reg[2] = { t8140_ave_domains[0], 4 };
+	u32 venc_dma_reg[2] = { 0x8000, 4 };
+	char name[48];
+	int id;
+
+	if (!of_root)
+		kunit_skip(test, "no device tree");
+
+	saved_cycled = kunit_kzalloc(test, sizeof(*saved_cycled), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved_cycled);
+	*saved_cycled = apple_sleep_ave_boot_cycled;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_restore_ave_cycled,
+							saved_cycled), 0);
+	apple_sleep_ave_boot_cycled = true;
+
+	tree = kunit_kzalloc(test, sizeof(*tree), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tree);
+	of_changeset_init(&tree->cs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_cs_release, tree),
+			0);
+
+	id = atomic_inc_return(&instance);
+	snprintf(name, sizeof(name), "kunit-apple-sleep-ave-%d", id);
+	box = apple_sleep_test_node(test, &tree->cs, of_root, name);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, box, "#address-cells", 1), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, box, "#size-cells", 1), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_bool(&tree->cs, box, "ranges"), 0);
+
+	pmgr = apple_sleep_test_node(test, &tree->cs, box, "pmgr@7f100000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(&tree->cs, pmgr, "compatible",
+							   "apple,t8103-pmgr"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(&tree->cs, pmgr, "reg", pmgr_reg,
+							      ARRAY_SIZE(pmgr_reg)), 0);
+	venc_sys_np = apple_sleep_test_node(test, &tree->cs, pmgr, "power-controller@240");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(&tree->cs, venc_sys_np, "reg",
+							      venc_sys_reg,
+							      ARRAY_SIZE(venc_sys_reg)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, venc_sys_np,
+							"#power-domain-cells", 0), 0);
+	venc_dma_np = apple_sleep_test_node(test, &tree->cs, pmgr, "power-controller@8000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(&tree->cs, venc_dma_np, "reg",
+							      venc_dma_reg,
+							      ARRAY_SIZE(venc_dma_reg)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, venc_dma_np,
+							"#power-domain-cells", 0), 0);
+
+	pmc = apple_sleep_test_node(test, &tree->cs, box, "pmc@7f200000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(&tree->cs, pmc, "compatible",
+							   t8140_sleep_soc.ave_pmc), 0);
+	pmc_venc_np = apple_sleep_test_node(test, &tree->cs, pmc, "cluster-venc");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, pmc_venc_np,
+							"apple,cluster-bit",
+							t8140_sleep_soc.ave_pmc_cluster), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, pmc_venc_np,
+							"#power-domain-cells", 0), 0);
+
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&tree->cs), 0);
+	tree->applied = true;
+
+	venc_sys = apple_sleep_test_add_genpd(test, venc_sys_np, "kunit-ps-venc0-sys", true);
+	venc_dma = apple_sleep_test_add_genpd(test, venc_dma_np, "kunit-ps-venc0-dma", true);
+	KUNIT_ASSERT_EQ(test, pm_genpd_add_subdomain(&venc_sys->pd, &venc_dma->pd), 0);
+	venc_dma->parent = &venc_sys->pd;
+
+	pdev = platform_device_alloc("kunit-apple-sleep-ave", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test, device_set_driver_override(&pdev->dev, "kunit-none"), 0);
+	KUNIT_ASSERT_EQ(test, platform_device_add(pdev), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_pdev_unregister,
+							pdev), 0);
+
+	fake_cluster = kunit_kzalloc(test, CLUSTER_AVE + sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_cluster);
+	fake_cluster[CLUSTER_AVE / sizeof(u32)] = CLUSTER_ON | CLUSTER_UP_DONE;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->dev = &pdev->dev;
+	s->soc = &t8140_sleep_soc;
+	s->cluster = (void __iomem __force *)fake_cluster;
+	s->ps_res.start = pmgr_base;
+	s->ps_res.end = pmgr_base + 0xffff;
+
+	/* First attempt: pmc_venc_cluster is absent -> clean defer, no link on venc_sys. */
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_pd_init(s), -EPROBE_DEFER);
+	KUNIT_EXPECT_NULL(test, s->ave_pd);
+	KUNIT_EXPECT_FALSE(test, s->ave_pd_owned);
+	KUNIT_EXPECT_EQ(test, s->ave_nchildren, 0U);
+	KUNIT_EXPECT_EQ(test, s->ave_linked, 0UL);
+	KUNIT_EXPECT_TRUE(test, list_empty(&venc_sys->pd.child_links));
+
+	/*
+	 * Mid-link failure (complex OFF while second subdomain is ON): even with
+	 * venc_dma still under venc_sys, attach must roll back venc_sys cleanly.
+	 */
+	pmc_venc = apple_sleep_test_add_genpd(test, pmc_venc_np, "kunit-pmc-venc-cluster", false);
+	fake_cluster[CLUSTER_AVE / sizeof(u32)] = 0;
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_pd_init(s), -EINVAL);
+	KUNIT_EXPECT_NULL(test, s->ave_pd);
+	KUNIT_EXPECT_FALSE(test, s->ave_pd_owned);
+	KUNIT_EXPECT_EQ(test, s->ave_nchildren, 0U);
+	KUNIT_EXPECT_EQ(test, s->ave_linked, 0UL);
+	KUNIT_EXPECT_TRUE(test, list_empty(&venc_sys->pd.child_links));
+	KUNIT_EXPECT_TRUE(test, list_empty(&pmc_venc->pd.child_links));
+
+	/* Complex ON: both subdomains now link cleanly. */
+	fake_cluster[CLUSTER_AVE / sizeof(u32)] = CLUSTER_ON | CLUSTER_UP_DONE;
+	KUNIT_ASSERT_EQ(test, apple_sleep_ave_pd_init(s), 0);
+	KUNIT_EXPECT_NOT_NULL(test, s->ave_pd);
+	KUNIT_EXPECT_TRUE(test, s->ave_pd_owned);
+	KUNIT_EXPECT_EQ(test, s->ave_nchildren, 2U);
+	KUNIT_EXPECT_EQ(test, s->ave_linked, BIT(0));
+	KUNIT_EXPECT_FALSE(test, list_empty(&venc_sys->pd.child_links));
+	KUNIT_EXPECT_FALSE(test, list_empty(&pmc_venc->pd.child_links));
+
+	/* Detach venc_dma first so devm teardown can cleanly unlink and free ave_pd. */
+	KUNIT_EXPECT_EQ(test, pm_genpd_remove_subdomain(&venc_sys->pd, &venc_dma->pd), 0);
+	venc_dma->parent = NULL;
+	devm_release_action(&pdev->dev, apple_sleep_ave_pd_remove, s);
+	KUNIT_EXPECT_NULL(test, s->ave_pd);
+	KUNIT_EXPECT_FALSE(test, s->ave_pd_owned);
+	KUNIT_EXPECT_TRUE(test, list_empty(&venc_sys->pd.child_links));
+	KUNIT_EXPECT_TRUE(test, list_empty(&pmc_venc->pd.child_links));
+}
+#endif
+
 static void apple_sleep_test_t8103_commit_restore(struct kunit *test)
 {
 	struct apple_sleep *s;
@@ -1790,6 +2067,10 @@ static void apple_sleep_test_t8103_commit_restore(struct kunit *test)
 
 	t8103_restore_apcie_gpio(s, t);
 	KUNIT_EXPECT_EQ(test, fake_ps[0x3e8 / sizeof(u32)], 0x00000300U);
+	KUNIT_EXPECT_EQ(test, t8103_sleep_soc.ps.apcie_gp,
+			t8103_commit_off[11]);
+	KUNIT_EXPECT_EQ(test, t8103_sleep_soc.ps.gpio,
+			t8103_commit_off[ARRAY_SIZE(t8103_commit_off) - 1]);
 }
 
 struct t8103_ans_ps_test_ctx {
@@ -1896,12 +2177,279 @@ static void apple_sleep_test_t8103_ans_fabric(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fake_ans[0x38 / sizeof(u32)], 0x0000ffffU);
 }
 
+static int apple_sleep_test_smc_checked(void *data)
+{
+	unsigned int *calls = data;
+
+	(*calls)++;
+	return 0;
+}
+
+static void apple_sleep_test_t6031_ane(struct kunit *test)
+{
+	static const struct apple_sleep_smc_saved_ops smc = {
+		.check = apple_sleep_test_smc_checked,
+	};
+	struct apple_sleep *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	unsigned int flags, calls = 0;
+	void __iomem *sys;
+	bool owned;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->soc = &t6031_sleep_soc;
+	s->region = kunit_kzalloc(test, sizeof(*s->region), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->region);
+	s->region->base[T6031_PS0] = (void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->region->base[T6031_PS0]);
+	s->region->base[T6031_PS1] = (void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->region->base[T6031_PS1]);
+	sys = s->region->base[T6031_PS0] + 0x520;
+
+	for (i = 0; i < 256; i++) {
+		u32 v = 0x0f000300 | i;
+
+		KUNIT_EXPECT_EQ(test, t6031_ane_settled(v), !i || i == 0xff);
+		KUNIT_EXPECT_FALSE(test, t6031_ane_settled(v | PS_BUSY));
+		KUNIT_EXPECT_FALSE(test, t6031_ane_settled(v | PS_AUTO_ENABLE));
+		KUNIT_EXPECT_FALSE(test, t6031_ane_settled(v | PS_UNLATCH));
+		KUNIT_EXPECT_FALSE(test, t6031_ane_settled(v | PS_DEV_DISABLE));
+		KUNIT_EXPECT_FALSE(test, t6031_ane_settled(v | PS_RESET));
+	}
+
+	/* Refuse before starting the attempt, without writing the shared word. */
+	s->gp_pcie_undescribed = true;
+	writel(0x0f000b00, sys);
+	KUNIT_EXPECT_EQ(test, s->soc->ops->begin(s), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, s->region->attempt_active);
+	KUNIT_EXPECT_EQ(test, readl(sys), 0x0f000b00U);
+	/* The same offset in PS1 belongs to the display. */
+	writel(0x0f000b00, s->region->base[T6031_PS1] + 0x520);
+	writel(0x0f0003ff, sys);
+	KUNIT_EXPECT_EQ(test, t6031_ane_check(s, false), 0);
+
+	/* Exercise the registered callback with its other prerequisites met. */
+	KUNIT_ASSERT_NOT_NULL(test, s->soc->ops->final_check);
+	s->smc.held = true;
+	s->smc.saved_ops = &smc;
+	s->smc.data = &calls;
+	flags = lock_system_sleep();
+	owned = t6031.pcie_host_owned;
+	t6031.pcie_host_owned = true;
+
+	/* A good initial sample cannot authorize a later failed transition. */
+	writel(0x0f000b4f, sys);
+	KUNIT_EXPECT_EQ(test, s->soc->ops->final_check(s), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, calls, 0U);
+	KUNIT_EXPECT_EQ(test, readl(sys), 0x0f000b4fU);
+	writel(0x0f000300, sys);
+	KUNIT_EXPECT_EQ(test, s->soc->ops->final_check(s), 0);
+	KUNIT_EXPECT_EQ(test, calls, 1U);
+
+	s->untested = true;
+	s->dry_run = true;
+	writel(0x0f000b00, sys);
+	KUNIT_EXPECT_EQ(test, t6031_ane_check(s, false), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, s->soc->ops->final_check(s), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, calls, 1U);
+	KUNIT_EXPECT_EQ(test, readl(sys), 0x0f000b00U);
+	t6031.pcie_host_owned = owned;
+	unlock_system_sleep(flags);
+}
+
+static void apple_sleep_test_t8103_slp_ddr_policy(struct kunit *test)
+{
+	/* Boards without a bound AOP (e.g. J274 Mac mini) keep DRAM powered. */
+	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(false, false, 0, false, false));
+	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(false, true, 7, false, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(false, true, 7, true, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(false, true, 7, false, true));
+
+	/* Unbound PMP keeps DRAM powered unless crashed or deep_once. */
+	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(true, false, 0, false, false));
+	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(true, false, 7, false, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(true, false, 0, true, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(true, false, 0, false, true));
+
+	/* Bound AOP + PMP drops SLP_DDR only when PMP commit stop succeeded. */
+	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(true, true, 0, false, false));
+	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(true, true, 3, false, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(true, true, 7, false, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(true, true, 0, true, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(true, true, 0, false, true));
+}
+
+struct apple_sleep_engine_reset_test_ctx {
+	u32 *regs;
+	unsigned int nregs;
+	unsigned int polls;
+	unsigned int fail_poll;
+	struct {
+		unsigned int idx;
+		u32 written;
+		u32 actual;
+	} log[16];
+};
+
+static int apple_sleep_test_engine_reset_wait(void __iomem *reg, u32 actual)
+{
+	struct apple_sleep_engine_reset_test_ctx *ctx = kunit_get_current_test()->priv;
+	unsigned int idx = (u32 __force *)reg - ctx->regs;
+	u32 val = ctx->regs[idx];
+
+	if (ctx->polls < ARRAY_SIZE(ctx->log)) {
+		ctx->log[ctx->polls].idx = idx;
+		ctx->log[ctx->polls].written = val;
+		ctx->log[ctx->polls].actual = actual;
+	}
+	ctx->polls++;
+	if (ctx->polls == ctx->fail_poll)
+		return -ETIMEDOUT;
+
+	/* Simulate hardware settling PS_ACTUAL to the requested state. */
+	ctx->regs[idx] = (val & ~(PS_ACTUAL | PS_BUSY)) | FIELD_PREP(PS_ACTUAL, actual);
+	return 0;
+}
+
+static void apple_sleep_test_engine_reset_power(struct kunit *test)
+{
+	struct apple_sleep_engine_reset_test_ctx ctx = {};
+	struct device *dev;
+	void __iomem *ps_regs[3];
+	u32 fake_ps[3], saved[3];
+
+	dev = kunit_device_register(test, "apple-sleep-engine-reset-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	ps_regs[0] = (void __iomem __force *)&fake_ps[0];
+	ps_regs[1] = (void __iomem __force *)&fake_ps[1];
+	ps_regs[2] = (void __iomem __force *)&fake_ps[2];
+	ctx.regs = fake_ps;
+	ctx.nregs = ARRAY_SIZE(fake_ps);
+	test->priv = &ctx;
+
+	kunit_activate_static_stub(test, sleep_engine_reset_wait,
+				   apple_sleep_test_engine_reset_wait);
+
+	/*
+	 * 1. Single auto-clock-gated domain (J313 ps_sio_cpu = 0x1400024f):
+	 *    must clear PS_AUTO_ENABLE and reach PS_ACTUAL == 0xf before
+	 *    PS_ENGINE_RESET_4, and keep PS_AUTO_ENABLE clear until
+	 *    sleep_engine_reset_finish() runs.
+	 */
+	fake_ps[0] = 0x1400024f;
+	KUNIT_ASSERT_EQ(test, sleep_engine_reset_power(dev, ps_regs, saved, 1), 0);
+	KUNIT_ASSERT_EQ(test, ctx.polls, 4U);
+	KUNIT_EXPECT_EQ(test, ctx.log[0].idx, 0U);
+	KUNIT_EXPECT_EQ(test, ctx.log[0].written, 0x0400000fU);
+	KUNIT_EXPECT_EQ(test, ctx.log[0].actual, 0xfU);
+	KUNIT_EXPECT_EQ(test, ctx.log[1].written, (u32)PS_ENGINE_RESET_4);
+	KUNIT_EXPECT_EQ(test, ctx.log[1].actual, 4U);
+	KUNIT_EXPECT_EQ(test, ctx.log[2].written, (u32)PS_ENGINE_RESET_0);
+	KUNIT_EXPECT_EQ(test, ctx.log[2].actual, 0U);
+	KUNIT_EXPECT_EQ(test, ctx.log[3].written, (u32)PS_TARGET);
+	KUNIT_EXPECT_EQ(test, ctx.log[3].actual, 0xfU);
+	KUNIT_EXPECT_FALSE(test, fake_ps[0] & PS_AUTO_ENABLE);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(PS_ACTUAL, fake_ps[0]), 0xfU);
+
+	sleep_engine_reset_finish(ps_regs, saved, 1);
+	KUNIT_EXPECT_EQ(test, fake_ps[0], 0x1400000fU);
+
+	/*
+	 * 2. Multi-domain leaf-to-root order: pre-ungate walks parents first
+	 *    and skips manual active domains, reset walks children first,
+	 *    raise and finish walk parents first.
+	 */
+	ctx.polls = 0;
+	ctx.fail_poll = 0;
+	fake_ps[0] = 0x000002ff;	/* manual active: skip pre-ungate */
+	fake_ps[1] = 0x1f0002ff;	/* auto active: must clear auto-PM */
+	fake_ps[2] = 0x1400024f;	/* auto clock-gated: must ungate */
+	KUNIT_ASSERT_EQ(test, sleep_engine_reset_power(dev, ps_regs, saved, 3), 0);
+	KUNIT_ASSERT_EQ(test, ctx.polls, 11U);
+	/* Pre-ungate: idx 2 then idx 1 (idx 0 skipped). */
+	KUNIT_EXPECT_EQ(test, ctx.log[0].idx, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.log[0].actual, 0xfU);
+	KUNIT_EXPECT_EQ(test, ctx.log[1].idx, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.log[1].actual, 0xfU);
+	/* Reset: idx 0, 1, 2. */
+	KUNIT_EXPECT_EQ(test, ctx.log[2].idx, 0U);
+	KUNIT_EXPECT_EQ(test, ctx.log[2].written, (u32)PS_ENGINE_RESET_4);
+	KUNIT_EXPECT_EQ(test, ctx.log[4].idx, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.log[4].written, (u32)PS_ENGINE_RESET_4);
+	KUNIT_EXPECT_EQ(test, ctx.log[6].idx, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.log[6].written, (u32)PS_ENGINE_RESET_4);
+	/* Raise: idx 2, 1, 0 with PS_AUTO_ENABLE still clear. */
+	KUNIT_EXPECT_EQ(test, ctx.log[8].idx, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.log[9].idx, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.log[10].idx, 0U);
+	KUNIT_EXPECT_FALSE(test, fake_ps[1] & PS_AUTO_ENABLE);
+	KUNIT_EXPECT_FALSE(test, fake_ps[2] & PS_AUTO_ENABLE);
+
+	sleep_engine_reset_finish(ps_regs, saved, 3);
+	KUNIT_EXPECT_EQ(test, fake_ps[0], 0x0000000fU);
+	KUNIT_EXPECT_EQ(test, fake_ps[1], 0x1f00000fU);
+	KUNIT_EXPECT_EQ(test, fake_ps[2], 0x1400000fU);
+
+	/*
+	 * 3. Pre-ungate timeout on root (poll 1) rolls back only root and
+	 *    leaves untouched children (and their PS_FLAGS) intact.
+	 */
+	ctx.polls = 0;
+	ctx.fail_poll = 1;
+	fake_ps[0] = 0x000002ff;
+	fake_ps[1] = 0x1f0002ff;
+	fake_ps[2] = 0x1400024f;
+	KUNIT_EXPECT_EQ(test, sleep_engine_reset_power(dev, ps_regs, saved, 3), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, fake_ps[2], 0x1400000fU);
+	KUNIT_EXPECT_EQ(test, fake_ps[1], 0x1f0002ffU);
+	KUNIT_EXPECT_EQ(test, fake_ps[0], 0x000002ffU);
+
+	/*
+	 * 4. Sparse touched_mask rollback: pre-ungate touches idx 2 and idx 0
+	 *    (skipping manual idx 1); reset-4 timeout on idx 0 (poll 3) rolls
+	 *    back idx 2 and idx 0 without touching idx 1.
+	 */
+	ctx.polls = 0;
+	ctx.fail_poll = 3;
+	fake_ps[0] = 0x1400024f;
+	fake_ps[1] = 0x000002ff;
+	fake_ps[2] = 0x1400024f;
+	KUNIT_EXPECT_EQ(test, sleep_engine_reset_power(dev, ps_regs, saved, 3), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, fake_ps[2], 0x1400000fU);
+	KUNIT_EXPECT_EQ(test, fake_ps[1], 0x000002ffU);
+	KUNIT_EXPECT_EQ(test, fake_ps[0], 0x1400000fU);
+
+	/*
+	 * 5. Domain with PS_BUSY set at PS_ACTUAL == 0xf must not skip
+	 *    pre-ungate settling before PS_ENGINE_RESET_4.
+	 */
+	ctx.polls = 0;
+	ctx.fail_poll = 0;
+	fake_ps[0] = 0x00000aff;
+	KUNIT_ASSERT_EQ(test, sleep_engine_reset_power(dev, ps_regs, saved, 1), 0);
+	KUNIT_ASSERT_EQ(test, ctx.polls, 4U);
+	KUNIT_EXPECT_EQ(test, ctx.log[0].idx, 0U);
+	KUNIT_EXPECT_EQ(test, ctx.log[0].written, 0x0000000fU);
+	KUNIT_EXPECT_EQ(test, ctx.log[0].actual, 0xfU);
+	KUNIT_EXPECT_EQ(test, ctx.log[1].written, (u32)PS_ENGINE_RESET_4);
+	sleep_engine_reset_finish(ps_regs, saved, 1);
+	KUNIT_EXPECT_EQ(test, fake_ps[0], 0x0000000fU);
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
+	KUNIT_CASE(apple_sleep_test_t6031_ane),
 	KUNIT_CASE(apple_sleep_test_adt_ps),
 	KUNIT_CASE(apple_sleep_test_adt_profiles),
 	KUNIT_CASE(apple_sleep_test_ave_boot_cycle),
+	KUNIT_CASE(apple_sleep_test_ave_pd_quiesced_callbacks),
+#if IS_ENABLED(CONFIG_OF_DYNAMIC) && IS_ENABLED(CONFIG_PM_GENERIC_DOMAINS_OF)
+	KUNIT_CASE(apple_sleep_test_ave_pd_defer_no_uaf),
+#endif
 	KUNIT_CASE(apple_sleep_test_t8103_commit_restore),
 	KUNIT_CASE(apple_sleep_test_t8103_ans_fabric),
+	KUNIT_CASE(apple_sleep_test_t8103_slp_ddr_policy),
+	KUNIT_CASE(apple_sleep_test_engine_reset_power),
 	KUNIT_CASE(apple_sleep_test_layout),
 	KUNIT_CASE(apple_sleep_test_t6050),
 	KUNIT_CASE(apple_sleep_test_j716c_inventory),
@@ -1916,6 +2464,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_books),
 	KUNIT_CASE(apple_sleep_test_wake_names),
 	KUNIT_CASE(apple_sleep_test_wdt_handoff),
+	KUNIT_CASE(apple_sleep_test_t6030_spmi_parity),
 	KUNIT_CASE(apple_sleep_test_t6050_spmi_ack),
 	KUNIT_CASE(apple_sleep_test_apcie_slots),
 	KUNIT_CASE(apple_sleep_test_t6040_wdt_span),

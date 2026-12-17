@@ -165,12 +165,14 @@ static struct rwsem_mock dcp_peer_retire_rwsem = { .rw = PTHREAD_RWLOCK_INITIALI
 
 static _Thread_local bool tls_holding_peer_lock;
 #define lockdep_assert_held(m) assert((m) == &dcp_peer_lock && tls_holding_peer_lock)
+static atomic_bool g_peer_lock_attempted;
 static void (*pre_iomfb_lock_hook)(struct mutex_mock *m);
 
 static void mutex_lock_impl(struct mutex_mock *m)
 {
 	if (m->is_peer_lock) {
 		assert(!tls_holding_peer_lock);
+		atomic_store(&g_peer_lock_attempted, true);
 	} else {
 		/* Preserve iomfb.lock -> dcp_peer_lock order (never invert). */
 		assert(!tls_holding_peer_lock);
@@ -852,7 +854,12 @@ static void test_peer_stop_wait(void)
 		.timeout_ms = 25,
 	};
 	mutex_lock_impl(&dcp_peer_lock);
+	atomic_store(&g_peer_lock_attempted, false);
 	assert(pthread_create(&t2, NULL, stop_wait_worker, &second) == 0);
+	/* The worker sets its deadline before trying dcp_peer_lock. */
+	while (!atomic_load(&g_peer_lock_attempted) && !atomic_load(&second.done))
+		nanosleep(&(struct timespec){ .tv_nsec = 1000 * 1000 }, NULL);
+	assert(atomic_load(&g_peer_lock_attempted));
 	nanosleep(&(struct timespec){ .tv_nsec = 40 * 1000 * 1000 }, NULL);
 	mutex_unlock_impl(&dcp_peer_lock);
 	assert(pthread_join(t2, NULL) == 0);
