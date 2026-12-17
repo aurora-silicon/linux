@@ -31,7 +31,7 @@ use crate::regs;
 use crate::shim::{self, AppleMbox, IoRegion};
 use crate::t6040_v26b123 as v26;
 use crate::target::{
-    target_arena_end, target_arena_start, tvb, VaArena, G17P_POOL_WINDOW, M5_POOL_ARENA_START,
+    target_arena_end, target_arena_start, tvb, VaArena, M5_POOL_ARENA_START,
 };
 use crate::uat::{
     Uat, PTE_FW_CACHED_RW, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW,
@@ -3975,7 +3975,8 @@ impl Firmware {
                 } else if spec.is_classic_or_tier3() {
                     VaArena::new(0, 0)
                 } else {
-                    VaArena::new(G17P_POOL_WINDOW[0].start, G17P_POOL_WINDOW[0].end)
+                    let w = crate::queue::g17p_pool_window(spec, topo.num_clusters_total);
+                    VaArena::new(w[0].start, w[0].end)
                 }),
                 sksm_render_pool_arena <- new_mutex!(if spec.is_m5_family() {
                     VaArena::new(
@@ -3985,7 +3986,8 @@ impl Firmware {
                 } else if spec.is_classic_or_tier3() {
                     VaArena::new(0, 0)
                 } else {
-                    VaArena::new(G17P_POOL_WINDOW[1].start, G17P_POOL_WINDOW[1].end)
+                    let w = crate::queue::g17p_pool_window(spec, topo.num_clusters_total);
+                    VaArena::new(w[1].start, w[1].end)
                 }),
                 sksm_tvb_queue <- new_spinlock_irq!(TvbGrowQueue::new()),
                 classic_tx <- new_mutex!(ClassicTxState {
