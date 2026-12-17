@@ -52,16 +52,16 @@ const M5_TAIL_BYTES: u64 = 0x4_0000;
 /// pair's objects in its client's compact window only (g17/buffer/compact.rs, target.rs
 /// `Object::new`); on G17P from one device-wide arena, since they are aliased in the firmware's
 /// lower table too. The TA and register lists carry 32-bit offsets from `0x10_0000_0000` there.
-pub(crate) const fn target_arena_start(is_m5: bool) -> u64 {
-    SKSM_RENDER_COMPACT_BASE + 32 * sksm_render_compact_slice(is_m5)
+pub(crate) const fn target_arena_start(is_m5: bool, g17p_compact: bool) -> u64 {
+    SKSM_RENDER_COMPACT_BASE + 32 * sksm_render_compact_slice(is_m5, g17p_compact)
 }
 
-/// End of the grown-target arena: on M5 the end of the 4 GiB compact window (Mesa hands the
-/// kernel `[0x10_0000_0000, 0x18_0000_0000)`, `agx_m5_va.h`); on G17P the end of the range Mesa
-/// keeps out of its compact alias heap for the kernel (`AGX_G17P_VDM_ALIAS_RESERVED_END`,
-/// `agx_va_runtime_hole.h`).
-pub(crate) const fn target_arena_end(is_m5: bool) -> u64 {
-    if is_m5 {
+/// End of the grown-target arena: on M5 HAL300 the end of the 4 GiB compact window (Mesa hands
+/// the kernel `[0x10_0000_0000, 0x18_0000_0000)`, `agx_m5_va.h`); on G17P HAL200 (both 26.6.2
+/// and 27.2 common26) the end of the range Mesa keeps out of its compact alias heap for the
+/// kernel (`AGX_G17P_VDM_ALIAS_RESERVED_END`, `agx_va_runtime_hole.h`).
+pub(crate) const fn target_arena_end(is_m5: bool, g17p_compact: bool) -> u64 {
+    if is_m5 && !g17p_compact {
         0x11_0000_0000
     } else {
         0x10_8000_0000
@@ -1075,6 +1075,7 @@ pub(crate) mod tvb {
     #[derive(Clone, Copy)]
     pub(crate) struct Layout {
         m5: bool,
+        g17p_compact: bool,
         slots: usize,
         grow_step: usize,
         control: usize,
@@ -1086,7 +1087,12 @@ pub(crate) mod tvb {
 
     impl Layout {
         pub(crate) fn new(pb: cmd::PbLayout) -> Self {
-            let (primary, bytes, stride) = SksmRenderLayout::new(pb, 0).tvb_geometry();
+            Self::new_for(pb, false)
+        }
+
+        pub(crate) fn new_for(pb: cmd::PbLayout, g17p_compact: bool) -> Self {
+            let (primary, bytes, stride) =
+                SksmRenderLayout::new_for_compact(pb, g17p_compact, pb.m5, 0).tvb_geometry();
             let (control, table) = if pb.m5 {
                 (0x300, 0x4000)
             } else {
@@ -1094,6 +1100,7 @@ pub(crate) mod tvb {
             };
             Self {
                 m5: pb.m5,
+                g17p_compact,
                 slots: pb.slots,
                 grow_step: pb.grow_step,
                 control,
@@ -1164,9 +1171,10 @@ pub(crate) mod tvb {
             let retained = (total + slots - read) % slots;
             if retained + n >= slots
                 || (after[2] + slots - read) % slots > retained
-                || gva < target_arena_start(self.m5)
+                || gva < target_arena_start(self.m5, self.g17p_compact)
                 || gva % 0x8000 != 0
-                || gva.checked_add(n as u64 * self.stride)? > target_arena_end(self.m5)
+                || gva.checked_add(n as u64 * self.stride)?
+                    > target_arena_end(self.m5, self.g17p_compact)
             {
                 return None;
             }
@@ -1270,8 +1278,9 @@ pub(crate) mod tvb {
             ddev: &AuroraDrmDevice<kernel::drm::Registered>,
             current: impl FnOnce() -> bool,
         ) -> Result<Prepared<'_>> {
-            let layout = Layout::new(self.pb_layout);
-            let fw = ddev.registration_data_with(|reg| reg.fw.clone());
+            let (fw, g17p_compact) =
+                ddev.registration_data_with(|reg| (reg.fw.clone(), reg.spec.is_g17p_silicon()));
+            let layout = Layout::new_for(self.pb_layout, g17p_compact);
             let (blocks, n, before) = {
                 let mut growth = self.growth.lock();
                 if !current() || !layout.fits(&self.pb) {

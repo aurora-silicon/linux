@@ -33,6 +33,7 @@
 #include <linux/ktime.h>
 #include <linux/mempool.h>
 #include <linux/mm.h>
+#include <linux/string.h>
 #include <linux/overflow.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -827,10 +828,81 @@ static int apple_nvme_rtkit_shutdown(struct apple_nvme *anv)
 	return 0;
 }
 
+static bool apple_nvme_rtkit_ctx_is(const char *ctx, const char *file)
+{
+	size_t len = strlen(file);
+	const char *p;
+
+	if (strncmp(ctx, file, len) || ctx[len] != ':' || !ctx[len + 1])
+		return false;
+	for (p = ctx + len + 1; *p; p++) {
+		if (*p < '0' || *p > '9')
+			return false;
+	}
+	return true;
+}
+
+static bool apple_nvme_rtkit_contains_ci(const char *haystack,
+					 const char *needle)
+{
+	size_t nlen = strlen(needle);
+	const char *p;
+
+	for (p = haystack; *p; p++) {
+		size_t i;
+
+		for (i = 0; i < nlen && p[i]; i++) {
+			char c = p[i];
+
+			if (c >= 'A' && c <= 'Z')
+				c += 'a' - 'A';
+			if (c != needle[i])
+				break;
+		}
+		if (i == nlen)
+			return true;
+	}
+	return false;
+}
+
+static bool apple_nvme_rtkit_syslog_is_debug(void *cookie, const char *context,
+					     const char *message)
+{
+	if (apple_nvme_rtkit_contains_ci(message, "fail") ||
+	    apple_nvme_rtkit_contains_ci(message, "error") ||
+	    apple_nvme_rtkit_contains_ci(message, "timeout") ||
+	    apple_nvme_rtkit_contains_ci(message, "timed out") ||
+	    apple_nvme_rtkit_contains_ci(message, "fault") ||
+	    apple_nvme_rtkit_contains_ci(message, "panic") ||
+	    apple_nvme_rtkit_contains_ci(message, "abort") ||
+	    apple_nvme_rtkit_contains_ci(message, "assert") ||
+	    apple_nvme_rtkit_contains_ci(message, "warn") ||
+	    apple_nvme_rtkit_contains_ci(message, "bug") ||
+	    apple_nvme_rtkit_contains_ci(message, "unable") ||
+	    apple_nvme_rtkit_contains_ci(message, "cannot"))
+		return false;
+
+	if (apple_nvme_rtkit_ctx_is(context, "cmd.c"))
+		return !strcmp(message, " boot mode normal") ||
+		       str_has_prefix(message, "NVMe shutdown start seg->lba: ") ||
+		       (str_has_prefix(message, "seg->lba ") &&
+			strstr(message, " saveCtx "));
+
+	if (apple_nvme_rtkit_ctx_is(context, "gc_search_bm.c"))
+		return !strcmp(message, "Finished rebuilding GC Search BM") ||
+		       str_has_prefix(message, "Restarting rebuild from lba ");
+
+	if (apple_nvme_rtkit_ctx_is(context, "blog.c"))
+		return str_has_prefix(message, "New BlogBuf low ");
+
+	return false;
+}
+
 static const struct apple_rtkit_ops apple_nvme_rtkit_ops = {
 	.crashed = apple_nvme_rtkit_crashed,
 	.shmem_setup = apple_nvme_sart_dma_setup,
 	.shmem_destroy = apple_nvme_sart_dma_destroy,
+	.syslog_is_debug = apple_nvme_rtkit_syslog_is_debug,
 };
 
 #ifdef CONFIG_FAULT_INJECTION_DEBUG_FS

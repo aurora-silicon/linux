@@ -424,6 +424,7 @@ struct apple_dart {
 	bool display_unpowered;
 	bool display_irq_disabled;
 	bool restore_pending;
+	bool restore_resume_pending;
 	bool sleep_clears_lock;
 	DECLARE_BITMAP(display_tcr_four, DART_MAX_STREAMS);
 	bool display_tcr_cached;
@@ -3133,7 +3134,10 @@ static int __apple_dart_dcp_domain_flush(struct apple_dart_domain *domain);
  */
 static bool apple_dart_restore_deferred(struct apple_dart *dart)
 {
-	return IS_ENABLED(CONFIG_HIBERNATION) && READ_ONCE(dart->restore_pending);
+	if (!IS_ENABLED(CONFIG_HIBERNATION))
+		return false;
+	/* Pairs with smp_store_release() in apple_dart_display_restore(). */
+	return smp_load_acquire(&dart->restore_pending);
 }
 
 static int apple_dart_dcp_domain_flush(struct apple_dart_domain *domain)
@@ -5999,9 +6003,32 @@ static bool apple_dart_mtp_region_valid(const struct apple_dart *dart,
  * replace the open hardware bypass with a strict 1:1 DMA domain over only
  * those reserved carveouts.
  */
+static bool apple_dart_mtp_streams_valid(const struct apple_dart *dart,
+					 const unsigned long *dt_sids)
+{
+	unsigned int sid;
+
+	if (!dart || !dt_sids || !dart->num_streams)
+		return false;
+	/*
+	 * Live mtp-live-v1 handoffs (T604x/T8132/T8140/T8142) DMA on stream 0;
+	 * an older Stage 2 DTB that still binds stream 1 without stream 0 or
+	 * apple,remap-streams would disable stream 0 during narrowing and crash
+	 * the live MTP coprocessor.
+	 */
+	if (!test_bit(0, dt_sids))
+		return false;
+	for_each_set_bit(sid, dart->remapped, dart->num_streams) {
+		if (!test_bit(dart->remap_target[sid], dt_sids))
+			return false;
+	}
+	return true;
+}
+
 static bool apple_dart_mtp_can_narrow(const struct apple_dart *dart)
 {
 	struct device_node *client __free(device_node) = NULL;
+	DECLARE_BITMAP(dt_sids, DART_MAX_STREAMS) = {};
 	struct resource regions[8];
 	u32 cells[4 * 5];
 	int i, j, count, mem_count, n_regions = 0;
@@ -6015,6 +6042,22 @@ static bool apple_dart_mtp_can_narrow(const struct apple_dart *dart)
 	client = apple_dart_find_live_rtkit_client(dart->dev->of_node);
 	if (!client)
 		return false;
+
+	for (i = 0; ; i++) {
+		struct of_phandle_args spec;
+
+		if (of_parse_phandle_with_args(client, "iommus", "#iommu-cells", i, &spec))
+			break;
+		if (spec.np == dart->dev->of_node && spec.args_count >= 1 &&
+		    spec.args[0] < dart->num_streams)
+			__set_bit(spec.args[0], dt_sids);
+		of_node_put(spec.np);
+	}
+	if (!apple_dart_mtp_streams_valid(dart, dt_sids)) {
+		dev_warn(dart->dev,
+			 "Skipping live MTP narrowing: DT iommus do not cover stream 0 (stale Stage 2 DTB?); keeping bypass\n");
+		return false;
+	}
 
 	count = of_property_count_u32_elems(client, "apple,rtkit-buffers");
 	if (count <= 0 || count > ARRAY_SIZE(cells) || count % 5)
@@ -9941,7 +9984,9 @@ static int apple_dart_restore(struct device *dev)
 	 */
 	if (READ_ONCE(dart->display_unpowered) ||
 	    (dart->locked && apple_dart_hib_defer_reimport(dev->of_node))) {
-		WRITE_ONCE(dart->restore_pending, true);
+		dart->restore_resume_pending = true;
+		/* Publish restore_resume_pending before restore_pending. */
+		smp_store_release(&dart->restore_pending, true);
 		apple_dart_display_irq_disable(dart);
 		dev_info(dev, "hibernation restore deferred until the consumer is up\n");
 		return 0;
@@ -9984,35 +10029,41 @@ int apple_dart_display_restore(struct device *dev)
 		return -ENODEV;
 	WRITE_ONCE(dart->display_unpowered, false);
 #ifdef CONFIG_HIBERNATION
-	if (!dart->restore_pending) {
+	/* Pairs with smp_store_release() in apple_dart_restore(). */
+	if (!smp_load_acquire(&dart->restore_pending)) {
 		apple_dart_display_irq_enable(dart);
 		return 0;
 	}
-	WRITE_ONCE(dart->restore_pending, false);
 	{
 		ktime_t adopt_start = ktime_get();
 
-		ret = apple_dart_system_resume(dev);
-		if (ret || !dart->locked) {
+		if (dart->restore_resume_pending) {
+			dart->restore_resume_pending = false;
+			ret = apple_dart_system_resume(dev);
 			if (ret) {
-				WRITE_ONCE(dart->restore_pending, true);
 				dev_err(dev, "deferred hibernation restore failed: %d\n", ret);
-			} else {
-				apple_dart_display_irq_enable(dart);
+				return ret;
 			}
-			return ret;
+			if (!dart->locked) {
+				/* Publish restored DART state before clearing. */
+				smp_store_release(&dart->restore_pending, false);
+				apple_dart_display_irq_enable(dart);
+				return 0;
+			}
 		}
 		ret = pm_runtime_resume_and_get(dev);
 		if (ret < 0) {
-			WRITE_ONCE(dart->restore_pending, true);
+			dev_err(dev, "deferred hibernation runtime resume failed: %d\n", ret);
 			return ret;
 		}
-		ret = apple_dart_reimport_locked(dart);
+		if (dart->locked)
+			ret = apple_dart_reimport_locked(dart);
 		pm_runtime_put(dev);
-		if (ret)
-			WRITE_ONCE(dart->restore_pending, true);
-		else
+		if (!ret) {
+			/* Publish re-imported roots before clearing. */
+			smp_store_release(&dart->restore_pending, false);
 			apple_dart_display_irq_enable(dart);
+		}
 		dev_info(dev, "hibernation restore at consumer power-up: %d in %lld us\n",
 			 ret, ktime_to_us(ktime_sub(ktime_get(), adopt_start)));
 	}
