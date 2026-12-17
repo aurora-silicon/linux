@@ -865,6 +865,12 @@ static bool dptxport_dual_pipe_alloc(struct apple_epic_service *service,
 				   reply, reply_size) == 0;
 }
 
+static struct phy *dptxport_mode_phy(struct apple_dcp *dcp, struct dptx_port *dptx)
+{
+	return dcp_fabric_dptx_phy(READ_ONCE(dptx->atcphy), dcp->fixed_phy,
+				   dcp->fixed_phy_managed_by_typec);
+}
+
 static int
 dptxport_call_activate(struct apple_epic_service *service,
 		       const void *data, size_t data_size,
@@ -872,8 +878,7 @@ dptxport_call_activate(struct apple_epic_service *service,
 {
 	struct dptx_port *dptx = service->cookie;
 	struct apple_dcp *dcp = service->ep->dcp;
-	struct phy *phy = dcp_fabric_dptx_phy(READ_ONCE(dptx->atcphy), dcp->fixed_phy,
-					      dcp->fixed_phy_managed_by_typec);
+	struct phy *phy = dptxport_mode_phy(dcp, dptx);
 	int ret;
 
 	/*
@@ -917,8 +922,7 @@ dptxport_call_deactivate(struct apple_epic_service *service,
 {
 	struct dptx_port *dptx = service->cookie;
 	struct apple_dcp *dcp = service->ep->dcp;
-	struct phy *phy = dcp_fabric_dptx_phy(READ_ONCE(dptx->atcphy), dcp->fixed_phy,
-					      dcp->fixed_phy_managed_by_typec);
+	struct phy *phy = dptxport_mode_phy(dcp, dptx);
 
 	dcp_180hz_invalidate(dcp);
 	dev_dbg(dcp->dev, "DPTXPort: DEACTIVATE\n");
@@ -975,6 +979,8 @@ static int dptxport_call(struct apple_epic_service *service, u32 idx,
 			 size_t reply_size)
 {
 	struct dptx_port *dptx = service->cookie;
+	struct apple_dcp *dcp = service->ep->dcp;
+
 	trace_dptxport_apcall(dptx, 0, idx, data_size);
 	dev_dbg(service->ep->dcp->dev, "DPTXPort: APCALL %u (%zu bytes)\n",
 		 idx, data_size);
@@ -988,19 +994,25 @@ static int dptxport_call(struct apple_epic_service *service, u32 idx,
 				     min(data_size, (size_t)64), true);
 
 	/*
-	 * Firmware 27: a T8132 dcpext's port held for an unanswered release
-	 * (dcp_dptx_release_locked()). The firmware's link calls now are the
-	 * released display's: answered as done, and nothing is acted on, not
-	 * even the state they would reset for the display that comes next.
-	 * The lane and rate reports keep their own checks.
+	 * Firmware 27: a T8132 dcpext holds port 0 for an unanswered
+	 * release. Its late calls must not touch a replacement route.
+	 * The fixed PHY still needs its DEACTIVATE: leaving it active
+	 * keeps its power reference and skips setup on the next ACTIVATE.
+	 * The port cannot be reused until the release reply on this
+	 * ordered endpoint (dcp_t8132_settle_locked()).
 	 */
 	switch (idx) {
 	case DPTX_APCALL_WILL_CHANGE_LINKG_CONFIG:
 	case DPTX_APCALL_DID_CHANGE_LINK_CONFIG:
 	case DPTX_APCALL_ACTIVATE:
 	case DPTX_APCALL_DEACTIVATE:
-		if (!dcp_is_t8132_ext(service->ep->dcp) &&
-		    dcp_t8132_link_report_late(service->ep->dcp, "link call")) {
+		if (!dcp_is_t8132_ext(dcp) && dcp_t8132_link_report_late(dcp, "link call")) {
+			if (idx == DPTX_APCALL_DEACTIVATE && dptx == &dcp->dptxport[0]) {
+				struct phy *phy = dptxport_mode_phy(dcp, dptx);
+
+				if (phy)
+					phy_set_mode_ext(phy, PHY_MODE_INVALID, 0);
+			}
 			memcpy(reply, data, min(reply_size, data_size));
 			if (reply_size >= 4)
 				memset(reply, 0, 4);

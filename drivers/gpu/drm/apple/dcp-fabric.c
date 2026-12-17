@@ -3480,7 +3480,7 @@ static bool dcp_t8132_late_release(struct apple_dcp *dcp, const char *what)
 	if (dcp_is_t8132_ext(dcp) &&
 	    (!dcp->dptxep || !afk_compact_orphans_pending(dcp->dptxep)))
 		return false;
-	dev_dbg(dcp->dev, "firmware %s belongs to an earlier release: not acted on\n",
+	dev_dbg(dcp->dev, "firmware %s belongs to an earlier release\n",
 		what);
 	return true;
 }

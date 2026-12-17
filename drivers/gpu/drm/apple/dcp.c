@@ -3075,9 +3075,9 @@ static bool dcp_t8132_fw27(const struct apple_dcp *dcp)
  * of a display whose tunnel went, or a release owed, is unanswered
  * (dcp_dptx_release_locked()): the firmware may still be working on it, and
  * its transport keeps the call's slot for the answer. No connect uses the
- * port meanwhile, nor sends a release again, and the firmware's link calls
- * are not acted on (dcp_t8132_late_release()). Only the answer to that call
- * ends it (dcp_t8132_settle_locked()).
+ * port meanwhile or sends a release again. Only the old fixed PHY's
+ * DEACTIVATE is acted on (dptxport_call()). Only the release answer
+ * ends the hold (dcp_t8132_settle_locked()).
  */
 static bool dcp_t8132_port_held_locked(struct apple_dcp *dcp)
 {
@@ -5414,16 +5414,15 @@ static int dcp_dptx_release_locked(struct apple_dcp *dcp, u32 port)
 			 * the next tunnel is not refused on it, but the DPTX
 			 * port is held until the firmware answers
 			 * (dcp_t8132_port_held_locked()): its transport keeps
-			 * the call's slot for that answer, the link callbacks
-			 * the firmware makes for the release meanwhile are not
-			 * acted on (dcp_t8132_late_release()), and no connect
-			 * uses the port nor sends the release again. An owed
-			 * release holds also once a replacement tunnel is bound,
-			 * whose connect sends it (dcp_dptx_connect_raw()), and
-			 * after a failed connect on a live link. Any other
-			 * failure, a release not sent or refused, or the release
-			 * of a display connected on a live link, is returned as
-			 * on every other path.
+			 * the call's slot for that answer, late link callbacks
+			 * cannot touch a replacement route (dptxport_call()),
+			 * and no connect uses the port or sends the release
+			 * again. An owed release holds even with a replacement
+			 * tunnel bound (its connect sends the release in
+			 * dcp_dptx_connect_raw()), and after a failed connect
+			 * on a live link. Any other failure, a release not sent
+			 * or refused, or the release of a display connected on
+			 * a live link, is returned as on every other path.
 			 */
 			dcp_t8132_dptx_teardown_log(dcp, port, "release_display", ret);
 			WRITE_ONCE(dcp->t8132_release_late, true);
