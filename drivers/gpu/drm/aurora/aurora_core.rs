@@ -482,7 +482,7 @@ mod tests {
             g15g.default_sgx_phys => 0x02_9000_0000);
         checks!(g15g.is_classic(), g15g.is_classic_g15(), !g15g.is_classic_g16(),
             !g15g.is_multicluster_host_block(), !g15g.has_classic_ring_header_tx(),
-            !g15g.has_flag(chip::CHIP_F_IDLE_POWER_OFF), !g15g.has_flag(chip::CHIP_F_AXI2AF),
+            g15g.has_flag(chip::CHIP_F_IDLE_POWER_OFF), !g15g.has_flag(chip::CHIP_F_AXI2AF),
             !g15g.has_flag(chip::CHIP_F_PMP_GPU_PREP),
             g15g.has_flag(chip::CHIP_F_ADT_OPPS),
             g15g.has_flag(chip::CHIP_F_NO_VERTEX_CLUSTERING),
@@ -512,7 +512,7 @@ mod tests {
     fn test_idle_power_off_and_powered_access() {
         use chip::PoweredAccess as P;
         /* Stock g16/hw.rs `FwLayout::{idle_power_off, powered}`. */
-        const IDLE_OFF: &[u32] = &[0x8132];
+        const IDLE_OFF: &[u32] = &[0x8122, 0x8132];
         for spec in chip::CHIPS.iter() {
             let idle = IDLE_OFF.contains(&spec.chip_id);
             let access = match (idle, spec.chip_id) {
@@ -8518,8 +8518,9 @@ mod tests {
             rt + 0x1b0 => pva + 0x20, rt + 0x1b8 => pva + 0x1000,
         );
         check_words!(rd32, &bundle; 0x277e => 1, 0x275c => 0, 0x2786 => 0, 0x278a => 0);
-        /* G15 globals +5 shift at 0xe28 => 0xe2d = 3; no G15S 0xe31 policy word. */
-        check_words!(rd32, &glob; 0x0e2d => 3, 0x0e31 => 0, 0x09bc => 2, 0x09c0 => 40);
+        /* G15 globals +5 shift at 0xe28 => 0xe2d = 3; no G15S 0xe31 policy word. Idle power-off:
+         * core off after 40 ms, then Fender after 2 ms (stock `set_runtime_idle_delays`). */
+        check_words!(rd32, &glob; 0x0e2d => 3, 0x0e31 => 0, 0x09bc => 40, 0x09c0 => 2);
         check_words!(rd32, &pwr; 0x2f34 => 1, 0x6ac8 => 1, 0x62b4 => opp_cnt);
         eqs!(cmd::classic_cluster_meta_capacity(1) => 0);
 
@@ -8533,7 +8534,7 @@ mod tests {
         );
         checks!(rd64(&bundle_s, rt + 0x008) != 0);
         check_words!(rd32, &bundle_s; 0x275c => 1, 0x2786 => 1, 0x278a => 1);
-        check_words!(rd32, &glob_s; 0x0e2d => 3, 0x0e31 => 1);
+        check_words!(rd32, &glob_s; 0x0e2d => 3, 0x0e31 => 1, 0x09bc => 2, 0x09c0 => 40);
         check_words!(rd32, &pwr_s; 0x2f34 => 0, 0x6ac8 => 0, 0x62b4 => 0);
 
         /* G15C regression check: G15C root version + RingHeader TX + +0x408 shift, no G15G words. */
@@ -8547,7 +8548,7 @@ mod tests {
         /* G16G regression check: G16G root version + globals +4, no G15G words. */
         let (root_4, _, glob_4, pwr_4, _, _) = build(g16g);
         eqs!(rd64(&root_4, 0) => abi::ROOT_VER_CLASSIC_G16G_27_2);
-        check_words!(rd32, &glob_4; 0x0e2c => 3, 0x0e31 => 0);
+        check_words!(rd32, &glob_4; 0x0e2c => 3, 0x0e31 => 0, 0x09bc => 40, 0x09c0 => 2);
         check_words!(rd32, &pwr_4; 0x2f34 => 0, 0x6ac8 => 0, 0x62b4 => 0);
     }
 

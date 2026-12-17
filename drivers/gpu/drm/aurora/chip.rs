@@ -341,7 +341,9 @@ pub(crate) static CLASSIC_LAYOUT_G16G: ClassicLayout = ClassicLayout {
 /// G15G (T8122 / M3, single cluster) 27.2 (`26B123`) Classic layout: G15 wire ABI
 /// (`V26B123G15S`) with single-cluster `StateBlock` TX transport (`tx_ring_header = false`),
 /// `apple,m3-handoff-version` v2 handoff validation (`g16/hw.rs::t8122`), single-cluster MAIN
-/// core-slots (`None`), and J613-measured mesh workgroup bound (128).
+/// core-slots (`None`), and J613-measured mesh workgroup bound (128). The firmware gates the GPU
+/// through PMGR automatic PM while idle, but its 16 KiB handoff page holds no powered byte: it
+/// reads the same with the GPU on and off (linux#4065).
 pub(crate) static CLASSIC_LAYOUT_G15G: ClassicLayout = ClassicLayout {
     root_version: crate::abi::ROOT_VER_CLASSIC_G15_27_2,
     handoff: Some(ClassicHandoff {
@@ -2538,7 +2540,7 @@ pub(crate) static CHIPS: [ChipSpec; 16] = [
         HostBlockMode::Standard13,
         /* Stock TILE_BUFFER_32K (g16/hw.rs:860). */
         32768,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_SOFT_FAULTS_DEFAULT,
+        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_SOFT_FAULTS_DEFAULT | CHIP_F_IDLE_POWER_OFF,
         CLASSIC_VM_COMPUTE_PIPES as u8,
         0x02_9000_0000,
         &MMIO_PROFILE_G15G,
