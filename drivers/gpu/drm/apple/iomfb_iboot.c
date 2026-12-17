@@ -1276,7 +1276,7 @@ int dcp_iboot_suspend(struct apple_dcp *dcp)
 err_poll:
 	if (ib->s2r_was_ready) {
 		WRITE_ONCE(ib->ready, true);
-		if (ib->disp.usbc)
+		if (ib->disp.usbc || ib->disp.hdmi)
 			dcp_iboot_hpd_event(ib);
 	}
 	if (ib->drm.mode_config.poll_enabled)
@@ -1332,7 +1332,7 @@ int dcp_iboot_resume(struct apple_dcp *dcp)
 		ib->s2r_stopped = false;
 		if (ib->s2r_was_ready) {
 			WRITE_ONCE(ib->ready, true);
-			if (ib->disp.usbc)
+			if (ib->disp.usbc || ib->disp.hdmi)
 				dcp_iboot_hpd_event(ib);
 		}
 		if (ib->drm.mode_config.poll_enabled)
