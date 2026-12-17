@@ -101,6 +101,11 @@ struct tas2764_priv {
 	bool stream_stopped;
 	struct delayed_work shutdown_work;
 	/*
+	 * When the ramp-down of the last mute is over (SDZ group amps only,
+	 * see tas2764_async_ramp()); zero until the first mute.
+	 */
+	ktime_t ramp_done;
+	/*
 	 * Orders the fault handler's read and judgement of the latches against
 	 * an unmute clearing a stale clock fault and stream_stopped
 	 */
@@ -128,6 +133,14 @@ struct tas2764_priv {
  * margin over that.
  */
 #define TAS2764_DEFERRED_SHUTDOWN_MS	150
+
+/*
+ * Mute ramp-down: the amp may not be shut down, or unmuted again, before it
+ * has run.  The wait is a minimum of 6 ms; the shutdown that follows an
+ * asynchronous ramp is scheduled 7 ms after the mute.
+ */
+#define TAS2764_RAMP_DOWN_US		6000
+#define TAS2764_RAMP_DOWN_SHUTDOWN_MS	7
 
 static bool tas2764_group_failed(struct tas2764_priv *tas2764)
 {
@@ -641,17 +654,48 @@ static int tas2764_startup(struct snd_pcm_substream *substream, struct snd_soc_d
 	return 0;
 }
 
+/*
+ * The amps of an SDZ group are muted one after the other from the PCM's
+ * stop, on the audio thread of a stream that may be an XRUN recovery: a
+ * ramp-down wait and a shutdown per amp took 6 amps x (6-7 ms + 2-3 ms).
+ * Their ramps run concurrently, so such an amp only starts its ramp from the
+ * stop and shuts down from a work item once it is over; a restart that comes
+ * first cancels the work and waits for what is left of the ramp
+ * (tas2764_wait_ramp()).  Amps outside a group (one amp per card) keep the
+ * wait and the shutdown in the stop.
+ */
+static bool tas2764_async_ramp(struct tas2764_priv *tas2764)
+{
+	return tas2764->sdz_group;
+}
+
+/* Sleep until the ramp-down of the last mute is over; a no-op if it is */
+static void tas2764_wait_ramp(struct tas2764_priv *tas2764)
+{
+	s64 left = ktime_us_delta(tas2764->ramp_done, ktime_get());
+
+	if (left > 0)
+		usleep_range(left, left + 1000);
+}
+
 static void tas2764_shutdown_work(struct work_struct *work)
 {
 	struct tas2764_priv *tas2764 = container_of(to_delayed_work(work),
 						    struct tas2764_priv, shutdown_work);
 	int ret;
 
+	/* Also true for the flush of suspend and removal, which run the work early */
+	tas2764_wait_ramp(tas2764);
+
 	tas2764->dac_powered = false;
 	ret = tas2764_update_pwr_ctrl(tas2764);
 	/* a failed group has its SDZ supply forced off already */
 	if (ret && !tas2764_group_failed(tas2764))
 		dev_err(tas2764->dev, "deferred shutdown failed: %d\n", ret);
+
+	/* Wait a bit after shutdown, as the synchronous path does */
+	if (!ret && !tas2764->deferred_shutdown)
+		usleep_range(2000, 3000);
 }
 
 /* A deferred shutdown happens now (suspend, removal) */
@@ -668,11 +712,15 @@ static int tas2764_mute(struct snd_soc_dai *dai, int mute, int direction)
 	int ret;
 
 	if (!mute) {
+		/* still muted from the last stream: no shutdown in between */
+		if (tas2764->deferred_shutdown || tas2764_async_ramp(tas2764))
+			cancel_delayed_work_sync(&tas2764->shutdown_work);
+		/* a mute's ramp-down still running is waited out before this unmute */
+		if (tas2764_async_ramp(tas2764))
+			tas2764_wait_ramp(tas2764);
+
 		if (tas2764->deferred_shutdown) {
 			unsigned int latched;
-
-			/* still muted from the last stream: no shutdown in between */
-			cancel_delayed_work_sync(&tas2764->shutdown_work);
 
 			/*
 			 * A clock fault the amp latched while the bus was stopped is
@@ -704,14 +752,25 @@ static int tas2764_mute(struct snd_soc_dai *dai, int mute, int direction)
 		return ret;
 
 	if (mute) {
-		/* Wait for ramp-down */
-		usleep_range(6000, 7000);
+		if (tas2764_async_ramp(tas2764)) {
+			/* the ramp runs from the write above; nobody sleeps for it here */
+			tas2764->ramp_done = ktime_add_us(ktime_get(), TAS2764_RAMP_DOWN_US);
+		} else {
+			/* Wait for ramp-down */
+			usleep_range(6000, 7000);
+		}
 
 		if (tas2764->deferred_shutdown) {
 			/* the bus still runs: shut down once its clock has stopped */
 			WRITE_ONCE(tas2764->stream_stopped, true);
 			schedule_delayed_work(&tas2764->shutdown_work,
 					      msecs_to_jiffies(TAS2764_DEFERRED_SHUTDOWN_MS));
+			return 0;
+		}
+
+		if (tas2764_async_ramp(tas2764)) {
+			schedule_delayed_work(&tas2764->shutdown_work,
+					      msecs_to_jiffies(TAS2764_RAMP_DOWN_SHUTDOWN_MS));
 			return 0;
 		}
 
@@ -1983,5 +2042,6 @@ MODULE_LICENSE("GPL v2");
 #if IS_ENABLED(CONFIG_SND_SOC_TAS2764_KUNIT_TEST)
 #include "tas2764-bop-test.h"
 #include "tas2764-bclk-ratio-test.h"
+#include "tas2764-mute-test.h"
 #include "tas2764-pm-test.h"
 #endif
