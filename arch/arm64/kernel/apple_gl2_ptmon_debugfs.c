@@ -510,6 +510,52 @@ static int ptmon_pgtable_stats_show(struct seq_file *m, void *v)
 }
 DEFINE_SHOW_ATTRIBUTE(ptmon_pgtable_stats);
 
+static int ptmon_sleep_stats_show(struct seq_file *m, void *v)
+{
+	u64 tot_entries = 0, tot_wakes = 0;
+	unsigned int cpu;
+
+	for_each_possible_cpu(cpu) {
+		struct apple_gl2_ptmon_sleep_stats st;
+
+		if (cpu >= GL2_PT_MAX_CPUS)
+			continue;
+		apple_gl2_ptmon_read_sleep_stats(cpu, &st);
+		tot_entries += st.entries;
+		tot_wakes += st.wakes;
+	}
+
+	seq_printf(m, "total_entries: %llu\n", tot_entries);
+	seq_printf(m, "total_wakes: %llu\n", tot_wakes);
+
+	for_each_possible_cpu(cpu) {
+		struct apple_gl2_ptmon_sleep_stats st;
+		u32 st_byte, reason;
+		u64 detail;
+
+		if (cpu >= GL2_PT_MAX_CPUS)
+			continue;
+		apple_gl2_ptmon_read_sleep_stats(cpu, &st);
+		st_byte = (u32)(st.last_wake_reset_status & GL2_PT_RESET_ST_MASK);
+		reason = (u32)((st.last_wake_reset_status >> GL2_PT_RESET_REASON_SHIFT) & 0xFFULL);
+		detail = st.last_wake_reset_status >> GL2_PT_RESET_DETAIL_SHIFT;
+
+		seq_printf(m, "cpu%u: entries=%llu wakes=%llu rearm_failed=%d last_sleep_rc=%lld last_ping=%#llx wake_reset=%#llx(%s%s reason=%u(%s) detail=%#llx mpidr=%#llx)\n",
+			   cpu, st.entries, st.wakes,
+			   st.wake_rearm_failed ? 1 : 0,
+			   st.last_sleep_rc,
+			   st.last_wake_ping_rc,
+			   st.last_wake_reset_status,
+			   apple_gl2_ptmon_reset_st_name(st_byte),
+			   (st_byte & GL2_PT_RESET_ST_FAILED) ? "+FAILED" : "",
+			   reason,
+			   reason ? apple_gl2_ptmon_abort_name(reason) : "none",
+			   detail, st.last_wake_mpidr);
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(ptmon_sleep_stats);
+
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
 static ssize_t ptmon_arm_write(struct file *file, const char __user *ubuf,
 			       size_t count, loff_t *ppos)
@@ -556,6 +602,8 @@ static int __init apple_gl2_ptmon_debugfs_init(void)
 			    &ptmon_cpu_vmsa_fops);
 	debugfs_create_file("pgtable_stats", 0444, dir, NULL,
 			    &ptmon_pgtable_stats_fops);
+	debugfs_create_file("sleep_stats", 0444, dir, NULL,
+			    &ptmon_sleep_stats_fops);
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
 	debugfs_create_file("arm", 0200, dir, NULL, &ptmon_arm_fops);
 #endif

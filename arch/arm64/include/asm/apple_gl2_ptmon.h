@@ -202,6 +202,10 @@
 #define GL2_PT_SWITCH_F_CNP		BIT_ULL(16)
 #define GL2_PT_SWITCH_F_TCR_MASK	BIT_ULL(17)
 
+/* GL2_PT_OP_PREPARE_SLEEP x1 flags (ABI v1.10) */
+#define GL2_PT_SLEEP_F_DISABLE_DCACHE	BIT_ULL(0)
+#define GL2_PT_SLEEP_F_ABORT		BIT_ULL(1)
+
 /* GL2_PT_OP_LEAVE_GUEST_CTX x1 flags */
 #define GL2_PT_LEAVE_UNPIN_S2		BIT_ULL(0)
 #define GL2_PT_LEAVE_SKIP_HCRX		BIT_ULL(1)
@@ -216,6 +220,9 @@
 #define GL2_PT_S2_TLBI_F_LEAF		BIT_ULL(0)
 #define GL2_PT_S2_TLBI_F_SKIP_S1	BIT_ULL(1)
 #define GL2_PT_S2_TLBI_MAX_PAGES	512U
+#define GL2_PT_S2_TLBI_OP_MASK		0xFFULL
+#define GL2_PT_S2_TLBI_OP_HAS_VTCR	BIT_ULL(31) /* ABI v1.10 */
+#define GL2_PT_S2_TLBI_VTCR_SHIFT	32U
 
 /* Sub-op selectors for GL2_PT_S2_TLBI_S1E2 (x5) */
 #define GL2_PT_S1E2_TLBI_VMALLE1IS	0ULL
@@ -468,6 +475,16 @@ struct apple_gl2_ptmon_boot_refusal {
 	u64 adopt_pte;
 };
 
+struct apple_gl2_ptmon_sleep_stats {
+	u64 entries;
+	u64 wakes;
+	u64 last_wake_reset_status;
+	u64 last_wake_mpidr;
+	s64 last_sleep_rc;
+	s64 last_wake_ping_rc;
+	bool wake_rearm_failed;
+};
+
 struct apple_gl2_ptmon_trace {
 	enum apple_gl2_ptmon_stage reached;
 	const char *stop_reason;
@@ -597,11 +614,28 @@ static inline int __init apple_gl2_kvm_mon_register(void)
 }
 #endif
 
+struct spin_table_power_ops;
+struct cpumask;
+
 int apple_gl2_ptmon_set_user_perm(u64 perm);
 int apple_gl2_ptmon_set_cpu_start(unsigned int cpu,
 				  const struct gl2_pt_cpu_start_req *req);
 int apple_gl2_ptmon_prepare_sleep(void);
+void apple_gl2_ptmon_read_sleep_stats(unsigned int cpu,
+				      struct apple_gl2_ptmon_sleep_stats *out);
+void apple_gl2_ptmon_log_resume_summary(void);
+int apple_gl2_ptmon_set_power_ops(const struct spin_table_power_ops *ops);
+int apple_gl2_ptmon_hold_parked(void);
+void apple_gl2_ptmon_unhold_parked(void);
+int apple_gl2_ptmon_stop_parked(void);
+void apple_gl2_ptmon_release_stopped(void);
+void apple_gl2_ptmon_release_cpus(const struct cpumask *cpus);
+void apple_gl2_ptmon_stop_finished(void);
+bool apple_gl2_ptmon_cpu_tracked_off(unsigned int cpu);
 #else
+struct spin_table_power_ops;
+struct cpumask;
+
 static __always_inline bool apple_gl2_ptmon_active(void)
 {
 	return false;
@@ -621,6 +655,46 @@ static inline int apple_gl2_ptmon_set_cpu_start(unsigned int cpu,
 static inline int apple_gl2_ptmon_prepare_sleep(void)
 {
 	return -EOPNOTSUPP;
+}
+
+static inline void apple_gl2_ptmon_log_resume_summary(void)
+{
+}
+
+static inline int apple_gl2_ptmon_set_power_ops(const struct spin_table_power_ops *ops)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int apple_gl2_ptmon_hold_parked(void)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void apple_gl2_ptmon_unhold_parked(void)
+{
+}
+
+static inline int apple_gl2_ptmon_stop_parked(void)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void apple_gl2_ptmon_release_stopped(void)
+{
+}
+
+static inline void apple_gl2_ptmon_release_cpus(const struct cpumask *cpus)
+{
+}
+
+static inline void apple_gl2_ptmon_stop_finished(void)
+{
+}
+
+static inline bool apple_gl2_ptmon_cpu_tracked_off(unsigned int cpu)
+{
+	return false;
 }
 #endif /* CONFIG_ARM64_APPLE_GL2_PTMON */
 

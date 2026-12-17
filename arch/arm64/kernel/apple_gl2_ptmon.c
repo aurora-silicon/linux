@@ -20,6 +20,8 @@
 #include <linux/bitfield.h>
 #include <linux/console.h>
 #include <linux/cpu.h>
+#include <linux/cpumask.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/errno.h>
 #include <linux/init.h>
@@ -47,11 +49,14 @@
 
 #include <asm/apple_gl2_ptmon.h>
 #include <asm/apple_sprr.h>
+#include <asm/cacheflush.h>
 #include <asm/cpu_ops.h>
 #include <asm/cpufeature.h>
+#include <asm/daifflags.h>
 #include <asm/esr.h>
 #include <asm/pgtable-hwdef.h>
 #include <asm/sections.h>
+#include <asm/smp_plat.h>
 #include <asm/sysreg.h>
 #include <asm/virt.h>
 #include <asm/vmsa_ops.h>
@@ -309,6 +314,24 @@ struct apple_gl2_cpu_boot_ctx {
 static struct apple_gl2_cpu_boot_ctx ptmon_boot_ctx[GL2_PT_MAX_CPUS] __aligned(64);
 static struct gl2_pt_cpu_start_req ptmon_start_reqs[GL2_PT_MAX_CPUS] __aligned(64);
 static bool ptmon_start_req_prepared[GL2_PT_MAX_CPUS];
+static struct apple_gl2_ptmon_sleep_stats ptmon_sleep_stats[GL2_PT_MAX_CPUS];
+
+#ifdef CONFIG_HOTPLUG_CPU
+static const struct spin_table_power_ops *ptmon_power_ops __read_mostly;
+static struct cpumask ptmon_cpus_parked;
+static struct cpumask ptmon_cpus_held;
+static struct cpumask ptmon_cpus_unpark;
+static struct cpumask ptmon_cpus_off;
+static struct cpumask ptmon_cpus_early;
+static int ptmon_hold_error[GL2_PT_MAX_CPUS];
+static u32 ptmon_hold_generation, ptmon_held_generation[GL2_PT_MAX_CPUS];
+static bool ptmon_hold_requested;
+static bool ptmon_stop_requested;
+static bool ptmon_stop_released;
+#define PTMON_WAIT_US	100000
+#endif
+
+static int ptmon_cpu_suspend_enter(unsigned long flags);
 
 asmlinkage void apple_gl2_ptmon_secondary_entry(struct apple_gl2_cpu_boot_ctx *ctx);
 asmlinkage void apple_gl2_ptmon_panic_entry(const struct gl2_pt_crash_record *crash,
@@ -900,8 +923,19 @@ int apple_gl2_ptmon_set_cpu_start(unsigned int cpu,
 
 int apple_gl2_ptmon_prepare_sleep(void)
 {
-	return (int)apple_gl2_ptmon_call(GL2_PT_OP_PREPARE_SLEEP,
-					 0, 0, 0, 0, 0).rc;
+	return ptmon_cpu_suspend_enter(0);
+}
+
+void apple_gl2_ptmon_read_sleep_stats(unsigned int cpu,
+				      struct apple_gl2_ptmon_sleep_stats *out)
+{
+	if (!out)
+		return;
+	if (cpu >= GL2_PT_MAX_CPUS) {
+		memset(out, 0, sizeof(*out));
+		return;
+	}
+	*out = ptmon_sleep_stats[cpu];
 }
 
 /* --- arm64_vmsa_ops callbacks --- */
@@ -1296,6 +1330,156 @@ static void ptmon_cpu_boot_timeout(unsigned int cpu)
 		ptmon_dump_crash_record(cr, "secondary timeout crash_record");
 }
 
+static void ptmon_record_wake_status(unsigned int cpu, const char *ctx)
+{
+	const struct gl2_pt_diag_view *dv = ptmon_diag_view;
+	struct apple_gl2_ptmon_sleep_stats *st;
+	struct apple_gl2_ret ping;
+	u64 reset_status = 0, reset_mpidr = 0, gxf_cfg;
+	bool failed;
+
+	if (cpu >= GL2_PT_MAX_CPUS)
+		return;
+
+	st = &ptmon_sleep_stats[cpu];
+	if (apple_gl2_ptmon_has_reset_diag() &&
+	    READ_ONCE(dv->magic) == GL2_PT_DIAG_MAGIC &&
+	    cpu < READ_ONCE(dv->max_cpus)) {
+		reset_status = READ_ONCE(dv->cpu_reset[cpu].status);
+		reset_mpidr = READ_ONCE(dv->cpu_reset[cpu].mpidr);
+	}
+
+	gxf_cfg = read_sysreg_s(SYS_APPLE_GXF_CONFIG);
+	ping = apple_gl2_call(GL2_FTPM_OP_PING, 0, 0, 0, 0, 0);
+
+	st->wakes++;
+	st->last_wake_reset_status = reset_status;
+	st->last_wake_mpidr = reset_mpidr;
+	st->last_wake_ping_rc = ping.rc;
+
+	failed = (ping.rc != GL2_FTPM_PING_MAGIC) ||
+		 ((gxf_cfg & BIT_ULL(3)) == 0) ||
+		 ((reset_status & GL2_PT_RESET_ST_FAILED) != 0);
+	st->wake_rearm_failed = failed;
+
+	if (failed) {
+		pr_err("CPU%u: %s re-arm verification failed (gxf_cfg=%#llx ping=%#llx reset_status=%#llx mpidr=%#llx)\n",
+		       cpu, ctx, gxf_cfg, ping.rc, reset_status, reset_mpidr);
+		ptmon_log_cpu_reset_diag(cpu, ctx);
+	}
+}
+
+static int ptmon_cpu_suspend_prepare(unsigned int cpu,
+				     const struct arm64_vmsa_cpu_init *init)
+{
+	struct gl2_pt_cpu_start_req *req;
+	struct apple_gl2_ret ret;
+
+	if (!apple_gl2_ptmon_active())
+		return -ENODEV;
+	if (ptmon_abi_version < GL2_PT_ABI_V1_10) {
+		pr_err("CPU%u: monitor ABI %u.%u lacks v1.10 sleep support; refusing sleep\n",
+		       cpu, ptmon_abi_version >> 16, ptmon_abi_version & 0xffff);
+		return -EOPNOTSUPP;
+	}
+	if (cpu >= GL2_PT_MAX_CPUS || (ptmon_max_cpus && cpu >= ptmon_max_cpus))
+		return -ERANGE;
+
+	req = &ptmon_start_reqs[cpu];
+	req->kernel_root_pa = init->ttbr1 & (GENMASK_ULL(47, 14) | TTBRx_EL1_CnP);
+	req->tcr_el1 = (init->tcr & ~TCR_TG0_MASK) | TCR_TG0_16K | TCR_EPD0_MASK;
+	req->mair_el1 = init->mair;
+	req->sctlr_el1 = init->sctlr;
+	req->vbar_el1 = init->vbar;
+	req->entry_va = init->entry_va;
+	req->context_arg = 0;
+	req->flags = 0;
+
+	dsb(ishst);
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_SET_CPU_START, cpu,
+				   __pa_symbol(req), 0, 0, 0);
+	if (unlikely(ret.rc < 0)) {
+		pr_err("CPU%u: suspend SET_CPU_START failed (%lld)\n", cpu, ret.rc);
+		ptmon_log_cpu_reset_diag(cpu, "suspend SET_CPU_START failed");
+	}
+	return (int)ret.rc;
+}
+
+static int ptmon_cpu_suspend_enter(unsigned long flags)
+{
+	unsigned int cpu = smp_processor_id();
+	struct apple_gl2_ret ret;
+
+	if (!apple_gl2_ptmon_active())
+		return -ENODEV;
+	if (ptmon_abi_version < GL2_PT_ABI_V1_10)
+		return -EOPNOTSUPP;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_PREPARE_SLEEP, flags, 0, 0, 0, 0);
+	if (!ret.rc)
+		ptmon_record_cpu_vmsa(read_sysreg(ttbr0_el1),
+				      read_sysreg(tcr_el1));
+	if (cpu < GL2_PT_MAX_CPUS) {
+		ptmon_sleep_stats[cpu].last_sleep_rc = ret.rc;
+		if (!ret.rc) {
+			ptmon_sleep_stats[cpu].entries++;
+			dcache_clean_poc((unsigned long)&ptmon_sleep_stats[cpu],
+					 (unsigned long)(&ptmon_sleep_stats[cpu] + 1));
+		}
+	}
+	return (int)ret.rc;
+}
+
+static void ptmon_cpu_suspend_exit(void)
+{
+	unsigned int cpu = smp_processor_id();
+
+	if (!apple_gl2_ptmon_active())
+		return;
+
+	ptmon_record_cpu_vmsa(read_sysreg(ttbr0_el1), read_sysreg(tcr_el1));
+	ptmon_record_wake_status(cpu, "boot-cpu resume");
+}
+
+void apple_gl2_ptmon_log_resume_summary(void)
+{
+	const struct gl2_pt_diag_view *dv = ptmon_diag_view;
+	unsigned int cpu, ok = 0, failed = 0;
+
+	if (!apple_gl2_ptmon_active())
+		return;
+
+	for_each_present_cpu(cpu) {
+		u64 reset_status = 0;
+
+		if (cpu >= GL2_PT_MAX_CPUS)
+			continue;
+		if (apple_gl2_ptmon_has_reset_diag() &&
+		    READ_ONCE(dv->magic) == GL2_PT_DIAG_MAGIC &&
+		    cpu < READ_ONCE(dv->max_cpus))
+			reset_status = READ_ONCE(dv->cpu_reset[cpu].status);
+
+		if (ptmon_sleep_stats[cpu].wake_rearm_failed ||
+		    (reset_status & GL2_PT_RESET_ST_FAILED) ||
+		    !cpu_online(cpu)) {
+			failed++;
+			pr_err("resume: CPU%u failed to re-arm (online=%d rearm_failed=%d reset_status=%#llx ping=%#llx)\n",
+			       cpu, cpu_online(cpu) ? 1 : 0,
+			       ptmon_sleep_stats[cpu].wake_rearm_failed ? 1 : 0,
+			       reset_status,
+			       ptmon_sleep_stats[cpu].last_wake_ping_rc);
+			ptmon_log_cpu_reset_diag(cpu, "resume failure");
+		} else {
+			ok++;
+		}
+	}
+
+	if (!failed)
+		pr_info("resume: all %u present CPUs re-armed cleanly (boot wakes=%llu)\n",
+			ok, ptmon_sleep_stats[0].wakes);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ptmon_log_resume_summary);
+
 static struct arm64_vmsa_ops apple_gl2_vmsa_ops __ro_after_init = {
 	.caps = ARM64_VMSA_CAP_NO_USER_CNP |
 		ARM64_VMSA_CAP_NO_DISABLE_ENIA |
@@ -1312,9 +1496,270 @@ static struct arm64_vmsa_ops apple_gl2_vmsa_ops __ro_after_init = {
 	.mair_clear_set			= ptmon_mair_clear_set,
 	.cpu_boot_prepare		= ptmon_cpu_boot_prepare,
 	.cpu_boot_timeout		= ptmon_cpu_boot_timeout,
+	.cpu_suspend_prepare		= ptmon_cpu_suspend_prepare,
+	.cpu_suspend_enter		= ptmon_cpu_suspend_enter,
+	.cpu_suspend_exit		= ptmon_cpu_suspend_exit,
 };
 
-/* --- cpu_operations for DT enable-method = "aurora,gl2-ptmon" --- */
+/* --- Secondary CPU sleep/hotplug power control and cpu_operations --- */
+
+#ifdef CONFIG_HOTPLUG_CPU
+int apple_gl2_ptmon_set_power_ops(const struct spin_table_power_ops *ops)
+{
+	return cmpxchg(&ptmon_power_ops, NULL, ops) ? -EBUSY : 0;
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ptmon_set_power_ops);
+
+void apple_gl2_ptmon_unhold_parked(void)
+{
+	WRITE_ONCE(ptmon_hold_requested, false);
+	dsb(ish);
+	sev();
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ptmon_unhold_parked);
+
+static bool ptmon_all_held(bool report)
+{
+	unsigned int cpu;
+	bool all = true;
+
+	for_each_present_cpu(cpu) {
+		if (cpu >= GL2_PT_MAX_CPUS)
+			continue;
+		if (cpu_online(cpu) ||
+		    (cpumask_test_cpu(cpu, &ptmon_cpus_held) &&
+		     smp_load_acquire(&ptmon_held_generation[cpu]) ==
+		     READ_ONCE(ptmon_hold_generation)) ||
+		    cpumask_test_cpu(cpu, &ptmon_cpus_off))
+			continue;
+		if (!report)
+			return false;
+		pr_err("CPU%u did not answer the hold for a suspend\n", cpu);
+		all = false;
+	}
+	return all;
+}
+
+int apple_gl2_ptmon_hold_parked(void)
+{
+	int us, ret;
+	unsigned int cpu;
+
+	if (!READ_ONCE(ptmon_power_ops))
+		return -EOPNOTSUPP;
+	if (!apple_gl2_ptmon_active() || ptmon_abi_version < GL2_PT_ABI_V1_10)
+		return -EOPNOTSUPP;
+
+	for_each_present_cpu(cpu) {
+		if (cpu < GL2_PT_MAX_CPUS)
+			WRITE_ONCE(ptmon_hold_error[cpu], 0);
+	}
+	WRITE_ONCE(ptmon_hold_generation, READ_ONCE(ptmon_hold_generation) + 1);
+	WRITE_ONCE(ptmon_hold_requested, true);
+	dsb(ish);
+	sev();
+
+	for (us = 0; us < PTMON_WAIT_US; us++) {
+		if (ptmon_all_held(false))
+			goto held;
+		udelay(1);
+	}
+
+	if (ptmon_all_held(true))
+		goto held;
+	apple_gl2_ptmon_unhold_parked();
+	return -ETIMEDOUT;
+
+held:
+	smp_rmb();
+	for_each_present_cpu(cpu) {
+		if (cpu >= GL2_PT_MAX_CPUS)
+			continue;
+		ret = READ_ONCE(ptmon_hold_error[cpu]);
+		if (ret) {
+			apple_gl2_ptmon_unhold_parked();
+			return ret;
+		}
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ptmon_hold_parked);
+
+int apple_gl2_ptmon_stop_parked(void)
+{
+	int us;
+
+	WRITE_ONCE(ptmon_stop_requested, true);
+	dsb(ish);
+	sev();
+
+	for (us = 0; us < PTMON_WAIT_US; us++) {
+		if (cpumask_empty(&ptmon_cpus_parked))
+			return 0;
+		udelay(1);
+	}
+	return -ETIMEDOUT;
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ptmon_stop_parked);
+
+void apple_gl2_ptmon_release_cpus(const struct cpumask *cpus)
+{
+	cpumask_or(&ptmon_cpus_early, &ptmon_cpus_early, cpus);
+	dsb(ish);
+	sev();
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ptmon_release_cpus);
+
+void apple_gl2_ptmon_release_stopped(void)
+{
+	WRITE_ONCE(ptmon_stop_released, true);
+	dsb(ish);
+	sev();
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ptmon_release_stopped);
+
+void apple_gl2_ptmon_stop_finished(void)
+{
+	WRITE_ONCE(ptmon_hold_requested, false);
+	WRITE_ONCE(ptmon_stop_requested, false);
+	WRITE_ONCE(ptmon_stop_released, false);
+	cpumask_clear(&ptmon_cpus_early);
+	cpumask_or(&ptmon_cpus_off, &ptmon_cpus_off, &ptmon_cpus_parked);
+	cpumask_clear(&ptmon_cpus_parked);
+	cpumask_clear(&ptmon_cpus_held);
+	cpumask_clear(&ptmon_cpus_unpark);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ptmon_stop_finished);
+
+bool apple_gl2_ptmon_cpu_tracked_off(unsigned int cpu)
+{
+	return cpumask_test_cpu(cpu, &ptmon_cpus_off);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ptmon_cpu_tracked_off);
+
+static void ptmon_cpu_hold(unsigned int cpu, u64 mpidr)
+{
+	const struct spin_table_power_ops *ops = READ_ONCE(ptmon_power_ops);
+	u32 generation = 0;
+
+	while (READ_ONCE(ptmon_hold_requested)) {
+		u32 requested = READ_ONCE(ptmon_hold_generation);
+
+		if (generation != requested) {
+			int ret = (ops && ops->cpu_hold) ? ops->cpu_hold(mpidr) : 0;
+
+			WRITE_ONCE(ptmon_hold_error[cpu], ret);
+			generation = requested;
+			smp_store_release(&ptmon_held_generation[cpu], generation);
+			cpumask_set_cpu(cpu, &ptmon_cpus_held);
+		}
+		if (READ_ONCE(ptmon_stop_requested)) {
+			if (ops && ops->cpu_stop)
+				ops->cpu_stop(mpidr);
+			/* Park this core in the monitor before powering it off */
+			(void)ptmon_cpu_suspend_enter(0);
+			cpumask_set_cpu(cpu, &ptmon_cpus_off);
+			cpumask_clear_cpu(cpu, &ptmon_cpus_held);
+			cpumask_clear_cpu(cpu, &ptmon_cpus_parked);
+
+			while (!READ_ONCE(ptmon_stop_released) &&
+			       !cpumask_test_cpu(cpu, &ptmon_cpus_early))
+				wfe();
+			ops->cpu_off(mpidr);
+		}
+		wfe();
+	}
+
+	if (ops && ops->cpu_restore)
+		ops->cpu_restore(mpidr);
+	cpumask_clear_cpu(cpu, &ptmon_cpus_held);
+}
+
+static bool ptmon_cpu_ops_can_disable(unsigned int cpu)
+{
+	return cpu != 0;
+}
+
+static int ptmon_cpu_ops_disable(unsigned int cpu)
+{
+	if (cpu == 0 || cpu >= GL2_PT_MAX_CPUS)
+		return -EOPNOTSUPP;
+	return 0;
+}
+
+static void ptmon_cpu_ops_die(unsigned int cpu)
+{
+	u64 mpidr = cpu_logical_map(cpu);
+
+	if (cpu >= GL2_PT_MAX_CPUS) {
+		while (1)
+			wfe();
+	}
+
+	/*
+	 * Ensure no user root stays pinned in TTBR0_EL1 on this CPU before
+	 * advertising parked state to cpu_kill() in full page-table mode.
+	 */
+	cpu_set_reserved_ttbr0();
+	cpumask_set_cpu(cpu, &ptmon_cpus_parked);
+
+	while (!cpumask_test_cpu(cpu, &ptmon_cpus_unpark)) {
+		if (READ_ONCE(ptmon_hold_requested))
+			ptmon_cpu_hold(cpu, mpidr);
+		wfe();
+	}
+
+	cpumask_clear_cpu(cpu, &ptmon_cpus_unpark);
+	cpumask_clear_cpu(cpu, &ptmon_cpus_parked);
+
+	/*
+	 * Core never lost power and remains armed under GXF: restore clean
+	 * reserved TTBR0 + native TG0 and re-enter the VMSA-ready secondary
+	 * startup path directly without disabling the MMU.
+	 */
+	local_daif_mask();
+	cpu_set_reserved_ttbr0();
+	cpu_set_mm_tg0(&init_mm);
+	apple_gl2_ptmon_secondary_entry(&ptmon_boot_ctx[cpu]);
+	unreachable();
+}
+
+static int ptmon_cpu_ops_kill(unsigned int cpu)
+{
+	int us;
+
+	if (cpu >= GL2_PT_MAX_CPUS)
+		return -ERANGE;
+
+	for (us = 0; us < PTMON_WAIT_US; us += 10) {
+		if (cpumask_test_cpu(cpu, &ptmon_cpus_parked))
+			return 0;
+		udelay(10);
+	}
+	return -ETIMEDOUT;
+}
+#else
+int apple_gl2_ptmon_set_power_ops(const struct spin_table_power_ops *ops)
+{
+	return -EOPNOTSUPP;
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ptmon_set_power_ops);
+
+int apple_gl2_ptmon_hold_parked(void) { return -EOPNOTSUPP; }
+EXPORT_SYMBOL_GPL(apple_gl2_ptmon_hold_parked);
+void apple_gl2_ptmon_unhold_parked(void) {}
+EXPORT_SYMBOL_GPL(apple_gl2_ptmon_unhold_parked);
+int apple_gl2_ptmon_stop_parked(void) { return -EOPNOTSUPP; }
+EXPORT_SYMBOL_GPL(apple_gl2_ptmon_stop_parked);
+void apple_gl2_ptmon_release_stopped(void) {}
+EXPORT_SYMBOL_GPL(apple_gl2_ptmon_release_stopped);
+void apple_gl2_ptmon_release_cpus(const struct cpumask *cpus) {}
+EXPORT_SYMBOL_GPL(apple_gl2_ptmon_release_cpus);
+void apple_gl2_ptmon_stop_finished(void) {}
+EXPORT_SYMBOL_GPL(apple_gl2_ptmon_stop_finished);
+bool apple_gl2_ptmon_cpu_tracked_off(unsigned int cpu) { return false; }
+EXPORT_SYMBOL_GPL(apple_gl2_ptmon_cpu_tracked_off);
+#endif /* CONFIG_HOTPLUG_CPU */
 
 static int ptmon_cpu_ops_init(unsigned int cpu)
 {
@@ -1358,6 +1803,36 @@ static int ptmon_cpu_ops_boot(unsigned int cpu)
 	if (cpu >= GL2_PT_MAX_CPUS || !READ_ONCE(ptmon_start_req_prepared[cpu]))
 		return -EINVAL;
 
+#ifdef CONFIG_HOTPLUG_CPU
+	if (cpumask_test_cpu(cpu, &ptmon_cpus_parked)) {
+		cpumask_set_cpu(cpu, &ptmon_cpus_unpark);
+		dsb(ish);
+		sev();
+		return 0;
+	}
+
+	if (cpumask_test_cpu(cpu, &ptmon_cpus_off)) {
+		const struct spin_table_power_ops *ops = READ_ONCE(ptmon_power_ops);
+		int rc;
+
+		if (!ops || !ops->cpu_on)
+			return -EOPNOTSUPP;
+		ret = apple_gl2_ptmon_call(GL2_PT_OP_SET_CPU_START, cpu,
+					   __pa_symbol(&ptmon_start_reqs[cpu]),
+					   0, 0, 0);
+		if (unlikely(ret.rc < 0)) {
+			ptmon_log_cpu_reset_diag(cpu, "wake SET_CPU_START failed");
+			return (int)ret.rc;
+		}
+		rc = ops->cpu_on(cpu_logical_map(cpu));
+		if (rc)
+			return rc;
+		dsb(ish);
+		sev();
+		return 0;
+	}
+#endif
+
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_SET_CPU_START, cpu,
 				   __pa_symbol(&ptmon_start_reqs[cpu]),
 				   0, 0, 0);
@@ -1368,13 +1843,29 @@ static int ptmon_cpu_ops_boot(unsigned int cpu)
 
 static void ptmon_cpu_ops_postboot(void)
 {
-	struct apple_gl2_ret ping = apple_gl2_call(GL2_FTPM_OP_PING,
-						   0, 0, 0, 0, 0);
+	unsigned int cpu = smp_processor_id();
 
 	ptmon_record_cpu_vmsa(read_sysreg(ttbr0_el1), read_sysreg(tcr_el1));
-	if (ping.rc != GL2_FTPM_PING_MAGIC)
-		pr_err("CPU%u: armed secondary GL2 ping failed (%#llx)\n",
-		       smp_processor_id(), ping.rc);
+
+#ifdef CONFIG_HOTPLUG_CPU
+	if (cpumask_test_and_clear_cpu(cpu, &ptmon_cpus_off)) {
+		const struct spin_table_power_ops *ops = READ_ONCE(ptmon_power_ops);
+
+		if (ops && ops->cpu_restore)
+			ops->cpu_restore(read_cpuid_mpidr() & MPIDR_HWID_BITMASK);
+		ptmon_record_wake_status(cpu, "secondary wake");
+		return;
+	}
+#endif
+
+	{
+		struct apple_gl2_ret ping = apple_gl2_call(GL2_FTPM_OP_PING,
+							   0, 0, 0, 0, 0);
+
+		if (ping.rc != GL2_FTPM_PING_MAGIC)
+			pr_err("CPU%u: armed secondary GL2 ping failed (%#llx)\n",
+			       cpu, ping.rc);
+	}
 }
 
 const struct cpu_operations apple_gl2_ptmon_cpu_ops = {
@@ -1383,6 +1874,12 @@ const struct cpu_operations apple_gl2_ptmon_cpu_ops = {
 	.cpu_prepare	= ptmon_cpu_ops_prepare,
 	.cpu_boot	= ptmon_cpu_ops_boot,
 	.cpu_postboot	= ptmon_cpu_ops_postboot,
+#ifdef CONFIG_HOTPLUG_CPU
+	.cpu_can_disable = ptmon_cpu_ops_can_disable,
+	.cpu_disable	= ptmon_cpu_ops_disable,
+	.cpu_die	= ptmon_cpu_ops_die,
+	.cpu_kill	= ptmon_cpu_ops_kill,
+#endif
 };
 
 /* --- Blocked-register trap decoder and post-arm readback self-check --- */
