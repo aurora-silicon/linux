@@ -323,6 +323,30 @@ int xe_tlb_inval_ggtt(struct xe_tlb_inval *tlb_inval)
 }
 
 /**
+ * xe_tlb_inval_engines() - Issue a synchronous engine TLB invalidation
+ * @tlb_inval: TLB invalidation client
+ *
+ * Issue a synchronous full engine TLB invalidation so command streamers do not
+ * retain stale GGTT translations when GGTT nodes are removed or reassigned.
+ *
+ * Return: 0 on success, negative error code on error
+ */
+int xe_tlb_inval_engines(struct xe_tlb_inval *tlb_inval)
+{
+	struct xe_tlb_inval_fence fence, *fence_ptr = &fence;
+	int ret;
+
+	if (!tlb_inval->ops->engines)
+		return 0;
+
+	xe_tlb_inval_fence_init(tlb_inval, fence_ptr, true);
+	ret = xe_tlb_inval_issue(tlb_inval, fence_ptr, tlb_inval->ops->engines);
+	xe_tlb_inval_fence_wait(fence_ptr);
+
+	return ret;
+}
+
+/**
  * xe_tlb_inval_range() - Issue a TLB invalidation for an address range
  * @tlb_inval: TLB invalidation client
  * @fence: invalidation fence which will be signal on TLB invalidation
