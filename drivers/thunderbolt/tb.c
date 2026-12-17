@@ -4760,7 +4760,7 @@ static void tb_retire_invalid_tunnels_sw(struct tb *tb)
 			if (tunnel->paths[i])
 				tunnel->paths[i]->activated = false;
 		}
-		tunnel->state = TB_TUNNEL_INACTIVE;
+		tb_tunnel_set_active(tunnel, false);
 		list_del(&tunnel->list);
 		tb_tunnel_put(tunnel);
 	}
