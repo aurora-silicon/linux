@@ -903,7 +903,7 @@ static int apple_plane_prepare_fb(struct drm_plane *plane,
 	 * present. Retaining each of those until a completion is unbounded.
 	 */
 	dcp = platform_get_drvdata(to_apple_crtc(old->crtc)->dcp);
-	if (iomfb_is_m4(dcp) || (dcp_is_external_h17p(dcp) && iomfb_uses_queue(dcp)))
+	if (iomfb_is_m4(dcp) || (dcp_hw_is_h17p_external(&dcp->hw) && iomfb_uses_queue(dcp)))
 		return 0;
 
 	entry = kzalloc_obj(*entry);

@@ -304,6 +304,18 @@ static void h17p_external_primary_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dropped_test_refs(fb), 1);
 	KUNIT_EXPECT_EQ(test, dropped_test_refs(&t->fb[0]), 2);
 	ops->cleanup_fb(s->plane, s);
+
+	/* T8140 on 27.2 selects the variant, without the 26.x method profile. */
+	t->dcp.fw_compat = DCP_FIRMWARE_V_27_0;
+	t->dcp.hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	t->dcp.hw.external_processor = true;
+	t->dcp.hw.v27_variant = DCP_V27_VARIANT_H17P;
+	KUNIT_EXPECT_TRUE(test, dcp_scaling_supported(&t->dcp));
+	KUNIT_ASSERT_EQ(test, ops->prepare_fb(s->plane, s), 0);
+	KUNIT_EXPECT_PTR_EQ(test, f->new.retirement, NULL);
+	KUNIT_EXPECT_EQ(test, dropped_test_refs(fb), 1);
+	KUNIT_EXPECT_EQ(test, dropped_test_refs(&t->fb[0]), 2);
+	ops->cleanup_fb(s->plane, s);
 }
 
 /* Queue present @i and let the queue send it; the firmware accepts it. */
