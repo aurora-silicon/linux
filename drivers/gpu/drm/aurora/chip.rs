@@ -59,11 +59,10 @@ pub(crate) const CHIP_F_SKSM_AWAIT_ACK: u32 = 1 << 7;
 /// block size and address inventory (`SKSM_M5_RENDER_BLOCK_BYTES`,
 /// `SKSM_M5_RENDER_DIR_ENTRIES`) are this part's (stock J714 `render_pool`).
 pub(crate) const CHIP_F_M5_COMPUTE_RESOURCES: u32 = 1 << 8;
-/// The Classic firmware may power the GPU off while idle: the boot policy allows it, PMGR
-/// automatic PM is on, and the host reads GPU registers only while the PPL handoff byte at
-/// `CLASSIC_HANDOFF_POWERED` says the GPU is powered (stock g16/hw.rs:1137-1161 `FW_26B123`,
-/// `powered: Some(0x648)`, `idle_power_off: true`, which the T8132 runs). The G15S 26B123 layout
-/// keeps the GPU powered instead, without that byte (g16/hw.rs:497-517).
+/// The Classic boot power policy lets the firmware power the GPU off while idle: GLOBALS `0x30`
+/// and `DEVCTL_IDLE_POWER_OFF` allow it, the idle-off delays are set, and PMGR automatic PM is
+/// turned on once the firmware is ready (stock g16/hw.rs `FwLayout::idle_power_off`). How the
+/// host then reads GPU registers safely is [`ChipSpec::powered_access`].
 pub(crate) const CHIP_F_IDLE_POWER_OFF: u32 = 1 << 9;
 /// Invalidate UAT ranges one page at a time (`tlbi vae1os`, stock `UatQuirks::page_tlbi`).
 pub(crate) const CHIP_F_PAGE_TLBI: u32 = 1 << 10;
@@ -109,9 +108,24 @@ pub(crate) const CHIP_F_RENDER_CROSS_WAITS: u32 = 1 << 29;
 /// Power GPU blocks via PMGR2 PSD MMIO services (`psd-sgx`, `psd-gfx1-asc`, `psd-gfx-asc`).
 pub(crate) const CHIP_F_PSD_POWER: u32 = 1 << 30;
 
-/// Where the Classic 27.2 firmware that powers the GPU off while idle records on the PPL handoff
-/// page whether it is powered, under the handoff lock (stock g16/hw.rs:1155-1159).
+/// Where the G16G Classic 27.2 firmware records on the PPL handoff page whether the GPU is
+/// powered, under the handoff lock (stock g16/hw.rs:1155-1159).
 pub(crate) const CLASSIC_HANDOFF_POWERED: usize = 0x648;
+
+/// How the host keeps the GPU powered across an access to a register that takes an SError
+/// while the GPU is powered off.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PoweredAccess {
+    /// The firmware keeps the GPU powered while it runs: access directly.
+    Direct,
+    /// The firmware changes GPU power only under the PPL handoff lock and records it in the
+    /// handoff byte at this offset: access under the lock while the byte is non-zero.
+    HandoffByte(usize),
+    /// The firmware gates the GPU through PMGR automatic PM and publishes no handoff byte:
+    /// access only while the always-on pstate word is non-zero, with automatic PM held off
+    /// across a second look at it and the access (stock g16/boot.rs `while_powered`).
+    AutoPmHold,
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UatMode {
@@ -237,6 +251,10 @@ pub(crate) struct ClassicHandoff {
 pub(crate) struct ClassicLayout {
     pub(crate) root_version: u64,
     pub(crate) handoff: Option<ClassicHandoff>,
+    /// Where on the PPL handoff page a firmware that powers the GPU off while idle records
+    /// whether it is powered; `None` where it publishes no such byte (stock g16/hw.rs
+    /// `FwLayout::powered`).
+    pub(crate) handoff_powered: Option<usize>,
     /// Whether Classic TX channels use the 8-byte inline ring-header layout (`TxLayout::RingHeader`:
     /// completion at +0x08, 8-byte submit ring header, `RTKIT_DB_DEVCTL_27_2`/`RTKIT_DB_G15S_RECV`).
     /// Single-cluster Classic GPUs (`T8122` G15G and `T8132` G16G) use `TxLayout::StateBlock`.
@@ -293,6 +311,7 @@ pub(crate) struct ClassicLayout {
 pub(crate) static CLASSIC_LAYOUT_G16G: ClassicLayout = ClassicLayout {
     root_version: crate::abi::ROOT_VER_CLASSIC_G16G_27_2,
     handoff: None,
+    handoff_powered: Some(CLASSIC_HANDOFF_POWERED),
     tx_ring_header: false,
     main_core_slots: None,
     voltage_lanes: 1,
@@ -331,6 +350,7 @@ pub(crate) static CLASSIC_LAYOUT_G15G: ClassicLayout = ClassicLayout {
         compat: [27, 2],
         seg_flags: [0x1, 0x10, 0x0],
     }),
+    handoff_powered: None,
     tx_ring_header: false,
     main_core_slots: None,
     voltage_lanes: 1,
@@ -360,6 +380,7 @@ pub(crate) static CLASSIC_LAYOUT_G15G: ClassicLayout = ClassicLayout {
 pub(crate) static CLASSIC_LAYOUT_G15S: ClassicLayout = ClassicLayout {
     root_version: crate::abi::ROOT_VER_CLASSIC_G15_27_2,
     handoff: None,
+    handoff_powered: None,
     tx_ring_header: true,
     main_core_slots: Some(20),
     voltage_lanes: 1,
@@ -398,6 +419,7 @@ pub(crate) static CLASSIC_LAYOUT_G15C: ClassicLayout = ClassicLayout {
         compat: [27, 2],
         seg_flags: [0x1, 0x10, 0x0],
     }),
+    handoff_powered: None,
     tx_ring_header: true,
     main_core_slots: Some(40),
     voltage_lanes: 4,
@@ -1613,6 +1635,24 @@ impl ChipSpec {
     #[inline]
     pub(crate) const fn is_multicluster_host_block(&self) -> bool {
         matches!(self.host_block, HostBlockMode::MultiCluster3)
+    }
+
+    /// Whether the boot power policy lets the firmware power the GPU off while idle.
+    #[inline]
+    pub(crate) const fn idle_power_off(&self) -> bool {
+        self.is_classic() && self.has_flag(CHIP_F_IDLE_POWER_OFF)
+    }
+
+    /// How the host keeps the GPU powered across a register access that faults while it is off.
+    #[inline]
+    pub(crate) const fn powered_access(&self) -> PoweredAccess {
+        if !self.idle_power_off() {
+            return PoweredAccess::Direct;
+        }
+        match self.classic_layout().handoff_powered {
+            Some(offset) => PoweredAccess::HandoffByte(offset),
+            None => PoweredAccess::AutoPmHold,
+        }
     }
 
     #[inline]

@@ -508,6 +508,81 @@ mod tests {
             ok!(chip::lookup_by_id(0x6030)).vm_start <= 0x1_0000_0000);
     }
 
+    #[test]
+    fn test_idle_power_off_and_powered_access() {
+        use chip::PoweredAccess as P;
+        /* Stock g16/hw.rs `FwLayout::{idle_power_off, powered}`. */
+        const IDLE_OFF: &[u32] = &[0x8132];
+        for spec in chip::CHIPS.iter() {
+            let idle = IDLE_OFF.contains(&spec.chip_id);
+            let access = match (idle, spec.chip_id) {
+                (false, _) => P::Direct,
+                (true, 0x8132) => P::HandoffByte(chip::CLASSIC_HANDOFF_POWERED),
+                (true, _) => P::AutoPmHold,
+            };
+            eqs!(spec.idle_power_off() => idle, spec.powered_access() => access);
+            checks!(spec.is_classic() || !spec.idle_power_off());
+        }
+        eqs!(chip::CLASSIC_LAYOUT_G16G.handoff_powered => Some(0x648),
+            chip::CLASSIC_LAYOUT_G15G.handoff_powered => None,
+            chip::CLASSIC_LAYOUT_G15S.handoff_powered => None,
+            chip::CLASSIC_LAYOUT_G15C.handoff_powered => None,
+            chip::CLASSIC_LAYOUT_G15D.handoff_powered => None);
+    }
+
+    #[test]
+    fn test_read_while_powered_holds_auto_pm() {
+        use core::cell::Cell;
+        use fw::AutoPm;
+        /* Trace nibbles: 1 pstate read, 2 hold, 3 register read, 4 hold released. */
+        const PSTATE: u64 = 1;
+        const HOLD: u64 = 2;
+        const READ: u64 = 3;
+        const RELEASE: u64 = 4;
+        struct Release<'a>(&'a Cell<u64>);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) { self.0.set((self.0.get() << 4) | RELEASE); }
+        }
+        let run = |pstates: &[u32], hold: u8, fail: bool| {
+            let trace = Cell::new(0u64);
+            let at = Cell::new(0usize);
+            let push = |e: u64| trace.set((trace.get() << 4) | e);
+            let out = fw::read_while_powered(
+                || {
+                    push(PSTATE);
+                    let i = at.get();
+                    at.set(i + 1);
+                    pstates.get(i).copied().unwrap_or(0)
+                },
+                || {
+                    push(HOLD);
+                    match hold {
+                        0 => AutoPm::Held(Release(&trace)),
+                        1 => AutoPm::Off,
+                        _ => AutoPm::Refused,
+                    }
+                },
+                || {
+                    push(READ);
+                    if fail { Err(EIO) } else { Ok(7u32) }
+                },
+            );
+            (out, trace.get())
+        };
+        /* Already off: no PMGR toggle, no register read. */
+        eqs!(run(&[0], 0, false) => (None, 0x1));
+        /* Powered: hold, look again, read, release after the read. */
+        eqs!(run(&[3, 3], 0, false) => (Some(Ok(7)), 0x12134));
+        /* Gated between the two looks: no read, the hold is still released. */
+        eqs!(run(&[3, 0], 0, false) => (None, 0x1214));
+        /* A failing read still releases the hold. */
+        eqs!(run(&[3, 3], 0, true) => (Some(Err(EIO)), 0x12134));
+        /* PMGR refuses (domain not on): no read. */
+        eqs!(run(&[3, 3], 2, false) => (None, 0x12));
+        /* Automatic PM not on: nothing can gate the GPU, read after the look. */
+        eqs!(run(&[3, 3], 1, false) => (Some(Ok(7)), 0x1213));
+    }
+
     type AuxTable<'a> = (&'a [u64], &'a [[u32; chip::M5_PERF_TABLES]], u32);
     type M5Tables = (
         [u64; 14], [[u32; chip::M5_PERF_TABLES]; 14], [[u32; chip::M5_PERF_TABLES]; 14],

@@ -14,6 +14,9 @@ pub(crate) const SGX_ID_COUNTS_1: usize = 0x00d0_4010;
 pub(crate) const SGX_CORE_MASK_G14X_0: usize = 0x00e0_1500;
 pub(crate) const SGX_CORE_MASK_G14X_1: usize = 0x00e0_1504;
 pub(crate) const SGX_CORE_MASK_G14X_2: usize = 0x00e0_1508;
+/// Always-on GPU performance state word: the low nibble is zero while the GPU is powered off.
+pub(crate) const SGX_CORE_PSTATE: usize = 0x00e0_1000;
+pub(crate) const SGX_CORE_PSTATE_MASK: u32 = 0xf;
 
 /* G17 fabric bridge, M5 prep, and dynamic power gating */
 pub(crate) const SGX_G17_GATING_CTRL: usize = 0x00d0_6030;

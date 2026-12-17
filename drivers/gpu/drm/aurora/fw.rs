@@ -18,9 +18,9 @@ use crate::abi::{
 };
 use crate::admission::{Admission, Job, Ticket};
 use crate::chip::{
-    ChipSpec, HostBlockMode, OppTable, Topology, UatMode, CHIP_F_AXI2AF, CHIP_F_DUAL_ASC,
-    CHIP_F_FABRIC_BRIDGE, CHIP_F_IDLE_POWER_OFF, CHIP_F_M5_FW_PREP, CHIP_F_PSD_POWER,
-    CHIP_F_SKSM_AWAIT_ACK, CLASSIC_HANDOFF_POWERED, MAX_QIDS, PAGE_SIZE,
+    ChipSpec, HostBlockMode, OppTable, PoweredAccess, Topology, UatMode, CHIP_F_AXI2AF,
+    CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE, CHIP_F_M5_FW_PREP, CHIP_F_PSD_POWER,
+    CHIP_F_SKSM_AWAIT_ACK, MAX_QIDS, PAGE_SIZE,
 };
 use crate::fence::StampSlot;
 use crate::file::QuotaClaim;
@@ -2999,6 +2999,66 @@ struct OwnedInitData {
     data: InitData,
 }
 
+/// PMGR automatic PM on the GFX domain, for a firmware that gates the GPU through it
+/// ([`PoweredAccess::AutoPmHold`]).
+struct ClassicAutoPm {
+    /// Turned on once the firmware was ready, and not withdrawn since.
+    enabled: bool,
+    /// Live [`AutoPmHold`]s; automatic PM is off while there is one.
+    holds: u32,
+}
+
+/// Whether a [`read_while_powered`] caller got automatic PM held off.
+pub(crate) enum AutoPm<G> {
+    /// Held off until the guard drops.
+    Held(G),
+    /// Not on: nothing can power the GPU off behind the host.
+    Off,
+    /// PMGR refused to hold it off (the domain is not on, or an error).
+    Refused,
+}
+
+/// Runs `read` only while the GPU is powered, for a firmware that gates the GPU through PMGR
+/// automatic PM without a handoff byte (stock g16/boot.rs `while_powered`): `None` while the
+/// always-on `pstate` word is zero. Otherwise automatic PM is held off through `hold`, which
+/// powers the domain up and keeps it up until its guard drops after `read`, and `pstate` is
+/// read again under the hold, since the firmware may have gated the GPU after the first look.
+pub(crate) fn read_while_powered<T, G>(
+    mut pstate: impl FnMut() -> u32, hold: impl FnOnce() -> AutoPm<G>, read: impl FnOnce() -> T,
+) -> Option<T> {
+    if pstate() == 0 {
+        return None;
+    }
+    let _held = match hold() {
+        AutoPm::Held(guard) => Some(guard),
+        AutoPm::Off => None,
+        AutoPm::Refused => return None,
+    };
+    if pstate() == 0 {
+        return None;
+    }
+    Some(read())
+}
+
+/// Holds PMGR automatic PM off on the GFX domain while alive. The last hold to drop turns it
+/// back on, unless it was withdrawn meanwhile.
+struct AutoPmHold<'a>(&'a Firmware);
+
+impl Drop for AutoPmHold<'_> {
+    fn drop(&mut self) {
+        let fw = self.0;
+        let mut state = fw.classic_auto_pm.lock();
+        state.holds -= 1;
+        if state.holds == 0 && state.enabled {
+            if let Err(e) = shim::set_auto_pm(fw.raw_dev, true) {
+                if let Some(dev) = fw.dev() {
+                    dev_warn!(dev, "PMGR automatic PM not restored: {:?}\n", e);
+                }
+            }
+        }
+    }
+}
+
 struct ClassicTxState {
     prod: [u32; 12],
     reserved: [u32; 12],
@@ -3477,6 +3537,11 @@ pub(crate) struct Firmware {
     kick_in_flight: AtomicU32,
     classic_last_fault_info: AtomicU64,
     classic_last_fault_addr: AtomicU64,
+    /// The fault registers of the last RESTART event are still to be read, by the recovery
+    /// worker: under [`PoweredAccess::AutoPmHold`] they cannot be read safely in the IRQ.
+    classic_fault_read_deferred: AtomicBool,
+    #[pin]
+    classic_auto_pm: Mutex<ClassicAutoPm>,
     classic_last_blamed_qid: AtomicI32,
     classic_last_blamed_gen: AtomicU64,
     classic_last_fault_gen: AtomicU64,
@@ -3646,6 +3711,102 @@ impl Firmware {
         })
     }
 
+    /// The always-on GPU performance state; zero while the GPU is powered off (or unmapped).
+    fn gpu_pstate(&self) -> u32 {
+        if self.sgx_base.is_null() || self.sgx_size < (regs::SGX_CORE_PSTATE + 4) as u64 {
+            return 0;
+        }
+        // SAFETY: bounds checked above; the word stays readable while the GPU is off.
+        let word = unsafe {
+            core::ptr::read_volatile(self.sgx_base.add(regs::SGX_CORE_PSTATE).cast::<u32>())
+        };
+        word & regs::SGX_CORE_PSTATE_MASK
+    }
+
+    /// Turns PMGR automatic PM on once the firmware is ready, under a policy that lets it power
+    /// the GPU off while idle.
+    fn enable_auto_pm(&self) {
+        let mut state = self.classic_auto_pm.lock();
+        match shim::set_auto_pm(self.raw_dev, true) {
+            Ok(()) => state.enabled = true,
+            Err(e) if e == EOPNOTSUPP => {}
+            Err(e) => {
+                if let Some(dev) = self.dev() {
+                    dev_warn!(dev, "PMGR automatic PM not enabled: {:?}\n", e);
+                }
+            }
+        }
+    }
+
+    /// Turns PMGR automatic PM off for good, holding the GPU powered for teardown.
+    fn withdraw_auto_pm(&self) {
+        let mut state = self.classic_auto_pm.lock();
+        state.enabled = false;
+        let _ = shim::set_auto_pm(self.raw_dev, false);
+    }
+
+    /// Holds PMGR automatic PM off, which powers the GPU up and keeps it up. Process context.
+    fn hold_auto_pm(&self) -> AutoPm<AutoPmHold<'_>> {
+        let mut state = self.classic_auto_pm.lock();
+        if !state.enabled {
+            return AutoPm::Off;
+        }
+        if state.holds == 0 {
+            if let Err(e) = shim::set_auto_pm(self.raw_dev, false) {
+                if e != EBUSY {
+                    if let Some(dev) = self.dev() {
+                        dev_warn!(dev, "PMGR automatic PM not held off: {:?}\n", e);
+                    }
+                }
+                return AutoPm::Refused;
+            }
+        }
+        state.holds += 1;
+        AutoPm::Held(AutoPmHold(self))
+    }
+
+    /// Runs `access`, which touches a GPU register that takes an SError while the GPU is
+    /// powered off, with the GPU held powered; `None` while it is off. Process context: the
+    /// [`PoweredAccess::AutoPmHold`] path takes a mutex and waits for PMGR.
+    fn with_gpu_powered<T>(&self, access: impl FnOnce() -> T) -> Option<T> {
+        match self.spec.powered_access() {
+            PoweredAccess::Direct => Some(access()),
+            PoweredAccess::HandoffByte(offset) => self.uat.while_gpu_powered(offset, access),
+            PoweredAccess::AutoPmHold => {
+                read_while_powered(|| self.gpu_pstate(), || self.hold_auto_pm(), access)
+            }
+        }
+    }
+
+    /// The Classic UAT fault registers, `(fault_info, fault_addr)`; `(0, 0)` when unmapped.
+    /// The GPU must be powered.
+    fn classic_read_fault_regs(&self) -> (u64, u64) {
+        if self.sgx_base.is_null() || self.sgx_size <= 0xd8d0 {
+            return (0, 0);
+        }
+        // SAFETY: `sgx_size > 0xd8d0` covers every offset read and written below.
+        unsafe {
+            let read = |off| core::ptr::read_volatile(self.sgx_base.add(off).cast::<u64>());
+            let (i0, a0) = (read(0xd8c0), read(0xd8c8));
+            if i0 != 0 || a0 != 0 || !self.spec.is_sksm_v26b123() {
+                return (i0, a0);
+            }
+            let sel_ptr = self.sgx_base.add(0xd800).cast::<u64>();
+            let saved = core::ptr::read_volatile(sel_ptr);
+            let mut out = (i0, a0);
+            for bank in 0u64..2 {
+                core::ptr::write_volatile(sel_ptr, (saved & !1) | bank);
+                let (fi, fa) = (read(0xd8c0), read(0xd8c8));
+                if fi != 0 || fa != 0 {
+                    out = (fi, fa);
+                    break;
+                }
+            }
+            core::ptr::write_volatile(sel_ptr, saved);
+            out
+        }
+    }
+
     #[inline(always)]
     fn unpause_sleep(&self) {
         self.sleep_paused.store(false, Ordering::Release);
@@ -3809,6 +3970,8 @@ impl Firmware {
                 power_epoch: Instant::now(), classic_recovery_active: AtomicBool::new(false),
                 kick_in_flight: AtomicU32::new(0), classic_last_fault_info: AtomicU64::new(0),
                 classic_last_fault_addr: AtomicU64::new(0),
+                classic_fault_read_deferred: AtomicBool::new(false),
+                classic_auto_pm <- new_mutex!(ClassicAutoPm { enabled: false, holds: 0 }),
                 classic_last_blamed_qid: AtomicI32::new(-1),
                 classic_last_blamed_gen: AtomicU64::new(0),
                 classic_last_fault_gen: AtomicU64::new(0), slot_reg_gen: AtomicU64::new(1),
@@ -4385,14 +4548,29 @@ impl Firmware {
         shim::dsb_sy();
     }
 
-    fn classic_set_generation(&self, gen: u32) {
-        if matches!(self.spec.host_block, HostBlockMode::MultiCluster3) { return; }
-        if self.sgx_base.is_null() || self.sgx_size <= 0x00d6_0004 { return; }
-        // SAFETY: bounds checked above.
-        unsafe {
-            core::ptr::write_volatile(self.sgx_base.add(regs::SGX_SCRATCH_BASE).cast::<u32>(), gen);
+    /// Publishes the device-control generation. Under [`PoweredAccess::AutoPmHold`], once
+    /// automatic PM is on, the GPU is held powered for the write, and `EAGAIN` while it is off
+    /// (stock g16/boot.rs `set_generation`). Before that the bootloader's PMGR state keeps the
+    /// GPU powered. Process context.
+    fn classic_set_generation(&self, gen: u32) -> Result {
+        if matches!(self.spec.host_block, HostBlockMode::MultiCluster3) { return Ok(()); }
+        if self.sgx_base.is_null() || self.sgx_size <= 0x00d6_0004 { return Ok(()); }
+        let write = || {
+            // SAFETY: bounds checked above.
+            unsafe {
+                core::ptr::write_volatile(
+                    self.sgx_base.add(regs::SGX_SCRATCH_BASE).cast::<u32>(), gen,
+                );
+            }
+            shim::dsb_sy();
+        };
+        if self.spec.powered_access() != PoweredAccess::AutoPmHold
+            || !self.classic_auto_pm.lock().enabled
+        {
+            write();
+            return Ok(());
         }
-        shim::dsb_sy();
+        read_while_powered(|| self.gpu_pstate(), || self.hold_auto_pm(), write).ok_or(EAGAIN)
     }
 
     fn boot_classic(&self, topo: &Topology, opp: &OppTable, asc: &IoRegion) -> Result {
@@ -4451,13 +4629,13 @@ impl Firmware {
         let (init_db, recv_db) = if is_ring_hdr {
             (regs::RTKIT_DB_DEVCTL_27_2, regs::RTKIT_DB_G15S_RECV)
         } else { (regs::RTKIT_DB_DEVCTL_INIT, regs::RTKIT_DB_G16G_RECV) };
-        self.classic_set_generation(1);
+        self.classic_set_generation(1)?;
         self.send_classic_devctl_doorbell(rtk, init_db)?;
         self.wait_classic_devctl(ctrl_state, ready_word, 1, true)?;
         self.submit_classic_devctl_rec(
             rtk, ctrl_state, devctl_ring, abi::DEVCTL_IMPORT_GLOBALS, 0,
         )?;
-        let allow_idle = self.spec.has_flag(CHIP_F_IDLE_POWER_OFF);
+        let allow_idle = self.spec.idle_power_off();
         self.classic_write_globals(&[(0x30, u32::from(allow_idle))]);
         self.submit_classic_devctl_rec(
             rtk, ctrl_state, devctl_ring, abi::DEVCTL_IDLE_POWER_OFF, u32::from(allow_idle),
@@ -4481,11 +4659,7 @@ impl Firmware {
             p.ready = true;
         }
         if allow_idle {
-            if let Err(e) = shim::set_auto_pm(self.raw_dev, true) {
-                if let Some(dev) = self.dev() {
-                    dev_warn!(dev, "PMGR automatic PM not enabled: {:?}\n", e);
-                }
-            }
+            self.enable_auto_pm();
         }
         if let Some(dev) = self.dev() {
             dev_info!(dev,
@@ -4581,6 +4755,7 @@ impl Firmware {
         let target = {
             let mut tx = self.classic_tx.lock();
             let slot = (tx.devctl_prod & 0xff) as usize;
+            let next = tx.devctl_prod.wrapping_add(1);
             // SAFETY: `slot < 256` inside 256-slot devctl ring.
             unsafe {
                 let rec = devctl_ring.add(slot);
@@ -4588,12 +4763,16 @@ impl Firmware {
                 core::ptr::write_volatile(&raw mut (*rec).opcode, opcode.to_le());
                 core::ptr::write_volatile(&raw mut (*rec).arg0, arg0.to_le());
                 shim::clean_range(rec.cast::<u8>(), core::mem::size_of::<FwDevctlRec>());
-                tx.devctl_prod = tx.devctl_prod.wrapping_add(1);
-                self.classic_set_generation(tx.devctl_prod);
-                core::ptr::write_volatile(&raw mut (*ctrl_state).producer, tx.devctl_prod.to_le());
+            }
+            // Nothing is posted without the generation: the record stays behind the producer.
+            self.classic_set_generation(next)?;
+            tx.devctl_prod = next;
+            // SAFETY: `ctrl_state` is the live devctl ring state.
+            unsafe {
+                core::ptr::write_volatile(&raw mut (*ctrl_state).producer, next.to_le());
                 shim::clean_range(ctrl_state.cast::<u8>(), core::mem::size_of::<FwRingState>());
             }
-            tx.devctl_prod
+            next
         };
         self.send_classic_devctl_doorbell(rtk, regs::RTKIT_DB_DEVCTL_27_2)?;
         self.wait_classic_devctl(ctrl_state, core::ptr::null_mut(), target, false)
@@ -5144,35 +5323,19 @@ impl Firmware {
                         self.sksm_event7_hardirq(&words, gpu_ts);
                     } else if tag == abi::EVENT_TAG_RESTART {
                         let [w0, w1, w2, w3, ..] = words;
-                        let read_fault = || {
-                            let read = |off| {
-                                core::ptr::read_volatile(self.sgx_base.add(off).cast::<u64>())
-                            };
-                            let (i0, a0) = (read(0xd8c0), read(0xd8c8));
-                            if i0 != 0 || a0 != 0 || !self.spec.is_sksm_v26b123() {
-                                return (i0, a0);
+                        // Holding PMGR automatic PM off takes a mutex and waits for the domain,
+                        // so under `AutoPmHold` the recovery worker reads the registers.
+                        let (finfo, faddr) = match self.spec.powered_access() {
+                            PoweredAccess::Direct => self.classic_read_fault_regs(),
+                            PoweredAccess::HandoffByte(offset) => self
+                                .uat
+                                .while_gpu_powered(offset, || self.classic_read_fault_regs())
+                                .unwrap_or((0, 0)),
+                            PoweredAccess::AutoPmHold => {
+                                self.classic_fault_read_deferred.store(true, Ordering::Release);
+                                (0, 0)
                             }
-                            let sel_ptr = self.sgx_base.add(0xd800).cast::<u64>();
-                            let saved = core::ptr::read_volatile(sel_ptr);
-                            let mut out = (i0, a0);
-                            for bank in 0u64..2 {
-                                core::ptr::write_volatile(sel_ptr, (saved & !1) | bank);
-                                let (fi, fa) = (read(0xd8c0), read(0xd8c8));
-                                if fi != 0 || fa != 0 {
-                                    out = (fi, fa);
-                                    break;
-                                }
-                            }
-                            core::ptr::write_volatile(sel_ptr, saved);
-                            out
                         };
-                        let (finfo, faddr) = if self.sgx_base.is_null() || self.sgx_size <= 0xd8d0 {
-                            (0, 0)
-                        } else if self.spec.has_flag(CHIP_F_IDLE_POWER_OFF) {
-                            self.uat
-                                .while_gpu_powered(CLASSIC_HANDOFF_POWERED, read_fault)
-                                .unwrap_or((0, 0))
-                        } else { read_fault() };
                         if let Some(dev) = self.dev().filter(|_| self.allow_fw_event_log()) {
                             dev_warn!(dev,
                                 "fw event tag={} w=[{:#x},{:#x},{:#x},{:#x}] fault_info={:#x} fault_addr={:#x}\n",
@@ -8054,8 +8217,15 @@ impl Firmware {
 
     fn run_classic_recovery(&self) {
         if self.classic_recovery_active.swap(true, Ordering::AcqRel) { return; }
-        let finfo = self.classic_last_fault_info.swap(0, Ordering::AcqRel);
-        let faddr = self.classic_last_fault_addr.swap(0, Ordering::AcqRel);
+        let mut finfo = self.classic_last_fault_info.swap(0, Ordering::AcqRel);
+        let mut faddr = self.classic_last_fault_addr.swap(0, Ordering::AcqRel);
+        if self.classic_fault_read_deferred.swap(false, Ordering::AcqRel) {
+            (finfo, faddr) =
+                self.with_gpu_powered(|| self.classic_read_fault_regs()).unwrap_or((0, 0));
+            if let Some(dev) = self.dev().filter(|_| self.allow_fw_event_log()) {
+                dev_warn!(dev, "fw event fault_info={:#x} fault_addr={:#x}\n", finfo, faddr);
+            }
+        }
         let blamed_qid = self.classic_last_blamed_qid.swap(-1, Ordering::AcqRel);
         let blamed_gen = self.classic_last_blamed_gen.swap(0, Ordering::AcqRel);
         let fault_gen = self.classic_last_fault_gen.swap(0, Ordering::AcqRel);
@@ -10354,16 +10524,23 @@ impl Firmware {
             shim::rtkit_sleep_return(rtk, cpu)?;
         }
         if self.crashed.load(Ordering::Acquire) != 0 || !self.is_healthy() { return Err(EIO); }
-        if self.spec.has_flag(CHIP_F_IDLE_POWER_OFF) {
+        if self.spec.idle_power_off() {
             let devctl = self.init_store.lock().as_ref()
                 .map(|o| (o.data.pri_ctrl_state, o.data.pri_devctl_ring));
             if let Some((ctrl, ring)) = devctl.filter(|(c, r)| !c.is_null() && !r.is_null()) {
-                if let Err(e) =
-                    self.submit_classic_devctl_rec(rtk, ctrl, ring, abi::DEVCTL_IDLE_POWER_OFF, 1) {
-                    if let Some(dev) = self.dev() {
-                        dev_warn!(
-                            dev, "Stage A: post-sleep idle_power_off re-arm failed: {:?}\n", e,
-                        );
+                let rearm =
+                    self.submit_classic_devctl_rec(rtk, ctrl, ring, abi::DEVCTL_IDLE_POWER_OFF, 1);
+                match rearm {
+                    // EAGAIN: the firmware has powered the GPU off already, so it is armed.
+                    Ok(()) => {}
+                    Err(e) if e == EAGAIN => {}
+                    Err(e) => {
+                        if let Some(dev) = self.dev() {
+                            dev_warn!(
+                                dev, "Stage A: post-sleep idle_power_off re-arm failed: {:?}\n",
+                                e,
+                            );
+                        }
                     }
                 }
             }
@@ -10421,8 +10598,8 @@ impl Firmware {
             fsleep(Delta::from_micros(200));
         }
         /* Phase A: Quiesce GFX first then GFX1 on Classic; reversed on SKSM. */
-        let idle_allowed = self.spec.has_flag(CHIP_F_IDLE_POWER_OFF);
-        if idle_allowed && was_healthy { let _ = shim::set_auto_pm(self.raw_dev, false); }
+        let idle_allowed = self.spec.idle_power_off();
+        if idle_allowed && was_healthy { self.withdraw_auto_pm(); }
         if !pri.is_null() && is_classic && was_healthy && !idle_allowed {
             let devctl = self.init_store.lock().as_ref()
                 .map(|o| (o.data.pri_ctrl_state, o.data.pri_devctl_ring));

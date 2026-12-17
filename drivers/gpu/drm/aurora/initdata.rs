@@ -10,7 +10,7 @@ use crate::abi::{
     FwEventRecord, FwRegmapEntry, FwRingState, FwRoot, FwUatLevel, SksmWorkSlot,
 };
 use crate::chip::{
-    ChipSpec, ClassicLayout, OppTable, Topology, CHIP_F_DUAL_ASC, CHIP_F_IDLE_POWER_OFF, PAGE_MASK,
+    ChipSpec, ClassicLayout, OppTable, Topology, CHIP_F_DUAL_ASC, PAGE_MASK,
     PAGE_SHIFT, PAGE_SIZE,
 };
 use crate::uat::{
@@ -2306,7 +2306,7 @@ pub(crate) fn populate_classic_bundle(
     for &(off, val) in GLOB_FIXED {
         put_u32(glob, c27_glob_off(off, is_g15, cl.globals_tail_shift), val);
     }
-    if spec.has_flag(CHIP_F_IDLE_POWER_OFF) {
+    if spec.idle_power_off() {
         put_u32(glob, c27_glob_off(0x09b8, is_g15, cl.globals_tail_shift), 40);
         put_u32(glob, c27_glob_off(0x09bc, is_g15, cl.globals_tail_shift), 2);
     }
