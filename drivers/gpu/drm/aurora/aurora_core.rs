@@ -5983,6 +5983,31 @@ mod tests {
         );
     }
     #[test]
+    fn test_classic_restart_suspect_compute() {
+        use fence::FwTimes;
+        let (s, e) = (0x1_0000_1000u64, 0x1_0000_1000u64 + fence::COMMAND_TIMESTAMP_HZ);
+        let (ticks, zero) = ([s as u32, (s >> 32) as u32, e as u32, (e >> 32) as u32], [0u32; 4]);
+        let (ran, unrun) = (FwTimes::ClassicCompute(ticks.as_ptr().cast()),
+            FwTimes::ClassicCompute(zero.as_ptr().cast()));
+        let slot = stamp_slot!(3);
+        let (done, sd) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, unrun));
+        let (cancelled, _) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, unrun));
+        let (finished, _) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, ran));
+        let (sampler, _) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, FwTimes::None));
+        let (render, sr) = ok!(slot.push_full(&mut ok!(slot.prepare(false)), None, FwTimes::None));
+        let (queued, _) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, unrun));
+        eqs!(slot.retire_hardirq(sd, 1) => 1, slot.mark_classic_restart() => 4,
+            slot.retire_hardirq(sr, 1) => 4);
+        slot.abort_all(ECANCELED);
+        for (f, err) in [(&done, 0), (&cancelled, ECANCELED.to_errno()), (&finished, 0),
+            (&sampler, ECANCELED.to_errno()), (&render, 0), (&queued, ECANCELED.to_errno())] {
+            checks!(shim::fence_is_signaled(f.raw()));
+            eqs!(shim::fence_error(f.raw()) => err);
+        }
+        let (next, sn) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, unrun));
+        eqs!(slot.retire_hardirq(sn, 1) => 1, shim::fence_error(next.raw()) => 0);
+    }
+    #[test]
     fn test_sksm_event7_decode() {
         use abi::SksmEvent7 as Ev;
         let fault = [1, 2, 0x39, 0x300, 0xffff_fc00, 1];

@@ -8166,6 +8166,13 @@ impl Firmware {
                         restart_counts.1 += kept;
                     }
                 }
+                if is_classic {
+                    /* Firmware may advance cancelled compute stamps at the restart; retire
+                     * what already completed, then only ticks prove the rest ran. */
+                    let slots = self.slots.lock();
+                    Self::retire_all_slots_locked(&slots[..]);
+                    for ent in slots.iter().flatten() { ent.slot.mark_classic_restart(); }
+                }
                 if !is_classic { self.publish_sksm_recovery_targets(); }
                 write_phase(2);
                 let max_ack_ms: u32 = if is_classic { 500 } else { 10_000 };
