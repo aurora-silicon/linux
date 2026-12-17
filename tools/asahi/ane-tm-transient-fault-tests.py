@@ -95,12 +95,35 @@ static int ane_tm_collect_events(struct ane_device *ane, struct ane_request *req
 	(void)ane;
 	if (!req || scenario == 7)	/* 7: the job never posts an event */
 		return 0;
+#ifdef ANE_TM_PIPELINED
+	finished[0] = finished[1] = 1;
+#else
 	*finished = 3;
+#endif
 	return 1;
 }
 static void ane_dart_mask(struct ane_device *ane) { (void)ane; }
 static void ane_dart_unmask(struct ane_device *ane) { (void)ane; }
-static void ane_tm_push_tq(struct ane_device *ane, struct ane_request *req) { (void)ane; (void)req; }
+#ifdef ANE_TM_PIPELINED
+/* ane_tm_submit_fail lives later in the extracted block; the
+ * production file's forward declaration is outside it. */
+static int ane_tm_submit_fail(struct ane_device *ane, struct ane_request *req,
+			      int err, u32 finished);
+static int ane_tm_enqueue(struct ane_device *ane, struct ane_request *req, int slot)
+{
+	(void)ane; (void)req; (void)slot;
+	return 0;
+}
+static void ane_tm_push_tq(struct ane_device *ane, struct ane_request *req, int slot)
+{
+	(void)ane; (void)req; (void)slot;
+}
+#else
+static void ane_tm_push_tq(struct ane_device *ane, struct ane_request *req)
+{
+	(void)ane; (void)req;
+}
+#endif
 #ifdef ANE_DRAIN_TAKES_SCRATCH
 static int ane_dart_drain_fault(struct ane_device *ane, u64 iova,
                                struct ane_dart_scratch *scratch, int *pages)
@@ -261,8 +284,10 @@ def build(text, header, work):
     end = text.index('\n/*\n * Recovery runs', start)
     execute = text[start:end]
     signature = ''
+    if 'int ane_tm_kick(' in execute:
+        signature += '#define ANE_TM_PIPELINED\n'
     if 'ane_dart_drain_fault(ane, fault_iova,' in execute:
-        signature = '#define ANE_DRAIN_TAKES_SCRATCH\n'
+        signature += '#define ANE_DRAIN_TAKES_SCRATCH\n'
     (work / 'tm.c').write_text(signature + HARNESS + helper(header) + execute + MAIN)
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Werror', str(work / 'tm.c'), '-o', str(work / 'tm')], check=True)
     return subprocess.run([str(work / 'tm')], capture_output=True, text=True)
