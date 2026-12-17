@@ -680,9 +680,11 @@ def installed_problem(data, serial):
 
 def fscl_record(data):
     """`data` when it is a comb record wrapping an FSCl image, which is
-    installed as carved. Its layout is checked as far as the extractor checks
-    it: comb, fdrd and secb, then IMG4 and the IM4P's FSCl type, version and
-    payload, read in order. The rest is the enclave's to verify."""
+    installed as carved or read from the Hardware volume. Its layout is checked
+    as far as the extractor checks it: comb, fdrd and secb, then IMG4 and the
+    IM4P's FSCl type, version and payload (with a CALB header in its first 64
+    bytes), plus IM4M and FSCl manifest markers after the IM4P. The rest is
+    the enclave's to verify."""
     der = DER(data)
     identifier, _, start, end = der.whole()
     fields = der.children(start, end, 1)
@@ -693,7 +695,8 @@ def fscl_record(data):
     if len(record) != 2 or der.text(record[0]) != b'fdrd' or record[1][1] != 0x04 or \
             in_order(der, fields[2][3], fields[2][4], 1) != [(0x16, b'secb')]:
         raise Refused('not an fdrd record with a secb')
-    inner = DER(data[record[1][3]:record[1][4]])
+    img4_bytes = data[record[1][3]:record[1][4]]
+    inner = DER(img4_bytes)
     identifier, _, start, end = inner.whole()
     first, im4p = in_order(inner, start, end, 2, values=False)
     if identifier != 0x30 or first != (0x16, b'IMG4') or im4p[0] != 0x30:
@@ -701,6 +704,11 @@ def fscl_record(data):
     kinds = in_order(inner, im4p[1], im4p[2], 4)
     if kinds[:2] != [(0x16, b'IM4P'), (0x16, b'FSCl')] or kinds[2][0] != 0x16 or kinds[3][0] != 0x04:
         raise Refused('not an FSCl calibration')
+    if b'CALB' not in kinds[3][1][:64]:
+        raise Refused('FSCl payload lacks its CALB header')
+    remainder = img4_bytes[im4p[2]:end]
+    if b'IM4M' not in remainder or b'FSCl' not in remainder:
+        raise Refused('IMG4 lacks an FSCl manifest')
     return data
 
 

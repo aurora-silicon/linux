@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import struct
 import subprocess
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -137,7 +136,7 @@ IDENTITY = (CHIP, ECID, SERIAL)
 # FSCl comb records as carved: a full one, and the looser layout the extractor
 # accepts (a secb holding only its name, manifest markers after the IM4P).
 FSCL_RECORDS = [
-    comb(img4(im4p(b'CALB' + bytes(40), b'FSCl'), im4m({b'MANP': {}})), TRUST),
+    comb(img4(im4p(b'CALB' + bytes(40), b'FSCl'), im4m({b'MANP': {}, b'FSCl': {}})), TRUST),
     der(0x30, text(b'comb')
         + der(0x30, text(b'fdrd') + der(0x04, der(0x30, text(b'IMG4') + im4p(b'CALB' + bytes(40), b'FSCl')
                                                 + text(b'IM4M') + text(b'FSCl'))))
@@ -711,29 +710,34 @@ class SetupTests(unittest.TestCase):
                 self.assertEqual(result['files'][0]['source'], 'carved from the iBoot System Container')
 
     def test_fragmented_fscl_in_factory_cache_is_read_via_apfs(self):
-        # Multi-block synthetic FSCl comb record split across non-contiguous APFS
-        # extents: linear raw carving fails on the zeroed gap block, while reading
-        # from the Hardware volume APFS factory cache reassembles it intact.
-        fscl = comb(img4(im4p(b'CALB' + bytes(2 * BS), b'FSCl'), im4m({b'MANP': {}})), TRUST)
+        # Valid multi-block synthetic FSCl comb record (CALB header + IM4M/FSCl
+        # manifest markers): linear carving finds it when contiguous, misses it
+        # when split across non-contiguous APFS extents, and aurora-touchid-setup
+        # installs it directly from the APFS factory cache without calling carve().
+        fscl = comb(img4(im4p(b'CALB' + bytes(2 * BS), b'FSCl'),
+                         im4m({b'MANP': {}, b'FSCl': {}})), TRUST)
         self.assertGreater(len(fscl), 2 * BS)
-        self.image = apfs({f'FSCl-{SENSOR}': fscl, 'HmCA-0': b'unrelated'}, fragment=True)
-        real_extractor = PACKAGE / 'extract-mesa-calibration.py'
-        self.device.write_bytes(self.image)
-        carve_out = self.root / 'carve-check.bin'
-        carve_run = subprocess.run(
-            [sys.executable, str(real_extractor), str(self.device), '--output', str(carve_out)],
-            capture_output=True, text=True,
-        )
-        self.assertNotEqual(carve_run.returncode, 0)
-        self.assertFalse(carve_out.exists())
+        files = {f'FSCl-{SENSOR}': fscl, 'HmCA-0': b'unrelated'}
+        contiguous = apfs(files, fragment=False)
+        fragmented = apfs(files, fragment=True)
 
-        result = self.setup()
+        extractor = load('extract-mesa-calibration.py', 'extract_mesa_calibration_test')
+        self.assertEqual(
+            [contiguous[start:end] for start, end in extractor.find_calibrations(contiguous)],
+            [fscl],
+        )
+        self.assertEqual(extractor.find_calibrations(fragmented), [])
+
+        self.image = fragmented
+        with patch.object(helper, 'carve', side_effect=AssertionError('carve should not be called')):
+            result = self.setup()
         self.assertEqual(result['status'], 'changed')
         self.assertEqual(self.actions(result), {'calibration': 'install'})
         self.assertEqual(result['files'][0]['source'], 'read from the factory records')
         self.assertEqual(self.target.read_bytes(), fscl)
-        # Re-running keeps the installed FSCl record cleanly.
-        again = self.setup()
+        # Re-running keeps the installed FSCl record cleanly without calling carve().
+        with patch.object(helper, 'carve', side_effect=AssertionError('carve should not be called')):
+            again = self.setup()
         self.assertEqual(again['status'], 'ok')
         self.assertEqual(self.actions(again), {'calibration': 'keep'})
 
@@ -748,13 +752,37 @@ class SetupTests(unittest.TestCase):
         self.assertFalse(self.target.exists())
 
     def test_malformed_fscl_in_factory_cache_is_refused(self):
-        self.image = apfs({f'FSCl-{SENSOR}': img4(im4p(b'CALB' + bytes(40), b'FSCl'), im4m({b'MANP': {}}))})
-        self.carved.write_bytes(FSCL_RECORDS[0])
-        result = self.setup()
-        self.assertEqual(result['status'], 'failed')
-        self.assertEqual(self.actions(result), {'calibration': 'fail'})
-        self.assertIn('not a combined record', result['files'][0]['reason'])
-        self.assertFalse(self.target.exists())
+        cases = {
+            'bare image': (img4(im4p(b'CALB' + bytes(40), b'FSCl'),
+                                im4m({b'MANP': {}, b'FSCl': {}})),
+                           'not a combined record'),
+            'missing CALB header': (comb(img4(im4p(b'NOPE' + bytes(40), b'FSCl'),
+                                              im4m({b'MANP': {}, b'FSCl': {}})), TRUST),
+                                    'FSCl payload lacks its CALB header'),
+            'CALB past first 64 bytes': (comb(img4(im4p(bytes(64) + b'CALB', b'FSCl'),
+                                                   im4m({b'MANP': {}, b'FSCl': {}})), TRUST),
+                                         'FSCl payload lacks its CALB header'),
+            'missing FSCl manifest marker': (comb(img4(im4p(b'CALB' + bytes(40), b'FSCl'),
+                                                       im4m({b'MANP': {}})), TRUST),
+                                             'IMG4 lacks an FSCl manifest'),
+            'missing IM4M marker': (der(0x30, text(b'comb')
+                                        + der(0x30, text(b'fdrd')
+                                              + der(0x04, der(0x30, text(b'IMG4')
+                                                              + im4p(b'CALB' + bytes(40), b'FSCl')
+                                                              + text(b'FSCl'))))
+                                        + der(0x30, text(b'secb'))),
+                                    'IMG4 lacks an FSCl manifest'),
+        }
+        for name, (bad, expected_reason) in cases.items():
+            with self.subTest(name):
+                self.target.unlink(missing_ok=True)
+                self.image = apfs({f'FSCl-{SENSOR}': bad})
+                self.carved.write_bytes(FSCL_RECORDS[0])
+                result = self.setup()
+                self.assertEqual(result['status'], 'failed')
+                self.assertEqual(self.actions(result), {'calibration': 'fail'})
+                self.assertIn(expected_reason, result['files'][0]['reason'])
+                self.assertFalse(self.target.exists())
 
     def test_fscl_extractor_reads_the_verified_container_after_path_replacement(self):
         self.image, decoy = FSCL_RECORDS
