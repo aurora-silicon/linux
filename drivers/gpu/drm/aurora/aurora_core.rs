@@ -5348,6 +5348,82 @@ mod tests {
         }
     }
     #[test]
+    fn test_leaf_error_during_signal_check() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence};
+
+        struct LateError(AtomicU32);
+
+        #[vtable]
+        impl FenceOps for LateError {
+            fn get_driver_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr {
+                c"aurora-test"
+            }
+
+            fn get_timeline_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr {
+                c"late-error"
+            }
+
+            fn signaled(self: &FenceObject<Self>) -> bool {
+                if self.0.fetch_sub(1, Ordering::Relaxed) != 1 {
+                    return false;
+                }
+                self.set_error(EIO);
+                true
+            }
+        }
+
+        let ctx = ok!(FenceContexts::new(1, c"aurora-test", kernel::static_lock_class!()));
+        for poll in [1, 2] {
+            let obj = ok!(ctx.new_fence(0, LateError(AtomicU32::new(poll))));
+            let f = Fence::from_fence(&obj);
+            eqs!(shim::fence_leaves(&f, &mut [None]) => None,
+                 shim::fence_error(f.raw()) => EIO.to_errno());
+        }
+    }
+    #[test]
+    fn test_failed_output_with_live_children() {
+        use kernel::dma_fence::RawDmaFence;
+        let slot = stamp_slot!(6);
+        let (child, stamp) = ok!(slot.push(true));
+        let out = ok!(shim::OutFence::new()).defer();
+        shim::out_resolve(&out, &[child.raw()], Some(EIO));
+        checks!(!shim::fence_is_signaled(out.raw()));
+        eqs!(shim::fence_leaves(&out, &mut [None]) => None,
+             slot.retire_hardirq(stamp, 1) => 1,
+             shim::fence_leaves(&out, &mut [None]) => None,
+             shim::fence_error(out.raw()) => EIO.to_errno());
+    }
+    #[test]
+    fn test_large_host_wait_keeps_middle_error() {
+        use kernel::dma_fence::RawDmaFence;
+        let (a, b) = (stamp_slot!(6), stamp_slot!(7));
+        let (mut inputs, mut waits, mut fw) = (KVec::new(), KVec::new(), queue::FwWaits::new());
+        let mut last = [0; 2];
+        for ((slot, count), stamp) in [(&a, 33), (&b, 32)].into_iter().zip(&mut last) {
+            for _ in 0..count {
+                let (f, value) = ok!(slot.push(true));
+                *stamp = value;
+                ok!(inputs.push(f, GFP_KERNEL));
+            }
+        }
+        let mut failed = false;
+        ok!(queue::settle_inputs_max(
+            &mut inputs, &mut waits, &mut failed, 0, None, false, &mut fw, 7, 1,
+        ));
+        checks!(inputs.is_empty(), !failed);
+        eqs!(waits.len() => 65);
+        let mut gate = None;
+        let waiting = ok!(queue::next_wait(&mut gate, &mut waits, &mut failed));
+        eqs!(waiting.raw() => ok!(waits.last()).raw());
+        checks!(a.fail_entry(last[0], EIO));
+        eqs!(b.retire_hardirq(last[1], 1) => 32);
+        checks!(queue::next_wait(&mut gate, &mut waits, &mut failed).is_some(), !failed);
+        eqs!(waits.len() => 33, a.retire_hardirq(last[0], 1) => 33);
+        checks!(queue::next_wait(&mut gate, &mut waits, &mut failed).is_none(),
+                waits.is_empty(), failed);
+    }
+    #[test]
     fn test_out_fence() {
         use kernel::dma_fence::RawDmaFence;
         use shim::{fence_is_signaled as is_sig, fence_leaves as leaves, out_resolve as res};

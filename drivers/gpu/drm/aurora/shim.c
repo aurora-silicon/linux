@@ -1211,7 +1211,11 @@ void aurora_shim_dsb_ld(void) { smp_rmb(); }
 
 bool aurora_shim_fence_is_signaled(struct dma_fence *fence)
 {
-	return fence && dma_fence_is_signaled(fence);
+	if (!fence || !dma_fence_is_signaled(fence))
+		return false;
+	/* Pair with setting SIGNALED_BIT before the caller reads fence->error. */
+	smp_rmb();
+	return true;
 }
 
 #define AURORA_OUT_CHILDREN 8
@@ -2259,6 +2263,7 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 		dma_fence_unwrap_for_each(f, &iter, cur) {
 			u64 b, s;
 			unsigned int i, m;
+			bool signaled;
 
 			if (iter.chain && iter.chain != last_chain) {
 				if (READ_ONCE(iter.chain->error) < 0) {
@@ -2291,23 +2296,39 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 				ret = -ENOSPC;
 				goto err_cleanup;
 			}
+			/* The signaled callback may itself publish an error. */
+			signaled = aurora_shim_fence_is_signaled(f);
 			if (READ_ONCE(f->error) < 0) {
 				dma_fence_put(iter.chain);
 				dma_fence_put(cur);
 				ret = -ECANCELED;
 				goto err_cleanup;
 			}
-			if (dma_fence_is_signaled(f))
+			if (signaled)
 				continue;
 			/* @b is non-zero only for @f itself, a kept fence not resolved. */
 			m = aurora_out_expand(f, sub, &b, &s);
+			/* Resolve can publish an error with otherwise healthy children.
+			 * Check again after taking the snapshot under the output lock.
+			 */
+			if (m && READ_ONCE(f->error) < 0) {
+				while (m)
+					dma_fence_put(sub[--m]);
+				dma_fence_put(iter.chain);
+				dma_fence_put(cur);
+				ret = -ECANCELED;
+				goto err_cleanup;
+			}
 			if (!m) {
 				sub[0] = dma_fence_get(f);
 				m = 1;
 			}
 			for (i = 0; i < m; i++) {
+				bool nested = sub[i] != f && aurora_fence_is_container(sub[i]);
 				int j;
 
+				/* A signaled chain can still contain a failed member. */
+				signaled = !nested && aurora_shim_fence_is_signaled(sub[i]);
 				if (READ_ONCE(sub[i]->error) < 0) {
 					while (i < m)
 						dma_fence_put(sub[i++]);
@@ -2316,7 +2337,7 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 					ret = -ECANCELED;
 					goto err_cleanup;
 				}
-				if (sub[i] != f && aurora_fence_is_container(sub[i])) {
+				if (nested) {
 					if (sp >= AURORA_FENCE_STACK_MAX) {
 						while (i < m)
 							dma_fence_put(sub[i++]);
@@ -2328,7 +2349,7 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 					stack[sp++] = sub[i];
 					continue;
 				}
-				if (dma_fence_is_signaled(sub[i])) {
+				if (signaled) {
 					dma_fence_put(sub[i]);
 					continue;
 				}
