@@ -3137,16 +3137,13 @@ err:
 }
 
 /*
- * The J713 and T8152 (J804) loaders describe the boot framebuffer only as a
- * simple-framebuffer node; their display subsystem has no "framebuffer" memory
- * region.  Take the aperture from the single available simple-framebuffer.
+ * When the display subsystem has no "framebuffer" memory region, the boot
+ * loader described the boot framebuffer only as a simple-framebuffer node;
+ * take the aperture from that single available simple-framebuffer.
  */
 static bool apple_boot_fb_only(struct device *dev)
 {
-	return (of_device_is_compatible(dev->of_node, "apple,t8132-display-subsystem") ||
-		of_device_is_compatible(dev->of_node, "apple,t8132-display-diagnostics") ||
-		of_device_is_compatible(dev->of_node, "apple,t8152-display-subsystem")) &&
-	       of_property_match_string(dev->of_node, "memory-region-names",
+	return of_property_match_string(dev->of_node, "memory-region-names",
 					"framebuffer") < 0;
 }
 
@@ -3777,6 +3774,7 @@ static const struct of_device_id of_match[] = {
 	{ .compatible = "apple,t6030-display-subsystem" },
 	{ .compatible = "apple,t8122-display-subsystem" },
 	{ .compatible = "apple,t6031-display-subsystem" },
+	{ .compatible = "apple,t6034-display-subsystem" },
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
 	{ .compatible = "apple,t8132-display-subsystem" },
 	/* Accept the qualified handoff emitted by the existing boot loader. */
@@ -4069,6 +4067,7 @@ static struct platform_driver apple_platform_driver = {
 #ifdef CONFIG_PM_SLEEP
 		.pm = &apple_platform_pm_ops,
 #endif
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe		= apple_platform_probe,
 	.remove		= apple_platform_remove,

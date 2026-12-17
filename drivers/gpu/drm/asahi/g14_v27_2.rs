@@ -194,43 +194,12 @@ impl FirmwareWait {
     }
 }
 
-#[cfg(any(CONFIG_APPLE_PMGR_MISC = "y", all(CONFIG_APPLE_PMGR_MISC = "m", MODULE)))]
-unsafe extern "C" {
-    fn apple_pmgr_gpu_tracking_start();
-    fn apple_pmgr_gpu_tracking_stop();
-    fn apple_pmgr_gpu_busy_get() -> kernel::ffi::c_int;
-    fn apple_pmgr_gpu_busy_put();
-}
-
-fn pmgr_gpu_tracking_start() {
-    #[cfg(any(CONFIG_APPLE_PMGR_MISC = "y", all(CONFIG_APPLE_PMGR_MISC = "m", MODULE)))]
-    // SAFETY: Exported symbol from reachable apple-pmgr-misc with no pointer arguments.
-    unsafe { apple_pmgr_gpu_tracking_start() };
-}
-
-fn pmgr_gpu_tracking_stop() {
-    #[cfg(any(CONFIG_APPLE_PMGR_MISC = "y", all(CONFIG_APPLE_PMGR_MISC = "m", MODULE)))]
-    // SAFETY: Matches `pmgr_gpu_tracking_start`.
-    unsafe { apple_pmgr_gpu_tracking_stop() };
-}
-
-fn pmgr_gpu_busy_get() -> Result {
-    #[cfg(any(CONFIG_APPLE_PMGR_MISC = "y", all(CONFIG_APPLE_PMGR_MISC = "m", MODULE)))]
-    {
-        // SAFETY: Exported symbol from reachable apple-pmgr-misc; lock order is state -> pmgr_misc.
-        let ret = unsafe { apple_pmgr_gpu_busy_get() };
-        if ret < 0 {
-            return Err(Error::from_errno(ret));
-        }
-    }
-    Ok(())
-}
-
-fn pmgr_gpu_busy_put() {
-    #[cfg(any(CONFIG_APPLE_PMGR_MISC = "y", all(CONFIG_APPLE_PMGR_MISC = "m", MODULE)))]
-    // SAFETY: Matches `pmgr_gpu_busy_get`.
-    unsafe { apple_pmgr_gpu_busy_put() };
-}
+use crate::pmgr::{
+    pmgr_gpu_busy_get,
+    pmgr_gpu_busy_put,
+    pmgr_gpu_tracking_start,
+    pmgr_gpu_tracking_stop,
+};
 
 extern "C" {
     fn asahi_clpc_gpu_get(dev: *mut core::ffi::c_void, out: *mut *mut core::ffi::c_void)

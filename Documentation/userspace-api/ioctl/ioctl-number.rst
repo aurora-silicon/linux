@@ -387,6 +387,8 @@ Code  Seq#    Include File                                             Comments
 0xB9  00-0F  uapi/linux/aurora_attest.h                                Aurora attestation driver
 0xBA  00-0F  uapi/linux/liveupdate.h                                   Pasha Tatashin
                                                                        <mailto:pasha.tatashin@soleen.com>
+0xBB  00-0F  uapi/linux/capture_privacy.h                              Capture privacy indicator theming
+                                                                       <mailto:linux-kernel@vger.kernel.org>
 0xC0  00-0F  linux/usb/iowarrior.h
 0xCA  00-0F  uapi/misc/cxl.h                                           Dead since 6.15
 0xCA  10-2F  uapi/misc/ocxl.h
