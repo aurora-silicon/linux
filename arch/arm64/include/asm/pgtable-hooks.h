@@ -698,7 +698,7 @@ static __always_inline void
 arm64_pgtable_cache_read_stats(struct arm64_pgtable_cache_stats *out)
 {
 	if (out)
-		memset(out, 0, sizeof(*out));
+		*out = (struct arm64_pgtable_cache_stats){};
 }
 
 static __always_inline void __arm64_pgtable_clear_batch(ptval_t *slot,
