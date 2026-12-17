@@ -919,7 +919,7 @@ static void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake)
 			s->ext_dark_owed = true;
 		return;
 	}
-	if (s && wake)
+	if (s)
 		s->ext_dark_owed = false;
 	dcp_fabric_sleep_done(dcp);
 	hdmi = dcp_v27_hdmi_replug(dcp, s && s->phase == V27_FAILED);
@@ -1445,7 +1445,8 @@ static int dcp_v27_reopen_live(struct apple_dcp *dcp)
 	mutex_unlock(&dcp->iomfb.lock);
 	if (s->paused)
 		iomfb_pause_presentation(dcp, false);
-	if (READ_ONCE(dcp->v27_keep_mode) && !READ_ONCE(dcp->v27_dpms_was_soft_off))
+	if (!pm_dark_wake() &&
+	    READ_ONCE(dcp->v27_keep_mode) && !READ_ONCE(dcp->v27_dpms_was_soft_off))
 		iomfb_v27_wake_present(dcp);
 	if (s->workers_disabled) {
 		if (dcp->rate_retry_initialized)
@@ -1459,7 +1460,8 @@ static int dcp_v27_reopen_live(struct apple_dcp *dcp)
 	s->phase = V27_LIVE;
 	WRITE_ONCE(dcp->s2r_fw_down, false);
 	dcp_s2r_put_darts(dcp);
-	dcp->brightness.update = true;
+	if (!pm_dark_wake())
+		dcp->brightness.update = true;
 	dcp_v27_sleep_invalidate(dcp);
 	return 0;
 }

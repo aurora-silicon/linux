@@ -162,6 +162,7 @@ struct macsmc_hwmon_fans {
 	 * OS only while this key is 1. Zero if the SMC has no such key.
 	 */
 	smc_key unlock_key;
+	bool unlock_readable;
 	bool unlocked;
 	/* Owned fans, including pending releases. */
 	u32 manual;
@@ -511,12 +512,12 @@ static bool macsmc_hwmon_fans_active(struct macsmc_hwmon *hwmon)
 	return false;
 }
 
-/* Clear the unlock and verify every mode before forgetting any failed AUTO. */
+/* Clear the unlock and verify firmware ownership before forgetting failed AUTO. */
 static int macsmc_hwmon_fans_relock(struct macsmc_hwmon *hwmon)
 {
 	unsigned long timeout;
 	u32 i;
-	u8 mode;
+	u8 val;
 	int ret;
 
 	ret = apple_smc_write_u8(hwmon->smc, hwmon->fan.unlock_key, 0);
@@ -526,20 +527,38 @@ static int macsmc_hwmon_fans_relock(struct macsmc_hwmon *hwmon)
 	}
 
 	timeout = jiffies + msecs_to_jiffies(MACSMC_FAN_MODE_TIMEOUT_MS);
+	if (hwmon->fan.unlock_readable) {
+		for (;;) {
+			ret = apple_smc_read_u8(hwmon->smc, hwmon->fan.unlock_key, &val);
+			if (ret)
+				return ret;
+			if (!val)
+				break;
+			if (time_after(jiffies, timeout)) {
+				dev_warn(hwmon->dev, "fan unlock stays %u after release\n",
+					 val);
+				return -ETIMEDOUT;
+			}
+			msleep(MACSMC_FAN_MODE_POLL_MS);
+		}
+	}
+
 	for (i = 0; i < hwmon->fan.count; i++) {
 		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
 
-		if (!fan->mode.macsmc_key)
+		if (!fan->mode.macsmc_key ||
+		    !(fan->mode.info.flags & APPLE_SMC_READABLE))
 			continue;
 		for (;;) {
-			ret = macsmc_hwmon_fan_read_mode(hwmon, fan, &mode);
+			ret = macsmc_hwmon_fan_read_mode(hwmon, fan, &val);
 			if (ret)
 				return ret;
-			if (mode == MACSMC_FAN_MODE_SYSTEM)
+			if (val == MACSMC_FAN_MODE_SYSTEM ||
+			    val == MACSMC_FAN_MODE_AUTO)
 				break;
 			if (time_after(jiffies, timeout)) {
 				dev_warn(hwmon->dev, "%s stays in mode %u after release\n",
-					 fan->label, mode);
+					 fan->label, val);
 				return -ETIMEDOUT;
 			}
 			msleep(MACSMC_FAN_MODE_POLL_MS);
@@ -576,6 +595,20 @@ static int macsmc_hwmon_fan_set_auto(struct macsmc_hwmon *hwmon,
 
 	if (!fan->manual)
 		return 0;
+
+	/*
+	 * Firmware can return a manual fan to SYSTEM on its own. Writing AUTO
+	 * while in SYSTEM is refused with -EIO; recognize firmware ownership
+	 * and drop ours so relock can still run. When mode reads AUTO, still
+	 * write AUTO in case a just-written MANUAL transition has not latched
+	 * in readback yet.
+	 */
+	if ((fan->mode.info.flags & APPLE_SMC_READABLE) &&
+	    !macsmc_hwmon_fan_read_mode(hwmon, fan, &mode) &&
+	    mode == MACSMC_FAN_MODE_SYSTEM) {
+		macsmc_hwmon_fan_released(hwmon, fan);
+		return 0;
+	}
 
 	ret = macsmc_hwmon_write_key(hwmon->smc, &fan->mode, MACSMC_FAN_MODE_AUTO);
 	/* A lost reply means neither manual mode nor a guard hold is certain. */
@@ -637,38 +670,49 @@ static int macsmc_hwmon_fan_manual(struct macsmc_hwmon *hwmon,
 		if (ret)
 			return ret;
 	}
-	if (fan->manual)
-		return 0;
 
 	/* Older firmware may expose a write-only mode key. */
-	if (!(fan->mode.info.flags & APPLE_SMC_READABLE))
+	if (!(fan->mode.info.flags & APPLE_SMC_READABLE)) {
+		if (fan->manual)
+			return 0;
 		goto set_manual;
+	}
 
-	/* Do not send a mode write the firmware is known to refuse. */
+	/*
+	 * Verify the live mode even when fan->manual is set: firmware can
+	 * reclaim a fan to AUTO or SYSTEM on its own, and writing F*Tg while
+	 * not in MANUAL is silently ignored by the SMC.
+	 */
 	ret = macsmc_hwmon_fan_read_mode(hwmon, fan, &mode);
 	if (ret)
 		return ret;
+
+	if (fan->manual) {
+		if (mode == MACSMC_FAN_MODE_MANUAL)
+			return 0;
+		macsmc_hwmon_fan_released(hwmon, fan);
+	}
 
 	if (mode == MACSMC_FAN_MODE_SYSTEM) {
 		if (!hwmon->fan.unlock_key)
 			return -EOPNOTSUPP;
 
 		/*
-		 * Re-unlock when no request is active so a relock that wrote
-		 * 0 but failed readback does not wait on a locked SMC.
+		 * Always assert the unlock key when the fan reads SYSTEM:
+		 * firmware may have relocked on its own, or a prior relock
+		 * may have written 0 and failed readback, even if unlocked
+		 * or another fan's cached manual flag is still set.
 		 */
-		if (!hwmon->fan.unlocked || !macsmc_hwmon_fans_active(hwmon)) {
-			ret = apple_smc_write_u8(hwmon->smc, hwmon->fan.unlock_key, 1);
-			if (ret < 0) {
-				/* A posted unlock still needs a verified release. */
-				if (ret == -ETIMEDOUT)
-					hwmon->fan.unlocked = true;
-				else
-					apple_smc_write_u8(hwmon->smc, hwmon->fan.unlock_key, 0);
-				return ret;
-			}
-			hwmon->fan.unlocked = true;
+		ret = apple_smc_write_u8(hwmon->smc, hwmon->fan.unlock_key, 1);
+		if (ret < 0) {
+			/* A posted unlock still needs a verified release. */
+			if (ret == -ETIMEDOUT)
+				hwmon->fan.unlocked = true;
+			else if (!macsmc_hwmon_fans_active(hwmon))
+				apple_smc_write_u8(hwmon->smc, hwmon->fan.unlock_key, 0);
+			return ret;
 		}
+		hwmon->fan.unlocked = true;
 
 		timeout = jiffies + msecs_to_jiffies(MACSMC_FAN_MODE_TIMEOUT_MS);
 		for (;;) {
@@ -1724,7 +1768,7 @@ static int macsmc_hwmon_discover_temperatures(struct macsmc_hwmon *hwmon)
 	struct macsmc_hwmon_sensor *sensor;
 	struct apple_smc_key_info info;
 	smc_key key, previous = 0;
-	u32 i;
+	u32 i, lo, hi;
 	int ret;
 
 	if (!of_property_read_bool(hwmon->dev->of_node, "apple,discover-temperatures"))
@@ -1746,16 +1790,43 @@ static int macsmc_hwmon_discover_temperatures(struct macsmc_hwmon *hwmon)
 	if (!hwmon->temp.sensors)
 		return -ENOMEM;
 
-	for (i = 0; i < smc->key_count; i++) {
+	/*
+	 * SMC key tables are strictly sorted by FourCC; binary-search for the
+	 * first key with leading byte >= 'T' instead of reading every earlier
+	 * key synchronously over the SMC mailbox.
+	 */
+	lo = 0;
+	hi = smc->key_count;
+	while (lo < hi) {
+		u32 mid = lo + (hi - lo) / 2;
+
+		ret = apple_smc_get_key_by_index(smc, mid, &key);
+		if (ret < 0)
+			return ret;
+		if ((key >> 24) < 'T')
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+
+	if (lo > 0) {
+		ret = apple_smc_get_key_by_index(smc, lo - 1, &previous);
+		if (ret < 0)
+			return ret;
+		if ((previous >> 24) >= 'T')
+			return -EINVAL;
+	}
+
+	for (i = lo; i < smc->key_count; i++) {
 		ret = apple_smc_get_key_by_index(smc, i, &key);
 		if (ret < 0)
 			return ret;
 		/* SMC key tables are strictly ordered; reject duplicates as well. */
-		if (i && key <= previous)
+		if ((i > lo || lo > 0) && key <= previous)
 			return -EINVAL;
 		previous = key;
 		if ((key >> 24) < 'T')
-			continue;
+			return -EINVAL;
 		if ((key >> 24) > 'T')
 			break;
 
@@ -3030,8 +3101,10 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 
 		if (!apple_smc_get_key_info(smc, SMC_KEY(Ftst), &info) &&
 		    info.type_code == __SMC_KEY('u', 'i', '8', ' ') &&
-		    (info.flags & APPLE_SMC_WRITABLE))
+		    (info.flags & APPLE_SMC_WRITABLE)) {
 			hwmon->fan.unlock_key = SMC_KEY(Ftst);
+			hwmon->fan.unlock_readable = !!(info.flags & APPLE_SMC_READABLE);
+		}
 
 		/* Runs after the hwmon device is gone, so no write races it. */
 		ret = devm_add_action_or_reset(&pdev->dev,
@@ -3061,6 +3134,8 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	ret = macsmc_hwmon_cpu_owner_init(hwmon);
 	if (ret)
 		return ret;
+
+	device_enable_async_suspend(hwmon->dev);
 
 	dev_dbg(hwmon->dev, "Registered SMC hwmon device. Sensors:\n");
 	dev_dbg(hwmon->dev,
@@ -3121,6 +3196,7 @@ static struct platform_driver macsmc_hwmon_driver = {
 	.driver = {
 		.name = "macsmc-hwmon",
 		.of_match_table = macsmc_hwmon_of_table,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 		.pm = pm_sleep_ptr(&macsmc_hwmon_pm_ops),
 	},
 };
