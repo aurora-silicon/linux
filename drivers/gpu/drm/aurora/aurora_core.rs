@@ -4359,6 +4359,29 @@ mod tests {
             !inline(false, false, false));
     }
 
+    #[test] fn test_classic_cached_pair_trim() {
+        use fw::{cached_pair_step as step, CachedPairStep::*, CLASSIC_RENDER_TRIM_IDLE as TRIM};
+        use kernel::time::Delta;
+        use vm::CLASSIC_REINIT_IDLE as REINIT;
+        let ms = Delta::from_millis;
+        let clean = |idle: i64| Some((0u64, ms(idle)));
+        let dirty = |idle: Delta| Some((7u64, idle));
+        eqs!(TRIM => ms(5000), step(&[], true) => Wait(None),
+            step(&[None, None], true) => Wait(None),
+            step(&[clean(60_000)], true) => Wait(None),
+            step(&[None, clean(60_000)], true) => Wait(None),
+            step(&[clean(0), clean(4000)], true) => Wait(Some(ms(1000))),
+            step(&[clean(0), clean(5000)], true) => Trim(1),
+            step(&[clean(9000), None, clean(6000), clean(7000)], true) => Trim(2),
+            step(&[clean(0), clean(6000)], false) => Wait(Some(TRIM)),
+            step(&[clean(0), clean(1000)], false) => Wait(Some(ms(4000))),
+            step(&[dirty(ms(0))], true) => Wait(Some(REINIT)),
+            step(&[dirty(REINIT)], false) => Scrub(0),
+            step(&[dirty(TRIM), clean(9000)], true) => Scrub(0),
+            step(&[clean(0), clean(9000), dirty(REINIT)], true) => Scrub(2),
+            step(&[dirty(REINIT - ms(1)), clean(0), clean(4999)], true) => Wait(Some(ms(1))));
+    }
+
     #[test] fn test_classic_kick_during_preparation() {
         use core::sync::atomic::{AtomicBool, Ordering};
         use vm::{kick_lease, prepare_unlocked};
@@ -6091,6 +6114,32 @@ mod tests {
             slot.retire_hardirq(last, 1) => 2, usage.ns(ENGINE_COMPUTE) => 2_000_000_000,
             usage.ns(ENGINE_TILING) => 1_000_000_000, usage.ns(ENGINE_RENDER) => 3_000_000_000,
         );
+    }
+    #[test]
+    fn test_classic_restart_suspect_compute() {
+        use fence::FwTimes;
+        use kernel::dma_fence::RawDmaFence;
+        let (s, e) = (0x1_0000_1000u64, 0x1_0000_1000u64 + fence::COMMAND_TIMESTAMP_HZ);
+        let (ticks, zero) = ([s as u32, (s >> 32) as u32, e as u32, (e >> 32) as u32], [0u32; 4]);
+        let (ran, unrun) = (FwTimes::ClassicCompute(ticks.as_ptr().cast()),
+            FwTimes::ClassicCompute(zero.as_ptr().cast()));
+        let slot = stamp_slot!(3);
+        let (done, sd) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, unrun));
+        let (cancelled, _) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, unrun));
+        let (finished, _) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, ran));
+        let (sampler, _) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, FwTimes::None));
+        let (render, sr) = ok!(slot.push_full(&mut ok!(slot.prepare(false)), None, FwTimes::None));
+        let (queued, _) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, unrun));
+        eqs!(slot.retire_hardirq(sd, 1) => 1, slot.mark_classic_restart() => 4,
+            slot.retire_hardirq(sr, 1) => 4);
+        slot.abort_all(ECANCELED);
+        for (f, err) in [(&done, 0), (&cancelled, ECANCELED.to_errno()), (&finished, 0),
+            (&sampler, ECANCELED.to_errno()), (&render, 0), (&queued, ECANCELED.to_errno())] {
+            checks!(shim::fence_is_signaled(f.raw()));
+            eqs!(shim::fence_error(f.raw()) => err);
+        }
+        let (next, sn) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, unrun));
+        eqs!(slot.retire_hardirq(sn, 1) => 1, shim::fence_error(next.raw()) => 0);
     }
     #[test]
     fn test_sksm_event7_decode() {

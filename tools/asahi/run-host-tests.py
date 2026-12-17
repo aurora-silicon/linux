@@ -508,6 +508,9 @@ ASAHI_TESTS = {
     'mic-indicator-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('drop-hpai', 'drop-lpai', 'ungated-lp-ring', 'drop-notch-hpai', 'drop-notch-camera',
                                                    'led-on-neo', 'drop-notch-led'), out('--output') + ['--dtc', '{dtc}']),
+    'capture-privacy-v3-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-alpha-floor', 'drop-contrast-check', 'drop-size-floor',
+                                   'drop-bounds-check', 'drop-sprite-ctm-check'), out()),
     'aop-bootargs-tests.py': [([], PASS)],
     # 24dc422773c9 registers another child device for each repeated service announcement.
     'aop-service-tests.py': [([], PASS),
@@ -1462,6 +1465,8 @@ ASAHI_TESTS = {
                                    'restore-perst-high-while-unpowered',
                                    'pre-commit-port-quiesce',
                                    'quiesce-after-perst',
+                                   'wrong-s2r-pme-turn-off-offset',
+                                   'wrong-t8152-pme-turn-off-offset',
                                    'wrong-pme-turn-off-offset',
                                    'drop-t8103-s2r-noirq'), []),
     'pciec-policy-tests.py': [(out(), PASS)],
