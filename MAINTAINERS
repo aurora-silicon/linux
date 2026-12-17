@@ -4614,6 +4614,13 @@ F:	tools/asahi-m3/
 F:	tools/asahi/
 F:	tools/aurora-m3/
 
+AURORA ATTESTATION DRIVER
+M:	Erik Bourget <erik@ebourget.net>
+M:	František Balázsy <frantisekbalazsy@gmail.com>
+S:	Maintained
+F:	drivers/soc/apple/aurora-attest*
+F:	include/uapi/linux/aurora_attest.h
+
 AURORA DISPLAY NOTIFIER
 M:	Ryan Murray <ryan@aurorasilicon.org>
 S:	Maintained

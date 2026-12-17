@@ -2,7 +2,9 @@
 #ifndef __LINUX_APPLE_GL2_FTPM_H
 #define __LINUX_APPLE_GL2_FTPM_H
 
+#include <linux/atomic.h>
 #include <linux/errno.h>
+#include <linux/of.h>
 #include <linux/types.h>
 
 /*
@@ -123,6 +125,24 @@ struct apple_gl2_ret {
 	u64 val;
 };
 
+/*
+ * One-shot latch for gating userspace SEP DAK attestation based on firmware
+ * device-tree presence of the fTPM carveout node (independent of runtime driver
+ * activation, probe success, or auto_init). State encoding: 0 = unprobed,
+ * 1 = open (absent), 2 = gated (present).
+ */
+static inline bool apple_gl2_ftpm_dak_gate_check(atomic_t *cached,
+						 bool (*dt_present)(void))
+{
+	int v = atomic_read(cached);
+
+	if (likely(v))
+		return v == 2;
+	v = dt_present() ? 2 : 1;
+	atomic_cmpxchg(cached, 0, v);
+	return atomic_read(cached) == 2;
+}
+
 #ifdef CONFIG_TCG_APPLE_GL2_FTPM
 struct apple_gl2_ret apple_gl2_genter(u64 x0, u64 x1, u64 x2,
 				      u64 x3, u64 x4, u64 x5);
@@ -136,6 +156,18 @@ void apple_gl2_gxf_hold_enable(void);
 void apple_gl2_gxf_release_enable(void);
 void apple_gl2_set_gxf_armed(void);
 bool apple_gl2_is_gxf_armed(void);
+bool apple_gl2_ftpm_dt_present(void);
+bool apple_gl2_ftpm_active(void);
+int apple_gl2_ftpm_attest_quote(const u8 nonce[32],
+				struct gl2_ftpm_attest_reply *out);
+void apple_gl2_ftpm_register_sep_attest(void *ctx,
+					int (*fn)(void *ctx,
+						  const u8 digest[32],
+						  u8 *out_der, size_t cap,
+						  size_t *out_len));
+void apple_gl2_ftpm_unregister_sep_attest(void *ctx);
+int apple_gl2_ftpm_sep_attest_dak(const u8 digest[32], u8 *out_der,
+				  size_t cap, size_t *out_len);
 #else
 static inline struct apple_gl2_ret apple_gl2_call(u64 op, u64 a0, u64 a1,
 						  u64 a2, u64 a3, u64 a4)
@@ -151,6 +183,45 @@ static inline unsigned long apple_gl2_get_va_base(void)
 static inline bool apple_gl2_is_gxf_armed(void)
 {
 	return false;
+}
+
+static inline bool apple_gl2_ftpm_dt_present(void)
+{
+	struct device_node *np =
+		of_find_compatible_node(NULL, NULL, "aurora,gl2-ftpm-v1");
+
+	of_node_put(np);
+	return np;
+}
+
+static inline bool apple_gl2_ftpm_active(void)
+{
+	return false;
+}
+
+static inline int apple_gl2_ftpm_attest_quote(const u8 nonce[32],
+					      struct gl2_ftpm_attest_reply *out)
+{
+	return -ENODEV;
+}
+
+static inline void
+apple_gl2_ftpm_register_sep_attest(void *ctx,
+				   int (*fn)(void *ctx, const u8 digest[32],
+					     u8 *out_der, size_t cap,
+					     size_t *out_len))
+{
+}
+
+static inline void apple_gl2_ftpm_unregister_sep_attest(void *ctx)
+{
+}
+
+static inline int apple_gl2_ftpm_sep_attest_dak(const u8 digest[32],
+						u8 *out_der, size_t cap,
+						size_t *out_len)
+{
+	return -ENODEV;
 }
 #endif
 

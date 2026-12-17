@@ -98,6 +98,78 @@ struct gl2_ftpm_priv {
 };
 
 static struct gl2_ftpm_priv *gl2_ftpm_global;
+static DEFINE_MUTEX(gl2_sep_cb_lock);
+static void *gl2_sep_cb_ctx;
+static int (*gl2_sep_cb_fn)(void *ctx, const u8 digest[32],
+			    u8 *out_der, size_t cap, size_t *out_len);
+
+static bool gl2_ftpm_probe_dt(void)
+{
+	struct device_node *np =
+		of_find_compatible_node(NULL, NULL, "aurora,gl2-ftpm-v1");
+
+	of_node_put(np);
+	return np;
+}
+
+bool apple_gl2_ftpm_dt_present(void)
+{
+	static atomic_t cached = ATOMIC_INIT(0);
+
+	return apple_gl2_ftpm_dak_gate_check(&cached, gl2_ftpm_probe_dt);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ftpm_dt_present);
+
+bool apple_gl2_ftpm_active(void)
+{
+	struct gl2_ftpm_priv *priv = READ_ONCE(gl2_ftpm_global);
+
+	return priv && READ_ONCE(priv->active);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ftpm_active);
+
+void apple_gl2_ftpm_register_sep_attest(void *ctx,
+					int (*fn)(void *ctx,
+						  const u8 digest[32],
+						  u8 *out_der, size_t cap,
+						  size_t *out_len))
+{
+	mutex_lock(&gl2_sep_cb_lock);
+	gl2_sep_cb_ctx = ctx;
+	gl2_sep_cb_fn = fn;
+	mutex_unlock(&gl2_sep_cb_lock);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ftpm_register_sep_attest);
+
+void apple_gl2_ftpm_unregister_sep_attest(void *ctx)
+{
+	mutex_lock(&gl2_sep_cb_lock);
+	if (gl2_sep_cb_ctx == ctx) {
+		gl2_sep_cb_ctx = NULL;
+		gl2_sep_cb_fn = NULL;
+	}
+	mutex_unlock(&gl2_sep_cb_lock);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ftpm_unregister_sep_attest);
+
+int apple_gl2_ftpm_sep_attest_dak(const u8 digest[32], u8 *out_der,
+				  size_t cap, size_t *out_len)
+{
+	int rc;
+
+	if (!digest || !out_der || !out_len || cap == 0)
+		return -EINVAL;
+
+	mutex_lock(&gl2_sep_cb_lock);
+	if (!gl2_sep_cb_fn) {
+		mutex_unlock(&gl2_sep_cb_lock);
+		return -ENODEV;
+	}
+	rc = gl2_sep_cb_fn(gl2_sep_cb_ctx, digest, out_der, cap, out_len);
+	mutex_unlock(&gl2_sep_cb_lock);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ftpm_sep_attest_dak);
 
 static DEFINE_STATIC_KEY_FALSE(apple_gl2_gxf_armed);
 static bool apple_gl2_gxf_armed_flag;
@@ -637,6 +709,54 @@ static bool gl2_ftpm_has_attestation(const struct gl2_ftpm_ro_view *ro)
 	       ro->attest_version == GL2_FTPM_ATTEST_VERSION;
 }
 
+static int gl2_ftpm_do_attest_quote(struct gl2_ftpm_priv *priv,
+				    const u8 nonce[GL2_FTPM_SHA256_SIZE],
+				    struct gl2_ftpm_attest_reply *out)
+{
+	s64 rc;
+
+	lockdep_assert_held(&priv->lock);
+
+	memcpy(priv->mbox->cmd_buf, nonce, GL2_FTPM_SHA256_SIZE);
+	priv->mbox->cmd_len = GL2_FTPM_SHA256_SIZE;
+	rc = gl2_ftpm_call(GL2_FTPM_OP_ATTEST_QUOTE, 0, 0, 0);
+	if (rc == sizeof(*out)) {
+		memcpy(out, priv->mbox->resp_buf, sizeof(*out));
+		rc = 0;
+	} else if (rc >= 0) {
+		rc = -EPROTO;
+	}
+	memzero_explicit(priv->mbox->cmd_buf, GL2_FTPM_SHA256_SIZE);
+	if (rc)
+		return (int)rc;
+
+	/* extraData follows the header and SHA-256 qualified name. */
+	if (out->magic != GL2_FTPM_ATTEST_MAGIC ||
+	    out->version != GL2_FTPM_ATTEST_VERSION ||
+	    get_unaligned_be16(out->tpms + 42) != GL2_FTPM_SHA256_SIZE ||
+	    memcmp(out->tpms + 44, nonce, GL2_FTPM_SHA256_SIZE))
+		return -EPROTO;
+
+	return 0;
+}
+
+int apple_gl2_ftpm_attest_quote(const u8 nonce[32],
+				struct gl2_ftpm_attest_reply *out)
+{
+	struct gl2_ftpm_priv *priv = READ_ONCE(gl2_ftpm_global);
+
+	if (!priv || !READ_ONCE(priv->active))
+		return -ENODEV;
+	if (!gl2_ftpm_has_attestation(priv->ro))
+		return -EOPNOTSUPP;
+	if (!nonce || !out || !memchr_inv(nonce, 0, GL2_FTPM_SHA256_SIZE))
+		return -EINVAL;
+
+	guard(mutex)(&priv->lock);
+	return gl2_ftpm_do_attest_quote(priv, nonce, out);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ftpm_attest_quote);
+
 /*
  * Aura emits one SHA-256 bank and tagged boot events. Check record
  * boundaries before passing the snapshot to the generic TPM2 iterator.
@@ -823,8 +943,7 @@ static ssize_t quote_show(struct device *dev, struct device_attribute *attr,
 	struct gl2_ftpm_priv *priv = dev_get_drvdata(dev);
 	struct gl2_ftpm_attest_reply q;
 	const size_t n = sizeof(priv->quote_nonce);
-	int pos;
-	s64 rc;
+	int pos, rc;
 
 	if (!READ_ONCE(priv->active))
 		return -ENODEV;
@@ -834,16 +953,9 @@ static ssize_t quote_show(struct device *dev, struct device_attribute *attr,
 	scoped_guard(mutex, &priv->lock) {
 		if (!memchr_inv(priv->quote_nonce, 0, n))
 			return -ENODATA;
-		memcpy(priv->mbox->cmd_buf, priv->quote_nonce, n);
-		rc = gl2_ftpm_call(GL2_FTPM_OP_ATTEST_QUOTE, 0, 0, 0);
-		if (rc != sizeof(q))
-			return rc < 0 ? rc : -EPROTO;
-		memcpy(&q, priv->mbox->resp_buf, sizeof(q));
-		/* extraData follows the header and SHA-256 qualified name. */
-		if (q.magic != GL2_FTPM_ATTEST_MAGIC || q.version != GL2_FTPM_ATTEST_VERSION ||
-		    get_unaligned_be16(q.tpms + 42) != n ||
-		    memcmp(q.tpms + 44, priv->quote_nonce, n))
-			return -EPROTO;
+		rc = gl2_ftpm_do_attest_quote(priv, priv->quote_nonce, &q);
+		if (rc)
+			return rc;
 	}
 
 	/* %*ph is limited to 64 bytes. Encode the full wire objects. */
