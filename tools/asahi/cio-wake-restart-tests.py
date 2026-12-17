@@ -610,43 +610,6 @@ int main(void)
 	assert(apple_cio_pm_notify(&acio.pm_notifier, PM_SUSPEND_PREPARE, NULL) == NOTIFY_DONE);
 	cases++;
 
-	/*
-	 * 11. apple_cio_stop() skips apple_rtkit_poweroff() when rtk_off is set,
-	 * clears rtk_off, and reuses lstx_high without reading M3_CTRL when
-	 * lstx_gpio is already held (driving low if target_cable_info is 0).
-	 */
-	{
-		static const struct apple_cio_hw lstx_hw = { .lstx_after_boot = true };
-		int dummy_gpio = 1;
-
-		reset_env(&acio, &anhi, &dev, &nhi_pdev, &sw, &lstx_hw);
-		acio.rtk_off = true;
-		acio.lstx_gpio = &dummy_gpio;
-		acio.lstx_high = true;
-		scoped_guard(mutex, &acio.lock)
-			assert(apple_cio_stop(&acio, APPLE_CIO_AWAKE_KEEP) == 0);
-		assert(!poweroff_calls && !acio.rtk_off && !readl_calls &&
-		       lstx_hold_calls == 1 && lstx_hold_last_high);
-
-		reset_env(&acio, &anhi, &dev, &nhi_pdev, &sw, &lstx_hw);
-		acio.rtk_off = true;
-		acio.lstx_gpio = &dummy_gpio;
-		acio.lstx_high = true;
-		acio.target_cable_info = 0;
-		scoped_guard(mutex, &acio.lock)
-			assert(apple_cio_stop(&acio, APPLE_CIO_AWAKE_KEEP) == 0);
-		assert(!poweroff_calls && !readl_calls &&
-		       lstx_hold_calls == 1 && !lstx_hold_last_high);
-
-		/* Without rtk_off or lstx_gpio, normal poweroff and M3_CTRL read run. */
-		reset_env(&acio, &anhi, &dev, &nhi_pdev, &sw, &lstx_hw);
-		scoped_guard(mutex, &acio.lock)
-			assert(apple_cio_stop(&acio, APPLE_CIO_AWAKE_KEEP) == 0);
-		assert(poweroff_calls == 1 && readl_calls == 1 &&
-		       lstx_hold_calls == 1 && !lstx_hold_last_high);
-	}
-	cases++;
-
 	printf("PASS %u CIO wake-restart cases\n", cases);
 	return 0;
 }

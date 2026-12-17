@@ -750,12 +750,9 @@ static bool apple_nhi_cio_peer(struct apple_nhi *anhi)
 }
 
 /*
- * A PCIe-C port whose tunnel went with a lost router does not wait for its link. On T6050
- * a router that is back without its dock is given up here, inside the resume and once: the
- * tunnels are retired by the connection manager's complete as after an unplug, the PCIe-C
- * port is closed without failing the resume, and the port's USB host is kept off the
- * router's USB3 tunnel, because the port controller may stop this router next with that
- * host still running.
+ * A failed controller restart or router wake is treated as a lost link: the routers and
+ * tunnels behind the host router are retired without touching them, the PCIe-C port is
+ * told its tunnel is gone, and the port restart is owed to the lost-link work.
  */
 static void apple_nhi_cio_degrade(struct apple_nhi *anhi, const char *what, int ret)
 {
@@ -776,6 +773,14 @@ static void apple_nhi_cio_degrade(struct apple_nhi *anhi, const char *what, int 
 	apple_nhi_link_lost(&anhi->nhi);
 }
 
+/*
+ * A PCIe-C port whose tunnel went with a lost router does not wait for its link. On T6050
+ * a router that is back without its dock is given up here, inside the resume and once: the
+ * tunnels are retired by the connection manager's complete as after an unplug, the PCIe-C
+ * port is closed without failing the resume, and the port's USB host is kept off the
+ * router's USB3 tunnel, because the port controller may stop this router next with that
+ * host still running.
+ */
 static int apple_nhi_cio_wake(struct apple_nhi *anhi)
 {
 	struct apple_cio *acio = anhi->acio;
