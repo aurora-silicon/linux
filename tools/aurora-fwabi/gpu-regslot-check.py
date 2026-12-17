@@ -7,8 +7,8 @@ table that the host fills (REGISTERS_V27_2* in drivers/gpu/drm/asahi/hw/).
 gpu-regslot-facts.json records, per firmware build and GPU class, the windows
 at fixed offsets into the GPU's SGX block (the same on every chip of the
 class), and per chip the windows at fixed physical addresses and the SGX
-windows the host places itself. Each binding below names a hand table and the
-class and chip it must follow:
+windows the host places itself. The G13 and G14 bindings check each chip against
+its class and chip tables:
 
 - every SGX-relative slot is in the hand table as Sgx(offset) with the
   computed size, and its relative address equals its offset;
@@ -20,6 +20,10 @@ class and chip it must follow:
 - each hardware configuration selects its checked table;
 - for G14X the default active-MCC mask must cover the banks in slot 3.
   This does not establish which banks are active on a particular machine.
+
+For the common graph, check the SGX-relative slots only. The two drivers
+use different spellings for the same window (base + offset or a relative
+address). Neither the host-placed windows nor access flags are covered.
 
 Usage: tools/aurora-fwabi/gpu-regslot-check.py [--root DIR] [--facts FILE]
 """
@@ -43,6 +47,12 @@ BINDINGS = [
     ('hw/t602x.rs', 'REGISTERS_V27_2_T6020', '26B123', 'G14X', 't6020'),
     ('hw/t602x.rs', 'REGISTERS_V27_2_T6021', '26B123', 'G14X', 't6021'),
     ('hw/t602x.rs', 'REGISTERS_V27_2_T6022', '26B123', 'G14X', 't6022'),
+]
+
+# Common graph tables with one window per slot.
+COMMON_TABLES = [
+    ('drivers/gpu/drm/asahi/g17/fw/m5/initdata.rs', 'J700_REGISTER_WINDOWS', '26B123', 'G17P'),
+    ('drivers/gpu/drm/aurora/chip.rs', 'MMIO_G17P_26B123_WINS', '26B123', 'G17P'),
 ]
 
 # The base M1 and M2 describe slot 0 without mapping it. G14X installs it.
@@ -166,6 +176,43 @@ def check_config(text, chip, cls, table_name, physical):
         raise ValueError(f'{mask[1]} must equal the {mccs} default MCCs in slot 3')
 
 
+def common_slots(text, name):
+    """Read single-instance windows, keeping SGX offsets including the zero base."""
+    text = strip_comments(text)
+    block = re.search(rf'\b(?:const|static) {re.escape(name)}:\s*\[\w+;\s*(\d+)\]\s*=\s*(.*?)\]\s*(?:\}}\s*)?;', text, re.S)
+    if not block:
+        raise ValueError(f'{name}: missing register windows')
+    rows = re.findall(r'\b(jw|w)\(([^()]*)\)', block[2])
+    if len(rows) != int(block[1]):
+        raise ValueError(f'{name}: expected {block[1]} literal windows')
+    seen, slots = set(), {}
+    for kind, args in rows:
+        fields = [s.strip() for s in args.strip().rstrip(',').split(',')]
+        if kind == 'jw':
+            index, base, size, tag, _flag = fields
+            addr = re.fullmatch(rf'&\[\s*(?:G(?:\s*\+\s*({INT}))?|({INT}))\s*\]', base)
+            if not addr:
+                raise ValueError(f'{name}: unexpected address {base}')
+            sgx = addr[2] is None
+            offset = num(addr[1] or '0')
+        else:
+            index, count, _rw, relative, base, size, stride, tag = fields
+            if num(count) != 1 or num(stride) or relative not in ('true', 'false'):
+                raise ValueError(f'{name}: invalid single window in slot {index}')
+            sgx = relative == 'true'
+            offset = num(base)
+        slot = num(index)
+        if slot in seen:
+            raise ValueError(f'{name}: slot {slot} twice')
+        seen.add(slot)
+        # A nonzero SGX offset with a zero tag is a host-placed window.
+        if sgx and (offset == 0 or num(tag) != 0):
+            if num(tag) != offset:
+                raise ValueError(f'{name}: slot {slot} relative address differs from offset')
+            slots[slot] = (offset, num(size))
+    return slots
+
+
 def check(root, facts_path):
     facts = load_facts(facts_path)
     errors, notes, bound = [], [], 0
@@ -243,6 +290,17 @@ def check(root, facts_path):
             else:
                 errors.append(f'{where}: slot {slot} {base}({off:#x}) is not a slot of {tag}')
         bound += 1
+    for fname, const, build, cls in COMMON_TABLES:
+        where = f'{fname}:{const}'
+        if (build, cls) not in facts:
+            errors.append(f'{where}: no facts for {build} {cls}')
+            continue
+        want, _ = facts[build, cls]
+        seen = common_slots((Path(root) / fname).read_text(), const)
+        for slot in sorted(want.keys() | seen.keys()):
+            if seen.get(slot) != want.get(slot):
+                errors.append(f'{where}: SGX slot {slot} has {seen.get(slot)}, {build} {cls} expects {want.get(slot)}')
+        bound += 1
     return errors, notes, bound
 
 
@@ -261,7 +319,7 @@ def main():
         print(f'note: {n}')
     for e in errors:
         print(f'FAIL: {e}')
-    print(f'{bound}/{len(BINDINGS)} register tables bound, {len(errors)} errors')
+    print(f'{bound}/{len(BINDINGS) + len(COMMON_TABLES)} register tables bound, {len(errors)} errors')
     return 1 if errors else 0
 
 

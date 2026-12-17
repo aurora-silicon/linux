@@ -815,6 +815,7 @@
 	 */
 	sep: sep@396400000 {
 		compatible = "apple,sep";
+		aurora,sep-handoff-version = <1>;
 		reg = <0x3 0x96400000 0x0 0x6C000>;
 		mboxes = <&sep_mbox>;
 		mbox-names = "mbox";
