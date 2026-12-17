@@ -193,7 +193,7 @@ static unsigned long sids = 3;
 static u32 reg[2048], rid[4], rc[0x100 / 4];
 static int pm_suspend_target_state = PM_SUSPEND_MEM;
 static int fault, polls, maps, checks, balances[4], resets, finished, callbacks,
-	link_lost_calls;
+	link_lost_calls, dp_aux_rearmed;
 static bool pending_fault, expect_panic, cpu_reset;
 static bool port_setup, aperture;
 static jmp_buf fatal;
@@ -507,6 +507,8 @@ static void flush_workqueue(void *q)
 static void *system_dfl_wq;
 static void mod_delayed_work(void *wq, int *w, int d)
 {
+	if (w == &nhi.dp_aux_work)
+		dp_aux_rearmed++;
 }
 static int apple_atcphy_cio_prepare(struct phy *p)
 {
@@ -690,7 +692,7 @@ static void setup(void)
 	memset(balances, 0, sizeof(balances));
 	memset(rid, 0, sizeof(rid));
 	fault = polls = maps = checks = resets = finished = callbacks =
-		link_lost_calls = 0;
+		link_lost_calls = dp_aux_rearmed = 0;
 	pending_fault = expect_panic = cpu_reset = false;
 	j714s = false;
 	t6050_sleep = false;
@@ -889,19 +891,21 @@ int main(void)
 	 * returns 0 so system resume finishes without panicking.
 	 */
 	setup();
+	nhi.dp_aux_armed = true;
 	assert(!apple_nhi_cio_prepare(&nhi));
 	assert(!apple_pcie_cio_suspend(&pc));
 	assert(!apple_nhi_cio_suspend(&nhi));
 	inject(34);
 	assert(!apple_nhi_cio_resume(&nhi));
-	assert(tb.aborts == 1 && !tb.stopped && pc.cio_lost && link_lost_calls == 1);
+	assert(tb.aborts == 1 && !tb.stopped && pc.cio_lost && link_lost_calls == 1 &&
+	       !nhi.dp_aux_armed);
 	assert(apple_pcie_cio_resume(&pc) == -ENOTCONN);
 	assert(!darts[1].off && pc.cio_changed && !(reg[PORT_LINKSTS / 4] & PORT_LINKSTS_UP));
 	assert(port.needs_stop && !port.started);
 	pc.resume_failed = true;
 	apple_nhi_cio_complete(&nhi);
 	assert(!pc.cio_prepared && !darts[0].active && !darts[1].active && !tb.prepared &&
-	       !tb.stopped);
+	       !tb.stopped && !dp_aux_rearmed);
 	cases++;
 	/* The same without a PCIe tunnel behind the router. */
 	setup();

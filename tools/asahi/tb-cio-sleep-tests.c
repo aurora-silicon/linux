@@ -156,7 +156,7 @@ struct tb {
 };
 struct tb_cm {
 	bool cio_prepared, cio_ctl_stopped, cio_changed, cio_host_slept,
-		hotplug_active, stopping, resume_cleanup_pending;
+		cio_wake_aborted, hotplug_active, stopping, resume_cleanup_pending;
 	unsigned long cio_bw_pending;
 	struct apple_router_sleep cio_router;
 	u64 cio_host_uid;
@@ -1112,8 +1112,10 @@ int main(void)
 	cases++;
 	/*
 	 * After a failed tb_cio_wake(), tb_cio_wake_abort_to_lost() retires
-	 * downstream routers and clears the CIO transaction so complete() can
-	 * finish without panicking (including restarting ctl if still stopped).
+	 * downstream routers, clears the CIO transaction, and marks the wake
+	 * aborted so tb_cio_sleep_complete() does not touch the dead router
+	 * (no DP resource restore, no hotplug re-enable, no DP pairing queued,
+	 * no bandwidth release work), while still freeing tunnel sleep state.
 	 */
 	setup();
 	assert(!tb_cio_sleep_prepare(&tb));
@@ -1127,8 +1129,16 @@ int main(void)
 	       !child.is_unplugged);
 	tb_cio_wake_abort_to_lost(&tb);
 	assert(ctl && !cm.cio_ctl_stopped && child.is_unplugged &&
-	       !cm.cio_router.valid && !cm.cio_host_slept && !cm.cio_changed);
-	complete();
+	       !cm.cio_router.valid && !cm.cio_host_slept && !cm.cio_changed &&
+	       cm.cio_wake_aborted);
+	clients_awake = true;
+	tb_cio_sleep_complete(&tb);
+	assert(!allocated && !cm.cio_prepared && !cm.hotplug_active &&
+	       cm.resume_cleanup_pending && !cm.cio_dp_released &&
+	       !cm.dp_tunnel_pending && !dp_restores && !cm.cio_bw_pending);
+	for (int i = 0; i < 2; i++)
+		assert(!paths[i].sleep_hops && !tunnels[i].sleep_paused);
+	assert(tb_cio_sleep_prepare(&tb) == -EBUSY);
 	cases++;
 	setup();
 	assert(!tb_cio_sleep_prepare(&tb));
@@ -1137,8 +1147,25 @@ int main(void)
 	assert(!ctl && cm.cio_ctl_stopped);
 	tb_cio_wake_abort_to_lost(&tb);
 	assert(ctl && !cm.cio_ctl_stopped && child.is_unplugged &&
-	       !cm.cio_router.valid && !cm.cio_host_slept && !cm.cio_changed);
-	complete();
+	       !cm.cio_router.valid && !cm.cio_host_slept && !cm.cio_changed &&
+	       cm.cio_wake_aborted);
+	clients_awake = true;
+	tb_cio_sleep_complete(&tb);
+	assert(!allocated && !cm.cio_prepared && !cm.hotplug_active &&
+	       cm.resume_cleanup_pending && !cm.cio_dp_released &&
+	       !cm.dp_tunnel_pending && !dp_restores && !cm.cio_bw_pending);
+	for (int i = 0; i < 2; i++)
+		assert(!paths[i].sleep_hops && !tunnels[i].sleep_paused);
+	cases++;
+	/*
+	 * A later sleep that the connection manager accepts starts clean: the
+	 * aborted mark of an earlier wake does not reach its complete.
+	 */
+	setup();
+	cm.cio_wake_aborted = true;
+	assert(!tb_cio_sleep_prepare(&tb) && !cm.cio_wake_aborted);
+	tb_cio_sleep_refused(&tb);
+	assert(!allocated && cm.hotplug_active);
 	cases++;
 	printf("PASS %u native tunnel replay cases\n", cases);
 }

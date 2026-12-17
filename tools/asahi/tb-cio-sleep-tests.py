@@ -84,6 +84,9 @@ def main():
                                       '(void)port;'),
         'abort-keeps-changed': ('tcm->cio_router.valid = false;\n\ttcm->cio_host_slept = false;\n\ttcm->cio_changed = false;',
                                 'tcm->cio_router.valid = false;\n\ttcm->cio_host_slept = false;'),
+        'abort-skip-wake-aborted-flag': ('tcm->cio_wake_aborted = true;', ''),
+        'abort-restores-dp-at-complete': ('if (tcm->cio_wake_aborted) {', 'if (false) {'),
+        'prepare-keeps-wake-aborted': ('tcm->cio_wake_aborted = false;', ''),
     }
     variants = {'real': unit}
     for name, (old, new) in mutations.items():

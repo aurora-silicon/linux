@@ -73,8 +73,9 @@ def main():
                                 'true'),
         'panic-on-wake-fail': ('if (ret && !anhi->cio_t6050) {', 'if (false) {'),
         'wake-fail-skip-abort': ('tb_cio_wake_abort_to_lost(anhi->tb);', '(void)0;'),
-        'wake-fail-skip-pci-lost': ('tb_cio_wake_abort_to_lost(anhi->tb);\n\t\tif (anhi->cio_pcie)\n\t\t\tapple_pcie_tunnel_cio_lost(anhi->cio_pcie);',
-                                    'tb_cio_wake_abort_to_lost(anhi->tb);'),
+        'wake-fail-keeps-dp-aux-armed': ('anhi->dp_aux_armed = false;', '(void)0;'),
+        'wake-fail-skip-pci-lost': ('anhi->dp_aux_armed = false;\n\t\tif (anhi->cio_pcie)\n\t\t\tapple_pcie_tunnel_cio_lost(anhi->cio_pcie);',
+                                    'anhi->dp_aux_armed = false;'),
         'wake-fail-skip-link-lost': ('apple_nhi_link_lost(&anhi->nhi);', '(void)0;'),
     }
     variants = {'real': fixture}

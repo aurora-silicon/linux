@@ -106,7 +106,8 @@ struct tb_cm {
 	bool hotplug_active;
 	bool stopping;
 	bool resume_cleanup_pending;
-	bool cio_prepared, cio_ctl_stopped, cio_changed, cio_host_slept;
+	bool cio_prepared, cio_ctl_stopped, cio_changed, cio_host_slept,
+	     cio_wake_aborted;
 	unsigned long cio_bw_pending;
 	struct apple_router_sleep cio_router;
 	u64 cio_host_uid;
@@ -4730,6 +4731,91 @@ static void tb_free_unplugged_xdomains(struct tb_switch *sw)
 	}
 }
 
+static void tb_retire_invalid_tunnels_sw(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_tunnel *tunnel, *n;
+	int i;
+
+	list_for_each_entry_safe(tunnel, n, &tcm->tunnel_list, list) {
+		if (!tb_tunnel_is_invalid(tunnel))
+			continue;
+
+		if (tb_tunnel_is_dp(tunnel)) {
+			tb_dp_tunnel_cancel_dprx(tunnel);
+			tb_dp_tunnel_notify(tunnel, false);
+			tb_dp_tunnel_deactivate_host(tunnel);
+			tb_detach_bandwidth_group(tunnel->src_port);
+			pm_runtime_mark_last_busy(&tunnel->dst_port->sw->dev);
+			pm_runtime_put_autosuspend(&tunnel->dst_port->sw->dev);
+			pm_runtime_mark_last_busy(&tunnel->src_port->sw->dev);
+			pm_runtime_put_autosuspend(&tunnel->src_port->sw->dev);
+		} else if (tb_tunnel_is_usb3(tunnel)) {
+			tb_usb3_tunnel_deactivate_host(tunnel);
+		} else if (tb_tunnel_is_pci(tunnel)) {
+			tb_pci_tunnel_deactivate_host(tunnel);
+		}
+
+		for (i = 0; i < tunnel->npaths; i++) {
+			if (tunnel->paths[i])
+				tunnel->paths[i]->activated = false;
+		}
+		tunnel->state = TB_TUNNEL_INACTIVE;
+		list_del(&tunnel->list);
+		tb_tunnel_put(tunnel);
+	}
+}
+
+static void tb_free_unplugged_children_sw(struct tb_switch *sw)
+{
+	struct tb_port *port;
+
+	tb_switch_for_each_port(sw, port) {
+		if (!tb_port_has_remote(port))
+			continue;
+
+		if (port->remote->sw->is_unplugged) {
+			tb_retimer_remove_all(port);
+			tb_remove_dp_resources(port->remote->sw);
+			tb_switch_remove(port->remote->sw);
+			port->remote = NULL;
+			if (port->dual_link_port)
+				port->dual_link_port->remote = NULL;
+		} else {
+			tb_free_unplugged_children_sw(port->remote->sw);
+		}
+	}
+}
+
+static void tb_free_unplugged_xdomains_sw(struct tb_switch *sw)
+{
+	struct tb_port *port;
+
+	tb_switch_for_each_port(sw, port) {
+		if (tb_is_upstream_port(port))
+			continue;
+		if (port->xdomain && port->xdomain->is_unplugged) {
+			tb_retimer_remove_all(port);
+			tb_xdomain_remove(port->xdomain);
+			port->xdomain = NULL;
+		} else if (port->remote) {
+			tb_free_unplugged_xdomains_sw(port->remote->sw);
+		}
+	}
+}
+
+/*
+ * After a failed CIO wake, the host router is unresponsive and queued for a
+ * full port restart. Retire tunnels and downstream routers in software only
+ * so dpm_complete() issues no config-space I/O against the dead router.
+ */
+static void tb_cio_abort_cleanup(struct tb *tb)
+{
+	tb_retire_invalid_tunnels_sw(tb);
+	tb_free_unplugged_children_sw(tb->root_switch);
+	tb_free_unplugged_xdomains_sw(tb->root_switch);
+}
+
 static void tb_resume_cleanup(struct tb *tb)
 {
 	tb_free_invalid_tunnels(tb);
@@ -4869,14 +4955,19 @@ static void tb_restore_dp_resources(struct tb_switch *sw)
 static void tb_complete(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);
-	bool rescan = false;
+	bool rescan = false, aborted = false;
 
 	scoped_guard(mutex, &tb->lock) {
+		aborted = tcm->cio_wake_aborted;
 		if (tcm->resume_cleanup_pending) {
-			tb_resume_cleanup(tb);
+			if (aborted) {
+				tb_cio_abort_cleanup(tb);
+			} else {
+				tb_resume_cleanup(tb);
+				tcm->hotplug_active = true;
+				rescan = true;
+			}
 			tcm->resume_cleanup_pending = false;
-			tcm->hotplug_active = true;
-			rescan = true;
 		}
 	}
 
@@ -4886,9 +4977,14 @@ static void tb_complete(struct tb *tb)
 	 * need to run another rescan.
 	 */
 	if (tb_domain_unregister_unplugged_xdomains(tb) || rescan) {
-		scoped_guard(mutex, &tb->lock)
-			tb_scan_switch(tb->root_switch);
+		if (!aborted) {
+			scoped_guard(mutex, &tb->lock)
+				tb_scan_switch(tb->root_switch);
+		}
 	}
+
+	if (aborted)
+		return;
 
 	/*
 	 * Routers kept awake through system sleep send no plug events for

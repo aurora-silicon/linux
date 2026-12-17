@@ -129,6 +129,7 @@ int tb_cio_sleep_prepare(struct tb *tb)
 	tb_cio_release_xdomains(tb, tb->root_switch);
 	tcm->hotplug_active = false;
 	tcm->cio_prepared = true;
+	tcm->cio_wake_aborted = false;
 	/*
 	 * Displays do not survive the host router's power cycle: release them
 	 * now, while their owners still run, and pair them again afterwards as
@@ -549,6 +550,7 @@ void tb_cio_wake_abort_to_lost(struct tb *tb)
 	tcm->cio_router.valid = false;
 	tcm->cio_host_slept = false;
 	tcm->cio_changed = false;
+	tcm->cio_wake_aborted = true;
 }
 EXPORT_SYMBOL_FOR_MODULES(tb_cio_wake_abort_to_lost, "thunderbolt_apple");
 
@@ -566,6 +568,12 @@ void tb_cio_sleep_complete(struct tb *tb)
 	list_for_each_entry(tunnel, &tcm->tunnel_list, list)
 		tb_tunnel_sleep_complete(tunnel);
 	tcm->cio_prepared = false;
+	if (tcm->cio_wake_aborted) {
+		tcm->cio_dp_released = false;
+		tcm->cio_bw_pending = 0;
+		tcm->resume_cleanup_pending = true;
+		return;
+	}
 	tcm->hotplug_active = true;
 	if (tcm->cio_dp_released) {
 		tcm->cio_dp_released = false;
