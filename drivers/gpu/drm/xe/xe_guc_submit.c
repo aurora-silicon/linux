@@ -2837,13 +2837,16 @@ static void guc_exec_queue_start(struct xe_exec_queue *q)
 				 * The GuC context is unregistered at this point
 				 * time, adjusting software ring tail ensures
 				 * jobs are rewritten in original placement,
-				 * adjusting LRC tail ensures the newly loaded
-				 * GuC / contexts only view the LRC tail
-				 * increasing as jobs are written out.
+				 * and advancing LRC head and tail to the first
+				 * pending job prevents GuC from replaying
+				 * already-completed jobs whose resources may
+				 * have been unmapped before the reset.
 				 */
 				q->lrc[i]->ring.tail = job->ptrs[i].head;
+				xe_lrc_set_ring_head(q->lrc[i],
+						     job->ptrs[i].head);
 				xe_lrc_set_ring_tail(q->lrc[i],
-						     xe_lrc_ring_head(q->lrc[i]));
+						     job->ptrs[i].head);
 			}
 		}
 		xe_sched_resubmit_jobs(sched);
