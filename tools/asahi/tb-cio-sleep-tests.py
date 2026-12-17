@@ -87,6 +87,9 @@ def main():
                                 '\t\tif (port->xdomain == xd)\n\t\t\tport->xdomain = NULL;\n'),
         'unconfigure-iterated-port': ('tb_port_unconfigure_xdomain(holder);',
                                       'tb_port_unconfigure_xdomain(port);'),
+        'retire-gone-unplugs-twice': (
+            '\t\t\ttb_cio_mark_unplugged(peer);\n',
+            '\t\t\ttb_sw_set_unplugged(peer);\n'),
     }
     variants = {'real': unit}
     for name, (old, new) in mutations.items():
