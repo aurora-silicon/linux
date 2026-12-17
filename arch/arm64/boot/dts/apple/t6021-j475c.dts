@@ -117,6 +117,151 @@
 	apple,dptx-phy = <4>;
 };
 
+/*
+ * Convert the single unnumbered endpoint from t602x-j474-j475.dtsi to
+ * indexed endpoints before including t6021-display2.dtsi so dcpext1,
+ * dcpext2, and dcpext3 can share the four rear USB-C ports. dcpext0
+ * drives HDMI-A above and is not routed to Type-C.
+ */
+&typec0 {
+	ports {
+		port@3 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			/delete-node/ endpoint;
+
+			typec0_dcp: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dcpext1_typec0>;
+			};
+		};
+	};
+};
+
+&typec1 {
+	ports {
+		port@3 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			/delete-node/ endpoint;
+
+			typec1_dcp: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dcpext1_typec1>;
+			};
+		};
+	};
+};
+
+&typec2 {
+	ports {
+		port@3 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			/delete-node/ endpoint;
+
+			typec2_dcp: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dcpext1_typec2>;
+			};
+		};
+	};
+};
+
+&typec3 {
+	ports {
+		port@3 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			/delete-node/ endpoint;
+
+			typec3_dcp: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dcpext1_typec3>;
+			};
+		};
+	};
+};
+
+/*
+ * The M2 Max die has four external DCPs; dcpext0 drives HDMI-A and dcpext1
+ * drives the rear USB-C ports. Add dcpext2/3 (crossbar states 4 and 6) as
+ * further DP-alt candidates across all four rear ports, as on J475d and the
+ * 14/16-inch M2 Max laptops.
+ */
+#include "t6021-display2.dtsi"
+
+&dcpext2 {
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2", "typec3";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>;
+	mux-control-names = "typec0", "typec1", "typec2", "typec3";
+	apple,typec-mux-indices = <4 4 4 4>;
+	apple,typec-dptx-phys = <0 1 2 3>;
+
+	typec-routes {
+		route@3 {
+			reg = <3>;
+			mode-switch;
+
+			port {
+				dcpext2_typec3: endpoint {
+					remote-endpoint = <&typec3_dcpext2>;
+				};
+			};
+		};
+	};
+};
+
+&dcpext3 {
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2", "typec3";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>;
+	mux-control-names = "typec0", "typec1", "typec2", "typec3";
+	apple,typec-mux-indices = <6 6 6 6>;
+	apple,typec-dptx-phys = <0 1 2 3>;
+
+	typec-routes {
+		route@3 {
+			reg = <3>;
+			mode-switch;
+
+			port {
+				dcpext3_typec3: endpoint {
+					remote-endpoint = <&typec3_dcpext3>;
+				};
+			};
+		};
+	};
+};
+
+&typec3 {
+	ports {
+		port@3 {
+			typec3_dcpext2: endpoint@2 {
+				reg = <2>;
+				remote-endpoint = <&dcpext2_typec3>;
+			};
+
+			typec3_dcpext3: endpoint@3 {
+				reg = <3>;
+				remote-endpoint = <&dcpext3_typec3>;
+			};
+		};
+	};
+};
+
+/* t6021-display2.dtsi sets the laptop list; J475c has no internal panel. */
+&display {
+	iommus = <&dispext0_dart 0 0x100 0x0 0x10 0x0>,
+		 <&dispext1_dart 0 0x100 0x0 0x10 0x0>,
+		 <&dispext2_dart 0>, <&dispext3_dart 0>;
+};
+
 &gpu {
 	apple,idleoff-standby-timer = <3000>;
 	apple,perf-base-pstate = <5>;
@@ -132,54 +277,34 @@
 #include "t6021-j475c-peripherals.dtsi"
 
 /*
- * Align disabled dcpext2/dcpext3 blocks with sibling t6021-display2.dtsi and
- * t6022-j475d.dts over the four rear Thunderbolt ports (atcphy0..3 and
- * atcphy0..3_xbar, crossbar states 4 and 6). Both DCPs remain disabled.
+ * t6021-j475c-peripherals.dtsi describes the dcpext2/3 blocks again under
+ * m2_* labels, disabled, and redirects mboxes to disabled mailbox@* nodes at
+ * the same addresses. It is included after t6021-display2.dtsi, so turn the
+ * DCPs and their DARTs back on here and keep them on the t6021-display2.dtsi
+ * mailboxes.
  */
-/ {
-	clk_dispext2: clock-dispext2 {
-		compatible = "fixed-clock";
-		#clock-cells = <0>;
-		clock-frequency = <0>;
-		clock-output-names = "clk_dispext2";
-	};
+&m2_dart_dispext2_0 {
+	status = "okay";
+};
 
-	clk_dispext3: clock-dispext3 {
-		compatible = "fixed-clock";
-		#clock-cells = <0>;
-		clock-frequency = <0>;
-		clock-output-names = "clk_dispext3";
-	};
+&m2_dart_dcpext2 {
+	status = "okay";
 };
 
 &m2_dcpext2 {
-	apple,bw-scratch = <&pmgr_dcp 0 4 0x1220>;
-	apple,iomfb-surfaces = <1 1 0 1>;
-	clocks = <&clk_dispext2>;
-	apple,connector-type = "USB-C";
-	apple,dptx-phy = <1>;
-	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
-	       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
-	phy-names = "typec0", "typec1", "typec2", "typec3";
-	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
-		       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>;
-	mux-control-names = "typec0", "typec1", "typec2", "typec3";
-	apple,typec-mux-indices = <4 4 4 4>;
-	apple,typec-dptx-phys = <0 1 2 3>;
+	mboxes = <&dcpext2_mbox>;
+	status = "okay";
+};
+
+&m2_dart_dispext3_0 {
+	status = "okay";
+};
+
+&m2_dart_dcpext3 {
+	status = "okay";
 };
 
 &m2_dcpext3 {
-	apple,bw-scratch = <&pmgr_dcp 0 4 0x1228>;
-	apple,iomfb-surfaces = <1 1 0 1>;
-	clocks = <&clk_dispext3>;
-	apple,connector-type = "USB-C";
-	apple,dptx-phy = <1>;
-	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
-	       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
-	phy-names = "typec0", "typec1", "typec2", "typec3";
-	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
-		       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>;
-	mux-control-names = "typec0", "typec1", "typec2", "typec3";
-	apple,typec-mux-indices = <6 6 6 6>;
-	apple,typec-dptx-phys = <0 1 2 3>;
+	mboxes = <&dcpext3_mbox>;
+	status = "okay";
 };
