@@ -136,7 +136,10 @@ static phys_addr_t __init early_pgtable_alloc(enum pgtable_level pgtable_level)
 	pte_clear_fixmap();
 
 	arm64_pgtable_page_alloc(phys, 0,
-				 arm64_pgtable_level_from_generic(pgtable_level));
+				 arm64_pgtable_level_from_generic(pgtable_level),
+				 ARM64_PGTABLE_ALLOC_KERNEL |
+				 (pgtable_level == PGTABLE_LEVEL_PGD ?
+				  ARM64_PGTABLE_ALLOC_ROOT : 0));
 
 	return phys;
 }
@@ -584,6 +587,9 @@ static phys_addr_t __pgd_pgtable_alloc(struct mm_struct *mm, gfp_t gfp,
 	dsb(ishst);
 
 	pa = page_to_phys(ptdesc_page(ptdesc));
+
+	if (mm == &init_mm)
+		ptdesc_set_kernel(ptdesc);
 
 	switch (pgtable_level) {
 	case PGTABLE_LEVEL_PTE:

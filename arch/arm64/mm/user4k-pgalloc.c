@@ -39,8 +39,9 @@ EXPORT_SYMBOL_GPL(arm64_ptep_page_shift);
 
 static void fragment_owner_free(struct ptdesc *pt)
 {
+	pagetable_dtor(pt);
 	clear_bit(PT_fragmented, &pt->pt_flags.f);
-	pagetable_dtor_free(pt);
+	pagetable_free(pt);
 }
 
 static void fragment_owner_free_rcu(struct rcu_head *rcu)
@@ -91,6 +92,8 @@ static struct ptdesc *fragment_pt_alloc(struct mm_struct *mm,
 	pt = pagetable_alloc(GFP_PGTABLE_USER, shift > PAGE_SHIFT ? shift - PAGE_SHIFT : 0);
 	if (!pt)
 		return NULL;
+	pt->pt_frag_shift = shift;
+	set_bit(PT_fragmented, &pt->pt_flags.f);
 	switch (level) {
 	case USER4K_PT_PTE:
 		constructed = pagetable_pte_ctor(mm, pt);
@@ -106,11 +109,11 @@ static struct ptdesc *fragment_pt_alloc(struct mm_struct *mm,
 		constructed = false;
 	}
 	if (!constructed) {
+		clear_bit(PT_fragmented, &pt->pt_flags.f);
+		pt->pt_frag_shift = 0;
 		pagetable_free(pt);
 		return NULL;
 	}
-	pt->pt_frag_shift = shift;
-	set_bit(PT_fragmented, &pt->pt_flags.f);
 	atomic_set(&pt->pt_frag_refcount, 1);
 	return pt;
 }

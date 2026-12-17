@@ -61,11 +61,21 @@ static __always_inline int arm64_pgtable_root_level(void)
 #define ARM64_PGTABLE_NO_PUD_BLOCK	BIT(2)	/* no level-1 (PUD) block entries */
 #define ARM64_PGTABLE_NO_PMD_BLOCK	BIT(3)	/* no level-2 (PMD) block entries */
 #define ARM64_PGTABLE_PAGE_SIZED_PGD	BIT(4)	/* root PGD owns a whole page */
+#define ARM64_PGTABLE_RO_TABLES		BIT(5)	/* backend maps page tables RO */
 #define ARM64_PGTABLE_RESTRICT_MASK	(ARM64_PGTABLE_NO_TABLE_ATTRS | \
 					 ARM64_PGTABLE_NO_CONT_BIT | \
 					 ARM64_PGTABLE_NO_PUD_BLOCK | \
 					 ARM64_PGTABLE_NO_PMD_BLOCK | \
-					 ARM64_PGTABLE_PAGE_SIZED_PGD)
+					 ARM64_PGTABLE_PAGE_SIZED_PGD | \
+					 ARM64_PGTABLE_RO_TABLES)
+
+/*
+ * Page-table lifecycle flags passed to @table_alloc and @table_free.
+ */
+#define ARM64_PGTABLE_ALLOC_KERNEL	BIT(0)	/* kernel (init_mm) table */
+#define ARM64_PGTABLE_ALLOC_ROOT	BIT(1)	/* top-level PGD root */
+#define ARM64_PGTABLE_ALLOC_4K		BIT(2)	/* 4 KiB user table granule */
+#define ARM64_PGTABLE_ALLOC_64K		BIT(3)	/* 64 KiB user table granule */
 
 /**
  * enum arm64_pgtable_batch_op - Operation kind in a deferred write batch.
@@ -198,9 +208,9 @@ struct arm64_pgtable_write_ops {
 	void (*clear_batch)(ptval_t *slot, ptval_t *old_vals, unsigned int nr,
 			    int level, unsigned long caller);
 	void (*table_alloc)(phys_addr_t pa, unsigned int order, int level,
-			    unsigned long caller);
+			    unsigned int flags, unsigned long caller);
 	void (*table_free)(phys_addr_t pa, unsigned int order,
-			   unsigned long caller);
+			   unsigned int flags, unsigned long caller);
 	void (*table_free_if_marked)(phys_addr_t pa, unsigned int order,
 				     unsigned long caller);
 };
@@ -214,6 +224,7 @@ DECLARE_STATIC_KEY_FALSE(arm64_pgtable_no_cont_bit_key);
 DECLARE_STATIC_KEY_FALSE(arm64_pgtable_no_pud_block_key);
 DECLARE_STATIC_KEY_FALSE(arm64_pgtable_no_pmd_block_key);
 DECLARE_STATIC_KEY_FALSE(arm64_pgtable_page_sized_pgd_key);
+DECLARE_STATIC_KEY_FALSE(arm64_pgtable_ro_tables_key);
 
 int arm64_pgtable_write_hooks_restrict(unsigned long flags);
 unsigned long arm64_pgtable_write_hooks_restrictions(void);
@@ -242,8 +253,10 @@ void __arm64_pgtable_flush_batch(void);
 void __arm64_pgtable_flush_if_queued(const ptval_t *slot, unsigned int nr);
 void __arm64_pgtable_clear_batch(ptval_t *slot, ptval_t *old_vals,
 				 unsigned int nr, int level);
-void __arm64_pgtable_page_alloc(phys_addr_t pa, unsigned int order, int level);
-void __arm64_pgtable_page_free(phys_addr_t pa, unsigned int order);
+void __arm64_pgtable_page_alloc(phys_addr_t pa, unsigned int order, int level,
+				unsigned int flags);
+void __arm64_pgtable_page_free(phys_addr_t pa, unsigned int order,
+			       unsigned int flags);
 void __arm64_pgtable_page_free_if_marked(phys_addr_t pa, unsigned int order);
 
 /**
@@ -427,6 +440,17 @@ static __always_inline bool arm64_pgtable_page_sized_pgd(void)
 }
 
 /**
+ * arm64_pgtable_ro_tables() - Check whether page-table pages are read-only
+ * under the active backend.
+ *
+ * Return: %true if an active backend declared %ARM64_PGTABLE_RO_TABLES.
+ */
+static __always_inline bool arm64_pgtable_ro_tables(void)
+{
+	return static_branch_unlikely(&arm64_pgtable_ro_tables_key);
+}
+
+/**
  * arm64_pgtable_write() - Write a page-table descriptor through the hook layer.
  * @slot: Pointer to the descriptor slot to update.
  * @val: Raw 64-bit descriptor value to store.
@@ -509,25 +533,29 @@ static __always_inline bool arm64_pgtable_try_cmpxchg(ptval_t *slot,
  * @pa: Physical address of the first page in the allocation.
  * @order: Allocation order (2^@order host pages).
  * @level: Arm64 hardware translation table level (-1..3).
+ * @flags: Bitmask of ARM64_PGTABLE_ALLOC_* lifecycle flags.
  */
 static __always_inline void arm64_pgtable_page_alloc(phys_addr_t pa,
 						     unsigned int order,
-						     int level)
+						     int level,
+						     unsigned int flags)
 {
 	if (static_branch_unlikely(&arm64_pgtable_write_hooks_key))
-		__arm64_pgtable_page_alloc(pa, order, level);
+		__arm64_pgtable_page_alloc(pa, order, level, flags);
 }
 
 /**
  * arm64_pgtable_page_free() - Notify backend that pages cease to be a table.
  * @pa: Physical address of the first page in the allocation.
  * @order: Allocation order (2^@order host pages).
+ * @flags: Bitmask of ARM64_PGTABLE_ALLOC_* lifecycle flags.
  */
 static __always_inline void arm64_pgtable_page_free(phys_addr_t pa,
-						    unsigned int order)
+						    unsigned int order,
+						    unsigned int flags)
 {
 	if (static_branch_unlikely(&arm64_pgtable_write_hooks_key))
-		__arm64_pgtable_page_free(pa, order);
+		__arm64_pgtable_page_free(pa, order, flags);
 }
 
 /**
@@ -605,6 +633,11 @@ static __always_inline bool arm64_pgtable_no_pmd_block(void)
 }
 
 static __always_inline bool arm64_pgtable_page_sized_pgd(void)
+{
+	return false;
+}
+
+static __always_inline bool arm64_pgtable_ro_tables(void)
 {
 	return false;
 }
@@ -693,12 +726,14 @@ __arm64_pgtable_modify_prot_commit_range(ptval_t *slot, ptval_t val, u64 step,
 
 static __always_inline void arm64_pgtable_page_alloc(phys_addr_t pa,
 						     unsigned int order,
-						     int level)
+						     int level,
+						     unsigned int flags)
 {
 }
 
 static __always_inline void arm64_pgtable_page_free(phys_addr_t pa,
-						    unsigned int order)
+						    unsigned int order,
+						    unsigned int flags)
 {
 }
 

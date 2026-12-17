@@ -43,6 +43,8 @@ DEFINE_STATIC_KEY_FALSE(arm64_pgtable_no_pmd_block_key);
 EXPORT_SYMBOL_GPL(arm64_pgtable_no_pmd_block_key);
 DEFINE_STATIC_KEY_FALSE(arm64_pgtable_page_sized_pgd_key);
 EXPORT_SYMBOL_GPL(arm64_pgtable_page_sized_pgd_key);
+DEFINE_STATIC_KEY_FALSE(arm64_pgtable_ro_tables_key);
+EXPORT_SYMBOL_GPL(arm64_pgtable_ro_tables_key);
 
 static const struct arm64_pgtable_write_ops *pgtable_write_ops __read_mostly;
 static unsigned long pgtable_restrictions __read_mostly;
@@ -274,6 +276,8 @@ int arm64_pgtable_write_hooks_register(const struct arm64_pgtable_write_ops *ops
 
 	arm64_pgtable_write_hooks_restrict(ops->restrictions);
 	static_branch_enable(&arm64_pgtable_write_hooks_key);
+	if (ops->restrictions & ARM64_PGTABLE_RO_TABLES)
+		static_branch_enable(&arm64_pgtable_ro_tables_key);
 	if (ops->write_batch)
 		static_branch_enable(&arm64_pgtable_write_batch_key);
 	if (ops->clear_batch)
@@ -834,19 +838,22 @@ void __arm64_pgtable_modify_prot_commit_range(ptval_t *slot, ptval_t val,
 	pgtable_write_range_fallback(slot, val, step, nr, level, _RET_IP_);
 }
 
-void __arm64_pgtable_page_alloc(phys_addr_t pa, unsigned int order, int level)
+void __arm64_pgtable_page_alloc(phys_addr_t pa, unsigned int order, int level,
+				unsigned int flags)
 {
 	if (pgtable_write_ops->table_alloc)
-		pgtable_write_ops->table_alloc(pa, order, level, _RET_IP_);
+		pgtable_write_ops->table_alloc(pa, order, level, flags,
+					       _RET_IP_);
 }
 EXPORT_SYMBOL_GPL(__arm64_pgtable_page_alloc);
 
-void __arm64_pgtable_page_free(phys_addr_t pa, unsigned int order)
+void __arm64_pgtable_page_free(phys_addr_t pa, unsigned int order,
+			       unsigned int flags)
 {
 	if (arm64_pgtable_write_batch_enabled())
 		pgtable_batch_flush_now(_RET_IP_);
 	if (pgtable_write_ops->table_free)
-		pgtable_write_ops->table_free(pa, order, _RET_IP_);
+		pgtable_write_ops->table_free(pa, order, flags, _RET_IP_);
 }
 EXPORT_SYMBOL_GPL(__arm64_pgtable_page_free);
 
