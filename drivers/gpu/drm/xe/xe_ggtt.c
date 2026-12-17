@@ -572,6 +572,10 @@ static void ggtt_invalidate_gt_tlb(struct xe_gt *gt)
 
 	err = xe_tlb_inval_ggtt(&gt->tlb_inval);
 	xe_gt_WARN(gt, err, "Failed to invalidate GGTT (%pe)", ERR_PTR(err));
+
+	err = xe_tlb_inval_engines(&gt->tlb_inval);
+	xe_gt_WARN(gt, err, "Failed to invalidate engine TLBs for GGTT (%pe)",
+		   ERR_PTR(err));
 }
 
 static void xe_ggtt_invalidate(struct xe_ggtt *ggtt)

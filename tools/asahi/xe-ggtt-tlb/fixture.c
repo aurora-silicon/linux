@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint32_t u32;
+
+#define BIT(nr) (1U << (nr))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define XE_GUC_ACTION_TLB_INVALIDATION 0x7000
+#define XE_GUC_TLB_INVAL_FULL 0x0
+#define XE_GUC_TLB_INVAL_GUC 0x3
+#define XE_GUC_TLB_INVAL_TYPE_SHIFT 0
+#define XE_GUC_TLB_INVAL_MODE_HEAVY 0x0
+#define XE_GUC_TLB_INVAL_MODE_SHIFT 8
+#define XE_GUC_TLB_INVAL_FLUSH_CACHE BIT(31)
+#define MAKE_INVAL_OP(type) \
+	(((type) << XE_GUC_TLB_INVAL_TYPE_SHIFT) | \
+	 (XE_GUC_TLB_INVAL_MODE_HEAVY << XE_GUC_TLB_INVAL_MODE_SHIFT) | \
+	 XE_GUC_TLB_INVAL_FLUSH_CACHE)
+
+#define ERR_PTR(err) ((void *)(intptr_t)(err))
+#define xe_gt_WARN(gt, cond, fmt, ...) ((void)(gt), (void)(cond), (void)(fmt))
+
+struct xe_guc_ct {
+	bool enabled;
+};
+
+struct xe_guc {
+	struct xe_guc_ct ct;
+	struct {
+		bool enabled;
+	} submission_state;
+};
+
+struct xe_tlb_inval {
+	void *private;
+};
+
+struct xe_gt {
+	struct xe_tlb_inval tlb_inval;
+};
+
+static int g_ggtt_calls;
+static int g_engine_calls;
+static int g_send_calls;
+static u32 g_last_action[3];
+static int g_last_len;
+
+static bool xe_guc_ct_enabled(struct xe_guc_ct *ct)
+{
+	return ct->enabled;
+}
+
+static int send_tlb_inval(struct xe_guc *guc, const u32 *action, int len)
+{
+	(void)guc;
+	g_send_calls++;
+	g_last_len = len;
+	assert(len == 3);
+	memcpy(g_last_action, action, sizeof(g_last_action));
+	return 0;
+}
+
+static int xe_tlb_inval_ggtt(struct xe_tlb_inval *tlb_inval)
+{
+	(void)tlb_inval;
+	g_ggtt_calls++;
+	return 0;
+}
+
+static int xe_tlb_inval_engines(struct xe_tlb_inval *tlb_inval)
+{
+	(void)tlb_inval;
+	g_engine_calls++;
+	return 0;
+}
+
+static int (*const keep_xe_tlb_inval_engines)(struct xe_tlb_inval *) =
+	xe_tlb_inval_engines;
+
+#include "extracted.c"
+
+int main(void)
+{
+	struct xe_guc guc = {
+		.ct = { .enabled = true },
+		.submission_state = { .enabled = true },
+	};
+	struct xe_gt gt = {
+		.tlb_inval = { .private = &guc },
+	};
+
+	/* 1. send_tlb_inval_engines sends FULL invalidation when GuC submission is active. */
+	g_send_calls = 0;
+	memset(g_last_action, 0, sizeof(g_last_action));
+	assert(send_tlb_inval_engines(&gt.tlb_inval, 0x42) == 0);
+	assert(g_send_calls == 1);
+	assert(g_last_len == 3);
+	assert(g_last_action[0] == XE_GUC_ACTION_TLB_INVALIDATION);
+	assert(g_last_action[1] == 0x42);
+	assert(g_last_action[2] == MAKE_INVAL_OP(XE_GUC_TLB_INVAL_FULL));
+
+	/* 2. send_tlb_inval_engines returns -ECANCELED when GuC submission is inactive. */
+	guc.submission_state.enabled = false;
+	g_send_calls = 0;
+	assert(send_tlb_inval_engines(&gt.tlb_inval, 0x43) == -ECANCELED);
+	assert(g_send_calls == 0);
+
+	/* 3. ggtt_invalidate_gt_tlb invalidates both GuC GGTT and GT engine TLBs. */
+	g_ggtt_calls = 0;
+	g_engine_calls = 0;
+	ggtt_invalidate_gt_tlb(&gt);
+	assert(g_ggtt_calls == 1);
+	assert(g_engine_calls == 1);
+
+	/* 4. NULL gt is a safe no-op. */
+	ggtt_invalidate_gt_tlb(NULL);
+	assert(g_ggtt_calls == 1);
+	assert(g_engine_calls == 1);
+	(void)keep_xe_tlb_inval_engines;
+
+	puts("ok: xe-ggtt-tlb host tests passed");
+	return 0;
+}
