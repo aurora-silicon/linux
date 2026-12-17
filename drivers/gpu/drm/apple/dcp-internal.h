@@ -1624,6 +1624,8 @@ struct apple_dcp {
 	/* Attributes of the connector */
 	int connector_type;
 	int fixed_connector_type;
+	/* The fixed HDMI port has its CEC line wired (DT apple,hdmi-cec) */
+	bool hdmi_cec;
 
 	/* Attributes of the connected display */
 	int width_mm, height_mm;
