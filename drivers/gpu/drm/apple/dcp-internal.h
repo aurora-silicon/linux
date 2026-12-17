@@ -755,6 +755,7 @@ struct dcp_indicator_frame {
 	/* Visible indicator bounds in native scanout coordinates (no min-surface pad). */
 	struct dcp_rect vis;
 	bool used_dot;
+	bool used_custom;
 };
 
 /* Kernel-owned capture indicator surface; see dcp-indicator.c. */
@@ -775,6 +776,8 @@ struct dcp_camera_indicator {
 	struct dcp_ind_visible visible;
 	/* What every swap must carry, as the capture privacy core asked. */
 	struct dcp_ind_presentation want;
+	/* Active v3 validated theme reference (NULL: built-in default). */
+	struct capture_privacy_theme *want_theme;
 	unsigned int style;
 	/* The image drawn for want and the current geometry; NULL: none yet. */
 	struct dcp_indicator_frame *cur;
