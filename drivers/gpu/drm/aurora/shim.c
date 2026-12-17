@@ -3423,8 +3423,9 @@ static void aurora_clpc_wake_fn(struct work_struct *work)
 
 	mutex_lock(&ctx->lock);
 	if (!atomic_read(&ctx->dying) && atomic_read(&ctx->active)) {
-		if (ctx->pmgr_tracked && !ctx->pmgr_busy && apple_pmgr_gpu_busy_get() == 0)
-			ctx->pmgr_busy = true;
+		if (ctx->pmgr_tracked && !READ_ONCE(ctx->pmgr_busy) &&
+		    apple_pmgr_gpu_busy_get() == 0)
+			WRITE_ONCE(ctx->pmgr_busy, true);
 		if (ctx->gpu) {
 			apple_clpc_gpu_set_active(ctx->gpu, true);
 			apple_clpc_gpu_set_busy(ctx->gpu, 1000);
@@ -3440,9 +3441,9 @@ static void aurora_clpc_clear_busy(struct aurora_clpc_ctx *ctx)
 		apple_clpc_gpu_clear_busy(ctx->gpu);
 		apple_clpc_gpu_set_active(ctx->gpu, false);
 	}
-	if (ctx->pmgr_busy) {
+	if (READ_ONCE(ctx->pmgr_busy)) {
 		apple_pmgr_gpu_busy_put();
-		ctx->pmgr_busy = false;
+		WRITE_ONCE(ctx->pmgr_busy, false);
 	}
 }
 
@@ -3591,6 +3592,7 @@ void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr)
 void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx)
 {
 	unsigned long flags;
+	bool need_wake = false;
 
 	if (!ctx || atomic_read(&ctx->dying))
 		return;
@@ -3600,20 +3602,37 @@ void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx)
 	WRITE_ONCE(ctx->last_poke_jiffies, jiffies);
 	/* Pair with the idle worker's barrier after clearing active. */
 	smp_mb();
-	if (likely(atomic_read(&ctx->active)))
-		return;
-
-	spin_lock_irqsave(&ctx->state_lock, flags);
-	if (atomic_read(&ctx->dying) || atomic_read(&ctx->active)) {
+	if (unlikely(!atomic_read(&ctx->active))) {
+		spin_lock_irqsave(&ctx->state_lock, flags);
+		if (!atomic_read(&ctx->dying) && !atomic_read(&ctx->active)) {
+			atomic_set(&ctx->active, 1);
+			aurora_clpc_write_effort(ctx->effort_ptr, 0x10000);
+			need_wake = true;
+		}
 		spin_unlock_irqrestore(&ctx->state_lock, flags);
-		return;
+		if (need_wake) {
+			if (ctx->gpu)
+				queue_work(system_dfl_wq, &ctx->wake_work);
+			mod_delayed_work(system_dfl_wq, &ctx->idle_work,
+					 msecs_to_jiffies(AURORA_CLPC_IDLE_MS));
+		}
 	}
-	atomic_set(&ctx->active, 1);
-	aurora_clpc_write_effort(ctx->effort_ptr, 0x10000);
-	spin_unlock_irqrestore(&ctx->state_lock, flags);
 
-	queue_work(system_dfl_wq, &ctx->wake_work);
-	mod_delayed_work(system_dfl_wq, &ctx->idle_work, msecs_to_jiffies(AURORA_CLPC_IDLE_MS));
+	/*
+	 * On chips without a CLPC GPU input, confirm apple-pmgr-misc fabric,
+	 * DCS, and display rails synchronously before ringing the GPU doorbell
+	 * and retry on the next poke if a prior call raced suspend (-EAGAIN).
+	 */
+	if (ctx->pmgr_tracked && unlikely(!READ_ONCE(ctx->pmgr_busy))) {
+		mutex_lock(&ctx->lock);
+		if (!atomic_read(&ctx->dying) && atomic_read(&ctx->active) &&
+		    !ctx->pmgr_busy && apple_pmgr_gpu_busy_get() == 0) {
+			WRITE_ONCE(ctx->pmgr_busy, true);
+			mod_delayed_work(system_dfl_wq, &ctx->idle_work,
+					 msecs_to_jiffies(AURORA_CLPC_IDLE_MS));
+		}
+		mutex_unlock(&ctx->lock);
+	}
 }
 
 void aurora_shim_clpc_set_power_mw(struct aurora_clpc_ctx *ctx, u32 power_mw)
@@ -3762,9 +3781,9 @@ void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx)
 		apple_clpc_gpu_set_active(ctx->gpu, false);
 		apple_clpc_gpu_put(ctx->gpu);
 	}
-	if (ctx->pmgr_busy) {
+	if (READ_ONCE(ctx->pmgr_busy)) {
 		apple_pmgr_gpu_busy_put();
-		ctx->pmgr_busy = false;
+		WRITE_ONCE(ctx->pmgr_busy, false);
 	}
 	if (ctx->pmgr_tracked) {
 		apple_pmgr_gpu_tracking_stop();
