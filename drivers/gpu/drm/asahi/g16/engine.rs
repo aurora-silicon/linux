@@ -338,6 +338,21 @@ fn ta_ring_orders_prev(producer_initbm: bool) -> bool {
     !producer_initbm
 }
 
+/// Returns the newest in-flight clustered TA stamp on `pair`, preferring earlier members of the
+/// current batch (`prefix_last`) over previously published flights (`flights`, newest first).
+/// Uses `Option<u32>` rather than a zero sentinel because wrapped stamps include `0`.
+fn prev_clustered_ta_target(
+    prefix_last: Option<u32>,
+    pair: usize,
+    flights: impl IntoIterator<Item = (usize, Option<u32>)>,
+) -> Option<u32> {
+    prefix_last.or_else(|| {
+        flights
+            .into_iter()
+            .find_map(|(fl_pair, stamp)| (fl_pair == pair).then_some(stamp).flatten())
+    })
+}
+
 /// Returns the pair-local TA stamp that a render must wait on via `prev_barrier`, or `None` when
 /// no explicit same-pair TA->TA barrier is needed.
 ///
@@ -411,9 +426,9 @@ pub(crate) struct Flight {
     pub(crate) target: u32,
     pub(crate) head: u32,
     pub(crate) c_start: u32,
-    /// Render: final TA/FS stamps, newest clustered TA stamp (0 if none), ring ends and positions.
+    /// Render: final TA/FS stamps, newest clustered TA stamp (`None` if none), ring ends/positions.
     pub(crate) ta_target: u32,
-    pub(crate) clustered_ta_target: u32,
+    pub(crate) clustered_ta_target: Option<u32>,
     pub(crate) fs_target: u32,
     pub(crate) ta_head: u32,
     pub(crate) fs_head: u32,
@@ -487,7 +502,7 @@ impl Flight {
             head: 0,
             c_start: 0,
             ta_target: 0,
-            clustered_ta_target: 0,
+            clustered_ta_target: None,
             fs_target: 0,
             ta_head: 0,
             fs_head: 0,
@@ -547,7 +562,7 @@ struct Prefix {
     pair_draw: u64,
     last_ct: u32,
     last_ta: u32,
-    last_clustered_ta: u32,
+    last_clustered_ta: Option<u32>,
     last_fs: u32,
     /// Compute commands staged onto the VM's shared compute UMA descriptor in this prefix.
     uma_delta: u64,
@@ -3866,7 +3881,7 @@ impl Firmware {
         f.clustered_ta_target = if render {
             prefix.last_clustered_ta
         } else {
-            0
+            None
         };
         f.fs_target = prefix.last_fs;
         f.head = prefix.c_head;
@@ -4710,16 +4725,15 @@ impl Firmware {
         // Behind a render on another pair the stage-order waits above stand in for both and
         // are always posted: ring order holds only within one pair. Emit `ta_fs_barrier` only
         // when `plan.ta_fs_wait` names an in-flight FS stamp.
-        let prev_clustered_ta = if pf.last_clustered_ta != 0 {
-            Some(pf.last_clustered_ta)
-        } else {
+        let prev_clustered_ta = prev_clustered_ta_target(
+            pf.last_clustered_ta,
+            pair,
             self.engine
                 .flights
                 .iter()
                 .rev()
-                .find(|fl| fl.render_pair as usize == pair && fl.clustered_ta_target != 0)
-                .map(|fl| fl.clustered_ta_target)
-        };
+                .map(|fl| (fl.render_pair as usize, fl.clustered_ta_target)),
+        );
         let fs_ordered = fs_ring_orders_prev(producer_initbm, init_buffer);
         let (ta_prev, fs_prev) = match prior {
             Some((q, ta, fs, _)) => {
@@ -4859,7 +4873,7 @@ impl Firmware {
         pf.pair_draw = pair_draw;
         pf.last_ta = target;
         if cl.is_some() {
-            pf.last_clustered_ta = target;
+            pf.last_clustered_ta = Some(target);
         }
         pf.last_fs = target;
         pf.prev = Prev::Render;
