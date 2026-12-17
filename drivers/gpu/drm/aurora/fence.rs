@@ -463,6 +463,7 @@ struct StampEntry {
     kick: u64,
     published: u64,
     unstarted_at_restart: bool,
+    restart_suspect: bool,
     qos: [QosOwner; 2],
     qos_owners: u8,
     released: bool,
@@ -498,6 +499,7 @@ impl StampEntry {
             kick: 0,
             published: 0,
             unstarted_at_restart: false,
+            restart_suspect: false,
             qos: [QosOwner::NONE; 2],
             qos_owners: 0,
             released: false,
@@ -719,6 +721,7 @@ impl Drop for StampSlotInner {
 
 impl StampSlotInner {
     fn leaves(&mut self, idx: usize) {
+        self.ring[idx].restart_suspect = false;
         let n = core::mem::take(&mut self.ring[idx].qos_owners);
         if n != 0 {
             if let Some(qos) = self.qos.as_ref() {
@@ -1053,6 +1056,7 @@ impl StampSlot {
                 kick: 0,
                 published: PUBLICATIONS.fetch_add(1, Ordering::Relaxed) + 1,
                 unstarted_at_restart: false,
+                restart_suspect: false,
                 qos: [QosOwner::NONE; 2],
                 qos_owners: 0,
                 released: false,
@@ -1588,6 +1592,27 @@ impl StampSlot {
         (failed, kept)
     }
 
+    /// Marks the Classic compute commands still pending when a recovery starts. While it
+    /// restarts, the firmware can move the stamps of compute commands it cancelled to their
+    /// targets without running them, so for these a reached stamp does not prove the command
+    /// ran: only its ticks do. One that retires without valid ticks fails with `ECANCELED`,
+    /// as does one with no ticks to read (a sampler heap shares their words, `FwTimes::None`).
+    /// Called before the firmware restarts, after the commands it already completed retired.
+    pub(crate) fn mark_classic_restart(&self) -> usize {
+        let mut g = self.inner.lock();
+        let mut marked = 0;
+        let mut i = g.tail;
+        while i != g.head {
+            let e = &mut g.ring[i & STAMP_RING_MASK];
+            i = i.wrapping_add(1);
+            if e.is_compute && e.failed.is_none() {
+                e.restart_suspect = true;
+                marked += 1;
+            }
+        }
+        marked
+    }
+
     pub(crate) fn fail_kept_compute(&self, err: Error) {
         {
             let mut g = self.inner.lock();
@@ -1839,6 +1864,9 @@ impl StampSlot {
                 {
                     failed = Some(ENODATA);
                     ticks = None;
+                }
+                if failed.is_none() && ticks.is_none() && g.ring[idx].restart_suspect {
+                    failed = Some(ECANCELED);
                 }
                 if failed.is_none()
                     && g.ring[idx]
