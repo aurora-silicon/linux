@@ -2384,6 +2384,7 @@ out_free_hdr:
 		} else {
 			bpf_jit_binary_pack_free(ro_header, header);
 		}
+		ro_header = NULL;
 	}
 	goto out_off;
 }
