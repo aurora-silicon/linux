@@ -1782,7 +1782,7 @@ static void apple_dpxbar_rpm_release(void *data)
 		pm_runtime_put_sync_suspend(xbar->dev);
 }
 
-static void apple_dpxbar_common_domain_release(void *data)
+static void apple_dpxbar_t8142_quiesce(void *data)
 {
 	struct apple_dpxbar *xbar = data;
 	struct device *pd;
@@ -1803,6 +1803,31 @@ static void apple_dpxbar_common_domain_release(void *data)
 			xbar->aux_clk_state[i] = -1;
 			xbar->aux_pclk[i] = 0;
 		}
+		if (test_and_clear_bit(i, &xbar->rpm_held))
+			rpm_puts++;
+		if (test_and_clear_bit(i, &xbar->aux_rpm_held))
+			rpm_puts++;
+	}
+	pd = xbar->common_pd;
+	spin_unlock_irqrestore(&xbar->lock, flags);
+
+	if (pd) {
+		while (rpm_puts--)
+			pm_runtime_put_sync_suspend(pd);
+	}
+}
+
+static void apple_dpxbar_common_domain_release(void *data)
+{
+	struct apple_dpxbar *xbar = data;
+	struct device *pd;
+	unsigned long flags;
+	unsigned int i, rpm_puts = 0;
+
+	guard(mutex)(&xbar->rpm_lock);
+	spin_lock_irqsave(&xbar->lock, flags);
+	xbar->removed = true;
+	for (i = 0; i < T8142_MUX_MAX; i++) {
 		if (test_and_clear_bit(i, &xbar->rpm_held))
 			rpm_puts++;
 		if (test_and_clear_bit(i, &xbar->aux_rpm_held))
@@ -1921,6 +1946,15 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
 		if (ret)
 			return ret;
 		ret = devm_add_action_or_reset(dev, apple_dpxbar_rpm_release, dpxbar);
+		if (ret)
+			return ret;
+	} else if (hw->ops == &apple_dpxbar_t8142_ops) {
+		/*
+		 * Register after ioremap and before mux registration so unbind
+		 * quiesces active AUX clocks before iounmap and common_pd detach,
+		 * including on older trees without power-domain-names.
+		 */
+		ret = devm_add_action_or_reset(dev, apple_dpxbar_t8142_quiesce, dpxbar);
 		if (ret)
 			return ret;
 	}
@@ -2636,11 +2670,18 @@ static void apple_dpxbar_hibernation_restore_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(xbar->regs + CROSSBAR_ATC_EN), 0U);
 }
 
+static void apple_dpxbar_test_iounmap_sentinel(void *data)
+{
+	struct apple_dpxbar *xbar = data;
+
+	xbar->regs = NULL;
+}
+
 static void apple_dpxbar_t8142_aux_acquire_test(struct kunit *test)
 {
 	struct apple_dpxbar_pm_test_flags flags = { .fw_suspend = true };
 	struct apple_dpxbar *xbar;
-	void *regs;
+	void *regs, *grp;
 
 	test->priv = &flags;
 	kunit_activate_static_stub(test, apple_dpxbar_suspend_via_firmware,
@@ -2701,16 +2742,33 @@ static void apple_dpxbar_t8142_aux_acquire_test(struct kunit *test)
 						       APPLE_DPXBAR_SRC_AUX0), -EBUSY);
 	xbar->enabled[0] = false;
 
-	/* Unbind tears down active AUX, sets removed, and rejects new acquires. */
+	/*
+	 * Verify reverse devres release order (probe order: ioremap sentinel
+	 * -> t8142_quiesce) with no common_pd: quiesce must tear down active
+	 * AUX clocks while regs are still mapped, before sentinel nulls regs.
+	 */
+	grp = devres_open_group(xbar->dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, grp);
+	KUNIT_ASSERT_EQ(test,
+			devm_add_action_or_reset(xbar->dev,
+						 apple_dpxbar_test_iounmap_sentinel,
+						 xbar), 0);
+	KUNIT_ASSERT_EQ(test,
+			devm_add_action_or_reset(xbar->dev,
+						 apple_dpxbar_t8142_quiesce,
+						 xbar), 0);
 	KUNIT_ASSERT_EQ(test, apple_dpxbar_aux_acquire(&xbar->chip->mux[0],
 						       APPLE_DPXBAR_SRC_AUX0), 0);
-	apple_dpxbar_common_domain_release(xbar);
+	devres_release_group(xbar->dev, grp);
+	KUNIT_EXPECT_PTR_EQ(test, (void __force *)xbar->regs, NULL);
 	KUNIT_EXPECT_TRUE(test, xbar->removed);
 	KUNIT_EXPECT_FALSE(test, xbar->aux_active[0]);
-	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x00) & BIT(0), 0U);
+	KUNIT_EXPECT_EQ(test, readl((void __iomem *)regs + 0x00) & BIT(0), 0U);
 	KUNIT_EXPECT_EQ(test, apple_dpxbar_aux_acquire(&xbar->chip->mux[0],
 						       APPLE_DPXBAR_SRC_AUX0), -ENODEV);
 	apple_dpxbar_aux_release(&xbar->chip->mux[0]);
+	/* Post-iounmap common_domain_release touches no registers. */
+	apple_dpxbar_common_domain_release(xbar);
 
 	/* Non-T8142 crossbar returns -EOPNOTSUPP. */
 	xbar = apple_dpxbar_test_alloc(test, "apple-dpxbar-t6000-aux",
