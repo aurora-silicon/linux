@@ -36,6 +36,7 @@
 #include <asm/fixmap.h>
 #include <asm/pgtable-hooks.h>
 #include <asm/por.h>
+#include <asm/vmsa_ops.h>
 #include <linux/mmdebug.h>
 #include <linux/mm_types.h>
 #include <linux/sched.h>
@@ -1616,6 +1617,46 @@ static inline pte_t __get_and_clear_full_ptes(struct mm_struct *mm,
 				unsigned int nr, int full)
 {
 	pte_t pte, tmp_pte;
+
+	if (arm64_pgtable_write_batch_enabled() && is_lazy_mmu_mode_active() &&
+	    (arm64_vmsa_hw_dbm_disabled() || !(read_sysreg(tcr_el1) & TCR_HD))) {
+		bool hw_af = IS_ENABLED(CONFIG_ARM64_HW_AFDBM);
+		bool can_defer = true;
+		unsigned int i;
+
+		pte = __ptep_get(ptep);
+		if ((pte_val(pte) & PTE_CONT) ||
+		    (hw_af && (pte_val(pte) & PTE_VALID) &&
+		     !(pte_val(pte) & PTE_AF))) {
+			can_defer = false;
+		} else {
+			for (i = 1; i < nr; i++) {
+				tmp_pte = __ptep_get(ptep + i);
+				if ((pte_val(tmp_pte) & PTE_CONT) ||
+				    (hw_af && (pte_val(tmp_pte) & PTE_VALID) &&
+				     !(pte_val(tmp_pte) & PTE_AF))) {
+					can_defer = false;
+					break;
+				}
+				if (pte_dirty(tmp_pte))
+					pte = pte_mkdirty(pte);
+				if (pte_young(tmp_pte))
+					pte = pte_mkyoung(pte);
+			}
+		}
+
+		if (can_defer) {
+			if (IS_ENABLED(CONFIG_PAGE_TABLE_CHECK)) {
+				for (i = 0; i < nr; i++)
+					page_table_check_pte_clear(mm,
+						addr + i * mm_page_size(mm),
+						__ptep_get(ptep + i));
+			}
+			__arm64_pgtable_write_range(&pte_val(*ptep), 0, 0, nr,
+						    ARM64_PGTABLE_LEVEL_L3);
+			return pte;
+		}
+	}
 
 	if (nr > 1 && arm64_pgtable_write_hooks_enabled()) {
 		if (IS_ENABLED(CONFIG_PAGE_TABLE_CHECK)) {

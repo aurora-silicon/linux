@@ -2,6 +2,7 @@
 #include <linux/bitfield.h>
 #include <linux/efi.h>
 #include <linux/errno.h>
+#include <linux/export.h>
 #include <linux/jump_label.h>
 #include <linux/mmu_context.h>
 #include <linux/mutex.h>
@@ -21,6 +22,8 @@
 
 DEFINE_STATIC_KEY_FALSE(arm64_vmsa_ops_active);
 DEFINE_STATIC_KEY_FALSE(arm64_vmsa_no_user_cnp);
+DEFINE_STATIC_KEY_FALSE(arm64_vmsa_no_hw_dbm);
+EXPORT_SYMBOL_GPL(arm64_vmsa_no_hw_dbm);
 
 static DEFINE_MUTEX(vmsa_ops_lock);
 static const struct arm64_vmsa_ops *vmsa_ops;
@@ -490,6 +493,8 @@ int arm64_vmsa_ops_register(const struct arm64_vmsa_ops *ops)
 		if (system_supports_cnp())
 			on_each_cpu(vmsa_sync_user_cnp_local, NULL, 1);
 	}
+	if (ops->caps & ARM64_VMSA_CAP_NO_HW_DBM)
+		static_branch_enable(&arm64_vmsa_no_hw_dbm);
 
 #ifdef CONFIG_EFI
 	if ((ops->caps & ARM64_VMSA_CAP_NO_EFI_RUNTIME) &&
@@ -528,6 +533,8 @@ void arm64_vmsa_ops_unregister(const struct arm64_vmsa_ops *ops)
 		if (system_supports_cnp())
 			on_each_cpu(vmsa_sync_user_cnp_local, NULL, 1);
 	}
+	if (ops->caps & ARM64_VMSA_CAP_NO_HW_DBM)
+		static_branch_disable(&arm64_vmsa_no_hw_dbm);
 
 	static_branch_disable(&arm64_vmsa_ops_active);
 	WRITE_ONCE(arm64_vmsa_entry_set_enia_hook, NULL);

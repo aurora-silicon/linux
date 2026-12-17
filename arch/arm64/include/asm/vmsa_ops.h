@@ -184,6 +184,7 @@ struct arm64_vmsa_ops {
 
 DECLARE_STATIC_KEY_FALSE(arm64_vmsa_ops_active);
 DECLARE_STATIC_KEY_FALSE(arm64_vmsa_no_user_cnp);
+DECLARE_STATIC_KEY_FALSE(arm64_vmsa_no_hw_dbm);
 
 int arm64_vmsa_ops_register(const struct arm64_vmsa_ops *ops);
 void arm64_vmsa_ops_unregister(const struct arm64_vmsa_ops *ops);
@@ -235,6 +236,17 @@ void __arm64_vmsa_mair_clear_set(u64 clear, u64 set);
 static __always_inline bool arm64_vmsa_user_cnp_allowed(void)
 {
 	return !static_branch_unlikely(&arm64_vmsa_no_user_cnp);
+}
+
+/**
+ * arm64_vmsa_hw_dbm_disabled() - Check if hardware DBM is suppressed by backend
+ *
+ * Return: true if an active backend declares ARM64_VMSA_CAP_NO_HW_DBM,
+ * false otherwise.
+ */
+static __always_inline bool arm64_vmsa_hw_dbm_disabled(void)
+{
+	return static_branch_unlikely(&arm64_vmsa_no_hw_dbm);
 }
 
 /**
@@ -418,6 +430,11 @@ static __always_inline void arm64_vmsa_cpu_suspend_exit(void)
 static __always_inline bool arm64_vmsa_user_cnp_allowed(void)
 {
 	return true;
+}
+
+static __always_inline bool arm64_vmsa_hw_dbm_disabled(void)
+{
+	return false;
 }
 
 static __always_inline bool vmsa_try_switch_user_root(phys_addr_t pgd_phys,
