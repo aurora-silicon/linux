@@ -358,7 +358,8 @@ fn auxiliary(q: &uapi::drm_aurora_ray_query, tables: Tables) -> Result<u32> {
 pub(crate) struct ComputeRay {
     pub(crate) tables: Tables,
     pub(crate) gen1: Gen1Scratch,
-    /// M5.
+    /// M5. On a G17P-register board, [`Self::gen1`] holds the scratch the registers encode and
+    /// this one the pool envelope ([`Self::on_gen1_registers`]).
     pub(crate) gen2: Gen2Scratch,
     /// M5: the per-USC pages of the scratch's auxiliary storage (`0x0d479`), which its pool is
     /// sized for (stock `cdm_auxiliary_allocation`).
@@ -399,6 +400,21 @@ impl ComputeRay {
                 })
             }
         }
+    }
+
+    /// An M5 dispatch's ray state on a board whose register file is G17P's Gen1 one (the A18
+    /// Pro on 27.2, board `g17p_regs`), as stock checks it before queue admission (`m5`
+    /// `ScratchRequest::gen1`, g17/fw/m5/compute.rs; g17/runtime/backend.rs `prepare_command`).
+    /// The Gen2 scratch stays: the planner sizes the pool with its larger envelope. The
+    /// registers take the Gen1 scratch of the same layout, which must agree on enablement (a
+    /// clique count alone enables Gen2 storage but no Gen1 scratch), and Gen1 owns its tail
+    /// reservation, so an auxiliary allocation is refused. Only for [`Tier::M5`] state.
+    pub(crate) fn on_gen1_registers(self) -> Result<Self> {
+        let gen1 = Gen1Scratch::new(self.gen2.layout)?;
+        if gen1.enabled() != self.gen2.enabled() || self.auxiliary != 0 {
+            return Err(EINVAL);
+        }
+        Ok(Self { gen1, ..self })
     }
 
     /// The scratch of the tier's model is enabled (the SCS brackets and kick bit 61 apply).

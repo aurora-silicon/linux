@@ -115,6 +115,9 @@ pub(crate) struct RenderLimits {
     /// The command set compute packets' `DRM_AURORA_SUB_RAY_QUERY` is checked for
     /// (`DRM_AURORA_FEAT_COMPUTE_RAY_QUERY`); [`rt::Tier::None`] refuses it.
     pub(crate) ray: rt::Tier,
+    /// [`rt::Tier::M5`] commands on G17P's Gen1 register file (board `g17p_regs`): compute ray
+    /// state is checked for both scratch models ([`rt::ComputeRay::on_gen1_registers`]).
+    pub(crate) ray_gen1_regs: bool,
     /// Render packets take `DRM_AURORA_SUB_RAY_QUERY` (`DRM_AURORA_FEAT_RENDER_RAY_QUERY`).
     pub(crate) render_ray: bool,
 }
@@ -154,6 +157,7 @@ impl RenderLimits {
             compute_attachments: spec.has_flag(crate::chip::CHIP_F_COMPUTE_MCACHE),
             render_prior: spec.render_pairs() > 1,
             ray: rt_tier(spec),
+            ray_gen1_regs: rt_tier(spec) == rt::Tier::M5 && spec.is_g17p_silicon(),
             render_ray: render_ray(spec),
         }
     }
@@ -236,6 +240,7 @@ impl RenderLimits {
         compute_attachments: false,
         render_prior: true,
         ray: rt::Tier::None,
+        ray_gen1_regs: false,
         render_ray: false,
     };
 }
@@ -687,7 +692,12 @@ pub(crate) fn decode_packet(
                     read_pod(pkt, pay_off + i * rt::RAY_QUERY_SIZE).ok_or(EINVAL)
                 };
                 if compute {
-                    out.compute_ray = rt::ComputeRay::new(&entry(0)?, limits.ray)?;
+                    let ray = rt::ComputeRay::new(&entry(0)?, limits.ray)?;
+                    out.compute_ray = if limits.ray_gen1_regs {
+                        ray.on_gen1_registers()?
+                    } else {
+                        ray
+                    };
                 } else {
                     out.render_ray = [
                         rt::StageRay::new(&entry(0)?)?,

@@ -475,7 +475,8 @@ pub(crate) fn encode_sksm_compute_m5_for(
         };
 
     let scratch = a.ray.gen2;
-    let scs = scratch.enabled();
+    /* G17P's register file takes the Gen1 scratch, whose enablement decode matched to Gen2. */
+    let scs = if a.g17p_regs { a.ray.gen1.enabled() } else { scratch.enabled() };
     let ift = a.ray.tables.m5_words();
     let window_disp = (if hal400 && !scs { 0x00ff_0000 } else { scratch.window_word() })
         | (u64::from(a.matrix_ops) << 25);
@@ -493,25 +494,23 @@ pub(crate) fn encode_sksm_compute_m5_for(
     };
 
     let (ckpt, total) = if a.g17p_regs {
+        /* The Gen1 register file under the M5 layout (stock g17/fw/m5/compute.rs `populate`):
+         * the Gen1 table words, scratch size, tail, stack and window. Decode refused an
+         * auxiliary override and a layout the two scratch models disagree on. */
+        let gen1 = a.ray.gen1;
+        let ift = a.ray.tables.gen1_words();
         let mut rw = RegWriter::new(d, 0x040);
         if scs {
             rw.push(0x17d9, 1);
         }
-        let aux_word = if a.ray.auxiliary != 0 {
-            u64::from(a.ray.auxiliary)
-        } else if scs {
-            8
-        } else {
-            0
-        };
         regs!(rw;
             0x1a510 => pre, 0x1a420 => a.cdm_base_va, 0x1a4d0 => pre + preempt_state,
             0x1a4d8 => pre + preempt_state + 8, 0x1a4e0 => pre + preempt_state + 16,
             0x1a4e8 => pre + preempt_state + 24, 0x1a440 => 0x1_5402_4201, 0x1a458 => dispatch,
             0x101d9 => 0x1c, 0x1a089 => ift[0], 0x1a091 => ift[1], 0x1a059 => ift[2],
             0x1a061 => ift[3], 0x1a0b9 => ift[4], 0x1a0c1 => ift[5],
-            0x101d1 => scratch.size_word(), 0x0d479 => aux_word,
-            0x1a0e9 => scratch.stack_word(), 0x107a1 => scratch.window_word(),
+            0x101d1 => gen1.size_word(), 0x0d479 => gen1.tail_word(crate::rt::G17P_TAIL),
+            0x1a0e9 => gen1.stack_word(), 0x107a1 => gen1.window_word(),
             0x0a599 => a.resource_policy, 0x0d411 => 0x0002_0000_0001, 0x1a540 => obj_ids,
             0x014a9 => obj_ids, 0x0a351 => obj_ids, 0x10201 => key, 0x10428 => key,
             0x14028 => u64::from(a.free_list_slot), 0x14070 => a.usage_gva | 1,
