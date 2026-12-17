@@ -5985,6 +5985,7 @@ mod tests {
     #[test]
     fn test_classic_restart_suspect_compute() {
         use fence::FwTimes;
+        use kernel::dma_fence::RawDmaFence;
         let (s, e) = (0x1_0000_1000u64, 0x1_0000_1000u64 + fence::COMMAND_TIMESTAMP_HZ);
         let (ticks, zero) = ([s as u32, (s >> 32) as u32, e as u32, (e >> 32) as u32], [0u32; 4]);
         let (ran, unrun) = (FwTimes::ClassicCompute(ticks.as_ptr().cast()),
