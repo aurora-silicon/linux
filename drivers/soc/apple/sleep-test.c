@@ -741,6 +741,34 @@ static void apple_sleep_test_t6040_wdt_span(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, t6040_wdt_resource_ok(&elsewhere));
 }
 
+static void apple_sleep_test_t6040_wake_masks(struct kunit *test)
+{
+	struct apple_sleep *s;
+	u32 mask[WAKE_WORDS] = {};
+	bool found_smc_outbox = false;
+	unsigned int i;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->soc = &t6040_sleep_soc;
+
+	KUNIT_ASSERT_EQ(test, s->soc->wake_words, (unsigned int)AOP_WAKE_WORDS);
+	KUNIT_ASSERT_LE(test, s->soc->nwake_names, (unsigned int)WAKE_SOURCES_MAX);
+	for (i = 0; i < s->soc->nwake_names; i++) {
+		s->wake_enable[i] = s->soc->wake_names[i].id;
+		if (!strcmp(s->soc->wake_names[i].name, "SMC.OutboxNotEmpty")) {
+			found_smc_outbox = true;
+			KUNIT_EXPECT_EQ(test, s->soc->wake_names[i].id, 106U);
+		}
+	}
+	s->wake_enable_count = s->soc->nwake_names;
+	KUNIT_EXPECT_TRUE(test, found_smc_outbox);
+
+	sleep_wake_masks(s, mask);
+	for (i = 0; i < AOP_WAKE_WORDS; i++)
+		KUNIT_EXPECT_EQ_MSG(test, mask[i], t6040_wake_mask[i], "word %u", i);
+}
+
 struct apple_sleep_test_slp_ddr_saved {
 	bool usb;
 	unsigned int coproc;
@@ -2468,6 +2496,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t6050_spmi_ack),
 	KUNIT_CASE(apple_sleep_test_apcie_slots),
 	KUNIT_CASE(apple_sleep_test_t6040_wdt_span),
+	KUNIT_CASE(apple_sleep_test_t6040_wake_masks),
 	KUNIT_CASE(apple_sleep_test_slp_ddr_voters),
 	KUNIT_CASE(apple_sleep_test_t8103_gates),
 	KUNIT_CASE(apple_sleep_test_t8103_legacy_fw_policy),

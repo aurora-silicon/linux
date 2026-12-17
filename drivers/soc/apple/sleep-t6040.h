@@ -601,6 +601,40 @@ static void t6040_sio_ps_restore(struct t6040_sleep *s)
 			 failed, raised);
 }
 
+#define T6040_WAKE_LAST_WORD	0x00003fff
+
+/*
+ * Confirmed from live J616s ADT /arm-io/pmgr ap-wake-sources.
+ * Matches the 25 unmasked bits in t6040_wake_mask[].
+ */
+static const struct apple_sleep_wake_name t6040_wake_names[] = {
+	{ 13,  "AOP.GPIO.IRQ4" },
+	{ 15,  "AOP.GPIO.IRQ6" },
+	{ 25,  "AOP.Outbox0_NotEmpty" },
+	{ 27,  "AOP.Outbox1_NotEmpty" },
+	{ 28,  "AOP.CPUWakeupAP" },
+	{ 41,  "NUB.WakeupAP" },
+	{ 44,  "NUB.GPIO.IRQ2" },
+	{ 48,  "NUB.GPIO.IRQ6" },
+	{ 50,  "NUB.APWatchdog" },
+	{ 51,  "NUB.APWakeupTime" },
+	{ 52,  "NUB.SPMI0Sw0IRQ" },
+	{ 53,  "NUB.SPMI0Sw1IRQ" },
+	{ 55,  "NUB.SPMI0Sw3IRQ" },
+	{ 101, "SMC.CPUWakeupAP" },
+	{ 106, "SMC.OutboxNotEmpty" },
+	{ 126, "ATC0.PMGRCIOWakeup" },
+	{ 127, "ATC1.PMGRCIOWakeup" },
+	{ 128, "ATC2.PMGRCIOWakeup" },
+	{ 129, "ATC3.PMGRCIOWakeup" },
+	{ 130, "ATC0.PMGRUSBWakeup" },
+	{ 131, "ATC1.PMGRUSBWakeup" },
+	{ 132, "ATC2.PMGRUSBWakeup" },
+	{ 133, "ATC3.PMGRUSBWakeup" },
+	{ 155, "MTP.DOCK.CHANNELS.AP0.IRQ" },
+	{ 167, "MTP.OutboxNotEmpty" },
+};
+
 /*
  * The 9 AOP-global wake-source masks armed before an S2R
  * (the platform's AP wake sources).
@@ -871,11 +905,20 @@ static void t6040_axi2af_rearm(struct t6040_sleep *s)
 /* Arm the 9 AOP-global wake masks before the commit, saving the old words. */
 static void t6040_wake_arm(struct t6040_sleep *s)
 {
+	u32 mask[AOP_WAKE_WORDS];
 	int i;
 
+	if (s->core->wake_enable_count > 0)
+		sleep_wake_masks(s->core, mask);
+	else
+		memcpy(mask, t6040_wake_mask, sizeof(mask));
+
 	for (i = 0; i < AOP_WAKE_WORDS; i++) {
+		u32 valid = i == AOP_WAKE_WORDS - 1 ? T6040_WAKE_LAST_WORD : U32_MAX;
+
 		s->wake_mask_saved[i] = readl(s->aop_global + AOP_WAKE_MASK(i));
-		writel(t6040_wake_mask[i], s->aop_global + AOP_WAKE_MASK(i));
+		writel(mask[i], s->aop_global + AOP_WAKE_MASK(i));
+		s->core->wake_armed[i] = ~mask[i] & valid;
 	}
 	s->wake_mask_saved_valid = true;
 }
@@ -2157,6 +2200,12 @@ static int t6040_sleep_map_regs(struct apple_sleep *c)
 	t6040_sleep_map_gp(s);
 	t6040_ed_map(dev);
 
+	if (of_property_present(dev->of_node, "apple,wake-enable")) {
+		ret = apple_sleep_read_wake_sources(c);
+		if (ret)
+			return ret;
+	}
+
 	s->mbox = c->mbox;
 	c->ps = s->soc_east;
 	c->wdt = s->wdt;
@@ -2386,8 +2435,10 @@ static void t6040_sleep_wake(struct apple_sleep *c)
 	t6040_sleep_set_wd2(s, WDT_SUSPEND_SECS);
 	t6040_wake_sync();
 
-	for (i = 0; i < AOP_WAKE_WORDS; i++)
+	for (i = 0; i < AOP_WAKE_WORDS; i++) {
 		s->wake_status[i] = readl(s->aop_global + AOP_WAKE_STATUS(i));
+		c->wake_status[i] = s->wake_status[i];
+	}
 	s->returned = true;
 }
 
@@ -2437,6 +2488,10 @@ static const struct apple_sleep_soc t6040_sleep_soc = {
 	},
 	.early_context = true,
 	.own_wake = true,
+	.wake_words = AOP_WAKE_WORDS,
+	.wake_last_word = T6040_WAKE_LAST_WORD,
+	.wake_names = t6040_wake_names,
+	.nwake_names = ARRAY_SIZE(t6040_wake_names),
 	.ops = &t6040_sleep_ops,
 	.cpu_cluster_affinity = 1,
 	.cpu_clusters = 3,
