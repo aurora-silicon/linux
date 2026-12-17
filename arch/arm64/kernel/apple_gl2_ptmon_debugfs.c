@@ -167,6 +167,7 @@ static int ptmon_info_show(struct seq_file *m, void *v)
 	unsigned int i;
 
 	seq_printf(m, "active: %d\n", apple_gl2_ptmon_active() ? 1 : 0);
+	seq_printf(m, "adopted: %d\n", apple_gl2_pgtable_is_adopted() ? 1 : 0);
 	seq_printf(m, "reached_stage: %s\n",
 		   apple_gl2_ptmon_stage_name(tr->reached));
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
@@ -452,6 +453,39 @@ static int ptmon_cpu_vmsa_show(struct seq_file *m, void *v)
 }
 DEFINE_SHOW_ATTRIBUTE(ptmon_cpu_vmsa);
 
+static int ptmon_pgtable_stats_show(struct seq_file *m, void *v)
+{
+	struct apple_gl2_pgtable_stats s;
+
+	apple_gl2_pgtable_read_stats(&s);
+	seq_printf(m, "adopted: %d\n", apple_gl2_pgtable_is_adopted() ? 1 : 0);
+	seq_printf(m, "write_entry_calls: %llu\n", s.write_entry_calls);
+	seq_printf(m, "xchg_entry_calls: %llu\n", s.xchg_entry_calls);
+	seq_printf(m, "cmpxchg_entry_calls: %llu\n", s.cmpxchg_entry_calls);
+	seq_printf(m, "write_range_calls: %llu (entries=%llu)\n",
+		   s.write_range_calls, s.write_range_entries);
+	seq_printf(m, "clear_range_calls: %llu (entries=%llu)\n",
+		   s.clear_range_calls, s.clear_range_entries);
+	seq_printf(m, "wrprotect_range_calls: %llu (entries=%llu)\n",
+		   s.wrprotect_range_calls, s.wrprotect_range_entries);
+	seq_printf(m, "write_batch_calls: %llu (entries=%llu range_coalesced=%llu mon_batches=%llu)\n",
+		   s.write_batch_calls, s.write_batch_entries,
+		   s.write_batch_range_coalesced, s.write_batch_mon_batches);
+	seq_printf(m, "clear_batch_calls: %llu (entries=%llu range_calls=%llu xchg_fallbacks=%llu)\n",
+		   s.clear_batch_calls, s.clear_batch_entries,
+		   s.clear_batch_range_calls, s.clear_batch_xchg_fallbacks);
+	seq_printf(m, "table_alloc_calls: %llu\n", s.table_alloc_calls);
+	seq_printf(m, "table_free_calls: %llu\n", s.table_free_calls);
+	seq_printf(m, "approve_exec_calls: %llu (pages=%llu)\n",
+		   s.approve_exec_calls, s.approve_exec_pages);
+	seq_printf(m, "revoke_exec_calls: %llu (pages=%llu)\n",
+		   s.revoke_exec_calls, s.revoke_exec_pages);
+	seq_printf(m, "patch_exec_calls: %llu (words=%llu)\n",
+		   s.patch_exec_calls, s.patch_exec_words);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(ptmon_pgtable_stats);
+
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
 static ssize_t ptmon_arm_write(struct file *file, const char __user *ubuf,
 			       size_t count, loff_t *ppos)
@@ -496,6 +530,8 @@ static int __init apple_gl2_ptmon_debugfs_init(void)
 			    &ptmon_last_refused_fops);
 	debugfs_create_file("cpu_vmsa", 0444, dir, NULL,
 			    &ptmon_cpu_vmsa_fops);
+	debugfs_create_file("pgtable_stats", 0444, dir, NULL,
+			    &ptmon_pgtable_stats_fops);
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
 	debugfs_create_file("arm", 0200, dir, NULL, &ptmon_arm_fops);
 #endif
