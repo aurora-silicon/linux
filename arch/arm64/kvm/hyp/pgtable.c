@@ -829,12 +829,10 @@ static void stage2_free_table_page(struct kvm_pgtable_mm_ops *mm_ops,
 	mm_ops->put_page(table);
 }
 
-static bool stage2_try_set_pte(const struct kvm_pgtable_visit_ctx *ctx, kvm_pte_t new)
+static int stage2_try_set_pte(const struct kvm_pgtable_visit_ctx *ctx, kvm_pte_t new)
 {
-	if (!kvm_pgtable_walk_shared(ctx)) {
-		kvm_hyp_mon_s2_set_pte(ctx->ptep, new, ctx->level);
-		return true;
-	}
+	if (!kvm_pgtable_walk_shared(ctx))
+		return kvm_hyp_mon_s2_set_pte(ctx->ptep, new, ctx->level);
 
 	return kvm_hyp_mon_s2_cmpxchg_pte(ctx->ptep, ctx->old, new, ctx->level);
 }
@@ -870,7 +868,7 @@ static bool stage2_try_break_pte(const struct kvm_pgtable_visit_ctx *ctx,
 
 	locked_pte = FIELD_PREP(KVM_INVALID_PTE_TYPE_MASK,
 				KVM_INVALID_PTE_TYPE_LOCKED);
-	if (!stage2_try_set_pte(ctx, locked_pte))
+	if (stage2_try_set_pte(ctx, locked_pte))
 		return false;
 
 	if (!kvm_pgtable_walk_skip_bbm_tlbi(ctx)) {
@@ -904,7 +902,7 @@ static void stage2_make_pte(const struct kvm_pgtable_visit_ctx *ctx, kvm_pte_t n
 	if (stage2_pte_is_counted(new))
 		mm_ops->get_page(ctx->ptep);
 
-	kvm_hyp_mon_s2_make_pte(ctx->ptep, new, ctx->level);
+	WARN_ON_ONCE(kvm_hyp_mon_s2_make_pte(ctx->ptep, new, ctx->level));
 }
 
 static bool stage2_unmap_defer_tlb_flush(struct kvm_pgtable *pgt)
@@ -1017,7 +1015,7 @@ static void stage2_map_cmo(const struct kvm_pgtable_visit_ctx *ctx,
 		mm_ops->icache_inval_pou(kvm_pte_follow(new, mm_ops), granule);
 }
 
-static __always_inline bool
+static __always_inline int
 stage2_try_replace_pte(const struct kvm_pgtable_visit_ctx *ctx,
 		       struct kvm_s2_mmu *mmu, kvm_pte_t new,
 		       bool do_cmo, struct kvm_pgtable *pgt, u64 granule)
@@ -1026,10 +1024,12 @@ stage2_try_replace_pte(const struct kvm_pgtable_visit_ctx *ctx,
 		struct kvm_pgtable_mm_ops *mm_ops = ctx->mm_ops;
 		bool old_counted = stage2_pte_is_counted(ctx->old);
 		bool new_counted = stage2_pte_is_counted(new);
+		bool old_evicted = false;
+		int ret;
 
 		if (stage2_pte_is_locked(ctx->old)) {
 			WARN_ON(!kvm_pgtable_walk_shared(ctx));
-			return false;
+			return -EAGAIN;
 		}
 
 		if (do_cmo)
@@ -1038,30 +1038,34 @@ stage2_try_replace_pte(const struct kvm_pgtable_visit_ctx *ctx,
 		if (new_counted && !old_counted)
 			mm_ops->get_page(ctx->ptep);
 
-		if (!__kvm_hyp_mon_s2_bbm_set_pte(ctx->ptep, ctx->old, new,
-						  ctx->level,
-						  kvm_pgtable_walk_shared(ctx),
-						  mmu, ctx->addr,
-						  kvm_pgtable_walk_skip_bbm_tlbi(ctx))) {
+		ret = __kvm_hyp_mon_s2_bbm_set_pte(ctx->ptep, ctx->old, new,
+						   ctx->level,
+						   kvm_pgtable_walk_shared(ctx),
+						   mmu, ctx->addr,
+						   kvm_pgtable_walk_skip_bbm_tlbi(ctx),
+						   &old_evicted);
+		if (ret) {
 			if (new_counted && !old_counted)
 				mm_ops->put_page(ctx->ptep);
-			return false;
+			if (old_evicted && old_counted)
+				mm_ops->put_page(ctx->ptep);
+			return ret;
 		}
 
 		if (old_counted && !new_counted)
 			mm_ops->put_page(ctx->ptep);
 
-		return true;
+		return 0;
 	}
 
 	if (!stage2_try_break_pte(ctx, mmu))
-		return false;
+		return -EAGAIN;
 
 	if (do_cmo)
 		stage2_map_cmo(ctx, pgt, new, granule);
 
 	stage2_make_pte(ctx, new);
-	return true;
+	return 0;
 }
 
 static int stage2_map_walker_try_leaf(const struct kvm_pgtable_visit_ctx *ctx,
@@ -1094,21 +1098,23 @@ static int stage2_map_walker_try_leaf(const struct kvm_pgtable_visit_ctx *ctx,
 	if (!kvm_pgtable_walk_shared(ctx) &&
 	    !((ctx->old ^ new) & ~KVM_PTE_LEAF_ATTR_HI_SW)) {
 		bool old_is_counted = stage2_pte_is_counted(ctx->old);
+		bool new_is_counted = stage2_pte_is_counted(new);
+		int ret;
 
-		if (old_is_counted != stage2_pte_is_counted(new)) {
-			if (old_is_counted)
+		if (new_is_counted && !old_is_counted)
+			mm_ops->get_page(ctx->ptep);
+		ret = stage2_try_set_pte(ctx, new);
+		if (ret) {
+			if (new_is_counted && !old_is_counted)
 				mm_ops->put_page(ctx->ptep);
-			else
-				mm_ops->get_page(ctx->ptep);
+			return ret;
 		}
-		WARN_ON_ONCE(!stage2_try_set_pte(ctx, new));
+		if (old_is_counted && !new_is_counted)
+			mm_ops->put_page(ctx->ptep);
 		return 0;
 	}
 
-	if (!stage2_try_replace_pte(ctx, data->mmu, new, true, pgt, granule))
-		return -EAGAIN;
-
-	return 0;
+	return stage2_try_replace_pte(ctx, data->mmu, new, true, pgt, granule);
 }
 
 static int stage2_map_walk_table_pre(const struct kvm_pgtable_visit_ctx *ctx,
@@ -1157,9 +1163,10 @@ static int stage2_map_walk_leaf(const struct kvm_pgtable_visit_ctx *ctx,
 	 * will be mapped lazily.
 	 */
 	new = kvm_init_table_pte(childp, mm_ops);
-	if (!stage2_try_replace_pte(ctx, data->mmu, new, false, NULL, 0)) {
+	ret = stage2_try_replace_pte(ctx, data->mmu, new, false, NULL, 0);
+	if (ret) {
 		stage2_free_table_page(mm_ops, childp, ctx->level + 1);
-		return -EAGAIN;
+		return ret;
 	}
 
 	return 0;
@@ -1359,8 +1366,7 @@ static int stage2_attr_walker(const struct kvm_pgtable_visit_ctx *ctx,
 			mm_ops->icache_inval_pou(kvm_pte_follow(pte, mm_ops),
 						  kvm_granule_size(ctx->level));
 
-		if (!stage2_try_set_pte(ctx, pte))
-			return -EAGAIN;
+		return stage2_try_set_pte(ctx, pte);
 	}
 
 	return 0;
@@ -1436,8 +1442,8 @@ static int stage2_age_walker(const struct kvm_pgtable_visit_ctx *ctx,
 	 * follows the race detection pattern of the other stage-2 walkers in
 	 * case the locking mechanics of the MMU notifiers is ever changed.
 	 */
-	if (data->mkold && !stage2_try_set_pte(ctx, new))
-		return -EAGAIN;
+	if (data->mkold)
+		return stage2_try_set_pte(ctx, new);
 
 	/*
 	 * "But where's the TLBI?!", you scream.
@@ -1680,9 +1686,13 @@ static int stage2_split_walker(const struct kvm_pgtable_visit_ctx *ctx,
 	 * writes the PTE using smp_store_release().
 	 */
 	new = kvm_init_table_pte(childp, mm_ops);
-	if (!stage2_try_replace_pte(ctx, mmu, new, false, NULL, 0)) {
-		kvm_pgtable_stage2_free_unlinked(mm_ops, childp, level);
-		return -EAGAIN;
+	{
+		int ret = stage2_try_replace_pte(ctx, mmu, new, false, NULL, 0);
+
+		if (ret) {
+			kvm_pgtable_stage2_free_unlinked(mm_ops, childp, level);
+			return ret;
+		}
 	}
 	return 0;
 }

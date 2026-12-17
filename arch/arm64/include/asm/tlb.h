@@ -9,11 +9,14 @@
 #define __ASM_TLB_H
 
 #include <linux/pagemap.h>
+#include <asm/pgtable-hooks.h>
 
-#ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
+#ifdef CONFIG_HAVE_ARCH_TLB_REMOVE_TABLE
 void __tlb_remove_table(void *token);
-/* Fragment tokens do not carry a private descriptor callback head. */
-#define tlb_table_is_ptdesc(token) (!((unsigned long)(token) & 1UL))
+#endif
+#if defined(CONFIG_ARM64_USER4K_EXPERIMENTAL) || defined(CONFIG_ARM64_PGTABLE_WRITE_HOOKS)
+/* Fragment and table-cache tagged tokens cannot be dereferenced as ptdesc. */
+#define tlb_table_is_ptdesc(token) (!((unsigned long)(token) & 0x7UL))
 #endif
 
 #define tlb_flush tlb_flush
@@ -89,6 +92,12 @@ static inline void __pte_free_tlb(struct mmu_gather *tlb, pgtable_t pte,
 		return;
 	}
 #endif
+	if (tlb->mm != &init_mm && arm64_pgtable_table_cache_enabled()) {
+		tlb_remove_table(tlb,
+				 arm64_pgtable_tlb_token(ptdesc,
+							 ARM64_PTCACHE_PTE));
+		return;
+	}
 	tlb_remove_ptdesc(tlb, ptdesc);
 }
 
@@ -104,6 +113,12 @@ static inline void __pmd_free_tlb(struct mmu_gather *tlb, pmd_t *pmdp,
 		return;
 	}
 #endif
+	if (tlb->mm != &init_mm && arm64_pgtable_table_cache_enabled()) {
+		tlb_remove_table(tlb,
+				 arm64_pgtable_tlb_token(ptdesc,
+							 ARM64_PTCACHE_PMD));
+		return;
+	}
 	tlb_remove_ptdesc(tlb, ptdesc);
 }
 #endif
@@ -123,6 +138,12 @@ static inline void __pud_free_tlb(struct mmu_gather *tlb, pud_t *pudp,
 		return;
 	}
 #endif
+	if (tlb->mm != &init_mm && arm64_pgtable_table_cache_enabled()) {
+		tlb_remove_table(tlb,
+				 arm64_pgtable_tlb_token(ptdesc,
+							 ARM64_PTCACHE_PUD));
+		return;
+	}
 	tlb_remove_ptdesc(tlb, ptdesc);
 }
 #endif

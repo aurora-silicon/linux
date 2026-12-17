@@ -169,7 +169,13 @@ static int __activate_traps(struct kvm_vcpu *vcpu)
 
 	__activate_cptr_traps(vcpu);
 
-	write_sysreg(__this_cpu_read(kvm_hyp_vector), vbar_el1);
+	ret = kvm_hyp_mon_write_vbar((u64)__this_cpu_read(kvm_hyp_vector));
+	if (unlikely(ret < 0)) {
+		__deactivate_cptr_traps(vcpu);
+		if (vhe_leave_guest_context(HCR_HOST_VHE_FLAGS) < 0)
+			panic("kvm_hyp_mon: leave_guest refused while unwinding write_vbar");
+		return ret;
+	}
 	return 0;
 }
 NOKPROBE_SYMBOL(__activate_traps);
@@ -221,7 +227,10 @@ static void __deactivate_traps(struct kvm_vcpu *vcpu)
 
 	if (!arm64_kernel_unmapped_at_el0())
 		host_vectors = __this_cpu_read(this_cpu_vector);
-	write_sysreg(host_vectors, vbar_el1);
+	ret = kvm_hyp_mon_write_vbar((u64)host_vectors);
+	if (unlikely(ret < 0))
+		panic("kvm_hyp_mon: write_vbar refused (%d); cannot restore host VBAR_EL1",
+		      ret);
 }
 NOKPROBE_SYMBOL(__deactivate_traps);
 

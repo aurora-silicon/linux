@@ -20,11 +20,13 @@
 struct page_change_data {
 	pgprot_t set_mask;
 	pgprot_t clear_mask;
+	bool cleared_exec;
 };
 
 static ptval_t set_pageattr_masks(ptval_t val, struct mm_walk *walk)
 {
 	struct page_change_data *masks = walk->private;
+	ptval_t old = val;
 
 	/*
 	 * Some users clear and set bits which alias each other (e.g. PTE_NG and
@@ -33,6 +35,9 @@ static ptval_t set_pageattr_masks(ptval_t val, struct mm_walk *walk)
 	 */
 	val &= ~(pgprot_val(masks->clear_mask));
 	val |= (pgprot_val(masks->set_mask));
+
+	if ((old & PTE_VALID) && !(old & PTE_PXN) && (val & PTE_PXN))
+		masks->cleared_exec = true;
 
 	return val;
 }
@@ -104,13 +109,14 @@ bool can_set_direct_map(void)
 }
 
 static int update_range_prot(unsigned long start, unsigned long size,
-			     pgprot_t set_mask, pgprot_t clear_mask)
+			     pgprot_t set_mask, pgprot_t clear_mask,
+			     bool *cleared_exec)
 {
-	struct page_change_data data;
+	struct page_change_data data = {
+		.set_mask = set_mask,
+		.clear_mask = clear_mask,
+	};
 	int ret;
-
-	data.set_mask = set_mask;
-	data.clear_mask = clear_mask;
 
 	ret = split_kernel_leaf_mapping(start, start + size);
 	if (WARN_ON_ONCE(ret))
@@ -127,15 +133,19 @@ static int update_range_prot(unsigned long start, unsigned long size,
 						    &pageattr_ops, NULL, &data);
 	lazy_mmu_mode_disable();
 
+	if (cleared_exec && data.cleared_exec)
+		*cleared_exec = true;
+
 	return ret;
 }
 
-static int __change_memory_common(unsigned long start, unsigned long size,
-				  pgprot_t set_mask, pgprot_t clear_mask)
+static int __change_memory_common_flags(unsigned long start, unsigned long size,
+					pgprot_t set_mask, pgprot_t clear_mask,
+					bool *cleared_exec)
 {
 	int ret;
 
-	ret = update_range_prot(start, size, set_mask, clear_mask);
+	ret = update_range_prot(start, size, set_mask, clear_mask, cleared_exec);
 
 	/*
 	 * If the memory is being switched from present-invalid to valid without
@@ -146,6 +156,13 @@ static int __change_memory_common(unsigned long start, unsigned long size,
 	    pgprot_val(clear_mask) != PTE_PRESENT_INVALID)
 		flush_tlb_kernel_range(start, start + size);
 	return ret;
+}
+
+static int __change_memory_common(unsigned long start, unsigned long size,
+				  pgprot_t set_mask, pgprot_t clear_mask)
+{
+	return __change_memory_common_flags(start, size, set_mask, clear_mask,
+					    NULL);
 }
 
 static int change_memory_common(unsigned long addr, int numpages,
@@ -186,12 +203,6 @@ static int change_memory_common(unsigned long addr, int numpages,
 	if (!numpages)
 		return 0;
 
-	if (pgprot_val(clear_mask) & PTE_PXN) {
-		ret = arm64_text_protect_prepare_exec(start, size);
-		if (ret)
-			return ret > 0 ? 0 : ret;
-	}
-
 	/*
 	 * If we are manipulating read-only permissions, apply the same
 	 * change to the linear mapping of the pages that back this VM area.
@@ -215,7 +226,21 @@ static int change_memory_common(unsigned long addr, int numpages,
 	 */
 	vm_unmap_aliases();
 
-	return __change_memory_common(start, size, set_mask, clear_mask);
+	if (pgprot_val(clear_mask) & PTE_PXN) {
+		ret = arm64_text_protect_prepare_exec(start, size);
+		if (ret)
+			return ret > 0 ? 0 : ret;
+	}
+
+	{
+		bool cleared_exec = false;
+
+		ret = __change_memory_common_flags(start, size, set_mask,
+						   clear_mask, &cleared_exec);
+		if (!ret && (pgprot_val(set_mask) & PTE_PXN) && cleared_exec)
+			arm64_text_protect_revoke_exec(start, size);
+		return ret;
+	}
 }
 
 int set_memory_ro(unsigned long addr, int numpages)
@@ -267,7 +292,7 @@ int set_direct_map_invalid_noflush(struct page *page)
 		return 0;
 
 	return update_range_prot((unsigned long)page_address(page),
-				 PAGE_SIZE, set_mask, clear_mask);
+				 PAGE_SIZE, set_mask, clear_mask, NULL);
 }
 
 int set_direct_map_default_noflush(struct page *page)
@@ -279,7 +304,7 @@ int set_direct_map_default_noflush(struct page *page)
 		return 0;
 
 	return update_range_prot((unsigned long)page_address(page),
-				 PAGE_SIZE, set_mask, clear_mask);
+				 PAGE_SIZE, set_mask, clear_mask, NULL);
 }
 
 static int __set_memory_enc_dec(unsigned long addr,

@@ -117,6 +117,13 @@ jiffies = jiffies_64;
 	. = ALIGN(PAGE_SIZE);				\
 	__cpuinit_text_end = .;
 
+#define UNMEDIATED_TEXT					\
+	. = ALIGN(PAGE_SIZE);				\
+	__unmediated_text_start = .;			\
+	*(.unmediated.text)				\
+	. = ALIGN(PAGE_SIZE);				\
+	__unmediated_text_end = .;
+
 #define IDMAP_TEXT					\
 	. = ALIGN(SZ_4K);				\
 	__idmap_text_start = .;				\
@@ -214,6 +221,7 @@ SECTIONS
 			KPROBES_TEXT
 			HYPERVISOR_TEXT
 			CPUINIT_TEXT
+			UNMEDIATED_TEXT
 			STATIC_CALL_TEXT
 			*(.gnu.warning)
 	}
@@ -261,6 +269,13 @@ SECTIONS
 	. = ALIGN(SEGMENT_ALIGN);
 	__init_begin = .;
 	__inittext_begin = .;
+
+	__init_boot_text_start = .;
+	.init.boot.text : {
+		*(.init.boot.text)
+		. = ALIGN(PAGE_SIZE);
+	}
+	__init_boot_text_end = .;
 
 	INIT_TEXT_SECTION(8)
 

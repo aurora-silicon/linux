@@ -13,6 +13,20 @@
 #include <asm/cacheflush.h>
 #include <asm/mte.h>
 #include <asm/page.h>
+#include <asm/pgtable-hooks.h>
+
+#ifdef CONFIG_ARM64_PGTABLE_WRITE_HOOKS
+#define hugepages_supported hugepages_supported
+static inline bool hugepages_supported(void)
+{
+	/*
+	 * mm/hugetlb.c unconditionally registers HPAGE_SIZE (PMD_SIZE on
+	 * arm64) whenever hugepages_supported() is true. Disable HugeTLB
+	 * cleanly if the active page-table backend forbids PMD blocks.
+	 */
+	return !arm64_pgtable_no_pmd_block();
+}
+#endif
 
 #ifdef CONFIG_ARCH_ENABLE_HUGEPAGE_MIGRATION
 #define arch_hugetlb_migration_supported arch_hugetlb_migration_supported

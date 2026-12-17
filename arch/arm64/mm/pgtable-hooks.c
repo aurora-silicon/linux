@@ -7,6 +7,7 @@
 #include <linux/atomic.h>
 #include <linux/bitops.h>
 #include <linux/cache.h>
+#include <linux/cpuhotplug.h>
 #include <linux/errno.h>
 #include <linux/export.h>
 #include <linux/hash.h>
@@ -14,17 +15,25 @@
 #include <linux/jump_label.h>
 #include <linux/kernel.h>
 #include <linux/kstrtox.h>
+#include <linux/list.h>
 #include <linux/log2.h>
+#include <linux/memcontrol.h>
 #include <linux/minmax.h>
+#include <linux/mm.h>
 #include <linux/mmdebug.h>
 #include <linux/percpu.h>
 #include <linux/pgtable.h>
 #include <linux/preempt.h>
+#include <linux/rcupdate.h>
 #include <linux/sched.h>
+#include <linux/shrinker.h>
+#include <linux/smp.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/vmalloc.h>
 
 #include <asm/cpufeature.h>
+#include <asm/pgalloc.h>
 #include <asm/pgtable-hooks.h>
 
 DEFINE_STATIC_KEY_FALSE(arm64_pgtable_write_hooks_key);
@@ -33,6 +42,8 @@ DEFINE_STATIC_KEY_FALSE(arm64_pgtable_write_batch_key);
 EXPORT_SYMBOL_GPL(arm64_pgtable_write_batch_key);
 DEFINE_STATIC_KEY_FALSE(arm64_pgtable_clear_batch_key);
 EXPORT_SYMBOL_GPL(arm64_pgtable_clear_batch_key);
+DEFINE_STATIC_KEY_FALSE(arm64_pgtable_table_cache_key);
+EXPORT_SYMBOL_GPL(arm64_pgtable_table_cache_key);
 DEFINE_STATIC_KEY_FALSE(arm64_pgtable_no_table_attrs_key);
 EXPORT_SYMBOL_GPL(arm64_pgtable_no_table_attrs_key);
 DEFINE_STATIC_KEY_FALSE(arm64_pgtable_no_cont_bit_key);
@@ -43,6 +54,8 @@ DEFINE_STATIC_KEY_FALSE(arm64_pgtable_no_pmd_block_key);
 EXPORT_SYMBOL_GPL(arm64_pgtable_no_pmd_block_key);
 DEFINE_STATIC_KEY_FALSE(arm64_pgtable_page_sized_pgd_key);
 EXPORT_SYMBOL_GPL(arm64_pgtable_page_sized_pgd_key);
+DEFINE_STATIC_KEY_FALSE(arm64_pgtable_ro_tables_key);
+EXPORT_SYMBOL_GPL(arm64_pgtable_ro_tables_key);
 
 static const struct arm64_pgtable_write_ops *pgtable_write_ops __read_mostly;
 static unsigned long pgtable_restrictions __read_mostly;
@@ -182,8 +195,17 @@ void __init arm64_pgtable_apply_early_overrides(void)
 		flags |= ARM64_PGTABLE_NO_TABLE_ATTRS;
 	if (arm64_test_sw_feature_override(ARM64_SW_FEATURE_OVERRIDE_NO_CONT_PTE))
 		flags |= ARM64_PGTABLE_NO_CONT_BIT;
+	if (arm64_test_sw_feature_override(ARM64_SW_FEATURE_OVERRIDE_NO_PMD_BLOCK))
+		flags |= ARM64_PGTABLE_NO_PMD_BLOCK;
+	if (arm64_test_sw_feature_override(ARM64_SW_FEATURE_OVERRIDE_NO_PUD_BLOCK))
+		flags |= ARM64_PGTABLE_NO_PUD_BLOCK;
+	if (arm64_test_sw_feature_override(ARM64_SW_FEATURE_OVERRIDE_PAGE_SIZED_PGD))
+		flags |= ARM64_PGTABLE_PAGE_SIZED_PGD;
 
 	arm64_pgtable_write_hooks_restrict(flags);
+
+	if (arm64_test_sw_feature_override(ARM64_SW_FEATURE_OVERRIDE_RESERVE_VA))
+		arm64_pgtable_request_reserved_va(PMD_SIZE, PMD_SIZE);
 }
 
 static int __init early_pgtable_restrict_flag(char *arg, unsigned long flag)
@@ -262,10 +284,14 @@ unsigned long arm64_pgtable_write_hooks_restrictions(void)
  * Return: 0 on success, -EINVAL if required callbacks are missing, or -EBUSY
  * if a backend is already registered.
  */
+static void pgtable_cache_init_percpu(void);
+static void pgtable_cache_drain_all(void);
+
 int arm64_pgtable_write_hooks_register(const struct arm64_pgtable_write_ops *ops)
 {
 	if (!ops || !ops->write_entry || !ops->xchg_entry ||
 	    !ops->cmpxchg_entry ||
+	    (ops->use_table_cache && (!ops->table_alloc || !ops->table_free)) ||
 	    (ops->restrictions & ~ARM64_PGTABLE_RESTRICT_MASK))
 		return -EINVAL;
 
@@ -274,10 +300,16 @@ int arm64_pgtable_write_hooks_register(const struct arm64_pgtable_write_ops *ops
 
 	arm64_pgtable_write_hooks_restrict(ops->restrictions);
 	static_branch_enable(&arm64_pgtable_write_hooks_key);
+	if (ops->restrictions & ARM64_PGTABLE_RO_TABLES)
+		static_branch_enable(&arm64_pgtable_ro_tables_key);
 	if (ops->write_batch)
 		static_branch_enable(&arm64_pgtable_write_batch_key);
 	if (ops->clear_batch)
 		static_branch_enable(&arm64_pgtable_clear_batch_key);
+	if (ops->use_table_cache) {
+		pgtable_cache_init_percpu();
+		static_branch_enable(&arm64_pgtable_table_cache_key);
+	}
 	return 0;
 }
 
@@ -339,6 +371,48 @@ static void pgtable_batch_flush_locked(struct pgtable_batch_queue *q,
 	pgtable_write_ops->write_batch(q->entries, nr, caller);
 	pgtable_batch_reset_locked(q);
 	q->flushing = false;
+}
+
+static void pgtable_batch_flush_cpu(void *unused)
+{
+	struct pgtable_batch_queue *q = this_cpu_ptr(&pgtable_batch_q);
+
+	if (q->nr)
+		pgtable_batch_flush_locked(q, _RET_IP_);
+}
+
+/**
+ * arm64_pgtable_write_hooks_unregister() - Unregister the active backend.
+ * @ops: Backend callback table previously passed to
+ *       arm64_pgtable_write_hooks_register().
+ *
+ * Disables the write-hook and batching static keys, drains any queued per-CPU
+ * batch entries, waits for in-flight callers to finish, and clears the backend
+ * pointer so subsequent page-table updates and fixmap helpers return to direct
+ * unmediated operation. Early format restrictions remain unchanged.
+ */
+void arm64_pgtable_write_hooks_unregister(const struct arm64_pgtable_write_ops *ops)
+{
+	if (!ops || READ_ONCE(pgtable_write_ops) != ops)
+		return;
+
+	if (ops->use_table_cache) {
+		static_branch_disable(&arm64_pgtable_table_cache_key);
+		pgtable_cache_drain_all();
+	}
+	if (ops->clear_batch)
+		static_branch_disable(&arm64_pgtable_clear_batch_key);
+	if (ops->write_batch) {
+		static_branch_disable(&arm64_pgtable_write_batch_key);
+		on_each_cpu(pgtable_batch_flush_cpu, NULL, 1);
+	}
+	if (ops->restrictions & ARM64_PGTABLE_RO_TABLES)
+		static_branch_disable(&arm64_pgtable_ro_tables_key);
+	static_branch_disable(&arm64_pgtable_write_hooks_key);
+
+	synchronize_rcu();
+	kick_all_cpus_sync();
+	cmpxchg(&pgtable_write_ops, ops, NULL);
 }
 
 static int pgtable_batch_find_span(const struct pgtable_batch_queue *q,
@@ -834,19 +908,22 @@ void __arm64_pgtable_modify_prot_commit_range(ptval_t *slot, ptval_t val,
 	pgtable_write_range_fallback(slot, val, step, nr, level, _RET_IP_);
 }
 
-void __arm64_pgtable_page_alloc(phys_addr_t pa, unsigned int order, int level)
+void __arm64_pgtable_page_alloc(phys_addr_t pa, unsigned int order, int level,
+				unsigned int flags)
 {
 	if (pgtable_write_ops->table_alloc)
-		pgtable_write_ops->table_alloc(pa, order, level, _RET_IP_);
+		pgtable_write_ops->table_alloc(pa, order, level, flags,
+					       _RET_IP_);
 }
 EXPORT_SYMBOL_GPL(__arm64_pgtable_page_alloc);
 
-void __arm64_pgtable_page_free(phys_addr_t pa, unsigned int order)
+void __arm64_pgtable_page_free(phys_addr_t pa, unsigned int order,
+			       unsigned int flags)
 {
 	if (arm64_pgtable_write_batch_enabled())
 		pgtable_batch_flush_now(_RET_IP_);
 	if (pgtable_write_ops->table_free)
-		pgtable_write_ops->table_free(pa, order, _RET_IP_);
+		pgtable_write_ops->table_free(pa, order, flags, _RET_IP_);
 }
 EXPORT_SYMBOL_GPL(__arm64_pgtable_page_free);
 
@@ -858,3 +935,563 @@ void __arm64_pgtable_page_free_if_marked(phys_addr_t pa, unsigned int order)
 		pgtable_write_ops->table_free_if_marked(pa, order, _RET_IP_);
 }
 EXPORT_SYMBOL_GPL(__arm64_pgtable_page_free_if_marked);
+
+bool __arm64_pgtable_devmem_allowed(phys_addr_t pa)
+{
+	const struct arm64_pgtable_write_ops *ops = READ_ONCE(pgtable_write_ops);
+
+	if (ops && ops->devmem_allowed)
+		return ops->devmem_allowed(pa);
+	return true;
+}
+EXPORT_SYMBOL_GPL(__arm64_pgtable_devmem_allowed);
+
+/* --- Per-CPU + shared overflow cache of pre-typed order-0 user page tables --- */
+
+#define ARM64_PTCACHE_MAX_PER_BUCKET	32U
+#define ARM64_PTCACHE_BATCH		16U
+#define ARM64_PTCACHE_SHARED_MAX	256U
+
+struct pgtable_pcpu_cache {
+	raw_spinlock_t lock;
+	unsigned int count[ARM64_PTCACHE_NR_KINDS];
+	struct list_head lists[ARM64_PTCACHE_NR_KINDS];
+};
+
+struct pgtable_shared_bucket {
+	raw_spinlock_t lock;
+	unsigned int count;
+	struct list_head list;
+};
+
+static DEFINE_PER_CPU(struct pgtable_pcpu_cache, pgtable_pcpu_cache);
+static DEFINE_PER_CPU(struct arm64_pgtable_cache_stats, pgtable_cache_stats);
+static struct pgtable_shared_bucket pgtable_shared_buckets[ARM64_PTCACHE_NR_KINDS];
+
+static void pgtable_cache_init_percpu(void)
+{
+	static bool inited;
+	unsigned int cpu, i;
+
+	static_assert(__alignof__(struct ptdesc) >= 8);
+
+	if (inited)
+		return;
+
+	for (i = 0; i < ARM64_PTCACHE_NR_KINDS; i++) {
+		raw_spin_lock_init(&pgtable_shared_buckets[i].lock);
+		INIT_LIST_HEAD(&pgtable_shared_buckets[i].list);
+		pgtable_shared_buckets[i].count = 0;
+	}
+
+	for_each_possible_cpu(cpu) {
+		struct pgtable_pcpu_cache *c =
+			per_cpu_ptr(&pgtable_pcpu_cache, cpu);
+
+		raw_spin_lock_init(&c->lock);
+		for (i = 0; i < ARM64_PTCACHE_NR_KINDS; i++) {
+			INIT_LIST_HEAD(&c->lists[i]);
+			c->count[i] = 0;
+		}
+	}
+	inited = true;
+}
+
+static void pgtable_cache_release_list(struct list_head *to_free)
+{
+	struct ptdesc *ptdesc, *tmp;
+
+	list_for_each_entry_safe(ptdesc, tmp, to_free, pt_list) {
+		list_del(&ptdesc->pt_list);
+		memset(&ptdesc->pt_list, 0, sizeof(ptdesc->pt_list));
+		arch_pagetable_dtor(ptdesc);
+		pagetable_free(ptdesc);
+	}
+}
+
+static unsigned long pgtable_cache_drain_shared_limit(unsigned long max_free)
+{
+	LIST_HEAD(to_free);
+	unsigned long flags, freed = 0;
+	unsigned int i;
+
+	for (i = 0; i < ARM64_PTCACHE_NR_KINDS && freed < max_free; i++) {
+		struct pgtable_shared_bucket *sb = &pgtable_shared_buckets[i];
+
+		raw_spin_lock_irqsave(&sb->lock, flags);
+		while (sb->count && freed < max_free) {
+			struct ptdesc *ptdesc =
+				list_last_entry(&sb->list, struct ptdesc,
+						pt_list);
+
+			list_move(&ptdesc->pt_list, &to_free);
+			sb->count--;
+			freed++;
+		}
+		raw_spin_unlock_irqrestore(&sb->lock, flags);
+	}
+
+	pgtable_cache_release_list(&to_free);
+	return freed;
+}
+
+static unsigned long pgtable_cache_drain_cpu_limit(unsigned int cpu,
+						   unsigned long max_free)
+{
+	struct pgtable_pcpu_cache *c = per_cpu_ptr(&pgtable_pcpu_cache, cpu);
+	LIST_HEAD(to_free);
+	unsigned long flags, freed = 0;
+	unsigned int i;
+
+	raw_spin_lock_irqsave(&c->lock, flags);
+	for (i = 0; i < ARM64_PTCACHE_NR_KINDS && freed < max_free; i++) {
+		while (c->count[i] && freed < max_free) {
+			struct ptdesc *ptdesc =
+				list_last_entry(&c->lists[i], struct ptdesc,
+						pt_list);
+
+			list_move(&ptdesc->pt_list, &to_free);
+			c->count[i]--;
+			freed++;
+		}
+	}
+	raw_spin_unlock_irqrestore(&c->lock, flags);
+
+	pgtable_cache_release_list(&to_free);
+	return freed;
+}
+
+static void pgtable_cache_drain_all(void)
+{
+	unsigned int cpu;
+
+	for_each_possible_cpu(cpu)
+		pgtable_cache_drain_cpu_limit(cpu, ULONG_MAX);
+	pgtable_cache_drain_shared_limit(ULONG_MAX);
+}
+
+static struct ptdesc *pgtable_cache_refill_from_shared(unsigned int idx)
+{
+	struct pgtable_shared_bucket *sb = &pgtable_shared_buckets[idx];
+	struct ptdesc *ret = NULL;
+	LIST_HEAD(batch);
+	unsigned int taken = 0;
+	unsigned long flags;
+
+	if (!READ_ONCE(sb->count))
+		return NULL;
+
+	raw_spin_lock_irqsave(&sb->lock, flags);
+	if (sb->count && arm64_pgtable_table_cache_enabled()) {
+		ret = list_first_entry(&sb->list, struct ptdesc, pt_list);
+		list_del(&ret->pt_list);
+		sb->count--;
+		while (sb->count && taken < ARM64_PTCACHE_BATCH - 1) {
+			struct ptdesc *pt = list_first_entry(&sb->list,
+							     struct ptdesc,
+							     pt_list);
+
+			list_move(&pt->pt_list, &batch);
+			sb->count--;
+			taken++;
+		}
+	}
+	raw_spin_unlock_irqrestore(&sb->lock, flags);
+
+	if (!ret)
+		return NULL;
+
+	if (taken) {
+		struct pgtable_pcpu_cache *c;
+
+		local_irq_save(flags);
+		c = this_cpu_ptr(&pgtable_pcpu_cache);
+		raw_spin_lock(&c->lock);
+		while (taken && c->count[idx] < ARM64_PTCACHE_MAX_PER_BUCKET &&
+		       arm64_pgtable_table_cache_enabled()) {
+			struct ptdesc *pt = list_first_entry(&batch,
+							     struct ptdesc,
+							     pt_list);
+
+			list_move(&pt->pt_list, &c->lists[idx]);
+			c->count[idx]++;
+			taken--;
+		}
+		this_cpu_inc(pgtable_cache_stats.shared_refills);
+		raw_spin_unlock_irqrestore(&c->lock, flags);
+
+		/* Return any leftovers to the shared pool or release if disabled. */
+		if (unlikely(taken)) {
+			raw_spin_lock_irqsave(&sb->lock, flags);
+			while (taken && sb->count < ARM64_PTCACHE_SHARED_MAX &&
+			       arm64_pgtable_table_cache_enabled()) {
+				struct ptdesc *pt =
+					list_first_entry(&batch, struct ptdesc,
+							 pt_list);
+
+				list_move(&pt->pt_list, &sb->list);
+				sb->count++;
+				taken--;
+			}
+			raw_spin_unlock_irqrestore(&sb->lock, flags);
+			if (taken)
+				pgtable_cache_release_list(&batch);
+		}
+	} else {
+		raw_cpu_inc(pgtable_cache_stats.shared_refills);
+	}
+
+	return ret;
+}
+
+static void pgtable_cache_push_raw(struct ptdesc *ptdesc,
+				   enum arm64_pgtable_cache_kind kind)
+{
+	struct pgtable_pcpu_cache *c;
+	unsigned int idx = kind - 1;
+	unsigned long flags;
+
+	local_irq_save(flags);
+	c = this_cpu_ptr(&pgtable_pcpu_cache);
+	raw_spin_lock(&c->lock);
+	if (c->count[idx] < ARM64_PTCACHE_MAX_PER_BUCKET &&
+	    arm64_pgtable_table_cache_enabled()) {
+		list_add(&ptdesc->pt_list, &c->lists[idx]);
+		c->count[idx]++;
+		raw_spin_unlock_irqrestore(&c->lock, flags);
+		return;
+	}
+	raw_spin_unlock_irqrestore(&c->lock, flags);
+
+	memset(&ptdesc->pt_list, 0, sizeof(ptdesc->pt_list));
+	arch_pagetable_dtor(ptdesc);
+	pagetable_free(ptdesc);
+}
+
+struct ptdesc *__arm64_pgtable_cache_alloc(struct mm_struct *mm,
+					   enum arm64_pgtable_cache_kind kind)
+{
+	struct pgtable_pcpu_cache *c;
+	struct ptdesc *ptdesc = NULL;
+	unsigned int idx = kind - 1;
+	unsigned long flags;
+
+	if (unlikely(kind == ARM64_PTCACHE_NONE ||
+		     kind > ARM64_PTCACHE_NR_KINDS || mm == &init_mm))
+		return NULL;
+
+	if (likely(arm64_pgtable_table_cache_enabled())) {
+		local_irq_save(flags);
+		c = this_cpu_ptr(&pgtable_pcpu_cache);
+		raw_spin_lock(&c->lock);
+		if (c->count[idx]) {
+			ptdesc = list_first_entry(&c->lists[idx],
+						  struct ptdesc, pt_list);
+			list_del(&ptdesc->pt_list);
+			c->count[idx]--;
+			this_cpu_inc(pgtable_cache_stats.hits);
+			this_cpu_inc(pgtable_cache_stats.bucket_hits[idx]);
+		}
+		raw_spin_unlock_irqrestore(&c->lock, flags);
+
+		if (!ptdesc) {
+			ptdesc = pgtable_cache_refill_from_shared(idx);
+			if (ptdesc) {
+				raw_cpu_inc(pgtable_cache_stats.hits);
+				raw_cpu_inc(pgtable_cache_stats.bucket_hits[idx]);
+			}
+		}
+
+		if (ptdesc) {
+			memset(&ptdesc->pt_list, 0, sizeof(ptdesc->pt_list));
+			VM_WARN_ON_ONCE(memchr_inv(ptdesc_address(ptdesc), 0,
+						   PAGE_SIZE));
+			if (unlikely(memcg_kmem_charge_page(ptdesc_page(ptdesc),
+							    GFP_PGTABLE_USER, 0))) {
+				pgtable_cache_push_raw(ptdesc, kind);
+				return NULL;
+			}
+			switch (kind) {
+			case ARM64_PTCACHE_PTE:
+				if (unlikely(!ptlock_init(ptdesc))) {
+					memcg_kmem_uncharge_page(
+						ptdesc_page(ptdesc), 0);
+					pgtable_cache_push_raw(ptdesc, kind);
+					return NULL;
+				}
+				break;
+			case ARM64_PTCACHE_PMD:
+				if (unlikely(!pmd_ptlock_init(ptdesc))) {
+					memcg_kmem_uncharge_page(
+						ptdesc_page(ptdesc), 0);
+					pgtable_cache_push_raw(ptdesc, kind);
+					return NULL;
+				}
+				ptdesc_pmd_pts_init(ptdesc);
+				break;
+			case ARM64_PTCACHE_PUD:
+			case ARM64_PTCACHE_PGD:
+				break;
+			default:
+				break;
+			}
+			__pagetable_ctor(ptdesc);
+			return ptdesc;
+		}
+	}
+
+	raw_cpu_inc(pgtable_cache_stats.misses);
+	raw_cpu_inc(pgtable_cache_stats.bucket_misses[idx]);
+	ptdesc = pagetable_alloc_noprof(GFP_PGTABLE_USER, 0);
+	if (!ptdesc)
+		return NULL;
+
+	switch (kind) {
+	case ARM64_PTCACHE_PTE:
+		if (!pagetable_pte_ctor(mm, ptdesc)) {
+			pagetable_free(ptdesc);
+			return NULL;
+		}
+		break;
+	case ARM64_PTCACHE_PMD:
+		if (!pagetable_pmd_ctor(mm, ptdesc)) {
+			pagetable_free(ptdesc);
+			return NULL;
+		}
+		break;
+	case ARM64_PTCACHE_PUD:
+		pagetable_pud_ctor(ptdesc);
+		break;
+	case ARM64_PTCACHE_PGD:
+		pagetable_pgd_ctor(ptdesc);
+		break;
+	default:
+		pagetable_free(ptdesc);
+		return NULL;
+	}
+
+	return ptdesc;
+}
+EXPORT_SYMBOL_GPL(__arm64_pgtable_cache_alloc);
+
+bool __arm64_pgtable_cache_free_ptdesc(struct ptdesc *ptdesc,
+				       enum arm64_pgtable_cache_kind kind)
+{
+	struct folio *folio = ptdesc_folio(ptdesc);
+	struct pgtable_pcpu_cache *c;
+	LIST_HEAD(spill);
+	unsigned int spilled = 0;
+	unsigned long flags;
+	unsigned int idx;
+
+	if (unlikely(!arm64_pgtable_table_cache_enabled() ||
+		     kind == ARM64_PTCACHE_NONE ||
+		     kind > ARM64_PTCACHE_NR_KINDS ||
+		     ptdesc_test_kernel(ptdesc) ||
+		     folio_order(folio) != 0))
+		return false;
+
+#ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
+	if (unlikely(test_bit(PT_fragmented, &ptdesc->pt_flags.f)))
+		return false;
+#endif
+
+	if (arm64_pgtable_write_batch_enabled() && in_task())
+		arm64_pgtable_flush_batch();
+
+	VM_WARN_ON_ONCE(memchr_inv(ptdesc_address(ptdesc), 0, PAGE_SIZE));
+
+	idx = kind - 1;
+	ptlock_free(ptdesc);
+	*(unsigned long *)&ptdesc->ptl = 0;
+	__folio_clear_pgtable(folio);
+	lruvec_stat_sub_folio(folio, NR_PAGETABLE);
+	/*
+	 * Uncharge after decrementing NR_PAGETABLE so the cached page sits
+	 * uncharged (page->memcg_data == 0) and never pins an exiting memcg.
+	 */
+	memcg_kmem_uncharge_page(ptdesc_page(ptdesc), 0);
+
+	local_irq_save(flags);
+	c = this_cpu_ptr(&pgtable_pcpu_cache);
+	raw_spin_lock(&c->lock);
+	if (likely(arm64_pgtable_table_cache_enabled())) {
+		if (c->count[idx] < ARM64_PTCACHE_MAX_PER_BUCKET) {
+			list_add(&ptdesc->pt_list, &c->lists[idx]);
+			c->count[idx]++;
+			this_cpu_inc(pgtable_cache_stats.frees_cached);
+			raw_spin_unlock_irqrestore(&c->lock, flags);
+			return true;
+		}
+
+		/*
+		 * Per-CPU bucket is full: spill half the oldest entries into
+		 * the shared bucket so cross-CPU allocators can reuse them
+		 * without RETYPE/TLBI churn, and keep this newly freed page
+		 * hot on the local CPU.
+		 */
+		while (spilled < ARM64_PTCACHE_BATCH && c->count[idx]) {
+			struct ptdesc *old = list_last_entry(&c->lists[idx],
+							     struct ptdesc,
+							     pt_list);
+
+			list_move(&old->pt_list, &spill);
+			c->count[idx]--;
+			spilled++;
+		}
+		list_add(&ptdesc->pt_list, &c->lists[idx]);
+		c->count[idx]++;
+		this_cpu_inc(pgtable_cache_stats.frees_cached);
+		raw_spin_unlock_irqrestore(&c->lock, flags);
+
+		if (spilled) {
+			struct pgtable_shared_bucket *sb =
+				&pgtable_shared_buckets[idx];
+			unsigned int moved = 0;
+
+			raw_spin_lock_irqsave(&sb->lock, flags);
+			while (spilled && sb->count < ARM64_PTCACHE_SHARED_MAX &&
+			       arm64_pgtable_table_cache_enabled()) {
+				struct ptdesc *old =
+					list_first_entry(&spill, struct ptdesc,
+							 pt_list);
+
+				list_move(&old->pt_list, &sb->list);
+				sb->count++;
+				spilled--;
+				moved++;
+			}
+			raw_spin_unlock_irqrestore(&sb->lock, flags);
+
+			if (moved)
+				raw_cpu_inc(pgtable_cache_stats.shared_spills);
+			if (spilled) {
+				raw_cpu_add(pgtable_cache_stats.evicts, spilled);
+				pgtable_cache_release_list(&spill);
+			}
+		}
+		return true;
+	}
+	raw_spin_unlock_irqrestore(&c->lock, flags);
+
+	raw_cpu_inc(pgtable_cache_stats.evicts);
+	arch_pagetable_dtor(ptdesc);
+	pagetable_free(ptdesc);
+	return true;
+}
+EXPORT_SYMBOL_GPL(__arm64_pgtable_cache_free_ptdesc);
+
+void arm64_pgtable_cache_read_stats(struct arm64_pgtable_cache_stats *out)
+{
+	unsigned int cpu, i;
+
+	if (!out)
+		return;
+
+	memset(out, 0, sizeof(*out));
+	for_each_possible_cpu(cpu) {
+		const struct arm64_pgtable_cache_stats *s =
+			per_cpu_ptr(&pgtable_cache_stats, cpu);
+
+		out->hits += READ_ONCE(s->hits);
+		out->misses += READ_ONCE(s->misses);
+		out->frees_cached += READ_ONCE(s->frees_cached);
+		out->evicts += READ_ONCE(s->evicts);
+		out->shrunk += READ_ONCE(s->shrunk);
+		out->shared_refills += READ_ONCE(s->shared_refills);
+		out->shared_spills += READ_ONCE(s->shared_spills);
+		for (i = 0; i < ARM64_PTCACHE_NR_KINDS; i++) {
+			out->bucket_hits[i] += READ_ONCE(s->bucket_hits[i]);
+			out->bucket_misses[i] += READ_ONCE(s->bucket_misses[i]);
+		}
+	}
+}
+EXPORT_SYMBOL_GPL(arm64_pgtable_cache_read_stats);
+
+static unsigned long pgtable_cache_shrink_count(struct shrinker *shrinker,
+						struct shrink_control *sc)
+{
+	unsigned long total = 0;
+	unsigned int cpu, i;
+
+	if (!arm64_pgtable_table_cache_enabled())
+		return 0;
+
+	for (i = 0; i < ARM64_PTCACHE_NR_KINDS; i++)
+		total += READ_ONCE(pgtable_shared_buckets[i].count);
+
+	for_each_possible_cpu(cpu) {
+		struct pgtable_pcpu_cache *c =
+			per_cpu_ptr(&pgtable_pcpu_cache, cpu);
+
+		for (i = 0; i < ARM64_PTCACHE_NR_KINDS; i++)
+			total += READ_ONCE(c->count[i]);
+	}
+	return total;
+}
+
+static unsigned long pgtable_cache_shrink_scan(struct shrinker *shrinker,
+					       struct shrink_control *sc)
+{
+	unsigned long freed = 0;
+	unsigned int cpu;
+
+	if (!arm64_pgtable_table_cache_enabled())
+		return SHRINK_STOP;
+
+	freed += pgtable_cache_drain_shared_limit(sc->nr_to_scan);
+
+	for_each_possible_cpu(cpu) {
+		unsigned long n;
+
+		if (freed >= sc->nr_to_scan)
+			break;
+		n = pgtable_cache_drain_cpu_limit(cpu, sc->nr_to_scan - freed);
+		freed += n;
+	}
+	if (freed)
+		raw_cpu_add(pgtable_cache_stats.shrunk, freed);
+	return freed ? freed : SHRINK_STOP;
+}
+
+static int pgtable_cache_cpu_teardown(unsigned int cpu)
+{
+	if (arm64_pgtable_table_cache_enabled())
+		pgtable_cache_drain_cpu_limit(cpu, ULONG_MAX);
+	return 0;
+}
+
+#ifndef CONFIG_ARM64_USER4K_EXPERIMENTAL
+void __tlb_remove_table(void *token)
+{
+	unsigned long raw = (unsigned long)token;
+	enum arm64_pgtable_cache_kind kind =
+		(raw & ARM64_TLB_PTCACHE_MASK) >> ARM64_TLB_PTCACHE_SHIFT;
+	struct ptdesc *ptdesc =
+		(struct ptdesc *)(raw & ~ARM64_TLB_PTCACHE_MASK);
+
+	if (!kind || !arm64_pgtable_cache_free_ptdesc(ptdesc, kind))
+		pagetable_dtor_free(ptdesc);
+}
+#endif
+
+static int __init arm64_pgtable_cache_init_late(void)
+{
+	struct shrinker *shrinker;
+
+	pgtable_cache_init_percpu();
+
+	cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
+				  "arm64/pgtable-cache:online",
+				  NULL, pgtable_cache_cpu_teardown);
+
+	shrinker = shrinker_alloc(0, "arm64-pgtable-cache");
+	if (!shrinker)
+		return -ENOMEM;
+
+	shrinker->count_objects = pgtable_cache_shrink_count;
+	shrinker->scan_objects = pgtable_cache_shrink_scan;
+	shrinker_register(shrinker);
+	return 0;
+}
+late_initcall(arm64_pgtable_cache_init_late);

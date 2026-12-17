@@ -37,6 +37,13 @@ SYM_CODE_START_LOCAL(el1_sync)
 SYM_CODE_END(el1_sync)
 .endm
 
+/*
+ * Never executed in place from the kernel text mapping: trans_pgd_copy_el2_vectors()
+ * copies this 2 KiB vector template into an allocated page for hibernate/kexec.
+ * Keep it in .rodata so it is not mapped executable in swapper_pg_dir.
+ */
+	.pushsection ".rodata", "a"
+	.balign SZ_2K
 SYM_CODE_START(trans_pgd_stub_vectors)
 	invalid_vector	hyp_stub_el2t_sync_invalid	// Synchronous EL2t
 	invalid_vector	hyp_stub_el2t_irq_invalid	// IRQ EL2t
@@ -63,3 +70,4 @@ SYM_CODE_END(trans_pgd_stub_vectors)
 
 # Check the trans_pgd_stub_vectors didn't overflow
 .org . - (__trans_pgd_stub_vectors_end - trans_pgd_stub_vectors) + SZ_2K
+	.popsection

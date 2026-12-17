@@ -6,6 +6,7 @@
 #include <linux/sizes.h>
 
 #include <asm/cpufeature.h>
+#include <asm/kernel-pgtable.h>
 #include <asm/memory.h>
 #include <asm/pgalloc.h>
 #include <asm/pgtable.h>
@@ -36,11 +37,15 @@ void __init map_range(phys_addr_t *pte, u64 start, u64 end, phys_addr_t pa,
 	int lshift = (3 - level) * PTDESC_TABLE_SHIFT;
 	u64 lmask = (PAGE_SIZE << lshift) - 1;
 	ptval_t tableprot = PMD_TYPE_TABLE;
+	bool no_pmd_block = false;
 
 	if (!arm64_test_sw_feature_override(ARM64_SW_FEATURE_OVERRIDE_NO_TABLE_ATTRS))
 		tableprot |= PMD_TABLE_UXN;
 	if (arm64_test_sw_feature_override(ARM64_SW_FEATURE_OVERRIDE_NO_CONT_PTE))
 		may_use_cont = false;
+	if (!SWAPPER_SKIP_LEVEL &&
+	    arm64_test_sw_feature_override(ARM64_SW_FEATURE_OVERRIDE_NO_PMD_BLOCK))
+		no_pmd_block = true;
 
 	start	&= PAGE_MASK;
 	pa	&= PAGE_MASK;
@@ -58,7 +63,8 @@ void __init map_range(phys_addr_t *pte, u64 start, u64 end, phys_addr_t pa,
 	while (start < end) {
 		u64 next = min((start | lmask) + 1, PAGE_ALIGN(end));
 
-		if (level < 2 || (level == 2 && (start | next | pa) & lmask)) {
+		if (level < 2 ||
+		    (level == 2 && (no_pmd_block || ((start | next | pa) & lmask)))) {
 			/*
 			 * This chunk needs a finer grained mapping. Create a
 			 * table mapping if necessary and recurse.

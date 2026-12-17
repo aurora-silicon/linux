@@ -61,7 +61,22 @@ int valid_phys_addr_range(phys_addr_t addr, size_t size)
  */
 int valid_mmap_phys_addr_range(unsigned long pfn, size_t size)
 {
-	return !(((pfn << PAGE_SHIFT) + size) & ~PHYS_MASK);
+	if (((pfn << PAGE_SHIFT) + size) & ~PHYS_MASK)
+		return 0;
+
+	if (!IS_ENABLED(CONFIG_STRICT_DEVMEM) &&
+	    arm64_pgtable_write_hooks_enabled()) {
+		phys_addr_t cur = __pfn_to_phys(pfn);
+		phys_addr_t end = cur + size;
+
+		while (cur < end) {
+			if (!arm64_pgtable_devmem_allowed(cur))
+				return 0;
+			cur += PAGE_SIZE;
+		}
+	}
+
+	return 1;
 }
 
 static int __init adjust_protection_map(void)

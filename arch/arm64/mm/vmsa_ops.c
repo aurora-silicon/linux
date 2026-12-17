@@ -2,6 +2,7 @@
 #include <linux/bitfield.h>
 #include <linux/efi.h>
 #include <linux/errno.h>
+#include <linux/export.h>
 #include <linux/jump_label.h>
 #include <linux/mmu_context.h>
 #include <linux/mutex.h>
@@ -12,6 +13,7 @@
 #include <asm/barrier.h>
 #include <asm/cpufeature.h>
 #include <asm/pgtable-hwdef.h>
+#include <asm/sections.h>
 #include <asm/sysreg.h>
 #include <asm/tlbflush.h>
 #include <asm/vectors.h>
@@ -20,6 +22,8 @@
 
 DEFINE_STATIC_KEY_FALSE(arm64_vmsa_ops_active);
 DEFINE_STATIC_KEY_FALSE(arm64_vmsa_no_user_cnp);
+DEFINE_STATIC_KEY_FALSE(arm64_vmsa_no_hw_dbm);
+EXPORT_SYMBOL_GPL(arm64_vmsa_no_hw_dbm);
 
 static DEFINE_MUTEX(vmsa_ops_lock);
 static const struct arm64_vmsa_ops *vmsa_ops;
@@ -56,6 +60,43 @@ static inline u64 arm64_vmsa_default_tg0(void)
 	return TCR_TG0_4K;
 }
 
+static void arm64_vmsa_fill_cpu_init(struct arm64_vmsa_cpu_init *init,
+				     u64 entry_va, struct task_struct *idle)
+{
+	u64 tcr, tcr2 = 0, hcrx = 0, mmfr1, mmfr3;
+
+	tcr = (read_sysreg(tcr_el1) & ~(TCR_EL1_T0SZ_MASK | TCR_TG0_MASK)) |
+	      TCR_T0SZ(vabits_actual) | arm64_vmsa_default_tg0();
+	mmfr3 = read_cpuid(ID_AA64MMFR3_EL1);
+	if (cpuid_feature_extract_unsigned_field(mmfr3,
+						 ID_AA64MMFR3_EL1_TCRX_SHIFT))
+		tcr2 = read_sysreg_s(SYS_TCR2_EL1);
+	if (is_kernel_in_hyp_mode()) {
+		mmfr1 = read_cpuid(ID_AA64MMFR1_EL1);
+		if (cpuid_feature_extract_unsigned_field(mmfr1,
+							 ID_AA64MMFR1_EL1_HCX_SHIFT))
+			hcrx = read_sysreg_s(SYS_HCRX_EL2);
+	}
+
+	*init = (struct arm64_vmsa_cpu_init) {
+		.ttbr1 = phys_to_ttbr(__pa_symbol(swapper_pg_dir)) |
+			 (read_sysreg(ttbr1_el1) & TTBRx_EL1_CnP),
+		.ttbr0 = phys_to_ttbr(__pa_symbol(reserved_pg_dir)),
+		.tcr = tcr,
+		.tcr2 = tcr2,
+		.mair = read_sysreg(mair_el1),
+		.sctlr = read_sysreg(sctlr_el1),
+		.vbar = (u64)vectors,
+		.hcr = is_kernel_in_hyp_mode() ? read_sysreg(hcr_el2) : 0,
+		.hcrx = hcrx,
+		.entry_va = entry_va,
+		.task = (u64)idle,
+		.boot_mode = is_kernel_in_hyp_mode() ?
+			     (BOOT_CPU_MODE_EL2 | BOOT_CPU_FLAG_E2H) :
+			     BOOT_CPU_MODE_EL1,
+	};
+}
+
 /**
  * arm64_vmsa_prepare_cpu_boot() - Populate and submit secondary CPU VMSA state
  * @cpu: Logical CPU number being brought online.
@@ -73,7 +114,6 @@ int arm64_vmsa_prepare_cpu_boot(unsigned int cpu, struct task_struct *idle)
 {
 	const struct arm64_vmsa_ops *ops;
 	struct arm64_vmsa_cpu_init init;
-	u64 tcr, tcr2 = 0, hcrx = 0, mmfr1, mmfr3;
 
 	if (!static_branch_unlikely(&arm64_vmsa_ops_active))
 		return 0;
@@ -82,37 +122,7 @@ int arm64_vmsa_prepare_cpu_boot(unsigned int cpu, struct task_struct *idle)
 	if (!ops || !ops->cpu_boot_prepare)
 		return 0;
 
-	tcr = (read_sysreg(tcr_el1) & ~(TCR_EL1_T0SZ_MASK | TCR_TG0_MASK)) |
-	      TCR_T0SZ(vabits_actual) | arm64_vmsa_default_tg0();
-	mmfr3 = read_cpuid(ID_AA64MMFR3_EL1);
-	if (cpuid_feature_extract_unsigned_field(mmfr3,
-						 ID_AA64MMFR3_EL1_TCRX_SHIFT))
-		tcr2 = read_sysreg_s(SYS_TCR2_EL1);
-	if (is_kernel_in_hyp_mode()) {
-		mmfr1 = read_cpuid(ID_AA64MMFR1_EL1);
-		if (cpuid_feature_extract_unsigned_field(mmfr1,
-							 ID_AA64MMFR1_EL1_HCX_SHIFT))
-			hcrx = read_sysreg_s(SYS_HCRX_EL2);
-	}
-
-	init = (struct arm64_vmsa_cpu_init) {
-		.ttbr1 = phys_to_ttbr(__pa_symbol(swapper_pg_dir)) |
-			 (read_sysreg(ttbr1_el1) & TTBRx_EL1_CnP),
-		.ttbr0 = phys_to_ttbr(__pa_symbol(reserved_pg_dir)),
-		.tcr = tcr,
-		.tcr2 = tcr2,
-		.mair = read_sysreg(mair_el1),
-		.sctlr = read_sysreg(sctlr_el1),
-		.vbar = (u64)vectors,
-		.hcr = is_kernel_in_hyp_mode() ? read_sysreg(hcr_el2) : 0,
-		.hcrx = hcrx,
-		.entry_va = (u64)secondary_entry_vmsa_ready,
-		.task = (u64)idle,
-		.boot_mode = is_kernel_in_hyp_mode() ?
-			     (BOOT_CPU_MODE_EL2 | BOOT_CPU_FLAG_E2H) :
-			     BOOT_CPU_MODE_EL1,
-	};
-
+	arm64_vmsa_fill_cpu_init(&init, (u64)secondary_entry_vmsa_ready, idle);
 	return ops->cpu_boot_prepare(cpu, &init);
 }
 
@@ -130,6 +140,74 @@ void arm64_vmsa_cpu_boot_timeout(unsigned int cpu)
 	ops = READ_ONCE(vmsa_ops);
 	if (ops && ops->cpu_boot_timeout)
 		ops->cpu_boot_timeout(cpu);
+}
+
+/**
+ * arm64_vmsa_prepare_cpu_suspend() - Register pre-established resume VMSA state
+ * @cpu: Logical CPU number preparing to power down and resume via reset vector.
+ *
+ * When the active backend provides @cpu_suspend_prepare, collects the live
+ * VMSA register state and registers cpu_resume_vmsa_ready() as the wake entry
+ * point so the privileged layer re-arms and enables the MMU before returning
+ * to the kernel.
+ *
+ * Return: 0 on success (or when no backend hook is registered), or negative errno.
+ */
+int arm64_vmsa_prepare_cpu_suspend(unsigned int cpu)
+{
+#ifdef CONFIG_CPU_PM
+	const struct arm64_vmsa_ops *ops;
+	struct arm64_vmsa_cpu_init init;
+
+	if (!static_branch_unlikely(&arm64_vmsa_ops_active))
+		return 0;
+
+	ops = READ_ONCE(vmsa_ops);
+	if (!ops || !ops->cpu_suspend_prepare)
+		return 0;
+
+	arm64_vmsa_fill_cpu_init(&init, (u64)cpu_resume_vmsa_ready, NULL);
+	return ops->cpu_suspend_prepare(cpu, &init);
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+EXPORT_SYMBOL_GPL(arm64_vmsa_prepare_cpu_suspend);
+
+/**
+ * arm64_vmsa_cpu_suspend_enter() - Notify VMSA backend that this CPU is powering down
+ * @flags: Backend-defined sleep entry flags (0 for default D-cache-on power-down).
+ *
+ * Return: 0 on success (or when no backend hook is registered), or negative errno.
+ */
+int arm64_vmsa_cpu_suspend_enter(unsigned long flags)
+{
+	const struct arm64_vmsa_ops *ops;
+
+	if (!static_branch_unlikely(&arm64_vmsa_ops_active))
+		return 0;
+
+	ops = READ_ONCE(vmsa_ops);
+	if (!ops || !ops->cpu_suspend_enter)
+		return 0;
+
+	return ops->cpu_suspend_enter(flags);
+}
+EXPORT_SYMBOL_GPL(arm64_vmsa_cpu_suspend_enter);
+
+/**
+ * arm64_vmsa_cpu_suspend_exit() - Notify VMSA backend on physical CPU resume
+ */
+void arm64_vmsa_cpu_suspend_exit(void)
+{
+	const struct arm64_vmsa_ops *ops;
+
+	if (!static_branch_unlikely(&arm64_vmsa_ops_active))
+		return;
+
+	ops = READ_ONCE(vmsa_ops);
+	if (ops && ops->cpu_suspend_exit)
+		ops->cpu_suspend_exit();
 }
 
 /**
@@ -241,7 +319,8 @@ void arm64_vmsa_direct_tcr_clear_set(u64 clear, u64 set)
  * @clear: Bitmask of bits to clear.
  * @set: Bitmask of bits to set.
  */
-void arm64_vmsa_direct_tcr2_clear_set(u64 clear, u64 set)
+noinline void __unmediated_text arm64_vmsa_direct_tcr2_clear_set(u64 clear,
+								 u64 set)
 {
 	sysreg_clear_set(REG_TCR2_EL1, clear, set);
 }
@@ -414,6 +493,8 @@ int arm64_vmsa_ops_register(const struct arm64_vmsa_ops *ops)
 		if (system_supports_cnp())
 			on_each_cpu(vmsa_sync_user_cnp_local, NULL, 1);
 	}
+	if (ops->caps & ARM64_VMSA_CAP_NO_HW_DBM)
+		static_branch_enable(&arm64_vmsa_no_hw_dbm);
 
 #ifdef CONFIG_EFI
 	if ((ops->caps & ARM64_VMSA_CAP_NO_EFI_RUNTIME) &&
@@ -452,6 +533,8 @@ void arm64_vmsa_ops_unregister(const struct arm64_vmsa_ops *ops)
 		if (system_supports_cnp())
 			on_each_cpu(vmsa_sync_user_cnp_local, NULL, 1);
 	}
+	if (ops->caps & ARM64_VMSA_CAP_NO_HW_DBM)
+		static_branch_disable(&arm64_vmsa_no_hw_dbm);
 
 	static_branch_disable(&arm64_vmsa_ops_active);
 	WRITE_ONCE(arm64_vmsa_entry_set_enia_hook, NULL);

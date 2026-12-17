@@ -133,7 +133,7 @@ SYM_CODE_START(primary_entry)
 	b	__primary_switch
 SYM_CODE_END(primary_entry)
 
-	__INIT
+	.pushsection ".init.boot.text", "ax"
 SYM_CODE_START_LOCAL(record_mmu_state)
 	mrs	x19, CurrentEL
 	cmp	x19, #CurrentEL_EL2
@@ -249,6 +249,7 @@ SYM_FUNC_START_LOCAL(__primary_switched)
 	bl	start_kernel
 	ASM_BUG()
 SYM_FUNC_END(__primary_switched)
+	.popsection
 
 /*
  * end early head section, begin head code that is also used for

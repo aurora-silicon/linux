@@ -183,6 +183,13 @@ static inline void arch_io_free_memtype_wc(resource_size_t base,
 int devm_arch_io_reserve_memtype_wc(struct device *dev, resource_size_t start,
 				    resource_size_t size);
 
+#ifndef arch_devmem_is_allowed
+static inline bool arch_devmem_is_allowed(unsigned long pfn)
+{
+	return true;
+}
+#endif
+
 #ifdef CONFIG_STRICT_DEVMEM
 static inline int range_is_allowed(unsigned long pfn, unsigned long size)
 {

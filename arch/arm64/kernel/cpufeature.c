@@ -2104,6 +2104,9 @@ static bool cpu_has_broken_dbm(void)
 
 static bool cpu_can_use_dbm(const struct arm64_cpu_capabilities *cap)
 {
+	if (arm64_vmsa_has_cap(ARM64_VMSA_CAP_NO_HW_DBM))
+		return false;
+
 	return has_cpuid_feature(cap, SCOPE_LOCAL_CPU) &&
 	       !cpu_has_broken_dbm();
 }

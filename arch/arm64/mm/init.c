@@ -49,6 +49,7 @@
 #include <asm/rsi.h>
 #include <asm/sections.h>
 #include <asm/setup.h>
+#include <asm/text-protect.h>
 #include <linux/sizes.h>
 #include <asm/tlb.h>
 #include <asm/alternative.h>
@@ -442,14 +443,20 @@ void free_initmem(void)
 	WARN_ON(!IS_ALIGNED((unsigned long)lm_init_begin, PAGE_SIZE));
 	WARN_ON(!IS_ALIGNED((unsigned long)lm_init_end, PAGE_SIZE));
 
-	free_reserved_area(lm_init_begin, lm_init_end,
-			   POISON_FREE_INITMEM, "unused kernel");
 	/*
-	 * Unmap the __init region but leave the VM area in place. This
-	 * prevents the region from being reused for kernel modules, which
+	 * Unmap the __init region before revoking executable approval and
+	 * poisoning/freeing the backing pages so enforcing text-protection
+	 * backends observe zero remaining executable mappings. Leave the VM
+	 * area in place so the range is not reused for kernel modules, which
 	 * is not supported by kallsyms.
 	 */
 	vunmap_range((u64)__init_begin, (u64)__init_end);
+	arm64_text_protect_revoke_exec((unsigned long)__inittext_begin,
+				       (unsigned long)__inittext_end -
+				       (unsigned long)__inittext_begin);
+
+	free_reserved_area(lm_init_begin, lm_init_end,
+			   POISON_FREE_INITMEM, "unused kernel");
 }
 
 void dump_mem_limit(void)

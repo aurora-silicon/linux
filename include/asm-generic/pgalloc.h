@@ -22,12 +22,11 @@ static inline pte_t *__pte_alloc_one_kernel_noprof(struct mm_struct *mm)
 
 	if (!ptdesc)
 		return NULL;
+	ptdesc_set_kernel(ptdesc);
 	if (!pagetable_pte_ctor(mm, ptdesc)) {
 		pagetable_free(ptdesc);
 		return NULL;
 	}
-
-	ptdesc_set_kernel(ptdesc);
 
 	return ptdesc_address(ptdesc);
 }
@@ -144,13 +143,12 @@ static inline pmd_t *__pmd_alloc_one_noprof(struct mm_struct *mm, unsigned long 
 	ptdesc = pagetable_alloc_noprof(gfp, 0);
 	if (!ptdesc)
 		return NULL;
+	if (mm == &init_mm)
+		ptdesc_set_kernel(ptdesc);
 	if (!pagetable_pmd_ctor(mm, ptdesc)) {
 		pagetable_free(ptdesc);
 		return NULL;
 	}
-
-	if (mm == &init_mm)
-		ptdesc_set_kernel(ptdesc);
 
 	return ptdesc_address(ptdesc);
 }
@@ -189,10 +187,10 @@ static inline pud_t *__pud_alloc_one_noprof(struct mm_struct *mm, unsigned long 
 	if (!ptdesc)
 		return NULL;
 
-	pagetable_pud_ctor(ptdesc);
-
 	if (mm == &init_mm)
 		ptdesc_set_kernel(ptdesc);
+
+	pagetable_pud_ctor(ptdesc);
 
 	return ptdesc_address(ptdesc);
 }
@@ -246,10 +244,10 @@ static inline p4d_t *__p4d_alloc_one_noprof(struct mm_struct *mm, unsigned long 
 	if (!ptdesc)
 		return NULL;
 
-	pagetable_p4d_ctor(ptdesc);
-
 	if (mm == &init_mm)
 		ptdesc_set_kernel(ptdesc);
+
+	pagetable_p4d_ctor(ptdesc);
 
 	return ptdesc_address(ptdesc);
 }
@@ -293,10 +291,10 @@ static inline pgd_t *__pgd_alloc_noprof(struct mm_struct *mm, unsigned int order
 	if (!ptdesc)
 		return NULL;
 
-	pagetable_pgd_ctor(ptdesc);
-
 	if (mm == &init_mm)
 		ptdesc_set_kernel(ptdesc);
+
+	pagetable_pgd_ctor(ptdesc);
 
 	return ptdesc_address(ptdesc);
 }

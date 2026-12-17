@@ -36,6 +36,7 @@ static const char * const kvm_hyp_mon_hook_names[KVM_HYP_MON_NR_HOOKS] = {
 	[KVM_HYP_MON_LEAVE_GUEST]	= "leave_guest",
 	[KVM_HYP_MON_TLB_EXEC]		= "tlb_exec",
 	[KVM_HYP_MON_WRITE_POR_EL0]	= "write_por_el0",
+	[KVM_HYP_MON_WRITE_VBAR]	= "write_vbar",
 	[KVM_HYP_MON_AT_EXEC]		= "at_exec",
 };
 

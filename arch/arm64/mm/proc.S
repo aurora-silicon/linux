@@ -189,6 +189,64 @@ alternative_else_nop_endif
 	ret
 SYM_FUNC_END(cpu_do_resume)
 	.popsection
+
+#ifdef CONFIG_ARM64_VMSA_OPS
+/*
+ * Restore CPU register context without directly writing mediated VMSA
+ * registers (TCR_EL1, TCR2_EL1, VBAR_EL1, SCTLR_EL1). VBAR_EL1 was already
+ * installed by the VMSA backend; any remaining TCR/TCR2/SCTLR deltas are
+ * applied through arm64_vmsa_ops in cpu_do_resume_vmsa_sysregs().
+ */
+SYM_FUNC_START(cpu_do_resume_vmsa_ready)
+	stp	x29, lr, [sp, #-16]!
+	ldp	x2, x3, [x0]
+	ldp	x4, x5, [x0, #16]
+	ldp	x6, x8, [x0, #32]
+	ldp	x9, x10, [x0, #48]
+	ldp	x11, x12, [x0, #64]
+	ldp	x13, x14, [x0, #80]
+	ldr	x18, [x0, #96]
+	str	xzr, [x0, #96]
+	mov	x15, xzr
+alternative_if ARM64_HAS_TCR2
+	ldr	x15, [x0, #104]
+alternative_else_nop_endif
+
+	msr	tpidr_el0, x2
+	msr	tpidrro_el0, x3
+	msr	contextidr_el1, x4
+	msr	cpacr_el1, x6
+	msr	mdscr_el1, x10
+	set_this_cpu_offset x13
+	msr	sp_el0, x14
+	msr	osdlr_el1, x5
+	ubfx	x11, x11, #1, #1
+	msr	oslar_el1, x11
+	reset_pmuserenr_el0 x0
+	reset_amuserenr_el0 x0
+
+alternative_if ARM64_HAS_RAS_EXTN
+	msr_s	SYS_DISR_EL1, xzr
+alternative_else_nop_endif
+
+#ifdef CONFIG_ARM64_PSEUDO_NMI
+alternative_if ARM64_HAS_GIC_PRIO_MASKING
+	mov	x1, #GIC_PRIO_IRQON
+	msr_s	SYS_ICC_PMR_EL1, x1
+alternative_else_nop_endif
+#endif
+
+	ptrauth_keys_install_kernel_nosync x14, x1, x2, x3
+	isb
+
+	mov	x0, x8
+	mov	x1, x12
+	mov	x2, x15
+	bl	cpu_do_resume_vmsa_sysregs
+	ldp	x29, lr, [sp], #16
+	ret
+SYM_FUNC_END(cpu_do_resume_vmsa_ready)
+#endif
 #endif
 
 	.pushsection ".idmap.text", "a"

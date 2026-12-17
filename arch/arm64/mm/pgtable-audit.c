@@ -1126,7 +1126,7 @@ static void audit_check_zero_alloc(phys_addr_t pa, unsigned int order,
 }
 
 static void audit_table_alloc(phys_addr_t pa, unsigned int order, int level,
-			      unsigned long caller)
+			      unsigned int flags, unsigned long caller)
 {
 	unsigned long pfn = PHYS_PFN(pa);
 	unsigned long nr = 1UL << order;
@@ -1140,7 +1140,7 @@ static void audit_table_alloc(phys_addr_t pa, unsigned int order, int level,
 }
 
 static void audit_table_free(phys_addr_t pa, unsigned int order,
-			     unsigned long caller)
+			     unsigned int flags, unsigned long caller)
 {
 	unsigned long pfn = PHYS_PFN(pa);
 	unsigned long nr = 1UL << order;

@@ -342,4 +342,12 @@ static inline bool arm64_is_protected_mmio(phys_addr_t phys_addr, size_t size)
 	return false;
 }
 
+#ifdef CONFIG_ARM64_PGTABLE_WRITE_HOOKS
+#define arch_devmem_is_allowed arch_devmem_is_allowed
+static inline bool arch_devmem_is_allowed(unsigned long pfn)
+{
+	return arm64_pgtable_devmem_allowed(__pfn_to_phys(pfn));
+}
+#endif
+
 #endif	/* __ASM_IO_H */
