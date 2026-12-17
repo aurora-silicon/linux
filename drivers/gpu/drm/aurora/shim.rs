@@ -232,6 +232,7 @@ extern "C" {
         shmem_ready: *const core::sync::atomic::AtomicI32,
         crashed: *const core::sync::atomic::AtomicI32,
     ) -> c_int;
+    fn aurora_shim_psd_set(dev: *mut bindings::device, name: *const c_char, target: u32) -> c_int;
     fn aurora_shim_of_read_u32_array(
         dev: *mut bindings::device, prop: *const c_char, out: *mut u32, count: usize,
     ) -> c_int;
@@ -377,6 +378,9 @@ shim_pass!(
     );
 );
 shim_result!(
+    fn mbox_check_lifecycle => aurora_shim_mbox_check_lifecycle(
+        dev: *mut bindings::device, idx: i32,
+    ): c_int;
     fn mbox_start_cpu => aurora_shim_mbox_start_cpu(mbox: *mut AppleMbox): c_int;
     fn vma_allow => aurora_shim_vma_allow(
         obj: *mut bindings::drm_gem_object, file: *mut bindings::drm_file,
@@ -433,6 +437,11 @@ unsafe_send_sync!(
     PmGuard, ReservedRegion, IoRegion, PinnedPages, ProgressTimeline,
     Backlog, Progress, MemCgroup, ClpcGuard, UserptrPin,
 );
+
+pub(crate) fn psd_set(dev: *mut bindings::device, name: &CStr, target: u32) -> Result {
+    // SAFETY: `dev` is a live platform device pointer and `name` is NUL-terminated.
+    to_result(unsafe { aurora_shim_psd_set(dev, name.as_char_ptr(), target) })
+}
 
 pub(crate) struct PmGuard(*mut PmCtx);
 

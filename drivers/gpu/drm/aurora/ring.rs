@@ -133,7 +133,7 @@ impl RenderLimits {
                 };
                 (RENDER_FLAGS | clustering, AS_BUILD | NO_QUERY_ACCESS)
             }
-            crate::chip::CmdAbi::SksmHal300 => {
+            crate::chip::CmdAbi::SksmHal300 | crate::chip::CmdAbi::SksmHal400 => {
                 let hints = if spec.compute_visible_completion() {
                     COST_MASK
                 } else {
