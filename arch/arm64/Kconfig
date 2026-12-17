@@ -2644,6 +2644,7 @@ config ARM64_APPLE_GL2_PTMON_DEBUG
 config ARM64_PGTABLE_WRITE_HOOKS
 	bool "Mediate arm64 page-table entry writes through backend hooks"
 	select HAVE_ARCH_TLB_REMOVE_TABLE
+	select ARCH_SUPPORTS_PT_RECLAIM
 	help
 	  Route arm64 stage-1 page-table entry updates and page-table page
 	  lifecycle transitions through a static-key-guarded hook interface.
