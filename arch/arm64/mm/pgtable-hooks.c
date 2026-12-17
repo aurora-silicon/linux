@@ -145,6 +145,26 @@ unsigned long arm64_pgtable_reserved_va(size_t *size)
 	return (unsigned long)pgtable_reserved_vm.addr;
 }
 
+static void (*pgtable_late_init_fn)(void) __ro_after_init;
+
+int __init arm64_pgtable_register_late_init(void (*fn)(void))
+{
+	if (!fn)
+		return -EINVAL;
+	if (pgtable_late_init_fn)
+		return -EBUSY;
+	pgtable_late_init_fn = fn;
+	return 0;
+}
+
+void arm64_pgtable_late_init(void)
+{
+	void (*fn)(void) = pgtable_late_init_fn;
+
+	if (fn)
+		fn();
+}
+
 /**
  * arm64_pgtable_write_hooks_restrict() - Declare page-table format restrictions.
  * @flags: Bitmask of ARM64_PGTABLE_NO_* restriction flags.

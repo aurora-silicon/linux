@@ -390,6 +390,26 @@ static const struct kvm_hyp_mon_ops apple_gl2_kvm_mon_ops = {
 	.at_exec	= apple_gl2_kvm_at_exec,
 };
 
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+static int apple_gl2_kvm_late_adopt_refuse_s2_root(phys_addr_t phys,
+						   size_t size,
+						   s8 start_level, u64 vtcr)
+{
+	pr_warn_once("KVM is refused under debug apple_gl2_ptmon.adopt=late; boot with adopt=early for KVM\n");
+	return -EOPNOTSUPP;
+}
+
+static int apple_gl2_kvm_late_adopt_refuse_vbar(u64 vbar)
+{
+	return -EOPNOTSUPP;
+}
+
+static const struct kvm_hyp_mon_ops apple_gl2_kvm_late_adopt_stub_ops = {
+	.s2_alloc_root	= apple_gl2_kvm_late_adopt_refuse_s2_root,
+	.write_vbar	= apple_gl2_kvm_late_adopt_refuse_vbar,
+};
+#endif
+
 static bool apple_gl2_kvm_registered __initdata;
 
 int __init apple_gl2_kvm_mon_register(void)
@@ -398,6 +418,20 @@ int __init apple_gl2_kvm_mon_register(void)
 
 	if (apple_gl2_kvm_registered)
 		return 0;
+
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+	if (apple_gl2_ptmon_is_late_adopt_pending()) {
+		rc = kvm_hyp_mon_register(&apple_gl2_kvm_late_adopt_stub_ops);
+		if (rc) {
+			pr_err("kvm_hyp_mon_register(late-adopt stub) failed: %d\n",
+			       rc);
+			return rc;
+		}
+		apple_gl2_kvm_registered = true;
+		pr_warn("WARNING: apple_gl2_ptmon.adopt=late defers monitor activation past pure_initcall; KVM guest creation will be refused (-EOPNOTSUPP); use adopt=early for KVM\n");
+		return 0;
+	}
+#endif
 
 	if (!apple_gl2_ptmon_active())
 		return 0;

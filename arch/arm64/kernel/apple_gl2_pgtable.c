@@ -1285,7 +1285,7 @@ struct ptmon_fix_ro_ctx {
 	unsigned long nx_pages_marked;
 };
 
-static void __init ptmon_fix_update_l3(struct ptmon_fix_ro_ctx *ctx,
+static void __ptmon_init ptmon_fix_update_l3(struct ptmon_fix_ro_ctx *ctx,
 				       phys_addr_t l3_pa, unsigned int idx,
 				       ptval_t clear_bits, ptval_t set_bits)
 {
@@ -1308,13 +1308,13 @@ static void __init ptmon_fix_update_l3(struct ptmon_fix_ro_ctx *ctx,
 		WRITE_ONCE(fix_pte[idx], __pte(new_val));
 }
 
-static void __init ptmon_fix_mark_l3_ro(struct ptmon_fix_ro_ctx *ctx,
+static void __ptmon_init ptmon_fix_mark_l3_ro(struct ptmon_fix_ro_ctx *ctx,
 					phys_addr_t l3_pa, unsigned int idx)
 {
 	ptmon_fix_update_l3(ctx, l3_pa, idx, PTE_WRITE, PTE_RDONLY);
 }
 
-static void __init ptmon_fix_mark_va_ro(struct ptmon_fix_ro_ctx *ctx,
+static void __ptmon_init ptmon_fix_mark_va_ro(struct ptmon_fix_ro_ctx *ctx,
 					unsigned long va)
 {
 	phys_addr_t l3_pa = 0;
@@ -1325,7 +1325,7 @@ static void __init ptmon_fix_mark_va_ro(struct ptmon_fix_ro_ctx *ctx,
 	ptmon_fix_mark_l3_ro(ctx, l3_pa, idx);
 }
 
-static void __init ptmon_fix_mark_range_nx(struct ptmon_fix_ro_ctx *ctx,
+static void __ptmon_init ptmon_fix_mark_range_nx(struct ptmon_fix_ro_ctx *ctx,
 					   unsigned long start,
 					   unsigned long end)
 {
@@ -1343,7 +1343,7 @@ static void __init ptmon_fix_mark_range_nx(struct ptmon_fix_ro_ctx *ctx,
 	}
 }
 
-static void __init ptmon_fix_mark_table_ro(struct ptmon_fix_ro_ctx *ctx,
+static void __ptmon_init ptmon_fix_mark_table_ro(struct ptmon_fix_ro_ctx *ctx,
 					   phys_addr_t tbl_pa)
 {
 	ptmon_fix_mark_va_ro(ctx, (unsigned long)__va(tbl_pa));
@@ -1353,7 +1353,7 @@ static void __init ptmon_fix_mark_table_ro(struct ptmon_fix_ro_ctx *ctx,
 	ctx->tables_marked++;
 }
 
-static void __init ptmon_walk_swapper_ro(struct ptmon_fix_ro_ctx *ctx,
+static void __ptmon_init ptmon_walk_swapper_ro(struct ptmon_fix_ro_ctx *ctx,
 					 phys_addr_t tbl_pa, int level,
 					 int root_lvl)
 {
@@ -1397,7 +1397,7 @@ static void __init ptmon_walk_swapper_ro(struct ptmon_fix_ro_ctx *ctx,
 	}
 }
 
-static int __init ptmon_prepare_swapper_and_reserved_ro(phys_addr_t res_4k_pa,
+static int __ptmon_init ptmon_prepare_swapper_and_reserved_ro(phys_addr_t res_4k_pa,
 							phys_addr_t res_64k_pa)
 {
 	phys_addr_t bm_pte_pa = 0, bm_pmd_pa = 0, bm_pud_pa = 0;
@@ -1521,7 +1521,7 @@ struct ptmon_adopt_rollback {
 	ptval_t bm_kimg_orig_pte;
 };
 
-static void __init ptmon_rollback_free(struct ptmon_adopt_rollback *rb)
+static void __ptmon_init ptmon_rollback_free(struct ptmon_adopt_rollback *rb)
 {
 	int lvl;
 
@@ -1531,7 +1531,7 @@ static void __init ptmon_rollback_free(struct ptmon_adopt_rollback *rb)
 	}
 }
 
-static int __init ptmon_rollback_prepare(struct ptmon_adopt_rollback *rb)
+static int __ptmon_init ptmon_rollback_prepare(struct ptmon_adopt_rollback *rb)
 {
 	unsigned long fix_pud_va = __fix_to_virt(FIX_PUD);
 	phys_addr_t tbl_pa = __pa_symbol(swapper_pg_dir);
@@ -1586,7 +1586,7 @@ static int __init ptmon_rollback_prepare(struct ptmon_adopt_rollback *rb)
 	return 0;
 }
 
-static void __init ptmon_fix_mark_va_rw(struct ptmon_fix_ro_ctx *ctx,
+static void __ptmon_init ptmon_fix_mark_va_rw(struct ptmon_fix_ro_ctx *ctx,
 					unsigned long va)
 {
 	phys_addr_t l3_pa = 0;
@@ -1597,7 +1597,7 @@ static void __init ptmon_fix_mark_va_rw(struct ptmon_fix_ro_ctx *ctx,
 	ptmon_fix_update_l3(ctx, l3_pa, idx, PTE_RDONLY, PTE_WRITE);
 }
 
-static void __init ptmon_fix_mark_range_rx(struct ptmon_fix_ro_ctx *ctx,
+static void __ptmon_init ptmon_fix_mark_range_rx(struct ptmon_fix_ro_ctx *ctx,
 					   unsigned long start,
 					   unsigned long end)
 {
@@ -1614,7 +1614,7 @@ static void __init ptmon_fix_mark_range_rx(struct ptmon_fix_ro_ctx *ctx,
 	}
 }
 
-static void __init ptmon_walk_swapper_rw(struct ptmon_fix_ro_ctx *ctx,
+static void __ptmon_init ptmon_walk_swapper_rw(struct ptmon_fix_ro_ctx *ctx,
 					 phys_addr_t tbl_pa, int level,
 					 int root_lvl)
 {
@@ -1646,7 +1646,7 @@ static void __init ptmon_walk_swapper_rw(struct ptmon_fix_ro_ctx *ctx,
  * to restore bm_pte's kimg PTE, then restores all swapper tables, inittext
  * linear aliases, reserved roots, and NX text ranges through FIX_PTE.
  */
-static void __init ptmon_rollback_execute(struct ptmon_adopt_rollback *rb,
+static void __ptmon_init ptmon_rollback_execute(struct ptmon_adopt_rollback *rb,
 					  phys_addr_t res_4k_pa,
 					  phys_addr_t res_64k_pa)
 {
@@ -1711,7 +1711,7 @@ static void __init ptmon_rollback_execute(struct ptmon_adopt_rollback *rb,
 }
 #endif /* CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG */
 
-int __init apple_gl2_pgtable_full_activate(u32 kern_lvl, u32 user_lvl,
+int __ptmon_init apple_gl2_pgtable_full_activate(u32 kern_lvl, u32 user_lvl,
 					   u64 features,
 					   phys_addr_t *res_4k_pa_out,
 					   phys_addr_t *res_64k_pa_out,
@@ -1950,7 +1950,7 @@ void apple_gl2_pgtable_read_stats(struct apple_gl2_pgtable_stats *total)
 
 #else /* !(CONFIG_ARM64_PGTABLE_WRITE_HOOKS && CONFIG_ARM64_TEXT_PROTECT) */
 
-int __init apple_gl2_pgtable_full_activate(u32 kern_lvl, u32 user_lvl,
+int __ptmon_init apple_gl2_pgtable_full_activate(u32 kern_lvl, u32 user_lvl,
 					   u64 features,
 					   phys_addr_t *res_4k_pa_out,
 					   phys_addr_t *res_64k_pa_out,

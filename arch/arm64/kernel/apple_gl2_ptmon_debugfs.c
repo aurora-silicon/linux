@@ -175,6 +175,8 @@ static int ptmon_info_show(struct seq_file *m, void *v)
 		   apple_gl2_ptmon_stop_stage_name());
 	seq_printf(m, "debug_arm_mode: %s\n",
 		   apple_gl2_ptmon_arm_mode_name());
+	seq_printf(m, "debug_adopt_mode: %s\n",
+		   apple_gl2_ptmon_adopt_mode_name());
 	seq_printf(m, "debug_on_refuse: %s\n",
 		   apple_gl2_ptmon_on_refuse_name());
 	if (apple_gl2_ptmon_max_secondaries() >= 0)
