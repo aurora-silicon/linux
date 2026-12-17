@@ -30,6 +30,8 @@
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_modeset_lock.h>
 
+#include <kunit/static_stub.h>
+
 #include "dcp.h"
 #include "dcp-internal.h"
 #include "dcp-indicator.h"
@@ -351,31 +353,144 @@ static void dcp_indicator_bounds_meta(const struct apple_dcp *dcp,
 	}
 }
 
+struct dcp_ind_render_plan {
+	const struct capture_privacy_sprite *sprite;
+	struct dcp_privacy_palette pal;
+	struct dcp_privacy_layout outline;
+	struct dcp_privacy_dot dot;
+	struct dcp_privacy_sprite_place sp;
+	bool use_custom;
+	bool use_dot;
+	int left, top, width, height;
+};
+
+static bool dcp_indicator_plan_theme(const struct apple_dcp *dcp,
+				     struct dcp_ind_presentation shown,
+				     struct dcp_ind_geometry geo,
+				     const struct capture_privacy_theme *theme,
+				     struct dcp_ind_render_plan *plan)
+{
+	struct dcp_privacy_rect aperture;
+	const struct dcp_privacy_rect *cutout;
+	struct dcp_privacy_corners corners;
+	const struct capture_privacy_sprite *sprite;
+	int join_left, join_right, scale;
+	bool abs_place;
+
+	if (!theme)
+		return false;
+
+	*plan = (struct dcp_ind_render_plan){};
+	dcp_indicator_bounds_meta(dcp, geo, &aperture, &cutout,
+				  &join_left, &join_right, &corners);
+	scale = dcp_privacy_dot_scale(geo.mode_width, dcp->panel.width_mm);
+	abs_place = theme->placement == CAPTURE_PRIVACY_PLACE_ABS;
+
+	sprite = dcp_indicator_theme_sprite(theme, shown.mask);
+	if (sprite) {
+		if (!dcp_privacy_sprite_layout(geo.mode_width, geo.mode_height,
+					       geo.scanout_y, dcp->notch_rows,
+					       scale, cutout, join_left, join_right,
+					       &corners, sprite->width, sprite->height,
+					       sprite->vis_x, sprite->vis_y,
+					       sprite->vis_w, sprite->vis_h,
+					       abs_place, theme->pos_x, theme->pos_y,
+					       shown.dx_pt, shown.dy_pt, &plan->sp))
+			return false;
+		plan->sprite = sprite;
+		plan->use_custom = true;
+		plan->left = plan->sp.surf_x;
+		plan->top = plan->sp.surf_y;
+		plan->width = plan->sp.surf_w;
+		plan->height = plan->sp.surf_h;
+		return true;
+	}
+
+	plan->pal = dcp_indicator_theme_palette(theme);
+	if (shown.shape == DCP_IND_SHAPE_DOT ||
+	    (abs_place && shown.shape != DCP_IND_SHAPE_OUTLINE)) {
+		if (!dcp_privacy_custom_dot_layout(geo.mode_width, geo.mode_height,
+						   geo.scanout_y, dcp->notch_rows,
+						   scale, cutout,
+						   join_left, join_right, &corners,
+						   theme->dot_size_pt, abs_place,
+						   theme->pos_x, theme->pos_y,
+						   shown.dx_pt, shown.dy_pt,
+						   &plan->dot))
+			return false;
+		plan->use_dot = true;
+		plan->left = plan->dot.x;
+		plan->top = plan->dot.y;
+		plan->width = plan->dot.width;
+		plan->height = plan->dot.height;
+		return true;
+	}
+
+	if (!dcp_privacy_layout(geo.mode_width, geo.mode_height, geo.scanout_y,
+				dcp->notch_rows, cutout, &plan->outline))
+		return false;
+	plan->left = plan->outline.x;
+	plan->top = plan->outline.y;
+	plan->width = plan->outline.width;
+	plan->height = plan->outline.height;
+	return true;
+}
+
+static bool dcp_indicator_plan_default(const struct apple_dcp *dcp,
+				       struct dcp_ind_presentation shown,
+				       struct dcp_ind_geometry geo,
+				       struct dcp_ind_render_plan *plan)
+{
+	struct dcp_privacy_rect aperture;
+	const struct dcp_privacy_rect *cutout;
+	struct dcp_privacy_corners corners;
+	int join_left, join_right, scale;
+
+	*plan = (struct dcp_ind_render_plan){
+		.pal = dcp_privacy_default_palette(),
+	};
+	dcp_indicator_bounds_meta(dcp, geo, &aperture, &cutout,
+				  &join_left, &join_right, &corners);
+	scale = dcp_privacy_dot_scale(geo.mode_width, dcp->panel.width_mm);
+
+	if (shown.shape == DCP_IND_SHAPE_DOT &&
+	    dcp_privacy_dot_layout(geo.mode_width, geo.mode_height,
+				   geo.scanout_y ? 0 : dcp->notch_rows,
+				   scale, geo.scanout_y ? NULL : cutout,
+				   shown.dx_pt, shown.dy_pt, &plan->dot)) {
+		plan->use_dot = true;
+		plan->left = plan->dot.x;
+		plan->top = plan->dot.y;
+		plan->width = plan->dot.width;
+		plan->height = plan->dot.height;
+		return true;
+	}
+
+	if (!dcp_privacy_layout(geo.mode_width, geo.mode_height, geo.scanout_y,
+				dcp->notch_rows, cutout, &plan->outline))
+		return false;
+	plan->left = plan->outline.x;
+	plan->top = plan->outline.y;
+	plan->width = plan->outline.width;
+	plan->height = plan->outline.height;
+	return true;
+}
+
 /*
- * Draw @shown for @geo into a new immutable image and describe it for DCP.
- * When @theme is non-NULL, attempts validated custom sprite or themed dot/
- * outline rendering and falls back cleanly to the built-in default if the
- * active scanout geometry cannot accommodate @theme safely.
+ * Draw @shown for @geo according to @plan into a new immutable image and
+ * describe it for DCP. The caller resolves @plan and validates colour
+ * visibility beforehand so draw() never switches palettes internally.
  */
 static struct dcp_indicator_frame *
 dcp_indicator_draw(struct apple_dcp *dcp, struct dcp_ind_presentation shown,
 		   struct dcp_ind_geometry geo,
-		   const struct capture_privacy_theme *theme)
+		   const struct dcp_ind_render_plan *plan)
 {
-	struct drm_device *drm = dcp->crtc->base.dev;
-	struct dcp_privacy_rect aperture;
-	const struct dcp_privacy_rect *cutout;
-	struct dcp_privacy_corners corners;
-	struct dcp_privacy_layout g;
-	struct dcp_privacy_dot dot;
-	struct dcp_privacy_sprite_place sp;
-	const struct capture_privacy_sprite *sprite = NULL;
-	struct dcp_privacy_palette pal = dcp_privacy_default_palette();
-	int join_left, join_right, scale;
-	bool use_dot = false, use_custom = false;
-	int left, top, width, height;
+	struct drm_device *drm;
 	struct drm_mode_fb_cmd2 cmd = {
 		.pixel_format = DRM_FORMAT_ARGB8888,
+		.width = plan->width,
+		.height = plan->height,
 	};
 	struct drm_gem_dma_object *obj;
 	struct dcp_indicator_frame *frame;
@@ -383,84 +498,10 @@ dcp_indicator_draw(struct apple_dcp *dcp, struct dcp_ind_presentation shown,
 	u32 *px;
 	int ret;
 
-	dcp_indicator_bounds_meta(dcp, geo, &aperture, &cutout,
-				  &join_left, &join_right, &corners);
-	scale = dcp_privacy_dot_scale(geo.mode_width, dcp->panel.width_mm);
+	KUNIT_STATIC_STUB_REDIRECT(dcp_indicator_draw, dcp, shown, geo, plan);
 
-	if (theme) {
-		bool abs_place = theme->placement == CAPTURE_PRIVACY_PLACE_ABS;
-
-		sprite = dcp_indicator_theme_sprite(theme, shown.mask);
-		if (sprite) {
-			if (dcp_privacy_sprite_layout(geo.mode_width, geo.mode_height,
-						      geo.scanout_y, dcp->notch_rows,
-						      scale, cutout, join_left, join_right,
-						      &corners, sprite->width, sprite->height,
-						      sprite->vis_x, sprite->vis_y,
-						      sprite->vis_w, sprite->vis_h,
-						      abs_place, theme->pos_x, theme->pos_y,
-						      shown.dx_pt, shown.dy_pt, &sp)) {
-				use_custom = true;
-			} else {
-				dev_info_ratelimited(dcp->dev,
-						     "capture indicator: custom sprite does not fit %ux%u, falling back to built-in default\n",
-						     geo.mode_width, geo.mode_height);
-				theme = NULL;
-				sprite = NULL;
-			}
-		} else {
-			pal = dcp_indicator_theme_palette(theme);
-			if (shown.shape == DCP_IND_SHAPE_DOT ||
-			    (abs_place && shown.shape != DCP_IND_SHAPE_OUTLINE)) {
-				if (dcp_privacy_custom_dot_layout(geo.mode_width, geo.mode_height,
-								  geo.scanout_y, dcp->notch_rows,
-								  scale, cutout,
-								  join_left, join_right, &corners,
-								  theme->dot_size_pt, abs_place,
-								  theme->pos_x, theme->pos_y,
-								  shown.dx_pt, shown.dy_pt,
-								  &dot)) {
-					use_dot = true;
-				} else {
-					dev_info_ratelimited(dcp->dev,
-							     "capture indicator: custom theme placement does not fit %ux%u, falling back to built-in default\n",
-							     geo.mode_width, geo.mode_height);
-					theme = NULL;
-					pal = dcp_privacy_default_palette();
-				}
-			}
-		}
-	}
-
-	if (!use_custom && !use_dot && !theme && shown.shape == DCP_IND_SHAPE_DOT)
-		use_dot = dcp_privacy_dot_layout(geo.mode_width, geo.mode_height,
-						 geo.scanout_y ? 0 : dcp->notch_rows,
-						 scale, geo.scanout_y ? NULL : cutout,
-						 shown.dx_pt, shown.dy_pt, &dot);
-
-	if (use_custom) {
-		left = sp.surf_x;
-		top = sp.surf_y;
-		width = sp.surf_w;
-		height = sp.surf_h;
-	} else if (use_dot) {
-		left = dot.x;
-		top = dot.y;
-		width = dot.width;
-		height = dot.height;
-	} else if (dcp_privacy_layout(geo.mode_width, geo.mode_height, geo.scanout_y,
-				      dcp->notch_rows, cutout, &g)) {
-		left = g.x;
-		top = g.y;
-		width = g.width;
-		height = g.height;
-	} else {
-		return NULL;
-	}
-
-	cmd.width = width;
-	cmd.height = height;
-	cmd.pitches[0] = ALIGN(width * sizeof(u32), 64);
+	drm = dcp->crtc->base.dev;
+	cmd.pitches[0] = ALIGN(plan->width * sizeof(u32), 64);
 	stride = cmd.pitches[0] / sizeof(u32);
 	obj = drm_gem_dma_create(drm, PAGE_ALIGN(cmd.pitches[0] * cmd.height));
 	if (IS_ERR(obj))
@@ -475,24 +516,28 @@ dcp_indicator_draw(struct apple_dcp *dcp, struct dcp_ind_presentation shown,
 
 	/* Static: drawn once at full brightness, never faded. */
 	px = obj->vaddr;
-	if (use_custom) {
+	if (plan->use_custom) {
+		const struct capture_privacy_sprite *sprite = plan->sprite;
+
 		memset(px, 0, (size_t)cmd.pitches[0] * cmd.height);
 		for (y = 0; y < sprite->height; y++) {
 			for (x = 0; x < sprite->width; x++) {
 				u32 argb = sprite->pixels[y * sprite->width + x];
 
-				px[(sp.off_y + y) * stride + sp.off_x + x] =
+				px[(plan->sp.off_y + y) * stride + plan->sp.off_x + x] =
 					dcp_privacy_sprite_pixel(argb, geo.premultiplied);
 			}
 		}
 	} else {
 		for (y = 0; y < cmd.height; y++)
 			for (x = 0; x < cmd.width; x++)
-				px[y * stride + x] = use_dot ?
-					dcp_privacy_dot_pixel_palette(&dot, shown.mask, x, y,
-								      geo.premultiplied, pal) :
-					dcp_privacy_pixel_palette(&g, shown.mask, x, y, 255,
-								  geo.premultiplied, pal);
+				px[y * stride + x] = plan->use_dot ?
+					dcp_privacy_dot_pixel_palette(&plan->dot, shown.mask,
+								      x, y, geo.premultiplied,
+								      plan->pal) :
+					dcp_privacy_pixel_palette(&plan->outline, shown.mask,
+								  x, y, 255, geo.premultiplied,
+								  plan->pal);
 	}
 
 	drm_helper_mode_fill_fb_struct(drm, &frame->fb,
@@ -516,24 +561,27 @@ dcp_indicator_draw(struct apple_dcp *dcp, struct dcp_ind_presentation shown,
 		drm_framebuffer_put(&frame->fb);
 		return NULL;
 	}
-	frame->src = (struct dcp_rect){ .w = width, .h = height };
-	frame->dst = (struct dcp_rect){ .x = left, .y = top, .w = width, .h = height };
-	if (use_custom) {
+	frame->src = (struct dcp_rect){ .w = plan->width, .h = plan->height };
+	frame->dst = (struct dcp_rect){
+		.x = plan->left, .y = plan->top, .w = plan->width, .h = plan->height,
+	};
+	if (plan->use_custom) {
 		frame->vis = (struct dcp_rect){
-			.x = sp.vis_x, .y = sp.vis_y, .w = sp.vis_w, .h = sp.vis_h,
+			.x = plan->sp.vis_x, .y = plan->sp.vis_y,
+			.w = plan->sp.vis_w, .h = plan->sp.vis_h,
 		};
-	} else if (use_dot) {
+	} else if (plan->use_dot) {
 		int vis_x, vis_y, vis_w, vis_h;
 
-		dcp_privacy_dot_bounds(&dot, &vis_x, &vis_y, &vis_w, &vis_h);
+		dcp_privacy_dot_bounds(&plan->dot, &vis_x, &vis_y, &vis_w, &vis_h);
 		frame->vis = (struct dcp_rect){
 			.x = vis_x, .y = vis_y, .w = vis_w, .h = vis_h,
 		};
 	} else {
 		frame->vis = frame->dst;
 	}
-	frame->used_dot = use_dot;
-	frame->used_custom = use_custom;
+	frame->used_dot = plan->use_dot;
+	frame->used_custom = plan->use_custom;
 	return frame;
 }
 
@@ -545,8 +593,13 @@ dcp_indicator_draw(struct apple_dcp *dcp, struct dcp_ind_presentation shown,
  */
 static bool dcp_indicator_colour_visible(const struct drm_crtc_state *cs, u32 mask)
 {
-	const struct drm_color_ctm *ctm = cs->ctm ? cs->ctm->data : NULL;
-	const struct drm_color_lut *lut = cs->gamma_lut ? cs->gamma_lut->data : NULL;
+	const struct drm_color_ctm *ctm;
+	const struct drm_color_lut *lut;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_indicator_colour_visible, cs, mask);
+
+	ctm = cs->ctm ? cs->ctm->data : NULL;
+	lut = cs->gamma_lut ? cs->gamma_lut->data : NULL;
 
 	static_assert(sizeof(struct drm_color_lut) == 4 * sizeof(u16));
 	return dcp_privacy_mask_survives(mask, ctm ? ctm->matrix : NULL,
@@ -557,12 +610,20 @@ static bool dcp_indicator_colour_visible(const struct drm_crtc_state *cs, u32 ma
 static bool dcp_indicator_theme_colour_visible(const struct drm_crtc_state *cs, u32 mask,
 					       const struct capture_privacy_theme *theme)
 {
-	const struct drm_color_ctm *ctm = cs->ctm ? cs->ctm->data : NULL;
-	const struct drm_color_lut *lut = cs->gamma_lut ? cs->gamma_lut->data : NULL;
-	const u64 *mat = ctm ? ctm->matrix : NULL;
-	const u16 *lut_data = lut ? &lut->red : NULL;
-	unsigned int lut_len = lut ? drm_color_lut_size(cs->gamma_lut) : 0;
+	const struct drm_color_ctm *ctm;
+	const struct drm_color_lut *lut;
+	const u64 *mat;
+	const u16 *lut_data;
+	unsigned int lut_len;
 	const struct capture_privacy_sprite *sprite;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_indicator_theme_colour_visible, cs, mask, theme);
+
+	ctm = cs->ctm ? cs->ctm->data : NULL;
+	lut = cs->gamma_lut ? cs->gamma_lut->data : NULL;
+	mat = ctm ? ctm->matrix : NULL;
+	lut_data = lut ? &lut->red : NULL;
+	lut_len = lut ? drm_color_lut_size(cs->gamma_lut) : 0;
 
 	sprite = dcp_indicator_theme_sprite(theme, mask);
 	if (sprite)
@@ -588,7 +649,9 @@ struct dcp_indicator_frame *dcp_indicator_swap_frame(struct apple_dcp *dcp,
 	struct dcp_indicator_frame *frame = NULL, *old = NULL;
 	struct capture_privacy_theme *theme;
 	struct dcp_ind_presentation want;
+	struct dcp_ind_render_plan plan;
 	struct dcp_ind_geometry geo;
+	bool use_theme = false, fell_back_geom = false, fell_back_colour = false;
 	unsigned long flags;
 
 	if (!ci->has_surf || !cs->active)
@@ -603,23 +666,29 @@ struct dcp_indicator_frame *dcp_indicator_swap_frame(struct apple_dcp *dcp,
 		capture_privacy_theme_put(theme);
 		return NULL;
 	}
+
+	/*
+	 * Resolve whether @theme fits @geo and survives @cs's colour stages
+	 * before cache lookup so @geo.force_default matches the palette that
+	 * will be drawn and every swap validates the selected palette.
+	 */
 	if (theme) {
-		if (!dcp_indicator_theme_colour_visible(cs, want.mask, theme)) {
+		if (!dcp_indicator_plan_theme(dcp, want, geo, theme, &plan)) {
 			geo.force_default = true;
-			dev_info_ratelimited(dcp->dev,
-					     "capture indicator: custom theme hidden by CRTC colour stages, falling back to built-in default\n");
-			if (!dcp_indicator_colour_visible(cs, want.mask)) {
-				dev_warn_ratelimited(dcp->dev,
-						     "capture indicator: hidden by the CRTC colour matrix or gamma\n");
-				dcp_indicator_uncovered(dcp);
-				capture_privacy_theme_put(theme);
-				return NULL;
-			}
+			fell_back_geom = true;
+		} else if (!dcp_indicator_theme_colour_visible(cs, want.mask, theme)) {
+			geo.force_default = true;
+			fell_back_colour = true;
+		} else {
+			use_theme = true;
 		}
-	} else if (!dcp_indicator_colour_visible(cs, want.mask)) {
+	}
+
+	if (!use_theme && !dcp_indicator_colour_visible(cs, want.mask)) {
 		dev_warn_ratelimited(dcp->dev,
 				     "capture indicator: hidden by the CRTC colour matrix or gamma\n");
 		dcp_indicator_uncovered(dcp);
+		capture_privacy_theme_put(theme);
 		return NULL;
 	}
 
@@ -634,11 +703,30 @@ struct dcp_indicator_frame *dcp_indicator_swap_frame(struct apple_dcp *dcp,
 		return frame;
 	}
 
+	if (fell_back_geom)
+		dev_info_ratelimited(dcp->dev,
+				     "capture indicator: custom theme does not fit %ux%u, falling back to built-in default\n",
+				     geo.mode_width, geo.mode_height);
+	else if (fell_back_colour)
+		dev_info_ratelimited(dcp->dev,
+				     "capture indicator: custom theme hidden by CRTC colour stages, falling back to built-in default\n");
+
 	scoped_guard(mutex, &ci->build) {
-		frame = dcp_indicator_draw(dcp, want, geo,
-					   geo.force_default ? NULL : theme);
-		if (!frame && theme && !geo.force_default)
-			frame = dcp_indicator_draw(dcp, want, geo, NULL);
+		if (use_theme) {
+			frame = dcp_indicator_draw(dcp, want, geo, &plan);
+			if (!frame) {
+				if (dcp_indicator_colour_visible(cs, want.mask)) {
+					geo.force_default = true;
+					if (dcp_indicator_plan_default(dcp, want, geo, &plan))
+						frame = dcp_indicator_draw(dcp, want, geo, &plan);
+				} else {
+					dev_warn_ratelimited(dcp->dev,
+							     "capture indicator: hidden by the CRTC colour matrix or gamma\n");
+				}
+			}
+		} else if (dcp_indicator_plan_default(dcp, want, geo, &plan)) {
+			frame = dcp_indicator_draw(dcp, want, geo, &plan);
+		}
 	}
 	capture_privacy_theme_put(theme);
 	if (!frame) {
@@ -666,6 +754,8 @@ struct dcp_indicator_frame *dcp_indicator_swap_frame(struct apple_dcp *dcp,
 void dcp_indicator_uncovered(struct apple_dcp *dcp)
 {
 	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_indicator_uncovered, dcp);
 
 	if (ci->cp_registered)
 		capture_privacy_uncovered(&ci->cp);
@@ -1184,6 +1274,7 @@ void dcp_indicator_crtc_lit(struct apple_dcp *dcp, bool lit)
 }
 
 #if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/device.h>
 #include <kunit/test.h>
 
 static atomic_t dcp_ind_test_notify_runs;
@@ -1342,9 +1433,307 @@ static void dcp_indicator_v3_validate_and_release_test(struct kunit *test)
 	capture_privacy_theme_put(theme);
 }
 
+struct dcp_ind_swap_test_ctx {
+	bool theme_visible;
+	bool default_visible;
+	bool fail_theme_draw;
+	unsigned int theme_vis_calls;
+	unsigned int default_vis_calls;
+	unsigned int draw_calls;
+	unsigned int default_draw_calls;
+	unsigned int uncovered_calls;
+};
+
+static void dcp_ind_test_frame_free(struct kref *kref)
+{
+	struct dcp_indicator_frame *frame =
+		container_of(kref, struct dcp_indicator_frame, fb.base.refcount);
+
+	kfree(frame);
+}
+
+static bool dcp_ind_test_colour_visible_stub(const struct drm_crtc_state *cs, u32 mask)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dcp_ind_swap_test_ctx *ctx = test->priv;
+
+	ctx->default_vis_calls++;
+	return ctx->default_visible;
+}
+
+static bool dcp_ind_test_theme_colour_visible_stub(const struct drm_crtc_state *cs, u32 mask,
+						   const struct capture_privacy_theme *theme)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dcp_ind_swap_test_ctx *ctx = test->priv;
+
+	ctx->theme_vis_calls++;
+	return ctx->theme_visible;
+}
+
+static struct dcp_indicator_frame *
+dcp_ind_test_draw_stub(struct apple_dcp *dcp, struct dcp_ind_presentation shown,
+		       struct dcp_ind_geometry geo,
+		       const struct dcp_ind_render_plan *plan)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dcp_ind_swap_test_ctx *ctx = test->priv;
+	struct dcp_indicator_frame *frame;
+
+	ctx->draw_calls++;
+	if (geo.force_default)
+		ctx->default_draw_calls++;
+	else if (ctx->fail_theme_draw)
+		return NULL;
+
+	frame = kzalloc_obj(*frame);
+	if (!frame)
+		return NULL;
+	kref_init(&frame->fb.base.refcount);
+	frame->fb.base.free_cb = dcp_ind_test_frame_free;
+	frame->fb.funcs = &dcp_indicator_fb_funcs;
+	frame->shown = shown;
+	frame->geometry = geo;
+	frame->used_dot = plan->use_dot;
+	frame->used_custom = plan->use_custom;
+	return frame;
+}
+
+static void dcp_ind_test_uncovered_stub(struct apple_dcp *dcp)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dcp_ind_swap_test_ctx *ctx = test->priv;
+
+	ctx->uncovered_calls++;
+}
+
+static void dcp_indicator_v3_fallback_colour_check_test(struct kunit *test)
+{
+	struct dcp_ind_swap_test_ctx ctx = {
+		.theme_visible = true,
+		.default_visible = false,
+	};
+	struct apple_dcp *dcp;
+	struct dcp_camera_indicator *ci;
+	struct capture_privacy_theme *theme;
+	struct capture_privacy_sprite *sprite;
+	struct capture_privacy_look look = {
+		.style = CAPTURE_PRIVACY_STYLE_DOT,
+	};
+	struct drm_crtc_state cs = {
+		.active = true,
+	};
+	struct dcp_indicator_frame *frame;
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, dcp_indicator_colour_visible,
+				   dcp_ind_test_colour_visible_stub);
+	kunit_activate_static_stub(test, dcp_indicator_theme_colour_visible,
+				   dcp_ind_test_theme_colour_visible_stub);
+	kunit_activate_static_stub(test, dcp_indicator_draw, dcp_ind_test_draw_stub);
+	kunit_activate_static_stub(test, dcp_indicator_uncovered, dcp_ind_test_uncovered_stub);
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->dev = kunit_device_register(test, "dcp-ind-fallback");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(dcp->dev));
+	dcp->panel.width_mm = 286;
+	dcp_indicator_init(dcp);
+	ci = &dcp->camera_ind;
+	INIT_WORK(&ci->notify, dcp_ind_test_notify_work);
+	INIT_WORK(&ci->kick, dcp_ind_test_kick_work);
+
+	theme = kzalloc_obj(*theme);
+	KUNIT_ASSERT_NOT_NULL(test, theme);
+	kref_init(&theme->ref);
+	theme->seq = 7;
+	theme->style = CAPTURE_PRIVACY_THEME_STYLE_DOT;
+	theme->placement = CAPTURE_PRIVACY_PLACE_ABS;
+	theme->pos_x = 2400;
+	theme->pos_y = 1500;
+	theme->dot_size_pt = 10;
+	theme->camera_rgb = 0x38bdf8;
+	look.theme = theme;
+
+	ci->has_surf = true;
+	ci->bound = true;
+	ci->lit = true;
+	KUNIT_ASSERT_EQ(test, dcp_cp_show(&ci->cp, DCP_IND_MASK_CAMERA, 1, &look), 0);
+
+	/* Previously valid placement at 2560x1600 draws themed frame while theme is visible. */
+	cs.mode.hdisplay = 2560;
+	cs.mode.vdisplay = 1600;
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	KUNIT_EXPECT_FALSE(test, frame->geometry.force_default);
+	KUNIT_EXPECT_TRUE(test, frame->used_dot);
+	KUNIT_EXPECT_EQ(test, ctx.draw_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered_calls, 0U);
+	dcp_indicator_frame_put(frame);
+
+	/*
+	 * Geometry shrinks so (2400, 1500) no longer fits; theme stays visible
+	 * while the built-in default palette is hidden. Must return no frame
+	 * and report uncovered, including on a repeat swap.
+	 */
+	cs.mode.hdisplay = 1920;
+	cs.mode.vdisplay = 1200;
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_EXPECT_NULL(test, frame);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.draw_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.default_vis_calls, 1U);
+
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_EXPECT_NULL(test, frame);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.draw_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.default_vis_calls, 2U);
+
+	/*
+	 * Once the default palette becomes visible, fallback draws and caches
+	 * with force_default=true; hiding the default again must not reuse the
+	 * cached fallback frame even though theme_visible is still true.
+	 */
+	ctx.default_visible = true;
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	KUNIT_EXPECT_TRUE(test, frame->geometry.force_default);
+	KUNIT_EXPECT_EQ(test, ctx.draw_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.default_draw_calls, 1U);
+	dcp_indicator_frame_put(frame);
+
+	/* Repeat swap while default stays visible reuses the cached default frame. */
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	KUNIT_EXPECT_TRUE(test, frame->geometry.force_default);
+	KUNIT_EXPECT_EQ(test, ctx.draw_calls, 2U);
+	dcp_indicator_frame_put(frame);
+
+	/* Hide default again: repeat swaps must reject cached frame and report uncovered. */
+	ctx.default_visible = false;
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_EXPECT_NULL(test, frame);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered_calls, 3U);
+
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_EXPECT_NULL(test, frame);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered_calls, 4U);
+
+	/* Same check when a custom sprite placement no longer fits after geometry change. */
+	sprite = kvzalloc(struct_size(sprite, pixels, 16 * 16), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sprite);
+	sprite->pixel_count = 16 * 16;
+	kref_init(&sprite->ref);
+	sprite->width = 16;
+	sprite->height = 16;
+	sprite->vis_w = 16;
+	sprite->vis_h = 16;
+	theme->sprites[CAPTURE_PRIVACY_SLOT_CAMERA] = sprite;
+
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_EXPECT_NULL(test, frame);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered_calls, 5U);
+
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_EXPECT_NULL(test, frame);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered_calls, 6U);
+
+	dcp_indicator_release(dcp);
+	capture_privacy_theme_put(theme);
+}
+
+static void dcp_indicator_v3_retry_colour_check_test(struct kunit *test)
+{
+	struct dcp_ind_swap_test_ctx ctx = {
+		.theme_visible = true,
+		.default_visible = false,
+		.fail_theme_draw = true,
+	};
+	struct apple_dcp *dcp;
+	struct dcp_camera_indicator *ci;
+	struct capture_privacy_theme *theme;
+	struct capture_privacy_look look = {
+		.style = CAPTURE_PRIVACY_STYLE_DOT,
+	};
+	struct drm_crtc_state cs = {
+		.active = true,
+		.mode = { .hdisplay = 2560, .vdisplay = 1600 },
+	};
+	struct dcp_indicator_frame *frame;
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, dcp_indicator_colour_visible,
+				   dcp_ind_test_colour_visible_stub);
+	kunit_activate_static_stub(test, dcp_indicator_theme_colour_visible,
+				   dcp_ind_test_theme_colour_visible_stub);
+	kunit_activate_static_stub(test, dcp_indicator_draw, dcp_ind_test_draw_stub);
+	kunit_activate_static_stub(test, dcp_indicator_uncovered, dcp_ind_test_uncovered_stub);
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->dev = kunit_device_register(test, "dcp-ind-retry");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(dcp->dev));
+	dcp->panel.width_mm = 286;
+	dcp_indicator_init(dcp);
+	ci = &dcp->camera_ind;
+	INIT_WORK(&ci->notify, dcp_ind_test_notify_work);
+	INIT_WORK(&ci->kick, dcp_ind_test_kick_work);
+
+	theme = kzalloc_obj(*theme);
+	KUNIT_ASSERT_NOT_NULL(test, theme);
+	kref_init(&theme->ref);
+	theme->seq = 8;
+	theme->style = CAPTURE_PRIVACY_THEME_STYLE_DOT;
+	theme->placement = CAPTURE_PRIVACY_PLACE_ABS;
+	theme->pos_x = 2400;
+	theme->pos_y = 1500;
+	theme->dot_size_pt = 10;
+	theme->camera_rgb = 0x38bdf8;
+	look.theme = theme;
+
+	ci->has_surf = true;
+	ci->bound = true;
+	ci->lit = true;
+	KUNIT_ASSERT_EQ(test, dcp_cp_show(&ci->cp, DCP_IND_MASK_CAMERA, 1, &look), 0);
+
+	/* Theme draw fails and default palette is hidden: no retry draw, report uncovered. */
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_EXPECT_NULL(test, frame);
+	KUNIT_EXPECT_EQ(test, ctx.default_vis_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.default_draw_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered_calls, 1U);
+
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_EXPECT_NULL(test, frame);
+	KUNIT_EXPECT_EQ(test, ctx.default_vis_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.default_draw_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered_calls, 2U);
+
+	/* When default is visible, retry draws with force_default=true. */
+	ctx.default_visible = true;
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	KUNIT_EXPECT_TRUE(test, frame->geometry.force_default);
+	KUNIT_EXPECT_EQ(test, ctx.default_draw_calls, 1U);
+	dcp_indicator_frame_put(frame);
+
+	/* Hiding default again must not reuse the cached retry frame. */
+	ctx.default_visible = false;
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_EXPECT_NULL(test, frame);
+	KUNIT_EXPECT_EQ(test, ctx.default_draw_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered_calls, 3U);
+
+	dcp_indicator_release(dcp);
+	capture_privacy_theme_put(theme);
+}
+
 static struct kunit_case dcp_indicator_release_test_cases[] = {
 	KUNIT_CASE(dcp_indicator_release_blocks_late_work_test),
 	KUNIT_CASE(dcp_indicator_v3_validate_and_release_test),
+	KUNIT_CASE(dcp_indicator_v3_fallback_colour_check_test),
+	KUNIT_CASE(dcp_indicator_v3_retry_colour_check_test),
 	{}
 };
 
