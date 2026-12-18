@@ -898,15 +898,53 @@ pub(crate) fn may_defer_doorbell(
     m5: bool, target_busy: bool, next: Option<&DecodedCmd>, ends_run: bool,
 ) -> bool { m5 && match next { Some(cmd) => target_busy && !cmd.has_timestamps, None => ends_run } }
 
-#[inline]
-pub(crate) const fn classic_needs_clustered_ta_barrier(
-    is_clustered: bool, render_in_flight: bool, prev_clustered_ta_target: u32,
-    ta_waited_prior_fs: bool, prev_fs_target: u32,
-) -> bool {
-    is_clustered
-        && render_in_flight
-        && prev_clustered_ta_target != 0
-        && !(ta_waited_prior_fs && prev_fs_target >= prev_clustered_ta_target)
+/// Scratch for a clustered TA is live until that TA completes. Keep the existing
+/// pool allocation but give consecutive passes distinct page-aligned slices.
+/// The render pipe lock protects both this cursor and the pass stamp ring.
+pub(crate) struct ClassicTilemaps {
+    next: u32,
+    spans: [(u32, u32); CLASSIC_RENDER_SLOTS],
+}
+
+impl ClassicTilemaps {
+    pub(crate) const fn new() -> Self {
+        Self { next: 0, spans: [(0, 0); CLASSIC_RENDER_SLOTS] }
+    }
+
+    /// Called once per render, including passes that do not use clustered tiling.
+    /// The caller has checked the layout against the mapped pool. Only the suffix
+    /// of outstanding passes can still own bytes. Their TA stamps share a timeline,
+    /// so the newest overlapping writer covers all older overlapping writers.
+    pub(crate) fn reserve(
+        &mut self, slot: usize, pending: usize, bytes: u64,
+    ) -> (u64, Option<usize>) {
+        if bytes == 0 {
+            self.spans[slot] = (0, 0);
+            return (0, None);
+        }
+        let size = (bytes as u32).next_multiple_of(PAGE_SIZE as u32);
+        let start = if pending == 0 || self.next + size > crate::vm::CLASSIC_CT_BYTES as u32 {
+            0
+        } else {
+            self.next
+        };
+        let end = start + size;
+        // The current slot has passed classic_pass_slot_retired, even when
+        // retirement of its host fence lags behind the two device stamps.
+        let mut prior = slot;
+        let mut owner = None;
+        for _ in 0..pending.min(CLASSIC_RENDER_SLOTS - 1) {
+            prior = if prior == 0 { CLASSIC_RENDER_SLOTS - 1 } else { prior - 1 };
+            let (lo, hi) = self.spans[prior];
+            if lo < end && start < hi {
+                owner = Some(prior);
+                break;
+            }
+        }
+        self.spans[slot] = (start, end);
+        self.next = end;
+        (u64::from(start), owner)
+    }
 }
 
 pub(crate) fn may_defer_classic_doorbell(
@@ -6999,7 +7037,8 @@ impl Queue {
         let (mut rp_guard, prepared_rgen) = classic_render.ok_or(ENODEV)?;
         if room.is_none() || room2.is_none() { return Err(ENODEV); }
         let st = (*rp_guard).as_mut().ok_or(ENODEV)?;
-        let render_in_flight = st.stamp_slot.in_flight() > 0;
+        let pending_renders = st.stamp_slot.in_flight();
+        let render_in_flight = pending_renders != 0;
         let rslot = (st.pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
         let fw_times = st.pipe.pool.as_deref().map_or(FwTimes::None, |rp| rp.pass_ticks(rslot));
         let (fence, stamp_val) = st.stamp_slot.push_full(stamp_prep, None, fw_times)?;
@@ -7027,7 +7066,7 @@ impl Queue {
             &cmd.render, acq.heap_gva, self.num_clusters, self.spec.gpu_gen,
         );
         let cl_mode = shim::classic_vertex_clustering();
-        let cl = if cmd::classic_cluster_eligible(
+        let mut cl = if cmd::classic_cluster_eligible(
             &cmd.render, &geo, is_g15_abi, self.num_clusters, cl_mode,
         ) && acq.ct_gva != 0
             && acq.ct_meta_gva != 0
@@ -7047,12 +7086,20 @@ impl Queue {
         }
         let pipe: &mut crate::fw::ClassicRenderPipe = &mut st.pipe;
         if reset_changed {
-            pipe.slot_target = [0; CLASSIC_RENDER_SLOTS];
-            pipe.last_clustered_ta_target = 0;
-        } else if !render_in_flight {
-            pipe.last_clustered_ta_target = 0;
+            pipe.slot_target = [None; CLASSIC_RENDER_SLOTS];
+            pipe.tilemaps = ClassicTilemaps::new();
         }
-        let prev_clustered_ta_target = pipe.last_clustered_ta_target;
+        let ct_wait = if acq.ct_gva != 0 {
+            let (offset, owner) = pipe.tilemaps.reserve(
+                rslot, pending_renders, cl.as_ref().map_or(0, |c| c.ct_bytes),
+            );
+            if let Some(layout) = cl.as_mut() {
+                layout.ct += offset;
+            }
+            owner.and_then(|slot| pipe.slot_target[slot])
+        } else {
+            None
+        };
         let rg = &pipe.rgraph;
         let rgc = &pipe.rgraph_cached;
         let rw = &pipe.rwork;
@@ -7067,9 +7114,6 @@ impl Queue {
         let draw_uuid = self.fw.classic_next_draw_uuid();
         pipe.submitted = pipe.submitted.wrapping_add(1);
         pipe.last_target = target_stamp;
-        if cl.is_some() {
-            pipe.last_clustered_ta_target = target_stamp;
-        }
         pipe.last_rgen = prepared_rgen;
         g.published_render(cmd, mark);
         let rw_off = rslot * CL_R_WORK_SLOT_STRIDE;
@@ -7183,7 +7227,7 @@ impl Queue {
         }
         let mut ta_waited_prior_fs = false;
         if !acq.init_buffer && render_in_flight
-            && cmd.render.ta_prior_render != 0 && prev_submitted > 0 && prev_fs_target != 0 {
+            && cmd.render.ta_prior_render != 0 && prev_submitted > 0 {
             // SAFETY: `ta_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
             unsafe {
                 push_classic_barrier(
@@ -7193,19 +7237,14 @@ impl Queue {
             }
             ta_waited_prior_fs = true;
         }
-        if !acq.init_buffer
-            && classic_needs_clustered_ta_barrier(
-                cl.is_some(), render_in_flight, prev_clustered_ta_target, ta_waited_prior_fs,
-                prev_fs_target,
-            )
-        {
-            // Serialize clustered TAs on the shared per-pool CT buffer while keeping TA(N+1)
-            // overlapped with FS(N).
+        // InitBM and a wait for the immediately preceding FS already order
+        // prior TAs. Otherwise only scratch reuse introduces a TA dependency.
+        if let Some(target) = ct_wait.filter(|_| !acq.init_buffer && !ta_waited_prior_fs) {
             // SAFETY: `ta_bar_off + 0xc0 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
             unsafe {
                 push_classic_barrier(
                     rw, ta_bar_off + 0x80, rgc, CL_R_TA_RING_OFF, &mut ta_head,
-                    rrefs.fw_stamp[0], prev_clustered_ta_target, pipe.ta_event_id, target_stamp,
+                    rrefs.fw_stamp[0], target, pipe.ta_event_id, target_stamp,
                     initbm_live,
                 );
             }
@@ -7283,7 +7322,7 @@ impl Queue {
         if let (Some(fs_room), Some(ta_room)) = (room.take(), room2.take()) {
             db.publish_classic_render(rec, fs_room, ta_room, defer, acq.init_buffer);
         }
-        pipe.slot_target[rslot] = target_stamp;
+        pipe.slot_target[rslot] = Some(target_stamp);
         pipe.slot_ta_head[rslot] = ta_head;
         pipe.slot_fs_head[rslot] = fs_head;
         pipe.registered = true;
