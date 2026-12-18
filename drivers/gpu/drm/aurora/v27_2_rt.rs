@@ -3554,7 +3554,10 @@ impl Tier3Runtime {
         {
             return Err(EBUSY);
         }
-        if let Err(e) = submit.auto_pm.clear_for_transition(|| shim::set_auto_pm(self.raw_dev, false)) {
+        let clear = submit
+            .auto_pm
+            .clear_for_transition(|| shim::set_auto_pm(self.raw_dev, false));
+        if let Err(e) = clear {
             // A failed power transition leaves the hardware state uncertain.
             self.healthy.store(false, Ordering::Release);
             return Err(e);
@@ -3588,7 +3591,11 @@ impl Tier3Runtime {
     pub(crate) fn shutdown(&self, crashed: &AtomicI32) {
         self.healthy.store(false, Ordering::Release);
         self.abort_in_flight(ENODEV);
-        let _ = self.submit.lock().auto_pm.clear_for_transition(|| shim::set_auto_pm(self.raw_dev, false));
+        let _ = self
+            .submit
+            .lock()
+            .auto_pm
+            .clear_for_transition(|| shim::set_auto_pm(self.raw_dev, false));
         if !self.idle_off_allowed.load(Ordering::Acquire) {
             let _ = self.set_idle_policy(true, crashed);
             self.idle_off_allowed.store(true, Ordering::Release);
