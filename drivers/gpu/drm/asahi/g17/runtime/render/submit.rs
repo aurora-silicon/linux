@@ -1412,17 +1412,19 @@ mod tests {
         let poll = LONG_WAIT_NS;
         let mut clock = WaitClock::default();
         let deadline = clock.deadline(0, false, PUBLICATION_WAIT_NS);
-        assert!(deadline >= 10 * poll, "{deadline} ns");
+        assert!(deadline >= 10 * poll);
     }
 
     #[test]
     fn a_long_wait_is_reported_once_past_the_threshold() {
         let mut clock = WaitClock::default();
-        assert_eq!(clock.crossed(100, 50), None, "a wait that has not begun");
+        // A wait that has not begun is never long.
+        assert!(clock.crossed(100, 50).is_none());
         clock.deadline(100, false, BOUND);
-        assert_eq!(clock.crossed(149, 50), None);
-        assert_eq!(clock.crossed(160, 50), Some(60));
-        assert_eq!(clock.crossed(500, 50), None, "reported once per wait");
+        assert!(clock.crossed(149, 50).is_none());
+        assert!(clock.crossed(160, 50) == Some(60));
+        // Reported once per wait.
+        assert!(clock.crossed(500, 50).is_none());
     }
 
     #[test]
