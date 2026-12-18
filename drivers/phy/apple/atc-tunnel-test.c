@@ -36,11 +36,14 @@ static void atc_tunnel_wiring_gate(struct kunit *test)
 		{ true, 0xb03000000ULL, 0x7048, 0 },
 		{ true, 0xf03000000ULL, 0x7048, 0 },
 		{ true, 0x1303000000ULL, 0x4c000, 0 },
+		{ true, 0x2703000000ULL, 0x4c000, 0 },
+		{ true, 0x2b03000000ULL, 0x4c000, 0 },
 		{ true, 0x703000000ULL, 0x7047, -EINVAL },
-		{ true, 0x2703000000ULL, 0x4c000, -EINVAL },
+		{ true, 0x2f03000000ULL, 0x4c000, -EINVAL },
 		{ false, 0x703000000ULL, 0x4c000, -EOPNOTSUPP },
 		{ false, 0x1303000000ULL, 0x4c000, -EOPNOTSUPP },
 		{ false, 0x2703000000ULL, 0x4c000, -EOPNOTSUPP },
+		{ false, 0x2b03000000ULL, 0x4c000, -EOPNOTSUPP },
 	};
 	unsigned int i;
 
