@@ -403,7 +403,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "global-aux-hpd-0";
-		status = "disabled";
 	};
 	ps_global_aux_hpd_1: power-controller@110 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -411,7 +410,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "global-aux-hpd-1";
-		status = "disabled";
 	};
 	ps_apcie_gp: power-controller@118 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -1333,7 +1331,7 @@
 		      <0x23 0x88000000 0x0 0x8000>;
 		#clock-cells = <1>;
 		apple,pmgr = <&pmgr0>;
-		status = "disabled";
+		status = "okay";
 	};
 };
 
@@ -2606,16 +2604,20 @@
 		compatible = "apple,t6050-dptx-aux", "apple,dptx-aux";
 		reg = <0x2 0x9c260000 0x0 0x4000>,
 		      <0x2 0x9c260000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 0 2336 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_global_aux_hpd_0>;
-		status = "disabled";
+		resets = <&ps_global_aux_hpd_0>;
+		apple,ufp-endpoint = <5>;
 	};
 
 	dptx1_aux: aux@29c264000 {
 		compatible = "apple,t6050-dptx-aux", "apple,dptx-aux";
 		reg = <0x2 0x9c264000 0x0 0x4000>,
 		      <0x2 0x9c264000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 0 2337 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_global_aux_hpd_1>;
-		status = "disabled";
+		resets = <&ps_global_aux_hpd_1>;
+		apple,ufp-endpoint = <6>;
 	};
 
 #if defined(T6050_J714C) || defined(T6050_J714S) || defined(T6050_J716C) || defined(T6050_J716S) || defined(T6050_J775C) || defined(T6050_J873S) || defined(T6050_K114C) || defined(T6050_K114S) || defined(T6050_K116C) || defined(T6050_K116S)

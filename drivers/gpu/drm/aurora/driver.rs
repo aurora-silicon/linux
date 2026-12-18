@@ -130,6 +130,15 @@ kernel::of_device_table!(
     OF_TABLE,
     <AuroraPlatformDriver as platform::Driver>::IdInfo,
     [
+        /* Tier 3: G13/G14 (M1/M2 families) on firmware 27.2 (`v27_2_rt`). */
+        (of::DeviceId::new(c"apple,agx-t8103"), 0x8103u32),
+        (of::DeviceId::new(c"apple,agx-t6000"), 0x6000u32),
+        (of::DeviceId::new(c"apple,agx-t6001"), 0x6001u32),
+        (of::DeviceId::new(c"apple,agx-t6002"), 0x6002u32),
+        (of::DeviceId::new(c"apple,agx-t8112"), 0x8112u32),
+        (of::DeviceId::new(c"apple,agx-t6020"), 0x6020u32),
+        (of::DeviceId::new(c"apple,agx-t6021"), 0x6021u32),
+        (of::DeviceId::new(c"apple,agx-t6022"), 0x6022u32),
         (of::DeviceId::new(c"apple,agx-t8122"), 0x8122u32),
         (of::DeviceId::new(c"apple,agx-t6030"), 0x6030u32),
         (of::DeviceId::new(c"apple,agx-t6031"), 0x6031u32),
@@ -436,7 +445,11 @@ impl platform::Driver for AuroraPlatformDriver {
                 crate::shim::psd_set(raw_dev, c"psd-sgx", 0)?;
             }
 
-            let mask = DmaMask::new::<42>();
+            let mask = if spec.uat_oas_bits <= 40 {
+                DmaMask::new::<40>()
+            } else {
+                DmaMask::new::<42>()
+            };
             // SAFETY: DMA mask setup during probe before any DMA allocations.
             unsafe { pdev.dma_set_mask_and_coherent(mask) }?;
 
