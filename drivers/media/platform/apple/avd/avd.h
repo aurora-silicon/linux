@@ -337,6 +337,9 @@ struct avd_dev {
 	struct avd_frame frames[AVD_MAX_FRAMES];
 	struct avd_buf *frame_fp[AVD_MAX_FRAMES];
 	u64 frame_seq;
+	u64 fence_context;
+	atomic64_t fence_seqno;
+	spinlock_t fence_lock;
 	unsigned int inflight;
 	bool stopping;
 	/* Retired after a failed recovery, until module reload. */

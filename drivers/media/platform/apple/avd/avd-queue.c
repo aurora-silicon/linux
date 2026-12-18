@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
+#include <linux/dma-buf.h>
+#include <linux/dma-resv.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/pm_runtime.h>
@@ -52,6 +54,78 @@ static void avd_retire_vp(struct avd_dev *avd)
 	}
 }
 
+static const char *avd_fence_get_driver_name(struct dma_fence *fence)
+{
+	return "apple-avd";
+}
+
+static const char *avd_fence_get_timeline_name(struct dma_fence *fence)
+{
+	return "avd-capture";
+}
+
+static const struct dma_fence_ops avd_fence_ops = {
+	.get_driver_name = avd_fence_get_driver_name,
+	.get_timeline_name = avd_fence_get_timeline_name,
+};
+
+static void avd_frame_attach_dst_fence(struct avd_dev *avd, struct avd_frame *f)
+{
+	struct vb2_buffer *vb;
+	struct dma_buf *dbufs[VIDEO_MAX_PLANES];
+	unsigned int n_dbufs = 0;
+	struct dma_fence *fence;
+	unsigned int i, j;
+
+	if (!f->dst)
+		return;
+	vb = &f->dst->vb2_buf;
+	for (i = 0; i < vb->num_planes; i++) {
+		struct dma_buf *dbuf = vb->planes[i].dbuf;
+		bool dup = false;
+
+		if (!dbuf)
+			continue;
+		for (j = 0; j < n_dbufs; j++) {
+			if (dbufs[j] == dbuf) {
+				dup = true;
+				break;
+			}
+		}
+		if (!dup)
+			dbufs[n_dbufs++] = dbuf;
+	}
+	if (!n_dbufs)
+		return;
+
+	fence = kzalloc(sizeof(*fence), GFP_KERNEL);
+	if (!fence)
+		return;
+	dma_fence_init(fence, &avd_fence_ops, &avd->fence_lock,
+		       avd->fence_context,
+		       atomic64_inc_return(&avd->fence_seqno));
+
+	for (i = 0; i < n_dbufs; i++) {
+		dma_resv_lock(dbufs[i]->resv, NULL);
+		if (!dma_resv_reserve_fences(dbufs[i]->resv, 1))
+			dma_resv_add_fence(dbufs[i]->resv, fence,
+					   DMA_RESV_USAGE_WRITE);
+		dma_resv_unlock(dbufs[i]->resv);
+	}
+	f->dst_fence = fence;
+}
+
+static void avd_frame_signal_dst_fence(struct avd_frame *f, int status)
+{
+	if (!f->dst_fence)
+		return;
+	if (status)
+		dma_fence_set_error(f->dst_fence, status);
+	dma_fence_signal(f->dst_fence);
+	dma_fence_put(f->dst_fence);
+	f->dst_fence = NULL;
+}
+
 /* queue_mutex excludes callbacks and context destruction from retirement. */
 static void avd_retire(struct avd_dev *avd)
 {
@@ -94,6 +168,7 @@ static void avd_retire(struct avd_dev *avd)
 			if (ctx->coded_fmt_desc->frame_ops && f->src->vb2_buf.req_obj.req)
 				v4l2_ctrl_request_complete(f->src->vb2_buf.req_obj.req,
 							   &ctx->ctrl_hdl);
+			avd_frame_signal_dst_fence(f, f->status);
 			/* CAPTURE first: OUTPUT completion signals the media request. */
 			if (f->scheduler_held) {
 				v4l2_m2m_buf_done_and_job_finish(avd->m2m_dev,
@@ -460,6 +535,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 		goto fail_no_pm;
 	f->src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 	f->dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+	avd_frame_attach_dst_fence(avd, f);
 	/*
 	 * Partial slices retain CAPTURE through the ordinary m2m HOLD API.
 	 * Final slices detach both buffers and release dispatch atomically;
@@ -739,6 +815,9 @@ int avd_queue_init(struct avd_dev *avd)
 	unsigned int i;
 
 	spin_lock_init(&avd->queue_lock);
+	spin_lock_init(&avd->fence_lock);
+	avd->fence_context = dma_fence_context_alloc(1);
+	atomic64_set(&avd->fence_seqno, 0);
 	mutex_init(&avd->queue_mutex);
 	INIT_LIST_HEAD(&avd->contexts);
 	INIT_DELAYED_WORK(&avd->queue_work, avd_queue_worker);
