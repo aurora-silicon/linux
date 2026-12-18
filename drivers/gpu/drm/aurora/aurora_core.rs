@@ -3808,19 +3808,34 @@ mod tests {
         let a = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
         let b = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
         let pinned = ok!(gem::MemReservation::user_pinned(&ledger, 50, &a));
-        let private = ok!(gem::MemReservation::private(&ledger, 41, &a, 1));
-        eqs!(a.bytes() => (91, 50), a.unreclaimable() => 50,
-            gem::MemReservation::private(&ledger, 1, &b, 2).err() => Some(ENOMEM),
-            gem::MemReservation::user(&ledger, 1, &b).err() => Some(ENOMEM),
-            b.bytes() => (0, 0), b.unreclaimable() => 0);
-        private.update_held(41);
-        eqs!(ledger.device_used() => 91, a.bytes() => (91, 91));
+        let private = ok!(gem::MemReservation::private(&ledger, 38, &a, 1));
+        eqs!(ledger.capacity => 91, ledger.client_capacity() => 88,
+            a.bytes() => (88, 50), a.unreclaimable() => 50,
+            gem::MemReservation::private(&ledger, 1, &a, 1).err() => Some(ENOMEM));
+        private.update_held(38);
+        eqs!(ledger.device_used() => 88, a.bytes() => (88, 88));
         private.update_held(0);
+        // Evicting A preserves its commitment and B's headroom.
+        let other = ok!(gem::MemReservation::user_pinned(&ledger, 3, &b));
+        eqs!(gem::MemReservation::private(&ledger, 1, &b, 2).err() => Some(ENOMEM),
+            gem::MemReservation::user(&ledger, 1, &b).err() => Some(ENOMEM),
+            b.bytes() => (3, 3), b.unreclaimable() => 3);
+        drop(other);
         private.update_held(4);
-        eqs!(ledger.device_used() => 54, a.bytes() => (91, 54));
+        eqs!(ledger.device_used() => 54, a.bytes() => (88, 54));
         drop((private, pinned));
         eqs!(a.bytes() => (0, 0), ledger.device_used() => 0);
-        drop(ok!(gem::MemReservation::private(&ledger, 91, &b, 2)));
+        let all_private = ok!(gem::MemReservation::private(&ledger, 88, &b, 2));
+        eqs!(gem::MemReservation::user(&ledger, 1, &b).err() => Some(ENOMEM),
+            b.unreclaimable() => 0, b.bytes() => (88, 0));
+        drop(ok!(gem::MemReservation::private(&ledger, 3, &a, 1)));
+        drop(all_private);
+    }
+
+    #[test] fn test_private_heap_protocols() {
+        for spec in chip::CHIPS.iter() {
+            eqs!(spec.private_heap() => !spec.is_classic_or_tier3() && !spec.is_hal400());
+        }
     }
 
     #[test] fn test_mem_ledger_unreclaimable() {

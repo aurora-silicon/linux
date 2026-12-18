@@ -212,8 +212,8 @@ impl Drop for QuotaClaim {
 type Queues = Arc<Mutex<KVec<Arc<Queue>>>>;
 type Candidates = Arc<Mutex<KVec<(Arc<Vm>, Queues)>>>;
 
-/// The registry is never on the submission path. Take references before visiting
-/// other clients so a slow page release does not block file or queue teardown.
+/// Snapshot references so page release never holds the registry lock.
+/// A snapshot may keep a closing file's queues alive until the scan ends.
 pub(crate) struct IdleVms(Candidates);
 
 impl IdleVms {
@@ -376,7 +376,7 @@ impl AuroraFile {
             .fill_device_info(reg.spec, reg.fw.fw_version(), args);
         if reg.ledger.capacity != 0 {
             args.memory_limit = reg.ledger.capacity;
-            args.client_memory_limit = reg.ledger.capacity;
+            args.client_memory_limit = reg.ledger.client_capacity();
         }
         /* Every queue takes the hint; only SKSM queues use it (sharing WorkNodes). */
         args.feat_compat |=
@@ -718,7 +718,16 @@ impl AuroraFile {
             &file.inner().mem,
         )?;
         let aligned_size = bo.size() as u64;
-        if bind_on_create {
+        // The new shmem object is charged but has no pages yet. Give
+        // other VMs a chance to shed backing before sampling headroom,
+        // including for clients that bind in a separate ioctl.
+        if private_uid.is_some() {
+            reg.idle.reclaim(&reg.ledger, vm_opt.as_ref(), aligned_size);
+            if !reg.ledger.fits(aligned_size, crate::shim::available_bytes) {
+                return Err(ENOMEM);
+            }
+        } else if bind_on_create {
+            // Fixed charges already contribute to device_used().
             reg.idle.reclaim(&reg.ledger, vm_opt.as_ref(), 0);
         }
 

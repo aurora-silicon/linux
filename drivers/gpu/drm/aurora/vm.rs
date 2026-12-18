@@ -1438,9 +1438,10 @@ impl Vm {
         if !self.residency.close_idle() { return 0; }
         let attached = self.active_queues.load(Ordering::Acquire);
         // Ignore gaps between adjacent frames or inference submissions.
+        const IDLE_MS: u64 = 250;
         let elapsed = shim::timer_counter()
             .saturating_sub(self.last_submit.load(Ordering::Relaxed));
-        if elapsed < shim::timer_freq() / 4
+        if elapsed < shim::timer_freq() * IDLE_MS / 1000
             || !drained(attached)
             || self.is_faulted()
             || self.user_released.load(Ordering::Acquire)
@@ -1452,7 +1453,7 @@ impl Vm {
 
         let VmInner { pt, mappings, binding, .. } = &mut *inner;
         let Some(bo) = mappings.tree.iter().filter_map(|(_, m)| m._bo.as_ref())
-            .filter(|bo| bo.size() >= 1 << 20 && bo.reclaimable(self.uid))
+            .filter(|bo| bo.size() >= gem::LARGE_BO_BYTES && bo.reclaimable(self.uid))
             .max_by_key(|bo| bo.size()).cloned() else {
                 self.residency.reopen();
                 return 0;

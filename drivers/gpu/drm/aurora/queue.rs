@@ -9698,10 +9698,17 @@ impl Queue {
             self.cancel_backlog(ENODEV);
             return Next::Idle;
         };
-        let Ok(_resident) = self.vm.enter_gpu(reg.as_ref().as_ref()) else {
-            return Next::Retry;
-        };
         if let Some(next) = self.close_for_open_client() { return next; }
+        let _resident = match self.vm.enter_gpu(reg.as_ref().as_ref()) {
+            Ok(lease) => lease,
+            Err(e) => {
+                // Repopulating shmem can fail under sustained pressure.
+                // Resolve deferred fences and leave the VM closed for the
+                // next explicit submission instead of spinning the worker.
+                self.cancel_backlog(e);
+                return Next::Idle;
+            }
+        };
         if let Some(next) = self.settle_restart() { return next; }
         let _pool_claim = self.claim_g17p_comp_pool();
         loop {

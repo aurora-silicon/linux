@@ -64,6 +64,18 @@ pub(crate) const UNRECLAIMABLE_PCT: u64 = 67;
 /// stock's `CLIENT_UNRECLAIMABLE_PCT` (memacct.rs:127-131).
 pub(crate) const CLIENT_UNRECLAIMABLE_PCT: u64 = 50;
 
+/// Leave one eighth of usable RAM outside user commitments.
+const OS_RESERVE_DIVISOR: u64 = 8;
+/// Protect 1/16 of the fixed client allowance (1/32 of RAM) for other
+/// files, including the compositor. Keep that much available on large grows.
+const CLIENT_RESERVE_DIVISOR: u64 = 16;
+/// Exclude small objects from the headroom check and idle victim selection.
+pub(crate) const LARGE_BO_BYTES: usize = 1 << 20;
+/// Limit direct reclaim for bulk allocations and their eventual restores.
+const BOUNDED_RECLAIM_BYTES: usize = 256 << 20;
+/// Rate-limit walks of other clients during allocation bursts.
+const SCAN_INTERVAL_NS: u64 = 100_000_000;
+
 /// `pct` percent of `total`, as stock takes a share of RAM (`pct_of`, memacct.rs:151-158).
 pub(crate) const fn pct_of(total: u64, pct: u64) -> u64 {
     total / 100 * pct + total % 100 * pct / 100
@@ -137,14 +149,35 @@ impl Ledger {
     }
 
     pub(crate) fn with_private_heap(mut self, ram: u64) -> Self {
-        self.capacity = ram - ram / 8;
+        self.capacity = ram - ram / OS_RESERVE_DIVISOR;
         self
+    }
+
+    fn reserve(&self) -> u64 {
+        self.client_limit / CLIENT_RESERVE_DIVISOR
+    }
+
+    pub(crate) fn client_capacity(&self) -> u64 {
+        self.capacity.saturating_sub(self.reserve())
+    }
+
+    /// Fixed and private objects share the file ceiling. Returning idle pages
+    /// preserves both commitments until the last reference goes away.
+    fn commit(&self, file: &FileMem, bytes: u64) -> Result {
+        if !try_add_within(&file.total, bytes, self.client_capacity(), 0) {
+            return Err(ENOMEM);
+        }
+        if !try_add_within(&self.committed, bytes, self.capacity, 0) {
+            sub(&file.total, bytes);
+            return Err(ENOMEM);
+        }
+        Ok(())
     }
 
     pub(crate) fn snapshot(&self, w: &mut impl core::fmt::Write) -> core::fmt::Result {
         let read = |v: &AtomicU64| v.load(Ordering::Relaxed);
         writeln!(w, "limit {}", self.capacity)?;
-        writeln!(w, "client_limit {}", self.capacity)?;
+        writeln!(w, "client_limit {}", self.client_capacity())?;
         writeln!(w, "held_limit {}", self.client_limit)?;
         writeln!(w, "unreclaimable_limit {}", self.device_limit)?;
         writeln!(w, "client_unreclaimable_limit {}", self.client_limit)?;
@@ -160,9 +193,9 @@ impl Ledger {
     /// outside DRM left those bytes free. Refuse a large extension before
     /// pinning its first page if it would exhaust the remaining OS reserve.
     pub(crate) fn fits(&self, bytes: u64, available: impl FnOnce() -> u64) -> bool {
-        self.capacity == 0 || bytes < 1 << 20
+        self.capacity == 0 || bytes < LARGE_BO_BYTES as u64
             || self.device_used().saturating_add(bytes) <= self.client_limit
-            || bytes.saturating_add(self.client_limit / 16) <= available()
+            || bytes.saturating_add(self.reserve()) <= available()
     }
 
     /// Half of RAM is a pressure signal, not a refusal for pageable buffers.
@@ -175,7 +208,7 @@ impl Ledger {
         let next = self.next_scan.load(Ordering::Relaxed);
         let now = shim::timer_ns();
         if now < next || self.next_scan.compare_exchange(
-            next, now.saturating_add(100_000_000), Ordering::Relaxed, Ordering::Relaxed,
+            next, now.saturating_add(SCAN_INTERVAL_NS), Ordering::Relaxed, Ordering::Relaxed,
         ).is_err() { return 0; }
         excess
     }
@@ -271,12 +304,11 @@ impl MemReservation {
             sub(&file.unreclaimable, bytes);
             return Err(ENOMEM);
         }
-        if !try_add_within(&ledger.committed, bytes, ledger.capacity, 0) {
+        if let Err(e) = ledger.commit(file, bytes) {
             sub(&ledger.user, bytes);
             sub(&file.unreclaimable, bytes);
-            return Err(ENOMEM);
+            return Err(e);
         }
-        file.total.fetch_add(bytes, Ordering::Relaxed);
         Ok(Self {
             bytes,
             charge: Charge::User,
@@ -290,10 +322,10 @@ impl MemReservation {
     pub(crate) fn private(
         ledger: &Arc<Ledger>, bytes: u64, file: &Arc<FileMem>, uid: u64,
     ) -> Result<Self> {
-        if ledger.capacity == 0 || !try_add_within(&ledger.committed, bytes, ledger.capacity, 0) {
+        if ledger.capacity == 0 {
             return Err(ENOMEM);
         }
-        file.total.fetch_add(bytes, Ordering::Relaxed);
+        ledger.commit(file, bytes)?;
         Ok(Self {
             bytes,
             charge: Charge::Private(uid),
@@ -519,9 +551,6 @@ pub(crate) fn create_user_bo(
     file_mem: &Arc<FileMem>,
 ) -> Result<ARef<AuroraBo>> {
     let aligned = align_bo_size(size)?;
-    if private_uid.is_some() && !ledger.fits(aligned as u64, shim::available_bytes) {
-        return Err(ENOMEM);
-    }
     let reservation = match private_uid {
         Some(uid) if !user_bo_exportable(flags) =>
             MemReservation::private(ledger, aligned as u64, file_mem, uid)?,
@@ -535,7 +564,7 @@ pub(crate) fn create_user_bo(
         shmem::ObjectConfig {
             map_wc,
             reclaimable_cpu_mappings: private_uid.is_some(),
-            pages_bounded_reclaim: private_uid.is_some() && aligned >= 256 << 20,
+            pages_bounded_reclaim: private_uid.is_some() && aligned >= BOUNDED_RECLAIM_BYTES,
             ..Default::default()
         },
         AuroraGemArgs {

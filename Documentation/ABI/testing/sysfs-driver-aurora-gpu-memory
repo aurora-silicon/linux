@@ -8,8 +8,9 @@ Description:
 		keys. Reads of different counters can race with allocations.
 
 		limit and client_limit are the aggregate and per-file
-		ceilings reported by GET_INFO. Both currently equal seven
-		eighths of RAM. An idle object retains its commitment until
+		ceilings reported by GET_INFO. The device allows seven
+		eighths of RAM. A single file leaves another 1/32 of RAM
+		for other clients. An idle object retains its commitment until
 		it is freed. Actual allocations also depend on available
 		memory and the requesting task's memory cgroup.
 
