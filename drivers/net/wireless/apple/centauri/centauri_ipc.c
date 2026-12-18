@@ -11,6 +11,7 @@
 #include <linux/sizes.h>
 #include <linux/unaligned.h>
 #include "centauri.h"
+#include "centauri_ftab.h"
 
 struct cen_buffer {
 	struct list_head list;
@@ -73,33 +74,6 @@ static struct cen_buffer *buffer_alloc(struct centauri *c, unsigned int function
 	return buffer;
 }
 
-static int ftab_entry(const void *image, size_t size, const char tag[4],
-		     u32 *offset, u32 *length, bool sparse)
-{
-	u32 count, i, off, len;
-	const u8 *table = image;
-
-	if (size < 0x30 || memcmp(table + 0x24, "ftab", 4))
-		return -EINVAL;
-	count = get_unaligned_le32(table + 0x28);
-	if (!count || count > 256 || 0x30 + count * 16 > size)
-		return -EINVAL;
-	for (i = 0; i < count; i++) {
-		const u8 *entry = table + 0x30 + 16 * i;
-
-		if (memcmp(entry, tag, 4))
-			continue;
-		off = get_unaligned_le32(entry + 4);
-		len = get_unaligned_le32(entry + 8);
-		if (off < 0x30 + count * 16 || !len || (u64)off + len > (sparse ? SZ_64M : size))
-			return -EINVAL;
-		*offset = off;
-		*length = len;
-		return 0;
-	}
-	return -ENOENT;
-}
-
 /* The native secondary FTAB reserves a bounded "cras" region. Capture it
  * after a firmware abort; these private diagnostics may contain device data.
  */
@@ -117,7 +91,7 @@ static ssize_t firmware_crash_read(struct file *file, char __user *buffer,
 		goto unlock;
 	}
 	secondary = c->ipc->secondary;
-	ret = ftab_entry(secondary->cpu, secondary->size, "cras", &offset, &length, false);
+	ret = centauri_ftab_entry(secondary->cpu, secondary->size, "cras", &offset, &length, false);
 	if (ret)
 		goto unlock;
 	dma_rmb();
@@ -165,7 +139,7 @@ void centauri_save_crash(struct centauri *c)
 		return;
 	secondary = c->ipc->secondary;
 	if (secondary &&
-	    !ftab_entry(secondary->cpu, secondary->size, "cras", &offset, &length, false) &&
+	    !centauri_ftab_entry(secondary->cpu, secondary->size, "cras", &offset, &length, false) &&
 	    centauri_keep(&c->crash_saved, &c->crash_saved_len, secondary->cpu + offset, length))
 		dev_info(&c->pdev->dev, "recovery: kept the firmware crash region (%u bytes%s)\n",
 			 length, memchr_inv(c->crash_saved, 0, length) ? "" : ", all zero");
@@ -227,7 +201,7 @@ static int secondary_init(struct centauri *c)
 	const u8 *seed;
 	int ret;
 
-	ret = ftab_entry(c->firmware, c->firmware_size, "2ftb", &offset, &length, false);
+	ret = centauri_ftab_entry(c->firmware, c->firmware_size, "2ftb", &offset, &length, false);
 	if (ret)
 		return ret;
 	seed = c->firmware + offset;
@@ -428,7 +402,7 @@ static int memswap_handoff(struct centauri *c, unsigned int function, const char
 	u32 offset, size;
 	int ret;
 
-	ret = ftab_entry(secondary->cpu, secondary->size, tag, &offset, &size, false);
+	ret = centauri_ftab_entry(secondary->cpu, secondary->size, tag, &offset, &size, false);
 	if (ret)
 		return ret;
 	working = buffer_alloc(c, function, size);
@@ -447,6 +421,19 @@ static int memswap_handoff(struct centauri *c, unsigned int function, const char
 static irqreturn_t function_irq(int irq, void *data)
 {
 	centauri_wifi_kick(data);
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t alpha_irq(int irq, void *data)
+{
+	struct centauri *c = data;
+
+	if (READ_ONCE(c->wowlan_irq_wake)) {
+		dev_dbg_ratelimited(&c->pdev->dev,
+				    "WoWLAN: Alpha MSI irq=%d woke host\n", irq);
+		pm_wakeup_hard_event(&c->pdev->dev);
+	}
+	centauri_wifi_kick(c);
 	return IRQ_HANDLED;
 }
 
@@ -480,7 +467,9 @@ static int request_vectors(struct centauri *c, unsigned int function)
 	if (count < 0)
 		return count;
 	for (i = 0; i < count; i++) {
-		ret = request_irq(pci_irq_vector(pdev, i), function_irq, 0, "centauri", c);
+		ret = request_irq(pci_irq_vector(pdev, i),
+				  function == 1 ? alpha_irq : function_irq,
+				  0, "centauri", c);
 		if (ret) {
 			while (i--)
 				free_irq(pci_irq_vector(pdev, i), c);
@@ -682,6 +671,24 @@ bool centauri_stop_dma(struct pci_dev *pdev)
 	return pci_wait_for_pending_transaction(pdev);
 }
 
+/* Wait for any running function_irq() handlers to finish after c->wifi is cleared. */
+void centauri_sync_irqs(struct centauri *c)
+{
+	struct centauri_ipc *ipc = c->ipc;
+	int i, v;
+
+	if (!ipc)
+		return;
+	for (i = 0; i < 3; i++) {
+		int count = READ_ONCE(ipc->vectors[i]);
+
+		if (!ipc->function[i])
+			continue;
+		for (v = 0; v < count; v++)
+			synchronize_irq(pci_irq_vector(ipc->function[i], v));
+	}
+}
+
 /*
  * Stop the IPC's interrupts and every function's DMA. Returns false if a
  * function's DMA could not be stopped; a later call (a retried restart, or
@@ -743,6 +750,54 @@ void centauri_free_ipc(struct centauri *c)
 	}
 	kfree(ipc);
 	c->ipc = NULL;
+}
+
+bool centauri_alpha_has_msi(struct centauri *c)
+{
+	return c->ipc && c->ipc->function[1] && c->ipc->vectors[1] > 0;
+}
+
+int centauri_alpha_set_irq_wake(struct centauri *c, bool enable)
+{
+	struct centauri_ipc *ipc = c->ipc;
+	struct pci_dev *fn1;
+	unsigned int i, armed = 0;
+	int ret;
+
+	if (!ipc || !ipc->function[1] || !ipc->vectors[1])
+		return -ENODEV;
+	fn1 = ipc->function[1];
+	if (enable) {
+		/*
+		 * Drain any trailing command-reply MSI from host-sleep setup
+		 * before arming wake, so it cannot immediately abort s2idle.
+		 */
+		centauri_sync_irqs(c);
+		for (i = 0; i < ipc->vectors[1]; i++) {
+			ret = enable_irq_wake(pci_irq_vector(fn1, i));
+			if (ret) {
+				while (armed--)
+					disable_irq_wake(pci_irq_vector(fn1, armed));
+				return ret;
+			}
+			armed++;
+		}
+		WRITE_ONCE(c->wowlan_irq_wake, true);
+		/* Order wake flag visible to alpha_irq() before rechecking rings. */
+		smp_mb();
+		if (centauri_wifi_wowlan_event_pending(c)) {
+			WRITE_ONCE(c->wowlan_irq_wake, false);
+			for (i = 0; i < ipc->vectors[1]; i++)
+				disable_irq_wake(pci_irq_vector(fn1, i));
+			pm_wakeup_hard_event(&c->pdev->dev);
+			return -EBUSY;
+		}
+	} else if (READ_ONCE(c->wowlan_irq_wake)) {
+		WRITE_ONCE(c->wowlan_irq_wake, false);
+		for (i = 0; i < ipc->vectors[1]; i++)
+			disable_irq_wake(pci_irq_vector(fn1, i));
+	}
+	return 0;
 }
 
 int centauri_alpha_resources(struct centauri *c, struct cen_alpha_resources *resources)

@@ -70,6 +70,8 @@ def generated():
     gpu = module('gpu-fw-gen')
     for path, name, *_ in gpu.BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
+    for path, name, *_ in gpu.AURORA_BINDINGS:
+        syms.add((f'drivers/gpu/drm/aurora/{path}', name))
     for path, name in module('gpu-struct-check').BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     for path, name in module('gpu-cluster-check').BINDINGS:
@@ -186,6 +188,10 @@ AURA_GATE = ('a version gate in aura (switch case, comparison or a profile\'s ad
 
 # (area, root, path regex, line regex (group 1 = symbol), status for an unbound match, owner/reason, input).
 RULES = [
+    ('GPU Aurora: InitData root version words', 'linux',
+     r'drivers/gpu/drm/aurora/.*\.rs$',
+     r'^(?:pub\(crate\) )?const (ROOT_VER_\w+): u64 = ',
+     'PLANNED', f'{OWNER}: bind the root word to its build and GPU in gpu-fw-gen.py', 'ipsw'),
     ('GPU table model: allocation sizes, version words, secondary kind', 'linux',
      r'drivers/gpu/drm/asahi/.*\.rs$',
      r'const (\w*(?:ALLOCATION_SIZES|VERSION_WORD|SECONDARY_KIND|INTERFACE_VERSION)\w*)\b(?!: usize)',
@@ -342,6 +348,22 @@ DRIVER_OWN = {
 IMAGE_AREA = 'GPU loaded-image sizes and segment VAs (per driver block)'
 
 
+def join_rows(root):
+    """One MT7932 image table, including the shared 27.2 image."""
+    join = module('mt7932-join-gen')
+    directory = root / join.DRIVER
+    firmware = (directory / 'firmware.h').read_text()
+    try:
+        join.check(json.loads(join.FACTS.read_text()), (directory / 'protocol.h').read_text(), firmware)
+    except ValueError as error:
+        status, note = 'COMPUTED', str(error)
+    else:
+        status, note = 'GENERATED', 'bound by mt7932-join-gen.py'
+    lines = [i for i, line in enumerate(firmware.splitlines(), 1) if 'mt7932_join_length(' in line]
+    return [{'area': 'MT7932 station request', 'repo': 'linux', 'path': f'{join.DRIVER}/firmware.h',
+             'symbol': 'mt7932_join_length', 'lines': lines, 'input': 'ipsw', 'status': status, 'note': note}]
+
+
 def pmp_rows(root):
     """Report each explicit sleep range under its own driver profile."""
     pmp = module('pmp-window-check')
@@ -356,6 +378,21 @@ def pmp_rows(root):
                      'note': 'bound by pmp-window-check.py' if done else
                      f'{OWNER}: compare the fallback with the PMP data window for each release'})
     return rows
+
+
+def mt7932_config_row(root):
+    cfg = module('mt7932-config-gen')
+    src = (root / cfg.DRIVER).read_text()
+    try:
+        cfg.check(src, json.loads(cfg.FACTS.read_text()))
+    except ValueError as error:
+        status, note = 'COMPUTED', str(error)
+    else:
+        status, note = 'GENERATED', 'bound by mt7932-config-gen.py'
+    lines = [n for n, line in enumerate(src.splitlines(), 1)
+             if 'config-original.bin' in line and 'mt_request_input' in line]
+    return {'area': 'MT7932 configuration', 'repo': 'linux', 'path': cfg.DRIVER,
+            'symbol': 'mt_stock_config', 'lines': lines, 'input': 'ipsw', 'status': status, 'note': note}
 
 
 def image_rows():
@@ -539,8 +576,10 @@ def scan(roots):
                          'status': st, 'input': inp, 'note': note})
     fold_gates(rows)
     if 'linux' in listing:
+        rows.append(mt7932_config_row(roots['linux']))
         rows += image_rows()
         rows += pmp_rows(roots['linux'])
+        rows += join_rows(roots['linux'])
     return rows
 
 

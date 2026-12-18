@@ -190,11 +190,13 @@ static struct dropped_test *dropped_test_init(struct kunit *test,
 	spin_lock_init(&dcp->mode_state.lock);
 	spin_lock_init(&dcp->backlight.lock);
 	spin_lock_init(&dcp->hdr.lock);
+	spin_lock_init(&dcp->relink_lock);
 	init_waitqueue_head(&dcp->channels_idle_wq);
 	init_waitqueue_head(&dcp->typec_fw_wq);
 	INIT_WORK(&dcp->vblank_wq, dropped_test_noop);
 	INIT_DELAYED_WORK(&dcp->swap_watchdog_wq, dcp_swap_watchdog);
 	INIT_DELAYED_WORK(&dcp->typec_reconnect_wq, dropped_test_noop_delayed);
+	INIT_DELAYED_WORK(&dcp->typec_dropped_wq, dropped_test_noop_delayed);
 	INIT_DELAYED_WORK(&dcp->placeholder_edid_wq, dropped_test_noop_delayed);
 	/* A retried stop would send the power-off, which this test cannot answer. */
 	INIT_DELAYED_WORK(&dcp->external_stop_retry_wq, dropped_test_noop_delayed);
@@ -246,7 +248,7 @@ static bool dropped_test_complete(struct dropped_test *t, u32 swap_id)
 	guard(mutex)(&dcp->iomfb.lock);
 	if (!dcp_present_complete_h17p(&dcp->present_state_h17p, swap_id))
 		return false;
-	iomfb_present_complete_h17p(dcp, true);
+	iomfb_present_complete_h17p(dcp, swap_id, true);
 	dcp_swap_watchdog_complete(dcp);
 	return true;
 }

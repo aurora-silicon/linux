@@ -147,7 +147,7 @@ static void dcp_pmp_assert_error_propagation_test(struct kunit *test)
 	ctx->stub.hpd_level = 1;
 	scoped_guard(mutex, &dcp_typec_fabric_lock) {
 		dcp_hdmi_connect_fixed(dcp);
-		dcp_hdmi_update_locked(dcp);
+		dcp_hdmi_update_locked(dcp, false);
 	}
 	KUNIT_EXPECT_FALSE(test, dcp->fixed_route_selected);
 
@@ -174,7 +174,7 @@ static void dcp_pmp_hdmi_read_error_preserves_vote_test(struct kunit *test)
 
 	/* HPD update with a negative read must not schedule idle withdrawal. */
 	scoped_guard(mutex, &dcp_typec_fabric_lock)
-		dcp_hdmi_update_locked(dcp);
+		dcp_hdmi_update_locked(dcp, false);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->pmp_req_wq));
 	KUNIT_EXPECT_EQ(test, dcp->pmp_req_state, DCP_PMP_ASSERTED);
 
@@ -230,11 +230,41 @@ static void dcp_pmp_retained_stop_pending_keeps_vote_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp->pmp_req_state, DCP_PMP_WITHDRAWN);
 }
 
+static void dcp_pmp_direct_withdraw_test(struct kunit *test)
+{
+	struct dcp_pmp_test_ctx *ctx = dcp_pmp_test_init(test, true);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	/* Immediate withdrawal drops an asserted vote and cancels pending work. */
+	dcp_fabric_pmp_idle(dcp);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->pmp_req_wq));
+	KUNIT_EXPECT_EQ(test, dcp_fabric_pmp_withdraw(dcp, "power off"), 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->pmp_req_wq));
+	KUNIT_EXPECT_EQ(test, ctx->stub.withdraw_calls, 1U);
+	KUNIT_EXPECT_EQ(test, dcp->pmp_req_state, DCP_PMP_WITHDRAWN);
+
+	/* Repeated withdrawal while already withdrawn is a no-op. */
+	KUNIT_EXPECT_EQ(test, dcp_fabric_pmp_withdraw(dcp, "power off"), 0);
+	KUNIT_EXPECT_EQ(test, ctx->stub.withdraw_calls, 1U);
+
+	/* Re-assert restores the vote; a subsequent timeout rolls back and returns error. */
+	KUNIT_EXPECT_EQ(test, dcp_fabric_pmp_assert(dcp, "power on"), 0);
+	KUNIT_EXPECT_EQ(test, ctx->stub.assert_calls, 1U);
+	KUNIT_EXPECT_EQ(test, dcp->pmp_req_state, DCP_PMP_ASSERTED);
+
+	ctx->stub.withdraw_ret = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, dcp_fabric_pmp_withdraw(dcp, "power off"), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx->stub.withdraw_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->stub.assert_calls, 2U);
+	KUNIT_EXPECT_EQ(test, dcp->pmp_req_state, DCP_PMP_UNKNOWN);
+}
+
 static struct kunit_case dcp_fabric_pmp_cases[] = {
 	KUNIT_CASE(dcp_pmp_internal_unconfirmed_keeps_vote_test),
 	KUNIT_CASE(dcp_pmp_assert_error_propagation_test),
 	KUNIT_CASE(dcp_pmp_hdmi_read_error_preserves_vote_test),
 	KUNIT_CASE(dcp_pmp_retained_stop_pending_keeps_vote_test),
+	KUNIT_CASE(dcp_pmp_direct_withdraw_test),
 	{}
 };
 

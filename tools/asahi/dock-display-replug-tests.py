@@ -222,7 +222,7 @@ struct apple_dcp {
 	struct { bool valid; } mode_state;
 	u64 typec_unplugs, crtc_unplugs;
 	bool typec_cable_connected, typec_crtc_off, vrr_enabled, vrr_failed, external_native;
-	bool crashed, ext_relinking, usb4_output;
+	bool crashed, ext_relinking, usb4_output, t6041_ext_idle;
 	unsigned int swap_watchdog_retrains;
 	unsigned long swap_watchdog_deadline;
 	struct delayed_work swap_watchdog_wq, typec_reconnect_wq, placeholder_edid_wq;
@@ -254,6 +254,7 @@ static bool iomfb_present_brightness_only_h17p(struct apple_dcp *d) { (void)d; r
 static bool iomfb_channels_idle(struct apple_dcp *d) { (void)d; return true; }
 static void dcp_peer_record_retired_v27(struct apple_dcp *d, u32 id) { (void)d; (void)id; }
 static void iomfb_queue_advance(struct apple_dcp *d) { (void)d; advanced++; }
+static bool iomfb_dropped_add_h17p(struct apple_dcp *d, struct iomfb_scanout_h17p *s) { (void)d; (void)s; return true; }
 #define list_add_tail(a, b) ((void)(a), (void)(b))
 
 /* The CRTC's power-off, outside the watchdog. */
@@ -279,6 +280,8 @@ static void av_service_disconnect(struct apple_dcp *d) { (void)d; }
 static void dcp_hdcp_quiesce(struct apple_dcp *d) { (void)d; }
 static void dcp_clamshell_crtc(struct apple_dcp *d, bool on) { (void)d; (void)on; }
 static void dcp_ext_release(struct apple_dcp *d) { (void)d; }
+static int dcp_ext_idle_wake(struct apple_dcp *d) { (void)d; return 0; }
+static void dcp_ext_idle_kick(struct apple_dcp *d) { (void)d; }
 static void reinit_completion(void *c) { (void)c; }
 static bool dptx_service_available(struct dptx_port *p) { return p->service; }
 static int dptxport_set_hpd(struct apple_epic_service *s, bool on) { (void)s; if (!on) hpd_lows++; return 0; }

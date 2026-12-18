@@ -223,7 +223,7 @@ static atomic_t dcp_ordered_dual_stream_routes = ATOMIC_INIT(0);
 static atomic_t dcp_pinned_dual_stream_routes = ATOMIC_INIT(0);
 
 static enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *dcp);
-static void dcp_hdmi_update_locked(struct apple_dcp *dcp);
+static void dcp_hdmi_update_locked(struct apple_dcp *dcp, bool from_irq);
 static int dcp_hdmi_read_hpd(void *ctx);
 static bool dcp_hdmi_borrowed(void *ctx);
 
@@ -1108,6 +1108,8 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 
 	if (dcp->fixed_connector_type != DRM_MODE_CONNECTOR_USB) {
 		dcp->connector_type = dcp->fixed_connector_type;
+		/* Its HDMI converter, kept powered while the pipeline was lent. */
+		dcp_fabric_hdmi_converter_idle(dcp);
 
 		/*
 		 * Only hand the pipeline back to its fixed output if that output
@@ -1469,6 +1471,23 @@ static void dcp_fabric_hdmi_unplugged_locked(struct apple_dcp *dcp)
 	dcp_fabric_hybrid_kick(dcp, 0);
 }
 
+void dcp_fabric_release_fixed_xbar_idle(struct apple_dcp *dcp)
+{
+	if (!dcp)
+		return;
+	guard(mutex)(&dcp_typec_fabric_lock);
+	guard(mutex)(&dcp->ext_idle_lock);
+	if (dcp->ext_idle_state != DCP_EXT_IDLE_OFF ||
+	    !dcp->fixed_route_selected || !dcp->fixed_xbar ||
+	    dcp->active_typec_route)
+		return;
+	/* Selecting this same mux again must enable the link clocks anew. */
+	scoped_guard(mutex, &dcp->tb_lock)
+		dcp->direct_xbar_up = NULL;
+	mux_control_deselect(dcp->fixed_xbar);
+	dcp->fixed_route_selected = false;
+}
+
 void dcp_fabric_hdmi_unplugged(struct apple_dcp *dcp)
 {
 	guard(mutex)(&dcp_typec_fabric_lock);
@@ -1603,7 +1622,7 @@ static void dcp_hdmi_recheck_work(struct work_struct *work)
 	if (!changed)
 		return;
 	dcp_hdmi_schedule(dcp);
-	dcp_hdmi_update_locked(dcp);
+	dcp_hdmi_update_locked(dcp, false);
 	/* Catch a level change during this update's firmware/debounce waits. */
 	mod_delayed_work(system_freezable_wq, &dcp->hdmi_recheck_wq, 0);
 }
@@ -1804,6 +1823,21 @@ int dcp_fabric_pmp_assert(struct apple_dcp *dcp, const char *why)
 	return ret;
 }
 
+int dcp_fabric_pmp_withdraw(struct apple_dcp *dcp, const char *why)
+{
+	int ret = 0;
+
+	if (!READ_ONCE(dcp->pmp_req_entry))
+		return 0;
+
+	cancel_delayed_work_sync(&dcp->pmp_req_wq);
+	scoped_guard(mutex, &dcp->pmp_req_lock) {
+		if (dcp->pmp_req_state != DCP_PMP_WITHDRAWN)
+			ret = dcp_pmp_write_locked(dcp, false, why);
+	}
+	return ret;
+}
+
 int dcp_fabric_pmp_crtc_on(struct apple_dcp *dcp)
 {
 	int ret = 0;
@@ -1879,6 +1913,139 @@ void dcp_fabric_pmp_start(struct apple_dcp *dcp)
 
 static void dcp_hybrid_work(struct work_struct *work);
 
+/*
+ * The DP-to-HDMI converter draws about 0.6 W whenever it is powered, with or
+ * without a display, so it is powered only while an HDMI display is attached,
+ * as macOS does. This relies on the connector's HPD reaching the SoC with the
+ * converter off and only the connector's own supply (hdmi-pwren) on, which was
+ * measured on the J314s.
+ */
+#define DCP_HDMI_CONVERTER_OFF_MS	10000
+
+/*
+ * A converter whose power this driver holds, on a connector with its own HPD
+ * line, and whose connect copes with a converter still booting: the 13.5
+ * firmware line, where the converter holds HPD itself and the connect needs
+ * no link configuration. Elsewhere, an adopted session on newer firmware
+ * included, the connect raises AP HPD before its link wait and needs that
+ * wait, so the converter stays powered there. The desktop 26.x output
+ * connects through dcp_desktop_dptx_connect(), which does not power it up.
+ */
+static bool dcp_hdmi_converter_managed(struct apple_dcp *dcp)
+{
+	return dcp->dp2hdmi_pwren && dcp->hdmi_hpd_irq && !dcp->external_native &&
+	       dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
+	       dcp_dp2hdmi_link_optional(dcp);
+}
+
+/*
+ * True if the converter's power changed from what this driver last set. The
+ * sleep paths switch the GPIO themselves (dcp_s2r_restart_done() for one),
+ * so it is written every time rather than only on a change.
+ */
+static bool dcp_hdmi_converter_set(struct apple_dcp *dcp, bool on)
+{
+	bool changed;
+
+	guard(mutex)(&dcp->hdmi_converter_lock);
+	gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, on);
+	changed = dcp->hdmi_converter_on != on;
+	dcp->hdmi_converter_on = on;
+	return changed;
+}
+
+/*
+ * An HDMI display is about to be connected: power its converter if it was
+ * down, and return true if it was. It needs a little over two seconds to
+ * boot, longer than the connect's wait for the link configuration, so that
+ * connect does not wait. On this connector that is not an error: the port
+ * stays connected, and the firmware raises HPD once the converter answers.
+ */
+bool dcp_fabric_hdmi_converter_wake(struct apple_dcp *dcp)
+{
+	bool cold;
+
+	if (!dcp_hdmi_converter_managed(dcp))
+		return false;
+	cold = dcp_hdmi_converter_set(dcp, true);
+	if (cold)
+		dev_info(dcp->dev, "HDMI: display attached, converter powered up\n");
+	/* A connect with no display there does not keep it powered. */
+	dcp_fabric_hdmi_converter_idle(dcp);
+	return cold;
+}
+
+/*
+ * HPD was sampled: no display starts the power-down delay, a display ends it.
+ * The delay starts even if the converter is down already, as a sleep path may
+ * have powered it up behind this driver's back.
+ */
+void dcp_fabric_hdmi_converter_idle(struct apple_dcp *dcp)
+{
+	if (!dcp_hdmi_converter_managed(dcp))
+		return;
+	/* A failed GPIO read cannot establish absence. */
+	if (gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0)
+		cancel_delayed_work(&dcp->hdmi_converter_off_wq);
+	else
+		queue_delayed_work(system_freezable_wq, &dcp->hdmi_converter_off_wq,
+				   msecs_to_jiffies(DCP_HDMI_CONVERTER_OFF_MS));
+}
+
+/*
+ * Power the converter down unless a display has come since HPD was last
+ * sampled: a connect for one may have powered it up meanwhile, during the
+ * release in dcp_hdmi_converter_off_work() (dcp_fabric_hdmi_converter_wake()).
+ * The lock orders the two writes: that connect's comes after this one, or
+ * its display's HPD is seen here.
+ */
+static bool dcp_hdmi_converter_down(struct apple_dcp *dcp)
+{
+	bool changed;
+
+	guard(mutex)(&dcp->hdmi_converter_lock);
+	if (gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0)
+		return false;
+	gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 0);
+	changed = dcp->hdmi_converter_on;
+	dcp->hdmi_converter_on = false;
+	return changed;
+}
+
+static void dcp_hdmi_converter_off_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
+					     hdmi_converter_off_wq);
+	int ret;
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (!dcp_hdmi_converter_managed(dcp) ||
+	    gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0)
+		return;
+	/*
+	 * The display has been gone for a while and the firmware has dropped
+	 * its link, which it learns of through the converter. With the CRTC
+	 * off nothing released the port then: do it now, and try again later
+	 * if the firmware does not let go of it. The release is a call to the
+	 * firmware, whose PMP request dcp_pmp_work() may have withdrawn with
+	 * the display gone: assert it first. dcp_dptx_disconnect() lets it go.
+	 */
+	if (!dcp->active_typec_route && READ_ONCE(dcp->dptxport[0].connected)) {
+		ret = dcp_fabric_pmp_assert(dcp, "HDMI converter off");
+		if (ret)
+			dcp_fabric_pmp_idle(dcp);
+		else
+			ret = dcp_dptx_disconnect(dcp, 0);
+		if (ret) {
+			queue_delayed_work(system_freezable_wq, &dcp->hdmi_converter_off_wq,
+					   msecs_to_jiffies(DCP_HDMI_CONVERTER_OFF_MS));
+			return;
+		}
+	}
+	if (dcp_hdmi_converter_down(dcp))
+		dev_info(dcp->dev, "HDMI: no display, converter powered down\n");
+}
+
 void dcp_fabric_init(struct apple_dcp *dcp)
 {
 	mutex_init(&dcp->pmp_req_lock);
@@ -1889,9 +2056,12 @@ void dcp_fabric_init(struct apple_dcp *dcp)
 	dcp->hdmi_presence_prev = DCP_FABRIC_ABSENT;
 	INIT_DELAYED_WORK(&dcp->hdmi_settle_wq, dcp_hdmi_settle_work);
 	INIT_DELAYED_WORK(&dcp->hdmi_recheck_wq, dcp_hdmi_recheck_work);
+	mutex_init(&dcp->hdmi_converter_lock);
+	INIT_DELAYED_WORK(&dcp->hdmi_converter_off_wq, dcp_hdmi_converter_off_work);
 	INIT_DELAYED_WORK(&dcp->hybrid_wq, dcp_hybrid_work);
 	disable_delayed_work(&dcp->hdmi_settle_wq);
 	disable_delayed_work(&dcp->hdmi_recheck_wq);
+	disable_delayed_work(&dcp->hdmi_converter_off_wq);
 	disable_delayed_work(&dcp->hybrid_wq);
 }
 
@@ -2400,6 +2570,8 @@ static void dcp_typec_hdmi_waits(struct apple_dcp *dcp)
 
 	if (owner && dcp_typec_hdmi_reclaim(dcp))
 		return;
+	/* The reclaim lets go of the fabric lock while it waits. */
+	owner = READ_ONCE(dcp->active_typec_route);
 	if (owner)
 		dev_info(dcp->dev, "HDMI display waits: its pipeline drives the %s on %pOF\n",
 			 owner->tunnel ? "Thunderbolt display" : "display",
@@ -2794,6 +2966,13 @@ static void dcp_typec_clamshell_serve_waiting(void)
 }
 
 
+static int dcp_typec_unplug(void *ctx)
+{
+	struct apple_dcp *dcp = ctx;
+
+	return dcp_dptx_unplug_oob(to_platform_device(dcp->dev), 0);
+}
+
 static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 				 struct typec_mux_state *state)
 {
@@ -2806,6 +2985,7 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 	u32 dp_conf = dp_data ? dp_data->conf : 0;
 	bool hpd = dp_data && (dp_data->status & DP_STATUS_HPD_STATE);
 	bool was_counted;
+	bool finished = false;
 	int ret = 0;
 
 	/* A failed T8122 dcpext drives nothing; USB on the port goes on. */
@@ -2873,14 +3053,15 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 				return ret;
 		}
 		/*
-		 * Desktop 26.x has one Type-C pipeline and powers the PHY with
-		 * the route. A sink that went away while the port stays in DP
-		 * alt mode (a dock whose monitor was unplugged) must give back
-		 * the pipeline, its crossbar and the PHY, or a display on
-		 * another port is refused as busy. The route is taken again
-		 * when HPD returns.
+		 * Desktop 26.x, firmware 27, and 14.7 native external pipes
+		 * can have fewer Type-C pipelines than USB-C ports. A sink
+		 * that went away while the port stays in DP alt mode (a dock
+		 * whose monitor was unplugged) must give back the pipeline,
+		 * its crossbar and the PHY, or a display on another port is
+		 * refused as busy. The route is taken again when HPD returns.
 		 */
 		if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
+		    dcp_is_v14_7_external(dcp) ||
 		    dcp_t6041_ext_v27(dcp) ||
 		    dcp_t8142_ext(dcp)) {
 			port->preferred_route = port->owner;
@@ -3036,12 +3217,29 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 		port->busy_noted = false;
 	}
 
+	/* An earlier HPD low left this release unacknowledged; see the !hpd case. */
+	if (hpd && !port->owner->tunnel) {
+		struct apple_dcp *dcp = port->owner->dcp;
+		bool held = port->hpd;
+
+		ret = dcp_fabric_finish_unplug(&port->hpd,
+					       READ_ONCE(dcp->typec_unplug_pending) &&
+					       !READ_ONCE(dcp->typec_cable_connected),
+					       dcp_typec_unplug, dcp);
+		if (ret)
+			return ret;
+		finished = held && !port->hpd;
+	}
+
 	if (hpd && !port->hpd) {
 		struct apple_dcp *dcp = port->owner->dcp;
 
 		WRITE_ONCE(dcp->typec_cable_connected, true);
 		if (dcp->typec_connector) {
-			dcp_dptx_connect_oob(to_platform_device(dcp->dev), 0);
+			ret = dcp_dptx_connect_oob(to_platform_device(dcp->dev), 0);
+			/* The sink of a finished release is connected on the next update. */
+			if (ret && finished)
+				return ret;
 		} else if (dcp_is_t8132_ext(dcp)) {
 			/*
 			 * A T8132 dcpext has no connector of its own: it connects
@@ -3062,16 +3260,12 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 		if (dcp->typec_connector && dcp->fw_compat == DCP_FIRMWARE_H17P)
 			dcp_retrain_oob(dcp->typec_connector);
 		else if (dcp->typec_connector && dcp->external_native)
-			dcp_dptx_sink_irq(dcp);
-		else if (dcp->typec_connector && !dcp_typec_sink_relink(dcp)) {
-			if (!READ_ONCE(dcp->typec_connector->connected)) {
-				ret = dcp_dptx_recover_irq(dcp);
-				if (ret)
-					return ret;
-			} else {
-				dcp_dptx_sink_irq(dcp);
-			}
-		}
+			ret = dcp_dptx_sink_irq(dcp);
+		else if (dcp->typec_connector && !dcp_typec_sink_relink(dcp))
+			ret = READ_ONCE(dcp->typec_connector->connected) ?
+			      dcp_dptx_sink_irq(dcp) : dcp_dptx_recover_irq(dcp);
+		if (ret)
+			return ret;
 	}
 	port->hpd = hpd;
 	port->applied_valid = true;
@@ -4392,8 +4586,8 @@ static int dcp_tb_release_locked(struct apple_dcp_typec_port *port,
 		}
 		return ret;
 	}
-	/* J714s: the stream's pipeline, held for its tunnel's return */
-	if (of_machine_is_compatible("apple,j714s")) {
+	/* T6050: the stream's pipeline, held for its tunnel's return */
+	if (of_machine_is_compatible("apple,t6050")) {
 		port->tb_last[dcp_fabric_dpin_slot(dpin)] = *slot;
 		port->tb_last_until[dcp_fabric_dpin_slot(dpin)] = jiffies + msecs_to_jiffies(DCP_TB_STICKY_MS);
 	}
@@ -4547,10 +4741,24 @@ static int dcp_tb_dispatch(void *data, const struct dcp_fabric_port *found)
 	struct dcp_tb_attach_context *request = data;
 	struct apple_dcp_typec_port *port =
 		container_of(found, struct apple_dcp_typec_port, core);
+	struct apple_dcp_typec_route *owner;
 	int ret = dcp_tb_dispatch_request(data, found);
 
 	if (ret || !request->active)
 		dcp_tb_finish_request(port, request);
+
+	/* A retired binding can still hold the slot after a failed release. */
+	owner = *dcp_tb_slot(port, request->dpin);
+	pr_debug("%pOF: dpin%u %s generation %llu returned %d, slot %s\n",
+		 port->connector_np, request->dpin, request->active ? "attach" : "detach",
+		 request->generation, ret, owner ? "occupied" : "free");
+	if (owner && owner->tunnel) {
+		struct apple_dcp *dcp = owner->dcp;
+
+		dev_dbg(dcp->dev, "%pOF: dpin%u owner generation %llu connector %u\n",
+			port->connector_np, owner->tunnel_dpin, owner->tunnel_generation,
+			dcp->typec_connector ? dcp->typec_connector->base.base.id : 0);
+	}
 	return ret;
 }
 
@@ -5486,6 +5694,28 @@ bool dcp_typec_port_has_candidate(unsigned int idx, struct platform_device *pdev
 }
 
 /*
+ * A dock can keep DP IN 1 after dropping DP IN 0. A single dedicated
+ * pipeline can then drive the surviving sink, but its tunnel looks up
+ * the secondary connector. Require explicit wiring for both inputs and
+ * leave tiled displays on their primary connector.
+ */
+bool dcp_typec_port_has_alternate(unsigned int idx)
+{
+	struct apple_dcp_typec_route *route;
+	struct apple_dcp_typec_port *port;
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+
+	port = dcp_typec_port_by_index(idx);
+	if (!port || !list_is_singular(&port->routes) || !dcp_typec_port_untileable(port))
+		return false;
+
+	route = list_first_entry(&port->routes, struct apple_dcp_typec_route, port_link);
+	return !route->dcp->fixed_phy && route->dpin[0] && route->dpin[1] &&
+	       dcp_typec_tunnel_ctl(route, 1);
+}
+
+/*
  * Can the route of @pdev on Type-C port @idx carry a Thunderbolt DP tunnel's
  * stream @slot (dcp_fabric_dpin_slot()): a pixel clock for one of its DP INs
  * and a crossbar control feeding that DP IN to the pipeline?
@@ -5635,6 +5865,10 @@ static void dcp_typec_port_bind_connector(struct apple_dcp_typec_port *port,
 		apple_connector_set_pipeline(connector, to_platform_device(dcp->dev));
 		dcp->typec_connector = connector;
 		dcp_bind_connector(dcp, connector);
+		if (owner->tunnel)
+			dev_dbg(dcp->dev, "%pOF: dpin%u generation %llu adopted connector %u\n",
+				port->connector_np, owner->tunnel_dpin, owner->tunnel_generation,
+				connector->base.base.id);
 		dcp->connector_type = DRM_MODE_CONNECTOR_USB;
 	}
 }
@@ -6181,6 +6415,20 @@ int dcp_fabric_sleep_release(struct apple_dcp *dcp, s64 ms[2])
 		slot = dcp_tb_slot(port, dpin);
 		if (*slot != route)
 			return -EBUSY;
+		/*
+		 * The suspend's CRTC power-off releases the link but keeps the
+		 * display attached (dcp_poweroff()): the cable stays connected
+		 * and would refuse the sleep. Drop the attachment as a DP IN
+		 * detach does during a system sleep (dcp_tb_release_locked()),
+		 * while the route still makes this a Type-C output.
+		 */
+		if (READ_ONCE(dcp->typec_cable_connected)) {
+			start = ktime_get();
+			ret = dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
+			ms[0] = ktime_ms_delta(ktime_get(), start);
+			if (ret)
+				return ret;
+		}
 		dcp_tb_binding_retire(dcp, route);
 		start = ktime_get();
 		ret = dcp_typec_route_deactivate(route);
@@ -6426,13 +6674,18 @@ static void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
 	struct apple_dcp *dcp = ctx;
 
 	/* The converter starts its HDMI link again after HPD comes back. */
-	if (!high)
+	if (!high) {
 		WRITE_ONCE(dcp->hdmi_link_settled, false);
+		if (READ_ONCE(dcp->dptxport[0].connected))
+			WRITE_ONCE(dcp->hdmi_hpd_dropped, true);
+	}
 	if (debounced)
 		dev_info(dcp->dev, "DP2HDMI HPD irq, 500ms debounce: connected:%d\n", high);
 	else
 		dev_info(dcp->dev, "DP2HDMI HPD irq, connected:%d\n", high);
 	dcp_hdmi_hpd_observed(dcp, high, debounced);
+	if (!high && dcp->t6041_ext_idle)
+		dcp_ext_idle_kick(dcp);
 }
 
 /* A failed HDMI connect that a retry may fix; see dcp_fabric_hdmi_retry(). */
@@ -6443,15 +6696,25 @@ static void dcp_hdmi_connect_failed(struct apple_dcp *dcp, int ret)
 		dcp_external_retry(dcp, "HDMI display link not set up", ret, 1000);
 }
 
-static void dcp_hdmi_connect_fixed(void *ctx)
+static bool dcp_hdmi_connect_fixed(void *ctx)
 {
 	struct apple_dcp *dcp = ctx;
+	struct apple_connector *con;
+	bool released_low = false;
+	bool was_connected, hpd_dropped;
 	int ret;
 
 	ret = dcp_fabric_pmp_assert(dcp, "HDMI connect");
 	if (ret) {
 		dcp_hdmi_connect_failed(dcp, ret);
-		return;
+		return false;
+	}
+	if (dcp->t6041_ext_idle) {
+		ret = dcp_ext_idle_wake(dcp);
+		if (ret) {
+			dcp_fabric_pmp_idle(dcp);
+			return false;
+		}
 	}
 	ret = dcp_fixed_output_select(dcp);
 
@@ -6464,11 +6727,33 @@ static void dcp_hdmi_connect_fixed(void *ctx)
 		atomic_set(&dcp->external_retries, 0);
 		cancel_delayed_work(&dcp->external_retry_wq);
 	}
-	if (ret)
+	was_connected = READ_ONCE(dcp->dptxport[0].connected);
+	if (ret) {
 		dev_err(dcp->dev, "could not select the HDMI output: %d\n", ret);
-	else
-		ret = dcp_dptx_connect(dcp, 0);
+		if (dcp->t6041_ext_idle)
+			dcp_ext_idle_kick(dcp);
+	} else {
+		ret = dcp_dptx_connect_report(dcp, 0, &released_low);
+	}
 	dcp_hdmi_connect_failed(dcp, ret);
+	if (!ret) {
+		hpd_dropped = xchg(&dcp->hdmi_hpd_dropped, false);
+		con = READ_ONCE(dcp->connector);
+		if (!READ_ONCE(dcp->crashed) && !dcp->external &&
+		    dcp_hdmi_hpd_retrain_needed(was_connected, hpd_dropped,
+						READ_ONCE(dcp->mode_state.valid),
+						READ_ONCE(dcp->mode_state.changing),
+						con && con == dcp->fixed_connector &&
+						READ_ONCE(con->connected),
+						!!READ_ONCE(dcp->active_typec_route))) {
+			dev_info(dcp->dev,
+				 "HDMI: HPD returned after drop while link active, retraining\n");
+			WRITE_ONCE(dcp->hdmi_hpd_retrain, true);
+			dcp_mode_invalidate(&dcp->mode_state);
+			dcp_queue_hotplug(con);
+		}
+	}
+	return released_low && dcp->ext272 && !dcp->external;
 }
 
 /*
@@ -6582,15 +6867,19 @@ static const struct dcp_fabric_reclaim_ops dcp_reclaim_ops = {
 
 static bool dcp_typec_hdmi_reclaim(struct apple_dcp *dcp)
 {
-	struct apple_dcp_typec_route *owner = dcp->active_typec_route;
+	struct apple_dcp_typec_route *owner;
 	struct dcp_typec_follow_slot slot = {};
-	struct apple_dcp_typec_route *route, *target = NULL;
+	struct apple_dcp_typec_route *route, *target;
 	struct apple_connector *connector;
 	struct apple_dcp_typec_port *port;
 	struct apple_dcp *to;
 	struct dcp_hdmi_reclaim_context ctx;
+	bool debounced = false;
 
 	lockdep_assert_held(&dcp_typec_fabric_lock);
+again:
+	owner = dcp->active_typec_route;
+	target = NULL;
 	if (!owner || dcp_typec_ordered_dual_stream())
 		return false;
 	port = owner->port;
@@ -6611,8 +6900,19 @@ static bool dcp_typec_hdmi_reclaim(struct apple_dcp *dcp)
 	if (!target)
 		return false;
 
-	/* not a blink */
-	msleep(500);
+	/*
+	 * Not a blink. Wait without the fabric lock, which Type-C events and
+	 * the other pipelines need meanwhile. The callers hold no other lock
+	 * and keep nothing they read across this call. Anything above may
+	 * have changed by the time the lock is back, so look it up again.
+	 */
+	if (!debounced) {
+		debounced = true;
+		mutex_unlock(&dcp_typec_fabric_lock);
+		msleep(500);
+		mutex_lock(&dcp_typec_fabric_lock);
+		goto again;
+	}
 	if (gpiod_get_value_cansleep(dcp->hdmi_hpd) <= 0)
 		return false;
 
@@ -6861,11 +7161,12 @@ static void dcp_hybrid_work(struct work_struct *work)
 	}
 }
 
-static void dcp_hdmi_update_locked(struct apple_dcp *dcp)
+static void dcp_hdmi_update_locked(struct apple_dcp *dcp, bool from_irq)
 {
 	unsigned long flags;
-	u64 generation;
-	int level, ret;
+	u64 generation = 0;
+	int level = 0, last, ret;
+	bool changed, track = false;
 
 	lockdep_assert_held(&dcp_typec_fabric_lock);
 	if (dcp_hdmi_settle_enabled(dcp)) {
@@ -6873,7 +7174,7 @@ static void dcp_hdmi_update_locked(struct apple_dcp *dcp)
 		generation = dcp->hdmi_presence.generation;
 		spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
 		level = dcp_hdmi_hpd_value(dcp);
-		dcp_hdmi_sample(dcp, generation, level);
+		track = dcp_hdmi_sample(dcp, generation, level);
 		if (level != 0) {
 			ret = dcp_fabric_pmp_assert(dcp, "HDMI HPD");
 			if (ret) {
@@ -6897,7 +7198,32 @@ static void dcp_hdmi_update_locked(struct apple_dcp *dcp)
 				return;
 		}
 	}
-	dcp_fabric_run_hdmi(&dcp_hdmi_ops, dcp);
+	last = dcp_fabric_run_hdmi(&dcp_hdmi_ops, dcp, from_irq);
+	dcp_fabric_hdmi_converter_idle(dcp);
+	if (!track || last < 0 || (last > 0) == (level > 0))
+		return;
+	/* A confirmed high already attempted the connect. Do not repeat it. */
+	if (last > 0) {
+		dcp_hdmi_sample(dcp, generation, last);
+		return;
+	}
+	if (!from_irq)
+		return;
+
+	/*
+	 * HPD fell after the presence sample. If it rises again while the
+	 * oneshot IRQ is masked, the post-unmask recheck must compare it
+	 * with the low that stopped this connect. A newer edge wins. Do
+	 * this only on the IRQ pass so a bouncing sink cannot feed back
+	 * through the recheck itself.
+	 */
+	spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
+	changed = dcp_fabric_presence_recheck(&dcp->hdmi_presence, generation,
+					      false, jiffies,
+					      msecs_to_jiffies(DCP_HDMI_HOLD_MS));
+	spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
+	if (changed)
+		dcp_hdmi_schedule(dcp);
 }
 
 irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
@@ -6908,7 +7234,7 @@ irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
 		return dcp_desktop_dp2hdmi_hpd(dcp);
 
 	guard(mutex)(&dcp_typec_fabric_lock);
-	dcp_hdmi_update_locked(dcp);
+	dcp_hdmi_update_locked(dcp, true);
 	/* The GPIO edge detector is off throughout an oneshot handler. */
 	if (dcp_hdmi_settle_enabled(dcp))
 		mod_delayed_work(system_freezable_wq, &dcp->hdmi_recheck_wq, 0);

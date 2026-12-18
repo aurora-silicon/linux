@@ -65,6 +65,8 @@
 #define AJ_T6050_PRE_ENCODE		0x1dc	/* T6050: cleared before MODE_ENCODE */
 #define AJ_T6050_ENC_CTRL		0x334
 #define  AJ_T6050_ENC_CTRL_ENCODE	0x35
+#define AJ_T6050_DEC_WIDTH		0x360	/* T6050: decode output width */
+#define AJ_T6050_DEC_HEIGHT		0x364	/* T6050: decode output height */
 /* Decode geometry and output format, from layout->decode_block_base. */
 #define AJ_DEC_MCUS_W			0x00
 #define AJ_DEC_MCUS_H			0x04
@@ -176,8 +178,8 @@ extern const struct apple_jpeg_variant apple_jpeg_t8152;
 enum apple_jpeg_subsampling {
 	AJ_SUBSAMPLING_420,	/* NV12 */
 	AJ_SUBSAMPLING_422,	/* NV16 */
-	AJ_SUBSAMPLING_444,	/* NV24, T6050 job layout only */
-	AJ_SUBSAMPLING_GREY,	/* GREY, T6050 job layout only */
+	AJ_SUBSAMPLING_444,	/* NV24 */
+	AJ_SUBSAMPLING_GREY,	/* GREY */
 };
 
 bool apple_jpeg_has_subsampling(const struct apple_jpeg_reg_layout *layout,

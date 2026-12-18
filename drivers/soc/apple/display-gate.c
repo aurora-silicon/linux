@@ -1622,15 +1622,32 @@ static int __init gate_ext_resolve(struct gate_ext *ext)
 		return -EINVAL;
 
 	/* Do not enable a CPU whose power ownership is not fully described. */
-	ext->cpu = gate_ps_parent(ext->dcp);
-	if (!gate_ps_dispext(ext->cpu, "cpu", &ext->index))
-		return -EINVAL;
-	ext->fe = gate_ps_parent(ext->cpu);
-	if (!gate_ps_dispext(ext->fe, "fe", &ext->index))
-		return -EINVAL;
-	ext->sys = gate_ps_parent(ext->fe);
-	if (!gate_ps_dispext(ext->sys, "sys", &ext->index))
-		return -EINVAL;
+	if (gate_soc->ps_chain[0] == PMP_PS_DISP_FE) {
+		/*
+		 * T6031/T6034: dispextN_fe is the child of dispextN_cpu, as
+		 * disp_fe is of disp_cpu, so the processor holds the front end
+		 * and with it all three states. Its DART and mailbox hold the CPU.
+		 */
+		ext->fe = gate_ps_parent(ext->dcp);
+		if (!gate_ps_dispext(ext->fe, "fe", &ext->index))
+			return -EINVAL;
+		ext->cpu = gate_ps_parent(ext->fe);
+		if (!gate_ps_dispext(ext->cpu, "cpu", &ext->index))
+			return -EINVAL;
+		ext->sys = gate_ps_parent(ext->cpu);
+		if (!gate_ps_dispext(ext->sys, "sys", &ext->index))
+			return -EINVAL;
+	} else {
+		ext->cpu = gate_ps_parent(ext->dcp);
+		if (!gate_ps_dispext(ext->cpu, "cpu", &ext->index))
+			return -EINVAL;
+		ext->fe = gate_ps_parent(ext->cpu);
+		if (!gate_ps_dispext(ext->fe, "fe", &ext->index))
+			return -EINVAL;
+		ext->sys = gate_ps_parent(ext->fe);
+		if (!gate_ps_dispext(ext->sys, "sys", &ext->index))
+			return -EINVAL;
+	}
 	for (i = 0; i < 2; i++) {
 		domain = gate_ps_parent(i ? ext->mbox : ext->dart);
 		of_node_put(domain);
@@ -1880,14 +1897,11 @@ static bool __init gate_ext_firmware_ok(struct device_node *np)
 /* Firmware 27.2 external DCPs use an idle-only session. */
 static bool __init gate_ext_firmware_272(struct device_node *np)
 {
-	const char *uuid;
 	u32 ver[3];
 
 	return of_property_count_u32_elems(np, "apple,firmware-compat") == 3 &&
 	       !of_property_read_u32_array(np, "apple,firmware-compat", ver, 3) &&
-	       ver[0] == 27 && ver[1] == 2 && ver[2] == 0 &&
-	       !of_property_read_string(np, "apple,firmware-uuid", &uuid) &&
-	       apple_t6030_dcp_uuid_v27_2(uuid);
+	       ver[0] == 27 && ver[1] == 2 && ver[2] == 0;
 }
 
 static void __init gate_dcpext_one(struct device_node *np, const char *refuse)
@@ -2471,15 +2485,17 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 	if (!ret)
 		ret = of_changeset_update_prop_string(cs, mbox, "status", "okay");
 	/*
-	 * Enable each display crossbar. T8122 crossbars hold ps_atcN_usb (and
-	 * its parent ps_atcN_common) via runtime PM while an output is
-	 * selected; older crossbars without runtime PM keep ps_atcN_common on.
+	 * Enable each display crossbar. T8122 and T6031 crossbars hold
+	 * ps_atcN_usb (and its parent ps_atcN_common) via runtime PM while an
+	 * output is selected; older crossbars without runtime PM keep
+	 * ps_atcN_common on.
 	 */
 	for (i = 0; i < nxbar && !ret; i++) {
 		if (!gate_node_in(xbar, i, xbar[i]))
 			ret = of_changeset_update_prop_string(cs, xbar[i], "status", "okay");
 		if (!ret && !gate_node_in(common, i, common[i]) &&
 		    !of_device_is_compatible(xbar[i], "apple,t8122-display-crossbar") &&
+		    !of_device_is_compatible(xbar[i], "apple,t6031-display-crossbar") &&
 		    !of_property_read_bool(common[i], "apple,always-on"))
 			ret = of_changeset_add_prop_bool(cs, common[i], "apple,always-on");
 	}
@@ -2805,6 +2821,24 @@ static const char *const t6041_usbc_nodes[] = {
 	"/dcp@602e00000",
 };
 
+static const char *const t6041_usbc2_nodes[] = {
+	/*
+	 * Second USB-C processor (dcpext2, J773s): PMP DISPEXT2 request,
+	 * DISPEXT2 power states, DARTs, mailbox, routes, dcpext2. Shares
+	 * FAB7_SOC and the ATC0-2 crossbars with dcpext1.
+	 */
+	"/pmp-report@5003c0000/report@13",
+	"/power-management@502800000/power-controller@4e0",
+	"/power-management@502800000/power-controller@4e8",
+	"/iommu@606340000",
+	"/iommu@606300000",
+	"/mailbox@606e08000",
+	"/dcp@606e00000/typec-routes/route@0",
+	"/dcp@606e00000/typec-routes/route@1",
+	"/dcp@606e00000/typec-routes/route@2",
+	"/dcp@606e00000",
+};
+
 static bool staged_is_route_path(const char *path)
 {
 	return strstr(path, "/typec-routes/");
@@ -2876,12 +2910,13 @@ static const struct gate_staged t6041_hdmi_candidates[] = {
 	{ "/iommu@606300000", t6041_hdmi_dcpext2_nodes, ARRAY_SIZE(t6041_hdmi_dcpext2_nodes) },
 };
 
-enum { STAGED_HDMI, STAGED_USBC };
+enum { STAGED_HDMI, STAGED_USBC, STAGED_USBC2 };
 
 /* STAGED_HDMI is chosen from t6041_hdmi_candidates (or LPDPTX) in gate_t6041_staged(). */
 static struct gate_staged t6041_stages[] = {
 	[STAGED_HDMI] = { "/iommu@3a2300000", t6041_hdmi_nodes, ARRAY_SIZE(t6041_hdmi_nodes) },
 	[STAGED_USBC] = { "/iommu@602300000", t6041_usbc_nodes, ARRAY_SIZE(t6041_usbc_nodes) },
+	[STAGED_USBC2] = { "/iommu@606300000", t6041_usbc2_nodes, ARRAY_SIZE(t6041_usbc2_nodes) },
 };
 
 /*
@@ -3521,11 +3556,11 @@ static void staged_wait_for_drivers(void)
 	const char *path = NULL;
 	unsigned int tries;
 
-	for (tries = 0; tries < STAGED_DRIVER_WAIT_MS / 100; tries++) {
+	for (tries = 0; tries < STAGED_DRIVER_WAIT_MS / 10; tries++) {
 		path = staged_unbound_infra();
 		if (!path)
 			return;
-		msleep(100);
+		msleep(10);
 	}
 	staged_warn("%s has no driver after " __stringify(STAGED_DRIVER_WAIT_MS) " ms, enabling the processors anyway\n",
 		path);
@@ -3680,9 +3715,28 @@ static void __init gate_t6041_staged(void)
 	 * before anything of it is changed; a chain that is not stays as it is
 	 * and does not keep the other one off.
 	 */
-	for (i = 0; i < ARRAY_SIZE(t6041_stages); i++)
+	for (i = 0; i < ARRAY_SIZE(t6041_stages); i++) {
+		if (i == STAGED_USBC2) {
+			const char *dcp2 = t6041_stages[i].nodes[t6041_stages[i].nr - 1];
+			bool usbc2;
+
+			/*
+			 * The second USB-C chain shares FAB7_SOC and the ATC0-2
+			 * crossbars with STAGED_USBC; on boards whose dcpext2 is
+			 * wired for HDMI (J614s) or absent (J616s), leave it alone.
+			 */
+			if (!staged_stage_on(STAGED_USBC))
+				continue;
+			np = of_find_node_by_path(dcp2);
+			usbc2 = np &&
+				of_property_match_string(np, "apple,connector-type", "USB-C") >= 0;
+			of_node_put(np);
+			if (!usbc2)
+				continue;
+		}
 		if (staged_ready(&t6041_stages[i]))
 			__set_bit(i, &staged_on);
+	}
 	if (!staged_on)
 		return;
 	if (!staged_stage_on(STAGED_USBC))
@@ -4255,7 +4309,9 @@ static int __init gate_t8132_pipe(struct of_changeset *cs, struct device_node *d
 	struct device_node *nodes[NR_NODES] = {};
 	struct of_phandle_args args;
 	bool available = of_device_is_available(dcp);
-	int phy, i, j, ret = -ENODEV;
+	int phy = of_property_match_string(dcp, "phy-names", "dp-phy");
+	bool fixed_phy = !typec || phy >= 0;
+	int i, j, ret = -ENODEV;
 
 	if (!gate_t8132_v27_memory(dcp)) {
 		*reason = "no firmware memory";
@@ -4265,12 +4321,11 @@ static int __init gate_t8132_pipe(struct of_changeset *cs, struct device_node *d
 		*reason = "no firmware clocks";
 		return -ENODEV;
 	}
-	if (!typec) {
+	if (fixed_phy) {
 		if (available) {
 			*reason = "fixed-DP processor already enabled";
 			return -ENODEV;
 		}
-		phy = of_property_match_string(dcp, "phy-names", "dp-phy");
 		if (phy < 0 ||
 		    of_parse_phandle_with_args(dcp, "phys", "#phy-cells", phy, &args)) {
 			*reason = "no fixed dp-phy";
@@ -4292,7 +4347,7 @@ static int __init gate_t8132_pipe(struct of_changeset *cs, struct device_node *d
 
 	for (i = 0; i < NR_NODES; i++) {
 		/* Type-C PHYs also serve USB. Only a fixed PHY belongs to this chain. */
-		if (i == PHY && typec)
+		if (i == PHY && !fixed_phy)
 			continue;
 		if (!nodes[i]) {
 			*reason = missing_reasons[i];
@@ -4353,13 +4408,16 @@ static int __init gate_t8132_prepare(struct of_changeset *cs, struct device_node
 		return 0;
 	for_each_compatible_node_scoped(dcp, NULL, "apple,t8132-dcpext") {
 		bool typec = gate_has_typec_routes(dcp);
+		bool fixed_phy = of_property_match_string(dcp, "phy-names", "dp-phy") >= 0;
+		bool enable_typec = typec && typec_driver;
 		struct device_node *dart = NULL;
 		const char *reason = NULL;
 
-		if (!modeset || !apple_t8132_dcpext_v27_2(dcp) || (typec && !typec_driver) ||
+		if (!modeset || !apple_t8132_dcpext_v27_2(dcp) ||
+		    (typec && !fixed_phy && !typec_driver) ||
 		    (legacy && (!typec || !of_device_is_available(dcp))))
 			continue;
-		ret = gate_t8132_pipe(cs, dcp, &dart, typec, &reason);
+		ret = gate_t8132_pipe(cs, dcp, &dart, enable_typec, &reason);
 		if (ret == -ENODEV) {
 			pr_info("apple-t8132-display: incomplete handoff for %pOF (%s)\n",
 				dcp, reason ? reason : "unknown");
