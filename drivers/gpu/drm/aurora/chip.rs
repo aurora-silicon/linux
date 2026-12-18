@@ -1643,6 +1643,11 @@ impl ChipSpec {
     }
 
     #[inline]
+    pub(crate) const fn private_heap(&self) -> bool {
+        !self.is_classic_or_tier3() && !self.is_hal400()
+    }
+
+    #[inline]
     pub(crate) const fn is_classic_g15(&self) -> bool {
         matches!(self.classic_abi, ClassicWireAbi::G15)
     }
@@ -3234,9 +3239,7 @@ impl Topology {
 
         let ram = shim::sys_ram_bytes();
         t.total_system_ram = if ram != 0 { ram } else { 16u64 << 30 };
-        /* What userspace may hold that is never reclaimed, which with no idle reclaim is every
-         * user object: stock's shares of RAM, per device and per client, as its GET_PARAMS
-         * exports them for such VMs (`exported_limits`, memacct.rs:306-325). */
+        /* Fixed pins retain separate limits even when private shmem can be reclaimed. */
         t.memory_limit = crate::gem::pct_of(t.total_system_ram, crate::gem::UNRECLAIMABLE_PCT);
         t.client_memory_limit =
             crate::gem::pct_of(t.total_system_ram, crate::gem::CLIENT_UNRECLAIMABLE_PCT);

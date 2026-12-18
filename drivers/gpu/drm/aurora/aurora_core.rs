@@ -777,7 +777,7 @@ mod tests {
         for (start, pgs, prot) in [(0, 4, c_rw), (6, 2, VM_RW), (10, 2, c_ro)] {
             pt.write_user(base + start * PG, pgs * PG, prot, |i| phys(start + i as u64));
             maps.insert(base + start * PG, vm::VmMapping {
-                size: pgs * PG, bo_offset: 0, prot, single_page: false, _bo: None,
+                size: pgs * PG, bo_offset: 0, prot, single_page: false, evicted: false, _bo: None,
             });
         }
         eqs!(maps.count_overlapping_cached(base + 5 * PG, 4 * PG) => (1, false),
@@ -889,13 +889,13 @@ mod tests {
     fn test_vm_mapping_trim_and_split() {
         const PG: u64 = 0x4000;
         let mk = |size, bo_offset, single_page| vm::VmMapping {
-            size, bo_offset, prot: VM_RW, single_page, _bo: None,
+            size, bo_offset, prot: VM_RW, single_page, evicted: false, _bo: None,
         };
         let span = |m: Option<(u64, &vm::VmMapping)>| m.map(|(s, m)| (s, m.size, m.bo_offset));
         let mut maps = vm::Mappings::new();
         let mut dead: KVVec<kernel::sync::aref::ARef<gem::AuroraBo>> = KVVec::new();
         ok!(maps.reserve(8, GFP_KERNEL));
-        maps.insert(4 * PG, mk(16 * PG, 0, false));
+        maps.insert(4 * PG, vm::VmMapping { evicted: true, ..mk(16 * PG, 0, false) });
         maps.insert(24 * PG, mk(8 * PG, 0, false));
         eqs!(span(maps.find(4 * PG)) => Some((4 * PG, 16 * PG, 0)),
             span(maps.find(20 * PG - 8)) => Some((4 * PG, 16 * PG, 0)),
@@ -904,6 +904,8 @@ mod tests {
             maps.find(32 * PG).is_none(), !maps.clear(36 * PG, 4 * PG, &mut dead));
         eqs!(maps.count_overlapping(8 * PG, 4 * PG) => 1);
         checks!(maps.clear(8 * PG, 4 * PG, &mut dead));
+        checks!(ok!(maps.find(4 * PG)).1.evicted, ok!(maps.find(12 * PG)).1.evicted,
+            !ok!(maps.find(24 * PG)).1.evicted);
         eqs!(span(maps.find(4 * PG)) => Some((4 * PG, 4 * PG, 0)),
             span(maps.find(12 * PG)) => Some((12 * PG, 8 * PG, 8 * PG)),
             maps.count_overlapping(12 * PG, 16 * PG) => 2);
@@ -938,7 +940,7 @@ mod tests {
             if xorshift64(&mut seed, 3) != 0 {
                 let bo_offset = xorshift64(&mut seed, 64) * PG;
                 maps.insert(va, vm::VmMapping {
-                    size, bo_offset, prot: id, single_page: false, _bo: None,
+                    size, bo_offset, prot: id, single_page: false, evicted: false, _bo: None,
                 });
                 for p in first..first + len {
                     *ok!(model.get_mut(p as usize)) = Some((id, bo_offset + (p - first) * PG));
@@ -3777,6 +3779,48 @@ mod tests {
         eqs!(act(true, true, false, 1) => A::Done, act(true, true, false, 0) => A::Done,
             act(true, false, false, 1) => A::RetryNow, act(true, false, false, 0) => A::Kick,
             act(false, false, true, 1) => A::Kick, act(false, false, false, 1) => A::Done);
+    }
+
+    #[test] fn test_private_residency_gate() {
+        let gate = vm::Residency::new();
+        let lease = ok!(gate.enter(|| Err(EINVAL)));
+        checks!(!gate.close_idle());
+        drop(lease);
+        checks!(gate.close_idle(), gate.closed(), !gate.close_idle());
+        eqs!(gate.enter(|| Err(ENOMEM)).err() => Some(ENOMEM));
+        checks!(gate.closed());
+        let retry = ok!(gate.enter(|| { gate.reopen(); Ok(()) }));
+        checks!(!gate.closed(), !gate.close_idle());
+        drop(retry);
+        checks!(gate.close_idle());
+    }
+
+    #[test] fn test_private_memory_headroom() {
+        let gib = 1u64 << 30;
+        let ledger = gem::Ledger::new(67 * gib, 50 * gib).with_private_heap(100 * gib);
+        checks!(ledger.fits(gib, || 0), !ledger.fits(51 * gib, || 52 * gib),
+            ledger.fits(51 * gib, || 55 * gib));
+    }
+
+    #[test] fn test_private_memory_budget() {
+        use kernel::sync::Arc;
+        let ledger = ok!(Arc::new(gem::Ledger::new(67, 50).with_private_heap(104), GFP_KERNEL));
+        let a = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
+        let b = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
+        let pinned = ok!(gem::MemReservation::user_pinned(&ledger, 50, &a));
+        let private = ok!(gem::MemReservation::private(&ledger, 41, &a, 1));
+        eqs!(a.bytes() => (91, 50), a.unreclaimable() => 50,
+            gem::MemReservation::private(&ledger, 1, &b, 2).err() => Some(ENOMEM),
+            gem::MemReservation::user(&ledger, 1, &b).err() => Some(ENOMEM),
+            b.bytes() => (0, 0), b.unreclaimable() => 0);
+        private.update_held(41);
+        eqs!(ledger.device_used() => 91, a.bytes() => (91, 91));
+        private.update_held(0);
+        private.update_held(4);
+        eqs!(ledger.device_used() => 54, a.bytes() => (91, 54));
+        drop((private, pinned));
+        eqs!(a.bytes() => (0, 0), ledger.device_used() => 0);
+        drop(ok!(gem::MemReservation::private(&ledger, 91, &b, 2)));
     }
 
     #[test] fn test_mem_ledger_unreclaimable() {

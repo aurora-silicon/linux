@@ -6306,10 +6306,28 @@ impl Queue {
             sr.m5_install_end = Some(((sr.ta_item_prod, sr.fs_item_prod), rgen, shim::timer_ns()));
         }
     }
+    /// Called only with the VM closed to new submissions. A signalled fence
+    /// alone cannot distinguish a successful drain from a reset.
+    pub(crate) fn idle_for_reclaim(&self) -> bool {
+        let Some(g) = self.inner.try_lock() else { return false };
+        self.fw.is_healthy() && !self.fw.stopped()
+            && !g.destroyed && g.closed == Closed::Open && !g.kept_any()
+            && self.stamp_slot.in_flight() == 0 && self.render_stamp_slot.in_flight() == 0
+            && g.sksm_compute.as_ref().is_none_or(|c| c.is_drained() && c.pool_settled())
+            && g.sksm_render.as_ref().is_none_or(|r| r.is_drained())
+            && g.sksm_siblings.iter().all(|s| {
+                s.slot.in_flight() == 0 && s.graph.is_drained() && s.graph.pool_settled()
+            })
+            && g.render_sibling.as_ref().is_none_or(|s| {
+                s.slot.in_flight() == 0 && s.graph.is_drained()
+            })
+    }
+
     pub(crate) fn kick(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         file: &kernel::drm::File<AuroraFile>, args: &uapi::drm_aurora_kick,
     ) -> Result {
+        let _resident = self.vm.enter_gpu(ddev.as_ref().as_ref())?;
         let mut pending = self.pending_kick.lock();
         let (mut outputs, mut out) = match pending.take() {
             Some(saved) if saved.matches(args) => (
@@ -9679,6 +9697,9 @@ impl Queue {
         let Some(reg) = self.dev.registration_guard() else {
             self.cancel_backlog(ENODEV);
             return Next::Idle;
+        };
+        let Ok(_resident) = self.vm.enter_gpu(reg.as_ref().as_ref()) else {
+            return Next::Retry;
         };
         if let Some(next) = self.close_for_open_client() { return next; }
         if let Some(next) = self.settle_restart() { return next; }

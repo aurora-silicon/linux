@@ -209,12 +209,59 @@ impl Drop for QuotaClaim {
     }
 }
 
+type Queues = Arc<Mutex<KVec<Arc<Queue>>>>;
+type Candidates = Arc<Mutex<KVec<(Arc<Vm>, Queues)>>>;
+
+/// The registry is never on the submission path. Take references before visiting
+/// other clients so a slow page release does not block file or queue teardown.
+pub(crate) struct IdleVms(Candidates);
+
+impl IdleVms {
+    pub(crate) fn new() -> Result<Self> {
+        Ok(Self(Arc::pin_init(new_mutex!(KVec::new()), GFP_KERNEL)?))
+    }
+
+    fn reclaim(&self, ledger: &gem::Ledger, requester: Option<&Arc<Vm>>, incoming: u64) {
+        let mut target = ledger.scan_target(incoming);
+        if target == 0 { return; }
+        let mut snapshot = KVec::new();
+        {
+            let Some(list) = self.0.try_lock() else { return };
+            for (vm, queues) in list.iter() {
+                if requester.is_some_and(|own| Arc::ptr_eq(own, vm)) { continue; }
+                if snapshot.push((vm.clone(), queues.clone()), GFP_KERNEL).is_err() { break; }
+            }
+        }
+        for (vm, queues) in snapshot {
+            let freed = vm.reclaim_idle(|attached| {
+                let Some(qs) = queues.try_lock() else { return false };
+                let mut count = 0;
+                for q in qs.iter().filter(|q| Arc::ptr_eq(&q.vm, &vm)) {
+                    if !q.idle_for_reclaim() { return false; }
+                    count += 1;
+                }
+                // Includes queues between attachment and publication, and queues
+                // removed from the file but still draining in their destructor.
+                count == attached
+            });
+            if freed >= target { break; }
+            target -= freed;
+        }
+    }
+}
+
 /// A VM in a file's VM list. Dropping it (`VM_DESTROY` or closing the file) tells the VM that
 /// userspace can no longer reach it.
-struct UserVm(Arc<Vm>);
+struct UserVm(Arc<Vm>, Option<Candidates>);
 
 impl Drop for UserVm {
     fn drop(&mut self) {
+        if let Some(pool) = &self.1 {
+            let mut list = pool.lock();
+            if let Some(i) = list.iter().position(|(vm, _)| Arc::ptr_eq(vm, &self.0)) {
+                list.swap_remove(i);
+            }
+        }
         Vm::note_user_released(&self.0);
     }
 }
@@ -223,8 +270,7 @@ impl Drop for UserVm {
 pub(crate) struct AuroraFile {
     #[pin]
     vms: Mutex<KVec<UserVm>>,
-    #[pin]
-    queues: Mutex<KVec<Arc<Queue>>>,
+    queues: Queues,
     quota: Arc<FileQuota>,
     /// Busy time of this file's commands, from firmware ticks.
     usage: Arc<EngineTime>,
@@ -259,10 +305,11 @@ impl drm::file::DriverFile for AuroraFile {
         };
         let usage = Arc::new(EngineTime::new(), GFP_KERNEL)?;
         let mem = Arc::new(gem::FileMem::new(), GFP_KERNEL)?;
+        let queues = Arc::pin_init(new_mutex!(KVec::new()), GFP_KERNEL)?;
         KBox::pin_init(
             pin_init!(Self {
                 vms <- new_mutex!(KVec::new()),
-                queues <- new_mutex!(KVec::new()),
+                queues,
                 quota,
                 usage,
                 mem,
@@ -327,6 +374,10 @@ impl AuroraFile {
         }
         reg.topo
             .fill_device_info(reg.spec, reg.fw.fw_version(), args);
+        if reg.ledger.capacity != 0 {
+            args.memory_limit = reg.ledger.capacity;
+            args.client_memory_limit = reg.ledger.capacity;
+        }
         /* Every queue takes the hint; only SKSM queues use it (sharing WorkNodes). */
         args.feat_compat |=
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS);
@@ -477,7 +528,11 @@ impl AuroraFile {
             if vms.len() >= MAX_VMS_PER_FILE {
                 return Err(ENOSPC);
             }
-            vms.push(UserVm(vm), GFP_KERNEL)?;
+            let pool = if reg.ledger.capacity != 0 {
+                reg.idle.0.lock().push((vm.clone(), inner.queues.clone()), GFP_KERNEL)?;
+                Some(reg.idle.0.clone())
+            } else { None };
+            vms.push(UserVm(vm, pool), GFP_KERNEL)?;
         }
 
         args.vm_id = vm_id;
@@ -609,7 +664,7 @@ impl AuroraFile {
             uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP
             | uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE => {
                 let bo = AuroraBo::lookup_handle(file, op.handle)?;
-                if bo.owner_vm_id != 0 && bo.owner_vm_id != vm.id {
+                if (bo.owner_vm_id != 0 && bo.owner_vm_id != vm.id) || !bo.permits_vm(vm.uid()) {
                     return Err(EACCES);
                 }
                 if (bo.flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_USERPTR_RO) != 0
@@ -651,15 +706,21 @@ impl AuroraFile {
             None
         };
 
+        let private_uid = vm_opt.as_ref().filter(|_| vm_private && reg.ledger.capacity != 0)
+            .map(|vm| vm.uid());
         let bo = gem::create_user_bo(
             dev,
             args.size as usize,
             args.flags,
             owner_vm_id,
+            private_uid,
             &reg.ledger,
             &file.inner().mem,
         )?;
         let aligned_size = bo.size() as u64;
+        if bind_on_create {
+            reg.idle.reclaim(&reg.ledger, vm_opt.as_ref(), 0);
+        }
 
         if bind_on_create {
             if let Some(ref vm) = vm_opt {
@@ -735,6 +796,7 @@ impl AuroraFile {
             None
         };
 
+        reg.idle.reclaim(&reg.ledger, vm_opt.as_ref(), args.size);
         let bo = gem::create_userptr_bo(
             dev,
             reg.raw_dev,

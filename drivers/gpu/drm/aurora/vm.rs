@@ -660,6 +660,7 @@ pub(crate) struct VmMapping {
     pub(crate) bo_offset: u64,
     pub(crate) prot: u32,
     pub(crate) single_page: bool,
+    pub(crate) evicted: bool,
     pub(crate) _bo: Option<ARef<AuroraBo>>,
 }
 
@@ -674,6 +675,7 @@ impl VmMapping {
             },
             prot: self.prot,
             single_page: self.single_page,
+            evicted: self.evicted,
             _bo: self._bo.clone(),
         }
     }
@@ -1104,6 +1106,38 @@ impl WnTable {
 // SAFETY: the leases' pointers stay valid while held (`WnLease::completed`); the table is only
 unsafe impl Send for WnTable {}
 
+/// Submitters take a counted lease before examining a queue. The high bit
+/// closes entry until the VM lock holder has restored every displaced alias.
+/// One atomic modification order covers entry, idle selection and reopening.
+pub(crate) struct Residency(AtomicU32);
+const RESTORE: u32 = 1 << 31;
+
+pub(crate) struct GpuLease<'a>(&'a Residency);
+
+impl Drop for GpuLease<'_> {
+    fn drop(&mut self) { self.0.0.fetch_sub(1, Ordering::Release); }
+}
+
+impl Residency {
+    pub(crate) const fn new() -> Self { Self(AtomicU32::new(0)) }
+
+    pub(crate) fn close_idle(&self) -> bool {
+        self.0.compare_exchange(0, RESTORE, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    }
+
+    pub(crate) fn closed(&self) -> bool { self.0.load(Ordering::Acquire) & RESTORE != 0 }
+
+    pub(crate) fn reopen(&self) { self.0.fetch_and(!RESTORE, Ordering::Release); }
+
+    pub(crate) fn enter(&self, slow: impl FnOnce() -> Result) -> Result<GpuLease<'_>> {
+        // There can be at most one holder per running task, below PID_MAX_LIMIT.
+        let old = self.0.fetch_add(1, Ordering::Acquire);
+        let lease = GpuLease(self);
+        if old & RESTORE != 0 { slow()?; }
+        Ok(lease)
+    }
+}
+
 #[pin_data(PinnedDrop)]
 pub(crate) struct Vm {
     pub(crate) id: u32,
@@ -1126,6 +1160,9 @@ pub(crate) struct Vm {
     _vm_claim: QuotaClaim,
     owner_file: *mut bindings::drm_file,
     active_queues: AtomicU32,
+    residency: Residency,
+    last_submit: AtomicU64,
+    ledger: Arc<gem::Ledger>,
     quarantined: AtomicBool,
     asid_fence: AtomicU64,
     user_released: AtomicBool,
@@ -1255,6 +1292,9 @@ impl Vm {
                 _vm_claim: vm_claim,
                 owner_file,
                 active_queues: AtomicU32::new(0),
+                residency: Residency::new(),
+                last_submit: AtomicU64::new(0),
+                ledger: ledger.clone(),
                 quarantined: AtomicBool::new(false),
                 asid_fence: AtomicU64::new(0),
                 user_released: AtomicBool::new(false),
@@ -1356,6 +1396,87 @@ impl Vm {
         } else {
             shim::dsb_sy();
         }
+    }
+
+    /// The steady state needs no VM or device lock. If repopulation fails
+    /// (e.g. memory pressure), a retry starts at the first unfinished mapping.
+    pub(crate) fn enter_gpu(&self, dev: &Device<Bound>) -> Result<Option<GpuLease<'_>>> {
+        if self.ledger.capacity == 0 { return Ok(None); }
+        let lease = self.residency.enter(|| {
+            let mut inner = self.inner.lock();
+            if !self.residency.closed() { return Ok(()); }
+            let VmInner { pt, mappings, binding, .. } = &mut *inner;
+            let asid = binding.asid();
+            for (&va, m) in mappings.tree.iter_mut() {
+                if !m.evicted { continue; }
+                let bo = m._bo.as_ref().ok_or(EIO)?;
+                let pages = gem::bo_pages(bo, dev, m.bo_offset, m.size, m.single_page)?;
+                let mut stream = pages.stream();
+                pt.clear_range(va, m.size);
+                self.tlbi_range_or_dsb(asid, va, m.size);
+                if m.single_page {
+                    let page = stream.page(0);
+                    pt.write_user(va, m.size, m.prot, |_| page);
+                } else {
+                    pt.write_user(va, m.size, m.prot, |i| stream.page(i));
+                }
+                self.tlbi_range_or_dsb(asid, va, m.size);
+                self.ledger.restored.fetch_add(m.size, Ordering::Relaxed);
+                m.evicted = false;
+            }
+            self.residency.reopen();
+            Ok(())
+        })?;
+        self.last_submit.store(shim::timer_counter(), Ordering::Relaxed);
+        Ok(Some(lease))
+    }
+
+    /// Revoke one large object per idle VM per scan. Leave scratch PTEs so
+    /// overlapping unmaps cannot free a page table needed on the next kick.
+    pub(crate) fn reclaim_idle(&self, drained: impl FnOnce(u32) -> bool) -> u64 {
+        let Some(mut inner) = self.inner.try_lock() else { return 0 };
+        if !self.residency.close_idle() { return 0; }
+        let attached = self.active_queues.load(Ordering::Acquire);
+        // Ignore gaps between adjacent frames or inference submissions.
+        let elapsed = shim::timer_counter()
+            .saturating_sub(self.last_submit.load(Ordering::Relaxed));
+        if elapsed < shim::timer_freq() / 4
+            || !drained(attached)
+            || self.is_faulted()
+            || self.user_released.load(Ordering::Acquire)
+            || self.quarantined.load(Ordering::Acquire)
+        {
+            self.residency.reopen();
+            return 0;
+        }
+
+        let VmInner { pt, mappings, binding, .. } = &mut *inner;
+        let Some(bo) = mappings.tree.iter().filter_map(|(_, m)| m._bo.as_ref())
+            .filter(|bo| bo.size() >= 1 << 20 && bo.reclaimable(self.uid))
+            .max_by_key(|bo| bo.size()).cloned() else {
+                self.residency.reopen();
+                return 0;
+            };
+        let asid = binding.asid();
+        let rw = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
+            | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
+        for (&va, m) in mappings.tree.iter_mut() {
+            if m._bo.as_ref().is_some_and(|b| core::ptr::eq(&**b, &*bo)) {
+                pt.clear_range(va, m.size);
+                m.evicted = true;
+            }
+        }
+        let flush = || if asid != 0 { self.tlbi_bound(asid); } else { shim::dsb_sy(); };
+        flush();
+        for (&va, m) in mappings.tree.iter() {
+            if m.evicted { pt.write_user(va, m.size, rw, |_| self.scratch_page_dma); }
+        }
+        flush();
+        // SAFETY: No other VM can bind this private object. All aliases have
+        // been invalidated, and the VM lock excludes bind and restoration.
+        let freed = unsafe { gem::release_idle(&bo) };
+        self.ledger.reclaimed.fetch_add(freed, Ordering::Relaxed);
+        freed
     }
 
     pub(crate) fn attach_queue(&self, witnessed: u64, names: u64) -> Result {
@@ -1963,6 +2084,7 @@ impl Vm {
             g.mappings.clear(op.va, op.size, dropped);
             if let Some((prot, single_page)) = mapped_bo {
                 if prot & cached_bit != 0 {
+                    if let Some(bo) = bo_opt { bo.note_cached(); }
                     let op_end = op.va + op.size;
                     batch_cached = Some(match batch_cached {
                         Some((lo, hi)) => (lo.min(op.va), hi.max(op_end)),
@@ -1976,6 +2098,7 @@ impl Vm {
                         bo_offset: op.bo_offset,
                         prot,
                         single_page,
+                        evicted: false,
                         _bo: bo_opt.clone(),
                     },
                 );
