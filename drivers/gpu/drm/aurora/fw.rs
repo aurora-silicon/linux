@@ -1992,6 +1992,15 @@ impl FwPoolInner {
         core::mem::take(&mut self.cached_retained)
     }
 
+    // Leave room in the shared descriptor pool for all compute configurations.
+    pub(crate) fn reserve_render_desc(&mut self, size: usize) -> bool {
+        const COMPUTE: usize = SKSM_COMP_GRAPH_SLOTS * crate::queue::SKSM_COMP_CFG_BYTES;
+        if self.cached.desc_bytes.saturating_add(size) > FW_CACHED_DESC_MAX_BYTES - COMPUTE {
+            return false;
+        }
+        self.reserve_cached(CachedFamily::Descriptor, size)
+    }
+
     pub(crate) fn reserve_cached(&mut self, family: CachedFamily, size: usize) -> bool {
         if !self.cached.can_reserve(family, size) { return false; }
         let need = self.cached.total_objs + 1;
@@ -7496,7 +7505,14 @@ impl Firmware {
         &self, size: usize, family: CachedFamily, lower_gva: Option<u64>,
         attr_for: impl FnMut(usize) -> u64,
     ) -> Result<FwObj> {
-        if !self.pool.try_reserve_cached(family, size) {
+        // On HAL300 the only cached WC descriptors with a GPU alias are
+        // render descriptors. Compute configuration records have no alias.
+        let reserved = if self.spec.is_m5_family() && lower_gva.is_some() {
+            self.pool.inner.lock().reserve_render_desc(size.next_multiple_of(PAGE_SIZE))
+        } else {
+            self.pool.try_reserve_cached(family, size)
+        };
+        if !reserved {
             self.pool.inner.lock().stats.allocated(family, false);
             return match lower_gva {
                 Some(va) => self.alloc_fw_obj_with_lower_wc_nosync(size, va),

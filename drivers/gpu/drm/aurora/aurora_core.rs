@@ -3691,6 +3691,18 @@ mod tests {
         );
     }
 
+    #[test] fn test_m5_render_desc_budget() {
+        let mut pool = fw::FwPoolInner::default();
+        let reserved = fw::SKSM_COMP_GRAPH_SLOTS * queue::SKSM_COMP_CFG_BYTES;
+        let avail = fw::FW_CACHED_DESC_MAX_BYTES - reserved;
+        checks!(!pool.reserve_render_desc(avail + 1), pool.reserve_render_desc(avail),
+            !pool.reserve_render_desc(1));
+        for _ in 0..fw::SKSM_COMP_GRAPH_SLOTS {
+            checks!(pool.reserve_cached(CachedFamily::Descriptor, queue::SKSM_COMP_CFG_BYTES));
+        }
+        eqs!(pool.cached.desc_bytes => fw::FW_CACHED_DESC_MAX_BYTES);
+    }
+
     #[test] fn test_m5_comp_cfg_records_fw_cached() {
         use queue::{sksm_comp_cfg_at as at, CompCfgAt};
         let attr = |pte: u64| (pte >> 2) & 7;
