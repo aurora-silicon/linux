@@ -2389,6 +2389,8 @@ impl Drop for KernelMapping {
         // The range returns to the VA allocator once this mapping is gone, so no context that
         // names this root may keep a stale translation for it.
         owner.tlbi_contexts_naming_root(self.iova(), self.size());
+        // With no slot and no context naming this root, nothing above invalidated anything.
+        mem::tlbi_drain_gl2();
         drop(_mutation);
         drop(owner);
         // A live leaf remains after unmap: keep the drm_mm node.

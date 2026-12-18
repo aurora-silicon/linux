@@ -32,6 +32,7 @@ struct VmInner {
 }
 mod mem {
     pub fn sync() {}
+    pub fn tlbi_drain_gl2() {}
 }
 impl VmInner {
     fn data(&mut self) -> &mut Self {

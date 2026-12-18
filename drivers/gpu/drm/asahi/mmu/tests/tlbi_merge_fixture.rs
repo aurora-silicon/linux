@@ -37,6 +37,7 @@ mod mem {
     pub fn tlbi_range_or_asid(asid: u8, va: usize, len: usize) {
         record(Op::Range(asid, va as u64, len as u64));
     }
+    pub fn tlbi_drain_gl2() {}
     /* mem */
 }
 
