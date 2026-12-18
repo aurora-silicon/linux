@@ -237,10 +237,13 @@ impl TvbJob {
         init_was_lost(self.shared.lost_init.load(Ordering::Acquire), self.init_seq)
     }
 
-    /// Called when `run()` fails. An init carrier that published nothing lost its init.
+    /// Called when `run()` fails or the job is dropped before running. An init
+    /// carrier that published nothing lost its init; advance `lost_init`
+    /// monotonically so deferred `QueueJob::drop()` of an older failed carrier
+    /// cannot clobber a newer carrier's loss record.
     fn note_run_failed(&self) {
         if self.carries_init() && !self.published.load(Ordering::Acquire) {
-            self.shared.lost_init.store(self.seq, Ordering::Release);
+            self.shared.lost_init.fetch_max(self.seq, Ordering::AcqRel);
         }
     }
 }
@@ -1980,7 +1983,6 @@ impl Queue for Queue::ver {
                 },
                 GFP_KERNEL,
             )?;
-            job.tvb = Some(tvb.clone());
             Some(tvb)
         } else {
             None
@@ -2037,6 +2039,7 @@ impl Queue for Queue::ver {
         };
         job.frag_gate = new_frag_gate.clone();
         job.comp_gate = new_comp_gate.clone();
+        job.tvb = tvb.clone();
 
         mod_dev_dbg!(self.dev, "Queue {}: Arming job {}\n", self.inner.id, job.id);
         let mut job = job.arm();
@@ -2116,11 +2119,11 @@ impl Queue for Queue::ver {
 mod tests {
     use super::{
         aggregate_previous_status, attachment_count, build_attachments, can_submit_inline,
-        fence_status, init_was_lost, prune_tvb_uses, PublishFence, SubmitKind, TvbUse,
-        FENCE_CTX_COUNT,
+        fence_status, init_was_lost, prune_tvb_uses, PublishFence, SubmitKind, TvbJob, TvbShared,
+        TvbUse, FENCE_CTX_COUNT,
     };
     use crate::util::Reader;
-    use core::sync::atomic::{AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence, UserFence};
     use kernel::drm::sched;
     use kernel::prelude::*;
@@ -2262,6 +2265,44 @@ mod tests {
         assert!(!init_was_lost(5, 0));
         assert!(init_was_lost(5, 5));
         assert!(!init_was_lost(5, 7));
+    }
+
+    #[test]
+    fn tvb_note_run_failed_is_monotonic_on_deferred_drop() -> Result {
+        let shared = Arc::new(
+            TvbShared {
+                lost_init: AtomicU64::new(0),
+            },
+            GFP_KERNEL,
+        )?;
+        let r1 = TvbJob {
+            shared: shared.clone(),
+            seq: 1,
+            init_seq: 1,
+            published: AtomicBool::new(false),
+        };
+        let r2 = TvbJob {
+            shared: shared.clone(),
+            seq: 2,
+            init_seq: 2,
+            published: AtomicBool::new(false),
+        };
+        let r3 = TvbJob {
+            shared,
+            seq: 3,
+            init_seq: 2,
+            published: AtomicBool::new(false),
+        };
+
+        r1.note_run_failed();
+        assert!(r1.init_lost());
+        r2.note_run_failed();
+        assert!(r3.init_lost());
+
+        // Deferred QueueJob::drop() of older failed R1 must not roll lost_init back from 2 to 1.
+        r1.note_run_failed();
+        assert!(r3.init_lost());
+        Ok(())
     }
 
     #[test]
