@@ -1375,6 +1375,9 @@ pub(crate) fn rtkit_boot_with_log(
 
 static MODULE_RETAINED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Turns PMGR automatic PM on the GPU's power domain on or off. Off powers the domain up and
+/// waits for it. Process context; `EOPNOTSUPP` where PMGR does not manage automatic PM on the
+/// domain, `EBUSY` while the domain is not on.
 pub(crate) fn set_auto_pm(dev: *mut bindings::device, enable: bool) -> Result {
     if dev.is_null() {
         return Err(ENODEV);

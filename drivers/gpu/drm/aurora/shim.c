@@ -434,11 +434,10 @@ err:
 	return ERR_PTR(ret);
 }
 
+/* -EOPNOTSUPP: PMGR does not manage automatic PM on @dev's domain. */
 int aurora_shim_set_auto_pm(struct device *dev, bool enable)
 {
-	int ret = apple_pmgr_ps_set_auto_pm(dev, enable);
-
-	return ret == -EOPNOTSUPP ? 0 : ret;
+	return apple_pmgr_ps_set_auto_pm(dev, enable);
 }
 
 void aurora_shim_pm_post_fw_ready(struct aurora_pm_ctx *ctx)
