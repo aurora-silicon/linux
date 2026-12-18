@@ -689,6 +689,8 @@ static struct t6000_sleep {
 	/* T6001: the DISP2 TVM enable and the South display bridges (dispext2, dispext3) */
 	void __iomem *disp2_gate, *south_bridge[2];
 	void __iomem *sio_stop[ARRAY_SIZE(t6000_sio_stop_pa)];
+	bool sio_stop_mediated[ARRAY_SIZE(t6000_sio_stop_pa)];
+	struct apple_sleep_dart_log dart_log;
 	void __iomem *zero[T6000_ZERO_WORDS];
 	/* Where the power-state blocks start, by their enum */
 	resource_size_t block_start[T6000_BLOCKS];
@@ -1417,8 +1419,12 @@ static int t6000_sleep_map_regs(struct apple_sleep *s)
 	}
 	t->afr_gate = t6000_ioremap(s, T6000_AFR_GATE, 4);
 	t->nub_clkgen = t6000_ioremap(s, T6000_NUB_CLKGEN_PA, 4);
-	for (i = 0; i < ARRAY_SIZE(t6000_sio_stop_pa); i++)
+	for (i = 0; i < ARRAY_SIZE(t6000_sio_stop_pa); i++) {
 		t->sio_stop[i] = t6000_ioremap(s, t6000_sio_stop_pa[i], 4);
+		if (t->sio_stop[i])
+			t->sio_stop_mediated[i] =
+				apple_sleep_dart_is_mediated(t6000_sio_stop_pa[i], 4);
+	}
 	for (i = 0; i < ARRAY_SIZE(t6000_quiesce_zero_pa); i++)
 		t->zero[i] = t6000_ioremap(s, t6000_quiesce_zero_pa[i], 4);
 	for (j = 0; t->is_t6001 && j < ARRAY_SIZE(t6001_quiesce_zero_pa); j++, i++) {
@@ -2167,6 +2173,7 @@ static void t6000_sleep_undo_regs(struct apple_sleep *s)
 		writel(t->sep_pg_saved, t->sep_pg);
 		t->sep_pg_cleared = false;
 	}
+	apple_sleep_dart_report_refusals(s->dev, "t6000", &t->dart_log);
 }
 
 static bool t6000_gate_off(struct apple_sleep *s, const struct t6000_ps_word *word)
@@ -2383,8 +2390,12 @@ static void t6000_commit_late_state(struct apple_sleep *s)
 	if (!readl_poll_timeout_atomic(t->ps_east + T6000_PS_EAST_SIO_CPU, val,
 				       FIELD_GET(PS_ACTUAL, val) == 0xf, 1, 2000)) {
 		for (i = 0; i < ARRAY_SIZE(t6000_sio_stop_pa); i++)
-			if (t->sio_stop[i])
-				writel(0, t->sio_stop[i]);
+			if (t->sio_stop[i]) {
+				int rc = apple_sleep_dart_writel(t->sio_stop_mediated[i], 0,
+								 t->sio_stop[i]);
+
+				apple_sleep_dart_note_refusal(&t->dart_log, rc);
+			}
 	}
 
 	writel(0, s->ps + T6000_PS_PCIE0_REF);
@@ -2908,6 +2919,8 @@ static void t6000_sleep_finish(struct apple_sleep *s)
 {
 	struct t6000_sleep *t = &t6000_sleep;
 	unsigned int i;
+
+	apple_sleep_dart_report_refusals(s->dev, "t6000", &t->dart_log);
 
 	if (t->ptd_sleep_set) {
 		writel(t->ptd_sleep_saved, t->ptd + T6000_PTD_SLEEP);

@@ -652,6 +652,9 @@ static struct t6030_sleep {
 	void __iomem *cpm[2];
 	void __iomem *slc_multicast[2];
 	void __iomem *qblk[T6030_QBLK_COUNT];
+	bool qblk_mediated[T6030_QBLK_COUNT];
+	bool dart_sep_mediated, mtp_dart_mediated;
+	struct apple_sleep_dart_log dart_log;
 
 	bool pcie_host_owned;
 	bool mem_configured;
@@ -1538,7 +1541,8 @@ static void t6030_quiesce_run(const struct t6030_quiesce_write *w, unsigned int 
 		    skip_disp[w[i].blk - T6030_QBLK_DISP_DART0])
 			continue;
 		t6030_delay_us(w[i].delay_us);
-		writel(w[i].val, base + w[i].off);
+		apple_sleep_dart_write_log(t6030.qblk_mediated[w[i].blk], w[i].val, base,
+					   w[i].off, &t6030.dart_log);
 		readl(base + w[i].off);
 	}
 }
@@ -1822,7 +1826,8 @@ static void __iomem *t6030_map_node_name(struct apple_sleep *s, struct device_no
 	return t6030_map_node_reg(s, np, of_property_match_string(np, "reg-names", name));
 }
 
-static void __iomem *t6030_map_phandle(struct apple_sleep *s, const char *prop, int index)
+static void __iomem *t6030_map_phandle_med(struct apple_sleep *s, const char *prop,
+					   int index, bool *mediated)
 {
 	struct device_node *np = of_parse_phandle(s->dev->of_node, prop, index);
 	void __iomem *base;
@@ -1830,8 +1835,15 @@ static void __iomem *t6030_map_phandle(struct apple_sleep *s, const char *prop, 
 	if (!np)
 		return NULL;
 	base = t6030_map_node_reg(s, np, 0);
+	if (base && mediated)
+		*mediated = apple_sleep_node_is_mediated(np, 0);
 	of_node_put(np);
 	return base;
+}
+
+static void __iomem *t6030_map_phandle(struct apple_sleep *s, const char *prop, int index)
+{
+	return t6030_map_phandle_med(s, prop, index, NULL);
 }
 
 /* The NCO block, shared with its clock driver: mapped, not requested. */
@@ -2089,8 +2101,8 @@ static int t6030_sleep_map_regs(struct apple_sleep *s)
 	t6030.pmp_mbox = t6030_map_node_name(s, np, "pmp-mbox");
 	t6030.mca_switch = t6030_map_node_name(s, np, "mca-switch");
 	t6030.nco = t6030_map_nco(s);
-	t6030.dart_sep = t6030_map_phandle(s, "apple,sep-dart", 0);
-	t6030.mtp_dart = t6030_map_phandle(s, "apple,mtp-dart", 0);
+	t6030.dart_sep = t6030_map_phandle_med(s, "apple,sep-dart", 0, &t6030.dart_sep_mediated);
+	t6030.mtp_dart = t6030_map_phandle_med(s, "apple,mtp-dart", 0, &t6030.mtp_dart_mediated);
 	t6030.i2c6 = t6030_map_phandle(s, "apple,i2c6", 0);
 	t6030.qblk[T6030_QBLK_PINCTRL] = t6030_map_phandle(s, "apple,pinctrl", 0);
 	t6030.qblk[T6030_QBLK_PWRGATE] = s->pwrgate;
@@ -2098,9 +2110,14 @@ static int t6030_sleep_map_regs(struct apple_sleep *s)
 	static_assert(T6030_QBLK_DISP_DART2 - T6030_QBLK_DISP_DART0 == 2);
 	for (i = 0; i < 3; i++)
 		t6030.qblk[T6030_QBLK_DISP_DART0 + i] =
-			t6030_map_phandle(s, "apple,display-darts", i);
-	t6030.qblk[T6030_QBLK_PCIE_DART0] = t6030_map_phandle(s, "apple,pcie-darts", 0);
-	t6030.qblk[T6030_QBLK_PCIE_DART1] = t6030_map_phandle(s, "apple,pcie-darts", 1);
+			t6030_map_phandle_med(s, "apple,display-darts", i,
+					      &t6030.qblk_mediated[T6030_QBLK_DISP_DART0 + i]);
+	t6030.qblk[T6030_QBLK_PCIE_DART0] =
+		t6030_map_phandle_med(s, "apple,pcie-darts", 0,
+				      &t6030.qblk_mediated[T6030_QBLK_PCIE_DART0]);
+	t6030.qblk[T6030_QBLK_PCIE_DART1] =
+		t6030_map_phandle_med(s, "apple,pcie-darts", 1,
+				      &t6030.qblk_mediated[T6030_QBLK_PCIE_DART1]);
 
 	{
 		u64 hid4 = t6030_dc_unblock();
@@ -2253,12 +2270,15 @@ static void t6030_sleep_before_enclave(struct apple_sleep *s)
 	t6030.dart_sep_err_mask_saved = readl(d + T6030_DART_ERROR_MASK);
 	t6030.dart_sep_704_saved = readl(d + T6030_DART_704);
 	t6030.dart_sep_staged = true;
-	writel(0xffffffff, d + T6030_DART_ERROR_MASK);
+	apple_sleep_dart_write_log(t6030.dart_sep_mediated, 0xffffffff, d,
+				   T6030_DART_ERROR_MASK, &t6030.dart_log);
 	readl(d + T6030_DART_ERROR_MASK);
 	readl(d + T6030_DART_ERROR);
-	writel(T6030_DART_SEP_ERROR_CLEAR, d + T6030_DART_ERROR);
+	apple_sleep_dart_write_log(t6030.dart_sep_mediated, T6030_DART_SEP_ERROR_CLEAR, d,
+				   T6030_DART_ERROR, &t6030.dart_log);
 	readl(d + T6030_DART_ERROR);
-	writel(0xffffffff, d + T6030_DART_704);
+	apple_sleep_dart_write_log(t6030.dart_sep_mediated, 0xffffffff, d,
+				   T6030_DART_704, &t6030.dart_log);
 	readl(d + T6030_DART_704);
 }
 
@@ -2333,10 +2353,13 @@ static void t6030_sleep_undo_regs(struct apple_sleep *s)
 		t6030.ptd_sleep_ctrl_staged = false;
 	}
 	if (t6030.dart_sep_staged && t6030.dart_sep) {
-		writel(t6030.dart_sep_err_mask_saved, t6030.dart_sep + T6030_DART_ERROR_MASK);
-		writel(t6030.dart_sep_704_saved, t6030.dart_sep + T6030_DART_704);
+		apple_sleep_dart_write_log(t6030.dart_sep_mediated, t6030.dart_sep_err_mask_saved,
+					   t6030.dart_sep, T6030_DART_ERROR_MASK, &t6030.dart_log);
+		apple_sleep_dart_write_log(t6030.dart_sep_mediated, t6030.dart_sep_704_saved,
+					   t6030.dart_sep, T6030_DART_704, &t6030.dart_log);
 		t6030.dart_sep_staged = false;
 	}
+	apple_sleep_dart_report_refusals(s->dev, "t6030", &t6030.dart_log);
 	t6030_ps_undo_display_off(s);
 	t6030.pcie_host_owned = false;
 }
@@ -2502,11 +2525,14 @@ static void t6030_mtp_dart_quiet(void)
 
 	if (!d)
 		return;
-	writel(0xffffffff, d + T6030_DART_ERROR_MASK);
+	apple_sleep_dart_write_log(t6030.mtp_dart_mediated, 0xffffffff, d,
+				   T6030_DART_ERROR_MASK, &t6030.dart_log);
 	readl(d + T6030_DART_ERROR_MASK);
 	readl(d + T6030_DART_ERROR);
-	writel(T6030_DART_MTP_ERROR_CLEAR, d + T6030_DART_ERROR);
-	writel(0xffffffff, d + T6030_DART_704);
+	apple_sleep_dart_write_log(t6030.mtp_dart_mediated, T6030_DART_MTP_ERROR_CLEAR, d,
+				   T6030_DART_ERROR, &t6030.dart_log);
+	apple_sleep_dart_write_log(t6030.mtp_dart_mediated, 0xffffffff, d,
+				   T6030_DART_704, &t6030.dart_log);
 	readl(d + T6030_DART_704);
 }
 
@@ -3262,6 +3288,7 @@ static void t6030_sleep_wake(struct apple_sleep *s)
 	t6030.ptd_sleep_ctrl_staged = false;
 	t6030.dart_sep_staged = false;
 	t6030.pcie_host_owned = false;
+	apple_sleep_dart_report_refusals(s->dev, "t6030", &t6030.dart_log);
 
 	apple_sleep_set_wd2(s, WDT_SUSPEND_SECS);
 	t6030_sleep_wake_check_ps(s, "at the end");
