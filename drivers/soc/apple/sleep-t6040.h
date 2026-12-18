@@ -1623,7 +1623,7 @@ static void t6040_gp_pcie_clk(struct t6040_sleep *s)
 			udelay(1);
 		}
 		writel(readl(phy) | (cfg & (APCIE_PORT_PHY_EN0 | APCIE_PORT_PHY_EN1)), phy);
-		writel(readl(phy) | (cfg & APCIE_PORT_PHY_REFCLKCGEN), phy);
+		writel(readl(phy) | (cfg & APCIE_PORT_PHY_LINK), phy);
 		writel((readl(port + APCIE_PORT_APPCLK) & ~appclk) | (app & appclk),
 		       port + APCIE_PORT_APPCLK);
 		/*
