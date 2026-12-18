@@ -292,16 +292,36 @@ impl Backend {
             || firmware.queues.admission.spared_quarantined(self.owner))
     }
 
-    /// The deadline of the wait `clock` measures (WaitClock::deadline).
-    fn wait_deadline(&self, clock: &mut WaitClock, bound_ns: u64) -> Result<u64> {
+    /// The deadline of the wait `clock` measures (WaitClock::deadline): PUBLICATION_WAIT_NS.
+    ///
+    /// A publication still waiting after one poll is how a starved client (a compositor
+    /// whose frames stop) looks from here: name the wait `why`, once per wait.
+    fn wait_deadline(&self, clock: &mut WaitClock, why: &'static str) -> Result<u64> {
         let recovering = self.waiting_for_recovery()?;
-        Ok(clock.deadline(super::super::now_ns(), recovering, bound_ns))
+        let now = super::super::now_ns();
+        let deadline = clock.deadline(now, recovering, PUBLICATION_WAIT_NS);
+        if let Some(elapsed) = clock.crossed(now, LONG_WAIT_NS) {
+            let n = LONG_WAITS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 16 || n.is_power_of_two() {
+                pr_info!(
+                    "G17 render wait '{}' past {} ms: owner {} context {} recovering {} (long wait {})\n",
+                    why,
+                    elapsed / 1_000_000,
+                    self.owner,
+                    self.context.id(),
+                    recovering,
+                    n
+                );
+            }
+        }
+        Ok(deadline)
     }
 
     /// A pair is borrowed, still settling, waiting for firmware room or for the
     /// release of the scheduler it last ran for. Every pair return, retirement
     /// and teardown step signals the render domain, and each event pass does
-    /// while a publisher waits; the deadline is only the failure bound.
+    /// while a publisher waits; the deadline is only the failure bound. A pair settles
+    /// behind other clients' work, so the bound is that of a capacity wait.
     fn wait_render_busy(
         &self,
         clock: &mut WaitClock,
@@ -309,22 +329,22 @@ impl Backend {
         sleep: bool,
         packet: &Packet,
     ) -> Result {
-        self.wait_render_retirement(clock, observed, sleep, packet, super::super::WORK_RING_WAIT_NS)
+        self.wait_render_retirement(clock, observed, sleep, packet, "busy pair")
     }
 
-    /// [`Self::wait_render_busy`] bounded at `bound_ns`.
+    /// [`Self::wait_render_busy`], named `why` when it runs long.
     fn wait_render_retirement(
         &self,
         clock: &mut WaitClock,
         observed: &mut Option<u64>,
         sleep: bool,
         packet: &Packet,
-        bound_ns: u64,
+        why: &'static str,
     ) -> Result {
         if !sleep {
             return Err(FALLBACK);
         }
-        let deadline = self.wait_deadline(clock, bound_ns)?;
+        let deadline = self.wait_deadline(clock, why)?;
         // Sample, then retry once: only a refusal after the sample waits.
         let Some(sample) = observed.take() else {
             *observed = Some(self.shared.renders.observe());
@@ -348,7 +368,7 @@ impl Backend {
         if !sleep {
             return Err(FALLBACK);
         }
-        let deadline = self.wait_deadline(clock, crate::g17::preparation::QUEUE_WAIT_NS)?;
+        let deadline = self.wait_deadline(clock, "compute dependency")?;
         // Sample, then retry once: only a refusal after the sample waits.
         let Some(sample) = observed.take() else {
             *observed = Some(self.shared.progress.observe());
@@ -392,7 +412,7 @@ impl Backend {
         // longer than one poll under concurrent clients: wait as long as a compute queue
         // waits for capacity (and a render channel for its retirement).
         let remaining = self
-            .wait_deadline(clock, crate::g17::preparation::QUEUE_WAIT_NS)?
+            .wait_deadline(clock, "render capacity")?
             .saturating_sub(started);
         if remaining == 0 {
             return Err(EBUSY);
@@ -492,7 +512,7 @@ impl Backend {
             if !sleep {
                 return Err(FALLBACK);
             }
-            let deadline = self.wait_deadline(clock, crate::g17::preparation::QUEUE_WAIT_NS)?;
+            let deadline = self.wait_deadline(clock, "unpublished sources")?;
             self.shared.queue_events();
             self.wait_domain(&self.shared.progress, observed, deadline, packet)?;
         }
@@ -604,8 +624,7 @@ impl Backend {
                     };
                     match states.take() {
                         Some((prev, sample)) if prev == busy => {
-                            let deadline = self
-                                .wait_deadline(&mut state_clock, super::super::WORK_RING_WAIT_NS)?;
+                            let deadline = self.wait_deadline(&mut state_clock, "work state")?;
                             self.wait_domain(domain, sample, deadline, packet)?
                         }
                         _ => states = Some((busy, domain.observe())),
@@ -642,7 +661,7 @@ impl Backend {
                     // once its publications retire. Like a compute queue, it frees only as this
                     // context's earlier work retires, so wait as long.
                     self.wait_render_retirement(&mut channel, &mut seen, sleep, packet,
-                        crate::g17::preparation::QUEUE_WAIT_NS)?;
+                        "render channel")?;
                 }
                 Err(error) if !packet.is_published() && error == ENOSPC => {
                     self.wait_render_capacity(&mut seen, &mut capacity, sleep)?;
@@ -680,11 +699,12 @@ impl Backend {
                             .wait_closure(gate, since.saturating_add(recovery_wait_ns()))?;
                     } else if let Some((domain, observed)) = outer_wait.take() {
                         // No unclaimed room on the shared work ring: consumption or a
-                        // returned claim frees it.
+                        // returned claim frees it, which other clients' work holds for
+                        // longer than one poll.
                         if !sleep {
                             return Err(FALLBACK);
                         }
-                        let deadline = self.wait_deadline(&mut busy, super::super::WORK_RING_WAIT_NS)?;
+                        let deadline = self.wait_deadline(&mut busy, "shared work ring")?;
                         self.shared.queue_events();
                         self.wait_domain(&domain, observed, deadline, packet)?;
                     } else if error == EBUSY {
@@ -1285,6 +1305,18 @@ fn recovery_wait_ns() -> u64 {
     u64::from(crate::g17::timeout::RECOVERY_WAIT_MS) * 1_000_000
 }
 
+/// The bound of every wait a render publication makes for room that other clients hold
+/// (a pair, the work state, the shared work ring, a render channel, capacity, a compute
+/// dependency). Its expiry fails the publication with ETIMEDOUT, which latches the whole VM
+/// as lost, and a client's submit failure is fatal to it: a compositor whose frame waited out
+/// one watchdog poll behind other clients lost its device. The bound is a capacity wait's.
+const PUBLICATION_WAIT_NS: u64 = crate::g17::preparation::QUEUE_WAIT_NS;
+
+/// How long a render publication waits before `wait_deadline` names the wait: one poll.
+const LONG_WAIT_NS: u64 = crate::g17::job::TIMEOUT_MS as u64 * 1_000_000;
+/// Long render waits reported so far (`wait_deadline`), for rate limiting.
+static LONG_WAITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// First pause of a render capacity wait (WaitClock::pause_ns).
 const CAPACITY_PAUSE_MIN_NS: u64 = 50_000;
 /// Longest pause of a render capacity wait: a 2 s wait makes at most about
@@ -1300,6 +1332,8 @@ struct WaitClock {
     pauses: u32,
     /// The immediate retry after a reclaim is used up until the next pause.
     retried: bool,
+    /// The wait was reported long (crossed).
+    reported: bool,
 }
 
 impl WaitClock {
@@ -1312,6 +1346,17 @@ impl WaitClock {
         first
             .saturating_add(recovery_wait_ns())
             .min(self.calm.saturating_add(bound_ns))
+    }
+
+    /// The time waited, the first time a call at `now` finds the wait at least `after_ns`
+    /// old; `None` before that and on every later call.
+    fn crossed(&mut self, now: u64, after_ns: u64) -> Option<u64> {
+        let elapsed = now.saturating_sub(self.first?);
+        if self.reported || elapsed < after_ns {
+            return None;
+        }
+        self.reported = true;
+        Some(elapsed)
     }
 
     /// Whether a refusal after a reclaim that returned something retries at
@@ -1360,6 +1405,24 @@ mod tests {
         clock.deadline(100, true, BOUND);
         let limit = 100 + recovery_wait_ns();
         assert_eq!(clock.deadline(limit - 1, true, BOUND), limit);
+    }
+
+    #[test]
+    fn a_publication_wait_outlasts_the_poll_that_failed_a_compositor() {
+        let poll = LONG_WAIT_NS;
+        let mut clock = WaitClock::default();
+        let deadline = clock.deadline(0, false, PUBLICATION_WAIT_NS);
+        assert!(deadline >= 10 * poll, "{deadline} ns");
+    }
+
+    #[test]
+    fn a_long_wait_is_reported_once_past_the_threshold() {
+        let mut clock = WaitClock::default();
+        assert_eq!(clock.crossed(100, 50), None, "a wait that has not begun");
+        clock.deadline(100, false, BOUND);
+        assert_eq!(clock.crossed(149, 50), None);
+        assert_eq!(clock.crossed(160, 50), Some(60));
+        assert_eq!(clock.crossed(500, 50), None, "reported once per wait");
     }
 
     #[test]
