@@ -433,7 +433,7 @@
 	peripheral_clocks: clocks {
 		compatible = "apple,t8132-pmgr-clocks", "apple,pmgr-clocks";
 		#clock-cells = <1>;
-		status = "disabled";
+		status = "okay";
 	};
 };
 

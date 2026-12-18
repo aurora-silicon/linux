@@ -9,6 +9,7 @@ appledrm-$(CONFIG_DRM_APPLE_CEC) += cec.o
 appledrm-$(CONFIG_DRM_APPLE_AUDIO) += audio.o
 appledrm-$(CONFIG_DRM_APPLE_AUDIO) += av.o
 appledrm-y += connector.o dcp-panel-adt.o dcp-display-metadata.o dcp-180hz.o
+appledrm-y += dcp-prc-cal.o
 appledrm-y += dcp-ddc.o
 appledrm-y += ibootep.o
 appledrm-y += iomfb_v12_3.o
@@ -52,6 +53,8 @@ appledrm-$(CONFIG_DRM_APPLE_HDCP) += dcp-hdcp.o dcp-hdcp-tx.o
 appledrm-$(CONFIG_TRACING) += trace.o
 
 obj-$(CONFIG_DRM_APPLE) += appledrm.o
+apple-dptx-aux-y := dptx-aux.o
+obj-$(CONFIG_DRM_APPLE_DPTX_AUX) += apple-dptx-aux.o
 obj-$(CONFIG_DRM_APPLE_KUNIT_TEST) += afk_test.o
 obj-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp_backlight_test.o
 obj-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp-indicator-test.o

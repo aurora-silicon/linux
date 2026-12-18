@@ -31,8 +31,8 @@ use crate::gem::{self, AuroraBo};
 use crate::shim::{self, PinnedPages};
 use crate::target::{target_arena_end, target_arena_start, VaArena};
 use crate::uat::{
-    encode_user_pte, PgTable, Uat, CONST_SCRATCH, CONST_ZERO,
-    PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RO, PTE_GPU_SHARED_RW, PTE_NG,
+    encode_user_pte, PgTable, Uat, CONST_SCRATCH, CONST_ZERO, PTE_GPU_FW_SHARED_RW,
+    PTE_GPU_FW_USER_RW, PTE_GPU_SHARED_RO, PTE_GPU_SHARED_RW, PTE_NG,
 };
 
 const DEFAULT_KERNEL_HOLE_START: u64 = 0x70_0000_0000;
@@ -262,6 +262,38 @@ struct ClassicRenderPassSlot {
     ct_meta_bytes: usize,
 }
 
+/// The firmware objects of a Classic render pool that firmware addresses directly: the UMA and
+/// PB managers and the pages, blocks, ring and counters they point to (about 100 KiB). A pair
+/// keeps them when its idle pool is trimmed and builds its next pool on them, so a manager of a
+/// pair never moves and firmware never sees a freed one. A VM's next render on the pair reseeds
+/// them in place, as a handover to another VM does.
+pub(crate) struct ClassicRenderManagers {
+    uma_aux_fw: FwObj,
+    uma_desc_fw: FwObj,
+    uma_submitted_fw: FwObj,
+    pb_pages_fw: FwObj,
+    pb_blocks_fw: FwObj,
+    pb_ring_fw: FwObj,
+    pb_counter_fw: FwObj,
+    pb_mgr_fw: FwObj,
+}
+
+impl ClassicRenderManagers {
+    fn new(fw: &Firmware) -> Result<Self> {
+        Ok(Self {
+            uma_aux_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, true)?,
+            /* Keep uma_desc_fw and pb_mgr_fw uncached: VM handover reseeds them from CPU. */
+            uma_desc_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
+            uma_submitted_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
+            pb_pages_fw: fw.alloc_fw_obj_wc_nosync(0x8000, true)?,
+            pb_blocks_fw: fw.alloc_fw_obj_wb_fw_cached_nosync(0x8000)?,
+            pb_ring_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
+            pb_counter_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
+            pb_mgr_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
+        })
+    }
+}
+
 pub(crate) struct ClassicRenderPool {
     fw: Arc<Firmware>,
     pb_heap: PinnedPages,
@@ -370,6 +402,22 @@ impl ClassicRenderPool {
 
     pub(crate) fn owner(&self) -> u64 {
         self.owner_vm_uid.load(Ordering::Acquire)
+    }
+
+    /// Frees the pool of a cached pair that no VM maps and firmware has finished with, keeping
+    /// its managers for the pair's next pool. The pass slots, PB heap and UMA pool (about
+    /// 250 MiB) reach the GPU only through the VM that holds the pair, which unmapped them
+    /// before the pair was returned; firmware reads a pass slot's scene and TPC only for a render
+    /// queued on it, and the pair came back only after its stamp slot was finished.
+    pub(crate) fn trim(pool: KBox<Self>) -> ClassicRenderManagers {
+        let Self {
+            uma_aux_fw, uma_desc_fw, uma_submitted_fw, pb_pages_fw, pb_blocks_fw, pb_ring_fw,
+            pb_counter_fw, pb_mgr_fw, ..
+        } = KBox::into_inner(pool);
+        ClassicRenderManagers {
+            uma_aux_fw, uma_desc_fw, uma_submitted_fw, pb_pages_fw, pb_blocks_fw, pb_ring_fw,
+            pb_counter_fw, pb_mgr_fw,
+        }
     }
 
     /// Zeroes any bytes dirtied by a previous clustered render on pass slot `rslot` and records
@@ -1173,7 +1221,7 @@ impl Vm {
 
         let (scratch_page_cpu, scratch_page_dma) = shim::pt_alloc(raw_dev).ok_or(ENOMEM)?;
         shim::clean_range(scratch_page_cpu, PAGE_SIZE);
-        let pt = match PgTable::new_user(raw_dev) {
+        let pt = match PgTable::new_user_with_l1(raw_dev, spec.uat_l1_entries()) {
             Ok(mut pt) => {
                 pt.native_gpu = spec.has_flag(crate::chip::CHIP_F_NATIVE_GPU_PERMS);
                 pt
@@ -1267,6 +1315,13 @@ impl Vm {
         self.target_window.lock().largest_free()
     }
 
+    /// Unique monotonic identifier of this VM (never wraps).
+    #[inline]
+    pub(crate) fn uid(&self) -> u64 {
+        self.uid
+    }
+
+    /// The ASID this VM's work runs under: stable while a queue is attached (`attach_queue`).
     #[inline]
     pub(crate) fn asid(&self) -> u32 {
         self.asid.load(Ordering::Acquire)
@@ -1439,7 +1494,7 @@ impl Vm {
 
     fn evict_if_abandoned(&self) {
         if should_evict_abandoned_vm(
-            self.spec.is_classic(),
+            self.spec.is_classic_or_tier3(),
             self.user_released.load(Ordering::Acquire),
             self.quarantined.load(Ordering::Acquire),
             self.active_queues.load(Ordering::Acquire),
@@ -1460,17 +1515,18 @@ impl Vm {
     }
 
     fn classic_render_idle(st: &VmClassicRenderState) -> bool {
+        let target = (st.pipe.submitted != 0).then_some(st.pipe.last_target);
         // SAFETY: offsets lie within `rgraph` (`CL_R_GRAPH_BYTES` = 0x9000).
         unsafe {
             let ta = st.fw.classic_qstate_idle(
                 st.pipe.rgraph.cpu.add(CL_R_TA_QSTATE_OFF),
                 st.pipe.rgraph.cpu.add(CL_R_TA_USER_STAMP_OFF),
-                st.pipe.last_target,
+                target,
             );
             let fs = st.fw.classic_qstate_idle(
                 st.pipe.rgraph.cpu.add(CL_R_FS_QSTATE_OFF),
                 st.pipe.rgraph.cpu.add(CL_R_FS_USER_STAMP_OFF),
-                st.pipe.last_target,
+                target,
             );
             ta && fs
         }
@@ -1600,7 +1656,7 @@ impl Vm {
         if !spec.is_m5_family() && va < DEFAULT_KERNEL_HOLE_END && end > DEFAULT_KERNEL_HOLE_START {
             return true;
         }
-        if !spec.is_classic()
+        if !spec.is_classic_or_tier3()
             && va < target_arena_end(spec.is_m5_family(), spec.is_g17p_silicon())
             && end > SKSM_COMPACT_RESV_START
         {
@@ -2656,7 +2712,10 @@ impl Vm {
             }
         };
         if st.pipe.pool.is_none() {
-            match Self::create_classic_render_pool(ddev, fw, self.spec, st.pipe.pair_id) {
+            let pair_id = st.pipe.pair_id;
+            match Self::create_classic_render_pool(
+                ddev, fw, self.spec, pair_id, &mut st.pipe.managers,
+            ) {
                 Ok(pool) => st.pipe.pool = Some(pool),
                 Err(e) => return (Some(st), Err(e)),
             }
@@ -2765,7 +2824,8 @@ impl Vm {
     }
 
     fn classic_pass_slot_retired(pipe: &ClassicRenderPipe, rslot: usize) -> bool {
-        let target = pipe.slot_target[rslot];
+        // The stamp wraps through zero, which still names a live pass.
+        let Some(target) = pipe.slot_target[rslot] else { return true };
         let rg = pipe.rgraph.cpu;
         // SAFETY: offsets lie within `rgraph` (`CL_R_GRAPH_BYTES`).
         let (ta_st, fs_st, ta_rd, fs_rd) = unsafe {
@@ -2833,8 +2893,7 @@ impl Vm {
             let rslot = (st.pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
             let same_gen = rp.last_reset_gen.load(Ordering::Acquire) == fw.reset_generation();
             let busy = same_gen
-                && ((st.pipe.slot_target[rslot] != 0
-                    && !Self::classic_pass_slot_retired(&st.pipe, rslot))
+                && (!Self::classic_pass_slot_retired(&st.pipe, rslot)
                     || (st.pipe.registered && !Self::classic_ring_has_room(&st.pipe)));
             if !busy {
                 let prepared_rgen = Self::classic_render_prepare(rp)?;
@@ -3079,7 +3138,7 @@ impl Vm {
 
     fn create_classic_render_pool(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>, fw: &Arc<Firmware>,
-        spec: &'static ChipSpec, pair_id: u32,
+        spec: &'static ChipSpec, pair_id: u32, managers: &mut Option<ClassicRenderManagers>,
     ) -> Result<KBox<ClassicRenderPool>> {
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
 
@@ -3116,16 +3175,6 @@ impl Vm {
         let uma_pool = PinnedPages::new(dev, COMPUTE_POOL_BYTES)?;
         let uma_state = PinnedPages::new(dev, COMPUTE_STATE_BYTES)?;
         let uma_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
-
-        let uma_aux_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, true)?;
-        /* Keep uma_desc_fw and pb_mgr_fw uncached: VM handover reseeds them from CPU. */
-        let uma_desc_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
-        let uma_submitted_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
-        let pb_pages_fw = fw.alloc_fw_obj_wc_nosync(0x8000, true)?;
-        let pb_blocks_fw = fw.alloc_fw_obj_wb_fw_cached_nosync(0x8000)?;
-        let pb_ring_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
-        let pb_counter_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
-        let pb_mgr_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
 
         let mut slots: KVec<ClassicRenderPassSlot> =
             KVec::with_capacity(CLASSIC_RENDER_SLOTS, GFP_KERNEL)?;
@@ -3202,38 +3251,46 @@ impl Vm {
             )?;
         }
 
+        let pool = KBox::<ClassicRenderPool>::new_uninit(GFP_KERNEL)?;
+        let ClassicRenderManagers {
+            uma_aux_fw, uma_desc_fw, uma_submitted_fw, pb_pages_fw, pb_blocks_fw, pb_ring_fw,
+            pb_counter_fw, pb_mgr_fw,
+        } = match managers.take() {
+            Some(kept) => kept,
+            None => ClassicRenderManagers::new(fw)?,
+        };
         fw.sync_and_tlbi_fw();
 
-        let pool = KBox::new(
-            ClassicRenderPool {
-                fw: fw.clone(),
-                pb_heap,
-                uma_pool,
-                uma_state,
-                uma_list,
-                uma_aux_fw,
-                uma_desc_fw,
-                uma_submitted_fw,
-                pb_pages_fw,
-                pb_blocks_fw,
-                pb_ring_fw,
-                pb_counter_fw,
-                pb_mgr_fw,
-                parameter_id: param_id,
-                is_g15_abi,
-                uma_submitted: AtomicU64::new(0),
-                last_reset_gen: AtomicU64::new(fw.reset_generation()),
-                scrubbed_rgen: AtomicU64::new(fw.reset_generation()),
-                last_vm_id: AtomicU32::new(0),
-                owner_vm_uid: AtomicU64::new(0),
-                ct,
-                ct_meta_dirty: [const { AtomicU64::new(0) }; CLASSIC_RENDER_SLOTS],
-                slots,
-                _charge: charge,
-            },
-            GFP_KERNEL,
-        )?;
-        Self::init_classic_render_allocators(&pool)?;
+        let pool = pool.write(ClassicRenderPool {
+            fw: fw.clone(),
+            pb_heap,
+            uma_pool,
+            uma_state,
+            uma_list,
+            uma_aux_fw,
+            uma_desc_fw,
+            uma_submitted_fw,
+            pb_pages_fw,
+            pb_blocks_fw,
+            pb_ring_fw,
+            pb_counter_fw,
+            pb_mgr_fw,
+            parameter_id: param_id,
+            is_g15_abi,
+            uma_submitted: AtomicU64::new(0),
+            last_reset_gen: AtomicU64::new(fw.reset_generation()),
+            scrubbed_rgen: AtomicU64::new(fw.reset_generation()),
+            last_vm_id: AtomicU32::new(0),
+            owner_vm_uid: AtomicU64::new(0),
+            ct,
+            ct_meta_dirty: [const { AtomicU64::new(0) }; CLASSIC_RENDER_SLOTS],
+            slots,
+            _charge: charge,
+        });
+        if let Err(e) = Self::init_classic_render_allocators(&pool) {
+            *managers = Some(ClassicRenderPool::trim(pool));
+            return Err(e);
+        }
         Ok(pool)
     }
 
@@ -3262,6 +3319,13 @@ impl Vm {
         self.map_internal_pages_with_prot(gva, pages, PTE_GPU_FW_SHARED_RW | PTE_NG)
     }
 
+    /// Map non-contiguous DMA pages into this VM's user TTB0 aperture (FW+GPU RW, non-global).
+    pub(crate) fn map_internal_fw_user_pages(&self, gva: u64, pages: &[u64]) -> Result {
+        self.map_internal_pages_with_prot(gva, pages, PTE_GPU_FW_USER_RW)
+    }
+
+    /// Unmap internal driver VA ranges from this VM with one coalesced ASID TLBI
+    /// and reclaim emptied L3 tables strictly after invalidation.
     pub(crate) fn unmap_internal_ranges(&self, ranges: &[(u64, u64)]) {
         let mut freed_l3: KVec<(*mut u8, u64)>;
         let mut any = false;

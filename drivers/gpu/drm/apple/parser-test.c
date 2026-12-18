@@ -1913,6 +1913,54 @@ static void parser_panel_color_target(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, raw->gamma, 0xff);
 }
 
+/* parse_display_attributes()'s backlight range in whole nits. */
+static void parser_display_backlight(struct kunit *test)
+{
+	struct parser_blob *blob = kunit_kzalloc(test, sizeof(*blob), GFP_KERNEL);
+	struct dcp_display_backlight bl;
+	struct dcp_parse_ctx ctx;
+	int width_mm, height_mm;
+	bool control;
+	u32 min, max;
+
+	/* A Studio Display: 4 to 600 nits, as the M4 outputs read it. */
+	KUNIT_ASSERT_NOT_NULL(test, blob);
+	put_unaligned_le32(0xd3, blob->data);
+	blob->size = 4;
+	blob_tag(blob, 1, 4);
+	blob_int(blob, "MaxHorizontalImageSize", 60);
+	blob_bool(blob, "SupportsBacklightControl", true);
+	blob_int(blob, "BacklightLuminanceMin", 0x40000);
+	blob_int(blob, "BacklightLuminanceMax", 0x2580000);
+	KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
+	KUNIT_ASSERT_EQ(test, parse_display_attributes(&ctx, &width_mm, &height_mm, &control,
+						       &min, &max), 0);
+	bl = dcp_display_backlight_nits(control, min, max);
+	KUNIT_EXPECT_EQ(test, bl.min_nits, 4U);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 600U);
+	/* Rounded inwards, without overflow at the top of the range. */
+	bl = dcp_display_backlight_nits(true, 0x8000, 0x2588000);
+	KUNIT_EXPECT_EQ(test, bl.min_nits, 1U);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 600U);
+	bl = dcp_display_backlight_nits(true, U32_MAX - 1, U32_MAX);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 0U);
+	bl = dcp_display_backlight_nits(true, 0x10000, U32_MAX);
+	KUNIT_EXPECT_EQ(test, bl.min_nits, 1U);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 0xffffU);
+	/* No backlight without control of it, or without a range. */
+	bl = dcp_display_backlight_nits(false, 0x40000, 0x2580000);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 0U);
+	bl = dcp_display_backlight_nits(true, 0, 0);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 0U);
+	bl = dcp_display_backlight_nits(true, 0, 0x2580000);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 0U);
+	bl = dcp_display_backlight_nits(true, 0x2580000, 0x40000);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 0U);
+	/* Nor without a whole nit between its ends. */
+	bl = dcp_display_backlight_nits(true, 0x48000, 0x4c000);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 0U);
+}
+
 /* A timing without a sync polarity, as M4 firmware gives, still describes the panel. */
 static void parser_panel_timing_polarity(struct kunit *test)
 {
@@ -3286,6 +3334,86 @@ static void parser_unsafe_preferred_usable_wins(struct kunit *test)
 	}
 }
 
+/* As iomfb.c asks it: the default is the mode marked DRM_MODE_TYPE_PREFERRED. */
+static bool parser_beyond_link(const struct dcp_display_mode *mode,
+			       bool fw27_typec)
+{
+	return dcp_mode_beyond_link(mode, mode->mode.type & DRM_MODE_TYPE_PREFERRED,
+				    fw27_typec);
+}
+
+/*
+ * A timing whose SDR elements are all unsafe is over the link: a firmware-27
+ * Type-C output does not offer it, unless it is the default.  On the Dell
+ * S2725QS catalog that leaves 3840x2160@60 (the default, though unsafe) and
+ * drops 2560x1440@120.  A timing with one safe element, or one that only
+ * needs DSC, is not over the link; nor is anything on another output.
+ */
+static void parser_unsafe_beyond_link(struct kunit *test)
+{
+	struct parser_unsafe_timing timings[] = {
+		{ 72, 16349, 1920, 2200, 88, 44, 1080, 1125, 4, 5, 120, true, false },
+		{ 50, 16598, 3840, 4400, 176, 88, 2160, 2250, 8, 10, 60, true, true },
+		{ 48, 15379, 3840, 4400, 176, 88, 2160, 2250, 8, 10, 30, false, false },
+		{ 77, 6442, 2560, 2720, 48, 32, 1440, 1525, 3, 5, 120, false, true },
+		/* Unsafe and DSC required: still only unsafe elements. */
+		{ 78, 6441, 2560, 2720, 48, 32, 1440, 1525, 3, 5, 144, false, true, true },
+		/* Only DSC required: the firmware can compress it. */
+		{ 86, 6440, 3840, 4400, 176, 88, 2160, 2250, 8, 10, 120, false, false, true },
+		/* One unsafe element and one safe one. */
+		{ 79, 6439, 2560, 2720, 48, 32, 1440, 1525, 3, 5, 100, false, true,
+		  false, true },
+	};
+	static const bool over[] = { false, true, false, true, true, false, false };
+	struct parser_blob *blob = kunit_kzalloc(test, sizeof(*blob), GFP_KERNEL);
+	const struct dcp_display_mode *def;
+	struct dcp_display_mode *modes;
+	unsigned int count, i;
+
+	static_assert(ARRAY_SIZE(over) == ARRAY_SIZE(timings));
+	KUNIT_ASSERT_NOT_NULL(test, blob);
+	modes = parser_unsafe_modes(test, blob, timings, ARRAY_SIZE(timings),
+				    false, &count);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
+	KUNIT_ASSERT_EQ(test, count, (unsigned int)ARRAY_SIZE(timings));
+	def = parser_default_mode(modes, count);
+	KUNIT_ASSERT_NOT_NULL(test, def);
+	KUNIT_EXPECT_EQ(test, def->timing_mode_id, 50);
+	for (i = 0; i < count; i++) {
+		bool flagged = timings[i].unsafe && !timings[i].second;
+
+		KUNIT_EXPECT_EQ(test, modes[i].timing_mode_id, timings[i].id);
+		KUNIT_EXPECT_EQ(test, modes[i].sdr_link_unsafe, flagged);
+		KUNIT_EXPECT_EQ(test, parser_beyond_link(&modes[i], true),
+				over[i] && &modes[i] != def);
+		KUNIT_EXPECT_FALSE(test, parser_beyond_link(&modes[i], false));
+	}
+	/* The default keeps its timing: the unsafe 60 Hz one stays on offer. */
+	KUNIT_EXPECT_FALSE(test, parser_beyond_link(def, true));
+	kfree(modes);
+
+	/* Not preferred, 3840x2160@60 is no longer the default, and is dropped. */
+	timings[1].preferred = false;
+	modes = parser_unsafe_modes(test, blob, timings, ARRAY_SIZE(timings),
+				    false, &count);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
+	KUNIT_ASSERT_EQ(test, count, (unsigned int)ARRAY_SIZE(timings));
+	def = parser_default_mode(modes, count);
+	KUNIT_ASSERT_NOT_NULL(test, def);
+	KUNIT_EXPECT_EQ(test, def->timing_mode_id, 72);
+	KUNIT_EXPECT_TRUE(test, parser_beyond_link(&modes[1], true));
+	KUNIT_EXPECT_FALSE(test, parser_beyond_link(&modes[0], true));
+	kfree(modes);
+
+	/* The external SDR path drops unsafe-only timings itself and flags none. */
+	modes = parser_unsafe_modes(test, blob, timings, ARRAY_SIZE(timings),
+				    true, &count);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
+	for (i = 0; i < count; i++)
+		KUNIT_EXPECT_FALSE(test, modes[i].sdr_link_unsafe);
+	kfree(modes);
+}
+
 /*
  * On a DSC-capable external pipe (ctx.dsc_default), a safe DSC-required
  * native timing such as 3840x2160@120 Hz beats 3840x2160@60 Hz as the default
@@ -3391,6 +3519,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_panel_identity_stable),
 	KUNIT_CASE(parser_panel_identity),
 	KUNIT_CASE(parser_panel_color_target),
+	KUNIT_CASE(parser_display_backlight),
 	KUNIT_CASE(parser_panel_timing_polarity),
 	KUNIT_CASE(parser_edid_color_space),
 	KUNIT_CASE(parser_panel_adt_color_target),
@@ -3435,6 +3564,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_unsafe_preferred_dsc),
 	KUNIT_CASE(parser_unsafe_external_sdr),
 	KUNIT_CASE(parser_unsafe_preferred_usable_wins),
+	KUNIT_CASE(parser_unsafe_beyond_link),
 	KUNIT_CASE(parser_dsc_default_prefers_higher_refresh),
 	KUNIT_CASE(parser_resolve_phys_mode_policy),
 	KUNIT_CASE(parser_scaling_mode_mask),
