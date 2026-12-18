@@ -4306,8 +4306,11 @@ impl SksmRenderGraph {
                 fw.alloc_fw_obj_with_lower_wc_nosync(ta_kick_bytes as usize, ta_kick_gva)?;
             let fs_kick_ring =
                 fw.alloc_fw_obj_with_lower_wc_nosync(fs_kick_bytes as usize, fs_kick_gva)?;
+            // The multi-pair path has 64 descriptor slots per 32 outstanding
+            // renders. Cache only the controller alias. GPU register fetches
+            // keep the shared lower mapping and stamps live in separate pages.
             let descriptors = fw.alloc_fw_obj_with_lower_wc_fw_cached_nosync(
-                desc_bytes as usize, desc_gva, !is_m5,
+                desc_bytes as usize, desc_gva, !is_m5 || spec.render_pairs() > 1,
             )?;
             let template = if is_v26b123 || is_hal400 { None } else {
                 Some(template::TemplateSlot::new_for(is_m5)?)
