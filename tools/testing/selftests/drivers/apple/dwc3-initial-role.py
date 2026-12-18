@@ -121,7 +121,7 @@ struct dwc3_apple {
     unsigned lock;
     int state;
     void *apple_regs, *reset, *usb2_phy;
-    bool reset_pending, core_active;
+    bool reset_pending, core_active, tunnel_hibernation;
     unsigned usb2_power_off_pending, usb3_power_off_pending;
     bool idle_rpm, rpm_held, pre_core_rpm, sleep_phy_wait, sleep_syscore;
     unsigned sleep_pm_lock;
@@ -179,7 +179,7 @@ static int dwc3_apple_core_stop(struct dwc3_apple *a) { (void)a; return stop_err
 '''
     cio_defines = "\n".join(line for line in apple.splitlines()
                             if line.startswith(("#define APPLE_DWC3_",
-                                                "#define DWC3_APPLE_T8140_PWRDNSCALE"))) + "\n"
+                                                "#define DWC3_APPLE_HIB_PWRDNSCALE"))) + "\n"
     program = preamble.replace("struct dwc3_apple {",
                                sleep_phase + "\n" + hw_defs(apple) + "struct dwc3_apple {", 1)
     program += enum + "\n" + cio_defines + function(core,"dwc3_set_prtcap")
@@ -282,6 +282,19 @@ int main(void)
     clean(); dev.of_node="apple,t8103-dwc3"; a.hw=&dwc3_apple_t8103_hw; stall_reset=false;
     assert(!dwc3_apple_core_start(&a,DWC3_APPLE_HOST) && cio_writes==5);
     puts("ok 6 - J713 native CIO values after core admission, old and device paths preserved");
+    clean(); a.hw=&dwc3_apple_t6050_hw;
+    /* A port without power control must not even read GCTL. */
+    dwc3_apple_setup_hibernation(&a);
+    assert(!role_writes && a.dwc.gctl==0xa5a50000);
+    io_ready=true; a.tunnel_hibernation=true;
+    u32 expected=(a.dwc.gctl & ~DWC3_GCTL_PWRDNSCALE_MASK) |
+                 DWC3_GCTL_PWRDNSCALE(DWC3_APPLE_HIB_PWRDNSCALE) | DWC3_GCTL_GBLHIBERNATIONEN;
+    dwc3_apple_setup_hibernation(&a);
+    assert(role_writes==1 && a.dwc.gctl==expected);
+    clean(); io_ready=true; a.hw=&dwc3_apple_t8140_hw;
+    dwc3_apple_setup_hibernation(&a);
+    assert(role_writes==1 && a.dwc.gctl==expected);
+    puts("ok 7 - T6050 hibernation requires port support and T8140 stays enabled");
     return 0;
 }
 '''
@@ -295,13 +308,16 @@ int main(void)
     no_cio = program.replace(
         ' || dwc3_apple_host_before_core_init(appledwc, state)', '', 1)
     assert no_cio != program
-    print("TAP version 13\n1..7",flush=True)
+    no_tunnel = program.replace(" && !appledwc->tunnel_hibernation", "", 1)
+    assert no_tunnel != program
+    print("TAP version 13\n1..8",flush=True)
     resource.setrlimit(resource.RLIMIT_CORE,(0,0))
     with tempfile.TemporaryDirectory(prefix="dwc3-initial-role-") as directory:
         tmp=Path(directory)
         compiler=shlex.split(os.environ.get("HOSTCC","cc"))
         for name,text in [("production",program),("late-initial-role",late),
-                          ("missing-retry-role",retry),("missing-native-cio",no_cio)]:
+                          ("missing-retry-role",retry),("missing-native-cio",no_cio),
+                          ("missing-tunnel-hibernation",no_tunnel)]:
             c=tmp/(name+".c")
             c.write_text(text)
             binary=tmp/name
@@ -311,7 +327,7 @@ int main(void)
             result=subprocess.run([str(binary)],capture_output=name!="production")
             if name=="production": result.check_returncode()
             elif result.returncode==0: raise RuntimeError(f"negative control passed: {name}")
-        print("ok 7 - late first-role, missing retry-role and native-CIO negative controls rejected")
+        print("ok 8 - role, native CIO and tunnel hibernation negative controls rejected")
     return 0
 
 
