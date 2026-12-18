@@ -1815,6 +1815,24 @@ pub(crate) const fn g17p_tvb_auto_target(
     Some(if target > max_blocks { max_blocks } else { target })
 }
 
+/// The share of the device's grown-target arena (`Firmware::alloc_target_va`, one arena for
+/// every client) automatic heap growth leaves free, for other clients' heaps and grown targets:
+/// a quarter. It is checked before the growth allocates, so clients growing at the same time
+/// can each pass it; firmware grow requests and mesh growth are not limited by it.
+const G17P_TVB_ARENA_RESERVE_DIV: u64 = 4;
+
+/// `target` of an automatic G17P heap growth from `blocks`, cut so its extensions (`stride`
+/// bytes of VA per block) fit in the arena's largest free range (`largest_free` of
+/// `arena_bytes`) above the reserve. At most `blocks` when nothing fits.
+pub(crate) const fn g17p_tvb_host_room(
+    target: usize, blocks: usize, arena_bytes: u64, largest_free: u64, stride: u64,
+) -> usize {
+    if target <= blocks || stride == 0 { return target; }
+    let room = largest_free.saturating_sub(arena_bytes / G17P_TVB_ARENA_RESERVE_DIV) / stride;
+    let want = (target - blocks) as u64;
+    if room >= want { target } else { blocks + room as usize }
+}
+
 pub(crate) const fn tvb_auto_step(
     blocks: usize, target: usize, idle: bool, deferred: bool, admitted: bool,
 ) -> TvbStep {
@@ -10847,10 +10865,20 @@ impl Queue {
                 };
                 (target, true)
             } else {
-                let target = if mesh { G17P_MESH_TVB_BLOCKS } else if sr.is_v26b123 {
-                    return Ok(());
-                } else if let Some(target) = sr.g17p_auto_tvb_target() {
-                    target
+                let target = if mesh { G17P_MESH_TVB_BLOCKS } else if let Some(target) =
+                    sr.g17p_auto_tvb_target() {
+                    // Automatic growth never takes the device-wide grown-target arena (every
+                    // client's heap extensions and grown targets) below its reserve.
+                    let blocks = sr.tvb_blocks + sr.tvb_growth.lock().grown;
+                    let room = g17p_tvb_host_room(
+                        target, blocks, self.fw.target_arena_bytes(),
+                        self.fw.target_arena_free(), sr.tvb_stride,
+                    );
+                    if room <= blocks {
+                        sr.tvb_deferred = Some(Instant::<Monotonic>::now());
+                        return Ok(());
+                    }
+                    room
                 } else { return Ok(()); };
                 let TvbStep::Grow { idle } = sr.tvb_growth(ddev, target, mesh) else {
                     return Ok(());

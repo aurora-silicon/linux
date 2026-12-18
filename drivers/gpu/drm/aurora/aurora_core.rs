@@ -4717,6 +4717,16 @@ mod tests {
             s(48, 144, false, false, true) => T::Grow { idle: false },
             s(48, 144, true, true, true) => T::Hold, s(48, 144, true, false, false) => T::Defer,
             s(144, 144, true, false, true) => T::Hold);
+        /* Automatic growth leaves a quarter of the grown-target arena free (160 KiB stride). */
+        let (arena, stride) = (0x3e00_0000u64, 0x28000u64);
+        let r = queue::g17p_tvb_host_room;
+        eqs!(r(1000, 48, arena, arena, stride) => 1000,
+            r(48, 48, arena, 0, stride) => 48, r(40, 48, arena, 0, stride) => 40,
+            r(1000, 48, arena, arena / 4, stride) => 48,
+            r(1000, 48, arena, arena / 4 + 10 * stride, stride) => 58,
+            r(1000, 48, arena, arena / 4 + 10 * stride - 1, stride) => 57,
+            r(6000, 48, arena, arena, stride)
+                => 48 + (arena - arena / 4) as usize / stride as usize);
     }
     #[test]
     fn test_mesh_admission_on_worker() {
