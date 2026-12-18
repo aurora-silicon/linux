@@ -619,6 +619,7 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 				cb(dcp, NULL, cookie);
 			return;
 		}
+		iomfb_present_sent_h17p(dcp, request, NULL);
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 		if (dcp->v27_a407) {
 			/* The statements below on the A407 record. */
@@ -811,6 +812,10 @@ DCP_THUNK_INOUT(dcp_pipe_cfg_414, dcpep_pipe_cfg_414, u64, u64);
 DCP_THUNK_OUT(dcp_pipe_query_478, dcpep_pipe_query_478, u32);
 DCP_THUNK_OUT(dcp_pipe_query_474, dcpep_pipe_query_474, u32);
 DCP_THUNK_IN(dcp_pipe_set_476, dcpep_pipe_set_476, u32);
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0)
+DCP_THUNK_INOUT(dcp_pipe_set_352, dcpep_pipe_set_352,
+		struct dcp_apply_property_h17p, u32);
+#endif
 #endif
 DCP_THUNK_INOUT(dcp_set_brightness_correction, iomfbep_set_brightness_correction, u32, u32);
 
@@ -1067,11 +1072,11 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 		    !iomfb_present_brightness_only_h17p(dcp) &&
 		    (DCP_FW_SWAP(dcp).swap.swap_enabled & BIT(0))) {
 			WRITE_ONCE(dcp->boot_surface_pending, false);
-			dev_info(dcp->dev, "boot scanout retired by displayed swap %u\n", id);
+			dev_dbg(dcp->dev, "boot scanout retired by displayed swap %u\n", id);
 			if (dcp->boot_scanout_reserved)
 				apple_mcc_boot_scanout_retired(dcp->dev->of_node);
 		}
-		retire = iomfb_present_complete_h17p(dcp, shown);
+		retire = iomfb_present_complete_h17p(dcp, id, shown);
 	}
 #endif
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
@@ -1479,22 +1484,21 @@ static bool dcpep_map_piodma(struct apple_dcp *dcp,
 		goto reject;
 	}
 
-#if DCP_FW_H17(DCP_FW_VER)
+	/*
+	 * Tracked on every firmware version: a buffer released, or a session
+	 * dropped after a resume from disk, must not leave its piodma
+	 * translation behind, or the next mapping at the same address fails
+	 * with -EEXIST.
+	 */
 	memdesc->piodma_mapped = true;
 
+#if DCP_FW_H17(DCP_FW_VER)
 	/* the H17P reply echoes the buffer index */
 	*resp = (struct DCP_FW_NAME(dcp_map_buf_resp)) {
 		.buffer = req->buffer,
 		.dva = memdesc->dva,
 	};
 #elif DCP_FW_DESKTOP_26(DCP_FW_VER)
-	/*
-	 * Tracked as on H17P: a buffer released, or a session dropped after a
-	 * resume from disk, must not leave its piodma translation behind, or
-	 * the next mapping at the same address fails with -EEXIST.
-	 */
-	memdesc->piodma_mapped = true;
-
 	/* the desktop 26.x reply echoes the buffer index too */
 	*resp = (struct DCP_FW_NAME(dcp_map_buf_resp)) {
 		.buffer = req->buffer,
@@ -1545,12 +1549,8 @@ static bool dcpep_unmap_piodma(struct apple_dcp *dcp,
 	memdesc = &dcp->memdesc[request->buffer];
 
 	if (!test_bit(request->buffer, dcp->memdesc_map) || !memdesc->buf ||
-	    !dcp->iommu_dom)
+	    !dcp->iommu_dom || !memdesc->piodma_mapped)
 		goto not_mapped;
-#if DCP_FW_H17(DCP_FW_VER) || DCP_FW_DESKTOP_26(DCP_FW_VER)
-	if (!memdesc->piodma_mapped)
-		goto not_mapped;
-#endif
 
 	if (memdesc->dva != request->dva) {
 		dev_warn(dcp->dev,
@@ -2808,6 +2808,17 @@ static void dcp_on_set_parameter(struct apple_dcp *dcp, void *out, void *cookie)
 }
 #endif
 
+#if !DCP_FW_DESKTOP_26(DCP_FW_VER) && DCP_FW_H17(DCP_FW_VER) && \
+	DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0)
+static void dcp_on_after_prc_enable(struct apple_dcp *dcp, void *out,
+				    void *cookie)
+{
+	if (out && !get_unaligned_le32(out))
+		WRITE_ONCE(dcp->prc_disabled_in_fw, false);
+	dcp_on_set_power_state(dcp, out, cookie);
+}
+#endif
+
 void DCP_FW_NAME(iomfb_poweron)(struct apple_dcp *dcp)
 {
 	struct dcp_wait_cookie *cookie;
@@ -2815,7 +2826,7 @@ void DCP_FW_NAME(iomfb_poweron)(struct apple_dcp *dcp)
 #if !DCP_FW_DESKTOP_26(DCP_FW_VER)
 	u32 handle;
 #endif
-	dev_info(dcp->dev, "dcp_poweron() starting\n");
+	dev_dbg(dcp->dev, "dcp_poweron() starting\n");
 	WRITE_ONCE(dcp->pipe_off, false);
 	WRITE_ONCE(dcp->pipe_off_since_start, false);
 #if DCP_FW_H17(DCP_FW_VER)
@@ -2863,7 +2874,32 @@ void DCP_FW_NAME(iomfb_poweron)(struct apple_dcp *dcp)
 		 * is a call the firmware stops answering, which wedges the
 		 * command channel and with it every later swap.
 		 */
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0)
+		{
+			u32 prop_id, val;
+
+			if (READ_ONCE(dcp->prc_cal) &&
+			    !READ_ONCE(dcp->prc_cal_uploaded))
+				dcp_v27_upload_prc_cal(dcp);
+			if (dcp_v27_prc_poweron_update(dcp, &prop_id, &val)) {
+				struct dcp_apply_property_h17p prop = {
+					.property = prop_id,
+					.value = val,
+				};
+
+				if (!val)
+					WRITE_ONCE(dcp->prc_disabled_in_fw, true);
+				dcp_pipe_set_352(dcp, false, &prop,
+						 val ? dcp_on_after_prc_enable :
+						       dcp_on_set_power_state,
+						 cookie);
+			} else {
+				dcp_on_set_power_state(dcp, NULL, cookie);
+			}
+		}
+#else
 		dcp_on_set_power_state(dcp, NULL, cookie);
+#endif
 #else
 		handle = 0;
 		dcp_set_display_device(dcp, false, &handle, dcp_on_set_power_state,
@@ -2887,7 +2923,7 @@ void DCP_FW_NAME(iomfb_poweron)(struct apple_dcp *dcp)
 	} else if (ret > 0) {
 		int msecs = jiffies_to_msecs(ret);
 		if (msecs > 6000)
-			dev_info(dcp->dev, "dcp_set_power_state_req returned, %d ms remaining\n", msecs);
+			dev_dbg(dcp->dev, "dcp_set_power_state_req returned, %d ms remaining\n", msecs);
 		else
 			dev_warn(dcp->dev, "dcp_set_power_state_req returned, %d ms remaining\n", msecs);
 	} else {
@@ -2930,13 +2966,33 @@ static void complete_set_powerstate(struct apple_dcp *dcp, void *out,
  * sent here.
  */
 enum dcp_s2r_step {
-	DCP_S2R_A414, DCP_S2R_A478, DCP_S2R_A476, DCP_S2R_A412, DCP_S2R_A473,
+	DCP_S2R_A414, DCP_S2R_A478, DCP_S2R_A476, DCP_S2R_A412,
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+	DCP_S2R_A352_PRC,
+#endif
+	DCP_S2R_A473,
 };
 
 static const u8 dcp_s2r_seq[] = {
 	DCP_S2R_A414, DCP_S2R_A478, DCP_S2R_A478, DCP_S2R_A476, DCP_S2R_A478,
-	DCP_S2R_A412, DCP_S2R_A473,
+	DCP_S2R_A412,
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+	DCP_S2R_A352_PRC,
+#endif
+	DCP_S2R_A473,
 };
+
+static void dcp_s2r_run(struct apple_dcp *dcp, void *out, void *cookie);
+
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+static void dcp_s2r_after_prc_enable(struct apple_dcp *dcp, void *out,
+				     void *cookie)
+{
+	if (out && !get_unaligned_le32(out))
+		WRITE_ONCE(dcp->prc_disabled_in_fw, false);
+	dcp_s2r_run(dcp, out, cookie);
+}
+#endif
 
 static void dcp_s2r_run(struct apple_dcp *dcp, void *out, void *cookie)
 {
@@ -2961,6 +3017,29 @@ static void dcp_s2r_run(struct apple_dcp *dcp, void *out, void *cookie)
 	case DCP_S2R_A412:
 		dcp_is_main_display(dcp, false, dcp_s2r_run, cookie);
 		break;
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+	case DCP_S2R_A352_PRC: {
+		u32 prop_id, val;
+
+		if (dcp->s2r_power_on &&
+		    dcp_v27_prc_poweron_update(dcp, &prop_id, &val)) {
+			struct dcp_apply_property_h17p prop = {
+				.property = prop_id,
+				.value = val,
+			};
+
+			if (!val)
+				WRITE_ONCE(dcp->prc_disabled_in_fw, true);
+			dcp_pipe_set_352(dcp, false, &prop,
+					 val ? dcp_s2r_after_prc_enable :
+					       dcp_s2r_run,
+					 cookie);
+			break;
+		}
+		dcp_s2r_run(dcp, NULL, cookie);
+		break;
+	}
+#endif
 	case DCP_S2R_A473: {
 		/* Measured: the state, then 00 00 00 00 00 aa aa aa. */
 		struct DCP_FW_NAME(dcp_set_power_state_req) req = {
@@ -3030,7 +3109,20 @@ int DCP_FW_NAME(iomfb_s2r_power)(struct apple_dcp *dcp, bool on, bool named_call
 
 	dcp->s2r_power_on = on;
 	dcp->s2r_power_oob = oob;
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+	{
+		u32 prop_id, val;
+
+		if (named_calls)
+			dcp->s2r_step = 0;
+		else if (on && dcp_v27_prc_poweron_update(dcp, &prop_id, &val))
+			dcp->s2r_step = ARRAY_SIZE(dcp_s2r_seq) - 2;
+		else
+			dcp->s2r_step = ARRAY_SIZE(dcp_s2r_seq) - 1;
+	}
+#else
 	dcp->s2r_step = named_calls ? 0 : ARRAY_SIZE(dcp_s2r_seq) - 1;
+#endif
 	dcp_s2r_run(dcp, NULL, cookie);
 
 	left = wait_for_completion_timeout(&cookie->done, msecs_to_jiffies(1000));
@@ -3271,8 +3363,12 @@ bool DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 	kref_get(&cookie->refcount);
 
 #if DCP_FW_H17(DCP_FW_VER)
-	if (dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G ||
-	    !dcp_has_panel(dcp))
+	/*
+	 * With the other method profiles the IOMFB queue sends the swap start
+	 * after the presents in flight, whose completions read the swap record
+	 * they sent: dcp_swap_clear_started() prepares the clear when it runs.
+	 */
+	if (dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G)
 		dcp_prepare_clear_swap(dcp, swap);
 #else
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
@@ -4021,6 +4117,9 @@ static void dcp_swap_started(struct apple_dcp *dcp, void *data, void *cookie)
 	}
 	if (!dcp_indicator_scanout_held(dcp))
 		dcp_indicator_swap_started(dcp, resp->swap_id);
+#if DCP_FW_H17(DCP_FW_VER)
+	iomfb_prepare_cursor_h17p(dcp);
+#endif
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 	if (dcp_peer_start_second(dcp, resp))
 		return;
@@ -4914,7 +5013,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	/* The connection's audio link runs through the mode set. */
 	av_audio_before_modeset(dcp);
 
-	dev_info(dcp->dev,
+	dev_dbg(dcp->dev,
 		 "set_digital_out_mode(color:%d timing:%d) " DRM_MODE_FMT "\n",
 		 mode->color_mode_id, mode->timing_mode_id,
 		 DRM_MODE_ARG(phys));
@@ -4927,7 +5026,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		cmode = &mode->sdr_rgb;
 	}
 	if (cmode)
-		dev_info(dcp->dev,
+		dev_dbg(dcp->dev,
 			"set_digital_out_mode() color mode depth:%hhu format:%u "
 			"colorimetry:%u eotf:%u range:%u vrr:%u\n", cmode->depth,
 			cmode->format, cmode->colorimetry, cmode->eotf,
@@ -5024,7 +5123,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	    !dcp_is_ext26(dcp) &&
 	    dcp->hw.iomfb_method_profile !=
 	    DCP_IOMFB_METHODS_H17P_EXTERNAL) {
-		dev_info(dcp->dev, "inheriting the bootloader's display mode (%u fixed timing(s))\n",
+		dev_dbg(dcp->dev, "inheriting the bootloader's display mode (%u fixed timing(s))\n",
 			 dcp_nr_timings(dcp));
 		complete_set_digital_out_mode(dcp, NULL, cookie);
 	} else
@@ -5062,7 +5161,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	ret = wait_for_completion_timeout(&cookie->done,
 					  msecs_to_jiffies(8500));
 
-	dev_info(dcp->dev, "set_digital_out_mode finished:%d\n", ret);
+	dev_dbg(dcp->dev, "set_digital_out_mode finished:%d\n", ret);
 	/*
 	 * Give up before the reference goes. The reply callback and this
 	 * waiter both move the stage from DCP_MODESET_WAITING, and only the
@@ -5214,7 +5313,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
  * fixed.  Sent ahead of the frame's colour updates and swap, which @next
  * continues with.  Returns true when it took over the frame.
  */
-static bool dcp_vrr_update(struct apple_dcp *dcp, struct drm_crtc_state *crtc_state,
+static bool dcp_vrr_update(struct apple_dcp *dcp, bool vrr_enabled,
 			   dcp_callback_t next)
 {
 	struct dcp_set_parameter_dcp param = {
@@ -5229,11 +5328,11 @@ static bool dcp_vrr_update(struct apple_dcp *dcp, struct drm_crtc_state *crtc_st
 
 	/* minRR (16.16 Hz), then mediaTargetRate and the fractional rate */
 	if (!dcp->vrr_enabled ||
-	    !dcp_vrr_floor_next(&dcp->vrr_floor, crtc_state->vrr_enabled,
+	    !dcp_vrr_floor_next(&dcp->vrr_floor, vrr_enabled,
 				&param.value[0]))
 		return false;
 	dev_dbg(dcp->dev, "adaptive sync minimum %#x (VRR_ENABLED %u)\n",
-		param.value[0], crtc_state->vrr_enabled);
+		param.value[0], vrr_enabled);
 	dcp_set_parameter_dcp(dcp, false, &param, next, NULL);
 	return true;
 }
@@ -5245,18 +5344,39 @@ static void dcp_matrix_then_swap(struct apple_dcp *dcp, void *out, void *cookie)
 }
 #endif
 
+#if DCP_FW_H17(DCP_FW_VER)
+/*
+ * A queued present starts after its commit's tail returned, so it reads only
+ * the copy iomfb_atomic_input_get() made of the commit.
+ */
+void DCP_FW_NAME(iomfb_flush_input)(struct apple_dcp *dcp, const struct iomfb_atomic_input *in)
+#else
 void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, struct drm_atomic_commit *commit)
+#endif
 {
+#if !DCP_FW_H17(DCP_FW_VER)
 	struct drm_plane *plane;
 	struct drm_plane_state *new_state, *old_state;
+	struct drm_crtc_state *crtc_state;
+	int plane_idx;
+#endif
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 	struct drm_framebuffer *primary_fb = NULL;
 #endif
 	struct dcp_indicator_frame *ind;
 	bool ind_clear;
-	struct drm_crtc_state *crtc_state;
 	struct DCP_FW_NAME(dcp_swap_submit_req) *req = &DCP_FW_SWAP(dcp);
-	int plane_idx, l;
+	const struct drm_display_mode *phys_mode;
+	const struct drm_color_ctm *ctm;
+	bool enable, active, planes_changed, color_mgmt_changed;
+#if DCP_VRR_LIVE
+	bool vrr_enabled;
+#endif
+	struct drm_framebuffer *fb;
+	const struct dcp_surface *surf;
+	const struct dcp_rect *src_rect, *dst_rect;
+	u64 iova;
+	int l;
 	int has_surface = 0;
 	u32 notch_y;
 
@@ -5264,7 +5384,28 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	bool update_brightness;
 #endif
 
+#if DCP_FW_H17(DCP_FW_VER)
+	phys_mode = &in->phys_mode;
+	ctm = in->has_ctm ? &in->ctm : NULL;
+	enable = in->enable;
+	active = in->active;
+#if DCP_VRR_LIVE
+	vrr_enabled = in->vrr_enabled;
+#endif
+	planes_changed = in->planes_changed;
+	color_mgmt_changed = in->color_mgmt_changed;
+#else
 	crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
+	phys_mode = dcp_crtc_phys_mode(crtc_state);
+	ctm = crtc_state->ctm ? crtc_state->ctm->data : NULL;
+	enable = crtc_state->enable;
+	active = crtc_state->active;
+#if DCP_VRR_LIVE
+	vrr_enabled = crtc_state->vrr_enabled;
+#endif
+	planes_changed = crtc_state->planes_changed;
+	color_mgmt_changed = crtc_state->color_mgmt_changed;
+#endif
 
 	/* Reset all surfaces to defaults */
 	memset(req, 0, sizeof(*req));
@@ -5297,6 +5438,20 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		dcp->surfaces_cleared = true;
 	}
 
+#if DCP_FW_H17(DCP_FW_VER)
+	for (l = 0; l < SWAP_SURFACES; l++) {
+		if (!(in->slots & BIT(l)))
+			continue;
+		req->swap.swap_enabled |= BIT(l);
+
+		fb = in->fb[l];
+		if (!fb)
+			continue;
+		surf = &in->surf[l];
+		src_rect = &in->src_rect[l];
+		dst_rect = &in->dst_rect[l];
+		iova = in->iova[l];
+#else
 	for_each_oldnew_plane_in_state(commit, plane, old_state, new_state, plane_idx) {
 		struct apple_plane_state *apple_state = to_apple_plane_state(new_state);
 		struct apple_plane *apl_plane = to_apple_plane(plane);
@@ -5310,33 +5465,40 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 
 		if (!new_state->fb || !new_state->visible)
 			continue;
+		fb = new_state->fb;
+		surf = &apple_state->surf;
+		src_rect = &apple_state->src_rect;
+		dst_rect = &apple_state->dst_rect;
+		iova = apple_state->iova;
+#endif
 		/* Never submit a surface with no translation in the scanout DART. */
-		if (dcp_fb_mirror(dcp, new_state->fb))
+		if (dcp_fb_mirror(dcp, fb))
 			continue;
 		req->surf_null[l] = false;
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+		/* The framebuffer the queued present copied (iomfb_atomic_input_get()). */
 		if (!l)
-			primary_fb = new_state->fb;
+			primary_fb = fb;
 #endif
 		has_surface = 1;
 
-		req->swap.src_rect[l] = apple_state->src_rect;
-		req->swap.dst_rect[l] = apple_state->dst_rect;
+		req->swap.src_rect[l] = *src_rect;
+		req->swap.dst_rect[l] = *dst_rect;
 
 #if !DCP_FW_H17(DCP_FW_VER) && !DCP_FW_DESKTOP_26(DCP_FW_VER)
 		req->swap.surf_ids[apl_plane->iomfb_surf] = plane->base.id;
 #endif
 
 		/* A notch-free mode is scanned out below the notch rows. */
-		notch_y = dcp_notch_offset(dcp_crtc_phys_mode(crtc_state),
+		notch_y = dcp_notch_offset(phys_mode,
 					   READ_ONCE(dcp->notch_panel_rows),
 					   dcp->notch_rows);
 		/* Published once the firmware takes the swap (dcp_swapped()). */
 		WRITE_ONCE(dcp->notch_swap_y, notch_y);
 		req->swap.dst_rect[l].y += dcp->notch_height + notch_y;
 
-		req->surf_iova[l] = apple_state->iova;
-		req->surf[l].base = apple_state->surf;
+		req->surf_iova[l] = iova;
+		req->surf[l].base = *surf;
 #if DCP_FW_H17(DCP_FW_VER)
 		req->surf[l].base.surface_id = 0;
 #endif
@@ -5348,7 +5510,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->surf[l].base.colorspace = dcp_panel_sdr_colorspace(
 			dcp->connector_type == DRM_MODE_CONNECTOR_eDP,
 			dcp->fw_compat == DCP_FIRMWARE_V_27_0,
-			new_state->fb->format->is_yuv,
+			fb->format->is_yuv,
 			req->surf[l].base.colorspace);
 
 		/*
@@ -5359,7 +5521,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		 * primaries so DCP passes them through without sRGB gamut
 		 * remapping.
 		 */
-		if (!new_state->fb->format->is_yuv) {
+		if (!fb->format->is_yuv) {
 			if (dcp->output_pq || dcp->output_edr) {
 				req->surf[l].base.colorspace = DCP_COLORSPACE_BT2020;
 				req->surf[l].base.xfer_func = DCP_XFER_FUNC_PQ;
@@ -5401,7 +5563,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #if DCP_FW_H17(DCP_FW_VER)
 		req->surf[l].base.colorspace = dcp_h17p_ext_sdr_colorspace(
 			dcp_hw_is_h17p_external(&dcp->hw),
-			new_state->fb->format->is_yuv,
+			fb->format->is_yuv,
 			req->surf[l].base.colorspace,
 			dcp->active_color.score >= 0 &&
 				dcp->active_color.colorimetry ==
@@ -5415,7 +5577,21 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	 * slot is held by the swap: the H17 scanout snapshot or the non-H17
 	 * pending image keeps the image alive until it is off the panel.
 	 */
+#if DCP_FW_H17(DCP_FW_VER)
+	{
+		struct drm_crtc_state ind_cs = {
+			.active = active,
+			.mode = in->mode,
+			.adjusted_mode = in->phys_mode,
+			.ctm = in->ctm_blob,
+			.gamma_lut = in->gamma_lut_blob,
+		};
+
+		ind = dcp_indicator_swap_frame(dcp, &ind_cs);
+	}
+#else
 	ind = dcp_indicator_swap_frame(dcp, crtc_state);
+#endif
 	/* One reference goes to the swap's holder, this one covers the fill below. */
 	if (ind)
 		drm_framebuffer_get(&ind->fb);
@@ -5438,7 +5614,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->swap.dst_rect[l] = ind->dst;
 		/* Native scanout coordinates, placed like the planes' (see above). */
 		req->swap.dst_rect[l].y += dcp->notch_height +
-			dcp_notch_offset(dcp_crtc_phys_mode(crtc_state),
+			dcp_notch_offset(phys_mode,
 					 READ_ONCE(dcp->notch_panel_rows), dcp->notch_rows);
 		req->surf_iova[l] = ind->iova;
 		req->surf[l].base = ind->surf;
@@ -5470,17 +5646,24 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->swap.swap_enabled |= BIT(0);
 #endif
 
-	if (!has_surface && !crtc_state->color_mgmt_changed) {
-		if (crtc_state->enable && crtc_state->active && !ind_clear &&
-		    !crtc_state->planes_changed && !dcp->boot_surface_pending) {
+	if (!has_surface && !color_mgmt_changed) {
+		if (enable && active && !ind_clear &&
+		    !planes_changed && !dcp->boot_surface_pending) {
 			schedule_work(&dcp->vblank_wq);
 			return;
 		}
 
-		/* Set black background */
-		req->swap.swap_enabled |= IOMFB_SET_BACKGROUND;
-		req->swap.bg_color = 0xFF000000;
-		req->clear = 1;
+		/*
+		 * Set black background, unless a surface this present leaves
+		 * alone stays on screen: with a cursor plane, hiding one plane
+		 * leaves the others shown.
+		 */
+		if (!dcp->cursor_has_surf ||
+		    !iomfb_scanout_keeps_surface_h17p(dcp, req->swap.swap_enabled)) {
+			req->swap.swap_enabled |= IOMFB_SET_BACKGROUND;
+			req->swap.bg_color = 0xFF000000;
+			req->clear = 1;
+		}
 	}
 
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
@@ -5523,9 +5706,9 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		if (req->swap.swap_enabled & BIT(0)) {
 			bool valid = !req->surf_null[0] &&
 				     iomfb_v27_idle_cache_fb_eligible(primary_fb) &&
-				     iomfb_v27_idle_cache_geom_eligible(crtc_state,
-									&req->swap.src_rect[0],
-									&req->swap.dst_rect[0]);
+				     iomfb_v27_idle_cache_modes_eligible(&in->mode, phys_mode,
+									 &req->swap.src_rect[0],
+									 &req->swap.dst_rect[0]);
 
 			iomfb_v27_idle_cache_on_present(dcp, &req->surf[0].base,
 							&req->swap.src_rect[0],
@@ -5544,7 +5727,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 						 &req->surf[0].base,
 						 &req->swap.src_rect[0],
 						 &req->swap.dst_rect[0],
-						 drm_mode_vrefresh(&crtc_state->mode),
+						 drm_mode_vrefresh(&in->mode),
 						 valid);
 		} else {
 			iomfb_v27_blm_kick(dcp);
@@ -5619,13 +5802,12 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #endif
 #endif
 
-	if (crtc_state->color_mgmt_changed) {
+	if (color_mgmt_changed) {
 		struct iomfb_set_matrix_req mat = {
 			.location = 9,
 		};
 
-		dcp_ctm_to_fw(mat.matrix, crtc_state->ctm ?
-			      crtc_state->ctm->data : NULL);
+		dcp_ctm_to_fw(mat.matrix, ctm);
 
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 		if (dcp_peer_color_v27(dcp, &mat)) {
@@ -5638,18 +5820,34 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #endif
 #if DCP_VRR_LIVE
 		dcp->vrr_matrix = mat;
-		if (dcp_vrr_update(dcp, crtc_state, dcp_matrix_then_swap))
+		if (dcp_vrr_update(dcp, vrr_enabled, dcp_matrix_then_swap))
 			return;
 #endif
 		iomfb_set_matrix(dcp, false, &mat, dcp_set_matrix_done, NULL);
 	} else {
 #if DCP_VRR_LIVE
-		if (dcp_vrr_update(dcp, crtc_state, dcp_swap_tail))
+		if (dcp_vrr_update(dcp, vrr_enabled, dcp_swap_tail))
 			return;
 #endif
 		dcp_swap_tail(dcp, NULL, NULL);
 	}
 }
+
+#if DCP_FW_H17(DCP_FW_VER)
+/* DRM took the commit: allocate nothing that can fail before it is sent. */
+void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc,
+			      struct drm_atomic_commit *commit)
+{
+	struct iomfb_atomic_input *in = &dcp->iomfb.flush_input;
+
+	if (iomfb_atomic_input_get(in, crtc, commit)) {
+		schedule_work(&dcp->vblank_wq);
+		return;
+	}
+	DCP_FW_NAME(iomfb_flush_input)(dcp, in);
+	iomfb_atomic_input_put(in);
+}
+#endif
 
 static void res_is_main_display(struct apple_dcp *dcp, void *out, void *cookie)
 {
@@ -5668,7 +5866,7 @@ static void res_is_main_display(struct apple_dcp *dcp, void *out, void *cookie)
 	 */
 	result = *(u8 *)out;
 
-	dev_info(dcp->dev, "DCP is_main_display: %d\n", result);
+	dev_dbg(dcp->dev, "DCP is_main_display: %d\n", result);
 
 	dcp->main_display = result;
 
@@ -5839,7 +6037,7 @@ static void dcp_client_open_run(struct apple_dcp *dcp, void *out, void *cookie)
 		if (dcp->a031_step < states)
 			ncookie = (void *)idx;
 		else
-			dev_info(dcp->dev, "notify clients: form %d, %u states\n",
+			dev_dbg(dcp->dev, "notify clients: form %d, %u states\n",
 				 form, states);
 
 		dcp_pipe_cfg_031(dcp, false, &cfg, next, ncookie);
@@ -5906,19 +6104,99 @@ static void dcp_started(struct apple_dcp *dcp, void *data, void *cookie)
 			.mode = 6,
 		};
 
-	dev_info(dcp->dev, "DCP booted\n");
+	dev_dbg(dcp->dev, "DCP booted\n");
 
 	iomfb_get_color_remap_mode(dcp, false, &color_remap, init_1, cookie);
 }
+
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+static void dcp_start_after_prc(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	dcp_start_signal(dcp, false, dcp_started, cookie);
+}
+
+static void dcp_start_disable_prc(struct apple_dcp *dcp)
+{
+	u32 prop_id = dcp_v27_prc_property(dcp);
+
+	if (prop_id) {
+		struct dcp_apply_property_h17p prop = {
+			.property = prop_id,
+			.value = 0,
+		};
+
+		WRITE_ONCE(dcp->prc_disabled_in_fw, true);
+		dcp_pipe_set_352(dcp, false, &prop, dcp_start_after_prc, NULL);
+		return;
+	}
+	dcp_start_signal(dcp, false, dcp_started, NULL);
+}
+
+static void dcp_start_prc_cal_cb(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	const struct dcp_prc_cal *cal = READ_ONCE(dcp->prc_cal);
+	struct dcp_iomfb_set_block_req *req = dcp->prc_start_req;
+
+	if (!out || get_unaligned_le32(out) || !cal || !req) {
+		dev_warn(dcp->dev,
+			 "panel refresh compensation calibration upload failed at step %u; falling back to disabling compensation\n",
+			 dcp->prc_start_idx);
+		dcp_start_disable_prc(dcp);
+		return;
+	}
+
+	if (dcp->prc_start_idx < cal->nr_luts) {
+		dcp_prc_cal_fill_lut_req(cal, dcp->prc_start_idx++, req);
+		dcp_push(dcp, false,
+			 &dcp->v27_methods[dcpep_v27_set_block_a119],
+			 sizeof(*req), sizeof(__le32), req,
+			 dcp_start_prc_cal_cb, NULL);
+		return;
+	}
+
+	WRITE_ONCE(dcp->prc_cal_uploaded, true);
+	WRITE_ONCE(dcp->prc_disabled_in_fw, false);
+	dev_info(dcp->dev,
+		 "uploaded panel refresh compensation calibration (%u LUTs)\n",
+		 cal->nr_luts);
+	dcp_start_signal(dcp, false, dcp_started, NULL);
+}
+
+static bool dcp_start_prc_cal_begin(struct apple_dcp *dcp)
+{
+	const struct dcp_prc_cal *cal = READ_ONCE(dcp->prc_cal);
+	struct dcp_iomfb_set_block_req *req = dcp->prc_start_req;
+
+	if (!dcp_v27_prc_cal_needed(dcp) || !cal || !req || !dcp->v27_methods ||
+	    !dcp->v27_methods[dcpep_v27_set_block_a119].tag[0])
+		return false;
+
+	dcp->prc_start_idx = 0;
+	dcp_prc_cal_fill_config_req(cal, req);
+	dcp_push(dcp, false, &dcp->v27_methods[dcpep_v27_set_block_a119],
+		 sizeof(*req), sizeof(__le32), req, dcp_start_prc_cal_cb, NULL);
+	return true;
+}
+#endif
 
 /* These sessions program the catalogue's colour ID and tag PQ surfaces. */
 static void iomfb_template_start(struct apple_dcp *dcp)
 {
 	WRITE_ONCE(dcp->panel_curve_checked, false);
+	WRITE_ONCE(dcp->prc_cal_uploaded, false);
+	WRITE_ONCE(dcp->prc_disabled_in_fw, false);
 #if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
 	dcp_v13_color_reset(dcp);
 #endif
 	WRITE_ONCE(dcp->iomfb_template_pq, true);
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+	if (dcp_start_prc_cal_begin(dcp))
+		return;
+	if (dcp_v27_idle_cache_disable_prc(dcp)) {
+		dcp_start_disable_prc(dcp);
+		return;
+	}
+#endif
 	dcp_start_signal(dcp, false, dcp_started, NULL);
 }
 
