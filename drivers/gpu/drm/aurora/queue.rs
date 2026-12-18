@@ -469,6 +469,37 @@ const RENDER_SIBLING_BACKOFF_NS: u64 = 1_000_000_000;
 /// ([`G17P_SIBLING_IDLE_NS`]) runs on one pair before it may claim one again: its renders kept
 /// to the first pair, and a rebuilt pair costs a graph and a whole render pool.
 const G17P_SIBLING_DROP_BACKOFF_NS: u64 = 4_000_000_000;
+/// Idle give-backs in a row after which the backoff stops doubling (4 s << 4 = 64 s).
+const G17P_SIBLING_DROP_BACKOFF_SHIFT_MAX: u8 = 4;
+/// Renders a G17P second pair must have taken before its idle give-back resets the backoff.
+const G17P_SIBLING_USEFUL_RENDERS: u32 = 64;
+
+/// How long a G17P queue waits before it may claim a second render pair again after the
+/// `streak`th idle give-back in a row of a second pair that took fewer than
+/// [`G17P_SIBLING_USEFUL_RENDERS`] renders: 4 s, doubling up to 64 s. A second pair that took
+/// none still cost a graph, a queue-table slot and a whole render pool.
+pub(crate) const fn g17p_sibling_drop_backoff(streak: u8) -> u64 {
+    let shift = if streak > G17P_SIBLING_DROP_BACKOFF_SHIFT_MAX {
+        G17P_SIBLING_DROP_BACKOFF_SHIFT_MAX
+    } else { streak };
+    G17P_SIBLING_DROP_BACKOFF_NS << shift
+}
+/// The idle give-back streak after a second pair that took `renders` renders was given back.
+pub(crate) const fn g17p_sibling_drop_streak(streak: u8, renders: u32) -> u8 {
+    if renders >= G17P_SIBLING_USEFUL_RENDERS { 0 } else { streak.saturating_add(1) }
+}
+
+/// Whether a G17P render placed on one pair would go to a second, idle pair if the queue held
+/// one ([`render_pair`] with that pair added): only then is a second pair worth its graph and
+/// pool. With old userspace every dependent render names every earlier one (prefix 1), so it
+/// joins the first pair ([`Queue::g17p_prefix_pair`]) unless that pair is full.
+pub(crate) fn g17p_sibling_demand(
+    pair0: (usize, u64, bool), depth: usize, join: Option<usize>, burst: impl FnOnce() -> bool,
+) -> bool {
+    let pairs = [pair0, (0, 0, false)];
+    render_pair(&pairs, depth, join, false) == 1 || (join.is_none() && burst()
+        && render_pair(&pairs, depth, join, true) == 1)
+}
 pub(crate) fn compute_kick_count(is_m5: bool, shared: u64, local: u64) -> u32 {
     (if is_m5 { shared } else { local }) as u32
 }
@@ -1526,6 +1557,10 @@ pub(crate) struct G17pPairStats {
     pub(crate) sibling_no_room: AtomicU64,
     /// Idle second pairs given back ([`G17P_SIBLING_IDLE_NS`], or the policy turned them off).
     pub(crate) sibling_dropped: AtomicU64,
+    /// Second pairs given back (any reason) that never took a render.
+    pub(crate) sibling_unused: AtomicU64,
+    /// Second pairs not claimed: placement would have kept the render on the first pair.
+    pub(crate) sibling_no_demand: AtomicU64,
 }
 
 pub(crate) static G17P_PAIR_STATS: G17pPairStats = G17pPairStats {
@@ -1549,13 +1584,15 @@ pub(crate) static G17P_PAIR_STATS: G17pPairStats = G17pPairStats {
     sibling_light: AtomicU64::new(0),
     sibling_no_room: AtomicU64::new(0),
     sibling_dropped: AtomicU64::new(0),
+    sibling_unused: AtomicU64::new(0),
+    sibling_no_demand: AtomicU64::new(0),
 };
 static G17P_PAIR1_SEEN: AtomicBool = AtomicBool::new(false);
 
 fn bump(a: &AtomicU64) { a.fetch_add(1, Ordering::Relaxed); }
 
 impl G17pPairStats {
-    pub(crate) fn rows(&self) -> [(&'static str, u64); 22] {
+    pub(crate) fn rows(&self) -> [(&'static str, u64); 24] {
         let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
         [
             ("render_pair0_kicks", ld(&self.kicks[0])), ("render_pair1_kicks", ld(&self.kicks[1])),
@@ -1578,6 +1615,8 @@ impl G17pPairStats {
             ("render_pair_sibling_light", ld(&self.sibling_light)),
             ("render_pair_sibling_no_room", ld(&self.sibling_no_room)),
             ("render_pair_sibling_dropped", ld(&self.sibling_dropped)),
+            ("render_pair_sibling_unused", ld(&self.sibling_unused)),
+            ("render_pair_sibling_no_demand", ld(&self.sibling_no_demand)),
             ("render_pair_policy", u64::from(g17p_pair_policy_raw())),
         ]
     }
@@ -1611,8 +1650,10 @@ pub(crate) enum G17pPairPolicy {
     /// One pair: no queue claims a second pair, and idle second pairs are given back.
     One = 1,
     /// Two pairs (default): a queue claims its second pair only while it runs sustained heavy
-    /// renders and the pool window has room for the second pair's pool; a render stays on the
-    /// pair whose in-flight renders its prefix covers; an idle second pair goes back soon.
+    /// renders, for a render placement would put on it, and while the pool window has room for
+    /// the second pair's pool; a render stays on the pair whose in-flight renders its prefix
+    /// covers; an idle second pair goes back soon, with a backoff that doubles while second
+    /// pairs keep going back unused.
     Gated = 2,
     /// Two pairs as 2026-12-18 v2 (a1d2d2fd): any queue claims a second pair whenever its first
     /// is idle, and renders are placed by load. For A/B only.
@@ -5480,6 +5521,11 @@ struct QueueInner {
     render_sibling_used_ns: u64,
     /// Give the second render pair back at the next kick (`G17pPairPolicy::Gated`): it sat idle.
     render_sibling_drop: bool,
+    /// Renders placed on the current second render pair since it was built.
+    render_sibling_renders: u32,
+    /// Idle give-backs in a row of second pairs that took few renders
+    /// ([`g17p_sibling_drop_backoff`]).
+    render_sibling_drop_streak: u8,
     render_order: [u64; RENDER_PAIRS_MAX],
     render_seq: u64,
     ring_renders: u64,
@@ -5596,12 +5642,16 @@ impl QueueInner {
         if let Some(live) = self.render_live.as_mut() { clear_live_render_pair(live, pair, pairs); }
     }
     /// What a queue knows of its second render pair, which is being given back idle.
-    fn forget_sibling(&mut self, pairs: usize) {
+    /// Forgets the second render pair's kicks; whether a built one never took a render.
+    fn forget_sibling(&mut self, pairs: usize) -> bool {
+        let unused = self.render_sibling.is_some() && self.render_sibling_renders == 0;
+        self.render_sibling_renders = 0;
         self.last_fs_kick[1] = None;
         self.render_order[1] = 0;
         self.forget_live(1, pairs);
         self.render_log.forget_pair(1);
         self.render_sibling_drop = false;
+        unused
     }
     fn render_graph(&mut self, pair: usize) -> Result<&mut SksmRenderGraph> {
         match pair {
@@ -6678,6 +6728,7 @@ impl Queue {
                     comp_seq: 0, sksm_render: None, render_sibling: None, sibling_backoff_until: 0,
                     render_sibling_claimed: false, render_sibling_backoff_until: 0,
                     render_sibling_used_ns: 0, render_sibling_drop: false,
+                    render_sibling_renders: 0, render_sibling_drop_streak: 0,
                     render_order: [0; RENDER_PAIRS_MAX],
                     render_seq: 0, ring_renders: 0, renders_published: 0, render_log,
                     ring_computes: 0, computes_published: 0, comp_log, qid_claim: Some(qid_claim),
@@ -9526,14 +9577,19 @@ impl Queue {
                              * on their pair. */
                             let g17p = !self.spec.is_m5_family();
                             let gated = g17p && g17p_pair_policy() != G17pPairPolicy::Eager;
-                            let sibling = g.render_sibling.is_some();
-                            let prefix = if overlap.is_none() && gated && sibling {
+                            /* Without a second pair too: whether a render would join the first
+                             * pair decides whether one is worth claiming
+                             * (`g17p_sibling_demand`). */
+                            let prefix = if overlap.is_none() && gated {
                                 self.g17p_prefix_pair(&g, cmd)
                             } else { None };
                             let join = overlap.or(prefix);
-                            let spread = sibling && independent_render_burst(&cmds, ci);
+                            let spread =
+                                g.render_sibling.is_some() && independent_render_burst(&cmds, ci);
+                            let burst = || independent_render_burst(&cmds, ci);
                             if let Some(pair) = self.pick_render_pair(
-                                &mut g, join, spread, ring_prod.is_some(), &mut unclaim_sibling,
+                                &mut g, join, spread, burst, ring_prod.is_some(),
+                                &mut unclaim_sibling,
                             ) {
                                 rend_pair = pair;
                             } else { rend_pair = 0; }
@@ -10828,8 +10884,8 @@ impl Queue {
         )
     }
     fn pick_render_pair(
-        &self, g: &mut QueueInner, join: Option<usize>, spread: bool, from_kick: bool,
-        unclaim_sibling: &mut bool,
+        &self, g: &mut QueueInner, join: Option<usize>, spread: bool,
+        burst: impl FnOnce() -> bool, from_kick: bool, unclaim_sibling: &mut bool,
     ) -> Option<usize> {
         let mut pairs = [(0usize, 0u64, false); RENDER_PAIRS_MAX];
         let own = &self.render_stamp_slot;
@@ -10849,16 +10905,26 @@ impl Queue {
                 || self.fw.g17p_pool_pressure_recent()) {
                 g.render_sibling_drop = true;
             }
-        } else if !g.render_sibling_claimed && pairs[0].0 == 0
-            && now >= g.render_sibling_backoff_until {
+        } else if !g.render_sibling_claimed && now >= g.render_sibling_backoff_until
+            && (policy == G17pPairPolicy::Gated || pairs[0].0 == 0) {
             /* G17P: a second pair pays for its graph and pool only under sustained heavy
-             * renders (stock fans out only then, `acquire_for_burst`), and only while the pool
-             * window keeps room for every open queue's own pool besides it. */
+             * renders (stock fans out only then, `acquire_for_burst`), only for a render that
+             * placement would put on it (claimed lazily: one claimed while the first pair is
+             * idle took nothing when every render joins the first pair, and was given back
+             * 250 ms later), and only while the pool window keeps room for every open queue's
+             * own pool besides it. The render that claims it still runs on the first pair: the
+             * next kick builds the second one. */
             let want = match policy {
                 G17pPairPolicy::Eager => true,
                 G17pPairPolicy::One => false,
                 G17pPairPolicy::Gated if !pairs[0].2 => {
                     bump(&G17P_PAIR_STATS.sibling_light);
+                    false
+                }
+                G17pPairPolicy::Gated if !g17p_sibling_demand(
+                    pairs[0], render_depth(true, RENDER_PAIRS_MAX), join, burst,
+                ) => {
+                    bump(&G17P_PAIR_STATS.sibling_no_demand);
                     false
                 }
                 G17pPairPolicy::Gated => {
@@ -10870,7 +10936,8 @@ impl Queue {
             if want { g.render_sibling_claimed = self.try_claim_render_sibling(); }
         }
         let held = if !g.render_sibling_claimed || g.render_sibling_drop
-            || policy == G17pPairPolicy::One {
+            || policy == G17pPairPolicy::One
+            || (policy == G17pPairPolicy::Gated && g.render_sibling.is_none()) {
             1
         } else { 2 };
         let spread = spread && g.render_sibling.is_some() && held == 2;
@@ -10884,7 +10951,10 @@ impl Queue {
             }
             pair = 0;
         }
-        if pair == 1 { g.render_sibling_used_ns = now; }
+        if pair == 1 {
+            g.render_sibling_used_ns = now;
+            g.render_sibling_renders = g.render_sibling_renders.saturating_add(1);
+        }
         g.render_seq = g.render_seq.wrapping_add(1);
         g.render_order[pair] = g.render_seq;
         Some(pair)
@@ -10944,7 +11014,7 @@ impl Queue {
             (g.cons_bytes, g.ring_vmap_ptr, core::mem::take(&mut g.render_sibling_drop))
         };
         /* A G17P second render pair that sat idle (`pick_render_pair`). */
-        if drop_sibling { self.drop_idle_render_sibling(G17P_SIBLING_DROP_BACKOFF_NS); }
+        if drop_sibling { self.drop_idle_render_sibling(None); }
         let mut pkt_buf = KVec::with_capacity(ring::MAX_PKT_BYTES as usize, GFP_KERNEL)?;
         pkt_buf.resize(ring::MAX_PKT_BYTES as usize, 0, GFP_KERNEL)?;
         // SAFETY: the ring BO's vmap covers `self.ring_bytes` bytes of the pinned shmem BO and
@@ -11284,6 +11354,7 @@ impl Queue {
                                 && g.render_sibling.is_none() && g.render_sibling_claimed {
                                 g.render_sibling = Some(sib);
                                 g.render_sibling_used_ns = shim::timer_ns();
+                                g.render_sibling_renders = 0;
                                 installed = true;
                                 if !is_m5 {
                                     G17P_PAIR_STATS.siblings.fetch_add(1, Ordering::Relaxed);
@@ -11324,7 +11395,7 @@ impl Queue {
                 /* An idle G17P second pair that cannot grow is given back: its renders run on
                  * the first pair. */
                 if prepared.is_err() && pair == 1 && !is_m5
-                    && self.drop_idle_render_sibling(RENDER_SIBLING_BACKOFF_NS) {
+                    && self.drop_idle_render_sibling(Some(RENDER_SIBLING_BACKOFF_NS)) {
                     continue;
                 }
                 prepared?;
@@ -12028,7 +12099,9 @@ impl Queue {
                         Some(mut g)
                             if g.render_sibling.is_some() == bound && !q.render_busy(&g, 1) => {
                             g.render_sibling_claimed = false;
-                            g.forget_sibling(q.spec.render_pairs());
+                            if g.forget_sibling(q.spec.render_pairs()) && !q.spec.is_m5_family() {
+                                bump(&G17P_PAIR_STATS.sibling_unused);
+                            }
                             Some((g.render_sibling.take(), q.vm.clone(), q.fw.clone()))
                         }
                         _ => None,
@@ -12067,15 +12140,22 @@ impl Queue {
         self.unclaim_render_sibling_if_unclaimed();
     }
     /// Give back this queue's second render pair if it has no render in flight, and back off
-    /// for `backoff` ns. Whether it was given back.
-    fn drop_idle_render_sibling(&self, backoff: u64) -> bool {
-        let taken = {
+    /// for `backoff` ns, or, for one given back because it sat idle (`None`), for
+    /// [`g17p_sibling_drop_backoff`] of the idle give-backs in a row. Whether it was given back.
+    fn drop_idle_render_sibling(&self, backoff: Option<u64>) -> bool {
+        let (taken, unused) = {
             let mut g = self.inner.lock();
             if g.render_sibling.is_none() || self.render_busy(&g, 1) { return false; }
             g.render_sibling_claimed = false;
+            let backoff = backoff.unwrap_or_else(|| {
+                let streak = g.render_sibling_drop_streak;
+                g.render_sibling_drop_streak =
+                    g17p_sibling_drop_streak(streak, g.render_sibling_renders);
+                g17p_sibling_drop_backoff(streak)
+            });
             g.render_sibling_backoff_until = shim::timer_ns().saturating_add(backoff);
-            g.forget_sibling(self.spec.render_pairs());
-            g.render_sibling.take()
+            let unused = g.forget_sibling(self.spec.render_pairs());
+            (g.render_sibling.take(), unused)
         };
         self.unclaim_render_sibling_if_unclaimed();
         let Some(mut sib) = taken else { return false; };
@@ -12083,7 +12163,10 @@ impl Queue {
             self.vm.note_quarantine();
         }
         sib.slot.drain_retired_timestamps();
-        if !self.spec.is_m5_family() { bump(&G17P_PAIR_STATS.sibling_dropped); }
+        if !self.spec.is_m5_family() {
+            bump(&G17P_PAIR_STATS.sibling_dropped);
+            if unused { bump(&G17P_PAIR_STATS.sibling_unused); }
+        }
         true
     }
     /// Under G17P pool pressure: give back the second render pair, and with it the render pool,
@@ -12106,7 +12189,9 @@ impl Queue {
                     Some(mut g) if g.render_sibling.is_some() && !q.render_busy(&g, 1) => {
                         g.render_sibling_claimed = false;
                         g.render_sibling_backoff_until = until;
-                        g.forget_sibling(q.spec.render_pairs());
+                        if g.forget_sibling(q.spec.render_pairs()) && !q.spec.is_m5_family() {
+                            bump(&G17P_PAIR_STATS.sibling_unused);
+                        }
                         g.render_sibling.take().map(|sib| (sib, q.vm.clone(), q.fw.clone()))
                     }
                     _ => None,

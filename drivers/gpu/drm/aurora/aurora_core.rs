@@ -5131,6 +5131,22 @@ mod tests {
             rp(&[(d, 5, false), (d, 6, false)], d, Some(0), false) => 0);
     }
     #[test]
+    fn test_g17p_sibling_claim_demand() {
+        use queue::{g17p_sibling_demand as dm, g17p_sibling_drop_backoff as bo,
+            g17p_sibling_drop_streak as st, render_depth};
+        let d = render_depth(true, 2);
+        // Prefix-1 renders join a non-full first pair: no claim, burst or not.
+        checks!(!dm((3, 5, true), d, Some(0), || true), dm((d, 5, true), d, Some(0), || false),
+            // Load placement fans out past a backlog of one while sustained.
+            !dm((0, 5, true), d, None, || false), !dm((1, 5, true), d, None, || false),
+            dm((2, 5, true), d, None, || false), !dm((2, 5, false), d, None, || false),
+            // An independent burst spreads at once.
+            dm((1, 5, true), d, None, || true), dm((0, 5, false), d, None, || true));
+        let s = 1_000_000_000u64;
+        eqs!(bo(0) => 4 * s, bo(1) => 8 * s, bo(4) => 64 * s, bo(9) => 64 * s,
+            st(0, 0) => 1, st(3, 63) => 4, st(255, 0) => 255, st(5, 64) => 0);
+    }
+    #[test]
     fn test_render_heavy_run() {
         use fence::render_heavy_run as rhr;
         let heavy = 20_000 * fence::COMMAND_TIMESTAMP_HZ / 1_000_000_000;
