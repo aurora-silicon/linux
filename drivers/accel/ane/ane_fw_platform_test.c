@@ -280,8 +280,10 @@ static void ane_t8112_platform_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, p->has_xl);
 	KUNIT_EXPECT_TRUE(test, p->sleep_cold);
 	KUNIT_EXPECT_FALSE(test, p->sleep_warm);
-	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 1U);
-	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity, "H14 T8112 27.2 26B123 J473");
+	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 2U);
+	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity,
+			   "H14 T8112 27.2 26B123 (iBoot-filled ranges zeroed)");
+	KUNIT_EXPECT_STREQ(test, p->h16_profiles[1].identity, "H14 T8112 27.2 26B123 J473");
 	KUNIT_EXPECT_EQ(test, p->h16_profiles[0].preload->text_size, 0xd8000U);
 	KUNIT_EXPECT_EQ(test, p->h16_profiles[0].preload->data_size, 0x614000U);
 	KUNIT_EXPECT_TRUE(test, ane_fw_preload_ranges_valid(p, phys, size, dva));
