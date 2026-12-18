@@ -856,6 +856,13 @@ static inline int apple_gl2_ptmon_set_cpu_start(unsigned int cpu,
 	return -EOPNOTSUPP;
 }
 
+static inline void apple_gl2_ptmon_read_sleep_stats(unsigned int cpu,
+						    struct apple_gl2_ptmon_sleep_stats *out)
+{
+	if (out)
+		*out = (struct apple_gl2_ptmon_sleep_stats){};
+}
+
 static inline void apple_gl2_ptmon_log_resume_summary(void)
 {
 }

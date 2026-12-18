@@ -7390,7 +7390,12 @@ static int apple_sleep_commit(unsigned long unused)
 	}
 
 	if (s->ptmon_s2r) {
-		int vret = arm64_vmsa_prepare_cpu_suspend(0);
+		struct apple_gl2_ptmon_sleep_stats st;
+		int vret;
+
+		apple_gl2_ptmon_read_sleep_stats(smp_processor_id(), &st);
+		s->resumes_before = st.wakes;
+		vret = arm64_vmsa_prepare_cpu_suspend(0);
 
 		if (vret)
 			panic("apple-sleep: boot CPU suspend SET_CPU_START failed: %d", vret);
@@ -7711,7 +7716,12 @@ static void apple_sleep_return(struct apple_sleep *s)
 
 	s->soc->ops->wake(s);
 
-	if (s->mbox) {
+	if (s->ptmon_s2r) {
+		struct apple_gl2_ptmon_sleep_stats st;
+
+		apple_gl2_ptmon_read_sleep_stats(smp_processor_id(), &st);
+		s->resumes_after = st.wakes;
+	} else if (s->mbox) {
 		dcache_inval_poc((unsigned long)s->mbox, (unsigned long)(s->mbox + 1));
 		s->resumes_after = READ_ONCE(s->mbox->resumes);
 	}
