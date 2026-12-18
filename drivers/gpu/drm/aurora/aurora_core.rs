@@ -5899,7 +5899,11 @@ mod tests {
         let (ts, fs, fe) = (24_000_000 - 4_800, 24_000_000, 24_002_400);
         let (te, ret, mid) = (fs - 1_200, ns(fe) + 5_000, ns(ts) + 1_000);
         let fb = [ns(fs), ns(fs), ns(fs), ns(fe)];
-        for r in [FwTimes::M5Render(null), FwTimes::ClassicRender(null.cast())] {
+        for r in [
+            FwTimes::M5Render(null),
+            FwTimes::ClassicRender(null.cast()),
+            FwTimes::Tier3Render(null.cast(), null.cast()),
+        ] {
             let g = chk(r, &[ts, 0, fs, fe], ret, [ns(ts), ns(fs), ns(fs), ns(fe)]);
             eqs!(g[3] - g[2] => 100_000, g[3] - g[0] => 300_000);
             chk(r, &[ts, 0, fs, fe], mid, [ns(ts), mid, ns(fs), ns(fe)]);
@@ -5924,7 +5928,7 @@ mod tests {
         ] { eqs!(g17p.user_ns(Some(&raw), ret) => want); }
         for comp in [
             FwTimes::M5Compute([0, 0]), FwTimes::G17pCompute([0, 0]),
-            FwTimes::ClassicCompute(null.cast()),
+            FwTimes::ClassicCompute(null.cast()), FwTimes::Tier3Compute(null.cast()),
         ] {
             for (raw, want) in [
                 ([fs, fe, 0, 0], [ns(fs), ns(fe)]),
@@ -10907,6 +10911,54 @@ mod tests {
     }
 
     #[test]
+    fn test_tier3_compute_partial_wakeup_recheck() {
+        let mut g = v27_2_rt::Tier3CursorGate::new(1, 0);
+        checks!(!g.compute_outstanding());
+        // Two commands in one submission: stamps 2 and 3, cursor ordinals 2 and 3.
+        g.push_compute(2, 2);
+        g.push_compute(3, 3);
+        checks!(g.compute_outstanding());
+        // The only wakeup sees the first command retired and the second stamp absent.
+        // Nothing is pending an epilogue, so only the outstanding flight asks for a recheck.
+        eqs!(g.completed_compute(2, 2) => (2, false));
+        checks!(g.compute_outstanding());
+        // The stamp arrives without a notification, then the cursor.
+        eqs!(g.completed_compute(2, 3) => (2, true));
+        checks!(g.compute_outstanding());
+        eqs!(g.completed_compute(3, 3) => (3, false));
+        checks!(!g.compute_outstanding());
+        // A later batch that retires in one pass leaves nothing to recheck.
+        g.push_compute(4, 4);
+        g.push_compute(5, 5);
+        eqs!(g.completed_compute(5, 5) => (5, false));
+        checks!(!g.compute_outstanding());
+
+        // Pipelined render passes share FS_EVENT_SLOT too: a partial wakeup
+        // keeps render_outstanding() true until the remaining render retires.
+        checks!(!g.render_outstanding());
+        g.push_render(1, 2, 2);
+        g.push_render(2, 3, 4);
+        checks!(g.render_outstanding());
+        eqs!(g.completed_render(2, 2, 1) => (1, false));
+        checks!(g.render_outstanding());
+        eqs!(g.completed_render(3, 4, 2) => (2, false));
+        checks!(!g.render_outstanding());
+
+        // The recheck is armed only while healthy, outstanding and inside the
+        // hang window of the last progress.
+        let ms = 1_000_000u64;
+        checks!(
+            v27_2_rt::tier3_recheck_due(true, true, Some(100 * ms), 105 * ms, 10_000 * ms),
+            !v27_2_rt::tier3_recheck_due(true, false, Some(100 * ms), 105 * ms, 10_000 * ms),
+            !v27_2_rt::tier3_recheck_due(false, true, Some(100 * ms), 105 * ms, 10_000 * ms),
+            !v27_2_rt::tier3_recheck_due(true, true, None, 105 * ms, 10_000 * ms),
+            !v27_2_rt::tier3_recheck_due(true, true, Some(100 * ms), 10_100 * ms, 10_000 * ms),
+            v27_2_rt::tier3_recheck_due(true, true, Some(100 * ms), 10_099 * ms, 10_000 * ms),
+            v27_2_rt::tier3_recheck_due(true, true, Some(200 * ms), 100 * ms, 10_000 * ms)
+        );
+    }
+
+    #[test]
     fn test_g13_g14_v27_2_hw_tables_and_regmap() {
         use v27_2_hw::{
             lookup_v27_2_hw, populate_v27_2_regmap, V27_2_HW_CONFIGS, V27_2_MMIO_VA_BASE,
@@ -11378,15 +11430,21 @@ mod tests {
 
     #[test]
     fn test_tier3_lower_ttb0_and_isolation() {
-        /* Compute preempt and render client buffers must sit in lower 39-bit TTB0 L1[7]
-         * above VM_END_39BIT, non-overlapping, and with hardware flag bits 50 & 63 clear. */
-        let ranges: [(u64, u64); 5] = [
-            (v27_2_rt::TIER3_COMP_PREEMPT_LOWER_BASE, 0x10_0000),
-            (v27_2_rt::TIER3_RENDER_SCENE_SCRATCH_VA, 0x20_0000),
-            (v27_2_rt::TIER3_RENDER_TPC_VA, 0x10_0000),
-            (v27_2_rt::TIER3_RENDER_TILEMAP_VA, 0x40_0000),
-            (v27_2_rt::TIER3_RENDER_AUX_FB_VA, 0x8000),
-        ];
+        /* Compute preempt and all pipelined render slot client buffers must sit in lower
+         * 39-bit TTB0 L1[7] above VM_END_39BIT, non-overlapping, and with hardware flag
+         * bits 50 & 63 clear. */
+        let mut ranges: [(u64, u64); 1 + 6 * v27_2_rt::RENDER_PASS_SLOTS] =
+            [(0, 0); 1 + 6 * v27_2_rt::RENDER_PASS_SLOTS];
+        ranges[0] = (v27_2_rt::TIER3_COMP_PREEMPT_LOWER_BASE, 0x10_0000);
+        for s in 0..v27_2_rt::RENDER_PASS_SLOTS {
+            let off = (s as u64) * v27_2_rt::TIER3_RENDER_SLOT_STRIDE;
+            ranges[1 + 6 * s] = (v27_2_rt::TIER3_RENDER_SCENE_SCRATCH_VA + off, 0x20_0000);
+            ranges[1 + 6 * s + 1] = (v27_2_rt::TIER3_RENDER_TPC_VA + off, 0x10_0000);
+            ranges[1 + 6 * s + 2] = (v27_2_rt::TIER3_RENDER_TILEMAP_VA + off, 0x40_0000);
+            ranges[1 + 6 * s + 3] = (v27_2_rt::TIER3_RENDER_AUX_FB_VA + off, 0x8000);
+            ranges[1 + 6 * s + 4] = (v27_2_rt::TIER3_RENDER_CLUSTER_TILEMAPS_VA + off, 0x40_0000);
+            ranges[1 + 6 * s + 5] = (v27_2_rt::TIER3_RENDER_CLUSTER_META_VA + off, 0x4_0000);
+        }
         for &(base, size) in &ranges {
             assert!(base >= v27_2_rt::TIER3_TVB_LOWER_BASE + 0x400_0000);
             assert!(base + size < 0x80_0000_0000);
@@ -11402,10 +11460,298 @@ mod tests {
             }
         }
 
+        /* Tier 3 async StampSlot retirement: compute starts at base 1 (after BootJob),
+         * retires in order via wire stamp >> 8, and aborts remaining fences on recovery. */
+        use kernel::dma_fence::RawDmaFence;
+        let comp_slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(v27_2_rt::COMPUTE_EVENT_SLOT, 1, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let mut comp_ts = [0u8; 16];
+        comp_ts[0..8].copy_from_slice(&24_000_000u64.to_le_bytes());
+        comp_ts[8..16].copy_from_slice(&24_002_400u64.to_le_bytes());
+        let mut p1 = ok!(comp_slot.prepare(true));
+        let (f1, s1) = ok!(comp_slot.push_full(
+            &mut p1,
+            None,
+            fence::FwTimes::Tier3Compute(comp_ts.as_ptr()),
+        ));
+        let mut p2 = ok!(comp_slot.prepare(true));
+        let (f2, s2) = ok!(comp_slot.push_full(
+            &mut p2,
+            None,
+            fence::FwTimes::Tier3Compute(comp_ts.as_ptr()),
+        ));
+        eqs!(s1 => 2, s2 => 3, comp_slot.in_flight() => 2);
+        assert!(!shim::fence_is_signaled(f1.raw()));
+        assert!(!shim::fence_is_signaled(f2.raw()));
+        eqs!(comp_slot.retire_hardirq(u64::from(((s1 as u32) << 8) >> 8), 24_005_000) => 1);
+        assert!(shim::fence_is_signaled(f1.raw()));
+        eqs!(shim::fence_error(f1.raw()) => 0);
+        assert!(!shim::fence_is_signaled(f2.raw()));
+        comp_slot.abort_all(EIO);
+        assert!(shim::fence_is_signaled(f2.raw()));
+        eqs!(shim::fence_error(f2.raw()) => EIO.to_errno());
+        eqs!(comp_slot.in_flight() => 0);
+
         // Only Classic G15/G16 leave user TTB1 empty. Check every board variant.
         for spec in &chip::CHIPS {
             assert_eq!(spec.shares_kernel_ttb1(), !spec.is_classic());
         }
+    }
+
+    #[test]
+    fn test_tier3_tracking_pair_reap_semantics() {
+        let mut trk = [0u8; v27_2_abi::TRACKING_STRIDE];
+        let mut cur = [0u8; v27_2_abi::CURSOR_STRIDE];
+        let cur_va: u64 = 0xffff_ffae_1234_5600;
+        trk[..8].copy_from_slice(&cur_va.to_le_bytes());
+        /* Fill non-header bytes with noise to verify reset_tier3_tracking clears them. */
+        trk[8..].fill(0x5a);
+        cur.fill(0xa5);
+
+        v27_2_rt::reset_tier3_tracking(&mut trk, &mut cur);
+        eqs!(
+            u64::from_le_bytes(trk[..8].try_into().unwrap()) => cur_va,
+            u32::from_le_bytes(trk[0x08..0x0c].try_into().unwrap()) => 0,
+            u32::from_le_bytes(trk[0x0c..0x10].try_into().unwrap()) => 0,
+            u32::from_le_bytes(trk[0x10..0x14].try_into().unwrap()) => 0,
+            u32::from_le_bytes(trk[0x24..0x28].try_into().unwrap()) => 0,
+            u32::from_le_bytes(trk[0x94..0x98].try_into().unwrap()) => 0,
+            u64::from_le_bytes(cur[..8].try_into().unwrap()) => 0
+        );
+        checks!(
+            trk[8..].iter().all(|&b| b == 0),
+            cur.iter().all(|&b| b == 0)
+        );
+
+        /* seq == 0 must not be treated as acknowledged; cursor remains 0. */
+        assert!(!v27_2_rt::Tier3Runtime::try_reap_tracking_pair(
+            trk.as_mut_ptr(),
+            cur.as_mut_ptr(),
+        ));
+        eqs!(u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]) => 0);
+
+        /* Single-command completion writes +0x0c = 1; cursor advances 0 -> 1. */
+        trk[0x0c..0x10].copy_from_slice(&1u32.to_le_bytes());
+        assert!(v27_2_rt::Tier3Runtime::try_reap_tracking_pair(
+            trk.as_mut_ptr(),
+            cur.as_mut_ptr(),
+        ));
+        eqs!(u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]) => 1);
+
+        /* If firmware advances +0x0c past 1 while still linked, cursor catches up. */
+        trk[0x0c..0x10].copy_from_slice(&3u32.to_le_bytes());
+        trk[0x94..0x98].copy_from_slice(&1u32.to_le_bytes());
+        assert!(v27_2_rt::Tier3Runtime::try_reap_tracking_pair(
+            trk.as_mut_ptr(),
+            cur.as_mut_ptr(),
+        ));
+        eqs!(u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]) => 3);
+
+        /* Render slot reuse requires both published and spare buffers unlinked (+0x94 == 0). */
+        checks!(
+            v27_2_rt::tier3_render_slot_unlinked(0, 0, 0, 0),
+            !v27_2_rt::tier3_render_slot_unlinked(1, 0, 0, 0),
+            !v27_2_rt::tier3_render_slot_unlinked(0, 1, 0, 0),
+            !v27_2_rt::tier3_render_slot_unlinked(0, 0, 1, 0),
+            !v27_2_rt::tier3_render_slot_unlinked(0, 0, 0, 1)
+        );
+    }
+
+    #[test]
+    fn test_tier3_fw_stamp_retires_when_user_stamp_lags() {
+        use kernel::dma_fence::RawDmaFence;
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(v27_2_rt::FS_EVENT_SLOT, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let mut p1 = ok!(slot.prepare(false));
+        let (f1, s1) = ok!(slot.push_full(&mut p1, None, fence::FwTimes::None));
+        let mut p2 = ok!(slot.prepare(false));
+        let (f2, _s2) = ok!(slot.push_full(&mut p2, None, fence::FwTimes::None));
+        let mut p3 = ok!(slot.prepare(false));
+        let (f3, s3) = ok!(slot.push_full(&mut p3, None, fence::FwTimes::None));
+        /* Simulate user_stamp lagging at s1 while fw_stamp already reached s3. */
+        let raw_user = (s1 as u32) << 8;
+        let raw_fw = (s3 as u32) << 8;
+        eqs!(slot.flight_snapshot() => (3, s3, 0));
+        eqs!(slot.retire_hardirq(v27_2_rt::Tier3Runtime::decode_tier3_stamp(raw_user), 100) => 1);
+        eqs!(slot.flight_snapshot() => (2, s3, s1));
+        checks!(
+            shim::fence_is_signaled(f1.raw()),
+            !shim::fence_is_signaled(f2.raw()),
+            !shim::fence_is_signaled(f3.raw())
+        );
+        eqs!(slot.retire_hardirq(v27_2_rt::Tier3Runtime::decode_tier3_stamp(raw_fw), 200) => 2);
+        checks!(
+            shim::fence_is_signaled(f2.raw()),
+            shim::fence_is_signaled(f3.raw())
+        );
+        eqs!(slot.flight_snapshot() => (0, s3, s3));
+    }
+
+    #[test]
+    fn test_tier3_cursor_gate() {
+        let mut g = v27_2_rt::Tier3CursorGate::new(1, 0);
+        // BootJob retired cursor 1; first user compute is stamp 2, ordinal 2.
+        eqs!(g.completed_compute(1, 1) => (1, false));
+        g.push_compute(2, 2);
+        // fw_stamp advances BEFORE positions[0x00]: do NOT retire yet, flag epilogue pending.
+        eqs!(g.completed_compute(1, 2) => (1, true));
+        // Once firmware advances positions[0x00] to 2, compute retires cleanly.
+        eqs!(g.completed_compute(2, 2) => (2, false));
+
+        // Render flight 1: TA pushed 2 (INITBUF + TA), FS pushed 2 (BARRIER + FS).
+        g.push_render(1, 2, 2);
+        // FS fw_stamp advances before TA/FS retired_cursor: MUST NOT signal dma_fence yet.
+        eqs!(g.completed_render(0, 0, 1) => (0, true));
+        eqs!(g.completed_render(2, 1, 1) => (0, true));
+        // Once BOTH TA and FS retired_cursor catch up, render 1 retires cleanly.
+        eqs!(g.completed_render(2, 2, 1) => (1, false));
+        // Render flight 2: FS finishes before TA cursor advances: still gated until TA catches up.
+        g.push_render(2, 3, 4);
+        eqs!(g.completed_render(2, 4, 2) => (1, true));
+        eqs!(g.completed_render(3, 4, 2) => (2, false));
+
+        // Wrap-around across QUEUE_CAPACITY (0x500): advance to 0x4ff then wrap to 1.
+        let cap = v27_2_rt::QUEUE_CAPACITY;
+        eqs!(g.completed_compute(cap - 1, 2) => (2, false));
+        g.push_compute(3, u64::from(cap) + 1);
+        eqs!(g.completed_compute(cap - 1, 3) => (2, true));
+        eqs!(g.completed_compute(0, 3) => (2, true));
+        eqs!(g.completed_compute(1, 3) => (3, false));
+
+        // Recovery abort clears in-flight rings and preserves monotonic retired stamps.
+        g.push_render(3, 4, 6);
+        g.reset_after_abort(1, 4, 6, 3, 3);
+        eqs!(g.completed_render(4, 6, 3) => (3, false));
+        g.push_render(4, 5, 8);
+        eqs!(g.completed_render(4, 6, 4) => (3, true));
+        eqs!(g.completed_render(5, 8, 4) => (4, false));
+    }
+
+    #[test]
+    fn test_tier3_stamp_wrap() {
+        let wrap = 1u64 << 24;
+        let mut g = v27_2_rt::Tier3CursorGate::new(wrap - 2, wrap - 1);
+
+        // A single wrapped firmware update covers both sides of the boundary.
+        g.push_compute(wrap - 1, 1);
+        g.push_compute(wrap, 2);
+        eqs!(g.completed_compute(1, 0) => (wrap - 1, true));
+        eqs!(g.completed_compute(2, 0) => (wrap, false));
+
+        // A stale pre-wrap stamp cannot release a new flight, even with both
+        // cursors ready. A later stamp still has to wait for the 3D cursor.
+        g.push_render(wrap, 1, 2);
+        g.push_render(wrap + 1, 2, 4);
+        eqs!(g.completed_render(1, 2, wrap - 1) => (wrap - 1, false));
+        eqs!(g.completed_render(2, 2, 1) => (wrap, true));
+        eqs!(g.completed_render(2, 4, 1) => (wrap + 1, false));
+    }
+
+    #[test]
+    fn test_tier3_render_double_buffer_spare_side() {
+        let mut pub_side = [0usize; v27_2_rt::RENDER_CMD_SLOTS];
+        checks!(v27_2_rt::RENDER_CMD_SLOTS > v27_2_rt::RENDER_PASS_SLOTS);
+        for s in 0..v27_2_rt::RENDER_CMD_SLOTS {
+            let spare0 = v27_2_rt::render_spare_side(pub_side[s]);
+            eqs!(spare0 => 1);
+            assert_ne!(spare0, pub_side[s]);
+            /* Simulated publish flips pub_side; next encode targets side 0. */
+            pub_side[s] = spare0;
+            let spare1 = v27_2_rt::render_spare_side(pub_side[s]);
+            eqs!(spare1 => 0);
+            assert_ne!(spare1, pub_side[s]);
+        }
+
+        /* Verify packed Tier3RenderCmdPool geometry, alignment, bounds, and TA/FS separation. */
+        checks!(
+            v27_2_rt::render_cmd_offsets(v27_2_rt::RENDER_CMD_SLOTS, 0).is_none(),
+            v27_2_rt::render_cmd_offsets(0, v27_2_rt::RENDER_CMD_BUFFERS).is_none(),
+            v27_2_render::INITBUF_AT + 0x40 <= v27_2_abi::COMMAND_STRIDE,
+            v27_2_render::OWN_BARRIER_AT + v27_2_render::OWN_BARRIER_SIZE
+                <= v27_2_abi::COMMAND_STRIDE,
+            v27_2_abi::VERTEX_STREAM_BYTES <= v27_2_abi::STREAM_STRIDE,
+            v27_2_abi::FRAGMENT_STREAM_BYTES <= v27_2_abi::STREAM_STRIDE,
+            v27_2_abi::LAYOUT_G14G.render.scene_bytes <= v27_2_rt::RENDER_SCENE_STRIDE,
+            v27_2_abi::LAYOUT_G14X.render.scene_bytes <= v27_2_rt::RENDER_SCENE_STRIDE
+        );
+        for s in 0..v27_2_rt::RENDER_CMD_SLOTS {
+            for b in 0..v27_2_rt::RENDER_CMD_BUFFERS {
+                let off = v27_2_rt::render_cmd_offsets(s, b).unwrap();
+                checks!(
+                    off.ta_cmd + v27_2_abi::COMMAND_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_COMMANDS_BYTES,
+                    off.fs_cmd + v27_2_abi::COMMAND_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_COMMANDS_BYTES,
+                    off.ta_stream + v27_2_abi::STREAM_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_STREAMS_BYTES,
+                    off.fs_stream + v27_2_abi::STREAM_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_STREAMS_BYTES,
+                    off.ta_tracking + v27_2_abi::TRACKING_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_TRACKING_BYTES,
+                    off.fs_tracking + v27_2_abi::TRACKING_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_TRACKING_BYTES,
+                    off.ta_cursor + v27_2_abi::CURSOR_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_CURSORS_BYTES,
+                    off.fs_cursor + v27_2_abi::CURSOR_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_CURSORS_BYTES,
+                    off.ta_stamps + v27_2_abi::STAMPS_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_STAMPS_BYTES,
+                    off.fs_stamps + v27_2_abi::STAMPS_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_STAMPS_BYTES,
+                    off.scene + v27_2_rt::RENDER_SCENE_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_SCENES_BYTES,
+                    off.control_word + v27_2_rt::RENDER_CTL_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_CTLS_BYTES,
+                    off.ta_cmd + v27_2_abi::COMMAND_STRIDE == off.fs_cmd,
+                    off.ta_tracking + v27_2_abi::TRACKING_STRIDE == off.fs_tracking,
+                    off.ta_cursor + v27_2_abi::CURSOR_STRIDE == off.fs_cursor,
+                    off.scene % 0x80 == 0,
+                    off.control_word % 0x80 == 0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_tier3_fence_wait_uninterruptible() {
+        use kernel::dma_fence::RawDmaFence;
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(v27_2_rt::COMPUTE_EVENT_SLOT, 1, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let mut p = ok!(slot.prepare(true));
+        let (f, s) = ok!(slot.push_full(&mut p, None, fence::FwTimes::None));
+        /* Unsignaled fence times out cleanly with EAGAIN (triggering VM quarantine). */
+        assert_eq!(shim::fence_wait_uninterruptible(f.raw(), 1), Err(EAGAIN));
+        /* Once retired, uninterruptible wait succeeds immediately. */
+        eqs!(slot.retire_hardirq(s, 100) => 1);
+        assert!(shim::fence_wait_uninterruptible(f.raw(), 50).is_ok());
+    }
+
+    #[test]
+    fn test_tier3_vm_switch_and_drain_cursor_gate() {
+        /* Same VM pipelines freely even with active flights or undrained DM cursor. */
+        checks!(
+            !v27_2_rt::tier3_vm_switch_blocked(7, 7, 2, false),
+            !v27_2_rt::tier3_vm_switch_blocked(7, 7, 0, false)
+        );
+        /* Cross-VM switch must wait when active == 0 if retired_cursor != head. */
+        checks!(
+            v27_2_rt::tier3_vm_switch_blocked(7, 8, 1, true),
+            v27_2_rt::tier3_vm_switch_blocked(7, 8, 0, false),
+            !v27_2_rt::tier3_vm_switch_blocked(7, 8, 0, true)
+        );
+        /* ASID teardown drain stays busy for the last VM until retired_cursor == head. */
+        checks!(
+            v27_2_rt::tier3_vm_busy(true, 9, 7, true),
+            v27_2_rt::tier3_vm_busy(false, 7, 7, false),
+            !v27_2_rt::tier3_vm_busy(false, 7, 7, true),
+            !v27_2_rt::tier3_vm_busy(false, 9, 7, false)
+        );
     }
 
     #[test]
