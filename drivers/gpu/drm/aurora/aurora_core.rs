@@ -4701,7 +4701,7 @@ mod tests {
     fn test_g17p_tvb_auto_growth() {
         use queue::{g17p_tvb_auto_target as t, tvb_auto_step as s, TvbStep as T};
         let base = cmd::G17P_PB_NORMAL_BLOCKS;
-        let full = cmd::G17P_PB_BLOCK_SLOTS;
+        let full = cmd::G17P_PB_MAX_BLOCKS;
         eqs!(cmd::g17p_normal_blocks(0) => base,
             cmd::g17p_normal_blocks(8 << 30) => base,
             cmd::g17p_normal_blocks(16 << 30) => 2048,
@@ -11983,7 +11983,8 @@ mod tests {
         let pb4 = cmd::PbLayout::new_for(false, 64 << 30, true);
         let tvb4 = target::tvb::Layout::new(pb4);
         eqs!(
-            pb4.normal_blocks => cmd::G17P_PB_BLOCK_SLOTS,
+            pb4.normal_blocks => cmd::G17P_PB_MAX_BLOCKS,
+            pb4.normal_blocks + 1 => cmd::G17P_PB_BLOCK_SLOTS,
             pb4.grow_step => cmd::G17P_PB_GROW_FOUR_CLUSTERS,
             tvb4.firmware_step(48) => 32
         );
