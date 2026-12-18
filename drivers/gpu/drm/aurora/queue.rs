@@ -10826,7 +10826,8 @@ impl Queue {
             let drained = unsafe {
                 self.fw.classic_qstate_idle(
                     pipe.fw_scratch.cpu.add(CL_QSTATE_OFF),
-                    pipe.fw_scratch.cpu.add(CL_USER_STAMP_OFF), pipe.last_target,
+                    pipe.fw_scratch.cpu.add(CL_USER_STAMP_OFF),
+                    (pipe.submitted != 0).then_some(pipe.last_target),
                 )
             };
             pipe.stamp_base = self.stamp_slot.current_stamp();

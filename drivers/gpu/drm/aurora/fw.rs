@@ -701,6 +701,11 @@ fn reclaim_ready<T, const N: usize>(
     }
 }
 
+/// A submitted Classic stamp wraps through zero every 2^24 kicks.
+pub(crate) fn classic_stamp_done(current: u32, target: Option<u32>) -> bool {
+    target.is_none_or(|value| current.wrapping_sub(value) < 0x8000_0000)
+}
+
 pub(crate) fn classic_pipe_reclaimable(
     ring_done: bool, stamp_done: bool, last_rgen: u64, cur_rgen: u64,
 ) -> bool { ring_done && (stamp_done || cur_rgen > last_rgen) }
@@ -9122,26 +9127,28 @@ impl Firmware {
         }
     }
 
-    fn classic_qstate_state(qs_cpu: *mut u8, stamp_cpu: *mut u8, last_target: u32) -> (bool, bool) {
+    fn classic_qstate_state(
+        qs_cpu: *mut u8, stamp_cpu: *mut u8, last_target: Option<u32>,
+    ) -> (bool, bool) {
         // SAFETY: `qs_cpu` covers 0x60 B of DMA memory; `stamp_cpu` (if non-null) covers 64 B.
         unsafe {
             shim::flush_inval_range(qs_cpu, 0x60);
             let dn = u32::from_le(core::ptr::read_volatile(qs_cpu.cast::<u32>()));
             let rd = u32::from_le(core::ptr::read_volatile(qs_cpu.add(0x30).cast::<u32>()));
             let wr = u32::from_le(core::ptr::read_volatile(qs_cpu.add(0x40).cast::<u32>()));
-            let stamp_ok = if last_target == 0 || stamp_cpu.is_null() {
+            let stamp_ok = if stamp_cpu.is_null() {
                 true
             } else {
                 shim::flush_inval_range(stamp_cpu, 64);
                 let cur = u32::from_le(core::ptr::read_volatile(stamp_cpu.cast::<u32>()));
-                cur.wrapping_sub(last_target) < 0x8000_0000
+                classic_stamp_done(cur, last_target)
             };
             (dn == wr && rd == wr, stamp_ok)
         }
     }
 
     pub(crate) fn classic_qstate_idle(
-        &self, qs_cpu: *mut u8, stamp_cpu: *mut u8, last_target: u32,
+        &self, qs_cpu: *mut u8, stamp_cpu: *mut u8, last_target: Option<u32>,
     ) -> bool {
         if !self.spec.is_classic() || qs_cpu.is_null() || self.stopped() { return true; }
         if self.is_classic_recovering() { return false; }
@@ -9150,7 +9157,7 @@ impl Firmware {
     }
 
     fn classic_quarantine_idle(
-        &self, queues: &[(*mut u8, *mut u8)], last_target: u32, last_rgen: u64,
+        &self, queues: &[(*mut u8, *mut u8)], last_target: Option<u32>, last_rgen: u64,
     ) -> bool {
         if self.stopped() { return true; }
         if self.is_classic_recovering() { return false; }
@@ -9225,7 +9232,9 @@ impl Firmware {
                         e.pipe.fw_scratch.cpu.add(CL_USER_STAMP_OFF),
                     )]
                 };
-                self.classic_quarantine_idle(&qs, e.pipe.last_target, e.pipe.last_rgen)
+                self.classic_quarantine_idle(
+                    &qs, (e.pipe.submitted != 0).then_some(e.pipe.last_target), e.pipe.last_rgen,
+                )
             },
             |e| {
                 self.classic_quarantine_waiting.left(false);
@@ -9249,7 +9258,9 @@ impl Firmware {
                         e.pipe.rgraph.cpu.add(CL_R_FS_USER_STAMP_OFF), ),
                     ]
                 };
-                self.classic_quarantine_idle(&qs, e.pipe.last_target, e.pipe.last_rgen)
+                self.classic_quarantine_idle(
+                    &qs, (e.pipe.submitted != 0).then_some(e.pipe.last_target), e.pipe.last_rgen,
+                )
             },
             |e| {
                 self.classic_quarantine_waiting.left(false);

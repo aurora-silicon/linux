@@ -2771,6 +2771,14 @@ mod tests {
 
     #[test]
     fn test_classic_quarantine_reclaim() {
+        let before_wrap = 0xffff_ff00;
+        let fs_done = fw::classic_stamp_done(before_wrap, Some(0));
+        checks!(fw::classic_stamp_done(before_wrap, None),
+            !fs_done, fw::classic_stamp_done(0, Some(0)),
+            fw::classic_stamp_done(0, Some(before_wrap)),
+            !fw::classic_stamp_done(0, Some(0x100)),
+            !fw::classic_pipe_reclaimable(true, fs_done, 5, 5),
+            fw::classic_pipe_reclaimable(true, fs_done, 5, 6));
         checks!(fw::classic_pipe_reclaimable(true, false, 4, 5),
             !fw::classic_pipe_reclaimable(false, false, 4, 5),
             !fw::classic_pipe_reclaimable(true, false, 5, 5),

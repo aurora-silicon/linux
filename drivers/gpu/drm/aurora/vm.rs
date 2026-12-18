@@ -1508,17 +1508,18 @@ impl Vm {
     }
 
     fn classic_render_idle(st: &VmClassicRenderState) -> bool {
+        let target = (st.pipe.submitted != 0).then_some(st.pipe.last_target);
         // SAFETY: offsets lie within `rgraph` (`CL_R_GRAPH_BYTES` = 0x9000).
         unsafe {
             let ta = st.fw.classic_qstate_idle(
                 st.pipe.rgraph.cpu.add(CL_R_TA_QSTATE_OFF),
                 st.pipe.rgraph.cpu.add(CL_R_TA_USER_STAMP_OFF),
-                st.pipe.last_target,
+                target,
             );
             let fs = st.fw.classic_qstate_idle(
                 st.pipe.rgraph.cpu.add(CL_R_FS_QSTATE_OFF),
                 st.pipe.rgraph.cpu.add(CL_R_FS_USER_STAMP_OFF),
-                st.pipe.last_target,
+                target,
             );
             ta && fs
         }
