@@ -20,8 +20,9 @@ description:
   its CPU, MPM and task domains depend on the ANE system domain, and its
   base domain depends on the task domain. T6050 follows the T8140 model,
   with five DAPF ranges. Interrupt roles on T6041, T6050 and T8140 are not
-  yet established. T8132 has a single H16 engine, two interrupts, six
-  register windows (no second-engine aux-3), and five DAPF records. Its
+  yet established. T8132 has a single H16 engine, two interrupts, seven
+  address ranges (no second-engine aux-3, engine split around the embedded
+  DARTs), and five DAPF records. Its
   virtual ANE-SYS-V gate resolves to the ANE system domain; ANE-SYS-V-PMP
   is a firmware notification gate with no physical PMGR power state.
   The M3 generation (H15, that is T8122, T6030 and T6031, the T6031 engine also on
@@ -30,9 +31,9 @@ description:
   the five ANE power domains and, after the engine and PMGR windows, the
   auxiliary windows the hardware description lists for it, named after the
   M4 windows of the same location and size. T8122
-  has a single H15 engine, one interrupt, three register windows (engine,
-  pmgr, aux-0), five ANE power domains, five DAPF records, and preloaded
-  firmware. On T8112 the boot loader may also hand over the firmware iBoot
+  has a single H15 engine, one interrupt, four address ranges (engine,
+  pmgr, aux-0, engine-hi), five ANE power domains, five DAPF records, and
+  preloaded firmware. On T8112 the boot loader may also hand over the firmware iBoot
   preloaded (macOS 27.2 and later stubs). It then adds the TEXT and DATA
   reservations, their device addresses and apple,firmware-preloaded, and
   the driver cold-starts that firmware instead of staging a disk image.
@@ -67,12 +68,15 @@ properties:
           managed generations
       - description: Power manager (PMGR) registers of the ANE
       - description: Power state registers or first auxiliary window
-      - description: Revision registers or second auxiliary window
-      - description: Third auxiliary window
-      - description: Fourth auxiliary window
-      - description: Fifth auxiliary window or upper engine window when split
-          around embedded IOMMUs
-      - description: Upper engine window when split around embedded IOMMUs
+      - description: Revision registers, second auxiliary address range, or
+          upper engine address range when split around embedded IOMMUs
+      - description: Third auxiliary address range or upper engine address range
+          when split around embedded IOMMUs
+      - description: Fourth auxiliary address range or upper engine address
+          range when split around embedded IOMMUs
+      - description: Fifth auxiliary address range or upper engine address range
+          when split around embedded IOMMUs
+      - description: Upper engine address range when split around embedded IOMMUs
 
   clocks:
     minItems: 3
@@ -505,13 +509,14 @@ allOf:
         interrupts:
           maxItems: 1
         reg:
-          minItems: 3
-          maxItems: 3
+          minItems: 4
+          maxItems: 4
         reg-names:
           items:
             - const: engine
             - const: pmgr
             - const: aux-0
+            - const: engine-hi
         power-domains:
           minItems: 5
           maxItems: 5
@@ -562,14 +567,15 @@ allOf:
         interrupts:
           maxItems: 1
         reg:
-          maxItems: 4
+          maxItems: 5
         reg-names:
           minItems: 1
           items:
             - const: engine
             - const: pmgr
             - const: set
-            - const: fuse
+            - enum: [fuse, engine-hi]
+            - const: engine-hi
         apple,exclave-assigned: false
       required:
         - interrupt-names
@@ -626,13 +632,13 @@ allOf:
     then:
       properties:
         reg:
-          minItems: 5
-          maxItems: 6
+          minItems: 6
+          maxItems: 7
         reg-names:
-          minItems: 5
-          maxItems: 6
+          minItems: 6
+          maxItems: 7
           items:
-            enum: [engine, pmgr, aux-0, aux-1, aux-2, aux-3, aux-4]
+            enum: [engine, pmgr, aux-0, aux-1, aux-2, aux-3, aux-4, engine-hi]
         interrupts:
           maxItems: 1
         power-domains:
@@ -650,7 +656,7 @@ allOf:
     then:
       properties:
         reg:
-          minItems: 6
+          minItems: 7
         apple,ane-type:
           const: 0xc0
         apple,dapf-ranges:
@@ -677,7 +683,7 @@ allOf:
     then:
       properties:
         reg:
-          minItems: 5
+          minItems: 6
         apple,ane-type:
           const: 0xe0
         apple,dapf-ranges:
@@ -727,11 +733,14 @@ allOf:
     then:
       properties:
         reg:
-          minItems: 3
-          maxItems: 3
+          minItems: 4
+          maxItems: 4
         reg-names:
-          minItems: 3
-          maxItems: 3
+          items:
+            - const: engine
+            - const: pmgr
+            - const: set
+            - const: engine-hi
         power-domains:
           minItems: 8
       required:
@@ -747,9 +756,15 @@ allOf:
     then:
       properties:
         reg:
-          minItems: 4
+          minItems: 5
+          maxItems: 5
         reg-names:
-          minItems: 4
+          items:
+            - const: engine
+            - const: pmgr
+            - const: set
+            - const: fuse
+            - const: engine-hi
         power-domains:
           minItems: 7
           maxItems: 7
@@ -886,10 +901,11 @@ examples:
 
         ane@284000000 {
             compatible = "apple,t6021-ane";
-            reg = <0x2 0x84000000 0x0 0x2000000>,
+            reg = <0x2 0x84000000 0x0 0x1800000>,
                   <0x2 0x8e080000 0x0 0x4034>,
-                  <0x2 0x8e08c000 0x0 0x4000>;
-            reg-names = "engine", "pmgr", "set";
+                  <0x2 0x8e08c000 0x0 0x4000>,
+                  <0x2 0x85824000 0x0 0x7dc000>;
+            reg-names = "engine", "pmgr", "set", "engine-hi";
             interrupt-parent = <&aic>;
             interrupts = <AIC_IRQ 0 884 IRQ_TYPE_LEVEL_HIGH>;
             interrupt-names = "ane";
