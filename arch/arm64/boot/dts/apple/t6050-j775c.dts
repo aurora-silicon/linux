@@ -827,6 +827,8 @@
 				compatible = "apple,smc-hwmon";
 				apple,discover-temperatures;
 				apple,soc-die-keys = "TCMb";
+				apple,soc-die-passive-millicelsius = <100000>;
+				apple,soc-die-hot-millicelsius = <110000>;
 				apple,thermal-pressure-key = "mTPL";
 
 				power-PD0R {
@@ -4689,7 +4691,7 @@
 				0x8000 0x23 0x88000000 0x00 0x8000>;
 			#clock-cells = <0x01>;
 			apple,pmgr = <&pmgr0>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		spmi@28a054000 {
