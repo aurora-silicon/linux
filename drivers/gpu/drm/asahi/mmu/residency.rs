@@ -769,6 +769,8 @@ impl Vm {
                 }
                 return Err(error);
             }
+            // With no context naming this root, nothing above invalidated anything.
+            mem::tlbi_drain_gl2();
             {
                 let Some(mut segments) = bo.data().segments.try_lock() else {
                     gate.note_evicted();
@@ -865,6 +867,8 @@ impl Vm {
                     inner.tlbi_context_mask(start, range as usize, contexts);
                     Ok(())
                 })?;
+                // With no context naming this root, nothing above invalidated anything.
+                mem::tlbi_drain_gl2();
                 {
                     let Some(mut segments) = bo.data().segments.try_lock() else {
                         return Ok(true);
