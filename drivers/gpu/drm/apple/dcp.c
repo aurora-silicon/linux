@@ -3578,8 +3578,20 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		if (ret)
 			goto out_withdraw;
 	}
-	timeout = dcp_uses_t6020_tunnel_flow(dcp) ?
-		  DPTX_TUNNEL_CONNECT_TIMEOUT : DPTX_CONNECT_TIMEOUT;
+	/*
+	 * Keep the existing T6020 wait. Other tunnels get the longer wait
+	 * only when this connect runs from the Type-C reconnect work, off
+	 * the fabric lock (see dcp_tb_external()), and the firmware can
+	 * train before the wait ends. Late HPD and compact paths can
+	 * intentionally time out here.
+	 */
+	if (dcp_uses_t6020_tunnel_flow(dcp) ||
+	    (dcp_is_usb4_output(dcp) &&
+	     (dcp->external || dcp_t8132_ext_hw(dcp)) &&
+	     !late_hpd && !compact))
+		timeout = DPTX_TUNNEL_CONNECT_TIMEOUT;
+	else
+		timeout = DPTX_CONNECT_TIMEOUT;
 	/*
 	 * A converter just powered up needs longer to boot than this wait,
 	 * and its port does not need the link configuration (below): do not
