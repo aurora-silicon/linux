@@ -508,6 +508,9 @@ ASAHI_TESTS = {
     'mic-indicator-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('drop-hpai', 'drop-lpai', 'ungated-lp-ring', 'drop-notch-hpai', 'drop-notch-camera',
                                                    'led-on-neo', 'drop-notch-led'), out('--output') + ['--dtc', '{dtc}']),
+    'capture-privacy-v3-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-alpha-floor', 'drop-contrast-check', 'drop-size-floor',
+                                   'drop-bounds-check', 'drop-sprite-ctm-check'), out()),
     'aop-bootargs-tests.py': [([], PASS)],
     # 24dc422773c9 registers another child device for each repeated service announcement.
     'aop-service-tests.py': [([], PASS),
@@ -558,6 +561,9 @@ ASAHI_TESTS = {
     'apple-dart-dapf-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('missing-guard', 'ignore-replay', 'ignore-orphan',
                                    'ignore-orphan-r0', 'ignore-r0', 'ignore-orphan-ctrl',
+                                   'ignore-no-window-replay', 'ignore-no-window-r20',
+                                   'ignore-no-window-r0', 'ignore-no-window-ctrl',
+                                   'reject-mapping-only',
                                    'skip-ctrl-length', 'ignore-ctrl', 'wrong-default-ctrl'), out()),
     'apple-dart-dcp-placeholder-tests.py': [([], PASS), (['--keep-placeholders'], KILL)],
     'apple-dart-fw-tests.py': [(out(), PASS)],

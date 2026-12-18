@@ -1508,17 +1508,18 @@ impl Vm {
     }
 
     fn classic_render_idle(st: &VmClassicRenderState) -> bool {
+        let target = (st.pipe.submitted != 0).then_some(st.pipe.last_target);
         // SAFETY: offsets lie within `rgraph` (`CL_R_GRAPH_BYTES` = 0x9000).
         unsafe {
             let ta = st.fw.classic_qstate_idle(
                 st.pipe.rgraph.cpu.add(CL_R_TA_QSTATE_OFF),
                 st.pipe.rgraph.cpu.add(CL_R_TA_USER_STAMP_OFF),
-                st.pipe.last_target,
+                target,
             );
             let fs = st.fw.classic_qstate_idle(
                 st.pipe.rgraph.cpu.add(CL_R_FS_QSTATE_OFF),
                 st.pipe.rgraph.cpu.add(CL_R_FS_USER_STAMP_OFF),
-                st.pipe.last_target,
+                target,
             );
             ta && fs
         }
@@ -2816,7 +2817,8 @@ impl Vm {
     }
 
     fn classic_pass_slot_retired(pipe: &ClassicRenderPipe, rslot: usize) -> bool {
-        let target = pipe.slot_target[rslot];
+        // The stamp wraps through zero, which still names a live pass.
+        let Some(target) = pipe.slot_target[rslot] else { return true };
         let rg = pipe.rgraph.cpu;
         // SAFETY: offsets lie within `rgraph` (`CL_R_GRAPH_BYTES`).
         let (ta_st, fs_st, ta_rd, fs_rd) = unsafe {
@@ -2884,8 +2886,7 @@ impl Vm {
             let rslot = (st.pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
             let same_gen = rp.last_reset_gen.load(Ordering::Acquire) == fw.reset_generation();
             let busy = same_gen
-                && ((st.pipe.slot_target[rslot] != 0
-                    && !Self::classic_pass_slot_retired(&st.pipe, rslot))
+                && (!Self::classic_pass_slot_retired(&st.pipe, rslot)
                     || (st.pipe.registered && !Self::classic_ring_has_room(&st.pipe)));
             if !busy {
                 let prepared_rgen = Self::classic_render_prepare(rp)?;

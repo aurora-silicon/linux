@@ -585,6 +585,22 @@ struct apple_dart {
 	bool retained_mtp_translated;
 	bool retained_mtp_narrow;
 	bool retained_mtp_narrowed;
+	/*
+	 * A narrowed live coprocessor DART stays active across committed deep
+	 * sleep while DRAM (and its page tables) is powered down. It enters
+	 * DART pass-through (keeping the loader's DAPF) only across the
+	 * committed sleep and restores narrowed translation on return.
+	 */
+	bool sleep_passthrough_active;
+	bool sleep_passthrough_failed;
+	bool sleep_passthrough_lost;
+	bool sleep_passthrough_log_err;
+	bool sleep_passthrough_entry_err;
+	bool sleep_passthrough_err_ttbr;
+	u16 sleep_passthrough_err_sid;
+	u32 sleep_passthrough_entry_tcr0;
+	u32 sleep_passthrough_err_got;
+	u32 sleep_passthrough_err_want;
 	/* Cold ANE owns SID0 only; all other streams remain inherited. */
 	bool cold_ane;
 	u16 managed_sids;
@@ -2570,7 +2586,8 @@ static void apple_dart_apply_own_tunables(struct apple_dart *dart)
 	}
 }
 
-static int apple_dart_hw_finish_reset(struct apple_dart *dart)
+static int __apple_dart_hw_finish_reset(struct apple_dart *dart,
+					bool ignore_tlb_timeout)
 {
 	struct apple_dart_stream_map stream_map = { .dart = dart };
 	int ret;
@@ -2612,13 +2629,35 @@ static int apple_dart_hw_finish_reset(struct apple_dart *dart)
 
 	bitmap_set(stream_map.sidmap, 0, dart->num_streams);
 	ret = dart->hw->invalidate_tlb(&stream_map);
-	if (ret)
-		dev_err(dart->dev, "failed to flush the TLBs after reset: %d\n", ret);
+	if (ret) {
+		if (ret == -ETIMEDOUT && ignore_tlb_timeout &&
+		    dart->hw->type == DART_T8110 &&
+		    (apple_dart_readl(dart, DART_T8110_TLB_CMD) &
+		     DART_T8110_TLB_CMD_BUSY)) {
+			/*
+			 * Only a post-unlock TLB flush timeout with BUSY still
+			 * latched is absorbed here; unlock timeouts return
+			 * above before error masks and enables are restored.
+			 * Tables are already active, so avoid failing every
+			 * subsequent resume with -ETIMEDOUT.
+			 */
+			dev_err_once(dart->dev,
+				     "TLB flush timed out on narrowed live DART; continuing with active tables\n");
+			ret = 0;
+		} else {
+			dev_err(dart->dev, "failed to flush the TLBs after reset: %d\n", ret);
+		}
+	}
 
 	if (dart->full_errors)
 		apple_dart_t8110_enable_errors(dart);
 
 	return ret;
+}
+
+static int apple_dart_hw_finish_reset(struct apple_dart *dart)
+{
+	return __apple_dart_hw_finish_reset(dart, false);
 }
 
 static bool apple_dart_managed_static_bypass(u32 tcr)
@@ -6025,11 +6064,121 @@ static bool apple_dart_mtp_streams_valid(const struct apple_dart *dart,
 	return true;
 }
 
+/* Upper bound on apple,dapf-ranges entries accepted during live MTP narrowing. */
+#define DART_MTP_MAX_DAPF_RANGES 32
+
+static bool apple_dart_mtp_needs_dapf(const struct apple_dart *dart,
+				      const struct device_node *client,
+				      const struct device_node *chosen)
+{
+	if (!dart)
+		return false;
+	if (dart->dapf)
+		return true;
+	if (!client || !of_device_is_compatible(client, "apple,mtp"))
+		return false;
+	return chosen &&
+	       of_property_match_string(chosen,
+					"linux-enablement-mac,dapf-handoff",
+					"/arm-io/mtp") >= 0;
+}
+
+/*
+ * Round an inclusive DAPF filter window [raw_start, raw_end] outward to
+ * @dart's page size and verify that it can be identity-mapped in @dart's
+ * translated page table without overflowing or overlapping reserved DRAM.
+ * Unlike apple_dart_mtp_region_valid(), this permits SoC MMIO windows outside
+ * the DMA allocator aperture [dma_min, dma_max] when a 4-level table is used
+ * (4-level T8110 DARTs translate from DVA 0).
+ */
+static bool apple_dart_mtp_dapf_page_range(const struct apple_dart *dart,
+					   u64 raw_start, u64 raw_end,
+					   const struct resource *dram,
+					   int n_dram, phys_addr_t *page_start,
+					   size_t *page_len)
+{
+	u64 mask, pstart, pend, len;
+	u32 eff_ias;
+	int i;
+
+	if (!dart || dart->dma_offset || dart->pgsize != PAGE_SIZE ||
+	    !is_power_of_2(dart->pgsize) || !dart->dma_max)
+		return false;
+	if (raw_start > raw_end)
+		return false;
+
+	mask = dart->pgsize - 1;
+	pstart = raw_start & ~mask;
+	pend = raw_end | mask;
+	if (!pstart || check_add_overflow(pend - pstart, 1ULL, &len) || len > SIZE_MAX)
+		return false;
+
+	if (dart->ias >= 64 || dart->oas >= 64)
+		return false;
+	eff_ias = min_t(u32, dart->ias, fls64(dart->dma_max));
+	if (pend >= BIT_ULL(eff_ias) || pend >= BIT_ULL(dart->oas))
+		return false;
+	if ((pstart < dart->dma_min || pend > dart->dma_max) && !dart->four_level)
+		return false;
+
+	for (i = 0; i < n_dram; i++) {
+		if (pstart <= dram[i].end && pend >= dram[i].start)
+			return false;
+	}
+
+	if (page_start)
+		*page_start = pstart;
+	if (page_len)
+		*page_len = len;
+	return true;
+}
+
+static bool apple_dart_mtp_dapf_valid(const struct apple_dart *dart,
+				      const struct device_node *client,
+				      const struct device_node *chosen,
+				      const struct resource *dram, int n_dram,
+				      const char **reason)
+{
+	const struct device_node *np = dart && dart->dev ? dart->dev->of_node : NULL;
+	int i, n;
+
+	if (!np || !of_property_present(np, "apple,dapf-ranges")) {
+		if (apple_dart_mtp_needs_dapf(dart, client, chosen)) {
+			if (reason)
+				*reason = "active DAPF handoff without apple,dapf-ranges";
+			return false;
+		}
+		return true;
+	}
+
+	n = of_property_count_u64_elems(np, "apple,dapf-ranges");
+	if (n <= 0 || n % 2 || n / 2 > DART_MTP_MAX_DAPF_RANGES) {
+		if (reason)
+			*reason = "invalid apple,dapf-ranges entry count";
+		return false;
+	}
+
+	for (i = 0; i < n; i += 2) {
+		u64 start, end;
+
+		if (of_property_read_u64_index(np, "apple,dapf-ranges", i, &start) ||
+		    of_property_read_u64_index(np, "apple,dapf-ranges", i + 1, &end) ||
+		    !apple_dart_mtp_dapf_page_range(dart, start, end, dram, n_dram,
+						    NULL, NULL)) {
+			if (reason)
+				*reason = "invalid apple,dapf-ranges window";
+			return false;
+		}
+	}
+	return true;
+}
+
 static bool apple_dart_mtp_can_narrow(const struct apple_dart *dart)
 {
 	struct device_node *client __free(device_node) = NULL;
 	DECLARE_BITMAP(dt_sids, DART_MAX_STREAMS) = {};
 	struct resource regions[8];
+	const char *reason = NULL;
 	u32 cells[4 * 5];
 	int i, j, count, mem_count, n_regions = 0;
 
@@ -6121,7 +6270,34 @@ static bool apple_dart_mtp_can_narrow(const struct apple_dart *dart)
 		if (!covered)
 			return false;
 	}
+
+	if (!apple_dart_mtp_dapf_valid(dart, client, of_chosen, regions, n_regions,
+				       &reason)) {
+		dev_warn(dart->dev, "Skipping live MTP narrowing: %s; keeping bypass\n",
+			 reason);
+		return false;
+	}
 	return true;
+}
+
+static int apple_dart_mtp_add_resv_region(struct list_head *head,
+					  phys_addr_t start, size_t length,
+					  int prot)
+{
+	struct iommu_resv_region *existing, *region;
+
+	list_for_each_entry(existing, head, list) {
+		if (existing->type == IOMMU_RESV_DIRECT &&
+		    existing->start == start && existing->length == length)
+			return 0;
+	}
+
+	region = iommu_alloc_resv_region(start, length, prot,
+					 IOMMU_RESV_DIRECT, GFP_KERNEL);
+	if (!region)
+		return -ENOMEM;
+	list_add_tail(&region->list, head);
+	return 0;
 }
 
 static void apple_dart_get_mtp_resv_regions(struct device *dev,
@@ -6129,8 +6305,9 @@ static void apple_dart_get_mtp_resv_regions(struct device *dev,
 {
 	struct apple_dart_master_cfg *cfg = dev_iommu_priv_get(dev);
 	struct device_node *client __free(device_node) = NULL;
+	struct resource dram[8];
 	struct apple_dart *dart;
-	int i, mem_count;
+	int i, mem_count, n_dram = 0, n_dapf;
 
 	if (!cfg || !cfg->stream_maps[0].dart || cfg->stream_maps[1].dart)
 		return;
@@ -6146,9 +6323,7 @@ static void apple_dart_get_mtp_resv_regions(struct device *dev,
 	for (i = 0; i < mem_count; i++) {
 		struct device_node *mem __free(device_node) =
 			of_parse_phandle(client, "memory-region", i);
-		struct iommu_resv_region *existing, *region;
 		struct resource res;
-		bool dup = false;
 
 		if (!mem || !of_property_read_bool(mem, "no-map") ||
 		    of_property_read_bool(mem, "reusable") ||
@@ -6156,24 +6331,32 @@ static void apple_dart_get_mtp_resv_regions(struct device *dev,
 			continue;
 		if (!apple_dart_mtp_region_valid(dart, res.start, resource_size(&res)))
 			continue;
-
-		list_for_each_entry(existing, head, list) {
-			if (existing->type == IOMMU_RESV_DIRECT &&
-			    existing->start == res.start &&
-			    existing->length == resource_size(&res)) {
-				dup = true;
-				break;
-			}
-		}
-		if (dup)
-			continue;
-
-		region = iommu_alloc_resv_region(res.start, resource_size(&res),
-						 IOMMU_READ | IOMMU_WRITE,
-						 IOMMU_RESV_DIRECT, GFP_KERNEL);
-		if (!region)
+		if (n_dram < ARRAY_SIZE(dram))
+			dram[n_dram++] = res;
+		if (apple_dart_mtp_add_resv_region(head, res.start, resource_size(&res),
+						   IOMMU_READ | IOMMU_WRITE))
 			return;
-		list_add_tail(&region->list, head);
+	}
+
+	n_dapf = of_property_count_u64_elems(dart->dev->of_node, "apple,dapf-ranges");
+	if (n_dapf <= 0 || n_dapf % 2 || n_dapf / 2 > DART_MTP_MAX_DAPF_RANGES)
+		return;
+
+	for (i = 0; i < n_dapf; i += 2) {
+		phys_addr_t pstart;
+		size_t plen;
+		u64 start, end;
+
+		if (of_property_read_u64_index(dart->dev->of_node, "apple,dapf-ranges",
+					       i, &start) ||
+		    of_property_read_u64_index(dart->dev->of_node, "apple,dapf-ranges",
+					       i + 1, &end) ||
+		    !apple_dart_mtp_dapf_page_range(dart, start, end, dram, n_dram,
+						    &pstart, &plen))
+			continue;
+		if (apple_dart_mtp_add_resv_region(head, pstart, plen,
+						   IOMMU_READ | IOMMU_WRITE | IOMMU_MMIO))
+			return;
 	}
 }
 
@@ -6940,8 +7123,16 @@ static int apple_dart_dapf_parse(struct platform_device *pdev, struct apple_dart
 	}
 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "dapf");
-	if (!res)
-		return dev_err_probe(dev, -EINVAL, "DAPF replay needs a dapf register window\n");
+	if (!res) {
+		if (of_property_present(np, "apple,dapf-r20") ||
+		    of_property_present(np, "apple,dapf-ctrl") ||
+		    of_property_present(np, "apple,dapf-r0") ||
+		    of_property_read_bool(np, "apple,restore-on-power-up"))
+			return dev_err_probe(dev, -EINVAL,
+					     "DAPF replay needs a dapf register window\n");
+		/* Mapping-only ranges (no hardware replay) are parsed on demand. */
+		return 0;
+	}
 	n = of_property_count_u64_elems(np, "apple,dapf-ranges");
 	if (n <= 0 || n % 2)
 		return dev_err_probe(dev, -EINVAL, "apple,dapf-ranges needs start and end pairs\n");
@@ -7005,7 +7196,7 @@ static void apple_dart_dapf_replay(struct apple_dart *dart, bool always)
 		apple_dart_dapf_t8020_replay(dart, always);
 		return;
 	}
-	if (!dart->dapf_count)
+	if (!dart->dapf || !dart->dapf_count)
 		return;
 	if (!always && apple_dart_dapf_holds(dart))
 		return;
@@ -7315,6 +7506,46 @@ static bool apple_dart_selects_fw_mirror(const struct apple_dart *dart,
 static bool apple_dart_hib_defer_probe(bool hw_locked, bool resume_pending)
 {
 	return hw_locked && resume_pending;
+}
+
+#define DART_MAX_SLEEP_PASSTHROUGH 8
+
+/*
+ * Protects slot updates during probe/remove only. The committed-sleep enter
+ * and exit hooks run with local IRQs masked, all other CPUs parked, and
+ * dpm_suspend_noirq() complete, so they scan the fixed array with READ_ONCE()
+ * and never take a lock that a parked CPU could hold.
+ */
+static DEFINE_SPINLOCK(apple_dart_sleep_passthrough_lock);
+static struct apple_dart *apple_dart_sleep_passthrough_darts[DART_MAX_SLEEP_PASSTHROUGH];
+
+static int apple_dart_sleep_passthrough_register(struct apple_dart *dart)
+{
+	unsigned int i, free_slot = DART_MAX_SLEEP_PASSTHROUGH;
+
+	guard(spinlock_irqsave)(&apple_dart_sleep_passthrough_lock);
+	for (i = 0; i < DART_MAX_SLEEP_PASSTHROUGH; i++) {
+		if (apple_dart_sleep_passthrough_darts[i] == dart)
+			return 0;
+		if (!apple_dart_sleep_passthrough_darts[i] &&
+		    free_slot == DART_MAX_SLEEP_PASSTHROUGH)
+			free_slot = i;
+	}
+	if (free_slot == DART_MAX_SLEEP_PASSTHROUGH)
+		return -ENOSPC;
+	WRITE_ONCE(apple_dart_sleep_passthrough_darts[free_slot], dart);
+	return 0;
+}
+
+static void apple_dart_sleep_passthrough_unregister(struct apple_dart *dart)
+{
+	unsigned int i;
+
+	guard(spinlock_irqsave)(&apple_dart_sleep_passthrough_lock);
+	for (i = 0; i < DART_MAX_SLEEP_PASSTHROUGH; i++) {
+		if (apple_dart_sleep_passthrough_darts[i] == dart)
+			WRITE_ONCE(apple_dart_sleep_passthrough_darts[i], NULL);
+	}
 }
 
 static int apple_dart_probe(struct platform_device *pdev)
@@ -8168,9 +8399,17 @@ params_done:
 		dev_dbg(dev, "Retaining the live coprocessor bypass\n");
 	}
 	if (dart->retained_mtp && apple_dart_mtp_can_narrow(dart)) {
-		dart->retained_mtp = false;
-		dart->retained_mtp_narrow = true;
-		dev_dbg(dev, "Narrowing live MTP bypass to strict DMA over reserved buffers\n");
+		if (!IS_BUILTIN(CONFIG_APPLE_DART) && IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)) {
+			dev_warn(dev, "Skipping live MTP narrowing: driver is modular and unreachable from built-in sleep\n");
+		} else if (!dart->supports_bypass) {
+			dev_warn(dev, "Skipping live MTP narrowing: DART cannot pass through across sleep\n");
+		} else if (apple_dart_sleep_passthrough_register(dart)) {
+			dev_warn(dev, "Skipping live MTP narrowing: sleep pass-through registry full\n");
+		} else {
+			dart->retained_mtp = false;
+			dart->retained_mtp_narrow = true;
+			dev_dbg(dev, "Narrowing live MTP bypass to strict DMA over reserved buffers\n");
+		}
 	}
 	if (dart->preserve_display) {
 		if (dart->hw->type != DART_T8110 || !bitmap_empty(dart->remapped, DART_MAX_STREAMS)) {
@@ -8349,6 +8588,7 @@ err_free_irq:
 	if (dart->irq >= 0)
 		apple_dart_free_irq(dart);
 err_clk_disable:
+	apple_dart_sleep_passthrough_unregister(dart);
 	if (dart->managed_sids && dart->retained && !READ_ONCE(dart->managed_failed))
 		apple_dart_managed_quarantine(dart);
 	if (dart->sid16_ops)
@@ -8503,6 +8743,8 @@ static void apple_dart_remove(struct platform_device *pdev)
 {
 	struct apple_dart *dart = platform_get_drvdata(pdev);
 	guard(apple_dart_v27_lifecycle)(&dart->v27_lifecycle);
+
+	apple_dart_sleep_passthrough_unregister(dart);
 
 	if (dart->cold_ane) {
 		dev_warn(&pdev->dev, "cold ANE DART retained until reset\n");
@@ -8739,6 +8981,169 @@ static void apple_dart_save_state(struct apple_dart *dart)
 	}
 }
 
+static bool apple_dart_sleep_passthrough_verify(struct apple_dart *dart)
+{
+	unsigned int sid, idx;
+
+	for (sid = 0; sid < dart->num_streams; sid++) {
+		u32 tcr = apple_dart_readl(dart, DART_TCR(dart, sid));
+
+		if (tcr != dart->save_tcr[sid]) {
+			WRITE_ONCE(dart->sleep_passthrough_failed, true);
+			dart->sleep_passthrough_log_err = true;
+			dart->sleep_passthrough_err_ttbr = false;
+			dart->sleep_passthrough_err_sid = sid;
+			dart->sleep_passthrough_err_got = tcr;
+			dart->sleep_passthrough_err_want = dart->save_tcr[sid];
+			return false;
+		}
+		for (idx = 0; idx < dart->hw->ttbr_count; idx++) {
+			u32 ttbr = apple_dart_readl(dart, DART_TTBR(dart, sid, idx));
+			u32 want = dart->save_ttbr[sid][idx];
+
+			if (ttbr != want && ((ttbr | want) & dart->hw->ttbr_valid)) {
+				WRITE_ONCE(dart->sleep_passthrough_failed, true);
+				dart->sleep_passthrough_log_err = true;
+				dart->sleep_passthrough_err_ttbr = true;
+				dart->sleep_passthrough_err_sid = sid;
+				dart->sleep_passthrough_err_got = ttbr;
+				dart->sleep_passthrough_err_want = want;
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+static void apple_dart_sleep_passthrough_enter_one(struct apple_dart *dart)
+{
+	unsigned int sid;
+	u32 tcr0;
+
+	if (!dart->retained_mtp_narrowed || !dart->supports_bypass ||
+	    dart->hw->type != DART_T8110 || dart->sleep_passthrough_active ||
+	    READ_ONCE(dart->sleep_passthrough_failed))
+		return;
+
+	/*
+	 * Refresh the saved translation only while translation is active so an
+	 * unexpected register reset cannot be captured as the restore target.
+	 */
+	if (apple_dart_readl(dart, DART_TCR(dart, 0)) & DART_T8110_TCR_TRANSLATE_ENABLE)
+		apple_dart_save_state(dart);
+
+	/*
+	 * Leave DART_T8110_TCR_BYPASS_DAPF clear so the loader-programmed
+	 * address filter remains untouched while DRAM is down. Switch every
+	 * translating stream and every statically remapped stream so no active
+	 * stream can trigger a page-table walk while DRAM is unreachable.
+	 */
+	for (sid = 0; sid < dart->num_streams; sid++) {
+		if ((dart->save_tcr[sid] & DART_T8110_TCR_TRANSLATE_ENABLE) ||
+		    test_bit(sid, dart->remapped))
+			apple_dart_writel(dart, DART_T8110_TCR_BYPASS_DART,
+					  DART_TCR(dart, sid));
+	}
+	/* Order bypass TCR writes before readback and memory shutdown. */
+	wmb();
+	tcr0 = apple_dart_readl(dart, DART_TCR(dart, 0));
+	if (dart->version < 0x0204 && !apple_dart_managed_static_bypass(tcr0)) {
+		dart->sleep_passthrough_entry_err = true;
+		dart->sleep_passthrough_entry_tcr0 = tcr0;
+	}
+	dart->sleep_passthrough_active = true;
+}
+
+static void apple_dart_sleep_passthrough_exit_one(struct apple_dart *dart)
+{
+	unsigned int sid, idx;
+
+	if (!dart->sleep_passthrough_active)
+		return;
+
+	/*
+	 * Note if the DART lost state across the sleep so apple_dart_resume()
+	 * still takes the full non-retained restore path to reapply tunables
+	 * and error masks. enter() never writes TTBRs, so a changed valid
+	 * TTBR(0,0) catches state loss on all revisions, including >= 0x0204
+	 * where TCR bypass bits do not read back.
+	 */
+	{
+		u32 ttbr0 = apple_dart_readl(dart, DART_TTBR(dart, 0, 0));
+		u32 want0 = dart->save_ttbr[0][0];
+
+		if ((dart->version < 0x0204 &&
+		     !apple_dart_managed_static_bypass(apple_dart_readl(dart,
+									DART_TCR(dart, 0)))) ||
+		    (ttbr0 != want0 && ((ttbr0 | want0) & dart->hw->ttbr_valid)))
+			dart->sleep_passthrough_lost = true;
+	}
+
+	for (sid = 0; sid < dart->num_streams; sid++)
+		for (idx = 0; idx < dart->hw->ttbr_count; idx++)
+			apple_dart_writel(dart, dart->save_ttbr[sid][idx],
+					  DART_TTBR(dart, sid, idx));
+	/* Order saved TTBR writes before restoring translating TCRs. */
+	wmb();
+	(void)apple_dart_readl(dart, DART_TTBR(dart, 0, 0));
+
+	for (sid = 0; sid < dart->num_streams; sid++)
+		apple_dart_writel(dart, dart->save_tcr[sid], DART_TCR(dart, sid));
+	apple_dart_hw_apply_remaps(dart);
+	for (idx = 0; idx < BITS_TO_U32(dart->num_streams); idx++)
+		apple_dart_writel(dart, U32_MAX, dart->hw->enable_streams + 4 * idx);
+	/* Order restored TCR and enable writes before readback verification. */
+	wmb();
+
+	apple_dart_sleep_passthrough_verify(dart);
+	dart->sleep_passthrough_active = false;
+}
+
+static void apple_dart_sleep_passthrough_report(struct apple_dart *dart)
+{
+	if (dart->sleep_passthrough_entry_err) {
+		dart->sleep_passthrough_entry_err = false;
+		dev_warn(dart->dev,
+			 "sleep pass-through entry readback mismatch: TCR0=0x%08x\n",
+			 dart->sleep_passthrough_entry_tcr0);
+	}
+	if (dart->sleep_passthrough_log_err) {
+		dart->sleep_passthrough_log_err = false;
+		dev_err(dart->dev,
+			"failed to restore narrowed translation after sleep (SID %u %s=0x%08x, expected 0x%08x); refusing further sleeps\n",
+			dart->sleep_passthrough_err_sid,
+			dart->sleep_passthrough_err_ttbr ? "TTBR" : "TCR",
+			dart->sleep_passthrough_err_got,
+			dart->sleep_passthrough_err_want);
+	}
+}
+
+void apple_dart_sleep_passthrough_enter(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < DART_MAX_SLEEP_PASSTHROUGH; i++) {
+		struct apple_dart *dart = READ_ONCE(apple_dart_sleep_passthrough_darts[i]);
+
+		if (dart)
+			apple_dart_sleep_passthrough_enter_one(dart);
+	}
+}
+EXPORT_SYMBOL_GPL(apple_dart_sleep_passthrough_enter);
+
+void apple_dart_sleep_passthrough_exit(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < DART_MAX_SLEEP_PASSTHROUGH; i++) {
+		struct apple_dart *dart = READ_ONCE(apple_dart_sleep_passthrough_darts[i]);
+
+		if (dart)
+			apple_dart_sleep_passthrough_exit_one(dart);
+	}
+}
+EXPORT_SYMBOL_GPL(apple_dart_sleep_passthrough_exit);
+
 static void apple_dart_sleep_write(struct apple_dart *dart,
 				   const struct apple_dart_sleep_list *list)
 {
@@ -8925,6 +9330,8 @@ static __maybe_unused int apple_dart_suspend(struct device *dev)
 	/* Runtime PM may not stop the live MTP; system sleep uses its own callbacks. */
 	if (dart->live_mtp)
 		return -EBUSY;
+	if (READ_ONCE(dart->sleep_passthrough_failed) && pm_suspend_via_firmware())
+		return -EIO;
 	/* Native owners restore after host clocks and before their requesters. */
 	if ((dart->managed_sids && READ_ONCE(dart->sleep_record)) || READ_ONCE(dart->cio_active))
 		return 0;
@@ -9335,6 +9742,8 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 	unsigned int sid, idx;
 	int ret;
 
+	apple_dart_sleep_passthrough_report(dart);
+
 	/* Do not enable DMA or overwrite its snapshot behind the display sleep's owner. */
 	if (dart->m5_sleep_owner || READ_ONCE(dart->display_dark))
 		return 0;
@@ -9435,13 +9844,23 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 	 * again, and the firmware's first access through it faults.
 	 */
 	if (!dart->restore_on_power_up && !dart->host_restart &&
+	    !dart->sleep_passthrough_lost &&
 	    apple_dart_state_retained(dart)) {
 		/* Nothing was lost, only drop what the TLBs may still hold. */
-		if (!dart->reset_incomplete)
+		if (!dart->reset_incomplete) {
+			/*
+			 * No mappings are removed while asleep, and any unmap
+			 * while awake already invalidates the TLB. Skip the
+			 * wake-time flush on a narrowed live DART to avoid
+			 * stalling TLB_CMD while its coprocessor is active.
+			 */
+			if (dart->retained_mtp_narrowed)
+				return 0;
 			return apple_dart_invalidate_each_stream(dart);
+		}
 
 		/* A failed resume restored the translations: finish its reset. */
-		ret = apple_dart_hw_finish_reset(dart);
+		ret = __apple_dart_hw_finish_reset(dart, dart->retained_mtp_narrowed);
 		dart->reset_incomplete = ret;
 		return ret;
 	}
@@ -9496,10 +9915,11 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 
 		if (!dart->tunneled && dart->tunables)
 			apple_dart_apply_own_tunables(dart);
-		ret = apple_dart_hw_finish_reset(dart);
+		ret = __apple_dart_hw_finish_reset(dart, true);
 		apple_dart_dapf_replay(dart, dart->restore_on_power_up);
 		if (dart->resume_tunables)
 			apple_dart_apply_tunables(dart, dart->resume_tunables);
+		dart->sleep_passthrough_lost = false;
 		dart->reset_incomplete = ret;
 		return ret;
 	}
@@ -9759,6 +10179,11 @@ static int apple_dart_system_suspend(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
+	if (READ_ONCE(dart->sleep_passthrough_failed) &&
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE) {
+		dev_err(dev, "refusing sleep after failed narrowed translation restore\n");
+		return -EIO;
+	}
 	if (dart->pmp_sleep_managed && READ_ONCE(dart->pmp_wake_gated))
 		return 0;
 	/*
