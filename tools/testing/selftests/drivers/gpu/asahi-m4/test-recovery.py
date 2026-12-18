@@ -271,7 +271,7 @@ mod protocol {
     #[derive(Default)]
     struct Events {
         errors:u32,last_error:Option<Event>,recovery_started_ns:Option<u64>,
-        recovery_statistics:u32,grow:Vec<u8>,
+        recovery_statistics:u32,grow:Vec<u8>,channel_errors:u32,
     }
     #[derive(Default)]
     struct Mock {
@@ -296,6 +296,7 @@ mod protocol {
             NOW.with(|c|c.set(0));
             let mut fw=Self::default();
             fw.events.errors=1;
+            fw.events.channel_errors=17;
             fw.events.last_error=Some(Event{generation:6,slot:15});
             fw.reads.extend(phases);
             fw.engine.flights.push(Flight{job:Arc::new(Job(1)),group:vec![Arc::new(Job(2))]});
@@ -306,13 +307,18 @@ mod protocol {
             let (p,g)=self.reads.pop_front().unwrap_or((2,0));
             self.generation=g; Ok(p)
         }
-        fn firmware_w32(&mut self,_:usize,p:u32)->Result {self.writes.push(p);Ok(())}
+        fn firmware_w32(&mut self,_:usize,p:u32)->Result {
+            if p==2 { self.events.channel_errors+=1; }
+            self.writes.push(p);Ok(())
+        }
         fn firmware_generation(&self)->Result<u64>{Ok(self.generation)}
         fn drain_auxiliary_rings(&self)->Result{Ok(())}
         fn drain_rings(&self)->Result{Ok(())}
         fn recovery_snapshot(&self)->Result<[u32;4]>{Ok([0;4])}
         fn log_recovery_faults(&self,_:Option<&regs::FaultScan>,_:u32){}
-        fn log_render_frontier(&self, event:u32, stage:&[u32;4]) {
+        fn log_render_frontier(&self, event:u32, stage:&[u32;4], channel_errors:u32) {
+            assert_eq!(channel_errors, 17);
+            assert_eq!(self.events.channel_errors, 18);
             assert_eq!(self.writes, [2, 0]);
             assert_eq!(self.marks.last().unwrap().1, event);
             assert_eq!(stage, &[0;4]);

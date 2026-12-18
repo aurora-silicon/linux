@@ -560,7 +560,12 @@ impl Firmware {
     // Report only the oldest unfinished member per stage, after the handshake.
     // The engine retains all flights throughout recover(). No new device reads.
     #[inline(never)]
-    fn log_render_frontier(&self, event: u32, stage: &[u32; super::hw::sizes::STAGES]) {
+    fn log_render_frontier(
+        &self,
+        event: u32,
+        stage: &[u32; super::hw::sizes::STAGES],
+        channel_errors: u32,
+    ) {
         use super::hw::sizes;
         let Some((pair, _)) = super::fw::work::render_pair::of_event(event) else {
             return;
@@ -574,8 +579,8 @@ impl Firmware {
         let fs_tail = self.engine.fs_target[pair];
         dev_warn!(
             self.dev(),
-            "G16: phase1 event={:#x} pair={} TA={:#x}/{:#x} FS={:#x}/{:#x} PB_growth={}\n",
-            event, pair, ta, ta_tail, fs, fs_tail, self.pools.stats.grown
+            "G16: phase1 event={:#x} pair={} TA={:#x}/{:#x} FS={:#x}/{:#x} channel_errors={}\n",
+            event, pair, ta, ta_tail, fs, fs_tail, channel_errors
         );
         let mut seen = [false; 2];
         for f in self.engine.flights.iter().filter(|f| f.render_pair as usize == pair) {
@@ -587,9 +592,9 @@ impl Firmware {
                 if (pending[0] && !seen[0]) || (pending[1] && !seen[1]) {
                     dev_warn!(
                         self.dev(),
-                        "G16: phase1 pending={:?} member={}/{} slot={} TA={:#x} FS={:#x} CT={} PB_slot={} PB_blocks={} init={}\n",
+                        "G16: phase1 pending={:?} member={}/{} slot={} TA={:#x} FS={:#x} CT={} PB_slot={} binding={} seq={} PB_blocks={} init={}\n",
                         pending, i, f.renders, f.claims.pass[i], f.r_ta_stamp[i],
-                        f.r_fs_stamp[i], f.claims.ct[i], f.pb_slot,
+                        f.r_fs_stamp[i], f.claims.ct[i], f.pb_slot, f.pb_binding, f.pb_seq,
                         f.pb.as_ref().map_or(0, |pb| pb.heap_blocks()), f.initbm
                     );
                     seen[0] |= pending[0];
@@ -696,7 +701,7 @@ impl Firmware {
                     self.slots.restart_compute_uma();
                     self.events.grow.clear();
                     let stage = self.recovery_snapshot()?;
-                    frontier = Some((event, stage));
+                    frontier = Some((event, stage, self.events.channel_errors));
                     // Powered down, the GPU holds no fault to read.
                     let scan = self.session.fault_scan()?;
                     self.log_recovery_faults(scan.as_ref(), event);
@@ -743,8 +748,8 @@ impl Firmware {
                     self.recovery.fwlog_remaining = super::channel::RECOVERY_FWLOG_CAP;
                     self.engine.frozen = false;
                     self.renew_deadlines();
-                    if let Some((event, stage)) = frontier {
-                        self.log_render_frontier(event, &stage);
+                    if let Some((event, stage, channel_errors)) = frontier {
+                        self.log_render_frontier(event, &stage, channel_errors);
                     }
                     dev_warn!(
                         self.dev(),
