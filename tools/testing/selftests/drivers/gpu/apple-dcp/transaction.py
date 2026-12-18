@@ -475,6 +475,7 @@ static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return fals
     check('probe-transaction-rollback', probe(ROOT))
     check('provider-unregister-drain', unregister(ROOT), flags=('-pthread',))
     check('park-before-host-role-exit', clock_order(ROOT))
+    check('typec-release-marker', release_marker(ROOT))
     return tests
 
 
@@ -723,3 +724,92 @@ int main(void) {
 }
 """
     return unit
+
+
+def release_marker(root):
+    """Production cd321x_dp_release_first(): the low it sends and what it keeps.
+
+    The low to the mux carries DP_STATUS_EXIT_DP_MODE, which the display route
+    never holds as a blink. dp_status keeps the partner's own bits: its own
+    exit request, never the one the port adds.
+    """
+    core = (root / 'drivers/usb/typec/tipd/core.c').read_text()
+    dp = (root / 'drivers/usb/typec/tipd/cd321x-dp.h').read_text()
+    typec_dp = (root / 'include/linux/usb/typec_dp.h').read_text()
+    defines = '\n'.join(re.findall(r'^#define DP_STATUS_\w+\s+BIT\(\d+\)', typec_dp, re.M))
+    production = '\n'.join(
+        [block(dp, 'static inline u32 cd321x_dp_released_status('),
+         block(dp, 'static inline u32 cd321x_dp_release_status(')] +
+        [block(core, 'static bool ' + n + '(') for n in ('cd321x_uses_dp_sid', 'cd321x_mux_held')] +
+        [block(core, 'static int cd321x_dp_release_first(')])
+    return r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <errno.h>
+typedef uint32_t u32;
+#define BIT(n) (1U << (n))
+''' + defines + r'''
+struct typec_mux_state { void *alt, *data; int mode; };
+struct typec_displayport_data { u32 status, conf; };
+struct tps6598x { const char *dev; };
+struct cd321x {
+ struct tps6598x tps; bool display_route_active, state_valid;
+ struct typec_mux_state state; void *port_altmode_dp; u32 dp_status, dp_conf; void *mux;
+};
+#define device_is_compatible(dev, name) (!strcmp((dev), (name)))
+#define device_property_read_bool(dev, name) ((void)(dev), (void)(name), false)
+static bool typec_mux_timeout_transient(void *m) { (void)m; return false; }
+static int mux_calls, mux_ret, failures;
+static u32 mux_status, mux_conf;
+static int typec_mux_set(void *m, struct typec_mux_state *s)
+{
+ const struct typec_displayport_data *d = s->data;
+ (void)m; mux_calls++; mux_status = d->status; mux_conf = d->conf; return mux_ret;
+}
+static void cd321x_mux_failed(struct cd321x *c, const char *what, int ret, bool held)
+{ (void)c; (void)what; (void)ret; (void)held; failures++; }
+''' + production + r'''
+static int dp_alt;
+static void init(struct cd321x *c, u32 status)
+{
+ memset(c, 0, sizeof(*c));
+ c->tps.dev = "apple,sn201202x"; c->display_route_active = c->state_valid = true;
+ c->state.alt = c->port_altmode_dp = &dp_alt; c->dp_status = status; c->dp_conf = 0x405;
+ mux_calls = mux_ret = failures = 0; mux_status = mux_conf = ~0U;
+}
+int main(void)
+{
+ const u32 partner = DP_STATUS_ENABLED | DP_STATUS_PREFER_MULTI_FUNC;
+ struct cd321x c;
+ bool held;
+
+ /* The partner's status without an exit request: the low carries the port's marker. */
+ init(&c, partner | DP_STATUS_HPD_STATE | DP_STATUS_IRQ_HPD);
+ assert(!cd321x_dp_release_first(&c, &held) && !held && mux_calls == 1);
+ assert(mux_status == (partner | DP_STATUS_EXIT_DP_MODE) && mux_conf == 0x405);
+ assert(c.dp_status == partner);
+ puts("PASS the release-first HPD low carries DP_STATUS_EXIT_DP_MODE, dp_status does not keep it");
+
+ /* The partner's own exit request is kept, on the low and in dp_status. */
+ init(&c, partner | DP_STATUS_EXIT_DP_MODE | DP_STATUS_HPD_STATE);
+ assert(!cd321x_dp_release_first(&c, &held) && mux_calls == 1);
+ assert(mux_status == (partner | DP_STATUS_EXIT_DP_MODE));
+ assert(c.dp_status == (partner | DP_STATUS_EXIT_DP_MODE));
+ puts("PASS the partner's own DP_STATUS_EXIT_DP_MODE stays in dp_status after the release");
+
+ /* A failed release keeps dp_status as it was, HPD high. */
+ init(&c, partner | DP_STATUS_HPD_STATE); mux_ret = -EIO;
+ assert(cd321x_dp_release_first(&c, &held) == -EIO && !held && failures == 1);
+ assert(c.dp_status == (partner | DP_STATUS_HPD_STATE));
+ /* HPD already low, or a port without the DP status updates: nothing is sent. */
+ init(&c, partner);
+ assert(!cd321x_dp_release_first(&c, &held) && !mux_calls);
+ init(&c, partner | DP_STATUS_HPD_STATE); c.tps.dev = "apple,cd321x";
+ assert(!cd321x_dp_release_first(&c, &held) && !mux_calls);
+ puts("PASS a failed or needless release changes nothing");
+ return 0;
+}
+'''

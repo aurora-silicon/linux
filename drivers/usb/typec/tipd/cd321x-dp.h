@@ -128,4 +128,25 @@ cd321x_dp_event(const struct cd321x_dp_update *u, bool route_up)
 	return CD321X_DP_EVENT_CONNECTED;
 }
 
+/*
+ * DP_STATUS_EXIT_DP_MODE is the partner's request to leave DP alt mode. With
+ * HPD low it says the DP configuration in use ends, and the display route
+ * never holds such a low as a sink's HPD blink. The partner's own status
+ * goes to the mux as it comes, this bit included.
+ *
+ * Releasing the display before the port changes (SN201202x) sends the last
+ * status with HPD low, no IRQ_HPD, and the bit set by the port itself:
+ * cd321x_dp_release_status(). What dp_status keeps of that low is
+ * cd321x_dp_released_status(): the partner's own bits, never the port's.
+ */
+static inline u32 cd321x_dp_released_status(u32 status)
+{
+	return status & ~(DP_STATUS_HPD_STATE | DP_STATUS_IRQ_HPD);
+}
+
+static inline u32 cd321x_dp_release_status(u32 status)
+{
+	return cd321x_dp_released_status(status) | DP_STATUS_EXIT_DP_MODE;
+}
+
 #endif /* __CD321X_DP_H__ */

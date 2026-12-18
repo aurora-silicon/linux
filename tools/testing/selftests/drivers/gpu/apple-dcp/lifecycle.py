@@ -214,6 +214,9 @@ def disconnect(root):
 #ifndef DP_STATUS_IRQ_HPD
 #define DP_STATUS_IRQ_HPD BIT(8)
 #endif
+#ifndef DP_STATUS_EXIT_DP_MODE
+#define DP_STATUS_EXIT_DP_MODE BIT(6)
+#endif
 #define trace_cd321x_dp_hotplug(...) ((void)0)
 ''' + dp + '\n'
     notify = (('drivers/usb/typec/tipd/core.c', 'cd321x_dp_notify'),) if dp else ()
