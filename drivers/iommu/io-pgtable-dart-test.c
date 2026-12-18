@@ -11,6 +11,10 @@
 #include <linux/iommu.h>
 #include <linux/mmzone.h>
 #include <linux/percpu.h>
+#ifdef CONFIG_ARM64
+#include <linux/preempt.h>
+#include <linux/set_memory.h>
+#endif
 
 /* Leaf subpage protection: start 0, end 0xfff (whole page). */
 #define DART_TEST_SUBPAGE_ALL	(0xfffULL << 40)
@@ -878,6 +882,490 @@ static void dart_test_map_zero_pgcount(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dart_test_iommu_pages(), pages);
 }
 
+#ifdef CONFIG_APPLE_GL2_DMA_MEDIATION
+struct dart_test_gl2_mock {
+	struct kunit *test;
+	phys_addr_t promoted[32];
+	u32 promoted_level[32];
+	bool promoted_root[32];
+	bool promoted_dart2[32];
+	unsigned int promoted_count;
+	unsigned int active_count;
+	unsigned int write_entry_calls;
+	unsigned int cmpxchg_calls;
+	unsigned int write_range_set_calls;
+	unsigned int write_range_clear_calls;
+	unsigned int write_range_clear_attempts;
+	unsigned int allow_mmio_calls;
+	int inject_range_err;
+	bool inject_clear_eagain_once;
+	bool inject_untype_ebusy_once;
+	u32 max_clear_chunk;
+	u32 reported_tlbi_cap;
+	bool bad_teardown_order;
+};
+
+static struct dart_test_gl2_mock *dart_test_gl2_active_mock;
+
+static int dart_test_mock_find_slot(struct dart_test_gl2_mock *m, phys_addr_t pa)
+{
+	unsigned int i;
+
+	for (i = 0; i < m->promoted_count; i++)
+		if (m->promoted[i] == pa)
+			return i;
+	return -1;
+}
+
+static int dart_test_mock_retype_pt(phys_addr_t pa, u32 level, bool is_root,
+				    bool is_dart2)
+{
+	struct dart_test_gl2_mock *m = dart_test_gl2_active_mock;
+
+	if (!m || m->promoted_count >= ARRAY_SIZE(m->promoted))
+		return -ENOMEM;
+	m->promoted[m->promoted_count] = pa;
+	m->promoted_level[m->promoted_count] = level;
+	m->promoted_root[m->promoted_count] = is_root;
+	m->promoted_dart2[m->promoted_count] = is_dart2;
+	m->promoted_count++;
+	m->active_count++;
+	return 0;
+}
+
+static int dart_test_mock_untype_pt(phys_addr_t pa)
+{
+	struct dart_test_gl2_mock *m = dart_test_gl2_active_mock;
+	u64 *ptep = phys_to_virt(pa);
+	int slot;
+	unsigned int i, entries;
+
+	if (!m)
+		return -EINVAL;
+	slot = dart_test_mock_find_slot(m, pa);
+	if (slot < 0 || !m->promoted[slot])
+		return -ENOENT;
+	if (m->inject_untype_ebusy_once) {
+		m->inject_untype_ebusy_once = false;
+		return -EBUSY;
+	}
+	/*
+	 * Verify every entry in the table was cleared before demotion
+	 * (matches the monitor's valid_cnt == 0 requirement).
+	 */
+	entries = m->promoted_dart2[slot] ? (SZ_16K / sizeof(u64)) : (SZ_4K / sizeof(u64));
+	for (i = 0; i < entries; i++) {
+		if (READ_ONCE(ptep[i])) {
+			m->bad_teardown_order = true;
+			break;
+		}
+	}
+	m->promoted[slot] = 0;
+	m->active_count--;
+	return 0;
+}
+
+static int dart_test_mock_write_entry(phys_addr_t table_pa, u32 index, u64 pte,
+				      u32 level, bool allow_mmio)
+{
+	struct dart_test_gl2_mock *m = dart_test_gl2_active_mock;
+	u64 *ptep = phys_to_virt(table_pa);
+
+	if (!m || dart_test_mock_find_slot(m, table_pa) < 0)
+		return -ENOENT;
+	m->write_entry_calls++;
+	if (allow_mmio)
+		m->allow_mmio_calls++;
+	WRITE_ONCE(ptep[index], pte);
+	return 0;
+}
+
+static int dart_test_mock_cmpxchg_entry(phys_addr_t table_pa, u32 index,
+					u64 expected_old, u64 new_pte,
+					u32 level, bool allow_mmio,
+					u64 *actual_old_out)
+{
+	struct dart_test_gl2_mock *m = dart_test_gl2_active_mock;
+	u64 *ptep = phys_to_virt(table_pa);
+	u64 old;
+
+	if (!m || dart_test_mock_find_slot(m, table_pa) < 0)
+		return -ENOENT;
+	m->cmpxchg_calls++;
+	old = cmpxchg64(&ptep[index], expected_old, new_pte);
+	if (actual_old_out)
+		*actual_old_out = old;
+	return old == expected_old ? 0 : -EAGAIN;
+}
+
+static int dart_test_mock_write_range(phys_addr_t table_pa, u32 start_idx,
+				      u32 count, u64 first_pte, u64 pa_step,
+				      bool clear, bool allow_mmio,
+				      u64 *fail_idx_out)
+{
+	struct dart_test_gl2_mock *m = dart_test_gl2_active_mock;
+	u64 *ptep = phys_to_virt(table_pa);
+	int slot;
+	unsigned int i;
+	u64 pte_step;
+	u64 cur = first_pte;
+
+	if (!m)
+		return -ENOENT;
+	slot = dart_test_mock_find_slot(m, table_pa);
+	if (slot < 0)
+		return -ENOENT;
+	if (!clear && m->inject_range_err) {
+		if (fail_idx_out)
+			*fail_idx_out = start_idx;
+		return m->inject_range_err;
+	}
+	if (clear)
+		m->write_range_clear_attempts++;
+	if (clear && m->inject_clear_eagain_once) {
+		m->inject_clear_eagain_once = false;
+		return -EAGAIN;
+	}
+	if (clear && m->max_clear_chunk && count > m->max_clear_chunk)
+		return -EAGAIN;
+	if (clear) {
+		m->write_range_clear_calls++;
+		for (i = 0; i < count; i++)
+			WRITE_ONCE(ptep[start_idx + i], 0);
+	} else {
+		m->write_range_set_calls++;
+		if (allow_mmio)
+			m->allow_mmio_calls++;
+		pte_step = m->promoted_dart2[slot] ?
+			   (pa_step >> APPLE_DART2_PADDR_SHIFT) : pa_step;
+		for (i = 0; i < count; i++) {
+			WRITE_ONCE(ptep[start_idx + i], cur);
+			cur += pte_step;
+		}
+	}
+	return 0;
+}
+
+static int dart_test_mock_register_mmio(phys_addr_t pa_base, size_t size,
+					u32 flags)
+{
+	return 0;
+}
+
+static int dart_test_mock_write_mmio32(void __iomem *addr, u32 val)
+{
+	writel(val, addr);
+	return 0;
+}
+
+static int dart_test_mock_check_pa(phys_addr_t pa, size_t size)
+{
+	return 0;
+}
+
+static u32 dart_test_mock_get_tlbi_cap(void)
+{
+	struct dart_test_gl2_mock *m = dart_test_gl2_active_mock;
+
+	return m ? m->reported_tlbi_cap : 0;
+}
+
+static const struct apple_gl2_dma_ops dart_test_mock_gl2_ops = {
+	.dart_retype_pt		= dart_test_mock_retype_pt,
+	.dart_untype_pt		= dart_test_mock_untype_pt,
+	.dart_write_entry	= dart_test_mock_write_entry,
+	.dart_cmpxchg_entry	= dart_test_mock_cmpxchg_entry,
+	.dart_write_range	= dart_test_mock_write_range,
+	.dart_register_mmio	= dart_test_mock_register_mmio,
+	.dart_write_mmio32	= dart_test_mock_write_mmio32,
+	.dma_check_pa		= dart_test_mock_check_pa,
+	.dart_get_tlbi_cap	= dart_test_mock_get_tlbi_cap,
+};
+
+static void dart_test_gl2_unregister_action(void *ctx)
+{
+	apple_gl2_dma_ops_unregister(&dart_test_mock_gl2_ops);
+	dart_test_gl2_active_mock = NULL;
+}
+
+static void dart_test_gl2_dma_mediated_lifecycle(struct kunit *test)
+{
+	struct dart_test *t = test->priv;
+	struct dart_test_gl2_mock mock = { .test = test };
+	struct io_pgtable_ops *ops;
+	size_t mapped = 0;
+	int ret;
+
+	if (apple_gl2_dma_dart_active() || apple_gl2_dma_sart_active())
+		kunit_skip(test, "live GL2 DMA mediation active");
+
+	dart_test_gl2_active_mock = &mock;
+	KUNIT_ASSERT_EQ(test,
+			apple_gl2_dma_ops_register(&dart_test_mock_gl2_ops,
+						   true, false), 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  dart_test_gl2_unregister_action,
+						  NULL), 0);
+
+	/* 3-level DART2 (16K, 42-bit IAS): Aura levels 1 (root) -> 2 -> 3 (leaf). */
+	dart_test_cfg(t, SZ_16K, 42, 42);
+	t->cfg.quirks |= IO_PGTABLE_QUIRK_MEDIATED_TABLES;
+	ops = alloc_io_pgtable_ops(APPLE_DART2, &t->cfg, t);
+	KUNIT_ASSERT_NOT_NULL(test, ops);
+	KUNIT_EXPECT_EQ(test, mock.promoted_count, 1U);
+	KUNIT_EXPECT_EQ(test, mock.promoted_level[0], 1U);
+	KUNIT_EXPECT_TRUE(test, mock.promoted_root[0]);
+	KUNIT_EXPECT_TRUE(test, mock.promoted_dart2[0]);
+
+	ret = ops->map_pages(ops, 0, 0x40000000, SZ_16K, 4,
+			     IOMMU_READ | IOMMU_WRITE, GFP_KERNEL, &mapped);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, mapped, (size_t)(4 * SZ_16K));
+	KUNIT_EXPECT_EQ(test, mock.promoted_count, 3U);
+	KUNIT_EXPECT_EQ(test, mock.promoted_level[1], 2U);
+	KUNIT_EXPECT_FALSE(test, mock.promoted_root[1]);
+	KUNIT_EXPECT_EQ(test, mock.promoted_level[2], 3U);
+	KUNIT_EXPECT_FALSE(test, mock.promoted_root[2]);
+	KUNIT_EXPECT_EQ(test, mock.cmpxchg_calls, 2U);
+	KUNIT_EXPECT_EQ(test, mock.write_range_set_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ops->iova_to_phys(ops, 0), 0x40000000ULL);
+	KUNIT_EXPECT_EQ(test, ops->iova_to_phys(ops, 3 * SZ_16K), 0x4000c000ULL);
+
+	/* IOMMU_MMIO must propagate allow_mmio=true to write_range. */
+	mapped = 0;
+	ret = ops->map_pages(ops, 8 * SZ_16K, 0x381204000ULL, SZ_16K, 1,
+			     IOMMU_READ | IOMMU_WRITE | IOMMU_MMIO,
+			     GFP_KERNEL, &mapped);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, mapped, (size_t)SZ_16K);
+	KUNIT_EXPECT_EQ(test, mock.allow_mmio_calls, 1U);
+
+	/* Monitor rejection must abort map_pages cleanly without claiming mapped. */
+	mock.inject_range_err = -EACCES;
+	mapped = 0;
+	ret = ops->map_pages(ops, 16 * SZ_16K, 0x50000000, SZ_16K, 2,
+			     IOMMU_READ, GFP_KERNEL, &mapped);
+	KUNIT_EXPECT_EQ(test, ret, -EACCES);
+	KUNIT_EXPECT_EQ(test, mapped, (size_t)0);
+	mock.inject_range_err = 0;
+
+	/* Partial unmap clears via write_range(clear=true); -EAGAIN triggers TLBI flush retry. */
+	mock.inject_clear_eagain_once = true;
+	t->tlb_other = 0;
+	KUNIT_EXPECT_EQ(test, ops->unmap_pages(ops, 0, SZ_16K, 2, NULL),
+			(size_t)(2 * SZ_16K));
+	KUNIT_EXPECT_EQ(test, t->tlb_other, 1U);
+	KUNIT_EXPECT_EQ(test, ops->iova_to_phys(ops, 0), 0ULL);
+	KUNIT_EXPECT_EQ(test, ops->iova_to_phys(ops, 2 * SZ_16K), 0x40008000ULL);
+	KUNIT_EXPECT_GE(test, mock.write_range_clear_calls, 1U);
+
+	/*
+	 * Unmaps wider than the monitor's deferred-TLBI quarantine table must
+	 * halve the clear chunk after flushing on repeated -EAGAIN.
+	 */
+	mapped = 0;
+	ret = ops->map_pages(ops, 64 * SZ_16K, 0x60000000, SZ_16K, 100,
+			     IOMMU_READ, GFP_KERNEL, &mapped);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, mapped, (size_t)(100 * SZ_16K));
+	mock.max_clear_chunk = 64;
+	t->tlb_other = 0;
+	KUNIT_EXPECT_EQ(test, ops->unmap_pages(ops, 64 * SZ_16K, SZ_16K, 100, NULL),
+			(size_t)(100 * SZ_16K));
+	KUNIT_EXPECT_GE(test, t->tlb_other, 1U);
+	KUNIT_EXPECT_EQ(test, ops->iova_to_phys(ops, 64 * SZ_16K), 0ULL);
+	KUNIT_EXPECT_EQ(test, ops->iova_to_phys(ops, 163 * SZ_16K), 0ULL);
+	mock.max_clear_chunk = 0;
+
+	/* Verify remembered chunk size (starts at 512, halves to 64, stays at 64). */
+	{
+		static const size_t counts[] = { 1, 64, 100, 512 };
+		unsigned int k;
+
+		mock.max_clear_chunk = 64;
+		mock.reported_tlbi_cap = 0;
+		for (k = 0; k < ARRAY_SIZE(counts); k++) {
+			size_t n = counts[k];
+			unsigned int set0 = mock.write_range_set_calls;
+			unsigned int clr0 = mock.write_range_clear_calls;
+			unsigned int att0 = mock.write_range_clear_attempts;
+			unsigned int tlb0 = t->tlb_other;
+
+			mapped = 0;
+			KUNIT_ASSERT_EQ(test,
+					ops->map_pages(ops, 512 * SZ_16K, 0x70000000, SZ_16K, n,
+						       IOMMU_READ | IOMMU_WRITE,
+						       GFP_KERNEL, &mapped),
+					0);
+			KUNIT_EXPECT_EQ(test, mapped, n * SZ_16K);
+			KUNIT_EXPECT_EQ(test, ops->unmap_pages(ops, 512 * SZ_16K, SZ_16K, n, NULL),
+					n * SZ_16K);
+			kunit_info(test,
+				   "gl2-dma default-cap n=%zu: map_range=%u ok=%u attempts=%u flushes=%u\n",
+				   n, mock.write_range_set_calls - set0,
+				   mock.write_range_clear_calls - clr0,
+				   mock.write_range_clear_attempts - att0,
+				   t->tlb_other - tlb0);
+		}
+		/* Starting at reported cap=64 avoids -EAGAIN and flushes entirely. */
+		mock.reported_tlbi_cap = 64;
+		for (k = 0; k < ARRAY_SIZE(counts); k++) {
+			size_t n = counts[k];
+			unsigned int set0 = mock.write_range_set_calls;
+			unsigned int clr0 = mock.write_range_clear_calls;
+			unsigned int att0 = mock.write_range_clear_attempts;
+			unsigned int tlb0 = t->tlb_other;
+
+			mapped = 0;
+			KUNIT_ASSERT_EQ(test,
+					ops->map_pages(ops, 512 * SZ_16K, 0x70000000, SZ_16K, n,
+						       IOMMU_READ | IOMMU_WRITE,
+						       GFP_KERNEL, &mapped),
+					0);
+			KUNIT_EXPECT_EQ(test, mapped, n * SZ_16K);
+			KUNIT_EXPECT_EQ(test, ops->unmap_pages(ops, 512 * SZ_16K, SZ_16K, n, NULL),
+					n * SZ_16K);
+			KUNIT_EXPECT_EQ(test, t->tlb_other - tlb0, 0U);
+			kunit_info(test,
+				   "gl2-dma cap=64 n=%zu: map_range=%u ok=%u attempts=%u flushes=%u\n",
+				   n, mock.write_range_set_calls - set0,
+				   mock.write_range_clear_calls - clr0,
+				   mock.write_range_clear_attempts - att0,
+				   t->tlb_other - tlb0);
+		}
+		mock.max_clear_chunk = 0;
+		mock.reported_tlbi_cap = 0;
+	}
+
+	/*
+	 * Teardown with live leaves remaining must clear leaves and parent
+	 * branch entries before untyping every promoted table.
+	 */
+	free_io_pgtable_ops(ops);
+	KUNIT_EXPECT_EQ(test, mock.active_count, 0U);
+	KUNIT_EXPECT_FALSE(test, mock.bad_teardown_order);
+	KUNIT_EXPECT_GE(test, mock.write_entry_calls, 2U);
+
+	/* 2-level DART1 (4K, 32-bit IAS = 4 root TTBRs): Aura level 2 roots + level 3 leaf. */
+	memset(&mock, 0, sizeof(mock));
+	mock.test = test;
+	dart_test_cfg(t, SZ_4K, 32, 36);
+	t->cfg.quirks |= IO_PGTABLE_QUIRK_MEDIATED_TABLES;
+	ops = alloc_io_pgtable_ops(APPLE_DART, &t->cfg, t);
+	KUNIT_ASSERT_NOT_NULL(test, ops);
+	KUNIT_EXPECT_EQ(test, mock.promoted_count, 4U);
+	KUNIT_EXPECT_EQ(test, mock.promoted_level[0], 2U);
+	KUNIT_EXPECT_TRUE(test, mock.promoted_root[0]);
+	KUNIT_EXPECT_FALSE(test, mock.promoted_dart2[0]);
+
+	mapped = 0;
+	ret = ops->map_pages(ops, 0, 0x20000000, SZ_4K, 2,
+			     IOMMU_READ | IOMMU_WRITE, GFP_KERNEL, &mapped);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, mapped, (size_t)(2 * SZ_4K));
+	KUNIT_EXPECT_EQ(test, mock.promoted_count, 5U);
+	KUNIT_EXPECT_EQ(test, mock.promoted_level[4], 3U);
+	KUNIT_EXPECT_FALSE(test, mock.promoted_dart2[4]);
+	KUNIT_EXPECT_EQ(test, ops->iova_to_phys(ops, SZ_4K), 0x20001000ULL);
+
+	free_io_pgtable_ops(ops);
+	KUNIT_EXPECT_EQ(test, mock.active_count, 0U);
+	KUNIT_EXPECT_FALSE(test, mock.bad_teardown_order);
+}
+
+static void dart_test_gl2_unmediated_and_untype_retry(struct kunit *test)
+{
+	struct dart_test *t = test->priv;
+	struct dart_test_gl2_mock mock = { .test = test };
+	struct io_pgtable_ops *ops;
+	size_t mapped = 0;
+
+	if (apple_gl2_dma_dart_active() || apple_gl2_dma_sart_active())
+		kunit_skip(test, "live GL2 DMA mediation active");
+
+	dart_test_gl2_active_mock = &mock;
+	KUNIT_ASSERT_EQ(test,
+			apple_gl2_dma_ops_register(&dart_test_mock_gl2_ops,
+						   true, false), 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  dart_test_gl2_unregister_action,
+						  NULL), 0);
+
+	/* Unknown quirk bits are rejected. */
+	dart_test_cfg(t, SZ_16K, 36, 42);
+	t->cfg.quirks = IO_PGTABLE_QUIRK_ARM_NS;
+	KUNIT_EXPECT_NULL(test, alloc_io_pgtable_ops(APPLE_DART2, &t->cfg, t));
+
+	/* Without IO_PGTABLE_QUIRK_MEDIATED_TABLES, tables stay plain RAM. */
+	dart_test_cfg(t, SZ_16K, 36, 42);
+	ops = alloc_io_pgtable_ops(APPLE_DART2, &t->cfg, t);
+	KUNIT_ASSERT_NOT_NULL(test, ops);
+	KUNIT_ASSERT_EQ(test,
+			ops->map_pages(ops, 0x381204000ULL, 0x381204000ULL,
+				       SZ_16K, 1,
+				       IOMMU_READ | IOMMU_WRITE | IOMMU_MMIO,
+				       GFP_KERNEL, &mapped), 0);
+	KUNIT_EXPECT_EQ(test, mapped, (size_t)SZ_16K);
+	KUNIT_EXPECT_EQ(test, ops->iova_to_phys(ops, 0x381204000ULL),
+			0x381204000ULL);
+	KUNIT_EXPECT_EQ(test, ops->unmap_pages(ops, 0x381204000ULL, SZ_16K, 1,
+					       NULL), (size_t)SZ_16K);
+	free_io_pgtable_ops(ops);
+	KUNIT_EXPECT_EQ(test, mock.promoted_count, 0U);
+	KUNIT_EXPECT_EQ(test, mock.write_entry_calls, 0U);
+	KUNIT_EXPECT_EQ(test, mock.cmpxchg_calls, 0U);
+	KUNIT_EXPECT_EQ(test, mock.write_range_set_calls, 0U);
+	KUNIT_EXPECT_EQ(test, mock.write_range_clear_calls, 0U);
+
+	/* dart_free_table() flushes via tlb_flush_all and retries once on -EBUSY. */
+	memset(&mock, 0, sizeof(mock));
+	mock.test = test;
+	mock.inject_untype_ebusy_once = true;
+	t->tlb_other = 0;
+	dart_test_cfg(t, SZ_16K, 36, 42);
+	t->cfg.quirks |= IO_PGTABLE_QUIRK_MEDIATED_TABLES;
+	t->cfg.tlb = &dart_test_flush_ops;
+	ops = alloc_io_pgtable_ops(APPLE_DART2, &t->cfg, t);
+	KUNIT_ASSERT_NOT_NULL(test, ops);
+	KUNIT_EXPECT_EQ(test, mock.active_count, 1U);
+	free_io_pgtable_ops(ops);
+	KUNIT_EXPECT_FALSE(test, mock.inject_untype_ebusy_once);
+	/* free_io_pgtable_ops() flushes once; dart_free_table() adds one on -EBUSY. */
+	KUNIT_EXPECT_EQ(test, t->tlb_other, 2U);
+	KUNIT_EXPECT_EQ(test, mock.active_count, 0U);
+}
+
+#ifdef CONFIG_ARM64
+static void dart_test_gl2_direct_map_ro_rw(struct kunit *test)
+{
+	void *tbl;
+	int rc;
+
+	if (!can_set_direct_map())
+		kunit_skip(test, "linear map is not page-granular (rodata=full off)");
+
+	tbl = iommu_alloc_pages_sz(GFP_KERNEL, SZ_16K);
+	KUNIT_ASSERT_NOT_NULL(test, tbl);
+
+	/* Process context: 16 KiB direct-map RO then RW (covers 4K and 16K kernels). */
+	KUNIT_EXPECT_EQ(test, set_direct_map_ro_range((unsigned long)tbl, SZ_16K), 0);
+	KUNIT_EXPECT_EQ(test, set_direct_map_rw_range((unsigned long)tbl, SZ_16K), 0);
+
+	/* Atomic context (matches dart_map_pages GFP_ATOMIC under spinlock). */
+	preempt_disable();
+	rc = set_direct_map_ro_range((unsigned long)tbl, SZ_16K);
+	if (!rc)
+		rc = set_direct_map_rw_range((unsigned long)tbl, SZ_16K);
+	preempt_enable();
+	KUNIT_EXPECT_EQ(test, rc, 0);
+
+	iommu_free_pages(tbl);
+}
+#endif
+#endif
+
 static struct kunit_case io_pgtable_dart_test_cases[] = {
 	KUNIT_CASE_PARAM(dart_test_alloc_layout, dart_test_layout_gen_params),
 	KUNIT_CASE_PARAM(dart_test_alloc_reject, dart_test_bad_cfg_gen_params),
@@ -897,6 +1385,13 @@ static struct kunit_case io_pgtable_dart_test_cases[] = {
 	KUNIT_CASE(dart_test_iova_bounds_no_alias),
 	KUNIT_CASE(dart_test_unmap_large_pgcount),
 	KUNIT_CASE(dart_test_map_zero_pgcount),
+#ifdef CONFIG_APPLE_GL2_DMA_MEDIATION
+	KUNIT_CASE(dart_test_gl2_dma_mediated_lifecycle),
+	KUNIT_CASE(dart_test_gl2_unmediated_and_untype_retry),
+#ifdef CONFIG_ARM64
+	KUNIT_CASE(dart_test_gl2_direct_map_ro_rw),
+#endif
+#endif
 	{}
 };
 

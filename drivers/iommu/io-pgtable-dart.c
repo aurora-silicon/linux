@@ -13,6 +13,7 @@
 
 #define pr_fmt(fmt)	"dart io-pgtable: " fmt
 
+#include <linux/apple_gl2_dma.h>
 #include <linux/atomic.h>
 #include <linux/bitfield.h>
 #include <linux/bitops.h>
@@ -97,6 +98,73 @@ static void dart_free_pages(void *pages, size_t size,
 		iommu_free_pages(pages);
 }
 
+static inline bool dart_gl2_mediated(const struct dart_io_pgtable *data)
+{
+	return apple_gl2_dma_dart_active() &&
+	       (data->iop.cfg.quirks & IO_PGTABLE_QUIRK_MEDIATED_TABLES);
+}
+
+static inline u32 dart_monitor_level(int dart_level)
+{
+	/*
+	 * Map io-pgtable-dart levels (3=4L root, 2=3L root/4L mid, 1=leaf)
+	 * to GL2 DART_PT levels (1=4L root, 2=3L root/4L mid, 3=leaf).
+	 */
+	return (u32)(4 - dart_level);
+}
+
+static void *dart_alloc_table(struct dart_io_pgtable *data, size_t size,
+			      gfp_t gfp, int dart_level, bool is_root)
+{
+	struct io_pgtable_cfg *cfg = &data->iop.cfg;
+	size_t alloc_sz;
+	void *tbl;
+	int ret;
+
+	if (!dart_gl2_mediated(data))
+		return dart_alloc_pages(size, gfp, cfg, data->iop.cookie);
+
+	alloc_sz = max_t(size_t, size, SZ_16K);
+	tbl = dart_alloc_pages(alloc_sz, gfp, cfg, data->iop.cookie);
+	if (!tbl)
+		return NULL;
+
+	ret = apple_gl2_dma_dart_retype_pt(__pa(tbl),
+					   dart_monitor_level(dart_level),
+					   is_root,
+					   data->iop.fmt == APPLE_DART2);
+	if (ret) {
+		dart_free_pages(tbl, alloc_sz, cfg, data->iop.cookie);
+		return NULL;
+	}
+	return tbl;
+}
+
+static void dart_free_table(struct dart_io_pgtable *data, void *pages,
+			    size_t size)
+{
+	struct io_pgtable_cfg *cfg = &data->iop.cfg;
+	size_t alloc_sz;
+
+	if (!dart_gl2_mediated(data)) {
+		dart_free_pages(pages, size, cfg, data->iop.cookie);
+		return;
+	}
+
+	alloc_sz = max_t(size_t, size, SZ_16K);
+	{
+		int ret = apple_gl2_dma_dart_untype_pt(__pa(pages));
+
+		if (ret == -EBUSY && cfg->tlb && cfg->tlb->tlb_flush_all) {
+			io_pgtable_tlb_flush_all(&data->iop);
+			ret = apple_gl2_dma_dart_untype_pt(__pa(pages));
+		}
+		if (WARN_ON_ONCE(ret))
+			return;
+	}
+	dart_free_pages(pages, alloc_sz, cfg, data->iop.cookie);
+}
+
 static dart_iopte paddr_to_iopte(phys_addr_t paddr,
 				     struct dart_io_pgtable *data)
 {
@@ -139,10 +207,11 @@ static inline dart_iopte dart_cmpxchg_pte(dart_iopte *ptep, dart_iopte old,
 }
 
 static int dart_init_pte(struct dart_io_pgtable *data,
-			     unsigned long iova, phys_addr_t paddr,
-			     dart_iopte prot, int num_entries,
-			     dart_iopte *ptep)
+			 unsigned long iova, phys_addr_t paddr,
+			 dart_iopte prot, int iommu_prot, int num_entries,
+			 dart_iopte *leaf_table, int map_idx_start)
 {
+	dart_iopte *ptep = leaf_table + map_idx_start;
 	int i;
 	dart_iopte pte = prot;
 	size_t sz = data->iop.cfg.pgsize_bitmap;
@@ -160,6 +229,36 @@ static int dart_init_pte(struct dart_io_pgtable *data,
 
 	pte |= APPLE_DART_PTE_VALID;
 
+	if (dart_gl2_mediated(data)) {
+		bool allow_mmio = !!(iommu_prot & IOMMU_MMIO);
+		int done = 0;
+
+		while (done < num_entries) {
+			u32 chunk = min_t(u32, num_entries - done,
+					  APPLE_GL2_DART_MAX_RANGE);
+			int ret;
+
+			ret = apple_gl2_dma_dart_write_range(
+				__pa(leaf_table), map_idx_start + done, chunk,
+				pte | paddr_to_iopte(paddr + done * sz, data),
+				sz, false, allow_mmio, NULL);
+			if (ret) {
+				while (done > 0) {
+					u32 rb = min_t(u32, done,
+						       APPLE_GL2_DART_MAX_RANGE);
+					done -= rb;
+					apple_gl2_dma_dart_write_range(
+						__pa(leaf_table),
+						map_idx_start + done, rb,
+						0, 0, true, false, NULL);
+				}
+				return ret;
+			}
+			done += chunk;
+		}
+		return 0;
+	}
+
 	for (i = 0; i < num_entries; i++)
 		dart_write_pte(&ptep[i],
 			       pte | paddr_to_iopte(paddr + i * sz, data));
@@ -168,12 +267,14 @@ static int dart_init_pte(struct dart_io_pgtable *data,
 }
 
 static dart_iopte dart_install_table(dart_iopte *table,
-					     dart_iopte *ptep,
-					     dart_iopte curr,
-					     struct dart_io_pgtable *data)
+				     dart_iopte *parent_table, u32 parent_idx,
+				     dart_iopte curr, int parent_dart_level,
+				     struct dart_io_pgtable *data,
+				     int *err_out)
 {
 	dart_iopte old, new;
 
+	*err_out = 0;
 	new = paddr_to_iopte(__pa(table), data) | APPLE_DART_PTE_VALID;
 
 	/*
@@ -183,7 +284,22 @@ static dart_iopte dart_install_table(dart_iopte *table,
 	 */
 	dma_wmb();
 
-	old = dart_cmpxchg_pte(ptep, curr, new);
+	if (dart_gl2_mediated(data)) {
+		u64 actual = 0;
+		int ret;
+
+		ret = apple_gl2_dma_dart_cmpxchg_entry(
+			__pa(parent_table), parent_idx, curr, new,
+			dart_monitor_level(parent_dart_level), false, &actual);
+		if (ret == 0)
+			return curr;
+		if (ret == -EAGAIN)
+			return (dart_iopte)actual;
+		*err_out = ret;
+		return 0;
+	}
+
+	old = dart_cmpxchg_pte(&parent_table[parent_idx], curr, new);
 
 	return old;
 }
@@ -300,20 +416,29 @@ static int dart_map_pages(struct io_pgtable_ops *ops, unsigned long iova,
 
 	ptep = data->pgd[tbl];
 	while (--level > 1) {
-		ptep += dart_get_index(data, iova, level);
+		u32 idx = dart_get_index(data, iova, level);
+		dart_iopte *table_base = ptep;
+
+		ptep = table_base + idx;
 		pte = READ_ONCE(*ptep);
 
 		/* no table present */
 		if (!pte) {
-			cptep = dart_alloc_pages(tblsz, gfp, cfg,
-						 data->iop.cookie);
+			int install_err = 0;
+
+			cptep = dart_alloc_table(data, tblsz, gfp,
+						 level - 1, false);
 			if (!cptep)
 				return -ENOMEM;
 
-			pte = dart_install_table(cptep, ptep, 0, data);
+			pte = dart_install_table(cptep, table_base, idx, 0,
+						 level, data, &install_err);
+			if (install_err) {
+				dart_free_table(data, cptep, tblsz);
+				return install_err;
+			}
 			if (pte)
-				dart_free_pages(cptep, tblsz, cfg,
-						data->iop.cookie);
+				dart_free_table(data, cptep, tblsz);
 
 			/* L2 table is present (now) */
 			pte = READ_ONCE(*ptep);
@@ -329,8 +454,8 @@ static int dart_map_pages(struct io_pgtable_ops *ops, unsigned long iova,
 	max_entries = min_t(size_t, DART_PTES_PER_TABLE(data) - map_idx_start,
 			    ias_entries);
 	num_entries = min_t(size_t, pgcount, max_entries);
-	ptep += map_idx_start;
-	ret = dart_init_pte(data, iova, paddr, prot, num_entries, ptep);
+	ret = dart_init_pte(data, iova, paddr, prot, iommu_prot, num_entries,
+			    ptep, map_idx_start);
 	if (!ret && mapped)
 		*mapped += num_entries * pgsize;
 
@@ -341,6 +466,57 @@ static int dart_map_pages(struct io_pgtable_ops *ops, unsigned long iova,
 	wmb();
 
 	return ret;
+}
+
+/*
+ * Clear a contiguous run of leaf DART PTEs via the GL2 monitor. The monitor's
+ * deferred-TLBI quarantine table may be smaller than APPLE_GL2_DART_MAX_RANGE
+ * (e.g. 64 vs 512) or partially occupied by another DART, returning -EAGAIN
+ * before mutating. Flush this domain's IOTLB and halve the chunk down to 1 on
+ * repeated -EAGAIN so unmaps larger than the quarantine table complete.
+ */
+static int dart_clear_range_mediated(struct dart_io_pgtable *data,
+				     dart_iopte *leaf_table, u32 start_idx,
+				     u32 count, u32 *cleared_out)
+{
+	u32 max_chunk = apple_gl2_dma_dart_tlbi_cap();
+	u32 done = 0;
+
+	if (!max_chunk || max_chunk > APPLE_GL2_DART_MAX_RANGE)
+		max_chunk = APPLE_GL2_DART_MAX_RANGE;
+
+	while (done < count) {
+		u32 chunk = min_t(u32, count - done, max_chunk);
+		bool flushed = false;
+		int rc;
+
+		for (;;) {
+			rc = apple_gl2_dma_dart_write_range(
+				__pa(leaf_table), start_idx + done, chunk,
+				0, 0, true, false, NULL);
+			if (rc != -EAGAIN)
+				break;
+			if (!flushed) {
+				io_pgtable_tlb_flush_all(&data->iop);
+				flushed = true;
+				continue;
+			}
+			if (chunk == 1)
+				break;
+			chunk >>= 1;
+		}
+		if (rc) {
+			if (cleared_out)
+				*cleared_out = done;
+			return rc;
+		}
+		if (chunk < max_chunk && count - done > chunk)
+			max_chunk = chunk;
+		done += chunk;
+	}
+	if (cleared_out)
+		*cleared_out = done;
+	return 0;
 }
 
 static size_t dart_unmap_pages(struct io_pgtable_ops *ops, unsigned long iova,
@@ -363,13 +539,36 @@ static size_t dart_unmap_pages(struct io_pgtable_ops *ops, unsigned long iova,
 		return 0;
 
 	unmap_idx_start = dart_get_last_index(data, iova);
-	ptep += unmap_idx_start;
-
 	ias_entries = ((1ULL << cfg->ias) - (iova & ~(pgsize - 1))) >> __ffs(pgsize);
 	max_entries = min_t(size_t, DART_PTES_PER_TABLE(data) - unmap_idx_start,
 			    ias_entries);
 	num_entries = min_t(size_t, pgcount, max_entries);
 
+	if (dart_gl2_mediated(data)) {
+		dart_iopte *leaf_table = ptep;
+		u32 to_clear = 0, done = 0;
+		int rc;
+
+		while (to_clear < num_entries) {
+			pte = READ_ONCE(leaf_table[unmap_idx_start + to_clear]);
+			if (WARN_ON(!pte))
+				break;
+			to_clear++;
+		}
+		rc = dart_clear_range_mediated(data, leaf_table,
+					       unmap_idx_start, to_clear,
+					       &done);
+		WARN_ON_ONCE(rc);
+		for (i = 0; i < done; i++) {
+			if (!iommu_iotlb_gather_queued(gather))
+				io_pgtable_tlb_add_page(&data->iop, gather,
+							iova + i * pgsize,
+							pgsize);
+		}
+		return done * pgsize;
+	}
+
+	ptep += unmap_idx_start;
 	while (i < num_entries) {
 		pte = READ_ONCE(*ptep);
 		if (WARN_ON(!pte))
@@ -465,7 +664,8 @@ dart_alloc_pgtable(struct io_pgtable_cfg *cfg)
 }
 
 static struct io_pgtable *
-apple_dart_alloc_pgtable(struct io_pgtable_cfg *cfg, void *cookie)
+apple_dart_alloc_pgtable_fmt(struct io_pgtable_cfg *cfg, void *cookie,
+			     enum io_pgtable_fmt fmt)
 {
 	struct dart_io_pgtable *data;
 	int i;
@@ -474,6 +674,9 @@ apple_dart_alloc_pgtable(struct io_pgtable_cfg *cfg, void *cookie)
 		return NULL;
 
 	if (cfg->oas != 36 && cfg->oas != 42)
+		return NULL;
+
+	if (cfg->quirks & ~IO_PGTABLE_QUIRK_MEDIATED_TABLES)
 		return NULL;
 
 	if (cfg->ias > cfg->oas)
@@ -486,12 +689,17 @@ apple_dart_alloc_pgtable(struct io_pgtable_cfg *cfg, void *cookie)
 	if (!data)
 		return NULL;
 
+	data->iop.fmt = fmt;
+	data->iop.cookie = cookie;
+	data->iop.cfg = *cfg;
+
 	cfg->apple_dart_cfg.n_ttbrs = 1 << data->tbl_bits;
 	cfg->apple_dart_cfg.n_levels = data->levels;
 
 	for (i = 0; i < cfg->apple_dart_cfg.n_ttbrs; ++i) {
-		data->pgd[i] = dart_alloc_pages(DART_GRANULE(data), GFP_KERNEL,
-						cfg, cookie);
+		data->pgd[i] = dart_alloc_table(data, DART_GRANULE(data),
+						GFP_KERNEL, data->levels - 1,
+						true);
 		if (!data->pgd[i])
 			goto out_free_data;
 		cfg->apple_dart_cfg.ttbr[i] = data->pgd[i];
@@ -501,28 +709,59 @@ apple_dart_alloc_pgtable(struct io_pgtable_cfg *cfg, void *cookie)
 
 out_free_data:
 	while (--i >= 0)
-		dart_free_pages(data->pgd[i], DART_GRANULE(data), cfg, cookie);
+		dart_free_table(data, data->pgd[i], DART_GRANULE(data));
 	kfree(data);
 	return NULL;
 }
 
+static struct io_pgtable *
+apple_dart_alloc_pgtable(struct io_pgtable_cfg *cfg, void *cookie)
+{
+	return apple_dart_alloc_pgtable_fmt(cfg, cookie, APPLE_DART);
+}
+
+static struct io_pgtable *
+apple_dart2_alloc_pgtable(struct io_pgtable_cfg *cfg, void *cookie)
+{
+	return apple_dart_alloc_pgtable_fmt(cfg, cookie, APPLE_DART2);
+}
+
 static void apple_dart_free_pgtables(struct dart_io_pgtable *data, dart_iopte *ptep, int level)
 {
-	dart_iopte *end;
 	dart_iopte *start = ptep;
+	size_t n_entries = DART_PTES_PER_TABLE(data);
 
 	if (level > 1) {
-		end = (void *)ptep + DART_GRANULE(data);
+		size_t idx;
 
-		while (ptep != end) {
-			dart_iopte pte = *ptep++;
+		for (idx = 0; idx < n_entries; idx++) {
+			dart_iopte pte = READ_ONCE(start[idx]);
 
-			if (pte)
-				apple_dart_free_pgtables(data, iopte_deref(pte, data), level - 1);
+			if (pte) {
+				dart_iopte *child = iopte_deref(pte, data);
+
+				if (dart_gl2_mediated(data)) {
+					int rc = apple_gl2_dma_dart_write_entry(
+						__pa(start), idx, 0,
+						dart_monitor_level(level),
+						false);
+					if (rc == -EAGAIN) {
+						io_pgtable_tlb_flush_all(&data->iop);
+						rc = apple_gl2_dma_dart_write_entry(
+							__pa(start), idx, 0,
+							dart_monitor_level(level),
+							false);
+					}
+					WARN_ON_ONCE(rc);
+				}
+				apple_dart_free_pgtables(data, child, level - 1);
+			}
 		}
+	} else if (dart_gl2_mediated(data)) {
+		WARN_ON_ONCE(dart_clear_range_mediated(data, start, 0,
+						       n_entries, NULL));
 	}
-	dart_free_pages(start, DART_GRANULE(data), &data->iop.cfg,
-			data->iop.cookie);
+	dart_free_table(data, start, DART_GRANULE(data));
 }
 
 static void apple_dart_free_pgtable(struct io_pgtable *iop)
@@ -538,6 +777,12 @@ static void apple_dart_free_pgtable(struct io_pgtable *iop)
 
 struct io_pgtable_init_fns io_pgtable_apple_dart_init_fns = {
 	.alloc	= apple_dart_alloc_pgtable,
+	.free	= apple_dart_free_pgtable,
+	.caps	= IO_PGTABLE_CAP_CUSTOM_ALLOCATOR,
+};
+
+struct io_pgtable_init_fns io_pgtable_apple_dart2_init_fns = {
+	.alloc	= apple_dart2_alloc_pgtable,
 	.free	= apple_dart_free_pgtable,
 	.caps	= IO_PGTABLE_CAP_CUSTOM_ALLOCATOR,
 };
