@@ -106,7 +106,7 @@ static int (*gl2_sep_cb_fn)(void *ctx, const u8 digest[32],
 static bool gl2_ftpm_probe_dt(void)
 {
 	struct device_node *np =
-		of_find_compatible_node(NULL, NULL, "aurora,gl2-ftpm-v1");
+		of_find_compatible_node(NULL, NULL, "aurora,gl2-ftpm-v2");
 
 	of_node_put(np);
 	return np;
@@ -1283,7 +1283,7 @@ static int gl2_ftpm_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id gl2_ftpm_of_match[] = {
-	{ .compatible = "aurora,gl2-ftpm-v1" },
+	{ .compatible = "aurora,gl2-ftpm-v2" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, gl2_ftpm_of_match);

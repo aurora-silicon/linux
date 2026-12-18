@@ -2231,7 +2231,7 @@ static int __init ptmon_find_monitor_region(struct resource *res,
 	if (aux_res)
 		memset(aux_res, 0, sizeof(*aux_res));
 
-	np = of_find_compatible_node(NULL, NULL, "aurora,gl2-ptmon-v1");
+	np = of_find_compatible_node(NULL, NULL, "aurora,gl2-ptmon-v2");
 	if (!np)
 		return -ENODEV;
 	if (!of_device_is_available(np)) {
@@ -2304,7 +2304,7 @@ static bool __init ptmon_dt_requests_full_mode(void)
 	const char *mode_str = NULL;
 	bool is_full = false;
 
-	np = of_find_compatible_node(NULL, NULL, "aurora,gl2-ptmon-v1");
+	np = of_find_compatible_node(NULL, NULL, "aurora,gl2-ptmon-v2");
 	if (!np)
 		return false;
 	if (of_device_is_available(np) &&
