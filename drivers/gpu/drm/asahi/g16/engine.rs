@@ -4546,15 +4546,14 @@ impl Firmware {
             // The layout above fits the mapped CT_SIZE allocation. The
             // flight owns these ranges until retirement, including when
             // several jobs are folded into a single publication.
-            let owners = core::iter::once(&*f)
-                .chain(self.engine.flights.iter().rev().filter(|fl| {
-                    fl.render_pair as usize == pair && Arc::ptr_eq(&fl.job.vm, &job.vm)
-                }))
-                .flat_map(|fl| {
-                    (0..fl.renders as usize)
-                        .rev()
-                        .map(move |i| (fl.ct_ranges[i], fl.r_ta_stamp[i]))
-                });
+            let previous = self.engine.flights.iter().rev().filter(|fl| {
+                fl.render_pair as usize == pair && Arc::ptr_eq(&fl.job.vm, &job.vm)
+            });
+            let owners = Iterator::chain(core::iter::once(&*f), previous).flat_map(|fl| {
+                (0..fl.renders as usize)
+                    .rev()
+                    .map(move |i| (fl.ct_ranges[i], fl.r_ta_stamp[i]))
+            });
             let (range, wait) = cluster_tilemap_range(
                 layout.ct_bytes.div_ceil(PAGE) as u16,
                 (CT_SIZE / PAGE) as u16,
