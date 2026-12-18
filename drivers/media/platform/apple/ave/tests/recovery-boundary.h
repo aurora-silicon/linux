@@ -128,6 +128,7 @@ struct ave_dev {
 	struct ave_reply last_reply;
 	u8 msg[256];
 	u32 msg_len;
+	int usage;
 };
 
 #include <stdarg.h>
@@ -476,3 +477,14 @@ static int ave_cmd_config(struct ave_dev *ave)
 {
 	abort();
 }
+
+static inline void ave_usage_frame_begin(int *u) { (void)u; }
+static inline void ave_usage_frame_done(int *u) { (void)u; }
+static inline void ave_usage_session_begin(int *u) { (void)u; }
+static inline void ave_usage_session_end(int *u, unsigned int abandoned)
+{
+	(void)u;
+	(void)abandoned;
+}
+
+static inline void ave_usage_cancel_all(int *u) { (void)u; }
