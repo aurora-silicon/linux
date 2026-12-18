@@ -172,23 +172,30 @@ EXPORT_SYMBOL_FOR_MODULES(tb_cio_sleep_prepare, "thunderbolt_apple");
 static int tb_cio_wait_links(struct tb *tb)
 {
 	/*
-	 * This runs inside the system's resume. A host that asks for it waits two rounds, a
-	 * little over 2 s: a cold start's training takes 0.45 s from the cable word, and a
-	 * router woken from its own sleep has its retimer's answer 23 ms after it (macOS).
+	 * This runs inside the system's resume. Two rounds, a little over 2 s, outlast a cold
+	 * start's training: it takes 0.45 s from the cable word, and a router woken from its
+	 * own sleep has its retimer's answer 23 ms after it (macOS). A host that asks for it
+	 * waits no longer than that for any peer. On the others a peer whose link still trains
+	 * has 30 rounds, and only an adapter that no peer is seen on is given up after two.
 	 */
-	unsigned int max = tb->nhi->quirks & QUIRK_CIO_WAKE_GIVES_UP ? 2 : 30;
+	const unsigned int cold = 2;
+	unsigned int max = tb->nhi->quirks & QUIRK_CIO_WAKE_GIVES_UP ? cold : 30;
 	struct tb_port *port;
 	int ret, lost = 0;
 
 	tb_switch_for_each_port(tb->root_switch, port) {
+		unsigned int tries, unplugged = 0;
 		ktime_t start = ktime_get();
-		unsigned int tries;
 
 		if (!tb_port_has_remote(port))
 			continue;
 		for (tries = 0; tries < max; tries++) {
 			ret = tb_wait_for_port(port, true);
 			if (ret)
+				break;
+			if (tb_port_state(port) != TB_PORT_UNPLUGGED)
+				unplugged = 0;
+			else if (++unplugged == cold)
 				break;
 			if (tries + 1 < max)
 				msleep(100);
@@ -204,9 +211,49 @@ static int tb_cio_wait_links(struct tb *tb)
 }
 
 /*
+ * Return the number of routers lost during replay, or a negative error if
+ * we could not check the topology. A failed local request says nothing
+ * about whether a peer is still connected.
+ */
+static int tb_cio_retire_gone(struct tb_switch *sw)
+{
+	struct tb_port *port;
+	int gone = 0;
+	u32 id;
+
+	tb_switch_for_each_port(sw, port) {
+		struct tb_switch *peer;
+		int ret;
+
+		if (!tb_port_has_remote(port))
+			continue;
+		peer = port->remote->sw;
+		if (peer->is_unplugged)
+			continue;
+
+		ret = tb_sw_read(peer, &id, TB_CFG_SWITCH, 0, 1);
+		if (ret == -ENOTCONN || ret == -ETIMEDOUT) {
+			tb_port_warn(port, "lost during the CIO wake, disconnecting\n");
+			tb_sw_set_unplugged(peer);
+			gone++;
+			continue;
+		}
+		if (ret)
+			return ret;
+
+		ret = tb_cio_retire_gone(peer);
+		if (ret < 0)
+			return ret;
+		gone += ret;
+	}
+	return gone;
+}
+
+/*
  * Only the host side has to come back. Routers that left or lost power during
  * the sleep are marked unplugged by the router resume, and their tunnels are
- * skipped here and retired at complete, as after a hot unplug.
+ * skipped here and retired at complete, as after a hot unplug. One that leaves
+ * between that resume and the end of the replay is no different.
  */
 static void tb_cio_test_usb3_back(struct tb *tb, struct tb_tunnel *tunnel, bool restarted);
 
@@ -217,6 +264,7 @@ static int tb_cio_wake_locked(struct tb *tb, bool *host_pci_lost)
 	const char *step;
 	bool restarted;
 	u64 uid = 0;
+	u32 id;
 	int ret;
 
 	lockdep_assert_held(&tb->lock);
@@ -277,6 +325,7 @@ static int tb_cio_wake_locked(struct tb *tb, bool *host_pci_lost)
 		goto fail;
 	tb_restore_children(tb->root_switch);
 	step = "tunnel replay";
+replay:
 	list_for_each_entry(tunnel, &tcm->tunnel_list, list) {
 		if (tb_tunnel_is_invalid(tunnel)) {
 			tb_tunnel_info(tunnel, "lost during CIO sleep\n");
@@ -288,8 +337,15 @@ static int tb_cio_wake_locked(struct tb *tb, bool *host_pci_lost)
 		/* After a refused sleep the hops left enabled are found, not written. */
 		tunnel->sleep_lost = restarted;
 		ret = tb_tunnel_wake(tunnel);
-		if (ret)
-			goto fail;
+		if (ret) {
+			/* Only a wake can lose a router, and only behind a host that answers. */
+			if (!host_pci_lost ||
+			    tb_sw_read(tb->root_switch, &id, TB_CFG_SWITCH, 0, 1) ||
+			    tb_cio_retire_gone(tb->root_switch) <= 0)
+				goto fail;
+			tb_warn(tb, "CIO wake: a router left during the tunnel replay (%d)\n", ret);
+			goto replay;
+		}
 		tb_cio_test_usb3_back(tb, tunnel, restarted);	/* TEST */
 	}
 	tb_switch_enter_redrive(tb->root_switch);
@@ -535,8 +591,12 @@ void tb_cio_sleep_complete(struct tb *tb)
 	if (tcm->cio_dp_released) {
 		tcm->cio_dp_released = false;
 		tb_restore_dp_resources(tb->root_switch);
-		tcm->dp_tunnel_pending = false;
-		tb_tunnel_dp(tb);
+		/*
+		 * Let tb_complete() or tb_cio_sleep_refused() queue DP pairing on
+		 * tb->wq after tb_resume_cleanup() and tb_scan_switch() instead of
+		 * stalling dpm_complete() on DP/USB3 bandwidth negotiation.
+		 */
+		tcm->dp_tunnel_pending = true;
 	}
 	for (unsigned int i = 0; i < ARRAY_SIZE(tcm->groups); i++) {
 		if (tcm->cio_bw_pending & BIT(i))
@@ -568,7 +628,10 @@ void tb_cio_sleep_refused(struct tb *tb)
 	tb_domain_unregister_unplugged_xdomains(tb);
 	guard(mutex)(&tb->lock);
 	/* Not while the connection manager stops, or before it scans at all. */
-	if (tcm->hotplug_active && !tcm->stopping)
+	if (tcm->hotplug_active && !tcm->stopping) {
 		tb_scan_switch(tb->root_switch);
+		if (tcm->dp_tunnel_pending)
+			tb_queue_dp_tunnels(tb);
+	}
 }
 EXPORT_SYMBOL_FOR_MODULES(tb_cio_sleep_refused, "thunderbolt_apple");

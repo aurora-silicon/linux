@@ -23,6 +23,7 @@ config DRM_APPLE
 	depends on INPUT
 	select MULTIPLEXER
 	select DRM_APPLE_FABRIC_CORE
+	select CAPTURE_PRIVACY
 	select CEC_CORE if DRM_APPLE_CEC
 	help
 	  Say Y if you have an Apple Silicon chipset. This includes the
@@ -37,6 +38,37 @@ config DRM_APPLE_CEC
 	  Silicon machines with a built-in HDMI port via the compact EPIC
 	  dcpav-cec-interface-epic service. Say Y here to expose a standard
 	  Linux /dev/cecX adapter bound to the built-in HDMI connector.
+
+config DRM_APPLE_DPTX_AUX_CORE
+	tristate
+
+config DRM_APPLE_DPTX_AUX
+	tristate "Apple Silicon AP DisplayPort AUX channel controller"
+	depends on DRM_APPLE
+	depends on MUX_APPLE_DPXBAR
+	depends on OF && OF_ADDRESS
+	select DRM_APPLE_DPTX_AUX_CORE
+	select DRM_DISPLAY_HELPER
+	select DRM_DISPLAY_DP_HELPER
+	default DRM_APPLE
+	help
+	  Support the AP-side DisplayPort AUX controllers ("apple,dptx-aux",
+	  found on T8142 and T6050), exposing them through the standard
+	  DRM DP AUX channel and coordinating inactive-link AUX routing
+	  through the display crossbar.
+
+config DRM_APPLE_DPTX_AUX_KUNIT_TEST
+	tristate "KUnit tests for Apple DPTX AUX controller" if !KUNIT_ALL_TESTS
+	depends on KUNIT
+	select DRM_APPLE_DPTX_AUX_CORE
+	select DRM_DISPLAY_HELPER
+	select DRM_DISPLAY_DP_HELPER
+	default KUNIT_ALL_TESTS
+	help
+	  Build KUnit tests for the Apple Silicon DPTX AUX controller
+	  register framing and output-selector encoding. The tests exercise
+	  sparse ATC output selection, native DPCD transfers, I2C-over-AUX
+	  framing, and error handling without requiring Apple hardware.
 
 config DRM_APPLE_HDCP
 	bool "HDCP 2.2 content protection on external outputs"
@@ -120,6 +152,7 @@ config DRM_APPLE_KUNIT_TEST
 	depends on KUNIT
 	depends on DRM_APPLE || !DRM_APPLE
 	select DRM_KUNIT_TEST_HELPERS if DRM_APPLE
+	select DRM_EXPORT_FOR_TESTS if DRM_APPLE=m
 	default KUNIT_ALL_TESTS
 	help
 	  Build tests for the Apple display driver's AFK ring parser and
