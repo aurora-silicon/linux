@@ -362,6 +362,7 @@ struct apple_dart_fw_tree {
  * @supports_bypass: indicates if this DART supports bypass mode
  * @locked: indicates if this DART is locked
  * @sid2group: maps stream ids to iommu_groups
+ * @sid_users: number of grouped devices currently referencing each stream id
  * @iommu: iommu core device
  */
 #define APPLE_DART_GAPF_PROTECT BIT(4)
@@ -647,6 +648,7 @@ struct apple_dart {
 	dma_addr_t dma_offset;
 
 	struct iommu_group *sid2group[DART_MAX_STREAMS];
+	unsigned int sid_users[DART_MAX_STREAMS];
 	struct iommu_device iommu;
 
 	u32 save_tcr[DART_MAX_STREAMS];
@@ -5083,19 +5085,45 @@ err_free_cfg:
 	return ERR_PTR(ret);
 }
 
+static DEFINE_MUTEX(apple_dart_groups_lock);
+
 static void apple_dart_release_device(struct device *dev)
 {
-	int i, j, ret;
+	int i, j, sid, ret;
 	struct apple_dart_stream_map *stream_map;
 	struct apple_dart_master_cfg *cfg = dev_iommu_priv_get(dev);
+	bool grouped = dev->iommu_group != NULL;
 
 	for_each_stream_map(j, cfg, stream_map) {
+		struct apple_dart *dart = stream_map->dart;
+		struct apple_dart_stream_map release_map = { .dart = dart };
+		bool mediated_unlocked = !dart->locked &&
+					 apple_gl2_dma_dart_active() &&
+					 !dart->gl2_unmediated;
 		int gate;
 
-		if (READ_ONCE(stream_map->dart->sleep_record))
+		if (grouped) {
+			mutex_lock(&apple_dart_groups_lock);
+			for_each_set_bit(sid, stream_map->sidmap, dart->num_streams) {
+				if (!WARN_ON_ONCE(!dart->sid_users[sid]) &&
+				    !--dart->sid_users[sid])
+					__set_bit(sid, release_map.sidmap);
+			}
+			mutex_unlock(&apple_dart_groups_lock);
+		}
+		if (READ_ONCE(dart->sleep_record))
 			apple_dart_sleep_release_failed();
 		/* Borrowed display roots stay exactly as the DCP left them. */
-		if (!stream_map->dart->locked || apple_dart_has_borrowed(stream_map->dart))
+		if ((!dart->locked && !mediated_unlocked) ||
+		    apple_dart_has_borrowed(dart))
+			continue;
+		if (mediated_unlocked &&
+		    (!grouped ||
+		     bitmap_empty(release_map.sidmap, dart->num_streams) ||
+		     dart->live_mtp || dart->managed_sids ||
+		     READ_ONCE(dart->m5_sleep_owner) ||
+		     READ_ONCE(dart->commands_gated) ||
+		     READ_ONCE(dart->pmp_wake_gated)))
 			continue;
 		/* A DART closed for its owner's power cycle keeps its registers until then. */
 		gate = apple_dart_sleep_writer_get(stream_map->dart);
@@ -5112,9 +5140,15 @@ static void apple_dart_release_device(struct device *dev)
 				"failed to power DART for consumer release: %d\n", ret);
 			continue;
 		}
-		for (i = 0; i < stream_map->dart->hw->ttbr_count; ++i)
-			apple_dart_hw_unmap_locked_ttbr(stream_map, i);
-		(void)stream_map->dart->hw->invalidate_tlb(stream_map);
+		if (dart->locked) {
+			for (i = 0; i < dart->hw->ttbr_count; ++i)
+				apple_dart_hw_unmap_locked_ttbr(stream_map, i);
+			(void)dart->hw->invalidate_tlb(stream_map);
+		} else {
+			(void)apple_dart_hw_disable_dma(&release_map);
+			(void)apple_dart_hw_clear_all_ttbrs(&release_map);
+			(void)dart->hw->invalidate_tlb(&release_map);
+		}
 		pm_runtime_put(stream_map->dart->dev);
 		apple_dart_sleep_writer_put(stream_map->dart, gate);
 	}
@@ -5632,8 +5666,6 @@ static int apple_dart_dcp_shared_flush(struct apple_dart_dcp *dcp)
 #include "apple-dart-dcp-scanout.h"
 #endif /* CONFIG_APPLE_DART_J713_DCP */
 
-static DEFINE_MUTEX(apple_dart_groups_lock);
-
 static void apple_dart_release_group(void *iommu_data)
 {
 	int i, sid;
@@ -5745,6 +5777,12 @@ static struct iommu_group *apple_dart_device_group(struct device *dev)
 	res = group;
 
 out:
+	if (!IS_ERR_OR_NULL(res)) {
+		for_each_stream_map(i, cfg, stream_map)
+			for_each_set_bit(sid, stream_map->sidmap,
+					 stream_map->dart->num_streams)
+				stream_map->dart->sid_users[sid]++;
+	}
 	mutex_unlock(&apple_dart_groups_lock);
 	return res;
 

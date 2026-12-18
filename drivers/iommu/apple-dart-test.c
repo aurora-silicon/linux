@@ -4480,6 +4480,146 @@ static void apple_dart_test_gl2_dma_mediation(struct kunit *test)
 		dev->iommu = NULL;
 	}
 }
+static struct device *apple_dart_test_gl2_master(struct kunit *test,
+						 const char *name,
+						 struct apple_dart *dart,
+						 unsigned long sidmask)
+{
+	struct apple_dart_master_cfg *cfg;
+	struct device *dev;
+
+	dev = kunit_device_register(test, name);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dev->iommu = kunit_kzalloc(test, sizeof(*dev->iommu), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dev->iommu);
+	cfg = kzalloc(sizeof(*cfg), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	cfg->stream_maps[0].dart = dart;
+	cfg->stream_maps[0].sidmap[0] = sidmask;
+	dev->iommu->priv = cfg;
+	return dev;
+}
+
+static void apple_dart_test_gl2_release_shared_sid(struct kunit *test)
+{
+	struct apple_dart_gl2_mock mock = {};
+	struct device *dev_a, *dev_b, *dev_c, *dev_d, *dev_err;
+	struct iommu_group *g_a, *g_b, *g_c, *g_d;
+	struct apple_dart *dart;
+	const u32 ttbr2 = DART_T8110_TTBR_VALID | 0x100U;
+	const u32 ttbr3 = DART_T8110_TTBR_VALID | 0x200U;
+	u32 before;
+
+	if (apple_gl2_dma_dart_active() || apple_gl2_dma_sart_active())
+		kunit_skip(test, "live GL2 DMA mediation active");
+
+	dart = apple_dart_test_t8110(test, "apple-dart-gl2-rel");
+	dart->num_streams = 4;
+	spin_lock_init(&dart->pm_gate_lock);
+	init_waitqueue_head(&dart->pm_wq);
+	sema_init(&dart->v27_lifecycle, 1);
+	INIT_LIST_HEAD(&dart->v27_clients);
+
+	apple_dart_gl2_active_mock = &mock;
+	KUNIT_ASSERT_EQ(test,
+			apple_gl2_dma_ops_register(&apple_dart_mock_gl2_ops,
+						   true, false), 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  apple_dart_gl2_unregister_action,
+						  NULL), 0);
+
+	writel(dart->hw->tcr_enabled, dart->regs + DART_TCR(dart, 2));
+	writel(ttbr2, dart->regs + DART_TTBR(dart, 2, 0));
+	writel(dart->hw->tcr_enabled, dart->regs + DART_TCR(dart, 3));
+	writel(ttbr3, dart->regs + DART_TTBR(dart, 3, 0));
+
+	/* err_release before group assignment leaves counts and MMIO untouched. */
+	dev_err = apple_dart_test_gl2_master(test, "gl2-rel-err0", dart, BIT(2));
+	apple_dart_release_device(dev_err);
+	dev_err->iommu = NULL;
+	KUNIT_EXPECT_EQ(test, dart->sid_users[2], 0U);
+	KUNIT_EXPECT_EQ(test, mock.mmio_writes, 0U);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 2, 0)), ttbr2);
+
+	/* dev_a creates the group with shared SID 2 and exclusive SID 3; dev_b joins it. */
+	dev_a = apple_dart_test_gl2_master(test, "gl2-rel-a", dart, BIT(2) | BIT(3));
+	g_a = apple_dart_device_group(dev_a);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(g_a));
+	dev_a->iommu_group = g_a;
+	KUNIT_EXPECT_EQ(test, dart->sid_users[2], 1U);
+	KUNIT_EXPECT_EQ(test, dart->sid_users[3], 1U);
+
+	dev_b = apple_dart_test_gl2_master(test, "gl2-rel-b", dart, BIT(2));
+	g_b = apple_dart_device_group(dev_b);
+	KUNIT_ASSERT_PTR_EQ(test, g_b, g_a);
+	dev_b->iommu_group = g_b;
+	KUNIT_EXPECT_EQ(test, dart->sid_users[2], 2U);
+	KUNIT_EXPECT_EQ(test, dart->sid_users[3], 1U);
+
+	dev_d = apple_dart_test_gl2_master(test, "gl2-rel-d", dart, BIT(2));
+	g_d = apple_dart_device_group(dev_d);
+	KUNIT_ASSERT_PTR_EQ(test, g_d, g_a);
+	dev_d->iommu_group = g_d;
+	KUNIT_EXPECT_EQ(test, dart->sid_users[2], 3U);
+
+	/* Releasing dev_d when SID 2 still has other users writes no MMIO at all. */
+	apple_dart_release_device(dev_d);
+	dev_d->iommu_group = NULL;
+	dev_d->iommu = NULL;
+	KUNIT_EXPECT_EQ(test, dart->sid_users[2], 2U);
+	KUNIT_EXPECT_EQ(test, mock.mmio_writes, 0U);
+	iommu_group_put(g_d);
+
+	/* An ungrouped err_release while SID 2 is active must not decrement or touch HW. */
+	dev_err = apple_dart_test_gl2_master(test, "gl2-rel-err1", dart, BIT(2));
+	apple_dart_release_device(dev_err);
+	dev_err->iommu = NULL;
+	KUNIT_EXPECT_EQ(test, dart->sid_users[2], 2U);
+	KUNIT_EXPECT_EQ(test, mock.mmio_writes, 0U);
+
+	/* Releasing dev_a tears down exclusive SID 3 only; shared SID 2 stays live. */
+	apple_dart_release_device(dev_a);
+	dev_a->iommu_group = NULL;
+	dev_a->iommu = NULL;
+	KUNIT_EXPECT_EQ(test, dart->sid_users[2], 1U);
+	KUNIT_EXPECT_EQ(test, dart->sid_users[3], 0U);
+	KUNIT_EXPECT_GT(test, mock.mmio_writes, 0U);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 2)), dart->hw->tcr_enabled);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 2, 0)), ttbr2);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 3)), dart->hw->tcr_disabled);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 3, 0)), 0U);
+
+	/* Releasing dev_b drops SID 2 to zero and clears its TCR and TTBR. */
+	before = mock.mmio_writes;
+	apple_dart_release_device(dev_b);
+	dev_b->iommu_group = NULL;
+	dev_b->iommu = NULL;
+	KUNIT_EXPECT_EQ(test, dart->sid_users[2], 0U);
+	KUNIT_EXPECT_GT(test, mock.mmio_writes, before);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 2)), dart->hw->tcr_disabled);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 2, 0)), 0U);
+
+	iommu_group_put(g_b);
+	iommu_group_put(g_a);
+
+	/* Re-probing after removal restores count to 1 and cleanly tears down again. */
+	writel(dart->hw->tcr_enabled, dart->regs + DART_TCR(dart, 2));
+	writel(ttbr2, dart->regs + DART_TTBR(dart, 2, 0));
+	dev_c = apple_dart_test_gl2_master(test, "gl2-rel-c", dart, BIT(2));
+	g_c = apple_dart_device_group(dev_c);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(g_c));
+	dev_c->iommu_group = g_c;
+	KUNIT_EXPECT_EQ(test, dart->sid_users[2], 1U);
+	apple_dart_release_device(dev_c);
+	dev_c->iommu_group = NULL;
+	dev_c->iommu = NULL;
+	KUNIT_EXPECT_EQ(test, dart->sid_users[2], 0U);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 2, 0)), 0U);
+	iommu_group_put(g_c);
+
+	pm_runtime_disable(dart->dev);
+}
 #endif
 
 static void apple_dart_test_mtp_narrow_dapf_range(struct kunit *test)
@@ -5095,6 +5235,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_mtp_narrow_transition),
 #ifdef CONFIG_APPLE_GL2_DMA_MEDIATION
 	KUNIT_CASE(apple_dart_test_gl2_dma_mediation),
+	KUNIT_CASE(apple_dart_test_gl2_release_shared_sid),
 #endif
 	KUNIT_CASE(apple_dart_test_mtp_narrow_dapf_range),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_dapf_policy),
