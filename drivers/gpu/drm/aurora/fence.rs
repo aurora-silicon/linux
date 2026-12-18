@@ -867,6 +867,15 @@ unsafe impl Sync for StampSlot {}
 unsafe impl Send for StampSlot {}
 
 impl StampSlot {
+    #[inline(never)]
+    pub(crate) fn new_arc_with_base(
+        qid: u32,
+        base_stamp: u64,
+        vm_status_ptr: *mut uapi::drm_aurora_vm_status_page,
+    ) -> Result<Arc<Self>> {
+        Arc::pin_init(Self::new_with_base(qid, base_stamp, vm_status_ptr), GFP_KERNEL)
+    }
+
     pub(crate) fn new(
         qid: u32,
         vm_status_ptr: *mut uapi::drm_aurora_vm_status_page,

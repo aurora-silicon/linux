@@ -2645,9 +2645,10 @@ impl Vm {
         };
         let pipe = fw.checkout_classic_render_pipe(self.uid)?;
         let pair_id = pipe.pair_id;
-        let slot = match Arc::pin_init(
-            StampSlot::new_with_base(pair_id, pipe.stamp_base, self.status_page_ptr()),
-            GFP_KERNEL,
+        let slot = match StampSlot::new_arc_with_base(
+            pair_id,
+            pipe.stamp_base,
+            self.status_page_ptr(),
         ) {
             Ok(s) => s,
             Err(e) => {

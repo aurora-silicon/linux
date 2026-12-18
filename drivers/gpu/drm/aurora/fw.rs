@@ -9010,6 +9010,7 @@ impl Firmware {
         if qid < CLASSIC_COMP_MAX_PIPES { self.classic_comp_pipes.lock()[qid] = Some(pipe); }
     }
 
+    #[inline(never)]
     pub(crate) fn checkout_classic_render_pipe(&self, uid: u64) -> Result<KBox<ClassicRenderPipe>> {
         let mut waited = 0u32;
         let (pair_id, existing) = loop {
@@ -9114,6 +9115,7 @@ impl Firmware {
         init_res
     }
 
+    #[inline(never)]
     pub(crate) fn return_classic_render_pipe(&self, mut pipe: KBox<ClassicRenderPipe>) {
         pipe.idle_since = Some(Instant::now());
         let owner = pipe.pool.as_ref().map(|rp| rp.owner());
@@ -9794,6 +9796,7 @@ impl Firmware {
         }
     }
 
+    #[inline(never)]
     pub(crate) fn register_slot(
         &self, ev: u32, slot: Arc<StampSlot>, user_stamp_cpu: usize, asid: u32, aux_qid: u32,
         watch: Option<ProgressWatch>,
