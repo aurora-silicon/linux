@@ -120,6 +120,14 @@ extern "C" {
 /* ABI version 3, minor 4: most surface banks of one program */
 #define DRM_ANE_H16_MAX_BANKS			8
 
+/* &drm_ane_get_caps.cap_flags bits */
+/*
+ * H16_LOAD releases its imported HWX snapshot before returning; cold replay
+ * preserves read-only __TEXT and __KERN_0 mappings in place and zeroes
+ * writable scratch and non-exported surfaces.
+ */
+#define DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT	(1ULL << 0)
+
 /**
  * struct drm_ane_get_caps - DRM_IOCTL_ANE_GET_CAPS argument
  * @flags: In. No flags are defined: must be zero.
@@ -139,10 +147,13 @@ extern "C" {
  *	versions 1 and 2.
  * @h16_max_outputs: Out, ABI version 3 minor 3. Most outputs of such a
  *	program. 0 for ABI versions 1 and 2.
+ * @cap_flags: Out, ABI version 3. Bitmask of %DRM_ANE_CAP_* flags describing
+ *	driver capabilities. 0 for ABI versions 1 and 2.
  *
- * A caller that reads @h16_max_surfaces and @h16_max_outputs zeroes them
- * first and uses them only when @size covers them. An ABI version 3 driver
- * that does not fill them in accepts %DRM_IOCTL_ANE_H16_LOAD only without
+ * A caller that reads @h16_max_surfaces, @h16_max_outputs or @cap_flags
+ * zeroes them first and uses each field only when @size covers it. An ABI
+ * version 3 driver that does not fill in @h16_max_surfaces and
+ * @h16_max_outputs accepts %DRM_IOCTL_ANE_H16_LOAD only without
  * %DRM_ANE_H16_LOAD_SURFACES.
  */
 struct drm_ane_get_caps {
@@ -156,6 +167,7 @@ struct drm_ane_get_caps {
 	__u32 pad;
 	__u32 h16_max_surfaces;
 	__u32 h16_max_outputs;
+	__u64 cap_flags;
 };
 
 /**

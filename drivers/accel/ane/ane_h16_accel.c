@@ -291,6 +291,7 @@ static int ane_h16_get_caps_ioctl(struct drm_device *drm, void *data,
 		.exec_io_size = sizeof(struct drm_ane_h16_buffer),
 		.h16_max_surfaces = surfaces,
 		.h16_max_outputs = outputs,
+		.cap_flags = DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT,
 	};
 	drm_dev_exit(idx);
 	return 0;
@@ -571,7 +572,7 @@ unlock:
 	}
 	if (entered)
 		drm_dev_exit(idx);
-	/* A consumed snapshot was moved into the program and reads as empty. */
+	/* Release the imported HWX snapshot outside all driver locks. */
 	if (snapshot && snapshot->bytes)
 		ane_h16_hwx_snapshot_destroy(snapshot);
 	kfree(snapshot);
