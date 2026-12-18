@@ -78,6 +78,9 @@ static u64 ptmon_sctlr_clr_only_mask __ro_after_init;
 static const struct gl2_pt_diag_view *ptmon_diag_view __ro_after_init;
 static u64 ptmon_diag_size __ro_after_init;
 static const struct gl2_pt_crash_record *ptmon_crash_rec __ro_after_init;
+static const struct gl2_pt_dma_inv_view *ptmon_dma_inv __ro_after_init;
+static u32 ptmon_dma_inv_bad_ver __ro_after_init;
+static const struct gl2_pt_dma_leaf_view *ptmon_dma_leaf __ro_after_init;
 static phys_addr_t ptmon_reserved_4k_pg_dir_pa __ro_after_init;
 static phys_addr_t ptmon_reserved_64k_pg_dir_pa __ro_after_init;
 
@@ -414,9 +417,28 @@ const char *apple_gl2_ptmon_op_name(u32 slot)
 {
 	if (slot < ARRAY_SIZE(ptmon_op_names) && ptmon_op_names[slot])
 		return ptmon_op_names[slot];
-	if (slot == (u32)(GL2_PT_OP_SET_GUEST_VBAR - GL2_PT_OP_BASE))
+	switch (GL2_PT_OP_BASE + slot) {
+	case GL2_PT_OP_DART_REGISTER_MMIO:
+		return "DART_REGISTER_MMIO";
+	case GL2_PT_OP_DART_WRITE_MMIO32:
+		return "DART_WRITE_MMIO32";
+	case GL2_PT_OP_DART_WRITE_ENTRY:
+		return "DART_WRITE_ENTRY";
+	case GL2_PT_OP_DART_CMPXCHG_ENTRY:
+		return "DART_CMPXCHG_ENTRY";
+	case GL2_PT_OP_DART_WRITE_RANGE:
+		return "DART_WRITE_RANGE";
+	case GL2_PT_OP_SART_REGISTER_MMIO:
+		return "SART_REGISTER_MMIO";
+	case GL2_PT_OP_SART_WRITE_MMIO32:
+		return "SART_WRITE_MMIO32";
+	case GL2_PT_OP_DMA_CHECK_PA:
+		return "DMA_CHECK_PA";
+	case GL2_PT_OP_SET_GUEST_VBAR:
 		return "SET_GUEST_VBAR";
-	return NULL;
+	default:
+		return NULL;
+	}
 }
 
 static const char *const ptmon_vbar_slot_names[16] = {
@@ -494,6 +516,8 @@ const char *apple_gl2_ptmon_adopt_reason_name(u32 reason)
 		return "leaf_frame";
 	case GL2_PT_ADOPT_REASON_FORBID_INSN:
 		return "forbid_insn";
+	case GL2_PT_ADOPT_REASON_DMA:
+		return "dma";
 	default:
 		return "unknown";
 	}
@@ -696,6 +720,21 @@ const struct gl2_pt_crash_record *apple_gl2_ptmon_crash_record(void)
 	return ptmon_crash_rec;
 }
 
+const struct gl2_pt_dma_inv_view *apple_gl2_ptmon_dma_inv(void)
+{
+	return ptmon_dma_inv;
+}
+
+u32 apple_gl2_ptmon_dma_inv_bad_version(void)
+{
+	return ptmon_dma_inv_bad_ver;
+}
+
+const struct gl2_pt_dma_leaf_view *apple_gl2_ptmon_dma_leaf(void)
+{
+	return ptmon_dma_leaf;
+}
+
 static const char *ptmon_origin_el_str(u64 spsr)
 {
 	switch (spsr & 0xfU) {
@@ -837,6 +876,7 @@ void apple_gl2_ptmon_read_kstats(struct apple_gl2_ptmon_kstats *total)
 #endif
 		total->total_calls += READ_ONCE(s->total_calls);
 		total->total_errors += READ_ONCE(s->total_errors);
+		total->dma_eagain_retries += READ_ONCE(s->dma_eagain_retries);
 	}
 }
 
@@ -916,22 +956,33 @@ struct apple_gl2_ret apple_gl2_ptmon_call(u64 op, u64 a0, u64 a1,
 		raw_cpu_inc(ptmon_kstats.op_counts[slot]);
 	raw_cpu_inc(ptmon_kstats.total_calls);
 
-	if (unlikely(ret.rc < 0) &&
-	    !(op == GL2_PT_OP_CMPXCHG_ENTRY && ret.rc == -EAGAIN)) {
-		if (slot < GL2_PT_DIAG_OP_SLOTS)
-			raw_cpu_inc(ptmon_kstats.op_errors[slot]);
-		raw_cpu_inc(ptmon_kstats.total_errors);
-		ptmon_record_refusal(op, ret.rc, a0, a1, a2);
+	if (unlikely(ret.rc < 0)) {
+		if (ret.rc == -EAGAIN &&
+		    (op == GL2_PT_OP_DART_WRITE_ENTRY ||
+		     op == GL2_PT_OP_DART_CMPXCHG_ENTRY ||
+		     op == GL2_PT_OP_DART_WRITE_RANGE ||
+		     op == GL2_PT_OP_DART_WRITE_MMIO32)) {
+			raw_cpu_inc(ptmon_kstats.dma_eagain_retries);
+		} else if (!(op == GL2_PT_OP_CMPXCHG_ENTRY &&
+			     ret.rc == -EAGAIN) &&
+			   !((op == GL2_PT_OP_DART_REGISTER_MMIO ||
+			      op == GL2_PT_OP_SART_REGISTER_MMIO) &&
+			     ret.rc == -EOPNOTSUPP)) {
+			if (slot < GL2_PT_DIAG_OP_SLOTS)
+				raw_cpu_inc(ptmon_kstats.op_errors[slot]);
+			raw_cpu_inc(ptmon_kstats.total_errors);
+			ptmon_record_refusal(op, ret.rc, a0, a1, a2);
 
-		if (unlikely(ret.rc == -EFAULT) && ptmon_crash_rec &&
-		    READ_ONCE(ptmon_crash_rec->magic) == GL2_PT_CRASH_MAGIC) {
-			u64 seq = READ_ONCE(ptmon_crash_rec->seq);
+			if (unlikely(ret.rc == -EFAULT) && ptmon_crash_rec &&
+			    READ_ONCE(ptmon_crash_rec->magic) == GL2_PT_CRASH_MAGIC) {
+				u64 seq = READ_ONCE(ptmon_crash_rec->seq);
 
-			if (seq &&
-			    (u64)atomic64_xchg(&ptmon_last_efault_crash_seq,
-					       seq) != seq)
-				ptmon_dump_crash_record(ptmon_crash_rec,
-							"monitor op -EFAULT");
+				if (seq &&
+				    (u64)atomic64_xchg(&ptmon_last_efault_crash_seq,
+						       seq) != seq)
+					ptmon_dump_crash_record(ptmon_crash_rec,
+								"monitor op -EFAULT");
+			}
 		}
 	}
 
@@ -2232,8 +2283,21 @@ static int __init ptmon_find_monitor_region(struct resource *res,
 		memset(aux_res, 0, sizeof(*aux_res));
 
 	np = of_find_compatible_node(NULL, NULL, "aurora,gl2-ptmon-v2");
-	if (!np)
+	if (!np) {
+		const char *err_str = NULL;
+
+		if (of_chosen &&
+		    !of_property_read_string(of_chosen, "aurora,gl2-ptmon-error",
+					     &err_str) &&
+		    err_str)
+			pr_err("GL2 monitor disabled by loader: %s\n", err_str);
+		np = of_find_compatible_node(NULL, NULL, "aurora,gl2-ptmon-v1");
+		if (np) {
+			pr_err("found unsupported aurora,gl2-ptmon-v1 carveout; requires v2 Stage 2 bootloader, staying inactive\n");
+			of_node_put(np);
+		}
 		return -ENODEV;
+	}
 	if (!of_device_is_available(np)) {
 		of_node_put(np);
 		return -ENODEV;
@@ -2717,6 +2781,50 @@ static int __init apple_gl2_ptmon_early_init(void)
 	    crash_size <= GL2_FTPM_RO_SIZE - crash_off) {
 		ptmon_crash_rec =
 			(const struct gl2_pt_crash_record *)(va_base + GL2_FTPM_RO_OFF + crash_off);
+	}
+
+	if (ptmon_mode == GL2_PT_MODE_FULL) {
+		u64 inv_off = 0, inv_size = 0;
+		u64 leaf_off = 0, leaf_size = 0;
+
+		if (!ptmon_get_cap(GL2_PT_CAP_DMA_INV_RO_OFF, &inv_off) &&
+		    !ptmon_get_cap(GL2_PT_CAP_DMA_INV_RO_SIZE, &inv_size) &&
+		    inv_size >= sizeof(struct gl2_pt_dma_inv_view) &&
+		    IS_ALIGNED(inv_off, __alignof__(struct gl2_pt_dma_inv_view)) &&
+		    inv_off <= GL2_FTPM_RO_SIZE &&
+		    inv_size <= GL2_FTPM_RO_SIZE - inv_off) {
+			const struct gl2_pt_dma_inv_view *iv =
+				(const struct gl2_pt_dma_inv_view *)(va_base + GL2_FTPM_RO_OFF +
+								     inv_off);
+
+			if (READ_ONCE(iv->magic) == GL2_PT_DMA_INV_MAGIC) {
+				u32 ver = READ_ONCE(iv->version);
+
+				if (ver != GL2_PT_DMA_INV_VERSION) {
+					ptmon_dma_inv_bad_ver = ver;
+					pr_warn("DMA inventory RO view version %u unsupported (expected %u); ignoring\n",
+						ver, GL2_PT_DMA_INV_VERSION);
+				} else if (READ_ONCE(iv->count) <=
+					   GL2_PT_DMA_INV_MAX_ENTRIES) {
+					ptmon_dma_inv = iv;
+				}
+			}
+		}
+		if (!ptmon_get_cap(GL2_PT_CAP_DMA_LEAF_RO_OFF, &leaf_off) &&
+		    !ptmon_get_cap(GL2_PT_CAP_DMA_LEAF_RO_SIZE, &leaf_size) &&
+		    leaf_size >= sizeof(struct gl2_pt_dma_leaf_view) &&
+		    IS_ALIGNED(leaf_off, __alignof__(struct gl2_pt_dma_leaf_view)) &&
+		    leaf_off <= GL2_FTPM_RO_SIZE &&
+		    leaf_size <= GL2_FTPM_RO_SIZE - leaf_off) {
+			const struct gl2_pt_dma_leaf_view *lv =
+				(const struct gl2_pt_dma_leaf_view *)(va_base + GL2_FTPM_RO_OFF +
+								      leaf_off);
+
+			if (READ_ONCE(lv->magic) == GL2_PT_DMA_LEAF_MAGIC &&
+			    READ_ONCE(lv->version) == GL2_PT_DMA_LEAF_VERSION &&
+			    READ_ONCE(lv->count) <= GL2_PT_DMA_LEAF_MAX_ENTRIES)
+				ptmon_dma_leaf = lv;
+		}
 	}
 
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG

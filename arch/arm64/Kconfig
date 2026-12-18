@@ -2631,6 +2631,19 @@ config ARM64_APPLE_GL2_PTMON
 
 	  If unsure, say N.
 
+config ARM64_APPLE_GL2_DMA
+	bool "Apple Silicon GL2 monitor DMA isolation backend (DART/SART)"
+	depends on ARM64_APPLE_GL2_PTMON
+	select APPLE_GL2_DMA_MEDIATION
+	default y
+	help
+	  Connect Apple DART page-table ownership/entry validation and
+	  DART/SART MMIO mediation to Aura's resident GL2 monitor (ABI v1.9+)
+	  when active in full enforcement mode.
+
+	  When the monitor is absent or running in register-only mode, this
+	  backend registers nothing and leaves DMA behavior unchanged.
+
 config ARM64_APPLE_GL2_PTMON_DEBUG
 	bool "Apple Silicon GL2 monitor bring-up bisection knobs (DEBUG)"
 	depends on ARM64_APPLE_GL2_PTMON
