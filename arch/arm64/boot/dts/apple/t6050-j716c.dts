@@ -14,6 +14,7 @@
 /dts-v1/;
 
 #define T6050_J716C
+#include <dt-bindings/pinctrl/apple.h>
 /* The M5 Max die-0 blocks (nub-spmi1, nub-spmi4) */
 #include "t6050-soc-max.dtsi"
 /* ADT /arm-io/acio2: the right port's USB4/Thunderbolt router */
@@ -108,6 +109,8 @@
 	bus-range = <0 4>;
 	/* dart_apcie1 probes only once port 1 is up: the host must not wait for it */
 	post-init-providers = <&dart_apcie1>;
+	pinctrl-0 = <&wifi_clkreq_pins &sd_clkreq_pins>;
+	pinctrl-names = "default";
 
 	port00: pci@0,0 {
 		device_type = "pci";
@@ -116,6 +119,7 @@
 		apple,link-trained-by-bootloader;
 		/* PERST#, driven only by the root-port reset after the N1's ROM stage */
 		reset-gpios = <&pinctrl_ap 80 GPIO_ACTIVE_LOW>;
+		supports-clkreq;
 		status = "disabled";
 
 		#address-cells = <3>;
@@ -204,14 +208,23 @@
 
 /*
  * Pin 112's register (0x29c0001c0) takes an SError when read, so only the pins a node
- * here names are exposed: 80 and 81 (PCIe ports 0 and 1's PERST#, ADT pci-bridge0 and
- * pci-bridge1 function-perst), 106 and 107 (the speaker amps' fault interrupt and shutdown
- * line), 134 and 139 (the jack codec's interrupt and reset), 136 and 137 (speaker ID) and
- * 138 (the Touch ID sensor's data-ready line).
+ * here names are exposed: 76 and 77 (PCIe ports 0 and 1's CLKREQ#, ADT pci-bridge0 and
+ * pci-bridge1 function-clkreq), 80 and 81 (PCIe ports 0 and 1's PERST#, ADT pci-bridge0
+ * and pci-bridge1 function-perst), 106 and 107 (the speaker amps' fault interrupt and
+ * shutdown line), 134 and 139 (the jack codec's interrupt and reset), 136 and 137 (speaker
+ * ID) and 138 (the Touch ID sensor's data-ready line).
  * A reserved line cannot be requested, so a node that names a new pin opens it here too.
  */
 &pinctrl_ap {
-	gpio-reserved-ranges = <0 80>, <82 24>, <108 26>, <135 1>, <140 81>;
+	gpio-reserved-ranges = <0 76>, <78 2>, <82 24>, <108 26>, <135 1>, <140 81>;
+
+	wifi_clkreq_pins: wifi-clkreq-pins {
+		pinmux = <APPLE_PINMUX(76, 1)>;
+	};
+
+	sd_clkreq_pins: sd-clkreq-pins {
+		pinmux = <APPLE_PINMUX(77, 1)>;
+	};
 };
 
 /*
@@ -222,6 +235,15 @@
  */
 &smc_hwmon {
 	status = "okay";
+
+	/*
+	 * SoC die limits from the J716c ADT's PMP nub (iop-pmp0-nub):
+	 * fast-die-ctrl-ts-avg-temp is 100 C (6553600 in Q16.16) and lts-config
+	 * carries the 110 C hot limit. Matches t6050-j714s.dts; the M5 GPU
+	 * thermal governor settles the hotspot at the passive trip.
+	 */
+	apple,soc-die-passive-millicelsius = <100000>;
+	apple,soc-die-hot-millicelsius = <110000>;
 
 	fan-f0ac {
 		apple,fan-mode = "F0md";
@@ -326,6 +348,7 @@
 /* The SD reader's power: SMC pcIO output 3 above (ADT pcie-sdreader function-sd_pwr_en) */
 &port01 {
 	pwren-gpios = <&smc_pcio 3 GPIO_ACTIVE_HIGH>;
+	supports-clkreq;
 };
 
 #include "t6050-max-atc2.dtsi"
@@ -478,6 +501,7 @@
 &clpc {
 	apple,high-power-mode;
 	apple,low-power-smc-notice;
+	apple,low-power-gpu-cap;
 };
 
 &aop_accel {

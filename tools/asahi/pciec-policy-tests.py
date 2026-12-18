@@ -10,8 +10,9 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def function(source, name):
-    start = re.search(r'^(?:static\s+)?(?:bool|int|u16|u32|unsigned long|void)\s+' + name + r'\([^{;]*\)\s*\{',
+def function(source, name, allow_inline=False):
+    inline = r'(?:inline\s+)?' if allow_inline else ''
+    start = re.search(r'^(?:static\s+)?' + inline + r'(?:bool|int|u16|u32|unsigned long|void)\s+' + name + r'\([^{;]*\)\s*\{',
                       source, re.M).start()
     end = source.index('{', start) + 1
     depth = 1
@@ -399,6 +400,7 @@ struct apple_pcie_port {
     unsigned int pme_irq;
     bool pme_irq_disabled;
     bool link_failed;
+    bool supports_clkreq;
     u8 regs[0x900];
 };
 static void disable_irq(unsigned int irq) { (void)irq; }
@@ -1182,6 +1184,17 @@ int main(void)
 
     RESET_ADOPTED();
     writel(PORT_LINKSTS_UP | PORT_LINKSTS_BUSY, p1.regs + PORT_LINKSTS);
+    assert(apple_pcie_prepare(&dev) == -ENOLINK && radio_prepare_calls == 0 && warn_calls == 1);
+
+    /* CLKREQ#-capable port tolerates ASPM L1 BUSY, but still refuses L2. */
+    RESET_ADOPTED();
+    p1.supports_clkreq = true;
+    writel(PORT_LINKSTS_UP | PORT_LINKSTS_BUSY, p1.regs + PORT_LINKSTS);
+    assert(apple_pcie_prepare(&dev) == 0 && radio_prepare_calls == 1 && warn_calls == 0);
+
+    RESET_ADOPTED();
+    p1.supports_clkreq = true;
+    writel(PORT_LINKSTS_UP | PORT_LINKSTS_L2, p1.regs + PORT_LINKSTS);
     assert(apple_pcie_prepare(&dev) == -ENOLINK && radio_prepare_calls == 0 && warn_calls == 1);
 
     RESET_ADOPTED();
@@ -2670,6 +2683,7 @@ typedef struct { int v; } atomic_t;
 #define EIO 5
 #define APPLE_DPIN_MAX 2
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define lockdep_assert_held(l) ((void)(l))
 #define scoped_guard(type, lock) if ((void)(lock), 1)
 #define dev_err(dev, ...) ((void)(dev), errs++)
@@ -2697,10 +2711,14 @@ struct apple_cio {
     struct apple_dpin_ctx dpin[APPLE_DPIN_MAX];
     bool pcie_tunnel_populated, pcie_quiesce_pending;
     bool resume_link_failed, link_lost_restart, link_lost_recheck;
+    bool wake_restart_owed, wake_restart_refused, wake_restart_degraded;
     unsigned int link_lost_cycles;
     u64 link_lost_cycle_activity;
     atomic_t fw_dead_end, fw_dead_end_logged;
     void *rtk;
+    bool rtk_off;
+    void *lstx_gpio;
+    bool lstx_high;
     void *t6040_phy;
     char *rc_base;
 };
@@ -3091,6 +3109,7 @@ struct apple_cio {
     u64 link_lost_cycle_activity;
     atomic_t fw_dead_end;
     bool removing, resume_recovery_failed, sleep_peer_wanted, link_lost_restart;
+    bool wake_restart_owed;
 };
 #define container_of(p, type, member) ((type *)(p))
 #define to_delayed_work(w) (w)
@@ -3098,6 +3117,7 @@ struct apple_cio {
 #define APPLE_CIO_LINK_LOST_CYCLES 3
 #define APPLE_CIO_LINK_LOST_INTERVAL 10000
 #define APPLE_CIO_LINK_LOST_MS 3000
+#define APPLE_CIO_WAKE_RESTART_RETRY_MS 50
 #define system_freezable_wq 1
 #define msecs_to_jiffies(ms) (ms)
 #define dev_info(...) ((void)0)
@@ -3115,6 +3135,7 @@ static bool apple_cio_has_peer(struct apple_cio *acio, u64 *activity)
     return false;
 }
 static void typec_thunderbolt_switch_notify(int sw) { notifications++; }
+static void typec_thunderbolt_switch_notify_restore(int sw) { notifications++; }
 static void queue_delayed_work(int wq, struct work_struct *work, int ms)
 {
     assert(ms > 0);
@@ -3232,6 +3253,7 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
     l1ss_structs = pci[pci.index('struct apple_pcie_hib_l1ss {'):
                        pci.index('static int apple_pcie_cfg_read_u32(')]
     s2idle_prod = '\n'.join((defines, info, matches, aspm_prod, l1ss_structs,
+                             function(pci, 'apple_pcie_adopted_link_up', allow_inline=True),
                              *(function(pci, n) for n in (
                                  'apple_pcie_pd_notify',
                                  'apple_pcie_release_domains',

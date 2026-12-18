@@ -3,8 +3,8 @@
  * Apple Silicon JPEG encoder and decoder, V4L2 memory-to-memory.
  *
  * The encoder takes full-range YUV in one buffer (NV12 for 4:2:0, NV16 for
- * 4:2:2; NV24 for 4:4:4 and GREY where the engine's job layout has them)
- * and produces baseline JPEG with the standard Huffman tables. The decoder,
+ * 4:2:2, NV24 for 4:4:4 and GREY for greyscale) and produces baseline JPEG
+ * with the standard Huffman tables. The decoder,
  * a second video device on the same engine, takes baseline JPEG and
  * produces NV12, NV16 or NV24. One job runs at a time; the engine is reset
  * before each job and the completion interrupt ends it. Register layout:

@@ -142,6 +142,7 @@ static bool pci_wait_for_pending_transaction(struct pci_dev *p)
 { return can_config(p) && !p->pending && !force_pending; }
 static int work_busy(int *p) { return *p; }
 static void cancel_delayed_work_sync(int *p) { *p = 0; boot_users = 0; }
+static void centauri_t6050_aspm_disable(struct centauri_t6050 *c) { (void)c; }
 static void centauri_t6050_wifi_unregister(struct centauri_t6050 *c)
 { assert(c->removing); wifi_users = 0; }
 static int pci_irq_vector(struct pci_dev *p, int n) { (void)p; return n; }

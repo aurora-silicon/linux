@@ -345,6 +345,7 @@ config APPLE_AOP_VOICETRIGGER
 	tristate "Apple AOP voice trigger"
 	depends on APPLE_AOP
 	depends on PM_SLEEP
+	select CAPTURE_PRIVACY
 	help
 	  The wake-word detector that runs on the "Always-on" Processor. It
 	  listens with a detection model userspace gives it and reports each
@@ -397,6 +398,7 @@ config APPLE_SEP
 	depends on MFD_MACSMC || !MFD_MACSMC
 	select CRYPTO_HMAC
 	select CRYPTO_SHA256
+	select CRYPTO_LIB_SHA512
 	select CRYPTO_AES
 	select CRYPTO_GCM
 	select CRYPTO_ECDH

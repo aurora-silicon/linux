@@ -4926,6 +4926,42 @@ static void tipd_boot_host_started(struct tps6598x *tps, enum usb_role role)
 		dev_warn(tps->dev, "USBw %#x after the boot's host start failed: %d\n", mode, ret);
 }
 
+/*
+ * Defer before touching the controller or registering anything while a
+ * supplier of the connector is still missing. With asynchronous probing both
+ * controllers of a Mac can wait here at the same time for the DCP Type-C
+ * routes, and a deferral that had already registered the power supply and
+ * the port sent a burst of uevents each time and kept the async domain busy.
+ */
+static int tipd_suppliers_ready(struct tps6598x *tps)
+{
+	struct fwnode_handle *fwnode;
+	struct usb_role_switch *role_sw;
+	struct typec_mux *mux;
+	int ret = 0;
+
+	fwnode = device_get_named_child_node(tps->dev, "connector");
+	if (!fwnode)
+		return 0;
+
+	role_sw = fwnode_usb_role_switch_get(fwnode);
+	if (IS_ERR(role_sw)) {
+		ret = PTR_ERR(role_sw) == -EPROBE_DEFER ? -EPROBE_DEFER : 0;
+		goto out;
+	}
+	usb_role_switch_put(role_sw);
+
+	mux = fwnode_typec_mux_get(fwnode);
+	if (IS_ERR(mux)) {
+		ret = PTR_ERR(mux) == -EPROBE_DEFER ? -EPROBE_DEFER : 0;
+		goto out;
+	}
+	typec_mux_put(mux);
+out:
+	fwnode_handle_put(fwnode);
+	return ret;
+}
+
 int tipd_init(struct tps6598x *tps)
 {
 	struct fwnode_handle *fwnode;
@@ -4940,6 +4976,11 @@ int tipd_init(struct tps6598x *tps)
 		return -EPROBE_DEFER;
 
 	dev_dbg(tps->dev, "Type-C probe start\n");
+
+	ret = tipd_suppliers_ready(tps);
+	if (ret)
+		return ret;
+
 	tps->no_hpd_synthesis = device_property_read_bool(tps->dev, "apple,no-hpd-synthesis");
 	tps->reset = devm_gpiod_get_optional(tps->dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(tps->reset))

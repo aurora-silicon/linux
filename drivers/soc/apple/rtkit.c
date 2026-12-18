@@ -3685,7 +3685,10 @@ int apple_rtkit_cold_restart(struct apple_rtkit *rtk, int (*start)(void *), void
 		return ret;
 	}
 	apple_mbox_set_recv_enabled(rtk->mbox, true);
-	return apple_rtkit_boot(rtk);
+	ret = apple_rtkit_boot(rtk);
+	if (ret)
+		apple_rtkit_mailbox_off(rtk);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_cold_restart);
 
