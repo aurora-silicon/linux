@@ -6268,11 +6268,27 @@ static bool apple_atc_tunnel_is_t8103_style(const struct apple_atcphy *atcphy)
 	       !apple_atc_t602x_phy(atcphy->np);
 }
 
+/* Drop one of two users, keeping the other stream's PLL and gates. */
+static void atc_t8122_tunnel_release_stream(struct apple_atcphy *atcphy, unsigned int dpin)
+{
+	unsigned int gates;
+
+	lockdep_assert_held(&atcphy->lock);
+	gates = apple_dp_tunnel_pclks(atcphy->tunnel_users & ~BIT(dpin));
+	if (!(gates & APPLE_DP_TUNNEL_PCLK2))
+		core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0,
+			     DPTX_PCLK2_ENABLE);
+	if (!(gates & APPLE_DP_TUNNEL_PCLK1))
+		core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0,
+			     DPTX_PCLK1_ENABLE);
+	atcphy->tunnel_users &= ~BIT(dpin);
+	atcphy->tunnel_dpin_rate[dpin] = 0;
+}
+
 int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
 				    unsigned int dpin, u8 rate)
 {
 	struct apple_atcphy *atcphy;
-	unsigned int gates;
 	int pclk, ret;
 
 	if (!phy || phy->ops != &apple_atc_dp_phy_ops || dpin > 1)
@@ -6329,19 +6345,7 @@ int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
 				source, dpin, ret);
 			return ret;
 		}
-		/*
-		 * Release only this stream; the other stream keeps its PLL and the
-		 * gates it needs: a DP IN 1 stream keeps PCLK1 too.
-		 */
-		gates = apple_dp_tunnel_pclks(atcphy->tunnel_users & ~BIT(dpin));
-		if (!(gates & APPLE_DP_TUNNEL_PCLK2))
-			core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0,
-				     DPTX_PCLK2_ENABLE);
-		if (!(gates & APPLE_DP_TUNNEL_PCLK1))
-			core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0,
-				     DPTX_PCLK1_ENABLE);
-		atcphy->tunnel_users &= ~BIT(dpin);
-		atcphy->tunnel_dpin_rate[dpin] = 0;
+		atc_t8122_tunnel_release_stream(atcphy, dpin);
 		return 0;
 	}
 	if (atcphy->mode != APPLE_ATCPHY_MODE_USB4 &&
@@ -6378,16 +6382,25 @@ int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
 	/*
 	 * The DP IN 1 stream of a T8132 PHY only shows with both pixel clocks
 	 * at its own rate: refuse a stream at another rate than the one
-	 * running, before anything is programmed.
+	 * running. A valid rate change replaces the caller's old link, even
+	 * if the new rate cannot run yet. Otherwise two links falling back
+	 * together each pin the other at their old rate indefinitely.
 	 */
 	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132) {
 		u8 other = atcphy->tunnel_users & BIT(1 - dpin) ?
 			   atcphy->tunnel_dpin_rate[1 - dpin] : 0;
 
+		if (atc_tunnel_rate_selector(rate) < 0)
+			return -EINVAL;
 		ret = apple_dp_tunnel_t8132_rate_ok(rate, other);
 		if (ret) {
-			dev_warn(atcphy->dev, "DP tunnel dpin%u at rate 0x%x refused: dpin%u runs at 0x%x\n",
-				 dpin, rate, 1 - dpin, other);
+			bool held = atcphy->tunnel_users & BIT(dpin);
+
+			if (held)
+				atc_t8122_tunnel_release_stream(atcphy, dpin);
+			dev_warn(atcphy->dev,
+				 "DP tunnel dpin%u at rate 0x%x refused: dpin%u runs at 0x%x%s\n",
+				 dpin, rate, 1 - dpin, other, held ? ", old rate released" : "");
 			return ret;
 		}
 	}
