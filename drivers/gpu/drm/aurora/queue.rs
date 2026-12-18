@@ -3959,10 +3959,8 @@ impl SksmRenderGraph {
         let now = Instant::<Monotonic>::now();
         let deferred = self.tvb_deferred.is_some_and(|t| now - t < TVB_GROWTH_RETRY);
         let bytes = ((required - blocks) * self.tvb_blk_bytes) as u64;
-        let admitted = (idle && mandatory) || ddev.registration_data_with(|reg| {
-                let limit = reg.ledger.device_limit();
-                reg.ledger.device_used().saturating_add(bytes) <= limit - limit / 8
-            });
+        let admitted = (idle && mandatory)
+            || ddev.registration_data_with(|reg| reg.ledger.growth_fits(bytes));
         let step = if mandatory { tvb_step(blocks, required, idle, deferred, admitted) } else {
             tvb_auto_step(blocks, required, idle, deferred, admitted)
         };
@@ -9921,6 +9919,12 @@ impl Queue {
         }
         let worker = self.inner.lock().worker.take();
         drop(worker);
+        // Replay slots are released and the worker is joined. An empty
+        // queue has no work that could justify restoring an idle VM.
+        if !self.inner.lock().kept_any() {
+            if self.spec.is_classic() { self.fw.classic_forget_waiter(self.id); }
+            return;
+        }
         let deadline = crate::fence::now_ns().saturating_add(1_000_000_000);
         loop {
             let left_ms = deadline.saturating_sub(crate::fence::now_ns()) / 1_000_000;
@@ -10921,10 +10925,7 @@ impl Queue {
         let mut made = PendingExtensions { vm: &self.vm, exts: KVec::new() };
         let mut added = KVec::new();
         let admitted = |bytes| {
-            ddev.registration_data_with(|reg| {
-                let limit = reg.ledger.device_limit();
-                limit == 0 || reg.ledger.device_used().saturating_add(bytes) <= limit - limit / 8
-            })
+            ddev.registration_data_with(|reg| reg.ledger.growth_fits(bytes))
         };
         let prepared = (|| -> Result {
             let count = want.div_ceil(TVB_EXTENSION_BLOCKS);

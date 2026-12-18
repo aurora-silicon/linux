@@ -212,8 +212,18 @@ impl Drop for QuotaClaim {
 type Queues = Arc<Mutex<KVec<Arc<Queue>>>>;
 type Candidates = Arc<Mutex<KVec<(Arc<Vm>, Queues)>>>;
 
+/// A scan borrows the list, but closing the file must still destroy its
+/// queues on the closing task, outside the list lock.
+struct FileQueues(Queues);
+
+impl Drop for FileQueues {
+    fn drop(&mut self) {
+        let queues = core::mem::take(&mut *self.0.lock());
+        drop(queues);
+    }
+}
+
 /// Snapshot references so page release never holds the registry lock.
-/// A snapshot may keep a closing file's queues alive until the scan ends.
 pub(crate) struct IdleVms(Candidates);
 
 impl IdleVms {
@@ -221,8 +231,8 @@ impl IdleVms {
         Ok(Self(Arc::pin_init(new_mutex!(KVec::new()), GFP_KERNEL)?))
     }
 
-    fn reclaim(&self, ledger: &gem::Ledger, requester: Option<&Arc<Vm>>, incoming: u64) {
-        let mut target = ledger.scan_target(incoming);
+    fn reclaim(&self, reg: &AuroraRegData<'_>, requester: Option<&Arc<Vm>>, incoming: u64) {
+        let mut target = reg.ledger.scan_target(incoming);
         if target == 0 { return; }
         let mut snapshot = KVec::new();
         {
@@ -234,6 +244,8 @@ impl IdleVms {
         }
         for (vm, queues) in snapshot {
             let freed = vm.reclaim_idle(|attached| {
+                // A VM between queues has no queue to check firmware state.
+                if attached == 0 && (!reg.fw.is_healthy() || reg.fw.stopped()) { return false; }
                 let Some(qs) = queues.try_lock() else { return false };
                 let mut count = 0;
                 for q in qs.iter().filter(|q| Arc::ptr_eq(&q.vm, &vm)) {
@@ -270,7 +282,7 @@ impl Drop for UserVm {
 pub(crate) struct AuroraFile {
     #[pin]
     vms: Mutex<KVec<UserVm>>,
-    queues: Queues,
+    queues: FileQueues,
     quota: Arc<FileQuota>,
     /// Busy time of this file's commands, from firmware ticks.
     usage: Arc<EngineTime>,
@@ -309,7 +321,7 @@ impl drm::file::DriverFile for AuroraFile {
         KBox::pin_init(
             pin_init!(Self {
                 vms <- new_mutex!(KVec::new()),
-                queues,
+                queues: FileQueues(queues),
                 quota,
                 usage,
                 mem,
@@ -356,7 +368,7 @@ impl AuroraFile {
     }
 
     fn find_queue(&self, queue_id: u32) -> Result<Arc<Queue>> {
-        let g = self.queues.lock();
+        let g = self.queues.0.lock();
         g.iter().find(|q| q.id == queue_id).cloned().ok_or(ENOENT)
     }
 
@@ -529,7 +541,7 @@ impl AuroraFile {
                 return Err(ENOSPC);
             }
             let pool = if reg.ledger.capacity != 0 {
-                reg.idle.0.lock().push((vm.clone(), inner.queues.clone()), GFP_KERNEL)?;
+                reg.idle.0.lock().push((vm.clone(), inner.queues.0.clone()), GFP_KERNEL)?;
                 Some(reg.idle.0.clone())
             } else { None };
             vms.push(UserVm(vm, pool), GFP_KERNEL)?;
@@ -722,13 +734,13 @@ impl AuroraFile {
         // other VMs a chance to shed backing before sampling headroom,
         // including for clients that bind in a separate ioctl.
         if private_uid.is_some() {
-            reg.idle.reclaim(&reg.ledger, vm_opt.as_ref(), aligned_size);
+            reg.idle.reclaim(reg, vm_opt.as_ref(), aligned_size);
             if !reg.ledger.fits(aligned_size, crate::shim::available_bytes) {
                 return Err(ENOMEM);
             }
         } else if bind_on_create {
             // Fixed charges already contribute to device_used().
-            reg.idle.reclaim(&reg.ledger, vm_opt.as_ref(), 0);
+            reg.idle.reclaim(reg, vm_opt.as_ref(), 0);
         }
 
         if bind_on_create {
@@ -805,7 +817,7 @@ impl AuroraFile {
             None
         };
 
-        reg.idle.reclaim(&reg.ledger, vm_opt.as_ref(), args.size);
+        reg.idle.reclaim(reg, vm_opt.as_ref(), args.size);
         let bo = gem::create_userptr_bo(
             dev,
             reg.raw_dev,
@@ -930,7 +942,7 @@ impl AuroraFile {
         let prog_off = q.progress_mmap_offset;
         let ring_sz = q.ring_bytes;
 
-        file.inner().queues.lock().push(q, GFP_KERNEL)?;
+        file.inner().queues.0.lock().push(q, GFP_KERNEL)?;
 
         args.queue_id = queue_id;
         args.ring_bytes = ring_sz;
@@ -951,7 +963,7 @@ impl AuroraFile {
         }
         let removed = {
             let inner = file.inner();
-            let mut g = inner.queues.lock();
+            let mut g = inner.queues.0.lock();
             let pos = g.iter().position(|q| q.id == args.queue_id).ok_or(ENOENT)?;
             g.swap_remove(pos)
         };

@@ -702,6 +702,43 @@ pub(crate) struct Mappings {
 }
 
 impl Mappings {
+    /// Follow the cached unmap sequence for all live aliases of one BO.
+    /// Keep logical protections intact for restore. Already displaced aliases
+    /// point at scratch and must not be rewritten during a subsequent scan.
+    pub(crate) fn displace(
+        &mut self, pt: &mut PgTable, scratch: u64, selected: impl Fn(&VmMapping) -> bool,
+        flush: impl Fn(),
+    ) {
+        let cached = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
+        let rw = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
+            | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
+        let mut downgraded = false;
+        for (&va, m) in self.tree.iter() {
+            if !m.evicted && m.prot & cached != 0 && selected(m) {
+                pt.reprot_user(va, m.size, m.prot & !cached);
+                downgraded = true;
+            }
+        }
+        if downgraded { flush(); }
+
+        let mut cleared = false;
+        for (&va, m) in self.tree.iter() {
+            if !m.evicted && selected(m) {
+                pt.clear_range(va, m.size);
+                cleared = true;
+            }
+        }
+        if !cleared { return; }
+        flush();
+        for (&va, m) in self.tree.iter_mut() {
+            if !m.evicted && selected(m) {
+                pt.write_user(va, m.size, rw, |_| scratch);
+                m.evicted = true;
+            }
+        }
+        flush();
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             tree: RBTree::new(),
@@ -1132,8 +1169,14 @@ impl Drop for GpuLease<'_> {
 impl Residency {
     pub(crate) const fn new() -> Self { Self(AtomicU32::new(0)) }
 
-    pub(crate) fn close_idle(&self) -> bool {
-        self.0.compare_exchange(0, RESTORE, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    /// Serialized by the VM lock. A previous scan can leave the gate shut
+    /// with no submitters. Only the scan that closed it may undo that close.
+    pub(crate) fn close_idle(&self) -> Option<bool> {
+        match self.0.compare_exchange(0, RESTORE, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Some(true),
+            Err(RESTORE) => Some(false),
+            Err(_) => None,
+        }
     }
 
     pub(crate) fn closed(&self) -> bool { self.0.load(Ordering::Acquire) & RESTORE != 0 }
@@ -1421,7 +1464,9 @@ impl Vm {
             for (&va, m) in mappings.tree.iter_mut() {
                 if !m.evicted { continue; }
                 let bo = m._bo.as_ref().ok_or(EIO)?;
-                let pages = gem::bo_pages(bo, dev, m.bo_offset, m.size, m.single_page)?;
+                let pages = bo.restore(|| {
+                    gem::bo_pages(bo, dev, m.bo_offset, m.size, m.single_page)
+                })?;
                 let mut stream = pages.stream();
                 pt.clear_range(va, m.size);
                 self.tlbi_range_or_dsb(asid, va, m.size);
@@ -1446,7 +1491,11 @@ impl Vm {
     /// overlapping unmaps cannot free a page table needed on the next kick.
     pub(crate) fn reclaim_idle(&self, drained: impl FnOnce(u32) -> bool) -> u64 {
         let Some(mut inner) = self.inner.try_lock() else { return 0 };
-        if !self.residency.close_idle() { return 0; }
+        let Some(newly_closed) = self.residency.close_idle() else { return 0 };
+        let abort = || {
+            if newly_closed { self.residency.reopen(); }
+            0
+        };
         let attached = self.active_queues.load(Ordering::Acquire);
         // Ignore gaps between adjacent frames or inference submissions.
         const IDLE_MS: u64 = 250;
@@ -1464,32 +1513,25 @@ impl Vm {
             || self.user_released.load(Ordering::Acquire)
             || self.quarantined.load(Ordering::Acquire)
         {
-            self.residency.reopen();
-            return 0;
+            return abort();
         }
 
         let VmInner { pt, mappings, binding, .. } = &mut *inner;
-        let Some(bo) = mappings.tree.iter().filter_map(|(_, m)| m._bo.as_ref())
-            .filter(|bo| bo.size() >= gem::LARGE_BO_BYTES && bo.reclaimable(self.uid))
-            .max_by_key(|bo| bo.size()).cloned() else {
-                self.residency.reopen();
-                return 0;
-            };
+        // Prefer a fresh victim over retrying one whose SG lease was busy.
+        // Aliases can be partially restored or rebound between scans.
+        let Some((_, bo)) = mappings.tree.iter().filter_map(|(_, m)| {
+            let bo = m._bo.as_ref()?;
+            (bo.size() >= gem::LARGE_BO_BYTES && bo.reclaimable(self.uid))
+                .then_some((!m.evicted, bo))
+        }).max_by_key(|(fresh, bo)| (*fresh, bo.size())) else {
+            return abort();
+        };
+        let bo = bo.clone();
         let asid = binding.asid();
-        let rw = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
-            | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
-        for (&va, m) in mappings.tree.iter_mut() {
-            if m._bo.as_ref().is_some_and(|b| core::ptr::eq(&**b, &*bo)) {
-                pt.clear_range(va, m.size);
-                m.evicted = true;
-            }
-        }
-        let flush = || if asid != 0 { self.tlbi_bound(asid); } else { shim::dsb_sy(); };
-        flush();
-        for (&va, m) in mappings.tree.iter() {
-            if m.evicted { pt.write_user(va, m.size, rw, |_| self.scratch_page_dma); }
-        }
-        flush();
+        mappings.displace(pt, self.scratch_page_dma,
+            |m| m._bo.as_ref().is_some_and(|b| core::ptr::eq(&**b, &*bo)),
+            || if asid != 0 { self.tlbi_bound(asid); } else { shim::dsb_sy(); },
+        );
         // SAFETY: No other VM can bind this private object. All aliases have
         // been invalidated, and the VM lock excludes bind and restoration.
         let freed = unsafe { gem::release_idle(&bo) };
@@ -2102,7 +2144,6 @@ impl Vm {
             g.mappings.clear(op.va, op.size, dropped);
             if let Some((prot, single_page)) = mapped_bo {
                 if prot & cached_bit != 0 {
-                    if let Some(bo) = bo_opt { bo.note_cached(); }
                     let op_end = op.va + op.size;
                     batch_cached = Some(match batch_cached {
                         Some((lo, hi)) => (lo.min(op.va), hi.max(op_end)),

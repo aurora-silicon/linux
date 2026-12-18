@@ -3,7 +3,7 @@
 //! Aurora GEM shmem buffer objects, accurate memory accounting (fixing
 //! internal-BO underflow), userptr pinning, and RO mmap ACL enforcement.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use kernel::bindings;
 use kernel::drm::gem::{self, shmem, BaseObject, IntoGEMObject};
 use kernel::prelude::*;
@@ -213,25 +213,27 @@ impl Ledger {
         excess
     }
 
-    /// The device's limit (0: none).
-    pub(crate) fn device_limit(&self) -> u64 {
-        self.device_limit
+    fn fixed_used(&self) -> u64 {
+        self.user.load(Ordering::Relaxed).saturating_add(self.kernel.load(Ordering::Relaxed))
     }
 
-    /// The bytes held on the device, user and kernel together (stock `unreclaimable_headroom`,
-    /// memacct.rs:350-380), for best-effort kernel growth to leave room.
+    /// Include private backing when checking physical headroom and scanning.
     pub(crate) fn device_used(&self) -> u64 {
-        self.user
-            .load(Ordering::Relaxed)
-            .saturating_add(self.kernel.load(Ordering::Relaxed))
-            .saturating_add(self.held.load(Ordering::Relaxed))
+        self.fixed_used().saturating_add(self.held.load(Ordering::Relaxed))
     }
 
-    /// User and kernel objects take more than seven eighths of the device's limit (stock
-    /// `memory_pressed`, g17/runtime/compute_exit.rs:161-170): a failed context's held kill may
-    /// go beside other contexts' compute (`fw::sksm_kill_now`).
+    /// Preserve the fixed pin budget's 1/8 margin for kernel growth. Private
+    /// backing competes for the aggregate budget. Other clients can still
+    /// grow their tile buffers when one file reaches its private ceiling.
+    pub(crate) fn growth_fits(&self, bytes: u64) -> bool {
+        let fixed = self.fixed_used().saturating_add(bytes);
+        (self.device_limit == 0 || fixed <= self.device_limit - self.device_limit / 8)
+            && (self.capacity == 0
+                || fixed.saturating_add(self.held.load(Ordering::Relaxed)) <= self.capacity)
+    }
+
     pub(crate) fn pressed(&self) -> bool {
-        self.device_limit != 0 && self.device_used() > self.device_limit - self.device_limit / 8
+        self.device_limit != 0 && self.fixed_used() > self.device_limit - self.device_limit / 8
     }
 
     /// `(user, kernel)` bytes.
@@ -265,8 +267,6 @@ pub(crate) struct MemReservation {
     /// The file a user object counts for.
     file: Option<Arc<FileMem>>,
     resident: AtomicU64,
-    /// A cached alias rules out releasing any part of the BO.
-    cached: AtomicBool,
 }
 
 impl MemReservation {
@@ -279,7 +279,6 @@ impl MemReservation {
             ledger: None,
             file: None,
             resident: AtomicU64::new(0),
-            cached: AtomicBool::new(false),
         }
     }
 
@@ -315,7 +314,6 @@ impl MemReservation {
             ledger: Some(ledger.clone()),
             file: Some(file.clone()),
             resident: AtomicU64::new(0),
-            cached: AtomicBool::new(false),
         })
     }
 
@@ -332,7 +330,6 @@ impl MemReservation {
             ledger: Some(ledger.clone()),
             file: Some(file.clone()),
             resident: AtomicU64::new(0),
-            cached: AtomicBool::new(false),
         })
     }
 
@@ -371,7 +368,6 @@ impl MemReservation {
             ledger: Some(ledger.clone()),
             file: None,
             resident: AtomicU64::new(0),
-            cached: AtomicBool::new(false),
         }
     }
 }
@@ -515,13 +511,13 @@ impl AuroraGemData {
         !matches!(self.reservation.charge, Charge::Private(owner) if owner != uid)
     }
 
-    pub(crate) fn note_cached(&self) {
-        self.reservation.cached.store(true, Ordering::Relaxed);
+    /// Only a displaced private mapping needs this, including worker restores.
+    pub(crate) fn restore<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.reservation.file.as_ref().ok_or(EIO)?.charging(f)
     }
 
     pub(crate) fn reclaimable(&self, uid: u64) -> bool {
         self.reservation.charge == Charge::Private(uid)
-            && !self.reservation.cached.load(Ordering::Relaxed)
             && self.reservation.resident.load(Ordering::Relaxed) != 0
     }
 }

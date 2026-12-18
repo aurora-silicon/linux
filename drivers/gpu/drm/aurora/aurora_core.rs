@@ -3784,15 +3784,55 @@ mod tests {
     #[test] fn test_private_residency_gate() {
         let gate = vm::Residency::new();
         let lease = ok!(gate.enter(|| Err(EINVAL)));
-        checks!(!gate.close_idle());
+        checks!(gate.close_idle().is_none());
         drop(lease);
-        checks!(gate.close_idle(), gate.closed(), !gate.close_idle());
+        eqs!(gate.close_idle() => Some(true), gate.close_idle() => Some(false));
+        checks!(gate.closed());
         eqs!(gate.enter(|| Err(ENOMEM)).err() => Some(ENOMEM));
         checks!(gate.closed());
-        let retry = ok!(gate.enter(|| { gate.reopen(); Ok(()) }));
-        checks!(!gate.closed(), !gate.close_idle());
+        eqs!(gate.close_idle() => Some(false));
+        let retry = ok!(gate.enter(|| {
+            checks!(gate.close_idle().is_none());
+            gate.reopen();
+            Ok(())
+        }));
+        checks!(!gate.closed(), gate.close_idle().is_none());
         drop(retry);
-        checks!(gate.close_idle());
+        eqs!(gate.close_idle() => Some(true));
+    }
+
+    #[test]
+    fn test_private_idle_aliases() {
+        const PG: u64 = 0x4000;
+        let (base, data, scratch) = (0x1_0000_0000u64, 0x4000_0000u64, 0x8000_0000u64);
+        let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
+        let mut maps = vm::Mappings::new();
+        ok!(maps.reserve(3, GFP_KERNEL));
+        ok!(pt.prepare(base, 3 * PG));
+        for (n, prot) in [(0, VM_RW | VM_CA), (1, VM_RO), (2, VM_RW)] {
+            let va = base + n * PG;
+            pt.write_user(va, PG, prot, |_| data);
+            maps.insert(va, vm::VmMapping {
+                size: PG, bo_offset: n * PG, prot, single_page: false, evicted: false, _bo: None,
+            });
+        }
+        let flushes = core::cell::Cell::new(0);
+        let flush = || flushes.set(flushes.get() + 1);
+        maps.displace(&mut pt, scratch, |m| m.bo_offset < 2 * PG, flush);
+        let sink = uat::encode_user_pte(scratch, VM_RW);
+        eqs!(flushes.get() => 3, pt.lookup(base) => sink, pt.lookup(base + PG) => sink,
+            pt.lookup(base + 2 * PG) => uat::encode_user_pte(data, VM_RW),
+            ok!(maps.find(base)).1.prot => VM_RW | VM_CA,
+            ok!(maps.find(base + PG)).1.prot => VM_RO);
+        checks!(ok!(maps.find(base)).1.evicted, !ok!(maps.find(base + 2 * PG)).1.evicted);
+        // A failed backing release can be retried without touching scratch.
+        maps.displace(&mut pt, scratch + PG, |m| m.bo_offset < 2 * PG, flush);
+        eqs!(flushes.get() => 3);
+        maps.displace(&mut pt, scratch + PG, |m| m.bo_offset == 2 * PG, flush);
+        eqs!(flushes.get() => 5, pt.lookup(base) => sink,
+            pt.lookup(base + 2 * PG) => uat::encode_user_pte(scratch + PG, VM_RW));
+        pt.unmap_range(base, 3 * PG);
+        free_pt(&mut pt);
     }
 
     #[test] fn test_private_memory_headroom() {
@@ -3812,7 +3852,11 @@ mod tests {
         eqs!(ledger.capacity => 91, ledger.client_capacity() => 88,
             a.bytes() => (88, 50), a.unreclaimable() => 50,
             gem::MemReservation::private(&ledger, 1, &a, 1).err() => Some(ENOMEM));
+        private.update_held(30);
+        // Fixed growth is still bounded by 67 - 67/8 even with private room.
+        checks!(!ledger.pressed(), ledger.growth_fits(9), !ledger.growth_fits(10));
         private.update_held(38);
+        checks!(!ledger.pressed(), ledger.growth_fits(3), !ledger.growth_fits(4));
         eqs!(ledger.device_used() => 88, a.bytes() => (88, 88));
         private.update_held(0);
         // Evicting A preserves its commitment and B's headroom.
@@ -3829,7 +3873,10 @@ mod tests {
         eqs!(gem::MemReservation::user(&ledger, 1, &b).err() => Some(ENOMEM),
             b.unreclaimable() => 0, b.bytes() => (88, 0));
         drop(ok!(gem::MemReservation::private(&ledger, 3, &a, 1)));
-        drop(all_private);
+        all_private.update_held(88);
+        let kernel = gem::MemReservation::kernel(&ledger, 2);
+        checks!(!ledger.pressed(), ledger.growth_fits(1), !ledger.growth_fits(2));
+        drop((kernel, all_private));
     }
 
     #[test] fn test_private_heap_protocols() {
