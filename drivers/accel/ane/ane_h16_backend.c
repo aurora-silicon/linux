@@ -75,6 +75,13 @@ struct ane_h16_device {
 	struct list_head node;
 	struct device *dev;
 	void __iomem *window[ANE_H16_WINDOWS];
+	struct {
+		u32 off;
+		u32 size;
+		void __iomem *base;
+	} engine_chunks[2];
+	u32 engine_chunk_count;
+	bool mmio_fault;
 	struct device *power[ANE_FW_DOMAINS_MAX];
 	/* The T8112 power gate word, or NULL (ane_fw_platform.pwgate_window). */
 	void __iomem *pwgate_base;
@@ -209,32 +216,75 @@ static bool ane_h16_released;
 static struct dentry *ane_h16_debugfs;
 static unsigned int ane_h16_debugfs_users;
 
+static void __iomem *ane_h16_reg_lookup(struct ane_h16_device *h,
+					enum ane_h16_window w, u32 off,
+					u32 size)
+{
+	u32 i;
+
+	if (w != ANE_H16_ENGINE)
+		return h->window[w] + off;
+	for (i = 0; i < h->engine_chunk_count; i++) {
+		u32 start = h->engine_chunks[i].off;
+		u32 len = h->engine_chunks[i].size;
+
+		if (size <= len && off >= start && off - start <= len - size)
+			return h->engine_chunks[i].base + (off - start);
+	}
+	return NULL;
+}
+
+static void __iomem *ane_h16_reg_ptr(struct ane_h16_device *h,
+				     enum ane_h16_window w, u32 off, u32 size)
+{
+	void __iomem *p;
+
+	if (w != ANE_H16_ENGINE)
+		return h->window[w] + off;
+	if (unlikely(READ_ONCE(h->mmio_fault)))
+		return NULL;
+	p = ane_h16_reg_lookup(h, w, off, size);
+	if (p)
+		return p;
+	WRITE_ONCE(h->mmio_fault, true);
+	WRITE_ONCE(h->boot.failed, true);
+	if (!READ_ONCE(h->boot.error))
+		WRITE_ONCE(h->boot.error, -ERANGE);
+	dev_err_once(h->dev,
+		     "H16 engine MMIO %#x (+%u) outside mapped ranges\n",
+		     off, size);
+	WARN_ON_ONCE(1);
+	return NULL;
+}
+
 static u32 ane_h16_mmio_read32(void *ctx, enum ane_h16_window w, u32 off)
 {
-	struct ane_h16_device *h = ctx;
+	void __iomem *p = ane_h16_reg_ptr(ctx, w, off, sizeof(u32));
 
-	return readl(h->window[w] + off);
+	return p ? readl(p) : 0;
 }
 
 static u64 ane_h16_mmio_read64(void *ctx, enum ane_h16_window w, u32 off)
 {
-	struct ane_h16_device *h = ctx;
+	void __iomem *p = ane_h16_reg_ptr(ctx, w, off, sizeof(u64));
 
-	return readq(h->window[w] + off);
+	return p ? readq(p) : 0;
 }
 
 static void ane_h16_mmio_write32(void *ctx, enum ane_h16_window w, u32 off, u32 value)
 {
-	struct ane_h16_device *h = ctx;
+	void __iomem *p = ane_h16_reg_ptr(ctx, w, off, sizeof(u32));
 
-	writel(value, h->window[w] + off);
+	if (p)
+		writel(value, p);
 }
 
 static void ane_h16_mmio_write64(void *ctx, enum ane_h16_window w, u32 off, u64 value)
 {
-	struct ane_h16_device *h = ctx;
+	void __iomem *p = ane_h16_reg_ptr(ctx, w, off, sizeof(u64));
 
-	writeq(value, h->window[w] + off);
+	if (p)
+		writeq(value, p);
 }
 
 static void ane_h16_delay(void *ctx, unsigned int us)
@@ -1480,8 +1530,12 @@ static int ane_h16_mailbox_send(void *ctx, u64 word0, u64 word1)
 
 static unsigned int ane_h16_mailbox_drain(struct ane_h16_device *h)
 {
-	void __iomem *mb = h->window[ANE_H16_ENGINE] + h->boot.soc->mailbox;
+	void __iomem *mb = ane_h16_reg_ptr(h, ANE_H16_ENGINE,
+					   h->boot.soc->mailbox, 0x840);
 	unsigned int i, handled = 0;
+
+	if (!mb)
+		return 0;
 
 	for (i = 0; i < 16; i++) {
 		u64 word0, word1;
@@ -2702,6 +2756,12 @@ static void ane_h16_release(struct ane_h16_device *h)
 	if (h->irq >= 0)
 		free_irq(h->irq, h);
 	h->irq = -1;
+	for (i = h->engine_chunk_count; i-- > 0; ) {
+		if (h->engine_chunks[i].base)
+			iounmap(h->engine_chunks[i].base);
+		h->engine_chunks[i].base = NULL;
+	}
+	h->engine_chunk_count = 0;
 	for (i = ANE_H16_WINDOWS; i-- > 0; ) {
 		if (h->window[i])
 			iounmap(h->window[i]);
@@ -2847,6 +2907,59 @@ static void ane_h16_sleep_trace(struct ane_h16_device *h, const char *when)
 		 t->ops->read32(t->ctx, t->soc->irq_status), t->error, t->error_line);
 }
 
+static int ane_h16_map_engine(struct platform_device *pdev,
+			      struct ane_h16_device *h,
+			      const struct resource *r_eng)
+{
+	struct resource *r_hi;
+	resource_size_t eng_size = resource_size(r_eng);
+	void __iomem *va;
+
+	if (!eng_size || eng_size > U32_MAX)
+		return -EINVAL;
+	va = ioremap_np(r_eng->start, eng_size);
+	if (!va)
+		return -ENOMEM;
+	h->engine_chunks[0].off = 0;
+	h->engine_chunks[0].size = (u32)eng_size;
+	h->engine_chunks[0].base = va;
+	h->engine_chunk_count = 1;
+
+	r_hi = platform_get_resource_byname(pdev, IORESOURCE_MEM, "engine-hi");
+	if (r_hi) {
+		resource_size_t hi_size = resource_size(r_hi);
+		resource_size_t hi_off;
+
+		if (!hi_size || hi_size > U32_MAX ||
+		    r_hi->start < r_eng->start ||
+		    r_hi->start - r_eng->start < eng_size)
+			return -EINVAL;
+		hi_off = r_hi->start - r_eng->start;
+		if (hi_off > U32_MAX - hi_size)
+			return -EINVAL;
+		va = ioremap_np(r_hi->start, hi_size);
+		if (!va)
+			return -ENOMEM;
+		h->engine_chunks[1].off = (u32)hi_off;
+		h->engine_chunks[1].size = (u32)hi_size;
+		h->engine_chunks[1].base = va;
+		h->engine_chunk_count = 2;
+	}
+
+	if (h->boot.soc->mailbox) {
+		u32 mb = h->boot.soc->mailbox;
+		u8 __iomem *mb0, *mb1;
+
+		if (mb > U32_MAX - 0x83f)
+			return -EINVAL;
+		mb0 = ane_h16_reg_lookup(h, ANE_H16_ENGINE, mb, 1);
+		mb1 = ane_h16_reg_lookup(h, ANE_H16_ENGINE, mb + 0x83f, 1);
+		if (!mb0 || !mb1 || (mb1 - mb0) != 0x83f)
+			return -EINVAL;
+	}
+	return 0;
+}
+
 static int ane_h16_acquire(struct platform_device *pdev, struct ane_h16_device *h)
 {
 	struct device_node *np = pdev->dev.of_node;
@@ -2925,6 +3038,12 @@ static int ane_h16_acquire(struct platform_device *pdev, struct ane_h16_device *
 			continue;
 		if (!r)
 			return -ENODEV;
+		if (i == ANE_H16_ENGINE) {
+			ret = ane_h16_map_engine(pdev, h, r);
+			if (ret)
+				return ret;
+			continue;
+		}
 		h->window[i] = ioremap_np(r->start, resource_size(r));
 		if (!h->window[i])
 			return -ENOMEM;
@@ -3111,7 +3230,8 @@ static int ane_h16_advance(struct ane_h16_device *h, enum ane_h16_stage stage)
 	enum ane_h16_stage target = stage > ANE_H16_STARTUP ? ANE_H16_STARTUP : stage;
 	int ret;
 
-	if (h->refused || h->boot.failed || h->boot.quarantined)
+	if (h->refused || h->boot.failed || h->boot.quarantined ||
+	    READ_ONCE(h->mmio_fault))
 		return -EBUSY;
 	if (h->program_ready || (stage != ANE_H16_PROGRAM && stage <= h->boot.stage))
 		return -EALREADY;
@@ -3125,6 +3245,8 @@ static int ane_h16_advance(struct ane_h16_device *h, enum ane_h16_stage stage)
 	}
 	if (target > h->boot.stage) {
 		ret = ane_h16_run(&h->boot, target);
+		if (!ret && READ_ONCE(h->mmio_fault))
+			ret = -ERANGE;
 		if (ret && !h->boot.ran)
 			goto refuse;
 		if (ret) {
@@ -3139,6 +3261,8 @@ static int ane_h16_advance(struct ane_h16_device *h, enum ane_h16_stage stage)
 	}
 	if (stage == ANE_H16_PROGRAM) {
 		ret = ane_h16_program_stage(h);
+		if (!ret && READ_ONCE(h->mmio_fault))
+			ret = -ERANGE;
 		if (ret) {
 			h->refused = true;
 			return ret;

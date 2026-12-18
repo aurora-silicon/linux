@@ -286,10 +286,17 @@ static void ane_t8132_platform_test(struct kunit *test)
 	struct platform_device *pdev = platform_device_alloc("ane-t8132", -1);
 
 	KUNIT_ASSERT_NOT_NULL(test, pdev);
-	KUNIT_EXPECT_EQ(test, ane_t8132_platform.reg_count, 6U);
+	KUNIT_EXPECT_EQ(test, ane_t8132_platform.reg_count, 7U);
+	KUNIT_EXPECT_EQ(test, ane_t8132_platform.reg_sizes[0], 0x1800000U);
 	KUNIT_EXPECT_STREQ(test, ane_t8132_platform.reg_names[5], "aux-4");
+	KUNIT_EXPECT_STREQ(test, ane_t8132_platform.reg_names[6], "engine-hi");
+	KUNIT_EXPECT_EQ(test, ane_t8132_platform.reg_sizes[6], 0x7b4000U);
 	KUNIT_EXPECT_FALSE(test, ane_t8132_platform.has_xl);
 	KUNIT_EXPECT_TRUE(test, ane_h16_platform.has_xl);
+	KUNIT_EXPECT_EQ(test, ane_h16_platform.reg_count, 8U);
+	KUNIT_EXPECT_EQ(test, ane_h16_platform.reg_sizes[0], 0x1800000U);
+	KUNIT_EXPECT_STREQ(test, ane_h16_platform.reg_names[7], "engine-hi");
+	KUNIT_EXPECT_EQ(test, ane_h16_platform.reg_sizes[7], 0x7b4000U);
 	KUNIT_EXPECT_EQ(test, ane_t8132_platform.dapf_count, 5);
 	KUNIT_EXPECT_EQ(test, ane_h16_platform.dapf_count, 4);
 	KUNIT_EXPECT_EQ(test, ane_t8132_platform.power_words[0], 0x570U);
