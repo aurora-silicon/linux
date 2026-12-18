@@ -404,6 +404,21 @@ impl platform::Driver for AuroraPlatformDriver {
             let raw_dev = dev.as_raw();
             if let Some(fw_ver) = crate::abi::read_os_fw_version(raw_dev) {
                 spec = chip::select_sksm_for_fw(spec, fw_ver);
+                let prof = crate::abi::select_profile(spec, raw_dev);
+                if crate::abi::firmware_predates_profile(spec, prof, fw_ver) {
+                    dev_err!(
+                        dev,
+                        "Aurora GPU: {} runs only {}.{}.{} (26B123) GPU firmware, but macOS {}.{}.{} firmware is booted; not starting the GPU\n",
+                        spec.name,
+                        prof.major,
+                        prof.minor,
+                        prof.patch,
+                        fw_ver[0],
+                        fw_ver[1],
+                        fw_ver[2],
+                    );
+                    return Err(ENODEV);
+                }
             }
             crate::abi::validate_device_handoff(spec, raw_dev)?;
             // SAFETY: `pdev` embeds `struct device` at `bindings::platform_device::dev`.
