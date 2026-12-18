@@ -94,10 +94,6 @@ static bool ave_main10_supported(const struct ave_dev *ave)
 			       ave->layout->kind == AVE_LAYOUT_6070);
 }
 
-/*
- * Whether raw @fourcc can be encoded to @coded on @ave. P010 is only the
- * input of HEVC Main 10: H.264 has no 10-bit profile here.
- */
 static bool ave_fmt_is_10bit(u32 fourcc)
 {
 	return fourcc == V4L2_PIX_FMT_P010 || fourcc == V4L2_PIX_FMT_P010M;
@@ -108,6 +104,11 @@ static bool ave_fmt_is_mplane(u32 fourcc)
 	return fourcc == V4L2_PIX_FMT_NV12M || fourcc == V4L2_PIX_FMT_P010M;
 }
 
+/*
+ * Whether raw @fourcc can be encoded to @coded on @ave. 10-bit formats
+ * (P010/P010M) are only the input of HEVC Main 10: H.264 has no 10-bit
+ * profile here.
+ */
 static bool ave_raw_fmt_ok(const struct ave_dev *ave, u32 coded, u32 fourcc)
 {
 	if (fourcc == V4L2_PIX_FMT_NV12 || fourcc == V4L2_PIX_FMT_NV12M)
@@ -350,7 +351,7 @@ static void ave_sync_hevc_profile(struct ave_ctx *ctx)
 	}
 }
 
-/* Both queues use one plane. Colorimetry does not affect its layout. */
+/* Coded CAPTURE uses one plane. Colorimetry does not affect its layout. */
 static bool ave_same_layout(const struct v4l2_pix_format_mplane *a,
 			    const struct v4l2_pix_format_mplane *b)
 {
@@ -402,11 +403,11 @@ static int ave_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	dst.width = src->width;
 	dst.height = src->height;
 	ave_fill_coded(&dst);
-	/* TRY_FMT can hide a P010 request incompatible with the allocated codec. */
+	/* TRY_FMT can hide a 10-bit request incompatible with the allocated codec. */
 	if (vb2_is_busy(v4l2_m2m_get_dst_vq(m2m)) &&
 	    (!ave_same_layout(&dst, &ctx->dst_fmt) ||
-	     (f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010 &&
-	      src->pixelformat != V4L2_PIX_FMT_P010)))
+	     (ave_fmt_is_10bit(f->fmt.pix_mp.pixelformat) &&
+	      !ave_fmt_is_10bit(src->pixelformat))))
 		return -EBUSY;
 
 	ave_copy_colorimetry(&dst, src);
