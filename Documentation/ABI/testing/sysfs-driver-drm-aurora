@@ -1,0 +1,26 @@
+What:		/sys/class/drm/card<N>/device/dram_traffic
+Date:		December 2026
+Contact:	dri-devel@lists.freedesktop.org
+Description:
+		Read-only snapshot of estimated system-wide DRAM traffic on
+		Apple unified memory systems with supported AMCC counters.
+		Includes traffic from all clients, including the CPU and GPU.
+
+		Each read returns four space-separated unsigned decimal integers
+		followed by a newline, in this order:
+
+		- Sampling epoch (monotonic start time in nanoseconds)
+		- Sample time (monotonic nanoseconds)
+		- Estimated cumulative bytes read
+		- Estimated cumulative bytes written
+
+		The byte counters have arbitrary initial values. Subtract two
+		snapshots from the same epoch and divide each byte delta by the
+		elapsed nanoseconds to obtain decimal GB/s. Discard the interval
+		if the epoch changes, the time does not advance, or a counter
+		decreases. Sampling starts on demand. Suspend and a minute
+		without readers end the sampling epoch.
+
+		The estimates scale one plane's byte counts by the number of
+		active planes. Short intervals and uneven access across stripes
+		can overstate or understate actual memory traffic.
