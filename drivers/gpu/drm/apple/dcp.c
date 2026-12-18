@@ -9829,8 +9829,12 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 			 * J616s panel's user-accessible SDR maximum.
 			 */
 			if (of_property_read_u32(panel_np, "apple,max-brightness",
-						 &dcp->brightness.maximum))
+						 &dcp->brightness.maximum)) {
+				dev_warn_once(dev,
+					      "DT panel missing apple,max-brightness; falling back to %u nits\n",
+					      DCP_DESKTOP_MAX_NITS);
 				dcp->brightness.maximum = DCP_DESKTOP_MAX_NITS;
+			}
 		} else if (of_device_is_available(panel_np)) {
 			ret = of_property_read_u32(panel_np, "apple,max-brightness",
 						   &dcp->brightness.maximum);
@@ -11592,12 +11596,15 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	}
 
 	bitmap_zero(dcp->iomfb_surfaces, DCP_MAX_PLANES);
-	if (!of_property_present(dev->of_node, "apple,iomfb-surfaces"))
+	if (!of_property_present(dev->of_node, "apple,iomfb-surfaces")) {
+		dev_warn_once(dev,
+			      "DT missing apple,iomfb-surfaces; assuming legacy surface layout\n");
 		num_surfs = 0;
-	else
+	} else {
 		num_surfs = of_property_count_elems_of_size(dev->of_node,
 						    "apple,iomfb-surfaces",
 						    sizeof(u32));
+	}
 
 	if (fw_compat == DCP_FIRMWARE_V_14_7 || fw_compat == DCP_FIRMWARE_V_26_6) {
 		set_bit(0, dcp->iomfb_surfaces);
