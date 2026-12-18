@@ -1702,6 +1702,13 @@ mod tests {
         two.forget_pair(1);
         eqs!(two.newest_live(1, 0) => None, two.through(4, 1) => Through::Nothing,
             two.newest_live(0, 1) => Some(mk(3, 0, 103)));
+        use crate::queue::{g17p_pair_policy, set_g17p_pair_policy, G17pPairPolicy};
+        eqs!(g17p_pair_policy() => G17pPairPolicy::Gated, set_g17p_pair_policy(0).is_err() => true,
+            set_g17p_pair_policy(4).is_err() => true);
+        for (v, want) in [(1, G17pPairPolicy::One), (3, G17pPairPolicy::Eager),
+            (2, G17pPairPolicy::Gated)] {
+            eqs!(set_g17p_pair_policy(v).is_ok() => true, g17p_pair_policy() => want);
+        }
     }
 
     #[test]

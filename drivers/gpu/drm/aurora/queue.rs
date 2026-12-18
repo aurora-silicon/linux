@@ -4,7 +4,7 @@
 //! pre-commit refusal, shared-memory ring ingestion, syncobj wait/signal
 //! management, and direct Classic 27.2 / SKSM hardware dispatch.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use kernel::alloc::kvec::{InsertError, PushError};
 use kernel::bindings;
 use kernel::device::{Bound, Device};
@@ -465,6 +465,10 @@ const SIBLING_HEADROOM_BACKOFF_NS: u64 = 10_000_000;
 /// How long a G17P queue whose second render pair could not get or keep its render pool, or
 /// gave it back under pool pressure, runs on one pair before it asks for one again.
 const RENDER_SIBLING_BACKOFF_NS: u64 = 1_000_000_000;
+/// How long a G17P queue whose idle second render pair was given back
+/// ([`G17P_SIBLING_IDLE_NS`]) runs on one pair before it may claim one again: its renders kept
+/// to the first pair, and a rebuilt pair costs a graph and a whole render pool.
+const G17P_SIBLING_DROP_BACKOFF_NS: u64 = 4_000_000_000;
 pub(crate) fn compute_kick_count(is_m5: bool, shared: u64, local: u64) -> u32 {
     (if is_m5 { shared } else { local }) as u32
 }
@@ -1513,6 +1517,12 @@ pub(crate) struct G17pPairStats {
     pub(crate) prefix_frag_exact: AtomicU64,
     /// Second render pairs built.
     pub(crate) siblings: AtomicU64,
+    /// Second pairs not claimed: the queue ran no sustained heavy renders.
+    pub(crate) sibling_light: AtomicU64,
+    /// Second pairs not claimed: the G17P pool window had no room to spare for its pool.
+    pub(crate) sibling_no_room: AtomicU64,
+    /// Idle second pairs given back ([`G17P_SIBLING_IDLE_NS`], or the policy turned them off).
+    pub(crate) sibling_dropped: AtomicU64,
 }
 
 pub(crate) static G17P_PAIR_STATS: G17pPairStats = G17pPairStats {
@@ -1532,13 +1542,16 @@ pub(crate) static G17P_PAIR_STATS: G17pPairStats = G17pPairStats {
     prefix_frag_prev: AtomicU64::new(0),
     prefix_frag_exact: AtomicU64::new(0),
     siblings: AtomicU64::new(0),
+    sibling_light: AtomicU64::new(0),
+    sibling_no_room: AtomicU64::new(0),
+    sibling_dropped: AtomicU64::new(0),
 };
 static G17P_PAIR1_SEEN: AtomicBool = AtomicBool::new(false);
 
 fn bump(a: &AtomicU64) { a.fetch_add(1, Ordering::Relaxed); }
 
 impl G17pPairStats {
-    pub(crate) fn rows(&self) -> [(&'static str, u64); 17] {
+    pub(crate) fn rows(&self) -> [(&'static str, u64); 21] {
         let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
         [
             ("render_pair0_kicks", ld(&self.kicks[0])), ("render_pair1_kicks", ld(&self.kicks[1])),
@@ -1557,6 +1570,10 @@ impl G17pPairStats {
             ("render_prefix_frag_prev", ld(&self.prefix_frag_prev)),
             ("render_prefix_frag_exact", ld(&self.prefix_frag_exact)),
             ("render_pair_siblings", ld(&self.siblings)),
+            ("render_pair_sibling_light", ld(&self.sibling_light)),
+            ("render_pair_sibling_no_room", ld(&self.sibling_no_room)),
+            ("render_pair_sibling_dropped", ld(&self.sibling_dropped)),
+            ("render_pair_policy", u64::from(g17p_pair_policy() as u8)),
         ]
     }
 
@@ -1580,6 +1597,43 @@ impl G17pPairStats {
         kind(r.frag_prior_render, &self.prefix_frag_prev, &self.prefix_frag_exact);
     }
 }
+
+/// How a G17P queue of a GPU with two render pairs per queue uses its second pair (debugfs
+/// `drm-aurora/render_pairs`, read at each render, so a change applies without a reboot).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum G17pPairPolicy {
+    /// One pair: no queue claims a second pair, and idle second pairs are given back.
+    One = 1,
+    /// Two pairs (default): a queue claims its second pair only while it runs sustained heavy
+    /// renders and the pool window has room for the second pair's pool; a render stays on the
+    /// pair whose in-flight renders its prefix covers; an idle second pair goes back soon.
+    Gated = 2,
+    /// Two pairs as 2026-12-18 v2 (a1d2d2fd): any queue claims a second pair whenever its first
+    /// is idle, and renders are placed by load. For A/B only.
+    Eager = 3,
+}
+
+static G17P_PAIR_POLICY: AtomicU8 = AtomicU8::new(G17pPairPolicy::Gated as u8);
+
+pub(crate) fn g17p_pair_policy() -> G17pPairPolicy {
+    match G17P_PAIR_POLICY.load(Ordering::Relaxed) {
+        1 => G17pPairPolicy::One,
+        3 => G17pPairPolicy::Eager,
+        _ => G17pPairPolicy::Gated,
+    }
+}
+
+/// Sets [`g17p_pair_policy`] from its number (1, 2 or 3).
+pub(crate) fn set_g17p_pair_policy(v: u8) -> Result {
+    if !(1..=3).contains(&v) { return Err(EINVAL); }
+    G17P_PAIR_POLICY.store(v, Ordering::Relaxed);
+    Ok(())
+}
+
+/// How long a G17P second render pair may sit idle before it is given back, with its render
+/// pool ([`G17pPairPolicy::Gated`]).
+pub(crate) const G17P_SIBLING_IDLE_NS: u64 = 250_000_000;
 
 /// What a render of a G17P queue with two render pairs waits for on the other pair.
 #[derive(Clone, Copy, Default)]
@@ -5382,6 +5436,10 @@ struct QueueInner {
     render_sibling: Option<RenderSibling>,
     render_sibling_claimed: bool,
     render_sibling_backoff_until: u64,
+    /// When this queue last placed a render on its second render pair (or built it).
+    render_sibling_used_ns: u64,
+    /// Give the second render pair back at the next kick (`G17pPairPolicy::Gated`): it sat idle.
+    render_sibling_drop: bool,
     render_order: [u64; RENDER_PAIRS_MAX],
     render_seq: u64,
     ring_renders: u64,
@@ -5503,6 +5561,7 @@ impl QueueInner {
         self.render_order[1] = 0;
         self.forget_live(1, pairs);
         self.render_log.forget_pair(1);
+        self.render_sibling_drop = false;
     }
     fn render_graph(&mut self, pair: usize) -> Result<&mut SksmRenderGraph> {
         match pair {
@@ -6578,6 +6637,7 @@ impl Queue {
                     comp_visibility: [ComputeVisibility::default(); COMPUTE_CHANNELS_MAX],
                     comp_seq: 0, sksm_render: None, render_sibling: None, sibling_backoff_until: 0,
                     render_sibling_claimed: false, render_sibling_backoff_until: 0,
+                    render_sibling_used_ns: 0, render_sibling_drop: false,
                     render_order: [0; RENDER_PAIRS_MAX],
                     render_seq: 0, ring_renders: 0, renders_published: 0, render_log,
                     ring_computes: 0, computes_published: 0, comp_log, qid_claim: Some(qid_claim),
@@ -9425,8 +9485,9 @@ impl Queue {
                              * overlapping attachment it cannot even tile beside them: keep it
                              * on their pair. */
                             let g17p = !self.spec.is_m5_family();
+                            let gated = g17p && g17p_pair_policy() != G17pPairPolicy::Eager;
                             let sibling = g.render_sibling.is_some();
-                            let prefix = if overlap.is_none() && g17p && sibling {
+                            let prefix = if overlap.is_none() && gated && sibling {
                                 self.g17p_prefix_pair(&g, cmd)
                             } else { None };
                             let join = overlap.or(prefix);
@@ -10733,14 +10794,47 @@ impl Queue {
         let mut pairs = [(0usize, 0u64, false); RENDER_PAIRS_MAX];
         let own = &self.render_stamp_slot;
         pairs[0] = (own.in_flight(), g.render_order[0], own.sustained());
+        let policy =
+            if self.spec.is_m5_family() { G17pPairPolicy::Eager } else { g17p_pair_policy() };
+        let now = shim::timer_ns();
         if let Some(sib) = g.render_sibling.as_ref() {
             pairs[1] = (sib.slot.in_flight(), g.render_order[1], sib.slot.sustained());
+            /* G17P: an idle second pair holds a render graph slot and a whole render pool of
+             * the shared pool window, which another client's first pair may need: give it back
+             * once it has sat idle a while, at once when the window is short or the policy is
+             * one pair (stock has one render pool per context, which its pairs share). The
+             * next kick gives it back (`prepare_kick_unlocked`); until then it takes nothing. */
+            if policy != G17pPairPolicy::Eager && pairs[1].0 == 0 && (policy == G17pPairPolicy::One
+                || now.saturating_sub(g.render_sibling_used_ns) >= G17P_SIBLING_IDLE_NS
+                || self.fw.g17p_pool_pressure_recent()) {
+                g.render_sibling_drop = true;
+            }
         } else if !g.render_sibling_claimed && pairs[0].0 == 0
-            && shim::timer_ns() >= g.render_sibling_backoff_until {
-            g.render_sibling_claimed = self.try_claim_render_sibling();
+            && now >= g.render_sibling_backoff_until {
+            /* G17P: a second pair pays for its graph and pool only under sustained heavy
+             * renders (stock fans out only then, `acquire_for_burst`), and only while the pool
+             * window keeps room for every open queue's own pool besides it. */
+            let want = match policy {
+                G17pPairPolicy::Eager => true,
+                G17pPairPolicy::One => false,
+                G17pPairPolicy::Gated if !pairs[0].2 => {
+                    bump(&G17P_PAIR_STATS.sibling_light);
+                    false
+                }
+                G17pPairPolicy::Gated => {
+                    let room = self.g17p_sibling_room();
+                    if !room { bump(&G17P_PAIR_STATS.sibling_no_room); }
+                    room
+                }
+            };
+            if want { g.render_sibling_claimed = self.try_claim_render_sibling(); }
         }
-        let held = if g.render_sibling_claimed { 2 } else { 1 };
-        let spread = spread && g.render_sibling.is_some();
+        let held = if !g.render_sibling_claimed || g.render_sibling_drop
+            || policy == G17pPairPolicy::One {
+            1
+        } else { 2 };
+        let spread = spread && g.render_sibling.is_some() && held == 2;
+        let join = join.filter(|&p| p < held);
         let mut pair =
             render_pair(&pairs[..held], render_depth(true, RENDER_PAIRS_MAX), join, spread);
         if pair == 1 && g.render_sibling.is_none() {
@@ -10750,9 +10844,21 @@ impl Queue {
             }
             pair = 0;
         }
+        if pair == 1 { g.render_sibling_used_ns = now; }
         g.render_seq = g.render_seq.wrapping_add(1);
         g.render_order[pair] = g.render_seq;
         Some(pair)
+    }
+    /// Whether the G17P pool window has room for this queue's second render pair's pool beside
+    /// a pool for every open queue, and no pool placement found it full lately.
+    fn g17p_sibling_room(&self) -> bool {
+        if self.fw.g17p_pool_pressure_recent() { return false; }
+        let Ok(blocks) = self.g17p_render_need() else { return false; };
+        if blocks == 0 { return true; }
+        let bytes = SksmPoolLayout::g17p_with_blocks(true, 0, blocks).total as u64;
+        let (free, largest) = self.fw.g17p_pool_room();
+        let open = self.fw.sksm_queue_count() as u64;
+        largest >= bytes && free >= bytes.saturating_mul(open.saturating_add(1))
     }
     fn try_claim_render_sibling(&self) -> bool {
         let Some(mut owners) = self.fw.render_sibling_owners().try_lock() else { return false; };
@@ -10789,14 +10895,16 @@ impl Queue {
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, prod_bytes: u32,
         pool_claim: &mut [Option<G17pCompPoolClaim<'_>>; 2],
     ) -> Result<KVec<(u32, KBox<TsDropNode>)>> {
-        let (cons_start, ring_vmap_ptr) = {
-            let g = self.inner.lock();
+        let (cons_start, ring_vmap_ptr, drop_sibling) = {
+            let mut g = self.inner.lock();
             if g.destroyed || g.closed != Closed::Open
                 || self.vm.is_faulted() || prod_bytes.wrapping_sub(g.cons_bytes) > self.ring_bytes {
                 return Ok(KVec::new());
             }
-            (g.cons_bytes, g.ring_vmap_ptr)
+            (g.cons_bytes, g.ring_vmap_ptr, core::mem::take(&mut g.render_sibling_drop))
         };
+        /* A G17P second render pair that sat idle (`pick_render_pair`). */
+        if drop_sibling { self.drop_idle_render_sibling(G17P_SIBLING_DROP_BACKOFF_NS); }
         let mut pkt_buf = KVec::with_capacity(ring::MAX_PKT_BYTES as usize, GFP_KERNEL)?;
         pkt_buf.resize(ring::MAX_PKT_BYTES as usize, 0, GFP_KERNEL)?;
         // SAFETY: the ring BO's vmap covers `self.ring_bytes` bytes of the pinned shmem BO and
@@ -11135,6 +11243,7 @@ impl Queue {
                             if g.closed == Closed::Open && !self.vm.is_faulted()
                                 && g.render_sibling.is_none() && g.render_sibling_claimed {
                                 g.render_sibling = Some(sib);
+                                g.render_sibling_used_ns = shim::timer_ns();
                                 installed = true;
                                 if !is_m5 {
                                     G17P_PAIR_STATS.siblings.fetch_add(1, Ordering::Relaxed);
@@ -11174,7 +11283,8 @@ impl Queue {
                 );
                 /* An idle G17P second pair that cannot grow is given back: its renders run on
                  * the first pair. */
-                if prepared.is_err() && pair == 1 && !is_m5 && self.drop_idle_render_sibling() {
+                if prepared.is_err() && pair == 1 && !is_m5
+                    && self.drop_idle_render_sibling(RENDER_SIBLING_BACKOFF_NS) {
                     continue;
                 }
                 prepared?;
@@ -11364,6 +11474,7 @@ impl Queue {
             let obj = match GrownObj::new_g17p_pool(ddev, &self.fw, &self.vm, bytes) {
                 Ok(obj) => obj,
                 Err(e) if e == ENOSPC => {
+                    self.fw.note_g17p_pool_pressure();
                     let me = Some(core::ptr::from_ref(self));
                     let mut obj = Err(e);
                     let mut freed = vacate_idle_open_g17p_compute_pools(&self.fw, me, false).0;
@@ -11916,14 +12027,13 @@ impl Queue {
         self.unclaim_render_sibling_if_unclaimed();
     }
     /// Give back this queue's second render pair if it has no render in flight, and back off
-    /// ([`RENDER_SIBLING_BACKOFF_NS`]). Whether it was given back.
-    fn drop_idle_render_sibling(&self) -> bool {
+    /// for `backoff` ns. Whether it was given back.
+    fn drop_idle_render_sibling(&self, backoff: u64) -> bool {
         let taken = {
             let mut g = self.inner.lock();
             if g.render_sibling.is_none() || self.render_busy(&g, 1) { return false; }
             g.render_sibling_claimed = false;
-            g.render_sibling_backoff_until =
-                shim::timer_ns().saturating_add(RENDER_SIBLING_BACKOFF_NS);
+            g.render_sibling_backoff_until = shim::timer_ns().saturating_add(backoff);
             g.forget_sibling(self.spec.render_pairs());
             g.render_sibling.take()
         };
@@ -11933,6 +12043,7 @@ impl Queue {
             self.vm.note_quarantine();
         }
         sib.slot.drain_retired_timestamps();
+        if !self.spec.is_m5_family() { bump(&G17P_PAIR_STATS.sibling_dropped); }
         true
     }
     /// Under G17P pool pressure: give back the second render pair, and with it the render pool,
