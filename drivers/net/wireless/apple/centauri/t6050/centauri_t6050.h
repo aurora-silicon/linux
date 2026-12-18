@@ -66,6 +66,8 @@ struct centauri_t6050 {
 	bool firmware_kept;
 	bool control_sleep_sent;
 	bool keep_alive_pme;
+	bool alpha_irq_wake;
+	atomic_t aspm_enabled;
 	u32 saved_pci_id[2];
 	u32 saved_memswap[2][3];
 	struct centauri_t6050_ipc *ipc;

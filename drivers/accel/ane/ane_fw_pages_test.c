@@ -143,6 +143,18 @@ static void ane_pages_invalid_test(struct kunit *test)
 	ane_fw_pages_free(NULL, SZ_16K);
 }
 
+/* Accounted requests that exceed available headroom fail before allocating. */
+static void ane_pages_headroom_test(struct kunit *test)
+{
+	unsigned int min_order = get_order(SZ_16K);
+	size_t too_big = ALIGN((size_t)(totalram_pages() << PAGE_SHIFT), SZ_16K);
+
+	KUNIT_EXPECT_EQ(test, PTR_ERR(ane_fw_pages_alloc(too_big, min_order,
+							 get_order(SZ_2M),
+							 GFP_KERNEL_ACCOUNT)),
+			-ENOMEM);
+}
+
 static struct kunit_case ane_pages_cases[] = {
 	KUNIT_CASE(ane_pages_order_test),
 	KUNIT_CASE(ane_pages_granule_test),
@@ -150,6 +162,7 @@ static struct kunit_case ane_pages_cases[] = {
 	KUNIT_CASE(ane_pages_large_test),
 	KUNIT_CASE(ane_pages_clamp_test),
 	KUNIT_CASE(ane_pages_invalid_test),
+	KUNIT_CASE(ane_pages_headroom_test),
 	{}
 };
 

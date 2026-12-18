@@ -22,7 +22,7 @@ ane_h16_resources_validate(const struct ane_h16_hwx *hwx,
 {
 	unsigned int i, j;
 
-	if (!hwx || !resources || count < 2 || count > ANE_H16_SURFACES ||
+	if (!hwx || !resources || count < 2 || count > ANE_H16_SURFACES_MAX ||
 	    count != hwx->surface_count)
 		return -EINVAL;
 	for (i = 0; i < count; i++) {
@@ -39,7 +39,8 @@ ane_h16_resources_validate(const struct ane_h16_hwx *hwx,
 		    !IS_ALIGNED(s->allocation, SZ_16K) ||
 		    b->size != s->span || b->offset || !b->mapping_dva ||
 		    !IS_ALIGNED(b->mapping_dva, SZ_16K) ||
-		    b->mapping_size != s->allocation || b->size > b->mapping_size ||
+		    !IS_ALIGNED(b->mapping_size, SZ_16K) ||
+		    b->mapping_size < s->allocation || b->size > b->mapping_size ||
 		    check_add_overflow(b->mapping_dva, b->mapping_size, &end))
 			return -EINVAL;
 		for (j = 0; j < i; j++) {
