@@ -889,7 +889,8 @@ static int ptmon_dma_inv_show(struct seq_file *m, void *v)
 		u8 pf = READ_ONCE(e->probe_flags);
 		u8 pps = READ_ONCE(e->pre_ps);
 		u8 pdc = READ_ONCE(e->pd_count);
-		const char *kind = (e->kind == GL2_DMA_INV_KIND_SART) ? "sart" : "dart";
+		const char *kind = (e->kind == GL2_DMA_INV_KIND_SART) ? "sart" :
+				   (e->kind == GL2_DMA_INV_KIND_NVMMU) ? "nvmmu" : "dart";
 		const char *mode = (st & GL2_DMA_INV_S_UNMEDIATED) ? "unmediated" :
 				   (st & GL2_DMA_INV_S_RO_ONLY) ? "ro-sealed" :
 				   (st & GL2_DMA_INV_S_FAULTED) ? "faulted" :
