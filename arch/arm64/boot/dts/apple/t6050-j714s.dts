@@ -354,23 +354,11 @@
 	};
 };
 
-/*
- * Right port (ATC2): hpm2 on nub-spmi-a1, with USB and the USB4/Thunderbolt router. The
- * inventory's nub-spmi-a1 has the generation 4 bus's three register windows and IRQ (ADT
- * nub-spmi-a1). The driver polls it and refuses an interrupt, so it takes the command window
- * and the fault queue's (ADT reg[0] and reg[1]), as for nub-spmi-a0 below.
- */
+/* Use the command and fault queue windows of the right port's SPMI bus. */
 &nub_spmi_a1 {
 	reg = <0x2 0x8a1a8000 0x0 0x4000>,
 	      <0x2 0x8a1a4000 0x0 0x4000>;
-	/delete-property/ interrupts;
 	status = "okay";
-};
-
-/* nub-spmi-a0's fault queue window (ADT reg[1]), which macOS empties when the controller starts */
-&nub_spmi_a0 {
-	reg = <0x2 0x8a188000 0x0 0x4000>,
-	      <0x2 0x8a184000 0x0 0x4000>;
 };
 
 #include "t6050-max-atc2.dtsi"
@@ -601,29 +589,46 @@
 #include "t6050-j714s-dpaudio.dtsi"
 
 /*
+ * The ADT lists event, sleep and wake interrupts on each HPM (types 0, 2, 3).
  * The port controllers: the sleep's command rules, a reset and more probe tries after a failed
  * probe, and for the USB-C ports LOCK's key, the board number reversed ("417J"; their debug mode
  * and a partner replug, "DISC", need it).
  */
 &hpm0 {
+	interrupts = <11 IRQ_TYPE_EDGE_RISING>,
+		     <17 IRQ_TYPE_EDGE_RISING>,
+		     <19 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
 	apple,reset-on-failed-probe;
 	apple,debug-lock-key = "417J";
 };
 
 &hpm1 {
+	interrupts = <37 IRQ_TYPE_EDGE_RISING>,
+		     <43 IRQ_TYPE_EDGE_RISING>,
+		     <45 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
 	apple,reset-on-failed-probe;
 	apple,debug-lock-key = "417J";
 };
 
 &hpm2 {
+	interrupts = <11 IRQ_TYPE_EDGE_RISING>,
+		     <17 IRQ_TYPE_EDGE_RISING>,
+		     <19 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
 	apple,reset-on-failed-probe;
 	apple,debug-lock-key = "417J";
 };
 
 &hpm5 {
+	interrupts = <63 IRQ_TYPE_EDGE_RISING>,
+		     <69 IRQ_TYPE_EDGE_RISING>,
+		     <71 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
 	apple,reset-on-failed-probe;
 };
