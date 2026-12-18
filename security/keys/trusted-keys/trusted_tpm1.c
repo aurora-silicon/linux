@@ -961,11 +961,17 @@ static int __init init_digests(void)
  * Whether a TPM 2.0 chip has the commands a trusted key is sealed and unsealed
  * with. A firmware TPM that only measures and extends does not, and as the
  * trust source it would fail every key while keeping any other source out.
+ *
+ * A trusted key is sealed under a parent the kernel names by handle with no
+ * resource manager in between, so the parent has to be persistent. A TPM
+ * that cannot make an object persistent holds transient objects only and
+ * cannot serve as the trust source either.
  */
 static bool __init trusted_tpm2_can_seal(struct tpm_chip *chip)
 {
 	static const u32 need[] __initconst = {
 		TPM2_CC_CREATE, TPM2_CC_LOAD, TPM2_CC_UNSEAL,
+		TPM2_CC_EVICT_CONTROL,
 	};
 	unsigned int i, j;
 

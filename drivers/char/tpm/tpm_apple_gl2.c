@@ -670,33 +670,36 @@ static int gl2_ftpm_tpm_send(struct tpm_chip *chip, u8 *buf, size_t bufsiz,
 			     size_t cmd_len)
 {
 	struct gl2_ftpm_priv *priv = dev_get_drvdata(chip->dev.parent);
-	struct tpm_header *hdr;
-	size_t resp_len;
+	struct gl2_ftpm_mailbox *mbox = priv->mbox;
 	s64 rc;
 
-	if (cmd_len < TPM_HEADER_SIZE || cmd_len > GL2_FTPM_MAX_TPM_BUF)
+	if (cmd_len < TPM_HEADER_SIZE || cmd_len > GL2_FTPM_MAX_TPM_BUF ||
+	    cmd_len > bufsiz)
 		return -EINVAL;
 
 	mutex_lock(&priv->lock);
-	memcpy(priv->mbox->cmd_buf, buf, cmd_len);
-	priv->mbox->cmd_len = cmd_len;
+	memcpy(mbox->cmd_buf, buf, cmd_len);
+	mbox->cmd_len = cmd_len;
 	rc = gl2_ftpm_call(GL2_FTPM_OP_SUBMIT_TPM2, cmd_len, 0, 0);
-	if (rc < TPM_HEADER_SIZE || rc > GL2_FTPM_MAX_TPM_BUF) {
-		mutex_unlock(&priv->lock);
-		return rc < 0 ? (int)rc : -EIO;
+	if (rc < 0)
+		goto out;
+	if (rc < TPM_HEADER_SIZE || rc > GL2_FTPM_MAX_TPM_BUF || rc > bufsiz) {
+		rc = -EIO;
+		goto out;
 	}
 
-	hdr = (struct tpm_header *)priv->mbox->resp_buf;
-	resp_len = be32_to_cpu(hdr->length);
-	if (resp_len < TPM_HEADER_SIZE || resp_len > (size_t)rc ||
-	    resp_len > bufsiz) {
-		mutex_unlock(&priv->lock);
-		return -EIO;
+	/* Validate the same snapshot that the TPM core will consume. */
+	memcpy(buf, mbox->resp_buf, rc);
+	if (get_unaligned_be32(buf + offsetof(struct tpm_header, length)) != rc) {
+		memzero_explicit(buf, rc);
+		rc = -EIO;
 	}
-
-	memcpy(buf, priv->mbox->resp_buf, resp_len);
+out:
+	/* Create and Unseal can leave plaintext in either shared buffer. */
+	memzero_explicit(mbox->cmd_buf, cmd_len);
+	memzero_explicit(mbox->resp_buf, sizeof(mbox->resp_buf));
 	mutex_unlock(&priv->lock);
-	return (int)resp_len;
+	return rc;
 }
 
 static_assert(offsetof(struct gl2_ftpm_ro_view, attest_magic) == 0x2348);
