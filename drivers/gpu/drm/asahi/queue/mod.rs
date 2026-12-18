@@ -362,10 +362,32 @@ pub(crate) struct JobFence {
     id: u64,
     pending: AtomicU64,
     stats: Option<Arc<stats::StatsSnapshot>>,
+    pmgr_guard: core::sync::atomic::AtomicPtr<gpu::PublishedPmgrGuard>,
 }
 
 #[versions(AGX)]
 impl JobFence::ver {
+    fn attach_pmgr_guard(&self, guard: KBox<gpu::PublishedPmgrGuard>) {
+        let prev = self
+            .pmgr_guard
+            .swap(KBox::into_raw(guard), Ordering::AcqRel);
+        if !prev.is_null() {
+            // SAFETY: `prev` was allocated via `KBox::into_raw` in `attach_pmgr_guard`.
+            drop(unsafe { KBox::from_raw(prev) });
+        }
+    }
+
+    fn release_pmgr_guard(&self) {
+        let ptr = self
+            .pmgr_guard
+            .swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !ptr.is_null() {
+            // SAFETY: `ptr` was allocated via `KBox::into_raw` in `attach_pmgr_guard`
+            // and this swap uniquely claims ownership.
+            drop(unsafe { KBox::from_raw(ptr) });
+        }
+    }
+
     fn add_command(self: &FenceObject<Self>) {
         self.pending.fetch_add(1, Ordering::Relaxed);
     }
@@ -381,9 +403,19 @@ impl JobFence::ver {
             if let Some(stats) = &self.stats {
                 stats.note_job();
             }
+            // Release PMGR busy and sleep admission before signalling the scheduler fence
+            // so `pending_submissions == 0` strictly happens-after `apple_pmgr_gpu_busy_put()`.
+            self.release_pmgr_guard();
             mod_pr_debug!("JobFence[{}]: Signaling\n", self.id);
             self.signal();
         }
+    }
+}
+
+#[versions(AGX)]
+impl Drop for JobFence::ver {
+    fn drop(&mut self) {
+        self.release_pmgr_guard();
     }
 }
 
@@ -404,6 +436,9 @@ pub(crate) struct QueueJob {
     vm_bind: Arc<mmu::VmBind>,
     // Retain the VM when no sub-queue job exists; otherwise child jobs hold clones.
     _vm_job: Arc<mmu::VmJobGuard>,
+    // Declared before `op_guard` so drop releases sleep admission before
+    // `pending_submissions` drops to zero when a job aborts before publication.
+    sleep_admit: Option<gpu::SleepAdmitGuard>,
     sj_vtx: Option<SubQueueJob::ver>,
     sj_frag: Option<SubQueueJob::ver>,
     sj_comp: Option<SubQueueJob::ver>,
@@ -422,9 +457,10 @@ pub(crate) struct QueueJob {
     wait_frag_seq: Option<u64>,
     wait_comp_seq: Option<u64>,
     id: u64,
-    // Keep the submission op guard last so it drops only after all subqueues,
-    // event references, and fences of this job are released.
+    // Keep the submission op guard and queued-job guard last so they drop only
+    // after all subqueues, event references, fences, and `sleep_admit` are released.
     op_guard: Option<gpu::OpGuard>,
+    _queued_job: gpu::QueuedJobGuard,
 }
 
 pub(crate) struct QueueTimeout {
@@ -548,6 +584,13 @@ impl sched::JobImpl for QueueJob::ver {
     fn prepare(job: &mut Self) -> Option<Fence> {
         mod_dev_dbg!(job.dev, "QueueJob {}: Checking runnability\n", job.id);
 
+        // Already-inline-submitted jobs (succeeded or failed) hold their own
+        // completion/error state and must retire immediately without parking
+        // behind the sleep gate fence during sleep drain.
+        if job.inline_result != 0 {
+            return None;
+        }
+
         if let Some(sj) = job.sj_vtx.as_ref() {
             if let Some(fence) = sj.can_submit() {
                 mod_dev_dbg!(
@@ -578,6 +621,35 @@ impl sched::JobImpl for QueueJob::ver {
                 return Some(fence);
             }
         }
+
+        // Admit the job atomically under `sleep_gate` as the final step of
+        // `prepare()`, so a concurrent `sleep_pause()` either parks this job
+        // behind `SleepGateFence` or waits for its full execution to drain.
+        if job.sleep_admit.is_none() {
+            if let Some(guard) = job.dev.registration_guard() {
+                if let Some(fence) = guard.registration_data_with(|reg_data| {
+                    let Ok(gpu) = reg_data
+                        .gpu
+                        .clone()
+                        .arc_as_any()
+                        .downcast::<gpu::GpuManager::ver>()
+                    else {
+                        return None;
+                    };
+                    match gpu.try_admit_for_sleep() {
+                        Ok(admit) => {
+                            job.sleep_admit = Some(admit);
+                            None
+                        }
+                        Err(fence) => Some(fence),
+                    }
+                }) {
+                    mod_dev_dbg!(job.dev, "QueueJob {}: Deferring while GPU sleeps\n", job.id);
+                    return Some(fence);
+                }
+            }
+        }
+
         None
     }
 
@@ -599,6 +671,7 @@ impl sched::JobImpl for QueueJob::ver {
                 "QueueJob {}: Cancelled, its TVB slot init never reached the firmware\n",
                 job.id
             );
+            job.sleep_admit = None;
             job.abort_subqueues();
             return Err(ECANCELED);
         }
@@ -611,6 +684,7 @@ impl sched::JobImpl for QueueJob::ver {
                 "QueueJob {}: Cancelled, an earlier command its barrier waits on never reached the firmware\n",
                 job.id
             );
+            job.sleep_admit = None;
             job.abort_subqueues();
             if let Some(tvb) = job.tvb.as_ref() {
                 tvb.note_run_failed();
@@ -666,6 +740,7 @@ impl sched::JobImpl for QueueJob::ver {
         // above. Deferring the increment to submit solves the race.
         let dev = job.dev.clone();
         let Some(guard) = dev.registration_guard() else {
+            job.sleep_admit = None;
             job.abort_subqueues();
             if let Some(tvb) = job.tvb.as_ref() {
                 tvb.note_run_failed();
@@ -673,6 +748,7 @@ impl sched::JobImpl for QueueJob::ver {
             return Err(ENODEV);
         };
 
+        let mut published = false;
         let ret = guard.registration_data_with(|reg_data| {
             let gpu = match reg_data
                 .gpu
@@ -685,6 +761,22 @@ impl sched::JobImpl for QueueJob::ver {
                     dev_crit!(job.dev.as_ref(), "GpuManager mismatched with QueueJob!\n");
                     return Err(EIO);
                 }
+            };
+
+            if job.sleep_admit.is_none() {
+                let admit = gpu.try_admit_for_sleep().map_err(|_| EAGAIN)?;
+                job.sleep_admit = Some(admit);
+            }
+
+            let has_work = job.sj_frag.is_some() || job.sj_vtx.is_some() || job.sj_comp.is_some();
+
+            // Confirm display and non-tiered fabric/DCS rails and record GPU
+            // activity in apple-pmgr-misc only once dependencies have resolved,
+            // before taking workqueue locks or exposing commands to firmware.
+            let pmgr_busy = if has_work {
+                Some(gpu.acquire_pmgr_busy()?)
+            } else {
+                None
             };
 
             if job.op_guard.is_none() {
@@ -720,6 +812,23 @@ impl sched::JobImpl for QueueJob::ver {
                 None
             };
 
+            // Pre-allocate the fence ownership box while rollback is still safe.
+            let published_guard = if let Some(busy) = pmgr_busy {
+                if frag_sub.is_some() || vtx_sub.is_some() || comp_sub.is_some() {
+                    Some(KBox::new(
+                        gpu::PublishedPmgrGuard::new(busy, job.sleep_admit.take()),
+                        GFP_KERNEL,
+                    )?)
+                } else {
+                    drop(busy);
+                    job.sleep_admit = None;
+                    None
+                }
+            } else {
+                job.sleep_admit = None;
+                None
+            };
+
             // Prepared submissions still hold their workqueue locks and have not
             // published cpu_wptr. Only count them after every fallible submit()
             // succeeded, before the first run_job exposes commands to firmware.
@@ -729,6 +838,13 @@ impl sched::JobImpl for QueueJob::ver {
 
             // Now we fully commit to running the job. From here on the firmware may see the
             // job's commands (`run_job()` publishes them before it rings the doorbell).
+            // Transfer PMGR busy + sleep admission ownership to `job.fence` BEFORE the first
+            // `gpu.run_job()` so a post-publication doorbell failure keeps PMGR busy alive
+            // until firmware completion or recovery drains the published workqueue entries.
+            if let Some(guard) = published_guard {
+                job.fence.attach_pmgr_guard(guard);
+            }
+            published = true;
             if let Some(tvb) = job.tvb.as_ref() {
                 tvb.published.store(true, Ordering::Release);
             }
@@ -751,6 +867,9 @@ impl sched::JobImpl for QueueJob::ver {
             Ok(Some(Fence::from_fence(&job.fence)))
         });
         if ret.is_err() {
+            if !published {
+                job.sleep_admit = None;
+            }
             job.abort_subqueues();
             if let Some(tvb) = job.tvb.as_ref() {
                 tvb.note_run_failed();
@@ -1306,10 +1425,13 @@ impl Queue for Queue::ver {
             self.tvb_users.reserve(1, GFP_KERNEL)?;
         }
 
-        // Always take an op guard before allocating workqueue events or pushing
-        // to drm_sched (including when `in_sync_count == 0`) so hibernation
-        // quiesce and sleep seal track every queued scheduler job until drop.
-        let op_guard = Some(gpu.start_op()?);
+        // Track every queued scheduler job from submit until QueueJob drop
+        // (before allocating workqueue events) so hibernation quiesce and cold
+        // restart never race a queued job, while deferring `gpu.start_op()` to
+        // `QueueJob::run()` so jobs waiting on external `in_sync` fences or
+        // parked behind `SleepGateFence` never kick GPU firmware or hold
+        // `pending_submissions` across s2idle/deep sleep.
+        let queued_job = gpu.track_queued_job()?;
 
         let mut events: [KVec<Option<workqueue::QueueEventInfo::ver>>; SQ_COUNT] = [
             KVec::with_capacity(1 + nr_render as usize, GFP_KERNEL)?,
@@ -1345,6 +1467,7 @@ impl Queue for Queue::ver {
                     id,
                     pending: Default::default(),
                     stats: Some(self.stats.clone()),
+                    pmgr_guard: Default::default(),
                 },
             )?
             .into();
@@ -1357,7 +1480,7 @@ impl Queue for Queue::ver {
                 dev: self.dev.clone(),
                 vm_bind: vm_bind.clone(),
                 _vm_job: vm_job.clone(),
-                op_guard,
+                sleep_admit: None,
                 sj_vtx: self
                     .q_vtx
                     .as_mut()
@@ -1386,6 +1509,8 @@ impl Queue for Queue::ver {
                 wait_comp_seq: None,
 
                 id,
+                op_guard: None,
+                _queued_job: queued_job,
             },
         )?;
 
@@ -1606,11 +1731,14 @@ impl Queue for Queue::ver {
             && can_submit_inline(dependencies_ready, previous_status)
             && job.can_submit_inline()
         {
-            // All fallible construction and scheduler arming has completed.
-            // Regardless of this result the scheduler takes ownership below,
-            // preserving timeout, credit, error, and teardown bookkeeping.
-            let result = <QueueJob::ver as sched::JobImpl>::run(&mut job).map(|_| ());
-            job.inline_result = result.map_or_else(|error| error.to_errno(), |()| 1);
+            if let Ok(admit) = gpu.try_admit_for_sleep() {
+                // All fallible construction and scheduler arming has completed.
+                // Regardless of this result the scheduler takes ownership below,
+                // preserving timeout, credit, error, and teardown bookkeeping.
+                job.sleep_admit = Some(admit);
+                let result = <QueueJob::ver as sched::JobImpl>::run(&mut job).map(|_| ());
+                job.inline_result = result.map_or_else(|error| error.to_errno(), |()| 1);
+            }
         }
         self.last_out = Some(out_fence.clone());
         mod_dev_dbg!(

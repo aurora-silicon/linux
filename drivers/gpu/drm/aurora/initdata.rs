@@ -60,7 +60,7 @@ pub(crate) fn populate_mmio_regmap(
     let empty_rw_mask = profile.empty_rw_mask;
     let sgx_base_pa = if sgx_phys != 0 { sgx_phys } else { spec.default_sgx_phys };
 
-    let mut cursor_va = FW_MMIO_APERTURE_42BIT;
+    let mut cursor_va = spec.fw_mmio_aperture_va();
 
     for w in wins {
         let slot = w.slot as usize;
@@ -127,8 +127,8 @@ pub(crate) fn fill_fw_root(
     region_c_va: u64, status_a_va: u64, status_b_va: u64, extra0_va: u64, extra1_va: u64,
     role: u32,
 ) {
-    let l1_entries: u16 = crate::uat::L1_ENTRIES as u16;
-    let pa_mask: u64 = (1u64 << crate::uat::UAT_OAS_BITS) - (PAGE_SIZE as u64);
+    let l1_entries: u16 = spec.uat_l1_entries() as u16;
+    let pa_mask: u64 = spec.uat_pa_mask();
     let root = FwRoot {
         version: abi::root_version_word(spec, prof).to_le(),
         region_a_va: region_a_va.to_le(),
@@ -1086,6 +1086,7 @@ fn populate_m5_hwdata(
 
     let board = spec.m5.unwrap_or(&crate::chip::M5_J714);
     let j813 = board.j813_forms;
+    let is_hal400 = spec.is_hal400();
     let insert = board.hw_data_insert;
     let hw_off = |off: usize| if !insert && off >= 0x267c + 8 { off - 8 } else { off };
     for &(off, val) in M5_PLAT {
@@ -1226,7 +1227,7 @@ fn populate_m5_hwdata(
     const M5_LOW_COMP_BASE: u64 = 0x70_0184_8000;
     const M5_COMP_STRIDE: u64 = 0x2_8000;
     let _ = comp1_va;
-    let low_comp_base = if j813 { COMMON26_LOW_COMP_BASE } else { M5_LOW_COMP_BASE };
+    let low_comp_base = if j813 && !is_hal400 { COMMON26_LOW_COMP_BASE } else { M5_LOW_COMP_BASE };
     for slot in 0..4usize {
         let base = hw_off(0x2734 + 8) + slot * 0x20;
         let low_va = low_comp_base + (slot as u64) * M5_COMP_STRIDE;
@@ -1236,7 +1237,13 @@ fn populate_m5_hwdata(
             d base + 0x14 => 0x40, d base + 0x18 => slot as u32,
         );
     }
-    wr!(hw; q hw_off(0x27cc + 8) => qos_va, q hw_off(0x27dc) => kick_shared_va);
+    put_u64(hw, hw_off(0x27cc + 8), qos_va);
+    if !is_hal400 {
+        put_u64(hw, hw_off(0x27dc), kick_shared_va);
+    }
+    if is_hal400 {
+        put_u16(hw, 0x281c, 1);
+    }
     for &(off, val) in board.hw_words {
         put_u32(hw, off, val);
     }
@@ -1279,7 +1286,9 @@ fn populate_m5_hwdata(
             wr!(p; q 0x3d30 => policy_state_va, q 0x64d8 => aon_ptd_va);
             if pol_27_2 {
                 relocate_in_place(p, COMMON26_POLICY_BANDS_27_2);
-                put_u32(p, 0x2f28, 5000);
+                if !is_hal400 {
+                    put_u32(p, 0x2f28, 5000);
+                }
             }
         }
     } else if hw.len() >= pol + if pol_27_2 { M5_27_2_POLICY_SIZE } else { 0x126b0 } {
@@ -1501,6 +1510,7 @@ pub(crate) fn populate_sksm_bundle(
 ) {
     let is_m5 = spec.is_m5_family();
     let j813 = spec.is_j813_forms();
+    let is_hal400 = spec.is_hal400();
     let abi_id = out.profile.abi_id;
     let m5_27_2 = is_m5 && m5_uses_27_2_layout(abi_id);
     let sh_delta = if is_m5 { m5_shared_post_policy_delta(abi_id) } else { 0 };
@@ -1565,9 +1575,13 @@ pub(crate) fn populate_sksm_bundle(
         0x1770c0 + 0x3c0
     };
     let pwr_state_off: usize = if is_m5 { 0x00ea80 } else { 0x00e780 };
-    let low_pb = if j813 { COMMON26_LOW_PB_DESCRIPTORS } else { LOW_PB_DESCRIPTORS };
-    let low_pp = if j813 { COMMON26_LOW_PAGE_POOL_DESCRIPTORS } else { LOW_PAGE_POOL_DESCRIPTORS };
-    let low_comp = if j813 { COMMON26_LOW_COMP_BASE } else { 0x70_0184_8000 };
+    let low_pb = if j813 && !is_hal400 { COMMON26_LOW_PB_DESCRIPTORS } else { LOW_PB_DESCRIPTORS };
+    let low_pp = if j813 && !is_hal400 {
+        COMMON26_LOW_PAGE_POOL_DESCRIPTORS
+    } else {
+        LOW_PAGE_POOL_DESCRIPTORS
+    };
+    let low_comp = if j813 && !is_hal400 { COMMON26_LOW_COMP_BASE } else { 0x70_0184_8000 };
 
     const M5_WORK_OFFS: [usize; 12] = [
         0x1cb80, 0x22b80, 0x28b80, 0x1b380, 0x21380, 0x27380, 0x19b80, 0x1fb80, 0x25b80, 0x18380,
@@ -1589,24 +1603,26 @@ pub(crate) fn populate_sksm_bundle(
     const HAL200_VIEWS: [u64; 5] = [0x2740, 0x3380, 0x4400, 0xbc80, 0xbd00];
 
     if !out.pb_desc.cpu.is_null() && !out.page_pool_desc.cpu.is_null() {
-        // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
-        let pb = unsafe { out.pb_desc.as_mut_slice() };
-        wr!(pb;
-            d 0x00 => 0x1_9000, d 0x04 => 0x20, d 0x10 => 0x7_7000, d 0x14 => 0x80,
-            d 0x18 => 0x17, d 0x1c => 0x17,
-        );
+        if !is_hal400 {
+            // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
+            let pb = unsafe { out.pb_desc.as_mut_slice() };
+            wr!(pb;
+                d 0x00 => 0x1_9000, d 0x04 => 0x20, d 0x10 => 0x7_7000, d 0x14 => 0x80,
+                d 0x18 => 0x17, d 0x1c => 0x17,
+            );
 
-        // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
-        let pp = unsafe { out.page_pool_desc.as_mut_slice() };
-        wr!(pp;
-            q 0x00 => (0x4_0000u64 << 41) | (LOW_RENDER_PAGE_LIST >> 7),
-            q 0x08 => 0x3d40_0000_3400, q 0x10 => 0x1d00,
-        );
-        let c_pages: u64 = 21 * 0x100;
-        wr!(pp;
-            q 0x20 => (0x4_0000u64 << 41) | (LOW_COMPUTE_POOL_PAGE_LIST >> 7),
-            q 0x28 => c_pages << 33, q 0x30 => c_pages,
-        );
+            // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
+            let pp = unsafe { out.page_pool_desc.as_mut_slice() };
+            wr!(pp;
+                q 0x00 => (0x4_0000u64 << 41) | (LOW_RENDER_PAGE_LIST >> 7),
+                q 0x08 => 0x3d40_0000_3400, q 0x10 => 0x1d00,
+            );
+            let c_pages: u64 = 21 * 0x100;
+            wr!(pp;
+                q 0x20 => (0x4_0000u64 << 41) | (LOW_COMPUTE_POOL_PAGE_LIST >> 7),
+                q 0x28 => c_pages << 33, q 0x30 => c_pages,
+            );
+        }
 
         if let Some(u) = uat {
             let _ = u.map_lower_fw_pages(low_pb, out.pb_desc.pages(), PTE_GPU_SHARED_RW);
@@ -1813,12 +1829,35 @@ pub(crate) fn populate_sksm_bundle(
             put_u32(priv_buf, pwr_state_off + off, val);
         }
         if j813 {
-            for &(off, val) in &[
-                (0x1dcusize, 1u32), (0x1e0, 29_000), (0x4e8, 0x0001_0001), (0x59c, 1),
-                (0x5a0, 0x2bc), (0x5a4, 0xa), (0x5a8, 0xdac), (0x5ac, 0x3e8), (0x5b0, 0xbb8),
-                (0x5b4, 0), (0x5b8, 0),
-            ] {
-                put_u32(priv_buf, pwr_state_off + off, val);
+            if is_hal400 {
+                #[rustfmt::skip]
+                const G18G_STATUS_CFG_WORDS: &[(usize, u32)] = &[
+                    (0x0d8, 0x41a7_70a4), (0x0dc, 0x3d20_045e), (0x12c, 0x0000_8f16),
+                    (0x1c0, 0), (0x1c4, 1), (0x1c8, 1), (0x1cc, 4), (0x1d0, 1), (0x1d4, 1),
+                    (0x1d8, 1), (0x1dc, 1), (0x1e0, 29_000), (0x4e8, 0x0001_0001), (0x59c, 1),
+                    (0x5a0, 700), (0x5a4, 12), (0x5a8, 5000), (0x5ac, 2000), (0x5b0, 5000),
+                    (0x5b4, 0), (0x5b8, 0), (0x618, 0), (0x628, 1300), (0x638, 1200),
+                ];
+                for &(off, val) in G18G_STATUS_CFG_WORDS {
+                    put_u32(priv_buf, pwr_state_off + off, val);
+                }
+                for row in 0..16usize {
+                    for col in 0..16usize {
+                        let active = row != 0 && col != 0;
+                        let wide = if active { (col * 0x1000 - 1) as u16 } else { 0 };
+                        let narrow = if active { (col * 0x10 - 1) as u8 } else { 0 };
+                        put_u16(priv_buf, pwr_state_off + 0x1e8 + 2 * (row * 16 + col), wide);
+                        priv_buf[pwr_state_off + 0x3e8 + row * 16 + col] = narrow;
+                    }
+                }
+            } else {
+                for &(off, val) in &[
+                    (0x1dcusize, 1u32), (0x1e0, 29_000), (0x4e8, 0x0001_0001), (0x59c, 1),
+                    (0x5a0, 0x2bc), (0x5a4, 0xa), (0x5a8, 0xdac), (0x5ac, 0x3e8), (0x5b0, 0xbb8),
+                    (0x5b4, 0), (0x5b8, 0),
+                ] {
+                    put_u32(priv_buf, pwr_state_off + off, val);
+                }
             }
             /* Common26 16x16 status_config tables at +0x1e8 (u16) and +0x3e8 (u8), enabled by
              * +0x4e8 = 0x0001_0001 (stock g17/fw/m5/initdata.rs:2833-2842). */
@@ -1844,7 +1883,9 @@ pub(crate) fn populate_sksm_bundle(
                 let sc =
                     &mut priv_buf[pwr_state_off..pwr_state_off + COMMON26_STATUS_CONFIG_SIZE_27_2];
                 relocate_in_place(sc, COMMON26_STATUS_CONFIG_BANDS_27_2);
-                put_u32(sc, 0x5b8, 5000);
+                if !is_hal400 {
+                    put_u32(sc, 0x5b8, 5000);
+                }
             }
         } else {
             wr!(priv_buf;
@@ -2103,7 +2144,7 @@ pub(crate) fn populate_classic_bundle(
     let ceiling = (opp.count.saturating_sub(1)).clamp(1, 10);
 
     let sgx_base_pa = if sgx_phys != 0 { sgx_phys } else { spec.default_sgx_phys };
-    let scratch_va = FW_SCRATCH_VA_42BIT;
+    let scratch_va = spec.fw_scratch_va();
     let scratch_ptr = if is_mc_hb { scratch_va + 0x12068 } else { scratch_va };
 
     if let Some(u) = uat {

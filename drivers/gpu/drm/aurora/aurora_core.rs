@@ -11,6 +11,7 @@ mod driver;
 mod fence;
 mod file;
 mod fw;
+mod hal400;
 mod gem;
 mod initdata;
 mod power;
@@ -27,6 +28,22 @@ mod t6040_v26b123;
 mod target;
 mod template;
 mod uat;
+#[allow(dead_code)]
+mod v27_2_abi;
+#[allow(dead_code)]
+mod v27_2_buffer;
+mod v27_2_dt;
+mod v27_2_hw;
+#[allow(dead_code)]
+mod v27_2_pool;
+#[allow(dead_code)]
+mod v27_2_render;
+mod v27_2_root;
+mod v27_2_rt;
+#[allow(dead_code)]
+mod v27_2_sched;
+#[allow(dead_code)]
+mod v27_2_tiling;
 mod vm;
 
 kernel::module_platform_driver! {
@@ -468,13 +485,14 @@ mod tests {
 
     #[test]
     fn test_chip_table_coverage() {
-        eqs!(chip::CHIPS.len() => 15, ok!(chip::lookup_by_id(0x6050)).gpu_variant => 'S' as u32);
+        /* 6 Tier 3 G13/G14 + 5 Classic G15 + G16G/G16S/G16C + 2 G17P + 3 T6050 + 2 T8142 + G18G. */
+        eqs!(chip::CHIPS.len() => 22, ok!(chip::lookup_by_id(0x6050)).gpu_variant => 'S' as u32);
         let ids = [
-            0x8122, 0x6030, 0x6031, 0x6032, 0x6034, 0x8132, 0x6040, 0x6041, 0x8140, 0x6050,
-            0x8142,
+            0x8103, 0x6000, 0x6001, 0x8112, 0x6020, 0x6021, 0x8122, 0x6030, 0x6031, 0x6032,
+            0x6034, 0x8132, 0x6040, 0x6041, 0x8140, 0x6050, 0x8142, 0x8152,
         ];
         checks!(ids.iter().all(|&id| chip::lookup_by_id(id).is_some()),
-            chip::lookup_by_id(0x8103).is_none());
+            chip::lookup_by_id(0xdead).is_none());
         let g15g = ok!(chip::lookup_by_id(0x8122));
         eqs!((g15g.gpu_gen, g15g.gpu_variant, g15g.hal_gen) => (15, 'G' as u32, 100),
             (g15g.max_tile_buffer_bytes, g15g.vm_compute_pipes, g15g.max_mesh_workgroups) => (32768, 2, 128),
@@ -498,9 +516,8 @@ mod tests {
             checks!(core::ptr::eq(ok!(s.m5), board), var != 'D' || ok!(s.m5).g17d_forms);
         }
         for spec in chip::CHIPS.iter().filter(|s| s.m5.is_none()) {
-            eqs!(compute(spec) => (
-                1, !spec.is_classic(), false, spec.has_flag(chip::CHIP_F_RENDER_CROSS_WAITS)
-            ));
+            let cross = spec.has_flag(chip::CHIP_F_RENDER_CROSS_WAITS);
+            eqs!(compute(spec) => (1, !spec.is_classic_or_tier3(), false, cross));
         }
         checks!([(0x0b06_1100, 0x0001_040a), (0x0b04_1100, 0x0002_040a), (0x0a04_1100, 0x0001_040a)]
             .iter().all(|&(id, cnt)| chip::select_t6050(id, cnt).is_none()),
@@ -1573,12 +1590,13 @@ mod tests {
             let mut r = good; edit(&mut r);
             eqs!(dr(&r, &classic).err() => Some(EINVAL)); checks!(dr(&r, &m5).is_ok());
         }
-        /* Stock's tile buffers: 64 KiB on M5, 32 KiB on G16S, G15G and G15C,
+        /* Stock's tile buffers: 64 KiB on M5, 32 KiB on G13/G14, G16S, G15G and G15C,
          * 48 KiB on G15S, G16G, G16C and G17P. */
         for c in crate::chip::CHIPS.iter() {
             let want = if c.m5.is_some() && !c.is_g17p_silicon() {
                 65536
-            } else if (c.is_sksm_v26b123() && c.gpu_variant == 'S' as u32)
+            } else if c.is_tier3()
+                || (c.is_sksm_v26b123() && c.gpu_variant == 'S' as u32)
                 || (c.is_classic() && !c.classic_layout().supports_render_scs)
                 || c.chip_id == 0x8122
             {
@@ -2104,7 +2122,20 @@ mod tests {
     fn test_initdata_mmio_regmap_all_chips() {
         let (esz, mut hw) = (core::mem::size_of::<abi::FwRegmapEntry>(), kbuf!(0x2000));
         for spec in &chip::CHIPS {
-            hw.fill(0); initdata::populate_mmio_regmap(spec, spec.default_sgx_phys, None, &mut hw);
+            hw.fill(0);
+            if spec.is_tier3() {
+                /* Tier 3 builds its own 60-slot regmap (`v27_2_hw`), not an `MmioProfile`. */
+                let cfg = ok!(v27_2_hw::lookup_v27_2_hw(spec.chip_id));
+                let _ = ok!(v27_2_hw::populate_v27_2_regmap(
+                    cfg, spec.default_sgx_phys, 0x100_0000, None, &mut hw,
+                ));
+                let s17 = v27_2_hw::V27_2_REGMAP_OFFSET + 17 * esz;
+                checks!(rd64(&hw, s17 + 8) >= v27_2_hw::V27_2_MMIO_VA_BASE,
+                    rd32(&hw, s17 + 0x10) != 0);
+                eqs!(rd64(&hw, s17) => spec.default_sgx_phys);
+                continue;
+            }
+            initdata::populate_mmio_regmap(spec, spec.default_sgx_phys, None, &mut hw);
             let s17 = 0x640 + 17 * esz;
             checks!(rd64(&hw, 0x640) != 0, rd64(&hw, 0x648) >= initdata::FW_MMIO_APERTURE_42BIT,
                 rd32(&hw, s17 + 0x10) != 0);
@@ -2770,6 +2801,14 @@ mod tests {
 
     #[test]
     fn test_classic_quarantine_reclaim() {
+        let before_wrap = 0xffff_ff00;
+        let fs_done = fw::classic_stamp_done(before_wrap, Some(0));
+        checks!(fw::classic_stamp_done(before_wrap, None),
+            !fs_done, fw::classic_stamp_done(0, Some(0)),
+            fw::classic_stamp_done(0, Some(before_wrap)),
+            !fw::classic_stamp_done(0, Some(0x100)),
+            !fw::classic_pipe_reclaimable(true, fs_done, 5, 5),
+            fw::classic_pipe_reclaimable(true, fs_done, 5, 6));
         checks!(fw::classic_pipe_reclaimable(true, false, 4, 5),
             !fw::classic_pipe_reclaimable(false, false, 4, 5),
             !fw::classic_pipe_reclaimable(true, false, 5, 5),
@@ -4328,6 +4367,29 @@ mod tests {
             !inline(false, false, false));
     }
 
+    #[test] fn test_classic_cached_pair_trim() {
+        use fw::{cached_pair_step as step, CachedPairStep::*, CLASSIC_RENDER_TRIM_IDLE as TRIM};
+        use kernel::time::Delta;
+        use vm::CLASSIC_REINIT_IDLE as REINIT;
+        let ms = Delta::from_millis;
+        let clean = |idle: i64| Some((0u64, ms(idle)));
+        let dirty = |idle: Delta| Some((7u64, idle));
+        eqs!(TRIM => ms(5000), step(&[], true) => Wait(None),
+            step(&[None, None], true) => Wait(None),
+            step(&[clean(60_000)], true) => Wait(None),
+            step(&[None, clean(60_000)], true) => Wait(None),
+            step(&[clean(0), clean(4000)], true) => Wait(Some(ms(1000))),
+            step(&[clean(0), clean(5000)], true) => Trim(1),
+            step(&[clean(9000), None, clean(6000), clean(7000)], true) => Trim(2),
+            step(&[clean(0), clean(6000)], false) => Wait(Some(TRIM)),
+            step(&[clean(0), clean(1000)], false) => Wait(Some(ms(4000))),
+            step(&[dirty(ms(0))], true) => Wait(Some(REINIT)),
+            step(&[dirty(REINIT)], false) => Scrub(0),
+            step(&[dirty(TRIM), clean(9000)], true) => Scrub(0),
+            step(&[clean(0), clean(9000), dirty(REINIT)], true) => Scrub(2),
+            step(&[dirty(REINIT - ms(1)), clean(0), clean(4999)], true) => Wait(Some(ms(1))));
+    }
+
     #[test] fn test_classic_kick_during_preparation() {
         use core::sync::atomic::{AtomicBool, Ordering};
         use vm::{kick_lease, prepare_unlocked};
@@ -5188,6 +5250,53 @@ mod tests {
         checks!(work_end <= 0x70_0400_0000);
     }
     #[test]
+    fn test_classic_compute_slot_va_layout() {
+        eqs!(
+            fw::CL_WORK_SLOTS => 64,
+            fw::CL_WORK_TOTAL_BYTES => 64 * fw::CL_WORK_SLOT_STRIDE,
+            fw::CLASSIC_MAX_COMP_RING_ENTRIES => 2
+        );
+        checks!(
+            fw::CL_WORK_SLOTS <= fence::STAMP_RING_SIZE,
+            fw::CL_WORK_SLOTS * (fw::CLASSIC_MAX_COMP_RING_ENTRIES as usize) < 0x100,
+            fw::CL_WORK_SLOT_STRIDE >= 0x3040,
+            fw::CL_QSTATE_OFF + 0x80 <= fw::CL_PIPE_SCRATCH_BYTES,
+            initdata::CLASSIC_LOWER_UMA_VA + 0x8000 <= initdata::CLASSIC_LOWER_PARAM_VA,
+            initdata::CLASSIC_LOWER_PARAM_VA + 0x8000 <= fw::CL_WORK_BASE_GVA
+        );
+        let comp_stride = fw::CL_WORK_TOTAL_BYTES as u64;
+        for qid in 0..fw::CLASSIC_COMP_MAX_PIPES {
+            let base = fw::CL_WORK_BASE_GVA + (qid as u64) * comp_stride;
+            checks!(
+                base % (chip::PAGE_SIZE as u64) == 0,
+                base + comp_stride <= fw::CL_R_WORK_BASE_GVA
+            );
+            if qid + 1 < fw::CLASSIC_COMP_MAX_PIPES {
+                let next = fw::CL_WORK_BASE_GVA + ((qid + 1) as u64) * comp_stride;
+                checks!(base + comp_stride <= next);
+            }
+        }
+        let comp_end = fw::CL_WORK_BASE_GVA + (fw::CLASSIC_COMP_MAX_PIPES as u64) * comp_stride;
+        let rend_end = fw::CL_R_WORK_BASE_GVA
+            + (fw::CLASSIC_RENDER_MAX_PAIRS as u64) * (fw::CL_R_WORK_TOTAL_BYTES as u64);
+        checks!(comp_end <= fw::CL_R_WORK_BASE_GVA, rend_end <= 0x70_0400_0000);
+        checks!(
+            fw::classic_comp_ring_ready(128, 0, 0, true),
+            !fw::classic_comp_ring_ready(128, 0, 2, true),
+            fw::classic_comp_ring_ready(128, 2, 2, true),
+            !fw::classic_comp_ring_ready(128, 2, 4, true),
+            fw::classic_comp_ring_ready(10, 140, 138, true),
+            fw::classic_comp_ring_ready(10, 140, 140, true),
+            !fw::classic_comp_ring_ready(10, 140, 142, true),
+            !fw::classic_comp_ring_ready(10, 140, 0, true),
+            fw::classic_comp_ring_ready(253, 0, 0, true),
+            !fw::classic_comp_ring_ready(254, 0, 0, true),
+            !fw::classic_comp_ring_ready(255, 0, 0, true),
+            fw::classic_comp_ring_ready(128, 0, 126, false),
+            !fw::classic_comp_ring_ready(254, 0, 0, false)
+        );
+    }
+    #[test]
     fn test_fw_wait_timeline_leaves() {
         use kernel::dma_fence::{FenceChain, RawDmaFence};
         use shim::fence_leaves as leaves;
@@ -5298,6 +5407,82 @@ mod tests {
         for s in crate::chip::CHIPS.iter().filter(|s| s.is_classic()) {
             eqs!(s.vm_compute_pipes => if s.chip_id == 0x6030 { 1 } else { 2 });
         }
+    }
+    #[test]
+    fn test_leaf_error_during_signal_check() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence};
+
+        struct LateError(AtomicU32);
+
+        #[vtable]
+        impl FenceOps for LateError {
+            fn get_driver_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr {
+                c"aurora-test"
+            }
+
+            fn get_timeline_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr {
+                c"late-error"
+            }
+
+            fn signaled(self: &FenceObject<Self>) -> bool {
+                if self.0.fetch_sub(1, Ordering::Relaxed) != 1 {
+                    return false;
+                }
+                self.set_error(EIO);
+                true
+            }
+        }
+
+        let ctx = ok!(FenceContexts::new(1, c"aurora-test", kernel::static_lock_class!()));
+        for poll in [1, 2] {
+            let obj = ok!(ctx.new_fence(0, LateError(AtomicU32::new(poll))));
+            let f = Fence::from_fence(&obj);
+            eqs!(shim::fence_leaves(&f, &mut [None]) => None,
+                 shim::fence_error(f.raw()) => EIO.to_errno());
+        }
+    }
+    #[test]
+    fn test_failed_output_with_live_children() {
+        use kernel::dma_fence::RawDmaFence;
+        let slot = stamp_slot!(6);
+        let (child, stamp) = ok!(slot.push(true));
+        let out = ok!(shim::OutFence::new()).defer();
+        shim::out_resolve(&out, &[child.raw()], Some(EIO));
+        checks!(!shim::fence_is_signaled(out.raw()));
+        eqs!(shim::fence_leaves(&out, &mut [None]) => None,
+             slot.retire_hardirq(stamp, 1) => 1,
+             shim::fence_leaves(&out, &mut [None]) => None,
+             shim::fence_error(out.raw()) => EIO.to_errno());
+    }
+    #[test]
+    fn test_large_host_wait_keeps_middle_error() {
+        use kernel::dma_fence::RawDmaFence;
+        let (a, b) = (stamp_slot!(6), stamp_slot!(7));
+        let (mut inputs, mut waits, mut fw) = (KVec::new(), KVec::new(), queue::FwWaits::new());
+        let mut last = [0; 2];
+        for ((slot, count), stamp) in [(&a, 33), (&b, 32)].into_iter().zip(&mut last) {
+            for _ in 0..count {
+                let (f, value) = ok!(slot.push(true));
+                *stamp = value;
+                ok!(inputs.push(f, GFP_KERNEL));
+            }
+        }
+        let mut failed = false;
+        ok!(queue::settle_inputs_max(
+            &mut inputs, &mut waits, &mut failed, 0, None, false, &mut fw, 7, 1,
+        ));
+        checks!(inputs.is_empty(), !failed);
+        eqs!(waits.len() => 65);
+        let mut gate = None;
+        let waiting = ok!(queue::next_wait(&mut gate, &mut waits, &mut failed));
+        eqs!(waiting.raw() => ok!(waits.last()).raw());
+        checks!(a.fail_entry(last[0], EIO));
+        eqs!(b.retire_hardirq(last[1], 1) => 32);
+        checks!(queue::next_wait(&mut gate, &mut waits, &mut failed).is_some(), !failed);
+        eqs!(waits.len() => 33, a.retire_hardirq(last[0], 1) => 33);
+        checks!(queue::next_wait(&mut gate, &mut waits, &mut failed).is_none(),
+                waits.is_empty(), failed);
     }
     #[test]
     fn test_out_fence() {
@@ -5933,6 +6118,32 @@ mod tests {
             slot.retire_hardirq(last, 1) => 2, usage.ns(ENGINE_COMPUTE) => 2_000_000_000,
             usage.ns(ENGINE_TILING) => 1_000_000_000, usage.ns(ENGINE_RENDER) => 3_000_000_000,
         );
+    }
+    #[test]
+    fn test_classic_restart_suspect_compute() {
+        use fence::FwTimes;
+        use kernel::dma_fence::RawDmaFence;
+        let (s, e) = (0x1_0000_1000u64, 0x1_0000_1000u64 + fence::COMMAND_TIMESTAMP_HZ);
+        let (ticks, zero) = ([s as u32, (s >> 32) as u32, e as u32, (e >> 32) as u32], [0u32; 4]);
+        let (ran, unrun) = (FwTimes::ClassicCompute(ticks.as_ptr().cast()),
+            FwTimes::ClassicCompute(zero.as_ptr().cast()));
+        let slot = stamp_slot!(3);
+        let (done, sd) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, unrun));
+        let (cancelled, _) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, unrun));
+        let (finished, _) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, ran));
+        let (sampler, _) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, FwTimes::None));
+        let (render, sr) = ok!(slot.push_full(&mut ok!(slot.prepare(false)), None, FwTimes::None));
+        let (queued, _) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, unrun));
+        eqs!(slot.retire_hardirq(sd, 1) => 1, slot.mark_classic_restart() => 4,
+            slot.retire_hardirq(sr, 1) => 4);
+        slot.abort_all(ECANCELED);
+        for (f, err) in [(&done, 0), (&cancelled, ECANCELED.to_errno()), (&finished, 0),
+            (&sampler, ECANCELED.to_errno()), (&render, 0), (&queued, ECANCELED.to_errno())] {
+            checks!(shim::fence_is_signaled(f.raw()));
+            eqs!(shim::fence_error(f.raw()) => err);
+        }
+        let (next, sn) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, unrun));
+        eqs!(slot.retire_hardirq(sn, 1) => 1, shim::fence_error(next.raw()) => 0);
     }
     #[test]
     fn test_sksm_event7_decode() {
@@ -7504,7 +7715,7 @@ mod tests {
         for s in crate::chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
             assert_eq!(ring::rt_tier(s), rt::Tier::M5); checks!(!ring::render_ray(s)); m5 += 1;
         }
-        assert_eq!(m5, 6);
+        assert_eq!(m5, 7);
     }
 
     #[test]
@@ -7847,15 +8058,13 @@ mod tests {
         );
         assert!(cl.ct_bytes <= vm::CLASSIC_CT_BYTES as u64);
         assert!(cl.meta_bytes <= cmd::CLASSIC_CT_META_2C_BYTES as u64);
-        checks!(
-            queue::classic_needs_clustered_ta_barrier(true, true, 0x100, false, 0),
-            !queue::classic_needs_clustered_ta_barrier(true, false, 0x100, false, 0),
-            !queue::classic_needs_clustered_ta_barrier(false, true, 0x100, false, 0),
-            !queue::classic_needs_clustered_ta_barrier(true, true, 0, false, 0),
-            !queue::classic_needs_clustered_ta_barrier(true, true, 0x100, true, 0x100),
-            !queue::classic_needs_clustered_ta_barrier(true, true, 0x100, true, 0x200),
-            queue::classic_needs_clustered_ta_barrier(true, true, 0x200, true, 0x100)
-        );
+        // A 1080p pass needs 960 KiB. Four in flight must not depend on
+        // one another just because they came from the same render pool.
+        let mut ct = queue::ClassicTilemaps::new();
+        assert_eq!(cl.ct_bytes, 0xf0000);
+        for i in 0..4 {
+            assert_eq!(ct.reserve(i, i, cl.ct_bytes), (i as u64 * cl.ct_bytes, None));
+        }
 
         let cl4 = ok!(cmd::ClassicClusterLayout::new_for(
             &geo,
@@ -7885,6 +8094,24 @@ mod tests {
             rt_reg(&v, 0x1c9a8) => Some(0x3c),
             rt_reg(&v, 0x1c920) => Some(cl.m1 - cmd::COMPACT_USER_BASE)
         );
+    }
+
+    #[test]
+    fn test_classic_tilemap_reuse() {
+        let mut ct = queue::ClassicTilemaps::new();
+        let cap = vm::CLASSIC_CT_BYTES as u64;
+        let last = vm::CLASSIC_RENDER_SLOTS - 1;
+        assert_eq!(ct.reserve(last, 0, cap / 4), (0, None));
+        assert_eq!(ct.reserve(0, 1, 0), (0, None));
+        assert_eq!(ct.reserve(1, 2, cap / 4), (cap / 4, None));
+        assert_eq!(ct.reserve(2, 3, cap / 2), (cap / 2, None));
+        // Wrap, overlapping two writers but not the immediately preceding TA.
+        assert_eq!(ct.reserve(3, 4, cap / 2), (0, Some(1)));
+        // The older half is no longer live. A full-pool pass still needs slot 4.
+        assert_eq!(ct.reserve(4, 1, cap / 2), (cap / 2, None));
+        assert_eq!(ct.reserve(5, 2, cap), (0, Some(4)));
+        assert_eq!(ct.reserve(6, 0, 32), (0, None));
+        assert_eq!(ct.reserve(7, 1, 32), (crate::chip::PAGE_SIZE as u64, None));
     }
 
     #[test]
@@ -8453,10 +8680,17 @@ mod tests {
         );
         ctl.fabric = FabricSnapshot::capture(classic, 0x0100_1000, |_| 1);
         checks!(ctl.arm(ctl.can_restart(classic), quiet, 0).is_ok()); ok!(ctl.cancel());
-        for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
+        for spec in chip::CHIPS
+            .iter()
+            .filter(|s| s.is_m5_family() && !s.has_flag(chip::CHIP_F_PSD_POWER))
+        {
             checks!(ctl.arm(ctl.can_restart(spec), quiet, 0).is_ok());
             ok!(ctl.cancel());
         }
+        assert_eq!(
+            ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(0x8152))), quiet, 0),
+            Err(EOPNOTSUPP)
+        );
     }
 
     #[test]
@@ -8483,13 +8717,17 @@ mod tests {
             let mut m = dual; m.flags &= !flag; checks!(!sleep::supported(&m));
         }
         dual.hal_gen = 300; checks!(!sleep::supported(&dual));
-        for spec in chip::CHIPS.iter().filter(|s| s.hal_gen >= 300) {
+        for spec in chip::CHIPS
+            .iter()
+            .filter(|s| s.hal_gen >= 300 && !s.has_flag(chip::CHIP_F_PSD_POWER))
+        {
             checks!(sleep::supported(spec));
             let mut b = *spec; b.flags |= CHIP_F_FABRIC_BRIDGE | CHIP_F_DUAL_ASC;
             checks!(!sleep::supported(&b));
             let mut no_prep = *spec; no_prep.flags &= !CHIP_F_M5_FW_PREP;
             checks!(!sleep::supported(&no_prep));
         }
+        checks!(!sleep::supported(ok!(chip::lookup_by_id(0x8152))));
         eqs!(
             sleep::policy_flags(t8122) => sleep::SLEEP_F_CLASSIC | sleep::SLEEP_F_STRICT_RAISE_POLL,
             sleep::policy_flags(t6030) => sleep::SLEEP_F_CLASSIC | sleep::SLEEP_F_STRICT_RAISE_POLL,
@@ -9993,6 +10231,25 @@ mod tests {
     }
 
     #[test]
+    fn test_classic_governor_fresh_window_after_long_idle() {
+        let mut g = power::Governor::new(8);
+        let t0 = 1_000_000_000u64;
+        assert_eq!(g.govern(t0, 8, false), power::FLOOR);
+        /* Idle for 200 ms after window close, then 20 x 200 us bursts over 5 ms (RAMP_WINDOW_NS).
+         * Without resetting the stale idle window on burst entry, 5 ms of busy time would dilute
+         * against 200 ms and stay stuck at FLOOR. */
+        let burst_start = t0 + 200_000_000;
+        let mut t = burst_start;
+        for _ in 0..20 {
+            g.busy(t);
+            g.idle(t + 200_000);
+            t += 250_000;
+        }
+        g.busy(t);
+        assert!(g.govern(t, 8, true) > power::FLOOR);
+    }
+
+    #[test]
     fn test_g16g_zls_depth_only_admission() {
         let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
         let rsz = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
@@ -10055,6 +10312,90 @@ mod tests {
             edit(&mut pkt);
             eqs!(decode(&pkt, &g16g).err() => Some(EINVAL));
         }
+    }
+
+    #[test]
+    fn test_classic_cooling_and_clpc_ceilings() {
+        assert_eq!(power::effective_pmp_cooling_level(0, 5, 2), 5);
+        assert_eq!(
+            power::effective_pmp_cooling_level(0, power::COOLING_MAX, 0),
+            power::COOLING_MAX
+        );
+        assert_eq!(power::effective_pmp_cooling_level(6, 2, 3), 6);
+        assert_eq!(power::effective_pmp_cooling_level(1, 2, 7), 7);
+        assert_eq!(power::cooling_ceiling(9, 0), 9);
+        assert_eq!(power::cooling_ceiling(9, 1), 8);
+        assert_eq!(power::cooling_ceiling(9, 7), 2);
+        assert_eq!(power::cooling_ceiling(9, power::COOLING_MAX), 1);
+        assert_eq!(power::cooling_ceiling(10, power::COOLING_MAX), 1);
+        assert_eq!(power::next_cooling_sample_ns(None, 10_000_000), power::SAMPLE_NS);
+        assert_eq!(
+            power::next_cooling_sample_ns(Some(10_000_000), 10_000_000),
+            power::SAMPLE_NS
+        );
+        assert_eq!(
+            power::next_cooling_sample_ns(Some(10_000_000), 12_000_000),
+            3_000_000
+        );
+        assert_eq!(
+            power::next_cooling_sample_ns(Some(10_000_000), 15_000_000),
+            1_000_000
+        );
+        assert_eq!(power::cooling_ceiling(7, power::COOLING_MAX), 1);
+
+        assert_eq!(power::clpc_cap_ceiling(9, 0, 8), 9);
+        assert_eq!(power::clpc_cap_ceiling(9, 0, 0), 9);
+        assert_eq!(power::clpc_cap_ceiling(9, 8, 8), 1);
+        assert_eq!(power::clpc_cap_ceiling(9, 12, 8), 1);
+        let mut prev = 9u32;
+        for lvl in 1..=8 {
+            let cur = power::clpc_cap_ceiling(9, lvl, 8);
+            assert!(cur <= prev && cur >= 1);
+            prev = cur;
+        }
+        assert_eq!(prev, 1);
+
+        let limits = power::ZoneLimits {
+            release_mc: 85_000,
+            hot_mc: 95_000,
+            critical_mc: 105_000,
+        };
+        assert!(limits.is_valid());
+        let mut zb = power::ZoneBackstop::new();
+        assert!(zb.is_unsettled());
+        let mut now = 1_000_000_000u64;
+        for _ in 0..12 {
+            assert_eq!(zb.sample(now, 1, 50_000, Some(limits), false), power::COOLING_MAX);
+            now += power::ZONE_CONFIRM_NS;
+        }
+        assert!(zb.is_unsettled());
+        let mut seq = 2u64;
+        for _ in 0..power::ZONE_CONFIRM_READS {
+            now += power::ZONE_CONFIRM_NS;
+            let _ = zb.sample(now, seq, 50_000, Some(limits), false);
+            seq += 1;
+        }
+        for expected in (0..power::COOLING_MAX).rev() {
+            now += power::ZONE_RELEASE_NS;
+            assert_eq!(
+                zb.sample(now, seq, 50_000, Some(limits), false),
+                expected
+            );
+            seq += 1;
+        }
+        assert!(!zb.is_unsettled());
+
+        now += power::ZONE_CONFIRM_NS;
+        assert_eq!(
+            zb.sample_cached(now, seq, 45_000, Some(limits), false, true),
+            power::COOLING_MAX
+        );
+        assert!(zb.is_unsettled());
+        zb.observe(now, 6);
+        assert_eq!(
+            zb.sample(now + power::ZONE_CONFIRM_NS, seq + 1, 105_000, Some(limits), false),
+            power::COOLING_MAX
+        );
     }
 
     #[test]
@@ -10498,6 +10839,588 @@ mod tests {
                     => OpenPoolVacate::Skip
             );
         }
+    }
+
+    #[test]
+    fn test_uat_geometry_39bit_and_42bit() {
+        let g16g = ok!(chip::lookup_by_id(0x8132));
+        assert_eq!(g16g.uat_ias_bits, 42);
+        assert_eq!(g16g.uat_oas_bits, 42);
+        assert_eq!(g16g.uat_l1_entries(), 64);
+        assert_eq!(g16g.uat_pa_mask(), 0x0000_03ff_ffff_c000);
+        assert_eq!(g16g.fw_mmio_aperture_va(), initdata::FW_MMIO_APERTURE_42BIT);
+        assert_eq!(g16g.fw_scratch_va(), initdata::FW_SCRATCH_VA_42BIT);
+
+        /* Invalid L1 counts (non-power-of-two, < 4, or > 64) are rejected. */
+        for bad in [0usize, 2, 3, 7, 12, 128] {
+            assert!(uat::PgTable::new_with_l1(core::ptr::null_mut(), bad).is_err());
+        }
+
+        /* 39-bit IAS / 40-bit OAS geometry: 8 L1 entries, 40-bit PA mask, 39-bit TTB1 base. */
+        let mut pt39 = ok!(uat::PgTable::new_with_l1(core::ptr::null_mut(), 8));
+        assert_eq!(pt39.l1_count, 8);
+        assert!(pt39.prealloc_l2(7).is_ok());
+        assert!(pt39.prealloc_l2(8).is_err());
+
+        let va = 7u64 << uat::L1_SHIFT;
+        let phys = 0x80_0000_4000u64;
+        let pte = uat::encode_fw_pte(phys, uat::PTE_FW_SHARED_RW);
+        assert!(pt39
+            .map_fw_range(va, phys, chip::PAGE_SIZE as u64, uat::PTE_FW_SHARED_RW)
+            .is_ok());
+        assert_eq!(pt39.lookup(va), pte);
+        pt39.unmap_range(va, chip::PAGE_SIZE as u64);
+        assert_eq!(pt39.lookup(va), 0);
+
+        /* FwRoot encodes the chip's actual L1 entry count, VA mask, and OAS PA mask. */
+        let spec39 = chip::ChipSpec {
+            uat_ias_bits: 39,
+            uat_oas_bits: 40,
+            ttb1_base: 0xffff_ff80_0000_0000,
+            ..*g16g
+        };
+        assert_eq!(spec39.uat_l1_entries(), 8);
+        assert_eq!(spec39.uat_pa_mask(), 0x0000_00ff_ffff_c000);
+        let prof = abi::select_profile(&spec39, core::ptr::null_mut());
+        let mut root_buf = [0u8; 0x100];
+        initdata::fill_fw_root(
+            &mut root_buf,
+            &spec39,
+            prof,
+            0x1000,
+            0x2000,
+            0x3000,
+            0x4000,
+            0x5000,
+            0x6000,
+            0x7000,
+            0,
+        );
+        /* FwRoot.levels[0] starts at offset 0x34: config([u8;4]), entries(u16), page_size(u16),
+         * unk_08(u64), pa_mask(u64), va_mask(u64). */
+        let l1_entries = u16::from_le_bytes([root_buf[0x38], root_buf[0x39]]);
+        let pa_mask = u64::from_le_bytes(root_buf[0x44..0x4c].try_into().unwrap());
+        let va_mask = u64::from_le_bytes(root_buf[0x4c..0x54].try_into().unwrap());
+        assert_eq!(l1_entries, 8);
+        assert_eq!(pa_mask, 0x0000_00ff_ffff_c000);
+        assert_eq!(va_mask, 7u64 << 36);
+    }
+
+    #[test]
+    fn test_g13_g14_v27_2_hw_tables_and_regmap() {
+        use v27_2_hw::{
+            lookup_v27_2_hw, populate_v27_2_regmap, V27_2_HW_CONFIGS, V27_2_MMIO_VA_BASE,
+            V27_2_REGMAP_OFFSET, V27_2_REGMAP_SLOTS, V27_2_SGX_SRAM_PTR_OFFSET,
+        };
+
+        /* All six G13/G14 SoCs are present with 39-bit IAS and 40/42-bit OAS geometry. */
+        assert_eq!(V27_2_HW_CONFIGS.len(), 6);
+        for (id, gen, var, oas) in [
+            (0x8103u32, 13u32, b'G' as u32, 40u32),
+            (0x6000, 13, b'S' as u32, 42),
+            (0x6001, 13, b'C' as u32, 42),
+            (0x8112, 14, b'G' as u32, 40),
+            (0x6020, 14, b'S' as u32, 42),
+            (0x6021, 14, b'C' as u32, 42),
+        ] {
+            let cfg = ok!(lookup_v27_2_hw(id));
+            assert_eq!((cfg.gpu_gen, cfg.gpu_variant), (gen, var));
+            assert_eq!((cfg.uat_ias_bits, cfg.uat_oas_bits), (39, oas));
+            assert!(!cfg.registers.is_empty());
+            for r in cfg.registers {
+                assert!(r.slot < V27_2_REGMAP_SLOTS);
+                assert!(r.size > 0);
+            }
+        }
+        assert!(lookup_v27_2_hw(0x8132).is_none());
+
+        /* Writable bitmasks: slot 1 is RO everywhere; slot 9 is RW on T8112/T600x/T602x
+         * and RO on T8103; slots 11 & 18 are RW only on T602x. */
+        let t8103 = ok!(lookup_v27_2_hw(0x8103));
+        let t8112 = ok!(lookup_v27_2_hw(0x8112));
+        let t6020 = ok!(lookup_v27_2_hw(0x6020));
+        assert_eq!(t8103.writable & (1u64 << 1), 0);
+        assert_eq!(t8103.writable & (1u64 << 9), 0);
+        assert_ne!(t8112.writable & (1u64 << 9), 0);
+        assert_eq!(t8112.writable & (1u64 << 11), 0);
+        assert_ne!(t6020.writable & (1u64 << 11), 0);
+        assert_ne!(t6020.writable & (1u64 << 18), 0);
+
+        /* Populate T8112 (M2) 60-slot regmap without live UAT and verify wire encoding. */
+        let entry_sz = core::mem::size_of::<abi::FwRegmapEntry>();
+        assert_eq!(entry_sz, 0x28);
+        let mut hw: KVec<u8> = ok!(KVec::with_capacity(0x1000, GFP_KERNEL));
+        ok!(hw.resize(0x1000, 0, GFP_KERNEL));
+        let sgx_pa = 0x2_0400_0000u64;
+        let next_va = ok!(populate_v27_2_regmap(
+            t8112,
+            sgx_pa,
+            0x0200_0000,
+            None,
+            &mut hw
+        ));
+        assert!(next_va > V27_2_MMIO_VA_BASE);
+
+        let read_u64 = |buf: &[u8], off: usize| -> u64 {
+            u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+        };
+        let read_u32 = |buf: &[u8], off: usize| -> u32 {
+            u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+        };
+
+        /* Slot 0 has install: None on T8112 -> unmapped (va == 0), mode == 2 (writable). */
+        let s0 = V27_2_REGMAP_OFFSET;
+        assert_eq!(read_u64(&hw, s0), 0);
+        assert_eq!(read_u64(&hw, s0 + 0x08), 0);
+        assert_eq!(read_u32(&hw, s0 + 0x20), 2);
+
+        /* Slot 1 (Physical 0x23b2c0000, 0x1000, RO) gets the first sequential MMIO VA. */
+        let s1 = V27_2_REGMAP_OFFSET + entry_sz;
+        assert_eq!(read_u64(&hw, s1), 0x2_3b2c_0000);
+        assert_eq!(read_u64(&hw, s1 + 0x08), V27_2_MMIO_VA_BASE);
+        assert_eq!(read_u32(&hw, s1 + 0x10), 0x1000);
+        assert_eq!(read_u32(&hw, s1 + 0x20), 0);
+
+        /* Slot 9 (fixed offset 0x10_0000, RW) lands at V27_2_MMIO_VA_BASE + 0x10_0000. */
+        let s9 = V27_2_REGMAP_OFFSET + 9 * entry_sz;
+        assert_eq!(read_u64(&hw, s9), 0x2_3b3d_0000);
+        assert_eq!(read_u64(&hw, s9 + 0x08), V27_2_MMIO_VA_BASE + 0x10_0000);
+        assert_eq!(read_u32(&hw, s9 + 0x20), 2);
+
+        /* Slot 31 (Sgx + 0xd04000, relative 0xd04000) resolves against sgx_pa. */
+        let s31 = V27_2_REGMAP_OFFSET + 31 * entry_sz;
+        assert_eq!(read_u64(&hw, s31), sgx_pa + 0xd0_4000);
+        assert_eq!(read_u64(&hw, s31 + 0x18), 0xd0_4000);
+        assert_eq!(read_u32(&hw, s31 + 0x20), 2);
+
+        /* T6020 maps Fender SRAM at sgx_sram_ptr (+0xfa0) and rejects too-small sgx_size. */
+        assert!(populate_v27_2_regmap(t6020, sgx_pa, 0x00d7_0000, None, &mut hw).is_err());
+        let next_t6020 = ok!(populate_v27_2_regmap(
+            t6020,
+            sgx_pa,
+            0x0200_0000,
+            None,
+            &mut hw
+        ));
+        let sram_va = read_u64(&hw, V27_2_SGX_SRAM_PTR_OFFSET);
+        assert!(sram_va >= V27_2_MMIO_VA_BASE);
+        assert_eq!(next_t6020, sram_va + 0x2_0000);
+    }
+
+    #[test]
+    fn test_v27_2_soft_f32_and_channels() {
+        use v27_2_root::{
+            encode_v27_2_submission_entry, init_v27_2_scheduler_context, put_v27_2_queue_header,
+            v27_2_channel_alloc_size, write_v27_2_channels, write_v27_2_flush_ring, SoftF32,
+            V27_2_CHANNEL_COUNT, V27_2_DIRECTORY_BYTES,
+        };
+
+        /* Exact IEEE-754 binary32 results with pure integer arithmetic (zero FPU). */
+        assert_eq!(SoftF32::from_u32(0).to_bits(), 0);
+        assert_eq!(SoftF32::from_u32(1).to_bits(), 0x3f80_0000);
+        assert_eq!(SoftF32::from_u32(100).to_bits(), 0x42c8_0000);
+        assert_eq!(SoftF32::from_u32(1000).to_bits(), 0x447a_0000);
+        assert_eq!(SoftF32::from_u32(65536).to_bits(), 0x4780_0000);
+        assert_eq!(SoftF32::from_i32(-220).to_bits(), 0xc35c_0000);
+        assert_eq!(
+            SoftF32::ONE
+                .sub(SoftF32::ONE.div(SoftF32::from_u32(4)))
+                .to_bits(),
+            0x3f40_0000 /* 0.75 */
+        );
+        assert_eq!(
+            SoftF32::from_u32(50)
+                .mul(SoftF32::HUNDRED)
+                .div(SoftF32::from_u32(200))
+                .to_bits(),
+            0x41c8_0000 /* 25.0 */
+        );
+        assert_eq!(
+            SoftF32::from_u32(10)
+                .div(SoftF32::THOUSAND)
+                .mul(SoftF32::from_u32(100))
+                .to_bits(),
+            0x3f80_0000 /* 1.0 */
+        );
+
+        /* Channel directory sizing and 13 TX + 4 RX encoding. */
+        let mut addrs = [0u64; V27_2_CHANNEL_COUNT];
+        for (i, slot) in addrs.iter_mut().enumerate() {
+            assert!(v27_2_channel_alloc_size(i).is_some());
+            *slot = 0xffff_ff80_1000_0000 + (i as u64) * 0x1_0000;
+        }
+        assert!(v27_2_channel_alloc_size(V27_2_CHANNEL_COUNT).is_none());
+
+        let mut dir = [0u8; V27_2_DIRECTORY_BYTES];
+        assert!(write_v27_2_channels(&mut dir, &addrs).is_ok());
+        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let rd32 = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        assert_eq!(rd64(&dir, 0x20), addrs[0]);
+        assert_eq!(rd64(&dir, 0x28), addrs[0] + 0x10);
+        assert_eq!(rd64(&dir, 0x30), addrs[0] + 0x20);
+        assert_eq!(rd64(&dir, 0x38), addrs[1]);
+        assert_eq!(rd64(&dir, 0x1c0), addrs[26]);
+        assert_eq!(rd64(&dir, 0x1f8), addrs[33]);
+
+        /* Submission entry, flush ring, scheduler context, and queue header. */
+        let sub = ok!(encode_v27_2_submission_entry(2, 0xffff_ff80_2000_0000, 1, 7, true));
+        assert_eq!(rd64(&sub, 8), 0xffff_ff80_2000_0000);
+        assert_eq!(rd32(&sub, 16), 2);
+        assert_eq!(sub[20], 1);
+        assert_eq!(sub[22], 7);
+        assert_eq!(sub[23], 1);
+        assert!(encode_v27_2_submission_entry(3, 0x1000, 1, 0, true).is_err());
+
+        let mut ctrl = [0u8; 0x100];
+        assert!(write_v27_2_flush_ring(&mut ctrl, 0x40, 0x4000, 0x4040).is_ok());
+        assert!(write_v27_2_flush_ring(&mut ctrl, 0x40, 0x4010, 0x4040).is_err());
+
+        let mut sctx = [0u8; 0x40];
+        assert!(init_v27_2_scheduler_context(&mut sctx, &v27_2_abi::LAYOUT_G14G).is_ok());
+        assert_eq!(sctx[v27_2_abi::LAYOUT_G14G.scheduler_marker], 0xff);
+        let mut qhdr = [0u8; 0x90];
+        assert!(put_v27_2_queue_header(
+            &mut qhdr,
+            &v27_2_abi::LAYOUT_G14X,
+            [0x1000, 0x2000, 0x3000, 0x4000, 0x5000],
+            2
+        )
+        .is_ok());
+        assert_eq!(rd64(&qhdr, v27_2_abi::LAYOUT_G14X.queue_scheduler), 0x5000);
+        assert_eq!(rd32(&qhdr, 0x30), 2);
+    }
+
+    #[test]
+    fn test_v27_2_root_builders_g13_g14g_g14x() {
+        use v27_2_root::{
+            lookup_v27_2_soc, populate_v27_2_control, populate_v27_2_controller,
+            populate_v27_2_directory, populate_v27_2_globals, populate_v27_2_hwdata,
+            populate_v27_2_power, populate_v27_2_root, SoftF32, V27_2BoardInput,
+            V27_2DirectoryAddrs, V27_2PState, V27_2PowerParams, V27_2RootAddrs,
+            V27_2_CHANNEL_COUNT, V27_2_DIRECTORY_BYTES, V27_2_POWER_BYTES,
+        };
+
+        let states = [
+            V27_2PState {
+                freq_hz: 396_000_000,
+                pwr_mw: 1000,
+                volt_mv: [600, 600, 0, 0],
+                volt_count: 2,
+                sram_mv: [750, 750, 0, 0],
+            },
+            V27_2PState {
+                freq_hz: 660_000_000,
+                pwr_mw: 3000,
+                volt_mv: [680, 680, 0, 0],
+                volt_count: 2,
+                sram_mv: [750, 750, 0, 0],
+            },
+            V27_2PState {
+                freq_hz: 1_398_000_000,
+                pwr_mw: 11000,
+                volt_mv: [980, 980, 0, 0],
+                volt_count: 2,
+                sram_mv: [980, 980, 0, 0],
+            },
+        ];
+        let pwr = V27_2PowerParams {
+            perf_states: &states,
+            perf_base_pstate: 1,
+            perf_max_pstate: 2,
+            min_sram_microvolt: 750_000,
+            max_power_mw: 11000,
+            max_freq_mhz: 1398,
+            power_sample_period: 1,
+            pwr_sample_period_aic_clks: 24_000,
+            pwr_controller_from_dt: true,
+            pwr_filter_time_constant: 20,
+            pwr_integral_gain: SoftF32::from_bits(0x3ca5_9586),
+            pwr_integral_min_clamp: -100,
+            pwr_proportional_gain: SoftF32::from_bits(0x40a9_0fdb),
+            pwr_min_duty_cycle: 40,
+            ppm_filter_time_constant_ms: 10,
+            ppm_ki: SoftF32::from_bits(0x3f00_0000),
+            ppm_kp: SoftF32::from_bits(0x3f80_0000),
+            perf_tgt_utilization: 80,
+            perf_boost_min_util: 90,
+            perf_boost_ce_step: 10,
+            perf_reset_iters: 4,
+            perf_filter_drop_threshold: 50,
+            perf_filter_time_constant: 8,
+            perf_filter_time_constant2: 16,
+            perf_integral_gain: SoftF32::from_bits(0x3f00_0000),
+            perf_integral_gain2: SoftF32::from_bits(0x3e80_0000),
+            perf_integral_min_clamp: -50,
+            perf_proportional_gain: SoftF32::from_bits(0x3f80_0000),
+            perf_proportional_gain2: SoftF32::from_bits(0x3f40_0000),
+            fast_die0_release_temp_cc: 8000,
+            fast_die0_integral_gain: SoftF32::from_bits(0x3f00_0000),
+            fast_die0_proportional_gain: SoftF32::from_bits(0x4000_0000),
+            avg_power_target_filter_tc: 4,
+            avg_power_filter_tc_ms: 10,
+            avg_power_ki_only: SoftF32::from_bits(0x3f00_0000),
+            avg_power_kp: SoftF32::from_bits(0x3f80_0000),
+            avg_power_min_duty_cycle: 40,
+            se_filter_time_constant: 4,
+            se_filter_time_constant_1: 8,
+            se_ki: SoftF32::from_bits(0x3f00_0000),
+            se_ki_1: SoftF32::from_bits(0x3e80_0000),
+            se_kp: SoftF32::from_bits(0x3f80_0000),
+            se_kp_1: SoftF32::from_bits(0x3f40_0000),
+            se_reset_criteria: 2,
+            power_zones: &[],
+            aux_cs: Some(&states),
+            aux_afr: Some(&states),
+        };
+
+        let rd32 = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+
+        for (chip_id, clusters, cores, wide, id18, expected_oas_mask) in [
+            (0x8103u32, 1u32, 8u32, 0xffu128, 0u32, 0x0000_00ff_ffff_c000u64),
+            (0x6000, 2, 16, 0xffffu128, 0, 0x0000_03ff_ffff_c000),
+            (0x8112, 1, 10, 0x3ffu128, 0, 0x0000_00ff_ffff_c000),
+            (0x6020, 2, 19, 0x7_ffffu128, 0x0112_2412, 0x0000_03ff_ffff_c000),
+        ] {
+            let soc = ok!(lookup_v27_2_soc(chip_id));
+            let hw_cfg = ok!(v27_2_hw::lookup_v27_2_hw(chip_id));
+            let layout = soc.layout;
+            let board = V27_2BoardInput {
+                soc,
+                hw_cfg,
+                sgx_base_pa: 0x2_0400_0000,
+                sgx_size: 0x0200_0000,
+                uat_ttb_base: 0x8_0000_0000,
+                gpu_rev_id: v27_2_root::GPU_REV_B1,
+                num_clusters: clusters,
+                num_frags: 8,
+                total_active_cores: cores,
+                core_mask_wide: wide,
+                id_unk18: id18,
+                copy_bytes: 0x10000,
+                has_sram_table: !soc.is_g13,
+                pwr: &pwr,
+            };
+
+            let mut hw: KVec<u8> = ok!(KVec::with_capacity(layout.hardware_bytes, GFP_KERNEL));
+            ok!(hw.resize(layout.hardware_bytes, 0, GFP_KERNEL));
+            assert!(populate_v27_2_hwdata(&board, None, &mut hw).is_ok());
+            assert_eq!(rd32(&hw, v27_2_root::HW_CHIP_ID_OFF), chip_id);
+            assert_eq!(rd32(&hw, 0x10dc), cores);
+            assert_eq!(rd32(&hw, 0x10e0), 2);
+            /* T6020 B1 normalizes to B0; G14G keeps B1. */
+            if layout.wide_core_mask {
+                assert_eq!(rd32(&hw, 0x10d8), v27_2_root::GPU_REV_B0);
+            } else {
+                assert_eq!(rd32(&hw, 0x10d8), v27_2_root::GPU_REV_B1);
+            }
+            /* #6047 progress monitor word enabled on G14G/G14X. */
+            if !soc.is_g13 {
+                assert_eq!(rd32(&hw, ok!(layout.hardware_at(0x277e))), 1);
+            }
+
+            let mut ctrl_buf: KVec<u8> =
+                ok!(KVec::with_capacity(layout.controller_bytes, GFP_KERNEL));
+            ok!(ctrl_buf.resize(layout.controller_bytes, 0, GFP_KERNEL));
+            assert!(populate_v27_2_controller(&board, 0xffff_ff80_0100_0080, &mut ctrl_buf).is_ok());
+
+            let mut glob: KVec<u8> = ok!(KVec::with_capacity(layout.globals_bytes, GFP_KERNEL));
+            ok!(glob.resize(layout.globals_bytes, 0, GFP_KERNEL));
+            assert!(populate_v27_2_globals(&board, &mut glob).is_ok());
+            /* #6047 compute watchdog words (0x9c8=750, 0x9cc=800). */
+            assert_eq!(rd32(&glob, ok!(layout.globals_at(0x9c8))), 750);
+            assert_eq!(rd32(&glob, ok!(layout.globals_at(0x9cc))), 800);
+
+            let mut power_buf: KVec<u8> =
+                ok!(KVec::with_capacity(V27_2_POWER_BYTES, GFP_KERNEL));
+            ok!(power_buf.resize(V27_2_POWER_BYTES, 0, GFP_KERNEL));
+            assert!(populate_v27_2_power(&board, &ctrl_buf, &mut power_buf).is_ok());
+            assert_eq!(rd32(&power_buf, 0x12c), pwr.max_power_mw);
+
+            let mut fw_ctrl: KVec<u8> = ok!(KVec::with_capacity(layout.control_bytes, GFP_KERNEL));
+            ok!(fw_ctrl.resize(layout.control_bytes, 0, GFP_KERNEL));
+            assert!(populate_v27_2_control(
+                layout,
+                0xffff_ff80_0200_0000,
+                0xffff_ff80_0200_0040,
+                &mut fw_ctrl
+            )
+            .is_ok());
+            assert_eq!(rd32(&fw_ctrl, layout.install_request), 1);
+
+            let mut chans = [0u64; V27_2_CHANNEL_COUNT];
+            for (i, c) in chans.iter_mut().enumerate() {
+                *c = 0xffff_ff80_0300_0000 + (i as u64) * 0x1_0000;
+            }
+            let mut dir = [0u8; V27_2_DIRECTORY_BYTES];
+            let daddrs = V27_2DirectoryAddrs {
+                channels: chans,
+                hardware_va: 0xffff_ff80_0400_0000,
+                record_vas: [
+                    0xffff_ff80_0410_0000,
+                    0xffff_ff80_0420_0000,
+                    0xffff_ff80_0430_0000,
+                    0xffff_ff80_0440_0000,
+                    0xffff_ff80_0450_0000,
+                ],
+                controller_va: 0xffff_ff80_0460_0000,
+                ids_va: 0xffff_ff80_0470_0000,
+                pb_descriptor_va: 0xffff_ff80_0480_0000,
+                buffer_mgr_ctl_low_va: 0x70_0000_0000,
+                buffer_mgr_ctl_high_va: 0xffff_ff80_0490_0000,
+                log_payloads_va: 0xffff_ff80_04a0_0000,
+            };
+            assert!(populate_v27_2_directory(layout, &daddrs, &mut dir).is_ok());
+            assert_eq!(dir[layout.directory_marker], 0xff);
+            assert_eq!(rd64(&dir, layout.controller_pointer), daddrs.controller_va);
+
+            let mut root = [0u8; 0x100];
+            let raddrs = V27_2RootAddrs {
+                boot_page_va: 0xffff_ff80_0500_0000,
+                directory_va: 0xffff_ff80_0510_0000,
+                globals_va: 0xffff_ff80_0520_0000,
+                status_va: 0xffff_ff80_0530_0000,
+                control_va: 0xffff_ff80_0540_0000,
+                power_va: 0xffff_ff80_0550_0000,
+                extra_va: 0xffff_ff80_0560_0000,
+            };
+            assert!(populate_v27_2_root(hw_cfg, layout, &raddrs, &mut root).is_ok());
+            assert_eq!(rd64(&root, 0), layout.firmware_word);
+            assert_eq!(u16::from_le_bytes([root[0x38], root[0x39]]), 8);
+            assert_eq!(rd64(&root, 0x44), expected_oas_mask);
+            assert_eq!(rd64(&root, 0xa8), raddrs.status_va);
+            assert_eq!(rd64(&root, 0xc0), raddrs.extra_va);
+        }
+    }
+
+    #[test]
+    fn test_tier3_chip_specs_and_dt_sram() {
+        for (id, oas) in [
+            (0x8103u32, 40u32),
+            (0x6000, 42),
+            (0x6001, 42),
+            (0x8112, 40),
+            (0x6020, 42),
+            (0x6021, 42),
+        ] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(spec.is_tier3());
+            assert!(!spec.is_classic());
+            assert!(spec.is_classic_or_tier3());
+            assert_eq!((spec.uat_ias_bits, spec.uat_oas_bits), (39, oas));
+            assert_eq!(spec.uat_l1_entries(), 8);
+            assert_eq!(spec.hal_gen, 100);
+            assert_eq!(spec.max_tile_buffer_bytes, 32768);
+            let lim = ring::RenderLimits::of(spec);
+            assert!(lim.classic);
+            assert!(!lim.samples8);
+            assert_eq!(lim.ray, rt::Tier::None);
+            assert!(!lim.render_ray);
+        }
+
+        /* Verify loader adt-perf-states-sram parsing and validation. */
+        let mut states = [
+            v27_2_root::V27_2PState {
+                freq_hz: 396_000_000,
+                pwr_mw: 1000,
+                volt_mv: [600, 0, 0, 0],
+                volt_count: 1,
+                sram_mv: [0; 4],
+            },
+            v27_2_root::V27_2PState {
+                freq_hz: 1_398_000_000,
+                pwr_mw: 11000,
+                volt_mv: [980, 0, 0, 0],
+                volt_count: 1,
+                sram_mv: [0; 4],
+            },
+        ];
+        let mut raw = [0u8; 16];
+        raw[0..4].copy_from_slice(&396_000_000u32.to_le_bytes());
+        raw[4..8].copy_from_slice(&780u32.to_le_bytes());
+        raw[8..12].copy_from_slice(&1_398_000_000u32.to_le_bytes());
+        raw[12..16].copy_from_slice(&990u32.to_le_bytes());
+        assert_eq!(
+            ok!(v27_2_dt::apply_adt_sram_table(&raw, &mut states, 750)),
+            true
+        );
+        assert_eq!(states[0].sram_mv[0], 780);
+        assert_eq!(states[1].sram_mv[0], 990);
+        /* Frequency mismatch rejects table. */
+        raw[0..4].copy_from_slice(&400_000_000u32.to_le_bytes());
+        assert!(v27_2_dt::apply_adt_sram_table(&raw, &mut states, 750).is_err());
+    }
+
+    #[test]
+    fn test_tier3_queue_drop_and_shutdown_guards() {
+        /* Tier 3 has no deferred backlog; publish_backlog() must observe Next::Idle so
+         * Queue::drop terminates. */
+        assert!(queue::tier3_empty_backlog_terminates());
+
+        /* Shutdown must never touch G17-only SGX_G17_GATING_CTRL on Tier 3, Classic, or M5. */
+        for id in [0x8103u32, 0x6000, 0x6001, 0x8112, 0x6020, 0x6021, 0x6030, 0x8132, 0x6040, 0x6050] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(!fw::shutdown_writes_g17_gating(spec));
+        }
+        let g17p = ok!(chip::lookup_by_id(0x8140));
+        assert!(fw::shutdown_writes_g17_gating(g17p));
+        assert!(fw::shutdown_writes_g17_gating(chip::select_sksm_for_fw(g17p, [27, 2, 0])));
+
+        /* Atomic 2-command push (barrier+fragment or initbuf+vertex) rejects when only
+         * 1 slot is free. */
+        assert_eq!(
+            v27_2_abi::queue_head(128, 126, 0, 2),
+            Err(v27_2_abi::QueueError::Full)
+        );
+        assert_eq!(v27_2_abi::queue_head(128, 125, 0, 2), Ok(127));
+        assert_eq!(v27_2_abi::queue_head(128, 127, 2, 2), Ok(1));
+    }
+
+    #[test]
+    fn test_tier3_lower_ttb0_and_isolation() {
+        /* Compute preempt and render client buffers must sit in lower 39-bit TTB0 L1[7]
+         * above VM_END_39BIT, non-overlapping, and with hardware flag bits 50 & 63 clear. */
+        let ranges: [(u64, u64); 5] = [
+            (v27_2_rt::TIER3_COMP_PREEMPT_LOWER_BASE, 0x10_0000),
+            (v27_2_rt::TIER3_RENDER_SCENE_SCRATCH_VA, 0x20_0000),
+            (v27_2_rt::TIER3_RENDER_TPC_VA, 0x10_0000),
+            (v27_2_rt::TIER3_RENDER_TILEMAP_VA, 0x40_0000),
+            (v27_2_rt::TIER3_RENDER_AUX_FB_VA, 0x8000),
+        ];
+        for &(base, size) in &ranges {
+            assert!(base >= v27_2_rt::TIER3_TVB_LOWER_BASE + 0x400_0000);
+            assert!(base + size < 0x80_0000_0000);
+            assert_eq!(base & (1u64 << 63), 0);
+            assert_eq!(base & (1u64 << 50), 0);
+        }
+        for i in 0..ranges.len() {
+            for j in (i + 1)..ranges.len() {
+                assert!(
+                    ranges[i].0 + ranges[i].1 <= ranges[j].0
+                        || ranges[j].0 + ranges[j].1 <= ranges[i].0
+                );
+            }
+        }
+
+        // Only Classic G15/G16 leave user TTB1 empty. Check every board variant.
+        for spec in &chip::CHIPS {
+            assert_eq!(spec.shares_kernel_ttb1(), !spec.is_classic());
+        }
+    }
+
+    #[test]
+    fn test_tier3_fw_private_pte_policy() {
+        let priv_pte = v27_2_rt::tier3_fw_pte(v27_2_rt::Tier3FwPteKind::Private);
+        let shared_pte = v27_2_rt::tier3_fw_pte(v27_2_rt::Tier3FwPteKind::Shared);
+        eqs!(
+            priv_pte => uat::PTE_FW_CACHED_RW,
+            shared_pte => uat::PTE_FW_SHARED_RW
+        );
+        /* Private firmware structures must be ASC-cached (attr index 0) so ARM64
+         * atomics on controller/private state do not fault with DFSC 0x35. */
+        assert_ne!(priv_pte, shared_pte);
+        eqs!((priv_pte >> 2) & 0x7 => 0);
+        eqs!((shared_pte >> 2) & 0x7 => 2);
     }
 
     #[test]
@@ -11092,6 +12015,22 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_gating_idle_action() {
+        let freq = 24_000_000u64;
+        let ms = |n: u64| n * (freq / 1000);
+        eqs!(
+            fw::m5_gating_idle_action(true, ms(100), ms(0), freq) => fw::M5GatingIdleAction::Rearm(16),
+            fw::m5_gating_idle_action(false, ms(10), ms(0), freq) => fw::M5GatingIdleAction::Rearm(7),
+            fw::m5_gating_idle_action(false, ms(15), ms(0), freq) => fw::M5GatingIdleAction::Rearm(2),
+            fw::m5_gating_idle_action(false, ms(16), ms(0), freq) => fw::M5GatingIdleAction::Release,
+            fw::m5_gating_idle_action(false, ms(50), ms(0), freq) => fw::M5GatingIdleAction::Release,
+            fw::m5_gating_idle_action(false, ms(10).wrapping_sub(1), u64::MAX, freq) => fw::M5GatingIdleAction::Rearm(7),
+            fw::m5_gating_idle_action(false, ms(16).wrapping_sub(1), u64::MAX, freq) => fw::M5GatingIdleAction::Release,
+            fw::m5_gating_idle_action(false, 0, 0, 0) => fw::M5GatingIdleAction::Release,
+        );
+    }
+
+    #[test]
     fn test_idle_fl_slot_state_machine() {
         use fw::{IdleFlClaim, IdleFlEntry, IdleFlSlot, IdleFlTable};
         let (j813, j704) = (chip::select_t8142(false), chip::select_t8142(true));
@@ -11174,5 +12113,309 @@ mod tests {
         eqs!(tbl.slot(1) => IdleFlSlot::Inactive);
         tbl.clear_all();
         eqs!(tbl.slot(5) => IdleFlSlot::Inactive);
+    }
+
+    #[test]
+    fn test_t8152_g18g_spec_and_27_2_initdata() {
+        let g18 = ok!(chip::lookup_by_id(0x8152));
+        checks!(
+            g18.is_hal400(), g18.is_m5_family(), g18.is_j813_forms(),
+            g18.has_flag(chip::CHIP_F_PSD_POWER),
+            g18.firmware_cross_waits(), g18.firmware_render_cross_waits(),
+            fw::sksm_j813_defer_eps(g18),
+            !fw::sksm_idle_render_freelist_release(g18),
+            core::ptr::eq(ok!(g18.m5), &chip::M5_J873),
+        );
+        eqs!(
+            (g18.chip_id, g18.gpu_variant, g18.hal_gen) => (0x8152, 0x47, 400),
+            (g18.render_pairs(), g18.compute_channels()) => (1, 1),
+            chip::M5_J873.operand.bank => 0x18400,
+            chip::M5_J873.operand.tail => 0x31800,
+            chip::M5_J873.operand.size => 0x34000,
+            chip::J873_STATE_MHZ[1] => 502,
+            chip::J873_STATE_MHZ[13] => 1735,
+            abi::root_version_word(g18, &abi::PROFILE_HAL300_27_0) => abi::ROOT_VER_COMMON26_27_0,
+            abi::root_version_word(g18, &abi::PROFILE_HAL300_27_2) => abi::ROOT_VER_COMMON26_27_2,
+            fw::sksm_power_assert_tally_off_for(g18) => 0x0e75,
+            fw::sksm_gating_clear_stage(g18) => fw::SksmGatingClear::None,
+            abi::parse_g18g_firmware_profile(b"G18G-RTKit-3514.41.1.release\0")
+                .map(|p| p.abi_id) => Some(abi::FwAbiId::V27_2),
+            abi::parse_g18g_firmware_profile(b"G18G-RTKit-3514.0.15.release")
+                .map(|p| p.abi_id) => Some(abi::FwAbiId::V27_0),
+            abi::parse_g18g_firmware_profile(b"G18G-RTKit-9999.0.0.release")
+                .map(|p| p.abi_id) => None,
+            abi::parse_g18g_firmware_profile(b"").map(|p| p.abi_id) => None,
+        );
+
+        use core::ptr::null_mut as nul;
+        let opp = chip::OppTable::load(nul(), false, 720);
+        let mut topo = chip::Topology::discover(g18, nul(), 0, true);
+        topo.num_clusters_total = 2;
+        topo.num_cores_per_cluster = 6;
+        topo.num_cores_total = 12;
+        topo.core_masks[0] = 0x3f;
+        topo.core_masks[1] = 0x3f;
+        let (bva, pva, ra_va, ks_va) = (
+            0xffff_fc20_0100_0000u64, 0xffff_fc20_0200_0000u64,
+            0xffff_fc20_0300_0000u64, 0xffff_fc20_0400_0000u64,
+        );
+        let mk = |v: &mut KVVec<u8>, gpu_va: u64| initdata::FwBuf {
+            cpu: v.as_mut_ptr(), pages_ptr: core::ptr::null(), nr_pages: 0, gpu_va, size: v.len(),
+        };
+        let empty = initdata::FwBuf::empty;
+        let va = |gpu_va| initdata::FwBuf { gpu_va, ..empty() };
+        let run_bundle = |prof: &'static abi::AbiProfile| {
+            let (mut root, mut reg_a, mut bundle, mut priv_c, mut policy) = (
+                wire_buf(0xc000), wire_buf(0x4000), wire_buf(0x3_4000),
+                wire_buf(0x18_0000), wire_buf(0x4000),
+            );
+            initdata::populate_mmio_regmap(g18, 0x5_8000_0000, None, &mut bundle);
+            let mut data = initdata::InitData {
+                profile: prof, root: mk(&mut root, 0xffff_fc20_0000_0000),
+                region_a: mk(&mut reg_a, ra_va), fwctl: va(0xffff_fc20_0011_8000),
+                log_buf: empty(), bundle: mk(&mut bundle, bva), priv_cluster: mk(&mut priv_c, pva),
+                hwdata_b: empty(), policy: mk(&mut policy, 0xffff_fc20_0500_0000),
+                qos: va(0xffff_fc20_0051_0000), zero_page: va(0xffff_fc20_0052_0000),
+                pb_desc: empty(), page_pool_desc: empty(), comp_ring0: va(0xffff_fc20_0600_0000),
+                comp_ring1: empty(), lower_uma: va(ks_va), lower_param: empty(),
+                pri_ctrl_state: nul(), sec_ctrl_state: nul(), pri_devctl_ring: nul(),
+                sec_devctl_ring: nul(), event_state: nul(), event_ring: nul(),
+                sec_event_state: nul(), sec_event_ring: nul(), work_states: [nul(); 12],
+                work_rings: [nul(); 12], ready_ctrl_word: nul(), pri_devctl_prod: 0,
+            };
+            initdata::populate_sksm_bundle(g18, &topo, None, &opp, &mut data);
+            (root, bundle, priv_c, policy)
+        };
+        let (r2, b2, p2, c2) = run_bundle(&abi::PROFILE_HAL300_27_2);
+        check_words!(rd64, &r2;
+            0x00 => abi::ROOT_VER_COMMON26_27_2,
+            0x18 => bva + 0x1f540, 0xa8 => pva + 0x00f180,
+            0x8018 => bva + 0x23a00, 0x80a8 => pva + 0x0c3440,
+            0x80b8 => pva + 0x00ea80, 0x80c0 => pva + 0x177740,
+        );
+        let regmap_off = 0x640usize;
+        let reg_stride = 0x28usize;
+        check_words!(rd64, &b2;
+            regmap_off => 0x3_0101_4000,
+            regmap_off + 3 * reg_stride => 0x2_2010_4000,
+            regmap_off + 17 * reg_stride => 0x5_8000_0000,
+            regmap_off + 41 * reg_stride => 0,
+            regmap_off + 41 * reg_stride + 0x10 => 0,
+            0x2734 => 0x70_0184_8000,
+            0x27d4 => 0,
+        );
+        check_words!(rd32, &b2;
+            regmap_off + 2 * reg_stride + 0x20 => 2,
+            0x10a8 => 1,
+            0x19e8 => chip::J873_RELATIVE_POWER[0][1],
+            0x1a2c => chip::J873_PERF_RELATIVE_B[2],
+            0x2714 => 0x96,
+            0x2724 => 0,
+            0x5380 + 0x2f28 => 0,
+            0x5380 + 0x22b4 => 1735,
+        );
+        check_words!(rd16, &b2; 0x281c => 1, 0x281e => 1);
+        check_words!(rd32, &p2; 0x00ea80 + 0x5b8 => 0, 0x00ea80 + 0x6cc => 1);
+        check_words!(rd32, &c2; 0x030 => 0, 0x9ac => 0x232);
+        let (r0, b0, p0, _) = run_bundle(&abi::PROFILE_HAL300_27_0);
+        check_words!(rd64, &r0;
+            0x00 => abi::ROOT_VER_COMMON26_27_0,
+            0x18 => bva + 0x1f4c0, 0x8018 => bva + 0x23980,
+        );
+        check_words!(rd32, &b0; 0x2724 => 0, 0x5380 + 0x22b4 => 1735);
+        check_words!(rd32, &p0; 0x00ea80 + 0x6c4 => 1);
+    }
+
+    #[test]
+    fn test_t8152_hal400_execution_and_uma() {
+        let g18 = ok!(chip::lookup_by_id(0x8152));
+        checks!(g18.has_sksm_gtp_slices());
+        eqs!(queue::sksm_render_doorbell_dm(true, !g18.is_hal400()) => 2);
+
+        /* HAL400 UMA plan: valid 12-USC geometry + strict EINVAL on unsupported USC counts. */
+        let plan = ok!(hal400::UmaPlan::for_uscs(12));
+        eqs!(
+            plan.dir_stride => 0x15_8000,
+            plan.dir_bytes => 0x102_0000,
+            plan.dir_resv => 0x102_4000,
+            plan.dir_gpu_off => 0x3c00,
+            plan.init_pages => 13,
+            plan.block_count => 2048,
+            plan.block_list_off => 0x102_4000,
+            plan.table_bytes => 0x110_0000,
+            plan.page_offset(0) => Some(0),
+            plan.page_offset(12) => Some(0x102_0000),
+            plan.page_offset(13) => None,
+        );
+        checks!(
+            hal400::UmaPlan::for_uscs(0).is_err(),
+            hal400::UmaPlan::for_uscs(129).is_err(),
+            queue::SksmPoolLayout::g18_with_blocks(true, 0x82_0000_0000, 24, 0).is_err(),
+            queue::SksmPoolLayout::g18_with_blocks(true, 0x82_0000_0000, 24, 129).is_err(),
+            queue::SksmPoolLayout::g18_with_blocks(true, 0x82_0000_0000, 0, 12).is_err(),
+            resources::PoolGeometry::g18(24, 0).is_err(),
+            resources::PoolGeometry::g18(0, 12).is_err(),
+            queue::SksmComputeLayout::new_for_spec(true, false, true, 2, 0, 0).is_err(),
+        );
+
+        let g18_geom = ok!(resources::PoolGeometry::g18(hal400::DEFAULT_RENDER_BLOCKS, 12));
+        let g18_pool = ok!(queue::SksmPoolLayout::g18_with_blocks(
+            true, 0x82_0000_0000, hal400::DEFAULT_RENDER_BLOCKS, 12,
+        ));
+        eqs!(ok!(g18_geom.backing_bytes()) => g18_pool.total);
+
+        let sma = hal400::sma_masks_from_topology(&[0x3f, 0x3f], 2, 6);
+        eqs!(
+            sma => [0x003f_003f, 0, 0, 0],
+            hal400::sma_masks_from_topology(&[0x1f, 0x1f], 2, 5) => [0x001f_001f, 0, 0, 0],
+            hal400::encode_uma_block_slot(0x82_0110_0000, 0) => Some(0x8_2011),
+            hal400::encode_uma_block_slot(0x82_0110_4000, 0) => None,
+            hal400::encode_uma_block_slot(0, 0) => None,
+            hal400::encode_uma_block_slot(1u64 << 42, 0) => None,
+        );
+
+        let mut pstate = hal400::encode_pool_ctrl(&hal400::PoolCtrl {
+            stats_id: 1, grow_eng: 2, prio: 2,
+            dir_gva: 0x82_0000_3c00, dir_stride: 0x15_8000,
+            chunks: hal400::RENDER_CHUNK_COUNTERS,
+            list_gva: 0x82_0102_4000, blocks: 24, units_64k: 16,
+            sma_mode: 0, preempt_gva: 0xffff_fc20_0800_0000, preempt_val: 0,
+            is_compute: false, policy: 1,
+        });
+        check_words!(rd32, &pstate;
+            0x08 => u32::MAX, 0x0c => 2, 0x10 => 2, 0x44 => 1451, 0x48 => 0,
+            0x54 => 24, 0x58 => 16, 0x98 => 0, 0x9c => 1,
+        );
+        check_words!(rd64, &pstate;
+            0x00 => 1, 0x14 => 0x82_0000_3c00, 0x1c => 0x15_8000,
+            0x4c => 0x82_0102_4000, 0x88 => 0xffff_fc20_0800_0000,
+        );
+        abi::put_u32(&mut pstate, 0x08, 3);
+        let prefix: [u8; hal400::UMA_STATE_PREFIX_BYTES] =
+            ok!(pstate[..hal400::UMA_STATE_PREFIX_BYTES].try_into());
+        let desc = hal400::pack_uma_desc(&prefix, sma);
+        eqs!(
+            desc[0] => ((0x15_8000u64 << 40) & 0xfffc_0000_0000_0000) | (0x82_0000_3c00u64 >> 10),
+            desc[3] => 0x003f_003f, desc[4] => 0, desc[5] => 0, desc[6] => 0,
+            desc[10] => (16u64 << 44) | (0x82_0102_4000u64 >> 6),
+            desc[11] => 24,
+        );
+
+        checks!(
+            hal400::pb_row_va_valid(queue::SKSM_RENDER_COMPACT_BASE),
+            !hal400::pb_row_va_valid(0x0f_ffff_ff80),
+            !hal400::pb_row_va_valid(0x80_0000_0000),
+            !hal400::pb_row_va_valid(queue::SKSM_RENDER_COMPACT_BASE + 0x40),
+        );
+        let pb_va = queue::SKSM_RENDER_COMPACT_BASE + 0x2000;
+        let pb_row = [
+            (((pb_va & 0xf_ffff_ffff) >> 4) as u32) | 1,
+            (((((pb_va >> 36) - 1) as u32) & 0x7) << 28) | 0x0400_0000,
+            0, 0,
+        ];
+        eqs!(hal400::pb_row_decode_va(pb_row) => pb_va);
+
+        /* Tag-15 ChannelForm::M6 record layout (+0x6e/+0x72 extension, PB at +0x7a). */
+        let mut cfg_m6 = [0u8; 0xc0];
+        cmd::encode_sksm_queue_config_for(
+            &mut cfg_m6, 0x81_0000_0000, 0xffff_fc20_0001_0000, 9, true, 2, 0, 2, 3,
+            0xffff_fc20_0002_0000, 1, 129, 0xffff_fc20_0003_0000, 0, true, 42,
+            0xffff_fc20_0004_0000, 7, 2, 10, None, true, true,
+        );
+        check_words!(rd32, &cfg_m6; 0x00 => 0x0f, 0x6e => 0, 0x8a => 2, 0x8e => 10);
+        check_words!(rd64, &cfg_m6; 0x72 => 0, 0x7a => 0xffff_fc20_0004_0000, 0x82 => 7);
+
+        /* HAL400 compute command (0x1020 B) + kick entry (+0x138 event mask & exact ckpt0). */
+        let mut cd = kbuf!(hal400::COMPUTE_CMD_BYTES);
+        let cargs = cmd::SksmComputeArgs {
+            num_clusters: 2, kick_count: 1, j813: true, ..compute_args()
+        };
+        let ckpt = cmd::encode_sksm_compute_m5_for(&mut cd, &cargs, true, 6);
+        eqs!(ckpt => 36, rd16(&cd, 0x018) => 36, rd16(&cd, 0x01a) => 38, rd16(&cd, 0xe68) => 4);
+        let reg_val = |d: &[u8], base: usize, count: usize, reg: u32| {
+            (0..count).map(|i| base + i * 12)
+                .find(|&o| rd32(d, o) == reg).map(|o| rd64(d, o + 4))
+        };
+        let n_main = rd16(&cd, 0x748) as usize;
+        eqs!(
+            reg_val(&cd, 0x40, n_main, 0xa5e1) => Some(hal400::DEFAULT_RESOURCE_WORD),
+            reg_val(&cd, 0x40, n_main, 0xa111) => Some(0xffff_0000_0000),
+            reg_val(&cd, 0x40, n_main, 0x11209) => Some(0x0000_0001_0000_0001),
+            reg_val(&cd, 0x40, n_main, 0x10241) => Some(u64::from(cargs.free_list_slot)),
+            reg_val(&cd, 0x40, n_main, 0xa611) => Some(0),
+            reg_val(&cd, 0x40, n_main, 0x10229)
+                => Some(((cargs.operand_gva + 2 * 0x18400) & 0x7ff_ffff_ffc0) | (1u64 << 60)),
+            reg_val(&cd, 0x40, n_main, 0x107a1) => Some(0x00ff_0000),
+        );
+        check_words!(rd64, &cd; 0xfb5 => cargs.free_list_control_va, 0x1006 => 0x00ff_0000);
+        eqs!(cd[0xfb4] => 1);
+        let mut ke = [0u8; 0x200];
+        cmd::encode_sksm_kick_entry_g18(
+            &mut ke, 11, 2, 2, 1, &[], 0xffff_fc20_0010_0000, 0x80_0404_0000,
+            0xffff_fc20_0020_0000, 0, 5, false, false, ckpt,
+        );
+        check_words!(rd64, &ke; 0x130 => 0, 0x138 => 1u64 << 5, 0x180 => 1);
+        eqs!((rd64(&ke, 0x150) >> 43) => 36);
+
+        /* HAL400 deflake (+0x2c00 viewport) + TA (0x980) / 3D (0x2240) render encoders. */
+        let mut deflake = wire_buf(hal400::DEFLAKE_BYTES);
+        deflake[0] = 0x5a;
+        checks!(
+            hal400::write_deflake_viewport(&mut deflake, 256, 256, true),
+            deflake[0] == 0,
+            !hal400::write_deflake_viewport(&mut deflake, 20000, 256, false),
+            !hal400::write_deflake_viewport(&mut deflake, 0, 256, false),
+        );
+        check_words!(rd32, &deflake; 0x2c00 => 0x3000, 0x2c04 => 0x8000_0007, 0x2c08 => 7);
+        deflake[0] = 0xa5;
+        checks!(
+            hal400::write_deflake_viewport(&mut deflake, 128, 64, false),
+            deflake[0] == 0xa5,
+        );
+        check_words!(rd32, &deflake; 0x2c04 => 0x8000_0003, 0x2c08 => 1);
+
+        let rpkt = uapi::drm_aurora_pkt_render {
+            width_px: 256, height_px: 256, layers: 1, samples: 4,
+            utile_width_px: 32, utile_height_px: 16, sample_size_bytes: 8,
+            vdm_ctrl_stream_base: 0x10_1000_0000, isp_scissor_base: 0x10_1000_1000,
+            depth_base: 0x10_2000_0000, depth_comp_base: 0x10_2100_0000,
+            stencil_base: 0x10_2200_0000, stencil_comp_base: 0x10_2300_0000,
+            ..Default::default()
+        };
+        let (mut ta, mut fs) = (kbuf!(0x1000), kbuf!(0x3000));
+        let rargs = cmd::SksmRenderArgs { num_clusters: 2, j813: true, ..render_args(&rpkt) };
+        let (ta_rce, fs_rce) = cmd::encode_sksm_render_m5_for(&mut ta, &mut fs, &rargs, true);
+        eqs!(
+            ta_rce[0] => Some((0x060, 88)),
+            fs_rce => [Some((0x0a0, 88)), Some((0x7c0, 17)), Some((0xee0, 24)), Some((0x1600, 12))],
+        );
+        let ta_regs = descriptor_regs(&ta, 0x60, rd16(&ta, 0x768) as usize);
+        let fs_regs = descriptor_regs(&fs, 0xa0, rd32(&fs, 0x7a8) as usize);
+        let load_regs = descriptor_regs(&fs, 0x1600, rd32(&fs, 0x1d08) as usize);
+        let store_regs = descriptor_regs(&fs, 0x7c0, rd32(&fs, 0xec8) as usize);
+        let store_mask: u64 = (1 << 19) | (1 << 6) | (1 << 18) | (1 << 8);
+        let load_mask: u64 = (1 << 15) | (1 << 2) | (1 << 14);
+        let msaa4_rw = hal400::MSAA4_FRAGMENT_RESOURCE_WORD;
+        checks!(
+            ta_regs.len() == 91, fs_regs.len() == 92,
+            ta_regs.iter().any(|&(r, v)| r == 0xa5e9 && v == hal400::DEFAULT_RESOURCE_WORD),
+            ta_regs.iter().any(|&(r, v)| r == 0x10121 && (v & 0x200) != 0),
+            ta_regs.iter().any(|&(r, _)| r == 0x1c041),
+            ta_regs.iter().any(|&(r, v)| r == 0x0a619 && v == 0),
+            fs_regs.first() == Some(&(0x8139, 1)),
+            fs_regs.iter().any(|&(r, v)| r == 0xa5f1 && v == msaa4_rw),
+            fs_regs.iter().any(|&(r, v)| r == 0x10791 && v == 0x2000_00ff_03ef),
+            fs_regs.iter().any(|&(r, v)| r == 0x160a8 && v == 0),
+            fs_regs.iter().any(|&(r, v)| r == 0x160a8 && v == 0x20),
+            fs_regs.iter().any(|&(r, v)| r == 0x0a621 && v == 0),
+            store_regs.iter().any(|&(r, v)| r == 0x15319 && (v & store_mask) == store_mask),
+            load_regs.iter().any(|&(r, v)| r == 0x15319 && (v & load_mask) == load_mask),
+            load_regs.iter().any(|&(r, v)| r == 0x10039 && (v & (1 << 16)) != 0),
+        );
+        check_words!(rd64, &ta; 0x92e => rargs.fl_ctrl_va);
+        check_words!(rd64, &fs; 0x21c8 => rargs.fl_ctrl_va);
+        check_words!(rd32, &ta; 0x892 => 1);
+        check_words!(rd32, &fs; 0x21f9 => 1);
+        eqs!(fs[0x21fd] => 1);
     }
 }

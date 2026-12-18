@@ -200,13 +200,19 @@
 		iommus = <&sio_dart 1>;
 	};
 
-	pwm0: pwm@235040000 {
-		compatible = "apple,t8103-pwm", "apple,pwm";
+	/*
+	 * The FPWM0 instance, next to the keyboard backlight's FPWM1. No board
+	 * wires it to a consumer; bind it to pwm-apple so ps_fpwm0 completes
+	 * sync_state() and stays runtime-suspended.
+	 */
+	fpwm0: pwm@235040000 {
+		compatible = "apple,t8103-fpwm", "apple,s5l-fpwm";
 		reg = <0x2 0x35040000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 632 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_fpwm0>;
-		status = "disabled";
+		clocks = <&clkref>;
+		#pwm-cells = <2>;
 	};
 
 	spi4: spi@235110000 {
@@ -714,6 +720,29 @@
 
 	soc_events: event-log@23b700000 {
 		compatible = "apple,t8103-event-log", "apple,soc-event-log";
+		/* The PMGR clock-mux block's source: its first access after a wake latches it. */
+		apple,wake-latched-sources = <2>;
+		/* ADT /arm-io/event-log-handler event-logs: <line reg offset> */
+		apple,event-logs = <0 0 0x5c0a4>,
+			<0 0 0x6a000>,
+			<1 1 0x5c308>,
+			<1 1 0x30048>,
+			<1 1 0x6c804>,
+			<2 2 0x28000>,
+			<2 2 0x6c004>,
+			<3 3 0x7c000>,
+			<4 4 0x3ff0>,
+			<5 5 0x3ff0>,
+			<6 6 0x3ff0>,
+			<7 7 0x3ff0>,
+			<8 8 0xff0>,
+			<9 9 0xff0>,
+			<10 10 0xff0>,
+			<11 11 0xff0>,
+			<12 12 0xff0>,
+			<13 13 0xff0>,
+			<14 14 0xff0>,
+			<15 15 0x1800>;
 		reg = <0x2 0x3b700000 0x0 0x8c000>,
 		      <0x2 0x3d280000 0x0 0x74000>,
 		      <0x2 0x3b000000 0x0 0x70000>,
@@ -816,12 +845,11 @@
 };
 
 / {
-	/* Keep disabled: no clock driver yet; consumers like scaler0 would defer. */
 	peripheral_clocks: clock-controller {
 		compatible = "apple,t8103-pmgr-clocks", "apple,pmgr-clocks";
 		#clock-cells = <1>;
 		apple,pmgr = <&pmgr>;
-		status = "disabled";
+		status = "okay";
 	};
 };
 

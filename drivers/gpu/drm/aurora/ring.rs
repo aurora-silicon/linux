@@ -131,9 +131,13 @@ impl RenderLimits {
                 } else {
                     0
                 };
-                (RENDER_FLAGS | clustering, AS_BUILD | NO_QUERY_ACCESS)
+                /* Mesh output and RT AS builds start at generation 15 (none on G13/G14,
+                 * linux#5972; g16/command.rs:687-692). */
+                let mesh = if spec.gpu_gen >= 15 { MESH_OUTPUT } else { 0 };
+                let as_build = if spec.gpu_gen >= 15 { AS_BUILD } else { 0 };
+                ((RENDER_FLAGS & !MESH_OUTPUT) | mesh | clustering, as_build | NO_QUERY_ACCESS)
             }
-            crate::chip::CmdAbi::SksmHal300 => {
+            crate::chip::CmdAbi::SksmHal300 | crate::chip::CmdAbi::SksmHal400 => {
                 let hints = if spec.compute_visible_completion() {
                     COST_MASK
                 } else {

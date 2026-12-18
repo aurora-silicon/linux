@@ -22,7 +22,7 @@ use crate::file::AuroraFile;
 use crate::fw::Firmware;
 use crate::gem::AuroraGemData;
 use crate::resources::M5Policy;
-use crate::shim::{ClpcGuard, IoRegion, PmGuard};
+use crate::shim::{ClpcGuard, CoolingGuard, IoRegion, PmGuard};
 use crate::uat::Uat;
 
 pub(crate) struct AuroraDrmDriver;
@@ -106,6 +106,7 @@ pub(crate) struct AuroraPlatformData<'bound> {
     reg: Option<drm::Registration<'bound, AuroraDrmDriver>>,
     fw: Arc<Firmware>,
     _uat: Arc<Uat>,
+    _cooling: Option<CoolingGuard>,
     _clpc: Arc<ClpcGuard>,
     _pm: PmGuard,
 }
@@ -119,6 +120,7 @@ impl Drop for AuroraPlatformData<'_> {
     fn drop(&mut self) {
         /* Unregister the DRM device first so no new ioctls can enter before firmware shutdown. */
         drop(self.reg.take());
+        self.fw.set_cooling_ctx(core::ptr::null_mut());
         self.fw.set_clpc_ctx(None);
         self.fw.shutdown();
     }
@@ -128,6 +130,13 @@ kernel::of_device_table!(
     OF_TABLE,
     <AuroraPlatformDriver as platform::Driver>::IdInfo,
     [
+        /* Tier 3: G13/G14 (M1/M2 families) on firmware 27.2 (`v27_2_rt`). */
+        (of::DeviceId::new(c"apple,agx-t8103"), 0x8103u32),
+        (of::DeviceId::new(c"apple,agx-t6000"), 0x6000u32),
+        (of::DeviceId::new(c"apple,agx-t6001"), 0x6001u32),
+        (of::DeviceId::new(c"apple,agx-t8112"), 0x8112u32),
+        (of::DeviceId::new(c"apple,agx-t6020"), 0x6020u32),
+        (of::DeviceId::new(c"apple,agx-t6021"), 0x6021u32),
         (of::DeviceId::new(c"apple,agx-t8122"), 0x8122u32),
         (of::DeviceId::new(c"apple,agx-t6030"), 0x6030u32),
         (of::DeviceId::new(c"apple,agx-t6031"), 0x6031u32),
@@ -142,6 +151,7 @@ kernel::of_device_table!(
          * "apple,agx-g17c"); the ID registers select the board (stock driver.rs:218-224). */
         (of::DeviceId::new(c"apple,agx-t6050"), 0x6050u32),
         (of::DeviceId::new(c"apple,agx-g17s"), 0x6050u32),
+        (of::DeviceId::new(c"apple,agx-t8152"), 0x8152u32),
     ]
 );
 
@@ -401,6 +411,13 @@ impl platform::Driver for AuroraPlatformDriver {
             /* Acquire optional CLPC GPU demand handle before powering GPU (honors -EPROBE_DEFER) */
             let clpc = Arc::new(ClpcGuard::get(raw_dev)?, GFP_KERNEL)?;
             crate::shim::sleep_pd_init(raw_dev)?;
+            /* Acquire optional thermal cooling / PMP telemetry backstop for Classic GPUs
+             * (honors -EPROBE_DEFER when an enabled apple,pmp telemetry provider has not probed). */
+            let cooling = if spec.is_classic() {
+                Some(CoolingGuard::register(raw_dev)?)
+            } else {
+                None
+            };
 
             /* Stage 1: Power domains & runtime PM */
             let family = if spec.has_flag(chip::CHIP_F_ID_SELECT) {
@@ -418,8 +435,19 @@ impl platform::Driver for AuroraPlatformDriver {
                 spec.has_flag(chip::CHIP_F_CLASSIC_PM) || spec.is_j813_forms(),
                 spec.has_flag(chip::CHIP_F_PMP_GPU_PREP),
             )?;
+            if spec.has_flag(chip::CHIP_F_PSD_POWER) {
+                /* Verify both ASCWrap v8 mailboxes before any PSD power write, then power SGX
+                 * before reading the SGX ID registers. */
+                crate::shim::mbox_check_lifecycle(raw_dev, 0)?;
+                crate::shim::mbox_check_lifecycle(raw_dev, 1)?;
+                crate::shim::psd_set(raw_dev, c"psd-sgx", 0)?;
+            }
 
-            let mask = DmaMask::new::<42>();
+            let mask = if spec.uat_oas_bits <= 40 {
+                DmaMask::new::<40>()
+            } else {
+                DmaMask::new::<42>()
+            };
             // SAFETY: DMA mask setup during probe before any DMA allocations.
             unsafe { pdev.dma_set_mask_and_coherent(mask) }?;
 
@@ -625,8 +653,15 @@ impl platform::Driver for AuroraPlatformDriver {
                 return Err(e);
             }
             fw.set_clpc_ctx(Some(clpc.clone()));
+            if let Some(ref c) = cooling {
+                if let Err(e) = c.bind_cdev(raw_dev) {
+                    dev_warn!(dev, "Aurora GPU: thermal cooling device not bound: {:?}\n", e);
+                }
+                fw.set_cooling_ctx(c.raw());
+            }
             pm.post_fw_ready();
             if !fw.is_healthy() {
+                fw.set_cooling_ctx(core::ptr::null_mut());
                 fw.set_clpc_ctx(None);
                 fw.shutdown();
                 return Err(EIO);
@@ -658,6 +693,7 @@ impl platform::Driver for AuroraPlatformDriver {
             })() {
                 Ok(pair) => pair,
                 Err(e) => {
+                    fw.set_cooling_ctx(core::ptr::null_mut());
                     fw.set_clpc_ctx(None);
                     fw.shutdown();
                     return Err(e);
@@ -709,6 +745,7 @@ impl platform::Driver for AuroraPlatformDriver {
                 reg: Some(reg),
                 fw,
                 _uat: uat,
+                _cooling: cooling,
                 _clpc: clpc,
                 _pm: pm,
             })

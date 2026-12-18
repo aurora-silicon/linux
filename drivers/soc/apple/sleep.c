@@ -2326,11 +2326,27 @@ int apple_sleep_coproc_register_first(struct device *dev, int (*last_stop)(void 
 }
 EXPORT_SYMBOL_GPL(apple_sleep_coproc_register_first);
 
+/* aura's S2R mailbox as mapped by a SoC's own sleep driver (T6041), when this one isn't bound. */
+static struct aura_s2r_mailbox *apple_sleep_external_mbox;
+
+/*
+ * A SoC whose deep sleep is driven by its own driver (T6041: t6041-sleep) maps the same aura S2R
+ * mailbox; publish it so apple_sleep_resume_count() sees aura's resume count there too. @mbox
+ * must use struct aura_s2r_mailbox's layout and stay mapped while published; NULL withdraws it.
+ */
+void apple_sleep_set_external_resume_mailbox(void *mbox)
+{
+	WRITE_ONCE(apple_sleep_external_mbox, mbox);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_set_external_resume_mailbox);
+
 static struct aura_s2r_mailbox *apple_sleep_resume_mailbox(void)
 {
 	struct apple_sleep *s = READ_ONCE(apple_sleep);
 
-	if (!s || !s->mbox || s->mbox_lost)
+	if (!s)
+		return READ_ONCE(apple_sleep_external_mbox);
+	if (!s->mbox || s->mbox_lost)
 		return NULL;
 
 	return s->mbox;
@@ -4085,10 +4101,12 @@ bool apple_sleep_domain_kept(struct device_node *pd)
 EXPORT_SYMBOL_GPL(apple_sleep_domain_kept);
 
 /*
- * After a refused sleep, the sleep engine's own restart of a firmware's CPU whose domain shares
- * a power switch and can't gate alone, as SIO's: each of the device's own domains reset through
- * target 4 and 0, released with the domain off, then raised again, its DARTs' state kept. The
- * caller has cleared the run bit, and starts the firmware after.
+ * After a refused sleep (or runtime resume when a sibling kept the shared power switch on), the
+ * sleep engine's own restart of a firmware's CPU whose domain shares a power switch and can't
+ * gate alone, as SIO's: take each domain out of hardware auto-PM to full power so synchronous
+ * reset is clocked, reset through target 4 and 0, release with the domain off, raise again, and
+ * restore hardware auto-PM only after ASC readiness and DART restore. The caller has cleared the
+ * run bit, and starts the firmware after.
  */
 #define PS_RESET		BIT(31)
 #define PS_ENGINE_RESET_4	0x8f000244
@@ -4101,21 +4119,46 @@ static int sleep_engine_reset_wait(void __iomem *reg, u32 actual)
 {
 	u32 val;
 
+	KUNIT_STATIC_STUB_REDIRECT(sleep_engine_reset_wait, reg, actual);
+
 	return readl_poll_timeout_atomic(reg, val,
 					 FIELD_GET(PS_ACTUAL, val) == actual && !(val & PS_BUSY),
 					 10, PS_OFF_TIMEOUT_US);
 }
 
-static int sleep_engine_reset_power(struct device *dev, void __iomem **ps_regs, int n)
+static int sleep_engine_reset_power(struct device *dev, void __iomem **ps_regs,
+				    u32 *saved, int n)
 {
-	u32 saved[ENGINE_RESET_PS], val, mask;
-	int i, touched = 0, ret;
-
-	for (i = 0; i < n; i++)
-		saved[i] = readl(ps_regs[i]) & ~(PS_FLAGS | PS_RESET | PS_BUSY | PS_ACTUAL);
+	u32 raw[ENGINE_RESET_PS], val, mask;
+	unsigned long touched_mask = 0;
+	int i, ret;
 
 	for (i = 0; i < n; i++) {
-		touched = i + 1;
+		raw[i] = readl(ps_regs[i]);
+		saved[i] = raw[i] & ~(PS_FLAGS | PS_RESET | PS_BUSY | PS_ACTUAL);
+	}
+
+	/*
+	 * Disable hardware auto-PM and wait for full power (parents before
+	 * children) before asserting synchronous PS_RESET. Writing
+	 * PS_ENGINE_RESET_4 directly onto an auto-clock-gated domain
+	 * (PS_ACTUAL == 4, PS_AUTO_ENABLE set) satisfies the state-4 wait
+	 * immediately without clocking the reset in, intermittently leaving
+	 * the ASC out of ASC_CPU_STATUS_READY after power-up.
+	 */
+	for (i = n - 1; i >= 0; i--) {
+		if (!(raw[i] & (PS_AUTO_ENABLE | PS_BUSY)) &&
+		    FIELD_GET(PS_ACTUAL, raw[i]) == FIELD_MAX(PS_ACTUAL))
+			continue;
+		touched_mask |= BIT(i);
+		writel((saved[i] & ~PS_AUTO_ENABLE) | PS_TARGET, ps_regs[i]);
+		ret = sleep_engine_reset_wait(ps_regs[i], FIELD_MAX(PS_ACTUAL));
+		if (ret)
+			goto rollback;
+	}
+
+	for (i = 0; i < n; i++) {
+		touched_mask |= BIT(i);
 		writel(PS_ENGINE_RESET_4, ps_regs[i]);
 		ret = sleep_engine_reset_wait(ps_regs[i], 4);
 		if (ret)
@@ -4134,7 +4177,6 @@ static int sleep_engine_reset_power(struct device *dev, void __iomem **ps_regs, 
 		ret = sleep_engine_reset_wait(ps_regs[i], FIELD_MAX(PS_ACTUAL));
 		if (ret)
 			goto rollback;
-		writel(saved[i], ps_regs[i]);
 	}
 
 	return 0;
@@ -4142,9 +4184,11 @@ static int sleep_engine_reset_power(struct device *dev, void __iomem **ps_regs, 
 rollback:
 	/* Restore parents before children, including the domain that timed out. */
 	mask = PS_RESET | PS_BUSY | PS_AUTO_ENABLE | PS_TARGET;
-	for (i = touched - 1; i >= 0; i--) {
+	for (i = n - 1; i >= 0; i--) {
 		u32 target = FIELD_GET(PS_TARGET, saved[i]);
 
+		if (!(touched_mask & BIT(i)))
+			continue;
 		writel(saved[i], ps_regs[i]);
 		if (readl_poll_timeout_atomic(ps_regs[i], val,
 					      (val & mask) == (saved[i] & mask) &&
@@ -4155,6 +4199,14 @@ rollback:
 	}
 
 	return ret;
+}
+
+static void sleep_engine_reset_finish(void __iomem **ps_regs, const u32 *saved, int n)
+{
+	int i;
+
+	for (i = n - 1; i >= 0; i--)
+		writel(saved[i], ps_regs[i]);
 }
 
 /* A domain of the PMGR block mapped here as "ps" (or soc->ps_reg_name), and its offset in it. */
@@ -4248,10 +4300,10 @@ int apple_sleep_engine_reset(struct device *dev)
 	struct device *darts[ENGINE_RESET_DARTS] = {};
 	void __iomem *ps_regs[ENGINE_RESET_PS];
 	void __iomem *pmgr_maps[ENGINE_RESET_PS] = {};
-	u32 val;
+	u32 saved[ENGINE_RESET_PS], val;
 	struct of_phandle_iterator it;
 	void __iomem *asc;
-	int i, n = 0, idx, err, ret = 0;
+	int i, n = 0, idx, err, power_ret, ret = 0;
 
 	if (s && apple_sleep_t6050_full(s))
 		return -EOPNOTSUPP; /* T6050 has no standalone engine reset here. */
@@ -4295,7 +4347,8 @@ int apple_sleep_engine_reset(struct device *dev)
 		apple_dart_state_save(darts[i]);
 	}
 
-	ret = sleep_engine_reset_power(dev, ps_regs, n);
+	power_ret = sleep_engine_reset_power(dev, ps_regs, saved, n);
+	ret = power_ret;
 	if (!ret)
 		ret = readl_poll_timeout(asc + ASC_CPU_STATUS, val, val & ASC_CPU_STATUS_READY, 10,
 					 100 * USEC_PER_MSEC);
@@ -4304,6 +4357,8 @@ int apple_sleep_engine_reset(struct device *dev)
 		apple_dart_state_restore(darts[i]);
 		put_device(darts[i]);
 	}
+	if (!power_ret)
+		sleep_engine_reset_finish(ps_regs, saved, n);
 	iounmap(asc);
 
 out_unmap:
@@ -7240,6 +7295,7 @@ static int apple_sleep_commit(unsigned long unused)
 
 	if (s->soc->ops->commit_regs) {
 		/* A SoC whose irreversible steps share nothing with the ones below. */
+		apple_dart_sleep_passthrough_enter();
 		s->soc->ops->commit_regs(s);
 	} else {
 		s->soc->ops->lower_io(s);
@@ -7252,6 +7308,7 @@ static int apple_sleep_commit(unsigned long unused)
 			sleep_slp_ddr_set_deep_once(true);
 		}
 
+		apple_dart_sleep_passthrough_enter();
 		s->soc->ops->last_mile(s);
 	}
 
@@ -7982,8 +8039,11 @@ static int apple_sleep_enter_early(struct apple_sleep *s)
 		panic("Apple committed sleep returned without physical wake: %d", ret);
 	if (!ret) {
 		apple_sleep_return(s);
+		apple_dart_sleep_passthrough_exit();
 		if (s->deep_once)
 			sleep_slp_ddr_set_deep_once(false);
+	} else {
+		apple_dart_sleep_passthrough_exit();
 	}
 	if (s->entry_prepared)
 		apple_sleep_enter_cleanup(s);
@@ -8358,6 +8418,7 @@ static int apple_sleep_enter(suspend_state_t state)
 	if (ret)
 		panic("Apple committed sleep returned without physical wake: %d", ret);
 	apple_sleep_return(s);
+	apple_dart_sleep_passthrough_exit();
 	sleep_note(s, 0x50);
 	if (s->deep_once)
 		sleep_slp_ddr_set_deep_once(false);
@@ -12721,7 +12782,7 @@ static const struct apple_sleep_soc t6001_sleep_soc = {
 };
 
 /*
- * J314c's two E and eight P cores. Aff2 distinguishes E from P, so
+ * T6001's two E and eight P cores. Aff2 distinguishes E from P, so
  * selecting it as the cluster would alias P1 to P0. Check both the DT
  * inventory and Linux's possible targets without assuming logical order.
  */
@@ -12800,7 +12861,7 @@ static bool j314c_sleep_endpoint(struct device_node *np, const char *prop,
 }
 
 /*
- * J314c 13.5 inventory only. These are ANS windows, not the similarly
+ * T6001 13.5 inventory only. These are ANS windows, not the similarly
  * named PCIe host resources. Never map, retain or replay a DT recipe here.
  */
 static bool j314c_ans_table(struct device_node *np, const char *prop,
@@ -12899,18 +12960,17 @@ static int t6001_sleep_inventory(struct apple_sleep *s)
 	struct device *dev = s->dev;
 	struct device_node *np = dev->of_node;
 	bool t6001 = of_machine_is_compatible("apple,t6001");
-	bool j314c = of_machine_is_compatible("apple,j314c");
 	const int windows = 27;
 	struct resource res;
 	const char *name;
 	int i, ret;
 
-	if (s->soc != &t6001_sleep_soc && !t6001 && !j314c)
+	if (s->soc != &t6001_sleep_soc && !t6001)
 		return 0;
-	if (!t6001 || !j314c || s->soc != &t6001_sleep_soc ||
+	if (!t6001 || s->soc != &t6001_sleep_soc ||
 	    of_property_count_strings(np, "compatible") != 1 ||
 	    !of_device_is_compatible(np, "apple,t6001-sleep"))
-		return dev_err_probe(dev, -ENODEV, "T6001 sleep controller or board mismatch\n");
+		return dev_err_probe(dev, -ENODEV, "T6001 sleep controller mismatch\n");
 	/* The binding forbids it: no T6001 has been through its full sleeps and wakes yet. */
 	if (of_property_read_bool(np, "apple,sleep-tested"))
 		return dev_err_probe(dev, -EINVAL, "apple,sleep-tested is not allowed on T6001\n");
@@ -12930,18 +12990,18 @@ static int t6001_sleep_inventory(struct apple_sleep *s)
 	if (!j314c_sleep_endpoint(np, "apple,display-coprocessors", "apple,t6000-dcp",
 				  0x38bc00000ULL) ||
 	    !j314c_sleep_endpoint(np, "apple,pinctrl", "apple,t6000-pinctrl", 0x39b028000ULL))
-		return dev_err_probe(dev, -EINVAL, "invalid J314c display or pin controller\n");
+		return dev_err_probe(dev, -EINVAL, "invalid T6001 display or pin controller\n");
 	if (!j314c_sleep_set(np, "apple,wake-enable", wake, ARRAY_SIZE(wake)) ||
 	    !j314c_sleep_set(np, "apple,pinctrl-skip-pins", skip, ARRAY_SIZE(skip)))
-		return dev_err_probe(dev, -EINVAL, "invalid J314c wake or pin inventory\n");
+		return dev_err_probe(dev, -EINVAL, "invalid T6001 wake or pin inventory\n");
 
 	ret = j314c_cpu_inventory(s);
 	if (ret)
-		return dev_err_probe(dev, ret, "invalid J314c CPU inventory\n");
+		return dev_err_probe(dev, ret, "invalid T6001 CPU inventory\n");
 
 	ret = j314c_ans_inventory();
 	if (ret)
-		return dev_err_probe(dev, ret, "invalid J314c ANS wake resources\n");
+		return dev_err_probe(dev, ret, "invalid T6001 ANS wake resources\n");
 
 	/* Validate the profile before consulting any opt-in. */
 	return apple_sleep_profile_check(s);

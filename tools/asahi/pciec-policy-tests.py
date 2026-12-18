@@ -2683,7 +2683,7 @@ typedef struct { int v; } atomic_t;
 #define EIO 5
 #define APPLE_DPIN_MAX 2
 #define READ_ONCE(x) (x)
-#define WRITE_ONCE(x, val) ((x) = (val))
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define lockdep_assert_held(l) ((void)(l))
 #define scoped_guard(type, lock) if ((void)(lock), 1)
 #define dev_err(dev, ...) ((void)(dev), errs++)
@@ -2711,11 +2711,15 @@ struct apple_cio {
     struct apple_dpin_ctx dpin[APPLE_DPIN_MAX];
     bool pcie_tunnel_populated, pcie_quiesce_pending;
     bool resume_link_failed, link_lost_restart, link_lost_recheck;
+    bool wake_restart_owed, wake_restart_refused, wake_restart_degraded;
     bool link_lost_usb_held;
     unsigned int link_lost_cycles;
     u64 link_lost_cycle_activity;
     atomic_t fw_dead_end, fw_dead_end_logged;
     void *rtk;
+    bool rtk_off;
+    void *lstx_gpio;
+    bool lstx_high;
     void *t6040_phy;
     char *rc_base;
 };
@@ -3119,6 +3123,7 @@ struct apple_cio {
     u64 link_lost_cycle_activity;
     atomic_t fw_dead_end;
     bool removing, resume_recovery_failed, sleep_peer_wanted, link_lost_restart;
+    bool wake_restart_owed;
     bool link_lost_usb_held;
 };
 enum apple_link_lost_gate {
@@ -3132,6 +3137,7 @@ enum apple_link_lost_gate {
 #define APPLE_CIO_LINK_LOST_CYCLES 3
 #define APPLE_CIO_LINK_LOST_INTERVAL 10000
 #define APPLE_CIO_LINK_LOST_MS 3000
+#define APPLE_CIO_WAKE_RESTART_RETRY_MS 50
 #define system_freezable_wq 1
 #define msecs_to_jiffies(ms) (ms)
 #define dev_info(...) ((void)0)
@@ -3161,6 +3167,7 @@ static enum apple_link_lost_gate apple_cio_link_lost_usb(struct apple_cio *acio,
     return usb_gate;
 }
 static void typec_thunderbolt_switch_notify(int sw) { notifications++; }
+static void typec_thunderbolt_switch_notify_restore(int sw) { notifications++; }
 static void queue_delayed_work(int wq, struct work_struct *work, int ms)
 {
     assert(ms > 0);
@@ -3239,7 +3246,7 @@ def test_cio_link_retry(out, acio):
             'mod_delayed_work(system_freezable_wq, &acio->link_lost_work, delay);\n\t\t\treturn;',
             'break;'),
         'cio-link-peer-keeps-usb-hold': (
-            'apple_cio_clear_usb_hold(acio);\n\t\t\treturn;', 'return;'),
+            'apple_cio_clear_usb_hold(acio);', ''),
     }
     for name, (old, new) in usb_muts.items():
         assert worker.count(old) == 1, name
@@ -3254,6 +3261,7 @@ CIO_USB_FIXTURE = r'''
 #include <stdio.h>
 #include <string.h>
 typedef unsigned char u8;
+#define EBUSY 16
 #define USB_CLASS_HUB 9
 #define USB_CLASS_BILLBOARD 17
 #define USB_SPEED_SUPER 5
@@ -3310,8 +3318,18 @@ static void cancel_delayed_work_sync(int *work)
 }
 static void mod_delayed_work(int wq, int *work, int delay)
 {
-    assert(port.usb_lock && !port.usb_paused);
+    assert(!port.usb_paused);
+    if (delay)
+        assert(port.usb_lock);
+    else
+        assert(!port.lock && !port.usb_lock);
     *work = delay;
+}
+/* The wake-restart fixture exercises the owed and refused paths. */
+static bool apple_cio_wake_restart_eligible(struct apple_cio *acio) { return false; }
+static bool apple_cio_defer_sleep_for_wake_restart(struct apple_cio *acio, bool trylock)
+{
+    return false;
 }
 static bool apple_cio_usb_partner(struct apple_cio *acio, struct usb_device *udev)
 {

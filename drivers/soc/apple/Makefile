@@ -58,6 +58,7 @@ apple-tunable-y = tunable.o
 obj-$(CONFIG_APPLE_TUNABLE_KUNIT_TEST) += tunable-test.o
 
 obj-$(CONFIG_APPLE_AOP) += aop.o
+aop_voicetrigger-y := aop_voicetrigger_drv.o aop_voicetrigger_privacy.o
 obj-$(CONFIG_APPLE_AOP_VOICETRIGGER) += aop_voicetrigger.o
 
 obj-$(CONFIG_APPLE_SEP_FV_INTERFACE) += fv_shim.o
