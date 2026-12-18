@@ -2639,6 +2639,21 @@ static void sleep_cpus_release_stopped(struct apple_sleep *s)
 		spin_table_release_stopped();
 }
 
+static void sleep_cpus_release_cpus(struct apple_sleep *s,
+				    const struct cpumask *cpus)
+{
+	if (s->ptmon_s2r)
+		apple_gl2_ptmon_release_cpus(cpus);
+	else
+		spin_table_release_cpus(cpus);
+}
+
+static bool sleep_cpus_tracked_off(struct apple_sleep *s, unsigned int cpu)
+{
+	return s->ptmon_s2r ? apple_gl2_ptmon_cpu_tracked_off(cpu) :
+	       spin_table_cpu_tracked_off(cpu);
+}
+
 static void sleep_cpus_stop_finished(struct apple_sleep *s)
 {
 	if (s->ptmon_s2r)

@@ -2920,7 +2920,7 @@ static int t6050_check_early_cpus(struct apple_sleep *s)
 		return 0;
 	for_each_present_cpu(cpu) {
 		cluster = sleep_cpu_cluster(s, cpu_logical_map(cpu));
-		if ((cluster == 1 || cluster == 2) && spin_table_cpu_tracked_off(cpu)) {
+		if ((cluster == 1 || cluster == 2) && sleep_cpus_tracked_off(s, cpu)) {
 			dev_warn(s->dev, "refused: early cluster CPU%u still tracked off\n", cpu);
 			return -EBUSY;
 		}
@@ -3237,7 +3237,7 @@ static void t6050_clusters_down_first(struct apple_sleep *s)
 	}
 	atomic_set(&r->cpus_down[1], 0);
 	atomic_set(&r->cpus_down[2], 0);
-	spin_table_release_cpus(&cpus);
+	sleep_cpus_release_cpus(s, &cpus);
 	end = __arch_counter_get_cntpct() + t6050_cnt_ticks(T6050_EARLY_CPUS_US);
 	r->early_ret[0] = -ETIMEDOUT;
 	do {

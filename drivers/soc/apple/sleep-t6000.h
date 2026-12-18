@@ -2578,7 +2578,7 @@ skip_pll:
 
 	sleep_note(s, 0x79);
 	/* 8. The other cores stopped, as macOS does it here, then the E cluster's target */
-	s->cpus_stop_ret = spin_table_stop_parked();
+	s->cpus_stop_ret = sleep_cpus_stop_parked(s);
 	t->cluster_saved[T6000_CLUSTER_EACC] = readl(s->cluster);
 	writel(t->cluster_saved[T6000_CLUSTER_EACC] & ~T6000_CLUSTER_PS_TARGET, s->cluster);
 	t->cluster_written |= BIT(T6000_CLUSTER_EACC);
