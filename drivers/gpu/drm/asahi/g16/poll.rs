@@ -114,17 +114,30 @@ struct StatsSnapshot {
 
 /// The `aurora-g16/stats` debugfs file contents.
 fn stats_show(shared: &Arc<Shared>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    // Allocate the snapshot box outside `Shared::state` so debugfs reads never hold the
+    // Allocate the snapshot boxes outside `Shared::state` so debugfs reads never hold the
     // device mutex across allocation, VM registry locking, or text formatting.
     let slot = KBox::<StatsSnapshot>::new_uninit(GFP_KERNEL).map_err(|_| fmt::Error)?;
+    let mut uma_slot =
+        KBox::<super::pools::RenderUmaVmTable>::new_uninit(GFP_KERNEL).map_err(|_| fmt::Error)?;
     let snapshot = {
         let state = shared.state.lock();
-        state
-            .as_deref()
-            .map(|firmware| slot.write(firmware.snapshot_stats()))
+        state.as_deref().map(|firmware| {
+            // SAFETY: Copies POD `RenderUmaVmTable` directly into `uma_slot` without staging on
+            // the kernel stack, then `assume_init` observes the fully initialized allocation.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    firmware.pools.render_uma_usage(),
+                    uma_slot.as_mut_ptr(),
+                    1,
+                );
+            }
+            (slot.write(firmware.snapshot_stats()), unsafe {
+                uma_slot.assume_init()
+            })
+        })
     };
     match snapshot {
-        Some(snapshot) => snapshot.write(&shared.vms, f),
+        Some((snapshot, uma_usage)) => snapshot.write(&shared.vms, &uma_usage, f),
         None => Ok(()),
     }
 }
@@ -2467,7 +2480,12 @@ impl Firmware {
 
 impl StatsSnapshot {
     /// Formats the `aurora-g16/stats` contents off-lock. Scripts parse the keys: keep them stable.
-    fn write(&self, vms: &super::vm::Registry, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn write(
+        &self,
+        vms: &super::vm::Registry,
+        uma_usage: &super::pools::RenderUmaVmTable,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
         let s = &self.engine;
         let slots = &self.slots;
         let us = |ns: u64| ns / 1000;
@@ -2646,6 +2664,7 @@ impl StatsSnapshot {
         }
         writeln!(f, " cross_pair {}", s.cross_pair_renders)?;
         super::pools::write_uma_shrink_stats(f)?;
+        uma_usage.write_stats(f)?;
         writeln!(
             f,
             "telemetry: seen_tags {:#x} util_delta_ticks {}",

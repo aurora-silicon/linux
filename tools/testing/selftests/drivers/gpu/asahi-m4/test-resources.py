@@ -380,6 +380,7 @@ pub mod g16 {
         use core::sync::atomic::{AtomicBool,Ordering};
         use super::resources::reservations::Cache;
         pub struct MockVm {
+            id: u64,
             closed: AtomicBool,
             unpublished: AtomicBool,
             cache: Option<Arc<Cache>>,
@@ -388,12 +389,17 @@ pub mod g16 {
         impl MockVm{
             pub fn new() -> Self {
                 Self {
+                    id: 0,
                     closed: AtomicBool::new(false),
                     unpublished: AtomicBool::new(false),
                     cache: None,
                     _live: None,
                 }
             }
+            pub fn with_id(id: u64) -> Self {
+                Self { id, ..Self::new() }
+            }
+            pub fn id(&self) -> u64 { self.id }
             pub fn tracked(cache: Arc<Cache>) -> (Self, std::sync::Arc<AtomicBool>) {
                 let live = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1));
                 let released = std::sync::Arc::new(AtomicBool::new(false));
@@ -7432,6 +7438,9 @@ glue_source = (production / 'glue.c').read_text()
 assert 'g16_render_uma_diag_seeds' in glue_source
 assert 'if (v != 0 && v != 8192 && v != 32768)' in glue_source
 assert 'crate::memacct::LEDGER.admit(client, bytes as u64)?' in alloc_private_in_fn
+assert 'let uma_use = job.resources.render_uma_flight_use(a)?;' in engine_source
+assert 'self.pools\n                    .record_render_uma_use(job.vm.id, uma_use, f.renders);' in engine_source
+assert 'uma_usage.write_stats(f)?;' in poll_source
 assert 'Some(hw::client::dynamic(wide))' in item(object_source, 'pub(crate) fn alloc_dynamic_client(')
 source += f'''
 mod scs_inputs {{
@@ -7924,12 +7933,14 @@ mod render_scs {
         drop(stock_pools);
         drop(stock_o);
 
-        let build_variant = |active_seeds: u32| {
+        let build_variant = |vm_id: u64, active_seeds: u32| {
             let _guard = DiagSeedGuard::set(active_seeds);
             crate::DEV_LOGS.with(|l| l.borrow_mut().clear());
             let built_before = UMA_SHRINK.built.load(core::sync::atomic::Ordering::Relaxed);
+            let variant_vm = mmu::Vm::with_id(vm_id);
             let mut o = Objects::new();
-            let pools = PoolSet::new_with_slots_shrinkable(&mut o, &g15c, &vm, slots).unwrap();
+            let pools =
+                PoolSet::new_with_slots_shrinkable(&mut o, &g15c, &variant_vm, slots).unwrap();
             assert_eq!(
                 UMA_SHRINK.built.load(core::sync::atomic::Ordering::Relaxed),
                 built_before,
@@ -7939,11 +7950,15 @@ mod render_scs {
             (o, pools, logs)
         };
 
-        let (o_a, pools_a, logs_a) = build_variant(8192);
-        let (o_b, pools_b, logs_b) = build_variant(32768);
+        let (o_a, pools_a, logs_a) = build_variant(101, 8192);
+        let (o_b, pools_b, logs_b) = build_variant(102, 32768);
 
         assert_eq!(pools_a.seeds(), 8192);
+        assert_eq!(pools_a.backing_seeds(), 32768);
+        assert!(pools_a.diag());
         assert_eq!(pools_b.seeds(), 32768);
+        assert_eq!(pools_b.backing_seeds(), 32768);
+        assert!(pools_b.diag());
         assert_eq!(logs_a.len(), 2);
         assert_eq!(logs_b.len(), 2);
 
@@ -7993,19 +8008,23 @@ mod render_scs {
                 .unwrap();
             }
 
-            // Runtime logs report local, hw_slot, uma_slot, exact VAs, backing, freelist, active_seeds, row_words, shrink.
-            let expected_common = format!(
-                "local={local} hw_slot={hw_slot} uma_slot={} ",
+            // Runtime logs report vm, local, hw_slot, uma_slot, exact VAs, backing, freelist, active_seeds, row_words, shrink.
+            let expected_common_a = format!(
+                "vm=101 local={local} hw_slot={hw_slot} uma_slot={} ",
+                crate::g16::hw::engine::RENDER_UMA_SLOT + hw_slot as u32
+            );
+            let expected_common_b = format!(
+                "vm=102 local={local} hw_slot={hw_slot} uma_slot={} ",
                 crate::g16::hw::engine::RENDER_UMA_SLOT + hw_slot as u32
             );
             let expected_geom = format!(
                 "pool={pool_va:#x}..{freelist_va:#x} (128 MiB) freelist={freelist_va:#x}..{:#x} (4096 KiB, records=0x80000) list={list_va:#x} aux={aux_va:#x} ",
                 freelist_va + (4 << 20)
             );
-            assert!(logs_a[local].contains(&expected_common), "log A: {}", logs_a[local]);
+            assert!(logs_a[local].contains(&expected_common_a), "log A: {}", logs_a[local]);
             assert!(logs_a[local].contains(&expected_geom), "log A: {}", logs_a[local]);
             assert!(logs_a[local].contains("active_seeds=8192 row_words=128 shrink=false"));
-            assert!(logs_b[local].contains(&expected_common), "log B: {}", logs_b[local]);
+            assert!(logs_b[local].contains(&expected_common_b), "log B: {}", logs_b[local]);
             assert!(logs_b[local].contains(&expected_geom), "log B: {}", logs_b[local]);
             assert!(logs_b[local].contains("active_seeds=32768 row_words=512 shrink=false"));
 
@@ -8159,6 +8178,7 @@ mod render_scs {
                 Allocator::new_at_diag(
                     &mut bad_o,
                     &g15c,
+                    1,
                     0,
                     0,
                     pools.heap(),
@@ -8178,6 +8198,7 @@ mod render_scs {
             Allocator::new_at_diag(
                 &mut bad_o,
                 &g15c,
+                1,
                 2,
                 2,
                 pools.heap(),
@@ -8245,6 +8266,165 @@ mod render_scs {
                 "leaked bytes after normal drop"
             );
         }
+    }
+
+    #[test]
+    fn render_uma_diag_per_vm_slot_use_counters_and_arm_classification() {
+        use crate::g16::pools::{
+            Pools, RenderUmaArmClass, RenderUmaFlightUse, RenderUmaSlotKind, RenderUmaVmEntry,
+            RENDER_UMA_VM_CAP,
+        };
+
+        assert_eq!(
+            RenderUmaVmEntry::EMPTY.arm_class(),
+            RenderUmaArmClass::ExcludedUnknown
+        );
+
+        let mut pools = Pools::new(&crate::driver::AsahiDrmDevice(crate::device::Device));
+        crate::DEV_LOGS.with(|l| l.borrow_mut().clear());
+
+        // Arm A (fresh VM 101): 100 flights on local 0, 5 flights on local 1, 0 ext -> CleanBase.
+        let arm_a_local0 = RenderUmaFlightUse {
+            kind: RenderUmaSlotKind::Base { local: 0 },
+            diag: true,
+            backing_seeds: 32768,
+            active_seeds: 8192,
+            base_hw_slots: [3, 7],
+        };
+        let arm_a_local1 = RenderUmaFlightUse {
+            kind: RenderUmaSlotKind::Base { local: 1 },
+            ..arm_a_local0
+        };
+        for _ in 0..100 {
+            pools.record_render_uma_use(101, arm_a_local0, 1);
+        }
+        for _ in 0..5 {
+            pools.record_render_uma_use(101, arm_a_local1, 2);
+        }
+
+        // Arm B (fresh VM 102): 250 flights on local 0 -> CleanBase.
+        let arm_b_local0 = RenderUmaFlightUse {
+            kind: RenderUmaSlotKind::Base { local: 0 },
+            diag: true,
+            backing_seeds: 32768,
+            active_seeds: 32768,
+            base_hw_slots: [0, 1],
+        };
+        for _ in 0..250 {
+            pools.record_render_uma_use(102, arm_b_local0, 1);
+        }
+
+        // VM 103: mixed base + stock extension fallback (hw_slot 2) -> ExcludedMixed.
+        pools.record_render_uma_use(103, arm_b_local0, 1);
+        pools.record_render_uma_use(
+            103,
+            RenderUmaFlightUse {
+                kind: RenderUmaSlotKind::Ext { hw_slot: 2 },
+                ..arm_b_local0
+            },
+            1,
+        );
+
+        // VM 104: extension-only (hw_slots 4 and 5) -> ExcludedExtOnly.
+        pools.record_render_uma_use(
+            104,
+            RenderUmaFlightUse {
+                kind: RenderUmaSlotKind::Ext { hw_slot: 4 },
+                ..arm_b_local0
+            },
+            1,
+        );
+        pools.record_render_uma_use(
+            104,
+            RenderUmaFlightUse {
+                kind: RenderUmaSlotKind::Ext { hw_slot: 5 },
+                ..arm_b_local0
+            },
+            3,
+        );
+
+        // VM 105: SCS-only -> ExcludedScs.
+        pools.record_render_uma_use(
+            105,
+            RenderUmaFlightUse {
+                kind: RenderUmaSlotKind::Scs { local: 0 },
+                diag: false,
+                backing_seeds: 16384,
+                active_seeds: 16384,
+                base_hw_slots: [0, 1],
+            },
+            1,
+        );
+
+        // VM 106: same vm_id mixing configs (8192 then 32768) -> ExcludedMixed.
+        pools.record_render_uma_use(106, arm_a_local0, 1);
+        pools.record_render_uma_use(106, arm_b_local0, 1);
+
+        // Zero per-frame printk emitted during flight publication accounting.
+        assert!(
+            crate::DEV_LOGS.with(|l| l.borrow().is_empty()),
+            "slot-use recording must never emit per-frame printk"
+        );
+
+        let u = pools.render_uma_usage();
+        assert_eq!((u.total_vms, u.evicted), (6, 0));
+
+        let e101 = u.entry_for(101).unwrap();
+        assert_eq!(e101.base_flights, [100, 5]);
+        assert_eq!(e101.base_renders, [100, 10]);
+        assert_eq!((e101.ext_flights, e101.ext_hw_mask, e101.scs_flights), (0, 0, 0));
+        assert_eq!((e101.diag, e101.backing_seeds, e101.active_seeds), (true, 32768, 8192));
+        assert_eq!(e101.arm_class(), RenderUmaArmClass::CleanBase);
+
+        let e102 = u.entry_for(102).unwrap();
+        assert_eq!(e102.base_flights, [250, 0]);
+        assert_eq!((e102.diag, e102.backing_seeds, e102.active_seeds), (true, 32768, 32768));
+        assert_eq!(e102.arm_class(), RenderUmaArmClass::CleanBase);
+
+        let e103 = u.entry_for(103).unwrap();
+        assert_eq!((e103.base_flights, e103.ext_flights, e103.ext_hw_mask), ([1, 0], 1, 1 << 2));
+        assert_eq!(e103.arm_class(), RenderUmaArmClass::ExcludedMixed);
+
+        let e104 = u.entry_for(104).unwrap();
+        assert_eq!((e104.base_flights, e104.ext_flights, e104.ext_renders, e104.ext_hw_mask), ([0, 0], 2, 4, (1 << 4) | (1 << 5)));
+        assert_eq!(e104.arm_class(), RenderUmaArmClass::ExcludedExtOnly);
+
+        assert_eq!(u.entry_for(105).unwrap().arm_class(), RenderUmaArmClass::ExcludedScs);
+        assert_eq!(u.entry_for(106).unwrap().arm_class(), RenderUmaArmClass::ExcludedMixed);
+
+        // Verify debugfs stats formatting in ascending seq order.
+        let _guard = DiagSeedGuard::set(32768);
+        let mut text = String::new();
+        u.write_stats(&mut text).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "render_uma_diag: param 32768 vms 6 evicted 0");
+        assert_eq!(lines.len(), 7);
+        assert!(lines[1].contains("seq 1 vm 101 mode diag backing 32768 active 8192 base_hw 3,7 base_flights 100,5 base_renders 100,10 ext_flights 0 ext_renders 0 ext_hw_mask 0x0 scs_flights 0 arm clean_base"));
+        assert!(lines[2].contains("seq 2 vm 102 mode diag backing 32768 active 32768 base_hw 0,1 base_flights 250,0 base_renders 250,0 ext_flights 0 ext_renders 0 ext_hw_mask 0x0 scs_flights 0 arm clean_base"));
+        assert!(lines[3].contains("seq 3 vm 103") && lines[3].contains("ext_hw_mask 0x4") && lines[3].contains("arm excluded_mixed"));
+        assert!(lines[4].contains("seq 4 vm 104") && lines[4].contains("ext_hw_mask 0x30") && lines[4].contains("arm excluded_ext_only"));
+        assert!(lines[5].contains("seq 5 vm 105") && lines[5].contains("arm excluded_scs"));
+        assert!(lines[6].contains("seq 6 vm 106") && lines[6].contains("arm excluded_mixed"));
+
+        // Bounded ring eviction: adding 20 more VMs caps stored entries at RENDER_UMA_VM_CAP (16).
+        for vm_id in 201..=220u64 {
+            pools.record_render_uma_use(vm_id, arm_b_local0, 1);
+        }
+        let u = pools.render_uma_usage();
+        assert_eq!(u.total_vms, 26);
+        assert_eq!(u.evicted, 26 - RENDER_UMA_VM_CAP as u64);
+        assert!(u.entry_for(101).is_none(), "oldest VM must be evicted");
+        assert!(u.entry_for(220).is_some(), "newest VM must be retained");
+        let mut bounded_text = String::new();
+        u.write_stats(&mut bounded_text).unwrap();
+        let bounded_lines: Vec<&str> = bounded_text.lines().collect();
+        assert_eq!(bounded_lines.len(), 1 + RENDER_UMA_VM_CAP);
+        assert_eq!(
+            bounded_lines[0],
+            format!("render_uma_diag: param 32768 vms 26 evicted {}", 26 - RENDER_UMA_VM_CAP)
+        );
+        assert!(bounded_lines[1].starts_with("render_uma_vm: seq 11 vm 205 "));
+        assert!(bounded_lines[RENDER_UMA_VM_CAP].starts_with("render_uma_vm: seq 26 vm 220 "));
     }
 }
 '''

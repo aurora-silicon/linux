@@ -40,6 +40,258 @@ use kernel::{
 /// G15C render UMA active-seed diagnostic (`8192` vs `32768` active seeds).
 pub(crate) const RENDER_UMA_DIAG_BACKING_SEEDS: u32 = sizes::T6031_COMPUTE_SEEDS;
 
+/// Bounded per-VM render UMA slot-use table capacity (`aurora-g16/stats`).
+pub(crate) const RENDER_UMA_VM_CAP: usize = 16;
+
+/// Classification of one VM's observed published `f.pb_slot` usage for A/B arm verification.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum RenderUmaArmClass {
+    /// No published render flights recorded (or VM unknown/evicted): exclude arm.
+    ExcludedUnknown,
+    /// Every published flight ran on base local 0/1 with one consistent backing/active config.
+    CleanBase,
+    /// Flights mixed base local 0/1 with stock extension slots, SCS, or differing config.
+    ExcludedMixed,
+    /// Flights ran exclusively on stock extension slots (`2..MAX_VM_PB_SLOTS`): exclude arm.
+    ExcludedExtOnly,
+    /// Flights ran exclusively on SCS allocators: exclude arm.
+    ExcludedScs,
+}
+
+impl RenderUmaArmClass {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExcludedUnknown => "excluded_unknown",
+            Self::CleanBase => "clean_base",
+            Self::ExcludedMixed => "excluded_mixed",
+            Self::ExcludedExtOnly => "excluded_ext_only",
+            Self::ExcludedScs => "excluded_scs",
+        }
+    }
+}
+
+/// Allocator class that actually served one published render flight (`f.pb_slot`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum RenderUmaSlotKind {
+    Base { local: usize },
+    Ext { hw_slot: usize },
+    Scs { local: usize },
+}
+
+/// Exact allocator config and slot selection of one published render flight (`f.pb_slot`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RenderUmaFlightUse {
+    pub(crate) kind: RenderUmaSlotKind,
+    pub(crate) diag: bool,
+    pub(crate) backing_seeds: u32,
+    pub(crate) active_seeds: u32,
+    pub(crate) base_hw_slots: [u8; sizes::BASE_PB_SLOTS],
+}
+
+/// Bounded per-VM counters of actual published render `f.pb_slot` usage (base local 0/1 vs
+/// stock extension slots 2..5 vs SCS). Updated on publication commit without per-frame printk.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RenderUmaVmEntry {
+    pub(crate) seq: u64,
+    pub(crate) vm_id: u64,
+    pub(crate) base_flights: [u64; sizes::BASE_PB_SLOTS],
+    pub(crate) base_renders: [u64; sizes::BASE_PB_SLOTS],
+    pub(crate) ext_flights: u64,
+    pub(crate) ext_renders: u64,
+    pub(crate) scs_flights: u64,
+    pub(crate) backing_seeds: u32,
+    pub(crate) active_seeds: u32,
+    pub(crate) ext_hw_mask: u32,
+    pub(crate) base_hw_slots: [u8; sizes::BASE_PB_SLOTS],
+    pub(crate) diag: bool,
+    pub(crate) mixed_config: bool,
+}
+
+impl RenderUmaVmEntry {
+    pub(crate) const EMPTY: Self = Self {
+        seq: 0,
+        vm_id: 0,
+        base_flights: [0; sizes::BASE_PB_SLOTS],
+        base_renders: [0; sizes::BASE_PB_SLOTS],
+        ext_flights: 0,
+        ext_renders: 0,
+        scs_flights: 0,
+        backing_seeds: 0,
+        active_seeds: 0,
+        ext_hw_mask: 0,
+        base_hw_slots: [0; sizes::BASE_PB_SLOTS],
+        diag: false,
+        mixed_config: false,
+    };
+
+    pub(crate) const fn arm_class(&self) -> RenderUmaArmClass {
+        let base_total = self.base_flights[0] + self.base_flights[1];
+        let total = base_total + self.ext_flights + self.scs_flights;
+        if self.seq == 0 || total == 0 {
+            return RenderUmaArmClass::ExcludedUnknown;
+        }
+        if self.mixed_config {
+            return RenderUmaArmClass::ExcludedMixed;
+        }
+        if base_total > 0 {
+            if self.ext_flights == 0 && self.scs_flights == 0 {
+                RenderUmaArmClass::CleanBase
+            } else {
+                RenderUmaArmClass::ExcludedMixed
+            }
+        } else if self.ext_flights > 0 && self.scs_flights == 0 {
+            RenderUmaArmClass::ExcludedExtOnly
+        } else if self.scs_flights > 0 && self.ext_flights == 0 {
+            RenderUmaArmClass::ExcludedScs
+        } else {
+            RenderUmaArmClass::ExcludedMixed
+        }
+    }
+}
+
+/// Fixed-capacity ring of recent VMs' published render UMA slot-use counters.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RenderUmaVmTable {
+    pub(crate) entries: [RenderUmaVmEntry; RENDER_UMA_VM_CAP],
+    pub(crate) total_vms: u64,
+    pub(crate) evicted: u64,
+    pub(crate) next_slot: usize,
+}
+
+impl RenderUmaVmTable {
+    pub(crate) const fn new() -> Self {
+        Self {
+            entries: [RenderUmaVmEntry::EMPTY; RENDER_UMA_VM_CAP],
+            total_vms: 0,
+            evicted: 0,
+            next_slot: 0,
+        }
+    }
+
+    /// Records one published render flight (`f.pb_slot`) for `vm_id`.
+    pub(crate) fn record(&mut self, vm_id: u64, flight: RenderUmaFlightUse, renders: u32) {
+        let idx = if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.seq != 0 && e.vm_id == vm_id)
+        {
+            let e = &mut self.entries[pos];
+            if e.diag != flight.diag
+                || e.backing_seeds != flight.backing_seeds
+                || e.active_seeds != flight.active_seeds
+                || e.base_hw_slots != flight.base_hw_slots
+            {
+                e.mixed_config = true;
+            }
+            pos
+        } else {
+            let pos = self.next_slot;
+            self.next_slot = (self.next_slot + 1) % RENDER_UMA_VM_CAP;
+            if self.entries[pos].seq != 0 {
+                self.evicted = self.evicted.saturating_add(1);
+            }
+            self.total_vms = self.total_vms.saturating_add(1);
+            self.entries[pos] = RenderUmaVmEntry {
+                seq: self.total_vms,
+                vm_id,
+                base_flights: [0; sizes::BASE_PB_SLOTS],
+                base_renders: [0; sizes::BASE_PB_SLOTS],
+                ext_flights: 0,
+                ext_renders: 0,
+                scs_flights: 0,
+                backing_seeds: flight.backing_seeds,
+                active_seeds: flight.active_seeds,
+                ext_hw_mask: 0,
+                base_hw_slots: flight.base_hw_slots,
+                diag: flight.diag,
+                mixed_config: false,
+            };
+            pos
+        };
+        let e = &mut self.entries[idx];
+        let renders = u64::from(renders);
+        match flight.kind {
+            RenderUmaSlotKind::Base { local } if local < sizes::BASE_PB_SLOTS => {
+                e.base_flights[local] = e.base_flights[local].saturating_add(1);
+                e.base_renders[local] = e.base_renders[local].saturating_add(renders);
+            }
+            RenderUmaSlotKind::Base { .. } => {
+                e.mixed_config = true;
+            }
+            RenderUmaSlotKind::Ext { hw_slot } => {
+                e.ext_flights = e.ext_flights.saturating_add(1);
+                e.ext_renders = e.ext_renders.saturating_add(renders);
+                if hw_slot < 32 {
+                    e.ext_hw_mask |= 1u32 << hw_slot;
+                }
+            }
+            RenderUmaSlotKind::Scs { .. } => {
+                e.scs_flights = e.scs_flights.saturating_add(1);
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn entry_for(&self, vm_id: u64) -> Option<&RenderUmaVmEntry> {
+        self.entries.iter().find(|e| e.seq != 0 && e.vm_id == vm_id)
+    }
+
+    /// Formats bounded per-VM render UMA slot-use stats for `aurora-g16/stats`.
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub(crate) fn write_stats(&self, f: &mut impl fmt::Write) -> fmt::Result {
+        writeln!(
+            f,
+            "render_uma_diag: param {} vms {} evicted {}",
+            super::params::render_uma_diag_seeds(),
+            self.total_vms,
+            self.evicted,
+        )?;
+        let mut order = [0usize; RENDER_UMA_VM_CAP];
+        let mut count = 0usize;
+        for (i, entry) in self.entries.iter().enumerate() {
+            if entry.seq != 0 {
+                order[count] = i;
+                count += 1;
+            }
+        }
+        for i in 1..count {
+            let cur = order[i];
+            let cur_seq = self.entries[cur].seq;
+            let mut j = i;
+            while j > 0 && self.entries[order[j - 1]].seq > cur_seq {
+                order[j] = order[j - 1];
+                j -= 1;
+            }
+            order[j] = cur;
+        }
+        for &idx in &order[..count] {
+            let e = &self.entries[idx];
+            writeln!(
+                f,
+                "render_uma_vm: seq {} vm {} mode {} backing {} active {} base_hw {},{} base_flights {},{} base_renders {},{} ext_flights {} ext_renders {} ext_hw_mask {:#x} scs_flights {} arm {}",
+                e.seq,
+                e.vm_id,
+                if e.diag { "diag" } else { "stock" },
+                e.backing_seeds,
+                e.active_seeds,
+                e.base_hw_slots[0],
+                e.base_hw_slots[1],
+                e.base_flights[0],
+                e.base_flights[1],
+                e.base_renders[0],
+                e.base_renders[1],
+                e.ext_flights,
+                e.ext_renders,
+                e.ext_hw_mask,
+                e.scs_flights,
+                e.arm_class().as_str(),
+            )?;
+        }
+        Ok(())
+    }
+}
+
 static RENDER_UMA_DIAG_IGNORED_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Returns the active seed count for the single-variable render UMA diagnostic when enabled on
@@ -248,6 +500,10 @@ pub(crate) struct PoolSet {
     heap_blocks: u32,
     /// Freelist entries of every allocator's UMA pool.
     seeds: u32,
+    /// Physical backing seed capacity of every allocator's UMA pool.
+    backing_seeds: u32,
+    /// Whether built with the single-variable render UMA diagnostic placement.
+    diag: bool,
 }
 
 fn alloc(
@@ -330,14 +586,17 @@ impl Allocator {
             placement,
             placement.seeds(),
             false,
+            0,
         )
     }
     /// Render allocator with fixed `placement` backing and freelist ring (`+0x1c`), seeded with
     /// `active_seeds` entries in `init_uma_pool` and manager `+0x24/+0x2c/+0x48` (idle shrink
     /// disabled). Used by the single-variable G15C render UMA active-seed diagnostic.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_at_diag(
         o: &mut Objects,
         fw_factory: &Factory,
+        vm_id: u64,
         local_idx: u64,
         hw_slot: u32,
         heap: &Arc<FwObject>,
@@ -354,6 +613,7 @@ impl Allocator {
             placement,
             active_seeds,
             true,
+            vm_id,
         )
     }
     /// Base render allocator backed as a permanent 8 MiB (`2048`-page) base plus six detachable
@@ -376,6 +636,7 @@ impl Allocator {
             Placement::Base,
             Placement::Base.seeds(),
             false,
+            vm.id(),
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -389,6 +650,7 @@ impl Allocator {
         placement: Placement,
         active_seeds: u32,
         log_diag: bool,
+        vm_id: u64,
     ) -> Result<Self> {
         placement.check_render(fw_factory.wide_render_scs)?;
         if local_idx >= sizes::MAX_VM_PB_SLOTS as u64
@@ -488,7 +750,8 @@ impl Allocator {
         if log_diag {
             dev_info!(
                 fw_factory.dev(),
-                "G16: render UMA diag: local={} hw_slot={} uma_slot={} desc={:#x} pool={:#x}..{:#x} ({} MiB) freelist={:#x}..{:#x} ({} KiB, records={:#x}) list={:#x} aux={:#x} active_seeds={} row_words={} shrink={}\n",
+                "G16: render UMA diag: vm={} local={} hw_slot={} uma_slot={} desc={:#x} pool={:#x}..{:#x} ({} MiB) freelist={:#x}..{:#x} ({} KiB, records={:#x}) list={:#x} aux={:#x} active_seeds={} row_words={} shrink={}\n",
+                vm_id,
                 local_idx,
                 hw_slot,
                 engine::RENDER_UMA_SLOT + hw_slot,
@@ -938,12 +1201,14 @@ impl PoolSet {
                 fw_factory.wide_render_scs,
             );
         }
+        let vm_id = shrink_vm.map_or(0, |vm| vm.id());
         let mut units = KVec::with_capacity(sizes::BASE_PB_SLOTS, GFP_KERNEL)?;
         for (local, &hw_slot) in slots.iter().enumerate() {
             let unit = if let Some(active_seeds) = diag_active {
                 Allocator::new_at_diag(
                     o,
                     fw_factory,
+                    vm_id,
                     local as u64,
                     hw_slot as u32,
                     &heap,
@@ -978,6 +1243,12 @@ impl PoolSet {
             heap,
             heap_blocks,
             seeds: diag_active.unwrap_or(Placement::Base.seeds()),
+            backing_seeds: if diag_active.is_some() {
+                RENDER_UMA_DIAG_BACKING_SEEDS
+            } else {
+                Placement::Base.seeds()
+            },
+            diag: diag_active.is_some(),
         })
     }
     /// The SCS-capable allocators of this set's VM (ray-query scratch): one per base PB slot,
@@ -998,11 +1269,21 @@ impl PoolSet {
             heap,
             heap_blocks: self.heap_blocks,
             seeds,
+            backing_seeds: seeds,
+            diag: false,
         })
     }
     /// Freelist entries of the set's UMA pools.
     pub(crate) fn seeds(&self) -> u32 {
         self.seeds
+    }
+    /// Physical backing seed capacity of the set's UMA pools.
+    pub(crate) fn backing_seeds(&self) -> u32 {
+        self.backing_seeds
+    }
+    /// Whether this set was built with the single-variable render UMA diagnostic placement.
+    pub(crate) fn diag(&self) -> bool {
+        self.diag
     }
     #[allow(dead_code)]
     pub(crate) fn unit(&self, k: usize) -> Option<&Allocator> {
@@ -1138,6 +1419,9 @@ pub(crate) struct Pools {
     vm_last: [Option<Arc<PbEpoch>>; VM_LAST_ENTRIES],
     /// A closed VM's [`Self::vm_last`] entry was recorded since the last reclaim pass.
     closed_vm_last: bool,
+    /// Bounded per-VM counters of actual published render `f.pb_slot` selection (base local 0/1
+    /// vs stock extension slots 2..5 vs SCS).
+    render_uma_vms: RenderUmaVmTable,
 }
 /// Entries of [`Pools::vm_last`]: one per TTBAT user slot (ASIDs `1..=MAX_VMS`).
 const VM_LAST_ENTRIES: usize = sizes::MAX_VMS as usize + 1;
@@ -1167,6 +1451,7 @@ impl Pools {
             quarantined_epochs: [const { None }; sizes::PB_SLOTS],
             vm_last: [const { None }; VM_LAST_ENTRIES],
             closed_vm_last: false,
+            render_uma_vms: RenderUmaVmTable::new(),
         }
     }
     /// Allocates [`Pools`] directly on the heap so probe/backend bring-up does not stage the
@@ -1198,9 +1483,26 @@ impl Pools {
                 quarantined_epochs: [const { None }; sizes::PB_SLOTS],
                 vm_last: [const { None }; VM_LAST_ENTRIES],
                 closed_vm_last: false,
+                render_uma_vms: RenderUmaVmTable::new(),
             }),
             GFP_KERNEL,
         )?)
+    }
+    /// Records actual published render `f.pb_slot` selection for `vm_id` into the bounded
+    /// per-VM table (`aurora-g16/stats`).
+    #[allow(dead_code)]
+    pub(crate) fn record_render_uma_use(
+        &mut self,
+        vm_id: u64,
+        flight: RenderUmaFlightUse,
+        renders: u32,
+    ) {
+        self.render_uma_vms.record(vm_id, flight, renders);
+    }
+    /// Bounded per-VM render UMA slot-use table for off-lock debugfs formatting.
+    #[allow(dead_code)]
+    pub(crate) fn render_uma_usage(&self) -> &RenderUmaVmTable {
+        &self.render_uma_vms
     }
     /// Bitmask of permanently quarantined device-wide PB/UMA allocator slots (`0..PB_SLOTS`).
     pub(crate) fn quarantined_mask(&self) -> u32 {

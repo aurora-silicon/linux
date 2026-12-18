@@ -3863,8 +3863,11 @@ impl Firmware {
                 for j2 in f.group.iter() {
                     j2.resources.commit_render(j2.progress.count());
                 }
+                let uma_use = job.resources.render_uma_flight_use(a)?;
                 job.resources
                     .publish_pb_batch(a, f.uma_submitted, f.renders)?;
+                self.pools
+                    .record_render_uma_use(job.vm.id, uma_use, f.renders);
                 f.pb_seq = self.pools.publish_flight(a);
                 // Notifier service dereferences u32 counters; the host ordering ledger
                 // remains u64. Eight-byte spacing is retained allocation padding. Always

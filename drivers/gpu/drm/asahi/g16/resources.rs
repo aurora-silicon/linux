@@ -3535,6 +3535,48 @@ impl Prepared {
     pub(crate) fn publish_pb_batch(&self, k: usize, submitted: u64, renders: u32) -> Result {
         self.pb_allocator(k)?.publish_batch(submitted, renders)
     }
+    /// Identifies the allocator class (base local 0/1 vs stock extension 2..5 vs SCS) and
+    /// sampled UMA pool config that actually serve hardware slot `k` (`f.pb_slot`).
+    pub(crate) fn render_uma_flight_use(
+        &self,
+        k: usize,
+    ) -> Result<super::pools::RenderUmaFlightUse> {
+        let base = self.render()?;
+        let base_hw_slots = [base.base_pb_slots[0] as u8, base.base_pb_slots[1] as u8];
+        if let Some(local) = base.base_pb_slots.iter().position(|&slot| slot == k) {
+            if self.render_scs {
+                let scs = base.scs.as_ref().ok_or(EINVAL)?;
+                return Ok(super::pools::RenderUmaFlightUse {
+                    kind: super::pools::RenderUmaSlotKind::Scs { local },
+                    diag: false,
+                    backing_seeds: scs.pools.backing_seeds(),
+                    active_seeds: scs.pools.seeds(),
+                    base_hw_slots,
+                });
+            }
+            return Ok(super::pools::RenderUmaFlightUse {
+                kind: super::pools::RenderUmaSlotKind::Base { local },
+                diag: base.pools.diag(),
+                backing_seeds: base.pools.backing_seeds(),
+                active_seeds: base.pools.seeds(),
+                base_hw_slots,
+            });
+        }
+        if self.render_scs {
+            return Err(EINVAL);
+        }
+        let idx = k.checked_sub(super::hw::sizes::WARM_PB_SLOTS).ok_or(EINVAL)?;
+        if self.pb_ext.get(idx).and_then(SetOnce::as_ref).is_none() {
+            return Err(EINVAL);
+        }
+        Ok(super::pools::RenderUmaFlightUse {
+            kind: super::pools::RenderUmaSlotKind::Ext { hw_slot: k },
+            diag: base.pools.diag(),
+            backing_seeds: base.pools.backing_seeds(),
+            active_seeds: base.pools.seeds(),
+            base_hw_slots,
+        })
+    }
     pub(crate) fn pb_flight_retired(
         &self,
         k: usize,
