@@ -86,3 +86,11 @@ void aurora_trace_complete(u32 qid, u64 stamp, u64 hw_stamp, u64 gpu_start,
 				      fence ? fence->seqno : 0,
 				      aurora_trace_counter());
 }
+
+void aurora_trace_memory_refused(u64 bytes, u64 used, u64 kernel, u64 limit,
+				 bool device, bool unreclaimable, bool transfer)
+{
+	if (trace_aurora_memory_refused_enabled())
+		trace_aurora_memory_refused(bytes, used, kernel, limit, device,
+					    unreclaimable, transfer);
+}

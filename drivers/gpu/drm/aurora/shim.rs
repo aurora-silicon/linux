@@ -349,6 +349,15 @@ extern "C" {
         qid: u32, stamp: u64, hw_stamp: u64, gpu_start: u64, gpu_end: u64,
         fence: *mut bindings::dma_fence,
     );
+    fn aurora_trace_memory_refused(
+        bytes: u64,
+        used: u64,
+        kernel: u64,
+        limit: u64,
+        device: bool,
+        unreclaimable: bool,
+        transfer: bool,
+    );
 }
 
 shim_pass!(
@@ -1974,6 +1983,30 @@ pub(crate) fn trace_complete(
     });
     // SAFETY: `raw` is either null or a live `dma_fence` reference held by the caller.
     unsafe { aurora_trace_complete(qid, stamp, hw_stamp, gpu_start, gpu_end, raw) };
+}
+
+#[inline]
+pub(crate) fn trace_memory_refused(
+    bytes: u64,
+    used: u64,
+    kernel: u64,
+    limit: u64,
+    device: bool,
+    unreclaimable: bool,
+    transfer: bool,
+) {
+    // SAFETY: static-key tracepoint helper with plain scalar arguments.
+    unsafe {
+        aurora_trace_memory_refused(
+            bytes,
+            used,
+            kernel,
+            limit,
+            device,
+            unreclaimable,
+            transfer,
+        );
+    }
 }
 
 pub(crate) type StageAShowFn = unsafe extern "C" fn(*mut c_void, *mut u8, usize) -> isize;

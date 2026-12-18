@@ -11,6 +11,7 @@
 #if !defined(AURORA_TRACE_H) || defined(TRACE_HEADER_MULTI_READ)
 #define AURORA_TRACE_H
 
+#include <linux/limits.h>
 #include <linux/tracepoint.h>
 
 /* KICK lifecycle: phase 0 ioctl entry, 1 published, 2 ioctl return. */
@@ -225,6 +226,39 @@ TRACE_EVENT(aurora_complete,
 		  __entry->qid, __entry->stamp, __entry->hw_stamp,
 		  __entry->gpu_start, __entry->gpu_end,
 		  __entry->fence_ctx, __entry->fence_seq, __entry->counter)
+);
+
+/* GPU memory accounting refusal at the failed atomic limit check. */
+TRACE_EVENT(aurora_memory_refused,
+	TP_PROTO(u64 bytes, u64 used, u64 kernel, u64 limit,
+		 bool device, bool unreclaimable, bool transfer),
+	TP_ARGS(bytes, used, kernel, limit, device, unreclaimable, transfer),
+	TP_STRUCT__entry(
+		__field(u64, bytes)
+		__field(u64, used)
+		__field(u64, kernel)
+		__field(u64, limit)
+		__field(bool, device)
+		__field(bool, unreclaimable)
+		__field(bool, transfer)
+		__field(bool, overflow)
+	),
+	TP_fast_assign(
+		__entry->bytes = bytes;
+		__entry->used = used;
+		__entry->kernel = kernel;
+		__entry->limit = limit;
+		__entry->device = device;
+		__entry->unreclaimable = unreclaimable;
+		__entry->transfer = transfer;
+		__entry->overflow = bytes > U64_MAX - used;
+	),
+	TP_printk("op=%s scope=%s budget=%s bytes=%llu used=%llu kernel=%llu limit=%llu overflow=%d",
+		  __entry->transfer ? "transfer" : "reserve",
+		  __entry->device ? "device" : "client",
+		  __entry->unreclaimable ? "unreclaimable" : "committed",
+		  __entry->bytes, __entry->used, __entry->kernel, __entry->limit,
+		  __entry->overflow)
 );
 
 #endif
