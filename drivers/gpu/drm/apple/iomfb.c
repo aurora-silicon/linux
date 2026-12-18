@@ -7379,8 +7379,11 @@ bool dcp_resolve_phys_mode_for_notch(struct apple_dcp *dcp,
 		    !dcp_scaling_supported(dcp) || internal ||
 		    (exact->mode.type & DRM_MODE_TYPE_PREFERRED) ||
 		    !pref_w || exact_area >= pref_area) {
-			if (out_phys)
+			if (out_phys) {
 				*out_phys = exact->mode;
+				drm_mode_set_crtcinfo(out_phys,
+						      CRTC_INTERLACE_HALVE_V);
+			}
 			return true;
 		}
 	}
@@ -7452,14 +7455,19 @@ bool dcp_resolve_phys_mode_for_notch(struct apple_dcp *dcp,
 
 	if (!best) {
 		if (exact) {
-			if (out_phys)
+			if (out_phys) {
 				*out_phys = exact->mode;
+				drm_mode_set_crtcinfo(out_phys,
+						      CRTC_INTERLACE_HALVE_V);
+			}
 			return true;
 		}
 		return false;
 	}
-	if (out_phys)
+	if (out_phys) {
 		*out_phys = best->mode;
+		drm_mode_set_crtcinfo(out_phys, CRTC_INTERLACE_HALVE_V);
+	}
 	return true;
 }
 
@@ -7838,8 +7846,11 @@ bool dcp_crtc_mode_fixup(struct drm_crtc *crtc,
 
 		if (dcp_resolve_phys_mode(dcp, mode,
 					  dcp_active_scaling_mode(dcp), &phys)) {
-			if (adjusted_mode)
+			if (adjusted_mode) {
 				drm_mode_copy(adjusted_mode, &phys);
+				drm_mode_set_crtcinfo(adjusted_mode,
+						      CRTC_INTERLACE_HALVE_V);
+			}
 			return true;
 		}
 	}

@@ -1517,6 +1517,15 @@ static int apple_atomic_check(struct drm_device *dev,
 	if (ret)
 		return ret;
 
+	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
+		if (!crtc_state->enable)
+			continue;
+		if (!crtc_state->adjusted_mode.crtc_clock &&
+		    crtc_state->adjusted_mode.clock > 0)
+			drm_mode_set_crtcinfo(&crtc_state->adjusted_mode,
+					      CRTC_INTERLACE_HALVE_V);
+	}
+
 	if (state->legacy_cursor_update)
 		state->async_update = !drm_atomic_helper_async_check(dev, state);
 
@@ -2455,6 +2464,7 @@ static int apple_connector_mode_fastset(struct drm_connector *conn,
 			return 0;
 		new_cs->mode_changed = false;
 		drm_mode_copy(&new_cs->adjusted_mode, &new_cs->mode);
+		drm_mode_set_crtcinfo(&new_cs->adjusted_mode, CRTC_INTERLACE_HALVE_V);
 		return drm_atomic_add_affected_planes(state, new->crtc);
 	}
 
@@ -2477,6 +2487,7 @@ static int apple_connector_mode_fastset(struct drm_connector *conn,
 
 	new_cs->mode_changed = false;
 	drm_mode_copy(&new_cs->adjusted_mode, &new_phys);
+	drm_mode_set_crtcinfo(&new_cs->adjusted_mode, CRTC_INTERLACE_HALVE_V);
 	ret = drm_atomic_add_affected_planes(state, new->crtc);
 	if (ret)
 		return ret;
@@ -2550,6 +2561,8 @@ static int apple_connector_atomic_check(struct drm_connector *conn,
 			    apple_same_phys_mode(dcp, dcp_crtc_phys_mode(old_cs),
 						 &new_phys)) {
 				drm_mode_copy(&crtc_state->adjusted_mode, &new_phys);
+				drm_mode_set_crtcinfo(&crtc_state->adjusted_mode,
+						      CRTC_INTERLACE_HALVE_V);
 				ret = drm_atomic_add_affected_planes(state, new->crtc);
 				if (ret)
 					return ret;
@@ -2662,6 +2675,7 @@ static int apple_encoder_atomic_check(struct drm_encoder *encoder,
 		return -EINVAL;
 
 	drm_mode_copy(&crtc_state->adjusted_mode, &phys);
+	drm_mode_set_crtcinfo(&crtc_state->adjusted_mode, CRTC_INTERLACE_HALVE_V);
 	return 0;
 }
 
