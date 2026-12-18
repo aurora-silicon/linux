@@ -178,6 +178,7 @@ int apple_gl2_dma_uat_retype_pt(phys_addr_t pa, u32 level, bool is_root,
 int apple_gl2_dma_uat_untype_pt(phys_addr_t pa);
 int apple_gl2_dma_uat_set_ttb(phys_addr_t ttbat_pa, u32 slot, u64 ttb0,
 			      u64 ttb1, bool clean_poc);
+/* Returns 0 (no TLBI pin queued), 1 (TLBI pin queued), or negative errno. */
 int apple_gl2_dma_uat_write_entry(phys_addr_t table_pa, u32 index, u64 pte,
 				  u32 level, bool allow_mmio, bool clean_poc);
 int apple_gl2_dma_uat_write_range(phys_addr_t table_pa, u32 start, u32 count,

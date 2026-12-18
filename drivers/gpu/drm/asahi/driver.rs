@@ -1227,6 +1227,7 @@ impl AsahiPlatformDriver {
         sleep_pd_init(pdev.as_ref())?;
         crate::memacct::LEDGER.configure();
         let uat_oas = crate::pgtable::dt_uat_oas(pdev.as_ref(), cfg.uat_oas);
+        crate::g16::check_fw_mmio_allowed(pdev.as_ref(), cfg)?;
         // SAFETY: the qualified UAT output width constrains this device's DMA.
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(uat_oas)?)? };
         let resources = regs::Resources::new(pdev)?;

@@ -638,10 +638,12 @@ static int gl2_dma_uat_write_entry(phys_addr_t table_pa, u32 index, u64 pte,
 
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_GPU_UAT_WRITE_ENTRY, (u64)table_pa,
 				   (u64)index, pte, lf, 0);
-	if (unlikely(ret.rc != 0))
+	if (unlikely(ret.rc != 0)) {
 		pr_err_ratelimited("GPU_UAT WRITE_ENTRY refused (tbl=%pa idx=%u lvl=%u rc=%lld)\n",
 				   &table_pa, index, level, ret.rc);
-	return (int)ret.rc;
+		return (int)ret.rc;
+	}
+	return ret.val ? 1 : 0;
 }
 
 static int gl2_dma_uat_write_range(phys_addr_t table_pa, u32 start, u32 count,

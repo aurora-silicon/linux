@@ -69,8 +69,10 @@ int asahi_gl2_uat_write_entry(u64 table_pa, u32 index, u64 pte, u32 level,
 					       pte, level, allow_mmio,
 					       clean_poc);
 
-	if (!rc)
+	if (rc > 0) {
 		asahi_gl2_uat_mark_dirty();
+		return 0;
+	}
 	return rc;
 }
 
@@ -122,8 +124,8 @@ int asahi_gl2_uat_check_mmio_allowed(struct device *dev, u64 pa, u64 size)
 {
 	struct device_node *np;
 	const __be32 *fp;
-	u64 pstart, pend;
-	int idx, len = 0;
+	u64 pstart, pend, cur;
+	int idx, len = 0, ac = 0, sc = 0, ec = 0, nent = 0;
 
 	if (!size)
 		return 0;
@@ -136,27 +138,13 @@ int asahi_gl2_uat_check_mmio_allowed(struct device *dev, u64 pa, u64 size)
 		return -EINVAL;
 	pend = ((pa + (size - 1ULL)) + SZ_16K) & ~(SZ_16K - 1ULL);
 
-	for (idx = 0; ; idx++) {
-		struct resource res;
-		u64 r0, r1;
-
-		if (of_address_to_resource(np, idx, &res))
-			break;
-		if (!resource_size(&res))
-			continue;
-		r0 = (u64)res.start & ~(SZ_16K - 1ULL);
-		r1 = ((u64)res.end + SZ_16K) & ~(SZ_16K - 1ULL);
-		if (pstart >= r0 && pend <= r1)
-			return 0;
-	}
-
 	fp = of_get_property(np, "apple,fw-mmio-ranges", &len);
 	if (fp && len > 0) {
-		int ac = of_n_addr_cells(np);
-		int sc = of_n_size_cells(np);
-		int ec = ac + sc;
-		int nent, i;
+		int i;
 
+		ac = of_n_addr_cells(np);
+		sc = of_n_size_cells(np);
+		ec = ac + sc;
 		if (ac < 1 || ac > 2 || sc < 1 || sc > 2 ||
 		    (len % (ec * 4)) != 0) {
 			dev_err(dev,
@@ -169,16 +157,54 @@ int asahi_gl2_uat_check_mmio_allowed(struct device *dev, u64 pa, u64 size)
 			const __be32 *e = fp + i * ec;
 			u64 fpa = of_read_number(e, ac);
 			u64 fsz = of_read_number(e + ac, sc);
-			u64 f0, f1;
 
 			if (!fsz)
 				continue;
-			f0 = fpa & ~(SZ_16K - 1ULL);
-			f1 = ((fpa + (fsz - 1ULL)) + SZ_16K) & ~(SZ_16K - 1ULL);
-			if (pstart >= f0 && pend <= f1)
-				return 0;
+			if ((fpa & (SZ_16K - 1ULL)) || (fsz & (SZ_16K - 1ULL)) ||
+			    fpa > U64_MAX - fsz) {
+				dev_err(dev,
+					"GL2 UAT: unaligned or invalid apple,fw-mmio-ranges[%d] %#llx+%#llx\n",
+					i, fpa, fsz);
+				return -EINVAL;
+			}
 		}
 	}
+
+	/* Advance cursor across adjacent or overlapping reg and apple,fw-mmio-ranges entries. */
+	cur = pstart;
+	while (cur < pend) {
+		u64 next = cur;
+		int i;
+
+		for (idx = 0; ; idx++) {
+			struct resource res;
+			u64 r0, r1;
+
+			if (of_address_to_resource(np, idx, &res))
+				break;
+			if (!resource_size(&res))
+				continue;
+			r0 = (u64)res.start & ~(SZ_16K - 1ULL);
+			r1 = ((u64)res.end + SZ_16K) & ~(SZ_16K - 1ULL);
+			if (r0 <= cur && r1 > next)
+				next = r1;
+		}
+		for (i = 0; i < nent; i++) {
+			const __be32 *e = fp + i * ec;
+			u64 fpa = of_read_number(e, ac);
+			u64 fsz = of_read_number(e + ac, sc);
+
+			if (!fsz)
+				continue;
+			if (fpa <= cur && fpa + fsz > next)
+				next = fpa + fsz;
+		}
+		if (next == cur)
+			break;
+		cur = next;
+	}
+	if (cur >= pend)
+		return 0;
 
 	dev_err(dev,
 		"GL2 UAT: firmware MMIO address range %#llx+%#llx is missing from DT apple,fw-mmio-ranges and reg\n",
