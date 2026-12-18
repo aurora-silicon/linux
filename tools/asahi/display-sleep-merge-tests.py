@@ -57,7 +57,17 @@ assert prefix.index(v27) < prefix.index(native)
 pre = common + r'''
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
-struct apple_dcp { bool v27, early, native26, crashed, sleep_cold_stopped, ext26_blocked, ext26_pm_preparing, ext26_pm_work_off; int ext26_blank_work; struct dcp_ext272 *ext272; };
+#define dev_warn(...) ((void)0)
+enum { DCP_FIRMWARE_V_13_5 = 1, DRM_MODE_CONNECTOR_USB = 2 };
+struct apple_dcp_typec_route { bool tunnel; };
+static bool j314s, dry_run;
+static bool apple_sleep_dry_run(void) { return dry_run; }
+static bool of_machine_is_compatible(const char *name) { return j314s && !strcmp(name, "apple,j314s"); }
+struct apple_dcp {
+    int fw_compat, fixed_connector_type;
+    bool typec_cable_connected;
+    struct apple_dcp_typec_route *active_typec_route;
+    bool v27, early, native26, crashed, sleep_cold_stopped, ext26_blocked, ext26_pm_preparing, ext26_pm_work_off; int ext26_blank_work; struct dcp_ext272 *ext272; };
 struct device { struct apple_dcp *d; };
 static int invalidations, cancellations, disables; static bool firmware;
 static void *dev_get_drvdata(struct device *v) { return v->d; }
@@ -71,6 +81,7 @@ static bool dcp_is_ext26(struct apple_dcp *d) { return d->native26; }
 static void cancel_work_sync(int *w) { cancellations++; }
 static void dcp_disable_typec_work(struct apple_dcp *d, bool sync) { disables++; }
 '''
+pre += function(dcp, 'dcp_j314s_dp_sleep_veto')
 tests = r'''
 int main(void) {
  struct apple_dcp d={.v27=true,.native26=true}; struct device dev={.d=&d}; firmware=true;
@@ -85,6 +96,16 @@ int main(void) {
  firmware=false; assert(dcp_platform_prepare(&dev)==42 && dpms_prepares==n+2 && !dpms_deep && invalidations==1);
  d.early=false; firmware=true; assert(dcp_platform_prepare(&dev)==42 && dpms_prepares==n+3 && !dpms_deep);
  d.v27=true; assert(dcp_platform_prepare(&dev)==0 && dpms_prepares==n+4 && dpms_deep && invalidations==2);
+ d=(struct apple_dcp){.fw_compat=DCP_FIRMWARE_V_13_5, .fixed_connector_type=DRM_MODE_CONNECTOR_USB,
+                      .typec_cable_connected=true};
+ assert(dcp_platform_prepare(&dev)==42);
+ j314s=true; assert(dcp_platform_prepare(&dev)==-EBUSY);
+ dry_run=true; assert(dcp_platform_prepare(&dev)==42);
+ dry_run=false; firmware=false; assert(dcp_platform_prepare(&dev)==42);
+ firmware=true;
+ struct apple_dcp_typec_route route={.tunnel=true};
+ d.active_typec_route=&route; assert(dcp_platform_prepare(&dev)==42);
+ route.tunnel=false; assert(dcp_platform_prepare(&dev)==-EBUSY);
 }
 '''
 for label, body, negative in [('prepare', prefix, False),
