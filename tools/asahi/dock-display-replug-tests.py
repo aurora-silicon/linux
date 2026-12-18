@@ -254,6 +254,7 @@ static bool iomfb_present_brightness_only_h17p(struct apple_dcp *d) { (void)d; r
 static bool iomfb_channels_idle(struct apple_dcp *d) { (void)d; return true; }
 static void dcp_peer_record_retired_v27(struct apple_dcp *d, u32 id) { (void)d; (void)id; }
 static void iomfb_queue_advance(struct apple_dcp *d) { (void)d; advanced++; }
+static bool iomfb_dropped_add_h17p(struct apple_dcp *d, struct iomfb_scanout_h17p *s) { (void)d; (void)s; return true; }
 #define list_add_tail(a, b) ((void)(a), (void)(b))
 
 /* The CRTC's power-off, outside the watchdog. */

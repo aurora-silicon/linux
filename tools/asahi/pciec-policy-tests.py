@@ -2683,6 +2683,7 @@ typedef struct { int v; } atomic_t;
 #define EIO 5
 #define APPLE_DPIN_MAX 2
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define lockdep_assert_held(l) ((void)(l))
 #define scoped_guard(type, lock) if ((void)(lock), 1)
 #define dev_err(dev, ...) ((void)(dev), errs++)
@@ -2710,10 +2711,14 @@ struct apple_cio {
     struct apple_dpin_ctx dpin[APPLE_DPIN_MAX];
     bool pcie_tunnel_populated, pcie_quiesce_pending;
     bool resume_link_failed, link_lost_restart, link_lost_recheck;
+    bool wake_restart_owed, wake_restart_refused, wake_restart_degraded;
     unsigned int link_lost_cycles;
     u64 link_lost_cycle_activity;
     atomic_t fw_dead_end, fw_dead_end_logged;
     void *rtk;
+    bool rtk_off;
+    void *lstx_gpio;
+    bool lstx_high;
     void *t6040_phy;
     char *rc_base;
 };
@@ -3104,6 +3109,7 @@ struct apple_cio {
     u64 link_lost_cycle_activity;
     atomic_t fw_dead_end;
     bool removing, resume_recovery_failed, sleep_peer_wanted, link_lost_restart;
+    bool wake_restart_owed;
 };
 #define container_of(p, type, member) ((type *)(p))
 #define to_delayed_work(w) (w)
@@ -3111,6 +3117,7 @@ struct apple_cio {
 #define APPLE_CIO_LINK_LOST_CYCLES 3
 #define APPLE_CIO_LINK_LOST_INTERVAL 10000
 #define APPLE_CIO_LINK_LOST_MS 3000
+#define APPLE_CIO_WAKE_RESTART_RETRY_MS 50
 #define system_freezable_wq 1
 #define msecs_to_jiffies(ms) (ms)
 #define dev_info(...) ((void)0)
@@ -3128,6 +3135,7 @@ static bool apple_cio_has_peer(struct apple_cio *acio, u64 *activity)
     return false;
 }
 static void typec_thunderbolt_switch_notify(int sw) { notifications++; }
+static void typec_thunderbolt_switch_notify_restore(int sw) { notifications++; }
 static void queue_delayed_work(int wq, struct work_struct *work, int ms)
 {
     assert(ms > 0);
