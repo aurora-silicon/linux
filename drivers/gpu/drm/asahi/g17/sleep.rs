@@ -855,7 +855,9 @@ impl Firmware {
         if let Some(secondary) = self.secondary.as_mut() {
             secondary.boot()?;
         }
-        self.uat.invalidate_reserved_tables();
+        self.uat
+            .invalidate_reserved_tables()
+            .inspect_err(at("reserved-table rescan"))?;
         let merged = self.uat.merge_reserved(tables).inspect_err(at("merge"))?;
         // After the firmware starts it builds its kernel-window tables in the
         // reserved no-map l2-pagetables region (translation memory the image does

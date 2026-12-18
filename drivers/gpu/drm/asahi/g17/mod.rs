@@ -2924,7 +2924,10 @@ impl Gpu {
                 geometry,
                 true,
                 mmu::UatFirmware::PublishedRoots {
-                    secondary_root_offset: cfg.secondary_root_offset,
+                    secondary_root_offset: crate::pgtable::dt_uat_secondary_root_offset(
+                        dev.as_ref().as_ref(),
+                        cfg.secondary_root_offset,
+                    ),
                 },
                 cfg.uat_quirks,
             )
@@ -3055,7 +3058,10 @@ impl Gpu {
                 .inspect_err(at("G17 gating after the coprocessor boot"))?;
         }
         // The firmware built its root and kernel-window tables while booting.
-        session.uat.invalidate_reserved_tables();
+        session
+            .uat
+            .invalidate_reserved_tables()
+            .inspect_err(at("reserved-table rescan"))?;
         let root_entries = session
             .uat
             .adopt_firmware_root_entries()
@@ -3163,7 +3169,10 @@ impl Gpu {
                 geometry,
                 true,
                 mmu::UatFirmware::PublishedRoots {
-                    secondary_root_offset: cfg.secondary_root_offset,
+                    secondary_root_offset: crate::pgtable::dt_uat_secondary_root_offset(
+                        dev.as_ref().as_ref(),
+                        cfg.secondary_root_offset,
+                    ),
                 },
                 cfg.uat_quirks,
             ).inspect_err(at("UAT"))?,
@@ -3183,7 +3192,10 @@ impl Gpu {
         ).inspect_err(at("metrics"))?;
         let primary = Coprocessor::new(pdev, dev, cfg, &uat, shared, Role::Primary)
             .inspect_err(at("primary setup"))?;
-        let secondary = match cfg.secondary_root_offset {
+        let secondary = match crate::pgtable::dt_uat_secondary_root_offset(
+            dev.as_ref().as_ref(),
+            cfg.secondary_root_offset,
+        ) {
             Some(_) => Some(
                 Coprocessor::new(pdev, dev, cfg, &uat, shared, Role::Secondary)
                     .inspect_err(at("secondary setup"))?,
@@ -3251,7 +3263,10 @@ impl Gpu {
             secondary.boot().inspect_err(at("secondary RTKit"))?;
         }
         // The firmware built its root and kernel-window tables while booting.
-        session.uat.invalidate_reserved_tables();
+        session
+            .uat
+            .invalidate_reserved_tables()
+            .inspect_err(at("reserved-table rescan"))?;
         let root_entries = match cfg.adopt_root_entries {
             true => Some(session.uat.adopt_firmware_root_entries().inspect_err(at("adopt roots"))?),
             false => None,

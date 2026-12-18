@@ -62,6 +62,25 @@ fn tlbi_pages(asid: Asid, va: usize, len: usize) {
     }
 }
 
+/// Releases pages the GL2 monitor still holds for cleared GPU mappings, if any are pending.
+///
+/// Every TLB invalidation helper below does this. An unmap that issues no invalidation, because
+/// no context can have cached the mapping, must call it before its pages can be freed.
+#[inline(always)]
+pub(crate) fn tlbi_drain_gl2() {
+    if !crate::pgtable::gl2_active() {
+        return;
+    }
+    unsafe extern "C" {
+        fn asahi_gl2_uat_drain_if_dirty();
+    }
+    // SAFETY: Called only when the inline GL2 UAT static key is enabled;
+    // never called from the GPU submission path.
+    unsafe {
+        asahi_gl2_uat_drain_if_dirty();
+    }
+}
+
 /// Invalidate the entire GPU TLB.
 #[inline(always)]
 pub(crate) fn tlbi_all() {
@@ -69,6 +88,7 @@ pub(crate) fn tlbi_all() {
     unsafe {
         asm!(".arch armv8.4-a", "tlbi vmalle1os",);
     }
+    tlbi_drain_gl2();
 }
 
 /// Invalidate all TLB entries for a given ASID.
@@ -88,6 +108,7 @@ pub(crate) fn tlbi_asid(asid: Asid) {
             x = in(reg) (u64::from(asid) << 48)
         );
     }
+    tlbi_drain_gl2();
 }
 
 /// Invalidate a single page for a given ASID.
@@ -108,6 +129,7 @@ pub(crate) fn tlbi_page(asid: Asid, va: usize) {
             x = in(reg) val
         );
     }
+    tlbi_drain_gl2();
 }
 
 /// Invalidate a range of pages for a given ASID.
@@ -187,6 +209,7 @@ fn tlbi_range_ops(asid: Asid, va: usize, len: usize) {
             x = in(reg) val | ((base - 1) << 39)
         );
     }
+    tlbi_drain_gl2();
 }
 
 /// Range length from which [`tlbi_range_or_asid`] invalidates the whole ASID.
@@ -256,6 +279,7 @@ pub(crate) fn tlbi_range_or_asid(asid: Asid, va: usize, len: usize) {
             x = in(reg) val
         );
     }
+    tlbi_drain_gl2();
 }
 
 /// Issue a memory barrier (`dsb sy`).

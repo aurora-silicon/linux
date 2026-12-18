@@ -88,7 +88,8 @@ impl Carried {
         // SAFETY: The helper initializes the entire resource on return of 1.
         let extra = unsafe { asahi_g17_boot_l2(resource.as_mut_ptr()) };
         kernel::error::to_result(extra)?;
-        let mut l2 = if extra == 1 {
+        let gl2_uat = crate::pgtable::gl2_active();
+        let mut l2 = if extra == 1 && !gl2_uat {
             // SAFETY: The helper resolved and validated the shared table.
             Some(unsafe { resource.assume_init() })
         } else {
@@ -98,6 +99,14 @@ impl Carried {
         for name in names.split_inclusive(|byte| *byte == 0) {
             let name = CStr::from_bytes_with_nul(name).map_err(|_| EINVAL)?;
             if name.is_empty() || name.to_bytes() == READ_ONLY {
+                continue;
+            }
+            if gl2_uat
+                && matches!(
+                    name.to_bytes(),
+                    b"ttbs" | b"pagetables" | b"l2-pagetables" | b"shared-l2" | b"pagetables-l2"
+                )
+            {
                 continue;
             }
             let res = node.reserved_mem_region_to_resource_byname(name)?;

@@ -38,6 +38,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pm_runtime.h>
+#include <linux/apple_gl2_dma.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/once.h>
@@ -190,6 +191,9 @@ struct apple_nvme_queue {
 
 	bool is_adminq;
 	bool enabled;
+	bool tcb_retyped;
+	struct page *tcb_page;
+	size_t tcb_alloc_size;
 };
 
 static inline u32 apple_nvme_cq_state(u16 head, u8 phase)
@@ -250,6 +254,7 @@ struct apple_nvme_iod {
 	 */
 	bool tcb_stale;
 	unsigned int tcb_stale_stops;
+	u16 nprps;
 };
 
 struct apple_nvme_hw {
@@ -359,6 +364,12 @@ struct apple_nvme {
 	void __iomem *mmio_coproc;
 	void __iomem *mmio_nvme;
 	void __iomem *mmio_nvmmu;
+	void __iomem *mmio_nvmmu_regs;
+	phys_addr_t nvmmu_reg_pa;
+	bool nvmmu_mediated;
+	struct page **shadow_prp_pages;
+	phys_addr_t *shadow_prp_pas;
+	unsigned int shadow_prp_count;
 	const struct apple_nvme_hw *hw;
 
 	struct device **pd_dev;
@@ -947,10 +958,29 @@ static void apple_nvme_fault_exit(void)
 }
 #endif
 
+static __always_inline bool apple_nvme_nvmmu_mediated(const struct apple_nvme *anv)
+{
+	return apple_gl2_dma_nvmmu_active() && anv->nvmmu_mediated;
+}
+
 /* Returns -EIO if the NVMMU reports that the TCB was not invalidated. */
 static int apple_nvmmu_inval(struct apple_nvme_queue *q, unsigned int tag)
 {
 	struct apple_nvme *anv = queue_to_apple_nvme(q);
+
+	if (apple_nvme_nvmmu_mediated(anv)) {
+		u32 qid = q->is_adminq ? APPLE_GL2_NVMMU_Q_ASQ :
+					 APPLE_GL2_NVMMU_Q_IOSQ;
+		u32 stat = 0;
+		int rc;
+
+		rc = apple_gl2_dma_nvmmu_inval_tcb(anv->nvmmu_reg_pa, qid,
+						   nvme_tag_from_cid(tag),
+						   &stat);
+		if (rc || stat || apple_nvme_should_fail_inval())
+			return -EIO;
+		return 0;
+	}
 
 	writel(tag, anv->mmio_nvmmu + APPLE_NVMMU_TCB_INVAL);
 	if (readl(anv->mmio_nvmmu + APPLE_NVMMU_TCB_STAT) ||
@@ -1036,13 +1066,22 @@ static bool apple_nvme_has_stale(struct apple_nvme *anv)
  * The linear submission queue has a TCB and a queue entry per tag, so filling
  * them needs no lock. The command is issued by apple_nvme_ring_locked().
  */
-static void apple_nvme_fill_tcb(struct apple_nvme_queue *q,
-				struct request *req)
+static int apple_nvme_fill_tcb(struct apple_nvme_queue *q,
+			       struct request *req)
 {
+	struct apple_nvme *anv = queue_to_apple_nvme(q);
 	struct apple_nvme_iod *iod = blk_mq_rq_to_pdu(req);
 	struct nvme_command *cmd = &iod->cmd;
 	u32 tag = nvme_tag_from_cid(cmd->common.command_id);
-	struct apple_nvmmu_tcb *tcb = &q->tcbs[tag];
+	struct apple_nvmmu_tcb tcb_local;
+	struct apple_nvmmu_tcb *tcb;
+
+	if (apple_nvme_nvmmu_mediated(anv)) {
+		memset(&tcb_local, 0, sizeof(tcb_local));
+		tcb = &tcb_local;
+	} else {
+		tcb = &q->tcbs[tag];
+	}
 
 	tcb->opcode = 0;
 	tcb->prp1 = cmd->common.dptr.prp1;
@@ -1068,7 +1107,41 @@ static void apple_nvme_fill_tcb(struct apple_nvme_queue *q,
 		memcpy(tcb->_aes_unk, key, 4);
 		memcpy(tcb->_aes_unk + 16, key + 16, 48);
 	}
+
+	if (apple_nvme_nvmmu_mediated(anv)) {
+		u32 qid = q->is_adminq ? APPLE_GL2_NVMMU_Q_ASQ :
+					 APPLE_GL2_NVMMU_Q_IOSQ;
+		u32 nprps = 0U;
+		phys_addr_t shadow_pa;
+		int rc;
+
+		if (cmd->common.dptr.prp1) {
+			nprps = iod->nprps;
+			if (!nprps)
+				nprps = cmd->common.dptr.prp2 ? 2U : 1U;
+		}
+		shadow_pa = (nprps >= 3U && tag < anv->shadow_prp_count) ?
+			    anv->shadow_prp_pas[tag] : 0;
+
+		rc = apple_gl2_dma_nvmmu_set_tcb(anv->nvmmu_reg_pa, qid, tag,
+						 nprps, &tcb_local, shadow_pa);
+		if (unlikely(req->crypt_ctx))
+			memzero_explicit(&tcb_local, sizeof(tcb_local));
+		if (unlikely(rc)) {
+			iod->tcb_aes = false;
+			return rc;
+		}
+		if (unlikely(shadow_pa)) {
+			struct nvme_command sqe = *cmd;
+
+			sqe.common.dptr.prp2 = cpu_to_le64(shadow_pa);
+			memcpy(&q->sqes[tag], &sqe, sizeof(sqe));
+			return 0;
+		}
+	}
+
 	memcpy(&q->sqes[tag], cmd, sizeof(*cmd));
+	return 0;
 }
 
 /*
@@ -1108,17 +1181,22 @@ static void apple_nvme_ring_locked(struct apple_nvme_queue *q,
 	writel(q->sq_tail, q->sq_db);
 }
 
-static void apple_nvme_submit_cmd(struct apple_nvme_queue *q,
-				  struct request *req)
+static int apple_nvme_submit_cmd(struct apple_nvme_queue *q,
+				 struct request *req)
 {
 	struct apple_nvme *anv = queue_to_apple_nvme(q);
 
-	if (anv->hw->has_lsq_nvmmu)
-		apple_nvme_fill_tcb(q, req);
+	if (anv->hw->has_lsq_nvmmu) {
+		int rc = apple_nvme_fill_tcb(q, req);
+
+		if (unlikely(rc))
+			return rc;
+	}
 
 	spin_lock_irq(&anv->lock);
 	apple_nvme_ring_locked(q, req);
 	spin_unlock_irq(&anv->lock);
+	return 0;
 }
 
 /*
@@ -1216,6 +1294,7 @@ static blk_status_t apple_nvme_setup_prps(struct apple_nvme *anv,
 	length -= (NVME_CTRL_PAGE_SIZE - offset);
 	if (length <= 0) {
 		iod->first_dma = 0;
+		iod->nprps = 1;
 		goto done;
 	}
 
@@ -1230,10 +1309,12 @@ static blk_status_t apple_nvme_setup_prps(struct apple_nvme *anv,
 
 	if (length <= NVME_CTRL_PAGE_SIZE) {
 		iod->first_dma = dma_addr;
+		iod->nprps = 2;
 		goto done;
 	}
 
 	nprps = DIV_ROUND_UP(length, NVME_CTRL_PAGE_SIZE);
+	iod->nprps = 1 + nprps;
 	if (nprps <= (256 / 8)) {
 		pool = anv->prp_small_pool;
 		iod->npages = 0;
@@ -1328,8 +1409,11 @@ static int apple_nvme_setup_prp_simple(struct apple_nvme *anv,
 
 	cmnd->dptr.prp1 = cpu_to_le64(dma_addr);
 	cmnd->dptr.prp2 = 0;
-	if (bv->bv_len > first_prp_len)
+	iod->nprps = 1;
+	if (bv->bv_len > first_prp_len) {
 		cmnd->dptr.prp2 = cpu_to_le64(dma_addr + first_prp_len);
+		iod->nprps = 2;
+	}
 	return 0;
 }
 
@@ -1395,6 +1479,11 @@ static __always_inline void apple_nvme_unmap_rq(struct request *req)
 		apple_nvme_unmap_data(anv, req);
 	if (likely(!iod->tcb_aes))
 		return;
+
+	if (apple_nvme_nvmmu_mediated(anv)) {
+		iod->tcb_aes = false;
+		return;
+	}
 
 	tag = nvme_tag_from_cid(iod->cmd.common.command_id);
 	tcb = &iod->q->tcbs[tag];
@@ -1906,6 +1995,7 @@ static blk_status_t apple_nvme_prep_rq(struct apple_nvme *anv,
 	iod->admin_counted = false;
 	iod->tcb_aes = false;
 	iod->tcb_stale = false;
+	iod->nprps = 0;
 
 	ret = nvme_setup_cmd(req->q->queuedata, req);
 	if (ret)
@@ -1977,7 +2067,11 @@ static blk_status_t apple_nvme_queue_rq(struct blk_mq_hw_ctx *hctx,
 		return BLK_STS_OK;
 	}
 
-	apple_nvme_submit_cmd(q, req);
+	if (unlikely(apple_nvme_submit_cmd(q, req))) {
+		apple_nvme_unmap_rq(req);
+		nvme_cleanup_cmd(req);
+		return BLK_STS_IOERR;
+	}
 	return BLK_STS_OK;
 }
 
@@ -2043,8 +2137,12 @@ static void apple_nvme_queue_rqs(struct rq_list *rqlist)
 			blk_mq_complete_request(req);
 			continue;
 		}
-		if (anv->hw->has_lsq_nvmmu)
-			apple_nvme_fill_tcb(q, req);
+		if (anv->hw->has_lsq_nvmmu && unlikely(apple_nvme_fill_tcb(q, req))) {
+			apple_nvme_unmap_rq(req);
+			nvme_cleanup_cmd(req);
+			blk_mq_end_request(req, BLK_STS_IOERR);
+			continue;
+		}
 		rq_list_add_tail(&submit_list, req);
 	}
 
@@ -2631,7 +2729,7 @@ static void apple_nvme_init_queue(struct apple_nvme_queue *q)
 
 	q->sq_tail = 0;
 	WRITE_ONCE(q->cq_state, apple_nvme_cq_state(0, 1));
-	if (anv->hw->has_lsq_nvmmu)
+	if (anv->hw->has_lsq_nvmmu && !anv->nvmmu_mediated)
 		memset(q->tcbs, 0, anv->hw->max_queue_depth
 			* sizeof(struct apple_nvmmu_tcb));
 	memset(q->cqes, 0, depth * sizeof(struct nvme_completion));
@@ -2982,11 +3080,24 @@ rtkit_ready:
 		 * block, the firmware has already enabled them.
 		 */
 		if (!anv->lsq_in_nvmmu) {
-			writel(APPLE_ANS_LINEAR_SQ_EN,
-			       anv->mmio_nvme + apple_nvme_lsq_ctrl(anv));
+			if (anv->nvmmu_mediated && anv->hw->secure_reg_layout) {
+				ret = apple_gl2_dma_nvmmu_config_queue(
+					anv->nvmmu_reg_pa,
+					APPLE_GL2_NVMMU_Q_ASQ, 0, 0,
+					APPLE_GL2_NVMMU_CFG_F_LSQ_ONLY);
+				if (ret)
+					goto out;
+			} else {
+				writel(APPLE_ANS_LINEAR_SQ_EN,
+				       anv->mmio_nvme + apple_nvme_lsq_ctrl(anv));
+			}
 			if (anv->hw->needs_ioq_registers) {
-				u32 lsq_ctrl = readl(anv->mmio_nvme +
-						     apple_nvme_lsq_ctrl(anv));
+				u32 lsq_ctrl = (anv->nvmmu_mediated &&
+						anv->hw->secure_reg_layout) ?
+					readl(anv->mmio_nvmmu_regs +
+					      (APPLE_ANS_SECURE_LINEAR_SQ_CTRL - 0x28000)) :
+					readl(anv->mmio_nvme +
+					      apple_nvme_lsq_ctrl(anv));
 
 				if (!(lsq_ctrl & APPLE_ANS_LINEAR_SQ_EN)) {
 					dev_err(anv->dev,
@@ -3020,8 +3131,18 @@ rtkit_ready:
 		}
 
 		/* Setup the NVMMU for the maximum admin and IO queue depth */
-		writel(anv->hw->max_queue_depth - 1,
-			anv->mmio_nvmmu + APPLE_NVMMU_NUM_TCBS);
+		if (anv->nvmmu_mediated) {
+			ret = apple_gl2_dma_nvmmu_reset_ctrl(anv->nvmmu_reg_pa,
+							     true);
+			if (ret) {
+				dev_err(anv->dev,
+					"GL2 NVMMU reset failed: %d\n", ret);
+				goto out;
+			}
+		} else {
+			writel(anv->hw->max_queue_depth - 1,
+			       anv->mmio_nvmmu + APPLE_NVMMU_NUM_TCBS);
+		}
 	}
 
 	/* Setup the admin queue */
@@ -3035,10 +3156,32 @@ rtkit_ready:
 
 	if (anv->hw->has_lsq_nvmmu) {
 		/* Setup NVMMU for both queues */
-		apple_nvme_writeq(anv, anv->adminq.tcb_dma_addr,
-				  anv->mmio_nvmmu + APPLE_NVMMU_ASQ_TCB_BASE);
-		apple_nvme_writeq(anv, anv->ioq.tcb_dma_addr,
-				  anv->mmio_nvmmu + APPLE_NVMMU_IOSQ_TCB_BASE);
+		if (anv->nvmmu_mediated) {
+			ret = apple_gl2_dma_nvmmu_config_queue(
+				anv->nvmmu_reg_pa, APPLE_GL2_NVMMU_Q_ASQ,
+				anv->hw->max_queue_depth,
+				anv->adminq.tcb_dma_addr, 0);
+			if (ret) {
+				dev_err(anv->dev,
+					"GL2 NVMMU ASQ config failed: %d\n",
+					ret);
+				goto out;
+			}
+			ret = apple_gl2_dma_nvmmu_config_queue(
+				anv->nvmmu_reg_pa, APPLE_GL2_NVMMU_Q_IOSQ,
+				0, anv->ioq.tcb_dma_addr, 0);
+			if (ret) {
+				dev_err(anv->dev,
+					"GL2 NVMMU IOSQ config failed: %d\n",
+					ret);
+				goto out;
+			}
+		} else {
+			apple_nvme_writeq(anv, anv->adminq.tcb_dma_addr,
+					  anv->mmio_nvmmu + APPLE_NVMMU_ASQ_TCB_BASE);
+			apple_nvme_writeq(anv, anv->ioq.tcb_dma_addr,
+					  anv->mmio_nvmmu + APPLE_NVMMU_IOSQ_TCB_BASE);
+		}
 	}
 
 	anv->ctrl.sqsize =
@@ -3395,6 +3538,67 @@ static int apple_nvme_alloc_tagsets(struct apple_nvme *anv)
 	return 0;
 }
 
+static void apple_nvme_free_shadow_prps(void *data)
+{
+	struct apple_nvme *anv = data;
+	unsigned int i;
+
+	if (apple_nvme_m5_retained(anv) || !anv->shadow_prp_pages)
+		return;
+	if (anv->nvmmu_mediated)
+		apple_gl2_dma_nvmmu_reset_ctrl(anv->nvmmu_reg_pa, true);
+	for (i = 0; i < anv->shadow_prp_count; i++) {
+		if (!anv->shadow_prp_pages[i])
+			continue;
+		if (anv->shadow_prp_pas[i] &&
+		    apple_gl2_dma_nvmmu_untype_page(anv->shadow_prp_pas[i]) != 0)
+			continue;
+		__free_page(anv->shadow_prp_pages[i]);
+	}
+}
+
+static int apple_nvme_alloc_shadow_prps(struct apple_nvme *anv)
+{
+	unsigned int count = anv->hw->max_queue_depth;
+	unsigned int i;
+	int ret;
+
+	if (!anv->nvmmu_mediated)
+		return 0;
+
+	anv->shadow_prp_pages = devm_kcalloc(anv->dev, count,
+					     sizeof(*anv->shadow_prp_pages),
+					     GFP_KERNEL);
+	anv->shadow_prp_pas = devm_kcalloc(anv->dev, count,
+					   sizeof(*anv->shadow_prp_pas),
+					   GFP_KERNEL);
+	if (!anv->shadow_prp_pages || !anv->shadow_prp_pas)
+		return -ENOMEM;
+
+	anv->shadow_prp_count = count;
+	ret = devm_add_action_or_reset(anv->dev, apple_nvme_free_shadow_prps,
+				       anv);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < count; i++) {
+		struct page *pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		phys_addr_t pa;
+
+		if (!pg)
+			return -ENOMEM;
+		pa = page_to_phys(pg);
+		ret = apple_gl2_dma_nvmmu_retype_page(pa, true);
+		if (ret) {
+			__free_page(pg);
+			return ret;
+		}
+		anv->shadow_prp_pages[i] = pg;
+		anv->shadow_prp_pas[i] = pa;
+	}
+	return 0;
+}
+
 static void apple_nvme_free_queue(void *data)
 {
 	struct apple_nvme_queue *q = data;
@@ -3405,10 +3609,29 @@ static void apple_nvme_free_queue(void *data)
 
 	if (apple_nvme_m5_retained(anv))
 		return;
-	if (q->tcbs)
-		dma_free_coherent(anv->dev,
-				  anv->hw->max_queue_depth * sizeof(struct apple_nvmmu_tcb),
-				  q->tcbs, q->tcb_dma_addr);
+	if (q->tcbs) {
+		bool can_free = true;
+
+		if (q->tcb_retyped) {
+			u32 qid = q->is_adminq ? APPLE_GL2_NVMMU_Q_ASQ :
+						 APPLE_GL2_NVMMU_Q_IOSQ;
+
+			apple_gl2_dma_nvmmu_reset_ctrl(anv->nvmmu_reg_pa, true);
+			apple_gl2_dma_nvmmu_config_queue(anv->nvmmu_reg_pa, qid,
+							 0, 0, 0);
+			if (apple_gl2_dma_nvmmu_untype_page(q->tcb_dma_addr) != 0)
+				can_free = false;
+			else
+				q->tcb_retyped = false;
+		}
+		if (can_free) {
+			if (q->tcb_page)
+				__free_page(q->tcb_page);
+			else
+				dma_free_coherent(anv->dev, q->tcb_alloc_size,
+						  q->tcbs, q->tcb_dma_addr);
+		}
+	}
 	if (q->sqes)
 		dma_free_coherent(anv->dev, sq_size, q->sqes, q->sq_dma_addr);
 	if (q->cqes)
@@ -3446,13 +3669,33 @@ static int apple_nvme_queue_alloc(struct apple_nvme *anv,
 		/*
 		 * We need the maximum queue depth here because the NVMMU only
 		 * has a single depth configuration shared between both queues.
+		 * Under GL2 NVMMU mediation, allocate a plain 16 KiB page
+		 * (no non-coherent vmap alias) so GL2 can retype it kernel-RO
+		 * and maintain PoC cache coherency on every TCB update.
 		 */
-		q->tcbs = dma_alloc_coherent(anv->dev,
-					     anv->hw->max_queue_depth *
-					     sizeof(struct apple_nvmmu_tcb),
-					     &q->tcb_dma_addr, GFP_KERNEL);
-		if (!q->tcbs)
-			return -ENOMEM;
+		q->tcb_alloc_size = anv->hw->max_queue_depth *
+				    sizeof(struct apple_nvmmu_tcb);
+		if (anv->nvmmu_mediated) {
+			q->tcb_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+			if (!q->tcb_page)
+				return -ENOMEM;
+			q->tcbs = page_address(q->tcb_page);
+			q->tcb_dma_addr = page_to_phys(q->tcb_page);
+			ret = apple_gl2_dma_nvmmu_retype_page(q->tcb_dma_addr,
+							      false);
+			if (ret) {
+				__free_page(q->tcb_page);
+				q->tcb_page = NULL;
+				q->tcbs = NULL;
+				return ret;
+			}
+			q->tcb_retyped = true;
+		} else {
+			q->tcbs = dma_alloc_coherent(anv->dev, q->tcb_alloc_size,
+						     &q->tcb_dma_addr, GFP_KERNEL);
+			if (!q->tcbs)
+				return -ENOMEM;
+		}
 	}
 
 	/*
@@ -3647,20 +3890,94 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 		ret = PTR_ERR(anv->mmio_coproc);
 		goto out_detach_genpd;
 	}
-	anv->mmio_nvme = devm_platform_ioremap_resource_byname(pdev, "nvme");
-	if (IS_ERR(anv->mmio_nvme)) {
-		ret = PTR_ERR(anv->mmio_nvme);
+	if (anv->hw->has_lsq_nvmmu && apple_gl2_dma_nvmmu_required() &&
+	    !apple_gl2_dma_nvmmu_active()) {
+		ret = dev_err_probe(dev, -ENODEV,
+				    "GL2 NVMMU mediation required by monitor but inactive\n");
 		goto out_detach_genpd;
 	}
-	if (anv->hw->has_separate_nvmmu) {
-		anv->mmio_nvmmu =
-			devm_platform_ioremap_resource_byname(pdev, "nvmmu");
-		if (IS_ERR(anv->mmio_nvmmu)) {
-			ret = PTR_ERR(anv->mmio_nvmmu);
+	if (anv->hw->has_lsq_nvmmu && apple_gl2_dma_nvmmu_active()) {
+		struct resource *res_nvmmu = anv->hw->has_separate_nvmmu ?
+			platform_get_resource_byname(pdev, IORESOURCE_MEM, "nvmmu") :
+			resource;
+		u32 nvmmu_flags = 0;
+
+		if (!res_nvmmu || resource_size(res_nvmmu) < 0x2c000 ||
+		    !IS_ALIGNED(res_nvmmu->start, SZ_16K)) {
+			ret = -EINVAL;
 			goto out_detach_genpd;
 		}
-	} else {
-		anv->mmio_nvmmu = anv->mmio_nvme;
+
+		if (anv->hw->secure_reg_layout)
+			nvmmu_flags |= APPLE_GL2_NVMMU_MMIO_F_SECURE_LSQ;
+		if (anv->hw->needs_ioq_registers)
+			nvmmu_flags |= APPLE_GL2_NVMMU_MMIO_F_WRITEQ_32;
+
+		anv->nvmmu_reg_pa = res_nvmmu->start + 0x28000;
+		ret = apple_gl2_dma_nvmmu_register_mmio(anv->nvmmu_reg_pa,
+							SZ_16K, nvmmu_flags,
+							resource->start);
+		if (ret == -EOPNOTSUPP) {
+			dev_info(dev, "GL2 NVMMU marked unmediated by monitor inventory\n");
+			anv->nvmmu_reg_pa = 0;
+		} else if (ret) {
+			dev_err_probe(dev, ret,
+				      "Failed to register GL2 NVMMU MMIO\n");
+			goto out_detach_genpd;
+		} else {
+			if (!devm_request_mem_region(dev, res_nvmmu->start,
+						     resource_size(res_nvmmu),
+						     dev_name(dev))) {
+				ret = -EBUSY;
+				goto out_detach_genpd;
+			}
+			/*
+			 * Map [0, 0x28000) RW (covers NVMe CC/CSTS and linear SQ
+			 * doorbells at +0x2490c/+0x24910) and [0x28000, 0x2c000) via
+			 * ioremap (downgraded to RO by apple_gl2_dma_ioremap_hook).
+			 */
+			anv->mmio_nvmmu = devm_ioremap(dev, res_nvmmu->start, 0x28000);
+			if (!anv->mmio_nvmmu) {
+				ret = -ENOMEM;
+				goto out_detach_genpd;
+			}
+			anv->mmio_nvmmu_regs = devm_ioremap(dev, anv->nvmmu_reg_pa,
+							    SZ_16K);
+			if (!anv->mmio_nvmmu_regs) {
+				ret = -ENOMEM;
+				goto out_detach_genpd;
+			}
+			if (anv->hw->has_separate_nvmmu) {
+				anv->mmio_nvme = devm_platform_ioremap_resource_byname(
+					pdev, "nvme");
+				if (IS_ERR(anv->mmio_nvme)) {
+					ret = PTR_ERR(anv->mmio_nvme);
+					goto out_detach_genpd;
+				}
+			} else {
+				anv->mmio_nvme = anv->mmio_nvmmu;
+			}
+			anv->nvmmu_mediated = true;
+			dev_info(dev, "GL2 NVMMU TCB/PRP isolation active (reg=%pa)\n",
+				 &anv->nvmmu_reg_pa);
+		}
+	}
+	if (!anv->nvmmu_mediated) {
+		anv->mmio_nvme = devm_platform_ioremap_resource_byname(pdev, "nvme");
+		if (IS_ERR(anv->mmio_nvme)) {
+			ret = PTR_ERR(anv->mmio_nvme);
+			goto out_detach_genpd;
+		}
+		if (anv->hw->has_separate_nvmmu) {
+			anv->mmio_nvmmu =
+				devm_platform_ioremap_resource_byname(pdev, "nvmmu");
+			if (IS_ERR(anv->mmio_nvmmu)) {
+				ret = PTR_ERR(anv->mmio_nvmmu);
+				goto out_detach_genpd;
+			}
+		} else {
+			anv->mmio_nvmmu = anv->mmio_nvme;
+		}
 	}
 
 	ret = apple_nvme_read_handoff(anv);
@@ -3718,6 +4035,9 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 	if (ret)
 		goto out_detach_genpd;
 	ret = apple_nvme_queue_alloc(anv, &anv->ioq);
+	if (ret)
+		goto out_detach_genpd;
+	ret = apple_nvme_alloc_shadow_prps(anv);
 	if (ret)
 		goto out_detach_genpd;
 

@@ -1298,6 +1298,8 @@ impl VmInner {
             mem::sync();
         }
         self.tlbi_contexts_naming_root(iova, size as usize);
+        // With no slot and no context naming this root, nothing above invalidated anything.
+        mem::tlbi_drain_gl2();
     }
 
     /// Flush all TLB invalidation ranges accumulated under the VM reservation. Above
@@ -1332,6 +1334,7 @@ impl VmInner {
         let contexts = match self.uat_inner.firmware {
             UatFirmware::Handoff if !self.uat_inner.m4_adopted => {
                 mem::sync();
+                mem::tlbi_drain_gl2();
                 return;
             }
             _ => self
@@ -1361,6 +1364,8 @@ impl VmInner {
             }
             mem::sync();
         }
+        // With no slot and no context naming this root, nothing above invalidated anything.
+        mem::tlbi_drain_gl2();
     }
 
     /// A mutation that only maps addresses nothing maps yet: GPUVM runs the unmap and remap
@@ -1734,9 +1739,7 @@ impl ExecutionRoot {
             let high = roots.ttb1.load(Ordering::Acquire);
             let owned = low == self.low && high == self.high;
             if owned {
-                roots.ttb0.store(0, Ordering::Release);
-                roots.ttb1.store(0, Ordering::Release);
-                inner.publish_slot(id);
+                let _ = inner.write_ttb_slot(id, 0, 0);
             }
             inner.handoff_unlock();
             owned || (low == 0 && high == 0)
@@ -2386,6 +2389,8 @@ impl Drop for KernelMapping {
         // The range returns to the VA allocator once this mapping is gone, so no context that
         // names this root may keep a stale translation for it.
         owner.tlbi_contexts_naming_root(self.iova(), self.size());
+        // With no slot and no context naming this root, nothing above invalidated anything.
+        mem::tlbi_drain_gl2();
         drop(_mutation);
         drop(owner);
         // A live leaf remains after unmap: keep the drm_mm node.
@@ -2499,6 +2504,24 @@ impl UatShared {
                 .as_ref()
         }
         .unwrap()
+    }
+
+    /// Programs one TTBAT context slot, routing through the GL2 monitor when active.
+    fn write_ttb_slot(&self, idx: usize, ttb0: u64, ttb1: u64) -> Result {
+        if pgtable::gl2_active() {
+            return pgtable::gl2_set_ttb(
+                self.ttbs_rgn.base,
+                idx as u32,
+                ttb0,
+                ttb1,
+                self.clean_poc || self.quirks.clean_tables,
+            );
+        }
+        let slot = &self.ttbs()[idx];
+        slot.ttb0.store(ttb0, Ordering::SeqCst);
+        slot.ttb1.store(ttb1, Ordering::SeqCst);
+        self.publish_slot(idx);
+        Ok(())
     }
 
     /// Returns the mask of TTBAT contexts whose lower half is the root `ttb`.
@@ -3803,6 +3826,10 @@ impl Vm {
             return Err(EINVAL);
         }
 
+        if prot.is_dev() {
+            pgtable::check_fw_mmio_allowed(dev, phys as u64, size as u64)?;
+        }
+
         crate::debug! {
             dev_info!(dev, "MMU: IO map: {:#x}:{:#x} -> {:#x}\n", phys, size, iova);
         }
@@ -4159,10 +4186,8 @@ impl Drop for VmInner {
                         idx
                     );
                 }
-                uat_inner.ttbs()[idx].ttb0.store(0, Ordering::SeqCst);
-                uat_inner.ttbs()[idx].ttb1.store(0, Ordering::SeqCst);
+                let _ = uat_inner.write_ttb_slot(idx, 0, 0);
                 uat_inner.owned_user_roots[idx] = 0;
-                uat_inner.publish_slot(idx);
             }
             drop(transaction);
 
@@ -4311,6 +4336,20 @@ impl Uat {
         map_kernel_to_user: bool,
         reserved_ram: bool,
     ) -> Result<Self> {
+        if pgtable::gl2_required() && !pgtable::gl2_active() {
+            return Err(ENODEV);
+        }
+        if pgtable::gl2_active() {
+            let ttbs_len: usize = (regions.ttbs.end - regions.ttbs.start).try_into()?;
+            let reg_flags = pgtable::GL2_UAT_REG_F_CLEAN_POC
+                | ((geometry.oas & 0xFF) << pgtable::GL2_UAT_REG_OAS_SHIFT);
+            pgtable::gl2_register(
+                regions.ttbs.start,
+                ttbs_len,
+                pgtable::GL2_UAT_ROLE_TTBAT,
+                reg_flags,
+            )?;
+        }
         let handoff_rgn = Self::map_physical(&regions.handoff, HANDOFF_SIZE, reserved_ram)?;
         let ttbs_rgn = Self::map_physical(&regions.ttbs, SLOTS_SIZE, reserved_ram)?;
 
@@ -4369,26 +4408,53 @@ impl Uat {
             GFP_KERNEL,
         )?;
 
-        // The shadow root is retained for the lifetime of the driver window it describes.
+        // The shadow root is retained for the lifetime of the driver address range it describes.
         let shadow = kernel::page::Page::alloc_page(GFP_KERNEL | __GFP_ZERO)?;
         let shadow_root = kernel::page::Page::into_phys(shadow);
+        let gl2_shadow = pgtable::gl2_active();
+        if gl2_shadow {
+            if let Err(err) = pgtable::gl2_retype_pt(shadow_root, 2, true, true) {
+                // SAFETY: `shadow_root` came from `Page::into_phys` above and retype failed.
+                let _ = unsafe { kernel::page::Page::from_phys(shadow_root) };
+                return Err(err);
+            }
+        }
+        let release_shadow = || {
+            if gl2_shadow && pgtable::gl2_untype_pt(shadow_root).is_err() {
+                return;
+            }
+            // SAFETY: `shadow_root` is uniquely owned and untyped (or was never retyped).
+            let _ = unsafe { kernel::page::Page::from_phys(shadow_root) };
+        };
 
-        let kernel_lower_vm = Vm::new(
+        let kernel_lower_vm = match Vm::new(
             dev.into(),
             inner.clone(),
             geometry.user_range(),
             geometry,
             None,
             1,
-        )?;
-        let kernel_vm = Vm::new(
+        ) {
+            Ok(vm) => vm,
+            Err(err) => {
+                release_shadow();
+                return Err(err);
+            }
+        };
+        let kernel_vm = match Vm::new(
             dev.into(),
             inner.clone(),
             geometry.kernel_range(),
             geometry,
             Some(shadow_root),
             0,
-        )?;
+        ) {
+            Ok(vm) => vm,
+            Err(err) => {
+                release_shadow();
+                return Err(err);
+            }
+        };
 
         Ok(Self {
             dev: dev.into(),
@@ -4608,20 +4674,17 @@ impl Uat {
 
                 let ttb1 = application_ttb1(uat_inner.application_upper(), idx);
 
-                let ttbs = uat_inner.ttbs();
                 if uat_inner.handoff().current_slot() == Some(idx as u32) {
                     pr_err!(
                         "Vm::bind to slot {}, but it is currently in use by the ASC?\n",
                         idx
                     );
                 }
-                ttbs[idx].ttb0.store(ttb, Ordering::Release);
-                ttbs[idx].ttb1.store(ttb1, Ordering::Release);
+                uat_inner.write_ttb_slot(idx, ttb, ttb1)?;
                 uat_inner.binding_generations[idx] = incarnation;
                 uat_inner.binding_published[idx] = false;
                 uat_inner.owned_user_roots[idx] = ttb;
                 binding.generation = binding_wire_generation(incarnation);
-                uat_inner.publish_slot(idx);
                 drop(transaction);
 
                 // Make sure all TLB entries from the previous owner of this ASID are gone
@@ -4755,9 +4818,7 @@ impl Uat {
             if roots.ttb0.load(Ordering::Acquire) != 0 || roots.ttb1.load(Ordering::Acquire) != 0 {
                 return Err(EBUSY);
             }
-            roots.ttb0.store(low, Ordering::Release);
-            roots.ttb1.store(high, Ordering::Release);
-            inner.publish_slot(id);
+            inner.write_ttb_slot(id, low, high)?;
         }
         mem::sync();
         mem::tlbi_asid(id as u8);
@@ -4879,23 +4940,33 @@ impl Uat {
     pub(crate) fn adopt_firmware_root_entries(&self) -> Result<[u64; 3]> {
         let owned = IOVA_KERN_TOP_LEVEL_INDEX as usize + 1;
         let mut snapshot = [0; 3];
+        let root_pa = self.kernel_vm.ttb();
+        let clean = self.inner.quirks.clean_tables;
         // SAFETY: The kernel root is the bootloader-reserved `pagetables` region, which outlives
         // this `Uat`.
         unsafe {
             pgtable::with_root_entries(
                 self.inner.reserved.as_deref(),
-                self.kernel_vm.ttb(),
+                root_pa,
                 UAT_PGSZ / size_of::<u64>(),
-                |ptes| {
+                |ptes| -> Result {
                     for (value, pte) in snapshot.iter_mut().zip(ptes) {
                         *value = pte.load(Ordering::Relaxed);
                     }
-                    for pte in &ptes[owned..] {
-                        pte.store(0, Ordering::Relaxed);
+                    for (idx, pte) in ptes.iter().enumerate().skip(owned) {
+                        if pte.load(Ordering::Relaxed) == 0 {
+                            continue;
+                        }
+                        if pgtable::gl2_active() {
+                            pgtable::gl2_write_entry(root_pa, idx as u32, 0, 2, false, clean)?;
+                        } else {
+                            pte.store(0, Ordering::Relaxed);
+                        }
                     }
+                    Ok(())
                 },
             )
-        }?;
+        }??;
 
         mem::sync();
         mem::tlbi_all();
@@ -4936,18 +5007,31 @@ impl Uat {
         let first = IOVA_KERN_TOP_LEVEL_INDEX as usize;
 
         let reserved = self.inner.reserved.as_deref();
+        let clean = self.inner.quirks.clean_tables;
         // SAFETY: Both roots are in the bootloader-reserved `pagetables` region, which outlives
         // this `Uat`.
         unsafe {
-            pgtable::with_root_entries(reserved, self.kernel_vm.ttb(), count, |primary| {
-                pgtable::with_root_entries(reserved, secondary, count, |secondary| {
-                    for (src, dst) in primary.iter().zip(secondary).skip(first) {
+            pgtable::with_root_entries(reserved, self.kernel_vm.ttb(), count, |primary| -> Result {
+                pgtable::with_root_entries(reserved, secondary, count, |sec_ptes| -> Result {
+                    for (idx, (src, dst)) in primary.iter().zip(sec_ptes).enumerate().skip(first) {
                         let pte = src.load(Ordering::Relaxed);
                         if pte != 0 && dst.load(Ordering::Relaxed) != pte {
-                            dst.store(pte, Ordering::Relaxed);
+                            if pgtable::gl2_active() {
+                                pgtable::gl2_write_entry(
+                                    secondary,
+                                    idx as u32,
+                                    pte,
+                                    2,
+                                    false,
+                                    clean,
+                                )?;
+                            } else {
+                                dst.store(pte, Ordering::Relaxed);
+                            }
                         }
                     }
-                })
+                    Ok(())
+                })?
             })
         }??;
 
@@ -4982,15 +5066,29 @@ impl Uat {
     pub(crate) fn save_reserved(&self, copy: &mut ReservedCopy) {
         let inner = self.inner.lock();
         let ttbs = inner.ttbs().as_ptr().cast::<u8>();
-        pgtable::clean_invalidate_poc(ttbs, SLOTS_SIZE);
-        pgtable::poc_barrier();
+        if pgtable::gl2_active() {
+            if let Err(err) = pgtable::gl2_tlbi(pgtable::GL2_UAT_TLBI_INVAL_RESERVED, 0) {
+                dev_err!(
+                    self.dev.as_ref(),
+                    "MMU: reserved-table GL2 rescan failed during save: {:?}\n",
+                    err
+                );
+                self.inner.failed.store(true, Ordering::Release);
+                return;
+            }
+        } else {
+            pgtable::clean_invalidate_poc(ttbs, SLOTS_SIZE);
+            pgtable::poc_barrier();
+        }
         // SAFETY: Both are `SLOTS_SIZE` bytes and don't overlap.
         unsafe { core::ptr::copy_nonoverlapping(ttbs, copy.ttbs.as_mut_ptr(), SLOTS_SIZE) };
         if let Some(reserved) = self.inner.reserved.as_deref() {
             for (map, buf) in reserved.regions().zip(copy.tables.iter_mut()) {
                 let size = map.size().min(buf.len());
-                pgtable::clean_invalidate_poc(map.ptr(), size);
-                pgtable::poc_barrier();
+                if !pgtable::gl2_active() {
+                    pgtable::clean_invalidate_poc(map.ptr(), size);
+                    pgtable::poc_barrier();
+                }
                 // SAFETY: Both are at least `size` bytes and don't overlap.
                 unsafe { core::ptr::copy_nonoverlapping(map.ptr(), buf.as_mut_ptr(), size) };
             }
@@ -5064,63 +5162,113 @@ impl Uat {
             pgtable::poc_barrier();
         }
         inner.handoff_lock();
-        let ttbs = inner.ttbs();
-        let saved = copy.ttbs.as_ptr().cast::<u64>();
-        for (index, ctx) in ttbs.iter().enumerate() {
-            // SAFETY: The copy holds `UAT_NUM_CTX` pairs of words.
-            let (low, high) = unsafe {
-                (saved.add(2 * index).read_unaligned(), saved.add(2 * index + 1).read_unaligned())
-            };
-            ctx.ttb0.store(low, Ordering::Relaxed);
-            ctx.ttb1.store(high, Ordering::Relaxed);
-        }
-        ttbs[0].ttb0.store(ttb0 | TTBR_VALID, Ordering::SeqCst);
-        ttbs[0].ttb1.store(ttb1 | TTBR_VALID, Ordering::SeqCst);
-        if matches!(self.inner.firmware, UatFirmware::PublishedRoots { .. }) {
-            let alias = &ttbs[KERNEL_ALIAS_CTX];
-            alias.ttb0.store(tagged_root(ttb0, KERNEL_ALIAS_CTX), Ordering::SeqCst);
-            alias.ttb1.store(tagged_root(ttb1, KERNEL_ALIAS_CTX), Ordering::SeqCst);
-        }
-        if clean {
-            pgtable::clean_poc(ttbs.as_ptr().cast::<u8>(), SLOTS_SIZE);
-            pgtable::poc_barrier();
-        }
-        let root_res = if let Some(buf) = copy.kernel_root.as_ref() {
-            let count = UAT_PGSZ / size_of::<u64>();
-            let first = IOVA_KERN_TOP_LEVEL_INDEX as usize;
-            // SAFETY: `self.kernel_vm.ttb()` is the bootloader-reserved `pagetables` root
-            // page in linear-mapped RAM (`self.inner.reserved` is `None`). Restored under
-            // `handoff_lock()` before unlocking so firmware sees the kernel-VA L1 entries
-            // `[first..]` already in place alongside its own lower entries `[..first]`.
-            unsafe {
-                pgtable::with_root_entries(None, self.kernel_vm.ttb(), count, |entries| {
-                    for (offset, entry) in entries.iter().enumerate().skip(first) {
-                        // SAFETY: `buf` is `UAT_PGSZ` bytes (`count` u64 entries).
-                        let val = buf.as_ptr().cast::<u64>().add(offset).read_unaligned();
-                        entry.store(val, Ordering::Relaxed);
+        let locked_res: Result = (|| {
+            let ttbs = inner.ttbs();
+            let saved = copy.ttbs.as_ptr().cast::<u64>();
+            for index in 0..ttbs.len() {
+                // SAFETY: The copy holds `UAT_NUM_CTX` pairs of words.
+                let (low, high) = unsafe {
+                    (
+                        saved.add(2 * index).read_unaligned(),
+                        saved.add(2 * index + 1).read_unaligned(),
+                    )
+                };
+                if pgtable::gl2_active() {
+                    if low == 0
+                        && high == 0
+                        && ttbs[index].ttb0.load(Ordering::Relaxed) == 0
+                        && ttbs[index].ttb1.load(Ordering::Relaxed) == 0
+                    {
+                        continue;
                     }
-                    pgtable::clean_poc(
-                        entries[first..].as_ptr().cast::<u8>(),
-                        (count - first) * size_of::<u64>(),
-                    );
-                    pgtable::poc_barrier();
-                })
+                }
+                inner.write_ttb_slot(index, low, high)?;
             }
-        } else {
+            inner.write_ttb_slot(0, ttb0 | TTBR_VALID, ttb1 | TTBR_VALID)?;
+            if matches!(self.inner.firmware, UatFirmware::PublishedRoots { .. }) {
+                inner.write_ttb_slot(
+                    KERNEL_ALIAS_CTX,
+                    tagged_root(ttb0, KERNEL_ALIAS_CTX),
+                    tagged_root(ttb1, KERNEL_ALIAS_CTX),
+                )?;
+            }
+            if clean && !pgtable::gl2_active() {
+                pgtable::clean_poc(ttbs.as_ptr().cast::<u8>(), SLOTS_SIZE);
+                pgtable::poc_barrier();
+            }
+            if let Some(buf) = copy.kernel_root.as_ref() {
+                let count = UAT_PGSZ / size_of::<u64>();
+                let first = IOVA_KERN_TOP_LEVEL_INDEX as usize;
+                // SAFETY: `self.kernel_vm.ttb()` is the bootloader-reserved `pagetables` root
+                // page in linear-mapped RAM (`self.inner.reserved` is `None`). Restored under
+                // `handoff_lock()` before unlocking so firmware sees the kernel-VA L1 entries
+                // `[first..]` already in place alongside its own lower entries `[..first]`.
+                unsafe {
+                    pgtable::with_root_entries(
+                        None,
+                        self.kernel_vm.ttb(),
+                        count,
+                        |entries| -> Result {
+                            for (offset, entry) in entries.iter().enumerate().skip(first) {
+                                // SAFETY: `buf` is `UAT_PGSZ` bytes (`count` u64 entries).
+                                let val = buf.as_ptr().cast::<u64>().add(offset).read_unaligned();
+                                if pgtable::gl2_active() {
+                                    pgtable::gl2_write_entry(
+                                        ttb1,
+                                        offset as u32,
+                                        val,
+                                        2,
+                                        false,
+                                        true,
+                                    )?;
+                                } else {
+                                    entry.store(val, Ordering::Relaxed);
+                                }
+                            }
+                            if !pgtable::gl2_active() {
+                                pgtable::clean_poc(
+                                    entries[first..].as_ptr().cast::<u8>(),
+                                    (count - first) * size_of::<u64>(),
+                                );
+                                pgtable::poc_barrier();
+                            }
+                            Ok(())
+                        },
+                    )
+                }??;
+            }
             Ok(())
-        };
+        })();
         inner.handoff_unlock();
         core::mem::drop(inner);
-        root_res?;
+        locked_res?;
         if let Some(reserved) = self.inner.reserved.as_deref() {
             if let (Some(map), Some(buf)) =
                 (reserved.regions().nth(KERNEL_WINDOW_TABLE), copy.tables.get(KERNEL_WINDOW_TABLE))
             {
                 let size = map.size().min(buf.len());
-                // SAFETY: The firmware is stopped; both are at least `size` bytes and do not
-                // overlap.
-                unsafe { pgtable::copy_and_clean_poc(map.ptr(), buf.as_ptr(), size) };
-                pgtable::poc_barrier();
+                if pgtable::gl2_active() {
+                    if let Some(base_pa) = reserved.start_of(KERNEL_WINDOW_TABLE) {
+                        let count = size / size_of::<u64>();
+                        for entry in 0..count {
+                            // SAFETY: `buf` is at least `size` bytes.
+                            let val = unsafe { buf.as_ptr().cast::<u64>().add(entry).read_unaligned() };
+                            pgtable::gl2_write_entry(
+                                base_pa,
+                                entry as u32,
+                                val,
+                                1,
+                                false,
+                                clean,
+                            )?;
+                        }
+                    }
+                } else {
+                    // SAFETY: The firmware is stopped; both are at least `size` bytes and do not
+                    // overlap.
+                    unsafe { pgtable::copy_and_clean_poc(map.ptr(), buf.as_ptr(), size) };
+                    pgtable::poc_barrier();
+                }
                 pr_info!("asahi: restored kernel-window tables ({} bytes)\n", size);
             }
         }
@@ -5159,13 +5307,26 @@ impl Uat {
                 } else if now == 0 {
                     merge.restored += 1;
                     if window {
-                        live.store(saved, Ordering::Relaxed);
+                        if pgtable::gl2_active() {
+                            if let Some(base_pa) = reserved.start_of(KERNEL_WINDOW_TABLE) {
+                                pgtable::gl2_write_entry(
+                                    base_pa,
+                                    entry as u32,
+                                    saved,
+                                    1,
+                                    false,
+                                    self.inner.quirks.clean_tables,
+                                )?;
+                            }
+                        } else {
+                            live.store(saved, Ordering::Relaxed);
+                        }
                     }
                 } else {
                     merge.conflicts += 1;
                 }
             }
-            if window {
+            if window && !pgtable::gl2_active() {
                 pgtable::clean_poc(map.ptr(), count * size_of::<u64>());
                 pgtable::poc_barrier();
             }
@@ -5187,16 +5348,16 @@ impl Uat {
     pub(crate) fn reset_outlived_contexts(&self) {
         let inner = self.inner.lock();
         inner.handoff_lock();
-        let ttbs = inner.ttbs();
         for index in 0..UAT_NUM_CTX {
             if EXECUTION_CONTEXT_MASK & (1u64 << index) == 0 {
                 continue;
             }
-            ttbs[index].ttb0.store(0, Ordering::Release);
-            ttbs[index].ttb1.store(0, Ordering::Release);
+            let _ = inner.write_ttb_slot(index, 0, 0);
         }
         if inner.quirks.clean_tables || inner.clean_poc {
-            pgtable::clean_poc(ttbs.as_ptr().cast::<u8>(), SLOTS_SIZE);
+            if !pgtable::gl2_active() {
+                pgtable::clean_poc(inner.ttbs().as_ptr().cast::<u8>(), SLOTS_SIZE);
+            }
             pgtable::clean_poc(core::ptr::from_ref(inner.handoff()).cast::<u8>(), HANDOFF_SIZE);
             pgtable::poc_barrier();
         }
@@ -5213,10 +5374,14 @@ impl Uat {
 
     /// Discards the CPU's cached lines of the no-map table regions after the firmware built its
     /// root there during boot (`UatQuirks::reserved_tables`; see `ReservedTables::invalidate`).
-    pub(crate) fn invalidate_reserved_tables(&self) {
+    pub(crate) fn invalidate_reserved_tables(&self) -> Result {
         if let Some(reserved) = self.inner.reserved.as_ref() {
-            reserved.invalidate();
+            if let Err(err) = reserved.invalidate() {
+                self.inner.failed.store(true, Ordering::Release);
+                return Err(err);
+            }
         }
+        Ok(())
     }
 
     /// Activates the device-global render root in context 1 after the boot records retire.
@@ -5233,11 +5398,13 @@ impl Uat {
             inner.handoff_unlock();
             return Err(EIO);
         }
-        ttbs[KERNEL_ALIAS_CTX]
-            .ttb0
-            .store(tagged_root(vm.ttb(), KERNEL_ALIAS_CTX), Ordering::Release);
-        inner.publish_slot(KERNEL_ALIAS_CTX);
+        let res = inner.write_ttb_slot(
+            KERNEL_ALIAS_CTX,
+            tagged_root(vm.ttb(), KERNEL_ALIAS_CTX),
+            tagged_root(self.kernel_vm.ttb(), KERNEL_ALIAS_CTX),
+        );
         inner.handoff_unlock();
+        res?;
         core::mem::drop(inner);
         mem::sync();
         mem::tlbi_asid(KERNEL_ALIAS_CTX as u8);
@@ -5314,15 +5481,71 @@ impl Uat {
     #[inline(never)]
     pub(crate) fn new(
         dev: driver::AsahiDevice,
-        geometry: UatGeometry,
+        mut geometry: UatGeometry,
         map_kernel_to_user: bool,
         firmware: UatFirmware,
         quirks: UatQuirks,
     ) -> Result<Self> {
+        geometry.oas = pgtable::dt_uat_oas(dev.as_ref().as_ref(), geometry.oas);
         dev_dbg!(dev.as_ref(), "MMU: Initializing...\n");
 
         mem::set_page_tlbi(quirks.page_tlbi);
         let of_node = dev.as_ref().as_ref().of_node().ok_or(EINVAL)?;
+        if pgtable::gl2_required() && !pgtable::gl2_active() {
+            return Err(ENODEV);
+        }
+        if pgtable::gl2_active() {
+            let mut reg_flags = (geometry.oas & 0xFF) << pgtable::GL2_UAT_REG_OAS_SHIFT;
+            if quirks.clean_tables {
+                reg_flags |= pgtable::GL2_UAT_REG_F_CLEAN_POC;
+            }
+            if quirks.reserved_tables {
+                let l2_res =
+                    of_node.reserved_mem_region_to_resource_byname(c_str!("l2-pagetables"))?;
+                pgtable::gl2_register(
+                    l2_res.start(),
+                    l2_res.size().try_into()?,
+                    pgtable::GL2_UAT_ROLE_RES_TABLE,
+                    reg_flags,
+                )?;
+            }
+            let sec_root_off = match firmware {
+                UatFirmware::PublishedRoots {
+                    secondary_root_offset: Some(offset),
+                } => offset,
+                #[cfg(CONFIG_DRM_ASAHI_G18)]
+                UatFirmware::NoPeerRoots {
+                    secondary_root_offset,
+                } => secondary_root_offset,
+                _ => 0,
+            };
+            let mut fw_flags = reg_flags;
+            if sec_root_off != 0 {
+                if (sec_root_off & UAT_PGMSK as u64) != 0 || (sec_root_off >> UAT_PGBIT) > 0xFF {
+                    return Err(EINVAL);
+                }
+                fw_flags |=
+                    ((sec_root_off >> UAT_PGBIT) as u32) << pgtable::GL2_UAT_REG_SEC_ROOT_SHIFT;
+            }
+            let pt_res = of_node.reserved_mem_region_to_resource_byname(c_str!("pagetables"))?;
+            pgtable::gl2_register(
+                pt_res.start(),
+                pt_res.size().try_into()?,
+                pgtable::GL2_UAT_ROLE_FW_ROOT,
+                fw_flags,
+            )?;
+            let ttbs_res = of_node.reserved_mem_region_to_resource_byname(c_str!("ttbs"))?;
+            pgtable::gl2_register(
+                ttbs_res.start(),
+                ttbs_res.size().try_into()?,
+                pgtable::GL2_UAT_ROLE_TTBAT,
+                reg_flags,
+            )?;
+            dev_info!(
+                dev.as_ref(),
+                "MMU: GL2 GPU UAT page-table & TTBAT isolation active\n"
+            );
+        }
         let reserved = if quirks.reserved_tables {
             let mut tables = pgtable::ReservedTables::new();
             for name in RESERVED_TABLES {
@@ -5421,27 +5644,21 @@ impl Uat {
 
         inner.handoff_lock();
 
-        let ttbs = inner.ttbs();
+        inner.write_ttb_slot(0, ttb0 | TTBR_VALID, ttb1 | TTBR_VALID)?;
 
-        ttbs[0].ttb0.store(ttb0 | TTBR_VALID, Ordering::SeqCst);
-        ttbs[0].ttb1.store(ttb1 | TTBR_VALID, Ordering::SeqCst);
-
-        for ctx in &ttbs[1..] {
-            ctx.ttb0.store(0, Ordering::Relaxed);
-            ctx.ttb1.store(0, Ordering::Relaxed);
+        for ctx in 1..UAT_NUM_CTX {
+            inner.write_ttb_slot(ctx, 0, 0)?;
         }
 
         if matches!(firmware, UatFirmware::PublishedRoots { .. }) {
-            let alias = &ttbs[KERNEL_ALIAS_CTX];
-            alias
-                .ttb0
-                .store(tagged_root(ttb0, KERNEL_ALIAS_CTX), Ordering::SeqCst);
-            alias
-                .ttb1
-                .store(tagged_root(ttb1, KERNEL_ALIAS_CTX), Ordering::SeqCst);
+            inner.write_ttb_slot(
+                KERNEL_ALIAS_CTX,
+                tagged_root(ttb0, KERNEL_ALIAS_CTX),
+                tagged_root(ttb1, KERNEL_ALIAS_CTX),
+            )?;
         }
-        if quirks.clean_tables {
-            pgtable::clean_poc(ttbs.as_ptr().cast::<u8>(), SLOTS_SIZE);
+        if quirks.clean_tables && !pgtable::gl2_active() {
+            pgtable::clean_poc(inner.ttbs().as_ptr().cast::<u8>(), SLOTS_SIZE);
             pgtable::poc_barrier();
         }
 
@@ -5613,6 +5830,35 @@ impl FirmwareWindow {
     /// Maps the four regions. Fails with `EBUSY` unless the handoff is idle and the shared
     /// table and context 0 are empty.
     pub(crate) fn reserve(dev: &device::Device, geometry: UatGeometry) -> Result<Self> {
+        if pgtable::gl2_required() && !pgtable::gl2_active() {
+            return Err(ENODEV);
+        }
+        if pgtable::gl2_active() {
+            let of_node = dev.of_node().ok_or(EINVAL)?;
+            let reg_flags = pgtable::GL2_UAT_REG_F_CLEAN_POC
+                | ((geometry.oas & 0xFF) << pgtable::GL2_UAT_REG_OAS_SHIFT);
+            let l2_res = of_node.reserved_mem_region_to_resource_byname(c"shared-l2")?;
+            pgtable::gl2_register(
+                l2_res.start(),
+                l2_res.size().try_into()?,
+                pgtable::GL2_UAT_ROLE_RES_TABLE,
+                reg_flags,
+            )?;
+            let pt_res = of_node.reserved_mem_region_to_resource_byname(c"pagetables")?;
+            pgtable::gl2_register(
+                pt_res.start(),
+                pt_res.size().try_into()?,
+                pgtable::GL2_UAT_ROLE_FW_ROOT,
+                reg_flags,
+            )?;
+            let ttbs_res = of_node.reserved_mem_region_to_resource_byname(c"ttbs")?;
+            pgtable::gl2_register(
+                ttbs_res.start(),
+                ttbs_res.size().try_into()?,
+                pgtable::GL2_UAT_ROLE_TTBAT,
+                reg_flags,
+            )?;
+        }
         let handoff = Uat::map_region(dev, c"handoff", HANDOFF_SIZE, true)?;
         let ttbs = Uat::map_region(dev, c"ttbs", UAT_PGSZ, true)?;
         let tables = Uat::map_region(dev, c"pagetables", UAT_PGSZ, true)?;
@@ -5700,15 +5946,37 @@ impl FirmwareWindow {
     /// Installs the mirrored window and names the driver's trees in context 0.
     pub(crate) fn install(&self) -> Result {
         if !self.empty() || self.lower_root == 0 { return Err(EBUSY); }
-        for (word, value) in self.shared().iter().zip(self.entries.iter()) {
-            if *value != 0 { word.store(*value, Ordering::Release); }
+        if pgtable::gl2_active() {
+            for (idx, value) in self.entries.iter().enumerate() {
+                if *value != 0 {
+                    pgtable::gl2_write_entry(
+                        self.shared_l2.base,
+                        idx as u32,
+                        *value,
+                        1,
+                        false,
+                        true,
+                    )?;
+                }
+            }
+            pgtable::gl2_set_ttb(
+                self.ttbs.base,
+                0,
+                self.lower_root | TTBR_VALID,
+                self.tables.base | TTBR_VALID,
+                true,
+            )?;
+        } else {
+            for (word, value) in self.shared().iter().zip(self.entries.iter()) {
+                if *value != 0 { word.store(*value, Ordering::Release); }
+            }
+            let context = self.context();
+            context.ttb0.store(self.lower_root | TTBR_VALID, Ordering::Release);
+            context.ttb1.store(self.tables.base | TTBR_VALID, Ordering::Release);
+            pgtable::clean_poc(self.ttbs.map.ptr(), size_of::<SlotTTBS>());
+            pgtable::clean_poc(self.shared_l2.map.ptr(), UAT_PGSZ);
+            pgtable::poc_barrier();
         }
-        let context = self.context();
-        context.ttb0.store(self.lower_root | TTBR_VALID, Ordering::Release);
-        context.ttb1.store(self.tables.base | TTBR_VALID, Ordering::Release);
-        pgtable::clean_poc(self.ttbs.map.ptr(), size_of::<SlotTTBS>());
-        pgtable::clean_poc(self.shared_l2.map.ptr(), UAT_PGSZ);
-        pgtable::poc_barrier();
         Ok(())
     }
 
@@ -5777,6 +6045,7 @@ impl FirmwareWindow {
         }
         let shadow_l2 = upper & mask;
         let shared = Self::shared_entries(&self.shared_l2);
+        let shared_base = self.shared_l2.base;
         let entries = &mut self.entries;
         // SAFETY: `shadow_l2` is the live RAM second-level table of `kernel_vm`, which is
         // never freed while the VM is alive.
@@ -5821,7 +6090,18 @@ impl FirmwareWindow {
                     for idx in dirty_first..=dirty_last {
                         if entries[idx] == 0 {
                             let e = shadow[idx].load(Ordering::Acquire);
-                            shared[idx].store(e, Ordering::Release);
+                            if pgtable::gl2_active() {
+                                pgtable::gl2_write_entry(
+                                    shared_base,
+                                    idx as u32,
+                                    e,
+                                    1,
+                                    false,
+                                    true,
+                                )?;
+                            } else {
+                                shared[idx].store(e, Ordering::Release);
+                            }
                             entries[idx] = e;
                         }
                     }
@@ -5831,11 +6111,13 @@ impl FirmwareWindow {
         }??;
         if let Some((dirty_first, dirty_last)) = dirty {
             let count = dirty_last - dirty_first + 1;
-            pgtable::clean_poc(
-                core::ptr::from_ref(&shared[dirty_first]).cast::<u8>(),
-                count * size_of::<u64>(),
-            );
-            pgtable::poc_barrier();
+            if !pgtable::gl2_active() {
+                pgtable::clean_poc(
+                    core::ptr::from_ref(&shared[dirty_first]).cast::<u8>(),
+                    count * size_of::<u64>(),
+                );
+                pgtable::poc_barrier();
+            }
             let span_start = kernel_range.start + ((dirty_first as u64) << UAT_L2_SHIFT);
             let span_len = count << UAT_L2_SHIFT;
             mem::sync();

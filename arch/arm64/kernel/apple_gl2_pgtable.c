@@ -23,8 +23,13 @@
 #include <linux/kprobes.h>
 #include <linux/minmax.h>
 #include <linux/mm.h>
+#ifdef CONFIG_OF
+#include <linux/of.h>
+#include <linux/of_address.h>
+#endif
 #include <linux/percpu.h>
 #include <linux/printk.h>
+#include <linux/set_memory.h>
 #include <linux/smp.h>
 #include <linux/string.h>
 #include <linux/vmalloc.h>
@@ -2433,6 +2438,138 @@ static void __ptmon_init ptmon_log_adopt_diag(void)
 	}
 }
 
+#define PTMON_UAT_RO_MAX_RANGES	32U
+
+struct ptmon_uat_ro {
+	phys_addr_t base[PTMON_UAT_RO_MAX_RANGES];
+	size_t size[PTMON_UAT_RO_MAX_RANGES];
+	unsigned int count;
+};
+
+static void __ptmon_init ptmon_restore_uat_rw_range(phys_addr_t pa_base,
+						    size_t done)
+{
+	size_t off;
+
+	for (off = 0; off < done; off += PAGE_SIZE) {
+		phys_addr_t pa = pa_base + off;
+
+		if (pfn_is_map_memory(__phys_to_pfn(pa)))
+			WARN_ON_ONCE(set_direct_map_rw_range(
+				(unsigned long)phys_to_virt(pa), PAGE_SIZE));
+	}
+}
+
+static void __ptmon_init ptmon_restore_uat_rw(struct ptmon_uat_ro *uat_ro)
+{
+	unsigned int i;
+
+	for (i = 0; i < uat_ro->count; i++)
+		ptmon_restore_uat_rw_range(uat_ro->base[i], uat_ro->size[i]);
+	uat_ro->count = 0;
+}
+
+#ifdef CONFIG_OF
+static bool __ptmon_init ptmon_node_is_apple_gpu(const struct device_node *np)
+{
+	struct property *prop;
+	const char *compat;
+
+	of_property_for_each_string(np, "compatible", prop, compat) {
+		if (strstarts(compat, "apple,agx-"))
+			return true;
+	}
+	return false;
+}
+
+static bool __ptmon_init ptmon_is_uat_region_name(const char *name)
+{
+	return !strcmp(name, "ttbs") || !strcmp(name, "pagetables") ||
+	       !strcmp(name, "l2-pagetables") || !strcmp(name, "shared-l2") ||
+	       !strcmp(name, "pagetables-l2");
+}
+
+/*
+ * Downgrade linear-map aliases of reserved GPU UAT page-table address ranges
+ * to read-only before ADOPT so the monitor can type, scan, and pin them at
+ * ADOPT (M4-M5 no-map regions return false from pfn_is_map_memory()).
+ */
+static int __ptmon_init ptmon_prepare_uat_ro(struct ptmon_uat_ro *uat_ro)
+{
+	struct device_node *np;
+	int rc = 0;
+
+	uat_ro->count = 0;
+	for_each_node_with_property(np, "compatible") {
+		struct property *prop;
+		const char *name;
+		int idx = 0;
+
+		if (!of_device_is_available(np) || !ptmon_node_is_apple_gpu(np))
+			continue;
+
+		of_property_for_each_string(np, "memory-region-names", prop,
+					    name) {
+			struct device_node *mr;
+			struct resource res;
+			resource_size_t rsize;
+			size_t off;
+
+			if (!ptmon_is_uat_region_name(name)) {
+				idx++;
+				continue;
+			}
+			mr = of_parse_phandle(np, "memory-region", idx++);
+			if (!mr)
+				continue;
+			if (!of_device_is_available(mr) ||
+			    of_address_to_resource(mr, 0, &res)) {
+				of_node_put(mr);
+				continue;
+			}
+			of_node_put(mr);
+
+			rsize = resource_size(&res);
+			if (!rsize || !IS_ALIGNED(res.start, PAGE_SIZE) ||
+			    !IS_ALIGNED(rsize, PAGE_SIZE) ||
+			    res.start + rsize < res.start)
+				continue;
+			if (uat_ro->count >= PTMON_UAT_RO_MAX_RANGES) {
+				of_node_put(np);
+				ptmon_restore_uat_rw(uat_ro);
+				return -ENOSPC;
+			}
+			for (off = 0; off < (size_t)rsize; off += PAGE_SIZE) {
+				phys_addr_t pa = res.start + off;
+
+				if (!pfn_is_map_memory(__phys_to_pfn(pa)))
+					continue;
+				rc = set_direct_map_ro_range(
+					(unsigned long)phys_to_virt(pa),
+					PAGE_SIZE);
+				if (rc) {
+					ptmon_restore_uat_rw_range(res.start,
+								   off);
+					of_node_put(np);
+					ptmon_restore_uat_rw(uat_ro);
+					return rc;
+				}
+			}
+			uat_ro->base[uat_ro->count] = res.start;
+			uat_ro->size[uat_ro->count] = (size_t)rsize;
+			uat_ro->count++;
+		}
+	}
+	return 0;
+}
+#else
+static int __ptmon_init ptmon_prepare_uat_ro(struct ptmon_uat_ro *uat_ro)
+{
+	uat_ro->count = 0;
+	return 0;
+}
+#endif
+
 int __ptmon_init apple_gl2_pgtable_full_activate(u32 kern_lvl, u32 user_lvl,
 						 u64 features,
 						 phys_addr_t *res_4k_pa_out,
@@ -2448,6 +2585,7 @@ int __ptmon_init apple_gl2_pgtable_full_activate(u32 kern_lvl, u32 user_lvl,
 	phys_addr_t res_4k_pa = 0, res_64k_pa = 0;
 	struct ptmon_fixmap_pair fp = { };
 	struct ptmon_adopt_rollback rb = { };
+	struct ptmon_uat_ro uat_ro = { };
 	bool have_rb = false, tp_registered = false, pt_registered = false;
 	const char *fail_step = "pre_check";
 	unsigned long irq_flags;
@@ -2502,6 +2640,15 @@ int __ptmon_init apple_gl2_pgtable_full_activate(u32 kern_lvl, u32 user_lvl,
 		}
 		res_4k_pa = __pa(res_4k_va);
 		res_64k_pa = __pa(res_64k_va);
+	}
+
+	if (features & GL2_PT_FEAT_DMA_GPU_UAT) {
+		rc = ptmon_prepare_uat_ro(&uat_ro);
+		if (rc) {
+			pr_err("step prepare_uat_ro: rc=%d\n", rc);
+			fail_step = "prepare_uat_ro";
+			goto err_unwind;
+		}
 	}
 
 	rc = ptmon_find_fixmap_pair(&fp);
@@ -2672,6 +2819,7 @@ err_unwind:
 		      arm64_text_protect_enabled());
 	if (have_rb)
 		ptmon_rollback_free(&rb);
+	ptmon_restore_uat_rw(&uat_ro);
 	free_page((unsigned long)res_4k_va);
 	free_pages((unsigned long)res_64k_va, get_order(SZ_64K));
 

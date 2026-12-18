@@ -175,6 +175,37 @@ properties:
       the GPU firmware. Filled in by the boot loader. This is a selection
       hint; the T6040 driver requires the exact loaded image identity.
 
+  apple,uat-oas:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 36
+    maximum: 48
+    description:
+      GPU UAT physical output address width in bits (40 on G13G/G14G, 42 on
+      later parts). Required for the GL2 monitor to mediate this GPU's UAT;
+      when absent, the GPU UAT inventory is left unmediated.
+
+  apple,uat-secondary-root-offset:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    multipleOf: 0x4000
+    description:
+      Byte offset of the secondary GPU firmware root page table inside the
+      "pagetables" reserved-memory region (for example 0x40000 on dual-root
+      parts). Absent when only a single root at offset 0 is present.
+
+  apple,fw-mmio-ranges:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    items:
+      minItems: 2
+      maxItems: 4
+    description: |
+      CPU physical MMIO address ranges mapped into the GPU firmware UAT
+      outside the node's own reg address ranges, encoded as (address, size)
+      pairs using the parent node's #address-cells and #size-cells (not
+      translated through narrow parent bus ranges). The GL2 monitor merges
+      reg and this property into its sealed GPU MMIO allowlist and refuses
+      any entry overlapping RAM, monitor memory, or an inventoried IOMMU
+      register range. When absent, only reg is allowed.
+
   apple,cs-opp:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:

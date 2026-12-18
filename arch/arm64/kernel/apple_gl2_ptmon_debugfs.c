@@ -392,6 +392,190 @@ static int ptmon_monitor_stats_show(struct seq_file *m, void *v)
 }
 DEFINE_SHOW_ATTRIBUTE(ptmon_monitor_stats);
 
+static const char *ptmon_uat_role_str(u8 role)
+{
+	switch (role) {
+	case GL2_PT_UAT_ROLE_TTBAT:
+		return "TTBAT";
+	case GL2_PT_UAT_ROLE_FW_ROOT:
+		return "FW_ROOT";
+	case GL2_PT_UAT_ROLE_RES_TABLE:
+		return "RES_TABLE";
+	default:
+		return "UNKNOWN";
+	}
+}
+
+static const char *ptmon_frame_type_str(u8 ftype)
+{
+	switch (ftype) {
+	case GL2_PT_FRAME_ORDINARY:
+		return "ORDINARY";
+	case GL2_PT_FRAME_PT:
+		return "PT";
+	case GL2_PT_FRAME_KERNEL_EXEC:
+		return "KERNEL_EXEC";
+	case GL2_PT_FRAME_MONITOR:
+		return "MONITOR";
+	case GL2_PT_FRAME_S2_PT:
+		return "S2_PT";
+	case GL2_PT_FRAME_USER_4K_PT:
+		return "USER_4K_PT";
+	case GL2_PT_FRAME_USER_64K_PT:
+		return "USER_64K_PT";
+	case GL2_PT_FRAME_DART_PT:
+		return "DART_PT";
+	case GL2_PT_FRAME_GPU_UAT_PT:
+		return "GPU_UAT_PT";
+	case GL2_PT_FRAME_NVMMU_TCB:
+		return "NVMMU_TCB";
+	case 0xff:
+		return "NA";
+	default:
+		return "UNKNOWN";
+	}
+}
+
+static const char *ptmon_uat_scan_err_str(u8 reason)
+{
+	switch (reason) {
+	case GL2_PT_UAT_SCAN_ERR_NONE:
+		return "none";
+	case GL2_PT_UAT_SCAN_ERR_BAD_DESC:
+		return "bad_desc";
+	case GL2_PT_UAT_SCAN_ERR_BAD_HI_BITS:
+		return "bad_hi_bits";
+	case GL2_PT_UAT_SCAN_ERR_CHILD_NOT_RAM:
+		return "child_not_ram";
+	case GL2_PT_UAT_SCAN_ERR_ROOT_CYCLE:
+		return "root_cycle";
+	case GL2_PT_UAT_SCAN_ERR_CHILD_TYPE:
+		return "child_type";
+	case GL2_PT_UAT_SCAN_ERR_CHILD_UNRES:
+		return "child_unreserved";
+	case GL2_PT_UAT_SCAN_ERR_CHILD_LEVEL:
+		return "child_level";
+	case GL2_PT_UAT_SCAN_ERR_CHILD_UNREF:
+		return "child_unref";
+	case GL2_PT_UAT_SCAN_ERR_ROLE_CONFLICT:
+		return "role_conflict";
+	case GL2_PT_UAT_SCAN_ERR_LEAF_NOT_ORD:
+		return "leaf_not_ordinary";
+	case GL2_PT_UAT_SCAN_ERR_LEAF_FROZEN:
+		return "leaf_frozen";
+	case GL2_PT_UAT_SCAN_ERR_LEAF_MMIO:
+		return "leaf_mmio_not_allowed";
+	case GL2_PT_UAT_SCAN_ERR_SEC_ROOT:
+		return "sec_root";
+	case GL2_PT_UAT_SCAN_ERR_LEAF_NOT_FW_MEM:
+		return "leaf_not_fw_mem";
+	case GL2_PT_UAT_SCAN_ERR_CHILD_UNOWNED:
+		return "child_unowned";
+	default:
+		return "unknown";
+	}
+}
+
+static void ptmon_print_uat_scan_fields(struct seq_file *m,
+					u8 reason, u8 role, u8 page_idx,
+					u64 table_pa, u8 level, u16 entry_idx,
+					u64 pte, u64 target_pa,
+					u8 target_type, u8 flags)
+{
+	seq_printf(m,
+		   "reason=%u (%s) role=%u (%s) page=%u table_pa=%#llx level=%u idx=%u pte=%#llx target_pa=%#llx target_type=%u (%s) target_level=%u flags=%#x%s%s%s\n",
+		   reason, ptmon_uat_scan_err_str(reason),
+		   role, ptmon_uat_role_str(role),
+		   page_idx, table_pa, level, entry_idx,
+		   pte, target_pa, target_type, ptmon_frame_type_str(target_type),
+		   (flags >> GL2_PT_UAT_SCAN_F_TGT_LVL_SHIFT) & 0x3U,
+		   flags,
+		   (flags & GL2_PT_UAT_SCAN_F_IN_ADOPT) ? " in_adopt" : "",
+		   (flags & GL2_PT_UAT_SCAN_F_SEC_ROOT) ? " sec_root" : "",
+		   (flags & GL2_PT_UAT_SCAN_F_FROZEN) ? " frozen" : "");
+}
+
+static u64 ptmon_show_uat_scan_fail(struct seq_file *m, bool always)
+{
+	const struct gl2_pt_uat_scan_diag *ud = apple_gl2_ptmon_uat_scan_diag();
+	u64 seq, pte, target_pa, table_pa;
+	u16 entry_idx;
+	u8 role, page_idx, level, reason, target_type, flags;
+
+	if (!ud) {
+		if (always)
+			seq_puts(m, "uat_scan_fail: unavailable\n");
+		return 0;
+	}
+	seq = smp_load_acquire(&ud->seq);
+	if (!seq) {
+		if (always)
+			seq_puts(m, "uat_scan_fail: none\n");
+		return 0;
+	}
+	pte = READ_ONCE(ud->pte);
+	target_pa = READ_ONCE(ud->target_pa);
+	table_pa = READ_ONCE(ud->table_pa);
+	entry_idx = READ_ONCE(ud->entry_idx);
+	role = READ_ONCE(ud->region_role);
+	page_idx = READ_ONCE(ud->page_idx);
+	level = READ_ONCE(ud->level);
+	reason = READ_ONCE(ud->reason);
+	target_type = READ_ONCE(ud->target_type);
+	flags = READ_ONCE(ud->flags);
+
+	seq_printf(m, "uat_scan_fail: seq=%llu ", seq);
+	ptmon_print_uat_scan_fields(m, reason, role, page_idx, table_pa, level,
+				    entry_idx, pte, target_pa, target_type,
+				    flags);
+	return seq;
+}
+
+static int ptmon_uat_show(struct seq_file *m, void *v)
+{
+	const struct gl2_pt_uat_scan_log *log;
+	u64 seq = ptmon_show_uat_scan_fail(m, true);
+	u32 total, rec, i;
+
+	if (!seq)
+		return 0;
+	log = apple_gl2_ptmon_uat_scan_log();
+	if (!log || smp_load_acquire(&log->seq) != seq)
+		return 0;
+	total = READ_ONCE(log->total_count);
+	rec = READ_ONCE(log->recorded);
+	if (rec > GL2_PT_UAT_SCAN_LOG_MAX)
+		rec = GL2_PT_UAT_SCAN_LOG_MAX;
+
+	seq_printf(m, "uat_scan_summary: seq=%llu total=%u recorded=%u reasons=",
+		   seq, total, rec);
+	for (i = 0; i < GL2_PT_UAT_SCAN_ERR_COUNT; i++) {
+		u32 cnt = READ_ONCE(log->reason_counts[i]);
+
+		if (cnt)
+			seq_printf(m, "%s=%u ", ptmon_uat_scan_err_str(i), cnt);
+	}
+	seq_putc(m, '\n');
+
+	for (i = 0; i < rec; i++) {
+		const struct gl2_pt_uat_scan_entry *e = &log->entries[i];
+
+		seq_printf(m, "uat_scan_entry[%u]: ", i);
+		ptmon_print_uat_scan_fields(m, READ_ONCE(e->reason),
+					    READ_ONCE(e->region_role),
+					    READ_ONCE(e->page_idx),
+					    READ_ONCE(e->table_pa),
+					    READ_ONCE(e->level),
+					    READ_ONCE(e->entry_idx),
+					    READ_ONCE(e->pte),
+					    READ_ONCE(e->target_pa),
+					    READ_ONCE(e->target_type),
+					    READ_ONCE(e->flags));
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(ptmon_uat);
+
 static int ptmon_last_refused_show(struct seq_file *m, void *v)
 {
 	const struct gl2_pt_diag_view *dv = apple_gl2_ptmon_diag_view();
@@ -450,6 +634,7 @@ static int ptmon_last_refused_show(struct seq_file *m, void *v)
 		if (!any)
 			seq_puts(m, "monitor: none\n");
 	}
+	ptmon_show_uat_scan_fail(m, false);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(ptmon_last_refused);
@@ -889,7 +1074,8 @@ static int ptmon_dma_inv_show(struct seq_file *m, void *v)
 		u8 pf = READ_ONCE(e->probe_flags);
 		u8 pps = READ_ONCE(e->pre_ps);
 		u8 pdc = READ_ONCE(e->pd_count);
-		const char *kind = (e->kind == GL2_DMA_INV_KIND_SART) ? "sart" : "dart";
+		const char *kind = (e->kind == GL2_DMA_INV_KIND_SART) ? "sart" :
+				   (e->kind == GL2_DMA_INV_KIND_NVMMU) ? "nvmmu" : "dart";
 		const char *mode = (st & GL2_DMA_INV_S_UNMEDIATED) ? "unmediated" :
 				   (st & GL2_DMA_INV_S_RO_ONLY) ? "ro-sealed" :
 				   (st & GL2_DMA_INV_S_FAULTED) ? "faulted" :
@@ -964,6 +1150,7 @@ static int __init apple_gl2_ptmon_debugfs_init(void)
 			    &ptmon_dma_inv_fops);
 	debugfs_create_file("dma_leaf_mmio", 0444, dir, NULL,
 			    &ptmon_dma_leaf_fops);
+	debugfs_create_file("uat", 0444, dir, NULL, &ptmon_uat_fops);
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
 	debugfs_create_file("arm", 0200, dir, NULL, &ptmon_arm_fops);
 	debugfs_create_file("reset_stats", 0200, dir, NULL,

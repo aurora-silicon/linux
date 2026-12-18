@@ -224,13 +224,37 @@ impl Uat {
                 return Err(EIO);
             }
         }
-        primary.with_pointer_into_page(0, UAT_PGSZ, |pointer| {
-            // SAFETY: the pointer covers the whole root page.
-            let entries = unsafe { core::slice::from_raw_parts_mut(
-                pointer as *mut u64, UAT_PGSZ / core::mem::size_of::<u64>()) };
-            clear_stale_host_root_entries(entries);
-            Ok(())
-        })?;
+        if pgtable::gl2_active() {
+            let clean_poc = self.inner.clean_poc;
+            primary.with_pointer_into_page(0, UAT_PGSZ, |pointer| {
+                // SAFETY: the pointer covers the whole root page; read atomically while the
+                // monitor updates the page through its own mapping.
+                let entries = unsafe {
+                    core::slice::from_raw_parts(
+                        pointer as *const core::sync::atomic::AtomicU64,
+                        UAT_PGSZ / core::mem::size_of::<u64>(),
+                    )
+                };
+                for (idx, entry) in entries
+                    .iter()
+                    .enumerate()
+                    .skip(T8140_FIRMWARE_SHARED_ROOT_ENTRIES)
+                {
+                    if entry.load(Ordering::Relaxed) != 0 {
+                        pgtable::gl2_write_entry(primary_phys, idx as u32, 0, 2, false, clean_poc)?;
+                    }
+                }
+                Ok(())
+            })?;
+        } else {
+            primary.with_pointer_into_page(0, UAT_PGSZ, |pointer| {
+                // SAFETY: the pointer covers the whole root page.
+                let entries = unsafe { core::slice::from_raw_parts_mut(
+                    pointer as *mut u64, UAT_PGSZ / core::mem::size_of::<u64>()) };
+                clear_stale_host_root_entries(entries);
+                Ok(())
+            })?;
+        }
         fence(Ordering::SeqCst);
         mem::tlbi_all();
         mem::sync();
@@ -302,25 +326,69 @@ impl Uat {
         let primary = unsafe { Page::borrow_phys(&primary_phys) }.ok_or(EIO)?;
         // SAFETY: as above.
         let secondary = unsafe { Page::borrow_phys(&secondary_phys) }.ok_or(EIO)?;
-        let mirrored = primary.with_pointer_into_page(0, UAT_PGSZ, |primary_pointer| {
-            secondary.with_pointer_into_page(0, UAT_PGSZ, |secondary_pointer| {
-                // SAFETY: each pointer covers its whole root page; the pages differ.
-                let primary_entries = unsafe {
-                    core::slice::from_raw_parts(
-                        primary_pointer as *const u64,
-                        UAT_PGSZ / core::mem::size_of::<u64>(),
-                    )
-                };
-                // SAFETY: as above.
-                let secondary_entries = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        secondary_pointer as *mut u64,
-                        UAT_PGSZ / core::mem::size_of::<u64>(),
-                    )
-                };
-                Ok(mirror_host_root_entries(primary_entries, secondary_entries))
-            })
-        })?;
+        let mirrored = if pgtable::gl2_active() {
+            let clean_poc = self.inner.clean_poc;
+            primary.with_pointer_into_page(0, UAT_PGSZ, |primary_pointer| {
+                secondary.with_pointer_into_page(0, UAT_PGSZ, |secondary_pointer| {
+                    // SAFETY: each pointer covers its whole root page; read atomically while the
+                    // monitor updates the destination page through its own mapping.
+                    let primary_entries = unsafe {
+                        core::slice::from_raw_parts(
+                            primary_pointer as *const core::sync::atomic::AtomicU64,
+                            UAT_PGSZ / core::mem::size_of::<u64>(),
+                        )
+                    };
+                    // SAFETY: as above.
+                    let secondary_entries = unsafe {
+                        core::slice::from_raw_parts(
+                            secondary_pointer as *const core::sync::atomic::AtomicU64,
+                            UAT_PGSZ / core::mem::size_of::<u64>(),
+                        )
+                    };
+                    let mut count = 0usize;
+                    for (idx, (src, dst)) in primary_entries
+                        .iter()
+                        .zip(secondary_entries.iter())
+                        .enumerate()
+                        .skip(T8140_FIRMWARE_PRIVATE_ROOT_ENTRIES)
+                    {
+                        let src_val = src.load(Ordering::Relaxed);
+                        if src_val != 0 && dst.load(Ordering::Relaxed) != src_val {
+                            pgtable::gl2_write_entry(
+                                secondary_phys,
+                                idx as u32,
+                                src_val,
+                                2,
+                                false,
+                                clean_poc,
+                            )?;
+                            count += 1;
+                        }
+                    }
+                    Ok(count)
+                })
+            })?
+        } else {
+            primary.with_pointer_into_page(0, UAT_PGSZ, |primary_pointer| {
+                secondary.with_pointer_into_page(0, UAT_PGSZ, |secondary_pointer| {
+                    // SAFETY: each pointer covers its whole root page; the pages differ.
+                    let primary_entries = unsafe {
+                        core::slice::from_raw_parts(
+                            primary_pointer as *const u64,
+                            UAT_PGSZ / core::mem::size_of::<u64>(),
+                        )
+                    };
+                    // SAFETY: as above.
+                    let secondary_entries = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            secondary_pointer as *mut u64,
+                            UAT_PGSZ / core::mem::size_of::<u64>(),
+                        )
+                    };
+                    Ok(mirror_host_root_entries(primary_entries, secondary_entries))
+                })
+            })?
+        };
         fence(Ordering::SeqCst);
         mem::tlbi_all();
         mem::sync();
@@ -454,8 +522,7 @@ impl G18ExecutionContext {
                 || slot.ttb1.load(Ordering::Acquire) != 0 {
                 return Err(EBUSY);
             }
-            slot.ttb0.store(roots[0], Ordering::Release);
-            slot.ttb1.store(roots[1], Ordering::Release);
+            inner.write_ttb_slot(self.slot.context, roots[0], roots[1])?;
             self.published = true;
         }
         fence(Ordering::SeqCst);
@@ -511,8 +578,7 @@ impl G18ExecutionContext {
             // through root invalidation and the final ASID synchronization.
             if slot.ttb0.load(Ordering::Acquire) == roots[0]
                 && slot.ttb1.load(Ordering::Acquire) == roots[1] {
-                slot.ttb0.store(0, Ordering::Release);
-                slot.ttb1.store(0, Ordering::Release);
+                let _ = inner.write_ttb_slot(self.slot.context, 0, 0);
             }
         }
         fence(Ordering::SeqCst);

@@ -105,9 +105,19 @@
 #define GL2_PT_OP_DART_WRITE_ENTRY	0x0122ULL
 #define GL2_PT_OP_DART_CMPXCHG_ENTRY	0x0123ULL
 #define GL2_PT_OP_DART_WRITE_RANGE	0x0124ULL
+#define GL2_PT_OP_GPU_UAT_REGISTER	0x0130ULL
+#define GL2_PT_OP_GPU_UAT_SET_TTB	0x0131ULL
+#define GL2_PT_OP_GPU_UAT_WRITE_ENTRY	0x0132ULL
+#define GL2_PT_OP_GPU_UAT_WRITE_RANGE	0x0133ULL
+#define GL2_PT_OP_GPU_UAT_TLBI		0x0134ULL
 #define GL2_PT_OP_SART_REGISTER_MMIO	0x0140ULL
 #define GL2_PT_OP_SART_WRITE_MMIO32	0x0141ULL
 #define GL2_PT_OP_DMA_CHECK_PA		0x0142ULL
+#define GL2_PT_OP_NVMMU_REGISTER_MMIO	0x0143ULL
+#define GL2_PT_OP_NVMMU_CONFIG_QUEUE	0x0144ULL
+#define GL2_PT_OP_NVMMU_SET_TCB		0x0145ULL
+#define GL2_PT_OP_NVMMU_INVAL_TCB	0x0146ULL
+#define GL2_PT_OP_NVMMU_RESET_CTRL	0x0147ULL
 #define GL2_PT_OP_SET_GUEST_VBAR	0x0150ULL
 
 /* Feature flags returned in x1 by GL2_PT_OP_VERSION */
@@ -138,6 +148,8 @@
 #define GL2_PT_FEAT_PATCH_EXEC		BIT_ULL(24)
 #define GL2_PT_FEAT_ADOPT_DIAG		BIT_ULL(25)
 #define GL2_PT_FEAT_GUEST_VBAR		BIT_ULL(26)
+#define GL2_PT_FEAT_DMA_NVMMU		BIT_ULL(27)
+#define GL2_PT_FEAT_DMA_GPU_UAT		BIT_ULL(28)
 
 /* Capability selectors for GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		0ULL
@@ -172,9 +184,13 @@
 #define GL2_PT_CAP_DMA_INV_RO_SIZE	29ULL
 #define GL2_PT_CAP_DMA_LEAF_RO_OFF	30ULL
 #define GL2_PT_CAP_DMA_LEAF_RO_SIZE	31ULL
+#define GL2_PT_CAP_MAX_DMA_NVMMU	32ULL
+#define GL2_PT_CAP_MAX_DMA_UAT		33ULL
 
 /* Physical frame types & RETYPE flags for DMA tables */
 #define GL2_PT_FRAME_DART_PT		7ULL
+#define GL2_PT_FRAME_GPU_UAT_PT		8ULL
+#define GL2_PT_FRAME_NVMMU_TCB		9ULL
 #define GL2_PT_RETYPE_DART2		BIT_ULL(2)
 
 /* DMA mediation constants */
@@ -188,6 +204,29 @@
 #define GL2_PT_DART_PTE_F_MMIO		BIT_ULL(8)
 #define GL2_PT_DART_RANGE_SET		0U
 #define GL2_PT_DART_RANGE_CLEAR		1U
+#define GL2_PT_NVMMU_ROLE_TCB		0ULL
+#define GL2_PT_NVMMU_ROLE_PRP		1ULL
+#define GL2_PT_NVMMU_MMIO_F_SECURE_LSQ	BIT_ULL(0)
+#define GL2_PT_NVMMU_MMIO_F_WRITEQ_32	BIT_ULL(1)
+#define GL2_PT_NVMMU_CFG_F_ENABLE_LSQ	BIT_ULL(0)
+#define GL2_PT_NVMMU_CFG_F_LSQ_ONLY	BIT_ULL(1)
+#define GL2_PT_NVMMU_RESET_F_STOPPED	BIT_ULL(0)
+#define GL2_PT_UAT_MAX_REGIONS		4U
+#define GL2_PT_UAT_RETYPE_F_CLEAN_POC	BIT_ULL(3)
+#define GL2_PT_UAT_ROLE_TTBAT		0ULL
+#define GL2_PT_UAT_ROLE_FW_ROOT		1ULL
+#define GL2_PT_UAT_ROLE_RES_TABLE	2ULL
+#define GL2_PT_UAT_REG_F_CLEAN_POC	BIT_ULL(0)
+#define GL2_PT_UAT_REG_OAS_SHIFT	8U
+#define GL2_PT_UAT_REG_SEC_ROOT_SHIFT	16U
+#define GL2_PT_UAT_PTE_F_MMIO		BIT_ULL(2)
+#define GL2_PT_UAT_PTE_F_CLEAN_POC	BIT_ULL(3)
+#define GL2_PT_UAT_RANGE_SET		0ULL
+#define GL2_PT_UAT_RANGE_CLEAR		1ULL
+#define GL2_PT_UAT_RANGE_REPROT		2ULL
+#define GL2_PT_UAT_TLBI_ALL		0ULL
+#define GL2_PT_UAT_TLBI_ASID		1ULL
+#define GL2_PT_UAT_TLBI_INVAL_RESERVED	2ULL
 
 /* Monitor modes returned by GL2_PT_CAP_MODE */
 #define GL2_PT_MODE_OFF			0U
@@ -325,6 +364,7 @@
 #define GL2_DMA_ADOPT_ERR_MON_MAP	6U
 #define GL2_DMA_ADOPT_ERR_DART_LIVE	7U
 #define GL2_DMA_ADOPT_ERR_SART_SNAP	8U
+#define GL2_DMA_ADOPT_ERR_UAT_ADOPT	9U
 
 struct gl2_pt_batch_entry {
 	u64 table_pa;
@@ -397,6 +437,75 @@ struct gl2_pt_diag_view {
 static_assert(offsetof(struct gl2_pt_diag_view, cpu_reset) == GL2_PT_DIAG_RESET_OFF);
 static_assert(sizeof(struct gl2_pt_diag_view) == 10816);
 
+#define GL2_PT_DIAG_UAT_SCAN_OFF		10880U
+#define GL2_PT_DIAG_UAT_SCAN_LOG_OFF		10928U
+
+#define GL2_PT_UAT_SCAN_ERR_NONE		0U
+#define GL2_PT_UAT_SCAN_ERR_BAD_DESC		1U
+#define GL2_PT_UAT_SCAN_ERR_BAD_HI_BITS		2U
+#define GL2_PT_UAT_SCAN_ERR_CHILD_NOT_RAM	3U
+#define GL2_PT_UAT_SCAN_ERR_ROOT_CYCLE		4U
+#define GL2_PT_UAT_SCAN_ERR_CHILD_TYPE		5U
+#define GL2_PT_UAT_SCAN_ERR_CHILD_UNRES		6U
+#define GL2_PT_UAT_SCAN_ERR_CHILD_LEVEL		7U
+#define GL2_PT_UAT_SCAN_ERR_CHILD_UNREF		8U
+#define GL2_PT_UAT_SCAN_ERR_ROLE_CONFLICT	9U
+#define GL2_PT_UAT_SCAN_ERR_LEAF_NOT_ORD	10U
+#define GL2_PT_UAT_SCAN_ERR_LEAF_FROZEN		11U
+#define GL2_PT_UAT_SCAN_ERR_LEAF_MMIO		12U
+#define GL2_PT_UAT_SCAN_ERR_SEC_ROOT		13U
+#define GL2_PT_UAT_SCAN_ERR_LEAF_NOT_FW_MEM	14U
+#define GL2_PT_UAT_SCAN_ERR_CHILD_UNOWNED	15U
+#define GL2_PT_UAT_SCAN_ERR_COUNT		16U
+#define GL2_PT_UAT_SCAN_LOG_MAX			8U
+
+#define GL2_PT_UAT_SCAN_F_IN_ADOPT		BIT(0)
+#define GL2_PT_UAT_SCAN_F_SEC_ROOT		BIT(1)
+#define GL2_PT_UAT_SCAN_F_FROZEN		BIT(2)
+#define GL2_PT_UAT_SCAN_F_TGT_LVL_SHIFT		4U
+
+struct gl2_pt_uat_scan_diag {
+	u64 seq;
+	u64 pte;
+	u64 target_pa;
+	u64 table_pa;
+	u16 entry_idx;
+	u8 region_role;
+	u8 page_idx;
+	u8 level;
+	u8 reason;
+	u8 target_type;
+	u8 flags;
+	u64 reserved;
+};
+
+static_assert(sizeof(struct gl2_pt_uat_scan_diag) == 48);
+
+struct gl2_pt_uat_scan_entry {
+	u64 pte;
+	u64 target_pa;
+	u64 table_pa;
+	u16 entry_idx;
+	u8 region_role;
+	u8 page_idx;
+	u8 level;
+	u8 reason;
+	u8 target_type;
+	u8 flags;
+};
+
+static_assert(sizeof(struct gl2_pt_uat_scan_entry) == 32);
+
+struct gl2_pt_uat_scan_log {
+	u64 seq;
+	u32 total_count;
+	u32 recorded;
+	u32 reason_counts[GL2_PT_UAT_SCAN_ERR_COUNT];
+	struct gl2_pt_uat_scan_entry entries[GL2_PT_UAT_SCAN_LOG_MAX];
+};
+
+static_assert(sizeof(struct gl2_pt_uat_scan_log) == 336);
+
 struct gl2_pt_crash_record {
 	u32 magic;
 	u32 version;
@@ -431,6 +540,7 @@ static_assert(offsetof(struct gl2_pt_crash_record, spsr_gl1) == 0x50);
 #define GL2_DMA_INV_KIND_NONE		0U
 #define GL2_DMA_INV_KIND_DART		1U
 #define GL2_DMA_INV_KIND_SART		2U
+#define GL2_DMA_INV_KIND_NVMMU		3U
 
 #define GL2_DMA_INV_S_SCANNING		BIT(0)
 #define GL2_DMA_INV_S_READY		BIT(1)
@@ -457,6 +567,7 @@ static_assert(offsetof(struct gl2_pt_crash_record, spsr_gl1) == 0x50);
 #define GL2_DMA_INV_REASON_UNMED_FAULT		9U
 #define GL2_DMA_INV_REASON_UNMED_LOCKED_CLAIM	10U
 #define GL2_DMA_INV_REASON_RO_SEALED		11U
+#define GL2_DMA_INV_REASON_UNMED_MISSING_OAS	12U
 
 #define GL2_DMA_PROBE_F_DID_POWER	BIT(0)
 #define GL2_DMA_PROBE_F_DEFERRED	BIT(1)
@@ -666,6 +777,8 @@ u64 apple_gl2_ptmon_sctlr_mutable_mask(void);
 u64 apple_gl2_ptmon_sctlr_clr_only_mask(void);
 const struct gl2_pt_diag_view *apple_gl2_ptmon_diag_view(void);
 bool apple_gl2_ptmon_has_reset_diag(void);
+const struct gl2_pt_uat_scan_diag *apple_gl2_ptmon_uat_scan_diag(void);
+const struct gl2_pt_uat_scan_log *apple_gl2_ptmon_uat_scan_log(void);
 const struct gl2_pt_crash_record *apple_gl2_ptmon_crash_record(void);
 const struct gl2_pt_dma_inv_view *apple_gl2_ptmon_dma_inv(void);
 u32 apple_gl2_ptmon_dma_inv_bad_version(void);

@@ -1207,3 +1207,26 @@ impl gpu::Gpu for Gpu {
         timestamp::map(self, bo, range)
     }
 }
+
+/// Validates every G16 static device MMIO loader span against DT `reg` and `apple,fw-mmio-ranges`.
+pub(crate) fn check_fw_mmio_allowed(dev: &device::Device, cfg: &Config) -> Result {
+    if !crate::pgtable::gl2_active() {
+        return Ok(());
+    }
+    for fw_layout in cfg.layouts {
+        let layout = fw_layout.initdata;
+        for (slot, entry) in layout.loaders.iter().enumerate() {
+            if entry.length == 0 || layout.slot(slot).is_none() {
+                continue;
+            }
+            if !crate::pgtable::Prot::from_pte(entry.attrs).is_dev() {
+                continue;
+            }
+            for bank in 0..entry.banks() {
+                let (pa, size, _) = entry.span(bank).map_err(|()| EINVAL)?;
+                crate::pgtable::check_fw_mmio_allowed(dev, pa, u64::from(size))?;
+            }
+        }
+    }
+    Ok(())
+}

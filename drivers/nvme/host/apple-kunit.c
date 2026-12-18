@@ -1066,6 +1066,141 @@ static void apple_nvme_test_irq_polled_io_defers_to_timer(struct kunit *test)
 	WRITE_ONCE(anv->quarantined, true);
 }
 
+#ifdef CONFIG_APPLE_GL2_DMA_MEDIATION
+struct apple_nvme_gl2_mock_state {
+	unsigned int set_tcb_calls;
+	unsigned int inval_calls;
+	u32 last_qid;
+	u32 last_tag;
+	u32 last_nprps;
+	phys_addr_t last_shadow_pa;
+	struct apple_nvmmu_tcb last_tcb;
+	int fail_set_rc;
+	u32 mock_stat;
+};
+
+static struct apple_nvme_gl2_mock_state apple_nvme_gl2_mock;
+
+static int apple_nvme_mock_retype(phys_addr_t pa, bool is_prp) { return 0; }
+static int apple_nvme_mock_untype(phys_addr_t pa) { return 0; }
+static int apple_nvme_mock_reg_mmio(phys_addr_t pa, size_t sz, u32 fl,
+				    phys_addr_t st) { return 0; }
+static int apple_nvme_mock_cfg_q(phys_addr_t pa, u32 qid, u32 num,
+				 phys_addr_t tcb, u32 fl) { return 0; }
+static int apple_nvme_mock_reset(phys_addr_t pa, bool force) { return 0; }
+
+static int apple_nvme_mock_set_tcb(phys_addr_t pa, u32 qid, u32 tag, u32 nprps,
+				   const void *tcb_req, phys_addr_t shadow_pa)
+{
+	apple_nvme_gl2_mock.set_tcb_calls++;
+	apple_nvme_gl2_mock.last_qid = qid;
+	apple_nvme_gl2_mock.last_tag = tag;
+	apple_nvme_gl2_mock.last_nprps = nprps;
+	apple_nvme_gl2_mock.last_shadow_pa = shadow_pa;
+	memcpy(&apple_nvme_gl2_mock.last_tcb, tcb_req, sizeof(struct apple_nvmmu_tcb));
+	return apple_nvme_gl2_mock.fail_set_rc;
+}
+
+static int apple_nvme_mock_inval_tcb(phys_addr_t pa, u32 qid, u32 tag,
+				     u32 *stat_out)
+{
+	apple_nvme_gl2_mock.inval_calls++;
+	apple_nvme_gl2_mock.last_qid = qid;
+	apple_nvme_gl2_mock.last_tag = tag;
+	if (stat_out)
+		*stat_out = apple_nvme_gl2_mock.mock_stat;
+	return apple_nvme_gl2_mock.mock_stat ? -EIO : 0;
+}
+
+static const struct apple_gl2_dma_ops apple_nvme_mock_gl2_ops = {
+	.nvmmu_retype_page	= apple_nvme_mock_retype,
+	.nvmmu_untype_page	= apple_nvme_mock_untype,
+	.nvmmu_register_mmio	= apple_nvme_mock_reg_mmio,
+	.nvmmu_config_queue	= apple_nvme_mock_cfg_q,
+	.nvmmu_set_tcb		= apple_nvme_mock_set_tcb,
+	.nvmmu_inval_tcb	= apple_nvme_mock_inval_tcb,
+	.nvmmu_reset_ctrl	= apple_nvme_mock_reset,
+};
+
+static void apple_nvme_mock_gl2_unreg(void *ops)
+{
+	apple_gl2_dma_ops_unregister(ops);
+}
+
+static void apple_nvme_test_gl2_nvmmu_mediation(struct kunit *test)
+{
+	struct apple_nvme *anv = apple_nvme_test_anv(test, &apple_nvme_t6040_hw);
+	struct nvme_command *sqes = kunit_kcalloc(test, 64, sizeof(*sqes), GFP_KERNEL);
+	phys_addr_t shadow_pas[64] = { 0 };
+	struct request *req;
+	struct apple_nvme_iod *iod;
+
+	KUNIT_ASSERT_NOT_NULL(test, sqes);
+	memset(&apple_nvme_gl2_mock, 0, sizeof(apple_nvme_gl2_mock));
+	KUNIT_ASSERT_EQ(test,
+			apple_gl2_dma_ops_register_mask(&apple_nvme_mock_gl2_ops,
+							APPLE_GL2_DMA_SUBSYS_NVMMU),
+			0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_nvme_mock_gl2_unreg,
+						  (void *)&apple_nvme_mock_gl2_ops),
+			0);
+
+	anv->nvmmu_mediated = true;
+	anv->nvmmu_reg_pa = 0x40dce8000ULL;
+	anv->ioq.sqes = sqes;
+	anv->ioq.tcbs = NULL; /* Must never dereference q->tcbs under GL2 mediation */
+	shadow_pas[7] = 0x1001234000ULL;
+	anv->shadow_prp_pas = shadow_pas;
+	anv->shadow_prp_count = 64;
+
+	req = kunit_kzalloc(test, sizeof(*req) + sizeof(*iod), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	iod = blk_mq_rq_to_pdu(req);
+	iod->q = &anv->ioq;
+	iod->cmd.common.opcode = nvme_cmd_read;
+	iod->cmd.common.command_id = (2U << 12) | 7U; /* genctr=2, tag=7 */
+	iod->cmd.common.dptr.prp1 = cpu_to_le64(0x1002000000ULL);
+	iod->cmd.common.dptr.prp2 = cpu_to_le64(0x1002004000ULL);
+	iod->nprps = 5;
+
+	/* Mediated fill routes through nvmmu_set_tcb with per-tag shadow PRP and strips genctr */
+	KUNIT_EXPECT_EQ(test, apple_nvme_fill_tcb(&anv->ioq, req), 0);
+	KUNIT_EXPECT_EQ(test, apple_nvme_gl2_mock.set_tcb_calls, 1U);
+	KUNIT_EXPECT_EQ(test, apple_nvme_gl2_mock.last_qid, APPLE_GL2_NVMMU_Q_IOSQ);
+	KUNIT_EXPECT_EQ(test, apple_nvme_gl2_mock.last_tag, 7U);
+	KUNIT_EXPECT_EQ(test, apple_nvme_gl2_mock.last_nprps, 5U);
+	KUNIT_EXPECT_EQ(test, apple_nvme_gl2_mock.last_shadow_pa, (phys_addr_t)0x1001234000ULL);
+	KUNIT_EXPECT_EQ(test, apple_nvme_gl2_mock.last_tcb.command_id, 7);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(sqes[7].common.dptr.prp2), 0x1001234000ULL);
+
+	/* Direct-PRP1 admin commands (create_cq/create_sq) with iod->nprps==0 infer nprps==1 */
+	iod->cmd.common.opcode = nvme_admin_create_cq;
+	iod->cmd.common.command_id = 1U;
+	iod->cmd.common.dptr.prp1 = cpu_to_le64(0x1002010000ULL);
+	iod->cmd.common.dptr.prp2 = 0;
+	iod->nprps = 0;
+	anv->adminq.is_adminq = true;
+	anv->adminq.sqes = sqes;
+	KUNIT_EXPECT_EQ(test, apple_nvme_fill_tcb(&anv->adminq, req), 0);
+	KUNIT_EXPECT_EQ(test, apple_nvme_gl2_mock.last_qid, APPLE_GL2_NVMMU_Q_ASQ);
+	KUNIT_EXPECT_EQ(test, apple_nvme_gl2_mock.last_nprps, 1U);
+	KUNIT_EXPECT_EQ(test, apple_nvme_gl2_mock.last_shadow_pa, (phys_addr_t)0);
+
+	/* Mediated invalidation strips genctr from command_id and propagates non-zero stat */
+	KUNIT_EXPECT_EQ(test, apple_nvmmu_inval(&anv->ioq, (2U << 12) | 7U), 0);
+	KUNIT_EXPECT_EQ(test, apple_nvme_gl2_mock.inval_calls, 1U);
+	KUNIT_EXPECT_EQ(test, apple_nvme_gl2_mock.last_tag, 7U);
+
+	apple_nvme_gl2_mock.mock_stat = 1U;
+	KUNIT_EXPECT_EQ(test, apple_nvmmu_inval(&anv->ioq, (2U << 12) | 7U), -EIO);
+
+	/* Refusal from monitor propagates cleanly out of apple_nvme_fill_tcb */
+	apple_nvme_gl2_mock.fail_set_rc = -EACCES;
+	KUNIT_EXPECT_EQ(test, apple_nvme_fill_tcb(&anv->ioq, req), -EACCES);
+}
+#endif /* CONFIG_APPLE_GL2_DMA_MEDIATION */
+
 static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_inval_status),
 	KUNIT_CASE(apple_nvme_test_inval_fault_injection),
@@ -1080,6 +1215,9 @@ static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_irq_polled_io_defers_to_timer),
 	KUNIT_CASE(apple_nvme_test_late_cqe_lockless_wait),
 	KUNIT_CASE(apple_nvme_test_late_cqe_empty_and_relock_race),
+#ifdef CONFIG_APPLE_GL2_DMA_MEDIATION
+	KUNIT_CASE(apple_nvme_test_gl2_nvmmu_mediation),
+#endif
 	{}
 };
 

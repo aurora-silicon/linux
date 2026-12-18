@@ -434,6 +434,26 @@ const char *apple_gl2_ptmon_op_name(u32 slot)
 		return "SART_WRITE_MMIO32";
 	case GL2_PT_OP_DMA_CHECK_PA:
 		return "DMA_CHECK_PA";
+	case GL2_PT_OP_GPU_UAT_REGISTER:
+		return "GPU_UAT_REGISTER";
+	case GL2_PT_OP_GPU_UAT_SET_TTB:
+		return "GPU_UAT_SET_TTB";
+	case GL2_PT_OP_GPU_UAT_WRITE_ENTRY:
+		return "GPU_UAT_WRITE_ENTRY";
+	case GL2_PT_OP_GPU_UAT_WRITE_RANGE:
+		return "GPU_UAT_WRITE_RANGE";
+	case GL2_PT_OP_GPU_UAT_TLBI:
+		return "GPU_UAT_TLBI";
+	case GL2_PT_OP_NVMMU_REGISTER_MMIO:
+		return "NVMMU_REGISTER_MMIO";
+	case GL2_PT_OP_NVMMU_CONFIG_QUEUE:
+		return "NVMMU_CONFIG_QUEUE";
+	case GL2_PT_OP_NVMMU_SET_TCB:
+		return "NVMMU_SET_TCB";
+	case GL2_PT_OP_NVMMU_INVAL_TCB:
+		return "NVMMU_INVAL_TCB";
+	case GL2_PT_OP_NVMMU_RESET_CTRL:
+		return "NVMMU_RESET_CTRL";
 	case GL2_PT_OP_SET_GUEST_VBAR:
 		return "SET_GUEST_VBAR";
 	default:
@@ -715,6 +735,26 @@ bool apple_gl2_ptmon_has_reset_diag(void)
 	       ptmon_diag_size >= sizeof(struct gl2_pt_diag_view);
 }
 
+const struct gl2_pt_uat_scan_diag *apple_gl2_ptmon_uat_scan_diag(void)
+{
+	if (!ptmon_diag_view ||
+	    ptmon_diag_size < GL2_PT_DIAG_UAT_SCAN_OFF +
+			      sizeof(struct gl2_pt_uat_scan_diag))
+		return NULL;
+	return (const struct gl2_pt_uat_scan_diag *)
+		((const u8 *)ptmon_diag_view + GL2_PT_DIAG_UAT_SCAN_OFF);
+}
+
+const struct gl2_pt_uat_scan_log *apple_gl2_ptmon_uat_scan_log(void)
+{
+	if (!ptmon_diag_view ||
+	    ptmon_diag_size < GL2_PT_DIAG_UAT_SCAN_LOG_OFF +
+			      sizeof(struct gl2_pt_uat_scan_log))
+		return NULL;
+	return (const struct gl2_pt_uat_scan_log *)
+		((const u8 *)ptmon_diag_view + GL2_PT_DIAG_UAT_SCAN_LOG_OFF);
+}
+
 const struct gl2_pt_crash_record *apple_gl2_ptmon_crash_record(void)
 {
 	return ptmon_crash_rec;
@@ -972,6 +1012,13 @@ struct apple_gl2_ret apple_gl2_ptmon_call(u64 op, u64 a0, u64 a1,
 				raw_cpu_inc(ptmon_kstats.op_errors[slot]);
 			raw_cpu_inc(ptmon_kstats.total_errors);
 			ptmon_record_refusal(op, ret.rc, a0, a1, a2);
+			if (op == GL2_PT_OP_RETYPE && ret.rc == -EBUSY) {
+				static DEFINE_RATELIMIT_STATE(busy_rs, 5 * HZ, 4);
+
+				if (__ratelimit(&busy_rs))
+					printk_deferred(KERN_ERR pr_fmt("RETYPE busy: pa=%#llx cause=%#llx\n"),
+							a0, ret.val);
+			}
 
 			if (unlikely(ret.rc == -EFAULT) && ptmon_crash_rec &&
 			    READ_ONCE(ptmon_crash_rec->magic) == GL2_PT_CRASH_MAGIC) {
