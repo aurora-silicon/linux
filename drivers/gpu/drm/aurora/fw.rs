@@ -2069,13 +2069,14 @@ struct CachedPoolView(Arc<FwPool>);
 
 /// debugfs `drm-aurora/render_pairs`: how G17P queues of a GPU with two render pairs per queue
 /// use the second one ([`crate::queue::G17pPairPolicy`]): 1 one pair, 2 gated (default), 3 as
-/// the first two-pair version. Applies from the next render of every queue, so an A/B needs no
-/// reboot; it changes nothing where probe chose one pair.
+/// the first two-pair version, 4 gated with fragment-only cross-pair fragment prefixes
+/// ([`crate::queue::g17p_partial_guard`]). Applies from the next render of every queue, so an A/B
+/// needs no reboot; it changes nothing where probe chose one pair.
 struct RenderPairsKnob;
 
 impl kernel::debugfs::Writer for RenderPairsKnob {
     fn write(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
-        writeln!(f, "{}", crate::queue::g17p_pair_policy() as u8)
+        writeln!(f, "{}", crate::queue::g17p_pair_policy_raw())
     }
 }
 

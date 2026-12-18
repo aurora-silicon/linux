@@ -1508,6 +1508,9 @@ pub(crate) struct G17pPairStats {
     pub(crate) ta_overlap: AtomicU64,
     /// Tiling waits on the other pair's tiling kick that keep tiling in queue order.
     pub(crate) ta_order: AtomicU64,
+    /// Tiling waits on the other pair's fragment kick that only the fragment prefix asks for:
+    /// they keep this render's partial renders behind that fragment work.
+    pub(crate) ta_partial: AtomicU64,
     /// Prefixes of the renders of two-pair queues, by stage: none, the previous render (or past
     /// the start of the queue: every earlier render), or an exact earlier render.
     pub(crate) prefix_none: AtomicU64,
@@ -1536,6 +1539,7 @@ pub(crate) static G17P_PAIR_STATS: G17pPairStats = G17pPairStats {
     ta_prefix: AtomicU64::new(0),
     ta_overlap: AtomicU64::new(0),
     ta_order: AtomicU64::new(0),
+    ta_partial: AtomicU64::new(0),
     prefix_none: AtomicU64::new(0),
     prefix_ta_prev: AtomicU64::new(0),
     prefix_ta_exact: AtomicU64::new(0),
@@ -1551,7 +1555,7 @@ static G17P_PAIR1_SEEN: AtomicBool = AtomicBool::new(false);
 fn bump(a: &AtomicU64) { a.fetch_add(1, Ordering::Relaxed); }
 
 impl G17pPairStats {
-    pub(crate) fn rows(&self) -> [(&'static str, u64); 21] {
+    pub(crate) fn rows(&self) -> [(&'static str, u64); 22] {
         let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
         [
             ("render_pair0_kicks", ld(&self.kicks[0])), ("render_pair1_kicks", ld(&self.kicks[1])),
@@ -1564,6 +1568,7 @@ impl G17pPairStats {
             ("render_pair_ta_prefix", ld(&self.ta_prefix)),
             ("render_pair_ta_overlap", ld(&self.ta_overlap)),
             ("render_pair_ta_order", ld(&self.ta_order)),
+            ("render_pair_ta_partial", ld(&self.ta_partial)),
             ("render_prefix_none", ld(&self.prefix_none)),
             ("render_prefix_ta_prev", ld(&self.prefix_ta_prev)),
             ("render_prefix_ta_exact", ld(&self.prefix_ta_exact)),
@@ -1573,7 +1578,7 @@ impl G17pPairStats {
             ("render_pair_sibling_light", ld(&self.sibling_light)),
             ("render_pair_sibling_no_room", ld(&self.sibling_no_room)),
             ("render_pair_sibling_dropped", ld(&self.sibling_dropped)),
-            ("render_pair_policy", u64::from(g17p_pair_policy() as u8)),
+            ("render_pair_policy", u64::from(g17p_pair_policy_raw())),
         ]
     }
 
@@ -1616,6 +1621,11 @@ pub(crate) enum G17pPairPolicy {
 
 static G17P_PAIR_POLICY: AtomicU8 = AtomicU8::new(G17pPairPolicy::Gated as u8);
 
+/// Policy number 4: [`G17pPairPolicy::Gated`], but a render's fragment prefix on the other pair
+/// holds back only its fragment kick, not its tiling, as on drm/asahi. Its partial renders may
+/// then run before that fragment work ends ([`g17p_partial_guard`]). For A/B only.
+pub(crate) const G17P_PAIR_POLICY_FRAG_ONLY: u8 = 4;
+
 pub(crate) fn g17p_pair_policy() -> G17pPairPolicy {
     match G17P_PAIR_POLICY.load(Ordering::Relaxed) {
         1 => G17pPairPolicy::One,
@@ -1624,9 +1634,22 @@ pub(crate) fn g17p_pair_policy() -> G17pPairPolicy {
     }
 }
 
-/// Sets [`g17p_pair_policy`] from its number (1, 2 or 3).
+/// The policy number last set (1 to 4).
+pub(crate) fn g17p_pair_policy_raw() -> u8 { G17P_PAIR_POLICY.load(Ordering::Relaxed) }
+
+/// Whether a render's tiling also waits for the other pair's fragment work its fragment prefix
+/// names. Userspace is told partial renders are ordered (`DRM_ASAHI_FEATURE_ORDERED_PARTIAL_
+/// RENDERS`): every fragment pass of a render, partial renders included, starts after the
+/// fragment work its fragment prefix names. Firmware runs partial renders on the render's own
+/// pair while it tiles, without the fragment kick's waits, so on the other pair only the tiling
+/// kick can keep that promise.
+pub(crate) fn g17p_partial_guard() -> bool {
+    g17p_pair_policy_raw() != G17P_PAIR_POLICY_FRAG_ONLY
+}
+
+/// Sets [`g17p_pair_policy`] from its number (1 to 4).
 pub(crate) fn set_g17p_pair_policy(v: u8) -> Result {
-    if !(1..=3).contains(&v) { return Err(EINVAL); }
+    if !(1..=G17P_PAIR_POLICY_FRAG_ONLY).contains(&v) { return Err(EINVAL); }
     G17P_PAIR_POLICY.store(v, Ordering::Relaxed);
     Ok(())
 }
@@ -1638,9 +1661,10 @@ pub(crate) const G17P_SIBLING_IDLE_NS: u64 = 250_000_000;
 /// What a render of a G17P queue with two render pairs waits for on the other pair.
 #[derive(Clone, Copy, Default)]
 struct G17pCrossPair {
-    /// Tiling kick waits: the other pair's fragment kick through the tiling prefix, and the
-    /// fragment kick of the other pair's newest live render whose attachments overlap this
-    /// one's. The overlap stays on tiling: userspace is told partial renders are ordered
+    /// Tiling kick waits: the other pair's fragment kick through the tiling prefix (and through
+    /// the fragment prefix, [`g17p_partial_guard`]), and the fragment kick of the other pair's
+    /// newest live render whose attachments overlap this one's. The overlap stays on tiling:
+    /// userspace is told partial renders are ordered
     /// (it loads tiles an earlier render stored behind a fragment wait alone), and a partial
     /// render of this one would otherwise run before that render's tile stores on its pair.
     ta_fs: [Option<(u32, u64)>; 2],
@@ -1650,6 +1674,17 @@ struct G17pCrossPair {
     ta_ta: Option<(u32, u64)>,
     /// Fragment kick wait: the other pair's fragment kick through the fragment prefix.
     fs_fs: Option<(u32, u64)>,
+}
+
+/// Of two render prefixes counted back from the render with sequence `rseq` (0 none, a count past
+/// the start of the queue every earlier render), the one that names more renders.
+pub(crate) fn wider_prefix(a: u64, b: u64, rseq: u64) -> u64 {
+    match (a, b) {
+        (0, x) | (x, 0) => x,
+        (a, _) if a >= rseq => a,
+        (_, b) if b >= rseq => b,
+        (a, b) => a.min(b),
+    }
 }
 
 /// The waits of `cmd` on `other_pair` ([`G17pCrossPair`]). A prefix counts back from the
@@ -1674,7 +1709,11 @@ fn g17p_cross_pair_waits(
             },
         }
     };
-    w.ta_fs[0] = through(cmd.render.ta_prior_render);
+    let ta_only = through(cmd.render.ta_prior_render);
+    w.ta_fs[0] = if g17p_partial_guard() {
+        through(wider_prefix(cmd.render.ta_prior_render, cmd.render.frag_prior_render, cmd.rseq))
+    } else { ta_only };
+    let partial = w.ta_fs[0].is_some() && ta_only.is_none();
     if g.render_live.is_some() {
         if let Some(f) = Footprint::of(cmd) {
             w.ta_fs[1] = q.render_overlap(g, &f, Some(other_pair), 0).map(|(_, kick, _)| kick);
@@ -1690,6 +1729,7 @@ fn g17p_cross_pair_waits(
     }
     let s = &G17P_PAIR_STATS;
     if w.ta_fs[0].is_some() { bump(&s.ta_prefix); }
+    if partial { bump(&s.ta_partial); }
     if w.ta_fs[1].is_some() { bump(&s.ta_overlap); }
     if w.ta_ta.is_some() { bump(&s.ta_order); }
     if w.ta_fs.iter().any(Option::is_some) { bump(&s.ta_waits); }
