@@ -65,6 +65,9 @@ struct apple_encoder {
 
 #define to_apple_encoder(x) container_of(x, struct apple_encoder, base)
 
+/* The cursor plane's copy jobs (plane.c), flushed before an unbind. */
+struct workqueue_struct *apple_cursor_wq(void);
+
 /* The IOMFB queue's worker, of the commit tail's priority (apple_drv.c). */
 struct workqueue_struct *apple_iomfb_wq(void);
 
@@ -82,6 +85,8 @@ void dcp_peer_display_ids_v27(struct apple_dcp *dcp, u32 own, u32 related);
 int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_vrr);
 bool dcp_peer_needs_pair_v27(struct apple_dcp *dcp, u32 clock_khz);
 bool dcp_peer_mode_limited_v27(struct apple_dcp *dcp, u32 clock_khz);
+bool dcp_peer_may_pair_v27(struct apple_dcp *dcp);
+u32 dcp_peer_split_width_v27(struct apple_dcp *dcp);
 void dcp_peer_limit_update_v27(struct drm_device *drm);
 int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
 		       struct drm_crtc_state *crtc_state);
@@ -137,6 +142,7 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit);
 int dcp_reserve_scanout(struct drm_crtc *crtc, struct drm_atomic_commit *commit);
 void dcp_release_scanouts(struct drm_atomic_commit *commit);
 bool dcp_boot_surface_pending(struct platform_device *pdev);
+bool dcp_cursor_resync(struct platform_device *pdev);
 bool dcp_hdr_metadata_live(struct platform_device *pdev);
 bool dcp_edr_live(struct platform_device *pdev);
 void dcp_retain_framebuffer(struct platform_device *pdev,
