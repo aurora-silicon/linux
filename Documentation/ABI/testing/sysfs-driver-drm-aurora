@@ -14,14 +14,18 @@ Description:
 		- Estimated cumulative bytes read
 		- Estimated cumulative bytes written
 
-		All readers share one sample for 50 ms. A read within this
-		window returns the same sample, including its timestamp.
+		A read returns the latest sample. The first read starts
+		sampling. The driver then takes a sample about every 250 ms
+		until a minute passes without readers. Reads between two
+		samples return the same values, including the timestamp. Byte
+		counts are rounded down to a multiple of 16 MiB.
 
 		The byte counters have arbitrary initial values. Subtract two
 		snapshots from the same epoch and divide each byte delta by the
-		elapsed nanoseconds to obtain decimal GB/s. Discard the interval
-		if the epoch changes, the time does not advance, or a counter
-		decreases. Sampling starts on demand. Suspend and a minute
+		elapsed nanoseconds to obtain decimal GB/s. Keep the previous
+		rate if the time does not advance. Discard the interval if the
+		epoch changes or a counter decreases. A new epoch yields its
+		second sample about 250 ms after the first. Suspend and a minute
 		without readers end the sampling epoch.
 
 		The driver samples one memory controller plane or DRAM channel
@@ -33,3 +37,13 @@ Description:
 		requires an idle channel monitor with two unused event slots.
 		It fails with EBUSY if the monitor is in use. Ending the epoch
 		releases the event slots and restores their idle settings.
+		After a failure the driver waits a second before it starts
+		again. Reads return the error until then.
+
+		The file is readable by all users and shows activity across
+		the whole system at this reduced resolution. Systems that
+		isolate users or containers from each other can restrict it,
+		for example with a udev rule:
+
+		ACTION=="add|bind", SUBSYSTEM=="platform", TEST=="dram_traffic", \
+		  RUN+="/bin/chmod 0400 %S%p/dram_traffic"

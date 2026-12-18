@@ -7,7 +7,9 @@
 #include <linux/device.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
+#include <linux/jiffies.h>
 #include <linux/ktime.h>
+#include <linux/math.h>
 #include <linux/mutex.h>
 #include <linux/of_address.h>
 #include <linux/reboot.h>
@@ -31,6 +33,16 @@
 #define DCS_FILTER	0x8
 #define DCS_FILTER_RD	0x31
 #define DCS_FILTER_WR	0x32
+
+/*
+ * Local users can read system-wide traffic. Sample on a fixed period, so
+ * that a reader only chooses where an epoch starts, and drop precision a
+ * monitor does not need.
+ */
+#define DRAM_PERIOD	(HZ / 4)
+#define DRAM_IDLE	(60 * HZ)
+#define DRAM_RETRY	HZ
+#define DRAM_QUANTUM	SZ_16M
 
 struct dcs_layout {
 	u32 control;
@@ -63,12 +75,15 @@ struct aurora_dram {
 	struct device_attribute attr;
 	struct notifier_block pm;
 	struct notifier_block reboot;
-	struct delayed_work idle;
+	struct delayed_work tick;
 	struct mutex lock;
 	void __iomem *regs;
 	const struct dcs_layout *dcs;
 	unsigned int scale;
 	bool suspended;
+	int error;
+	unsigned long retry;
+	unsigned long last_read;
 	u64 epoch;
 	u64 sampled_ns;
 	u64 read_bytes;
@@ -104,6 +119,12 @@ static bool dcs_slots_match(struct aurora_dram *dram, bool active)
 		}
 	}
 	return true;
+}
+
+static void dram_report(struct aurora_dram *dram, u64 reads, u64 writes)
+{
+	dram->read_bytes = round_down(reads * dram->scale, DRAM_QUANTUM);
+	dram->write_bytes = round_down(writes * dram->scale, DRAM_QUANTUM);
 }
 
 static void dcs_stop(struct aurora_dram *dram, bool rollback)
@@ -168,8 +189,8 @@ static int dcs_sample(struct aurora_dram *dram)
 	    !dcs_slots_match(dram, true))
 		goto fail;
 
-	dram->read_bytes = readq(dram->regs + DCS_COUNT(dcs->first_slot)) * dram->scale;
-	dram->write_bytes = readq(dram->regs + DCS_COUNT(dcs->first_slot + 1)) * dram->scale;
+	dram_report(dram, readq(dram->regs + DCS_COUNT(dcs->first_slot)),
+		    readq(dram->regs + DCS_COUNT(dcs->first_slot + 1)));
 	return 0;
 fail:
 	dram->epoch = 0;
@@ -198,16 +219,6 @@ static void dram_stop(struct aurora_dram *dram)
 		dram->owned = 0;
 }
 
-static void dram_idle(struct work_struct *work)
-{
-	struct aurora_dram *dram = container_of(to_delayed_work(work), struct aurora_dram, idle);
-
-	guard(mutex)(&dram->lock);
-	/* A reader may have rearmed the timeout while we waited for the lock. */
-	if (!delayed_work_pending(&dram->idle))
-		dram_stop(dram);
-}
-
 static int amcc_sample(struct aurora_dram *dram)
 {
 	u64 val;
@@ -225,9 +236,38 @@ static int amcc_sample(struct aurora_dram *dram)
 		}
 		dram->epoch = 0;
 	}
-	dram->read_bytes = readq(dram->regs + AMCC_DCS_READ) * dram->scale;
-	dram->write_bytes = readq(dram->regs + AMCC_DCS_WRITE) * dram->scale;
+	dram_report(dram, readq(dram->regs + AMCC_DCS_READ),
+		    readq(dram->regs + AMCC_DCS_WRITE));
 	return 0;
+}
+
+static int dram_sample(struct aurora_dram *dram)
+{
+	dram->error = dram->dcs ? dcs_sample(dram) : amcc_sample(dram);
+	if (dram->error) {
+		/* Readers cannot make a failing start touch the hardware faster. */
+		dram->retry = jiffies + DRAM_RETRY;
+		return dram->error;
+	}
+	dram->sampled_ns = ktime_get_ns();
+	if (!dram->epoch)
+		dram->epoch = dram->sampled_ns;
+	return 0;
+}
+
+/* Sample while there are readers. Suspend, reboot and errors end the epoch. */
+static void dram_tick(struct work_struct *work)
+{
+	struct aurora_dram *dram = container_of(to_delayed_work(work), struct aurora_dram, tick);
+
+	guard(mutex)(&dram->lock);
+	if (!dram->epoch)
+		return;
+	if (time_after(jiffies, dram->last_read + DRAM_IDLE) || dram_sample(dram)) {
+		dram_stop(dram);
+		return;
+	}
+	queue_delayed_work(system_dfl_wq, &dram->tick, DRAM_PERIOD);
 }
 
 static ssize_t dram_traffic_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -239,18 +279,16 @@ static ssize_t dram_traffic_show(struct device *dev, struct device_attribute *at
 	if (dram->suspended)
 		return -EAGAIN;
 
-	/* Share at most 20 samples/s across all unprivileged readers. */
-	if (dram->epoch && ktime_get_ns() - dram->sampled_ns < 50 * NSEC_PER_MSEC)
-		goto emit;
-
-	ret = dram->dcs ? dcs_sample(dram) : amcc_sample(dram);
-	if (ret)
-		return ret;
-	if (!dram->epoch)
-		dram->epoch = ktime_get_ns();
-	dram->sampled_ns = ktime_get_ns();
-	mod_delayed_work(system_dfl_wq, &dram->idle, 60 * HZ);
-emit:
+	dram->last_read = jiffies;
+	if (!dram->epoch) {
+		if (dram->error && time_before(jiffies, dram->retry))
+			return dram->error;
+		ret = dram_sample(dram);
+		if (ret)
+			return ret;
+		/* A tick from an earlier epoch may still be pending. */
+		mod_delayed_work(system_dfl_wq, &dram->tick, DRAM_PERIOD);
+	}
 	return sysfs_emit(buf, "%llu %llu %llu %llu\n", dram->epoch, dram->sampled_ns,
 			  dram->read_bytes, dram->write_bytes);
 }
@@ -292,7 +330,7 @@ static void dram_unregister(void *data)
 
 	device_remove_file(dram->dev, &dram->attr);
 	unregister_pm_notifier(&dram->pm);
-	cancel_delayed_work_sync(&dram->idle);
+	cancel_delayed_work_sync(&dram->tick);
 	dram_stop(dram);
 }
 
@@ -390,7 +428,7 @@ void aurora_shim_dram_traffic_register(struct device *dev)
 	}
 
 	mutex_init(&dram->lock);
-	INIT_DELAYED_WORK(&dram->idle, dram_idle);
+	INIT_DELAYED_WORK(&dram->tick, dram_tick);
 	dram->pm.notifier_call = dram_pm;
 	if (register_pm_notifier(&dram->pm))
 		return;
