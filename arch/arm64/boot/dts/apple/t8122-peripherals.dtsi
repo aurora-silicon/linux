@@ -170,10 +170,12 @@
 
 	ane: ane@310000000 {
 		compatible = "apple,t8122-ane";
-		reg = <0x3 0x10000000 0x0 0x2000000>,
+		/* Split engine address range around the three embedded ANE DARTs. */
+		reg = <0x3 0x10000000 0x0 0x1800000>,
 		      <0x2 0xd0700000 0x0 0x18000>,
-		      <0x2 0xd0724000 0x0 0x4000>;
-		reg-names = "engine", "pmgr", "aux-0";
+		      <0x2 0xd0724000 0x0 0x4000>,
+		      <0x3 0x11824000 0x0 0x7dc000>;
+		reg-names = "engine", "pmgr", "aux-0", "engine-hi";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 524 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&ane_dart0 0>, <&ane_dart1 0>, <&ane_dart2 0>;

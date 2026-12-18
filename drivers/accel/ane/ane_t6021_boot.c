@@ -208,32 +208,53 @@ struct ane_t6021_boot_mmio {
 	struct ane_t6021 *ane;
 };
 
+static void __iomem *ane_boot_reg_ptr(struct ane_t6021 *ane, u32 off, u32 size)
+{
+	void __iomem *p = ane_engine_chunk_lookup(ane->engine_chunks,
+						  ane->engine_chunk_count,
+						  off, size);
+
+	if (unlikely(!p)) {
+		dev_err_once(ane->dev,
+			     "engine MMIO %#x (+%u) outside mapped address ranges\n",
+			     off, size);
+		WARN_ON_ONCE(1);
+	}
+	return p;
+}
+
 static u32 ane_boot_rd32(void *ctx, unsigned int off)
 {
 	struct ane_t6021_boot_mmio *mm = ctx;
+	void __iomem *p = ane_boot_reg_ptr(mm->ane, off, sizeof(u32));
 
-	return readl(mm->ane->base[ANE_T6021_REG_ENGINE] + off);
+	return p ? readl(p) : 0;
 }
 
 static u64 ane_boot_rd64(void *ctx, unsigned int off)
 {
 	struct ane_t6021_boot_mmio *mm = ctx;
+	void __iomem *p = ane_boot_reg_ptr(mm->ane, off, sizeof(u64));
 
-	return readq(mm->ane->base[ANE_T6021_REG_ENGINE] + off);
+	return p ? readq(p) : 0;
 }
 
 static void ane_boot_wr32(void *ctx, unsigned int off, u32 v)
 {
 	struct ane_t6021_boot_mmio *mm = ctx;
+	void __iomem *p = ane_boot_reg_ptr(mm->ane, off, sizeof(u32));
 
-	writel(v, mm->ane->base[ANE_T6021_REG_ENGINE] + off);
+	if (p)
+		writel(v, p);
 }
 
 static void ane_boot_wr64(void *ctx, unsigned int off, u64 v)
 {
 	struct ane_t6021_boot_mmio *mm = ctx;
+	void __iomem *p = ane_boot_reg_ptr(mm->ane, off, sizeof(u64));
 
-	writeq(v, mm->ane->base[ANE_T6021_REG_ENGINE] + off);
+	if (p)
+		writeq(v, p);
 }
 
 static void ane_boot_publish_barrier(void *ctx)
@@ -303,7 +324,7 @@ static int ane_t6021_boot_prepare(void *ctx, u32 *lo, u32 *hi)
 {
 	struct ane_t6021_boot_mmio *mm = ctx;
 	struct ane_t6021 *ane = mm->ane;
-	void __iomem *eng = ane->base[ANE_T6021_REG_ENGINE];
+	void __iomem *scratch = ane_boot_reg_ptr(ane, ANE_MBI_SCRATCH0, 4 * 4);
 	struct ane_t6021_init_sources src = boot_sources;
 	struct ane_t6021_boot_allocs a;
 	u32 request, scratch0, scratch1;
@@ -311,15 +332,17 @@ static int ane_t6021_boot_prepare(void *ctx, u32 *lo, u32 *hi)
 
 	if (!ane_t6021_boot_preflight_complete())
 		return -ENODATA;	/* belt: run() already gated */
+	if (!scratch)
+		return -ERANGE;
 
 	/* dynamic reads (post-READY, live cells — never hardcoded):
 	 * read order SCRATCH0 then SCRATCH1;
 	 * SCRATCH0 >= 0x21 refuses before allocations/publication;
 	 * SCRATCH3 = fw extra-heap request; SCRATCH1+1 = ordinal.
 	 */
-	scratch0 = readl(eng + ANE_MBI_SCRATCH0);
-	scratch1 = readl(eng + ANE_MBI_SCRATCH0 + 4);
-	request = readl(eng + ANE_MBI_SCRATCH0 + 4 * 3);
+	scratch0 = readl(scratch);
+	scratch1 = readl(scratch + 4);
+	request = readl(scratch + 4 * 3);
 
 	src.fw_dva = ane->fw_iova;
 	err = ane_t6021_boot_prepare_publish(&src, request, scratch0,
@@ -370,21 +393,29 @@ static int ane_t6021_boot_prepare(void *ctx, u32 *lo, u32 *hi)
  */
 static void ane_t6021_boot_progress_dump(struct ane_t6021 *ane)
 {
-	void __iomem *eng = ane->base[ANE_T6021_REG_ENGINE];
-	u32 tick0 = readl(eng + ANE_T6021_BOOT_REG_TICK);
+	void __iomem *tick = ane_boot_reg_ptr(ane, ANE_T6021_BOOT_REG_TICK,
+					      sizeof(u32));
+	void __iomem *scratch = ane_boot_reg_ptr(ane, ANE_T6021_BOOT_REG_SCRATCH0,
+						 8 * 4);
+	void __iomem *rvbar = ane_boot_reg_ptr(ane, ANE_ASC_RVBAR, sizeof(u64));
+	void __iomem *status = ane_boot_reg_ptr(ane, ANE_ASC_CPU_STATUS,
+						sizeof(u32));
+	u32 tick0 = tick ? readl(tick) : 0;
 	u32 tick1;
 	unsigned int i;
 
 	msleep(20);
-	tick1 = readl(eng + ANE_T6021_BOOT_REG_TICK);
+	tick1 = tick ? readl(tick) : 0;
 
-	for (i = 0; i < 8; i++)
-		dev_err(ane->dev, "PROGRESS SCRATCH%u=%08x\n", i,
-			readl(eng + ANE_T6021_BOOT_REG_SCRATCH0 + 4 * i));
+	if (scratch) {
+		for (i = 0; i < 8; i++)
+			dev_err(ane->dev, "PROGRESS SCRATCH%u=%08x\n", i,
+				readl(scratch + 4 * i));
+	}
 	dev_err(ane->dev,
 		"PROGRESS rvbar=%016llx cpu_status=%08x tick %08x->%08x (%s)\n",
-		readq(eng + ANE_ASC_RVBAR),
-		readl(eng + ANE_ASC_CPU_STATUS),
+		rvbar ? readq(rvbar) : 0,
+		status ? readl(status) : 0,
 		tick0, tick1,
 		tick1 != tick0 ? "24MHz domain clocked" : "tick STATIC");
 }

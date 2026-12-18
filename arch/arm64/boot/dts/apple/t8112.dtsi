@@ -2052,11 +2052,13 @@
 
 		ane: ane@26a000000 {
 			compatible = "apple,t8112-ane";
-			reg = <0x2 0x6a000000 0x0 0x2000000>,
+			/* Split engine address range around the three embedded ANE DARTs. */
+			reg = <0x2 0x6a000000 0x0 0x1800000>,
 				<0x2 0x3b700000 0x0 0x18000>,
 				<0x2 0x3b724000 0x0 0x4000>,
-				<0x2 0x3d2c8060 0x0 0x8>;
-			reg-names = "engine", "pmgr", "set", "fuse";
+				<0x2 0x3d2c8060 0x0 0x8>,
+				<0x2 0x6b824000 0x0 0x7dc000>;
+			reg-names = "engine", "pmgr", "set", "fuse", "engine-hi";
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 520 IRQ_TYPE_LEVEL_HIGH>;
 			interrupt-names = "ane";

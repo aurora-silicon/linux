@@ -49,10 +49,12 @@
 
 	ane: ane@284000000 {
 		compatible = "apple,t6021-ane";
-		reg = <0x2 0x84000000 0x0 0x2000000>,
+		/* Split engine address range around the three embedded ANE DARTs. */
+		reg = <0x2 0x84000000 0x0 0x1800000>,
 			<0x2 0x8e080000 0x0 0x4034>,
-			<0x2 0x8e08c000 0x0 0x4000>;
-		reg-names = "engine", "pmgr", "set";
+			<0x2 0x8e08c000 0x0 0x4000>,
+			<0x2 0x85824000 0x0 0x7dc000>;
+		reg-names = "engine", "pmgr", "set", "engine-hi";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 884 IRQ_TYPE_LEVEL_HIGH>;
 		interrupt-names = "ane";
