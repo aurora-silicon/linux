@@ -38,6 +38,7 @@
 #include "ane_fw_protocol.h"
 #include "ane_fw_sleep.h"
 #include "ane_h16_accel.h"
+#include "ane_mem.h"
 
 #define ANE_FW_POOL_DVA 0x10000384000ULL
 #define ANE_FW_IPC_DVA 0x100003d0000ULL
@@ -2126,6 +2127,8 @@ static int ane_fw_alloc_pages(struct ane_fw_backend *b, size_t size, struct ane_
 	min_order = ane_fw_pages_granule_order(b->domain->pgsize_bitmap);
 	if (min_order < 0)
 		return min_order;
+	if (!ane_mem_has_headroom(size))
+		return -ENOMEM;
 	m->pages = ane_fw_pages_alloc(size, min_order, get_order(SZ_2M),
 				      GFP_KERNEL_ACCOUNT | __GFP_ZERO | __GFP_RETRY_MAYFAIL);
 	if (IS_ERR(m->pages)) {

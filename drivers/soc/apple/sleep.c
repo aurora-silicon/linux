@@ -2331,11 +2331,27 @@ int apple_sleep_coproc_register_first(struct device *dev, int (*last_stop)(void 
 }
 EXPORT_SYMBOL_GPL(apple_sleep_coproc_register_first);
 
+/* aura's S2R mailbox as mapped by a SoC's own sleep driver (T6041), when this one isn't bound. */
+static struct aura_s2r_mailbox *apple_sleep_external_mbox;
+
+/*
+ * A SoC whose deep sleep is driven by its own driver (T6041: t6041-sleep) maps the same aura S2R
+ * mailbox; publish it so apple_sleep_resume_count() sees aura's resume count there too. @mbox
+ * must use struct aura_s2r_mailbox's layout and stay mapped while published; NULL withdraws it.
+ */
+void apple_sleep_set_external_resume_mailbox(void *mbox)
+{
+	WRITE_ONCE(apple_sleep_external_mbox, mbox);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_set_external_resume_mailbox);
+
 static struct aura_s2r_mailbox *apple_sleep_resume_mailbox(void)
 {
 	struct apple_sleep *s = READ_ONCE(apple_sleep);
 
-	if (!s || !s->mbox || s->mbox_lost)
+	if (!s)
+		return READ_ONCE(apple_sleep_external_mbox);
+	if (!s->mbox || s->mbox_lost)
 		return NULL;
 
 	return s->mbox;

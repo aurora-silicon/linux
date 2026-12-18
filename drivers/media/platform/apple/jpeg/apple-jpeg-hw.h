@@ -178,8 +178,8 @@ extern const struct apple_jpeg_variant apple_jpeg_t8152;
 enum apple_jpeg_subsampling {
 	AJ_SUBSAMPLING_420,	/* NV12 */
 	AJ_SUBSAMPLING_422,	/* NV16 */
-	AJ_SUBSAMPLING_444,	/* NV24, T6050 job layout only */
-	AJ_SUBSAMPLING_GREY,	/* GREY, T6050 job layout only */
+	AJ_SUBSAMPLING_444,	/* NV24 */
+	AJ_SUBSAMPLING_GREY,	/* GREY */
 };
 
 bool apple_jpeg_has_subsampling(const struct apple_jpeg_reg_layout *layout,
