@@ -556,6 +556,52 @@ impl Firmware {
         }
     }
 
+    // The phase-1 snapshot was taken before firmware could force the stamps.
+    // Report only the oldest unfinished member per stage, after the handshake.
+    // The engine retains all flights throughout recover(). No new device reads.
+    #[inline(never)]
+    fn log_render_frontier(&self, event: u32, stage: &[u32; super::hw::sizes::STAGES]) {
+        use super::hw::sizes;
+        let Some((pair, _)) = super::fw::work::render_pair::of_event(event) else {
+            return;
+        };
+        if pair >= sizes::RENDER_PAIRS {
+            return;
+        }
+        let ta = stage[sizes::render_stage(pair, 0)];
+        let fs = stage[sizes::render_stage(pair, 1)];
+        let ta_tail = self.engine.ta_target[pair];
+        let fs_tail = self.engine.fs_target[pair];
+        dev_warn!(
+            self.dev(),
+            "G16: phase1 event={:#x} pair={} TA={:#x}/{:#x} FS={:#x}/{:#x} PB_growth={}\n",
+            event, pair, ta, ta_tail, fs, fs_tail, self.pools.stats.grown
+        );
+        let mut seen = [false; 2];
+        for f in self.engine.flights.iter().filter(|f| f.render_pair as usize == pair) {
+            for i in 0..(f.renders as usize).min(sizes::RENDER_SLOTS) {
+                let pending = [
+                    !logic::stamp_reached(ta, f.r_ta_stamp[i], ta_tail),
+                    !logic::stamp_reached(fs, f.r_fs_stamp[i], fs_tail),
+                ];
+                if (pending[0] && !seen[0]) || (pending[1] && !seen[1]) {
+                    dev_warn!(
+                        self.dev(),
+                        "G16: phase1 pending={:?} member={}/{} slot={} TA={:#x} FS={:#x} CT={} PB_slot={} PB_blocks={} init={}\n",
+                        pending, i, f.renders, f.claims.pass[i], f.r_ta_stamp[i],
+                        f.r_fs_stamp[i], f.claims.ct[i], f.pb_slot,
+                        f.pb.as_ref().map_or(0, |pb| pb.heap_blocks()), f.initbm
+                    );
+                    seen[0] |= pending[0];
+                    seen[1] |= pending[1];
+                    if seen == [true; 2] {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     fn recover(&mut self) -> Result {
         struct RecoveringGuard(Option<Arc<super::Shared>>);
         impl Drop for RecoveringGuard {
@@ -580,6 +626,7 @@ impl Firmware {
         let mut answered = false;
         let mut generation = 0;
         let mut last_phase = 0;
+        let mut frontier = None;
         loop {
             if let Some(error) = self.transport_error() {
                 return Err(error);
@@ -649,6 +696,7 @@ impl Firmware {
                     self.slots.restart_compute_uma();
                     self.events.grow.clear();
                     let stage = self.recovery_snapshot()?;
+                    frontier = Some((event, stage));
                     // Powered down, the GPU holds no fault to read.
                     let scan = self.session.fault_scan()?;
                     self.log_recovery_faults(scan.as_ref(), event);
@@ -695,6 +743,9 @@ impl Firmware {
                     self.recovery.fwlog_remaining = super::channel::RECOVERY_FWLOG_CAP;
                     self.engine.frozen = false;
                     self.renew_deadlines();
+                    if let Some((event, stage)) = frontier {
+                        self.log_render_frontier(event, &stage);
+                    }
                     dev_warn!(
                         self.dev(),
                         "M4 GPU recovery generation {} resumed\n",

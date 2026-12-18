@@ -4519,6 +4519,8 @@ impl Firmware {
         } else {
             None
         };
+        // Diagnostic only. Record the actual clustered span for this member.
+        f.claims.ct[member] = cl.as_ref().map_or(0, |layout| layout.ct_bytes as u32);
         let ct_meta_dirty = cl.as_ref().map_or(0, |c| c.meta_bytes);
         resources.set_pass_dirty(
             k,

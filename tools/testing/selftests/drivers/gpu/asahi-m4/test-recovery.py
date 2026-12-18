@@ -312,6 +312,11 @@ mod protocol {
         fn drain_rings(&self)->Result{Ok(())}
         fn recovery_snapshot(&self)->Result<[u32;4]>{Ok([0;4])}
         fn log_recovery_faults(&self,_:Option<&regs::FaultScan>,_:u32){}
+        fn log_render_frontier(&self, event:u32, stage:&[u32;4]) {
+            assert_eq!(self.writes, [2, 0]);
+            assert_eq!(self.marks.last().unwrap().1, event);
+            assert_eq!(stage, &[0;4]);
+        }
         fn mark_recovery(&mut self,_:[u32;4],event:u32,hint:Option<u32>)->Result<bool>{
             assert!(self.writes.is_empty());
             self.marks.push((now_ns(),event,hint)); Ok(false)
