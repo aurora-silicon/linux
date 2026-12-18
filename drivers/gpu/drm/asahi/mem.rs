@@ -62,8 +62,12 @@ fn tlbi_pages(asid: Asid, va: usize, len: usize) {
     }
 }
 
+/// Releases pages the GL2 monitor still holds for cleared GPU mappings, if any are pending.
+///
+/// Every TLB invalidation helper below does this. An unmap that issues no invalidation, because
+/// no context can have cached the mapping, must call it before its pages can be freed.
 #[inline(always)]
-fn tlbi_drain_gl2() {
+pub(crate) fn tlbi_drain_gl2() {
     if !crate::pgtable::gl2_active() {
         return;
     }

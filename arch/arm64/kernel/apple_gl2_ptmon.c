@@ -1012,6 +1012,9 @@ struct apple_gl2_ret apple_gl2_ptmon_call(u64 op, u64 a0, u64 a1,
 				raw_cpu_inc(ptmon_kstats.op_errors[slot]);
 			raw_cpu_inc(ptmon_kstats.total_errors);
 			ptmon_record_refusal(op, ret.rc, a0, a1, a2);
+			if (op == GL2_PT_OP_RETYPE && ret.rc == -EBUSY)
+				printk_deferred(KERN_ERR pr_fmt("RETYPE busy: pa=%#llx cause=%#llx\n"),
+						a0, ret.val);
 
 			if (unlikely(ret.rc == -EFAULT) && ptmon_crash_rec &&
 			    READ_ONCE(ptmon_crash_rec->magic) == GL2_PT_CRASH_MAGIC) {

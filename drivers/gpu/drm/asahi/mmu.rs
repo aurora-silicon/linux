@@ -1298,6 +1298,8 @@ impl VmInner {
             mem::sync();
         }
         self.tlbi_contexts_naming_root(iova, size as usize);
+        // With no slot and no context naming this root, nothing above invalidated anything.
+        mem::tlbi_drain_gl2();
     }
 
     /// Flush all TLB invalidation ranges accumulated under the VM reservation. Above
@@ -1332,6 +1334,7 @@ impl VmInner {
         let contexts = match self.uat_inner.firmware {
             UatFirmware::Handoff if !self.uat_inner.m4_adopted => {
                 mem::sync();
+                mem::tlbi_drain_gl2();
                 return;
             }
             _ => self
@@ -1361,6 +1364,8 @@ impl VmInner {
             }
             mem::sync();
         }
+        // With no slot and no context naming this root, nothing above invalidated anything.
+        mem::tlbi_drain_gl2();
     }
 
     /// A mutation that only maps addresses nothing maps yet: GPUVM runs the unmap and remap
