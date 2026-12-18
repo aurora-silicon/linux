@@ -1630,6 +1630,8 @@ ASAHI_RUST += ['g17-telemetry-tests.rs', 'legacy-frequency-tests.rs']
 ASAHI_RUST.append('m3-firmware-tests.rs')
 # G14 firmware 27.2 queue, event and recovery records (its KUnit suite, run on the host).
 ASAHI_RUST.append('g14-v27-2-abi-tests.rs')
+# drm/aurora Tier 3 (G13/G14) firmware 27.2 ABI and render encoders.
+ASAHI_RUST.append('aurora-v27-2-abi-tests.rs')
 ASAHI_RUST.append('pmp-alloc-tests.rs')
 # Legacy compute preemption buffer reuse policy.
 ASAHI_RUST.append('preempt-pool-tests.rs')
