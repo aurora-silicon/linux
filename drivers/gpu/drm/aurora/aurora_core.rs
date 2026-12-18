@@ -1534,6 +1534,60 @@ mod tests {
     }
 
     #[test]
+    fn test_tier3_scratch_helpers() {
+        use uapi::drm_aurora_scratch_helper as Helper;
+        use uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_VERTEX_SCRATCH as SCRATCH;
+        let limits = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8103)));
+        let classic = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8132)));
+        let decode = |lim: &ring::RenderLimits, render: bool, flags, list: &[Helper], copies| {
+            let mut buf = [0u8; 512];
+            let start = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+            let (ty, mut off) = if render {
+                (uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER,
+                    put_pod(&mut buf, start, &uapi::drm_aurora_pkt_render {
+                        width_px: 64, height_px: 64, layers: 1, samples: 1, sample_size_bytes: 8,
+                        utile_width_px: 32, utile_height_px: 32, render_flags: flags,
+                        vdm_ctrl_stream_base: 0x10_1000_0000, isp_scissor_base: 0x10_1000_1000,
+                        ..Default::default()
+                    }))
+            } else {
+                (uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE,
+                    put_pod(&mut buf, start, &uapi::drm_aurora_pkt_compute {
+                        cdm_ctrl_stream_base: 0x10_0000_4000, cdm_ctrl_stream_end: 0x10_0000_8000,
+                        ..Default::default()
+                    }))
+            };
+            for _ in 0..copies {
+                let size = core::mem::size_of::<uapi::drm_aurora_sub_hdr>()
+                    + core::mem::size_of_val(list);
+                off = put_pod(&mut buf, off, &uapi::drm_aurora_sub_hdr {
+                    type_: uapi::drm_aurora_sub_type_DRM_AURORA_SUB_SCRATCH_HELPERS as u16,
+                    count: list.len() as u16, size_bytes: size as u32,
+                });
+                for h in list { off = put_pod(&mut buf, off, h); }
+            }
+            put_pod(&mut buf, 0, &pkt_hdr(ty as u16, off));
+            ring::decode_packet(buf.get(..off).ok_or(EFAULT)?, lim, None)
+        };
+        let h = Helper { binary: 0x4001, config: 1 << 16, data: 0x10_0000_4000 };
+        let none = Helper::default();
+        let fs = ok!(decode(&limits, true, 0, &[none, h], 1));
+        let vs = ok!(decode(&limits, true, SCRATCH, &[h, none], 1));
+        let cs = ok!(decode(&limits, false, 0, &[h], 1));
+        eqs!(fs.helpers[0].binary => 0, fs.helpers[1].data => h.data,
+            vs.helpers[0].config => h.config, cs.helpers[0].binary => h.binary,
+            decode(&classic, true, 0, &[none, h], 1).err() => Some(EOPNOTSUPP),
+            decode(&limits, true, 0, &[h, none], 1).err() => Some(EINVAL),
+            decode(&limits, true, SCRATCH, &[], 0).err() => Some(EINVAL),
+            decode(&limits, true, 0, &[h], 1).err() => Some(EINVAL),
+            decode(&limits, false, 0, &[h], 2).err() => Some(EINVAL));
+        for bad in [none, Helper { binary: 2, ..h }, Helper { config: 1, ..h },
+                    Helper { data: 1, ..h }, Helper { data: 1 << 39, ..h }] {
+            eqs!(decode(&limits, false, 0, &[bad], 1).err() => Some(EINVAL));
+        }
+    }
+
+    #[test]
     fn test_render_attachments_decode() {
         let (hsz, rsz, ssz) = (
             core::mem::size_of::<uapi::drm_aurora_pkt_hdr>(),

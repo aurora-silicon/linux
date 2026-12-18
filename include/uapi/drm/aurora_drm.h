@@ -191,6 +191,8 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE		= 1ULL << 19,
 	DRM_AURORA_FEAT_COMPUTE_PLACEMENT		= 1ULL << 20,
 	DRM_AURORA_FEAT_ZLS_DEPTH_ONLY			= 1ULL << 21,
+	/* Render and compute packets accept DRM_AURORA_SUB_SCRATCH_HELPERS. */
+	DRM_AURORA_FEAT_SCRATCH_HELPERS			= 1ULL << 22,
 };
 
 enum drm_aurora_sched_tier {
@@ -514,6 +516,19 @@ enum drm_aurora_sub_type {
 	DRM_AURORA_SUB_RENDER_PROGRAMS_V2 = 3, /* M5 render program storage, version 2 */
 	DRM_AURORA_SUB_ATTACHMENTS	= 4, /* Ranges a render's tile stores may write */
 	DRM_AURORA_SUB_RAY_QUERY	= 5, /* Ray-query scratch and intersection tables */
+	DRM_AURORA_SUB_SCRATCH_HELPERS	= 6, /* Tier 3 shader spill helpers */
+};
+
+/*
+ * With DRM_AURORA_FEAT_SCRATCH_HELPERS, at most one such sub-block per
+ * packet. Compute carries one entry. Render carries vertex then fragment,
+ * with an all-zero entry for an unused stage. At least one stage is active.
+ * The vertex entry is active exactly when VERTEX_SCRATCH is set.
+ */
+struct drm_aurora_scratch_helper {
+	__u32 binary;	/* USC-relative helper program offset with bit 0 set */
+	__u32 config;	/* Bit 16 for preamble scratch, other bits zero */
+	__u64 data;	/* Page-aligned scratch buffer GPU VA in the user VM */
 };
 
 struct drm_aurora_sub_hdr {
@@ -535,8 +550,7 @@ struct drm_aurora_usc_stage {
  * - SHADER_WRITES and WHOLE_ATTACHMENTS: HAL300;
  * - NO_VERTEX_CLUSTERING: Classic GPUs of generation 15 (M3 Pro), whose renders run
  *   vertex work on one cluster anyway.
- * VERTEX_SCRATCH is never taken (EOPNOTSUPP on Classic): the packet carries no vertex
- * helper program to set up the scratch.
+ * VERTEX_SCRATCH requires DRM_AURORA_FEAT_SCRATCH_HELPERS and a vertex helper.
  *
  * On Classic, a MESH_OUTPUT render never runs on the GPU beside a render of another VM. On
  * HAL200, MESH_OUTPUT renders run for one VM at a time, and another VM's compute waits for
