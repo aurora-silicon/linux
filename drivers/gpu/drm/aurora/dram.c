@@ -10,6 +10,7 @@
 #include <linux/ktime.h>
 #include <linux/mutex.h>
 #include <linux/of_address.h>
+#include <linux/reboot.h>
 #include <linux/slab.h>
 #include <linux/suspend.h>
 #include <linux/workqueue.h>
@@ -27,12 +28,16 @@ struct aurora_dram {
 	struct device *dev;
 	struct device_attribute attr;
 	struct notifier_block pm;
+	struct notifier_block reboot;
 	struct delayed_work idle;
 	struct mutex lock;
 	void __iomem *regs;
 	unsigned int planes;
 	bool suspended;
 	u64 epoch;
+	u64 sampled_ns;
+	u64 read_bytes;
+	u64 write_bytes;
 	u64 owned;
 };
 
@@ -66,11 +71,15 @@ static void dram_idle(struct work_struct *work)
 static ssize_t dram_traffic_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct aurora_dram *dram = container_of(attr, struct aurora_dram, attr);
-	u64 val, rd, wr;
+	u64 val;
 
 	guard(mutex)(&dram->lock);
 	if (dram->suspended)
 		return -EAGAIN;
+
+	/* Share at most 20 samples/s across all unprivileged readers. */
+	if (dram->epoch && ktime_get_ns() - dram->sampled_ns < 50 * NSEC_PER_MSEC)
+		goto emit;
 
 	val = readq(dram->regs);
 	if (val == U64_MAX)
@@ -88,11 +97,13 @@ static ssize_t dram_traffic_show(struct device *dev, struct device_attribute *at
 	if (!dram->epoch)
 		dram->epoch = ktime_get_ns();
 
-	rd = readq(dram->regs + DCS_READ);
-	wr = readq(dram->regs + DCS_WRITE);
+	dram->read_bytes = readq(dram->regs + DCS_READ) * dram->planes;
+	dram->write_bytes = readq(dram->regs + DCS_WRITE) * dram->planes;
+	dram->sampled_ns = ktime_get_ns();
 	mod_delayed_work(system_dfl_wq, &dram->idle, 60 * HZ);
-	return sysfs_emit(buf, "%llu %llu %llu %llu\n", dram->epoch, ktime_get_ns(),
-			  rd * dram->planes, wr * dram->planes);
+emit:
+	return sysfs_emit(buf, "%llu %llu %llu %llu\n", dram->epoch, dram->sampled_ns,
+			  dram->read_bytes, dram->write_bytes);
 }
 
 static int dram_pm(struct notifier_block *nb, unsigned long action, void *unused)
@@ -113,6 +124,16 @@ static int dram_pm(struct notifier_block *nb, unsigned long action, void *unused
 		dram->suspended = false;
 		break;
 	}
+	return NOTIFY_OK;
+}
+
+static int dram_reboot(struct notifier_block *nb, unsigned long action, void *unused)
+{
+	struct aurora_dram *dram = container_of(nb, struct aurora_dram, reboot);
+
+	guard(mutex)(&dram->lock);
+	dram->suspended = true;
+	dram_stop(dram);
 	return NOTIFY_OK;
 }
 
@@ -174,5 +195,8 @@ void aurora_shim_dram_traffic_register(struct device *dev)
 		return;
 	}
 	if (devm_add_action_or_reset(dev, dram_unregister, dram))
-		dev_warn(dev, "DRAM traffic unavailable\n");
+		return;
+	dram->reboot.notifier_call = dram_reboot;
+	if (devm_register_reboot_notifier(dev, &dram->reboot))
+		devm_release_action(dev, dram_unregister, dram);
 }

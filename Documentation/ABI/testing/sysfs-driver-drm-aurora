@@ -14,6 +14,9 @@ Description:
 		- Estimated cumulative bytes read
 		- Estimated cumulative bytes written
 
+		All readers share one sample for 50 ms. A read within this
+		window returns the same sample, including its timestamp.
+
 		The byte counters have arbitrary initial values. Subtract two
 		snapshots from the same epoch and divide each byte delta by the
 		elapsed nanoseconds to obtain decimal GB/s. Discard the interval
