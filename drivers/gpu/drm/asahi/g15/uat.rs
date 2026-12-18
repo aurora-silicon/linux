@@ -206,13 +206,46 @@ impl Window {
     /// Maps the UAT handoff regions ([`Mapping::region`]).
     #[cfg(CONFIG_DRM_ASAHI_G15)]
     pub(crate) fn new(adt: &super::adt::GpuAdt) -> Result<Self> {
-        Self::from_regions(adt.handoff.start, adt.ttbs.start, adt.tables.start, adt.shared_l2.start)
+        Self::from_regions(
+            adt.handoff.start,
+            adt.ttbs.start,
+            adt.tables.start,
+            adt.tables.end - adt.tables.start,
+            adt.shared_l2.start,
+        )
     }
 
     /// Maps the UAT handoff regions at the given physical addresses: the handoff page, the
     /// TTBAT, the firmware kernel root and the shared L2 page. The M3 T8122 runtime takes them
     /// from its admitted reserved-memory regions.
-    pub(crate) fn from_regions(handoff: u64, ttbs: u64, root: u64, shared_l2: u64) -> Result<Self> {
+    pub(crate) fn from_regions(
+        handoff: u64,
+        ttbs: u64,
+        root: u64,
+        root_size: u64,
+        shared_l2: u64,
+    ) -> Result<Self> {
+        if crate::pgtable::gl2_active() {
+            let reg_flags = crate::pgtable::GL2_UAT_REG_F_CLEAN_POC;
+            crate::pgtable::gl2_register(
+                shared_l2,
+                hw::SHARED_L2_SIZE as usize,
+                crate::pgtable::GL2_UAT_ROLE_RES_TABLE,
+                reg_flags,
+            )?;
+            crate::pgtable::gl2_register(
+                root,
+                root_size as usize,
+                crate::pgtable::GL2_UAT_ROLE_FW_ROOT,
+                reg_flags,
+            )?;
+            crate::pgtable::gl2_register(
+                ttbs,
+                hw::TTBS_SIZE as usize,
+                crate::pgtable::GL2_UAT_ROLE_TTBAT,
+                reg_flags,
+            )?;
+        }
         Ok(Self {
             handoff: Mapping::region(handoff, hw::HANDOFF_SIZE as usize)?,
             ttbs: Mapping::region(ttbs, hw::TTBS_SIZE as usize)?,
@@ -348,21 +381,62 @@ impl Window {
         let root = self.root.io();
         let l2 = self.shared_l2.io();
         let ttbs = self.ttbs.io();
-        // Exclusive startup epoch: host entries 2.. of the upper root go first.
-        for i in 2..ROOT_ENTRIES {
-            root.try_write64(0, i * 8)?;
+        if crate::pgtable::gl2_active() {
+            for i in 2..ROOT_ENTRIES {
+                if root.try_read64(i * 8)? != 0 {
+                    crate::pgtable::gl2_write_entry(self.root.phys(), i as u32, 0, 2, false, true)?;
+                }
+            }
+            for i in 0..ENTRIES {
+                if l2.try_read64(i * 8)? != 0 {
+                    crate::pgtable::gl2_write_entry(
+                        self.shared_l2.phys(),
+                        i as u32,
+                        0,
+                        1,
+                        false,
+                        true,
+                    )?;
+                }
+            }
+            tlbi_all();
+            crate::pgtable::gl2_write_entry(
+                self.root.phys(),
+                WINDOW_INDEX as u32,
+                self.shared_l2.phys() | hw::pte::TABLE,
+                2,
+                false,
+                true,
+            )?;
+            for slot in 1..64 {
+                if ttbs.try_read64(slot * 16)? != 0 || ttbs.try_read64(slot * 16 + 8)? != 0 {
+                    crate::pgtable::gl2_set_ttb(self.ttbs.phys(), slot as u32, 0, 0, true)?;
+                }
+            }
+            crate::pgtable::gl2_set_ttb(
+                self.ttbs.phys(),
+                0,
+                lower | 1,
+                self.root.phys() | 1,
+                true,
+            )?;
+        } else {
+            // Exclusive startup epoch: host entries 2.. of the upper root go first.
+            for i in 2..ROOT_ENTRIES {
+                root.try_write64(0, i * 8)?;
+            }
+            for i in 0..ENTRIES {
+                l2.try_write64(0, i * 8)?;
+            }
+            tlbi_all();
+            root.try_write64(self.shared_l2.phys() | hw::pte::TABLE, WINDOW_INDEX * 8)?;
+            // TTBAT context0: owned lower root, upper root = pagetables base.
+            for i in 2..128 {
+                ttbs.try_write64(0, i * 8)?;
+            }
+            ttbs.try_write64(lower | 1, 0)?;
+            ttbs.try_write64(self.root.phys() | 1, 8)?;
         }
-        for i in 0..ENTRIES {
-            l2.try_write64(0, i * 8)?;
-        }
-        tlbi_all();
-        root.try_write64(self.shared_l2.phys() | hw::pte::TABLE, WINDOW_INDEX * 8)?;
-        // TTBAT context0: owned lower root, upper root = pagetables base.
-        for i in 2..128 {
-            ttbs.try_write64(0, i * 8)?;
-        }
-        ttbs.try_write64(lower | 1, 0)?;
-        ttbs.try_write64(self.root.phys() | 1, 8)?;
         Ok(())
     }
 
@@ -407,7 +481,18 @@ impl Window {
                 // A new leaf table: complete it in memory before the firmware can walk into it.
                 clean_page(l3)?;
                 mb();
-                shared.try_write64(e, i * 8)?;
+                if crate::pgtable::gl2_active() {
+                    crate::pgtable::gl2_write_entry(
+                        self.shared_l2.phys(),
+                        i as u32,
+                        e,
+                        1,
+                        false,
+                        true,
+                    )?;
+                } else {
+                    shared.try_write64(e, i * 8)?;
+                }
                 self.image[i] = e;
                 continue;
             }

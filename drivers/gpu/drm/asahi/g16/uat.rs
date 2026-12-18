@@ -197,6 +197,27 @@ pub(crate) struct Window {
 impl Window {
     /// Maps the UAT handoff regions write-combined.
     pub(crate) fn new(adt: &super::adt::GpuAdt) -> Result<Self> {
+        if crate::pgtable::gl2_active() {
+            let reg_flags = crate::pgtable::GL2_UAT_REG_F_CLEAN_POC;
+            crate::pgtable::gl2_register(
+                adt.shared_l2.start,
+                (adt.shared_l2.end - adt.shared_l2.start) as usize,
+                crate::pgtable::GL2_UAT_ROLE_RES_TABLE,
+                reg_flags,
+            )?;
+            crate::pgtable::gl2_register(
+                adt.tables.start,
+                (adt.tables.end - adt.tables.start) as usize,
+                crate::pgtable::GL2_UAT_ROLE_FW_ROOT,
+                reg_flags,
+            )?;
+            crate::pgtable::gl2_register(
+                adt.ttbs.start,
+                (adt.ttbs.end - adt.ttbs.start) as usize,
+                crate::pgtable::GL2_UAT_ROLE_TTBAT,
+                reg_flags,
+            )?;
+        }
         let mut window = Self {
             handoff: Mapping::write_combined(adt.handoff.start, hw::HANDOFF_SIZE as usize)?,
             ttbs: Mapping::write_combined(adt.ttbs.start, hw::TTBS_SIZE as usize)?,
@@ -437,12 +458,31 @@ impl Window {
         self.published = true;
         let result = (|| {
             self.sync_inner(shadow_l2, None)?;
-            self.root
-                .io()
-                .try_write64(self.shared_l2.phys() | 3, WINDOW_INDEX * 8)?;
-            mb();
-            self.ttbs.io().try_write64(lower | 1, 0)?;
-            self.ttbs.io().try_write64(self.root.phys() | 1, 8)?;
+            if crate::pgtable::gl2_active() {
+                crate::pgtable::gl2_write_entry(
+                    self.root.phys(),
+                    WINDOW_INDEX as u32,
+                    self.shared_l2.phys() | 3,
+                    2,
+                    false,
+                    true,
+                )?;
+                mb();
+                crate::pgtable::gl2_set_ttb(
+                    self.ttbs.phys(),
+                    0,
+                    lower | 1,
+                    self.root.phys() | 1,
+                    true,
+                )?;
+            } else {
+                self.root
+                    .io()
+                    .try_write64(self.shared_l2.phys() | 3, WINDOW_INDEX * 8)?;
+                mb();
+                self.ttbs.io().try_write64(lower | 1, 0)?;
+                self.ttbs.io().try_write64(self.root.phys() | 1, 8)?;
+            }
             mb();
             if self.ttbs.io().try_read64(0)? != lower | 1
                 || self.ttbs.io().try_read64(8)? != self.root.phys() | 1
@@ -579,7 +619,18 @@ impl Window {
                 // A new leaf table: complete it in memory before the firmware can walk into it.
                 clean_page(l3)?;
                 mb();
-                shared.try_write64(e, i * 8)?;
+                if crate::pgtable::gl2_active() {
+                    crate::pgtable::gl2_write_entry(
+                        self.shared_l2.phys(),
+                        i as u32,
+                        e,
+                        1,
+                        false,
+                        true,
+                    )?;
+                } else {
+                    shared.try_write64(e, i * 8)?;
+                }
                 self.image[i] = e;
                 continue;
             }

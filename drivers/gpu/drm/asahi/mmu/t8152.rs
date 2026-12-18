@@ -454,8 +454,7 @@ impl G18ExecutionContext {
                 || slot.ttb1.load(Ordering::Acquire) != 0 {
                 return Err(EBUSY);
             }
-            slot.ttb0.store(roots[0], Ordering::Release);
-            slot.ttb1.store(roots[1], Ordering::Release);
+            inner.write_ttb_slot(self.slot.context, roots[0], roots[1])?;
             self.published = true;
         }
         fence(Ordering::SeqCst);
@@ -511,8 +510,7 @@ impl G18ExecutionContext {
             // through root invalidation and the final ASID synchronization.
             if slot.ttb0.load(Ordering::Acquire) == roots[0]
                 && slot.ttb1.load(Ordering::Acquire) == roots[1] {
-                slot.ttb0.store(0, Ordering::Release);
-                slot.ttb1.store(0, Ordering::Release);
+                let _ = inner.write_ttb_slot(self.slot.context, 0, 0);
             }
         }
         fence(Ordering::SeqCst);

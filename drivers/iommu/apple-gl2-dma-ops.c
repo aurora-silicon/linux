@@ -21,6 +21,9 @@ EXPORT_SYMBOL_GPL(apple_gl2_dma_sart_enabled);
 DEFINE_STATIC_KEY_FALSE(apple_gl2_dma_nvmmu_enabled);
 EXPORT_SYMBOL_GPL(apple_gl2_dma_nvmmu_enabled);
 
+DEFINE_STATIC_KEY_FALSE(apple_gl2_dma_uat_enabled);
+EXPORT_SYMBOL_GPL(apple_gl2_dma_uat_enabled);
+
 static DEFINE_MUTEX(apple_gl2_dma_ops_lock);
 static const struct apple_gl2_dma_ops *apple_gl2_dma_active_ops;
 static u32 apple_gl2_dma_active_mask;
@@ -65,18 +68,26 @@ bool apple_gl2_dma_nvmmu_required(void)
 }
 EXPORT_SYMBOL_GPL(apple_gl2_dma_nvmmu_required);
 
+bool apple_gl2_dma_uat_required(void)
+{
+	return (READ_ONCE(apple_gl2_dma_req_mask) & APPLE_GL2_DMA_SUBSYS_GPU_UAT) != 0;
+}
+EXPORT_SYMBOL_GPL(apple_gl2_dma_uat_required);
+
 int apple_gl2_dma_ops_register_mask(const struct apple_gl2_dma_ops *ops,
 				    u32 subsys_mask)
 {
 	bool enable_dart = (subsys_mask & APPLE_GL2_DMA_SUBSYS_DART) != 0;
 	bool enable_sart = (subsys_mask & APPLE_GL2_DMA_SUBSYS_SART) != 0;
 	bool enable_nvmmu = (subsys_mask & APPLE_GL2_DMA_SUBSYS_NVMMU) != 0;
+	bool enable_uat = (subsys_mask & APPLE_GL2_DMA_SUBSYS_GPU_UAT) != 0;
 	int ret = 0;
 
 	if (!ops || !subsys_mask ||
 	    (subsys_mask & ~(APPLE_GL2_DMA_SUBSYS_DART |
 			     APPLE_GL2_DMA_SUBSYS_SART |
-			     APPLE_GL2_DMA_SUBSYS_NVMMU)) != 0)
+			     APPLE_GL2_DMA_SUBSYS_NVMMU |
+			     APPLE_GL2_DMA_SUBSYS_GPU_UAT)) != 0)
 		return -EINVAL;
 	if (enable_dart &&
 	    (!ops->dart_retype_pt || !ops->dart_untype_pt ||
@@ -94,6 +105,11 @@ int apple_gl2_dma_ops_register_mask(const struct apple_gl2_dma_ops *ops,
 	     !ops->nvmmu_set_tcb || !ops->nvmmu_inval_tcb ||
 	     !ops->nvmmu_reset_ctrl))
 		return -EINVAL;
+	if (enable_uat &&
+	    (!ops->uat_register || !ops->uat_retype_pt || !ops->uat_untype_pt ||
+	     !ops->uat_set_ttb || !ops->uat_write_entry ||
+	     !ops->uat_write_range || !ops->uat_tlbi))
+		return -EINVAL;
 
 	mutex_lock(&apple_gl2_dma_ops_lock);
 	if (apple_gl2_dma_active_ops) {
@@ -109,6 +125,8 @@ int apple_gl2_dma_ops_register_mask(const struct apple_gl2_dma_ops *ops,
 		static_branch_enable(&apple_gl2_dma_sart_enabled);
 	if (enable_nvmmu)
 		static_branch_enable(&apple_gl2_dma_nvmmu_enabled);
+	if (enable_uat)
+		static_branch_enable(&apple_gl2_dma_uat_enabled);
 out:
 	mutex_unlock(&apple_gl2_dma_ops_lock);
 	return ret;
@@ -138,6 +156,8 @@ void apple_gl2_dma_ops_unregister(const struct apple_gl2_dma_ops *ops)
 		static_branch_disable(&apple_gl2_dma_sart_enabled);
 	if (apple_gl2_dma_active_mask & APPLE_GL2_DMA_SUBSYS_NVMMU)
 		static_branch_disable(&apple_gl2_dma_nvmmu_enabled);
+	if (apple_gl2_dma_active_mask & APPLE_GL2_DMA_SUBSYS_GPU_UAT)
+		static_branch_disable(&apple_gl2_dma_uat_enabled);
 	apple_gl2_dma_active_mask = 0;
 	WRITE_ONCE(apple_gl2_dma_active_ops, NULL);
 	mutex_unlock(&apple_gl2_dma_ops_lock);
@@ -359,3 +379,81 @@ int apple_gl2_dma_nvmmu_reset_ctrl(phys_addr_t pa_base, bool force_stopped)
 	return ops->nvmmu_reset_ctrl(pa_base, force_stopped);
 }
 EXPORT_SYMBOL_GPL(apple_gl2_dma_nvmmu_reset_ctrl);
+
+int apple_gl2_dma_uat_register(phys_addr_t pa_base, size_t size, u32 role,
+			       u32 flags)
+{
+	const struct apple_gl2_dma_ops *ops = READ_ONCE(apple_gl2_dma_active_ops);
+
+	if (!apple_gl2_dma_uat_active() || !ops || !ops->uat_register)
+		return 0;
+	return ops->uat_register(pa_base, size, role, flags);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_dma_uat_register);
+
+int apple_gl2_dma_uat_retype_pt(phys_addr_t pa, u32 level, bool is_root,
+				bool clean_poc)
+{
+	const struct apple_gl2_dma_ops *ops = READ_ONCE(apple_gl2_dma_active_ops);
+
+	if (!apple_gl2_dma_uat_active() || !ops || !ops->uat_retype_pt)
+		return -EOPNOTSUPP;
+	return ops->uat_retype_pt(pa, level, is_root, clean_poc);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_dma_uat_retype_pt);
+
+int apple_gl2_dma_uat_untype_pt(phys_addr_t pa)
+{
+	const struct apple_gl2_dma_ops *ops = READ_ONCE(apple_gl2_dma_active_ops);
+
+	if (!apple_gl2_dma_uat_active() || !ops || !ops->uat_untype_pt)
+		return -EOPNOTSUPP;
+	return ops->uat_untype_pt(pa);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_dma_uat_untype_pt);
+
+int apple_gl2_dma_uat_set_ttb(phys_addr_t ttbat_pa, u32 slot, u64 ttb0,
+			      u64 ttb1, bool clean_poc)
+{
+	const struct apple_gl2_dma_ops *ops = READ_ONCE(apple_gl2_dma_active_ops);
+
+	if (!apple_gl2_dma_uat_active() || !ops || !ops->uat_set_ttb)
+		return -EOPNOTSUPP;
+	return ops->uat_set_ttb(ttbat_pa, slot, ttb0, ttb1, clean_poc);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_dma_uat_set_ttb);
+
+int apple_gl2_dma_uat_write_entry(phys_addr_t table_pa, u32 index, u64 pte,
+				  u32 level, bool allow_mmio, bool clean_poc)
+{
+	const struct apple_gl2_dma_ops *ops = READ_ONCE(apple_gl2_dma_active_ops);
+
+	if (!apple_gl2_dma_uat_active() || !ops || !ops->uat_write_entry)
+		return -EOPNOTSUPP;
+	return ops->uat_write_entry(table_pa, index, pte, level, allow_mmio,
+				    clean_poc);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_dma_uat_write_entry);
+
+int apple_gl2_dma_uat_write_range(phys_addr_t table_pa, u32 start, u32 count,
+				  u32 mode, u64 arg2, u64 arg3, bool allow_mmio,
+				  bool clean_poc)
+{
+	const struct apple_gl2_dma_ops *ops = READ_ONCE(apple_gl2_dma_active_ops);
+
+	if (!apple_gl2_dma_uat_active() || !ops || !ops->uat_write_range)
+		return -EOPNOTSUPP;
+	return ops->uat_write_range(table_pa, start, count, mode, arg2, arg3,
+				    allow_mmio, clean_poc);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_dma_uat_write_range);
+
+int apple_gl2_dma_uat_tlbi(u32 op, u64 arg1)
+{
+	const struct apple_gl2_dma_ops *ops = READ_ONCE(apple_gl2_dma_active_ops);
+
+	if (!apple_gl2_dma_uat_active() || !ops || !ops->uat_tlbi)
+		return -EOPNOTSUPP;
+	return ops->uat_tlbi(op, arg1);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_dma_uat_tlbi);

@@ -89,15 +89,13 @@ impl M5ExecutionContext {
             let slot = &inner.ttbs()[id];
             let empty =
                 slot.ttb0.load(Ordering::Acquire) == 0 && slot.ttb1.load(Ordering::Acquire) == 0;
-            if empty {
-                slot.ttb0.store(low, Ordering::Release);
-                slot.ttb1.store(high, Ordering::Release);
-                inner.publish_slot(id);
-            }
+            let write_res = if empty {
+                inner.write_ttb_slot(id, low, high)
+            } else {
+                Err(EBUSY)
+            };
             inner.handoff_unlock();
-            if !empty {
-                return Err(EBUSY);
-            }
+            write_res?;
         }
         self.published = true;
         mem::sync();
@@ -146,9 +144,7 @@ impl M5ExecutionContext {
             // Only our own pair is retracted.
             if slot.ttb0.load(Ordering::Acquire) == low && slot.ttb1.load(Ordering::Acquire) == high
             {
-                slot.ttb0.store(0, Ordering::Release);
-                slot.ttb1.store(0, Ordering::Release);
-                inner.publish_slot(id);
+                let _ = inner.write_ttb_slot(id, 0, 0);
             }
             inner.handoff_unlock();
         }
