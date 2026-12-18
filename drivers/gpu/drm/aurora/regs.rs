@@ -11,6 +11,10 @@ pub(crate) const ASC_CPU_STATUS_DOWN: u32 = 1;
 /* SGX identification & topology registers */
 pub(crate) const SGX_ID_VERSION: usize = 0x00d0_4000;
 pub(crate) const SGX_ID_COUNTS_1: usize = 0x00d0_4010;
+pub(crate) const SGX_ID_UNK18: usize = 0x00d0_4018;
+pub(crate) const SGX_ID_CLUSTERS: usize = 0x00d0_401c;
+pub(crate) const SGX_CORE_MASK_0: usize = 0x00d0_1500;
+pub(crate) const SGX_CORE_MASK_1: usize = 0x00d0_1514;
 pub(crate) const SGX_CORE_MASK_G14X_0: usize = 0x00e0_1500;
 pub(crate) const SGX_CORE_MASK_G14X_1: usize = 0x00e0_1504;
 pub(crate) const SGX_CORE_MASK_G14X_2: usize = 0x00e0_1508;
