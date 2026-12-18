@@ -3,8 +3,8 @@
  * Apple Silicon JPEG encoder and decoder, V4L2 memory-to-memory.
  *
  * The encoder takes full-range YUV in one buffer (NV12 for 4:2:0, NV16 for
- * 4:2:2; NV24 for 4:4:4 and GREY where the engine's job layout has them)
- * and produces baseline JPEG with the standard Huffman tables. The decoder,
+ * 4:2:2, NV24 for 4:4:4 and GREY for greyscale) and produces baseline JPEG
+ * with the standard Huffman tables. The decoder,
  * a second video device on the same engine, takes baseline JPEG and
  * produces NV12, NV16 or NV24. One job runs at a time; the engine is reset
  * before each job and the completion interrupt ends it. Register layout:
@@ -1714,8 +1714,10 @@ static int aj_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	if (!apple_jpeg_can_decode(jpeg->variant, AJ_SUBSAMPLING_420, AJ_SUBSAMPLING_420))
+	if (!apple_jpeg_can_decode(jpeg->variant, AJ_SUBSAMPLING_420, AJ_SUBSAMPLING_420)) {
+		device_enable_async_suspend(&pdev->dev);
 		return 0;
+	}
 	vdev = &jpeg->dec_vdev;
 	strscpy(vdev->name, AJ_NAME "-dec", sizeof(vdev->name));
 	vdev->fops = &aj_fops;
@@ -1729,6 +1731,8 @@ static int aj_probe(struct platform_device *pdev)
 	ret = video_register_device(vdev, VFL_TYPE_VIDEO, APPLE_M2M_VIDEO_NR);
 	if (ret)
 		aj_unbind(jpeg);
+	else
+		device_enable_async_suspend(&pdev->dev);
 	return ret;
 }
 

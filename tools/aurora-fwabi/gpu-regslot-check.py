@@ -7,8 +7,8 @@ table that the host fills (REGISTERS_V27_2* in drivers/gpu/drm/asahi/hw/).
 gpu-regslot-facts.json records, per firmware build and GPU class, the windows
 at fixed offsets into the GPU's SGX block (the same on every chip of the
 class), and per chip the windows at fixed physical addresses and the SGX
-windows the host places itself. Each binding below names a hand table and the
-class and chip it must follow:
+windows the host places itself. The G13 and G14 bindings check each chip against
+its class and chip tables:
 
 - every SGX-relative slot is in the hand table as Sgx(offset) with the
   computed size, and its relative address equals its offset;
@@ -20,6 +20,10 @@ class and chip it must follow:
 - each hardware configuration selects its checked table;
 - for G14X the default active-MCC mask must cover the banks in slot 3.
   This does not establish which banks are active on a particular machine.
+
+For the common graph, check the SGX-relative slots only. The two drivers
+use different spellings for the same window (base + offset or a relative
+address). Neither the host-placed windows nor access flags are covered.
 
 Usage: tools/aurora-fwabi/gpu-regslot-check.py [--root DIR] [--facts FILE]
 """
@@ -38,21 +42,32 @@ BINDINGS = [
     ('hw/t8103.rs', 'REGISTERS_V27_2', '26B123', 'G13G', 't8103'),
     ('hw/t600x.rs', 'REGISTERS_V27_2_T6000', '26B123', 'G13X', 't6000'),
     ('hw/t600x.rs', 'REGISTERS_V27_2_T6001', '26B123', 'G13X', 't6001'),
+    ('hw/t600x.rs', 'REGISTERS_V27_2_T6002', '26B123', 'G13X', 't6002'),
     ('hw/t8112.rs', 'REGISTERS_V27_2', '26B123', 'G14G', 't8112'),
     ('hw/t602x.rs', 'REGISTERS_V27_2_T6020', '26B123', 'G14X', 't6020'),
     ('hw/t602x.rs', 'REGISTERS_V27_2_T6021', '26B123', 'G14X', 't6021'),
+    ('hw/t602x.rs', 'REGISTERS_V27_2_T6022', '26B123', 'G14X', 't6022'),
+]
+
+# Common graph tables with one window per slot.
+COMMON_TABLES = [
+    ('drivers/gpu/drm/asahi/g17/fw/m5/initdata.rs', 'J700_REGISTER_WINDOWS', '26B123', 'G17P'),
+    ('drivers/gpu/drm/aurora/chip.rs', 'MMIO_G17P_26B123_WINS', '26B123', 'G17P'),
 ]
 
 # The base M1 and M2 describe slot 0 without mapping it. G14X installs it.
 UNMAPPED_AIC = {'G13G', 'G14G'}
 
 # The driver leaves these physical windows unmapped: MCache, streaming codec
-# and ANE doorbell.
-UNMAPPED_PHYSICAL = {3, 8, 12}
+# and ANE doorbells (die 0 and die 1).
+UNMAPPED_PHYSICAL = {3, 8, 12, 13}
+
+# Die-to-die physical stride for dual-die contiguous windows (`reg_dual`).
+DIE_STRIDE = 0x20_0000_0000
 
 INT = r'(?:0x[0-9a-fA-F_]+|\d[\d_]*)'
 REG = re.compile(
-    rf'reg\(\s*({INT})\s*,\s*(Sgx|Physical)\(\s*({INT})\s*\)\s*,\s*({INT})\s*,\s*({INT})\s*,'
+    rf'(reg|reg_dual)\(\s*({INT})\s*,\s*(Sgx|Physical)\(\s*({INT})\s*\)\s*,\s*({INT})\s*,\s*({INT})\s*,'
     rf'\s*(None|Some\(\s*({INT})\s*\))\s*,?\s*\)')
 
 
@@ -84,13 +99,13 @@ def table(text, name):
     inner = re.search(r'&\[(.*)\]', body, re.S)
     if not inner:
         raise ValueError(f'{name}: no entry list')
-    entries = [e for e in re.split(r'(?<=\))\s*,\s*(?=reg\()', inner[1].strip().rstrip(',')) if e.strip()]
+    entries = [e for e in re.split(r'(?<=\))\s*,\s*(?=(?:reg|reg_dual)\()', inner[1].strip().rstrip(',')) if e.strip()]
     rows = []
     for e in entries:
         r = REG.fullmatch(e.strip())
         if not r:
-            raise ValueError(f'{name}: entry {e.strip()!r} is not reg(<int>, Sgx|Physical(<int>), <int>, <int>, ...)')
-        rows.append((num(r[1]), r[2], num(r[3]), num(r[4]), num(r[5]), r[6] != 'None'))
+            raise ValueError(f'{name}: entry {e.strip()!r} is not reg/reg_dual(<int>, Sgx|Physical(<int>), <int>, <int>, ...)')
+        rows.append((num(r[2]), r[3], num(r[4]), num(r[5]), num(r[6]), r[7] != 'None', r[1] == 'reg_dual'))
     return rows
 
 
@@ -161,6 +176,43 @@ def check_config(text, chip, cls, table_name, physical):
         raise ValueError(f'{mask[1]} must equal the {mccs} default MCCs in slot 3')
 
 
+def common_slots(text, name):
+    """Read single-instance windows, keeping SGX offsets including the zero base."""
+    text = strip_comments(text)
+    block = re.search(rf'\b(?:const|static) {re.escape(name)}:\s*\[\w+;\s*(\d+)\]\s*=\s*(.*?)\]\s*(?:\}}\s*)?;', text, re.S)
+    if not block:
+        raise ValueError(f'{name}: missing register windows')
+    rows = re.findall(r'\b(jw|w)\(([^()]*)\)', block[2])
+    if len(rows) != int(block[1]):
+        raise ValueError(f'{name}: expected {block[1]} literal windows')
+    seen, slots = set(), {}
+    for kind, args in rows:
+        fields = [s.strip() for s in args.strip().rstrip(',').split(',')]
+        if kind == 'jw':
+            index, base, size, tag, _flag = fields
+            addr = re.fullmatch(rf'&\[\s*(?:G(?:\s*\+\s*({INT}))?|({INT}))\s*\]', base)
+            if not addr:
+                raise ValueError(f'{name}: unexpected address {base}')
+            sgx = addr[2] is None
+            offset = num(addr[1] or '0')
+        else:
+            index, count, _rw, relative, base, size, stride, tag = fields
+            if num(count) != 1 or num(stride) or relative not in ('true', 'false'):
+                raise ValueError(f'{name}: invalid single window in slot {index}')
+            sgx = relative == 'true'
+            offset = num(base)
+        slot = num(index)
+        if slot in seen:
+            raise ValueError(f'{name}: slot {slot} twice')
+        seen.add(slot)
+        # A nonzero SGX offset with a zero tag is a host-placed window.
+        if sgx and (offset == 0 or num(tag) != 0):
+            if num(tag) != offset:
+                raise ValueError(f'{name}: slot {slot} relative address differs from offset')
+            slots[slot] = (offset, num(size))
+    return slots
+
+
 def check(root, facts_path):
     facts = load_facts(facts_path)
     errors, notes, bound = [], [], 0
@@ -186,12 +238,12 @@ def check(root, facts_path):
         except ValueError as e:
             errors.append(f'{where}: {tag}: {e}')
         seen = {}
-        for slot, base, off, size, rel, installed in rows:
+        for slot, base, off, size, rel, installed, dual in rows:
             if slot in seen:
                 errors.append(f'{where}: slot {slot} twice')
             if base == 'Physical' and rel != 0:
                 errors.append(f'{where}: physical slot {slot} relative {rel:#x}, expected 0')
-            seen[slot] = (base, off, size, rel, installed)
+            seen[slot] = (base, off, size, rel, installed, dual)
         for slot, (off, size) in sorted(want.items()):
             got = seen.get(slot)
             if got is None:
@@ -201,16 +253,18 @@ def check(root, facts_path):
                               f'{build} {cls} has Sgx({off:#x}) size {size:#x} relative {off:#x}')
             elif not got[4]:
                 errors.append(f'{where}: SGX slot {slot} is not installed')
+            elif got[5]:
+                errors.append(f'{where}: SGX-relative slot {slot} unexpectedly uses reg_dual')
         for slot, (kind, (bases, size)) in sorted(fixed.items()):
             got = seen.get(slot)
             if got is None:
                 errors.append(f'{where}: slot {slot} ({kind} {bases[0]:#x} + {size:#x}) not in the table; {tag} has it')
                 continue
             if slot == 0 and cls in UNMAPPED_AIC:
-                if got != ('Physical', bases[0], size, 0, False):
+                if got != ('Physical', bases[0], size, 0, False, False):
                     errors.append(f'{where}: slot 0 must be unmapped Physical({bases[0]:#x}) size {size:#x}')
                 continue
-            base, off, gsize, rel, installed = got
+            base, off, gsize, rel, installed, dual = got
             if base != kind or off != bases[0] or (base == 'Sgx' and rel != 0):
                 errors.append(f'{where}: slot {slot} is {base}({off:#x})' + (f' relative {rel:#x}' if base == 'Sgx' else '')
                               + f'; {tag} has {kind}({bases[0]:#x})' + (' relative 0' if kind == 'Sgx' else ''))
@@ -222,16 +276,30 @@ def check(root, facts_path):
                     notes.append(msg + ' (not installed)')
             if not installed and not (kind == 'Physical' and slot in UNMAPPED_PHYSICAL):
                 errors.append(f'{where}: {kind} slot {slot} is not installed')
-            if len(bases) > 1:
+            if dual:
+                if len(bases) != 2 or bases[1] != bases[0] + DIE_STRIDE:
+                    errors.append(f'{where}: slot {slot} uses reg_dual, but {chip} has bases {[hex(b) for b in bases]}')
+            elif len(bases) > 1:
                 report = errors if installed else notes
                 report.append(f'{where}: slot {slot} has {len(bases)} windows on {chip}; the table carries the first')
-        for slot, (base, off, size, rel, installed) in sorted(seen.items()):
+        for slot, (base, off, size, rel, installed, _dual) in sorted(seen.items()):
             if slot in want or slot in fixed:
                 continue
             if base == 'Sgx' and rel != 0:
                 errors.append(f'{where}: slot {slot} Sgx({off:#x}) relative {rel:#x} is not an SGX-relative slot of {build} {cls}')
             else:
                 errors.append(f'{where}: slot {slot} {base}({off:#x}) is not a slot of {tag}')
+        bound += 1
+    for fname, const, build, cls in COMMON_TABLES:
+        where = f'{fname}:{const}'
+        if (build, cls) not in facts:
+            errors.append(f'{where}: no facts for {build} {cls}')
+            continue
+        want, _ = facts[build, cls]
+        seen = common_slots((Path(root) / fname).read_text(), const)
+        for slot in sorted(want.keys() | seen.keys()):
+            if seen.get(slot) != want.get(slot):
+                errors.append(f'{where}: SGX slot {slot} has {seen.get(slot)}, {build} {cls} expects {want.get(slot)}')
         bound += 1
     return errors, notes, bound
 
@@ -251,7 +319,7 @@ def main():
         print(f'note: {n}')
     for e in errors:
         print(f'FAIL: {e}')
-    print(f'{bound}/{len(BINDINGS)} register tables bound, {len(errors)} errors')
+    print(f'{bound}/{len(BINDINGS) + len(COMMON_TABLES)} register tables bound, {len(errors)} errors')
     return 1 if errors else 0
 
 

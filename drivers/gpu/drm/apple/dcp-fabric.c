@@ -1823,6 +1823,21 @@ int dcp_fabric_pmp_assert(struct apple_dcp *dcp, const char *why)
 	return ret;
 }
 
+int dcp_fabric_pmp_withdraw(struct apple_dcp *dcp, const char *why)
+{
+	int ret = 0;
+
+	if (!READ_ONCE(dcp->pmp_req_entry))
+		return 0;
+
+	cancel_delayed_work_sync(&dcp->pmp_req_wq);
+	scoped_guard(mutex, &dcp->pmp_req_lock) {
+		if (dcp->pmp_req_state != DCP_PMP_WITHDRAWN)
+			ret = dcp_pmp_write_locked(dcp, false, why);
+	}
+	return ret;
+}
+
 int dcp_fabric_pmp_crtc_on(struct apple_dcp *dcp)
 {
 	int ret = 0;
@@ -1910,15 +1925,17 @@ static void dcp_typec_hdmi_reclaim_work(struct work_struct *work);
 
 /*
  * A converter whose power this driver holds, on a connector with its own HPD
- * line, and whose connect copes with a converter still booting. Elsewhere the
- * first connect after a power-down would time out waiting for the link, so the
- * converter stays powered there. The desktop 26.x output connects through
- * dcp_desktop_dptx_connect(), which does not power the converter up.
+ * line, and whose connect copes with a converter still booting: the 13.5
+ * firmware line, where the converter holds HPD itself and the connect needs
+ * no link configuration. Elsewhere, an adopted session on newer firmware
+ * included, the connect raises AP HPD before its link wait and needs that
+ * wait, so the converter stays powered there. The desktop 26.x output
+ * connects through dcp_desktop_dptx_connect(), which does not power it up.
  */
 static bool dcp_hdmi_converter_managed(struct apple_dcp *dcp)
 {
 	return dcp->dp2hdmi_pwren && dcp->hdmi_hpd_irq && !dcp->external_native &&
-	       dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP &&
+	       dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
 	       dcp_dp2hdmi_link_optional(dcp);
 }
 
@@ -1976,10 +1993,31 @@ void dcp_fabric_hdmi_converter_idle(struct apple_dcp *dcp)
 				   msecs_to_jiffies(DCP_HDMI_CONVERTER_OFF_MS));
 }
 
+/*
+ * Power the converter down unless a display has come since HPD was last
+ * sampled: a connect for one may have powered it up meanwhile, during the
+ * release in dcp_hdmi_converter_off_work() (dcp_fabric_hdmi_converter_wake()).
+ * The lock orders the two writes: that connect's comes after this one, or
+ * its display's HPD is seen here.
+ */
+static bool dcp_hdmi_converter_down(struct apple_dcp *dcp)
+{
+	bool changed;
+
+	guard(mutex)(&dcp->hdmi_converter_lock);
+	if (gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0)
+		return false;
+	gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 0);
+	changed = dcp->hdmi_converter_on;
+	dcp->hdmi_converter_on = false;
+	return changed;
+}
+
 static void dcp_hdmi_converter_off_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
 					     hdmi_converter_off_wq);
+	int ret;
 
 	guard(mutex)(&dcp_typec_fabric_lock);
 	if (!dcp_hdmi_converter_managed(dcp) ||
@@ -1989,15 +2027,23 @@ static void dcp_hdmi_converter_off_work(struct work_struct *work)
 	 * The display has been gone for a while and the firmware has dropped
 	 * its link, which it learns of through the converter. With the CRTC
 	 * off nothing released the port then: do it now, and try again later
-	 * if the firmware does not let go of it.
+	 * if the firmware does not let go of it. The release is a call to the
+	 * firmware, whose PMP request dcp_pmp_work() may have withdrawn with
+	 * the display gone: assert it first. dcp_dptx_disconnect() lets it go.
 	 */
-	if (!dcp->active_typec_route && dcp->dptxport[0].connected &&
-	    dcp_dptx_disconnect(dcp, 0)) {
-		queue_delayed_work(system_freezable_wq, &dcp->hdmi_converter_off_wq,
-				   msecs_to_jiffies(DCP_HDMI_CONVERTER_OFF_MS));
-		return;
+	if (!dcp->active_typec_route && READ_ONCE(dcp->dptxport[0].connected)) {
+		ret = dcp_fabric_pmp_assert(dcp, "HDMI converter off");
+		if (ret)
+			dcp_fabric_pmp_idle(dcp);
+		else
+			ret = dcp_dptx_disconnect(dcp, 0);
+		if (ret) {
+			queue_delayed_work(system_freezable_wq, &dcp->hdmi_converter_off_wq,
+					   msecs_to_jiffies(DCP_HDMI_CONVERTER_OFF_MS));
+			return;
+		}
 	}
-	if (dcp_hdmi_converter_set(dcp, false))
+	if (dcp_hdmi_converter_down(dcp))
 		dev_info(dcp->dev, "HDMI: no display, converter powered down\n");
 }
 
@@ -3031,14 +3077,15 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 				return ret;
 		}
 		/*
-		 * Desktop 26.x has one Type-C pipeline and powers the PHY with
-		 * the route. A sink that went away while the port stays in DP
-		 * alt mode (a dock whose monitor was unplugged) must give back
-		 * the pipeline, its crossbar and the PHY, or a display on
-		 * another port is refused as busy. The route is taken again
-		 * when HPD returns.
+		 * Desktop 26.x, firmware 27, and 14.7 native external pipes
+		 * can have fewer Type-C pipelines than USB-C ports. A sink
+		 * that went away while the port stays in DP alt mode (a dock
+		 * whose monitor was unplugged) must give back the pipeline,
+		 * its crossbar and the PHY, or a display on another port is
+		 * refused as busy. The route is taken again when HPD returns.
 		 */
 		if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
+		    dcp_is_v14_7_external(dcp) ||
 		    dcp_t6041_ext_v27(dcp) ||
 		    dcp_t8142_ext(dcp)) {
 			port->preferred_route = port->owner;
@@ -4563,8 +4610,8 @@ static int dcp_tb_release_locked(struct apple_dcp_typec_port *port,
 		}
 		return ret;
 	}
-	/* J714s: the stream's pipeline, held for its tunnel's return */
-	if (of_machine_is_compatible("apple,j714s")) {
+	/* T6050: the stream's pipeline, held for its tunnel's return */
+	if (of_machine_is_compatible("apple,t6050")) {
 		port->tb_last[dcp_fabric_dpin_slot(dpin)] = *slot;
 		port->tb_last_until[dcp_fabric_dpin_slot(dpin)] = jiffies + msecs_to_jiffies(DCP_TB_STICKY_MS);
 	}

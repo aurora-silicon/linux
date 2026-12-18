@@ -267,7 +267,7 @@ struct apple_cio {
 	struct device_node *np;
 	struct dev_pm_domain_list *pd_list;
 	struct mutex lock, pcie_tunnel_lock;
-	bool removing, resume_recovery_failed;
+	bool removing, resume_recovery_failed, wake_restart_owed;
 	unsigned current_cable_info;
 	struct platform_device *nhi_pdev;
 	struct notifier_block pm_notifier_s2idle;
@@ -278,6 +278,7 @@ struct apple_nhi {
 	struct device *dev;
 	struct device_node *np;
 	struct apple_cio *acio;
+	void *tb;
 	void *cio_dart;
 	struct phy *cio_phy;
 	struct { int (*router_sleep)(struct tb_nhi *nhi); int (*router_wake)(struct tb_nhi *nhi); } ops;
@@ -287,6 +288,7 @@ struct apple_nhi {
 
 static int apple_nhi_cio_router_sleep(struct tb_nhi *nhi) { (void)nhi; return 0; }
 static int apple_nhi_cio_router_wake(struct tb_nhi *nhi) { (void)nhi; return 0; }
+static bool tb_cio_wake_aborted(void *tb) { (void)tb; return false; }
 
 static bool no_platform, s2idle_teardown;
 static bool pm_suspend_no_platform(void) { return no_platform; }
