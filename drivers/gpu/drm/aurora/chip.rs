@@ -8,9 +8,12 @@ use crate::regs;
 use crate::shim;
 use crate::t6040_v26b123 as v;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use kernel::alloc::flags::GFP_KERNEL;
+use kernel::alloc::KBox;
 use kernel::bindings;
 use kernel::error::code::{EINVAL, ENODEV};
-use kernel::prelude::CStr;
+use kernel::init::InPlaceInit;
+use kernel::prelude::{init, CStr};
 use kernel::uapi;
 
 pub(crate) const PAGE_SHIFT: u32 = 14;
@@ -3354,7 +3357,7 @@ fn unpack_core_masks(t: &mut Topology, gpu_gen: u32, raw: &[u32; 3]) {
 
 /// Complete DT operating-point table (preserves all states including state 0 = off),
 /// including optional dual-lane M5 core/SRAM voltages and CS/AFR auxiliary OPP table.
-#[derive(Copy, Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct OppTable {
     pub(crate) count: usize,
     pub(crate) lanes: usize,
@@ -3393,9 +3396,9 @@ pub(crate) struct OppTable {
     /// Machine ADT average power filter time constant in ms (`cpu-avg-limiter-input-tc`).
     pub(crate) avg_power_filter_tc_ms: u32,
     /// The HW data's main-domain rows on a board with its own table (`OppTable::load_m5_rows`).
-    pub(crate) m5_rows: Option<M5PerfRows>,
+    pub(crate) m5_rows: Option<KBox<M5PerfRows>>,
     /// Validated v2 loader calibration for single-ASC T6040 (26B123) GPUs.
-    pub(crate) t6040_cal: Option<T6040Calibration>,
+    pub(crate) t6040_cal: Option<KBox<T6040Calibration>>,
 }
 
 /// Validated per-chip v2 calibration supplied by the boot loader for two-cluster T6040 GPUs
@@ -3446,11 +3449,13 @@ impl T6040Calibration {
     }
 
     /// Read and validate mandatory v2 calibration for a two-cluster T6040 GPU (stock
-    /// `Calibration::read` + `check_cores` + `check_perf_opps`, g17/calibration.rs).
-    pub(crate) fn load(
+    /// `Calibration::read` + `check_cores` + `check_perf_opps`, g17/calibration.rs),
+    /// populating the heap-allocated struct in place to keep probe stack usage small.
+    #[inline(never)]
+    pub(crate) fn load_boxed(
         dev: *mut bindings::device,
         topo: &Topology,
-    ) -> Result<Self, kernel::error::Error> {
+    ) -> Result<KBox<Self>, kernel::error::Error> {
         fn read<const N: usize>(
             dev: *mut bindings::device,
             name: &CStr,
@@ -3516,7 +3521,31 @@ impl T6040Calibration {
             return Err(EINVAL);
         }
 
-        let mut leakage = [0; 56];
+        let mut cal = KBox::init(
+            init!(Self {
+                clusters,
+                states_a,
+                states_b,
+                relative_a,
+                relative_b,
+                sram_min_mv: 810,
+                leakage: [0; 56],
+                max_power_mw,
+                core_mask,
+                active_mcc_mask: None,
+                aon_table: None,
+                opp_freq_mhz: [0; 16],
+                opp_volt_mv: [[0; 4]; 16],
+                cs_count: 0,
+                cs_freq_mhz: [0; 16],
+                cs_volt_mv: [0; 16],
+                afr_count: 0,
+                afr_freq_mhz: [0; 16],
+                afr_volt_mv: [0; 16],
+            }),
+            GFP_KERNEL,
+        )?;
+
         let mut valid = true;
         for (name, range) in [
             (c"apple,core-leak-coef", 0..clusters),
@@ -3524,7 +3553,7 @@ impl T6040Calibration {
             (c"apple,cs-leak-coef", 52..53),
             (c"apple,afr-leak-coef", 54..55),
         ] {
-            let values = &mut leakage[range];
+            let values = &mut cal.leakage[range];
             if shim::of_read_u32_array(dev, name, values) != 0 {
                 return Err(EINVAL);
             }
@@ -3536,7 +3565,7 @@ impl T6040Calibration {
             return Err(EINVAL);
         }
 
-        let (active_mcc_mask, aon_table) = if clusters == 4 {
+        if clusters == 4 {
             let [mask] = read(dev, c"apple,active-mcc-bit-vector")?;
             if mask == 0 || (mask & !0xff) != 0 {
                 return Err(EINVAL);
@@ -3545,10 +3574,9 @@ impl T6040Calibration {
             if !v::v26b123_check_aon_keys(&table) {
                 return Err(EINVAL);
             }
-            (Some(mask), Some(table))
-        } else {
-            (None, None)
-        };
+            cal.active_mcc_mask = Some(mask);
+            cal.aon_table = Some(table);
+        }
 
         /* Main 16-state `clusters`-cell OPP table (operating-points-v2). */
         let main = LoaderOppsBuf::read(dev, c"operating-points-v2")?;
@@ -3556,17 +3584,13 @@ impl T6040Calibration {
         {
             return Err(EINVAL);
         }
-        let opp_freq_mhz = core::array::from_fn(|i| (main.hz[i] / 1_000_000) as u32);
-        let opp_volt_mv = core::array::from_fn(|i| {
-            core::array::from_fn(|lane| {
-                if lane < clusters {
-                    main.core_uv[i][lane] / 1000
-                } else {
-                    0
-                }
-            })
-        });
-        for sel in [&states_a, &states_b] {
+        for i in 0..16 {
+            cal.opp_freq_mhz[i] = (main.hz[i] / 1_000_000) as u32;
+            for lane in 0..clusters {
+                cal.opp_volt_mv[i][lane] = main.core_uv[i][lane] / 1000;
+            }
+        }
+        for sel in [&cal.states_a, &cal.states_b] {
             let mut prev = 0u64;
             for &idx in &sel[1..] {
                 let i = usize::from(idx);
@@ -3581,12 +3605,12 @@ impl T6040Calibration {
                 prev = mhz;
             }
         }
-        let freq = |idx: u8| u64::from(opp_freq_mhz[usize::from(idx)]);
-        let (base, top) = (freq(states_a[1]), freq(states_a[10]));
+        let freq = |idx: u8| u64::from(cal.opp_freq_mhz[usize::from(idx)]);
+        let (base, top) = (freq(cal.states_a[1]), freq(cal.states_a[10]));
         if top <= base {
             return Err(EINVAL);
         }
-        for (&idx, &relative) in states_a[1..].iter().zip(&relative_b[1..]) {
+        for (&idx, &relative) in cal.states_a[1..].iter().zip(&cal.relative_b[1..]) {
             if u64::from(relative) != 100 * (freq(idx) - base) / (top - base) {
                 return Err(EINVAL);
             }
@@ -3594,28 +3618,13 @@ impl T6040Calibration {
 
         let (cs_count, cs_freq_mhz, cs_volt_mv) = Self::read_aux_domain(dev, c"apple,cs-opp")?;
         let (afr_count, afr_freq_mhz, afr_volt_mv) = Self::read_aux_domain(dev, c"apple,afr-opp")?;
-
-        Ok(Self {
-            clusters,
-            states_a,
-            states_b,
-            relative_a,
-            relative_b,
-            sram_min_mv: 810,
-            leakage,
-            max_power_mw,
-            core_mask,
-            active_mcc_mask,
-            aon_table,
-            opp_freq_mhz,
-            opp_volt_mv,
-            cs_count,
-            cs_freq_mhz,
-            cs_volt_mv,
-            afr_count,
-            afr_freq_mhz,
-            afr_volt_mv,
-        })
+        cal.cs_count = cs_count;
+        cal.cs_freq_mhz = cs_freq_mhz;
+        cal.cs_volt_mv = cs_volt_mv;
+        cal.afr_count = afr_count;
+        cal.afr_freq_mhz = afr_freq_mhz;
+        cal.afr_volt_mv = afr_volt_mv;
+        Ok(cal)
     }
 }
 
@@ -3694,10 +3703,183 @@ pub(crate) struct M5PerfRows {
 }
 
 impl M5PerfRows {
+    /// Heap-allocated variant of [`Self::with_loader_voltages`] that populates the table in place.
+    #[inline(never)]
+    pub(crate) fn boxed_board_rows(
+        board: &M5Board,
+        table: &'static [M5PerfState; 14],
+        why: LoaderOppError,
+    ) -> Option<KBox<Self>> {
+        let mut out = KBox::init(
+            init!(Self {
+                states: [(0, [0; M5_PERF_TABLES], [0; M5_PERF_TABLES]); 14],
+                aux: None,
+                loader: Err(why),
+            }),
+            GFP_KERNEL,
+        )
+        .ok()?;
+        out.states.copy_from_slice(table);
+        if let Some(a) = board.aux_perf_states {
+            let dst = out.aux.insert([(0, [0; 2], [0; 2]); 14]);
+            dst.copy_from_slice(a);
+        }
+        Some(out)
+    }
+
+    #[inline(never)]
+    pub(crate) fn apply_loader_voltages(
+        &mut self,
+        board: &M5Board,
+        table: &'static [M5PerfState; 14],
+        main: LoaderOpps<'_>,
+        aux: Option<(LoaderOpps<'_>, u32)>,
+    ) {
+        if main.unfilled() {
+            self.loader = Err(LoaderOppError::NotFilled);
+            return;
+        }
+        if let Err(why) = self.take_in_place(board, table, main, aux) {
+            self.states.copy_from_slice(table);
+            if let Some(a) = board.aux_perf_states {
+                let dst = self.aux.insert([(0, [0; 2], [0; 2]); 14]);
+                dst.copy_from_slice(a);
+            } else {
+                self.aux = None;
+            }
+            self.loader = Err(why);
+        }
+    }
+
+    fn take_in_place(
+        &mut self,
+        board: &M5Board,
+        table: &[M5PerfState; 14],
+        main: LoaderOpps<'_>,
+        aux: Option<(LoaderOpps<'_>, u32)>,
+    ) -> Result<(), LoaderOppError> {
+        self.states.copy_from_slice(table);
+        let main_n = main.states()?;
+        let used = (board.perf_state_count as usize + 1).min(self.states.len());
+        if let Some(pick) = board.loader_rows {
+            if pick.is_empty() || pick.len() > self.states.len() {
+                return Err(LoaderOppError::Shape);
+            }
+            for (state, &src) in pick.iter().enumerate() {
+                if src >= main_n {
+                    return Err(LoaderOppError::Shape);
+                }
+                let row = &mut self.states[state];
+                if main.cells[src] as usize != board.perf_tables {
+                    return Err(LoaderOppError::Shape);
+                }
+                let sc = main.sram_cells[src] as usize;
+                if sc != 0 && sc != board.perf_tables {
+                    return Err(LoaderOppError::Shape);
+                }
+                if main.hz[src] != u64::from(row.0) * 1_000_000 {
+                    return Err(LoaderOppError::State(state));
+                }
+                for t in 0..board.perf_tables {
+                    let core = loader_mv(main.core_uv[src][t], row.1[t])
+                        .ok_or(LoaderOppError::Voltage(state))?;
+                    let sram_raw = if sc > t { main.sram_uv[src][t] } else { 0 };
+                    let sram = if sram_raw >= 100_000 {
+                        loader_mv(sram_raw, row.2[t]).ok_or(LoaderOppError::Voltage(state))?
+                    } else {
+                        let floor_sram = core.max(board.loader_sram_floor_mv);
+                        if floor_sram.abs_diff(row.2[t]) > LOADER_VOLTAGE_SLACK_MV {
+                            return Err(LoaderOppError::Voltage(state));
+                        }
+                        floor_sram
+                    };
+                    row.1[t] = core;
+                    row.2[t] = sram;
+                }
+            }
+            /*
+             * Pad rows past the active table with the top active state
+             * (stock J700_GPU_PERF_STATES).
+             */
+            let top = self.states[pick.len() - 1];
+            for row in self.states.iter_mut().skip(pick.len()) {
+                *row = top;
+            }
+        } else {
+            if main_n != used {
+                return Err(LoaderOppError::Shape);
+            }
+            for (state, row) in self.states.iter_mut().enumerate().take(used) {
+                if main.cells[state] as usize != board.perf_tables
+                    || main.sram_cells[state] as usize != board.perf_tables
+                {
+                    return Err(LoaderOppError::Shape);
+                }
+                if main.hz[state] != u64::from(row.0) * 1_000_000 {
+                    return Err(LoaderOppError::State(state));
+                }
+                for t in 0..board.perf_tables {
+                    row.1[t] = loader_mv(main.core_uv[state][t], row.1[t])
+                        .ok_or(LoaderOppError::Voltage(state))?;
+                    row.2[t] = loader_mv(main.sram_uv[state][t], row.2[t])
+                        .ok_or(LoaderOppError::Voltage(state))?;
+                }
+            }
+        }
+        let mut changed = self.states[..used]
+            .iter()
+            .zip(&table[..used])
+            .filter(|(a, b)| a != b)
+            .count();
+
+        let Some(board_aux) = board.aux_perf_states else {
+            self.aux = None;
+            self.loader = Ok(changed);
+            return Ok(());
+        };
+        let (opps, floor_uv) = aux.ok_or(LoaderOppError::Shape)?;
+        let aux_rows = self.aux.insert([(0, [0; 2], [0; 2]); 14]);
+        aux_rows.copy_from_slice(board_aux);
+        if opps.states()? != aux_rows.len() || floor_uv % 1000 != 0 {
+            return Err(LoaderOppError::Shape);
+        }
+        let floor = floor_uv / 1000;
+        /* One core cell a voltage lane, as many as the board's table has. */
+        let lanes = aux_lanes(board_aux);
+        for (state, row) in aux_rows.iter_mut().enumerate() {
+            if opps.cells[state] as usize != lanes {
+                return Err(LoaderOppError::Shape);
+            }
+            if opps.hz[state] != u64::from(row.0) * 1_000_000 {
+                return Err(LoaderOppError::State(state));
+            }
+            for lane in 0..lanes {
+                let core = loader_mv(opps.core_uv[state][lane], row.1[lane])
+                    .ok_or(LoaderOppError::Voltage(state))?;
+                /* The SRAM rule the board tables follow: the floor, or the core voltage above
+                 * it. A floor far from the board's (zero, or misread) shows in the result. */
+                let sram = core.max(floor);
+                if sram.abs_diff(row.2[lane]) > LOADER_VOLTAGE_SLACK_MV {
+                    return Err(LoaderOppError::Voltage(state));
+                }
+                row.1[lane] = core;
+                row.2[lane] = sram;
+            }
+        }
+        changed += aux_rows
+            .iter()
+            .zip(board_aux.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        self.loader = Ok(changed);
+        Ok(())
+    }
+
     /// Stock `M5PerfRows::with_loader_voltages` over the loader's main table `main` (one row of
     /// [`M5_PERF_TABLES`] cells per state) and its CS/AFR table and SRAM floor (µV) `aux`.
     /// Every frequency must be the board's: only voltages are per part. Any mismatch keeps the
     /// board's tables whole, both domains'.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with_loader_voltages(
         board: &M5Board,
         table: &'static [M5PerfState; 14],
@@ -3761,7 +3943,10 @@ impl M5PerfRows {
                     row.2[t] = sram;
                 }
             }
-            /* Pad rows past the active table with the top active state (stock J700_GPU_PERF_STATES). */
+            /*
+             * Pad rows past the active table with the top active state
+             * (stock J700_GPU_PERF_STATES).
+             */
             let top = rows[pick.len() - 1];
             for row in rows.iter_mut().skip(pick.len()) {
                 *row = top;
@@ -3856,24 +4041,28 @@ struct LoaderOppsBuf {
 
 impl LoaderOppsBuf {
     /// The operating-point table the phandle property `table` names, read as stock reads it
-    /// (`m5_loader_opps`).
-    fn read(dev: *mut bindings::device, table: &CStr) -> kernel::error::Result<Self> {
-        let mut buf = Self {
-            n: 0,
-            hz: [0; LOADER_OPPS_MAX],
-            core_uv: [[0; M5_PERF_TABLES]; LOADER_OPPS_MAX],
-            sram_uv: [[0; M5_PERF_TABLES]; LOADER_OPPS_MAX],
-            cells: [0; LOADER_OPPS_MAX],
-            sram_cells: [0; LOADER_OPPS_MAX],
-        };
-        buf.n = shim::of_read_opp_cells(
+    /// (`m5_loader_opps`). Heap-allocated so callers stay within the kernel stack budget.
+    fn read(dev: *mut bindings::device, table: &CStr) -> kernel::error::Result<KBox<Self>> {
+        let mut buf = KBox::init(
+            init!(Self {
+                n: 0,
+                hz: [0; LOADER_OPPS_MAX],
+                core_uv: [[0; M5_PERF_TABLES]; LOADER_OPPS_MAX],
+                sram_uv: [[0; M5_PERF_TABLES]; LOADER_OPPS_MAX],
+                cells: [0; LOADER_OPPS_MAX],
+                sram_cells: [0; LOADER_OPPS_MAX],
+            }),
+            GFP_KERNEL,
+        )?;
+        let b = &mut *buf;
+        b.n = shim::of_read_opp_cells(
             dev,
             table,
-            &mut buf.hz,
-            &mut buf.core_uv,
-            &mut buf.sram_uv,
-            &mut buf.cells,
-            &mut buf.sram_cells,
+            &mut b.hz,
+            &mut b.core_uv,
+            &mut b.sram_uv,
+            &mut b.cells,
+            &mut b.sram_cells,
         )?;
         Ok(buf)
     }
@@ -3894,29 +4083,31 @@ impl OppTable {
     /// the voltages the loader read from this part's ADT into the DT operating points, when
     /// every state and cell of both domains checks out (stock `g17/initdata/m5.rs:43-89`
     /// `m5_perf_rows`, `m5_loader_perf_rows`).
+    #[inline(never)]
     pub(crate) fn load_m5_rows(&mut self, dev: *mut bindings::device, board: &M5Board) {
         let Some(table) = board.perf_states else {
             return;
         };
-        let board_rows = |why| M5PerfRows {
-            states: *table,
-            aux: board.aux_perf_states.copied(),
-            loader: Err(why),
+        let Some(mut out) = M5PerfRows::boxed_board_rows(board, table, LoaderOppError::NotFilled)
+        else {
+            return;
         };
         let main = match LoaderOppsBuf::read(dev, c"operating-points-v2") {
             Ok(main) => main,
             Err(e) if e == ENODEV => {
-                self.m5_rows = Some(board_rows(LoaderOppError::NotFilled));
+                out.loader = Err(LoaderOppError::NotFilled);
+                self.m5_rows = Some(out);
                 return;
             }
             Err(_) => {
-                self.m5_rows = Some(board_rows(LoaderOppError::Shape));
+                out.loader = Err(LoaderOppError::Shape);
+                self.m5_rows = Some(out);
                 return;
             }
         };
         /* The AFR domain's table, which the CS domain's must equal (the HW data has one table
          * for both), and their SRAM floor. */
-        let aux = (|| -> Result<Option<(LoaderOppsBuf, u32)>, LoaderOppError> {
+        let aux = (|| -> Result<Option<(KBox<LoaderOppsBuf>, u32)>, LoaderOppError> {
             let afr = match LoaderOppsBuf::read(dev, c"apple,afr-opp") {
                 Ok(afr) => afr,
                 Err(e) if e == ENODEV => return Ok(None),
@@ -3938,16 +4129,16 @@ impl OppTable {
             }
             Ok(Some((afr, floor[0])))
         })();
-        let rows = match aux {
-            Ok(aux) => M5PerfRows::with_loader_voltages(
+        match aux {
+            Ok(aux) => out.apply_loader_voltages(
                 board,
                 table,
                 main.opps(),
                 aux.as_ref().map(|(afr, floor)| (afr.opps(), *floor)),
             ),
-            Err(why) => board_rows(why),
-        };
-        self.m5_rows = Some(rows);
+            Err(why) => out.loader = Err(why),
+        }
+        self.m5_rows = Some(out);
     }
 
     /// Core and SRAM mV for Classic MAIN voltage lane `lane` at firmware row `row`:
@@ -3964,15 +4155,64 @@ impl OppTable {
 
     /// Load mandatory v2 loader calibration for T6040 (26B123), failing closed on any missing or
     /// invalid property.
+    #[inline(never)]
     pub(crate) fn load_t6040_calibration(
         &mut self,
         dev: *mut bindings::device,
         topo: &Topology,
     ) -> Result<(), kernel::error::Error> {
-        self.t6040_cal = Some(T6040Calibration::load(dev, topo)?);
+        self.t6040_cal = Some(T6040Calibration::load_boxed(dev, topo)?);
         Ok(())
     }
 
+    #[inline(never)]
+    pub(crate) fn load_for_spec_boxed(
+        dev: *mut bindings::device,
+        spec: &ChipSpec,
+        sram_floor_mv: u32,
+    ) -> kernel::error::Result<KBox<Self>> {
+        let mut opp = KBox::init(
+            init!(Self {
+                count: 0,
+                lanes: 1,
+                tables: 1,
+                freq_mhz: [0; MAX_OPPS],
+                main_aux_freq_mhz: [0; MAX_OPPS],
+                volt_mv: [0; MAX_OPPS],
+                sram_mv: [0; MAX_OPPS],
+                volt1_mv: [0; MAX_OPPS],
+                sram1_mv: [0; MAX_OPPS],
+                cluster_volt_mv: [[0; MAX_OPPS]; MAX_CLASSIC_CLUSTERS],
+                cluster_sram_mv: [[0; MAX_OPPS]; MAX_CLASSIC_CLUSTERS],
+                aux_count: 0,
+                aux_lanes: 1,
+                aux_sram_floor_mv: 0,
+                aux_freq_mhz: [0; 16],
+                aux_volt0_mv: [0; 16],
+                aux_volt1_mv: [0; 16],
+                cs_dies: 0,
+                cs_count: 0,
+                cs_sram_floor_mv: [0; 2],
+                cs_freq_mhz: [0; 16],
+                cs_volt_mv: [[0; 16]; 2],
+                afr_dies: 0,
+                afr_count: 0,
+                afr_sram_floor_mv: [0; 2],
+                afr_freq_mhz: [0; 16],
+                afr_volt_mv: [[0; 16]; 2],
+                memory_controllers: 0,
+                power_sample_clks: 0,
+                avg_power_filter_tc_ms: 0,
+                m5_rows: None,
+                t6040_cal: None,
+            }),
+            GFP_KERNEL,
+        )?;
+        opp.populate(dev, spec.has_flag(CHIP_F_ADT_OPPS), sram_floor_mv);
+        Ok(opp)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn load_for_spec(
         dev: *mut bindings::device,
         spec: &ChipSpec,
@@ -3982,10 +4222,6 @@ impl OppTable {
     }
 
     pub(crate) fn load(dev: *mut bindings::device, is_classic: bool, sram_floor_mv: u32) -> Self {
-        const DEF_FREQ: [u32; 9] = [0, 338, 444, 618, 796, 924, 1056, 1200, 1380];
-        const DEF_VOLT: [u32; 9] = [600, 600, 620, 650, 690, 730, 780, 840, 900];
-        const DEF_SRAM: [u32; 9] = [720, 720, 720, 720, 720, 750, 800, 860, 920];
-
         let mut opp = Self {
             count: 0,
             lanes: 1,
@@ -4020,51 +4256,71 @@ impl OppTable {
             m5_rows: None,
             t6040_cal: None,
         };
+        opp.populate(dev, is_classic, sram_floor_mv);
+        opp
+    }
+
+    #[inline(never)]
+    fn load_classic_adt(&mut self) -> bool {
+        let Ok(mut adt) = KBox::init(pin_init::zeroed::<shim::AdtGpuClassic>(), GFP_KERNEL) else {
+            return false;
+        };
+        if !shim::adt_read_gpu_classic_into(&mut adt) {
+            return false;
+        }
+        if adt.tables > 1 && adt.rows > 11 {
+            return false;
+        }
+        let n = (adt.rows as usize).min(11).min(MAX_OPPS);
+        let tables = (adt.tables as usize).clamp(1, MAX_CLASSIC_CLUSTERS);
+        self.tables = tables;
+        for i in 0..n {
+            self.freq_mhz[i] = adt.freq_mhz[i];
+            self.main_aux_freq_mhz[i] = adt.aux_freq_mhz[i];
+            for t in 0..tables {
+                let v = adt.volt_mv[t][i].clamp(100, 1100);
+                let s = adt.sram_mv[t][i].max(v).min(1100);
+                self.cluster_volt_mv[t][i] = v;
+                self.cluster_sram_mv[t][i] = s;
+            }
+            self.volt_mv[i] = self.cluster_volt_mv[0][i];
+            self.sram_mv[i] = self.cluster_sram_mv[0][i];
+            self.volt1_mv[i] = self.cluster_volt_mv[if tables > 1 { 1 } else { 0 }][i];
+            self.sram1_mv[i] = self.cluster_sram_mv[if tables > 1 { 1 } else { 0 }][i];
+        }
+        if (1..=2).contains(&adt.cs_dies) && (2..=16).contains(&adt.cs_count) {
+            self.cs_dies = adt.cs_dies as usize;
+            self.cs_count = adt.cs_count as usize;
+            self.cs_sram_floor_mv = adt.cs_sram_floor_mv;
+            self.cs_freq_mhz = adt.cs_freq_mhz;
+            self.cs_volt_mv = adt.cs_volt_mv;
+        }
+        if (1..=2).contains(&adt.afr_dies) && (2..=16).contains(&adt.afr_count) {
+            self.afr_dies = adt.afr_dies as usize;
+            self.afr_count = adt.afr_count as usize;
+            self.afr_sram_floor_mv = adt.afr_sram_floor_mv;
+            self.afr_freq_mhz = adt.afr_freq_mhz;
+            self.afr_volt_mv = adt.afr_volt_mv;
+        }
+        self.memory_controllers = adt.memory_controllers;
+        self.power_sample_clks = adt.power_sample_clks;
+        self.avg_power_filter_tc_ms = adt.avg_power_filter_tc_ms;
+        self.count = n;
+        true
+    }
+
+    #[inline(never)]
+    fn populate(&mut self, dev: *mut bindings::device, is_classic: bool, sram_floor_mv: u32) {
+        const DEF_FREQ: [u32; 9] = [0, 338, 444, 618, 796, 924, 1056, 1200, 1380];
+        const DEF_VOLT: [u32; 9] = [600, 600, 620, 650, 690, 730, 780, 840, 900];
+        const DEF_SRAM: [u32; 9] = [720, 720, 720, 720, 720, 750, 800, 860, 920];
+        let opp = self;
 
         /* Classic 27.2 (G15/G16): prefer preserved bootloader ADT `/arm-io/sgx` first so
          * equal-voltage (aux, main) pairs (14->9 rows on G15S/G15C, 16->10/11 rows on G16G)
          * and per-cluster voltages, CS/AFR tables and MCC count are decoded directly. */
-        if is_classic {
-            if let Some(adt) = shim::adt_read_gpu_classic() {
-                if adt.tables <= 1 || adt.rows <= 11 {
-                    let n = (adt.rows as usize).min(11).min(MAX_OPPS);
-                    let tables = (adt.tables as usize).clamp(1, MAX_CLASSIC_CLUSTERS);
-                    opp.tables = tables;
-                    for i in 0..n {
-                        opp.freq_mhz[i] = adt.freq_mhz[i];
-                        opp.main_aux_freq_mhz[i] = adt.aux_freq_mhz[i];
-                        for t in 0..tables {
-                            let v = adt.volt_mv[t][i].clamp(100, 1100);
-                            let s = adt.sram_mv[t][i].max(v).min(1100);
-                            opp.cluster_volt_mv[t][i] = v;
-                            opp.cluster_sram_mv[t][i] = s;
-                        }
-                        opp.volt_mv[i] = opp.cluster_volt_mv[0][i];
-                        opp.sram_mv[i] = opp.cluster_sram_mv[0][i];
-                        opp.volt1_mv[i] = opp.cluster_volt_mv[if tables > 1 { 1 } else { 0 }][i];
-                        opp.sram1_mv[i] = opp.cluster_sram_mv[if tables > 1 { 1 } else { 0 }][i];
-                    }
-                    if (1..=2).contains(&adt.cs_dies) && (2..=16).contains(&adt.cs_count) {
-                        opp.cs_dies = adt.cs_dies as usize;
-                        opp.cs_count = adt.cs_count as usize;
-                        opp.cs_sram_floor_mv = adt.cs_sram_floor_mv;
-                        opp.cs_freq_mhz = adt.cs_freq_mhz;
-                        opp.cs_volt_mv = adt.cs_volt_mv;
-                    }
-                    if (1..=2).contains(&adt.afr_dies) && (2..=16).contains(&adt.afr_count) {
-                        opp.afr_dies = adt.afr_dies as usize;
-                        opp.afr_count = adt.afr_count as usize;
-                        opp.afr_sram_floor_mv = adt.afr_sram_floor_mv;
-                        opp.afr_freq_mhz = adt.afr_freq_mhz;
-                        opp.afr_volt_mv = adt.afr_volt_mv;
-                    }
-                    opp.memory_controllers = adt.memory_controllers;
-                    opp.power_sample_clks = adt.power_sample_clks;
-                    opp.avg_power_filter_tc_ms = adt.avg_power_filter_tc_ms;
-                    opp.count = n;
-                    return opp;
-                }
-            }
+        if is_classic && opp.load_classic_adt() {
+            return;
         }
 
         let (aux_n, aux_lanes, aux_floor) = shim::of_read_aux_opps(
@@ -4107,7 +4363,7 @@ impl OppTable {
                     opp.sram1_mv[i] = raw_s1[i].max(opp.volt1_mv[i]).max(sram_floor_mv).min(1100);
                 }
                 opp.count = n;
-                return opp;
+                return;
             }
 
             /* Otherwise prepend state 0 (off) and sort active states ascending */
@@ -4154,7 +4410,7 @@ impl OppTable {
                         .max(opp.sram1_mv[i - 1]);
                 }
                 opp.count = n;
-                return opp;
+                return;
             }
         }
 
@@ -4175,7 +4431,7 @@ impl OppTable {
                 opp.sram1_mv[i] = opp.sram_mv[i];
             }
             opp.count = n;
-            return opp;
+            return;
         }
 
         opp.count = DEF_FREQ.len();
@@ -4186,7 +4442,6 @@ impl OppTable {
             opp.volt1_mv[i] = DEF_VOLT[i];
             opp.sram1_mv[i] = DEF_SRAM[i].max(sram_floor_mv);
         }
-        opp
     }
 
     /// Derive Classic power-sampling wire parameters `(power_sample_clks, power_sample_us,

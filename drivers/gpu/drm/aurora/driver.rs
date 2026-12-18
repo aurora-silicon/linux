@@ -562,10 +562,10 @@ impl platform::Driver for AuroraPlatformDriver {
             } else {
                 720
             };
-            let mut opp = OppTable::load_for_spec(raw_dev, spec, sram_floor_mv);
+            let mut opp = OppTable::load_for_spec_boxed(raw_dev, spec, sram_floor_mv)?;
             if let Some(board) = spec.m5 {
                 opp.load_m5_rows(raw_dev, board);
-                match opp.m5_rows.map(|r| r.loader) {
+                match opp.m5_rows.as_ref().map(|r| r.loader) {
                     Some(Ok(changed)) => dev_dbg!(
                         dev,
                         "Aurora GPU: voltages from the boot loader's ADT tables: {} states differ from board {}'s\n",
@@ -610,7 +610,7 @@ impl platform::Driver for AuroraPlatformDriver {
                         e
                     );
                 })?;
-                if let Some(cal) = opp.t6040_cal {
+                if let Some(ref cal) = opp.t6040_cal {
                     dev_info!(
                         dev,
                         "Aurora GPU: T604x v2 loader calibration loaded (clusters={}, max_power={} mW, core_mask={:#x}, cs={}, afr={})\n",

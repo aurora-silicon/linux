@@ -326,6 +326,16 @@ impl DecodedCmd {
         self.compute_ray.traces() || self.render_ray.iter().any(rt::StageRay::enabled)
     }
 
+    #[inline(never)]
+    pub(crate) fn new_boxed() -> Result<KBox<Self>> {
+        KBox::new(Self::zeroed(), GFP_KERNEL).map_err(Into::into)
+    }
+
+    #[inline(never)]
+    pub(crate) fn push_into_capacity(dst: &mut KVec<Self>, src: &Self) -> Result {
+        dst.push_within_capacity(src.clone()).map_err(|_| ENOMEM)
+    }
+
     pub(crate) fn zeroed() -> Self {
         // SAFETY: all UAPI structs, `ComputePlan` and the remaining fields are plain-old-data
         // integers and booleans, for which zero is valid.
@@ -799,6 +809,27 @@ pub(crate) fn barrier_bits(cmd: &DecodedCmd) -> u8 {
     (ta | frag) | ta << 2 | frag << 4
 }
 
+#[inline(never)]
+pub(crate) fn read_next_into(
+    ring_data: RingView,
+    ring_mask: u32,
+    cons: &mut u32,
+    prod: u32,
+    pkt_buf: &mut [u8],
+    limits: &RenderLimits,
+    resources: Option<&PlanResources<'_>>,
+    out: &mut DecodedCmd,
+) -> Result<Option<bool>> {
+    match read_next(ring_data, ring_mask, cons, prod, pkt_buf, limits, resources)? {
+        Some((cmd, is_nop)) => {
+            *out = cmd;
+            Ok(Some(is_nop))
+        }
+        None => Ok(None),
+    }
+}
+
+#[inline(never)]
 pub(crate) fn read_next(
     ring_data: RingView,
     ring_mask: u32,

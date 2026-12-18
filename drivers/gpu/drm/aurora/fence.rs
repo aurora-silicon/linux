@@ -867,6 +867,15 @@ unsafe impl Sync for StampSlot {}
 unsafe impl Send for StampSlot {}
 
 impl StampSlot {
+    #[inline(never)]
+    pub(crate) fn new_arc_with_base(
+        qid: u32,
+        base_stamp: u64,
+        vm_status_ptr: *mut uapi::drm_aurora_vm_status_page,
+    ) -> Result<Arc<Self>> {
+        Arc::pin_init(Self::new_with_base(qid, base_stamp, vm_status_ptr), GFP_KERNEL)
+    }
+
     pub(crate) fn new(
         qid: u32,
         vm_status_ptr: *mut uapi::drm_aurora_vm_status_page,
@@ -1822,177 +1831,193 @@ impl StampSlot {
     fn retire_to(
         &self, hw_stamp: Option<u64>, gpu_ts: u64, on_pass: &mut dyn FnMut(u64, u64),
     ) -> u32 {
-        let mut retired = 0u32;
-        let mut newest = 0u64;
-        let mut executed = 0u64;
-        let retired_hw: u64;
+        const RETIRE_BATCH: usize = 8;
         let trace_on = shim::trace_complete_enabled();
-        let mut to_signal: [Option<Fence>; STAMP_RING_SIZE] = [const { None }; STAMP_RING_SIZE];
-        let mut to_trace: [(u64, u64, u64); STAMP_RING_SIZE] = [(0, 0, 0); STAMP_RING_SIZE];
+        let mut total_retired = 0u32;
+        let mut apply_hw = hw_stamp;
 
-        {
-            let mut g = self.inner.lock();
-            if let Some(hw) = hw_stamp {
-                let delta = (hw as u32).wrapping_sub(g.retired_stamp as u32) & 0x00ff_ffff;
-                if delta != 0 && delta < 0x0080_0000 {
-                    g.retired_stamp = g.retired_stamp.wrapping_add(u64::from(delta));
-                }
-            }
+        loop {
+            let mut retired = 0u32;
+            let mut newest = 0u64;
+            let mut executed = 0u64;
+            let retired_hw: u64;
+            let mut more = false;
+            let mut to_signal: [Option<Fence>; RETIRE_BATCH] = [const { None }; RETIRE_BATCH];
+            let mut to_trace: [(u64, u64, u64); RETIRE_BATCH] = [(0, 0, 0); RETIRE_BATCH];
 
-            while g.tail != g.head {
-                let idx = g.tail & STAMP_RING_MASK;
-                let stamp = g.ring[idx].stamp_value;
-                let e = &g.ring[idx];
-                if e.failed.is_none() && stamp > g.retired_stamp {
-                    break;
-                }
-                if e.failed.is_none()
-                    && e.unstarted_at_restart
-                    && !e.released
-                    && !g.worker.is_null()
-                {
-                    // SAFETY: a set `worker` is its queue's live backlog, cleared under this lock
-                    unsafe { shim::backlog_kick_raw(g.worker) };
-                    break;
-                }
-                let mut failed = g.ring[idx].failed.take();
-                let fw_times = g.ring[idx].fw_times;
-                let words = if failed.is_none() { fw_times.words() } else { None };
-                let mut ticks = words.filter(|t| fw_times.valid(t));
-                if fw_times.unexecuted(ticks.as_ref())
-                    || (failed.is_none() && ticks.is_none() && g.ring[idx].unstarted_at_restart)
-                {
-                    failed = Some(ENODATA);
-                    ticks = None;
-                }
-                if failed.is_none() && ticks.is_none() && g.ring[idx].restart_suspect {
-                    failed = Some(ECANCELED);
-                }
-                if failed.is_none()
-                    && g.ring[idx]
-                        .producers
-                        .iter()
-                        .flatten()
-                        .any(|p| shim::fence_error(p.raw()) < 0)
-                {
-                    failed = Some(ECANCELED);
-                    ticks = None;
-                }
-                if stamp > g.retired_stamp {
-                    g.retired_stamp = stamp;
-                }
-                if failed.is_some() {
-                    g.failed_unsettled = stamp;
-                } else if g.failed_unsettled != 0 && stamp > g.failed_unsettled {
-                    self.settled_unfinished.fetch_max(g.failed_unsettled, Ordering::AcqRel);
-                    g.failed_unsettled = 0;
-                }
-                let is_compute = g.ring[idx].is_compute;
-                let run = self.heavy_run.load(Ordering::Relaxed);
-                let run = match (is_compute, ticks.as_ref(), words.as_ref()) {
-                    (true, Some(t), _) => Some(heavy_run(run, t[0], t[1])),
-                    (false, _, Some(t)) if failed.is_none() => {
-                        Some(render_heavy_run(run, t[0], t[3]))
-                    }
-                    _ => None,
-                };
-                if let Some(run) = run {
-                    self.heavy_run.store(run, Ordering::Relaxed);
-                }
-                let inner = &mut *g;
-                if let (Some(t), Some(usage)) = (words.as_ref(), inner.usage.as_ref()) {
-                    if failed.is_none() {
-                        usage.charge(is_compute, t, &mut inner.covered);
+            {
+                let mut g = self.inner.lock();
+                if let Some(hw) = apply_hw.take() {
+                    let delta = (hw as u32).wrapping_sub(g.retired_stamp as u32) & 0x00ff_ffff;
+                    if delta != 0 && delta < 0x0080_0000 {
+                        g.retired_stamp = g.retired_stamp.wrapping_add(u64::from(delta));
                     }
                 }
-                if failed.is_none() {
-                    let pass = match (is_compute, ticks.as_ref(), words.as_ref()) {
-                        (true, Some(t), _) if t[0] != 0 && t[1] > t[0] => Some((t[0], t[1])),
-                        (false, _, Some(t)) if t[0] != 0 && t[3] > t[0] => Some((t[0], t[3])),
-                        (false, _, Some(t)) if t[2] != 0 && t[3] > t[2] => Some((t[2], t[3])),
+
+                while g.tail != g.head {
+                    if retired as usize == RETIRE_BATCH {
+                        more = true;
+                        break;
+                    }
+                    let idx = g.tail & STAMP_RING_MASK;
+                    let stamp = g.ring[idx].stamp_value;
+                    let e = &g.ring[idx];
+                    if e.failed.is_none() && stamp > g.retired_stamp {
+                        break;
+                    }
+                    if e.failed.is_none()
+                        && e.unstarted_at_restart
+                        && !e.released
+                        && !g.worker.is_null()
+                    {
+                        // SAFETY: a set `worker` is its queue's live backlog, cleared under
+                        // this lock.
+                        unsafe { shim::backlog_kick_raw(g.worker) };
+                        break;
+                    }
+                    let mut failed = g.ring[idx].failed.take();
+                    let fw_times = g.ring[idx].fw_times;
+                    let words = if failed.is_none() { fw_times.words() } else { None };
+                    let mut ticks = words.filter(|t| fw_times.valid(t));
+                    if fw_times.unexecuted(ticks.as_ref())
+                        || (failed.is_none() && ticks.is_none() && g.ring[idx].unstarted_at_restart)
+                    {
+                        failed = Some(ENODATA);
+                        ticks = None;
+                    }
+                    if failed.is_none() && ticks.is_none() && g.ring[idx].restart_suspect {
+                        failed = Some(ECANCELED);
+                    }
+                    if failed.is_none()
+                        && g.ring[idx]
+                            .producers
+                            .iter()
+                            .flatten()
+                            .any(|p| shim::fence_error(p.raw()) < 0)
+                    {
+                        failed = Some(ECANCELED);
+                        ticks = None;
+                    }
+                    if stamp > g.retired_stamp {
+                        g.retired_stamp = stamp;
+                    }
+                    if failed.is_some() {
+                        g.failed_unsettled = stamp;
+                    } else if g.failed_unsettled != 0 && stamp > g.failed_unsettled {
+                        self.settled_unfinished.fetch_max(g.failed_unsettled, Ordering::AcqRel);
+                        g.failed_unsettled = 0;
+                    }
+                    let is_compute = g.ring[idx].is_compute;
+                    let run = self.heavy_run.load(Ordering::Relaxed);
+                    let run = match (is_compute, ticks.as_ref(), words.as_ref()) {
+                        (true, Some(t), _) => Some(heavy_run(run, t[0], t[1])),
+                        (false, _, Some(t)) if failed.is_none() => {
+                            Some(render_heavy_run(run, t[0], t[3]))
+                        }
                         _ => None,
                     };
-                    if let Some((start, end)) = pass {
-                        on_pass(start, end);
+                    if let Some(run) = run {
+                        self.heavy_run.store(run, Ordering::Relaxed);
                     }
-                }
-                if failed.is_none()
-                    && inner.ring[idx].kick != 0
-                    && matches!(
-                        inner.ring[idx].fw_times,
-                        FwTimes::M5Compute([0, _]) | FwTimes::G17pCompute([0, _])
-                    )
-                {
-                    let at = inner.late_next % LATE_KICKS;
-                    inner.late_kicks[at] = inner.ring[idx].kick & 0xff_ffff_ffff;
-                    inner.late_next = inner.late_next.wrapping_add(1);
-                }
-                if let Some(ts_node) = g.ring[idx].timestamps.take() {
-                    if failed.is_none() {
-                        let ts_val = shim::counter_to_ns(gpu_ts, shim::timer_freq());
-                        let ns = fw_times.user_ns(words.as_ref(), ts_val);
-                        for tw in ts_node.writes.iter() {
-                            tw.write_hardirq(ns[tw.which]);
+                    let inner = &mut *g;
+                    if let (Some(t), Some(usage)) = (words.as_ref(), inner.usage.as_ref()) {
+                        if failed.is_none() {
+                            usage.charge(is_compute, t, &mut inner.covered);
                         }
                     }
-                    g.retired_ts.push(ts_node);
-                }
-                let fence = g.ring[idx].fence.take();
-                if let (Some(f), Some(err)) = (fence.as_ref(), failed) {
-                    f.set_error(err);
-                }
-                if trace_on {
-                    let (gs, ge) = match (is_compute, words.as_ref()) {
-                        (true, Some(t)) => (t[0], t[1]),
-                        (false, Some(t)) => (t[0], t[3]),
-                        _ => (0, 0),
-                    };
-                    if let Some(slot) = to_trace.get_mut(retired as usize) {
-                        *slot = (stamp, gs, ge);
+                    if failed.is_none() {
+                        let pass = match (is_compute, ticks.as_ref(), words.as_ref()) {
+                            (true, Some(t), _) if t[0] != 0 && t[1] > t[0] => Some((t[0], t[1])),
+                            (false, _, Some(t)) if t[0] != 0 && t[3] > t[0] => Some((t[0], t[3])),
+                            (false, _, Some(t)) if t[2] != 0 && t[3] > t[2] => Some((t[2], t[3])),
+                            _ => None,
+                        };
+                        if let Some((start, end)) = pass {
+                            on_pass(start, end);
+                        }
                     }
+                    if failed.is_none()
+                        && inner.ring[idx].kick != 0
+                        && matches!(
+                            inner.ring[idx].fw_times,
+                            FwTimes::M5Compute([0, _]) | FwTimes::G17pCompute([0, _])
+                        )
+                    {
+                        let at = inner.late_next % LATE_KICKS;
+                        inner.late_kicks[at] = inner.ring[idx].kick & 0xff_ffff_ffff;
+                        inner.late_next = inner.late_next.wrapping_add(1);
+                    }
+                    if let Some(ts_node) = g.ring[idx].timestamps.take() {
+                        if failed.is_none() {
+                            let ts_val = shim::counter_to_ns(gpu_ts, shim::timer_freq());
+                            let ns = fw_times.user_ns(words.as_ref(), ts_val);
+                            for tw in ts_node.writes.iter() {
+                                tw.write_hardirq(ns[tw.which]);
+                            }
+                        }
+                        g.retired_ts.push(ts_node);
+                    }
+                    let fence = g.ring[idx].fence.take();
+                    if let (Some(f), Some(err)) = (fence.as_ref(), failed) {
+                        f.set_error(err);
+                    }
+                    if trace_on {
+                        let (gs, ge) = match (is_compute, words.as_ref()) {
+                            (true, Some(t)) => (t[0], t[1]),
+                            (false, Some(t)) => (t[0], t[3]),
+                            _ => (0, 0),
+                        };
+                        if let Some(slot) = to_trace.get_mut(retired as usize) {
+                            *slot = (stamp, gs, ge);
+                        }
+                    }
+                    to_signal[retired as usize] = fence;
+                    newest = newest.max(g.ring[idx].published);
+                    if failed.is_none() {
+                        executed = executed.max(g.ring[idx].published);
+                    }
+                    g.ring[idx].unstarted_at_restart = false;
+                    g.leaves(idx);
+                    g.tail = g.tail.wrapping_add(1);
+                    retired += 1;
                 }
-                to_signal[retired as usize] = fence;
-                newest = newest.max(g.ring[idx].published);
-                if failed.is_none() {
-                    executed = executed.max(g.ring[idx].published);
+                if !more && g.held_qos_len != 0 {
+                    let retired = g.retired_stamp;
+                    g.complete_held_qos(Some(retired));
                 }
-                g.ring[idx].unstarted_at_restart = false;
-                g.leaves(idx);
-                g.tail = g.tail.wrapping_add(1);
-                retired += 1;
+                retired_hw = g.retired_stamp;
+                if !more && g.held_traversal != 0 && g.held_traversal <= g.retired_stamp {
+                    g.held_traversal = 0;
+                }
+                self.retired_mirror.store(g.retired_stamp, Ordering::Release);
+                if retired != 0 && !more && g.watch && !g.worker.is_null() {
+                    // SAFETY: a set `worker` is its queue's live backlog, cleared under this lock
+                    unsafe { shim::backlog_kick_raw(g.worker) };
+                }
+                if retired != 0 {
+                    let now = now_ns();
+                    let since = if g.head == g.tail { 0 } else { now };
+                    self.progress_ns.store(since, Ordering::Relaxed);
+                    self.newest_retired.fetch_max(newest, Ordering::Relaxed);
+                    self.newest_executed.fetch_max(executed, Ordering::Release);
+                    self.retired_at_ns.store(now, Ordering::Relaxed);
+                }
             }
-            if g.held_qos_len != 0 {
-                let upto = g.retired_stamp;
-                g.complete_held_qos(Some(upto));
+
+            if trace_on && retired != 0 {
+                let n = retired as usize;
+                for (f, &(stamp, gs, ge)) in to_signal.iter().take(n).zip(to_trace.iter().take(n)) {
+                    shim::trace_complete(self.qid, stamp, retired_hw, gs, ge, f.as_ref());
+                }
             }
-            retired_hw = g.retired_stamp;
-            if g.held_traversal != 0 && g.held_traversal <= g.retired_stamp {
-                g.held_traversal = 0;
-            }
-            self.retired_mirror.store(g.retired_stamp, Ordering::Release);
-            if retired != 0 && g.watch && !g.worker.is_null() {
-                // SAFETY: a set `worker` is its queue's live backlog, cleared under this lock
-                unsafe { shim::backlog_kick_raw(g.worker) };
-            }
-            if retired != 0 {
-                let now = now_ns();
-                let since = if g.head == g.tail { 0 } else { now };
-                self.progress_ns.store(since, Ordering::Relaxed);
-                self.newest_retired.fetch_max(newest, Ordering::Relaxed);
-                self.newest_executed.fetch_max(executed, Ordering::Release);
-                self.retired_at_ns.store(now, Ordering::Relaxed);
+
+            shim::signal_draining(&mut to_signal[..retired as usize]);
+            total_retired += retired;
+            if !more {
+                break;
             }
         }
-
-        if trace_on && retired != 0 {
-            let n = retired as usize;
-            for (f, &(stamp, gs, ge)) in to_signal.iter().take(n).zip(to_trace.iter().take(n)) {
-                shim::trace_complete(self.qid, stamp, retired_hw, gs, ge, f.as_ref());
-            }
-        }
-
-        shim::signal_draining(&mut to_signal[..retired as usize]);
-        retired
+        total_retired
     }
 
     pub(crate) fn abort_all(&self, err: Error) {

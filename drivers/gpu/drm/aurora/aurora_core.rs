@@ -9289,27 +9289,18 @@ mod tests {
         /* Fabric validation accepts full 4-cluster + CS/AFR + 8-MCC + power sampling ADT and
          * rejects missing/invalid tables, row overflows, or absent/too-short power sampling. */
         assert!(initdata::validate_classic_fabric(spec, &opp, 40));
-        let mut bad = opp;
-        bad.tables = 1;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 40));
-        bad = opp;
-        bad.count = 12;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 40));
-        bad = opp;
-        bad.cs_count = 0;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 40));
-        bad = opp;
-        bad.memory_controllers = 6;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 40));
-        bad = opp;
-        bad.power_sample_clks = 0;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 40));
-        bad = opp;
-        bad.avg_power_filter_tc_ms = 0;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 40));
-        bad = opp;
-        bad.avg_power_filter_tc_ms = 10;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 40));
+        let mut check_bad = |mutate: fn(&mut chip::OppTable), restore: fn(&mut chip::OppTable)| {
+            mutate(&mut opp);
+            assert!(!initdata::validate_classic_fabric(spec, &opp, 40));
+            restore(&mut opp);
+        };
+        check_bad(|o| o.tables = 1, |o| o.tables = 4);
+        check_bad(|o| o.count = 12, |o| o.count = 9);
+        check_bad(|o| o.cs_count = 0, |o| o.cs_count = 4);
+        check_bad(|o| o.memory_controllers = 6, |o| o.memory_controllers = 8);
+        check_bad(|o| o.power_sample_clks = 0, |o| o.power_sample_clks = 240_000);
+        check_bad(|o| o.avg_power_filter_tc_ms = 0, |o| o.avg_power_filter_tc_ms = 200);
+        check_bad(|o| o.avg_power_filter_tc_ms = 10, |o| o.avg_power_filter_tc_ms = 200);
 
         let rd32 = |b: &[u8], off: usize| -> u32 {
             u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
@@ -9650,11 +9641,12 @@ mod tests {
 
         /* Six-channel G15C accepts 6 MCCs and refuses T6031's 8 MCCs. */
         assert!(initdata::validate_classic_fabric(spec, &opp, 30));
-        let mut bad = opp;
-        bad.memory_controllers = 8;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 30));
-        bad.memory_controllers = 0;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 30));
+        let saved_mccs = opp.memory_controllers;
+        opp.memory_controllers = 8;
+        assert!(!initdata::validate_classic_fabric(spec, &opp, 30));
+        opp.memory_controllers = 0;
+        assert!(!initdata::validate_classic_fabric(spec, &opp, 30));
+        opp.memory_controllers = saved_mccs;
 
         let rd32 = |b: &[u8], off: usize| -> u32 {
             u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
@@ -9837,18 +9829,15 @@ mod tests {
         /* Dual-die fabric requires 8 voltage tables, 2-die CS/AFR tables, and 16 MCCs. */
         assert!(initdata::validate_classic_fabric(spec, &opp, 80));
         assert!(initdata::validate_classic_fabric(spec, &opp, 60));
-        let mut bad = opp;
-        bad.tables = 4;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 80));
-        bad = opp;
-        bad.cs_dies = 1;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 80));
-        bad = opp;
-        bad.afr_dies = 1;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 80));
-        bad = opp;
-        bad.memory_controllers = 8;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 80));
+        let mut check_bad = |mutate: fn(&mut chip::OppTable), restore: fn(&mut chip::OppTable)| {
+            mutate(&mut opp);
+            assert!(!initdata::validate_classic_fabric(spec, &opp, 80));
+            restore(&mut opp);
+        };
+        check_bad(|o| o.tables = 4, |o| o.tables = 8);
+        check_bad(|o| o.cs_dies = 1, |o| o.cs_dies = 2);
+        check_bad(|o| o.afr_dies = 1, |o| o.afr_dies = 2);
+        check_bad(|o| o.memory_controllers = 8, |o| o.memory_controllers = 16);
 
         /* Verify dual-die MMIO instances on slots 1, 3, 13, and 18. */
         let find_win = |slot: u8| {
@@ -10704,7 +10693,7 @@ mod tests {
             let mut opp = chip::OppTable::load(core::ptr::null_mut(), false, 765);
             opp.count = 10;
             opp.lanes = 1;
-            opp.m5_rows = Some(*rows);
+            opp.m5_rows = KBox::new(*rows, GFP_KERNEL).ok();
             for i in 0..10usize {
                 opp.freq_mhz[i] = chip::J700_STATE_MHZ[i + 1];
                 opp.volt_mv[i] = 650 + (i as u32) * 35;

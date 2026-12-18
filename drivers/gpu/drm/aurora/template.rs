@@ -62,6 +62,7 @@ struct Key {
 }
 
 impl Key {
+    #[inline(never)]
     fn new(a: &SksmRenderArgs<'_>) -> Self {
         let SksmRenderArgs {
             pkt, usc_exec_base, context_id, context_generation, pb_slot, cluster_affinity,
@@ -283,6 +284,7 @@ fn put64_all(out: &mut [u8], offs: &[u16], value: u64) {
 }
 
 /// Write per-render fields of `a` into a pair's commands with stores only (WC-safe).
+#[inline(never)]
 fn patch_pair(
     is_m5: bool,
     ta_off: &TaOffsets,
@@ -538,6 +540,7 @@ impl TemplateSlot {
         *counter
     }
 
+    #[inline(never)]
     fn capture(&mut self, slot: usize, key: Key, tag: u64, slots: (KickSlots, KickSlots)) -> Path {
         let Some(v) = self.victim() else { return Path::Full };
         let ta_len = self.ta_len();
@@ -563,6 +566,7 @@ impl TemplateSlot {
         Path::Full
     }
 
+    #[inline(never)]
     fn encode_full(&mut self, a: &SksmRenderArgs<'_>) -> (KickSlots, KickSlots) {
         if self.is_m5 {
             cmd::encode_sksm_render_m5(&mut self.work_ta[..TA_BYTES], &mut self.work_fs, a)
@@ -572,6 +576,7 @@ impl TemplateSlot {
     }
 }
 
+#[inline(never)]
 pub(crate) fn encode(
     ta: &mut [u8; TA_BYTES],
     fs: &mut [u8; FRAGMENT_BYTES],
@@ -582,6 +587,7 @@ pub(crate) fn encode(
     encode_slice(&mut ta[..], fs, slot, a, tpl)
 }
 
+#[inline(never)]
 pub(crate) fn encode_g17p(
     ta: &mut [u8; G17P_TA_BYTES],
     fs: &mut [u8; FRAGMENT_BYTES],

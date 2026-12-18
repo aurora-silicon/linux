@@ -1096,8 +1096,8 @@ fn populate_m5_hwdata(
         put_u32(hw, m5_hw_reloc_for(0x25b4 + i * 4, insert), u32::MAX);
     }
 
-    let rows = opp.m5_rows.map(|r| r.states);
-    let aux_rows = opp.m5_rows.and_then(|r| r.aux);
+    let rows = opp.m5_rows.as_deref().map(|r| &r.states);
+    let aux_rows = opp.m5_rows.as_deref().and_then(|r| r.aux.as_ref());
     let has_aux = aux_rows.is_some() || opp.aux_count >= 2;
     let n_states: u32 = if board.perf_states.is_some() {
         board.perf_state_count

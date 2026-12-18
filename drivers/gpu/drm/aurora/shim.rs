@@ -779,10 +779,12 @@ pub(crate) struct PinnedPages {
 }
 
 impl PinnedPages {
+    #[inline(never)]
     pub(crate) fn new(dev: *mut bindings::device, size: usize) -> Result<Self> {
         Self::alloc(dev, size, MemMap::None)
     }
 
+    #[inline(never)]
     pub(crate) fn new_mapped(dev: *mut bindings::device, size: usize) -> Result<Self> {
         Self::alloc(dev, size, MemMap::WriteCombined)
     }
@@ -1561,16 +1563,14 @@ pub(crate) struct AdtGpuClassic {
     pub(crate) avg_power_filter_tc_ms: u32,
 }
 
+// SAFETY: `AdtGpuClassic` consists solely of integer fields and fixed integer arrays.
+unsafe impl pin_init::Zeroable for AdtGpuClassic {}
+
 #[inline]
-pub(crate) fn adt_read_gpu_classic() -> Option<AdtGpuClassic> {
-    let mut out = AdtGpuClassic::default();
+pub(crate) fn adt_read_gpu_classic_into(out: &mut AdtGpuClassic) -> bool {
     // SAFETY: `out` is a valid `#[repr(C)]` struct matching `struct aurora_adt_gpu_classic`.
-    let n = unsafe { aurora_shim_adt_read_gpu_classic(&mut out) };
-    if n >= 2 && out.tables >= 1 && out.tables <= 8 {
-        Some(out)
-    } else {
-        None
-    }
+    let n = unsafe { aurora_shim_adt_read_gpu_classic(out) };
+    n >= 2 && out.tables >= 1 && out.tables <= 8
 }
 
 #[inline]
