@@ -1478,18 +1478,31 @@ const _: () = {
 static LAST_J813_FRAGMENT: AtomicU64 = AtomicU64::new(0);
 
 /// How G17P queues with two render pairs place and order their renders (debugfs `cached_pool`),
-/// so that a trial shows the second pair takes renders and how often the pairs wait on each
-/// other.
+/// so that a trial shows the second pair takes renders and what the pairs wait on each other
+/// for. A wait counts only when the kick it names has not yet retired: one on finished work is
+/// not emitted at all.
 pub(crate) struct G17pPairStats {
     /// Renders published on each pair.
     pub(crate) kicks: [AtomicU64; RENDER_PAIRS_MAX],
     /// Renders of an independent burst placed on the less loaded pair.
     pub(crate) spread: AtomicU64,
-    /// Tiling kicks that waited for the other pair's fragment work (tiling prefix or an
-    /// overlapping attachment).
+    /// Tiling kicks that waited for the other pair's fragment work, either reason.
     pub(crate) ta_waits: AtomicU64,
     /// Fragment kicks that waited for the other pair's fragment work (fragment prefix).
     pub(crate) fs_waits: AtomicU64,
+    /// Tiling waits on the other pair's fragment kick through the tiling prefix.
+    pub(crate) ta_prefix: AtomicU64,
+    /// Tiling waits on the other pair's fragment kick for an overlapping attachment.
+    pub(crate) ta_overlap: AtomicU64,
+    /// Tiling waits on the other pair's tiling kick that keep tiling in queue order.
+    pub(crate) ta_order: AtomicU64,
+    /// Prefixes of the renders of two-pair queues, by stage: none, the previous render (or past
+    /// the start of the queue: every earlier render), or an exact earlier render.
+    pub(crate) prefix_none: AtomicU64,
+    pub(crate) prefix_ta_prev: AtomicU64,
+    pub(crate) prefix_ta_exact: AtomicU64,
+    pub(crate) prefix_frag_prev: AtomicU64,
+    pub(crate) prefix_frag_exact: AtomicU64,
     /// Second render pairs built.
     pub(crate) siblings: AtomicU64,
 }
@@ -1499,26 +1512,58 @@ pub(crate) static G17P_PAIR_STATS: G17pPairStats = G17pPairStats {
     spread: AtomicU64::new(0),
     ta_waits: AtomicU64::new(0),
     fs_waits: AtomicU64::new(0),
+    ta_prefix: AtomicU64::new(0),
+    ta_overlap: AtomicU64::new(0),
+    ta_order: AtomicU64::new(0),
+    prefix_none: AtomicU64::new(0),
+    prefix_ta_prev: AtomicU64::new(0),
+    prefix_ta_exact: AtomicU64::new(0),
+    prefix_frag_prev: AtomicU64::new(0),
+    prefix_frag_exact: AtomicU64::new(0),
     siblings: AtomicU64::new(0),
 };
 static G17P_PAIR1_SEEN: AtomicBool = AtomicBool::new(false);
 
+fn bump(a: &AtomicU64) { a.fetch_add(1, Ordering::Relaxed); }
+
 impl G17pPairStats {
-    pub(crate) fn rows(&self) -> [(&'static str, u64); 6] {
+    pub(crate) fn rows(&self) -> [(&'static str, u64); 14] {
         let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
         [
             ("render_pair0_kicks", ld(&self.kicks[0])), ("render_pair1_kicks", ld(&self.kicks[1])),
-            ("render_pair_spread", ld(&self.spread)), ("render_pair_ta_waits", ld(&self.ta_waits)),
+            ("render_pair_spread", ld(&self.spread)),
+            ("render_pair_ta_waits", ld(&self.ta_waits)),
             ("render_pair_fs_waits", ld(&self.fs_waits)),
+            ("render_pair_ta_prefix", ld(&self.ta_prefix)),
+            ("render_pair_ta_overlap", ld(&self.ta_overlap)),
+            ("render_pair_ta_order", ld(&self.ta_order)),
+            ("render_prefix_none", ld(&self.prefix_none)),
+            ("render_prefix_ta_prev", ld(&self.prefix_ta_prev)),
+            ("render_prefix_ta_exact", ld(&self.prefix_ta_exact)),
+            ("render_prefix_frag_prev", ld(&self.prefix_frag_prev)),
+            ("render_prefix_frag_exact", ld(&self.prefix_frag_exact)),
             ("render_pair_siblings", ld(&self.siblings)),
         ]
     }
 
     fn note_kick(&self, pair: usize) {
-        if let Some(n) = self.kicks.get(pair) { n.fetch_add(1, Ordering::Relaxed); }
+        if let Some(n) = self.kicks.get(pair) { bump(n); }
         if pair == 1 && !G17P_PAIR1_SEEN.swap(true, Ordering::Relaxed) {
-            pr_info!("drm_aurora: first render on the second render pair\n");
+            pr_info!("first render on the second render pair\n");
         }
+    }
+
+    /// Counts the prefixes of a render of a two-pair queue by kind.
+    fn note_prefix(&self, cmd: &DecodedCmd) {
+        let r = &cmd.render;
+        let kind = |back: u64, prev: &AtomicU64, exact: &AtomicU64| match back {
+            0 => {}
+            b if b == 1 || b >= cmd.rseq => bump(prev),
+            _ => bump(exact),
+        };
+        if r.ta_prior_render == 0 && r.frag_prior_render == 0 { bump(&self.prefix_none); }
+        kind(r.ta_prior_render, &self.prefix_ta_prev, &self.prefix_ta_exact);
+        kind(r.frag_prior_render, &self.prefix_frag_prev, &self.prefix_frag_exact);
     }
 }
 
@@ -1542,9 +1587,11 @@ struct G17pCrossPair {
 /// The waits of `cmd` on `other_pair` ([`G17pCrossPair`]). A prefix counts back from the
 /// render (`ta_prior_render`, `frag_prior_render`): the render it names and every earlier one,
 /// all of them for a count past the start of the queue; the render log gives the newest kick
-/// of the other pair within it. Nothing while the other pair is idle.
+/// of the other pair within it. Nothing while the other pair is idle, and nothing for a prefix
+/// whose newest render on the other pair has already retired (`other_retired`).
 fn g17p_cross_pair_waits(
     q: &Queue, g: &QueueInner, cmd: &DecodedCmd, other_pair: usize, other_busy: bool,
+    other_retired: u64,
 ) -> G17pCrossPair {
     let mut w = G17pCrossPair::default();
     if !other_busy { return w; }
@@ -1553,7 +1600,10 @@ fn g17p_cross_pair_waits(
         match back {
             0 => None,
             b if b >= cmd.rseq => last,
-            b => fs_kick_through(last, g.render_log.through(cmd.rseq - b, other_pair)),
+            b => match g.render_log.through(cmd.rseq - b, other_pair) {
+                Through::At(m) if m.stamp <= other_retired => None,
+                t => fs_kick_through(last, t),
+            },
         }
     };
     w.ta_fs[0] = through(cmd.render.ta_prior_render);
@@ -1570,6 +1620,12 @@ fn g17p_cross_pair_waits(
         };
         w.ta_ta = w.fs_fs.zip(ta_qid).map(|((_, ts), qid)| (qid, ts));
     }
+    let s = &G17P_PAIR_STATS;
+    if w.ta_fs[0].is_some() { bump(&s.ta_prefix); }
+    if w.ta_fs[1].is_some() { bump(&s.ta_overlap); }
+    if w.ta_ta.is_some() { bump(&s.ta_order); }
+    if w.ta_fs.iter().any(Option::is_some) { bump(&s.ta_waits); }
+    if w.fs_fs.is_some() { bump(&s.fs_waits); }
     w
 }
 
@@ -7949,7 +8005,8 @@ impl Queue {
          * that this render tiles while the other pair still shades the renders it reads. */
         let g17p_pairs = !is_m5_pre && !self.spec.is_classic() && self.spec.render_pairs() > 1;
         let cross = if g17p_pairs {
-            g17p_cross_pair_waits(self, g, cmd, other_pair, other_busy)
+            let other_retired = self.render_retired(g)[other_pair];
+            g17p_cross_pair_waits(self, g, cmd, other_pair, other_busy, other_retired)
         } else { G17pCrossPair::default() };
         let mut other_fs_kick = if other_busy { g.last_fs_kick[other_pair] } else { None };
         let footprint = Footprint::of(cmd).filter(|_| !g17p_pairs && g.render_live.is_some());
@@ -7995,12 +8052,7 @@ impl Queue {
                 }
                 (_, overlap) => overlap,
             };
-            if other_fs_kick.is_some() || hazards[other_pair].is_some() {
-                G17P_PAIR_STATS.ta_waits.fetch_add(1, Ordering::Relaxed);
-            }
-            if cross.fs_fs.is_some() {
-                G17P_PAIR_STATS.fs_waits.fetch_add(1, Ordering::Relaxed);
-            }
+            G17P_PAIR_STATS.note_prefix(cmd);
         }
         let (ta_log_through, frag_log_through) = if is_m5_pre {
             (
@@ -9338,7 +9390,7 @@ impl Queue {
                                 rend_pair = pair;
                             } else { rend_pair = 0; }
                             if spread && join.is_none() && !self.spec.is_m5_family() {
-                                G17P_PAIR_STATS.spread.fetch_add(1, Ordering::Relaxed);
+                                bump(&G17P_PAIR_STATS.spread);
                             }
                         }
                         let sr: &mut SksmRenderGraph = g.render_graph(rend_pair)?;
@@ -10552,11 +10604,15 @@ impl Queue {
         &self, g: &QueueInner, footprint: &Footprint, pair: Option<usize>, after: u64,
     ) -> Option<(usize, (u32, u64), u64)> {
         let live = g.render_live.as_ref()?;
-        let retired = [
-            self.render_stamp_slot.retired_lockless(), g.render_sibling .as_ref()
-            .map_or(u64::MAX, |sib| sib.slot.retired_lockless()),
-        ];
+        let retired = self.render_retired(g);
         find_live_render_overlap(live, self.spec.render_pairs(), retired, footprint, pair, after)
+    }
+    /// The newest retired render stamp of each pair (`u64::MAX` for a missing second pair).
+    fn render_retired(&self, g: &QueueInner) -> [u64; RENDER_PAIRS_MAX] {
+        [
+            self.render_stamp_slot.retired_lockless(),
+            g.render_sibling.as_ref().map_or(u64::MAX, |sib| sib.slot.retired_lockless()),
+        ]
     }
     fn keep_surviving_kicks(&self, g: &mut QueueInner) {
         let QueueInner { last_comp_kick, last_fs_kick, sksm_siblings, render_sibling, .. } = g;
