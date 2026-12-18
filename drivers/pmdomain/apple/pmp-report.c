@@ -993,7 +993,6 @@ static int apple_pmp_report_wait_disp_14(struct device *supplier,
 static int apple_pmp_report_wait_t6030_14(struct device *supplier, unsigned int timeout_ms)
 {
 	if (!IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK) ||
-	    !of_machine_is_compatible("apple,t6030") ||
 	    !of_device_is_compatible(supplier->of_node, "apple,t6030-pmp-v2"))
 		return -ENODEV;
 
@@ -1786,7 +1785,7 @@ static void apple_pmp_start_work(struct work_struct *work)
 	deadline = jiffies + msecs_to_jiffies(timing->bind);
 	while (!st->ops->bound(st) && time_before(jiffies, deadline) &&
 	       !apple_pmp_start_stopping(st))
-		msleep(50);
+		usleep_range(5000, 10000);
 	if (apple_pmp_start_stopping(st))
 		return;
 	if (!st->ops->bound(st)) {
@@ -1812,7 +1811,7 @@ static void apple_pmp_start_work(struct work_struct *work)
 		}
 		if (status == PMP_REPORT_READY || apple_pmp_start_stopping(st))
 			break;
-		msleep(50);
+		usleep_range(5000, 10000);
 	} while (time_before(jiffies, deadline));
 	if (status == PMP_REPORT_READY && apple_pmp_report_fw_valid(rep)) {
 		deadline = jiffies + msecs_to_jiffies(timing->ack);
@@ -1829,7 +1828,7 @@ static void apple_pmp_start_work(struct work_struct *work)
 			if ((ack & st->startup_ack) == st->startup_ack ||
 			    apple_pmp_start_stopping(st))
 				break;
-			msleep(20);
+			usleep_range(5000, 10000);
 		} while (time_before(jiffies, deadline));
 	}
 	if (apple_pmp_start_stopping(st))
@@ -2323,6 +2322,9 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 	ret = apple_pmp_dram_parse(dev_fwnode(dev), &rep->dram);
 	if (ret && ret != -ENODATA)
 		return dev_err_probe(dev, ret, "invalid DRAM description\n");
+	if (ret == -ENODATA)
+		dev_warn_once(dev,
+			      "DT missing DRAM bandwidth description; DRAM sysfs reporting disabled\n");
 	if (!ret) {
 		ret = devm_device_add_group(dev, &apple_pmp_dram_group);
 		if (ret)
@@ -2598,6 +2600,7 @@ static struct platform_driver apple_pmp_report_driver = {
 		.pm = pm_sleep_ptr(&apple_pmp_report_pm_ops),
 		/* Power-domain providers are not intended for manual unbinding. */
 		.suppress_bind_attrs = true,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 
@@ -3005,7 +3008,6 @@ static int apple_pmp_report_t6030_gfx(struct device *supplier, const bool *enabl
 	int len = 0, ret = -ENODEV;
 
 	if (!IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK) ||
-	    !of_machine_is_compatible("apple,t6030") ||
 	    !of_device_is_compatible(supplier->of_node, "apple,t6030-pmp-v2"))
 		return -ENODEV;
 

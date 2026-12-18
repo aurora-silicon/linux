@@ -52,16 +52,16 @@ const M5_TAIL_BYTES: u64 = 0x4_0000;
 /// pair's objects in its client's compact window only (g17/buffer/compact.rs, target.rs
 /// `Object::new`); on G17P from one device-wide arena, since they are aliased in the firmware's
 /// lower table too. The TA and register lists carry 32-bit offsets from `0x10_0000_0000` there.
-pub(crate) const fn target_arena_start(is_m5: bool) -> u64 {
-    SKSM_RENDER_COMPACT_BASE + 32 * sksm_render_compact_slice(is_m5)
+pub(crate) const fn target_arena_start(is_m5: bool, g17p_compact: bool) -> u64 {
+    SKSM_RENDER_COMPACT_BASE + 32 * sksm_render_compact_slice(is_m5, g17p_compact)
 }
 
-/// End of the grown-target arena: on M5 the end of the 4 GiB compact window (Mesa hands the
-/// kernel `[0x10_0000_0000, 0x18_0000_0000)`, `agx_m5_va.h`); on G17P the end of the range Mesa
-/// keeps out of its compact alias heap for the kernel (`AGX_G17P_VDM_ALIAS_RESERVED_END`,
-/// `agx_va_runtime_hole.h`).
-pub(crate) const fn target_arena_end(is_m5: bool) -> u64 {
-    if is_m5 {
+/// End of the grown-target arena: on M5 HAL300 the end of the 4 GiB compact window (Mesa hands
+/// the kernel `[0x10_0000_0000, 0x18_0000_0000)`, `agx_m5_va.h`); on G17P HAL200 (both 26.6.2
+/// and 27.2 common26) the end of the range Mesa keeps out of its compact alias heap for the
+/// kernel (`AGX_G17P_VDM_ALIAS_RESERVED_END`, `agx_va_runtime_hole.h`).
+pub(crate) const fn target_arena_end(is_m5: bool, g17p_compact: bool) -> u64 {
+    if is_m5 && !g17p_compact {
         0x11_0000_0000
     } else {
         0x10_8000_0000
@@ -973,7 +973,7 @@ impl SksmTargets {
             self.retired = new_retired;
         }
         if let (Some(geometry), Some(obj)) = (alloc.geometry, alloc.tpc.take()) {
-            let need_tpc = geometry.bytes(self.is_m5) > self.geometry.bytes(self.is_m5);
+            let need_tpc = geometry.bytes(self.has_gtp) > self.geometry.bytes(self.has_gtp);
             if need_tpc {
                 if let Some(old) = self.tpc.replace(obj) {
                     self.retire_noalloc(old, busy, discard_out);
@@ -1071,13 +1071,13 @@ pub(crate) mod tvb {
         (index < SKSM_RENDER_GRAPH_SLOTS).then_some(index)
     }
 
-    const STEP: usize = 10;
-
     /// The two wire layouts differ in table size, control offset and block geometry.
     #[derive(Clone, Copy)]
     pub(crate) struct Layout {
         m5: bool,
+        g17p_compact: bool,
         slots: usize,
+        grow_step: usize,
         control: usize,
         table: usize,
         primary: usize,
@@ -1087,7 +1087,12 @@ pub(crate) mod tvb {
 
     impl Layout {
         pub(crate) fn new(pb: cmd::PbLayout) -> Self {
-            let (primary, bytes, stride) = SksmRenderLayout::new(pb, 0).tvb_geometry();
+            Self::new_for(pb, false)
+        }
+
+        pub(crate) fn new_for(pb: cmd::PbLayout, g17p_compact: bool) -> Self {
+            let (primary, bytes, stride) =
+                SksmRenderLayout::new_for_compact(pb, g17p_compact, pb.m5, 0).tvb_geometry();
             let (control, table) = if pb.m5 {
                 (0x300, 0x4000)
             } else {
@@ -1095,7 +1100,9 @@ pub(crate) mod tvb {
             };
             Self {
                 m5: pb.m5,
+                g17p_compact,
                 slots: pb.slots,
+                grow_step: pb.grow_step,
                 control,
                 table,
                 primary,
@@ -1104,16 +1111,23 @@ pub(crate) mod tvb {
             }
         }
 
-        /// Stock G17 firmware_target keeps one ring slot empty. Apply the same headroom
-        /// as Aurora's speculative growth, including the ledger's unlimited case.
+        /// Stock G17 `firmware_target` keeps one ring slot empty. When `limit != 0`, applies
+        /// the speculative 7/8ths headroom cap; firmware-requested growth uses
+        /// [`Self::firmware_step`] (`limit == 0`) so active renders are not gated on headroom.
         pub(crate) fn step(self, blocks: usize, used: u64, limit: u64) -> usize {
-            let count = (self.slots - 1).saturating_sub(blocks).min(STEP);
+            let count = (self.slots - 1).saturating_sub(blocks).min(self.grow_step);
             let bytes = (count * self.bytes) as u64;
             if limit != 0 && used.saturating_add(bytes) > limit - limit / 8 {
                 0
             } else {
                 count
             }
+        }
+
+        /// Firmware-requested growth step: up to `grow_step` blocks while keeping one ring slot
+        /// empty, without the speculative 7/8ths device headroom refusal.
+        pub(crate) fn firmware_step(self, blocks: usize) -> usize {
+            self.step(blocks, 0, 0)
         }
 
         fn fits(self, pb: &FwObj) -> bool {
@@ -1150,16 +1164,17 @@ pub(crate) mod tvb {
                 || after[2] >= slots
                 || after[..2] != before[..2]
                 || n == 0
-                || n > STEP
+                || n > self.grow_step
             {
                 return None;
             }
             let retained = (total + slots - read) % slots;
             if retained + n >= slots
                 || (after[2] + slots - read) % slots > retained
-                || gva < target_arena_start(self.m5)
+                || gva < target_arena_start(self.m5, self.g17p_compact)
                 || gva % 0x8000 != 0
-                || gva.checked_add(n as u64 * self.stride)? > target_arena_end(self.m5)
+                || gva.checked_add(n as u64 * self.stride)?
+                    > target_arena_end(self.m5, self.g17p_compact)
             {
                 return None;
             }
@@ -1235,27 +1250,44 @@ pub(crate) mod tvb {
         ext: Option<GrownObj>,
     }
 
+    /// Outcome of rechecking the PB block count against the snapshot taken before
+    /// off-lock allocation.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum CommitAction {
+        /// Concurrent host growth already expanded this PB while our allocation was
+        /// off-lock: reply `grew = 1` and let `Prepared::drop` discard our redundant
+        /// mapping after locks release.
+        AlreadyGrew,
+        /// Snapshot still matches: install our prepared extension.
+        Install,
+        /// Count shrank (unbind/reset race): refuse (`grew = 0`).
+        Stale,
+    }
+
+    fn commit_action(current: usize, snap: usize) -> CommitAction {
+        match current.cmp(&snap) {
+            core::cmp::Ordering::Greater => CommitAction::AlreadyGrew,
+            core::cmp::Ordering::Equal => CommitAction::Install,
+            core::cmp::Ordering::Less => CommitAction::Stale,
+        }
+    }
+
     impl Owner {
         pub(crate) fn prepare(
             &self,
             ddev: &AuroraDrmDevice<kernel::drm::Registered>,
             current: impl FnOnce() -> bool,
         ) -> Result<Prepared<'_>> {
-            let layout = Layout::new(self.pb_layout);
-            let (fw, used, limit) = ddev.registration_data_with(|reg| {
-                (
-                    reg.fw.clone(),
-                    reg.ledger.device_used(),
-                    reg.ledger.device_limit(),
-                )
-            });
+            let (fw, g17p_compact) =
+                ddev.registration_data_with(|reg| (reg.fw.clone(), reg.spec.is_g17p_silicon()));
+            let layout = Layout::new_for(self.pb_layout, g17p_compact);
             let (blocks, n, before) = {
                 let mut growth = self.growth.lock();
                 if !current() || !layout.fits(&self.pb) {
                     return Err(EAGAIN);
                 }
                 let blocks = layout.primary + growth.grown;
-                let n = layout.step(blocks, used, limit);
+                let n = layout.firmware_step(blocks);
                 if n == 0 {
                     return Err(ENOSPC);
                 }
@@ -1264,24 +1296,22 @@ pub(crate) mod tvb {
             };
             // All page allocation, ledger charging and UAT work is outside driver locks
             // and the kick gate. The VM and its VA reservation stay pinned across recycle.
+            // Keep `Prepared` even if allocation fails so `commit()` can still report
+            // `grew = 1` if concurrent host growth expanded this PB in the meantime.
             let allocate = if layout.m5 {
                 GrownObj::new_m5_blocks
             } else {
                 GrownObj::new_blocks
             };
-            let ext = allocate(ddev, &fw, &self.vm, n, layout.bytes, layout.stride)?;
-            let prepared = Prepared {
+            let ext = allocate(ddev, &fw, &self.vm, n, layout.bytes, layout.stride).ok();
+            Ok(Prepared {
                 owner: self,
                 layout,
                 blocks,
                 n,
                 before,
-                ext: Some(ext),
-            };
-            if ddev.registration_data_with(|reg| reg.ledger.pressed()) {
-                return Err(ENOMEM);
-            }
-            Ok(prepared)
+                ext,
+            })
         }
     }
 
@@ -1289,8 +1319,10 @@ pub(crate) mod tvb {
         /// Called only for the still registered binding, with the growth lock, kick gate
         /// and a reserved DevCtl record. Nothing after the ownership transfer can fail.
         pub(crate) fn commit(&mut self, growth: &mut Growth) -> bool {
-            if self.layout.primary + growth.grown != self.blocks {
-                return false;
+            match commit_action(self.layout.primary + growth.grown, self.blocks) {
+                CommitAction::AlreadyGrew => return true,
+                CommitAction::Stale => return false,
+                CommitAction::Install => {}
             }
             let Some(ext) = self.ext.as_ref() else {
                 return false;
@@ -1315,6 +1347,26 @@ pub(crate) mod tvb {
             if let Some(ext) = self.ext.take() {
                 ext.discard(&self.owner.vm);
             }
+        }
+    }
+
+    #[kernel::macros::kunit_tests(aurora_tvb_grow_race)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn test_tvb_firmware_step_and_commit_race() {
+            for m5 in [true, false] {
+                let pb = cmd::PbLayout::new(m5, 24 << 30);
+                let layout = Layout::new(pb);
+                assert_eq!(layout.firmware_step(48), cmd::G17P_PB_GROW_STEP);
+                assert_eq!(layout.firmware_step(pb.slots - 4), 3);
+                assert_eq!(layout.firmware_step(pb.slots - 1), 0);
+                assert_eq!(layout.firmware_step(pb.slots), 0);
+            }
+            assert_eq!(commit_action(58, 48), CommitAction::AlreadyGrew);
+            assert_eq!(commit_action(48, 48), CommitAction::Install);
+            assert_eq!(commit_action(40, 48), CommitAction::Stale);
         }
     }
 }

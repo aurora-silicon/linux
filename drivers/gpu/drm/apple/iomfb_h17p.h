@@ -16,7 +16,11 @@ static_assert(sizeof(struct dcp_surface_h17p) == 0x22c);
 static_assert(sizeof(struct dcp_swap_submit_req_h17p) == 0xe9c);
 static_assert(sizeof(struct dcp_swap_submit_resp_h17p) == 0x0c);
 
-/* Retired presents kept, with their scanouts, until a later one completes. */
+/*
+ * Retired presents kept until a later one completes. Also the most
+ * framebuffers one slot keeps for the owner, and for each peer engine, until
+ * a displayed present replaces it (iomfb_slot_fits_h17p()).
+ */
 #define IOMFB_DROPPED_MAX	8
 
 /* Owned by the RTKit receive thread, independently of DRM state lifetime. */

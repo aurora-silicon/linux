@@ -413,7 +413,12 @@ static int macsmc_input_probe(struct platform_device *pdev)
 	if (error)
 		return error;
 
-	return devm_add_action_or_reset(&pdev->dev, macsmc_input_unregister_pm_notifier, smcin);
+	error = devm_add_action_or_reset(&pdev->dev, macsmc_input_unregister_pm_notifier, smcin);
+	if (error)
+		return error;
+
+	device_enable_async_suspend(&pdev->dev);
+	return 0;
 }
 
 static int macsmc_input_pm_prepare(struct device *dev)

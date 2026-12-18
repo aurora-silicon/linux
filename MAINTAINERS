@@ -2154,7 +2154,7 @@ F:	drivers/pci/controller/pcie-apple-t8140-bootstrap*
 F:	drivers/phy/apple/atc-j700-dp.h
 F:	drivers/rtc/rtc-apple-pmu.c
 F:	drivers/soc/apple/aop.rs
-F:	drivers/soc/apple/aop_voicetrigger.rs
+F:	drivers/soc/apple/aop_voicetrigger*
 F:	drivers/soc/apple/aura-hibernate.c
 F:	drivers/soc/apple/mcc.c
 F:	drivers/soc/apple/rtkit-hib-handoff.c
@@ -2167,6 +2167,7 @@ F:	include/linux/soc/apple/sleep.h
 F:	rust/kernel/iio/common/aop_sensors.rs
 F:	rust/kernel/soc/apple/aop.rs
 F:	sound/soc/apple/aop_t8140.rs
+F:	tools/asahi/hibernate-layout-tests.py
 F:	tools/asahi/hibernate-signature-tests.py
 F:	tools/asahi/mt7932*
 F:	tools/aurora-fwabi/mt7932-*
@@ -2802,6 +2803,7 @@ F:	Documentation/devicetree/bindings/soc/apple/apple,aon-ptd.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,cluster-pwrgate.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,t6000-pmgr-misc.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,sep.yaml
+F:	Documentation/devicetree/bindings/soc/apple/aurora,sep-handoff.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,t6031-sleep.yaml
 F:	Documentation/devicetree/bindings/spi/apple,spi.yaml
 F:	Documentation/devicetree/bindings/spmi/apple,spmi.yaml
@@ -2816,6 +2818,7 @@ F:	Documentation/power/apple-s2idle.rst
 F:	arch/arm64/boot/dts/apple/
 F:	drivers/bluetooth/hci_bcm4377.c
 F:	drivers/bluetooth/hci_bcm4377_test.c
+F:	drivers/clk/apple/
 F:	tools/asahi/bcm4377-completion-tests.py
 F:	tools/asahi/bcm4377-sleep-config-tests.*
 F:	drivers/clk/clk-apple-nco.c
@@ -2881,6 +2884,7 @@ F:	drivers/thermal/apple-pmp*
 F:	drivers/thunderbolt/.kunitconfig.apple-dpin
 F:	drivers/thunderbolt/apple-dpin*
 F:	drivers/thunderbolt/apple.c
+F:	tools/asahi/tb-ctl-match-tests.py
 F:	drivers/usb/dwc3/dwc3-apple-state-test.c
 F:	drivers/usb/dwc3/dwc3-apple-state.h
 F:	drivers/usb/dwc3/dwc3-apple.c
@@ -2898,6 +2902,7 @@ F:	include/linux/soc/apple/*
 F:	include/trace/events/macsmc_reboot.h
 F:	include/uapi/drm/asahi_drm.h
 F:	include/uapi/linux/apple-sep.h
+F:	include/uapi/linux/apple_sep_attest.h
 F:	net/bluetooth/brcm.c
 F:	net/bluetooth/brcm.h
 F:	tools/asahi/dart-sleep-*-tests.*
@@ -6189,9 +6194,12 @@ CAPTURE PRIVACY INDICATOR CORE
 M:	Ryan Murray <ryan@aurorasilicon.org>
 L:	asahi@lists.linux.dev
 S:	Maintained
+F:	Documentation/ABI/testing/dev-capture-privacy
 F:	Documentation/ABI/testing/sysfs-module-capture-privacy
 F:	drivers/misc/capture_privacy*
 F:	include/linux/capture_privacy.h
+F:	include/uapi/linux/capture_privacy.h
+F:	tools/asahi/capture-privacy-v3-tests.py
 
 CAPELLA MICROSYSTEMS LIGHT SENSOR DRIVER
 M:	Kevin Tsai <ktsai@capellamicro.com>

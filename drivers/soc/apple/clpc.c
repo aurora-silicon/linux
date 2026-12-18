@@ -3760,6 +3760,8 @@ static int apple_clpc_init_profile(struct apple_clpc *clpc, bool *has_profile)
 						     "invalid apple,power-key-id \"%s\"\n", key);
 			clpc->power_key = _SMC_KEY(key);
 		} else {
+			dev_warn_once(dev,
+				      "DT missing apple,power-key-id; falling back to PHPC\n");
 			clpc->power_key = SMC_KEY(PHPC);
 		}
 		clpc->gpu_power_cap = of_property_read_bool(dev->of_node,
@@ -4045,6 +4047,7 @@ static int apple_clpc_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, clpc);
 	list_add_tail(&clpc->list, &apple_clpc_providers);
 	mutex_unlock(&apple_clpc_clients_lock);
+	device_enable_async_suspend(dev);
 	mutex_lock(&clpc->sample_lock);
 	apple_clpc_queue(clpc, true);
 	mutex_unlock(&clpc->sample_lock);
@@ -4100,6 +4103,13 @@ static int apple_clpc_resume(struct device *dev)
 	clpc->cpg_keepalive_synced = false;
 	apple_clpc_cpg_keepalive_set(clpc, false, true);
 	WRITE_ONCE(clpc->stopped, false);
+	/*
+	 * Clearing max_khz above invalidates the cached low-power ceilings;
+	 * schedule one pass after wake so static ceilings (low_power_mw == 0)
+	 * and idle-timer systems restore max_khz and refresh max_qos.
+	 */
+	if (clpc->low_power_khz && READ_ONCE(clpc->low_power))
+		atomic_set(&clpc->policy_recreated, 1);
 	/* A board ceiling held into the sleep drops at the first sample. */
 	apple_clpc_queue(clpc, !clpc->has_all_core);
 	mutex_unlock(&clpc->sample_lock);

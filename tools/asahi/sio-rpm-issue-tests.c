@@ -17,6 +17,11 @@
 #define __force
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define MAX_ERRNO 4095
+static inline bool IS_ERR(const void *ptr)
+{
+	return (uintptr_t)ptr >= (uintptr_t)-MAX_ERRNO;
+}
 #define BIT(nr) (1UL << (nr))
 #define GENMASK(h, l) (((~0UL) - (1UL << (l)) + 1) & (~0UL >> (64 - 1 - (h))))
 #define FIELD_PREP(mask, val) (((uint64_t)(val) << __builtin_ctzll(mask)) & (mask))
@@ -540,11 +545,13 @@ struct sio_data {
 	bool rpm_stopped;
 	bool rtk_unavailable;
 	bool hib_off;
+	bool hib_fw_running;
 	bool removing;
 	bool rtk_stopped;
 	bool rtk_shutdown_failed;
 	bool firmware_only;
 	bool commit_registered;
+	bool commit_stop_registered;
 	bool tables_mismatch;
 	const struct sio_dma_arrays *arrays;
 	u32 fifo_threshold;
@@ -957,6 +964,8 @@ static void run_autosuspend(struct device *dev)
 	dev->rpm_status = ret ? RPM_ACTIVE : RPM_SUSPENDED;
 }
 
+static int g_dummy_rtk;
+
 static void reset_env(struct sio_data *sio, struct device *dev, struct sio_hw_data *hw)
 {
 	struct sio_chan *ch = &sio->channels[0];
@@ -970,6 +979,7 @@ static void reset_env(struct sio_data *sio, struct device *dev, struct sio_hw_da
 	dev->rpm_status = RPM_ACTIVE;
 	sio->hw = hw;
 	sio->dev = dev;
+	sio->rtk = &g_dummy_rtk;
 	sio->nchannels = 1;
 	sio->fifo_threshold = hw->fifo_threshold;
 	sio->cfg_word4 = hw->cfg_word4;

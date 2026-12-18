@@ -800,6 +800,7 @@ void tb_test_cm_set_state(struct tb *tb, bool active, bool stopping);
 void tb_test_cm_dp_callbacks(struct tb_tunnel *tunnel);
 void tb_test_cm_stop(struct tb *tb);
 void tb_test_cm_dp_bandwidth_request(struct tb *tb, u64 route, u8 port);
+void tb_test_cm_dp_plug(struct tb *tb, struct tb_port *port);
 #endif
 
 extern const struct device_type tb_domain_type;
@@ -823,6 +824,8 @@ int tb_domain_suspend(struct tb *tb);
 int tb_cio_sleep_prepare(struct tb *tb);
 int tb_cio_sleep(struct tb *tb);
 int tb_cio_wake(struct tb *tb, bool *host_pci_lost);
+void tb_cio_wake_abort_to_lost(struct tb *tb);
+bool tb_cio_wake_aborted(struct tb *tb);
 void tb_cio_sleep_complete(struct tb *tb);
 void tb_cio_sleep_refused(struct tb *tb);
 int tb_domain_freeze_noirq(struct tb *tb);

@@ -62,6 +62,23 @@ static void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffe
     done++;
     confirmed = fb;
 }
+static bool iomfb_dropped_holds_h17p(struct apple_dcp *dcp, unsigned int slot)
+{
+    (void)dcp;
+    (void)slot;
+    return false;
+}
+static bool iomfb_dropped_add_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout)
+{
+    (void)dcp;
+    (void)scanout;
+    return false;
+}
+static void iomfb_retire_overlays_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout)
+{
+    (void)dcp;
+    (void)scanout;
+}
 ''' + '\n'.join(block(source, name) for name in (
     'static void iomfb_scanout_release_h17p(',
     'bool iomfb_scanout_set_indicator_h17p(',
@@ -255,10 +272,11 @@ static void dcp_indicator_publish(struct apple_dcp *dcp,
 #define dev_warn_ratelimited(d, ...) ((void)(d))
 #define dev_err(d, ...) ((void)(d))
 #define dev_info(d, ...) ((void)(d))
+#define dev_dbg(d, ...) ((void)(d))
 static bool dcp_present_complete_h17p(void *s, u32 id) { (void)s; (void)id; abort(); }
 static bool dcp_present_was_aborted_h17p(void *s, u32 id) { (void)s; (void)id; abort(); }
 static bool dcp_present_was_retired_h17p(void *s, u32 id) { (void)s; (void)id; abort(); }
-static bool iomfb_present_complete_h17p(struct apple_dcp *d, bool shown) { (void)d; (void)shown; abort(); }
+static bool iomfb_present_complete_h17p(struct apple_dcp *d, u32 id, bool shown) { (void)d; (void)id; (void)shown; abort(); }
 static bool iomfb_present_brightness_only_h17p(struct apple_dcp *d) { (void)d; abort(); }
 static void apple_mcc_boot_scanout_retired(void *np) { (void)np; abort(); }
 static void iomfb_queue_crc_h17p(struct apple_dcp *d, u32 id) { (void)d; (void)id; abort(); }
@@ -1358,6 +1376,7 @@ typedef uint64_t u64;
 #define DCP_FIRMWARE_V_27_0 6
 #define dev_warn(...) ((void)0)
 #define dev_info(...) ((void)0)
+#define dev_dbg(...) ((void)0)
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
 #define to_delayed_work(p) container_of(p,struct delayed_work,work)
 #define msecs_to_jiffies(n) (n)

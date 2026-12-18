@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-2.0-only
+menu "Apple SoC clock drivers"
+	depends on ARCH_APPLE || COMPILE_TEST
+
+config COMMON_CLK_APPLE_PMGR
+	tristate "Apple Silicon PMGR peripheral clock controller"
+	depends on OF
+	default ARCH_APPLE
+	help
+	  Common Clock Framework provider for peripheral clocks described
+	  under apple,pmgr-clocks across Apple Silicon generations (M1-M5).
+	  Selectors are resolved from the bootloader Apple Device Tree (ADT)
+	  clock tables, with read-only live CLK_CFG and NCO hardware status
+	  readback on direct-MMIO M1 generations while preserving firmware
+	  ownership of shared PMGR clock trees.
+
+	  Say Y here to avoid consumer probe deferrals on Apple Silicon
+	  platforms with enabled apple,pmgr-clocks device tree nodes.
+
+config COMMON_CLK_APPLE_PMGR_KUNIT_TEST
+	tristate "KUnit tests for Apple PMGR peripheral clock provider" if !KUNIT_ALL_TESTS
+	depends on KUNIT && COMMON_CLK_APPLE_PMGR
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests covering Apple PMGR peripheral clock ADT parsing,
+	  multi-die provider resolution, selector classification, NCO rate
+	  readback, specifier translation, and Common Clock Framework
+	  registration with mock MMIO registers.
+
+endmenu

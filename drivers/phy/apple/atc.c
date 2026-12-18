@@ -10083,7 +10083,7 @@ static int atcphy_suspend_noirq(struct device *dev)
 
 	guard(mutex)(&atcphy->lock);
 	if (atcphy->cio_sleep.prepared)
-		return atcphy->cio_sleep.off ? 0 : -EBUSY;
+		return (atcphy->cio_sleep.off || atcphy->pd_hold_sleep) ? 0 : -EBUSY;
 	/* Suspend-to-idle keeps every domain on: nothing to do. */
 	if (!atcphy->sleep_in_place || !pm_suspend_via_firmware())
 		return 0;
@@ -10144,8 +10144,7 @@ static bool atcphy_hibernate_restored_cold(void)
 static void atcphy_sleep_lost_common(struct apple_atcphy *atcphy, bool power_lost)
 {
 	if ((!atcphy->hw->has_t8140_dp &&
-	     !atcphy->hw->sleep_drops_common &&
-	     !of_device_is_compatible(atcphy->np, "apple,t8142-atcphy")) ||
+	     !atcphy->hw->sleep_drops_common) ||
 	    !atcphy->hw->restore_after_pd_off || !power_lost)
 		return;
 	WRITE_ONCE(atcphy->pd_state_forgotten, false);
@@ -10418,7 +10417,8 @@ static struct apple_atcphy *atcphy_from_cio_phy(struct phy *phy)
 /*
  * Set by the router's owner at PM_SUSPEND_PREPARE, ahead of the USB controller's notifier, and
  * cleared at PM_POST_SUSPEND: the suspend-to-idle being entered takes the router's CIO sleep, as
- * a deep sleep does, so the PHY is powered down for it. The controller asks at the same event
+ * a deep sleep does. The PHY is powered down for a deep sleep and, where it can hold its power
+ * domain, kept powered for a suspend-to-idle. The controller asks at the same event
  * (apple_atcphy_cio_sleep_planned()) and stops its host first, as for a deep sleep: the CIO
  * sleep refuses to power the PHY off under a running host.
  */
@@ -10518,6 +10518,13 @@ int apple_atcphy_cio_off(struct phy *phy)
 	s->crossbar = core_read32(atcphy, ACIOPHY_CROSSBAR_T8122);
 	if (!(s->misc & ATCPHY_MISC_RESET_N))
 		return -EUCLEAN;
+	/*
+	 * Suspend-to-idle with a CIO sleep holds the PHY domain powered: leave
+	 * the PHY and its lanes on so the host router restarts against a live
+	 * PHY at wake. Deep sleep still powers the PHY off below.
+	 */
+	if (atcphy->pd_hold_sleep)
+		return 0;
 	s->clock_users = atcphy->tunnel_users;
 	for (unsigned int i = 0; i < 2; i++) {
 		s->clock_rate[i] = atcphy->tunnel_dpin_rate[i];
@@ -10635,6 +10642,7 @@ int apple_atcphy_cio_finish(struct phy *phy)
 	if (!s->prepared || (s->changed && !s->restored))
 		return -EUCLEAN;
 	*s = (struct atcphy_cio_sleep){};
+	atcphy->pd_hold_sleep = false;
 	atcphy->t8132_suspended = false;
 	return 0;
 }
@@ -10658,6 +10666,8 @@ static int atcphy_suspend(struct device *dev)
 	if (atcphy->mode_dirty)
 		return -EBUSY;
 	if (atcphy->cio_sleep.prepared) {
+		atcphy->pd_hold_sleep = pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+					atcphy_cio_can_hold(atcphy);
 		atcphy->t8132_suspended = true;
 		return 0;
 	}
@@ -10939,6 +10949,7 @@ static const struct atcphy_hw atcphy_hw_t8142 = {
 	.dp_banked_tunables = true,
 	.park_dummy_phy = true,
 	.restore_after_pd_off = true,
+	.sleep_drops_common = true,
 	.clear_boot_hold = true,
 };
 

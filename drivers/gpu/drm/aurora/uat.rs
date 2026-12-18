@@ -17,9 +17,86 @@ pub(crate) const PT_ENTRIES: usize = PAGE_SIZE / 8; // 2048
 pub(crate) const L1_SHIFT: u32 = 36;
 pub(crate) const L2_SHIFT: u32 = 25;
 pub(crate) const L3_SHIFT: u32 = 14;
-/// Every supported part has a 42-bit input and output address space: 64 L1 entries.
-pub(crate) const UAT_OAS_BITS: u32 = 42;
+/// Maximum L1 page-table entries across supported UAT geometries (42-bit IAS = 64; 39-bit IAS = 8).
 pub(crate) const L1_ENTRIES: usize = 64;
+/// Default 42-bit UAT output address space width (G13/G14 base SoCs use 40-bit via `ChipSpec::uat_oas_bits`).
+pub(crate) const UAT_OAS_BITS: u32 = 42;
+
+/// Check a single reserved-memory extent against 16 KiB UAT page alignment and
+/// the chip's output address space (`1u64 << uat_oas`), returning its exclusive end.
+pub(crate) fn validate_reserved_region_oas(start: u64, size: u64, uat_oas: u32) -> Result<u64> {
+    let limit = 1u64.checked_shl(uat_oas).ok_or(EINVAL)?;
+    if size == 0 || (start & ((PAGE_SIZE as u64) - 1)) != 0 {
+        return Err(EINVAL);
+    }
+    let end = start.checked_add(size).ok_or(EOVERFLOW)?;
+    if end > limit {
+        return Err(EINVAL);
+    }
+    Ok(end)
+}
+
+fn check_and_record_extent(
+    ranges: &mut KVec<(u64, u64)>,
+    start: u64,
+    size: u64,
+    uat_oas: u32,
+) -> Result<bool> {
+    let end = validate_reserved_region_oas(start, size, uat_oas)?;
+    if ranges.iter().any(|&(s, e)| s == start && e == end) {
+        kernel::pr_warn_once!(
+            "drm_aurora: duplicate DT memory-region ({:#x}+{:#x}); skipping alias\n",
+            start, size,
+        );
+        return Ok(false);
+    }
+    if ranges.iter().any(|&(s, e)| {
+        let overlaps = start < e && s < end;
+        let nested = (s <= start && end <= e) || (start <= s && e <= end);
+        overlaps && !nested
+    }) {
+        return Err(EINVAL);
+    }
+    ranges.push((start, end), GFP_KERNEL)?;
+    Ok(true)
+}
+
+/// Check that every reserved-memory extent fits within `1u64 << uat_oas` and no two extents
+/// partially overlap. Identical `(start, size)` duplicates are accepted once, and full nested
+/// containment (such as sub-regions inside an enclosing `fw-data` segment) is allowed.
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn validate_reserved_extents(extents: &[(u64, u64)], uat_oas: u32) -> Result {
+    let mut ranges = KVec::<(u64, u64)>::with_capacity(extents.len(), GFP_KERNEL)?;
+    for &(start, size) in extents {
+        let _ = check_and_record_extent(&mut ranges, start, size, uat_oas)?;
+    }
+    Ok(())
+}
+
+fn validate_dt_reserved_regions(dev: *mut bindings::device, uat_oas: u32) -> Result {
+    let count = ReservedRegion::count(dev);
+    if count == 0 {
+        return Ok(());
+    }
+    let mut ranges = KVec::<(u64, u64)>::with_capacity(count, GFP_KERNEL)?;
+    for idx in 0..count {
+        let Some((start, size)) = ReservedRegion::bounds_at(dev, idx)? else {
+            continue;
+        };
+        if let Err(err) = check_and_record_extent(&mut ranges, start, size, uat_oas) {
+            if !dev.is_null() {
+                // SAFETY: `dev` is a live platform device pointer during `Uat::new`.
+                let d: &kernel::device::Device = unsafe { kernel::device::Device::from_raw(dev) };
+                dev_err!(
+                    d, "DT memory-region[{}] ({:#x}+{:#x}) invalid for {}-bit UAT OAS ({:?})\n",
+                    idx, start, size, uat_oas, err,
+                );
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
 
 /* Exact Apple UAT PTE bitfields */
 pub(crate) const PTE_VALID: u64 = 1 << 0;
@@ -58,6 +135,9 @@ pub(crate) const PTE_GPU_FW_SHARED_RW: u64 = PTE_VALID
     | PTE_PXN
     | PTE_UXN
     | PTE_GPU_ACCESS;
+/// Per-ASID FW+GPU RW mapping in user TTB0 (matches `drm/asahi` `PROT_GPU_FW_PRIV_RW`,
+/// required for Tier 3 `tpc_buf` which firmware writes while remaining ASID-scoped via `PTE_NG`).
+pub(crate) const PTE_GPU_FW_USER_RW: u64 = PTE_GPU_FW_SHARED_RW | PTE_NG;
 pub(crate) const PTE_GPU_SHARED_RW: u64 = PTE_VALID
     | PTE_PAGE
     | PTE_AP_GPU
@@ -209,17 +289,31 @@ const SPARE_TABLES: usize = 32;
 unsafe impl Send for PgTable {}
 
 impl PgTable {
+    /// Full 42-bit IAS geometry (64 L1 entries); probe paths size by `ChipSpec`.
+    #[allow(dead_code)]
     pub(crate) fn new(dev: *mut bindings::device) -> Result<Self> {
-        Self::new_inner(dev, false)
+        Self::new_inner(dev, L1_ENTRIES, false)
+    }
+
+    pub(crate) fn new_with_l1(dev: *mut bindings::device, l1_count: usize) -> Result<Self> {
+        Self::new_inner(dev, l1_count, false)
     }
 
     /// A client VM's tables: every table page is charged to the caller's memory cgroup.
+    /// Full 42-bit IAS geometry (64 L1 entries); probe paths size by `ChipSpec`.
+    #[allow(dead_code)]
     pub(crate) fn new_user(dev: *mut bindings::device) -> Result<Self> {
-        Self::new_inner(dev, true)
+        Self::new_inner(dev, L1_ENTRIES, true)
     }
 
-    fn new_inner(dev: *mut bindings::device, accounted: bool) -> Result<Self> {
-        let l1_count = L1_ENTRIES;
+    pub(crate) fn new_user_with_l1(dev: *mut bindings::device, l1_count: usize) -> Result<Self> {
+        Self::new_inner(dev, l1_count, true)
+    }
+
+    fn new_inner(dev: *mut bindings::device, l1_count: usize, accounted: bool) -> Result<Self> {
+        if !l1_count.is_power_of_two() || l1_count < 4 || l1_count > L1_ENTRIES {
+            return Err(EINVAL);
+        }
         let gfp = if accounted {
             GFP_KERNEL_ACCOUNT
         } else {
@@ -1225,6 +1319,7 @@ impl Uat {
         dev: *mut bindings::device,
         spec: &'static ChipSpec,
     ) -> Result<kernel::sync::Arc<Self>> {
+        validate_dt_reserved_regions(dev, spec.uat_oas_bits)?;
         let mem_ttbs = ReservedRegion::map(dev, c"ttbs");
         let mem_handoff = ReservedRegion::map(dev, c"handoff");
         let mem_pagetables = ReservedRegion::map(dev, c"pagetables");
@@ -1333,20 +1428,15 @@ impl Uat {
             owned: true,
         };
 
-        let mut kpt = PgTable::new(dev)?;
-        let mut klpt = PgTable::new(dev)?;
+        let mut kpt = PgTable::new_with_l1(dev, spec.uat_l1_entries())?;
+        let mut klpt = PgTable::new_with_l1(dev, spec.uat_l1_entries())?;
         klpt.native_gpu = spec.has_flag(crate::chip::CHIP_F_NATIVE_GPU_PERMS);
         /* Firmware samples these kernel-lower links at startup: compact render and tables,
          * plus the canonical queue arena on M5. */
-        let m5 = spec.is_m5_family();
-        let merged = spec.is_sksm_v26b123();
-        if m5 || merged {
-            klpt.prealloc_l2(1)?;
-            klpt.prealloc_l2(7)?;
-            if m5 {
-                klpt.prealloc_l2(8)?;
-            }
+        for &l2 in spec.klpt_prealloc_l2 {
+            klpt.prealloc_l2(l2)?;
         }
+        let merged = spec.has_flag(crate::chip::CHIP_F_UAT_MERGED_ROOTS);
         let mut secondary_l1_cpu = core::ptr::null_mut();
 
         if let Some(ref pt) = mem_pagetables {
@@ -1380,6 +1470,18 @@ impl Uat {
             }
         }
 
+        if spec.is_tier3() && mem_shared_l2.is_none() {
+            if !dev.is_null() {
+                // SAFETY: `dev` is live during probe.
+                let d: &kernel::device::Device = unsafe { kernel::device::Device::from_raw(dev) };
+                dev_err!(
+                    d,
+                    "Tier 3 UAT requires DT reserved memory-region \"shared-l2\"\n"
+                );
+            }
+            return Err(ENODEV);
+        }
+
         if let Some(ref sl2) = mem_shared_l2 {
             if kpt.l1_count > 2 {
                 shim::zero_region(sl2.cpu, PAGE_SIZE, sl2.is_wb);
@@ -1397,12 +1499,8 @@ impl Uat {
 
         if spec.uat_mode == UatMode::PublishedRoots && handoff_from_dt && !handoff_cpu.is_null() {
             let h = handoff_cpu;
-            let init_slot = match (m5, merged) {
-                (true, _) => 0xffff,
-                (_, true) => u32::MAX,
-                _ => 0,
-            };
-            let init_unk2 = u8::from(m5);
+            let init_slot = spec.handoff_init_slot;
+            let init_unk2 = spec.handoff_init_unk2;
             // SAFETY: `handoff_cpu` maps the DT `handoff` reserved region (>= PAGE_SIZE).
             unsafe {
                 core::ptr::write_volatile(&raw mut (*h).magic_ap, PPL_MAGIC_V2.to_le());
@@ -1587,13 +1685,15 @@ impl Uat {
     }
 
     fn ppl_magic(&self) -> u64 {
-        let mut ver = [0u32; 1];
-        if shim::of_read_u32_array(self.dev, c"apple,g16-handoff-version", &mut ver) == 0
-            && ver[0] >= 2
-        {
+        let prop = self
+            .spec
+            .classic
+            .and_then(|c| c.handoff.as_ref())
+            .map_or(c"apple,g16-handoff-version", |h| h.property);
+        if crate::abi::read_handoff_version(self.dev, prop).is_some_and(|ver| ver >= 2) {
             return PPL_MAGIC_V3;
         }
-        if self.spec.gpu_gen >= 15 {
+        if self.spec.has_flag(crate::chip::CHIP_F_PPL_MAGIC_V3) {
             PPL_MAGIC_V3
         } else {
             PPL_MAGIC_V2
@@ -1716,6 +1816,11 @@ impl Uat {
         if self.handoff_from_dt && !self.handoff_cpu.is_null() {
             let h = self.handoff_cpu;
             let magic = self.ppl_magic();
+            let (cur_slot, unk2) = if self.spec.is_tier3() {
+                (0u32, 0u8)
+            } else {
+                (0xffffu32, 1u8)
+            };
             // SAFETY: `handoff_cpu` is valid for writes.
             unsafe {
                 core::ptr::write_volatile(&raw mut (*h).magic_fw, 0);
@@ -1723,8 +1828,8 @@ impl Uat {
                 core::ptr::write_volatile(&raw mut (*h).lock_ap, 0);
                 core::ptr::write_volatile(&raw mut (*h).lock_fw, 0);
                 core::ptr::write_volatile(&raw mut (*h).turn, 0);
-                core::ptr::write_volatile(&raw mut (*h).cur_slot, 0xffffu32.to_le());
-                core::ptr::write_volatile(&raw mut (*h).unk2, 1);
+                core::ptr::write_volatile(&raw mut (*h).cur_slot, cur_slot.to_le());
+                core::ptr::write_volatile(&raw mut (*h).unk2, unk2);
                 shim::zero_region(
                     (&raw mut (*h).flush).cast::<u8>(),
                     core::mem::size_of::<[UatFlushInfo; MAX_ASIDS + 1]>(),
@@ -1863,7 +1968,7 @@ impl Uat {
             }
         }
 
-        if !self.spec.is_sksm_v26b123() {
+        if !self.spec.has_flag(crate::chip::CHIP_F_UAT_MERGED_ROOTS) {
             for i in 3..kpt.l1_count {
                 // SAFETY: inside L1 page.
                 unsafe { core::ptr::write_volatile(kpt.l1_cpu.add(i), 0) };
@@ -1874,6 +1979,11 @@ impl Uat {
         drop(kpt);
         self.sync_and_mirror();
         Ok((roots, fw_l2))
+    }
+
+    #[inline]
+    pub(crate) fn ttbat_phys(&self) -> u64 {
+        self.ttbat_dma
     }
 
     pub(crate) fn sync_and_mirror(&self) {
@@ -1919,12 +2029,15 @@ impl Uat {
                 return Err(ENOSPC);
             };
             g.bitmap |= 1u64 << free;
-            let generation = next_asid_generation(g.generations[free], self.spec.is_m5_family());
+            let generation = next_asid_generation(
+                g.generations[free],
+                self.spec.has_flag(crate::chip::CHIP_F_NONZERO_ASID_GEN),
+            );
             g.generations[free] = generation;
             (free, generation)
         };
 
-        let ttb1_val = if self.spec.uat_mode == UatMode::PublishedRoots {
+        let ttb1_val = if self.spec.shares_kernel_ttb1() {
             let kpt_dma = self.kernel_pt.lock().l1_dma;
             kpt_dma | PTE_VALID | ((slot as u64) << 48)
         } else {
@@ -1963,7 +2076,7 @@ impl Uat {
                 g.incarnations[slot] = next_binding_incarnation(
                     g.incarnations[slot],
                     published,
-                    self.spec.is_classic_g16(),
+                    self.spec.has_flag(crate::chip::CHIP_F_INC_PER_BINDING),
                 );
                 g.owners[slot] = owner;
             }
@@ -2042,9 +2155,7 @@ impl Uat {
 
     pub(crate) fn tlbi_range(&self, asid: u32, va: u64, size: u64) {
         self.tlbi_count.fetch_add(1, Ordering::Relaxed);
-        if self.spec.has_flag(crate::chip::CHIP_F_PAGE_TLBI)
-            || self.spec.m5.is_some_and(|b| b.page_tlbi)
-        {
+        if self.spec.has_flag(crate::chip::CHIP_F_PAGE_TLBI) {
             /* One `tlbi vae1os` per page, the whole ASID past 2048 pages (stock mem.rs
              * `tlbi_pages`, `PAGE_TLBI_MAX_PAGES`). */
             let first = va >> PAGE_SHIFT;
