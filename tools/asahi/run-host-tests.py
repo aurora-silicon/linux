@@ -528,6 +528,10 @@ ASAHI_TESTS = {
     'binding-lifetime-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('no-close', 'no-join'), out()),
     'apple-pwm-pm-tests.py': [([], PASS), (['--negative-control'], PASS)],
+    't8103-fpwm0-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('wrong-compat', 'drop-clocks', 'drop-pwm-cells',
+                                   'disable-fpwm0', 'disable-ps-fpwm0', 'collide-fpwm1'),
+                    out('--output') + ['--dtc', '{dtc}']),
     # 70a00e583b032 underflows get_timeleft() on cur > bite and ignores the reconfig reg.
     # a0e5cf151159 stops WD1 at .suspend while a WD1 sleep owns it (#4247).
     'apple-wdt-tests.py': [(out(), PASS),
@@ -561,6 +565,9 @@ ASAHI_TESTS = {
     'apple-dart-dapf-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('missing-guard', 'ignore-replay', 'ignore-orphan',
                                    'ignore-orphan-r0', 'ignore-r0', 'ignore-orphan-ctrl',
+                                   'ignore-no-window-replay', 'ignore-no-window-r20',
+                                   'ignore-no-window-r0', 'ignore-no-window-ctrl',
+                                   'reject-mapping-only',
                                    'skip-ctrl-length', 'ignore-ctrl', 'wrong-default-ctrl'), out()),
     'apple-dart-dcp-placeholder-tests.py': [([], PASS), (['--keep-placeholders'], KILL)],
     'apple-dart-fw-tests.py': [(out(), PASS)],
@@ -708,6 +715,10 @@ ASAHI_TESTS = {
     'macsmc-dark-wake-radio-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ignore-radio-armed',), out()),
     'cio-native-tests.py': [(out('--output'), PASS)],
+    'centauri-awdl-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
+    'centauri-awdl-suspend-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('awdl-before-refusal', 'no-recheck', 'no-restart-on-failure',
+                                   'ignore-disconnect-pending'), out()),
     # dea0e6bc0f89 waits under tb->lock for PCI probe and removal (rtnl_mutex vs thunderbolt_net).
     # d6dae114164e stops a deauthorized router's PCIe-C after its tunnel paths are down.
     # 26bbc67098bf removes PCI functions inside the authorized store's active protection.

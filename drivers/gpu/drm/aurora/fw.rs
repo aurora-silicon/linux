@@ -230,9 +230,9 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) submitted: u64,
     pub(crate) stamp_base: u64,
     pub(crate) last_target: u32,
-    pub(crate) last_clustered_ta_target: u32,
+    pub(crate) tilemaps: crate::queue::ClassicTilemaps,
     pub(crate) last_rgen: u64,
-    pub(crate) slot_target: [u32; crate::vm::CLASSIC_RENDER_SLOTS],
+    pub(crate) slot_target: [Option<u32>; crate::vm::CLASSIC_RENDER_SLOTS],
     pub(crate) slot_ta_head: [u32; crate::vm::CLASSIC_RENDER_SLOTS],
     pub(crate) slot_fs_head: [u32; crate::vm::CLASSIC_RENDER_SLOTS],
     pub(crate) registered: bool,
@@ -699,6 +699,11 @@ fn reclaim_ready<T, const N: usize>(
         };
         if let Some(e) = taken { release(e); }
     }
+}
+
+/// A submitted Classic stamp wraps through zero every 2^24 kicks.
+pub(crate) fn classic_stamp_done(current: u32, target: Option<u32>) -> bool {
+    target.is_none_or(|value| current.wrapping_sub(value) < 0x8000_0000)
 }
 
 pub(crate) fn classic_pipe_reclaimable(
@@ -2448,6 +2453,34 @@ pub(crate) const fn sksm_power_assert_tally_off_for(spec: &ChipSpec) -> usize {
     } else {
         0x0e51
     }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum M5GatingIdleAction {
+    Rearm(u32),
+    Release,
+}
+
+#[inline]
+pub(crate) const fn m5_gating_idle_action(
+    in_flight: bool, now_ticks: u64, last_busy_ticks: u64, freq_hz: u64,
+) -> M5GatingIdleAction {
+    if in_flight {
+        return M5GatingIdleAction::Rearm(M5_GATING_IDLE_MS);
+    }
+    let hold = freq_hz.saturating_mul(M5_GATING_IDLE_MS as u64) / 1000;
+    let idle = now_ticks.wrapping_sub(last_busy_ticks);
+    if idle < hold {
+        let denom = if freq_hz == 0 { 1 } else { freq_hz };
+        let left_ms = (hold - idle).saturating_mul(1000) / denom;
+        let delay = if left_ms >= u32::MAX as u64 {
+            u32::MAX
+        } else {
+            left_ms as u32 + 1
+        };
+        return M5GatingIdleAction::Rearm(delay);
+    }
+    M5GatingIdleAction::Release
 }
 
 /// Wait-hint validity horizon in milliseconds: always short-horizon (`8 ms`) on
@@ -4736,12 +4769,14 @@ impl Firmware {
     fn sksm_postboot_hw_setup(&self) {
         if self.sgx_base.is_null() || self.spec.is_j813_forms() { return; }
         if self.spec.has_flag(CHIP_F_M5_FW_PREP)
-            && self.sgx_size > (regs::SGX_G17_M5_PREP + 4) as u64 {
+            && self.sgx_size >= (regs::SGX_G17_M5_PREP + 4) as u64 {
             self.sgx_rmw32(regs::SGX_G17_M5_PREP, 0, 1, false);
         }
+        /* Cold boot and WakeStep::Gating run with no submitters active. */
         if sksm_gating_clear_stage(self.spec) == SksmGatingClear::PostInit
-            && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64 {
-            self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0x6, 0, false);
+            && self.sgx_size >= (regs::SGX_G17_GATING_CTRL + 4) as u64 {
+            self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0x6, 0, true);
+            self.m5_gating_held.store(false, Ordering::Release);
         }
         shim::dsb_sy();
     }
@@ -5888,9 +5923,16 @@ impl Firmware {
 
     fn release_m5_gating_hold(&self) {
         if self.m5_gating_held.swap(false, Ordering::AcqRel)
-            && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64 {
+            && self.sgx_size >= (regs::SGX_G17_GATING_CTRL + 4) as u64 {
             self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0x4, 0, true);
             shim::dsb_sy();
+        }
+    }
+
+    #[inline]
+    fn arm_m5_gating_idle_if_needed(&self, newly_held: bool) {
+        if newly_held && !self.shutdown_done.load(Ordering::Acquire) {
+            shim::delayed_work_arm(self.m5_idle_work(), M5_GATING_IDLE_MS);
         }
     }
 
@@ -6399,15 +6441,19 @@ impl Firmware {
         if self.shutdown_done.load(Ordering::Acquire)
             || !self.m5_gating_held.load(Ordering::Acquire) { return; }
         let _tx = self.sksm_tx.lock();
-        if self.any_work_in_flight() { return; }
-        let hold = shim::timer_freq() * u64::from(M5_GATING_IDLE_MS) / 1000;
-        let idle = shim::timer_counter().wrapping_sub(self.m5_last_busy.load(Ordering::Relaxed));
-        if idle < hold {
-            let left = (hold - idle) * 1000 / shim::timer_freq().max(1);
-            shim::delayed_work_arm(self.m5_idle_work(), left as u32 + 1);
-            return;
+        if self.shutdown_done.load(Ordering::Acquire)
+            || !self.m5_gating_held.load(Ordering::Acquire) { return; }
+        match m5_gating_idle_action(
+            self.any_work_in_flight(), shim::timer_counter(),
+            self.m5_last_busy.load(Ordering::Relaxed), shim::timer_freq(),
+        ) {
+            M5GatingIdleAction::Rearm(delay) => {
+                if !self.shutdown_done.load(Ordering::Acquire) {
+                    shim::delayed_work_arm(self.m5_idle_work(), delay);
+                }
+            }
+            M5GatingIdleAction::Release => self.release_m5_gating_hold(),
         }
-        self.release_m5_gating_hold();
     }
 
     fn any_work_in_flight(&self) -> bool {
@@ -6432,6 +6478,7 @@ impl Firmware {
             self.classic_wake_next_waiter();
         }
         self.maybe_clear_pmp_gpu_busy();
+        self.arm_m5_gating_idle_if_needed(self.m5_gating_held.load(Ordering::Acquire));
     }
 
     const CLASSIC_AHEAD_RECORDS: u32 = 128;
@@ -6624,7 +6671,7 @@ impl Firmware {
     }
 
     /// # Safety
-    /// Caller holds `sksm_tx`, `sgx_base` is non-null and `sgx_size > SGX_G17_GATING_CTRL + 4`.
+    /// Caller holds `sksm_tx`, `sgx_base` is non-null and `sgx_size >= SGX_G17_GATING_CTRL + 4`.
     #[inline(always)]
     unsafe fn hold_m5_gating_locked(&self, persist: bool) -> bool {
         let already = self.m5_gating_held.load(Ordering::Acquire);
@@ -6636,7 +6683,10 @@ impl Firmware {
                 core::ptr::write_volatile(p, g0 | 0x4);
                 let _ = core::ptr::read_volatile(p);
             }
-            if persist { self.m5_gating_held.store(true, Ordering::Release); }
+            if persist {
+                self.m5_last_busy.store(shim::timer_counter(), Ordering::Relaxed);
+                self.m5_gating_held.store(true, Ordering::Release);
+            }
         }
         already
     }
@@ -6662,30 +6712,37 @@ impl Firmware {
         let tag = 0x0020_0800_0002_1008u64 | (u64::from(qid) << 44);
         let payload = (3u64 << 60) | (ring_low_va & 0x0000_07ff_ffff_ffe0) | ksm_prio_term(prio);
         let (low, high) = qid_mask(qid);
-        let _tx = self.sksm_tx.lock();
-        // SAFETY: bounds checked above.
-        unsafe {
-            let wr64 = |off: usize, val: u64| {
-                core::ptr::write_volatile(self.sgx_base.add(off).cast::<u64>(), val);
-            };
-            let already_held = self.hold_m5_gating_locked(false);
-            if configure {
-                wr64(0x21080, high);
-                wr64(0x21078, low);
-                wr64(0x4090, tag);
-                wr64(0x4098, payload);
-                wr64(0x21070, high);
-                wr64(0x21068, low);
+        let newly_held = {
+            let _tx = self.sksm_tx.lock();
+            // SAFETY: bounds checked above.
+            unsafe {
+                let wr64 = |off: usize, val: u64| {
+                    core::ptr::write_volatile(self.sgx_base.add(off).cast::<u64>(), val);
+                };
+                let already_held = self.hold_m5_gating_locked(false);
+                if configure {
+                    wr64(0x21080, high);
+                    wr64(0x21078, low);
+                    wr64(0x4090, tag);
+                    wr64(0x4098, payload);
+                    wr64(0x21070, high);
+                    wr64(0x21068, low);
+                }
+                if advance {
+                    self.m5_ksm_advance_locked(qid);
+                    if !already_held {
+                        self.m5_last_busy.store(shim::timer_counter(), Ordering::Relaxed);
+                        self.m5_gating_held.store(true, Ordering::Release);
+                    }
+                }
+                shim::dsb_sy();
+                if !advance && !already_held {
+                    self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0x4, 0, true);
+                }
+                advance && !already_held
             }
-            if advance {
-                self.m5_ksm_advance_locked(qid);
-                self.m5_gating_held.store(true, Ordering::Release);
-            }
-            shim::dsb_sy();
-            if !advance && !already_held {
-                self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0x4, 0, true);
-            }
-        }
+        };
+        self.arm_m5_gating_idle_if_needed(newly_held);
         Ok(())
     }
 
@@ -7151,32 +7208,36 @@ impl Firmware {
             return;
         }
         let term = ksm_prio_term(prio);
-        let _tx = self.sksm_tx.lock();
-        // SAFETY: bounds checked above.
-        unsafe {
-            self.hold_m5_gating_locked(true);
-            let wr64 = |off: usize, val: u64| {
-                core::ptr::write_volatile(self.sgx_base.add(off).cast::<u64>(), val);
-            };
-            if configure {
-                for (qid, va, dm) in [(fs_qid, fs_kick_gva, 1u64), (ta_qid, ta_kick_gva, 0u64)] {
-                    let tag = 0x0020_0800_0002_1008u64 | (u64::from(qid) << 44);
-                    let payload = ((dm + 1) << 60) | (va & 0x0000_07ff_ffff_ffe0) | term;
-                    let (low, high) = qid_mask(qid);
-                    if invalidate {
-                        wr64(0x21080, high);
-                        wr64(0x21078, low);
+        let newly_held = {
+            let _tx = self.sksm_tx.lock();
+            // SAFETY: bounds checked above.
+            unsafe {
+                let newly_held = !self.hold_m5_gating_locked(true);
+                let wr64 = |off: usize, val: u64| {
+                    core::ptr::write_volatile(self.sgx_base.add(off).cast::<u64>(), val);
+                };
+                if configure {
+                    for (qid, va, dm) in [(fs_qid, fs_kick_gva, 1u64), (ta_qid, ta_kick_gva, 0u64)] {
+                        let tag = 0x0020_0800_0002_1008u64 | (u64::from(qid) << 44);
+                        let payload = ((dm + 1) << 60) | (va & 0x0000_07ff_ffff_ffe0) | term;
+                        let (low, high) = qid_mask(qid);
+                        if invalidate {
+                            wr64(0x21080, high);
+                            wr64(0x21078, low);
+                        }
+                        wr64(0x4090, tag);
+                        wr64(0x4098, payload);
+                        wr64(0x21070, high);
+                        wr64(0x21068, low);
                     }
-                    wr64(0x4090, tag);
-                    wr64(0x4098, payload);
-                    wr64(0x21070, high);
-                    wr64(0x21068, low);
                 }
+                self.m5_ksm_advance_locked(fs_qid);
+                self.m5_ksm_advance_locked(ta_qid);
+                shim::dsb_sy();
+                newly_held
             }
-            self.m5_ksm_advance_locked(fs_qid);
-            self.m5_ksm_advance_locked(ta_qid);
-            shim::dsb_sy();
-        }
+        };
+        self.arm_m5_gating_idle_if_needed(newly_held);
     }
 
     pub(crate) fn sksm_try_advance_m5_render_pair(
@@ -7185,20 +7246,28 @@ impl Firmware {
     ) -> bool {
         if self.spec.is_j813_forms() { return false; }
         if self.sgx_base.is_null() || self.sgx_size <= 0xe01004 { return false; }
-        let _tx = self.sksm_tx.lock();
-        // SAFETY: bounds checked above (`sgx_size > 0xe01004`); stamp pointers are coherent DMA.
-        unsafe {
-            self.hold_m5_gating_locked(true);
-            self.m5_ksm_advance_locked(fs_qid);
-            self.m5_ksm_advance_locked(ta_qid);
-            shim::dsb_sy();
-            let core_pwr = core::ptr::read_volatile(self.sgx_base.add(0xe01000).cast::<u32>());
-            shim::dsb_sy();
-            if (core_pwr & 0xf) == 0 { return false; }
-            let (fs_st, ta_st) = (rd_u32(fs_stamp_cpu), rd_u32(ta_stamp_cpu));
-            fs_st.wrapping_sub(prev_target) >= 0x8000_0000
-                && ta_st.wrapping_sub(prev_target) >= 0x8000_0000
-        }
+        let (newly_held, ok) = {
+            let _tx = self.sksm_tx.lock();
+            // SAFETY: bounds checked above (`sgx_size > 0xe01004`); stamp pointers are coherent DMA.
+            unsafe {
+                let newly_held = !self.hold_m5_gating_locked(true);
+                self.m5_ksm_advance_locked(fs_qid);
+                self.m5_ksm_advance_locked(ta_qid);
+                shim::dsb_sy();
+                let core_pwr = core::ptr::read_volatile(self.sgx_base.add(0xe01000).cast::<u32>());
+                shim::dsb_sy();
+                let ok = if (core_pwr & 0xf) == 0 {
+                    false
+                } else {
+                    let (fs_st, ta_st) = (rd_u32(fs_stamp_cpu), rd_u32(ta_stamp_cpu));
+                    fs_st.wrapping_sub(prev_target) >= 0x8000_0000
+                        && ta_st.wrapping_sub(prev_target) >= 0x8000_0000
+                };
+                (newly_held, ok)
+            }
+        };
+        self.arm_m5_gating_idle_if_needed(newly_held);
+        ok
     }
 
     pub(crate) fn map_lower_pages(&self, lower_gva: u64, pages: &[u64]) -> Result {
@@ -8676,8 +8745,8 @@ impl Firmware {
                     pair_id, ta_event_id, fs_event_id, rgraph, rgraph_cached, rwork, rwork_gva,
                     ta_head: 0,
                     fs_head: 0, submitted: 0, stamp_base: 0, last_target: 0,
-                    last_clustered_ta_target: 0, last_rgen: 0,
-                    slot_target: [0; crate::vm::CLASSIC_RENDER_SLOTS],
+                    tilemaps: crate::queue::ClassicTilemaps::new(), last_rgen: 0,
+                    slot_target: [None; crate::vm::CLASSIC_RENDER_SLOTS],
                     slot_ta_head: [0; crate::vm::CLASSIC_RENDER_SLOTS],
                     slot_fs_head: [0; crate::vm::CLASSIC_RENDER_SLOTS], registered: false,
                     pool: None, managers: None, idle_since: None, scs_mode: false,
@@ -9122,26 +9191,28 @@ impl Firmware {
         }
     }
 
-    fn classic_qstate_state(qs_cpu: *mut u8, stamp_cpu: *mut u8, last_target: u32) -> (bool, bool) {
+    fn classic_qstate_state(
+        qs_cpu: *mut u8, stamp_cpu: *mut u8, last_target: Option<u32>,
+    ) -> (bool, bool) {
         // SAFETY: `qs_cpu` covers 0x60 B of DMA memory; `stamp_cpu` (if non-null) covers 64 B.
         unsafe {
             shim::flush_inval_range(qs_cpu, 0x60);
             let dn = u32::from_le(core::ptr::read_volatile(qs_cpu.cast::<u32>()));
             let rd = u32::from_le(core::ptr::read_volatile(qs_cpu.add(0x30).cast::<u32>()));
             let wr = u32::from_le(core::ptr::read_volatile(qs_cpu.add(0x40).cast::<u32>()));
-            let stamp_ok = if last_target == 0 || stamp_cpu.is_null() {
+            let stamp_ok = if stamp_cpu.is_null() {
                 true
             } else {
                 shim::flush_inval_range(stamp_cpu, 64);
                 let cur = u32::from_le(core::ptr::read_volatile(stamp_cpu.cast::<u32>()));
-                cur.wrapping_sub(last_target) < 0x8000_0000
+                classic_stamp_done(cur, last_target)
             };
             (dn == wr && rd == wr, stamp_ok)
         }
     }
 
     pub(crate) fn classic_qstate_idle(
-        &self, qs_cpu: *mut u8, stamp_cpu: *mut u8, last_target: u32,
+        &self, qs_cpu: *mut u8, stamp_cpu: *mut u8, last_target: Option<u32>,
     ) -> bool {
         if !self.spec.is_classic() || qs_cpu.is_null() || self.stopped() { return true; }
         if self.is_classic_recovering() { return false; }
@@ -9150,7 +9221,7 @@ impl Firmware {
     }
 
     fn classic_quarantine_idle(
-        &self, queues: &[(*mut u8, *mut u8)], last_target: u32, last_rgen: u64,
+        &self, queues: &[(*mut u8, *mut u8)], last_target: Option<u32>, last_rgen: u64,
     ) -> bool {
         if self.stopped() { return true; }
         if self.is_classic_recovering() { return false; }
@@ -9225,7 +9296,9 @@ impl Firmware {
                         e.pipe.fw_scratch.cpu.add(CL_USER_STAMP_OFF),
                     )]
                 };
-                self.classic_quarantine_idle(&qs, e.pipe.last_target, e.pipe.last_rgen)
+                self.classic_quarantine_idle(
+                    &qs, (e.pipe.submitted != 0).then_some(e.pipe.last_target), e.pipe.last_rgen,
+                )
             },
             |e| {
                 self.classic_quarantine_waiting.left(false);
@@ -9249,7 +9322,9 @@ impl Firmware {
                         e.pipe.rgraph.cpu.add(CL_R_FS_USER_STAMP_OFF), ),
                     ]
                 };
-                self.classic_quarantine_idle(&qs, e.pipe.last_target, e.pipe.last_rgen)
+                self.classic_quarantine_idle(
+                    &qs, (e.pipe.submitted != 0).then_some(e.pipe.last_target), e.pipe.last_rgen,
+                )
             },
             |e| {
                 self.classic_quarantine_waiting.left(false);
@@ -9999,7 +10074,10 @@ impl Firmware {
         ] {
             shim::delayed_work_cancel(dw);
         }
-        self.release_m5_gating_hold();
+        {
+            let _tx = self.sksm_tx.lock();
+            self.release_m5_gating_hold();
+        }
         self.stop_m5_thermal();
         let ctx = self.clpc_ctx.lock().clone();
         if let Some(ctx) = ctx {
@@ -10473,7 +10551,6 @@ impl Firmware {
         shim::delayed_work_cancel(self.classic_scrub_work());
         shim::delayed_work_cancel(self.classic_waiter_work());
         self.abort_all_slots(ENODEV);
-        self.release_m5_gating_hold();
         self.force_clear_pmp_gpu_busy();
         self.set_clpc_ctx(None);
         let is_classic = self.spec.is_classic();
@@ -10485,6 +10562,11 @@ impl Firmware {
             if self.rtk_users.load(Ordering::Acquire) == 0
                 && self.kick_in_flight.load(Ordering::Acquire) == 0 { break; }
             fsleep(Delta::from_micros(200));
+        }
+        shim::delayed_work_cancel(self.m5_idle_work());
+        {
+            let _tx = self.sksm_tx.lock();
+            self.release_m5_gating_hold();
         }
         /* Phase A: Quiesce GFX first then GFX1 on Classic; reversed on SKSM. */
         let idle_allowed = self.spec.has_flag(CHIP_F_IDLE_POWER_OFF);

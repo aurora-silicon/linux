@@ -2771,6 +2771,14 @@ mod tests {
 
     #[test]
     fn test_classic_quarantine_reclaim() {
+        let before_wrap = 0xffff_ff00;
+        let fs_done = fw::classic_stamp_done(before_wrap, Some(0));
+        checks!(fw::classic_stamp_done(before_wrap, None),
+            !fs_done, fw::classic_stamp_done(0, Some(0)),
+            fw::classic_stamp_done(0, Some(before_wrap)),
+            !fw::classic_stamp_done(0, Some(0x100)),
+            !fw::classic_pipe_reclaimable(true, fs_done, 5, 5),
+            fw::classic_pipe_reclaimable(true, fs_done, 5, 6));
         checks!(fw::classic_pipe_reclaimable(true, false, 4, 5),
             !fw::classic_pipe_reclaimable(false, false, 4, 5),
             !fw::classic_pipe_reclaimable(true, false, 5, 5),
@@ -8020,15 +8028,13 @@ mod tests {
         );
         assert!(cl.ct_bytes <= vm::CLASSIC_CT_BYTES as u64);
         assert!(cl.meta_bytes <= cmd::CLASSIC_CT_META_2C_BYTES as u64);
-        checks!(
-            queue::classic_needs_clustered_ta_barrier(true, true, 0x100, false, 0),
-            !queue::classic_needs_clustered_ta_barrier(true, false, 0x100, false, 0),
-            !queue::classic_needs_clustered_ta_barrier(false, true, 0x100, false, 0),
-            !queue::classic_needs_clustered_ta_barrier(true, true, 0, false, 0),
-            !queue::classic_needs_clustered_ta_barrier(true, true, 0x100, true, 0x100),
-            !queue::classic_needs_clustered_ta_barrier(true, true, 0x100, true, 0x200),
-            queue::classic_needs_clustered_ta_barrier(true, true, 0x200, true, 0x100)
-        );
+        // A 1080p pass needs 960 KiB. Four in flight must not depend on
+        // one another just because they came from the same render pool.
+        let mut ct = queue::ClassicTilemaps::new();
+        assert_eq!(cl.ct_bytes, 0xf0000);
+        for i in 0..4 {
+            assert_eq!(ct.reserve(i, i, cl.ct_bytes), (i as u64 * cl.ct_bytes, None));
+        }
 
         let cl4 = ok!(cmd::ClassicClusterLayout::new_for(
             &geo,
@@ -8058,6 +8064,24 @@ mod tests {
             rt_reg(&v, 0x1c9a8) => Some(0x3c),
             rt_reg(&v, 0x1c920) => Some(cl.m1 - cmd::COMPACT_USER_BASE)
         );
+    }
+
+    #[test]
+    fn test_classic_tilemap_reuse() {
+        let mut ct = queue::ClassicTilemaps::new();
+        let cap = vm::CLASSIC_CT_BYTES as u64;
+        let last = vm::CLASSIC_RENDER_SLOTS - 1;
+        assert_eq!(ct.reserve(last, 0, cap / 4), (0, None));
+        assert_eq!(ct.reserve(0, 1, 0), (0, None));
+        assert_eq!(ct.reserve(1, 2, cap / 4), (cap / 4, None));
+        assert_eq!(ct.reserve(2, 3, cap / 2), (cap / 2, None));
+        // Wrap, overlapping two writers but not the immediately preceding TA.
+        assert_eq!(ct.reserve(3, 4, cap / 2), (0, Some(1)));
+        // The older half is no longer live. A full-pool pass still needs slot 4.
+        assert_eq!(ct.reserve(4, 1, cap / 2), (cap / 2, None));
+        assert_eq!(ct.reserve(5, 2, cap), (0, Some(4)));
+        assert_eq!(ct.reserve(6, 0, 32), (0, None));
+        assert_eq!(ct.reserve(7, 1, 32), (crate::chip::PAGE_SIZE as u64, None));
     }
 
     #[test]
@@ -11375,6 +11399,22 @@ mod tests {
             )
             .is_err(),
             uat::validate_reserved_extents(&[(lim - 0x4000, 0x8000)], oas).is_err(),
+        );
+    }
+
+    #[test]
+    fn test_m5_gating_idle_action() {
+        let freq = 24_000_000u64;
+        let ms = |n: u64| n * (freq / 1000);
+        eqs!(
+            fw::m5_gating_idle_action(true, ms(100), ms(0), freq) => fw::M5GatingIdleAction::Rearm(16),
+            fw::m5_gating_idle_action(false, ms(10), ms(0), freq) => fw::M5GatingIdleAction::Rearm(7),
+            fw::m5_gating_idle_action(false, ms(15), ms(0), freq) => fw::M5GatingIdleAction::Rearm(2),
+            fw::m5_gating_idle_action(false, ms(16), ms(0), freq) => fw::M5GatingIdleAction::Release,
+            fw::m5_gating_idle_action(false, ms(50), ms(0), freq) => fw::M5GatingIdleAction::Release,
+            fw::m5_gating_idle_action(false, ms(10).wrapping_sub(1), u64::MAX, freq) => fw::M5GatingIdleAction::Rearm(7),
+            fw::m5_gating_idle_action(false, ms(16).wrapping_sub(1), u64::MAX, freq) => fw::M5GatingIdleAction::Release,
+            fw::m5_gating_idle_action(false, 0, 0, 0) => fw::M5GatingIdleAction::Release,
         );
     }
 
