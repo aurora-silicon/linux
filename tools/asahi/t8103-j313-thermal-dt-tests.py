@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Verify T8103 CPU cooling cells and J313 passive thermal zone in compiled DTBs."""
+"""Verify T8103 SoC die limits, CPU cooling cells, and J313 passive thermal zone."""
 
 import argparse
 from pathlib import Path
@@ -12,6 +12,9 @@ ALL_BOARDS = ("t8103-j313", "t8103-j274", "t8103-j293", "t8103-j456", "t8103-j45
 OTHER_BOARDS = ("t8103-j274", "t8103-j293", "t8103-j456", "t8103-j457")
 E_CPUS = ("cpu_e0", "cpu_e1", "cpu_e2", "cpu_e3")
 P_CPUS = ("cpu_p0", "cpu_p1", "cpu_p2", "cpu_p3")
+SOC_DIE_KEYS = ("Te3b", "Tp2b", "Tp3b", "Tp4b", "Tp5b", "Tp7b", "Tp8b", "Tp9b")
+SOC_DIE_PASSIVE_MC = 94000
+SOC_DIE_HOT_MC = 111000
 THERMAL_NO_LIMIT = 0xFFFFFFFF
 
 
@@ -84,6 +87,20 @@ def compile_dtb(tree, output, dtc, board, mutation):
         )
     elif mutation == "spill-other-board" and board == "t8103-j293":
         text += "\n&smc_hwmon { #thermal-sensor-cells = <1>; };\n"
+    elif mutation == "drop-soc-die-passive" and board == "t8103-j313":
+        text += "\n&smc_hwmon { /delete-property/ apple,soc-die-passive-millicelsius; };\n"
+    elif mutation == "drop-soc-die-hot" and board == "t8103-j274":
+        text += "\n&smc_hwmon { /delete-property/ apple,soc-die-hot-millicelsius; };\n"
+    elif mutation == "wrong-soc-die-limits" and board == "t8103-j293":
+        text += (
+            "\n&smc_hwmon { apple,soc-die-passive-millicelsius = <100000>; "
+            "apple,soc-die-hot-millicelsius = <110000>; };\n"
+        )
+    elif mutation == "inverted-soc-die-limits" and board == "t8103-j456":
+        text += (
+            "\n&smc_hwmon { apple,soc-die-passive-millicelsius = <111000>; "
+            "apple,soc-die-hot-millicelsius = <94000>; };\n"
+        )
 
     subprocess.run([dtc, "-@", "-q", "-I", "dts", "-O", "dtb", "-o", str(dtb)],
                    input=text.encode("utf-8"), check=True)
@@ -96,6 +113,38 @@ def check_cpu_cooling_cells(dtb):
         cells = tuple(int(v) for v in fdtget(dtb, cpu, "#cooling-cells", "u"))
         if cells != (2,):
             raise AssertionError(f"{dtb.name}: {cpu}/#cooling-cells={cells}, expected (2,)")
+
+
+def check_soc_die_limits(dtb):
+    smc_hwmon = symbol(dtb, "smc_hwmon")
+    keys = tuple(fdtget(dtb, smc_hwmon, "apple,soc-die-keys", "s"))
+    if keys != SOC_DIE_KEYS:
+        raise AssertionError(
+            f"{dtb.name}: {smc_hwmon}/apple,soc-die-keys={keys}, expected {SOC_DIE_KEYS}"
+        )
+
+    passive = tuple(
+        int(v) for v in fdtget(dtb, smc_hwmon, "apple,soc-die-passive-millicelsius", "u")
+    )
+    if passive != (SOC_DIE_PASSIVE_MC,):
+        raise AssertionError(
+            f"{dtb.name}: {smc_hwmon}/apple,soc-die-passive-millicelsius={passive}, "
+            f"expected ({SOC_DIE_PASSIVE_MC},)"
+        )
+
+    hot = tuple(
+        int(v) for v in fdtget(dtb, smc_hwmon, "apple,soc-die-hot-millicelsius", "u")
+    )
+    if hot != (SOC_DIE_HOT_MC,):
+        raise AssertionError(
+            f"{dtb.name}: {smc_hwmon}/apple,soc-die-hot-millicelsius={hot}, "
+            f"expected ({SOC_DIE_HOT_MC},)"
+        )
+
+    if not (0 < passive[0] < hot[0] <= 150000):
+        raise AssertionError(
+            f"{dtb.name}: invalid SoC die limits passive={passive[0]} hot={hot[0]}"
+        )
 
 
 def check_j313(dtb):
@@ -189,6 +238,10 @@ def main():
             "drop-integral-tc",
             "wrong-e-cap",
             "spill-other-board",
+            "drop-soc-die-passive",
+            "drop-soc-die-hot",
+            "wrong-soc-die-limits",
+            "inverted-soc-die-limits",
         ),
     )
     args = parser.parse_args()
@@ -199,6 +252,7 @@ def main():
         for board in ALL_BOARDS:
             dtb = compile_dtb(tree, args.output, args.dtc, board, args.mutation)
             check_cpu_cooling_cells(dtb)
+            check_soc_die_limits(dtb)
             if board == "t8103-j313":
                 check_j313(dtb)
             elif board in OTHER_BOARDS:
