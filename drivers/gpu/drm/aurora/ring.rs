@@ -547,7 +547,10 @@ pub(crate) fn decode_packet(
             const MAX_FB_DIM: u32 = 16384;
             const MAX_FB_LAYERS: u16 = 2048;
             let r: uapi::drm_aurora_pkt_render = read_pod(pkt, off).ok_or(EINVAL)?;
-            if r.render_flags & VERTEX_SCRATCH != 0 && limits.classic && limits.scratch_va.is_none() {
+            if r.render_flags & VERTEX_SCRATCH != 0
+                && limits.classic
+                && limits.scratch_va.is_none()
+            {
                 return Err(EOPNOTSUPP);
             }
             if r.width_px == 0
@@ -684,7 +687,8 @@ pub(crate) fn decode_packet(
             }
             uapi::drm_aurora_sub_type_DRM_AURORA_SUB_SCRATCH_HELPERS => {
                 let (start, end) = limits.scratch_va.ok_or(EOPNOTSUPP)?;
-                let render = u32::from(hdr.type_) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER;
+                let render =
+                    u32::from(hdr.type_) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER;
                 let count = if render { 2 } else { 1 };
                 let size = core::mem::size_of::<uapi::drm_aurora_scratch_helper>();
                 if usize::from(sub.count) != count
@@ -699,13 +703,17 @@ pub(crate) fn decode_packet(
                     if h.binary == 0 && h.config == 0 && h.data == 0 {
                         continue;
                     }
-                    if h.binary & 1 == 0 || h.config & !(1 << 16) != 0
-                        || !(start..end).contains(&h.data) || h.data & 0x3fff != 0
+                    if h.binary & 1 == 0
+                        || h.config & !(1 << 16) != 0
+                        || !(start..end).contains(&h.data)
+                        || h.data & !crate::chip::PAGE_MASK != 0
                     {
                         return Err(EINVAL);
                     }
                     *dst = crate::v27_2_render::HelperProgram {
-                        binary: h.binary, config: h.config, data: h.data,
+                        binary: h.binary,
+                        config: h.config,
+                        data: h.data,
                     };
                 }
                 if out.helpers.iter().all(|h| h.binary == 0) {
