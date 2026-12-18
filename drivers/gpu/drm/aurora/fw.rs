@@ -9093,20 +9093,18 @@ impl Firmware {
             }
             rgraph_cached.clean_all();
             shim::dsb_sy();
-            Ok(KBox::new(
-                ClassicRenderPipe {
-                    pair_id, ta_event_id, fs_event_id, rgraph, rgraph_cached, rwork, rwork_gva,
-                    ta_head: 0,
-                    fs_head: 0, submitted: 0, stamp_base: 0, last_target: 0,
-                    tilemaps: crate::queue::ClassicTilemaps::new(), last_rgen: 0,
-                    slot_target: [None; crate::vm::CLASSIC_RENDER_SLOTS],
-                    slot_ta_head: [0; crate::vm::CLASSIC_RENDER_SLOTS],
-                    slot_fs_head: [0; crate::vm::CLASSIC_RENDER_SLOTS], registered: false,
-                    pool: None, managers: None, idle_since: None, scs_mode: false,
-                    scs_bound: ScsBinding::NONE,
-                },
-                GFP_KERNEL,
-            )?)
+            let slot = KBox::<ClassicRenderPipe>::new_uninit(GFP_KERNEL)?;
+            Ok(slot.write(ClassicRenderPipe {
+                pair_id, ta_event_id, fs_event_id, rgraph, rgraph_cached, rwork, rwork_gva,
+                ta_head: 0,
+                fs_head: 0, submitted: 0, stamp_base: 0, last_target: 0,
+                tilemaps: crate::queue::ClassicTilemaps::new(), last_rgen: 0,
+                slot_target: [None; crate::vm::CLASSIC_RENDER_SLOTS],
+                slot_ta_head: [0; crate::vm::CLASSIC_RENDER_SLOTS],
+                slot_fs_head: [0; crate::vm::CLASSIC_RENDER_SLOTS], registered: false,
+                pool: None, managers: None, idle_since: None, scs_mode: false,
+                scs_bound: ScsBinding::NONE,
+            }))
         })();
         if init_res.is_err() {
             let mut pool = self.classic_render_pipes.lock();

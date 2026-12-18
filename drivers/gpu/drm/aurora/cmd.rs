@@ -130,6 +130,7 @@ pub(crate) fn encode_classic_notifier(dst: &mut [u8], threshold_va: u64, context
     put_u32(dst, 0x114, 1);
 }
 
+#[inline(never)]
 pub(crate) fn encode_classic_qinfo(
     dst: &mut [u8], is_g15s: bool, qstate_va: u64, ring_va: u64, job_list_va: u64, qinfo_va: u64,
     sched_ctx_va: u64,
