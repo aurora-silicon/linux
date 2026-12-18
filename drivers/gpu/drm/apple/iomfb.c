@@ -9395,6 +9395,8 @@ struct iomfb_atomic_transaction {
 	/* That change, once its present went out with it. */
 	u64 cursor_sent;
 	bool cursor_off;
+	/* Cursor FB dropped by iomfb_peer_fit_h17p(); resync after this swap settles. */
+	bool cursor_suppressed;
 };
 
 static void iomfb_reservation_drop_locked(struct iomfb_reservation *resv)
@@ -9418,11 +9420,12 @@ static void iomfb_reservation_drop_locked(struct iomfb_reservation *resv)
  * sent as nothing: displayed on both engines, the present then releases the
  * peer's holds of that slot.
  */
-static void iomfb_peer_fit_h17p(struct apple_dcp *dcp, struct iomfb_atomic_input *in,
-				unsigned int budget)
+static u32 iomfb_peer_fit_h17p(struct apple_dcp *dcp, struct iomfb_atomic_input *in,
+			       unsigned int budget)
 {
 	u8 peers = iomfb_peers_h17p(dcp);
 	unsigned int slot;
+	u32 dropped = 0;
 
 	for (slot = 0; peers && slot < SWAP_SURFACES; slot++) {
 		if (!in->fb[slot] ||
@@ -9434,7 +9437,9 @@ static void iomfb_peer_fit_h17p(struct apple_dcp *dcp, struct iomfb_atomic_input
 		drm_framebuffer_put(in->fb[slot]);
 		in->fb[slot] = NULL;
 		in->shown &= ~BIT(slot);
+		dropped |= BIT(slot);
 	}
+	return dropped;
 }
 
 /*
@@ -9468,6 +9473,7 @@ static void iomfb_atomic_start(struct apple_dcp *dcp,
 	struct iomfb_atomic_transaction *atomic = container_of(transaction,
 					 struct iomfb_atomic_transaction, transaction);
 	unsigned int budget = atomic->resv ? atomic->resv->budget : IOMFB_DROPPED_MAX;
+	bool cursor_dropped = false;
 
 	/* From here the present's own scanout counts for it. */
 	iomfb_reservation_drop_locked(atomic->resv);
@@ -9477,8 +9483,12 @@ static void iomfb_atomic_start(struct apple_dcp *dcp,
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
-	if (!dcp_is_ext26(dcp))
-		iomfb_peer_fit_h17p(dcp, &atomic->input, budget);
+	if (!dcp_is_ext26(dcp)) {
+		u32 dropped = iomfb_peer_fit_h17p(dcp, &atomic->input, budget);
+
+		if (dcp->cursor_has_surf && (dropped & BIT(dcp->cursor_surf)))
+			cursor_dropped = true;
+	}
 	atomic->scanout = iomfb_scanout_prepare_h17p(dcp, &atomic->input);
 	if (!atomic->scanout) {
 		/* Only native26 admission refuses unexposed backing nonfatally. */
@@ -9489,7 +9499,13 @@ static void iomfb_atomic_start(struct apple_dcp *dcp,
 		return;
 	}
 	dcp->iomfb.next_scanout = atomic->scanout;
-	iomfb_atomic_cursor(dcp, atomic, true);
+	if (cursor_dropped) {
+		iomfb_atomic_cursor(dcp, atomic, false);
+		WRITE_ONCE(dcp->cursor_resync, true);
+		atomic->cursor_suppressed = true;
+	} else {
+		iomfb_atomic_cursor(dcp, atomic, true);
+	}
 	/* The first frame since the wake, the compositor's: the held level goes with it. */
 	WRITE_ONCE(dcp->s2r_scanout_stale, false);
 	if (READ_ONCE(dcp->s2r_scanout_hold)) {
@@ -9533,6 +9549,15 @@ static void iomfb_atomic_release(struct iomfb_transaction *transaction)
 				dcp->cursor_retries++;
 				apple_cursor_resync_later(&dcp->crtc->base);
 			}
+		}
+	} else if (atomic->cursor_suppressed) {
+		struct apple_dcp *dcp = atomic->dcp;
+
+		lockdep_assert_held(&dcp->iomfb.lock);
+		if (READ_ONCE(dcp->cursor_resync) && dcp->crtc &&
+		    dcp->cursor_retries < IOMFB_CURSOR_RETRIES) {
+			dcp->cursor_retries++;
+			apple_cursor_resync_later(&dcp->crtc->base);
 		}
 	}
 	iomfb_scanout_put_h17p(atomic->dcp, atomic->scanout);

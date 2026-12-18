@@ -92,7 +92,7 @@ struct apple_dcp {
  struct {void *data;} chunks;bool native,crashed,ext26_control_pending,ext26_blanked,ext26_normal,ext26_early_complete;
  unsigned ext26_epochs;u64 ext26_retained_bytes;struct list_head ext26_retained;
  int fw_compat;bool boot_surface_pending;struct work_struct vblank_wq,bl_update_wq;
- bool cursor_has_surf,cursor_off,cursor_resync;u64 cursor_seq_done;
+ bool cursor_has_surf,cursor_off,cursor_resync;u32 cursor_surf;u64 cursor_seq_done;
  u8 cursor_retries;struct apple_crtc *crtc;
 };
 static unsigned cursor_resyncs;
@@ -258,6 +258,35 @@ int main(void){
  assert(y.cursor_seq_done==3&&!y.cursor_off);
  assert(!y.iomfb.active&&!y.iomfb.queued);
  list_for_each_entry_safe(f,n,&y.ext26_retained,link){list_del(&f->link);iomfb_scanout_release_h17p(f);}
+ /* Cursor slot 1: paired modeset preserves 9th cursor FB; non-modeset peer drop resyncs. */
+ {
+  struct apple_dcp p={0};setup(&p);p.native=false;
+  p.cursor_has_surf=true;p.cursor_surf=1;p.crtc=&yc;
+  struct drm_framebuffer fb9={.obj={&o},.refs=1};
+  struct drm_atomic_commit cm={.refs=1,.count=1,.plane={{.iomfb_surf=1}},.new={{.crtc=&c,.visible=true,.fb=&fb9}}};
+  struct iomfb_reservation *r=calloc(1,sizeof(*r));
+  INIT_LIST_HEAD(&r->link);r->dcp=&p;r->budget=2*IOMFB_DROPPED_MAX;
+  mock_peers=1;mock_held_count=IOMFB_DROPPED_MAX;mock_resv=r;
+  unsigned prev_resyncs=cursor_resyncs;
+  iomfb_queue_atomic(&p,&c,&cm,1,false);iomfb_queue_work(&p.iomfb.work);
+  assert(p.iomfb.next_scanout && p.iomfb.next_scanout->fb[1]==&fb9 && !p.cursor_resync);
+  p.iomfb.active->completed=p.iomfb.active->shown=true;
+  p.present_state_h17p.pending=false;iomfb_queue_advance(&p);
+  iomfb_scanout_put_h17p(&p,p.iomfb.next_scanout);p.iomfb.next_scanout=NULL;
+  assert(!p.cursor_resync && cursor_resyncs==prev_resyncs);
+  /* Ordinary non-modeset commit past peer budget drops cursor FB and triggers resync. */
+  struct iomfb_reservation *r2=calloc(1,sizeof(*r2));
+  INIT_LIST_HEAD(&r2->link);r2->dcp=&p;r2->budget=IOMFB_DROPPED_MAX;
+  mock_resv=r2;
+  iomfb_queue_atomic(&p,&c,&cm,2,false);iomfb_queue_work(&p.iomfb.work);
+  assert(p.iomfb.next_scanout && p.iomfb.next_scanout->fb[1]==NULL && p.cursor_resync);
+  p.iomfb.active->completed=p.iomfb.active->shown=true;
+  p.present_state_h17p.pending=false;iomfb_queue_advance(&p);
+  iomfb_scanout_put_h17p(&p,p.iomfb.next_scanout);p.iomfb.next_scanout=NULL;
+  assert(p.cursor_resync && cursor_resyncs==prev_resyncs+1 && p.cursor_retries==1);
+  mock_peers=0;mock_held_count=0;
+  assert(fb9.refs==1&&cm.refs==1);
+ }
  assert(fb.refs==1&&s.refs==1);
 }
 '''
