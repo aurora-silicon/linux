@@ -615,6 +615,13 @@ impl Tier3DmQueue {
         shim::dsb_sy();
         Ok((next, self.published))
     }
+
+    fn rollback(&mut self, prev_head: u32, prev_published: u64) {
+        self.head = prev_head;
+        self.published = prev_published;
+        wr32_vol(self.positions.cpu, 0x40, prev_head);
+        shim::dsb_sy();
+    }
 }
 
 /// 48-slot double-buffered Tier 3 compute command pool (`#6154` invariants).
@@ -907,7 +914,11 @@ impl Tier3PendingFsQueue {
     }
 
     pub(crate) const fn should_defer(&self) -> bool {
-        self.published.is_some()
+        self.published.is_some() || self.len > 0
+    }
+
+    pub(crate) const fn is_full(&self) -> bool {
+        self.len >= RENDER_PASS_SLOTS
     }
 
     pub(crate) const fn len(&self) -> usize {
@@ -1212,6 +1223,7 @@ pub(crate) struct Tier3Runtime {
     fs_pos_cpu: usize,
     comp_slot: Arc<StampSlot>,
     render_slot: Arc<StampSlot>,
+    comp_preempt_bytes: usize,
     #[pin]
     cursor_gate: SpinLockIrq<Tier3CursorGate>,
     #[pin]
@@ -1574,7 +1586,7 @@ impl Tier3Runtime {
             let _ = retire(cs, rs);
             let (done, fs_kicked) = {
                 let mut s = self.submit.lock();
-                let (kicked, _) = self.reap_retired_locked(&mut s);
+                let kicked = self.reap_retired_locked(&mut s);
                 let comp_slot_busy = s
                     .comp_slot_vm
                     .iter()
@@ -1607,23 +1619,25 @@ impl Tier3Runtime {
     }
 
     /// Promotes the next queued FS command onto `fs_queue` once the active FS has retired.
-    /// Returns `(fs_kicked, fs_pending_blocked)`.
-    fn pump_pending_fs_locked(&self, s: &mut Tier3SubmitInner) -> (bool, bool) {
+    /// Returns `true` when an FS command was published and needs `FS_DOORBELL`.
+    fn pump_pending_fs_locked(&self, s: &mut Tier3SubmitInner) -> bool {
         let Some(next) = s.render.fs_fifo.peek_ready() else {
-            return (false, false);
+            return false;
         };
         if !self.healthy.load(Ordering::Acquire) {
-            return (false, false);
+            return false;
         }
         if !self.tx_ring_has_space(FS_SUBMISSION_RING) || !s.fs_queue.can_push(2) {
-            return (false, true);
+            return false;
         }
         let fs_first = !s.fs_queue.announced;
+        let prev_head = s.fs_queue.head;
+        let prev_published = s.fs_queue.published;
         let Ok((fs_head, fs_ord)) = s.fs_queue.push_commands(&[
             next.fs_cmd_va + v27_2_render::OWN_BARRIER_AT as u64,
             next.fs_cmd_va,
         ]) else {
-            return (false, true);
+            return false;
         };
         self.cursor_gate
             .lock()
@@ -1640,18 +1654,19 @@ impl Tier3Runtime {
             .is_err()
         {
             self.cursor_gate.lock().pop_back_render();
-            return (false, true);
+            s.fs_queue.rollback(prev_head, prev_published);
+            return false;
         }
         s.fs_queue.announced = true;
         let _ = s.render.fs_fifo.commit_front();
-        (true, false)
+        true
     }
 
     /// Reaps every retired compute/render flight whose stamp has been retired by `StampSlot`,
     /// reclaims unacked tracking slots once firmware unlinks them (`tracking[0x94] == 0`),
     /// and promotes the next deferred FS pass when `fs_queue` drains.
-    /// Returns `(fs_kicked, fs_pending_blocked)`.
-    fn reap_retired_locked(&self, s: &mut Tier3SubmitInner) -> (bool, bool) {
+    /// Returns `true` when a deferred FS command was published and needs `FS_DOORBELL`.
+    fn reap_retired_locked(&self, s: &mut Tier3SubmitInner) -> bool {
         let comp_retired = self.comp_slot.retired_lockless();
         let mut busy = s.comp_pool.state.busy_mask();
         while busy != 0 {
@@ -2247,12 +2262,14 @@ impl Tier3Runtime {
             GFP_KERNEL,
         )?;
 
+        let comp_pool = Tier3CompPool::new(&pool, layout, preempt1)?;
+        let comp_preempt_bytes = comp_pool.preempt_bytes;
         let submit_inner = KBox::new(
             Tier3SubmitInner {
                 compute_queue,
                 ta_queue,
                 fs_queue,
-                comp_pool: Tier3CompPool::new(&pool, layout, preempt1)?,
+                comp_pool,
                 render: Tier3RenderState::new(&pool, layout)?,
                 comp_slot_stamp: [0; v27_2_abi::POOL_SLOTS],
                 comp_slot_vm: [const { None }; v27_2_abi::POOL_SLOTS],
@@ -2298,6 +2315,7 @@ impl Tier3Runtime {
                 fs_pos_cpu,
                 comp_slot,
                 render_slot,
+                comp_preempt_bytes,
                 cursor_gate <- new_spinlock_irq!(Tier3CursorGate::new(1, 0)),
                 event_ring_lock <- new_spinlock_irq!(()),
                 last_stall_comp: AtomicU64::new(u64::MAX),
@@ -2486,8 +2504,9 @@ impl Tier3Runtime {
         let vm_asid = vm.asid();
         let vm_uid = vm.uid();
         let c = &decoded.compute;
+        vm.ensure_tier3_comp_preempt(TIER3_COMP_PREEMPT_LOWER_BASE, self.comp_preempt_bytes)?;
         let mut s = self.submit.lock();
-        if self.reap_retired_locked(&mut s).0 {
+        if self.reap_retired_locked(&mut s) {
             *pending_db |= TIER3_DB_FS;
         }
 
@@ -2500,8 +2519,6 @@ impl Tier3Runtime {
                 .oldest_pending()
                 .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
         }
-        let preempt_bytes = s.comp_pool.preempt_bytes;
-        vm.ensure_tier3_comp_preempt(TIER3_COMP_PREEMPT_LOWER_BASE, preempt_bytes)?;
         let off = loop {
             let Some(cand) = s.comp_pool.state.allocate() else {
                 if let Some(f) = self.comp_slot.oldest_pending() {
@@ -2732,7 +2749,7 @@ impl Tier3Runtime {
         if scratch_epoch != self.render_recovery_epoch.load(Ordering::Relaxed) {
             return Ok(Tier3Submit::Retry);
         }
-        if self.reap_retired_locked(&mut s).0 {
+        if self.reap_retired_locked(&mut s) {
             *pending_db |= TIER3_DB_FS;
         }
 
@@ -2843,6 +2860,7 @@ impl Tier3Runtime {
 
         let defer_fs = s.render.fs_fifo.should_defer();
         if (!defer_fs && (!self.tx_ring_has_space(FS_SUBMISSION_RING) || !s.fs_queue.can_push(2)))
+            || (defer_fs && s.render.fs_fifo.is_full())
             || !self.tx_ring_has_space(TA_SUBMISSION_RING)
             || !s.ta_queue.can_push(2)
             || self.render_slot.in_flight() >= RENDER_PASS_SLOTS
@@ -3315,7 +3333,7 @@ impl Tier3Runtime {
         s.render.active_scenes += 1;
         s.render.next_buf = (bidx + 1) % RENDER_PASS_SLOTS;
         if let Some(p) = deferred_fs {
-            let _ = s.render.fs_fifo.push(p);
+            let _ = kernel::warn_on!(!s.render.fs_fifo.push(p));
             *pending_db |= TIER3_DB_TA;
         } else {
             s.render.fs_fifo.mark_published(fs_stamp_val);
@@ -3478,7 +3496,7 @@ impl Tier3Runtime {
                 }
             }
         }
-        let (fs_kicked, fs_pending_blocked) = {
+        let fs_kicked = {
             let mut s = self.submit.lock();
             self.reap_retired_locked(&mut s)
         };
@@ -3492,7 +3510,7 @@ impl Tier3Runtime {
             shim::dsb_ld();
             rd32_vol(st.cpu, 0x20) != rd32_vol(st.cpu, 0x00)
         };
-        if blocked || ring_more || fs_pending_blocked {
+        if blocked || ring_more {
             return !blocked;
         }
         // A stopped DM can leave its stamp ahead of its cursor indefinitely.

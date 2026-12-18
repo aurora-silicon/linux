@@ -3326,7 +3326,8 @@ impl Vm {
     }
 
     /// Map multiple internal driver VA ranges into this VM under one page-table
-    /// lock and one coalesced ASID TLBI.
+    /// lock and one coalesced ASID TLBI. All-or-nothing: any partial prefix is
+    /// unmapped before releasing the lock if an entry fails.
     pub(crate) fn map_internal_batch(&self, entries: &[(u64, &[u64], u64)]) -> Result {
         if entries.is_empty() {
             return Ok(());
@@ -3334,11 +3335,23 @@ impl Vm {
         let (res, mut freed_l3, asid) = {
             let mut g = self.inner.lock();
             let mut res = Ok(());
+            let mut mapped = 0usize;
             for &(gva, pages, attrs) in entries {
                 if let Err(e) = g.pt.map_fw_pages(gva, pages, attrs) {
+                    let mut unmapped = false;
+                    for &(u_gva, u_pages, _) in &entries[..mapped] {
+                        let size = (u_pages.len() as u64) * (PAGE_SIZE as u64);
+                        if size != 0 && g.pt.unmap_range(u_gva, size) != 0 {
+                            unmapped = true;
+                        }
+                    }
+                    if unmapped {
+                        shim::dsb_sy();
+                    }
                     res = Err(e);
                     break;
                 }
+                mapped += 1;
             }
             (res, g.pt.take_freed_pt(), g.binding.asid())
         };
