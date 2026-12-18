@@ -2663,9 +2663,6 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
 	struct v27_idle_test *t;
 	struct apple_dcp *dcp;
 	struct dcp_swap_submit_req_h17p *req;
-	struct drm_plane *primary;
-	struct drm_plane *overlay;
-	struct drm_crtc *crtc;
 	struct drm_crtc_state *cs;
 	struct drm_framebuffer *fb;
 
@@ -2680,20 +2677,11 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
 	t = v27_idle_test_init(test, false);
 	dcp = &t->dcp;
 	req = kunit_kzalloc(test, sizeof(*req), GFP_KERNEL);
-	primary = kunit_kzalloc(test, sizeof(*primary), GFP_KERNEL);
-	overlay = kunit_kzalloc(test, sizeof(*overlay), GFP_KERNEL);
-	crtc = kunit_kzalloc(test, sizeof(*crtc), GFP_KERNEL);
 	cs = kunit_kzalloc(test, sizeof(*cs), GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, req);
-	KUNIT_ASSERT_NOT_NULL(test, primary);
-	KUNIT_ASSERT_NOT_NULL(test, overlay);
-	KUNIT_ASSERT_NOT_NULL(test, crtc);
 	KUNIT_ASSERT_NOT_NULL(test, cs);
 
-	primary->index = 0;
-	overlay->index = 1;
-	crtc->primary = primary;
 	fb->funcs = &v27_multi_surface_fb_funcs;
 	kref_init(&fb->base.refcount);
 	dcp->panel.has_mini_led = true;
@@ -2704,7 +2692,6 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
 	cs->mode.vtotal = 1664;
 	cs->mode.clock = 255590;
 	cs->adjusted_mode = cs->mode;
-	cs->plane_mask = drm_plane_mask(primary);
 
 	req->surf[0].base.width = 2560;
 	req->surf[0].base.height = 1664;
@@ -2731,7 +2718,7 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
 	req->surf_null[0] = 0;
 
 	/* Single primary plane arms both idle cache and BLM settle. */
-	iomfb_v27_flush_idle_blm(dcp, crtc, cs, fb, req);
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, fb, req);
 	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_pending_valid);
 	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_pending_valid);
 	KUNIT_ASSERT_PTR_EQ(test, dcp->v27_blm_pending_fb, fb);
@@ -2740,26 +2727,8 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
 	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_valid);
 
-	/* Multi-plane plane_mask (>1 plane) disarms both idle cache and BLM settle. */
-	cs->plane_mask = drm_plane_mask(primary) | drm_plane_mask(overlay);
-	iomfb_v27_flush_idle_blm(dcp, crtc, cs, fb, req);
-	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
-	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
-	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_valid);
-	KUNIT_EXPECT_NULL(test, dcp->v27_blm_pending_fb);
-	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_valid);
-	KUNIT_EXPECT_NULL(test, dcp->v27_blm_fb);
-
-	/* Re-arm single-surface, then verify non-primary-only plane_mask disarms. */
-	cs->plane_mask = drm_plane_mask(primary);
-	iomfb_v27_flush_idle_blm(dcp, crtc, cs, fb, req);
-	iomfb_v27_idle_cache_on_displayed(dcp);
-	iomfb_v27_blm_on_displayed(dcp);
-	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
-	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_valid);
-
-	cs->plane_mask = drm_plane_mask(overlay);
-	iomfb_v27_flush_idle_blm(dcp, crtc, cs, fb, req);
+	/* Multi-plane state (primary_only == false) disarms both idle cache and BLM settle. */
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, false, fb, req);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_valid);
@@ -2768,15 +2737,14 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, dcp->v27_blm_fb);
 
 	/* Re-arm single-surface, then verify surf_null[2] == false disarms both. */
-	cs->plane_mask = drm_plane_mask(primary);
-	iomfb_v27_flush_idle_blm(dcp, crtc, cs, fb, req);
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, fb, req);
 	iomfb_v27_idle_cache_on_displayed(dcp);
 	iomfb_v27_blm_on_displayed(dcp);
 	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
 	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_valid);
 
 	req->surf_null[2] = 0;
-	iomfb_v27_flush_idle_blm(dcp, crtc, cs, fb, req);
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, fb, req);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_valid);

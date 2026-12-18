@@ -227,8 +227,9 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
 void iomfb_v27_blm_on_displayed(struct apple_dcp *dcp);
 void iomfb_v27_blm_kick(struct apple_dcp *dcp);
 void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
-			      const struct drm_crtc *crtc,
-			      const struct drm_crtc_state *crtc_state,
+			      const struct drm_display_mode *mode,
+			      const struct drm_display_mode *phys_mode,
+			      bool primary_only,
 			      struct drm_framebuffer *primary_fb,
 			      const struct dcp_swap_submit_req_h17p *req);
 void iomfb_v27_debugfs_init(struct apple_dcp *dcp, struct dentry *root);
