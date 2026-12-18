@@ -2632,6 +2632,7 @@ impl Vm {
         .unwrap_or(false)
     }
 
+    #[inline(never)]
     fn lease_classic_pair(
         &self,
         fw: &Arc<Firmware>,
@@ -2738,6 +2739,7 @@ impl Vm {
         (Some(st), mapped)
     }
 
+    #[inline(never)]
     fn map_classic_pair(&self, st: &VmClassicRenderState) -> Result {
         let pair_id = st.pipe.pair_id;
         if self.classic_render_mapped_pair.load(Ordering::Acquire) == pair_id {
@@ -2995,6 +2997,7 @@ impl Vm {
         Ok(())
     }
 
+    #[inline(never)]
     fn scrub_classic_render_slots(rp: &ClassicRenderPool, full_handover: bool) -> Result {
         let rgen = rp.fw.reset_generation();
         if full_handover {

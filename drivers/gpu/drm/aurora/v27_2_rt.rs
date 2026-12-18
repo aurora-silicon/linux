@@ -1103,6 +1103,49 @@ struct Tier3SubmitInner {
     sequence: u64,
 }
 
+struct Tier3BootTables {
+    channels: KVec<FwObj>,
+    keepalive: KVec<FwObj>,
+    status: FwObj,
+    globals: FwObj,
+    control: FwObj,
+    root: FwObj,
+    compute_state_va: u64,
+    tiler_state_va: u64,
+    frag_state_va: u64,
+    has_pwr_controller: bool,
+}
+
+impl Tier3SubmitInner {
+    #[inline(never)]
+    fn new_boxed(
+        compute_queue: KBox<Tier3DmQueue>,
+        ta_queue: KBox<Tier3DmQueue>,
+        fs_queue: KBox<Tier3DmQueue>,
+        pool: &Arc<FwPool>,
+        layout: &'static Layout,
+        preempt1: u64,
+        multi_cluster: bool,
+    ) -> Result<KBox<Self>> {
+        let comp_pool = Tier3CompPool::new(pool, layout, preempt1)?;
+        let render = Tier3RenderState::new(pool, layout, multi_cluster)?;
+        let slot = KBox::<Self>::new_uninit(GFP_KERNEL)?;
+        Ok(slot.write(Self {
+            compute_queue,
+            ta_queue,
+            fs_queue,
+            comp_pool,
+            render,
+            comp_slot_stamp: [0; v27_2_abi::POOL_SLOTS],
+            comp_slot_vm: [const { None }; v27_2_abi::POOL_SLOTS],
+            comp_in_flight: 0,
+            mapped_comp_vms: KVec::new(),
+            last_comp_vm_uid: 0,
+            sequence: 1,
+        }))
+    }
+}
+
 /// Complete live Tier 3 (G13/G14) firmware 27.2 runtime owned by `Firmware`.
 #[pin_data]
 pub(crate) struct Tier3Runtime {
@@ -1873,6 +1916,209 @@ impl Tier3Runtime {
         Ok(())
     }
 
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn init_boot_tables(
+        raw_dev: *mut bindings::device,
+        soc: &'static V27_2SocParams,
+        hw_cfg: &'static HwConfigV27_2,
+        layout: &'static Layout,
+        topo: &Topology,
+        uat: &Arc<Uat>,
+        pool: &Arc<FwPool>,
+        sgx: &IoRegion,
+    ) -> Result<KBox<Tier3BootTables>> {
+        let dt = V27_2DtConfig::load(raw_dev, soc)?;
+        let pwr = dt.as_power_params();
+        let has_pwr_controller = dt.pwr_controller_from_dt;
+        let preempt1 = soc.compute_preempt1;
+
+        let mut channels = KVec::new();
+        let mut chan_vas = [0u64; V27_2_CHANNEL_COUNT];
+        for (i, slot) in chan_vas.iter_mut().enumerate() {
+            let sz = v27_2_root::v27_2_channel_alloc_size(i).ok_or(EINVAL)?;
+            let obj = pool.alloc_raw_wc(sz.max(PAGE_SIZE), PTE_FW_SHARED_RW, true)?;
+            *slot = obj.gpu_va;
+            channels.push(obj, GFP_KERNEL)?;
+        }
+
+        let mut keepalive = KVec::with_capacity(20, GFP_KERNEL)?;
+        #[inline(never)]
+        fn alloc_ka(
+            pool: &Arc<FwPool>,
+            keepalive: &mut KVec<FwObj>,
+            size: usize,
+            pte: u64,
+        ) -> Result<(u64, usize)> {
+            let obj = pool.alloc_raw_wc(size, pte, true)?;
+            let va = obj.gpu_va;
+            let idx = keepalive.len();
+            keepalive.push(obj, GFP_KERNEL)?;
+            Ok((va, idx))
+        }
+
+        let priv_pte = tier3_fw_pte(Tier3FwPteKind::Private);
+        let shared_pte = tier3_fw_pte(Tier3FwPteKind::Shared);
+        let (hardware_va, hw_idx) =
+            alloc_ka(pool, &mut keepalive, layout.hardware_bytes, priv_pte)?;
+        let board = V27_2BoardInput {
+            soc,
+            hw_cfg,
+            sgx_base_pa: sgx.phys,
+            sgx_size: sgx.size,
+            uat_ttb_base: uat.ttbat_phys(),
+            gpu_rev_id: topo.gpu_rev_id,
+            num_clusters: topo.num_clusters_total,
+            num_frags: topo.num_cores_per_cluster,
+            total_active_cores: topo.num_cores_total,
+            core_mask_wide: topo.core_mask_wide,
+            id_unk18: topo.id_unk18_raw,
+            id_clusters: topo.id_clusters_raw,
+            copy_bytes: dt.copy_bytes,
+            has_sram_table: dt.has_sram_table,
+            pwr: &pwr,
+        };
+        v27_2_root::populate_v27_2_hwdata(&board, Some(uat), slice_mut(&keepalive[hw_idx]))?;
+
+        let (extra_va, _) = alloc_ka(pool, &mut keepalive, PAGE_SIZE, shared_pte)?;
+        let temp_gen_va = extra_va + 0x80;
+
+        let mut record_vas = [0u64; 5];
+        for (i, &(_, sz)) in layout.records.iter().enumerate() {
+            let (va, _) = alloc_ka(pool, &mut keepalive, sz.max(PAGE_SIZE), priv_pte)?;
+            record_vas[i] = va;
+        }
+        let tiler_state_va = record_vas[1];
+        let frag_state_va = record_vas[2];
+        let compute_state_va = record_vas[3];
+
+        let (controller_va, ctrl_idx) =
+            alloc_ka(pool, &mut keepalive, layout.controller_bytes, priv_pte)?;
+        v27_2_root::populate_v27_2_controller(
+            &board,
+            temp_gen_va,
+            slice_mut(&keepalive[ctrl_idx]),
+        )?;
+
+        let (ids_va, _) = alloc_ka(
+            pool,
+            &mut keepalive,
+            layout.ids_bytes.max(PAGE_SIZE),
+            priv_pte,
+        )?;
+
+        let pb_descriptor_va = if layout.pb_descriptor {
+            alloc_ka(pool, &mut keepalive, PAGE_SIZE, PTE_GPU_FW_SHARED_RW)?.0
+        } else {
+            0
+        };
+
+        let (_, bufmgr_idx) = alloc_ka(pool, &mut keepalive, PAGE_SIZE, shared_pte)?;
+        uat.map_lower_fw_pages(
+            TIER3_BUFMGR_CTL_LOW_VA,
+            &keepalive[bufmgr_idx].pages,
+            PTE_GPU_SHARED_RW,
+        )?;
+        uat.map_kernel_fw_pages(
+            TIER3_BUFMGR_CTL_HIGH_VA - TTB1_BASE_39BIT,
+            &keepalive[bufmgr_idx].pages,
+            shared_pte,
+        )?;
+
+        let log_payload_bytes =
+            V27_2_LOG_THREADS * (V27_2_RING_RECORDS as usize) * V27_2_LOG_PAYLOAD_BYTES;
+        let (log_payloads_va, _) =
+            alloc_ka(pool, &mut keepalive, log_payload_bytes, shared_pte)?;
+
+        let (directory_va, dir_idx) = alloc_ka(
+            pool,
+            &mut keepalive,
+            V27_2_DIRECTORY_BYTES.max(PAGE_SIZE),
+            priv_pte,
+        )?;
+        let daddrs = V27_2DirectoryAddrs {
+            channels: chan_vas,
+            hardware_va,
+            record_vas,
+            controller_va,
+            ids_va,
+            pb_descriptor_va,
+            buffer_mgr_ctl_low_va: TIER3_BUFMGR_CTL_LOW_VA,
+            buffer_mgr_ctl_high_va: TIER3_BUFMGR_CTL_HIGH_VA,
+            log_payloads_va,
+        };
+        v27_2_root::populate_v27_2_directory(layout, &daddrs, slice_mut(&keepalive[dir_idx]))?;
+
+        let status = pool.alloc_raw_wc(PAGE_SIZE, PTE_FW_SHARED_RW, true)?;
+        let (boot_page_va, _) = alloc_ka(pool, &mut keepalive, PAGE_SIZE, PTE_FW_SHARED_RW)?;
+
+        let globals =
+            pool.alloc_raw_wc(layout.globals_bytes.max(PAGE_SIZE), PTE_FW_SHARED_RW, true)?;
+        v27_2_root::populate_v27_2_globals(&board, slice_mut(&globals))?;
+
+        let (flush_ring_va, _) = alloc_ka(pool, &mut keepalive, 0x4000, PTE_FW_SHARED_RW)?;
+        let control = pool.alloc_raw_wc(layout.control_bytes, PTE_FW_SHARED_RW, true)?;
+        v27_2_root::populate_v27_2_control(
+            layout,
+            flush_ring_va,
+            flush_ring_va + 0x40,
+            slice_mut(&control),
+        )?;
+
+        let (power_va, pwr_idx) = alloc_ka(
+            pool,
+            &mut keepalive,
+            V27_2_POWER_BYTES.max(PAGE_SIZE),
+            PTE_FW_SHARED_RW,
+        )?;
+        v27_2_root::populate_v27_2_power(
+            &board,
+            slice_ref(&keepalive[ctrl_idx]),
+            slice_mut(&keepalive[pwr_idx]),
+        )?;
+
+        let _ = alloc_ka(pool, &mut keepalive, PAGE_SIZE, PTE_GPU_FW_SHARED_RW)?;
+
+        let boot_client_sz = ((preempt1 as usize) + 0x4000 + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let (_, boot_cli_idx) = alloc_ka(pool, &mut keepalive, boot_client_sz, PTE_FW_SHARED_RW)?;
+        put_u32(
+            slice_mut(&keepalive[boot_cli_idx]),
+            (preempt1 as usize) + 0x2000,
+            0x4000_0000,
+        );
+        uat.map_lower_fw_pages(
+            TIER3_BOOT_CLIENT_LOW_VA,
+            &keepalive[boot_cli_idx].pages,
+            PTE_GPU_SHARED_RW,
+        )?;
+
+        let root = pool.alloc_raw_wc(PAGE_SIZE, PTE_FW_SHARED_RW, true)?;
+        let raddrs = V27_2RootAddrs {
+            boot_page_va,
+            directory_va,
+            globals_va: globals.gpu_va,
+            status_va: status.gpu_va,
+            control_va: control.gpu_va,
+            power_va,
+            extra_va,
+        };
+        v27_2_root::populate_v27_2_root(hw_cfg, layout, &raddrs, slice_mut(&root))?;
+
+        let slot = KBox::<Tier3BootTables>::new_uninit(GFP_KERNEL)?;
+        Ok(slot.write(Tier3BootTables {
+            channels,
+            keepalive,
+            status,
+            globals,
+            control,
+            root,
+            compute_state_va,
+            tiler_state_va,
+            frag_state_va,
+            has_pwr_controller,
+        }))
+    }
+
     /// Boot the Tier 3 (G13/G14) firmware 27.2 runtime through the 10-step
     /// handshake and BootJob verification.
     #[inline(never)]
@@ -1903,180 +2149,20 @@ impl Tier3Runtime {
             shim::pmp_t602x_agx_vote(true)?;
         }
 
-        let dt = V27_2DtConfig::load(raw_dev, soc)?;
-        let pwr = dt.as_power_params();
         let preempt1 = soc.compute_preempt1;
-
-        let mut channels = KVec::new();
-        let mut chan_vas = [0u64; V27_2_CHANNEL_COUNT];
-        for (i, slot) in chan_vas.iter_mut().enumerate() {
-            let sz = v27_2_root::v27_2_channel_alloc_size(i).ok_or(EINVAL)?;
-            let obj = pool.alloc_raw_wc(sz.max(PAGE_SIZE), PTE_FW_SHARED_RW, true)?;
-            *slot = obj.gpu_va;
-            channels.push(obj, GFP_KERNEL)?;
-        }
-
-        let mut keepalive = KVec::with_capacity(20, GFP_KERNEL)?;
-        #[inline(never)]
-        fn alloc_ka(
-            pool: &Arc<FwPool>,
-            keepalive: &mut KVec<FwObj>,
-            size: usize,
-            pte: u64,
-        ) -> Result<(u64, usize)> {
-            let obj = pool.alloc_raw_wc(size, pte, true)?;
-            let va = obj.gpu_va;
-            let idx = keepalive.len();
-            keepalive.push(obj, GFP_KERNEL)?;
-            Ok((va, idx))
-        }
-
-        let priv_pte = tier3_fw_pte(Tier3FwPteKind::Private);
-        let shared_pte = tier3_fw_pte(Tier3FwPteKind::Shared);
-        let (hardware_va, hw_idx) =
-            alloc_ka(&pool, &mut keepalive, layout.hardware_bytes, priv_pte)?;
-        let board = V27_2BoardInput {
-            soc,
-            hw_cfg,
-            sgx_base_pa: sgx.phys,
-            sgx_size: sgx.size,
-            uat_ttb_base: uat.ttbat_phys(),
-            gpu_rev_id: topo.gpu_rev_id,
-            num_clusters: topo.num_clusters_total,
-            num_frags: topo.num_cores_per_cluster,
-            total_active_cores: topo.num_cores_total,
-            core_mask_wide: topo.core_mask_wide,
-            id_unk18: topo.id_unk18_raw,
-            id_clusters: topo.id_clusters_raw,
-            copy_bytes: dt.copy_bytes,
-            has_sram_table: dt.has_sram_table,
-            pwr: &pwr,
-        };
-        v27_2_root::populate_v27_2_hwdata(&board, Some(&uat), slice_mut(&keepalive[hw_idx]))?;
-
-        let (extra_va, _) = alloc_ka(&pool, &mut keepalive, PAGE_SIZE, shared_pte)?;
-        let temp_gen_va = extra_va + 0x80;
-
-        let mut record_vas = [0u64; 5];
-        for (i, &(_, sz)) in layout.records.iter().enumerate() {
-            let (va, _) = alloc_ka(&pool, &mut keepalive, sz.max(PAGE_SIZE), priv_pte)?;
-            record_vas[i] = va;
-        }
-        let tiler_state_va = record_vas[1];
-        let frag_state_va = record_vas[2];
-        let compute_state_va = record_vas[3];
-
-        let (controller_va, ctrl_idx) =
-            alloc_ka(&pool, &mut keepalive, layout.controller_bytes, priv_pte)?;
-        v27_2_root::populate_v27_2_controller(
-            &board,
-            temp_gen_va,
-            slice_mut(&keepalive[ctrl_idx]),
-        )?;
-
-        let (ids_va, _) = alloc_ka(
-            &pool,
-            &mut keepalive,
-            layout.ids_bytes.max(PAGE_SIZE),
-            priv_pte,
-        )?;
-
-        let pb_descriptor_va = if layout.pb_descriptor {
-            alloc_ka(&pool, &mut keepalive, PAGE_SIZE, PTE_GPU_FW_SHARED_RW)?.0
-        } else {
-            0
-        };
-
-        let (_, bufmgr_idx) = alloc_ka(&pool, &mut keepalive, PAGE_SIZE, shared_pte)?;
-        uat.map_lower_fw_pages(
-            TIER3_BUFMGR_CTL_LOW_VA,
-            &keepalive[bufmgr_idx].pages,
-            PTE_GPU_SHARED_RW,
-        )?;
-        uat.map_kernel_fw_pages(
-            TIER3_BUFMGR_CTL_HIGH_VA - TTB1_BASE_39BIT,
-            &keepalive[bufmgr_idx].pages,
-            shared_pte,
-        )?;
-
-        let log_payload_bytes =
-            V27_2_LOG_THREADS * (V27_2_RING_RECORDS as usize) * V27_2_LOG_PAYLOAD_BYTES;
-        let (log_payloads_va, _) =
-            alloc_ka(&pool, &mut keepalive, log_payload_bytes, shared_pte)?;
-
-        let (directory_va, dir_idx) = alloc_ka(
-            &pool,
-            &mut keepalive,
-            V27_2_DIRECTORY_BYTES.max(PAGE_SIZE),
-            priv_pte,
-        )?;
-        let daddrs = V27_2DirectoryAddrs {
-            channels: chan_vas,
-            hardware_va,
-            record_vas,
-            controller_va,
-            ids_va,
-            pb_descriptor_va,
-            buffer_mgr_ctl_low_va: TIER3_BUFMGR_CTL_LOW_VA,
-            buffer_mgr_ctl_high_va: TIER3_BUFMGR_CTL_HIGH_VA,
-            log_payloads_va,
-        };
-        v27_2_root::populate_v27_2_directory(layout, &daddrs, slice_mut(&keepalive[dir_idx]))?;
-
-        let status = pool.alloc_raw_wc(PAGE_SIZE, PTE_FW_SHARED_RW, true)?;
-        let (boot_page_va, _) = alloc_ka(&pool, &mut keepalive, PAGE_SIZE, PTE_FW_SHARED_RW)?;
-
-        let globals =
-            pool.alloc_raw_wc(layout.globals_bytes.max(PAGE_SIZE), PTE_FW_SHARED_RW, true)?;
-        v27_2_root::populate_v27_2_globals(&board, slice_mut(&globals))?;
-
-        let (flush_ring_va, _) = alloc_ka(&pool, &mut keepalive, 0x4000, PTE_FW_SHARED_RW)?;
-        let control = pool.alloc_raw_wc(layout.control_bytes, PTE_FW_SHARED_RW, true)?;
-        v27_2_root::populate_v27_2_control(
-            layout,
-            flush_ring_va,
-            flush_ring_va + 0x40,
-            slice_mut(&control),
-        )?;
-
-        let (power_va, pwr_idx) = alloc_ka(
-            &pool,
-            &mut keepalive,
-            V27_2_POWER_BYTES.max(PAGE_SIZE),
-            PTE_FW_SHARED_RW,
-        )?;
-        v27_2_root::populate_v27_2_power(
-            &board,
-            slice_ref(&keepalive[ctrl_idx]),
-            slice_mut(&keepalive[pwr_idx]),
-        )?;
-
-        let _ = alloc_ka(&pool, &mut keepalive, PAGE_SIZE, PTE_GPU_FW_SHARED_RW)?;
-
-        let boot_client_sz = ((preempt1 as usize) + 0x4000 + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let (_, boot_cli_idx) = alloc_ka(&pool, &mut keepalive, boot_client_sz, PTE_FW_SHARED_RW)?;
-        put_u32(
-            slice_mut(&keepalive[boot_cli_idx]),
-            (preempt1 as usize) + 0x2000,
-            0x4000_0000,
-        );
-        uat.map_lower_fw_pages(
-            TIER3_BOOT_CLIENT_LOW_VA,
-            &keepalive[boot_cli_idx].pages,
-            PTE_GPU_SHARED_RW,
-        )?;
-
-        let root = pool.alloc_raw_wc(PAGE_SIZE, PTE_FW_SHARED_RW, true)?;
-        let raddrs = V27_2RootAddrs {
-            boot_page_va,
-            directory_va,
-            globals_va: globals.gpu_va,
-            status_va: status.gpu_va,
-            control_va: control.gpu_va,
-            power_va,
-            extra_va,
-        };
-        v27_2_root::populate_v27_2_root(hw_cfg, layout, &raddrs, slice_mut(&root))?;
+        let tables = Self::init_boot_tables(raw_dev, soc, hw_cfg, layout, topo, &uat, &pool, sgx)?;
+        let Tier3BootTables {
+            channels,
+            keepalive,
+            status,
+            globals,
+            control,
+            root,
+            compute_state_va,
+            tiler_state_va,
+            frag_state_va,
+            has_pwr_controller,
+        } = KBox::into_inner(tables);
 
         let compute_queue = Tier3DmQueue::new(
             &pool,
@@ -2123,25 +2209,14 @@ impl Tier3Runtime {
             GFP_KERNEL,
         )?;
 
-        let submit_inner = KBox::new(
-            Tier3SubmitInner {
-                compute_queue,
-                ta_queue,
-                fs_queue,
-                comp_pool: Tier3CompPool::new(&pool, layout, preempt1)?,
-                render: Tier3RenderState::new(
-                    &pool,
-                    layout,
-                    topo.num_clusters_total > 1 && soc.clustering.is_some(),
-                )?,
-                comp_slot_stamp: [0; v27_2_abi::POOL_SLOTS],
-                comp_slot_vm: [const { None }; v27_2_abi::POOL_SLOTS],
-                comp_in_flight: 0,
-                mapped_comp_vms: KVec::new(),
-                last_comp_vm_uid: 0,
-                sequence: 1,
-            },
-            GFP_KERNEL,
+        let submit_inner = Tier3SubmitInner::new_boxed(
+            compute_queue,
+            ta_queue,
+            fs_queue,
+            &pool,
+            layout,
+            preempt1,
+            topo.num_clusters_total > 1 && soc.clustering.is_some(),
         )?;
 
         shim::dsb_sy();
@@ -2183,7 +2258,7 @@ impl Tier3Runtime {
                 event_ring_lock <- new_spinlock_irq!(()),
                 last_stall_comp: AtomicU64::new(u64::MAX),
                 last_stall_render: AtomicU64::new(u64::MAX),
-                has_pwr_controller: dt.pwr_controller_from_dt,
+                has_pwr_controller,
                 idle_off_allowed: AtomicBool::new(false),
                 auto_pm_enabled: AtomicBool::new(false),
                 healthy: AtomicBool::new(true),
