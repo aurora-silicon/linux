@@ -2924,7 +2924,10 @@ impl Gpu {
                 geometry,
                 true,
                 mmu::UatFirmware::PublishedRoots {
-                    secondary_root_offset: cfg.secondary_root_offset,
+                    secondary_root_offset: crate::pgtable::dt_uat_secondary_root_offset(
+                        dev.as_ref().as_ref(),
+                        cfg.secondary_root_offset,
+                    ),
                 },
                 cfg.uat_quirks,
             )
@@ -3166,7 +3169,10 @@ impl Gpu {
                 geometry,
                 true,
                 mmu::UatFirmware::PublishedRoots {
-                    secondary_root_offset: cfg.secondary_root_offset,
+                    secondary_root_offset: crate::pgtable::dt_uat_secondary_root_offset(
+                        dev.as_ref().as_ref(),
+                        cfg.secondary_root_offset,
+                    ),
                 },
                 cfg.uat_quirks,
             ).inspect_err(at("UAT"))?,
@@ -3186,7 +3192,10 @@ impl Gpu {
         ).inspect_err(at("metrics"))?;
         let primary = Coprocessor::new(pdev, dev, cfg, &uat, shared, Role::Primary)
             .inspect_err(at("primary setup"))?;
-        let secondary = match cfg.secondary_root_offset {
+        let secondary = match crate::pgtable::dt_uat_secondary_root_offset(
+            dev.as_ref().as_ref(),
+            cfg.secondary_root_offset,
+        ) {
             Some(_) => Some(
                 Coprocessor::new(pdev, dev, cfg, &uat, shared, Role::Secondary)
                     .inspect_err(at("secondary setup"))?,

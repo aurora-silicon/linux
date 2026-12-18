@@ -3819,6 +3819,10 @@ impl Vm {
             return Err(EINVAL);
         }
 
+        if prot.is_dev() {
+            pgtable::check_fw_mmio_allowed(dev, phys as u64, size as u64)?;
+        }
+
         crate::debug! {
             dev_info!(dev, "MMU: IO map: {:#x}:{:#x} -> {:#x}\n", phys, size, iova);
         }
@@ -5470,11 +5474,12 @@ impl Uat {
     #[inline(never)]
     pub(crate) fn new(
         dev: driver::AsahiDevice,
-        geometry: UatGeometry,
+        mut geometry: UatGeometry,
         map_kernel_to_user: bool,
         firmware: UatFirmware,
         quirks: UatQuirks,
     ) -> Result<Self> {
+        geometry.oas = pgtable::dt_uat_oas(dev.as_ref().as_ref(), geometry.oas);
         dev_dbg!(dev.as_ref(), "MMU: Initializing...\n");
 
         mem::set_page_tlbi(quirks.page_tlbi);

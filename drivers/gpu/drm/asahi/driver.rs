@@ -788,8 +788,28 @@ impl platform::Driver for AsahiPlatformDriver {
             return Err(ENODEV);
         };
 
+        let uat_oas = crate::pgtable::dt_uat_oas(pdev.as_ref(), cfg.uat_oas);
+        if crate::pgtable::gl2_active() {
+            for map in cfg.io_mappings.iter().flatten() {
+                let dies = if map.per_die { cfg.num_dies as usize } else { 1 };
+                for die in 0..dies {
+                    for i in 0..map.count {
+                        let pa = map.base + die * 0x20_0000_0000 + i * map.stride;
+                        crate::pgtable::check_fw_mmio_allowed(
+                            pdev.as_ref(),
+                            pa as u64,
+                            map.size as u64,
+                        )?;
+                    }
+                }
+            }
+            if let (Some(base), Some(size)) = (cfg.sram_base, cfg.sram_size) {
+                crate::pgtable::check_fw_mmio_allowed(pdev.as_ref(), base as u64, size as u64)?;
+            }
+        }
+
         // SAFETY: The selected SoC's UAT output width bounds all device DMA.
-        unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(cfg.uat_oas)?)? };
+        unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(uat_oas)?)? };
 
         let resources = regs::Resources::new(pdev)?;
 
@@ -924,8 +944,14 @@ impl AsahiPlatformDriver {
     ) -> Result<AsahiPlatformDriverData<'bound>> {
         sleep_pd_init(pdev.as_ref())?;
         crate::memacct::LEDGER.configure();
+        let uat_oas = crate::pgtable::dt_uat_oas(pdev.as_ref(), cfg.uat_oas);
+        if crate::pgtable::gl2_active() {
+            for map in cfg.layout.iomaps {
+                crate::pgtable::check_fw_mmio_allowed(pdev.as_ref(), map.pa, map.map_bytes)?;
+            }
+        }
         // SAFETY: Admission checks the SoC and the UAT output width before DMA starts.
-        unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(cfg.uat_oas)?)? };
+        unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(uat_oas)?)? };
         let resources = regs::Resources::new(pdev)?;
         let drm = drm::UnregisteredDevice::<AsahiDrmDriver>::new(pdev, Ok(()))?;
         // SAFETY: Every adapter calls close_binding in unbind before devres;
@@ -1040,8 +1066,30 @@ impl AsahiPlatformDriver {
                 id.variant, id.num_dies);
             ENODEV
         })?;
+        let uat_oas = crate::pgtable::dt_uat_oas(pdev.as_ref(), cfg.uat_oas);
+        if crate::pgtable::gl2_active() {
+            for w in cfg.windows {
+                for inst in 0..w.instances {
+                    let (phys, _, size) = w.mapping(inst).ok_or(EINVAL)?;
+                    crate::pgtable::check_fw_mmio_allowed(pdev.as_ref(), phys, size)?;
+                }
+            }
+            if let Some(board) = cfg.m5 {
+                let count = board.register_window_count();
+                for idx in 0..count {
+                    let spec = board.register_window_spec(idx).ok_or(EINVAL)?;
+                    for &phys in spec.instances {
+                        crate::pgtable::check_fw_mmio_allowed(
+                            pdev.as_ref(),
+                            phys,
+                            u64::from(spec.size),
+                        )?;
+                    }
+                }
+            }
+        }
         // SAFETY: The GPU performs DMA through a UAT whose output width is part of the SoC config.
-        unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(cfg.uat_oas)?)? };
+        unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(uat_oas)?)? };
         let resources = regs::Resources::new(pdev)?;
         let drm = drm::UnregisteredDevice::<AsahiDrmDriver>::new(pdev, Ok(()))?;
         // SAFETY: Every adapter calls close_binding in unbind before devres;
@@ -1178,8 +1226,9 @@ impl AsahiPlatformDriver {
     ) -> Result<AsahiPlatformDriverData<'bound>> {
         sleep_pd_init(pdev.as_ref())?;
         crate::memacct::LEDGER.configure();
+        let uat_oas = crate::pgtable::dt_uat_oas(pdev.as_ref(), cfg.uat_oas);
         // SAFETY: the qualified UAT output width constrains this device's DMA.
-        unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(cfg.uat_oas)?)? };
+        unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(uat_oas)?)? };
         let resources = regs::Resources::new(pdev)?;
         let res = regs::G16Resources::new(pdev)?;
         let drm = drm::UnregisteredDevice::<AsahiDrmDriver>::new(pdev, Ok(()))?;

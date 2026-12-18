@@ -498,6 +498,7 @@ static_assert(offsetof(struct gl2_pt_crash_record, spsr_gl1) == 0x50);
 #define GL2_DMA_INV_REASON_UNMED_FAULT		9U
 #define GL2_DMA_INV_REASON_UNMED_LOCKED_CLAIM	10U
 #define GL2_DMA_INV_REASON_RO_SEALED		11U
+#define GL2_DMA_INV_REASON_UNMED_MISSING_OAS	12U
 
 #define GL2_DMA_PROBE_F_DID_POWER	BIT(0)
 #define GL2_DMA_PROBE_F_DEFERRED	BIT(1)

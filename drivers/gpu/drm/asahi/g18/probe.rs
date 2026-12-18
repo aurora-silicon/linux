@@ -420,7 +420,8 @@ fn prepare_t8152_device(
 
     if g18_live_boot::stage_runs_firmware(stage) {
         // T8152 DRAM resides inside the 42-bit UAT output address space.
-        unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(soc.uat_oas)?)? };
+        let uat_oas = crate::pgtable::dt_uat_oas(pdev.as_ref(), soc.uat_oas);
+        unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(uat_oas)?)? };
     }
 
     // The device stays unregistered until the shared probe registers it at

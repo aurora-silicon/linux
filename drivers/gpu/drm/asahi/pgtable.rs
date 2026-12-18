@@ -75,6 +75,16 @@ unsafe extern "C" {
         clean_poc: bool,
     ) -> core::ffi::c_int;
     fn asahi_gl2_uat_tlbi(op: u32, arg1: u64) -> core::ffi::c_int;
+    fn asahi_gl2_uat_read_u32(
+        dev: *mut kernel::bindings::device,
+        prop: *const core::ffi::c_char,
+        out: *mut u32,
+    ) -> core::ffi::c_int;
+    fn asahi_gl2_uat_check_mmio_allowed(
+        dev: *mut kernel::bindings::device,
+        pa: u64,
+        size: u64,
+    ) -> core::ffi::c_int;
 }
 
 #[inline(always)]
@@ -165,6 +175,49 @@ fn gl2_write_range(
 pub(crate) fn gl2_tlbi(op: u32, arg1: u64) -> Result {
     // SAFETY: Monitor executes outer-shareable TLBI or reserved-table cache invalidation.
     let rc = unsafe { asahi_gl2_uat_tlbi(op, arg1) };
+    kernel::error::to_result(rc)
+}
+
+pub(crate) fn dt_uat_oas(dev: &kernel::device::Device, fallback: u32) -> u32 {
+    let mut val = 0u32;
+    // SAFETY: `dev.as_raw()` is a live `struct device`; `prop` is NUL-terminated.
+    let rc = unsafe {
+        asahi_gl2_uat_read_u32(dev.as_raw(), c"apple,uat-oas".as_ptr().cast(), &mut val)
+    };
+    if rc == 0 && (36..=48).contains(&val) {
+        val
+    } else {
+        fallback
+    }
+}
+
+pub(crate) fn dt_uat_secondary_root_offset(
+    dev: &kernel::device::Device,
+    fallback: Option<u64>,
+) -> Option<u64> {
+    let mut val = 0u32;
+    // SAFETY: `dev.as_raw()` is a live `struct device`; `prop` is NUL-terminated.
+    let rc = unsafe {
+        asahi_gl2_uat_read_u32(
+            dev.as_raw(),
+            c"apple,uat-secondary-root-offset".as_ptr().cast(),
+            &mut val,
+        )
+    };
+    if rc == 0 && val != 0 && (val as usize & UAT_PGMSK) == 0 {
+        Some(u64::from(val))
+    } else {
+        fallback
+    }
+}
+
+#[inline(always)]
+pub(crate) fn check_fw_mmio_allowed(dev: &kernel::device::Device, pa: u64, size: u64) -> Result {
+    if !gl2_active() || size == 0 {
+        return Ok(());
+    }
+    // SAFETY: `dev.as_raw()` is a live `struct device`.
+    let rc = unsafe { asahi_gl2_uat_check_mmio_allowed(dev.as_raw(), pa, size) };
     kernel::error::to_result(rc)
 }
 
@@ -536,6 +589,10 @@ pub(crate) mod prot {
 }
 
 impl Prot {
+    pub(crate) const fn is_dev(self) -> bool {
+        self.memattr == MEMATTR_DEV
+    }
+
     const fn from_bits(ap: u8, uxn: u16, pxn: u16) -> Self {
         assert!(uxn <= 1);
         assert!(pxn <= 1);

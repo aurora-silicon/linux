@@ -6,6 +6,9 @@
 
 #include <linux/apple_gl2_dma.h>
 #include <linux/atomic.h>
+#include <linux/device.h>
+#include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/types.h>
 
 static atomic64_t asahi_gl2_uat_tlbi_gen = ATOMIC64_INIT(0);
@@ -106,4 +109,79 @@ void asahi_gl2_uat_drain_if_dirty(void)
 		return;
 	if (!apple_gl2_dma_uat_tlbi(APPLE_GL2_UAT_TLBI_ALL, 0))
 		asahi_gl2_uat_advance_done(gen);
+}
+
+int asahi_gl2_uat_read_u32(struct device *dev, const char *prop, u32 *out)
+{
+	if (!dev || !dev->of_node || !prop || !out)
+		return -EINVAL;
+	return of_property_read_u32(dev->of_node, prop, out);
+}
+
+int asahi_gl2_uat_check_mmio_allowed(struct device *dev, u64 pa, u64 size)
+{
+	struct device_node *np;
+	const __be32 *fp;
+	u64 pstart, pend;
+	int idx, len = 0;
+
+	if (!size)
+		return 0;
+	if (!dev || !dev->of_node)
+		return -EINVAL;
+	np = dev->of_node;
+	pstart = pa & ~(SZ_16K - 1ULL);
+	if (pa > U64_MAX - (size - 1ULL) ||
+	    pa + (size - 1ULL) > U64_MAX - SZ_16K)
+		return -EINVAL;
+	pend = ((pa + (size - 1ULL)) + SZ_16K) & ~(SZ_16K - 1ULL);
+
+	for (idx = 0; ; idx++) {
+		struct resource res;
+		u64 r0, r1;
+
+		if (of_address_to_resource(np, idx, &res))
+			break;
+		if (!resource_size(&res))
+			continue;
+		r0 = (u64)res.start & ~(SZ_16K - 1ULL);
+		r1 = ((u64)res.end + SZ_16K) & ~(SZ_16K - 1ULL);
+		if (pstart >= r0 && pend <= r1)
+			return 0;
+	}
+
+	fp = of_get_property(np, "apple,fw-mmio-ranges", &len);
+	if (fp && len > 0) {
+		int ac = of_n_addr_cells(np);
+		int sc = of_n_size_cells(np);
+		int ec = ac + sc;
+		int nent, i;
+
+		if (ac < 1 || ac > 2 || sc < 1 || sc > 2 ||
+		    (len % (ec * 4)) != 0) {
+			dev_err(dev,
+				"GL2 UAT: malformed apple,fw-mmio-ranges (len=%d ac=%d sc=%d)\n",
+				len, ac, sc);
+			return -EINVAL;
+		}
+		nent = len / (ec * 4);
+		for (i = 0; i < nent; i++) {
+			const __be32 *e = fp + i * ec;
+			u64 fpa = of_read_number(e, ac);
+			u64 fsz = of_read_number(e + ac, sc);
+			u64 f0, f1;
+
+			if (!fsz)
+				continue;
+			f0 = fpa & ~(SZ_16K - 1ULL);
+			f1 = ((fpa + (fsz - 1ULL)) + SZ_16K) & ~(SZ_16K - 1ULL);
+			if (pstart >= f0 && pend <= f1)
+				return 0;
+		}
+	}
+
+	dev_err(dev,
+		"GL2 UAT: firmware MMIO address range %#llx+%#llx is missing from DT apple,fw-mmio-ranges and reg\n",
+		pa, size);
+	return -EACCES;
 }
