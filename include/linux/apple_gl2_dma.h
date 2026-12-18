@@ -21,6 +21,19 @@
 /* Maximum entries per mediated DART leaf range update */
 #define APPLE_GL2_DART_MAX_RANGE	512U
 
+/* ANS2 NVMMU mediation flags & subsystem bitmask */
+#define APPLE_GL2_NVMMU_MMIO_F_SECURE_LSQ	BIT(0)
+#define APPLE_GL2_NVMMU_MMIO_F_WRITEQ_32	BIT(1)
+#define APPLE_GL2_NVMMU_CFG_F_ENABLE_LSQ	BIT(0)
+#define APPLE_GL2_NVMMU_CFG_F_LSQ_ONLY		BIT(1)
+#define APPLE_GL2_NVMMU_Q_ASQ			0U
+#define APPLE_GL2_NVMMU_Q_IOSQ			1U
+
+#define APPLE_GL2_DMA_SUBSYS_DART		BIT(0)
+#define APPLE_GL2_DMA_SUBSYS_SART		BIT(1)
+#define APPLE_GL2_DMA_SUBSYS_NVMMU		BIT(2)
+#define APPLE_GL2_DMA_SUBSYS_GPU_UAT		BIT(3)
+
 /*
  * Neutral DMA mediation backend callbacks (registered at boot by the
  * architecture monitor backend, or temporarily by KUnit tests).
@@ -43,12 +56,24 @@ struct apple_gl2_dma_ops {
 	int (*sart_write_mmio32)(void __iomem *addr, u32 val);
 	void (*mmio_bind_va)(phys_addr_t pa_base, size_t size, void __iomem *va_base);
 	int (*dma_check_pa)(phys_addr_t pa, size_t size);
+	int (*nvmmu_retype_page)(phys_addr_t pa, bool is_prp);
+	int (*nvmmu_untype_page)(phys_addr_t pa);
+	int (*nvmmu_register_mmio)(phys_addr_t pa_base, size_t size, u32 flags,
+				   phys_addr_t ctrl_status_pa);
+	int (*nvmmu_config_queue)(phys_addr_t pa_base, u32 qid, u32 num_tcbs,
+				  phys_addr_t tcb_pa, u32 flags);
+	int (*nvmmu_set_tcb)(phys_addr_t pa_base, u32 qid, u32 tag, u32 nprps,
+			     const void *tcb_req_128b, phys_addr_t shadow_prp_pa);
+	int (*nvmmu_inval_tcb)(phys_addr_t pa_base, u32 qid, u32 tag,
+			       u32 *stat_out);
+	int (*nvmmu_reset_ctrl)(phys_addr_t pa_base, bool force_stopped);
 };
 
 #ifdef CONFIG_APPLE_GL2_DMA_MEDIATION
 
 DECLARE_STATIC_KEY_FALSE(apple_gl2_dma_dart_enabled);
 DECLARE_STATIC_KEY_FALSE(apple_gl2_dma_sart_enabled);
+DECLARE_STATIC_KEY_FALSE(apple_gl2_dma_nvmmu_enabled);
 
 static __always_inline bool apple_gl2_dma_dart_active(void)
 {
@@ -60,6 +85,13 @@ static __always_inline bool apple_gl2_dma_sart_active(void)
 	return static_branch_unlikely(&apple_gl2_dma_sart_enabled);
 }
 
+static __always_inline bool apple_gl2_dma_nvmmu_active(void)
+{
+	return static_branch_unlikely(&apple_gl2_dma_nvmmu_enabled);
+}
+
+int apple_gl2_dma_ops_register_mask(const struct apple_gl2_dma_ops *ops,
+				    u32 subsys_mask);
 int apple_gl2_dma_ops_register(const struct apple_gl2_dma_ops *ops,
 			       bool enable_dart, bool enable_sart);
 void apple_gl2_dma_ops_unregister(const struct apple_gl2_dma_ops *ops);
@@ -86,6 +118,18 @@ int apple_gl2_dma_sart_write_mmio32(void __iomem *addr, u32 val);
 void apple_gl2_dma_mmio_bind_va(phys_addr_t pa_base, size_t size,
 				void __iomem *va_base);
 int apple_gl2_dma_check_pa(phys_addr_t pa, size_t size);
+int apple_gl2_dma_nvmmu_retype_page(phys_addr_t pa, bool is_prp);
+int apple_gl2_dma_nvmmu_untype_page(phys_addr_t pa);
+int apple_gl2_dma_nvmmu_register_mmio(phys_addr_t pa_base, size_t size,
+				      u32 flags, phys_addr_t ctrl_status_pa);
+int apple_gl2_dma_nvmmu_config_queue(phys_addr_t pa_base, u32 qid, u32 num_tcbs,
+				     phys_addr_t tcb_pa, u32 flags);
+int apple_gl2_dma_nvmmu_set_tcb(phys_addr_t pa_base, u32 qid, u32 tag, u32 nprps,
+				const void *tcb_req_128b,
+				phys_addr_t shadow_prp_pa);
+int apple_gl2_dma_nvmmu_inval_tcb(phys_addr_t pa_base, u32 qid, u32 tag,
+				  u32 *stat_out);
+int apple_gl2_dma_nvmmu_reset_ctrl(phys_addr_t pa_base, bool force_stopped);
 
 static __always_inline int apple_gl2_dma_dart_writel(u32 val, void __iomem *addr)
 {
@@ -115,6 +159,11 @@ static __always_inline bool apple_gl2_dma_dart_active(void)
 }
 
 static __always_inline bool apple_gl2_dma_sart_active(void)
+{
+	return false;
+}
+
+static __always_inline bool apple_gl2_dma_nvmmu_active(void)
 {
 	return false;
 }
@@ -187,6 +236,51 @@ static inline void apple_gl2_dma_mmio_bind_va(phys_addr_t pa_base, size_t size,
 static inline int apple_gl2_dma_check_pa(phys_addr_t pa, size_t size)
 {
 	return 0;
+}
+
+static inline int apple_gl2_dma_nvmmu_retype_page(phys_addr_t pa, bool is_prp)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int apple_gl2_dma_nvmmu_untype_page(phys_addr_t pa)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int apple_gl2_dma_nvmmu_register_mmio(phys_addr_t pa_base,
+						    size_t size, u32 flags,
+						    phys_addr_t ctrl_status_pa)
+{
+	return 0;
+}
+
+static inline int apple_gl2_dma_nvmmu_config_queue(phys_addr_t pa_base, u32 qid,
+						   u32 num_tcbs,
+						   phys_addr_t tcb_pa,
+						   u32 flags)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int apple_gl2_dma_nvmmu_set_tcb(phys_addr_t pa_base, u32 qid,
+					      u32 tag, u32 nprps,
+					      const void *tcb_req_128b,
+					      phys_addr_t shadow_prp_pa)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int apple_gl2_dma_nvmmu_inval_tcb(phys_addr_t pa_base, u32 qid,
+						u32 tag, u32 *stat_out)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int apple_gl2_dma_nvmmu_reset_ctrl(phys_addr_t pa_base,
+						 bool force_stopped)
+{
+	return -EOPNOTSUPP;
 }
 
 static __always_inline int apple_gl2_dma_dart_writel(u32 val, void __iomem *addr)

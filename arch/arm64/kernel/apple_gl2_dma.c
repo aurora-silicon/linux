@@ -17,13 +17,17 @@
 
 #include <linux/apple_gl2_dma.h>
 #include <linux/errno.h>
+#include <linux/gfp.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/irqflags.h>
 #include <linux/mm.h>
 #include <linux/printk.h>
 #include <linux/ratelimit.h>
 #include <linux/set_memory.h>
+#include <linux/smp.h>
 #include <linux/spinlock.h>
+#include <linux/string.h>
 #include <linux/types.h>
 
 #include <asm/apple_gl2_ptmon.h>
@@ -39,6 +43,9 @@ static DEFINE_RAW_SPINLOCK(gl2_dma_mmio_lock);
 static struct apple_gl2_dma_mmio_entry gl2_dma_mmio_ranges[GL2_PT_MAX_DMA_MMIO];
 static unsigned int gl2_dma_mmio_count;
 static unsigned int gl2_dma_mmio_cap = GL2_PT_MAX_DMA_MMIO;
+/* Single 16 KiB physically contiguous page: 128 x 128 B per-CPU NVMMU TCB staging slots */
+static void *gl2_dma_nvmmu_req_va;
+static phys_addr_t gl2_dma_nvmmu_req_pa;
 
 static bool gl2_dma_ranges_overlap(phys_addr_t a_start, size_t a_size,
 				   phys_addr_t b_start, size_t b_size)
@@ -323,6 +330,143 @@ static int gl2_dma_check_pa(phys_addr_t pa, size_t size)
 	return (int)ret.rc;
 }
 
+static int gl2_dma_nvmmu_retype_page(phys_addr_t pa, bool is_prp)
+{
+	unsigned long va = (unsigned long)phys_to_virt(pa);
+	struct apple_gl2_ret ret;
+	u64 role = is_prp ? GL2_PT_NVMMU_ROLE_PRP : GL2_PT_NVMMU_ROLE_TCB;
+	int rc;
+
+	rc = set_direct_map_ro_range(va, SZ_16K);
+	if (rc)
+		return rc;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_RETYPE, (u64)pa,
+				   GL2_PT_FRAME_NVMMU_TCB, role, 0, 0);
+	if (ret.rc != 0) {
+		WARN_ON_ONCE(set_direct_map_rw_range(va, SZ_16K));
+		return (int)ret.rc;
+	}
+	return 0;
+}
+
+static int gl2_dma_nvmmu_untype_page(phys_addr_t pa)
+{
+	unsigned long va = (unsigned long)phys_to_virt(pa);
+	struct apple_gl2_ret ret;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_RETYPE, (u64)pa,
+				   GL2_PT_FRAME_ORDINARY, 0, 0, 0);
+	if (ret.rc != 0)
+		return (int)ret.rc;
+
+	return set_direct_map_rw_range(va, SZ_16K);
+}
+
+static int gl2_dma_nvmmu_register_mmio(phys_addr_t pa_base, size_t size,
+				       u32 flags, phys_addr_t ctrl_status_pa)
+{
+	u64 mon_flags = 0ULL;
+	struct apple_gl2_ret ret;
+	int rc;
+
+	if (flags & APPLE_GL2_NVMMU_MMIO_F_SECURE_LSQ)
+		mon_flags |= GL2_PT_NVMMU_MMIO_F_SECURE_LSQ;
+	if (flags & APPLE_GL2_NVMMU_MMIO_F_WRITEQ_32)
+		mon_flags |= GL2_PT_NVMMU_MMIO_F_WRITEQ_32;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_NVMMU_REGISTER_MMIO, (u64)pa_base,
+				   (u64)size, mon_flags, (u64)ctrl_status_pa, 0);
+	if (ret.rc != 0)
+		return (int)ret.rc;
+
+	rc = gl2_dma_record_mmio_range(pa_base, size);
+	if (rc)
+		pr_err("local MMIO range tracking failed for NVMMU %pa+%#zx (%d)\n",
+		       &pa_base, size, rc);
+	return rc;
+}
+
+static int gl2_dma_nvmmu_config_queue(phys_addr_t pa_base, u32 qid, u32 num_tcbs,
+				      phys_addr_t tcb_pa, u32 flags)
+{
+	u64 mon_flags = 0ULL;
+	u64 cfg_packed;
+	struct apple_gl2_ret ret;
+
+	if (flags & APPLE_GL2_NVMMU_CFG_F_ENABLE_LSQ)
+		mon_flags |= GL2_PT_NVMMU_CFG_F_ENABLE_LSQ;
+	if (flags & APPLE_GL2_NVMMU_CFG_F_LSQ_ONLY)
+		mon_flags |= GL2_PT_NVMMU_CFG_F_LSQ_ONLY;
+	cfg_packed = (u64)(qid & 0xFFU) | ((u64)(num_tcbs & 0xFFU) << 8) |
+		     (mon_flags << 16);
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_NVMMU_CONFIG_QUEUE, (u64)pa_base,
+				   cfg_packed, (u64)tcb_pa, 0, 0);
+	return (int)ret.rc;
+}
+
+static int gl2_dma_nvmmu_set_tcb(phys_addr_t pa_base, u32 qid, u32 tag,
+				 u32 nprps, const void *tcb_req_128b,
+				 phys_addr_t shadow_prp_pa)
+{
+	unsigned long irq_flags;
+	struct apple_gl2_ret ret;
+	unsigned int cpu;
+	u64 slot_packed;
+	void *slot_va;
+	phys_addr_t slot_pa;
+
+	if (unlikely(!gl2_dma_nvmmu_req_va || !tcb_req_128b))
+		return -EINVAL;
+
+	slot_packed = (u64)(qid & 0xFFU) | ((u64)(tag & 0xFFU) << 8) |
+		      ((u64)(nprps & 0xFFFFU) << 16);
+
+	local_irq_save(irq_flags);
+	cpu = smp_processor_id();
+	if (unlikely(cpu >= (SZ_16K / 128U))) {
+		local_irq_restore(irq_flags);
+		return -EINVAL;
+	}
+	slot_va = (u8 *)gl2_dma_nvmmu_req_va + ((size_t)cpu * 128U);
+	slot_pa = gl2_dma_nvmmu_req_pa + ((phys_addr_t)cpu * 128U);
+	memcpy(slot_va, tcb_req_128b, 128U);
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_NVMMU_SET_TCB, (u64)pa_base,
+				   slot_packed, (u64)slot_pa,
+				   (u64)shadow_prp_pa, 0);
+	memzero_explicit(slot_va, 128U);
+	local_irq_restore(irq_flags);
+
+	if (unlikely(ret.rc != 0))
+		pr_err_ratelimited("NVMMU SET_TCB refused (q=%u tag=%u nprps=%u rc=%lld)\n",
+				   qid, tag, nprps, ret.rc);
+	return (int)ret.rc;
+}
+
+static int gl2_dma_nvmmu_inval_tcb(phys_addr_t pa_base, u32 qid, u32 tag,
+				   u32 *stat_out)
+{
+	u64 slot_packed = (u64)(qid & 0xFFU) | ((u64)(tag & 0xFFU) << 8);
+	struct apple_gl2_ret ret;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_NVMMU_INVAL_TCB, (u64)pa_base,
+				   slot_packed, 0, 0, 0);
+	if (stat_out)
+		*stat_out = (u32)ret.val;
+	return (int)ret.rc;
+}
+
+static int gl2_dma_nvmmu_reset_ctrl(phys_addr_t pa_base, bool force_stopped)
+{
+	u64 flags = force_stopped ? GL2_PT_NVMMU_RESET_F_STOPPED : 0ULL;
+	struct apple_gl2_ret ret;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_NVMMU_RESET_CTRL, (u64)pa_base,
+				   flags, 0, 0, 0);
+	return (int)ret.rc;
+}
+
 static const struct apple_gl2_dma_ops apple_gl2_dma_backend_ops = {
 	.dart_retype_pt		= gl2_dma_dart_retype_pt,
 	.dart_untype_pt		= gl2_dma_dart_untype_pt,
@@ -335,13 +479,21 @@ static const struct apple_gl2_dma_ops apple_gl2_dma_backend_ops = {
 	.sart_write_mmio32	= gl2_dma_sart_write_mmio32,
 	.mmio_bind_va		= gl2_dma_mmio_bind_va,
 	.dma_check_pa		= gl2_dma_check_pa,
+	.nvmmu_retype_page	= gl2_dma_nvmmu_retype_page,
+	.nvmmu_untype_page	= gl2_dma_nvmmu_untype_page,
+	.nvmmu_register_mmio	= gl2_dma_nvmmu_register_mmio,
+	.nvmmu_config_queue	= gl2_dma_nvmmu_config_queue,
+	.nvmmu_set_tcb		= gl2_dma_nvmmu_set_tcb,
+	.nvmmu_inval_tcb	= gl2_dma_nvmmu_inval_tcb,
+	.nvmmu_reset_ctrl	= gl2_dma_nvmmu_reset_ctrl,
 };
 
 static int __init apple_gl2_dma_init(void)
 {
 	struct apple_gl2_ret cap_ret;
 	u64 features;
-	bool has_dart, has_sart;
+	bool has_dart, has_sart, has_nvmmu;
+	u32 subsys_mask = 0;
 	int rc;
 
 	if (!apple_gl2_ptmon_active() ||
@@ -351,11 +503,24 @@ static int __init apple_gl2_dma_init(void)
 	features = apple_gl2_ptmon_features();
 	has_dart = (features & GL2_PT_FEAT_DMA_DART) != 0;
 	has_sart = (features & GL2_PT_FEAT_DMA_SART) != 0;
-	if (has_dart && !can_set_direct_map()) {
-		pr_warn("linear map is not page-granular (rodata=full required); DART DMA mediation disabled\n");
+	has_nvmmu = (features & GL2_PT_FEAT_DMA_NVMMU) != 0;
+	if ((has_dart || has_nvmmu) && !can_set_direct_map()) {
+		pr_warn("linear map is not page-granular (rodata=full required); DART/NVMMU DMA mediation disabled\n");
 		has_dart = false;
+		has_nvmmu = false;
 	}
-	if (!has_dart && !has_sart)
+	if (has_nvmmu) {
+		struct page *req_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+
+		if (!req_page) {
+			pr_warn("failed to allocate NVMMU staging page; NVMMU mediation disabled\n");
+			has_nvmmu = false;
+		} else {
+			gl2_dma_nvmmu_req_va = page_address(req_page);
+			gl2_dma_nvmmu_req_pa = page_to_phys(req_page);
+		}
+	}
+	if (!has_dart && !has_sart && !has_nvmmu)
 		return 0;
 
 	cap_ret = apple_gl2_ptmon_call(GL2_PT_OP_GET_CAPS,
@@ -371,15 +536,23 @@ static int __init apple_gl2_dma_init(void)
 		return 0;
 	}
 
-	rc = apple_gl2_dma_ops_register(&apple_gl2_dma_backend_ops,
-					has_dart, has_sart);
+	if (has_dart)
+		subsys_mask |= APPLE_GL2_DMA_SUBSYS_DART;
+	if (has_sart)
+		subsys_mask |= APPLE_GL2_DMA_SUBSYS_SART;
+	if (has_nvmmu)
+		subsys_mask |= APPLE_GL2_DMA_SUBSYS_NVMMU;
+
+	rc = apple_gl2_dma_ops_register_mask(&apple_gl2_dma_backend_ops,
+					     subsys_mask);
 	if (rc) {
-		pr_err("apple_gl2_dma_ops_register failed (%d)\n", rc);
+		pr_err("apple_gl2_dma_ops_register_mask failed (%d)\n", rc);
 		return 0;
 	}
 
-	pr_info("GL2 DMA isolation active (dart=%u sart=%u mmio_cap=%u)\n",
-		has_dart ? 1U : 0U, has_sart ? 1U : 0U, gl2_dma_mmio_cap);
+	pr_info("GL2 DMA isolation active (dart=%u sart=%u nvmmu=%u mmio_cap=%u)\n",
+		has_dart ? 1U : 0U, has_sart ? 1U : 0U, has_nvmmu ? 1U : 0U,
+		gl2_dma_mmio_cap);
 	return 0;
 }
 core_initcall(apple_gl2_dma_init);
