@@ -508,6 +508,9 @@ ASAHI_TESTS = {
     'mic-indicator-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('drop-hpai', 'drop-lpai', 'ungated-lp-ring', 'drop-notch-hpai', 'drop-notch-camera',
                                                    'led-on-neo', 'drop-notch-led'), out('--output') + ['--dtc', '{dtc}']),
+    'capture-privacy-v3-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-alpha-floor', 'drop-contrast-check', 'drop-size-floor',
+                                   'drop-bounds-check', 'drop-sprite-ctm-check'), out()),
     'aop-bootargs-tests.py': [([], PASS)],
     # 24dc422773c9 registers another child device for each repeated service announcement.
     'aop-service-tests.py': [([], PASS),
@@ -525,6 +528,10 @@ ASAHI_TESTS = {
     'binding-lifetime-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('no-close', 'no-join'), out()),
     'apple-pwm-pm-tests.py': [([], PASS), (['--negative-control'], PASS)],
+    't8103-fpwm0-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('wrong-compat', 'drop-clocks', 'drop-pwm-cells',
+                                   'disable-fpwm0', 'disable-ps-fpwm0', 'collide-fpwm1'),
+                    out('--output') + ['--dtc', '{dtc}']),
     # 70a00e583b032 underflows get_timeleft() on cur > bite and ignores the reconfig reg.
     # a0e5cf151159 stops WD1 at .suspend while a WD1 sleep owns it (#4247).
     'apple-wdt-tests.py': [(out(), PASS),
@@ -558,6 +565,9 @@ ASAHI_TESTS = {
     'apple-dart-dapf-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('missing-guard', 'ignore-replay', 'ignore-orphan',
                                    'ignore-orphan-r0', 'ignore-r0', 'ignore-orphan-ctrl',
+                                   'ignore-no-window-replay', 'ignore-no-window-r20',
+                                   'ignore-no-window-r0', 'ignore-no-window-ctrl',
+                                   'reject-mapping-only',
                                    'skip-ctrl-length', 'ignore-ctrl', 'wrong-default-ctrl'), out()),
     'apple-dart-dcp-placeholder-tests.py': [([], PASS), (['--keep-placeholders'], KILL)],
     'apple-dart-fw-tests.py': [(out(), PASS)],
@@ -705,6 +715,10 @@ ASAHI_TESTS = {
     'macsmc-dark-wake-radio-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ignore-radio-armed',), out()),
     'cio-native-tests.py': [(out('--output'), PASS)],
+    'centauri-awdl-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
+    'centauri-awdl-suspend-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('awdl-before-refusal', 'no-recheck', 'no-restart-on-failure',
+                                   'ignore-disconnect-pending'), out()),
     # dea0e6bc0f89 waits under tb->lock for PCI probe and removal (rtnl_mutex vs thunderbolt_net).
     # d6dae114164e stops a deauthorized router's PCIe-C after its tunnel paths are down.
     # 26bbc67098bf removes PCI functions inside the authorized store's active protection.
@@ -735,6 +749,7 @@ ASAHI_TESTS = {
                                       (out() + ['--old-ref', 'f02aed54995d'], KILL)]
         + mutations('--mutation', ('shutdown-skips-dp-undo', 'undo-after-restart',
                                    'reboot-skips-quiesce'), out()),
+    'cio-wake-restart-tests.py': [(out('--output'), PASS)],
     'centauri-wifi-pm-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-wifi-avoid-tests.py': [([], PASS), (['--negative-control'], KILL)],
     'centauri-scan-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
@@ -1440,7 +1455,10 @@ ASAHI_TESTS = {
                                    'require-fw-resume',
                                    'skip-warm-irq-hw',
                                    'rc-ctl-only',
-                                   'block-non-pipe-rst'), []),
+                                   'block-non-pipe-rst',
+                                   'noirq-skip-rc-check',
+                                   'noirq-port-failed-no-disconnect',
+                                   'noirq-rc-stopped-keep-hib-saved'), []),
     'pcie-apple-storm-guard-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-gated-count', 'no-stop-flag'), []),
     'pcie-apple-phased-resume-tests.py': [([], PASS)]
@@ -1459,7 +1477,10 @@ ASAHI_TESTS = {
                                    'restore-perst-high-while-unpowered',
                                    'pre-commit-port-quiesce',
                                    'quiesce-after-perst',
-                                   'wrong-pme-turn-off-offset'), []),
+                                   'wrong-s2r-pme-turn-off-offset',
+                                   'wrong-t8152-pme-turn-off-offset',
+                                   'wrong-pme-turn-off-offset',
+                                   'drop-t8103-s2r-noirq'), []),
     'pciec-policy-tests.py': [(out(), PASS)],
     'pmgr-bus-tests.py': [([], PASS)],
     'sep-suspend-errors-tests.py': [(out(), PASS)]
@@ -1609,6 +1630,8 @@ ASAHI_RUST += ['g17-telemetry-tests.rs', 'legacy-frequency-tests.rs']
 ASAHI_RUST.append('m3-firmware-tests.rs')
 # G14 firmware 27.2 queue, event and recovery records (its KUnit suite, run on the host).
 ASAHI_RUST.append('g14-v27-2-abi-tests.rs')
+# drm/aurora Tier 3 (G13/G14) firmware 27.2 ABI and render encoders.
+ASAHI_RUST.append('aurora-v27-2-abi-tests.rs')
 ASAHI_RUST.append('pmp-alloc-tests.rs')
 # Legacy compute preemption buffer reuse policy.
 ASAHI_RUST.append('preempt-pool-tests.rs')

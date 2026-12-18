@@ -2326,11 +2326,27 @@ int apple_sleep_coproc_register_first(struct device *dev, int (*last_stop)(void 
 }
 EXPORT_SYMBOL_GPL(apple_sleep_coproc_register_first);
 
+/* aura's S2R mailbox as mapped by a SoC's own sleep driver (T6041), when this one isn't bound. */
+static struct aura_s2r_mailbox *apple_sleep_external_mbox;
+
+/*
+ * A SoC whose deep sleep is driven by its own driver (T6041: t6041-sleep) maps the same aura S2R
+ * mailbox; publish it so apple_sleep_resume_count() sees aura's resume count there too. @mbox
+ * must use struct aura_s2r_mailbox's layout and stay mapped while published; NULL withdraws it.
+ */
+void apple_sleep_set_external_resume_mailbox(void *mbox)
+{
+	WRITE_ONCE(apple_sleep_external_mbox, mbox);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_set_external_resume_mailbox);
+
 static struct aura_s2r_mailbox *apple_sleep_resume_mailbox(void)
 {
 	struct apple_sleep *s = READ_ONCE(apple_sleep);
 
-	if (!s || !s->mbox || s->mbox_lost)
+	if (!s)
+		return READ_ONCE(apple_sleep_external_mbox);
+	if (!s->mbox || s->mbox_lost)
 		return NULL;
 
 	return s->mbox;
@@ -7279,6 +7295,7 @@ static int apple_sleep_commit(unsigned long unused)
 
 	if (s->soc->ops->commit_regs) {
 		/* A SoC whose irreversible steps share nothing with the ones below. */
+		apple_dart_sleep_passthrough_enter();
 		s->soc->ops->commit_regs(s);
 	} else {
 		s->soc->ops->lower_io(s);
@@ -7291,6 +7308,7 @@ static int apple_sleep_commit(unsigned long unused)
 			sleep_slp_ddr_set_deep_once(true);
 		}
 
+		apple_dart_sleep_passthrough_enter();
 		s->soc->ops->last_mile(s);
 	}
 
@@ -8021,8 +8039,11 @@ static int apple_sleep_enter_early(struct apple_sleep *s)
 		panic("Apple committed sleep returned without physical wake: %d", ret);
 	if (!ret) {
 		apple_sleep_return(s);
+		apple_dart_sleep_passthrough_exit();
 		if (s->deep_once)
 			sleep_slp_ddr_set_deep_once(false);
+	} else {
+		apple_dart_sleep_passthrough_exit();
 	}
 	if (s->entry_prepared)
 		apple_sleep_enter_cleanup(s);
@@ -8397,6 +8418,7 @@ static int apple_sleep_enter(suspend_state_t state)
 	if (ret)
 		panic("Apple committed sleep returned without physical wake: %d", ret);
 	apple_sleep_return(s);
+	apple_dart_sleep_passthrough_exit();
 	sleep_note(s, 0x50);
 	if (s->deep_once)
 		sleep_slp_ddr_set_deep_once(false);

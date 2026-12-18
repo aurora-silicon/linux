@@ -147,6 +147,13 @@ MODULE_PARM_DESC(t6050_sd_port_wake,
  * block as well (PORT_T6050_TUNCTRL).
  */
 #define PORT_T6050_PCIEC_PME_TURN_OFF	0x0008c
+/*
+ * Legacy (T8103/T8112/T6000) conventional APCIe ports send PME_Turn_Off at
+ * +0x8c (+0x88 reads and writes as zero on T8103): writing 0x11 clears bit 4
+ * and triggers bit 0, then hardware clears bit 0 and sets bit 4 on PME_TO_Ack
+ * while the LTSSM transitions L1 -> L123_SEND_EIDLE -> L2_IDLE (PORT_LINKSTS_L2).
+ */
+#define PORT_T8103_PME_TURN_OFF		0x0008c
 #define PORT_INTSTAT			0x00100
 #define   PORT_INT_TUNNEL_ERR		31
 #define   PORT_INT_CPL_TIMEOUT		23
@@ -345,10 +352,27 @@ static const struct hw_info t8103_hw = {
 	.port_msiaddr_hi	= 0,
 	.port_refclk		= PORT_REFCLK,
 	.port_perst		= PORT_PERST,
-	.port_pme_turn_off	= PORT_PME_TURN_OFF,
+	.port_pme_turn_off	= PORT_T8103_PME_TURN_OFF,
 	.port_rid2sid		= PORT_RID2SID,
 	.port_msimap		= 0,
 	.max_rid2sid		= 64,
+};
+
+/*
+ * T8103 and T600x: the legacy layout, with ports set up again in the noirq
+ * resume after a sleep.
+ */
+static const struct hw_info t8103_s2r_hw = {
+	.phy_lane_ctl		= PHY_LANE_CTL,
+	.port_msiaddr		= PORT_MSIADDR,
+	.port_msiaddr_hi	= 0,
+	.port_refclk		= PORT_REFCLK,
+	.port_perst		= PORT_PERST,
+	.port_pme_turn_off	= PORT_T8103_PME_TURN_OFF,
+	.port_rid2sid		= PORT_RID2SID,
+	.port_msimap		= 0,
+	.max_rid2sid		= 64,
+	.s2r_noirq		= true,
 };
 
 static const struct hw_info t602x_hw = {
@@ -11353,6 +11377,9 @@ static void apple_pcie_hib_port_failed(struct apple_pcie *pcie, struct apple_pci
 		port->np, ret);
 	apple_pcie_port_writel(port, ~0, PORT_INTMSK);
 	apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
+	WRITE_ONCE(port->hib_config_blocked, true);
+	apple_pcie_hib_disconnect_port(pcie, port);
+	port->hib_link_up = false;
 	port->hib_cold = false;
 }
 
@@ -11486,7 +11513,30 @@ static bool apple_pcie_hib_phased_ok(struct apple_pcie *pcie)
 static void apple_pcie_hib_ports_up_noirq(struct apple_pcie *pcie)
 {
 	struct apple_pcie_port *port;
+	bool any_cold = false;
 	int ret;
+
+	list_for_each_entry(port, &pcie->ports, entry)
+		any_cold |= port->hib_cold;
+	if (!any_cold)
+		return;
+
+	if (!apple_pcie_rc_running(pcie)) {
+		dev_warn(pcie->dev, "S2R: RC stopped (ctl=%#x stat=%#x); keeping cold ports disconnected\n",
+			 readl(pcie->base + CORE_RC_CTL),
+			 readl(pcie->base + CORE_RC_STAT));
+		list_for_each_entry(port, &pcie->ports, entry) {
+			if (port->hib_cold) {
+				WRITE_ONCE(port->hib_config_blocked, true);
+				apple_pcie_hib_disconnect_port(pcie, port);
+				port->hib_link_up = false;
+				port->hib_cold = false;
+			}
+		}
+		apple_pcie_hib_free_fns(pcie);
+		pcie->hib_saved = false;
+		return;
+	}
 
 	if (apple_pcie_hib_phased_ok(pcie)) {
 		apple_pcie_hib_ports_phased(pcie);
@@ -12026,6 +12076,8 @@ static const struct of_device_id apple_pcie_of_match[] = {
 	{ .compatible = "apple,t6020-pcie",	.data = &t602x_hw },
 	{ .compatible = "apple,t8140-pcie",	.data = &t8140_hw },
 	{ .compatible = "apple,t6050-pcie",	.data = &t6050_hw },
+	{ .compatible = "apple,t8103-pcie",	.data = &t8103_s2r_hw },
+	{ .compatible = "apple,t6000-pcie",	.data = &t8103_s2r_hw },
 	{ .compatible = "apple,pcie",		.data = &t8103_hw },
 	{ }
 };

@@ -1833,6 +1833,75 @@ static void atcphy_test_cio_sleep_s2idle_plan(struct kunit *test)
 
 	pm_suspend_target_state = target;
 }
+
+/*
+ * A suspend-to-idle that runs a CIO sleep keeps the PHY powered via pd_hold:
+ * apple_atcphy_cio_off() leaves it on, atcphy_suspend_noirq() succeeds without
+ * cio_sleep.off, and apple_atcphy_cio_finish() clears the hold flag. A deep
+ * sleep does not set pd_hold_sleep and still requires apple_atcphy_cio_off()
+ * to power the PHY down.
+ */
+static void atcphy_test_cio_sleep_s2idle_keep_phy(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_powered_off(test);
+	suspend_state_t target = pm_suspend_target_state;
+	struct phy *cio;
+	u32 *core_regs;
+
+	atcphy_test_fake_regs(test, atcphy);
+	cio = kunit_kzalloc(test, sizeof(*cio), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cio);
+	cio->ops = &apple_atc_usb3_phy_ops;
+	phy_set_drvdata(cio, atcphy);
+	dev_set_drvdata(atcphy->dev, atcphy);
+	atcphy->hw = &atcphy_hw_t8132;
+	atcphy->t8132_ss = true;
+	atcphy->t8132_common_owned = true;
+	atcphy->cio_tunables = true;
+	atcphy->mode = APPLE_ATCPHY_MODE_USB4;
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_DUMMY;
+	atcphy->pd_hold = atcphy->dev;
+
+	core_regs = (__force u32 *)atcphy->regs.core;
+	core_regs[ATCPHY_MISC / sizeof(u32)] = ATCPHY_MISC_RESET_N;
+	core_regs[ATCPHY_POWER_CTRL / sizeof(u32)] = ATCPHY_POWER_PHY_RESET_N |
+						     ATCPHY_POWER_APB_RESET_N |
+						     ATCPHY_POWER_SLEEP_BIG |
+						     ATCPHY_POWER_SLEEP_SMALL;
+
+	/* Suspend-to-idle with planned CIO sleep keeps the PHY powered */
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	apple_atcphy_cio_sleep_plan(cio, true);
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_prepare(cio), 0);
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy->pd_hold_sleep);
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_off(cio), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy->cio_sleep.changed);
+	KUNIT_EXPECT_FALSE(test, atcphy->cio_sleep.off);
+	KUNIT_EXPECT_EQ(test, core_regs[ATCPHY_POWER_CTRL / sizeof(u32)],
+			ATCPHY_POWER_PHY_RESET_N | ATCPHY_POWER_APB_RESET_N |
+			ATCPHY_POWER_SLEEP_BIG | ATCPHY_POWER_SLEEP_SMALL);
+	KUNIT_EXPECT_EQ(test, atcphy_suspend_noirq(atcphy->dev), 0);
+	scoped_guard(mutex, &atcphy->lock)
+		atcphy_pd_hold_release(atcphy);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_released);
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_on(cio), 0);
+	KUNIT_EXPECT_EQ(test, atcphy_resume(atcphy->dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_finish(cio), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_sleep);
+	KUNIT_EXPECT_FALSE(test, atcphy->cio_sleep.prepared);
+	apple_atcphy_cio_sleep_plan(cio, false);
+
+	/* Deep sleep does not arm pd_hold_sleep and still refuses noirq suspend if not off */
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_prepare(cio), 0);
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_sleep);
+	KUNIT_EXPECT_EQ(test, atcphy_suspend_noirq(atcphy->dev), -EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_finish(cio), 0);
+
+	pm_suspend_target_state = target;
+}
 #endif
 
 /* The hold follows the busy state, with one reference at most. */
@@ -2404,6 +2473,7 @@ static struct kunit_case atcphy_t8132_pm_test_cases[] = {
 	KUNIT_CASE(atcphy_test_cio_pd_hold_eligibility),
 	KUNIT_CASE(atcphy_test_usb4_cio_pd_hold_suspend),
 	KUNIT_CASE(atcphy_test_cio_sleep_s2idle_plan),
+	KUNIT_CASE(atcphy_test_cio_sleep_s2idle_keep_phy),
 #endif
 	{}
 };

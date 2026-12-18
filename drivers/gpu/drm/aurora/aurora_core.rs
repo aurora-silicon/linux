@@ -28,6 +28,22 @@ mod t6040_v26b123;
 mod target;
 mod template;
 mod uat;
+#[allow(dead_code)]
+mod v27_2_abi;
+#[allow(dead_code)]
+mod v27_2_buffer;
+mod v27_2_dt;
+mod v27_2_hw;
+#[allow(dead_code)]
+mod v27_2_pool;
+#[allow(dead_code)]
+mod v27_2_render;
+mod v27_2_root;
+mod v27_2_rt;
+#[allow(dead_code)]
+mod v27_2_sched;
+#[allow(dead_code)]
+mod v27_2_tiling;
 mod vm;
 
 kernel::module_platform_driver! {
@@ -469,13 +485,14 @@ mod tests {
 
     #[test]
     fn test_chip_table_coverage() {
-        eqs!(chip::CHIPS.len() => 16, ok!(chip::lookup_by_id(0x6050)).gpu_variant => 'S' as u32);
+        /* 8 Tier 3 G13/G14 + 5 Classic G15 + G16G/G16S/G16C + 2 G17P + 3 T6050 + 2 T8142 + G18G. */
+        eqs!(chip::CHIPS.len() => 24, ok!(chip::lookup_by_id(0x6050)).gpu_variant => 'S' as u32);
         let ids = [
-            0x8122, 0x6030, 0x6031, 0x6032, 0x6034, 0x8132, 0x6040, 0x6041, 0x8140, 0x6050,
-            0x8142, 0x8152,
+            0x8103, 0x6000, 0x6001, 0x6002, 0x8112, 0x6020, 0x6021, 0x6022, 0x8122, 0x6030,
+            0x6031, 0x6032, 0x6034, 0x8132, 0x6040, 0x6041, 0x8140, 0x6050, 0x8142, 0x8152,
         ];
         checks!(ids.iter().all(|&id| chip::lookup_by_id(id).is_some()),
-            chip::lookup_by_id(0x8103).is_none());
+            chip::lookup_by_id(0xdead).is_none());
         let g15g = ok!(chip::lookup_by_id(0x8122));
         eqs!((g15g.gpu_gen, g15g.gpu_variant, g15g.hal_gen) => (15, 'G' as u32, 100),
             (g15g.max_tile_buffer_bytes, g15g.vm_compute_pipes, g15g.max_mesh_workgroups) => (32768, 2, 128),
@@ -499,9 +516,8 @@ mod tests {
             checks!(core::ptr::eq(ok!(s.m5), board), var != 'D' || ok!(s.m5).g17d_forms);
         }
         for spec in chip::CHIPS.iter().filter(|s| s.m5.is_none()) {
-            eqs!(compute(spec) => (
-                1, !spec.is_classic(), false, spec.has_flag(chip::CHIP_F_RENDER_CROSS_WAITS)
-            ));
+            let cross = spec.has_flag(chip::CHIP_F_RENDER_CROSS_WAITS);
+            eqs!(compute(spec) => (1, !spec.is_classic_or_tier3(), false, cross));
         }
         checks!([(0x0b06_1100, 0x0001_040a), (0x0b04_1100, 0x0002_040a), (0x0a04_1100, 0x0001_040a)]
             .iter().all(|&(id, cnt)| chip::select_t6050(id, cnt).is_none()),
@@ -1574,12 +1590,13 @@ mod tests {
             let mut r = good; edit(&mut r);
             eqs!(dr(&r, &classic).err() => Some(EINVAL)); checks!(dr(&r, &m5).is_ok());
         }
-        /* Stock's tile buffers: 64 KiB on M5, 32 KiB on G16S, G15G and G15C,
+        /* Stock's tile buffers: 64 KiB on M5, 32 KiB on G13/G14, G16S, G15G and G15C,
          * 48 KiB on G15S, G16G, G16C and G17P. */
         for c in crate::chip::CHIPS.iter() {
             let want = if c.m5.is_some() && !c.is_g17p_silicon() {
                 65536
-            } else if (c.is_sksm_v26b123() && c.gpu_variant == 'S' as u32)
+            } else if c.is_tier3()
+                || (c.is_sksm_v26b123() && c.gpu_variant == 'S' as u32)
                 || (c.is_classic() && !c.classic_layout().supports_render_scs)
                 || c.chip_id == 0x8122
             {
@@ -2105,7 +2122,20 @@ mod tests {
     fn test_initdata_mmio_regmap_all_chips() {
         let (esz, mut hw) = (core::mem::size_of::<abi::FwRegmapEntry>(), kbuf!(0x2000));
         for spec in &chip::CHIPS {
-            hw.fill(0); initdata::populate_mmio_regmap(spec, spec.default_sgx_phys, None, &mut hw);
+            hw.fill(0);
+            if spec.is_tier3() {
+                /* Tier 3 builds its own 60-slot regmap (`v27_2_hw`), not an `MmioProfile`. */
+                let cfg = ok!(v27_2_hw::lookup_v27_2_hw(spec.chip_id));
+                let _ = ok!(v27_2_hw::populate_v27_2_regmap(
+                    cfg, spec.default_sgx_phys, 0x100_0000, None, &mut hw,
+                ));
+                let s17 = v27_2_hw::V27_2_REGMAP_OFFSET + 17 * esz;
+                checks!(rd64(&hw, s17 + 8) >= v27_2_hw::V27_2_MMIO_VA_BASE,
+                    rd32(&hw, s17 + 0x10) != 0);
+                eqs!(rd64(&hw, s17) => spec.default_sgx_phys);
+                continue;
+            }
+            initdata::populate_mmio_regmap(spec, spec.default_sgx_phys, None, &mut hw);
             let s17 = 0x640 + 17 * esz;
             checks!(rd64(&hw, 0x640) != 0, rd64(&hw, 0x648) >= initdata::FW_MMIO_APERTURE_42BIT,
                 rd32(&hw, s17 + 0x10) != 0);
@@ -2771,6 +2801,14 @@ mod tests {
 
     #[test]
     fn test_classic_quarantine_reclaim() {
+        let before_wrap = 0xffff_ff00;
+        let fs_done = fw::classic_stamp_done(before_wrap, Some(0));
+        checks!(fw::classic_stamp_done(before_wrap, None),
+            !fs_done, fw::classic_stamp_done(0, Some(0)),
+            fw::classic_stamp_done(0, Some(before_wrap)),
+            !fw::classic_stamp_done(0, Some(0x100)),
+            !fw::classic_pipe_reclaimable(true, fs_done, 5, 5),
+            fw::classic_pipe_reclaimable(true, fs_done, 5, 6));
         checks!(fw::classic_pipe_reclaimable(true, false, 4, 5),
             !fw::classic_pipe_reclaimable(false, false, 4, 5),
             !fw::classic_pipe_reclaimable(true, false, 5, 5),
@@ -4329,6 +4367,29 @@ mod tests {
             !inline(false, false, false));
     }
 
+    #[test] fn test_classic_cached_pair_trim() {
+        use fw::{cached_pair_step as step, CachedPairStep::*, CLASSIC_RENDER_TRIM_IDLE as TRIM};
+        use kernel::time::Delta;
+        use vm::CLASSIC_REINIT_IDLE as REINIT;
+        let ms = Delta::from_millis;
+        let clean = |idle: i64| Some((0u64, ms(idle)));
+        let dirty = |idle: Delta| Some((7u64, idle));
+        eqs!(TRIM => ms(5000), step(&[], true) => Wait(None),
+            step(&[None, None], true) => Wait(None),
+            step(&[clean(60_000)], true) => Wait(None),
+            step(&[None, clean(60_000)], true) => Wait(None),
+            step(&[clean(0), clean(4000)], true) => Wait(Some(ms(1000))),
+            step(&[clean(0), clean(5000)], true) => Trim(1),
+            step(&[clean(9000), None, clean(6000), clean(7000)], true) => Trim(2),
+            step(&[clean(0), clean(6000)], false) => Wait(Some(TRIM)),
+            step(&[clean(0), clean(1000)], false) => Wait(Some(ms(4000))),
+            step(&[dirty(ms(0))], true) => Wait(Some(REINIT)),
+            step(&[dirty(REINIT)], false) => Scrub(0),
+            step(&[dirty(TRIM), clean(9000)], true) => Scrub(0),
+            step(&[clean(0), clean(9000), dirty(REINIT)], true) => Scrub(2),
+            step(&[dirty(REINIT - ms(1)), clean(0), clean(4999)], true) => Wait(Some(ms(1))));
+    }
+
     #[test] fn test_classic_kick_during_preparation() {
         use core::sync::atomic::{AtomicBool, Ordering};
         use vm::{kick_lease, prepare_unlocked};
@@ -5348,6 +5409,82 @@ mod tests {
         }
     }
     #[test]
+    fn test_leaf_error_during_signal_check() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence};
+
+        struct LateError(AtomicU32);
+
+        #[vtable]
+        impl FenceOps for LateError {
+            fn get_driver_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr {
+                c"aurora-test"
+            }
+
+            fn get_timeline_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr {
+                c"late-error"
+            }
+
+            fn signaled(self: &FenceObject<Self>) -> bool {
+                if self.0.fetch_sub(1, Ordering::Relaxed) != 1 {
+                    return false;
+                }
+                self.set_error(EIO);
+                true
+            }
+        }
+
+        let ctx = ok!(FenceContexts::new(1, c"aurora-test", kernel::static_lock_class!()));
+        for poll in [1, 2] {
+            let obj = ok!(ctx.new_fence(0, LateError(AtomicU32::new(poll))));
+            let f = Fence::from_fence(&obj);
+            eqs!(shim::fence_leaves(&f, &mut [None]) => None,
+                 shim::fence_error(f.raw()) => EIO.to_errno());
+        }
+    }
+    #[test]
+    fn test_failed_output_with_live_children() {
+        use kernel::dma_fence::RawDmaFence;
+        let slot = stamp_slot!(6);
+        let (child, stamp) = ok!(slot.push(true));
+        let out = ok!(shim::OutFence::new()).defer();
+        shim::out_resolve(&out, &[child.raw()], Some(EIO));
+        checks!(!shim::fence_is_signaled(out.raw()));
+        eqs!(shim::fence_leaves(&out, &mut [None]) => None,
+             slot.retire_hardirq(stamp, 1) => 1,
+             shim::fence_leaves(&out, &mut [None]) => None,
+             shim::fence_error(out.raw()) => EIO.to_errno());
+    }
+    #[test]
+    fn test_large_host_wait_keeps_middle_error() {
+        use kernel::dma_fence::RawDmaFence;
+        let (a, b) = (stamp_slot!(6), stamp_slot!(7));
+        let (mut inputs, mut waits, mut fw) = (KVec::new(), KVec::new(), queue::FwWaits::new());
+        let mut last = [0; 2];
+        for ((slot, count), stamp) in [(&a, 33), (&b, 32)].into_iter().zip(&mut last) {
+            for _ in 0..count {
+                let (f, value) = ok!(slot.push(true));
+                *stamp = value;
+                ok!(inputs.push(f, GFP_KERNEL));
+            }
+        }
+        let mut failed = false;
+        ok!(queue::settle_inputs_max(
+            &mut inputs, &mut waits, &mut failed, 0, None, false, &mut fw, 7, 1,
+        ));
+        checks!(inputs.is_empty(), !failed);
+        eqs!(waits.len() => 65);
+        let mut gate = None;
+        let waiting = ok!(queue::next_wait(&mut gate, &mut waits, &mut failed));
+        eqs!(waiting.raw() => ok!(waits.last()).raw());
+        checks!(a.fail_entry(last[0], EIO));
+        eqs!(b.retire_hardirq(last[1], 1) => 32);
+        checks!(queue::next_wait(&mut gate, &mut waits, &mut failed).is_some(), !failed);
+        eqs!(waits.len() => 33, a.retire_hardirq(last[0], 1) => 33);
+        checks!(queue::next_wait(&mut gate, &mut waits, &mut failed).is_none(),
+                waits.is_empty(), failed);
+    }
+    #[test]
     fn test_out_fence() {
         use kernel::dma_fence::RawDmaFence;
         use shim::{fence_is_signaled as is_sig, fence_leaves as leaves, out_resolve as res};
@@ -5762,7 +5899,11 @@ mod tests {
         let (ts, fs, fe) = (24_000_000 - 4_800, 24_000_000, 24_002_400);
         let (te, ret, mid) = (fs - 1_200, ns(fe) + 5_000, ns(ts) + 1_000);
         let fb = [ns(fs), ns(fs), ns(fs), ns(fe)];
-        for r in [FwTimes::M5Render(null), FwTimes::ClassicRender(null.cast())] {
+        for r in [
+            FwTimes::M5Render(null),
+            FwTimes::ClassicRender(null.cast()),
+            FwTimes::Tier3Render(null.cast(), null.cast()),
+        ] {
             let g = chk(r, &[ts, 0, fs, fe], ret, [ns(ts), ns(fs), ns(fs), ns(fe)]);
             eqs!(g[3] - g[2] => 100_000, g[3] - g[0] => 300_000);
             chk(r, &[ts, 0, fs, fe], mid, [ns(ts), mid, ns(fs), ns(fe)]);
@@ -5787,7 +5928,7 @@ mod tests {
         ] { eqs!(g17p.user_ns(Some(&raw), ret) => want); }
         for comp in [
             FwTimes::M5Compute([0, 0]), FwTimes::G17pCompute([0, 0]),
-            FwTimes::ClassicCompute(null.cast()),
+            FwTimes::ClassicCompute(null.cast()), FwTimes::Tier3Compute(null.cast()),
         ] {
             for (raw, want) in [
                 ([fs, fe, 0, 0], [ns(fs), ns(fe)]),
@@ -5981,6 +6122,32 @@ mod tests {
             slot.retire_hardirq(last, 1) => 2, usage.ns(ENGINE_COMPUTE) => 2_000_000_000,
             usage.ns(ENGINE_TILING) => 1_000_000_000, usage.ns(ENGINE_RENDER) => 3_000_000_000,
         );
+    }
+    #[test]
+    fn test_classic_restart_suspect_compute() {
+        use fence::FwTimes;
+        use kernel::dma_fence::RawDmaFence;
+        let (s, e) = (0x1_0000_1000u64, 0x1_0000_1000u64 + fence::COMMAND_TIMESTAMP_HZ);
+        let (ticks, zero) = ([s as u32, (s >> 32) as u32, e as u32, (e >> 32) as u32], [0u32; 4]);
+        let (ran, unrun) = (FwTimes::ClassicCompute(ticks.as_ptr().cast()),
+            FwTimes::ClassicCompute(zero.as_ptr().cast()));
+        let slot = stamp_slot!(3);
+        let (done, sd) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, unrun));
+        let (cancelled, _) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, unrun));
+        let (finished, _) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, ran));
+        let (sampler, _) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, FwTimes::None));
+        let (render, sr) = ok!(slot.push_full(&mut ok!(slot.prepare(false)), None, FwTimes::None));
+        let (queued, _) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, unrun));
+        eqs!(slot.retire_hardirq(sd, 1) => 1, slot.mark_classic_restart() => 4,
+            slot.retire_hardirq(sr, 1) => 4);
+        slot.abort_all(ECANCELED);
+        for (f, err) in [(&done, 0), (&cancelled, ECANCELED.to_errno()), (&finished, 0),
+            (&sampler, ECANCELED.to_errno()), (&render, 0), (&queued, ECANCELED.to_errno())] {
+            checks!(shim::fence_is_signaled(f.raw()));
+            eqs!(shim::fence_error(f.raw()) => err);
+        }
+        let (next, sn) = ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, unrun));
+        eqs!(slot.retire_hardirq(sn, 1) => 1, shim::fence_error(next.raw()) => 0);
     }
     #[test]
     fn test_sksm_event7_decode() {
@@ -7895,15 +8062,13 @@ mod tests {
         );
         assert!(cl.ct_bytes <= vm::CLASSIC_CT_BYTES as u64);
         assert!(cl.meta_bytes <= cmd::CLASSIC_CT_META_2C_BYTES as u64);
-        checks!(
-            queue::classic_needs_clustered_ta_barrier(true, true, 0x100, false, 0),
-            !queue::classic_needs_clustered_ta_barrier(true, false, 0x100, false, 0),
-            !queue::classic_needs_clustered_ta_barrier(false, true, 0x100, false, 0),
-            !queue::classic_needs_clustered_ta_barrier(true, true, 0, false, 0),
-            !queue::classic_needs_clustered_ta_barrier(true, true, 0x100, true, 0x100),
-            !queue::classic_needs_clustered_ta_barrier(true, true, 0x100, true, 0x200),
-            queue::classic_needs_clustered_ta_barrier(true, true, 0x200, true, 0x100)
-        );
+        // A 1080p pass needs 960 KiB. Four in flight must not depend on
+        // one another just because they came from the same render pool.
+        let mut ct = queue::ClassicTilemaps::new();
+        assert_eq!(cl.ct_bytes, 0xf0000);
+        for i in 0..4 {
+            assert_eq!(ct.reserve(i, i, cl.ct_bytes), (i as u64 * cl.ct_bytes, None));
+        }
 
         let cl4 = ok!(cmd::ClassicClusterLayout::new_for(
             &geo,
@@ -7933,6 +8098,24 @@ mod tests {
             rt_reg(&v, 0x1c9a8) => Some(0x3c),
             rt_reg(&v, 0x1c920) => Some(cl.m1 - cmd::COMPACT_USER_BASE)
         );
+    }
+
+    #[test]
+    fn test_classic_tilemap_reuse() {
+        let mut ct = queue::ClassicTilemaps::new();
+        let cap = vm::CLASSIC_CT_BYTES as u64;
+        let last = vm::CLASSIC_RENDER_SLOTS - 1;
+        assert_eq!(ct.reserve(last, 0, cap / 4), (0, None));
+        assert_eq!(ct.reserve(0, 1, 0), (0, None));
+        assert_eq!(ct.reserve(1, 2, cap / 4), (cap / 4, None));
+        assert_eq!(ct.reserve(2, 3, cap / 2), (cap / 2, None));
+        // Wrap, overlapping two writers but not the immediately preceding TA.
+        assert_eq!(ct.reserve(3, 4, cap / 2), (0, Some(1)));
+        // The older half is no longer live. A full-pool pass still needs slot 4.
+        assert_eq!(ct.reserve(4, 1, cap / 2), (cap / 2, None));
+        assert_eq!(ct.reserve(5, 2, cap), (0, Some(4)));
+        assert_eq!(ct.reserve(6, 0, 32), (0, None));
+        assert_eq!(ct.reserve(7, 1, 32), (crate::chip::PAGE_SIZE as u64, None));
     }
 
     #[test]
@@ -10727,6 +10910,1043 @@ mod tests {
     }
 
     #[test]
+    fn test_uat_geometry_39bit_and_42bit() {
+        let g16g = ok!(chip::lookup_by_id(0x8132));
+        assert_eq!(g16g.uat_ias_bits, 42);
+        assert_eq!(g16g.uat_oas_bits, 42);
+        assert_eq!(g16g.uat_l1_entries(), 64);
+        assert_eq!(g16g.uat_pa_mask(), 0x0000_03ff_ffff_c000);
+        assert_eq!(g16g.fw_mmio_aperture_va(), initdata::FW_MMIO_APERTURE_42BIT);
+        assert_eq!(g16g.fw_scratch_va(), initdata::FW_SCRATCH_VA_42BIT);
+
+        /* Invalid L1 counts (non-power-of-two, < 4, or > 64) are rejected. */
+        for bad in [0usize, 2, 3, 7, 12, 128] {
+            assert!(uat::PgTable::new_with_l1(core::ptr::null_mut(), bad).is_err());
+        }
+
+        /* 39-bit IAS / 40-bit OAS geometry: 8 L1 entries, 40-bit PA mask, 39-bit TTB1 base. */
+        let mut pt39 = ok!(uat::PgTable::new_with_l1(core::ptr::null_mut(), 8));
+        assert_eq!(pt39.l1_count, 8);
+        assert!(pt39.prealloc_l2(7).is_ok());
+        assert!(pt39.prealloc_l2(8).is_err());
+
+        let va = 7u64 << uat::L1_SHIFT;
+        let phys = 0x80_0000_4000u64;
+        let pte = uat::encode_fw_pte(phys, uat::PTE_FW_SHARED_RW);
+        assert!(pt39
+            .map_fw_range(va, phys, chip::PAGE_SIZE as u64, uat::PTE_FW_SHARED_RW)
+            .is_ok());
+        assert_eq!(pt39.lookup(va), pte);
+        pt39.unmap_range(va, chip::PAGE_SIZE as u64);
+        assert_eq!(pt39.lookup(va), 0);
+
+        /* FwRoot encodes the chip's actual L1 entry count, VA mask, and OAS PA mask. */
+        let spec39 = chip::ChipSpec {
+            uat_ias_bits: 39,
+            uat_oas_bits: 40,
+            ttb1_base: 0xffff_ff80_0000_0000,
+            ..*g16g
+        };
+        assert_eq!(spec39.uat_l1_entries(), 8);
+        assert_eq!(spec39.uat_pa_mask(), 0x0000_00ff_ffff_c000);
+        let prof = abi::select_profile(&spec39, core::ptr::null_mut());
+        let mut root_buf = [0u8; 0x100];
+        initdata::fill_fw_root(
+            &mut root_buf,
+            &spec39,
+            prof,
+            0x1000,
+            0x2000,
+            0x3000,
+            0x4000,
+            0x5000,
+            0x6000,
+            0x7000,
+            0,
+        );
+        /* FwRoot.levels[0] starts at offset 0x34: config([u8;4]), entries(u16), page_size(u16),
+         * unk_08(u64), pa_mask(u64), va_mask(u64). */
+        let l1_entries = u16::from_le_bytes([root_buf[0x38], root_buf[0x39]]);
+        let pa_mask = u64::from_le_bytes(root_buf[0x44..0x4c].try_into().unwrap());
+        let va_mask = u64::from_le_bytes(root_buf[0x4c..0x54].try_into().unwrap());
+        assert_eq!(l1_entries, 8);
+        assert_eq!(pa_mask, 0x0000_00ff_ffff_c000);
+        assert_eq!(va_mask, 7u64 << 36);
+    }
+
+    #[test]
+    fn test_tier3_compute_partial_wakeup_recheck() {
+        let mut g = v27_2_rt::Tier3CursorGate::new(1, 0);
+        checks!(!g.compute_outstanding());
+        // Two commands in one submission: stamps 2 and 3, cursor ordinals 2 and 3.
+        g.push_compute(2, 2);
+        g.push_compute(3, 3);
+        checks!(g.compute_outstanding());
+        // The only wakeup sees the first command retired and the second stamp absent.
+        // Nothing is pending an epilogue, so only the outstanding flight asks for a recheck.
+        eqs!(g.completed_compute(2, 2) => (2, false));
+        checks!(g.compute_outstanding());
+        // The stamp arrives without a notification, then the cursor.
+        eqs!(g.completed_compute(2, 3) => (2, true));
+        checks!(g.compute_outstanding());
+        eqs!(g.completed_compute(3, 3) => (3, false));
+        checks!(!g.compute_outstanding());
+        // A later batch that retires in one pass leaves nothing to recheck.
+        g.push_compute(4, 4);
+        g.push_compute(5, 5);
+        eqs!(g.completed_compute(5, 5) => (5, false));
+        checks!(!g.compute_outstanding());
+
+        // Pipelined render passes share FS_EVENT_SLOT too: a partial wakeup
+        // keeps render_outstanding() true until the remaining render retires.
+        checks!(!g.render_outstanding());
+        g.push_render(1, 2, 2);
+        g.push_render(2, 3, 4);
+        checks!(g.render_outstanding());
+        eqs!(g.completed_render(2, 2, 1) => (1, false));
+        checks!(g.render_outstanding());
+        eqs!(g.completed_render(3, 4, 2) => (2, false));
+        checks!(!g.render_outstanding());
+
+        // The recheck is armed only while healthy, outstanding and inside the
+        // hang window of the last progress.
+        let ms = 1_000_000u64;
+        checks!(
+            v27_2_rt::tier3_recheck_due(true, true, Some(100 * ms), 105 * ms, 10_000 * ms),
+            !v27_2_rt::tier3_recheck_due(true, false, Some(100 * ms), 105 * ms, 10_000 * ms),
+            !v27_2_rt::tier3_recheck_due(false, true, Some(100 * ms), 105 * ms, 10_000 * ms),
+            !v27_2_rt::tier3_recheck_due(true, true, None, 105 * ms, 10_000 * ms),
+            !v27_2_rt::tier3_recheck_due(true, true, Some(100 * ms), 10_100 * ms, 10_000 * ms),
+            v27_2_rt::tier3_recheck_due(true, true, Some(100 * ms), 10_099 * ms, 10_000 * ms),
+            v27_2_rt::tier3_recheck_due(true, true, Some(200 * ms), 100 * ms, 10_000 * ms)
+        );
+    }
+
+    #[test]
+    fn test_g13_g14_v27_2_hw_tables_and_regmap() {
+        use v27_2_hw::{
+            lookup_v27_2_hw, populate_v27_2_regmap, V27_2_HW_CONFIGS, V27_2_MMIO_VA_BASE,
+            V27_2_REGMAP_OFFSET, V27_2_REGMAP_SLOTS, V27_2_SGX_SRAM_PTR_OFFSET,
+        };
+
+        /* All eight G13/G14 SoCs are present with 39-bit IAS and 40/42-bit OAS geometry. */
+        assert_eq!(V27_2_HW_CONFIGS.len(), 8);
+        for (id, gen, var, oas) in [
+            (0x8103u32, 13u32, b'G' as u32, 40u32),
+            (0x6000, 13, b'S' as u32, 42),
+            (0x6001, 13, b'C' as u32, 42),
+            (0x6002, 13, b'D' as u32, 42),
+            (0x8112, 14, b'G' as u32, 40),
+            (0x6020, 14, b'S' as u32, 42),
+            (0x6021, 14, b'C' as u32, 42),
+            (0x6022, 14, b'D' as u32, 42),
+        ] {
+            let cfg = ok!(lookup_v27_2_hw(id));
+            assert_eq!((cfg.gpu_gen, cfg.gpu_variant), (gen, var));
+            assert_eq!((cfg.uat_ias_bits, cfg.uat_oas_bits), (39, oas));
+            assert!(!cfg.registers.is_empty());
+            for r in cfg.registers {
+                assert!(r.slot < V27_2_REGMAP_SLOTS);
+                assert!(r.size > 0);
+            }
+        }
+        assert!(lookup_v27_2_hw(0x8132).is_none());
+
+        /* Writable bitmasks: slot 1 is RO everywhere; slot 9 is RW on T8112/T600x/T602x
+         * and RO on T8103; slots 11 & 18 are RW only on T602x; slot 13 (ANE1) is RW only
+         * on dual-die T6002 and T6022. */
+        let t8103 = ok!(lookup_v27_2_hw(0x8103));
+        let t6002 = ok!(lookup_v27_2_hw(0x6002));
+        let t8112 = ok!(lookup_v27_2_hw(0x8112));
+        let t6020 = ok!(lookup_v27_2_hw(0x6020));
+        let t6022 = ok!(lookup_v27_2_hw(0x6022));
+        assert_eq!(t8103.writable & (1u64 << 1), 0);
+        assert_eq!(t8103.writable & (1u64 << 9), 0);
+        assert_ne!(t8112.writable & (1u64 << 9), 0);
+        assert_eq!(t8112.writable & (1u64 << 11), 0);
+        assert_eq!(t8112.writable & (1u64 << 13), 0);
+        assert_ne!(t6002.writable & (1u64 << 13), 0);
+        assert_eq!(t6002.writable & (1u64 << 18), 0);
+        assert_ne!(t6020.writable & (1u64 << 11), 0);
+        assert_ne!(t6020.writable & (1u64 << 18), 0);
+        assert_eq!(t6020.writable & (1u64 << 13), 0);
+        assert_ne!(t6022.writable & (1u64 << 13), 0);
+        assert_ne!(t6022.writable & (1u64 << 18), 0);
+
+        /* Populate T8112 (M2) 60-slot regmap without live UAT and verify wire encoding. */
+        let entry_sz = core::mem::size_of::<abi::FwRegmapEntry>();
+        assert_eq!(entry_sz, 0x28);
+        let mut hw: KVec<u8> = ok!(KVec::with_capacity(0x1000, GFP_KERNEL));
+        ok!(hw.resize(0x1000, 0, GFP_KERNEL));
+        let sgx_pa = 0x2_0400_0000u64;
+        let next_va = ok!(populate_v27_2_regmap(
+            t8112,
+            sgx_pa,
+            0x0200_0000,
+            None,
+            &mut hw
+        ));
+        assert!(next_va > V27_2_MMIO_VA_BASE);
+
+        let read_u64 = |buf: &[u8], off: usize| -> u64 {
+            u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+        };
+        let read_u32 = |buf: &[u8], off: usize| -> u32 {
+            u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+        };
+
+        /* Slot 0 has install: None on T8112 -> unmapped (va == 0), mode == 2 (writable). */
+        let s0 = V27_2_REGMAP_OFFSET;
+        assert_eq!(read_u64(&hw, s0), 0);
+        assert_eq!(read_u64(&hw, s0 + 0x08), 0);
+        assert_eq!(read_u32(&hw, s0 + 0x20), 2);
+
+        /* Slot 1 (Physical 0x23b2c0000, 0x1000, RO) gets the first sequential MMIO VA. */
+        let s1 = V27_2_REGMAP_OFFSET + entry_sz;
+        assert_eq!(read_u64(&hw, s1), 0x2_3b2c_0000);
+        assert_eq!(read_u64(&hw, s1 + 0x08), V27_2_MMIO_VA_BASE);
+        assert_eq!(read_u32(&hw, s1 + 0x10), 0x1000);
+        assert_eq!(read_u32(&hw, s1 + 0x20), 0);
+
+        /* Slot 9 (fixed offset 0x10_0000, RW) lands at V27_2_MMIO_VA_BASE + 0x10_0000. */
+        let s9 = V27_2_REGMAP_OFFSET + 9 * entry_sz;
+        assert_eq!(read_u64(&hw, s9), 0x2_3b3d_0000);
+        assert_eq!(read_u64(&hw, s9 + 0x08), V27_2_MMIO_VA_BASE + 0x10_0000);
+        assert_eq!(read_u32(&hw, s9 + 0x20), 2);
+
+        /* Slot 31 (Sgx + 0xd04000, relative 0xd04000) resolves against sgx_pa. */
+        let s31 = V27_2_REGMAP_OFFSET + 31 * entry_sz;
+        assert_eq!(read_u64(&hw, s31), sgx_pa + 0xd0_4000);
+        assert_eq!(read_u64(&hw, s31 + 0x18), 0xd0_4000);
+        assert_eq!(read_u32(&hw, s31 + 0x20), 2);
+
+        /* T6020 maps Fender SRAM at sgx_sram_ptr (+0xfa0) and rejects too-small sgx_size. */
+        assert!(populate_v27_2_regmap(t6020, sgx_pa, 0x00d7_0000, None, &mut hw).is_err());
+        let next_t6020 = ok!(populate_v27_2_regmap(
+            t6020,
+            sgx_pa,
+            0x0200_0000,
+            None,
+            &mut hw
+        ));
+        let sram_va = read_u64(&hw, V27_2_SGX_SRAM_PTR_OFFSET);
+        assert!(sram_va >= V27_2_MMIO_VA_BASE);
+        assert_eq!(next_t6020, sram_va + 0x2_0000);
+
+        /* Dual-die T6002 encodes slot 1 (temp sensor) as total=0x8000 / range=0x4000,
+         * maps die-1 NIA idle in slot 7, and leaves slot 13 (ANE1) unmapped RW. */
+        let next_t6002 = ok!(populate_v27_2_regmap(
+            t6002,
+            0x4_0400_0000,
+            0x0200_0000,
+            None,
+            &mut hw
+        ));
+        assert!(next_t6002 > V27_2_MMIO_VA_BASE);
+        assert_eq!(read_u64(&hw, s1), 0x2_8e49_4000);
+        assert_eq!(read_u32(&hw, s1 + 0x10), 0x8000);
+        assert_eq!(read_u32(&hw, s1 + 0x14), 0x4000);
+        let s7 = V27_2_REGMAP_OFFSET + 7 * entry_sz;
+        assert_eq!(read_u64(&hw, s7), 0x22_643c_4000);
+        assert_ne!(read_u64(&hw, s7 + 0x08), 0);
+        let s13 = V27_2_REGMAP_OFFSET + 13 * entry_sz;
+        assert_eq!(read_u64(&hw, s13 + 0x08), 0);
+        assert_eq!(read_u32(&hw, s13 + 0x20), 2);
+
+        /* Dual-die T6022 encodes both slot 1 (temp) and slot 18 (AFR) as dual-die
+         * 0x8000 / 0x4000 windows, plus Fender SRAM at +0xfa0. */
+        let next_t6022 = ok!(populate_v27_2_regmap(
+            t6022,
+            0x4_0400_0000,
+            0x0200_0000,
+            None,
+            &mut hw
+        ));
+        assert_eq!(read_u64(&hw, s1), 0x2_8e47_8000);
+        assert_eq!(read_u32(&hw, s1 + 0x10), 0x8000);
+        assert_eq!(read_u32(&hw, s1 + 0x14), 0x4000);
+        let s18 = V27_2_REGMAP_OFFSET + 18 * entry_sz;
+        assert_eq!(read_u64(&hw, s18), 0x4_04ea_c000);
+        assert_eq!(read_u32(&hw, s18 + 0x10), 0x8000);
+        assert_eq!(read_u32(&hw, s18 + 0x14), 0x4000);
+        assert_eq!(read_u32(&hw, s18 + 0x20), 2);
+        assert_eq!(read_u64(&hw, s13 + 0x08), 0);
+        assert_eq!(read_u32(&hw, s13 + 0x20), 2);
+        let sram_va_t6022 = read_u64(&hw, V27_2_SGX_SRAM_PTR_OFFSET);
+        assert_eq!(next_t6022, sram_va_t6022 + 0x2_0000);
+    }
+
+    #[test]
+    fn test_v27_2_soft_f32_and_channels() {
+        use v27_2_root::{
+            encode_v27_2_submission_entry, init_v27_2_scheduler_context, put_v27_2_queue_header,
+            v27_2_channel_alloc_size, write_v27_2_channels, write_v27_2_flush_ring, SoftF32,
+            V27_2_CHANNEL_COUNT, V27_2_DIRECTORY_BYTES,
+        };
+
+        /* Exact IEEE-754 binary32 results with pure integer arithmetic (zero FPU). */
+        assert_eq!(SoftF32::from_u32(0).to_bits(), 0);
+        assert_eq!(SoftF32::from_u32(1).to_bits(), 0x3f80_0000);
+        assert_eq!(SoftF32::from_u32(100).to_bits(), 0x42c8_0000);
+        assert_eq!(SoftF32::from_u32(1000).to_bits(), 0x447a_0000);
+        assert_eq!(SoftF32::from_u32(65536).to_bits(), 0x4780_0000);
+        assert_eq!(SoftF32::from_i32(-220).to_bits(), 0xc35c_0000);
+        assert_eq!(
+            SoftF32::ONE
+                .sub(SoftF32::ONE.div(SoftF32::from_u32(4)))
+                .to_bits(),
+            0x3f40_0000 /* 0.75 */
+        );
+        assert_eq!(
+            SoftF32::from_u32(50)
+                .mul(SoftF32::HUNDRED)
+                .div(SoftF32::from_u32(200))
+                .to_bits(),
+            0x41c8_0000 /* 25.0 */
+        );
+        assert_eq!(
+            SoftF32::from_u32(10)
+                .div(SoftF32::THOUSAND)
+                .mul(SoftF32::from_u32(100))
+                .to_bits(),
+            0x3f80_0000 /* 1.0 */
+        );
+
+        /* Channel directory sizing and 13 TX + 4 RX encoding. */
+        let mut addrs = [0u64; V27_2_CHANNEL_COUNT];
+        for (i, slot) in addrs.iter_mut().enumerate() {
+            assert!(v27_2_channel_alloc_size(i).is_some());
+            *slot = 0xffff_ff80_1000_0000 + (i as u64) * 0x1_0000;
+        }
+        assert!(v27_2_channel_alloc_size(V27_2_CHANNEL_COUNT).is_none());
+
+        let mut dir = [0u8; V27_2_DIRECTORY_BYTES];
+        assert!(write_v27_2_channels(&mut dir, &addrs).is_ok());
+        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let rd32 = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        assert_eq!(rd64(&dir, 0x20), addrs[0]);
+        assert_eq!(rd64(&dir, 0x28), addrs[0] + 0x10);
+        assert_eq!(rd64(&dir, 0x30), addrs[0] + 0x20);
+        assert_eq!(rd64(&dir, 0x38), addrs[1]);
+        assert_eq!(rd64(&dir, 0x1c0), addrs[26]);
+        assert_eq!(rd64(&dir, 0x1f8), addrs[33]);
+
+        /* Submission entry, flush ring, scheduler context, and queue header. */
+        let sub = ok!(encode_v27_2_submission_entry(2, 0xffff_ff80_2000_0000, 1, 7, true));
+        assert_eq!(rd64(&sub, 8), 0xffff_ff80_2000_0000);
+        assert_eq!(rd32(&sub, 16), 2);
+        assert_eq!(sub[20], 1);
+        assert_eq!(sub[22], 7);
+        assert_eq!(sub[23], 1);
+        assert!(encode_v27_2_submission_entry(3, 0x1000, 1, 0, true).is_err());
+
+        let mut ctrl = [0u8; 0x100];
+        assert!(write_v27_2_flush_ring(&mut ctrl, 0x40, 0x4000, 0x4040).is_ok());
+        assert!(write_v27_2_flush_ring(&mut ctrl, 0x40, 0x4010, 0x4040).is_err());
+
+        let mut sctx = [0u8; 0x40];
+        assert!(init_v27_2_scheduler_context(&mut sctx, &v27_2_abi::LAYOUT_G14G).is_ok());
+        assert_eq!(sctx[v27_2_abi::LAYOUT_G14G.scheduler_marker], 0xff);
+        let mut qhdr = [0u8; 0x90];
+        assert!(put_v27_2_queue_header(
+            &mut qhdr,
+            &v27_2_abi::LAYOUT_G14X,
+            [0x1000, 0x2000, 0x3000, 0x4000, 0x5000],
+            2
+        )
+        .is_ok());
+        assert_eq!(rd64(&qhdr, v27_2_abi::LAYOUT_G14X.queue_scheduler), 0x5000);
+        assert_eq!(rd32(&qhdr, 0x30), 2);
+    }
+
+    #[test]
+    fn test_v27_2_root_builders_g13_g14g_g14x() {
+        use v27_2_root::{
+            lookup_v27_2_soc, populate_v27_2_control, populate_v27_2_controller,
+            populate_v27_2_directory, populate_v27_2_globals, populate_v27_2_hwdata,
+            populate_v27_2_power, populate_v27_2_root, SoftF32, V27_2BoardInput,
+            V27_2DirectoryAddrs, V27_2PState, V27_2PowerParams, V27_2RootAddrs,
+            V27_2_CHANNEL_COUNT, V27_2_DIRECTORY_BYTES, V27_2_POWER_BYTES,
+        };
+
+        let states = [
+            V27_2PState {
+                freq_hz: 396_000_000,
+                pwr_mw: 1000,
+                volt_mv: [600, 600, 0, 0],
+                volt_count: 2,
+                sram_mv: [750, 750, 0, 0],
+            },
+            V27_2PState {
+                freq_hz: 660_000_000,
+                pwr_mw: 3000,
+                volt_mv: [680, 680, 0, 0],
+                volt_count: 2,
+                sram_mv: [750, 750, 0, 0],
+            },
+            V27_2PState {
+                freq_hz: 1_398_000_000,
+                pwr_mw: 11000,
+                volt_mv: [980, 980, 0, 0],
+                volt_count: 2,
+                sram_mv: [980, 980, 0, 0],
+            },
+        ];
+        let pwr = V27_2PowerParams {
+            perf_states: &states,
+            perf_base_pstate: 1,
+            perf_max_pstate: 2,
+            min_sram_microvolt: 750_000,
+            max_power_mw: 11000,
+            max_freq_mhz: 1398,
+            power_sample_period: 1,
+            pwr_sample_period_aic_clks: 24_000,
+            pwr_controller_from_dt: true,
+            pwr_filter_time_constant: 20,
+            pwr_integral_gain: SoftF32::from_bits(0x3ca5_9586),
+            pwr_integral_min_clamp: -100,
+            pwr_proportional_gain: SoftF32::from_bits(0x40a9_0fdb),
+            pwr_min_duty_cycle: 40,
+            ppm_filter_time_constant_ms: 10,
+            ppm_ki: SoftF32::from_bits(0x3f00_0000),
+            ppm_kp: SoftF32::from_bits(0x3f80_0000),
+            perf_tgt_utilization: 80,
+            perf_boost_min_util: 90,
+            perf_boost_ce_step: 10,
+            perf_reset_iters: 4,
+            perf_filter_drop_threshold: 50,
+            perf_filter_time_constant: 8,
+            perf_filter_time_constant2: 16,
+            perf_integral_gain: SoftF32::from_bits(0x3f00_0000),
+            perf_integral_gain2: SoftF32::from_bits(0x3e80_0000),
+            perf_integral_min_clamp: -50,
+            perf_proportional_gain: SoftF32::from_bits(0x3f80_0000),
+            perf_proportional_gain2: SoftF32::from_bits(0x3f40_0000),
+            fast_die0_release_temp_cc: 8000,
+            fast_die0_integral_gain: SoftF32::from_bits(0x3f00_0000),
+            fast_die0_proportional_gain: SoftF32::from_bits(0x4000_0000),
+            avg_power_target_filter_tc: 4,
+            avg_power_filter_tc_ms: 10,
+            avg_power_ki_only: SoftF32::from_bits(0x3f00_0000),
+            avg_power_kp: SoftF32::from_bits(0x3f80_0000),
+            avg_power_min_duty_cycle: 40,
+            se_filter_time_constant: 4,
+            se_filter_time_constant_1: 8,
+            se_ki: SoftF32::from_bits(0x3f00_0000),
+            se_ki_1: SoftF32::from_bits(0x3e80_0000),
+            se_kp: SoftF32::from_bits(0x3f80_0000),
+            se_kp_1: SoftF32::from_bits(0x3f40_0000),
+            se_reset_criteria: 2,
+            power_zones: &[],
+            aux_cs: Some(&states),
+            aux_afr: Some(&states),
+        };
+
+        let rd32 = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+
+        /* Verify full 27.2 wire layout builders across ALL eight M1/M2 SoCs. */
+        assert_eq!(v27_2_root::V27_2_SOC_PARAMS.len(), 8);
+        for (chip_id, dies, clusters, cores, wide, id18, id_cl, expected_oas_mask) in [
+            (0x8103u32, 1u32, 1u32, 8u32, 0xffu128, 0u32, 0u32, 0x0000_00ff_ffff_c000u64),
+            (0x6000, 1, 2, 16, 0xffffu128, 0x0132_0200, 0x0020_2311, 0x0000_03ff_ffff_c000),
+            (0x6001, 1, 4, 32, 0xffff_ffffu128, 0x0132_0200, 0x0040_2311, 0x0000_03ff_ffff_c000),
+            (
+                0x6002,
+                2,
+                8,
+                64,
+                0xffff_ffff_ffff_ffffu128,
+                0x0264_0200,
+                0x0080_2311,
+                0x0000_03ff_ffff_c000,
+            ),
+            (0x8112, 1, 1, 10, 0x3ffu128, 0, 0, 0x0000_00ff_ffff_c000),
+            (0x6020, 1, 2, 19, 0x7_ffffu128, 0x0112_2412, 0, 0x0000_03ff_ffff_c000),
+            (0x6021, 1, 4, 38, 0x3f_ffff_ffffu128, 0x0112_2412, 0, 0x0000_03ff_ffff_c000),
+            (
+                0x6022,
+                2,
+                8,
+                76,
+                0x0fff_ffff_ffff_ffff_ffffu128,
+                0x0224_2412,
+                0,
+                0x0000_03ff_ffff_c000,
+            ),
+        ] {
+            let soc = ok!(lookup_v27_2_soc(chip_id));
+            let hw_cfg = ok!(v27_2_hw::lookup_v27_2_hw(chip_id));
+            assert_eq!(soc.num_dies, dies);
+            assert_eq!(soc.max_num_clusters, clusters);
+            assert_eq!(soc.clustering.is_some(), clusters > 1);
+            assert!(soc.compute_preempt1 >= 0x7f80);
+            assert_ne!(soc.tiling_control, 0);
+            let layout = soc.layout;
+            let board = V27_2BoardInput {
+                soc,
+                hw_cfg,
+                sgx_base_pa: if expected_oas_mask > 0xff_ffff_c000 {
+                    0x4_0400_0000
+                } else {
+                    0x2_0400_0000
+                },
+                sgx_size: 0x0200_0000,
+                uat_ttb_base: 0x8_0000_0000,
+                gpu_rev_id: v27_2_root::GPU_REV_B1,
+                num_clusters: clusters,
+                num_frags: soc.max_num_cores,
+                total_active_cores: cores,
+                core_mask_wide: wide,
+                id_unk18: id18,
+                id_clusters: id_cl,
+                copy_bytes: 0x10000,
+                has_sram_table: !soc.is_g13,
+                pwr: &pwr,
+            };
+
+            let mut hw: KVec<u8> = ok!(KVec::with_capacity(layout.hardware_bytes, GFP_KERNEL));
+            ok!(hw.resize(layout.hardware_bytes, 0, GFP_KERNEL));
+            assert!(populate_v27_2_hwdata(&board, None, &mut hw).is_ok());
+            assert_eq!(rd32(&hw, v27_2_root::HW_CHIP_ID_OFF), chip_id);
+            assert_eq!(rd32(&hw, 0x10d4), soc.gpu_core_id);
+            assert_eq!(rd32(&hw, 0x10dc), cores);
+            assert_eq!(rd32(&hw, 0x10e0), 2);
+            if chip_id == 0x6002 {
+                /* Dual-die G13D kick masks (4 TA, 6 3D, 6 CL) and 16-MCC mask. */
+                assert_eq!(
+                    (rd32(&hw, 0x2668), rd32(&hw, 0x266c), rd32(&hw, 0x2670)),
+                    (0xf, 0x3f, 0x3f)
+                );
+                assert_eq!(rd64(&hw, 0x10a8), 0xffff);
+                assert_eq!(rd64(&hw, 0x267c), wide as u64);
+            }
+            if chip_id == 0x6022 {
+                /* Dual-die G14D wide 128-bit core mask, 16-MCC mask, and core ID 18. */
+                assert_eq!(rd64(&hw, 0x267c), wide as u64);
+                assert_eq!(rd64(&hw, 0x2684), (wide >> 64) as u64);
+                assert_eq!(rd64(&hw, ok!(layout.hardware_at(0x10a8))), 0xffff);
+            }
+            /* T602x B1 normalizes to B0; G13/G14G keep B1. */
+            if layout.wide_core_mask {
+                assert_eq!(rd32(&hw, 0x10d8), v27_2_root::GPU_REV_B0);
+            } else {
+                assert_eq!(rd32(&hw, 0x10d8), v27_2_root::GPU_REV_B1);
+            }
+            /* #6047 progress monitor word enabled on G14G/G14X. */
+            if !soc.is_g13 {
+                assert_eq!(rd32(&hw, ok!(layout.hardware_at(0x277e))), 1);
+            }
+
+            let mut ctrl_buf: KVec<u8> =
+                ok!(KVec::with_capacity(layout.controller_bytes, GFP_KERNEL));
+            ok!(ctrl_buf.resize(layout.controller_bytes, 0, GFP_KERNEL));
+            assert!(populate_v27_2_controller(&board, 0xffff_ff80_0100_0080, &mut ctrl_buf).is_ok());
+            if let Some([fast1, alarm1, inv1]) = layout.die1_words {
+                assert_eq!(rd64(&ctrl_buf, fast1), soc.fast_sensor_mask[1]);
+                assert_eq!(rd64(&ctrl_buf, alarm1), soc.fast_sensor_mask[1]);
+                assert_eq!(rd64(&ctrl_buf, inv1), soc.fast_sensor_mask_alt[1]);
+            }
+
+            let mut glob: KVec<u8> = ok!(KVec::with_capacity(layout.globals_bytes, GFP_KERNEL));
+            ok!(glob.resize(layout.globals_bytes, 0, GFP_KERNEL));
+            assert!(populate_v27_2_globals(&board, &mut glob).is_ok());
+            /* #6047 compute watchdog words (0x9c8=750, 0x9cc=800). */
+            assert_eq!(rd32(&glob, ok!(layout.globals_at(0x9c8))), 750);
+            assert_eq!(rd32(&glob, ok!(layout.globals_at(0x9cc))), 800);
+
+            let mut power_buf: KVec<u8> =
+                ok!(KVec::with_capacity(V27_2_POWER_BYTES, GFP_KERNEL));
+            ok!(power_buf.resize(V27_2_POWER_BYTES, 0, GFP_KERNEL));
+            assert!(populate_v27_2_power(&board, &ctrl_buf, &mut power_buf).is_ok());
+            assert_eq!(rd32(&power_buf, 0x12c), pwr.max_power_mw);
+
+            let mut fw_ctrl: KVec<u8> = ok!(KVec::with_capacity(layout.control_bytes, GFP_KERNEL));
+            ok!(fw_ctrl.resize(layout.control_bytes, 0, GFP_KERNEL));
+            assert!(populate_v27_2_control(
+                layout,
+                0xffff_ff80_0200_0000,
+                0xffff_ff80_0200_0040,
+                &mut fw_ctrl
+            )
+            .is_ok());
+            assert_eq!(rd32(&fw_ctrl, layout.install_request), 1);
+
+            let mut chans = [0u64; V27_2_CHANNEL_COUNT];
+            for (i, c) in chans.iter_mut().enumerate() {
+                *c = 0xffff_ff80_0300_0000 + (i as u64) * 0x1_0000;
+            }
+            let mut dir = [0u8; V27_2_DIRECTORY_BYTES];
+            let daddrs = V27_2DirectoryAddrs {
+                channels: chans,
+                hardware_va: 0xffff_ff80_0400_0000,
+                record_vas: [
+                    0xffff_ff80_0410_0000,
+                    0xffff_ff80_0420_0000,
+                    0xffff_ff80_0430_0000,
+                    0xffff_ff80_0440_0000,
+                    0xffff_ff80_0450_0000,
+                ],
+                controller_va: 0xffff_ff80_0460_0000,
+                ids_va: 0xffff_ff80_0470_0000,
+                pb_descriptor_va: 0xffff_ff80_0480_0000,
+                buffer_mgr_ctl_low_va: 0x70_0000_0000,
+                buffer_mgr_ctl_high_va: 0xffff_ff80_0490_0000,
+                log_payloads_va: 0xffff_ff80_04a0_0000,
+            };
+            assert!(populate_v27_2_directory(layout, &daddrs, &mut dir).is_ok());
+            assert_eq!(dir[layout.directory_marker], 0xff);
+            assert_eq!(rd64(&dir, layout.controller_pointer), daddrs.controller_va);
+
+            let mut root = [0u8; 0x100];
+            let raddrs = V27_2RootAddrs {
+                boot_page_va: 0xffff_ff80_0500_0000,
+                directory_va: 0xffff_ff80_0510_0000,
+                globals_va: 0xffff_ff80_0520_0000,
+                status_va: 0xffff_ff80_0530_0000,
+                control_va: 0xffff_ff80_0540_0000,
+                power_va: 0xffff_ff80_0550_0000,
+                extra_va: 0xffff_ff80_0560_0000,
+            };
+            assert!(populate_v27_2_root(hw_cfg, layout, &raddrs, &mut root).is_ok());
+            assert_eq!(rd64(&root, 0), layout.firmware_word);
+            assert_eq!(u16::from_le_bytes([root[0x38], root[0x39]]), 8);
+            assert_eq!(rd64(&root, 0x44), expected_oas_mask);
+            assert_eq!(rd64(&root, 0xa8), raddrs.status_va);
+            assert_eq!(rd64(&root, 0xc0), raddrs.extra_va);
+        }
+    }
+
+    #[test]
+    fn test_tier3_chip_specs_and_dt_sram() {
+        for (id, oas) in [
+            (0x8103u32, 40u32),
+            (0x6000, 42),
+            (0x6001, 42),
+            (0x6002, 42),
+            (0x8112, 40),
+            (0x6020, 42),
+            (0x6021, 42),
+            (0x6022, 42),
+        ] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(spec.is_tier3());
+            assert!(!spec.is_classic());
+            assert!(spec.is_classic_or_tier3());
+            assert_eq!((spec.uat_ias_bits, spec.uat_oas_bits), (39, oas));
+            assert_eq!(spec.uat_l1_entries(), 8);
+            assert_eq!(spec.hal_gen, 100);
+            assert_eq!(spec.max_tile_buffer_bytes, 32768);
+            let lim = ring::RenderLimits::of(spec);
+            assert!(lim.classic);
+            assert!(!lim.samples8);
+            assert_eq!(lim.ray, rt::Tier::None);
+            assert!(!lim.render_ray);
+        }
+
+        /* Verify loader adt-perf-states-sram parsing and validation. */
+        let mut states = [
+            v27_2_root::V27_2PState {
+                freq_hz: 396_000_000,
+                pwr_mw: 1000,
+                volt_mv: [600, 0, 0, 0],
+                volt_count: 1,
+                sram_mv: [0; 4],
+            },
+            v27_2_root::V27_2PState {
+                freq_hz: 1_398_000_000,
+                pwr_mw: 11000,
+                volt_mv: [980, 0, 0, 0],
+                volt_count: 1,
+                sram_mv: [0; 4],
+            },
+        ];
+        let mut raw = [0u8; 16];
+        raw[0..4].copy_from_slice(&396_000_000u32.to_le_bytes());
+        raw[4..8].copy_from_slice(&780u32.to_le_bytes());
+        raw[8..12].copy_from_slice(&1_398_000_000u32.to_le_bytes());
+        raw[12..16].copy_from_slice(&990u32.to_le_bytes());
+        assert_eq!(
+            ok!(v27_2_dt::apply_adt_sram_table(&raw, &mut states, 750)),
+            true
+        );
+        assert_eq!(states[0].sram_mv[0], 780);
+        assert_eq!(states[1].sram_mv[0], 990);
+        /* Frequency mismatch rejects table. */
+        raw[0..4].copy_from_slice(&400_000_000u32.to_le_bytes());
+        assert!(v27_2_dt::apply_adt_sram_table(&raw, &mut states, 750).is_err());
+    }
+
+    #[test]
+    fn test_tier3_queue_drop_and_shutdown_guards() {
+        /* Tier 3 has no deferred backlog; publish_backlog() must observe Next::Idle so
+         * Queue::drop terminates. */
+        assert!(queue::tier3_empty_backlog_terminates());
+
+        /* Shutdown must never touch G17-only SGX_G17_GATING_CTRL on Tier 3, Classic, or M5. */
+        for id in [
+            0x8103u32, 0x6000, 0x6001, 0x6002, 0x8112, 0x6020, 0x6021, 0x6022, 0x6030, 0x8132,
+            0x6040, 0x6050,
+        ] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(!fw::shutdown_writes_g17_gating(spec));
+        }
+        let g17p = ok!(chip::lookup_by_id(0x8140));
+        assert!(fw::shutdown_writes_g17_gating(g17p));
+        assert!(fw::shutdown_writes_g17_gating(chip::select_sksm_for_fw(g17p, [27, 2, 0])));
+
+        /* Atomic 2-command push (barrier+fragment or initbuf+vertex) rejects when only
+         * 1 slot is free. */
+        assert_eq!(
+            v27_2_abi::queue_head(128, 126, 0, 2),
+            Err(v27_2_abi::QueueError::Full)
+        );
+        assert_eq!(v27_2_abi::queue_head(128, 125, 0, 2), Ok(127));
+        assert_eq!(v27_2_abi::queue_head(128, 127, 2, 2), Ok(1));
+    }
+
+    #[test]
+    fn test_tier3_lower_ttb0_and_isolation() {
+        /* Compute preempt and all pipelined render slot client buffers must sit in lower
+         * 39-bit TTB0 L1[7] above VM_END_39BIT, non-overlapping, and with hardware flag
+         * bits 50 & 63 clear. */
+        let mut ranges: [(u64, u64); 1 + 6 * v27_2_rt::RENDER_PASS_SLOTS] =
+            [(0, 0); 1 + 6 * v27_2_rt::RENDER_PASS_SLOTS];
+        ranges[0] = (v27_2_rt::TIER3_COMP_PREEMPT_LOWER_BASE, 0x10_0000);
+        for s in 0..v27_2_rt::RENDER_PASS_SLOTS {
+            let off = (s as u64) * v27_2_rt::TIER3_RENDER_SLOT_STRIDE;
+            ranges[1 + 6 * s] = (v27_2_rt::TIER3_RENDER_SCENE_SCRATCH_VA + off, 0x20_0000);
+            ranges[1 + 6 * s + 1] = (v27_2_rt::TIER3_RENDER_TPC_VA + off, 0x10_0000);
+            ranges[1 + 6 * s + 2] = (v27_2_rt::TIER3_RENDER_TILEMAP_VA + off, 0x40_0000);
+            ranges[1 + 6 * s + 3] = (v27_2_rt::TIER3_RENDER_AUX_FB_VA + off, 0x8000);
+            ranges[1 + 6 * s + 4] = (v27_2_rt::TIER3_RENDER_CLUSTER_TILEMAPS_VA + off, 0x40_0000);
+            ranges[1 + 6 * s + 5] = (v27_2_rt::TIER3_RENDER_CLUSTER_META_VA + off, 0x4_0000);
+        }
+        for &(base, size) in &ranges {
+            assert!(base >= v27_2_rt::TIER3_TVB_LOWER_BASE + 0x400_0000);
+            assert!(base + size < 0x80_0000_0000);
+            assert_eq!(base & (1u64 << 63), 0);
+            assert_eq!(base & (1u64 << 50), 0);
+        }
+        for i in 0..ranges.len() {
+            for j in (i + 1)..ranges.len() {
+                assert!(
+                    ranges[i].0 + ranges[i].1 <= ranges[j].0
+                        || ranges[j].0 + ranges[j].1 <= ranges[i].0
+                );
+            }
+        }
+
+        /* Tier 3 async StampSlot retirement: compute starts at base 1 (after BootJob),
+         * retires in order via wire stamp >> 8, and aborts remaining fences on recovery. */
+        use kernel::dma_fence::RawDmaFence;
+        let comp_slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(v27_2_rt::COMPUTE_EVENT_SLOT, 1, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let mut comp_ts = [0u8; 16];
+        comp_ts[0..8].copy_from_slice(&24_000_000u64.to_le_bytes());
+        comp_ts[8..16].copy_from_slice(&24_002_400u64.to_le_bytes());
+        let mut p1 = ok!(comp_slot.prepare(true));
+        let (f1, s1) = ok!(comp_slot.push_full(
+            &mut p1,
+            None,
+            fence::FwTimes::Tier3Compute(comp_ts.as_ptr()),
+        ));
+        let mut p2 = ok!(comp_slot.prepare(true));
+        let (f2, s2) = ok!(comp_slot.push_full(
+            &mut p2,
+            None,
+            fence::FwTimes::Tier3Compute(comp_ts.as_ptr()),
+        ));
+        eqs!(s1 => 2, s2 => 3, comp_slot.in_flight() => 2);
+        assert!(!shim::fence_is_signaled(f1.raw()));
+        assert!(!shim::fence_is_signaled(f2.raw()));
+        eqs!(comp_slot.retire_hardirq(u64::from(((s1 as u32) << 8) >> 8), 24_005_000) => 1);
+        assert!(shim::fence_is_signaled(f1.raw()));
+        eqs!(shim::fence_error(f1.raw()) => 0);
+        assert!(!shim::fence_is_signaled(f2.raw()));
+        comp_slot.abort_all(EIO);
+        assert!(shim::fence_is_signaled(f2.raw()));
+        eqs!(shim::fence_error(f2.raw()) => EIO.to_errno());
+        eqs!(comp_slot.in_flight() => 0);
+
+        // Only Classic G15/G16 leave user TTB1 empty. Check every board variant.
+        for spec in &chip::CHIPS {
+            assert_eq!(spec.shares_kernel_ttb1(), !spec.is_classic());
+        }
+    }
+
+    #[test]
+    fn test_tier3_tracking_pair_reap_semantics() {
+        let mut trk = [0u8; v27_2_abi::TRACKING_STRIDE];
+        let mut cur = [0u8; v27_2_abi::CURSOR_STRIDE];
+        let cur_va: u64 = 0xffff_ffae_1234_5600;
+        trk[..8].copy_from_slice(&cur_va.to_le_bytes());
+        /* Fill non-header bytes with noise to verify reset_tier3_tracking clears them. */
+        trk[8..].fill(0x5a);
+        cur.fill(0xa5);
+
+        v27_2_rt::reset_tier3_tracking(&mut trk, &mut cur);
+        eqs!(
+            u64::from_le_bytes(trk[..8].try_into().unwrap()) => cur_va,
+            u32::from_le_bytes(trk[0x08..0x0c].try_into().unwrap()) => 0,
+            u32::from_le_bytes(trk[0x0c..0x10].try_into().unwrap()) => 0,
+            u32::from_le_bytes(trk[0x10..0x14].try_into().unwrap()) => 0,
+            u32::from_le_bytes(trk[0x24..0x28].try_into().unwrap()) => 0,
+            u32::from_le_bytes(trk[0x94..0x98].try_into().unwrap()) => 0,
+            u64::from_le_bytes(cur[..8].try_into().unwrap()) => 0
+        );
+        checks!(
+            trk[8..].iter().all(|&b| b == 0),
+            cur.iter().all(|&b| b == 0)
+        );
+
+        /* seq == 0 must not be treated as acknowledged; cursor remains 0. */
+        assert!(!v27_2_rt::Tier3Runtime::try_reap_tracking_pair(
+            trk.as_mut_ptr(),
+            cur.as_mut_ptr(),
+        ));
+        eqs!(u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]) => 0);
+
+        /* Single-command completion writes +0x0c = 1; cursor advances 0 -> 1. */
+        trk[0x0c..0x10].copy_from_slice(&1u32.to_le_bytes());
+        assert!(v27_2_rt::Tier3Runtime::try_reap_tracking_pair(
+            trk.as_mut_ptr(),
+            cur.as_mut_ptr(),
+        ));
+        eqs!(u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]) => 1);
+
+        /* If firmware advances +0x0c past 1 while still linked, cursor catches up. */
+        trk[0x0c..0x10].copy_from_slice(&3u32.to_le_bytes());
+        trk[0x94..0x98].copy_from_slice(&1u32.to_le_bytes());
+        assert!(v27_2_rt::Tier3Runtime::try_reap_tracking_pair(
+            trk.as_mut_ptr(),
+            cur.as_mut_ptr(),
+        ));
+        eqs!(u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]) => 3);
+
+        /* Render slot reuse requires both published and spare buffers unlinked (+0x94 == 0). */
+        checks!(
+            v27_2_rt::tier3_render_slot_unlinked(0, 0, 0, 0),
+            !v27_2_rt::tier3_render_slot_unlinked(1, 0, 0, 0),
+            !v27_2_rt::tier3_render_slot_unlinked(0, 1, 0, 0),
+            !v27_2_rt::tier3_render_slot_unlinked(0, 0, 1, 0),
+            !v27_2_rt::tier3_render_slot_unlinked(0, 0, 0, 1)
+        );
+    }
+
+    #[test]
+    fn test_tier3_fw_stamp_retires_when_user_stamp_lags() {
+        use kernel::dma_fence::RawDmaFence;
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(v27_2_rt::FS_EVENT_SLOT, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let mut p1 = ok!(slot.prepare(false));
+        let (f1, s1) = ok!(slot.push_full(&mut p1, None, fence::FwTimes::None));
+        let mut p2 = ok!(slot.prepare(false));
+        let (f2, _s2) = ok!(slot.push_full(&mut p2, None, fence::FwTimes::None));
+        let mut p3 = ok!(slot.prepare(false));
+        let (f3, s3) = ok!(slot.push_full(&mut p3, None, fence::FwTimes::None));
+        /* Simulate user_stamp lagging at s1 while fw_stamp already reached s3. */
+        let raw_user = (s1 as u32) << 8;
+        let raw_fw = (s3 as u32) << 8;
+        eqs!(slot.flight_snapshot() => (3, s3, 0));
+        eqs!(slot.retire_hardirq(v27_2_rt::Tier3Runtime::decode_tier3_stamp(raw_user), 100) => 1);
+        eqs!(slot.flight_snapshot() => (2, s3, s1));
+        checks!(
+            shim::fence_is_signaled(f1.raw()),
+            !shim::fence_is_signaled(f2.raw()),
+            !shim::fence_is_signaled(f3.raw())
+        );
+        eqs!(slot.retire_hardirq(v27_2_rt::Tier3Runtime::decode_tier3_stamp(raw_fw), 200) => 2);
+        checks!(
+            shim::fence_is_signaled(f2.raw()),
+            shim::fence_is_signaled(f3.raw())
+        );
+        eqs!(slot.flight_snapshot() => (0, s3, s3));
+    }
+
+    #[test]
+    fn test_tier3_cursor_gate() {
+        let mut g = v27_2_rt::Tier3CursorGate::new(1, 0);
+        // BootJob retired cursor 1; first user compute is stamp 2, ordinal 2.
+        eqs!(g.completed_compute(1, 1) => (1, false));
+        g.push_compute(2, 2);
+        // fw_stamp advances BEFORE positions[0x00]: do NOT retire yet, flag epilogue pending.
+        eqs!(g.completed_compute(1, 2) => (1, true));
+        // Once firmware advances positions[0x00] to 2, compute retires cleanly.
+        eqs!(g.completed_compute(2, 2) => (2, false));
+
+        // Render flight 1: TA pushed 2 (INITBUF + TA), FS pushed 2 (BARRIER + FS).
+        g.push_render(1, 2, 2);
+        // FS fw_stamp advances before TA/FS retired_cursor: MUST NOT signal dma_fence yet.
+        eqs!(g.completed_render(0, 0, 1) => (0, true));
+        eqs!(g.completed_render(2, 1, 1) => (0, true));
+        // Once BOTH TA and FS retired_cursor catch up, render 1 retires cleanly.
+        eqs!(g.completed_render(2, 2, 1) => (1, false));
+        // Render flight 2: FS finishes before TA cursor advances: still gated until TA catches up.
+        g.push_render(2, 3, 4);
+        eqs!(g.completed_render(2, 4, 2) => (1, true));
+        eqs!(g.completed_render(3, 4, 2) => (2, false));
+
+        // Wrap-around across QUEUE_CAPACITY (0x500): advance to 0x4ff then wrap to 1.
+        let cap = v27_2_rt::QUEUE_CAPACITY;
+        eqs!(g.completed_compute(cap - 1, 2) => (2, false));
+        g.push_compute(3, u64::from(cap) + 1);
+        eqs!(g.completed_compute(cap - 1, 3) => (2, true));
+        eqs!(g.completed_compute(0, 3) => (2, true));
+        eqs!(g.completed_compute(1, 3) => (3, false));
+
+        // Recovery abort clears in-flight rings and preserves monotonic retired stamps.
+        g.push_render(3, 4, 6);
+        g.reset_after_abort(1, 4, 6, 3, 3);
+        eqs!(g.completed_render(4, 6, 3) => (3, false));
+        g.push_render(4, 5, 8);
+        eqs!(g.completed_render(4, 6, 4) => (3, true));
+        eqs!(g.completed_render(5, 8, 4) => (4, false));
+    }
+
+    #[test]
+    fn test_tier3_stamp_wrap() {
+        let wrap = 1u64 << 24;
+        let mut g = v27_2_rt::Tier3CursorGate::new(wrap - 2, wrap - 1);
+
+        // A single wrapped firmware update covers both sides of the boundary.
+        g.push_compute(wrap - 1, 1);
+        g.push_compute(wrap, 2);
+        eqs!(g.completed_compute(1, 0) => (wrap - 1, true));
+        eqs!(g.completed_compute(2, 0) => (wrap, false));
+
+        // A stale pre-wrap stamp cannot release a new flight, even with both
+        // cursors ready. A later stamp still has to wait for the 3D cursor.
+        g.push_render(wrap, 1, 2);
+        g.push_render(wrap + 1, 2, 4);
+        eqs!(g.completed_render(1, 2, wrap - 1) => (wrap - 1, false));
+        eqs!(g.completed_render(2, 2, 1) => (wrap, true));
+        eqs!(g.completed_render(2, 4, 1) => (wrap + 1, false));
+    }
+
+    #[test]
+    fn test_tier3_render_double_buffer_spare_side() {
+        let mut pub_side = [0usize; v27_2_rt::RENDER_CMD_SLOTS];
+        checks!(v27_2_rt::RENDER_CMD_SLOTS > v27_2_rt::RENDER_PASS_SLOTS);
+        for s in 0..v27_2_rt::RENDER_CMD_SLOTS {
+            let spare0 = v27_2_rt::render_spare_side(pub_side[s]);
+            eqs!(spare0 => 1);
+            assert_ne!(spare0, pub_side[s]);
+            /* Simulated publish flips pub_side; next encode targets side 0. */
+            pub_side[s] = spare0;
+            let spare1 = v27_2_rt::render_spare_side(pub_side[s]);
+            eqs!(spare1 => 0);
+            assert_ne!(spare1, pub_side[s]);
+        }
+
+        /* Verify packed Tier3RenderCmdPool geometry, alignment, bounds, and TA/FS separation. */
+        checks!(
+            v27_2_rt::render_cmd_offsets(v27_2_rt::RENDER_CMD_SLOTS, 0).is_none(),
+            v27_2_rt::render_cmd_offsets(0, v27_2_rt::RENDER_CMD_BUFFERS).is_none(),
+            v27_2_render::INITBUF_AT + 0x40 <= v27_2_abi::COMMAND_STRIDE,
+            v27_2_render::OWN_BARRIER_AT + v27_2_render::OWN_BARRIER_SIZE
+                <= v27_2_abi::COMMAND_STRIDE,
+            v27_2_abi::VERTEX_STREAM_BYTES <= v27_2_abi::STREAM_STRIDE,
+            v27_2_abi::FRAGMENT_STREAM_BYTES <= v27_2_abi::STREAM_STRIDE,
+            v27_2_abi::LAYOUT_G14G.render.scene_bytes <= v27_2_rt::RENDER_SCENE_STRIDE,
+            v27_2_abi::LAYOUT_G14X.render.scene_bytes <= v27_2_rt::RENDER_SCENE_STRIDE
+        );
+        for s in 0..v27_2_rt::RENDER_CMD_SLOTS {
+            for b in 0..v27_2_rt::RENDER_CMD_BUFFERS {
+                let off = v27_2_rt::render_cmd_offsets(s, b).unwrap();
+                checks!(
+                    off.ta_cmd + v27_2_abi::COMMAND_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_COMMANDS_BYTES,
+                    off.fs_cmd + v27_2_abi::COMMAND_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_COMMANDS_BYTES,
+                    off.ta_stream + v27_2_abi::STREAM_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_STREAMS_BYTES,
+                    off.fs_stream + v27_2_abi::STREAM_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_STREAMS_BYTES,
+                    off.ta_tracking + v27_2_abi::TRACKING_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_TRACKING_BYTES,
+                    off.fs_tracking + v27_2_abi::TRACKING_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_TRACKING_BYTES,
+                    off.ta_cursor + v27_2_abi::CURSOR_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_CURSORS_BYTES,
+                    off.fs_cursor + v27_2_abi::CURSOR_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_CURSORS_BYTES,
+                    off.ta_stamps + v27_2_abi::STAMPS_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_STAMPS_BYTES,
+                    off.fs_stamps + v27_2_abi::STAMPS_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_STAMPS_BYTES,
+                    off.scene + v27_2_rt::RENDER_SCENE_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_SCENES_BYTES,
+                    off.control_word + v27_2_rt::RENDER_CTL_STRIDE
+                        <= v27_2_rt::RENDER_CMD_POOL_CTLS_BYTES,
+                    off.ta_cmd + v27_2_abi::COMMAND_STRIDE == off.fs_cmd,
+                    off.ta_tracking + v27_2_abi::TRACKING_STRIDE == off.fs_tracking,
+                    off.ta_cursor + v27_2_abi::CURSOR_STRIDE == off.fs_cursor,
+                    off.scene % 0x80 == 0,
+                    off.control_word % 0x80 == 0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_tier3_fence_wait_uninterruptible() {
+        use kernel::dma_fence::RawDmaFence;
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(v27_2_rt::COMPUTE_EVENT_SLOT, 1, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let mut p = ok!(slot.prepare(true));
+        let (f, s) = ok!(slot.push_full(&mut p, None, fence::FwTimes::None));
+        /* Unsignaled fence times out cleanly with EAGAIN (triggering VM quarantine). */
+        assert_eq!(shim::fence_wait_uninterruptible(f.raw(), 1), Err(EAGAIN));
+        /* Once retired, uninterruptible wait succeeds immediately. */
+        eqs!(slot.retire_hardirq(s, 100) => 1);
+        assert!(shim::fence_wait_uninterruptible(f.raw(), 50).is_ok());
+    }
+
+    #[test]
+    fn test_tier3_vm_switch_and_drain_cursor_gate() {
+        /* Same VM pipelines freely even with active flights or undrained DM cursor. */
+        checks!(
+            !v27_2_rt::tier3_vm_switch_blocked(7, 7, 2, false),
+            !v27_2_rt::tier3_vm_switch_blocked(7, 7, 0, false)
+        );
+        /* Cross-VM switch must wait when active == 0 if retired_cursor != head. */
+        checks!(
+            v27_2_rt::tier3_vm_switch_blocked(7, 8, 1, true),
+            v27_2_rt::tier3_vm_switch_blocked(7, 8, 0, false),
+            !v27_2_rt::tier3_vm_switch_blocked(7, 8, 0, true)
+        );
+        /* ASID teardown drain stays busy for the last VM until retired_cursor == head. */
+        checks!(
+            v27_2_rt::tier3_vm_busy(true, 9, 7, true),
+            v27_2_rt::tier3_vm_busy(false, 7, 7, false),
+            !v27_2_rt::tier3_vm_busy(false, 7, 7, true),
+            !v27_2_rt::tier3_vm_busy(false, 9, 7, false)
+        );
+    }
+
+    #[test]
+    fn test_tier3_fw_private_pte_policy() {
+        let priv_pte = v27_2_rt::tier3_fw_pte(v27_2_rt::Tier3FwPteKind::Private);
+        let shared_pte = v27_2_rt::tier3_fw_pte(v27_2_rt::Tier3FwPteKind::Shared);
+        eqs!(
+            priv_pte => uat::PTE_FW_CACHED_RW,
+            shared_pte => uat::PTE_FW_SHARED_RW
+        );
+        /* Private firmware structures must be ASC-cached (attr index 0) so ARM64
+         * atomics on controller/private state do not fault with DFSC 0x35. */
+        assert_ne!(priv_pte, shared_pte);
+        eqs!((priv_pte >> 2) & 0x7 => 0);
+        eqs!((shared_pte >> 2) & 0x7 => 2);
+    }
+
+    #[test]
     fn test_t6041_m4max_v26b123_and_4cluster_features() {
         let spec = ok!(chip::lookup_by_id(0x6041));
         eqs!(
@@ -11314,6 +12534,22 @@ mod tests {
             )
             .is_err(),
             uat::validate_reserved_extents(&[(lim - 0x4000, 0x8000)], oas).is_err(),
+        );
+    }
+
+    #[test]
+    fn test_m5_gating_idle_action() {
+        let freq = 24_000_000u64;
+        let ms = |n: u64| n * (freq / 1000);
+        eqs!(
+            fw::m5_gating_idle_action(true, ms(100), ms(0), freq) => fw::M5GatingIdleAction::Rearm(16),
+            fw::m5_gating_idle_action(false, ms(10), ms(0), freq) => fw::M5GatingIdleAction::Rearm(7),
+            fw::m5_gating_idle_action(false, ms(15), ms(0), freq) => fw::M5GatingIdleAction::Rearm(2),
+            fw::m5_gating_idle_action(false, ms(16), ms(0), freq) => fw::M5GatingIdleAction::Release,
+            fw::m5_gating_idle_action(false, ms(50), ms(0), freq) => fw::M5GatingIdleAction::Release,
+            fw::m5_gating_idle_action(false, ms(10).wrapping_sub(1), u64::MAX, freq) => fw::M5GatingIdleAction::Rearm(7),
+            fw::m5_gating_idle_action(false, ms(16).wrapping_sub(1), u64::MAX, freq) => fw::M5GatingIdleAction::Release,
+            fw::m5_gating_idle_action(false, 0, 0, 0) => fw::M5GatingIdleAction::Release,
         );
     }
 
