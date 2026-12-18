@@ -958,12 +958,17 @@ static void apple_nvme_fault_exit(void)
 }
 #endif
 
+static __always_inline bool apple_nvme_nvmmu_mediated(const struct apple_nvme *anv)
+{
+	return apple_gl2_dma_nvmmu_active() && anv->nvmmu_mediated;
+}
+
 /* Returns -EIO if the NVMMU reports that the TCB was not invalidated. */
 static int apple_nvmmu_inval(struct apple_nvme_queue *q, unsigned int tag)
 {
 	struct apple_nvme *anv = queue_to_apple_nvme(q);
 
-	if (unlikely(anv->nvmmu_mediated)) {
+	if (apple_nvme_nvmmu_mediated(anv)) {
 		u32 qid = q->is_adminq ? APPLE_GL2_NVMMU_Q_ASQ :
 					 APPLE_GL2_NVMMU_Q_IOSQ;
 		u32 stat = 0;
@@ -1071,7 +1076,7 @@ static int apple_nvme_fill_tcb(struct apple_nvme_queue *q,
 	struct apple_nvmmu_tcb tcb_local;
 	struct apple_nvmmu_tcb *tcb;
 
-	if (unlikely(anv->nvmmu_mediated)) {
+	if (apple_nvme_nvmmu_mediated(anv)) {
 		memset(&tcb_local, 0, sizeof(tcb_local));
 		tcb = &tcb_local;
 	} else {
@@ -1103,7 +1108,7 @@ static int apple_nvme_fill_tcb(struct apple_nvme_queue *q,
 		memcpy(tcb->_aes_unk + 16, key + 16, 48);
 	}
 
-	if (unlikely(anv->nvmmu_mediated)) {
+	if (apple_nvme_nvmmu_mediated(anv)) {
 		u32 qid = q->is_adminq ? APPLE_GL2_NVMMU_Q_ASQ :
 					 APPLE_GL2_NVMMU_Q_IOSQ;
 		u32 nprps = 0U;
@@ -1475,7 +1480,7 @@ static __always_inline void apple_nvme_unmap_rq(struct request *req)
 	if (likely(!iod->tcb_aes))
 		return;
 
-	if (unlikely(anv->nvmmu_mediated)) {
+	if (apple_nvme_nvmmu_mediated(anv)) {
 		iod->tcb_aes = false;
 		return;
 	}

@@ -551,24 +551,10 @@ out:
 	return ret;
 }
 
-static void gl2_dma_uat_restore_direct_map(phys_addr_t pa_base, size_t done)
-{
-	size_t off;
-
-	for (off = 0; off < done; off += PAGE_SIZE) {
-		phys_addr_t pa = pa_base + off;
-
-		if (pfn_is_map_memory(__phys_to_pfn(pa)))
-			WARN_ON_ONCE(set_direct_map_rw_range(
-				(unsigned long)phys_to_virt(pa), PAGE_SIZE));
-	}
-}
-
 static int gl2_dma_uat_register(phys_addr_t pa_base, size_t size, u32 role,
 				u32 flags)
 {
 	struct apple_gl2_ret ret;
-	size_t off;
 	int rc;
 
 	if (!size || !IS_ALIGNED(pa_base, PAGE_SIZE) ||
@@ -576,29 +562,14 @@ static int gl2_dma_uat_register(phys_addr_t pa_base, size_t size, u32 role,
 		return -EINVAL;
 
 	/*
-	 * Drop linear-map write permission for any page present in the direct
-	 * map (ordinary reserved System RAM on M1-M3; no-map regions on M4-M5
-	 * return false from pfn_is_map_memory()) before promoting to GPU_UAT_PT.
+	 * Reserved GPU UAT tables are downgraded read-only before ADOPT and
+	 * typed/scanned/pinned inside ADOPT; this call claims an already-adopted
+	 * address range and never restores linear-map writability on failure.
 	 */
-	for (off = 0; off < size; off += PAGE_SIZE) {
-		phys_addr_t pa = pa_base + off;
-
-		if (!pfn_is_map_memory(__phys_to_pfn(pa)))
-			continue;
-		rc = set_direct_map_ro_range((unsigned long)phys_to_virt(pa),
-					     PAGE_SIZE);
-		if (rc) {
-			gl2_dma_uat_restore_direct_map(pa_base, off);
-			return rc;
-		}
-	}
-
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_GPU_UAT_REGISTER, (u64)pa_base,
 				   (u64)size, (u64)role, (u64)flags, 0);
-	if (ret.rc != 0) {
-		gl2_dma_uat_restore_direct_map(pa_base, size);
+	if (ret.rc != 0)
 		return (int)ret.rc;
-	}
 
 	rc = gl2_dma_record_uat_range(pa_base, size);
 	if (rc)

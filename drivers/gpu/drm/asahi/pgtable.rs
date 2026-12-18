@@ -39,8 +39,18 @@ const GL2_UAT_RANGE_CLEAR: u32 = 1;
 const GL2_UAT_RANGE_REPROT: u32 = 2;
 pub(crate) const GL2_UAT_TLBI_INVAL_RESERVED: u32 = 2;
 
+#[cfg(CONFIG_APPLE_GL2_DMA_MEDIATION)]
+#[repr(C)]
+struct Gl2UatStaticKey {
+    key: kernel::bindings::static_key_false,
+}
+
+#[cfg(CONFIG_APPLE_GL2_DMA_MEDIATION)]
 unsafe extern "C" {
-    fn asahi_gl2_uat_active() -> bool;
+    static apple_gl2_dma_uat_enabled: Gl2UatStaticKey;
+}
+
+unsafe extern "C" {
     fn asahi_gl2_uat_required() -> bool;
     fn asahi_gl2_uat_register(pa_base: u64, size: usize, role: u32, flags: u32) -> core::ffi::c_int;
     fn asahi_gl2_uat_retype_pt(pa: u64, level: u32, is_root: bool, clean_poc: bool) -> core::ffi::c_int;
@@ -69,8 +79,20 @@ unsafe extern "C" {
 
 #[inline(always)]
 pub(crate) fn gl2_active() -> bool {
-    // SAFETY: Static-branch read exposed by uat_gl2.c.
-    unsafe { asahi_gl2_uat_active() }
+    #[cfg(CONFIG_APPLE_GL2_DMA_MEDIATION)]
+    // SAFETY: `apple_gl2_dma_uat_enabled` is a C `struct static_key_false`
+    // exported by `drivers/iommu/apple-gl2-dma-ops.c`.
+    unsafe {
+        kernel::jump_label::static_branch_unlikely!(
+            apple_gl2_dma_uat_enabled,
+            Gl2UatStaticKey,
+            key
+        )
+    }
+    #[cfg(not(CONFIG_APPLE_GL2_DMA_MEDIATION))]
+    {
+        false
+    }
 }
 
 #[inline(always)]
@@ -358,15 +380,15 @@ impl ReservedTables {
     /// The regions are not invalidated again, which assumes the firmware no longer writes the
     /// tables the host walks once it has booted. That is not proven by a trace; the J616s has
     /// run this way since its GPU came up without a fault traced to a stale table.
-    pub(crate) fn invalidate(&self) {
+    pub(crate) fn invalidate(&self) -> Result {
         if gl2_active() {
-            let _ = gl2_tlbi(GL2_UAT_TLBI_INVAL_RESERVED, 0);
-            return;
+            return gl2_tlbi(GL2_UAT_TLBI_INVAL_RESERVED, 0);
         }
         for map in self.regions.iter() {
             clean_invalidate_poc(map.ptr(), map.size());
         }
         poc_barrier();
+        Ok(())
     }
 }
 

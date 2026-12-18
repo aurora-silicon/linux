@@ -5056,7 +5056,15 @@ impl Uat {
         let inner = self.inner.lock();
         let ttbs = inner.ttbs().as_ptr().cast::<u8>();
         if pgtable::gl2_active() {
-            let _ = pgtable::gl2_tlbi(pgtable::GL2_UAT_TLBI_INVAL_RESERVED, 0);
+            if let Err(err) = pgtable::gl2_tlbi(pgtable::GL2_UAT_TLBI_INVAL_RESERVED, 0) {
+                dev_err!(
+                    self.dev.as_ref(),
+                    "MMU: reserved-table GL2 rescan failed during save: {:?}\n",
+                    err
+                );
+                self.inner.failed.store(true, Ordering::Release);
+                return;
+            }
         } else {
             pgtable::clean_invalidate_poc(ttbs, SLOTS_SIZE);
             pgtable::poc_barrier();
@@ -5355,10 +5363,14 @@ impl Uat {
 
     /// Discards the CPU's cached lines of the no-map table regions after the firmware built its
     /// root there during boot (`UatQuirks::reserved_tables`; see `ReservedTables::invalidate`).
-    pub(crate) fn invalidate_reserved_tables(&self) {
+    pub(crate) fn invalidate_reserved_tables(&self) -> Result {
         if let Some(reserved) = self.inner.reserved.as_ref() {
-            reserved.invalidate();
+            if let Err(err) = reserved.invalidate() {
+                self.inner.failed.store(true, Ordering::Release);
+                return Err(err);
+            }
         }
+        Ok(())
     }
 
     /// Activates the device-global render root in context 1 after the boot records retire.

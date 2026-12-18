@@ -8,11 +8,22 @@
 #include <linux/atomic.h>
 #include <linux/types.h>
 
-static atomic_t asahi_gl2_uat_tlbi_dirty = ATOMIC_INIT(0);
+static atomic64_t asahi_gl2_uat_tlbi_gen = ATOMIC64_INIT(0);
+static atomic64_t asahi_gl2_uat_tlbi_done = ATOMIC64_INIT(0);
 
-bool asahi_gl2_uat_active(void)
+static void asahi_gl2_uat_mark_dirty(void)
 {
-	return apple_gl2_dma_uat_active();
+	atomic64_inc_return_release(&asahi_gl2_uat_tlbi_gen);
+}
+
+static void asahi_gl2_uat_advance_done(u64 gen)
+{
+	s64 done = atomic64_read(&asahi_gl2_uat_tlbi_done);
+
+	while ((u64)done < gen &&
+	       !atomic64_try_cmpxchg_release(&asahi_gl2_uat_tlbi_done, &done,
+					     (s64)gen))
+		;
 }
 
 bool asahi_gl2_uat_required(void)
@@ -44,7 +55,7 @@ int asahi_gl2_uat_set_ttb(u64 ttbat_pa, u32 slot, u64 ttb0, u64 ttb1,
 					   ttb1, clean_poc);
 
 	if (!rc)
-		atomic_set_release(&asahi_gl2_uat_tlbi_dirty, 1);
+		asahi_gl2_uat_mark_dirty();
 	return rc;
 }
 
@@ -55,8 +66,8 @@ int asahi_gl2_uat_write_entry(u64 table_pa, u32 index, u64 pte, u32 level,
 					       pte, level, allow_mmio,
 					       clean_poc);
 
-	if (!rc && pte == 0)
-		atomic_set_release(&asahi_gl2_uat_tlbi_dirty, 1);
+	if (!rc)
+		asahi_gl2_uat_mark_dirty();
 	return rc;
 }
 
@@ -69,26 +80,30 @@ int asahi_gl2_uat_write_range(u64 table_pa, u32 start, u32 count, u32 mode,
 					       allow_mmio, clean_poc);
 
 	if (!rc && mode == APPLE_GL2_UAT_RANGE_CLEAR)
-		atomic_set_release(&asahi_gl2_uat_tlbi_dirty, 1);
+		asahi_gl2_uat_mark_dirty();
 	return rc;
 }
 
 int asahi_gl2_uat_tlbi(u32 op, u64 arg1)
 {
-	int rc = apple_gl2_dma_uat_tlbi(op, arg1);
+	u64 gen = 0;
+	int rc;
 
+	if (op == APPLE_GL2_UAT_TLBI_ALL || op == APPLE_GL2_UAT_TLBI_ASID)
+		gen = (u64)atomic64_read_acquire(&asahi_gl2_uat_tlbi_gen);
+	rc = apple_gl2_dma_uat_tlbi(op, arg1);
 	if (!rc && (op == APPLE_GL2_UAT_TLBI_ALL ||
 		    op == APPLE_GL2_UAT_TLBI_ASID))
-		atomic_set_release(&asahi_gl2_uat_tlbi_dirty, 0);
+		asahi_gl2_uat_advance_done(gen);
 	return rc;
 }
 
 void asahi_gl2_uat_drain_if_dirty(void)
 {
-	if (!apple_gl2_dma_uat_active())
+	u64 gen = (u64)atomic64_read_acquire(&asahi_gl2_uat_tlbi_gen);
+
+	if (likely(gen == (u64)atomic64_read(&asahi_gl2_uat_tlbi_done)))
 		return;
-	if (likely(!atomic_read(&asahi_gl2_uat_tlbi_dirty)))
-		return;
-	if (atomic_xchg(&asahi_gl2_uat_tlbi_dirty, 0) != 0)
-		apple_gl2_dma_uat_tlbi(APPLE_GL2_UAT_TLBI_ALL, 0);
+	if (!apple_gl2_dma_uat_tlbi(APPLE_GL2_UAT_TLBI_ALL, 0))
+		asahi_gl2_uat_advance_done(gen);
 }

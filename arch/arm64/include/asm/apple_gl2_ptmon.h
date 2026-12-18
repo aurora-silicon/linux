@@ -364,6 +364,7 @@
 #define GL2_DMA_ADOPT_ERR_MON_MAP	6U
 #define GL2_DMA_ADOPT_ERR_DART_LIVE	7U
 #define GL2_DMA_ADOPT_ERR_SART_SNAP	8U
+#define GL2_DMA_ADOPT_ERR_UAT_ADOPT	9U
 
 struct gl2_pt_batch_entry {
 	u64 table_pa;

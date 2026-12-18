@@ -26,7 +26,6 @@ use kernel::{
 
 unsafe extern "C" {
     fn asahi_g17_boot_l2(res: *mut Resource) -> core::ffi::c_int;
-    fn asahi_gl2_uat_active() -> bool;
 }
 
 /// Save the current handoff before the probe writes the firmware's memory.
@@ -89,7 +88,7 @@ impl Carried {
         // SAFETY: The helper initializes the entire resource on return of 1.
         let extra = unsafe { asahi_g17_boot_l2(resource.as_mut_ptr()) };
         kernel::error::to_result(extra)?;
-        let gl2_uat = unsafe { asahi_gl2_uat_active() };
+        let gl2_uat = crate::pgtable::gl2_active();
         let mut l2 = if extra == 1 && !gl2_uat {
             // SAFETY: The helper resolved and validated the shared table.
             Some(unsafe { resource.assume_init() })

@@ -64,10 +64,13 @@ fn tlbi_pages(asid: Asid, va: usize, len: usize) {
 
 #[inline(always)]
 fn tlbi_drain_gl2() {
+    if !crate::pgtable::gl2_active() {
+        return;
+    }
     unsafe extern "C" {
         fn asahi_gl2_uat_drain_if_dirty();
     }
-    // SAFETY: Static-branch gated atomic read when GL2 UAT mediation is active;
+    // SAFETY: Called only when the inline GL2 UAT static key is enabled;
     // never called from the GPU submission path.
     unsafe {
         asahi_gl2_uat_drain_if_dirty();

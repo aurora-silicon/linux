@@ -3055,7 +3055,10 @@ impl Gpu {
                 .inspect_err(at("G17 gating after the coprocessor boot"))?;
         }
         // The firmware built its root and kernel-window tables while booting.
-        session.uat.invalidate_reserved_tables();
+        session
+            .uat
+            .invalidate_reserved_tables()
+            .inspect_err(at("reserved-table rescan"))?;
         let root_entries = session
             .uat
             .adopt_firmware_root_entries()
@@ -3251,7 +3254,10 @@ impl Gpu {
             secondary.boot().inspect_err(at("secondary RTKit"))?;
         }
         // The firmware built its root and kernel-window tables while booting.
-        session.uat.invalidate_reserved_tables();
+        session
+            .uat
+            .invalidate_reserved_tables()
+            .inspect_err(at("reserved-table rescan"))?;
         let root_entries = match cfg.adopt_root_entries {
             true => Some(session.uat.adopt_firmware_root_entries().inspect_err(at("adopt roots"))?),
             false => None,
