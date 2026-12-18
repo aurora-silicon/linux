@@ -1650,7 +1650,7 @@ static void t6050_sleep_boot_timer_off(struct apple_sleep *s)
 	if (!is_kernel_in_hyp_mode())
 		return;
 	for_each_online_cpu(cpu) {
-		if (cpu_logical_map(cpu) != s->mbox->boot_mpidr)
+		if (cpu_logical_map(cpu) != s->boot_mpidr)
 			continue;
 		INIT_WORK(&t6050_agt_off.work, t6050_agt_off_work);
 		init_completion(&t6050_agt_off.done);
@@ -2920,7 +2920,7 @@ static int t6050_check_early_cpus(struct apple_sleep *s)
 		return 0;
 	for_each_present_cpu(cpu) {
 		cluster = sleep_cpu_cluster(s, cpu_logical_map(cpu));
-		if ((cluster == 1 || cluster == 2) && spin_table_cpu_tracked_off(cpu)) {
+		if ((cluster == 1 || cluster == 2) && sleep_cpus_tracked_off(s, cpu)) {
 			dev_warn(s->dev, "refused: early cluster CPU%u still tracked off\n", cpu);
 			return -EBUSY;
 		}
@@ -3204,7 +3204,7 @@ static int t6050_cnt_poll(void __iomem *reg, u32 want, u32 limit_us, u32 *last, 
  * the P cluster never goes down and the sleep does not complete. Taken down in this order, the
  * secondary clusters first and the boot cluster last, all three programs complete.
  *
- * Their cores are released to their last WFI (spin_table_release_cpus()) and counted there,
+ * Their cores are released to their last WFI (sleep_cpus_release_cpus()) and counted there,
  * then each cluster's PTD bit and request drop (t6050_mcc_release()), then each cluster's
  * sequencer is polled until its program is done. Nothing in the commit may touch those
  * clusters' own blocks (0x211xxxxxx, 0x212xxxxxx) after this. The results are kept for the
@@ -3237,7 +3237,7 @@ static void t6050_clusters_down_first(struct apple_sleep *s)
 	}
 	atomic_set(&r->cpus_down[1], 0);
 	atomic_set(&r->cpus_down[2], 0);
-	spin_table_release_cpus(&cpus);
+	sleep_cpus_release_cpus(s, &cpus);
 	end = __arch_counter_get_cntpct() + t6050_cnt_ticks(T6050_EARLY_CPUS_US);
 	r->early_ret[0] = -ETIMEDOUT;
 	do {

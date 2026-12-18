@@ -1177,7 +1177,7 @@ static void t6020_sleep_commit_regs(struct apple_sleep *s)
 	dsb(sy);
 
 	/* The held cores stopped only now, as macOS does after its memory side */
-	s->cpus_stop_ret = spin_table_stop_parked();
+	s->cpus_stop_ret = sleep_cpus_stop_parked(s);
 	udelay(2000);
 
 	/* The PMU's RTC alarm on its vector, every SPMI notification acknowledged */

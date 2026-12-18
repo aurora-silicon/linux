@@ -2271,7 +2271,7 @@ static void t6040_sleep_commit_regs(struct apple_sleep *c)
 	 * complexes off, or the sleep engine waits for them: release them now, and wait for
 	 * their power words to read off further down.
 	 */
-	spin_table_release_stopped();
+	sleep_cpus_release_stopped(c);
 	t6040_atc_lower(s);
 	t6040_gp_ports_stop(s);
 
