@@ -1132,6 +1132,7 @@ mod queue_behind_scope {
     __RENDER_BARRIER_PLAN__
     __PLAN_RENDER_BARRIERS__
     __TA_RING_ORDERS_PREV__
+    __CLUSTER_TILEMAP_RANGE__
     __SENDS_LONG_COMPUTE__
     __LONG_COMPUTE_INFLIGHT__
     __SCS_COMPUTE_CONFLICT__
@@ -2376,6 +2377,28 @@ mod queue_behind_scope {
             }
         );
     }
+    #[test]
+    fn clustered_passes_wait_only_for_page_reuse() {
+        let mut owners = Vec::new();
+        for n in 0..4 {
+            let (span, wait) = cluster_tilemap_range(60, 1024, owners.iter().rev().copied());
+            assert_eq!(span, (n * 60, (n + 1) * 60));
+            assert_eq!(wait, None);
+            owners.push((span, u32::from(n) * 0x100));
+        }
+        // Skip a nonclustered member, wrap and intersect the older two
+        // producers. A later disjoint member must not become the wait.
+        owners.push(((0, 0), 0x400));
+        assert_eq!(cluster_tilemap_range(120, 240, owners.iter().rev().copied()),
+                   ((0, 120), Some(0x100)));
+        assert_eq!(cluster_tilemap_range(60, 240, owners.iter().rev().copied()),
+                   ((0, 60), Some(0)));
+        assert_eq!(cluster_tilemap_range(1024, 1024, core::iter::empty()),
+                   ((0, 1024), None));
+        assert_eq!(cluster_tilemap_range(675, 1024, [((0, 675), 0)].into_iter()),
+                   ((0, 675), Some(0)));
+    }
+
     #[test]fn ta_ring_order_replaces_only_the_same_vm_ta_barrier(){
         // The predecessor is always of the same VM (a render of another VM drains first).
         // With no InitBM on either side, the plan's TA->TA wait is left to the TA ring's
@@ -4164,6 +4187,7 @@ for token, declaration in {
     '__RENDER_BARRIER_PLAN__': 'struct RenderBarrierPlan {',
     '__PLAN_RENDER_BARRIERS__': 'fn plan_render_barriers(',
     '__TA_RING_ORDERS_PREV__': 'fn ta_ring_orders_prev(',
+    '__CLUSTER_TILEMAP_RANGE__': 'fn cluster_tilemap_range(',
     '__FS_RING_ORDERS_PREV__': 'fn fs_ring_orders_prev(',
 }.items():
     text = item(declaration)

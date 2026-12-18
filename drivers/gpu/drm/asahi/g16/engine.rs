@@ -359,6 +359,24 @@ pub(crate) enum Prev {
     Render,
 }
 
+/// Reserve a contiguous range of clustered tilemap pages after the newest
+/// live allocation, wrapping at the end of the per-VM backing. Owners are
+/// newest first, including earlier members of this unpublished prefix.
+/// All owners use the same TA timeline. A wait on the newest overlapping
+/// producer covers older writers too, even if its stamp wrapped to zero.
+fn cluster_tilemap_range(
+    pages: u16,
+    capacity: u16,
+    owners: impl Iterator<Item = ((u16, u16), u32)>,
+) -> ((u16, u16), Option<u32>) {
+    let mut live = owners.filter(|&((lo, hi), _)| lo < hi).peekable();
+    let cursor = live.peek().map_or(0, |&((_, end), _)| end);
+    let start = if cursor <= capacity - pages { cursor } else { 0 };
+    let end = start + pages;
+    let wait = live.find_map(|((lo, hi), stamp)| (lo < end && start < hi).then_some(stamp));
+    ((start, end), wait)
+}
+
 /// A published prefix: its job and commands, its own receipts (final
 /// targets, exclusive ring ends and the ring positions before it, channel producers after its
 /// records) and the storage it holds until its own retirement.
@@ -402,6 +420,9 @@ pub(crate) struct Flight {
     /// Render member j's TA and FS FW stamp targets.
     pub(crate) r_ta_stamp: [u32; sizes::RENDER_SLOTS],
     pub(crate) r_fs_stamp: [u32; sizes::RENDER_SLOTS],
+    /// Half-open CT page ranges for the corresponding render members.
+    /// An empty range denotes a pass that did not use clustered tiling.
+    ct_ranges: [(u16, u16); sizes::RENDER_SLOTS],
     /// Compute slots, pass slots and clustering buffers it holds.
     pub(crate) claims: Claims,
     /// A kill or recovery ended this prefix's VM: later prefixes of it fail with EIO.
@@ -467,6 +488,7 @@ impl Flight {
             csubmitted: [0; sizes::COMPUTE_SLOTS],
             r_ta_stamp: [0; sizes::RENDER_SLOTS],
             r_fs_stamp: [0; sizes::RENDER_SLOTS],
+            ct_ranges: [(0, 0); sizes::RENDER_SLOTS],
             claims: Claims::new(),
             doomed: false,
             uma_submitted: 0,
@@ -4490,10 +4512,9 @@ impl Firmware {
         let heap_bytes = if cmd.cmd.layers > 1 { 0x1000 } else { 0x200 };
         geometry.layer_metadata = pass.heap_gva + if cmd.cmd.layers > 1 { 0x200 } else { 0 };
         geometry.validate_capacity(p.tpc.size as u64, p.tilemap.size as u64)?;
-        // Pair 0 has a single serialized TA ring, so consecutive clustered TAs on the same VM
-        // never overlap on the shared per-VM 64-segment tilemap buffer (`CT`), while each pass
-        // owns its own zeroed clustering metadata (`CT_META`).
-        let cl = if pair == 0
+        // Only pair 0 uses clustered tiling. Ring order alone does not give
+        // overlapping tilers exclusive scratch; CT_META is already per pass.
+        let mut cl = if pair == 0
             && encode::cluster_eligible(
                 &cmd.cmd,
                 &geometry,
@@ -4516,6 +4537,32 @@ impl Firmware {
                 }),
                 _ => None,
             }
+        } else {
+            None
+        };
+        let ct_wait = if let Some(layout) = cl.as_mut() {
+            use super::hw::{client::CT_SIZE, PAGE};
+            const _: () = assert!(CT_SIZE % PAGE == 0 && CT_SIZE / PAGE <= u16::MAX as u64);
+            // The layout above fits the mapped CT_SIZE allocation. The
+            // flight owns these ranges until retirement, including when
+            // several jobs are folded into a single publication.
+            let owners = core::iter::once(&*f)
+                .chain(self.engine.flights.iter().rev().filter(|fl| {
+                    fl.render_pair as usize == pair && Arc::ptr_eq(&fl.job.vm, &job.vm)
+                }))
+                .flat_map(|fl| {
+                    (0..fl.renders as usize)
+                        .rev()
+                        .map(move |i| (fl.ct_ranges[i], fl.r_ta_stamp[i]))
+                });
+            let (range, wait) = cluster_tilemap_range(
+                layout.ct_bytes.div_ceil(PAGE) as u16,
+                (CT_SIZE / PAGE) as u16,
+                owners,
+            );
+            f.ct_ranges[member] = range;
+            layout.ct += u64::from(range.0) * PAGE;
+            wait
         } else {
             None
         };
@@ -4686,7 +4733,11 @@ impl Firmware {
                 )
             }
             None => {
-                if plan.ta_prev_wait && ta_ordered {
+                // A wait for the preceding FS already covers every earlier
+                // TA. Otherwise reuse the existing barrier slot for CT
+                // ownership, keeping any stronger InitBM predecessor wait.
+                let reuse = ct_wait.filter(|_| plan.ta_fs_wait != Some(prev_fs));
+                if plan.ta_prev_wait && ta_ordered && reuse.is_none() {
                     pf.ta_order += 1;
                 }
                 if plan.fs_render_wait.is_some() && fs_ordered {
@@ -4694,7 +4745,9 @@ impl Firmware {
                 }
                 (
                     (plan.ta_prev_wait && !ta_ordered)
-                        .then_some((r.fw_stamp[0].va, prev_ta, events[0])),
+                        .then_some(prev_ta)
+                        .or(reuse)
+                        .map(|stamp| (r.fw_stamp[0].va, stamp, events[0])),
                     plan.fs_render_wait
                         .filter(|_| !fs_ordered)
                         .map(|wait_fs| (r.fw_stamp[1].va, wait_fs, events[1])),
