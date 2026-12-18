@@ -360,6 +360,17 @@ pub(crate) fn kick_lease<T, R>(
     Some(f(&mut g))
 }
 
+/// Both preparation and last-queue teardown can take the render pair out
+/// of its slot. An empty slot proves idleness only outside those sections.
+/// They can take the VM lock, which the scanner already holds, so never wait.
+pub(crate) fn classic_render_drained<T>(
+    prep: &Mutex<()>, slot: &Mutex<Option<T>>, idle: impl FnOnce(&T) -> bool,
+) -> bool {
+    let Some(_prep) = prep.try_lock() else { return false };
+    let Some(pipe) = slot.try_lock() else { return false };
+    pipe.as_ref().is_none_or(idle)
+}
+
 pub(crate) const fn classic_ready_inline(pool: bool, mapped: bool, recovery_scrub: bool) -> bool {
     pool && mapped && !recovery_scrub
 }
@@ -1443,6 +1454,12 @@ impl Vm {
             .saturating_sub(self.last_submit.load(Ordering::Relaxed));
         if elapsed < shim::timer_freq() * IDLE_MS / 1000
             || !drained(attached)
+            || (self.spec.is_classic() && !classic_render_drained(
+                &self.classic_render_prep, &self.classic_render_pipe, |st| {
+                    st.stamp_slot.in_flight() == 0 && st.fw.is_healthy() && !st.fw.stopped()
+                        && Self::classic_render_idle(st)
+                },
+            ))
             || self.is_faulted()
             || self.user_released.load(Ordering::Acquire)
             || self.quarantined.load(Ordering::Acquire)

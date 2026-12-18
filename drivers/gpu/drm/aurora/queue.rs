@@ -6306,14 +6306,33 @@ impl Queue {
             sr.m5_install_end = Some(((sr.ta_item_prod, sr.fs_item_prod), rgen, shim::timer_ns()));
         }
     }
+
+    fn classic_compute_idle(&self, pipe: &ClassicCompPipe) -> bool {
+        // SAFETY: Both offsets lie within fw_scratch (CL_PIPE_SCRATCH_BYTES).
+        unsafe {
+            self.fw.classic_qstate_idle(
+                pipe.fw_scratch.cpu.add(CL_QSTATE_OFF),
+                pipe.fw_scratch.cpu.add(CL_USER_STAMP_OFF),
+                (pipe.submitted != 0).then_some(pipe.last_target),
+            )
+        }
+    }
+
     /// Called only with the VM closed to new submissions. A signalled fence
     /// alone cannot distinguish a successful drain from a reset.
     pub(crate) fn idle_for_reclaim(&self) -> bool {
         let Some(g) = self.inner.try_lock() else { return false };
-        self.fw.is_healthy() && !self.fw.stopped()
-            && !g.destroyed && g.closed == Closed::Open && !g.kept_any()
-            && self.stamp_slot.in_flight() == 0 && self.render_stamp_slot.in_flight() == 0
-            && g.sksm_compute.as_ref().is_none_or(|c| c.is_drained() && c.pool_settled())
+        if !self.fw.is_healthy() || self.fw.stopped()
+            || g.destroyed || g.closed != Closed::Open || g.kept_any()
+            || self.stamp_slot.in_flight() != 0 || self.render_stamp_slot.in_flight() != 0
+        {
+            return false;
+        }
+        if self.spec.is_classic() {
+            // The render pair belongs to the VM, even with multiple queues.
+            return g.classic_comp.as_ref().is_some_and(|pipe| self.classic_compute_idle(pipe));
+        }
+        g.sksm_compute.as_ref().is_none_or(|c| c.is_drained() && c.pool_settled())
             && g.sksm_render.as_ref().is_none_or(|r| r.is_drained())
             && g.sksm_siblings.iter().all(|s| {
                 s.slot.in_flight() == 0 && s.graph.is_drained() && s.graph.pool_settled()
@@ -11230,14 +11249,7 @@ impl Queue {
             };
         }
         if let Some(mut pipe) = comp_pipe {
-            // SAFETY: offsets lie within `fw_scratch` (`CL_PIPE_SCRATCH_BYTES` = 0x5000).
-            let drained = unsafe {
-                self.fw.classic_qstate_idle(
-                    pipe.fw_scratch.cpu.add(CL_QSTATE_OFF),
-                    pipe.fw_scratch.cpu.add(CL_USER_STAMP_OFF),
-                    (pipe.submitted != 0).then_some(pipe.last_target),
-                )
-            };
+            let drained = self.classic_compute_idle(&pipe);
             pipe.stamp_base = self.stamp_slot.current_stamp();
             if drained {
                 self.fw.finish_slot(self.event_id);

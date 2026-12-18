@@ -3,7 +3,8 @@ Date:		December 2026
 Contact:	dri-devel@lists.freedesktop.org
 Description:
 		Read-only snapshot of drm_aurora memory accounting on GPUs
-		with private shmem reclaim. Each line contains a key and a
+		with private shmem reclaim (Classic G15/G16 and SKSM
+		HAL200/HAL300). Each line contains a key and a
 		decimal byte count separated by a space. Ignore unknown
 		keys. Reads of different counters can race with allocations.
 

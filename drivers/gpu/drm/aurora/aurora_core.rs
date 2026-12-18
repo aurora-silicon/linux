@@ -3834,7 +3834,7 @@ mod tests {
 
     #[test] fn test_private_heap_protocols() {
         for spec in chip::CHIPS.iter() {
-            eqs!(spec.private_heap() => !spec.is_classic_or_tier3() && !spec.is_hal400());
+            eqs!(spec.private_heap() => !spec.is_tier3() && !spec.is_hal400());
         }
     }
 
@@ -4447,6 +4447,27 @@ mod tests {
             step(&[dirty(TRIM), clean(9000)], true) => Scrub(0),
             step(&[clean(0), clean(9000), dirty(REINIT)], true) => Scrub(2),
             step(&[dirty(REINIT - ms(1)), clean(0), clean(4999)], true) => Wait(Some(ms(1))));
+    }
+
+    #[test] fn test_classic_reclaim_shared_render_pair() {
+        let prep = ok!(KBox::pin_init(kernel::new_mutex!(()), GFP_KERNEL));
+        let slot = ok!(KBox::pin_init(kernel::new_mutex!(None::<(bool, bool)>), GFP_KERNEL));
+        let drained = || vm::classic_render_drained(&prep, &slot, |&(ta, fs)| ta && fs);
+        checks!(drained());
+        for state in [(true, false), (false, true), (true, true)] {
+            *slot.lock() = Some(state);
+            eqs!(drained() => state.0 && state.1);
+        }
+        let pair = slot.lock();
+        checks!(!drained());
+        drop(pair);
+        // Last queue dropped its count and took the pipe, but has not yet
+        // published whether it needed to quarantine the VM.
+        let guard = prep.lock();
+        *slot.lock() = None;
+        checks!(!drained());
+        drop(guard);
+        checks!(drained());
     }
 
     #[test] fn test_classic_kick_during_preparation() {

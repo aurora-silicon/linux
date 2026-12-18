@@ -1642,11 +1642,11 @@ impl ChipSpec {
         self.is_classic() || self.is_tier3()
     }
 
-    /// Only these protocols expose the drained graphs and sibling state
-    /// checked by Queue::idle_for_reclaim. Classic also needs the VM render pipe.
+    /// Idle reclaim needs a drain check for every engine using the VM.
+    /// Tier 3 also uses CmdAbi::Classic but has a separate submission path.
     #[inline]
     pub(crate) const fn private_heap(&self) -> bool {
-        matches!(self.cmd_abi, CmdAbi::SksmHal200 | CmdAbi::SksmHal300)
+        self.is_classic() || matches!(self.cmd_abi, CmdAbi::SksmHal200 | CmdAbi::SksmHal300)
     }
 
     #[inline]
