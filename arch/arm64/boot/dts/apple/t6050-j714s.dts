@@ -192,6 +192,11 @@
 
 #include "t6050-kbd-backlight.dtsi"
 
+&kbd_led {
+	/* The J714s ADT pwm0/kbd-backlight brightness scale tops out at 35%. */
+	max-duty-cycle-bp = <3500>;
+};
+
 /* The MTP and its DockChannel FIFO, which carry the keyboard and trackpad */
 &mtp_mbox {
 	status = "okay";
