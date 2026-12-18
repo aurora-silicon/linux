@@ -672,3 +672,7 @@ module_exit(apple_mcc_pmu_exit);
 MODULE_AUTHOR("Erik Bourget <erik@ebourget.net>");
 MODULE_DESCRIPTION("Apple memory controller DRAM traffic PMU");
 MODULE_LICENSE("GPL");
+
+#if IS_ENABLED(CONFIG_APPLE_MCC_PMU_KUNIT_TEST)
+#include "apple_mcc_pmu-test.c"
+#endif

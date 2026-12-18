@@ -73,6 +73,7 @@ SUITES = [
     ('nvme-apple', 'drivers/nvme/host/apple.kunitconfig', False, ['drivers/nvme/host/apple*'], []),
     ('apple-efuses', 'drivers/nvmem/apple-efuses.kunitconfig', False, ['drivers/nvmem/apple-efuses*'], []),
     ('apple-m1-cpu-pmu', 'drivers/perf/apple_m1_cpu_pmu.kunitconfig', False, ['drivers/perf/apple_m1_cpu_pmu*'], []),
+    ('apple-mcc-pmu', 'drivers/perf/apple_mcc_pmu.kunitconfig', False, ['drivers/perf/apple_mcc_pmu*'], []),
     ('apple-atc', 'drivers/phy/apple/.kunitconfig.apple-atc', False, ['drivers/phy/apple/'], []),
     ('apple-pmp', 'drivers/pmdomain/apple/.kunitconfig.apple-pmp', False, ['drivers/pmdomain/apple/pmp*'], []),
     ('apple-pmp-start', 'drivers/pmdomain/apple/.kunitconfig.apple-pmp-start', False,
