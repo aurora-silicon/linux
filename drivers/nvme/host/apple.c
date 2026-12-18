@@ -29,6 +29,7 @@
 #include <linux/ioport.h>
 #include <linux/iopoll.h>
 #include <linux/jiffies.h>
+#include <linux/kernel.h>
 #include <linux/kref.h>
 #include <linux/ktime.h>
 #include <linux/mempool.h>
@@ -2228,6 +2229,17 @@ static void apple_nvme_quarantine_legacy(struct apple_nvme *anv)
 	apple_nvme_quarantine(anv, -EIO);
 }
 
+static unsigned int apple_nvme_shutdown_timeout(struct apple_nvme *anv,
+						enum system_states state)
+{
+	const struct apple_nvme_m5_policy *policy = anv->hw->m5_sleep;
+	unsigned int timeout = anv->ctrl.shutdown_timeout;
+
+	if (policy && state == SYSTEM_POWER_OFF && READ_ONCE(anv->final_shutdown))
+		return max(timeout, policy->poweroff_shn_secs);
+	return timeout;
+}
+
 static int apple_nvme_disable_locked(struct apple_nvme *anv, bool shutdown)
 {
 	enum nvme_ctrl_state state;
@@ -2267,7 +2279,9 @@ static int apple_nvme_disable_locked(struct apple_nvme *anv, bool shutdown)
 	if ((READ_ONCE(anv->final_shutdown) ||
 	     (shutdown && anv->hw->shutdown_notify && READ_ONCE(anv->removing))) &&
 	    !apple_rtkit_is_crashed(anv->rtk)) {
-		ret = nvme_disable_ctrl(&anv->ctrl, true);
+		unsigned int timeout = apple_nvme_shutdown_timeout(anv, system_state);
+
+		ret = nvme_shutdown_ctrl(&anv->ctrl, timeout);
 		if (ret)
 			dev_warn(anv->dev, "shutdown notification failed: %d\n", ret);
 	}

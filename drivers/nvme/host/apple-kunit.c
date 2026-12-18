@@ -1066,7 +1066,26 @@ static void apple_nvme_test_irq_polled_io_defers_to_timer(struct kunit *test)
 	WRITE_ONCE(anv->quarantined, true);
 }
 
+static void apple_nvme_test_shutdown_timeout(struct kunit *test)
+{
+	struct apple_nvme *anv = apple_nvme_test_anv(test, &apple_nvme_t6050_hw);
+
+	anv->ctrl.shutdown_timeout = 5;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shutdown_timeout(anv, SYSTEM_POWER_OFF), 5U);
+	anv->final_shutdown = true;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shutdown_timeout(anv, SYSTEM_RESTART), 5U);
+	KUNIT_EXPECT_EQ(test, apple_nvme_shutdown_timeout(anv, SYSTEM_POWER_OFF), 25U);
+	KUNIT_EXPECT_EQ(test, anv->ctrl.shutdown_timeout, 5U);
+
+	anv->ctrl.shutdown_timeout = 40;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shutdown_timeout(anv, SYSTEM_POWER_OFF), 40U);
+	anv->hw = &apple_nvme_t8152_hw;
+	anv->ctrl.shutdown_timeout = 5;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shutdown_timeout(anv, SYSTEM_POWER_OFF), 5U);
+}
+
 static struct kunit_case apple_nvme_test_cases[] = {
+	KUNIT_CASE(apple_nvme_test_shutdown_timeout),
 	KUNIT_CASE(apple_nvme_test_inval_status),
 	KUNIT_CASE(apple_nvme_test_inval_fault_injection),
 	KUNIT_CASE(apple_nvme_test_stale_held_until_stop),
