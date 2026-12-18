@@ -118,8 +118,9 @@ static inline int apple_dp_tunnel_t8132_rate_ok(u8 rate, u8 other)
 }
 
 /*
- * T6030 and T8132: keep the source owning the pixel clock across rate changes
- * and stop.
+ * T6030 and T8132: identify the source across rate changes and stop.
+ * On T8132, a rate conflict during link retraining releases the caller's
+ * previous clock and leaves the peer running.
  */
 int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
 				    unsigned int dpin, u8 rate);
