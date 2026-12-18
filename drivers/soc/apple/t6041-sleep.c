@@ -2788,6 +2788,9 @@ static int t6041_sleep_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "cannot control CPU power\n");
 	}
 	apple_sleep_set_commit_stops_coprocs(true);
+	/* Same layout as struct aura_s2r_mailbox: GPU sleep reads aura's resume count from it. */
+	static_assert(sizeof(struct t6041_s2r_mailbox) == 4 * sizeof(u64));
+	apple_sleep_set_external_resume_mailbox(s->mbox);
 	suspend_set_ops(&t6041_sleep_ops);
 	dev_info(dev, "T6041 deep sleep at EL2 through aura's S2R mailbox\n");
 	return 0;
