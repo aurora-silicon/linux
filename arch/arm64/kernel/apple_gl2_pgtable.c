@@ -2416,12 +2416,21 @@ static void __ptmon_init ptmon_log_adopt_diag(void)
 	reason = (u32)((rule_r.val >> 16) & 0xFFU);
 	level = (u32)((rule_r.val >> 24) & 0xFFU);
 
-	pr_err("step ADOPT_DIAG: reason=%u(%s) level=%u rule=%u pa=%#llx va=%#llx insn=%#08x pte=%#llx\n",
-	       reason, apple_gl2_ptmon_adopt_reason_name(reason), level,
-	       rule_id, pa_r.rc == 0 ? pa_r.val : 0ULL,
-	       va_r.rc == 0 ? va_r.val : 0ULL,
-	       insn_r.rc == 0 ? (u32)insn_r.val : 0U,
-	       pte_r.rc == 0 ? pte_r.val : 0ULL);
+	if (reason == GL2_PT_ADOPT_REASON_DMA) {
+		u64 detail = va_r.rc == 0 ? va_r.val : 0ULL;
+
+		pr_err("step ADOPT_DIAG: reason=%u(dma) subcode=%u iommu_pa=%#llx pd_count=%u pd_states=%#010x\n",
+		       reason, rule_id, pa_r.rc == 0 ? pa_r.val : 0ULL,
+		       (u32)((detail >> 32) & 0xFFU),
+		       (u32)(detail & 0xFFFFFFFFU));
+	} else {
+		pr_err("step ADOPT_DIAG: reason=%u(%s) level=%u rule=%u pa=%#llx va=%#llx insn=%#08x pte=%#llx\n",
+		       reason, apple_gl2_ptmon_adopt_reason_name(reason), level,
+		       rule_id, pa_r.rc == 0 ? pa_r.val : 0ULL,
+		       va_r.rc == 0 ? va_r.val : 0ULL,
+		       insn_r.rc == 0 ? (u32)insn_r.val : 0U,
+		       pte_r.rc == 0 ? pte_r.val : 0ULL);
+	}
 }
 
 int __ptmon_init apple_gl2_pgtable_full_activate(u32 kern_lvl, u32 user_lvl,

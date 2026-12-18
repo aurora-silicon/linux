@@ -10,29 +10,29 @@
 /*
  * Shared ABI with Aura's resident GL2 fTPM monitor (src/gl2_ftpm_abi.h).
  *
- * Contiguous 336 KiB (21 x 16 KiB) physical carveout mapped into one
+ * Contiguous 464 KiB (29 x 16 KiB) physical carveout mapped into one
  * contiguous kernel VA window with per-region hardware SPRR slots:
  *
- *   [0x00000, 0x10000)  CODE     64 KiB  SPRR slot 0  (G:RX, N:--)
- *   [0x10000, 0x20000)  STATE    64 KiB  SPRR slot 1  (G:RW, N:--)
- *   [0x20000, 0x30000)  RO_VIEW  64 KiB  SPRR slot 8  (G:RW, N:RO)
- *   [0x30000, 0x34000)  MAILBOX  16 KiB  SPRR slot 3  (G:RW, N:RW)
- *   [0x34000, 0x54000)  STACKS  128 KiB  SPRR slot 1  (G:RW, N:--)
+ *   [0x00000, 0x20000)  CODE    128 KiB  SPRR slot 0  (G:RX, N:--)
+ *   [0x20000, 0x40000)  STATE   128 KiB  SPRR slot 1  (G:RW, N:--)
+ *   [0x40000, 0x50000)  RO_VIEW  64 KiB  SPRR slot 8  (G:RW, N:RO)
+ *   [0x50000, 0x54000)  MAILBOX  16 KiB  SPRR slot 3  (G:RW, N:RW)
+ *   [0x54000, 0x74000)  STACKS  128 KiB  SPRR slot 1  (G:RW, N:--)
  */
 
 #define GL2_FTPM_PAGE_SIZE	0x4000U
 
 #define GL2_FTPM_CODE_OFF	0x00000U
-#define GL2_FTPM_CODE_SIZE	0x10000U
-#define GL2_FTPM_STATE_OFF	0x10000U
-#define GL2_FTPM_STATE_SIZE	0x10000U
-#define GL2_FTPM_RO_OFF		0x20000U
+#define GL2_FTPM_CODE_SIZE	0x20000U
+#define GL2_FTPM_STATE_OFF	0x20000U
+#define GL2_FTPM_STATE_SIZE	0x20000U
+#define GL2_FTPM_RO_OFF		0x40000U
 #define GL2_FTPM_RO_SIZE	0x10000U
-#define GL2_FTPM_MBOX_OFF	0x30000U
+#define GL2_FTPM_MBOX_OFF	0x50000U
 #define GL2_FTPM_MBOX_SIZE	0x04000U
-#define GL2_FTPM_STACKS_OFF	0x34000U
+#define GL2_FTPM_STACKS_OFF	0x54000U
 #define GL2_FTPM_STACKS_SIZE	0x20000U
-#define GL2_FTPM_TOTAL_SIZE	0x54000U
+#define GL2_FTPM_TOTAL_SIZE	0x74000U
 
 #define GL2_FTPM_MAX_CPUS	32U
 #define GL2_FTPM_CPU_STACK_SIZE	0x1000U
@@ -188,8 +188,10 @@ static inline bool apple_gl2_is_gxf_armed(void)
 static inline bool apple_gl2_ftpm_dt_present(void)
 {
 	struct device_node *np =
-		of_find_compatible_node(NULL, NULL, "aurora,gl2-ftpm-v1");
+		of_find_compatible_node(NULL, NULL, "aurora,gl2-ftpm-v2");
 
+	if (!np)
+		np = of_find_compatible_node(NULL, NULL, "aurora,gl2-ftpm-v1");
 	of_node_put(np);
 	return np;
 }

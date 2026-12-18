@@ -124,7 +124,9 @@ struct apple_sleep_region_state {
 	unsigned long usb_aon_kept;
 	/* apple,sleep-darts, then the radio port's DART, mapped unclaimed */
 	void __iomem *dart[5];
-	u32 dart_done, dart_timeouts;
+	bool dart_mediated[5];
+	int dart_refuse_err[5];
+	u32 dart_done, dart_timeouts, dart_refused;
 	/* The radio's port, from apple,radio-pcie, for its link shutdown and the wake's restart */
 	void __iomem *n1_ecam, *n1_port, *n1_phy, *n1_rc;
 	struct platform_device *radio_host, *radio_dart;
@@ -1325,6 +1327,14 @@ static int t6050_sleep_map_data(struct apple_sleep *s)
 	return 0;
 }
 
+static void t6050_sleep_map_dart(struct apple_sleep_region_state *r,
+				 unsigned int i, struct device_node *np)
+{
+	r->dart[i] = of_iomap(np, 0);
+	if (r->dart[i])
+		r->dart_mediated[i] = apple_sleep_node_is_mediated(np, 0);
+}
+
 static void __iomem *t6050_radio_block(struct apple_sleep *s, struct device_node *np,
 				       const char *name, unsigned int blk, u32 size)
 {
@@ -1378,7 +1388,7 @@ static int t6050_sleep_map_radio(struct apple_sleep *s)
 	of_node_put(port);
 	if (!of_map_iommu_id(np, 0x100, &dart)) {
 		pdev = of_find_device_by_node(dart.np);
-		r->dart[T6050_DART_APCIE0] = of_iomap(dart.np, 0);
+		t6050_sleep_map_dart(r, T6050_DART_APCIE0, dart.np);
 		of_node_put(dart.np);
 		if (!pdev) {
 			ret = -EPROBE_DEFER;
@@ -1469,7 +1479,7 @@ static int t6050_sleep_map_regs(struct apple_sleep *s)
 		if (!np)
 			break;
 		/* Shared with the DART driver, so not claimed. */
-		s->region->dart[i] = of_iomap(np, 0);
+		t6050_sleep_map_dart(s->region, i, np);
 		of_node_put(np);
 	}
 	for (i = 0; i < ARRAY_SIZE(s->region->spmi_bus); i++) {
@@ -2612,27 +2622,52 @@ static const struct {
 	[T6050_DART_APCIE0] = { true, SLEEP_REGION_WORD(T6050_PS1, 0x118), true },
 };
 
+static void t6050_sleep_dart_note_refusal(struct apple_sleep_region_state *r,
+					  unsigned int i, int rc)
+{
+	r->dart_refused |= BIT(i);
+	if (!r->dart_refuse_err[i])
+		r->dart_refuse_err[i] = rc;
+}
+
 static void t6050_sleep_dart_stop(struct apple_sleep *s, unsigned int i)
 {
 	struct apple_sleep_region_state *r = s->region;
 	void __iomem *dart = r->dart[i];
+	bool med = r->dart_mediated[i];
 	u32 enabled, val;
 	unsigned int sid;
+	int rc;
 
 	if (!dart || (t6050_darts[i].ps && !sleep_ps_on(s, t6050_darts[i].ps)))
 		return;
-	writel(U32_MAX, dart + T6050_DART_ERROR_MASK);
-	writel(0, dart + T6050_DART_EXCEPTION);
-	writel(U32_MAX, dart + T6050_DART_ERROR_STATUS);
+	r->dart_refused &= ~BIT(i);
+	r->dart_refuse_err[i] = 0;
+	rc = apple_sleep_dart_writel(med, U32_MAX, dart + T6050_DART_ERROR_MASK);
+	if (rc)
+		t6050_sleep_dart_note_refusal(r, i, rc);
+	rc = apple_sleep_dart_writel(med, 0, dart + T6050_DART_EXCEPTION);
+	if (rc)
+		t6050_sleep_dart_note_refusal(r, i, rc);
+	rc = apple_sleep_dart_writel(med, U32_MAX, dart + T6050_DART_ERROR_STATUS);
+	if (rc)
+		t6050_sleep_dart_note_refusal(r, i, rc);
 	if (t6050_darts[i].streams) {
 		enabled = readl(dart + T6050_DART_ENABLE);
 		for (sid = 0; sid < 32; sid++)
 			if ((t6050_darts[i].all16 && sid && sid < 16) || (enabled & BIT(sid))) {
-				writel(BIT(sid), dart + T6050_DART_DISABLE);
+				rc = apple_sleep_dart_writel(med, BIT(sid),
+							     dart + T6050_DART_DISABLE);
+				if (rc)
+					t6050_sleep_dart_note_refusal(r, i, rc);
 				if (t6050_darts[i].all16)
 					readl(dart + T6050_DART_DISABLE);
 			}
-		writel(T6050_DART_TLB_FLUSH, dart + T6050_DART_TLB_CMD);
+		rc = apple_sleep_dart_tlb_writel(med, T6050_DART_TLB_FLUSH,
+						 dart + T6050_DART_TLB_CMD, 1000,
+						 &r->dart_timeouts);
+		if (rc)
+			t6050_sleep_dart_note_refusal(r, i, rc);
 		r->dart_timeouts += !!readl_poll_timeout_atomic(dart + T6050_DART_TLB_CMD, val,
 								!(val & T6050_DART_TLB_BUSY), 1, 1000);
 	}
@@ -2641,7 +2676,8 @@ static void t6050_sleep_dart_stop(struct apple_sleep *s, unsigned int i)
 		writel(r->dart_slice_off, r->gapf + r->dart_slice[i]);
 		r->dart_slice_written |= BIT(i);
 	}
-	r->dart_done |= BIT(i);
+	if (!(r->dart_refused & BIT(i)))
+		r->dart_done |= BIT(i);
 }
 
 /*
@@ -2697,6 +2733,9 @@ static void t6050_sleep_n1_down(struct apple_sleep *s, bool perst_alone)
 	r->n1_gapf = r->dart_slice[T6050_DART_APCIE0] ?
 		     readl(r->gapf + r->dart_slice[T6050_DART_APCIE0]) : 0;
 	t6050_sleep_dart_stop(s, T6050_DART_APCIE0);
+	if (r->dart_refused & BIT(T6050_DART_APCIE0))
+		dev_err(s->dev, "radio DART stop refused: %d\n",
+			r->dart_refuse_err[T6050_DART_APCIE0]);
 	readl(r->dart[T6050_DART_APCIE0] + T6050_DART_EXCEPTION);
 	t6050_ops_run(s, &r->link_down_port);
 	goto unhold;
@@ -2862,7 +2901,9 @@ static void t6050_sleep_mcc_release_10(struct apple_sleep *s)
 static void t6050_sleep_before_enclave(struct apple_sleep *s)
 {
 	t6050_sleep_mcc_release_10(s);
-	s->region->dart_done = s->region->dart_timeouts = 0;
+	s->region->dart_done = 0;
+	s->region->dart_timeouts = 0;
+	s->region->dart_refused = 0;
 	t6050_sleep_dart_stop(s, T6050_DART_SEP);
 }
 
@@ -3894,6 +3935,9 @@ static void t6050_wake_events_report(struct apple_sleep *s)
 	if (n >= lim - 1)
 		n += scnprintf(ev + n, sizeof(ev) - n, " ...");
 	dev_info(s->dev, "wake events:%s\n", n ? ev : " none");
+	if (r->dart_refused)
+		dev_err(s->dev, "wake: mediated DART stop refused mask=%#x\n",
+			r->dart_refused);
 
 	if (r->wake_status_fresh) {
 		m = scnprintf(raw, sizeof(raw), "AP status");

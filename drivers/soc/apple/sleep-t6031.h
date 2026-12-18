@@ -255,6 +255,10 @@ static struct t6031_sleep {
 	u32 perst_pin[T6031_GP_PERST_PORTS];
 	bool perst_valid[T6031_GP_PERST_PORTS];
 	void __iomem *qblk[T6031_QBLK_COUNT];
+	bool qblk_mediated[T6031_QBLK_COUNT];
+	bool dart_sep_mediated, mtp_dart_mediated;
+	bool dart_pmp_mediated, dart_sio_mediated, dart_aop_mediated;
+	struct apple_sleep_dart_log dart_log;
 	int gp_park_ret;
 
 	bool pcie_host_owned;
@@ -1387,7 +1391,8 @@ static void t6031_quiesce_run(const struct t6031_quiesce_write *w, unsigned int 
 		if (!base)
 			continue;
 		t6030_delay_us(w[i].delay_us);
-		writel(w[i].val, base + w[i].off);
+		apple_sleep_dart_write_log(t6031.qblk_mediated[w[i].blk], w[i].val, base,
+					   w[i].off, &t6031.dart_log);
 		readl(base + w[i].off);
 	}
 }
@@ -1818,8 +1823,8 @@ static int t6031_sleep_map_regs(struct apple_sleep *s)
 
 	t6031_gp_map(s);
 	t6031.nco = t6031_map_nco(s);
-	t6031.dart_sep = t6030_map_phandle(s, "apple,sep-dart", 0);
-	t6031.mtp_dart = t6030_map_phandle(s, "apple,mtp-dart", 0);
+	t6031.dart_sep = t6030_map_phandle_med(s, "apple,sep-dart", 0, &t6031.dart_sep_mediated);
+	t6031.mtp_dart = t6030_map_phandle_med(s, "apple,mtp-dart", 0, &t6031.mtp_dart_mediated);
 	t6031.i2c6 = t6030_map_phandle(s, "apple,i2c6", 0);
 	t6031.perf_soc = t6030_map_node_name(s, np, "perf-soc");
 	t6031.aon_misc = t6030_map_node_name(s, np, "aon-misc");
@@ -1830,15 +1835,19 @@ static int t6031_sleep_map_regs(struct apple_sleep *s)
 	for (i = 0; i < T6031_SPMI_EXTRA_COUNT; i++)
 		t6031.spmi_extra[i] = t6030_map_phandle(s, "apple,spmi-extra", i);
 	t6031.aop_gpio = t6030_map_phandle(s, "apple,aop-pinctrl", 0);
-	t6031.dart_pmp0 = t6030_map_phandle(s, "apple,pmp-dart", 0);
-	t6031.dart_sio = t6030_map_phandle(s, "apple,sio-dart", 0);
-	t6031.dart_aop = t6030_map_phandle(s, "apple,aop-dart", 0);
+	t6031.dart_pmp0 = t6030_map_phandle_med(s, "apple,pmp-dart", 0, &t6031.dart_pmp_mediated);
+	t6031.dart_sio = t6030_map_phandle_med(s, "apple,sio-dart", 0, &t6031.dart_sio_mediated);
+	t6031.dart_aop = t6030_map_phandle_med(s, "apple,aop-dart", 0, &t6031.dart_aop_mediated);
 	t6031.ge_axi = t6030_map_node_name(s, np, "ge-axi");
 	t6031.sio_mbox = t6030_map_phandle(s, "apple,sio-mbox", 0);
 	t6031.sio_asc = t6030_map_phandle(s, "apple,sio", 0);
 	t6031.qblk[T6031_QBLK_PINCTRL] = t6030_map_phandle(s, "apple,pinctrl", 0);
-	t6031.qblk[T6031_QBLK_PCIE_DART0] = t6030_map_phandle(s, "apple,pcie-darts", 0);
-	t6031.qblk[T6031_QBLK_PCIE_DART1] = t6030_map_phandle(s, "apple,pcie-darts", 1);
+	t6031.qblk[T6031_QBLK_PCIE_DART0] =
+		t6030_map_phandle_med(s, "apple,pcie-darts", 0,
+				      &t6031.qblk_mediated[T6031_QBLK_PCIE_DART0]);
+	t6031.qblk[T6031_QBLK_PCIE_DART1] =
+		t6030_map_phandle_med(s, "apple,pcie-darts", 1,
+				      &t6031.qblk_mediated[T6031_QBLK_PCIE_DART1]);
 
 	{
 		u64 hid4;
@@ -1967,12 +1976,15 @@ static void t6031_sleep_before_enclave(struct apple_sleep *s)
 	t6031.dart_sep_err_mask_saved = readl(d + T6030_DART_ERROR_MASK);
 	t6031.dart_sep_704_saved = readl(d + T6030_DART_704);
 	t6031.dart_sep_staged = true;
-	writel(0xffffffff, d + T6030_DART_ERROR_MASK);
+	apple_sleep_dart_write_log(t6031.dart_sep_mediated, 0xffffffff, d,
+				   T6030_DART_ERROR_MASK, &t6031.dart_log);
 	readl(d + T6030_DART_ERROR_MASK);
 	readl(d + T6030_DART_ERROR);
-	writel(T6030_DART_SEP_ERROR_CLEAR, d + T6030_DART_ERROR);
+	apple_sleep_dart_write_log(t6031.dart_sep_mediated, T6030_DART_SEP_ERROR_CLEAR, d,
+				   T6030_DART_ERROR, &t6031.dart_log);
 	readl(d + T6030_DART_ERROR);
-	writel(0xffffffff, d + T6030_DART_704);
+	apple_sleep_dart_write_log(t6031.dart_sep_mediated, 0xffffffff, d,
+				   T6030_DART_704, &t6031.dart_log);
 	readl(d + T6030_DART_704);
 }
 
@@ -2120,19 +2132,23 @@ static void t6031_sleep_undo_regs(struct apple_sleep *s)
 	}
 	if (t6031.dart_pmp_staged && t6031.dart_pmp0) {
 		if (sleep_ps_on(s, T6031_PS_PMP)) {
-			writel(t6031.dart_pmp_104_saved,
-			       t6031.dart_pmp0 + T6030_DART_ERROR_MASK);
-			writel(t6031.dart_pmp_704_saved,
-			       t6031.dart_pmp0 + T6030_DART_704);
+			apple_sleep_dart_write_log(t6031.dart_pmp_mediated,
+						   t6031.dart_pmp_104_saved, t6031.dart_pmp0,
+						   T6030_DART_ERROR_MASK, &t6031.dart_log);
+			apple_sleep_dart_write_log(t6031.dart_pmp_mediated,
+						   t6031.dart_pmp_704_saved, t6031.dart_pmp0,
+						   T6030_DART_704, &t6031.dart_log);
 		}
 		t6031.dart_pmp_staged = false;
 	}
 	if (t6031.dart_sio_staged && t6031.dart_sio) {
 		if (sleep_ps_on(s, T6031_PS_SIO)) {
-			writel(t6031.dart_sio_104_saved,
-			       t6031.dart_sio + T6030_DART_ERROR_MASK);
-			writel(t6031.dart_sio_704_saved,
-			       t6031.dart_sio + T6030_DART_704);
+			apple_sleep_dart_write_log(t6031.dart_sio_mediated,
+						   t6031.dart_sio_104_saved, t6031.dart_sio,
+						   T6030_DART_ERROR_MASK, &t6031.dart_log);
+			apple_sleep_dart_write_log(t6031.dart_sio_mediated,
+						   t6031.dart_sio_704_saved, t6031.dart_sio,
+						   T6030_DART_704, &t6031.dart_log);
 		}
 		t6031.dart_sio_staged = false;
 	}
@@ -2143,10 +2159,10 @@ static void t6031_sleep_undo_regs(struct apple_sleep *s)
 		t6031.sio_mbox_staged = false;
 	}
 	if (t6031.dart_aop_staged && t6031.dart_aop) {
-		writel(t6031.dart_aop_104_saved,
-		       t6031.dart_aop + T6030_DART_ERROR_MASK);
-		writel(t6031.dart_aop_704_saved,
-		       t6031.dart_aop + T6030_DART_704);
+		apple_sleep_dart_write_log(t6031.dart_aop_mediated, t6031.dart_aop_104_saved,
+					   t6031.dart_aop, T6030_DART_ERROR_MASK, &t6031.dart_log);
+		apple_sleep_dart_write_log(t6031.dart_aop_mediated, t6031.dart_aop_704_saved,
+					   t6031.dart_aop, T6030_DART_704, &t6031.dart_log);
 		t6031.dart_aop_staged = false;
 	}
 	if (t6031.pmgr54_staged && t6031.pmgr54) {
@@ -2195,10 +2211,13 @@ static void t6031_sleep_undo_regs(struct apple_sleep *s)
 		t6031.macos_on_staged = false;
 	}
 	if (t6031.dart_sep_staged && t6031.dart_sep) {
-		writel(t6031.dart_sep_err_mask_saved, t6031.dart_sep + T6030_DART_ERROR_MASK);
-		writel(t6031.dart_sep_704_saved, t6031.dart_sep + T6030_DART_704);
+		apple_sleep_dart_write_log(t6031.dart_sep_mediated, t6031.dart_sep_err_mask_saved,
+					   t6031.dart_sep, T6030_DART_ERROR_MASK, &t6031.dart_log);
+		apple_sleep_dart_write_log(t6031.dart_sep_mediated, t6031.dart_sep_704_saved,
+					   t6031.dart_sep, T6030_DART_704, &t6031.dart_log);
 		t6031.dart_sep_staged = false;
 	}
+	apple_sleep_dart_report_refusals(s->dev, "t6031", &t6031.dart_log);
 	t6031_perf_up();
 	if (t6031.sep_staged) {
 		writel(t6031.ps_sep_saved, sleep_region_reg(s, T6031_PS_SEP));
@@ -2374,13 +2393,18 @@ static void t6031_sleep_after_early(struct apple_sleep *s)
 		t6031.dart_sio_104_saved = readl(d + T6030_DART_ERROR_MASK);
 		t6031.dart_sio_704_saved = readl(d + T6030_DART_704);
 		t6031.dart_sio_staged = true;
-		writel(0xffffffff, d + T6030_DART_ERROR_MASK);
-		writel(readl(d + T6030_DART_ERROR) | 0x10200000, d + T6030_DART_ERROR);
-		writel(0xffffffff, d + T6030_DART_704);
-		writel(1, d + 0xc20);
-		writel(2, d + 0xc20);
-		writel(4, d + 0xc20);
-		writel(0x2000, d + 0x080);
+		apple_sleep_dart_write_log(t6031.dart_sio_mediated, 0xffffffff, d,
+					   T6030_DART_ERROR_MASK, &t6031.dart_log);
+		apple_sleep_dart_write_log(t6031.dart_sio_mediated,
+					   readl(d + T6030_DART_ERROR) | 0x10200000, d,
+					   T6030_DART_ERROR, &t6031.dart_log);
+		apple_sleep_dart_write_log(t6031.dart_sio_mediated, 0xffffffff, d,
+					   T6030_DART_704, &t6031.dart_log);
+		apple_sleep_dart_write_log(t6031.dart_sio_mediated, 1, d, 0xc20, &t6031.dart_log);
+		apple_sleep_dart_write_log(t6031.dart_sio_mediated, 2, d, 0xc20, &t6031.dart_log);
+		apple_sleep_dart_write_log(t6031.dart_sio_mediated, 4, d, 0xc20, &t6031.dart_log);
+		apple_sleep_dart_write_log(t6031.dart_sio_mediated, 0x2000, d, 0x080,
+					   &t6031.dart_log);
 	}
 }
 
@@ -2417,11 +2441,14 @@ static void t6031_mtp_dart_quiet(void)
 
 	if (!d)
 		return;
-	writel(0xffffffff, d + T6030_DART_ERROR_MASK);
+	apple_sleep_dart_write_log(t6031.mtp_dart_mediated, 0xffffffff, d,
+				   T6030_DART_ERROR_MASK, &t6031.dart_log);
 	readl(d + T6030_DART_ERROR_MASK);
 	readl(d + T6030_DART_ERROR);
-	writel(T6030_DART_MTP_ERROR_CLEAR, d + T6030_DART_ERROR);
-	writel(0xffffffff, d + T6030_DART_704);
+	apple_sleep_dart_write_log(t6031.mtp_dart_mediated, T6030_DART_MTP_ERROR_CLEAR, d,
+				   T6030_DART_ERROR, &t6031.dart_log);
+	apple_sleep_dart_write_log(t6031.mtp_dart_mediated, 0xffffffff, d,
+				   T6030_DART_704, &t6031.dart_log);
 	readl(d + T6030_DART_704);
 }
 
@@ -2438,12 +2465,16 @@ static int t6031_sleep_commit_notice(struct apple_sleep *s)
 		t6031.dart_pmp_104_saved = readl(d + T6030_DART_ERROR_MASK);
 		t6031.dart_pmp_704_saved = readl(d + T6030_DART_704);
 		t6031.dart_pmp_staged = true;
-		writel(0xffffffff, d + T6030_DART_ERROR_MASK);
-		writel(0x00c00000, d + T6030_DART_ERROR);
-		writel(0xffffffff, d + T6030_DART_704);
-		writel(1, d + 0xc20);
-		writel(2, d + 0xc20);
-		writel(0x2000, d + 0x080);
+		apple_sleep_dart_write_log(t6031.dart_pmp_mediated, 0xffffffff, d,
+					   T6030_DART_ERROR_MASK, &t6031.dart_log);
+		apple_sleep_dart_write_log(t6031.dart_pmp_mediated, 0x00c00000, d,
+					   T6030_DART_ERROR, &t6031.dart_log);
+		apple_sleep_dart_write_log(t6031.dart_pmp_mediated, 0xffffffff, d,
+					   T6030_DART_704, &t6031.dart_log);
+		apple_sleep_dart_write_log(t6031.dart_pmp_mediated, 1, d, 0xc20, &t6031.dart_log);
+		apple_sleep_dart_write_log(t6031.dart_pmp_mediated, 2, d, 0xc20, &t6031.dart_log);
+		apple_sleep_dart_write_log(t6031.dart_pmp_mediated, 0x2000, d, 0x080,
+					   &t6031.dart_log);
 	}
 	ret = apple_sleep_smc_commit_notice(s);
 	if (ret)
@@ -2458,9 +2489,13 @@ static int t6031_sleep_commit_notice(struct apple_sleep *s)
 		t6031.dart_aop_104_saved = readl(d + T6030_DART_ERROR_MASK);
 		t6031.dart_aop_704_saved = readl(d + T6030_DART_704);
 		t6031.dart_aop_staged = true;
-		writel(0xffffffff, d + T6030_DART_ERROR_MASK);
-		writel(readl(d + T6030_DART_ERROR) | 0x10200000, d + T6030_DART_ERROR);
-		writel(0xffffffff, d + T6030_DART_704);
+		apple_sleep_dart_write_log(t6031.dart_aop_mediated, 0xffffffff, d,
+					   T6030_DART_ERROR_MASK, &t6031.dart_log);
+		apple_sleep_dart_write_log(t6031.dart_aop_mediated,
+					   readl(d + T6030_DART_ERROR) | 0x10200000, d,
+					   T6030_DART_ERROR, &t6031.dart_log);
+		apple_sleep_dart_write_log(t6031.dart_aop_mediated, 0xffffffff, d,
+					   T6030_DART_704, &t6031.dart_log);
 	}
 	/* Debug link cut ran before slpw and SMC outbox drain in macsmc suspend_noirq. */
 	return 0;
@@ -3087,19 +3122,23 @@ static void t6031_sleep_wake(struct apple_sleep *s)
 	}
 	if (t6031.dart_pmp_staged && t6031.dart_pmp0) {
 		if (sleep_ps_on(s, T6031_PS_PMP)) {
-			writel(t6031.dart_pmp_104_saved,
-			       t6031.dart_pmp0 + T6030_DART_ERROR_MASK);
-			writel(t6031.dart_pmp_704_saved,
-			       t6031.dart_pmp0 + T6030_DART_704);
+			apple_sleep_dart_write_log(t6031.dart_pmp_mediated,
+						   t6031.dart_pmp_104_saved, t6031.dart_pmp0,
+						   T6030_DART_ERROR_MASK, &t6031.dart_log);
+			apple_sleep_dart_write_log(t6031.dart_pmp_mediated,
+						   t6031.dart_pmp_704_saved, t6031.dart_pmp0,
+						   T6030_DART_704, &t6031.dart_log);
 		}
 		t6031.dart_pmp_staged = false;
 	}
 	if (t6031.dart_sio_staged && t6031.dart_sio) {
 		if (sleep_ps_on(s, T6031_PS_SIO)) {
-			writel(t6031.dart_sio_104_saved,
-			       t6031.dart_sio + T6030_DART_ERROR_MASK);
-			writel(t6031.dart_sio_704_saved,
-			       t6031.dart_sio + T6030_DART_704);
+			apple_sleep_dart_write_log(t6031.dart_sio_mediated,
+						   t6031.dart_sio_104_saved, t6031.dart_sio,
+						   T6030_DART_ERROR_MASK, &t6031.dart_log);
+			apple_sleep_dart_write_log(t6031.dart_sio_mediated,
+						   t6031.dart_sio_704_saved, t6031.dart_sio,
+						   T6030_DART_704, &t6031.dart_log);
 		}
 		t6031.dart_sio_staged = false;
 	}
@@ -3110,10 +3149,10 @@ static void t6031_sleep_wake(struct apple_sleep *s)
 		t6031.sio_mbox_staged = false;
 	}
 	if (t6031.dart_aop_staged && t6031.dart_aop) {
-		writel(t6031.dart_aop_104_saved,
-		       t6031.dart_aop + T6030_DART_ERROR_MASK);
-		writel(t6031.dart_aop_704_saved,
-		       t6031.dart_aop + T6030_DART_704);
+		apple_sleep_dart_write_log(t6031.dart_aop_mediated, t6031.dart_aop_104_saved,
+					   t6031.dart_aop, T6030_DART_ERROR_MASK, &t6031.dart_log);
+		apple_sleep_dart_write_log(t6031.dart_aop_mediated, t6031.dart_aop_704_saved,
+					   t6031.dart_aop, T6030_DART_704, &t6031.dart_log);
 		t6031.dart_aop_staged = false;
 	}
 	/* Keep ptd_ctrl matching boot state; do not set CFG0/CFG1/SET2. */
@@ -3216,6 +3255,7 @@ static void t6031_sleep_pmu_wake(struct apple_sleep *s)
 
 static void t6031_sleep_finish(struct apple_sleep *s)
 {
+	apple_sleep_dart_report_refusals(s->dev, "t6031", &t6031.dart_log);
 	if (s->region)
 		s->region->attempt_active = false;
 }

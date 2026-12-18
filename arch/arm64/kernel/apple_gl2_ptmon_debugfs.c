@@ -223,13 +223,21 @@ static int ptmon_info_show(struct seq_file *m, void *v)
 				   br->mon_err, br->mon_op,
 				   ptmon_op_name_for_code(br->mon_op),
 				   br->mon_arg0, br->mon_arg1);
-		if (br->has_adopt_diag)
-			seq_printf(m, "refused.adopt: reason=%u(%s) level=%u rule=%u pa=%#llx va=%#llx insn=%#08x pte=%#llx\n",
-				   br->adopt_reason,
-				   apple_gl2_ptmon_adopt_reason_name(br->adopt_reason),
-				   br->adopt_level, br->adopt_rule,
-				   br->adopt_pa, br->adopt_va,
-				   br->adopt_insn, br->adopt_pte);
+		if (br->has_adopt_diag) {
+			if (br->adopt_reason == GL2_PT_ADOPT_REASON_DMA)
+				seq_printf(m, "refused.adopt: reason=%u(dma) subcode=%u iommu_pa=%#llx pd_count=%u pd_states=%#010x\n",
+					   br->adopt_reason, br->adopt_rule,
+					   br->adopt_pa,
+					   (u32)((br->adopt_va >> 32) & 0xFFU),
+					   (u32)(br->adopt_va & 0xFFFFFFFFU));
+			else
+				seq_printf(m, "refused.adopt: reason=%u(%s) level=%u rule=%u pa=%#llx va=%#llx insn=%#08x pte=%#llx\n",
+					   br->adopt_reason,
+					   apple_gl2_ptmon_adopt_reason_name(br->adopt_reason),
+					   br->adopt_level, br->adopt_rule,
+					   br->adopt_pa, br->adopt_va,
+					   br->adopt_insn, br->adopt_pte);
+		}
 	}
 	seq_printf(m, "mode: %s (%u)\n", ptmon_mode_str(mode), mode);
 	seq_printf(m, "abi_version: %u.%u (%#08x)\n",
@@ -300,6 +308,7 @@ static int ptmon_kernel_stats_show(struct seq_file *m, void *v)
 
 	seq_printf(m, "total_calls: %llu\n", total.total_calls);
 	seq_printf(m, "total_errors: %llu\n", total.total_errors);
+	seq_printf(m, "dma_eagain_retries: %llu\n", total.dma_eagain_retries);
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
 	seq_printf(m, "cntfrq_hz: %u\n", freq);
 	seq_printf(m, "total_time_us: %llu\n",
@@ -812,6 +821,121 @@ static int ptmon_write_entry_sites_show(struct seq_file *m, void *v)
 DEFINE_SHOW_ATTRIBUTE(ptmon_write_entry_sites);
 #endif
 
+static const char *ptmon_dma_reason_str(u8 reason)
+{
+	switch (reason) {
+	case GL2_DMA_INV_REASON_MEDIATED:
+		return "mediated";
+	case GL2_DMA_INV_REASON_MEDIATED_QUIESCED:
+		return "quiesced";
+	case GL2_DMA_INV_REASON_UNMED_COMPAT:
+		return "compat";
+	case GL2_DMA_INV_REASON_UNMED_GEOMETRY:
+		return "geometry";
+	case GL2_DMA_INV_REASON_UNMED_DT_PROP:
+		return "dt-prop";
+	case GL2_DMA_INV_REASON_UNMED_CONSUMER:
+		return "exempt-consumer";
+	case GL2_DMA_INV_REASON_UNMED_LOCKED:
+		return "hw-locked";
+	case GL2_DMA_INV_REASON_UNMED_LIVE_USB:
+		return "live-usb";
+	case GL2_DMA_INV_REASON_UNMED_POWER_FAIL:
+		return "power-fail";
+	case GL2_DMA_INV_REASON_UNMED_FAULT:
+		return "fault";
+	case GL2_DMA_INV_REASON_UNMED_LOCKED_CLAIM:
+		return "hw-locked-claim";
+	default:
+		return "unknown";
+	}
+}
+
+static int ptmon_dma_inv_show(struct seq_file *m, void *v)
+{
+	const struct gl2_pt_dma_inv_view *iv = apple_gl2_ptmon_dma_inv();
+	u32 cnt, i;
+
+	if (!iv || READ_ONCE(iv->magic) != GL2_PT_DMA_INV_MAGIC) {
+		u32 bad_ver = apple_gl2_ptmon_dma_inv_bad_version();
+
+		if (bad_ver)
+			seq_printf(m, "unsupported version=%u (expected %u)\n",
+				   bad_ver, GL2_PT_DMA_INV_VERSION);
+		else
+			seq_puts(m, "unavailable\n");
+		return 0;
+	}
+	if (READ_ONCE(iv->version) != GL2_PT_DMA_INV_VERSION) {
+		seq_printf(m, "unsupported version=%u (expected %u)\n",
+			   READ_ONCE(iv->version), GL2_PT_DMA_INV_VERSION);
+		return 0;
+	}
+
+	cnt = min_t(u32, READ_ONCE(iv->count), GL2_PT_DMA_INV_MAX_ENTRIES);
+	seq_printf(m, "count=%u version=%u tunables=%u overflow=%u\n",
+		   cnt, READ_ONCE(iv->version),
+		   READ_ONCE(iv->tunable_total),
+		   READ_ONCE(iv->tunable_overflow));
+	seq_puts(m, "idx kind pa         size     flags state mode       reason          tun pflags pre_ps pd\n");
+
+	for (i = 0; i < cnt; i++) {
+		const struct gl2_pt_dma_inv_entry *e = &iv->entries[i];
+		/* Pairs with release store after updating reason in GL2. */
+		u16 st = smp_load_acquire(&e->state);
+		u8 rsn = READ_ONCE(e->reason);
+		u8 pf = READ_ONCE(e->probe_flags);
+		u8 pps = READ_ONCE(e->pre_ps);
+		u8 pdc = READ_ONCE(e->pd_count);
+		const char *kind = (e->kind == GL2_DMA_INV_KIND_SART) ? "sart" : "dart";
+		const char *mode = (st & GL2_DMA_INV_S_UNMEDIATED) ? "unmediated" :
+				   (st & GL2_DMA_INV_S_FAULTED) ? "faulted" :
+				   (st & GL2_DMA_INV_S_READY) ? "mediated*" : "mediated";
+		char ps_str[8];
+
+		if (pps == GL2_DMA_PRE_PS_NONE || pdc == 0)
+			strscpy(ps_str, "none", sizeof(ps_str));
+		else if ((pps & 0xFU) == (pps >> 4))
+			snprintf(ps_str, sizeof(ps_str), "0x%x", pps & 0xFU);
+		else
+			snprintf(ps_str, sizeof(ps_str), "0x%x..%x",
+				 pps & 0xFU, pps >> 4);
+
+		seq_printf(m, "%3u %-4s 0x%08llx 0x%06x 0x%03x 0x%03x %-10s %-15s(%u) %3u 0x%02x   %-6s %u\n",
+			   i, kind, (unsigned long long)e->pa_base, e->size,
+			   e->flags, st, mode, ptmon_dma_reason_str(rsn),
+			   (unsigned int)rsn, (unsigned int)e->tun_count,
+			   (unsigned int)pf, ps_str, (unsigned int)pdc);
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(ptmon_dma_inv);
+
+static int ptmon_dma_leaf_show(struct seq_file *m, void *v)
+{
+	const struct gl2_pt_dma_leaf_view *lv = apple_gl2_ptmon_dma_leaf();
+	u32 cnt, i;
+
+	if (!lv || READ_ONCE(lv->magic) != GL2_PT_DMA_LEAF_MAGIC) {
+		seq_puts(m, "unavailable\n");
+		return 0;
+	}
+	if (READ_ONCE(lv->version) != GL2_PT_DMA_LEAF_VERSION) {
+		seq_printf(m, "unsupported version=%u (expected %u)\n",
+			   READ_ONCE(lv->version), GL2_PT_DMA_LEAF_VERSION);
+		return 0;
+	}
+
+	cnt = min_t(u32, READ_ONCE(lv->count), GL2_PT_DMA_LEAF_MAX_ENTRIES);
+	seq_printf(m, "count=%u version=%u\n", cnt, READ_ONCE(lv->version));
+	for (i = 0; i < cnt; i++)
+		seq_printf(m, "%3u 0x%010llx+0x%llx\n", i,
+			   (unsigned long long)lv->entries[i].pa_base,
+			   (unsigned long long)lv->entries[i].size);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(ptmon_dma_leaf);
+
 static int __init apple_gl2_ptmon_debugfs_init(void)
 {
 	struct dentry *dir;
@@ -833,6 +957,10 @@ static int __init apple_gl2_ptmon_debugfs_init(void)
 			    &ptmon_pgtable_stats_fops);
 	debugfs_create_file("sleep_stats", 0444, dir, NULL,
 			    &ptmon_sleep_stats_fops);
+	debugfs_create_file("dma_inventory", 0444, dir, NULL,
+			    &ptmon_dma_inv_fops);
+	debugfs_create_file("dma_leaf_mmio", 0444, dir, NULL,
+			    &ptmon_dma_leaf_fops);
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
 	debugfs_create_file("arm", 0200, dir, NULL, &ptmon_arm_fops);
 	debugfs_create_file("reset_stats", 0200, dir, NULL,

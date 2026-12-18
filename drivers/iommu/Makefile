@@ -35,6 +35,7 @@ obj-$(CONFIG_VIRTIO_IOMMU) += virtio-iommu.o
 obj-$(CONFIG_IOMMU_SVA) += iommu-sva.o
 obj-$(CONFIG_IOMMU_IOPF) += io-pgfault.o
 obj-$(CONFIG_SPRD_IOMMU) += sprd-iommu.o
+obj-$(CONFIG_APPLE_GL2_DMA_MEDIATION) += apple-gl2-dma-ops.o
 obj-$(CONFIG_APPLE_DART) += apple-dart.o
 obj-$(CONFIG_APPLE_DART_KUNIT_TEST) += apple_dart_ave_text_test.dtbo.o
 obj-$(CONFIG_VSI_IOMMU) += vsi-iommu.o

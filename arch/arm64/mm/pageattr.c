@@ -307,6 +307,62 @@ int set_direct_map_default_noflush(struct page *page)
 				 PAGE_SIZE, set_mask, clear_mask, NULL);
 }
 
+static int set_direct_map_prot_range(unsigned long addr, size_t size,
+				     pgprot_t set_mask, pgprot_t clear_mask)
+{
+	struct page_change_data data = {
+		.set_mask	= set_mask,
+		.clear_mask	= clear_mask,
+	};
+	int ret;
+
+	if (!size || !PAGE_ALIGNED(addr) || !PAGE_ALIGNED(size) ||
+	    !__is_lm_address(addr) || !__is_lm_address(addr + size - 1))
+		return -EINVAL;
+
+	if (!can_set_direct_map())
+		return -EOPNOTSUPP;
+
+	/*
+	 * split_kernel_leaf_mapping() returns 0 immediately without sleeping
+	 * when the linear map is already PTE-granular, and only takes a mutex
+	 * on BBML3 systems. Skip splitting in atomic context so callers under
+	 * a spinlock never sleep; walk_kernel_page_table_range_lockless() will
+	 * still succeed on PTE-mapped ranges and return -EINVAL on unsplit blocks.
+	 */
+	if (!in_atomic() && !irqs_disabled()) {
+		ret = split_kernel_leaf_mapping(addr, addr + size);
+		if (ret)
+			return ret;
+	}
+
+	lazy_mmu_mode_enable();
+	ret = walk_kernel_page_table_range_lockless(addr, addr + size,
+						    &pageattr_ops, NULL, &data);
+	lazy_mmu_mode_disable();
+	if (ret)
+		return ret;
+
+	flush_tlb_kernel_range(addr, addr + size);
+	return 0;
+}
+
+int set_direct_map_ro_range(unsigned long addr, size_t size)
+{
+	return set_direct_map_prot_range(addr, size,
+					 __pgprot(PTE_RDONLY),
+					 __pgprot(PTE_WRITE | PTE_DBM));
+}
+EXPORT_SYMBOL_GPL(set_direct_map_ro_range);
+
+int set_direct_map_rw_range(unsigned long addr, size_t size)
+{
+	return set_direct_map_prot_range(addr, size,
+					 __pgprot(PTE_WRITE | PTE_DBM),
+					 __pgprot(PTE_RDONLY));
+}
+EXPORT_SYMBOL_GPL(set_direct_map_rw_range);
+
 static int __set_memory_enc_dec(unsigned long addr,
 				int numpages,
 				bool encrypt)

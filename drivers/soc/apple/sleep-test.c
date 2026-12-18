@@ -2445,6 +2445,285 @@ static void apple_sleep_test_engine_reset_power(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fake_ps[0], 0x0000000fU);
 }
 
+#ifdef CONFIG_APPLE_GL2_DMA_MEDIATION
+struct sleep_gl2_mock {
+	void __iomem *base;
+	unsigned int writes;
+	unsigned int tlb_writes;
+	bool eagain_once;
+	int inject_err;
+	phys_addr_t med_pa;
+	size_t med_size;
+};
+
+static struct sleep_gl2_mock *sleep_gl2_active_mock;
+
+static int sleep_mock_retype_pt(phys_addr_t pa, u32 l, bool r, bool d2) { return 0; }
+static int sleep_mock_untype_pt(phys_addr_t pa) { return 0; }
+static int sleep_mock_write_entry(phys_addr_t pa, u32 i, u64 p, u32 l, bool a) { return 0; }
+static int sleep_mock_cmpxchg_entry(phys_addr_t pa, u32 i, u64 o, u64 n, u32 l, bool a, u64 *out)
+{
+	return 0;
+}
+
+static int sleep_mock_write_range(phys_addr_t pa, u32 s, u32 c, u64 f, u64 st, bool cl, bool a,
+				  u64 *fi)
+{
+	return 0;
+}
+
+static int sleep_mock_register_mmio(phys_addr_t pa, size_t sz, u32 f) { return 0; }
+static int sleep_mock_check_pa(phys_addr_t pa, size_t sz) { return 0; }
+
+static bool sleep_mock_mmio_is_mediated(phys_addr_t pa, size_t sz)
+{
+	struct sleep_gl2_mock *m = sleep_gl2_active_mock;
+
+	return m && m->med_size && pa >= m->med_pa &&
+	       pa - m->med_pa < m->med_size && sz <= m->med_size - (pa - m->med_pa);
+}
+
+static int sleep_mock_dart_write_mmio32(void __iomem *addr, u32 val)
+{
+	struct sleep_gl2_mock *m = sleep_gl2_active_mock;
+
+	if (!m)
+		return -EINVAL;
+	m->writes++;
+	if (addr == m->base + T6050_DART_TLB_CMD) {
+		m->tlb_writes++;
+		if (m->eagain_once) {
+			m->eagain_once = false;
+			writel(0, addr);
+			return -EAGAIN;
+		}
+	}
+	if (m->inject_err)
+		return m->inject_err;
+	writel(val, addr);
+	return 0;
+}
+
+static const struct apple_gl2_dma_ops sleep_mock_gl2_ops = {
+	.dart_retype_pt		= sleep_mock_retype_pt,
+	.dart_untype_pt		= sleep_mock_untype_pt,
+	.dart_write_entry	= sleep_mock_write_entry,
+	.dart_cmpxchg_entry	= sleep_mock_cmpxchg_entry,
+	.dart_write_range	= sleep_mock_write_range,
+	.dart_register_mmio	= sleep_mock_register_mmio,
+	.dart_write_mmio32	= sleep_mock_dart_write_mmio32,
+	.sart_register_mmio	= sleep_mock_register_mmio,
+	.sart_write_mmio32	= sleep_mock_dart_write_mmio32,
+	.dma_check_pa		= sleep_mock_check_pa,
+	.mmio_is_mediated	= sleep_mock_mmio_is_mediated,
+};
+
+static void sleep_mock_gl2_unregister(void *data)
+{
+	apple_gl2_dma_ops_unregister(&sleep_mock_gl2_ops);
+	sleep_gl2_active_mock = NULL;
+}
+
+static void apple_sleep_test_t6050_dart_mediation(struct kunit *test)
+{
+	struct apple_sleep *s;
+	struct apple_sleep_region_state *r;
+	void *regs;
+	struct sleep_gl2_mock mock = {
+		.med_pa = 0x2841a0000ULL,
+		.med_size = 0xc000,
+	};
+
+	if (apple_gl2_dma_dart_active() || apple_gl2_dma_sart_active())
+		kunit_skip(test, "live GL2 DMA mediation active");
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
+	regs = kunit_kzalloc(test, 0x5000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	s->region = r;
+	r->dart[T6050_DART_PMP0] = (__force void __iomem *)regs;
+	mock.base = r->dart[T6050_DART_PMP0];
+
+	sleep_gl2_active_mock = &mock;
+	KUNIT_ASSERT_EQ(test, apple_gl2_dma_ops_register(&sleep_mock_gl2_ops, true, false), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sleep_mock_gl2_unregister, NULL), 0);
+
+	KUNIT_EXPECT_TRUE(test, apple_gl2_dma_mmio_is_mediated(0x2841a0000ULL, 0xc000));
+	KUNIT_EXPECT_FALSE(test, apple_gl2_dma_mmio_is_mediated(0x48a340000ULL, 0x20000));
+
+	/* Unmediated DART writes directly without calling the mediator. */
+	r->dart_mediated[T6050_DART_PMP0] = false;
+	writel(BIT(2), r->dart[T6050_DART_PMP0] + T6050_DART_ENABLE);
+	t6050_sleep_dart_stop(s, T6050_DART_PMP0);
+	KUNIT_EXPECT_EQ(test, mock.writes, 0U);
+	KUNIT_EXPECT_EQ(test, readl(r->dart[T6050_DART_PMP0] + T6050_DART_ERROR_MASK), U32_MAX);
+	KUNIT_EXPECT_EQ(test, readl(r->dart[T6050_DART_PMP0] + T6050_DART_TLB_CMD),
+			(u32)T6050_DART_TLB_FLUSH);
+	KUNIT_EXPECT_EQ(test, r->dart_refused, 0U);
+	KUNIT_EXPECT_EQ(test, r->dart_done, (u32)BIT(T6050_DART_PMP0));
+
+	/* Mediated DART routes writes through the mediator and retries TLB -EAGAIN once. */
+	memset(regs, 0, 0x5000);
+	r->dart_mediated[T6050_DART_PMP0] = true;
+	r->dart_done = 0;
+	r->dart_refused = 0;
+	r->dart_timeouts = 0;
+	mock.writes = 0;
+	mock.tlb_writes = 0;
+	mock.eagain_once = true;
+	writel(BIT(2), r->dart[T6050_DART_PMP0] + T6050_DART_ENABLE);
+	t6050_sleep_dart_stop(s, T6050_DART_PMP0);
+	KUNIT_EXPECT_FALSE(test, mock.eagain_once);
+	KUNIT_EXPECT_EQ(test, mock.tlb_writes, 2U);
+	KUNIT_EXPECT_EQ(test, mock.writes, 6U); /* mask, exc, status, disable(sid2), tlb x2 */
+	KUNIT_EXPECT_EQ(test, r->dart_refused, 0U);
+	KUNIT_EXPECT_EQ(test, r->dart_done, (u32)BIT(T6050_DART_PMP0));
+
+	/* Refusal records dart_refused and leaves dart_done clear. */
+	r->dart_done = 0;
+	r->dart_refused = 0;
+	mock.inject_err = -EACCES;
+	t6050_sleep_dart_stop(s, T6050_DART_PMP0);
+	KUNIT_EXPECT_EQ(test, r->dart_refused, (u32)BIT(T6050_DART_PMP0));
+	KUNIT_EXPECT_EQ(test, r->dart_refuse_err[T6050_DART_PMP0], -EACCES);
+	KUNIT_EXPECT_EQ(test, r->dart_done, 0U);
+}
+
+static void apple_sleep_test_dart_mediation_shared(struct kunit *test)
+{
+	struct apple_sleep *s;
+	void *regs;
+	void __iomem *base;
+	struct apple_sleep_dart_log log = {};
+	struct sleep_gl2_mock mock = {
+		.med_pa = 0x39b004000ULL,
+		.med_size = 0x4000,
+	};
+	static const struct t6030_quiesce_write q30[] = {
+		{ T6030_QBLK_PCIE_DART0, 0x104, U32_MAX, 0 },
+		{ T6030_QBLK_PCIE_DART0, 0x80, 0x10f, 0 },
+		{ T6030_QBLK_PCIE_DART0, 0x80, 0x2000, 0 },
+	};
+	static const struct t6031_quiesce_write q31[] = {
+		{ T6031_QBLK_PCIE_DART1, 0x704, U32_MAX, 0 },
+		{ T6031_QBLK_PCIE_DART1, 0x80, 0x2000, 0 },
+	};
+	unsigned int i;
+
+	if (apple_gl2_dma_dart_active() || apple_gl2_dma_sart_active())
+		kunit_skip(test, "live GL2 DMA mediation active");
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	regs = kunit_kzalloc(test, 0x1000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	base = (__force void __iomem *)regs;
+	mock.base = base;
+
+	sleep_gl2_active_mock = &mock;
+	KUNIT_ASSERT_EQ(test, apple_gl2_dma_ops_register(&sleep_mock_gl2_ops, true, false), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sleep_mock_gl2_unregister, NULL), 0);
+
+	/* Sub-page 4-byte T6000 sio_stop_pa[2] inside sio_dart_0 is reported mediated. */
+	KUNIT_EXPECT_TRUE(test, apple_sleep_dart_is_mediated(t6000_sio_stop_pa[2], 4));
+	KUNIT_EXPECT_FALSE(test, apple_sleep_dart_is_mediated(t6000_sio_stop_pa[0], 4));
+
+	/* T6030 quiesce, SEP before_enclave, and MTP quiet route mediated writes + TLB retry. */
+	memset(&t6030, 0, sizeof(t6030));
+	t6030.qblk[T6030_QBLK_PCIE_DART0] = base;
+	t6030.qblk_mediated[T6030_QBLK_PCIE_DART0] = true;
+	t6030.dart_sep = base;
+	t6030.dart_sep_mediated = true;
+	t6030.mtp_dart = base;
+	t6030.mtp_dart_mediated = true;
+	mock.eagain_once = true;
+	t6030_quiesce_run(q30, ARRAY_SIZE(q30), NULL);
+	KUNIT_EXPECT_FALSE(test, mock.eagain_once);
+	KUNIT_EXPECT_EQ(test, mock.tlb_writes, 3U); /* 0x10f retried + 0x2000 */
+	KUNIT_EXPECT_EQ(test, t6030.dart_log.refused, 0U);
+	t6030_sleep_before_enclave(s);
+	t6030_mtp_dart_quiet();
+	KUNIT_EXPECT_EQ(test, mock.writes, 10U); /* 4 quiesce + 3 sep + 3 mtp */
+	memset(&t6030, 0, sizeof(t6030));
+
+	/* T6031 quiesce, SEP before_enclave, and MTP quiet route mediated writes. */
+	memset(&t6031, 0, sizeof(t6031));
+	mock.writes = 0;
+	mock.tlb_writes = 0;
+	t6031.qblk[T6031_QBLK_PCIE_DART1] = base;
+	t6031.qblk_mediated[T6031_QBLK_PCIE_DART1] = true;
+	t6031.dart_sep = base;
+	t6031.dart_sep_mediated = true;
+	t6031.mtp_dart = base;
+	t6031.mtp_dart_mediated = true;
+	t6031_quiesce_run(q31, ARRAY_SIZE(q31));
+	t6031_sleep_before_enclave(s);
+	t6031_mtp_dart_quiet();
+	KUNIT_EXPECT_EQ(test, mock.tlb_writes, 1U);
+	KUNIT_EXPECT_EQ(test, mock.writes, 8U); /* 2 quiesce + 3 sep + 3 mtp */
+	KUNIT_EXPECT_EQ(test, t6031.dart_log.refused, 0U);
+
+	/* Every T6030/T6031 quiesce DART block respects qblk_mediated. */
+	{
+		static const u8 blks30[] = {
+			T6030_QBLK_PCIE_DART0, T6030_QBLK_PCIE_DART1,
+			T6030_QBLK_DISP_DART0, T6030_QBLK_DISP_DART1,
+			T6030_QBLK_DISP_DART2,
+		};
+		static const u8 blks31[] = {
+			T6031_QBLK_PCIE_DART0, T6031_QBLK_PCIE_DART1,
+		};
+
+		for (i = 0; i < ARRAY_SIZE(blks30); i++) {
+			struct t6030_quiesce_write w = { blks30[i], 0x104, 0x55, 0 };
+
+			mock.writes = 0;
+			t6030.qblk[blks30[i]] = base;
+			t6030.qblk_mediated[blks30[i]] = true;
+			t6030_quiesce_run(&w, 1, NULL);
+			KUNIT_EXPECT_EQ(test, mock.writes, 1U);
+		}
+		memset(&t6030, 0, sizeof(t6030));
+		for (i = 0; i < ARRAY_SIZE(blks31); i++) {
+			struct t6031_quiesce_write w = { blks31[i], 0x104, 0x55, 0 };
+
+			mock.writes = 0;
+			t6031.qblk[blks31[i]] = base;
+			t6031.qblk_mediated[blks31[i]] = true;
+			t6031_quiesce_run(&w, 1);
+			KUNIT_EXPECT_EQ(test, mock.writes, 1U);
+		}
+		memset(&t6031, 0, sizeof(t6031));
+	}
+
+	/* Refusal log records count + first error and clears on report. */
+	mock.inject_err = -EPERM;
+	KUNIT_EXPECT_EQ(test, apple_sleep_dart_write_log(true, 1, base, 0x104, &log), -EPERM);
+	mock.inject_err = -EACCES;
+	KUNIT_EXPECT_EQ(test, apple_sleep_dart_write_log(true, 1, base, 0x104, &log), -EACCES);
+	KUNIT_EXPECT_EQ(test, log.refused, 2U);
+	KUNIT_EXPECT_EQ(test, log.first_err, -EPERM);
+	apple_sleep_dart_report_refusals(NULL, "test", &log);
+	KUNIT_EXPECT_EQ(test, log.refused, 0U);
+	KUNIT_EXPECT_EQ(test, log.first_err, 0);
+
+	/* SART-only degraded mode: mediated write returns -EOPNOTSUPP with no raw write. */
+	apple_gl2_dma_ops_unregister(&sleep_mock_gl2_ops);
+	KUNIT_ASSERT_EQ(test, apple_gl2_dma_ops_register(&sleep_mock_gl2_ops, false, true), 0);
+	mock.writes = 0;
+	mock.inject_err = 0;
+	writel(0x12345678, base + 0x104);
+	KUNIT_EXPECT_EQ(test, apple_sleep_dart_writel(true, 0xdeadbeef, base + 0x104), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, mock.writes, 0U);
+	KUNIT_EXPECT_EQ(test, readl(base + 0x104), 0x12345678U);
+	KUNIT_EXPECT_EQ(test, apple_sleep_dart_writel(false, 0xdeadbeef, base + 0x104), 0);
+	KUNIT_EXPECT_EQ(test, readl(base + 0x104), 0xdeadbeefU);
+}
+#endif
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t6031_ane),
 	KUNIT_CASE(apple_sleep_test_adt_ps),
@@ -2474,6 +2753,10 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_wdt_handoff),
 	KUNIT_CASE(apple_sleep_test_t6030_spmi_parity),
 	KUNIT_CASE(apple_sleep_test_t6050_spmi_ack),
+#ifdef CONFIG_APPLE_GL2_DMA_MEDIATION
+	KUNIT_CASE(apple_sleep_test_t6050_dart_mediation),
+	KUNIT_CASE(apple_sleep_test_dart_mediation_shared),
+#endif
 	KUNIT_CASE(apple_sleep_test_apcie_slots),
 	KUNIT_CASE(apple_sleep_test_t6040_wdt_span),
 	KUNIT_CASE(apple_sleep_test_slp_ddr_voters),

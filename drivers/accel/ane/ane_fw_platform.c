@@ -16,21 +16,24 @@
 #include "ane_fw_platform.h"
 #include "ane_h16_boot_data.h"
 
+/* T6041 engine is split around the three embedded ANE DARTs. */
 static const char * const ane_h16_reg_names[] = {
 	"engine", "pmgr", "aux-0", "aux-1", "aux-2", "aux-3", "aux-4",
+	"engine-hi",
 };
 
 static const u32 ane_h16_reg_sizes[] = {
-	0x2000000, 0x18000, 0x4000, 0x30000, 0xff4000, 0x2000000, 0x4000,
+	0x1800000, 0x18000, 0x4000, 0x30000, 0xff4000, 0x2000000, 0x4000,
+	0x7b4000,
 };
 
-/* T8132 has no second engine (aux-3); retain the ADT window ordering. */
+/* T8132 has no aux-3; engine is split around the three embedded ANE DARTs. */
 static const char * const ane_t8132_reg_names[] = {
-	"engine", "pmgr", "aux-0", "aux-1", "aux-2", "aux-4",
+	"engine", "pmgr", "aux-0", "aux-1", "aux-2", "aux-4", "engine-hi",
 };
 
 static const u32 ane_t8132_reg_sizes[] = {
-	0x2000000, 0x18000, 0x4000, 0x30000, 0xff4000, 0x4000,
+	0x1800000, 0x18000, 0x4000, 0x30000, 0xff4000, 0x4000, 0x7b4000,
 };
 
 /* T8122 (M3) H15: engine, PMGR and PMGR aux-0 windows from the ADT. */

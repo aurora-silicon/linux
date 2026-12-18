@@ -77,7 +77,7 @@ static __init bool apple_gl2_ptmon_disabled_in_cmdline(const void *fdt,
 const char * __init pi_platform_pgtable_overrides(const void *fdt, int chosen)
 {
 	static const char path[] __initconst = "/firmware/gl2-ptmon";
-	static const char compat[] __initconst = "aurora,gl2-ptmon-v1";
+	static const char compat[] __initconst = "aurora,gl2-ptmon-v2";
 	static const char status_prop[] __initconst = "status";
 	static const char status_okay[] __initconst = "okay";
 	static const char status_ok[] __initconst = "ok";

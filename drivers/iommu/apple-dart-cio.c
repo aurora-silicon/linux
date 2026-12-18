@@ -297,7 +297,8 @@ int apple_dart_cio_off(struct apple_dart_cio *s)
 		 s->saved.common.version, s->saved.streams, s->saved.partitions, s->slice);
 	/* Any later failure needs on(), even if the domain never went off. */
 	s->changed = true;
-	ret = dart_cio_disable(dart->regs, &s->saved);
+	ret = dart_cio_disable(dart->regs, &s->saved,
+			       apple_gl2_dma_dart_active() && !dart->gl2_unmediated);
 	return ret ?: apple_dart_cio_gapf(s, false);
 }
 EXPORT_SYMBOL_GPL(apple_dart_cio_off);
@@ -314,7 +315,8 @@ int apple_dart_cio_on(struct apple_dart_cio *s)
 	ret = apple_dart_cio_gapf(s, true);
 	if (ret)
 		return ret;
-	ret = dart_cio_restore(s->dart->regs, &s->saved);
+	ret = dart_cio_restore(s->dart->regs, &s->saved,
+			       apple_gl2_dma_dart_active() && !s->dart->gl2_unmediated);
 	if (ret) {
 		void __iomem *regs = s->dart->regs;
 		unsigned int tz = 0, tcr = 0, ttbr = 0;

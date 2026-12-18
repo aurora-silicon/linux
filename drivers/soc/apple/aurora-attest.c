@@ -18,12 +18,12 @@
  * monotonic chunk offset, immutable total length, zero trailing padding, and
  * exact three-part bundle framing before reaching userspace.
  *
- * When the device tree carries the "aurora,gl2-ftpm-v1" node (and no SMCCC64
+ * When the device tree carries the "aurora,gl2-ftpm-v2" node (and no SMCCC64
  * monitor node registered first), the driver exposes the resident GL2+SPRR
  * fTPM + Apple SEP DAK backend instead, and direct userspace access to the
  * committed SEP device attestation key on /dev/sep-key (oska(9,2) and
  * oskc2(9,2)) is latched closed for the life of that boot. On a boot whose
- * device tree omits "aurora,gl2-ftpm-v1", the enclave key remains reachable
+ * device tree omits "aurora,gl2-ftpm-v2", the enclave key remains reachable
  * from userspace as before, so an attestation only means something to a
  * verifier that also checks measured boot.
  */

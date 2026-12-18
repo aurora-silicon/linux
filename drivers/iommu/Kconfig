@@ -11,6 +11,15 @@ config IOMMUFD_DRIVER
 	bool
 	default n
 
+config APPLE_GL2_DMA_MEDIATION
+	bool "Apple DART and SART DMA mediation hooks"
+	help
+	  Route Apple DART page-table lifecycle/entry updates and DART/SART
+	  MMIO writes through a static-key-guarded mediation backend.
+
+	  When no backend is registered, the static keys stay disabled and
+	  page-table and MMIO accesses execute directly inline.
+
 menuconfig IOMMU_SUPPORT
 	bool "IOMMU Hardware Support"
 	depends on MMU

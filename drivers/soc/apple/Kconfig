@@ -725,10 +725,10 @@ config APPLE_AURORA_ATTEST
 	  root-only character device (/dev/aurora-attest) for single
 	  fresh-challenge attestation exchanges. Supports both the SMCCC64
 	  EL2 monitor ("aurora,monitor-attest-v1") and the resident GL2+SPRR
-	  fTPM + Apple SEP DAK backend ("aurora,gl2-ftpm-v1").
+	  fTPM + Apple SEP DAK backend ("aurora,gl2-ftpm-v2").
 
 	  No raw signing primitive, caller-chosen digest, or key import is
-	  exposed. When the device tree carries the "aurora,gl2-ftpm-v1"
+	  exposed. When the device tree carries the "aurora,gl2-ftpm-v2"
 	  node, direct userspace access to the committed SEP device
 	  attestation key on /dev/sep-key is latched closed for the life of
 	  that boot. On a boot without that node the enclave key remains

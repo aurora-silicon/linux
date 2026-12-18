@@ -32,6 +32,7 @@
  * T8140's at the same offsets from a SoC base 0x80000000 higher unless noted.
  */
 
+#include <linux/apple_gl2_dma.h>
 #include <linux/bitfield.h>
 #include <linux/bitmap.h>
 #include <linux/bits.h>
@@ -10533,6 +10534,90 @@ static int apple_sleep_alloc_books(struct apple_sleep *s)
 static void apple_sleep_put_node(void *np)
 {
 	of_node_put(np);
+}
+
+#define APPLE_SLEEP_DART_TLB_CMD	0x80
+#define APPLE_SLEEP_DART_TLB_BUSY	BIT(31)
+
+struct apple_sleep_dart_log {
+	u32 refused;
+	int first_err;
+};
+
+static bool apple_sleep_dart_is_mediated(phys_addr_t pa, size_t size)
+{
+	return apple_gl2_dma_mmio_is_mediated(pa, size);
+}
+
+static bool apple_sleep_node_is_mediated(struct device_node *np, int index)
+{
+	struct resource res;
+
+	if (!np || index < 0 || of_address_to_resource(np, index, &res))
+		return false;
+	return apple_sleep_dart_is_mediated(res.start, resource_size(&res));
+}
+
+static int apple_sleep_dart_writel(bool mediated, u32 val, void __iomem *addr)
+{
+	if (mediated) {
+		if (!apple_gl2_dma_dart_active())
+			return -EOPNOTSUPP;
+		return apple_gl2_dma_dart_writel(val, addr);
+	}
+	writel(val, addr);
+	return 0;
+}
+
+static int apple_sleep_dart_tlb_writel(bool mediated, u32 val, void __iomem *cmd,
+				       unsigned int timeout_us, u32 *timeouts)
+{
+	u32 status;
+	int rc;
+
+	rc = apple_sleep_dart_writel(mediated, val, cmd);
+	if (rc == -EAGAIN) {
+		int prc = readl_poll_timeout_atomic(cmd, status,
+						    !(status & APPLE_SLEEP_DART_TLB_BUSY),
+						    1, timeout_us);
+
+		if (prc && timeouts)
+			(*timeouts)++;
+		rc = apple_sleep_dart_writel(mediated, val, cmd);
+	}
+	return rc;
+}
+
+static void apple_sleep_dart_note_refusal(struct apple_sleep_dart_log *log, int rc)
+{
+	if (!rc || !log)
+		return;
+	log->refused++;
+	if (!log->first_err)
+		log->first_err = rc;
+}
+
+static int apple_sleep_dart_write_log(bool mediated, u32 val, void __iomem *base,
+				      u32 off, struct apple_sleep_dart_log *log)
+{
+	int rc = (mediated && off == APPLE_SLEEP_DART_TLB_CMD) ?
+		 apple_sleep_dart_tlb_writel(true, val, base + off, 10000, NULL) :
+		 apple_sleep_dart_writel(mediated, val, base + off);
+
+	apple_sleep_dart_note_refusal(log, rc);
+	return rc;
+}
+
+static void apple_sleep_dart_report_refusals(struct device *dev, const char *tag,
+					     struct apple_sleep_dart_log *log)
+{
+	if (!log || !log->refused)
+		return;
+	if (dev)
+		dev_err(dev, "%s: %u mediated DART write(s) refused (first err=%d)\n",
+			tag, log->refused, log->first_err);
+	log->refused = 0;
+	log->first_err = 0;
 }
 
 #include "sleep-t6050.h"
