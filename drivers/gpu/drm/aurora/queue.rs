@@ -1478,14 +1478,22 @@ const _: () = {
 static LAST_J813_FRAGMENT: AtomicU64 = AtomicU64::new(0);
 
 /// How G17P queues with two render pairs place and order their renders (debugfs `cached_pool`),
-/// so that a trial shows the second pair takes renders and what the pairs wait on each other
-/// for. A wait counts only when the kick it names has not yet retired: one on finished work is
-/// not emitted at all.
+/// so that a trial shows the second pair takes renders, why a render went where it did, and
+/// what the pairs wait on each other for. A wait counts only when the kick it names has not yet
+/// retired: one on finished work is not emitted at all.
 pub(crate) struct G17pPairStats {
     /// Renders published on each pair.
     pub(crate) kicks: [AtomicU64; RENDER_PAIRS_MAX],
     /// Renders of an independent burst placed on the less loaded pair.
     pub(crate) spread: AtomicU64,
+    /// Renders kept on the pair of a live render their attachments overlap, which their prefix
+    /// does not cover.
+    pub(crate) place_overlap: AtomicU64,
+    /// Renders kept on the pair whose in-flight renders their prefix covers entirely
+    /// ([`Queue::g17p_prefix_pair`]): the other pair could not start them any earlier.
+    pub(crate) place_prefix: AtomicU64,
+    /// Renders placed by load alone: no live dependency pins them to a pair.
+    pub(crate) place_load: AtomicU64,
     /// Tiling kicks that waited for the other pair's fragment work, either reason.
     pub(crate) ta_waits: AtomicU64,
     /// Fragment kicks that waited for the other pair's fragment work (fragment prefix).
@@ -1510,6 +1518,9 @@ pub(crate) struct G17pPairStats {
 pub(crate) static G17P_PAIR_STATS: G17pPairStats = G17pPairStats {
     kicks: [const { AtomicU64::new(0) }; RENDER_PAIRS_MAX],
     spread: AtomicU64::new(0),
+    place_overlap: AtomicU64::new(0),
+    place_prefix: AtomicU64::new(0),
+    place_load: AtomicU64::new(0),
     ta_waits: AtomicU64::new(0),
     fs_waits: AtomicU64::new(0),
     ta_prefix: AtomicU64::new(0),
@@ -1527,11 +1538,14 @@ static G17P_PAIR1_SEEN: AtomicBool = AtomicBool::new(false);
 fn bump(a: &AtomicU64) { a.fetch_add(1, Ordering::Relaxed); }
 
 impl G17pPairStats {
-    pub(crate) fn rows(&self) -> [(&'static str, u64); 14] {
+    pub(crate) fn rows(&self) -> [(&'static str, u64); 17] {
         let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
         [
             ("render_pair0_kicks", ld(&self.kicks[0])), ("render_pair1_kicks", ld(&self.kicks[1])),
             ("render_pair_spread", ld(&self.spread)),
+            ("render_pair_place_overlap", ld(&self.place_overlap)),
+            ("render_pair_place_prefix", ld(&self.place_prefix)),
+            ("render_pair_place_load", ld(&self.place_load)),
             ("render_pair_ta_waits", ld(&self.ta_waits)),
             ("render_pair_fs_waits", ld(&self.fs_waits)),
             ("render_pair_ta_prefix", ld(&self.ta_prefix)),
@@ -5483,6 +5497,13 @@ impl QueueInner {
     fn forget_live(&mut self, pair: usize, pairs: usize) {
         if let Some(live) = self.render_live.as_mut() { clear_live_render_pair(live, pair, pairs); }
     }
+    /// What a queue knows of its second render pair, which is being given back idle.
+    fn forget_sibling(&mut self, pairs: usize) {
+        self.last_fs_kick[1] = None;
+        self.render_order[1] = 0;
+        self.forget_live(1, pairs);
+        self.render_log.forget_pair(1);
+    }
     fn render_graph(&mut self, pair: usize) -> Result<&mut SksmRenderGraph> {
         match pair {
             0 => self.sksm_render.as_deref_mut().ok_or(ENODEV),
@@ -5763,6 +5784,21 @@ impl RenderLog {
     ) -> Option<(u32, u64)> {
         if overlap.is_some() && overlap == last { return last; }
         overlap.max(fs_kick_through(last, self.through(target, pair)))
+    }
+    /// The newest render of `pair` in the log whose stamp is past `retired`: still in flight.
+    /// The log holds more renders than both pairs can have in flight, so none older is.
+    pub(crate) fn newest_live(&self, pair: usize, retired: u64) -> Option<RenderMark> {
+        let floor = self.newest.saturating_sub(RENDER_LOG as u64);
+        self.marks.iter()
+            .filter(|m| m.seq > floor && usize::from(m.pair) == pair && m.stamp > retired)
+            .max_by_key(|m| m.seq).copied()
+    }
+    /// Forget the renders of `pair`, whose graph and stamps are gone (a second pair given
+    /// back): a new graph of that pair starts its stamps afresh.
+    pub(crate) fn forget_pair(&mut self, pair: usize) {
+        for m in self.marks.iter_mut().filter(|m| m.seq != 0 && usize::from(m.pair) == pair) {
+            *m = RenderMark::EMPTY;
+        }
     }
     pub(crate) fn through(&self, target: u64, pair: usize) -> Through {
         let floor = self.newest.saturating_sub(RENDER_LOG as u64);
@@ -9379,18 +9415,35 @@ impl Queue {
                         if self.spec.render_pairs() > 1 {
                             let footprint = Footprint::of(cmd).filter(|_| g.render_live.is_some());
                             let prior = cross_pair_prior(cmd, footprint.is_some());
-                            let join = prior.zip(footprint.as_ref())
+                            let overlap = prior.zip(footprint.as_ref())
                                 .and_then(|(after, f)| self.render_overlap(&g, f, None, after))
                                 .map(|(pair, _, _)| pair);
-                            let spread =
-                                g.render_sibling.is_some() && independent_render_burst(&cmds, ci);
+                            /* G17P: userspace orders a pass after the previous one with a whole
+                             * prefix (a count of one) unless it knows every attachment in
+                             * between, so most renders name every earlier one. Such a render on
+                             * the other pair waits for all of them anyway, and for an
+                             * overlapping attachment it cannot even tile beside them: keep it
+                             * on their pair. */
+                            let g17p = !self.spec.is_m5_family();
+                            let sibling = g.render_sibling.is_some();
+                            let prefix = if overlap.is_none() && g17p && sibling {
+                                self.g17p_prefix_pair(&g, cmd)
+                            } else { None };
+                            let join = overlap.or(prefix);
+                            let spread = sibling && independent_render_burst(&cmds, ci);
                             if let Some(pair) = self.pick_render_pair(
                                 &mut g, join, spread, ring_prod.is_some(), &mut unclaim_sibling,
                             ) {
                                 rend_pair = pair;
                             } else { rend_pair = 0; }
-                            if spread && join.is_none() && !self.spec.is_m5_family() {
-                                bump(&G17P_PAIR_STATS.spread);
+                            if g17p && g.render_sibling.is_some() {
+                                let s = &G17P_PAIR_STATS;
+                                bump(match (overlap, prefix) {
+                                    (Some(_), _) => &s.place_overlap,
+                                    (None, Some(_)) => &s.place_prefix,
+                                    (None, None) if spread => &s.spread,
+                                    _ => &s.place_load,
+                                });
                             }
                         }
                         let sr: &mut SksmRenderGraph = g.render_graph(rend_pair)?;
@@ -10614,6 +10667,31 @@ impl Queue {
             g.render_sibling.as_ref().map_or(u64::MAX, |sib| sib.slot.retired_lockless()),
         ]
     }
+    /// G17P with two render pairs: the pair whose in-flight renders the prefix of `cmd` covers
+    /// entirely, the one with the newest such render if both do. There the render starts no
+    /// later than on the other pair (which would wait for those renders' fragment work, and, for
+    /// overlapping attachments, tile only after it), while it keeps tiling beside the fragment
+    /// work it follows and needs no cross-pair wait. A pair that also holds in-flight renders
+    /// the prefix does not cover is no candidate: the other pair may run the render ahead of
+    /// them. `None` without a prefix or without such a pair: the render goes by load.
+    fn g17p_prefix_pair(&self, g: &QueueInner, cmd: &DecodedCmd) -> Option<usize> {
+        let back = match (cmd.render.ta_prior_render, cmd.render.frag_prior_render) {
+            (0, 0) => return None,
+            (a, 0) | (0, a) => a,
+            (a, b) => a.min(b),
+        };
+        let target = if back >= cmd.rseq { cmd.rseq.saturating_sub(1) } else { cmd.rseq - back };
+        let retired = self.render_retired(g);
+        let held = if g.render_sibling.is_some() { 2 } else { 1 };
+        let mut best: Option<(u64, usize)> = None;
+        for (pair, &done) in retired.iter().enumerate().take(held) {
+            let Some(m) = g.render_log.newest_live(pair, done) else { continue; };
+            if m.seq <= target && best.is_none_or(|(seq, _)| m.seq > seq) {
+                best = Some((m.seq, pair));
+            }
+        }
+        best.map(|(_, pair)| pair)
+    }
     fn keep_surviving_kicks(&self, g: &mut QueueInner) {
         let QueueInner { last_comp_kick, last_fs_kick, sksm_siblings, render_sibling, .. } = g;
         for (ch, last) in last_comp_kick.iter_mut().enumerate() {
@@ -11799,9 +11877,7 @@ impl Queue {
                         Some(mut g)
                             if g.render_sibling.is_some() == bound && !q.render_busy(&g, 1) => {
                             g.render_sibling_claimed = false;
-                            g.last_fs_kick[1] = None;
-                            g.render_order[1] = 0;
-                            g.forget_live(1, q.spec.render_pairs());
+                            g.forget_sibling(q.spec.render_pairs());
                             Some((g.render_sibling.take(), q.vm.clone(), q.fw.clone()))
                         }
                         _ => None,
@@ -11848,9 +11924,7 @@ impl Queue {
             g.render_sibling_claimed = false;
             g.render_sibling_backoff_until =
                 shim::timer_ns().saturating_add(RENDER_SIBLING_BACKOFF_NS);
-            g.last_fs_kick[1] = None;
-            g.render_order[1] = 0;
-            g.forget_live(1, self.spec.render_pairs());
+            g.forget_sibling(self.spec.render_pairs());
             g.render_sibling.take()
         };
         self.unclaim_render_sibling_if_unclaimed();
@@ -11881,9 +11955,7 @@ impl Queue {
                     Some(mut g) if g.render_sibling.is_some() && !q.render_busy(&g, 1) => {
                         g.render_sibling_claimed = false;
                         g.render_sibling_backoff_until = until;
-                        g.last_fs_kick[1] = None;
-                        g.render_order[1] = 0;
-                        g.forget_live(1, q.spec.render_pairs());
+                        g.forget_sibling(q.spec.render_pairs());
                         g.render_sibling.take().map(|sib| (sib, q.vm.clone(), q.fw.clone()))
                     }
                     _ => None,
