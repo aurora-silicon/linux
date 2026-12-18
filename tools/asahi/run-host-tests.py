@@ -459,7 +459,9 @@ ASAHI_TESTS = {
                                    'partial-take-in-run',
                                    'omit-rebind-tvb-init',
                                    'late-rebind-latch',
-                                   'record-intra-ioctl-barrier'), []),
+                                   'record-intra-ioctl-barrier',
+                                   'highwater-barrier-mask',
+                                   'nonmonotonic-lost-init'), []),
     'legacy-pmgr-gpu-tracking-tests.py': [([], PASS)]
         + mutations('--mutation', ('double-stop-tracking',
                                    'busy-in-submit',
