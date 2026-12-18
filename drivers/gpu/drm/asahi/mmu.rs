@@ -1283,6 +1283,8 @@ impl VmInner {
             }
         }
         self.tlbi_contexts_naming_root(addr, size);
+        // With no slot and no context naming this root, nothing above invalidated anything.
+        mem::tlbi_drain_gl2();
     }
 
     /// Record a TLB invalidation range for batched flushing, or issue it immediately.
