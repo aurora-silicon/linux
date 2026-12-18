@@ -7,7 +7,6 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
-#include <linux/iopoll.h>
 #include <linux/minmax.h>
 #include <linux/mm.h>
 #include <linux/of.h>
@@ -28,10 +27,6 @@
  * transaction completes and the engine drains. Mapping itself stays
  * provider-owned; the page tables are never rewritten here.
  */
-#define DART_STREAM_COMMAND		0x20
-#define DART_STREAM_COMMAND_BUSY	BIT(2)
-#define DART_STREAM_COMMAND_INVALIDATE	BIT(20)
-#define DART_STREAM_SELECT		0x34
 #define DART_ERROR			0x40
 #define DART_ERROR_FLAG			BIT(31)
 #define DART_ERROR_ADDR_LO		0x50
@@ -49,24 +44,6 @@ static bool dart_contain = true;
 module_param(dart_contain, bool, 0444);
 MODULE_PARM_DESC(dart_contain,
 		 "Mask ANE DART fault IRQs during a job and restore the stream after a fault (default: on)");
-
-static int ane_dart_invalidate(struct ane_device *ane, struct ane_dart *dart)
-{
-	void __iomem *regs = dart->regs;
-	u32 cmd;
-	int ret;
-
-	if (dart->sid >= 32)
-		return -EINVAL;
-	writel(BIT(dart->sid), regs + DART_STREAM_SELECT);
-	writel(DART_STREAM_COMMAND_INVALIDATE, regs + DART_STREAM_COMMAND);
-	ret = readl_poll_timeout(regs + DART_STREAM_COMMAND, cmd,
-				 !(cmd & DART_STREAM_COMMAND_BUSY), 1, 100);
-	if (ret)
-		dev_err(ane->dev, "DART sid %u TLB invalidate timed out\n",
-			dart->sid);
-	return ret;
-}
 
 int ane_dart_init(struct ane_device *ane)
 {
@@ -289,7 +266,7 @@ int ane_dart_drain_fault(struct ane_device *ane, u64 fault_iova)
 	struct drm_mm_node *node = NULL, *host;
 	struct page *page;
 	u64 iova, page_size;
-	int ret, i;
+	int ret;
 
 	lockdep_assert_held(&ane->engine_lock);
 	if (ane->shift >= BITS_PER_LONG)
@@ -337,8 +314,7 @@ int ane_dart_drain_fault(struct ane_device *ane, u64 fault_iova)
 	mutex_unlock(&ane->iommu_lock);
 	dev_dbg(ane->dev, "fault drain: page at %#llx in %s\n", iova,
 		host ? "an unmapped buffer's range" : "a hole");
-	for (i = 0; i < ane->dart_count; i++)
-		ane_dart_invalidate(ane, &ane->darts[i]);
+	iommu_flush_iotlb_all(ane->domain);
 	return 0;
 
 refuse:
@@ -352,7 +328,7 @@ void ane_dart_release_scratch(struct ane_device *ane,
 			      struct ane_dart_scratch *scratch, int pages)
 {
 	u64 page_size;
-	int i, d;
+	int i;
 
 	if (!scratch || pages <= 0 || ane->shift >= BITS_PER_LONG)
 		return;
@@ -379,6 +355,5 @@ void ane_dart_release_scratch(struct ane_device *ane,
 		}
 	}
 	mutex_unlock(&ane->iommu_lock);
-	for (d = 0; d < ane->dart_count; d++)
-		ane_dart_invalidate(ane, &ane->darts[d]);
+	iommu_flush_iotlb_all(ane->domain);
 }
