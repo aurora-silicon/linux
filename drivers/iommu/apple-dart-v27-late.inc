@@ -383,15 +383,18 @@ int apple_dart_v27_stop_atomic(struct apple_dart_v27_lease *l)
 	/* Before the streams go: every error masked, the exception word and the error status
 	 * cleared.
 	 */
-	writel(U32_MAX, d->regs + DART_T8110_V2_ERROR_MASK);
-	writel(0, d->regs + DART_T8110_EXCEPTION(0));
-	writel(U32_MAX, d->regs + DART_T8110_V24_ERR_IRQ_STATUS);
+	apple_dart_writel_addr(d, U32_MAX, d->regs + DART_T8110_V2_ERROR_MASK);
+	apple_dart_writel_addr(d, 0, d->regs + DART_T8110_EXCEPTION(0));
+	apple_dart_writel_addr(d, U32_MAX, d->regs + DART_T8110_V24_ERR_IRQ_STATUS);
 	/* One write per enabled stream. */
 	for (val = 0; val < 32; val++)
 		if (l->enabled[0] & BIT(val))
-			writel(BIT(val), d->regs + DART_T8110_DISABLE_STREAMS);
+			apple_dart_writel_addr(d, BIT(val), d->regs + DART_T8110_DISABLE_STREAMS);
 	if (apple_dart_m5_streams_unowned(d, 0)) { ret = -EIO; goto fail; }
-	writel(DART_T8110_TLB_CMD_POWERDOWN, d->regs + DART_T8110_TLB_CMD);
+	ret = apple_dart_writel_addr(d, DART_T8110_TLB_CMD_POWERDOWN,
+				     d->regs + DART_T8110_TLB_CMD);
+	if (ret)
+		goto fail;
 	ret = readl_poll_timeout_atomic(d->regs + DART_T8110_TLB_CMD, val,
 		!(val & DART_T8110_TLB_CMD_BUSY), 1, DART_T8110_FLUSH_BUSY_TIMEOUT);
 	if (ret)
@@ -438,12 +441,18 @@ int apple_dart_v27_finish(struct apple_dart_v27_lease *l, bool stopped)
 		writel(l->gapf_saved, l->gapf);
 		if (readl(l->gapf) != l->gapf_saved)
 			goto lost;
-		writel(DART_T8110_TLB_CMD_POWERDOWN, d->regs + DART_T8110_TLB_CMD);
+		ret = apple_dart_writel_addr(d, DART_T8110_TLB_CMD_POWERDOWN,
+					     d->regs + DART_T8110_TLB_CMD);
+		if (ret)
+			goto lost;
 		ret = readl_poll_timeout(d->regs + DART_T8110_TLB_CMD, val,
 			!(val & DART_T8110_TLB_CMD_BUSY), 1, DART_T8110_FLUSH_BUSY_TIMEOUT);
 		if (ret)
 			goto lost;
-		writel(l->enabled[0], d->regs + DART_T8110_ENABLE_STREAMS);
+		ret = apple_dart_writel_addr(d, l->enabled[0],
+					     d->regs + DART_T8110_ENABLE_STREAMS);
+		if (ret)
+			goto lost;
 		l->changed = false;
 		if (!apple_dart_v27_same(l))
 			goto lost;
@@ -588,11 +597,14 @@ static int apple_dart_v27_cycle_flush(struct apple_dart *d)
 					!(val & DART_T8110_TLB_CMD_BUSY), 1,
 					DART_T8110_FLUSH_BUSY_TIMEOUT);
 	if (!ret) {
-		writel(FIELD_PREP(DART_T8110_TLB_CMD_OP, DART_T8110_TLB_CMD_OP_FLUSH_ALL),
-		       d->regs + DART_T8110_TLB_CMD);
-		ret = readl_poll_timeout_atomic(d->regs + DART_T8110_TLB_CMD, val,
-						!(val & DART_T8110_TLB_CMD_BUSY), 1,
-						DART_T8110_FLUSH_BUSY_TIMEOUT);
+		ret = apple_dart_writel_addr(d,
+					     FIELD_PREP(DART_T8110_TLB_CMD_OP,
+							DART_T8110_TLB_CMD_OP_FLUSH_ALL),
+					     d->regs + DART_T8110_TLB_CMD);
+		if (!ret)
+			ret = readl_poll_timeout_atomic(d->regs + DART_T8110_TLB_CMD, val,
+							!(val & DART_T8110_TLB_CMD_BUSY), 1,
+							DART_T8110_FLUSH_BUSY_TIMEOUT);
 	}
 	spin_unlock_irqrestore(&d->lock, flags);
 	return ret;
@@ -732,9 +744,10 @@ int apple_dart_v27_cycle_off(struct device *dev, struct device *owner,
 	c->error_mask = readl(d->regs + DART_T8110_ERROR_MASK);
 	c->diag_lock = readl(d->regs + DART_T8110_DIAG_LOCK);
 	scoped_guard(spinlock_irqsave, &d->lock) {
-		writel(U32_MAX, d->regs + DART_T8110_ERROR_MASK);
-		writel(readl(d->regs + DART_T8110_ERROR), d->regs + DART_T8110_ERROR);
-		writel(U32_MAX, d->regs + DART_T8110_ERR_IRQ_STATUS);
+		apple_dart_writel_addr(d, U32_MAX, d->regs + DART_T8110_ERROR_MASK);
+		apple_dart_writel_addr(d, readl(d->regs + DART_T8110_ERROR),
+				       d->regs + DART_T8110_ERROR);
+		apple_dart_writel_addr(d, U32_MAX, d->regs + DART_T8110_ERR_IRQ_STATUS);
 	}
 	get_device(dev);
 	*cycle = c;
@@ -773,27 +786,30 @@ int apple_dart_v27_cycle_on(struct apple_dart_v27_cycle *c)
 					!(now & DART_T8110_TLB_CMD_BUSY), 1,
 					DART_T8110_FLUSH_BUSY_TIMEOUT);
 	if (!ret) {
-		writel(FIELD_PREP(DART_T8110_TLB_CMD_OP, DART_T8110_TLB_CMD_OP_FLUSH_ALL),
-		       d->regs + DART_T8110_TLB_CMD);
-		ret = readl_poll_timeout_atomic(d->regs + DART_T8110_TLB_CMD, now,
-						!(now & DART_T8110_TLB_CMD_BUSY), 1,
-						DART_T8110_FLUSH_BUSY_TIMEOUT);
+		ret = apple_dart_writel_addr(d,
+					     FIELD_PREP(DART_T8110_TLB_CMD_OP,
+							DART_T8110_TLB_CMD_OP_FLUSH_ALL),
+					     d->regs + DART_T8110_TLB_CMD);
+		if (!ret)
+			ret = readl_poll_timeout_atomic(d->regs + DART_T8110_TLB_CMD, now,
+							!(now & DART_T8110_TLB_CMD_BUSY), 1,
+							DART_T8110_FLUSH_BUSY_TIMEOUT);
 	}
 	if (ret) {
 		dev_err(c->owner, "V27 DART cycle: %s flush: %d\n", dev_name(d->dev), ret);
 		goto out;
 	}
-	writel(c->diag_lock, d->regs + DART_T8110_DIAG_LOCK);
-	writel(c->error_mask, d->regs + DART_T8110_ERROR_MASK);
+	apple_dart_writel_addr(d, c->diag_lock, d->regs + DART_T8110_DIAG_LOCK);
+	apple_dart_writel_addr(d, c->error_mask, d->regs + DART_T8110_ERROR_MASK);
 	/* Exactly the streams it had: one enabled since, with no client of ours, goes off. */
 	for (word = 0; word < BITS_TO_U32(d->num_streams); word++) {
 		void __iomem *enable = d->regs + DART_T8110_ENABLE_STREAMS + 4 * word;
 
-		writel(c->enabled[word], enable);
+		apple_dart_writel_addr(d, c->enabled[word], enable);
 		now = readl(enable);
 		if (now & ~c->enabled[word]) {
-			writel(now & ~c->enabled[word],
-			       d->regs + DART_T8110_DISABLE_STREAMS + 4 * word);
+			apple_dart_writel_addr(d, now & ~c->enabled[word],
+					       d->regs + DART_T8110_DISABLE_STREAMS + 4 * word);
 			now = readl(enable);
 		}
 		if (now != c->enabled[word]) {

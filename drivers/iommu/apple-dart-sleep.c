@@ -387,6 +387,7 @@ int apple_dart_sleep_power_off(struct apple_dart_sleep *sleep)
 {
 	struct apple_dart_sleep_state *s;
 	struct apple_dart *dart;
+	bool mediated;
 	int ret = apple_dart_sleep_power_ready(sleep);
 
 	if (ret)
@@ -403,9 +404,11 @@ int apple_dart_sleep_power_off(struct apple_dart_sleep *sleep)
 		return ret;
 	if (dart_power_fault_pending(dart->regs, &s->power))
 		return -EBUSY;
+	mediated = apple_gl2_dma_dart_active() && !dart->gl2_unmediated;
+
 	/* The fault IRQ must not access the window after the owner drops clocks. */
 	WRITE_ONCE(dart->commands_gated, true);
-	dart_power_mask_errors(dart->regs, true);
+	dart_power_mask_errors(dart->regs, true, mediated);
 	for (unsigned int sid = 0; sid < dart->num_streams; sid++) {
 		if (s->enabled[sid / 32] & BIT(sid % 32)) {
 			apple_dart_writel(dart, BIT(sid % 32),
@@ -423,7 +426,9 @@ int apple_dart_sleep_power_off(struct apple_dart_sleep *sleep)
 	ret = apple_dart_sleep_tlb_idle(dart->regs);
 	if (ret)
 		goto fail;
-	writel(0xa000, dart->regs + 0x80);
+	ret = apple_dart_writel_addr(dart, 0xa000, dart->regs + 0x80);
+	if (ret < 0)
+		goto fail;
 	ret = apple_dart_sleep_tlb_idle(dart->regs) ?: apple_dart_sleep_gapf(s, false);
 	if (ret)
 		goto fail;
@@ -442,7 +447,7 @@ int apple_dart_sleep_power_restore(struct apple_dart_sleep *sleep)
 	struct apple_dart *dart;
 	struct dart_power_state *p;
 	u32 protect, lock;
-	bool locked;
+	bool locked, mediated;
 	int ret = apple_dart_sleep_valid(sleep);
 
 	if (ret)
@@ -450,6 +455,7 @@ int apple_dart_sleep_power_restore(struct apple_dart_sleep *sleep)
 	s = sleep->private;
 	dart = s->dart;
 	p = &s->power;
+	mediated = apple_gl2_dma_dart_active() && !dart->gl2_unmediated;
 	if (in_interrupt() || irqs_disabled() || !sleep->sealed || sleep->verified ||
 	    !s->power_off || !p->valid || !READ_ONCE(dart->commands_gated) ||
 	    !READ_ONCE(dart->sleep_closed))
@@ -474,8 +480,8 @@ int apple_dart_sleep_power_restore(struct apple_dart_sleep *sleep)
 		ret = -EUCLEAN;
 		goto fail;
 	}
-	dart_power_mask_errors(dart->regs, true);
-	ret = dart_power_write(dart->regs, 0x210, p->diag);
+	dart_power_mask_errors(dart->regs, true, mediated);
+	ret = dart_power_write(dart->regs, 0x210, p->diag, mediated);
 	if (ret)
 		goto fail;
 	if (p->has_tz)
@@ -491,26 +497,27 @@ int apple_dart_sleep_power_restore(struct apple_dart_sleep *sleep)
 
 		ret = dart_power_config(dart->regs, dart_power_tunables[i].offset,
 					dart_power_tunables[i].mask, p->tunable[i],
-					locked || apf_locked);
+					locked || apf_locked, mediated);
 		if (ret)
 			goto fail;
 	}
 	for (unsigned int sid = 0; sid < dart->num_streams; sid++) {
 		ret = dart_power_config(dart->regs, DART_TCR(dart, sid), ~0U,
-					s->tcr[sid], locked) ?:
+					s->tcr[sid], locked, mediated) ?:
 			      dart_power_config(dart->regs, DART_TTBR(dart, sid, 0), ~0U,
-						s->ttbr[sid][0], locked);
+						s->ttbr[sid][0], locked, mediated);
 		if (ret)
 			goto fail;
 	}
-	ret = dart_power_flush(dart->regs, false)				    ?:
-		      dart_power_config(dart->regs, 0x228, ~0U, p->pair[0], locked) ?:
-		      dart_power_config(dart->regs, 0x22c, ~0U, p->pair[1], locked);
+	ret = dart_power_flush(dart->regs, false, mediated)				    ?:
+		      dart_power_config(dart->regs, 0x228, ~0U, p->pair[0], locked, mediated) ?:
+		      dart_power_config(dart->regs, 0x22c, ~0U, p->pair[1], locked, mediated);
 	if (ret)
 		goto fail;
-	dart_power_mask_errors(dart->regs, false);
+	dart_power_mask_errors(dart->regs, false, mediated);
 	for (unsigned int i = 0; i < BITS_TO_U32(dart->num_streams); i++) {
-		ret = dart_power_write(dart->regs, dart->hw->enable_streams + 4 * i, s->enabled[i]);
+		ret = dart_power_write(dart->regs, dart->hw->enable_streams + 4 * i,
+				       s->enabled[i], mediated);
 		if (ret)
 			goto fail;
 	}

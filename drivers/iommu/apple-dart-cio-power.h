@@ -152,16 +152,17 @@ static int dart_cio_capture(void __iomem *regs, struct dart_cio_power *s,
 }
 
 /* One command per SID; DISABLE_STREAMS has no readback equality contract. */
-static void dart_cio_disable_streams(void __iomem *regs, const struct dart_cio_power *s)
+static void dart_cio_disable_streams(void __iomem *regs, const struct dart_cio_power *s,
+				     bool mediated)
 {
 	for (unsigned int sid = 0; sid < s->streams; sid++)
 		if (s->enabled[sid / 32] & BIT(sid % 32))
-			writel(BIT(sid % 32), regs + 0xc20 + 4 * (sid / 32));
+			dart_power_writel(BIT(sid % 32), regs, 0xc20 + 4 * (sid / 32), mediated);
 	/* Complete the stream commands before flushing or releasing GAPF. */
 	mb();
 }
 
-static int dart_cio_disable(void __iomem *regs, const struct dart_cio_power *s)
+static int dart_cio_disable(void __iomem *regs, const struct dart_cio_power *s, bool mediated)
 {
 	int ret;
 
@@ -170,24 +171,30 @@ static int dart_cio_disable(void __iomem *regs, const struct dart_cio_power *s)
 	ret = dart_cio_idle(regs, s);
 	if (ret)
 		return ret;
-	dart_power_mask_errors(regs, true);
+	dart_power_mask_errors(regs, true, mediated);
 	/*
 	 * TEST: v2.4, as a macOS sleep takes T6050's ACIO and PCIe-C DARTs down (run mxt4):
 	 * between the error mask and the streams, the error status words are written 0 and
 	 * 0x4204 (v2.4's error interrupt status) all ones.
 	 */
 	if (s->common.version == DART_CIO_VERSION_T6050) {
-		for (unsigned int i = 0; i < DIV_ROUND_UP(s->streams, 32); i++)
-			writel(0, regs + DART_POWER_ERROR_PENDING + 4 * i);
-		writel(~0U, regs + 0x4204);
+		for (unsigned int i = 0; i < DIV_ROUND_UP(s->streams, 32); i++) {
+			ret = dart_power_writel(0, regs, DART_POWER_ERROR_PENDING + 4 * i,
+						mediated);
+			if (ret < 0)
+				return ret;
+		}
+		ret = dart_power_writel(~0U, regs, 0x4204, mediated);
+		if (ret < 0)
+			return ret;
 	}
-	dart_cio_disable_streams(regs, s);
-	ret = dart_power_flush(regs, true);
+	dart_cio_disable_streams(regs, s, mediated);
+	ret = dart_power_flush(regs, true, mediated);
 	return ret ?: (dart_cio_fault(regs, s) ? -EIO : 0);
 }
 
 /* GAPF is already on; all requesters remain stopped until this returns zero. */
-static int dart_cio_restore(void __iomem *regs, const struct dart_cio_power *s)
+static int dart_cio_restore(void __iomem *regs, const struct dart_cio_power *s, bool mediated)
 {
 	const struct dart_power_state *p = &s->common;
 	u32 protect, lock;
@@ -208,10 +215,10 @@ static int dart_cio_restore(void __iomem *regs, const struct dart_cio_power *s)
 	for (unsigned int i = 0; i < DIV_ROUND_UP(s->streams, 32); i++)
 		if (readl(regs + 0xc00 + 4 * i) & ~s->enabled[i])
 			return -EUCLEAN;
-	dart_power_mask_errors(regs, true);
+	dart_power_mask_errors(regs, true, mediated);
 	/* Also handles an aborted shutdown with some streams still enabled. */
-	dart_cio_disable_streams(regs, s);
-	ret = dart_power_write(regs, 0x210, p->diag);
+	dart_cio_disable_streams(regs, s, mediated);
+	ret = dart_power_write(regs, 0x210, p->diag, mediated);
 	if (ret)
 		return ret;
 	if (p->has_tz)
@@ -225,19 +232,20 @@ static int dart_cio_restore(void __iomem *regs, const struct dart_cio_power *s)
 
 		ret = dart_power_config(regs, dart_power_tunables[i].offset,
 					dart_power_tunables[i].mask, p->tunable[i],
-					locked || apf_locked);
+					locked || apf_locked, mediated);
 		if (ret)
 			return ret;
 	}
 	for (unsigned int i = 0; i < s->partitions; i++) {
 		ret = dart_power_config(regs, 0x800 + 4 * i, DART_CIO_PARTITION_MASK,
-					s->partition[i], locked);
+					s->partition[i], locked, mediated);
 		if (ret)
 			return ret;
 	}
 	/* Include reserved bypass SIDs: they are part of the port's DMA context. */
 	for (unsigned int sid = 0; sid < s->streams; sid++) {
-		ret = dart_power_config(regs, 0x1000 + 4 * sid, ~0U, s->tcr[sid], locked);
+		ret = dart_power_config(regs, 0x1000 + 4 * sid, ~0U, s->tcr[sid], locked,
+					mediated);
 		if (ret)
 			return ret;
 		/*
@@ -248,23 +256,24 @@ static int dart_cio_restore(void __iomem *regs, const struct dart_cio_power *s)
 		if (locked && !(s->enabled[sid / 32] & BIT(sid % 32)) &&
 		    !((s->ttbr[sid] | readl(regs + 0x1400 + 4 * sid)) & BIT(0)))
 			continue;
-		ret = dart_power_config(regs, 0x1400 + 4 * sid, ~0U, s->ttbr[sid], locked);
+		ret = dart_power_config(regs, 0x1400 + 4 * sid, ~0U, s->ttbr[sid], locked,
+					mediated);
 		if (ret)
 			return ret;
 	}
-	ret = dart_power_flush(regs, false) ?:
-	      dart_power_config(regs, 0x228, ~0U, p->pair[0], locked) ?:
-	      dart_power_config(regs, 0x22c, ~0U, p->pair[1], locked);
+	ret = dart_power_flush(regs, false, mediated) ?:
+	      dart_power_config(regs, 0x228, ~0U, p->pair[0], locked, mediated) ?:
+	      dart_power_config(regs, 0x22c, ~0U, p->pair[1], locked, mediated);
 	if (ret)
 		return ret;
-	dart_power_mask_errors(regs, false);
+	dart_power_mask_errors(regs, false, mediated);
 	for (unsigned int i = 0; i < DIV_ROUND_UP(s->streams, 32); i++) {
-		ret = dart_power_write(regs, 0xc00 + 4 * i, s->enabled[i]);
+		ret = dart_power_write(regs, 0xc00 + 4 * i, s->enabled[i], mediated);
 		if (ret) {
-			dart_power_mask_errors(regs, true);
-			dart_cio_disable_streams(regs, s);
+			dart_power_mask_errors(regs, true, mediated);
+			dart_cio_disable_streams(regs, s, mediated);
 			/* The caller keeps requesters stopped even if cleanup fails. */
-			dart_power_flush(regs, true);
+			dart_power_flush(regs, true, mediated);
 			return ret;
 		}
 	}

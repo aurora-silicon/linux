@@ -20,9 +20,12 @@ typedef uint32_t u32;
 	do { \
 	} while (0)
 static u32 regs[0x9000 / 4];
-static unsigned int reads, writes, drop, busy, flushes, enables,
-	partition_reads;
+static unsigned int reads, writes, raw_writes, med_writes, drop, busy, flushes,
+	enables, partition_reads;
 static unsigned int trace[4096], ntrace;
+static bool med_active = true;
+static unsigned int med_refuse_off = ~0U;
+static int med_refuse_err;
 static unsigned int offset(const void *p)
 {
 	uintptr_t off = (uintptr_t)p - (uintptr_t)regs;
@@ -46,7 +49,7 @@ static u32 readl(const void *p)
 		return 1;
 	return regs[off / 4];
 }
-static void writel(u32 value, void *p)
+static void writel_inner(u32 value, void *p)
 {
 	unsigned int off = offset(p);
 
@@ -76,6 +79,26 @@ static void writel(u32 value, void *p)
 		regs[off / 4] = value;
 	}
 }
+static void writel(u32 value, void *p)
+{
+	raw_writes++;
+	writel_inner(value, p);
+}
+#define DART_POWER_HOST_MEDIATED
+static bool apple_gl2_dma_dart_active(void)
+{
+	return med_active;
+}
+static int apple_gl2_dma_dart_writel(u32 value, void *p)
+{
+	unsigned int off = offset(p);
+
+	med_writes++;
+	if (med_refuse_err && off == med_refuse_off)
+		return med_refuse_err;
+	writel_inner(value, p);
+	return 0;
+}
 #define readl_poll_timeout_atomic(addr, value, condition, delay, timeout) \
 	({                                                                \
 		(void)(delay);                                            \
@@ -96,9 +119,12 @@ static void writel(u32 value, void *p)
 static void reset(unsigned int streams, bool partitions)
 {
 	memset(regs, 0, sizeof(regs));
-	reads = writes = busy = flushes = enables = partition_reads = ntrace =
-		0;
+	reads = writes = raw_writes = med_writes = busy = flushes = enables =
+		partition_reads = ntrace = 0;
 	drop = ~0U;
+	med_active = true;
+	med_refuse_off = ~0U;
+	med_refuse_err = 0;
 	regs[0] = partitions ? BIT(29) : 0;
 	regs[1] = BIT(16) | BIT(20) | BIT(2);
 	regs[2] = 0x203;
@@ -162,7 +188,7 @@ static void check_restored(const struct dart_cio_power *s)
 static int restore(struct dart_cio_power *s)
 {
 	ntrace = flushes = enables = 0;
-	return dart_cio_restore(regs, s);
+	return dart_cio_restore(regs, s, false);
 }
 /*
  * A v2.4 disable, as macOS takes T6050's ACIO and PCIe-C DARTs down: after the error mask and
@@ -205,7 +231,7 @@ int main(void)
 	regs[0x208 / 4] = 0;
 	assert(dart_cio_capture(regs, &s, 64, false) == -EOPNOTSUPP && !writes);
 	assert(!dart_cio_capture(regs, &s, 256, false) && !s.common.has_tz);
-	assert(!dart_cio_disable(regs, &s));
+	assert(!dart_cio_disable(regs, &s, false));
 	lose_power();
 	assert(!restore(&s));
 	check_restored(&s);
@@ -225,7 +251,7 @@ int main(void)
 			assert(!dart_cio_capture(regs, &s, streams, parts) &&
 			       s.valid && !writes && s.common.version == version);
 			assert(partition_reads == (parts ? 16 : 0));
-			assert(!dart_cio_disable(regs, &s));
+			assert(!dart_cio_disable(regs, &s, false));
 			check_disable_order(0, &s);
 			for (unsigned int i = 0; i < DIV_ROUND_UP(streams, 32);
 			     i++)
@@ -237,7 +263,7 @@ int main(void)
 			assert(!dart_cio_capture(regs, &s, streams, parts));
 			unsigned int from = ntrace;
 
-			assert(!dart_cio_disable(regs, &s));
+			assert(!dart_cio_disable(regs, &s, false));
 			check_disable_order(from, &s);
 			/* Abort without losing power also restores the saved context. */
 			assert(!restore(&s));
@@ -327,7 +353,7 @@ int main(void)
 	for (unsigned int i = 0; i < ARRAY_SIZE(badwrites); i++) {
 		reset(256, true);
 		assert(!dart_cio_capture(regs, &s, 256, true));
-		assert(!dart_cio_disable(regs, &s));
+		assert(!dart_cio_disable(regs, &s, false));
 		lose_power();
 		drop = badwrites[i];
 		assert(restore(&s) == -EIO);
@@ -340,7 +366,7 @@ int main(void)
 	for (unsigned int kind = 0; kind < 5; kind++) {
 		reset(256, true);
 		assert(!dart_cio_capture(regs, &s, 256, true));
-		assert(!dart_cio_disable(regs, &s));
+		assert(!dart_cio_disable(regs, &s, false));
 		lose_power();
 		if (kind == 0)
 			regs[0x208 / 4] ^= BIT(3);
@@ -360,7 +386,7 @@ int main(void)
 	reset(28, true);
 	assert(!dart_cio_capture(regs, &s, 28, true));
 	busy = 1;
-	assert(dart_cio_disable(regs, &s) == -ETIMEDOUT);
+	assert(dart_cio_disable(regs, &s, false) == -ETIMEDOUT);
 	busy = 0;
 	assert(!restore(&s));
 	check_restored(&s);
@@ -376,9 +402,47 @@ int main(void)
 	s.valid = false;
 	unsigned int before = reads + writes;
 
-	assert(dart_cio_disable(regs, &s) == -ENODATA);
-	assert(dart_cio_restore(regs, &s) == -ENODATA &&
+	assert(dart_cio_disable(regs, &s, false) == -ENODATA);
+	assert(dart_cio_restore(regs, &s, false) == -ENODATA &&
 	       reads + writes == before);
+	cases++;
+
+	/* Mediated=true: route every write through the mediator, zero raw writel(). */
+	for (unsigned int version = 0x202; version <= 0x204; version++) {
+		reset(256, true);
+		regs[2] = version;
+		assert(!dart_cio_capture(regs, &s, 256, true) && !writes);
+		assert(!dart_cio_disable(regs, &s, true));
+		assert(raw_writes == 0 && med_writes > 0);
+		check_disable_order(0, &s);
+		lose_power();
+		med_writes = 0;
+		assert(!dart_cio_restore(regs, &s, true));
+		assert(raw_writes == 0 && med_writes > 0);
+		check_restored(&s);
+		cases++;
+	}
+	/* Mediated=true with inactive DART mediation returns -EOPNOTSUPP, zero raw writes. */
+	reset(28, false);
+	assert(!dart_cio_capture(regs, &s, 28, false));
+	med_active = false;
+	assert(dart_cio_disable(regs, &s, true) == -EOPNOTSUPP && raw_writes == 0 &&
+	       med_writes == 0);
+	lose_power();
+	assert(dart_cio_restore(regs, &s, true) == -EOPNOTSUPP && raw_writes == 0 &&
+	       med_writes == 0 && !enables);
+	cases++;
+	/* Mediated=true refusal propagates from restore without enabling streams. */
+	reset(28, false);
+	assert(!dart_cio_capture(regs, &s, 28, false));
+	assert(!dart_cio_disable(regs, &s, true));
+	lose_power();
+	med_refuse_off = 0x80;
+	med_refuse_err = -EACCES;
+	assert(dart_cio_restore(regs, &s, true) == -EACCES && raw_writes == 0 && !enables);
+	med_refuse_err = 0;
+	assert(!dart_cio_restore(regs, &s, true));
+	check_restored(&s);
 	cases++;
 	printf("PASS %u CIO DART power cases\n", cases);
 }
