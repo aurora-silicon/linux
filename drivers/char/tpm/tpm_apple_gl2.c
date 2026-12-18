@@ -690,8 +690,10 @@ static int gl2_ftpm_tpm_send(struct tpm_chip *chip, u8 *buf, size_t bufsiz,
 
 	/* Validate the same snapshot that the TPM core will consume. */
 	memcpy(buf, mbox->resp_buf, rc);
-	if (get_unaligned_be32(buf + offsetof(struct tpm_header, length)) != rc)
+	if (get_unaligned_be32(buf + offsetof(struct tpm_header, length)) != rc) {
+		memzero_explicit(buf, rc);
 		rc = -EIO;
+	}
 out:
 	/* Create and Unseal can leave plaintext in either shared buffer. */
 	memzero_explicit(mbox->cmd_buf, cmd_len);
