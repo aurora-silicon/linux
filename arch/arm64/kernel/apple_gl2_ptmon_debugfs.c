@@ -476,7 +476,26 @@ static const char *ptmon_uat_scan_err_str(u8 reason)
 	}
 }
 
-static void ptmon_show_uat_scan_fail(struct seq_file *m, bool always)
+static void ptmon_print_uat_scan_fields(struct seq_file *m,
+					u8 reason, u8 role, u8 page_idx,
+					u64 table_pa, u8 level, u16 entry_idx,
+					u64 pte, u64 target_pa,
+					u8 target_type, u8 flags)
+{
+	seq_printf(m,
+		   "reason=%u (%s) role=%u (%s) page=%u table_pa=%#llx level=%u idx=%u pte=%#llx target_pa=%#llx target_type=%u (%s) target_level=%u flags=%#x%s%s%s\n",
+		   reason, ptmon_uat_scan_err_str(reason),
+		   role, ptmon_uat_role_str(role),
+		   page_idx, table_pa, level, entry_idx,
+		   pte, target_pa, target_type, ptmon_frame_type_str(target_type),
+		   (flags >> GL2_PT_UAT_SCAN_F_TGT_LVL_SHIFT) & 0x3U,
+		   flags,
+		   (flags & GL2_PT_UAT_SCAN_F_IN_ADOPT) ? " in_adopt" : "",
+		   (flags & GL2_PT_UAT_SCAN_F_SEC_ROOT) ? " sec_root" : "",
+		   (flags & GL2_PT_UAT_SCAN_F_FROZEN) ? " frozen" : "");
+}
+
+static u64 ptmon_show_uat_scan_fail(struct seq_file *m, bool always)
 {
 	const struct gl2_pt_uat_scan_diag *ud = apple_gl2_ptmon_uat_scan_diag();
 	u64 seq, pte, target_pa, table_pa;
@@ -486,13 +505,13 @@ static void ptmon_show_uat_scan_fail(struct seq_file *m, bool always)
 	if (!ud) {
 		if (always)
 			seq_puts(m, "uat_scan_fail: unavailable\n");
-		return;
+		return 0;
 	}
 	seq = smp_load_acquire(&ud->seq);
 	if (!seq) {
 		if (always)
 			seq_puts(m, "uat_scan_fail: none\n");
-		return;
+		return 0;
 	}
 	pte = READ_ONCE(ud->pte);
 	target_pa = READ_ONCE(ud->target_pa);
@@ -505,22 +524,54 @@ static void ptmon_show_uat_scan_fail(struct seq_file *m, bool always)
 	target_type = READ_ONCE(ud->target_type);
 	flags = READ_ONCE(ud->flags);
 
-	seq_printf(m,
-		   "uat_scan_fail: seq=%llu reason=%u (%s) role=%u (%s) page=%u table_pa=%#llx level=%u idx=%u pte=%#llx target_pa=%#llx target_type=%u (%s) target_level=%u flags=%#x%s%s%s\n",
-		   seq, reason, ptmon_uat_scan_err_str(reason),
-		   role, ptmon_uat_role_str(role),
-		   page_idx, table_pa, level, entry_idx,
-		   pte, target_pa, target_type, ptmon_frame_type_str(target_type),
-		   (flags >> GL2_PT_UAT_SCAN_F_TGT_LVL_SHIFT) & 0x3U,
-		   flags,
-		   (flags & GL2_PT_UAT_SCAN_F_IN_ADOPT) ? " in_adopt" : "",
-		   (flags & GL2_PT_UAT_SCAN_F_SEC_ROOT) ? " sec_root" : "",
-		   (flags & GL2_PT_UAT_SCAN_F_FROZEN) ? " frozen" : "");
+	seq_printf(m, "uat_scan_fail: seq=%llu ", seq);
+	ptmon_print_uat_scan_fields(m, reason, role, page_idx, table_pa, level,
+				    entry_idx, pte, target_pa, target_type,
+				    flags);
+	return seq;
 }
 
 static int ptmon_uat_show(struct seq_file *m, void *v)
 {
-	ptmon_show_uat_scan_fail(m, true);
+	const struct gl2_pt_uat_scan_log *log;
+	u64 seq = ptmon_show_uat_scan_fail(m, true);
+	u32 total, rec, i;
+
+	if (!seq)
+		return 0;
+	log = apple_gl2_ptmon_uat_scan_log();
+	if (!log || smp_load_acquire(&log->seq) != seq)
+		return 0;
+	total = READ_ONCE(log->total_count);
+	rec = READ_ONCE(log->recorded);
+	if (rec > GL2_PT_UAT_SCAN_LOG_MAX)
+		rec = GL2_PT_UAT_SCAN_LOG_MAX;
+
+	seq_printf(m, "uat_scan_summary: seq=%llu total=%u recorded=%u reasons=",
+		   seq, total, rec);
+	for (i = 0; i < GL2_PT_UAT_SCAN_ERR_COUNT; i++) {
+		u32 cnt = READ_ONCE(log->reason_counts[i]);
+
+		if (cnt)
+			seq_printf(m, "%s=%u ", ptmon_uat_scan_err_str(i), cnt);
+	}
+	seq_putc(m, '\n');
+
+	for (i = 0; i < rec; i++) {
+		const struct gl2_pt_uat_scan_entry *e = &log->entries[i];
+
+		seq_printf(m, "uat_scan_entry[%u]: ", i);
+		ptmon_print_uat_scan_fields(m, READ_ONCE(e->reason),
+					    READ_ONCE(e->region_role),
+					    READ_ONCE(e->page_idx),
+					    READ_ONCE(e->table_pa),
+					    READ_ONCE(e->level),
+					    READ_ONCE(e->entry_idx),
+					    READ_ONCE(e->pte),
+					    READ_ONCE(e->target_pa),
+					    READ_ONCE(e->target_type),
+					    READ_ONCE(e->flags));
+	}
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(ptmon_uat);

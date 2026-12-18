@@ -745,6 +745,16 @@ const struct gl2_pt_uat_scan_diag *apple_gl2_ptmon_uat_scan_diag(void)
 		((const u8 *)ptmon_diag_view + GL2_PT_DIAG_UAT_SCAN_OFF);
 }
 
+const struct gl2_pt_uat_scan_log *apple_gl2_ptmon_uat_scan_log(void)
+{
+	if (!ptmon_diag_view ||
+	    ptmon_diag_size < GL2_PT_DIAG_UAT_SCAN_LOG_OFF +
+			      sizeof(struct gl2_pt_uat_scan_log))
+		return NULL;
+	return (const struct gl2_pt_uat_scan_log *)
+		((const u8 *)ptmon_diag_view + GL2_PT_DIAG_UAT_SCAN_LOG_OFF);
+}
+
 const struct gl2_pt_crash_record *apple_gl2_ptmon_crash_record(void)
 {
 	return ptmon_crash_rec;

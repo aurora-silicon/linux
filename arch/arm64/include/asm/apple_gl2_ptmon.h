@@ -438,6 +438,7 @@ static_assert(offsetof(struct gl2_pt_diag_view, cpu_reset) == GL2_PT_DIAG_RESET_
 static_assert(sizeof(struct gl2_pt_diag_view) == 10816);
 
 #define GL2_PT_DIAG_UAT_SCAN_OFF		10880U
+#define GL2_PT_DIAG_UAT_SCAN_LOG_OFF		10928U
 
 #define GL2_PT_UAT_SCAN_ERR_NONE		0U
 #define GL2_PT_UAT_SCAN_ERR_BAD_DESC		1U
@@ -455,6 +456,8 @@ static_assert(sizeof(struct gl2_pt_diag_view) == 10816);
 #define GL2_PT_UAT_SCAN_ERR_SEC_ROOT		13U
 #define GL2_PT_UAT_SCAN_ERR_LEAF_NOT_FW_MEM	14U
 #define GL2_PT_UAT_SCAN_ERR_CHILD_UNOWNED	15U
+#define GL2_PT_UAT_SCAN_ERR_COUNT		16U
+#define GL2_PT_UAT_SCAN_LOG_MAX			8U
 
 #define GL2_PT_UAT_SCAN_F_IN_ADOPT		BIT(0)
 #define GL2_PT_UAT_SCAN_F_SEC_ROOT		BIT(1)
@@ -477,6 +480,31 @@ struct gl2_pt_uat_scan_diag {
 };
 
 static_assert(sizeof(struct gl2_pt_uat_scan_diag) == 48);
+
+struct gl2_pt_uat_scan_entry {
+	u64 pte;
+	u64 target_pa;
+	u64 table_pa;
+	u16 entry_idx;
+	u8 region_role;
+	u8 page_idx;
+	u8 level;
+	u8 reason;
+	u8 target_type;
+	u8 flags;
+};
+
+static_assert(sizeof(struct gl2_pt_uat_scan_entry) == 32);
+
+struct gl2_pt_uat_scan_log {
+	u64 seq;
+	u32 total_count;
+	u32 recorded;
+	u32 reason_counts[GL2_PT_UAT_SCAN_ERR_COUNT];
+	struct gl2_pt_uat_scan_entry entries[GL2_PT_UAT_SCAN_LOG_MAX];
+};
+
+static_assert(sizeof(struct gl2_pt_uat_scan_log) == 336);
 
 struct gl2_pt_crash_record {
 	u32 magic;
@@ -750,6 +778,7 @@ u64 apple_gl2_ptmon_sctlr_clr_only_mask(void);
 const struct gl2_pt_diag_view *apple_gl2_ptmon_diag_view(void);
 bool apple_gl2_ptmon_has_reset_diag(void);
 const struct gl2_pt_uat_scan_diag *apple_gl2_ptmon_uat_scan_diag(void);
+const struct gl2_pt_uat_scan_log *apple_gl2_ptmon_uat_scan_log(void);
 const struct gl2_pt_crash_record *apple_gl2_ptmon_crash_record(void);
 const struct gl2_pt_dma_inv_view *apple_gl2_ptmon_dma_inv(void);
 u32 apple_gl2_ptmon_dma_inv_bad_version(void);
