@@ -401,7 +401,7 @@ ASAHI_TESTS = {
                                   (['--keep-on-unplug'], KILL), (['--release-on-sleep'], KILL),
                                   (['--release-at-prepare'], KILL), (['--keep-after-sleep'], KILL),
                                   (['--keep-on-safe'], KILL), (['--ignore-replug'], KILL),
-                                  (['--unlocked-blink'], KILL)],
+                                  (['--unlocked-blink'], KILL), (['--unasserted-blink-end'], KILL)],
     'dcpext26-queue-tests.py': [([], PASS), (['--drop-v27-close'], KILL)],
     'rtkit-v27-late-tests.py': [(out(), PASS), (out() + ['--consume-committed'], KILL),
                                 (out() + ['--fail-foreign'], KILL)],

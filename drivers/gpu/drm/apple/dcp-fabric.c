@@ -164,7 +164,10 @@ struct apple_dcp_typec_port {
 	struct apple_dcp *split_dcp;
 	/* how long dpin1 waits for dpin0's tile hint before routing normally */
 	unsigned long tile_hint_deadline;
-	/* last mux state acted on, to collapse the per-candidate notifications */
+	/*
+	 * last mux state acted on, to collapse the per-candidate notifications;
+	 * applied_alt is the port controller's and only compared, never followed
+	 */
 	struct typec_altmode *applied_alt;
 	unsigned long applied_mode;
 	u32 applied_status;
@@ -2777,6 +2780,73 @@ void dcp_typec_handback_done(struct apple_dcp *dcp)
 	}
 }
 
+static int dcp_typec_route_apply_locked(struct typec_mux_dev *mux,
+					struct typec_mux_state *state);
+
+/*
+ * The DP alt mode a held HPD low is applied with when its hold ends. The port
+ * controller's own altmode is only lent for its mux call: it may be gone by
+ * then (the port controller unregisters it when it is removed). Static, not
+ * on the stack: port->applied_alt keeps the address, and compares it.
+ */
+static struct typec_altmode dcp_typec_held_dp_alt = { .svid = USB_TYPEC_DP_SID };
+
+/*
+ * Drop @port's hold of an HPD low without applying it. typec_blink_wq is
+ * cancelled, not waited for: it takes dcp_typec_fabric_lock, and finds no
+ * hold if it runs already.
+ */
+static void dcp_typec_blink_cancel(struct apple_dcp_typec_port *port)
+{
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	if (port->blink_held && port->owner)
+		cancel_delayed_work(&port->owner->dcp->typec_blink_wq);
+	port->blink_held = false;
+}
+
+/* End @port's hold of an HPD low, and apply that low as reported: an unplug. */
+static int dcp_typec_blink_end_locked(struct apple_dcp_typec_port *port)
+{
+	struct typec_displayport_data dp = {
+		.status = port->applied_status,
+		.conf = port->applied_conf,
+	};
+	struct typec_mux_state state = {
+		.alt = &dcp_typec_held_dp_alt,
+		.mode = port->applied_mode,
+		.data = &dp,
+	};
+	struct typec_mux_dev *mux = port->owner ? port->owner->typec_mux : NULL;
+
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	dcp_typec_blink_cancel(port);
+	port->applied_valid = false;
+	if (IS_ERR_OR_NULL(mux))
+		return 0;
+	return dcp_typec_route_apply_locked(mux, &state);
+}
+
+/*
+ * The port controller moves @port to @state. A held HPD low ends unless
+ * @state is the same DP link, in the same pin assignment and configuration
+ * (dcp_typec_blink_back()): leaving DP alt mode, or changing the link, is an
+ * unplug. It is applied now, before any provider moves the PHY, and before
+ * HPD high on the new link is taken as a new connect.
+ */
+static int dcp_typec_blink_release_locked(struct apple_dcp_typec_port *port,
+					  const struct typec_mux_state *state)
+{
+	const struct typec_displayport_data *dp = state->data;
+
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	if (!port->blink_held ||
+	    (dcp_typec_route_is_dp(state) && dp &&
+	     dcp_typec_blink_back(port->applied_mode, port->applied_conf, state->mode,
+				  dp->conf)))
+		return 0;
+	return dcp_typec_blink_end_locked(port);
+}
+
 static int dcp_typec_route_prepare(struct typec_mux_dev *mux,
 				   struct typec_mux_state *state)
 {
@@ -2787,7 +2857,9 @@ static int dcp_typec_route_prepare(struct typec_mux_dev *mux,
 
 	guard(mutex)(&dcp_typec_fabric_lock);
 	if (state->mode != TYPEC_STATE_SAFE)
-		return port->safe_pending ? -EAGAIN : 0;
+		return port->safe_pending ? -EAGAIN : dcp_typec_blink_release_locked(port, state);
+	/* The release below covers a held HPD low: its work must not apply it too. */
+	dcp_typec_blink_cancel(port);
 	if (!port->owner || port->owner->tunnel)
 		return 0;
 	dcp = port->owner->dcp;
@@ -3117,6 +3189,17 @@ static int dcp_typec_route_apply_locked(struct typec_mux_dev *mux,
 	    port->applied_status == dp_status && port->applied_conf == dp_conf)
 		return 0;
 
+	/*
+	 * HPD back within a hold, on a link with another pin assignment or
+	 * configuration than the held one: a new link. The held low is applied
+	 * first, then this state: an unplug and a new connect, not an IRQ_HPD.
+	 */
+	if (hpd) {
+		ret = dcp_typec_blink_release_locked(port, state);
+		if (ret)
+			return ret;
+	}
+
 	port->applied_alt = state->alt;
 	port->applied_mode = state->mode;
 	port->applied_status = dp_status;
@@ -3126,14 +3209,18 @@ static int dcp_typec_route_apply_locked(struct typec_mux_dev *mux,
 
 	/*
 	 * A direct DP-alt sink's HPD blink right after it came up: hold the HPD low,
-	 * the port keeps its route and HPD; see dcp_typec_blink_holds().
+	 * the port keeps its route and HPD; see dcp_typec_blink_holds(). A low that
+	 * comes with DP_STATUS_EXIT_DP_MODE ends the DP configuration in use: the
+	 * partner asks to leave DP alt mode, or the port controller releases the
+	 * display before it ends or changes the configuration (an unplug, a new
+	 * partner, another pin assignment). Never a blink.
 	 */
 	if (is_dp && port->owner && !port->owner->tunnel && port->hpd) {
 		struct apple_dcp *dcp = port->owner->dcp;
 
 		if (!hpd && dcp->typec_connector &&
-		    dcp_typec_blink_holds(port->hpd_up_at, port->blink_spent,
-					  port->blink_held, jiffies) &&
+		    dcp_typec_blink_holds(port->hpd_up_at, port->blink_spent, port->blink_held,
+					  dp_status & DP_STATUS_EXIT_DP_MODE, jiffies) &&
 		    queue_delayed_work(system_freezable_wq, &dcp->typec_blink_wq,
 				       msecs_to_jiffies(DCP_TYPEC_BLINK_HOLD_MS))) {
 			port->blink_spent = true;
@@ -3144,6 +3231,7 @@ static int dcp_typec_route_apply_locked(struct typec_mux_dev *mux,
 			port->applied_valid = true;
 			return 0;
 		}
+		/* Held on this very link (dcp_typec_blink_release_locked() above). */
 		if (hpd && port->blink_held) {
 			cancel_delayed_work(&dcp->typec_blink_wq);
 			port->blink_held = false;
@@ -3151,11 +3239,8 @@ static int dcp_typec_route_apply_locked(struct typec_mux_dev *mux,
 			dev_info(dcp->dev, "Type-C sink HPD back within the hold: serviced as an IRQ_HPD\n");
 		}
 	}
-	if (!hpd || !is_dp) {
-		if (port->blink_held && port->owner)
-			cancel_delayed_work(&port->owner->dcp->typec_blink_wq);
-		port->blink_held = false;
-	}
+	if (!hpd || !is_dp)
+		dcp_typec_blink_cancel(port);
 
 	/* did the pairing pass count this port's direct stream so far? */
 	was_counted = port->dp_wanted && port->dp_hpd;
@@ -3409,36 +3494,34 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 
 /*
  * The hold of a Type-C sink's HPD low ran out, HPD still low: the unplug goes on,
- * from the state the port controller reported last.
+ * from the HPD low the port controller reported (see dcp_typec_blink_end_locked()).
  */
 void dcp_typec_blink_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
 					     typec_blink_wq);
 	struct apple_dcp_typec_port *port;
-	struct typec_mux_dev *mux = NULL;
-	struct typec_displayport_data dp = {};
-	struct typec_mux_state state = {};
+	struct typec_mux_dev *mux;
+	int ret;
 
 	guard(mutex)(&dcp_typec_fabric_lock);
 	list_for_each_entry(port, &dcp_typec_ports, link) {
 		if (!port->blink_held || !port->owner || port->owner->dcp != dcp)
 			continue;
-		port->blink_held = false;
-		port->applied_valid = false;
-		dp.status = port->applied_status;
-		dp.conf = port->applied_conf;
-		state.alt = port->applied_alt;
-		state.mode = port->applied_mode;
-		state.data = &dp;
+		/*
+		 * A release the firmware refused stays pending, see
+		 * dcp_fabric_finish_unplug(); the port's SAFE state releases it too.
+		 */
 		mux = port->owner->typec_mux;
-		break;
-	}
-	if (IS_ERR_OR_NULL(mux))
+		ret = dcp_typec_blink_end_locked(port);
+		if (ret)
+			dev_warn(dcp->dev, "Type-C sink HPD hold ended, display not released: %d\n",
+				 ret);
+		else if (!IS_ERR_OR_NULL(mux))
+			dev_info(dcp->dev, "Type-C sink HPD still low after %u ms: unplugged\n",
+				 DCP_TYPEC_BLINK_HOLD_MS);
 		return;
-	dev_info(dcp->dev, "Type-C sink HPD still low after %u ms: unplugged\n",
-		 DCP_TYPEC_BLINK_HOLD_MS);
-	dcp_typec_route_apply_locked(mux, &state);
+	}
 }
 
 /*

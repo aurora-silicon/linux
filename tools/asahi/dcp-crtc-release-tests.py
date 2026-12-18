@@ -41,15 +41,16 @@ if '--keep-on-safe' in sys.argv:
     # The call in the port's SAFE state: the first of the fabric's unplug calls.
     src['dcp-fabric.c'] = src['dcp-fabric.c'].replace('dcp_dptx_unplug_oob(', 'dcp_dptx_disconnect_oob(', 1)
 if '--unlocked-blink' in sys.argv:
-    mutate('dcp-fabric.c', '\tguard(mutex)(&dcp_typec_fabric_lock);\n\tlist_for_each_entry(port, &dcp_typec_ports, link) {\n'
-           '\t\tif (!port->blink_held || !port->owner || port->owner->dcp != dcp)\n\t\t\tcontinue;\n'
-           '\t\tport->blink_held = false;\n\t\tport->applied_valid = false;\n\t\tdp.status',
-           '\tlist_for_each_entry(port, &dcp_typec_ports, link) {\n'
-           '\t\tif (!port->blink_held || !port->owner || port->owner->dcp != dcp)\n\t\t\tcontinue;\n'
-           '\t\tport->blink_held = false;\n\t\tport->applied_valid = false;\n\t\tdp.status')
+    mutate('dcp-fabric.c', '\tint ret;\n\n\tguard(mutex)(&dcp_typec_fabric_lock);\n\tlist_for_each_entry(port, &dcp_typec_ports, link) {\n'
+           '\t\tif (!port->blink_held || !port->owner || port->owner->dcp != dcp)\n',
+           '\tint ret;\n\n\tlist_for_each_entry(port, &dcp_typec_ports, link) {\n'
+           '\t\tif (!port->blink_held || !port->owner || port->owner->dcp != dcp)\n')
 if '--ignore-replug' in sys.argv:
     mutate('iomfb.c', "\t      READ_ONCE(dcp->typec_cable_connected)) && conn->state)",
            "\t      false) && conn->state)")
+if '--unasserted-blink-end' in sys.argv:
+    mutate('dcp-fabric.c', '\tlockdep_assert_held(&dcp_typec_fabric_lock);\n\tdcp_typec_blink_cancel(port);\n'
+           '\tport->applied_valid = false;\n', '\tdcp_typec_blink_cancel(port);\n\tport->applied_valid = false;\n')
 
 # Who ends a display (its CRTC is released) and who only its link. A new caller has to choose.
 ENDS = {'apple_connector_oob_hotplug', 'dcp_typec_unplug', 'dcp_typec_route_prepare', 'dcp_typec_route_apply_locked',
@@ -73,22 +74,51 @@ for f, text in src.items():
             sys.exit(1)
 
 # The port controller's report ends a display (above) under dcp_typec_fabric_lock: applied by
-# the mux callback, or by typec_blink_wq once an HPD low it held runs out still low.
+# the mux callback, or by typec_blink_wq once an HPD low it held runs out still low. A
+# *_locked helper asserts the lock, and each of its callers has to hold it.
 fabric = src['dcp-fabric.c']
 starts = [(m.start(), m.group(1))
           for m in re.finditer(r'^\w[\w \t*]*?\b(\w+)\([^;{}]*\)\n\{', fabric, re.M)]
+
+
+def callers(fn):
+    found = []
+    for m in re.finditer(r'\b' + fn + r'\((?!struct|const struct)', fabric):
+        if '*' in fabric[fabric.rfind('\n', 0, m.start()):m.start()]:
+            continue        # a comment
+        before = [s for s in starts if s[0] < m.start()]
+        if not before or before[-1][1] == fn and fabric.rfind('\n{', 0, m.start()) < before[-1][0]:
+            continue        # the definition itself
+        found.append((before[-1], m.start()))
+    return found
+
+
+def locked(fn, at, call, seen):
+    if fn in seen:
+        return True         # recursion: decided by its other callers
+    body = fabric[at:call]
+    if 'guard(mutex)(&dcp_typec_fabric_lock);' in body:
+        return True
+    if not fn.endswith('_locked') or 'lockdep_assert_held(&dcp_typec_fabric_lock);' not in body:
+        return False
+    seen = seen | {fn}
+    return all(locked(name, a, c, seen) for (a, name), c in callers(fn))
+
+
 appliers = set()
-for m in re.finditer(r'\bdcp_typec_route_apply_locked\((?!struct)', fabric):
-    if '*' in fabric[fabric.rfind('\n', 0, m.start()):m.start()]:
-        continue        # a comment
-    at, caller = [s for s in starts if s[0] < m.start()][-1]
+for (at, caller), call in callers('dcp_typec_route_apply_locked'):
     appliers.add(caller)
-    if 'guard(mutex)(&dcp_typec_fabric_lock);' not in fabric[at:m.start()]:
-        print(f'FAIL line {fabric.count(chr(10), 0, m.start()) + 1} of dcp-fabric.c: {caller}() applies '
+    if not locked(caller, at, call, frozenset({'dcp_typec_route_apply_locked'})):
+        print(f'FAIL line {fabric.count(chr(10), 0, call) + 1} of dcp-fabric.c: {caller}() applies '
               'a Type-C report without dcp_typec_fabric_lock', file=sys.stderr)
         sys.exit(1)
-if appliers != {'dcp_typec_route_apply', 'dcp_typec_blink_work'}:
+if appliers != {'dcp_typec_route_apply', 'dcp_typec_blink_end_locked'}:
     print(f'FAIL line 0: Type-C reports applied by {sorted(appliers)}', file=sys.stderr)
+    sys.exit(1)
+if {name for (_, name), _ in callers('dcp_typec_blink_end_locked')} != \
+        {'dcp_typec_blink_work', 'dcp_typec_blink_release_locked'}:
+    print('FAIL line 0: a held HPD low is ended by '
+          f'{sorted(name for (_, name), _ in callers("dcp_typec_blink_end_locked"))}', file=sys.stderr)
     sys.exit(1)
 
 # The port drivers' notifiers take tunnels down at PREPARE: this one has to come first.
