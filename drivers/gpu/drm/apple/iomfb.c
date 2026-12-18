@@ -9205,18 +9205,19 @@ static void iomfb_reservation_drop_locked(struct iomfb_reservation *resv)
  * sent as nothing: displayed on both engines, the present then releases the
  * peer's holds of that slot.
  */
-static void iomfb_peer_fit_h17p(struct apple_dcp *dcp, struct iomfb_atomic_input *in)
+static void iomfb_peer_fit_h17p(struct apple_dcp *dcp, struct iomfb_atomic_input *in,
+				unsigned int budget)
 {
 	u8 peers = iomfb_peers_h17p(dcp);
 	unsigned int slot;
 
 	for (slot = 0; peers && slot < SWAP_SURFACES; slot++) {
 		if (!in->fb[slot] ||
-		    iomfb_slot_fits_h17p(dcp, slot, in->fb[slot], peers))
+		    iomfb_slot_fits_budget_h17p(dcp, slot, in->fb[slot], peers, budget))
 			continue;
 		dev_warn_ratelimited(dcp->dev,
 				     "slot %u sent empty: the peer keeps %u framebuffers it may read\n",
-				     slot, IOMFB_DROPPED_MAX);
+				     slot, budget);
 		drm_framebuffer_put(in->fb[slot]);
 		in->fb[slot] = NULL;
 		in->shown &= ~BIT(slot);
@@ -9228,6 +9229,7 @@ static void iomfb_atomic_start(struct apple_dcp *dcp,
 {
 	struct iomfb_atomic_transaction *atomic = container_of(transaction,
 					 struct iomfb_atomic_transaction, transaction);
+	unsigned int budget = atomic->resv ? atomic->resv->budget : IOMFB_DROPPED_MAX;
 
 	/* From here the present's own scanout counts for it. */
 	iomfb_reservation_drop_locked(atomic->resv);
@@ -9237,7 +9239,7 @@ static void iomfb_atomic_start(struct apple_dcp *dcp,
 		return;
 	}
 	if (!dcp_is_ext26(dcp))
-		iomfb_peer_fit_h17p(dcp, &atomic->input);
+		iomfb_peer_fit_h17p(dcp, &atomic->input, budget);
 	atomic->scanout = iomfb_scanout_prepare_h17p(dcp, &atomic->input);
 	if (!atomic->scanout) {
 		/* Only native26 admission refuses unexposed backing nonfatally. */
@@ -9475,6 +9477,7 @@ int dcp_reserve_scanout(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 	crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
 	if (crtc_state && drm_atomic_crtc_needs_modeset(crtc_state))
 		budget = 2 * IOMFB_DROPPED_MAX;
+	resv->budget = budget;
 	for_each_new_plane_in_state(commit, plane, state, i) {
 		slot = to_apple_plane(plane)->iomfb_surf;
 		if (state->crtc == crtc && state->visible && state->fb &&

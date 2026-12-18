@@ -95,6 +95,7 @@ struct iomfb_reservation {
 	/* On apple_atomic_state.reservations until the commit's flush takes it */
 	struct list_head commit_link;
 	struct apple_dcp *dcp;
+	unsigned int budget;
 	struct drm_framebuffer *fb[SWAP_SURFACES];
 };
 

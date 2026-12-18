@@ -126,10 +126,13 @@ static int iomfb_atomic_input_get(struct iomfb_atomic_input *in,struct drm_crtc 
 }
 static void iomfb_flush_input_h17p(struct apple_dcp *d,const struct iomfb_atomic_input *in){iomfb_flush_h17p(d,NULL,NULL);}
 #define iomfb_flush_input_v27 iomfb_flush_input_h17p
-struct iomfb_reservation {struct list_head link;struct apple_dcp *dcp;struct drm_framebuffer *fb[SWAP_SURFACES];};
-static u8 iomfb_peers_h17p(struct apple_dcp *d){return 0;}
-static bool iomfb_slot_fits_h17p(struct apple_dcp *d,unsigned slot,const struct drm_framebuffer *fb,u8 peers){return true;}
-static struct iomfb_reservation *iomfb_reservation_take(struct apple_dcp *d,struct drm_atomic_commit *s){return NULL;}
+struct iomfb_reservation {struct list_head link;struct apple_dcp *dcp;unsigned int budget;struct drm_framebuffer *fb[SWAP_SURFACES];};
+static u8 mock_peers;
+static unsigned int mock_held_count;
+static u8 iomfb_peers_h17p(struct apple_dcp *d){return mock_peers;}
+static bool iomfb_slot_fits_budget_h17p(struct apple_dcp *d,unsigned slot,const struct drm_framebuffer *fb,u8 peers,unsigned int budget){return mock_held_count < budget;}
+static struct iomfb_reservation *mock_resv;
+static struct iomfb_reservation *iomfb_reservation_take(struct apple_dcp *d,struct drm_atomic_commit *s){struct iomfb_reservation *r=mock_resv;mock_resv=NULL;return r;}
 '''
 names = ['ext26_scanout_bytes', 'iomfb_scanout_release_h17p',
          'iomfb_scanout_prepare_h17p', 'iomfb_scanout_put_h17p',
@@ -192,6 +195,29 @@ int main(void){
  iomfb_queue_atomic(&x,&c,&s);iomfb_queue_work(&x.iomfb.work);
  x.present_state_h17p.pending=false;iomfb_queue_advance(&x);
  assert(x.ext26_retained_bytes==(32ULL<<20)&&fb.refs==32&&!x.iomfb.next_scanout);
+ /* Paired modeset carries doubled budget into iomfb_peer_fit_h17p: 9th FB survives at 8 held. */
+ {
+  struct apple_dcp p={0};setup(&p);p.native=false;
+  struct drm_framebuffer fb9={.obj={&o},.refs=1};
+  struct drm_atomic_commit ms={.refs=1,.count=1,.new={{.crtc=&c,.visible=true,.fb=&fb9}}};
+  struct iomfb_reservation *r=calloc(1,sizeof(*r));
+  INIT_LIST_HEAD(&r->link);r->dcp=&p;r->budget=2*IOMFB_DROPPED_MAX;
+  mock_peers=1;mock_held_count=IOMFB_DROPPED_MAX;mock_resv=r;
+  iomfb_queue_atomic(&p,&c,&ms);iomfb_queue_work(&p.iomfb.work);
+  assert(p.iomfb.next_scanout && p.iomfb.next_scanout->fb[0]==&fb9);
+  p.present_state_h17p.pending=false;iomfb_queue_advance(&p);
+  iomfb_scanout_put_h17p(&p,p.iomfb.next_scanout);p.iomfb.next_scanout=NULL;
+  /* Ordinary non-modeset commit at the same 8 held drops the 9th FB in peer_fit. */
+  struct iomfb_reservation *r2=calloc(1,sizeof(*r2));
+  INIT_LIST_HEAD(&r2->link);r2->dcp=&p;r2->budget=IOMFB_DROPPED_MAX;
+  mock_resv=r2;
+  iomfb_queue_atomic(&p,&c,&ms);iomfb_queue_work(&p.iomfb.work);
+  assert(p.iomfb.next_scanout && p.iomfb.next_scanout->fb[0]==NULL);
+  p.present_state_h17p.pending=false;iomfb_queue_advance(&p);
+  iomfb_scanout_put_h17p(&p,p.iomfb.next_scanout);p.iomfb.next_scanout=NULL;
+  mock_peers=0;mock_held_count=0;
+  assert(fb9.refs==1&&ms.refs==1);
+ }
  /* Fixture-only teardown; this is not a production DMA-retirement claim. */
  struct iomfb_scanout_h17p *f,*n;
  list_for_each_entry_safe(f,n,&x.ext26_retained,link){list_del(&f->link);iomfb_scanout_release_h17p(f);}
