@@ -1477,6 +1477,102 @@ const _: () = {
 /// board: every cross-pair TA kick waits on it with class 2 (stock `CrossPairOrder::All`).
 static LAST_J813_FRAGMENT: AtomicU64 = AtomicU64::new(0);
 
+/// How G17P queues with two render pairs place and order their renders (debugfs `cached_pool`),
+/// so that a trial shows the second pair takes renders and how often the pairs wait on each
+/// other.
+pub(crate) struct G17pPairStats {
+    /// Renders published on each pair.
+    pub(crate) kicks: [AtomicU64; RENDER_PAIRS_MAX],
+    /// Renders of an independent burst placed on the less loaded pair.
+    pub(crate) spread: AtomicU64,
+    /// Tiling kicks that waited for the other pair's fragment work (tiling prefix or an
+    /// overlapping attachment).
+    pub(crate) ta_waits: AtomicU64,
+    /// Fragment kicks that waited for the other pair's fragment work (fragment prefix).
+    pub(crate) fs_waits: AtomicU64,
+    /// Second render pairs built.
+    pub(crate) siblings: AtomicU64,
+}
+
+pub(crate) static G17P_PAIR_STATS: G17pPairStats = G17pPairStats {
+    kicks: [const { AtomicU64::new(0) }; RENDER_PAIRS_MAX],
+    spread: AtomicU64::new(0),
+    ta_waits: AtomicU64::new(0),
+    fs_waits: AtomicU64::new(0),
+    siblings: AtomicU64::new(0),
+};
+static G17P_PAIR1_SEEN: AtomicBool = AtomicBool::new(false);
+
+impl G17pPairStats {
+    pub(crate) fn rows(&self) -> [(&'static str, u64); 6] {
+        let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        [
+            ("render_pair0_kicks", ld(&self.kicks[0])), ("render_pair1_kicks", ld(&self.kicks[1])),
+            ("render_pair_spread", ld(&self.spread)), ("render_pair_ta_waits", ld(&self.ta_waits)),
+            ("render_pair_fs_waits", ld(&self.fs_waits)),
+            ("render_pair_siblings", ld(&self.siblings)),
+        ]
+    }
+
+    fn note_kick(&self, pair: usize) {
+        if let Some(n) = self.kicks.get(pair) { n.fetch_add(1, Ordering::Relaxed); }
+        if pair == 1 && !G17P_PAIR1_SEEN.swap(true, Ordering::Relaxed) {
+            pr_info!("drm_aurora: first render on the second render pair\n");
+        }
+    }
+}
+
+/// What a render of a G17P queue with two render pairs waits for on the other pair.
+#[derive(Clone, Copy, Default)]
+struct G17pCrossPair {
+    /// Tiling kick waits: the other pair's fragment kick through the tiling prefix, and the
+    /// fragment kick of the other pair's newest live render whose attachments overlap this
+    /// one's. The overlap stays on tiling: userspace is told partial renders are ordered
+    /// (it loads tiles an earlier render stored behind a fragment wait alone), and a partial
+    /// render of this one would otherwise run before that render's tile stores on its pair.
+    ta_fs: [Option<(u32, u64)>; 2],
+    /// Tiling kick wait that keeps the queue's tiling order: the other pair's tiling kick
+    /// through the fragment prefix (asahi `tiling_prefix`), when the tiling prefix waits for
+    /// none of that pair's fragment work.
+    ta_ta: Option<(u32, u64)>,
+    /// Fragment kick wait: the other pair's fragment kick through the fragment prefix.
+    fs_fs: Option<(u32, u64)>,
+}
+
+/// The waits of `cmd` on `other_pair` ([`G17pCrossPair`]). A prefix counts back from the
+/// render (`ta_prior_render`, `frag_prior_render`): the render it names and every earlier one,
+/// all of them for a count past the start of the queue; the render log gives the newest kick
+/// of the other pair within it. Nothing while the other pair is idle.
+fn g17p_cross_pair_waits(
+    q: &Queue, g: &QueueInner, cmd: &DecodedCmd, other_pair: usize, other_busy: bool,
+) -> G17pCrossPair {
+    let mut w = G17pCrossPair::default();
+    if !other_busy { return w; }
+    let last = g.last_fs_kick[other_pair];
+    let through = |back: u64| -> Option<(u32, u64)> {
+        match back {
+            0 => None,
+            b if b >= cmd.rseq => last,
+            b => fs_kick_through(last, g.render_log.through(cmd.rseq - b, other_pair)),
+        }
+    };
+    w.ta_fs[0] = through(cmd.render.ta_prior_render);
+    if g.render_live.is_some() {
+        if let Some(f) = Footprint::of(cmd) {
+            w.ta_fs[1] = q.render_overlap(g, &f, Some(other_pair), 0).map(|(_, kick, _)| kick);
+        }
+    }
+    w.fs_fs = through(cmd.render.frag_prior_render);
+    if w.ta_fs[0].is_none() {
+        let ta_qid = match other_pair {
+            0 => g.sksm_render.as_ref().map(|sr| sr.ta_qid),
+            _ => g.render_sibling.as_ref().map(|sib| sib.graph.ta_qid),
+        };
+        w.ta_ta = w.fs_fs.zip(ta_qid).map(|((_, ts), qid)| (qid, ts));
+    }
+    w
+}
+
 fn m5_dependency_class(is_m5: bool) -> u64 {
     if is_m5 && !crate::chip::m5_board().g17d_forms { 1 } else { 2 }
 }
@@ -7846,8 +7942,17 @@ impl Queue {
             });
         let other_pair = 1 - rend_pair;
         let other_busy = self.render_busy(g, other_pair);
+        let is_m5_pre = self.spec.is_m5_family();
+        /* G17P with two render pairs orders a render behind the other pair as stock does on
+         * T6041 26B123, whose firmware advertises no ordered partial renders (`fragment_busy`
+         * false, asahi `render_barriers`): the fragment prefix waits in the fragment kick, so
+         * that this render tiles while the other pair still shades the renders it reads. */
+        let g17p_pairs = !is_m5_pre && !self.spec.is_classic() && self.spec.render_pairs() > 1;
+        let cross = if g17p_pairs {
+            g17p_cross_pair_waits(self, g, cmd, other_pair, other_busy)
+        } else { G17pCrossPair::default() };
         let mut other_fs_kick = if other_busy { g.last_fs_kick[other_pair] } else { None };
-        let footprint = Footprint::of(cmd).filter(|_| g.render_live.is_some());
+        let footprint = Footprint::of(cmd).filter(|_| !g17p_pairs && g.render_live.is_some());
         let mut hazards = [None; RENDER_PAIRS_MAX];
         if let (Some(f), Some(live)) = (footprint.as_ref(), g.render_live.as_ref()) {
             if !render_covered(cmd) {
@@ -7879,7 +7984,24 @@ impl Queue {
                 }
             }
         }
-        let is_m5_pre = self.spec.is_m5_family();
+        if g17p_pairs {
+            /* `g17p_cross_pair_waits` holds every wait on the other pair; an overlap that is
+             * also the tiling prefix's wait folds into it. */
+            other_fs_kick = cross.ta_fs[0];
+            hazards[other_pair] = match (cross.ta_fs[0], cross.ta_fs[1]) {
+                (Some(a), Some(b)) if a.0 == b.0 => {
+                    other_fs_kick = Some(a.max(b));
+                    None
+                }
+                (_, overlap) => overlap,
+            };
+            if other_fs_kick.is_some() || hazards[other_pair].is_some() {
+                G17P_PAIR_STATS.ta_waits.fetch_add(1, Ordering::Relaxed);
+            }
+            if cross.fs_fs.is_some() {
+                G17P_PAIR_STATS.fs_waits.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         let (ta_log_through, frag_log_through) = if is_m5_pre {
             (
                 same_pair_log_through(
@@ -8207,12 +8329,15 @@ impl Queue {
         }
         let ke_off = kick_entry_off(kick_ts);
         let mut ta_deps = [(0u32, 0u64, 0u64);
-            1 + RENDER_PAIRS_MAX + COMPUTE_CHANNELS_MAX + FW_WAITS];
+            2 + RENDER_PAIRS_MAX + COMPUTE_CHANNELS_MAX + FW_WAITS];
         let mut ta_deps_len = 0usize;
         /* With a second pair, the fragment prefix of a G17P render can sit on the other pair,
          * whose fragment work this render's fragment work no longer follows in kick order:
          * tiling then waits for it, as on M5. */
-        let prior_render = if is_m5 || self.spec.render_pairs() > 1 { render_covered(cmd) } else {
+        let prior_render = if is_m5 { render_covered(cmd) } else if self.spec.render_pairs() > 1 {
+            /* `other_fs_kick` holds just what tiling waits for (`g17p_cross_pair_waits`). */
+            true
+        } else {
             cmd.render.ta_prior_render != 0
         };
         if let Some(wait_ts) = m5_order.ta_wait_ts {
@@ -8221,6 +8346,10 @@ impl Queue {
         }
         if let (true, Some((oqid, ots))) = (prior_render, other_fs_kick) {
             ta_deps[ta_deps_len] = (oqid, ots, 2u64);
+            ta_deps_len += 1;
+        }
+        if let Some((tqid, tts)) = cross.ta_ta {
+            ta_deps[ta_deps_len] = (tqid, tts, 1u64);
             ta_deps_len += 1;
         }
         for (pair_i, hazard) in hazards.into_iter().enumerate() {
@@ -8235,10 +8364,14 @@ impl Queue {
             ta_deps[ta_deps_len] = *dep;
             ta_deps_len += 1;
         }
-        let mut fs_deps = [(0u32, 0u64, 0u64); 1 + COMPUTE_CHANNELS_MAX];
+        let mut fs_deps = [(0u32, 0u64, 0u64); 2 + COMPUTE_CHANNELS_MAX];
         fs_deps[0] = (sr.ta_qid, kick_ts, 1u64);
         for (i, dep) in fs_comp_deps.iter().take(fs_comp_n).enumerate() { fs_deps[1 + i] = *dep; }
-        let fs_deps_len = 1 + fs_comp_n;
+        let mut fs_deps_len = 1 + fs_comp_n;
+        if let Some((oqid, ots)) = cross.fs_fs {
+            fs_deps[fs_deps_len] = (oqid, ots, 3u64);
+            fs_deps_len += 1;
+        }
         let fw_taken = fw_waits.take(false, rend_pair, &mut ta_deps[ta_deps_len..]);
         ta_deps_len += fw_taken;
         let mut fs_parent_class = m5_order.fs_parent_class;
@@ -8453,6 +8586,7 @@ impl Queue {
         }
         let fs_qid_rec = sr.fs_qid;
         g.last_fs_kick[rend_pair] = Some((fs_qid_rec, kick_ts));
+        if g17p_pairs { G17P_PAIR_STATS.note_kick(rend_pair); }
         g.published_render(
             cmd,
             RenderMark {
@@ -9203,6 +9337,9 @@ impl Queue {
                             ) {
                                 rend_pair = pair;
                             } else { rend_pair = 0; }
+                            if spread && join.is_none() && !self.spec.is_m5_family() {
+                                G17P_PAIR_STATS.spread.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                         let sr: &mut SksmRenderGraph = g.render_graph(rend_pair)?;
                         if !sr.targets.holds(&layout) { return Err(ENOMEM); }
@@ -10865,6 +11002,9 @@ impl Queue {
                                 && g.render_sibling.is_none() && g.render_sibling_claimed {
                                 g.render_sibling = Some(sib);
                                 installed = true;
+                                if !is_m5 {
+                                    G17P_PAIR_STATS.siblings.fetch_add(1, Ordering::Relaxed);
+                                }
                                 None
                             } else { Some(sib) }
                         } else { Some(sib) };

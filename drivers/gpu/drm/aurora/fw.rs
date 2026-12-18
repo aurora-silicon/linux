@@ -2088,6 +2088,9 @@ impl kernel::debugfs::Writer for CachedPoolView {
         ] {
             writeln!(f, "{}={}", k, v)?;
         }
+        for (k, v) in crate::queue::G17P_PAIR_STATS.rows() {
+            writeln!(f, "{}={}", k, v)?;
+        }
         Ok(())
     }
 }

@@ -5113,7 +5113,9 @@ mod tests {
         let heavy = 20_000 * fence::COMMAND_TIMESTAMP_HZ / 1_000_000_000;
         eqs!(rhr(0, 1000, 1000 + heavy - 1) => 0, rhr(0, 0, heavy * 4) => 0,
             rhr(0, 1000, 1000 + heavy) => 1, rhr(1, 2000, 2000 + heavy) => 2,
-            rhr(2, 3000, 3000 + heavy - 1) => 0);
+            rhr(2, 3000, 3000 + heavy - 1) => 1, rhr(4, 1000, 1000 + heavy) => 4,
+            rhr(4, 1000, 1000 + heavy - 1) => 3, rhr(3, 1000, 1000 + heavy - 1) => 2,
+            rhr(4, 9000, 1000) => 0);
         let (slot, mut st) = (stamp_slot!(41), [0u64; 2]);
         let mut recs = [[1000, 1100, 1200, 1000 + heavy]; 2];
         for (r, s) in recs.iter_mut().zip(st.iter_mut()) {
