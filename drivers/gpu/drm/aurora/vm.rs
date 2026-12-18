@@ -2685,6 +2685,7 @@ impl Vm {
         drop(c.kept.take());
     }
 
+    #[inline(never)]
     fn prepare_classic_pair(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, fw: &Arc<Firmware>,
         usage: &Arc<EngineTime>, taken: Option<VmClassicRenderState>,
