@@ -443,6 +443,7 @@ static_assert(offsetof(struct gl2_pt_crash_record, spsr_gl1) == 0x50);
 #define GL2_DMA_INV_S_DEFER_USB		BIT(8)
 #define GL2_DMA_INV_S_ADOPTED		BIT(9)
 #define GL2_DMA_INV_S_FAULTED		BIT(10)
+#define GL2_DMA_INV_S_RO_ONLY		BIT(11)
 
 #define GL2_DMA_INV_REASON_MEDIATED		0U
 #define GL2_DMA_INV_REASON_MEDIATED_QUIESCED	1U
@@ -455,6 +456,7 @@ static_assert(offsetof(struct gl2_pt_crash_record, spsr_gl1) == 0x50);
 #define GL2_DMA_INV_REASON_UNMED_POWER_FAIL	8U
 #define GL2_DMA_INV_REASON_UNMED_FAULT		9U
 #define GL2_DMA_INV_REASON_UNMED_LOCKED_CLAIM	10U
+#define GL2_DMA_INV_REASON_RO_SEALED		11U
 
 #define GL2_DMA_PROBE_F_DID_POWER	BIT(0)
 #define GL2_DMA_PROBE_F_DEFERRED	BIT(1)
