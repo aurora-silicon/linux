@@ -5,8 +5,10 @@
 #include <linux/align.h>
 #include <linux/bits.h>
 #include <linux/errno.h>
+#include <linux/io.h>
 #include <linux/overflow.h>
 #include <linux/sizes.h>
+#include <linux/string.h>
 #include <linux/types.h>
 
 /* DAPF records: four on T6041, T8112 and T8140, five on T6050 and T8132. */
@@ -74,6 +76,8 @@ struct ane_fw_platform {
 	const char * const *reg_names;
 	const u32 *reg_sizes;
 	u32 reg_count;
+	/* Offset of "engine-hi" from "engine" when split; 0 if unsplit. */
+	u32 engine_hi_off;
 	u32 wrapper;
 	u32 mailbox;
 	u32 scratch;
@@ -270,6 +274,89 @@ enum ane_fw_sleep_path {
 static inline bool ane_fw_platform_staged(const struct ane_fw_platform *platform)
 {
 	return platform && platform->owner == ANE_FW_OWNER_EXCLAVE;
+}
+
+struct ane_engine_chunk {
+	u32 off;
+	u32 size;
+	void __iomem *base;
+};
+
+static inline void __iomem *
+ane_engine_chunk_lookup(const struct ane_engine_chunk *chunks, u32 count,
+			u32 off, u32 size)
+{
+	u32 i;
+
+	for (i = 0; i < count; i++) {
+		u32 start = chunks[i].off;
+		u32 len = chunks[i].size;
+
+		if (size <= len && off >= start && off - start <= len - size)
+			return chunks[i].base + (off - start);
+	}
+	return NULL;
+}
+
+static inline int
+ane_engine_chunk_check_hi(u64 eng_start, u64 eng_size, u64 hi_start,
+			  u64 hi_size, u32 *hi_off_out)
+{
+	u64 hi_off;
+
+	if (!eng_size || eng_size > U32_MAX || !hi_size || hi_size > U32_MAX)
+		return -EINVAL;
+	if (hi_start < eng_start || hi_start - eng_start < eng_size)
+		return -EINVAL;
+	hi_off = hi_start - eng_start;
+	if (hi_off > U32_MAX - hi_size)
+		return -EINVAL;
+	if (hi_off_out)
+		*hi_off_out = (u32)hi_off;
+	return 0;
+}
+
+static inline bool
+ane_fw_platform_has_engine_hi(const struct ane_fw_platform *soc)
+{
+	return soc->reg_count >= 2 && soc->reg_names && soc->reg_sizes &&
+	       !strcmp(soc->reg_names[soc->reg_count - 1], "engine-hi");
+}
+
+static inline int
+ane_fw_platform_check_reg_sizes(const struct ane_fw_platform *soc,
+				int name_count, bool has_extra,
+				bool has_engine_hi, const u64 *sizes)
+{
+	bool legacy = false;
+	u32 count = soc->reg_count;
+	u32 legacy_eng = 0;
+	u32 i;
+
+	if (has_extra)
+		return -EINVAL;
+	if (name_count == (int)soc->reg_count) {
+		legacy = false;
+	} else if (ane_fw_platform_has_engine_hi(soc) &&
+		   name_count == (int)(soc->reg_count - 1) &&
+		   !has_engine_hi && soc->engine_hi_off &&
+		   !check_add_overflow(soc->engine_hi_off,
+				       soc->reg_sizes[soc->reg_count - 1],
+				       &legacy_eng)) {
+		legacy = true;
+		count = soc->reg_count - 1;
+	} else {
+		return -EINVAL;
+	}
+
+	for (i = 0; i < count; i++) {
+		u32 expected = (legacy && !strcmp(soc->reg_names[i], "engine")) ?
+			       legacy_eng : soc->reg_sizes[i];
+
+		if (sizes[i] != expected)
+			return -EINVAL;
+	}
+	return 0;
 }
 
 static inline enum ane_fw_sleep_path

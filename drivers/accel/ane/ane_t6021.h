@@ -57,6 +57,7 @@
 #include <linux/device.h>
 #include <linux/mutex.h>
 
+#include "ane_fw_platform.h"
 #include "ane_t6021_boot.h"
 
 /* reg windows (DT reg-names order) */
@@ -378,6 +379,8 @@ struct firmware;
 struct ane_t6021 {
 	struct device *dev;
 	void __iomem *base[ANE_T6021_REG_COUNT];
+	struct ane_engine_chunk engine_chunks[2];
+	u32 engine_chunk_count;
 	int irq;
 
 	struct device **pd_dev;

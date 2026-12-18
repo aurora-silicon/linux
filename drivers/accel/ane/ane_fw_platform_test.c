@@ -122,7 +122,7 @@ static void ane_platform_staged_bind_test(struct kunit *test)
 }
 
 #if IS_BUILTIN(CONFIG_DRM_ACCEL_ANE) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_FW_KUNIT_TEST)
-/* M3 (T8122) H15: three reg windows, five DAPF records at DART0 + 0x4000, cold sleep. */
+/* M3 (T8122) H15: four address ranges, five DAPF records at DART0 + 0x4000, cold sleep. */
 static void ane_t8122_platform_test(struct kunit *test)
 {
 	struct platform_device *pdev = platform_device_alloc("ane-t8122", -1);
@@ -133,8 +133,11 @@ static void ane_t8122_platform_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_t8122_platform.chip_family, 15U);
 	KUNIT_EXPECT_EQ(test, ane_t8122_platform.ane_type, 0xb0U);
 	KUNIT_EXPECT_EQ(test, ane_t8122_platform.hwx_subtype, 6U);
-	KUNIT_EXPECT_EQ(test, ane_t8122_platform.reg_count, 3U);
+	KUNIT_EXPECT_EQ(test, ane_t8122_platform.reg_count, 4U);
+	KUNIT_EXPECT_EQ(test, ane_t8122_platform.reg_sizes[0], 0x1800000U);
 	KUNIT_EXPECT_STREQ(test, ane_t8122_platform.reg_names[2], "aux-0");
+	KUNIT_EXPECT_STREQ(test, ane_t8122_platform.reg_names[3], "engine-hi");
+	KUNIT_EXPECT_EQ(test, ane_t8122_platform.reg_sizes[3], 0x7dc000U);
 	KUNIT_EXPECT_FALSE(test, ane_t8122_platform.has_xl);
 	KUNIT_EXPECT_EQ(test, ane_t8122_platform.dapf_dart, 0U);
 	KUNIT_EXPECT_EQ(test, ane_t8122_platform.dapf_offset, 0x4000U);
@@ -152,7 +155,7 @@ static void ane_t8122_platform_test(struct kunit *test)
 	platform_device_put(pdev);
 }
 
-/* M3 Pro (T6030) H15: six reg windows, aux-0 PWGATE on domain 1, five DAPF records, cold sleep. */
+/* M3 Pro (T6030) H15: seven address ranges, aux-0 PWGATE on domain 1, five DAPF records, cold sleep. */
 static void ane_t6030_platform_test(struct kunit *test)
 {
 	const struct ane_fw_platform *p = &ane_t6030_platform;
@@ -164,9 +167,12 @@ static void ane_t6030_platform_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, p->chip_family, 15U);
 	KUNIT_EXPECT_EQ(test, p->ane_type, 0xc0U);
 	KUNIT_EXPECT_EQ(test, p->hwx_subtype, 6U);
-	KUNIT_EXPECT_EQ(test, p->reg_count, 6U);
+	KUNIT_EXPECT_EQ(test, p->reg_count, 7U);
+	KUNIT_EXPECT_EQ(test, p->reg_sizes[0], 0x1800000U);
 	KUNIT_EXPECT_STREQ(test, p->reg_names[2], "aux-0");
 	KUNIT_EXPECT_STREQ(test, p->reg_names[5], "aux-4");
+	KUNIT_EXPECT_STREQ(test, p->reg_names[6], "engine-hi");
+	KUNIT_EXPECT_EQ(test, p->reg_sizes[6], 0x7dc000U);
 	KUNIT_EXPECT_STREQ(test, p->pwgate_window, "aux-0");
 	KUNIT_EXPECT_EQ(test, p->pwgate_offset, 0x2b6cU);
 	KUNIT_EXPECT_EQ(test, p->pwgate_domain, 1U);
@@ -194,7 +200,7 @@ static void ane_t6030_platform_test(struct kunit *test)
 	platform_device_put(pdev);
 }
 
-/* M3 Max (T6031) H15: six windows, 0x500 PMGR words, five DAPF records, cold sleep. */
+/* M3 Max (T6031) H15: seven address ranges, 0x500 PMGR words, five DAPF records, cold sleep. */
 static void ane_t6031_platform_test(struct kunit *test)
 {
 	const struct ane_fw_platform *p = &ane_t6031_platform;
@@ -206,10 +212,13 @@ static void ane_t6031_platform_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, p->chip_family, 15U);
 	KUNIT_EXPECT_EQ(test, p->ane_type, 0xe0U);
 	KUNIT_EXPECT_EQ(test, p->hwx_subtype, 6U);
-	KUNIT_EXPECT_EQ(test, p->reg_count, 6U);
+	KUNIT_EXPECT_EQ(test, p->reg_count, 7U);
+	KUNIT_EXPECT_EQ(test, p->reg_sizes[0], 0x1800000U);
 	KUNIT_EXPECT_EQ(test, p->reg_sizes[1], 0x10000U);
 	KUNIT_EXPECT_STREQ(test, p->reg_names[4], "aux-3");
 	KUNIT_EXPECT_STREQ(test, p->reg_names[5], "aux-4");
+	KUNIT_EXPECT_STREQ(test, p->reg_names[6], "engine-hi");
+	KUNIT_EXPECT_EQ(test, p->reg_sizes[6], 0x7dc000U);
 	KUNIT_EXPECT_NULL(test, p->pwgate_window);
 	KUNIT_EXPECT_FALSE(test, p->has_xl);
 	KUNIT_EXPECT_EQ(test, p->dapf_dart, 0U);
@@ -231,7 +240,7 @@ static void ane_t6031_platform_test(struct kunit *test)
 }
 
 /*
- * M2 (T8112) 27.2: the legacy H14 windows and seven domains under ANE_SYS,
+ * M2 (T8112) 27.2: five address ranges (split engine) and seven domains under ANE_SYS,
  * the "set" power gate, four DAPF records, the mailbox-owned interrupt line,
  * the J473 preload pin. A node without DT has no hand-off and keeps the
  * legacy path.
@@ -249,8 +258,11 @@ static void ane_t8112_platform_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, p->chip_family, 14U);
 	KUNIT_EXPECT_EQ(test, p->ane_type, 0x80U);
 	KUNIT_EXPECT_EQ(test, p->hwx_subtype, 5U);
-	KUNIT_EXPECT_EQ(test, p->reg_count, 4U);
+	KUNIT_EXPECT_EQ(test, p->reg_count, 5U);
+	KUNIT_EXPECT_EQ(test, p->reg_sizes[0], 0x1800000U);
 	KUNIT_EXPECT_STREQ(test, p->reg_names[2], "set");
+	KUNIT_EXPECT_STREQ(test, p->reg_names[4], "engine-hi");
+	KUNIT_EXPECT_EQ(test, p->reg_sizes[4], 0x7dc000U);
 	KUNIT_EXPECT_STREQ(test, p->pwgate_window, "set");
 	KUNIT_EXPECT_EQ(test, p->pwgate_offset, 0x8b8U);
 	KUNIT_EXPECT_EQ(test, p->domain_count, 7);
@@ -553,6 +565,116 @@ static void ane_t8152_platform_test(struct kunit *test)
 }
 #endif
 
+static void ane_platform_legacy_reg_test(struct kunit *test)
+{
+	static const char * const split_names[] = { "engine", "pmgr", "engine-hi" };
+	static const u32 h15_sizes[] = { 0x1800000, 0x18000, 0x7dc000 };
+	static const u32 h16_sizes[] = { 0x1800000, 0x18000, 0x7b4000 };
+	static const char * const plain_names[] = { "engine", "pmgr" };
+	static const u32 plain_sizes[] = { 0x2000000, 0x18000 };
+	const struct ane_fw_platform h15 = {
+		.reg_names = split_names,
+		.reg_sizes = h15_sizes,
+		.reg_count = ARRAY_SIZE(split_names),
+		.engine_hi_off = 0x1824000,
+	};
+	const struct ane_fw_platform h16 = {
+		.reg_names = split_names,
+		.reg_sizes = h16_sizes,
+		.reg_count = ARRAY_SIZE(split_names),
+		.engine_hi_off = 0x184c000,
+	};
+	const struct ane_fw_platform no_off = {
+		.reg_names = split_names,
+		.reg_sizes = h15_sizes,
+		.reg_count = ARRAY_SIZE(split_names),
+		.engine_hi_off = 0,
+	};
+	const struct ane_fw_platform ovf = {
+		.reg_names = split_names,
+		.reg_sizes = h15_sizes,
+		.reg_count = ARRAY_SIZE(split_names),
+		.engine_hi_off = U32_MAX,
+	};
+	const struct ane_fw_platform plain = {
+		.reg_names = plain_names,
+		.reg_sizes = plain_sizes,
+		.reg_count = ARRAY_SIZE(plain_names),
+	};
+	const u64 h15_split[] = { 0x1800000, 0x18000, 0x7dc000 };
+	const u64 h16_split[] = { 0x1800000, 0x18000, 0x7b4000 };
+	const u64 legacy_ok[] = { 0x2000000, 0x18000, 0 };
+	const u64 legacy_short[] = { 0x1800000, 0x18000, 0 };
+	const u64 legacy_bad_pmgr[] = { 0x2000000, 0x10000, 0 };
+	const u64 split_missing[] = { 0x1800000, 0x18000, 0 };
+
+	/* Split form matches. */
+	KUNIT_EXPECT_EQ(test, ane_fw_platform_check_reg_sizes(&h15, 3, false, true, h15_split), 0);
+	KUNIT_EXPECT_EQ(test, ane_fw_platform_check_reg_sizes(&h16, 3, false, true, h16_split), 0);
+	/* Legacy unsplit 32 MiB form matches both H14/H15 and H16 offsets. */
+	KUNIT_EXPECT_EQ(test, ane_fw_platform_check_reg_sizes(&h15, 2, false, false, legacy_ok), 0);
+	KUNIT_EXPECT_EQ(test, ane_fw_platform_check_reg_sizes(&h16, 2, false, false, legacy_ok), 0);
+	/* Rejections: stray engine-hi, wrong engine size, extra reg, missing hi, bad pmgr. */
+	KUNIT_EXPECT_EQ(test, ane_fw_platform_check_reg_sizes(&h15, 2, false, true, legacy_ok), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ane_fw_platform_check_reg_sizes(&h15, 2, false, false, legacy_short), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ane_fw_platform_check_reg_sizes(&h15, 2, false, false, legacy_bad_pmgr), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ane_fw_platform_check_reg_sizes(&h15, 2, true, false, legacy_ok), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ane_fw_platform_check_reg_sizes(&h15, 3, true, true, h15_split), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ane_fw_platform_check_reg_sizes(&h15, 3, false, false, split_missing), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ane_fw_platform_check_reg_sizes(&h15, 1, false, false, legacy_ok), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ane_fw_platform_check_reg_sizes(&h15, -EINVAL, false, false, legacy_ok), -EINVAL);
+	/* Missing engine_hi_off, overflow, and non-split tables refuse one-fewer-name form. */
+	KUNIT_EXPECT_EQ(test, ane_fw_platform_check_reg_sizes(&no_off, 2, false, false, legacy_ok), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ane_fw_platform_check_reg_sizes(&ovf, 2, false, false, legacy_ok), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ane_fw_platform_check_reg_sizes(&plain, 2, false, false, legacy_ok), 0);
+	KUNIT_EXPECT_EQ(test, ane_fw_platform_check_reg_sizes(&plain, 1, false, false, legacy_ok), -EINVAL);
+}
+
+static void ane_engine_chunk_test(struct kunit *test)
+{
+	u8 __iomem *b0 = (u8 __iomem *)0x10000000UL;
+	u8 __iomem *b1 = (u8 __iomem *)0x20000000UL;
+	const struct ane_engine_chunk chunks[2] = {
+		{ .off = 0, .size = 0x1800000, .base = b0 },
+		{ .off = 0x1824000, .size = 0x7dc000, .base = b1 },
+	};
+	u32 hi_off = 0;
+
+	/* Lookup boundaries, gap, straddling, zero count, and overflow. */
+	KUNIT_EXPECT_PTR_EQ(test, ane_engine_chunk_lookup(chunks, 2, 0, 4), (void __iomem *)b0);
+	KUNIT_EXPECT_PTR_EQ(test, ane_engine_chunk_lookup(chunks, 2, 0x17ffffc, 4),
+			    (void __iomem *)(b0 + 0x17ffffc));
+	KUNIT_EXPECT_NULL(test, ane_engine_chunk_lookup(chunks, 2, 0x17ffffd, 4));
+	KUNIT_EXPECT_NULL(test, ane_engine_chunk_lookup(chunks, 2, 0x1800000, 4));
+	KUNIT_EXPECT_NULL(test, ane_engine_chunk_lookup(chunks, 2, 0x1823ffc, 4));
+	KUNIT_EXPECT_NULL(test, ane_engine_chunk_lookup(chunks, 2, 0x1823ffe, 4));
+	KUNIT_EXPECT_PTR_EQ(test, ane_engine_chunk_lookup(chunks, 2, 0x1824000, 4),
+			    (void __iomem *)b1);
+	KUNIT_EXPECT_PTR_EQ(test, ane_engine_chunk_lookup(chunks, 2, 0x1fffffc, 4),
+			    (void __iomem *)(b1 + 0x7dbffc));
+	KUNIT_EXPECT_NULL(test, ane_engine_chunk_lookup(chunks, 2, 0x1fffffd, 4));
+	KUNIT_EXPECT_NULL(test, ane_engine_chunk_lookup(chunks, 2, 0x2000000, 4));
+	KUNIT_EXPECT_NULL(test, ane_engine_chunk_lookup(chunks, 1, 0x1824000, 4));
+	KUNIT_EXPECT_NULL(test, ane_engine_chunk_lookup(chunks, 0, 0, 4));
+	KUNIT_EXPECT_NULL(test, ane_engine_chunk_lookup(chunks, 2, 0, 0x1800001));
+	KUNIT_EXPECT_NULL(test, ane_engine_chunk_lookup(chunks, 2, U32_MAX - 1, 4));
+
+	/* Probe range validation for engine-hi. */
+	KUNIT_EXPECT_EQ(test, ane_engine_chunk_check_hi(0x284000000ULL, 0x1800000,
+							0x285824000ULL, 0x7dc000, &hi_off), 0);
+	KUNIT_EXPECT_EQ(test, hi_off, 0x1824000U);
+	KUNIT_EXPECT_EQ(test, ane_engine_chunk_check_hi(0x1000, 0x1000, 0x2000, 0x1000, &hi_off), 0);
+	KUNIT_EXPECT_EQ(test, hi_off, 0x1000U);
+	KUNIT_EXPECT_EQ(test, ane_engine_chunk_check_hi(0x1000, 0x1000, 0x1fff, 0x1000, &hi_off), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ane_engine_chunk_check_hi(0x2000, 0x1000, 0x1000, 0x1000, &hi_off), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ane_engine_chunk_check_hi(0x1000, 0, 0x2000, 0x1000, &hi_off), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ane_engine_chunk_check_hi(0x1000, 0x1000, 0x2000, 0, &hi_off), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ane_engine_chunk_check_hi(0x1000, (u64)U32_MAX + 1, 0x200000000ULL, 4, &hi_off), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ane_engine_chunk_check_hi(0x1000, 4, 0x2000, (u64)U32_MAX + 1, &hi_off), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ane_engine_chunk_check_hi(0x1000, 0x1000, 0x1000ULL + U32_MAX - 3, 4, &hi_off), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ane_engine_chunk_check_hi(0x1000, 0x1000, 0x1000ULL + U32_MAX - 4, 4, &hi_off), 0);
+}
+
 static struct kunit_case ane_fw_platform_cases[] = {
 #if IS_BUILTIN(CONFIG_DRM_ACCEL_ANE) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_FW_KUNIT_TEST)
 	KUNIT_CASE(ane_t8122_platform_test),
@@ -566,6 +688,8 @@ static struct kunit_case ane_fw_platform_cases[] = {
 	KUNIT_CASE(ane_t8142_bridge_ops_test),
 	KUNIT_CASE(ane_t8152_platform_test),
 #endif
+	KUNIT_CASE(ane_platform_legacy_reg_test),
+	KUNIT_CASE(ane_engine_chunk_test),
 	KUNIT_CASE(ane_platform_staged_bind_test),
 	KUNIT_CASE(ane_platform_sleep_path_test),
 	KUNIT_CASE(ane_preload_ranges_test),

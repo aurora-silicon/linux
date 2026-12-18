@@ -36,13 +36,13 @@ static const u32 ane_t8132_reg_sizes[] = {
 	0x1800000, 0x18000, 0x4000, 0x30000, 0xff4000, 0x4000, 0x7b4000,
 };
 
-/* T8122 (M3) H15: engine, PMGR and PMGR aux-0 windows from the ADT. */
+/* T8122 (M3) H15: engine is split around the three embedded ANE DARTs. */
 static const char * const ane_t8122_reg_names[] = {
-	"engine", "pmgr", "aux-0",
+	"engine", "pmgr", "aux-0", "engine-hi",
 };
 
 static const u32 ane_t8122_reg_sizes[] = {
-	0x2000000, 0x18000, 0x4000,
+	0x1800000, 0x18000, 0x4000, 0x7dc000,
 };
 
 /* The same five domains; ANE_SYS sits at +0x438 in the T8122 PMGR. */
@@ -50,13 +50,13 @@ static const u32 ane_t8122_power_words[] = {
 	0x438, 0xc008, 0xc000, 0xc010, 0xc018,
 };
 
-/* T6030 (M3 Pro) H15: six ADT windows (no second engine aux-3). */
+/* T6030 (M3 Pro) H15: engine is split around the three embedded ANE DARTs. */
 static const char * const ane_t6030_reg_names[] = {
-	"engine", "pmgr", "aux-0", "aux-1", "aux-2", "aux-4",
+	"engine", "pmgr", "aux-0", "aux-1", "aux-2", "aux-4", "engine-hi",
 };
 
 static const u32 ane_t6030_reg_sizes[] = {
-	0x2000000, 0x18000, 0x4000, 0x24000, 0xf74000, 0x4000,
+	0x1800000, 0x18000, 0x4000, 0x24000, 0xf74000, 0x4000, 0x7dc000,
 };
 
 /* The same five domains; ANE_SYS sits at +0x498 in the T6030 PMGR. */
@@ -64,13 +64,13 @@ static const u32 ane_t6030_power_words[] = {
 	0x498, 0xc008, 0xc000, 0xc010, 0xc018,
 };
 
-/* T6031 (M3 Max) H15: six ADT windows (engine, pmgr, aux-0/1/3/4). */
+/* T6031 (M3 Max) H15: engine is split around the three embedded ANE DARTs. */
 static const char * const ane_t6031_reg_names[] = {
-	"engine", "pmgr", "aux-0", "aux-1", "aux-3", "aux-4",
+	"engine", "pmgr", "aux-0", "aux-1", "aux-3", "aux-4", "engine-hi",
 };
 
 static const u32 ane_t6031_reg_sizes[] = {
-	0x2000000, 0x10000, 0x4000, 0x30000, 0x2000000, 0x4000,
+	0x1800000, 0x10000, 0x4000, 0x30000, 0x2000000, 0x4000, 0x7dc000,
 };
 
 /* All five ANE domains sit in the 0x500 block of the T6031 PMGR. */
@@ -78,13 +78,13 @@ static const u32 ane_t6031_power_words[] = {
 	0x520, 0x5a8, 0x5a0, 0x5b8, 0x5c0,
 };
 
-/* T8112 (M2): the legacy H14 windows: engine, PMGR, power gate set, fuse. */
+/* T8112 (M2) H14: engine is split around the three embedded ANE DARTs. */
 static const char * const ane_t8112_reg_names[] = {
-	"engine", "pmgr", "set", "fuse",
+	"engine", "pmgr", "set", "fuse", "engine-hi",
 };
 
 static const u32 ane_t8112_reg_sizes[] = {
-	0x2000000, 0x18000, 0x4000, 0x8,
+	0x1800000, 0x18000, 0x4000, 0x8, 0x7dc000,
 };
 
 /* ANE_SYS (+0x4a8), then the seven ANE domains in power-domains order. */
@@ -155,6 +155,7 @@ const struct ane_fw_platform ane_t8122_platform = {
 	.reg_names = ane_t8122_reg_names,
 	.reg_sizes = ane_t8122_reg_sizes,
 	.reg_count = ARRAY_SIZE(ane_t8122_reg_names),
+	.engine_hi_off = 0x1824000,
 	.wrapper = 0x1400000,
 	.mailbox = 0x1408000,
 	.scratch = 0x1840050,
@@ -209,6 +210,7 @@ const struct ane_fw_platform ane_t8112_platform = {
 	.reg_names = ane_t8112_reg_names,
 	.reg_sizes = ane_t8112_reg_sizes,
 	.reg_count = ARRAY_SIZE(ane_t8112_reg_names),
+	.engine_hi_off = 0x1824000,
 	.wrapper = 0x1400000,
 	.mailbox = 0x1408000,
 	.scratch = 0x1840048,
@@ -234,7 +236,8 @@ const struct ane_fw_platform ane_t8112_platform = {
 
 /*
  * M3 Pro (T6030): H15 engine running the macOS 27.2 (26B123) firmware on the
- * shared H16 backend, matching T8122 with six ADT reg windows, ANE_SYS at
+ * shared H16 backend, matching T8122 with seven address ranges (engine split
+ * around the three embedded DARTs), ANE_SYS at
  * PMGR +0x498, and PWGATE at aux-0 +0x2b6c on the ANE_CPU domain (index 1).
  * Cold restart + program replay across sleep.
  */
@@ -259,6 +262,7 @@ const struct ane_fw_platform ane_t6030_platform = {
 	.reg_names = ane_t6030_reg_names,
 	.reg_sizes = ane_t6030_reg_sizes,
 	.reg_count = ARRAY_SIZE(ane_t6030_reg_names),
+	.engine_hi_off = 0x1824000,
 	.wrapper = 0x1400000,
 	.mailbox = 0x1408000,
 	.scratch = 0x1840050,
@@ -287,8 +291,8 @@ const struct ane_fw_platform ane_t6030_platform = {
 
 /*
  * M3 Max (T6031): H15 engine running the macOS 27.2 (26B123) firmware on the
- * shared H16 backend, with six ADT reg windows (engine, pmgr, aux-0, aux-1,
- * aux-3, aux-4), all five ANE power words in the T6031 PMGR 0x500 block, DART
+ * shared H16 backend, with seven address ranges (engine, pmgr, aux-0, aux-1,
+ * aux-3, aux-4, engine-hi), all five ANE power words in the T6031 PMGR 0x500 block, DART
  * rev 0x0200 (ane_h15_mmio_t8122), and five DAPF records at DART0 + 0x4000
  * (the first two sharing the 16 KiB PMGR page 0x292280000). Cold restart +
  * program replay across sleep.
@@ -314,6 +318,7 @@ const struct ane_fw_platform ane_t6031_platform = {
 	.reg_names = ane_t6031_reg_names,
 	.reg_sizes = ane_t6031_reg_sizes,
 	.reg_count = ARRAY_SIZE(ane_t6031_reg_names),
+	.engine_hi_off = 0x1824000,
 	.wrapper = 0x1400000,
 	.mailbox = 0x1408000,
 	.scratch = 0x1840050,
@@ -357,6 +362,7 @@ const struct ane_fw_platform ane_h16_platform = {
 	.reg_names = ane_h16_reg_names,
 	.reg_sizes = ane_h16_reg_sizes,
 	.reg_count = ARRAY_SIZE(ane_h16_reg_names),
+	.engine_hi_off = 0x184c000,
 	.wrapper = 0x1600000,
 	.mailbox = 0x1608000,
 	.scratch = 0x1880020,
@@ -407,6 +413,7 @@ const struct ane_fw_platform ane_h16_platform = {
 	.reg_names = ane_t8132_reg_names,				\
 	.reg_sizes = ane_t8132_reg_sizes,				\
 	.reg_count = ARRAY_SIZE(ane_t8132_reg_names),			\
+	.engine_hi_off = 0x184c000,					\
 	.wrapper = 0x1600000,						\
 	.mailbox = 0x1608000,						\
 	.scratch = 0x1880020,						\
@@ -1146,15 +1153,26 @@ int ane_fw_platform_preflight(struct platform_device *pdev,
 	    ane_type != soc->ane_type)
 		return dev_err_probe(dev, -EINVAL, "H16 firmware identity missing or invalid\n");
 
-	if (of_property_count_strings(np, "reg-names") != soc->reg_count ||
-	    platform_get_resource(pdev, IORESOURCE_MEM, soc->reg_count) ||
-	    of_irq_count(np) != soc->interrupt_count)
-		return dev_err_probe(dev, -EINVAL, "H16 resource count mismatch\n");
+	{
+		u64 sizes[16];
+		int name_count = of_property_count_strings(np, "reg-names");
+		bool has_extra = name_count < 0 ||
+				 platform_get_resource(pdev, IORESOURCE_MEM,
+						       name_count);
+		bool has_hi = platform_get_resource_byname(pdev, IORESOURCE_MEM,
+							   "engine-hi");
 
-	for (i = 0; i < soc->reg_count; i++) {
-		res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
-						   soc->reg_names[i]);
-		if (!res || resource_size(res) != soc->reg_sizes[i])
+		if (soc->reg_count > ARRAY_SIZE(sizes) ||
+		    of_irq_count(np) != soc->interrupt_count)
+			return dev_err_probe(dev, -EINVAL, "H16 resource count mismatch\n");
+
+		for (i = 0; i < soc->reg_count; i++) {
+			res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
+							   soc->reg_names[i]);
+			sizes[i] = res ? resource_size(res) : 0;
+		}
+		if (ane_fw_platform_check_reg_sizes(soc, name_count, has_extra,
+						    has_hi, sizes))
 			return dev_err_probe(dev, -EINVAL, "H16 resource geometry mismatch\n");
 	}
 

@@ -75,11 +75,7 @@ struct ane_h16_device {
 	struct list_head node;
 	struct device *dev;
 	void __iomem *window[ANE_H16_WINDOWS];
-	struct {
-		u32 off;
-		u32 size;
-		void __iomem *base;
-	} engine_chunks[2];
+	struct ane_engine_chunk engine_chunks[2];
 	u32 engine_chunk_count;
 	bool mmio_fault;
 	struct device *power[ANE_FW_DOMAINS_MAX];
@@ -220,18 +216,10 @@ static void __iomem *ane_h16_reg_lookup(struct ane_h16_device *h,
 					enum ane_h16_window w, u32 off,
 					u32 size)
 {
-	u32 i;
-
 	if (w != ANE_H16_ENGINE)
 		return h->window[w] + off;
-	for (i = 0; i < h->engine_chunk_count; i++) {
-		u32 start = h->engine_chunks[i].off;
-		u32 len = h->engine_chunks[i].size;
-
-		if (size <= len && off >= start && off - start <= len - size)
-			return h->engine_chunks[i].base + (off - start);
-	}
-	return NULL;
+	return ane_engine_chunk_lookup(h->engine_chunks, h->engine_chunk_count,
+				       off, size);
 }
 
 static void __iomem *ane_h16_reg_ptr(struct ane_h16_device *h,
@@ -2928,19 +2916,17 @@ static int ane_h16_map_engine(struct platform_device *pdev,
 	r_hi = platform_get_resource_byname(pdev, IORESOURCE_MEM, "engine-hi");
 	if (r_hi) {
 		resource_size_t hi_size = resource_size(r_hi);
-		resource_size_t hi_off;
+		u32 hi_off;
+		int ret;
 
-		if (!hi_size || hi_size > U32_MAX ||
-		    r_hi->start < r_eng->start ||
-		    r_hi->start - r_eng->start < eng_size)
-			return -EINVAL;
-		hi_off = r_hi->start - r_eng->start;
-		if (hi_off > U32_MAX - hi_size)
-			return -EINVAL;
+		ret = ane_engine_chunk_check_hi(r_eng->start, eng_size,
+						r_hi->start, hi_size, &hi_off);
+		if (ret)
+			return ret;
 		va = ioremap_np(r_hi->start, hi_size);
 		if (!va)
 			return -ENOMEM;
-		h->engine_chunks[1].off = (u32)hi_off;
+		h->engine_chunks[1].off = hi_off;
 		h->engine_chunks[1].size = (u32)hi_size;
 		h->engine_chunks[1].base = va;
 		h->engine_chunk_count = 2;

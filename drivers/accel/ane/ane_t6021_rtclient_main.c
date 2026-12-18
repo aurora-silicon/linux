@@ -268,6 +268,9 @@ struct ane_rtclient_restart;
 struct ane_rtclient {
 	struct device *dev;
 	void __iomem *engine;
+	void __iomem *doorbell;
+	struct ane_engine_chunk engine_chunks[2];
+	u32 engine_chunk_count;
 	void __iomem *pmgr;
 	void __iomem *set;
 	bool recovering;
@@ -672,10 +675,16 @@ static bool ane_rtclient_channels_unchanged(struct ane_rtclient *ane)
 	return !ane_t6021_chman_check(a->boot_ipc, a->boot_ipc_iova);
 }
 
+static void __iomem *ane_rtclient_engine_ptr(const struct ane_rtclient *ane,
+					     u32 off, u32 size)
+{
+	return ane_engine_chunk_lookup(ane->engine_chunks,
+				       ane->engine_chunk_count, off, size);
+}
+
 static void __iomem *ane_rtclient_doorbell(struct ane_rtclient *ane)
 {
-	return ane->engine + (ane->soc->platform ?
-		ane->soc->platform->doorbell : ANE_IPI_OFF);
+	return ane->doorbell;
 }
 
 /*
@@ -1260,7 +1269,8 @@ static bool ane_rtclient_drain_t2h(struct ane_rtclient *ane,
 static int ane_rtclient_call_wait_traced(struct ane_rtclient *ane,
 					 unsigned long deadline)
 {
-	void __iomem *td = ane->engine + ane->soc->trace_td_off;
+	void __iomem *td = ane_rtclient_engine_ptr(ane, ane->soc->trace_td_off,
+						   sizeof(u32));
 	void __iomem *ps = ioremap_np(ane->soc->pmu_pa + ane->soc->ps_off,
 				      ANE_PMGR_PS_LAST_OFF + 4);
 	unsigned int i, gate = ANE_PMGR_PS_LAST_OFF + 8;
@@ -1272,7 +1282,7 @@ static int ane_rtclient_call_wait_traced(struct ane_rtclient *ane,
 			ret = 0;
 			break;
 		}
-		if (ps) {
+		if (ps && td) {
 			for (i = 0; i <= ANE_PMGR_PS_LAST_OFF; i += 8)
 				if ((readl(ps + i) & 0x3ff) != 0x3ff)
 					break;
@@ -3578,7 +3588,9 @@ static int ane_rtclient_rs_boot(void *ctx)
 				       a->boot_ipc_iova))
 		return -EPROTO;
 	dma_wmb();
-	writel(ANE_T6021_BOOT_ACK, ane->engine + ANE_MBI_SCRATCH0 + 4 * 3);
+	writel(ANE_T6021_BOOT_ACK,
+	       ane_rtclient_engine_ptr(ane, ANE_MBI_SCRATCH0 + 4 * 3,
+				       sizeof(u32)));
 	ret = ane_rtclient_legacy_alloc(ane, SZ_16K);
 	if (ret < 0)
 		return ret;
@@ -4006,6 +4018,115 @@ static const struct dev_pm_ops __maybe_unused ane_rtclient_sleep_pm = {
 	RUNTIME_PM_OPS(ane_rtclient_runtime_suspend, ane_rtclient_runtime_resume, NULL)
 };
 
+static void ane_rtclient_unmap_engine(struct ane_rtclient *ane)
+{
+	u32 i;
+
+	for (i = ane->engine_chunk_count; i-- > 0; )
+		iounmap(ane->engine_chunks[i].base);
+	ane->engine_chunk_count = 0;
+	ane->engine = NULL;
+	ane->doorbell = NULL;
+	if (ane->fw) {
+		ane->fw->base[ANE_T6021_REG_ENGINE] = NULL;
+		ane->fw->engine_chunk_count = 0;
+	}
+}
+
+static int ane_rtclient_map_engine(struct platform_device *pdev,
+				   struct ane_rtclient *ane,
+				   const struct resource *r_eng)
+{
+	static const struct {
+		u32 off;
+		u32 size;
+	} req[] = {
+		{ ANE_T6021_BOOT_REG_TABLE0, sizeof(u32) },
+		{ ANE_T6021_BOOT_REG_TABLE1, sizeof(u32) },
+		{ ANE_T6021_BOOT_REG_TABLE2, sizeof(u32) },
+		{ ANE_ASC_RVBAR, sizeof(u64) },
+		{ ANE_T6021_BOOT_REG_TICK, sizeof(u32) },
+		{ ANE_ASC_CPU_CONTROL, sizeof(u32) },
+		{ ANE_ASC_CPU_STATUS, sizeof(u32) },
+		{ ANE_MBI_SCRATCH0, 8 * sizeof(u32) },
+		{ ANE_IPI_OFF, 0xc004 },
+	};
+	resource_size_t eng_size = resource_size(r_eng);
+	struct resource *r_hi;
+	void __iomem *va;
+	unsigned int i;
+	int ret;
+
+	/* ASC RVBAR and CPU control/status are indexed directly off engine. */
+	if (eng_size < ANE_ASC_CPU_STATUS + sizeof(u32) || eng_size > U32_MAX)
+		return -EINVAL;
+	va = ioremap_np(r_eng->start, eng_size);
+	if (!va)
+		return -ENOMEM;
+	ane->engine = va;
+	ane->engine_chunks[0].off = 0;
+	ane->engine_chunks[0].size = (u32)eng_size;
+	ane->engine_chunks[0].base = va;
+	ane->engine_chunk_count = 1;
+
+	r_hi = platform_get_resource_byname(pdev, IORESOURCE_MEM, "engine-hi");
+	if (r_hi) {
+		resource_size_t hi_size = resource_size(r_hi);
+		u32 hi_off;
+
+		ret = ane_engine_chunk_check_hi(r_eng->start, eng_size,
+						r_hi->start, hi_size, &hi_off);
+		if (ret)
+			goto err_unmap;
+		va = ioremap_np(r_hi->start, hi_size);
+		if (!va) {
+			ret = -ENOMEM;
+			goto err_unmap;
+		}
+		ane->engine_chunks[1].off = hi_off;
+		ane->engine_chunks[1].size = (u32)hi_size;
+		ane->engine_chunks[1].base = va;
+		ane->engine_chunk_count = 2;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(req); i++) {
+		if (!ane_rtclient_engine_ptr(ane, req[i].off, req[i].size)) {
+			dev_err(&pdev->dev,
+				"engine address ranges miss %#x (+%#x)\n",
+				req[i].off, req[i].size);
+			ret = -EINVAL;
+			goto err_unmap;
+		}
+	}
+	if (ane->soc->trace_td_off &&
+	    !ane_rtclient_engine_ptr(ane, ane->soc->trace_td_off,
+				     sizeof(u32))) {
+		dev_err(&pdev->dev,
+			"engine address ranges miss trace_td %#x\n",
+			ane->soc->trace_td_off);
+		ret = -EINVAL;
+		goto err_unmap;
+	}
+	{
+		u32 db_off = ane->soc->platform ?
+			     ane->soc->platform->doorbell : ANE_IPI_OFF;
+
+		ane->doorbell = ane_rtclient_engine_ptr(ane, db_off, 0xc004);
+		if (!ane->doorbell) {
+			dev_err(&pdev->dev,
+				"engine address ranges miss doorbell %#x (+0xc004)\n",
+				db_off);
+			ret = -EINVAL;
+			goto err_unmap;
+		}
+	}
+	return 0;
+
+err_unmap:
+	ane_rtclient_unmap_engine(ane);
+	return ret;
+}
+
 static int ane_rtclient_probe_inner(struct platform_device *pdev,
 				    bool *hardware_touched)
 {
@@ -4084,9 +4205,9 @@ static int ane_rtclient_probe_inner(struct platform_device *pdev,
 		return -ENODEV;
 	if (!(res->flags & IORESOURCE_MEM_NONPOSTED))
 		dev_warn(dev, "engine window is not flagged non-posted\n");
-	ane->engine = ioremap_np(res->start, resource_size(res));
-	if (!ane->engine)
-		return -ENOMEM;
+	ret = ane_rtclient_map_engine(pdev, ane, res);
+	if (ret)
+		return ret;
 	ane->cpu_rst = devm_reset_control_get_optional_exclusive(dev, NULL);
 	if (IS_ERR(ane->cpu_rst))
 		return dev_err_probe(dev, PTR_ERR(ane->cpu_rst),
@@ -4196,6 +4317,9 @@ static int ane_rtclient_probe_inner(struct platform_device *pdev,
 		}
 		a->dev = dev;
 		a->base[ANE_T6021_REG_ENGINE] = ane->engine;
+		memcpy(a->engine_chunks, ane->engine_chunks,
+		       sizeof(a->engine_chunks));
+		a->engine_chunk_count = ane->engine_chunk_count;
 		a->irq = -1;
 		a->power_gated = true;
 		ane->fw = a;
@@ -4280,7 +4404,9 @@ static int ane_rtclient_probe_inner(struct platform_device *pdev,
 				}
 			}
 			writel(ANE_T6021_BOOT_ACK,
-			       ane->engine + ANE_MBI_SCRATCH0 + 4 * 3);
+			       ane_rtclient_engine_ptr(ane,
+						       ANE_MBI_SCRATCH0 + 4 * 3,
+						       sizeof(u32)));
 			if (ane->rtk) {
 				unsigned long hello_deadline =
 					jiffies + msecs_to_jiffies(hello_wait_ms);
@@ -4535,8 +4661,11 @@ static int ane_rtclient_probe(struct platform_device *pdev)
 			dev_err(&pdev->dev,
 				"probe failed after hardware access; reboot required before retry\n");
 		}
-		if (!ane || !ane->held)
+		if (!ane || !ane->held) {
+			if (ane)
+				ane_rtclient_unmap_engine(ane);
 			ane_rtclient_detach_genpd(&pdev->dev);
+		}
 	}
 	mutex_unlock(&ane_rtclient_probe_guard_lock);
 	return ret;
@@ -4563,6 +4692,8 @@ static void ane_rtclient_remove(struct platform_device *pdev)
 	if (ane->held)
 		dev_warn(&pdev->dev,
 			 "remove HELD: no teardown — reboot reclaims\n");
+	else
+		ane_rtclient_unmap_engine(ane);
 }
 
 static const struct ane_t602x_soc ane_t8122_soc = {
