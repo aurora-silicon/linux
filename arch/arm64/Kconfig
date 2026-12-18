@@ -2613,6 +2613,7 @@ config ARM64_APPLE_GL2_PTMON
 	bool "Apple Silicon GL2 monitor mediation backend"
 	depends on ARM64_APPLE_SPRR && TCG_APPLE_GL2_FTPM
 	depends on ARM64_VMSA_OPS
+	depends on !KVM || KVM_ARM_HYP_MEDIATION
 	help
 	  Connect the arm64 VMSA register ops, pre-established secondary CPU
 	  start, KVM VHE EL2 mediation, and (when booted in full mode with
@@ -2624,6 +2625,10 @@ config ARM64_APPLE_GL2_PTMON
 	  mode through GL2_PT_OP_VERSION and GL2_PT_OP_GET_CAPS. When the
 	  monitor is absent or disabled, registers nothing and leaves kernel
 	  behavior unchanged.
+
+	  With KVM this needs KVM_ARM_HYP_MEDIATION (and so a VHE-only KVM):
+	  unmediated KVM text writes registers the monitor owns, and the nVHE
+	  hypervisor text does not fit the monitor's page-aligned text layout.
 
 	  Note: in full mode, executable EFI runtime mappings outside init_mm
 	  are refused (efivars/efibootmgr are unavailable) and kexec is
