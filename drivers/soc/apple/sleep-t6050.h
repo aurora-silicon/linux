@@ -3204,7 +3204,7 @@ static int t6050_cnt_poll(void __iomem *reg, u32 want, u32 limit_us, u32 *last, 
  * the P cluster never goes down and the sleep does not complete. Taken down in this order, the
  * secondary clusters first and the boot cluster last, all three programs complete.
  *
- * Their cores are released to their last WFI (spin_table_release_cpus()) and counted there,
+ * Their cores are released to their last WFI (sleep_cpus_release_cpus()) and counted there,
  * then each cluster's PTD bit and request drop (t6050_mcc_release()), then each cluster's
  * sequencer is polled until its program is done. Nothing in the commit may touch those
  * clusters' own blocks (0x211xxxxxx, 0x212xxxxxx) after this. The results are kept for the
