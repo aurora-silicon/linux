@@ -467,6 +467,122 @@ static int gl2_dma_nvmmu_reset_ctrl(phys_addr_t pa_base, bool force_stopped)
 	return (int)ret.rc;
 }
 
+static int gl2_dma_uat_register(phys_addr_t pa_base, size_t size, u32 role,
+				u32 flags)
+{
+	struct apple_gl2_ret ret;
+	int rc;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_GPU_UAT_REGISTER, (u64)pa_base,
+				   (u64)size, (u64)role, (u64)flags, 0);
+	if (ret.rc != 0)
+		return (int)ret.rc;
+
+	/*
+	 * Record the reserved UAT region so memremap(MEMREMAP_WB)/ioremap_cache()
+	 * automatically downgrades EL1 mappings to RO before installing PTEs.
+	 */
+	rc = gl2_dma_record_mmio_range(pa_base, size);
+	if (rc)
+		pr_err("local RO range tracking failed for UAT %pa+%#zx (%d)\n",
+		       &pa_base, size, rc);
+	return rc;
+}
+
+static int gl2_dma_uat_retype_pt(phys_addr_t pa, u32 level, bool is_root,
+				 bool clean_poc)
+{
+	unsigned long va = (unsigned long)phys_to_virt(pa);
+	u64 flags = (is_root ? GL2_PT_RETYPE_IS_ROOT : 0ULL) |
+		    (clean_poc ? GL2_PT_UAT_RETYPE_F_CLEAN_POC : 0ULL);
+	struct apple_gl2_ret ret;
+	int rc;
+
+	rc = set_direct_map_ro_range(va, SZ_16K);
+	if (rc)
+		return rc;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_RETYPE, (u64)pa,
+				   GL2_PT_FRAME_GPU_UAT_PT, (u64)level, flags,
+				   0);
+	if (ret.rc != 0) {
+		WARN_ON_ONCE(set_direct_map_rw_range(va, SZ_16K));
+		return (int)ret.rc;
+	}
+	return 0;
+}
+
+static int gl2_dma_uat_untype_pt(phys_addr_t pa)
+{
+	unsigned long va = (unsigned long)phys_to_virt(pa);
+	struct apple_gl2_ret ret;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_RETYPE, (u64)pa,
+				   GL2_PT_FRAME_ORDINARY, 0, 0, 0);
+	if (ret.rc != 0)
+		return (int)ret.rc;
+
+	return set_direct_map_rw_range(va, SZ_16K);
+}
+
+static int gl2_dma_uat_set_ttb(phys_addr_t ttbat_pa, u32 slot, u64 ttb0,
+			       u64 ttb1, bool clean_poc)
+{
+	u64 flags = clean_poc ? GL2_PT_UAT_PTE_F_CLEAN_POC : 0ULL;
+	struct apple_gl2_ret ret;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_GPU_UAT_SET_TTB, (u64)ttbat_pa,
+				   (u64)slot, ttb0, ttb1, flags);
+	if (unlikely(ret.rc != 0))
+		pr_err_ratelimited("GPU_UAT SET_TTB refused (slot=%u rc=%lld)\n",
+				   slot, ret.rc);
+	return (int)ret.rc;
+}
+
+static int gl2_dma_uat_write_entry(phys_addr_t table_pa, u32 index, u64 pte,
+				   u32 level, bool allow_mmio, bool clean_poc)
+{
+	u64 lf = ((u64)level & 0x3ULL) |
+		 (allow_mmio ? GL2_PT_UAT_PTE_F_MMIO : 0ULL) |
+		 (clean_poc ? GL2_PT_UAT_PTE_F_CLEAN_POC : 0ULL);
+	struct apple_gl2_ret ret;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_GPU_UAT_WRITE_ENTRY, (u64)table_pa,
+				   (u64)index, pte, lf, 0);
+	if (unlikely(ret.rc != 0))
+		pr_err_ratelimited("GPU_UAT WRITE_ENTRY refused (tbl=%pa idx=%u lvl=%u rc=%lld)\n",
+				   &table_pa, index, level, ret.rc);
+	return (int)ret.rc;
+}
+
+static int gl2_dma_uat_write_range(phys_addr_t table_pa, u32 start, u32 count,
+				   u32 mode, u64 arg2, u64 arg3,
+				   bool allow_mmio, bool clean_poc)
+{
+	u64 flags = ((u64)mode & 0x3ULL) |
+		    (allow_mmio ? GL2_PT_UAT_PTE_F_MMIO : 0ULL) |
+		    (clean_poc ? GL2_PT_UAT_PTE_F_CLEAN_POC : 0ULL);
+	u64 packed = (u64)(start & 0xFFFFU) | ((u64)(count & 0xFFFFU) << 16) |
+		     (flags << 32);
+	struct apple_gl2_ret ret;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_GPU_UAT_WRITE_RANGE, (u64)table_pa,
+				   packed, arg2, arg3, 0);
+	if (unlikely(ret.rc != 0))
+		pr_err_ratelimited("GPU_UAT WRITE_RANGE refused (tbl=%pa start=%u cnt=%u mode=%u rc=%lld)\n",
+				   &table_pa, start, count, mode, ret.rc);
+	return (int)ret.rc;
+}
+
+static int gl2_dma_uat_tlbi(u32 op, u64 arg1)
+{
+	struct apple_gl2_ret ret;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_GPU_UAT_TLBI, (u64)op, arg1, 0, 0,
+				   0);
+	return (int)ret.rc;
+}
+
 static const struct apple_gl2_dma_ops apple_gl2_dma_backend_ops = {
 	.dart_retype_pt		= gl2_dma_dart_retype_pt,
 	.dart_untype_pt		= gl2_dma_dart_untype_pt,
@@ -486,13 +602,20 @@ static const struct apple_gl2_dma_ops apple_gl2_dma_backend_ops = {
 	.nvmmu_set_tcb		= gl2_dma_nvmmu_set_tcb,
 	.nvmmu_inval_tcb	= gl2_dma_nvmmu_inval_tcb,
 	.nvmmu_reset_ctrl	= gl2_dma_nvmmu_reset_ctrl,
+	.uat_register		= gl2_dma_uat_register,
+	.uat_retype_pt		= gl2_dma_uat_retype_pt,
+	.uat_untype_pt		= gl2_dma_uat_untype_pt,
+	.uat_set_ttb		= gl2_dma_uat_set_ttb,
+	.uat_write_entry	= gl2_dma_uat_write_entry,
+	.uat_write_range	= gl2_dma_uat_write_range,
+	.uat_tlbi		= gl2_dma_uat_tlbi,
 };
 
 static int __init apple_gl2_dma_init(void)
 {
 	struct apple_gl2_ret cap_ret;
 	u64 features;
-	bool has_dart, has_sart, has_nvmmu;
+	bool has_dart, has_sart, has_nvmmu, has_uat;
 	u32 subsys_mask = 0;
 	int rc;
 
@@ -504,10 +627,12 @@ static int __init apple_gl2_dma_init(void)
 	has_dart = (features & GL2_PT_FEAT_DMA_DART) != 0;
 	has_sart = (features & GL2_PT_FEAT_DMA_SART) != 0;
 	has_nvmmu = (features & GL2_PT_FEAT_DMA_NVMMU) != 0;
-	if ((has_dart || has_nvmmu) && !can_set_direct_map()) {
-		pr_warn("linear map is not page-granular (rodata=full required); DART/NVMMU DMA mediation disabled\n");
+	has_uat = (features & GL2_PT_FEAT_DMA_GPU_UAT) != 0;
+	if ((has_dart || has_nvmmu || has_uat) && !can_set_direct_map()) {
+		pr_warn("linear map is not page-granular (rodata=full required); DART/NVMMU/UAT DMA mediation disabled\n");
 		has_dart = false;
 		has_nvmmu = false;
+		has_uat = false;
 	}
 	if (has_nvmmu) {
 		struct page *req_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
@@ -520,7 +645,7 @@ static int __init apple_gl2_dma_init(void)
 			gl2_dma_nvmmu_req_pa = page_to_phys(req_page);
 		}
 	}
-	if (!has_dart && !has_sart && !has_nvmmu)
+	if (!has_dart && !has_sart && !has_nvmmu && !has_uat)
 		return 0;
 
 	cap_ret = apple_gl2_ptmon_call(GL2_PT_OP_GET_CAPS,
@@ -542,6 +667,8 @@ static int __init apple_gl2_dma_init(void)
 		subsys_mask |= APPLE_GL2_DMA_SUBSYS_SART;
 	if (has_nvmmu)
 		subsys_mask |= APPLE_GL2_DMA_SUBSYS_NVMMU;
+	if (has_uat)
+		subsys_mask |= APPLE_GL2_DMA_SUBSYS_GPU_UAT;
 
 	rc = apple_gl2_dma_ops_register_mask(&apple_gl2_dma_backend_ops,
 					     subsys_mask);
@@ -550,9 +677,9 @@ static int __init apple_gl2_dma_init(void)
 		return 0;
 	}
 
-	pr_info("GL2 DMA isolation active (dart=%u sart=%u nvmmu=%u mmio_cap=%u)\n",
+	pr_info("GL2 DMA isolation active (dart=%u sart=%u nvmmu=%u uat=%u mmio_cap=%u)\n",
 		has_dart ? 1U : 0U, has_sart ? 1U : 0U, has_nvmmu ? 1U : 0U,
-		gl2_dma_mmio_cap);
+		has_uat ? 1U : 0U, gl2_dma_mmio_cap);
 	return 0;
 }
 core_initcall(apple_gl2_dma_init);

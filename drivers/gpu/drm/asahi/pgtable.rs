@@ -28,6 +28,116 @@ use crate::util::align;
 
 const DEBUG_CLASS: DebugFlags = DebugFlags::PgTable;
 
+pub(crate) const GL2_UAT_ROLE_TTBAT: u32 = 0;
+pub(crate) const GL2_UAT_ROLE_FW_ROOT: u32 = 1;
+pub(crate) const GL2_UAT_ROLE_RES_TABLE: u32 = 2;
+pub(crate) const GL2_UAT_REG_F_CLEAN_POC: u32 = 1 << 0;
+pub(crate) const GL2_UAT_REG_OAS_SHIFT: u32 = 8;
+const GL2_UAT_RANGE_SET: u32 = 0;
+const GL2_UAT_RANGE_CLEAR: u32 = 1;
+const GL2_UAT_RANGE_REPROT: u32 = 2;
+pub(crate) const GL2_UAT_TLBI_INVAL_RESERVED: u32 = 2;
+
+unsafe extern "C" {
+    fn asahi_gl2_uat_active() -> bool;
+    fn asahi_gl2_uat_register(pa_base: u64, size: usize, role: u32, flags: u32) -> core::ffi::c_int;
+    fn asahi_gl2_uat_retype_pt(pa: u64, level: u32, is_root: bool, clean_poc: bool) -> core::ffi::c_int;
+    fn asahi_gl2_uat_untype_pt(pa: u64) -> core::ffi::c_int;
+    fn asahi_gl2_uat_set_ttb(ttbat_pa: u64, slot: u32, ttb0: u64, ttb1: u64, clean_poc: bool) -> core::ffi::c_int;
+    fn asahi_gl2_uat_write_entry(
+        table_pa: u64,
+        index: u32,
+        pte: u64,
+        level: u32,
+        allow_mmio: bool,
+        clean_poc: bool,
+    ) -> core::ffi::c_int;
+    fn asahi_gl2_uat_write_range(
+        table_pa: u64,
+        start: u32,
+        count: u32,
+        mode: u32,
+        arg2: u64,
+        arg3: u64,
+        allow_mmio: bool,
+        clean_poc: bool,
+    ) -> core::ffi::c_int;
+    fn asahi_gl2_uat_tlbi(op: u32, arg1: u64) -> core::ffi::c_int;
+}
+
+#[inline(always)]
+pub(crate) fn gl2_active() -> bool {
+    // SAFETY: Static-branch read exposed by uat_gl2.c.
+    unsafe { asahi_gl2_uat_active() }
+}
+
+pub(crate) fn gl2_register(pa_base: PhysicalAddr, size: usize, role: u32, flags: u32) -> Result {
+    // SAFETY: Monitor validates PA range and alignment.
+    let rc = unsafe { asahi_gl2_uat_register(pa_base, size, role, flags) };
+    kernel::error::to_result(rc)
+}
+
+fn gl2_retype_pt(pa: PhysicalAddr, level: u32, is_root: bool, clean_poc: bool) -> Result {
+    // SAFETY: Monitor validates PA and zero-checks the page before retyping.
+    let rc = unsafe { asahi_gl2_uat_retype_pt(pa, level, is_root, clean_poc) };
+    kernel::error::to_result(rc)
+}
+
+fn gl2_untype_pt(pa: PhysicalAddr) -> Result {
+    // SAFETY: Monitor drains TLBI quarantine and verifies zero refs before untyping.
+    let rc = unsafe { asahi_gl2_uat_untype_pt(pa) };
+    kernel::error::to_result(rc)
+}
+
+pub(crate) fn gl2_set_ttb(
+    ttbat_pa: PhysicalAddr,
+    slot: u32,
+    ttb0: u64,
+    ttb1: u64,
+    clean_poc: bool,
+) -> Result {
+    // SAFETY: Monitor validates TTBAT PA, slot bounds, and root frame ownership.
+    let rc = unsafe { asahi_gl2_uat_set_ttb(ttbat_pa, slot, ttb0, ttb1, clean_poc) };
+    kernel::error::to_result(rc)
+}
+
+pub(crate) fn gl2_write_entry(
+    table_pa: PhysicalAddr,
+    index: u32,
+    pte: u64,
+    level: u32,
+    allow_mmio: bool,
+    clean_poc: bool,
+) -> Result {
+    // SAFETY: Monitor validates table ownership, level, index, and target frame.
+    let rc = unsafe { asahi_gl2_uat_write_entry(table_pa, index, pte, level, allow_mmio, clean_poc) };
+    kernel::error::to_result(rc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gl2_write_range(
+    table_pa: PhysicalAddr,
+    start: u32,
+    count: u32,
+    mode: u32,
+    arg2: u64,
+    arg3: u64,
+    allow_mmio: bool,
+    clean_poc: bool,
+) -> Result {
+    // SAFETY: Monitor validates table ownership, range bounds, and all target frames.
+    let rc = unsafe {
+        asahi_gl2_uat_write_range(table_pa, start, count, mode, arg2, arg3, allow_mmio, clean_poc)
+    };
+    kernel::error::to_result(rc)
+}
+
+pub(crate) fn gl2_tlbi(op: u32, arg1: u64) -> Result {
+    // SAFETY: Monitor executes outer-shareable TLBI or reserved-table cache invalidation.
+    let rc = unsafe { asahi_gl2_uat_tlbi(op, arg1) };
+    kernel::error::to_result(rc)
+}
+
 /// Number of bits in a page offset.
 pub(crate) const UAT_PGBIT: usize = 14;
 /// UAT page size.
@@ -219,6 +329,11 @@ impl ReservedTables {
         self.regions.iter()
     }
 
+    /// Physical start address of the `index`-th registered region.
+    pub(crate) fn start_of(&self, index: usize) -> Option<PhysicalAddr> {
+        self.starts.get(index).copied()
+    }
+
     /// Whether `phys` is a page of one of the regions.
     pub(crate) fn contains(&self, phys: PhysicalAddr) -> bool {
         self.lookup(phys).is_some()
@@ -236,6 +351,10 @@ impl ReservedTables {
     /// tables the host walks once it has booted. That is not proven by a trace; the J616s has
     /// run this way since its GPU came up without a fault traced to a stale table.
     pub(crate) fn invalidate(&self) {
+        if gl2_active() {
+            let _ = gl2_tlbi(GL2_UAT_TLBI_INVAL_RESERVED, 0);
+            return;
+        }
         for map in self.regions.iter() {
             clean_invalidate_poc(map.ptr(), map.size());
         }
@@ -521,6 +640,13 @@ impl UatPageTable {
         mod_pr_debug!("UATPageTable::new: ias={} oas={}\n", ias, oas);
         let ttb_page = Page::alloc_page(GFP_KERNEL | __GFP_ZERO)?;
         let ttb = Page::into_phys(ttb_page);
+        if gl2_active() {
+            if let Err(err) = gl2_retype_pt(ttb, (UAT_LEVELS - 1) as u32, true, false) {
+                // SAFETY: `ttb` was just produced by `Page::into_phys` and retype failed.
+                unsafe { Page::from_phys(ttb) };
+                return Err(err);
+            }
+        }
         Ok(UatPageTable {
             ttb,
             ttb_owned: true,
@@ -669,10 +795,26 @@ impl UatPageTable {
         missing: Missing,
         free: bool,
         mutate: bool,
-        cb: F,
+        mut cb: F,
     ) -> Result
     where
         F: FnMut(u64, &[Pte]) -> Result,
+    {
+        self.walk_leaves(iova_range, missing, free, mutate, |iova, _, _, ptes| {
+            cb(iova, ptes)
+        })
+    }
+
+    fn walk_leaves<F>(
+        &mut self,
+        iova_range: Range<u64>,
+        missing: Missing,
+        free: bool,
+        mutate: bool,
+        cb: F,
+    ) -> Result
+    where
+        F: FnMut(u64, PhysicalAddr, usize, &[Pte]) -> Result,
     {
         let result = self.walk_inner(iova_range, missing, free, mutate, cb);
         if self.cleans_poc() && (missing != Missing::Skip || free || mutate) {
@@ -690,7 +832,7 @@ impl UatPageTable {
         mut cb: F,
     ) -> Result
     where
-        F: FnMut(u64, &[Pte]) -> Result,
+        F: FnMut(u64, PhysicalAddr, usize, &[Pte]) -> Result,
     {
         let clean = self.cleans_poc();
         let alloc = missing != Missing::Skip;
@@ -741,7 +883,7 @@ impl UatPageTable {
                                 phys
                             );
                             let parent = pt_parent[level].take();
-                            self.free_table(phys, parent)?;
+                            self.free_table(phys, level, parent)?;
                         } else {
                             pt_parent[level] = None;
                         }
@@ -796,31 +938,81 @@ impl UatPageTable {
                             if let Some(tables) = driver_tables.as_mut() {
                                 tables.reserve(1, GFP_KERNEL)?;
                             }
-                            // Charge last: nothing below can fail, so a table that is
-                            // not installed is freed with no charge left behind.
+                            let pt_paddr = Page::into_phys(pt_page);
+                            if gl2_active() {
+                                if let Err(err) =
+                                    gl2_retype_pt(pt_paddr, level as u32, false, clean)
+                                {
+                                    // SAFETY: Retype failed before installation; page is still ORDINARY.
+                                    unsafe { Page::from_phys(pt_paddr) };
+                                    return Err(err);
+                                }
+                            }
+                            // Charge last: nothing below can fail for direct stores; on mediated
+                            // install failure we unwind cleanly before charging.
+                            upte_val = pt_paddr | PTE_TYPE_LEAF_TABLE;
+                            if gl2_active() {
+                                if let Err(err) = gl2_write_entry(
+                                    phys,
+                                    upidx as u32,
+                                    upte_val,
+                                    (level + 1) as u32,
+                                    false,
+                                    clean,
+                                ) {
+                                    if gl2_untype_pt(pt_paddr).is_ok() {
+                                        // SAFETY: Untyped back to ORDINARY after failed link.
+                                        unsafe { Page::from_phys(pt_paddr) };
+                                    }
+                                    return Err(err);
+                                }
+                            } else {
+                                // Complete child-table initialization before a
+                                // concurrent device walk can follow its parent.
+                                // A later mapping/TLBI barrier cannot order an
+                                // already-visible parent against earlier clears.
+                                crate::mem::sync();
+                                upte.store(upte_val, Ordering::Relaxed);
+                                if clean {
+                                    clean_poc(uptep.cast(), PTE_SIZE);
+                                }
+                            }
                             if let Some(charge) = charge.as_mut() {
                                 if missing == Missing::Commit {
                                     charge.add(UAT_PGSZ as u64);
                                 } else {
-                                    charge.try_add(UAT_PGSZ as u64)?;
+                                    if let Err(err) = charge.try_add(UAT_PGSZ as u64) {
+                                        if gl2_active() {
+                                            let _ = gl2_write_entry(
+                                                phys,
+                                                upidx as u32,
+                                                0,
+                                                (level + 1) as u32,
+                                                false,
+                                                clean,
+                                            );
+                                            if gl2_untype_pt(pt_paddr).is_ok() {
+                                                // SAFETY: Detached and untyped back to ORDINARY.
+                                                unsafe { Page::from_phys(pt_paddr) };
+                                            }
+                                        } else {
+                                            upte.store(0, Ordering::Release);
+                                            if clean {
+                                                clean_poc(uptep.cast(), PTE_SIZE);
+                                                poc_barrier();
+                                            }
+                                            // SAFETY: Detached before returning error.
+                                            unsafe { Page::from_phys(pt_paddr) };
+                                        }
+                                        return Err(err);
+                                    }
                                 }
                             }
                             if let Some(tables) = driver_tables.as_mut() {
                                 // Cannot fail: the room was reserved above.
-                                let _ = tables.push_within_capacity(pt_page.phys());
+                                let _ = tables.push_within_capacity(pt_paddr);
                             }
-                            let pt_paddr = Page::into_phys(pt_page);
                             *table_count += 1;
-                            upte_val = pt_paddr | PTE_TYPE_LEAF_TABLE;
-                            // Complete child-table initialization before a
-                            // concurrent device walk can follow its parent.
-                            // A later mapping/TLBI barrier cannot order an
-                            // already-visible parent against earlier clears.
-                            crate::mem::sync();
-                            upte.store(upte_val, Ordering::Relaxed);
-                            if clean {
-                                clean_poc(uptep.cast(), PTE_SIZE);
-                            }
                         }
                         if upte_val & PTE_TYPE_BITS == PTE_TYPE_LEAF_TABLE {
                             let child = upte_val & oas_mask & (!UAT_PGMSK as u64);
@@ -892,8 +1084,8 @@ impl UatPageTable {
                 // SAFETY: We know this is a valid pointer to PTEs and the range is valid and
                 // checked by with_table().
                 let ptes = unsafe { core::slice::from_raw_parts(ptep, count) };
-                let result = cb(iova, ptes);
-                if clean && mutate {
+                let result = cb(iova, phys, idx, ptes);
+                if clean && mutate && !gl2_active() {
                     // Also after a partial change: the callback may have stored some leaves.
                     clean_poc(p, count * PTE_SIZE);
                 }
@@ -925,7 +1117,7 @@ impl UatPageTable {
                         level,
                         phys
                     );
-                    self.free_table(phys, pt_parent[level].take())?;
+                    self.free_table(phys, level, pt_parent[level].take())?;
                 }
             }
         }
@@ -934,7 +1126,12 @@ impl UatPageTable {
     }
 
     /// Free a page table, unless it was not allocated by the driver.
-    fn free_table(&mut self, phys: PhysicalAddr, parent: Option<(PhysicalAddr, usize)>) -> Result {
+    fn free_table(
+        &mut self,
+        phys: PhysicalAddr,
+        level: usize,
+        parent: Option<(PhysicalAddr, usize)>,
+    ) -> Result {
         let owned = if let Some(tables) = self.driver_tables.as_ref() {
             tables.contains(&phys)
         } else {
@@ -964,9 +1161,20 @@ impl UatPageTable {
                 if current & oas_mask & (!UAT_PGMSK as u64) != expected {
                     return Err(EIO);
                 }
-                pte.store(0, Ordering::Release);
-                if cleans {
-                    clean_poc(p, PTE_SIZE);
+                if gl2_active() {
+                    gl2_write_entry(
+                        parent_phys,
+                        parent_index as u32,
+                        0,
+                        (level + 1) as u32,
+                        false,
+                        cleans,
+                    )?;
+                } else {
+                    pte.store(0, Ordering::Release);
+                    if cleans {
+                        clean_poc(p, PTE_SIZE);
+                    }
                 }
                 Ok(())
             };
@@ -992,6 +1200,9 @@ impl UatPageTable {
             // Complete the parent descriptor clear before its detached child can be reused.
             // Callers have already removed this tree from live contexts before freeing tables.
             poc_barrier();
+        }
+        if gl2_active() {
+            gl2_untype_pt(phys)?;
         }
         // SAFETY: Page tables allocated by the driver always come from Page::into_phys(). Without
         // `driver_tables`, every child table belongs to the driver.
@@ -1151,30 +1362,49 @@ impl UatPageTable {
         let mut cleared = 0u32;
         let mut first = None;
         let ias_mask = self.ias_mask;
-        self.walk(range.clone(), Missing::Skip, false, clear, |iova, ptes| {
-            for (idx, pte) in ptes.iter().enumerate() {
-                let addr = Self::canonical_iova(ias_mask, &range, iova + (idx * UAT_PGSZ) as u64);
-                if addr < range.start || addr >= range.end {
-                    continue;
+        let clean = self.cleans_poc();
+        self.walk_leaves(
+            range.clone(),
+            Missing::Skip,
+            false,
+            clear,
+            |iova, table_pa, start_idx, ptes| {
+                for (idx, pte) in ptes.iter().enumerate() {
+                    let addr =
+                        Self::canonical_iova(ias_mask, &range, iova + (idx * UAT_PGSZ) as u64);
+                    if addr < range.start || addr >= range.end {
+                        continue;
+                    }
+                    let val = pte.load(Ordering::Relaxed);
+                    if val == 0 {
+                        continue;
+                    }
+                    let owned = tracked.iter().any(|r| addr >= r.start && addr < r.end);
+                    if owned {
+                        continue;
+                    }
+                    if clear {
+                        if gl2_active() {
+                            gl2_write_entry(
+                                table_pa,
+                                (start_idx + idx) as u32,
+                                0,
+                                0,
+                                false,
+                                clean,
+                            )?;
+                        } else {
+                            pte.store(0, Ordering::Relaxed);
+                        }
+                    }
+                    if first.is_none() {
+                        first = Some((addr, val));
+                    }
+                    cleared = cleared.saturating_add(1);
                 }
-                let val = pte.load(Ordering::Relaxed);
-                if val == 0 {
-                    continue;
-                }
-                let owned = tracked.iter().any(|r| addr >= r.start && addr < r.end);
-                if owned {
-                    continue;
-                }
-                if clear {
-                    pte.store(0, Ordering::Relaxed);
-                }
-                if first.is_none() {
-                    first = Some((addr, val));
-                }
-                cleared = cleared.saturating_add(1);
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         Ok((cleared, first))
     }
 
@@ -1242,28 +1472,54 @@ impl UatPageTable {
 
         let pte_bits = self.pte_bits();
         let prot = self.stored(prot);
+        let clean = self.cleans_poc();
+        let allow_mmio = !self.ttb_owned || prot.memattr == MEMATTR_DEV;
 
-        self.walk(iova_range, Missing::Admit, false, true, |iova, ptes| {
-            for (idx, pte) in ptes.iter().enumerate() {
-                let ptev = pte.load(Ordering::Relaxed);
-                if ptev != 0 {
-                    // Never replace a live leaf: it belongs to another mapping. The callers
-                    // check their whole range first (`ensure_unmapped`), so this is reached
-                    // only by a collision they missed.
-                    pr_err!(
-                        "UATPageTable::map_pages: Page at IOVA {:#x} is mapped (PTE: {:#x})\n",
-                        iova + (idx * UAT_PGSZ) as u64,
-                        ptev
-                    );
-                    return Err(EBUSY);
+        self.walk_leaves(
+            iova_range,
+            Missing::Admit,
+            false,
+            true,
+            |iova, table_pa, start_idx, ptes| {
+                if gl2_active() {
+                    let count = ptes.len();
+                    let step = if one_page { 0 } else { UAT_PGSZ as u64 };
+                    gl2_write_range(
+                        table_pa,
+                        start_idx as u32,
+                        count as u32,
+                        GL2_UAT_RANGE_SET,
+                        phys | prot.as_pte() | pte_bits,
+                        step,
+                        allow_mmio,
+                        clean,
+                    )?;
+                    if !one_page {
+                        phys += (count * UAT_PGSZ) as PhysicalAddr;
+                    }
+                    return Ok(());
                 }
-                pte.store(phys | prot.as_pte() | pte_bits, Ordering::Relaxed);
-                if !one_page {
-                    phys += UAT_PGSZ as PhysicalAddr;
+                for (idx, pte) in ptes.iter().enumerate() {
+                    let ptev = pte.load(Ordering::Relaxed);
+                    if ptev != 0 {
+                        // Never replace a live leaf: it belongs to another mapping. The callers
+                        // check their whole range first (`ensure_unmapped`), so this is reached
+                        // only by a collision they missed.
+                        pr_err!(
+                            "UATPageTable::map_pages: Page at IOVA {:#x} is mapped (PTE: {:#x})\n",
+                            iova + (idx * UAT_PGSZ) as u64,
+                            ptev
+                        );
+                        return Err(EBUSY);
+                    }
+                    pte.store(phys | prot.as_pte() | pte_bits, Ordering::Relaxed);
+                    if !one_page {
+                        phys += UAT_PGSZ as PhysicalAddr;
+                    }
                 }
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+        )
     }
 
     /// Maps a scatterlist of contiguous `(phys, len)` segments into `iova_range` in a single
@@ -1290,27 +1546,89 @@ impl UatPageTable {
         }
 
         let prot_bits = self.stored(prot).as_pte() | self.pte_bits();
+        let clean = self.cleans_poc();
         let mut cursor = SegmentCursor::new(segments, offset, one_page)?;
 
-        self.walk(iova_range, Missing::Admit, false, true, |iova, ptes| {
-            for (idx, pte) in ptes.iter().enumerate() {
-                let phys = cursor.next_page(iova + (idx * UAT_PGSZ) as u64)?;
-                let ptev = pte.load(Ordering::Relaxed);
-                if ptev != 0 {
-                    // Never replace a live leaf: it belongs to another mapping. The callers
-                    // check their whole range first (`ensure_unmapped`), so this is reached
-                    // only by a collision they missed.
-                    pr_err!(
-                        "UATPageTable::map_segments: Page at IOVA {:#x} is mapped (PTE: {:#x})\n",
-                        iova + (idx * UAT_PGSZ) as u64,
-                        ptev
-                    );
-                    return Err(EBUSY);
+        self.walk_leaves(
+            iova_range,
+            Missing::Admit,
+            false,
+            true,
+            |iova, table_pa, start_idx, ptes| {
+                if gl2_active() {
+                    let mut run_start: usize = 0;
+                    let mut run_count: usize = 0;
+                    let mut run_pa: PhysicalAddr = 0;
+                    let mut run_step: u64 = 0;
+
+                    for (idx, pte) in ptes.iter().enumerate() {
+                        let phys = cursor.next_page(iova + (idx * UAT_PGSZ) as u64)?;
+                        let ptev = pte.load(Ordering::Relaxed);
+                        if ptev != 0 {
+                            pr_err!(
+                                "UATPageTable::map_segments: Page at IOVA {:#x} is mapped (PTE: {:#x})\n",
+                                iova + (idx * UAT_PGSZ) as u64,
+                                ptev
+                            );
+                            return Err(EBUSY);
+                        }
+                        if run_count == 0 {
+                            run_start = idx;
+                            run_pa = phys;
+                            run_step = if one_page { 0 } else { UAT_PGSZ as u64 };
+                            run_count = 1;
+                        } else if phys == run_pa + (run_count as u64) * run_step {
+                            run_count += 1;
+                        } else {
+                            gl2_write_range(
+                                table_pa,
+                                (start_idx + run_start) as u32,
+                                run_count as u32,
+                                GL2_UAT_RANGE_SET,
+                                run_pa | prot_bits,
+                                run_step,
+                                false,
+                                clean,
+                            )?;
+                            run_start = idx;
+                            run_pa = phys;
+                            run_step = if one_page { 0 } else { UAT_PGSZ as u64 };
+                            run_count = 1;
+                        }
+                    }
+                    if run_count > 0 {
+                        gl2_write_range(
+                            table_pa,
+                            (start_idx + run_start) as u32,
+                            run_count as u32,
+                            GL2_UAT_RANGE_SET,
+                            run_pa | prot_bits,
+                            run_step,
+                            false,
+                            clean,
+                        )?;
+                    }
+                    return Ok(());
                 }
-                pte.store(phys | prot_bits, Ordering::Relaxed);
-            }
-            Ok(())
-        })
+                for (idx, pte) in ptes.iter().enumerate() {
+                    let phys = cursor.next_page(iova + (idx * UAT_PGSZ) as u64)?;
+                    let ptev = pte.load(Ordering::Relaxed);
+                    if ptev != 0 {
+                        // Never replace a live leaf: it belongs to another mapping. The callers
+                        // check their whole range first (`ensure_unmapped`), so this is reached
+                        // only by a collision they missed.
+                        pr_err!(
+                            "UATPageTable::map_segments: Page at IOVA {:#x} is mapped (PTE: {:#x})\n",
+                            iova + (idx * UAT_PGSZ) as u64,
+                            ptev
+                        );
+                        return Err(EBUSY);
+                    }
+                    pte.store(phys | prot_bits, Ordering::Relaxed);
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Refuses with `EBUSY`, writing nothing, when any leaf of `iova_range` is live.
@@ -1342,48 +1660,105 @@ impl UatPageTable {
             prot
         );
         let prot = self.stored(prot);
-        self.walk(iova_range, Missing::Admit, false, true, |iova, ptes| {
-            for (idx, pte) in ptes.iter().enumerate() {
-                let ptev = pte.load(Ordering::Relaxed);
-                if ptev & PTE_TYPE_BITS != PTE_TYPE_LEAF_TABLE {
-                    pr_err!(
-                        "UATPageTable::reprot_pages: Page at IOVA {:#x} is unmapped (PTE: {:#x})\n",
-                        iova + (idx * UAT_PGSZ) as u64,
-                        ptev
+        let clean = self.cleans_poc();
+        self.walk_leaves(
+            iova_range,
+            Missing::Admit,
+            false,
+            true,
+            |iova, table_pa, start_idx, ptes| {
+                if gl2_active() {
+                    return gl2_write_range(
+                        table_pa,
+                        start_idx as u32,
+                        ptes.len() as u32,
+                        GL2_UAT_RANGE_REPROT,
+                        UAT_PROT_BITS,
+                        prot.as_pte(),
+                        false,
+                        clean,
                     );
-                    continue;
                 }
-                pte.store((ptev & !UAT_PROT_BITS) | prot.as_pte(), Ordering::Relaxed);
-            }
-            Ok(())
-        })
+                for (idx, pte) in ptes.iter().enumerate() {
+                    let ptev = pte.load(Ordering::Relaxed);
+                    if ptev & PTE_TYPE_BITS != PTE_TYPE_LEAF_TABLE {
+                        pr_err!(
+                            "UATPageTable::reprot_pages: Page at IOVA {:#x} is unmapped (PTE: {:#x})\n",
+                            iova + (idx * UAT_PGSZ) as u64,
+                            ptev
+                        );
+                        continue;
+                    }
+                    pte.store((ptev & !UAT_PROT_BITS) | prot.as_pte(), Ordering::Relaxed);
+                }
+                Ok(())
+            },
+        )
     }
 
     pub(crate) fn unmap_pages(&mut self, iova_range: Range<u64>) -> Result {
         mod_pr_debug!("UATPageTable::unmap_pages: {:#x?}\n", iova_range);
-        self.walk(iova_range, Missing::Skip, false, true, |iova, ptes| {
-            for (idx, pte) in ptes.iter().enumerate() {
-                if pte.load(Ordering::Relaxed) & PTE_TYPE_LEAF_TABLE == 0 {
-                    pr_err!(
-                        "UATPageTable::unmap_pages: Page at IOVA {:#x} already unmapped\n",
-                        iova + (idx * UAT_PGSZ) as u64
+        let clean = self.cleans_poc();
+        self.walk_leaves(
+            iova_range,
+            Missing::Skip,
+            false,
+            true,
+            |iova, table_pa, start_idx, ptes| {
+                if gl2_active() {
+                    return gl2_write_range(
+                        table_pa,
+                        start_idx as u32,
+                        ptes.len() as u32,
+                        GL2_UAT_RANGE_CLEAR,
+                        0,
+                        0,
+                        false,
+                        clean,
                     );
                 }
-                pte.store(0, Ordering::Relaxed);
-            }
-            Ok(())
-        })
+                for (idx, pte) in ptes.iter().enumerate() {
+                    if pte.load(Ordering::Relaxed) & PTE_TYPE_LEAF_TABLE == 0 {
+                        pr_err!(
+                            "UATPageTable::unmap_pages: Page at IOVA {:#x} already unmapped\n",
+                            iova + (idx * UAT_PGSZ) as u64
+                        );
+                    }
+                    pte.store(0, Ordering::Relaxed);
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Discards an aligned map operation that failed before acquiring a GPUVA owner.
     /// Missing tables and leaves are expected; existing table storage stays allocated.
     pub(crate) fn discard_partial_map(&mut self, iova_range: Range<u64>) -> Result {
-        self.walk(iova_range, Missing::Skip, false, true, |_, ptes| {
-            for pte in ptes {
-                pte.store(0, Ordering::Relaxed);
-            }
-            Ok(())
-        })
+        let clean = self.cleans_poc();
+        self.walk_leaves(
+            iova_range,
+            Missing::Skip,
+            false,
+            true,
+            |_, table_pa, start_idx, ptes| {
+                if gl2_active() {
+                    return gl2_write_range(
+                        table_pa,
+                        start_idx as u32,
+                        ptes.len() as u32,
+                        GL2_UAT_RANGE_CLEAR,
+                        0,
+                        0,
+                        false,
+                        clean,
+                    );
+                }
+                for pte in ptes {
+                    pte.store(0, Ordering::Relaxed);
+                }
+                Ok(())
+            },
+        )
     }
 }
 
@@ -1411,6 +1786,10 @@ impl Drop for UatPageTable {
         }
         if self.ttb_owned {
             mod_pr_debug!("UATPageTable::drop: Free TTB {:#x}\n", self.ttb);
+            if gl2_active() && gl2_untype_pt(self.ttb).is_err() {
+                pr_err!("UATPageTable::drop: GL2 untype failed for TTB {:#x}, leaking page\n", self.ttb);
+                return;
+            }
             // SAFETY: If we own the ttb, it was allocated with Page::into_phys().
             unsafe {
                 Page::from_phys(self.ttb);

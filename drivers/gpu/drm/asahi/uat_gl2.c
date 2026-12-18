@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/*
+ * C bridge between the Rust Apple GPU (asahi) UAT page-table/TTBAT code and
+ * the GL2 DMA isolation layer (ABI v1.16, GL2_PT_FRAME_GPU_UAT_PT).
+ */
+
+#include <linux/apple_gl2_dma.h>
+#include <linux/atomic.h>
+#include <linux/types.h>
+
+static atomic_t asahi_gl2_uat_tlbi_dirty = ATOMIC_INIT(0);
+
+bool asahi_gl2_uat_active(void)
+{
+	return apple_gl2_dma_uat_active();
+}
+
+int asahi_gl2_uat_register(u64 pa_base, size_t size, u32 role, u32 flags)
+{
+	return apple_gl2_dma_uat_register((phys_addr_t)pa_base, size, role,
+					  flags);
+}
+
+int asahi_gl2_uat_retype_pt(u64 pa, u32 level, bool is_root, bool clean_poc)
+{
+	return apple_gl2_dma_uat_retype_pt((phys_addr_t)pa, level, is_root,
+					   clean_poc);
+}
+
+int asahi_gl2_uat_untype_pt(u64 pa)
+{
+	return apple_gl2_dma_uat_untype_pt((phys_addr_t)pa);
+}
+
+int asahi_gl2_uat_set_ttb(u64 ttbat_pa, u32 slot, u64 ttb0, u64 ttb1,
+			  bool clean_poc)
+{
+	int rc = apple_gl2_dma_uat_set_ttb((phys_addr_t)ttbat_pa, slot, ttb0,
+					   ttb1, clean_poc);
+
+	if (!rc)
+		atomic_set_release(&asahi_gl2_uat_tlbi_dirty, 1);
+	return rc;
+}
+
+int asahi_gl2_uat_write_entry(u64 table_pa, u32 index, u64 pte, u32 level,
+			      bool allow_mmio, bool clean_poc)
+{
+	int rc = apple_gl2_dma_uat_write_entry((phys_addr_t)table_pa, index,
+					       pte, level, allow_mmio,
+					       clean_poc);
+
+	if (!rc && pte == 0)
+		atomic_set_release(&asahi_gl2_uat_tlbi_dirty, 1);
+	return rc;
+}
+
+int asahi_gl2_uat_write_range(u64 table_pa, u32 start, u32 count, u32 mode,
+			      u64 arg2, u64 arg3, bool allow_mmio,
+			      bool clean_poc)
+{
+	int rc = apple_gl2_dma_uat_write_range((phys_addr_t)table_pa, start,
+					       count, mode, arg2, arg3,
+					       allow_mmio, clean_poc);
+
+	if (!rc && mode == APPLE_GL2_UAT_RANGE_CLEAR)
+		atomic_set_release(&asahi_gl2_uat_tlbi_dirty, 1);
+	return rc;
+}
+
+int asahi_gl2_uat_tlbi(u32 op, u64 arg1)
+{
+	int rc = apple_gl2_dma_uat_tlbi(op, arg1);
+
+	if (!rc && (op == APPLE_GL2_UAT_TLBI_ALL ||
+		    op == APPLE_GL2_UAT_TLBI_ASID))
+		atomic_set_release(&asahi_gl2_uat_tlbi_dirty, 0);
+	return rc;
+}
+
+void asahi_gl2_uat_drain_if_dirty(void)
+{
+	if (!apple_gl2_dma_uat_active())
+		return;
+	if (likely(!atomic_read(&asahi_gl2_uat_tlbi_dirty)))
+		return;
+	if (atomic_xchg(&asahi_gl2_uat_tlbi_dirty, 0) != 0)
+		apple_gl2_dma_uat_tlbi(APPLE_GL2_UAT_TLBI_ALL, 0);
+}

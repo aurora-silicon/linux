@@ -258,11 +258,15 @@ pub(crate) fn tlbi_range_or_asid(asid: Asid, va: usize, len: usize) {
     }
 }
 
-/// Issue a memory barrier (`dsb sy`).
+/// Issue a memory barrier (`dsb sy`) and drain any pending GL2 UAT TLBI quarantine pins.
 #[inline(always)]
 pub(crate) fn sync() {
-    // SAFETY: Barriers are always safe
+    unsafe extern "C" {
+        fn asahi_gl2_uat_drain_if_dirty();
+    }
+    // SAFETY: Barriers are always safe; drain_if_dirty is a single atomic check when idle.
     unsafe {
         asm!("dsb sy");
+        asahi_gl2_uat_drain_if_dirty();
     }
 }
