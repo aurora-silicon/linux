@@ -71,6 +71,7 @@ static const struct dma_fence_ops avd_fence_ops = {
 
 static void avd_frame_attach_dst_fence(struct avd_dev *avd, struct avd_frame *f)
 {
+	struct avd_ctx *ctx = f->ctx;
 	struct vb2_buffer *vb;
 	struct dma_buf *dbufs[VIDEO_MAX_PLANES];
 	unsigned int n_dbufs = 0;
@@ -101,13 +102,19 @@ static void avd_frame_attach_dst_fence(struct avd_dev *avd, struct avd_frame *f)
 	fence = kzalloc(sizeof(*fence), GFP_KERNEL);
 	if (!fence)
 		return;
-	dma_fence_init(fence, &avd_fence_ops, &avd->fence_lock,
-		       avd->fence_context,
-		       atomic64_inc_return(&avd->fence_seqno));
+	dma_fence_init64(fence, &avd_fence_ops, NULL, ctx->fence_context,
+			 ++ctx->fence_seqno);
 
 	for (i = 0; i < n_dbufs; i++) {
+		int ret;
+
 		dma_resv_lock(dbufs[i]->resv, NULL);
-		if (!dma_resv_reserve_fences(dbufs[i]->resv, 1))
+		ret = dma_resv_reserve_fences(dbufs[i]->resv, 1);
+		if (ret)
+			dev_warn_once(avd->dev,
+				      "failed to reserve dma_resv fence slot (%d)\n",
+				      ret);
+		else
 			dma_resv_add_fence(dbufs[i]->resv, fence,
 					   DMA_RESV_USAGE_WRITE);
 		dma_resv_unlock(dbufs[i]->resv);
@@ -535,7 +542,6 @@ static void avd_queue_submit_work(struct work_struct *work)
 		goto fail_no_pm;
 	f->src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 	f->dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
-	avd_frame_attach_dst_fence(avd, f);
 	/*
 	 * Partial slices retain CAPTURE through the ordinary m2m HOLD API.
 	 * Final slices detach both buffers and release dispatch atomically;
@@ -630,6 +636,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 		avd_pm_perf_frame_start(avd, ctx, fmt_width(ctx),
 					fmt_height(ctx), inflight, streams);
 	}
+	avd_frame_attach_dst_fence(avd, f);
 	ret = avd_send_frame(avd, f);
 	if (ret && ret != -EBUSY) {
 		spin_lock_irqsave(&avd->queue_lock, flags);
@@ -785,6 +792,8 @@ void avd_queue_add_ctx(struct avd_ctx *ctx)
 	u32 id;
 
 	INIT_WORK(&ctx->submit_work, avd_queue_submit_work);
+	ctx->fence_context = dma_fence_context_alloc(1);
+	ctx->fence_seqno = 0;
 	mutex_lock(&ctx->dev->queue_mutex);
 	/* Borage decode prefix has ten client bits. */
 	for (id = 0; id < 1024; id++) {
@@ -815,9 +824,6 @@ int avd_queue_init(struct avd_dev *avd)
 	unsigned int i;
 
 	spin_lock_init(&avd->queue_lock);
-	spin_lock_init(&avd->fence_lock);
-	avd->fence_context = dma_fence_context_alloc(1);
-	atomic64_set(&avd->fence_seqno, 0);
 	mutex_init(&avd->queue_mutex);
 	INIT_LIST_HEAD(&avd->contexts);
 	INIT_DELAYED_WORK(&avd->queue_work, avd_queue_worker);

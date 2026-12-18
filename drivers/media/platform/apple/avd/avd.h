@@ -337,9 +337,6 @@ struct avd_dev {
 	struct avd_frame frames[AVD_MAX_FRAMES];
 	struct avd_buf *frame_fp[AVD_MAX_FRAMES];
 	u64 frame_seq;
-	u64 fence_context;
-	atomic64_t fence_seqno;
-	spinlock_t fence_lock;
 	unsigned int inflight;
 	bool stopping;
 	/* Retired after a failed recovery, until module reload. */
@@ -438,6 +435,10 @@ struct avd_ctx {
 	wait_queue_head_t ref_wait;
 	/* Published CAPTURE pictures, under ref_lock */
 	struct list_head refs;
+
+	/* Per-stream DMA-BUF write fence timeline, serialized by queue_mutex. */
+	u64 fence_context;
+	u64 fence_seqno;
 };
 
 int avd_init_job(struct avd_ctx *ctx, enum avd_codec codec, size_t segments);
