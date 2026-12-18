@@ -74,6 +74,11 @@ static bool iomfb_dropped_add_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h
     (void)scanout;
     return false;
 }
+static void iomfb_retire_overlays_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout)
+{
+    (void)dcp;
+    (void)scanout;
+}
 ''' + '\n'.join(block(source, name) for name in (
     'static void iomfb_scanout_release_h17p(',
     'bool iomfb_scanout_set_indicator_h17p(',
