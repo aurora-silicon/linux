@@ -165,8 +165,10 @@ void dcp_fb_unmirror(struct platform_device *pdev, struct drm_gem_dma_object *ob
 void dcp_release_retained_framebuffers(struct apple_dcp *dcp, u32 swap_id);
 void dcp_release_all_retained_framebuffers(struct apple_dcp *dcp);
 bool dcp_is_initialized(struct platform_device *pdev);
-#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+#if IS_ENABLED(CONFIG_KUNIT)
 ktime_t apple_crtc_vblank_phase_time(ktime_t anchor, u64 framedur_ns, ktime_t now);
+int apple_crtc_enable_vblank(struct drm_crtc *crtc);
+void apple_crtc_reset(struct drm_crtc *crtc);
 #endif
 void apple_crtc_vblank(struct apple_crtc *apple);
 void dcp_drm_crtc_vblank(struct apple_crtc *crtc);

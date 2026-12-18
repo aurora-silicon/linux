@@ -9,8 +9,10 @@
 #include <linux/math.h>
 #include <linux/mm.h>
 
+#include <drm/drm_atomic_state_helper.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_mode.h>
+#include <drm/drm_vblank.h>
 
 #include "dcp.h"
 
@@ -121,11 +123,47 @@ static void apple_drm_test_vblank_phase_time(struct kunit *test)
 			ktime_to_ns(now));
 }
 
+static void apple_drm_test_vblank_inactive_crtc(struct kunit *test)
+{
+	struct drm_device *drm;
+	struct drm_vblank_crtc *vblank;
+	struct apple_crtc *apple_crtc;
+
+	drm = kunit_kzalloc(test, sizeof(*drm), GFP_KERNEL);
+	vblank = kunit_kzalloc(test, sizeof(*vblank), GFP_KERNEL);
+	apple_crtc = kunit_kzalloc(test, sizeof(*apple_crtc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drm);
+	KUNIT_ASSERT_NOT_NULL(test, vblank);
+	KUNIT_ASSERT_NOT_NULL(test, apple_crtc);
+
+	spin_lock_init(&drm->vbl_lock);
+	INIT_LIST_HEAD(&drm->vblank_event_list);
+	INIT_LIST_HEAD(&vblank->pending_work);
+	drm->vblank = vblank;
+	drm->num_crtcs = 1;
+	apple_crtc->base.dev = drm;
+	apple_crtc->base.index = 0;
+
+	/* Resetting an inactive CRTC marks vblank off until atomic_enable. */
+	apple_crtc_reset(&apple_crtc->base);
+	KUNIT_EXPECT_EQ(test, vblank->inmodeset, 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&vblank->refcount), 1);
+	if (apple_crtc->base.state) {
+		__drm_atomic_helper_crtc_destroy_state(apple_crtc->base.state);
+		kfree(apple_crtc->base.state);
+		apple_crtc->base.state = NULL;
+	}
+
+	/* Enabling vblank without framedur_ns or crtc_clock fails silently. */
+	KUNIT_EXPECT_EQ(test, apple_crtc_enable_vblank(&apple_crtc->base), -EINVAL);
+}
+
 static struct kunit_case apple_drm_dumb_create_cases[] = {
 	KUNIT_CASE(apple_drm_test_dumb_size_normal),
 	KUNIT_CASE(apple_drm_test_dumb_size_overflow),
 	KUNIT_CASE(apple_drm_test_dumb_size_no_bit_wrap),
 	KUNIT_CASE(apple_drm_test_vblank_phase_time),
+	KUNIT_CASE(apple_drm_test_vblank_inactive_crtc),
 	{}
 };
 

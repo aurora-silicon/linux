@@ -612,6 +612,8 @@ static void t8132_ext_crtc_reset(struct drm_crtc *crtc)
 	}
 	if (state)
 		__drm_atomic_helper_crtc_reset(crtc, &state->base);
+	if (drm_dev_has_vblank(crtc->dev))
+		drm_crtc_vblank_reset(crtc);
 }
 
 static struct drm_crtc_state *t8132_ext_crtc_duplicate(struct drm_crtc *crtc)

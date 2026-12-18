@@ -795,7 +795,7 @@ static enum hrtimer_restart apple_crtc_vblank_timer_fn(struct hrtimer *timer)
 	return HRTIMER_RESTART;
 }
 
-static int apple_crtc_enable_vblank(struct drm_crtc *crtc)
+VISIBLE_IF_KUNIT int apple_crtc_enable_vblank(struct drm_crtc *crtc)
 {
 	struct apple_crtc *apple_crtc = to_apple_crtc(crtc);
 	struct drm_vblank_crtc *vblank = drm_crtc_vblank_crtc(crtc);
@@ -803,9 +803,13 @@ static int apple_crtc_enable_vblank(struct drm_crtc *crtc)
 	ktime_t now, last, next;
 	u64 framedur_ns;
 
-	drm_calc_timestamping_constants(crtc, &crtc->mode);
-	if (vblank->framedur_ns <= 0)
-		return -EINVAL;
+	if (vblank->framedur_ns <= 0) {
+		if (!crtc->mode.crtc_clock)
+			return -EINVAL;
+		drm_calc_timestamping_constants(crtc, &crtc->mode);
+		if (vblank->framedur_ns <= 0)
+			return -EINVAL;
+	}
 	framedur_ns = vblank->framedur_ns;
 
 	while (hrtimer_active(&apple_crtc->vblank_timer))
@@ -934,12 +938,19 @@ static const char *const * apple_crtc_get_crc_sources(struct drm_crtc *crtc,
 	return apple_crtc_crc_sources;
 }
 
+VISIBLE_IF_KUNIT void apple_crtc_reset(struct drm_crtc *crtc)
+{
+	drm_atomic_helper_crtc_reset(crtc);
+	if (drm_dev_has_vblank(crtc->dev))
+		drm_crtc_vblank_reset(crtc);
+}
+
 static const struct drm_crtc_funcs apple_crtc_funcs = {
 	.atomic_destroy_state	= drm_atomic_helper_crtc_destroy_state,
 	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
 	.destroy		= apple_crtc_cleanup,
 	.page_flip		= drm_atomic_helper_page_flip,
-	.reset			= drm_atomic_helper_crtc_reset,
+	.reset			= apple_crtc_reset,
 	.set_config             = drm_atomic_helper_set_config,
 	.set_crc_source		= apple_crtc_set_crc_source,
 	.verify_crc_source	= apple_crtc_verify_crc_source,
