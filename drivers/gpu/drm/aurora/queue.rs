@@ -5436,6 +5436,7 @@ pub(crate) fn park_idle_queue(fw: &Firmware, exclude: *const Queue, park: Park) 
             g.last_fs_kick[0] = None;
             g.render_order[0] = 0;
             g.forget_live(0, q.spec.render_pairs());
+            g.render_log.forget_pair(0);
             /* The queue's render graph quota entry goes back with the graph: a parked queue
              * claims one again at its next render, as at its first. */
             let mut claim = g.sksm_render_claim.take();
@@ -5953,7 +5954,7 @@ impl RenderLog {
         let floor = self.newest.saturating_sub(RENDER_LOG as u64);
         let at = self.marks
             .iter().filter(|m| m.seq > floor && m.seq <= target && usize::from(m.pair) == pair)
-            .max_by_key(|m| m.kick);
+            .max_by_key(|m| m.seq);
         match at {
             Some(m) => Through::At(*m),
             None if self.newest > RENDER_LOG as u64 => Through::Newest,
@@ -8196,35 +8197,37 @@ impl Queue {
             g17p_cross_pair_waits(self, g, cmd, other_pair, other_busy, other_retired)
         } else { G17pCrossPair::default() };
         let mut other_fs_kick = if other_busy { g.last_fs_kick[other_pair] } else { None };
-        let footprint = Footprint::of(cmd).filter(|_| !g17p_pairs && g.render_live.is_some());
+        let footprint = Footprint::of(cmd).filter(|_| g.render_live.is_some());
         let mut hazards = [None; RENDER_PAIRS_MAX];
-        if let (Some(f), Some(live)) = (footprint.as_ref(), g.render_live.as_ref()) {
-            if !render_covered(cmd) {
-                /* G17P runs a pair's fragment work in kick order, so only another pair's
-                 * overlapping render needs a wait there. */
-                if self.spec.is_m5_family() {
-                    let depth = render_depth(true, self.spec.render_pairs());
-                    let start = rend_pair * depth;
-                    hazards[rend_pair] = prior_fragment(
-                        &live[start..start + depth], f, rend_slot.retired_lockless(), stamp_val,
-                        self.spec.render_pairs() == 1,
-                    );
-                }
-                if other_busy {
-                    hazards[other_pair] = self.render_overlap(g, f, Some(other_pair), 0)
-                        .map(|(_, kick, _)| kick);
-                }
-            } else if let Some(target) = cross_pair_prior(cmd, true) {
-                if self.spec.is_m5_family() {
-                    hazards[rend_pair] = self.render_overlap(g, f, Some(rend_pair), target)
-                        .map(|(_, kick, _)| kick);
-                }
-                if other_busy {
-                    let overlap = self.render_overlap(g, f, Some(other_pair), target)
-                        .map(|(_, kick, _)| kick);
-                    other_fs_kick = g.render_log.render_wait(
-                        target, other_pair, other_fs_kick, overlap,
-                    );
+        if !g17p_pairs {
+            if let (Some(f), Some(live)) = (footprint.as_ref(), g.render_live.as_ref()) {
+                if !render_covered(cmd) {
+                    /* G17P runs a pair's fragment work in kick order, so only another pair's
+                     * overlapping render needs a wait there. */
+                    if self.spec.is_m5_family() {
+                        let depth = render_depth(true, self.spec.render_pairs());
+                        let start = rend_pair * depth;
+                        hazards[rend_pair] = prior_fragment(
+                            &live[start..start + depth], f, rend_slot.retired_lockless(), stamp_val,
+                            self.spec.render_pairs() == 1,
+                        );
+                    }
+                    if other_busy {
+                        hazards[other_pair] = self.render_overlap(g, f, Some(other_pair), 0)
+                            .map(|(_, kick, _)| kick);
+                    }
+                } else if let Some(target) = cross_pair_prior(cmd, true) {
+                    if self.spec.is_m5_family() {
+                        hazards[rend_pair] = self.render_overlap(g, f, Some(rend_pair), target)
+                            .map(|(_, kick, _)| kick);
+                    }
+                    if other_busy {
+                        let overlap = self.render_overlap(g, f, Some(other_pair), target)
+                            .map(|(_, kick, _)| kick);
+                        other_fs_kick = g.render_log.render_wait(
+                            target, other_pair, other_fs_kick, overlap,
+                        );
+                    }
                 }
             }
         }
@@ -12139,13 +12142,31 @@ impl Queue {
         }
         self.unclaim_render_sibling_if_unclaimed();
     }
+    /// Whether `g`'s second render pair is idle, drained, and safe to release.
+    fn render_sibling_vacatable(&self, g: &QueueInner, allow_claimed: bool) -> bool {
+        if g.closed != Closed::Open || g.destroyed || self.render_busy(g, 1) {
+            return false;
+        }
+        if !allow_claimed && self.g17p_claimed(true) {
+            return false;
+        }
+        g.render_sibling.as_ref().is_some_and(|sib| {
+            sib.graph.is_drained()
+                && !sib.graph.ctx.killed()
+                && !self.fw.channel_ack_pending(&sib.graph.qids(), true)
+                && !sib.slot.traversal_running()
+                && sib.slot.kept_since().is_none()
+        })
+    }
     /// Give back this queue's second render pair if it has no render in flight, and back off
     /// for `backoff` ns, or, for one given back because it sat idle (`None`), for
     /// [`g17p_sibling_drop_backoff`] of the idle give-backs in a row. Whether it was given back.
     fn drop_idle_render_sibling(&self, backoff: Option<u64>) -> bool {
+        /* Releasing a render graph issues a firmware request: never while it sleeps. */
+        let Some(_gate) = self.fw.try_enter_kick_gate() else { return false; };
         let (taken, unused) = {
             let mut g = self.inner.lock();
-            if g.render_sibling.is_none() || self.render_busy(&g, 1) { return false; }
+            if !self.render_sibling_vacatable(&g, true) { return false; }
             g.render_sibling_claimed = false;
             let backoff = backoff.unwrap_or_else(|| {
                 let streak = g.render_sibling_drop_streak;
@@ -12173,20 +12194,25 @@ impl Queue {
     /// of every queue (this one too) whose second pair has no render in flight, and back off
     /// their claims ([`RENDER_SIBLING_BACKOFF_NS`]). How many were given back.
     fn vacate_idle_render_siblings(&self) -> usize {
+        /* Releasing render graphs issues firmware requests: never while it sleeps. */
+        let Some(_gate) = self.fw.try_enter_kick_gate() else { return 0; };
         type Vacated = (RenderSibling, Arc<Vm>, Arc<Firmware>);
-        let mut vacated: KVec<Vacated> =
-            KVec::with_capacity(crate::fw::SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL).unwrap_or_default();
+        let Ok(mut vacated): Result<KVec<Vacated>> =
+            KVec::with_capacity(crate::fw::SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL)
+                .map_err(|_| ENOMEM)
+        else { return 0; };
         let until = shim::timer_ns().saturating_add(RENDER_SIBLING_BACKOFF_NS);
         let mut n = 0usize;
         {
             let mut owners = self.fw.render_sibling_owners().lock();
             let mut i = 0;
-            while i < owners.len() {
+            while i < owners.len() && vacated.len() < vacated.capacity() {
                 // SAFETY: a queue in the list stays alive while it is there (`SiblingOwner`),
                 // and the list's lock is held.
                 let q = unsafe { &*owners[i].0 };
+                let is_self = core::ptr::eq(q, self);
                 let taken = match q.inner.try_lock() {
-                    Some(mut g) if g.render_sibling.is_some() && !q.render_busy(&g, 1) => {
+                    Some(mut g) if q.render_sibling_vacatable(&g, is_self) => {
                         g.render_sibling_claimed = false;
                         g.render_sibling_backoff_until = until;
                         if g.forget_sibling(q.spec.render_pairs()) && !q.spec.is_m5_family() {
@@ -12202,15 +12228,7 @@ impl Queue {
                 };
                 owners.swap_remove(i);
                 n += 1;
-                if let Err(err) = vacated.push_within_capacity(entry) {
-                    let (mut sib, vm, fw) = err.0;
-                    if Self::release_sksm_render_of(
-                        &fw, &vm, sib.graph, &sib.slot, &mut sib.claim, false,
-                    ) {
-                        vm.note_quarantine();
-                    }
-                    sib.slot.drain_retired_timestamps();
-                }
+                let _ = vacated.push_within_capacity(entry);
             }
         }
         for (mut sib, vm, fw) in vacated {
