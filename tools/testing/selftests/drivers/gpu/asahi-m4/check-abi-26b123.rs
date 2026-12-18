@@ -679,8 +679,8 @@ fn t6031() {
     use backend_hw::{t6030, t6031, t8122, t8132};
     let cfg = &t6031::CONFIG;
     assert_eq!(cfg.core_slots(), 40);
-    assert!(!cfg.supports_render_scs && cfg.deep_sleep && !cfg.supports_mesh_output());
-    assert_eq!(cfg.max_mesh_workgroups, 0);
+    assert!(cfg.supports_render_scs && cfg.deep_sleep && cfg.supports_mesh_output());
+    assert_eq!(cfg.max_mesh_workgroups, 128);
     for peer in [&t8132::CONFIG, &t6030::CONFIG, &t8122::CONFIG] {
         assert!(peer.supports_mesh_output() && peer.supports_render_scs);
     }

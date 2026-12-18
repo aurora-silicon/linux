@@ -233,23 +233,20 @@ fn g16_and_g15_advertise_sparse_tiles() {
         gpu.cfg.max_mesh_workgroups = bound;
         gpu.id.core_masks[..clusters as usize].fill((1 << cores) - 1);
         let params = reply(&gpu);
-        let qualified = chip != 0x6031;
         assert_ne!(params.features & file::DRM_ASAHI_FEATURE_SPARSE_TILES, 0);
         assert_ne!(params.features & (1 << 16), 0, "AS build {chip:#x}");
-        // Gating render ray queries on render SCS is left to the T6031 bring-up.
-        if qualified {
-            assert_ne!(params.features & (1 << 15), 0, "ray query {chip:#x}");
-        }
-        assert_eq!(params.features & (1 << 38) != 0, qualified, "mesh {chip:#x}");
+        assert_ne!(params.features & (1 << 15), 0, "ray query {chip:#x}");
+        assert_ne!(params.features & (1 << 38), 0, "mesh {chip:#x}");
         assert_eq!(params.features & uapi::DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY != 0,
                    chip == 0x8132, "depth only {chip:#x}");
         assert_eq!(params.max_mesh_workgroups, bound);
-        assert_eq!(bound != 0, qualified);
+        assert_eq!(bound, 128);
         assert_eq!(params.pad, 0);
-        if !qualified {
+        if chip == 0x6031 {
             assert_eq!((params.gpu_generation, params.gpu_variant), (15, b'C' as u32));
             assert_eq!((params.num_clusters_total, params.num_cores_per_cluster), (4, 10));
-            assert_eq!(params.features & ((1 << 46) | (1 << 13)), 0);
+            assert_ne!(params.features & (1 << 46), 0);
+            assert_ne!(params.features & (1 << 13), 0);
             assert_ne!(params.features & (1 << 47), 0);
             assert_eq!(&params.core_masks[..4], &[0x3ff; 4]);
         }

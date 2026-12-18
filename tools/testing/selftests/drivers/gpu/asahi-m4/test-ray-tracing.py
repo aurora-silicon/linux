@@ -129,15 +129,17 @@ for chip in ('t8132', 't8122', 't6030', 't6031'):
     flags = re.findall(r'supports_render_scs: (true|false),', module[1])
     assert len(flags) == 1, (chip, flags)
     render_scs[chip] = flags[0] == 'true'
-assert render_scs == {'t8132': True, 't8122': True, 't6030': True, 't6031': False}, render_scs
+assert render_scs == {'t8132': True, 't8122': True, 't6030': True, 't6031': True}, render_scs
 print(f'render SCS admission {render_scs}')
 # Their core slots, where both render stages of Mesa's layout have to fit one SCS pool.
 render_scs_cores = {}
+render_scs_clusters = {}
 for chip in (chip for chip, admits in render_scs.items() if admits):
     module = re.search(r'pub\(crate\) mod ' + chip + r' \{(.*?)\n\}', hw, re.S)[1]
-    render_scs_cores[chip] = (int(re.search(r'num_clusters: (\d+),', module)[1])
+    render_scs_clusters[chip] = int(re.search(r'num_clusters: (\d+),', module)[1])
+    render_scs_cores[chip] = (render_scs_clusters[chip]
                               * int(re.search(r'num_cores_per_cluster: (\d+),', module)[1]))
-assert render_scs_cores == {'t8132': 10, 't8122': 10, 't6030': 20}, render_scs_cores
+assert render_scs_cores == {'t8132': 10, 't8122': 10, 't6030': 20, 't6031': 40}, render_scs_cores
 # The context-0 work range of lower aliases (object.rs), which no client window may reach.
 lower_work = re.findall(r'^\s+(0x[0-9a-f]+)\.\.(0x[0-9a-f]+),$', (BACKEND / 'object.rs').read_text(), re.M)
 assert len(lower_work) == 1, lower_work
@@ -191,7 +193,7 @@ struct Context<'a> {
 }
 mod queue_test {
     use super::*;
-    struct Config { num_clusters: u32, supports_render_scs: bool }
+    pub(super) struct Config { pub(super) num_clusters: u32, pub(super) supports_render_scs: bool }
     impl Config { @WIDE@ }
     struct Queue { cfg: Config, accepted: [u64; 2], active_cores: u32, render_scs: [u16; 2] }
     const EBUSY: i32 = -16;
@@ -769,15 +771,19 @@ fn mesa_ray_query_render_stages_fit_on_every_core_count() {
     // J516s: 52 rows for one stage, 87 for both.
     assert_eq!(rt::required_seeds(18, &[0, pages]), Ok(26624));
     assert_eq!(rt::required_seeds(18, &[pages, pages]), Ok(44544));
-    for cores in [18, @RENDER_SCS_CORES@] {
-        let both = rt::required_seeds(cores, &[pages, pages]);
+    for (num_clusters, cores) in [(2, 18), @RENDER_SCS_CORES@] {
+        let cfg = queue_test::Config { num_clusters, supports_render_scs: true };
+        let wide = cfg.wide_render_scs();
+        let geometry = rt::render_geometry(wide);
+        let both = rt_scs::required_seeds(&geometry, cores, &[pages, pages]);
         assert!(both.is_ok(), "QUEUE_CREATE of both stages on {cores} cores");
         // The pools a queue of one stage creates already hold both, and so do compute pools
         // (two dispatches).
         for reservation in [[pages, 0], [0, pages], [pages, pages]] {
-            assert_eq!(rt::pool_seeds(cores, reservation), both, "{cores} cores {reservation:?}");
+            assert_eq!(rt_scs::pool_seeds(&geometry, cores, reservation), both, "{cores} cores {reservation:?}");
         }
-        assert!(rt::window_bytes(both.unwrap()) <= hw::client::SCS_POOL_WINDOW);
+        let window = if wide { hw::client::WIDE_RENDER_WINDOW } else { hw::client::SCS_POOL_WINDOW };
+        assert!(rt::window_bytes(both.unwrap()) <= window);
     }
     // Two compute windows from SCS_POOLS up to the CT window, two render windows after the PB
     // heap window and below the context-0 work range of lower aliases.
@@ -855,7 +861,8 @@ with tempfile.TemporaryDirectory(prefix='m4-rust-rt-') as name:
         source = source.replace(key, value)
     source = source.replace('#[path = "@BACKEND@/encode.rs"]', '#[path = "' + str(staged / 'encode.rs') + '"]')
     source = source.replace('@BACKEND@', str(BACKEND))
-    source = source.replace('@RENDER_SCS_CORES@', ', '.join(map(str, render_scs_cores.values())))
+    source = source.replace('@RENDER_SCS_CORES@', ', '.join(
+        f'({render_scs_clusters[chip]}, {cores})' for chip, cores in render_scs_cores.items()))
     source = source.replace('@LOWER_WORK@', lower_work[0][0])
     source += '\n#[test] fn render_gate_is_on() { assert!(encode::render_encoder_gate()); }\n'
     test = directory / 'test.rs'

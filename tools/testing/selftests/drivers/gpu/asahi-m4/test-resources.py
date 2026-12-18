@@ -7382,8 +7382,8 @@ source = source.replace('__MAX_VMS_PER_FILE__', max_vms_per_file)
 # Compile the actual VM reservations, VA limits and self-check extents alongside
 # the allocation recorder. Only the alias allocator chooses addresses dynamically.
 config = module(hw, 't6031')
-assert 'supports_render_scs: false,' in config
-assert 'max_mesh_workgroups: 0,' in config and 'deep_sleep: true,' in config
+assert 'supports_render_scs: true,' in config
+assert 'max_mesh_workgroups: 128,' in config and 'deep_sleep: true,' in config
 ias = int(search(r'uat_ias: (\d+),', config)[1])
 alias = search(r'^\s+(0x[0-9a-f]+\.\.0x[0-9a-f]+),$', alloc_private_in_fn, M)[1]
 checks = item(object_source, 'pub(crate) fn self_check(')
