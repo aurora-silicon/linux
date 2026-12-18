@@ -3,7 +3,7 @@ Date:		December 2026
 Contact:	dri-devel@lists.freedesktop.org
 Description:
 		Read-only snapshot of estimated system-wide DRAM traffic on
-		Apple unified memory systems with supported AMCC counters.
+		Apple unified memory systems with supported memory controllers.
 		Includes traffic from all clients, including the CPU and GPU.
 
 		Each read returns four space-separated unsigned decimal integers
@@ -24,6 +24,12 @@ Description:
 		decreases. Sampling starts on demand. Suspend and a minute
 		without readers end the sampling epoch.
 
-		The estimates scale one plane's byte counts by the number of
-		active planes. Short intervals and uneven access across stripes
-		can overstate or understate actual memory traffic.
+		The driver samples one memory controller plane or DRAM channel
+		and scales the byte count by the number of active planes or
+		channels. Short intervals and uneven access across stripes can
+		overstate or understate actual memory traffic.
+
+		Where the channel counters are programmable, a first read
+		requires an idle channel monitor with two unused event slots.
+		It fails with EBUSY if the monitor is in use. Ending the epoch
+		releases the event slots and restores their idle settings.
