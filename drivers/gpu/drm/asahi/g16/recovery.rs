@@ -557,7 +557,7 @@ impl Firmware {
     }
 
     // The phase-1 snapshot was taken before firmware could force the stamps.
-    // Report only the oldest unfinished member per stage, after the handshake.
+    // Report the two stage heads and a bounded window of clustered overlap.
     // The engine retains all flights throughout recover(). No new device reads.
     #[inline(never)]
     fn log_render_frontier(
@@ -582,28 +582,54 @@ impl Firmware {
             "G16: phase1 event={:#x} pair={} TA={:#x}/{:#x} FS={:#x}/{:#x} channel_errors={}\n",
             event, pair, ta, ta_tail, fs, fs_tail, channel_errors
         );
+        // Use the first unfinished clustered TA as the reference, even when
+        // its predecessor still owns fragment work. Never print VM addresses.
+        let flights = &self.engine.flights;
+        let anchor = flights.iter().enumerate().find_map(|(n, f)| {
+            if f.render_pair as usize != pair {
+                return None;
+            }
+            (0..(f.renders as usize).min(sizes::RENDER_SLOTS))
+                .find(|&i| {
+                    f.claims.ct[i] != 0 && !logic::stamp_reached(ta, f.r_ta_stamp[i], ta_tail)
+                })
+                .map(|i| (n, i))
+        });
         let mut seen = [false; 2];
-        for f in self.engine.flights.iter().filter(|f| f.render_pair as usize == pair) {
+        let mut younger = 0;
+        for (n, f) in flights.iter().enumerate() {
+            if f.render_pair as usize != pair {
+                continue;
+            }
             for i in 0..(f.renders as usize).min(sizes::RENDER_SLOTS) {
                 let pending = [
                     !logic::stamp_reached(ta, f.r_ta_stamp[i], ta_tail),
                     !logic::stamp_reached(fs, f.r_fs_stamp[i], fs_tail),
                 ];
-                if (pending[0] && !seen[0]) || (pending[1] && !seen[1]) {
-                    dev_warn!(
-                        self.dev(),
-                        "G16: phase1 pending={:?} member={}/{} slot={} TA={:#x} FS={:#x} CT={} PB_slot={} binding={} seq={} PB_blocks={} init={}\n",
-                        pending, i, f.renders, f.claims.pass[i], f.r_ta_stamp[i],
-                        f.r_fs_stamp[i], f.claims.ct[i], f.pb_slot, f.pb_binding, f.pb_seq,
-                        f.pb.as_ref().map_or(0, |pb| pb.heap_blocks()), f.initbm
-                    );
-                    seen[0] |= pending[0];
-                    seen[1] |= pending[1];
-                    if seen == [true; 2] {
-                        return;
-                    }
+                if pending == [false; 2] {
+                    continue;
                 }
+                let head = (pending[0] && !seen[0]) || (pending[1] && !seen[1]);
+                seen[0] |= pending[0];
+                seen[1] |= pending[1];
+                let reference = anchor == Some((n, i));
+                let later = anchor.is_some_and(|a| (n, i) > a);
+                younger += usize::from(later);
+                if !head && !reference && !(later && younger <= 7) {
+                    continue;
+                }
+                let same_vm = anchor.map(|(owner, _)| Arc::ptr_eq(&flights[owner].job.vm, &f.job.vm));
+                dev_warn!(
+                    self.dev(),
+                    "G16: phase1 flight={} member={}/{} anchor={} same_vm={:?} pending={:?} slot={} TA={:#x} FS={:#x} CT={} PB_slot={} binding={} seq={} PB_blocks={} init={}\n",
+                    n, i, f.renders, reference, same_vm, pending, f.claims.pass[i],
+                    f.r_ta_stamp[i], f.r_fs_stamp[i], f.claims.ct[i], f.pb_slot,
+                    f.pb_binding, f.pb_seq, f.pb.as_ref().map_or(0, |pb| pb.heap_blocks()), f.initbm
+                );
             }
+        }
+        if younger > 7 {
+            dev_warn!(self.dev(), "G16: phase1 younger={} detail_limit=7\n", younger);
         }
     }
 
