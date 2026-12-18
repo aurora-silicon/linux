@@ -1475,10 +1475,12 @@
 		mboxes = <&m2_ane1_mbox>;
 		resets = <&ps_ane_cpu_die1>;
 		interrupt-names = "ane";
-		reg-names = "engine", "pmgr", "set";
-		reg = <0x2 0x84000000 0x0 0x2000000>,
+		/* Split engine address range around the three embedded ANE DARTs. */
+		reg-names = "engine", "pmgr", "set", "engine-hi";
+		reg = <0x2 0x84000000 0x0 0x1800000>,
 			<0x2 0x8e080000 0x0 0x4034>,
-			<0x2 0x8e08c000 0x0 0x4000>;
+			<0x2 0x8e08c000 0x0 0x4000>,
+			<0x2 0x85824000 0x0 0x7dc000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 884 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_ane1_0 0>, <&m2_dart_ane1_1 0>, <&m2_dart_ane1_2 0>;

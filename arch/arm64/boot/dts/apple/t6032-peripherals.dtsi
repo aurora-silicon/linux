@@ -489,13 +489,16 @@
 	 */
 	ultra_ane0: ane@3c8000000 {
 		compatible = "apple,t6031-ane";
-		reg = <0x3 0xc8000000 0x0 0x2000000>,
+		/* Split engine address range around the three embedded ANE DARTs. */
+		reg = <0x3 0xc8000000 0x0 0x1800000>,
 		      <0x2 0x92280000 0x0 0x10000>,
 		      <0x2 0x92290000 0x0 0x4000>,
 		      <0x2 0x903c0000 0x0 0x30000>,
 		      <0x4 0x04000000 0x0 0x2000000>,
-		      <0x2 0xa02dc000 0x0 0x4000>;
-		reg-names = "engine", "pmgr", "aux-0", "aux-1", "aux-3", "aux-4";
+		      <0x2 0xa02dc000 0x0 0x4000>,
+		      <0x3 0xc9824000 0x0 0x7dc000>;
+		reg-names = "engine", "pmgr", "aux-0", "aux-1", "aux-3", "aux-4",
+			    "engine-hi";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 983 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&ultra_ane0_dart0 0>, <&ultra_ane0_dart1 0>, <&ultra_ane0_dart2 0>;
@@ -962,12 +965,15 @@
 	 */
 	ultra_ane1: ane@3c8000000 {
 		compatible = "apple,t6031-ane";
-		reg = <0x3 0xc8000000 0x0 0x2000000>,
+		/* Split engine address range around the three embedded ANE DARTs. */
+		reg = <0x3 0xc8000000 0x0 0x1800000>,
 		      <0x2 0x92280000 0x0 0x10000>,
 		      <0x2 0x92290000 0x0 0x4000>,
 		      <0x4 0x04000000 0x0 0x2000000>,
-		      <0x2 0xa02dc000 0x0 0x4000>;
-		reg-names = "engine", "pmgr", "aux-0", "aux-3", "aux-4";
+		      <0x2 0xa02dc000 0x0 0x4000>,
+		      <0x3 0xc9824000 0x0 0x7dc000>;
+		reg-names = "engine", "pmgr", "aux-0", "aux-3", "aux-4",
+			    "engine-hi";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 983 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&ultra_ane1_dart0 0>, <&ultra_ane1_dart1 0>, <&ultra_ane1_dart2 0>;
