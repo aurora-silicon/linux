@@ -269,6 +269,11 @@ static void flush_workqueue(struct workqueue_struct *wq)
 	record(EV_FLUSH_WQ, wq->id);
 }
 
+static void dcp_hdcp_flush_endpoints(struct apple_dcp *dcp)
+{
+	(void)dcp;
+}
+
 static void cancel_delayed_work_sync(struct delayed_work *w)
 {
 	(void)w;
@@ -389,6 +394,11 @@ static void dcp_s2r_hdmi_irq_enable(struct apple_dcp *dcp)
 	(void)dcp;
 	hdmi_irq_enable_calls++;
 	record(EV_HDMI_IRQ_ENABLE, 0);
+}
+/* An external DCP on firmware 27 has no HDMI converter this driver powers down. */
+static void __attribute__((unused)) dcp_fabric_hdmi_converter_idle(struct apple_dcp *dcp)
+{
+	(void)dcp;
 }
 static int dcp_s2r_ext_disconnect(struct apple_dcp *dcp)
 {

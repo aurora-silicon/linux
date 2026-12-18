@@ -707,6 +707,45 @@ enum drm_asahi_feature {
  */
 #define DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS ((1ULL) << 54)
 
+/*
+ * DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B: G18: layered (2..=2048 layers)
+ * 2x and 4x multisampled renders accept 48-byte samples (96 KiB tiles) and
+ * optional uncompressed depth/stencil attachments, besides the earlier 8- and
+ * 16-byte color-only layered MSAA envelope. Without this bit, userspace must
+ * keep layered MSAA passes within the 32 KiB / 16-byte envelope. A feature
+ * bit like those of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B ((1ULL) << 55)
+
+/*
+ * DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE: G18: firmware partial-render
+ * store programs force depth store (ZLS bit 19, plus compressed store bit 6
+ * when a depth aux buffer is attached) whenever a depth attachment is bound,
+ * even when the render-pass boundary ZLS word clears depth store (e.g.
+ * STORE_OP_DONT_CARE / precise final ZLS store elision). Without this bit,
+ * G18 partial-render store programs copy zls_control verbatim for depth, so
+ * userspace must keep depth store forced on passes that may overflow TVB. A
+ * feature bit like those of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE ((1ULL) << 56)
+
+/*
+ * DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES: Native traversal with per-dispatch
+ * COMPUTE_RESOURCES and per-stage RENDER_RESOURCES_V2 SCS entries. Use the
+ * compute command's intersection fields, leave the legacy render ray-query
+ * and queue reservation fields zero. Independent of BOUNDED_AS_BUILD.
+ */
+#define DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES ((1ULL) << 57)
+
+/*
+ * DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY: G16 render commands accept ZLS_CTRL
+ * bit 0 for single-sample depth loads and/or stores with no colour or
+ * stencil attachment and zero tilebuffer bytes per sample. This mode can
+ * suppress colour output. Userspace must exclude shader memory writes.
+ * On G16 leave bit 0 clear unless this feature is advertised.
+ */
+#define DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY ((1ULL) << 58)
+
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS 1
 #define DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS 2
 
@@ -2407,10 +2446,11 @@ struct drm_asahi_cmd_compute {
 	struct drm_asahi_timestamp ts_end_copies[8];
 
 	/**
-	 * @scs_layout: Packed shader-context scratch layout on G17P (Gen1) and
-	 * M5, or zero. Bits 0:15 contain stack depth, 16:23 levels, 24:31
-	 * cliques, 32:47 user bytes and 48:63 driver bytes. Other GPUs require
-	 * zero.
+	 * @scs_layout: Packed shader-context scratch layout, or zero. Bits 0:15
+	 * contain stack depth, 16:23 levels, 24:31 cliques, 32:47 user bytes and
+	 * 48:63 driver bytes. G17P and the G15-and-later GPUs that report
+	 * DRM_ASAHI_FEATURE_RENDER_RAY_QUERY (G16G among them) take the Gen1
+	 * layout, and M5 takes the Gen2 layout. Other GPUs require zero.
 	 */
 	__u64 scs_layout;
 
@@ -2442,7 +2482,10 @@ struct drm_asahi_cmd_compute {
 	__u32 cdm_auxiliary_allocation;
 	/** @reserved: MBZ. */
 	__u32 reserved;
-	/** @intersection_pool: 16-KiB aligned G17P intersection-table address. */
+	/**
+	 * @intersection_pool: 16-KiB aligned intersection-table address, or zero.
+	 * Accepted on the GPUs that accept @scs_layout; other GPUs require zero.
+	 */
 	__u64 intersection_pool;
 	/** @intersection_pool_bytes: Mapped pool size in bytes, a multiple of 16 KiB. */
 	__u64 intersection_pool_bytes;
@@ -2450,9 +2493,9 @@ struct drm_asahi_cmd_compute {
 	__u32 intersection_first;
 	/** @intersection_count: Number of 128-byte entries, less than 2^18. */
 	__u32 intersection_count;
-	/** @intersection_default_program: Encoded default G17P program address. */
+	/** @intersection_default_program: Encoded default intersection program address. */
 	__u64 intersection_default_program;
-	/** @intersection_default_control: Default G17P program control word. */
+	/** @intersection_default_control: Default intersection program control word. */
 	__u64 intersection_default_control;
 };
 

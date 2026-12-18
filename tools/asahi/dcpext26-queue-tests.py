@@ -91,12 +91,14 @@ struct apple_dcp {
  int fw_compat;bool boot_surface_pending;struct work_struct vblank_wq,bl_update_wq;
 };
 static void iomfb_v27_sleep_start(struct apple_dcp *d, struct iomfb_transaction *t) { }
+static void dcp_block_rpc_wake_start(struct apple_dcp *d, struct iomfb_transaction *t) { }
 #define DCP_FIRMWARE_V_27_0 27
 static bool dcp_is_ext26(struct apple_dcp *d){return d->native;}
 static bool iomfb_channels_idle(struct apple_dcp *d){return true;}
 static bool dcp_backlight_pending(struct apple_dcp *d){return false;}
 static unsigned dcp_backlight_retry_delay(struct apple_dcp *d){return 0;}
 static int iomfb_enqueue_opaque_x(struct apple_dcp *d){return 0;}
+static void dcp_v27_maybe_schedule_prc_cal_load(struct apple_dcp *d){}
 static unsigned flushed;
 static void iomfb_flush_h17p(struct apple_dcp *d,struct drm_crtc *c,struct drm_atomic_commit *s){assert(d->iomfb.next_scanout);flushed++;d->present_state_h17p.pending=true;}
 #define iomfb_flush_v27 iomfb_flush_h17p

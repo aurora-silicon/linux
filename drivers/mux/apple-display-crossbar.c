@@ -7,6 +7,7 @@
  * Author: Sven Peter <sven@svenpeter.dev>
  */
 
+#include <kunit/static_stub.h>
 #include <linux/bitfield.h>
 #include <linux/bitmap.h>
 #include <linux/cleanup.h>
@@ -107,6 +108,11 @@ struct apple_dpxbar_hw {
 	bool dpin_no_cycle_slip;
 	/* T6030 flow (route on select, clocks on link up) regardless of the machine */
 	bool t6030_flow;
+	/*
+	 * The physical DP output skips the source and ATC gates and resets
+	 * the read FIFO via PCLK1. DP IN uses the normal T602x sequence.
+	 */
+	bool dpphy_legacy_gates;
 	/* no UNK_TUNABLE write at probe */
 	bool no_tunable;
 	/* DP IN tunnels enable the ATC at 0x38; 0x34 selects UHBR (T604X) */
@@ -134,11 +140,17 @@ struct apple_dpxbar {
 	unsigned long rpm_preselect;
 	/* T8142/T6050 outputs whose common_pd reference was released for firmware sleep */
 	unsigned long sleep_rpm_released;
+	/* T8142/T6050 outputs holding common_pd for temporary AP AUX-only routing */
+	unsigned long aux_rpm_held;
 	bool probed;
 	bool tunnel_link_up[MUX_MAX];
 	u8 pclk[T8142_MUX_MAX];
 	bool uhbr[T8142_MUX_MAX];
 	bool enabled[T8142_MUX_MAX];
+	bool aux_active[T8142_MUX_MAX];
+	u8 aux_src[T8142_MUX_MAX];
+	int aux_clk_state[T8142_MUX_MAX];
+	u8 aux_pclk[T8142_MUX_MAX];
 	bool faulted;
 	bool removed;
 	struct mutex rpm_lock;
@@ -374,8 +386,8 @@ static int apple_dpxbar_t6030_dpin_set(struct mux_control *mux, int state)
 }
 
 /*
- * A crossbar in an ATC power domain that switches off at runtime (T8122,
- * T8132, T6030, T6041): the domain is held on while an output is selected, and only
+ * A crossbar in an ATC power domain that switches off at runtime (T6020,
+ * T8122, T8132, T6030, T6041): the domain is held on while an output is selected, and only
  * then are its registers touched. The mux core serialises the calls for one
  * output.
  */
@@ -418,8 +430,7 @@ static void apple_dpxbar_t602x_disconnect_locked(struct apple_dpxbar *dpxbar,
 {
 	u32 atc_bit = t602x_atc_bit(index);
 	u32 mux_mask = t602x_mux_mask(index);
-	/* J700 physical DP retains the original T602x clock-gate sequence. */
-	bool j700_physical = index == MUX_DPPHY && of_machine_is_compatible("apple,j700");
+	bool legacy_gates = index == MUX_DPPHY && dpxbar->hw->dpphy_legacy_gates;
 	u32 prev_dispext_bit, prev_dispext_bit_en;
 
 	if (dpxbar->selected_dispext[index] < 0)
@@ -450,11 +461,11 @@ static void apple_dpxbar_t602x_disconnect_locked(struct apple_dpxbar *dpxbar,
 	dpxbar_set32(dpxbar, T602X_REG_014, 0x4);
 
 	/* Native T602x DPIN0 teardown restores the read reset at +0x24. */
-	dpxbar_set32(dpxbar, j700_physical ? FIFO_RD_PCLK1_EN :
+	dpxbar_set32(dpxbar, legacy_gates ? FIFO_RD_PCLK1_EN :
 		     T602X_FIFO_RD_PCLK2_EN, atc_bit);
 
 	dpxbar_clear32(dpxbar, T602X_REG_034, atc_bit);
-	if (!j700_physical) {
+	if (!legacy_gates) {
 		dpxbar_clear32(dpxbar, CROSSBAR_ATC_EN, atc_bit);
 		dpxbar_clear32(dpxbar, CROSSBAR_DISPEXT_EN, prev_dispext_bit);
 	}
@@ -473,8 +484,7 @@ static int apple_dpxbar_t602x_select(struct mux_control *mux, int state)
 	unsigned int dispext_bit_en;
 	u32 atc_bit, mux_mask, mux_val;
 	bool enable;
-	/* J700 physical DP retains the original T602x clock-gate sequence. */
-	bool j700_physical = index == MUX_DPPHY && of_machine_is_compatible("apple,j700");
+	bool legacy_gates = index == MUX_DPPHY && dpxbar->hw->dpphy_legacy_gates;
 	int ret = 0;
 
 	if (state == MUX_IDLE_DISCONNECT) {
@@ -548,14 +558,14 @@ static int apple_dpxbar_t602x_select(struct mux_control *mux, int state)
 			     index == MUX_DPIN1 ? FIFO_RD_PCLK1_EN : T602X_REG_01C,
 			     atc_bit);
 		dpxbar_set32(dpxbar, T602X_REG_034, atc_bit);
-		if (!j700_physical)
+		if (!legacy_gates)
 			dpxbar_set32(dpxbar, CROSSBAR_ATC_EN, atc_bit);
 		/*
 		 * t8103 enables the dispext source at 0x050. T602x left
 		 * that register at 0, so dpin0 was selected with no
 		 * source clock into the ACIO analog PHY.
 		 */
-		if (!j700_physical)
+		if (!legacy_gates)
 			dpxbar_set32(dpxbar, CROSSBAR_DISPEXT_EN, dispext_bit);
 
 		dpxbar_set32(dpxbar, T602X_FIFO_RD_UNK_EN, dispext_bit);
@@ -1032,7 +1042,7 @@ static const struct mux_control_ops apple_dpxbar_t602x_ops = {
  *
  * A runtime-PM crossbar with the T6030 flow (T6041, T8132) routes the output
  * when it is selected and reports -EOPNOTSUPP here. One with the T602X flow
- * (T8122) is powered for the write: the ATC PHY keeps the domain on while it
+ * (T6020, T8122) is powered for the write: the ATC PHY keeps the domain on while it
  * is in a USB4/Thunderbolt mode, and selecting the output at link-up writes
  * the source again.
  */
@@ -1117,16 +1127,13 @@ static int t8142_settle(struct apple_dpxbar *xbar, unsigned int reg, u32 mask,
 	return ret;
 }
 
-static int t8142_link_down(struct apple_dpxbar *xbar, unsigned int index)
+static int t8142_route_disable(struct apple_dpxbar *xbar, unsigned int index,
+			       int state, unsigned int pclk)
 {
-	u32 src, dst, clock;
+	u32 src = BIT(state);
+	u32 dst = BIT(t8142_dest_shift[index]);
+	u32 clock = pclk - 1;
 	int ret;
-
-	if (!xbar->enabled[index])
-		return 0;
-	src = BIT(xbar->selected_dispext[index]);
-	dst = BIT(t8142_dest_shift[index]);
-	clock = xbar->pclk[index] - 1;
 
 	dpxbar_clear32(xbar, 0x3c, src);
 	dpxbar_clear32(xbar, 0x00, src);
@@ -1141,39 +1148,23 @@ static int t8142_link_down(struct apple_dpxbar *xbar, unsigned int index)
 	if (ret)
 		return ret;
 	dpxbar_clear32(xbar, 0x08, src);
-	dpxbar_clear32(xbar, 0x20, 7 << (3 * xbar->selected_dispext[index]));
+	dpxbar_clear32(xbar, 0x20, 7 << (3 * state));
 	dpxbar_clear32(xbar, 0x38, 7 << t8142_dest_shift[index]);
 	dpxbar_set32(xbar, 0x04, src);
 	dpxbar_set32(xbar, 0x1c, src);
 	dpxbar_set32(xbar, 0x34, dst);
-	xbar->enabled[index] = false;
 	return 0;
 }
 
-static int t8142_link_up(struct apple_dpxbar *xbar, unsigned int index)
+static int t8142_route_enable(struct apple_dpxbar *xbar, unsigned int index,
+			      int state, unsigned int pclk, bool uhbr)
 {
-	int state = xbar->selected_dispext[index];
-	u32 clock, select, src, dst;
+	u32 clock = pclk - 1;
+	u32 select = 2 * clock + 1;
+	u32 src = BIT(state);
+	u32 dst = BIT(t8142_dest_shift[index]);
 	int ret;
 
-	if (state < 0)
-		return -ENODEV;
-	if (!xbar->pclk[index])
-		return -EINVAL;
-	if (xbar->enabled[index])
-		return 0;
-
-	/* The coding bit is shared by every output using this pixel clock. */
-	for (unsigned int i = 0; i < T8142_MUX_MAX; i++)
-		if (i != index && xbar->enabled[i] &&
-		    xbar->pclk[i] == xbar->pclk[index] &&
-		    xbar->uhbr[i] != xbar->uhbr[index])
-			return -EBUSY;
-
-	clock = xbar->pclk[index] - 1;
-	select = 2 * clock + 1;
-	src = BIT(state);
-	dst = BIT(t8142_dest_shift[index]);
 	dpxbar_clear32(xbar, 0x04, src);
 	dpxbar_clear32(xbar, 0x1c, src);
 	dpxbar_clear32(xbar, 0x34, dst);
@@ -1189,12 +1180,59 @@ static int t8142_link_up(struct apple_dpxbar *xbar, unsigned int index)
 	dpxbar_mask32(xbar, 0x20, 7 << (3 * state), select << (3 * state));
 	dpxbar_mask32(xbar, 0x38, 7 << t8142_dest_shift[index],
 		      select << t8142_dest_shift[index]);
-	dpxbar_mask32(xbar, 0x48, BIT(clock), xbar->uhbr[index] ? BIT(clock) : 0);
+	dpxbar_mask32(xbar, 0x48, BIT(clock), uhbr ? BIT(clock) : 0);
 	dpxbar_set32(xbar, 0x00, src);
 	dpxbar_set32(xbar, 0x0c + 4 * clock, src);
 	dpxbar_set32(xbar, 0x24 + 4 * clock, dst);
 	dpxbar_set32(xbar, 0x4c, dst);
 	dpxbar_set32(xbar, 0x3c, src);
+	return 0;
+}
+
+static int t8142_link_down(struct apple_dpxbar *xbar, unsigned int index)
+{
+	int ret;
+
+	if (!xbar->enabled[index])
+		return 0;
+	ret = t8142_route_disable(xbar, index, xbar->selected_dispext[index],
+				  xbar->pclk[index]);
+	if (ret)
+		return ret;
+	xbar->enabled[index] = false;
+	return 0;
+}
+
+static int t8142_link_up(struct apple_dpxbar *xbar, unsigned int index)
+{
+	int state = xbar->selected_dispext[index];
+	int ret;
+
+	if (state < 0)
+		return -ENODEV;
+	if (!xbar->pclk[index])
+		return -EINVAL;
+	if (xbar->enabled[index])
+		return 0;
+
+	/* The coding bit is shared by every output using this pixel clock. */
+	for (unsigned int i = 0; i < T8142_MUX_MAX; i++) {
+		if (i == index)
+			continue;
+		if (xbar->enabled[i] &&
+		    xbar->pclk[i] == xbar->pclk[index] &&
+		    xbar->uhbr[i] != xbar->uhbr[index])
+			return -EBUSY;
+		if (xbar->aux_active[i] &&
+		    xbar->aux_pclk[i] == xbar->pclk[index] &&
+		    xbar->uhbr[index])
+			return -EBUSY;
+	}
+
+	ret = t8142_route_enable(xbar, index, state, xbar->pclk[index],
+				 xbar->uhbr[index]);
+	if (ret)
+		return ret;
 	xbar->enabled[index] = true;
 	return 0;
 }
@@ -1222,6 +1260,10 @@ static int apple_dpxbar_set_t8142(struct mux_control *mux, int state)
 	    (state < 0 || state >= 8 || (index == MUX_DPPHY && (state & 1))))
 		return -EINVAL;
 
+	guard(mutex)(&xbar->rpm_lock);
+	if (xbar->removed)
+		return state == MUX_IDLE_DISCONNECT ? 0 : -ENODEV;
+
 	if (xbar->common_pd && state >= 0 && !test_bit(index, &xbar->rpm_held)) {
 		ret = pm_runtime_resume_and_get(xbar->common_pd);
 		if (ret < 0)
@@ -1234,9 +1276,21 @@ static int apple_dpxbar_set_t8142(struct mux_control *mux, int state)
 		ret = -EIO;
 		goto out;
 	}
+	if (xbar->aux_active[index]) {
+		if (state == MUX_IDLE_DISCONNECT) {
+			xbar->pclk[index] = 0;
+			xbar->selected_dispext[index] = state;
+			goto out;
+		}
+		ret = -EBUSY;
+		goto out;
+	}
 	if (state >= 0) {
 		for (unsigned int i = 0; i < T8142_MUX_MAX; i++) {
-			if (i != index && xbar->selected_dispext[i] == state) {
+			if (i != index &&
+			    (xbar->selected_dispext[i] == state ||
+			     (xbar->aux_active[i] &&
+			      xbar->aux_clk_state[i] == state))) {
 				ret = -EBUSY;
 				goto out;
 			}
@@ -1285,6 +1339,8 @@ int apple_dpxbar_link_configure(struct mux_control *mux, unsigned int pclk, bool
 	spin_lock_irqsave(&xbar->lock, flags);
 	if (xbar->faulted)
 		ret = -EIO;
+	else if (xbar->aux_active[index])
+		ret = -EBUSY;
 	else if (xbar->selected_dispext[index] < 0)
 		ret = -ENODEV;
 	else if (xbar->enabled[index])
@@ -1308,6 +1364,8 @@ static int apple_dpxbar_t8142_link(struct mux_control *mux, bool up)
 	spin_lock_irqsave(&xbar->lock, flags);
 	if (xbar->faulted)
 		ret = -EIO;
+	else if (xbar->aux_active[index])
+		ret = -EBUSY;
 	else if (xbar->selected_dispext[index] < 0)
 		ret = -ENODEV;
 	else if (up)
@@ -1317,6 +1375,169 @@ static int apple_dpxbar_t8142_link(struct mux_control *mux, bool up)
 	spin_unlock_irqrestore(&xbar->lock, flags);
 	return ret;
 }
+
+static int t8142_pick_aux_clk_state(struct apple_dpxbar *xbar, unsigned int index)
+{
+	int s;
+	unsigned int i;
+
+	if (xbar->selected_dispext[index] >= 0)
+		return xbar->selected_dispext[index];
+
+	for (s = 0; s < 8; s += 2) {
+		bool used = false;
+
+		for (i = 0; i < T8142_MUX_MAX; i++) {
+			if (xbar->selected_dispext[i] == s ||
+			    (xbar->aux_active[i] && xbar->aux_clk_state[i] == s)) {
+				used = true;
+				break;
+			}
+		}
+		if (!used)
+			return s;
+	}
+	return -EBUSY;
+}
+
+static int t8142_pick_aux_pclk(struct apple_dpxbar *xbar, unsigned int index)
+{
+	unsigned int p, i;
+
+	for (p = 1; p <= 4; p++) {
+		bool conflict = false;
+
+		for (i = 0; i < T8142_MUX_MAX; i++) {
+			if (i != index && xbar->enabled[i] &&
+			    xbar->pclk[i] == p && xbar->uhbr[i]) {
+				conflict = true;
+				break;
+			}
+		}
+		if (!conflict)
+			return p;
+	}
+	return -EBUSY;
+}
+
+int apple_dpxbar_aux_acquire(struct mux_control *mux, unsigned int aux_src)
+{
+	struct apple_dpxbar *xbar;
+	unsigned int index, i;
+	unsigned long flags;
+	bool got_rpm = false;
+	int clk_state = -1, pclk = 0;
+	int ret = 0;
+
+	if (!mux || mux->chip->ops != &apple_dpxbar_t8142_ops)
+		return -EOPNOTSUPP;
+	if (aux_src != APPLE_DPXBAR_SRC_AUX0 && aux_src != APPLE_DPXBAR_SRC_AUX1)
+		return -EINVAL;
+
+	xbar = mux_chip_priv(mux->chip);
+	index = mux_control_get_index(mux);
+	if (index >= T8142_MUX_MAX)
+		return -EINVAL;
+
+	guard(mutex)(&xbar->rpm_lock);
+	if (xbar->removed)
+		return -ENODEV;
+
+	if (xbar->common_pd) {
+		ret = pm_runtime_resume_and_get(xbar->common_pd);
+		if (ret < 0)
+			return ret;
+		got_rpm = true;
+	}
+
+	spin_lock_irqsave(&xbar->lock, flags);
+	if (xbar->faulted) {
+		ret = -EIO;
+	} else if (xbar->selected_dispext[index] >= 0 || xbar->enabled[index] ||
+		   xbar->aux_active[index]) {
+		ret = -EBUSY;
+	} else {
+		for (i = 0; i < T8142_MUX_MAX; i++) {
+			if (xbar->aux_active[i] && xbar->aux_src[i] == aux_src) {
+				ret = -EBUSY;
+				break;
+			}
+		}
+	}
+	if (!ret) {
+		clk_state = t8142_pick_aux_clk_state(xbar, index);
+		if (clk_state < 0)
+			ret = clk_state;
+	}
+	if (!ret) {
+		pclk = t8142_pick_aux_pclk(xbar, index);
+		if (pclk < 0)
+			ret = pclk;
+	}
+	if (!ret) {
+		int prev = xbar->selected_dispext[index];
+
+		apple_dpxbar_t8142_program_route(xbar, index, aux_src);
+		ret = t8142_route_enable(xbar, index, clk_state, pclk, false);
+		if (ret) {
+			if (!xbar->faulted && prev >= 0)
+				apple_dpxbar_t8142_program_route(xbar, index, prev);
+		} else {
+			xbar->aux_active[index] = true;
+			xbar->aux_src[index] = aux_src;
+			xbar->aux_clk_state[index] = clk_state;
+			xbar->aux_pclk[index] = pclk;
+			if (got_rpm)
+				set_bit(index, &xbar->aux_rpm_held);
+		}
+	}
+	spin_unlock_irqrestore(&xbar->lock, flags);
+
+	if (ret && got_rpm)
+		pm_runtime_put_sync_suspend(xbar->common_pd);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_dpxbar_aux_acquire);
+
+void apple_dpxbar_aux_release(struct mux_control *mux)
+{
+	struct apple_dpxbar *xbar;
+	unsigned int index;
+	unsigned long flags;
+	bool put_rpm = false;
+
+	if (!mux || mux->chip->ops != &apple_dpxbar_t8142_ops)
+		return;
+
+	xbar = mux_chip_priv(mux->chip);
+	index = mux_control_get_index(mux);
+	if (index >= T8142_MUX_MAX)
+		return;
+
+	guard(mutex)(&xbar->rpm_lock);
+	spin_lock_irqsave(&xbar->lock, flags);
+	if (xbar->aux_active[index]) {
+		int prev = xbar->selected_dispext[index];
+
+		if (!xbar->removed && !xbar->faulted) {
+			t8142_route_disable(xbar, index,
+					    xbar->aux_clk_state[index],
+					    xbar->aux_pclk[index]);
+			if (!xbar->faulted && prev >= 0)
+				apple_dpxbar_t8142_program_route(xbar, index, prev);
+		}
+		xbar->aux_active[index] = false;
+		xbar->aux_src[index] = 0;
+		xbar->aux_clk_state[index] = -1;
+		xbar->aux_pclk[index] = 0;
+		put_rpm = test_and_clear_bit(index, &xbar->aux_rpm_held);
+	}
+	spin_unlock_irqrestore(&xbar->lock, flags);
+
+	if (put_rpm && xbar->common_pd)
+		pm_runtime_put_sync_suspend(xbar->common_pd);
+}
+EXPORT_SYMBOL_GPL(apple_dpxbar_aux_release);
 
 
 static int apple_dpxbar_t602x_link_up(struct mux_control *mux)
@@ -1561,17 +1782,66 @@ static void apple_dpxbar_rpm_release(void *data)
 		pm_runtime_put_sync_suspend(xbar->dev);
 }
 
+static void apple_dpxbar_t8142_quiesce(void *data)
+{
+	struct apple_dpxbar *xbar = data;
+	struct device *pd;
+	unsigned long flags;
+	unsigned int i, rpm_puts = 0;
+
+	guard(mutex)(&xbar->rpm_lock);
+	spin_lock_irqsave(&xbar->lock, flags);
+	xbar->removed = true;
+	for (i = 0; i < T8142_MUX_MAX; i++) {
+		if (xbar->aux_active[i]) {
+			if (!xbar->faulted)
+				t8142_route_disable(xbar, i,
+						    xbar->aux_clk_state[i],
+						    xbar->aux_pclk[i]);
+			xbar->aux_active[i] = false;
+			xbar->aux_src[i] = 0;
+			xbar->aux_clk_state[i] = -1;
+			xbar->aux_pclk[i] = 0;
+		}
+		if (test_and_clear_bit(i, &xbar->rpm_held))
+			rpm_puts++;
+		if (test_and_clear_bit(i, &xbar->aux_rpm_held))
+			rpm_puts++;
+	}
+	pd = xbar->common_pd;
+	spin_unlock_irqrestore(&xbar->lock, flags);
+
+	if (pd) {
+		while (rpm_puts--)
+			pm_runtime_put_sync_suspend(pd);
+	}
+}
+
 static void apple_dpxbar_common_domain_release(void *data)
 {
 	struct apple_dpxbar *xbar = data;
-	unsigned int i;
+	struct device *pd;
+	unsigned long flags;
+	unsigned int i, rpm_puts = 0;
 
+	guard(mutex)(&xbar->rpm_lock);
+	spin_lock_irqsave(&xbar->lock, flags);
+	xbar->removed = true;
 	for (i = 0; i < T8142_MUX_MAX; i++) {
 		if (test_and_clear_bit(i, &xbar->rpm_held))
-			pm_runtime_put_sync_suspend(xbar->common_pd);
+			rpm_puts++;
+		if (test_and_clear_bit(i, &xbar->aux_rpm_held))
+			rpm_puts++;
 	}
-	dev_pm_domain_detach(xbar->common_pd, true);
+	pd = xbar->common_pd;
 	xbar->common_pd = NULL;
+	spin_unlock_irqrestore(&xbar->lock, flags);
+
+	if (pd) {
+		while (rpm_puts--)
+			pm_runtime_put_sync_suspend(pd);
+		dev_pm_domain_detach(pd, true);
+	}
 }
 
 static int apple_dpxbar_domains(struct device *dev, struct apple_dpxbar *xbar)
@@ -1606,6 +1876,32 @@ static int apple_dpxbar_domains(struct device *dev, struct apple_dpxbar *xbar)
 	return devm_add_action_or_reset(dev, apple_dpxbar_common_domain_release, xbar);
 }
 
+static const struct apple_dpxbar_hw apple_dpxbar_hw_t6020;
+static const struct apple_dpxbar_hw apple_dpxbar_hw_t8140;
+
+/*
+ * Older trees describe the T8140 crossbar with only its T6020 fallback.
+ * Its sibling external display controller has one mux control, wired to
+ * this crossbar's physical output. Check that connection once at probe.
+ */
+static bool apple_dpxbar_legacy_t8140(const struct device_node *np)
+{
+	struct device_node *parent __free(device_node) = of_get_parent(np);
+	struct device_node *dcpext __free(device_node) =
+		of_get_compatible_child(parent, "apple,t8140-dcpext");
+	struct of_phandle_args mux;
+	bool match;
+
+	if (!dcpext || of_parse_phandle_with_args(dcpext, "mux-controls",
+						  "#mux-control-cells", 0, &mux))
+		return false;
+
+	match = mux.np == np && mux.args_count == 1 && mux.args[0] == MUX_DPPHY;
+	of_node_put(mux.np);
+
+	return match;
+}
+
 static int apple_dpxbar_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1615,6 +1911,8 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
 	int ret;
 
 	hw = of_device_get_match_data(dev);
+	if (hw == &apple_dpxbar_hw_t6020 && apple_dpxbar_legacy_t8140(dev->of_node))
+		hw = &apple_dpxbar_hw_t8140;
 	if (hw->ops == &apple_dpxbar_t8142_ops) {
 		struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 
@@ -1650,6 +1948,15 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
 		ret = devm_add_action_or_reset(dev, apple_dpxbar_rpm_release, dpxbar);
 		if (ret)
 			return ret;
+	} else if (hw->ops == &apple_dpxbar_t8142_ops) {
+		/*
+		 * Register after ioremap and before mux registration so unbind
+		 * quiesces active AUX clocks before iounmap and common_pd detach,
+		 * including on older trees without power-domain-names.
+		 */
+		ret = devm_add_action_or_reset(dev, apple_dpxbar_t8142_quiesce, dpxbar);
+		if (ret)
+			return ret;
 	}
 
 	if (hw->ops == &apple_dpxbar_ops && !hw->no_tunable &&
@@ -1669,6 +1976,7 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
 		mux_chip->mux[i].states = hw->n_ufp;
 		mux_chip->mux[i].idle_state = MUX_IDLE_DISCONNECT;
 		dpxbar->selected_dispext[i] = -1;
+		dpxbar->aux_clk_state[i] = -1;
 	}
 
 	ret = devm_mux_chip_register(dev, mux_chip);
@@ -1699,6 +2007,12 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
  * down before the sleep commit, and re-acquire it and rewrite the selected
  * routes on resume.
  */
+static bool apple_dpxbar_suspend_via_firmware(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_dpxbar_suspend_via_firmware);
+	return pm_suspend_via_firmware();
+}
+
 static int apple_dpxbar_suspend(struct device *dev)
 {
 	struct apple_dpxbar *xbar = dev_get_drvdata(dev);
@@ -1707,11 +2021,21 @@ static int apple_dpxbar_suspend(struct device *dev)
 	int ret = 0;
 
 	if (!xbar || xbar->hw->ops != &apple_dpxbar_t8142_ops ||
-	    !xbar->common_pd || !pm_suspend_via_firmware())
+	    !apple_dpxbar_suspend_via_firmware())
 		return 0;
 
 	guard(mutex)(&xbar->rpm_lock);
 	spin_lock_irqsave(&xbar->lock, flags);
+	for (i = 0; i < T8142_MUX_MAX; i++) {
+		if (xbar->aux_active[i] || test_bit(i, &xbar->aux_rpm_held)) {
+			spin_unlock_irqrestore(&xbar->lock, flags);
+			return -EBUSY;
+		}
+	}
+	if (!xbar->common_pd) {
+		spin_unlock_irqrestore(&xbar->lock, flags);
+		return 0;
+	}
 	for (i = 0; i < T8142_MUX_MAX; i++) {
 		if (!test_bit(i, &xbar->rpm_held))
 			continue;
@@ -1766,7 +2090,110 @@ static int apple_dpxbar_suspend(struct device *dev)
 	return 0;
 }
 
-static int apple_dpxbar_resume(struct device *dev)
+/*
+ * A T8142-layout output that kept its common_pd reference through the sleep:
+ * an s2idle, or a deep sleep the suspend did not release it for. genpd still
+ * powers common_pd off for the sleep once every device in it is suspended,
+ * unless the domain is kept on, and the block then comes back with its route
+ * select and link enables at their reset values. The mux core still holds the
+ * selection, so it never selects the output again, and a link still recorded
+ * up makes apple_dpxbar_link_configure() and apple_dpxbar_link_up() return at
+ * once: the DCP's next link has no path through the crossbar.
+ *
+ * Read each selected output back. If the route select or any enable its link
+ * up set is gone, take the link down with its recorded clock, so no gate of
+ * that clock is left behind, and rewrite the route select: the DCP's next
+ * link configuration and link-up then set it up again in full. A block that
+ * kept its state is left alone.
+ *
+ * This runs in the early resume phase: genpd has powered the domain back on
+ * in the noirq phase, and no consumer has resumed yet to configure a link.
+ */
+static int apple_dpxbar_t8142_check_routes(struct apple_dpxbar *xbar)
+{
+	int states[T8142_MUX_MAX];
+	unsigned long restored = 0, flags;
+	unsigned int i;
+	int ret = 0;
+
+	guard(mutex)(&xbar->rpm_lock);
+	spin_lock_irqsave(&xbar->lock, flags);
+	for (i = 0; i < T8142_MUX_MAX; i++) {
+		int state = xbar->selected_dispext[i];
+		u32 mask, route, src, dst, clock;
+		bool route_lost, link_lost = false;
+
+		/*
+		 * Without the reference the domain may be off: nothing to read.
+		 * An output the suspend released its reference for is restored
+		 * in full by apple_dpxbar_resume().
+		 */
+		if (xbar->faulted || state < 0 || !test_bit(i, &xbar->rpm_held) ||
+		    test_bit(i, &xbar->sleep_rpm_released))
+			continue;
+		mask = (0xfU << t8142_select_shift[i]) |
+		       (0xfU << t8142_select_shift2[i]);
+		route = ((u32)state << t8142_select_shift[i]) |
+			((u32)state << t8142_select_shift2[i]);
+		route_lost = (readl(xbar->regs + (i == 4 ? 0x40 : 0x44)) & mask) != route;
+		if (xbar->enabled[i]) {
+			/* The enables t8142_link_up() sets, the clock's own included. */
+			src = BIT(state);
+			dst = BIT(t8142_dest_shift[i]);
+			clock = xbar->pclk[i] - 1;
+			link_lost = !(readl(xbar->regs + 0x00) & src) ||
+				    !(readl(xbar->regs + 0x08) & src) ||
+				    !(readl(xbar->regs + 0x0c + 4 * clock) & src) ||
+				    !(readl(xbar->regs + 0x24 + 4 * clock) & dst) ||
+				    !(readl(xbar->regs + 0x4c) & dst) ||
+				    !(readl(xbar->regs + 0x3c) & src);
+		}
+		if (!route_lost && !link_lost)
+			continue;
+		ret = t8142_link_down(xbar, i);
+		if (ret)
+			break;
+		apple_dpxbar_t8142_program_route(xbar, i, state);
+		states[i] = state;
+		set_bit(i, &restored);
+	}
+	spin_unlock_irqrestore(&xbar->lock, flags);
+
+	if (ret)
+		dev_err(xbar->dev, "output %u: link down after power loss failed: %d\n",
+			i, ret);
+	for_each_set_bit(i, &restored, T8142_MUX_MAX)
+		dev_info(xbar->dev, "output %u: route %d restored after power loss, link waits for the DCP\n",
+			 i, states[i]);
+	return ret;
+}
+
+static int apple_dpxbar_resume_early(struct device *dev)
+{
+	struct apple_dpxbar *xbar = dev_get_drvdata(dev);
+
+	if (!xbar || xbar->hw->ops != &apple_dpxbar_t8142_ops || !xbar->common_pd)
+		return 0;
+	return apple_dpxbar_t8142_check_routes(xbar);
+}
+
+static bool apple_dpxbar_resume_via_firmware(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_dpxbar_resume_via_firmware);
+	return pm_resume_via_firmware();
+}
+
+static bool apple_dpxbar_hibernate_restored_cold(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_dpxbar_hibernate_restored_cold);
+	/*
+	 * Narrowing -ENODATA (missing loading-kernel record) to bool
+	 * intentionally fails safe as cold.
+	 */
+	return pm_hibernate_restored_cold();
+}
+
+static int apple_dpxbar_resume_common(struct device *dev, bool power_lost)
 {
 	struct apple_dpxbar *xbar = dev_get_drvdata(dev);
 	unsigned long restored = 0, flags;
@@ -1776,7 +2203,7 @@ static int apple_dpxbar_resume(struct device *dev)
 		return 0;
 
 	/* As at probe, then each output's route and clocks as its last selection set them. */
-	if (xbar->hw->restore_after_fw_sleep && pm_resume_via_firmware()) {
+	if (xbar->hw->restore_after_fw_sleep && power_lost) {
 		writel(xbar->hw->tunable, xbar->regs + UNK_TUNABLE);
 
 		for (i = 0; i < MUX_MAX; i++) {
@@ -1849,6 +2276,16 @@ static int apple_dpxbar_resume(struct device *dev)
 	return 0;
 }
 
+static int apple_dpxbar_resume(struct device *dev)
+{
+	return apple_dpxbar_resume_common(dev, apple_dpxbar_resume_via_firmware());
+}
+
+static int apple_dpxbar_restore(struct device *dev)
+{
+	return apple_dpxbar_resume_common(dev, apple_dpxbar_hibernate_restored_cold());
+}
+
 static int apple_dpxbar_runtime_resume(struct device *dev)
 {
 	struct apple_dpxbar *dpxbar = dev_get_drvdata(dev);
@@ -1867,7 +2304,13 @@ static int apple_dpxbar_runtime_resume(struct device *dev)
 }
 
 static const struct dev_pm_ops apple_dpxbar_pm_ops = {
-	SYSTEM_SLEEP_PM_OPS(apple_dpxbar_suspend, apple_dpxbar_resume)
+	.suspend = pm_sleep_ptr(apple_dpxbar_suspend),
+	.resume = pm_sleep_ptr(apple_dpxbar_resume),
+	.freeze = pm_sleep_ptr(apple_dpxbar_suspend),
+	.thaw = pm_sleep_ptr(apple_dpxbar_resume),
+	.poweroff = pm_sleep_ptr(apple_dpxbar_suspend),
+	.restore = pm_sleep_ptr(apple_dpxbar_restore),
+	LATE_SYSTEM_SLEEP_PM_OPS(NULL, apple_dpxbar_resume_early)
 	RUNTIME_PM_OPS(NULL, apple_dpxbar_runtime_resume, NULL)
 };
 
@@ -1892,13 +2335,21 @@ static const struct apple_dpxbar_hw apple_dpxbar_hw_t6000 = {
 	.tunable = 5,
 	.ops = &apple_dpxbar_ops,
 	.dpin_no_cycle_slip = true,
+	.runtime_pm = true,
 	.restore_after_fw_sleep = true,
 };
 
+/*
+ * T6020/T6021/T6022 (M2 Pro/Max/Ultra): the crossbar sits in its ATC's USB
+ * power domain, which can switch off at runtime where the board does not keep
+ * ps_atcN_common on. Hold it only while an output is selected; probe touches
+ * no register.
+ */
 static const struct apple_dpxbar_hw apple_dpxbar_hw_t6020 = {
 	.n_mux = MUX_MAX,
 	.n_ufp = 9,
 	.ops = &apple_dpxbar_t602x_ops,
+	.runtime_pm = true,
 };
 
 /*
@@ -1963,6 +2414,13 @@ static const struct apple_dpxbar_hw apple_dpxbar_hw_t8132 = {
 	.runtime_pm = true,
 };
 
+static const struct apple_dpxbar_hw apple_dpxbar_hw_t8140 = {
+	.n_mux = MUX_MAX,
+	.n_ufp = 9,
+	.ops = &apple_dpxbar_t602x_ops,
+	.dpphy_legacy_gates = true,
+};
+
 static const struct apple_dpxbar_hw apple_dpxbar_hw_t8142 = {
 	.n_mux = T8142_MUX_MAX,
 	.n_ufp = 8,
@@ -2001,6 +2459,14 @@ static const struct of_device_id apple_dpxbar_ids[] = {
 		.data = &apple_dpxbar_hw_t6030,
 	},
 	{
+		.compatible = "apple,t6031-display-crossbar",
+		.data = &apple_dpxbar_hw_t8122,
+	},
+	{
+		.compatible = "apple,t8140-display-crossbar",
+		.data = &apple_dpxbar_hw_t8140,
+	},
+	{
 		.compatible = "apple,t6020-display-crossbar",
 		.data = &apple_dpxbar_hw_t6020,
 	},
@@ -2029,3 +2495,299 @@ module_platform_driver(apple_dpxbar_driver);
 MODULE_DESCRIPTION("Apple Silicon display crossbar multiplexer driver");
 MODULE_AUTHOR("Sven Peter <sven@svenpeter.dev>");
 MODULE_LICENSE("GPL v2");
+
+#if IS_ENABLED(CONFIG_MUX_APPLE_DPXBAR_KUNIT_TEST)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+struct apple_dpxbar_pm_test_flags {
+	bool fw_suspend;
+	bool fw_resume;
+	bool cold_restore;
+};
+
+static bool apple_dpxbar_test_suspend_via_firmware(void)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_dpxbar_pm_test_flags *flags = test->priv;
+
+	return flags->fw_suspend;
+}
+
+static bool apple_dpxbar_test_resume_via_firmware(void)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_dpxbar_pm_test_flags *flags = test->priv;
+
+	return flags->fw_resume;
+}
+
+static bool apple_dpxbar_test_hibernate_restored_cold(void)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_dpxbar_pm_test_flags *flags = test->priv;
+
+	return flags->cold_restore;
+}
+
+static void apple_dpxbar_test_rpm_cleanup(void *data)
+{
+	struct device *dev = data;
+
+	pm_runtime_put_noidle(dev);
+	pm_runtime_disable(dev);
+}
+
+static struct apple_dpxbar *apple_dpxbar_test_alloc(struct kunit *test,
+						    const char *name,
+						    const struct apple_dpxbar_hw *hw,
+						    void **regs_out)
+{
+	struct device *dev;
+	struct mux_chip *chip;
+	struct apple_dpxbar *xbar;
+	void *regs;
+
+	dev = kunit_device_register(test, name);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	chip = devm_mux_chip_alloc(dev, hw->n_mux, sizeof(*xbar));
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, chip);
+
+	regs = kunit_kzalloc(test, 0x1000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+
+	xbar = mux_chip_priv(chip);
+	xbar->dev = dev;
+	xbar->chip = chip;
+	xbar->hw = hw;
+	xbar->regs = (void __iomem *)regs;
+	xbar->probed = true;
+	chip->ops = hw->ops;
+	mutex_init(&xbar->rpm_lock);
+	spin_lock_init(&xbar->lock);
+	for (unsigned int i = 0; i < hw->n_mux; i++) {
+		xbar->selected_dispext[i] = -1;
+		xbar->aux_clk_state[i] = -1;
+	}
+
+	dev_set_drvdata(dev, xbar);
+	if (hw->runtime_pm) {
+		pm_runtime_enable(dev);
+		pm_runtime_set_active(dev);
+		pm_runtime_get_noresume(dev);
+		KUNIT_ASSERT_EQ(test,
+				kunit_add_action_or_reset(test,
+							  apple_dpxbar_test_rpm_cleanup,
+							  dev),
+				0);
+	}
+
+	*regs_out = regs;
+	return xbar;
+}
+
+static void apple_dpxbar_hibernation_restore_test(struct kunit *test)
+{
+	struct apple_dpxbar_pm_test_flags flags = {};
+	struct apple_dpxbar *xbar;
+	void *regs;
+	const u32 expected_mux = FIELD_PREP(CROSSBAR_MUX_CTRL_DPPHY_SELECT0, 2) |
+				 FIELD_PREP(CROSSBAR_MUX_CTRL_DPPHY_SELECT1, 2);
+
+	test->priv = &flags;
+	kunit_activate_static_stub(test, apple_dpxbar_resume_via_firmware,
+				   apple_dpxbar_test_resume_via_firmware);
+	kunit_activate_static_stub(test, apple_dpxbar_hibernate_restored_cold,
+				   apple_dpxbar_test_hibernate_restored_cold);
+
+	xbar = apple_dpxbar_test_alloc(test, "apple-dpxbar-t6000",
+				       &apple_dpxbar_hw_t6000, &regs);
+	xbar->selected_dispext[MUX_DPPHY] = 2;
+	set_bit(MUX_DPPHY, &xbar->rpm_held);
+
+	/*
+	 * Cold hibernation restore: fw_resume=false, cold_restore=true.
+	 * .resume and .thaw must ignore the sticky cold_restore flag so later
+	 * s2idle or refused-s2ram wakes do not rewrite hardware; .restore must
+	 * reprogram UNK_TUNABLE and the selected route.
+	 */
+	flags.fw_resume = false;
+	flags.cold_restore = true;
+	memset(regs, 0, 0x1000);
+
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_pm_ops.resume(xbar->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + UNK_TUNABLE), 0U);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + CROSSBAR_ATC_EN), 0U);
+
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_pm_ops.thaw(xbar->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + UNK_TUNABLE), 0U);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + CROSSBAR_ATC_EN), 0U);
+
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_pm_ops.restore(xbar->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + UNK_TUNABLE),
+			apple_dpxbar_hw_t6000.tunable);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + CROSSBAR_MUX_CTRL), expected_mux);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + CROSSBAR_ATC_EN), ATC_DPPHY);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + CROSSBAR_DISPEXT_EN), BIT(2));
+
+	/* In-place test_resume: .restore with cold_restore=false leaves regs untouched. */
+	flags.fw_resume = false;
+	flags.cold_restore = false;
+	memset(regs, 0, 0x1000);
+
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_pm_ops.restore(xbar->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + UNK_TUNABLE), 0U);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + CROSSBAR_ATC_EN), 0U);
+
+	/* Firmware deep sleep: .resume restores, .restore with cold_restore=false does not. */
+	flags.fw_resume = true;
+	flags.cold_restore = false;
+	memset(regs, 0, 0x1000);
+
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_pm_ops.restore(xbar->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + UNK_TUNABLE), 0U);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + CROSSBAR_ATC_EN), 0U);
+
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_pm_ops.resume(xbar->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + UNK_TUNABLE),
+			apple_dpxbar_hw_t6000.tunable);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + CROSSBAR_MUX_CTRL), expected_mux);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + CROSSBAR_ATC_EN), ATC_DPPHY);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + CROSSBAR_DISPEXT_EN), BIT(2));
+
+	/* Hardware without restore_after_fw_sleep is not rewritten on cold restore. */
+	xbar = apple_dpxbar_test_alloc(test, "apple-dpxbar-t8103",
+				       &apple_dpxbar_hw_t8103, &regs);
+	xbar->selected_dispext[MUX_DPPHY] = 1;
+	set_bit(MUX_DPPHY, &xbar->rpm_held);
+	flags.fw_resume = false;
+	flags.cold_restore = true;
+	memset(regs, 0, 0x1000);
+
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_pm_ops.restore(xbar->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + UNK_TUNABLE), 0U);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + CROSSBAR_ATC_EN), 0U);
+}
+
+static void apple_dpxbar_test_iounmap_sentinel(void *data)
+{
+	struct apple_dpxbar *xbar = data;
+
+	xbar->regs = NULL;
+}
+
+static void apple_dpxbar_t8142_aux_acquire_test(struct kunit *test)
+{
+	struct apple_dpxbar_pm_test_flags flags = { .fw_suspend = true };
+	struct apple_dpxbar *xbar;
+	void *regs, *grp;
+
+	test->priv = &flags;
+	kunit_activate_static_stub(test, apple_dpxbar_suspend_via_firmware,
+				   apple_dpxbar_test_suspend_via_firmware);
+
+	xbar = apple_dpxbar_test_alloc(test, "apple-dpxbar-t6050",
+				       &apple_dpxbar_hw_t6050, &regs);
+	/* Preselected DCP source 2 on DPPHY (index 0) owns the output: AUX refused. */
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_set_t8142(&xbar->chip->mux[0], 2), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x44), 0x00200200U);
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_aux_acquire(&xbar->chip->mux[0],
+						       APPLE_DPXBAR_SRC_AUX0), -EBUSY);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x44), 0x00200200U);
+
+	/* Deselecting the DCP route makes DPPHY available for AP-side AUX. */
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_set_t8142(&xbar->chip->mux[0],
+						     MUX_IDLE_DISCONNECT), 0);
+
+	/* Invalid AUX selector rejected without touching +0x44. */
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_aux_acquire(&xbar->chip->mux[0], 8), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_aux_acquire(&xbar->chip->mux[0], 11), -EINVAL);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x44), 0x00200200U);
+
+	/* Acquire AUX0 (9): route +0x44, enable clocks, block link/mux/sleep. */
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_aux_acquire(&xbar->chip->mux[0],
+						       APPLE_DPXBAR_SRC_AUX0), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x44), 0x00900900U);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x00) & BIT(0), BIT(0));
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x08) & BIT(0), BIT(0));
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x0c) & BIT(0), BIT(0));
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x24) & BIT(8), BIT(8));
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x3c) & BIT(0), BIT(0));
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x4c) & BIT(8), BIT(8));
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_aux_acquire(&xbar->chip->mux[1],
+						       APPLE_DPXBAR_SRC_AUX0), -EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_link_configure(&xbar->chip->mux[0], 1, false),
+			-EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_set_t8142(&xbar->chip->mux[0], 4), -EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_suspend(xbar->dev), -EBUSY);
+	/* Idle disconnect never stalls with -EBUSY and preserves the active AUX route. */
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_set_t8142(&xbar->chip->mux[0],
+						     MUX_IDLE_DISCONNECT), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x44), 0x00900900U);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x00) & BIT(0), BIT(0));
+
+	/* Release tears down route clocks, re-asserts resets, and unblocks suspend. */
+	apple_dpxbar_aux_release(&xbar->chip->mux[0]);
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_suspend(xbar->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x00) & BIT(0), 0U);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x08) & BIT(0), 0U);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x3c) & BIT(0), 0U);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x04) & BIT(0), BIT(0));
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x34) & BIT(8), BIT(8));
+
+	/* Active video link refuses AUX acquire (-EBUSY). */
+	xbar->enabled[0] = true;
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_aux_acquire(&xbar->chip->mux[0],
+						       APPLE_DPXBAR_SRC_AUX0), -EBUSY);
+	xbar->enabled[0] = false;
+
+	/*
+	 * Verify reverse devres release order (probe order: ioremap sentinel
+	 * -> t8142_quiesce) with no common_pd: quiesce must tear down active
+	 * AUX clocks while regs are still mapped, before sentinel nulls regs.
+	 */
+	grp = devres_open_group(xbar->dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, grp);
+	KUNIT_ASSERT_EQ(test,
+			devm_add_action_or_reset(xbar->dev,
+						 apple_dpxbar_test_iounmap_sentinel,
+						 xbar), 0);
+	KUNIT_ASSERT_EQ(test,
+			devm_add_action_or_reset(xbar->dev,
+						 apple_dpxbar_t8142_quiesce,
+						 xbar), 0);
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_aux_acquire(&xbar->chip->mux[0],
+						       APPLE_DPXBAR_SRC_AUX0), 0);
+	devres_release_group(xbar->dev, grp);
+	KUNIT_EXPECT_PTR_EQ(test, (void __force *)xbar->regs, NULL);
+	KUNIT_EXPECT_TRUE(test, xbar->removed);
+	KUNIT_EXPECT_FALSE(test, xbar->aux_active[0]);
+	KUNIT_EXPECT_EQ(test, readl((void __iomem *)regs + 0x00) & BIT(0), 0U);
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_aux_acquire(&xbar->chip->mux[0],
+						       APPLE_DPXBAR_SRC_AUX0), -ENODEV);
+	apple_dpxbar_aux_release(&xbar->chip->mux[0]);
+	/* Post-iounmap common_domain_release touches no registers. */
+	apple_dpxbar_common_domain_release(xbar);
+
+	/* Non-T8142 crossbar returns -EOPNOTSUPP. */
+	xbar = apple_dpxbar_test_alloc(test, "apple-dpxbar-t6000-aux",
+				       &apple_dpxbar_hw_t6000, &regs);
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_aux_acquire(&xbar->chip->mux[0],
+						       APPLE_DPXBAR_SRC_AUX0),
+			-EOPNOTSUPP);
+}
+
+static struct kunit_case apple_dpxbar_test_cases[] = {
+	KUNIT_CASE(apple_dpxbar_hibernation_restore_test),
+	KUNIT_CASE(apple_dpxbar_t8142_aux_acquire_test),
+	{}
+};
+
+static struct kunit_suite apple_dpxbar_test_suite = {
+	.name = "apple_dpxbar_pm",
+	.test_cases = apple_dpxbar_test_cases,
+};
+
+kunit_test_suite(apple_dpxbar_test_suite);
+#endif

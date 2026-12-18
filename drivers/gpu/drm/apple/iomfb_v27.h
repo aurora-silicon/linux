@@ -164,7 +164,7 @@ void iomfb_flush_input_v27(struct apple_dcp *dcp, const struct iomfb_atomic_inpu
 void iomfb_start_v27(struct apple_dcp *dcp);
 void iomfb_shutdown_v27(struct apple_dcp *dcp);
 void iomfb_poweron_v27(struct apple_dcp *dcp);
-void iomfb_poweroff_v27(struct apple_dcp *dcp);
+bool iomfb_poweroff_v27(struct apple_dcp *dcp);
 void iomfb_sleep_v27(struct apple_dcp *dcp);
 void iomfb_present_backlight_v27(struct apple_dcp *dcp);
 void iomfb_present_matrix_v27(struct apple_dcp *dcp);

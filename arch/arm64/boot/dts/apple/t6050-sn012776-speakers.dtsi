@@ -25,7 +25,17 @@
 	};
 };
 
+/*
+ * The amps are the only devices on i2c1 and i2c3 (ADT: i2c3 also lists
+ * audio-vt-device, which has no reg). At the 100 kHz default every amp
+ * register write takes about 0.3 ms, and a speaker start writes them in
+ * series (hw_params, then each amp's unmute in prepare): about 7 ms of the
+ * K114s's 10.7 ms idle-wake start, more than one 10.67 ms quantum. The amps
+ * take fast mode; 375 kHz is the fastest divider of the 24 MHz reference
+ * (ref / (16 * 4)).
+ */
 &i2c1 {
+	clock-frequency = <375000>;
 	status = "okay";
 
 	speaker_left_woof1: codec@38 {
@@ -77,6 +87,7 @@
 &i2c3 {
 	/* The ADT gives i2c1, i2c2 and i2c3 the same clock-ids (4) */
 	clocks = <&clkref>;
+	clock-frequency = <375000>;	/* see i2c1 */
 	status = "okay";
 
 	speaker_right_woof1: codec@3b {
