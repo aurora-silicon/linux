@@ -406,11 +406,18 @@ pub(crate) struct Factory {
     render_uma_pool: Arc<super::resources::RenderUmaPool>,
     pb_record_pool: Arc<super::resources::PbRecordPool>,
     compute_layout: &'static super::fw::work::compute::Layout,
+    pub(crate) supports_render_scs: bool,
     pub(crate) wide_render_scs: bool,
     pub(crate) cluster_meta_size: usize,
 }
 
 impl Factory {
+    /// Device used for diagnostic logging.
+    pub(crate) fn dev(&self) -> &kernel::device::Device {
+        let dev: &AsahiDrmDevice = &self.dev;
+        dev.as_ref().as_ref()
+    }
+
     /// The compute work layout of the running firmware's ABI.
     pub(crate) fn compute_layout(&self) -> &'static super::fw::work::compute::Layout {
         self.compute_layout
@@ -626,6 +633,7 @@ impl Objects {
         render_uma_pool: Arc<super::resources::RenderUmaPool>,
         pb_record_pool: Arc<super::resources::PbRecordPool>,
         compute_layout: &'static super::fw::work::compute::Layout,
+        supports_render_scs: bool,
         wide_render_scs: bool,
         cluster_meta_size: usize,
     ) -> Factory {
@@ -641,6 +649,7 @@ impl Objects {
             render_uma_pool,
             pb_record_pool,
             compute_layout,
+            supports_render_scs,
             wide_render_scs,
             cluster_meta_size,
         }

@@ -50,7 +50,25 @@ pub const ETIMEDOUT:Error=Error(110);pub const ERESTARTSYS:Error=Error(512);
 pub const GFP_KERNEL:u32=0;
 pub type Result<T=()> = std::result::Result<T,Error>;
 macro_rules! init { ($($tt:tt)*) => { $($tt)* }; }
-pub mod prelude {pub use crate::{Result,KVec,KBox,GFP_KERNEL,EINVAL,EAGAIN,E2BIG,EBUSY,EOVERFLOW,EIO,ENOMEM,ENOSPC,ETIMEDOUT,ERESTARTSYS};}
+std::thread_local!{
+    pub static DEV_LOGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+macro_rules! dev_info {
+    ($dev:expr, $($arg:tt)+) => {{
+        let _ = &$dev;
+        crate::DEV_LOGS.with(|logs| logs.borrow_mut().push(format!($($arg)+)));
+    }};
+}
+macro_rules! dev_warn {
+    ($dev:expr, $($arg:tt)+) => {{
+        let _ = &$dev;
+        crate::DEV_LOGS.with(|logs| logs.borrow_mut().push(format!($($arg)+)));
+    }};
+}
+pub mod prelude {
+    pub use crate::{Result,KVec,KBox,GFP_KERNEL,EINVAL,EAGAIN,E2BIG,EBUSY,EOVERFLOW,EIO,ENOMEM,ENOSPC,ETIMEDOUT,ERESTARTSYS};
+    pub(crate) use {dev_info, dev_warn};
+}
 std::thread_local!{
     pub static FAIL_KBOX_UNINIT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
     pub static FAIL_KVEC_RESERVE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
@@ -193,9 +211,10 @@ pub mod g16 {
                 Arc::new(Self(crate::cleanup::Deferred::new(objects)?), 0)
             }
         }
-        pub struct Factory { pub wide_render_scs: bool }
+        pub struct Factory { pub supports_render_scs: bool, pub wide_render_scs: bool }
         #[allow(non_upper_case_globals)]
-        pub const Factory: Factory = Factory { wide_render_scs: false };
+        pub const Factory: Factory = Factory { supports_render_scs: true, wide_render_scs: false };
+        static MOCK_DEVICE: crate::device::Device = crate::device::Device;
         std::thread_local!{
             pub static RENDER_UMA_POOL: std::cell::RefCell<Option<Arc<super::resources::RenderUmaPool>>> = const { std::cell::RefCell::new(None) };
             pub static PB_RECORD_POOL: std::cell::RefCell<Option<Arc<super::resources::PbRecordPool>>> = const { std::cell::RefCell::new(None) };
@@ -203,6 +222,7 @@ pub mod g16 {
             pub static FAIL_FW_ALLOC: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         }
         impl Factory{
+            pub fn dev(&self)->&crate::device::Device{&MOCK_DEVICE}
             pub fn compute_layout(&self)->&'static super::fw::work::compute::Layout{&super::fw::work::compute::V26B123}
             pub fn objects(&self,_:&super::vm::MockVm)->Objects{Objects::new()}
             pub fn objects_into(&self,vm:&super::vm::MockVm,dst:&mut core::mem::MaybeUninit<Objects>){dst.write(self.objects(vm));}
@@ -278,9 +298,12 @@ pub mod g16 {
             pub static ACTIVE_CLIENT_MAPS:std::cell::RefCell<Vec<u64>>=const{std::cell::RefCell::new(Vec::new())};
             pub static ON_OBJECTS_DROP:std::cell::RefCell<Option<Box<dyn FnMut(&[u64])>>>=const{std::cell::RefCell::new(None)};
             pub static FAIL_CLIENT_MAP:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+            pub static LIVE_ALLOC_BYTES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
         }
         impl Drop for Objects{
             fn drop(&mut self){
+                let freed: usize = self.objects.iter().map(|o| o.mapped).sum();
+                LIVE_ALLOC_BYTES.with(|b| b.set(b.get().checked_sub(freed).expect("live alloc byte underflow")));
                 if !self.client_maps.is_empty(){
                     ACTIVE_CLIENT_MAPS.with(|m|{
                         let mut m=m.borrow_mut();
@@ -328,7 +351,7 @@ pub mod g16 {
                 Ok(())
             }
             pub fn alloc_dynamic_client(&mut self,size:usize)->Result<Arc<FwObject>>{self.alloc(Request{size,class:Class::Shared,placement:Placement::Anywhere,offset:0,client:Some((0x7040000000,super::hw::pte::LEAF_NC)),lower:None,cpu:true})}
-            pub fn alloc(&mut self,r:Request)->Result<Arc<FwObject>>{let fail=FAIL_FW_ALLOC.with(|c|{let n=c.get();if n==1{c.set(0);true}else if n>1{c.set(n-1);false}else{false}});if fail{return Err(ENOMEM);}if r.class==Class::FwCoherent&&(!self.persistent||r.client.is_some()){return Err(EINVAL);}let bytes=(r.size+r.offset+0x3fff)&!0x3fff;let va=NEXT_VA.fetch_add(bytes as u64+0x4000,std::sync::atomic::Ordering::Relaxed);let x=Arc::new(FwObject{class:r.class,client_leaf:r.client.map(|c|c.1),va:va+r.offset as u64,gva:r.client.map(|c|c.0+r.offset as u64),lower_gva:r.lower.map(|g|g+r.offset as u64),lower_leaf:r.lower.map(|_|super::hw::pte::LOWER),size:r.size,mapped:bytes,offset:r.offset,data:std::sync::Arc::new(std::sync::Mutex::new(if r.cpu{vec![0;bytes]}else{vec![]})),fills:std::sync::Mutex::new(Vec::new()),fail_fill:std::sync::atomic::AtomicBool::new(false),write_bytes:std::sync::atomic::AtomicUsize::new(0),reads:std::sync::atomic::AtomicUsize::new(0)},0)?;if let Some(p)=self.private.as_mut(){let end=va+bytes as u64;p.pending=Some(match p.pending.take(){Some(range)=>range.start.min(va)..range.end.max(end),None=>va..end});}self.objects.push(x.clone());ALL_OBJECTS.with(|a|a.borrow_mut().push(x.clone()));Ok(x)}
+            pub fn alloc(&mut self,r:Request)->Result<Arc<FwObject>>{let fail=FAIL_FW_ALLOC.with(|c|{let n=c.get();if n==1{c.set(0);true}else if n>1{c.set(n-1);false}else{false}});if fail{return Err(ENOMEM);}if r.class==Class::FwCoherent&&(!self.persistent||r.client.is_some()){return Err(EINVAL);}let bytes=(r.size+r.offset+0x3fff)&!0x3fff;let va=NEXT_VA.fetch_add(bytes as u64+0x4000,std::sync::atomic::Ordering::Relaxed);let x=Arc::new(FwObject{class:r.class,client_leaf:r.client.map(|c|c.1),va:va+r.offset as u64,gva:r.client.map(|c|c.0+r.offset as u64),lower_gva:r.lower.map(|g|g+r.offset as u64),lower_leaf:r.lower.map(|_|super::hw::pte::LOWER),size:r.size,mapped:bytes,offset:r.offset,data:std::sync::Arc::new(std::sync::Mutex::new(if r.cpu{vec![0;bytes]}else{vec![]})),fills:std::sync::Mutex::new(Vec::new()),fail_fill:std::sync::atomic::AtomicBool::new(false),write_bytes:std::sync::atomic::AtomicUsize::new(0),reads:std::sync::atomic::AtomicUsize::new(0)},0)?;if let Some(p)=self.private.as_mut(){let end=va+bytes as u64;p.pending=Some(match p.pending.take(){Some(range)=>range.start.min(va)..range.end.max(end),None=>va..end});}LIVE_ALLOC_BYTES.with(|b|b.set(b.get()+bytes));self.objects.push(x.clone());ALL_OBJECTS.with(|a|a.borrow_mut().push(x.clone()));Ok(x)}
         }
     }
     pub mod graph {
@@ -838,7 +861,15 @@ pub mod g16 {
         }
     }
     // Arenas here have the two base units.
-    pub mod params {pub fn compute_units()->usize{2}pub fn pb_heap_blocks()->u32{2048}pub fn pb_posted_blocks(heap:u32)->u32{heap}}
+    pub mod params {
+        std::thread_local!{
+            pub static RENDER_UMA_DIAG_SEEDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        pub fn compute_units()->usize{2}
+        pub fn pb_heap_blocks()->u32{2048}
+        pub fn pb_posted_blocks(heap:u32)->u32{heap}
+        pub fn render_uma_diag_seeds()->u32{RENDER_UMA_DIAG_SEEDS.with(|v| v.get())}
+    }
     pub struct Events{pub grow:crate::KVec<[u32;18]>}
     pub struct Firmware{pub pools:pools::Pools,pub events:Events}
     pub mod budget{__BUDGET__}
@@ -7395,7 +7426,12 @@ limits = '\n'.join(line for line in hw.splitlines() if match(
     r'pub\(crate\) const (USER_RANGE|UPPER|HOST|HOST_SIZE):', line))
 backend = (production / 'mod.rs').read_text()
 assert backend.count('check_scs_kernel_range(self.cfg.wide_render_scs(), &kernel_range)?;') == 2
+assert 'cfg.supports_render_scs,' in item(backend, 'fn start_backend(')
 assert 'cfg.wide_render_scs(),' in item(backend, 'fn start_backend(')
+glue_source = (production / 'glue.c').read_text()
+assert 'g16_render_uma_diag_seeds' in glue_source
+assert 'if (v != 0 && v != 8192 && v != 32768)' in glue_source
+assert 'crate::memacct::LEDGER.admit(client, bytes as u64)?' in alloc_private_in_fn
 assert 'Some(hw::client::dynamic(wide))' in item(object_source, 'pub(crate) fn alloc_dynamic_client(')
 source += f'''
 mod scs_inputs {{
@@ -7493,6 +7529,7 @@ mod render_scs {
 
     fn compute(map: &mut Vec<Span>, wide: bool) {
         let factory = Factory {
+            supports_render_scs: true,
             wide_render_scs: wide,
         };
         assert_eq!(z::COMPUTE_UNITS, 64);
@@ -7568,6 +7605,7 @@ mod render_scs {
         lists[0].end += PAGE;
         assert!(!valid(range.clone(), &mut lists));
         let factory = Factory {
+            supports_render_scs: true,
             wide_render_scs: wide,
         };
         let records = PbRecordPool::new().unwrap();
@@ -7582,6 +7620,7 @@ mod render_scs {
 
     fn render(map: &mut Vec<Span>, wide: bool) {
         let factory = Factory {
+            supports_render_scs: true,
             wide_render_scs: wide,
         };
         let mut base = Objects::new();
@@ -7731,7 +7770,7 @@ mod render_scs {
 
     #[test]
     fn queue_replacement() {
-        let factory = Factory { wide_render_scs: true };
+        let factory = Factory { supports_render_scs: true, wide_render_scs: true };
         let vm = mmu::Vm::new();
         let mut base = factory.objects(&vm);
         let arena = Arena {
@@ -7777,6 +7816,7 @@ mod render_scs {
         use crate::g16::object::FAIL_FW_ALLOC;
 
         let factory = Factory {
+            supports_render_scs: true,
             wide_render_scs: true,
         };
         let mut base = Objects::new();
@@ -7846,6 +7886,365 @@ mod render_scs {
         assert!(!pair.retired(0).unwrap());
         pair.note_retired(0, a.uma_submitted, 1).unwrap();
         assert!(pair.retired(0).unwrap());
+    }
+
+    struct DiagSeedGuard(u32);
+    impl DiagSeedGuard {
+        fn set(seeds: u32) -> Self {
+            let prev = crate::g16::params::RENDER_UMA_DIAG_SEEDS.with(|v| v.replace(seeds));
+            Self(prev)
+        }
+    }
+    impl Drop for DiagSeedGuard {
+        fn drop(&mut self) {
+            crate::g16::params::RENDER_UMA_DIAG_SEEDS.with(|v| v.set(self.0));
+        }
+    }
+
+    #[test]
+    fn render_uma_diag_single_variable_ab_isolation() {
+        use core::sync::atomic::AtomicU32;
+        use crate::g16::pools::{
+            uma_shrink, UmaUnitShrink, RENDER_UMA_DIAG_BACKING_SEEDS, UMA_SHRINK,
+        };
+
+        let g15c = Factory {
+            supports_render_scs: false,
+            wide_render_scs: false,
+        };
+        let vm = mmu::Vm::new();
+        let slots = [3usize, 7usize];
+
+        // Baseline stock full-size byte cost (2 base units + PB heap).
+        let _stock_guard = DiagSeedGuard::set(0);
+        let mut stock_o = Objects::new();
+        let stock_pools = PoolSet::new_with_slots(&mut stock_o, &g15c, slots).unwrap();
+        assert_eq!(stock_pools.seeds(), 8192);
+        let stock_full_bytes: usize = stock_o.objects.iter().map(|x| x.mapped).sum();
+        drop(stock_pools);
+        drop(stock_o);
+
+        let build_variant = |active_seeds: u32| {
+            let _guard = DiagSeedGuard::set(active_seeds);
+            crate::DEV_LOGS.with(|l| l.borrow_mut().clear());
+            let built_before = UMA_SHRINK.built.load(core::sync::atomic::Ordering::Relaxed);
+            let mut o = Objects::new();
+            let pools = PoolSet::new_with_slots_shrinkable(&mut o, &g15c, &vm, slots).unwrap();
+            assert_eq!(
+                UMA_SHRINK.built.load(core::sync::atomic::Ordering::Relaxed),
+                built_before,
+                "diag variant must not build shrinkable pools"
+            );
+            let logs = crate::DEV_LOGS.with(|l| l.borrow().clone());
+            (o, pools, logs)
+        };
+
+        let (o_a, pools_a, logs_a) = build_variant(8192);
+        let (o_b, pools_b, logs_b) = build_variant(32768);
+
+        assert_eq!(pools_a.seeds(), 8192);
+        assert_eq!(pools_b.seeds(), 32768);
+        assert_eq!(logs_a.len(), 2);
+        assert_eq!(logs_b.len(), 2);
+
+        // Exact cost delta: +199.75 MiB per full VM (+247.75 MiB vs shrunk) in BOTH variants.
+        let bytes_a: usize = o_a.objects.iter().map(|x| x.mapped).sum();
+        let bytes_b: usize = o_b.objects.iter().map(|x| x.mapped).sum();
+        assert_eq!(bytes_a, bytes_b, "A and B must have identical backing bytes");
+        assert_eq!(
+            bytes_a - stock_full_bytes,
+            2 * ((96 << 20) + (4 << 20) - 0x20000),
+            "expected +199.75 MiB delta over stock full VM"
+        );
+        assert_eq!(bytes_a - stock_full_bytes, 209_453_056);
+        assert_eq!(
+            (bytes_a - stock_full_bytes) + 2 * (24 << 20),
+            259_784_704,
+            "expected +247.75 MiB delta over stock shrunk VM"
+        );
+
+        let expected_pools = [0x70d0000000u64, 0x70e0000000u64];
+        let active_passes = AtomicU32::new(0);
+        let preparing = AtomicU32::new(0);
+
+        for (local, (&hw_slot, &pool_va)) in slots.iter().zip(expected_pools.iter()).enumerate() {
+            let freelist_va = pool_va + (128 << 20);
+            let list_va = c::scs_render_records(local as u64) + c::RENDER_LIST_OFF;
+            let aux_va = c::scs_render_records(local as u64) + c::RENDER_DESCRIPTOR_OFF;
+
+            let unit_a = pools_a.unit(local).unwrap();
+            let unit_b = pools_b.unit(local).unwrap();
+            assert_eq!(unit_a.id(), hw_slot as u32);
+            assert_eq!(unit_b.id(), hw_slot as u32);
+
+            // Idle shrink disabled in both variants and safe no-ops.
+            for unit in [unit_a, unit_b] {
+                assert!(!unit.uma_can_shrink());
+                assert!(!unit.uma_is_shrunk());
+                let shrink_res = unit
+                    .uma_shrink_idle(&active_passes, &preparing, false, |_| {
+                        panic!("non-shrinkable diag pool must never touch fw_safe");
+                    })
+                    .unwrap();
+                assert_eq!(shrink_res, UmaUnitShrink::AlreadyShrunk);
+                unit.uma_regrow(&g15c, &vm, |_| {
+                    panic!("non-shrinkable diag pool must never regrow");
+                })
+                .unwrap();
+            }
+
+            // Runtime logs report local, hw_slot, uma_slot, exact VAs, backing, freelist, active_seeds, row_words, shrink.
+            let expected_common = format!(
+                "local={local} hw_slot={hw_slot} uma_slot={} ",
+                crate::g16::hw::engine::RENDER_UMA_SLOT + hw_slot as u32
+            );
+            let expected_geom = format!(
+                "pool={pool_va:#x}..{freelist_va:#x} (128 MiB) freelist={freelist_va:#x}..{:#x} (4096 KiB, records=0x80000) list={list_va:#x} aux={aux_va:#x} ",
+                freelist_va + (4 << 20)
+            );
+            assert!(logs_a[local].contains(&expected_common), "log A: {}", logs_a[local]);
+            assert!(logs_a[local].contains(&expected_geom), "log A: {}", logs_a[local]);
+            assert!(logs_a[local].contains("active_seeds=8192 row_words=128 shrink=false"));
+            assert!(logs_b[local].contains(&expected_common), "log B: {}", logs_b[local]);
+            assert!(logs_b[local].contains(&expected_geom), "log B: {}", logs_b[local]);
+            assert!(logs_b[local].contains("active_seeds=32768 row_words=512 shrink=false"));
+
+            // Verify client objects have identical VAs and sizes in A and B.
+            for (o, active, expected_rows, expected_row_words) in [
+                (&o_a, 8192u32, 16usize, 128u32),
+                (&o_b, RENDER_UMA_DIAG_BACKING_SEEDS, 64usize, 512u32),
+            ] {
+                let at = |gva| o.objects.iter().find(|x| x.gva == Some(gva)).unwrap();
+                assert_eq!(at(pool_va).size, 128 << 20);
+                assert_eq!(at(freelist_va).size, 4 << 20);
+                assert_eq!(at(list_va).size, PAGE as usize);
+                assert_eq!(at(aux_va).size, PAGE as usize);
+                assert_eq!(at(freelist_va).r64(0).unwrap(), pool_va);
+                assert_eq!(
+                    at(freelist_va).r64((active as usize - 1) * 8).unwrap(),
+                    pool_va + (u64::from(active - 1) * 0x1000)
+                );
+                assert_eq!(at(freelist_va).r64(active as usize * 8).unwrap(), 0);
+                for row in 0..expected_rows {
+                    let addr = pool_va + ((row as u64) << 21);
+                    assert_eq!(at(list_va).r64(row * 64).unwrap(), addr | (1 << 61));
+                }
+                assert_eq!(at(list_va).r64(expected_rows * 64).unwrap(), 0);
+                let _ = expected_row_words;
+            }
+
+            // Byte-for-byte descriptor comparison: ONLY +0x24, +0x2c, +0x48 differ (plus per-lease VAs at +0x00/+0x4c).
+            let da = unit_a.uma_lease().descriptor.snapshot();
+            let db = unit_b.uma_lease().descriptor.snapshot();
+            let r32 = |buf: &[u8], off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+            let r64 = |buf: &[u8], off: usize| u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+            assert_eq!(r32(&da, 0x08), crate::g16::hw::engine::RENDER_UMA_SLOT + hw_slot as u32);
+            assert_eq!(r32(&db, 0x08), crate::g16::hw::engine::RENDER_UMA_SLOT + hw_slot as u32);
+            assert_eq!(r64(&da, 0x14), freelist_va);
+            assert_eq!(r64(&db, 0x14), freelist_va);
+            assert_eq!(r32(&da, 0x1c), 0x80000);
+            assert_eq!(r32(&db, 0x1c), 0x80000);
+            assert_eq!(r32(&da, 0x24), 8192);
+            assert_eq!(r32(&db, 0x24), 32768);
+            assert_eq!(r32(&da, 0x2c), 8192);
+            assert_eq!(r32(&db, 0x2c), 32768);
+            assert_eq!(r64(&da, 0x30), list_va);
+            assert_eq!(r64(&db, 0x30), list_va);
+            assert_eq!(r32(&da, 0x48), 128);
+            assert_eq!(r32(&db, 0x48), 512);
+            for off in 0..buffer::uma_manager::SIZE {
+                let allowed_diff = (0x00..0x08).contains(&off)
+                    || (0x24..0x28).contains(&off)
+                    || (0x2c..0x30).contains(&off)
+                    || (0x48..0x4c).contains(&off)
+                    || (0x4c..0x54).contains(&off);
+                if !allowed_diff {
+                    assert_eq!(da[off], db[off], "unexpected descriptor diff at +{off:#x}");
+                }
+            }
+            let _ = uma_shrink::FULL_PAGES;
+        }
+    }
+
+    #[test]
+    fn render_uma_diag_va_non_collision_and_ext_untouched() {
+        let g15c = Factory {
+            supports_render_scs: false,
+            wide_render_scs: false,
+        };
+        let vm = mmu::Vm::new();
+        for active_seeds in [8192u32, 32768u32] {
+            let _guard = DiagSeedGuard::set(active_seeds);
+            let mut map = Vec::new();
+            passes(&mut map);
+            compute(&mut map, false);
+            map.push(dynamic_lists(false));
+
+            // Base diagnostic units (local 0..2) + untouched Placement::Base extension units (2..MAX_VM_PB_SLOTS).
+            let mut base = Objects::new();
+            let pools = PoolSet::new_with_slots_shrinkable(&mut base, &g15c, &vm, [0, 1]).unwrap();
+            for k in z::BASE_PB_SLOTS..z::MAX_VM_PB_SLOTS {
+                Allocator::new(&mut base, &g15c, k as u64, pools.heap(), Placement::Base).unwrap();
+            }
+            let mut spans = objects(&base);
+            // PB heap + 2 diag base units (4 objects each) + 4 Base ext units (4 objects each) = 25 objects.
+            assert_eq!(spans.len(), 1 + z::MAX_VM_PB_SLOTS * 4);
+            // Verify ext units 2..5 stayed on Placement::Base (32 MiB pool + 128 KiB freelist).
+            for k in z::BASE_PB_SLOTS as u64..z::MAX_VM_PB_SLOTS as u64 {
+                assert!(spans.contains(&(c::render_pool(k)..c::render_pool(k) + (32 << 20))));
+                assert!(spans.contains(&(c::render_state(k)..c::render_state(k) + 0x20000)));
+            }
+            // Verify base diag units 0..2 occupy exact SCS windows [70d0000000,70d8400000) and [70e0000000,70e8400000).
+            assert!(spans.contains(&(0x70d0000000..0x70d8000000)));
+            assert!(spans.contains(&(0x70d8000000..0x70d8400000)));
+            assert!(spans.contains(&(0x70e0000000..0x70e8000000)));
+            assert!(spans.contains(&(0x70e8000000..0x70e8400000)));
+            for k in 0..z::MAX_VM_PB_SLOTS as u64 {
+                let pages = c::render_pb_pages(k);
+                spans.push(pages..pages + c::PB_PAGE_LIST_SIZE);
+            }
+            map.extend(spans);
+
+            let hole = c::CLIENT_APERTURE;
+            assert!(valid(hole.clone(), &mut map), "diag active={active_seeds} VA collision");
+
+            // Defense-in-depth: ensure_scs refuses !supports_render_scs so it can never collide with diag pools.
+            let arena = Arena {
+                pools,
+                scs: SetOnce::new(),
+            };
+            assert_eq!(
+                arena.ensure_scs(&g15c, &vm, rt::ScsSeeds { needed: 8192, pool: 16384 }),
+                Err(EINVAL)
+            );
+        }
+    }
+
+    #[test]
+    fn render_uma_diag_capability_gate_and_validation() {
+        use crate::g16::pools::{render_uma_diag_active_seeds, RENDER_UMA_DIAG_BACKING_SEEDS};
+
+        // Pure capability gate matrix.
+        assert_eq!(render_uma_diag_active_seeds(0, false, false), None);
+        assert_eq!(render_uma_diag_active_seeds(8192, false, false), Some(8192));
+        assert_eq!(render_uma_diag_active_seeds(32768, false, false), Some(32768));
+        assert_eq!(render_uma_diag_active_seeds(16384, false, false), None);
+        assert_eq!(render_uma_diag_active_seeds(8192, true, false), None);
+        assert_eq!(render_uma_diag_active_seeds(32768, true, false), None);
+        assert_eq!(render_uma_diag_active_seeds(32768, false, true), None);
+        assert_eq!(render_uma_diag_active_seeds(32768, true, true), None);
+
+        // On supports_render_scs=true GPUs, diag parameter is ignored and stock shrinkable Base is preserved.
+        let vm = mmu::Vm::new();
+        let scs_gpu = Factory {
+            supports_render_scs: true,
+            wide_render_scs: false,
+        };
+        let _guard = DiagSeedGuard::set(32768);
+        let mut o = Objects::new();
+        let pools = PoolSet::new_with_slots_shrinkable(&mut o, &scs_gpu, &vm, [0, 1]).unwrap();
+        assert_eq!(pools.seeds(), 8192);
+        assert!(pools.unit(0).unwrap().uma_can_shrink());
+        assert!(pools.unit(1).unwrap().uma_can_shrink());
+        assert_eq!(pools.unit(0).unwrap().uma_lease().descriptor.r32(0x1c).unwrap(), 0x4000);
+
+        // Invalid active_seeds rejected with EINVAL and zero allocations.
+        let g15c = Factory {
+            supports_render_scs: false,
+            wide_render_scs: false,
+        };
+        for bad_seeds in [0u32, 511, 513, RENDER_UMA_DIAG_BACKING_SEEDS + 512, u32::MAX] {
+            let mut bad_o = Objects::new();
+            assert_eq!(
+                Allocator::new_at_diag(
+                    &mut bad_o,
+                    &g15c,
+                    0,
+                    0,
+                    pools.heap(),
+                    Placement::Scs {
+                        seeds: RENDER_UMA_DIAG_BACKING_SEEDS,
+                    },
+                    bad_seeds,
+                )
+                .err(),
+                Some(EINVAL)
+            );
+            assert!(bad_o.objects.is_empty());
+        }
+        // local_idx >= BASE_PB_SLOTS rejected for Placement::Scs diag.
+        let mut bad_o = Objects::new();
+        assert_eq!(
+            Allocator::new_at_diag(
+                &mut bad_o,
+                &g15c,
+                2,
+                2,
+                pools.heap(),
+                Placement::Scs {
+                    seeds: RENDER_UMA_DIAG_BACKING_SEEDS,
+                },
+                32768,
+            )
+            .err(),
+            Some(EINVAL)
+        );
+        assert!(bad_o.objects.is_empty());
+    }
+
+    #[test]
+    fn render_uma_diag_oom_rollback_and_charge_balance() {
+        use crate::g16::object::{FAIL_FW_ALLOC, LIVE_ALLOC_BYTES};
+
+        let g15c = Factory {
+            supports_render_scs: false,
+            wide_render_scs: false,
+        };
+        let vm = mmu::Vm::new();
+        for active_seeds in [8192u32, 32768u32] {
+            let _guard = DiagSeedGuard::set(active_seeds);
+            // Warm device-lifetime RenderUmaLease pool before measuring per-VM Objects balance.
+            {
+                let mut warm = Objects::new();
+                let pools = PoolSet::new_with_slots_shrinkable(&mut warm, &g15c, &vm, [0, 1]).unwrap();
+                drop(pools);
+            }
+            let baseline = LIVE_ALLOC_BYTES.with(|b| b.get());
+
+            // Inject OOM at every allocation step of PB heap + 2 diag base units (1 + 2 * 4 = 9 allocs).
+            for step in 1..=9 {
+                let mut partial = Objects::new();
+                FAIL_FW_ALLOC.with(|f| f.set(step));
+                assert_eq!(
+                    PoolSet::new_with_slots_shrinkable(&mut partial, &g15c, &vm, [0, 1]).err(),
+                    Some(ENOMEM),
+                    "active={active_seeds} step={step}"
+                );
+                drop(partial);
+                assert_eq!(
+                    LIVE_ALLOC_BYTES.with(|b| b.get()),
+                    baseline,
+                    "leaked bytes after OOM at step {step}"
+                );
+            }
+
+            // Full create + drop returns charged bytes to exact baseline.
+            {
+                let mut o = Objects::new();
+                let pools = PoolSet::new_with_slots_shrinkable(&mut o, &g15c, &vm, [2, 4]).unwrap();
+                let live_delta = LIVE_ALLOC_BYTES.with(|b| b.get()) - baseline;
+                // PB heap (256 MiB in test params) + 2 * (128 MiB pool + 4 MiB freelist + 16 KiB list + 16 KiB aux)
+                let expected = (256 << 20) + 2 * ((128 << 20) + (4 << 20) + 0x8000);
+                assert_eq!(live_delta, expected);
+                drop(pools);
+                drop(o);
+            }
+            assert_eq!(
+                LIVE_ALLOC_BYTES.with(|b| b.get()),
+                baseline,
+                "leaked bytes after normal drop"
+            );
+        }
     }
 }
 '''

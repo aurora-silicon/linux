@@ -910,3 +910,34 @@ int asahi_g16_vertex_clustering(void)
 {
 	return READ_ONCE(g16_vertex_clustering);
 }
+
+static unsigned int g16_render_uma_diag_seeds;
+
+static int g16_render_uma_diag_seeds_set(const char *val,
+					 const struct kernel_param *kp)
+{
+	unsigned int v;
+	int ret = kstrtouint(val, 0, &v);
+
+	if (ret)
+		return ret;
+	if (v != 0 && v != 8192 && v != 32768)
+		return -EINVAL;
+	WRITE_ONCE(g16_render_uma_diag_seeds, v);
+	return 0;
+}
+
+static const struct kernel_param_ops g16_render_uma_diag_seeds_ops = {
+	.set = g16_render_uma_diag_seeds_set,
+	.get = param_get_uint,
+};
+
+module_param_cb(g16_render_uma_diag_seeds, &g16_render_uma_diag_seeds_ops,
+		&g16_render_uma_diag_seeds, 0644);
+MODULE_PARM_DESC(g16_render_uma_diag_seeds,
+		 "G16: render UMA active-seed diagnostic on !supports_render_scs GPUs (0=stock, 8192=128 MiB backing + 8192 active, 32768=128 MiB backing + 32768 active)");
+
+unsigned int asahi_g16_render_uma_diag_seeds(void)
+{
+	return READ_ONCE(g16_render_uma_diag_seeds);
+}

@@ -85,6 +85,7 @@ pub(crate) fn recovery() -> bool {
 
 unsafe extern "C" {
     fn asahi_g16_vertex_clustering() -> i32;
+    fn asahi_g16_render_uma_diag_seeds() -> u32;
 }
 
 /// Multi-cluster vertex clustering policy (-1=per-GPU default, 0=off, 1=32x32 1x, 2=all 1x utiles,
@@ -93,6 +94,14 @@ pub(crate) fn vertex_clustering_mode(cfg: &super::Config) -> u32 {
     // SAFETY: Reads a module parameter via READ_ONCE; no other effect.
     let raw = unsafe { asahi_g16_vertex_clustering() };
     cfg.vertex_clustering_mode(raw)
+}
+
+/// Single-variable render UMA active-seed diagnostic on `!supports_render_scs` GPUs
+/// (`0` = stock, `8192` = fixed 128 MiB backing with 8192 active seeds, `32768` = fixed 128 MiB
+/// backing with 32768 active seeds).
+pub(crate) fn render_uma_diag_seeds() -> u32 {
+    // SAFETY: Reads a module parameter via READ_ONCE; no other effect.
+    unsafe { asahi_g16_render_uma_diag_seeds() }
 }
 
 /// Fills the generation part of GET_PARAMS group 0.

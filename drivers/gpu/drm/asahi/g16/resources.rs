@@ -1777,6 +1777,9 @@ impl RenderArena {
     /// cannot grow (E2BIG). Called under the VM cache's construction mutex, before any job uses
     /// them.
     fn ensure_scs(&self, factory: &Factory, vm: &mmu::Vm, seeds: super::rt::ScsSeeds) -> Result {
+        if !factory.supports_render_scs {
+            return Err(EINVAL);
+        }
         if let Some(scs) = self.scs.as_ref() {
             return if scs.pools.seeds() >= seeds.needed {
                 Ok(())

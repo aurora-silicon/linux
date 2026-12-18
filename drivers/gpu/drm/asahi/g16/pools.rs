@@ -36,6 +36,65 @@ use kernel::{
     sync::{aref::ARef, Arc},
 };
 
+/// Fixed 128 MiB backing (`32768` x 4 KiB pages) used by both variants of the single-variable
+/// G15C render UMA active-seed diagnostic (`8192` vs `32768` active seeds).
+pub(crate) const RENDER_UMA_DIAG_BACKING_SEEDS: u32 = sizes::T6031_COMPUTE_SEEDS;
+
+static RENDER_UMA_DIAG_IGNORED_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Returns the active seed count for the single-variable render UMA diagnostic when enabled on
+/// a GPU without render SCS (`!supports_render_scs && !wide_render_scs`), keeping SCS-capable
+/// GPUs and stock mode (`0`) completely unchanged.
+pub(crate) const fn render_uma_diag_active_seeds(
+    requested: u32,
+    supports_render_scs: bool,
+    wide_render_scs: bool,
+) -> Option<u32> {
+    if supports_render_scs || wide_render_scs {
+        return None;
+    }
+    match requested {
+        super::rt::BASE_SEEDS | RENDER_UMA_DIAG_BACKING_SEEDS => Some(requested),
+        _ => None,
+    }
+}
+
+const _: () = {
+    use super::{fw::graph::pools::row_words, rt};
+    assert!(RENDER_UMA_DIAG_BACKING_SEEDS == 32768);
+    assert!(RENDER_UMA_DIAG_BACKING_SEEDS as u64 * rt::SEED_BYTES == 128 << 20);
+    assert!(rt::freelist_records(RENDER_UMA_DIAG_BACKING_SEEDS) == rt::SCS_FREELIST_RECORDS);
+    assert!(rt::freelist_bytes(RENDER_UMA_DIAG_BACKING_SEEDS) == 4 << 20);
+    assert!(rt::window_bytes(RENDER_UMA_DIAG_BACKING_SEEDS) == 0x0840_0000);
+    assert!(rt::window_bytes(RENDER_UMA_DIAG_BACKING_SEEDS) <= client::SCS_POOL_WINDOW);
+    assert!(client::render_scs_pool(0, false) == 0x70d0000000);
+    assert!(
+        client::render_scs_pool(0, false) + rt::window_bytes(RENDER_UMA_DIAG_BACKING_SEEDS)
+            == 0x70d8400000
+    );
+    assert!(client::render_scs_pool(1, false) == 0x70e0000000);
+    assert!(
+        client::render_scs_pool(1, false) + rt::window_bytes(RENDER_UMA_DIAG_BACKING_SEEDS)
+            == 0x70e8400000
+    );
+    assert!(
+        client::render_scs_pool(1, false) + rt::window_bytes(RENDER_UMA_DIAG_BACKING_SEEDS)
+            <= client::CT
+    );
+    assert!(row_words(rt::BASE_SEEDS) == 128);
+    assert!(row_words(RENDER_UMA_DIAG_BACKING_SEEDS) == 512);
+    assert!(
+        (RENDER_UMA_DIAG_BACKING_SEEDS / rt::SEEDS_PER_ROW) as usize
+            * buffer::uma_pools::POOL_TABLE_STRIDE
+            == 0x1000
+    );
+    assert!(
+        (RENDER_UMA_DIAG_BACKING_SEEDS / rt::SEEDS_PER_ROW) as usize
+            * buffer::uma_pools::POOL_TABLE_STRIDE
+            <= 0x4000
+    );
+};
+
 /// Start-full + 5 s idle-shrink render UMA counters.
 pub(crate) struct UmaShrinkStats {
     /// Shrinkable base render pools built (started full at 8192 = 2048 + 6x1024).
@@ -261,7 +320,41 @@ impl Allocator {
         heap: &Arc<FwObject>,
         placement: Placement,
     ) -> Result<Self> {
-        Self::new_at_inner(o, fw_factory, None, local_idx, hw_slot, heap, placement)
+        Self::new_at_inner(
+            o,
+            fw_factory,
+            None,
+            local_idx,
+            hw_slot,
+            heap,
+            placement,
+            placement.seeds(),
+            false,
+        )
+    }
+    /// Render allocator with fixed `placement` backing and freelist ring (`+0x1c`), seeded with
+    /// `active_seeds` entries in `init_uma_pool` and manager `+0x24/+0x2c/+0x48` (idle shrink
+    /// disabled). Used by the single-variable G15C render UMA active-seed diagnostic.
+    pub(crate) fn new_at_diag(
+        o: &mut Objects,
+        fw_factory: &Factory,
+        local_idx: u64,
+        hw_slot: u32,
+        heap: &Arc<FwObject>,
+        placement: Placement,
+        active_seeds: u32,
+    ) -> Result<Self> {
+        Self::new_at_inner(
+            o,
+            fw_factory,
+            None,
+            local_idx,
+            hw_slot,
+            heap,
+            placement,
+            active_seeds,
+            true,
+        )
     }
     /// Base render allocator backed as a permanent 8 MiB (`2048`-page) base plus six detachable
     /// 4 MiB (`1024`-page) pieces (32 MiB full at creation) for 5 s idle shrink.
@@ -281,8 +374,11 @@ impl Allocator {
             hw_slot,
             heap,
             Placement::Base,
+            Placement::Base.seeds(),
+            false,
         )
     }
+    #[allow(clippy::too_many_arguments)]
     fn new_at_inner(
         o: &mut Objects,
         fw_factory: &Factory,
@@ -291,9 +387,16 @@ impl Allocator {
         hw_slot: u32,
         heap: &Arc<FwObject>,
         placement: Placement,
+        active_seeds: u32,
+        log_diag: bool,
     ) -> Result<Self> {
         placement.check_render(fw_factory.wide_render_scs)?;
-        if local_idx >= sizes::MAX_VM_PB_SLOTS as u64 || (hw_slot as usize) >= sizes::PB_SLOTS {
+        if local_idx >= sizes::MAX_VM_PB_SLOTS as u64
+            || (hw_slot as usize) >= sizes::PB_SLOTS
+            || active_seeds == 0
+            || active_seeds > placement.seeds()
+            || active_seeds % super::rt::SEEDS_PER_ROW != 0
+        {
             return Err(EINVAL);
         }
         let (pool_va, state_va, freelist_va) = match placement {
@@ -336,7 +439,9 @@ impl Allocator {
             false,
         )?;
         let shrink_vm = shrink_vm.filter(|_| {
-            matches!(placement, Placement::Base) && placement.seeds() == uma_shrink::FULL_PAGES
+            matches!(placement, Placement::Base)
+                && placement.seeds() == uma_shrink::FULL_PAGES
+                && active_seeds == uma_shrink::FULL_PAGES
         });
         let base_bytes = if shrink_vm.is_some() {
             uma_shrink::BASE_BYTES
@@ -366,7 +471,8 @@ impl Allocator {
             true,
         )?;
         let heap = heap.clone();
-        super::slots::init_uma_pool(&state, &list, gva(&pool)?, placement.seeds())?;
+        let records = super::rt::freelist_records(placement.seeds());
+        super::slots::init_uma_pool(&state, &list, gva(&pool)?, active_seeds)?;
         descriptor.write(
             0,
             &buffer::uma_manager_image(
@@ -375,10 +481,32 @@ impl Allocator {
                 gva(&state)?,
                 gva(&list)?,
                 submitted.va,
-                placement.seeds(),
-                super::rt::freelist_records(placement.seeds()),
+                active_seeds,
+                records,
             ),
         )?;
+        if log_diag {
+            dev_info!(
+                fw_factory.dev(),
+                "G16: render UMA diag: local={} hw_slot={} uma_slot={} desc={:#x} pool={:#x}..{:#x} ({} MiB) freelist={:#x}..{:#x} ({} KiB, records={:#x}) list={:#x} aux={:#x} active_seeds={} row_words={} shrink={}\n",
+                local_idx,
+                hw_slot,
+                engine::RENDER_UMA_SLOT + hw_slot,
+                descriptor.va,
+                pool_va,
+                pool_va + placement.pool_bytes() as u64,
+                placement.pool_bytes() >> 20,
+                freelist_va,
+                freelist_va + placement.freelist_bytes() as u64,
+                placement.freelist_bytes() >> 10,
+                records,
+                state_va + client::RENDER_LIST_OFF,
+                state_va + client::RENDER_DESCRIPTOR_OFF,
+                active_seeds,
+                super::fw::graph::pools::row_words(active_seeds),
+                uma.is_some(),
+            );
+        }
         Ok(Self {
             descriptor,
             auxiliary,
@@ -792,9 +920,39 @@ impl PoolSet {
             Some((client::pb_heap(0), pte::LEAF_NC)),
             false,
         )?;
+        let requested_diag = super::params::render_uma_diag_seeds();
+        let diag_active = render_uma_diag_active_seeds(
+            requested_diag,
+            fw_factory.supports_render_scs,
+            fw_factory.wide_render_scs,
+        );
+        if requested_diag != 0
+            && diag_active.is_none()
+            && !RENDER_UMA_DIAG_IGNORED_LOGGED.swap(true, Ordering::Relaxed)
+        {
+            dev_warn!(
+                fw_factory.dev(),
+                "G16: render UMA diag seeds={} ignored (supports_render_scs={}, wide_render_scs={})\n",
+                requested_diag,
+                fw_factory.supports_render_scs,
+                fw_factory.wide_render_scs,
+            );
+        }
         let mut units = KVec::with_capacity(sizes::BASE_PB_SLOTS, GFP_KERNEL)?;
         for (local, &hw_slot) in slots.iter().enumerate() {
-            let unit = if let Some(vm) = shrink_vm {
+            let unit = if let Some(active_seeds) = diag_active {
+                Allocator::new_at_diag(
+                    o,
+                    fw_factory,
+                    local as u64,
+                    hw_slot as u32,
+                    &heap,
+                    Placement::Scs {
+                        seeds: RENDER_UMA_DIAG_BACKING_SEEDS,
+                    },
+                    active_seeds,
+                )?
+            } else if let Some(vm) = shrink_vm {
                 Allocator::new_at_shrinkable(
                     o,
                     fw_factory,
@@ -819,7 +977,7 @@ impl PoolSet {
             units,
             heap,
             heap_blocks,
-            seeds: Placement::Base.seeds(),
+            seeds: diag_active.unwrap_or(Placement::Base.seeds()),
         })
     }
     /// The SCS-capable allocators of this set's VM (ray-query scratch): one per base PB slot,
