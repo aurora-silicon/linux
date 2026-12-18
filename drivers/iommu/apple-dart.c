@@ -3650,6 +3650,24 @@ apple_dart_inherited_phys(struct apple_dart_domain *domain, dma_addr_t address)
  * @write requires the leaf to grant writes. -EACCES when refused, -ENXIO when
  * unmapped.
  */
+static int apple_dart_iova_to_dva(const struct apple_dart_domain *dart_domain,
+				  u64 iova, u64 *dva)
+{
+	u64 addr, window;
+
+	if (check_add_overflow(iova, (u64)dart_domain->dma_offset, &addr))
+		return -ERANGE;
+	if (dart_domain->domain.type == IOMMU_DOMAIN_DMA ||
+	    dart_domain->domain.type == IOMMU_DOMAIN_DMA_FQ) {
+		window = ((u64)dart_domain->domain.geometry.aperture_start +
+			  (u64)dart_domain->dma_offset) & ~dart_domain->mask;
+		if ((addr & ~dart_domain->mask) != window)
+			return -ERANGE;
+	}
+	*dva = addr & dart_domain->mask;
+	return 0;
+}
+
 int apple_dart_fw_remote(struct device *dev, dma_addr_t iova, bool write,
 			 phys_addr_t *phys)
 {
@@ -3657,7 +3675,7 @@ int apple_dart_fw_remote(struct device *dev, dma_addr_t iova, bool write,
 	struct apple_dart_domain *dart_domain;
 	struct io_pgtable_ops *ops;
 	struct io_pgtable_cfg *cfg;
-	dma_addr_t address;
+	u64 address;
 	phys_addr_t result;
 	int prot;
 
@@ -3667,7 +3685,8 @@ int apple_dart_fw_remote(struct device *dev, dma_addr_t iova, bool write,
 	ops = dart_domain->pgtbl_ops;
 	if (dart_domain->dcp || !ops)
 		return -ENODEV;
-	address = (iova + dart_domain->dma_offset) & dart_domain->mask;
+	if (apple_dart_iova_to_dva(dart_domain, iova, &address))
+		return -ENXIO;
 	if (ops->iova_to_phys(ops, address))
 		return -EACCES;
 	cfg = &io_pgtable_ops_to_pgtable(ops)->cfg;
@@ -3775,14 +3794,15 @@ static phys_addr_t apple_dart_iova_to_phys(struct iommu_domain *domain,
 	struct io_pgtable_ops *ops = dart_domain->pgtbl_ops;
 	struct io_pgtable_cfg *cfg;
 	phys_addr_t phys;
-	dma_addr_t address;
+	u64 address;
 
 	if (dart_domain->dcp)
 		return apple_dart_dcp_translate(dart_domain->dcp, iova);
 	if (!ops)
 		return 0;
 
-	address = (iova + dart_domain->dma_offset) & dart_domain->mask;
+	if (apple_dart_iova_to_dva(dart_domain, iova, &address))
+		return 0;
 	phys = ops->iova_to_phys(ops, address);
 	if (phys)
 		return phys;
@@ -3820,7 +3840,16 @@ static int apple_dart_map_pages_unguarded(struct iommu_domain *domain, unsigned 
 	if (READ_ONCE(dart_domain->retire_failed))
 		return -EIO;
 
-	dva = (iova + dart_domain->dma_offset) & dart_domain->mask;
+	ret = apple_dart_iova_to_dva(dart_domain, iova, &dva);
+	if (ret) {
+		if (dart_domain->stream_maps[0].dart)
+			dev_err_ratelimited(dart_domain->stream_maps[0].dart->dev,
+					    "IOVA %#lx (+ offset %#llx) outside %u-bit table (mask %#llx)\n",
+					    iova, (u64)dart_domain->dma_offset,
+					    fls64(dart_domain->mask),
+					    dart_domain->mask);
+		return ret;
+	}
 	ret = apple_dart_check_fw_map(dart_domain, dva, paddr, pgsize * pgcount,
 				      prot);
 	if (ret)
@@ -3878,13 +3907,17 @@ static size_t apple_dart_unmap_pages_unguarded(struct iommu_domain *domain,
 {
 	struct apple_dart_domain *dart_domain = to_dart_domain(domain);
 	struct io_pgtable_ops *ops = dart_domain->pgtbl_ops;
+	u64 dva;
 
 	if (dart_domain->dcp)
 		return apple_dart_dcp_unmap(dart_domain->dcp, iova, pgsize, pgcount, gather);
-	return ops->unmap_pages(ops,
-				(iova + dart_domain->dma_offset) &
-				dart_domain->mask, pgsize, pgcount,
-				gather);
+	/* Match iova_to_phys() / fw_remote() against unfinalized domains. */
+	if (!ops)
+		return 0;
+	if (apple_dart_iova_to_dva(dart_domain, iova, &dva))
+		return 0;
+
+	return ops->unmap_pages(ops, dva, pgsize, pgcount, gather);
 }
 
 /* The T6050 display sleep's admission, inside the sleep writer's gate. */
