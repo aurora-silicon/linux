@@ -326,14 +326,17 @@
 	 */
 	ane: ane@500000000 {
 		compatible = "apple,t8132-ane";
-		reg = <0x5 0x00000000 0x0 0x2000000>,
+		/* Split engine window around the three embedded ANE DARTs. */
+		reg = <0x5 0x00000000 0x0 0x1800000>,
 		      <0x3 0x80700000 0x0 0x18000>,
 		      <0x3 0x80724000 0x0 0x4000>,
 		      <0x3 0x803c0000 0x0 0x30000>,
 		      <0x2 0x11000000 0x0 0xff4000>,
-		      <0x3 0x882c8000 0x0 0x4000>;
+		      <0x3 0x882c8000 0x0 0x4000>,
+		      <0x5 0x0184c000 0x0 0x7b4000>;
 		/* There is no second-engine aux-3 window on T8132. */
-		reg-names = "engine", "pmgr", "aux-0", "aux-1", "aux-2", "aux-4";
+		reg-names = "engine", "pmgr", "aux-0", "aux-1", "aux-2", "aux-4",
+			    "engine-hi";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 629 IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_IRQ 642 IRQ_TYPE_LEVEL_HIGH>;
