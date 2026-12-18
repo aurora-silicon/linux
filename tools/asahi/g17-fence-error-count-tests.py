@@ -154,13 +154,15 @@ fn unwaited(_: &AtomicBool) {}
 mod trace { pub fn output(_: &super::UserFence<super::ExportFence>, _: i32) {} }
 
 struct Submission {
-    remaining: AtomicU8, error: AtomicI32, vm_status: Option<Arc<VmStatus>>,
+    remaining: AtomicU8, owners: AtomicU8, error: AtomicI32, vm_status: Option<Arc<VmStatus>>,
     released: AtomicBool, discarded: AtomicBool,
 }
 impl Submission {
     fn new(status: &Arc<VmStatus>, members: u8) -> Self {
         // The enqueue guard plus each member, as Aggregate::member counts them.
-        Self { remaining: AtomicU8::new(members + 1), error: AtomicI32::new(0),
+        Self { remaining: AtomicU8::new(members + 1),
+               // One hardware owner that never retires here, so a failed aggregate keeps its state.
+               owners: AtomicU8::new(1), error: AtomicI32::new(0),
                vm_status: Some(status.clone()), discarded: AtomicBool::new(false),
                released: AtomicBool::new(false) }
     }
