@@ -12953,6 +12953,31 @@ static bool dcp_island_dev_busy(struct device *dev)
 }
 
 /*
+ * SIO also serves non-display clients and can stay active until system
+ * sleep. When its DART shares the SIO power domain, neither loses power
+ * with the display. Open audio channels still pin the DCP through
+ * ext_idle_audio_users.
+ */
+static bool dcp_audio_dma_on_sio(struct device_node *dma)
+{
+	struct device_node *dart __free(device_node) = NULL;
+	struct device_node *sio_pd __free(device_node) = NULL;
+	struct device_node *dart_pd __free(device_node) = NULL;
+
+	if (!of_device_is_compatible(dma, "apple,sio"))
+		return false;
+
+	dart = of_parse_phandle(dma, "iommus", 0);
+	if (!dart || of_property_count_u32_elems(dma, "power-domains") != 1 ||
+	    of_property_count_u32_elems(dart, "power-domains") != 1)
+		return false;
+
+	sio_pd = of_parse_phandle(dma, "power-domains", 0);
+	dart_pd = of_parse_phandle(dart, "power-domains", 0);
+	return sio_pd && sio_pd == dart_pd;
+}
+
+/*
  * The DP audio ADMAC and its DART sit in the external display island that the
  * idle power-off below cuts with direct PMGR writes, in their own genpd
  * domain. Cutting the island while either may still access its registers
@@ -12975,6 +13000,10 @@ static bool dcp_audio_dma_busy(struct apple_dcp *dcp)
 		of_node_put(audio);
 		if (!dma)
 			continue;
+		if (dcp_audio_dma_on_sio(dma)) {
+			of_node_put(dma);
+			continue;
+		}
 
 		pdev = of_find_device_by_node(dma);
 		if (pdev) {
