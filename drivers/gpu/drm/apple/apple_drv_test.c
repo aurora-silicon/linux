@@ -89,10 +89,43 @@ static void apple_drm_test_dumb_size_no_bit_wrap(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, args.size, want_size);
 }
 
+static void apple_drm_test_vblank_phase_time(struct kunit *test)
+{
+	const u64 p120 = 8333333ULL;
+	ktime_t anchor = ns_to_ktime(1000000000ULL);
+	ktime_t now;
+
+	/* Without an anchor or frame duration, fall back to now. */
+	now = ns_to_ktime(1005000000ULL);
+	KUNIT_EXPECT_EQ(test, ktime_to_ns(apple_crtc_vblank_phase_time(0, p120, now)),
+			ktime_to_ns(now));
+	KUNIT_EXPECT_EQ(test, ktime_to_ns(apple_crtc_vblank_phase_time(anchor, 0, now)),
+			ktime_to_ns(now));
+
+	/* Exact anchor and mid-frame keep the current period boundary. */
+	KUNIT_EXPECT_EQ(test, ktime_to_ns(apple_crtc_vblank_phase_time(anchor, p120, anchor)),
+			ktime_to_ns(anchor));
+	KUNIT_EXPECT_EQ(test,
+			ktime_to_ns(apple_crtc_vblank_phase_time(anchor, p120,
+								 ktime_add_ns(anchor, 4000000ULL))),
+			ktime_to_ns(anchor));
+
+	/* Multi-frame idle extrapolates cleanly on the anchor's phase grid. */
+	now = ktime_add_ns(anchor, 120ULL * p120 + 2500000ULL);
+	KUNIT_EXPECT_EQ(test, ktime_to_ns(apple_crtc_vblank_phase_time(anchor, p120, now)),
+			ktime_to_ns(ktime_add_ns(anchor, 120ULL * p120)));
+
+	/* Negative elapsed (anchor ahead of now) safely returns now. */
+	now = ktime_sub_ns(anchor, 500000ULL);
+	KUNIT_EXPECT_EQ(test, ktime_to_ns(apple_crtc_vblank_phase_time(anchor, p120, now)),
+			ktime_to_ns(now));
+}
+
 static struct kunit_case apple_drm_dumb_create_cases[] = {
 	KUNIT_CASE(apple_drm_test_dumb_size_normal),
 	KUNIT_CASE(apple_drm_test_dumb_size_overflow),
 	KUNIT_CASE(apple_drm_test_dumb_size_no_bit_wrap),
+	KUNIT_CASE(apple_drm_test_vblank_phase_time),
 	{}
 };
 
