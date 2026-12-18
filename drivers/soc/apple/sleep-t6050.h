@@ -1650,7 +1650,7 @@ static void t6050_sleep_boot_timer_off(struct apple_sleep *s)
 	if (!is_kernel_in_hyp_mode())
 		return;
 	for_each_online_cpu(cpu) {
-		if (cpu_logical_map(cpu) != s->mbox->boot_mpidr)
+		if (cpu_logical_map(cpu) != s->boot_mpidr)
 			continue;
 		INIT_WORK(&t6050_agt_off.work, t6050_agt_off_work);
 		init_completion(&t6050_agt_off.done);
