@@ -11007,6 +11007,70 @@ mod tests {
     }
 
     #[test]
+    fn test_g17p_open_render_pool_vacate_policy() {
+        use queue::{
+            g17p_open_render_pool_vacate_due, OpenPoolVacate, OpenRenderPoolVacateState,
+            RENDER_OPEN_IDLE_NS,
+        };
+        let idle = OpenRenderPoolVacateState {
+            has_pool: true,
+            holds_window_pool: false,
+            open: true,
+            claimed: false,
+            has_backlog: false,
+            drained: true,
+            killed: false,
+            channel_ack_pending: false,
+            restart_pending: false,
+            stale_reset: false,
+        };
+        let window = OpenRenderPoolVacateState { holds_window_pool: true, ..idle };
+        let t0 = 1_000_000_000u64;
+        eqs!(
+            /* The idle timer waits until RENDER_OPEN_IDLE_NS (30 s) has elapsed, then vacates. */
+            g17p_open_render_pool_vacate_due(idle, t0, t0, true)
+                => OpenPoolVacate::Wait(RENDER_OPEN_IDLE_NS),
+            g17p_open_render_pool_vacate_due(idle, t0 + 5_000_000_000, t0, true)
+                => OpenPoolVacate::Wait(RENDER_OPEN_IDLE_NS - 5_000_000_000),
+            g17p_open_render_pool_vacate_due(idle, t0 + RENDER_OPEN_IDLE_NS - 1, t0, true)
+                => OpenPoolVacate::Wait(1),
+            g17p_open_render_pool_vacate_due(idle, t0 + RENDER_OPEN_IDLE_NS, t0, true)
+                => OpenPoolVacate::VacateNow,
+            /* A render published after the clock was read never makes it wrap. */
+            g17p_open_render_pool_vacate_due(idle, t0, t0 + 1, true)
+                => OpenPoolVacate::Wait(RENDER_OPEN_IDLE_NS),
+            /* A full pool window vacates at once, but only a queue holding window VA. */
+            g17p_open_render_pool_vacate_due(idle, t0 + 1, t0, false) => OpenPoolVacate::Skip,
+            g17p_open_render_pool_vacate_due(window, t0 + 1, t0, false)
+                => OpenPoolVacate::VacateNow,
+            g17p_open_render_pool_vacate_due(window, t0 + RENDER_OPEN_IDLE_NS, t0, true)
+                => OpenPoolVacate::VacateNow
+        );
+        /* Every safety guard blocks both the idle expiry and the full-window reclaim. */
+        let guards: [&dyn Fn(&mut OpenRenderPoolVacateState); 9] = [
+            &|s| s.has_pool = false,
+            &|s| s.open = false,
+            &|s| s.claimed = true,
+            &|s| s.has_backlog = true,
+            &|s| s.drained = false,
+            &|s| s.killed = true,
+            &|s| s.channel_ack_pending = true,
+            &|s| s.restart_pending = true,
+            &|s| s.stale_reset = true,
+        ];
+        for mutate in guards {
+            let mut st = window;
+            mutate(&mut st);
+            eqs!(
+                g17p_open_render_pool_vacate_due(st, t0 + RENDER_OPEN_IDLE_NS * 2, t0, false)
+                    => OpenPoolVacate::Skip,
+                g17p_open_render_pool_vacate_due(st, t0 + RENDER_OPEN_IDLE_NS * 2, t0, true)
+                    => OpenPoolVacate::Skip
+            );
+        }
+    }
+
+    #[test]
     fn test_uat_geometry_39bit_and_42bit() {
         let g16g = ok!(chip::lookup_by_id(0x8132));
         assert_eq!(g16g.uat_ias_bits, 42);

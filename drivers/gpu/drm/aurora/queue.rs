@@ -1309,6 +1309,49 @@ pub(crate) const fn g17p_open_compute_pool_vacate_due(
     }
 }
 
+/// Idle window after which an open G17P queue's render pools are vacated: long enough that a
+/// client redrawing every few seconds (a clock, a cursor blink) keeps them.
+pub(crate) const RENDER_OPEN_IDLE_NS: u64 = 30_000_000_000;
+
+/// What `vacate_idle_open_g17p_render_pools` reads of one queue, over all its render graphs.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct OpenRenderPoolVacateState {
+    /// A graph's free list has backing (`SksmRenderGraph::g17p_pool_present`).
+    pub(crate) has_pool: bool,
+    /// A graph holds a pool grown for ray queries, VA from the shared G17P pool window.
+    pub(crate) holds_window_pool: bool,
+    pub(crate) open: bool,
+    pub(crate) claimed: bool,
+    pub(crate) has_backlog: bool,
+    pub(crate) drained: bool,
+    pub(crate) killed: bool,
+    pub(crate) channel_ack_pending: bool,
+    pub(crate) restart_pending: bool,
+    /// A graph not yet reconfigured since the last firmware reset.
+    pub(crate) stale_reset: bool,
+}
+
+/// Whether to vacate an open G17P queue's render pools now, as
+/// `g17p_open_compute_pool_vacate_due` does compute pools. Without `require_idle` (the G17P
+/// pool window is full) only a queue holding window VA is worth vacating at once.
+pub(crate) const fn g17p_open_render_pool_vacate_due(
+    s: OpenRenderPoolVacateState, now_ns: u64, last_pub_ns: u64, require_idle: bool,
+) -> OpenPoolVacate {
+    if !s.has_pool || !s.open || s.claimed || s.has_backlog || !s.drained || s.killed
+        || s.channel_ack_pending || s.restart_pending || s.stale_reset {
+        return OpenPoolVacate::Skip;
+    }
+    if !require_idle {
+        return if s.holds_window_pool { OpenPoolVacate::VacateNow } else { OpenPoolVacate::Skip };
+    }
+    let elapsed = now_ns.saturating_sub(last_pub_ns);
+    if elapsed >= RENDER_OPEN_IDLE_NS {
+        OpenPoolVacate::VacateNow
+    } else {
+        OpenPoolVacate::Wait(RENDER_OPEN_IDLE_NS - elapsed)
+    }
+}
+
 enum Awaited<T> {
     Ready(T),
     Pending(Option<Fence>),
@@ -3610,6 +3653,8 @@ pub(crate) struct SksmRenderGraph {
     rpool_bytes: usize,
     plan_pool: Option<GrownPool>,
     plan_pool_used: bool,
+    /// G17P: when a render last used the free list, or its default pool was restored.
+    pool_last_pub_ns: u64,
     ta_item_prod: u32,
     fs_item_prod: u32,
     ta_rec_item_end: [Option<u32>; SKSM_RENDER_REC_SLOTS],
@@ -3643,16 +3688,42 @@ struct SksmRenderBulk {
     tvb: PinnedPages,
     target_rec: FwObj,
     target: PinnedPages,
-    rpool: Option<PinnedPages>,
+    /// G17P: the default render pool, `None` while vacated (`SksmRenderGraph::vacate_g17p_pool`).
+    rpool: Option<RenderPoolMem>,
     _charge: gem::MemReservation,
+}
+
+/// A G17P render graph's default render pool backing: the page and run lists and
+/// `SKSM_G17P_RENDER_BLOCKS` blocks of 1 MiB, with its own charge, as it is given back while its
+/// graph stays bound to an open queue.
+struct RenderPoolMem {
+    mem: PinnedPages,
+    _charge: gem::MemReservation,
+}
+
+impl RenderPoolMem {
+    /// Allocate, charge and seed the tables of `pool`'s backing. Maps nothing.
+    fn new(ddev: &AuroraDrmDevice<kernel::drm::Registered>, pool: &SksmPoolLayout) -> Result<Self> {
+        let charge = ddev.registration_data_with(|reg| {
+            gem::MemReservation::kernel(&reg.ledger, pool.total as u64)
+        });
+        let dev = {
+            let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
+            bound_dev.as_raw()
+        };
+        let mem = PinnedPages::new(dev, pool.total)?;
+        pool.seed_tables(&mem)?;
+        Ok(Self { mem, _charge: charge })
+    }
 }
 
 impl SksmRenderBulk {
     fn new(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>, fw: &Firmware, lay: &SksmRenderLayout,
     ) -> Result<Self> {
+        let pool_bytes = lay.pool().map_or(0, |p| p.total);
         let charge = ddev.registration_data_with(|reg| {
-            gem::MemReservation::kernel(&reg.ledger, lay.pinned_bytes() as u64)
+            gem::MemReservation::kernel(&reg.ledger, (lay.pinned_bytes() - pool_bytes) as u64)
         });
         let dev = {
             let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
@@ -3667,11 +3738,7 @@ impl SksmRenderBulk {
             fw.alloc_fw_obj_with_lower_wc_nosync(target_rec_bytes as usize, target_gva)?;
         let target = PinnedPages::new(dev, lay.target_bytes())?;
         let rpool = match lay.pool() {
-            Some(pool) => {
-                let mem = PinnedPages::new(dev, pool.total)?;
-                pool.seed_tables(&mem)?;
-                Some(mem)
-            }
+            Some(pool) => Some(RenderPoolMem::new(ddev, &pool)?),
             None => None,
         };
         Ok(Self { state_obj, pb_aux, tvb, target_rec, target, rpool, _charge: charge })
@@ -3722,7 +3789,7 @@ impl SksmRenderGraph {
             RendObj::TargetRec => MapPages::Pages(&bulk()?.target_rec.pages),
             RendObj::Tpc => MapPages::Pages(bulk()?.target.range(0, self.target_bytes)?),
             RendObj::Pool => match &bulk()?.rpool {
-                Some(mem) => MapPages::Pages(mem.range(0, self.rpool_bytes)?),
+                Some(pool) => MapPages::Pages(pool.mem.range(0, self.rpool_bytes)?),
                 None => MapPages::None,
             },
         })
@@ -3762,7 +3829,13 @@ impl SksmRenderGraph {
         self.bulk_scrub.finish(gen, ok);
     }
     fn restore_bulk(&mut self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, vm: &Vm) -> Result {
-        if self.bulk.is_some() { return Ok(()); }
+        if self.bulk.is_some() {
+            /* Given back with its pool vacated: its next owner binds a fresh one
+             * (`bind_vm` maps it for the client and installs its free list). */
+            let Some(pool) = self.vacant_g17p_pool() else { return Ok(()); };
+            let mem = RenderPoolMem::new(ddev, &pool)?;
+            return self.map_g17p_pool(vm, mem, false);
+        }
         let lay = self.layout();
         self.bulk = Some(SksmRenderBulk::new(ddev, &self.fw, &lay)?);
         if let Err(e) = self.map_bulk_lower(vm) { self.free_bulk(); return Err(e); }
@@ -3778,7 +3851,81 @@ impl SksmRenderGraph {
         Ok(())
     }
     fn g17p_pool_blocks(&self) -> usize {
-        self.plan_pool.as_ref().map_or(SKSM_G17P_RENDER_BLOCKS, |p| p.blocks)
+        match &self.plan_pool {
+            Some(p) => p.blocks,
+            None if self.g17p_default_pool_held() => SKSM_G17P_RENDER_BLOCKS,
+            None => 0,
+        }
+    }
+    fn g17p_default_pool_held(&self) -> bool {
+        self.bulk.as_ref().is_some_and(|b| b.rpool.is_some())
+    }
+    /// G17P: whether the free list has backing, the default pool or one grown for ray queries.
+    fn g17p_pool_present(&self) -> bool {
+        self.plan_pool.is_some() || self.g17p_default_pool_held()
+    }
+    /// G17P: the layout of the default pool when it is vacated and nothing replaces it.
+    fn vacant_g17p_pool(&self) -> Option<SksmPoolLayout> {
+        if self.is_m5 || self.bulk.is_none() || self.g17p_pool_present() { return None; }
+        self.layout().pool()
+    }
+    /// Map `mem` as the vacant default pool at its fixed VA: in the firmware's lower table, and
+    /// for the client too when `client` (else `bind_vm` does it). On failure nothing stays mapped
+    /// and `mem` is freed.
+    fn map_g17p_pool(&mut self, vm: &Vm, mem: RenderPoolMem, client: bool) -> Result {
+        if self.vacant_g17p_pool().is_none() { return Err(EINVAL); }
+        let range = self.layout().range(RendObj::Pool);
+        let perm = if client {
+            SKSM_RENDER_MAPS.iter().find(|m| m.obj == RendObj::Pool).ok_or(EINVAL)?.perm(false)
+        } else { ClientPerm::None };
+        let mapped = mem.mem.range(0, self.rpool_bytes).and_then(|pages| {
+            map_graph_range(vm, &self.fw, range, perm, true, MapPages::Pages(pages))
+        });
+        if let Err(e) = mapped {
+            if client { vm.unmap_internal_ranges(&[range]); }
+            release_after_unmap(|| self.fw.unmap_lower_ranges(&[range]), mem);
+            return Err(e);
+        }
+        if let Some(bulk) = self.bulk.as_mut() { bulk.rpool = Some(mem); }
+        Ok(())
+    }
+    /// G17P: give the free list its default pool back after `vacate_g17p_pool`, at the same VA,
+    /// as `install_render_pool_unlocked` installs a grown one. Nothing to do (and `mem` freed)
+    /// if the graph holds a pool again.
+    fn restore_g17p_pool(&mut self, vm: &Vm, mem: RenderPoolMem) -> Result {
+        if self.mapped_vm_id != vm.id { return Err(EINVAL); }
+        let Some(pool) = self.vacant_g17p_pool() else { return Ok(()); };
+        self.map_g17p_pool(vm, mem, true)?;
+        pool.reinstall_g17p(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+        self.fw.sync_and_tlbi_fw();
+        self.pool_last_pub_ns = fence::now_ns();
+        Ok(())
+    }
+    /// G17P: give back the free list's backing (the default pool and any grown for ray queries)
+    /// of a drained graph, with its final free-list release consumed, as
+    /// `install_render_pool_unlocked` frees a pool it replaces. The default pool sits at a VA
+    /// fixed for this graph, so it is unmapped here, under the owner's lock, before its pages go:
+    /// a restore can only map it again after. `false` if the graph still holds a pool.
+    fn vacate_g17p_pool(&mut self, vm: &Vm) -> bool {
+        if self.is_m5 || self.mapped_vm_id != vm.id { return false; }
+        if !self.g17p_pool_present() { return true; }
+        if !self.is_drained() { return false; }
+        if self.plan_pool_used {
+            if !self.release_freelist_if_needed() { return false; }
+            self.fl_gen = next_freelist_gen(self.fl_gen);
+            self.needs_reconfig = true;
+            self.plan_pool_used = false;
+        }
+        let range = self.layout().range(RendObj::Pool);
+        if let Some(rpool) = self.bulk.as_mut().and_then(|b| b.rpool.take()) {
+            vm.unmap_internal_ranges(&[range]);
+            release_after_unmap(|| self.fw.unmap_lower_ranges(&[range]), rpool);
+        }
+        if let Some(grown) = self.plan_pool.take() {
+            vm.unmap_internal_ranges(&[(grown.obj.gva, grown.obj.bytes)]);
+            drop(grown);
+        }
+        true
     }
     fn release_freelist_if_needed(&self) -> bool {
         if let Some(posted_seq) = self.fw.claim_idle_fl_slot(self.slot_id) {
@@ -4024,7 +4171,8 @@ impl SksmRenderGraph {
         bulk.pb_aux.zero(0, SKSM_PB_AUX_BYTES)?;
         bulk.tvb.zero(0, self.tvb_blocks * self.tvb_blk_bytes)?;
         bulk.target.zero(0, self.target_bytes)?;
-        if let (Some(pool), Some(mem)) = (self.layout().pool(), &bulk.rpool) {
+        if let (Some(pool), Some(rpool)) = (self.layout().pool(), &bulk.rpool) {
+            let mem = &rpool.mem;
             mem.zero(pool.table_bytes, self.rpool_bytes.saturating_sub(pool.table_bytes))?;
             pool.reseed_tables(mem)?;
         }
@@ -4371,6 +4519,7 @@ impl SksmRenderGraph {
                 target_rec_gva, target_bytes, tpc_gva, targets: SksmTargets::new(is_m5, has_gtp),
                 fl_ctrl, fl_state, bulk: Some(bulk), bulk_scrub: BulkScrub::default(),
                 rpool_bytes: rpool_bytes as usize, plan_pool: None, plan_pool_used: false,
+                pool_last_pub_ns: fence::now_ns(),
                 ta_item_prod: 0, fs_item_prod: 0, ta_rec_item_end: [None; SKSM_RENDER_REC_SLOTS],
                 fs_rec_item_end: [None; SKSM_RENDER_REC_SLOTS], last_target_stamp: None,
                 submitted: 0, wn_since: None, room_since: None, obj_pred, cluster_affinity: 0,
@@ -4765,6 +4914,107 @@ pub(crate) fn vacate_idle_open_g17p_compute_pools(
     (vacated_len, next_wait_ns.map(|ns| Delta::from_nanos(ns as i64)))
 }
 
+/// Give back the render pools (`SksmRenderGraph::vacate_g17p_pool`) of open G17P queues whose
+/// render graphs are all drained and unused for `RENDER_OPEN_IDLE_NS` (`require_idle`), or, when
+/// the pool window is full, of any such queue holding window VA. A queue's next KICK restores
+/// them (`Queue::restore_g17p_render_pool_unlocked`) under its pool claim, which keeps this off
+/// the queue from before its pools are checked until its renders are published. Returns how many
+/// queues gave theirs back and when to look again.
+pub(crate) fn vacate_idle_open_g17p_render_pools(
+    fw: &Firmware, exclude: Option<*const Queue>, require_idle: bool,
+) -> (usize, Option<Delta>) {
+    if !fw.is_g17p() || !fw.is_healthy() || fw.is_classic_recovering() {
+        return (0, None);
+    }
+    /* Free-list releases and unmaps stay out of system sleep (`stage_a`), which waits for the
+     * gate; while it is closed nothing is vacated, and resume rearms the idle shrink. */
+    let Some(_gate) = fw.try_enter_kick_gate() else { return (0, None); };
+    let mut vacated = 0usize;
+    let mut next_wait_ns: Option<u64> = None;
+    let mut wait = |ns: u64| next_wait_ns = Some(next_wait_ns.map_or(ns, |w| w.min(ns)));
+    let now = fence::now_ns();
+    let rgen = fw.reset_generation();
+    let mut owners = fw.g17p_rend_pool_owners().lock();
+    let mut i = 0usize;
+    while i < owners.len() {
+        if exclude.is_some_and(|ex| core::ptr::eq(owners[i].0, ex)) {
+            i += 1;
+            continue;
+        }
+        // SAFETY: a queue in `g17p_rend_pool_owners` stays alive until it removes itself under
+        // this same lock in `Queue::drop` (`unlist_g17p_render_pools`).
+        let q = unsafe { &*owners[i].0 };
+        let Some(mut g) = q.inner.try_lock() else {
+            if require_idle { wait(1_000_000_000); }
+            i += 1;
+            continue;
+        };
+        /* Read before anything is let go: a KICK holds the claim from before it checks its
+         * pools (under this lock) until it has published, and relists itself after that check. */
+        let claimed = q.g17p_comp_pool_claimed.load(Ordering::Acquire) != 0;
+        let inner = &mut *g;
+        let mut st = OpenRenderPoolVacateState {
+            has_pool: false,
+            holds_window_pool: false,
+            open: inner.closed == Closed::Open && !inner.destroyed && !q.vm.is_faulted(),
+            claimed,
+            has_backlog: inner.kept_any(),
+            drained: true,
+            killed: false,
+            channel_ack_pending: false,
+            restart_pending: false,
+            stale_reset: false,
+        };
+        let mut last_pub_ns = 0u64;
+        let primary = inner.sksm_render.as_deref().map(|sr| (sr, &*q.render_stamp_slot));
+        let sibling = inner.render_sibling.as_ref().map(|s| (&*s.graph, &*s.slot));
+        for (sr, slot) in [primary, sibling].into_iter().flatten() {
+            st.has_pool |= sr.g17p_pool_present();
+            st.holds_window_pool |= sr.plan_pool.is_some();
+            st.drained &= sr.is_drained();
+            st.killed |= sr.ctx.killed();
+            st.channel_ack_pending |= fw.channel_ack_pending(&sr.qids(), true);
+            st.restart_pending |= slot.kept_since().is_some();
+            st.stale_reset |= sr.last_reset_gen != rgen;
+            last_pub_ns = last_pub_ns.max(sr.pool_last_pub_ns);
+        }
+        if !claimed && (!st.open || !st.has_pool) {
+            /* Nothing to give back: the next render relists it. */
+            q.g17p_rend_pool_listed.store(false, Ordering::Release);
+            drop(g);
+            owners.swap_remove(i);
+            continue;
+        }
+        match g17p_open_render_pool_vacate_due(st, now, last_pub_ns, require_idle) {
+            OpenPoolVacate::VacateNow => {
+                let mut gave = false;
+                let primary = inner.sksm_render.as_deref_mut();
+                let sibling = inner.render_sibling.as_mut().map(|s| &mut *s.graph);
+                for sr in [primary, sibling].into_iter().flatten() {
+                    let had = sr.g17p_pool_present();
+                    gave |= sr.vacate_g17p_pool(&q.vm) && had;
+                }
+                if gave { vacated += 1; }
+                /* Unlisted either way: a graph whose free-list release failed (its context is
+                 * poisoned) is not retried until a render relists it. */
+                q.g17p_rend_pool_listed.store(false, Ordering::Release);
+                drop(g);
+                owners.swap_remove(i);
+                continue;
+            }
+            OpenPoolVacate::Wait(rem_ns) => wait(rem_ns),
+            OpenPoolVacate::Skip => {
+                if require_idle { wait(RENDER_OPEN_IDLE_NS); }
+            }
+        }
+        drop(g);
+        i += 1;
+    }
+    drop(owners);
+    if vacated > 0 { fw.progress_notify(); }
+    (vacated, next_wait_ns.map(|ns| Delta::from_nanos(ns as i64)))
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct SiblingOwner(*const Queue);
 
@@ -4965,7 +5215,11 @@ pub(crate) struct Queue {
     #[pin]
     pending_kick: Mutex<Option<PendingKick>>,
     out_fence: core::sync::atomic::AtomicPtr<core::ffi::c_void>,
+    /// Held by a KICK or a backlog publication from before it checks its pools until it has
+    /// published: no G17P compute or render pool of this queue is vacated meanwhile.
     g17p_comp_pool_claimed: AtomicU32,
+    /// In `Firmware::g17p_rend_pool_owners`; set and cleared under that list's lock.
+    g17p_rend_pool_listed: AtomicBool,
     #[pin]
     inner: Mutex<QueueInner>,
 }
@@ -5951,6 +6205,7 @@ impl Queue {
                 pending_kick <- new_mutex!(None),
                 out_fence: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 g17p_comp_pool_claimed: AtomicU32::new(0),
+                g17p_rend_pool_listed: AtomicBool::new(false),
                 inner <- new_mutex!(QueueInner {
                     cons_bytes: 0, classic_comp: None, sksm_compute: None, sksm_siblings,
                     comp_order: [0; COMPUTE_CHANNELS_MAX],
@@ -7512,6 +7767,7 @@ impl Queue {
         let pass_seq = (kick_ts & 0xff) as u8;
         sr.submitted = sr.submitted.wrapping_add(1);
         sr.plan_pool_used = true;
+        sr.pool_last_pub_ns = fence::now_ns();
         let wn_off = 0x4000 + wn_idx * 0x100;
         let kick_record_va = sr.ctx.va() + wn_off as u64;
         let desc_off = rslot * SKSM_RENDER_DESC_STRIDE;
@@ -9040,7 +9296,9 @@ impl Queue {
                                 if !sr.plan_pool_holds(&need) { return Err(ENOMEM); }
                             } else {
                                 let need = self.g17p_render_need()?;
-                                if need > sr.g17p_pool_blocks() { return Err(ENOMEM); }
+                                if need > sr.g17p_pool_blocks() || !sr.g17p_pool_present() {
+                                    return Err(ENOMEM);
+                                }
                             }
                             match self.install_m5_render(
                                 sr, &rend_slot, prep_rgen, wait_ms, ring_prod.is_some(), &mut db,
@@ -10416,6 +10674,7 @@ impl Queue {
                     g17p_rend_blocks,
                 )?;
             }
+            if self.fw.is_g17p() { self.list_g17p_render_pools(); }
         }
         Ok(prepared_ts)
     }
@@ -10578,9 +10837,9 @@ impl Queue {
             let obj = match GrownObj::new_g17p_pool(ddev, &self.fw, &self.vm, bytes) {
                 Ok(obj) => obj,
                 Err(e) if e == ENOSPC => {
-                    let freed = vacate_idle_open_g17p_compute_pools(
-                        &self.fw, Some(core::ptr::from_ref(self)), false,
-                    ).0;
+                    let me = Some(core::ptr::from_ref(self));
+                    let freed = vacate_idle_open_g17p_compute_pools(&self.fw, me, false).0
+                        + vacate_idle_open_g17p_render_pools(&self.fw, me, false).0;
                     if freed > 0 {
                         GrownObj::new_g17p_pool(ddev, &self.fw, &self.vm, bytes)?
                     } else {
@@ -10676,6 +10935,49 @@ impl Queue {
     fn unclaim_g17p_comp_pool(&self) {
         let me = core::ptr::from_ref(self);
         self.fw.g17p_comp_pool_owners().lock().retain(|o| !core::ptr::eq(o.0, me));
+    }
+    /// List this queue for `vacate_idle_open_g17p_render_pools` once a KICK has checked its
+    /// render pools, under its pool claim: a vacate that unlisted it ran before that check, so
+    /// this sees it unlisted.
+    fn list_g17p_render_pools(&self) {
+        if self.g17p_rend_pool_listed.load(Ordering::Acquire) { return; }
+        let me = core::ptr::from_ref(self);
+        let mut owners = self.fw.g17p_rend_pool_owners().lock();
+        if !owners.iter().any(|o| core::ptr::eq(o.0, me))
+            && owners.push_within_capacity(SiblingOwner(me)).is_err() {
+            return;
+        }
+        self.g17p_rend_pool_listed.store(true, Ordering::Release);
+        drop(owners);
+        self.fw.arm_sksm_idle_shrink(Delta::from_nanos(RENDER_OPEN_IDLE_NS as i64));
+    }
+    fn unlist_g17p_render_pools(&self) {
+        let me = core::ptr::from_ref(self);
+        let mut owners = self.fw.g17p_rend_pool_owners().lock();
+        owners.retain(|o| !core::ptr::eq(o.0, me));
+        self.g17p_rend_pool_listed.store(false, Ordering::Release);
+    }
+    /// G17P: give a render graph whose pool was vacated its default pool back before a render
+    /// needs it (`SksmRenderGraph::restore_g17p_pool`). A render that needs more than the default
+    /// grows a pool instead (`prepare_sksm_pool_unlocked`).
+    fn restore_g17p_render_pool_unlocked(
+        &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, pair: usize,
+    ) -> Result {
+        let pool = {
+            let mut g = self.inner.lock();
+            if g.closed != Closed::Open || self.vm.is_faulted() { return Ok(()); }
+            match g.render_graph(pair).ok().and_then(|sr| sr.vacant_g17p_pool()) {
+                Some(pool) => pool,
+                None => return Ok(()),
+            }
+        };
+        let mem = RenderPoolMem::new(ddev, &pool)?;
+        let mut g = self.inner.lock();
+        if g.closed != Closed::Open || self.vm.is_faulted() { return Ok(()); }
+        match g.render_graph(pair) {
+            Ok(sr) => sr.restore_g17p_pool(&self.vm, mem),
+            Err(_) => Ok(()),
+        }
     }
     #[allow(clippy::too_many_arguments)]
     fn prepare_render_pair_unlocked(
@@ -10802,8 +11104,13 @@ impl Queue {
             if let Some(geom) = max_m5_rend {
                 self.prepare_sksm_pool_unlocked(ddev, true, pair, Some(geom), geom.blocks)?;
             }
-        } else if g17p_rend_blocks > 0 {
-            self.prepare_sksm_pool_unlocked(ddev, true, pair, None, g17p_rend_blocks)?;
+        } else {
+            if g17p_rend_blocks <= SKSM_G17P_RENDER_BLOCKS {
+                self.restore_g17p_render_pool_unlocked(ddev, pair)?;
+            }
+            if g17p_rend_blocks > 0 {
+                self.prepare_sksm_pool_unlocked(ddev, true, pair, None, g17p_rend_blocks)?;
+            }
         }
         Ok(())
     }
@@ -11302,6 +11609,7 @@ impl Queue {
         };
         self.cancel_backlog(EIO);
         self.unclaim_g17p_comp_pool();
+        self.unlist_g17p_render_pools();
         let released = self.release_held(held);
         let quarantined = released.quarantined_vm;
         if quarantined { self.vm.note_quarantine(); }
@@ -11321,6 +11629,7 @@ impl PinnedDrop for Queue {
         self.close_backlog();
         self.unclaim_render_sibling();
         self.unclaim_g17p_comp_pool();
+        self.unlist_g17p_render_pools();
         let of = self.out_fence.swap(core::ptr::null_mut(), Ordering::AcqRel);
         // SAFETY: `out_fence` holds only `OutFence::into_raw` pointers, owned by the slot.
         drop(unsafe { shim::OutFence::from_raw(of) });

@@ -3714,6 +3714,8 @@ pub(crate) struct Firmware {
     #[pin]
     g17p_comp_pool_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
     #[pin]
+    g17p_rend_pool_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
+    #[pin]
     sksm_target_arena: Mutex<VaArena>,
     #[pin]
     m5_pool_arena: Mutex<VaArena>,
@@ -4004,6 +4006,7 @@ impl Firmware {
         let backlog_pool = Arc::new(shim::BacklogPool::new()?, GFP_KERNEL)?;
         let render_sibling_owners_init = KVec::with_capacity(SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL)?;
         let g17p_comp_pool_owners_init = KVec::with_capacity(SKSM_COMP_GRAPH_SLOTS, GFP_KERNEL)?;
+        let g17p_rend_pool_owners_init = KVec::with_capacity(SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL)?;
         let fw = Arc::pin_init(
             pin_init!(Self {
                 raw_dev, spec, profile, uat, ledger,
@@ -4129,6 +4132,7 @@ impl Firmware {
                 kill_beside_at: AtomicU64::new(0), sksm_queues: AtomicU32::new(0),
                 render_sibling_owners <- new_mutex!(render_sibling_owners_init),
                 g17p_comp_pool_owners <- new_mutex!(g17p_comp_pool_owners_init),
+                g17p_rend_pool_owners <- new_mutex!(g17p_rend_pool_owners_init),
                 sksm_target_arena <- new_mutex!(VaArena::new(
                     target_arena_start(spec.is_m5_family(), spec.is_g17p_silicon()),
                     target_arena_end(spec.is_m5_family(), spec.is_g17p_silicon()),
@@ -9358,6 +9362,12 @@ impl Firmware {
         &self.g17p_comp_pool_owners
     }
 
+    /// Open G17P queues whose render graphs may hold pools to give back when idle
+    /// (`crate::queue::vacate_idle_open_g17p_render_pools`).
+    pub(crate) fn g17p_rend_pool_owners(&self) -> &Mutex<KVec<crate::queue::SiblingOwner>> {
+        &self.g17p_rend_pool_owners
+    }
+
     pub(crate) fn is_g17p(&self) -> bool {
         !self.spec.is_classic() && !self.spec.is_m5_family()
     }
@@ -9520,6 +9530,9 @@ impl Firmware {
             && !self.shutdown_done.load(Ordering::Acquire) && self.is_healthy() {
             let Some(_gate) = self.try_enter_kick_gate() else { return; };
             if let Some(w) = crate::queue::vacate_idle_open_g17p_compute_pools(self, None, true).1 {
+                next = Some(next.map_or(w, |n| n.min(w)));
+            }
+            if let Some(w) = crate::queue::vacate_idle_open_g17p_render_pools(self, None, true).1 {
                 next = Some(next.map_or(w, |n| n.min(w)));
             }
         }
