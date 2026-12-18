@@ -2053,6 +2053,21 @@ pub(crate) struct PbLayout {
 
 pub(crate) const G17P_PB_GROW_STEP: usize = 10;
 pub(crate) const G17P_PB_GROW_FOUR_CLUSTERS: usize = 32;
+const G17P_NORMAL_MEMORY_SHARE: u64 = 64;
+const G17P_PB_BLOCK_BYTES: u64 = 0x20000;
+
+/// Scale the 128 KiB-block tiler heap normal maximum (`BM+0x80` and automatic pre-render
+/// growth cap) to 1/64 of RAM, clamped to `G17P_PB_NORMAL_BLOCKS..=G17P_PB_BLOCK_SLOTS`.
+pub(crate) const fn g17p_normal_blocks(ram: u64) -> usize {
+    let blocks = ram / G17P_NORMAL_MEMORY_SHARE / G17P_PB_BLOCK_BYTES;
+    if blocks < G17P_PB_NORMAL_BLOCKS as u64 {
+        G17P_PB_NORMAL_BLOCKS
+    } else if blocks > G17P_PB_BLOCK_SLOTS as u64 {
+        G17P_PB_BLOCK_SLOTS
+    } else {
+        blocks as usize
+    }
+}
 
 impl PbLayout {
     pub(crate) const fn new(m5: bool, ram: u64) -> Self {
@@ -2061,14 +2076,15 @@ impl PbLayout {
 
     pub(crate) const fn new_for(m5: bool, ram: u64, four_cluster_g17p: bool) -> Self {
         if !m5 {
+            let normal_blocks = if four_cluster_g17p {
+                G17P_PB_BLOCK_SLOTS
+            } else {
+                g17p_normal_blocks(ram)
+            };
             return Self {
                 m5,
                 slots: G17P_PB_BLOCK_SLOTS,
-                normal_blocks: if four_cluster_g17p {
-                    G17P_PB_BLOCK_SLOTS
-                } else {
-                    G17P_PB_NORMAL_BLOCKS
-                },
+                normal_blocks,
                 grow_step: if four_cluster_g17p {
                     G17P_PB_GROW_FOUR_CLUSTERS
                 } else {
