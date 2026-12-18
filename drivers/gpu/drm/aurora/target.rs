@@ -264,6 +264,23 @@ const _: () = {
     assert!(G17P_POOL_WINDOW[1].end - G17P_POOL_WINDOW[1].start == G17P_POOL_MAX_BYTES);
 };
 
+/// G17P with more than two clusters (T6041): a render graph keeps only its control block (kick
+/// rings and descriptors, under 2 MiB) in its slot of `[0x70_6000_0000, 0x70_6400_0000)`, and
+/// every render pool is grown (`PbLayout::wide_render_pool`), so the rest of the render graphs'
+/// range joins the second pool window. Stock places the four-cluster pools in one 3.19 GiB lower
+/// window (`WIDE_LOWER`, hw/t8140.rs:315); this pair holds about as many.
+pub(crate) const G17P_WIDE_RENDER_CTRL_BASE: u64 = 0x70_6000_0000;
+pub(crate) const G17P_WIDE_RENDER_CTRL_STRIDE: u64 = 0x20_0000;
+pub(crate) const G17P_WIDE_POOL_WINDOW: [core::ops::Range<u64>; 2] = [
+    G17P_POOL_WINDOW[0].start..G17P_POOL_WINDOW[0].end,
+    G17P_WIDE_RENDER_CTRL_BASE + 32 * G17P_WIDE_RENDER_CTRL_STRIDE..G17P_POOL_WINDOW[1].end,
+];
+const _: () = {
+    assert!(G17P_WIDE_RENDER_CTRL_BASE == G17P_POOL_WINDOW[0].end);
+    assert!(G17P_WIDE_POOL_WINDOW[1].start == 0x70_6400_0000);
+    assert!(crate::fw::SKSM_RENDER_GRAPH_SLOTS == 32);
+};
+
 /// First-fit allocator of GPU VA in `[start, end)` for objects the driver places itself: grown
 /// render targets and M5 compute pools. An arena of objects mapped in the firmware's lower
 /// table, which every context shares, is device-wide.
@@ -333,6 +350,12 @@ impl VaArena {
         if let Some(i) = self.used.iter().position(|&(s, _)| s == start) {
             let _ = self.used.remove(i);
         }
+    }
+
+    /// Bytes not allocated.
+    pub(crate) fn free_bytes(&self) -> u64 {
+        let used: u64 = self.used.iter().map(|&(s, e)| e - s).sum();
+        self.bytes().saturating_sub(used)
     }
 
     /// Bytes of the largest free range.

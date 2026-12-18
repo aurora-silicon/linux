@@ -2049,6 +2049,10 @@ pub(crate) struct PbLayout {
     pub(crate) grow_step: usize,
     pub(crate) pages_off: usize,
     pub(crate) page_bytes: usize,
+    /// G17P with more than two clusters (T6041): render graphs have no fixed pool in their
+    /// slot; each grows its USC render pool to the GPU-shape floor
+    /// (`rt::g17p_render_blocks`) from the G17P pool windows before its first render.
+    pub(crate) wide_render_pool: bool,
 }
 
 pub(crate) const G17P_PB_GROW_STEP: usize = 10;
@@ -2076,6 +2080,7 @@ impl PbLayout {
                 },
                 pages_off: G17P_PB_PAGE_LIST,
                 page_bytes: 0x10000,
+                wide_render_pool: false,
             };
         }
         let groups = (ram / 20).div_ceil(M5_GROUP as u64 * 0x80000);
@@ -2094,7 +2099,14 @@ impl PbLayout {
             grow_step: G17P_PB_GROW_STEP,
             pages_off: (0x4000 + slots * 8).next_multiple_of(0x4000),
             page_bytes: (slots * M5_PB_BLOCK_PAGES * 4).next_multiple_of(0x4000),
+            wide_render_pool: false,
         }
+    }
+
+    /// This layout with [`Self::wide_render_pool`] set as `on` says (G17P only).
+    pub(crate) const fn with_wide_render_pool(mut self, on: bool) -> Self {
+        self.wide_render_pool = on && !self.m5;
+        self
     }
 
     pub(crate) const fn bytes(self) -> usize {

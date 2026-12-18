@@ -61,6 +61,10 @@ kernel::module_platform_driver! {
             default: 5000,
             description: "Hardware hang timeout in milliseconds",
         },
+        render_pairs: u8 {
+            default: 0,
+            description: "Render pairs per queue on the 32-core M4 Max (0=auto: two, 1=one)",
+        },
     },
 }
 
@@ -1764,6 +1768,29 @@ mod tests {
             long.through(3, 0) => Through::Newest,
             long.through(4, 0) => Through::At(mk(4, 0, 1004)),
             long.through(n, 1) => Through::Newest);
+        /* Two-pair placement: the newest in-flight render of a pair, and a given-back pair. */
+        let mut two = ok!(RenderLog::new());
+        for (s, p) in [(1, 0), (2, 1), (3, 0), (4, 1)] { two.note(mk(s, p, 100 + s)); }
+        eqs!(two.newest_live(0, 0) => Some(mk(3, 0, 103)),
+            two.newest_live(1, 0) => Some(mk(4, 1, 104)), two.newest_live(0, 3) => None,
+            two.newest_live(1, 3) => Some(mk(4, 1, 104)));
+        two.forget_pair(1);
+        eqs!(two.newest_live(1, 0) => None, two.through(4, 1) => Through::Nothing,
+            two.newest_live(0, 1) => Some(mk(3, 0, 103)));
+        use crate::queue::{
+            g17p_pair_policy, g17p_partial_guard, set_g17p_pair_policy, G17pPairPolicy,
+        };
+        eqs!(g17p_pair_policy() => G17pPairPolicy::Gated, set_g17p_pair_policy(0).is_err() => true,
+            set_g17p_pair_policy(5).is_err() => true);
+        for (v, want, guard) in [(1, G17pPairPolicy::One, true), (3, G17pPairPolicy::Eager, true),
+            (4, G17pPairPolicy::Gated, false), (2, G17pPairPolicy::Gated, true)] {
+            eqs!(set_g17p_pair_policy(v).is_ok() => true, g17p_pair_policy() => want,
+                g17p_partial_guard() => guard);
+        }
+        use crate::queue::wider_prefix;
+        eqs!(wider_prefix(0, 0, 9) => 0, wider_prefix(0, 3, 9) => 3, wider_prefix(4, 0, 9) => 4,
+            wider_prefix(4, 2, 9) => 2, wider_prefix(1, 5, 9) => 1, wider_prefix(9, 2, 9) => 9,
+            wider_prefix(3, 12, 9) => 12);
     }
 
     #[test]
@@ -5216,12 +5243,30 @@ mod tests {
             rp(&[(d, 5, false), (d, 6, false)], d, Some(0), false) => 0);
     }
     #[test]
+    fn test_g17p_sibling_claim_demand() {
+        use queue::{g17p_sibling_demand as dm, g17p_sibling_drop_backoff as bo,
+            g17p_sibling_drop_streak as st, render_depth};
+        let d = render_depth(true, 2);
+        // Prefix-1 renders join a non-full first pair: no claim, burst or not.
+        checks!(!dm((3, 5, true), d, Some(0), || true), dm((d, 5, true), d, Some(0), || false),
+            // Load placement fans out past a backlog of one while sustained.
+            !dm((0, 5, true), d, None, || false), !dm((1, 5, true), d, None, || false),
+            dm((2, 5, true), d, None, || false), !dm((2, 5, false), d, None, || false),
+            // An independent burst spreads at once.
+            dm((1, 5, true), d, None, || true), dm((0, 5, false), d, None, || true));
+        let s = 1_000_000_000u64;
+        eqs!(bo(0) => 4 * s, bo(1) => 8 * s, bo(4) => 64 * s, bo(9) => 64 * s,
+            st(0, 0) => 1, st(3, 63) => 4, st(255, 0) => 255, st(5, 64) => 0);
+    }
+    #[test]
     fn test_render_heavy_run() {
         use fence::render_heavy_run as rhr;
         let heavy = 20_000 * fence::COMMAND_TIMESTAMP_HZ / 1_000_000_000;
         eqs!(rhr(0, 1000, 1000 + heavy - 1) => 0, rhr(0, 0, heavy * 4) => 0,
             rhr(0, 1000, 1000 + heavy) => 1, rhr(1, 2000, 2000 + heavy) => 2,
-            rhr(2, 3000, 3000 + heavy - 1) => 0);
+            rhr(2, 3000, 3000 + heavy - 1) => 1, rhr(4, 1000, 1000 + heavy) => 4,
+            rhr(4, 1000, 1000 + heavy - 1) => 3, rhr(3, 1000, 1000 + heavy - 1) => 2,
+            rhr(4, 9000, 1000) => 0);
         let (slot, mut st) = (stamp_slot!(41), [0u64; 2]);
         let mut recs = [[1000, 1100, 1200, 1000 + heavy]; 2];
         for (r, s) in recs.iter_mut().zip(st.iter_mut()) {
@@ -12056,14 +12101,41 @@ mod tests {
     }
 
     #[test]
+    fn test_g17p_render_pool_give_back() {
+        use queue::{g17p_render_pool_pressure_pick, g17p_wide_render_pools};
+        /* Only the four-cluster 26B123 part places wide render pools in the shared window. */
+        let t6041 = ok!(chip::lookup_by_id(0x6041));
+        eqs!(
+            g17p_wide_render_pools(t6041, 4) => true,
+            g17p_wide_render_pools(t6041, 2) => false
+        );
+        /* Pressure gives back the least recently used pool first, one per placement retry. */
+        eqs!(
+            g17p_render_pool_pressure_pick([(30u64, 'a'), (10, 'b'), (20, 'c')]) => Some('b'),
+            g17p_render_pool_pressure_pick([(5u64, 'a')]) => Some('a'),
+            g17p_render_pool_pressure_pick(core::iter::empty::<(u64, char)>()) => None
+        );
+    }
+
+    #[test]
     fn test_t6041_m4max_v26b123_and_4cluster_features() {
         let spec = ok!(chip::lookup_by_id(0x6041));
         eqs!(
             spec.gpu_gen => 16,
             spec.gpu_variant => 'C' as u32,
             spec.hal_gen => 200,
-            spec.render_pairs() => 1,
             spec.max_tile_buffer_bytes => 49152
+        );
+        /* Two render pairs on the 32-core four-cluster part only (stock multi_pair_render on
+         * BUILD_26B123_32CORE), one with render_pairs=1, on the 40-core part and on T6040. */
+        let t6040 = ok!(chip::lookup_by_id(0x6040));
+        eqs!(
+            chip::g17p_render_pairs_for(spec, 4, 32, 0) => 2,
+            chip::g17p_render_pairs_for(spec, 4, 32, 2) => 2,
+            chip::g17p_render_pairs_for(spec, 4, 32, 1) => 1,
+            chip::g17p_render_pairs_for(spec, 4, 40, 0) => 1,
+            chip::g17p_render_pairs_for(spec, 2, 16, 0) => 1,
+            chip::g17p_render_pairs_for(t6040, 2, 20, 0) => 1
         );
         checks!(
             spec.is_sksm_v26b123(),
@@ -12150,6 +12222,28 @@ mod tests {
             pb4.grow_step => cmd::G17P_PB_GROW_FOUR_CLUSTERS,
             tvb4.firmware_step(48) => 32
         );
+        /* Both render pairs of every queue have a graph slot: the 32 wide-pool control blocks
+         * (kick rings and 32 descriptor slots each) stay disjoint, below the second pool window. */
+        let wide = pb4.with_wide_render_pool(true);
+        let mut ctrl = KVec::new();
+        for pair in 0..crate::fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
+            let lay = queue::SksmRenderLayout::new_for_compact_hal(wide, true, true, false, pair);
+            eqs!(lay.slots() => queue::render_depth(false, 2));
+            for obj in [
+                queue::RendObj::TaKickRing, queue::RendObj::FsKickRing, queue::RendObj::Descriptors,
+            ] {
+                let (va, sz) = lay.range(obj);
+                checks!(
+                    va >= target::G17P_WIDE_RENDER_CTRL_BASE,
+                    va + sz <= target::G17P_WIDE_POOL_WINDOW[1].start
+                );
+                ok!(ctrl.push((va, sz), GFP_KERNEL));
+            }
+            eqs!(lay.range(queue::RendObj::Pool) => (0, 0));
+        }
+        assert_disjoint_aligned(&ctrl);
+        /* Each G17P render pair's graph has a pool of its own: no extra scratch per pair. */
+        eqs!(ok!(queue::g17p_pool_pairs(spec)) => 1);
     }
 
     #[test]

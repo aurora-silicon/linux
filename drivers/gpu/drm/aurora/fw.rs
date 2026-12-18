@@ -31,7 +31,7 @@ use crate::regs;
 use crate::shim::{self, AppleMbox, IoRegion};
 use crate::t6040_v26b123 as v26;
 use crate::target::{
-    target_arena_end, target_arena_start, tvb, VaArena, G17P_POOL_WINDOW, M5_POOL_ARENA_START,
+    target_arena_end, target_arena_start, tvb, VaArena, M5_POOL_ARENA_START,
 };
 use crate::uat::{
     Uat, PTE_FW_CACHED_RW, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW,
@@ -325,6 +325,10 @@ pub(crate) fn pick_qid(
 }
 
 pub(crate) const SKSM_RENDER_GRAPH_SLOTS: usize = SKSM_COMP_GRAPH_SLOTS;
+/// Open SKSM queues a G17P device takes. A queue holds a compute QID and a render graph only
+/// while it uses them: an idle client's are parked (`queue::park_idle_queue`) when another
+/// client needs one, so more clients than slots can stay open.
+pub(crate) const SKSM_QUEUE_LIMIT: usize = 3 * SKSM_COMP_GRAPH_SLOTS;
 
 const SKSM_LOW_RENDER_PAIRS: u32 = SKSM_COMP_QID_BASE / 2;
 
@@ -1890,6 +1894,13 @@ pub(crate) struct FwCachedStats {
     pub(crate) qrec_reused: u64,
     pub(crate) qrec_uncached: u64,
     pub(crate) qrec_retained: usize,
+    pub(crate) render_pool_installed: u64,
+    pub(crate) render_pool_idle_vacated: u64,
+    pub(crate) render_pool_pressure_vacated: u64,
+    pub(crate) queue_parked_render: u64,
+    pub(crate) queue_parked_qid: u64,
+    pub(crate) queue_park_timeout: u64,
+    pub(crate) render_pool_pressure_timeout: u64,
 }
 
 impl FwCachedStats {
@@ -2065,6 +2076,30 @@ impl FwPoolInner {
 
 struct CachedPoolView(Arc<FwPool>);
 
+/// debugfs `drm-aurora/render_pairs`: how G17P queues of a GPU with two render pairs per queue
+/// use the second one ([`crate::queue::G17pPairPolicy`]): 1 one pair, 2 gated (default), 3 as
+/// the first two-pair version, 4 gated with fragment-only cross-pair fragment prefixes
+/// ([`crate::queue::g17p_partial_guard`]). Applies from the next render of every queue, so an A/B
+/// needs no reboot; it changes nothing where probe chose one pair.
+struct RenderPairsKnob;
+
+impl kernel::debugfs::Writer for RenderPairsKnob {
+    fn write(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
+        writeln!(f, "{}", crate::queue::g17p_pair_policy_raw())
+    }
+}
+
+impl kernel::debugfs::Reader for RenderPairsKnob {
+    fn read_from_slice(&self, reader: &mut kernel::uaccess::UserSliceReader) -> Result {
+        let mut buf = [0u8; 4];
+        let n = reader.len();
+        if n == 0 || n > buf.len() { return Err(EINVAL); }
+        reader.read_slice(&mut buf[..n])?;
+        let s = core::str::from_utf8(&buf[..n]).map_err(|_| EINVAL)?;
+        crate::queue::set_g17p_pair_policy(s.trim().parse::<u8>().map_err(|_| EINVAL)?)
+    }
+}
+
 impl kernel::debugfs::Writer for CachedPoolView {
     fn write(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
         let s = self.0.inner.lock().stats;
@@ -2076,7 +2111,17 @@ impl kernel::debugfs::Writer for CachedPoolView {
             ("desc_retained", s.desc_retained as u64), ("qrec_fresh", s.qrec_fresh),
             ("qrec_reused", s.qrec_reused), ("qrec_uncached", s.qrec_uncached),
             ("qrec_retained", s.qrec_retained as u64),
+            ("render_pool_installed", s.render_pool_installed),
+            ("render_pool_idle_vacated", s.render_pool_idle_vacated),
+            ("render_pool_pressure_vacated", s.render_pool_pressure_vacated),
+            ("queue_parked_render", s.queue_parked_render),
+            ("queue_parked_qid", s.queue_parked_qid),
+            ("queue_park_timeout", s.queue_park_timeout),
+            ("render_pool_pressure_timeout", s.render_pool_pressure_timeout),
         ] {
+            writeln!(f, "{}={}", k, v)?;
+        }
+        for (k, v) in crate::queue::G17P_PAIR_STATS.rows() {
             writeln!(f, "{}={}", k, v)?;
         }
         Ok(())
@@ -3545,6 +3590,8 @@ pub(crate) struct Firmware {
     ledger: Arc<crate::gem::Ledger>,
     #[pin]
     _cached_pool: kernel::debugfs::File<CachedPoolView>,
+    #[pin]
+    _render_pairs: kernel::debugfs::File<RenderPairsKnob>,
     pool: Arc<FwPool>,
     _sgx: IoRegion,
     _asc: IoRegion,
@@ -3717,11 +3764,25 @@ pub(crate) struct Firmware {
     #[pin]
     held_kills: Mutex<KVec<HeldKill>>,
     kill_beside_at: AtomicU64,
+    /// When a G17P pool placement last found the pool window full (`timer_ns`, 0: never).
+    g17p_pool_pressure_ns: AtomicU64,
     sksm_queues: AtomicU32,
     #[pin]
     render_sibling_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
     #[pin]
     g17p_comp_pool_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
+    /// Open queues holding a wide G17P render pool (T6041,
+    /// `queue::vacate_open_g17p_render_pools`).
+    #[pin]
+    g17p_render_pool_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
+    /// Open G17P queues, whose idle render graph or compute QID another client may park
+    /// (`queue::park_idle_queue`).
+    #[pin]
+    sksm_park_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
+    /// Held by the client that parks an idle queue's graph or QID until its own checkout took
+    /// what it freed (`Queue::park_retry`), so another waiting client does not take it first.
+    #[pin]
+    sksm_park_turn: Mutex<()>,
     #[pin]
     sksm_target_arena: Mutex<VaArena>,
     #[pin]
@@ -4012,11 +4073,14 @@ impl Firmware {
         let backlog_util_min = backlog_cpu_util_min(max_non_top_cap, top_cap);
         let backlog_pool = Arc::new(shim::BacklogPool::new()?, GFP_KERNEL)?;
         let render_sibling_owners_init = KVec::with_capacity(SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL)?;
-        let g17p_comp_pool_owners_init = KVec::with_capacity(SKSM_COMP_GRAPH_SLOTS, GFP_KERNEL)?;
+        let g17p_comp_pool_owners_init = KVec::with_capacity(SKSM_QUEUE_LIMIT, GFP_KERNEL)?;
+        let g17p_render_pool_owners_init = KVec::with_capacity(SKSM_QUEUE_LIMIT, GFP_KERNEL)?;
+        let sksm_park_owners_init = KVec::with_capacity(SKSM_QUEUE_LIMIT, GFP_KERNEL)?;
         let fw = Arc::pin_init(
             pin_init!(Self {
                 raw_dev, spec, profile, uat, ledger,
                 _cached_pool <- directory.read_only_file(c"cached_pool", view),
+                _render_pairs <- directory.read_write_file(c"render_pairs", RenderPairsKnob),
                 pool, _sgx: sgx, _asc: asc, sgx_phys, sgx_base, sgx_size, asc_base, asc_size,
                 mbox_pri, mbox_sec, rtk_pri: AtomicU64::new(0), rtk_sec: AtomicU64::new(0),
                 rtk_users: AtomicU32::new(0), cookie_pri: AtomicU64::new(0),
@@ -4135,9 +4199,13 @@ impl Firmware {
                 quarantined_sksm_render <- new_mutex!([const { None }; SKSM_RENDER_GRAPH_SLOTS]),
                 sksm_quarantine_waiting: QuarantineWaiting::new(),
                 held_kills <- new_mutex!(KVec::new()),
-                kill_beside_at: AtomicU64::new(0), sksm_queues: AtomicU32::new(0),
+                kill_beside_at: AtomicU64::new(0), g17p_pool_pressure_ns: AtomicU64::new(0),
+                sksm_queues: AtomicU32::new(0),
                 render_sibling_owners <- new_mutex!(render_sibling_owners_init),
                 g17p_comp_pool_owners <- new_mutex!(g17p_comp_pool_owners_init),
+                g17p_render_pool_owners <- new_mutex!(g17p_render_pool_owners_init),
+                sksm_park_owners <- new_mutex!(sksm_park_owners_init),
+                sksm_park_turn <- new_mutex!(()),
                 sksm_target_arena <- new_mutex!(VaArena::new(
                     target_arena_start(spec.is_m5_family(), spec.is_g17p_silicon()),
                     target_arena_end(spec.is_m5_family(), spec.is_g17p_silicon()),
@@ -4147,7 +4215,8 @@ impl Firmware {
                 } else if spec.is_classic_or_tier3() {
                     VaArena::new(0, 0)
                 } else {
-                    VaArena::new(G17P_POOL_WINDOW[0].start, G17P_POOL_WINDOW[0].end)
+                    let w = crate::queue::g17p_pool_window(spec, topo.num_clusters_total);
+                    VaArena::new(w[0].start, w[0].end)
                 }),
                 sksm_render_pool_arena <- new_mutex!(if spec.is_m5_family() {
                     VaArena::new(
@@ -4157,7 +4226,8 @@ impl Firmware {
                 } else if spec.is_classic_or_tier3() {
                     VaArena::new(0, 0)
                 } else {
-                    VaArena::new(G17P_POOL_WINDOW[1].start, G17P_POOL_WINDOW[1].end)
+                    let w = crate::queue::g17p_pool_window(spec, topo.num_clusters_total);
+                    VaArena::new(w[1].start, w[1].end)
                 }),
                 sksm_tvb_queue <- new_spinlock_irq!(TvbGrowQueue::new()),
                 classic_tx <- new_mutex!(ClassicTxState {
@@ -9360,6 +9430,12 @@ impl Firmware {
         Ok((id, pool.graphs.take(id as usize)))
     }
 
+    /// Every render graph slot is checked out (by a queue or the quarantine).
+    pub(crate) fn sksm_render_slots_full(&self) -> bool {
+        let all = u32::MAX >> (u32::BITS - SKSM_RENDER_GRAPH_SLOTS as u32);
+        self.sksm_render_graphs.lock().in_use & all == all
+    }
+
     pub(crate) fn note_sksm_queue(&self, open: bool) {
         if open {
             self.sksm_queues.fetch_add(1, Ordering::Relaxed);
@@ -9372,6 +9448,58 @@ impl Firmware {
 
     pub(crate) fn g17p_comp_pool_owners(&self) -> &Mutex<KVec<crate::queue::SiblingOwner>> {
         &self.g17p_comp_pool_owners
+    }
+
+    pub(crate) fn g17p_render_pool_owners(&self) -> &Mutex<KVec<crate::queue::SiblingOwner>> {
+        &self.g17p_render_pool_owners
+    }
+
+    pub(crate) fn sksm_park_owners(&self) -> &Mutex<KVec<crate::queue::SiblingOwner>> {
+        &self.sksm_park_owners
+    }
+
+    pub(crate) fn sksm_park_turn(&self) -> &Mutex<()> { &self.sksm_park_turn }
+
+    pub(crate) fn sksm_queue_count(&self) -> usize {
+        self.sksm_queues.load(Ordering::Relaxed) as usize
+    }
+
+    /// Counts a G17P pool placement that found no render pool to give back before its deadline
+    /// (debugfs `cached_pool`).
+    pub(crate) fn note_render_pool_pressure_timeout(&self) {
+        self.pool.inner.lock().stats.render_pool_pressure_timeout += 1;
+    }
+
+    /// Counts a checkout that found nothing to park before its deadline (debugfs `cached_pool`).
+    pub(crate) fn note_queue_park_timeout(&self) {
+        self.pool.inner.lock().stats.queue_park_timeout += 1;
+    }
+
+    /// Counts an idle client's render graph or compute QID parked for another client (debugfs
+    /// `cached_pool`).
+    pub(crate) fn note_queue_parked(&self, render: bool) {
+        let mut pool = self.pool.inner.lock();
+        if render {
+            pool.stats.queue_parked_render += 1;
+        } else {
+            pool.stats.queue_parked_qid += 1;
+        }
+    }
+
+    /// Counts a wide render pool installed for an open client (debugfs `cached_pool`).
+    pub(crate) fn note_render_pool_installed(&self) {
+        self.pool.inner.lock().stats.render_pool_installed += 1;
+    }
+
+    /// Counts wide render pools given back by the idle pass or under VA pressure (debugfs
+    /// `cached_pool`).
+    pub(crate) fn note_render_pools_vacated(&self, n: usize, idle: bool) {
+        let mut pool = self.pool.inner.lock();
+        if idle {
+            pool.stats.render_pool_idle_vacated += n as u64;
+        } else {
+            pool.stats.render_pool_pressure_vacated += n as u64;
+        }
     }
 
     pub(crate) fn is_g17p(&self) -> bool {
@@ -9409,6 +9537,27 @@ impl Firmware {
             return Ok(Some(va));
         }
         self.sksm_render_pool_arena.lock().try_alloc(bytes, PAGE_SIZE as u64)
+    }
+
+    /// Free bytes, and the largest free range, of the G17P pool window (both of its ranges).
+    pub(crate) fn g17p_pool_room(&self) -> (u64, u64) {
+        let (f0, l0) = { let a = self.m5_pool_arena.lock(); (a.free_bytes(), a.largest_free()) };
+        let (f1, l1) = {
+            let a = self.sksm_render_pool_arena.lock();
+            (a.free_bytes(), a.largest_free())
+        };
+        (f0 + f1, l0.max(l1))
+    }
+
+    /// A G17P pool placement found the pool window full.
+    pub(crate) fn note_g17p_pool_pressure(&self) {
+        self.g17p_pool_pressure_ns.store(crate::shim::timer_ns(), Ordering::Relaxed);
+    }
+
+    /// Whether a G17P pool placement found the pool window full in the last two seconds.
+    pub(crate) fn g17p_pool_pressure_recent(&self) -> bool {
+        let at = self.g17p_pool_pressure_ns.load(Ordering::Relaxed);
+        at != 0 && crate::shim::timer_ns().saturating_sub(at) < 2_000_000_000
     }
 
     pub(crate) fn free_g17p_pool_va(&self, gva: u64) {
@@ -9536,6 +9685,9 @@ impl Firmware {
             && !self.shutdown_done.load(Ordering::Acquire) && self.is_healthy() {
             let Some(_gate) = self.try_enter_kick_gate() else { return; };
             if let Some(w) = crate::queue::vacate_idle_open_g17p_compute_pools(self, None, true).1 {
+                next = Some(next.map_or(w, |n| n.min(w)));
+            }
+            if let Some(w) = crate::queue::vacate_open_g17p_render_pools(self, None, true).1 {
                 next = Some(next.map_or(w, |n| n.min(w)));
             }
         }

@@ -853,11 +853,18 @@ pub(crate) fn heavy_run(run: u8, start: u64, end: u64) -> u8 {
 
 const RENDER_SIBLING_EXECUTION_TICKS: u64 = 20_000 * COMMAND_TIMESTAMP_HZ / 1_000_000_000;
 
+/// Folds a retired render's execution `[start, end]` into its pair's run of heavy renders with
+/// the hysteresis of [`heavy_run`] (asahi 1330dcd8): a heavy render (>= 20 us) counts up to
+/// `SIBLING_SUSTAINED_KICKS * 2`, a short one counts down by one, so that an isolated clear or
+/// blit between heavy renders keeps a two-pair queue fanning out; a missing or backwards
+/// timestamp resets the run.
 pub(crate) fn render_heavy_run(run: u8, start: u64, end: u64) -> u8 {
-    if start == 0 || end.saturating_sub(start) < RENDER_SIBLING_EXECUTION_TICKS {
+    if start == 0 || end < start {
         0
+    } else if end - start >= RENDER_SIBLING_EXECUTION_TICKS {
+        run.saturating_add(1).min(SIBLING_SUSTAINED_KICKS * 2)
     } else {
-        run.saturating_add(1)
+        run.saturating_sub(1)
     }
 }
 
