@@ -20,40 +20,50 @@ static const struct regmap_config apple_spmi_regmap_config = {
 	.max_register	= 0xffff,
 };
 
-#define MAVERICK_ID_SIZE	10
+#define APPLE_SPMI_PMIC_ID_SIZE	10
 
-static int apple_spmi_maverick_id_read(void *priv, unsigned int offset,
-				       void *val, size_t bytes)
+static bool apple_spmi_pmic_id_only(const struct device_node *np)
+{
+	return (of_device_is_compatible(np, "apple,maverick-pmic") ||
+		of_device_is_compatible(np, "apple,simetra-pmic")) &&
+	       of_property_read_bool(np, "read-only") && !of_get_child_count(np);
+}
+
+static int apple_spmi_pmic_id_read(void *priv, unsigned int offset,
+				   void *val, size_t bytes)
 {
 	/* Kernel callers can bypass the size of the sysfs file. */
-	if (!bytes || offset >= MAVERICK_ID_SIZE || bytes > MAVERICK_ID_SIZE - offset)
+	if (!bytes || offset >= APPLE_SPMI_PMIC_ID_SIZE ||
+	    bytes > APPLE_SPMI_PMIC_ID_SIZE - offset)
 		return -EINVAL;
 
 	return spmi_ext_register_read(priv, offset, val, bytes);
 }
 
 /*
- * The auxiliary Maverick can report parity errors on a linear register
- * dump. Expose only its identity block, in one extended SPMI read. Avoid
- * creating a second, unrestricted view through regmap debugfs.
+ * Auxiliary Maverick and Simetra PMICs can report parity errors on a linear
+ * register dump. Expose only their 10-byte identity block (ADT info-id =
+ * <0x0 0xa>) in one extended SPMI read. Avoid creating a second, unrestricted
+ * view through regmap debugfs.
  */
-static int apple_spmi_maverick_id_register(struct spmi_device *sdev)
+static struct nvmem_device *apple_spmi_pmic_id_register(struct device *dev,
+							struct spmi_device *sdev)
 {
 	struct nvmem_config cfg = {
-		.dev = &sdev->dev,
+		.dev = dev,
 		.name = "spmi_nvmem",
 		.id = NVMEM_DEVID_AUTO,
 		.word_size = 1,
 		.stride = 1,
-		.size = MAVERICK_ID_SIZE,
+		.size = APPLE_SPMI_PMIC_ID_SIZE,
 		.root_only = true,
 		.read_only = true,
 		.sysfs_read_only = true,
-		.reg_read = apple_spmi_maverick_id_read,
+		.reg_read = apple_spmi_pmic_id_read,
 		.priv = sdev,
 	};
 
-	return PTR_ERR_OR_ZERO(devm_nvmem_register(&sdev->dev, &cfg));
+	return devm_nvmem_register(dev, &cfg);
 }
 
 static int apple_spmi_nvmem_read(void *priv, unsigned int offset, void *val,
@@ -104,12 +114,12 @@ static int apple_spmi_nvmem_probe(struct spmi_device *sdev)
 	int ret;
 
 	/* Primary PMICs have a cell layout and platform consumers. */
-	if (of_device_is_compatible(np, "apple,maverick-pmic") &&
-	    of_property_read_bool(np, "read-only") && !of_get_child_count(np)) {
-		ret = apple_spmi_maverick_id_register(sdev);
-		if (!ret)
-			device_enable_async_suspend(&sdev->dev);
-		return ret;
+	if (apple_spmi_pmic_id_only(np)) {
+		provider = apple_spmi_pmic_id_register(&sdev->dev, sdev);
+		if (IS_ERR(provider))
+			return PTR_ERR(provider);
+		device_enable_async_suspend(&sdev->dev);
+		return 0;
 	}
 
 	regmap = devm_regmap_init_spmi_ext(sdev, &apple_spmi_regmap_config);
