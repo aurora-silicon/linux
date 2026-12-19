@@ -3,21 +3,22 @@
 //! System sleep: the firmware goes idle, its domain goes off, and it restarts warm.
 //!
 //! The firmware isn't initialized again. It keeps its rings and state in DRAM, so a restart is
-//! the RTKit handshake. That only works after a real wake: iBoot's last wake program reprograms
-//! the GPU's tables with the domain on and leaves it off, and after a stop with no sleep the
-//! firmware doesn't answer the handshake.
+//! the RTKit handshake. A commit-time stop needs a real wake: iBoot's last wake program
+//! reprograms the GPU's tables with the domain on and leaves it off, and after a stop with no
+//! sleep the firmware doesn't answer the handshake.
 //!
 //! So `.prepare` only drains and closes publication, and the stop is left to the sleep's commit,
 //! which runs it with interrupts off and every refusal behind it. A sleep refused before then
 //! finds the firmware never stopped. The order is G17's, which macOS's power words on T8132
 //! agree with. The configured stop determines when the PMP vote is withdrawn.
 //!
-//! Only a real wake restarts the firmware. A sleep refused after a stop leaves it stopped and
-//! publication closed until the next real sleep, with the domain on.
+//! Only a real wake restarts firmware stopped at commit. A sleep refused after that stop leaves
+//! it stopped and publication closed until the next real sleep, with the domain on.
 //!
 //! G15C saves SRAM and withdraws its PMP request in `.prepare` while the provider can
 //! acknowledge. Cancellation discards the snapshot and reasserts the request. A real wake
-//! restores SRAM before RUN. G15S still stops in `.prepare`.
+//! restores SRAM before RUN. G15S stops in `.prepare` and restores SRAM before restarting on
+//! either a real wake or a refusal, keeping its firmware session and client VMs intact.
 
 use core::sync::atomic::Ordering;
 
@@ -490,10 +491,12 @@ impl Gpu {
         }
         self.shared.sleep_dark_held.store(false, Ordering::Release);
         let woken = real || was_dark;
-        if !woken && self.shared.sleep_hold() {
+        // A prepare-time stop has saved the firmware SRAM: undo it even if another device
+        // refused the sleep. Keep publication closed until the warm restart has finished.
+        if !woken && !held && self.shared.sleep_hold() {
             return;
         }
-        let restore_sram = woken
+        let restore_sram = (woken || held)
             && (was_dark || stopped == Some(true) || (stopped.is_none() && held))
             && self.cfg.sleep_sram.is_some();
         let _ = self.shared.sleep_up(held, restore_sram);

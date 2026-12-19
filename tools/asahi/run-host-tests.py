@@ -75,6 +75,8 @@ ASAHI_TESTS = {
         '--mutation', ['flip-on-encode', 'no-publish-flip'], out()),
     'g16-restart-budget-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ('ignore-charged', 'short-circuit-charge'), out()),
+    'g16-sleep-tests.py': [(out(), PASS)] + mutations(
+        '--mutation', ('hold-refused', 'skip-refused-sram'), out()),
     'g16-stats-tests.py': [([], PASS)] + mutations(
         '--mutation', ('drop-t8132-protocol', 'drop-t6030-protocol',
                        'set-t6030-powered-638',
