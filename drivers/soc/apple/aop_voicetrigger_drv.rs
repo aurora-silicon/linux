@@ -795,10 +795,11 @@ impl MiscDevice for VtFile {
     type Ptr = KBox<Self>;
 
     fn open(_file: &File, misc: &MiscDeviceRegistration<Self>) -> Result<KBox<Self>> {
-        // SAFETY: Every registration of this type is the `misc` field of a `VtDriver`, which
-        // outlives it.
+        // SAFETY: Every registration of this type is the `misc` field of a `VtDriver`.
+        // `res` is initialized before `misc` is registered and dropped only after
+        // `misc_deregister()` returns.
         let drv = unsafe { &*kernel::container_of!(core::ptr::from_ref(misc), VtDriver, misc) };
-        let file = KBox::new(VtFile { vt: drv.vt.clone() }, GFP_KERNEL)?;
+        let file = KBox::new(VtFile { vt: drv.res.vt.clone() }, GFP_KERNEL)?;
         let vt = &file.vt;
         if vt.open.cmpxchg(false, true, Acquire).is_err() {
             return Err(EBUSY);
@@ -921,17 +922,15 @@ impl MiscDevice for VtFile {
     }
 }
 
-#[pin_data(PinnedDrop)]
-struct VtDriver {
-    /// Declared first so that it is dropped first: once deregistered, no open() can reach `vt`.
-    #[pin]
-    misc: MiscDeviceRegistration<VtFile>,
+/// Driver-owned resources torn down only after `misc` has deregistered.
+struct VtResources {
     vt: Arc<VoiceTrigger>,
+    listener_added: bool,
+    wakeup_inited: bool,
 }
 
-#[pinned_drop]
-impl PinnedDrop for VtDriver {
-    fn drop(self: Pin<&mut Self>) {
+impl Drop for VtResources {
+    fn drop(&mut self) {
         // The file may stay open past the unbind; it only finds the device gone.
         let vt = &self.vt;
         {
@@ -941,12 +940,25 @@ impl PinnedDrop for VtDriver {
         }
         vt.privacy.shutdown();
         vt.workqueue.drain();
-        vt.aop.remove_report_listener(&vt.service, SUBTYPE_TRIGGER);
-        // SAFETY: `vt.dev` is a valid device, held by the reference.
-        unsafe { bindings::device_init_wakeup(vt.dev.as_raw(), false) };
+        if self.listener_added {
+            vt.aop.remove_report_listener(&vt.service, SUBTYPE_TRIGGER);
+        }
+        if self.wakeup_inited {
+            // SAFETY: `vt.dev` is a valid device, held by the reference.
+            unsafe { bindings::device_init_wakeup(vt.dev.as_raw(), false) };
+        }
         vt.queue.lock().gone = true;
         vt.queue_cv.notify_all();
     }
+}
+
+#[pin_data]
+struct VtDriver {
+    /// Declared first with no outer `Drop`/`PinnedDrop`, so Rust drops `misc`
+    /// (`misc_deregister()`) before `VtResources::drop()` runs.
+    #[pin]
+    misc: MiscDeviceRegistration<VtFile>,
+    res: VtResources,
 }
 
 /// # Safety
@@ -957,8 +969,8 @@ unsafe extern "C" fn vt_resume(dev: *mut bindings::device) -> c_int {
     let drv = unsafe { &*bindings::dev_get_drvdata(dev).cast::<VtDriver>() };
     // The AOP, the parent, has resumed. Its calls block, so the engine is set up off the resume
     // path; an item already queued is enough.
-    drv.vt.rearm_needed.store(true, Relaxed);
-    let _ = drv.vt.workqueue.enqueue(drv.vt.clone());
+    drv.res.vt.rearm_needed.store(true, Relaxed);
+    let _ = drv.res.vt.workqueue.enqueue(drv.res.vt.clone());
     0
 }
 
@@ -969,13 +981,17 @@ unsafe extern "C" fn vt_suspend(dev: *mut bindings::device) -> c_int {
     // SAFETY: by this function's contract, drvdata is the `VtDriver` probe made.
     let drv = unsafe { &*bindings::dev_get_drvdata(dev).cast::<VtDriver>() };
     // A sleep does not begin while the engine is being set up after the last resume.
-    drv.vt.workqueue.drain();
+    drv.res.vt.workqueue.drain();
     0
 }
 
 static VT_PM_OPS: bindings::dev_pm_ops = bindings::dev_pm_ops {
     suspend: Some(vt_suspend),
     resume: Some(vt_resume),
+    freeze: Some(vt_suspend),
+    thaw: Some(vt_resume),
+    poweroff: Some(vt_suspend),
+    restore: Some(vt_resume),
     // SAFETY: all-zero is a valid `dev_pm_ops`: no callbacks.
     ..unsafe { core::mem::zeroed() }
 };
@@ -992,7 +1008,7 @@ impl platform::Driver for VtDriver {
         pdev: &'bound platform::Device<Core<'_>>,
         _info: Option<&'bound ()>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
-        let vt = (|| -> Result<Arc<VoiceTrigger>> {
+        let res = (|| -> Result<VtResources> {
             let dev = pdev.as_ref();
             // SAFETY: This binds only to the service device the AOP core registers, by its
             // name, and `pdev` is being probed.
@@ -1046,25 +1062,31 @@ impl platform::Driver for VtDriver {
                 Ok(state) => dev_info!(dev, "engine state {:#010x}\n", state),
                 Err(e) => dev_warn!(dev, "engine state not read: {:?}\n", e),
             }
-            Ok(vt)
+            let mut res = VtResources {
+                vt,
+                listener_added: false,
+                wakeup_inited: false,
+            };
+            res.vt.privacy.init(&res.vt.dev, &res.vt, vt_privacy_revoke_cb)?;
+            res.vt
+                .aop
+                .add_report_listener(res.vt.service, SUBTYPE_TRIGGER, res.vt.clone())?;
+            res.listener_added = true;
+            // A detection wakes the system by default, as on macOS; power/wakeup turns it off.
+            // SAFETY: `res.vt.dev` is the valid device being probed.
+            to_result(unsafe { bindings::device_init_wakeup(res.vt.dev.as_raw(), true) })?;
+            res.wakeup_inited = true;
+            Ok(res)
         })();
 
+        // Initialize `res` first so `/dev/aop-voicetrigger` is only exposed once
+        // privacy, report listener, and wakeup are ready; if `misc` registration
+        // fails, `try_pin_init!` drops `res` cleanly.
         try_pin_init!(VtDriver {
-            vt: vt?,
+            res: res?,
             misc <- MiscDeviceRegistration::register(MiscDeviceOptions {
                 name: c_str!("aop-voicetrigger"),
             }),
-        })
-        // Detections reach the file only once it exists; failing here drops the driver again
-        // (PinnedDrop), which removes the listener if it was added.
-        .pin_chain(|this| {
-            let vt = &this.vt;
-            vt.privacy.init(&vt.dev, vt, vt_privacy_revoke_cb)?;
-            vt.aop
-                .add_report_listener(vt.service, SUBTYPE_TRIGGER, vt.clone())?;
-            // A detection wakes the system by default, as on macOS; power/wakeup turns it off.
-            // SAFETY: `vt.dev` is the valid device being probed.
-            to_result(unsafe { bindings::device_init_wakeup(vt.dev.as_raw(), true) })
         })
     }
 }
@@ -1075,4 +1097,94 @@ module_platform_driver! {
     description: "Apple AOP voice trigger",
     license: "Dual MIT/GPL",
     alias: ["platform:aop_voicetrigger"],
+}
+
+
+#[kunit_tests(apple_aop_voicetrigger)]
+mod tests {
+    use super::*;
+    use core::cell::RefCell;
+
+    struct OrderGuard<'a> {
+        tag: u8,
+        drop_log: &'a RefCell<KVec<u8>>,
+    }
+
+    impl<'a> OrderGuard<'a> {
+        fn new(
+            tag: u8,
+            init_log: &'a RefCell<KVec<u8>>,
+            drop_log: &'a RefCell<KVec<u8>>,
+            fail: bool,
+        ) -> Result<Self> {
+            let _ = init_log.borrow_mut().push(tag, GFP_KERNEL);
+            if fail {
+                return Err(ENOMEM);
+            }
+            Ok(Self { tag, drop_log })
+        }
+    }
+
+    impl Drop for OrderGuard<'_> {
+        fn drop(&mut self) {
+            let _ = self.drop_log.borrow_mut().push(self.tag, GFP_KERNEL);
+        }
+    }
+
+    #[pin_data]
+    struct TwoPhase<'a> {
+        #[pin]
+        misc_like: OrderGuard<'a>,
+        res_like: OrderGuard<'a>,
+    }
+
+    #[test]
+    fn test_pm_ops_covers_sleep_and_hibernation() {
+        assert!(VT_PM_OPS.suspend.is_some());
+        assert!(VT_PM_OPS.resume.is_some());
+        assert!(VT_PM_OPS.freeze.is_some());
+        assert!(VT_PM_OPS.thaw.is_some());
+        assert!(VT_PM_OPS.poweroff.is_some());
+        assert!(VT_PM_OPS.restore.is_some());
+    }
+
+    #[test]
+    fn test_pin_data_init_and_drop_order_without_outer_drop() {
+        let init_log = RefCell::new(KVec::new());
+        let drop_log = RefCell::new(KVec::new());
+        let init_ref = &init_log;
+        let drop_ref = &drop_log;
+        {
+            let drv = KBox::pin_init(
+                try_pin_init!(TwoPhase {
+                    res_like: OrderGuard::new(2, init_ref, drop_ref, false)?,
+                    misc_like: OrderGuard::new(1, init_ref, drop_ref, false)?,
+                }),
+                GFP_KERNEL,
+            );
+            assert!(drv.is_ok());
+        }
+        // `res_like` (2) initializes before `misc_like` (1); on drop,
+        // `misc_like` (1, declared first) drops before `res_like` (2).
+        assert_eq!(init_log.borrow().as_slice(), &[2, 1]);
+        assert_eq!(drop_log.borrow().as_slice(), &[1, 2]);
+    }
+
+    #[test]
+    fn test_pin_data_unwinds_res_when_misc_init_fails() {
+        let init_log = RefCell::new(KVec::new());
+        let drop_log = RefCell::new(KVec::new());
+        let init_ref = &init_log;
+        let drop_ref = &drop_log;
+        let drv = KBox::pin_init(
+            try_pin_init!(TwoPhase {
+                res_like: OrderGuard::new(2, init_ref, drop_ref, false)?,
+                misc_like: OrderGuard::new(1, init_ref, drop_ref, true)?,
+            }),
+            GFP_KERNEL,
+        );
+        assert!(drv.is_err());
+        assert_eq!(init_log.borrow().as_slice(), &[2, 1]);
+        assert_eq!(drop_log.borrow().as_slice(), &[2]);
+    }
 }
