@@ -5,6 +5,7 @@
 #ifndef __ASM_CPU_OPS_H
 #define __ASM_CPU_OPS_H
 
+#include <linux/cpumask.h>
 #include <linux/init.h>
 #include <linux/threads.h>
 #include <linux/types.h>
@@ -72,8 +73,6 @@ struct spin_table_power_ops {
 	int	(*cluster_on)(u64 mpidr);
 };
 
-struct cpumask;
-
 #ifdef CONFIG_HOTPLUG_CPU
 int spin_table_set_power_ops(const struct spin_table_power_ops *ops);
 #ifdef CONFIG_HIBERNATION
@@ -117,7 +116,10 @@ static inline int spin_table_power_off_cpus(const struct cpumask *cpus)
 	return -EOPNOTSUPP;
 }
 
-static inline void spin_table_parked_mask(struct cpumask *dst) {}
+static inline void spin_table_parked_mask(struct cpumask *dst)
+{
+	cpumask_clear(dst);
+}
 
 static inline bool spin_table_cpu_penned(unsigned int cpu)
 {

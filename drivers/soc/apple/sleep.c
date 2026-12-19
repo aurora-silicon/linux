@@ -2674,6 +2674,26 @@ static bool sleep_cpus_tracked_off(struct apple_sleep *s, unsigned int cpu)
 	       spin_table_cpu_tracked_off(cpu);
 }
 
+static void sleep_cpus_parked_mask(struct apple_sleep *s, struct cpumask *dst)
+{
+	if (s->ptmon_s2r)
+		apple_gl2_ptmon_parked_mask(dst);
+	else
+		spin_table_parked_mask(dst);
+}
+
+static bool sleep_cpus_penned(struct apple_sleep *s, unsigned int cpu)
+{
+	/* Only spin-table has a separate hibernation pen outside the image. */
+	return !s->ptmon_s2r && spin_table_cpu_penned(cpu);
+}
+
+static int sleep_cpus_power_off(struct apple_sleep *s, const struct cpumask *cpus)
+{
+	return s->ptmon_s2r ? apple_gl2_ptmon_power_off_cpus(cpus) :
+	       spin_table_power_off_cpus(cpus);
+}
+
 static void sleep_cpus_stop_finished(struct apple_sleep *s)
 {
 	if (s->ptmon_s2r)
@@ -8748,7 +8768,7 @@ static void apple_sleep_end(void)
 		apple_sleep_wdt_end(apple_sleep->wdt);
 	}
 	if (pm_suspend_via_firmware() && apple_sleep->ptmon_s2r)
-		apple_gl2_ptmon_log_resume_summary();
+		apple_gl2_ptmon_log_resume_summary(&sleep_cpus_awake);
 }
 
 /*

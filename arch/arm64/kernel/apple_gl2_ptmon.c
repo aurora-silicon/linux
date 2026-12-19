@@ -1680,10 +1680,10 @@ static void ptmon_cpu_suspend_exit(void)
 	ptmon_record_wake_status(cpu, "boot-cpu resume");
 }
 
-void apple_gl2_ptmon_log_resume_summary(void)
+void apple_gl2_ptmon_log_resume_summary(const struct cpumask *awake)
 {
 	const struct gl2_pt_diag_view *dv = ptmon_diag_view;
-	unsigned int cpu, ok = 0, failed = 0;
+	unsigned int cpu, ok = 0, failed = 0, offline = 0;
 
 	if (!apple_gl2_ptmon_active())
 		return;
@@ -1691,6 +1691,11 @@ void apple_gl2_ptmon_log_resume_summary(void)
 	for_each_present_cpu(cpu) {
 		u64 reset_status = 0;
 
+		if (!cpumask_test_cpu(cpu, awake)) {
+			if (!cpu_online(cpu))
+				offline++;
+			continue;
+		}
 		if (cpu >= GL2_PT_MAX_CPUS)
 			continue;
 		if (apple_gl2_ptmon_has_reset_diag() &&
@@ -1713,7 +1718,10 @@ void apple_gl2_ptmon_log_resume_summary(void)
 		}
 	}
 
-	if (!failed)
+	if (!cpumask_equal(awake, cpu_present_mask))
+		pr_info("resume: %u CPUs re-armed cleanly, %u failed, %u stayed offline (boot wakes=%llu)\n",
+			ok, failed, offline, ptmon_sleep_stats[0].wakes);
+	else if (!failed)
 		pr_info("resume: all %u present CPUs re-armed cleanly (boot wakes=%llu)\n",
 			ok, ptmon_sleep_stats[0].wakes);
 }
@@ -1876,6 +1884,122 @@ bool apple_gl2_ptmon_cpu_tracked_off(unsigned int cpu)
 }
 EXPORT_SYMBOL_GPL(apple_gl2_ptmon_cpu_tracked_off);
 
+void apple_gl2_ptmon_parked_mask(struct cpumask *dst)
+{
+	cpumask_copy(dst, &ptmon_cpus_parked);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ptmon_parked_mask);
+
+static int ptmon_cluster_phase[GL2_PT_MAX_CPUS];
+
+static bool ptmon_cluster_idle(unsigned int cpu)
+{
+	/* Acquire a late stop's mask updates before checking the park. */
+	return smp_load_acquire(&ptmon_cluster_phase[cpu]) == PTMON_IDLE;
+}
+
+static int ptmon_cluster_request(const struct cpumask *cpus, int request, int reply)
+{
+	unsigned int cpu;
+	int us, ret = 0;
+
+	for_each_cpu(cpu, cpus) {
+		/* Publish the power ops before a parked CPU handles its first hold. */
+		smp_store_release(&ptmon_cluster_phase[cpu], request);
+	}
+	dsb(ish);
+	sev();
+
+	for (us = 0; us < PTMON_WAIT_US; us++) {
+		for_each_cpu(cpu, cpus) {
+			/* Acquire the target's mask updates before reporting STOPPED. */
+			int phase = smp_load_acquire(&ptmon_cluster_phase[cpu]);
+
+			if (!ptmon_cluster_replied(phase, reply, &ret))
+				break;
+		}
+		if (cpu >= nr_cpu_ids)
+			return ret;
+		udelay(1);
+	}
+	return -ETIMEDOUT;
+}
+
+/* Called on the parked CPU. Only a successful PREPARE_SLEEP permits STOP. */
+static void ptmon_cluster_hold(unsigned int cpu, u64 mpidr)
+{
+	const struct spin_table_power_ops *ops = READ_ONCE(ptmon_power_ops);
+	int *phase = &ptmon_cluster_phase[cpu];
+	int ret;
+
+	ret = ops->cpu_hold ? ops->cpu_hold(mpidr) : 0;
+	if (!ptmon_cluster_ack_hold(phase, ret))
+		goto restore;
+
+	while (READ_ONCE(*phase) == PTMON_HELD)
+		wfe();
+	if (!ptmon_cluster_claim_stop(phase))
+		goto restore;
+
+	ret = ptmon_cpu_suspend_enter(0);
+	if (!ret) {
+		ops->cpu_stop(mpidr);
+		cpumask_set_cpu(cpu, &ptmon_cpus_off);
+		/* Publish tracked-off before removing the CPU from the park. */
+		smp_wmb();
+		cpumask_clear_cpu(cpu, &ptmon_cpus_parked);
+	}
+
+	if (ptmon_cluster_finish_stop(phase, ret)) {
+		while (READ_ONCE(*phase) == PTMON_STOPPED)
+			wfe();
+		ops->cpu_off(mpidr);
+	}
+restore:
+	if (ops->cpu_restore)
+		ops->cpu_restore(mpidr);
+}
+
+int apple_gl2_ptmon_power_off_cpus(const struct cpumask *cpus)
+{
+	const struct spin_table_power_ops *ops = READ_ONCE(ptmon_power_ops);
+	unsigned int cpu;
+	int ret;
+
+	lockdep_assert_cpus_held();
+
+	if (!ops || !ops->cpu_stop || !ops->cpu_off || !ops->cpu_on ||
+	    !apple_gl2_ptmon_active() || ptmon_abi_version < GL2_PT_ABI_V1_10)
+		return -EOPNOTSUPP;
+	if (cpumask_empty(cpus))
+		return 0;
+
+	for_each_cpu(cpu, cpus) {
+		if (cpu >= GL2_PT_MAX_CPUS || cpu_online(cpu) ||
+		    !ptmon_cluster_idle(cpu) ||
+		    !cpumask_test_cpu(cpu, &ptmon_cpus_parked) ||
+		    cpumask_test_cpu(cpu, &ptmon_cpus_unpark) ||
+		    cpumask_test_cpu(cpu, &ptmon_cpus_off))
+			return -EBUSY;
+	}
+
+	ret = ptmon_cluster_request(cpus, PTMON_HOLD, PTMON_HELD);
+	if (!ret)
+		ret = ptmon_cluster_request(cpus, PTMON_STOP, PTMON_STOPPED);
+
+	/*
+	 * Cancel unclaimed requests and release every committed core, even on
+	 * partial failure. A CPU already in PREPARE_SLEEP owns its slot until
+	 * it publishes whether it needs a reset or can still unpark.
+	 */
+	for_each_cpu(cpu, cpus)
+		ptmon_cluster_release(&ptmon_cluster_phase[cpu]);
+	dsb(ish);
+	sev();
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ptmon_power_off_cpus);
+
 static void ptmon_cpu_hold(unsigned int cpu, u64 mpidr)
 {
 	const struct spin_table_power_ops *ops = READ_ONCE(ptmon_power_ops);
@@ -1943,6 +2067,11 @@ static void ptmon_cpu_ops_die(unsigned int cpu)
 	cpumask_set_cpu(cpu, &ptmon_cpus_parked);
 
 	while (!cpumask_test_cpu(cpu, &ptmon_cpus_unpark)) {
+		/* Pairs with the request publishing the power ops. */
+		if (smp_load_acquire(&ptmon_cluster_phase[cpu]) == PTMON_HOLD) {
+			ptmon_cluster_hold(cpu, mpidr);
+			continue;
+		}
 		if (READ_ONCE(ptmon_hold_requested))
 			ptmon_cpu_hold(cpu, mpidr);
 		wfe();
@@ -1971,8 +2100,13 @@ static int ptmon_cpu_ops_kill(unsigned int cpu)
 		return -ERANGE;
 
 	for (us = 0; us < PTMON_WAIT_US; us += 10) {
-		if (cpumask_test_cpu(cpu, &ptmon_cpus_parked))
+		if (cpumask_test_cpu(cpu, &ptmon_cpus_parked)) {
+			const struct spin_table_power_ops *ops = READ_ONCE(ptmon_power_ops);
+
+			if (ops && ops->cpu_killed)
+				ops->cpu_killed(cpu_logical_map(cpu));
 			return 0;
+		}
 		udelay(10);
 	}
 	return -ETIMEDOUT;
@@ -1998,6 +2132,16 @@ void apple_gl2_ptmon_stop_finished(void) {}
 EXPORT_SYMBOL_GPL(apple_gl2_ptmon_stop_finished);
 bool apple_gl2_ptmon_cpu_tracked_off(unsigned int cpu) { return false; }
 EXPORT_SYMBOL_GPL(apple_gl2_ptmon_cpu_tracked_off);
+void apple_gl2_ptmon_parked_mask(struct cpumask *dst)
+{
+	cpumask_clear(dst);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ptmon_parked_mask);
+int apple_gl2_ptmon_power_off_cpus(const struct cpumask *cpus)
+{
+	return -EOPNOTSUPP;
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ptmon_power_off_cpus);
 #endif /* CONFIG_HOTPLUG_CPU */
 
 static int ptmon_cpu_ops_init(unsigned int cpu)
@@ -2043,6 +2187,9 @@ static int ptmon_cpu_ops_boot(unsigned int cpu)
 		return -EINVAL;
 
 #ifdef CONFIG_HOTPLUG_CPU
+	/* A timed-out cluster stop can still be committing to reset. */
+	if (!ptmon_cluster_idle(cpu))
+		return -EBUSY;
 	if (cpumask_test_cpu(cpu, &ptmon_cpus_parked)) {
 		cpumask_set_cpu(cpu, &ptmon_cpus_unpark);
 		dsb(ish);
@@ -2052,10 +2199,17 @@ static int ptmon_cpu_ops_boot(unsigned int cpu)
 
 	if (cpumask_test_cpu(cpu, &ptmon_cpus_off)) {
 		const struct spin_table_power_ops *ops = READ_ONCE(ptmon_power_ops);
+		u64 mpidr = cpu_logical_map(cpu);
 		int rc;
 
 		if (!ops || !ops->cpu_on)
 			return -EOPNOTSUPP;
+		/* Do not leave a live start request if cluster power-up fails. */
+		if (ops->cluster_on) {
+			rc = ops->cluster_on(mpidr);
+			if (rc)
+				return rc;
+		}
 		ret = apple_gl2_ptmon_call(GL2_PT_OP_SET_CPU_START, cpu,
 					   __pa_symbol(&ptmon_start_reqs[cpu]),
 					   0, 0, 0);
@@ -2063,7 +2217,7 @@ static int ptmon_cpu_ops_boot(unsigned int cpu)
 			ptmon_log_cpu_reset_diag(cpu, "wake SET_CPU_START failed");
 			return (int)ret.rc;
 		}
-		rc = ops->cpu_on(cpu_logical_map(cpu));
+		rc = ops->cpu_on(mpidr);
 		if (rc)
 			return rc;
 		dsb(ish);
@@ -2090,6 +2244,7 @@ static void ptmon_cpu_ops_postboot(void)
 	if (cpumask_test_and_clear_cpu(cpu, &ptmon_cpus_off)) {
 		const struct spin_table_power_ops *ops = READ_ONCE(ptmon_power_ops);
 
+		arm64_impdef_cpu_reset_restore();
 		if (ops && ops->cpu_restore)
 			ops->cpu_restore(read_cpuid_mpidr() & MPIDR_HWID_BITMASK);
 		ptmon_record_wake_status(cpu, "secondary wake");

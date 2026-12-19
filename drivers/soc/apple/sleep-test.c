@@ -2843,6 +2843,107 @@ static void apple_sleep_test_t8103_slp_ddr_policy(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(true, true, 0, false, true));
 }
 
+static void apple_sleep_test_cluster_cpu_backends(struct kunit *test)
+{
+	struct apple_sleep *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	struct cpumask parked;
+	unsigned int backend;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	for (backend = 0; backend < 2; backend++) {
+		/* CPU0 cannot be parked, penned or stopped by either backend. */
+		s->ptmon_s2r = backend;
+		cpumask_setall(&parked);
+		sleep_cpus_parked_mask(s, &parked);
+		KUNIT_EXPECT_FALSE(test, cpumask_test_cpu(0, &parked));
+		KUNIT_EXPECT_FALSE(test, sleep_cpus_penned(s, 0));
+		KUNIT_EXPECT_FALSE(test, sleep_cpus_tracked_off(s, 0));
+		if (s->ptmon_s2r && !apple_gl2_ptmon_active())
+			KUNIT_EXPECT_TRUE(test, cpumask_empty(&parked));
+	}
+}
+
+static void apple_sleep_test_ptmon_refusal(struct kunit *test)
+{
+	int phase = PTMON_HOLD;
+	int error = 0;
+
+	KUNIT_EXPECT_FALSE(test, ptmon_cluster_ack_hold(&phase, -EBUSY));
+	KUNIT_EXPECT_TRUE(test, ptmon_cluster_replied(phase, PTMON_HELD, &error));
+	KUNIT_EXPECT_EQ(test, error, -EBUSY);
+	ptmon_cluster_release(&phase);
+	KUNIT_EXPECT_EQ(test, phase, PTMON_IDLE);
+
+	/* Positive results must never impersonate a successful reply. */
+	phase = PTMON_HOLD;
+	KUNIT_EXPECT_FALSE(test, ptmon_cluster_ack_hold(&phase, PTMON_HELD));
+	KUNIT_EXPECT_EQ(test, phase, -EIO);
+	ptmon_cluster_release(&phase);
+
+	phase = PTMON_STOP;
+	KUNIT_ASSERT_TRUE(test, ptmon_cluster_claim_stop(&phase));
+	KUNIT_EXPECT_FALSE(test, ptmon_cluster_finish_stop(&phase, PTMON_STOPPED));
+	KUNIT_EXPECT_EQ(test, phase, -EIO);
+	ptmon_cluster_release(&phase);
+	KUNIT_EXPECT_EQ(test, phase, PTMON_IDLE);
+}
+
+static void apple_sleep_test_ptmon_partial_stop(struct kunit *test)
+{
+	int first = PTMON_HOLD, second = PTMON_HOLD;
+	int error = 0;
+
+	KUNIT_ASSERT_TRUE(test, ptmon_cluster_ack_hold(&first, 0));
+	KUNIT_ASSERT_TRUE(test, ptmon_cluster_ack_hold(&second, 0));
+	KUNIT_ASSERT_TRUE(test, ptmon_cluster_replied(first, PTMON_HELD, &error));
+	KUNIT_ASSERT_TRUE(test, ptmon_cluster_replied(second, PTMON_HELD, &error));
+	KUNIT_ASSERT_EQ(test, error, 0);
+
+	first = PTMON_STOP;
+	second = PTMON_STOP;
+	KUNIT_ASSERT_TRUE(test, ptmon_cluster_claim_stop(&first));
+	KUNIT_ASSERT_TRUE(test, ptmon_cluster_claim_stop(&second));
+
+	/* PREPARE_SLEEP refused the first CPU while the second was still busy. */
+	KUNIT_EXPECT_FALSE(test, ptmon_cluster_finish_stop(&first, -EPERM));
+	KUNIT_EXPECT_TRUE(test, ptmon_cluster_replied(first, PTMON_STOPPED, &error));
+	KUNIT_EXPECT_FALSE(test, ptmon_cluster_replied(second, PTMON_STOPPED, &error));
+	KUNIT_EXPECT_TRUE(test, ptmon_cluster_finish_stop(&second, 0));
+	KUNIT_EXPECT_TRUE(test, ptmon_cluster_replied(second, PTMON_STOPPED, &error));
+	KUNIT_EXPECT_EQ(test, error, -EPERM);
+	KUNIT_EXPECT_EQ(test, second, PTMON_STOPPED);
+
+	ptmon_cluster_release(&first);
+	ptmon_cluster_release(&second);
+	KUNIT_EXPECT_EQ(test, first, PTMON_IDLE);
+	KUNIT_EXPECT_EQ(test, second, PTMON_IDLE);
+}
+
+static void apple_sleep_test_ptmon_stop_timeout(struct kunit *test)
+{
+	int phase = PTMON_STOP;
+
+	/* Release wins before the target claims the request. */
+	ptmon_cluster_release(&phase);
+	KUNIT_EXPECT_FALSE(test, ptmon_cluster_claim_stop(&phase));
+	KUNIT_EXPECT_EQ(test, phase, PTMON_IDLE);
+
+	/* Once claimed, only the target can publish IDLE, even on refusal. */
+	phase = PTMON_STOP;
+	KUNIT_ASSERT_TRUE(test, ptmon_cluster_claim_stop(&phase));
+	ptmon_cluster_release(&phase);
+	KUNIT_ASSERT_EQ(test, phase, PTMON_RELEASE);
+	KUNIT_EXPECT_FALSE(test, ptmon_cluster_finish_stop(&phase, -EPERM));
+	KUNIT_EXPECT_EQ(test, phase, PTMON_IDLE);
+
+	phase = PTMON_STOP;
+	KUNIT_ASSERT_TRUE(test, ptmon_cluster_claim_stop(&phase));
+	ptmon_cluster_release(&phase);
+	KUNIT_ASSERT_EQ(test, phase, PTMON_RELEASE);
+	KUNIT_EXPECT_TRUE(test, ptmon_cluster_finish_stop(&phase, 0));
+	KUNIT_EXPECT_EQ(test, phase, PTMON_IDLE);
+}
+
 static void apple_sleep_test_t6050_cluster_eligibility(struct kunit *test)
 {
 	struct t6050_cluster_rt pacc = {
@@ -2953,7 +3054,7 @@ static void apple_sleep_test_t6050_cluster_eligibility(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, cpumask_test_cpu(0, &to_stop));
 
 	/*
-	 * All cluster CPUs already in spin_table_cpus_off with none parked ->
+	 * All cluster CPUs already tracked off with none parked ->
 	 * rejected: T6050 requires at least one core to enter deep-WFI since
 	 * cluster power-on before dropping cluster PS.
 	 */
@@ -3903,6 +4004,10 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t8103_ans_fabric),
 	KUNIT_CASE(apple_sleep_test_t8103_slp_ddr_policy),
 	KUNIT_CASE(apple_sleep_test_engine_reset_power),
+	KUNIT_CASE(apple_sleep_test_cluster_cpu_backends),
+	KUNIT_CASE(apple_sleep_test_ptmon_refusal),
+	KUNIT_CASE(apple_sleep_test_ptmon_partial_stop),
+	KUNIT_CASE(apple_sleep_test_ptmon_stop_timeout),
 	KUNIT_CASE(apple_sleep_test_t6050_cluster_eligibility),
 	KUNIT_CASE(apple_sleep_test_t6050_cluster_dvfs),
 	KUNIT_CASE(apple_sleep_test_t6050_cluster_cpm_boot),
