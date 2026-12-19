@@ -1033,6 +1033,10 @@ static const char *ptmon_dma_reason_str(u8 reason)
 		return "hw-locked-claim";
 	case GL2_DMA_INV_REASON_RO_SEALED:
 		return "ro-sealed";
+	case GL2_DMA_INV_REASON_UNMED_MISSING_OAS:
+		return "missing-oas";
+	case GL2_DMA_INV_REASON_RESET_VECTOR:
+		return "reset-vector";
 	default:
 		return "unknown";
 	}
@@ -1075,7 +1079,9 @@ static int ptmon_dma_inv_show(struct seq_file *m, void *v)
 		u8 pps = READ_ONCE(e->pre_ps);
 		u8 pdc = READ_ONCE(e->pd_count);
 		const char *kind = (e->kind == GL2_DMA_INV_KIND_SART) ? "sart" :
-				   (e->kind == GL2_DMA_INV_KIND_NVMMU) ? "nvmmu" : "dart";
+				   (e->kind == GL2_DMA_INV_KIND_NVMMU) ? "nvmmu" :
+				   (e->kind == GL2_DMA_INV_KIND_CPU_RESET) ? "cpu-reset" :
+				   "dart";
 		const char *mode = (st & GL2_DMA_INV_S_UNMEDIATED) ? "unmediated" :
 				   (st & GL2_DMA_INV_S_RO_ONLY) ? "ro-sealed" :
 				   (st & GL2_DMA_INV_S_FAULTED) ? "faulted" :
