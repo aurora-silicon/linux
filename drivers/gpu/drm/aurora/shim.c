@@ -3567,10 +3567,8 @@ static void aurora_clpc_wake_fn(struct work_struct *work)
 	if (!atomic_read(&ctx->dying) && atomic_read(&ctx->active)) {
 		if (ctx->pmgr_tracked && !ctx->pmgr_busy && apple_pmgr_gpu_busy_get() == 0)
 			ctx->pmgr_busy = true;
-		if (ctx->gpu) {
+		if (ctx->gpu)
 			apple_clpc_gpu_set_active(ctx->gpu, true);
-			apple_clpc_gpu_set_busy(ctx->gpu, 1000);
-		}
 	}
 	mutex_unlock(&ctx->lock);
 }
