@@ -1643,6 +1643,8 @@ ASAHI_TESTS = {
                                    'encrypted-extent', 'compressed', 'hole', 'gap', 'no-size-limit',
                                    'no-binding', 'first-calibration', 'no-pairing', 'trust-bytes',
                                    'trust-name', 'no-reseal', 'standalone-fscl'), out()),
+    'amd-radeon-nonposted-remnants-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-radeon-rom-np', 'drop-virt-mm-table-bo-memset'), out()),
     'bar-safe-tests.py': [(out('--output'), PASS)],
 }
 
