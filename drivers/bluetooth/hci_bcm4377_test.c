@@ -1438,6 +1438,147 @@ static void bcm4377_stop_boot_dma_clears_master_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, ctx->pdev->is_busmaster);
 }
 
+struct bcm4377_devres_trace {
+	struct bcm4377_kunit_cfg *cfg;
+	struct pci_dev *pdev;
+	unsigned int count;
+	const char *events[8];
+	bool master_at_event[8];
+};
+
+struct bcm4377_devres_step {
+	struct bcm4377_devres_trace *trace;
+	const char *name;
+};
+
+static void bcm4377_devres_record(void *data)
+{
+	struct bcm4377_devres_step *step = data;
+	struct bcm4377_devres_trace *trace = step->trace;
+
+	if (trace->count < ARRAY_SIZE(trace->events)) {
+		trace->events[trace->count] = step->name;
+		trace->master_at_event[trace->count] =
+			!!(trace->cfg->regs[PCI_COMMAND / 4] & PCI_COMMAND_MASTER);
+		trace->count++;
+	}
+}
+
+static void bcm4377_devres_add_step(struct kunit *test, struct device *dev,
+				    struct bcm4377_devres_trace *trace,
+				    const char *name)
+{
+	struct bcm4377_devres_step *step;
+
+	step = kunit_kzalloc(test, sizeof(*step), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, step);
+	step->trace = trace;
+	step->name = name;
+	KUNIT_ASSERT_EQ(test,
+			devm_add_action_or_reset(dev, bcm4377_devres_record, step),
+			0);
+}
+
+/*
+ * During remove/unbind, LIFO devres must unregister HCI while bus mastering is
+ * still live, then clear PCI_COMMAND_MASTER via bcm4377_pci_clear_master()
+ * before free_irq (which writes MSI zero_msg) and pci_free_irq_vectors().
+ */
+static void bcm4377_devres_clear_master_remove_order_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_kunit_cfg *cfg = bcm4377_test_attach_pci(test, bcm4377);
+	struct device *dev = &ctx->pdev->dev;
+	struct bcm4377_devres_trace trace = {
+		.cfg = cfg,
+		.pdev = ctx->pdev,
+	};
+	void *group;
+
+	device_initialize(dev);
+	ctx->pdev->is_busmaster = 1;
+	cfg->regs[PCI_COMMAND / 4] = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
+
+	group = devres_open_group(dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+
+	bcm4377_devres_add_step(test, dev, &trace, "pcim_disable_device");
+	bcm4377_devres_add_step(test, dev, &trace, "pci_free_irq_vectors");
+	bcm4377_devres_add_step(test, dev, &trace, "hci_free_dev");
+	bcm4377_devres_add_step(test, dev, &trace, "free_irq");
+	KUNIT_ASSERT_EQ(test,
+			devm_add_action_or_reset(dev, bcm4377_pci_clear_master,
+						 ctx->pdev),
+			0);
+	bcm4377_devres_add_step(test, dev, &trace, "hci_unregister_dev");
+
+	devres_release_group(dev, group);
+
+	KUNIT_ASSERT_EQ(test, trace.count, 5U);
+	KUNIT_EXPECT_STREQ(test, trace.events[0], "hci_unregister_dev");
+	KUNIT_EXPECT_TRUE(test, trace.master_at_event[0]);
+	KUNIT_EXPECT_STREQ(test, trace.events[1], "free_irq");
+	KUNIT_EXPECT_FALSE(test, trace.master_at_event[1]);
+	KUNIT_EXPECT_STREQ(test, trace.events[2], "hci_free_dev");
+	KUNIT_EXPECT_FALSE(test, trace.master_at_event[2]);
+	KUNIT_EXPECT_STREQ(test, trace.events[3], "pci_free_irq_vectors");
+	KUNIT_EXPECT_FALSE(test, trace.master_at_event[3]);
+	KUNIT_EXPECT_STREQ(test, trace.events[4], "pcim_disable_device");
+	KUNIT_EXPECT_FALSE(test, trace.master_at_event[4]);
+	KUNIT_EXPECT_EQ(test, cfg->regs[PCI_COMMAND / 4] & PCI_COMMAND_MASTER, 0U);
+	KUNIT_EXPECT_NE(test, cfg->regs[PCI_COMMAND / 4] & PCI_COMMAND_MEMORY, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->pdev->is_busmaster);
+}
+
+/*
+ * On probe failure after bcm4377_boot() or bcm4377_setup_rti() (before
+ * hci_unregister_dev is registered), LIFO devres must clear PCI_COMMAND_MASTER
+ * first, ahead of free_irq and pci_free_irq_vectors.
+ */
+static void bcm4377_devres_clear_master_probe_rollback_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_kunit_cfg *cfg = bcm4377_test_attach_pci(test, bcm4377);
+	struct device *dev = &ctx->pdev->dev;
+	struct bcm4377_devres_trace trace = {
+		.cfg = cfg,
+		.pdev = ctx->pdev,
+	};
+	void *group;
+
+	device_initialize(dev);
+	ctx->pdev->is_busmaster = 1;
+	cfg->regs[PCI_COMMAND / 4] = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
+
+	group = devres_open_group(dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+
+	bcm4377_devres_add_step(test, dev, &trace, "pcim_disable_device");
+	bcm4377_devres_add_step(test, dev, &trace, "pci_free_irq_vectors");
+	bcm4377_devres_add_step(test, dev, &trace, "hci_free_dev");
+	bcm4377_devres_add_step(test, dev, &trace, "free_irq");
+	KUNIT_ASSERT_EQ(test,
+			devm_add_action_or_reset(dev, bcm4377_pci_clear_master,
+						 ctx->pdev),
+			0);
+
+	devres_release_group(dev, group);
+
+	KUNIT_ASSERT_EQ(test, trace.count, 4U);
+	KUNIT_EXPECT_STREQ(test, trace.events[0], "free_irq");
+	KUNIT_EXPECT_FALSE(test, trace.master_at_event[0]);
+	KUNIT_EXPECT_STREQ(test, trace.events[1], "hci_free_dev");
+	KUNIT_EXPECT_FALSE(test, trace.master_at_event[1]);
+	KUNIT_EXPECT_STREQ(test, trace.events[2], "pci_free_irq_vectors");
+	KUNIT_EXPECT_FALSE(test, trace.master_at_event[2]);
+	KUNIT_EXPECT_STREQ(test, trace.events[3], "pcim_disable_device");
+	KUNIT_EXPECT_FALSE(test, trace.master_at_event[3]);
+	KUNIT_EXPECT_EQ(test, cfg->regs[PCI_COMMAND / 4] & PCI_COMMAND_MASTER, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->pdev->is_busmaster);
+}
+
 static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_enqueue_uses_host_head_test),
 	KUNIT_CASE(bcm4377_footer_event_len_test),
@@ -1466,6 +1607,8 @@ static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_wait_for_state_ignores_signal_test),
 	KUNIT_CASE(bcm4377_enqueue_wait_ignores_signal_test),
 	KUNIT_CASE(bcm4377_stop_boot_dma_clears_master_test),
+	KUNIT_CASE(bcm4377_devres_clear_master_remove_order_test),
+	KUNIT_CASE(bcm4377_devres_clear_master_probe_rollback_test),
 	{}
 };
 
