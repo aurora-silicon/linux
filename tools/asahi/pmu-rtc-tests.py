@@ -3,7 +3,7 @@
 """Execute the PMU RTC callbacks against a byte-addressed W1C regmap model.
 
 C bodies and match data are extracted from the driver. The hardware model has
-independent Baku, Abbey, Stowe, Sera (DT-rebased Stowe) and Maverick addresses. This checks arithmetic, alarm transactions,
+independent Baku, Abbey, Sera, Stowe and Maverick addresses. This checks arithmetic, alarm transactions,
 shared control preservation, stale events and I/O failures, not physical wake.
 """
 import argparse
@@ -30,6 +30,8 @@ MUTATIONS = {
                    '.offset_in_seconds = true,\n\t.max_delay = APPLE_PMU_RTC_MAX_DELAY,'),
     'abbey-limit': ('.event_bit = BIT(1),\n\t.monitor_bit = BIT(0),\n\t/* As far as the comparator reaches: macOS\'s own deep-sleep wakes use it. */\n\t.max_delay = U32_MAX,',
                     '.event_bit = BIT(1),\n\t.monitor_bit = BIT(0),\n\t.max_delay = APPLE_PMU_RTC_MAX_DELAY,'),
+    'sera-limit': ('.event_bit = BIT(0),\n\t.monitor_bit = BIT(0),\n\t/* As far as the comparator reaches: firmware-driven deep sleep wakes use it. */\n\t.max_delay = U32_MAX,',
+                   '.event_bit = BIT(0),\n\t.monitor_bit = BIT(0),\n\t.max_delay = APPLE_PMU_RTC_MAX_DELAY,'),
     'set-no-round': ('(counter + BIT(APPLE_PMU_RTC_HZ_SHIFT - 1))', '(counter)'),
     'set-negative': ('if (offset < 0 || offset', 'if (offset'),
     'validate-no-carry': ('now = ((s64)counter + off) >> APPLE_PMU_RTC_HZ_SHIFT;',
@@ -189,13 +191,13 @@ static void reset(int v) {
     };
     static const struct apple_pmu_rtc_hw *hw[] = {
         [BAKU] = &apple_pmu_rtc_baku, [ABBEY] = &apple_pmu_rtc_abbey,
-        [STOWE] = &apple_pmu_rtc_stowe, [SERA] = &apple_pmu_rtc_stowe,
+        [STOWE] = &apple_pmu_rtc_stowe, [SERA] = &apple_pmu_rtc_sera,
         [MAVERICK] = &apple_pmu_rtc_maverick,
     };
     bool a = v != BAKU;
     variant = v; abbey = a; map = layout[v];
     offset = (struct nvmem_cell){0}; clock_model = (struct rtc_device){0};
-    rtc = (struct apple_pmu_rtc){.hw = hw[v], .base = v == SERA ? 0xd000 : hw[v]->base,
+    rtc = (struct apple_pmu_rtc){.hw = hw[v], .base = hw[v]->base,
         .map = &map, .offset = &offset, .clock = &clock_model};
     dev = (struct device){.data = &rtc, .wake = true}; disabled = 0;
     /* Keep an unrelated writable bit, and each variant's monitor bit. */
@@ -258,7 +260,7 @@ static void run_variant(int v) {
     alarm.time.seconds = 1100;
     assert(apple_pmu_rtc_set_alarm(&dev, &alarm) == -ETIME);
     alarm.time.seconds = 4701;
-    if (v != BAKU && v != ABBEY) {
+    if (v != BAKU && v != ABBEY && v != SERA) {
         /*
          * With counter=100.75 s and offset=1000.5 s, read_time() reports 1101 s,
          * so 4701 s is exactly max_delay (3600 s) ahead and must succeed (and
@@ -289,7 +291,7 @@ static void run_variant(int v) {
         assert(!apple_pmu_rtc_alarm_enable(&dev, 0));
         set_counter((100ULL << 16) + 49152);
     } else {
-        /* Baku and Abbey: as far as the 32-bit comparator reaches outside the sentinel windows. */
+        /* Baku, Abbey and Sera: as far as the 32-bit comparator reaches outside the sentinel windows. */
         const s64 modern_off = 1773764409LL; /* 2026-03-17T15:00:09Z */
         const u32 below_wall_cmp = (u32)(APPLE_PMU_RTC_WALL_SENTINEL_MIN - 1000 - 1);
         assert(!apple_pmu_rtc_validate_alarm(&rtc, 3701, &ticks));
@@ -381,8 +383,8 @@ static void run_variant(int v) {
     assert(!apple_pmu_rtc_init_alarm(&rtc));
     assert(!(map.bytes[map.ctrl] & 0x40) && !(map.bytes[map.event] & map.bit));
     assert(map.bytes[map.mask] & 1);
-    /* Valid > 3600 s alarms on Baku and Abbey are preserved across probe/reprobe. */
-    if (v == BAKU || v == ABBEY) {
+    /* Valid > 3600 s alarms on Baku, Abbey and Sera are preserved across probe/reprobe. */
+    if (v == BAKU || v == ABBEY || v == SERA) {
         struct rtc_wkalrm long_alarm = { .enabled = true };
         const s64 modern_off = 1773764409LL;
         u32 below_wall_sentinel = (u32)(APPLE_PMU_RTC_WALL_SENTINEL_MIN - 1000 - 1);
@@ -484,7 +486,7 @@ static void run_variant(int v) {
             map.bytes[map.event] |= map.bit;
             map.bytes[map.mask] = 0;
             memcpy(map.bytes + map.compare, &j700_cmp, 4);
-            if (v == BAKU || v == ABBEY) {
+            if (v == BAKU || v == ABBEY || v == SERA) {
                 offset.error = -EIO;
                 assert(apple_pmu_rtc_init_alarm(&rtc) == -EIO);
                 assert((map.bytes[map.ctrl] & 0x40) && !(map.bytes[map.mask] & 1));
@@ -577,8 +579,8 @@ static void run_variant(int v) {
             edge_alarm.time.seconds = 1000 + (s64)U32_MAX;
             assert(apple_pmu_rtc_set_alarm(&dev, &edge_alarm) == -ERANGE);
             assert(!(map.bytes[map.ctrl] & 0x40));
-            /* Same +3601 s delay from U32_MAX - 7202 lands below sentinel window on Baku/Abbey. */
-            if (v == BAKU || v == ABBEY) {
+            /* Same +3601 s delay from U32_MAX - 7202 lands below sentinel window on Baku/Abbey/Sera. */
+            if (v == BAKU || v == ABBEY || v == SERA) {
                 const s64 modern_off = 1773764409LL;
                 reset(v);
                 set_wall_offset(modern_off);
@@ -688,6 +690,16 @@ static void run_variant(int v) {
 int main(void) {
     run_variant(BAKU); run_variant(ABBEY); run_variant(STOWE); run_variant(SERA);
     run_variant(MAVERICK);
+    /* Verify DT apple,rtc-base override takes precedence over hw->base. */
+    {
+        struct rtc_time time;
+        reset(STOWE);
+        rtc.base = 0xd400;
+        map = (struct regmap){.ctrl = 0xd400, .counter = 0xd402, .compare = 0xd408,
+                              .mask = 0xd40e, .event = 0xd40c, .bit = 1};
+        set_counter(100ULL << 16);
+        assert(!apple_pmu_rtc_read_time(&dev, &time) && time.seconds == 1100);
+    }
     puts("PMU RTC: Baku, Abbey, Stowe, Sera and Maverick arithmetic, W1C transactions, Baku clock setting and fault injection passed");
     return 0;
 }
