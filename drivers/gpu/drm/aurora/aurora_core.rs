@@ -7903,6 +7903,63 @@ mod tests {
         eqs!(mb.rang_len.get() => 2);
     }
     #[test]
+    fn test_g17p_split_doorbell_coalesces() {
+        use queue::{may_defer_doorbell as defer, next_shares_split_doorbell as shares};
+        let cc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16);
+        let rc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
+        checks!(
+            shares(true, Some(&cc)), !shares(true, Some(&rc)), !shares(true, None),
+            shares(false, Some(&rc)), !shares(false, Some(&cc)), !shares(false, None),
+        );
+        let comp = doorbell(true, 1);
+        let rend = queue::DoorbellKey { compute: false, dm: 0, prio: 1 };
+        let kick = |busy: bool, compute: bool, next: Option<&ring::DecodedCmd>| {
+            defer(true, busy && shares(compute, next), next, false)
+        };
+        let mb = FakeMailbox::new();
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb), FakeQueueLock::lock(&mb));
+            db.publish(rend, kick(false, false, None));
+            checks!(!db.is_pending(), mb.rang_locked(0));
+            eqs!(mb.rh() => (1, 0), mb.rang(0) => Some((rend, 0)));
+            drop(g);
+        }
+        let mb = FakeMailbox::new();
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb), FakeQueueLock::lock(&mb));
+            db.publish(rend, kick(true, false, Some(&rc)));
+            db.publish(rend, kick(true, false, Some(&rc)));
+            eqs!(mb.rh() => (0, 1));
+            db.publish(rend, kick(true, false, None));
+            checks!(!db.is_pending(), mb.rang_locked(0));
+            eqs!(mb.rh() => (1, 0), mb.rang(0) => Some((rend, 1)));
+            drop(g);
+        }
+        eqs!(mb.rang_len.get() => 1, mb.refused_len.get() => 0);
+        let mb = FakeMailbox::new();
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(comp, kick(true, true, Some(&cc)));
+            db.publish(comp, kick(true, true, Some(&rc)));
+            eqs!(mb.rh() => (1, 0), mb.rang(0) => Some((comp, 1)));
+            db.publish(rend, kick(true, false, Some(&cc)));
+            db.publish(comp, kick(true, true, None));
+        }
+        eqs!(
+            mb.rh() => (3, 0), mb.rang(1) => Some((rend, 0)), mb.rang(2) => Some((comp, 0)),
+        );
+        let mb = FakeMailbox::new();
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(rend, kick(true, false, Some(&rc)));
+            db.flush();
+            eqs!(mb.rh() => (1, 0));
+            db.publish(rend, kick(true, false, Some(&rc)));
+            mb.fail.set(true);
+        }
+        eqs!(mb.ref_st() => (1, Some((rend, EIO)), 0), mb.rang_len.get() => 1);
+    }
+    #[test]
     fn test_doorbell_last_with_recovery() {
         let key = doorbell(true, 0);
         let mb = FakeMailbox::new();
