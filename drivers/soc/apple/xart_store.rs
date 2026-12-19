@@ -53,9 +53,41 @@ impl Key {
     }
 }
 
+pub(crate) trait XartIo {
+    fn size(&self) -> Result<u64>;
+    fn read_block_exact(&self, offset: u64, buf: &mut [u8]) -> Result<()>;
+    fn write_block_exact(&self, offset: u64, buf: &[u8]) -> Result<()>;
+    fn sync(&self) -> Result<()>;
+}
+
+impl XartIo for shim::StoreFile {
+    fn size(&self) -> Result<u64> {
+        shim::StoreFile::size(self)
+    }
+
+    fn read_block_exact(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        shim::StoreFile::read_block_exact(self, offset, buf)
+    }
+
+    fn write_block_exact(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        shim::StoreFile::write_block_exact(self, offset, buf)
+    }
+
+    fn sync(&self) -> Result<()> {
+        shim::StoreFile::sync(self)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotState {
+    Free,
+    Live,
+    PendingDelete,
+}
+
 #[derive(Clone, Copy)]
 struct Slot {
-    used: bool,
+    state: SlotState,
     key: Key,
     len: u32,
     crc: u32,
@@ -64,25 +96,40 @@ struct Slot {
 
 impl Slot {
     const FREE: Slot = Slot {
-        used: false,
+        state: SlotState::Free,
         key: Key::root(0),
         len: 0,
         crc: 0,
         revision: 0,
     };
 
+    fn is_free(&self) -> bool {
+        self.state == SlotState::Free
+    }
+
+    fn is_live(&self) -> bool {
+        self.state == SlotState::Live
+    }
+
     fn matches(&self, key: &Key) -> bool {
-        self.used && self.key == *key
+        self.is_live() && self.key == *key
+    }
+
+    fn mark_pending_delete(&mut self) {
+        self.state = SlotState::PendingDelete;
     }
 }
 
-pub(crate) struct Store {
-    file: shim::StoreFile,
+pub(crate) struct Store<I: XartIo = shim::StoreFile> {
+    file: I,
     /// Byte offset of the APFS-resolved gigalocker extent in the container.
     base: u64,
     slots: KVec<Slot>,
     revision: u64,
     writes_enabled: bool,
+    /// Set when a block write succeeded but the follow-up `sync()` returned an
+    /// error; `flush_pending_deletes()` syncs before zeroing superseded slots.
+    needs_sync: bool,
     valid_records: usize,
     malformed_records: usize,
     duplicate_records: usize,
@@ -155,9 +202,12 @@ impl Store {
         Self::open_file(file, writes_enabled, base)
     }
 
+}
+
+impl<I: XartIo> Store<I> {
     /// Complete record validation using the same handle with which APFS
     /// ownership was resolved, avoiding a close/reopen window.
-    fn open_file(file: shim::StoreFile, arm_writes: bool, base: u64) -> Result<Store> {
+    fn open_file(file: I, arm_writes: bool, base: u64) -> Result<Store<I>> {
         let size = file.size()?;
         if base % BLOCK_SIZE as u64 != 0 || STORE_SIZE % BLOCK_SIZE as u64 != 0 {
             return Err(EINVAL);
@@ -183,6 +233,7 @@ impl Store {
             // Discovery is always read-only. Do not arm even repair writes
             // until the required root records have validated.
             writes_enabled: false,
+            needs_sync: false,
             valid_records: 0,
             malformed_records: 0,
             duplicate_records: 0,
@@ -241,7 +292,7 @@ impl Store {
 
             self.revision = self.revision.max(revision);
             let candidate = Slot {
-                used: true,
+                state: SlotState::Live,
                 key,
                 len: len as u32,
                 crc,
@@ -261,8 +312,12 @@ impl Store {
             }
         }
 
-        self.valid_records = self.slots.iter().filter(|slot| slot.used).count();
+        self.valid_records = self.live_count();
         Ok(())
+    }
+
+    fn live_count(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.is_live()).count()
     }
 
     /// Removes malformed records and duplicate losers only after the mapping
@@ -272,7 +327,7 @@ impl Store {
         header.resize(DELETE_SIZE, 0, GFP_KERNEL)?;
 
         for idx in 0..self.slots.len() {
-            if self.slots[idx].used {
+            if self.slots[idx].is_live() {
                 continue;
             }
             self.file
@@ -302,17 +357,56 @@ impl Store {
         self.slots
             .iter()
             .enumerate()
-            .filter(|(_, slot)| !slot.used)
+            .filter(|(_, slot)| slot.is_free())
             .nth(skip)
             .map(|(idx, _)| idx)
     }
 
-    fn delete_slot(&self, slot: usize) -> Result<()> {
+    fn write_zero_block(&self, slot: usize) -> Result<()> {
         let mut zero = KVec::with_capacity(DELETE_SIZE, GFP_KERNEL)?;
         zero.resize(DELETE_SIZE, 0, GFP_KERNEL)?;
         self.file
-            .write_block_exact(self.base + Self::slot_offset(slot), &zero)?;
+            .write_block_exact(self.base + Self::slot_offset(slot), &zero)
+    }
+
+    fn delete_slot(&self, slot: usize) -> Result<()> {
+        self.write_zero_block(slot)?;
         self.file.sync()
+    }
+
+    /// Zeroes and syncs every superseded `PendingDelete` slot. If a prior write
+    /// succeeded on the block device but failed `sync()`, syncs first so the
+    /// replacement slot is durable before any superseded slot is cleared.
+    fn flush_pending_deletes(&mut self) -> Result<()> {
+        let has_pending = self
+            .slots
+            .iter()
+            .any(|slot| slot.state == SlotState::PendingDelete);
+        if !has_pending {
+            return Ok(());
+        }
+        if self.needs_sync {
+            self.file.sync()?;
+            self.needs_sync = false;
+        }
+        let mut first_err: Option<Error> = None;
+        for idx in 0..self.slots.len() {
+            if self.slots[idx].state != SlotState::PendingDelete {
+                continue;
+            }
+            match self.delete_slot(idx) {
+                Ok(()) => self.slots[idx] = Slot::FREE,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     fn read_record(&self, key: &Key) -> Result<Option<KVec<u8>>> {
@@ -394,6 +488,10 @@ impl Store {
             }
         }
 
+        // Retry any superseded slots left pending by an earlier I/O error
+        // before allocating a free slot.
+        let _ = self.flush_pending_deletes();
+
         let old = self.find(key);
         // A new key skips the first free slot; a replacement reuses it.
         let fresh = self.find_free(usize::from(old.is_none())).ok_or(ENOSPC)?;
@@ -409,25 +507,32 @@ impl Store {
         raw[REVISION..REVISION + 8].copy_from_slice(&revision.to_le_bytes());
         raw[PAYLOAD..PAYLOAD + value.len()].copy_from_slice(value);
 
-        // The new record becomes authoritative only after its complete slot is
-        // durable.  The old record is then removed and flushed separately.
+        // Record the replacement slot and revision in memory as soon as its
+        // block write succeeds so a failed sync() never leaves memory behind
+        // disk. Keep any superseded slot in `PendingDelete` until both the
+        // replacement sync and the old slot's zero+sync succeed.
         self.file
             .write_block_exact(self.base + Self::slot_offset(fresh), &raw)?;
-        self.file.sync()?;
         self.slots[fresh] = Slot {
-            used: true,
+            state: SlotState::Live,
             key: *key,
             len: value.len() as u32,
             crc,
             revision,
         };
         self.revision = revision;
-
         if let Some(old) = old {
-            let _ = self.delete_slot(old);
-            self.slots[old] = Slot::FREE;
+            self.slots[old].mark_pending_delete();
         }
-        self.valid_records = self.slots.iter().filter(|slot| slot.used).count();
+        self.valid_records = self.live_count();
+
+        if let Err(e) = self.file.sync() {
+            self.needs_sync = true;
+            return Err(e);
+        }
+        self.needs_sync = false;
+
+        self.flush_pending_deletes()?;
         Ok(())
     }
 
@@ -472,9 +577,17 @@ impl Store {
         if let Some(guard) = self.guard.as_mut() {
             guard.check(key, false)?;
         }
-        self.delete_slot(idx)?;
+        // Once the slot's header block is zeroed on the block device, reflect
+        // the removal in memory even if sync() subsequently returns an error.
+        self.write_zero_block(idx)?;
         self.slots[idx] = Slot::FREE;
-        self.valid_records = self.slots.iter().filter(|slot| slot.used).count();
+        self.valid_records = self.live_count();
+        if let Err(e) = self.file.sync() {
+            self.needs_sync = true;
+            return Err(e);
+        }
+        self.needs_sync = false;
+        let _ = self.flush_pending_deletes();
         Ok(true)
     }
 
@@ -488,7 +601,7 @@ impl Store {
     /// Every live record's key, for the guard's view of what predates it.
     pub(crate) fn live_keys(&self) -> Result<KVec<Key>> {
         let mut keys = KVec::new();
-        for slot in self.slots.iter().filter(|slot| slot.used) {
+        for slot in self.slots.iter().filter(|slot| slot.is_live()) {
             keys.push(slot.key, GFP_KERNEL)?;
         }
         Ok(keys)
@@ -562,3 +675,271 @@ pub(crate) const fn crc32_ieee(data: &[u8]) -> u32 {
 }
 
 static_assert!(crc32_ieee(b"123456789") == 0xcbf4_3926);
+
+
+#[::kernel::macros::kunit_tests(apple_sep_xart_store)]
+mod tests {
+    use super::*;
+    use kernel::sync::{Arc, Mutex};
+
+    struct MemState {
+        slots: KVec<Option<KVec<u8>>>,
+        write_calls: usize,
+        sync_calls: usize,
+        fail_write_at: Option<usize>,
+        fail_sync_at: Option<usize>,
+    }
+
+    #[derive(Clone)]
+    struct MemoryBlock {
+        inner: Arc<Mutex<MemState>>,
+    }
+
+    impl MemoryBlock {
+        fn new() -> Result<Self> {
+            let num_slots = (STORE_SIZE / SLOT_SIZE as u64) as usize + 1;
+            let mut slots = KVec::with_capacity(num_slots, GFP_KERNEL)?;
+            for _ in 0..num_slots {
+                slots.push(None, GFP_KERNEL)?;
+            }
+            let inner = Arc::pin_init(
+                kernel::new_mutex!(MemState {
+                    slots,
+                    write_calls: 0,
+                    sync_calls: 0,
+                    fail_write_at: None,
+                    fail_sync_at: None,
+                }),
+                GFP_KERNEL,
+            )?;
+            Ok(Self { inner })
+        }
+
+        fn seed_record(&self, slot: usize, key: Key, value: &[u8], revision: u64) -> Result<()> {
+            let mut raw = KVec::with_capacity(SLOT_SIZE, GFP_KERNEL)?;
+            raw.resize(SLOT_SIZE, 0, GFP_KERNEL)?;
+            let crc = crc32_ieee(value);
+            raw[KEY_KIND] = key.kind;
+            raw[KEY_UUID..KEY_UUID + 16].copy_from_slice(&key.uuid);
+            raw[LENGTH..LENGTH + 4].copy_from_slice(&(value.len() as u32).to_le_bytes());
+            raw[CRC..CRC + 4].copy_from_slice(&crc.to_le_bytes());
+            raw[REVISION..REVISION + 8].copy_from_slice(&revision.to_le_bytes());
+            raw[PAYLOAD..PAYLOAD + value.len()].copy_from_slice(value);
+            let mut st = self.inner.lock();
+            st.slots[slot] = Some(raw);
+            Ok(())
+        }
+
+        fn set_fail_write_at(&self, call: Option<usize>) {
+            let mut st = self.inner.lock();
+            st.write_calls = 0;
+            st.fail_write_at = call;
+        }
+
+        fn set_fail_sync_at(&self, call: Option<usize>) {
+            let mut st = self.inner.lock();
+            st.sync_calls = 0;
+            st.fail_sync_at = call;
+        }
+
+        fn slot_kind(&self, slot: usize) -> u8 {
+            let st = self.inner.lock();
+            st.slots[slot]
+                .as_ref()
+                .map_or(0, |buf| buf[KEY_KIND])
+        }
+    }
+
+    impl XartIo for MemoryBlock {
+        fn size(&self) -> Result<u64> {
+            Ok(STORE_SIZE)
+        }
+
+        fn read_block_exact(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+            let end = offset.checked_add(buf.len() as u64).ok_or(EINVAL)?;
+            if end > STORE_SIZE {
+                return Err(EINVAL);
+            }
+            let st = self.inner.lock();
+            let mut pos = 0usize;
+            while pos < buf.len() {
+                let abs = offset as usize + pos;
+                let slot = abs / SLOT_SIZE;
+                let off = abs % SLOT_SIZE;
+                let chunk = (SLOT_SIZE - off).min(buf.len() - pos);
+                match st.slots[slot].as_ref() {
+                    Some(data) => buf[pos..pos + chunk].copy_from_slice(&data[off..off + chunk]),
+                    None => buf[pos..pos + chunk].fill(0),
+                }
+                pos += chunk;
+            }
+            Ok(())
+        }
+
+        fn write_block_exact(&self, offset: u64, buf: &[u8]) -> Result<()> {
+            let end = offset.checked_add(buf.len() as u64).ok_or(EINVAL)?;
+            if end > STORE_SIZE {
+                return Err(EINVAL);
+            }
+            let mut st = self.inner.lock();
+            st.write_calls += 1;
+            if st.fail_write_at == Some(st.write_calls) {
+                return Err(EIO);
+            }
+            let mut pos = 0usize;
+            while pos < buf.len() {
+                let abs = offset as usize + pos;
+                let slot = abs / SLOT_SIZE;
+                let off = abs % SLOT_SIZE;
+                let chunk = (SLOT_SIZE - off).min(buf.len() - pos);
+                if st.slots[slot].is_none() {
+                    let mut blank = KVec::with_capacity(SLOT_SIZE, GFP_KERNEL)?;
+                    blank.resize(SLOT_SIZE, 0, GFP_KERNEL)?;
+                    st.slots[slot] = Some(blank);
+                }
+                if let Some(data) = st.slots[slot].as_mut() {
+                    data[off..off + chunk].copy_from_slice(&buf[pos..pos + chunk]);
+                }
+                pos += chunk;
+            }
+            Ok(())
+        }
+
+        fn sync(&self) -> Result<()> {
+            let mut st = self.inner.lock();
+            st.sync_calls += 1;
+            if st.fail_sync_at == Some(st.sync_calls) {
+                return Err(EIO);
+            }
+            Ok(())
+        }
+    }
+
+    fn seeded_disk(k: Key, val: &[u8]) -> Result<MemoryBlock> {
+        let disk = MemoryBlock::new()?;
+        disk.seed_record(0, Key::root(1), b"root1", 1)?;
+        disk.seed_record(1, Key::root(2), b"root2", 2)?;
+        disk.seed_record(2, k, val, 10)?;
+        Ok(disk)
+    }
+
+    #[test]
+    fn test_write_delete_old_error_retried_and_reopens_writable() {
+        let key = Key::new(3, [0x11; 16]);
+        let key2 = Key::new(3, [0x22; 16]);
+        let disk = seeded_disk(key, b"old-value").unwrap();
+        let mut store = Store::open_file(disk.clone(), true, 0).unwrap();
+
+        // Fail the 2nd write_block_exact (zeroing the superseded slot 2).
+        disk.set_fail_write_at(Some(2));
+        assert!(store.write(&key, b"new-value").is_err());
+
+        // Replacement is live in memory; old slot 2 is PendingDelete, not Free.
+        assert_eq!(store.read(&key).unwrap().unwrap().as_slice(), b"new-value");
+        assert_eq!(store.slots[2].state, SlotState::PendingDelete);
+        assert_eq!(store.summary().1, 3);
+        assert_eq!(store.summary().2, 11);
+        assert_ne!(disk.slot_kind(2), 0);
+
+        // Reopening writable right now would fail closed due to duplicate on disk.
+        assert!(Store::open_file(disk.clone(), true, 0).is_err());
+
+        // Once storage recovers, the next write flushes PendingDelete slot 2.
+        disk.set_fail_write_at(None);
+        assert!(store.write(&key2, b"second-key").is_ok());
+        assert_eq!(store.slots[2].state, SlotState::Free);
+        assert_eq!(disk.slot_kind(2), 0);
+
+        let reopened = Store::open_file(disk.clone(), true, 0).unwrap();
+        let (_, valid, rev, malformed, dups, _, writable) = reopened.summary();
+        assert!(writable);
+        assert_eq!(valid, 4);
+        assert_eq!(rev, 12);
+        assert_eq!(malformed, 0);
+        assert_eq!(dups, 0);
+        assert_eq!(reopened.read(&key).unwrap().unwrap().as_slice(), b"new-value");
+        assert_eq!(reopened.read(&key2).unwrap().unwrap().as_slice(), b"second-key");
+    }
+
+    #[test]
+    fn test_write_sync_error_keeps_memory_and_revision_in_sync() {
+        let key = Key::new(3, [0x33; 16]);
+        let disk = seeded_disk(key, b"v1").unwrap();
+        let mut store = Store::open_file(disk.clone(), true, 0).unwrap();
+
+        // Fail the 1st sync() immediately after writing the replacement slot.
+        disk.set_fail_sync_at(Some(1));
+        assert!(store.write(&key, b"v2").is_err());
+
+        // Memory and revision reflect v2; old slot 2 stays intact on disk
+        // in PendingDelete until v2 is synced.
+        assert!(store.needs_sync);
+        assert_eq!(store.read(&key).unwrap().unwrap().as_slice(), b"v2");
+        assert_eq!(store.summary().2, 11);
+        assert_eq!(store.slots[2].state, SlotState::PendingDelete);
+        assert_ne!(disk.slot_kind(2), 0);
+
+        // Clear fault and write v3: pending sync + old slot 2 cleanup run first.
+        disk.set_fail_sync_at(None);
+        assert!(store.write(&key, b"v3").is_ok());
+        assert!(!store.needs_sync);
+        assert_eq!(store.summary().2, 12);
+
+        let reopened = Store::open_file(disk.clone(), true, 0).unwrap();
+        let (_, valid, rev, malformed, dups, _, writable) = reopened.summary();
+        assert!(writable);
+        assert_eq!(valid, 3);
+        assert_eq!(rev, 12);
+        assert_eq!(malformed, 0);
+        assert_eq!(dups, 0);
+        assert_eq!(reopened.read(&key).unwrap().unwrap().as_slice(), b"v3");
+    }
+
+    #[test]
+    fn test_delete_old_sync_error_keeps_pending_delete_until_synced() {
+        let key = Key::new(3, [0x44; 16]);
+        let key2 = Key::new(3, [0x55; 16]);
+        let disk = seeded_disk(key, b"v1").unwrap();
+        let mut store = Store::open_file(disk.clone(), true, 0).unwrap();
+
+        // 1st sync (fresh) succeeds; 2nd sync (delete_slot(old)) fails.
+        disk.set_fail_sync_at(Some(2));
+        assert!(store.write(&key, b"v2").is_err());
+        assert_eq!(store.slots[2].state, SlotState::PendingDelete);
+        assert_eq!(store.read(&key).unwrap().unwrap().as_slice(), b"v2");
+
+        // Recovery clears PendingDelete slot 2 cleanly.
+        disk.set_fail_sync_at(None);
+        assert!(store.write(&key2, b"extra").is_ok());
+        assert_eq!(store.slots[2].state, SlotState::Free);
+
+        let reopened = Store::open_file(disk.clone(), true, 0).unwrap();
+        assert!(reopened.writes_enabled());
+        assert_eq!(reopened.summary().4, 0);
+        assert_eq!(reopened.read(&key).unwrap().unwrap().as_slice(), b"v2");
+    }
+
+    #[test]
+    fn test_delete_sync_error_marks_slot_free() {
+        let key = Key::new(3, [0x66; 16]);
+        let disk = seeded_disk(key, b"to-delete").unwrap();
+        let mut store = Store::open_file(disk.clone(), true, 0).unwrap();
+
+        // Zero block write succeeds; follow-up sync() fails.
+        disk.set_fail_sync_at(Some(1));
+        assert!(store.delete(&key).is_err());
+
+        // Slot 2 is already zeroed on disk and must be Free in memory.
+        assert_eq!(disk.slot_kind(2), 0);
+        assert_eq!(store.slots[2].state, SlotState::Free);
+        assert_eq!(store.summary().1, 2);
+        assert!(store.read(&key).unwrap().is_none());
+
+        disk.set_fail_sync_at(None);
+        assert!(store.write(&key, b"recreated").is_ok());
+        let reopened = Store::open_file(disk.clone(), true, 0).unwrap();
+        assert!(reopened.writes_enabled());
+        assert_eq!(reopened.summary().4, 0);
+        assert_eq!(reopened.read(&key).unwrap().unwrap().as_slice(), b"recreated");
+    }
+}
