@@ -3825,7 +3825,7 @@ static void apple_nvme_flush_work(struct work_struct *work)
 
 static void apple_nvme_iounmap(void *addr)
 {
-	iounmap((void __iomem *)addr);
+	iounmap((void __iomem __force *)addr);
 }
 
 /*
@@ -3846,7 +3846,7 @@ static void __iomem *apple_nvme_devm_ioremap(struct device *dev,
 		addr = ioremap(start, size);
 	if (!addr)
 		return NULL;
-	if (devm_add_action_or_reset(dev, apple_nvme_iounmap, (void *)addr))
+	if (devm_add_action_or_reset(dev, apple_nvme_iounmap, (void __force *)addr))
 		return NULL;
 	return addr;
 }
