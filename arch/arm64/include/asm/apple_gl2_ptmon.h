@@ -367,6 +367,7 @@
 #define GL2_DMA_ADOPT_ERR_DART_LIVE	7U
 #define GL2_DMA_ADOPT_ERR_SART_SNAP	8U
 #define GL2_DMA_ADOPT_ERR_UAT_ADOPT	9U
+#define GL2_DMA_ADOPT_ERR_RESET_VECTOR	10U
 
 struct gl2_pt_batch_entry {
 	u64 table_pa;
@@ -543,6 +544,7 @@ static_assert(offsetof(struct gl2_pt_crash_record, spsr_gl1) == 0x50);
 #define GL2_DMA_INV_KIND_DART		1U
 #define GL2_DMA_INV_KIND_SART		2U
 #define GL2_DMA_INV_KIND_NVMMU		3U
+#define GL2_DMA_INV_KIND_CPU_RESET	4U
 
 #define GL2_DMA_INV_S_SCANNING		BIT(0)
 #define GL2_DMA_INV_S_READY		BIT(1)
@@ -570,6 +572,7 @@ static_assert(offsetof(struct gl2_pt_crash_record, spsr_gl1) == 0x50);
 #define GL2_DMA_INV_REASON_UNMED_LOCKED_CLAIM	10U
 #define GL2_DMA_INV_REASON_RO_SEALED		11U
 #define GL2_DMA_INV_REASON_UNMED_MISSING_OAS	12U
+#define GL2_DMA_INV_REASON_RESET_VECTOR		13U
 
 #define GL2_DMA_PROBE_F_DID_POWER	BIT(0)
 #define GL2_DMA_PROBE_F_DEFERRED	BIT(1)
