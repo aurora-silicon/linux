@@ -110,6 +110,9 @@ pub(crate) const CHIP_F_ZLS_DEPTH_ONLY: u32 = 1 << 28;
 pub(crate) const CHIP_F_RENDER_CROSS_WAITS: u32 = 1 << 29;
 /// Power GPU blocks via PMGR2 PSD MMIO services (`psd-sgx`, `psd-gfx1-asc`, `psd-gfx-asc`).
 pub(crate) const CHIP_F_PSD_POWER: u32 = 1 << 30;
+/// Enable Classic multi-cluster vertex clustering (mode 1: 32x32 1x utiles) by default when
+/// `classic_vertex_clustering` is `-1` (per-GPU default; G15S 2-cluster only).
+pub(crate) const CHIP_F_DEFAULT_VERTEX_CLUSTERING: u32 = 1 << 31;
 
 /// Where the G16G Classic 27.2 firmware records on the PPL handoff page whether the GPU is
 /// powered, under the handoff lock (stock g16/hw.rs:1155-1159).
@@ -1748,6 +1751,18 @@ impl ChipSpec {
         self.classic_layout().fs_uma_ptc
     }
 
+    /// Effective Classic multi-cluster vertex-clustering mode: negative parameter values (`-1`,
+    /// default) select this GPU's qualified default (`1` when `CHIP_F_DEFAULT_VERTEX_CLUSTERING`
+    /// is set, `0` otherwise), while non-negative values (`0..=3`) override it at boot or runtime.
+    #[inline]
+    pub(crate) const fn classic_vertex_clustering_mode(&self, param: i32) -> u32 {
+        if param < 0 {
+            if self.has_flag(CHIP_F_DEFAULT_VERTEX_CLUSTERING) { 1 } else { 0 }
+        } else {
+            param as u32
+        }
+    }
+
     /// Whether the GPU speaks the HAL300 / common 26B123 SKSM firmware protocol
     /// (`sched_tier == TIER_HAL300`): M5 parts and G17P on macOS 27.2 (26B123). Hardware
     /// register/pool/graph differences between M5 silicon and G17P silicon are carried by
@@ -2684,7 +2699,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         49152,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
+        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY | CHIP_F_DEFAULT_VERTEX_CLUSTERING,
         1,
         0x02_9000_0000,
         &MMIO_PROFILE_G15X,

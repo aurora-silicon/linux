@@ -7782,7 +7782,7 @@ impl Queue {
         let geo = ClassicGeometry::new(
             &cmd.render, acq.heap_gva, self.num_clusters, self.spec.gpu_gen,
         );
-        let cl_mode = shim::classic_vertex_clustering();
+        let cl_mode = self.spec.classic_vertex_clustering_mode(shim::classic_vertex_clustering());
         let mut cl = if cmd::classic_cluster_eligible(
             &cmd.render, &geo, is_g15_abi, self.num_clusters, cl_mode,
         ) && acq.ct_gva != 0

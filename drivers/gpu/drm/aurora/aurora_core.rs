@@ -3953,7 +3953,7 @@ mod tests {
             fw::classic_boot_reg_pte(3) => uat::PTE_FW_SHARED_RW,
             attr(uat::PTE_FW_CACHED_RW) => 0,
             attr(uat::PTE_FW_SHARED_RW) => 2,
-            shim::classic_vertex_clustering() => 1
+            shim::classic_vertex_clustering() => -1
         );
         checks!(
             fw::CL_QSTATE_OFF + 0x80 <= fw::CL_PIPE_SCRATCH_BYTES,
@@ -8657,6 +8657,29 @@ mod tests {
             uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING;
         assert!(!cmd::classic_cluster_eligible(&pkt_nocl, &geo, true, 2, 3));
         assert!(!cmd::classic_cluster_eligible(&pkt_nocl, &geo, true, 8, 3));
+
+        let g15s = ok!(chip::lookup_by_id(0x6030));
+        let g15c = ok!(chip::lookup_by_id(0x6031));
+        let g15c_30 = ok!(chip::lookup_by_id(0x6034));
+        let g15d = ok!(chip::lookup_by_id(0x6032));
+        eqs!(
+            g15s.classic_vertex_clustering_mode(-1) => 1,
+            g15s.classic_vertex_clustering_mode(0) => 0,
+            g15s.classic_vertex_clustering_mode(2) => 2,
+            g15c.classic_vertex_clustering_mode(-1) => 0,
+            g15c.classic_vertex_clustering_mode(1) => 1,
+            g15c_30.classic_vertex_clustering_mode(-1) => 0,
+            g15d.classic_vertex_clustering_mode(-1) => 0
+        );
+        assert!(cmd::classic_cluster_eligible(
+            &pkt, &geo, true, 2, g15s.classic_vertex_clustering_mode(-1),
+        ));
+        assert!(!cmd::classic_cluster_eligible(
+            &pkt, &geo, true, 4, g15c.classic_vertex_clustering_mode(-1),
+        ));
+        assert!(cmd::classic_cluster_eligible(
+            &pkt, &geo, true, 4, g15c.classic_vertex_clustering_mode(1),
+        ));
 
         let cl = ok!(cmd::ClassicClusterLayout::new_for(
             &geo,

@@ -5380,19 +5380,19 @@ void aurora_shim_stage_a_sysfs_unregister(struct device *dev)
 		;
 }
 
-unsigned int aurora_shim_classic_vertex_clustering(void);
+int aurora_shim_classic_vertex_clustering(void);
 
-static unsigned int classic_vertex_clustering = 1;
+static int classic_vertex_clustering = -1;
 
 static int classic_vertex_clustering_set(const char *val,
 					 const struct kernel_param *kp)
 {
-	unsigned int v;
-	int ret = kstrtouint(val, 0, &v);
+	int v;
+	int ret = kstrtoint(val, 0, &v);
 
 	if (ret)
 		return ret;
-	if (v > 3)
+	if (v < -1 || v > 3)
 		return -EINVAL;
 	WRITE_ONCE(classic_vertex_clustering, v);
 	return 0;
@@ -5400,15 +5400,15 @@ static int classic_vertex_clustering_set(const char *val,
 
 static const struct kernel_param_ops classic_vertex_clustering_ops = {
 	.set = classic_vertex_clustering_set,
-	.get = param_get_uint,
+	.get = param_get_int,
 };
 
 module_param_cb(classic_vertex_clustering, &classic_vertex_clustering_ops,
 		&classic_vertex_clustering, 0644);
 MODULE_PARM_DESC(classic_vertex_clustering,
-		 "Classic G15S/G15C multi-cluster vertex tiling (0=off, 1=32x32 1x [default], 2=all 1x utiles [experimental], 3=all single-layer [experimental])");
+		 "Classic G15S/G15C multi-cluster vertex tiling (-1=per-GPU default, 0=off, 1=32x32 1x, 2=all 1x utiles [experimental], 3=all single-layer [experimental])");
 
-unsigned int aurora_shim_classic_vertex_clustering(void)
+int aurora_shim_classic_vertex_clustering(void)
 {
 	return READ_ONCE(classic_vertex_clustering);
 }
