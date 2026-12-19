@@ -679,6 +679,10 @@ fn t6031() {
     use backend_hw::{t6030, t6031, t8122, t8132};
     let cfg = &t6031::CONFIG;
     assert_eq!(cfg.core_slots(), 40);
+    assert_eq!(cfg.vm_compute_pipes, 1);
+    assert_eq!(t6030::CONFIG.vm_compute_pipes, 1);
+    assert_eq!(t8122::CONFIG.vm_compute_pipes, backend_hw::sizes::MAX_VM_COMPUTE_PIPES);
+    assert_eq!(t8132::CONFIG.vm_compute_pipes, backend_hw::sizes::MAX_VM_COMPUTE_PIPES);
     assert!(!cfg.supports_render_scs && cfg.deep_sleep && !cfg.supports_mesh_output());
     assert_eq!(cfg.max_mesh_workgroups, 0);
     for peer in [&t8132::CONFIG, &t6030::CONFIG, &t8122::CONFIG] {

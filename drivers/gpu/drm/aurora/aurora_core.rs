@@ -5951,7 +5951,8 @@ mod tests {
             matches!(blk(&act, &[3], 3, ctx(&fb), 1), Some(None)),
             blk(&act, &[3], 3, ctx(&fb), 2).is_none());
         for s in crate::chip::CHIPS.iter().filter(|s| s.is_classic()) {
-            eqs!(s.vm_compute_pipes => if s.chip_id == 0x6030 { 1 } else { 2 });
+            let expected = if s.is_classic_g15() && s.is_multicluster_host_block() { 1 } else { 2 };
+            eqs!(s.vm_compute_pipes => expected);
         }
     }
     #[test]
