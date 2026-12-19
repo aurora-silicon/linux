@@ -1176,6 +1176,8 @@ pub(crate) struct Tier3Runtime {
     event_ring_lock: SpinLockIrq<()>,
     last_stall_comp: AtomicU64,
     last_stall_render: AtomicU64,
+    last_channel_err_cons: AtomicU32,
+    last_channel_err_ns: AtomicU64,
     has_pwr_controller: bool,
     idle_off_allowed: AtomicBool,
     auto_pm_enabled: AtomicBool,
@@ -2247,6 +2249,8 @@ impl Tier3Runtime {
                 event_ring_lock <- new_spinlock_irq!(()),
                 last_stall_comp: AtomicU64::new(u64::MAX),
                 last_stall_render: AtomicU64::new(u64::MAX),
+                last_channel_err_cons: AtomicU32::new(u32::MAX),
+                last_channel_err_ns: AtomicU64::new(0),
                 has_pwr_controller: dt.pwr_controller_from_dt,
                 idle_off_allowed: AtomicBool::new(false),
                 auto_pm_enabled: AtomicBool::new(false),
@@ -3348,38 +3352,58 @@ impl Tier3Runtime {
                                 _ => 0,
                             }
                         };
-                        if !self.raw_dev.is_null() {
-                            let (finfo, faddr) = self.read_fault_regs();
-                            shim::dsb_ld();
-                            let phase = rd32_vol(self.control.cpu, self.layout.recovery_phase);
-                            let c_ret = rd32_vol(self.comp_pos_cpu as *mut u8, 0);
-                            let c_head = rd32_vol(self.comp_pos_cpu as *mut u8, 0x40);
-                            let ta_ret = rd32_vol(self.ta_pos_cpu as *mut u8, 0);
-                            let ta_head = rd32_vol(self.ta_pos_cpu as *mut u8, 0x40);
-                            let fs_ret = rd32_vol(self.fs_pos_cpu as *mut u8, 0);
-                            let fs_head = rd32_vol(self.fs_pos_cpu as *mut u8, 0x40);
+                        let is_first_pass =
+                            self.last_channel_err_cons.swap(cons, Ordering::AcqRel) != cons;
+                        if !self.raw_dev.is_null() && is_first_pass {
                             // SAFETY: `raw_dev` is live.
                             let dev: &kernel::device::Device =
                                 unsafe { kernel::device::Device::from_raw(self.raw_dev) };
-                            dev_err!(
-                                dev,
-                                "Tier 3 ChannelError: err={} pipe={} slot={} val={:#x} qva={:#x} phase={} fender={:?} fault_info={:#x?} fault_addr={:#x?} q=c:{}/{},ta:{}/{},fs:{}/{}\n",
-                                error_type,
-                                pipe_type,
-                                event_slot,
-                                event_value,
-                                queue_va,
-                                phase,
-                                self.fender_word(),
-                                finfo,
-                                faddr,
-                                c_ret,
-                                c_head,
-                                ta_ret,
-                                ta_head,
-                                fs_ret,
-                                fs_head,
-                            );
+                            if queue_va == 0 {
+                                dev_warn!(
+                                    dev,
+                                    "Tier 3 ChannelError: unexpected pipe={} (err={} slot={} val={:#x}); no recovery reply sent\n",
+                                    pipe_type,
+                                    error_type,
+                                    event_slot,
+                                    event_value,
+                                );
+                            } else {
+                                const CHANNEL_ERR_LOG_MIN_NS: u64 = 1_000_000_000;
+                                let now = crate::fence::now_ns();
+                                let prev = self.last_channel_err_ns.load(Ordering::Relaxed);
+                                if prev == 0 || now.saturating_sub(prev) >= CHANNEL_ERR_LOG_MIN_NS {
+                                    self.last_channel_err_ns.store(now, Ordering::Relaxed);
+                                    let (finfo, faddr) = self.read_fault_regs();
+                                    shim::dsb_ld();
+                                    let phase =
+                                        rd32_vol(self.control.cpu, self.layout.recovery_phase);
+                                    let c_ret = rd32_vol(self.comp_pos_cpu as *mut u8, 0);
+                                    let c_head = rd32_vol(self.comp_pos_cpu as *mut u8, 0x40);
+                                    let ta_ret = rd32_vol(self.ta_pos_cpu as *mut u8, 0);
+                                    let ta_head = rd32_vol(self.ta_pos_cpu as *mut u8, 0x40);
+                                    let fs_ret = rd32_vol(self.fs_pos_cpu as *mut u8, 0);
+                                    let fs_head = rd32_vol(self.fs_pos_cpu as *mut u8, 0x40);
+                                    dev_err!(
+                                        dev,
+                                        "Tier 3 ChannelError: err={} pipe={} slot={} val={:#x} qva={:#x} phase={} fender={:?} fault_info={:#x?} fault_addr={:#x?} q=c:{}/{},ta:{}/{},fs:{}/{}\n",
+                                        error_type,
+                                        pipe_type,
+                                        event_slot,
+                                        event_value,
+                                        queue_va,
+                                        phase,
+                                        self.fender_word(),
+                                        finfo,
+                                        faddr,
+                                        c_ret,
+                                        c_head,
+                                        ta_ret,
+                                        ta_head,
+                                        fs_ret,
+                                        fs_head,
+                                    );
+                                }
+                            }
                         }
                         let err = if error_type == 1 { ETIMEDOUT } else { EIO };
                         let stamp_val = u64::from(event_value >> 8);
@@ -3403,6 +3427,7 @@ impl Tier3Runtime {
                         let next_cons = (cons + 1) % V27_2_RING_RECORDS;
                         wr32_vol(st.cpu, 0x00, next_cons);
                         shim::dsb_sy();
+                        self.last_channel_err_cons.store(u32::MAX, Ordering::Release);
                     }
                     DecodedEvent::Fault | DecodedEvent::Timeout { .. } => {
                         if !self.raw_dev.is_null() {

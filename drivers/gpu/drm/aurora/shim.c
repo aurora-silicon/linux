@@ -1196,6 +1196,7 @@ struct aurora_hrtimer_ctx {
 	spinlock_t lock;
 	u64 (*fn)(void *);
 	void *ctx;
+	u64 rearm_ns;
 	bool disabled;
 };
 
@@ -1209,6 +1210,7 @@ static enum hrtimer_restart aurora_hrtimer_trampoline(struct hrtimer *t)
 
 	spin_lock_irqsave(&item->lock, flags);
 	disabled = item->disabled;
+	item->rearm_ns = 0;
 	spin_unlock_irqrestore(&item->lock, flags);
 	if (disabled)
 		return HRTIMER_NORESTART;
@@ -1216,7 +1218,16 @@ static enum hrtimer_restart aurora_hrtimer_trampoline(struct hrtimer *t)
 	next_ns = item->fn(item->ctx);
 
 	spin_lock_irqsave(&item->lock, flags);
-	if (!next_ns || item->disabled) {
+	if (item->disabled) {
+		item->rearm_ns = 0;
+		spin_unlock_irqrestore(&item->lock, flags);
+		return HRTIMER_NORESTART;
+	}
+	if (item->rearm_ns) {
+		next_ns = next_ns ? min(next_ns, item->rearm_ns) : item->rearm_ns;
+		item->rearm_ns = 0;
+	}
+	if (!next_ns) {
 		spin_unlock_irqrestore(&item->lock, flags);
 		return HRTIMER_NORESTART;
 	}
@@ -1251,9 +1262,19 @@ bool aurora_shim_hrtimer_arm(void *timer_ctx, u64 delay_ns)
 	if (!item || !delay_ns)
 		return false;
 	spin_lock_irqsave(&item->lock, flags);
-	if (!item->disabled && !hrtimer_active(&item->timer)) {
-		hrtimer_start(&item->timer, ns_to_ktime(delay_ns),
-			      HRTIMER_MODE_REL_HARD);
+	if (!item->disabled) {
+		if (!hrtimer_active(&item->timer)) {
+			item->rearm_ns = 0;
+			hrtimer_start(&item->timer, ns_to_ktime(delay_ns),
+				      HRTIMER_MODE_REL_HARD);
+		} else {
+			/* Timer is queued or callback is running: latch rearm_ns so a
+			 * concurrent callback returning NORESTART re-arms instead of
+			 * dropping the request.
+			 */
+			item->rearm_ns = item->rearm_ns ?
+				min(item->rearm_ns, delay_ns) : delay_ns;
+		}
 		armed = true;
 	}
 	spin_unlock_irqrestore(&item->lock, flags);
@@ -1263,9 +1284,14 @@ bool aurora_shim_hrtimer_arm(void *timer_ctx, u64 delay_ns)
 void aurora_shim_hrtimer_cancel(void *timer_ctx)
 {
 	struct aurora_hrtimer_ctx *item = timer_ctx;
+	unsigned long flags;
 
-	if (item)
-		hrtimer_cancel(&item->timer);
+	if (!item)
+		return;
+	spin_lock_irqsave(&item->lock, flags);
+	item->rearm_ns = 0;
+	spin_unlock_irqrestore(&item->lock, flags);
+	hrtimer_cancel(&item->timer);
 }
 
 void aurora_shim_hrtimer_disable(void *timer_ctx)
@@ -1277,6 +1303,7 @@ void aurora_shim_hrtimer_disable(void *timer_ctx)
 		return;
 	spin_lock_irqsave(&item->lock, flags);
 	item->disabled = true;
+	item->rearm_ns = 0;
 	spin_unlock_irqrestore(&item->lock, flags);
 	hrtimer_cancel(&item->timer);
 }
