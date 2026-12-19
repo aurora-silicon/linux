@@ -445,9 +445,10 @@ static const struct apple_soc_cpufreq_info soc_t8132_info = {
 };
 
 /*
- * T6030 and T8122 (M3 family) use 5-bit PS1 state IDs starting at 1 with lazy
- * fast-switch verification and T8112-layout status readback. M3 uses CYC_OVRD
- * CPU PD in cpuidle-apple, so cluster idle parking stays inert.
+ * T6030 and T8122 (M3 family) and T6040/T6041 (M4 Pro/Max) use 5-bit PS1
+ * state IDs starting at 1 with lazy fast-switch verification and T8112-layout
+ * status readback. M3 uses CYC_OVRD CPU PD in cpuidle-apple, so cluster idle
+ * parking stays inert there; on T604x the same lazy verification enables it.
  */
 static const struct apple_soc_cpufreq_info soc_t6030_info = {
 	.verify_transition = true,
@@ -469,22 +470,6 @@ static const struct apple_soc_cpufreq_info soc_t6031_info = {
 	.transition_timeout_us = 2000,
 	.pstate_alias_from = 1,
 	.pstate_alias_to = 2,
-	.min_pstate = 1,
-	.max_pstate = 31,
-	.cur_pstate_mask = APPLE_DVFS_STATUS_CUR_PS_T8112,
-	.cur_pstate_shift = APPLE_DVFS_STATUS_CUR_PS_SHIFT_T8112,
-	.ps1_mask = APPLE_DVFS_CMD_PS1,
-	.ps1_shift = APPLE_DVFS_CMD_PS1_SHIFT,
-};
-
-/*
- * T6041 uses 5-bit PS1 state IDs starting at 1 with command-state readback,
- * lazy fast-switch verification (enabling cluster idle parking), and
- * T8112-layout status readback when unparked.
- */
-static const struct apple_soc_cpufreq_info soc_t6041_info = {
-	.verify_transition = true,
-	.transition_timeout_us = 2000,
 	.min_pstate = 1,
 	.max_pstate = 31,
 	.cur_pstate_mask = APPLE_DVFS_STATUS_CUR_PS_T8112,
@@ -535,7 +520,7 @@ static const struct of_device_id apple_soc_cpufreq_of_match[] __maybe_unused = {
 	},
 	{
 		.compatible = "apple,t6041-cluster-cpufreq",
-		.data = &soc_t6041_info,
+		.data = &soc_t6030_info,
 	},
 	{
 		.compatible = "apple,t8112-cluster-cpufreq",
@@ -1537,6 +1522,7 @@ static int apple_soc_cpufreq_unpark(struct apple_cpu_priv *priv, bool last)
 	u32 timeout = apple_soc_cpufreq_timeout(priv->info);
 	unsigned int pstate, expected = priv->expected_pstate;
 	u64 reg = readq_relaxed(priv->reg_base + APPLE_DVFS_CMD);
+	bool restored = false;
 
 	if (reg & APPLE_DVFS_CMD_BUSY) {
 		ktime_t now = ktime_get();
@@ -1570,13 +1556,18 @@ static int apple_soc_cpufreq_unpark(struct apple_cpu_priv *priv, bool last)
 		apple_soc_cpufreq_lazy_issue(priv, reg, pstate);
 		apple_soc_cpufreq_park_flush(priv);
 		priv->restores++;
+		restored = true;
 	}
 	if (priv->pending_pstate >= 0 || pstate != expected)
 		apple_soc_cpufreq_publish_cur(priv, pstate, true);
 	priv->pending_pstate = -1;
 	WRITE_ONCE(priv->parked, false);
-	/* Checks the restore, and reports a failed park. */
-	if (!hrtimer_is_queued(&priv->verify_timer))
+	/*
+	 * Verify a written restore or report a refused park; skip the timer
+	 * when the cluster already holds the target state after a clean park.
+	 */
+	if ((restored || priv->park_unreported) &&
+	    !hrtimer_is_queued(&priv->verify_timer))
 		apple_soc_cpufreq_verify_later(priv);
 	return 0;
 }

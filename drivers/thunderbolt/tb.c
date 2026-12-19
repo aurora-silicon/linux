@@ -106,7 +106,8 @@ struct tb_cm {
 	bool hotplug_active;
 	bool stopping;
 	bool resume_cleanup_pending;
-	bool cio_prepared, cio_ctl_stopped, cio_changed, cio_host_slept;
+	bool cio_prepared, cio_ctl_stopped, cio_changed, cio_host_slept,
+	     cio_wake_aborted;
 	unsigned long cio_bw_pending;
 	struct apple_router_sleep cio_router;
 	u64 cio_host_uid;
@@ -152,6 +153,7 @@ static void tb_queue_dp_bandwidth_request(struct tb *tb, u64 route, u8 port,
 static void tb_dp_tunnel_active(struct tb_tunnel *tunnel, void *data);
 static void tb_dp_tunnel_awaits(struct tb_tunnel *tunnel, void *data);
 static void tb_queue_dp_tunnels(struct tb *tb);
+static bool tb_dp_resource_listed(struct tb *tb, struct tb_port *port);
 static void tb_dp_relink_unhold(struct tb *tb);
 static void tb_dp_relink_pair_again(struct tb *tb);
 static bool tb_dp_relink_wanted(struct tb_tunnel *tunnel);
@@ -3587,6 +3589,31 @@ static void tb_dp_resource_unavailable(struct tb *tb, struct tb_port *port,
 	tb_queue_dp_tunnels(tb);
 }
 
+/*
+ * TB_HOST_DP_SHARED_RATE: the other DP OUT adapters of @port's router that
+ * report a display by their HPD status and are neither paired nor listed.
+ * Their plug events have not been handled yet, or not been received: a
+ * router sends the next one only once this one is acknowledged. List them
+ * with @port, as tb_scan_port() and tb_restore_dp_resources() take the HPD
+ * status for a plug, so that the pairing pass counts every display of the
+ * router. Their own plug events find them listed or paired then.
+ */
+static void tb_dp_list_plugged_siblings(struct tb *tb, struct tb_port *port)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_port *p;
+
+	tb_switch_for_each_port(port->sw, p) {
+		if (p == port || !tb_port_is_dpout(p) ||
+		    tb_dp_resource_listed(tb, p))
+			continue;
+		if (tb_dp_port_hpd_is_active(p) != 1 || tb_dp_port_is_enabled(p))
+			continue;
+		tb_port_dbg(p, "DP OUT resource available: HPD set ahead of its plug event\n");
+		list_add_tail(&p->list, &tcm->dp_resources);
+	}
+}
+
 static void tb_dp_resource_available(struct tb *tb, struct tb_port *port)
 {
 	struct tb_cm *tcm = tb_priv(tb);
@@ -3604,6 +3631,21 @@ static void tb_dp_resource_available(struct tb *tb, struct tb_port *port)
 		    tb_port_is_dpin(port) ? "IN" : "OUT");
 	list_add_tail(&port->list, &tcm->dp_resources);
 	tb_exit_redrive(port);
+
+	/*
+	 * TB_HOST_DP_SHARED_RATE: the rate of the host DP tunnels follows from
+	 * how many pairing can set up, and a router with several displays
+	 * sends one plug event for each of its DP OUT adapters. Pair from the
+	 * domain queue, behind the plug events it holds already, so that the
+	 * pass counts all of them: pairing here would set the first tunnel up
+	 * as the only one and re-link it when the next event is handled. An
+	 * event still to come shows in its adapter's HPD status.
+	 */
+	if (tb_port_is_dpout(port) && tb_dp_host_shares_rate(tb)) {
+		tb_dp_list_plugged_siblings(tb, port);
+		tb_queue_dp_tunnels(tb);
+		return;
+	}
 
 	/* Look for suitable DP IN <-> DP OUT pairs now */
 	tb_tunnel_dp(tb);
@@ -4689,6 +4731,91 @@ static void tb_free_unplugged_xdomains(struct tb_switch *sw)
 	}
 }
 
+static void tb_retire_invalid_tunnels_sw(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_tunnel *tunnel, *n;
+	int i;
+
+	list_for_each_entry_safe(tunnel, n, &tcm->tunnel_list, list) {
+		if (!tb_tunnel_is_invalid(tunnel))
+			continue;
+
+		if (tb_tunnel_is_dp(tunnel)) {
+			tb_dp_tunnel_cancel_dprx(tunnel);
+			tb_dp_tunnel_notify(tunnel, false);
+			tb_dp_tunnel_deactivate_host(tunnel);
+			tb_detach_bandwidth_group(tunnel->src_port);
+			pm_runtime_mark_last_busy(&tunnel->dst_port->sw->dev);
+			pm_runtime_put_autosuspend(&tunnel->dst_port->sw->dev);
+			pm_runtime_mark_last_busy(&tunnel->src_port->sw->dev);
+			pm_runtime_put_autosuspend(&tunnel->src_port->sw->dev);
+		} else if (tb_tunnel_is_usb3(tunnel)) {
+			tb_usb3_tunnel_deactivate_host(tunnel);
+		} else if (tb_tunnel_is_pci(tunnel)) {
+			tb_pci_tunnel_deactivate_host(tunnel);
+		}
+
+		for (i = 0; i < tunnel->npaths; i++) {
+			if (tunnel->paths[i])
+				tunnel->paths[i]->activated = false;
+		}
+		tb_tunnel_set_active(tunnel, false);
+		list_del(&tunnel->list);
+		tb_tunnel_put(tunnel);
+	}
+}
+
+static void tb_free_unplugged_children_sw(struct tb_switch *sw)
+{
+	struct tb_port *port;
+
+	tb_switch_for_each_port(sw, port) {
+		if (!tb_port_has_remote(port))
+			continue;
+
+		if (port->remote->sw->is_unplugged) {
+			tb_retimer_remove_all(port);
+			tb_remove_dp_resources(port->remote->sw);
+			tb_switch_remove(port->remote->sw);
+			port->remote = NULL;
+			if (port->dual_link_port)
+				port->dual_link_port->remote = NULL;
+		} else {
+			tb_free_unplugged_children_sw(port->remote->sw);
+		}
+	}
+}
+
+static void tb_free_unplugged_xdomains_sw(struct tb_switch *sw)
+{
+	struct tb_port *port;
+
+	tb_switch_for_each_port(sw, port) {
+		if (tb_is_upstream_port(port))
+			continue;
+		if (port->xdomain && port->xdomain->is_unplugged) {
+			tb_retimer_remove_all(port);
+			tb_xdomain_remove(port->xdomain);
+			port->xdomain = NULL;
+		} else if (port->remote) {
+			tb_free_unplugged_xdomains_sw(port->remote->sw);
+		}
+	}
+}
+
+/*
+ * After a failed CIO wake, the host router is unresponsive and queued for a
+ * full port restart. Retire tunnels and downstream routers in software only
+ * so dpm_complete() issues no config-space I/O against the dead router.
+ */
+static void tb_cio_abort_cleanup(struct tb *tb)
+{
+	tb_retire_invalid_tunnels_sw(tb);
+	tb_free_unplugged_children_sw(tb->root_switch);
+	tb_free_unplugged_xdomains_sw(tb->root_switch);
+}
+
 static void tb_resume_cleanup(struct tb *tb)
 {
 	tb_free_invalid_tunnels(tb);
@@ -4702,6 +4829,9 @@ static int tb_resume_noirq(struct tb *tb)
 	struct tb_tunnel *tunnel, *n;
 	unsigned int usb3_delay = 0;
 	LIST_HEAD(tunnels);
+
+	if (tcm->cio_wake_aborted)
+		return 0;
 
 	tb_dbg(tb, "resuming...\n");
 
@@ -4782,6 +4912,9 @@ static int tb_thaw_noirq(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);
 
+	if (tcm->cio_wake_aborted)
+		return 0;
+
 	tcm->hotplug_active = true;
 	if (tcm->dp_tunnel_pending)
 		tb_queue_dp_tunnels(tb);
@@ -4828,14 +4961,19 @@ static void tb_restore_dp_resources(struct tb_switch *sw)
 static void tb_complete(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);
-	bool rescan = false;
+	bool rescan = false, aborted = false;
 
 	scoped_guard(mutex, &tb->lock) {
+		aborted = tcm->cio_wake_aborted;
 		if (tcm->resume_cleanup_pending) {
-			tb_resume_cleanup(tb);
+			if (aborted) {
+				tb_cio_abort_cleanup(tb);
+			} else {
+				tb_resume_cleanup(tb);
+				tcm->hotplug_active = true;
+				rescan = true;
+			}
 			tcm->resume_cleanup_pending = false;
-			tcm->hotplug_active = true;
-			rescan = true;
 		}
 	}
 
@@ -4845,9 +4983,14 @@ static void tb_complete(struct tb *tb)
 	 * need to run another rescan.
 	 */
 	if (tb_domain_unregister_unplugged_xdomains(tb) || rescan) {
-		scoped_guard(mutex, &tb->lock)
-			tb_scan_switch(tb->root_switch);
+		if (!aborted) {
+			scoped_guard(mutex, &tb->lock)
+				tb_scan_switch(tb->root_switch);
+		}
 	}
+
+	if (aborted)
+		return;
 
 	/*
 	 * Routers kept awake through system sleep send no plug events for
@@ -5161,6 +5304,12 @@ void tb_test_cm_stop(struct tb *tb)
 		tb_domain_put(tb);
 	if (cancel_work_sync(&tcm->dp_relink_run))
 		tb_domain_put(tb);
+}
+
+/* Handle the plug of the DP adapter @port as its plug event's work does. */
+void tb_test_cm_dp_plug(struct tb *tb, struct tb_port *port)
+{
+	tb_dp_resource_available(tb, port);
 }
 
 /* Handle a DP bandwidth notification from @port of the router at @route, with no retry. */

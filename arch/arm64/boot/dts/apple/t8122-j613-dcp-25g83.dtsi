@@ -37,8 +37,36 @@
 };
 
 /* This profile requests only DISP and ANS until external admission succeeds. */
+&pmp_report_ane_sys {
+	status = "disabled";
+};
+
+&pmp_report_isp_sys {
+	status = "disabled";
+};
+
 &pmp_report_dispext {
 	apple,soc-device-record;
+	status = "disabled";
+};
+
+&pmp_report_venc_sys {
+	status = "disabled";
+};
+
+&pmp_report_avd_sys {
+	status = "disabled";
+};
+
+&pmp_report_msr {
+	status = "disabled";
+};
+
+&pmp_report_jpg {
+	status = "disabled";
+};
+
+&pmp_report_scodec {
 	status = "disabled";
 };
 

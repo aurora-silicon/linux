@@ -1897,14 +1897,11 @@ static bool __init gate_ext_firmware_ok(struct device_node *np)
 /* Firmware 27.2 external DCPs use an idle-only session. */
 static bool __init gate_ext_firmware_272(struct device_node *np)
 {
-	const char *uuid;
 	u32 ver[3];
 
 	return of_property_count_u32_elems(np, "apple,firmware-compat") == 3 &&
 	       !of_property_read_u32_array(np, "apple,firmware-compat", ver, 3) &&
-	       ver[0] == 27 && ver[1] == 2 && ver[2] == 0 &&
-	       !of_property_read_string(np, "apple,firmware-uuid", &uuid) &&
-	       apple_t6030_dcp_uuid_v27_2(uuid);
+	       ver[0] == 27 && ver[1] == 2 && ver[2] == 0;
 }
 
 static void __init gate_dcpext_one(struct device_node *np, const char *refuse)
@@ -2824,6 +2821,24 @@ static const char *const t6041_usbc_nodes[] = {
 	"/dcp@602e00000",
 };
 
+static const char *const t6041_usbc2_nodes[] = {
+	/*
+	 * Second USB-C processor (dcpext2, J773s): PMP DISPEXT2 request,
+	 * DISPEXT2 power states, DARTs, mailbox, routes, dcpext2. Shares
+	 * FAB7_SOC and the ATC0-2 crossbars with dcpext1.
+	 */
+	"/pmp-report@5003c0000/report@13",
+	"/power-management@502800000/power-controller@4e0",
+	"/power-management@502800000/power-controller@4e8",
+	"/iommu@606340000",
+	"/iommu@606300000",
+	"/mailbox@606e08000",
+	"/dcp@606e00000/typec-routes/route@0",
+	"/dcp@606e00000/typec-routes/route@1",
+	"/dcp@606e00000/typec-routes/route@2",
+	"/dcp@606e00000",
+};
+
 static bool staged_is_route_path(const char *path)
 {
 	return strstr(path, "/typec-routes/");
@@ -2895,12 +2910,13 @@ static const struct gate_staged t6041_hdmi_candidates[] = {
 	{ "/iommu@606300000", t6041_hdmi_dcpext2_nodes, ARRAY_SIZE(t6041_hdmi_dcpext2_nodes) },
 };
 
-enum { STAGED_HDMI, STAGED_USBC };
+enum { STAGED_HDMI, STAGED_USBC, STAGED_USBC2 };
 
 /* STAGED_HDMI is chosen from t6041_hdmi_candidates (or LPDPTX) in gate_t6041_staged(). */
 static struct gate_staged t6041_stages[] = {
 	[STAGED_HDMI] = { "/iommu@3a2300000", t6041_hdmi_nodes, ARRAY_SIZE(t6041_hdmi_nodes) },
 	[STAGED_USBC] = { "/iommu@602300000", t6041_usbc_nodes, ARRAY_SIZE(t6041_usbc_nodes) },
+	[STAGED_USBC2] = { "/iommu@606300000", t6041_usbc2_nodes, ARRAY_SIZE(t6041_usbc2_nodes) },
 };
 
 /*
@@ -3699,9 +3715,28 @@ static void __init gate_t6041_staged(void)
 	 * before anything of it is changed; a chain that is not stays as it is
 	 * and does not keep the other one off.
 	 */
-	for (i = 0; i < ARRAY_SIZE(t6041_stages); i++)
+	for (i = 0; i < ARRAY_SIZE(t6041_stages); i++) {
+		if (i == STAGED_USBC2) {
+			const char *dcp2 = t6041_stages[i].nodes[t6041_stages[i].nr - 1];
+			bool usbc2;
+
+			/*
+			 * The second USB-C chain shares FAB7_SOC and the ATC0-2
+			 * crossbars with STAGED_USBC; on boards whose dcpext2 is
+			 * wired for HDMI (J614s) or absent (J616s), leave it alone.
+			 */
+			if (!staged_stage_on(STAGED_USBC))
+				continue;
+			np = of_find_node_by_path(dcp2);
+			usbc2 = np &&
+				of_property_match_string(np, "apple,connector-type", "USB-C") >= 0;
+			of_node_put(np);
+			if (!usbc2)
+				continue;
+		}
 		if (staged_ready(&t6041_stages[i]))
 			__set_bit(i, &staged_on);
+	}
 	if (!staged_on)
 		return;
 	if (!staged_stage_on(STAGED_USBC))

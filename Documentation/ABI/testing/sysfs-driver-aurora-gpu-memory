@@ -1,0 +1,33 @@
+What:		/sys/class/drm/card*/device/gpu_memory
+Date:		December 2026
+Contact:	dri-devel@lists.freedesktop.org
+Description:
+		Read-only snapshot of drm_aurora memory accounting on GPUs
+		with private shmem reclaim (Classic G15/G16 and SKSM
+		HAL200/HAL300). Each line contains a key and a
+		decimal byte count separated by a space. Ignore unknown
+		keys. Reads of different counters can race with allocations.
+
+		limit and client_limit are the aggregate and per-file
+		ceilings reported by GET_INFO. The device allows seven
+		eighths of RAM. A single file leaves another 1/32 of RAM
+		for other clients. An idle object retains its commitment until
+		it is freed. Actual allocations also depend on available
+		memory and the requesting task's memory cgroup.
+
+		held_limit is the pressure threshold for looking for an
+		idle VM on allocation. unreclaimable_limit and
+		client_unreclaimable_limit separately bound device-wide
+		and per-file fixed charges such as userptr and shareable
+		objects. Private shmem can grow past the fixed limits.
+
+		user_committed counts all charged user objects, including
+		user_unreclaimable (the fixed charges). private_held counts
+		backing currently held for private shmem. kernel_resident
+		counts driver allocations tracked outside user commitments.
+
+		idle_reclaimed counts backing bytes released since probe.
+		idle_restored counts GPU virtual bytes remapped on resume.
+		Aliases, partial unmaps and rebindings can make these
+		cumulative counts differ. Releasing DMA backing preserves
+		contents and need not immediately free physical RAM.

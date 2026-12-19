@@ -1283,6 +1283,7 @@ int dcp_backlight_register(struct apple_dcp *dcp)
 						&props);
 	if (IS_ERR(bl_dev))
 		return PTR_ERR(bl_dev);
+	device_enable_async_suspend(&bl_dev->dev);
 
 	/* LIFO devres order drains event work before unregistering the backlight. */
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP) {
@@ -1462,6 +1463,7 @@ static void apple_connector_backlight_register(struct apple_connector *connector
 		return;
 	}
 
+	device_enable_async_suspend(&bd->dev);
 	connector->bl_dev = bd;
 }
 

@@ -196,6 +196,7 @@ int apple_sleep_coproc_register(struct device *dev, void __iomem *asc, bool pcie
  * with interrupts off.
  */
 void apple_sleep_set_commit_stops_coprocs(bool enable);
+void apple_sleep_set_external_resume_mailbox(void *mbox);
 void apple_sleep_set_smc_woke_alone(bool alone);
 bool apple_sleep_wake_smc_only(void);
 void apple_sleep_reset_wake_state(void);
@@ -218,6 +219,9 @@ void apple_sleep_coproc_unregister(struct device *dev);
  * sleep takes the deep path. False if no sleep driver can do that.
  */
 bool apple_sleep_request_deep_once(void);
+/* A valid boot mailbox can have a zero resume count before the first sleep. */
+bool apple_sleep_resume_count_available(void);
+u64 apple_sleep_resume_count(void);
 
 /*
  * Until @dev's driver unbinds: a deep sleep would be refused for @dev, as @vetoes says when
@@ -527,6 +531,16 @@ static inline bool apple_sleep_request_deep_once(void)
 	return false;
 }
 
+static inline bool apple_sleep_resume_count_available(void)
+{
+	return false;
+}
+
+static inline u64 apple_sleep_resume_count(void)
+{
+	return 0;
+}
+
 static inline int devm_apple_sleep_deep_veto(struct device *dev,
 					     bool (*vetoes)(struct device *dev))
 {
@@ -588,6 +602,10 @@ static inline int apple_sleep_coproc_wake_error(struct device *dev)
 static inline void apple_sleep_note_sub(u8 step) {}
 
 static inline void apple_sleep_set_commit_stops_coprocs(bool enable)
+{
+}
+
+static inline void apple_sleep_set_external_resume_mailbox(void *mbox)
 {
 }
 

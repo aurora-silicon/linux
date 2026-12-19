@@ -3,7 +3,7 @@
 //! 16 KiB 3-level ARM64/Apple UAT page tables, PPL V2/V3 handoff,
 //! PublishedRoots L1[2] adoption, dual-ASC mirroring, and coalesced TLBI.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kernel::alloc::kvec::PushError;
 use kernel::bindings;
 use kernel::prelude::*;
@@ -17,9 +17,86 @@ pub(crate) const PT_ENTRIES: usize = PAGE_SIZE / 8; // 2048
 pub(crate) const L1_SHIFT: u32 = 36;
 pub(crate) const L2_SHIFT: u32 = 25;
 pub(crate) const L3_SHIFT: u32 = 14;
-/// Every supported part has a 42-bit input and output address space: 64 L1 entries.
-pub(crate) const UAT_OAS_BITS: u32 = 42;
+/// Maximum L1 page-table entries across supported UAT geometries (42-bit IAS = 64; 39-bit IAS = 8).
 pub(crate) const L1_ENTRIES: usize = 64;
+/// Default 42-bit UAT output address space width (G13/G14 base SoCs use 40-bit via `ChipSpec::uat_oas_bits`).
+pub(crate) const UAT_OAS_BITS: u32 = 42;
+
+/// Check a single reserved-memory extent against 16 KiB UAT page alignment and
+/// the chip's output address space (`1u64 << uat_oas`), returning its exclusive end.
+pub(crate) fn validate_reserved_region_oas(start: u64, size: u64, uat_oas: u32) -> Result<u64> {
+    let limit = 1u64.checked_shl(uat_oas).ok_or(EINVAL)?;
+    if size == 0 || (start & ((PAGE_SIZE as u64) - 1)) != 0 {
+        return Err(EINVAL);
+    }
+    let end = start.checked_add(size).ok_or(EOVERFLOW)?;
+    if end > limit {
+        return Err(EINVAL);
+    }
+    Ok(end)
+}
+
+fn check_and_record_extent(
+    ranges: &mut KVec<(u64, u64)>,
+    start: u64,
+    size: u64,
+    uat_oas: u32,
+) -> Result<bool> {
+    let end = validate_reserved_region_oas(start, size, uat_oas)?;
+    if ranges.iter().any(|&(s, e)| s == start && e == end) {
+        kernel::pr_warn_once!(
+            "drm_aurora: duplicate DT memory-region ({:#x}+{:#x}); skipping alias\n",
+            start, size,
+        );
+        return Ok(false);
+    }
+    if ranges.iter().any(|&(s, e)| {
+        let overlaps = start < e && s < end;
+        let nested = (s <= start && end <= e) || (start <= s && e <= end);
+        overlaps && !nested
+    }) {
+        return Err(EINVAL);
+    }
+    ranges.push((start, end), GFP_KERNEL)?;
+    Ok(true)
+}
+
+/// Check that every reserved-memory extent fits within `1u64 << uat_oas` and no two extents
+/// partially overlap. Identical `(start, size)` duplicates are accepted once, and full nested
+/// containment (such as sub-regions inside an enclosing `fw-data` segment) is allowed.
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn validate_reserved_extents(extents: &[(u64, u64)], uat_oas: u32) -> Result {
+    let mut ranges = KVec::<(u64, u64)>::with_capacity(extents.len(), GFP_KERNEL)?;
+    for &(start, size) in extents {
+        let _ = check_and_record_extent(&mut ranges, start, size, uat_oas)?;
+    }
+    Ok(())
+}
+
+fn validate_dt_reserved_regions(dev: *mut bindings::device, uat_oas: u32) -> Result {
+    let count = ReservedRegion::count(dev);
+    if count == 0 {
+        return Ok(());
+    }
+    let mut ranges = KVec::<(u64, u64)>::with_capacity(count, GFP_KERNEL)?;
+    for idx in 0..count {
+        let Some((start, size)) = ReservedRegion::bounds_at(dev, idx)? else {
+            continue;
+        };
+        if let Err(err) = check_and_record_extent(&mut ranges, start, size, uat_oas) {
+            if !dev.is_null() {
+                // SAFETY: `dev` is a live platform device pointer during `Uat::new`.
+                let d: &kernel::device::Device = unsafe { kernel::device::Device::from_raw(dev) };
+                dev_err!(
+                    d, "DT memory-region[{}] ({:#x}+{:#x}) invalid for {}-bit UAT OAS ({:?})\n",
+                    idx, start, size, uat_oas, err,
+                );
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
 
 /* Exact Apple UAT PTE bitfields */
 pub(crate) const PTE_VALID: u64 = 1 << 0;
@@ -56,6 +133,17 @@ pub(crate) const PTE_GPU_FW_SHARED_RW: u64 = PTE_VALID
     | PTE_ATTR_UNCACHED
     | PTE_AF
     | PTE_PXN
+    | PTE_UXN
+    | PTE_GPU_ACCESS;
+/// Per-ASID FW+GPU RW mapping in user TTB0 (matches `drm/asahi` `PROT_GPU_FW_PRIV_RW`,
+/// required for Tier 3 `tpc_buf` which firmware writes while remaining ASID-scoped via `PTE_NG`).
+pub(crate) const PTE_GPU_FW_USER_RW: u64 = PTE_GPU_FW_SHARED_RW | PTE_NG;
+pub(crate) const PTE_GPU_CACHED_RW: u64 = PTE_VALID
+    | PTE_PAGE
+    | PTE_AP_GPU
+    | PTE_ATTR_CACHED
+    | PTE_AF
+    | PTE_NG
     | PTE_UXN
     | PTE_GPU_ACCESS;
 pub(crate) const PTE_GPU_SHARED_RW: u64 = PTE_VALID
@@ -153,9 +241,30 @@ struct L2Entry {
     cpu: *mut u64,
     dma: u64,
     borrowed: bool,
+    /// Explicitly preallocated (`prealloc_l2`) or adopted (`adopt_l2`): must stay linked even
+    /// when `active_l3 == 0` because firmware may sample its L1 entry.
+    pinned: bool,
+    /// Active L3 slots linked in `cpu` (owned L3 tables plus constant-table links).
+    active_l3: u16,
     l3_cpu: KVec<*mut u64>,
-    l3_dma: KVec<u64>,
     l3_mapped: KVec<u16>,
+}
+
+impl L2Entry {
+    /// Read the L3 table DMA address stored in hardware L2 entry `l2_idx`, or 0 if invalid.
+    #[inline]
+    fn l3_dma(&self, l2_idx: usize) -> u64 {
+        if self.cpu.is_null() {
+            return 0;
+        }
+        // SAFETY: `l2_idx < PT_ENTRIES` and `self.cpu` is a valid 16 KiB L2 page.
+        let desc = unsafe { core::ptr::read_volatile(self.cpu.add(l2_idx)) };
+        if (desc & (PTE_VALID | PTE_TABLE)) == (PTE_VALID | PTE_TABLE) {
+            desc & PTE_ADDR_MASK
+        } else {
+            0
+        }
+    }
 }
 
 pub(crate) struct PgTable {
@@ -187,8 +296,8 @@ pub(crate) struct PgTable {
 /// op links it from every whole 32 MiB slot it covers (`write_const`), so that such a slot costs
 /// one L2 entry instead of 2048 leaves and their cleans. Filled and cleaned once, never written
 /// again, never freed before its `PgTable`. A slot that links one has a null `l3_cpu`, its
-/// `l3_dma`, and 2048 mapped entries; `get_l3` gives it a table of its own, holding the same
-/// leaves, before anything writes or clears part of it.
+/// L2 hardware entry holding `c.dma`, and 2048 mapped entries; `get_l3` gives it a table of its
+/// own, holding the same leaves, before anything writes or clears part of it.
 #[derive(Clone, Copy)]
 struct ConstL3 {
     cpu: *mut u64,
@@ -209,17 +318,31 @@ const SPARE_TABLES: usize = 32;
 unsafe impl Send for PgTable {}
 
 impl PgTable {
+    /// Full 42-bit IAS geometry (64 L1 entries); probe paths size by `ChipSpec`.
+    #[allow(dead_code)]
     pub(crate) fn new(dev: *mut bindings::device) -> Result<Self> {
-        Self::new_inner(dev, false)
+        Self::new_inner(dev, L1_ENTRIES, false)
+    }
+
+    pub(crate) fn new_with_l1(dev: *mut bindings::device, l1_count: usize) -> Result<Self> {
+        Self::new_inner(dev, l1_count, false)
     }
 
     /// A client VM's tables: every table page is charged to the caller's memory cgroup.
+    /// Full 42-bit IAS geometry (64 L1 entries); probe paths size by `ChipSpec`.
+    #[allow(dead_code)]
     pub(crate) fn new_user(dev: *mut bindings::device) -> Result<Self> {
-        Self::new_inner(dev, true)
+        Self::new_inner(dev, L1_ENTRIES, true)
     }
 
-    fn new_inner(dev: *mut bindings::device, accounted: bool) -> Result<Self> {
-        let l1_count = L1_ENTRIES;
+    pub(crate) fn new_user_with_l1(dev: *mut bindings::device, l1_count: usize) -> Result<Self> {
+        Self::new_inner(dev, l1_count, true)
+    }
+
+    fn new_inner(dev: *mut bindings::device, l1_count: usize, accounted: bool) -> Result<Self> {
+        if !l1_count.is_power_of_two() || l1_count < 4 || l1_count > L1_ENTRIES {
+            return Err(EINVAL);
+        }
         let gfp = if accounted {
             GFP_KERNEL_ACCOUNT
         } else {
@@ -322,6 +445,27 @@ impl PgTable {
         freed
     }
 
+    /// Number of cached spare page-table pages currently held for reuse.
+    #[inline]
+    pub(crate) fn spare_pages(&self) -> usize {
+        self.spare.len()
+    }
+
+    /// Free all cached spare page-table pages back to the allocator while keeping the
+    /// preallocated `spare` vector capacity so subsequent `keep_spare()` calls never allocate.
+    /// Every spare page was already unlinked and TLB-invalidated before entering `spare`.
+    /// Returns the number of pages freed.
+    pub(crate) fn drain_spare(&mut self) -> usize {
+        let mut drained = 0usize;
+        while let Some((cpu, dma)) = self.spare.pop() {
+            if !cpu.is_null() {
+                shim::dma_free(self.dev, PAGE_SIZE, cpu, dma);
+                drained += 1;
+            }
+        }
+        drained
+    }
+
     /// Allocation flags for this table's bookkeeping: a client VM's is charged to the caller's
     /// memory cgroup, like its table pages.
     fn gfp(&self) -> kernel::alloc::Flags {
@@ -332,20 +476,18 @@ impl PgTable {
         }
     }
 
-    /// The per-L2 index of its L3 tables (CPU and DMA addresses, mapped-entry counts).
-    #[allow(clippy::type_complexity)]
-    fn alloc_l3_index(&self) -> Result<(KVec<*mut u64>, KVec<u64>, KVec<u16>)> {
+    /// The per-L2 index of its L3 tables (CPU pointers and mapped-entry counts).
+    /// L3 DMA addresses are read directly from the hardware L2 page table (`L2Entry::l3_dma`).
+    fn alloc_l3_index(&self) -> Result<(KVec<*mut u64>, KVec<u16>)> {
         let gfp = self.gfp();
         let mut l3_cpu = KVec::new();
-        let mut l3_dma = KVec::new();
         let mut l3_mapped = KVec::new();
         l3_cpu.resize(PT_ENTRIES, core::ptr::null_mut(), gfp)?;
-        l3_dma.resize(PT_ENTRIES, 0, gfp)?;
         l3_mapped.resize(PT_ENTRIES, 0, gfp)?;
-        Ok((l3_cpu, l3_dma, l3_mapped))
+        Ok((l3_cpu, l3_mapped))
     }
 
-    /// Take deferred empty L3 pages to free strictly AFTER TLBI completes.
+    /// Take deferred empty page-table pages (L3 and L2) to free strictly AFTER TLBI completes.
     pub(crate) fn take_freed_pt(&mut self) -> KVec<(*mut u8, u64)> {
         core::mem::take(&mut self.freed_pt)
     }
@@ -379,7 +521,8 @@ impl PgTable {
         if idx >= self.l1_count {
             return Err(EINVAL);
         }
-        let (mut l3_cpu, mut l3_dma, mut l3_mapped) = self.alloc_l3_index()?;
+        let (mut l3_cpu, mut l3_mapped) = self.alloc_l3_index()?;
+        let mut active_l3 = 0u16;
 
         if let Some(old) = self.l2[idx].take() {
             if migrate && !old.cpu.is_null() && old.cpu != cpu {
@@ -393,8 +536,8 @@ impl PgTable {
                 }
             }
             l3_cpu = old.l3_cpu;
-            l3_dma = old.l3_dma;
             l3_mapped = old.l3_mapped;
+            active_l3 = old.active_l3;
             if !old.borrowed && !old.cpu.is_null() && old.cpu != cpu {
                 shim::dma_free(self.dev, PAGE_SIZE, old.cpu.cast::<u8>(), old.dma);
                 self.pt_pages = self.pt_pages.saturating_sub(1);
@@ -405,22 +548,26 @@ impl PgTable {
             cpu,
             dma,
             borrowed: true,
+            pinned: true,
+            active_l3,
             l3_cpu,
-            l3_dma,
             l3_mapped,
         });
         shim::clean_range(cpu.cast::<u8>(), PAGE_SIZE);
         Ok(())
     }
 
-    pub(crate) fn prealloc_l2(&mut self, idx: usize) -> Result<u64> {
+    fn ensure_l2(&mut self, idx: usize, pinned: bool) -> Result<u64> {
         if idx >= self.l1_count {
             return Err(EINVAL);
         }
-        if let Some(ref e) = self.l2[idx] {
+        if let Some(ref mut e) = self.l2[idx] {
+            if pinned {
+                e.pinned = true;
+            }
             return Ok(e.dma);
         }
-        let (l3_cpu, l3_dma, l3_mapped) = self.alloc_l3_index()?;
+        let (l3_cpu, l3_mapped) = self.alloc_l3_index()?;
         let (cpu, dma) = self.alloc_pt_page()?;
         let pte = (dma & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE;
         // SAFETY: `idx < self.l1_count` and `l1_cpu` is a valid L1 table.
@@ -433,11 +580,16 @@ impl PgTable {
             cpu: cpu.cast::<u64>(),
             dma,
             borrowed: false,
+            pinned,
+            active_l3: 0,
             l3_cpu,
-            l3_dma,
             l3_mapped,
         });
         Ok(dma)
+    }
+
+    pub(crate) fn prealloc_l2(&mut self, idx: usize) -> Result<u64> {
+        self.ensure_l2(idx, true)
     }
 
     fn get_l3(&mut self, l1: usize, l2_idx: usize, create: bool) -> Result<*mut u64> {
@@ -448,7 +600,7 @@ impl PgTable {
             if !create {
                 return Ok(core::ptr::null_mut());
             }
-            self.prealloc_l2(l1)?;
+            self.ensure_l2(l1, false)?;
         }
         let entry = self.l2[l1].as_ref().ok_or(ENOMEM)?;
         if entry.l3_cpu[l2_idx].is_null() {
@@ -457,7 +609,11 @@ impl PgTable {
             }
             /* A slot that links a constant table gets its own copy, at the point of coherency
              * before it replaces the shared one. */
-            let shared = Self::const_of(&self.const_l3, entry.l3_cpu[l2_idx], entry.l3_dma[l2_idx]);
+            let shared = Self::const_of(
+                &self.const_l3,
+                entry.l3_cpu[l2_idx],
+                entry.l3_dma(l2_idx),
+            );
             let (cpu, dma) = match shared {
                 Some(c) => self.alloc_filled_pt_page(c.pte)?,
                 None => self.alloc_pt_page()?,
@@ -471,12 +627,14 @@ impl PgTable {
                 shim::clean_range(unsafe { entry.cpu.add(l2_idx).cast::<u8>() }, 8);
             }
             entry.l3_cpu[l2_idx] = cpu.cast::<u64>();
-            entry.l3_dma[l2_idx] = dma;
             entry.l3_mapped[l2_idx] = if shared.is_some() {
                 PT_ENTRIES as u16
             } else {
                 0
             };
+            if shared.is_none() {
+                entry.active_l3 = entry.active_l3.saturating_add(1);
+            }
         }
         Ok(self.l2[l1].as_ref().ok_or(ENOMEM)?.l3_cpu[l2_idx])
     }
@@ -509,7 +667,7 @@ impl PgTable {
             if whole || start < va || end - start < slot {
                 self.get_l3(l1, l2, true)?;
             } else {
-                self.prealloc_l2(l1)?;
+                self.ensure_l2(l1, false)?;
             }
             cur = start + slot;
         }
@@ -568,7 +726,7 @@ impl PgTable {
                 Some(e) => {
                     e.l3_cpu[l2].is_null()
                         && (own_empty
-                            || Self::const_of(&self.const_l3, e.l3_cpu[l2], e.l3_dma[l2]).is_some())
+                            || Self::const_of(&self.const_l3, e.l3_cpu[l2], e.l3_dma(l2)).is_some())
                 }
             };
             if needs {
@@ -631,11 +789,14 @@ impl PgTable {
             let run = (PT_ENTRIES - l3).min(total_pages - idx);
             if let (Some(c), Some(entry)) = (link, self.l2[l1].as_mut()) {
                 if run == PT_ENTRIES && entry.l3_cpu[l2].is_null() {
-                    if entry.l3_dma[l2] != c.dma {
+                    let prev_dma = entry.l3_dma(l2);
+                    if prev_dma != c.dma {
                         let desc = (c.dma & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE;
                         // SAFETY: `l2 < PT_ENTRIES` and `entry.cpu` is a valid L2 page.
                         unsafe { core::ptr::write_volatile(entry.cpu.add(l2), desc) };
-                        entry.l3_dma[l2] = c.dma;
+                        if prev_dma == 0 {
+                            entry.active_l3 = entry.active_l3.saturating_add(1);
+                        }
                         entry.l3_mapped[l2] = PT_ENTRIES as u16;
                         linked = match linked {
                             Some((t, lo, _)) if t == l1 => Some((t, lo, l2)),
@@ -753,7 +914,7 @@ impl PgTable {
             return Err(EINVAL);
         }
         if let Err(e) = self.prepare(va, size) {
-            self.reclaim_empty(va, size);
+            let _ = self.reclaim_empty(va, size);
             return Err(e);
         }
         self.write_leaves(va, size, None, |i| {
@@ -789,7 +950,7 @@ impl PgTable {
             .checked_mul(PAGE_SIZE as u64)
             .ok_or(EINVAL)?;
         if let Err(e) = self.prepare(va, size) {
-            self.reclaim_empty(va, size);
+            let _ = self.reclaim_empty(va, size);
             return Err(e);
         }
         self.write_leaves(va, size, None, |i| encode_fw_pte(pages[i], attr_for(i)));
@@ -797,12 +958,12 @@ impl PgTable {
         Ok(())
     }
 
-    /// Clear the leaf entries of `[va, va + size)` and queue L3 tables left empty on
+    /// Clear the leaf entries of `[va, va + size)` and queue L3 and L2 tables left empty on
     /// `freed_pt` (freed by the caller after its TLB invalidation). Returns the number of
     /// entries cleared. Never fails and never stops on a signal.
     pub(crate) fn unmap_range(&mut self, va: u64, size: u64) -> u64 {
         let n = self.clear_range(va, size);
-        self.reclaim_empty(va, size);
+        let _ = self.reclaim_empty(va, size);
         n
     }
 
@@ -856,6 +1017,54 @@ impl PgTable {
         rewritten
     }
 
+    /// Downgrade any valid GPU-cached (`PTE_ATTR_CACHED`) leaves in `[va, va + size)` to
+    /// `PTE_ATTR_UNCACHED` before unmapping, matching `reprot_user`'s SLC teardown ordering.
+    pub(crate) fn downgrade_cached_range(&mut self, va: u64, size: u64) -> u64 {
+        const ATTR_MASK: u64 = 3 << 2;
+        let mask = (PAGE_SIZE as u64) - 1;
+        if size == 0 || (va & mask) != 0 || (size & mask) != 0 {
+            return 0;
+        }
+        let total_pages = (size / (PAGE_SIZE as u64)) as usize;
+        let mut idx = 0usize;
+        let mut rewritten = 0u64;
+        while idx < total_pages {
+            if idx != 0 {
+                shim::cond_resched();
+            }
+            let cur = va + (idx as u64) * (PAGE_SIZE as u64);
+            let l1 = ((cur >> L1_SHIFT) as usize) & (self.l1_count - 1);
+            let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let l3 = ((cur >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let run = (PT_ENTRIES - l3).min(total_pages - idx);
+            idx += run;
+            let tbl = match self.l2[l1].as_ref() {
+                Some(entry) => entry.l3_cpu[l2],
+                None => core::ptr::null_mut(),
+            };
+            if tbl.is_null() {
+                continue;
+            }
+            let mut any = false;
+            for j in 0..run {
+                // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
+                let old = unsafe { core::ptr::read_volatile(tbl.add(l3 + j)) };
+                if (old & PTE_VALID) != 0 && (old & ATTR_MASK) == PTE_ATTR_CACHED {
+                    let pte = (old & !ATTR_MASK) | PTE_ATTR_UNCACHED;
+                    // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
+                    unsafe { core::ptr::write_volatile(tbl.add(l3 + j), pte) };
+                    rewritten += 1;
+                    any = true;
+                }
+            }
+            if any && self.clean_tables {
+                // SAFETY: `[l3 .. l3 + run)` lies within the L3 page.
+                self.clean_leaves(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
+            }
+        }
+        rewritten
+    }
+
     /// `unmap_range` without freeing empty tables: within a VM_BIND batch a later op may
     /// write into a table an earlier one emptied (`bind_batch` reclaims once at the end).
     pub(crate) fn clear_range(&mut self, va: u64, size: u64) -> u64 {
@@ -876,12 +1085,13 @@ impl PgTable {
             let l3 = ((cur >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
             let run = (PT_ENTRIES - l3).min(total_pages - idx);
             idx += run;
+            let consts = self.const_l3;
             let Some(entry) = self.l2[l1].as_mut() else {
                 continue;
             };
             let tbl = entry.l3_cpu[l2];
             if tbl.is_null() {
-                if entry.l3_dma[l2] == 0 {
+                if Self::const_of(&consts, tbl, entry.l3_dma(l2)).is_none() {
                     continue;
                 }
                 /* The slot links a constant table: a whole one drops the link. `prepare_clear`
@@ -896,9 +1106,12 @@ impl PgTable {
                     // SAFETY: inside the L2 page.
                     shim::clean_range_nodsb(unsafe { entry.cpu.add(l2).cast::<u8>() }, 8);
                 }
-                entry.l3_dma[l2] = 0;
+                entry.active_l3 = entry.active_l3.saturating_sub(1);
                 unmapped += u64::from(entry.l3_mapped[l2]);
                 entry.l3_mapped[l2] = 0;
+                continue;
+            }
+            if entry.l3_mapped[l2] == 0 {
                 continue;
             }
             let mut cleared = 0u16;
@@ -923,42 +1136,64 @@ impl PgTable {
         unmapped
     }
 
-    /// Unlink the owned L3 tables of `[va, va + size)` that map nothing and queue them on
-    /// `freed_pt`. A table stays linked if the list cannot grow.
-    pub(crate) fn reclaim_empty(&mut self, va: u64, size: u64) {
+    /// Unlink empty owned L3 tables and empty unpinned owned L2 tables in `[va, va + size)` and
+    /// queue their DMA pages on `freed_pt` (freed strictly after TLB invalidation). Returns
+    /// `true` if any L2 table was unlinked, signaling callers using range TLBI to flush the full
+    /// ASID so no intermediate walk-cache entry can still reference the freed L2 page. A table
+    /// stays linked if `freed_pt` cannot grow.
+    pub(crate) fn reclaim_empty(&mut self, va: u64, size: u64) -> bool {
         let Some(end) = va.checked_add(size) else {
-            return;
+            return false;
         };
         let gfp = self.gfp();
         let mut cur = va;
+        let mut reclaimed_l2 = false;
         while cur < end {
             let l1 = ((cur >> L1_SHIFT) as usize) & (self.l1_count - 1);
-            let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
-            cur = (cur | ((1u64 << L2_SHIFT) - 1)) + 1;
+            let l1_end = end.min((cur | ((1u64 << L1_SHIFT) - 1)).saturating_add(1));
             let Some(entry) = self.l2[l1].as_mut() else {
+                cur = l1_end;
                 continue;
             };
-            let tbl = entry.l3_cpu[l2];
-            if tbl.is_null() || entry.l3_mapped[l2] != 0 {
-                continue;
+            while cur < l1_end {
+                let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+                cur = (cur | ((1u64 << L2_SHIFT) - 1)).saturating_add(1);
+                let tbl = entry.l3_cpu[l2];
+                if tbl.is_null() || entry.l3_mapped[l2] != 0 {
+                    continue;
+                }
+                let l3_dma = entry.l3_dma(l2);
+                if self.freed_pt.push((tbl.cast::<u8>(), l3_dma), gfp).is_err() {
+                    continue;
+                }
+                // SAFETY: `l2 < PT_ENTRIES` and `entry.cpu` is a valid L2 page.
+                unsafe { core::ptr::write_volatile(entry.cpu.add(l2), 0) };
+                if self.clean_tables {
+                    // SAFETY: inside the L2 page.
+                    shim::clean_range_nodsb(unsafe { entry.cpu.add(l2).cast::<u8>() }, 8);
+                }
+                entry.l3_cpu[l2] = core::ptr::null_mut();
+                entry.active_l3 = entry.active_l3.saturating_sub(1);
+                self.pt_pages = self.pt_pages.saturating_sub(1);
             }
-            if self
-                .freed_pt
-                .push((tbl.cast::<u8>(), entry.l3_dma[l2]), gfp)
-                .is_err()
-            {
-                continue;
+            if !entry.borrowed && !entry.pinned && entry.active_l3 == 0 {
+                let l2_cpu = entry.cpu.cast::<u8>();
+                let l2_dma = entry.dma;
+                if self.freed_pt.push((l2_cpu, l2_dma), gfp).is_ok() {
+                    // SAFETY: `l1 < self.l1_count` and `l1_cpu` is a valid L1 page.
+                    unsafe { core::ptr::write_volatile(self.l1_cpu.add(l1), 0) };
+                    if self.clean_tables {
+                        // SAFETY: `l1_cpu.add(l1)` is inside the L1 page.
+                        shim::clean_range_nodsb(unsafe { self.l1_cpu.add(l1).cast::<u8>() }, 8);
+                    }
+                    self.l2[l1] = None;
+                    self.pt_pages = self.pt_pages.saturating_sub(1);
+                    reclaimed_l2 = true;
+                }
             }
-            // SAFETY: `l2 < PT_ENTRIES` and `entry.cpu` is a valid L2 page.
-            unsafe { core::ptr::write_volatile(entry.cpu.add(l2), 0) };
-            if self.clean_tables {
-                // SAFETY: inside the L2 page.
-                shim::clean_range_nodsb(unsafe { entry.cpu.add(l2).cast::<u8>() }, 8);
-            }
-            entry.l3_cpu[l2] = core::ptr::null_mut();
-            entry.l3_dma[l2] = 0;
-            self.pt_pages = self.pt_pages.saturating_sub(1);
+            cur = l1_end;
         }
+        reclaimed_l2
     }
 
     /// DMA address of the L3 table that maps `va`, 0 for none.
@@ -966,7 +1201,7 @@ impl PgTable {
     pub(crate) fn l3_dma_of(&self, va: u64) -> u64 {
         let l1 = ((va >> L1_SHIFT) as usize) & (self.l1_count - 1);
         let l2 = ((va >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
-        self.l2[l1].as_ref().map_or(0, |e| e.l3_dma[l2])
+        self.l2[l1].as_ref().map_or(0, |e| e.l3_dma(l2))
     }
 
     #[cfg(CONFIG_KUNIT = "y")]
@@ -979,7 +1214,7 @@ impl PgTable {
         };
         let tbl = entry.l3_cpu[l2];
         if tbl.is_null() {
-            return Self::const_of(&self.const_l3, tbl, entry.l3_dma[l2]).map_or(0, |c| c.pte);
+            return Self::const_of(&self.const_l3, tbl, entry.l3_dma(l2)).map_or(0, |c| c.pte);
         }
         // SAFETY: `l3 < PT_ENTRIES` and `tbl` is a valid L3 page.
         unsafe { core::ptr::read_volatile(tbl.add(l3)) }
@@ -1023,7 +1258,7 @@ impl Drop for PgTable {
             if let Some(entry) = slot.take() {
                 for (i, &tbl) in entry.l3_cpu.iter().enumerate() {
                     if !tbl.is_null() {
-                        shim::dma_free(self.dev, PAGE_SIZE, tbl.cast::<u8>(), entry.l3_dma[i]);
+                        shim::dma_free(self.dev, PAGE_SIZE, tbl.cast::<u8>(), entry.l3_dma(i));
                     }
                 }
                 if !entry.borrowed && !entry.cpu.is_null() {
@@ -1181,6 +1416,10 @@ pub(crate) struct Uat {
     /// One bit per ASID: a command naming its root's current incarnation went to firmware
     /// (`mark_binding_published`; stock `binding_published`).
     binding_published: AtomicU64,
+    /// Number of live `Vm` instances attached to this UAT (for Stage A quiescence checks).
+    live_vms: AtomicU32,
+    /// Sticky latch set if any `Vm::drop` had to retain an address space after failed detach.
+    address_space_leaked: AtomicBool,
 }
 
 // SAFETY: Interior pointers are synchronized by `asids`, `kernel_pt`, `kernel_lower_pt`, or PPL lock.
@@ -1189,10 +1428,36 @@ unsafe impl Send for Uat {}
 unsafe impl Sync for Uat {}
 
 impl Uat {
+    #[inline]
+    pub(crate) fn note_vm_created(&self) {
+        self.live_vms.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub(crate) fn note_vm_dropped(&self) {
+        self.live_vms.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub(crate) fn live_vms(&self) -> u32 {
+        self.live_vms.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn note_address_space_leaked(&self) {
+        self.address_space_leaked.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn address_space_leaked(&self) -> bool {
+        self.address_space_leaked.load(Ordering::Acquire)
+    }
+
     pub(crate) fn new(
         dev: *mut bindings::device,
         spec: &'static ChipSpec,
     ) -> Result<kernel::sync::Arc<Self>> {
+        validate_dt_reserved_regions(dev, spec.uat_oas_bits)?;
         let mem_ttbs = ReservedRegion::map(dev, c"ttbs");
         let mem_handoff = ReservedRegion::map(dev, c"handoff");
         let mem_pagetables = ReservedRegion::map(dev, c"pagetables");
@@ -1301,20 +1566,15 @@ impl Uat {
             owned: true,
         };
 
-        let mut kpt = PgTable::new(dev)?;
-        let mut klpt = PgTable::new(dev)?;
+        let mut kpt = PgTable::new_with_l1(dev, spec.uat_l1_entries())?;
+        let mut klpt = PgTable::new_with_l1(dev, spec.uat_l1_entries())?;
         klpt.native_gpu = spec.has_flag(crate::chip::CHIP_F_NATIVE_GPU_PERMS);
         /* Firmware samples these kernel-lower links at startup: compact render and tables,
          * plus the canonical queue arena on M5. */
-        let m5 = spec.is_m5_family();
-        let merged = spec.is_sksm_v26b123();
-        if m5 || merged {
-            klpt.prealloc_l2(1)?;
-            klpt.prealloc_l2(7)?;
-            if m5 {
-                klpt.prealloc_l2(8)?;
-            }
+        for &l2 in spec.klpt_prealloc_l2 {
+            klpt.prealloc_l2(l2)?;
         }
+        let merged = spec.has_flag(crate::chip::CHIP_F_UAT_MERGED_ROOTS);
         let mut secondary_l1_cpu = core::ptr::null_mut();
 
         if let Some(ref pt) = mem_pagetables {
@@ -1348,6 +1608,18 @@ impl Uat {
             }
         }
 
+        if spec.is_tier3() && mem_shared_l2.is_none() {
+            if !dev.is_null() {
+                // SAFETY: `dev` is live during probe.
+                let d: &kernel::device::Device = unsafe { kernel::device::Device::from_raw(dev) };
+                dev_err!(
+                    d,
+                    "Tier 3 UAT requires DT reserved memory-region \"shared-l2\"\n"
+                );
+            }
+            return Err(ENODEV);
+        }
+
         if let Some(ref sl2) = mem_shared_l2 {
             if kpt.l1_count > 2 {
                 shim::zero_region(sl2.cpu, PAGE_SIZE, sl2.is_wb);
@@ -1365,12 +1637,8 @@ impl Uat {
 
         if spec.uat_mode == UatMode::PublishedRoots && handoff_from_dt && !handoff_cpu.is_null() {
             let h = handoff_cpu;
-            let init_slot = match (m5, merged) {
-                (true, _) => 0xffff,
-                (_, true) => u32::MAX,
-                _ => 0,
-            };
-            let init_unk2 = u8::from(m5);
+            let init_slot = spec.handoff_init_slot;
+            let init_unk2 = spec.handoff_init_unk2;
             // SAFETY: `handoff_cpu` maps the DT `handoff` reserved region (>= PAGE_SIZE).
             unsafe {
                 core::ptr::write_volatile(&raw mut (*h).magic_ap, PPL_MAGIC_V2.to_le());
@@ -1471,6 +1739,8 @@ impl Uat {
                 kernel_lower_pt <- new_mutex!(klpt),
                 tlbi_count: AtomicU64::new(0),
                 binding_published: AtomicU64::new(0),
+                live_vms: AtomicU32::new(0),
+                address_space_leaked: AtomicBool::new(false),
             }),
             GFP_KERNEL,
         )?;
@@ -1516,7 +1786,11 @@ impl Uat {
             kpt.take_freed_pt()
         };
         if !freed.is_empty() {
-            self.tlbi_all();
+            if !self.secondary_l1_cpu.is_null() {
+                self.sync_and_mirror();
+            } else {
+                self.tlbi_all();
+            }
             PgTable::free_pt_pages(self.dev, freed);
         }
     }
@@ -1553,13 +1827,15 @@ impl Uat {
     }
 
     fn ppl_magic(&self) -> u64 {
-        let mut ver = [0u32; 1];
-        if shim::of_read_u32_array(self.dev, c"apple,g16-handoff-version", &mut ver) == 0
-            && ver[0] >= 2
-        {
+        let prop = self
+            .spec
+            .classic
+            .and_then(|c| c.handoff.as_ref())
+            .map_or(c"apple,g16-handoff-version", |h| h.property);
+        if crate::abi::read_handoff_version(self.dev, prop).is_some_and(|ver| ver >= 2) {
             return PPL_MAGIC_V3;
         }
-        if self.spec.gpu_gen >= 15 {
+        if self.spec.has_flag(crate::chip::CHIP_F_PPL_MAGIC_V3) {
             PPL_MAGIC_V3
         } else {
             PPL_MAGIC_V2
@@ -1682,6 +1958,11 @@ impl Uat {
         if self.handoff_from_dt && !self.handoff_cpu.is_null() {
             let h = self.handoff_cpu;
             let magic = self.ppl_magic();
+            let (cur_slot, unk2) = if self.spec.is_tier3() {
+                (0u32, 0u8)
+            } else {
+                (0xffffu32, 1u8)
+            };
             // SAFETY: `handoff_cpu` is valid for writes.
             unsafe {
                 core::ptr::write_volatile(&raw mut (*h).magic_fw, 0);
@@ -1689,8 +1970,8 @@ impl Uat {
                 core::ptr::write_volatile(&raw mut (*h).lock_ap, 0);
                 core::ptr::write_volatile(&raw mut (*h).lock_fw, 0);
                 core::ptr::write_volatile(&raw mut (*h).turn, 0);
-                core::ptr::write_volatile(&raw mut (*h).cur_slot, 0xffffu32.to_le());
-                core::ptr::write_volatile(&raw mut (*h).unk2, 1);
+                core::ptr::write_volatile(&raw mut (*h).cur_slot, cur_slot.to_le());
+                core::ptr::write_volatile(&raw mut (*h).unk2, unk2);
                 shim::zero_region(
                     (&raw mut (*h).flush).cast::<u8>(),
                     core::mem::size_of::<[UatFlushInfo; MAX_ASIDS + 1]>(),
@@ -1829,7 +2110,7 @@ impl Uat {
             }
         }
 
-        if !self.spec.is_sksm_v26b123() {
+        if !self.spec.has_flag(crate::chip::CHIP_F_UAT_MERGED_ROOTS) {
             for i in 3..kpt.l1_count {
                 // SAFETY: inside L1 page.
                 unsafe { core::ptr::write_volatile(kpt.l1_cpu.add(i), 0) };
@@ -1840,6 +2121,11 @@ impl Uat {
         drop(kpt);
         self.sync_and_mirror();
         Ok((roots, fw_l2))
+    }
+
+    #[inline]
+    pub(crate) fn ttbat_phys(&self) -> u64 {
+        self.ttbat_dma
     }
 
     pub(crate) fn sync_and_mirror(&self) {
@@ -1885,12 +2171,15 @@ impl Uat {
                 return Err(ENOSPC);
             };
             g.bitmap |= 1u64 << free;
-            let generation = next_asid_generation(g.generations[free], self.spec.is_m5_family());
+            let generation = next_asid_generation(
+                g.generations[free],
+                self.spec.has_flag(crate::chip::CHIP_F_NONZERO_ASID_GEN),
+            );
             g.generations[free] = generation;
             (free, generation)
         };
 
-        let ttb1_val = if self.spec.uat_mode == UatMode::PublishedRoots {
+        let ttb1_val = if self.spec.shares_kernel_ttb1() {
             let kpt_dma = self.kernel_pt.lock().l1_dma;
             kpt_dma | PTE_VALID | ((slot as u64) << 48)
         } else {
@@ -1929,7 +2218,7 @@ impl Uat {
                 g.incarnations[slot] = next_binding_incarnation(
                     g.incarnations[slot],
                     published,
-                    self.spec.is_classic_g16(),
+                    self.spec.has_flag(crate::chip::CHIP_F_INC_PER_BINDING),
                 );
                 g.owners[slot] = owner;
             }
@@ -2008,9 +2297,7 @@ impl Uat {
 
     pub(crate) fn tlbi_range(&self, asid: u32, va: u64, size: u64) {
         self.tlbi_count.fetch_add(1, Ordering::Relaxed);
-        if self.spec.has_flag(crate::chip::CHIP_F_PAGE_TLBI)
-            || self.spec.m5.is_some_and(|b| b.page_tlbi)
-        {
+        if self.spec.has_flag(crate::chip::CHIP_F_PAGE_TLBI) {
             /* One `tlbi vae1os` per page, the whole ASID past 2048 pages (stock mem.rs
              * `tlbi_pages`, `PAGE_TLBI_MAX_PAGES`). */
             let first = va >> PAGE_SHIFT;

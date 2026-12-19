@@ -3072,8 +3072,13 @@ static int macaudio_parse_of_component(struct device_node *node, int index,
 						index, &args);
 	if (ret)
 		return ret;
+	ret = snd_soc_get_dai_name(&args, &comp->dai_name);
+	if (ret) {
+		of_node_put(args.np);
+		return ret;
+	}
 	comp->of_node = args.np;
-	return snd_soc_get_dai_name(&args, &comp->dai_name);
+	return 0;
 }
 
 /*
@@ -3101,26 +3106,40 @@ static int macaudio_parse_of_be_dai_link(struct macaudio_snd_data *ma,
 	link->num_cpus = 1;
 	link->cpus = devm_kzalloc(dev, sizeof(*comp), GFP_KERNEL);
 
-	if (!link->codecs || !link->cpus)
+	if (!link->codecs || !link->cpus) {
+		link->num_codecs = 0;
+		link->num_cpus = 0;
 		return -ENOMEM;
+	}
 
 	link->num_platforms = 0;
 
 	for_each_link_codecs(link, i, comp) {
 		ret = macaudio_parse_of_component(codec, codec_base + i, comp);
-		if (ret)
-			return dev_err_probe(ma->card.dev, ret, "parsing CODEC DAI of link '%s' at %pOF\n",
-					     link->name, codec);
+		if (ret) {
+			dev_err_probe(ma->card.dev, ret,
+				      "parsing CODEC DAI of link '%s' at %pOF\n",
+				      link->name, codec);
+			goto err_put;
+		}
 	}
 
 	ret = macaudio_parse_of_component(cpu, be_index, link->cpus);
-	if (ret)
-		return dev_err_probe(ma->card.dev, ret, "parsing CPU DAI of link '%s' at %pOF\n",
-				     link->name, codec);
+	if (ret) {
+		dev_err_probe(ma->card.dev, ret,
+			      "parsing CPU DAI of link '%s' at %pOF\n",
+			      link->name, cpu);
+		goto err_put;
+	}
 
 	link->name = link->cpus[0].dai_name;
 
 	return 0;
+
+err_put:
+	snd_soc_of_put_dai_link_codecs(link);
+	snd_soc_of_put_dai_link_cpus(link);
+	return ret;
 }
 
 static int macaudio_get_codec_idle_props(struct device_node *np,
@@ -3165,6 +3184,26 @@ static bool macaudio_cpu_has_sense(const struct device_node *cpu_node)
 	return of_property_match_string(cpu_node, "dma-names", "spkr") < 0 ||
 	       of_property_match_string(cpu_node, "dma-names", "sense") >= 0 ||
 	       of_property_match_string(cpu_node, "dma-names", "spkr-tap") >= 0;
+}
+
+static void macaudio_put_dai_links_range(struct snd_soc_card *card, int num_links)
+{
+	int i;
+
+	if (!card->dai_link)
+		return;
+
+	for (i = 0; i < num_links; i++) {
+		snd_soc_of_put_dai_link_codecs(&card->dai_link[i]);
+		snd_soc_of_put_dai_link_cpus(&card->dai_link[i]);
+	}
+}
+
+static void macaudio_put_dai_links(void *data)
+{
+	struct snd_soc_card *card = data;
+
+	macaudio_put_dai_links_range(card, card->num_links);
 }
 
 static int macaudio_parse_of(struct macaudio_snd_data *ma)
@@ -3231,7 +3270,7 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 	for (i = 0; i < ARRAY_SIZE(macaudio_fe_links); i++) {
 		ret = macaudio_copy_link(dev, link, &macaudio_fe_links[i]);
 		if (ret)
-			goto err_free;
+			return ret;
 
 		memcpy(link_props, &macaudio_fe_link_props[i], sizeof(struct macaudio_link_props));
 		if (ma->cfg->fe_dai_names[i])
@@ -3368,6 +3407,7 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 							    ncodecs_per_cpu, cpu, codec);
 			if (ret)
 				goto err_free;
+			num_links++;
 
 			link_props->is_speakers = speakers;
 			link_props->is_headphones = !speakers;
@@ -3381,8 +3421,10 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 
 			link_props->codecs = devm_kcalloc(dev, ncodecs_per_cpu,
 							  sizeof(struct ma_codec_idle), GFP_KERNEL);
-			if (!link_props->codecs)
-				return -ENOMEM;
+			if (!link_props->codecs) {
+				ret = -ENOMEM;
+				goto err_free;
+			}
 			for (i = 0; i < ncodecs_per_cpu; i++) {
 				ret = macaudio_get_codec_idle_props(np, &link_props->codecs[i],
 								    i, be_index, ncodecs_per_cpu);
@@ -3408,8 +3450,6 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 		of_node_put(codec);
 		of_node_put(cpu);
 		cpu = codec = NULL;
-
-		num_links += num_bes;
 	}
 
 	for (i = 0; i < ARRAY_SIZE(macaudio_fe_links); i++) {
@@ -3434,9 +3474,13 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 	if (!ma->has_sense) {
 		for (i = 0; i < ARRAY_SIZE(macaudio_fe_links); i++) {
 			if (ma->link_props[i].is_sense) {
+				snd_soc_of_put_dai_link_codecs(&card->dai_link[i]);
+				snd_soc_of_put_dai_link_cpus(&card->dai_link[i]);
 				memmove(&card->dai_link[i], &card->dai_link[i + 1],
-					(num_links - i - 1) * sizeof (struct snd_soc_dai_link));
+					(num_links - i - 1) * sizeof(*card->dai_link));
 				num_links--;
+				memset(&card->dai_link[num_links], 0,
+				       sizeof(*card->dai_link));
 				break;
 			}
 		}
@@ -3444,24 +3488,14 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 
 	card->num_links = num_links;
 
-	return 0;
+	return devm_add_action_or_reset(dev, macaudio_put_dai_links, card);
 
 err_free:
 	of_node_put(codec);
 	of_node_put(cpu);
 	of_node_put(np);
 
-	if (!card->dai_link)
-		return ret;
-
-	for (i = 0; i < num_links; i++) {
-		/*
-		 * TODO: If we don't go through this path are the references
-		 * freed inside ASoC?
-		 */
-		snd_soc_of_put_dai_link_codecs(&card->dai_link[i]);
-		snd_soc_of_put_dai_link_cpus(&card->dai_link[i]);
-	}
+	macaudio_put_dai_links_range(card, num_links);
 
 	return ret;
 }
@@ -5623,7 +5657,6 @@ static struct platform_driver macaudio_snd_driver = {
 		.name = DRIVER_NAME,
 		.of_match_table = macaudio_snd_device_id,
 		.pm = &snd_soc_pm_ops,
-		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 module_platform_driver(macaudio_snd_driver);
@@ -5641,5 +5674,6 @@ MODULE_LICENSE("GPL");
 #include "macaudio-iface-test.h"
 #if IS_ENABLED(CONFIG_OF_OVERLAY)
 #include "macaudio-amp-level-test.h"
+#include "macaudio-of-refcount-test.h"
 #endif
 #endif

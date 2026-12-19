@@ -2718,8 +2718,12 @@ impl Gpu {
     }
 
     /// Returns the variant of the loaded firmware build and the configuration it runs with, if
-    /// it has its own. An identified SoC refuses a build it does not know, before anything is
-    /// written to the GPU.
+    /// it has its own.
+    ///
+    /// Exact SHA-256 matches are always preferred. If no pinned digest matches, falls back only
+    /// within the reported macOS `major.minor` (and matching core layout) when every pinned build
+    /// in that scope uses the same `variant`, logging a warning with the measured identity.
+    /// Refuses cross-minor, ambiguous-variant, and unversioned images before writing to the GPU.
     ///
     /// Builds can admit the same image with configurations measured on different core layouts.
     /// The first identified build whose configuration admits `cores` (clusters and enabled
@@ -2739,16 +2743,15 @@ impl Gpu {
         };
         let version = Self::os_firmware_version(dev);
         // iBoot strings can be shared by OS releases. Prefer the reported release's
-        // candidate, but admit only an exact loaded image, regardless of that hint.
+        // candidate first so exact matches resolve quickly; only fall back to version
+        // matching after every pinned digest has been checked.
         let preferred = builds
             .iter()
             .filter(|build| Some(build.os_version) == version);
         let others = builds
             .iter()
             .filter(|build| Some(build.os_version) != version);
-        // Measure the loaded TEXT once and try each build against it. A build that is not this
-        // image is not an error while another one may be: only when none is, say what was
-        // measured and what is supported.
+        // Measure the loaded TEXT once and try each build against it.
         let mut measured = match (Self::fw_text_described(dev), unmeasured) {
             // An older loader: no fw-text region at all, at the one release that ran without it.
             // Such loaders write no GPU node version on T8140; /chosen names the boot's release.
@@ -2764,18 +2767,20 @@ impl Gpu {
             }
             _ => Self::measure_text(dev)?,
         };
+        let admits = |build: &fw::variant::Build| {
+            build.config.is_none_or(|config| {
+                config
+                    .core_layout
+                    .cores
+                    .is_none_or(|measured| measured == cores)
+            })
+        };
         let mut identified = None;
         for build in Iterator::chain(preferred, others) {
             let Some(image) = measured.find(build.images) else {
                 continue;
             };
-            let admits = build.config.is_none_or(|config| {
-                config
-                    .core_layout
-                    .cores
-                    .is_none_or(|measured| measured == cores)
-            });
-            if admits {
+            if admits(build) {
                 identified = Some((build, image));
                 break;
             }
@@ -2786,11 +2791,45 @@ impl Gpu {
             dev_info!(dev.as_ref(), "GPU firmware: {}\n", build.name);
             return Ok((build.variant, build.config));
         }
-        dev_err!(
-            dev.as_ref(),
-            "unsupported GPU firmware build: {}\n",
-            measured.identity(builds.iter().flat_map(|build| build.images))
-        );
+        let identity = measured.identity(builds.iter().flat_map(|build| build.images));
+        let reported = version.or_else(Self::chosen_os_version);
+        if let Some(reported) = reported {
+            let mut same_minor = builds.iter().filter(|build| {
+                build.os_version[0] == reported[0]
+                    && build.os_version[1] == reported[1]
+                    && admits(build)
+            });
+            if let Some(first) = same_minor.next() {
+                let mut best = first;
+                let mut uniform_variant = true;
+                for build in same_minor {
+                    if !core::ptr::eq(build.variant, first.variant) {
+                        uniform_variant = false;
+                        break;
+                    }
+                    let b_le = build.os_version <= reported;
+                    let c_le = best.os_version <= reported;
+                    if (b_le != c_le && b_le)
+                        || (b_le == c_le && build.os_version > best.os_version)
+                    {
+                        best = build;
+                    }
+                }
+                if uniform_variant {
+                    dev_warn!(
+                        dev.as_ref(),
+                        "GPU firmware build {} not pinned; falling back to {} (macOS {}.{}.{})\n",
+                        identity,
+                        best.name,
+                        reported[0],
+                        reported[1],
+                        reported[2]
+                    );
+                    return Ok((best.variant, best.config));
+                }
+            }
+        }
+        dev_err!(dev.as_ref(), "unsupported GPU firmware build: {}\n", identity);
         // Builds that differ only in their core layout share an image: list each image once.
         // Compare by name and digest; the address of a `const`-promoted entry is not unique.
         let images = || builds.iter().flat_map(|build| build.images);
@@ -2805,7 +2844,7 @@ impl Gpu {
         dev_err!(
             dev.as_ref(),
             "Unsupported GPU firmware image (reported macOS version {:?})\n",
-            version
+            reported
         );
         Err(ENODEV)
     }

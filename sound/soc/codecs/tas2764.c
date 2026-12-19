@@ -50,6 +50,9 @@ struct tas2764_sdz_group {
 	struct device_node *supply;	/* the SDZ-supply node: the group's key */
 	refcount_t users;
 	bool failed;
+	/* Serializes group-wide mute, ramp, and shutdown across members */
+	struct mutex lock;
+	struct list_head members;
 };
 
 static LIST_HEAD(tas2764_sdz_groups);
@@ -77,6 +80,7 @@ struct tas2764_priv {
 	bool sdz_reg_disabled;
 	bool cold_restore;
 	struct tas2764_sdz_group *sdz_group;
+	struct list_head group_node;
 
 	struct {
 		int tx_mode;
@@ -100,6 +104,11 @@ struct tas2764_priv {
 	/* Muted at a stream's end, until the next one: the bus clock may stop */
 	bool stream_stopped;
 	struct delayed_work shutdown_work;
+	/*
+	 * When the ramp-down of the last mute is over (SDZ group amps only);
+	 * zero until the first mute.
+	 */
+	ktime_t ramp_done;
 	/*
 	 * Orders the fault handler's read and judgement of the latches against
 	 * an unmute clearing a stale clock fault and stream_stopped
@@ -128,6 +137,13 @@ struct tas2764_priv {
  * margin over that.
  */
 #define TAS2764_DEFERRED_SHUTDOWN_MS	150
+
+/*
+ * Mute ramp-down: the amp may not be shut down, or unmuted again, before it
+ * has run.  The wait is a minimum of 6 ms; amps of an SDZ group run their
+ * ramps concurrently and wait once when the last unmuted member mutes.
+ */
+#define TAS2764_RAMP_DOWN_US		6000
 
 static bool tas2764_group_failed(struct tas2764_priv *tas2764)
 {
@@ -164,9 +180,22 @@ static int tas2764_sdz_enable(struct tas2764_priv *tas2764)
 	return ret;
 }
 
+static void tas2764_group_init(struct tas2764_sdz_group *group)
+{
+	mutex_init(&group->lock);
+	INIT_LIST_HEAD(&group->members);
+}
+
 static void tas2764_group_leave(void *data)
 {
-	struct tas2764_sdz_group *group = data;
+	struct tas2764_priv *tas2764 = data;
+	struct tas2764_sdz_group *group = tas2764->sdz_group;
+
+	mutex_lock(&group->lock);
+	list_del_init(&tas2764->group_node);
+	mutex_unlock(&group->lock);
+
+	tas2764->sdz_group = NULL;
 
 	mutex_lock(&tas2764_sdz_groups_lock);
 	if (refcount_dec_and_test(&group->users)) {
@@ -212,11 +241,17 @@ static int tas2764_group_join(struct device *dev, struct tas2764_priv *tas2764)
 	}
 	group->supply = supply;
 	refcount_set(&group->users, 1);
+	tas2764_group_init(group);
 	list_add(&group->node, &tas2764_sdz_groups);
 found:
 	mutex_unlock(&tas2764_sdz_groups_lock);
+
+	mutex_lock(&group->lock);
+	list_add_tail(&tas2764->group_node, &group->members);
+	mutex_unlock(&group->lock);
+
 	tas2764->sdz_group = group;
-	return devm_add_action_or_reset(dev, tas2764_group_leave, group);
+	return devm_add_action_or_reset(dev, tas2764_group_leave, tas2764);
 }
 
 static const char *tas2764_int_ltch0_msgs[8] = {
@@ -641,11 +676,79 @@ static int tas2764_startup(struct snd_pcm_substream *substream, struct snd_soc_d
 	return 0;
 }
 
+/* Sleep until @deadline has elapsed; a no-op if it already has. */
+static void tas2764_wait_ramp_until(ktime_t deadline)
+{
+	s64 left = ktime_us_delta(deadline, ktime_get());
+
+	if (left > 0)
+		usleep_range(left, left + 1000);
+}
+
+/* Sleep until the ramp-down of the last mute is over; a no-op if it is. */
+static void tas2764_wait_ramp(struct tas2764_priv *tas2764)
+{
+	tas2764_wait_ramp_until(tas2764->ramp_done);
+}
+
+/*
+ * The amps of an SDZ group are muted one after the other on stream stop,
+ * XRUN re-prepare, or suspend, and the CPU DAI stops the TDM clock right
+ * after the mute loop returns.  Each member writes MUTE immediately so the
+ * ramps run concurrently; once no member of the group remains unmuted, wait
+ * once for the latest ramp deadline while the TDM clock is still running,
+ * then shut down every non-deferred member and settle once before returning
+ * to the caller.
+ */
+static int tas2764_group_finish_mute(struct tas2764_sdz_group *group)
+{
+	struct tas2764_priv *member;
+	ktime_t deadline = 0;
+	bool any_shutdown = false;
+	int ret = 0;
+
+	lockdep_assert_held(&group->lock);
+
+	list_for_each_entry(member, &group->members, group_node) {
+		if (member->unmuted)
+			return 0;
+		if (ktime_after(member->ramp_done, deadline))
+			deadline = member->ramp_done;
+	}
+
+	tas2764_wait_ramp_until(deadline);
+
+	list_for_each_entry(member, &group->members, group_node) {
+		int err;
+
+		if (member->deferred_shutdown || !member->dac_powered)
+			continue;
+
+		member->dac_powered = false;
+		err = tas2764_update_pwr_ctrl(member);
+		if (err) {
+			if (!ret)
+				ret = err;
+		} else {
+			any_shutdown = true;
+		}
+	}
+
+	/* Wait once after software shutdown for the group to settle */
+	if (any_shutdown)
+		usleep_range(2000, 3000);
+
+	return ret;
+}
+
 static void tas2764_shutdown_work(struct work_struct *work)
 {
 	struct tas2764_priv *tas2764 = container_of(to_delayed_work(work),
 						    struct tas2764_priv, shutdown_work);
 	int ret;
+
+	/* Also true for the flush of suspend and removal, which run the work early */
+	tas2764_wait_ramp(tas2764);
 
 	tas2764->dac_powered = false;
 	ret = tas2764_update_pwr_ctrl(tas2764);
@@ -654,25 +757,62 @@ static void tas2764_shutdown_work(struct work_struct *work)
 		dev_err(tas2764->dev, "deferred shutdown failed: %d\n", ret);
 }
 
-/* A deferred shutdown happens now (suspend, removal) */
+/* Finish any pending shutdown now (suspend, removal) */
 static void tas2764_flush_shutdown(struct tas2764_priv *tas2764)
 {
-	if (cancel_delayed_work_sync(&tas2764->shutdown_work))
+	struct tas2764_sdz_group *group = tas2764->sdz_group;
+
+	if (cancel_delayed_work_sync(&tas2764->shutdown_work)) {
 		tas2764_shutdown_work(&tas2764->shutdown_work.work);
+		return;
+	}
+
+	if (!group || tas2764->deferred_shutdown)
+		return;
+
+	/*
+	 * A partial group mute (e.g. an aborted mute loop) can leave a
+	 * non-deferred member muted with its ramp still running. Finish its
+	 * ramp and software shutdown before sleep or removal.
+	 */
+	mutex_lock(&group->lock);
+	if (tas2764->dac_powered && !tas2764->unmuted) {
+		int ret;
+
+		tas2764_wait_ramp(tas2764);
+		tas2764->dac_powered = false;
+		ret = tas2764_update_pwr_ctrl(tas2764);
+		if (ret && !tas2764_group_failed(tas2764))
+			dev_err(tas2764->dev, "deferred shutdown failed: %d\n", ret);
+		if (!ret)
+			usleep_range(2000, 3000);
+	}
+	mutex_unlock(&group->lock);
 }
 
 static int tas2764_mute(struct snd_soc_dai *dai, int mute, int direction)
 {
 	struct tas2764_priv *tas2764 =
 			snd_soc_component_get_drvdata(dai->component);
-	int ret;
+	struct tas2764_sdz_group *group = tas2764->sdz_group;
+	int ret = 0;
+
+	/*
+	 * Cancel any pending or running deferred shutdown in both directions
+	 * before taking the group lock or touching dac_powered, PWR_CTRL, or
+	 * ramp_done.
+	 */
+	cancel_delayed_work_sync(&tas2764->shutdown_work);
+
+	if (group)
+		mutex_lock(&group->lock);
 
 	if (!mute) {
+		/* A mute's ramp-down still running is waited out before unmute */
+		tas2764_wait_ramp(tas2764);
+
 		if (tas2764->deferred_shutdown) {
 			unsigned int latched;
-
-			/* still muted from the last stream: no shutdown in between */
-			cancel_delayed_work_sync(&tas2764->shutdown_work);
 
 			/*
 			 * A clock fault the amp latched while the bus was stopped is
@@ -695,36 +835,70 @@ static int tas2764_mute(struct snd_soc_dai *dai, int mute, int direction)
 		tas2764->dac_powered = true;
 		ret = tas2764_update_pwr_ctrl(tas2764);
 		if (ret)
-			return ret;
+			goto out_unlock;
+
+		tas2764->unmuted = true;
+		ret = tas2764_update_pwr_ctrl(tas2764);
+		goto out_unlock;
 	}
 
-	tas2764->unmuted = !mute;
-	ret = tas2764_update_pwr_ctrl(tas2764);
-	if (ret)
-		return ret;
+	/* Already in software shutdown (e.g. duplicate mute after work ran) */
+	if (!tas2764->dac_powered) {
+		tas2764->unmuted = false;
+		goto out_unlock;
+	}
 
-	if (mute) {
-		/* Wait for ramp-down */
-		usleep_range(6000, 7000);
+	if (tas2764->unmuted) {
+		tas2764->unmuted = false;
+		ret = tas2764_update_pwr_ctrl(tas2764);
+		if (group)
+			tas2764->ramp_done = ktime_add_us(ktime_get(),
+							  TAS2764_RAMP_DOWN_US);
+		else if (!ret)
+			/* Wait for ramp-down */
+			usleep_range(6000, 7000);
+	}
 
-		if (tas2764->deferred_shutdown) {
+	if (tas2764->deferred_shutdown) {
+		if (!ret) {
 			/* the bus still runs: shut down once its clock has stopped */
 			WRITE_ONCE(tas2764->stream_stopped, true);
 			schedule_delayed_work(&tas2764->shutdown_work,
 					      msecs_to_jiffies(TAS2764_DEFERRED_SHUTDOWN_MS));
-			return 0;
 		}
+		if (group) {
+			int err = tas2764_group_finish_mute(group);
 
-		tas2764->dac_powered = false;
-		ret = tas2764_update_pwr_ctrl(tas2764);
-		if (ret)
-			return ret;
-
-		/* Wait a bit after shutdown */
-		usleep_range(2000, 3000);
+			if (!ret)
+				ret = err;
+		}
+		goto out_unlock;
 	}
 
-	return 0;
+	if (group) {
+		int err = tas2764_group_finish_mute(group);
+
+		if (!ret)
+			ret = err;
+		goto out_unlock;
+	}
+
+	if (ret)
+		goto out_unlock;
+
+	tas2764->dac_powered = false;
+	ret = tas2764_update_pwr_ctrl(tas2764);
+	if (ret)
+		goto out_unlock;
+
+	/* Wait a bit after shutdown */
+	usleep_range(2000, 3000);
+
+out_unlock:
+	if (group)
+		mutex_unlock(&group->lock);
+
+	return ret;
 }
 
 static int tas2764_set_bitwidth(struct tas2764_priv *tas2764, int bitwidth)
@@ -1853,6 +2027,7 @@ static int tas2764_i2c_probe(struct i2c_client *client)
 
 	tas2764->dev = &client->dev;
 	tas2764->irq = client->irq;
+	INIT_LIST_HEAD(&tas2764->group_node);
 	INIT_DELAYED_WORK(&tas2764->shutdown_work, tas2764_shutdown_work);
 	result = devm_mutex_init(&client->dev, &tas2764->fault_lock);
 	if (result)
@@ -1905,10 +2080,13 @@ static int tas2764_i2c_probe(struct i2c_client *client)
 
 	tas2764_init_controls(controls);
 
-	return devm_snd_soc_register_component(tas2764->dev,
-					       &controls->driver,
-					       tas2764_dai_driver,
-					       ARRAY_SIZE(tas2764_dai_driver));
+	result = devm_snd_soc_register_component(tas2764->dev,
+						 &controls->driver,
+						 tas2764_dai_driver,
+						 ARRAY_SIZE(tas2764_dai_driver));
+	if (!result)
+		device_enable_async_suspend(&client->dev);
+	return result;
 }
 
 static const struct i2c_device_id tas2764_i2c_id[] = {
@@ -1967,7 +2145,6 @@ static struct i2c_driver tas2764_i2c_driver = {
 		.name   = "tas2764",
 		.of_match_table = of_match_ptr(tas2764_of_match),
 		.pm     = pm_sleep_ptr(&tas2764_pm_ops),
-		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe      = tas2764_i2c_probe,
 	.id_table   = tas2764_i2c_id,
@@ -1981,5 +2158,6 @@ MODULE_LICENSE("GPL v2");
 #if IS_ENABLED(CONFIG_SND_SOC_TAS2764_KUNIT_TEST)
 #include "tas2764-bop-test.h"
 #include "tas2764-bclk-ratio-test.h"
+#include "tas2764-mute-test.h"
 #include "tas2764-pm-test.h"
 #endif

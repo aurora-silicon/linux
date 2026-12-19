@@ -75,6 +75,15 @@ enum nl80211_iftype {
 	NL80211_IFTYPE_P2P_CLIENT = 8,
 	NL80211_IFTYPE_P2P_DEVICE = 10,
 };
+#define BRCMF_E_LINK 1
+#define BRCMF_E_SET_SSID 2
+#define BRCMF_E_DEAUTH 3
+#define BRCMF_E_DEAUTH_IND 4
+#define BRCMF_E_DISASSOC_IND 5
+#define BRCMF_E_ROAM 6
+#define BRCMF_E_PSK_SUP 7
+#define BRCMF_EVENT_MSG_LINK 0x01
+#define BRCMF_E_STATUS_SUCCESS 0
 enum {
 	BRCMF_VIF_STATUS_READY = 0,
 	BRCMF_VIF_STATUS_CONNECTING = 1,
@@ -101,11 +110,14 @@ struct brcmf_cfg80211_profile {
 	int use_fwsup;
 };
 struct brcmf_if;
+struct completion { bool done; };
 struct brcmf_cfg80211_vif {
 	struct brcmf_if *ifp;
 	struct wireless_dev wdev;
 	struct brcmf_cfg80211_profile profile;
 	unsigned long sme_state;
+	struct completion link_down;
+	struct completion join_cancel_done;
 };
 struct brcmf_bus {
 	enum brcmf_bus_state state;
@@ -115,19 +127,32 @@ struct brcmf_bus {
 struct brcmf_pub {
 	struct brcmf_bus *bus_if;
 	struct brcmf_if *iflist[BRCMF_MAX_IFS];
+	struct brcmf_cfg80211_info *config;
 };
 struct brcmf_if {
 	struct brcmf_pub *drvr;
 	struct brcmf_cfg80211_vif *vif;
 	struct net_device *ndev;
 	int bsscfgidx;
+	int ifidx;
 	unsigned int netif_stop;
 	int netif_stop_lock;
 };
 struct brcmf_cfg80211_info {
 	struct brcmf_pub *pub;
+	struct wiphy *wiphy;
 	unsigned long scan_status;
+	int channel;
+	struct completion vif_disabled;
 };
+struct brcmf_event_msg {
+	u16 event_code;
+	u16 status;
+	u16 reason;
+	u16 flags;
+	u8 addr[ETH_ALEN];
+};
+struct ieee80211_channel { int _unused; };
 struct brcmf_scb_val_le {
 	__le32 val;
 	u8 ea[ETH_ALEN];
@@ -198,6 +223,7 @@ static inline bool test_and_clear_bit(int bit, unsigned long *p)
 	*p &= ~BIT(bit);
 	return was;
 }
+static inline void set_bit(int bit, unsigned long *p) { *p |= BIT(bit); }
 static inline void clear_bit(int bit, unsigned long *p) { *p &= ~BIT(bit); }
 static inline struct brcmf_cfg80211_info *wiphy_to_cfg(struct wiphy *w) { return w->cfg; }
 static inline void *netdev_priv(struct net_device *d) { return d->priv; }
@@ -235,6 +261,93 @@ static void brcmf_btcoex_set_mode(struct brcmf_cfg80211_vif *v, int m, u16 d)
 	(void)v; (void)m; (void)d;
 }
 static void brcmf_set_pmk(struct brcmf_if *i, u8 *p, u16 l) { (void)i; (void)p; (void)l; }
+static inline bool test_bit(int bit, const unsigned long *p) { return (*p >> bit) & 1UL; }
+static inline void complete(struct completion *c) { c->done = true; }
+static inline struct brcmf_cfg80211_info *cfg_to_cfg(struct wiphy *w) { return w->cfg; }
+static struct net_device *brcmf_cfg_to_ndev = NULL;
+static struct net_device *cfg_to_ndev(struct brcmf_cfg80211_info *c)
+{
+	(void)c;
+	return brcmf_cfg_to_ndev;
+}
+#define ndev_to_prof(ndev) (&((struct brcmf_if *)netdev_priv(ndev))->vif->profile)
+static void brcmf_init_prof(struct brcmf_cfg80211_profile *p) { memset(p, 0, sizeof(*p)); }
+static void brcmf_proto_delete_peer(struct brcmf_pub *d, int i, u8 *a)
+{
+	(void)d; (void)i; (void)a;
+}
+static bool notify_linkup, notify_linkdown, notify_ibss, notify_ap, notify_nonetwork;
+static bool brcmf_is_linkup(struct brcmf_cfg80211_vif *v, const struct brcmf_event_msg *e)
+{
+	(void)v; (void)e;
+	return notify_linkup;
+}
+static bool brcmf_is_linkdown(struct brcmf_cfg80211_vif *v, const struct brcmf_event_msg *e)
+{
+	(void)v; (void)e;
+	return notify_linkdown;
+}
+static bool brcmf_is_nonetwork(struct brcmf_cfg80211_info *c, const struct brcmf_event_msg *e)
+{
+	(void)c; (void)e;
+	return notify_nonetwork;
+}
+static bool brcmf_is_apmode(struct brcmf_cfg80211_vif *v) { (void)v; return notify_ap; }
+static bool brcmf_is_ibssmode(struct brcmf_cfg80211_vif *v) { (void)v; return notify_ibss; }
+static bool brcmf_join_canceling(struct brcmf_cfg80211_vif *v) { (void)v; return false; }
+static s32 brcmf_notify_connect_status_ap(struct brcmf_cfg80211_info *c, struct net_device *d,
+					  const struct brcmf_event_msg *e, void *data)
+{
+	(void)c; (void)d; (void)e; (void)data;
+	return 0;
+}
+static void brcmf_log_reassoc_event(struct brcmf_cfg80211_info *c, struct brcmf_if *i,
+				    const struct brcmf_event_msg *e)
+{
+	(void)c; (void)i; (void)e;
+}
+static void brcmf_inform_ibss(struct brcmf_cfg80211_info *c, struct net_device *d, const u8 *a)
+{
+	(void)c; (void)d; (void)a;
+}
+static void cfg80211_ibss_joined(struct net_device *d, const u8 *a,
+				 struct ieee80211_channel *ch, int gfp)
+{
+	(void)d; (void)a; (void)ch; (void)gfp;
+}
+static struct ieee80211_channel channel;
+static struct ieee80211_channel *ieee80211_get_channel(struct wiphy *w, int freq)
+{
+	(void)w; (void)freq;
+	return &channel;
+}
+static u16 brcmf_map_fw_linkdown_reason(const struct brcmf_event_msg *e) { (void)e; return 0; }
+/* The join result reporter, settable: -EALREADY when the watchdog had it. */
+static s32 connect_done_ret;
+static unsigned int connect_done_calls, roaming_done_calls;
+static s32 brcmf_bss_connect_done(struct brcmf_cfg80211_info *c, struct net_device *d,
+				  const struct brcmf_event_msg *e, bool completed)
+{
+	(void)c; (void)d; (void)e; (void)completed;
+	connect_done_calls++;
+	return connect_done_ret;
+}
+static s32 brcmf_bss_roaming_done(struct brcmf_cfg80211_info *c, struct net_device *d,
+				  const struct brcmf_event_msg *e)
+{
+	(void)c; (void)d; (void)e;
+	roaming_done_calls++;
+	return 0;
+}
+/* A join still waiting for its answer, counted: the watchdog must lose it. */
+static unsigned int wedge_not_taken;
+static bool brcmf_wedge_join_not_taken(struct brcmf_cfg80211_info *c,
+				       struct brcmf_cfg80211_vif *v)
+{
+	(void)c; (void)v;
+	wedge_not_taken++;
+	return true;
+}
 static void *dma_alloc_coherent(void *dev, size_t sz, dma_addr_t *h, int gfp)
 {
 	(void)dev; (void)sz; (void)gfp;
@@ -291,7 +404,10 @@ static void reset_state(void)
 	bus.drvr = &pub;
 	pub.bus_if = &bus;
 	cfg.pub = &pub;
+	cfg.wiphy = &wiphy;
+	pub.config = &cfg;
 	wiphy.cfg = &cfg;
+	brcmf_cfg_to_ndev = &ndev[0];
 	msgbuf.drvr = &pub;
 	msgbuf.commonrings[0] = &ctrl_ring;
 	for (int i = 0; i < 4; i++)
@@ -312,6 +428,11 @@ static void reset_state(void)
 	}
 	disassoc_calls = disconnected_calls = dma_allocs = flowring_deletes = 0;
 	ring_writes = carrier_off_before_disassoc = 0;
+	wedge_not_taken = 0;
+	connect_done_calls = roaming_done_calls = 0;
+	connect_done_ret = 0;
+	notify_linkup = notify_linkdown = notify_ibss = notify_ap = false;
+	notify_nonetwork = false;
 	vif_up = true;
 }
 
@@ -378,6 +499,61 @@ int main(void)
 	assert(last_req.msg.msgtype == MSGBUF_TYPE_FLOW_RING_CREATE);
 	cases++;
 
+	/* 7. A join still waiting for its answer ends with the disconnect. */
+	reset_state();
+	set_bit(BRCMF_VIF_STATUS_CONNECTING, &vif[0].sme_state);
+	assert(brcmf_cfg80211_disconnect(&wiphy, &ndev[0], 3) == 0);
+	assert(wedge_not_taken == 1);
+	cases++;
+
+	/* 8. And with the link, so the watchdog cannot report it afterwards. */
+	reset_state();
+	set_bit(BRCMF_VIF_STATUS_CONNECTING, &vif[0].sme_state);
+	assert(brcmf_link_down(&vif[0], 1, true));
+	assert(wedge_not_taken == 1);
+	cases++;
+
+	/* 9. A link-up after the watchdog gave the join up does not claim the link. */
+	reset_state();
+	clear_bit(BRCMF_VIF_STATUS_CONNECTED, &vif[0].sme_state);
+	ndev[0].carrier = false;
+	notify_linkup = true;
+	connect_done_ret = -EALREADY;
+	struct brcmf_event_msg linkup = { .event_code = BRCMF_E_LINK,
+					  .flags = BRCMF_EVENT_MSG_LINK };
+	assert(brcmf_notify_connect_status(&ifp[0], &linkup, NULL) == 0);
+	assert(connect_done_calls == 1 && !ndev[0].carrier);
+	cases++;
+
+	/* 10. A link-up that reports the join does bring the carrier up. */
+	reset_state();
+	clear_bit(BRCMF_VIF_STATUS_CONNECTED, &vif[0].sme_state);
+	ndev[0].carrier = false;
+	notify_linkup = true;
+	assert(brcmf_notify_connect_status(&ifp[0], &linkup, NULL) == 0);
+	assert(connect_done_calls == 1 && ndev[0].carrier);
+	cases++;
+
+	/* 11. Same gate for a roam that answers an initial join. */
+	reset_state();
+	clear_bit(BRCMF_VIF_STATUS_CONNECTED, &vif[0].sme_state);
+	ndev[0].carrier = false;
+	connect_done_ret = -EALREADY;
+	struct brcmf_event_msg roam = { .event_code = BRCMF_E_ROAM,
+					.status = BRCMF_E_STATUS_SUCCESS };
+	assert(brcmf_notify_roaming_status(&ifp[0], &roam, NULL) == 0);
+	assert(connect_done_calls == 1 && !ndev[0].carrier);
+	cases++;
+
+	/* 12. An ADHOC link-up has no connect result to wait for: carrier up. */
+	reset_state();
+	ndev[0].carrier = false;
+	notify_linkup = true;
+	notify_ibss = true;
+	assert(brcmf_notify_connect_status(&ifp[0], &linkup, NULL) == 0);
+	assert(connect_done_calls == 0 && ndev[0].carrier);
+	cases++;
+
 	printf("%u disconnect carrier and flowring create controls passed\n", cases);
 	return 0;
 }
@@ -391,6 +567,9 @@ def main():
         'drop-disconnect-carrier',
         'drop-link-down-carrier',
         'drop-worker-carrier-guard',
+        'drop-disconnect-wedge',
+        'drop-link-down-wedge',
+        'carrier-on-given-up', 'carrier-on-given-up-roam', 'drop-ibss-carrier',
     ])
     args = parser.parse_args()
 
@@ -400,7 +579,8 @@ def main():
                for name in ('core.c', 'cfg80211.c', 'msgbuf.c')}
     groups = {
         'core.c': ['brcmf_txflowblock_if', 'brcmf_net_setcarrier', 'brcmf_bus_change_state'],
-        'cfg80211.c': ['brcmf_link_down', 'brcmf_cfg80211_disconnect'],
+        'cfg80211.c': ['brcmf_link_down', 'brcmf_cfg80211_disconnect',
+                       'brcmf_notify_connect_status', 'brcmf_notify_roaming_status'],
         'msgbuf.c': ['brcmf_msgbuf_flowring_create_worker'],
     }
     body = ''.join(function(sources[g], fn) for g, fns in groups.items() for fn in fns)
@@ -409,6 +589,22 @@ def main():
                             '\tcfg80211_disconnected(', 1)
     elif args.mutation == 'drop-link-down-carrier':
         body = body.replace('\t\t\tbrcmf_net_setcarrier(vif->ifp, false);\n', '', 1)
+    elif args.mutation == 'carrier-on-given-up':
+        # The pre-fix link-up: report the join and raise the carrier anyway.
+        body = body.replace('} else if (!brcmf_bss_connect_done(cfg, ndev, e, true)) {',
+                            '} else if (true) { brcmf_bss_connect_done(cfg, ndev, e, true);', 1)
+    elif args.mutation == 'carrier-on-given-up-roam':
+        body = body.replace('} else if (!brcmf_bss_connect_done(cfg, ifp->ndev, e, true)) {',
+                            '} else if (true) { brcmf_bss_connect_done(cfg, ifp->ndev, e, true);', 1)
+    elif args.mutation == 'drop-ibss-carrier':
+        body = body.replace('\t\t\tbrcmf_net_setcarrier(ifp, true);\n\t\t} else if (!brcmf_bss_connect_done',
+                            '\t\t} else if (!brcmf_bss_connect_done', 1)
+    elif args.mutation == 'drop-disconnect-wedge':
+        # A host disconnect leaves the join to the watchdog.
+        body = body.replace('\tbrcmf_wedge_join_not_taken(cfg, ifp->vif);\n', '', 1)
+    elif args.mutation == 'drop-link-down-wedge':
+        # A link that went down still has a join the watchdog may report.
+        body = body.replace('\tbrcmf_wedge_join_not_taken(cfg, vif);\n', '', 1)
     elif args.mutation == 'drop-worker-carrier-guard':
         body = body.replace('if (!ifp || !ifp->ndev || !netif_carrier_ok(ifp->ndev))',
                             'if (false)', 1)

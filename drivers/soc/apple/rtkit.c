@@ -299,7 +299,7 @@ static void apple_rtkit_management_rx_hello(struct apple_rtkit *rtk, u64 msg)
 		goto abort_boot;
 	}
 
-	dev_info(rtk->dev, "RTKit: Initializing (protocol version %d)\n",
+	dev_dbg(rtk->dev, "RTKit: Initializing (protocol version %d)\n",
 		 want_ver);
 	rtk->version = want_ver;
 
@@ -458,7 +458,7 @@ static void apple_rtkit_management_rx_epmap(struct apple_rtkit *rtk, u64 msg)
 		return;
 	}
 	if (!test_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->endpoints))
-		dev_info(rtk->dev, "RTKit: crashlog endpoint not in the endpoint map\n");
+		dev_dbg(rtk->dev, "RTKit: crashlog endpoint not in the endpoint map\n");
 
 	for_each_set_bit(ep, rtk->endpoints, APPLE_RTKIT_APP_ENDPOINT_START) {
 		switch (ep) {
@@ -523,6 +523,8 @@ static void apple_rtkit_management_rx_iop_pwr_ack(struct apple_rtkit *rtk,
 	dev_dbg(rtk->dev, "RTKit: IOP power state transition: 0x%x -> 0x%x\n",
 		rtk->iop_power_state, new_state);
 	WRITE_ONCE(rtk->iop_power_state, new_state);
+	if (new_state == APPLE_RTKIT_PWR_STATE_ON)
+		rtk->crashlog_retained = false;
 
 	/*
 	 * A retained wake: a co-processor may report QUIESCED when it starts
@@ -1220,6 +1222,21 @@ static void apple_rtkit_crashlog_rx(struct apple_rtkit *rtk, u64 msg)
 		 */
 		if (!reports_crash)
 			return;
+	} else if (rtk->crashlog_retained && !reports_crash &&
+		   (rtk->crashlog_buffer.buffer || rtk->crashlog_buffer.iomem) &&
+		   !apple_rtkit_crashlog_header_valid(rtk)) {
+		/*
+		 * After apple_rtkit_reinit_cold_retaining_buffers(), a freshly
+		 * booted firmware re-requests its host-allocated crashlog
+		 * buffer on the started endpoint. Hand back the retained
+		 * mapping once, as the other system endpoints do via
+		 * apple_rtkit_common_rx_get_buffer().
+		 */
+		rtk->crashlog_retained = false;
+		if (apple_rtkit_common_rx_get_buffer(rtk, &rtk->crashlog_buffer,
+						     APPLE_RTKIT_EP_CRASHLOG, msg))
+			goto no_buffer;
+		return;
 	}
 	if (reports_crash) {
 		if (rtk->crashlog_buffer.size <
@@ -1515,26 +1532,28 @@ static void apple_rtkit_oslog_rx(struct apple_rtkit *rtk, u64 msg)
 
 /* Registry-v2 firmware requests one 8 KiB auxiliary buffer at endpoint 7.
  * Identical requests reuse the session buffer; changed geometry is refused.
- * On the J714s the same endpoint also carries a CoreAnalytics event with every
- * field zero, some minutes after the PMP has started; it is acknowledged with
- * an event acknowledgement whose fields are zero too, as the CoreAnalytics
- * endpoint of other coprocessors acknowledges an event
- * (apple_rtkit_coreanalytics_rx()). Any other message is refused as before.
+ * On the J714s the same endpoint also carries CoreAnalytics events, from some
+ * minutes after the PMP has started: type 2 in bits 55:54, an event ID in bits
+ * 47:32 that counts up from 1, and a payload in the low bits. Each is
+ * acknowledged with its event ID, as the CoreAnalytics endpoint of the T6041
+ * and T8142 PMPs acknowledges an event (apple_rtkit_coreanalytics_rx()). Any
+ * other message is refused as before.
  */
 static void apple_rtkit_pmp_aux_rx(struct apple_rtkit *rtk, u64 msg)
 {
 	if (rtk->pmp_ca_event_ack &&
-	    msg == FIELD_PREP(APPLE_RTKIT_CA_TYPE, APPLE_RTKIT_CA_EVENT)) {
+	    FIELD_GET(APPLE_RTKIT_CA_TYPE, msg) == APPLE_RTKIT_CA_EVENT) {
+		u64 reply = FIELD_PREP(APPLE_RTKIT_CA_TYPE, APPLE_RTKIT_CA_EVENT_ACK) |
+			    (msg & APPLE_RTKIT_CA_EVENT_ID);
 		int ret = apple_rtkit_send_message(rtk, APPLE_RTKIT_EP_PMP_AUX,
-						   FIELD_PREP(APPLE_RTKIT_CA_TYPE,
-							      APPLE_RTKIT_CA_EVENT_ACK),
-						   NULL, false);
+						   reply, NULL, false);
 
 		if (ret)
-			dev_err(rtk->dev, "RTKit: CoreAnalytics event on endpoint 7 not acknowledged: %d\n",
-				ret);
+			dev_err_ratelimited(rtk->dev, "RTKit: CoreAnalytics event %016llx on endpoint 7 not acknowledged: %d\n",
+					    msg, ret);
 		else
-			dev_dbg(rtk->dev, "RTKit: CoreAnalytics event on endpoint 7 acknowledged\n");
+			dev_dbg(rtk->dev, "RTKit: CoreAnalytics event %016llx on endpoint 7 acknowledged\n",
+				msg);
 		return;
 	}
 	if (!rtk->pmp_registry_v2 ||
@@ -3095,6 +3114,7 @@ static void apple_rtkit_reset_session(struct apple_rtkit *rtk, bool keep_buffers
 		rtk->syslog_inherited = false;
 		rtk->crashlog_inherited = false;
 	}
+	rtk->crashlog_retained = false;
 
 	bitmap_zero(rtk->endpoints, APPLE_RTKIT_MAX_ENDPOINTS);
 	set_bit(APPLE_RTKIT_EP_MGMT, rtk->endpoints);
@@ -3124,6 +3144,20 @@ static void apple_rtkit_reset_session(struct apple_rtkit *rtk, bool keep_buffers
 	spin_unlock_irqrestore(&rtk->mbox->rx_lock, flags);
 }
 
+static void apple_rtkit_expect_retained_crashlog(struct apple_rtkit *rtk)
+{
+	/*
+	 * Only host-allocated crashlog buffers are re-requested by freshly
+	 * booted firmware; a firmware-owned or placed buffer is never treated
+	 * as a pending buffer request.
+	 */
+	rtk->crashlog_retained = rtk->crashlog_buffer.size &&
+				 (rtk->crashlog_buffer.buffer ||
+				  rtk->crashlog_buffer.iomem) &&
+				 !rtk->crashlog_inherited &&
+				 !rtk->crashlog_placed;
+}
+
 /* apple_rtkit_reset_session(), then the mailbox started again. */
 static int apple_rtkit_reinit_session(struct apple_rtkit *rtk, bool keep_buffers,
 				      bool keep_started)
@@ -3150,6 +3184,21 @@ int apple_rtkit_reinit_retaining_buffers(struct apple_rtkit *rtk)
 	return apple_rtkit_reinit_session(rtk, true, false);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_reinit_retaining_buffers);
+
+int apple_rtkit_reinit_cold_retaining_buffers(struct apple_rtkit *rtk)
+{
+	int ret;
+
+	apple_rtkit_reset_session(rtk, true, false);
+	apple_rtkit_expect_retained_crashlog(rtk);
+	ret = apple_mbox_start(rtk->mbox);
+	if (!ret)
+		ret = apple_mbox_restore(rtk->mbox);
+	if (ret)
+		apple_rtkit_quiesce_rx(rtk);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_reinit_cold_retaining_buffers);
 
 /**
  * apple_rtkit_reinit_retaining_context() - Reset a session whose firmware resumes
@@ -3638,7 +3687,10 @@ int apple_rtkit_cold_restart(struct apple_rtkit *rtk, int (*start)(void *), void
 		return ret;
 	}
 	apple_mbox_set_recv_enabled(rtk->mbox, true);
-	return apple_rtkit_boot(rtk);
+	ret = apple_rtkit_boot(rtk);
+	if (ret)
+		apple_rtkit_mailbox_off(rtk);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_cold_restart);
 

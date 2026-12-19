@@ -72,6 +72,142 @@ fn can_submit_inline(dependencies_ready: bool, previous_status: Option<i32>) -> 
     dependencies_ready && previous_status.is_none_or(|status| status != 0)
 }
 
+/// Independent submission timeline classes for a legacy `Queue`.
+///
+/// Render-only, compute-only, and mixed submissions each complete in FIFO order
+/// on their own subset of firmware workqueues (`q_vtx`+`q_frag`, `q_comp`, or
+/// both), but a compute-only submission can overtake an earlier render-only
+/// submission (and a single-engine submission can overtake an earlier mixed
+/// submission). Giving each class its own hardware fence context and DRM
+/// scheduler entity preserves `dma_fence` seqno monotonicity without
+/// serializing independent render and compute work.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SubmitKind {
+    Render,
+    Compute,
+    Mixed,
+}
+
+const SUBMIT_KIND_COUNT: usize = 3;
+const PUBLISH_FRAG_CTX: u32 = SUBMIT_KIND_COUNT as u32;
+const PUBLISH_COMP_CTX: u32 = PUBLISH_FRAG_CTX + 1;
+const FENCE_CTX_COUNT: u32 = PUBLISH_COMP_CTX + 1;
+
+impl SubmitKind {
+    fn from_counts(nr_render: u32, nr_compute: u32) -> Result<Self> {
+        match (nr_render > 0, nr_compute > 0) {
+            (true, false) => Ok(Self::Render),
+            (false, true) => Ok(Self::Compute),
+            (true, true) => Ok(Self::Mixed),
+            (false, false) => Err(EINVAL),
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Render => 0,
+            Self::Compute => 1,
+            Self::Mixed => 2,
+        }
+    }
+
+    const fn sched_name(self) -> &'static CStr {
+        match self {
+            Self::Render => c_str!("aurora_render"),
+            Self::Compute => c_str!("aurora_compute"),
+            Self::Mixed => c_str!("aurora_mixed"),
+        }
+    }
+
+    const fn timeline_name(self) -> &'static CStr {
+        match self {
+            Self::Render => c_str!("queue_render"),
+            Self::Compute => c_str!("queue_compute"),
+            Self::Mixed => c_str!("queue_mixed"),
+        }
+    }
+}
+
+/// Aggregates prior finished-fence statuses across all submission timelines for
+/// [`can_submit_inline`]: returns `Some(0)` if any timeline still has an
+/// unsignalled submission, else the last observed non-zero status (or `None`).
+fn aggregate_previous_status(statuses: impl IntoIterator<Item = Option<i32>>) -> Option<i32> {
+    let mut last_done = None;
+    for status in statuses.into_iter().flatten() {
+        if status == 0 {
+            return Some(0);
+        }
+        last_done = Some(status);
+    }
+    last_done
+}
+
+/// Internal publication gate for one submission's fragment or compute workqueue
+/// entries.
+///
+/// Signalled once the owning job has either published its workqueue commands to
+/// firmware (`published == true`) or aborted/dropped them (`published == false`)
+/// and advanced `WorkQueue` `submit_seq`. Later jobs sharing that workqueue or
+/// carrying an explicit barrier on its tail event depend on this fence so
+/// `WorkQueue::submit()` order and exact producer-abort cancellation hold across
+/// separate render, compute, and mixed scheduler entities without waiting for
+/// GPU execution to finish.
+struct PublishFence {
+    is_frag: bool,
+    event_seq: AtomicU64,
+    published: AtomicBool,
+}
+
+impl PublishFence {
+    fn new(contexts: &FenceContexts, is_frag: bool) -> Result<UserFence<Self>> {
+        let ctx = if is_frag {
+            PUBLISH_FRAG_CTX
+        } else {
+            PUBLISH_COMP_CTX
+        };
+        Ok(contexts
+            .new_fence(
+                ctx,
+                Self {
+                    is_frag,
+                    event_seq: AtomicU64::new(0),
+                    published: AtomicBool::new(false),
+                },
+            )?
+            .into())
+    }
+
+    fn set_event_seq(&self, seq: u64) {
+        self.event_seq.store(seq, Ordering::Release);
+    }
+
+    fn event_seq(&self) -> u64 {
+        self.event_seq.load(Ordering::Acquire)
+    }
+
+    fn mark_published(&self) {
+        self.published.store(true, Ordering::Release);
+    }
+
+    fn is_published(&self) -> bool {
+        self.published.load(Ordering::Acquire)
+    }
+}
+
+#[vtable]
+impl dma_fence::FenceOps for PublishFence {
+    fn get_driver_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr {
+        c_str!("aurora")
+    }
+    fn get_timeline_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr {
+        if self.is_frag {
+            c_str!("publish_frag")
+        } else {
+            c_str!("publish_comp")
+        }
+    }
+}
+
 /// TVB state that a queue shares with its render jobs.
 struct TvbShared {
     /// Sequence number of the last render job that carried a slot init and failed in `run()`
@@ -101,10 +237,13 @@ impl TvbJob {
         init_was_lost(self.shared.lost_init.load(Ordering::Acquire), self.init_seq)
     }
 
-    /// Called when `run()` fails. An init carrier that published nothing lost its init.
+    /// Called when `run()` fails or the job is dropped before running. An init
+    /// carrier that published nothing lost its init; advance `lost_init`
+    /// monotonically so deferred `QueueJob::drop()` of an older failed carrier
+    /// cannot clobber a newer carrier's loss record.
     fn note_run_failed(&self) {
         if self.carries_init() && !self.published.load(Ordering::Acquire) {
-            self.shared.lost_init.store(self.seq, Ordering::Release);
+            self.shared.lost_init.fetch_max(self.seq, Ordering::AcqRel);
         }
     }
 }
@@ -310,8 +449,11 @@ impl SubQueueJob::ver {
 #[versions(AGX)]
 pub(crate) struct Queue {
     dev: AsahiDevRef,
-    _sched: sched::Scheduler<QueueJob::ver>,
-    entity: sched::Entity<QueueJob::ver>,
+    // Drop entities before schedulers so every entity drains/kills pending jobs
+    // before any scheduler finalizes, and drop all schedulers before workqueues
+    // and the VM.
+    entities: [sched::Entity<QueueJob::ver>; SUBMIT_KIND_COUNT],
+    _scheds: [sched::Scheduler<QueueJob::ver>; SUBMIT_KIND_COUNT],
     vm: mmu::Vm,
     q_vtx: Option<SubQueue::ver>,
     q_frag: Option<SubQueue::ver>,
@@ -319,8 +461,13 @@ pub(crate) struct Queue {
     fence_ctx: FenceContexts,
     inner: QueueInner::ver,
     stats: Arc<stats::StatsSnapshot>,
-    /// Finished fence of the last submitted job, waited for when the queue goes away.
-    last_out: Option<Fence>,
+    /// Finished fence of the last submitted job per timeline, waited for when the queue goes away.
+    last_out: [Option<Fence>; SUBMIT_KIND_COUNT],
+    /// Publication gate of the last submitted render-carrying (`q_frag`) and compute-carrying
+    /// (`q_comp`) job, used to preserve per-workqueue `submit_seq` order and exact explicit
+    /// barrier abort detection across entities.
+    last_frag_gate: Option<UserFence<PublishFence>>,
+    last_comp_gate: Option<UserFence<PublishFence>>,
     /// The submissions with a render that may still use the TVB buffer: those after the newest one
     /// that completed without error. See [`Queue::ver::wait_tvb_idle`].
     tvb_users: KVec<TvbUser>,
@@ -334,6 +481,8 @@ pub(crate) struct Queue {
     tvb_seq: u64,
     /// Sequence number of the render job that carried the newest slot init, or 0.
     tvb_init_seq: u64,
+    /// Firmware epoch this queue was created for (sampled from `vm`'s UAT).
+    fw_epoch: u32,
 }
 
 #[versions(AGX)]
@@ -355,21 +504,43 @@ pub(crate) struct QueueInner {
 }
 
 #[versions(AGX)]
-#[derive(Default)]
 pub(crate) struct JobFence {
     id: u64,
+    kind: SubmitKind,
     pending: AtomicU64,
     stats: Option<Arc<stats::StatsSnapshot>>,
+    pmgr_guard: core::sync::atomic::AtomicPtr<gpu::PublishedPmgrGuard>,
 }
 
 #[versions(AGX)]
 impl JobFence::ver {
+    fn attach_pmgr_guard(&self, guard: KBox<gpu::PublishedPmgrGuard>) {
+        let prev = self
+            .pmgr_guard
+            .swap(KBox::into_raw(guard), Ordering::AcqRel);
+        if !prev.is_null() {
+            // SAFETY: `prev` was allocated via `KBox::into_raw` in `attach_pmgr_guard`.
+            drop(unsafe { KBox::from_raw(prev) });
+        }
+    }
+
+    fn release_pmgr_guard(&self) {
+        let ptr = self
+            .pmgr_guard
+            .swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !ptr.is_null() {
+            // SAFETY: `ptr` was allocated via `KBox::into_raw` in `attach_pmgr_guard`
+            // and this swap uniquely claims ownership.
+            drop(unsafe { KBox::from_raw(ptr) });
+        }
+    }
+
     fn add_command(self: &FenceObject<Self>) {
         self.pending.fetch_add(1, Ordering::Relaxed);
     }
 
     fn command_complete(self: &FenceObject<Self>) {
-        let remain = self.pending.fetch_sub(1, Ordering::Relaxed) - 1;
+        let remain = self.pending.fetch_sub(1, Ordering::AcqRel) - 1;
         mod_pr_debug!(
             "JobFence[{}]: Command complete (remain: {})\n",
             self.id,
@@ -379,9 +550,19 @@ impl JobFence::ver {
             if let Some(stats) = &self.stats {
                 stats.note_job();
             }
+            // Release PMGR busy and sleep admission before signalling the scheduler fence
+            // so `pending_submissions == 0` strictly happens-after `apple_pmgr_gpu_busy_put()`.
+            self.release_pmgr_guard();
             mod_pr_debug!("JobFence[{}]: Signaling\n", self.id);
             self.signal();
         }
+    }
+}
+
+#[versions(AGX)]
+impl Drop for JobFence::ver {
+    fn drop(&mut self) {
+        self.release_pmgr_guard();
     }
 }
 
@@ -392,7 +573,7 @@ impl dma_fence::FenceOps for JobFence::ver {
         c_str!("aurora")
     }
     fn get_timeline_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr {
-        c_str!("queue")
+        self.kind.timeline_name()
     }
 }
 
@@ -402,25 +583,38 @@ pub(crate) struct QueueJob {
     vm_bind: Arc<mmu::VmBind>,
     // Retain the VM when no sub-queue job exists; otherwise child jobs hold clones.
     _vm_job: Arc<mmu::VmJobGuard>,
-    op_guard: Option<gpu::OpGuard>,
+    // Declared before `op_guard` so drop releases sleep admission before
+    // `pending_submissions` drops to zero when a job aborts before publication.
+    sleep_admit: Option<gpu::SleepAdmitGuard>,
     sj_vtx: Option<SubQueueJob::ver>,
     sj_frag: Option<SubQueueJob::ver>,
     sj_comp: Option<SubQueueJob::ver>,
     fence: UserFence<JobFence::ver>,
     notifier: Arc<GpuObject<fw::event::Notifier::ver>>,
+    /// Pre-allocated storage for `PublishedPmgrGuard`, populated in `run()`
+    /// via `KBox::write()` so the `drm_sched` run_job path never calls
+    /// `GFP_KERNEL` while holding `WorkQueue::inner` or `SignallingGuard`.
+    pmgr_guard_slot: Option<KBox<core::mem::MaybeUninit<gpu::PublishedPmgrGuard>>>,
     notification_count: u32,
     /// Zero until the ioctl tries publication, one for success, or a negative
     /// errno for a failed attempt. The scheduler consumes the recorded result.
     inline_result: i32,
     /// For a job with a render: the TVB slot init it relies on and whether it reached the firmware.
     tvb: Option<Arc<TvbJob>>,
-    /// Highest prior-submission fragment/compute `event_seq` that an explicit
-    /// barrier in this job waits on. If that submission aborted before
+    /// Publication gates for this job's fragment and compute workqueue entries.
+    frag_gate: Option<UserFence<PublishFence>>,
+    comp_gate: Option<UserFence<PublishFence>>,
+    /// Prior-submission fragment/compute publication gates that an explicit
+    /// barrier in this job waits on. If that producer aborted before
     /// publishing, `run()` cancels this job instead of hanging on a stamp that
     /// will never be written.
-    wait_frag_seq: Option<u64>,
-    wait_comp_seq: Option<u64>,
+    wait_frag_gate: Option<UserFence<PublishFence>>,
+    wait_comp_gate: Option<UserFence<PublishFence>>,
     id: u64,
+    // Keep the submission op guard and queued-job guard last so they drop only
+    // after all subqueues, event references, fences, and `sleep_admit` are released.
+    op_guard: Option<gpu::OpGuard>,
+    _queued_job: gpu::QueuedJobGuard,
 }
 
 pub(crate) struct QueueTimeout {
@@ -480,28 +674,27 @@ impl QueueJob::ver {
         Ok(())
     }
 
-    fn record_barrier_wait(&mut self, queue_idx: usize, event_seq: u64) {
-        let slot = match queue_idx {
-            SQ_RENDER => &mut self.wait_frag_seq,
-            SQ_COMPUTE => &mut self.wait_comp_seq,
-            _ => return,
-        };
-        *slot = Some(slot.map_or(event_seq, |cur| cur.max(event_seq)));
+    fn uncommit(&mut self) {
+        if let Some(sj) = self.sj_comp.as_mut() {
+            sj.uncommit();
+        }
+        if let Some(sj) = self.sj_frag.as_mut() {
+            sj.uncommit();
+        }
+        if let Some(sj) = self.sj_vtx.as_mut() {
+            sj.uncommit();
+        }
     }
 
     fn barrier_dependency_lost(&self) -> bool {
-        let frag_lost = self.wait_frag_seq.is_some_and(|seq| {
-            !self
-                .sj_frag
-                .as_ref()
-                .is_some_and(|sj| sj.wq.has_published(seq))
-        });
-        let comp_lost = self.wait_comp_seq.is_some_and(|seq| {
-            !self
-                .sj_comp
-                .as_ref()
-                .is_some_and(|sj| sj.wq.has_published(seq))
-        });
+        let frag_lost = self
+            .wait_frag_gate
+            .as_ref()
+            .is_some_and(|gate| !gate.is_published());
+        let comp_lost = self
+            .wait_comp_gate
+            .as_ref()
+            .is_some_and(|gate| !gate.is_published());
         frag_lost || comp_lost
     }
 
@@ -511,6 +704,17 @@ impl QueueJob::ver {
         let _ = self.sj_comp.as_mut().and_then(|sj| sj.job.take());
         let _ = self.sj_vtx.as_mut().and_then(|sj| sj.job.take());
         let _ = self.sj_frag.as_mut().and_then(|sj| sj.job.take());
+    }
+
+    /// Signal this job's publication gates once all subqueues have either
+    /// published or rolled back `submit_seq`.
+    fn complete_publish_gates(&mut self) {
+        if let Some(gate) = self.frag_gate.take() {
+            gate.signal();
+        }
+        if let Some(gate) = self.comp_gate.take() {
+            gate.signal();
+        }
     }
 
     fn can_submit_inline(&self) -> bool {
@@ -544,6 +748,13 @@ impl sched::JobImpl for QueueJob::ver {
     fn prepare(job: &mut Self) -> Option<Fence> {
         mod_dev_dbg!(job.dev, "QueueJob {}: Checking runnability\n", job.id);
 
+        // Already-inline-submitted jobs (succeeded or failed) hold their own
+        // completion/error state and must retire immediately without parking
+        // behind the sleep gate fence during sleep drain.
+        if job.inline_result != 0 {
+            return None;
+        }
+
         if let Some(sj) = job.sj_vtx.as_ref() {
             if let Some(fence) = sj.can_submit() {
                 mod_dev_dbg!(
@@ -574,6 +785,35 @@ impl sched::JobImpl for QueueJob::ver {
                 return Some(fence);
             }
         }
+
+        // Admit the job atomically under `sleep_gate` as the final step of
+        // `prepare()`, so a concurrent `sleep_pause()` either parks this job
+        // behind `SleepGateFence` or waits for its full execution to drain.
+        if job.sleep_admit.is_none() {
+            if let Some(guard) = job.dev.registration_guard() {
+                if let Some(fence) = guard.registration_data_with(|reg_data| {
+                    let Ok(gpu) = reg_data
+                        .gpu
+                        .clone()
+                        .arc_as_any()
+                        .downcast::<gpu::GpuManager::ver>()
+                    else {
+                        return None;
+                    };
+                    match gpu.try_admit_for_sleep() {
+                        Ok(admit) => {
+                            job.sleep_admit = Some(admit);
+                            None
+                        }
+                        Err(fence) => Some(fence),
+                    }
+                }) {
+                    mod_dev_dbg!(job.dev, "QueueJob {}: Deferring while GPU sleeps\n", job.id);
+                    return Some(fence);
+                }
+            }
+        }
+
         None
     }
 
@@ -595,7 +835,9 @@ impl sched::JobImpl for QueueJob::ver {
                 "QueueJob {}: Cancelled, its TVB slot init never reached the firmware\n",
                 job.id
             );
+            job.sleep_admit = None;
             job.abort_subqueues();
+            job.complete_publish_gates();
             return Err(ECANCELED);
         }
 
@@ -607,10 +849,12 @@ impl sched::JobImpl for QueueJob::ver {
                 "QueueJob {}: Cancelled, an earlier command its barrier waits on never reached the firmware\n",
                 job.id
             );
+            job.sleep_admit = None;
             job.abort_subqueues();
             if let Some(tvb) = job.tvb.as_ref() {
                 tvb.note_run_failed();
             }
+            job.complete_publish_gates();
             return Err(ECANCELED);
         }
 
@@ -662,13 +906,16 @@ impl sched::JobImpl for QueueJob::ver {
         // above. Deferring the increment to submit solves the race.
         let dev = job.dev.clone();
         let Some(guard) = dev.registration_guard() else {
+            job.sleep_admit = None;
             job.abort_subqueues();
             if let Some(tvb) = job.tvb.as_ref() {
                 tvb.note_run_failed();
             }
+            job.complete_publish_gates();
             return Err(ENODEV);
         };
 
+        let mut published = false;
         let ret = guard.registration_data_with(|reg_data| {
             let gpu = match reg_data
                 .gpu
@@ -683,6 +930,22 @@ impl sched::JobImpl for QueueJob::ver {
                 }
             };
 
+            if job.sleep_admit.is_none() {
+                let admit = gpu.try_admit_for_sleep().map_err(|_| EAGAIN)?;
+                job.sleep_admit = Some(admit);
+            }
+
+            let has_work = job.sj_frag.is_some() || job.sj_vtx.is_some() || job.sj_comp.is_some();
+
+            // Confirm display and non-tiered fabric/DCS rails and record GPU
+            // activity in apple-pmgr-misc only once dependencies have resolved,
+            // before taking workqueue locks or exposing commands to firmware.
+            let pmgr_busy = if has_work {
+                Some(gpu.acquire_pmgr_busy()?)
+            } else {
+                None
+            };
+
             if job.op_guard.is_none() {
                 job.op_guard = Some(gpu.start_op()?);
             }
@@ -693,6 +956,12 @@ impl sched::JobImpl for QueueJob::ver {
             let mut frag_job = job.sj_frag.as_mut().and_then(|sj| sj.job.take());
             let mut vtx_job = job.sj_vtx.as_mut().and_then(|sj| sj.job.take());
             let mut comp_job = job.sj_comp.as_mut().and_then(|sj| sj.job.take());
+
+            // Annotate the publication critical section identically across both
+            // drm_sched worker and inline-submit callers so lockdep enforces the
+            // `dma_fence_map -> WorkQueue::inner` order and forbids `GFP_KERNEL`
+            // allocations while workqueue locks are held.
+            let signalling = dma_fence::SignallingGuard::new();
 
             // First submit all the commands for each queue. This can fail.
             let frag_sub = if let Some(wqjob) = frag_job.as_mut() {
@@ -716,6 +985,25 @@ impl sched::JobImpl for QueueJob::ver {
                 None
             };
 
+            // Populate the pre-allocated fence ownership slot without allocating
+            // while rollback is still safe.
+            let published_guard = if let Some(busy) = pmgr_busy {
+                if frag_sub.is_some() || vtx_sub.is_some() || comp_sub.is_some() {
+                    let slot = job.pmgr_guard_slot.take().ok_or(ENOMEM)?;
+                    Some(KBox::write(
+                        slot,
+                        gpu::PublishedPmgrGuard::new(busy, job.sleep_admit.take()),
+                    ))
+                } else {
+                    drop(busy);
+                    job.sleep_admit = None;
+                    None
+                }
+            } else {
+                job.sleep_admit = None;
+                None
+            };
+
             // Prepared submissions still hold their workqueue locks and have not
             // published cpu_wptr. Only count them after every fallible submit()
             // succeeded, before the first run_job exposes commands to firmware.
@@ -725,6 +1013,13 @@ impl sched::JobImpl for QueueJob::ver {
 
             // Now we fully commit to running the job. From here on the firmware may see the
             // job's commands (`run_job()` publishes them before it rings the doorbell).
+            // Transfer PMGR busy + sleep admission ownership to `job.fence` BEFORE the first
+            // `gpu.run_job()` so a post-publication doorbell failure keeps PMGR busy alive
+            // until firmware completion or recovery drains the published workqueue entries.
+            if let Some(guard) = published_guard {
+                job.fence.attach_pmgr_guard(guard);
+            }
+            published = true;
             if let Some(tvb) = job.tvb.as_ref() {
                 tvb.published.store(true, Ordering::Release);
             }
@@ -733,9 +1028,17 @@ impl sched::JobImpl for QueueJob::ver {
 
             mod_dev_dbg!(job.dev, "QueueJob {}: Run vertex\n", job.id);
             vtx_sub.map(|a| gpu.run_job(a)).transpose()?;
+            if let Some(gate) = job.frag_gate.as_ref() {
+                gate.mark_published();
+            }
 
             mod_dev_dbg!(job.dev, "QueueJob {}: Run compute\n", job.id);
             comp_sub.map(|a| gpu.run_job(a)).transpose()?;
+            if let Some(gate) = job.comp_gate.as_ref() {
+                gate.mark_published();
+            }
+
+            drop(signalling);
 
             mod_dev_dbg!(job.dev, "QueueJob {}: Drop compute job\n", job.id);
             core::mem::drop(comp_job);
@@ -747,11 +1050,15 @@ impl sched::JobImpl for QueueJob::ver {
             Ok(Some(Fence::from_fence(&job.fence)))
         });
         if ret.is_err() {
+            if !published {
+                job.sleep_admit = None;
+            }
             job.abort_subqueues();
             if let Some(tvb) = job.tvb.as_ref() {
                 tvb.note_run_failed();
             }
         }
+        job.complete_publish_gates();
         ret
     }
 
@@ -778,6 +1085,11 @@ impl sched::JobImpl for QueueJob::ver {
 impl Drop for QueueJob::ver {
     fn drop(&mut self) {
         mod_dev_dbg!(self.dev, "QueueJob {}: Dropping\n", self.id);
+        self.abort_subqueues();
+        if let Some(tvb) = self.tvb.as_ref() {
+            tvb.note_run_failed();
+        }
+        self.complete_publish_gates();
     }
 }
 
@@ -832,23 +1144,59 @@ impl Queue::ver {
         )?;
 
         // Priorities are handled by the AGX scheduler, there is no meaning within a
-        // per-queue scheduler. Use a single run queue wth Kernel priority.
-        let sched = sched::Scheduler::new(
+        // per-queue scheduler. Use a single run queue with Kernel priority on each
+        // independent timeline scheduler (render, compute, mixed), sharing one
+        // ordered reclaim-safe submit workqueue so `QueueJob::run()` updates to the
+        // shared firmware notifier threshold stay serialized while each timeline
+        // keeps its own monotonic `drm_sched` fence context and pending list.
+        let submit_wq = Arc::new(
+            kernel::workqueue::OwnedQueue::new_ordered_reclaim(c_str!("aurora_sched"))?,
+            GFP_KERNEL,
+        )?;
+        let sched_render = sched::Scheduler::new_with_queues(
             dev.as_ref().as_ref(),
             1,
             WQ_SIZE,
             0,
             100000,
-            c_str!("aurora_sched"),
+            SubmitKind::Render.sched_name(),
+            Some(submit_wq.clone()),
+            None,
         )?;
-        let entity = sched::Entity::new(&sched, sched::Priority::Kernel)?;
+        let sched_compute = sched::Scheduler::new_with_queues(
+            dev.as_ref().as_ref(),
+            1,
+            WQ_SIZE,
+            0,
+            100000,
+            SubmitKind::Compute.sched_name(),
+            Some(submit_wq.clone()),
+            None,
+        )?;
+        let sched_mixed = sched::Scheduler::new_with_queues(
+            dev.as_ref().as_ref(),
+            1,
+            WQ_SIZE,
+            0,
+            100000,
+            SubmitKind::Mixed.sched_name(),
+            Some(submit_wq),
+            None,
+        )?;
+        let entities = [
+            sched::Entity::new(&sched_render, sched::Priority::Kernel)?,
+            sched::Entity::new(&sched_compute, sched::Priority::Kernel)?,
+            sched::Entity::new(&sched_mixed, sched::Priority::Kernel)?,
+        ];
+        let scheds = [sched_render, sched_compute, sched_mixed];
 
         let buffer = buffer::Buffer::ver::new(
             gpu, alloc, ualloc.clone(), ualloc_priv, mgr, buffer::ParameterListPlacement::VmPrivate,
         )?;
 
+        let fw_epoch = vm.current_firmware_epoch();
         let gpu_context = Arc::new(
-            workqueue::GpuContext::new(dev.clone(), alloc, buffer.any_ref())?,
+            workqueue::GpuContext::new(dev.clone(), alloc, buffer.any_ref(), fw_epoch)?,
             GFP_KERNEL,
         )?;
         // Every command of this queue points the firmware at the notifier, and the notifier links
@@ -858,15 +1206,17 @@ impl Queue::ver {
 
         let mut ret = Queue::ver {
             dev: dev.clone(),
-            _sched: sched,
-            entity,
+            entities,
+            _scheds: scheds,
             vm,
             q_vtx: None,
             q_frag: None,
             q_comp: None,
-            fence_ctx: FenceContexts::new(1, QUEUE_NAME, QUEUE_CLASS_KEY)?,
+            fence_ctx: FenceContexts::new(FENCE_CTX_COUNT, QUEUE_NAME, QUEUE_CLASS_KEY)?,
             stats,
-            last_out: None,
+            last_out: [const { None }; SUBMIT_KIND_COUNT],
+            last_frag_gate: None,
+            last_comp_gate: None,
             tvb_users: KVec::new(),
             tvb_init_pending: false,
             tvb_shared: Arc::new(
@@ -877,6 +1227,7 @@ impl Queue::ver {
             )?,
             tvb_seq: 0,
             tvb_init_seq: 0,
+            fw_epoch,
             inner: QueueInner::ver {
                 dev: dev.clone(),
                 ualloc,
@@ -1011,7 +1362,7 @@ fn build_attachments(reader: &mut Reader<'_>, size: usize) -> Result<microseq::A
         // bounds [1, 6]? We don't know what this is exactly yet.
         let unk_e = 1;
 
-        let cache_lines = (att.size + 127) >> 7;
+        let cache_lines = att.size.div_ceil(128);
         attachments.list[i] = microseq::Attachment {
             address: U64(att.pointer),
             size: cache_lines.try_into()?,
@@ -1025,7 +1376,7 @@ fn build_attachments(reader: &mut Reader<'_>, size: usize) -> Result<microseq::A
 
 /// Status of `fence`: 0 while pending, 1 once signalled without error, a negative errno once
 /// signalled with an error.
-fn fence_status(fence: &Fence) -> i32 {
+fn fence_status(fence: &dyn RawDmaFence) -> i32 {
     // SAFETY: `fence` owns a live dma_fence reference for the duration of the call.
     unsafe { kernel::bindings::dma_fence_get_status(fence.raw()) }
 }
@@ -1077,20 +1428,29 @@ impl Queue::ver {
         queue_job.add(barrier, vm_slot)
     }
 
-    /// Waits, for at most [`QUEUE_CLOSE_WAIT_MS`], for the last submitted job to finish. The
-    /// jobs of one queue complete in order, so its finished fence covers all of them.
+    /// Waits, for at most [`QUEUE_CLOSE_WAIT_MS`] total across all submission
+    /// timelines, for the last submitted job of each timeline to finish. Within
+    /// each timeline jobs complete in order, so its latest finished fence covers
+    /// every earlier job on that timeline.
     fn wait_submitted(&self) {
-        let Some(fence) = self.last_out.as_ref() else {
-            return;
-        };
-        let timeout = kernel::time::msecs_to_jiffies(QUEUE_CLOSE_WAIT_MS) as kernel::ffi::c_long;
-        if let Ok(false) = wait_fence(fence, false, timeout) {
-            dev_warn!(
-                self.dev.as_ref(),
-                "[Queue {}] Closing with work still running after {} ms\n",
-                self.inner.id,
-                QUEUE_CLOSE_WAIT_MS
-            );
+        let start = kernel::time::Instant::<kernel::time::Monotonic>::now();
+        for fence in self.last_out.iter().flatten() {
+            if fence_status(fence) != 0 {
+                continue;
+            }
+            let elapsed_ms = start.elapsed().as_millis().max(0) as u64;
+            let remaining_ms = u64::from(QUEUE_CLOSE_WAIT_MS).saturating_sub(elapsed_ms);
+            let timeout =
+                kernel::time::msecs_to_jiffies(remaining_ms as u32) as kernel::ffi::c_long;
+            if let Ok(false) = wait_fence(fence, false, timeout) {
+                dev_warn!(
+                    self.dev.as_ref(),
+                    "[Queue {}] Closing with work still running after {} ms\n",
+                    self.inner.id,
+                    QUEUE_CLOSE_WAIT_MS
+                );
+                break;
+            }
         }
     }
 
@@ -1138,6 +1498,10 @@ impl Queue::ver {
 
 #[versions(AGX)]
 impl Queue for Queue::ver {
+    fn needs_rebuild(&self) -> bool {
+        self.fw_epoch != self.vm.current_firmware_epoch()
+    }
+
     fn drain(&mut self) {
         self.wait_submitted();
     }
@@ -1296,11 +1660,13 @@ impl Queue for Queue::ver {
             self.tvb_users.reserve(1, GFP_KERNEL)?;
         }
 
-        let op_guard = if in_sync_count > 0 {
-            Some(gpu.start_op()?)
-        } else {
-            None
-        };
+        // Track every queued scheduler job from submit until QueueJob drop
+        // (before allocating workqueue events) so hibernation quiesce and cold
+        // restart never race a queued job, while deferring `gpu.start_op()` to
+        // `QueueJob::run()` so jobs waiting on external `in_sync` fences or
+        // parked behind `SleepGateFence` never kick GPU firmware or hold
+        // `pending_submissions` across s2idle/deep sleep.
+        let queued_job = gpu.track_queued_job()?;
 
         let mut events: [KVec<Option<workqueue::QueueEventInfo::ver>>; SQ_COUNT] = [
             KVec::with_capacity(1 + nr_render as usize, GFP_KERNEL)?,
@@ -1320,35 +1686,34 @@ impl Queue for Queue::ver {
         let vm_bind = Arc::new(gpu.bind_vm(&self.vm)?, GFP_KERNEL)?;
         let vm_slot = vm_bind.slot();
 
-        mod_dev_dbg!(self.dev, "[Submission {}] Creating job\n", id);
+        let kind = SubmitKind::from_counts(nr_render, nr_compute)?;
 
-        // FIXME: I think this can violate the fence seqno ordering contract.
-        // If we have e.g. a render submission with no barriers and then a compute submission
-        // with no barriers, it's possible for the compute submission to complete first, and
-        // therefore its fence. Maybe we should have separate fence contexts for render
-        // and compute, and then do a ? (Vert+frag should be fine since there is no vert
-        // without frag, and frag always serializes.)
+        mod_dev_dbg!(self.dev, "[Submission {}] Creating job ({:?})\n", id, kind);
+
         let fence: UserFence<JobFence::ver> = self
             .fence_ctx
             .new_fence::<JobFence::ver>(
-                0,
+                kind.index() as u32,
                 JobFence::ver {
                     id,
+                    kind,
                     pending: Default::default(),
                     stats: Some(self.stats.clone()),
+                    pmgr_guard: Default::default(),
                 },
             )?
             .into();
 
         let mut carried_init = false;
+        let pmgr_guard_slot = Some(KBox::new_uninit(GFP_KERNEL)?);
 
-        let mut job = self.entity.new_job(
+        let mut job = self.entities[kind.index()].new_job(
             1,
             QueueJob::ver {
                 dev: self.dev.clone(),
                 vm_bind: vm_bind.clone(),
                 _vm_job: vm_job.clone(),
-                op_guard,
+                sleep_admit: None,
                 sj_vtx: self
                     .q_vtx
                     .as_mut()
@@ -1363,6 +1728,7 @@ impl Queue for Queue::ver {
                     .map(|a| a.new_job(Fence::from_fence(&fence), vm_job.clone(), vm_bind.clone())),
                 fence,
                 notifier: self.inner.notifier.clone(),
+                pmgr_guard_slot,
 
                 // Each render command generates 2 notifications: 1 for the
                 // vertex part, 1 for the fragment part. Each compute command
@@ -1373,10 +1739,14 @@ impl Queue for Queue::ver {
                 inline_result: 0,
 
                 tvb: None,
-                wait_frag_seq: None,
-                wait_comp_seq: None,
+                frag_gate: None,
+                comp_gate: None,
+                wait_frag_gate: None,
+                wait_comp_gate: None,
 
                 id,
+                op_guard: None,
+                _queued_job: queued_job,
             },
         )?;
 
@@ -1389,11 +1759,34 @@ impl Queue for Queue::ver {
         let mut dependencies_ready = true;
         for sync in syncs.drain(0..in_sync_count) {
             if let Some(fence) = sync.fence {
-                // SAFETY: `fence` owns the live dma_fence reference used for
-                // this concurrent status query.
-                dependencies_ready &=
-                    unsafe { kernel::bindings::dma_fence_get_status(fence.raw()) != 0 };
+                dependencies_ready &= fence_status(&fence) != 0;
                 job.add_dependency(fence)?;
+            }
+        }
+
+        // Preserve per-workqueue `submit_seq` ordering (and strict FIFO order of
+        // internal publication gates even across entity teardown) whenever this
+        // submission touches `q_vtx`/`q_frag` or `q_comp`. Because publish gates
+        // signal when `QueueJob::run()` publishes rather than when the GPU
+        // finishes, this never stalls execution behind earlier GPU work.
+        let mut added_frag_gate = false;
+        if nr_render > 0 {
+            if let Some(prev_frag) = self.last_frag_gate.as_ref() {
+                if fence_status(prev_frag) == 0 {
+                    dependencies_ready = false;
+                    job.add_dependency(Fence::from_fence(prev_frag))?;
+                    added_frag_gate = true;
+                }
+            }
+        }
+        let mut added_comp_gate = false;
+        if nr_compute > 0 {
+            if let Some(prev_comp) = self.last_comp_gate.as_ref() {
+                if fence_status(prev_comp) == 0 {
+                    dependencies_ready = false;
+                    job.add_dependency(Fence::from_fence(prev_comp))?;
+                    added_comp_gate = true;
+                }
             }
         }
 
@@ -1450,7 +1843,33 @@ impl Queue for Queue::ver {
                     };
                     Self::add_explicit_barrier(&self.dev, &gpu, queue_job, event, vm_slot, id)?;
                     if *index == 0 {
-                        job.record_barrier_wait(queue_idx, event.event_seq);
+                        match queue_idx {
+                            SQ_RENDER => {
+                                if let Some(prev_frag) = self.last_frag_gate.as_ref() {
+                                    if prev_frag.event_seq() == event.event_seq {
+                                        job.wait_frag_gate = Some(prev_frag.clone());
+                                        if !added_frag_gate && fence_status(prev_frag) == 0 {
+                                            dependencies_ready = false;
+                                            job.add_dependency(Fence::from_fence(prev_frag))?;
+                                            added_frag_gate = true;
+                                        }
+                                    }
+                                }
+                            }
+                            SQ_COMPUTE => {
+                                if let Some(prev_comp) = self.last_comp_gate.as_ref() {
+                                    if prev_comp.event_seq() == event.event_seq {
+                                        job.wait_comp_gate = Some(prev_comp.clone());
+                                        if !added_comp_gate && fence_status(prev_comp) == 0 {
+                                            dependencies_ready = false;
+                                            job.add_dependency(Fence::from_fence(prev_comp))?;
+                                            added_comp_gate = true;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 } else {
                     assert!(*index == 0);
@@ -1483,7 +1902,16 @@ impl Queue for Queue::ver {
                             &self.dev, &gpu, queue_job, &event, vm_slot, id,
                         )?;
                         if from_prev {
-                            job.record_barrier_wait(SQ_RENDER, event.event_seq);
+                            if let Some(prev_frag) = self.last_frag_gate.as_ref() {
+                                if prev_frag.event_seq() == event.event_seq {
+                                    job.wait_frag_gate = Some(prev_frag.clone());
+                                    if !added_frag_gate && fence_status(prev_frag) == 0 {
+                                        dependencies_ready = false;
+                                        job.add_dependency(Fence::from_fence(prev_frag))?;
+                                        added_frag_gate = true;
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -1571,7 +1999,6 @@ impl Queue for Queue::ver {
                 },
                 GFP_KERNEL,
             )?;
-            job.tvb = Some(tvb.clone());
             Some(tvb)
         } else {
             None
@@ -1585,25 +2012,79 @@ impl Queue for Queue::ver {
         );
         job.commit()?;
 
+        // Allocate internal publication gates only after `job.commit()` succeeds
+        // so failed submissions never consume or drop-signal a gate seqno. On
+        // allocation failure, roll back the tail commits cleanly.
+        let new_frag_gate = if nr_render > 0 {
+            match PublishFence::new(&self.fence_ctx, true) {
+                Ok(gate) => {
+                    let seq = job
+                        .sj_frag
+                        .as_ref()
+                        .and_then(|sj| sj.job.as_ref())
+                        .map_or(0, |j| j.event_info().event_seq);
+                    gate.set_event_seq(seq);
+                    Some(gate)
+                }
+                Err(err) => {
+                    job.uncommit();
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        let new_comp_gate = if nr_compute > 0 {
+            match PublishFence::new(&self.fence_ctx, false) {
+                Ok(gate) => {
+                    let seq = job
+                        .sj_comp
+                        .as_ref()
+                        .and_then(|sj| sj.job.as_ref())
+                        .map_or(0, |j| j.event_info().event_seq);
+                    gate.set_event_seq(seq);
+                    Some(gate)
+                }
+                Err(err) => {
+                    job.uncommit();
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        job.frag_gate = new_frag_gate.clone();
+        job.comp_gate = new_comp_gate.clone();
+        job.tvb = tvb.clone();
+
         mod_dev_dbg!(self.dev, "Queue {}: Arming job {}\n", self.inner.id, job.id);
         let mut job = job.arm();
         let out_fence = job.fences().finished();
-        let previous_status = self.last_out.as_ref().map(|fence| {
-            // SAFETY: `last_out` owns the live dma_fence reference used for
-            // this concurrent status query.
-            unsafe { kernel::bindings::dma_fence_get_status(fence.raw()) }
-        });
+        let previous_status = aggregate_previous_status(
+            self.last_out
+                .iter()
+                .map(|f| f.as_ref().map(|f| fence_status(f))),
+        );
         if module_parameters::legacy_inline_submit.value() != 0
             && can_submit_inline(dependencies_ready, previous_status)
             && job.can_submit_inline()
         {
-            // All fallible construction and scheduler arming has completed.
-            // Regardless of this result the scheduler takes ownership below,
-            // preserving timeout, credit, error, and teardown bookkeeping.
-            let result = <QueueJob::ver as sched::JobImpl>::run(&mut job).map(|_| ());
-            job.inline_result = result.map_or_else(|error| error.to_errno(), |()| 1);
+            if let Ok(admit) = gpu.try_admit_for_sleep() {
+                // All fallible construction and scheduler arming has completed.
+                // Regardless of this result the scheduler takes ownership below,
+                // preserving timeout, credit, error, and teardown bookkeeping.
+                job.sleep_admit = Some(admit);
+                let result = <QueueJob::ver as sched::JobImpl>::run(&mut job).map(|_| ());
+                job.inline_result = result.map_or_else(|error| error.to_errno(), |()| 1);
+            }
         }
-        self.last_out = Some(out_fence.clone());
+        self.last_out[kind.index()] = Some(out_fence.clone());
+        if let Some(gate) = new_frag_gate {
+            self.last_frag_gate = Some(gate);
+        }
+        if let Some(gate) = new_comp_gate {
+            self.last_comp_gate = Some(gate);
+        }
         mod_dev_dbg!(
             self.dev,
             "Queue {}: Pushing job {}\n",
@@ -1653,14 +2134,72 @@ impl Queue for Queue::ver {
 #[kunit_tests(asahi_legacy_inline_queue)]
 mod tests {
     use super::{
-        attachment_count, build_attachments, can_submit_inline, init_was_lost, prune_tvb_uses,
-        TvbUse,
+        aggregate_previous_status, attachment_count, build_attachments, can_submit_inline,
+        fence_status, init_was_lost, prune_tvb_uses, PublishFence, SubmitKind, TvbJob, TvbShared,
+        TvbUse, FENCE_CTX_COUNT,
     };
     use crate::util::Reader;
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence, UserFence};
+    use kernel::drm::sched;
     use kernel::prelude::*;
-    use kernel::uapi;
+    use kernel::sync::{Arc, LockClassKey};
+    use kernel::time::{delay::fsleep, Delta};
+    use kernel::{c_str, faux, uapi};
 
     use TvbUse::{Done, FailedPublished as FailPub, FailedUnpublished as FailUnpub, Pending};
+
+    static TEST_FENCE_KEY: Pin<&LockClassKey> = kernel::static_lock_class!();
+
+    struct DummyHwFence(SubmitKind);
+
+    #[vtable]
+    impl FenceOps for DummyHwFence {
+        fn get_driver_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr {
+            c_str!("aurora")
+        }
+        fn get_timeline_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr {
+            self.0.timeline_name()
+        }
+    }
+
+    struct DummyJob {
+        hw: Fence,
+        runs: Arc<AtomicU32>,
+    }
+
+    impl sched::JobImpl for DummyJob {
+        type TimeoutData = ();
+
+        fn timeout_data(&self) {}
+
+        fn run(job: &mut Self) -> Result<Option<Fence>> {
+            job.runs.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(job.hw.clone()))
+        }
+
+        fn timed_out(_data: &mut (), _finished: bool) -> sched::Status {
+            sched::Status::NoHang
+        }
+
+        fn cancel(_job: &mut Self) {}
+    }
+
+    fn fence_ctx_seqno(fence: &dyn RawDmaFence) -> (u64, u64) {
+        // SAFETY: `fence` owns a live dma_fence reference whose context and
+        // seqno are immutable after initialization.
+        unsafe { ((*fence.raw()).context, (*fence.raw()).seqno) }
+    }
+
+    fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
+        for _ in 0..2000 {
+            if cond() {
+                return true;
+            }
+            fsleep(Delta::from_millis(1));
+        }
+        cond()
+    }
 
     fn pruned(uses: &[TvbUse]) -> KVec<TvbUse> {
         let mut v = KVec::new();
@@ -1672,6 +2211,15 @@ mod tests {
     }
 
     const ATTACHMENT: usize = core::mem::size_of::<uapi::drm_asahi_attachment>();
+    const ATT_PTR_OFF: usize = core::mem::offset_of!(uapi::drm_asahi_attachment, pointer);
+    const ATT_SIZE_OFF: usize = core::mem::offset_of!(uapi::drm_asahi_attachment, size);
+
+    fn attachment_record(pointer: u64, size: u64) -> [u8; ATTACHMENT] {
+        let mut raw = [0u8; ATTACHMENT];
+        raw[ATT_PTR_OFF..ATT_PTR_OFF + 8].copy_from_slice(&pointer.to_le_bytes());
+        raw[ATT_SIZE_OFF..ATT_SIZE_OFF + 8].copy_from_slice(&size.to_le_bytes());
+        raw
+    }
 
     #[test]
     fn attachment_payload_must_hold_whole_records() {
@@ -1698,6 +2246,36 @@ mod tests {
         assert_eq!(list.count, 2);
         reader.skip(ATTACHMENT);
         assert!(reader.is_empty());
+    }
+
+    #[test]
+    fn attachment_size_rounds_up_without_overflow() {
+        let max_valid = u64::from(u32::MAX) << 7;
+        for (size, expected_lines) in [
+            (0u64, 0u32),
+            (1, 1),
+            (127, 1),
+            (128, 1),
+            (129, 2),
+            (max_valid, u32::MAX),
+        ] {
+            let raw = attachment_record(0x1234_5678_9abc_de00, size);
+            let mut reader = Reader::new(&raw);
+            let list = build_attachments(&mut reader, ATTACHMENT).expect("valid attachment size");
+            assert_eq!(list.count, 1);
+            assert_eq!(list.list[0].address.0, 0x1234_5678_9abc_de00);
+            assert_eq!(list.list[0].size, expected_lines);
+            assert!(reader.is_empty());
+        }
+
+        for size in [max_valid + 1, u64::MAX - 127, u64::MAX - 126, u64::MAX] {
+            let raw = attachment_record(0x1000, size);
+            let mut reader = Reader::new(&raw);
+            assert_eq!(
+                build_attachments(&mut reader, ATTACHMENT).err(),
+                Some(EINVAL)
+            );
+        }
     }
 
     #[test]
@@ -1745,6 +2323,44 @@ mod tests {
     }
 
     #[test]
+    fn tvb_note_run_failed_is_monotonic_on_deferred_drop() -> Result {
+        let shared = Arc::new(
+            TvbShared {
+                lost_init: AtomicU64::new(0),
+            },
+            GFP_KERNEL,
+        )?;
+        let r1 = TvbJob {
+            shared: shared.clone(),
+            seq: 1,
+            init_seq: 1,
+            published: AtomicBool::new(false),
+        };
+        let r2 = TvbJob {
+            shared: shared.clone(),
+            seq: 2,
+            init_seq: 2,
+            published: AtomicBool::new(false),
+        };
+        let r3 = TvbJob {
+            shared,
+            seq: 3,
+            init_seq: 2,
+            published: AtomicBool::new(false),
+        };
+
+        r1.note_run_failed();
+        assert!(r1.init_lost());
+        r2.note_run_failed();
+        assert!(r3.init_lost());
+
+        // Deferred QueueJob::drop() of older failed R1 must not roll lost_init back from 2 to 1.
+        r1.note_run_failed();
+        assert!(r3.init_lost());
+        Ok(())
+    }
+
+    #[test]
     fn depth_192_only_publishes_the_idle_head_inline() {
         const DEPTH: usize = 192;
         let mut previous_status = None;
@@ -1777,6 +2393,305 @@ mod tests {
         assert!(!can_submit_inline(false, None));
         assert!(!can_submit_inline(true, Some(0)));
         assert!(can_submit_inline(true, Some(-5)));
+    }
+
+    #[test]
+    fn submit_kind_classifies_render_compute_and_mixed() {
+        assert_eq!(SubmitKind::from_counts(1, 0).ok(), Some(SubmitKind::Render));
+        assert_eq!(SubmitKind::from_counts(3, 0).ok(), Some(SubmitKind::Render));
+        assert_eq!(
+            SubmitKind::from_counts(0, 1).ok(),
+            Some(SubmitKind::Compute)
+        );
+        assert_eq!(
+            SubmitKind::from_counts(0, 4).ok(),
+            Some(SubmitKind::Compute)
+        );
+        assert_eq!(SubmitKind::from_counts(1, 1).ok(), Some(SubmitKind::Mixed));
+        assert!(SubmitKind::from_counts(0, 0).is_err());
+
+        assert_ne!(SubmitKind::Render.index(), SubmitKind::Compute.index());
+        assert_ne!(SubmitKind::Render.index(), SubmitKind::Mixed.index());
+        assert_ne!(SubmitKind::Compute.index(), SubmitKind::Mixed.index());
+    }
+
+    #[test]
+    fn aggregate_previous_status_requires_every_timeline_idle() {
+        assert_eq!(aggregate_previous_status([None, None, None]), None);
+        assert!(can_submit_inline(
+            true,
+            aggregate_previous_status([Some(1), Some(-5), None])
+        ));
+        assert!(!can_submit_inline(
+            true,
+            aggregate_previous_status([Some(0), Some(1), None])
+        ));
+        assert!(!can_submit_inline(
+            true,
+            aggregate_previous_status([Some(1), Some(0), Some(1)])
+        ));
+        assert!(!can_submit_inline(
+            true,
+            aggregate_previous_status([None, Some(1), Some(0)])
+        ));
+    }
+
+    #[test]
+    fn publish_fence_tracks_exact_producer_across_later_publish() -> Result {
+        let contexts = FenceContexts::new(
+            FENCE_CTX_COUNT,
+            c_str!("asahi_pub_kunit"),
+            TEST_FENCE_KEY,
+        )?;
+
+        // Producer R1 commits event_seq = 1, then aborts before publishing.
+        let r1 = PublishFence::new(&contexts, true)?;
+        r1.set_event_seq(1);
+        assert_eq!(r1.event_seq(), 1);
+        assert!(!r1.is_published());
+        r1.signal();
+        assert_ne!(fence_status(&r1), 0);
+        assert!(!r1.is_published());
+
+        // Later independent producer R3 commits and publishes event_seq = 2.
+        let r3 = PublishFence::new(&contexts, true)?;
+        r3.set_event_seq(2);
+        r3.mark_published();
+        r3.signal();
+        assert!(r3.is_published());
+
+        // A consumer holding R1's gate still observes R1's abort even after R3 published.
+        assert!(!r1.is_published());
+        assert_eq!(fence_ctx_seqno(&r1).0, fence_ctx_seqno(&r3).0);
+        assert!(fence_ctx_seqno(&r3).1 > fence_ctx_seqno(&r1).1);
+
+        // Compute gates use a disjoint context from fragment gates.
+        let c1 = PublishFence::new(&contexts, false)?;
+        c1.set_event_seq(1);
+        c1.mark_published();
+        c1.signal();
+        assert_ne!(fence_ctx_seqno(&r1).0, fence_ctx_seqno(&c1).0);
+        Ok(())
+    }
+
+    #[test]
+    fn separate_timelines_preserve_contexts_and_independent_progress() -> Result {
+        let reg = faux::Registration::new(c_str!("asahi-queue-ctx-kunit"), None)?;
+        let dev: &kernel::device::Device<kernel::device::Bound> = reg.as_ref().as_ref();
+        let contexts =
+            FenceContexts::new(FENCE_CTX_COUNT, c_str!("asahi_ctx_kunit"), TEST_FENCE_KEY)?;
+        let submit_wq = Arc::new(
+            kernel::workqueue::OwnedQueue::new_ordered_reclaim(c_str!("asahi_kunit_sched"))?,
+            GFP_KERNEL,
+        )?;
+        let sched_r = sched::Scheduler::new_with_queues(
+            dev,
+            1,
+            16,
+            0,
+            5000,
+            SubmitKind::Render.sched_name(),
+            Some(submit_wq.clone()),
+            None,
+        )?;
+        let sched_c = sched::Scheduler::new_with_queues(
+            dev,
+            1,
+            16,
+            0,
+            5000,
+            SubmitKind::Compute.sched_name(),
+            Some(submit_wq.clone()),
+            None,
+        )?;
+        let sched_m = sched::Scheduler::new_with_queues(
+            dev,
+            1,
+            16,
+            0,
+            5000,
+            SubmitKind::Mixed.sched_name(),
+            Some(submit_wq),
+            None,
+        )?;
+        let mut ent_r = sched::Entity::new(&sched_r, sched::Priority::Kernel)?;
+        let mut ent_c = sched::Entity::new(&sched_c, sched::Priority::Kernel)?;
+        let mut ent_m = sched::Entity::new(&sched_m, sched::Priority::Kernel)?;
+
+        // External blocker holds Render #1 in drm_sched before run().
+        let ext_ctx = FenceContexts::new(1, c_str!("asahi_ext_kunit"), TEST_FENCE_KEY)?;
+        let ext_blocker: UserFence<DummyHwFence> =
+            ext_ctx.new_fence(0, DummyHwFence(SubmitKind::Render))?.into();
+
+        // 1. Submit blocked Render #1.
+        let r1_hw: UserFence<DummyHwFence> = contexts
+            .new_fence(
+                SubmitKind::Render.index() as u32,
+                DummyHwFence(SubmitKind::Render),
+            )?
+            .into();
+        let r1_runs = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
+        let mut r1_job = ent_r.new_job(
+            1,
+            DummyJob {
+                hw: Fence::from_fence(&r1_hw),
+                runs: r1_runs.clone(),
+            },
+        )?;
+        r1_job.add_dependency(Fence::from_fence(&ext_blocker))?;
+        let mut r1_job = r1_job.arm();
+        let r1_out = r1_job.fences().finished();
+        r1_job.push();
+
+        // 2. Submit independent Compute #1 (no barrier, no in_sync): must run and
+        //    complete immediately while Render #1 is still blocked.
+        let c1_hw: UserFence<DummyHwFence> = contexts
+            .new_fence(
+                SubmitKind::Compute.index() as u32,
+                DummyHwFence(SubmitKind::Compute),
+            )?
+            .into();
+        let c1_runs = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
+        let mut c1_job = ent_c
+            .new_job(
+                1,
+                DummyJob {
+                    hw: Fence::from_fence(&c1_hw),
+                    runs: c1_runs.clone(),
+                },
+            )?
+            .arm();
+        let c1_out = c1_job.fences().finished();
+        c1_job.push();
+
+        assert!(wait_until(|| c1_runs.load(Ordering::SeqCst) == 1));
+        assert_eq!(r1_runs.load(Ordering::SeqCst), 0);
+        c1_hw.signal();
+        assert!(wait_until(|| fence_status(&c1_out) == 1));
+        assert_eq!(fence_status(&r1_out), 0);
+
+        // 3. Submit Compute #2 depending on Render #1's finished fence: cross-timeline
+        //    in_sync must NOT be dropped or pipelined ahead of Render #1 completion.
+        let c2_hw: UserFence<DummyHwFence> = contexts
+            .new_fence(
+                SubmitKind::Compute.index() as u32,
+                DummyHwFence(SubmitKind::Compute),
+            )?
+            .into();
+        let c2_runs = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
+        let mut c2_job = ent_c.new_job(
+            1,
+            DummyJob {
+                hw: Fence::from_fence(&c2_hw),
+                runs: c2_runs.clone(),
+            },
+        )?;
+        c2_job.add_dependency(r1_out.clone())?;
+        let mut c2_job = c2_job.arm();
+        let c2_out = c2_job.fences().finished();
+        c2_job.push();
+
+        // Unblock external fence: Render #1 starts running, but Compute #2 must
+        // still wait until Render #1 finishes (not merely until it is scheduled).
+        ext_blocker.signal();
+        assert!(wait_until(|| r1_runs.load(Ordering::SeqCst) == 1));
+        fsleep(Delta::from_millis(5));
+        assert_eq!(c2_runs.load(Ordering::SeqCst), 0);
+
+        // Finish Render #1: Compute #2 now runs and completes in strict seqno order
+        // after Compute #1 on the compute timeline.
+        r1_hw.signal();
+        assert!(wait_until(|| fence_status(&r1_out) == 1));
+        assert!(wait_until(|| c2_runs.load(Ordering::SeqCst) == 1));
+        c2_hw.signal();
+        assert!(wait_until(|| fence_status(&c2_out) == 1));
+
+        // 4. Submit Mixed #1 and verify all three timelines have distinct hardware
+        //    and scheduler-finished dma_fence contexts.
+        let m1_hw: UserFence<DummyHwFence> = contexts
+            .new_fence(
+                SubmitKind::Mixed.index() as u32,
+                DummyHwFence(SubmitKind::Mixed),
+            )?
+            .into();
+        let m1_runs = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
+        let mut m1_job = ent_m
+            .new_job(
+                1,
+                DummyJob {
+                    hw: Fence::from_fence(&m1_hw),
+                    runs: m1_runs.clone(),
+                },
+            )?
+            .arm();
+        let m1_out = m1_job.fences().finished();
+        m1_job.push();
+        assert!(wait_until(|| m1_runs.load(Ordering::SeqCst) == 1));
+        m1_hw.signal();
+        assert!(wait_until(|| fence_status(&m1_out) == 1));
+
+        let (r_hw_ctx, _) = fence_ctx_seqno(&r1_hw);
+        let (c1_hw_ctx, c1_hw_seq) = fence_ctx_seqno(&c1_hw);
+        let (c2_hw_ctx, c2_hw_seq) = fence_ctx_seqno(&c2_hw);
+        let (m_hw_ctx, _) = fence_ctx_seqno(&m1_hw);
+        assert_ne!(r_hw_ctx, c1_hw_ctx);
+        assert_ne!(r_hw_ctx, m_hw_ctx);
+        assert_ne!(c1_hw_ctx, m_hw_ctx);
+        assert_eq!(c1_hw_ctx, c2_hw_ctx);
+        assert!(c2_hw_seq > c1_hw_seq);
+
+        let (r_out_ctx, _) = fence_ctx_seqno(&r1_out);
+        let (c1_out_ctx, c1_out_seq) = fence_ctx_seqno(&c1_out);
+        let (c2_out_ctx, c2_out_seq) = fence_ctx_seqno(&c2_out);
+        let (m_out_ctx, _) = fence_ctx_seqno(&m1_out);
+        assert_ne!(r_out_ctx, c1_out_ctx);
+        assert_ne!(r_out_ctx, m_out_ctx);
+        assert_ne!(c1_out_ctx, m_out_ctx);
+        assert_eq!(c1_out_ctx, c2_out_ctx);
+        assert!(c2_out_seq > c1_out_seq);
+
+        drop(ent_m);
+        drop(ent_c);
+        drop(ent_r);
+        drop(sched_m);
+        drop(sched_c);
+        drop(sched_r);
+        drop(reg);
+        Ok(())
+    }
+
+    #[test]
+    fn preallocated_guard_slot_populates_under_signalling_guard_without_alloc() -> Result {
+        struct DropTracker(Arc<AtomicU32>);
+
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let drops = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
+
+        // Dropping an unused pre-allocated slot (pre-publication abort) frees
+        // the backing allocation without running the inner Drop impl.
+        let unused_slot = KBox::<DropTracker>::new_uninit(GFP_KERNEL)?;
+        drop(unused_slot);
+        assert_eq!(drops.load(Ordering::Acquire), 0);
+
+        // Pre-allocate before entering dma_fence::SignallingGuard, then populate
+        // via KBox::write() inside the signalling critical section without any
+        // GFP_KERNEL allocation, and hand off via into_raw/from_raw like JobFence.
+        let slot = KBox::<DropTracker>::new_uninit(GFP_KERNEL)?;
+        let ptr = {
+            let _signalling = kernel::dma_fence::SignallingGuard::new();
+            let initialized = KBox::write(slot, DropTracker(drops.clone()));
+            KBox::into_raw(initialized)
+        };
+        assert_eq!(drops.load(Ordering::Acquire), 0);
+        // SAFETY: `ptr` came from `KBox::into_raw(initialized)` above.
+        drop(unsafe { KBox::from_raw(ptr) });
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+        Ok(())
     }
 }
 

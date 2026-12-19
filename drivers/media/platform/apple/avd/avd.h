@@ -378,8 +378,10 @@ struct avd_job {
 	enum avd_codec codec;
 	/* index of the segment being written */
 	size_t num;
-	/* segments allocated */
+	/* active segments limit for the current job; 0 when idle */
 	size_t max;
+	/* allocated capacity of segments */
+	size_t cap;
 	/* an instruction did not fit; the job must not be submitted */
 	bool overflow;
 	struct avd_segment *segments;
@@ -433,6 +435,10 @@ struct avd_ctx {
 	wait_queue_head_t ref_wait;
 	/* Published CAPTURE pictures, under ref_lock */
 	struct list_head refs;
+
+	/* Per-stream DMA-BUF write fence timeline, serialized by queue_mutex. */
+	u64 fence_context;
+	u64 fence_seqno;
 };
 
 int avd_init_job(struct avd_ctx *ctx, enum avd_codec codec, size_t segments);

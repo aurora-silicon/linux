@@ -62,6 +62,23 @@ static void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffe
     done++;
     confirmed = fb;
 }
+static bool iomfb_dropped_holds_h17p(struct apple_dcp *dcp, unsigned int slot)
+{
+    (void)dcp;
+    (void)slot;
+    return false;
+}
+static bool iomfb_dropped_add_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout)
+{
+    (void)dcp;
+    (void)scanout;
+    return false;
+}
+static void iomfb_retire_overlays_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout)
+{
+    (void)dcp;
+    (void)scanout;
+}
 ''' + '\n'.join(block(source, name) for name in (
     'static void iomfb_scanout_release_h17p(',
     'bool iomfb_scanout_set_indicator_h17p(',
@@ -157,6 +174,7 @@ def indicator_non_h17(root, desktop26=True, h17g=False):
 #define PROFILE {'DCP_IOMFB_METHODS_H17G' if h17g else 'DCP_IOMFB_METHODS_DEFAULT'}
 typedef uint8_t u8;
 typedef int64_t ktime_t;
+#define KTIME_MIN INT64_MIN
 #define DCP_IND_USERSPACE 1
 #define BIT(i) (1U << (i))
 #define GENMASK(h, l) ((~0U << (l)) & (~0U >> (31 - (h))))
@@ -255,10 +273,11 @@ static void dcp_indicator_publish(struct apple_dcp *dcp,
 #define dev_warn_ratelimited(d, ...) ((void)(d))
 #define dev_err(d, ...) ((void)(d))
 #define dev_info(d, ...) ((void)(d))
+#define dev_dbg(d, ...) ((void)(d))
 static bool dcp_present_complete_h17p(void *s, u32 id) { (void)s; (void)id; abort(); }
 static bool dcp_present_was_aborted_h17p(void *s, u32 id) { (void)s; (void)id; abort(); }
 static bool dcp_present_was_retired_h17p(void *s, u32 id) { (void)s; (void)id; abort(); }
-static bool iomfb_present_complete_h17p(struct apple_dcp *d, bool shown) { (void)d; (void)shown; abort(); }
+static bool iomfb_present_complete_h17p(struct apple_dcp *d, u32 id, bool shown) { (void)d; (void)id; (void)shown; abort(); }
 static bool iomfb_present_brightness_only_h17p(struct apple_dcp *d) { (void)d; abort(); }
 static void apple_mcc_boot_scanout_retired(void *np) { (void)np; abort(); }
 static void iomfb_queue_crc_h17p(struct apple_dcp *d, u32 id) { (void)d; (void)id; abort(); }
@@ -270,7 +289,12 @@ static void dcp_backlight_desktop_finish(struct apple_dcp *dcp, u32 id, bool a, 
 static bool dcp_swap_lost(struct apple_dcp *dcp, u32 id) { (void)id; return dcp->lost_swap; }
 static void dcp_swap_watchdog_complete(struct apple_dcp *dcp) { (void)dcp; }
 static void dcp_release_retained_framebuffers(struct apple_dcp *dcp, u32 id) { (void)id; dcp->released_fbs++; }
-static void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now) { (void)now; dcp->page_flips++; }
+static void dcp_drm_crtc_page_flip_at(struct apple_dcp *dcp, ktime_t now, ktime_t presented)
+{
+    (void)now;
+    assert(presented == KTIME_MIN);
+    dcp->page_flips++;
+}
 static void drm_crtc_add_crc_entry(struct drm_crtc *c, bool h, u32 f, u32 *crc) { (void)c; (void)h; (void)f; (void)crc; }
 static bool dcp_has_panel(struct apple_dcp *dcp) { (void)dcp; return true; }
 static void dcp_swap_set_brightness(struct dcp_swap_rec *s, u32 nits) { s->bl_update = 1; s->bl_value = nits; }
@@ -325,21 +349,21 @@ int main(void)
     /* H17G: a completion the firmware did not put on screen confirms nothing. */
     assert(!dcp_indicator_swap_prepare(&dcp, &u));
     dcp_indicator_swap_started(&dcp, 100);
-    dcp_report_swap_complete(&dcp, 100, 0, false);
+    dcp_report_swap_complete(&dcp, 100, 0, false, KTIME_MIN);
     assert(!ci->cp.reports && ci->presented == &u && u.fb.refs == 1);
     assert(dcp_indicator_swap_prepare(&dcp, NULL));
     dcp_indicator_swap_started(&dcp, 101);
-    dcp_report_swap_complete(&dcp, 101, 0, true);
+    dcp_report_swap_complete(&dcp, 101, 0, true, KTIME_MIN);
     assert(!ci->cp.reports && !ci->presented && !u.fb.refs);
 #else
     /* Older firmware cannot say whether it was shown: a completion is a present. */
     assert(!dcp_indicator_swap_prepare(&dcp, &u));
     dcp_indicator_swap_started(&dcp, 100);
-    dcp_report_swap_complete(&dcp, 100, 0, false);
+    dcp_report_swap_complete(&dcp, 100, 0, false, KTIME_MIN);
     assert(ci->cp.reports == 1 && ci->cp.confirmed == 6);
     assert(dcp_indicator_swap_prepare(&dcp, NULL));
     dcp_indicator_swap_started(&dcp, 101);
-    dcp_report_swap_complete(&dcp, 101, 0, false);
+    dcp_report_swap_complete(&dcp, 101, 0, false, KTIME_MIN);
     assert(!ci->presented && !u.fb.refs);
     ci->cp.reports = 0;
 #endif
@@ -348,14 +372,14 @@ int main(void)
     /* A swap without the image confirms nothing. */
     assert(!dcp_indicator_swap_prepare(&dcp, NULL));
     dcp_indicator_swap_started(&dcp, 1);
-    dcp_report_swap_complete(&dcp, 1, 0, true);
+    dcp_report_swap_complete(&dcp, 1, 0, true, KTIME_MIN);
     assert(!ci->cp.reports && dcp.page_flips == 1);
 
     /* The swap carrying the image confirms its generation once it completed. */
     assert(!dcp_indicator_swap_prepare(&dcp, &a));
     assert(ci->pending == &a && !ci->cp.reports);
     dcp_indicator_swap_started(&dcp, 2);
-    dcp_report_swap_complete(&dcp, 2, 0, true);
+    dcp_report_swap_complete(&dcp, 2, 0, true, KTIME_MIN);
     assert(ci->presented == &a && !ci->pending && a.fb.refs == 1);
     assert(ci->cp.reports == 1 && ci->cp.confirmed == 7 && dcp.page_flips == 2);
 
@@ -368,7 +392,7 @@ int main(void)
     /* The next swap without the image takes the shown one off: it clears the slot. */
     assert(dcp_indicator_swap_prepare(&dcp, NULL));
     dcp_indicator_swap_started(&dcp, 3);
-    dcp_report_swap_complete(&dcp, 3, 0, true);
+    dcp_report_swap_complete(&dcp, 3, 0, true, KTIME_MIN);
     assert(!ci->presented && !a.fb.refs && ci->cp.reports == 1);
     /* Nothing shown, nothing to clear. */
     assert(!dcp_indicator_swap_prepare(&dcp, NULL));
@@ -377,7 +401,7 @@ int main(void)
     struct dcp_indicator_frame none = frame(10, 0);
     assert(!dcp_indicator_swap_prepare(&dcp, &none));
     dcp_indicator_swap_started(&dcp, 4);
-    dcp_report_swap_complete(&dcp, 4, 0, true);
+    dcp_report_swap_complete(&dcp, 4, 0, true, KTIME_MIN);
     assert(ci->cp.reports == 1 && ci->presented == &none);
 
     /* The clear swap (power-off) takes the slot down with the rest. */
@@ -385,14 +409,14 @@ int main(void)
     assert(dcp.swap_req.swap.swap_enabled & BIT(3));
     assert(dcp.swap_req.swap.swap_completed & BIT(3));
     dcp_indicator_swap_started(&dcp, 5);
-    dcp_report_swap_complete(&dcp, 5, 0, true);
+    dcp_report_swap_complete(&dcp, 5, 0, true, KTIME_MIN);
     assert(!ci->presented && !none.fb.refs);
 
     /* Reset (sleep, shutdown) drops what is pending and what is shown. */
     struct dcp_indicator_frame d = frame(11, 1);
     assert(!dcp_indicator_swap_prepare(&dcp, &c));
     dcp_indicator_swap_started(&dcp, 6);
-    dcp_report_swap_complete(&dcp, 6, 0, true);
+    dcp_report_swap_complete(&dcp, 6, 0, true, KTIME_MIN);
     assert(ci->cp.confirmed == 9 && ci->cp.reports == 2);
     assert(!dcp_indicator_swap_prepare(&dcp, &d));
     dcp_indicator_swap_reset(&dcp);
@@ -402,12 +426,12 @@ int main(void)
     struct dcp_indicator_frame f = frame(13, 1);
     assert(!dcp_indicator_swap_prepare(&dcp, &f));
     dcp_indicator_swap_started(&dcp, 21);
-    dcp_report_swap_complete(&dcp, 20, 0, true);
+    dcp_report_swap_complete(&dcp, 20, 0, true, KTIME_MIN);
     assert(ci->pending == &f && !ci->presented && ci->cp.reports == 2);
     /* Prepared but never started (rejected before the firmware took it). */
     assert(!dcp_indicator_swap_prepare(&dcp, NULL));
     assert(!f.fb.refs);
-    dcp_report_swap_complete(&dcp, 21, 0, true);
+    dcp_report_swap_complete(&dcp, 21, 0, true, KTIME_MIN);
     assert(!ci->presented && ci->cp.reports == 2);
     /* An image drawn before an unbind cleared the request is dropped. */
     struct dcp_indicator_frame g = frame(14, 1);
@@ -422,7 +446,7 @@ int main(void)
     assert(!dcp_indicator_swap_prepare(&dcp, &e));
     assert(!e.fb.refs && !ci->pending);
     dcp_indicator_swap_started(&dcp, 7);
-    dcp_report_swap_complete(&dcp, 7, 0, true);
+    dcp_report_swap_complete(&dcp, 7, 0, true, KTIME_MIN);
     assert(ci->cp.reports == 2);
     return 0;
 }
@@ -1358,6 +1382,7 @@ typedef uint64_t u64;
 #define DCP_FIRMWARE_V_27_0 6
 #define dev_warn(...) ((void)0)
 #define dev_info(...) ((void)0)
+#define dev_dbg(...) ((void)0)
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
 #define to_delayed_work(p) container_of(p,struct delayed_work,work)
 #define msecs_to_jiffies(n) (n)

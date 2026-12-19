@@ -15,6 +15,7 @@ pre=r'''
 #include <errno.h>
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
+#define smp_store_release(p,v) (*(p)=(v))
 #define scoped_guard(...)
 #define dev_dbg(...) ((void)0)
 #define dev_err(...) ((void)0)
@@ -25,7 +26,7 @@ pre=r'''
 static int pm_suspend_target_state=1;
 struct device {void *data,*of_node;bool awake;};
 struct hw {unsigned tcr_bypass;};
-struct apple_dart {bool live_mtp,live_mtp_sleep,pmp_sleep_managed,pmp_wake_gated,cio_sleep,keep_live,m5_sleep_owner,display_dark,v27_noirq_skip,display_unpowered,locked,restore_pending;struct hw *hw;unsigned tcr;};
+struct apple_dart {bool live_mtp,live_mtp_sleep,sleep_passthrough_failed,pmp_sleep_managed,pmp_wake_gated,cio_sleep,keep_live,m5_sleep_owner,display_dark,v27_noirq_skip,display_unpowered,locked,restore_pending,restore_resume_pending;struct hw *hw;unsigned tcr;};
 struct apple_rtkit_helper {bool adopted;void *rtk;unsigned char *asc_base;};
 static void *dev_get_drvdata(struct device *d){return d->data;}
 static unsigned apple_dart_readl(struct apple_dart *d,unsigned sid){assert(sid==1);return d->tcr;}
@@ -47,10 +48,13 @@ struct dev_pm_ops {
  pm_fn suspend,resume,freeze,thaw,poweroff,restore;
  pm_fn suspend_noirq,resume_noirq,freeze_noirq,thaw_noirq,poweroff_noirq,restore_noirq;
 };
-static bool apple_dart_hib_defer_reimport(void *node){return false;}
 /* test_resume: the image came back without a boot. */
 static bool in_place;
 static bool pm_hibernate_restored_in_place(void){return in_place;}
+static bool hib_defer;
+static bool apple_dart_hib_defer_reimport(void *node){return hib_defer;}
+static unsigned display_irq_disabled;
+static void apple_dart_display_irq_disable(struct apple_dart *d){assert(d);display_irq_disabled++;}
 static int pm_runtime_resume_and_get(struct device *d){assert(0);return 0;}
 static void apple_dart_reimport_locked(struct apple_dart *d){assert(0);}
 static void pm_runtime_put(struct device *d){assert(0);}
@@ -80,6 +84,11 @@ int main(void){
  a.tcr=0;assert(apple_dart_system_suspend(&d)==-EIO);a.tcr=3;
  assert(!apple_dart_system_suspend(&d));a.tcr=0;assert(apple_dart_system_resume(&d)==-EIO&&a.tcr==0);
  a.live_mtp=false;assert(apple_dart_system_suspend(&d)==7&&apple_dart_system_resume(&d)==8);
+ // A failed sleep pass-through restore refuses non-s2idle sleeps while allowing s2idle.
+ a.sleep_passthrough_failed=true;
+ assert(apple_dart_system_suspend(&d)==7);
+ pm_suspend_target_state=2;assert(apple_dart_system_suspend(&d)==-EIO);
+ pm_suspend_target_state=1;a.sleep_passthrough_failed=false;forced_suspend=1;
  // A PMP DART left off by a failed wake keeps its runtime PM state; any other DART, or this one after a good wake, does not.
  a.pmp_sleep_managed=a.pmp_wake_gated=true;assert(!apple_dart_system_suspend(&d)&&!apple_dart_system_resume(&d)&&forced_suspend==1&&forced_resume==1);
  a.pmp_wake_gated=false;assert(apple_dart_system_suspend(&d)==7&&apple_dart_system_resume(&d)==8);
@@ -88,12 +97,13 @@ int main(void){
  // Exercise the actual PM ops, including the hibernation wiring.
  const struct dev_pm_ops *pm=&apple_dart_pm_ops;
  a.keep_live=true;forced_suspend=forced_resume=0;d.awake=false;
- assert(!pm->suspend(&d)&&d.awake&&!pm->resume(&d)&&!forced_suspend&&!forced_resume);
+ assert(!pm->suspend(&d)&&d.awake&&!pm->suspend_noirq(&d)&&!pm->resume_noirq(&d)&&!pm->resume(&d)&&!forced_suspend&&!noirq_resume&&!forced_resume);
+ // Firmware deep sleep powers off the SoC, so keep_live USB DARTs must save and restore in noirq.
  via_fw=true;d.awake=false;
- assert(!pm->suspend(&d)&&d.awake&&!pm->suspend_noirq(&d));
- assert(!pm->resume_noirq(&d)&&!pm->resume(&d)&&!forced_suspend&&!noirq_resume&&!forced_resume);
+ assert(!pm->suspend(&d)&&!d.awake&&pm->suspend_noirq(&d)==7&&forced_suspend==1);
+ assert(pm->resume_noirq(&d)==9&&noirq_resume==1&&!pm->resume(&d)&&!forced_resume);
  a.keep_live=false;
- assert(pm->suspend_noirq(&d)==7&&forced_suspend==1&&pm->resume_noirq(&d)==9&&noirq_resume==1);
+ assert(pm->suspend_noirq(&d)==7&&forced_suspend==2&&pm->resume_noirq(&d)==9&&noirq_resume==2);
  via_fw=false;
  assert(pm->suspend(&d)==7&&pm->resume(&d)==8);
  // S4 must restore even a marked DART from the image kernel, not retain the boot roots.
@@ -101,8 +111,15 @@ int main(void){
  assert(pm->freeze(&d)==7&&!d.awake&&!pm->freeze_noirq(&d));
  assert(!pm->thaw_noirq(&d)&&pm->thaw(&d)==8);
  assert(pm->poweroff(&d)==7&&!d.awake&&!pm->poweroff_noirq(&d));
- assert(!pm->restore_noirq(&d)&&pm->restore(&d)==8);
+ assert(!pm->restore_noirq(&d)&&pm->restore(&d)==8&&!display_irq_disabled);
  assert(forced_suspend==2&&forced_resume==2);
+ // Deferred display/locked S4 restore masks the shared fault IRQ until consumer power-up.
+ a.display_unpowered=true;a.restore_pending=false;
+ assert(!pm->restore(&d)&&a.restore_pending&&display_irq_disabled==1&&forced_resume==2);
+ a.display_unpowered=false;a.restore_pending=false;
+ a.locked=true;hib_defer=true;
+ assert(!pm->restore(&d)&&a.restore_pending&&display_irq_disabled==2&&forced_resume==2);
+ a.locked=false;hib_defer=false;a.restore_pending=false;
  assert(pm->freeze_noirq==apple_dart_sys_suspend_noirq&&pm->thaw_noirq==apple_dart_sys_resume_noirq);
  assert(pm->poweroff_noirq==apple_dart_sys_suspend_noirq&&pm->restore_noirq==apple_dart_sys_resume_noirq);
  a.keep_live=false;
