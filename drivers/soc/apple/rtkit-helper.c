@@ -14,6 +14,7 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
+#include <linux/reset.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/rtkit-helper.h>
 #include <linux/soc/apple/sleep.h>
@@ -54,6 +55,10 @@ struct apple_rtkit_helper {
 	bool idle_unanswered;
 	/* An idle notice that still had no answer when its sleep ended. */
 	bool idle_pending;
+	/* Only a cold-started helper with a CPU reset can be put to sleep. */
+	bool restartable;
+	/* RTKit destroys the buffers after the firmware acknowledges sleep. */
+	bool free_buffers;
 	/* Ends a sleep whose .prepare failed, which gets no .complete. */
 	struct notifier_block pm_nb;
 	bool pm_registered;
@@ -142,7 +147,14 @@ static int apple_rtkit_helper_shmem_setup(void *cookie, struct apple_rtkit_shmem
 
 static void apple_rtkit_helper_shmem_destroy(void *cookie, struct apple_rtkit_shmem *bfr)
 {
-	// no-op
+	struct apple_rtkit_helper *helper = cookie;
+
+	/* Quiesced firmware may still write its log. SRAM belongs to the device. */
+	if (!READ_ONCE(helper->free_buffers) || !bfr->buffer || bfr->is_mapped)
+		return;
+
+	dma_free_coherent(helper->dev, bfr->size, bfr->buffer, bfr->iova);
+	bfr->buffer = NULL;
 }
 
 static bool apple_rtkit_helper_ctx_is(const char *ctx, const char *file)
@@ -455,6 +467,70 @@ static int apple_rtkit_helper_inherit_buffers(
 	return count;
 }
 
+static int apple_rtkit_helper_reset_cpu(struct apple_rtkit_helper *helper)
+{
+	struct reset_control *rst;
+
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_HELPER_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_helper_reset_cpu, helper);
+#endif
+	rst = devm_reset_control_get_exclusive(helper->dev, NULL);
+	if (IS_ERR(rst))
+		return PTR_ERR(rst);
+
+	return reset_control_reset(rst);
+}
+
+/* A slept MTP needs its reset vector. Never reset an unclaimed live CPU. */
+static int apple_rtkit_helper_start_cpu(struct apple_rtkit_helper *helper)
+{
+	int ret;
+
+	if (helper->restartable) {
+		if (apple_rtkit_helper_cpu_running(helper))
+			return -EBUSY;
+		ret = apple_rtkit_helper_reset_cpu(helper);
+		if (ret)
+			return ret;
+	}
+
+	writel_relaxed(APPLE_ASC_CPU_CONTROL_RUN,
+		       helper->asc_base + APPLE_ASC_CPU_CONTROL);
+	return 0;
+}
+
+static int apple_rtkit_helper_shutdown(struct apple_rtkit_helper *helper)
+{
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_HELPER_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_helper_shutdown, helper);
+#endif
+	return apple_rtkit_shutdown(helper->rtk);
+}
+
+static int apple_rtkit_helper_stop_cpu(struct apple_rtkit_helper *helper)
+{
+	void __iomem *ctrl = helper->asc_base + APPLE_ASC_CPU_CONTROL;
+	int ret;
+
+	if (!apple_rtkit_is_running(helper->rtk))
+		return -EBUSY;
+
+	/*
+	 * shutdown calls shmem_destroy during reinit only after the sleep
+	 * acknowledgment. Keep any remaining buffers on devres teardown.
+	 */
+	WRITE_ONCE(helper->free_buffers, true);
+	ret = apple_rtkit_helper_shutdown(helper);
+	WRITE_ONCE(helper->free_buffers, false);
+	if (ret)
+		return ret;
+
+	/* Clear RUN twice, preserving the other bits on each readback. */
+	writel(readl(ctrl) & ~APPLE_ASC_CPU_CONTROL_RUN, ctrl);
+	writel(readl(ctrl) & ~APPLE_ASC_CPU_CONTROL_RUN, ctrl);
+	return apple_rtkit_helper_cpu_running(helper) ? -EIO : 0;
+}
+
 /*
  * Whether an adopted session refuses buffers its inventory does not list. With
  * an inventory, and on T8132 and the J614s without one, no new allocation is
@@ -599,6 +675,11 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 		return 0;
 	}
 
+	/* Leave a live CPU's mailbox alone unless we adopted its session. */
+	helper->restartable = of_property_present(dev->of_node, "resets");
+	if (helper->restartable && apple_rtkit_helper_cpu_running(helper))
+		return dev_err_probe(dev, -EBUSY, "CPU already running without a handoff\n");
+
 	helper->rtk =
 		devm_apple_rtkit_init(dev, helper, NULL, 0, &apple_rtkit_helper_ops);
 	if (IS_ERR(helper->rtk))
@@ -608,8 +689,9 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 	    of_device_is_compatible(dev->of_node, "apple,t6031-mtp"))
 		apple_rtkit_set_oslog_echo(helper->rtk, true);
 
-	writel_relaxed(APPLE_ASC_CPU_CONTROL_RUN,
-		       helper->asc_base + APPLE_ASC_CPU_CONTROL);
+	ret = apple_rtkit_helper_start_cpu(helper);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to start the coprocessor CPU\n");
 
 	/* Works for both wake and boot */
 	if (of_device_is_compatible(dev->of_node, "apple,t8142-mtp"))
@@ -649,6 +731,14 @@ static void apple_rtkit_helper_stop_own(struct apple_rtkit_helper *helper)
 	 */
 	if (!apple_rtkit_helper_cpu_running(helper)) {
 		dev_dbg(helper->dev, "co-processor halted underneath (resume from disk): removed without quiesce\n");
+		return;
+	}
+
+	if (helper->restartable) {
+		int ret = apple_rtkit_helper_stop_cpu(helper);
+
+		if (ret)
+			dev_err(helper->dev, "Failed to stop the coprocessor CPU: %d\n", ret);
 		return;
 	}
 
@@ -924,6 +1014,10 @@ static int apple_rtkit_helper_freeze(struct device *dev)
 	struct apple_rtkit_helper_hib rec = {};
 	char tag[32];
 	int n, ret;
+
+	/* The reset path cannot reconstruct the image's DMA ownership. */
+	if (helper->restartable)
+		return -EBUSY;
 
 	helper->readopted = false;
 	helper->halted_underneath = false;

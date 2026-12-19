@@ -769,6 +769,36 @@
 		apple,always-on; /* used by the SMC firmware */
 	};
 
+	/* Keep the boot loader's MTP image resident across a CPU reset. */
+	ps_mtp_cpu: power-controller@c028 {
+		compatible = "apple,t8140-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0xc028 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "mtp_cpu";
+		apple,always-on;
+		apple,no-auto-pm;
+	};
+
+	ps_mtp_scm_fabric: power-controller@c030 {
+		compatible = "apple,t8140-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0xc030 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "mtp_scm_fabric";
+		apple,always-on;
+	};
+
+	ps_mtp_sram: power-controller@c048 {
+		compatible = "apple,t8140-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0xc048 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "mtp_sram";
+		power-domains = <&ps_mtp_scm_fabric>, <&ps_mtp_cpu>;
+		apple,always-on;
+		apple,no-auto-pm;
+	};
 };
 
 &pmgr {
