@@ -541,6 +541,11 @@ ASAHI_TESTS = {
                                    'wrong-compat', 'short-counter-reg',
                                    'drop-battery-monitor'),
                     out('--output') + ['--dtc', '{dtc}']),
+    't8103-nub-spmi1-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('disable-bus', 'disable-simetra',
+                                   'drop-read-only', 'wrong-response-vector',
+                                   'add-simetra-child', 'wrong-simetra-compat'),
+                    out('--output') + ['--dtc', '{dtc}']),
     # 70a00e583b032 underflows get_timeleft() on cur > bite and ignores the reconfig reg.
     # a0e5cf151159 stops WD1 at .suspend while a WD1 sleep owns it (#4247).
     'apple-wdt-tests.py': [(out(), PASS),
