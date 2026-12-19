@@ -11,17 +11,6 @@
 
 &{/soc} {
 	/*
-	 * Disabled ASC reference for internal display coprocessor inventory until
-	 * internal DCP lands on T8152. External displays (dcpext_iboot, dcpext1_iboot)
-	 * are already described in t8152-j804-dcpext.dtsi.
-	 */
-	dcp_sleep: display-sleep@286e00000 {
-		reg = <0x2 0x86e00000 0x0 0x4000>;
-		reg-names = "coproc";
-		status = "disabled";
-	};
-
-	/*
 	 * Suspend-to-RAM controller: /arm-io/pmgr-child reg[32] (ps), [34] (pwrgate),
 	 * [42] + 0x4000 (cpu-start), [44] (cllt), [37] (cluster 0x300760000),
 	 * [40] + 0x800 (commit 0x3082d0800), /arm-io/wdt, [38] (aon-misc), [4] (wake),
@@ -97,7 +86,7 @@
 		apple,wake-enable = <165 181 237 48>;
 		/* PMU RTC: peripheral source 2, routed through NUB.SPMI0.SW3 (wake source 165). */
 		apple,spmi-pmu-sources = <0x600 0x4>;
-		apple,display-coprocessors = <&dcp_sleep>, <&dcpext_iboot>, <&dcpext1_iboot>;
+		apple,display-coprocessors = <&dcp>, <&dcpext_iboot>, <&dcpext1_iboot>;
 		apple,apcie = <&apcie_shared>;
 		apple,pinctrl = <&pinctrl_ap>;
 		/* J804 ADT /arm-io/gpio0 no-restore-gpio-pins */
