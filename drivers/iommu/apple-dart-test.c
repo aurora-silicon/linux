@@ -3854,6 +3854,33 @@ static void apple_dart_test_v27_cycle_errors(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dart->display_tlb_stale);
 }
 
+/* No machine match, MMIO addresses or live-session inventory in this tree. */
+static void apple_dart_test_client_links(struct kunit *test)
+{
+	struct device_node *input __free(device_node) = NULL;
+	struct device_node *radio __free(device_node) = NULL;
+	struct device_node *other __free(device_node) = NULL;
+
+	KUNIT_ASSERT_EQ(test, of_overlay_apply_kunit(test, apple_dart_clients_test), 0);
+	input = of_find_node_by_path("/kunit-dart-clients/input-iommu");
+	radio = of_find_node_by_path("/kunit-dart-clients/radio-iommu");
+	other = of_find_node_by_path("/kunit-dart-clients/other-iommu");
+	KUNIT_ASSERT_NOT_NULL(test, input);
+	KUNIT_ASSERT_NOT_NULL(test, radio);
+	KUNIT_ASSERT_NOT_NULL(test, other);
+
+	KUNIT_EXPECT_TRUE(test, apple_dart_serves_t8132_mtp(input));
+	KUNIT_EXPECT_FALSE(test, apple_dart_serves_t8132_mtp(radio));
+	KUNIT_EXPECT_FALSE(test, apple_dart_serves_t8132_mtp(other));
+
+	/* Port zero is on bus 3 and appears second in both lists. */
+	if (IS_ENABLED(CONFIG_PCI)) {
+		KUNIT_EXPECT_TRUE(test, apple_dart_serves_radio(radio));
+		KUNIT_EXPECT_FALSE(test, apple_dart_serves_radio(input));
+		KUNIT_EXPECT_FALSE(test, apple_dart_serves_radio(other));
+	}
+}
+
 /* Exercise the firmware-reservation callback, including the OF default prot. */
 static void apple_dart_test_ave_text_prot(struct kunit *test)
 {
@@ -4620,6 +4647,7 @@ static void apple_dart_test_sleep_passthrough_failure(struct kunit *test)
 }
 
 static struct kunit_case apple_dart_test_cases[] = {
+	KUNIT_CASE(apple_dart_test_client_links),
 	KUNIT_CASE(apple_dart_test_ave_text_prot),
 	KUNIT_CASE(apple_dart_test_cache_coherency),
 	KUNIT_CASE(apple_dart_test_dapf_t8020_used),
