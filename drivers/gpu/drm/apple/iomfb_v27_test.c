@@ -2685,6 +2685,7 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
 	fb->funcs = &v27_multi_surface_fb_funcs;
 	kref_init(&fb->base.refcount);
 	dcp->panel.has_mini_led = true;
+	dcp->prc_cal_uploaded = true;
 
 	cs->mode.hdisplay = 2560;
 	cs->mode.vdisplay = 1664;
