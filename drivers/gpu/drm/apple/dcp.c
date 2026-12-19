@@ -136,7 +136,9 @@ static bool dcp_session_retained(struct device *dev)
 
 	spin_lock_irqsave(&dcp_retained_sessions_lock, flags);
 	list_for_each_entry(session, &dcp_retained_sessions, link) {
-		if (dev_fwnode(session->dev) == dev_fwnode(dev)) {
+		if (session->dev == dev ||
+		    (dev_fwnode(dev) &&
+		     dev_fwnode(session->dev) == dev_fwnode(dev))) {
 			retained = true;
 			break;
 		}
@@ -242,12 +244,55 @@ int dcp_retain_live_session(struct apple_dcp *dcp)
 {
 	struct dcp_session_ref *session;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_retain_live_session, dcp);
 	session = dcp_retain_live_session_prepare(dcp);
 	if (IS_ERR(session))
 		return PTR_ERR(session);
 	if (session && !dcp_retain_live_session_commit(dcp, session))
 		dcp_retain_live_session_abort(session);
 	return 0;
+}
+
+/*
+ * Record that a 13.5 DCP's bootloader-loaded firmware session was cleanly
+ * halted and its DMA buffers released during runtime unbind. Because the
+ * bootloader loads the firmware's mutable dcp_data DRAM image only once at
+ * boot, restarting the coprocessor later without a reboot resumes saved S2R
+ * state against now-unmapped IOVAs and faults the DART. Refuse subsequent
+ * probes and component binds with -EBUSY while still allowing all DMA buffers
+ * and IOMMU group references to be released cleanly.
+ */
+static void dcp_mark_session_halted(struct apple_dcp *dcp)
+{
+	struct dcp_session_ref *session, *existing;
+	unsigned long flags;
+	bool duplicate = false;
+
+	WRITE_ONCE(dcp->quiescing, true);
+	if (system_state > SYSTEM_RUNNING)
+		return;
+	session = kzalloc_obj(*session);
+	if (!session)
+		return;
+	if (!try_module_get(THIS_MODULE)) {
+		kfree(session);
+		return;
+	}
+	session->dev = get_device(dcp->dev);
+	spin_lock_irqsave(&dcp_retained_sessions_lock, flags);
+	list_for_each_entry(existing, &dcp_retained_sessions, link) {
+		if (existing->dev == dcp->dev ||
+		    (dev_fwnode(dcp->dev) &&
+		     dev_fwnode(existing->dev) == dev_fwnode(dcp->dev))) {
+			duplicate = true;
+			break;
+		}
+	}
+	if (!duplicate)
+		list_add_tail(&session->link, &dcp_retained_sessions);
+	spin_unlock_irqrestore(&dcp_retained_sessions_lock, flags);
+	if (duplicate)
+		dcp_retain_live_session_abort(session);
 }
 
 static int dcp_pin_live_session(struct apple_dcp *dcp)
@@ -628,6 +673,17 @@ static bool dcp_shutdown_domains_off(struct apple_dcp *dcp)
 	       READ_ONCE(dcp->s2r_fw_down);
 }
 
+static bool dcp_coproc_running(struct apple_dcp *dcp)
+{
+	if (READ_ONCE(dcp->s2r_fw_down) || dcp->dpms_powered_off ||
+	    dcp->ext_idle_domains_off)
+		return false;
+	if (!dcp->coproc_reg)
+		return false;
+	return !!(readl_relaxed(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL) &
+		  APPLE_DCP_COPROC_CPU_CONTROL_RUN);
+}
+
 static bool dcp_unbind_wakes_ext_idle(struct apple_dcp *dcp)
 {
 	return system_state == SYSTEM_RUNNING ||
@@ -646,9 +702,18 @@ static void dcp_rtkit_free(struct apple_rtkit *rtk, bool retain)
 static void dcp_release_rtkit(void *data)
 {
 	struct apple_dcp *dcp = data;
+	bool retain;
 
 	dcp_ext272_unbind_native(dcp);
-	if (READ_ONCE(dcp->retain_dma) || dcp_shutdown_domains_off(dcp)) {
+	retain = READ_ONCE(dcp->retain_dma) || dcp_shutdown_domains_off(dcp);
+	if (!retain && dcp_coproc_running(dcp)) {
+		dev_warn(dcp->dev,
+			 "DCP coprocessor still running at RTKit release; retaining live DMA buffers\n");
+		if (dcp_retain_live_session(dcp))
+			WRITE_ONCE(dcp->retain_dma, true);
+		retain = true;
+	}
+	if (retain) {
 		WRITE_ONCE(dcp->quiescing, true);
 		dcp_rtkit_free(dcp->rtk, true);
 	} else {
@@ -10229,6 +10294,7 @@ static void dcp_v27_dpms_complete(struct apple_dcp *dcp);
 static void dcp_v27_dpms_handoff(struct apple_dcp *dcp);
 static void dcp_v27_dpms_off_locked(struct apple_dcp *dcp);
 static int dcp_v27_dpms_on_locked(struct apple_dcp *dcp, bool present);
+static void dcp_unbind_stop_13_5(struct apple_dcp *dcp);
 
 /*
  * Unbind after an S2R-style stop (DPMS off, or a sleep): the firmware no longer runs
@@ -10487,6 +10553,19 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 	dcp_unbind_step(dcp, "iomfb");
 	if (dcp->shmem)
 		iomfb_shutdown(dcp);
+
+	dcp_unbind_stop_13_5(dcp);
+	if (!READ_ONCE(dcp->retain_dma) && !dcp_shutdown_domains_off(dcp) &&
+	    dcp_coproc_running(dcp)) {
+		dev_warn(dcp->dev,
+			 "unbind: DCP coprocessor still running; retaining live DMA buffers\n");
+		if (dcp_retain_live_session(dcp))
+			WRITE_ONCE(dcp->retain_dma, true);
+		if (dcp->crtc && !dcp->drm_retained) {
+			drm_dev_get(dcp->crtc->base.dev);
+			dcp->drm_retained = true;
+		}
+	}
 
 	iomfb_queue_stop(dcp);
 	iomfb_v27_idle_cache_release_obj(dcp);
@@ -14863,6 +14942,7 @@ static int dcp_s2r_warm_rtkit_boot(struct apple_dcp *dcp)
 /* Restore the stopped, powered-down state after a failed post-domain start. */
 static void dcp_s2r_mailbox_off(struct apple_dcp *dcp)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_mailbox_off, dcp);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 	if (dcp->s2r_test_ops && dcp->s2r_test_ops->mailbox_off) {
 		dcp->s2r_test_ops->mailbox_off(dcp);
@@ -16990,6 +17070,69 @@ static bool dcp_s2r_13_5_resume(struct apple_dcp *dcp)
 	dev_info(dcp->dev, "13.5 S2R: firmware warm-restarted%s\n",
 		 pm_resume_via_firmware() ? "" : " after a refused sleep");
 	return true;
+}
+
+static int dcp_unbind_13_5_rtkit_idle(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_unbind_13_5_rtkit_idle, dcp);
+	apple_rtkit_set_oslog_echo(dcp->rtk, true);
+	return apple_rtkit_idle(dcp->rtk);
+}
+
+/*
+ * Quiesce and halt a running 13.5 DCP coprocessor during component unbind
+ * before devres releases PIODMA, RTKit shared buffers, and dcp->shmem.
+ * If the firmware refuses to idle, undo AP idle and retain the live session
+ * so DMA mappings are never torn down under a running coprocessor.
+ */
+static void dcp_unbind_stop_13_5(struct apple_dcp *dcp)
+{
+	void __iomem *ctl;
+	int ret, a500 = 0;
+
+	if (READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->retain_dma) ||
+	    READ_ONCE(dcp->crashed) || IS_ERR_OR_NULL(dcp->rtk) ||
+	    IS_ERR_OR_NULL(dcp->coproc_reg))
+		return;
+	if (!dcp_s2r_13_5_layout(dcp))
+		return;
+
+	if (dcp->shmem) {
+		if (iomfb_wait_channels_idle(dcp, 100))
+			dev_warn(dcp->dev,
+				 "unbind: firmware calls still in flight before A500\n");
+		a500 = dcp_s2r_13_5_a500(dcp);
+		usleep_range(5000, 6000);
+		if (iomfb_wait_channels_idle(dcp, 100))
+			dev_warn(dcp->dev,
+				 "unbind: firmware calls still in flight before idle\n");
+	}
+
+	ret = dcp_unbind_13_5_rtkit_idle(dcp);
+	if (ret) {
+		dev_warn(dcp->dev,
+			 "unbind: 13.5 firmware idle failed (%d), retaining live session\n",
+			 ret);
+		dcp_s2r_idle_undo(dcp);
+		if (dcp_retain_live_session(dcp))
+			WRITE_ONCE(dcp->retain_dma, true);
+		return;
+	}
+
+	dcp_s2r_mailbox_off(dcp);
+	if (a500)
+		dev_warn(dcp->dev, "unbind: no reply to A500 (%d)\n", a500);
+	dcp->ch_cmd.depth = 0;
+	dcp->ch_oobcmd.depth = 0;
+	dcp->ch_cb.depth = 0;
+	dcp->ch_oobcb.depth = 0;
+	dcp->ch_async.depth = 0;
+	dcp->ch_oobasync.depth = 0;
+
+	ctl = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	writel(readl(ctl) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
+	WRITE_ONCE(dcp->s2r_fw_down, true);
+	dcp_mark_session_halted(dcp);
 }
 
 /*
