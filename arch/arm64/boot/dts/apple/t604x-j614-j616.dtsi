@@ -261,6 +261,11 @@
 };
 
 &smc {
+	/* The SMC PMU's event names (J614s/J616s ADT, smc-pmu event_name-bitN) */
+	apple,wake-reasons = <0 8 9 10 11 12 13 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "sdconn", "codec", "charger",
+				  "trackpadkeyboard", "wifibt", "acattach", "acdetach",
+				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
 	status = "okay";
 };
 
@@ -3332,6 +3337,10 @@
 	power-domains = <&ps_apcie_sys_gp>, <&ps_apcie_phy_sw>;
 };
 
+&smc_gpio {
+	apple,output-templates = <0x13 0x00800000>;
+};
+
 &t6040_sleep {
 	apple,gp-pcie = <&pcie0>;
 	status = "okay";
@@ -3346,6 +3355,11 @@
 	/* WLAN host wake (PCIe WAKE#), active high */
 	wake-gpios = <&pinctrl 39 GPIO_ACTIVE_HIGH>;
 	wakeup-source;
+	/*
+	 * The SMC relays the radio's wake across a firmware sleep on this
+	 * board (wifibt -> SMC.OutboxNotEmpty).
+	 */
+	apple,wowl-deep-hot-resume;
 };
 
 &bluetooth0 {

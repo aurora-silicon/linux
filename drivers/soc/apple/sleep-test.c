@@ -741,6 +741,113 @@ static void apple_sleep_test_t6040_wdt_span(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, t6040_wdt_resource_ok(&elsewhere));
 }
 
+static void apple_sleep_test_t6040_wake_masks(struct kunit *test)
+{
+	struct apple_sleep *s;
+	u32 mask[WAKE_WORDS] = {};
+	bool found_smc_outbox = false;
+	unsigned int i;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->soc = &t6040_sleep_soc;
+
+	KUNIT_ASSERT_EQ(test, s->soc->wake_words, (unsigned int)AOP_WAKE_WORDS);
+	KUNIT_ASSERT_LE(test, s->soc->nwake_names, (unsigned int)WAKE_SOURCES_MAX);
+	for (i = 0; i < s->soc->nwake_names; i++) {
+		s->wake_enable[i] = s->soc->wake_names[i].id;
+		if (!strcmp(s->soc->wake_names[i].name, "SMC.OutboxNotEmpty")) {
+			found_smc_outbox = true;
+			KUNIT_EXPECT_EQ(test, s->soc->wake_names[i].id, 106U);
+		}
+	}
+	s->wake_enable_count = s->soc->nwake_names;
+	KUNIT_EXPECT_TRUE(test, found_smc_outbox);
+
+	sleep_wake_masks(s, mask);
+	for (i = 0; i < AOP_WAKE_WORDS; i++)
+		KUNIT_EXPECT_EQ_MSG(test, mask[i], t6040_wake_mask[i], "word %u", i);
+}
+
+static void apple_sleep_test_t6040_gp_port_stop(struct kunit *test)
+{
+	struct apple_sleep *core;
+	struct t6040_sleep *ts;
+	u32 *port, *phy, *gp_pins, *pins_saved;
+	unsigned long *pins_skip;
+	u32 orig_pin = FIELD_PREP(PIN_MODE, PIN_MODE_OUT) | GP_PIN_DATA;
+
+	core = kunit_kzalloc(test, sizeof(*core), GFP_KERNEL);
+	ts = kunit_kzalloc(test, sizeof(*ts), GFP_KERNEL);
+	port = kunit_kcalloc(test, 0x900 / sizeof(u32), sizeof(u32), GFP_KERNEL);
+	phy = kunit_kcalloc(test, 1, sizeof(u32), GFP_KERNEL);
+	gp_pins = kunit_kcalloc(test, 8, sizeof(u32), GFP_KERNEL);
+	pins_saved = kunit_kcalloc(test, 8, sizeof(u32), GFP_KERNEL);
+	pins_skip = kunit_kcalloc(test, BITS_TO_LONGS(8), sizeof(unsigned long), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, core);
+	KUNIT_ASSERT_NOT_NULL(test, ts);
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	KUNIT_ASSERT_NOT_NULL(test, phy);
+	KUNIT_ASSERT_NOT_NULL(test, gp_pins);
+	KUNIT_ASSERT_NOT_NULL(test, pins_saved);
+	KUNIT_ASSERT_NOT_NULL(test, pins_skip);
+
+	core->pins_saved = pins_saved;
+	core->pins_skip = pins_skip;
+	core->npins = 8;
+	core->pins_saved_valid = true;
+
+	ts->core = core;
+	ts->gp_port[0] = (void __iomem *)port;
+	ts->gp_phy[0] = (void __iomem *)phy;
+	ts->gp_pins = (void __iomem *)gp_pins;
+	ts->gp_perst[0] = 4;
+	ts->gp_perst_low[0] = true;
+	ts->gp_perst_on_ap = true;
+
+	/* 1. Active link reaching L2: holds PERST# in pins_saved and clears REFCLKCGEN. */
+	port[APCIE_PORT_LINKSTS / sizeof(u32)] = APCIE_PORT_LINKSTS_UP |
+						 SLEEP_PCIE_PORT_LINKSTS_L2;
+	port[APCIE_PORT_APPCLK / sizeof(u32)] = APCIE_PORT_APPCLK_EN;
+	port[APCIE_PORT_PERST / sizeof(u32)] = 1;
+	*phy = APCIE_PORT_PHY_REFCLKCGEN | APCIE_PORT_PHY_EN0 | APCIE_PORT_PHY_EN1;
+	gp_pins[4] = orig_pin;
+	pins_saved[4] = orig_pin;
+
+	t6040_gp_port_stop(ts, 0);
+	KUNIT_EXPECT_EQ(test, port[APCIE_PORT_L2 / sizeof(u32)], (u32)APCIE_PORT_L2_ENTER);
+	KUNIT_EXPECT_EQ(test, ts->poll_timeouts, 1U);
+	KUNIT_EXPECT_EQ(test, gp_pins[4], orig_pin & ~GP_PIN_DATA);
+	KUNIT_EXPECT_EQ(test, pins_saved[4], orig_pin & ~GP_PIN_DATA);
+	KUNIT_EXPECT_EQ(test, *phy & APCIE_PORT_PHY_REFCLKCGEN, 0U);
+
+	/* 2. Active link without L2 status triggers the L2 poll timeout. */
+	ts->poll_timeouts = 0;
+	port[APCIE_PORT_LINKSTS / sizeof(u32)] = APCIE_PORT_LINKSTS_UP;
+	gp_pins[4] = orig_pin;
+	pins_saved[4] = orig_pin;
+	*phy = APCIE_PORT_PHY_REFCLKCGEN;
+	t6040_gp_port_stop(ts, 0);
+	KUNIT_EXPECT_EQ(test, ts->poll_timeouts, 2U);
+
+	/* 3. Non-AP pinctrl or skipped pin must not overwrite core->pins_saved. */
+	ts->gp_perst_on_ap = false;
+	port[APCIE_PORT_LINKSTS / sizeof(u32)] = 0;
+	gp_pins[4] = orig_pin;
+	pins_saved[4] = orig_pin;
+	t6040_gp_port_stop(ts, 0);
+	KUNIT_EXPECT_EQ(test, gp_pins[4], orig_pin & ~GP_PIN_DATA);
+	KUNIT_EXPECT_EQ(test, pins_saved[4], orig_pin);
+
+	ts->gp_perst_on_ap = true;
+	set_bit(4, pins_skip);
+	gp_pins[4] = orig_pin;
+	pins_saved[4] = orig_pin;
+	t6040_gp_port_stop(ts, 0);
+	KUNIT_EXPECT_EQ(test, gp_pins[4], orig_pin & ~GP_PIN_DATA);
+	KUNIT_EXPECT_EQ(test, pins_saved[4], orig_pin);
+}
+
 struct apple_sleep_test_slp_ddr_saved {
 	bool usb;
 	unsigned int coproc;
@@ -3621,6 +3728,8 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t6050_spmi_ack),
 	KUNIT_CASE(apple_sleep_test_apcie_slots),
 	KUNIT_CASE(apple_sleep_test_t6040_wdt_span),
+	KUNIT_CASE(apple_sleep_test_t6040_wake_masks),
+	KUNIT_CASE(apple_sleep_test_t6040_gp_port_stop),
 	KUNIT_CASE(apple_sleep_test_slp_ddr_voters),
 	KUNIT_CASE(apple_sleep_test_t8103_gates),
 	KUNIT_CASE(apple_sleep_test_t8103_legacy_fw_policy),

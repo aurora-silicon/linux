@@ -410,7 +410,9 @@ static const struct hw_info t6041_hw = {
 	.port_rid2sid		= PORT_T602X_RID2SID,
 	.port_msimap		= PORT_T602X_MSIMAP,
 	.max_rid2sid		= 512,
+	.refbuf_off		= true,
 	.s2r_noirq		= true,
+	.host_resumes_dart	= true,
 };
 
 /* T8132: the T602x layout, with ports set up again in the noirq resume after a deep sleep. */
