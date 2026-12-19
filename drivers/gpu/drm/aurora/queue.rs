@@ -1940,6 +1940,87 @@ impl Drop for PendingExtensions<'_> {
     }
 }
 
+/// Idle window after which a drained SKSM render queue shrinks its grown TVB
+/// extensions back to the base parameter buffer inventory.
+pub(crate) const TVB_SHRINK_IDLE_NS: u64 = 5_000_000_000;
+const TVB_SHRINK_IDLE_MS: u32 = 5_000;
+const TVB_SHRINK_RETRY_MS: u32 = 1_000;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TvbShrinkDecision {
+    Skip,
+    ShrinkNow,
+    Wait(u64),
+}
+
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct TvbShrinkState {
+    pub(crate) has_grown_tvb: bool,
+    pub(crate) open: bool,
+    pub(crate) claimed: bool,
+    pub(crate) has_render_backlog: bool,
+    pub(crate) in_flight: bool,
+    pub(crate) drained: bool,
+    pub(crate) healthy: bool,
+    pub(crate) killed: bool,
+    pub(crate) channel_ack_pending: bool,
+    pub(crate) restart_pending: bool,
+    pub(crate) m5_install_pending: bool,
+}
+
+pub(crate) const fn sksm_tvb_shrink_due(
+    s: TvbShrinkState,
+    now_ns: u64,
+    last_pub_ns: u64,
+    pressed: bool,
+) -> TvbShrinkDecision {
+    if !s.has_grown_tvb || !s.open || s.claimed || s.has_render_backlog || s.in_flight
+        || !s.drained || !s.healthy || s.killed || s.channel_ack_pending || s.restart_pending
+        || s.m5_install_pending
+    {
+        return TvbShrinkDecision::Skip;
+    }
+    if pressed {
+        return TvbShrinkDecision::ShrinkNow;
+    }
+    let elapsed = now_ns.saturating_sub(last_pub_ns);
+    if elapsed >= TVB_SHRINK_IDLE_NS {
+        TvbShrinkDecision::ShrinkNow
+    } else {
+        TvbShrinkDecision::Wait(TVB_SHRINK_IDLE_NS - elapsed)
+    }
+}
+
+struct TvbShrinkMeta {
+    pb_layout: cmd::PbLayout,
+    tvb_published: bool,
+    pb_initialized: bool,
+    needs_reconfig: bool,
+    pb_token: u64,
+}
+
+fn apply_tvb_shrink<E>(
+    pb: &mut [u8],
+    meta: &mut TvbShrinkMeta,
+    base_blocks: &[u64],
+    drained: bool,
+    exts: &mut KVec<E>,
+    grown: &mut usize,
+    next_token: impl FnOnce() -> u64,
+) -> Option<(u32, usize, KVec<E>)> {
+    if !drained || (exts.is_empty() && *grown == 0) {
+        return None;
+    }
+    let pages = cmd::encode_sksm_pb_shrink(pb, meta.pb_layout, base_blocks).ok()?;
+    let freed_blocks = core::mem::take(grown);
+    let freed_exts = core::mem::take(exts);
+    meta.tvb_published = false;
+    meta.pb_initialized = false;
+    meta.needs_reconfig = true;
+    meta.pb_token = next_token();
+    Some((pages, freed_blocks, freed_exts))
+}
+
 const _: () = {
     let tpc_gtp_end = 0x0080_0000 + (sksm_render_slots(false) as u64) * DEFAULT_RECORD_STRIDE
         + TpcGeometry::default_for(true).bytes(true);
@@ -3677,6 +3758,7 @@ pub(crate) struct SksmRenderGraph {
     tvb_growth: Arc<Mutex<tvb::Growth>>,
     tvb_published: bool,
     tvb_deferred: Option<Instant<Monotonic>>,
+    tvb_last_pub_ns: u64,
     mesh_storage: Option<GrownObj>,
     state_gva: u64,
     target_rec_gva: u64,
@@ -3944,6 +4026,7 @@ impl SksmRenderGraph {
         self.targets.release(vm);
         let growth = core::mem::take(&mut *self.tvb_growth.lock());
         for ext in growth.exts { ext.discard(vm); }
+        self.tvb_last_pub_ns = 0;
         if let Some(pool) = self.plan_pool.take() {
             vm.unmap_internal_ranges(&[(pool.obj.gva, pool.obj.bytes)]);
         }
@@ -4458,7 +4541,8 @@ impl SksmRenderGraph {
                 metrics_client_gva, pb_scratch_gva, pb_discard_gva, tvb_gva, tvb_blocks,
                 tvb_blk_bytes, tvb_stride,
                 tvb_growth: Arc::pin_init(new_mutex!(tvb::Growth::default()), GFP_KERNEL)?,
-                tvb_published: false, mesh_storage: None, tvb_deferred: None, state_gva,
+                tvb_published: false, tvb_last_pub_ns: 0, mesh_storage: None, tvb_deferred: None,
+                state_gva,
                 target_rec_gva, target_bytes, tpc_gva,
                 targets: SksmTargets::new(is_m5, has_gtp, per_render_meta),
                 fl_ctrl, fl_state, bulk: Some(bulk), bulk_scrub: BulkScrub::default(),
@@ -4579,6 +4663,91 @@ impl SksmRenderGraph {
         self.pb_initialized = false;
         self.needs_reconfig = true;
         fw.clear_idle_fl_slot(self.slot_id);
+    }
+    fn grown_tvb_state_trylock(&self) -> Option<bool> {
+        self.tvb_growth.try_lock().map(|tg| !tg.exts.is_empty() || tg.grown != 0)
+    }
+    fn shrink_grown_tvb_take(&mut self) -> Option<(usize, KVec<GrownObj>)> {
+        if !self.is_drained() || !self.fw.is_healthy() || self.fw.stopped()
+            || self.fw.is_classic_recovering()
+        {
+            return None;
+        }
+        {
+            let tg = self.tvb_growth.lock();
+            if tg.exts.is_empty() && tg.grown == 0 {
+                return None;
+            }
+        }
+        let mut block_gvas = [0u64; 48];
+        if self.tvb_blocks == 0 || self.tvb_blocks > block_gvas.len() {
+            return None;
+        }
+        let n = self.tvb_blocks;
+        for (i, bva) in block_gvas.iter_mut().take(n).enumerate() {
+            *bva = self.tvb_gva + (i as u64) * self.tvb_stride;
+        }
+        // Unpublish before locking `tvb_growth` for the PB reset so no firmware TVB-grow
+        // worker can commit a concurrent extension.
+        self.unpublish_tvb();
+        let mut meta = TvbShrinkMeta {
+            pb_layout: self.pb_layout,
+            tvb_published: self.tvb_published,
+            pb_initialized: self.pb_initialized,
+            needs_reconfig: self.needs_reconfig,
+            pb_token: self.pb_token,
+        };
+        let (freed_blocks, freed_exts) = {
+            // Lock order matches `reply_tvb`: `tvb_growth` -> nonblocking kick gate.
+            let mut tg = self.tvb_growth.lock();
+            let _gate = self.fw.try_enter_kick_gate()?;
+            let drained = self.is_drained() && self.fw.is_healthy() && !self.fw.stopped();
+            // SAFETY: `pb_graph.cpu` covers `pb_graph.size` bytes (`>= pb_layout.bytes()`).
+            let pb = unsafe {
+                core::slice::from_raw_parts_mut(self.pb_graph.cpu, self.pb_graph.size)
+            };
+            let growth = &mut *tg;
+            let (pages, freed_blocks, freed_exts) = apply_tvb_shrink(
+                pb,
+                &mut meta,
+                &block_gvas[..n],
+                drained,
+                &mut growth.exts,
+                &mut growth.grown,
+                || self.fw.next_pb_token(),
+            )?;
+            let blocks_off = self.pb_layout.blocks_off();
+            let control_off = self.pb_layout.control_off();
+            self.pb_graph.clean_range(0, 0xc0);
+            self.pb_graph.clean_range(blocks_off, self.pb_layout.slots * 8);
+            self.pb_graph.clean_range(self.pb_layout.pages_off, self.pb_layout.page_bytes);
+            shim::dsb_sy();
+            self.pb_graph.clean_range(control_off, 0x80);
+            shim::dsb_sy();
+            self.fw.sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
+            (freed_blocks, freed_exts)
+        };
+        self.tvb_published = meta.tvb_published;
+        self.pb_initialized = meta.pb_initialized;
+        self.needs_reconfig = meta.needs_reconfig;
+        self.pb_token = meta.pb_token;
+        self.tvb_deferred = None;
+        self.tvb_last_pub_ns = 0;
+        Some((freed_blocks, freed_exts))
+    }
+    /// Shrink grown SKSM TVB extensions back to `self.tvb_blocks` when the render graph
+    /// is drained and immediately discard all extension BOs from `vm`. Callers holding
+    /// `Queue::inner` use [`Self::shrink_grown_tvb_take`] and discard outside `Queue::inner`
+    /// to preserve lock ordering with `Vm::inner`.
+    #[allow(dead_code)]
+    pub(crate) fn shrink_grown_tvb(&mut self, vm: &Vm) -> usize {
+        let Some((freed_blocks, exts)) = self.shrink_grown_tvb_take() else {
+            return 0;
+        };
+        for ext in exts {
+            ext.discard(vm);
+        }
+        freed_blocks
     }
     pub(crate) fn leave_quarantine(mut g: KBox<Self>, fw: &Firmware, stopped: bool) {
         let slot_id = g.slot_id;
@@ -5058,6 +5227,8 @@ pub(crate) struct Queue {
     pending_kick: Mutex<Option<PendingKick>>,
     out_fence: core::sync::atomic::AtomicPtr<core::ffi::c_void>,
     g17p_comp_pool_claimed: AtomicU32,
+    tvb_idle_work: AtomicU64,
+    tvb_pressure_shrink: AtomicBool,
     #[pin]
     inner: Mutex<QueueInner>,
 }
@@ -5715,6 +5886,20 @@ pub(crate) const fn backlog_arm_action(
 
 /// # Safety
 ///
+/// `ctx` is the [`Queue`] passed to `shim::delayed_work_alloc` in `Queue::new`,
+/// which cancels and destroys the delayed work in `PinnedDrop::drop` before
+/// deallocating the queue.
+unsafe extern "C" fn sksm_tvb_idle_work_cb(ctx: *mut core::ffi::c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is the live `Queue` owned until `delayed_work_destroy` finishes in `drop`.
+    let q = unsafe { &*ctx.cast::<Queue>() };
+    q.run_tvb_idle_shrink();
+}
+
+/// # Safety
+///
 /// `ctx` is the [`Queue`] the worker was made for (`shim::Backlog::new`), which stops the worker
 /// before it goes (`close_backlog`).
 unsafe extern "C" fn backlog_work(ctx: *mut core::ffi::c_void) {
@@ -6043,6 +6228,8 @@ impl Queue {
                 pending_kick <- new_mutex!(None),
                 out_fence: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 g17p_comp_pool_claimed: AtomicU32::new(0),
+                tvb_idle_work: AtomicU64::new(0),
+                tvb_pressure_shrink: AtomicBool::new(false),
                 inner <- new_mutex!(QueueInner {
                     cons_bytes: 0, classic_comp: None, sksm_compute: None, sksm_siblings,
                     comp_order: [0; COMPUTE_CHANNELS_MAX],
@@ -6094,9 +6281,19 @@ impl Queue {
         }
         let worker = shim::Backlog::new_pooled(q.fw.backlog_pool(), backlog_work, Arc::as_ptr(&q).cast_mut().cast(), q.fw.backlog_util_min(),
         ).ok_or(ENOMEM)?;
-        if !q.spec.is_classic_or_tier3() && !q.spec.is_m5_family() {
-            q.stamp_slot.set_replay_worker(worker.as_raw());
-            q.render_stamp_slot.set_replay_worker(worker.as_raw());
+        if !q.spec.is_classic_or_tier3() {
+            let dwork = shim::delayed_work_alloc(
+                sksm_tvb_idle_work_cb,
+                Arc::as_ptr(&q).cast_mut().cast(),
+            );
+            if dwork.is_null() {
+                return Err(ENOMEM);
+            }
+            q.tvb_idle_work.store(dwork as usize as u64, Ordering::Release);
+            if !q.spec.is_m5_family() {
+                q.stamp_slot.set_replay_worker(worker.as_raw());
+                q.render_stamp_slot.set_replay_worker(worker.as_raw());
+            }
         }
         q.inner.lock().worker = Some(worker);
         Ok(q)
@@ -6427,14 +6624,25 @@ impl Queue {
             // The render pair belongs to the VM, even with multiple queues.
             return g.classic_comp.as_ref().is_some_and(|pipe| self.classic_compute_idle(pipe));
         }
-        g.sksm_compute.as_ref().is_none_or(|c| c.is_drained() && c.pool_settled())
+        let idle = g.sksm_compute.as_ref().is_none_or(|c| c.is_drained() && c.pool_settled())
             && g.sksm_render.as_ref().is_none_or(|r| r.is_drained())
             && g.sksm_siblings.iter().all(|s| {
                 s.slot.in_flight() == 0 && s.graph.is_drained() && s.graph.pool_settled()
             })
             && g.render_sibling.as_ref().is_none_or(|s| {
                 s.slot.in_flight() == 0 && s.graph.is_drained()
-            })
+            });
+        if idle {
+            let grown = g.sksm_render.as_ref().is_some_and(|r| {
+                r.grown_tvb_state_trylock().unwrap_or(false)
+            }) || g.render_sibling.as_ref().is_some_and(|s| {
+                s.graph.grown_tvb_state_trylock().unwrap_or(false)
+            });
+            if grown {
+                self.request_tvb_pressure_shrink();
+            }
+        }
+        idle
     }
 
     pub(crate) fn kick(
@@ -7657,6 +7865,8 @@ impl Queue {
             sr.fl_gen = next_freelist_gen(sr.fl_gen);
         }
         if !sr.tvb_published { sr.publish_tvb(&self.vm); sr.tvb_published = true; }
+        sr.tvb_last_pub_ns = fence::now_ns();
+        self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
         attach_cmd_timestamps(rend_slot, stamp_val, cmd, has_replay, head, prepared_ts);
         let (wn_held, wn_kicks) = wn_turn.commit(
             rend_slot, stamp_val, sr.ctx.cpu(), prep_rgen, cmd.has_timestamps, RENDER_WN_KICKS,
@@ -11125,13 +11335,140 @@ impl Queue {
                 shim::dsb_sy();
             } else { sr.install_tvb_growth(blocks, &added, idle)?; }
             made.commit(&mut guard, added.len());
+            sr.tvb_last_pub_ns = fence::now_ns();
             Ok(())
         });
+        let grew = installed.is_ok();
         if should_defer_tvb(&installed, added.len(), want) {
             sr.tvb_deferred = Some(Instant::<Monotonic>::now());
         }
+        drop(guard);
+        drop(g);
+        if grew {
+            self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
+        }
         if strict && idle { installed?; }
         Ok(())
+    }
+    fn arm_tvb_idle_work(&self, delay_ms: u32) {
+        let dwork =
+            self.tvb_idle_work.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx;
+        if !dwork.is_null() {
+            shim::delayed_work_arm(dwork, delay_ms.max(1));
+        }
+    }
+    fn request_tvb_pressure_shrink(&self) {
+        self.tvb_pressure_shrink.store(true, Ordering::Release);
+        let dwork =
+            self.tvb_idle_work.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx;
+        if !dwork.is_null() {
+            shim::delayed_work_mod(dwork, 0);
+        }
+    }
+    fn ledger_pressed(&self) -> bool {
+        self.dev
+            .registration_guard()
+            .is_some_and(|ddev| ddev.registration_data_with(|reg| reg.ledger.pressed()))
+    }
+    fn run_tvb_idle_shrink(&self) {
+        if self.tvb_idle_work.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let pressed = self.tvb_pressure_shrink.swap(false, Ordering::AcqRel)
+            || self.ledger_pressed();
+        let now = fence::now_ns();
+        let mut discarded: [Option<KVec<GrownObj>>; RENDER_PAIRS_MAX] = [None, None];
+        let mut next_ms: Option<u32> = None;
+        let mut any_shrunk = false;
+        {
+            let Some(mut g) = self.inner.try_lock() else {
+                if pressed {
+                    self.tvb_pressure_shrink.store(true, Ordering::Release);
+                }
+                self.arm_tvb_idle_work(TVB_SHRINK_RETRY_MS);
+                return;
+            };
+            let inner = &mut *g;
+            let open = inner.closed == Closed::Open && !inner.destroyed;
+            if !open {
+                return;
+            }
+            let claimed = self.g17p_comp_pool_claimed.load(Ordering::Acquire) != 0;
+            let has_render_backlog = !inner.backlog[LANE_RENDER].is_empty();
+            let healthy =
+                self.fw.is_healthy() && !self.fw.stopped() && !self.fw.is_classic_recovering();
+            let mut eval_pair =
+                |sr: &mut SksmRenderGraph, slot: &StampSlot, out: &mut Option<KVec<GrownObj>>| {
+                    let Some(has_grown) = sr.grown_tvb_state_trylock() else {
+                        next_ms = Some(
+                            next_ms.map_or(TVB_SHRINK_RETRY_MS, |m| m.min(TVB_SHRINK_RETRY_MS)),
+                        );
+                        return;
+                    };
+                    let in_flight = slot.in_flight() != 0;
+                    let drained = sr.is_drained();
+                    let state = TvbShrinkState {
+                        has_grown_tvb: has_grown,
+                        open,
+                        claimed,
+                        has_render_backlog,
+                        in_flight,
+                        drained,
+                        healthy,
+                        killed: sr.ctx.killed(),
+                        channel_ack_pending: self.fw.channel_ack_pending(&sr.qids(), true),
+                        restart_pending: slot.kept_since().is_some(),
+                        m5_install_pending: sr.m5_install_end.is_some(),
+                    };
+                    match sksm_tvb_shrink_due(state, now, sr.tvb_last_pub_ns, pressed) {
+                        TvbShrinkDecision::ShrinkNow => {
+                            if let Some((_grown, exts)) = sr.shrink_grown_tvb_take() {
+                                *out = Some(exts);
+                                any_shrunk = true;
+                            } else if sr.grown_tvb_state_trylock().unwrap_or(true) {
+                                next_ms = Some(next_ms.map_or(
+                                    TVB_SHRINK_RETRY_MS,
+                                    |m| m.min(TVB_SHRINK_RETRY_MS),
+                                ));
+                            }
+                        }
+                        TvbShrinkDecision::Wait(rem_ns) => {
+                            let rem_ms =
+                                rem_ns.div_ceil(1_000_000).clamp(1, u64::from(u32::MAX)) as u32;
+                            next_ms = Some(next_ms.map_or(rem_ms, |m| m.min(rem_ms)));
+                        }
+                        TvbShrinkDecision::Skip => {
+                            if has_grown || in_flight || !drained {
+                                let retry = if pressed && has_grown {
+                                    TVB_SHRINK_RETRY_MS
+                                } else {
+                                    TVB_SHRINK_IDLE_MS
+                                };
+                                next_ms = Some(next_ms.map_or(retry, |m| m.min(retry)));
+                            }
+                        }
+                    }
+                };
+            if let Some(sr) = inner.sksm_render.as_deref_mut() {
+                eval_pair(sr, &self.render_stamp_slot, &mut discarded[0]);
+            }
+            if let Some(sib) = inner.render_sibling.as_mut() {
+                eval_pair(&mut sib.graph, &sib.slot, &mut discarded[1]);
+            }
+            if any_shrunk {
+                inner.want_tvb_promote = false;
+            }
+        }
+        // Discard extension BOs strictly outside `self.inner` to preserve lock ordering
+        // with `self.vm.inner` (`unmap_internal_ranges`).
+        for exts in discarded.into_iter().flatten() {
+            for ext in exts {
+                ext.discard(&self.vm);
+            }
+        }
+        if let Some(ms) = next_ms {
+            self.arm_tvb_idle_work(ms);
+        }
     }
     fn reclaim_render_siblings(&self) {
         type Reclaimed = (RenderSibling, Arc<Vm>, Arc<Firmware>);
@@ -11511,6 +11848,11 @@ impl PinnedDrop for Queue {
         let saved = self.pending_kick.lock().take();
         if let Some(saved) = saved { self.abandon_kick(saved); }
         self.close_backlog();
+        let dwork =
+            self.tvb_idle_work.swap(0, Ordering::AcqRel) as usize as *mut shim::DelayedWorkCtx;
+        if !dwork.is_null() {
+            shim::delayed_work_destroy(dwork);
+        }
         self.unclaim_render_sibling();
         self.unclaim_g17p_comp_pool();
         let of = self.out_fence.swap(core::ptr::null_mut(), Ordering::AcqRel);
@@ -11680,5 +12022,294 @@ mod kick_output_tests {
     #[test]
     fn test_partial_kick_timeline_waits_for_published_prefix_on_error() {
         assert!(matches!(retry_timeline(), Ok(true)));
+    }
+}
+
+#[kernel::macros::kunit_tests(aurora_sksm_tvb_shrink)]
+mod sksm_tvb_shrink_tests {
+    use super::*;
+
+    struct DropTrack<'a>(&'a AtomicU32);
+
+    impl Drop for DropTrack<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn rd32(buf: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    }
+
+    fn alloc_pb(bytes: usize) -> KVVec<u8> {
+        let mut buf = KVVec::new();
+        assert!(buf.resize(bytes, 0, GFP_KERNEL).is_ok());
+        buf
+    }
+
+    fn make_base_blocks(is_m5: bool) -> [u64; 48] {
+        let stride = if is_m5 { 0x88000u64 } else { 0x28000u64 };
+        let base = if is_m5 { 0x10_03c0_0000u64 } else { 0x10_02e0_0000u64 };
+        core::array::from_fn(|i| base + (i as u64) * stride)
+    }
+
+    fn init_pb(buf: &mut [u8], lay: cmd::PbLayout, base_blocks: &[u64]) {
+        cmd::encode_sksm_pb_graph(
+            buf,
+            lay,
+            0xffff_fe00_0010_0000,
+            0x10_0200_0000,
+            0x10_0202_0000,
+            0xffff_fe00_0020_0000,
+            base_blocks,
+            0x10_0204_0000,
+            0x10_0206_0000,
+            2,
+        );
+    }
+
+    #[test]
+    fn test_sksm_pb_shrink_hal200_and_hal300() {
+        for is_m5 in [false, true] {
+            let lay = cmd::PbLayout::new(is_m5, 24 << 30);
+            let n = if is_m5 { cmd::M5_TVB_BLOCKS } else { 48 };
+            let base = make_base_blocks(is_m5);
+            let base_slice = &base[..n];
+            let pages_per_blk = lay.block_pages();
+            let expected_pages = (n * pages_per_blk) as u32;
+            let control_off = lay.control_off();
+            let blocks_off = lay.blocks_off();
+            let counter_off = if is_m5 { 0x200 } else { 0x28000 };
+            let scene_off = if is_m5 { 0x400 } else { 0x38000 };
+
+            let mut fresh = alloc_pb(lay.bytes());
+            init_pb(&mut fresh, lay, base_slice);
+            let mut pb = alloc_pb(lay.bytes());
+            pb.copy_from_slice(&fresh);
+
+            // Simulate active renders mutating counters, scene state, peak stats, and grown TVB.
+            put_u32(&mut pb, counter_off, 0x1234_5678);
+            put_u32(&mut pb, scene_off + 0x48, 0xdead_beef);
+            if is_m5 {
+                let added = (0..64usize).map(|i| 0x10_8200_0000u64 + (i as u64) * 0x88000);
+                let (h, list) = pb.split_at_mut(lay.pages_off);
+                let (tot, grown_pages) =
+                    lay.m5_idle_heap(h, n, added, 5, |i, p| put_u32(list, i * 4, p));
+                put_u32(h, control_off, tot);
+                put_u32(h, control_off + 4, tot);
+                put_u32(h, control_off + 8, 5);
+                put_u32(h, control_off + 0x40, grown_pages);
+                put_u32(h, control_off + 0x60, 0);
+            } else {
+                let mut ext = [0u64; 64];
+                for (i, slot) in ext.iter_mut().enumerate() {
+                    *slot = 0x10_4200_8000u64 + (i as u64) * 0x28000;
+                }
+                put_u32(&mut pb, control_off + 8, 7);
+                let r = cmd::encode_sksm_pb_growth(&mut pb, n, &ext, true);
+                assert!(r.is_ok());
+                if let Ok(r) = r {
+                    put_u32(&mut pb, control_off, r.total);
+                    put_u32(&mut pb, control_off + 4, r.total);
+                }
+                put_u32(&mut pb, cmd::G17P_PB_MAX_PAGES_OFF, 448);
+                put_u32(&mut pb, control_off + 0x60, 0);
+            }
+
+            // Invalid inputs must return EINVAL without modifying `pb`.
+            let mut snap = alloc_pb(lay.bytes());
+            snap.copy_from_slice(&pb);
+            assert_eq!(cmd::encode_sksm_pb_shrink(&mut pb, lay, &[]), Err(EINVAL));
+            assert_eq!(cmd::encode_sksm_pb_shrink(&mut pb, lay, &[0x1000]), Err(EINVAL));
+            assert_eq!(cmd::encode_sksm_pb_shrink(&mut pb, lay, &[0x10_02e0_4000]), Err(EINVAL));
+            assert_eq!(&pb[..], &snap[..]);
+
+            // Shrink back to base inventory.
+            assert_eq!(
+                cmd::encode_sksm_pb_shrink(&mut pb, lay, base_slice),
+                Ok(expected_pages),
+            );
+            assert_eq!(rd32(&pb, 0x34), expected_pages);
+            assert_eq!(rd32(&pb, 0x3c), n as u32);
+            assert_eq!(rd32(&pb, 0x40), 0);
+            assert_eq!(rd32(&pb, 0x54), expected_pages - 1);
+            assert_eq!(rd32(&pb, control_off), n as u32);
+            assert_eq!(rd32(&pb, control_off + 4), n as u32);
+            assert_eq!(rd32(&pb, control_off + 8), 0);
+            assert_eq!(rd32(&pb, control_off + 0x40), 0);
+            assert_eq!(rd32(&pb, control_off + 0x60), 1);
+
+            // Base block table and page list match fresh encoding; all grown tail slots are zero.
+            assert_eq!(
+                &pb[blocks_off..blocks_off + lay.slots * 8],
+                &fresh[blocks_off..blocks_off + lay.slots * 8],
+            );
+            assert_eq!(
+                &pb[lay.pages_off..lay.pages_off + lay.page_bytes],
+                &fresh[lay.pages_off..lay.pages_off + lay.page_bytes],
+            );
+            // Live counters and scenes on the open queue are preserved.
+            assert_eq!(rd32(&pb, counter_off), 0x1234_5678);
+            assert_eq!(rd32(&pb, scene_off + 0x48), 0xdead_beef);
+
+            // Re-growth after shrink succeeds cleanly on both HAL200 and HAL300.
+            if is_m5 {
+                let added = (0..16usize).map(|i| 0x10_8200_0000u64 + (i as u64) * 0x88000);
+                let (h, list) = pb.split_at_mut(lay.pages_off);
+                let (tot, pages) =
+                    lay.m5_idle_heap(h, n, added, 0, |i, p| put_u32(list, i * 4, p));
+                assert_eq!(tot, (n + 16) as u32);
+                assert_eq!(pages, ((n + 16) * pages_per_blk) as u32);
+            } else {
+                let ext: [u64; 16] =
+                    core::array::from_fn(|i| 0x10_4200_8000u64 + (i as u64) * 0x28000);
+                assert_eq!(
+                    cmd::encode_sksm_pb_growth(&mut pb, n, &ext, true),
+                    Ok(cmd::SksmPbGrowth {
+                        total: (n + 16) as u32,
+                        pages: Some(((n + 16) * pages_per_blk) as u32),
+                    }),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_sksm_tvb_shrink_state_and_guards() {
+        for is_m5 in [false, true] {
+            let lay = cmd::PbLayout::new(is_m5, 24 << 30);
+            let n = if is_m5 { cmd::M5_TVB_BLOCKS } else { 48 };
+            let base = make_base_blocks(is_m5);
+            let base_slice = &base[..n];
+            let expected_pages = (n * lay.block_pages()) as u32;
+            let mut pb = alloc_pb(lay.bytes());
+            init_pb(&mut pb, lay, base_slice);
+            put_u32(&mut pb, lay.control_off(), (n + 128) as u32);
+            put_u32(&mut pb, lay.control_off() + 4, (n + 128) as u32);
+            put_u32(&mut pb, lay.control_off() + 0x60, 0);
+
+            let dropped = AtomicU32::new(0);
+            let mut exts = KVec::new();
+            assert!(exts.push(DropTrack(&dropped), GFP_KERNEL).is_ok());
+            assert!(exts.push(DropTrack(&dropped), GFP_KERNEL).is_ok());
+            let mut grown = 128usize;
+            let mut meta = TvbShrinkMeta {
+                pb_layout: lay,
+                tvb_published: true,
+                pb_initialized: true,
+                needs_reconfig: false,
+                pb_token: 41,
+            };
+
+            // Active/undrained render graph must refuse to shrink and keep all extensions live.
+            let mut before = alloc_pb(lay.bytes());
+            before.copy_from_slice(&pb);
+            let active = apply_tvb_shrink(
+                &mut pb, &mut meta, base_slice, false, &mut exts, &mut grown, || 42,
+            );
+            assert!(active.is_none());
+            assert_eq!(exts.len(), 2);
+            assert_eq!(grown, 128);
+            assert_eq!(dropped.load(Ordering::Relaxed), 0);
+            assert!(meta.tvb_published);
+            assert!(meta.pb_initialized);
+            assert!(!meta.needs_reconfig);
+            assert_eq!(meta.pb_token, 41);
+            assert_eq!(&pb[..], &before[..]);
+
+            // Once drained, shrink resets PB to base blocks, frees all exts, and marks reconfig.
+            let res = apply_tvb_shrink(
+                &mut pb, &mut meta, base_slice, true, &mut exts, &mut grown, || 42,
+            );
+            assert!(res.is_some());
+            if let Some((pages, freed_blocks, freed_exts)) = res {
+                assert_eq!(pages, expected_pages);
+                assert_eq!(freed_blocks, 128);
+                assert_eq!(freed_exts.len(), 2);
+                drop(freed_exts);
+            }
+            assert!(exts.is_empty());
+            assert_eq!(grown, 0);
+            assert_eq!(dropped.load(Ordering::Relaxed), 2);
+            assert!(!meta.tvb_published);
+            assert!(!meta.pb_initialized);
+            assert!(meta.needs_reconfig);
+            assert_eq!(meta.pb_token, 42);
+            assert_eq!(rd32(&pb, lay.control_off()), n as u32);
+            assert_eq!(rd32(&pb, lay.control_off() + 4), n as u32);
+            assert_eq!(rd32(&pb, lay.control_off() + 0x60), 1);
+
+            // Second call with no grown extensions is a no-op.
+            meta.pb_initialized = true;
+            meta.needs_reconfig = false;
+            assert!(
+                apply_tvb_shrink(
+                    &mut pb, &mut meta, base_slice, true, &mut exts, &mut grown, || 43,
+                )
+                .is_none()
+            );
+            assert!(meta.pb_initialized);
+            assert!(!meta.needs_reconfig);
+            assert_eq!(meta.pb_token, 42);
+        }
+    }
+
+    #[test]
+    fn test_sksm_tvb_shrink_idle_and_pressure_policy() {
+        let idle = TvbShrinkState {
+            has_grown_tvb: true,
+            open: true,
+            claimed: false,
+            has_render_backlog: false,
+            in_flight: false,
+            drained: true,
+            healthy: true,
+            killed: false,
+            channel_ack_pending: false,
+            restart_pending: false,
+            m5_install_pending: false,
+        };
+        let t0 = 100_000_000_000u64;
+
+        // Pressure shrinks immediately regardless of elapsed idle time.
+        assert_eq!(sksm_tvb_shrink_due(idle, t0, t0, true), TvbShrinkDecision::ShrinkNow);
+        assert_eq!(sksm_tvb_shrink_due(idle, t0 + 1, t0, true), TvbShrinkDecision::ShrinkNow);
+
+        // Normal idle waits until TVB_SHRINK_IDLE_NS (5 s) has elapsed.
+        assert_eq!(
+            sksm_tvb_shrink_due(idle, t0 + 1_000_000_000, t0, false),
+            TvbShrinkDecision::Wait(TVB_SHRINK_IDLE_NS - 1_000_000_000),
+        );
+        assert_eq!(
+            sksm_tvb_shrink_due(idle, t0 + TVB_SHRINK_IDLE_NS, t0, false),
+            TvbShrinkDecision::ShrinkNow,
+        );
+
+        // Every safety guard blocks both idle expiry and immediate pressure shrink.
+        let guards: [&dyn Fn(&mut TvbShrinkState); 11] = [
+            &|s| s.has_grown_tvb = false,
+            &|s| s.open = false,
+            &|s| s.claimed = true,
+            &|s| s.has_render_backlog = true,
+            &|s| s.in_flight = true,
+            &|s| s.drained = false,
+            &|s| s.healthy = false,
+            &|s| s.killed = true,
+            &|s| s.channel_ack_pending = true,
+            &|s| s.restart_pending = true,
+            &|s| s.m5_install_pending = true,
+        ];
+        for g in guards {
+            let mut st = idle;
+            g(&mut st);
+            assert_eq!(
+                sksm_tvb_shrink_due(st, t0 + TVB_SHRINK_IDLE_NS * 2, t0, true),
+                TvbShrinkDecision::Skip,
+            );
+            assert_eq!(
+                sksm_tvb_shrink_due(st, t0 + TVB_SHRINK_IDLE_NS * 2, t0, false),
+                TvbShrinkDecision::Skip,
+            );
+        }
     }
 }

@@ -2116,6 +2116,30 @@ impl PbLayout {
             0x48000
         }
     }
+
+    pub(crate) const fn control_off(self) -> usize {
+        if self.m5 {
+            0x300
+        } else {
+            G17P_PB_CONTROL
+        }
+    }
+
+    pub(crate) const fn blocks_off(self) -> usize {
+        if self.m5 {
+            0x4000
+        } else {
+            G17P_PB_BLOCK_TABLE
+        }
+    }
+
+    pub(crate) const fn block_pages(self) -> usize {
+        if self.m5 {
+            M5_PB_BLOCK_PAGES
+        } else {
+            G17P_PB_BLOCK_PAGES
+        }
+    }
 }
 
 const _: () = {
@@ -2285,6 +2309,53 @@ pub(crate) fn encode_sksm_pb_page_list(out: &mut [u8], layout: PbLayout, block_g
             put_u32(out, pages_off + (idx * pages_per_blk + pg) * 4, first_pg + (pg as u32));
         }
     }
+}
+
+/// Reset a drained SKSM parameter buffer graph (HAL200 G17P or HAL300 M5) back to its
+/// initial `base_blocks` inventory, clearing extended block-table/page-list entries and
+/// resetting the PB control block while preserving static header pointers, counters,
+/// and scene descriptors for subsequent kicks on the same open queue.
+pub(crate) fn encode_sksm_pb_shrink(
+    pb: &mut [u8],
+    layout: PbLayout,
+    base_blocks: &[u64],
+) -> Result<u32> {
+    let slots = layout.slots;
+    let pages_per_blk = layout.block_pages();
+    let blocks_off = layout.blocks_off();
+    let control_off = layout.control_off();
+    if pb.len() < layout.bytes() || base_blocks.is_empty() || base_blocks.len() >= slots {
+        return Err(EINVAL);
+    }
+    let page = |va: u64| -> Option<u32> {
+        if va < COMPACT_USER_BASE || va % 0x8000 != 0 {
+            return None;
+        }
+        u32::try_from(compact_va(va) / 0x8000)
+            .ok()
+            .filter(|p| p.checked_add(pages_per_blk as u32 - 1).is_some())
+    };
+    if base_blocks.iter().any(|&va| page(va).is_none()) {
+        return Err(EINVAL);
+    }
+    let n = base_blocks.len() as u32;
+    let pages = (base_blocks.len() * pages_per_blk) as u32;
+    if (pages as usize) * 4 > layout.page_bytes {
+        return Err(EINVAL);
+    }
+
+    pb[blocks_off..blocks_off + slots * 8].fill(0);
+    for (idx, &bva) in base_blocks.iter().enumerate() {
+        let first = page(bva).unwrap_or(0);
+        wr!(pb; d blocks_off + idx * 8 => first, d blocks_off + idx * 8 + 4 => 0);
+    }
+    encode_sksm_pb_page_list(pb, layout, base_blocks);
+    wr!(pb;
+        d 0x34 => pages, d 0x3c => n, d 0x40 => 0u32, d 0x54 => pages.saturating_sub(1),
+    );
+    pb[control_off..control_off + 0x80].fill(0);
+    wr!(pb; d control_off => n, d control_off + 0x04 => n, d control_off + 0x60 => 1u32);
+    Ok(pages)
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
