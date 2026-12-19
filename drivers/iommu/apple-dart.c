@@ -4151,6 +4151,16 @@ static int __apple_dart_finalize_domain(struct apple_dart_domain *dart_domain,
 			       &translated_max))
 		return -ERANGE;
 	ias = min_t(u32, dart->ias, fls64(translated_max));
+	/*
+	 * A live translated coprocessor handoff (retained_mtp_translated)
+	 * identity-maps high DRAM RTKit buffers via iommu-addresses outside
+	 * any low apple,dma-range allocator window. Keep the DART's full
+	 * input address width so the replacement paging domain preserves
+	 * the hardware walk depth (4-level on 42-bit DARTs) and does not
+	 * truncate high direct-mapping DVAs with dart_domain->mask.
+	 */
+	if (dart->retained_mtp_translated)
+		ias = dart->ias;
 	if (!apple_dart_dma_window_aligned(dma_min, dma_max, dart->pgsize))
 		return -EINVAL;
 	if ((dma_min ^ dma_max) & ~DMA_BIT_MASK(dart->ias))
@@ -4392,7 +4402,8 @@ static void apple_dart_attach_paging_undo(struct iommu_domain *domain,
 			apple_dart_managed_quarantine(dart);
 			continue;
 		}
-		if (dart->locked || dart->retained_mtp_narrow)
+		if (dart->locked || dart->retained_mtp_narrow ||
+		    dart->retained_mtp_translated)
 			continue;
 		if (old && old->type == IOMMU_DOMAIN_IDENTITY && dart->supports_bypass &&
 		    !dart->retained_mtp) {
@@ -4568,7 +4579,8 @@ static int apple_dart_attach_dev_identity_unguarded(struct iommu_domain *domain,
 	int i, ret;
 
 	if (!cfg->supports_bypass || cfg->stream_maps[0].dart->managed_sids ||
-	    cfg->stream_maps[0].dart->retained_mtp_narrow)
+	    cfg->stream_maps[0].dart->retained_mtp_narrow ||
+	    cfg->stream_maps[0].dart->retained_mtp_translated)
 		return -EINVAL;
 
 	if (cfg->locked)
