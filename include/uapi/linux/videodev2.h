@@ -660,6 +660,8 @@ struct v4l2_pix_format {
 #define V4L2_PIX_FMT_P010    v4l2_fourcc('P', '0', '1', '0') /* 24  Y/CbCr 4:2:0 10-bit per component */
 /* 32  Y/CbCr 4:2:2 10-bit per component */
 #define V4L2_PIX_FMT_P210    v4l2_fourcc('P', '2', '1', '0')
+/* 16  Y/CbCr 4:2:0 10-bit packed */
+#define V4L2_PIX_FMT_P030    v4l2_fourcc('P', '0', '3', '0')
 #define V4L2_PIX_FMT_P012    v4l2_fourcc('P', '0', '1', '2') /* 24  Y/CbCr 4:2:0 12-bit per component */
 
 #define V4L2_PIX_FMT_P216    v4l2_fourcc('P', '2', '1', '6') /* 32  Y/CbCr 4:2:2 16-bit */
