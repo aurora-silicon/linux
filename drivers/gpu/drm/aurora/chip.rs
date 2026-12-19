@@ -294,6 +294,8 @@ pub(crate) struct ClassicLayout {
     pub(crate) supports_render_scs: bool,
     /// Base compute UMA pool seeds (`8192` = 32 MiB on 1/2 clusters, `32768` = 128 MiB on G15C).
     pub(crate) compute_seeds: u32,
+    /// Base render UMA pool seeds (`8192` = 32 MiB on 1/2 clusters, `32768` = 128 MiB on G15C/D).
+    pub(crate) render_seeds: u32,
     /// Preemption buffer saved-state tail offset (`0xd80 + 0x700 * clusters`).
     pub(crate) compute_preempt_tail: u64,
     /// Compute preemption buffer size (`0x4000` for <=4 clusters, `0x8000` for 8 clusters).
@@ -332,6 +334,7 @@ pub(crate) static CLASSIC_LAYOUT_G16G: ClassicLayout = ClassicLayout {
     max_mesh_workgroups: 1024,
     supports_render_scs: true,
     compute_seeds: 8192,
+    render_seeds: 8192,
     compute_preempt_tail: 0x1480,
     compute_preempt_bytes: 0x4000,
     compute_ctx_offs: [0, 0xf400, 0x1e800, 0x1f000],
@@ -373,6 +376,7 @@ pub(crate) static CLASSIC_LAYOUT_G15G: ClassicLayout = ClassicLayout {
     max_mesh_workgroups: 128,
     supports_render_scs: true,
     compute_seeds: 8192,
+    render_seeds: 8192,
     compute_preempt_tail: 0x1b80,
     compute_preempt_bytes: 0x4000,
     compute_ctx_offs: [0, 0x1e400, 0x3c800, 0x3d800],
@@ -403,6 +407,7 @@ pub(crate) static CLASSIC_LAYOUT_G15S: ClassicLayout = ClassicLayout {
     max_mesh_workgroups: 1024,
     supports_render_scs: true,
     compute_seeds: 8192,
+    render_seeds: 8192,
     compute_preempt_tail: 0x1b80,
     compute_preempt_bytes: 0x4000,
     compute_ctx_offs: [0, 0x1e400, 0x3c800, 0x3d800],
@@ -442,6 +447,7 @@ pub(crate) static CLASSIC_LAYOUT_G15C: ClassicLayout = ClassicLayout {
     max_mesh_workgroups: 0,
     supports_render_scs: false,
     compute_seeds: 32768,
+    render_seeds: 32768,
     compute_preempt_tail: 0x2980,
     compute_preempt_bytes: 0x4000,
     compute_ctx_offs: [0, 0x3c400, 0x78800, 0x7a800],
@@ -1741,6 +1747,11 @@ impl ChipSpec {
     #[inline]
     pub(crate) const fn classic_compute_seeds(&self) -> u32 {
         self.classic_layout().compute_seeds
+    }
+
+    #[inline]
+    pub(crate) const fn classic_render_seeds(&self) -> u32 {
+        self.classic_layout().render_seeds
     }
 
     #[inline]

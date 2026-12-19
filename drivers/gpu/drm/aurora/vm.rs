@@ -109,11 +109,22 @@ pub(crate) const CLASSIC_PASS_SLOT_BYTES: usize = {
     slot
 };
 
-pub(crate) const CLASSIC_RENDER_BASE_BYTES: usize =
-    PB_HEAP_BYTES + COMPUTE_POOL_BYTES + COMPUTE_STATE_BYTES + COMPUTE_LIST_BYTES;
+pub(crate) const fn classic_render_base_bytes(seeds: u32) -> usize {
+    let pool_bytes = (seeds as u64 * crate::rt::classic::SEED_BYTES) as usize;
+    let state_bytes = crate::rt::classic::freelist_bytes(seeds) as usize;
+    PB_HEAP_BYTES + pool_bytes + state_bytes + COMPUTE_LIST_BYTES
+}
 
-pub(crate) const CLASSIC_RENDER_POOL_BYTES: usize =
-    CLASSIC_RENDER_BASE_BYTES + CLASSIC_RENDER_SLOTS * CLASSIC_PASS_SLOT_BYTES;
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) const fn classic_render_pool_bytes(seeds: u32) -> usize {
+    classic_render_base_bytes(seeds) + CLASSIC_RENDER_SLOTS * CLASSIC_PASS_SLOT_BYTES
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) const CLASSIC_RENDER_BASE_BYTES: usize = classic_render_base_bytes(UMA_SEEDS as u32);
+
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) const CLASSIC_RENDER_POOL_BYTES: usize = classic_render_pool_bytes(UMA_SEEDS as u32);
 
 /// Target number of pass slots for a Classic render pool given `current` allocated slots and
 /// `demand` concurrent renders (`in_flight + queued`). Starts at [`CLASSIC_RENDER_INITIAL_SLOTS`]
@@ -146,21 +157,33 @@ const fn classic_compute_vm_bytes(seeds: u32, preempt_bytes: usize, ctx_bytes: u
 
 const R_PASS_SPAN_BYTES: u64 = 0x28_0000 + CLASSIC_TILEMAP_BYTES as u64;
 
-pub(crate) const CLASSIC_RENDER_CLIENT_RANGES: [(u64, u64); 6 + CLASSIC_RENDER_SLOTS] = {
+pub(crate) const fn classic_render_client_ranges(
+    seeds: u32,
+) -> [(u64, u64); 6 + CLASSIC_RENDER_SLOTS] {
+    let pool_bytes = seeds as u64 * crate::rt::classic::SEED_BYTES;
+    let state_gva = R_POOL_GVA + pool_bytes;
+    let state_bytes = crate::rt::classic::freelist_bytes(seeds);
+    let list_gva = state_gva + state_bytes;
+    let aux_gva = list_gva + 0x1_0000;
+    let pb_pages_gva = list_gva + 0x2_0000;
     let mut r = [(0u64, 0u64); 6 + CLASSIC_RENDER_SLOTS];
     r[0] = (PB_HEAP_GVA, PB_HEAP_BYTES as u64);
-    r[1] = (R_POOL_GVA, COMPUTE_POOL_BYTES as u64);
-    r[2] = (R_STATE_GVA, COMPUTE_STATE_BYTES as u64);
-    r[3] = (R_LIST_GVA, COMPUTE_LIST_BYTES as u64);
-    r[4] = (R_AUX_GVA, PAGE_SIZE as u64);
-    r[5] = (R_PB_PAGES_GVA, 0x8000);
+    r[1] = (R_POOL_GVA, pool_bytes);
+    r[2] = (state_gva, state_bytes);
+    r[3] = (list_gva, COMPUTE_LIST_BYTES as u64);
+    r[4] = (aux_gva, PAGE_SIZE as u64);
+    r[5] = (pb_pages_gva, 0x8000);
     let mut s = 0;
     while s < CLASSIC_RENDER_SLOTS {
         r[6 + s] = (R_PASS_BASE_GVA + (s as u64) * R_PASS_STRIDE_GVA, R_PASS_SPAN_BYTES);
         s += 1;
     }
     r
-};
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) const CLASSIC_RENDER_CLIENT_RANGES: [(u64, u64); 6 + CLASSIC_RENDER_SLOTS] =
+    classic_render_client_ranges(UMA_SEEDS as u32);
 
 /// Maximum TA/FS ring entries a single Classic render pass can append.
 pub(crate) const CLASSIC_MAX_TA_RING_ENTRIES: u32 = 5;
@@ -222,6 +245,17 @@ const _: () = {
     );
     assert!(g15d[3].0 + g15d[3].1 <= g15d[5].0);
     assert!(g15d[4].0 + g15d[4].1 <= R_POOL_GVA);
+    let rbase = classic_render_client_ranges(UMA_SEEDS as u32);
+    assert!(
+        rbase[1].0 == R_POOL_GVA
+            && rbase[2].0 == R_STATE_GVA
+            && rbase[3].0 == R_LIST_GVA
+            && rbase[4].0 == R_AUX_GVA
+            && rbase[5].0 == R_PB_PAGES_GVA
+    );
+    let r128 = classic_render_client_ranges(32768);
+    assert!(r128[5].0 + r128[5].1 < CLASSIC_SCS_RENDER_RECORDS_GVA);
+    assert!(r128[5].0 + r128[5].1 <= R_PASS_BASE_GVA);
 };
 
 #[derive(Copy, Clone)]
@@ -336,6 +370,7 @@ pub(crate) struct ClassicRenderPool {
     pb_counter_fw: FwObj,
     pb_mgr_fw: FwObj,
     parameter_id: u32,
+    uma_seeds: u32,
     is_g15_abi: bool,
     uma_submitted: AtomicU64,
     last_reset_gen: AtomicU64,
@@ -403,6 +438,7 @@ pub(crate) const fn classic_ready_inline(pool: bool, mapped: bool, recovery_scru
     pool && mapped && !recovery_scrub
 }
 
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) const fn classic_uma_seed_qword(list: bool, q: usize, pool_gva: u64) -> u64 {
     classic_uma_qword(list, q, pool_gva, UMA_SEEDS as u32)
 }
@@ -673,7 +709,7 @@ struct VmClassicScs {
 }
 
 const CLASSIC_SCS_RENDER_POOL_GVA: u64 = 0x70_d000_0000;
-const CLASSIC_SCS_RENDER_RECORDS_GVA: u64 = R_POOL_GVA + 0x210_0000;
+const CLASSIC_SCS_RENDER_RECORDS_GVA: u64 = R_POOL_GVA + 0x850_0000;
 const R_LIST_OFF: u64 = R_LIST_GVA - R_STATE_GVA;
 const R_AUX_OFF: u64 = R_AUX_GVA - R_STATE_GVA;
 const _: () = assert!(
@@ -2432,6 +2468,7 @@ impl Vm {
         mem.zero(0, len)
     }
 
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn seed_uma_tables(
         state: &PinnedPages,
         list: &PinnedPages,
@@ -2461,23 +2498,40 @@ impl Vm {
         Ok(())
     }
 
-    pub(crate) fn encode_classic_uma_manager(
-        d: &mut [u8], desc_va: u64, uma_slot: u32, counter_va: u64,
+    pub(crate) fn encode_classic_uma_manager_sized(
+        d: &mut [u8], desc_va: u64, uma_slot: u32, state_gva: u64, list_gva: u64,
+        counter_va: u64, seeds: u32, records: u32,
     ) {
         d.fill(0);
         put_u64(d, 0x00, desc_va);
         put_u32(d, 0x08, uma_slot);
         put_u32(d, 0x10, 2);
-        put_u64(d, 0x14, R_STATE_GVA);
-        put_u32(d, 0x1c, (COMPUTE_STATE_BYTES / 8) as u32);
-        put_u32(d, 0x24, UMA_SEEDS as u32);
-        put_u32(d, 0x2c, UMA_SEEDS as u32);
-        put_u64(d, 0x30, R_LIST_GVA);
+        put_u64(d, 0x14, state_gva);
+        put_u32(d, 0x1c, records);
+        put_u32(d, 0x24, seeds);
+        put_u32(d, 0x2c, seeds);
+        put_u64(d, 0x30, list_gva);
         put_u32(d, 0x40, 4);
-        put_u32(d, 0x48, 128);
+        put_u32(d, 0x48, crate::rt::classic::row_words(seeds));
         put_u64(d, 0x4c, counter_va);
         put_u32(d, 0x84, 1);
         put_u32(d, 0x94, 2);
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn encode_classic_uma_manager(
+        d: &mut [u8], desc_va: u64, uma_slot: u32, counter_va: u64,
+    ) {
+        Self::encode_classic_uma_manager_sized(
+            d,
+            desc_va,
+            uma_slot,
+            R_STATE_GVA,
+            R_LIST_GVA,
+            counter_va,
+            UMA_SEEDS as u32,
+            crate::rt::classic::freelist_records(UMA_SEEDS as u32),
+        );
     }
 
     pub(crate) fn encode_classic_pb_block_list(bb: &mut [u8]) {
@@ -2490,15 +2544,22 @@ impl Vm {
     }
 
     fn init_classic_render_allocators(rp: &ClassicRenderPool) -> Result {
-        Self::seed_uma_tables(&rp.uma_state, &rp.uma_list, R_POOL_GVA)?;
+        let ranges = classic_render_client_ranges(rp.uma_seeds);
+        Self::zero_internal(&rp.uma_state, rp.uma_state.size())?;
+        Self::zero_internal(&rp.uma_list, rp.uma_list.size())?;
+        Self::seed_uma_pool(&rp.uma_state, &rp.uma_list, ranges[1].0, rp.uma_seeds)?;
         Self::seed_pb_page_list(&rp.pb_pages_fw);
         // SAFETY: `pb_blocks_fw` is a 0x8000-byte and every other object a 16 KiB coherent DMA
         unsafe {
-            Self::encode_classic_uma_manager(
+            Self::encode_classic_uma_manager_sized(
                 core::slice::from_raw_parts_mut(rp.uma_desc_fw.cpu, PAGE_SIZE),
                 rp.uma_desc_fw.gpu_va,
                 33 + rp.parameter_id,
+                ranges[2].0,
+                ranges[3].0,
                 rp.uma_submitted_fw.gpu_va,
+                rp.uma_seeds,
+                crate::rt::classic::freelist_records(rp.uma_seeds),
             );
             core::ptr::write_bytes(rp.uma_submitted_fw.cpu, 0, PAGE_SIZE);
             core::ptr::write_bytes(rp.uma_aux_fw.cpu, 0, PAGE_SIZE);
@@ -2520,7 +2581,7 @@ impl Vm {
                 rp.is_g15_abi,
                 rp.parameter_id,
                 rp.pb_pages_fw.gpu_va,
-                R_PB_PAGES_GVA,
+                ranges[5].0,
                 rp.pb_blocks_fw.gpu_va,
                 rp.pb_ring_fw.gpu_va,
                 rp.pb_counter_fw.gpu_va,
@@ -3231,7 +3292,7 @@ impl Vm {
         fw: &Arc<Firmware>,
         min_slots: usize,
     ) {
-        let (old_len, target, is_g15_abi, ct_meta_cap) = {
+        let (old_len, target, is_g15_abi, ct_meta_cap, uma_seeds) = {
             let guard = self.classic_render_pipe.lock();
             let Some(st) = guard.as_ref() else { return };
             if self.classic_render_mapped_pair.load(Ordering::Acquire) != st.pipe.pair_id {
@@ -3244,8 +3305,9 @@ impl Vm {
             if target <= old_len {
                 return;
             }
-            (old_len, target, rp.is_g15_abi, rp.ct_meta_cap)
+            (old_len, target, rp.is_g15_abi, rp.ct_meta_cap, rp.uma_seeds)
         };
+        let ranges = classic_render_client_ranges(uma_seeds);
         let Ok(new_slots) = Self::alloc_classic_render_slots(
             ddev, fw, is_g15_abi, ct_meta_cap, old_len, target,
         ) else {
@@ -3255,7 +3317,7 @@ impl Vm {
             let mut g = self.inner.lock();
             for (sl, &span) in new_slots
                 .iter()
-                .zip(CLASSIC_RENDER_CLIENT_RANGES[6 + old_len..6 + target].iter())
+                .zip(ranges[6 + old_len..6 + target].iter())
             {
                 Self::map_classic_slot(&mut g.pt, sl, span)?;
             }
@@ -3264,21 +3326,21 @@ impl Vm {
         match map_res {
             Ok(asid) => self.tlbi_bound(asid),
             Err(_) => {
-                self.unmap_internal_ranges(&CLASSIC_RENDER_CLIENT_RANGES[6 + old_len..6 + target]);
+                self.unmap_internal_ranges(&ranges[6 + old_len..6 + target]);
                 return;
             }
         }
         let mut guard = self.classic_render_pipe.lock();
         let Some(st) = (*guard).as_mut() else {
-            self.unmap_internal_ranges(&CLASSIC_RENDER_CLIENT_RANGES[6 + old_len..6 + target]);
+            self.unmap_internal_ranges(&ranges[6 + old_len..6 + target]);
             return;
         };
         let Some(rp) = st.pipe.pool.as_deref_mut() else {
-            self.unmap_internal_ranges(&CLASSIC_RENDER_CLIENT_RANGES[6 + old_len..6 + target]);
+            self.unmap_internal_ranges(&ranges[6 + old_len..6 + target]);
             return;
         };
         if rp.slots.len() != old_len {
-            self.unmap_internal_ranges(&CLASSIC_RENDER_CLIENT_RANGES[6 + old_len..6 + target]);
+            self.unmap_internal_ranges(&ranges[6 + old_len..6 + target]);
             return;
         }
         for sl in new_slots {
@@ -3301,9 +3363,10 @@ impl Vm {
             owner if owner == self.uid => {}
             _ => return Err(EBUSY),
         }
+        let ranges = classic_render_client_ranges(rp.uma_seeds);
         let map_res: Result<u32> = (|| {
             let mut g = self.inner.lock();
-            for (&range, pages) in CLASSIC_RENDER_CLIENT_RANGES.iter().zip([
+            for (&range, pages) in ranges.iter().zip([
                 rp.pb_heap.pages(),
                 rp.uma_pool.pages(),
                 rp.uma_state.pages(),
@@ -3316,7 +3379,7 @@ impl Vm {
             for (sl, &span) in rp
                 .slots
                 .iter()
-                .zip(CLASSIC_RENDER_CLIENT_RANGES[6..].iter())
+                .zip(ranges[6..].iter())
             {
                 Self::map_classic_slot(&mut g.pt, sl, span)?;
             }
@@ -3545,7 +3608,7 @@ impl Vm {
         let rgen = rp.fw.reset_generation();
         if full_handover {
             Self::zero_internal(&rp.pb_heap, PB_HEAP_BYTES)?;
-            Self::zero_internal(&rp.uma_pool, COMPUTE_POOL_BYTES)?;
+            Self::zero_internal(&rp.uma_pool, rp.uma_pool.size())?;
             Self::init_classic_render_allocators(rp)?;
             for sl in rp.slots.iter() {
                 Self::zero_internal(&sl.pre0, CLASSIC_PASS_SLOT_BOS[0])?;
@@ -3641,7 +3704,11 @@ impl Vm {
                 s.aux_fw.gpu_va,
                 CLASSIC_SCS_RENDER_RECORDS_GVA + R_AUX_OFF,
             ),
-            None => (rp.uma_desc_fw.gpu_va, rp.uma_aux_fw.gpu_va, R_AUX_GVA),
+            None => (
+                rp.uma_desc_fw.gpu_va,
+                rp.uma_aux_fw.gpu_va,
+                classic_render_client_ranges(rp.uma_seeds)[4].0,
+            ),
         };
 
         let sidx = rslot % rp.slots.len();
@@ -3777,6 +3844,10 @@ impl Vm {
 
         let is_g15_abi = spec.is_classic_g15();
         let param_id = pair_id;
+        let uma_seeds = spec.classic_render_seeds();
+        let ranges = classic_render_client_ranges(uma_seeds);
+        let pool_bytes = usize::try_from(ranges[1].1)?;
+        let state_bytes = usize::try_from(ranges[2].1)?;
 
         let (ct_meta_cap, charge) = ddev.registration_data_with(|reg| {
             let cap = if is_g15_abi {
@@ -3789,7 +3860,7 @@ impl Vm {
                 cap,
                 gem::MemReservation::kernel(
                     &reg.ledger,
-                    (CLASSIC_RENDER_BASE_BYTES + extra) as u64,
+                    (classic_render_base_bytes(uma_seeds) + extra) as u64,
                 ),
             )
         });
@@ -3801,8 +3872,8 @@ impl Vm {
         } else {
             None
         };
-        let uma_pool = PinnedPages::new(dev, COMPUTE_POOL_BYTES)?;
-        let uma_state = PinnedPages::new(dev, COMPUTE_STATE_BYTES)?;
+        let uma_pool = PinnedPages::new(dev, pool_bytes)?;
+        let uma_state = PinnedPages::new(dev, state_bytes)?;
         let uma_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
 
         let mut slots: KVec<ClassicRenderPassSlot> =
@@ -3839,6 +3910,7 @@ impl Vm {
             pb_counter_fw,
             pb_mgr_fw,
             parameter_id: param_id,
+            uma_seeds,
             is_g15_abi,
             uma_submitted: AtomicU64::new(0),
             last_reset_gen: AtomicU64::new(fw.reset_generation()),
@@ -3929,7 +4001,9 @@ impl Vm {
     }
 
     fn unmap_classic_render_ranges(&self) {
-        self.unmap_internal_ranges(&CLASSIC_RENDER_CLIENT_RANGES);
+        self.unmap_internal_ranges(&classic_render_client_ranges(
+            self.spec.classic_render_seeds(),
+        ));
         if self.spec.is_classic_g15() {
             self.unmap_internal_ranges(&[CLASSIC_CT_RANGE]);
         }

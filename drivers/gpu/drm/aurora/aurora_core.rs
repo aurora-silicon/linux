@@ -8838,7 +8838,7 @@ mod tests {
              Seeds::render(40, 4, [1525, 1525], [1525, 1525]) => Err(E2BIG),
              Seeds::compute(40, 1500) => Err(E2BIG),
              r[0] => (0x70_d000_0000, 190 << 20), r[1] => (0x70_d000_0000 + (190 << 20), 0x40_0000),
-             r[2] => (0x70_1212_0000, 0x4000), r[3] => (0x70_1213_0000, 0x4000),
+             r[2] => (0x70_1852_0000, 0x4000), r[3] => (0x70_1853_0000, 0x4000),
              max[1].0 + max[1].1 => 0x70_e000_0000,
              wide_max[1].0 + wide_max[1].1 => 0x70_f000_0000);
     }
@@ -13698,6 +13698,55 @@ mod tests {
         check_words!(rd32, &ta; 0x892 => 1);
         check_words!(rd32, &fs; 0x21f9 => 1);
         eqs!(fs[0x21fd] => 1);
+    }
+
+    #[test]
+    fn test_classic_t6031_128m_render_uma_pool() {
+        let g15g = ok!(chip::lookup_by_id(0x8122));
+        let g15s = ok!(chip::lookup_by_id(0x6030));
+        let g16g = ok!(chip::lookup_by_id(0x8132));
+        let g15c = ok!(chip::lookup_by_id(0x6031));
+        let g15d = ok!(chip::lookup_by_id(0x6032));
+        eqs!(
+            g15g.classic_render_seeds() => 8192,
+            g15s.classic_render_seeds() => 8192,
+            g16g.classic_render_seeds() => 8192,
+            g15c.classic_render_seeds() => 32768,
+            g15d.classic_render_seeds() => 32768,
+            vm::classic_render_client_ranges(8192) => vm::CLASSIC_RENDER_CLIENT_RANGES,
+            vm::classic_render_base_bytes(8192) => vm::CLASSIC_RENDER_BASE_BYTES,
+            vm::classic_render_pool_bytes(8192) => vm::CLASSIC_RENDER_POOL_BYTES,
+        );
+        let r128 = vm::classic_render_client_ranges(32768);
+        eqs!(
+            r128[1] => (0x70_1000_0000, 0x0800_0000),
+            r128[2] => (0x70_1800_0000, 0x0040_0000),
+            r128[3] => (0x70_1840_0000, 0x0000_4000),
+            r128[4] => (0x70_1841_0000, 0x0000_4000),
+            r128[5] => (0x70_1842_0000, 0x0000_8000),
+            vm::classic_render_base_bytes(32768) =>
+                vm::CLASSIC_RENDER_BASE_BYTES + (96 << 20) + (4096 - 128) * 1024,
+            vm::classic_render_pool_bytes(32768) =>
+                vm::CLASSIC_RENDER_POOL_BYTES + (96 << 20) + (4096 - 128) * 1024,
+        );
+        let mut desc = [0u8; 0xa0];
+        vm::Vm::encode_classic_uma_manager_sized(
+            &mut desc,
+            0xffff_fc20_0010_0000,
+            33,
+            r128[2].0,
+            r128[3].0,
+            0xffff_fc20_0010_4000,
+            32768,
+            rt::classic::freelist_records(32768),
+        );
+        check_words!(rd64, &desc; 0x14 => r128[2].0, 0x30 => r128[3].0);
+        check_words!(rd32, &desc;
+            0x1c => rt::classic::SCS_FREELIST_RECORDS,
+            0x24 => 32768,
+            0x2c => 32768,
+            0x48 => 512,
+        );
     }
 
     #[test]
