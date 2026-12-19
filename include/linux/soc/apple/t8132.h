@@ -21,19 +21,6 @@ static inline bool apple_t8132_air(void)
 }
 
 /*
- * The other M4 Macs: the MacBook Pro 14-inch (J604), the Mac mini (J773g)
- * and the iMacs (J623, J624). The J604 and J773g ADTs are read; the iMacs
- * have none yet.
- */
-static inline bool apple_t8132_pro_mini_imac(void)
-{
-	return of_machine_is_compatible("apple,j604") ||
-	       of_machine_is_compatible("apple,j623") ||
-	       of_machine_is_compatible("apple,j624") ||
-	       of_machine_is_compatible("apple,j773g");
-}
-
-/*
  * The OS firmware the M4 PMP, PMGR ownership, display and GPU paths are
  * qualified on, as the boot loader reports it: macOS 26.6.2 (iBoot
  * mBoot-18000.161.10). These paths depend on the firmware, not the board.
@@ -155,17 +142,6 @@ static inline bool apple_t8132_dcpext_v27_2(const struct device_node *np)
 static inline bool apple_t8132_dcpext_hdmi_v27_2(const struct device_node *np)
 {
 	return apple_t8132_dcpext_v27_2(np) && of_property_present(np, "hdmi-hpd-gpios");
-}
-
-/*
- * The radio port the Airs have: reg-on on the SMC's gP13 with the same
- * template, and the radio's two ordinary streams managed on port 0 of the
- * built-in PCIe controller. The J604 and J773g ADTs match; the iMacs are
- * assumed to.
- */
-static inline bool apple_t8132_managed_radio(void)
-{
-	return apple_t8132_air() || apple_t8132_pro_mini_imac();
 }
 
 /*
