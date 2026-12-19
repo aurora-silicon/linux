@@ -30,6 +30,8 @@
 		/delete-property/ dcp;
 		/delete-property/ sio;
 
+		sep = &sep;
+
 		usb4_4_rc = &usb4_0_acio_die1;
 		usb4_4_nhi = &usb4_0_nhi_die1;
 		usb4_5_rc = &usb4_1_acio_die1;
@@ -726,6 +728,16 @@
 		 <&dispext0_dart 0 0x100 0x0 0x10 0x0>,
 		 <&dispext1_dart 0 0x100 0x0 0x10 0x0>,
 		 <&dispext2_dart 0>, <&dispext3_dart 0>;
+};
+
+/*
+ * Die-0 SEP, handed over booted (ADT sep sepfw-booted, iop-sep,ascwrap-v4) at
+ * the t602x-die0.dtsi addresses and interrupts behind dart-sep. The sep alias
+ * lets the bootloader reserve SEPFW and publish the boot manifests; apple_sep
+ * enables the SEP and its DART at module load without /dev/sep-bio.
+ */
+&sep {
+	apple,no-biometric-sensor;
 };
 
 #include "t6022-j475d-peripherals.dtsi"

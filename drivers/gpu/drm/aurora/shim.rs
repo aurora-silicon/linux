@@ -373,6 +373,7 @@ shim_pass!(
     fn tlbi_pages => aurora_shim_tlbi_pages(asid: u32, va: u64, size: u64);
     fn mbox_get => aurora_shim_mbox_get(dev: *mut bindings::device, idx: i32) -> *mut AppleMbox;
     fn mbox_stop_cpu => aurora_shim_mbox_stop_cpu(mbox: *mut AppleMbox) -> bool;
+    fn available_bytes => aurora_shim_available_bytes() -> u64;
     fn sys_ram_bytes => aurora_shim_sys_ram_bytes() -> u64;
     fn timer_freq => aurora_shim_timer_freq() -> u64;
     fn timer_counter => aurora_shim_timer_counter() -> u64;
@@ -438,6 +439,9 @@ shim_result!(
     ): i32;
     fn sleep_pmp_restore => aurora_shim_sleep_pmp_restore(
         dev: *mut bindings::device, required: bool,
+    ): i32;
+    fn memory_sysfs_register => aurora_shim_memory_sysfs_register(
+        dev: *mut bindings::device, ctx: *mut c_void, show: StageAShowFn,
     ): i32;
     fn stage_a_sysfs_register => aurora_shim_stage_a_sysfs_register(
         dev: *mut bindings::device, ctx: *mut c_void, show: StageAShowFn, store: StageAStoreFn,

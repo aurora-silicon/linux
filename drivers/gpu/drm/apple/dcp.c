@@ -1339,17 +1339,26 @@ bool dcp_swap_lost(struct apple_dcp *dcp, u32 swap_id)
 	return lost;
 }
 
-void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now)
+void dcp_drm_crtc_page_flip_at(struct apple_dcp *dcp, ktime_t now, ktime_t presented)
 {
 	unsigned long flags;
 	struct apple_crtc *crtc = dcp->crtc;
 
 	spin_lock_irqsave(&crtc->base.dev->event_lock, flags);
 	if (crtc->event) {
-		if (crtc->event->event.base.type == DRM_EVENT_FLIP_COMPLETE)
-			dcp_crtc_send_page_flip_event(crtc, crtc->event, now, dcp->swap_start);
-		else
+		if (crtc->event->event.base.type == DRM_EVENT_FLIP_COMPLETE) {
+			ktime_t start = dcp->swap_start;
+
+			/* A measured flip needs no callback latency correction. */
+			if (presented != KTIME_MIN && presented <= now &&
+			    presented > crtc->flip_seq_time) {
+				now = presented;
+				start = KTIME_MIN;
+			}
+			dcp_crtc_send_page_flip_event(crtc, crtc->event, now, start);
+		} else {
 			drm_crtc_send_vblank_event(&crtc->base, crtc->event);
+		}
 		crtc->event = NULL;
 		dcp->swap_start = KTIME_MIN;
 	}
@@ -3075,9 +3084,9 @@ static bool dcp_t8132_fw27(const struct apple_dcp *dcp)
  * of a display whose tunnel went, or a release owed, is unanswered
  * (dcp_dptx_release_locked()): the firmware may still be working on it, and
  * its transport keeps the call's slot for the answer. No connect uses the
- * port meanwhile, nor sends a release again, and the firmware's link calls
- * are not acted on (dcp_t8132_late_release()). Only the answer to that call
- * ends it (dcp_t8132_settle_locked()).
+ * port meanwhile or sends a release again. Only the old fixed PHY's
+ * DEACTIVATE is acted on (dptxport_call()). Only the release answer
+ * ends the hold (dcp_t8132_settle_locked()).
  */
 static bool dcp_t8132_port_held_locked(struct apple_dcp *dcp)
 {
@@ -3479,7 +3488,7 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	dcp->dptxport[port].tunnel_drive_count = 0;
 	dcp->dptxport[port].link_rate = 0;
 	dcp->dptxport[port].pending_link_rate = 0;
-	dcp->dptxport[port].atcphy = dcp->phy;
+	WRITE_ONCE(dcp->dptxport[port].atcphy, dcp->phy);
 	/* A desktop 26.x route powers its PHY when the display connects. */
 	ret = dcp_typec_phy_on(dcp);
 	if (ret)
@@ -4296,7 +4305,7 @@ static int dcp_desktop_dptx_connect(struct apple_dcp *dcp, u32 port)
 		goto out_unlock;
 
 	reinit_completion(&dptx->linkcfg_completion);
-	dptx->atcphy = dcp->phy;
+	WRITE_ONCE(dptx->atcphy, dcp->phy);
 	ret = dptxport_connect(dptx->service, 0, dcp->dptx_phy, dcp->dptx_die, true);
 	if (ret) {
 		dev_warn(dcp->dev, "DPTX port %u: connect failed: %d\n", port, ret);
@@ -5426,16 +5435,15 @@ static int dcp_dptx_release_locked(struct apple_dcp *dcp, u32 port)
 			 * the next tunnel is not refused on it, but the DPTX
 			 * port is held until the firmware answers
 			 * (dcp_t8132_port_held_locked()): its transport keeps
-			 * the call's slot for that answer, the link callbacks
-			 * the firmware makes for the release meanwhile are not
-			 * acted on (dcp_t8132_late_release()), and no connect
-			 * uses the port nor sends the release again. An owed
-			 * release holds also once a replacement tunnel is bound,
-			 * whose connect sends it (dcp_dptx_connect_raw()), and
-			 * after a failed connect on a live link. Any other
-			 * failure, a release not sent or refused, or the release
-			 * of a display connected on a live link, is returned as
-			 * on every other path.
+			 * the call's slot for that answer, late link callbacks
+			 * cannot touch a replacement route (dptxport_call()),
+			 * and no connect uses the port or sends the release
+			 * again. An owed release holds even with a replacement
+			 * tunnel bound (its connect sends the release in
+			 * dcp_dptx_connect_raw()), and after a failed connect
+			 * on a live link. Any other failure, a release not sent
+			 * or refused, or the release of a display connected on
+			 * a live link, is returned as on every other path.
 			 */
 			dcp_t8132_dptx_teardown_log(dcp, port, "release_display", ret);
 			WRITE_ONCE(dcp->t8132_release_late, true);
@@ -7355,29 +7363,28 @@ static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 int dcp_wait_ready(struct platform_device *pdev, u64 timeout)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
-	int ret;
+	unsigned long jiffies_timeout;
 
 	if (iomfb_is_m4(dcp))
 		return iomfb_m4_health(dcp);
 
-	if (dcp->crashed)
+	if (READ_ONCE(dcp->crashed))
 		return -ENODEV;
-	if (dcp->active)
+	if (READ_ONCE(dcp->active))
 		return dcp_enable_dp2hdmi_hpd(dcp);
-	if (timeout <= 0)
+	if (!timeout)
 		return -ETIMEDOUT;
 
-	ret = wait_for_completion_timeout(&dcp->start_done, timeout);
-	if (ret < 0)
-		return ret;
+	jiffies_timeout = min_t(u64, timeout, MAX_SCHEDULE_TIMEOUT);
+	wait_for_completion_timeout(&dcp->start_done, jiffies_timeout);
 
-	if (dcp->crashed)
+	if (READ_ONCE(dcp->crashed))
 		return -ENODEV;
 
-	if (dcp->active)
-		dcp_enable_dp2hdmi_hpd(dcp);
+	if (READ_ONCE(dcp->active))
+		return dcp_enable_dp2hdmi_hpd(dcp);
 
-	return dcp->active ? 0 : -ETIMEDOUT;
+	return -ETIMEDOUT;
 }
 
 #define DCP_BL_FALLBACK_DELAY msecs_to_jiffies(2000)
@@ -10553,7 +10560,7 @@ static int dcp_fixed_output_error(struct apple_dcp *dcp, int err, const char *wh
 	if (!IS_ERR_OR_NULL(dcp->typec_mux))
 		typec_mux_put(dcp->typec_mux);
 	dcp->typec_mux = NULL;
-	dcp->phy_managed_by_typec = false;
+	dcp->fixed_phy_managed_by_typec = false;
 	/* A requested HPD interrupt stays disabled: nothing enables it now. */
 	dcp->hdmi_hpd_irq = 0;
 	dcp->hdmi_hpd = NULL;
@@ -11864,7 +11871,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 				int ret = typec_mux_set(dcp->typec_mux, &state);
 				dev_info(dev, "typec_mux_set() returned: %d\n", ret);
 				if (!ret)
-					dcp->phy_managed_by_typec = true;
+					dcp->fixed_phy_managed_by_typec = true;
 			} else {
 				dev_info(dev, "fwnode_typec_mux_get() returned: %ld\n",
 						IS_ERR(dcp->typec_mux) ? PTR_ERR(dcp->typec_mux) : 0);
@@ -21361,4 +21368,148 @@ void dcp_unregister(void)
 #include "dcp-firmware-test.c"
 #include "dcp_s2r_test.c"
 #include "dcp_s2r_pmc_test.c"
+#endif
+
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/platform_device.h>
+#include <kunit/test.h>
+
+struct dcp_wait_ready_test_ctx {
+	struct platform_device *pdev;
+	struct apple_dcp *dcp;
+	struct delayed_work wake_work;
+	bool set_active;
+	bool set_crashed;
+};
+
+static void dcp_wait_ready_wake_fn(struct work_struct *work)
+{
+	struct dcp_wait_ready_test_ctx *t =
+		container_of(work, struct dcp_wait_ready_test_ctx,
+			     wake_work.work);
+
+	if (t->set_crashed)
+		WRITE_ONCE(t->dcp->crashed, true);
+	if (t->set_active)
+		WRITE_ONCE(t->dcp->active, true);
+	complete(&t->dcp->start_done);
+}
+
+static void dcp_wait_ready_test_cleanup(void *data)
+{
+	struct dcp_wait_ready_test_ctx *t = data;
+
+	cancel_delayed_work_sync(&t->wake_work);
+}
+
+static struct dcp_wait_ready_test_ctx *
+dcp_wait_ready_test_setup(struct kunit *test)
+{
+	struct dcp_wait_ready_test_ctx *t;
+
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	t->dcp = kunit_kzalloc(test, sizeof(*t->dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t->dcp);
+
+	t->pdev = kunit_platform_device_alloc(test, "dcp-wait-ready-test",
+					      PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->pdev);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, t->pdev), 0);
+	platform_set_drvdata(t->pdev, t->dcp);
+
+	t->dcp->dev = &t->pdev->dev;
+	init_completion(&t->dcp->start_done);
+	INIT_DELAYED_WORK(&t->wake_work, dcp_wait_ready_wake_fn);
+
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  dcp_wait_ready_test_cleanup,
+						  t),
+			0);
+	return t;
+}
+
+static void dcp_wait_ready_already_active_test(struct kunit *test)
+{
+	struct dcp_wait_ready_test_ctx *t = dcp_wait_ready_test_setup(test);
+
+	WRITE_ONCE(t->dcp->active, true);
+	KUNIT_EXPECT_EQ(test, dcp_wait_ready(t->pdev, 0), 0);
+}
+
+static void dcp_wait_ready_crashed_before_wait_test(struct kunit *test)
+{
+	struct dcp_wait_ready_test_ctx *t = dcp_wait_ready_test_setup(test);
+
+	WRITE_ONCE(t->dcp->crashed, true);
+	KUNIT_EXPECT_EQ(test, dcp_wait_ready(t->pdev, HZ), -ENODEV);
+}
+
+static void dcp_wait_ready_zero_and_expire_timeout_test(struct kunit *test)
+{
+	struct dcp_wait_ready_test_ctx *t = dcp_wait_ready_test_setup(test);
+
+	KUNIT_EXPECT_EQ(test, dcp_wait_ready(t->pdev, 0), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, dcp_wait_ready(t->pdev, 1), -ETIMEDOUT);
+}
+
+static void dcp_wait_ready_succeeds_and_crashes_test(struct kunit *test)
+{
+	struct dcp_wait_ready_test_ctx *t = dcp_wait_ready_test_setup(test);
+
+	t->set_active = true;
+	schedule_delayed_work(&t->wake_work, msecs_to_jiffies(10));
+	KUNIT_EXPECT_EQ(test, dcp_wait_ready(t->pdev, 5 * HZ), 0);
+	flush_delayed_work(&t->wake_work);
+
+	WRITE_ONCE(t->dcp->active, false);
+	reinit_completion(&t->dcp->start_done);
+	t->set_active = false;
+	t->set_crashed = true;
+	schedule_delayed_work(&t->wake_work, msecs_to_jiffies(10));
+	KUNIT_EXPECT_EQ(test, dcp_wait_ready(t->pdev, 5 * HZ), -ENODEV);
+	flush_delayed_work(&t->wake_work);
+}
+
+static void dcp_wait_ready_large_timeout_no_truncation_test(struct kunit *test)
+{
+	struct dcp_wait_ready_test_ctx *t = dcp_wait_ready_test_setup(test);
+
+	/* Remaining jiffies > INT_MAX must not truncate to negative int. */
+	t->set_active = true;
+	schedule_delayed_work(&t->wake_work, msecs_to_jiffies(10));
+	KUNIT_EXPECT_EQ(test, dcp_wait_ready(t->pdev, (u64)INT_MAX + 1000), 0);
+	flush_delayed_work(&t->wake_work);
+
+	/* Timeouts above MAX_SCHEDULE_TIMEOUT must clamp safely. */
+	WRITE_ONCE(t->dcp->active, false);
+	reinit_completion(&t->dcp->start_done);
+	schedule_delayed_work(&t->wake_work, msecs_to_jiffies(10));
+	KUNIT_EXPECT_EQ(test, dcp_wait_ready(t->pdev, U64_MAX), 0);
+	flush_delayed_work(&t->wake_work);
+
+	/* Completed without active/crashed must still return -ETIMEDOUT. */
+	WRITE_ONCE(t->dcp->active, false);
+	reinit_completion(&t->dcp->start_done);
+	complete(&t->dcp->start_done);
+	KUNIT_EXPECT_EQ(test, dcp_wait_ready(t->pdev, (u64)INT_MAX + 1000),
+			-ETIMEDOUT);
+}
+
+static struct kunit_case dcp_wait_ready_test_cases[] = {
+	KUNIT_CASE(dcp_wait_ready_already_active_test),
+	KUNIT_CASE(dcp_wait_ready_crashed_before_wait_test),
+	KUNIT_CASE(dcp_wait_ready_zero_and_expire_timeout_test),
+	KUNIT_CASE(dcp_wait_ready_succeeds_and_crashes_test),
+	KUNIT_CASE(dcp_wait_ready_large_timeout_no_truncation_test),
+	{}
+};
+
+static struct kunit_suite dcp_wait_ready_test_suite = {
+	.name = "apple-dcp-wait-ready",
+	.test_cases = dcp_wait_ready_test_cases,
+};
+
+kunit_test_suite(dcp_wait_ready_test_suite);
 #endif

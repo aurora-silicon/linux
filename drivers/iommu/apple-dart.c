@@ -43,6 +43,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_iommu.h>
+#include <linux/of_pci.h>
 #include <linux/of_platform.h>
 #include <linux/overflow.h>
 #include <linux/pci.h>
@@ -4184,6 +4185,16 @@ static int __apple_dart_finalize_domain(struct apple_dart_domain *dart_domain,
 			       &translated_max))
 		return -ERANGE;
 	ias = min_t(u32, dart->ias, fls64(translated_max));
+	/*
+	 * A live translated coprocessor handoff (retained_mtp_translated)
+	 * identity-maps high DRAM RTKit buffers via iommu-addresses outside
+	 * any low apple,dma-range allocator window. Keep the DART's full
+	 * input address width so the replacement paging domain preserves
+	 * the hardware walk depth (4-level on 42-bit DARTs) and does not
+	 * truncate high direct-mapping DVAs with dart_domain->mask.
+	 */
+	if (dart->retained_mtp_translated)
+		ias = dart->ias;
 	if (!apple_dart_dma_window_aligned(dma_min, dma_max, dart->pgsize))
 		return -EINVAL;
 	if ((dma_min ^ dma_max) & ~DMA_BIT_MASK(dart->ias))
@@ -7389,6 +7400,50 @@ static bool apple_dart_np_is_iommu_of(const struct device_node *consumer,
 	return false;
 }
 
+/*
+ * Older loaders can leave the MTP in bypass without an RTKit buffer
+ * inventory. Identify its DART from the wiring in either handoff. The
+ * stream state still decides whether there is a bypass to preserve.
+ */
+static bool apple_dart_serves_t8132_mtp(const struct device_node *np)
+{
+	for_each_compatible_node_scoped(mtp, NULL, "apple,t8132-mtp")
+		if (of_device_is_available(mtp) && apple_dart_np_is_iommu_of(mtp, np))
+			return true;
+
+	return false;
+}
+
+/*
+ * The built-in radio is on root port zero. Follow its first function
+ * through iommu-map, as the PCIe driver does for managed ports. Other
+ * ports on the same host can have their own DARTs. The link also
+ * identifies a radio with ordinary, non-inherited streams.
+ */
+static bool apple_dart_serves_radio(const struct device_node *np)
+{
+	for_each_compatible_node_scoped(host, NULL, "apple,t8132-pcie") {
+		struct device_node *port __free(device_node) = NULL;
+		struct of_phandle_args spec;
+		bool match;
+		u32 bus;
+
+		if (!of_device_is_available(host))
+			continue;
+		port = of_pci_find_child_device(host, PCI_DEVFN(0, 0));
+		if (!port || !of_device_is_available(port) ||
+		    of_property_read_u32_index(port, "bus-range", 0, &bus) ||
+		    bus > U8_MAX || of_map_iommu_id(host, PCI_DEVID(bus, 0), &spec))
+			continue;
+		match = spec.np == np;
+		of_node_put(spec.np);
+		if (match)
+			return true;
+	}
+
+	return false;
+}
+
 enum apple_dart_t8132_dcp_role {
 	APPLE_DART_T8132_DCP_NONE,
 	APPLE_DART_T8132_DCP_INT_FW,
@@ -7610,7 +7665,7 @@ static int apple_dart_probe(struct platform_device *pdev)
 			 of_node_name_prefix(dev->of_node->parent,
 					     "usb4-pcie-tunnel-");
 	bool j713_display = false, j713_dcpext = false, j713_dispext = false;
-	bool j713_radio, t8132_dcp = false, t8132_dcpext = false;
+	bool radio_dart, t8132_dcp = false, t8132_dcpext = false;
 	bool t8152_dcp = false;
 	bool dcp_fw_dart = false;
 	const struct dcp_adt_instance *dcp_instance = NULL;
@@ -7714,10 +7769,9 @@ static int apple_dart_probe(struct platform_device *pdev)
 	t8152_dcp = res && !tunneled &&
 		of_device_is_compatible(dev->of_node, "apple,t8152-dart-gen3") &&
 		apple_dart_serves_t8152_dcp(dev->of_node);
-	/* The radio DART's fault interrupt is not described by the loader. */
-	j713_radio = res && !tunneled && apple_t8132_managed_radio() &&
-		of_device_is_compatible(dev->of_node, "apple,t8132-dart") &&
-		res->start == 0x490000000ULL;
+	/* Older loaders may omit the radio fault IRQ. Managed streams require it. */
+	radio_dart = !tunneled && of_device_is_compatible(dev->of_node, "apple,t8132-dart") &&
+		     apple_dart_serves_radio(dev->of_node);
 
 	/* Its registers answer only once its client is up */
 	if (!apple_dart_is_available(dev->of_node))
@@ -7804,7 +7858,7 @@ static int apple_dart_probe(struct platform_device *pdev)
 		if (!IS_BUILTIN(CONFIG_APPLE_DART))
 			return dev_err_probe(dev, -EOPNOTSUPP,
 					     "managed radio requires built-in DART support\n");
-		if (!j713_radio ||
+		if (!radio_dart ||
 		    of_property_count_u32_elems(dev->of_node, "apple,managed-sids") != 2 ||
 		    of_property_read_u32_array(dev->of_node, "apple,managed-sids", ids, 2) ||
 		    ids[0] != 1 || ids[1] != 2)
@@ -7974,7 +8028,7 @@ static int apple_dart_probe(struct platform_device *pdev)
 			dart->irq = -1;
 		else if (dart->irq < 0)
 			return dart->irq;
-	} else if (dart->preserve_display || j713_radio) {
+	} else if (dart->preserve_display || radio_dart) {
 		dart->irq = platform_get_irq_optional(pdev, 0);
 		if (dart->irq == -ENXIO)
 			dart->irq = -1;
@@ -8407,9 +8461,9 @@ params_done:
 	}
 	dart->fw_tree = dart->fw_mirror &&
 		of_device_is_compatible(dev->of_node, "apple,t6050-dart");
-	if (apple_t8132_live_mtp() &&
-	    res->start == 0x394800000ULL && dart->hw->type == DART_T8110 &&
+	if (dart->hw->type == DART_T8110 && !dart->hw->gen3 &&
 	    !dart->locked && !tunneled && dart->supports_bypass &&
+	    apple_dart_serves_t8132_mtp(dev->of_node) &&
 	    apple_dart_streams_bypassed(dart)) {
 		dart->retained_mtp = true;
 		dev_dbg(dev, "Retaining the live T8132 MTP bypass\n");

@@ -459,7 +459,9 @@ ASAHI_TESTS = {
                                    'partial-take-in-run',
                                    'omit-rebind-tvb-init',
                                    'late-rebind-latch',
-                                   'record-intra-ioctl-barrier'), []),
+                                   'record-intra-ioctl-barrier',
+                                   'highwater-barrier-mask',
+                                   'nonmonotonic-lost-init'), []),
     'legacy-pmgr-gpu-tracking-tests.py': [([], PASS)]
         + mutations('--mutation', ('double-stop-tracking',
                                    'busy-in-submit',
@@ -535,6 +537,16 @@ ASAHI_TESTS = {
     't8103-isp-dart-dapf-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('drop-dapf-reg', 'drop-reg-names', 'wrong-reg-names',
                                    'wrong-dapf-addr', 'enable-j274', 'add-dapf-ranges'),
+                    out('--output') + ['--dtc', '{dtc}']),
+    't8103-spmi-monitor-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('disable-monitor', 'restore-pmic1-irq',
+                                   'wrong-compat', 'short-counter-reg',
+                                   'drop-battery-monitor'),
+                    out('--output') + ['--dtc', '{dtc}']),
+    't8103-nub-spmi1-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('disable-bus', 'disable-simetra',
+                                   'drop-read-only', 'wrong-response-vector',
+                                   'add-simetra-child', 'wrong-simetra-compat'),
                     out('--output') + ['--dtc', '{dtc}']),
     # 70a00e583b032 underflows get_timeleft() on cur > bite and ignores the reconfig reg.
     # a0e5cf151159 stops WD1 at .suspend while a WD1 sleep owns it (#4247).
@@ -1516,7 +1528,7 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('ack-clobber', 'arm-ack', 'offset-seconds',
                                    'offset-sign', 'event-bit', 'wrong-control',
                                    'maverick-event', 'stowe-offset', 'reg-base', 'baku-limit',
-                                   'abbey-limit', 'set-no-round', 'set-negative',
+                                   'abbey-limit', 'sera-limit', 'set-no-round', 'set-negative',
                                    'init-sentinel', 'init-wall-sentinel'), out()),
     'perf-mmap-alias-lifecycle-tests.py': [([], PASS)],
     'qspi-nvram-tests.py': [(out('--output'), PASS)],

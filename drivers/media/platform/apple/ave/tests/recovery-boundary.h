@@ -53,7 +53,8 @@ struct vb2_queue { unsigned int type; bool error, streaming; void *priv; };
 struct vb2_buffer {
 	struct vb2_queue *vb2_queue;
 	void *priv;
-	struct { void *mem_priv; } planes[1];
+	unsigned int num_planes;
+	struct { void *mem_priv; } planes[2];
 };
 
 struct vb2_v4l2_buffer { struct vb2_buffer vb2_buf; unsigned int completions; int state; };

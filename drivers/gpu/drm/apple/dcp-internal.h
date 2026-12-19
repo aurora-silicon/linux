@@ -868,6 +868,13 @@ struct dcp_s2r_test_ops;
 /* After a failed HPD read in dcp_hdmi_off_unplug_work() */
 #define DCP_HDMI_OFF_RETRY_MS	500
 
+/* Clock pair for the one outstanding single-engine firmware 27 swap. */
+struct dcp_flip_clock {
+	ktime_t mono;
+	u64 ticks;
+	u32 id;
+};
+
 struct apple_dcp {
 	struct dcp_camera_indicator camera_ind;
 	/* The cursor plane's swap surface, and whether it is off (iomfb.lock). */
@@ -1284,6 +1291,7 @@ struct apple_dcp {
 	bool swap_lost;
 	ktime_t swap_start;
 	u64 swap_submit_timestamp;
+	struct dcp_flip_clock flip_clock;
 
 	/* Current display mode */
 	struct dcp_mode_state mode_state;
@@ -1829,7 +1837,7 @@ struct apple_dcp {
 	struct apple_dcp_typec_route typec_routes[DCP_MAX_TYPEC_ROUTES];
 	struct apple_dcp_typec_route *active_typec_route;
 	u32 nr_typec_routes;
-	bool phy_managed_by_typec;
+	bool fixed_phy_managed_by_typec;
 	bool typec_cable_connected;
 	/*
 	 * hpd_mutex for writes: the firmware refused the release of a display
@@ -2320,7 +2328,12 @@ int iomfb_external_power_h17p(struct apple_dcp *dcp, bool on);
 int iomfb_queue(struct apple_dcp *dcp, struct iomfb_transaction *transaction);
 void iomfb_queue_crc_h17p(struct apple_dcp *dcp, u32 swap_id);
 
-void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now);
+void dcp_drm_crtc_page_flip_at(struct apple_dcp *dcp, ktime_t now, ktime_t presented);
+static inline void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now)
+{
+	dcp_drm_crtc_page_flip_at(dcp, now, KTIME_MIN);
+}
+
 void dcp_drm_crtc_no_swap(struct apple_dcp *dcp, ktime_t now);
 void dcp_handle_hotplug_actions(struct apple_dcp *dcp, unsigned int action);
 bool dcp_external_hotplug(struct apple_dcp *dcp, bool connected);

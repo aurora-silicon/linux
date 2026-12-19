@@ -650,6 +650,7 @@ pub(crate) fn render_pair(
 pub(crate) struct Footprint {
     ranges: ring::Attachments,
     whole: bool,
+    objects: crate::vm::ObjectSpans,
 }
 
 impl Footprint {
@@ -658,12 +659,39 @@ impl Footprint {
             ranges: cmd.attachments,
             whole: cmd.render.render_flags
                 & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS != 0,
+            objects: crate::vm::ObjectSpans::empty(),
         })
     }
+
+    pub(crate) fn of_in_vm(cmd: &ring::DecodedCmd, vm: &Vm) -> Option<Self> {
+        (cmd.attachments.count != 0).then(|| Self {
+            ranges: cmd.attachments,
+            whole: cmd.render.render_flags
+                & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS != 0,
+            objects: vm.attachment_objects(&cmd.attachments.ranges[..cmd.attachments.count]),
+        })
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn with_objects(ranges: ring::Attachments, objects: crate::vm::ObjectSpans) -> Self {
+        Self { ranges, whole: false, objects }
+    }
+
     pub(crate) fn overlaps(&self, other: &Self) -> bool {
         let mine = &self.ranges.ranges[..self.ranges.count];
         let theirs = &other.ranges.ranges[..other.ranges.count];
-        mine.iter().any(|a| theirs.iter().any(|b| a.0 < b.1 && b.0 < a.1))
+        if mine.iter().any(|a| theirs.iter().any(|b| a.0 < b.1 && b.0 < a.1)) {
+            return true;
+        }
+        if self.objects.any && other.objects.any {
+            if self.objects.overflow || other.objects.overflow { return true; }
+            let my_objs = &self.objects.spans[..self.objects.count];
+            let their_objs = &other.objects.spans[..other.objects.count];
+            return my_objs.iter().any(|a| {
+                their_objs.iter().any(|b| a.object == b.object && a.start < b.end && b.start < a.end)
+            });
+        }
+        false
     }
 }
 
@@ -1255,6 +1283,28 @@ pub(crate) fn pool_va_room(grown: Result) -> Result<Option<()>> {
         Ok(()) => Ok(Some(())),
         Err(e) if e == ENOSPC => Ok(None),
         Err(e) => Err(e),
+    }
+}
+
+/// Whether render graphs of this GPU grow their USC render pool to the GPU-shape floor instead
+/// of keeping the fixed 44-block pool in their slot: G17P parts with more than two clusters
+/// (T6041). Four-cluster tiling runs vertex work on every cluster beside fragment work; with 44
+/// blocks the firmware restarts the GPU on small depth/stencil passes that make no progress
+/// (reason 0), and stock sizes the pool at three blocks per enabled core
+/// (`render_rt::base_blocks`, g17/fw/render_rt.rs:70-88).
+pub(crate) const fn g17p_wide_render_pools(spec: &crate::chip::ChipSpec, clusters: u32) -> bool {
+    spec.is_sksm_v26b123() && clusters > 2
+}
+
+/// The two G17P pool windows of this GPU (`target::G17P_POOL_WINDOW`, or
+/// `target::G17P_WIDE_POOL_WINDOW` with [`g17p_wide_render_pools`]).
+pub(crate) fn g17p_pool_window(
+    spec: &crate::chip::ChipSpec, clusters: u32,
+) -> [core::ops::Range<u64>; 2] {
+    if g17p_wide_render_pools(spec, clusters) {
+        crate::target::G17P_WIDE_POOL_WINDOW
+    } else {
+        crate::target::G17P_POOL_WINDOW
     }
 }
 
@@ -1905,7 +1955,13 @@ impl SksmRenderLayout {
         let is_m5 = pb.m5;
         let slot = u64::from(pair_idx) & 31;
         let cbase = SKSM_RENDER_COMPACT_BASE + slot * sksm_render_compact_slice(is_m5, g17p_compact);
-        let (ctrl_base, pool_gva) = if is_m5 { (0x81_0000_0000u64 + slot * 0x0800_0000, 0) } else {
+        let (ctrl_base, pool_gva) = if is_m5 { (0x81_0000_0000u64 + slot * 0x0800_0000, 0) } else if pb.wide_render_pool {
+            (
+                crate::target::G17P_WIDE_RENDER_CTRL_BASE
+                    + slot * crate::target::G17P_WIDE_RENDER_CTRL_STRIDE,
+                0,
+            )
+        } else {
             let rb = 0x70_6000_0000u64 + slot * 0x0400_0000;
             (rb, rb + 0x0020_0000)
         };
@@ -1925,7 +1981,8 @@ impl SksmRenderLayout {
     }
     #[inline]
     fn pool(&self) -> Option<SksmPoolLayout> {
-        (!self.is_m5).then(|| SksmPoolLayout::new(false, true, self.pool_gva))
+        (!self.is_m5 && !self.pb.wide_render_pool)
+            .then(|| SksmPoolLayout::new(false, true, self.pool_gva))
     }
     pub(crate) fn range(&self, obj: RendObj) -> (u64, u64) {
         let slots = self.slots() as u64;
@@ -3778,7 +3835,10 @@ impl SksmRenderGraph {
         Ok(())
     }
     fn g17p_pool_blocks(&self) -> usize {
-        self.plan_pool.as_ref().map_or(SKSM_G17P_RENDER_BLOCKS, |p| p.blocks)
+        match self.plan_pool.as_ref() {
+            Some(p) => p.blocks,
+            None => self.layout().pool().map_or(0, |p| p.blocks),
+        }
     }
     fn release_freelist_if_needed(&self) -> bool {
         if let Some(posted_seq) = self.fw.claim_idle_fl_slot(self.slot_id) {
@@ -3822,6 +3882,11 @@ impl SksmRenderGraph {
             }
             self.fw.sync_and_tlbi_fw();
             self.fw.log_m5_render_pool_grown(self.fs_qid, asid, blocks, gva);
+        } else if self.plan_pool.is_none() && self.layout().pool().is_none() {
+            /* A wide-pool graph's first pool on this VM: nothing was installed for its freelist
+             * slot yet (`bind_vm` installs only a fixed pool), so install it afresh. */
+            pool.install(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+            self.fw.sync_and_tlbi_fw();
         } else {
             pool.reinstall_g17p(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
             self.fw.sync_and_tlbi_fw();
@@ -3959,10 +4024,8 @@ impl SksmRenderGraph {
         let now = Instant::<Monotonic>::now();
         let deferred = self.tvb_deferred.is_some_and(|t| now - t < TVB_GROWTH_RETRY);
         let bytes = ((required - blocks) * self.tvb_blk_bytes) as u64;
-        let admitted = (idle && mandatory) || ddev.registration_data_with(|reg| {
-                let limit = reg.ledger.device_limit();
-                reg.ledger.device_used().saturating_add(bytes) <= limit - limit / 8
-            });
+        let admitted = (idle && mandatory)
+            || ddev.registration_data_with(|reg| reg.ledger.growth_fits(bytes));
         let step = if mandatory { tvb_step(blocks, required, idle, deferred, admitted) } else {
             tvb_auto_step(blocks, required, idle, deferred, admitted)
         };
@@ -4286,7 +4349,7 @@ impl SksmRenderGraph {
             ));
             let pb_layout = cmd::PbLayout::new_for(
                 is_m5, ram, is_v26b123 && clusters >= 4 && cores <= 32,
-            );
+            ).with_wide_render_pool(g17p_wide_render_pools(spec, clusters));
             let lay = SksmRenderLayout::new_for_compact_hal(
                 pb_layout, g17p_compact, has_gtp, is_hal400, pair_idx,
             );
@@ -4342,6 +4405,8 @@ impl SksmRenderGraph {
             let target_rec_gva = target_gva;
             let (tpc_gva, _) = lay.range(RendObj::Tpc);
             let target_bytes = lay.target_bytes();
+            // T6041: one zeroed clustering-metadata copy per render (`SksmTargets::render_meta`).
+            let per_render_meta = pb_layout.wide_render_pool && !is_hal400;
             let fl_ctrl = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
             let fl_state = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
             let retained_charge = charge_retained(
@@ -4371,7 +4436,8 @@ impl SksmRenderGraph {
                 tvb_blk_bytes, tvb_stride,
                 tvb_growth: Arc::pin_init(new_mutex!(tvb::Growth::default()), GFP_KERNEL)?,
                 tvb_published: false, mesh_storage: None, tvb_deferred: None, state_gva,
-                target_rec_gva, target_bytes, tpc_gva, targets: SksmTargets::new(is_m5, has_gtp),
+                target_rec_gva, target_bytes, tpc_gva,
+                targets: SksmTargets::new(is_m5, has_gtp, per_render_meta),
                 fl_ctrl, fl_state, bulk: Some(bulk), bulk_scrub: BulkScrub::default(),
                 rpool_bytes: rpool_bytes as usize, plan_pool: None, plan_pool_used: false,
                 ta_item_prod: 0, fs_item_prod: 0, ta_rec_item_end: [None; SKSM_RENDER_REC_SLOTS],
@@ -6068,7 +6134,10 @@ impl Queue {
         crate::rt::g17p_render_blocks(self.num_cores, self.num_clusters, pages, pairs)
     }
     fn g17p_render_need(&self) -> Result<usize> {
-        if self.spec.is_classic() || self.spec.is_m5_family() || self.render_scs == [0; 2] {
+        if self.spec.is_classic() || self.spec.is_m5_family() {
+            return Ok(0);
+        }
+        if self.render_scs == [0; 2] && !g17p_wide_render_pools(self.spec, self.num_clusters) {
             return Ok(0);
         }
         self.g17p_render_blocks(self.render_scs)
@@ -6309,10 +6378,47 @@ impl Queue {
             sr.m5_install_end = Some(((sr.ta_item_prod, sr.fs_item_prod), rgen, shim::timer_ns()));
         }
     }
+
+    fn classic_compute_idle(&self, pipe: &ClassicCompPipe) -> bool {
+        // SAFETY: Both offsets lie within fw_scratch (CL_PIPE_SCRATCH_BYTES).
+        unsafe {
+            self.fw.classic_qstate_idle(
+                pipe.fw_scratch.cpu.add(CL_QSTATE_OFF),
+                pipe.fw_scratch.cpu.add(CL_USER_STAMP_OFF),
+                (pipe.submitted != 0).then_some(pipe.last_target),
+            )
+        }
+    }
+
+    /// Called only with the VM closed to new submissions. A signalled fence
+    /// alone cannot distinguish a successful drain from a reset.
+    pub(crate) fn idle_for_reclaim(&self) -> bool {
+        let Some(g) = self.inner.try_lock() else { return false };
+        if !self.fw.is_healthy() || self.fw.stopped()
+            || g.destroyed || g.closed != Closed::Open || g.kept_any()
+            || self.stamp_slot.in_flight() != 0 || self.render_stamp_slot.in_flight() != 0
+        {
+            return false;
+        }
+        if self.spec.is_classic() {
+            // The render pair belongs to the VM, even with multiple queues.
+            return g.classic_comp.as_ref().is_some_and(|pipe| self.classic_compute_idle(pipe));
+        }
+        g.sksm_compute.as_ref().is_none_or(|c| c.is_drained() && c.pool_settled())
+            && g.sksm_render.as_ref().is_none_or(|r| r.is_drained())
+            && g.sksm_siblings.iter().all(|s| {
+                s.slot.in_flight() == 0 && s.graph.is_drained() && s.graph.pool_settled()
+            })
+            && g.render_sibling.as_ref().is_none_or(|s| {
+                s.slot.in_flight() == 0 && s.graph.is_drained()
+            })
+    }
+
     pub(crate) fn kick(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         file: &kernel::drm::File<AuroraFile>, args: &uapi::drm_aurora_kick,
     ) -> Result {
+        let _resident = self.vm.enter_gpu(ddev.as_ref().as_ref())?;
         let mut pending = self.pending_kick.lock();
         let (mut outputs, mut out) = match pending.take() {
             Some(saved) if saved.matches(args) => (
@@ -7404,7 +7510,7 @@ impl Queue {
         let other_pair = 1 - rend_pair;
         let other_busy = self.render_busy(g, other_pair);
         let mut other_fs_kick = if other_busy { g.last_fs_kick[other_pair] } else { None };
-        let footprint = Footprint::of(cmd).filter(|_| g.render_live.is_some());
+        let footprint = g.render_live.as_ref().and_then(|_| Footprint::of_in_vm(cmd, &self.vm));
         let mut hazards = [None; RENDER_PAIRS_MAX];
         if let (Some(f), Some(live)) = (footprint.as_ref(), g.render_live.as_ref()) {
             if !render_covered(cmd) {
@@ -7484,6 +7590,7 @@ impl Queue {
         let (rec_gva, rec_cpu, bytes) = sr.records_in_use(bulk);
         let clear = layout.clear_range(is_m5, rslot, sr.targets.stride() as usize, bytes)
             .ok_or(ERANGE)?;
+        let render_meta = sr.targets.render_meta(rslot)?;
         let render_w = cmd.render.width_px.max(1);
         let render_h = cmd.render.height_px.max(1);
         if is_hal400 && !hal400::deflake_dims_valid(render_w, render_h) {
@@ -7632,7 +7739,17 @@ impl Queue {
         };
         let tpc_size = layout.tpc;
         let tpc_va = sr.tpc_in_use();
-        let gtp_va = sr.targets.geometry().gtp_va(tpc_va, has_gtp);
+        // Clustered tiling expects zeroed clustering metadata: give this render its slot's copy,
+        // zeroed as its record is, never one an earlier or still-running render of the target
+        // wrote. The render window (`render_depth`, the 32 slots) has retired the slot's
+        // previous render before this one is submitted.
+        if let Some((_, cpu)) = render_meta {
+            // SAFETY: `render_meta` checked the slot lies in the copies' kernel mapping.
+            // Publication orders the WC stores with the commands.
+            unsafe { core::ptr::write_bytes(cpu, 0, crate::target::META_SLOT_BYTES as usize) };
+        }
+        let gtp_va = sr.targets.geometry()
+            .gtp_va_with_meta(tpc_va, has_gtp, render_meta.map(|(gva, _)| gva));
         let (sgx_2104, sgx_210c) = self.fw.sgx_render_hw_ids();
         let rargs = SksmRenderArgs {
             pkt: &cmd.render,
@@ -8736,7 +8853,7 @@ impl Queue {
                         let layout = self.sksm_target_layout(cmd);
                         if g.sksm_render.is_none() { return Err(ENOMEM); }
                         if self.spec.render_pairs() > 1 {
-                            let footprint = Footprint::of(cmd).filter(|_| g.render_live.is_some());
+                            let footprint = g.render_live.as_ref().and_then(|_| Footprint::of_in_vm(cmd, &self.vm));
                             let prior = cross_pair_prior(cmd, footprint.is_some());
                             let join = prior.zip(footprint.as_ref())
                                 .and_then(|(after, f)| self.render_overlap(&g, f, None, after))
@@ -9684,6 +9801,16 @@ impl Queue {
             return Next::Idle;
         };
         if let Some(next) = self.close_for_open_client() { return next; }
+        let _resident = match self.vm.enter_gpu(reg.as_ref().as_ref()) {
+            Ok(lease) => lease,
+            Err(e) => {
+                // Repopulating shmem can fail under sustained pressure.
+                // Resolve deferred fences and leave the VM closed for the
+                // next explicit submission instead of spinning the worker.
+                self.cancel_backlog(e);
+                return Next::Idle;
+            }
+        };
         if let Some(next) = self.settle_restart() { return next; }
         let _pool_claim = self.claim_g17p_comp_pool();
         loop {
@@ -9877,6 +10004,12 @@ impl Queue {
         }
         let worker = self.inner.lock().worker.take();
         drop(worker);
+        // Replay slots are released and the worker is joined. An empty
+        // queue has no work that could justify restoring an idle VM.
+        if !self.inner.lock().kept_any() {
+            if self.spec.is_classic() { self.fw.classic_forget_waiter(self.id); }
+            return;
+        }
         let deadline = crate::fence::now_ns().saturating_add(1_000_000_000);
         loop {
             let left_ms = deadline.saturating_sub(crate::fence::now_ns()) / 1_000_000;
@@ -10473,7 +10606,7 @@ impl Queue {
                 .plan_growth_unlocked(&self.fw, &self.vm, layout).map_err(|r| r.err)?;
             if let Some(plan) = plan {
                 let alloc = plan.allocate(ddev, &self.fw, &self.vm).map_err(|r| r.err)?;
-                let mut discard_out = KVec::with_capacity(2, GFP_KERNEL)?;
+                let mut discard_out = KVec::with_capacity(3, GFP_KERNEL)?;
                 sr.targets.install_growth(alloc, None, &mut discard_out);
                 for obj in discard_out { obj.discard(&self.vm); }
             }
@@ -10755,7 +10888,7 @@ impl Queue {
                     return Err(r.err);
                 }
             };
-            let mut discard_out = KVec::with_capacity(2, GFP_KERNEL)?;
+            let mut discard_out = KVec::with_capacity(3, GFP_KERNEL)?;
             let leftover = {
                 let mut g = self.inner.lock();
                 let sr = match pair {
@@ -10877,10 +11010,7 @@ impl Queue {
         let mut made = PendingExtensions { vm: &self.vm, exts: KVec::new() };
         let mut added = KVec::new();
         let admitted = |bytes| {
-            ddev.registration_data_with(|reg| {
-                let limit = reg.ledger.device_limit();
-                limit == 0 || reg.ledger.device_used().saturating_add(bytes) <= limit - limit / 8
-            })
+            ddev.registration_data_with(|reg| reg.ledger.growth_fits(bytes))
         };
         let prepared = (|| -> Result {
             let count = want.div_ceil(TVB_EXTENSION_BLOCKS);
@@ -11205,14 +11335,7 @@ impl Queue {
             };
         }
         if let Some(mut pipe) = comp_pipe {
-            // SAFETY: offsets lie within `fw_scratch` (`CL_PIPE_SCRATCH_BYTES` = 0x5000).
-            let drained = unsafe {
-                self.fw.classic_qstate_idle(
-                    pipe.fw_scratch.cpu.add(CL_QSTATE_OFF),
-                    pipe.fw_scratch.cpu.add(CL_USER_STAMP_OFF),
-                    (pipe.submitted != 0).then_some(pipe.last_target),
-                )
-            };
+            let drained = self.classic_compute_idle(&pipe);
             pipe.stamp_base = self.stamp_slot.current_stamp();
             if drained {
                 self.fw.finish_slot(self.event_id);
@@ -11373,7 +11496,7 @@ mod render_overlap_tests {
         assert!(live.resize(64, None, GFP_KERNEL).is_ok());
         let mut ranges = ring::Attachments { ranges: [(0, 0); ring::MAX_ATTACHMENTS], count: 1 };
         ranges.ranges[0] = (0x1000, 0x2000);
-        let footprint = Footprint { ranges, whole: false };
+        let footprint = Footprint { ranges, whole: false, objects: crate::vm::ObjectSpans::empty() };
         let kick = (7, 105);
         live[33] = Some(LiveRender { stamp: 33, seq: 33, ord: 33, fs_kick: kick, footprint });
         let lookup = |pairs, retired, pair, after| {

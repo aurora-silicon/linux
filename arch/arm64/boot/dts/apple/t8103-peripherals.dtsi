@@ -488,7 +488,6 @@
 		interrupt-names = "send-empty", "send-not-empty", "recv-empty", "recv-not-empty";
 	};
 
-	/* Keep disabled until qualified on live T8103: apple-spmi clears IRQ masks on probe. */
 	nub_spmi1: spmi@23d0e1300 {
 		compatible = "apple,t8103-spmi", "apple,spmi";
 		reg = <0x2 0x3d0e1300 0x0 0x100>,
@@ -501,7 +500,7 @@
 		#size-cells = <0>;
 		interrupt-controller;
 		#interrupt-cells = <2>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	/* Keep disabled: debug UART ownership hazard. */
@@ -781,16 +780,15 @@
 };
 
 &nub_spmi1 {
-	/* Keep disabled until apple,spmi-nvmem bounds are validated on T8103. */
 	simetra: pmic@f {
 		compatible = "apple,simetra-pmic", "apple,spmi-nvmem";
 		reg = <0xf SPMI_USID>;
-		status = "disabled";
+		read-only;
+		status = "okay";
 	};
 };
 
 &{/soc} {
-	/* Keep disabled: unbacked interrupt-controller referenced by pmic1. */
 	primary_spmi_monitor: spmi-monitor@23d0d8e00 {
 		compatible = "apple,t8103-spmi-monitor", "apple,spmi-monitor";
 		reg = <0x2 0x3d0d8e00 0x0 0x100>,
@@ -801,7 +799,7 @@
 		interrupt-controller;
 		#interrupt-cells = <2>;
 		#address-cells = <0>;
-		status = "disabled";
+		status = "okay";
 	};
 };
 
@@ -851,11 +849,6 @@
 		apple,pmgr = <&pmgr>;
 		status = "okay";
 	};
-};
-
-&pmic1 {
-	interrupt-parent = <&primary_spmi_monitor>;
-	interrupts = <2 IRQ_TYPE_NONE>;
 };
 
 &usb4_0_pcie_tunnel {

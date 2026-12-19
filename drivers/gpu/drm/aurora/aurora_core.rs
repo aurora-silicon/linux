@@ -852,7 +852,7 @@ mod tests {
         for (start, pgs, prot) in [(0, 4, c_rw), (6, 2, VM_RW), (10, 2, c_ro)] {
             pt.write_user(base + start * PG, pgs * PG, prot, |i| phys(start + i as u64));
             maps.insert(base + start * PG, vm::VmMapping {
-                size: pgs * PG, bo_offset: 0, prot, single_page: false, _bo: None,
+                size: pgs * PG, bo_offset: 0, prot, single_page: false, evicted: false, _bo: None,
             });
         }
         eqs!(maps.count_overlapping_cached(base + 5 * PG, 4 * PG) => (1, false),
@@ -964,13 +964,13 @@ mod tests {
     fn test_vm_mapping_trim_and_split() {
         const PG: u64 = 0x4000;
         let mk = |size, bo_offset, single_page| vm::VmMapping {
-            size, bo_offset, prot: VM_RW, single_page, _bo: None,
+            size, bo_offset, prot: VM_RW, single_page, evicted: false, _bo: None,
         };
         let span = |m: Option<(u64, &vm::VmMapping)>| m.map(|(s, m)| (s, m.size, m.bo_offset));
         let mut maps = vm::Mappings::new();
         let mut dead: KVVec<kernel::sync::aref::ARef<gem::AuroraBo>> = KVVec::new();
         ok!(maps.reserve(8, GFP_KERNEL));
-        maps.insert(4 * PG, mk(16 * PG, 0, false));
+        maps.insert(4 * PG, vm::VmMapping { evicted: true, ..mk(16 * PG, 0, false) });
         maps.insert(24 * PG, mk(8 * PG, 0, false));
         eqs!(span(maps.find(4 * PG)) => Some((4 * PG, 16 * PG, 0)),
             span(maps.find(20 * PG - 8)) => Some((4 * PG, 16 * PG, 0)),
@@ -979,6 +979,8 @@ mod tests {
             maps.find(32 * PG).is_none(), !maps.clear(36 * PG, 4 * PG, &mut dead));
         eqs!(maps.count_overlapping(8 * PG, 4 * PG) => 1);
         checks!(maps.clear(8 * PG, 4 * PG, &mut dead));
+        checks!(ok!(maps.find(4 * PG)).1.evicted, ok!(maps.find(12 * PG)).1.evicted,
+            !ok!(maps.find(24 * PG)).1.evicted);
         eqs!(span(maps.find(4 * PG)) => Some((4 * PG, 4 * PG, 0)),
             span(maps.find(12 * PG)) => Some((12 * PG, 8 * PG, 8 * PG)),
             maps.count_overlapping(12 * PG, 16 * PG) => 2);
@@ -1013,7 +1015,7 @@ mod tests {
             if xorshift64(&mut seed, 3) != 0 {
                 let bo_offset = xorshift64(&mut seed, 64) * PG;
                 maps.insert(va, vm::VmMapping {
-                    size, bo_offset, prot: id, single_page: false, _bo: None,
+                    size, bo_offset, prot: id, single_page: false, evicted: false, _bo: None,
                 });
                 for p in first..first + len {
                     *ok!(model.get_mut(p as usize)) = Some((id, bo_offset + (p - first) * PG));
@@ -2395,6 +2397,22 @@ mod tests {
         let _ = s3.on_publish(T0);
         let _ = s3.on_drain(T0 + 5_000_000);
         eqs!(s3.on_publish(T0 + 5_000_000 + IDLE_RST) => Some(A::Clear));
+
+        // High-duty partial window (>= 800 permille over >= LONG_NS) lifts immediately to 1000
+        // even with brief drain gaps that prevent a single unbroken LONG_NS run (SKSM/G18 #5366).
+        let mut s4 = ClpcBusyShare::new();
+        eqs!(s4.on_publish(T0) => None);
+        eqs!(s4.on_drain(T0 + 20_000_000) => None);
+        eqs!(s4.on_publish(T0 + 110_000_000) => None);
+        eqs!(s4.on_drain(T0 + 120_000_000) => None);
+        eqs!(s4.on_service(T0 + WIN, false) => Some(A::Set(150)));
+        let t1 = T0 + WIN + 1_000_000;
+        eqs!(s4.on_publish(t1) => None);
+        eqs!(s4.on_drain(t1 + 25_000_000) => None);
+        eqs!(s4.on_publish(t1 + 27_000_000) => None);
+        eqs!(s4.on_service(t1 + LONG_NS, true) => Some(A::Set(1000)));
+        s4.clear_active();
+        eqs!(s4.next_check(t1 + LONG_NS) => None);
     }
 
     #[test]
@@ -3920,6 +3938,110 @@ mod tests {
             act(false, false, true, 1) => A::Kick, act(false, false, false, 1) => A::Done);
     }
 
+    #[test] fn test_private_residency_gate() {
+        let gate = vm::Residency::new();
+        let lease = ok!(gate.enter(|| Err(EINVAL)));
+        checks!(gate.close_idle().is_none());
+        drop(lease);
+        eqs!(gate.close_idle() => Some(true), gate.close_idle() => Some(false));
+        checks!(gate.closed());
+        eqs!(gate.enter(|| Err(ENOMEM)).err() => Some(ENOMEM));
+        checks!(gate.closed());
+        eqs!(gate.close_idle() => Some(false));
+        let retry = ok!(gate.enter(|| {
+            checks!(gate.close_idle().is_none());
+            gate.reopen();
+            Ok(())
+        }));
+        checks!(!gate.closed(), gate.close_idle().is_none());
+        drop(retry);
+        eqs!(gate.close_idle() => Some(true));
+    }
+
+    #[test]
+    fn test_private_idle_aliases() {
+        const PG: u64 = 0x4000;
+        let (base, data, scratch) = (0x1_0000_0000u64, 0x4000_0000u64, 0x8000_0000u64);
+        let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
+        let mut maps = vm::Mappings::new();
+        ok!(maps.reserve(3, GFP_KERNEL));
+        ok!(pt.prepare(base, 3 * PG));
+        for (n, prot) in [(0, VM_RW | VM_CA), (1, VM_RO), (2, VM_RW)] {
+            let va = base + n * PG;
+            pt.write_user(va, PG, prot, |_| data);
+            maps.insert(va, vm::VmMapping {
+                size: PG, bo_offset: n * PG, prot, single_page: false, evicted: false, _bo: None,
+            });
+        }
+        let flushes = core::cell::Cell::new(0);
+        let flush = || flushes.set(flushes.get() + 1);
+        maps.displace(&mut pt, scratch, |m| m.bo_offset < 2 * PG, flush);
+        let sink = uat::encode_user_pte(scratch, VM_RW);
+        eqs!(flushes.get() => 3, pt.lookup(base) => sink, pt.lookup(base + PG) => sink,
+            pt.lookup(base + 2 * PG) => uat::encode_user_pte(data, VM_RW),
+            ok!(maps.find(base)).1.prot => VM_RW | VM_CA,
+            ok!(maps.find(base + PG)).1.prot => VM_RO);
+        checks!(ok!(maps.find(base)).1.evicted, !ok!(maps.find(base + 2 * PG)).1.evicted);
+        // A failed backing release can be retried without touching scratch.
+        maps.displace(&mut pt, scratch + PG, |m| m.bo_offset < 2 * PG, flush);
+        eqs!(flushes.get() => 3);
+        maps.displace(&mut pt, scratch + PG, |m| m.bo_offset == 2 * PG, flush);
+        eqs!(flushes.get() => 5, pt.lookup(base) => sink,
+            pt.lookup(base + 2 * PG) => uat::encode_user_pte(scratch + PG, VM_RW));
+        pt.unmap_range(base, 3 * PG);
+        free_pt(&mut pt);
+    }
+
+    #[test] fn test_private_memory_headroom() {
+        let gib = 1u64 << 30;
+        let ledger = gem::Ledger::new(67 * gib, 50 * gib).with_private_heap(100 * gib);
+        checks!(ledger.fits(gib, || 0), !ledger.fits(51 * gib, || 52 * gib),
+            ledger.fits(51 * gib, || 55 * gib));
+    }
+
+    #[test] fn test_private_memory_budget() {
+        use kernel::sync::Arc;
+        let ledger = ok!(Arc::new(gem::Ledger::new(67, 50).with_private_heap(104), GFP_KERNEL));
+        let a = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
+        let b = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
+        let pinned = ok!(gem::MemReservation::user_pinned(&ledger, 50, &a));
+        let private = ok!(gem::MemReservation::private(&ledger, 38, &a, 1));
+        eqs!(ledger.capacity => 91, ledger.client_capacity() => 88,
+            a.bytes() => (88, 50), a.unreclaimable() => 50,
+            gem::MemReservation::private(&ledger, 1, &a, 1).err() => Some(ENOMEM));
+        private.update_held(30);
+        // Fixed growth is still bounded by 67 - 67/8 even with private room.
+        checks!(!ledger.pressed(), ledger.growth_fits(9), !ledger.growth_fits(10));
+        private.update_held(38);
+        checks!(!ledger.pressed(), ledger.growth_fits(3), !ledger.growth_fits(4));
+        eqs!(ledger.device_used() => 88, a.bytes() => (88, 88));
+        private.update_held(0);
+        // Evicting A preserves its commitment and B's headroom.
+        let other = ok!(gem::MemReservation::user_pinned(&ledger, 3, &b));
+        eqs!(gem::MemReservation::private(&ledger, 1, &b, 2).err() => Some(ENOMEM),
+            gem::MemReservation::user(&ledger, 1, &b).err() => Some(ENOMEM),
+            b.bytes() => (3, 3), b.unreclaimable() => 3);
+        drop(other);
+        private.update_held(4);
+        eqs!(ledger.device_used() => 54, a.bytes() => (88, 54));
+        drop((private, pinned));
+        eqs!(a.bytes() => (0, 0), ledger.device_used() => 0);
+        let all_private = ok!(gem::MemReservation::private(&ledger, 88, &b, 2));
+        eqs!(gem::MemReservation::user(&ledger, 1, &b).err() => Some(ENOMEM),
+            b.unreclaimable() => 0, b.bytes() => (88, 0));
+        drop(ok!(gem::MemReservation::private(&ledger, 3, &a, 1)));
+        all_private.update_held(88);
+        let kernel = gem::MemReservation::kernel(&ledger, 2);
+        checks!(!ledger.pressed(), ledger.growth_fits(1), !ledger.growth_fits(2));
+        drop((kernel, all_private));
+    }
+
+    #[test] fn test_private_heap_protocols() {
+        for spec in chip::CHIPS.iter() {
+            eqs!(spec.private_heap() => !spec.is_tier3() && !spec.is_hal400());
+        }
+    }
+
     #[test] fn test_mem_ledger_unreclaimable() {
         use kernel::sync::Arc;
         let page = 1u64 << 14;
@@ -4529,6 +4651,27 @@ mod tests {
             step(&[dirty(TRIM), clean(9000)], true) => Scrub(0),
             step(&[clean(0), clean(9000), dirty(REINIT)], true) => Scrub(2),
             step(&[dirty(REINIT - ms(1)), clean(0), clean(4999)], true) => Wait(Some(ms(1))));
+    }
+
+    #[test] fn test_classic_reclaim_shared_render_pair() {
+        let prep = ok!(KBox::pin_init(kernel::new_mutex!(()), GFP_KERNEL));
+        let slot = ok!(KBox::pin_init(kernel::new_mutex!(None::<(bool, bool)>), GFP_KERNEL));
+        let drained = || vm::classic_render_drained(&prep, &slot, |&(ta, fs)| ta && fs);
+        checks!(drained());
+        for state in [(true, false), (false, true), (true, true)] {
+            *slot.lock() = Some(state);
+            eqs!(drained() => state.0 && state.1);
+        }
+        let pair = slot.lock();
+        checks!(!drained());
+        drop(pair);
+        // Last queue dropped its count and took the pipe, but has not yet
+        // published whether it needed to quarantine the VM.
+        let guard = prep.lock();
+        *slot.lock() = None;
+        checks!(!drained());
+        drop(guard);
+        checks!(drained());
     }
 
     #[test] fn test_classic_kick_during_preparation() {
@@ -6376,7 +6519,30 @@ mod tests {
                 0x10_02f0_4000, 0x10_02f0_8000, 0x10_02f0_c000, 0x10_02f1_0000,
             ],
             g17p.gtp_va(0x10_0250_0000, false) => [0x10_0250_0000, 0, 0, 0, 0, 0, 0, 0],
+            // T6041: a render's own metadata copy takes gtp[4..8], at their offsets from gtp[4].
+            m5.gtp_va_with_meta(0x10_0250_0000, true, Some(0x10_4200_0000)) => [
+                0x10_0250_0000, 0x10_0270_0000, 0x10_02f0_0000, 0,
+                0x10_4200_0000, 0x10_4200_4000, 0x10_4200_8000, 0x10_4200_c000,
+            ],
+            m5.gtp_va_with_meta(0x10_0250_0000, true, None) => m5.gtp_va(0x10_0250_0000, true),
+            g17p.gtp_va_with_meta(0x10_0250_0000, false, Some(0x10_4200_0000))
+                => g17p.gtp_va(0x10_0250_0000, false),
+            // The copy runs from gtp[4] to the end of the shared object's tail.
+            crate::target::META_SLOT_BYTES => m5.bytes(true) - m5.gtp_va(0, true)[4],
         );
+        {
+            use crate::target::SksmTargets;
+            let (copies, shared, m5_targets) = (
+                SksmTargets::new(false, true, true), SksmTargets::new(false, true, false),
+                SksmTargets::new(true, true, true),
+            );
+            // A T6041 graph allocates its copies before its first render; others never do.
+            checks!(
+                !copies.holds(&swap), shared.holds(&swap), m5_targets.holds(&swap),
+                copies.render_meta(0).is_err(), matches!(shared.render_meta(0), Ok(None)),
+                matches!(m5_targets.render_meta(0), Ok(None)),
+            );
+        }
         checks!(
             m5.holds(&swap, true), g17p.holds(&swap, false),
             uhd.record > DEFAULT_RECORD_STRIDE, !m5.holds(&max, true),
@@ -11098,6 +11264,44 @@ mod tests {
         assert!(det.wanted(last_now));
         assert!(det.wanted(last_now + fw::FeedDetector::FEED_LINGER_NS - 1));
         assert!(!det.wanted(last_now + fw::FeedDetector::FEED_LINGER_NS));
+    }
+
+    #[test]
+    fn test_footprint_same_vm_aliases_and_overflow() {
+        let att = |start: u64, end: u64| {
+            let mut a = ring::Attachments { ranges: [(0, 0); ring::MAX_ATTACHMENTS], count: 1 };
+            a.ranges[0] = (start, end);
+            a
+        };
+
+        let mut obj_a = vm::ObjectSpans::empty();
+        obj_a.push(0x100, 0, 0x1000);
+        let fa = queue::Footprint::with_objects(att(0x1_0000, 0x1_1000), obj_a);
+
+        let mut obj_disjoint_off = vm::ObjectSpans::empty();
+        obj_disjoint_off.push(0x100, 0x1000, 0x2000);
+        let fb = queue::Footprint::with_objects(att(0x8_0000, 0x8_1000), obj_disjoint_off);
+        assert!(!fa.overlaps(&fb) && !fb.overlaps(&fa));
+
+        let mut obj_alias = vm::ObjectSpans::empty();
+        obj_alias.push(0x100, 0x0fff, 0x1fff);
+        let fc = queue::Footprint::with_objects(att(0x9_0000, 0x9_1000), obj_alias);
+        assert!(fa.overlaps(&fc) && fc.overlaps(&fa));
+
+        let mut full = vm::ObjectSpans::empty();
+        for i in 1..=(vm::MAX_FOOTPRINT_OBJECTS + 1) {
+            full.push(i * 0x100, 0, 0x1000);
+        }
+        assert!(full.overflow);
+        let f_full = queue::Footprint::with_objects(att(0x10_0000, 0x10_1000), full);
+        let mut omitted = vm::ObjectSpans::empty();
+        omitted.push((vm::MAX_FOOTPRINT_OBJECTS + 1) * 0x100, 0, 0x1000);
+        let f_omitted = queue::Footprint::with_objects(att(0x20_0000, 0x20_1000), omitted);
+        assert!(f_full.overlaps(&f_omitted) && f_omitted.overlaps(&f_full));
+
+        let f_unbacked =
+            queue::Footprint::with_objects(att(0x30_0000, 0x30_1000), vm::ObjectSpans::empty());
+        assert!(!f_full.overlaps(&f_unbacked) && !f_unbacked.overlaps(&f_full));
     }
 
     #[test]

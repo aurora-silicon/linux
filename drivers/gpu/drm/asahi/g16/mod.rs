@@ -993,7 +993,9 @@ impl Firmware {
                 render_uma_pool,
                 pb_record_pool,
                 compute_layout,
+                cfg.supports_render_scs,
                 cfg.wide_render_scs(),
+                cfg.render_seeds,
                 cluster_meta_size,
             );
             let graph = graph::Graphs::finish(dev, graph_session, &private_factory)?;
