@@ -1680,10 +1680,10 @@ static void ptmon_cpu_suspend_exit(void)
 	ptmon_record_wake_status(cpu, "boot-cpu resume");
 }
 
-void apple_gl2_ptmon_log_resume_summary(void)
+void apple_gl2_ptmon_log_resume_summary(const struct cpumask *awake)
 {
 	const struct gl2_pt_diag_view *dv = ptmon_diag_view;
-	unsigned int cpu, ok = 0, failed = 0;
+	unsigned int cpu, ok = 0, failed = 0, offline = 0;
 
 	if (!apple_gl2_ptmon_active())
 		return;
@@ -1691,6 +1691,11 @@ void apple_gl2_ptmon_log_resume_summary(void)
 	for_each_present_cpu(cpu) {
 		u64 reset_status = 0;
 
+		if (!cpumask_test_cpu(cpu, awake)) {
+			if (!cpu_online(cpu))
+				offline++;
+			continue;
+		}
 		if (cpu >= GL2_PT_MAX_CPUS)
 			continue;
 		if (apple_gl2_ptmon_has_reset_diag() &&
@@ -1713,7 +1718,10 @@ void apple_gl2_ptmon_log_resume_summary(void)
 		}
 	}
 
-	if (!failed)
+	if (!cpumask_equal(awake, cpu_present_mask))
+		pr_info("resume: %u CPUs re-armed cleanly, %u failed, %u stayed offline (boot wakes=%llu)\n",
+			ok, failed, offline, ptmon_sleep_stats[0].wakes);
+	else if (!failed)
 		pr_info("resume: all %u present CPUs re-armed cleanly (boot wakes=%llu)\n",
 			ok, ptmon_sleep_stats[0].wakes);
 }

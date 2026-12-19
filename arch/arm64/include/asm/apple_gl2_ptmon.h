@@ -955,7 +955,7 @@ int apple_gl2_ptmon_set_cpu_start(unsigned int cpu,
 				  const struct gl2_pt_cpu_start_req *req);
 void apple_gl2_ptmon_read_sleep_stats(unsigned int cpu,
 				      struct apple_gl2_ptmon_sleep_stats *out);
-void apple_gl2_ptmon_log_resume_summary(void);
+void apple_gl2_ptmon_log_resume_summary(const struct cpumask *awake);
 int apple_gl2_ptmon_set_power_ops(const struct spin_table_power_ops *ops);
 int apple_gl2_ptmon_hold_parked(void);
 void apple_gl2_ptmon_unhold_parked(void);
@@ -994,7 +994,7 @@ static inline void apple_gl2_ptmon_read_sleep_stats(unsigned int cpu,
 		*out = (struct apple_gl2_ptmon_sleep_stats){};
 }
 
-static inline void apple_gl2_ptmon_log_resume_summary(void)
+static inline void apple_gl2_ptmon_log_resume_summary(const struct cpumask *awake)
 {
 }
 

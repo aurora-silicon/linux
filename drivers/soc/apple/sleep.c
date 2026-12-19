@@ -8768,7 +8768,7 @@ static void apple_sleep_end(void)
 		apple_sleep_wdt_end(apple_sleep->wdt);
 	}
 	if (pm_suspend_via_firmware() && apple_sleep->ptmon_s2r)
-		apple_gl2_ptmon_log_resume_summary();
+		apple_gl2_ptmon_log_resume_summary(&sleep_cpus_awake);
 }
 
 /*
