@@ -3,7 +3,7 @@
 //! Aurora GEM shmem buffer objects, accurate memory accounting (fixing
 //! internal-BO underflow), userptr pinning, and RO mmap ACL enforcement.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel::bindings;
 use kernel::drm::gem::{self, shmem, BaseObject, IntoGEMObject};
 use kernel::mm::{Mm, RssCounter};
@@ -21,6 +21,7 @@ use crate::shim::{self, UserptrPin};
 pub(crate) struct FileMem {
     total: AtomicU64,
     resident: AtomicU64,
+    purgeable: AtomicU64,
     /// Objects without a revocable private shmem mapping.
     unreclaimable: AtomicU64,
     memcg: shim::MemCgroup,
@@ -35,6 +36,7 @@ impl FileMem {
         Self {
             total: AtomicU64::new(0),
             resident: AtomicU64::new(0),
+            purgeable: AtomicU64::new(0),
             unreclaimable: AtomicU64::new(0),
             memcg: shim::MemCgroup::current(),
             mm,
@@ -46,6 +48,7 @@ impl FileMem {
         Self {
             total: AtomicU64::new(0),
             resident: AtomicU64::new(0),
+            purgeable: AtomicU64::new(0),
             unreclaimable: AtomicU64::new(0),
             memcg: shim::MemCgroup::current(),
             mm,
@@ -70,6 +73,11 @@ impl FileMem {
             self.total.load(Ordering::Relaxed),
             self.resident.load(Ordering::Relaxed),
         )
+    }
+
+    /// Resident bytes currently marked purgeable (`DONTNEED`).
+    pub(crate) fn purgeable(&self) -> u64 {
+        self.purgeable.load(Ordering::Relaxed)
     }
 }
 
@@ -292,6 +300,9 @@ pub(crate) struct MemReservation {
     resident: AtomicU64,
     /// Whether `pages_changed` tracks this reservation's resident pages in `MM_SHMEMPAGES`.
     rss_tracked: bool,
+    advised_dontneed: AtomicBool,
+    purged: AtomicBool,
+    counted_purgeable: AtomicU64,
 }
 
 fn update_rss(mm: Option<&Mm>, old_bytes: u64, new_bytes: u64) {
@@ -318,6 +329,9 @@ impl MemReservation {
             file: None,
             resident: AtomicU64::new(0),
             rss_tracked: false,
+            advised_dontneed: AtomicBool::new(false),
+            purged: AtomicBool::new(false),
+            counted_purgeable: AtomicU64::new(0),
         }
     }
 
@@ -362,6 +376,9 @@ impl MemReservation {
             file: Some(file.clone()),
             resident: AtomicU64::new(0),
             rss_tracked,
+            advised_dontneed: AtomicBool::new(false),
+            purged: AtomicBool::new(false),
+            counted_purgeable: AtomicU64::new(0),
         })
     }
 
@@ -379,7 +396,40 @@ impl MemReservation {
             file: Some(file.clone()),
             resident: AtomicU64::new(0),
             rss_tracked: true,
+            advised_dontneed: AtomicBool::new(false),
+            purged: AtomicBool::new(false),
+            counted_purgeable: AtomicU64::new(0),
         })
+    }
+
+    /// Synchronize this reservation's contribution to `file.purgeable`.
+    /// Callers must serialize with `dma_resv` (or run during `Drop`).
+    fn sync_purgeable_locked(&self) {
+        let Some(f) = self.file.as_ref() else { return };
+        let target = if self.advised_dontneed.load(Ordering::Relaxed)
+            && !self.purged.load(Ordering::Relaxed)
+        {
+            self.resident.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        let old = self.counted_purgeable.swap(target, Ordering::Relaxed);
+        if target > old {
+            f.purgeable.fetch_add(target - old, Ordering::Relaxed);
+        } else if target < old {
+            sub(&f.purgeable, old - target);
+        }
+    }
+
+    /// Record the current `shmem->madv` value under the object's `dma_resv` lock.
+    pub(crate) fn set_madv_locked(&self, madv: i32) {
+        if madv < 0 {
+            self.purged.store(true, Ordering::Release);
+            self.advised_dontneed.store(false, Ordering::Release);
+        } else {
+            self.advised_dontneed.store(madv > 0, Ordering::Release);
+        }
+        self.sync_purgeable_locked();
     }
 
     /// Called under the shmem reservation for both SG backing and individual CPU faults.
@@ -416,6 +466,7 @@ impl MemReservation {
             }
             _ => {}
         }
+        self.sync_purgeable_locked();
     }
 
     /// A user object whose pages are pinned immediately (e.g. userptr or VM status/PT pages).
@@ -440,6 +491,9 @@ impl MemReservation {
             file: None,
             resident: AtomicU64::new(0),
             rss_tracked: false,
+            advised_dontneed: AtomicBool::new(false),
+            purged: AtomicBool::new(false),
+            counted_purgeable: AtomicU64::new(0),
         }
     }
 }
@@ -600,6 +654,91 @@ impl AuroraGemData {
     pub(crate) fn resident_bytes(&self) -> u64 {
         self.reservation.resident.load(Ordering::Relaxed)
     }
+
+    pub(crate) fn purge_candidate(&self, uid: u64) -> bool {
+        self.reclaimable(uid)
+            && self.reservation.advised_dontneed.load(Ordering::Acquire)
+            && !self.reservation.purged.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_purged(&self) -> bool {
+        self.reservation.purged.load(Ordering::Acquire)
+    }
+}
+
+/// Purge advice for a VM-private, non-exportable shmem object. Returns 1 if
+/// the backing contents are retained, 0 if they were already purged.
+pub(crate) fn madvise(bo: &AuroraBo, dontneed: bool) -> Result<u32> {
+    if !matches!(bo.reservation.charge, Charge::Private(_))
+        || bo.exportable
+        || bo.userptr.is_some()
+    {
+        return Err(EINVAL);
+    }
+    let retained = bo.madvise(i32::from(dontneed));
+    // SAFETY: The referenced GEM object owns this reservation for its full lifetime.
+    let resv = unsafe { (*bo.as_raw()).resv };
+    // SAFETY: No other reservation is held. Sync our fast-path hint and fdinfo
+    // purgeable counter with the authoritative `shmem->madv` under `dma_resv`.
+    if unsafe { bindings::dma_resv_lock(resv, core::ptr::null_mut()) } == 0 {
+        // SAFETY: Reservation lock is held above.
+        let madv = unsafe { bo.madv_locked() };
+        bo.reservation.set_madv_locked(madv);
+        // SAFETY: Acquired above.
+        unsafe { bindings::dma_resv_unlock(resv) };
+    }
+    Ok(u32::from(retained))
+}
+
+pub(crate) enum PurgeOutcome {
+    Busy,
+    DisplacedNotPurged,
+}
+
+/// Purge a VM-private DONTNEED object while holding its DMA reservation lock
+/// across both GPU PTE displacement and `purge_locked()`, serializing against
+/// concurrent `GEM_MADVISE(WILLNEED)`.
+///
+/// # Safety
+///
+/// The caller holds the owning VM's lock so no other task can bind or restore
+/// this private object, and `displace` invalidates every GPU alias of `bo`.
+pub(crate) unsafe fn purge_advised(
+    bo: &AuroraBo,
+    displace: impl FnOnce(),
+) -> core::result::Result<u64, PurgeOutcome> {
+    // SAFETY: The referenced GEM object owns this reservation for its full lifetime.
+    let resv = unsafe { (*bo.as_raw()).resv };
+    // SAFETY: Non-blocking trylock; VM lock -> dma_resv is the canonical lock order.
+    if !unsafe { bindings::dma_resv_trylock(resv) } {
+        return Err(PurgeOutcome::Busy);
+    }
+    // SAFETY: Reservation lock is held above.
+    let madv = unsafe { bo.madv_locked() };
+    let bytes = bo.reservation.resident.load(Ordering::Relaxed);
+    // SAFETY: Reservation lock is held above.
+    let releasable = unsafe { bo.unleased_pages_releasable_locked() };
+    if madv <= 0 || bytes == 0 || !releasable {
+        bo.reservation.set_madv_locked(madv);
+        // SAFETY: Acquired above.
+        unsafe { bindings::dma_resv_unlock(resv) };
+        return Err(PurgeOutcome::Busy);
+    }
+    displace();
+    // SAFETY: Reservation lock is held, all GPU aliases were invalidated by `displace`,
+    // and the owning VM lock excludes new bindings or restores.
+    let res = unsafe { bo.purge_locked() };
+    let outcome = if res.is_ok() {
+        bo.reservation.set_madv_locked(-1);
+        Ok(bytes)
+    } else {
+        // SAFETY: Reservation lock is held above.
+        bo.reservation.set_madv_locked(unsafe { bo.madv_locked() });
+        Err(PurgeOutcome::DisplacedNotPurged)
+    };
+    // SAFETY: Acquired above.
+    unsafe { bindings::dma_resv_unlock(resv) };
+    outcome
 }
 
 /// Non-blocking check that `bo`'s pages can be released (no active SG lease, vmap, or pin).
@@ -831,6 +970,10 @@ pub(crate) fn bo_pages<'a>(
             count,
             _lease: None,
         });
+    }
+
+    if bo.is_purged() {
+        return Err(EINVAL);
     }
 
     // A restore can use its own populated shmem, which MemAvailable does

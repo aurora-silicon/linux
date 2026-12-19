@@ -1223,6 +1223,8 @@ impl Residency {
 
     pub(crate) fn closed(&self) -> bool { self.0.load(Ordering::Acquire) & RESTORE != 0 }
 
+    pub(crate) fn note_evicted(&self) { self.0.fetch_or(RESTORE, Ordering::Release); }
+
     pub(crate) fn reopen(&self) { self.0.fetch_and(!RESTORE, Ordering::Release); }
 
     pub(crate) fn enter(&self, slow: impl FnOnce() -> Result) -> Result<GpuLease<'_>> {
@@ -1506,6 +1508,9 @@ impl Vm {
             for (&va, m) in mappings.tree.iter_mut() {
                 if !m.evicted { continue; }
                 let bo = m._bo.as_ref().ok_or(EIO)?;
+                /* Purged DONTNEED objects have no contents to restore; keep them
+                 * displaced on scratch until userspace unbinds them. */
+                if bo.is_purged() { continue; }
                 let pages = bo.restore(|| {
                     gem::bo_pages(bo, dev, m.bo_offset, m.size, m.single_page)
                 })?;
@@ -1529,6 +1534,89 @@ impl Vm {
         Ok(Some(lease))
     }
 
+    /// Discard the backing of private BOs userspace advised DONTNEED in this VM,
+    /// even while the VM is active. Userspace guarantees no pending or future GPU
+    /// references to a DONTNEED object until WILLNEED reports it retained.
+    pub(crate) fn purge_advised_pages(&self, target: u64) -> u64 {
+        if target == 0
+            || self.is_faulted()
+            || self.user_released.load(Ordering::Acquire)
+            || self.quarantined.load(Ordering::Acquire)
+        {
+            return 0;
+        }
+        let Some(mut inner) = self.inner.try_lock() else { return 0 };
+        let VmInner { pt, mappings, binding, .. } = &mut *inner;
+        let asid = binding.asid();
+        let mut freed = 0u64;
+        let mut skipped: [*const AuroraBo; 8] = [core::ptr::null(); 8];
+        let mut skipped_len = 0usize;
+        for _ in 0..64 {
+            if freed >= target {
+                break;
+            }
+            let Some(bo) = mappings
+                .tree
+                .iter()
+                .filter_map(|(_, m)| {
+                    let bo = m._bo.as_ref()?;
+                    let ptr: *const AuroraBo = &**bo;
+                    if skipped[..skipped_len].contains(&ptr) {
+                        return None;
+                    }
+                    (!m.evicted && bo.purge_candidate(self.uid)).then_some(bo)
+                })
+                .max_by_key(|bo| bo.size())
+                .cloned()
+            else {
+                break;
+            };
+            // SAFETY: `self.inner` excludes bind/restore on this private VM;
+            // `gem::purge_advised` holds `dma_resv_trylock` across both GPU PTE
+            // displacement and `purge_locked()`.
+            let res = unsafe {
+                gem::purge_advised(&bo, || {
+                    mappings.displace(
+                        pt,
+                        self.scratch_page_dma,
+                        |m| m._bo.as_ref().is_some_and(|b| core::ptr::eq(&**b, &*bo)),
+                        || {
+                            if asid != 0 {
+                                self.tlbi_bound(asid);
+                            } else {
+                                shim::dsb_sy();
+                            }
+                        },
+                    );
+                })
+            };
+            match res {
+                Ok(n) => {
+                    freed = freed.saturating_add(n);
+                }
+                Err(gem::PurgeOutcome::Busy) => {
+                    if skipped_len < skipped.len() {
+                        skipped[skipped_len] = &*bo;
+                        skipped_len += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Err(gem::PurgeOutcome::DisplacedNotPurged) => {
+                    self.residency.note_evicted();
+                    if skipped_len < skipped.len() {
+                        skipped[skipped_len] = &*bo;
+                        skipped_len += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        self.ledger.reclaimed.fetch_add(freed, Ordering::Relaxed);
+        freed
+    }
+
     fn idle_reclaim_eligible(&self, drained: impl FnOnce(u32) -> bool) -> bool {
         let attached = self.active_queues.load(Ordering::Acquire);
         // Ignore gaps between adjacent frames or inference submissions.
@@ -1548,22 +1636,29 @@ impl Vm {
             && !self.quarantined.load(Ordering::Acquire)
     }
 
-    /// Count reclaimable pages on this VM for the OS shrinker without allocating or blocking.
+    /// Count reclaimable pages on this VM for the OS shrinker without allocating or blocking:
+    /// DONTNEED objects on any healthy VM plus idle private objects on idle VMs.
     pub(crate) fn reclaim_idle_count(
         &self,
         min_bytes: usize,
         drained: impl FnOnce(u32) -> bool,
     ) -> u64 {
-        let Some(inner) = self.inner.try_lock() else { return 0 };
-        if !self.idle_reclaim_eligible(drained) {
+        if self.is_faulted()
+            || self.user_released.load(Ordering::Acquire)
+            || self.quarantined.load(Ordering::Acquire)
+        {
             return 0;
         }
+        let Some(inner) = self.inner.try_lock() else { return 0 };
+        let idle = self.idle_reclaim_eligible(drained);
         let mut seen = [0usize; 64];
         let mut seen_n = 0usize;
         let mut bytes = 0u64;
         for (_, m) in inner.mappings.tree.iter() {
             let Some(bo) = m._bo.as_ref() else { continue };
-            if bo.size() < min_bytes || !bo.reclaimable(self.uid) {
+            let eligible = (!m.evicted && bo.purge_candidate(self.uid))
+                || (idle && bo.size() >= min_bytes && bo.reclaimable(self.uid));
+            if !eligible {
                 continue;
             }
             let ptr = core::ptr::from_ref(&**bo) as usize;

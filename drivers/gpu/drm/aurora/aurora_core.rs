@@ -4083,6 +4083,57 @@ mod tests {
         unsafe { kernel::bindings::mmput(raw) };
     }
 
+    #[test]
+    fn test_gem_madvise_purgeable_accounting() {
+        use kernel::sync::Arc;
+        eqs!(
+            core::mem::size_of::<uapi::drm_aurora_gem_madvise>() => 16,
+            uapi::drm_aurora_gem_madv_DRM_AURORA_GEM_MADV_WILLNEED => 0,
+            uapi::drm_aurora_gem_madv_DRM_AURORA_GEM_MADV_DONTNEED => 1
+        );
+        let ledger = ok!(Arc::new(gem::Ledger::new(67, 50).with_private_heap(104), GFP_KERNEL));
+        let file = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
+        let r = ok!(gem::MemReservation::private(&ledger, 32, &file, 7));
+
+        /* Advising DONTNEED before pages populate reports 0 purgeable, then tracks residency. */
+        r.set_madv_locked(1);
+        eqs!(file.purgeable() => 0);
+        r.update_held(32);
+        eqs!(file.purgeable() => 32);
+
+        /* WILLNEED clears purgeable while retaining residency; DONTNEED restores it. */
+        r.set_madv_locked(0);
+        eqs!(file.purgeable() => 0, file.bytes() => (32, 32));
+        r.set_madv_locked(1);
+        eqs!(file.purgeable() => 32);
+
+        /* Purging clears purgeable and ignores later DONTNEED/WILLNEED flips. */
+        r.set_madv_locked(-1);
+        r.update_held(0);
+        eqs!(file.purgeable() => 0, file.bytes() => (32, 0));
+        r.set_madv_locked(1);
+        r.update_held(16);
+        eqs!(file.purgeable() => 0);
+        drop(r);
+        eqs!(file.purgeable() => 0, file.bytes() => (0, 0));
+
+        /* Residency::note_evicted() closes the gate even with an active lease. */
+        let gate = vm::Residency::new();
+        let lease = ok!(gate.enter(|| Err(EINVAL)));
+        checks!(!gate.closed());
+        gate.note_evicted();
+        checks!(gate.closed());
+        drop(lease);
+        let restored = core::cell::Cell::new(false);
+        let lease2 = ok!(gate.enter(|| {
+            restored.set(true);
+            gate.reopen();
+            Ok(())
+        }));
+        checks!(restored.get(), !gate.closed());
+        drop(lease2);
+    }
+
     #[test] fn test_private_heap_protocols() {
         for spec in chip::CHIPS.iter() {
             eqs!(spec.private_heap() => !spec.is_tier3() && !spec.is_hal400());

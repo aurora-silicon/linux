@@ -362,16 +362,30 @@ impl IdleShrinker {
             }
         }
         let mut total_freed = 0u64;
-        for slot in snapshot.iter_mut().take(snap_n) {
-            let Some((vm, queues)) = slot.take() else { continue };
-            let freed = vm.reclaim_idle(target, gem::SHRINK_BO_BYTES, |attached| {
-                queues_drained(&owner.fw, &vm, &queues, attached)
-            });
+        /* Pass 1: purge DONTNEED objects from all VMs, including active VMs. */
+        for slot in snapshot.iter().take(snap_n) {
+            let Some((vm, _)) = slot.as_ref() else { continue };
+            let freed = vm.purge_advised_pages(target);
             total_freed = total_freed.saturating_add(freed);
             if freed >= target {
+                target = 0;
                 break;
             }
             target -= freed;
+        }
+        /* Pass 2: evict idle VMs if target is still unmet. */
+        if target > 0 {
+            for slot in snapshot.iter_mut().take(snap_n) {
+                let Some((vm, queues)) = slot.take() else { continue };
+                let freed = vm.reclaim_idle(target, gem::SHRINK_BO_BYTES, |attached| {
+                    queues_drained(&owner.fw, &vm, &queues, attached)
+                });
+                total_freed = total_freed.saturating_add(freed);
+                if freed >= target {
+                    break;
+                }
+                target -= freed;
+            }
         }
         let pages = total_freed / PAGE_SIZE as u64;
         if pages == 0 {
@@ -418,11 +432,18 @@ impl IdleVms {
         {
             let Some(list) = self.candidates.try_lock() else { return };
             for (vm, queues) in list.iter() {
-                if requester.is_some_and(|own| Arc::ptr_eq(own, vm)) { continue; }
                 if snapshot.push((vm.clone(), queues.clone()), GFP_KERNEL).is_err() { break; }
             }
         }
+        /* Pass 1: purge DONTNEED objects from all VMs, including active/requester VMs. */
+        for (vm, _) in snapshot.iter() {
+            let freed = vm.purge_advised_pages(target);
+            if freed >= target { return; }
+            target -= freed;
+        }
+        /* Pass 2: evict idle non-requester VMs if target is still unmet. */
         for (vm, queues) in snapshot {
+            if requester.is_some_and(|own| Arc::ptr_eq(own, &vm)) { continue; }
             let freed = vm.reclaim_idle(target, gem::SHRINK_BO_BYTES, |attached| {
                 queues_drained(&reg.fw, &vm, &queues, attached)
             });
@@ -512,6 +533,7 @@ impl drm::file::DriverFile for AuroraFile {
         Some(drm::file::MemoryStats {
             private: total,
             resident: Some(resident),
+            purgeable: Some(self.mem.purgeable()),
             ..Default::default()
         })
     }
@@ -656,7 +678,8 @@ impl AuroraFile {
                 )
                 | u64::from(
                     uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE,
-                );
+                )
+                | u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_GEM_MADVISE);
         Ok(0)
     }
 
@@ -1073,6 +1096,26 @@ impl AuroraFile {
             return Err(EINVAL);
         }
         args.offset = bo.create_mmap_offset()?;
+        Ok(0)
+    }
+
+    /* 8b. DRM_IOCTL_AURORA_GEM_MADVISE */
+    pub(crate) fn gem_madvise(
+        _dev: &AuroraDrmDevice<drm::Registered>,
+        _reg: &AuroraRegData<'_>,
+        args: &mut uapi::drm_aurora_gem_madvise,
+        file: &drm::File<Self>,
+    ) -> Result<u32> {
+        if args.pad != 0
+            || args.madv > uapi::drm_aurora_gem_madv_DRM_AURORA_GEM_MADV_DONTNEED
+        {
+            return Err(EINVAL);
+        }
+        let bo = AuroraBo::lookup_handle(file, args.handle)?;
+        args.retained = gem::madvise(
+            &bo,
+            args.madv == uapi::drm_aurora_gem_madv_DRM_AURORA_GEM_MADV_DONTNEED,
+        )?;
         Ok(0)
     }
 
