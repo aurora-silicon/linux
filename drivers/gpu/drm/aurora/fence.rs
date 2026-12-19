@@ -1990,7 +1990,7 @@ impl StampSlot {
                     g.held_traversal = 0;
                 }
                 self.retired_mirror.store(g.retired_stamp, Ordering::Release);
-                if retired != 0 && !more && g.watch && !g.worker.is_null() {
+                if (total_retired + retired) != 0 && !more && g.watch && !g.worker.is_null() {
                     // SAFETY: a set `worker` is its queue's live backlog, cleared under this lock
                     unsafe { shim::backlog_kick_raw(g.worker) };
                 }

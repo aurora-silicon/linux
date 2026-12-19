@@ -4924,6 +4924,7 @@ struct QueueInner {
     closed: Closed,
     cmds_scratch: KVec<DecodedCmd>,
     pkt_buf: KVec<u8>,
+    cmd_scratch: Option<KBox<DecodedCmd>>,
     retained: [KVVec<Option<Retained>>; 2],
     replay_members: KVec<SetMember>,
     mesh_ticket: [Option<(u32, Ticket)>; LANES],
@@ -5925,6 +5926,7 @@ impl Queue {
         let mut pkt_buf = KVec::with_capacity(ring::MAX_PKT_BYTES as usize, GFP_KERNEL)?;
         pkt_buf.resize(ring::MAX_PKT_BYTES as usize, 0, GFP_KERNEL)?;
         let cmds_scratch = KVec::with_capacity(KICK_BATCH, GFP_KERNEL)?;
+        let cmd_scratch = Some(DecodedCmd::new_boxed()?);
         let sksm_siblings = KVec::with_capacity(COMPUTE_CHANNELS_MAX, GFP_KERNEL)?;
         let backlog = [Fifo::with_capacity(FIFO_KEEP)?, Fifo::with_capacity(FIFO_KEEP)?];
         let mut retained = [KVVec::new(), KVVec::new()];
@@ -6060,7 +6062,8 @@ impl Queue {
                     foreign_ts_writers: ForeignTsWriters::new(), kept_seq: 0,
                     last_sksm_reset_gen: 0, classic_room_since: None, classic_slot_since: None,
                     replay_seen: [0; 2],
-                    destroyed: false, closed: Closed::Open, cmds_scratch, pkt_buf, retained,
+                    destroyed: false, closed: Closed::Open, cmds_scratch, pkt_buf, cmd_scratch,
+                    retained,
                     replay_members, mesh_ticket: [None, None], backlog, lane_seq: [1; LANES],
                     lane_done: [0; LANES], worker: None, want_tvb_promote: false,
                     ring_vmap_ptr: ring_ptr, progress_vmap_ptr: prog_ptr,
@@ -8276,7 +8279,9 @@ impl Queue {
             ).is_err() {
                 first.nowait_retries = first.nowait_retries.saturating_add(1);
                 if first.nowait_retries < 4 { return Ok(Err((Next::Later, None))); }
-                let failed_part = KBox::new(backlog.pop_front().ok_or(EINVAL)?, GFP_KERNEL)?;
+                if backlog.is_empty() { return Err(EINVAL); }
+                let slot = KBox::<Deferred>::new_uninit(GFP_KERNEL)?;
+                let failed_part = slot.write(backlog.pop_front().ok_or(EINVAL)?);
                 g.part_ended(&failed_part);
                 return Ok(Err((Next::Done, Some((failed_part, ENOMEM)))));
             }
@@ -8302,7 +8307,9 @@ impl Queue {
             return Ok(Err((next, None)));
         };
         let backlog = g.backlog.get_mut(lane).ok_or(EINVAL)?;
-        let first = KBox::new(backlog.pop_front().ok_or(EINVAL)?, GFP_KERNEL)?;
+        if backlog.is_empty() { return Err(EINVAL); }
+        let slot = KBox::<Deferred>::new_uninit(GFP_KERNEL)?;
+        let first = slot.write(backlog.pop_front().ok_or(EINVAL)?);
         if first.failed {
             g.part_ended(&first);
             return Ok(Err((Next::Done, Some((first, ECANCELED)))));
@@ -8543,6 +8550,16 @@ impl Queue {
             unsafe { ring::RingView::from_raw(g.ring_vmap_ptr, self.ring_bytes as usize) };
         let ring_mask = self.ring_bytes - 1;
         let render_limits = ring::RenderLimits::of(self.spec);
+        let mut cmd_scratch = match g.cmd_scratch.take() {
+            Some(b) => b,
+            None => match DecodedCmd::new_boxed() {
+                Ok(b) => b,
+                Err(e) => {
+                    drop(g);
+                    return self.kick_failed(e, false, outputs, out).map(|()| Next::Done);
+                }
+            },
+        };
         let mut cmds = core::mem::take(&mut g.cmds_scratch);
         let mut pkt_buf = core::mem::take(&mut g.pkt_buf);
         let mut tmp_cons = g.cons_bytes;
@@ -8550,14 +8567,13 @@ impl Queue {
         let mut computes = g.ring_computes;
         cmds.clear();
         let decode_res: Result = (|| {
-            let mut cmd_scratch = DecodedCmd::new_boxed()?;
             while let Some(is_nop) = ring::read_next_into(
                 ring_view, ring_mask, &mut tmp_cons, prod_bytes, &mut pkt_buf, &render_limits, None,
                 &mut cmd_scratch,
             )? {
                 if !is_nop {
                     ring::number(&mut cmd_scratch, &mut renders, &mut computes);
-                    DecodedCmd::push_into_capacity(&mut cmds, &cmd_scratch)?;
+                    DecodedCmd::push_growing(&mut cmds, &cmd_scratch)?;
                 }
             }
             Ok(())
@@ -8565,6 +8581,7 @@ impl Queue {
         if let Err(e) = decode_res {
             g.cmds_scratch = cmds;
             g.pkt_buf = pkt_buf;
+            g.cmd_scratch = Some(cmd_scratch);
             drop(g);
             return self.kick_failed(e, false, outputs, out).map(|()| Next::Done);
         }
@@ -8617,6 +8634,7 @@ impl Queue {
         if let Err(e) = exec_res {
             g.cmds_scratch = cmds;
             g.pkt_buf = pkt_buf;
+            g.cmd_scratch = Some(cmd_scratch);
             drop(g);
             return self.kick_failed(e, any_submitted, outputs, out).map(|()| Next::Done);
         }
@@ -8664,6 +8682,7 @@ impl Queue {
             })();
             g.cmds_scratch = cmds;
             g.pkt_buf = pkt_buf;
+            g.cmd_scratch = Some(cmd_scratch);
             drop(g);
             return self.kept_outputs(defer_res, any_submitted, outputs, out);
         }
@@ -8673,6 +8692,7 @@ impl Queue {
             .unwrap_or_else(shim::fence_stub);
         g.cmds_scratch = cmds;
         g.pkt_buf = pkt_buf;
+        g.cmd_scratch = Some(cmd_scratch);
         drop(g);
         outputs.attach(fence, Some(&self.progress_timeline))?;
         Ok(Next::Done)
@@ -8691,6 +8711,18 @@ impl Queue {
         let wait_ms = self.wait_timeout_ms();
         let mut db = KickDoorbells::new(&*self.fw);
         let mut g = self.inner.lock();
+        if g.cmd_scratch.is_none() {
+            match DecodedCmd::new_boxed() {
+                Ok(b) => g.cmd_scratch = Some(b),
+                Err(e) => {
+                    drop(g);
+                    if ring_prod.is_some() {
+                        return self.kick_failed(e, resumed, outputs, out).map(|()| Next::Done);
+                    }
+                    return Err(e);
+                }
+            }
+        }
         let replay_from = if self.spec.is_m5_family() || self.spec.is_classic() {
             None
         } else {
@@ -8750,6 +8782,7 @@ impl Queue {
             let saved_renders = g.ring_renders;
             let saved_computes = g.ring_computes;
             let mut pkt_buf = core::mem::take(&mut g.pkt_buf);
+            let mut cmd_scratch = g.cmd_scratch.take().ok_or(ENOMEM)?;
             let why = if !waits.is_empty() {
                 KeepReason::Waits
             } else if !inputs.is_empty() { KeepReason::Inputs } else { KeepReason::BehindEngine };
@@ -8757,7 +8790,7 @@ impl Queue {
             let mut index = 0;
             let kept = self.plan_ring(
                     &mut plan, &mut g, (cons, prod_bytes), (why, &mut index), ring_view, ring_mask,
-                    &render_limits, compute_resources.as_ref(), &mut pkt_buf,
+                    &render_limits, compute_resources.as_ref(), &mut pkt_buf, &mut cmd_scratch,
                 ).and_then(|()| {
                     self.keep_parts(
                         &mut g, plan, waits, inputs, prepared_ts, fw_waits, kick_no_query_access,
@@ -8770,9 +8803,20 @@ impl Queue {
                 g.advance_cons(cons);
             }
             g.pkt_buf = pkt_buf;
+            g.cmd_scratch = Some(cmd_scratch);
             drop(g);
             return self.kept_outputs(kept, resumed, outputs, out);
         }
+        let Some(mut cmd_scratch) = g.cmd_scratch.take() else {
+            if let Some(h) = head.take() {
+                Self::requeue_boxed(&mut g, h);
+            }
+            drop(g);
+            if ring_prod.is_some() {
+                return self.kick_failed(ENOMEM, resumed, outputs, out).map(|()| Next::Done);
+            }
+            return Err(ENOMEM);
+        };
         let mut cmds = core::mem::take(&mut g.cmds_scratch);
         let mut pkt_buf = core::mem::take(&mut g.pkt_buf);
         let mut unclaim_sibling = false;
@@ -8793,7 +8837,6 @@ impl Queue {
         let kick_start_cons = g.cons_bytes;
         let kick_start_renders = g.ring_renders;
         let kick_start_computes = g.ring_computes;
-        let mut cmd_scratch = DecodedCmd::new_boxed()?;
         let res: Result = (|| loop {
             cmds.clear();
             let mut tmp_cons = g.cons_bytes;
@@ -9518,6 +9561,7 @@ impl Queue {
                 self.plan_ring(
                     &mut plan, &mut g, (cons, prod_bytes), (KeepReason::Room, &mut kick_index),
                     ring_view, ring_mask, &render_limits, compute_resources.as_ref(), &mut pkt_buf,
+                    &mut cmd_scratch,
                 )
             }
             other => other,
@@ -9568,6 +9612,7 @@ impl Queue {
         cmds.clear();
         g.cmds_scratch = cmds;
         g.pkt_buf = pkt_buf;
+        g.cmd_scratch = Some(cmd_scratch);
         if let Err(e) = res.as_ref() {
             if ![EAGAIN, EINTR, ERESTARTSYS, ETIMEDOUT].contains(e) {
                 g.mesh_ticket = [None, None];
@@ -9692,28 +9737,26 @@ impl Queue {
         &self, plan: &mut KeepPlan, g: &mut QueueInner, span: (u32, u32),
         why: (KeepReason, &mut usize), ring_view: ring::RingView, ring_mask: u32,
         render_limits: &ring::RenderLimits, compute_resources: Option<&ring::PlanResources<'_>>,
-        pkt_buf: &mut [u8],
+        pkt_buf: &mut [u8], cmd: &mut DecodedCmd,
     ) -> Result {
         let (mut cons, prod) = span;
         let (reason, index) = why;
         let mut renders = g.ring_renders;
         let mut computes = g.ring_computes;
-        let mut cmd = DecodedCmd::new_boxed()?;
         while let Some(is_nop) = ring::read_next_into(
-            ring_view, ring_mask, &mut cons, prod, pkt_buf, render_limits, compute_resources,
-            &mut cmd,
+            ring_view, ring_mask, &mut cons, prod, pkt_buf, render_limits, compute_resources, cmd,
         )? {
-            self.plan_fits(&cmd)?;
+            self.plan_fits(cmd)?;
             if is_nop { continue; }
-            ring::number(&mut cmd, &mut renders, &mut computes);
-            let lane = self.lane(&cmd);
+            ring::number(cmd, &mut renders, &mut computes);
+            let lane = self.lane(cmd);
             let o = LANES - 1 - lane;
             let after = if plan.held.get(o).copied().unwrap_or(false)
-                && self.cross_hold(g, &cmd, lane, None).is_some() {
+                && self.cross_hold(g, cmd, lane, None).is_some() {
                 plan.after_other(lane, g.newest_seq(o))
             } else { None };
             let r = if after.is_some() { KeepReason::Barrier } else { reason };
-            plan.keep(lane, &cmd, None, (r, *index), after)?;
+            plan.keep(lane, cmd, None, (r, *index), after)?;
             *index += 1;
         }
         plan.ensure_part((reason, *index))?;
@@ -11191,9 +11234,10 @@ impl Queue {
         type Reclaimed = (RenderSibling, Arc<Vm>, Arc<Firmware>);
         let mut reclaimed: KVec<Reclaimed> =
             KVec::with_capacity(crate::fw::SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL).unwrap_or_default();
+        let mut overflow: Option<Reclaimed> = None;
         {
             let mut owners = self.fw.render_sibling_owners().lock();
-            for bound in [false, true] {
+            'outer: for bound in [false, true] {
                 let mut i = 0;
                 while i < owners.len() && self.fw.render_pair_demand(owners.len())
                         > crate::fw::SKSM_RENDER_GRAPH_SLOTS {
@@ -11218,17 +11262,18 @@ impl Queue {
                     owners.swap_remove(i);
                     if let Some(sib) = sib {
                         if let Err(err) = reclaimed.push_within_capacity((sib, vm, fw)) {
-                            let (mut sib, vm, fw) = err.0;
-                            if Self::release_sksm_render_of(
-                                &fw, &vm, sib.graph, &sib.slot, &mut sib.claim, false,
-                            ) {
-                                vm.note_quarantine();
-                            }
-                            sib.slot.drain_retired_timestamps();
+                            overflow = Some(err.0);
+                            break 'outer;
                         }
                     }
                 }
             }
+        }
+        if let Some((mut sib, vm, fw)) = overflow {
+            if Self::release_sksm_render_of(&fw, &vm, sib.graph, &sib.slot, &mut sib.claim, false) {
+                vm.note_quarantine();
+            }
+            sib.slot.drain_retired_timestamps();
         }
         for (mut sib, vm, fw) in reclaimed {
             if Self::release_sksm_render_of(&fw, &vm, sib.graph, &sib.slot, &mut sib.claim, false) {

@@ -3242,9 +3242,10 @@ impl Vm {
         } else {
             None
         };
-        let managers = match managers.take() {
-            Some(kept) => kept,
-            None => ClassicRenderManagers::new(fw)?,
+        let fresh_managers = if managers.is_none() {
+            Some(ClassicRenderManagers::new(fw)?)
+        } else {
+            None
         };
         KBox::try_init(
             try_init!(ClassicRenderPool {
@@ -3253,7 +3254,7 @@ impl Vm {
                 uma_pool,
                 uma_state,
                 uma_list,
-                managers,
+                managers: managers.take().or(fresh_managers).ok_or(EINVAL)?,
                 parameter_id: param_id,
                 is_g15_abi,
                 uma_submitted: AtomicU64::new(0),

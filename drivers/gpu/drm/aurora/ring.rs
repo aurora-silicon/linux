@@ -336,6 +336,12 @@ impl DecodedCmd {
         dst.push_within_capacity(src.clone()).map_err(|_| ENOMEM)
     }
 
+    #[inline(never)]
+    pub(crate) fn push_growing(dst: &mut KVec<Self>, src: &Self) -> Result {
+        dst.reserve(1, GFP_KERNEL)?;
+        dst.push_within_capacity(src.clone()).map_err(|_| ENOMEM)
+    }
+
     pub(crate) fn zeroed() -> Self {
         // SAFETY: all UAPI structs, `ComputePlan` and the remaining fields are plain-old-data
         // integers and booleans, for which zero is valid.
