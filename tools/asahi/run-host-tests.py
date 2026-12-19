@@ -765,10 +765,12 @@ ASAHI_TESTS = {
                                   KILL)],
     # f02aed54995d omits sleep_dp_undo_work in apple_cio_shutdown() and runs
     # apple_cio_stop() under acio->lock without quiescing works in apple_cio_reboot_notify().
+    # remove-keeps-usb-notifier: the linux#6631 USB notifier outlives the drained works.
     'cio-teardown-quiesce-tests.py': [(out(), PASS),
                                       (out() + ['--old-ref', 'f02aed54995d'], KILL)]
         + mutations('--mutation', ('shutdown-skips-dp-undo', 'undo-after-restart',
-                                   'reboot-skips-quiesce'), out()),
+                                   'reboot-skips-quiesce', 'remove-keeps-usb-notifier'),
+                    out()),
     'cio-wake-restart-tests.py': [(out('--output'), PASS)],
     'centauri-wifi-pm-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-wifi-avoid-tests.py': [([], PASS), (['--negative-control'], KILL)],

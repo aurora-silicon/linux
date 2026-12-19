@@ -17,6 +17,8 @@ deterministic lock/work model.
   acio->lock.
 - apple_cio_remove() unregisters notifiers, drains all five works outside
   acio->lock, unregisters the switch, and stops with APPLE_CIO_AWAKE_FORCE.
+  The USB notifier that re-arms link_lost_work (linux#6631) goes before the
+  works drain, and only on a port that registered it.
 """
 import argparse
 from pathlib import Path
@@ -45,6 +47,11 @@ MUTATIONS = {
         '\tapple_cio_quiesce_works(acio);\n',
         '',
     ),
+    'remove-keeps-usb-notifier': (
+        'apple_cio_remove',
+        '\t\tusb_unregister_notify(&acio->usb_nb);\n',
+        '\t\t(void)acio;\n',
+    ),
 }
 
 
@@ -70,6 +77,8 @@ PREFIX = r'''
 #include <string.h>
 
 #define NOTIFY_DONE 0
+#define CONFIG_USB 1
+#define IS_ENABLED(option) (option)
 #define container_of(ptr, type, member) \
 	((type *)((char *)(ptr) - __builtin_offsetof(type, member)))
 
@@ -99,6 +108,10 @@ struct apple_cio_hw {
 	bool stop_at_reboot;
 };
 
+struct device_node {
+	int unused;
+};
+
 struct typec_thunderbolt_switch_dev {
 	int unregistered;
 };
@@ -123,6 +136,8 @@ struct apple_cio {
 	struct notifier_block pm_notifier_check;
 	struct notifier_block pm_notifier_s2idle;
 	struct notifier_block pm_notifier_dp;
+	struct device_node *usb_np;
+	struct notifier_block usb_nb;
 	struct work_struct sleep_dp_undo_work;
 	struct delayed_work sleep_restart_work;
 	struct delayed_work resume_link_work;
@@ -211,6 +226,14 @@ static void unregister_pm_notifier(struct notifier_block *nb)
 	nb->unregistered = ++g_seq;
 }
 
+/* The USB notifier queues link_lost_work: it has to go before the works drain. */
+static void usb_unregister_notify(struct notifier_block *nb)
+{
+	CHECK(!g_acio.lock.held);
+	CHECK(!g_acio.link_lost_work.work.disabled);
+	nb->unregistered = ++g_seq;
+}
+
 static bool disable_work_sync(struct work_struct *w)
 {
 	if (g_acio.lock.held)
@@ -276,6 +299,8 @@ static int apple_cio_stop(struct apple_cio *acio, enum apple_cio_awake awake)
 '''
 
 MAIN = r'''
+static struct device_node g_usb_node;
+
 static void reset_acio(const struct apple_cio_hw *hw)
 {
 	memset(&g_acio, 0, sizeof(g_acio));
@@ -288,6 +313,7 @@ static void reset_acio(const struct apple_cio_hw *hw)
 	g_acio.resume_link_work.work.name = "resume_link_work";
 	g_acio.link_lost_work.work.name = "link_lost_work";
 	g_acio.pcie_tunnel_work.work.name = "pcie_tunnel_work";
+	g_acio.usb_nb.name = "usb_nb";
 	g_seq = 0;
 	g_stop_calls = 0;
 	g_stop_awake = APPLE_CIO_AWAKE_KEEP;
@@ -388,6 +414,7 @@ static void case_remove_quiesces_after_notifiers(void)
 
 	reset_acio(&rm_hw);
 	g_acio.current_cable_info = 0x1;
+	g_acio.usb_np = &g_usb_node;
 	g_acio.sleep_dp_undo_work.inflight = inflight_dp_undo;
 	g_acio.pcie_tunnel_work.work.inflight = inflight_pcie_tunnel_notify;
 
@@ -406,6 +433,27 @@ static void case_remove_quiesces_after_notifiers(void)
 	      g_acio.sleep_restart_work.work.disable_order);
 	CHECK(g_acio.pcie_tunnel_work.work.disable_order <
 	      g_switch.unregistered);
+	/* linux#6631: the USB notifier re-arms link_lost_work, so it goes first. */
+	CHECK(g_acio.usb_nb.unregistered);
+	CHECK(g_acio.usb_nb.unregistered <
+	      g_acio.link_lost_work.work.disable_order);
+}
+
+static void case_remove_without_usb_node(void)
+{
+	static const struct apple_cio_hw rm_hw = { .stop_at_reboot = true };
+	struct platform_device pdev = { .drvdata = &g_acio };
+
+	/* No connector graph: the notifier was never registered. */
+	reset_acio(&rm_hw);
+	g_acio.current_cable_info = 0x1;
+
+	apple_cio_remove(&pdev);
+
+	CHECK(!g_acio.lock.held);
+	CHECK(g_stop_calls == 1);
+	CHECK(g_stop_saw_all_disabled);
+	CHECK(!g_acio.usb_nb.unregistered);
 }
 
 int main(void)
@@ -414,7 +462,8 @@ int main(void)
 	case_shutdown_skips_non_strict();
 	case_reboot_notify_quiesces_outside_lock();
 	case_remove_quiesces_after_notifiers();
-	printf("cio-teardown-quiesce: 4 cases passed\n");
+	case_remove_without_usb_node();
+	printf("cio-teardown-quiesce: 5 cases passed\n");
 	return 0;
 }
 '''

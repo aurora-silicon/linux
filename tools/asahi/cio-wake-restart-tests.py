@@ -137,6 +137,8 @@ struct apple_cio {
 	u64 link_lost_cycle_activity;
 	bool link_lost_restart;
 	bool link_lost_recheck;
+	struct mutex usb_lock;
+	bool usb_paused, link_lost_usb_held;
 	struct notifier_block pm_notifier;
 	bool sleep_peer_wanted;
 	struct delayed_work sleep_restart_work;
@@ -294,6 +296,19 @@ static struct platform_device *apple_cio_find_pcie_tunnel(struct apple_cio *acio
 }
 static int apple_pcie_tunnel_check_state(struct device *d) { (void)d; return 0; }
 static bool apple_rtkit_is_crashed(void *rtk) { (void)rtk; return false; }
+enum apple_link_lost_gate {
+	APPLE_LINK_LOST_PROCEED, APPLE_LINK_LOST_HOLD, APPLE_LINK_LOST_SETTLE,
+};
+static enum apple_link_lost_gate usb_gate;
+static enum apple_link_lost_gate apple_cio_link_lost_usb(struct apple_cio *acio,
+							 unsigned long *delay)
+{
+	assert(acio->lock.held);
+	acio->link_lost_usb_held = usb_gate != APPLE_LINK_LOST_PROCEED;
+	*delay = 10000;
+	return usb_gate;
+}
+
 static bool apple_cio_has_peer(struct apple_cio *acio, u64 *activity)
 {
 	(void)acio;
@@ -372,6 +387,7 @@ static void reset_env(struct apple_cio *acio, struct apple_nhi *anhi,
 	resume_recovery = false;
 	ratelimit_allow = true;
 	peer_present = false;
+	usb_gate = APPLE_LINK_LOST_PROCEED;
 	tears_down_flag = false;
 	pcie_present = true;
 	expect_unlocked_on_mod = false;
@@ -478,6 +494,7 @@ int main(void)
 	acio.link_lost_work.pending = true;
 	expect_unlocked_on_mod = true;
 	assert(apple_cio_prepare(&dev) == -EBUSY);
+	assert(!acio.usb_paused && !acio.usb_lock.held);
 	assert(!acio.lock.held && !acio.link_lost_restart);
 	assert(acio.link_lost_work.cancel_calls == 1 && acio.link_lost_work.mod_calls == 1 &&
 	       acio.link_lost_work.delay == 0 && acio.link_lost_gen == acio.start_gen);
@@ -520,6 +537,23 @@ int main(void)
 	apple_cio_link_lost_work(&acio.link_lost_work.work);
 	assert(restore_notifies == 1 && !fault_notifies);
 	assert(acio.link_lost_cycles == APPLE_CIO_LINK_LOST_CYCLES && acio.link_lost_restart);
+	cases++;
+
+	/* An owed wake bypasses the budget, but must wait for the USB partner. */
+	reset_env(&acio, &anhi, &dev, &nhi_pdev, &sw, &t8132);
+	acio.wake_restart_owed = true;
+	acio.link_lost_gen = acio.start_gen;
+	usb_gate = APPLE_LINK_LOST_HOLD;
+	apple_cio_link_lost_work(&acio.link_lost_work.work);
+	assert(acio.wake_restart_owed && acio.link_lost_usb_held);
+	assert(!restore_notifies && !fault_notifies);
+	usb_gate = APPLE_LINK_LOST_SETTLE;
+	apple_cio_link_lost_work(&acio.link_lost_work.work);
+	assert(acio.link_lost_work.pending && acio.link_lost_work.delay == 10000);
+	assert(!restore_notifies && !fault_notifies && acio.wake_restart_owed);
+	usb_gate = APPLE_LINK_LOST_PROCEED;
+	apple_cio_link_lost_work(&acio.link_lost_work.work);
+	assert(restore_notifies == 1 && !fault_notifies && !acio.link_lost_cycles);
 	cases++;
 
 	/* 7. Worker declines (peer present / NHI unbound, or stale gen) -> clears flag, no refusal. */
@@ -656,13 +690,17 @@ MUTATIONS = {
         'acio->sleep_phase == APPLE_CIO_SLEEP_OPEN &&\n\t       !acio->resume_recovery_failed;',
         '!acio->resume_recovery_failed;',
     ),
+    'refused-prepare-leaves-usb-paused': (
+        'acio->usb_paused = false;\n\t\t\t}',
+        'acio->usb_paused = true;\n\t\t\t}',
+    ),
     'prepare-ignores-owed': (
         'if (apple_cio_defer_sleep_for_wake_restart(acio, false))\n\t\treturn -EBUSY;',
         'if (false)\n\t\treturn -EBUSY;',
     ),
     'complete-skips-wake-restart': (
-        'if (apple_cio_wake_restart_eligible(acio)) {\n\t\t\tWRITE_ONCE(acio->link_lost_gen, acio->start_gen);\n\t\t\tqueue_wake_restart = true;\n\t\t}',
-        'if (false) {\n\t\t\tqueue_wake_restart = true;\n\t\t}',
+        'if (apple_cio_wake_restart_eligible(acio)) {\n\t\t\tWRITE_ONCE(acio->link_lost_gen, acio->start_gen);\n\t\t\tqueue_link_check = true;\n\t\t}',
+        'if (false) {\n\t\t\tqueue_link_check = true;\n\t\t}',
     ),
     'check-conn-ignores-owed': (
         'acio->link_lost_restart ||\n\t    READ_ONCE(acio->wake_restart_owed)',
@@ -681,8 +719,8 @@ MUTATIONS = {
         'typec_thunderbolt_switch_notify(acio->tbt_switch);',
     ),
     'worker-keeps-owed-on-peer': (
-        '\t\t\tacio->link_lost_cycles = 0;\n\t\t\tWRITE_ONCE(acio->wake_restart_owed, false);\n\t\t\treturn;',
-        '\t\t\tacio->link_lost_cycles = 0;\n\t\t\treturn;',
+        '\t\t\tacio->link_lost_cycles = 0;\n\t\t\tWRITE_ONCE(acio->wake_restart_owed, false);',
+        '\t\t\tacio->link_lost_cycles = 0;',
     ),
     'worker-keeps-owed-on-stale-gen': (
         '\t\t\tif (acio->sleep_phase == APPLE_CIO_SLEEP_OPEN)\n\t\t\t\tWRITE_ONCE(acio->wake_restart_owed, false);\n\t\t\treturn;',
@@ -732,6 +770,7 @@ def main():
     bodies = [
         function(acio_src, 'apple_nhi_suspend_noirq'),
         function(acio_src, 'apple_nhi_resume_noirq'),
+        function(acio_src, 'apple_cio_clear_usb_hold'),
         function(acio_src, 'apple_cio_stop'),
         function(acio_src, 'apple_cio_check_connection'),
         function(acio_src, 'apple_cio_link_lost_work'),
