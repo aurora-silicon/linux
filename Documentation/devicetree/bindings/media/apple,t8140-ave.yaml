@@ -104,6 +104,8 @@ allOf:
           power domain only after deriving its request from the machine's
           Apple Device Tree. The report entry retains the original perf domain
           as a parent. Without the handoff, the original perf domain is used.
+          Two encoders may name the same entry; the request is then held while
+          either is active.
 
       power-domain-names:
         oneOf:
