@@ -81,9 +81,25 @@ static const struct apple_pmu_rtc_hw apple_pmu_rtc_abbey = {
 };
 
 /*
- * M2 (t8112, Stowe at 0xf800) and compatible blocks at a DT-specified base
- * such as M1 (t8103, Sera at 0xd000): Baku's layout with the offset in
- * 1/32768 s.
+ * M1 (t8103, Sera at 0xd000): Baku's layout with the offset in 1/32768 s
+ * and firmware-driven deep sleep wakes via the PMU RTC.
+ */
+static const struct apple_pmu_rtc_hw apple_pmu_rtc_sera = {
+	.base = 0xd000,
+	.control = 0x00,
+	.counter = 0x02,
+	.compare = 0x08,
+	.mask = 0x0e,
+	.event = 0x0c,
+	.event_bit = BIT(0),
+	.monitor_bit = BIT(0),
+	/* As far as the comparator reaches: firmware-driven deep sleep wakes use it. */
+	.max_delay = U32_MAX,
+};
+
+/*
+ * M2 (t8112, Stowe at 0xf800) and M3 (t8122): Baku's layout with the offset
+ * in 1/32768 s.
  */
 static const struct apple_pmu_rtc_hw apple_pmu_rtc_stowe = {
 	.base = 0xf800,
@@ -660,6 +676,7 @@ disable_wakeup:
 static const struct of_device_id apple_pmu_rtc_match[] = {
 	{ .compatible = "apple,j700-pmu-rtc", .data = &apple_pmu_rtc_baku },
 	{ .compatible = "apple,t6041-pmu-rtc", .data = &apple_pmu_rtc_abbey },
+	{ .compatible = "apple,t8103-pmu-rtc", .data = &apple_pmu_rtc_sera },
 	{ .compatible = "apple,t8112-pmu-rtc", .data = &apple_pmu_rtc_stowe },
 	{ .compatible = "apple,t6000-pmu-rtc", .data = &apple_pmu_rtc_maverick },
 	{ }
