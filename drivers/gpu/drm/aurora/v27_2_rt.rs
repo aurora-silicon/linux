@@ -96,9 +96,40 @@ pub(crate) const QUEUE_CAPACITY: u32 = 0x500;
 /// Bounded synchronous wait (in microseconds) for firmware's post-processing epilogue
 /// to advance `positions[0x00]` (`retired_cursor`) once `fw_stamp` has already advanced.
 const TIER3_EPILOGUE_WAIT_US: i64 = 2000;
-/// Delay (milliseconds) before rechecking a compute queue that a service pass left with
-/// flights outstanding. Matches drm/asahi `RESOURCE_RETRY_MS`.
-pub(crate) const TIER3_RECHECK_MS: u32 = 10;
+/// Exponential backoff (nanoseconds) before rechecking a Tier 3 queue that a service
+/// pass left with pipelined flights outstanding after a coalesced notification IRQ.
+/// Starts sub-ms to eliminate multi-ms pipeline stalls on short/medium compute chains
+/// (e.g. `compute.chain d=4`), then backs off rapidly to 10 ms for long-running shaders.
+pub(crate) const TIER3_RECHECK_STEPS_NS: [u64; 7] = [
+    150_000,
+    300_000,
+    600_000,
+    1_200_000,
+    2_400_000,
+    5_000_000,
+    10_000_000,
+];
+
+/// Computes `(next_delay_ns, next_step)` for the adaptive Tier 3 hrtimer recheck.
+/// Returns `(None, 0)` once no flights remain or the queue is outside its progress window;
+/// resets to step 0 whenever any stamp retires or epilogue progress is seen.
+pub(crate) const fn tier3_recheck_next(
+    recheck_due: bool,
+    made_progress: bool,
+    step: u8,
+) -> (Option<u64>, u8) {
+    if !recheck_due {
+        return (None, 0);
+    }
+    let next_step = if made_progress {
+        0
+    } else if (step as usize) + 1 < TIER3_RECHECK_STEPS_NS.len() {
+        step + 1
+    } else {
+        (TIER3_RECHECK_STEPS_NS.len() - 1) as u8
+    };
+    (Some(TIER3_RECHECK_STEPS_NS[next_step as usize]), next_step)
+}
 /// Recovery handshake timeout (milliseconds), matching `drm/asahi/g14_v27_2.rs` (`HANDSHAKE_MS`).
 const TIER3_RECOVERY_HANDSHAKE_MS: i64 = 1000;
 /// Bounded wait (milliseconds) for stopped commands to leave DM queues after phase 3 -> 0.

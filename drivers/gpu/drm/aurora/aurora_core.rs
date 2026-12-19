@@ -11777,6 +11777,16 @@ mod tests {
             v27_2_rt::tier3_recheck_due(true, true, Some(100 * ms), 10_099 * ms, 10_000 * ms),
             v27_2_rt::tier3_recheck_due(true, true, Some(200 * ms), 100 * ms, 10_000 * ms)
         );
+        // Adaptive hrtimer backoff resets on progress, doubles on idle ticks, and stops when idle.
+        eqs!(
+            v27_2_rt::tier3_recheck_next(false, false, 4) => (None, 0),
+            v27_2_rt::tier3_recheck_next(false, true, 4) => (None, 0),
+            v27_2_rt::tier3_recheck_next(true, true, 5) => (Some(150_000), 0),
+            v27_2_rt::tier3_recheck_next(true, false, 0) => (Some(300_000), 1),
+            v27_2_rt::tier3_recheck_next(true, false, 1) => (Some(600_000), 2),
+            v27_2_rt::tier3_recheck_next(true, false, 5) => (Some(10_000_000), 6),
+            v27_2_rt::tier3_recheck_next(true, false, 6) => (Some(10_000_000), 6)
+        );
     }
 
     #[test]
