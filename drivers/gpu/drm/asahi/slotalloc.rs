@@ -225,6 +225,24 @@ impl<T: SlotItem> SlotAllocator<T> {
         self.get_inner_impl(token, |_a, _b| Ok(()), false)
     }
 
+    fn rollback_guard(
+        inner: &mut SlotAllocatorInner<T>,
+        cond: &CondVar,
+        guard: &mut Guard<T>,
+        orig_get_time: u64,
+        orig_drop_time: u64,
+    ) {
+        let slot = guard.token.slot;
+        let mut item = guard.item.take().expect("SlotItem Guard lost our item!");
+        item.release(&mut inner.data, slot);
+        inner.slots[slot as usize] = Some(Entry {
+            item,
+            get_time: orig_get_time,
+            drop_time: orig_drop_time,
+        });
+        cond.notify_one();
+    }
+
     fn get_inner_impl(
         &self,
         token: Option<SlotToken>,
@@ -235,19 +253,31 @@ impl<T: SlotItem> SlotAllocator<T> {
 
         if let Some(token) = token {
             if (token.slot as usize) < inner.slot_limit {
-                let slot = &mut inner.slots[token.slot as usize];
-                if slot.is_some() {
-                    let count = slot.as_ref().unwrap().get_time;
-                    if count == token.time {
-                        let mut guard = Guard {
-                            item: Some(slot.take().unwrap().item),
-                            token,
-                            changed: false,
-                            alloc: self.0.clone(),
-                        };
-                        cb(&mut inner.data, &mut guard)?;
-                        return Ok(guard);
+                let idx = token.slot as usize;
+                let matches = inner.slots[idx]
+                    .as_ref()
+                    .is_some_and(|entry| entry.get_time == token.time);
+                if matches {
+                    let entry = inner.slots[idx].take().unwrap();
+                    let orig_get_time = entry.get_time;
+                    let orig_drop_time = entry.drop_time;
+                    let mut guard = Guard {
+                        item: Some(entry.item),
+                        token,
+                        changed: false,
+                        alloc: self.0.clone(),
+                    };
+                    if let Err(err) = cb(&mut inner.data, &mut guard) {
+                        Self::rollback_guard(
+                            &mut inner,
+                            &self.0.cond,
+                            &mut guard,
+                            orig_get_time,
+                            orig_drop_time,
+                        );
+                        return Err(err);
                     }
+                    return Ok(guard);
                 }
             }
         }
@@ -288,24 +318,35 @@ impl<T: SlotItem> SlotAllocator<T> {
             }
         };
 
-        inner.get_count += 1;
-
-        let item = inner.slots[slot as usize]
+        let new_time = inner.get_count + 1;
+        let entry = inner.slots[slot as usize]
             .take()
-            .expect("Someone stole our slot?")
-            .item;
+            .expect("Someone stole our slot?");
+        let orig_get_time = entry.get_time;
+        let orig_drop_time = entry.drop_time;
 
         let mut guard = Guard {
-            item: Some(item),
+            item: Some(entry.item),
             changed: true,
             token: SlotToken {
-                time: inner.get_count,
+                time: new_time,
                 slot,
             },
             alloc: self.0.clone(),
         };
 
-        cb(&mut inner.data, &mut guard)?;
+        if let Err(err) = cb(&mut inner.data, &mut guard) {
+            Self::rollback_guard(
+                &mut inner,
+                &self.0.cond,
+                &mut guard,
+                orig_get_time,
+                orig_drop_time,
+            );
+            return Err(err);
+        }
+
+        inner.get_count = new_time;
         Ok(guard)
     }
 }
@@ -318,6 +359,9 @@ impl<T: SlotItem> Clone for SlotAllocator<T> {
 
 impl<T: SlotItem> Drop for Guard<T> {
     fn drop(&mut self) {
+        let Some(mut item) = self.item.take() else {
+            return;
+        };
         let mut inner = self.alloc.inner.lock();
         if inner.slots[self.token.slot as usize].is_some() {
             pr_crit!(
@@ -327,7 +371,6 @@ impl<T: SlotItem> Drop for Guard<T> {
             );
         } else {
             inner.drop_count += 1;
-            let mut item = self.item.take().expect("Guard lost its item");
             item.release(&mut inner.data, self.token.slot);
             inner.slots[self.token.slot as usize] = Some(Entry {
                 item,
@@ -336,5 +379,112 @@ impl<T: SlotItem> Drop for Guard<T> {
             });
             self.alloc.cond.notify_one();
         }
+    }
+}
+
+#[::kernel::macros::kunit_tests(asahi_slotalloc)]
+mod tests {
+    use super::*;
+
+    struct TestData {
+        owner: Option<u32>,
+        releases: u32,
+    }
+
+    struct TestItem;
+
+    impl SlotItem for TestItem {
+        type Data = TestData;
+
+        fn release(&mut self, data: &mut Self::Data, _slot: u32) {
+            data.owner = None;
+            data.releases += 1;
+        }
+    }
+
+    fn make_allocator(num_slots: u32) -> SlotAllocator<TestItem> {
+        SlotAllocator::new(
+            num_slots,
+            TestData {
+                owner: None,
+                releases: 0,
+            },
+            |_data, _slot| Some(TestItem),
+            c"asahi_slotalloc_test",
+            kernel::static_lock_class!(),
+            kernel::static_lock_class!(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_get_inner_lru_cb_error_no_deadlock_and_restores_slot() {
+        let alloc = make_allocator(1);
+
+        let err = alloc.get_inner(None, |data, guard| {
+            assert!(guard.changed());
+            data.owner = Some(guard.slot());
+            Err(ENOMEM)
+        });
+        assert!(err.is_err());
+
+        // Rollback released the slot without deadlocking; it stays acquirable.
+        let guard = alloc.try_get(None).unwrap();
+        assert_eq!(guard.slot(), 0);
+        assert!(guard.changed());
+        drop(guard);
+
+        let inner = alloc.0.inner.lock();
+        assert_eq!(inner.data.owner, None);
+        assert_eq!(inner.data.releases, 2);
+    }
+
+    #[test]
+    fn test_get_inner_token_reuse_cb_error_no_deadlock_and_preserves_token() {
+        let alloc = make_allocator(2);
+
+        let first = alloc.get(None).unwrap();
+        let token = first.token();
+        drop(first);
+
+        let err = alloc.get_inner(Some(token), |data, guard| {
+            assert!(!guard.changed());
+            assert_eq!(guard.slot(), token.last_slot());
+            data.owner = Some(guard.slot());
+            Err(ENOMEM)
+        });
+        assert!(err.is_err());
+
+        // Original Entry get_time/drop_time are preserved so token reuse still hits.
+        let reused = alloc.try_get(Some(token)).unwrap();
+        assert!(!reused.changed());
+        assert_eq!(reused.slot(), token.last_slot());
+        drop(reused);
+
+        let inner = alloc.0.inner.lock();
+        assert_eq!(inner.data.owner, None);
+        assert_eq!(inner.data.releases, 3);
+    }
+
+    #[test]
+    fn test_get_inner_lru_cb_error_preserves_prior_token() {
+        let alloc = make_allocator(1);
+
+        let first = alloc.get(None).unwrap();
+        let token = first.token();
+        drop(first);
+
+        // Fail an un-tokenized LRU acquire on the same slot.
+        let err = alloc.get_inner(None, |data, guard| {
+            assert!(guard.changed());
+            data.owner = Some(guard.slot());
+            Err(ENOMEM)
+        });
+        assert!(err.is_err());
+
+        // Prior token still hits with changed == false because the failed acquire rolled back.
+        let reused = alloc.try_get(Some(token)).unwrap();
+        assert!(!reused.changed());
+        assert_eq!(reused.slot(), token.last_slot());
     }
 }
