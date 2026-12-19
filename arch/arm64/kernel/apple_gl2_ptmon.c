@@ -1950,6 +1950,8 @@ static void ptmon_cluster_hold(unsigned int cpu, u64 mpidr)
 	int ret;
 
 	ret = ops->cpu_hold ? ops->cpu_hold(mpidr) : 0;
+	if (ret > 0)
+		ret = -EIO;
 	if (cmpxchg(phase, PTMON_HOLD, ret ?: PTMON_HELD) != PTMON_HOLD || ret)
 		goto restore;
 
@@ -1959,6 +1961,8 @@ static void ptmon_cluster_hold(unsigned int cpu, u64 mpidr)
 		goto restore;
 
 	ret = ptmon_cpu_suspend_enter(0);
+	if (ret > 0)
+		ret = -EIO;
 	if (!ret) {
 		ops->cpu_stop(mpidr);
 		cpumask_set_cpu(cpu, &ptmon_cpus_off);
