@@ -152,7 +152,10 @@ struct aura_s2r_mailbox {
 #define CLUSTER_TIMEOUT_US	5000
 
 
-/* Watchdog block, ADT /arm-io/wdt reg[0]. WD2 is the sleep safety net. */
+/*
+ * Watchdog block, ADT /arm-io/wdt reg[0]. The sleep's safety net is WD1 on a SoC with
+ * .wdt_wd1, else WD2 (apple_sleep_set_wd2()).
+ */
 #define WDT_WD0_COUNT		0x00
 #define WDT_WD0_CTL		0x0c
 #define WDT_WD1_COUNT		0x10
