@@ -873,6 +873,24 @@ struct dcp_flip_clock {
 	ktime_t mono;
 	u64 ticks;
 	u32 id;
+	/* The latest uninterrupted pair, from either end of a swap. */
+	ktime_t last_mono;
+	u64 last_ticks;
+	/* The swap's flip_period_ns and flip_gen (dcp_flip_latch_v27()). */
+	s64 period_ns;
+	u32 gen;
+};
+
+/*
+ * What the swaps of a fixed-rate external firmware 27 display showed of the
+ * firmware's swap latch (dcp_flip_latch_v27()), at one frame time.
+ */
+struct dcp_flip_latch {
+	/* The frame time and flip_gen the lead was learned at. */
+	s64 period_ns;
+	u32 gen;
+	/* The longest lead before a vblank a swap missed that vblank with. */
+	s64 missed_ns;
 };
 
 struct apple_dcp {
@@ -1292,6 +1310,14 @@ struct apple_dcp {
 	ktime_t swap_start;
 	u64 swap_submit_timestamp;
 	struct dcp_flip_clock flip_clock;
+	struct dcp_flip_latch flip_latch;
+	/*
+	 * The physical frame time of the latest commit, 0 while the CRTC is
+	 * off, and a count of its changes and of the commits that turned the
+	 * CRTC off; set by iomfb_flush_input() for the swaps it sends.
+	 */
+	s64 flip_period_ns;
+	u32 flip_gen;
 
 	/* Current display mode */
 	struct dcp_mode_state mode_state;
