@@ -495,24 +495,26 @@ apple_soc_edac_event_log_status(struct apple_soc_edac_irq *irq_data,
 	for (i = 0; i < irq_data->nevent_logs; i++) {
 		const struct apple_soc_edac_event_log *log =
 			&irq_data->event_logs[i];
-		void __iomem *reg = log->base + log->offset;
-		u32 status, left;
+		void __iomem *block = log->base + log->offset;
+		void __iomem *reg = block + APPLE_SOC_EDAC_EVENT_LOG_STATUS;
+		u32 status, info, left;
 
 		status = apple_soc_edac_read(reg);
 		if (!status)
 			continue;
+		info = apple_soc_edac_read(block + APPLE_SOC_EDAC_EVENT_LOG_INFO);
 		apple_soc_edac_write(reg, status);
 		left = apple_soc_edac_read(reg);
 		if (expected)
 			dev_dbg(edac->dev,
-				"%s source %u: status %#x at reg %u +%#x, %#x after the acknowledge\n",
+				"%s source %u: status %#x (info %#x) at reg %u +%#x, %#x after the acknowledge\n",
 				irq_data->source, irq_data->index,
-				status, log->reg, log->offset, left);
+				status, info, log->reg, log->offset, left);
 		else
 			dev_err_ratelimited(edac->dev,
-					    "%s source %u: status %#x at reg %u +%#x, %#x after the acknowledge\n",
+					    "%s source %u: status %#x (info %#x) at reg %u +%#x, %#x after the acknowledge\n",
 					    irq_data->source, irq_data->index,
-					    status, log->reg, log->offset, left);
+					    status, info, log->reg, log->offset, left);
 		found = true;
 		if (left)
 			*cleared = false;
@@ -796,7 +798,8 @@ static int apple_soc_edac_parse_event_logs(struct platform_device *pdev,
 			goto out;
 		}
 		res_size = resource_size(res);
-		if (res_size < sizeof(u32) || offset > res_size - sizeof(u32)) {
+		if (res_size < APPLE_SOC_EDAC_EVENT_LOG_SIZE ||
+		    offset > res_size - APPLE_SOC_EDAC_EVENT_LOG_SIZE) {
 			ret = dev_err_probe(&pdev->dev, -EINVAL,
 					    "apple,event-logs entry %u: offset %#x past reg %u size %pa\n",
 					    i, offset, reg_idx, &res_size);

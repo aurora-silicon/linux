@@ -41,10 +41,17 @@ struct apple_soc_edac_ni {
 };
 
 /*
- * An event-log status word from the DT's apple,event-logs property
- * (<interrupt-index reg-index offset>). Non-zero bits are acknowledged by
- * writing them back.
+ * Each ADT event-log entry (<interrupt-index reg-index offset>) points at a
+ * 16-byte hardware event-log block:
+ *   +0x0: control / enable (reads 0x1 while active; not a W1C status word)
+ *   +0x4: interrupt status (W1C; non-zero when latched, clearing drops IRQ)
+ *   +0x8: capture valid / count
+ *   +0xc: captured info (for example, offending register offset)
  */
+#define APPLE_SOC_EDAC_EVENT_LOG_STATUS	0x4
+#define APPLE_SOC_EDAC_EVENT_LOG_INFO	0xc
+#define APPLE_SOC_EDAC_EVENT_LOG_SIZE	0x10
+
 struct apple_soc_edac_event_log {
 	void __iomem *base;
 	u32 reg;
