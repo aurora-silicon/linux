@@ -61,6 +61,14 @@ kernel::module_platform_driver! {
             default: 5000,
             description: "Hardware hang timeout in milliseconds",
         },
+        g13_g14_support: i32 {
+            default: -1,
+            description: "M1/M2 (G13/G14) binding (-1=auto: off with DRM_ASAHI, 0=off, 1=on)",
+        },
+        g15_plus_support: i32 {
+            default: -1,
+            description: "M3+ (G15/G16/G17/G18) binding (-1=auto: enabled, 0=disabled, 1=enabled)",
+        },
     },
 }
 
@@ -13558,5 +13566,42 @@ mod tests {
         check_words!(rd32, &ta; 0x892 => 1);
         check_words!(rd32, &fs; 0x21f9 => 1);
         eqs!(fs[0x21fd] => 1);
+    }
+
+    #[test]
+    fn test_coexistence_default_binding_policy() {
+        let mut g13_g14 = 0usize;
+        let mut g15_plus = 0usize;
+        for spec in chip::CHIPS.iter() {
+            if spec.gpu_gen < 15 {
+                g13_g14 += 1;
+                checks!(
+                    /* Coexistence default: drm/asahi owns M1/M2 (G13/G14). */
+                    !driver::should_bind_generation(spec.gpu_gen, true, -1, -1),
+                    !driver::should_bind_generation(spec.gpu_gen, true, -2, -1),
+                    /* Coexistence explicit opt-in via drm_aurora.g13_g14_support=1. */
+                    driver::should_bind_generation(spec.gpu_gen, true, 1, -1),
+                    driver::should_bind_generation(spec.gpu_gen, true, 2, 0),
+                    /* Standalone CONFIG_DRM_AURORA=m, CONFIG_DRM_ASAHI=n binds G13/G14. */
+                    driver::should_bind_generation(spec.gpu_gen, false, -1, -1),
+                    /* Explicit disable overrides standalone default. */
+                    !driver::should_bind_generation(spec.gpu_gen, false, 0, -1),
+                );
+            } else {
+                g15_plus += 1;
+                checks!(
+                    /* Coexistence and standalone default: drm/aurora owns M3+ (G15-G18). */
+                    driver::should_bind_generation(spec.gpu_gen, true, -1, -1),
+                    driver::should_bind_generation(spec.gpu_gen, true, -1, -2),
+                    driver::should_bind_generation(spec.gpu_gen, false, -1, -1),
+                    /* Coexistence explicit opt-out via drm_aurora.g15_plus_support=0. */
+                    !driver::should_bind_generation(spec.gpu_gen, true, -1, 0),
+                    !driver::should_bind_generation(spec.gpu_gen, false, 1, 0),
+                    /* Explicit enable works in both modes. */
+                    driver::should_bind_generation(spec.gpu_gen, true, 0, 1),
+                );
+            }
+        }
+        eqs!(g13_g14 => 8, g15_plus => 16);
     }
 }

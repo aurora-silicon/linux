@@ -170,6 +170,13 @@ impl platform::Driver for Driver {
         pdev: &'bound platform::Device<Core<'_>>,
         info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
+        if !crate::driver::g15_plus_enabled() {
+            dev_dbg!(
+                pdev.as_ref(),
+                "G16: skipping probe by generation policy\n"
+            );
+            return Err(ENODEV);
+        }
         let cfg = *info.ok_or(ENODEV)?;
         if cfg.needs_handoff_marker && !adt::claims(pdev.as_ref(), cfg) {
             return Err(ENODEV);
