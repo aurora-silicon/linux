@@ -218,7 +218,7 @@ def build_harness(mutation=None):
     m_job_tvb = re.search(r'\bjob\s*\.\s*tvb\s*=\s*tvb\s*\.\s*clone\s*\(\s*\)\s*;', q_submit)
     m_submit_arm = re.search(r'\bjob\s*\.\s*arm\s*\(\s*\)\s*;', q_submit)
     m_run_vtx = re.search(
-        r'vtx_sub\s*\.\s*map\s*\([\s\S]*?run_job[\s\S]*?\)\s*\.\s*transpose\s*\(\s*\)\s*\?',
+        r'\bvtx_sub\s*,\s*\|[^|]+\|\s*\{[\s\S]*?gpu\s*\.\s*run_job\s*\([^)]*\)[\s\S]*?\}',
         q_run,
     )
     m_mark_frag = re.search(
@@ -226,13 +226,14 @@ def build_harness(mutation=None):
         q_run,
     )
     m_run_comp = re.search(
-        r'comp_sub\s*\.\s*map\s*\([\s\S]*?run_job[\s\S]*?\)\s*\.\s*transpose\s*\(\s*\)\s*\?',
+        r'\bcomp_sub\s*,\s*\|[^|]+\|\s*\{[\s\S]*?gpu\s*\.\s*run_job\s*\([^)]*\)[\s\S]*?\}',
         q_run,
     )
     m_mark_comp = re.search(
         r'job\s*\.\s*comp_gate\s*\.\s*as_ref\s*\(\s*\)\s*\{\s*gate\s*\.\s*mark_published\s*\(\s*\)\s*;',
         q_run,
     )
+    m_published = re.search(r'\bpublished\s*=\s*true\s*;', q_run)
     m_drop_abort = re.search(r'\bself\s*\.\s*abort_subqueues\s*\(\s*\)\s*;', q_job_drop)
     m_drop_tvb = re.search(r'\btvb\s*\.\s*note_run_failed\s*\(\s*\)\s*;', q_job_drop)
     m_drop_gates = re.search(r'\bself\s*\.\s*complete_publish_gates\s*\(\s*\)\s*;', q_job_drop)
@@ -247,11 +248,13 @@ def build_harness(mutation=None):
         and len(re.findall(r'\bjob\s*\.\s*uncommit\s*\(\s*\)\s*;', q_submit)) == 2
         and re.search(r'self\s*\.\s*last_frag_gate\s*=\s*Some\s*\(\s*gate\s*\)\s*;', q_submit) is not None
         and re.search(r'self\s*\.\s*last_comp_gate\s*=\s*Some\s*\(\s*gate\s*\)\s*;', q_submit) is not None
+        and m_published is not None
         and m_run_vtx is not None
         and m_mark_frag is not None
         and m_run_comp is not None
         and m_mark_comp is not None
-        and m_run_vtx.end() < m_mark_frag.start() < m_run_comp.start() < m_mark_comp.start()
+        and m_published.end() < m_run_vtx.start() < m_mark_frag.start() < m_run_comp.start() < m_mark_comp.start()
+        and re.search(r'run_job\s*\([^)]*\)[^\n]*\?', q_run[m_published.end():]) is None
         and len(re.findall(r'\bjob\s*\.\s*complete_publish_gates\s*\(\s*\)\s*;', q_run)) >= 4
         and m_drop_abort is not None
         and m_drop_tvb is not None

@@ -444,6 +444,15 @@ impl SubQueueJob::ver {
     fn can_submit_inline(&self) -> bool {
         self.job.as_ref().is_none_or(|job| job.can_submit_inline())
     }
+
+    fn fail_all(&self, error: workqueue::WorkError) {
+        if workqueue::WorkQueue::fail_all(&*self.wq, error) {
+            // Keep the queue and its ring until reboot; pinned commands retain
+            // their VM guards and bindings because firmware DMA has not been
+            // ruled out (mirrors `EventManager::fail_all`).
+            core::mem::forget(self.wq.clone());
+        }
+    }
 }
 
 #[versions(AGX)]
@@ -601,6 +610,8 @@ pub(crate) struct QueueJob {
     inline_result: i32,
     /// For a job with a render: the TVB slot init it relies on and whether it reached the firmware.
     tvb: Option<Arc<TvbJob>>,
+    /// Buffer and render command count to credit once the job commits in `run()`.
+    render_buffer: Option<(buffer::Buffer::ver, u32)>,
     /// Publication gates for this job's fragment and compute workqueue entries.
     frag_gate: Option<UserFence<PublishFence>>,
     comp_gate: Option<UserFence<PublishFence>>,
@@ -730,6 +741,47 @@ impl QueueJob::ver {
                 .as_ref()
                 .is_none_or(|job| job.can_submit_inline())
     }
+}
+
+/// Run every prepared subqueue after the commit point without short-circuiting.
+///
+/// `gpu.run_job()` publishes the workqueue ring entry before ringing the
+/// doorbell, so an error on one subqueue must not skip the remaining subqueues
+/// or their publication gates. Returns the first error observed, if any.
+#[allow(clippy::too_many_arguments)]
+fn run_committed_subqueues<F, V, C>(
+    frag_sub: Option<F>,
+    run_frag: impl FnOnce(F) -> Result,
+    vtx_sub: Option<V>,
+    run_vtx: impl FnOnce(V) -> Result,
+    mark_frag_published: impl FnOnce(),
+    comp_sub: Option<C>,
+    run_comp: impl FnOnce(C) -> Result,
+    mark_comp_published: impl FnOnce(),
+) -> Option<Error> {
+    let mut first_err = None;
+
+    if let Some(sub) = frag_sub {
+        if let Err(err) = run_frag(sub) {
+            first_err.get_or_insert(err);
+        }
+    }
+
+    if let Some(sub) = vtx_sub {
+        if let Err(err) = run_vtx(sub) {
+            first_err.get_or_insert(err);
+        }
+    }
+    mark_frag_published();
+
+    if let Some(sub) = comp_sub {
+        if let Err(err) = run_comp(sub) {
+            first_err.get_or_insert(err);
+        }
+    }
+    mark_comp_published();
+
+    first_err
 }
 
 #[versions(AGX)]
@@ -1004,12 +1056,23 @@ impl sched::JobImpl for QueueJob::ver {
                 None
             };
 
+            // Abort cleanly before modifying any firmware-visible state if a
+            // concurrent firmware crash already raced with `submit()`.
+            if gpu.is_crashed() {
+                return Err(ENODEV);
+            }
+
             // Prepared submissions still hold their workqueue locks and have not
             // published cpu_wptr. Only count them after every fallible submit()
-            // succeeded, before the first run_job exposes commands to firmware.
+            // succeeded and the GPU is still alive, before the first run_job
+            // exposes commands to firmware.
             job.notifier.threshold.with(|raw, _inner| {
                 raw.increase(job.notification_count);
             });
+            if let Some((ref buffer, ref mut render_count)) = job.render_buffer {
+                let count = core::mem::take(render_count);
+                buffer.increment_by(count);
+            }
 
             // Now we fully commit to running the job. From here on the firmware may see the
             // job's commands (`run_job()` publishes them before it rings the doorbell).
@@ -1023,20 +1086,42 @@ impl sched::JobImpl for QueueJob::ver {
             if let Some(tvb) = job.tvb.as_ref() {
                 tvb.published.store(true, Ordering::Release);
             }
-            mod_dev_dbg!(job.dev, "QueueJob {}: Run fragment\n", job.id);
-            frag_sub.map(|a| gpu.run_job(a)).transpose()?;
 
-            mod_dev_dbg!(job.dev, "QueueJob {}: Run vertex\n", job.id);
-            vtx_sub.map(|a| gpu.run_job(a)).transpose()?;
-            if let Some(gate) = job.frag_gate.as_ref() {
-                gate.mark_published();
-            }
+            let had_frag = frag_sub.is_some();
+            let had_vtx = vtx_sub.is_some();
+            let had_comp = comp_sub.is_some();
 
-            mod_dev_dbg!(job.dev, "QueueJob {}: Run compute\n", job.id);
-            comp_sub.map(|a| gpu.run_job(a)).transpose()?;
-            if let Some(gate) = job.comp_gate.as_ref() {
-                gate.mark_published();
-            }
+            // Once committed, never short-circuit between subqueues or return
+            // `Err` to drm_sched: every present subqueue must publish into its
+            // ring and mark its gate published so firmware state, barriers, and
+            // `job.fence` (which owns `published_guard`) stay consistent.
+            let post_commit_err = run_committed_subqueues(
+                frag_sub,
+                |a| {
+                    mod_dev_dbg!(job.dev, "QueueJob {}: Run fragment\n", job.id);
+                    gpu.run_job(a)
+                },
+                vtx_sub,
+                |a| {
+                    mod_dev_dbg!(job.dev, "QueueJob {}: Run vertex\n", job.id);
+                    gpu.run_job(a)
+                },
+                || {
+                    if let Some(gate) = job.frag_gate.as_ref() {
+                        gate.mark_published();
+                    }
+                },
+                comp_sub,
+                |a| {
+                    mod_dev_dbg!(job.dev, "QueueJob {}: Run compute\n", job.id);
+                    gpu.run_job(a)
+                },
+                || {
+                    if let Some(gate) = job.comp_gate.as_ref() {
+                        gate.mark_published();
+                    }
+                },
+            );
 
             drop(signalling);
 
@@ -1046,6 +1131,32 @@ impl sched::JobImpl for QueueJob::ver {
             core::mem::drop(vtx_job);
             mod_dev_dbg!(job.dev, "QueueJob {}: Drop fragment job\n", job.id);
             core::mem::drop(frag_job);
+
+            if let Some(err) = post_commit_err {
+                dev_err!(
+                    job.dev.as_ref(),
+                    "QueueJob {}: Post-commit doorbell failed: {:?}\n",
+                    job.id,
+                    err
+                );
+            }
+            if gpu.is_crashed() {
+                if had_frag {
+                    if let Some(sj) = job.sj_frag.as_ref() {
+                        sj.fail_all(workqueue::WorkError::NoDevice);
+                    }
+                }
+                if had_vtx {
+                    if let Some(sj) = job.sj_vtx.as_ref() {
+                        sj.fail_all(workqueue::WorkError::NoDevice);
+                    }
+                }
+                if had_comp {
+                    if let Some(sj) = job.sj_comp.as_ref() {
+                        sj.fail_all(workqueue::WorkError::NoDevice);
+                    }
+                }
+            }
 
             Ok(Some(Fence::from_fence(&job.fence)))
         });
@@ -1739,6 +1850,7 @@ impl Queue for Queue::ver {
                 inline_result: 0,
 
                 tvb: None,
+                render_buffer: None,
                 frag_gate: None,
                 comp_gate: None,
                 wait_frag_gate: None,
@@ -2056,6 +2168,7 @@ impl Queue for Queue::ver {
         job.frag_gate = new_frag_gate.clone();
         job.comp_gate = new_comp_gate.clone();
         job.tvb = tvb.clone();
+        job.render_buffer = (nr_render > 0).then(|| (self.inner.buffer.clone(), nr_render));
 
         mod_dev_dbg!(self.dev, "Queue {}: Arming job {}\n", self.inner.id, job.id);
         let mut job = job.arm();
@@ -2135,8 +2248,8 @@ impl Queue for Queue::ver {
 mod tests {
     use super::{
         aggregate_previous_status, attachment_count, build_attachments, can_submit_inline,
-        fence_status, init_was_lost, prune_tvb_uses, PublishFence, SubmitKind, TvbJob, TvbShared,
-        TvbUse, FENCE_CTX_COUNT,
+        fence_status, init_was_lost, prune_tvb_uses, run_committed_subqueues, PublishFence,
+        SubmitKind, TvbJob, TvbShared, TvbUse, FENCE_CTX_COUNT,
     };
     use crate::util::Reader;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -2692,6 +2805,114 @@ mod tests {
         drop(unsafe { KBox::from_raw(ptr) });
         assert_eq!(drops.load(Ordering::Acquire), 1);
         Ok(())
+    }
+
+    #[test]
+    fn post_commit_frag_error_still_runs_vtx_comp_and_marks_gates() -> Result {
+        let contexts = FenceContexts::new(
+            FENCE_CTX_COUNT,
+            c_str!("asahi_commit_frag_kunit"),
+            kernel::static_lock_class!(),
+        )?;
+        let frag_gate = PublishFence::new(&contexts, true)?;
+        let comp_gate = PublishFence::new(&contexts, false)?;
+        let order = core::cell::RefCell::new(KVec::<u8>::new());
+
+        let err = run_committed_subqueues(
+            Some(1u8),
+            |x| {
+                let _ = order.borrow_mut().push(x, GFP_KERNEL);
+                Err(ENODEV)
+            },
+            Some(2u8),
+            |x| {
+                let _ = order.borrow_mut().push(x, GFP_KERNEL);
+                Err(EIO)
+            },
+            || {
+                let _ = order.borrow_mut().push(3, GFP_KERNEL);
+                frag_gate.mark_published();
+            },
+            Some(4u8),
+            |x| {
+                let _ = order.borrow_mut().push(x, GFP_KERNEL);
+                Ok(())
+            },
+            || {
+                let _ = order.borrow_mut().push(5, GFP_KERNEL);
+                comp_gate.mark_published();
+            },
+        );
+
+        // First doorbell error is preserved, yet every subqueue ran and both
+        // publication gates were marked published in strict order.
+        assert_eq!(err, Some(ENODEV));
+        assert_eq!(&order.borrow()[..], &[1, 2, 3, 4, 5]);
+        assert!(frag_gate.is_published());
+        assert!(comp_gate.is_published());
+        frag_gate.signal();
+        comp_gate.signal();
+        Ok(())
+    }
+
+    #[test]
+    fn post_commit_vtx_error_still_marks_frag_and_runs_comp() -> Result {
+        let contexts = FenceContexts::new(
+            FENCE_CTX_COUNT,
+            c_str!("asahi_commit_vtx_kunit"),
+            kernel::static_lock_class!(),
+        )?;
+        let frag_gate = PublishFence::new(&contexts, true)?;
+        let comp_gate = PublishFence::new(&contexts, false)?;
+        let ran_comp = core::cell::Cell::new(false);
+
+        let err = run_committed_subqueues(
+            Some(()),
+            |()| Ok(()),
+            Some(()),
+            |()| Err(EIO),
+            || frag_gate.mark_published(),
+            Some(()),
+            |()| {
+                ran_comp.set(true);
+                Ok(())
+            },
+            || comp_gate.mark_published(),
+        );
+
+        assert_eq!(err, Some(EIO));
+        assert!(frag_gate.is_published());
+        assert!(ran_comp.get());
+        assert!(comp_gate.is_published());
+        frag_gate.signal();
+        comp_gate.signal();
+        Ok(())
+    }
+
+    #[test]
+    fn post_commit_all_ok_returns_none() {
+        let steps = core::cell::Cell::new(0u32);
+        let err = run_committed_subqueues(
+            Some(()),
+            |()| {
+                steps.set(steps.get() + 1);
+                Ok(())
+            },
+            Some(()),
+            |()| {
+                steps.set(steps.get() + 10);
+                Ok(())
+            },
+            || steps.set(steps.get() + 100),
+            None::<()>,
+            |()| -> Result {
+                steps.set(steps.get() + 1000);
+                Ok(())
+            },
+            || steps.set(steps.get() + 10_000),
+        );
+        assert_eq!(err, None);
+        assert_eq!(steps.get(), 10_111);
     }
 }
 

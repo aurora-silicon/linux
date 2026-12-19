@@ -56,15 +56,17 @@ use core::sync::atomic::{
     AtomicBool,
     Ordering, //
 };
-use kernel::new_mutex;
 use kernel::prelude::*;
 use kernel::sync::{
     Arc,
     Mutex,
+    SpinLock,
     UniqueArc, //
 };
 use kernel::{
     c_str,
+    new_mutex,
+    new_spinlock,
     static_lock_class, //
 };
 
@@ -359,9 +361,8 @@ impl BufferG14V13_5 {
     }
 
     pub(crate) fn increment_parameter_counter(&self) {
-        self.increment();
-        let inner = self.inner.lock();
-        inner.info.counter.with(|raw, _| {
+        self.increment_by(1);
+        self.counter.obj.with(|raw, _| {
             crate::pgtable::clean_poc(core::ptr::from_ref(raw).cast(), core::mem::size_of_val(raw));
         });
         crate::pgtable::poc_barrier();
@@ -397,10 +398,40 @@ struct BufferInner {
     num_clusters: usize,
 }
 
+fn increment_counter_raw(counter: &AtomicU32, count: u32) {
+    if count == 0 {
+        return;
+    }
+    // We could use fetch_add, but the non-LSE atomic sequence Rust produces
+    // confuses the hypervisor. Callers serialize via `BufferCounter::lock`.
+    let v = counter.load(Ordering::Relaxed);
+    counter.store(v.wrapping_add(count), Ordering::Relaxed);
+}
+
+#[pin_data]
+struct BufferCounter {
+    #[pin]
+    lock: SpinLock<()>,
+    obj: Arc<GpuObject<buffer::Counter>>,
+}
+
+impl BufferCounter {
+    fn increment_by(&self, count: u32) {
+        if count == 0 {
+            return;
+        }
+        let _guard = self.lock.lock();
+        self.obj.with(|raw, _inner| {
+            increment_counter_raw(&raw.count, count);
+        });
+    }
+}
+
 /// Locked and reference counted TVB buffer.
 #[versions(AGX)]
 pub(crate) struct Buffer {
     inner: Arc<Mutex<BufferInner::ver>>,
+    counter: Arc<BufferCounter>,
 }
 
 /// Address space in which the parameter-buffer lists are visible to their consumers.
@@ -707,7 +738,15 @@ impl Buffer::ver {
             )
         };
         let block_ctl = alloc.shared.new_default::<buffer::BlockControl>()?;
-        let counter = alloc.shared.new_default::<buffer::Counter>()?;
+        let counter = Arc::new(alloc.shared.new_default::<buffer::Counter>()?, GFP_KERNEL)?;
+        let counter_ref = counter.clone();
+        let buffer_counter = Arc::pin_init(
+            pin_init!(BufferCounter {
+                lock <- new_spinlock!((), "Buffer::counter"),
+                obj: counter_ref,
+            }),
+            GFP_KERNEL,
+        )?;
         let info_alloc = if list_placement.info_in_private() {
             &mut alloc.private
         } else {
@@ -816,6 +855,7 @@ impl Buffer::ver {
                 }),
                 GFP_KERNEL,
             )?,
+            counter: buffer_counter,
         })
     }
 
@@ -1121,17 +1161,14 @@ impl Buffer::ver {
         ))
     }
 
-    /// Increment the buffer manager usage count. Should we done once we know the Scene is ready
-    /// to be committed and used in commands submitted to the GPU.
-    pub(crate) fn increment(&self) {
-        let inner = self.inner.lock();
-        inner.info.counter.with(|raw, _inner| {
-            // We could use fetch_add, but the non-LSE atomic
-            // sequence Rust produces confuses the hypervisor.
-            // We have inner locked anyway, so this is not racy.
-            let v = raw.count.load(Ordering::Relaxed);
-            raw.count.store(v + 1, Ordering::Relaxed);
-        });
+    /// Increment the buffer manager usage count by `count` renders.
+    ///
+    /// Called at the `QueueJob::run()` commit point (under `dma_fence::SignallingGuard`)
+    /// so rejected ioctls and pre-publication aborts never drift the firmware counter.
+    /// Serialized by a dedicated spinlock rather than `self.inner` so it never nests
+    /// behind `GFP_KERNEL` allocations in `new_scene()` / `ensure_blocks_inner()`.
+    pub(crate) fn increment_by(&self, count: u32) {
+        self.counter.increment_by(count);
     }
 
     pub(crate) fn any_ref(&self) -> Arc<dyn core::any::Any + Send + Sync> {
@@ -1144,6 +1181,7 @@ impl Clone for Buffer::ver {
     fn clone(&self) -> Self {
         Buffer::ver {
             inner: self.inner.clone(),
+            counter: self.counter.clone(),
         }
     }
 }
@@ -1215,5 +1253,46 @@ impl BufferManager::ver {
 impl Clone for BufferManager::ver {
     fn clone(&self) -> Self {
         BufferManager::ver(self.0.clone())
+    }
+}
+
+#[kunit_tests(asahi_buffer_counter)]
+mod tests {
+    use super::increment_counter_raw;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use kernel::new_spinlock;
+    use kernel::prelude::*;
+    use kernel::sync::Arc;
+
+    #[test]
+    fn buffer_counter_increment_by_zero_is_noop() {
+        let count = AtomicU32::new(7);
+        increment_counter_raw(&count, 0);
+        assert_eq!(count.load(Ordering::Relaxed), 7);
+    }
+
+    #[test]
+    fn buffer_counter_increment_by_batch_and_wrap() {
+        let count = AtomicU32::new(0);
+        increment_counter_raw(&count, 3);
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+
+        count.store(u32::MAX - 1, Ordering::Relaxed);
+        increment_counter_raw(&count, 1);
+        assert_eq!(count.load(Ordering::Relaxed), u32::MAX);
+        increment_counter_raw(&count, 3);
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn buffer_counter_spinlock_safe_under_signalling_guard() -> Result {
+        let lock = Arc::pin_init(new_spinlock!((), "Buffer::counter_kunit"), GFP_KERNEL)?;
+        let count = AtomicU32::new(10);
+
+        let _signalling = kernel::dma_fence::SignallingGuard::new();
+        let _guard = lock.lock();
+        increment_counter_raw(&count, 2);
+        assert_eq!(count.load(Ordering::Relaxed), 12);
+        Ok(())
     }
 }
