@@ -1054,10 +1054,13 @@ static int tas2770_i2c_probe(struct i2c_client *client)
 	}
 
 	result = tas2770_register_codec(tas2770);
-	if (result)
+	if (result) {
 		dev_err(tas2770->dev, "Register codec failed.\n");
+		return result;
+	}
 
-	return result;
+	device_enable_async_suspend(&client->dev);
+	return 0;
 }
 
 static const struct i2c_device_id tas2770_i2c_id[] = {
