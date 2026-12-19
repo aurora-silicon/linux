@@ -154,11 +154,37 @@ kernel::of_device_table!(
         (of::DeviceId::new(c"apple,agx-t8142"), 0x8142u32),
         /* Every T6050 GPU node lists one of these (an M5 Max's starts with
          * "apple,agx-g17c"); the ID registers select the board (stock driver.rs:218-224). */
+        (of::DeviceId::new(c"gpu,t6050"), 0x6050u32),
         (of::DeviceId::new(c"apple,agx-t6050"), 0x6050u32),
         (of::DeviceId::new(c"apple,agx-g17s"), 0x6050u32),
         (of::DeviceId::new(c"apple,agx-t8152"), 0x8152u32),
     ]
 );
+
+/// Whether `drm/aurora` should bind a GPU of generation `gpu_gen`.
+///
+/// - `param == 0`: explicitly disabled.
+/// - `param > 0`: explicitly enabled.
+/// - `param < 0` (auto, default): M3+ (`gpu_gen >= 15`) always binds; M1/M2 (`gpu_gen < 15`)
+///   yields to `drm/asahi` when `CONFIG_DRM_ASAHI` is enabled, and binds in standalone kernels.
+pub(crate) const fn should_bind_generation(
+    gpu_gen: u32,
+    asahi_enabled: bool,
+    g13_g14_param: i32,
+    g15_plus_param: i32,
+) -> bool {
+    if gpu_gen < 15 {
+        if g13_g14_param == 0 {
+            false
+        } else if g13_g14_param > 0 {
+            true
+        } else {
+            !asahi_enabled
+        }
+    } else {
+        g15_plus_param != 0
+    }
+}
 
 struct SleepOps(bindings::dev_pm_ops);
 
@@ -405,17 +431,31 @@ impl platform::Driver for AuroraPlatformDriver {
         id_info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         let res: Result<Self::Data<'bound>> = (|| {
+            let chip_id = *id_info.ok_or(ENODEV)?;
+            let base_spec = chip::lookup_by_id(chip_id).ok_or(ENODEV)?;
+            if !should_bind_generation(
+                base_spec.gpu_gen,
+                cfg!(CONFIG_DRM_ASAHI),
+                crate::module_parameters::g13_g14_support.value(),
+                crate::module_parameters::g15_plus_support.value(),
+            ) {
+                dev_dbg!(
+                    pdev.as_ref(),
+                    "Aurora GPU: skipping {} probe by generation policy\n",
+                    base_spec.name,
+                );
+                return Err(ENODEV);
+            }
             /* Do not start GPU firmware in a restore kernel while hibernation resume from disk
              * is pending: the restored kernel expects a cold-staged ASC on cold restore. */
             // SAFETY: Only reads a global hibernation state flag.
             if unsafe { bindings::pm_hibernate_resume_pending() } {
                 return Err(EPROBE_DEFER);
             }
-            let chip_id = *id_info.ok_or(ENODEV)?;
             let mut spec = if chip_id == 0x8142 {
                 chip::select_t8142(crate::shim::of_machine_is_compatible(c"apple,j704"))
             } else {
-                chip::lookup_by_id(chip_id).ok_or(ENODEV)?
+                base_spec
             };
             let dev = pdev.as_ref();
             let raw_dev = dev.as_raw();
