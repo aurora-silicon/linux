@@ -608,6 +608,25 @@ impl<G: PooledGraph, const N: usize> IdlePool<G, N> {
         }
         ShrinkStep::Wait(next)
     }
+
+    /// Shrinks every unheld warm graph whose firmware work has finished,
+    /// including the last warm graph normally retained by [`Self::shrink_step`].
+    pub(crate) fn shrink_all_warm(&mut self, held: u64) -> usize {
+        let mut rest = self.warm() & !held;
+        let mut shrunk = 0usize;
+        while rest != 0 {
+            let i = rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            let Some(e) = self.slots.get_mut(i).and_then(Option::as_mut) else {
+                continue;
+            };
+            if e.graph.firmware_done() {
+                e.graph.shrink();
+                shrunk += 1;
+            }
+        }
+        shrunk
+    }
 }
 
 struct ClassicCompQuarantine {
@@ -754,10 +773,12 @@ pub(crate) enum CachedPairStep {
 /// `CLASSIC_REINIT_IDLE` after it came back; a scrubbed one but the lowest loses its pool
 /// `CLASSIC_RENDER_TRIM_IDLE` after it came back, if `trim` allows it then, else it is tried
 /// again that much later.
-pub(crate) fn cached_pair_step(pairs: &[Option<(u64, Delta)>], trim: bool) -> CachedPairStep {
+pub(crate) fn cached_pair_step_ex(
+    pairs: &[Option<(u64, Delta)>], trim: bool, keep_warm: bool,
+) -> CachedPairStep {
     let mut next: Option<Delta> = None;
     let mut due = None;
-    let mut warm_kept = false;
+    let mut warm_kept = !keep_warm;
     for (id, pair) in pairs.iter().enumerate() {
         let Some((owner, idle)) = *pair else { continue; };
         let left = if owner != 0 {
@@ -768,7 +789,7 @@ pub(crate) fn cached_pair_step(pairs: &[Option<(u64, Delta)>], trim: bool) -> Ca
             warm_kept = true;
             continue;
         } else {
-            let left = CLASSIC_RENDER_TRIM_IDLE - idle;
+            let left = if keep_warm { CLASSIC_RENDER_TRIM_IDLE - idle } else { Delta::ZERO };
             if left > Delta::ZERO {
                 left
             } else if !trim {
@@ -781,6 +802,10 @@ pub(crate) fn cached_pair_step(pairs: &[Option<(u64, Delta)>], trim: bool) -> Ca
         next = Some(next.map_or(left, |n| n.min(left)));
     }
     due.map_or(CachedPairStep::Wait(next), CachedPairStep::Trim)
+}
+
+pub(crate) fn cached_pair_step(pairs: &[Option<(u64, Delta)>], trim: bool) -> CachedPairStep {
+    cached_pair_step_ex(pairs, trim, true)
 }
 
 #[derive(Copy, Clone, Default, PartialEq, Eq)]
@@ -3692,6 +3717,7 @@ pub(crate) struct Firmware {
     event_pass_work: AtomicU64,
     sksm_shrink_work: AtomicU64,
     sksm_scrub_work: AtomicU64,
+    pressure_shrink: AtomicBool,
     channel_ack_work: AtomicU64,
     m5_idle_work: AtomicU64,
     m5_last_busy: AtomicU64,
@@ -4130,6 +4156,7 @@ impl Firmware {
                 sksm_rt_worker: AtomicU64::new(0), sksm_event_work: AtomicU64::new(0),
                 sksm_parked: AtomicBool::new(false), event_pass_work: AtomicU64::new(0),
                 sksm_shrink_work: AtomicU64::new(0), sksm_scrub_work: AtomicU64::new(0),
+                pressure_shrink: AtomicBool::new(false),
                 channel_ack_work: AtomicU64::new(0),
                 m5_idle_work: AtomicU64::new(0), m5_last_busy: AtomicU64::new(0),
                 m5_thermal_work: AtomicU64::new(0), m5_thermal_armed: AtomicBool::new(false),
@@ -9264,10 +9291,32 @@ impl Firmware {
     /// Scrubs the cached render pairs VMs rendered on and frees the pools of the idle ones
     /// ([`cached_pair_step`]). None is freed while a render pair is quarantined after a hang. The
     /// kick gate keeps GPU recovery and system sleep out meanwhile.
+    /// Ask the idle pool work item to drop even the last warm cached graph or
+    /// Classic render pool immediately under memory pressure. Lockless and safe
+    /// to call from reclaim paths.
+    pub(crate) fn request_pressure_shrink(&self) {
+        if self.spec.is_tier3()
+            || self.shutdown_done.load(Ordering::Acquire)
+            || !self.is_healthy()
+        {
+            return;
+        }
+        if self.pressure_shrink.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if self.spec.is_classic() {
+            shim::delayed_work_mod(self.classic_scrub_work(), 0);
+        } else {
+            shim::delayed_work_mod(self.sksm_shrink_work(), 0);
+        }
+    }
+
     fn run_classic_scrub(&self) {
+        let mut pressed = false;
         let next = loop {
             if self.shutdown_done.load(Ordering::Acquire) || !self.is_healthy() { return; }
             let Some(_gate) = self.try_enter_kick_gate() else { return; };
+            pressed |= self.pressure_shrink.swap(false, Ordering::AcqRel);
             let trim = !self.classic_render_quarantined();
             let now = Instant::now();
             let (step, mut pipe) = {
@@ -9279,7 +9328,7 @@ impl Firmware {
                     let idle = pipe.idle_since.map_or(Delta::ZERO, |t| now - t);
                     *pair = pipe.pool.as_ref().map(|rp| (rp.owner(), idle));
                 }
-                let step = cached_pair_step(&pairs, trim);
+                let step = cached_pair_step_ex(&pairs, trim, !pressed);
                 let id = match step {
                     CachedPairStep::Scrub(id) | CachedPairStep::Trim(id) => id,
                     CachedPairStep::Wait(next) => break next,
@@ -9593,11 +9642,17 @@ impl Firmware {
     }
 
     fn run_sksm_idle_shrink(&self) {
+        let mut pressed = false;
         let mut next = loop {
             if self.shutdown_done.load(Ordering::Acquire) || !self.is_healthy() { return; }
             let Some(_gate) = self.try_enter_kick_gate() else { return; };
+            pressed |= self.pressure_shrink.swap(false, Ordering::AcqRel);
             let mut pool = self.sksm_comp_graphs.lock();
             let held = self.sksm_comp_qids_held();
+            if pressed {
+                pool.shrink_all_warm(held);
+                break None;
+            }
             match pool.shrink_step(Instant::now(), held) {
                 ShrinkStep::Shrunk(_) => {}
                 ShrinkStep::Wait(w) => break w,
@@ -9606,8 +9661,13 @@ impl Firmware {
         loop {
             if self.shutdown_done.load(Ordering::Acquire) || !self.is_healthy() { return; }
             let Some(_gate) = self.try_enter_kick_gate() else { return; };
+            pressed |= self.pressure_shrink.swap(false, Ordering::AcqRel);
             let mut pool = self.sksm_render_graphs.lock();
             let held = u64::from(pool.in_use);
+            if pressed {
+                pool.graphs.shrink_all_warm(held);
+                break;
+            }
             match pool.graphs.shrink_step(Instant::now(), held) {
                 ShrinkStep::Shrunk(_) => {}
                 ShrinkStep::Wait(w) => {
@@ -9619,7 +9679,9 @@ impl Firmware {
         if !self.spec.is_classic() && !self.spec.is_m5_family()
             && !self.shutdown_done.load(Ordering::Acquire) && self.is_healthy() {
             let Some(_gate) = self.try_enter_kick_gate() else { return; };
-            if let Some(w) = crate::queue::vacate_idle_open_g17p_compute_pools(self, None, true).1 {
+            if let Some(w) =
+                crate::queue::vacate_idle_open_g17p_compute_pools(self, None, !pressed).1
+            {
                 next = Some(next.map_or(w, |n| n.min(w)));
             }
         }

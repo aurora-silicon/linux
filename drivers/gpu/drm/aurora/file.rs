@@ -377,15 +377,28 @@ impl IdleShrinker {
         if target > 0 {
             for slot in snapshot.iter_mut().take(snap_n) {
                 let Some((vm, queues)) = slot.take() else { continue };
+                /* Release retired TsVmap pins on idle queues before inspecting BOs. */
+                if owner.fw.spec().is_classic() {
+                    vm.drain_classic_render_timestamps_trylock();
+                }
+                if let Some(qs) = queues.try_lock() {
+                    for q in qs.iter().filter(|q| Arc::ptr_eq(&q.vm, &vm)) {
+                        q.drain_retired_timestamps_trylock();
+                    }
+                }
                 let freed = vm.reclaim_idle(target, gem::SHRINK_BO_BYTES, |attached| {
                     queues_drained(&owner.fw, &vm, &queues, attached)
                 });
                 total_freed = total_freed.saturating_add(freed);
                 if freed >= target {
+                    target = 0;
                     break;
                 }
                 target -= freed;
             }
+        }
+        if target > 0 {
+            owner.fw.request_pressure_shrink();
         }
         let pages = total_freed / PAGE_SIZE as u64;
         if pages == 0 {
@@ -426,6 +439,9 @@ impl IdleVms {
     }
 
     fn reclaim(&self, reg: &AuroraRegData<'_>, requester: Option<&Arc<Vm>>, incoming: u64) {
+        if reg.ledger.pressed() {
+            reg.fw.request_pressure_shrink();
+        }
         let mut target = reg.ledger.scan_target(incoming);
         if target == 0 { return; }
         let mut snapshot = KVec::new();
@@ -444,11 +460,23 @@ impl IdleVms {
         /* Pass 2: evict idle non-requester VMs if target is still unmet. */
         for (vm, queues) in snapshot {
             if requester.is_some_and(|own| Arc::ptr_eq(own, &vm)) { continue; }
+            /* Release retired TsVmap pins on idle queues before inspecting BOs. */
+            if reg.spec.is_classic() {
+                vm.drain_classic_render_timestamps_trylock();
+            }
+            if let Some(qs) = queues.try_lock() {
+                for q in qs.iter().filter(|q| Arc::ptr_eq(&q.vm, &vm)) {
+                    q.drain_retired_timestamps_trylock();
+                }
+            }
             let freed = vm.reclaim_idle(target, gem::SHRINK_BO_BYTES, |attached| {
                 queues_drained(&reg.fw, &vm, &queues, attached)
             });
-            if freed >= target { break; }
+            if freed >= target { return; }
             target -= freed;
+        }
+        if target > 0 {
+            reg.fw.request_pressure_shrink();
         }
     }
 }

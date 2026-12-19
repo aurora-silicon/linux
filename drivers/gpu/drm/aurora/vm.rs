@@ -3350,6 +3350,16 @@ impl Vm {
         }
     }
 
+    pub(crate) fn drain_classic_render_timestamps_trylock(&self) {
+        let slot = self
+            .classic_render_pipe
+            .try_lock()
+            .and_then(|g| g.as_ref().map(|st| st.stamp_slot.clone()));
+        if let Some(slot) = slot {
+            slot.drain_retired_timestamps();
+        }
+    }
+
     pub(crate) fn classic_render_barrier_info(&self) -> Option<(u64, u32, u32, bool)> {
         let guard = self.classic_render_pipe.lock();
         guard.as_ref().and_then(|st| {
