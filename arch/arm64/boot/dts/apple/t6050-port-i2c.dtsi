@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * T6050 USB-C retimer and display converter control buses.
+ * Both use clock ID 4, the same reference as I2C1 and I2C2.
+ */
+
+&ps_i2c6 {
+	status = "okay";
+};
+
+&ps_i2c8 {
+	status = "okay";
+};
+
+&i2c6 {
+	clocks = <&clkref>;
+	status = "okay";
+
+	retimer@18 {
+		compatible = "apple,t6050-atcrt", "apple,atcrt";
+		reg = <0x18>;
+	};
+
+	retimer@19 {
+		compatible = "apple,t6050-atcrt", "apple,atcrt";
+		reg = <0x19>;
+	};
+
+	retimer@1a {
+		compatible = "apple,t6050-atcrt", "apple,atcrt";
+		reg = <0x1a>;
+	};
+};
+
+&i2c8 {
+	clocks = <&clkref>;
+	status = "okay";
+
+#ifdef T6050_J775D
+	/* J775d has PCON1 in place of PCON0. */
+	display-converter@48 {
+		compatible = "apple,t6050-display-pcon", "apple,display-pcon";
+		reg = <0x48>;
+	};
+#else
+	display-converter@8 {
+		compatible = "apple,t6050-display-pcon", "apple,display-pcon";
+		reg = <0x8>;
+	};
+#endif
+};
