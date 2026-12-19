@@ -23,7 +23,7 @@ use kernel::{
         hrtimer::{
             HrTimerCallback, HrTimerCallbackContext, HrTimerPointer, HrTimerRestart, RelativeMode,
         },
-        msecs_to_jiffies, Delta, Jiffies, Monotonic,
+        Delta, Jiffies, Monotonic,
     },
     workqueue::{self, RawWorkItem},
 };
@@ -85,16 +85,20 @@ impl Shared {
                 }
                 let evented = self.evented.swap(false, Ordering::AcqRel);
                 match firmware.poll(evented, &mut done) {
-                    Ok(true) => self.rearm(firmware.engine.chan_wait),
+                    // After an event a lagging receipt is re-checked at the repoll interval.
+                    Ok(true) => self.rearm(firmware.engine.chan_wait || evented),
                     // Idle: nothing polls until new work arrives, so a PB reclaim that comes
-                    // due with more idle time gets one more pass then. A job's arrival brings
-                    // the poll work forward (the `resnap` timer's `poll_now`), which replaces
-                    // this expiry.
+                    // due with more idle time gets one more pass then, from the `resnap`
+                    // timer. Not from the poll work: a kick queued during this pass must not
+                    // be pushed out to the reclaim deadline. A job's arrival re-arms the
+                    // timer ([`Shared::rearm`]), which replaces this expiry.
                     Ok(false) => {
-                        if let Some(ns) = firmware.reclaim_delay_ns() {
-                            let ms = ns.div_ceil(1_000_000).min(u32::MAX as u64) as u32;
-                            self.mod_poll(msecs_to_jiffies(ms) + 1);
-                        }
+                        let mut handle = self.resnap_handle.lock();
+                        drop(handle.take());
+                        *handle = firmware.reclaim_delay_ns().map(|ns| {
+                            let ns = ns.min(i64::MAX as u64) as i64;
+                            self.clone().start(Delta::from_nanos(ns))
+                        });
                     }
                     Err(error) => self.fail_stop(error),
                 }
