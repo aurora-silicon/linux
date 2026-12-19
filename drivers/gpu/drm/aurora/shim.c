@@ -41,6 +41,8 @@
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/topology.h>
+#include <linux/shmem_fs.h>
+#include <linux/sizes.h>
 #include <uapi/linux/sched/types.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -251,11 +253,14 @@ bool aurora_shim_module_try_get(void);
 int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 			    bool readonly, struct page ***pages_out,
 			    unsigned long *nr_pages_out,
+			    unsigned long *file_pages_out,
 			    struct sg_table **sgt_out,
 			    struct mm_struct **mm_out);
 void aurora_shim_userptr_unpin(struct device *dev, struct page **pages,
-			       unsigned long nr_pages, struct sg_table *sgt,
+			       unsigned long nr_pages,
+			       unsigned long file_pages, struct sg_table *sgt,
 			       bool readonly, struct mm_struct *mm);
+int aurora_shim_userptr_headroom_selftest(void);
 struct aurora_sg_cursor;
 int aurora_shim_sg_cursor_init(struct aurora_sg_cursor *c, struct sg_table *sgt,
 			       size_t start, size_t count);
@@ -4175,18 +4180,156 @@ void aurora_shim_cpu_capacity_bounds(u32 *max_non_top_out, u32 *top_out)
 		*top_out = (u32)min_t(unsigned long, top, SCHED_CAPACITY_SCALE);
 }
 
+/*
+ * GEM_USERPTR headroom, as in drm/asahi: an import may not push available
+ * memory (MemAvailable) below 1/8 of RAM, capped at 2 GiB (about 1.9 GiB on a
+ * 16 GiB Mac). Pinned pages cannot be reclaimed, so an import past that point
+ * would drive reclaim into a livelock and the OOM killer onto whatever else
+ * runs, the compositor first; it fails with -ENOMEM instead.
+ */
+#define AURORA_USERPTR_RESERVE_MAX		SZ_2G
+/*
+ * Imports smaller than this skip the reserve, so small buffers keep working
+ * while MemAvailable is under it, which is normal with a browser or game open.
+ */
+#define AURORA_USERPTR_HEADROOM_MIN_BYTES	SZ_16M
+/* Pages pinned per pin_user_pages_fast() call: 64 MiB at 16 KiB pages. */
+#define AURORA_USERPTR_PIN_CHUNK		4096UL
+
+static u64 aurora_userptr_reserve_bytes(u64 total_ram)
+{
+	return min_t(u64, total_ram / 8, AURORA_USERPTR_RESERVE_MAX);
+}
+
+static bool aurora_userptr_headroom_enforced(u64 size)
+{
+	return size >= AURORA_USERPTR_HEADROOM_MIN_BYTES;
+}
+
+/*
+ * Whether an import of @size bytes, @file_bytes of them in file-backed
+ * mappings, is refused before pinning: pinning those can take all of them off
+ * MemAvailable, and @avail cannot spare that and keep @reserve.
+ */
+static bool aurora_userptr_precheck_refused(u64 size, u64 file_bytes,
+					    u64 avail, u64 reserve)
+{
+	if (!aurora_userptr_headroom_enforced(size) ||
+	    file_bytes < AURORA_USERPTR_HEADROOM_MIN_BYTES)
+		return false;
+	return avail < reserve || file_bytes > avail - reserve;
+}
+
+/*
+ * Whether pinning a chunk of @chunk_bytes left available memory below
+ * @reserve by using up memory: pinning evictable file-LRU pages
+ * (@file_pages), or faulting or swapping in at least half the chunk.
+ * Pinning anonymous memory that is already resident takes nothing off
+ * MemAvailable, so it is allowed below the reserve; comparing the drop with
+ * half the chunk keeps unrelated page faults elsewhere from refusing it.
+ */
+static bool aurora_userptr_chunk_exceeded_reserve(u64 avail_before,
+						  u64 avail_after,
+						  u64 chunk_bytes,
+						  unsigned long file_pages,
+						  u64 reserve)
+{
+	if (avail_after >= reserve)
+		return false;
+	if (file_pages)
+		return true;
+	return avail_before > avail_after &&
+	       avail_before - avail_after >= max_t(u64, chunk_bytes / 2, 1);
+}
+
+static u64 aurora_userptr_mem_available(void)
+{
+	/* Already excludes file pages counted as pinned below. */
+	return (u64)si_mem_available() << PAGE_SHIFT;
+}
+
+/*
+ * Bytes of [@addr, @addr + @size) in @mm mapped by regular file-backed VMAs
+ * that are not shmem and not mlocked. A long-term pin keeps their page cache
+ * from being evicted (MAP_SHARED) or copies it into new anonymous pages
+ * (MAP_PRIVATE), either way taking up to this much off MemAvailable.
+ */
+static int aurora_userptr_range_file_bytes(struct mm_struct *mm,
+					   unsigned long addr,
+					   unsigned long size, u64 *out)
+{
+	unsigned long end = addr + size;
+	unsigned long cur = addr;
+	u64 total = 0;
+
+	*out = 0;
+	if (!size || end < addr)
+		return 0;
+	if (mmap_read_lock_killable(mm))
+		return -EINTR;
+	while (cur < end) {
+		struct vm_area_struct *vma = find_vma(mm, cur);
+		unsigned long seg_start, seg_end;
+
+		if (!vma || vma->vm_start >= end)
+			break;
+		seg_start = max(cur, vma->vm_start);
+		seg_end = min(end, vma->vm_end);
+		if (vma->vm_file && !(vma->vm_flags & VM_LOCKED) &&
+		    !shmem_mapping(vma->vm_file->f_mapping))
+			total += seg_end - seg_start;
+		cur = seg_end;
+	}
+	mmap_read_unlock(mm);
+	*out = total;
+	return 0;
+}
+
+/*
+ * Pages of @pages[0..@count) on the evictable file LRU: not anonymous, not
+ * swap-backed (shmem), not unevictable or mlocked. si_mem_available() counts
+ * these as reclaimable until si_mem_account_pinned_file_pages() says they are
+ * pinned.
+ */
+static unsigned long aurora_userptr_count_file_lru(struct page **pages,
+						   unsigned long count)
+{
+	unsigned long i, file_pages = 0;
+
+	for (i = 0; i < count; i++) {
+		struct folio *folio = page_folio(pages[i]);
+
+		if (!folio_test_anon(folio) && !folio_test_swapbacked(folio) &&
+		    !folio_test_unevictable(folio) && !folio_test_mlocked(folio))
+			file_pages++;
+	}
+	return file_pages;
+}
+
+/*
+ * Pins @size bytes at @userptr in the current process, long-term, and maps
+ * them for @dev. All of the range is pinned or none of it. Fails with -ENOMEM
+ * where the import would push available memory below the reserve, -EINTR on a
+ * fatal signal, and -EFAULT where a page cannot be pinned. On success
+ * *@file_pages_out pages are accounted with si_mem_account_pinned_file_pages(),
+ * which aurora_shim_userptr_unpin() reverses.
+ */
 int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 			    bool readonly, struct page ***pages_out,
 			    unsigned long *nr_pages_out,
+			    unsigned long *file_pages_out,
 			    struct sg_table **sgt_out,
 			    struct mm_struct **mm_out)
 {
 	unsigned long nr_pages = size >> PAGE_SHIFT;
 	unsigned int gup_flags = FOLL_LONGTERM | (readonly ? 0 : FOLL_WRITE);
+	bool enforce = aurora_userptr_headroom_enforced(size);
 	struct mm_struct *mm = current->mm;
+	unsigned long file_pages = 0;
+	unsigned long done = 0;
 	struct page **pages;
 	struct sg_table *sgt;
-	long pinned;
+	u64 reserve = 0;
 	int ret;
 
 	if (!nr_pages || !dev || (size & ~PAGE_MASK) ||
@@ -4195,61 +4338,103 @@ int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 	if (!mm)
 		return -EFAULT;
 
+	if (enforce) {
+		u64 file_bytes;
+
+		reserve = aurora_userptr_reserve_bytes((u64)totalram_pages()
+						       << PAGE_SHIFT);
+		ret = aurora_userptr_range_file_bytes(mm, userptr, size,
+						      &file_bytes);
+		if (ret)
+			return ret;
+		if (aurora_userptr_precheck_refused(size, file_bytes,
+						    aurora_userptr_mem_available(),
+						    reserve))
+			return -ENOMEM;
+	}
+
 	pages = kvmalloc_array(nr_pages, sizeof(*pages), GFP_KERNEL);
 	if (!pages)
 		return -ENOMEM;
 
-	pinned = pin_user_pages_fast((unsigned long)userptr, nr_pages,
-				     gup_flags, pages);
-	if (pinned < 0) {
-		kvfree(pages);
-		return (int)pinned;
-	}
-	if ((unsigned long)pinned != nr_pages) {
-		if (pinned > 0)
-			unpin_user_pages(pages, pinned);
-		kvfree(pages);
-		return -EFAULT;
+	while (done < nr_pages) {
+		unsigned long chunk = min(nr_pages - done,
+					  AURORA_USERPTR_PIN_CHUNK);
+		u64 avail_before = 0;
+		unsigned long file;
+		long pinned;
+
+		if (fatal_signal_pending(current)) {
+			ret = -EINTR;
+			goto unpin;
+		}
+		if (enforce)
+			avail_before = aurora_userptr_mem_available();
+		pinned = pin_user_pages_fast(userptr + (done << PAGE_SHIFT),
+					     chunk, gup_flags, pages + done);
+		if (pinned <= 0) {
+			ret = pinned ? (int)pinned : -EFAULT;
+			goto unpin;
+		}
+		pinned = min_t(unsigned long, pinned, chunk);
+		file = aurora_userptr_count_file_lru(pages + done, pinned);
+		done += pinned;
+		if (file) {
+			si_mem_account_pinned_file_pages(file);
+			file_pages += file;
+		}
+		if (enforce &&
+		    aurora_userptr_chunk_exceeded_reserve(avail_before,
+							  aurora_userptr_mem_available(),
+							  (u64)pinned << PAGE_SHIFT,
+							  file, reserve)) {
+			ret = -ENOMEM;
+			goto unpin;
+		}
 	}
 
 	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
 	if (!sgt) {
-		unpin_user_pages(pages, nr_pages);
-		kvfree(pages);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto unpin;
 	}
 
 	ret = sg_alloc_table_from_pages(sgt, pages, nr_pages, 0, size,
 					GFP_KERNEL);
-	if (ret) {
-		kfree(sgt);
-		unpin_user_pages(pages, nr_pages);
-		kvfree(pages);
-		return ret;
-	}
+	if (ret)
+		goto free_sgt;
 
 	ret = dma_map_sgtable(dev, sgt,
 			      readonly ? DMA_TO_DEVICE : DMA_BIDIRECTIONAL, 0);
-	if (ret) {
-		sg_free_table(sgt);
-		kfree(sgt);
-		unpin_user_pages(pages, nr_pages);
-		kvfree(pages);
-		return ret;
-	}
+	if (ret)
+		goto free_table;
 
 	mmgrab(mm);
 	atomic64_add(nr_pages, &mm->pinned_vm);
 
 	*pages_out = pages;
 	*nr_pages_out = nr_pages;
+	*file_pages_out = file_pages;
 	*sgt_out = sgt;
 	*mm_out = mm;
 	return 0;
+
+free_table:
+	sg_free_table(sgt);
+free_sgt:
+	kfree(sgt);
+unpin:
+	if (done)
+		unpin_user_pages(pages, done);
+	if (file_pages)
+		si_mem_account_pinned_file_pages(-(long)file_pages);
+	kvfree(pages);
+	return ret;
 }
 
 void aurora_shim_userptr_unpin(struct device *dev, struct page **pages,
-			       unsigned long nr_pages, struct sg_table *sgt,
+			       unsigned long nr_pages,
+			       unsigned long file_pages, struct sg_table *sgt,
 			       bool readonly, struct mm_struct *mm)
 {
 	if (sgt) {
@@ -4265,10 +4450,91 @@ void aurora_shim_userptr_unpin(struct device *dev, struct page **pages,
 		unpin_user_pages_dirty_lock(pages, nr_pages, !readonly);
 		kvfree(pages);
 	}
+	if (file_pages)
+		si_mem_account_pinned_file_pages(-(long)file_pages);
 	if (mm) {
 		atomic64_sub(nr_pages, &mm->pinned_vm);
 		mmdrop(mm);
 	}
+}
+
+/* Returns 0, or the number of the first userptr headroom case that fails. */
+int aurora_shim_userptr_headroom_selftest(void)
+{
+	static const struct {
+		u64 before, after, chunk;
+		unsigned long file;
+		bool exceeded;
+	} chunks[] = {
+		/* Above the reserve: always allowed. */
+		{ 4ULL * SZ_1G, 3ULL * SZ_1G, SZ_64M, 1024, false },
+		{ 3ULL * SZ_1G, SZ_2G, SZ_64M, 1024, false },
+		/* Resident anonymous memory below it, small drops: allowed. */
+		{ SZ_1G, SZ_1G, SZ_64M, 0, false },
+		{ SZ_1G, 1100ULL * SZ_1M, SZ_64M, 0, false },
+		{ 1900ULL * SZ_1M, 1899ULL * SZ_1M, SZ_64M, 0, false },
+		{ 1900ULL * SZ_1M, 1900ULL * SZ_1M - SZ_32M + 1, SZ_64M, 0,
+		  false },
+		/* Faulting or swapping in half the chunk or more: refused. */
+		{ 1900ULL * SZ_1M, 1900ULL * SZ_1M - SZ_32M, SZ_64M, 0, true },
+		{ 2100ULL * SZ_1M, 2000ULL * SZ_1M, SZ_64M, 0, true },
+		{ SZ_1G, 960ULL * SZ_1M, SZ_64M, 0, true },
+		/* Pinning file-LRU pages below it: always refused. */
+		{ SZ_1G, SZ_1G, SZ_64M, 64, true },
+	};
+	static const struct {
+		u64 size, file, avail;
+		bool refused;
+	} prechecks[] = {
+		/* Under 16 MiB, or under 16 MiB of file pages: no check. */
+		{ SZ_16M - PAGE_SIZE, SZ_16M - PAGE_SIZE, 0, false },
+		{ SZ_1G, SZ_16M - PAGE_SIZE, 0, false },
+		{ SZ_1G, 0, SZ_1G, false },
+		/* File pages must fit above the reserve. */
+		{ SZ_16M, SZ_16M, SZ_2G + SZ_16M, false },
+		{ SZ_16M, SZ_16M, SZ_2G + SZ_16M - 1, true },
+		{ 10ULL * SZ_1G, 10ULL * SZ_1G, 12ULL * SZ_1G, false },
+		{ 10ULL * SZ_1G, 10ULL * SZ_1G, 11ULL * SZ_1G, true },
+		{ SZ_1G, SZ_16M, SZ_1G, true },
+	};
+	u64 reserve = aurora_userptr_reserve_bytes(16ULL * SZ_1G);
+	unsigned int i, n = 1;
+
+	if (aurora_userptr_reserve_bytes(SZ_512M) != SZ_64M)
+		return n;
+	n++;
+	if (aurora_userptr_reserve_bytes(SZ_1G) != SZ_128M)
+		return n;
+	n++;
+	if (reserve != SZ_2G)
+		return n;
+	n++;
+	if (aurora_userptr_reserve_bytes(128ULL * SZ_1G) != SZ_2G)
+		return n;
+	n++;
+	if (aurora_userptr_headroom_enforced(SZ_16M - 1) ||
+	    !aurora_userptr_headroom_enforced(SZ_16M))
+		return n;
+	for (i = 0; i < ARRAY_SIZE(chunks); i++) {
+		n++;
+		if (aurora_userptr_chunk_exceeded_reserve(chunks[i].before,
+							  chunks[i].after,
+							  chunks[i].chunk,
+							  chunks[i].file,
+							  reserve) !=
+		    chunks[i].exceeded)
+			return n;
+	}
+	for (i = 0; i < ARRAY_SIZE(prechecks); i++) {
+		n++;
+		if (aurora_userptr_precheck_refused(prechecks[i].size,
+						    prechecks[i].file,
+						    prechecks[i].avail,
+						    reserve) !=
+		    prechecks[i].refused)
+			return n;
+	}
+	return 0;
 }
 
 struct aurora_sg_cursor {

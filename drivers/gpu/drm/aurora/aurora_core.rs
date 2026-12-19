@@ -928,6 +928,11 @@ mod tests {
     }
 
     #[test]
+    fn test_userptr_headroom_policy() {
+        eqs!(shim::userptr_headroom_selftest() => 0);
+    }
+
+    #[test]
     fn test_pt_prepare_write_clear_reclaim() {
         let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
         let (va, size, base) = (0x1_0200_0000u64 - 2 * 16384, 4 * 16384u64, pt.pt_pages);
