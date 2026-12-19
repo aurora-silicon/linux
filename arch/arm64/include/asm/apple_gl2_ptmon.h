@@ -786,6 +786,15 @@ const struct gl2_pt_uat_scan_diag *apple_gl2_ptmon_uat_scan_diag(void);
 const struct gl2_pt_uat_scan_log *apple_gl2_ptmon_uat_scan_log(void);
 const struct gl2_pt_crash_record *apple_gl2_ptmon_crash_record(void);
 const struct gl2_pt_dma_inv_view *apple_gl2_ptmon_dma_inv(void);
+#ifdef CONFIG_ARM64_APPLE_GL2_DMA
+bool apple_gl2_dma_page_is_protected(phys_addr_t pa, bool ram_only);
+#else
+static inline bool apple_gl2_dma_page_is_protected(phys_addr_t pa,
+						   bool ram_only)
+{
+	return false;
+}
+#endif
 u32 apple_gl2_ptmon_dma_inv_bad_version(void);
 const struct gl2_pt_dma_leaf_view *apple_gl2_ptmon_dma_leaf(void);
 void apple_gl2_ptmon_read_kstats(struct apple_gl2_ptmon_kstats *total);

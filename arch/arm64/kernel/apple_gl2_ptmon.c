@@ -97,11 +97,22 @@ static struct ptmon_phys_range ptmon_devmem_ram __ro_after_init;
 
 static void __init ptmon_add_devmem_deny_range(phys_addr_t start, u64 size)
 {
+	phys_addr_t first = ALIGN_DOWN(start, PAGE_SIZE);
+
 	if (!size || ptmon_devmem_deny_nr >= PTMON_MAX_DEVMEM_DENY_RANGES)
 		return;
-	ptmon_devmem_deny[ptmon_devmem_deny_nr].start = start;
-	ptmon_devmem_deny[ptmon_devmem_deny_nr].size = size;
+	/* Whole pages: the callers test one address per page. */
+	ptmon_devmem_deny[ptmon_devmem_deny_nr].start = first;
+	ptmon_devmem_deny[ptmon_devmem_deny_nr].size =
+		PAGE_ALIGN(start + size) - first;
 	ptmon_devmem_deny_nr++;
+}
+
+/* False for every address while the RAM range is unknown. */
+static bool ptmon_pa_is_ram(phys_addr_t pa)
+{
+	return pa >= ptmon_devmem_ram.start &&
+	       (u64)(pa - ptmon_devmem_ram.start) < ptmon_devmem_ram.size;
 }
 
 /*
@@ -121,14 +132,19 @@ bool apple_gl2_ptmon_user_pfn_allowed(phys_addr_t pa)
 		if (pa >= start && (u64)(pa - start) < size)
 			return false;
 	}
-	return !apple_gl2_dma_mmio_is_mediated(pa & PAGE_MASK, PAGE_SIZE);
+	/*
+	 * Protected register ranges lie outside RAM, so a RAM page only needs
+	 * the GPU page-table regions checked. This keeps the common case, a
+	 * driver inserting its own RAM pages on a fault, to a few compares.
+	 */
+	return !apple_gl2_dma_page_is_protected(pa & PAGE_MASK,
+						ptmon_pa_is_ram(pa));
 }
 
 /* /dev/mem additionally never maps RAM the monitor tracks. */
 bool apple_gl2_ptmon_devmem_allowed(phys_addr_t pa)
 {
-	if (pa >= ptmon_devmem_ram.start &&
-	    (u64)(pa - ptmon_devmem_ram.start) < ptmon_devmem_ram.size)
+	if (ptmon_pa_is_ram(pa))
 		return false;
 	return apple_gl2_ptmon_user_pfn_allowed(pa);
 }

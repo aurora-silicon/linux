@@ -215,6 +215,35 @@ static bool gl2_dma_mmio_is_mediated(phys_addr_t pa, size_t size)
 	return gl2_dma_check_protected_mmio(pa, size, NULL) != 0;
 }
 
+/*
+ * Whether the page at @pa holds a range the monitor protects. Unlike
+ * apple_gl2_dma_mmio_is_mediated() this does not depend on a DMA backend
+ * being active: it reads the monitor's inventory and the registered GPU
+ * page-table regions directly. With @ram_only the caller knows @pa is RAM
+ * and only the GPU regions are checked: the monitor refuses a mediated
+ * inventory entry that overlaps RAM, and itself consults the inventory only
+ * for non-RAM pages.
+ */
+bool apple_gl2_dma_page_is_protected(phys_addr_t pa, bool ram_only)
+{
+	unsigned int cnt, i;
+
+	if (!ram_only)
+		return gl2_dma_check_protected_mmio(pa, PAGE_SIZE, NULL) != 0;
+
+	/* Pairs with smp_store_release() in gl2_dma_record_uat_range(). */
+	cnt = smp_load_acquire(&gl2_dma_uat_count);
+	for (i = 0; i < cnt; i++) {
+		phys_addr_t start = gl2_dma_uat_ranges[i].start & PAGE_MASK;
+		phys_addr_t end = PAGE_ALIGN(gl2_dma_uat_ranges[i].start +
+					     gl2_dma_uat_ranges[i].size);
+
+		if (pa >= start && pa < end)
+			return true;
+	}
+	return false;
+}
+
 static int apple_gl2_dma_ioremap_hook(phys_addr_t phys_addr, size_t size,
 				      pgprot_t *prot)
 {
