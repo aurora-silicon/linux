@@ -55,8 +55,12 @@ bool aurora_shim_sleep_commit_finish(void *ptr, u32 *saved, bool *ok_out);
 int aurora_shim_rtkit_prepare_restart(struct apple_rtkit *rtk, void __iomem *cpu);
 u64 aurora_shim_readq(const void __iomem *ptr);
 void aurora_shim_writeq(u64 val, void __iomem *ptr);
+int aurora_shim_memory_sysfs_register(struct device *dev, void *ctx,
+				      aurora_stage_a_show_fn show);
 int aurora_shim_stage_a_sysfs_register(struct device *dev, void *ctx,
 				       aurora_stage_a_show_fn show,
 				       aurora_stage_a_store_fn store);
+struct dma_resv;
+bool aurora_shim_dma_resv_trylock(struct dma_resv *resv);
 
 #endif /* DRM_AURORA_SLEEP_H */

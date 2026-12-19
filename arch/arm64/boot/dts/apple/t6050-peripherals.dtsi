@@ -1331,7 +1331,7 @@
 		      <0x23 0x88000000 0x0 0x8000>;
 		#clock-cells = <1>;
 		apple,pmgr = <&pmgr0>;
-		status = "disabled";
+		status = "okay";
 	};
 };
 
@@ -2688,6 +2688,7 @@
 		mbox-names = "mbox";
 		iommus = <&dcp_dart 23>;
 		apple,hdcp-channels = <5>;
+		apple,iomfb-surfaces = <1 1 0 0>;
 		status = "disabled";
 
 		piodma {
@@ -2825,6 +2826,7 @@
 		mbox-names = "mbox";
 		iommus = <&dcpext1_dart 23>;
 		apple,hdcp-channels = <9 10>;
+		apple,iomfb-surfaces = <1 1 0 0>;
 		apple,bw-scratch = <&dcpext0_pmc 0 5 0x30000>;
 		apple,dcp-index = <2>;
 		apple,clock-ids;
@@ -2927,6 +2929,7 @@
 		mbox-names = "mbox";
 		iommus = <&dcpext2_dart 23>;
 		apple,hdcp-channels = <11 12>;
+		apple,iomfb-surfaces = <1 1 0 0>;
 		apple,bw-scratch = <&dcpext0_pmc 0 5 0x34000>;
 		apple,dcp-index = <3>;
 		apple,clock-ids;
@@ -3029,6 +3032,7 @@
 		mbox-names = "mbox";
 		iommus = <&dcpext3_dart 23>;
 		apple,hdcp-channels = <13 14>;
+		apple,iomfb-surfaces = <1 1 0 0>;
 		apple,bw-scratch = <&dcpext0_pmc 0 5 0x38000>;
 		apple,dcp-index = <4>;
 		apple,clock-ids;

@@ -129,6 +129,7 @@ int tb_cio_sleep_prepare(struct tb *tb)
 	tb_cio_release_xdomains(tb, tb->root_switch);
 	tcm->hotplug_active = false;
 	tcm->cio_prepared = true;
+	WRITE_ONCE(tcm->cio_wake_aborted, false);
 	/*
 	 * Displays do not survive the host router's power cycle: release them
 	 * now, while their owners still run, and pair them again afterwards as
@@ -211,6 +212,26 @@ static int tb_cio_wait_links(struct tb *tb)
 }
 
 /*
+ * Like tb_sw_set_unplugged(), but skip routers already marked unplugged earlier
+ * during the same wake (including nested routers) so tb_sw_WARN() does not
+ * fire.
+ */
+static void tb_cio_mark_unplugged(struct tb_switch *sw)
+{
+	struct tb_port *port;
+
+	if (sw->is_unplugged)
+		return;
+	sw->is_unplugged = true;
+	tb_switch_for_each_port(sw, port) {
+		if (tb_port_has_remote(port))
+			tb_cio_mark_unplugged(port->remote->sw);
+		else if (port->xdomain)
+			port->xdomain->is_unplugged = true;
+	}
+}
+
+/*
  * Return the number of routers lost during replay, or a negative error if
  * we could not check the topology. A failed local request says nothing
  * about whether a peer is still connected.
@@ -234,7 +255,7 @@ static int tb_cio_retire_gone(struct tb_switch *sw)
 		ret = tb_sw_read(peer, &id, TB_CFG_SWITCH, 0, 1);
 		if (ret == -ENOTCONN || ret == -ETIMEDOUT) {
 			tb_port_warn(port, "lost during the CIO wake, disconnecting\n");
-			tb_sw_set_unplugged(peer);
+			tb_cio_mark_unplugged(peer);
 			gone++;
 			continue;
 		}
@@ -573,6 +594,45 @@ int tb_cio_wake(struct tb *tb, bool *host_pci_lost)
 }
 EXPORT_SYMBOL_FOR_MODULES(tb_cio_wake, "thunderbolt_apple");
 
+/*
+ * Retire downstream routers and close the CIO sleep transaction after a failed
+ * tb_cio_wake() or controller restart so system resume can finish without
+ * panicking and the lost-link path can restart the port. When the NHI is
+ * already marked going_away (the controller did not come back), leave the
+ * control channel stopped so later teardown touches no NHI rings.
+ */
+void tb_cio_wake_abort_to_lost(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_port *port;
+
+	guard(mutex)(&tb->lock);
+	if (!tcm->cio_prepared)
+		return;
+	if (tcm->cio_ctl_stopped) {
+		if (!tb->nhi->going_away)
+			tb_ctl_start(tb->ctl);
+		tcm->cio_ctl_stopped = false;
+	}
+	tb_switch_for_each_port(tb->root_switch, port) {
+		if (tb_port_is_null(port) && tb_port_has_remote(port))
+			tb_cio_mark_unplugged(port->remote->sw);
+	}
+	tcm->cio_router.valid = false;
+	tcm->cio_host_slept = false;
+	tcm->cio_changed = false;
+	WRITE_ONCE(tcm->cio_wake_aborted, true);
+}
+EXPORT_SYMBOL_FOR_MODULES(tb_cio_wake_abort_to_lost, "thunderbolt_apple");
+
+bool tb_cio_wake_aborted(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+
+	return tb->cm_ops == &tb_cm_ops && READ_ONCE(tcm->cio_wake_aborted);
+}
+EXPORT_SYMBOL_FOR_MODULES(tb_cio_wake_aborted, "thunderbolt_apple");
+
 void tb_cio_sleep_complete(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);
@@ -587,6 +647,12 @@ void tb_cio_sleep_complete(struct tb *tb)
 	list_for_each_entry(tunnel, &tcm->tunnel_list, list)
 		tb_tunnel_sleep_complete(tunnel);
 	tcm->cio_prepared = false;
+	if (tcm->cio_wake_aborted) {
+		tcm->cio_dp_released = false;
+		tcm->cio_bw_pending = 0;
+		tcm->resume_cleanup_pending = true;
+		return;
+	}
 	tcm->hotplug_active = true;
 	if (tcm->cio_dp_released) {
 		tcm->cio_dp_released = false;

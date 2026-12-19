@@ -48,6 +48,7 @@ pub(crate) struct AuroraRegData<'a> {
     pub(crate) fw: Arc<Firmware>,
     /// GPU memory accounting and admission (stock `memacct::LEDGER`), shared with the firmware.
     pub(crate) ledger: Arc<crate::gem::Ledger>,
+    pub(crate) idle: crate::file::IdleVms,
     pub(crate) next_vm_id: AtomicU32,
     pub(crate) next_queue_id: AtomicU32,
     /// The device's pools shared between processes.
@@ -96,6 +97,8 @@ impl drm::driver::Driver for AuroraDrmDriver {
             ioctl::AUTH | ioctl::RENDER_ALLOW, crate::file::AuroraFile::queue_destroy),
         (AURORA_KICK,            drm_aurora_kick,
             ioctl::AUTH | ioctl::RENDER_ALLOW, crate::file::AuroraFile::kick),
+        (AURORA_GEM_MADVISE,     drm_aurora_gem_madvise,
+            ioctl::AUTH | ioctl::RENDER_ALLOW, crate::file::AuroraFile::gem_madvise),
     }
 }
 
@@ -300,6 +303,20 @@ static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
     ..unsafe { core::mem::zeroed() }
 });
 
+/// # Safety
+///
+/// Firmware holds the ledger until shutdown unregisters both attributes and
+/// drains their callbacks. Sysfs lends the callback an exclusive output page.
+unsafe extern "C" fn memory_sysfs_show(ctx: *mut c_void, buf: *mut u8, cap: usize) -> isize {
+    // SAFETY: See the registration and lifetime contract above.
+    let ledger = unsafe { &*ctx.cast::<crate::gem::Ledger>() };
+    // SAFETY: Sysfs supplies the output page and its length.
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf, cap) };
+    let mut w = BufWriter { buf: slice, pos: 0 };
+    let _ = ledger.snapshot(&mut w);
+    w.pos as isize
+}
+
 struct BufWriter<'a> {
     buf: &'a mut [u8],
     pos: usize,
@@ -404,6 +421,21 @@ impl platform::Driver for AuroraPlatformDriver {
             let raw_dev = dev.as_raw();
             if let Some(fw_ver) = crate::abi::read_os_fw_version(raw_dev) {
                 spec = chip::select_sksm_for_fw(spec, fw_ver);
+                let prof = crate::abi::select_profile(spec, raw_dev);
+                if crate::abi::firmware_predates_profile(spec, prof, fw_ver) {
+                    dev_err!(
+                        dev,
+                        "Aurora GPU: {} runs only {}.{}.{} (26B123) GPU firmware, but macOS {}.{}.{} firmware is booted; not starting the GPU\n",
+                        spec.name,
+                        prof.major,
+                        prof.minor,
+                        prof.patch,
+                        fw_ver[0],
+                        fw_ver[1],
+                        fw_ver[2],
+                    );
+                    return Err(ENODEV);
+                }
             }
             crate::abi::validate_device_handoff(spec, raw_dev)?;
             // SAFETY: `pdev` embeds `struct device` at `bindings::platform_device::dev`.
@@ -632,10 +664,11 @@ impl platform::Driver for AuroraPlatformDriver {
             /* Stage 4: RTKit firmware boot. The firmware reads the ledger's pressure for the kills it
              * holds (`fw::sksm_kill_now`). */
             dev_dbg!(dev, "Aurora GPU probe [4/5]: starting RTKit firmware\n");
-            let ledger = Arc::new(
-                crate::gem::Ledger::new(topo.memory_limit, topo.client_memory_limit),
-                GFP_KERNEL,
-            )?;
+            let mut limits = crate::gem::Ledger::new(topo.memory_limit, topo.client_memory_limit);
+            if spec.private_heap() {
+                limits = limits.with_private_heap(topo.total_system_ram);
+            }
+            let ledger = Arc::new(limits, GFP_KERNEL)?;
             let fw = Firmware::boot(
                 raw_dev,
                 raw_pdev,
@@ -647,6 +680,13 @@ impl platform::Driver for AuroraPlatformDriver {
                 asc,
                 sgx,
             )?;
+            let idle = match crate::file::IdleVms::new(fw.clone(), ledger.clone()) {
+                Ok(idle) => idle,
+                Err(e) => {
+                    fw.shutdown();
+                    return Err(e);
+                }
+            };
             /* Stopped GPU firmware does not start again on this boot (Classic re-probes time
              * out on the GFX power domain, G17P fails RTKit endpoint discovery), and it calls
              * back into this module: keep the module loaded until reboot. */
@@ -670,6 +710,7 @@ impl platform::Driver for AuroraPlatformDriver {
             }
 
             /* Stage 5: Register DRM device */
+            let reg_ledger = ledger.clone();
             let (drm_aref, reg) = match (|| -> Result<(ARef<AuroraDrmDevice>, drm::Registration<'bound, AuroraDrmDriver>)> {
                 let drm_unreg = drm::UnregisteredDevice::<AuroraDrmDriver>::new(pdev, Ok(()))?;
                 let drm_aref: ARef<AuroraDrmDevice> = (&*drm_unreg).into();
@@ -683,7 +724,8 @@ impl platform::Driver for AuroraPlatformDriver {
                     compute_policy,
                     uat: uat_reg,
                     fw: fw_reg,
-                    ledger,
+                    ledger: reg_ledger,
+                    idle,
                     next_vm_id: AtomicU32::new(1),
                     next_queue_id: AtomicU32::new(1),
                     quota,
@@ -703,6 +745,13 @@ impl platform::Driver for AuroraPlatformDriver {
             };
 
             fw.set_wedge_target(drm_aref.clone());
+            if ledger.capacity != 0 {
+                if let Err(e) = crate::shim::memory_sysfs_register(
+                    raw_dev, Arc::as_ptr(&ledger).cast::<c_void>().cast_mut(), memory_sysfs_show,
+                ) {
+                    dev_warn!(dev, "GPU memory accounting unavailable: {:?}\n", e);
+                }
+            }
             if fw.stage_a_available() {
                 if let Err(e) = crate::shim::stage_a_sysfs_register(
                     raw_dev,

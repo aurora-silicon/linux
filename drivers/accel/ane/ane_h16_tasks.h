@@ -625,15 +625,19 @@ static inline int ane_hx_dma_enabled_check(const struct ane_hx_dma_state *st, bo
  * Base @b of @st, with the extent its image gives, must lie inside the buffer
  * bound to its slot: the end of the last 64-byte line it touches,
  * ALIGN(offset + extent, 64), at most the buffer's size. The offset is
- * unsigned: a negative one is larger than any buffer.
+ * unsigned: a negative one is larger than any buffer. Destination tile DMA
+ * writes (0x5108) must target a slot marked writable in @writable_slots.
  */
 static inline int ane_hx_dma_fits(const struct ane_hx_dma_state *st, unsigned int b,
-				  bool h15, const u64 bound[ANE_HX_DMA_SLOTS])
+				  bool h15, const u64 bound[ANE_HX_DMA_SLOTS],
+				  u64 writable_slots)
 {
 	u32 base = ane_hx_dma_base_addr[b];
 	u64 extent, last;
 	int ret = 0;
 
+	if (base == 0x5108 && !(writable_slots & BIT_ULL(st->slot[b])))
+		return -ENOEXEC;
 	if (base == 0x5510)
 		ret = ane_hx_dma_kernel(st->img, h15, &extent);
 	else if (base == 0x5618)
@@ -651,9 +655,11 @@ static inline int ane_hx_dma_fits(const struct ane_hx_dma_state *st, unsigned in
 /*
  * Bound every DMA base of an already validated stream with @header_words
  * fixed words per task. @bound[s] is the size of the buffer the operation
- * section binds to BAR slot s, 0 when it binds none. A base must be a
- * relocated [lo, hi] record on a bound slot, and its offset plus the extent
- * of its transfer must stay inside that buffer.
+ * section binds to BAR slot s, 0 when it binds none. @writable_slots is a
+ * bitmask of BAR slots that destination tile DMA (0x5108) may write to
+ * (output surfaces and __DATA scratch). A base must be a relocated [lo, hi]
+ * record on a bound slot, and its offset plus the extent of its transfer
+ * must stay inside that buffer.
  *
  * Each task is checked on its own words over the reset values, which is the
  * state the engine runs it from (see ane_hx_dma_defaults()). A word a task
@@ -664,7 +670,7 @@ static inline int ane_hx_dma_fits(const struct ane_hx_dma_state *st, unsigned in
  */
 static inline int
 ane_hx_task_stream_dma_validate(const void *text, size_t size, unsigned int header_words,
-				const u64 bound[ANE_HX_DMA_SLOTS])
+				const u64 bound[ANE_HX_DMA_SLOTS], u64 writable_slots)
 {
 	struct ane_hx_dma_state *task;
 	struct ane_hx_task t;
@@ -694,7 +700,7 @@ ane_hx_task_stream_dma_validate(const void *text, size_t size, unsigned int head
 			ret = ane_hx_dma_enabled_check(task, h15);
 		for (b = 0; !ret && b < ANE_HX_DMA_BASES; b++)
 			if (task->written & BIT(b))
-				ret = ane_hx_dma_fits(task, b, h15, bound);
+				ret = ane_hx_dma_fits(task, b, h15, bound, writable_slots);
 		if (ret)
 			break;
 	}
@@ -960,10 +966,13 @@ static inline int ane_h14_dma_kernel(const struct ane_h14_dma_state *st, bool *o
 
 /* @extent bytes from base @b must lie in its slot's buffer, as on H16. */
 static inline int ane_h14_dma_fits(const struct ane_h14_dma_state *st, unsigned int b,
-				   u64 extent, const u64 bound[ANE_HX_DMA_SLOTS])
+				   u64 extent, const u64 bound[ANE_HX_DMA_SLOTS],
+				   u64 writable_slots)
 {
 	u64 last;
 
+	if (b == 2 && !(writable_slots & BIT_ULL(st->slot[b])))
+		return -ENOEXEC;
 	if (!bound[st->slot[b]] || check_add_overflow(st->offset[b], extent, &last) ||
 	    check_add_overflow(last, 63ULL, &last) || (last & ~63ULL) > bound[st->slot[b]])
 		return -ENOEXEC;
@@ -972,7 +981,8 @@ static inline int ane_h14_dma_fits(const struct ane_h14_dma_state *st, unsigned 
 
 /* Check one applied H14 task: its image, then every stream it writes. */
 static inline int ane_h14_dma_task_check(const struct ane_h14_dma_state *st,
-					 const u64 bound[ANE_HX_DMA_SLOTS])
+					 const u64 bound[ANE_HX_DMA_SLOTS],
+					 u64 writable_slots)
 {
 	unsigned int i;
 	u64 extent;
@@ -987,13 +997,14 @@ static inline int ane_h14_dma_task_check(const struct ane_h14_dma_state *st,
 	for (i = 0; i < ARRAY_SIZE(ane_h14_tiles); i++) {
 		ret = ane_h14_dma_tile(st, &ane_h14_tiles[i], &on, &extent);
 		if (!ret && on)
-			ret = ane_h14_dma_fits(st, ane_h14_tiles[i].base, extent, bound);
+			ret = ane_h14_dma_fits(st, ane_h14_tiles[i].base, extent, bound,
+					       writable_slots);
 		if (ret)
 			return ret;
 	}
 	ret = ane_h14_dma_kernel(st, &on, &extent);
 	if (!ret && on)
-		ret = ane_h14_dma_fits(st, 3, extent, bound);
+		ret = ane_h14_dma_fits(st, 3, extent, bound, writable_slots);
 	return ret;
 }
 
@@ -1002,11 +1013,12 @@ static inline int ane_h14_dma_task_check(const struct ane_h14_dma_state *st,
  * ane_hx_task_stream_dma_validate() does for the H16 image: each task on
  * its own words over zero reset values, every stream it writes written
  * whole, located by a relocated base on a bound slot, and inside that
- * slot's buffer with the extent of its transfer.
+ * slot's buffer with the extent of its transfer. Destination writes (0x1508)
+ * must target a slot marked writable in @writable_slots.
  */
 static inline int
 ane_h14_task_stream_dma_validate(const void *text, size_t size, unsigned int header_words,
-				 const u64 bound[ANE_HX_DMA_SLOTS])
+				 const u64 bound[ANE_HX_DMA_SLOTS], u64 writable_slots)
 {
 	struct ane_h14_dma_state *task;
 	struct ane_hx_task t;
@@ -1029,7 +1041,7 @@ ane_h14_task_stream_dma_validate(const void *text, size_t size, unsigned int hea
 		memset(task, 0, sizeof(*task));
 		ret = ane_h14_dma_apply(p, t.rec, t.end, task);
 		if (!ret)
-			ret = ane_h14_dma_task_check(task, bound);
+			ret = ane_h14_dma_task_check(task, bound, writable_slots);
 		if (ret)
 			break;
 	}

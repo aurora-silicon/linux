@@ -11,6 +11,7 @@
 #include <linux/dma-fence.h>
 #include <linux/dma-fence-unwrap.h>
 #include <linux/dma-mapping.h>
+#include <linux/dma-resv.h>
 #include <linux/highmem.h>
 #include <linux/hrtimer.h>
 #include <linux/io.h>
@@ -195,6 +196,7 @@ int aurora_shim_rtkit_boot_with_log(struct apple_rtkit *rtk, u64 log_msg,
 				    const atomic_t *shmem_ready,
 				    const atomic_t *crashed);
 u64 aurora_shim_sys_ram_bytes(void);
+u64 aurora_shim_available_bytes(void);
 u64 aurora_shim_timer_freq(void);
 u64 aurora_shim_timer_counter(void);
 int aurora_shim_of_read_u32_array(struct device *dev, const char *prop,
@@ -434,6 +436,7 @@ err:
 	return ERR_PTR(ret);
 }
 
+/* -EOPNOTSUPP: PMGR does not manage automatic PM on @dev's domain. */
 int aurora_shim_set_auto_pm(struct device *dev, bool enable)
 {
 	return apple_pmgr_ps_set_auto_pm(dev, enable);
@@ -954,14 +957,46 @@ static void aurora_rt_work_trampoline(struct kthread_work *w)
 		item->fn(item->ctx);
 }
 
+/*
+ * Sets @mask to the possible CPUs of the highest capacity. Returns whether that is a strict,
+ * non-empty subset of the possible CPUs: false where every CPU has the same capacity.
+ */
+static bool aurora_max_capacity_cpus(struct cpumask *mask)
+{
+	unsigned long top = 0;
+	unsigned int cpu;
+
+	for_each_possible_cpu(cpu)
+		top = max(top, arch_scale_cpu_capacity(cpu));
+	cpumask_clear(mask);
+	for_each_possible_cpu(cpu)
+		if (arch_scale_cpu_capacity(cpu) == top)
+			cpumask_set_cpu(cpu, mask);
+	return !cpumask_empty(mask) && !cpumask_equal(mask, cpu_possible_mask);
+}
+
 void *aurora_shim_rt_worker_alloc(void)
 {
 	struct kthread_worker *worker;
+	cpumask_var_t top_cpus;
 
 	worker = kthread_create_worker(0, "aurora_rt_ev");
 	if (IS_ERR(worker))
 		return NULL;
 	sched_set_fifo_low(worker->task);
+	/*
+	 * Event retirement runs on the highest-capacity CPUs where the SoC has smaller ones too,
+	 * so a wakeup does not land on an efficiency core while the performance cores are busy.
+	 * A preferred affinity (unlike a bound one) follows CPU hotplug and isolation: with none
+	 * of these CPUs online the worker runs on the housekeeping CPUs. Without the mask the
+	 * worker keeps the default affinity.
+	 */
+	if (zalloc_cpumask_var(&top_cpus, GFP_KERNEL)) {
+		if (aurora_max_capacity_cpus(top_cpus) &&
+		    cpumask_intersects(top_cpus, cpu_online_mask))
+			kthread_affine_preferred(worker->task, top_cpus);
+		free_cpumask_var(top_cpus);
+	}
 	wake_up_process(worker->task);
 	return worker;
 }
@@ -2616,6 +2651,11 @@ int aurora_shim_rtkit_boot_with_log(struct apple_rtkit *rtk, u64 log_msg,
 #endif
 }
 
+u64 aurora_shim_available_bytes(void)
+{
+	return (u64)max_t(long, 0, si_mem_available()) << PAGE_SHIFT;
+}
+
 u64 aurora_shim_sys_ram_bytes(void)
 {
 	struct sysinfo si;
@@ -3528,10 +3568,8 @@ static void aurora_clpc_wake_fn(struct work_struct *work)
 	if (!atomic_read(&ctx->dying) && atomic_read(&ctx->active)) {
 		if (ctx->pmgr_tracked && !ctx->pmgr_busy && apple_pmgr_gpu_busy_get() == 0)
 			ctx->pmgr_busy = true;
-		if (ctx->gpu) {
+		if (ctx->gpu)
 			apple_clpc_gpu_set_active(ctx->gpu, true);
-			apple_clpc_gpu_set_busy(ctx->gpu, 1000);
-		}
 	}
 	mutex_unlock(&ctx->lock);
 }
@@ -5320,7 +5358,9 @@ static void aurora_stage_a_sysfs_remove(struct device *dev, void *data)
 
 void aurora_shim_stage_a_sysfs_unregister(struct device *dev)
 {
-	devres_release(dev, aurora_stage_a_sysfs_remove, NULL, NULL);
+	/* Both optional files borrow firmware-owned state. Drain readers before shutdown. */
+	while (!devres_release(dev, aurora_stage_a_sysfs_remove, NULL, NULL))
+		;
 }
 
 unsigned int aurora_shim_classic_vertex_clustering(void);
@@ -5356,14 +5396,14 @@ unsigned int aurora_shim_classic_vertex_clustering(void)
 	return READ_ONCE(classic_vertex_clustering);
 }
 
-int aurora_shim_stage_a_sysfs_register(struct device *dev, void *ctx,
+static int aurora_sysfs_register(struct device *dev, void *ctx,
 				       aurora_stage_a_show_fn show,
 				       aurora_stage_a_store_fn store)
 {
 	struct aurora_stage_a_sysfs *s;
 	int ret;
 
-	if (!dev || !ctx || !show || !store)
+	if (!dev || !ctx || !show)
 		return -EINVAL;
 	s = devres_alloc(aurora_stage_a_sysfs_remove, sizeof(*s), GFP_KERNEL);
 	if (!s)
@@ -5372,10 +5412,10 @@ int aurora_shim_stage_a_sysfs_register(struct device *dev, void *ctx,
 	s->show = show;
 	s->store = store;
 	sysfs_attr_init(&s->attr.attr);
-	s->attr.attr.name = "stage_a_restart";
-	s->attr.attr.mode = 0600;
+	s->attr.attr.name = store ? "stage_a_restart" : "gpu_memory";
+	s->attr.attr.mode = store ? 0600 : 0444;
 	s->attr.show = aurora_stage_a_attr_show;
-	s->attr.store = aurora_stage_a_attr_store;
+	s->attr.store = store ? aurora_stage_a_attr_store : NULL;
 	ret = device_create_file(dev, &s->attr);
 	if (ret) {
 		devres_free(s);
@@ -5383,4 +5423,22 @@ int aurora_shim_stage_a_sysfs_register(struct device *dev, void *ctx,
 	}
 	devres_add(dev, s);
 	return 0;
+}
+
+int aurora_shim_stage_a_sysfs_register(struct device *dev, void *ctx,
+				       aurora_stage_a_show_fn show,
+				       aurora_stage_a_store_fn store)
+{
+	return store ? aurora_sysfs_register(dev, ctx, show, store) : -EINVAL;
+}
+
+int aurora_shim_memory_sysfs_register(struct device *dev, void *ctx,
+				      aurora_stage_a_show_fn show)
+{
+	return aurora_sysfs_register(dev, ctx, show, NULL);
+}
+
+bool aurora_shim_dma_resv_trylock(struct dma_resv *resv)
+{
+	return dma_resv_trylock(resv);
 }

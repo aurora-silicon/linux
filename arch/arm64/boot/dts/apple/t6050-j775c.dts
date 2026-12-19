@@ -827,6 +827,8 @@
 				compatible = "apple,smc-hwmon";
 				apple,discover-temperatures;
 				apple,soc-die-keys = "TCMb";
+				apple,soc-die-passive-millicelsius = <100000>;
+				apple,soc-die-hot-millicelsius = <110000>;
 				apple,thermal-pressure-key = "mTPL";
 
 				power-PD0R {
@@ -1102,6 +1104,7 @@
 			mbox-names = "mbox";
 			iommus = <&dart_dcpext0 0x17>;
 			apple,hdcp-channels = <7 8>;
+			apple,iomfb-surfaces = <1 1 0 0>;
 			apple,bw-scratch = <&dcpext0_pmc 0x00 0x05 0x2c000>;
 			apple,dcp-index = <0x01>;
 			apple,clock-ids;
@@ -3629,6 +3632,7 @@
 			mbox-names = "mbox";
 			iommus = <&dart_dcpext1 0x17>;
 			apple,hdcp-channels = <9 10>;
+			apple,iomfb-surfaces = <1 1 0 0>;
 			apple,bw-scratch = <&dcpext0_pmc 0x00 0x05 0x30000>;
 			apple,dcp-index = <0x02>;
 			apple,clock-ids;
@@ -4397,6 +4401,7 @@
 			mbox-names = "mbox";
 			iommus = <&{/soc/iommu@302340000} 0x17>;
 			apple,hdcp-channels = <11 12>;
+			apple,iomfb-surfaces = <1 1 0 0>;
 			status = "disabled";
 
 			piodma {
@@ -4477,6 +4482,7 @@
 			mbox-names = "mbox";
 			iommus = <&{/soc/iommu@306340000} 0x17>;
 			apple,hdcp-channels = <13 14>;
+			apple,iomfb-surfaces = <1 1 0 0>;
 			status = "disabled";
 
 			piodma {
@@ -4689,7 +4695,7 @@
 				0x8000 0x23 0x88000000 0x00 0x8000>;
 			#clock-cells = <0x01>;
 			apple,pmgr = <&pmgr0>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		spmi@28a054000 {

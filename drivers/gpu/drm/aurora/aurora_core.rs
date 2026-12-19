@@ -499,7 +499,7 @@ mod tests {
             g15g.default_sgx_phys => 0x02_9000_0000);
         checks!(g15g.is_classic(), g15g.is_classic_g15(), !g15g.is_classic_g16(),
             !g15g.is_multicluster_host_block(), !g15g.has_classic_ring_header_tx(),
-            !g15g.has_flag(chip::CHIP_F_IDLE_POWER_OFF), !g15g.has_flag(chip::CHIP_F_AXI2AF),
+            g15g.has_flag(chip::CHIP_F_IDLE_POWER_OFF), !g15g.has_flag(chip::CHIP_F_AXI2AF),
             !g15g.has_flag(chip::CHIP_F_PMP_GPU_PREP),
             g15g.has_flag(chip::CHIP_F_ADT_OPPS),
             g15g.has_flag(chip::CHIP_F_NO_VERTEX_CLUSTERING),
@@ -522,6 +522,81 @@ mod tests {
         checks!([(0x0b06_1100, 0x0001_040a), (0x0b04_1100, 0x0002_040a), (0x0a04_1100, 0x0001_040a)]
             .iter().all(|&(id, cnt)| chip::select_t6050(id, cnt).is_none()),
             ok!(chip::lookup_by_id(0x6030)).vm_start <= 0x1_0000_0000);
+    }
+
+    #[test]
+    fn test_idle_power_off_and_powered_access() {
+        use chip::PoweredAccess as P;
+        /* Stock g16/hw.rs `FwLayout::{idle_power_off, powered}`. */
+        const IDLE_OFF: &[u32] = &[0x8122, 0x8132];
+        for spec in chip::CHIPS.iter() {
+            let idle = IDLE_OFF.contains(&spec.chip_id);
+            let access = match (idle, spec.chip_id) {
+                (false, _) => P::Direct,
+                (true, 0x8132) => P::HandoffByte(chip::CLASSIC_HANDOFF_POWERED),
+                (true, _) => P::AutoPmHold,
+            };
+            eqs!(spec.idle_power_off() => idle, spec.powered_access() => access);
+            checks!(spec.is_classic() || !spec.idle_power_off());
+        }
+        eqs!(chip::CLASSIC_LAYOUT_G16G.handoff_powered => Some(0x648),
+            chip::CLASSIC_LAYOUT_G15G.handoff_powered => None,
+            chip::CLASSIC_LAYOUT_G15S.handoff_powered => None,
+            chip::CLASSIC_LAYOUT_G15C.handoff_powered => None,
+            chip::CLASSIC_LAYOUT_G15D.handoff_powered => None);
+    }
+
+    #[test]
+    fn test_read_while_powered_holds_auto_pm() {
+        use core::cell::Cell;
+        use fw::AutoPm;
+        /* Trace nibbles: 1 pstate read, 2 hold, 3 register read, 4 hold released. */
+        const PSTATE: u64 = 1;
+        const HOLD: u64 = 2;
+        const READ: u64 = 3;
+        const RELEASE: u64 = 4;
+        struct Release<'a>(&'a Cell<u64>);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) { self.0.set((self.0.get() << 4) | RELEASE); }
+        }
+        let run = |pstates: &[u32], hold: u8, fail: bool| {
+            let trace = Cell::new(0u64);
+            let at = Cell::new(0usize);
+            let push = |e: u64| trace.set((trace.get() << 4) | e);
+            let out = fw::read_while_powered(
+                || {
+                    push(PSTATE);
+                    let i = at.get();
+                    at.set(i + 1);
+                    pstates.get(i).copied().unwrap_or(0)
+                },
+                || {
+                    push(HOLD);
+                    match hold {
+                        0 => AutoPm::Held(Release(&trace)),
+                        1 => AutoPm::Off,
+                        _ => AutoPm::Refused,
+                    }
+                },
+                || {
+                    push(READ);
+                    if fail { Err(EIO) } else { Ok(7u32) }
+                },
+            );
+            (out, trace.get())
+        };
+        /* Already off: no PMGR toggle, no register read. */
+        eqs!(run(&[0], 0, false) => (None, 0x1));
+        /* Powered: hold, look again, read, release after the read. */
+        eqs!(run(&[3, 3], 0, false) => (Some(Ok(7)), 0x12134));
+        /* Gated between the two looks: no read, the hold is still released. */
+        eqs!(run(&[3, 0], 0, false) => (None, 0x1214));
+        /* A failing read still releases the hold. */
+        eqs!(run(&[3, 3], 0, true) => (Some(Err(EIO)), 0x12134));
+        /* PMGR refuses (domain not on): no read. */
+        eqs!(run(&[3, 3], 2, false) => (None, 0x12));
+        /* Automatic PM not on: nothing can gate the GPU, read after the look. */
+        eqs!(run(&[3, 3], 1, false) => (Some(Ok(7)), 0x1213));
     }
 
     type AuxTable<'a> = (&'a [u64], &'a [[u32; chip::M5_PERF_TABLES]], u32);
@@ -777,7 +852,7 @@ mod tests {
         for (start, pgs, prot) in [(0, 4, c_rw), (6, 2, VM_RW), (10, 2, c_ro)] {
             pt.write_user(base + start * PG, pgs * PG, prot, |i| phys(start + i as u64));
             maps.insert(base + start * PG, vm::VmMapping {
-                size: pgs * PG, bo_offset: 0, prot, single_page: false, _bo: None,
+                size: pgs * PG, bo_offset: 0, prot, single_page: false, evicted: false, _bo: None,
             });
         }
         eqs!(maps.count_overlapping_cached(base + 5 * PG, 4 * PG) => (1, false),
@@ -889,13 +964,13 @@ mod tests {
     fn test_vm_mapping_trim_and_split() {
         const PG: u64 = 0x4000;
         let mk = |size, bo_offset, single_page| vm::VmMapping {
-            size, bo_offset, prot: VM_RW, single_page, _bo: None,
+            size, bo_offset, prot: VM_RW, single_page, evicted: false, _bo: None,
         };
         let span = |m: Option<(u64, &vm::VmMapping)>| m.map(|(s, m)| (s, m.size, m.bo_offset));
         let mut maps = vm::Mappings::new();
         let mut dead: KVVec<kernel::sync::aref::ARef<gem::AuroraBo>> = KVVec::new();
         ok!(maps.reserve(8, GFP_KERNEL));
-        maps.insert(4 * PG, mk(16 * PG, 0, false));
+        maps.insert(4 * PG, vm::VmMapping { evicted: true, ..mk(16 * PG, 0, false) });
         maps.insert(24 * PG, mk(8 * PG, 0, false));
         eqs!(span(maps.find(4 * PG)) => Some((4 * PG, 16 * PG, 0)),
             span(maps.find(20 * PG - 8)) => Some((4 * PG, 16 * PG, 0)),
@@ -904,6 +979,8 @@ mod tests {
             maps.find(32 * PG).is_none(), !maps.clear(36 * PG, 4 * PG, &mut dead));
         eqs!(maps.count_overlapping(8 * PG, 4 * PG) => 1);
         checks!(maps.clear(8 * PG, 4 * PG, &mut dead));
+        checks!(ok!(maps.find(4 * PG)).1.evicted, ok!(maps.find(12 * PG)).1.evicted,
+            !ok!(maps.find(24 * PG)).1.evicted);
         eqs!(span(maps.find(4 * PG)) => Some((4 * PG, 4 * PG, 0)),
             span(maps.find(12 * PG)) => Some((12 * PG, 8 * PG, 8 * PG)),
             maps.count_overlapping(12 * PG, 16 * PG) => 2);
@@ -938,7 +1015,7 @@ mod tests {
             if xorshift64(&mut seed, 3) != 0 {
                 let bo_offset = xorshift64(&mut seed, 64) * PG;
                 maps.insert(va, vm::VmMapping {
-                    size, bo_offset, prot: id, single_page: false, _bo: None,
+                    size, bo_offset, prot: id, single_page: false, evicted: false, _bo: None,
                 });
                 for p in first..first + len {
                     *ok!(model.get_mut(p as usize)) = Some((id, bo_offset + (p - first) * PG));
@@ -1455,6 +1532,60 @@ mod tests {
                 width_px, height_px: 64, layers: 1, samples, ..Default::default()
             });
             checks!(decode_kunit(ok!(rbuf.get(..n))).is_err());
+        }
+    }
+
+    #[test]
+    fn test_tier3_scratch_helpers() {
+        use uapi::drm_aurora_scratch_helper as Helper;
+        use uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_VERTEX_SCRATCH as SCRATCH;
+        let limits = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8103)));
+        let classic = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8132)));
+        let decode = |lim: &ring::RenderLimits, render: bool, flags, list: &[Helper], copies| {
+            let mut buf = [0u8; 512];
+            let start = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+            let (ty, mut off) = if render {
+                (uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER,
+                    put_pod(&mut buf, start, &uapi::drm_aurora_pkt_render {
+                        width_px: 64, height_px: 64, layers: 1, samples: 1, sample_size_bytes: 8,
+                        utile_width_px: 32, utile_height_px: 32, render_flags: flags,
+                        vdm_ctrl_stream_base: 0x10_1000_0000, isp_scissor_base: 0x10_1000_1000,
+                        ..Default::default()
+                    }))
+            } else {
+                (uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE,
+                    put_pod(&mut buf, start, &uapi::drm_aurora_pkt_compute {
+                        cdm_ctrl_stream_base: 0x10_0000_4000, cdm_ctrl_stream_end: 0x10_0000_8000,
+                        ..Default::default()
+                    }))
+            };
+            for _ in 0..copies {
+                let size = core::mem::size_of::<uapi::drm_aurora_sub_hdr>()
+                    + core::mem::size_of_val(list);
+                off = put_pod(&mut buf, off, &uapi::drm_aurora_sub_hdr {
+                    type_: uapi::drm_aurora_sub_type_DRM_AURORA_SUB_SCRATCH_HELPERS as u16,
+                    count: list.len() as u16, size_bytes: size as u32,
+                });
+                for h in list { off = put_pod(&mut buf, off, h); }
+            }
+            put_pod(&mut buf, 0, &pkt_hdr(ty as u16, off));
+            ring::decode_packet(buf.get(..off).ok_or(EFAULT)?, lim, None)
+        };
+        let h = Helper { binary: 0x4001, config: 1 << 16, data: 0x10_0000_4000 };
+        let none = Helper::default();
+        let fs = ok!(decode(&limits, true, 0, &[none, h], 1));
+        let vs = ok!(decode(&limits, true, SCRATCH, &[h, none], 1));
+        let cs = ok!(decode(&limits, false, 0, &[h], 1));
+        eqs!(fs.helpers[0].binary => 0, fs.helpers[1].data => h.data,
+            vs.helpers[0].config => h.config, cs.helpers[0].binary => h.binary,
+            decode(&classic, true, 0, &[none, h], 1).err() => Some(EOPNOTSUPP),
+            decode(&limits, true, 0, &[h, none], 1).err() => Some(EINVAL),
+            decode(&limits, true, SCRATCH, &[], 0).err() => Some(EINVAL),
+            decode(&limits, true, 0, &[h], 1).err() => Some(EINVAL),
+            decode(&limits, false, 0, &[h], 2).err() => Some(EINVAL));
+        for bad in [none, Helper { binary: 2, ..h }, Helper { config: 1, ..h },
+                    Helper { data: 1, ..h }, Helper { data: 1 << 39, ..h }] {
+            eqs!(decode(&limits, false, 0, &[bad], 1).err() => Some(EINVAL));
         }
     }
 
@@ -2266,6 +2397,22 @@ mod tests {
         let _ = s3.on_publish(T0);
         let _ = s3.on_drain(T0 + 5_000_000);
         eqs!(s3.on_publish(T0 + 5_000_000 + IDLE_RST) => Some(A::Clear));
+
+        // High-duty partial window (>= 800 permille over >= LONG_NS) lifts immediately to 1000
+        // even with brief drain gaps that prevent a single unbroken LONG_NS run (SKSM/G18 #5366).
+        let mut s4 = ClpcBusyShare::new();
+        eqs!(s4.on_publish(T0) => None);
+        eqs!(s4.on_drain(T0 + 20_000_000) => None);
+        eqs!(s4.on_publish(T0 + 110_000_000) => None);
+        eqs!(s4.on_drain(T0 + 120_000_000) => None);
+        eqs!(s4.on_service(T0 + WIN, false) => Some(A::Set(150)));
+        let t1 = T0 + WIN + 1_000_000;
+        eqs!(s4.on_publish(t1) => None);
+        eqs!(s4.on_drain(t1 + 25_000_000) => None);
+        eqs!(s4.on_publish(t1 + 27_000_000) => None);
+        eqs!(s4.on_service(t1 + LONG_NS, true) => Some(A::Set(1000)));
+        s4.clear_active();
+        eqs!(s4.next_check(t1 + LONG_NS) => None);
     }
 
     #[test]
@@ -2801,6 +2948,14 @@ mod tests {
 
     #[test]
     fn test_classic_quarantine_reclaim() {
+        let before_wrap = 0xffff_ff00;
+        let fs_done = fw::classic_stamp_done(before_wrap, Some(0));
+        checks!(fw::classic_stamp_done(before_wrap, None),
+            !fs_done, fw::classic_stamp_done(0, Some(0)),
+            fw::classic_stamp_done(0, Some(before_wrap)),
+            !fw::classic_stamp_done(0, Some(0x100)),
+            !fw::classic_pipe_reclaimable(true, fs_done, 5, 5),
+            fw::classic_pipe_reclaimable(true, fs_done, 5, 6));
         checks!(fw::classic_pipe_reclaimable(true, false, 4, 5),
             !fw::classic_pipe_reclaimable(false, false, 4, 5),
             !fw::classic_pipe_reclaimable(true, false, 5, 5),
@@ -3683,6 +3838,18 @@ mod tests {
         );
     }
 
+    #[test] fn test_m5_render_desc_budget() {
+        let mut pool = fw::FwPoolInner::default();
+        let reserved = fw::SKSM_COMP_GRAPH_SLOTS * queue::SKSM_COMP_CFG_BYTES;
+        let avail = fw::FW_CACHED_DESC_MAX_BYTES - reserved;
+        checks!(!pool.reserve_render_desc(avail + 1), pool.reserve_render_desc(avail),
+            !pool.reserve_render_desc(1));
+        for _ in 0..fw::SKSM_COMP_GRAPH_SLOTS {
+            checks!(pool.reserve_cached(CachedFamily::Descriptor, queue::SKSM_COMP_CFG_BYTES));
+        }
+        eqs!(pool.cached.desc_bytes => fw::FW_CACHED_DESC_MAX_BYTES);
+    }
+
     #[test] fn test_m5_comp_cfg_records_fw_cached() {
         use queue::{sksm_comp_cfg_at as at, CompCfgAt};
         let attr = |pte: u64| (pte >> 2) & 7;
@@ -3769,6 +3936,208 @@ mod tests {
         eqs!(act(true, true, false, 1) => A::Done, act(true, true, false, 0) => A::Done,
             act(true, false, false, 1) => A::RetryNow, act(true, false, false, 0) => A::Kick,
             act(false, false, true, 1) => A::Kick, act(false, false, false, 1) => A::Done);
+    }
+
+    #[test] fn test_private_residency_gate() {
+        let gate = vm::Residency::new();
+        let lease = ok!(gate.enter(|| Err(EINVAL)));
+        checks!(gate.close_idle().is_none());
+        drop(lease);
+        eqs!(gate.close_idle() => Some(true), gate.close_idle() => Some(false));
+        checks!(gate.closed());
+        eqs!(gate.enter(|| Err(ENOMEM)).err() => Some(ENOMEM));
+        checks!(gate.closed());
+        eqs!(gate.close_idle() => Some(false));
+        let retry = ok!(gate.enter(|| {
+            checks!(gate.close_idle().is_none());
+            gate.reopen();
+            Ok(())
+        }));
+        checks!(!gate.closed(), gate.close_idle().is_none());
+        drop(retry);
+        eqs!(gate.close_idle() => Some(true));
+    }
+
+    #[test]
+    fn test_private_idle_aliases() {
+        const PG: u64 = 0x4000;
+        let (base, data, scratch) = (0x1_0000_0000u64, 0x4000_0000u64, 0x8000_0000u64);
+        let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
+        let mut maps = vm::Mappings::new();
+        ok!(maps.reserve(3, GFP_KERNEL));
+        ok!(pt.prepare(base, 3 * PG));
+        for (n, prot) in [(0, VM_RW | VM_CA), (1, VM_RO), (2, VM_RW)] {
+            let va = base + n * PG;
+            pt.write_user(va, PG, prot, |_| data);
+            maps.insert(va, vm::VmMapping {
+                size: PG, bo_offset: n * PG, prot, single_page: false, evicted: false, _bo: None,
+            });
+        }
+        let flushes = core::cell::Cell::new(0);
+        let flush = || flushes.set(flushes.get() + 1);
+        maps.displace(&mut pt, scratch, |m| m.bo_offset < 2 * PG, flush);
+        let sink = uat::encode_user_pte(scratch, VM_RW);
+        eqs!(flushes.get() => 3, pt.lookup(base) => sink, pt.lookup(base + PG) => sink,
+            pt.lookup(base + 2 * PG) => uat::encode_user_pte(data, VM_RW),
+            ok!(maps.find(base)).1.prot => VM_RW | VM_CA,
+            ok!(maps.find(base + PG)).1.prot => VM_RO);
+        checks!(ok!(maps.find(base)).1.evicted, !ok!(maps.find(base + 2 * PG)).1.evicted);
+        // A failed backing release can be retried without touching scratch.
+        maps.displace(&mut pt, scratch + PG, |m| m.bo_offset < 2 * PG, flush);
+        eqs!(flushes.get() => 3);
+        maps.displace(&mut pt, scratch + PG, |m| m.bo_offset == 2 * PG, flush);
+        eqs!(flushes.get() => 5, pt.lookup(base) => sink,
+            pt.lookup(base + 2 * PG) => uat::encode_user_pte(scratch + PG, VM_RW));
+        pt.unmap_range(base, 3 * PG);
+        free_pt(&mut pt);
+    }
+
+    #[test] fn test_private_memory_headroom() {
+        let gib = 1u64 << 30;
+        let ledger = gem::Ledger::new(67 * gib, 50 * gib).with_private_heap(100 * gib);
+        checks!(ledger.fits(gib, || 0), !ledger.fits(51 * gib, || 52 * gib),
+            ledger.fits(51 * gib, || 55 * gib));
+    }
+
+    #[test] fn test_private_memory_budget() {
+        use kernel::sync::Arc;
+        let ledger = ok!(Arc::new(gem::Ledger::new(67, 50).with_private_heap(104), GFP_KERNEL));
+        let a = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
+        let b = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
+        let pinned = ok!(gem::MemReservation::user_pinned(&ledger, 50, &a));
+        let private = ok!(gem::MemReservation::private(&ledger, 38, &a, 1));
+        eqs!(ledger.capacity => 91, ledger.client_capacity() => 88,
+            a.bytes() => (88, 50), a.unreclaimable() => 50,
+            gem::MemReservation::private(&ledger, 1, &a, 1).err() => Some(ENOMEM));
+        private.update_held(30);
+        // Fixed growth is still bounded by 67 - 67/8 even with private room.
+        checks!(!ledger.pressed(), ledger.growth_fits(9), !ledger.growth_fits(10));
+        private.update_held(38);
+        checks!(!ledger.pressed(), ledger.growth_fits(3), !ledger.growth_fits(4));
+        eqs!(ledger.device_used() => 88, a.bytes() => (88, 88));
+        private.update_held(0);
+        // Evicting A preserves its commitment and B's headroom.
+        let other = ok!(gem::MemReservation::user_pinned(&ledger, 3, &b));
+        eqs!(gem::MemReservation::private(&ledger, 1, &b, 2).err() => Some(ENOMEM),
+            gem::MemReservation::user(&ledger, 1, &b).err() => Some(ENOMEM),
+            b.bytes() => (3, 3), b.unreclaimable() => 3);
+        drop(other);
+        private.update_held(4);
+        eqs!(ledger.device_used() => 54, a.bytes() => (88, 54));
+        drop((private, pinned));
+        eqs!(a.bytes() => (0, 0), ledger.device_used() => 0);
+        let all_private = ok!(gem::MemReservation::private(&ledger, 88, &b, 2));
+        eqs!(gem::MemReservation::user(&ledger, 1, &b).err() => Some(ENOMEM),
+            b.unreclaimable() => 0, b.bytes() => (88, 0));
+        drop(ok!(gem::MemReservation::private(&ledger, 3, &a, 1)));
+        all_private.update_held(88);
+        let kernel = gem::MemReservation::kernel(&ledger, 2);
+        checks!(!ledger.pressed(), ledger.growth_fits(1), !ledger.growth_fits(2));
+        eqs!(ledger.held_bytes() => 88);
+        drop((kernel, all_private));
+        eqs!(ledger.held_bytes() => 0);
+    }
+
+    #[cfg(not(MODULE))]
+    #[test] fn test_shmem_oom_rss_attribution() {
+        use kernel::mm::{Mm, RssCounter};
+        use kernel::sync::{aref::ARef, Arc};
+        let pg = chip::PAGE_SIZE as u64;
+        // SAFETY: `mm_alloc()` returns a fresh mm with one user count, or NULL.
+        let raw = unsafe { kernel::bindings::mm_alloc() };
+        checks!(!raw.is_null());
+        // SAFETY: `raw` is live until `mmput(raw)` below.
+        let mm = ARef::<Mm>::from(unsafe { Mm::from_raw(raw) });
+        let ledger = ok!(Arc::new(
+            gem::Ledger::new(67 * pg, 50 * pg).with_private_heap(104 * pg),
+            GFP_KERNEL,
+        ));
+        let file = ok!(Arc::new(gem::FileMem::with_mm(Some(mm.clone())), GFP_KERNEL));
+        eqs!(mm.rss_counter(RssCounter::Shmem) => 0);
+
+        let priv_res = ok!(gem::MemReservation::private(&ledger, 4 * pg, &file, 1));
+        priv_res.update_held(4 * pg);
+        eqs!(mm.rss_counter(RssCounter::Shmem) => 4, ledger.held_bytes() => 4 * pg);
+        priv_res.update_held(0);
+        eqs!(mm.rss_counter(RssCounter::Shmem) => 0, ledger.held_bytes() => 0);
+        priv_res.update_held(3 * pg);
+        eqs!(mm.rss_counter(RssCounter::Shmem) => 3);
+        drop(priv_res);
+        eqs!(mm.rss_counter(RssCounter::Shmem) => 0, ledger.held_bytes() => 0);
+
+        let user_res = ok!(gem::MemReservation::user(&ledger, 2 * pg, &file));
+        user_res.update_held(2 * pg);
+        eqs!(mm.rss_counter(RssCounter::Shmem) => 2);
+        drop(user_res);
+        eqs!(mm.rss_counter(RssCounter::Shmem) => 0);
+
+        // `user_pinned` (userptr / VM metadata) must not double-count `MM_SHMEMPAGES`.
+        let pinned = ok!(gem::MemReservation::user_pinned(&ledger, 3 * pg, &file));
+        eqs!(mm.rss_counter(RssCounter::Shmem) => 0);
+        drop(pinned);
+        eqs!(mm.rss_counter(RssCounter::Shmem) => 0);
+
+        drop(file);
+        drop(mm);
+        // SAFETY: Drops the initial user count from `mm_alloc()`.
+        unsafe { kernel::bindings::mmput(raw) };
+    }
+
+    #[test]
+    fn test_gem_madvise_purgeable_accounting() {
+        use kernel::sync::Arc;
+        eqs!(
+            core::mem::size_of::<uapi::drm_aurora_gem_madvise>() => 16,
+            uapi::drm_aurora_gem_madv_DRM_AURORA_GEM_MADV_WILLNEED => 0,
+            uapi::drm_aurora_gem_madv_DRM_AURORA_GEM_MADV_DONTNEED => 1
+        );
+        let ledger = ok!(Arc::new(gem::Ledger::new(67, 50).with_private_heap(104), GFP_KERNEL));
+        let file = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
+        let r = ok!(gem::MemReservation::private(&ledger, 32, &file, 7));
+
+        /* Advising DONTNEED before pages populate reports 0 purgeable, then tracks residency. */
+        r.set_madv_locked(1);
+        eqs!(file.purgeable() => 0);
+        r.update_held(32);
+        eqs!(file.purgeable() => 32);
+
+        /* WILLNEED clears purgeable while retaining residency; DONTNEED restores it. */
+        r.set_madv_locked(0);
+        eqs!(file.purgeable() => 0, file.bytes() => (32, 32));
+        r.set_madv_locked(1);
+        eqs!(file.purgeable() => 32);
+
+        /* Purging clears purgeable and ignores later DONTNEED/WILLNEED flips. */
+        r.set_madv_locked(-1);
+        r.update_held(0);
+        eqs!(file.purgeable() => 0, file.bytes() => (32, 0));
+        r.set_madv_locked(1);
+        r.update_held(16);
+        eqs!(file.purgeable() => 0);
+        drop(r);
+        eqs!(file.purgeable() => 0, file.bytes() => (0, 0));
+
+        /* Residency::note_evicted() closes the gate even with an active lease. */
+        let gate = vm::Residency::new();
+        let lease = ok!(gate.enter(|| Err(EINVAL)));
+        checks!(!gate.closed());
+        gate.note_evicted();
+        checks!(gate.closed());
+        drop(lease);
+        let restored = core::cell::Cell::new(false);
+        let lease2 = ok!(gate.enter(|| {
+            restored.set(true);
+            gate.reopen();
+            Ok(())
+        }));
+        checks!(restored.get(), !gate.closed());
+        drop(lease2);
+    }
+
+    #[test] fn test_private_heap_protocols() {
+        for spec in chip::CHIPS.iter() {
+            eqs!(spec.private_heap() => !spec.is_tier3() && !spec.is_hal400());
+        }
     }
 
     #[test] fn test_mem_ledger_unreclaimable() {
@@ -4382,6 +4751,27 @@ mod tests {
             step(&[dirty(REINIT - ms(1)), clean(0), clean(4999)], true) => Wait(Some(ms(1))));
     }
 
+    #[test] fn test_classic_reclaim_shared_render_pair() {
+        let prep = ok!(KBox::pin_init(kernel::new_mutex!(()), GFP_KERNEL));
+        let slot = ok!(KBox::pin_init(kernel::new_mutex!(None::<(bool, bool)>), GFP_KERNEL));
+        let drained = || vm::classic_render_drained(&prep, &slot, |&(ta, fs)| ta && fs);
+        checks!(drained());
+        for state in [(true, false), (false, true), (true, true)] {
+            *slot.lock() = Some(state);
+            eqs!(drained() => state.0 && state.1);
+        }
+        let pair = slot.lock();
+        checks!(!drained());
+        drop(pair);
+        // Last queue dropped its count and took the pipe, but has not yet
+        // published whether it needed to quarantine the VM.
+        let guard = prep.lock();
+        *slot.lock() = None;
+        checks!(!drained());
+        drop(guard);
+        checks!(drained());
+    }
+
     #[test] fn test_classic_kick_during_preparation() {
         use core::sync::atomic::{AtomicBool, Ordering};
         use vm::{kick_lease, prepare_unlocked};
@@ -4975,6 +5365,31 @@ mod tests {
         checks!(!abi::PROFILE_HAL300_27_0.compute_ti_spill_launch,
             !abi::PROFILE_HAL300_27_2.compute_ti_spill_launch,
             !abi::PROFILE_HAL300_27_3.compute_ti_spill_launch);
+    }
+    #[test]
+    fn test_sksm_v26b123_refuses_older_firmware() {
+        /* The T6040 and T6041 have only their 27.2 (26B123) profile: 25G83 (26.6.2), 26.5.2, an
+         * unfilled <0 0 0> and anything before 27.2 are refused, 27.2 and later are not. */
+        for id in [0x6040, 0x6041] {
+            let spec = ok!(chip::lookup_by_id(id));
+            let spec = chip::select_sksm_for_fw(spec, [26, 6, 2]);
+            let prof = abi::select_profile(spec, core::ptr::null_mut());
+            checks!(spec.is_sksm_v26b123(), [prof.major, prof.minor, prof.patch] == [27, 2, 0]);
+            for old in [[26, 6, 2], [26, 5, 2], [0, 0, 0], [27, 1, 9], [27, 0, 0]] {
+                checks!(abi::firmware_predates_profile(spec, prof, old));
+            }
+            for new in [[27, 2, 0], [27, 2, 1], [27, 3, 0], [28, 0, 0]] {
+                checks!(!abi::firmware_predates_profile(spec, prof, new));
+            }
+        }
+        /* Specs with a profile for older firmware, or none of this protocol, are not refused:
+         * the J700 on 26.6.2 keeps its HAL200 spec. */
+        let j700 = chip::select_sksm_for_fw(ok!(chip::lookup_by_id(0x8140)), [26, 6, 2]);
+        checks!(!abi::firmware_predates_profile(
+            j700, abi::select_profile(j700, core::ptr::null_mut()), [26, 6, 2]));
+        for spec in chip::CHIPS.iter().filter(|s| !s.is_sksm_v26b123()) {
+            checks!(!abi::firmware_predates_profile(spec, &abi::PROFILE_HAL300_27_2, [0, 0, 0]));
+        }
     }
     #[test]
     fn test_classic_fragment_attachments() {
@@ -5667,6 +6082,35 @@ mod tests {
         eqs!(pool.shrink_step(t10, 0) => Wait(None), pool.warm() => (1 << 0) | (1 << 3));
         pool.clear(); eqs!(bulks.load(Relaxed) => 10, kept.load(Relaxed) => 9);
     }
+
+    #[test]
+    fn test_pressure_warm_pool_shrink() {
+        use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        use fw::CachedPairStep::{Scrub, Trim, Wait};
+        use kernel::time::{Delta, Instant, Monotonic};
+        let (ms, t0) = (Delta::from_millis, Instant::<Monotonic>::now());
+        let (kept, bulks) = (AtomicU32::new(0), AtomicU32::new(0));
+        let g = |done| TestGraph::new([0; 64], &kept, &bulks, done);
+        let mut pool = fw::IdlePool::<TestGraph<'_>, 8>::new();
+        pool.put(1, ok!(g(true)), t0);
+        pool.put(3, ok!(g(false)), t0);
+        /* Normal timer keeps slot 1 warm; pressure shrink releases even the last warm
+         * finished graph while leaving in-flight (done=false) and held slots alone. */
+        eqs!(pool.shrink_all_warm(1 << 1) => 0, pool.warm() => (1 << 1) | (1 << 3));
+        eqs!(pool.shrink_all_warm(0) => 1, pool.warm() => 1 << 3, bulks.load(Relaxed) => 1);
+        pool.clear();
+
+        /* Classic cached pairs: keep_warm=true keeps the lowest scrubbed pair warm,
+         * while keep_warm=false trims it immediately (still honoring scrub & quarantine). */
+        let pairs = [Some((0u64, ms(10))), Some((42u64, ms(100)))];
+        eqs!(
+            fw::cached_pair_step_ex(&pairs, true, true) => Scrub(1),
+            fw::cached_pair_step_ex(&[Some((0u64, ms(10)))], true, true) => Wait(None),
+            fw::cached_pair_step_ex(&[Some((0u64, ms(10)))], true, false) => Trim(0),
+            fw::cached_pair_step_ex(&[Some((0u64, ms(10)))], false, false)
+                => Wait(Some(fw::CLASSIC_RENDER_TRIM_IDLE))
+        );
+    }
     #[test]
     fn test_sksm_shrink_keeps_retained_set() {
         use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -6202,7 +6646,30 @@ mod tests {
                 0x10_02f0_4000, 0x10_02f0_8000, 0x10_02f0_c000, 0x10_02f1_0000,
             ],
             g17p.gtp_va(0x10_0250_0000, false) => [0x10_0250_0000, 0, 0, 0, 0, 0, 0, 0],
+            // T6041: a render's own metadata copy takes gtp[4..8], at their offsets from gtp[4].
+            m5.gtp_va_with_meta(0x10_0250_0000, true, Some(0x10_4200_0000)) => [
+                0x10_0250_0000, 0x10_0270_0000, 0x10_02f0_0000, 0,
+                0x10_4200_0000, 0x10_4200_4000, 0x10_4200_8000, 0x10_4200_c000,
+            ],
+            m5.gtp_va_with_meta(0x10_0250_0000, true, None) => m5.gtp_va(0x10_0250_0000, true),
+            g17p.gtp_va_with_meta(0x10_0250_0000, false, Some(0x10_4200_0000))
+                => g17p.gtp_va(0x10_0250_0000, false),
+            // The copy runs from gtp[4] to the end of the shared object's tail.
+            crate::target::META_SLOT_BYTES => m5.bytes(true) - m5.gtp_va(0, true)[4],
         );
+        {
+            use crate::target::SksmTargets;
+            let (copies, shared, m5_targets) = (
+                SksmTargets::new(false, true, true), SksmTargets::new(false, true, false),
+                SksmTargets::new(true, true, true),
+            );
+            // A T6041 graph allocates its copies before its first render; others never do.
+            checks!(
+                !copies.holds(&swap), shared.holds(&swap), m5_targets.holds(&swap),
+                copies.render_meta(0).is_err(), matches!(shared.render_meta(0), Ok(None)),
+                matches!(m5_targets.render_meta(0), Ok(None)),
+            );
+        }
         checks!(
             m5.holds(&swap, true), g17p.holds(&swap, false),
             uhd.record > DEFAULT_RECORD_STRIDE, !m5.holds(&max, true),
@@ -8054,15 +8521,13 @@ mod tests {
         );
         assert!(cl.ct_bytes <= vm::CLASSIC_CT_BYTES as u64);
         assert!(cl.meta_bytes <= cmd::CLASSIC_CT_META_2C_BYTES as u64);
-        checks!(
-            queue::classic_needs_clustered_ta_barrier(true, true, 0x100, false, 0),
-            !queue::classic_needs_clustered_ta_barrier(true, false, 0x100, false, 0),
-            !queue::classic_needs_clustered_ta_barrier(false, true, 0x100, false, 0),
-            !queue::classic_needs_clustered_ta_barrier(true, true, 0, false, 0),
-            !queue::classic_needs_clustered_ta_barrier(true, true, 0x100, true, 0x100),
-            !queue::classic_needs_clustered_ta_barrier(true, true, 0x100, true, 0x200),
-            queue::classic_needs_clustered_ta_barrier(true, true, 0x200, true, 0x100)
-        );
+        // A 1080p pass needs 960 KiB. Four in flight must not depend on
+        // one another just because they came from the same render pool.
+        let mut ct = queue::ClassicTilemaps::new();
+        assert_eq!(cl.ct_bytes, 0xf0000);
+        for i in 0..4 {
+            assert_eq!(ct.reserve(i, i, cl.ct_bytes), (i as u64 * cl.ct_bytes, None));
+        }
 
         let cl4 = ok!(cmd::ClassicClusterLayout::new_for(
             &geo,
@@ -8092,6 +8557,24 @@ mod tests {
             rt_reg(&v, 0x1c9a8) => Some(0x3c),
             rt_reg(&v, 0x1c920) => Some(cl.m1 - cmd::COMPACT_USER_BASE)
         );
+    }
+
+    #[test]
+    fn test_classic_tilemap_reuse() {
+        let mut ct = queue::ClassicTilemaps::new();
+        let cap = vm::CLASSIC_CT_BYTES as u64;
+        let last = vm::CLASSIC_RENDER_SLOTS - 1;
+        assert_eq!(ct.reserve(last, 0, cap / 4), (0, None));
+        assert_eq!(ct.reserve(0, 1, 0), (0, None));
+        assert_eq!(ct.reserve(1, 2, cap / 4), (cap / 4, None));
+        assert_eq!(ct.reserve(2, 3, cap / 2), (cap / 2, None));
+        // Wrap, overlapping two writers but not the immediately preceding TA.
+        assert_eq!(ct.reserve(3, 4, cap / 2), (0, Some(1)));
+        // The older half is no longer live. A full-pool pass still needs slot 4.
+        assert_eq!(ct.reserve(4, 1, cap / 2), (cap / 2, None));
+        assert_eq!(ct.reserve(5, 2, cap), (0, Some(4)));
+        assert_eq!(ct.reserve(6, 0, 32), (0, None));
+        assert_eq!(ct.reserve(7, 1, 32), (crate::chip::PAGE_SIZE as u64, None));
     }
 
     #[test]
@@ -8282,6 +8765,8 @@ mod tests {
         feed(&d, 1, 12, 1_200, 240_000, 10_000_000, &mut t, &mut now);
         checks!(!d.wanted(now), !d.bound(now), !d.take_pending());
         feed(&d, 1, 10, 1_200, 3_600, 150_000, &mut t, &mut now);
+        checks!(!d.wanted(now));
+        feed(&d, 1, 50, 1_200, 3_600, 150_000, &mut t, &mut now);
         checks!(d.wanted(now), d.take_pending(), !d.take_pending());
         let d2 = fw::FeedDetector::new(fence::COMMAND_TIMESTAMP_HZ);
         let (mut t2, mut now2) = (24_000, 2_000_000_000);
@@ -8602,8 +9087,9 @@ mod tests {
             rt + 0x1b0 => pva + 0x20, rt + 0x1b8 => pva + 0x1000,
         );
         check_words!(rd32, &bundle; 0x277e => 1, 0x275c => 0, 0x2786 => 0, 0x278a => 0);
-        /* G15 globals +5 shift at 0xe28 => 0xe2d = 3; no G15S 0xe31 policy word. */
-        check_words!(rd32, &glob; 0x0e2d => 3, 0x0e31 => 0, 0x09bc => 2, 0x09c0 => 40);
+        /* G15 globals +5 shift at 0xe28 => 0xe2d = 3; no G15S 0xe31 policy word. Idle power-off:
+         * core off after 40 ms, then Fender after 2 ms (stock `set_runtime_idle_delays`). */
+        check_words!(rd32, &glob; 0x0e2d => 3, 0x0e31 => 0, 0x09bc => 40, 0x09c0 => 2);
         check_words!(rd32, &pwr; 0x2f34 => 1, 0x6ac8 => 1, 0x62b4 => opp_cnt);
         eqs!(cmd::classic_cluster_meta_capacity(1) => 0);
 
@@ -8617,7 +9103,7 @@ mod tests {
         );
         checks!(rd64(&bundle_s, rt + 0x008) != 0);
         check_words!(rd32, &bundle_s; 0x275c => 1, 0x2786 => 1, 0x278a => 1);
-        check_words!(rd32, &glob_s; 0x0e2d => 3, 0x0e31 => 1);
+        check_words!(rd32, &glob_s; 0x0e2d => 3, 0x0e31 => 1, 0x09bc => 2, 0x09c0 => 40);
         check_words!(rd32, &pwr_s; 0x2f34 => 0, 0x6ac8 => 0, 0x62b4 => 0);
 
         /* G15C regression check: G15C root version + RingHeader TX + +0x408 shift, no G15G words. */
@@ -8631,7 +9117,7 @@ mod tests {
         /* G16G regression check: G16G root version + globals +4, no G15G words. */
         let (root_4, _, glob_4, pwr_4, _, _) = build(g16g);
         eqs!(rd64(&root_4, 0) => abi::ROOT_VER_CLASSIC_G16G_27_2);
-        check_words!(rd32, &glob_4; 0x0e2c => 3, 0x0e31 => 0);
+        check_words!(rd32, &glob_4; 0x0e2c => 3, 0x0e31 => 0, 0x09bc => 40, 0x09c0 => 2);
         check_words!(rd32, &pwr_4; 0x2f34 => 0, 0x6ac8 => 0, 0x62b4 => 0);
     }
 
@@ -10416,9 +10902,9 @@ mod tests {
             assert_eq!(pick.len(), 11);
             let mut hz = [0u64; 16];
             let mut core = [[0u32; chip::M5_PERF_TABLES]; 16];
-            let sram = [[0u32; chip::M5_PERF_TABLES]; 16];
+            let mut sram = [[0u32; chip::M5_PERF_TABLES]; 16];
             let cells = [1u32; 16];
-            let sram_cells = [0u32; 16];
+            let mut sram_cells = [1u32; 16];
             {
                 let empty = chip::M5PerfRows::with_loader_voltages(
                     board,
@@ -10434,11 +10920,15 @@ mod tests {
                 );
                 assert_eq!(empty.loader, Err(chip::LoaderOppError::NotFilled));
             }
+            /* The loader fills one core and one SRAM cell a state, the SRAM voltage being the
+             * board's 765 mV SRAM floor or the core voltage above it. */
             for (state, &src) in pick.iter().enumerate() {
                 hz[src] = u64::from(table[state].0) * 1_000_000;
                 let delta = if state > 0 { 5 } else { 0 };
                 core[src][0] = (table[state].1[0] + delta) * 1000;
+                sram[src][0] = core[src][0].max(765_000);
             }
+            check_loader_refusals(board, &hz, &mut core, &mut sram, &cells, &mut sram_cells);
             {
                 let short_rows = chip::M5PerfRows::with_loader_voltages(
                     board,
@@ -10478,6 +10968,62 @@ mod tests {
             assert_eq!(rows.states[6].1[0], 805);
             assert_eq!(rows.states[6].2[0], 805);
             *out = Some(ok!(KVBox::new(rows, GFP_KERNEL)));
+        }
+
+        #[inline(never)]
+        fn loader_of(
+            board: &chip::M5Board,
+            hz: &[u64],
+            core: &[[u32; chip::M5_PERF_TABLES]],
+            sram: &[[u32; chip::M5_PERF_TABLES]],
+            cells: &[u32],
+            sram_cells: &[u32],
+        ) -> Result<usize, chip::LoaderOppError> {
+            let opps = chip::LoaderOpps { hz, core_uv: core, sram_uv: sram, cells, sram_cells };
+            let table = board.perf_states.ok_or(chip::LoaderOppError::Shape)?;
+            chip::M5PerfRows::with_loader_voltages(board, table, opps, None).loader
+        }
+
+        /* A loader-required board starts only on the machine's own voltages: no SRAM floor
+         * stands in for SRAM cells the DT lacks or the loader left at zero, and a voltage may
+         * lie 100 mV (not 50) from the board's table. Every case is undone before the next. */
+        #[inline(never)]
+        fn check_loader_refusals(
+            board: &chip::M5Board,
+            hz: &[u64; 16],
+            core: &mut [[u32; chip::M5_PERF_TABLES]; 16],
+            sram: &mut [[u32; chip::M5_PERF_TABLES]; 16],
+            cells: &[u32; 16],
+            sram_cells: &mut [u32; 16],
+        ) {
+            use chip::LoaderOppError as E;
+            let pick = ok!(board.loader_rows);
+            assert!(board.loader_required);
+            assert_eq!(loader_of(board, hz, core, sram, cells, sram_cells), Ok(10));
+            /* A device tree without SRAM cells. */
+            sram_cells[pick[3]] = 0;
+            assert_eq!(loader_of(board, hz, core, sram, cells, sram_cells), Err(E::Shape));
+            sram_cells[pick[3]] = 1;
+            /* SRAM cells no loader filled, under core voltages it did. */
+            let saved = *sram;
+            *sram = [[0; chip::M5_PERF_TABLES]; 16];
+            assert_eq!(loader_of(board, hz, core, sram, cells, sram_cells), Err(E::Voltage(0)));
+            sram[pick[0]][0] = saved[pick[0]][0];
+            assert_eq!(loader_of(board, hz, core, sram, cells, sram_cells), Err(E::Voltage(1)));
+            *sram = saved;
+            /* Another part's bin 75 mV from the board's table is taken, 115 mV is not. */
+            core[pick[5]][0] -= 80_000;
+            assert_eq!(loader_of(board, hz, core, sram, cells, sram_cells), Ok(10));
+            core[pick[5]][0] -= 40_000;
+            assert_eq!(loader_of(board, hz, core, sram, cells, sram_cells), Err(E::Voltage(5)));
+            core[pick[5]][0] += 120_000;
+            /* The same slack on the SRAM voltage. */
+            sram[pick[7]][0] += 95_000;
+            assert_eq!(loader_of(board, hz, core, sram, cells, sram_cells), Ok(10));
+            sram[pick[7]][0] += 10_000;
+            assert_eq!(loader_of(board, hz, core, sram, cells, sram_cells), Err(E::Voltage(7)));
+            sram[pick[7]][0] -= 105_000;
+            assert_eq!(loader_of(board, hz, core, sram, cells, sram_cells), Ok(10));
         }
 
         #[inline(never)]
@@ -10733,7 +11279,7 @@ mod tests {
         assert_eq!(abi::root_version_word(j700, prof), abi::ROOT_VER_SKSM_26B123);
         assert!(sleep::supported(j700) && sleep::live_clients_supported(j700));
 
-        /* 2. Loader OPP rows: J700 DT has 16 rows, picked at J700_LOADER_ROWS with 765 mV SRAM floor. */
+        /* 2. Loader OPP rows: 16 DT rows of core and SRAM cells, picked at J700_LOADER_ROWS. */
         let board = ok!(j700.m5);
         assert!(
             board.loader_required
@@ -10788,6 +11334,123 @@ mod tests {
         check_initdata(j700, prof, rows);
         check_compute();
         check_render_templates();
+    }
+
+    #[test]
+    fn test_feed_detector_sustained_per_context_and_split_linger() {
+        const HZ: u64 = 24_000_000;
+        const US: u64 = HZ / 1_000_000;
+
+        let zero = fw::FeedDetector::new_gated(0);
+        for i in 0..20u64 {
+            zero.note(1, 1000 + i * 2000, 1000 + i * 2000 + 1000, 1_000_000 + i * 1_000_000);
+        }
+        assert!(!zero.wanted(1_000_000));
+        assert!(!zero.bound(1_000_000));
+
+        let short = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 1_000_000_000u64;
+        for _ in 0..12 {
+            short.note(1, t, t + 200 * US, now);
+            t += 400 * US;
+            now += 400_000;
+        }
+        assert!(!short.wanted(now));
+
+        let staggered = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 1_000_000_000u64;
+        for i in 0..24u32 {
+            staggered.note(i % 4, t, t + 400 * US, now);
+            t += 1000 * US;
+            now += 1_000_000;
+        }
+        assert!(!staggered.wanted(now));
+
+        let sustained = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 1_000_000_000u64;
+        for _ in 0..16 {
+            sustained.note(3, t, t + 400 * US, now);
+            t += 1000 * US;
+            now += 1_000_000;
+        }
+        let last_now = now - 1_000_000;
+        assert!(sustained.wanted(last_now));
+        assert!(sustained.wanted(last_now + fw::FeedDetector::FEED_LINGER_NS - 1));
+        assert!(!sustained.wanted(last_now + fw::FeedDetector::FEED_LINGER_NS));
+
+        let bound = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 1_000_000_000u64;
+        for _ in 0..16 {
+            bound.note(5, t, t + 950 * US, now);
+            t += 1000 * US;
+            now += 1_000_000;
+        }
+        let last_now = now - 1_000_000;
+        assert!(!bound.wanted(last_now));
+        assert!(bound.bound(last_now + fw::FeedDetector::BOUND_LINGER_NS - 1));
+        assert!(!bound.bound(last_now + fw::FeedDetector::BOUND_LINGER_NS));
+    }
+
+    #[test]
+    fn test_feed_detector_no_mod16_eviction() {
+        let hz = 24_000_000u64;
+        let det = fw::FeedDetector::new_gated(hz);
+        let pass_ticks = 4_800u64;
+        let gap_ticks = 2_400u64;
+        let mut t = 1_000_000u64;
+        let mut now_ns = 1_000_000_000u64;
+        for i in 0..48u32 {
+            let asid = if i % 2 == 0 { 5 } else { 21 };
+            det.note(asid, t, t + pass_ticks, now_ns);
+            t += pass_ticks + gap_ticks;
+            now_ns += 300_000;
+        }
+        let last_now = now_ns - 300_000;
+        assert!(det.wanted(last_now));
+        assert!(det.wanted(last_now + fw::FeedDetector::FEED_LINGER_NS - 1));
+        assert!(!det.wanted(last_now + fw::FeedDetector::FEED_LINGER_NS));
+    }
+
+    #[test]
+    fn test_footprint_same_vm_aliases_and_overflow() {
+        let att = |start: u64, end: u64| {
+            let mut a = ring::Attachments { ranges: [(0, 0); ring::MAX_ATTACHMENTS], count: 1 };
+            a.ranges[0] = (start, end);
+            a
+        };
+
+        let mut obj_a = vm::ObjectSpans::empty();
+        obj_a.push(0x100, 0, 0x1000);
+        let fa = queue::Footprint::with_objects(att(0x1_0000, 0x1_1000), obj_a);
+
+        let mut obj_disjoint_off = vm::ObjectSpans::empty();
+        obj_disjoint_off.push(0x100, 0x1000, 0x2000);
+        let fb = queue::Footprint::with_objects(att(0x8_0000, 0x8_1000), obj_disjoint_off);
+        assert!(!fa.overlaps(&fb) && !fb.overlaps(&fa));
+
+        let mut obj_alias = vm::ObjectSpans::empty();
+        obj_alias.push(0x100, 0x0fff, 0x1fff);
+        let fc = queue::Footprint::with_objects(att(0x9_0000, 0x9_1000), obj_alias);
+        assert!(fa.overlaps(&fc) && fc.overlaps(&fa));
+
+        let mut full = vm::ObjectSpans::empty();
+        for i in 1..=(vm::MAX_FOOTPRINT_OBJECTS + 1) {
+            full.push(i * 0x100, 0, 0x1000);
+        }
+        assert!(full.overflow);
+        let f_full = queue::Footprint::with_objects(att(0x10_0000, 0x10_1000), full);
+        let mut omitted = vm::ObjectSpans::empty();
+        omitted.push((vm::MAX_FOOTPRINT_OBJECTS + 1) * 0x100, 0, 0x1000);
+        let f_omitted = queue::Footprint::with_objects(att(0x20_0000, 0x20_1000), omitted);
+        assert!(f_full.overlaps(&f_omitted) && f_omitted.overlaps(&f_full));
+
+        let f_unbacked =
+            queue::Footprint::with_objects(att(0x30_0000, 0x30_1000), vm::ObjectSpans::empty());
+        assert!(!f_full.overlaps(&f_unbacked) && !f_unbacked.overlaps(&f_full));
     }
 
     #[test]
@@ -12468,6 +13131,22 @@ mod tests {
             )
             .is_err(),
             uat::validate_reserved_extents(&[(lim - 0x4000, 0x8000)], oas).is_err(),
+        );
+    }
+
+    #[test]
+    fn test_m5_gating_idle_action() {
+        let freq = 24_000_000u64;
+        let ms = |n: u64| n * (freq / 1000);
+        eqs!(
+            fw::m5_gating_idle_action(true, ms(100), ms(0), freq) => fw::M5GatingIdleAction::Rearm(16),
+            fw::m5_gating_idle_action(false, ms(10), ms(0), freq) => fw::M5GatingIdleAction::Rearm(7),
+            fw::m5_gating_idle_action(false, ms(15), ms(0), freq) => fw::M5GatingIdleAction::Rearm(2),
+            fw::m5_gating_idle_action(false, ms(16), ms(0), freq) => fw::M5GatingIdleAction::Release,
+            fw::m5_gating_idle_action(false, ms(50), ms(0), freq) => fw::M5GatingIdleAction::Release,
+            fw::m5_gating_idle_action(false, ms(10).wrapping_sub(1), u64::MAX, freq) => fw::M5GatingIdleAction::Rearm(7),
+            fw::m5_gating_idle_action(false, ms(16).wrapping_sub(1), u64::MAX, freq) => fw::M5GatingIdleAction::Release,
+            fw::m5_gating_idle_action(false, 0, 0, 0) => fw::M5GatingIdleAction::Release,
         );
     }
 

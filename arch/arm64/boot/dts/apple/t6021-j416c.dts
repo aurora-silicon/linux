@@ -72,6 +72,11 @@
 
 #include "t6021-peripherals.dtsi"
 
+/* 16-inch M2 Max MacBook Pro supports High Power mode via SMC zETM. */
+&clpc {
+	apple,high-power-mode;
+};
+
 /*
  * This SMC has no Ftst unlock key. It accepts manual fan targets directly and
  * takes both fans back on release, but does not regulate a fan while it is in
