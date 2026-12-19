@@ -41,6 +41,7 @@ def fixture():
     methods += '\n' + (item(exit_source, 'pub(crate) fn settle_exit(').replace('super::Previous', 'Previous')
                         .replace('crate::g17::qos::Owner', 'qos::Owner').replace('super::retirement::', 'retirement::'))
     drain = item((ROOT / 'mod.rs').read_text(), 'fn drain_reclaims(')
+    queue_waiters = item((ROOT / 'queue/admission.rs').read_text(), 'fn notify_queue_waiters(')
     proof = item(retirement, 'pub(crate) const fn stamp_newer(') + '\n' + item(retirement, 'pub(crate) const fn stamp_covers(') + '\n' + item(retirement, 'pub(crate) fn quarantined_retired(')
     # M5 judges retained commands by their completion records.
     proof += '\n' + '#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n' + item(retirement, 'pub(crate) struct Observation')
@@ -206,7 +207,36 @@ struct Reclaims(Vec<Reclaim>);
 impl Reclaims { fn take_one(&mut self) -> Option<Reclaim> { self.0.pop() } }
 struct Mutex<T>(std::sync::Mutex<T>);
 impl<T> Mutex<T> { fn lock(&self) -> std::sync::MutexGuard<'_, T> { self.0.lock().unwrap() } }
-struct Available(AtomicUsize); impl Available {fn notify(&self){self.0.fetch_add(1, Ordering::SeqCst);}}
+struct Available {
+    wakes: AtomicUsize,
+    waiters: std::sync::Mutex<Vec<Arc<AtomicBool>>>,
+}
+impl Available {
+    fn new() -> Self { Self { wakes: AtomicUsize::new(0), waiters: std::sync::Mutex::new(Vec::new()) } }
+    fn wait(&self) -> Arc<AtomicBool> {
+        let fence = Arc::new(AtomicBool::new(false));
+        self.waiters.lock().unwrap().push(fence.clone());
+        fence
+    }
+    fn notify(&self) {
+        self.wakes.fetch_add(1, Ordering::SeqCst);
+        for fence in self.waiters.lock().unwrap().drain(..) {
+            fence.store(true, Ordering::SeqCst);
+        }
+    }
+    fn notify_one(&self) {
+        self.wakes.fetch_add(1, Ordering::SeqCst);
+        let mut waiters = self.waiters.lock().unwrap();
+        if !waiters.is_empty() {
+            waiters.remove(0).store(true, Ordering::SeqCst);
+        }
+    }
+    fn wakes(&self) -> usize { self.wakes.load(Ordering::SeqCst) }
+}
+struct AdmissionPool { waiters: Option<Arc<Available>> }
+impl AdmissionPool {
+''' + queue_waiters + r'''
+}
 struct Shared { reclaim: Mutex<Reclaims>, wakes: AtomicUsize, queues: Available }
 impl Shared {
     fn queue_events(&self) { self.wakes.fetch_add(1, Ordering::SeqCst); }
@@ -214,13 +244,36 @@ impl Shared {
 }
 fn main() {
     let finished = Arc::new(AtomicUsize::new(0));
-    let shared = Arc::new(Shared { reclaim: Mutex(std::sync::Mutex::new(Reclaims(vec![Reclaim(finished.clone())]))), wakes: AtomicUsize::new(0), queues: Available(AtomicUsize::new(0)) });
+    let shared = Arc::new(Shared { reclaim: Mutex(std::sync::Mutex::new(Reclaims(vec![Reclaim(finished.clone())]))), wakes: AtomicUsize::new(0), queues: Available::new() });
     shared.drain_reclaims();
     assert_eq!(finished.load(Ordering::SeqCst), 1);
     assert_eq!(shared.wakes.load(Ordering::SeqCst), 1);
     shared.drain_reclaims();
     assert_eq!(shared.wakes.load(Ordering::SeqCst), 1);
-    assert_eq!(shared.queues.0.load(Ordering::SeqCst), 1);
+    assert_eq!(shared.queues.wakes(), 1);
+    for count in [2usize, 3, 8, 32] {
+        let batch_done = Arc::new(AtomicUsize::new(0));
+        let reclaims = (0..count).map(|_| Reclaim(batch_done.clone())).collect();
+        let batch = Arc::new(Shared {
+            reclaim: Mutex(std::sync::Mutex::new(Reclaims(reclaims))),
+            wakes: AtomicUsize::new(0),
+            queues: Available::new(),
+        });
+        let fences: Vec<_> = (0..count).map(|_| batch.queues.wait()).collect();
+        batch.drain_reclaims();
+        assert_eq!(batch_done.load(Ordering::SeqCst), count);
+        assert_eq!(batch.wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(batch.queues.wakes(), 1);
+        assert!(fences.iter().all(|f| f.load(Ordering::SeqCst)), "all {count} waiters must wake after batch reclaim");
+    }
+    {
+        let pool = AdmissionPool { waiters: Some(Arc::new(Available::new())) };
+        let head_blocked_on_exec_ctx = pool.waiters.as_ref().unwrap().wait();
+        let eligible_queue_slot = pool.waiters.as_ref().unwrap().wait();
+        pool.notify_queue_waiters();
+        assert!(head_blocked_on_exec_ctx.load(Ordering::SeqCst));
+        assert!(eligible_queue_slot.load(Ordering::SeqCst), "eligible logical-queue waiter must not be stranded behind head waiter");
+    }
     let live = Arc::new(AtomicUsize::new(0));
     let mut borrowed = idle(&live);
     borrowed.retirement_ready = true;
@@ -412,6 +465,8 @@ def main():
                 ('signalled-failure-kept', source.replace('if crate::g17::job::fence_status(&self.pending_failed[i].1) != 0 {', 'if false {'), False),
                 ('owner-keeps-failures', source.replace('        self.pending_failed.clear();\n        if stamp', '        if stamp'), False),
                 ('missing-reclaim-wake', source.replace('self.queue_events();', ''), False),
+                ('drain-reclaims-notify-one', source.replace('self.queues.notify();', 'self.queues.notify_one();', 1), False),
+                ('queue-waiters-notify-one', source.replace('waiters.notify();', 'waiters.notify_one();', 1), False),
                 ('share-before-retirement', mutate(r'(&&\s*self\.owner\.is_some\(\))\s*&&\s*self\.retirement_ready', r'\1'), False),
                 ('share-during-kill', mutate(r'&&\s*self\.exit\.is_none\(\)\s*(?=&&\s*self\.active\.len)', ''), False),
                 ('killed-pool-unheld', source.replace('if !killed_pool_settled(', 'if false && !killed_pool_settled('), False)]
