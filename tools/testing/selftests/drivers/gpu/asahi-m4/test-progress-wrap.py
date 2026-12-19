@@ -38,13 +38,15 @@ struct Flight{render_pair:u8,job:Job,computes:u32,compute_pipe:u8,renders:u32,ta
 struct Engine{flights:Vec<Flight>,target:[u32;hw::sizes::COMPUTE_PIPES],ta_target:[u32;hw::sizes::RENDER_PAIRS],fs_target:[u32;hw::sizes::RENDER_PAIRS],progress_flight:[u64;hw::sizes::COMPUTE_PIPES+hw::sizes::RENDER_PAIRS],progress:[__TYPE__;hw::sizes::COMPUTE_PIPES+2*hw::sizes::RENDER_PAIRS]}
 impl Engine{fn oldest(&self)->Option<&Flight>{self.flights.first()}}
 struct Recovery{deadlines:logic::Deadlines,compute_deadlines:[logic::Deadlines;hw::sizes::COMPUTE_PIPES],warning_deadline_ns:[u64;2],compute_warning_deadline_ns:[u64;hw::sizes::COMPUTE_PIPES],long_commands:u64,receipt_fault:bool,failed:Option<Error>}
-struct Firmware{graph:Graph,engine:Engine,recovery:Recovery,render_renewed:u32,compute_renewed:u32,pipe_renewed:[u32;hw::sizes::COMPUTE_PIPES],fail_stops:Vec<Error>}
+struct Firmware{graph:Graph,engine:Engine,recovery:Recovery,render_renewed:u32,compute_renewed:u32,pipe_renewed:[u32;hw::sizes::COMPUTE_PIPES],fail_stops:Vec<Error>,stall_logs:u32}
 impl Firmware{
     fn dev(&self){}
     fn transport_error(&self)->Option<Error>{None}
     fn recovery_pending(&self)->Result<bool>{Ok(false)}
     fn recover(&mut self)->Result{Ok(())}
     fn fail_stop(&mut self,error:Error,_done:&mut ()){self.recovery.failed=Some(error);self.fail_stops.push(error);}
+    // The stalled-stage report reads mapped firmware state; only its call is counted here.
+    fn log_stall(&mut self,_now:u64){self.stall_logs+=1;}
     fn renew_render_deadline(&mut self){
         let now=now_ns();
         let renewed=logic::Deadlines::renew(now,params::deadline_ms(),0);
@@ -78,7 +80,7 @@ fn firmware(render:bool,target:u32,previous:u32)->Firmware{
     let mut f=Firmware{graph:Graph{compute:core::array::from_fn(|_|Compute{user_stamp:Object(Cell::new(previous))}),render:core::array::from_fn(|_|Render{fw_stamp:[Object(Cell::new(previous)),Object(Cell::new(previous))],user_stamp:[Object(Cell::new(previous)),Object(Cell::new(previous))]})},
         engine:Engine{flights:vec![Flight{render_pair:0,job:Job{long:false},computes:u32::from(!render),compute_pipe:0,renders:u32::from(render),target,ta_target:target,fs_target:target,published_ns:1}],target:t,ta_target:[target;hw::sizes::RENDER_PAIRS],fs_target:[target;hw::sizes::RENDER_PAIRS],progress_flight:[0;hw::sizes::COMPUTE_PIPES+hw::sizes::RENDER_PAIRS],progress:[__ZERO__;hw::sizes::COMPUTE_PIPES+2*hw::sizes::RENDER_PAIRS]},
         recovery:Recovery{deadlines:logic::Deadlines::EXPIRED,compute_deadlines:[logic::Deadlines::EXPIRED;hw::sizes::COMPUTE_PIPES],warning_deadline_ns:[u64::MAX;2],compute_warning_deadline_ns:[u64::MAX;hw::sizes::COMPUTE_PIPES],long_commands:0,receipt_fault:false,failed:None},
-        render_renewed:0,compute_renewed:0,pipe_renewed:[0;hw::sizes::COMPUTE_PIPES],fail_stops:vec![]};
+        render_renewed:0,compute_renewed:0,pipe_renewed:[0;hw::sizes::COMPUTE_PIPES],fail_stops:vec![],stall_logs:0};
     f.renew_render_deadline();f.renew_compute_deadline();f.render_renewed=0;f.compute_renewed=0;f.pipe_renewed=[0;hw::sizes::COMPUTE_PIPES];f
 }
 #[test]fn pending_native_zero_and_reached_are_distinct_progress_states(){
@@ -214,6 +216,7 @@ fn firmware(render:bool,target:u32,previous:u32)->Firmware{
     set_now_ns(1_000_000_000 + 6_000_000_000);
     assert_eq!(f.check_hangs(&mut done), Err(ETIMEDOUT));
     assert_eq!(f.fail_stops, [ETIMEDOUT]);
+    assert_eq!(f.stall_logs, 1, "the deadline fail-stop reports the stalled stage once");
     // Conversely, when the oldest flight on pipe 0 IS a long job and a younger normal job is
     // queued behind it on the same pipe, pipe 0 keeps its 10s long-job allowance at 6s.
     let mut fl=firmware(false,0x200,0x100);
@@ -223,6 +226,7 @@ fn firmware(render:bool,target:u32,previous:u32)->Firmware{
     set_now_ns(1_000_000_000 + 6_000_000_000);
     assert_eq!(fl.check_hangs(&mut done), Ok(()));
     assert!(fl.fail_stops.is_empty());
+    assert_eq!(fl.stall_logs, 0);
 }
 #[test]fn progress_on_any_render_pair_renews_the_render_deadline(){
     // Each pair's oldest flight has its own progress cells; the pairs share one deadline.
