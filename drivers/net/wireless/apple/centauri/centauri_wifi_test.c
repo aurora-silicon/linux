@@ -1028,6 +1028,27 @@ static void centauri_wifi_unregister_quiesces_kick_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&centauri_test_kick_runs), 1);
 }
 
+static void centauri_link_poll_delay_test(struct kunit *test)
+{
+	/* Polled boards without Alpha MSIs always keep the 20 ms ring poll. */
+	KUNIT_EXPECT_EQ(test, link_poll_delay(false, false, false, false),
+			LINK_POLL_INTERVAL);
+	KUNIT_EXPECT_EQ(test, link_poll_delay(false, false, false, true),
+			LINK_POLL_INTERVAL);
+
+	/* Queued TX or active AWDL traffic stays on the 20 ms cadence even with MSI. */
+	KUNIT_EXPECT_EQ(test, link_poll_delay(true, true, false, false),
+			LINK_POLL_INTERVAL);
+	KUNIT_EXPECT_EQ(test, link_poll_delay(true, false, true, false),
+			LINK_POLL_INTERVAL);
+
+	/* Idle MSI links back off to CQM interval (when armed) or the slow watchdog. */
+	KUNIT_EXPECT_EQ(test, link_poll_delay(true, false, false, true),
+			CQM_RSSI_INTERVAL);
+	KUNIT_EXPECT_EQ(test, link_poll_delay(true, false, false, false),
+			LINK_MSI_WATCHDOG_INTERVAL);
+}
+
 static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_station_stats_len_test),
 	KUNIT_CASE(centauri_connect_state_guards_test),
@@ -1054,6 +1075,7 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_eht_caps_test),
 	KUNIT_CASE(centauri_eht_band_caps_test),
 	KUNIT_CASE(centauri_wifi_unregister_quiesces_kick_test),
+	KUNIT_CASE(centauri_link_poll_delay_test),
 	{}
 };
 
