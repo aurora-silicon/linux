@@ -4911,10 +4911,10 @@ impl Firmware {
         if !self.is_healthy() || self.stopped() {
             return false;
         }
-        let Some(guard) = self.tier3.try_lock() else {
+        let Some(rt) = self.tier3.try_lock().and_then(|g| g.clone()) else {
             return false;
         };
-        guard.as_ref().is_some_and(|rt| rt.vm_idle_trylock(vm_uid))
+        rt.vm_idle_trylock(vm_uid)
     }
 
     pub(crate) fn drain_tier3_timestamps_trylock(&self) {
