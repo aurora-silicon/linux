@@ -382,6 +382,29 @@ static inline int dcp_select_color_mode(const struct dcp_display_mode *mode,
 		}
 	}
 
+	/*
+	 * Compositors such as Hyprland always set "max bpc" (8 or 10), which
+	 * makes an otherwise default SDR request non-default and sends it to
+	 * the filtered scan below.  That scan skips UnsafeColorElementIDs, so
+	 * 4K60 behind the DP-to-HDMI 2.0 bridge falls to limited-range YCbCr
+	 * 4:2:0 although the timing's own default element (8-bit full-range
+	 * RGB, which iBoot and macOS drive on the same link) fits the bpc
+	 * limit.  Honour the default element whenever it fits.
+	 */
+	if (!hdr && req->max_bpc &&
+	    req->colorspace == DRM_MODE_COLORIMETRY_DEFAULT &&
+	    req->color_format == DRM_CONNECTOR_COLOR_FORMAT_AUTO &&
+	    req->broadcast_rgb == DRM_HDMI_BROADCAST_RGB_AUTO &&
+	    !(req->no_dsc && mode->color_mode_dsc)) {
+		struct dcp_color_mode def;
+
+		if (!dcp_default_sdr_color(mode, &def) &&
+		    def.eotf == DCP_EOTF_SDR_GAMMA && def.depth <= req->max_bpc) {
+			*out = def;
+			return 0;
+		}
+	}
+
 	if (hdr && !req->allow_hdr)
 		return -EINVAL;
 

@@ -1992,6 +1992,215 @@ static void apple_jpeg_suspend_error_resumes_m2m_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, tctx->run_count, 1U);
 }
 
+static void aj_test_free_dec_ctx_action(void *data)
+{
+	aj_kunit_free_dec_ctx(data);
+}
+
+static struct apple_jpeg_ctx *
+aj_test_setup_dec_m2m(struct kunit *test, const char *name,
+		      struct v4l2_m2m_ctx **m2m_ctx_out)
+{
+	struct aj_test_m2m_ctx *tctx;
+	struct v4l2_m2m_dev *m2m_dev;
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct device *dev;
+	struct apple_jpeg *jpeg;
+	struct apple_jpeg_ctx *ctx;
+	int ret;
+
+	tctx = kunit_kzalloc(test, sizeof(*tctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tctx);
+
+	dev = kunit_device_register(test, name);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	m2m_dev = v4l2_m2m_init(&aj_test_m2m_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m2m_dev));
+	ret = kunit_add_action_or_reset(test, aj_test_release_m2m_action,
+					m2m_dev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	jpeg = aj_kunit_alloc_dev(dev, m2m_dev);
+	KUNIT_ASSERT_NOT_NULL(test, jpeg);
+	ret = kunit_add_action_or_reset(test, aj_test_free_dev_action, jpeg);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	ctx = aj_kunit_alloc_dec_ctx(jpeg);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ret = kunit_add_action_or_reset(test, aj_test_free_dec_ctx_action, ctx);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	tctx->dev = dev;
+	mutex_init(&tctx->lock);
+	tctx->m2m_dev = m2m_dev;
+	m2m_ctx = v4l2_m2m_ctx_init(m2m_dev, tctx, aj_test_queue_init);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m2m_ctx));
+	tctx->m2m_ctx = m2m_ctx;
+	ret = kunit_add_action_or_reset(test, aj_test_release_m2m_ctx_action,
+					m2m_ctx);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	aj_kunit_bind_dec_m2m(ctx, m2m_ctx);
+	v4l2_m2m_get_src_vq(m2m_ctx)->streaming = 1;
+	v4l2_m2m_get_dst_vq(m2m_ctx)->streaming = 1;
+	*m2m_ctx_out = m2m_ctx;
+	return ctx;
+}
+
+static void apple_jpeg_drc_capture_restart_preserves_drain_test(struct kunit *test)
+{
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct apple_jpeg_ctx *ctx;
+	struct vb2_queue *dst_vq;
+	bool cap_restart = true, change_last = true;
+
+	ctx = aj_test_setup_dec_m2m(test, "aj-drc-cap-restart", &m2m_ctx);
+	dst_vq = v4l2_m2m_get_dst_vq(m2m_ctx);
+
+	aj_kunit_set_dec_state(ctx, true, true, false);
+	m2m_ctx->is_draining = true;
+	m2m_ctx->next_buf_last = true;
+
+	/* OUTPUT is still streaming: CAPTURE restart preserves pending STOP drain. */
+	aj_kunit_stop_streaming(dst_vq);
+	dst_vq->streaming = 0;
+
+	KUNIT_EXPECT_TRUE(test, m2m_ctx->is_draining);
+	KUNIT_EXPECT_TRUE(test, m2m_ctx->next_buf_last);
+	aj_kunit_get_dec_state(ctx, NULL, &cap_restart, &change_last);
+	KUNIT_EXPECT_FALSE(test, cap_restart);
+	KUNIT_EXPECT_FALSE(test, change_last);
+}
+
+static void apple_jpeg_streamoff_both_clears_drain_after_drc_test(struct kunit *test)
+{
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct apple_jpeg_ctx *ctx;
+	struct vb2_queue *src_vq, *dst_vq;
+	bool stalled = true, cap_restart = true, change_last = true;
+
+	ctx = aj_test_setup_dec_m2m(test, "aj-drc-streamoff-both", &m2m_ctx);
+	src_vq = v4l2_m2m_get_src_vq(m2m_ctx);
+	dst_vq = v4l2_m2m_get_dst_vq(m2m_ctx);
+
+	/* DRC already delivered LAST on a CAPTURE buffer, and DEC_CMD_STOP is active. */
+	aj_kunit_set_dec_state(ctx, true, true, false);
+	m2m_ctx->is_draining = true;
+
+	/* Client stops OUTPUT first, then stops CAPTURE to reuse the fd. */
+	aj_kunit_stop_streaming(src_vq);
+	src_vq->streaming = 0;
+	KUNIT_ASSERT_TRUE(test, m2m_ctx->next_buf_last);
+
+	aj_kunit_stop_streaming(dst_vq);
+	dst_vq->streaming = 0;
+
+	/* Drain state must not leak onto the next stream after both queues stop. */
+	KUNIT_EXPECT_FALSE(test, m2m_ctx->is_draining);
+	KUNIT_EXPECT_FALSE(test, m2m_ctx->next_buf_last);
+	KUNIT_EXPECT_FALSE(test, m2m_ctx->has_stopped);
+	KUNIT_EXPECT_PTR_EQ(test, m2m_ctx->last_src_buf, NULL);
+	aj_kunit_get_dec_state(ctx, &stalled, &cap_restart, &change_last);
+	KUNIT_EXPECT_FALSE(test, stalled);
+	KUNIT_EXPECT_FALSE(test, cap_restart);
+	KUNIT_EXPECT_FALSE(test, change_last);
+}
+
+static void apple_jpeg_reverse_streamoff_clears_drain_after_drc_test(struct kunit *test)
+{
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct apple_jpeg_ctx *ctx;
+	struct vb2_queue *src_vq, *dst_vq;
+	struct vb2_v4l2_buffer dummy_src = { };
+	bool stalled = true, cap_restart = true, change_last = true;
+
+	ctx = aj_test_setup_dec_m2m(test, "aj-drc-reverse-streamoff", &m2m_ctx);
+	src_vq = v4l2_m2m_get_src_vq(m2m_ctx);
+	dst_vq = v4l2_m2m_get_dst_vq(m2m_ctx);
+
+	/* DRC + DEC_CMD_STOP active; client stops CAPTURE first, then aborts OUTPUT. */
+	aj_kunit_set_dec_state(ctx, true, true, false);
+	m2m_ctx->is_draining = true;
+	m2m_ctx->last_src_buf = &dummy_src;
+
+	aj_kunit_stop_streaming(dst_vq);
+	dst_vq->streaming = 0;
+	KUNIT_ASSERT_TRUE(test, m2m_ctx->is_draining);
+	KUNIT_ASSERT_PTR_EQ(test, m2m_ctx->last_src_buf, &dummy_src);
+
+	aj_kunit_stop_streaming(src_vq);
+	src_vq->streaming = 0;
+
+	/* Both queues are stopped: drain state must be cleared, not armed for EOS. */
+	KUNIT_EXPECT_FALSE(test, m2m_ctx->is_draining);
+	KUNIT_EXPECT_FALSE(test, m2m_ctx->next_buf_last);
+	KUNIT_EXPECT_FALSE(test, m2m_ctx->has_stopped);
+	KUNIT_EXPECT_PTR_EQ(test, m2m_ctx->last_src_buf, NULL);
+	aj_kunit_get_dec_state(ctx, &stalled, &cap_restart, &change_last);
+	KUNIT_EXPECT_FALSE(test, stalled);
+	KUNIT_EXPECT_FALSE(test, cap_restart);
+	KUNIT_EXPECT_FALSE(test, change_last);
+}
+
+static void apple_jpeg_output_seek_clears_empty_drc_wedge_test(struct kunit *test)
+{
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct apple_jpeg_ctx *ctx;
+	struct vb2_queue *src_vq;
+	bool stalled = true, cap_restart = true, change_last = true;
+
+	ctx = aj_test_setup_dec_m2m(test, "aj-drc-output-seek", &m2m_ctx);
+	src_vq = v4l2_m2m_get_src_vq(m2m_ctx);
+
+	/* DRC fired on empty CAPTURE before aj_dec_adopt(): LAST not yet delivered. */
+	aj_kunit_set_dec_state(ctx, true, true, true);
+
+	/* OUTPUT-only seek drops the stalling JPEG without restarting CAPTURE. */
+	aj_kunit_stop_streaming(src_vq);
+	src_vq->streaming = 0;
+
+	aj_kunit_get_dec_state(ctx, &stalled, &cap_restart, &change_last);
+	KUNIT_EXPECT_FALSE(test, stalled);
+	KUNIT_EXPECT_FALSE(test, change_last);
+	KUNIT_EXPECT_FALSE(test, cap_restart);
+}
+
+static void apple_jpeg_output_seek_after_adopt_preserves_drc_restart_test(struct kunit *test)
+{
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct apple_jpeg_ctx *ctx;
+	struct vb2_queue *src_vq, *dst_vq;
+	bool stalled = true, cap_restart = false, change_last = false;
+
+	ctx = aj_test_setup_dec_m2m(test, "aj-drc-post-adopt-seek", &m2m_ctx);
+	src_vq = v4l2_m2m_get_src_vq(m2m_ctx);
+	dst_vq = v4l2_m2m_get_dst_vq(m2m_ctx);
+
+	/*
+	 * aj_dec_adopt() already switched ctx->cfg/ctx->dst to the new format
+	 * and cleared ctx->stalled, while LAST has not yet been delivered.
+	 */
+	aj_kunit_set_dec_state(ctx, false, true, true);
+
+	/* OUTPUT-only seek must not drop cap_restart/change_last after adoption. */
+	aj_kunit_stop_streaming(src_vq);
+	src_vq->streaming = 0;
+
+	aj_kunit_get_dec_state(ctx, &stalled, &cap_restart, &change_last);
+	KUNIT_EXPECT_FALSE(test, stalled);
+	KUNIT_EXPECT_TRUE(test, change_last);
+	KUNIT_EXPECT_TRUE(test, cap_restart);
+
+	/* Stopping CAPTURE finishes the restart cleanly. */
+	aj_kunit_stop_streaming(dst_vq);
+	dst_vq->streaming = 0;
+
+	aj_kunit_get_dec_state(ctx, &stalled, &cap_restart, &change_last);
+	KUNIT_EXPECT_FALSE(test, change_last);
+	KUNIT_EXPECT_FALSE(test, cap_restart);
+}
+
 static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_hwrev_test),
 	KUNIT_CASE(apple_jpeg_layout_test),
@@ -2021,6 +2230,11 @@ static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_unbind_job_test),
 	KUNIT_CASE(apple_jpeg_suspend_cancels_watchdog_test),
 	KUNIT_CASE(apple_jpeg_suspend_error_resumes_m2m_test),
+	KUNIT_CASE(apple_jpeg_drc_capture_restart_preserves_drain_test),
+	KUNIT_CASE(apple_jpeg_streamoff_both_clears_drain_after_drc_test),
+	KUNIT_CASE(apple_jpeg_reverse_streamoff_clears_drain_after_drc_test),
+	KUNIT_CASE(apple_jpeg_output_seek_clears_empty_drc_wedge_test),
+	KUNIT_CASE(apple_jpeg_output_seek_after_adopt_preserves_drc_restart_test),
 	{ }
 };
 

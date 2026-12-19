@@ -17,7 +17,6 @@
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/rtkit-helper.h>
 #include <linux/soc/apple/sleep.h>
-#include <linux/soc/apple/t8132.h>
 #include <linux/string.h>
 #include <linux/suspend.h>
 
@@ -541,15 +540,12 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 		if (inherited < 0)
 			return dev_err_probe(dev, inherited,
 					     "Invalid inherited helper state\n");
-		if (inherited ||
-		    (apple_t8132_live_mtp() &&
-		     of_device_is_compatible(dev->of_node, "apple,t8132-mtp")) ||
-		    of_device_is_compatible(dev->of_node, "apple,t6041-mtp") ||
+		if (inherited || apple_rtkit_helper_retained_mtp(dev->of_node) ||
 		    of_device_is_compatible(dev->of_node, "apple,t8142-mtp"))
 			helper->preserved = true;
 	}
 
-	if (!live && apple_t8132_live_mtp()) {
+	if (!live && of_device_is_compatible(dev->of_node, "apple,t8132-mtp")) {
 		int inherited = apple_rtkit_helper_inherited_input(dev->of_node);
 
 		if (inherited < 0)

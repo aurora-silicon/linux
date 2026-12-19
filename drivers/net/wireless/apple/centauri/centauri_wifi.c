@@ -459,6 +459,31 @@ static void post_receive(struct centauri_wifi *wifi, unsigned int ring, u16 slot
 	put_unaligned_le32(slot + 1, descriptor + 12);
 }
 
+/*
+ * Post the consumed slots of @ring again. A descriptor's done flag can be
+ * visible before the firmware publishes the tail that releases its slot, and a
+ * head past that tail makes the firmware assert. Stop short of the tail; the
+ * next drain posts what is left.
+ */
+static bool refill_receive(struct centauri_wifi *wifi, unsigned int ring)
+{
+	bool posted = false;
+	u16 next;
+
+	/* Nothing was consumed yet, so no slot is owed. */
+	if (!wifi->rx_seen[ring])
+		return false;
+	while ((next = (wifi->rx_head[ring] + 1) % ring_size[ring]) != wifi->rx_next[ring] &&
+	       next != index_read(wifi, 1, ring)) {
+		post_receive(wifi, ring, wifi->rx_head[ring]);
+		wifi->rx_head[ring] = next;
+		dma_wmb();
+		index_write(wifi, 3, ring, next);
+		posted = true;
+	}
+	return posted;
+}
+
 static bool data_rx_frame(const u8 *packet, unsigned int capacity,
 			  unsigned int length, u32 footer, unsigned int *offset,
 			  unsigned int *frame_length)
@@ -1570,13 +1595,16 @@ static void drain_control(struct centauri_wifi *wifi, bool pm_command)
 	for (ring = 2; ring <= 4; ring++) {
 		unsigned int budget = ring_size[ring];
 
+		posted |= refill_receive(wifi, ring);
 		while (budget--) {
 			u16 slot = wifi->rx_next[ring], size, status, sequence;
 			u32 wire_command, command;
 			u8 *descriptor = wifi->a.window + TR_BASE + (ring - 1) * RING_SPAN + slot * 16;
 			u8 *packet = wifi->a.window + rx_buffer[ring] + slot * BUFFER_SIZE;
 
-			if (!(READ_ONCE(descriptor[15]) & 4))
+			/* A slot not posted again yet keeps its old done flag. */
+			if (slot == wifi->rx_head[ring] ||
+			    !(READ_ONCE(descriptor[15]) & 4))
 				break;
 			dma_rmb();
 			size = get_unaligned_le16(packet + 0x10);
@@ -1691,11 +1719,7 @@ static void drain_control(struct centauri_wifi *wifi, bool pm_command)
 				}
 			}
 		refill:
-			post_receive(wifi, ring, wifi->rx_head[ring]);
-			wifi->rx_head[ring] = (wifi->rx_head[ring] + 1) % ring_size[ring];
-			dma_wmb();
-			index_write(wifi, 3, ring, wifi->rx_head[ring]);
-			posted = true;
+			posted |= refill_receive(wifi, ring);
 		}
 	}
 	completions(wifi);
@@ -3375,7 +3399,27 @@ static void connect_worker(struct work_struct *work)
 }
 
 /* How often a configured RSSI threshold is checked while connected. */
-#define CQM_RSSI_INTERVAL (2 * HZ)
+#define CQM_RSSI_INTERVAL		(2 * HZ)
+/*
+ * Polling interval for link_work. Without Alpha MSIs (polled DMA mailbox),
+ * keep the 20 ms ring poll. With Alpha MSIs live, RX/TX completions and
+ * firmware events wake link_work immediately through centauri_wifi_kick(), so
+ * only re-poll at 20 ms while queued TX frames or active AWDL traffic need it;
+ * otherwise back off to a slow watchdog so the N1 PCIe link can stay in ASPM
+ * L1.2 instead of waking on 50 Hz BAR0 MMIO reads.
+ */
+#define LINK_POLL_INTERVAL		msecs_to_jiffies(20)
+#define LINK_MSI_WATCHDOG_INTERVAL	(5 * HZ)
+
+static unsigned long link_poll_delay(bool has_msi, bool tx_pending,
+				     bool awdl_active, bool cqm_active)
+{
+	if (!has_msi || tx_pending || awdl_active)
+		return LINK_POLL_INTERVAL;
+	if (cqm_active)
+		return CQM_RSSI_INTERVAL;
+	return LINK_MSI_WATCHDOG_INTERVAL;
+}
 
 /*
  * Decide whether @signal makes a connection quality monitor event, with the
@@ -3445,6 +3489,7 @@ static void link_worker(struct work_struct *work)
 {
 	struct centauri_wifi *wifi = container_of(to_delayed_work(work), struct centauri_wifi, link_work);
 	bool was_connected, disconnected, awdl_active, alpha_halted, local = false;
+	bool has_msi = false, tx_pending = false, cqm_active = false;
 	u16 reason = WLAN_REASON_UNSPECIFIED;
 	u8 bssid[ETH_ALEN];
 	int cqm_event = -1, mic_key = -1;
@@ -3499,6 +3544,9 @@ static void link_worker(struct work_struct *work)
 		memcpy(bssid, wifi->bssid, ETH_ALEN);
 	}
 	wifi->mic_failure_pending = 0;
+	has_msi = wifi->control && centauri_alpha_has_msi(wifi->control);
+	tx_pending = !skb_queue_empty(&wifi->data_tx_queue);
+	cqm_active = !!wifi->cqm_rssi_thold;
 	mutex_unlock(&wifi->lock);
 	if (mic_key >= 0 && mic_pending) {
 		dev_warn_ratelimited(&wifi->control->pdev->dev,
@@ -3529,7 +3577,9 @@ static void link_worker(struct work_struct *work)
 	}
 	if ((!disconnected && was_connected && !READ_ONCE(wifi->stopping)) ||
 	    (awdl_active && !READ_ONCE(wifi->stopping)))
-		schedule_delayed_work(&wifi->link_work, msecs_to_jiffies(20));
+		schedule_delayed_work(&wifi->link_work,
+				      link_poll_delay(has_msi, tx_pending,
+						      awdl_active, cqm_active));
 }
 
 /* MSI from Control or Alpha: service the data rings now instead of at the next poll. */
@@ -4084,6 +4134,9 @@ static int wifi_set_cqm_rssi_config(struct wiphy *wiphy,
 	/* Report the side of the new threshold at the next check. */
 	wifi->cqm_rssi_last = 0;
 	wifi->cqm_rssi_next = jiffies;
+	if (rssi_thold && wifi->connected && !READ_ONCE(wifi->stopping) &&
+	    !READ_ONCE(wifi->transport_paused))
+		mod_delayed_work(system_percpu_wq, &wifi->link_work, 0);
 	mutex_unlock(&wifi->lock);
 	return 0;
 }
@@ -4906,7 +4959,6 @@ static int data_probe_locked(struct centauri_wifi *wifi, unsigned int id, bool i
 		eth_broadcast_addr(message + 0x34 + 4);
 	}
 	ret = alpha_message(wifi, message, (transfer ? 0x34 : 0x2c) + 10);
-	msleep(1000);
 	dev_info(&wifi->control->pdev->dev,
 		 "data %s probe id=%u index=%u extension=10 rc=%d stage=%u head=%u tail=%u\n",
 		 transfer ? "TR" : "CR", id, vector, ret, readl(wifi->a.bar + 8),
@@ -4934,7 +4986,6 @@ static int data_probe_locked(struct centauri_wifi *wifi, unsigned int id, bool i
 		index_write(wifi, 3, vector, size - 1);
 		dma_wmb();
 		writel(1, wifi->a.bar + 0x1050);
-		msleep(100);
 		dev_info(&wifi->control->pdev->dev,
 			 "data RX buffers ring=%u posted=%u stage=%u tr_tail=%u cr_head=%u\n",
 			 id, size - 1, readl(wifi->a.bar + 8),
@@ -6272,7 +6323,8 @@ bool centauri_wifi_wowlan_event_pending(struct centauri *c)
 			u8 *descriptor = wifi->a.window + TR_BASE +
 					 (ring - 1) * RING_SPAN + slot * 16;
 
-			if (READ_ONCE(descriptor[15]) & 4) {
+			if (slot != wifi->rx_head[ring] &&
+			    READ_ONCE(descriptor[15]) & 4) {
 				pending = true;
 				break;
 			}

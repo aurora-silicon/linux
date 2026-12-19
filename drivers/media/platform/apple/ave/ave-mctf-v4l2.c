@@ -366,8 +366,10 @@ static void ave_mctf_deliver(struct ave_ctx *ctx)
 		sess->done_count--;
 		atomic_dec(&ctx->ready);
 		s->done = false;
-		ave_vb2_put(s->input_mem);
-		s->input_mem = NULL;
+		for (unsigned int i = 0; i < ARRAY_SIZE(s->input_mem); i++) {
+			ave_vb2_put(s->input_mem[i]);
+			s->input_mem[i] = NULL;
+		}
 		ave_vb2_put(s->output_mem);
 		s->output_mem = NULL;
 		v4l2_m2m_buf_done(s->src, state);

@@ -223,8 +223,6 @@ jobs:
             fs/splice.o kernel/sys.o mm/ksm.o mm/madvise.o mm/vma_exec.o
       - name: Compile drm/aurora and check Rust stack frames
         run: |
-          scripts/config --disable DRM_ASAHI --module DRM_AURORA
-          make LLVM=1 ARCH=arm64 olddefconfig
           grep -qx "CONFIG_DRM_AURORA=m" .config || { echo "::error::CONFIG_DRM_AURORA=m is not set"; exit 1; }
           make -j"$(nproc)" LLVM=1 ARCH=arm64 drivers/gpu/drm/aurora/drm_aurora.o
           python3 -I scripts/ci/check-rust-frame-size.py --max-bytes 2048 drivers/gpu/drm/aurora/drm_aurora.o

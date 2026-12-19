@@ -94,7 +94,7 @@ macro_rules! shim_nonnull {
 
 opaque_types!(
     PmCtx, AppleMbox, ClpcCtx, CoolingCtx, FeedQosCtx, FwMemHandle,
-    RtWorkerCtx, WorkCtx, DelayedWorkCtx, GemVmapCookie,
+    RtWorkerCtx, WorkCtx, DelayedWorkCtx, HrtimerCtx, GemVmapCookie,
 );
 
 #[allow(improper_ctypes)]
@@ -119,7 +119,7 @@ extern "C" {
     fn aurora_shim_sleep_commit_finish(
         ptr: *mut c_void, saved: *mut u32, ok_out: *mut bool,
     ) -> bool;
-    fn aurora_shim_classic_vertex_clustering() -> u32;
+    fn aurora_shim_classic_vertex_clustering() -> i32;
     fn aurora_shim_pm_detach(ctx: *mut PmCtx);
     fn aurora_shim_of_mem_region(
         dev: *mut bindings::device, name: *const c_char, phys_out: *mut u64, size_out: *mut u64,
@@ -161,6 +161,9 @@ extern "C" {
     fn aurora_shim_delayed_work_alloc(
         fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void,
     ) -> *mut DelayedWorkCtx;
+    fn aurora_shim_hrtimer_alloc(
+        fn_cb: unsafe extern "C" fn(*mut c_void) -> u64, ctx: *mut c_void,
+    ) -> *mut HrtimerCtx;
     fn aurora_shim_gem_vmap(
         obj: *mut bindings::drm_gem_object, cookie_out: *mut *mut GemVmapCookie,
     ) -> *mut c_void;
@@ -373,6 +376,7 @@ shim_pass!(
     fn tlbi_pages => aurora_shim_tlbi_pages(asid: u32, va: u64, size: u64);
     fn mbox_get => aurora_shim_mbox_get(dev: *mut bindings::device, idx: i32) -> *mut AppleMbox;
     fn mbox_stop_cpu => aurora_shim_mbox_stop_cpu(mbox: *mut AppleMbox) -> bool;
+    fn available_bytes => aurora_shim_available_bytes() -> u64;
     fn sys_ram_bytes => aurora_shim_sys_ram_bytes() -> u64;
     fn timer_freq => aurora_shim_timer_freq() -> u64;
     fn timer_counter => aurora_shim_timer_counter() -> u64;
@@ -439,6 +443,9 @@ shim_result!(
     fn sleep_pmp_restore => aurora_shim_sleep_pmp_restore(
         dev: *mut bindings::device, required: bool,
     ): i32;
+    fn memory_sysfs_register => aurora_shim_memory_sysfs_register(
+        dev: *mut bindings::device, ctx: *mut c_void, show: StageAShowFn,
+    ): i32;
     fn stage_a_sysfs_register => aurora_shim_stage_a_sysfs_register(
         dev: *mut bindings::device, ctx: *mut c_void, show: StageAShowFn, store: StageAStoreFn,
     ): i32;
@@ -452,16 +459,23 @@ shim_nonnull!(
     fn work_destroy => aurora_shim_work_destroy(work_ctx: *mut WorkCtx);
     fn delayed_work_cancel => aurora_shim_delayed_work_cancel(dwork_ctx: *mut DelayedWorkCtx);
     fn delayed_work_destroy => aurora_shim_delayed_work_destroy(dwork_ctx: *mut DelayedWorkCtx);
+    fn hrtimer_cancel => aurora_shim_hrtimer_cancel(timer_ctx: *mut HrtimerCtx);
+    fn hrtimer_disable => aurora_shim_hrtimer_disable(timer_ctx: *mut HrtimerCtx);
+    fn hrtimer_destroy => aurora_shim_hrtimer_destroy(timer_ctx: *mut HrtimerCtx);
     fn clpc_poke => aurora_shim_clpc_poke(ctx: *mut ClpcCtx);
     fn clpc_set_power_mw => aurora_shim_clpc_set_power_mw(ctx: *mut ClpcCtx, power_mw: u32);
 );
 shim_nonnull!(
     fn work_queue => aurora_shim_work_queue(work_ctx: *mut WorkCtx) -> bool;
+    fn dma_resv_trylock => aurora_shim_dma_resv_trylock(resv: *mut bindings::dma_resv) -> bool;
     fn delayed_work_arm => aurora_shim_delayed_work_arm(
         dwork_ctx: *mut DelayedWorkCtx, delay_ms: u32,
     ) -> bool;
     fn delayed_work_mod => aurora_shim_delayed_work_mod(
         dwork_ctx: *mut DelayedWorkCtx, delay_ms: u32,
+    ) -> bool;
+    fn hrtimer_arm => aurora_shim_hrtimer_arm(
+        timer_ctx: *mut HrtimerCtx, delay_ns: u64,
     ) -> bool;
 );
 unsafe_send_sync!(
@@ -872,6 +886,15 @@ pub(crate) fn delayed_work_alloc(
 ) -> *mut DelayedWorkCtx {
     // SAFETY: caller ensures `ctx` remains valid until `delayed_work_destroy` completes.
     unsafe { aurora_shim_delayed_work_alloc(fn_cb, ctx) }
+}
+
+#[inline]
+pub(crate) fn hrtimer_alloc(
+    fn_cb: unsafe extern "C" fn(*mut c_void) -> u64,
+    ctx: *mut c_void,
+) -> *mut HrtimerCtx {
+    // SAFETY: caller ensures `ctx` remains valid until `hrtimer_destroy` completes.
+    unsafe { aurora_shim_hrtimer_alloc(fn_cb, ctx) }
 }
 
 #[inline]
@@ -1377,6 +1400,9 @@ pub(crate) fn rtkit_boot_with_log(
 
 static MODULE_RETAINED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Turns PMGR automatic PM on the GPU's power domain on or off. Off powers the domain up and
+/// waits for it. Process context; `EOPNOTSUPP` where PMGR does not manage automatic PM on the
+/// domain, `EBUSY` while the domain is not on.
 pub(crate) fn set_auto_pm(dev: *mut bindings::device, enable: bool) -> Result {
     if dev.is_null() {
         return Err(ENODEV);
@@ -2031,7 +2057,7 @@ pub(crate) fn sleep_commit_finish(ptr: *mut c_void, saved: &mut u32) -> (bool, b
 }
 
 #[inline]
-pub(crate) fn classic_vertex_clustering() -> u32 {
+pub(crate) fn classic_vertex_clustering() -> i32 {
     // SAFETY: Reads a module parameter via READ_ONCE; no other effect.
     unsafe { aurora_shim_classic_vertex_clustering() }
 }
