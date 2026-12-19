@@ -953,7 +953,8 @@ report:
 }
 
 /* Narrow ordinary OPEN policy. Firmware generates association capabilities;
- * only the documented iwd common-capability declaration is accepted here.
+ * non-security supplicant capability declarations are ignored while security
+ * IEs and malformed elements are rejected by mt7932_open_ies().
  * The standard supplicant's Ethernet EAPOL control-port declaration is allowed;
  * nl80211 control-port transport and key/802.1X offloads are not implemented.
  */

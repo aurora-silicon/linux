@@ -58,8 +58,24 @@ typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t
 #define WLAN_REASON_UNSPECIFIED 1
 #define WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY 4
 #define WLAN_EID_HT_CAPABILITY 45
+#define WLAN_EID_RSN 48
+#define WLAN_EID_MOBILITY_DOMAIN 54
+#define WLAN_EID_FAST_BSS_TRANSITION 55
+#define WLAN_EID_VENDOR_SPECIFIC 221
+#define WLAN_EID_FILS_INDICATION 240
+#define WLAN_EID_RSNX 244
 struct element {u8 id,datalen,data[];};
 #define WLAN_EID_EXTENSION 255
+#define WLAN_EID_EXT_FILS_REQ_PARAMS 2
+#define WLAN_EID_EXT_FILS_KEY_CONFIRM 3
+#define WLAN_EID_EXT_FILS_SESSION 4
+#define WLAN_EID_EXT_FILS_HLP_CONTAINER 5
+#define WLAN_EID_EXT_FILS_IP_ADDR_ASSIGN 6
+#define WLAN_EID_EXT_KEY_DELIVERY 7
+#define WLAN_EID_EXT_FILS_WRAPPED_DATA 8
+#define WLAN_EID_EXT_FILS_PUBLIC_KEY 12
+#define WLAN_EID_EXT_FILS_NONCE 13
+#define WLAN_EID_EXT_DH_PARAMETER 32
 #define WLAN_EID_EXT_HE_CAPABILITY 35
 #define dev_info(...) ((void)0)
 #define dev_dbg_ratelimited(...) ((void)0)
