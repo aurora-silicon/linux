@@ -1987,6 +1987,8 @@ int apple_gl2_ptmon_power_off_cpus(const struct cpumask *cpus)
 	unsigned int cpu;
 	int ret;
 
+	lockdep_assert_cpus_held();
+
 	if (!ops || !ops->cpu_stop || !ops->cpu_off || !ops->cpu_on ||
 	    !apple_gl2_ptmon_active() || ptmon_abi_version < GL2_PT_ABI_V1_10)
 		return -EOPNOTSUPP;

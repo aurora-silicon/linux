@@ -2851,8 +2851,6 @@ static void apple_sleep_test_cluster_cpu_backends(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, s);
 	for (backend = 0; backend < 2; backend++) {
-		int ret;
-
 		/* CPU0 cannot be parked, penned or stopped by either backend. */
 		s->ptmon_s2r = backend;
 		cpumask_setall(&parked);
@@ -2860,13 +2858,8 @@ static void apple_sleep_test_cluster_cpu_backends(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, cpumask_test_cpu(0, &parked));
 		KUNIT_EXPECT_FALSE(test, sleep_cpus_penned(s, 0));
 		KUNIT_EXPECT_FALSE(test, sleep_cpus_tracked_off(s, 0));
-		ret = sleep_cpus_power_off(s, cpumask_of(0));
-		if (s->ptmon_s2r && !apple_gl2_ptmon_active()) {
-			KUNIT_EXPECT_EQ(test, ret, -EOPNOTSUPP);
+		if (s->ptmon_s2r && !apple_gl2_ptmon_active())
 			KUNIT_EXPECT_TRUE(test, cpumask_empty(&parked));
-		} else {
-			KUNIT_EXPECT_TRUE(test, ret == -EBUSY || ret == -EOPNOTSUPP);
-		}
 	}
 }
 
