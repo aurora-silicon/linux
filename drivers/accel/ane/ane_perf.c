@@ -348,11 +348,13 @@ int ane_perf_exit(struct ane_device *ane)
 int ane_perf_suspend(struct ane_device *ane)
 {
 	struct ane_perf *p = &ane->perf;
+	bool busy = false;
 	int ret;
 
 	cancel_delayed_work_sync(&p->idle);
 	mutex_lock(&p->lock);
 	if (p->busy && !ane->recovering) {
+		busy = true;
 		ret = -EBUSY;
 		goto out;
 	}
@@ -364,6 +366,8 @@ int ane_perf_suspend(struct ane_device *ane)
 	}
 out:
 	mutex_unlock(&p->lock);
+	if (!busy && p->cpu_boost)
+		ane_boost_suspend(ane);
 	return ret;
 }
 
@@ -715,6 +719,48 @@ static void ane_perf_exit_clean_is_idempotent_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->report_put_calls, 1U);
 }
 
+static void ane_perf_suspend_drops_cpu_boost_test(struct kunit *test)
+{
+	struct ane_device *ane;
+	int ret;
+
+	ane = kunit_kzalloc(test, sizeof(*ane), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ane);
+
+	mutex_init(&ane->perf.lock);
+	ane->perf.initialized = true;
+	INIT_DELAYED_WORK(&ane->perf.idle, ane_perf_idle);
+	ret = ane_boost_init(ane);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ane->perf.cpu_boost = true;
+
+	KUNIT_ASSERT_EQ(test, ane_perf_begin(ane), 0);
+	KUNIT_EXPECT_TRUE(test, ane->boost.on);
+	KUNIT_EXPECT_TRUE(test, ane->boost.busy);
+
+	/* Active submit rejects suspend and keeps CPU boost active. */
+	KUNIT_EXPECT_EQ(test, ane_perf_suspend(ane), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, ane->boost.on);
+
+	/* Idle suspend cancels delayed off work and drops CPU boost. */
+	ane_perf_end(ane);
+	KUNIT_EXPECT_TRUE(test, ane->boost.on);
+	KUNIT_EXPECT_EQ(test, ane_perf_suspend(ane), 0);
+	KUNIT_EXPECT_FALSE(test, ane->boost.on);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&ane->boost.off));
+
+	/* Recovery suspend drops CPU boost even while busy is still set. */
+	KUNIT_ASSERT_EQ(test, ane_perf_begin(ane), 0);
+	KUNIT_EXPECT_TRUE(test, ane->boost.on);
+	ane->recovering = true;
+	KUNIT_EXPECT_EQ(test, ane_perf_suspend(ane), 0);
+	ane->recovering = false;
+	KUNIT_EXPECT_FALSE(test, ane->boost.on);
+	KUNIT_EXPECT_FALSE(test, ane->boost.busy);
+
+	KUNIT_EXPECT_EQ(test, ane_perf_exit(ane), 0);
+}
+
 static struct kunit_case ane_perf_test_cases[] = {
 	KUNIT_CASE(ane_perf_drop_clock_fail_keeps_level_and_releases_bw_test),
 	KUNIT_CASE(ane_perf_idle_unpins_when_error_leaves_nothing_held_test),
@@ -722,6 +768,7 @@ static struct kunit_case ane_perf_test_cases[] = {
 	KUNIT_CASE(ane_perf_exit_releases_unheld_resources_test),
 	KUNIT_CASE(ane_perf_exit_bw_fail_still_puts_unheld_report_test),
 	KUNIT_CASE(ane_perf_exit_clean_is_idempotent_test),
+	KUNIT_CASE(ane_perf_suspend_drops_cpu_boost_test),
 	{}
 };
 

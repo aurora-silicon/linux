@@ -7,6 +7,7 @@
 #include <linux/atomic.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/pm_qos.h>
 #include <linux/workqueue.h>
 
@@ -199,12 +200,14 @@ struct ane_device {
 	 * until it gets a clock level instead.
 	 */
 	struct ane_boost {
-		struct mutex lock;	/* protects the fields below */
+		struct mutex lock;	/* protects slots and boost state */
 		struct delayed_work off;
-		struct freq_qos_request *legs;
-		int nlegs;
-		int held;
+		struct notifier_block nb;
+		struct ane_boost_slot *slots;
+		int nslots;
 		unsigned long last_end;
+		atomic_t stopping;
+		bool nb_registered;
 		bool busy;
 		bool on;
 	} boost;
@@ -236,6 +239,14 @@ struct ane_bo {
 	u64 job_seq;
 	int prot;
 	bool mapped;
+};
+
+struct cpufreq_policy;
+
+struct ane_boost_slot {
+	struct cpufreq_policy *policy;
+	struct freq_qos_request req;
+	u32 max_freq;
 };
 
 struct ane_request {
@@ -308,6 +319,7 @@ int ane_boost_init(struct ane_device *ane);
 void ane_boost_exit(struct ane_device *ane);
 void ane_boost_begin(struct ane_device *ane);
 void ane_boost_end(struct ane_device *ane);
+void ane_boost_suspend(struct ane_device *ane);
 
 int ane_dart_init(struct ane_device *ane);
 void ane_dart_mask(struct ane_device *ane);
