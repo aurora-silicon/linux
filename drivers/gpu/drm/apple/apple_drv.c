@@ -15,6 +15,7 @@
 #include <linux/completion.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-mapping.h>
+#include <linux/hrtimer.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -687,8 +688,12 @@ static void apple_crtc_atomic_enable(struct drm_crtc *crtc,
 	WRITE_ONCE(dcp->typec_enable_pending, false);
 	dcp_typec_follow_done(locked);
 	/* Lit again: the capture privacy core re-arms what is running. */
-	if (crtc_state->active)
+	if (crtc_state->active) {
+		if (drm_atomic_crtc_needs_modeset(crtc_state))
+			WRITE_ONCE(apple_crtc->vblank_anchor, 0);
+		drm_crtc_vblank_on(crtc);
 		dcp_indicator_crtc_lit(dcp, true);
+	}
 	return;
 
 failed:
@@ -709,6 +714,8 @@ static void apple_crtc_atomic_disable(struct drm_crtc *crtc,
 {
 	struct drm_crtc_state *crtc_state;
 	struct apple_crtc *apple_crtc = to_apple_crtc(crtc);
+
+	drm_crtc_vblank_off(crtc);
 
 	crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
 
@@ -751,10 +758,119 @@ static void apple_crtc_atomic_begin(struct drm_crtc *crtc,
 	}
 }
 
+VISIBLE_IF_KUNIT ktime_t apple_crtc_vblank_phase_time(ktime_t anchor,
+						      u64 framedur_ns,
+						      ktime_t now)
+{
+	s64 elapsed;
+	u64 periods;
+
+	if (anchor <= 0 || !framedur_ns)
+		return now;
+	elapsed = ktime_to_ns(ktime_sub(now, anchor));
+	if (elapsed < 0)
+		return now;
+	periods = div64_u64(elapsed, framedur_ns);
+	return ktime_add_ns(anchor, periods * framedur_ns);
+}
+
+static enum hrtimer_restart apple_crtc_vblank_timer_fn(struct hrtimer *timer)
+{
+	struct apple_crtc *apple_crtc =
+		container_of(timer, struct apple_crtc, vblank_timer);
+	unsigned long flags;
+	ktime_t interval;
+
+	spin_lock_irqsave(&apple_crtc->vblank_lock, flags);
+	interval = apple_crtc->vblank_interval;
+	spin_unlock_irqrestore(&apple_crtc->vblank_lock, flags);
+
+	if (!interval)
+		return HRTIMER_NORESTART;
+
+	hrtimer_forward_now(&apple_crtc->vblank_timer, interval);
+	if (!drm_crtc_handle_vblank(&apple_crtc->base))
+		return HRTIMER_NORESTART;
+
+	return HRTIMER_RESTART;
+}
+
+VISIBLE_IF_KUNIT int apple_crtc_enable_vblank(struct drm_crtc *crtc)
+{
+	struct apple_crtc *apple_crtc = to_apple_crtc(crtc);
+	struct drm_vblank_crtc *vblank = drm_crtc_vblank_crtc(crtc);
+	unsigned long flags;
+	ktime_t now, last, next;
+	u64 framedur_ns;
+
+	if (vblank->framedur_ns <= 0) {
+		if (!crtc->mode.crtc_clock)
+			return -EINVAL;
+		drm_calc_timestamping_constants(crtc, &crtc->mode);
+		if (vblank->framedur_ns <= 0)
+			return -EINVAL;
+	}
+	framedur_ns = vblank->framedur_ns;
+
+	while (hrtimer_active(&apple_crtc->vblank_timer))
+		hrtimer_try_to_cancel(&apple_crtc->vblank_timer);
+
+	now = ktime_get();
+	last = apple_crtc_vblank_phase_time(READ_ONCE(apple_crtc->vblank_anchor),
+					    framedur_ns, now);
+	next = ktime_add_ns(last, framedur_ns);
+
+	spin_lock_irqsave(&apple_crtc->vblank_lock, flags);
+	apple_crtc->vblank_interval = ns_to_ktime(framedur_ns);
+	spin_unlock_irqrestore(&apple_crtc->vblank_lock, flags);
+
+	hrtimer_start(&apple_crtc->vblank_timer, next, HRTIMER_MODE_ABS);
+	return 0;
+}
+
+static void apple_crtc_disable_vblank(struct drm_crtc *crtc)
+{
+	struct apple_crtc *apple_crtc = to_apple_crtc(crtc);
+	unsigned long flags;
+
+	spin_lock_irqsave(&apple_crtc->vblank_lock, flags);
+	apple_crtc->vblank_interval = 0;
+	spin_unlock_irqrestore(&apple_crtc->vblank_lock, flags);
+
+	hrtimer_try_to_cancel(&apple_crtc->vblank_timer);
+}
+
+static bool apple_crtc_get_vblank_timestamp(struct drm_crtc *crtc,
+					    int *max_error,
+					    ktime_t *vblank_time,
+					    bool in_vblank_irq)
+{
+	struct apple_crtc *apple_crtc = to_apple_crtc(crtc);
+	struct drm_vblank_crtc *vblank = drm_crtc_vblank_crtc(crtc);
+	ktime_t now = ktime_get();
+	ktime_t ts;
+
+	if (vblank->framedur_ns > 0)
+		ts = apple_crtc_vblank_phase_time(READ_ONCE(apple_crtc->vblank_anchor),
+						  vblank->framedur_ns, now);
+	else
+		ts = now;
+
+	if (vblank->time > 0 && ktime_before(ts, vblank->time))
+		ts = vblank->time;
+
+	*vblank_time = ts;
+	return true;
+}
+
 static void apple_crtc_cleanup(struct drm_crtc *crtc)
 {
+	struct apple_crtc *apple_crtc = to_apple_crtc(crtc);
+
+	if (apple_crtc->vblank_timer.function)
+		hrtimer_cancel(&apple_crtc->vblank_timer);
 	drm_crtc_cleanup(crtc);
-	kfree(to_apple_crtc(crtc));
+	kfree(apple_crtc);
 }
 
 static int apple_crtc_parse_crc_source(const char *source, bool *enabled)
@@ -822,16 +938,26 @@ static const char *const * apple_crtc_get_crc_sources(struct drm_crtc *crtc,
 	return apple_crtc_crc_sources;
 }
 
+VISIBLE_IF_KUNIT void apple_crtc_reset(struct drm_crtc *crtc)
+{
+	drm_atomic_helper_crtc_reset(crtc);
+	if (drm_dev_has_vblank(crtc->dev))
+		drm_crtc_vblank_reset(crtc);
+}
+
 static const struct drm_crtc_funcs apple_crtc_funcs = {
 	.atomic_destroy_state	= drm_atomic_helper_crtc_destroy_state,
 	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
 	.destroy		= apple_crtc_cleanup,
 	.page_flip		= drm_atomic_helper_page_flip,
-	.reset			= drm_atomic_helper_crtc_reset,
+	.reset			= apple_crtc_reset,
 	.set_config             = drm_atomic_helper_set_config,
 	.set_crc_source		= apple_crtc_set_crc_source,
 	.verify_crc_source	= apple_crtc_verify_crc_source,
 	.get_crc_sources	= apple_crtc_get_crc_sources,
+	.enable_vblank		= apple_crtc_enable_vblank,
+	.disable_vblank		= apple_crtc_disable_vblank,
+	.get_vblank_timestamp	= apple_crtc_get_vblank_timestamp,
 
 };
 
@@ -1390,6 +1516,15 @@ static int apple_atomic_check(struct drm_device *dev,
 	ret = drm_atomic_helper_check_planes(dev, state);
 	if (ret)
 		return ret;
+
+	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
+		if (!crtc_state->enable)
+			continue;
+		if (!crtc_state->adjusted_mode.crtc_clock &&
+		    crtc_state->adjusted_mode.clock > 0)
+			drm_mode_set_crtcinfo(&crtc_state->adjusted_mode,
+					      CRTC_INTERLACE_HALVE_V);
+	}
 
 	if (state->legacy_cursor_update)
 		state->async_update = !drm_atomic_helper_async_check(dev, state);
@@ -2329,6 +2464,7 @@ static int apple_connector_mode_fastset(struct drm_connector *conn,
 			return 0;
 		new_cs->mode_changed = false;
 		drm_mode_copy(&new_cs->adjusted_mode, &new_cs->mode);
+		drm_mode_set_crtcinfo(&new_cs->adjusted_mode, CRTC_INTERLACE_HALVE_V);
 		return drm_atomic_add_affected_planes(state, new->crtc);
 	}
 
@@ -2351,6 +2487,7 @@ static int apple_connector_mode_fastset(struct drm_connector *conn,
 
 	new_cs->mode_changed = false;
 	drm_mode_copy(&new_cs->adjusted_mode, &new_phys);
+	drm_mode_set_crtcinfo(&new_cs->adjusted_mode, CRTC_INTERLACE_HALVE_V);
 	ret = drm_atomic_add_affected_planes(state, new->crtc);
 	if (ret)
 		return ret;
@@ -2424,6 +2561,8 @@ static int apple_connector_atomic_check(struct drm_connector *conn,
 			    apple_same_phys_mode(dcp, dcp_crtc_phys_mode(old_cs),
 						 &new_phys)) {
 				drm_mode_copy(&crtc_state->adjusted_mode, &new_phys);
+				drm_mode_set_crtcinfo(&crtc_state->adjusted_mode,
+						      CRTC_INTERLACE_HALVE_V);
 				ret = drm_atomic_add_affected_planes(state, new->crtc);
 				if (ret)
 					return ret;
@@ -2536,6 +2675,7 @@ static int apple_encoder_atomic_check(struct drm_encoder *encoder,
 		return -EINVAL;
 
 	drm_mode_copy(&crtc_state->adjusted_mode, &phys);
+	drm_mode_set_crtcinfo(&crtc_state->adjusted_mode, CRTC_INTERLACE_HALVE_V);
 	return 0;
 }
 
@@ -2977,10 +3117,15 @@ static int apple_probe_per_dcp(struct device *dev,
 	crtc = kzalloc(sizeof(*crtc), GFP_KERNEL);
 	if (!crtc)
 		return -ENOMEM;
+	spin_lock_init(&crtc->vblank_lock);
+	hrtimer_setup(&crtc->vblank_timer, apple_crtc_vblank_timer_fn,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
 	ret = drm_crtc_init_with_planes(drm, &crtc->base, planes[0], NULL,
 					&apple_crtc_funcs, NULL);
-	if (ret)
+	if (ret) {
+		kfree(crtc);
 		return ret;
+	}
 
 	drm_crtc_helper_add(&crtc->base, &apple_crtc_helper_funcs);
 	/*
@@ -3717,6 +3862,10 @@ static int apple_drm_init(struct device *dev)
 		apple->drm.mode_config.cursor_height = 256;
 		break;
 	}
+
+	ret = drm_vblank_init(&apple->drm, apple->drm.mode_config.num_crtc);
+	if (ret)
+		goto err_unbind;
 
 	drm_mode_config_reset(&apple->drm);
 	if (IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)) {

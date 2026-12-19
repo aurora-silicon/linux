@@ -2232,7 +2232,7 @@ struct drm_pending_vblank_event {
 };
 struct apple_crtc {
     struct drm_crtc base; struct drm_pending_vblank_event *event;
-    u64 flip_seq; ktime_t flip_seq_time;
+    u64 flip_seq; ktime_t flip_seq_time; ktime_t vblank_anchor;
 };
 struct apple_dcp { struct apple_crtc *crtc; ktime_t swap_start; };
 #define spin_lock_irqsave(p, flags) do { (flags) = 0; assert(!*(p)); *(p) = 1; } while (0)
