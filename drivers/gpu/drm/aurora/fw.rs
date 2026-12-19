@@ -4307,6 +4307,8 @@ impl Firmware {
             return Err(EIO);
         }
         fw.healthy.store(true, Ordering::Release);
+        #[cfg(CONFIG_APPLE_PMP_REPORT)]
+        fw.request_pmp_agx();
         Ok(fw)
     }
 
@@ -7306,6 +7308,25 @@ impl Firmware {
                     shim::clpc_set_effort(cur.raw(), effort_ptr);
                 }
             }
+        }
+    }
+
+    /// Sets the AGX request of a T6031-layout PMP report (M3 Max), which nothing else sets:
+    /// without it the PMP ignores the GPU's bandwidth demand and memory stays at its idle floor.
+    /// Called once the firmware runs, since a request made earlier is acknowledged without
+    /// enabling bandwidth scaling. The helper finds the report and its AGX record in the DT and
+    /// returns -ENODEV where there is none; any other failure leaves the GPU running without
+    /// it. The firmware, and the request with it, stays until reboot.
+    #[cfg(CONFIG_APPLE_PMP_REPORT)]
+    fn request_pmp_agx(&self) {
+        // SAFETY: plain C call, made once from probe; drm/asahi, its other caller, cannot be
+        // built with this driver, so it is not reentered.
+        let ret = unsafe { bindings::apple_pmp_report_t6031_gfx(true) };
+        let Some(dev) = self.dev() else { return };
+        if ret == 0 {
+            dev_info!(dev, "PMP AGX request set (memory bandwidth scaling)\n");
+        } else if ret != ENODEV.to_errno() {
+            dev_warn!(dev, "PMP AGX request failed ({}); bandwidth scaling unavailable\n", ret);
         }
     }
 
