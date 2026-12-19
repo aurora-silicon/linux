@@ -4080,6 +4080,64 @@ static void apple_dart_test_retained_mtp_translated_ias(struct kunit *test)
 	pm_runtime_disable(dart->dev);
 }
 
+/*
+ * apple_dart_iova_to_dva() must reject upper IOVA bits that fall within
+ * dart->ias but outside a narrowed page table (catching silent table
+ * aliasing), while allowing bits above dart->ias that hardware truncates
+ * (such as 36-bit asc-firmware direct mappings on 32-bit T8020/T8103 AOP
+ * DARTs).
+ */
+static void apple_dart_test_iova_to_dva_hw_ias(struct kunit *test)
+{
+	struct apple_dart dart = { };
+	struct apple_dart_domain dd = { };
+	u64 dva = 0;
+
+	dd.domain.type = IOMMU_DOMAIN_DMA;
+	dd.stream_maps[0].dart = &dart;
+
+	/* T8103 32-bit AOP DART with full 32-bit table: 36-bit direct IOVA truncates to 32-bit. */
+	dart.ias = 32;
+	dd.mask = DMA_BIT_MASK(32);
+	dd.domain.geometry.aperture_start = 0;
+	dd.dma_offset = 0;
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, 0x805834000ULL, &dva), 0);
+	KUNIT_EXPECT_EQ(test, dva, 0x05834000ULL);
+
+	/* T8142 42-bit DART narrowed to 29-bit table: 41-bit DVA inside hw IAS is rejected. */
+	dart.ias = 42;
+	dd.mask = DMA_BIT_MASK(29);
+	dd.domain.geometry.aperture_start = 0x02000000ULL;
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, 0x1059a138000ULL, &dva),
+			-ERANGE);
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, 0x04000000ULL, &dva), 0);
+	KUNIT_EXPECT_EQ(test, dva, 0x04000000ULL);
+
+	/* 32-bit DART narrowed to 28-bit: bit in IAS fails, bit above truncates. */
+	dart.ias = 32;
+	dd.mask = DMA_BIT_MASK(28);
+	dd.domain.geometry.aperture_start = 0;
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, 0x20000000ULL, &dva),
+			-ERANGE);
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, 0x805834000ULL, &dva), 0);
+	KUNIT_EXPECT_EQ(test, dva, 0x05834000ULL);
+
+	/* 42-bit DART, 36-bit table at 1 TiB: matching prefix passes, mismatch fails. */
+	dart.ias = 42;
+	dd.mask = DMA_BIT_MASK(36);
+	dd.domain.geometry.aperture_start = BIT_ULL(40);
+	KUNIT_EXPECT_EQ(test,
+			apple_dart_iova_to_dva(&dd, BIT_ULL(40) + 0x100000ULL, &dva), 0);
+	KUNIT_EXPECT_EQ(test, dva, 0x100000ULL);
+	KUNIT_EXPECT_EQ(test,
+			apple_dart_iova_to_dva(&dd, BIT_ULL(41) + 0x100000ULL, &dva),
+			-ERANGE);
+
+	/* Addition overflow with dma_offset is always rejected. */
+	dd.dma_offset = 0x1000;
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, U64_MAX, &dva), -ERANGE);
+}
+
 static void apple_dart_test_mtp_narrow_validation(struct kunit *test)
 {
 	struct apple_dart *dart = apple_dart_test_tunnel(test);
@@ -4825,6 +4883,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_t6000_locked_display_streams),
 	KUNIT_CASE(apple_dart_test_streams_translated),
 	KUNIT_CASE(apple_dart_test_retained_mtp_translated_ias),
+	KUNIT_CASE(apple_dart_test_iova_to_dva_hw_ias),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_validation),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_transition),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_dapf_range),

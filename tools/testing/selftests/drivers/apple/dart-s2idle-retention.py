@@ -63,6 +63,7 @@ static int errors;
 #define dev_err(dev, ...) (errors++)
 #define dev_err_ratelimited(dev, ...) dev_err(dev, __VA_ARGS__)
 static inline int fls64(u64 x) { return x ? 64 - __builtin_clzll(x) : 0; }
+#define DMA_BIT_MASK(n) (((n) == 64) ? ~0ULL : ((1ULL << (n)) - 1))
 #define check_add_overflow(a, b, d) __builtin_add_overflow(a, b, d)
 #define dev_info(dev, ...) ((void)0)
 #define MAX_DARTS_PER_DEVICE 8
@@ -81,6 +82,7 @@ struct apple_dart {
     struct apple_dart_dcp *dcp, *frontend[2];
     void *dev;
     unsigned int num_streams;
+    u32 ias;
     u32 save_tcr[DART_MAX_STREAMS], save_ttbr[DART_MAX_STREAMS][DART_MAX_TTBR];
     u32 regs[0x400 / 4];
 };

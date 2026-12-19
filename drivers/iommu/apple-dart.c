@@ -3655,15 +3655,26 @@ apple_dart_inherited_phys(struct apple_dart_domain *domain, dma_addr_t address)
 static int apple_dart_iova_to_dva(const struct apple_dart_domain *dart_domain,
 				  u64 iova, u64 *dva)
 {
-	u64 addr, window;
+	const struct apple_dart *dart = dart_domain->stream_maps[0].dart;
+	u64 addr, window, check_mask;
 
 	if (check_add_overflow(iova, (u64)dart_domain->dma_offset, &addr))
 		return -ERANGE;
 	if (dart_domain->domain.type == IOMMU_DOMAIN_DMA ||
 	    dart_domain->domain.type == IOMMU_DOMAIN_DMA_FQ) {
+		/*
+		 * Validate only upper bits that the DART hardware translates
+		 * (within dart->ias) yet a narrowed page table omits. Bits
+		 * above dart->ias are truncated by hardware (for example,
+		 * 36-bit asc-firmware direct mappings on 32-bit T8020/T8103
+		 * AOP DARTs).
+		 */
+		check_mask = (dart && dart->ias && dart->ias < 64) ?
+			     (DMA_BIT_MASK(dart->ias) & ~dart_domain->mask) :
+			     ~dart_domain->mask;
 		window = ((u64)dart_domain->domain.geometry.aperture_start +
-			  (u64)dart_domain->dma_offset) & ~dart_domain->mask;
-		if ((addr & ~dart_domain->mask) != window)
+			  (u64)dart_domain->dma_offset) & check_mask;
+		if ((addr & check_mask) != window)
 			return -ERANGE;
 	}
 	*dva = addr & dart_domain->mask;
