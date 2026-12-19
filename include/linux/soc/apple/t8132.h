@@ -144,14 +144,4 @@ static inline bool apple_t8132_dcpext_hdmi_v27_2(const struct device_node *np)
 	return apple_t8132_dcpext_v27_2(np) && of_property_present(np, "hdmi-hpd-gpios");
 }
 
-/*
- * T8132 boards with USB4/Thunderbolt host routers wired for native CIO sleep
- * (DART clock-protection slices and ATC PHY CIO sleep hooks).
- */
-static inline bool apple_t8132_cio_sleep(void)
-{
-	return apple_t8132_air() || of_machine_is_compatible("apple,j604") ||
-	       of_machine_is_compatible("apple,j773g");
-}
-
 #endif

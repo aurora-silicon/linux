@@ -1793,8 +1793,11 @@ static void atcphy_test_cio_sleep_s2idle_plan(struct kunit *test)
 	phy_set_drvdata(usb2, atcphy);
 	atcphy->hw = &atcphy_hw_t8132;
 	atcphy->t8132_ss = true;
-	atcphy->t8132_common_owned = true;
+	KUNIT_EXPECT_FALSE(test, apple_atcphy_cio_sleep_supported(cio));
 	atcphy->cio_tunables = true;
+	KUNIT_EXPECT_TRUE(test, apple_atcphy_cio_sleep_supported(cio));
+	KUNIT_EXPECT_FALSE(test, apple_atcphy_cio_sleep_supported(usb2));
+	atcphy->t8132_common_owned = true;
 	atcphy->mode = APPLE_ATCPHY_MODE_USB4;
 
 	/* Not a system sleep: nothing to prepare */

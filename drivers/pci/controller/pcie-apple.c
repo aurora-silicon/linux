@@ -49,7 +49,6 @@
 #include <linux/soc/apple/dart-sleep.h>
 #include <linux/soc/apple/radio-sleep.h>
 #include <linux/soc/apple/sleep.h>
-#include <linux/soc/apple/t8132.h>
 #include <linux/soc/apple/tunable.h>
 #include <linux/suspend.h>
 #include <linux/blkdev.h>
@@ -5418,6 +5417,7 @@ static int apple_pcie_tunnel_add_links(struct apple_pcie *pcie)
 {
 	struct platform_device *dart_pdev = NULL;
 	struct platform_device *nhi_pdev = NULL;
+	bool nhi_owns_dart;
 	int ret;
 
 	/*
@@ -5438,6 +5438,9 @@ static int apple_pcie_tunnel_add_links(struct apple_pcie *pcie)
 		return dev_err_probe(pcie->dev, -EPROBE_DEFER,
 				     "Apple NHI device is not ready\n");
 
+	/* The NHI binds its DART before it can request a PCIe tunnel. */
+	nhi_owns_dart = cio_s2r && pcie->hw == &t8132_pciec_hw &&
+			apple_dart_cio_is_owner(&nhi_pdev->dev);
 	ret = apple_pcie_tunnel_add_link(pcie, pcie->dev, &nhi_pdev->dev);
 	put_device(&nhi_pdev->dev);
 	if (ret)
@@ -5463,8 +5466,7 @@ static int apple_pcie_tunnel_add_links(struct apple_pcie *pcie)
 
 	raw_spin_lock_init(&pcie->cio_cfg_lock);
 	ret = -EOPNOTSUPP;
-	if (cio_s2r && pcie->hw == &t8132_pciec_hw &&
-	    apple_t8132_cio_sleep()) {
+	if (nhi_owns_dart) {
 		ret = apple_dart_cio_bind(pcie->dev, &dart_pdev->dev, &pcie->cio_dart);
 		/* An older DT gives the DART no sleep path: keep the tunnel without one. */
 		if (ret == -EOPNOTSUPP)
