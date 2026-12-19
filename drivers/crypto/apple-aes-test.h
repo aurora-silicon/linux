@@ -172,14 +172,19 @@ apple_aes_test_alloc_req(struct kunit *test, struct crypto_skcipher **tfm_out,
 			 struct apple_aes_test_comp *comp, u32 mode,
 			 bool encrypt)
 {
+	struct skcipher_engine_alg *alg;
 	struct crypto_skcipher *tfm;
 	struct skcipher_request *req;
 	struct apple_sio_aes_ctx *ctx;
 	struct apple_sio_aes_reqctx *rctx;
 
+	alg = kunit_kzalloc(test, sizeof(*alg), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, alg);
+	*alg = apple_sio_aes_algs[2];
+
 	tfm = kunit_kzalloc(test, sizeof(*tfm) + sizeof(*ctx), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, tfm);
-	tfm->base.__crt_alg = &apple_sio_aes_algs[2].base.base;
+	tfm->base.__crt_alg = &alg->base.base;
 
 	ctx = crypto_skcipher_ctx(tfm);
 	ctx->keylen = AES_KEYSIZE_128;
@@ -520,6 +525,147 @@ static void apple_aes_irq_stop_and_spurious(struct kunit *test)
 			0U);
 }
 
+static void apple_aes_test_algs_cleanup(void *data)
+{
+	struct apple_sio_aes *aes = data;
+
+	mutex_lock(&apple_sio_aes_lock);
+	apple_sio_aes_unregister_algs(aes);
+	mutex_unlock(&apple_sio_aes_lock);
+}
+
+static void apple_aes_test_require_unregistered(struct kunit *test)
+{
+	bool busy;
+
+	if (IS_ENABLED(CONFIG_CRYPTO_SELFTESTS))
+		kunit_skip(test, "skcipher selftests require live AES hardware");
+
+	mutex_lock(&apple_sio_aes_lock);
+	busy = apple_sio_aes_dev;
+	mutex_unlock(&apple_sio_aes_lock);
+	if (busy)
+		kunit_skip(test, "live apple-sio-aes device already registered");
+}
+
+/*
+ * Unregistering algorithms while a tfm is open must not trigger the static-alg
+ * WARN_ON in crypto_unregister_alg(), and re-registering a fresh probe instance
+ * followed by freeing the old tfm must destroy only the old dynamic instance
+ * without corrupting the new instance's cra_refcnt.
+ */
+static void apple_aes_dynamic_algs_rebind_with_open_tfm(struct kunit *test)
+{
+	struct apple_sio_aes *aes1, *aes2;
+	struct crypto_skcipher *tfm1, *tfm2;
+	struct crypto_alg *old_alg, *new_alg;
+	unsigned int i;
+
+	apple_aes_test_require_unregistered(test);
+
+	aes1 = apple_aes_test_alloc_dev(test, "apple-aes-dyn-1", false);
+	aes2 = apple_aes_test_alloc_dev(test, "apple-aes-dyn-2", false);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  apple_aes_test_algs_cleanup,
+						  aes1),
+			0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  apple_aes_test_algs_cleanup,
+						  aes2),
+			0);
+
+	mutex_lock(&apple_sio_aes_lock);
+	KUNIT_ASSERT_EQ(test, apple_sio_aes_register_algs(aes1), 0);
+	mutex_unlock(&apple_sio_aes_lock);
+	for (i = 0; i < ARRAY_SIZE(aes1->algs); i++) {
+		KUNIT_ASSERT_NOT_NULL(test, aes1->algs[i]);
+		KUNIT_EXPECT_PTR_EQ(test,
+				    aes1->algs[i]->eng.base.base.cra_destroy,
+				    &apple_sio_aes_alg_destroy);
+	}
+
+	tfm1 = crypto_alloc_skcipher("cbc-aes-apple-sio", 0, 0);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(tfm1));
+	old_alg = tfm1->base.__crt_alg;
+	KUNIT_EXPECT_PTR_EQ(test, old_alg, &aes1->algs[1]->eng.base.base);
+
+	/* Unregister while tfm1 holds a reference (no WARN_ON). */
+	mutex_lock(&apple_sio_aes_lock);
+	apple_sio_aes_unregister_algs(aes1);
+	mutex_unlock(&apple_sio_aes_lock);
+	for (i = 0; i < ARRAY_SIZE(aes1->algs); i++)
+		KUNIT_EXPECT_NULL(test, aes1->algs[i]);
+
+	/* Re-register fresh dynamic instances while tfm1 is still open. */
+	mutex_lock(&apple_sio_aes_lock);
+	KUNIT_ASSERT_EQ(test, apple_sio_aes_register_algs(aes2), 0);
+	mutex_unlock(&apple_sio_aes_lock);
+	new_alg = &aes2->algs[1]->eng.base.base;
+	KUNIT_EXPECT_PTR_NE(test, new_alg, old_alg);
+
+	/* Closing tfm1 frees old_alg via cra_destroy, leaving new_alg intact. */
+	crypto_free_skcipher(tfm1);
+	KUNIT_EXPECT_EQ(test, refcount_read(&new_alg->cra_refcnt), 1U);
+
+	tfm2 = crypto_alloc_skcipher("cbc-aes-apple-sio", 0, 0);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(tfm2));
+	KUNIT_EXPECT_PTR_EQ(test, tfm2->base.__crt_alg, new_alg);
+	crypto_free_skcipher(tfm2);
+	KUNIT_EXPECT_EQ(test, refcount_read(&new_alg->cra_refcnt), 1U);
+
+	mutex_lock(&apple_sio_aes_lock);
+	apple_sio_aes_unregister_algs(aes2);
+	mutex_unlock(&apple_sio_aes_lock);
+}
+
+/*
+ * Duplicate registration fails inside __crypto_register_alg() (-EEXIST),
+ * where crypto_register_alg() calls crypto_alg_put() and runs cra_destroy.
+ * apple_sio_aes_register_algs() must not double-free the instance or disturb
+ * the existing registration.
+ */
+static void apple_aes_register_algs_duplicate_unwind(struct kunit *test)
+{
+	struct apple_sio_aes *aes1, *aes2;
+	struct crypto_skcipher *tfm;
+	unsigned int i;
+
+	apple_aes_test_require_unregistered(test);
+
+	aes1 = apple_aes_test_alloc_dev(test, "apple-aes-dup-1", false);
+	aes2 = apple_aes_test_alloc_dev(test, "apple-aes-dup-2", false);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  apple_aes_test_algs_cleanup,
+						  aes1),
+			0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  apple_aes_test_algs_cleanup,
+						  aes2),
+			0);
+
+	mutex_lock(&apple_sio_aes_lock);
+	KUNIT_ASSERT_EQ(test, apple_sio_aes_register_algs(aes1), 0);
+	KUNIT_EXPECT_EQ(test, apple_sio_aes_register_algs(aes2), -EEXIST);
+	mutex_unlock(&apple_sio_aes_lock);
+
+	for (i = 0; i < ARRAY_SIZE(aes2->algs); i++)
+		KUNIT_EXPECT_NULL(test, aes2->algs[i]);
+
+	tfm = crypto_alloc_skcipher("ecb-aes-apple-sio", 0, 0);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(tfm));
+	KUNIT_EXPECT_PTR_EQ(test, tfm->base.__crt_alg,
+			    &aes1->algs[0]->eng.base.base);
+	crypto_free_skcipher(tfm);
+
+	mutex_lock(&apple_sio_aes_lock);
+	apple_sio_aes_unregister_algs(aes1);
+	mutex_unlock(&apple_sio_aes_lock);
+}
+
 static struct kunit_case apple_aes_test_cases[] = {
 	KUNIT_CASE(apple_aes_do_one_uses_engine_priv_data),
 	KUNIT_CASE(apple_aes_queue_rejects_after_clear),
@@ -527,6 +673,8 @@ static struct kunit_case apple_aes_test_cases[] = {
 	KUNIT_CASE(apple_aes_irq_handled_while_unmasked),
 	KUNIT_CASE(apple_aes_suspend_restarts_engine_on_pm_failure),
 	KUNIT_CASE(apple_aes_irq_stop_and_spurious),
+	KUNIT_CASE(apple_aes_dynamic_algs_rebind_with_open_tfm),
+	KUNIT_CASE(apple_aes_register_algs_duplicate_unwind),
 	{}
 };
 
