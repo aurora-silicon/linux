@@ -1899,7 +1899,6 @@ EXPORT_SYMBOL_GPL(apple_sleep_pcie_pwren_arm);
 #define SLEEP_PCIE_L2_SETTLE_US		1300
 #define SLEEP_PCIE_AXI2AF_CTRL		0x400
 #define SLEEP_PCIE_AXI2AF_GUARD		BIT(16)
-#define SLEEP_PCIE_PORT_INTMSKSET	0x108
 #define SLEEP_PCIE_PORT_LINKSTS_L2	BIT(6)
 #define SLEEP_PCIE_PORT_STATUS		0x804
 #define SLEEP_PCIE_PORT_STATUS_BUSY	BIT(1)
@@ -1932,8 +1931,16 @@ static void apple_sleep_pcie_ports_quiesce(struct apple_sleep *s)
 		if (!(readl(q->port + APCIE_PORT_APPCLK) & APCIE_PORT_APPCLK_EN))
 			continue;
 
-		writel(APCIE_PORT_INT_LINK, q->port + SLEEP_PCIE_PORT_INTMSKSET);
-		writel(APCIE_PORT_INT_LINK, q->port + APCIE_PORT_INTSTAT);
+		/*
+		 * Mask all maskable port interrupts via PORT_INTMSK (+0x104)
+		 * before tearing down the link: PORT_INTMSKSET (+0x108) is
+		 * ignored on T8152, and leaving PORT_INT_LINK_DOWN (bit 14)
+		 * unmasked lets PERST# / PIPE_RST assert the parent AIC line
+		 * right before deep-sleep commit, which can stay latched high
+		 * across wake even after PORT_INTSTAT resets to 0.
+		 */
+		writel(~0U, q->port + APCIE_PORT_INTMSK);
+		writel(~0U, q->port + APCIE_PORT_INTSTAT);
 		if (q->port_refclk)
 			writel(readl(q->port + q->port_refclk) | SLEEP_PCIE_PORT_REFCLK_CGDIS,
 			       q->port + q->port_refclk);
@@ -1981,8 +1988,7 @@ static void apple_sleep_pcie_ports_quiesce(struct apple_sleep *s)
 			writel(q->pipe_rst ? BIT(16) : 0, q->port + q->port_perst);
 			writel(readl(q->port + APCIE_PORT_PERST_GUARD) & ~BIT(8),
 			       q->port + APCIE_PORT_PERST_GUARD);
-			val = readl(q->port + APCIE_PORT_INTSTAT);
-			writel(val, q->port + APCIE_PORT_INTSTAT);
+			writel(~0U, q->port + APCIE_PORT_INTSTAT);
 			continue;
 		}
 
@@ -2014,8 +2020,7 @@ static void apple_sleep_pcie_ports_quiesce(struct apple_sleep *s)
 			writel(readl(axi2af + SLEEP_PCIE_AXI2AF_CTRL) |
 			       SLEEP_PCIE_AXI2AF_GUARD,
 			       axi2af + SLEEP_PCIE_AXI2AF_CTRL);
-		val = readl(q->port + APCIE_PORT_INTSTAT);
-		writel(val, q->port + APCIE_PORT_INTSTAT);
+		writel(~0U, q->port + APCIE_PORT_INTSTAT);
 	}
 	udelay(200);
 }
