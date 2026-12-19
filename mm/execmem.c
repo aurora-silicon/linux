@@ -505,6 +505,27 @@ void *execmem_alloc_rw(enum execmem_type type, size_t size)
 	return no_free_ptr(p);
 }
 
+/*
+ * With arm64 text protection a monitor tracks which frames hold kernel
+ * code and refuses a writable mapping of one. Drop execute permission
+ * through set_memory_nx(), which tells the monitor, before vfree() resets
+ * the linear map alias to writable. execmem_confine_free() does the same
+ * for the confined pool.
+ */
+static void execmem_drop_exec(void *ptr)
+{
+	struct vm_struct *vm;
+
+	if (!IS_ENABLED(CONFIG_ARM64_TEXT_PROTECT))
+		return;
+
+	vm = find_vm_area(ptr);
+	if (!vm || !(vm->flags & VM_FLUSH_RESET_PERMS))
+		return;
+
+	WARN_ON_ONCE(set_memory_nx((unsigned long)vm->addr, vm->nr_pages));
+}
+
 void execmem_free(void *ptr)
 {
 	/*
@@ -518,8 +539,10 @@ void execmem_free(void *ptr)
 		return;
 #endif
 
-	if (!execmem_cache_free(ptr))
+	if (!execmem_cache_free(ptr)) {
+		execmem_drop_exec(ptr);
 		vfree(ptr);
+	}
 }
 
 bool execmem_is_rox(enum execmem_type type)
