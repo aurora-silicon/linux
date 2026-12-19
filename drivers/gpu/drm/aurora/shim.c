@@ -4756,6 +4756,12 @@ void aurora_shim_writeq(u64 val, void __iomem *ptr)
 	writeq(val, ptr);
 }
 
+static bool aurora_sleep_is_pmgr_pwrstate(const struct device_node *np)
+{
+	return of_device_is_compatible(np, "apple,pmgr-pwrstate") ||
+	       of_device_is_compatible(np, "apple,t8103-pmgr-pwrstate");
+}
+
 static bool aurora_sleep_topology_supported(bool classic, bool dual, int domains, int mailboxes)
 {
 	if (classic && dual)
@@ -4780,7 +4786,7 @@ static bool aurora_sleep_g16_resources(struct device_node *gpu, struct device_no
 	 */
 	if (!tvm)
 		return !of_property_present(ps, "power-domains");
-	if (of_device_is_compatible(tvm, "apple,t8103-pmgr-pwrstate"))
+	if (aurora_sleep_is_pmgr_pwrstate(tvm))
 		return true;
 	return of_device_is_available(tvm) &&
 	       (of_device_is_compatible(tvm, "apple,t8132-gfx-tvm") ||
@@ -4839,7 +4845,7 @@ bool aurora_shim_stage_a_supported(struct device *dev, u32 flags,
 	if (aurora_sleep_resolve_domains(gpu, &ps, &req))
 		return false;
 	if (!ps || !of_device_is_available(ps) ||
-	    !of_device_is_compatible(ps, "apple,t8103-pmgr-pwrstate") ||
+	    !aurora_sleep_is_pmgr_pwrstate(ps) ||
 	    of_property_read_u32(ps, "reg", &offset) || !IS_ALIGNED(offset, sizeof(u32)) ||
 	    !ps->parent || of_address_to_resource(ps->parent, 0, &res) ||
 	    (u64)offset + sizeof(u32) > resource_size(&res) ||
