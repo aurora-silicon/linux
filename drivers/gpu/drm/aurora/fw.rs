@@ -6472,6 +6472,7 @@ impl Firmware {
         if drained {
             if self.spec.is_classic() { self.classic_power_drained(); }
             self.maybe_clear_pmp_gpu_busy();
+            self.sksm_clpc_busy_drained();
         }
         if queue_idle_fl { queue_work(&self.sksm_event_work); }
         self.note_m5_busy();
