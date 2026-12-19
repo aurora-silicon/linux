@@ -4866,7 +4866,6 @@
 		aic-timebase@280580000 {
 			compatible = "apple,t6050-aic-timebase", "apple,aic-timebase";
 			reg = <0x02 0x80580000 0x00 0x1000>;
-			status = "disabled";
 		};
 
 		error-handler@2220000000 {
