@@ -926,6 +926,15 @@ struct apple_dcp {
 	 * waits until that one fits one pipe again or leaves.
 	 */
 	bool hdmi_yielded;
+	/*
+	 * Firmware-27 desktop hybrid (dcp_typec_hdmi_first()): its HDMI
+	 * display's link did not come up after hdmi_link_retries retries
+	 * (dcp_fabric_hdmi_link_result()), so the pipeline is free for a
+	 * Type-C display until HPD falls.
+	 */
+	bool hdmi_link_failed;
+	atomic_t hdmi_link_retries;
+	struct delayed_work hdmi_link_retry_wq;
 	/* The display on this pipeline runs a mode within one pipe. */
 	bool typec_narrow;
 	struct delayed_work hybrid_wq;

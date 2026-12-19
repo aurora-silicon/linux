@@ -66,6 +66,63 @@ bool dcp_fabric_fixed_busy(bool typec_only, bool independent, bool connected,
 }
 EXPORT_SYMBOL_GPL(dcp_fabric_fixed_busy);
 
+/*
+ * An HDMI display has arrived, and stayed, while its hybrid pipeline drives
+ * a Type-C display (a DP alt mode display or a Thunderbolt stream). Where
+ * the board keeps the hybrid for HDMI (@hdmi_first: a live HDMI display
+ * keeps it at boot, see dcp_fabric_fixed_busy(), and it comes last for
+ * Type-C, see dcp_fabric_score()), the HDMI display takes it back, as it
+ * would have kept it had it been there first: the Type-C display goes to
+ * another free pipeline, or waits for one. Not where a Type-C display comes
+ * first by policy (@hybrid_first), where a pairing order places every
+ * stream (@ordered, see dcp_fabric_plan()), or where routes follow their
+ * CRTC (@follows) and the reclaim moves the Type-C display instead.
+ */
+bool dcp_fabric_hdmi_takes_back(bool hdmi_first, bool hybrid_first, bool ordered,
+				bool follows)
+{
+	return hdmi_first && !hybrid_first && !ordered && !follows;
+}
+EXPORT_SYMBOL_GPL(dcp_fabric_hdmi_takes_back);
+
+/*
+ * The delay before retry @n (counted from 1) of an HDMI display's link that
+ * did not come up, or 0 once DCP_HDMI_LINK_RETRIES are used: then its
+ * hybrid is given up for Type-C displays until the HDMI display is plugged
+ * in again. The DP-to-HDMI converter needs a little over two seconds to
+ * boot once it is powered (see dcp_fabric_hdmi_converter_wake()), longer
+ * than one connect waits for the link configuration; the retries, 1, 2 and
+ * 4 seconds apart, cover one powered up just before the connect.
+ */
+unsigned int dcp_fabric_hdmi_link_retry_ms(unsigned int n)
+{
+	if (!n || n > DCP_HDMI_LINK_RETRIES)
+		return 0;
+	return DCP_HDMI_LINK_RETRY_MS << (n - 1);
+}
+EXPORT_SYMBOL_GPL(dcp_fabric_hdmi_link_retry_ms);
+
+/*
+ * A Thunderbolt stream that gave its pipeline to an HDMI display waits on
+ * its DP IN (@parked: its tunnel's generation, 0 for none), its tunnel up
+ * and its binding still handed. What does a request of the tunnel's
+ * provider for that DP IN (@generation, @active) do to it? Its own detach
+ * ends it: it has no route to release. Any other request means that the
+ * provider has moved on and may free the binding once the request returns:
+ * the waiting stream is forgotten, never attached with that binding, and
+ * the request is handled as on a free DP IN.
+ */
+enum dcp_fabric_parked_action dcp_fabric_parked_request(u64 parked, u64 generation,
+							bool active)
+{
+	if (!parked)
+		return DCP_FABRIC_PARKED_NONE;
+	if (!active && generation == parked)
+		return DCP_FABRIC_PARKED_ENDED;
+	return DCP_FABRIC_PARKED_DROP;
+}
+EXPORT_SYMBOL_GPL(dcp_fabric_parked_request);
+
 u64 dcp_fabric_presence_edge(struct dcp_fabric_presence *presence,
 			     unsigned long now, unsigned long window)
 {

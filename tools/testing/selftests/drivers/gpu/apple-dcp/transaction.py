@@ -43,7 +43,7 @@ def controls(ROOT):
      void *tb_dpin_set_active,*tb_dpin_ctx,*phy,*fixed_phy;
      struct mux_control *xbar,*fixed_xbar;
      /* desktop 26.x hybrid hand-over and dual-pipe state; fw_compat is never desktop here */
-     bool peer_starved,typec_narrow,hdmi_yielded;
+     bool peer_starved,typec_narrow,hdmi_yielded,hdmi_link_failed;
      struct apple_dcp_typec_route *active_typec_route,*typec_routes;
      struct connector *connector,*fixed_connector;int connector_type,fixed_connector_type;
      struct mux_control *direct_xbar_up; bool external_native, ext_dead; int fw_compat; unsigned long long tb_generation;
@@ -183,6 +183,9 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     tunneled='#ifndef ARRAY_SIZE\n#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))\n#endif\n'+apple_function(ROOT,'dcp_typec_port_tunneled')
     tunneled += block(dcp, 'static int dcp_typec_unplug(')
     route_apply=apple_function(ROOT,'dcp_typec_route_apply')
+    if route_apply and 'dcp_fabric_hdmi_link_result(' in route_apply:
+        # No pipeline in these scenarios has an HDMI port whose link could be retried.
+        route_apply='static void dcp_fabric_hdmi_link_result(struct apple_dcp *d,int ret) { (void)d;(void)ret; }\n    '+route_apply
     if route_apply:
         # The ordinary SAFE fixture supplies a leaf for the T8142-only finish
         # path. Here set must execute the complete production apply body too.

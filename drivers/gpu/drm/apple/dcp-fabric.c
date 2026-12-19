@@ -209,6 +209,18 @@ struct apple_dcp_typec_port {
 	 */
 	struct apple_dcp_typec_route *tb_last[2];
 	unsigned long tb_last_until[2];
+	/*
+	 * Each DP IN's Thunderbolt stream whose pipeline an HDMI display took
+	 * back (dcp_take_back_tunnel()): its tunnel stays up and its
+	 * binding handed, so its provider asks for nothing. It takes the next
+	 * free pipeline (dcp_typec_tunnel_waiting()) and ends with its
+	 * tunnel's detach (dcp_tb_provider_dispatch()). Generation 0: none.
+	 */
+	struct dcp_tb_parked {
+		u64 generation;
+		int (*set_active)(void *binding, bool active);
+		void *binding;
+	} tb_parked[DCP_FABRIC_DPIN_MAX];
 };
 
 static DEFINE_MUTEX(dcp_typec_fabric_lock);
@@ -359,6 +371,9 @@ static bool dcp_typec_route_fixed_output_busy(struct apple_dcp_typec_route *rout
 		return false;
 	/* Its HDMI display gave the pipeline to a Type-C display. */
 	if (READ_ONCE(dcp->hdmi_yielded))
+		return false;
+	/* Its HDMI display's link did not come up (dcp_fabric_hdmi_link_result()). */
+	if (READ_ONCE(dcp->hdmi_link_failed))
 		return false;
 	/*
 	 * A panel's pipe with a Type-C route drives its panel, with its first
@@ -1292,8 +1307,12 @@ static enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *dcp)
 	enum dcp_fabric_presence_state state;
 	unsigned long flags;
 
-	/* A yielded hybrid is free for Type-C, whatever HDMI shows. */
-	if (!dcp_hdmi_settle_enabled(dcp) || READ_ONCE(dcp->hdmi_yielded))
+	/*
+	 * A yielded hybrid, or one whose HDMI display's link did not come up,
+	 * is free for Type-C, whatever HDMI shows.
+	 */
+	if (!dcp_hdmi_settle_enabled(dcp) || READ_ONCE(dcp->hdmi_yielded) ||
+	    READ_ONCE(dcp->hdmi_link_failed))
 		return DCP_FABRIC_ABSENT;
 	spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 	state = dcp->hdmi_presence.state;
@@ -1463,7 +1482,7 @@ static bool dcp_typec_move_off_hybrid_locked(struct apple_dcp_typec_port *port,
 	port->owner = to;
 	dcp_typec_port_attach(port);
 	if (to != owner && hyb->active && gpiod_get_value_cansleep(hyb->hdmi_hpd) > 0)
-		dcp_dptx_connect(hyb, 0);
+		dcp_fabric_hdmi_link_result(hyb, dcp_dptx_connect(hyb, 0));
 	return to != owner;
 }
 
@@ -2085,6 +2104,8 @@ static void dcp_hdmi_converter_off_work(struct work_struct *work)
 		dev_info(dcp->dev, "HDMI: no display, converter powered down\n");
 }
 
+static void dcp_hdmi_link_retry_work(struct work_struct *work);
+
 void dcp_fabric_init(struct apple_dcp *dcp)
 {
 	mutex_init(&dcp->pmp_req_lock);
@@ -2098,6 +2119,9 @@ void dcp_fabric_init(struct apple_dcp *dcp)
 	mutex_init(&dcp->hdmi_converter_lock);
 	INIT_DELAYED_WORK(&dcp->hdmi_converter_off_wq, dcp_hdmi_converter_off_work);
 	INIT_DELAYED_WORK(&dcp->hybrid_wq, dcp_hybrid_work);
+	atomic_set(&dcp->hdmi_link_retries, 0);
+	INIT_DELAYED_WORK(&dcp->hdmi_link_retry_wq, dcp_hdmi_link_retry_work);
+	disable_delayed_work(&dcp->hdmi_link_retry_wq);
 	disable_delayed_work(&dcp->hdmi_settle_wq);
 	disable_delayed_work(&dcp->hdmi_recheck_wq);
 	disable_delayed_work(&dcp->hdmi_converter_off_wq);
@@ -2121,11 +2145,15 @@ static const struct dcp_fabric_resume_sample_ops dcp_resume_sample_ops = {
 	.sample = dcp_resume_presence_sample,
 };
 
+static void dcp_hdmi_link_reset(struct apple_dcp *dcp);
+
 void dcp_fabric_hdmi_resume(struct apple_dcp *dcp)
 {
 	if (!dcp_hdmi_settle_enabled(dcp))
 		return;
 	guard(mutex)(&dcp_typec_fabric_lock);
+	/* The display may have been swapped during sleep: it starts afresh. */
+	dcp_hdmi_link_reset(dcp);
 	dcp_fabric_run_resume_sample(true, &dcp_resume_sample_ops, dcp);
 }
 
@@ -2366,8 +2394,11 @@ dcp_typec_free_route(struct apple_dcp_typec_port *port)
  * state is not reported again while it stays the same, so nothing else
  * would.  Each goes back to the pipeline it last had if that is free, as
  * a compositor keeps a reconnected connector's CRTC, and otherwise takes
- * the lowest free one, the CRTC a compositor gives a new connector.
+ * the lowest free one, the CRTC a compositor gives a new connector.  Then
+ * the Thunderbolt streams that gave their pipeline to an HDMI display.
  */
+static void dcp_typec_tunnel_waiting(void);
+
 static void dcp_typec_route_waiting(void)
 {
 	struct apple_dcp_typec_port *port;
@@ -2401,6 +2432,7 @@ static void dcp_typec_route_waiting(void)
 
 		dcp_typec_port_attach(port);
 	}
+	dcp_typec_tunnel_waiting();
 }
 
 /*
@@ -2594,6 +2626,263 @@ dcp_typec_rebalance_locked(struct apple_dcp_typec_port *arriving, unsigned int d
 }
 
 static bool dcp_typec_hdmi_reclaim(struct apple_dcp *dcp);
+static int dcp_tb_release_locked(struct apple_dcp_typec_port *port,
+				 unsigned int dpin);
+
+/*
+ * A desktop external processor on firmware 27 whose fixed HDMI port shares
+ * its pipeline with Type-C routes (nr_typec_routes): in today's trees only
+ * the J773g's dcpext0, with its HDMI port and the rear Type-C ports. A live
+ * HDMI display keeps it at boot, and it comes last for a Type-C display: an
+ * HDMI display that arrives while it is lent takes it back
+ * (dcp_fabric_hdmi_takes_back()). HDMI pipelines without Type-C routes, and
+ * laptop hybrids on firmware 27, keep today's behaviour until a hardware
+ * row covers them.
+ */
+static bool dcp_typec_hdmi_first(struct apple_dcp *dcp)
+{
+	return dcp->fixed_phy && dcp->hdmi_hpd && dcp->nr_typec_routes &&
+	       dcp_t6041_ext_v27(dcp);
+}
+
+/*
+ * Such a hybrid's HDMI display holds it only while its link can come up. A
+ * connect that fails is tried again, set up anew each time
+ * (dcp_fabric_hdmi_retry()), as dcp_fabric_hdmi_link_retry_ms() spaces
+ * them; after the last one the HDMI display gives the hybrid up, so that a
+ * Type-C display waiting for a pipeline is not left dark beside a dark HDMI
+ * port. The HDMI display gets it back once it is plugged in again
+ * (dcp_hdmi_link_left(), then dcp_typec_hdmi_waits()).
+ */
+static void dcp_hdmi_link_reset(struct apple_dcp *dcp)
+{
+	if (!dcp_typec_hdmi_first(dcp))
+		return;
+	atomic_set(&dcp->hdmi_link_retries, 0);
+	WRITE_ONCE(dcp->hdmi_link_failed, false);
+	cancel_delayed_work(&dcp->hdmi_link_retry_wq);
+}
+
+/* The result of connecting the HDMI display, from every path that does. */
+void dcp_fabric_hdmi_link_result(struct apple_dcp *dcp, int ret)
+{
+	unsigned int n, delay;
+
+	if (!dcp_typec_hdmi_first(dcp))
+		return;
+	if (!ret) {
+		dcp_hdmi_link_reset(dcp);
+		return;
+	}
+	/* Stopped or superseded, not a link that failed. */
+	if (ret == -EAGAIN || ret == -ESTALE || ret == -ESHUTDOWN ||
+	    READ_ONCE(dcp->hdmi_link_failed))
+		return;
+	n = atomic_inc_return(&dcp->hdmi_link_retries);
+	delay = dcp_fabric_hdmi_link_retry_ms(n);
+	if (delay)
+		dev_info(dcp->dev, "HDMI display link not set up (%d): retry %u of %u in %u ms\n",
+			 ret, n, DCP_HDMI_LINK_RETRIES, delay);
+	/* None left: the work gives the hybrid up, under the fabric lock. */
+	mod_delayed_work(system_freezable_wq, &dcp->hdmi_link_retry_wq,
+			 msecs_to_jiffies(delay));
+}
+
+/*
+ * HPD read low. A display that stays away for the debounce has left, and it
+ * starts afresh when it returns (dcp_hdmi_link_retry_work()); a pulse from
+ * the converter neither ends the retries nor hands the hybrid back to HDMI.
+ */
+static void dcp_hdmi_link_left(struct apple_dcp *dcp)
+{
+	if (!dcp_typec_hdmi_first(dcp) ||
+	    (!atomic_read(&dcp->hdmi_link_retries) && !READ_ONCE(dcp->hdmi_link_failed)))
+		return;
+	/* A retry already pending reads HPD first. */
+	queue_delayed_work(system_freezable_wq, &dcp->hdmi_link_retry_wq,
+			   msecs_to_jiffies(DCP_HDMI_HPD_DEBOUNCE_MS));
+}
+
+static void dcp_hdmi_link_retry_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
+					     hdmi_link_retry_wq);
+	unsigned int n;
+	int ret;
+
+	scoped_guard(mutex, &dcp_typec_fabric_lock) {
+		if (!dcp_hdmi_hpd_value(dcp)) {
+			dcp_hdmi_link_reset(dcp);
+			return;
+		}
+		if (READ_ONCE(dcp->hdmi_link_failed))
+			return;
+	}
+	n = atomic_read(&dcp->hdmi_link_retries);
+	if (!n)
+		return;
+	if (n <= DCP_HDMI_LINK_RETRIES) {
+		dcp_fabric_hdmi_retry(dcp);
+		return;
+	}
+	guard(mutex)(&dcp_typec_fabric_lock);
+	/* A reconnect may have brought the link up since (dcp_hdmi_link_reset()). */
+	if (atomic_read(&dcp->hdmi_link_retries) <= DCP_HDMI_LINK_RETRIES ||
+	    READ_ONCE(dcp->hdmi_link_failed) || READ_ONCE(dcp->active_typec_route) ||
+	    dcp_hdmi_hpd_value(dcp) <= 0)
+		return;
+	/* Releases the half-made connection, as each retry does first. */
+	ret = dcp_dptx_disconnect(dcp, 0);
+	if (ret)
+		dev_warn(dcp->dev, "HDMI link not released: %d\n", ret);
+	WRITE_ONCE(dcp->hdmi_link_failed, true);
+	dev_warn(dcp->dev, "HDMI display link did not come up after %u retries: its pipeline is free for a Type-C display until the HDMI display is plugged in again\n",
+		 DCP_HDMI_LINK_RETRIES);
+	dcp_typec_pipeline_freed();
+}
+
+struct dcp_hdmi_take_back_context {
+	struct apple_dcp *dcp;
+	/* the Type-C display's route on the hybrid, as last looked up */
+	struct apple_dcp_typec_route *owner;
+};
+
+static bool dcp_take_back_lent(void *data)
+{
+	struct dcp_hdmi_take_back_context *ctx = data;
+	struct apple_dcp *dcp = ctx->dcp;
+	struct apple_dcp_typec_route *owner = dcp->active_typec_route;
+	struct apple_dcp_typec_port *port;
+
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	ctx->owner = NULL;
+	if (!owner)
+		return false;
+	port = owner->port;
+	if (!dcp_fabric_hdmi_takes_back(dcp_typec_hdmi_first(dcp) &&
+					!READ_ONCE(dcp->hdmi_link_failed),
+					dcp_typec_hybrid_first(),
+					dcp_typec_ordered_dual_stream(),
+					dcp_typec_port_follows(port)))
+		return false;
+	/*
+	 * A port in SAFE keeps its owner until the mux set phase completes;
+	 * the second tile of a split display goes with its first.
+	 */
+	if (port->safe_pending || port->split_dcp)
+		return false;
+	if (owner->tunnel) {
+		if (owner->tunnel_dpin >= DCP_FABRIC_DPIN_MAX ||
+		    *dcp_tb_slot(port, owner->tunnel_dpin) != owner)
+			return false;
+	} else if (port->owner != owner) {
+		return false;
+	}
+	ctx->owner = owner;
+	return true;
+}
+
+static void dcp_take_back_wait(void *data, unsigned int ms)
+{
+	/* Type-C events and the other pipelines need the lock meanwhile. */
+	mutex_unlock(&dcp_typec_fabric_lock);
+	msleep(ms);
+	mutex_lock(&dcp_typec_fabric_lock);
+}
+
+static int dcp_take_back_read_hpd(void *data)
+{
+	struct dcp_hdmi_take_back_context *ctx = data;
+
+	return dcp_hdmi_hpd_value(ctx->dcp);
+}
+
+/*
+ * A Thunderbolt stream lets go of its route as when its tunnel goes away,
+ * which connects the HDMI display (dcp_tb_release_locked()), and keeps its
+ * binding to take another pipeline: its tunnel stays up.
+ */
+static int dcp_take_back_tunnel(struct dcp_hdmi_take_back_context *ctx)
+{
+	struct apple_dcp *dcp = ctx->dcp;
+	struct apple_dcp_typec_route *owner = ctx->owner;
+	struct apple_dcp_typec_port *port = owner->port;
+	unsigned int dpin = owner->tunnel_dpin;
+	struct dcp_tb_parked parked = {};
+	int ret;
+
+	scoped_guard(mutex, &dcp->tb_lock) {
+		parked.generation = owner->tunnel_generation;
+		parked.set_active = dcp->tb_dpin_set_active;
+		parked.binding = dcp->tb_dpin_ctx;
+	}
+	/* A retired binding is not handed on again: its next request releases it. */
+	if (!parked.generation || !parked.set_active || !parked.binding)
+		return -ESTALE;
+	dev_info(dcp->dev,
+		 "HDMI display takes its pipeline back: the Thunderbolt display on %pOF dpin%u waits for a free pipeline\n",
+		 port->connector_np, dpin);
+	ret = dcp_tb_release_locked(port, dpin);
+	if (ret)
+		return ret;
+	port->tb_parked[dpin] = parked;
+	return 0;
+}
+
+/*
+ * A DP alt mode display lets go of its route as when its sink leaves while
+ * the port stays in DP mode (dcp_typec_route_apply()), but keeps its HPD:
+ * it waits for a pipeline (dcp_typec_route_waiting()).
+ */
+static int dcp_take_back_direct(struct dcp_hdmi_take_back_context *ctx)
+{
+	struct apple_dcp *dcp = ctx->dcp;
+	struct apple_dcp_typec_route *owner = ctx->owner;
+	struct apple_dcp_typec_port *port = owner->port;
+	int ret;
+
+	dev_info(dcp->dev,
+		 "HDMI display takes its pipeline back: the display on %pOF waits for a free pipeline\n",
+		 port->connector_np);
+	if (port->hpd || dcp->typec_cable_connected ||
+	    (dcp->typec_connector && dcp->typec_connector->connected)) {
+		ret = dcp_dptx_unplug_oob(to_platform_device(dcp->dev), 0);
+		if (ret)
+			return ret;
+	}
+	/* Back on this pipeline when it is free again, as after a replug. */
+	port->preferred_route = owner;
+	port->hpd = false;
+	ret = dcp_typec_route_deactivate(owner);
+	if (ret)
+		return ret;
+	port->owner = NULL;
+	/* "takes over this pipeline" once it has one again */
+	port->busy_noted = true;
+	if (dcp->active && dcp_hdmi_hpd_value(dcp) > 0)
+		dcp_fabric_hdmi_link_result(dcp, dcp_dptx_connect(dcp, 0));
+	return 0;
+}
+
+static int dcp_take_back_release(void *data)
+{
+	struct dcp_hdmi_take_back_context *ctx = data;
+
+	return ctx->owner->tunnel ? dcp_take_back_tunnel(ctx) : dcp_take_back_direct(ctx);
+}
+
+static void dcp_take_back_place(void *data)
+{
+	dcp_typec_route_waiting();
+}
+
+static const struct dcp_fabric_take_back_ops dcp_take_back_ops = {
+	.lent = dcp_take_back_lent,
+	.wait = dcp_take_back_wait,
+	.read_hpd = dcp_take_back_read_hpd,
+	.release = dcp_take_back_release,
+	.place = dcp_take_back_place,
+};
 
 /*
  * A display is plugged into the HDMI port while its pipeline, the hybrid,
@@ -2602,17 +2891,25 @@ static bool dcp_typec_hdmi_reclaim(struct apple_dcp *dcp);
  * display's brief unplug.  The HDMI display waits and is handed the hybrid
  * when the Type-C display lets it go (see dcp_typec_route_deactivate()),
  * unless the Type-C display can be moved out of its way (see
- * dcp_typec_hdmi_reclaim()).
+ * dcp_typec_hdmi_reclaim()), or the hybrid is kept for HDMI and the HDMI
+ * display takes it back (see dcp_typec_hdmi_first()).
  */
 static void dcp_typec_hdmi_waits(struct apple_dcp *dcp)
 {
 	struct apple_dcp_typec_route *owner = READ_ONCE(dcp->active_typec_route);
+	struct dcp_hdmi_take_back_context ctx = { .dcp = dcp };
+	int ret;
 
 	lockdep_assert_held(&dcp_typec_fabric_lock);
 
 	if (owner && dcp_typec_hdmi_reclaim(dcp))
 		return;
-	/* The reclaim lets go of the fabric lock while it waits. */
+	ret = dcp_fabric_run_take_back(&dcp_take_back_ops, &ctx);
+	if (!ret)
+		return;
+	if (ret != -EAGAIN)
+		dev_warn(dcp->dev, "HDMI display could not take its pipeline back: %d\n", ret);
+	/* The reclaim and the take-back let go of the fabric lock while they wait. */
 	owner = READ_ONCE(dcp->active_typec_route);
 	if (owner)
 		dev_info(dcp->dev, "HDMI display waits: its pipeline drives the %s on %pOF\n",
@@ -3123,7 +3420,7 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 			/* The hybrid went back to a live HDMI display. */
 			if (dcp->hdmi_hpd && dcp->active && !READ_ONCE(dcp->hdmi_yielded) &&
 			    gpiod_get_value_cansleep(dcp->hdmi_hpd))
-				dcp_dptx_connect(dcp, 0);
+				dcp_fabric_hdmi_link_result(dcp, dcp_dptx_connect(dcp, 0));
 			dcp_typec_pipeline_freed();
 		}
 	}
@@ -3161,7 +3458,7 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 
 			if (dcp->hdmi_hpd && dcp->active &&
 			    gpiod_get_value_cansleep(dcp->hdmi_hpd))
-				dcp_dptx_connect(dcp, 0);
+				dcp_fabric_hdmi_link_result(dcp, dcp_dptx_connect(dcp, 0));
 			dcp_typec_pipeline_freed();
 		} else if (was_counted && dcp_typec_keep_order()) {
 			/* a stream the plan left dark is gone: plan the rest */
@@ -4670,7 +4967,7 @@ static int dcp_tb_release_locked(struct apple_dcp_typec_port *port,
 	}
 	if (dcp->hdmi_hpd && dcp->active &&
 	    gpiod_get_value_cansleep(dcp->hdmi_hpd))
-		dcp_dptx_connect(dcp, 0);
+		dcp_fabric_hdmi_link_result(dcp, dcp_dptx_connect(dcp, 0));
 	dcp_typec_pipeline_freed();
 	return 0;
 }
@@ -4826,6 +5123,84 @@ static int dcp_tb_dispatch(void *data, const struct dcp_fabric_port *found)
 	return ret;
 }
 
+/*
+ * A request of the tunnel's provider for a DP IN whose stream waits for a
+ * pipeline (port->tb_parked[]): the stream's detach ends it, any other
+ * request drops it before it is handled (dcp_fabric_parked_request()).
+ */
+static int dcp_tb_provider_dispatch(void *data, const struct dcp_fabric_port *found)
+{
+	struct dcp_tb_attach_context *request = data;
+	struct apple_dcp_typec_port *port =
+		container_of(found, struct apple_dcp_typec_port, core);
+	struct dcp_tb_parked *parked = &port->tb_parked[request->dpin];
+
+	switch (dcp_fabric_parked_request(parked->generation, request->generation,
+					  request->active)) {
+	case DCP_FABRIC_PARKED_ENDED:
+		*parked = (struct dcp_tb_parked){};
+		pr_info("%pOF: the Thunderbolt display on dpin%u that waited for a pipeline is gone\n",
+			port->connector_np, request->dpin);
+		return 0;
+	case DCP_FABRIC_PARKED_DROP:
+		*parked = (struct dcp_tb_parked){};
+		break;
+	case DCP_FABRIC_PARKED_NONE:
+		break;
+	}
+	return dcp_tb_dispatch(data, found);
+}
+
+/* Is a waiting stream's tunnel still requested? Its detach may be on the way. */
+static bool dcp_tb_parked_live(const struct dcp_tb_parked *parked)
+{
+	typeof(apple_dp_tunnel_binding_live) *live;
+	bool ret;
+
+	live = symbol_get(apple_dp_tunnel_binding_live);
+	if (!live)
+		return false;
+	ret = live(parked->binding);
+	symbol_put(apple_dp_tunnel_binding_live);
+	return ret;
+}
+
+/*
+ * Route the Thunderbolt streams whose pipeline an HDMI display took back
+ * (dcp_take_back_tunnel()). Their tunnels stayed up, so their provider
+ * asks for nothing: each takes a free pipeline as a new request for its DP
+ * IN would, with the binding it was handed. One whose DP IN is held by
+ * another stream, or whose tunnel is going away, waits on.
+ */
+static void dcp_typec_tunnel_waiting(void)
+{
+	struct apple_dcp_typec_port *port;
+	unsigned int dpin;
+
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	list_for_each_entry(port, &dcp_typec_ports, link) {
+		for (dpin = 0; dpin < DCP_FABRIC_DPIN_MAX; dpin++) {
+			struct dcp_tb_parked parked = port->tb_parked[dpin];
+			struct dcp_tb_attach_context request = {
+				.generation = parked.generation,
+				.dpin = dpin,
+				.active = true,
+				.set_active = parked.set_active,
+				.binding = parked.binding,
+			};
+
+			if (!parked.generation || *dcp_tb_slot(port, dpin) ||
+			    !dcp_tb_parked_live(&parked))
+				continue;
+			if (dcp_tb_dispatch(&request, &port->core))
+				continue;
+			port->tb_parked[dpin] = (struct dcp_tb_parked){};
+			pr_info("%pOF: the Thunderbolt display on dpin%u takes a free pipeline\n",
+				port->connector_np, dpin);
+		}
+	}
+}
+
 int apple_dcp_tb_dp_tunnel(struct device_node *connector_np, unsigned int dpin,
 			   u64 generation, bool active,
 			   int (*set_active)(void *binding, bool active), void *binding)
@@ -4851,7 +5226,7 @@ int apple_dcp_tb_dp_tunnel(struct device_node *connector_np, unsigned int dpin,
 	}
 	*tail = NULL;
 	return dcp_fabric_run_request(ports, (unsigned long)connector_np, dpin,
-				      dcp_tb_dispatch, &request);
+				      dcp_tb_provider_dispatch, &request);
 }
 EXPORT_SYMBOL_GPL(apple_dcp_tb_dp_tunnel);
 
@@ -4938,6 +5313,9 @@ int apple_dcp_tb_dp_event(struct device_node *connector_np, unsigned int dpin,
 
 		if (pos->connector_np != connector_np)
 			continue;
+		/* A stream waiting for a pipeline has no display to tell. */
+		if (pos->tb_parked[dpin].generation == generation)
+			return 0;
 		route = *dcp_tb_slot(pos, dpin);
 		if (route && route->tunnel && route->tunnel_dpin == dpin &&
 		    route->tunnel_generation == generation) {
@@ -6751,6 +7129,7 @@ static void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
 /* A failed HDMI connect that a retry may fix; see dcp_fabric_hdmi_retry(). */
 static void dcp_hdmi_connect_failed(struct apple_dcp *dcp, int ret)
 {
+	dcp_fabric_hdmi_link_result(dcp, ret);
 	if (dcp->external_native && ret && ret != -EAGAIN && ret != -ESTALE &&
 	    ret != -ESHUTDOWN)
 		dcp_external_retry(dcp, "HDMI display link not set up", ret, 1000);
@@ -7258,6 +7637,8 @@ static void dcp_hdmi_update_locked(struct apple_dcp *dcp, bool from_irq)
 				return;
 		}
 	}
+	if (dcp->hdmi_hpd && !level)
+		dcp_hdmi_link_left(dcp);
 	last = dcp_fabric_run_hdmi(&dcp_hdmi_ops, dcp, from_irq);
 	dcp_fabric_hdmi_converter_idle(dcp);
 	if (!track || last < 0 || (last > 0) == (level > 0))

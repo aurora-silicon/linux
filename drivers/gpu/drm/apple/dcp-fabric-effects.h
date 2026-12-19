@@ -155,6 +155,42 @@ static inline int dcp_fabric_run_hdmi(const struct dcp_fabric_hdmi_ops *ops,
 	return connected;
 }
 
+struct dcp_fabric_take_back_ops {
+	/* Does the hybrid drive a Type-C display it may take back? Looked up anew. */
+	bool (*lent)(void *ctx);
+	/* Wait, without the fabric lock. */
+	void (*wait)(void *ctx, unsigned int ms);
+	int (*read_hpd)(void *ctx);
+	/* Let the Type-C display go, and connect the HDMI display. */
+	int (*release)(void *ctx);
+	/* Route the Type-C display to another free pipeline, or leave it waiting. */
+	void (*place)(void *ctx);
+};
+
+/*
+ * The HDMI display takes its hybrid back (dcp_fabric_hdmi_takes_back()) once
+ * its HPD has held through the debounce. The fabric lock is let go of for the
+ * wait, so the hybrid is looked up again after it. Returns 0 once the HDMI
+ * display has the hybrid, -EAGAIN if it was not lent (any more) or HPD fell,
+ * else the release's error: the HDMI display waits.
+ */
+static inline int dcp_fabric_run_take_back(const struct dcp_fabric_take_back_ops *ops,
+					   void *ctx)
+{
+	int ret;
+
+	if (!ops->lent(ctx))
+		return -EAGAIN;
+	ops->wait(ctx, DCP_HDMI_HPD_DEBOUNCE_MS);
+	if (!ops->lent(ctx) || ops->read_hpd(ctx) <= 0)
+		return -EAGAIN;
+	ret = ops->release(ctx);
+	if (ret)
+		return ret;
+	ops->place(ctx);
+	return 0;
+}
+
 struct dcp_fabric_deactivate_ops {
 	int (*deactivate)(void *ctx);
 	bool (*selected)(void *ctx);
