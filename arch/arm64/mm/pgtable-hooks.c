@@ -966,6 +966,15 @@ bool __arm64_pgtable_devmem_allowed(phys_addr_t pa)
 }
 EXPORT_SYMBOL_GPL(__arm64_pgtable_devmem_allowed);
 
+bool __arm64_pgtable_user_pfn_allowed(phys_addr_t pa)
+{
+	const struct arm64_pgtable_write_ops *ops = READ_ONCE(pgtable_write_ops);
+
+	if (ops && ops->user_pfn_allowed)
+		return ops->user_pfn_allowed(pa);
+	return true;
+}
+
 /* --- Per-CPU + shared overflow cache of pre-typed order-0 user page tables --- */
 
 #define ARM64_PTCACHE_MAX_PER_BUCKET	32U

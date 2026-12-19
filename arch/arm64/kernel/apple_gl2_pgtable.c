@@ -1282,6 +1282,7 @@ static const struct arm64_pgtable_write_ops apple_gl2_pgtable_ops = {
 	.table_free_if_marked	= ptmon_pt_table_free_if_marked,
 	.use_table_cache	= true,
 	.devmem_allowed		= apple_gl2_ptmon_devmem_allowed,
+	.user_pfn_allowed	= apple_gl2_ptmon_user_pfn_allowed,
 };
 
 /* --- Isolated Apple helpers for GL2_PT_OP_PATCH_EXEC / APPROVE_EXEC --- */

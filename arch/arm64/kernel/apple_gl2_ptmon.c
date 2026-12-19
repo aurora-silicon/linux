@@ -15,6 +15,7 @@
 
 #define pr_fmt(fmt) "apple_gl2_ptmon: " fmt
 
+#include <linux/apple_gl2_dma.h>
 #include <linux/apple_gl2_ftpm.h>
 #include <linux/atomic.h>
 #include <linux/bitfield.h>
@@ -92,17 +93,35 @@ struct ptmon_phys_range {
 #define PTMON_MAX_DEVMEM_DENY_RANGES	4U
 static struct ptmon_phys_range ptmon_devmem_deny[PTMON_MAX_DEVMEM_DENY_RANGES] __ro_after_init;
 static unsigned int ptmon_devmem_deny_nr __ro_after_init;
+static struct ptmon_phys_range ptmon_devmem_ram __ro_after_init;
 
 static void __init ptmon_add_devmem_deny_range(phys_addr_t start, u64 size)
 {
+	phys_addr_t first = ALIGN_DOWN(start, PAGE_SIZE);
+
 	if (!size || ptmon_devmem_deny_nr >= PTMON_MAX_DEVMEM_DENY_RANGES)
 		return;
-	ptmon_devmem_deny[ptmon_devmem_deny_nr].start = start;
-	ptmon_devmem_deny[ptmon_devmem_deny_nr].size = size;
+	/* Whole pages: the callers test one address per page. */
+	ptmon_devmem_deny[ptmon_devmem_deny_nr].start = first;
+	ptmon_devmem_deny[ptmon_devmem_deny_nr].size =
+		PAGE_ALIGN(start + size) - first;
 	ptmon_devmem_deny_nr++;
 }
 
-bool apple_gl2_ptmon_devmem_allowed(phys_addr_t pa)
+/* False for every address while the RAM range is unknown. */
+static bool ptmon_pa_is_ram(phys_addr_t pa)
+{
+	return pa >= ptmon_devmem_ram.start &&
+	       (u64)(pa - ptmon_devmem_ram.start) < ptmon_devmem_ram.size;
+}
+
+/*
+ * Whether user space may map @pa at all. The monitor refuses any EL0-reachable
+ * mapping of its own memory and of a range it protects (IOMMU and
+ * storage-controller registers, GPU page-table regions, sealed CPU
+ * reset-vector registers), and a refused page-table write panics.
+ */
+bool apple_gl2_ptmon_user_pfn_allowed(phys_addr_t pa)
 {
 	unsigned int i;
 
@@ -113,7 +132,21 @@ bool apple_gl2_ptmon_devmem_allowed(phys_addr_t pa)
 		if (pa >= start && (u64)(pa - start) < size)
 			return false;
 	}
-	return true;
+	/*
+	 * Protected register ranges lie outside RAM, so a RAM page only needs
+	 * the GPU page-table regions checked. This keeps the common case, a
+	 * driver inserting its own RAM pages on a fault, to a few compares.
+	 */
+	return !apple_gl2_dma_page_is_protected(pa & PAGE_MASK,
+						ptmon_pa_is_ram(pa));
+}
+
+/* /dev/mem additionally never maps RAM the monitor tracks. */
+bool apple_gl2_ptmon_devmem_allowed(phys_addr_t pa)
+{
+	if (ptmon_pa_is_ram(pa))
+		return false;
+	return apple_gl2_ptmon_user_pfn_allowed(pa);
 }
 
 struct apple_gl2_ptmon_cpu_vmsa {
@@ -2812,8 +2845,10 @@ static int __init apple_gl2_ptmon_early_init(void)
 	}
 	ptmon_get_cap(GL2_PT_CAP_MAX_CPUS, &ptmon_max_cpus);
 	if (!ptmon_get_cap(GL2_PT_CAP_RAM_BASE, &ram_base) &&
-	    !ptmon_get_cap(GL2_PT_CAP_RAM_SIZE, &ram_size))
-		ptmon_add_devmem_deny_range((phys_addr_t)ram_base, ram_size);
+	    !ptmon_get_cap(GL2_PT_CAP_RAM_SIZE, &ram_size)) {
+		ptmon_devmem_ram.start = (phys_addr_t)ram_base;
+		ptmon_devmem_ram.size = ram_size;
+	}
 	ptmon_add_devmem_deny_range(mon_res.start, resource_size(&mon_res));
 	if (aux_res.end >= aux_res.start && aux_res.flags)
 		ptmon_add_devmem_deny_range(aux_res.start, resource_size(&aux_res));

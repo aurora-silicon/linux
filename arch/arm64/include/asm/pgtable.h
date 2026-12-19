@@ -934,6 +934,25 @@ struct file;
 extern pgprot_t phys_mem_access_prot(struct file *file, unsigned long pfn,
 				     unsigned long size, pgprot_t vma_prot);
 
+/*
+ * A monitor that owns the page tables can refuse to let user space map some
+ * physical ranges at all. Ask before a driver inserts a raw PFN into a user
+ * mapping (remap_pfn_range(), vmf_insert_pfn(), vmf_insert_mixed()), so the
+ * mapping fails cleanly instead of reaching a page-table write the monitor
+ * refuses. A refused PFN never gets a user PTE in the first place, so
+ * mprotect() needs no walk.
+ */
+#define __HAVE_ARCH_PFN_MODIFY_ALLOWED
+static inline bool pfn_modify_allowed(unsigned long pfn, pgprot_t prot)
+{
+	return arm64_pgtable_user_pfn_allowed(__pfn_to_phys(pfn));
+}
+
+static inline bool arch_has_pfn_modify_check(void)
+{
+	return false;
+}
+
 #define pmd_none(pmd)		(!pmd_val(pmd))
 
 #define pmd_table(pmd)		((pmd_val(pmd) & PMD_TYPE_MASK) == \
