@@ -799,6 +799,9 @@ static int tas2770_codec_probe(struct snd_soc_component *component)
 	return 0;
 
 err_disable_reg:
+	/* Undo the power-up: ASoC does not call remove after a failed probe */
+	if (tas2770->sdz_gpio)
+		gpiod_set_value_cansleep(tas2770->sdz_gpio, 0);
 	if (tas2770->sdz_reg)
 		regulator_disable(tas2770->sdz_reg);
 
@@ -809,6 +812,8 @@ static void tas2770_codec_remove(struct snd_soc_component *component)
 {
 	struct tas2770_priv *tas2770 = snd_soc_component_get_drvdata(component);
 
+	if (tas2770->sdz_gpio)
+		gpiod_set_value_cansleep(tas2770->sdz_gpio, 0);
 	if (tas2770->sdz_reg)
 		regulator_disable(tas2770->sdz_reg);
 }
