@@ -305,24 +305,71 @@ struct mt7932_peer_ids {
 	u8 station[2], wtbl[4];
 };
 
-/* Firmware owns association IE generation. iwd always declares BSS transition
- * and FILS capability bits even for ordinary OPEN authentication. Accept only
- * those declarations (or zero subsets), not a FILS operation or arbitrary IE
- * carriage request. The generated capabilities are reported separately.
+/* Firmware owns association IE generation, so non-security capability
+ * declarations from wpa_supplicant or iwd (such as Supported Operating Classes
+ * or Extended Capabilities) are ignored just as on the secured paths. Reject
+ * malformed elements and elements requesting security the OPEN arm cannot
+ * provide: RSN, WPA, RSNXE, OWE DH, FILS, FT/MDE, and OSEN.
  */
 static inline bool mt7932_open_ies(const u8 *ies, size_t length)
 {
-	unsigned int i;
+	size_t offset = 0;
 
 	if (!length)
 		return true;
-	if (!ies || length != 12 || ies[0] != 127 || ies[1] != 10)
+	if (!ies)
 		return false;
-	for (i = 0; i < 10; i++) {
-		u8 allowed = i == 2 ? 8 : i == 9 ? 1 : 0;
 
-		if (ies[i + 2] & ~allowed)
+	while (offset < length) {
+		const u8 *data;
+		u8 id, size;
+
+		if (length - offset < 2)
 			return false;
+		id = ies[offset];
+		size = ies[offset + 1];
+		if (size > length - offset - 2)
+			return false;
+		data = ies + offset + 2;
+
+		switch (id) {
+		case WLAN_EID_RSN:
+		case WLAN_EID_MOBILITY_DOMAIN:
+		case WLAN_EID_FAST_BSS_TRANSITION:
+		case WLAN_EID_FILS_INDICATION:
+		case WLAN_EID_RSNX:
+			return false;
+		case WLAN_EID_VENDOR_SPECIFIC:
+			if (size < 3)
+				return false;
+			if (size >= 4 &&
+			    (!memcmp(data, "\x00\x50\xf2\x01", 4) ||
+			     !memcmp(data, "\x50\x6f\x9a\x12", 4)))
+				return false;
+			break;
+		case WLAN_EID_EXTENSION:
+			if (!size)
+				return false;
+			switch (data[0]) {
+			case WLAN_EID_EXT_DH_PARAMETER:
+			case WLAN_EID_EXT_FILS_REQ_PARAMS:
+			case WLAN_EID_EXT_FILS_KEY_CONFIRM:
+			case WLAN_EID_EXT_FILS_SESSION:
+			case WLAN_EID_EXT_FILS_HLP_CONTAINER:
+			case WLAN_EID_EXT_FILS_IP_ADDR_ASSIGN:
+			case WLAN_EID_EXT_KEY_DELIVERY:
+			case WLAN_EID_EXT_FILS_WRAPPED_DATA:
+			case WLAN_EID_EXT_FILS_PUBLIC_KEY:
+			case WLAN_EID_EXT_FILS_NONCE:
+				return false;
+			default:
+				break;
+			}
+			break;
+		default:
+			break;
+		}
+		offset += size + 2;
 	}
 	return true;
 }

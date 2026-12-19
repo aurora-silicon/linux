@@ -525,6 +525,100 @@ static void mt_bss_heard_test(struct kunit *test)
 						 2000, 1000));
 }
 
+static void mt_open_ies_test(struct kunit *test)
+{
+	static const u8 iwd_extcap[] = {
+		WLAN_EID_EXT_CAPABILITY, 10,
+		0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+	};
+	static const u8 wpas_open[] = {
+		/* Supported Operating Classes (59) */
+		WLAN_EID_SUPPORTED_REGULATORY_CLASSES, 4, 81, 81, 83, 84,
+		/* Extended Capabilities (127): bits 17, 19, 25, 54, 85 */
+		WLAN_EID_EXT_CAPABILITY, 11,
+		0x00, 0x00, 0x0a, 0x02, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x20,
+		/* Benign vendor IE (WMM) and non-security extension IE */
+		WLAN_EID_VENDOR_SPECIFIC, 7, 0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00,
+		WLAN_EID_EXTENSION, 2, WLAN_EID_EXT_HE_CAPABILITY, 0x00,
+	};
+	static const u8 rsn[] = {
+		WLAN_EID_SUPPORTED_REGULATORY_CLASSES, 2, 81, 81,
+		WLAN_EID_RSN, 2, 0x01, 0x00,
+	};
+	static const u8 wpa[] = {
+		WLAN_EID_VENDOR_SPECIFIC, 6, 0x00, 0x50, 0xf2, 0x01, 0x01, 0x00,
+	};
+	static const u8 osen[] = {
+		WLAN_EID_VENDOR_SPECIFIC, 6, 0x50, 0x6f, 0x9a, 0x12, 0x00, 0x00,
+	};
+	static const u8 rsnxe[] = {
+		WLAN_EID_RSNX, 1, 0x20,
+	};
+	static const u8 mde[] = {
+		WLAN_EID_MOBILITY_DOMAIN, 3, 0x12, 0x34, 0x00,
+	};
+	static const u8 fte[] = {
+		WLAN_EID_FAST_BSS_TRANSITION, 2, 0x00, 0x00,
+	};
+	static const u8 owe_dh[] = {
+		WLAN_EID_EXTENSION, 3, WLAN_EID_EXT_DH_PARAMETER, 0x13, 0x00,
+	};
+	static const u8 fils_ind[] = {
+		WLAN_EID_FILS_INDICATION, 2, 0x00, 0x00,
+	};
+	static const u8 trunc_hdr[] = {
+		WLAN_EID_SUPPORTED_REGULATORY_CLASSES, 2, 81, 81,
+		WLAN_EID_EXT_CAPABILITY,
+	};
+	static const u8 trunc_body[] = {
+		WLAN_EID_EXT_CAPABILITY, 5, 0x00, 0x00,
+	};
+	static const u8 empty_ext[] = {
+		WLAN_EID_EXTENSION, 0,
+	};
+	static const u8 short_vendor[] = {
+		WLAN_EID_VENDOR_SPECIFIC, 2, 0x00, 0x50,
+	};
+	static const u8 fils_ext_ids[] = {
+		WLAN_EID_EXT_FILS_REQ_PARAMS,
+		WLAN_EID_EXT_FILS_KEY_CONFIRM,
+		WLAN_EID_EXT_FILS_SESSION,
+		WLAN_EID_EXT_FILS_HLP_CONTAINER,
+		WLAN_EID_EXT_FILS_IP_ADDR_ASSIGN,
+		WLAN_EID_EXT_KEY_DELIVERY,
+		WLAN_EID_EXT_FILS_WRAPPED_DATA,
+		WLAN_EID_EXT_FILS_PUBLIC_KEY,
+		WLAN_EID_EXT_FILS_NONCE,
+	};
+	unsigned int i;
+
+	KUNIT_EXPECT_TRUE(test, mt7932_open_ies(NULL, 0));
+	KUNIT_EXPECT_TRUE(test, mt7932_open_ies(iwd_extcap, 0));
+	KUNIT_EXPECT_TRUE(test, mt7932_open_ies(iwd_extcap, sizeof(iwd_extcap)));
+	KUNIT_EXPECT_TRUE(test, mt7932_open_ies(wpas_open, sizeof(wpas_open)));
+
+	KUNIT_EXPECT_FALSE(test, mt7932_open_ies(NULL, 1));
+	KUNIT_EXPECT_FALSE(test, mt7932_open_ies(rsn, sizeof(rsn)));
+	KUNIT_EXPECT_FALSE(test, mt7932_open_ies(wpa, sizeof(wpa)));
+	KUNIT_EXPECT_FALSE(test, mt7932_open_ies(osen, sizeof(osen)));
+	KUNIT_EXPECT_FALSE(test, mt7932_open_ies(rsnxe, sizeof(rsnxe)));
+	KUNIT_EXPECT_FALSE(test, mt7932_open_ies(mde, sizeof(mde)));
+	KUNIT_EXPECT_FALSE(test, mt7932_open_ies(fte, sizeof(fte)));
+	KUNIT_EXPECT_FALSE(test, mt7932_open_ies(owe_dh, sizeof(owe_dh)));
+	KUNIT_EXPECT_FALSE(test, mt7932_open_ies(fils_ind, sizeof(fils_ind)));
+	KUNIT_EXPECT_FALSE(test, mt7932_open_ies(trunc_hdr, sizeof(trunc_hdr)));
+	KUNIT_EXPECT_FALSE(test, mt7932_open_ies(trunc_body, sizeof(trunc_body)));
+	KUNIT_EXPECT_FALSE(test, mt7932_open_ies(empty_ext, sizeof(empty_ext)));
+	KUNIT_EXPECT_FALSE(test, mt7932_open_ies(short_vendor, sizeof(short_vendor)));
+
+	for (i = 0; i < ARRAY_SIZE(fils_ext_ids); i++) {
+		u8 fils[] = { WLAN_EID_EXTENSION, 1, fils_ext_ids[i] };
+
+		KUNIT_EXPECT_FALSE_MSG(test, mt7932_open_ies(fils, sizeof(fils)),
+				       "FILS ext id %u", fils_ext_ids[i]);
+	}
+}
+
 static struct kunit_case mt_association_test_cases[] = {
 	KUNIT_CASE(mt_owe_body_bounds_test),
 	KUNIT_CASE(mt_owe_connect_auth_test),
@@ -536,6 +630,7 @@ static struct kunit_case mt_association_test_cases[] = {
 	KUNIT_CASE(mt_sae_body_bounds_test),
 	KUNIT_CASE(mt_connect_auth_test),
 	KUNIT_CASE(mt_bss_heard_test),
+	KUNIT_CASE(mt_open_ies_test),
 	{}
 };
 
