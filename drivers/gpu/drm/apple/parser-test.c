@@ -327,6 +327,66 @@ static void color_no_dsc_picks_uncompressed(struct kunit *test)
 }
 
 /*
+ * 3840x2160@60 behind the DP-to-HDMI 2.0 bridge: the timing's own pick is
+ * 8-bit full-range RGB, listed in UnsafeColorElementIDs, next to a safe
+ * limited-range YCbCr 4:2:0 element. A compositor's max_bpc cap alone must
+ * not move a default SDR request off the timing's own pick.
+ */
+static void color_max_bpc_keeps_default_sdr(struct kunit *test)
+{
+	struct dcp_display_mode mode = {
+		.color_mode_id = 80,
+		.sdr_rgb = { .id = 80, .score = 1, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+			     .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB,
+			     .range = DCP_COLOR_YCBCR_RANGE_FULL },
+		.sdr_444 = { .score = -1 }, .sdr = { .score = -1 }, .best = { .score = -1 },
+		.pq = { .score = -1 },
+		.nr_colors = 2,
+		.colors = {
+			{ .id = 80, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+			  .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB,
+			  .range = DCP_COLOR_YCBCR_RANGE_FULL,
+			  .flags = DCP_COLOR_FLAG_UNSAFE },
+			{ .id = 103, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+			  .format = DCP_COLOR_FORMAT_YCBCR420,
+			  .colorimetry = DCP_COLORIMETRY_BT709,
+			  .range = DCP_COLOR_YCBCR_RANGE_LIMITED },
+		},
+	};
+	struct dcp_color_request req = {
+		.eotf = HDMI_EOTF_TRADITIONAL_GAMMA_SDR,
+		.colorspace = DRM_MODE_COLORIMETRY_DEFAULT,
+		.color_format = DRM_CONNECTOR_COLOR_FORMAT_AUTO,
+		.broadcast_rgb = DRM_HDMI_BROADCAST_RGB_AUTO,
+	};
+	struct dcp_color_mode out;
+
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 80);
+
+	/* Hyprland's 8 bpc and a 10 bpc cap keep the timing's own RGB pick. */
+	req.max_bpc = 8;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 80);
+	KUNIT_EXPECT_EQ(test, out.format, DCP_COLOR_FORMAT_RGB);
+	req.max_bpc = 10;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 80);
+
+	/* An explicit format still goes through the filtered scan. */
+	req.max_bpc = 8;
+	req.color_format = DRM_CONNECTOR_COLOR_FORMAT_RGB444;
+	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(&mode, &req, &out), -EINVAL);
+
+	/* A default deeper than the cap falls back to the scan. */
+	req.color_format = DRM_CONNECTOR_COLOR_FORMAT_AUTO;
+	mode.sdr_rgb.depth = 10;
+	mode.colors[0].depth = 10;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 103);
+}
+
+/*
  * colors[] keeps the best DCP_MAX_COLOR_ENTRIES elements only. A DSC-required
  * default element below 64 higher-scored uncompressed SDR elements is not in
  * it, and a clockless engine must still not be given it.
@@ -3526,6 +3586,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_tiled_size_keeps_dsc_modes),
 	KUNIT_CASE(color_unclocked_dsc_refusal_port),
 	KUNIT_CASE(color_no_dsc_picks_uncompressed),
+	KUNIT_CASE(color_max_bpc_keeps_default_sdr),
 	KUNIT_CASE(color_no_dsc_survives_full_cache),
 	KUNIT_CASE(color_no_dsc_picks_uncompressed_pq),
 	KUNIT_CASE(color_modeset_fallback_respects_no_dsc),

@@ -1793,8 +1793,11 @@ static void atcphy_test_cio_sleep_s2idle_plan(struct kunit *test)
 	phy_set_drvdata(usb2, atcphy);
 	atcphy->hw = &atcphy_hw_t8132;
 	atcphy->t8132_ss = true;
-	atcphy->t8132_common_owned = true;
+	KUNIT_EXPECT_FALSE(test, apple_atcphy_cio_sleep_supported(cio));
 	atcphy->cio_tunables = true;
+	KUNIT_EXPECT_TRUE(test, apple_atcphy_cio_sleep_supported(cio));
+	KUNIT_EXPECT_FALSE(test, apple_atcphy_cio_sleep_supported(usb2));
+	atcphy->t8132_common_owned = true;
 	atcphy->mode = APPLE_ATCPHY_MODE_USB4;
 
 	/* Not a system sleep: nothing to prepare */
@@ -2377,6 +2380,20 @@ static void atcphy_test_idle_power_off_dt(struct kunit *test)
 	hw = atcphy_test_match_hw(test, np);
 	KUNIT_EXPECT_PTR_EQ(test, hw, &atcphy_hw_t8132);
 	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(hw, np, false));
+
+	np = of_find_node_by_path("/atc-idle-pm-test/atcphy0-t8142");
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	of_node_put_kunit(test, np);
+	hw = atcphy_test_match_hw(test, np);
+	KUNIT_EXPECT_PTR_EQ(test, hw, &atcphy_hw_t8142);
+	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(hw, np, false));
+
+	np = of_find_node_by_path("/atc-idle-pm-test/atcphy0-t8142-aon");
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	of_node_put_kunit(test, np);
+	hw = atcphy_test_match_hw(test, np);
+	KUNIT_EXPECT_PTR_EQ(test, hw, &atcphy_hw_t8142);
+	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(hw, np, false));
 
 	/* T6030 DP-only PHY attaches to ps_atc3_usb (parents ps_atc3_usb_aon, ps_atc3_common). */
 	np = of_find_node_by_path("/atc-idle-pm-test/atcphy3-t6030-dp-usb");

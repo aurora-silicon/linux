@@ -562,8 +562,9 @@ struct apple_dcp_hw_data {
 	bool s2r;
 	bool s2r_ext;
 	/*
-	 * Firmware 13.5: a firmware-driven sleep takes the internal processor's power. It is
-	 * stopped before the sleep and booted from scratch after it, see dcp_sleep_13_5_stop().
+	 * Firmware 13.5: a firmware-driven sleep takes the processor's power (on T6000 the
+	 * external ones' too). It is stopped before the sleep and booted from scratch after
+	 * it, see dcp_sleep_13_5_stop().
 	 */
 	bool sleep_13_5;
 	/* The DP-to-HDMI converter of this output is powered down for a firmware-driven sleep. */
@@ -866,6 +867,13 @@ struct dcp_s2r_test_ops;
 #define DCP_HDMI_OFF_UNPLUG_MS	3000
 /* After a failed HPD read in dcp_hdmi_off_unplug_work() */
 #define DCP_HDMI_OFF_RETRY_MS	500
+
+/* Clock pair for the one outstanding single-engine firmware 27 swap. */
+struct dcp_flip_clock {
+	ktime_t mono;
+	u64 ticks;
+	u32 id;
+};
 
 struct apple_dcp {
 	struct dcp_camera_indicator camera_ind;
@@ -1283,6 +1291,7 @@ struct apple_dcp {
 	bool swap_lost;
 	ktime_t swap_start;
 	u64 swap_submit_timestamp;
+	struct dcp_flip_clock flip_clock;
 
 	/* Current display mode */
 	struct dcp_mode_state mode_state;
@@ -1603,6 +1612,8 @@ struct apple_dcp {
 	bool sleep_cold_stopped;
 	/* The internal 13.5 firmware idled and stopped for a deep sleep: warm-restarted at resume. */
 	bool s2r_13_5_stopped;
+	/* hw.sleep_13_5 on an external processor: its link was released and its route parked. */
+	bool sleep_13_5_ext_released;
 	/* The 13.5 link sleep's answer; outlives a timed-out wait (a late ACK). */
 	struct completion s2r_13_5_a500_done;
 	/* The sleep engine stops it after its last refusal, see dcp_commit_stop_arm(). */
@@ -1826,7 +1837,7 @@ struct apple_dcp {
 	struct apple_dcp_typec_route typec_routes[DCP_MAX_TYPEC_ROUTES];
 	struct apple_dcp_typec_route *active_typec_route;
 	u32 nr_typec_routes;
-	bool phy_managed_by_typec;
+	bool fixed_phy_managed_by_typec;
 	bool typec_cable_connected;
 	/*
 	 * hpd_mutex for writes: the firmware refused the release of a display
@@ -2317,7 +2328,12 @@ int iomfb_external_power_h17p(struct apple_dcp *dcp, bool on);
 int iomfb_queue(struct apple_dcp *dcp, struct iomfb_transaction *transaction);
 void iomfb_queue_crc_h17p(struct apple_dcp *dcp, u32 swap_id);
 
-void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now);
+void dcp_drm_crtc_page_flip_at(struct apple_dcp *dcp, ktime_t now, ktime_t presented);
+static inline void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now)
+{
+	dcp_drm_crtc_page_flip_at(dcp, now, KTIME_MIN);
+}
+
 void dcp_drm_crtc_no_swap(struct apple_dcp *dcp, ktime_t now);
 void dcp_handle_hotplug_actions(struct apple_dcp *dcp, unsigned int action);
 bool dcp_external_hotplug(struct apple_dcp *dcp, bool connected);

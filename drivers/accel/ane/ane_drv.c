@@ -97,24 +97,6 @@ MODULE_PARM_DESC(map_batch,
 #define CMD_BUF_BDX 0
 #define KRN_BUF_BDX 1
 
-/*
- * A BO owns its IOVA range (mm, iova) from BO_INIT to its free, but its
- * pages are in the DART only while @mapped: from the first SUBMIT that
- * names it until a SUBMIT that does not (see ane_dart_confine()).
- */
-struct ane_bo {
-	struct drm_gem_object base;
-	struct list_head node;
-	struct list_head mapped_node;
-	struct drm_mm_node *mm;
-	u32 npages;
-	struct page **pages;
-	dma_addr_t iova;
-	u64 job_seq;
-	int prot;
-	bool mapped;
-};
-
 #define to_bo(gem) (container_of(gem, struct ane_bo, base))
 
 static struct ane_bo *bo_lookup(struct drm_file *file, u32 handle)
@@ -621,10 +603,48 @@ static void ane_gem_free_object(struct drm_gem_object *gem)
 	kfree(bo);
 }
 
-static const struct drm_gem_object_funcs ane_gem_object_funcs = {
+static int ane_gem_mmap(struct drm_gem_object *gem, struct vm_area_struct *vma)
+{
+	struct ane_bo *bo = to_bo(gem);
+
+	/*
+	 * Set vm_pgoff (used as a fake buffer offset by DRM) to 0 and map the
+	 * whole buffer from the start.
+	 */
+	vma->vm_pgoff = 0;
+
+	if (vma_pages(vma) == 0)
+		return -ENXIO;
+	if (!bo->pages)
+		return -EINVAL;
+
+	/*
+	 * Cacheable CPU mapping when bit 1 of map_mode is set, paired with
+	 * IOMMU_CACHE DART descriptors: device accesses cohere with the CPU
+	 * caches and read-back stops paying uncached-mode DRAM latency.
+	 * Default (bit clear) keeps the write-combine mapping. VM_IO stays
+	 * set either way (no struct-page identity is promised).
+	 */
+	vm_flags_mod(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP, VM_PFNMAP);
+
+	if (map_mode & 2) {
+		vma->vm_page_prot =
+			pgprot_decrypted(vma_get_page_prot(vma));
+	} else {
+		vma->vm_page_prot =
+			pgprot_writecombine(vma_get_page_prot(vma));
+		vma->vm_page_prot = pgprot_decrypted(vma->vm_page_prot);
+	}
+
+	return vm_map_pages(vma, bo->pages, bo->npages);
+}
+
+VISIBLE_IF_KUNIT const struct drm_gem_object_funcs ane_gem_object_funcs = {
 	.free = ane_gem_free_object,
+	.mmap = ane_gem_mmap,
 	.vm_ops = &drm_gem_ane_vm_ops,
 };
+EXPORT_SYMBOL_IF_KUNIT(ane_gem_object_funcs);
 
 static int ane_get_caps(struct drm_device *drm, void *data,
 			struct drm_file *file)
@@ -1137,49 +1157,7 @@ static int ane_drm_release(struct inode *inode, struct file *file)
 	return err;
 }
 
-static int ane_drm_mmap(struct file *file, struct vm_area_struct *vma)
-{
-	struct drm_gem_object *gem;
-	struct ane_bo *bo;
-	int err;
-
-	err = drm_gem_mmap(file, vma);
-	if (err < 0)
-		return err;
-
-	/*
-	 * Set vm_pgoff (used as a fake buffer offset by DRM) to 0 and map the
-	 * whole buffer from the start.
-	 */
-	vma->vm_pgoff = 0;
-	gem = vma->vm_private_data;
-	bo = to_bo(gem);
-
-	if (vma_pages(vma) == 0)
-		return -ENXIO;
-
-	/*
-	 * Cacheable CPU mapping when bit 1 of map_mode is set, paired with
-	 * IOMMU_CACHE DART descriptors: device accesses cohere with the CPU
-	 * caches and read-back stops paying uncached-mode DRAM latency.
-	 * Default (bit clear) keeps the write-combine mapping. VM_IO stays
-	 * set either way (no struct-page identity is promised).
-	 */
-	vm_flags_mod(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP, VM_PFNMAP);
-
-	if (map_mode & 2) {
-		vma->vm_page_prot =
-			pgprot_decrypted(vm_get_page_prot(vma->vm_flags));
-	} else {
-		vma->vm_page_prot =
-			pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
-		vma->vm_page_prot = pgprot_decrypted(vma->vm_page_prot);
-	}
-
-	return vm_map_pages(vma, bo->pages, bo->npages);
-}
-
-static const struct file_operations ane_drm_fops = {
+VISIBLE_IF_KUNIT const struct file_operations ane_drm_fops = {
 	.owner = THIS_MODULE,
 	.fop_flags = FOP_UNSIGNED_OFFSET,
 	.open = accel_open,
@@ -1189,8 +1167,9 @@ static const struct file_operations ane_drm_fops = {
 	.poll = drm_poll,
 	.read = drm_read,
 	.llseek = noop_llseek,
-	.mmap = ane_drm_mmap,
+	.mmap = drm_gem_mmap,
 };
+EXPORT_SYMBOL_IF_KUNIT(ane_drm_fops);
 
 static const struct drm_driver ane_drm_driver = {
 	.driver_features = DRIVER_GEM | DRIVER_COMPUTE_ACCEL,

@@ -202,15 +202,12 @@ impl WorkQueueOrder {
 
     /// Check whether `event_seq` from an earlier submission reached firmware.
     ///
-    /// A single high-water `published_event_seq` is exact here because every
-    /// `Queue` runs its `QueueJob`s strictly FIFO on one `drm_sched::Entity`
-    /// (and `can_submit_inline()` requires the prior job's fence to be
-    /// signaled and `submit_seq == cmd_seq`), while cross-submission explicit
-    /// barriers (`index == 0`) always capture `wait_target()` = the latest
-    /// committed `event_seq` under the queue lock. A dependent consumer waiting
-    /// on `event_seq = k` therefore always runs after producer `k` and before
-    /// any later producer `m > k` can publish, so `published_event_seq >= k`
-    /// holds if and only if producer `k` itself published.
+    /// On a single workqueue, `published_event_seq` advances strictly in
+    /// `submit_seq` order (`publish()` only runs after earlier jobs have
+    /// published or aborted). Cross-entity explicit barriers in `queue/mod.rs`
+    /// track each producer's exact [`PublishFence`] so a later independent
+    /// producer cannot mask an aborted earlier producer.
+    #[cfg(CONFIG_KUNIT)]
     fn has_published(&self, event_seq: u64) -> bool {
         self.published_event_seq >= event_seq
     }
@@ -1113,10 +1110,6 @@ impl WorkQueue::ver {
             event_seq,
             info_ptr: self.info_pointer,
         })
-    }
-
-    pub(crate) fn has_published(&self, event_seq: u64) -> bool {
-        self.inner.lock().order.has_published(event_seq)
     }
 
     pub(crate) fn new_job(

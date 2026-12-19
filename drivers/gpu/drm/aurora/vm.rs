@@ -66,6 +66,9 @@ const C_AUX_GVA: u64 = 0x70_0604_0000;
 const C_CTX_STORE_GVA: u64 = 0x70_0608_0000;
 
 pub(crate) const CLASSIC_RENDER_SLOTS: usize = 48;
+/// Initial pass slots allocated for a new Classic render pool (`4 × 3.28 MiB ≈ 13.1 MiB`).
+/// Deeper render pipelines grow the pool on demand in powers of two up to [`CLASSIC_RENDER_SLOTS`].
+pub(crate) const CLASSIC_RENDER_INITIAL_SLOTS: usize = 4;
 pub(crate) const CLASSIC_TPC_BYTES: usize = 0x0020_0000;
 pub(crate) const CLASSIC_TILEMAP_BYTES: usize = 0x0010_0000;
 const PB_HEAP_BLOCKS: u32 = 512;
@@ -96,19 +99,42 @@ const CLASSIC_PASS_SLOT_BOS: [usize; 8] = [
     CLASSIC_TILEMAP_BYTES,
 ];
 
-pub(crate) const CLASSIC_RENDER_POOL_BYTES: usize = {
+pub(crate) const CLASSIC_PASS_SLOT_BYTES: usize = {
     let mut slot = 0;
     let mut i = 0;
     while i < CLASSIC_PASS_SLOT_BOS.len() {
         slot += CLASSIC_PASS_SLOT_BOS[i];
         i += 1;
     }
-    PB_HEAP_BYTES
-        + COMPUTE_POOL_BYTES
-        + COMPUTE_STATE_BYTES
-        + COMPUTE_LIST_BYTES
-        + CLASSIC_RENDER_SLOTS * slot
+    slot
 };
+
+pub(crate) const CLASSIC_RENDER_BASE_BYTES: usize =
+    PB_HEAP_BYTES + COMPUTE_POOL_BYTES + COMPUTE_STATE_BYTES + COMPUTE_LIST_BYTES;
+
+pub(crate) const CLASSIC_RENDER_POOL_BYTES: usize =
+    CLASSIC_RENDER_BASE_BYTES + CLASSIC_RENDER_SLOTS * CLASSIC_PASS_SLOT_BYTES;
+
+/// Target number of pass slots for a Classic render pool given `current` allocated slots and
+/// `demand` concurrent renders (`in_flight + queued`). Starts at [`CLASSIC_RENDER_INITIAL_SLOTS`]
+/// and doubles until it covers `demand`, capped at [`CLASSIC_RENDER_SLOTS`].
+pub(crate) const fn classic_render_target_slots(current: usize, demand: usize) -> usize {
+    let cap = CLASSIC_RENDER_SLOTS;
+    if current >= cap {
+        return cap;
+    }
+    let mut target = if current < CLASSIC_RENDER_INITIAL_SLOTS {
+        CLASSIC_RENDER_INITIAL_SLOTS
+    } else {
+        current
+    };
+    let want = if demand > cap { cap } else { demand };
+    while target < want {
+        let next = target * 2;
+        target = if next > cap { cap } else { next };
+    }
+    target
+}
 
 /// Shmem bytes of one VM's Classic compute pool for a given seed count, preemption buffer,
 /// and context-store size.
@@ -260,6 +286,7 @@ struct ClassicRenderPassSlot {
     aux_gva: u64,
     ct_meta_gva: u64,
     ct_meta_bytes: usize,
+    _charge: gem::MemReservation,
 }
 
 /// The firmware objects of a Classic render pool that firmware addresses directly: the UMA and
@@ -316,6 +343,7 @@ pub(crate) struct ClassicRenderPool {
     last_vm_id: AtomicU32,
     owner_vm_uid: AtomicU64,
     ct: Option<PinnedPages>,
+    ct_meta_cap: usize,
     ct_meta_dirty: [AtomicU64; CLASSIC_RENDER_SLOTS],
     slots: KVec<ClassicRenderPassSlot>,
     _charge: gem::MemReservation,
@@ -360,6 +388,17 @@ pub(crate) fn kick_lease<T, R>(
     Some(f(&mut g))
 }
 
+/// Both preparation and last-queue teardown can take the render pair out
+/// of its slot. An empty slot proves idleness only outside those sections.
+/// They can take the VM lock, which the scanner already holds, so never wait.
+pub(crate) fn classic_render_drained<T>(
+    prep: &Mutex<()>, slot: &Mutex<Option<T>>, idle: impl FnOnce(&T) -> bool,
+) -> bool {
+    let Some(_prep) = prep.try_lock() else { return false };
+    let Some(pipe) = slot.try_lock() else { return false };
+    pipe.as_ref().is_none_or(idle)
+}
+
 pub(crate) const fn classic_ready_inline(pool: bool, mapped: bool, recovery_scrub: bool) -> bool {
     pool && mapped && !recovery_scrub
 }
@@ -402,6 +441,21 @@ impl ClassicRenderPool {
 
     pub(crate) fn owner(&self) -> u64 {
         self.owner_vm_uid.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Releases pass slots grown beyond [`CLASSIC_RENDER_INITIAL_SLOTS`] once a pair is idle and
+    /// unmapped from every VM. Returns `true` if any extra slots were freed.
+    pub(crate) fn trim_extra_slots(&mut self) -> bool {
+        if self.slots.len() > CLASSIC_RENDER_INITIAL_SLOTS {
+            self.slots.truncate(CLASSIC_RENDER_INITIAL_SLOTS);
+            true
+        } else {
+            false
+        }
     }
 
     /// Frees the pool of a cached pair that no VM maps and firmware has finished with, keeping
@@ -655,11 +709,54 @@ pub(crate) struct ClassicScsRender {
     param: Option<u32>,
 }
 
+/// Backing GEM object identity and clipped byte range `[start, end)` covered by a render
+/// attachment VA interval, used by `Footprint::overlaps()` to order same-VM aliases mapped at
+/// disjoint VAs (drm/asahi #5645).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct ObjSpan {
+    pub(crate) object: usize,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+}
+
+pub(crate) const MAX_FOOTPRINT_OBJECTS: usize = 16;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ObjectSpans {
+    pub(crate) spans: [ObjSpan; MAX_FOOTPRINT_OBJECTS],
+    pub(crate) count: usize,
+    pub(crate) any: bool,
+    pub(crate) overflow: bool,
+}
+
+impl ObjectSpans {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            spans: [ObjSpan { object: 0, start: 0, end: 0 }; MAX_FOOTPRINT_OBJECTS],
+            count: 0,
+            any: false,
+            overflow: false,
+        }
+    }
+
+    pub(crate) fn push(&mut self, object: usize, start: u64, end: u64) {
+        if end <= start { return; }
+        self.any = true;
+        if let Some(slot) = self.spans.get_mut(self.count) {
+            *slot = ObjSpan { object, start, end };
+            self.count += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+}
+
 pub(crate) struct VmMapping {
     pub(crate) size: u64,
     pub(crate) bo_offset: u64,
     pub(crate) prot: u32,
     pub(crate) single_page: bool,
+    pub(crate) evicted: bool,
     pub(crate) _bo: Option<ARef<AuroraBo>>,
 }
 
@@ -674,6 +771,7 @@ impl VmMapping {
             },
             prot: self.prot,
             single_page: self.single_page,
+            evicted: self.evicted,
             _bo: self._bo.clone(),
         }
     }
@@ -689,6 +787,43 @@ pub(crate) struct Mappings {
 }
 
 impl Mappings {
+    /// Follow the cached unmap sequence for all live aliases of one BO.
+    /// Keep logical protections intact for restore. Already displaced aliases
+    /// point at scratch and must not be rewritten during a subsequent scan.
+    pub(crate) fn displace(
+        &mut self, pt: &mut PgTable, scratch: u64, selected: impl Fn(&VmMapping) -> bool,
+        flush: impl Fn(),
+    ) {
+        let cached = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
+        let rw = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
+            | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
+        let mut downgraded = false;
+        for (&va, m) in self.tree.iter() {
+            if !m.evicted && m.prot & cached != 0 && selected(m) {
+                pt.reprot_user(va, m.size, m.prot & !cached);
+                downgraded = true;
+            }
+        }
+        if downgraded { flush(); }
+
+        let mut cleared = false;
+        for (&va, m) in self.tree.iter() {
+            if !m.evicted && selected(m) {
+                pt.clear_range(va, m.size);
+                cleared = true;
+            }
+        }
+        if !cleared { return; }
+        flush();
+        for (&va, m) in self.tree.iter_mut() {
+            if !m.evicted && selected(m) {
+                pt.write_user(va, m.size, rw, |_| scratch);
+                m.evicted = true;
+            }
+        }
+        flush();
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             tree: RBTree::new(),
@@ -1104,6 +1239,46 @@ impl WnTable {
 // SAFETY: the leases' pointers stay valid while held (`WnLease::completed`); the table is only
 unsafe impl Send for WnTable {}
 
+/// Submitters take a counted lease before examining a queue. The high bit
+/// closes entry until the VM lock holder has restored every displaced alias.
+/// One atomic modification order covers entry, idle selection and reopening.
+pub(crate) struct Residency(AtomicU32);
+const RESTORE: u32 = 1 << 31;
+
+pub(crate) struct GpuLease<'a>(&'a Residency);
+
+impl Drop for GpuLease<'_> {
+    fn drop(&mut self) { self.0.0.fetch_sub(1, Ordering::Release); }
+}
+
+impl Residency {
+    pub(crate) const fn new() -> Self { Self(AtomicU32::new(0)) }
+
+    /// Serialized by the VM lock. A previous scan can leave the gate shut
+    /// with no submitters. Only the scan that closed it may undo that close.
+    pub(crate) fn close_idle(&self) -> Option<bool> {
+        match self.0.compare_exchange(0, RESTORE, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Some(true),
+            Err(RESTORE) => Some(false),
+            Err(_) => None,
+        }
+    }
+
+    pub(crate) fn closed(&self) -> bool { self.0.load(Ordering::Acquire) & RESTORE != 0 }
+
+    pub(crate) fn note_evicted(&self) { self.0.fetch_or(RESTORE, Ordering::Release); }
+
+    pub(crate) fn reopen(&self) { self.0.fetch_and(!RESTORE, Ordering::Release); }
+
+    pub(crate) fn enter(&self, slow: impl FnOnce() -> Result) -> Result<GpuLease<'_>> {
+        // There can be at most one holder per running task, below PID_MAX_LIMIT.
+        let old = self.0.fetch_add(1, Ordering::Acquire);
+        let lease = GpuLease(self);
+        if old & RESTORE != 0 { slow()?; }
+        Ok(lease)
+    }
+}
+
 #[pin_data(PinnedDrop)]
 pub(crate) struct Vm {
     pub(crate) id: u32,
@@ -1126,6 +1301,9 @@ pub(crate) struct Vm {
     _vm_claim: QuotaClaim,
     owner_file: *mut bindings::drm_file,
     active_queues: AtomicU32,
+    residency: Residency,
+    last_submit: AtomicU64,
+    ledger: Arc<gem::Ledger>,
     quarantined: AtomicBool,
     asid_fence: AtomicU64,
     user_released: AtomicBool,
@@ -1255,6 +1433,9 @@ impl Vm {
                 _vm_claim: vm_claim,
                 owner_file,
                 active_queues: AtomicU32::new(0),
+                residency: Residency::new(),
+                last_submit: AtomicU64::new(0),
+                ledger: ledger.clone(),
                 quarantined: AtomicBool::new(false),
                 asid_fence: AtomicU64::new(0),
                 user_released: AtomicBool::new(false),
@@ -1356,6 +1537,266 @@ impl Vm {
         } else {
             shim::dsb_sy();
         }
+    }
+
+    /// The steady state needs no VM or device lock. If repopulation fails
+    /// (e.g. memory pressure), a retry starts at the first unfinished mapping.
+    pub(crate) fn enter_gpu(&self, dev: &Device<Bound>) -> Result<Option<GpuLease<'_>>> {
+        if self.ledger.capacity == 0 { return Ok(None); }
+        let lease = self.residency.enter(|| {
+            let mut inner = self.inner.lock();
+            if !self.residency.closed() { return Ok(()); }
+            let VmInner { pt, mappings, binding, .. } = &mut *inner;
+            let asid = binding.asid();
+            for (&va, m) in mappings.tree.iter_mut() {
+                if !m.evicted { continue; }
+                let bo = m._bo.as_ref().ok_or(EIO)?;
+                /* Purged DONTNEED objects have no contents to restore; keep them
+                 * displaced on scratch until userspace unbinds them. */
+                if bo.is_purged() { continue; }
+                let pages = bo.restore(|| {
+                    gem::bo_pages(bo, dev, m.bo_offset, m.size, m.single_page)
+                })?;
+                let mut stream = pages.stream();
+                pt.clear_range(va, m.size);
+                self.tlbi_range_or_dsb(asid, va, m.size);
+                if m.single_page {
+                    let page = stream.page(0);
+                    pt.write_user(va, m.size, m.prot, |_| page);
+                } else {
+                    pt.write_user(va, m.size, m.prot, |i| stream.page(i));
+                }
+                self.tlbi_range_or_dsb(asid, va, m.size);
+                self.ledger.restored.fetch_add(m.size, Ordering::Relaxed);
+                m.evicted = false;
+            }
+            self.residency.reopen();
+            Ok(())
+        })?;
+        self.last_submit.store(shim::timer_counter(), Ordering::Relaxed);
+        Ok(Some(lease))
+    }
+
+    /// Discard the backing of private BOs userspace advised DONTNEED in this VM,
+    /// even while the VM is active. Userspace guarantees no pending or future GPU
+    /// references to a DONTNEED object until WILLNEED reports it retained.
+    pub(crate) fn purge_advised_pages(&self, target: u64) -> u64 {
+        if target == 0
+            || self.is_faulted()
+            || self.user_released.load(Ordering::Acquire)
+            || self.quarantined.load(Ordering::Acquire)
+        {
+            return 0;
+        }
+        let Some(mut inner) = self.inner.try_lock() else { return 0 };
+        let VmInner { pt, mappings, binding, .. } = &mut *inner;
+        let asid = binding.asid();
+        let spare_freed = (pt.drain_spare() as u64).saturating_mul(PAGE_SIZE as u64);
+        let mut bo_freed = 0u64;
+        let mut skipped: [*const AuroraBo; 8] = [core::ptr::null(); 8];
+        let mut skipped_len = 0usize;
+        for _ in 0..64 {
+            if bo_freed.saturating_add(spare_freed) >= target {
+                break;
+            }
+            let Some(bo) = mappings
+                .tree
+                .iter()
+                .filter_map(|(_, m)| {
+                    let bo = m._bo.as_ref()?;
+                    let ptr: *const AuroraBo = &**bo;
+                    if skipped[..skipped_len].contains(&ptr) {
+                        return None;
+                    }
+                    (!m.evicted && bo.purge_candidate(self.uid)).then_some(bo)
+                })
+                .max_by_key(|bo| bo.size())
+                .cloned()
+            else {
+                break;
+            };
+            // SAFETY: `self.inner` excludes bind/restore on this private VM;
+            // `gem::purge_advised` holds `dma_resv_trylock` across both GPU PTE
+            // displacement and `purge_locked()`.
+            let res = unsafe {
+                gem::purge_advised(&bo, || {
+                    mappings.displace(
+                        pt,
+                        self.scratch_page_dma,
+                        |m| m._bo.as_ref().is_some_and(|b| core::ptr::eq(&**b, &*bo)),
+                        || {
+                            if asid != 0 {
+                                self.tlbi_bound(asid);
+                            } else {
+                                shim::dsb_sy();
+                            }
+                        },
+                    );
+                })
+            };
+            match res {
+                Ok(n) => {
+                    bo_freed = bo_freed.saturating_add(n);
+                }
+                Err(gem::PurgeOutcome::Busy) => {
+                    if skipped_len < skipped.len() {
+                        skipped[skipped_len] = &*bo;
+                        skipped_len += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Err(gem::PurgeOutcome::DisplacedNotPurged) => {
+                    self.residency.note_evicted();
+                    if skipped_len < skipped.len() {
+                        skipped[skipped_len] = &*bo;
+                        skipped_len += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        self.ledger.reclaimed.fetch_add(bo_freed, Ordering::Relaxed);
+        bo_freed.saturating_add(spare_freed)
+    }
+
+    fn idle_reclaim_eligible(&self, drained: impl FnOnce(u32) -> bool) -> bool {
+        let attached = self.active_queues.load(Ordering::Acquire);
+        // Ignore gaps between adjacent frames or inference submissions.
+        const IDLE_MS: u64 = 250;
+        let elapsed = shim::timer_counter()
+            .saturating_sub(self.last_submit.load(Ordering::Relaxed));
+        elapsed >= shim::timer_freq() * IDLE_MS / 1000
+            && drained(attached)
+            && (!self.spec.is_classic() || classic_render_drained(
+                &self.classic_render_prep, &self.classic_render_pipe, |st| {
+                    st.stamp_slot.in_flight() == 0 && st.fw.is_healthy() && !st.fw.stopped()
+                        && Self::classic_render_idle(st)
+                },
+            ))
+            && !self.is_faulted()
+            && !self.user_released.load(Ordering::Acquire)
+            && !self.quarantined.load(Ordering::Acquire)
+    }
+
+    /// Count reclaimable pages on this VM for the OS shrinker without allocating or blocking:
+    /// DONTNEED objects on any healthy VM plus idle private objects on idle VMs.
+    pub(crate) fn reclaim_idle_count(
+        &self,
+        min_bytes: usize,
+        drained: impl FnOnce(u32) -> bool,
+    ) -> u64 {
+        if self.is_faulted()
+            || self.user_released.load(Ordering::Acquire)
+            || self.quarantined.load(Ordering::Acquire)
+        {
+            return 0;
+        }
+        let Some(inner) = self.inner.try_lock() else { return 0 };
+        let idle = self.idle_reclaim_eligible(drained);
+        let mut seen = [0usize; 64];
+        let mut seen_n = 0usize;
+        let mut bytes = (inner.pt.spare_pages() as u64).saturating_mul(PAGE_SIZE as u64);
+        for (_, m) in inner.mappings.tree.iter() {
+            let Some(bo) = m._bo.as_ref() else { continue };
+            let eligible = (!m.evicted && bo.purge_candidate(self.uid))
+                || (idle && bo.size() >= min_bytes && bo.reclaimable(self.uid));
+            if !eligible {
+                continue;
+            }
+            let ptr = core::ptr::from_ref(&**bo) as usize;
+            if seen[..seen_n].contains(&ptr) {
+                continue;
+            }
+            if seen_n < seen.len() {
+                seen[seen_n] = ptr;
+                seen_n += 1;
+            }
+            bytes = bytes.saturating_add(bo.resident_bytes());
+        }
+        bytes / PAGE_SIZE as u64
+    }
+
+    /// Revoke reclaimable objects on this idle VM until `target` bytes are freed (or bounded
+    /// per-VM cap reached). Leave scratch PTEs so overlapping unmaps cannot free a page table
+    /// needed on the next kick, and pre-check `idle_releasable` so pinned objects (e.g. cached
+    /// `TsVmap` BOs) are never pointlessly displaced.
+    pub(crate) fn reclaim_idle(
+        &self,
+        target: u64,
+        min_bytes: usize,
+        drained: impl FnOnce(u32) -> bool,
+    ) -> u64 {
+        if target == 0 {
+            return 0;
+        }
+        let Some(mut inner) = self.inner.try_lock() else { return 0 };
+        let Some(newly_closed) = self.residency.close_idle() else { return 0 };
+        let abort = || {
+            if newly_closed { self.residency.reopen(); }
+            0
+        };
+        if !self.idle_reclaim_eligible(drained) {
+            return abort();
+        }
+
+        let VmInner { pt, mappings, binding, .. } = &mut *inner;
+        let asid = binding.asid();
+        let spare_freed = (pt.drain_spare() as u64).saturating_mul(PAGE_SIZE as u64);
+        const MAX_VICTIMS_PER_VM: usize = 64;
+        let mut skipped = [0usize; 8];
+        let mut skipped_n = 0usize;
+        let mut bo_freed = 0u64;
+
+        for _ in 0..MAX_VICTIMS_PER_VM {
+            if bo_freed.saturating_add(spare_freed) >= target {
+                break;
+            }
+            // Prefer a fresh victim over retrying one whose SG lease was busy.
+            // Aliases can be partially restored or rebound between scans.
+            let Some((_, bo)) = mappings.tree.iter().filter_map(|(_, m)| {
+                let bo = m._bo.as_ref()?;
+                let ptr = core::ptr::from_ref(&**bo) as usize;
+                (bo.size() >= min_bytes
+                    && bo.reclaimable(self.uid)
+                    && !skipped[..skipped_n].contains(&ptr))
+                    .then_some((!m.evicted, bo))
+            }).max_by_key(|(fresh, bo)| (*fresh, bo.size())) else {
+                break;
+            };
+            let bo = bo.clone();
+            let ptr = core::ptr::from_ref(&*bo) as usize;
+            if !gem::idle_releasable(&bo) {
+                if skipped_n < skipped.len() {
+                    skipped[skipped_n] = ptr;
+                    skipped_n += 1;
+                    continue;
+                }
+                break;
+            }
+            mappings.displace(pt, self.scratch_page_dma,
+                |m| m._bo.as_ref().is_some_and(|b| core::ptr::eq(&**b, &*bo)),
+                || if asid != 0 { self.tlbi_bound(asid); } else { shim::dsb_sy(); },
+            );
+            // SAFETY: No other VM can bind this private object. All aliases have
+            // been invalidated, and the VM lock excludes bind and restoration.
+            let freed = unsafe { gem::release_idle(&bo) };
+            self.ledger.reclaimed.fetch_add(freed, Ordering::Relaxed);
+            bo_freed = bo_freed.saturating_add(freed);
+            if freed == 0 {
+                if skipped_n < skipped.len() {
+                    skipped[skipped_n] = ptr;
+                    skipped_n += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if bo_freed == 0 && newly_closed {
+            self.residency.reopen();
+        }
+        bo_freed.saturating_add(spare_freed)
     }
 
     pub(crate) fn attach_queue(&self, witnessed: u64, names: u64) -> Result {
@@ -1815,13 +2256,14 @@ impl Vm {
             let res = self.apply_batch(&mut g, ops, pages, &mut dropped, &stage);
             g.pt.trace_clean = false;
             g.mappings.trim();
+            let mut reclaimed_l2 = false;
             for (op, _) in ops {
-                g.pt.reclaim_empty(op.va, op.size);
+                reclaimed_l2 |= g.pt.reclaim_empty(op.va, op.size);
             }
             stage(6, 0, None);
             let asid = g.binding.asid();
             if asid != 0 {
-                if ops.len() > 16 || total_pages > 2048 {
+                if reclaimed_l2 || ops.len() > 16 || total_pages > 2048 {
                     self.uat.tlbi_asid(asid);
                 } else {
                     for (op, _) in ops {
@@ -1976,6 +2418,7 @@ impl Vm {
                         bo_offset: op.bo_offset,
                         prot,
                         single_page,
+                        evicted: false,
                         _bo: bo_opt.clone(),
                     },
                 );
@@ -2602,7 +3045,7 @@ impl Vm {
 
     pub(crate) fn ensure_classic_render_ready(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, fw: &Arc<Firmware>,
-        usage: &Arc<EngineTime>, inline: bool,
+        usage: &Arc<EngineTime>, inline: bool, min_slots: usize,
     ) -> Result<bool> {
         if inline {
             return Ok(self.lease_classic_render_inline());
@@ -2615,9 +3058,10 @@ impl Vm {
             &self.classic_render_pipe,
             &self.classic_render_preparing,
             |st| !st.is_some_and(|st| self.classic_ready_here(st)),
-            |taken| self.prepare_classic_pair(ddev, fw, usage, taken),
+            |taken| self.prepare_classic_pair(ddev, fw, usage, taken, min_slots),
             |_| Ok(()),
         )?;
+        self.grow_classic_render_slots_mapped(ddev, fw, min_slots);
         Ok(true)
     }
 
@@ -2694,7 +3138,7 @@ impl Vm {
 
     fn prepare_classic_pair(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, fw: &Arc<Firmware>,
-        usage: &Arc<EngineTime>, taken: Option<VmClassicRenderState>,
+        usage: &Arc<EngineTime>, taken: Option<VmClassicRenderState>, min_slots: usize,
     ) -> (Option<VmClassicRenderState>, Result) {
         let mut st = match taken {
             Some(st) => st,
@@ -2713,23 +3157,35 @@ impl Vm {
         };
         if st.pipe.pool.is_none() {
             let pair_id = st.pipe.pair_id;
+            let initial = classic_render_target_slots(0, min_slots);
             match Self::create_classic_render_pool(
-                ddev, fw, self.spec, pair_id, &mut st.pipe.managers,
+                ddev, fw, self.spec, pair_id, initial, &mut st.pipe.managers,
             ) {
                 Ok(pool) => st.pipe.pool = Some(pool),
                 Err(e) => return (Some(st), Err(e)),
             }
         }
         if self.classic_render_mapped_pair.load(Ordering::Acquire) != st.pipe.pair_id {
-            if let Some(rp) = st.pipe.pool.as_deref() {
+            let idle_since = st.pipe.idle_since;
+            if let Some(rp) = st.pipe.pool.as_deref_mut() {
                 let owner = rp.owner();
                 if owner != 0 && owner != self.uid {
-                    Self::wait_classic_reinit_idle(st.pipe.idle_since);
+                    Self::wait_classic_reinit_idle(idle_since);
                     Self::wait_classic_recovery(fw);
                     if let Err(e) = Self::scrub_classic_render_slots(rp, true) {
                         return (Some(st), Err(e));
                     }
                     rp.owner_vm_uid.store(self.uid, Ordering::Release);
+                }
+                let target = classic_render_target_slots(rp.slots.len(), min_slots);
+                if target > rp.slots.len() {
+                    if let Ok(new_slots) = Self::alloc_classic_render_slots(
+                        ddev, fw, rp.is_g15_abi, rp.ct_meta_cap, rp.slots.len(), target,
+                    ) {
+                        for sl in new_slots {
+                            let _ = rp.slots.push_within_capacity(sl);
+                        }
+                    }
                 }
             }
         }
@@ -2742,6 +3198,96 @@ impl Vm {
         }
         let mapped = self.map_classic_pair(&st);
         (Some(st), mapped)
+    }
+
+    fn map_classic_slot(pt: &mut PgTable, sl: &ClassicRenderPassSlot, span: (u64, u64)) -> Result {
+        for (base_va, pages) in [
+            (sl.pre_gva[0], sl.pre0.pages()),
+            (sl.pre_gva[1], sl.pre1.pages()),
+            (sl.pre_gva[2], sl.pre2.pages()),
+            (sl.heap_gva, sl.heap_meta.pages()),
+            (sl.aux_gva, sl.aux.pages()),
+            (sl.scene_list_gva, sl.scene_list.pages()),
+            (sl.tpc_gva, sl.tpc.range(0, CLASSIC_TPC_BYTES)?),
+            (sl.tilemap_gva, sl.tilemap.range(0, CLASSIC_TILEMAP_BYTES)?),
+            (sl.scene_user_gva, sl.scene_user_fw.pages.as_slice()),
+        ] {
+            Self::map_within(pt, span, base_va, pages)?;
+        }
+        if let Some(ref ct_meta) = sl.ct_meta {
+            /* Keep ct_meta GPU-uncached: prepare_ct_meta() zeroes it from CPU via WC. */
+            Self::map_within(pt, span, sl.ct_meta_gva, ct_meta.pages())?;
+        }
+        Ok(())
+    }
+
+    /// Grows an already-mapped Classic render pool on demand while keeping `st` installed in
+    /// `self.classic_render_pipe` so concurrent compute barriers never observe a missing pair.
+    /// Caller must hold `self.classic_render_prep`. Under OOM, keeps the existing mapped slots
+    /// intact rather than failing the kick.
+    fn grow_classic_render_slots_mapped(
+        &self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        fw: &Arc<Firmware>,
+        min_slots: usize,
+    ) {
+        let (old_len, target, is_g15_abi, ct_meta_cap) = {
+            let guard = self.classic_render_pipe.lock();
+            let Some(st) = guard.as_ref() else { return };
+            if self.classic_render_mapped_pair.load(Ordering::Acquire) != st.pipe.pair_id {
+                return;
+            }
+            let Some(rp) = st.pipe.pool.as_deref() else { return };
+            let old_len = rp.slots.len();
+            let demand = st.stamp_slot.in_flight().saturating_add(min_slots);
+            let target = classic_render_target_slots(old_len, demand);
+            if target <= old_len {
+                return;
+            }
+            (old_len, target, rp.is_g15_abi, rp.ct_meta_cap)
+        };
+        let Ok(new_slots) = Self::alloc_classic_render_slots(
+            ddev, fw, is_g15_abi, ct_meta_cap, old_len, target,
+        ) else {
+            return;
+        };
+        let map_res: Result<u32> = (|| {
+            let mut g = self.inner.lock();
+            for (sl, &span) in new_slots
+                .iter()
+                .zip(CLASSIC_RENDER_CLIENT_RANGES[6 + old_len..6 + target].iter())
+            {
+                Self::map_classic_slot(&mut g.pt, sl, span)?;
+            }
+            Ok(g.binding.asid())
+        })();
+        match map_res {
+            Ok(asid) => self.tlbi_bound(asid),
+            Err(_) => {
+                self.unmap_internal_ranges(&CLASSIC_RENDER_CLIENT_RANGES[6 + old_len..6 + target]);
+                return;
+            }
+        }
+        let mut guard = self.classic_render_pipe.lock();
+        let Some(st) = (*guard).as_mut() else {
+            self.unmap_internal_ranges(&CLASSIC_RENDER_CLIENT_RANGES[6 + old_len..6 + target]);
+            return;
+        };
+        let Some(rp) = st.pipe.pool.as_deref_mut() else {
+            self.unmap_internal_ranges(&CLASSIC_RENDER_CLIENT_RANGES[6 + old_len..6 + target]);
+            return;
+        };
+        if rp.slots.len() != old_len {
+            self.unmap_internal_ranges(&CLASSIC_RENDER_CLIENT_RANGES[6 + old_len..6 + target]);
+            return;
+        }
+        for sl in new_slots {
+            let _ = rp.slots.push_within_capacity(sl);
+        }
+        let cur = st.pipe.next_slot % old_len;
+        if !Self::classic_pass_slot_retired(&st.pipe, cur) {
+            st.pipe.next_slot = old_len;
+        }
     }
 
     fn map_classic_pair(&self, st: &VmClassicRenderState) -> Result {
@@ -2772,23 +3318,7 @@ impl Vm {
                 .iter()
                 .zip(CLASSIC_RENDER_CLIENT_RANGES[6..].iter())
             {
-                for (base_va, pages) in [
-                    (sl.pre_gva[0], sl.pre0.pages()),
-                    (sl.pre_gva[1], sl.pre1.pages()),
-                    (sl.pre_gva[2], sl.pre2.pages()),
-                    (sl.heap_gva, sl.heap_meta.pages()),
-                    (sl.aux_gva, sl.aux.pages()),
-                    (sl.scene_list_gva, sl.scene_list.pages()),
-                    (sl.tpc_gva, sl.tpc.range(0, CLASSIC_TPC_BYTES)?),
-                    (sl.tilemap_gva, sl.tilemap.range(0, CLASSIC_TILEMAP_BYTES)?),
-                    (sl.scene_user_gva, sl.scene_user_fw.pages.as_slice()),
-                ] {
-                    Self::map_within(&mut g.pt, span, base_va, pages)?;
-                }
-                if let Some(ref ct_meta) = sl.ct_meta {
-                    /* Keep ct_meta GPU-uncached: prepare_ct_meta() zeroes it from CPU via WC. */
-                    Self::map_within(&mut g.pt, span, sl.ct_meta_gva, ct_meta.pages())?;
-                }
+                Self::map_classic_slot(&mut g.pt, sl, span)?;
             }
             if let Some(ref ct) = rp.ct {
                 Self::map_within_attr(
@@ -2890,7 +3420,7 @@ impl Vm {
                 return Err(ENOMEM);
             }
             let rp = st.pipe.pool.as_deref().ok_or(ENOMEM)?;
-            let rslot = (st.pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
+            let rslot = st.pipe.next_slot % rp.slots.len();
             let same_gen = rp.last_reset_gen.load(Ordering::Acquire) == fw.reset_generation();
             let busy = same_gen
                 && (!Self::classic_pass_slot_retired(&st.pipe, rslot)
@@ -2948,6 +3478,16 @@ impl Vm {
 
     pub(crate) fn drain_classic_render_timestamps(&self) {
         let slot = self.classic_render_pipe.lock().as_ref().map(|st| st.stamp_slot.clone());
+        if let Some(slot) = slot {
+            slot.drain_retired_timestamps();
+        }
+    }
+
+    pub(crate) fn drain_classic_render_timestamps_trylock(&self) {
+        let slot = self
+            .classic_render_pipe
+            .try_lock()
+            .and_then(|g| g.as_ref().map(|st| st.stamp_slot.clone()));
         if let Some(slot) = slot {
             slot.drain_retired_timestamps();
         }
@@ -3104,7 +3644,7 @@ impl Vm {
             None => (rp.uma_desc_fw.gpu_va, rp.uma_aux_fw.gpu_va, R_AUX_GVA),
         };
 
-        let sidx = rslot % CLASSIC_RENDER_SLOTS;
+        let sidx = rslot % rp.slots.len();
         let sl = &rp.slots[sidx];
         (
             ClassicRenderAcquire {
@@ -3136,50 +3676,23 @@ impl Vm {
         )
     }
 
-    fn create_classic_render_pool(
-        ddev: &AuroraDrmDevice<kernel::drm::Registered>, fw: &Arc<Firmware>,
-        spec: &'static ChipSpec, pair_id: u32, managers: &mut Option<ClassicRenderManagers>,
-    ) -> Result<KBox<ClassicRenderPool>> {
+    fn alloc_classic_render_slots(
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        fw: &Arc<Firmware>,
+        is_g15_abi: bool,
+        ct_meta_cap: usize,
+        from: usize,
+        to: usize,
+    ) -> Result<KVec<ClassicRenderPassSlot>> {
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
-
-        let is_g15_abi = spec.is_classic_g15();
-        let param_id = pair_id;
-
-        let (ct_meta_cap, charge) = ddev.registration_data_with(|reg| {
-            let cap = if is_g15_abi {
-                crate::cmd::classic_cluster_meta_capacity(reg.topo.num_clusters_total)
-            } else {
-                0
-            };
-            let extra = if cap > 0 {
-                CLASSIC_CT_BYTES + CLASSIC_RENDER_SLOTS * cap
-            } else {
-                0
-            };
-            (
-                cap,
-                gem::MemReservation::kernel(
-                    &reg.ledger,
-                    (CLASSIC_RENDER_POOL_BYTES + extra) as u64,
-                ),
-            )
-        });
-
         let dev = bound_dev.as_raw();
-        let pb_heap = PinnedPages::new(dev, PB_HEAP_BYTES)?;
-        let ct = if ct_meta_cap > 0 {
-            Some(PinnedPages::new(dev, CLASSIC_CT_BYTES)?)
-        } else {
-            None
-        };
-        let uma_pool = PinnedPages::new(dev, COMPUTE_POOL_BYTES)?;
-        let uma_state = PinnedPages::new(dev, COMPUTE_STATE_BYTES)?;
-        let uma_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
-
+        let slot_charge_bytes = (CLASSIC_PASS_SLOT_BYTES + ct_meta_cap) as u64;
         let mut slots: KVec<ClassicRenderPassSlot> =
-            KVec::with_capacity(CLASSIC_RENDER_SLOTS, GFP_KERNEL)?;
-
-        for s in 0..CLASSIC_RENDER_SLOTS {
+            KVec::with_capacity(to.saturating_sub(from), GFP_KERNEL)?;
+        for s in from..to {
+            let charge = ddev.registration_data_with(|reg| {
+                gem::MemReservation::kernel(&reg.ledger, slot_charge_bytes)
+            });
             let base = R_PASS_BASE_GVA + (s as u64) * R_PASS_STRIDE_GVA;
             let pre_gva = [base, base + 0x4000, base + 0x8000];
             let heap_gva = base + 0x10000;
@@ -3246,9 +3759,59 @@ impl Vm {
                     aux_gva,
                     ct_meta_gva,
                     ct_meta_bytes: ct_meta_cap,
+                    _charge: charge,
                 },
                 GFP_KERNEL,
             )?;
+        }
+        fw.sync_and_tlbi_fw();
+        Ok(slots)
+    }
+
+    fn create_classic_render_pool(
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>, fw: &Arc<Firmware>,
+        spec: &'static ChipSpec, pair_id: u32, initial_slots: usize,
+        managers: &mut Option<ClassicRenderManagers>,
+    ) -> Result<KBox<ClassicRenderPool>> {
+        let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
+
+        let is_g15_abi = spec.is_classic_g15();
+        let param_id = pair_id;
+
+        let (ct_meta_cap, charge) = ddev.registration_data_with(|reg| {
+            let cap = if is_g15_abi {
+                crate::cmd::classic_cluster_meta_capacity(reg.topo.num_clusters_total)
+            } else {
+                0
+            };
+            let extra = if cap > 0 { CLASSIC_CT_BYTES } else { 0 };
+            (
+                cap,
+                gem::MemReservation::kernel(
+                    &reg.ledger,
+                    (CLASSIC_RENDER_BASE_BYTES + extra) as u64,
+                ),
+            )
+        });
+
+        let dev = bound_dev.as_raw();
+        let pb_heap = PinnedPages::new(dev, PB_HEAP_BYTES)?;
+        let ct = if ct_meta_cap > 0 {
+            Some(PinnedPages::new(dev, CLASSIC_CT_BYTES)?)
+        } else {
+            None
+        };
+        let uma_pool = PinnedPages::new(dev, COMPUTE_POOL_BYTES)?;
+        let uma_state = PinnedPages::new(dev, COMPUTE_STATE_BYTES)?;
+        let uma_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
+
+        let mut slots: KVec<ClassicRenderPassSlot> =
+            KVec::with_capacity(CLASSIC_RENDER_SLOTS, GFP_KERNEL)?;
+        let initial = initial_slots.clamp(CLASSIC_RENDER_INITIAL_SLOTS, CLASSIC_RENDER_SLOTS);
+        let init_slots =
+            Self::alloc_classic_render_slots(ddev, fw, is_g15_abi, ct_meta_cap, 0, initial)?;
+        for sl in init_slots {
+            let _ = slots.push_within_capacity(sl);
         }
 
         let pool = KBox::<ClassicRenderPool>::new_uninit(GFP_KERNEL)?;
@@ -3283,6 +3846,7 @@ impl Vm {
             last_vm_id: AtomicU32::new(0),
             owner_vm_uid: AtomicU64::new(0),
             ct,
+            ct_meta_cap,
             ct_meta_dirty: [const { AtomicU64::new(0) }; CLASSIC_RENDER_SLOTS],
             slots,
             _charge: charge,
@@ -3472,6 +4036,33 @@ impl Vm {
         };
         drop(evicted);
         Ok(Some((chosen, off)))
+    }
+
+    /// Resolve backing GEM object byte spans covered by a render's attachment VA intervals so
+    /// same-VM aliases mapped at disjoint VAs still order (drm/asahi #5645).
+    pub(crate) fn attachment_objects(&self, ranges: &[(u64, u64)]) -> ObjectSpans {
+        let mut out = ObjectSpans::empty();
+        if ranges.is_empty() { return out; }
+        let mut g = self.inner.lock();
+        for &(va_start, va_end) in ranges {
+            if va_end <= va_start { continue; }
+            g.mappings.for_each_overlapping(va_start, va_end - va_start, |m_va, m| {
+                let Some(bo) = m._bo.as_ref() else { return; };
+                let ov_start = va_start.max(m_va);
+                let ov_end = va_end.min(m_va.saturating_add(m.size));
+                if ov_end <= ov_start { return; }
+                let (obj_start, obj_end) = if m.single_page {
+                    (m.bo_offset, m.bo_offset.saturating_add(PAGE_SIZE as u64))
+                } else {
+                    (
+                        m.bo_offset.saturating_add(ov_start - m_va),
+                        m.bo_offset.saturating_add(ov_end - m_va),
+                    )
+                };
+                out.push(bo.as_raw() as usize, obj_start, obj_end);
+            });
+        }
+        out
     }
 
     pub(crate) fn lookup_bo_at_va(&self, va: u64) -> Option<(ARef<AuroraBo>, usize)> {
