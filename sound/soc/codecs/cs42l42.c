@@ -582,6 +582,7 @@ static int cs42l42_set_jack(struct snd_soc_component *component, struct snd_soc_
 			snd_soc_jack_report(jk, SND_JACK_HEADPHONE, SND_JACK_HEADPHONE);
 			break;
 		default:
+			snd_soc_jack_report(jk, 0, SND_JACK_HEADSET);
 			break;
 		}
 	}
@@ -2417,6 +2418,7 @@ static void cs42l42_setup_hs_type_detect(struct cs42l42_private *cs42l42)
 {
 	unsigned int reg;
 
+	guard(mutex)(&cs42l42->irq_lock);
 	cs42l42->hs_type = CS42L42_PLUG_INVALID;
 
 	/*
@@ -2816,14 +2818,14 @@ void cs42l42_init_streams(struct cs42l42_private *cs42l42)
 }
 EXPORT_SYMBOL_NS_GPL(cs42l42_init_streams, "SND_SOC_CS42L42_CORE");
 
-int cs42l42_common_probe(struct cs42l42_private *cs42l42,
-			 const struct snd_soc_component_driver *component_drv,
-			 struct snd_soc_dai_driver *dai)
+int cs42l42_common_probe_hw(struct cs42l42_private *cs42l42)
 {
 	int ret, i;
 
 	dev_set_drvdata(cs42l42->dev, cs42l42);
 	mutex_init(&cs42l42->irq_lock);
+	cs42l42->hs_type = CS42L42_PLUG_INVALID;
+	cs42l42->plug_state = CS42L42_TS_UNPLUG;
 	cs42l42_init_streams(cs42l42);
 
 	BUILD_BUG_ON(ARRAY_SIZE(cs42l42_supply_names) != ARRAY_SIZE(cs42l42->supplies));
@@ -2893,16 +2895,7 @@ int cs42l42_common_probe(struct cs42l42_private *cs42l42,
 		}
 	}
 
-	/* Register codec now so it can EPROBE_DEFER */
-	ret = snd_soc_register_component(cs42l42->dev, component_drv, dai, 1);
-	if (ret < 0)
-		goto err;
-
 	return 0;
-
-err:
-	if (cs42l42->irq)
-		free_irq(cs42l42->irq, cs42l42);
 
 err_disable_noirq:
 	gpiod_set_value_cansleep(cs42l42->reset_gpio, 0);
@@ -2910,6 +2903,27 @@ err_disable_noreset:
 	regulator_bulk_disable(ARRAY_SIZE(cs42l42->supplies), cs42l42->supplies);
 
 	return ret;
+}
+EXPORT_SYMBOL_NS_GPL(cs42l42_common_probe_hw, "SND_SOC_CS42L42_CORE");
+
+int cs42l42_common_probe(struct cs42l42_private *cs42l42,
+			 const struct snd_soc_component_driver *component_drv,
+			 struct snd_soc_dai_driver *dai)
+{
+	int ret;
+
+	ret = cs42l42_common_probe_hw(cs42l42);
+	if (ret)
+		return ret;
+
+	/* Register codec now so it can EPROBE_DEFER */
+	ret = snd_soc_register_component(cs42l42->dev, component_drv, dai, 1);
+	if (ret < 0) {
+		cs42l42_common_remove(cs42l42);
+		return ret;
+	}
+
+	return 0;
 }
 EXPORT_SYMBOL_NS_GPL(cs42l42_common_probe, "SND_SOC_CS42L42_CORE");
 
@@ -2993,7 +3007,8 @@ int cs42l42_init(struct cs42l42_private *cs42l42)
 	 * Set init_done before unmasking interrupts so any triggered
 	 * immediately will be handled.
 	 */
-	cs42l42->init_done = true;
+	scoped_guard(mutex, &cs42l42->irq_lock)
+		cs42l42->init_done = true;
 
 	/* Mask/Unmask Interrupts */
 	cs42l42_set_interrupt_masks(cs42l42);

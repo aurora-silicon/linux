@@ -1227,6 +1227,177 @@ static void cs42l42_test_init_error_preserves_probe_resources(struct kunit *test
 	KUNIT_EXPECT_NULL(test, snd_soc_lookup_component(cs42l42->dev, NULL));
 }
 
+static void cs42l42_test_set_jack_before_init_unplugged(struct kunit *test)
+{
+	struct cs42l42_test_priv *priv = test->priv;
+	struct cs42l42_private *cs42l42 = &priv->cs42l42;
+	struct snd_soc_component *comp;
+	struct snd_soc_aux_dev *aux_dev;
+	struct snd_soc_card *card;
+	struct snd_soc_jack *jack;
+	struct device *card_dev;
+
+	cs42l42_test_setup_irq(test, priv);
+	cs42l42->devid = CS42L42_CHIP_ID;
+	cs42l42_test_probe_with_cleanup(test, priv, &cs42l42_soc_component);
+
+	KUNIT_EXPECT_EQ(test, cs42l42->hs_type, CS42L42_PLUG_INVALID);
+	KUNIT_EXPECT_EQ(test, cs42l42->plug_state, CS42L42_TS_UNPLUG);
+
+	comp = snd_soc_lookup_component(cs42l42->dev, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, comp);
+
+	card_dev = kunit_device_register(test, "cs42l42_test_jack_card");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, card_dev);
+
+	aux_dev = kunit_kzalloc(test, sizeof(*aux_dev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, aux_dev);
+	aux_dev->dlc.name = dev_name(cs42l42->dev);
+
+	card = kunit_kzalloc(test, sizeof(*card), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, card);
+	card->name = "cs42l42-jack-test";
+	card->dev = card_dev;
+	card->owner = THIS_MODULE;
+	card->aux_dev = aux_dev;
+	card->num_aux_devs = 1;
+
+	KUNIT_ASSERT_EQ(test, snd_soc_register_card(card), 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, cs42l42_test_unregister_card_action, card),
+			0);
+
+	jack = kunit_kzalloc(test, sizeof(*jack), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, jack);
+	KUNIT_ASSERT_EQ(test,
+			snd_soc_card_jack_new(card, "Headset", SND_JACK_HEADSET, jack),
+			0);
+
+	/*
+	 * Calling set_jack() before cs42l42_init() (e.g. SoundWire attach order)
+	 * must leave an empty jack unplugged instead of reporting SND_JACK_HEADSET.
+	 */
+	KUNIT_ASSERT_EQ(test, snd_soc_component_set_jack(comp, jack, NULL), 0);
+	KUNIT_EXPECT_EQ(test, jack->status, 0);
+
+	/* A stale reported headset status must also clear to unplugged. */
+	snd_soc_jack_report(jack, SND_JACK_HEADSET, SND_JACK_HEADSET);
+	KUNIT_ASSERT_EQ(test, jack->status, SND_JACK_HEADSET);
+	KUNIT_ASSERT_EQ(test, snd_soc_component_set_jack(comp, jack, NULL), 0);
+	KUNIT_EXPECT_EQ(test, jack->status, 0);
+}
+
+static void cs42l42_test_i2c_probe_inits_before_register(struct kunit *test)
+{
+	struct cs42l42_test_priv *priv = test->priv;
+	struct cs42l42_private *cs42l42 = &priv->cs42l42;
+	struct cs42l42_test_probe_cleanup *cleanup;
+	struct snd_soc_component *comp;
+	struct snd_soc_aux_dev *aux_dev;
+	struct snd_soc_card *card;
+	struct snd_soc_jack *jack;
+	struct device *card_dev;
+
+	cs42l42_test_setup_irq(test, priv);
+	cs42l42->devid = CS42L42_CHIP_ID;
+	priv->regs[CS42L42_DEVID_AB] = 0x42;
+	priv->regs[CS42L42_DEVID_CD] = 0xa4;
+	priv->regs[CS42L42_DEVID_E] = 0x20;
+	priv->regs[CS42L42_REVID] = 0xa1;
+	priv->regs[CS42L42_TSRS_PLUG_STATUS] = 0x00;
+
+	cleanup = kunit_kzalloc(test, sizeof(*cleanup), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cleanup);
+	cleanup->cs42l42 = cs42l42;
+
+	KUNIT_ASSERT_EQ(test, cs42l42_common_probe_hw(cs42l42), 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, cs42l42_test_probe_cleanup_action,
+						  cleanup),
+			0);
+
+	/* Hardware bring-up must initialize jack state without exposing ASoC yet. */
+	KUNIT_EXPECT_EQ(test, priv->irq_startup_count, 1);
+	KUNIT_EXPECT_EQ(test, cs42l42->hs_type, CS42L42_PLUG_INVALID);
+	KUNIT_EXPECT_EQ(test, cs42l42->plug_state, CS42L42_TS_UNPLUG);
+	KUNIT_EXPECT_NULL(test, snd_soc_lookup_component(cs42l42->dev, NULL));
+
+	/* Init completes before component registration. */
+	KUNIT_ASSERT_EQ(test, cs42l42_init(cs42l42), 0);
+	KUNIT_EXPECT_TRUE(test, cs42l42->init_done);
+	KUNIT_EXPECT_EQ(test, cs42l42->hs_type, CS42L42_PLUG_INVALID);
+	KUNIT_EXPECT_EQ(test, cs42l42->plug_state, CS42L42_TS_UNPLUG);
+	KUNIT_EXPECT_NULL(test, snd_soc_lookup_component(cs42l42->dev, NULL));
+
+	KUNIT_ASSERT_EQ(test,
+			snd_soc_register_component(cs42l42->dev, &cs42l42_soc_component,
+						   &cs42l42_dai, 1),
+			0);
+	comp = snd_soc_lookup_component(cs42l42->dev, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, comp);
+
+	card_dev = kunit_device_register(test, "cs42l42_test_i2c_card");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, card_dev);
+	aux_dev = kunit_kzalloc(test, sizeof(*aux_dev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, aux_dev);
+	aux_dev->dlc.name = dev_name(cs42l42->dev);
+
+	card = kunit_kzalloc(test, sizeof(*card), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, card);
+	card->name = "cs42l42-i2c-order-test";
+	card->dev = card_dev;
+	card->owner = THIS_MODULE;
+	card->aux_dev = aux_dev;
+	card->num_aux_devs = 1;
+
+	KUNIT_ASSERT_EQ(test, snd_soc_register_card(card), 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, cs42l42_test_unregister_card_action, card),
+			0);
+
+	jack = kunit_kzalloc(test, sizeof(*jack), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, jack);
+	KUNIT_ASSERT_EQ(test,
+			snd_soc_card_jack_new(card, "Headset", SND_JACK_HEADSET, jack),
+			0);
+	KUNIT_ASSERT_EQ(test, snd_soc_component_set_jack(comp, jack, NULL), 0);
+	KUNIT_EXPECT_EQ(test, jack->status, 0);
+
+	cs42l42_common_remove(cs42l42);
+	cleanup->removed = true;
+	KUNIT_EXPECT_EQ(test, priv->irq_shutdown_count, 1);
+	KUNIT_EXPECT_NULL(test, snd_soc_lookup_component(cs42l42->dev, NULL));
+}
+
+static void cs42l42_test_i2c_init_error_unwinds_without_component(struct kunit *test)
+{
+	struct cs42l42_test_priv *priv = test->priv;
+	struct cs42l42_private *cs42l42 = &priv->cs42l42;
+	struct cs42l42_test_probe_cleanup *cleanup;
+
+	cs42l42_test_setup_irq(test, priv);
+	cs42l42->devid = CS42L42_CHIP_ID;
+
+	cleanup = kunit_kzalloc(test, sizeof(*cleanup), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cleanup);
+	cleanup->cs42l42 = cs42l42;
+
+	KUNIT_ASSERT_EQ(test, cs42l42_common_probe_hw(cs42l42), 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, cs42l42_test_probe_cleanup_action,
+						  cleanup),
+			0);
+
+	KUNIT_EXPECT_EQ(test, cs42l42_init(cs42l42), -ENODEV);
+	KUNIT_EXPECT_FALSE(test, cs42l42->init_done);
+	KUNIT_EXPECT_NULL(test, snd_soc_lookup_component(cs42l42->dev, NULL));
+
+	cs42l42_common_remove(cs42l42);
+	cleanup->removed = true;
+	KUNIT_EXPECT_EQ(test, priv->irq_shutdown_count, 1);
+	KUNIT_EXPECT_NULL(test, snd_soc_lookup_component(cs42l42->dev, NULL));
+}
+
 static struct kunit_case cs42l42_test_cases[] = {
 	KUNIT_CASE_PARAM(cs42l42_test_unmute_below_d0_does_nothing,
 			 cs42l42_test_low_power_gen_params),
@@ -1247,6 +1418,9 @@ static struct kunit_case cs42l42_test_cases[] = {
 	KUNIT_CASE(cs42l42_test_unmute_no_pll),
 	KUNIT_CASE(cs42l42_test_common_remove_unregisters_component),
 	KUNIT_CASE(cs42l42_test_init_error_preserves_probe_resources),
+	KUNIT_CASE(cs42l42_test_set_jack_before_init_unplugged),
+	KUNIT_CASE(cs42l42_test_i2c_probe_inits_before_register),
+	KUNIT_CASE(cs42l42_test_i2c_init_error_unwinds_without_component),
 	{ } /* terminator */
 };
 
