@@ -10,6 +10,7 @@
 #include <linux/nvmem-provider.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/pm.h>
 #include <linux/spmi.h>
 #include <linux/regmap.h>
 
@@ -100,11 +101,16 @@ static int apple_spmi_nvmem_probe(struct spmi_device *sdev)
 	struct device_node *np = sdev->dev.of_node;
 	struct regmap *regmap;
 	struct nvmem_device *provider;
+	int ret;
 
 	/* Primary PMICs have a cell layout and platform consumers. */
 	if (of_device_is_compatible(np, "apple,maverick-pmic") &&
-	    of_property_read_bool(np, "read-only") && !of_get_child_count(np))
-		return apple_spmi_maverick_id_register(sdev);
+	    of_property_read_bool(np, "read-only") && !of_get_child_count(np)) {
+		ret = apple_spmi_maverick_id_register(sdev);
+		if (!ret)
+			device_enable_async_suspend(&sdev->dev);
+		return ret;
+	}
 
 	regmap = devm_regmap_init_spmi_ext(sdev, &apple_spmi_regmap_config);
 	if (IS_ERR(regmap))
@@ -119,10 +125,15 @@ static int apple_spmi_nvmem_probe(struct spmi_device *sdev)
 	    !of_device_is_compatible(sdev->dev.of_node, "apple,maverick-pmic") &&
 	    !of_device_is_compatible(sdev->dev.of_node, "apple,stowe-pmic") &&
 	    !of_device_is_compatible(sdev->dev.of_node, "apple,sera-pmic") &&
-	    !of_device_is_compatible(sdev->dev.of_node, "apple,woodcote-pmic"))
+	    !of_device_is_compatible(sdev->dev.of_node, "apple,woodcote-pmic")) {
+		device_enable_async_suspend(&sdev->dev);
 		return 0;
+	}
 
-	return devm_of_platform_populate(&sdev->dev);
+	ret = devm_of_platform_populate(&sdev->dev);
+	if (!ret)
+		device_enable_async_suspend(&sdev->dev);
+	return ret;
 }
 
 static const struct of_device_id apple_spmi_nvmem_id_table[] = {

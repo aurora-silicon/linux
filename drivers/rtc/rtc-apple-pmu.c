@@ -8,6 +8,7 @@
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/regmap.h>
 #include <linux/rtc.h>
@@ -647,6 +648,7 @@ static int apple_pmu_rtc_probe(struct platform_device *pdev)
 		return error;
 	if (rtc->interrupt > 0)
 		enable_irq(rtc->interrupt);
+	device_enable_async_suspend(dev);
 	return 0;
 
 disable_wakeup:
