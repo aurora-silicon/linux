@@ -104,10 +104,14 @@ unsafe extern "C" fn read_qualified(snapshot: *const c_void, out: *mut Readout) 
     // SAFETY: C calls only while registration retains the snapshot Arc, and
     // supplies a writable, aligned output for this call.
     let snapshot = unsafe { &*snapshot.cast::<StatsSnapshot>() };
-    let view = snapshot
-        .qualified_reader
-        .as_ref()
-        .map_or_else(Readout::default, |reader| reader.read());
+    let reader = snapshot.qualified_reader.as_ref();
+    let mut view = reader.map_or_else(Readout::default, |reader| reader.read());
+    // Only the G17 reader qualifies these sensors. Other backends leave
+    // zeroes, which would register permanently unavailable hwmon files.
+    if !matches!(reader, Some(crate::stats::QualifiedReader::G17(_))) {
+        view.power_status = crate::g17::telemetry::UNSUPPORTED;
+        view.temp_status = crate::g17::telemetry::UNSUPPORTED;
+    }
     // SAFETY: As above; the C output is initialized in one locked read.
     unsafe { out.write(view) };
 }
