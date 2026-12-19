@@ -19,13 +19,15 @@ def extract_func(path, declaration):
 
 def mutate(parts, name):
     if name == "uc-fw-smem-instead-of-vram":
-        old = "\tstruct xe_tile *tile = gt_to_tile(uc_fw_to_gt(uc_fw));\n"
+        old = "\t\tmem_flags = XE_BO_FLAG_VRAM_IF_DGFX(tile);\n"
+        new = "\t\t(void)tile;\n"
         assert old in parts["uc_fw_init"]
-        parts["uc_fw_init"] = parts["uc_fw_init"].replace(old, "", 1)
-        old2 = "\t\t\t XE_BO_FLAG_VRAM_IF_DGFX(tile) | XE_BO_FLAG_GGTT |\n"
-        new2 = "\t\t\t XE_BO_FLAG_SYSTEM | XE_BO_FLAG_GGTT |\n"
-        assert old2 in parts["uc_fw_init"]
-        parts["uc_fw_init"] = parts["uc_fw_init"].replace(old2, new2, 1)
+        parts["uc_fw_init"] = parts["uc_fw_init"].replace(old, new, 1)
+    elif name == "uc-fw-gsc-vram-instead-of-smem":
+        old = "\tif (!IS_SRIOV_VF(xe) &&\n\t    (uc_fw->type == XE_UC_FW_TYPE_GUC ||\n\t     uc_fw->type == XE_UC_FW_TYPE_HUC))\n"
+        new = "\tif (!IS_SRIOV_VF(xe))\n"
+        assert old in parts["uc_fw_init"]
+        parts["uc_fw_init"] = parts["uc_fw_init"].replace(old, new, 1)
     elif name == "drop-uc-fw-post-copy-inval":
         old = "\tif (flags & XE_BO_FLAG_GGTT_INVALIDATE)\n\t\txe_tlb_inval_ggtt(&gt->tlb_inval);\n"
         new = ""
@@ -52,8 +54,13 @@ def mutate(parts, name):
         assert old in parts["tlb_inval"]
         parts["tlb_inval"] = parts["tlb_inval"].replace(old, new, 1)
     elif name == "drop-tlb-cr-poll":
-        old = "\t\t\txe_mmio_wait32(mmio, GUC_TLB_INV_CR,\n\t\t\t\t       GUC_TLB_INV_CR_INVALIDATE, 0,\n\t\t\t\t       5000, NULL, false);\n"
-        new = ""
+        old = "\t\t\terr = xe_mmio_wait32(mmio, GUC_TLB_INV_CR,\n\t\t\t\t\t     GUC_TLB_INV_CR_INVALIDATE, 0,\n\t\t\t\t\t     5000, NULL, false);\n"
+        new = "\t\t\terr = 0;\n"
+        assert old in parts["tlb_inval"]
+        parts["tlb_inval"] = parts["tlb_inval"].replace(old, new, 1)
+    elif name == "drop-tlb-timeout-warn":
+        old = "\t\txe_gt_WARN_ONCE(gt, err,\n\t\t\t\t\"Pre-GuC GGTT TLB invalidation timed out (%pe)\\n\",\n\t\t\t\tERR_PTR(err));\n"
+        new = "\t\t(void)err;\n"
         assert old in parts["tlb_inval"]
         parts["tlb_inval"] = parts["tlb_inval"].replace(old, new, 1)
     elif name == "drop-uc-init-guc-reset":
@@ -72,18 +79,28 @@ def mutate(parts, name):
         assert old in parts["guc_ads_init"]
         parts["guc_ads_init"] = parts["guc_ads_init"].replace(old, new, 1)
     elif name == "guc-ct-h2g-smem-instead-of-vram":
-        old = "\tbo = xe_managed_bo_create_pin_map(xe, tile, guc_h2g_size(),\n\t\t\t\t\t  XE_BO_FLAG_VRAM_IF_DGFX(tile) |\n"
-        new = "\tbo = xe_managed_bo_create_pin_map(xe, tile, guc_h2g_size(),\n\t\t\t\t\t  XE_BO_FLAG_SYSTEM |\n"
+        old = "\tu32 h2g_flags = IS_SRIOV_VF(xe) ? XE_BO_FLAG_SYSTEM :\n\t\t\tXE_BO_FLAG_VRAM_IF_DGFX(tile);\n"
+        new = "\tu32 h2g_flags = XE_BO_FLAG_SYSTEM;\n"
         assert old in parts["guc_ct_init"]
         parts["guc_ct_init"] = parts["guc_ct_init"].replace(old, new, 1)
-    elif name == "guc-ct-g2h-smem-instead-of-vram":
-        old = "\tbo = xe_managed_bo_create_pin_map(xe, tile, guc_g2h_size(),\n\t\t\t\t\t  XE_BO_FLAG_VRAM_IF_DGFX(tile) |\n"
-        new = "\tbo = xe_managed_bo_create_pin_map(xe, tile, guc_g2h_size(),\n\t\t\t\t\t  XE_BO_FLAG_SYSTEM |\n"
+    elif name == "guc-ct-g2h-vram-instead-of-smem":
+        old = "\tbo = xe_managed_bo_create_pin_map(xe, tile, guc_g2h_size(),\n\t\t\t\t\t  XE_BO_FLAG_SYSTEM |\n"
+        new = "\tbo = xe_managed_bo_create_pin_map(xe, tile, guc_g2h_size(),\n\t\t\t\t\t  XE_BO_FLAG_VRAM_IF_DGFX(tile) |\n"
+        assert old in parts["guc_ct_init"]
+        parts["guc_ct_init"] = parts["guc_ct_init"].replace(old, new, 1)
+    elif name == "drop-vf-smem-guard-ct":
+        old = "\tu32 h2g_flags = IS_SRIOV_VF(xe) ? XE_BO_FLAG_SYSTEM :\n\t\t\tXE_BO_FLAG_VRAM_IF_DGFX(tile);\n"
+        new = "\tu32 h2g_flags = XE_BO_FLAG_VRAM_IF_DGFX(tile);\n"
         assert old in parts["guc_ct_init"]
         parts["guc_ct_init"] = parts["guc_ct_init"].replace(old, new, 1)
     elif name == "guc-hwconfig-smem-instead-of-vram":
-        old = "\t\t\t\t\t  XE_BO_FLAG_VRAM_IF_DGFX(tile) |\n"
-        new = "\t\t\t\t\t  XE_BO_FLAG_SYSTEM |\n"
+        old = "\tu32 mem_flags = IS_SRIOV_VF(xe) ? XE_BO_FLAG_SYSTEM :\n\t\t\tXE_BO_FLAG_VRAM_IF_DGFX(tile);\n"
+        new = "\tu32 mem_flags = XE_BO_FLAG_SYSTEM;\n"
+        assert old in parts["guc_hwconfig_init"]
+        parts["guc_hwconfig_init"] = parts["guc_hwconfig_init"].replace(old, new, 1)
+    elif name == "drop-vf-smem-guard-hwconfig":
+        old = "\tu32 mem_flags = IS_SRIOV_VF(xe) ? XE_BO_FLAG_SYSTEM :\n\t\t\tXE_BO_FLAG_VRAM_IF_DGFX(tile);\n"
+        new = "\tu32 mem_flags = XE_BO_FLAG_VRAM_IF_DGFX(tile);\n"
         assert old in parts["guc_hwconfig_init"]
         parts["guc_hwconfig_init"] = parts["guc_hwconfig_init"].replace(old, new, 1)
     elif name == "drop-guc-upload-wmb":
@@ -100,18 +117,22 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--mutation", choices=(
         "uc-fw-smem-instead-of-vram",
+        "uc-fw-gsc-vram-instead-of-smem",
         "drop-uc-fw-post-copy-inval",
         "drop-reinit-vram-early-return",
         "drop-lmem-ready-wait",
         "drop-gt-early-mcr-defaults",
         "drop-tlb-fw-guard",
         "drop-tlb-cr-poll",
+        "drop-tlb-timeout-warn",
         "drop-uc-init-guc-reset",
         "guc-log-smem-instead-of-vram",
         "guc-ads-smem-instead-of-vram",
         "guc-ct-h2g-smem-instead-of-vram",
-        "guc-ct-g2h-smem-instead-of-vram",
+        "guc-ct-g2h-vram-instead-of-smem",
+        "drop-vf-smem-guard-ct",
         "guc-hwconfig-smem-instead-of-vram",
+        "drop-vf-smem-guard-hwconfig",
         "drop-guc-upload-wmb",
     ))
     args = parser.parse_args()

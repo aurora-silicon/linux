@@ -846,8 +846,10 @@ fail:
 
 int xe_uc_fw_init(struct xe_uc_fw *uc_fw)
 {
+	struct xe_device *xe = uc_fw_to_xe(uc_fw);
 	struct xe_tile *tile = gt_to_tile(uc_fw_to_gt(uc_fw));
 	const struct firmware *fw = NULL;
+	u32 mem_flags = XE_BO_FLAG_SYSTEM;
 	int err;
 
 	err = uc_fw_request(uc_fw, &fw);
@@ -858,8 +860,13 @@ int xe_uc_fw_init(struct xe_uc_fw *uc_fw)
 	if (!fw)
 		return 0;
 
+	if (!IS_SRIOV_VF(xe) &&
+	    (uc_fw->type == XE_UC_FW_TYPE_GUC ||
+	     uc_fw->type == XE_UC_FW_TYPE_HUC))
+		mem_flags = XE_BO_FLAG_VRAM_IF_DGFX(tile);
+
 	err = uc_fw_copy(uc_fw, fw->data, fw->size,
-			 XE_BO_FLAG_VRAM_IF_DGFX(tile) | XE_BO_FLAG_GGTT |
+			 mem_flags | XE_BO_FLAG_GGTT |
 			 XE_BO_FLAG_GGTT_INVALIDATE);
 
 	uc_fw_release(fw);

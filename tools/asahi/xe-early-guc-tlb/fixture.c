@@ -48,6 +48,9 @@ typedef uint64_t u64;
 #define roundup_pow_of_two(x) (x)
 
 #define XE_FW_GT BIT(0)
+#define XE_UC_FW_TYPE_GUC 0
+#define XE_UC_FW_TYPE_HUC 1
+#define XE_UC_FW_TYPE_GSC 2
 #define XE_UC_FIRMWARE_AVAILABLE 1
 #define XE_UC_FIRMWARE_ERROR 2
 
@@ -234,6 +237,12 @@ static inline void *gt_to_fw(struct xe_gt *gt) { return gt; }
 #define drm_err(drm, fmt, ...) ((void)0)
 #define drm_notice(drm, fmt, ...) ((void)0)
 #define xe_gt_err(gt, fmt, ...) ((void)0)
+#define xe_gt_WARN_ONCE(gt, cond, fmt, ...) \
+	do { \
+		(void)(gt); \
+		if (cond) \
+			record(EV_GT_WARN_ONCE, (u32)(cond), 0); \
+	} while (0)
 
 enum event_kind {
 	EV_CREATE_FROM_DATA = 1,
@@ -252,6 +261,7 @@ enum event_kind {
 	EV_GUC_WRITE_PARAMS,
 	EV_GUC_PREPARE_XFER,
 	EV_UC_FW_UPLOAD,
+	EV_GT_WARN_ONCE,
 };
 
 struct event {
@@ -488,7 +498,7 @@ static void test_uc_fw_init_dgfx_and_igpu(void)
 	struct xe_device xe = { .info.is_dgfx = true };
 	struct xe_tile tile = { .xe = &xe };
 	struct xe_gt gt = { .tile = &tile };
-	struct xe_uc_fw fw = { .gt = &gt, .path = "i915/dg2_guc_70.bin" };
+	struct xe_uc_fw fw = { .type = XE_UC_FW_TYPE_GUC, .gt = &gt, .path = "i915/dg2_guc_70.bin" };
 
 	reset_events();
 	assert(xe_uc_fw_init(&fw) == 0);
@@ -500,8 +510,36 @@ static void test_uc_fw_init_dgfx_and_igpu(void)
 	assert(events[1].kind == EV_DEVICE_WMB);
 	assert(events[2].kind == EV_TLB_INVAL_GGTT);
 
+	/* HuC firmware matches post-hwconfig VRAM placement on DGFX */
+	fw.type = XE_UC_FW_TYPE_HUC;
+	fw.bo = NULL;
+	reset_events();
+	assert(xe_uc_fw_init(&fw) == 0);
+	assert(fw.bo && fw.bo->is_vram);
+	assert((g_last_bo_flags & XE_BO_FLAG_VRAM0) != 0);
+
+	/* GSC firmware stays in system memory on DGFX */
+	fw.type = XE_UC_FW_TYPE_GSC;
+	fw.bo = NULL;
+	reset_events();
+	assert(xe_uc_fw_init(&fw) == 0);
+	assert(fw.bo && !fw.bo->is_vram);
+	assert((g_last_bo_flags & XE_BO_FLAG_SYSTEM) != 0);
+	assert((g_last_bo_flags & XE_BO_FLAG_VRAM0) == 0);
+
+	/* SR-IOV VF keeps system memory placement */
+	xe.info.is_vf = true;
+	fw.type = XE_UC_FW_TYPE_GUC;
+	fw.bo = NULL;
+	reset_events();
+	assert(xe_uc_fw_init(&fw) == 0);
+	assert(fw.bo && !fw.bo->is_vram);
+	assert((g_last_bo_flags & XE_BO_FLAG_SYSTEM) != 0);
+	xe.info.is_vf = false;
+
 	/* iGPU keeps system memory placement */
 	xe.info.is_dgfx = false;
+	fw.type = XE_UC_FW_TYPE_GUC;
 	fw.bo = NULL;
 	reset_events();
 	assert(xe_uc_fw_init(&fw) == 0);
@@ -590,11 +628,21 @@ static void test_send_tlb_inval_ggtt_polls_and_guards_fw(void)
 
 	/* DG2: writes GUC_TLB_INV_CR and polls for completion */
 	g_fw_domains = XE_FW_GT;
+	g_wait_ret = 0;
 	reset_events();
 	assert(send_tlb_inval_ggtt(&tlb, 1) == -ECANCELED);
 	assert(n_events == 2);
 	assert(events[0].kind == EV_MMIO_WRITE && events[0].a == GUC_TLB_INV_CR && events[0].b == GUC_TLB_INV_CR_INVALIDATE);
 	assert(events[1].kind == EV_MMIO_WAIT && events[1].a == GUC_TLB_INV_CR && events[1].b == GUC_TLB_INV_CR_INVALIDATE);
+
+	/* Timeout warns once */
+	g_wait_ret = -ETIMEDOUT;
+	reset_events();
+	assert(send_tlb_inval_ggtt(&tlb, 1) == -ECANCELED);
+	assert(n_events == 3);
+	assert(events[1].kind == EV_MMIO_WAIT);
+	assert(events[2].kind == EV_GT_WARN_ONCE && events[2].a == (u32)-ETIMEDOUT);
+	g_wait_ret = 0;
 
 	/* Xe2/PVC: writes DESC1 + DESC0 and polls DESC0_VALID */
 	xe.info.graphics_ver = 20;
@@ -672,15 +720,15 @@ static void test_guc_early_bos_vram_on_dgfx(void)
 	assert((guc.ads.bo->flags & XE_BO_FLAG_VRAM0) != 0);
 	assert((guc.ads.bo->flags & XE_BO_FLAG_SYSTEM) == 0);
 
-	/* GuC CT H2G and G2H BOs use VRAM on DGFX */
+	/* GuC CT H2G uses VRAM on DGFX while G2H stays in system memory */
 	reset_events();
 	assert(xe_guc_ct_init(&guc.ct) == 0);
 	assert(guc.ct.ctbs.h2g.bo && guc.ct.ctbs.h2g.bo->is_vram);
 	assert((guc.ct.ctbs.h2g.bo->flags & XE_BO_FLAG_VRAM0) != 0);
 	assert((guc.ct.ctbs.h2g.bo->flags & XE_BO_FLAG_SYSTEM) == 0);
-	assert(guc.ct.ctbs.g2h.bo && guc.ct.ctbs.g2h.bo->is_vram);
-	assert((guc.ct.ctbs.g2h.bo->flags & XE_BO_FLAG_VRAM0) != 0);
-	assert((guc.ct.ctbs.g2h.bo->flags & XE_BO_FLAG_SYSTEM) == 0);
+	assert(guc.ct.ctbs.g2h.bo && !guc.ct.ctbs.g2h.bo->is_vram);
+	assert((guc.ct.ctbs.g2h.bo->flags & XE_BO_FLAG_SYSTEM) != 0);
+	assert((guc.ct.ctbs.g2h.bo->flags & XE_BO_FLAG_VRAM0) == 0);
 
 	/* GuC hwconfig BO uses VRAM on DGFX */
 	reset_events();
@@ -688,6 +736,15 @@ static void test_guc_early_bos_vram_on_dgfx(void)
 	assert(guc.hwconfig.bo && guc.hwconfig.bo->is_vram);
 	assert((guc.hwconfig.bo->flags & XE_BO_FLAG_VRAM0) != 0);
 	assert((guc.hwconfig.bo->flags & XE_BO_FLAG_SYSTEM) == 0);
+
+	/* SR-IOV VF keeps CT and hwconfig BOs in system memory on DGFX */
+	xe.info.is_vf = true;
+	guc.ct.ctbs.h2g.bo = NULL;
+	guc.ct.ctbs.g2h.bo = NULL;
+	guc.hwconfig.bo = NULL;
+	assert(xe_guc_ct_init(&guc.ct) == 0 && !guc.ct.ctbs.h2g.bo->is_vram && !guc.ct.ctbs.g2h.bo->is_vram);
+	assert(xe_guc_hwconfig_init(&guc) == 0 && !guc.hwconfig.bo->is_vram);
+	xe.info.is_vf = false;
 
 	/* iGPU keeps system memory for all early GuC BOs */
 	xe.info.is_dgfx = false;
