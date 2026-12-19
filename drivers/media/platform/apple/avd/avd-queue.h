@@ -2,6 +2,7 @@
 #ifndef AVD_QUEUE_H_
 #define AVD_QUEUE_H_
 
+#include <linux/dma-fence.h>
 #include <linux/interrupt.h>
 #include <linux/types.h>
 #include <media/videobuf2-v4l2.h>
@@ -40,6 +41,7 @@ struct avd_frame {
 	struct avd_ctx *ctx;
 	struct vb2_v4l2_buffer *src;	/* OUTPUT, held until retire */
 	struct vb2_v4l2_buffer *dst;	/* CAPTURE, held until retire */
+	struct dma_fence *dst_fence;	/* implicit write fence on CAPTURE DMABUF */
 	u32 frame_num;			/* SPEC 5.2 +0x0c */
 
 	/* open backend: instruction program, DMA-visible, built by the codec */
@@ -78,6 +80,7 @@ struct avd_backend_ops {
 	int  (*probe)(struct avd_dev *avd);	/* apertures, fw source, version */
 	int  (*boot)(struct avd_dev *avd);	/* power-up: fw present/loaded, link up, ready */
 	void (*shutdown)(struct avd_dev *avd);
+	void (*quiesce)(struct avd_dev *avd);	/* teardown outside queue_mutex */
 	unsigned int (*max_inflight)(struct avd_dev *avd);
 	int  (*session_start)(struct avd_ctx *ctx);	/* apple: cmd 0; open: may be NULL */
 	void (*session_stop)(struct avd_ctx *ctx);	/* apple: cmd 2 */

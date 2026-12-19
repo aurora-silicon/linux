@@ -11,6 +11,7 @@
 #include <linux/workqueue.h>
 
 #include <drm/drm_device.h>
+#include <drm/drm_gem.h>
 #include <drm/drm_mm.h>
 
 #include <drm/ane_accel.h>
@@ -219,6 +220,24 @@ struct ane_device {
 	struct ane_stats_ring_entry *stats_slots;
 };
 
+/*
+ * A BO owns its IOVA range (mm, iova) from BO_INIT to its free, but its
+ * pages are in the DART only while @mapped: from the first SUBMIT that
+ * names it until a SUBMIT that does not (see ane_dart_confine()).
+ */
+struct ane_bo {
+	struct drm_gem_object base;
+	struct list_head node;
+	struct list_head mapped_node;
+	struct drm_mm_node *mm;
+	u32 npages;
+	struct page **pages;
+	dma_addr_t iova;
+	u64 job_seq;
+	int prot;
+	bool mapped;
+};
+
 struct ane_request {
 	int qid;
 	u32 nid;
@@ -257,6 +276,11 @@ static inline bool ane_tm_failure_recoverable(bool tm_retention,
 }
 
 #if IS_ENABLED(CONFIG_KUNIT)
+struct file_operations;
+
+extern const struct drm_gem_object_funcs ane_gem_object_funcs;
+extern const struct file_operations ane_drm_fops;
+
 u64 ane_bo_iova_size(u32 npages, unsigned int shift);
 int ane_bo_check_size(u64 size, u64 iova_span);
 struct page *ane_dart_alloc_scratch_page(void);
@@ -264,6 +288,7 @@ int ane_dart_scratch_slot(struct ane_device *ane, u64 iova, u64 size,
 			  struct drm_mm_node **host);
 int ane_submit_check_sizes(const struct drm_ane_submit *args, size_t cmd_size,
 			   size_t btsp_size);
+void ane_release_preserved_pages(struct page **pages, u32 npages);
 #endif
 
 /*

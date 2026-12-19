@@ -203,50 +203,50 @@ static void ane_hx_dma_bound_test(struct kunit *test)
 	/* 15 rows of 0x40, 127 planes of 0x400 and one 32-byte row: exactly 128 KiB. */
 	size = dma_task(text, 0, 0);
 	KUNIT_ASSERT_EQ(test, ane_h16_task_stream_validate(text, size, 1), 0);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 	size = dma_task(text, 0x40, 0);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	size = dma_task(text, 0, 0x20000);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	size = dma_task(text, 0, -0x70000);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	size = dma_task(text, -1, 0);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	/* A larger buffer takes the same offset. */
 	bound[7] = 0x40000;
 	size = dma_task(text, 0, 0x20000);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 
 	/* A slot the operation section does not bind. */
 	bound[7] = 0;
 	size = dma_task(text, 0, 0);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	bound[7] = 0x20000;
 
 	/* A base without relocation, or relocated on the custom BAR slot. */
 	put_unaligned_le32(0x4d10 / 4 | 1 << 15, dma_record(text, 5));
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	put_unaligned_le32(0x4d10 / 4 | 1 << 15 | BIT(29) | 4 << 23, dma_record(text, 5));
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	/* A relocated record that is not exactly the [lo, hi] pair. */
 	size = dma_task(text, 0, 0);
 	put_unaligned_le32(0x4d0c / 4 | 1 << 15 | BIT(29) | 6 << 23, dma_record(text, 5));
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	/* A scatter write of the hi word. */
 	size = dma_task(text, 0, 0);
 	put_unaligned_le32(BIT(31) | BIT(15) | 0x5108 / 4, dma_record(text, 6));
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	/* A relocation on a stride, and an unused header bit. */
 	size = dma_task(text, 0, 0);
 	put_unaligned_le32(0x4d18 / 4 | 1 << 15 | BIT(29) | 6 << 23, dma_record(text, 1));
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	put_unaligned_le32(0x4d18 / 4 | 1 << 15 | BIT(30), dma_record(text, 1));
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 
 	/* One byte more of plane stride crosses a line past the end. */
 	size = dma_task(text, 0, 0);
 	put_unaligned_le32(0x401, dma_record(text, 1) + 8);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	/* Rows, planes and depth slices whose sum wraps 64 bits to 32 bytes. */
 	size = dma_task(text, 0, 0);
 	put_unaligned_le32(0x80000001, dma_record(text, 0) + 8);
@@ -255,18 +255,18 @@ static void ane_hx_dma_bound_test(struct kunit *test)
 	put_unaligned_le32(U32_MAX, dma_record(text, 1) + 4);
 	put_unaligned_le32(U32_MAX, dma_record(text, 1) + 8);
 	put_unaligned_le32(0x80000000, dma_record(text, 1) + 12);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	/* A source 1 metadata address, which the bound does not model. */
 	size = dma_task(text, 0, 0);
 	put_unaligned_le32(0x4d40 / 4, dma_record(text, 2));
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	/* A wrap configuration beside the cache hint. */
 	size = dma_task(text, 0, 0);
 	put_unaligned_le32(0x4d08 / 4, dma_record(text, 2));
 	put_unaligned_le32(0x1ce, dma_record(text, 2) + 4);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	put_unaligned_le32(0xce, dma_record(text, 2) + 4);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 }
 
 /* Record headers: @n dense words from @addr, and a relocated [lo, hi] pair on @slot. */
@@ -352,22 +352,22 @@ static void ane_hx_dma_reset_test(struct kunit *test)
 
 	/* Both tasks complete and in range. */
 	size = dma_two(text, 7, 7, 0x400);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 	/*
 	 * Task N: geometry with no base; task N+1: the bases and the enable
 	 * alone, which enable source 1 with no size of its own.
 	 */
 	size = dma_two(text, DMA_GEOMETRY, DMA_BASES | DMA_ENABLE, 0x400);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	/* N+1 with larger planes and nothing enabled moves nothing: N's base does not reach it. */
 	size = dma_two(text, 7, DMA_GEOMETRY, 0x800);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 	/* ... but enabling source 1 there without its base is refused, */
 	size = dma_two(text, 7, DMA_GEOMETRY | DMA_ENABLE, 0x800);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	/* ... and so is its base with those planes. */
 	size = dma_two(text, 7, 7, 0x800);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 
 	/*
 	 * An L2-resident task: N+1 takes its input from L2 and writes only the
@@ -378,7 +378,7 @@ static void ane_hx_dma_reset_test(struct kunit *test)
 	put_unaligned_le32(1, text);
 	size = dma_append(text, 16, 7, 16, 0x400, 0, NULL, 0);
 	size = dma_append(text, size, 0, 0, 0, 0, dst_only, ARRAY_SIZE(dst_only));
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 
 	/*
 	 * A word left at its reset value after an earlier task set it: N reads
@@ -390,13 +390,13 @@ static void ane_hx_dma_reset_test(struct kunit *test)
 	put_unaligned_le32(1, text);
 	size = dma_append(text, 16, 7, 16, 0x400, 0, groups, ARRAY_SIZE(groups));
 	size = dma_append(text, size, 7, 16, 0x400, 0x20000, NULL, 0);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 	/* N+1 writing the two groups itself reaches 128 KiB past the source. */
 	memset(text, 0, 512);
 	put_unaligned_le32(1, text);
 	size = dma_append(text, 16, 7, 16, 0x400, 0, groups, ARRAY_SIZE(groups));
 	size = dma_append(text, size, 7, 16, 0x400, 0x20000, groups, ARRAY_SIZE(groups));
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 }
 
 /*
@@ -414,16 +414,16 @@ static void ane_hx_dma_rewrite_test(struct kunit *test)
 	memset(text, 0, 512);
 	put_unaligned_le32(1, text);
 	size = dma_append(text, 16, 7, 16, 0x400, 0, again, ARRAY_SIZE(again));
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 	memset(text, 0, 512);
 	put_unaligned_le32(1, text);
 	size = dma_append(text, 16, 7, 16, 0x400, 0x20000, again, ARRAY_SIZE(again));
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	again[0] = DMA_RELOC(0x4d10, 8);
 	memset(text, 0, 512);
 	put_unaligned_le32(1, text);
 	size = dma_append(text, 16, 7, 16, 0x400, 0, again, ARRAY_SIZE(again));
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 }
 
 /*
@@ -441,55 +441,55 @@ static void ane_hx_dma_strict_test(struct kunit *test)
 	size = dma_task(text, 0, 0);
 	put_unaligned_le32(0x5100 / 4, dma_record(text, 7));
 	put_unaligned_le32(0x1000021, dma_record(text, 7) + 4);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 	/* ... with a zero channel count, */
 	put_unaligned_le32(0, dma_record(text, 0) + 28);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	put_unaligned_le32(128, dma_record(text, 0) + 28);
 	/* ... and without its base: record 6 rewrites the destination strides instead. */
 	put_unaligned_le32(0x5110 / 4 | 1 << 15, dma_record(text, 6));
 	put_unaligned_le32(0x40, dma_record(text, 6) + 4);
 	put_unaligned_le32(0x400, dma_record(text, 6) + 8);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	/* A zero channel count on an enabled source. */
 	size = dma_task(text, 0, 0);
 	put_unaligned_le32(0, dma_record(text, 0) + 12);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	/*
 	 * A zero width on an enabled stream: the J775D's H17 stalled on one and
 	 * an M4 Pro ran one 256 wide, so it is not read as one.
 	 */
 	size = dma_task(text, 0, 0);
 	put_unaligned_le32(0, dma_record(text, 0) + 4);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	/* The destination's width matters once the destination is enabled. */
 	size = dma_task(text, 0, 0);
 	put_unaligned_le32(0, dma_record(text, 0) + 20);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 	put_unaligned_le32(0x5100 / 4, dma_record(text, 7));
 	put_unaligned_le32(0x1000021, dma_record(text, 7) + 4);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	put_unaligned_le32(16, dma_record(text, 0) + 20);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 	/* An output channel group of 6, then 5: common word 0x40 in place of the source format. */
 	size = dma_task(text, 0, 0);
 	put_unaligned_le32(0x40 / 4, dma_record(text, 2));
 	put_unaligned_le32(6, dma_record(text, 2) + 4);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	put_unaligned_le32(5, dma_record(text, 2) + 4);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 	/* A source format bit the compiler never sets. */
 	size = dma_task(text, 0, 0);
 	put_unaligned_le32(0x1002033, dma_record(text, 2) + 4);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	/* 0x44d0, and a cache DMA word the compiler never writes, in place of the source format. */
 	size = dma_task(text, 0, 0);
 	put_unaligned_le32(0x44d0 / 4, dma_record(text, 2));
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	put_unaligned_le32(0x590c / 4, dma_record(text, 2));
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	put_unaligned_le32(0x5904 / 4, dma_record(text, 2));
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 }
 
 /*
@@ -508,12 +508,12 @@ static void ane_hx_dma_align_test(struct kunit *test)
 	put_unaligned_le32(0, text + at + 8);
 	at += 12;
 	put_unaligned_le32((at - 16) / 4 << 16, text + 16);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, at, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, at, 9, bound, ~0ULL), -ENOEXEC);
 	bound[6] = 128;
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, at, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, at, 9, bound, ~0ULL), 0);
 	/* Offset 0x41: the line at 0x40 through the one at 0x80. */
 	put_unaligned_le32(0x41, text + 16 + 9 * 4 + 4);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, at, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, at, 9, bound, ~0ULL), -ENOEXEC);
 }
 
 /*
@@ -545,18 +545,18 @@ static void ane_hx_dma_kernel_test(struct kunit *test)
 #undef PUT
 	put_unaligned_le32((at - 16) / 4 << 16, text + 16);
 	KUNIT_ASSERT_EQ(test, ane_h16_task_stream_validate(text, at, 1), 0);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, at, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, at, 9, bound, ~0ULL), 0);
 	bound[8] = 0xfc0;
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, at, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, at, 9, bound, ~0ULL), -ENOEXEC);
 	/* 3 at 0x40 is the default 128-channel group, 2 a 64-channel one: four groups. */
 	bound[8] = 0x1000;
 	put_unaligned_le32(0x40 / 4, text + at);
 	put_unaligned_le32(2, text + at + 4);
 	put_unaligned_le32((at + 8 - 16) / 4 << 16, text + 16);
 	KUNIT_ASSERT_EQ(test, ane_h16_task_stream_validate(text, at + 8, 1), 0);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, at + 8, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, at + 8, 9, bound, ~0ULL), -ENOEXEC);
 	bound[8] = 0x2000;
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, at + 8, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, at + 8, 9, bound, ~0ULL), 0);
 }
 
 /*
@@ -615,27 +615,27 @@ static void ane_hx_dma_kernel_enable_test(struct kunit *test)
 
 	size = dma_kernel(text, 0x10041, true, 0x10000);
 	KUNIT_ASSERT_EQ(test, ane_h16_task_stream_validate(text, size, 1), 0);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 	size = dma_kernel(text, 0x10041, true, 0x40000);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	/* Enabled lanes without a base. */
 	size = dma_kernel(text, 0x10041, false, 0x10000);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	/* Idle lanes without a base fetch nothing; any other lane word enables the DMA. */
 	size = dma_kernel(text, 0x50020, false, 0x40000);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 	size = dma_kernel(text, 0x50022, false, 0x40000);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	size = dma_kernel(text, 0x50120, false, 0x40000);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	/* A base written beside idle lanes is still bounded. */
 	size = dma_kernel(text, 0x50020, true, 0x40000);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	/* Idle lanes that take the custom BAR value could become enabled lanes. */
 	size = dma_kernel(text, 0x50020, false, 0x10000);
 	put_unaligned_le32(get_unaligned_le32(text + size - 17 * 4) | BIT(29) | 4 << 23,
 			   text + size - 17 * 4);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 }
 
 /*
@@ -654,27 +654,27 @@ static void ane_hx_dma_kernel_count_test(struct kunit *test)
 	size = dma_kernel(text, 0x10041, true, 0x10000);
 	put_unaligned_le32(DMA_REC(0x5518, 1), text + 60);
 	put_unaligned_le32(0x1000, text + 64);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	put_unaligned_le32(DMA_REC(0x24, 1), text + 68);
 	put_unaligned_le32(2, text + 72);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 	/* No output channel count with an output channel group stride. */
 	size = dma_kernel(text, 0x10041, true, 0x10000);
 	put_unaligned_le32(0, text + 56);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	size = dma_kernel(text, 0x10041, true, 0);
 	put_unaligned_le32(0, text + 56);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 	/* A lane of size 0 at the end of the buffer, then one 0x5504 sizes. */
 	size = dma_kernel(text, 0x10041, true, 0);
 	put_unaligned_le32(0x20000, text + 80 + 15 * 4);
 	put_unaligned_le32(0, text + 144 + 15 * 4);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	put_unaligned_le32(DMA_REC(0x5504, 1), text + 60);
 	put_unaligned_le32(0x80, text + 64);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	put_unaligned_le32(0x1f000, text + 80 + 15 * 4);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 }
 
 /*
@@ -695,22 +695,22 @@ static void ane_hx_dma_count_test(struct kunit *test)
 
 	size = dma_task(text, 0, 0);
 	put_unaligned_le32(0x400, dma_record(text, 1) + 12);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	put_unaligned_le32(1, dma_record(text, 0) + 16);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 	put_unaligned_le32(2, dma_record(text, 0) + 16);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 
 	size = dma_one(text, 0x400, dst_depth, ARRAY_SIZE(dst_depth));
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	size = dma_one(text, 0x400, dst_depths, ARRAY_SIZE(dst_depths));
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 	size = dma_one(text, 0x400, src_group, ARRAY_SIZE(src_group));
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	size = dma_one(text, 0x400, dst_group, ARRAY_SIZE(dst_group));
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	size = dma_one(text, 0x400, src_groups, ARRAY_SIZE(src_groups));
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 }
 
 /*
@@ -726,13 +726,13 @@ static void ane_hx_dma_repeat_test(struct kunit *test)
 	size_t size;
 
 	size = dma_one(text, 0x400, plane, ARRAY_SIZE(plane));
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 	size = dma_one(text, 0x800, plane, ARRAY_SIZE(plane));
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 
 	size = dma_task(text, 0, 0);
 	put_unaligned_le32(0, dma_record(text, 7) + 4);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 }
 
 /*
@@ -805,17 +805,26 @@ static void ane_hx_dma_h15_test(struct kunit *test)
 		size = dma_h15(text, 0x40, extra);
 		KUNIT_ASSERT_EQ(test, ane_hx_task_stream_validate_hdr(text, size, 1, 1, 8,
 								      NULL, NULL), 0);
-		KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 8, bound), 0);
+		KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 8, bound, ~0ULL), 0);
+		KUNIT_EXPECT_EQ(test, ane_hx_task_stream_validate_hdr(text, size - 4, 1, 1, 8,
+								      NULL, NULL), -ENOEXEC);
+		/* Move the source to the extended linear descriptor's BAR 5. */
+		put_unaligned_le32(DMA_RELOC(0x4d10, 5), text + size - 10 * 4);
+		bound[5] = 0x20000;
+		KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 8, bound, ~0ULL), 0);
+		bound[5] = 0;
+		KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 8, bound, ~0ULL),
+				-ENOEXEC);
 		/* 15 rows of 0x1040 end past the source. */
 		size = dma_h15(text, 0x1040, extra);
 		KUNIT_ASSERT_EQ(test, ane_hx_task_stream_validate_hdr(text, size, 1, 1, 8,
 								      NULL, NULL), 0);
-		KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 8, bound),
+		KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 8, bound, ~0ULL),
 				-ENOEXEC);
 		if (extra)
 			break;
 	}
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 0, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 0, bound, ~0ULL), -ENOEXEC);
 
 	/* H15 LUT at offset 0x80 + size 0x80 fits in 0x100, fails in 0xc0. */
 	memset(text, 0, sizeof(text));
@@ -824,9 +833,9 @@ static void ane_hx_dma_h15_test(struct kunit *test)
 		put_unaligned_le32(lut_task[i], text + at);
 	put_unaligned_le32((at - 16) / 4 << 16, text + 16);
 	KUNIT_ASSERT_EQ(test, ane_hx_task_stream_validate_hdr(text, at, 1, 0, 8, NULL, NULL), 0);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, at, 8, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, at, 8, bound, ~0ULL), 0);
 	bound[1] = 0xc0;
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, at, 8, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, at, 8, bound, ~0ULL), -ENOEXEC);
 }
 
 /*
@@ -856,23 +865,23 @@ static void ane_hx_dma_channel_default_and_dst_dep_test(struct kunit *test)
 	put_unaligned_le32(1, text);
 	size = dma_append(text, 16, 0, 0, 0, 0, omitted_ch, ARRAY_SIZE(omitted_ch));
 	KUNIT_ASSERT_EQ(test, ane_h16_task_stream_validate(text, size, 1), 0);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 
 	/* One 64-byte line short of the 16-channel (2-plane) extent is refused. */
 	bound[6] = 0x4c0;
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	bound[6] = 0x500;
 	bound[7] = 0x4c0;
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	bound[7] = 0x500;
 
 	/* 0x5104 bits outside 30:24 are refused. */
 	put_unaligned_le32(0x24000000, text + 16 + 9 * 4 + (ARRAY_SIZE(omitted_ch) - 1) * 4);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), 0);
 	put_unaligned_le32(0x01000001, text + 16 + 9 * 4 + (ARRAY_SIZE(omitted_ch) - 1) * 4);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 	put_unaligned_le32(0x80000000, text + 16 + 9 * 4 + (ARRAY_SIZE(omitted_ch) - 1) * 4);
-	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound, ~0ULL), -ENOEXEC);
 }
 
 /* Copy H14 stream @words (@n words) and its slot sizes into @bound. */
@@ -926,7 +935,7 @@ static u32 *h14_find(u32 *text, size_t n, unsigned int task, u32 addr, bool head
 	h14_stream(test, name##_text, ARRAY_SIZE(name##_text), name##_slots, \
 		   ARRAY_SIZE(name##_slots), bound)
 #define H14_DMA(text, name, bound) \
-	ane_h14_task_stream_dma_validate(text, sizeof(name##_text), 8, bound)
+	ane_h14_task_stream_dma_validate(text, sizeof(name##_text), 8, bound, ~0ULL)
 
 /*
  * Our compiler's H14 mul, relu and 28-task MobileNetV1 ring streams pass the
@@ -947,7 +956,7 @@ static void ane_h14_dma_streams_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, H14_DMA(mul, h14_mul, bound), 0);
 	/* The H16 bound does not read an H14 image. */
 	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(mul, sizeof(h14_mul_text), 8,
-							      bound), -ENOEXEC);
+							      bound, ~0ULL), -ENOEXEC);
 
 	relu = H14_STREAM(test, h14_relu, bound);
 	KUNIT_ASSERT_NOT_NULL(test, relu);
@@ -1168,6 +1177,60 @@ static void ane_h14_dma_whole_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, H14_DMA(mul, h14_mul, bound), 0);
 }
 
+/*
+ * Destination tile DMA writes (0x5108 on H15/H16/H17, 0x1508 on H14) must
+ * target a slot marked writable in @writable_slots (output surface or __DATA
+ * scratch). Writes to an input or __KERN_0 slot are refused with -ENOEXEC,
+ * while reads (source 1/2, kernel, LUT) on read-only slots remain allowed.
+ */
+static void ane_hx_dma_direction_test(struct kunit *test)
+{
+	u64 bound[ANE_HX_DMA_SLOTS] = { [1] = 0x20000, [6] = 0x20000, [7] = 0x20000 };
+	u64 *h14_bound;
+	u8 text[256];
+	u32 *mul;
+	size_t size;
+
+	/* Slot 6 is input (read-only), slot 1 is __KERN_0 (read-only), slot 7 is output. */
+	size = dma_task(text, 0, 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_task_stream_validate(text, size, 1), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound,
+							      BIT_ULL(7)), 0);
+
+	/* Destination DMA targeting read-only input slot 6 is refused. */
+	put_unaligned_le32(DMA_RELOC(0x5108, 6), dma_record(text, 6));
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound,
+							      BIT_ULL(7)), -ENOEXEC);
+
+	/* Destination DMA targeting read-only __KERN_0 slot 1 is refused. */
+	put_unaligned_le32(DMA_RELOC(0x5108, 1), dma_record(text, 6));
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound,
+							      BIT_ULL(7)), -ENOEXEC);
+
+	/* Writing to slot 7 fails if slot 7 is not in writable_slots. */
+	put_unaligned_le32(DMA_RELOC(0x5108, 7), dma_record(text, 6));
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound,
+							      0), -ENOEXEC);
+	/* Writing to a scratch slot marked writable is accepted. */
+	put_unaligned_le32(DMA_RELOC(0x5108, 6), dma_record(text, 6));
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound,
+							      BIT_ULL(6) | BIT_ULL(7)), 0);
+
+	/* H14 destination DMA (0x1508) also enforces writable_slots. */
+	h14_bound = kunit_kcalloc(test, ANE_HX_DMA_SLOTS, sizeof(*h14_bound), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, h14_bound);
+	mul = H14_STREAM(test, h14_mul, h14_bound);
+	KUNIT_ASSERT_NOT_NULL(test, mul);
+	/* h14_mul writes to output slot 5 (inputs are slots 4 and 6). */
+	KUNIT_EXPECT_EQ(test, ane_h14_task_stream_dma_validate(mul, sizeof(h14_mul_text),
+							       8, h14_bound,
+							       BIT_ULL(5)), 0);
+	KUNIT_EXPECT_EQ(test, ane_h14_task_stream_dma_validate(mul, sizeof(h14_mul_text),
+							       8, h14_bound,
+							       BIT_ULL(4) | BIT_ULL(6)),
+			-ENOEXEC);
+}
+
 static struct kunit_case ane_h16_task_cases[] = {
 	KUNIT_CASE(ane_h16_prologue_test),
 	KUNIT_CASE(ane_h17_prologue_test),
@@ -1176,6 +1239,7 @@ static struct kunit_case ane_h16_task_cases[] = {
 	KUNIT_CASE(ane_h16_extra_header_test),
 	KUNIT_CASE(ane_h16_relocation_test),
 	KUNIT_CASE(ane_hx_dma_bound_test),
+	KUNIT_CASE(ane_hx_dma_direction_test),
 	KUNIT_CASE(ane_hx_dma_kernel_test),
 	KUNIT_CASE(ane_hx_dma_kernel_enable_test),
 	KUNIT_CASE(ane_hx_dma_kernel_count_test),

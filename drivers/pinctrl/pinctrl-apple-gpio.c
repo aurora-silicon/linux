@@ -489,7 +489,7 @@ static int apple_gpio_regmap_access(struct device *dev, unsigned int npins,
 static int apple_gpio_register(struct apple_gpio_pinctrl *pctl)
 {
 	struct gpio_irq_chip *girq = &pctl->gpio_chip.irq;
-	void **irq_data = NULL;
+	void **irq_data;
 	int ret;
 
 	pctl->gpio_chip.label = dev_name(pctl->dev);
@@ -510,19 +510,18 @@ static int apple_gpio_register(struct apple_gpio_pinctrl *pctl)
 		gpio_irq_chip_set_chip(girq, &apple_gpio_irqchip);
 		girq->parent_handler = apple_gpio_irq_handler;
 
-		girq->parents = kmalloc_array(girq->num_parents,
-					      sizeof(*girq->parents),
-					      GFP_KERNEL);
-		irq_data = kmalloc_objs(*irq_data, girq->num_parents);
-		if (!girq->parents || !irq_data) {
-			ret = -ENOMEM;
-			goto out_free_irq_data;
-		}
+		girq->parents = devm_kcalloc(pctl->dev, girq->num_parents,
+					     sizeof(*girq->parents),
+					     GFP_KERNEL);
+		irq_data = devm_kcalloc(pctl->dev, girq->num_parents,
+					sizeof(*irq_data), GFP_KERNEL);
+		if (!girq->parents || !irq_data)
+			return -ENOMEM;
 
 		for (i = 0; i < girq->num_parents; i++) {
 			ret = platform_get_irq(to_platform_device(pctl->dev), i);
 			if (ret < 0)
-				goto out_free_irq_data;
+				return ret;
 
 			girq->parents[i] = ret;
 			pctl->irqgrps[i].pctl = pctl;
@@ -536,13 +535,7 @@ static int apple_gpio_register(struct apple_gpio_pinctrl *pctl)
 		girq->handler = handle_level_irq;
 	}
 
-	ret = devm_gpiochip_add_data(pctl->dev, &pctl->gpio_chip, pctl);
-
-out_free_irq_data:
-	kfree(girq->parents);
-	kfree(irq_data);
-
-	return ret;
+	return devm_gpiochip_add_data(pctl->dev, &pctl->gpio_chip, pctl);
 }
 
 static int apple_gpio_pinctrl_probe(struct platform_device *pdev)
@@ -677,7 +670,12 @@ static int apple_gpio_pinctrl_probe(struct platform_device *pdev)
 					     "Failed to register function.");
 	}
 
-	return apple_gpio_register(pctl);
+	res = apple_gpio_register(pctl);
+	if (res)
+		return res;
+
+	device_enable_async_suspend(&pdev->dev);
+	return 0;
 }
 
 static const struct of_device_id apple_gpio_pinctrl_of_match[] = {
@@ -685,6 +683,7 @@ static const struct of_device_id apple_gpio_pinctrl_of_match[] = {
 	{ .compatible = "apple,t8132-pinctrl", .data = &apple_gpio_uncached_hw },
 	{ .compatible = "apple,t6050-pinctrl", .data = &apple_gpio_uncached_hw },
 	{ .compatible = "apple,t6030-pinctrl", .data = &apple_gpio_uncached_hw },
+	{ .compatible = "apple,t6031-pinctrl", .data = &apple_gpio_uncached_hw },
 	{ .compatible = "apple,t8103-pinctrl", },
 	{ .compatible = "apple,pinctrl", },
 	{ }
@@ -805,7 +804,18 @@ static struct platform_driver apple_gpio_pinctrl_driver = {
 	},
 	.probe = apple_gpio_pinctrl_probe,
 };
-module_platform_driver(apple_gpio_pinctrl_driver);
+
+static int __init apple_gpio_pinctrl_driver_init(void)
+{
+	return platform_driver_register(&apple_gpio_pinctrl_driver);
+}
+fs_initcall(apple_gpio_pinctrl_driver_init);
+
+static void __exit apple_gpio_pinctrl_driver_exit(void)
+{
+	platform_driver_unregister(&apple_gpio_pinctrl_driver);
+}
+module_exit(apple_gpio_pinctrl_driver_exit);
 
 MODULE_DESCRIPTION("Apple pinctrl/GPIO driver");
 MODULE_AUTHOR("Stan Skowronek <stan@corellium.com>");

@@ -114,12 +114,18 @@
 	status = "okay";
 };
 
-#include "t8142-j813-display.dtsi"
+#include "t8142-display.dtsi"
+
+/ {
+	aliases {
+		disp0-piodma = &disp0_piodma;
+	};
+};
 #include "t8142-j813-gpu.dtsi"
 #include "t8142-j813-peripherals.dtsi"
 #include "t8142-j813-j815.dtsi"
 #include "t8142-j813-usb.dtsi"
-#include "t8142-j813-avd.dtsi"
+#include "t8142-avd.dtsi"
 #include "t8142-j813-isp.dtsi"
 #include "t8142-j813-n1.dtsi"
 #include "t8142-j813-audio.dtsi"
@@ -168,6 +174,7 @@
 			compatible = "apple,t8142-centauri-control", "pci106b,1900";
 			reg = <0x10000 0x0 0x0 0x0 0x0>;
 			firmware-name = "apple/centauri/j813-ftab.bin";
+			wakeup-source;
 		};
 
 		n1_alpha: wifi@0,1 {
@@ -189,8 +196,6 @@
 &mtp_hid {
 	multi-touch {
 		firmware-name = "apple/tpmtfw-j813.bin";
-		/* Palm classes flicker onto fingers for single reports. */
-		apple,palm-debounce;
 		/* The same touch states and path IDs as the J815's pad. */
 		apple,touch-states;
 	};
@@ -262,104 +267,6 @@
 	gpio-reserved-ranges = <0 18>, <19 17>, <37 3>;
 };
 
-/*
- * ADT /arm-io/aon-ptd ptd_data_table: the battery record ("IFtb", layout 1,
- * slots 0x56-0x59) and package thermal power budget ("2PCR" / RCP2, layout 1,
- * slot 0xa8). Only its peek aperture is read.
- */
-&aon_ptd {
-	apple,battery-record = <0x49467462 1 0x56 4>;
-	apple,power-budget-record = <0x32504352 1 0xa8 1>;
-	status = "okay";
-};
-
-&pmp_report {
-	/*
-	 * AVE is soc-device record 18 (0x12), DVFS ordinal 8 -> SOC-DEV-DVFS
-	 * entry 0x3f (0x37 + 8). Its performance request votes the SOC rail
-	 * through the PMP's static PMC voter agent while encoding.
-	 */
-	pmp_report_ave: report@12 {
-		compatible = "apple,t8142-pmp-v2-report-entry",
-			     "apple,t8140-pmp-v2-report-entry";
-		reg = <0x12>;
-		label = "pmp-ave";
-		#power-domain-cells = <0>;
-		power-domains = <&ps_venc_sys>;
-		apple,dvfs = <0x3f 2>;
-	};
-
-	/*
-	 * MSR (scaler0) is soc-device record 20 (0x14), DVFS ordinal 10 ->
-	 * SOC-DEV-DVFS entry 0x41 (0x37 + 10). Its performance request votes
-	 * the SOC rail through the PMP's static PMC voter agent while scaling.
-	 */
-	pmp_report_msr: report@14 {
-		compatible = "apple,t8142-pmp-v2-report-entry",
-			     "apple,t8140-pmp-v2-report-entry";
-		reg = <0x14>;
-		label = "pmp-msr";
-		#power-domain-cells = <0>;
-		power-domains = <&ps_msr>;
-		apple,dvfs = <0x41 2>;
-	};
-
-	/*
-	 * Both JPEG engines share soc-device record 21 (0x15), DVFS ordinal 11
-	 * -> SOC-DEV-DVFS entry 0x42 (0x37 + 11).
-	 */
-	pmp_report_jpg: report@15 {
-		compatible = "apple,t8142-pmp-v2-report-entry",
-			     "apple,t8140-pmp-v2-report-entry";
-		reg = <0x15>;
-		label = "pmp-jpg";
-		#power-domain-cells = <0>;
-		power-domains = <&ps_jpg>;
-		apple,dvfs = <0x42 2>;
-	};
-
-	/*
-	 * ProRes (SCODEC) is soc-device record 22 (0x16), DVFS ordinal 12 ->
-	 * SOC-DEV-DVFS entry 0x43 (0x37 + 12).
-	 */
-	pmp_report_prores: report@16 {
-		compatible = "apple,t8142-pmp-v2-report-entry",
-			     "apple,t8140-pmp-v2-report-entry";
-		reg = <0x16>;
-		label = "pmp-prores";
-		#power-domain-cells = <0>;
-		power-domains = <&ps_scodec>;
-		apple,dvfs = <0x43 2>;
-	};
-};
-
-&ave {
-	power-domains = <&ps_venc_dma>, <&ps_venc_pipe4>,
-			<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>,
-			<&pmp_report_ave>;
-	power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
-};
-
-&scaler0 {
-	power-domains = <&ps_msr>, <&ps_msr_ase_core>, <&pmp_report_msr>;
-	power-domain-names = "msr", "ase", "perf";
-};
-
-&jpeg0 {
-	power-domains = <&ps_jpg>, <&pmp_report_jpg>;
-	power-domain-names = "core", "perf";
-};
-
-&jpeg1 {
-	power-domains = <&ps_jpg>, <&pmp_report_jpg>;
-	power-domain-names = "core", "perf";
-};
-
-&apr {
-	power-domains = <&ps_scodec>, <&pmp_report_prores>;
-	power-domain-names = "core", "perf";
-};
-
 /* The port controllers follow the sleep's command rules (tipd: woken first, read at intervals) */
 &hpm0 {
 	apple,sleep-ssps-rules;
@@ -376,6 +283,10 @@
 &hpm5 {
 	apple,sleep-ssps;
 	apple,sleep-ssps-rules;
+	interrupts = <63 IRQ_TYPE_EDGE_RISING>,
+		     <69 IRQ_TYPE_EDGE_RISING>,
+		     <71 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
 };
 
 &smc_hwmon {
@@ -413,7 +324,7 @@
 	thermal-zones {
 		cpu-e0-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 4>;	/* Te04 */
@@ -466,7 +377,7 @@
 
 		cpu-e1-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 5>;	/* Te08 */
@@ -519,7 +430,7 @@
 
 		cpu-e2-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 6>;	/* Te0C */
@@ -572,7 +483,7 @@
 
 		cpu-e3-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 7>;	/* Te0R */
@@ -625,7 +536,7 @@
 
 		cpu-p0-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 8>;	/* Tp00 */
@@ -678,7 +589,7 @@
 
 		cpu-p1-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 9>;	/* Tp04 */
@@ -731,7 +642,7 @@
 
 		cpu-p2-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 10>;	/* Tp0C */
@@ -784,7 +695,7 @@
 
 		cpu-p3-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 11>;	/* Tp0G */
@@ -837,7 +748,7 @@
 
 		cpu-p4-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 12>;	/* Tp0O */
@@ -890,7 +801,7 @@
 
 		cpu-p5-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 13>;	/* Tp0R */
@@ -943,7 +854,7 @@
 
 		cpu-p6-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 14>;	/* Tp0X */
@@ -996,7 +907,7 @@
 
 		cpu-p7-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 15>;	/* Tp0a */
@@ -1049,7 +960,7 @@
 
 		cpu-p8-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 16>;	/* Tp0p */
@@ -1102,7 +1013,7 @@
 
 		cpu-p9-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 17>;	/* Tp0u */
@@ -1155,7 +1066,7 @@
 
 		cpu-p10-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 18>;	/* Tp0y */
@@ -1208,7 +1119,7 @@
 
 		cpu-p11-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 19>;	/* Tp12 */
@@ -1261,7 +1172,7 @@
 
 		cpu-p12-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 20>;	/* Tp16 */
@@ -1314,7 +1225,7 @@
 
 		cpu-p13-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 21>;	/* Tp1E */

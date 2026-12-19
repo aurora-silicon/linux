@@ -112,8 +112,8 @@ struct avd_dev {
  const struct avd_variant *variant;
  const struct avd_backend_ops *backend; u64 fw_generation;
  struct avd_frame frames[AVD_MAX_FRAMES]; struct avd_buf *frame_fp[AVD_MAX_FRAMES];
- struct avd_ctx *deferred_ctx, *contexts, *compat_active; struct avd_frame *building;
- unsigned int inflight; u64 frame_seq; bool compat_held,stopping,faulted;
+ struct avd_ctx *deferred_ctx, *contexts, *compat_active, *compat_ctx; struct avd_frame *building;
+ unsigned int inflight; u64 frame_seq; bool compat_held,compat_pp_kicked,stopping,faulted;
  unsigned long rest_until,last_recover,storm_start; unsigned int storm_count;
  struct { const void *perf_ops; } pm;
  struct work_struct queue_work; int queue_lock,queue_mutex; void *dev,*m2m_dev;
@@ -155,7 +155,10 @@ struct vb2_queue { unsigned int type; struct avd_ctx *ctx; };
 #define V4L2_TYPE_IS_OUTPUT(type) ((type) == 1)
 static struct avd_ctx *vb2_get_drv_priv(struct vb2_queue *vq) { return vq->ctx; }
 static void v4l2_m2m_buf_copy_metadata(void *s,void *d) { (void)s;(void)d; }
-static void v4l2_ctrl_request_complete(void *r,void *h) { (void)r;(void)h; }
+static unsigned int req_completes;
+static void *last_req, *last_req_hdl;
+static void v4l2_ctrl_request_complete(void *r,void *h)
+{ if (!r) return; assert(h); req_completes++; last_req=r; last_req_hdl=h; }
 static int v4l2_ctrl_request_setup(void *r,void *h) { (void)r;(void)h; return 0; }
 static unsigned int avd_max_inflight(struct avd_dev *d) { (void)d; return capacity; }
 static bool avd_backend_is_apple(struct avd_dev *d) { (void)d; return false; }
@@ -164,6 +167,8 @@ static void pm_runtime_mark_last_busy(void *d) { (void)d; }
 static void pm_runtime_put_autosuspend(void *d) { (void)d; assert(pm_refs);pm_refs--; }
 static void avd_pm_queue_changed(struct avd_dev *d) { (void)d; }
 static void avd_frame_put_refs(struct avd_frame *f) { (void)f; }
+static void avd_frame_attach_dst_fence(struct avd_dev *d, struct avd_frame *f) { (void)d; (void)f; }
+static void avd_frame_signal_dst_fence(struct avd_frame *f, int status) { (void)f; (void)status; }
 static bool avd_dst_reuse_waits(struct avd_ctx *c, struct vb2_v4l2_buffer *b) { (void)c; (void)b; return false; }
 static unsigned int perf_starts,perf_idles;
 static const void *last_perf_stream;
@@ -310,10 +315,19 @@ int main(void) {
  m[0].src=&rejected_last;submit(&c[0]);
  assert(!running&&rejected_last.done&&rejected_dst.done&&!d.inflight);
  c[0].broken=false;prepare_result=0;
- /* PM failure and stopped-stream dispatch finish the current job once. */
- pm_error=-EIO;m[0].src=&src[6];m[0].dst=&dst[6];submit(&c[0]);assert(!running&&!d.inflight);
- pm_error=0;c[0].draining=true;m[0].src=&src[7];m[0].dst=&dst[7];submit(&c[0]);
- assert(!running&&src[7].done&&dst[7].done&&!d.inflight&&!pm_refs);
+ /* PM failure and stopped-stream dispatch finish the current job once and complete request controls. */
+ {
+  int req_pm = 0, req_drain = 0;
+  unsigned int reqs_before = req_completes;
+
+  src[6].vb2_buf.req_obj.req = &req_pm;
+  pm_error=-EIO;m[0].src=&src[6];m[0].dst=&dst[6];submit(&c[0]);
+  assert(!running&&!d.inflight&&req_completes==reqs_before+1&&last_req==&req_pm&&last_req_hdl==&c[0].ctrl_hdl);
+  src[7].vb2_buf.req_obj.req = &req_drain;
+  pm_error=0;c[0].draining=true;m[0].src=&src[7];m[0].dst=&dst[7];submit(&c[0]);
+  assert(!running&&src[7].done&&dst[7].done&&!d.inflight&&!pm_refs);
+  assert(req_completes==reqs_before+2&&last_req==&req_drain&&last_req_hdl==&c[0].ctrl_hdl);
+ }
  /* The native prepare failure path detaches and finishes a non-HOLD job. */
  static const struct avd_codec_frame_ops native_ops={.prepare=codec_prepare};
  static const struct format native_fmt={.frame_ops=&native_ops};
@@ -437,10 +451,26 @@ int main(void) {
   m[0].dst=NULL;
   d.pm.perf_ops=NULL;
  }
- /* A failed wake retires the decoder and never opens IRQs or posts a frame. */
- d.rest_until=jiffies;wake_error=-EIO;m[0].src=&src[19];m[0].dst=&dst[19];
- unsigned int old_sent=send_count;submit(&c[0]);assert(d.faulted&&irq_enables==1&&send_count==old_sent);
- avd_retire(&d);assert(!running&&!pm_refs&&src[19].done&&dst[19].done);
+ /* A failed wake retires the decoder, completes request controls once, and never posts a frame. */
+ {
+  int req_wake = 0, req_wake_native = 0;
+  struct vb2_v4l2_buffer native_wake_src = { .vb2_buf.req_obj.req = &req_wake_native }, native_wake_dst = {};
+  unsigned int reqs_before = req_completes;
+  unsigned int old_sent=send_count;
+
+  src[19].vb2_buf.req_obj.req = &req_wake;
+  d.rest_until=jiffies;wake_error=-EIO;m[0].src=&src[19];m[0].dst=&dst[19];
+  submit(&c[0]);assert(d.faulted&&irq_enables==1&&send_count==old_sent);
+  avd_retire(&d);assert(!running&&!pm_refs&&src[19].done&&dst[19].done);
+  assert(req_completes==reqs_before+1&&last_req==&req_wake&&last_req_hdl==&c[0].ctrl_hdl);
+
+  /* Native frame_ops codec completes request controls once in avd_retire(), not twice. */
+  d.faulted=false;d.rest_until=jiffies;c[1].coded_fmt_desc=&native_fmt;c[1].broken=false;
+  m[1].src=&native_wake_src;m[1].dst=&native_wake_dst;
+  submit(&c[1]);assert(d.faulted&&irq_enables==1&&send_count==old_sent);
+  avd_retire(&d);assert(!running&&!pm_refs&&native_wake_src.done&&native_wake_dst.done);
+  assert(req_completes==reqs_before+2&&last_req==&req_wake_native&&last_req_hdl==&c[1].ctrl_hdl);
+ }
  check_held_reset();
  puts("PASS: production dispatch/retire: rest/wake, final/held slices, two contexts, capacity retry, prepare/PM/abort errors, exactly-once job_finish");
 }

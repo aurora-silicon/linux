@@ -314,6 +314,11 @@ static const struct apple_soc_edac_hw t6031_event_hw = {
 	.event_log = true,
 };
 
+static const struct apple_soc_edac_hw t8103_event_hw = {
+	.num_irqs = 16,
+	.event_log = true,
+};
+
 static const struct apple_soc_edac_hw t8112_event_hw = {
 	.num_irqs = 16,
 	.event_log = true,
@@ -1015,6 +1020,7 @@ static int apple_soc_edac_probe(struct platform_device *pdev)
 			apple_soc_edac_irq_enable(&edac->irqs[i]);
 	}
 
+	device_enable_async_suspend(&pdev->dev);
 	dev_info(&pdev->dev, "monitoring %u error sources\n", requested);
 
 	return 0;
@@ -1073,6 +1079,7 @@ VISIBLE_IF_KUNIT const struct of_device_id apple_soc_edac_of_match[] = {
 	{ .compatible = "apple,t6030-event-log", .data = &t6030_event_hw },
 	{ .compatible = "apple,t6031-event-log", .data = &t6031_event_hw },
 	{ .compatible = "apple,t6041-event-log", .data = &t6041_event_hw },
+	{ .compatible = "apple,t8103-event-log", .data = &t8103_event_hw },
 	{ .compatible = "apple,t8112-event-log", .data = &t8112_event_hw },
 	{ .compatible = "apple,t8122-event-log", .data = &t8122_event_hw },
 	{ .compatible = "apple,t8132-event-log", .data = &t8132_event_hw },

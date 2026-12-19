@@ -203,6 +203,13 @@ impl platform::Driver for Driver<'_> {
         // after probe_g15 started firmware would return an unbound device.
         try_pin_init!(Driver {
             _driver: {
+                if !crate::driver::g15_plus_enabled() {
+                    dev_dbg!(
+                        pdev.as_ref(),
+                        "G15: skipping probe by generation policy\n"
+                    );
+                    return Err(ENODEV);
+                }
                 // Not EPROBE_DEFER: a deferred device stays listed in devices_deferred until the
                 // deferred-probe work runs, even after activate()'s probe fails for good. Activation
                 // reprobes every unbound device; a device added later sees MODULE_READY set.
@@ -244,6 +251,9 @@ static MODULE_READY: AtomicBool = AtomicBool::new(false);
 /// No fallible module initialization may follow this call.
 pub(crate) fn activate() {
     MODULE_READY.store(true, Ordering::Release);
+    if !crate::driver::g15_plus_enabled() {
+        return;
+    }
     // SAFETY: The helper only reads the device tree.
     unsafe { boot::glue::asahi_g15_report_loader_gpu() };
     // SAFETY: Both pinned platform registrations are fully initialized and remain owned
@@ -599,6 +609,25 @@ impl Firmware {
                 ..
             } = KBox::into_inner(firmware);
             return Err(orphan(session, objects, channels, init, events, e));
+        }
+        if cfg.platform == hw::Platform::DeviceTree {
+            // With a T6031-layout PMP report nothing else sets its AGX request, and without it
+            // memory stays at its idle floor. Set it after setup; -ENODEV means the DT has no such
+            // report, and any other failure leaves the GPU running without it.
+            // SAFETY: Plain C call; the session is retained until reboot, and the request with it.
+            let ret = unsafe { boot::glue::apple_pmp_report_t6031_gfx(true) };
+            if ret == 0 {
+                dev_info!(
+                    dev.as_ref(),
+                    "G15: PMP AGX request set (memory bandwidth scaling)\n"
+                );
+            } else if ret != ENODEV.to_errno() {
+                dev_warn!(
+                    dev.as_ref(),
+                    "G15: PMP AGX request failed ({}); bandwidth scaling unavailable\n",
+                    ret
+                );
+            }
         }
         Ok(firmware)
     }

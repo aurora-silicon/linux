@@ -146,6 +146,9 @@ def main():
         if args.control == 'drain':
             bodies['ipc_chan_handle'] = bodies['ipc_chan_handle'].replace(
                 'for (u32 i = 0; i < chan->num; i++)', 'while (1)')
+    if 'isp_append_meta(' in bodies.get('isp_submit_buffers', ''):
+        bodies = {'isp_append_meta': function(
+            (DRIVER / 'isp-v4l2.c').read_text(), 'isp_append_meta'), **bodies}
     if 'apple_isp_indicator_end(isp);' in bodies.get('apple_isp_stop_capture', ''):
         end_indicator = function((DRIVER / 'isp-cam.c').read_text(), 'apple_isp_indicator_end')
         bodies = {'apple_isp_indicator_end': end_indicator, **bodies}

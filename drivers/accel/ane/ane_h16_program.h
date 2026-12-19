@@ -267,50 +267,96 @@ struct ane_h16_session_ops {
 };
 
 /*
- * A program surface mapped into a process (ane_h16_session_export()). The
- * pages stay with the mapping: when the program is torn down, the surface
- * goes back to the session's spares only after the last mapping is gone,
- * so a later program, maybe of another process, never shares them.
+ * A program surface mapped into a process (ane_h16_session_export()), or a
+ * standalone session-scoped surface (ane_h16_session_surface_create()). The
+ * pages stay with the mapping: when the last holder drops its reference, the
+ * surface goes back to the session's spares, so a later program never shares
+ * them unintentionally.
  */
+struct dma_fence;
+
+#define ANE_H16_SURFACE_BYTES_MAX SZ_256M
+
 struct ane_h16_export {
 	refcount_t ref;
 	struct ane_h16_session *session;
+	/* Owning program for non-external exports; NULL for standalone surfaces. */
+	struct ane_h16_program *owner;
 	struct ane_fw_surface surface;
 	bool write;
-	/* The program gave the surface back; the last put returns it to the spares. */
+	/* Standalone surface created by SURFACE_CREATE rather than a program. */
+	bool external;
+	/* The owning program gave the surface back; the last put returns it to spares. */
 	bool released;
+	/* Protected by session->lock: currently owned by an active EXECUTE. */
+	bool busy;
+	/* Protected by session->lock: latest async job fence or chain touching this surface. */
+	struct dma_fence *last_fence;
+	u64 fence_seqno;
 	struct list_head node;
 };
 
+struct ane_h16_external_surface {
+	struct ane_h16_export *export;
+	bool writable;
+};
+
+#define ANE_H16_MAX_BANKS 8
+
+static_assert(ANE_H16_SURFACES_MAX <= 32);
+
+struct ane_h16_bank {
+	struct ane_fw_surface surfaces[ANE_H16_SURFACES_MAX];
+	struct ane_h16_resource resources[ANE_H16_SURFACES_MAX];
+	struct ane_h16_export *exports[ANE_H16_SURFACES_MAX];
+	struct ane_h16_execute_buffer exec_buffers[ANE_H16_SURFACES_MAX + 1];
+	/* Bit i set if surface i was bound from a read-only external fd. */
+	u32 ext_ro;
+};
+
 struct ane_h16_program {
-	struct ane_h16_hwx_snapshot snapshot;
-	/* Parsed again from the authenticated bytes, never the cached info. */
+	/* Parsed from the authenticated snapshot at LOAD, never cached metadata. */
 	struct ane_h16_hwx hwx;
 	struct ane_h16_load_plan plan;
 	struct ane_fw_surface regions[ANE_H16_REGIONS];
 	struct ane_fw_surface aux[ANE_H16_AUX_COUNT];
 	struct ane_h16_load_slot slots[ANE_H16_LOAD_SLOTS];
-	struct ane_h16_resource resources[ANE_H16_SURFACES];
-	struct ane_fw_surface *surfaces[ANE_H16_SURFACES];
+	struct ane_h16_resource resources[ANE_H16_SURFACES_MAX];
+	struct ane_fw_surface *surfaces[ANE_H16_SURFACES_MAX];
 	/* Mapped surfaces, by region; the program holds one reference each. */
 	struct ane_h16_export *exports[ANE_H16_REGIONS];
+	/* Region index in plan.regions[] for each surface 0..resource_count-1. */
+	u8 surface_region[ANE_H16_SURFACES_MAX];
+	/* Bit i set if bank-0 surface i was bound from a read-only external fd. */
+	u32 ext_ro;
+	/* Extra surface banks (1..bank_count-1); bank 0 lives in regions/resources. */
+	struct ane_h16_bank *extra_banks;
+	unsigned int bank_count;
 	struct ane_h16_custom_bar bars[ANE_H16_MAX_CUSTOM_BARS];
 	unsigned int bar_count;
 	unsigned int resource_count;
 	/* Per-surface buffer size from the generic section, sent in EXECUTE. */
-	u64 declared[ANE_H16_SURFACES];
+	u64 declared[ANE_H16_SURFACES_MAX];
 	/*
 	 * The __DATA scratch: a kernel-owned EXECUTE input that carries the
 	 * DRAM edges between tasks. Userspace never sees or fills it.
 	 */
 	struct ane_h16_execute_buffer scratch;
 	bool has_scratch;
+	/*
+	 * The EXECUTE buffer list, built once at LOAD before the program is
+	 * published: every surface in HWX order, then the scratch. Requests
+	 * send it as it is; only the key, UUID and queued flag vary.
+	 */
+	struct ane_h16_execute_buffer exec_buffers[ANE_H16_SURFACES_MAX + 1];
+	unsigned int exec_count;
 	struct ane_h16_session *session;
 	/* Session-local identity; firmware program IDs are reused after UNLOAD. */
 	u64 generation;
 	struct ane_h16_request_key key;
 	/* Owns the shared surfaces from copy-in through copy-out. */
 	bool executing;
+	unsigned int executing_banks;
 	bool created;
 	bool closed;
 	/* Torn down cleanly: its memory went back to the session's spares. */
@@ -324,6 +370,69 @@ struct ane_h16_program {
 	/* In the session's list of programs to replay after a cold boot. */
 	struct list_head node;
 };
+
+static inline unsigned int ane_h16_program_banks(const struct ane_h16_program *p)
+{
+	return p->bank_count ? p->bank_count : 1;
+}
+
+static inline struct ane_fw_surface *
+ane_h16_program_surface(struct ane_h16_program *p, unsigned int bank,
+			unsigned int index)
+{
+	if (index >= p->resource_count || bank >= ane_h16_program_banks(p))
+		return NULL;
+	if (!bank)
+		return p->surfaces[index];
+	if (!p->extra_banks)
+		return NULL;
+	return &p->extra_banks[bank - 1].surfaces[index];
+}
+
+static inline struct ane_h16_resource *
+ane_h16_program_resources(struct ane_h16_program *p, unsigned int bank)
+{
+	if (bank >= ane_h16_program_banks(p))
+		return NULL;
+	if (!bank)
+		return p->resources;
+	if (!p->extra_banks)
+		return NULL;
+	return p->extra_banks[bank - 1].resources;
+}
+
+static inline const struct ane_h16_execute_buffer *
+ane_h16_program_exec_buffers(const struct ane_h16_program *p, unsigned int bank)
+{
+	if (bank >= ane_h16_program_banks(p))
+		return NULL;
+	if (!bank)
+		return p->exec_buffers;
+	if (!p->extra_banks)
+		return NULL;
+	return p->extra_banks[bank - 1].exec_buffers;
+}
+
+static inline struct ane_h16_export *
+ane_h16_program_export(struct ane_h16_program *p, unsigned int bank,
+		       unsigned int index)
+{
+	if (!p || index >= p->resource_count || bank >= ane_h16_program_banks(p))
+		return NULL;
+	if (!bank) {
+		ptrdiff_t j;
+
+		if (!p->surfaces[index])
+			return NULL;
+		j = p->surfaces[index] - p->regions;
+		if (j < 0 || j >= ANE_H16_REGIONS)
+			return NULL;
+		return smp_load_acquire(&p->exports[j]);
+	}
+	if (!p->extra_banks)
+		return NULL;
+	return smp_load_acquire(&p->extra_banks[bank - 1].exports[index]);
+}
 
 /* The quiet time that ends serving the SHAREDMALLOC ring after UNLOAD. */
 #define ANE_H16_SETTLE_QUIET_NS (10ULL * 1000 * 1000)
@@ -435,11 +544,17 @@ struct ane_h16_session {
 	struct mutex *lock;
 	/* Active DRM accel node for early unplug from .remove() / unbind. */
 	void *accel;
+	/*
+	 * Optional hook set by the accel driver under lock to schedule a
+	 * coalesced wake when deferred exports accumulate while parked.
+	 */
+	void (*schedule_close_wake)(struct ane_h16_session *s);
 	/* Serializes LOAD allocations performed outside lock (load_lock -> lock). */
 	struct mutex load_lock;
 	/* Generation of the last loaded program, and of the last one executed. */
 	u64 generation;
 	u64 executed;
+	unsigned int executed_bank;
 	u32 dsid;
 	int error;
 	/* All admission, transport and completion state is under lock. */
@@ -499,6 +614,12 @@ struct ane_h16_session {
 	/* Exports whose last mapping is gone, returned by export_work. */
 	spinlock_t export_lock;
 	struct list_head exports_done;
+	/*
+	 * Protected by lock: released exports that overflowed spares[] while
+	 * unmapping was disallowed (parked, asleep, or quarantined); drained
+	 * once the session can unmap again.
+	 */
+	struct list_head deferred_exports;
 	struct work_struct export_work;
 	/*
 	 * Preallocated buffers for h16_execute() / h16_wait_report() (both
@@ -518,22 +639,55 @@ int ane_h16_session_init_parked(struct ane_h16_session *s,
 				const struct ane_h16_session_ops *ops, void *ctx,
 				u64 timeout_ns);
 int ane_h16_session_load(struct ane_h16_session *s,
-			 struct ane_h16_hwx_snapshot *snapshot,
+			 const struct ane_h16_hwx_snapshot *snapshot,
 			 const void *const aux[ANE_H16_AUX_COUNT],
 			 const size_t aux_size[ANE_H16_AUX_COUNT],
 			 struct ane_h16_program **program);
 /* Caller holds s->lock; drops s->lock around reclaim-capable allocations. */
 int ane_h16_session_load_unlocked(struct ane_h16_session *s,
-				  struct ane_h16_hwx_snapshot *snapshot,
+				  const struct ane_h16_hwx_snapshot *snapshot,
 				  const void *const aux[ANE_H16_AUX_COUNT],
 				  const size_t aux_size[ANE_H16_AUX_COUNT],
 				  struct ane_h16_program **program);
+int ane_h16_session_load_banks_unlocked(struct ane_h16_session *s,
+					const struct ane_h16_hwx_snapshot *snapshot,
+					const void *const aux[ANE_H16_AUX_COUNT],
+					const size_t aux_size[ANE_H16_AUX_COUNT],
+					unsigned int bank_count,
+					struct ane_h16_program **program);
+int ane_h16_session_load_external_unlocked(struct ane_h16_session *s,
+					   const struct ane_h16_hwx_snapshot *snapshot,
+					   const void *const aux[ANE_H16_AUX_COUNT],
+					   const size_t aux_size[ANE_H16_AUX_COUNT],
+					   unsigned int bank_count,
+					   const struct ane_h16_external_surface *ext,
+					   unsigned int ext_count,
+					   struct ane_h16_program **program);
+int ane_h16_session_surface_create(struct ane_h16_session *s, size_t size,
+				   bool write, struct ane_h16_export **out);
+int ane_h16_session_surface_create_unlocked(struct ane_h16_session *s, size_t size,
+					    bool write, struct ane_h16_export **out);
+#if IS_ENABLED(CONFIG_KUNIT)
+bool ane_h16_surface_has_headroom(u64 bytes);
+#endif
+void ane_h16_export_sync(struct ane_h16_export *e, bool for_device);
 /* Caller holds s->lock; acquire may drop it while waiting. */
 int ane_h16_session_acquire(struct ane_h16_session *s, struct ane_h16_program *p,
 			    bool nonblock);
+int ane_h16_session_acquire_bank(struct ane_h16_session *s,
+				 struct ane_h16_program *p,
+				 unsigned int bank, bool nonblock);
 int ane_h16_session_acquire_sync(struct ane_h16_session *s, struct ane_h16_program *p);
+int ane_h16_session_acquire_sync_bank(struct ane_h16_session *s,
+				      struct ane_h16_program *p,
+				      unsigned int bank);
 void ane_h16_session_release(struct ane_h16_session *s, struct ane_h16_program *p);
+void ane_h16_session_release_bank(struct ane_h16_session *s,
+				  struct ane_h16_program *p,
+				  unsigned int bank);
 int ane_h16_session_run(struct ane_h16_session *s, struct ane_h16_program *p);
+int ane_h16_session_run_bank(struct ane_h16_session *s,
+			     struct ane_h16_program *p, unsigned int bank);
 int ane_h16_session_execute(struct ane_h16_session *s, struct ane_h16_program *p);
 int ane_h16_session_close(struct ane_h16_session *s, struct ane_h16_program *p);
 void ane_h16_session_put(struct ane_h16_session *s, struct ane_h16_program *p);
@@ -542,6 +696,11 @@ int ane_h16_session_export(struct ane_h16_session *s, struct ane_h16_program *p,
 int ane_h16_session_export_with(struct ane_h16_session *s, struct ane_h16_program *p,
 				unsigned int index, struct ane_h16_export **prealloc,
 				struct ane_h16_export **out);
+int ane_h16_session_export_bank_with(struct ane_h16_session *s,
+				     struct ane_h16_program *p,
+				     unsigned int bank, unsigned int index,
+				     struct ane_h16_export **prealloc,
+				     struct ane_h16_export **out);
 void ane_h16_export_get(struct ane_h16_export *e);
 void ane_h16_export_put(struct ane_h16_export *e);
 void ane_h16_session_flush_exports(struct ane_h16_session *s);
@@ -582,6 +741,9 @@ int ane_h16_session_peer_irq_account(struct ane_h16_session *s, bool serviced);
 
 void ane_h16_session_sync(struct ane_h16_session *s, struct ane_h16_program *p,
 			  bool for_device);
+void ane_h16_session_sync_bank(struct ane_h16_session *s,
+			       struct ane_h16_program *p,
+			       unsigned int bank, bool for_device);
 void ane_h16_session_account(struct ane_h16_session *s, u64 lock_ns, u64 copy_in_ns,
 			     u64 copy_out_ns, u64 ioctl_ns);
 void ane_h16_session_stats(struct ane_h16_session *s, struct ane_h16_exec_stats *out,

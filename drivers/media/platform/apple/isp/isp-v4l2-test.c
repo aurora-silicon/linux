@@ -29,6 +29,27 @@ static struct apple_isp *isp_test_alloc(struct kunit *test)
 	return isp;
 }
 
+/* Exercise the memory checks on the actual REQBUFS path, before any QBUF. */
+static void isp_test_import_slots(struct kunit *test, struct vb2_queue *q)
+{
+	struct v4l2_requestbuffers req = {
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+		.memory = V4L2_MEMORY_DMABUF,
+		.count = 4,
+	};
+
+	KUNIT_EXPECT_EQ(test, vb2_reqbufs(q, &req), 0);
+	KUNIT_EXPECT_EQ(test, vb2_get_num_buffers(q), 4U);
+	KUNIT_EXPECT_TRUE(test, req.capabilities & V4L2_BUF_CAP_SUPPORTS_DMABUF);
+	KUNIT_EXPECT_TRUE(test, req.capabilities & V4L2_BUF_CAP_SUPPORTS_MMAP);
+	KUNIT_EXPECT_FALSE(test, req.capabilities & V4L2_BUF_CAP_SUPPORTS_USERPTR);
+
+	req.count = 0;
+	KUNIT_EXPECT_EQ(test, vb2_reqbufs(q, &req), 0);
+	KUNIT_EXPECT_EQ(test, vb2_get_num_buffers(q), 0U);
+	KUNIT_EXPECT_EQ(test, vb2_verify_memory_type(q, VB2_MEMORY_MMAP, q->type), 0);
+}
+
 /* The queue must initialise with the parameters the driver probes with. */
 static void isp_test_queue_init(struct kunit *test)
 {
@@ -41,6 +62,7 @@ static void isp_test_queue_init(struct kunit *test)
 	KUNIT_EXPECT_GE(test, isp->vbq.max_num_buffers, VB2_MAX_FRAME);
 	KUNIT_EXPECT_EQ(test, isp->vbq.type, V4L2_BUF_TYPE_VIDEO_CAPTURE);
 	KUNIT_EXPECT_FALSE(test, isp->vbq.is_multiplanar);
+	isp_test_import_slots(test, &isp->vbq);
 	vb2_queue_release(&isp->vbq);
 }
 
@@ -353,6 +375,123 @@ static void isp_test_imx958_last_lease_requeue(struct kunit *test)
 	}
 }
 
+static int isp_test_send_result;
+
+static int isp_test_buffer_send(struct apple_isp *isp, struct isp_channel *chan,
+				unsigned long timeout)
+{
+	unsigned int *calls = kunit_get_current_test()->priv;
+
+	(*calls)++;
+	return isp_test_send_result;
+}
+
+/* Check @n descriptors from @first: surfaces @idx[] of @surfs, in @pool. */
+static void isp_test_expect_meta(struct kunit *test,
+				 const struct isp_buflist_buffer *first,
+				 struct isp_surf **surfs, const unsigned int *idx,
+				 unsigned int n, u32 pool)
+{
+	for (unsigned int k = 0; k < n; k++) {
+		const struct isp_buflist_buffer *d = &first[k];
+
+		KUNIT_EXPECT_EQ(test, d->num_planes, 1U);
+		KUNIT_EXPECT_EQ(test, d->pool_type, pool);
+		KUNIT_EXPECT_EQ(test, d->iovas[0], surfs[idx[k]]->iova);
+		KUNIT_EXPECT_EQ(test, d->flags[0], 0x40000000U);
+		KUNIT_EXPECT_TRUE(test, surfs[idx[k]]->submitted);
+	}
+}
+
+/*
+ * Metadata surfaces go out once, in index order, each pool with its own type;
+ * the batch before the start holds no capture metadata and no frame.
+ */
+static void isp_test_submit_meta_pools(struct kunit *test)
+{
+	static const struct apple_isp_hw hw = { .capture_meta_size = 1 };
+	static const struct apple_isp_hw hw_nocap = { };
+	static const unsigned int meta_idx[] = { 0, 2, 3, 15 };
+	static const unsigned int cap_idx[] = { 1, 6, 7 };
+	struct apple_isp *isp = isp_test_alloc(test);
+	struct isp_format *fmt = isp_get_current_format(isp);
+	struct isp_buffer *buf = kunit_kzalloc(test, sizeof(*buf), GFP_KERNEL);
+	struct isp_buflist *bl;
+	unsigned int calls = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	isp->hw = &hw;
+	fmt->pixelformat = V4L2_PIX_FMT_NV12;
+	fmt->num_planes = 1;
+	INIT_LIST_HEAD(&isp->bufs_pending);
+	INIT_LIST_HEAD(&isp->bufs_submitted);
+	isp->cmd_virt = kunit_kzalloc(test, ISP_CMD_AREA_SIZE(ISP_CAPMETA_BUFFERS),
+				      GFP_KERNEL);
+	isp->chan_bh = kunit_kzalloc(test, sizeof(*isp->chan_bh), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->cmd_virt);
+	KUNIT_ASSERT_NOT_NULL(test, isp->chan_bh);
+	bl = isp->cmd_virt;
+	for (unsigned int i = 0; i < ISP_MAX_BUFFERS; i++) {
+		isp->meta_surfs[i] = kunit_kzalloc(test, sizeof(struct isp_surf), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, isp->meta_surfs[i]);
+		isp->meta_surfs[i]->iova = 0x1000000 + i * 0x10000;
+		isp->meta_surfs[i]->submitted = true;
+	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(meta_idx); i++)
+		isp->meta_surfs[meta_idx[i]]->submitted = false;
+	for (unsigned int i = 0; i < ISP_CAPMETA_BUFFERS; i++) {
+		isp->capmeta_surfs[i] = kunit_kzalloc(test, sizeof(struct isp_surf), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, isp->capmeta_surfs[i]);
+		isp->capmeta_surfs[i]->iova = 0x2000000 + i * 0x10000;
+		isp->capmeta_surfs[i]->submitted = true;
+	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(cap_idx); i++)
+		isp->capmeta_surfs[cap_idx[i]]->submitted = false;
+	buf->surfs[0].iova = 0x30000000;
+	list_add_tail(&buf->link, &isp->bufs_pending);
+	isp_test_send_result = 0;
+	test->priv = &calls;
+	kunit_activate_static_stub(test, ipc_chan_send, isp_test_buffer_send);
+
+	/* Before the start: frame metadata only. */
+	KUNIT_ASSERT_EQ(test, isp_submit_buffers(isp, true), 0);
+	KUNIT_EXPECT_EQ(test, calls, 1U);
+	KUNIT_ASSERT_EQ(test, bl->num_buffers, (u64)ARRAY_SIZE(meta_idx));
+	isp_test_expect_meta(test, bl->buffers, isp->meta_surfs, meta_idx,
+			     ARRAY_SIZE(meta_idx), 0);
+	for (unsigned int i = 0; i < ARRAY_SIZE(cap_idx); i++)
+		KUNIT_EXPECT_FALSE(test, isp->capmeta_surfs[cap_idx[i]]->submitted);
+	KUNIT_EXPECT_FALSE(test, list_empty(&isp->bufs_pending));
+	KUNIT_EXPECT_EQ(test, isp->chan_bh->req.arg1, (u64)ISP_IPC_BUFEXC_STAT_SIZE);
+
+	/* Then capture metadata, then the frame; frame metadata is not resent. */
+	isp_test_send_result = -ETIME;
+	KUNIT_EXPECT_EQ(test, isp_submit_buffers(isp, false), -ETIME);
+	KUNIT_EXPECT_EQ(test, calls, 2U);
+	KUNIT_ASSERT_EQ(test, bl->num_buffers, (u64)ARRAY_SIZE(cap_idx) + 1);
+	isp_test_expect_meta(test, bl->buffers, isp->capmeta_surfs, cap_idx,
+			     ARRAY_SIZE(cap_idx), ISP_BUFLIST_POOL_CAPTURE_META);
+	KUNIT_EXPECT_EQ(test, bl->buffers[ARRAY_SIZE(cap_idx)].iovas[0], 0x30000000ULL);
+	KUNIT_EXPECT_EQ(test, bl->buffers[ARRAY_SIZE(cap_idx)].pool_type,
+			(u32)CISP_POOL_TYPE_RENDERED);
+	KUNIT_EXPECT_TRUE(test, list_empty(&isp->bufs_pending));
+	/* A failed send keeps the ownership record: nothing is sent twice. */
+	isp_test_send_result = 0;
+	KUNIT_ASSERT_EQ(test, isp_submit_buffers(isp, false), 0);
+	KUNIT_EXPECT_EQ(test, bl->num_buffers, 0ULL);
+
+	/* Without capture metadata the batch before the start carries the frame. */
+	isp->hw = &hw_nocap;
+	isp->meta_surfs[5]->submitted = false;
+	list_move_tail(&buf->link, &isp->bufs_pending);
+	KUNIT_ASSERT_EQ(test, isp_submit_buffers(isp, true), 0);
+	KUNIT_ASSERT_EQ(test, bl->num_buffers, 2ULL);
+	KUNIT_EXPECT_EQ(test, bl->buffers[0].iovas[0], isp->meta_surfs[5]->iova);
+	KUNIT_EXPECT_EQ(test, bl->buffers[0].pool_type, 0U);
+	KUNIT_EXPECT_EQ(test, bl->buffers[1].iovas[0], 0x30000000ULL);
+	KUNIT_EXPECT_TRUE(test, list_empty(&isp->bufs_pending));
+}
+
 /* The exposure report is found through the section table, never past it. */
 static void isp_test_meta_exposure(struct kunit *test)
 {
@@ -630,6 +769,7 @@ static void isp_test_desk_view_queue(struct kunit *test)
 					     V4L2_PIX_FMT_NV12), 0);
 	KUNIT_ASSERT_EQ(test, isp_vb2_queue_init(isp), 0);
 	KUNIT_ASSERT_EQ(test, isp_vb2_init_queue(isp, &isp->desk_vbq), 0);
+	isp_test_import_slots(test, &isp->desk_vbq);
 
 	/* Desk queue uses its own 1920x1440 NV12 format without touching main. */
 	KUNIT_EXPECT_PTR_EQ(test, isp_get_queue_format(isp, &isp->vbq), main_fmt);
@@ -683,6 +823,7 @@ static struct kunit_case isp_v4l2_test_cases[] = {
 	KUNIT_CASE(isp_test_meta_exposure),
 	KUNIT_CASE(isp_test_exposure_control_gate),
 	KUNIT_CASE(isp_test_imx958_last_lease_requeue),
+	KUNIT_CASE(isp_test_submit_meta_pools),
 	KUNIT_CASE(isp_test_p010_report_defers_completion),
 	KUNIT_CASE(isp_test_p010_mode_selection),
 	KUNIT_CASE(isp_test_select_preset_large_dims),
