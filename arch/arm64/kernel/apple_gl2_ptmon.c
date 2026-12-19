@@ -15,6 +15,7 @@
 
 #define pr_fmt(fmt) "apple_gl2_ptmon: " fmt
 
+#include <linux/apple_gl2_dma.h>
 #include <linux/apple_gl2_ftpm.h>
 #include <linux/atomic.h>
 #include <linux/bitfield.h>
@@ -113,6 +114,14 @@ bool apple_gl2_ptmon_devmem_allowed(phys_addr_t pa)
 		if (pa >= start && (u64)(pa - start) < size)
 			return false;
 	}
+	/*
+	 * The monitor refuses any EL0-reachable mapping of a range it protects
+	 * (IOMMU and storage-controller registers, GPU page-table regions,
+	 * sealed CPU reset-vector registers), and a refused page-table write
+	 * panics. Refuse the mmap() here instead.
+	 */
+	if (apple_gl2_dma_mmio_is_mediated(pa & PAGE_MASK, PAGE_SIZE))
+		return false;
 	return true;
 }
 
