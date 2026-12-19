@@ -36,7 +36,7 @@ nv20_devinit_meminit(struct nvkm_devinit *init)
 	struct nvkm_device *device = subdev->device;
 	uint32_t mask = (device->chipset >= 0x25 ? 0x300 : 0x900);
 	uint32_t amount, off;
-	struct io_mapping *fb;
+	struct nvkm_fbmem *fb;
 
 	/* Map the framebuffer aperture */
 	fb = fbmem_init(device);
