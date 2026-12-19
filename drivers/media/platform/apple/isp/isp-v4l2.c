@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Copyright 2023 Eileen Yoon <eyn@gmx.com> */
 
+#include <kunit/static_stub.h>
 #include <linux/limits.h>
 #include <linux/math.h>
 #include <linux/module.h>
@@ -32,6 +33,17 @@
 #define ISP_STRIDE_ALIGNMENT 64
 
 static void isp_vb2_set_min_buffers(struct apple_isp *isp);
+static void apple_isp_stop_streaming(struct apple_isp *isp);
+
+static bool apple_isp_stream_broken(struct apple_isp *isp)
+{
+	struct vb2_queue *q = isp->active_vbq ?: &isp->vbq;
+
+	return READ_ONCE(isp->privacy_revoked) ||
+	       READ_ONCE(isp->ipc_error) ||
+	       isp->ipc_failed ||
+	       q->error;
+}
 
 /* Capture rates offered to userspace, in frames per second */
 static const unsigned int isp_frame_rates[] = { 30, 25, 24, 20, 15 };
@@ -557,7 +569,7 @@ static void isp_vb2_buf_queue(struct vb2_buffer *vb)
 			 * all is stopped here, before its leases are released.
 			 */
 			if (isp->ipc_failed) {
-				apple_isp_firmware_halt(isp);
+				apple_isp_stop_streaming(isp);
 				isp_vb2_release_buffers(isp,
 							VB2_BUF_STATE_ERROR);
 			}
@@ -575,6 +587,8 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 {
 	unsigned long flags;
 	int err;
+
+	KUNIT_STATIC_STUB_REDIRECT(apple_isp_start_streaming, isp);
 
 	/*
 	 * Admitted before the firmware gets any buffer: a refusal returns
@@ -649,15 +663,21 @@ stop_camera:
 	return err;
 }
 
+static void apple_isp_stop_streaming_hw(struct apple_isp *isp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_isp_stop_streaming_hw, isp);
+	apple_isp_stop_capture(isp);
+	apple_isp_stop_camera(isp);
+	apple_isp_capture_notify(isp);
+}
+
 static void apple_isp_stop_streaming(struct apple_isp *isp)
 {
 	/* Not running if restarting it after system sleep failed. */
 	if (!test_and_clear_bit(ISP_STATE_STREAMING, &isp->state))
 		return;
 
-	apple_isp_stop_capture(isp);
-	apple_isp_stop_camera(isp);
-	apple_isp_capture_notify(isp);
+	apple_isp_stop_streaming_hw(isp);
 }
 
 static int isp_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
@@ -721,16 +741,25 @@ int apple_isp_video_suspend(struct apple_isp *isp)
 
 	/* Keep outstanding identities until their return or the stop boundary. */
 	if (test_bit(ISP_STATE_STREAMING, &isp->state)) {
+		bool broken;
+
 		spin_lock_irqsave(&isp->buf_lock, flags);
-		set_bit(ISP_STATE_SLEEPING, &isp->state);
+		broken = apple_isp_stream_broken(isp);
+		if (!broken)
+			set_bit(ISP_STATE_SLEEPING, &isp->state);
 		spin_unlock_irqrestore(&isp->buf_lock, flags);
 
 		apple_isp_stop_streaming(isp);
 
-		/* Unreturned buffers can be resubmitted only after camera stop. */
-		spin_lock_irqsave(&isp->buf_lock, flags);
-		list_splice_init(&isp->bufs_submitted, &isp->bufs_pending);
-		spin_unlock_irqrestore(&isp->buf_lock, flags);
+		if (broken) {
+			isp_vb2_release_buffers(isp, VB2_BUF_STATE_ERROR);
+			vb2_queue_error(isp->active_vbq ?: &isp->vbq);
+		} else {
+			/* Unreturned buffers can be resubmitted only after camera stop. */
+			spin_lock_irqsave(&isp->buf_lock, flags);
+			list_splice_init(&isp->bufs_submitted, &isp->bufs_pending);
+			spin_unlock_irqrestore(&isp->buf_lock, flags);
+		}
 	}
 
 	mutex_unlock(&isp->video_lock);
@@ -745,13 +774,18 @@ int apple_isp_video_resume(struct apple_isp *isp)
 	mutex_lock(&isp->video_lock);
 
 	if (test_and_clear_bit(ISP_STATE_SLEEPING, &isp->state)) {
-		err = apple_isp_start_streaming(isp);
-		if (err) {
-			dev_err(isp->dev,
-				"failed to restart streaming after resume: %d\n",
-				err);
+		if (apple_isp_stream_broken(isp)) {
 			isp_vb2_release_buffers(isp, VB2_BUF_STATE_ERROR);
 			vb2_queue_error(isp->active_vbq ?: &isp->vbq);
+		} else {
+			err = apple_isp_start_streaming(isp);
+			if (err) {
+				dev_err(isp->dev,
+					"failed to restart streaming after resume: %d\n",
+					err);
+				isp_vb2_release_buffers(isp, VB2_BUF_STATE_ERROR);
+				vb2_queue_error(isp->active_vbq ?: &isp->vbq);
+			}
 		}
 	}
 
