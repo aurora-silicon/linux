@@ -30,8 +30,8 @@ FAMILY = (
 
 # The mini has a second name for the same tree. The laptops must retain
 # separate keyboard handoff profiles, including a bootable legacy tree.
-FW27 = {"j413", "j415", "j473", "j493"}
-MTP_PROFILES = {"j413", "j415", "j493"}
+MTP_PROFILES = {"j413", "j415", "j493", "j414s", "j416s", "j414c", "j416c"}
+FW27 = MTP_PROFILES | {"j473"}
 
 
 def check_profile(dt, path, board):
