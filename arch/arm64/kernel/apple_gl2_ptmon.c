@@ -350,6 +350,14 @@ struct apple_gl2_cpu_boot_ctx {
 static struct apple_gl2_cpu_boot_ctx ptmon_boot_ctx[GL2_PT_MAX_CPUS] __aligned(64);
 static struct gl2_pt_cpu_start_req ptmon_start_reqs[GL2_PT_MAX_CPUS] __aligned(64);
 static bool ptmon_start_req_prepared[GL2_PT_MAX_CPUS];
+/*
+ * One-way SCTLR_EL1 bits each CPU has cleared. The monitor latches them per
+ * CPU and refuses a start request that sets one again, but a start request
+ * is built from the registers of the CPU doing the bring-up, which may not
+ * have cleared the same bits (UCT is cleared only on a CPU whose cache type
+ * differs from the system-wide value).
+ */
+static u64 ptmon_sctlr_cleared[GL2_PT_MAX_CPUS];
 static struct apple_gl2_ptmon_sleep_stats ptmon_sleep_stats[GL2_PT_MAX_CPUS];
 
 #ifdef CONFIG_HOTPLUG_CPU
@@ -456,6 +464,8 @@ const char *apple_gl2_ptmon_op_name(u32 slot)
 		return "NVMMU_RESET_CTRL";
 	case GL2_PT_OP_SET_GUEST_VBAR:
 		return "SET_GUEST_VBAR";
+	case GL2_PT_OP_PRE_ADOPT_WRITE:
+		return "PRE_ADOPT_WRITE";
 	default:
 		return NULL;
 	}
@@ -1392,7 +1402,13 @@ static void ptmon_sctlr_clear_set(u64 clear, u64 set)
 		return;
 	}
 
-	apple_gl2_ptmon_call(GL2_PT_OP_SET_SCTLR, val, 0, 0, 0, 0);
+	if (apple_gl2_ptmon_call(GL2_PT_OP_SET_SCTLR, val, 0, 0, 0, 0).rc == 0) {
+		unsigned int cpu = raw_smp_processor_id();
+
+		if (cpu < GL2_PT_MAX_CPUS)
+			ptmon_sctlr_cleared[cpu] |= old & ~val &
+						    ptmon_sctlr_clr_only_mask;
+	}
 }
 
 static void ptmon_tcr_clear_set(u64 clear, u64 set)
@@ -1468,7 +1484,8 @@ static int ptmon_cpu_boot_prepare(unsigned int cpu,
 	req->kernel_root_pa = init->ttbr1 & (GENMASK_ULL(47, 14) | TTBRx_EL1_CnP);
 	req->tcr_el1 = (init->tcr & ~TCR_TG0_MASK) | TCR_TG0_16K | TCR_EPD0_MASK;
 	req->mair_el1 = init->mair;
-	req->sctlr_el1 = init->sctlr;
+	req->sctlr_el1 = init->sctlr & ~ptmon_sctlr_cleared[cpu];
+	ptmon_sctlr_cleared[cpu] |= ~req->sctlr_el1 & ptmon_sctlr_clr_only_mask;
 	req->vbar_el1 = init->vbar;
 	req->entry_va = (u64)apple_gl2_ptmon_secondary_entry;
 	req->context_arg = (u64)ctx;
@@ -2433,6 +2450,22 @@ static bool __init ptmon_dt_requests_full_mode(void)
 			panic("apple_gl2_ptmon: " fmt, ##__VA_ARGS__);	\
 	} while (0)
 
+/*
+ * EL2 control registers the monitor does not mediate can no longer be written
+ * once this CPU holds GXF_CONFIG_EL1.EN, and the other CPUs are armed before
+ * they run any kernel code. Do the capability setup that writes such a
+ * register now, on the boot CPU; the monitor records the result at ARM_CPU(0)
+ * and replays it on every CPU it brings up. The capability's own cpu_enable
+ * then finds the bit set and writes nothing.
+ */
+static void __ptmon_init ptmon_pre_arm_cpu_setup(void)
+{
+	preempt_disable();
+	if (this_cpu_has_cap(ARM64_WORKAROUND_PMUV3_IMPDEF_TRAPS))
+		cpu_enable_impdef_pmuv3_traps(NULL);
+	preempt_enable();
+}
+
 static void __ptmon_init ptmon_complete_activation(void)
 {
 	struct apple_gl2_ptmon_selfcheck pre_arm;
@@ -2441,6 +2474,7 @@ static void __ptmon_init ptmon_complete_activation(void)
 	int rc;
 
 	layout_flags = ptmon_compute_layout_flags();
+	ptmon_pre_arm_cpu_setup();
 
 	t0 = ktime_get_ns();
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_SET_LAYOUT, layout_flags, 0, 0, 0, 0);
