@@ -5507,7 +5507,7 @@ static void aurora_stage_a_sysfs_remove(struct device *dev, void *data)
 
 void aurora_shim_stage_a_sysfs_unregister(struct device *dev)
 {
-	/* Both optional files borrow firmware-owned state. Drain readers before shutdown. */
+	/* Optional sysfs files borrow firmware-owned state. Drain readers before shutdown. */
 	while (!devres_release(dev, aurora_stage_a_sysfs_remove, NULL, NULL))
 		;
 }
@@ -5545,14 +5545,14 @@ int aurora_shim_classic_vertex_clustering(void)
 	return READ_ONCE(classic_vertex_clustering);
 }
 
-static int aurora_sysfs_register(struct device *dev, void *ctx,
-				       aurora_stage_a_show_fn show,
-				       aurora_stage_a_store_fn store)
+static int aurora_sysfs_register(struct device *dev, const char *name,
+				 void *ctx, aurora_stage_a_show_fn show,
+				 aurora_stage_a_store_fn store)
 {
 	struct aurora_stage_a_sysfs *s;
 	int ret;
 
-	if (!dev || !ctx || !show)
+	if (!dev || !name || !ctx || !show)
 		return -EINVAL;
 	s = devres_alloc(aurora_stage_a_sysfs_remove, sizeof(*s), GFP_KERNEL);
 	if (!s)
@@ -5561,7 +5561,7 @@ static int aurora_sysfs_register(struct device *dev, void *ctx,
 	s->show = show;
 	s->store = store;
 	sysfs_attr_init(&s->attr.attr);
-	s->attr.attr.name = store ? "stage_a_restart" : "gpu_memory";
+	s->attr.attr.name = name;
 	s->attr.attr.mode = store ? 0600 : 0444;
 	s->attr.show = aurora_stage_a_attr_show;
 	s->attr.store = store ? aurora_stage_a_attr_store : NULL;
@@ -5578,13 +5578,20 @@ int aurora_shim_stage_a_sysfs_register(struct device *dev, void *ctx,
 				       aurora_stage_a_show_fn show,
 				       aurora_stage_a_store_fn store)
 {
-	return store ? aurora_sysfs_register(dev, ctx, show, store) : -EINVAL;
+	return store ? aurora_sysfs_register(dev, "stage_a_restart", ctx, show,
+					     store) : -EINVAL;
 }
 
 int aurora_shim_memory_sysfs_register(struct device *dev, void *ctx,
 				      aurora_stage_a_show_fn show)
 {
-	return aurora_sysfs_register(dev, ctx, show, NULL);
+	return aurora_sysfs_register(dev, "gpu_memory", ctx, show, NULL);
+}
+
+int aurora_shim_stats_sysfs_register(struct device *dev, void *ctx,
+				     aurora_stage_a_show_fn show)
+{
+	return aurora_sysfs_register(dev, "agx_stats", ctx, show, NULL);
 }
 
 bool aurora_shim_dma_resv_trylock(struct dma_resv *resv)

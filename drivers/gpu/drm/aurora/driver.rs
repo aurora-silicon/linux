@@ -343,6 +343,23 @@ unsafe extern "C" fn memory_sysfs_show(ctx: *mut c_void, buf: *mut u8, cap: usiz
     w.pos as isize
 }
 
+/// # Safety
+///
+/// `ctx` must point to a live `Firmware` throughout the callback.
+/// `buf` must be writable for `cap` bytes with exclusive access.
+unsafe extern "C" fn stats_sysfs_show(ctx: *mut c_void, buf: *mut u8, cap: usize) -> isize {
+    if ctx.is_null() || buf.is_null() || cap == 0 {
+        return EINVAL.to_errno() as isize;
+    }
+    // SAFETY: `ctx` is `Arc::as_ptr(&fw)` and the devm sysfs attr is removed before `fw` drops.
+    let fw = unsafe { &*ctx.cast::<Firmware>() };
+    // SAFETY: sysfs passes a valid `PAGE_SIZE` writable buffer (`cap`).
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf, cap) };
+    let mut w = BufWriter { buf: slice, pos: 0 };
+    let _ = fw.agx_stats_snapshot().write(&mut w);
+    w.pos as isize
+}
+
 struct BufWriter<'a> {
     buf: &'a mut [u8],
     pos: usize,
@@ -791,6 +808,13 @@ impl platform::Driver for AuroraPlatformDriver {
                 ) {
                     dev_warn!(dev, "GPU memory accounting unavailable: {:?}\n", e);
                 }
+            }
+            if let Err(e) = crate::shim::stats_sysfs_register(
+                raw_dev,
+                Arc::as_ptr(&fw).cast::<c_void>().cast_mut(),
+                stats_sysfs_show,
+            ) {
+                dev_warn!(dev, "GPU telemetry sysfs unavailable: {:?}\n", e);
             }
             if fw.stage_a_available() {
                 if let Err(e) = crate::shim::stage_a_sysfs_register(

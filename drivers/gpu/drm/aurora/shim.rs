@@ -446,6 +446,9 @@ shim_result!(
     fn memory_sysfs_register => aurora_shim_memory_sysfs_register(
         dev: *mut bindings::device, ctx: *mut c_void, show: StageAShowFn,
     ): i32;
+    fn stats_sysfs_register => aurora_shim_stats_sysfs_register(
+        dev: *mut bindings::device, ctx: *mut c_void, show: StageAShowFn,
+    ): i32;
     fn stage_a_sysfs_register => aurora_shim_stage_a_sysfs_register(
         dev: *mut bindings::device, ctx: *mut c_void, show: StageAShowFn, store: StageAStoreFn,
     ): i32;
