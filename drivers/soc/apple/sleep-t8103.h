@@ -704,20 +704,28 @@ static void t8103_sleep_cpu_restore(u64 mpidr)
 }
 
 /*
- * void t8103_cpu_off(u64 cyc_ovrd, u64 acc_ovrd): a core's last instructions.
- * Turn the data cache off, walk all CLIDR_EL1 cache levels (with CCIDX geometry
- * decoding: dc cisw on L1, dc csw on shared L2+), turn off timers, write the
- * power-down controls, and execute WFI until power drops. Never returns.
+ * void t8103_cpu_off(u64 cyc_ovrd, u64 acc_ovrd, bool keep_dcache): a core's
+ * last instructions. Turn the data cache off, walk all CLIDR_EL1 cache levels
+ * (with CCIDX geometry decoding: dc cisw on L1, dc csw on shared L2+), turn off
+ * timers, write the power-down controls, and execute WFI until power drops.
+ * Never returns.
+ *
+ * With @keep_dcache the SCTLR_EL1 write is skipped: under the GL2 monitor the
+ * kernel cannot write SCTLR_EL1 itself, and the monitor's default sleep entry
+ * leaves the data cache on. Nothing below stores to memory, so the set/way
+ * walk still leaves no dirty line behind.
  */
 asm(
 "	.pushsection .text, \"ax\"\n"
 "	.type	t8103_cpu_off, %function\n"
 "t8103_cpu_off:\n"
 "	msr	daifset, #0xf\n"
+"	cbnz	x2, 0f\n"
 "	mrs	x3, sctlr_el1\n"
 "	bic	x3, x3, #(1 << 2)\n"
 "	msr	sctlr_el1, x3\n"
 "	isb\n"
+"0:\n"
 "	dsb	sy\n"
 "	mrs	x3, clidr_el1\n"
 "	mrs	x4, id_aa64mmfr2_el1\n"
@@ -784,7 +792,7 @@ asm(
 "	.size	t8103_cpu_off, . - t8103_cpu_off\n"
 "	.popsection\n"
 );
-void t8103_cpu_off(u64 cyc_ovrd, u64 acc_ovrd);
+void t8103_cpu_off(u64 cyc_ovrd, u64 acc_ovrd, bool keep_dcache);
 
 /*
  * The cores' PAC control registers (APCTL_EL1, APCTL_EL2) come back from the core reset of a
@@ -849,7 +857,7 @@ static void t8103_deep_wfi_arm(void)
 		t8103_clean_range_slc((unsigned long)task_stack_page(current),
 				      (unsigned long)task_stack_page(current) + THREAD_SIZE);
 	}
-	t8103_cpu_off(cyc, acc);
+	t8103_cpu_off(cyc, acc, apple_gl2_ptmon_active());
 	unreachable();
 }
 
