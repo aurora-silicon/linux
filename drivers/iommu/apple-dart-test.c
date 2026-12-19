@@ -1839,6 +1839,39 @@ static void apple_dart_test_prores_rpm_link(struct kunit *test)
 	pm_runtime_disable(other_dart->dev);
 }
 
+static void apple_dart_test_cio_owner(struct kunit *test)
+{
+	struct apple_dart *dart = apple_dart_test_t8110(test, "apple-dart-cio");
+	struct apple_dart_cio *state = NULL;
+	struct device *nhi, *other;
+
+	nhi = kunit_device_register(test, "apple-dart-nhi");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, nhi);
+	other = kunit_device_register(test, "apple-dart-other-nhi");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, other);
+
+	/* No clock protection, no ownership. */
+	KUNIT_EXPECT_EQ(test, apple_dart_cio_claim(nhi, dart, &state), -EOPNOTSUPP);
+	KUNIT_EXPECT_FALSE(test, apple_dart_cio_is_owner(nhi));
+
+	dart->cio = devm_kzalloc(dart->dev, sizeof(*dart->cio), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart->cio);
+	dart->cio->dart = dart;
+	KUNIT_ASSERT_EQ(test, apple_dart_cio_claim(nhi, dart, &state), 0);
+	KUNIT_EXPECT_PTR_EQ(test, state, dart->cio);
+	KUNIT_EXPECT_TRUE(test, apple_dart_cio_is_owner(nhi));
+	KUNIT_EXPECT_EQ(test, apple_dart_cio_claim(other, dart, &state), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, apple_dart_cio_is_owner(other));
+
+	/* Unplug drops the binding before the next NHI probes. */
+	kunit_device_unregister(test, nhi);
+	KUNIT_EXPECT_NULL(test, dart->cio->owner);
+	KUNIT_ASSERT_EQ(test, apple_dart_cio_claim(other, dart, &state), 0);
+	KUNIT_EXPECT_TRUE(test, apple_dart_cio_is_owner(other));
+	kunit_device_unregister(test, other);
+	pm_runtime_disable(dart->dev);
+}
+
 #if IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)
 #define APPLE_DART_TEST_PS_SLICE 42
 
@@ -4719,6 +4752,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_mtp_narrow_dapf_policy),
 	KUNIT_CASE(apple_dart_test_sleep_passthrough_balance),
 	KUNIT_CASE(apple_dart_test_sleep_passthrough_failure),
+	KUNIT_CASE(apple_dart_test_cio_owner),
 #if IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)
 	KUNIT_CASE(apple_dart_test_cio_release),
 	KUNIT_CASE(apple_dart_test_host_power_cycle),
