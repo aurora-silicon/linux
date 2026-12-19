@@ -847,6 +847,25 @@ mod tests {
     }
 
     #[test]
+    fn test_pt_downgrade_cached_range() {
+        let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
+        let va = 0x70_0000_0000u64;
+        let cached_pages = [0x4000_0000u64, 0x4000_4000];
+        let uncached_pages = [0x4000_8000u64, 0x4000_c000];
+        ok!(pt.map_fw_pages(va, &cached_pages, uat::PTE_GPU_CACHED_RW));
+        ok!(pt.map_fw_pages(va + 2 * 16384, &uncached_pages, uat::PTE_GPU_SHARED_RW));
+        eqs!(pt.downgrade_cached_range(va, 4 * 16384) => 2);
+        eqs!(
+            pt.lookup(va) => cached_pages[0] | uat::PTE_GPU_SHARED_RW,
+            pt.lookup(va + 16384) => cached_pages[1] | uat::PTE_GPU_SHARED_RW,
+            pt.lookup(va + 2 * 16384) => uncached_pages[0] | uat::PTE_GPU_SHARED_RW,
+            pt.downgrade_cached_range(va, 4 * 16384) => 0,
+            pt.unmap_range(va, 4 * 16384) => 4
+        );
+        free_pt(&mut pt);
+    }
+
+    #[test]
     fn test_vm_downgrade_cached_overlaps() {
         const PG: u64 = 0x4000;
         let (c_rw, c_ro) = (VM_RW | VM_CA, VM_RO | VM_CA);

@@ -366,8 +366,10 @@ pub(crate) const TIER3_DB_COMPUTE: u8 = 1 << 0;
 pub(crate) const TIER3_DB_FS: u8 = 1 << 1;
 pub(crate) const TIER3_DB_TA: u8 = 1 << 2;
 /// Initial and maximum TVB blocks held by one Tier 3 parameter buffer.
-const INITIAL_TVB_BLOCKS: u32 = 32;
-const MAX_TVB_BLOCKS: u32 = 512;
+/// 64 blocks (8 MiB) prevents TA/FS pipelining stalls across 4 concurrent 1080p
+/// geometry scenes before overflow stats trigger proactive growth.
+const INITIAL_TVB_BLOCKS: u32 = 64;
+const MAX_TVB_BLOCKS: u32 = 1024;
 
 /// Outcome of a non-blocking Tier 3 submission attempt.
 pub(crate) enum Tier3Submit {
@@ -1013,7 +1015,7 @@ impl Tier3RenderState {
         }
         for blk_idx in start_idx..self.allocated_blocks {
             let blk = self.tvb_blocks.get(blk_idx as usize).ok_or(EINVAL)?;
-            vm.map_internal_pages(Self::tvb_block_va(blk_idx), &blk.pages)?;
+            vm.map_internal_cached_pages(Self::tvb_block_va(blk_idx), &blk.pages)?;
         }
         if let Some((_, cnt)) = self.mapped_vms.iter_mut().find(|(u, _)| *u == uid) {
             *cnt = self.allocated_blocks;
@@ -1049,7 +1051,7 @@ impl Tier3RenderState {
             };
             let lower_va = Self::tvb_block_va(blk_idx);
             if let Some(ref vm) = self.active_render_vm {
-                if vm.map_internal_pages(lower_va, &blk.pages).is_err() {
+                if vm.map_internal_cached_pages(lower_va, &blk.pages).is_err() {
                     rollback(&mut self.tvb_blocks, &self.active_render_vm, mapped_end);
                     return false;
                 }
@@ -2752,9 +2754,24 @@ impl Tier3Runtime {
         if !prev_active_vm {
             s.render.active_render_vm = Some(vm.clone());
         }
-        if (t_out.min_tvb_blocks as u32) > s.render.allocated_blocks {
-            let extra = (t_out.min_tvb_blocks as u32) - s.render.allocated_blocks;
-            if !s.render.grow_blocks(&self.pool, extra, false) {
+        shim::dsb_ld();
+        let max_pages_used =
+            rd32_vol(s.render.pb.stats.cpu, v27_2_buffer::PB_STATS_MAX_PAGES_OFF) as usize;
+        let stats_want = v27_2_buffer::stats_target_blocks(
+            max_pages_used,
+            s.render.allocated_blocks as usize,
+            MAX_TVB_BLOCKS as usize,
+        )
+        .map_or(0, |w| w as u32);
+        let need_blocks = (t_out.min_tvb_blocks as u32).max(stats_want);
+        if need_blocks > s.render.allocated_blocks {
+            let extra = need_blocks - s.render.allocated_blocks;
+            if s.render.grow_blocks(&self.pool, extra, false) {
+                if stats_want > 0 {
+                    let _ = v27_2_buffer::init_pb_stats(slice_mut(&s.render.pb.stats));
+                    shim::dsb_sy();
+                }
+            } else if (t_out.min_tvb_blocks as u32) > s.render.allocated_blocks {
                 if !prev_active_vm {
                     s.render.active_render_vm = None;
                 }
@@ -3230,7 +3247,15 @@ impl Tier3Runtime {
                         }
                         let granted = {
                             let mut s = self.submit.lock();
-                            s.render.grow_blocks(&self.pool, 16, true)
+                            let add = (MAX_TVB_BLOCKS.saturating_sub(s.render.allocated_blocks))
+                                .min(64)
+                                .max(16);
+                            let ok = s.render.grow_blocks(&self.pool, add, true);
+                            if ok {
+                                let _ = v27_2_buffer::init_pb_stats(slice_mut(&s.render.pb.stats));
+                                shim::dsb_sy();
+                            }
+                            ok
                         };
                         let reply = req.reply(granted);
                         if self.send_devctl_record(&reply) == Err(EBUSY) {
