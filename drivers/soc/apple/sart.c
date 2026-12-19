@@ -793,7 +793,18 @@ static struct platform_driver apple_sart_driver = {
 	.probe = apple_sart_probe,
 	.shutdown = apple_sart_shutdown,
 };
-module_platform_driver(apple_sart_driver);
+
+static int __init apple_sart_driver_init(void)
+{
+	return platform_driver_register(&apple_sart_driver);
+}
+fs_initcall(apple_sart_driver_init);
+
+static void __exit apple_sart_driver_exit(void)
+{
+	platform_driver_unregister(&apple_sart_driver);
+}
+module_exit(apple_sart_driver_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Sven Peter <sven@svenpeter.dev>");

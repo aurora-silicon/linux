@@ -11727,7 +11727,17 @@ static struct platform_driver apple_dart_driver = {
 	.shutdown = apple_dart_shutdown,
 };
 
-module_platform_driver(apple_dart_driver);
+static int __init apple_dart_driver_init(void)
+{
+	return platform_driver_register(&apple_dart_driver);
+}
+fs_initcall(apple_dart_driver_init);
+
+static void __exit apple_dart_driver_exit(void)
+{
+	platform_driver_unregister(&apple_dart_driver);
+}
+module_exit(apple_dart_driver_exit);
 
 #if IS_ENABLED(CONFIG_KUNIT) && !defined(MODULE)
 static void apple_dart_fw_leaf_test(struct kunit *test)

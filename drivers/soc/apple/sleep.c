@@ -13156,7 +13156,12 @@ static struct platform_driver apple_sleep_driver = {
 	},
 	.probe = apple_sleep_probe,
 };
-builtin_platform_driver(apple_sleep_driver);
+
+static int __init apple_sleep_driver_init(void)
+{
+	return platform_driver_register(&apple_sleep_driver);
+}
+fs_initcall(apple_sleep_driver_init);
 
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP_KUNIT_TEST)
 #include "sleep-test.c"

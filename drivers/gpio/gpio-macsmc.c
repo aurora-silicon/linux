@@ -651,7 +651,18 @@ static struct platform_driver macsmc_gpio_driver = {
 	},
 	.probe = macsmc_gpio_probe,
 };
-module_platform_driver(macsmc_gpio_driver);
+
+static int __init macsmc_gpio_driver_init(void)
+{
+	return platform_driver_register(&macsmc_gpio_driver);
+}
+fs_initcall(macsmc_gpio_driver_init);
+
+static void __exit macsmc_gpio_driver_exit(void)
+{
+	platform_driver_unregister(&macsmc_gpio_driver);
+}
+module_exit(macsmc_gpio_driver_exit);
 
 MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");
 MODULE_LICENSE("Dual MIT/GPL");
