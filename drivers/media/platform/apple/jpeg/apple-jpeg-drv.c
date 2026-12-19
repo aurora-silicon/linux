@@ -1274,17 +1274,21 @@ static int aj_start_streaming(struct vb2_queue *q, unsigned int count)
 static void aj_stop_streaming(struct vb2_queue *q)
 {
 	struct apple_jpeg_ctx *ctx = vb2_get_drv_priv(q);
+	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
 	struct vb2_v4l2_buffer *vbuf;
+	unsigned long flags;
+	bool emit_eos = false;
 
 	for (;;) {
-		vbuf = V4L2_TYPE_IS_OUTPUT(q->type) ? v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx) :
-						      v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+		vbuf = V4L2_TYPE_IS_OUTPUT(q->type) ? v4l2_m2m_src_buf_remove(m2m) :
+						      v4l2_m2m_dst_buf_remove(m2m);
 		if (!vbuf)
 			break;
 		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
 	}
-	if (ctx->dec && ctx->cap_restart && !V4L2_TYPE_IS_OUTPUT(q->type)) {
-		struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
+	spin_lock_irqsave(&ctx->drain_lock, flags);
+	if (ctx->dec && ctx->cap_restart && !V4L2_TYPE_IS_OUTPUT(q->type) &&
+	    vb2_is_streaming(v4l2_m2m_get_src_vq(m2m))) {
 		struct vb2_v4l2_buffer *last = m2m->last_src_buf;
 		bool draining = m2m->is_draining, next_last = m2m->next_buf_last;
 
@@ -1297,17 +1301,31 @@ static void aj_stop_streaming(struct vb2_queue *q)
 		m2m->is_draining = draining;
 		m2m->last_src_buf = last;
 		m2m->next_buf_last = next_last;
+	} else if (V4L2_TYPE_IS_OUTPUT(q->type) &&
+		   !vb2_is_streaming(v4l2_m2m_get_dst_vq(m2m))) {
+		/*
+		 * Both queues are now stopped: drop any preserved drain state so
+		 * reusing the fd does not emit a spurious EOS on the next stream.
+		 */
+		v4l2_m2m_clear_state(m2m);
+		m2m->last_src_buf = NULL;
 	} else {
-		v4l2_m2m_update_stop_streaming_state(ctx->fh.m2m_ctx, q);
+		v4l2_m2m_update_stop_streaming_state(m2m, q);
 	}
 	/* A seek drops the JPEG that stalled; a CAPTURE restart ends the change. */
 	if (V4L2_TYPE_IS_OUTPUT(q->type)) {
+		if (ctx->stalled && ctx->change_last) {
+			ctx->change_last = false;
+			ctx->cap_restart = false;
+		}
 		ctx->stalled = false;
+		emit_eos = v4l2_m2m_has_stopped(m2m);
 	} else {
 		ctx->change_last = false;
 		ctx->cap_restart = false;
 	}
-	if (V4L2_TYPE_IS_OUTPUT(q->type) && v4l2_m2m_has_stopped(ctx->fh.m2m_ctx))
+	spin_unlock_irqrestore(&ctx->drain_lock, flags);
+	if (emit_eos)
 		v4l2_event_queue_fh(&ctx->fh, &aj_eos);
 }
 
@@ -1590,6 +1608,8 @@ static int aj_probe(struct platform_device *pdev)
 	mutex_init(&jpeg->recovery_lock);
 	init_waitqueue_head(&jpeg->idle_wait);
 	spin_lock_init(&jpeg->hw_lock);
+	spin_lock_init(&jpeg->dec_vdev.fh_lock);
+	INIT_LIST_HEAD(&jpeg->dec_vdev.fh_list);
 	INIT_DELAYED_WORK(&jpeg->watchdog, aj_watchdog);
 	platform_set_drvdata(pdev, jpeg);
 	ret = v4l2_device_register(dev, &jpeg->v4l2_dev);
@@ -1756,6 +1776,8 @@ struct apple_jpeg *aj_kunit_alloc_dev(struct device *dev,
 	mutex_init(&jpeg->recovery_lock);
 	init_waitqueue_head(&jpeg->idle_wait);
 	spin_lock_init(&jpeg->hw_lock);
+	spin_lock_init(&jpeg->dec_vdev.fh_lock);
+	INIT_LIST_HEAD(&jpeg->dec_vdev.fh_list);
 	INIT_DELAYED_WORK(&jpeg->watchdog, aj_watchdog);
 	dev_set_drvdata(dev, jpeg);
 	return jpeg;
@@ -1831,6 +1853,71 @@ void aj_kunit_get_watchdog_state(struct apple_jpeg *jpeg,
 		*watchdog_pending = delayed_work_pending(&jpeg->watchdog);
 }
 EXPORT_SYMBOL_IF_KUNIT(aj_kunit_get_watchdog_state);
+
+struct apple_jpeg_ctx *aj_kunit_alloc_dec_ctx(struct apple_jpeg *jpeg)
+{
+	struct apple_jpeg_ctx *ctx = kzalloc_obj(*ctx, GFP_KERNEL);
+
+	if (!ctx)
+		return NULL;
+	ctx->jpeg = jpeg;
+	ctx->dec = true;
+	spin_lock_init(&ctx->drain_lock);
+	v4l2_fh_init(&ctx->fh, &jpeg->dec_vdev);
+	return ctx;
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_alloc_dec_ctx);
+
+void aj_kunit_free_dec_ctx(struct apple_jpeg_ctx *ctx)
+{
+	v4l2_fh_exit(&ctx->fh);
+	kfree(ctx);
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_free_dec_ctx);
+
+void aj_kunit_bind_dec_m2m(struct apple_jpeg_ctx *ctx,
+			   struct v4l2_m2m_ctx *m2m_ctx)
+{
+	ctx->fh.m2m_ctx = m2m_ctx;
+	v4l2_m2m_get_src_vq(m2m_ctx)->drv_priv = ctx;
+	v4l2_m2m_get_dst_vq(m2m_ctx)->drv_priv = ctx;
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_bind_dec_m2m);
+
+void aj_kunit_set_dec_state(struct apple_jpeg_ctx *ctx, bool stalled,
+			    bool cap_restart, bool change_last)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctx->drain_lock, flags);
+	ctx->stalled = stalled;
+	ctx->cap_restart = cap_restart;
+	ctx->change_last = change_last;
+	spin_unlock_irqrestore(&ctx->drain_lock, flags);
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_set_dec_state);
+
+void aj_kunit_stop_streaming(struct vb2_queue *q)
+{
+	aj_stop_streaming(q);
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_stop_streaming);
+
+void aj_kunit_get_dec_state(struct apple_jpeg_ctx *ctx, bool *stalled,
+			    bool *cap_restart, bool *change_last)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctx->drain_lock, flags);
+	if (stalled)
+		*stalled = ctx->stalled;
+	if (cap_restart)
+		*cap_restart = ctx->cap_restart;
+	if (change_last)
+		*change_last = ctx->change_last;
+	spin_unlock_irqrestore(&ctx->drain_lock, flags);
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_get_dec_state);
 #endif
 
 static const struct of_device_id aj_of_match[] = {
