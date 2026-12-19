@@ -37,14 +37,16 @@
  * Lock ordering:
  *   sep_tk_lifecycle_lock -> trusted_key_source_lock -> key_types_sem ->
  *   sep_tk_registration_lock
+ *   key_construction_mutex -> sep_tk_registration_lock
  *
  * sep_tk_lifecycle_lock serialises sep_tk_register() and sep_tk_unregister().
  * sep_tk_registration_lock is held for read across rs_seal/rs_unseal/rs_random
- * and acquired for write after unregister_trusted_key_source() returns,
- * draining any in-flight data-path callback before the Rust side reclaims its
- * SepData Arc. tk_init() and tk_exit() snapshot their callback under the read
- * lock and invoke it outside sep_tk_registration_lock so they never hold the
- * rwsem across register_key_type() / unregister_key_type() (key_types_sem).
+ * (which trusted_instantiate() invokes under key_construction_mutex) and
+ * acquired for write after unregister_trusted_key_source() returns, draining
+ * any in-flight data-path callback before the Rust side reclaims its SepData
+ * Arc. tk_init() and tk_exit() snapshot their callback under the read lock and
+ * invoke it outside sep_tk_registration_lock so they never hold the rwsem
+ * across register_key_type() / unregister_key_type() (key_types_sem).
  */
 static DEFINE_MUTEX(sep_tk_lifecycle_lock);
 static DECLARE_RWSEM(sep_tk_registration_lock);
