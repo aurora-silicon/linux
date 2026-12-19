@@ -456,6 +456,8 @@ const char *apple_gl2_ptmon_op_name(u32 slot)
 		return "NVMMU_RESET_CTRL";
 	case GL2_PT_OP_SET_GUEST_VBAR:
 		return "SET_GUEST_VBAR";
+	case GL2_PT_OP_PRE_ADOPT_WRITE:
+		return "PRE_ADOPT_WRITE";
 	default:
 		return NULL;
 	}

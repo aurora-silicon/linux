@@ -2143,72 +2143,6 @@ ptmon_prepare_swapper_and_reserved_ro(const struct ptmon_fixmap_pair *fp,
 		ctx.nx_pages_marked);
 }
 
-struct ptmon_adopt_rollback {
-	void *pages[4];
-	int root_lvl;
-};
-
-static void __ptmon_init ptmon_rollback_free(struct ptmon_adopt_rollback *rb)
-{
-	int lvl;
-
-	for (lvl = 0; lvl < 4; lvl++) {
-		free_page((unsigned long)rb->pages[lvl]);
-		rb->pages[lvl] = NULL;
-	}
-}
-
-static int __ptmon_init ptmon_rollback_prepare(struct ptmon_adopt_rollback *rb,
-					       const struct ptmon_fixmap_pair *fp)
-{
-	unsigned long td_va = __fix_to_virt(fp->teardown_slot);
-	phys_addr_t tbl_pa = __pa_symbol(swapper_pg_dir);
-	int root_lvl = arm64_pgtable_root_level();
-	int lvl;
-
-	memset(rb, 0, sizeof(*rb));
-	if (root_lvl < ARM64_PGTABLE_LEVEL_L0 ||
-	    root_lvl > ARM64_PGTABLE_LEVEL_L2)
-		return -EINVAL;
-	rb->root_lvl = root_lvl;
-
-	for (lvl = root_lvl; lvl <= ARM64_PGTABLE_LEVEL_L3; lvl++) {
-		rb->pages[lvl] = (void *)__get_free_page(GFP_KERNEL | __GFP_ZERO);
-		if (!rb->pages[lvl]) {
-			ptmon_rollback_free(rb);
-			return -ENOMEM;
-		}
-	}
-
-	for (lvl = root_lvl; lvl <= ARM64_PGTABLE_LEVEL_L3; lvl++) {
-		unsigned int shift = PAGE_SHIFT + (3 - lvl) * PTDESC_TABLE_SHIFT;
-		unsigned int nr = ptmon_level_entries(lvl, root_lvl);
-		unsigned int idx = (td_va >> shift) & (nr - 1);
-		ptval_t *src = ptmon_pa_to_kptr(tbl_pa);
-		ptval_t *dst = (ptval_t *)rb->pages[lvl];
-
-		memcpy(dst, src, PAGE_SIZE);
-		if (lvl < ARM64_PGTABLE_LEVEL_L3) {
-			ptval_t entry = READ_ONCE(src[idx]);
-
-			if (!(entry & PTE_VALID) ||
-			    (entry & PTE_TYPE_MASK) != PMD_TYPE_TABLE) {
-				ptmon_rollback_free(rb);
-				return -EINVAL;
-			}
-			tbl_pa = __pte_to_phys(__pte(entry));
-			dst[idx] = __phys_to_pte_val(__pa(rb->pages[lvl + 1])) |
-				   PMD_TYPE_TABLE;
-		} else {
-			dst[idx] = pte_val(pfn_pte(fp->kimg_l3_pa >> PAGE_SHIFT,
-						   FIXMAP_PAGE_NORMAL));
-		}
-	}
-
-	dsb(ishst);
-	return 0;
-}
-
 static void __ptmon_init ptmon_fix_mark_va_rw(struct ptmon_fix_ro_ctx *ctx,
 					      unsigned long va)
 {
@@ -2255,57 +2189,68 @@ static void __ptmon_init ptmon_walk_swapper_rw(struct ptmon_fix_ro_ctx *ctx,
 
 		if (!(entry & PTE_VALID))
 			continue;
-		if (level < ARM64_PGTABLE_LEVEL_L3 &&
-		    (entry & PTE_TYPE_MASK) == PMD_TYPE_TABLE)
-			ptmon_walk_swapper_rw(ctx, __pte_to_phys(__pte(entry)),
-					      level + 1, root_lvl);
+		if (level < ARM64_PGTABLE_LEVEL_L3) {
+			if ((entry & PTE_TYPE_MASK) == PMD_TYPE_TABLE)
+				ptmon_walk_swapper_rw(ctx,
+						      __pte_to_phys(__pte(entry)),
+						      level + 1, root_lvl);
+			continue;
+		}
+
+		/*
+		 * Kernel-executable leaf: ptmon_walk_swapper_ro() made its
+		 * linear-map alias read-only. This early every such alias was
+		 * writable, and alternatives patching and free_initmem() still
+		 * write through it.
+		 */
+		if ((entry & PTE_TYPE_MASK) == PTE_TYPE_PAGE &&
+		    (entry & PTE_UXN) && !(entry & PTE_PXN) &&
+		    !(entry & PTE_USER))
+			ptmon_fix_mark_va_rw(ctx, (unsigned long)__va(
+					__pte_to_phys(__pte(entry))));
 	}
 }
 
 /*
- * Unconditionally roll back pre-ADOPT RO/NX/GXF changes after any failure
- * before ADOPT succeeds (and before ARM_CPU locks TTBR1_EL1). Temporarily
- * switches TTBR1_EL1 to the private shadow root where teardown_slot maps
- * kimg_l3_pa RW to restore shared_l3_pa's kimg PTE, then restores all swapper
- * tables, inittext linear aliases, reserved roots, NX text ranges, and GXF.
+ * Roll back the pre-ADOPT RO/NX/GXF changes after ADOPT refused (and before
+ * ARM_CPU locks TTBR1_EL1). Every kernel mapping of a page table is read-only
+ * by now and GXF_CONFIG_EL1.EN is held, so the kernel can neither write a
+ * table nor switch to another root; the function that drops the hold is
+ * itself non-executable. The monitor is not active yet and writes the one
+ * entry that makes shared_l3_pa writable again; everything else is then
+ * restored from here: all swapper tables, inittext linear aliases, reserved
+ * roots, NX text ranges, and GXF last.
+ *
+ * Returns the monitor's refusal when it cannot write that entry; nothing has
+ * been undone in that case and the caller must not continue.
  */
-static void __ptmon_init ptmon_rollback_execute(struct ptmon_adopt_rollback *rb,
-						const struct ptmon_fixmap_pair *fp,
-						phys_addr_t res_4k_pa,
-						phys_addr_t res_64k_pa)
+static s64 __ptmon_init ptmon_rollback_execute(const struct ptmon_fixmap_pair *fp,
+					       int root_lvl,
+					       phys_addr_t res_4k_pa,
+					       phys_addr_t res_64k_pa)
 {
 	struct ptmon_fix_ro_ctx ctx = {
 		.work_slot = fp->work_slot,
 		.shared_l3_pa = fp->shared_l3_pa,
 	};
-	u64 orig_ttbr1 = read_sysreg(ttbr1_el1);
-	u64 rb_ttbr1 = (orig_ttbr1 & ~(GENMASK_ULL(47, 1) | TTBRx_EL1_CnP)) |
-		       ((u64)__pa(rb->pages[rb->root_lvl]) & GENMASK_ULL(47, 1));
-	pte_t *td_pte = (pte_t *)__fix_to_virt(fp->teardown_slot);
-	unsigned long va;
+	struct apple_gl2_ret ret;
 	unsigned int i;
 
-	write_sysreg(rb_ttbr1, ttbr1_el1);
-	isb();
+	if (!(apple_gl2_ptmon_features() & GL2_PT_FEAT_PRE_ADOPT_WRITE))
+		return -EOPNOTSUPP;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_PRE_ADOPT_WRITE, fp->kimg_l3_pa,
+				   fp->kimg_idx, fp->kimg_orig_pte, 0, 0);
+	if (ret.rc != 0)
+		return ret.rc;
 	local_flush_tlb_all();
 
-	WRITE_ONCE(td_pte[fp->kimg_idx], __pte(fp->kimg_orig_pte));
-	dsb(ishst);
-
-	write_sysreg(orig_ttbr1, ttbr1_el1);
-	isb();
-	local_flush_tlb_all();
-
-	/* shared_l3_pa is writable again; restore all swapper tables and reserved roots. */
+	/*
+	 * shared_l3_pa is writable again; restore all swapper tables, the
+	 * linear aliases of kernel text, and the reserved roots.
+	 */
 	ptmon_walk_swapper_rw(&ctx, __pa_symbol(swapper_pg_dir),
-			      rb->root_lvl, rb->root_lvl);
-
-	/* Restore RW linear aliases of .init.text so free_initmem() can poison them. */
-	for (va = (unsigned long)__inittext_begin;
-	     va < (unsigned long)__inittext_end; va += PAGE_SIZE) {
-		if (ptmon_swapper_find_l3(va, NULL, NULL, NULL))
-			ptmon_fix_mark_va_rw(&ctx, (unsigned long)__va(__pa_symbol((void *)va)));
-	}
+			      root_lvl, root_lvl);
 
 	ptmon_fix_mark_va_rw(&ctx, (unsigned long)__va(__pa_symbol(reserved_pg_dir)));
 	ptmon_fix_mark_va_rw(&ctx, (unsigned long)reserved_pg_dir);
@@ -2334,6 +2279,7 @@ static void __ptmon_init ptmon_rollback_execute(struct ptmon_adopt_rollback *rb,
 	isb();
 
 	apple_gl2_gxf_release_enable();
+	return 0;
 }
 
 static int __ptmon_init ptmon_verify_range_rx(const void *start,
@@ -2390,6 +2336,11 @@ static int __ptmon_init ptmon_rollback_verify(const struct ptmon_fixmap_pair *fp
 
 	if (read_sysreg_s(SYS_APPLE_GXF_CONFIG) != 0)
 		return -7;
+
+	if (!ptmon_swapper_find_l3((unsigned long)lm_alias(_stext),
+				   NULL, NULL, &pte) ||
+	    (pte & PTE_RDONLY) || !(pte & PTE_WRITE))
+		return -8;
 
 	return 0;
 }
@@ -2584,13 +2535,12 @@ int __ptmon_init apple_gl2_pgtable_full_activate(u32 kern_lvl, u32 user_lvl,
 	void *res_4k_va = NULL, *res_64k_va = NULL;
 	phys_addr_t res_4k_pa = 0, res_64k_pa = 0;
 	struct ptmon_fixmap_pair fp = { };
-	struct ptmon_adopt_rollback rb = { };
 	struct ptmon_uat_ro uat_ro = { };
-	bool have_rb = false, tp_registered = false, pt_registered = false;
+	bool tp_registered = false, pt_registered = false;
 	const char *fail_step = "pre_check";
 	unsigned long irq_flags;
 	struct apple_gl2_ret ret, r16, r4 = { }, r64 = { };
-	s64 adopt_rc = 0;
+	s64 adopt_rc = 0, undo_rc;
 	u64 adopt_detail = 0;
 	u64 adopt_flags;
 	int rc, vrc;
@@ -2664,14 +2614,6 @@ int __ptmon_init apple_gl2_pgtable_full_activate(u32 kern_lvl, u32 user_lvl,
 		goto err_unwind;
 	}
 
-	rc = ptmon_rollback_prepare(&rb, &fp);
-	pr_info("step rollback_prepare: rc=%d\n", rc);
-	if (rc) {
-		fail_step = "rollback_prepare";
-		goto err_unwind;
-	}
-	have_rb = true;
-
 	/*
 	 * Register text-protect and pgtable-write backends while still in
 	 * pass-through (ptmon_full_adopted == false) so static_branch_enable()
@@ -2719,7 +2661,15 @@ int __ptmon_init apple_gl2_pgtable_full_activate(u32 kern_lvl, u32 user_lvl,
 		 * restoring IRQs, independent of on_refuse. If undo fails
 		 * verification, panic unconditionally.
 		 */
-		ptmon_rollback_execute(&rb, &fp, res_4k_pa, res_64k_pa);
+		undo_rc = ptmon_rollback_execute(&fp,
+						 arm64_pgtable_root_level(),
+						 res_4k_pa,
+						 res_64k_pa);
+		if (undo_rc) {
+			ptmon_log_adopt_diag();
+			panic("apple_gl2_ptmon: ADOPT refused (rc=%lld val=%#llx) and the monitor cannot undo the pre-ADOPT changes (%lld); refusing to continue",
+			      adopt_rc, adopt_detail, undo_rc);
+		}
 		vrc = ptmon_rollback_verify(&fp);
 		local_irq_restore(irq_flags);
 		if (vrc)
@@ -2750,9 +2700,6 @@ int __ptmon_init apple_gl2_pgtable_full_activate(u32 kern_lvl, u32 user_lvl,
 	WRITE_ONCE(ptmon_full_adopted, true);
 	smp_wmb();
 	local_irq_restore(irq_flags);
-
-	ptmon_rollback_free(&rb);
-	have_rb = false;
 
 	pr_info("step ADOPT: rc=0 val=%#llx root=%#llx flags=%#llx\n",
 		adopt_detail, (u64)__pa_symbol(swapper_pg_dir), adopt_flags);
@@ -2817,8 +2764,6 @@ err_unwind:
 		panic("apple_gl2_ptmon: hooks still enabled after %s unwind (pt=%d tp=%d); refusing to continue",
 		      fail_step, arm64_pgtable_write_hooks_enabled(),
 		      arm64_text_protect_enabled());
-	if (have_rb)
-		ptmon_rollback_free(&rb);
 	ptmon_restore_uat_rw(&uat_ro);
 	free_page((unsigned long)res_4k_va);
 	free_pages((unsigned long)res_64k_va, get_order(SZ_64K));
