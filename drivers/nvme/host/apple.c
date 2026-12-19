@@ -3813,6 +3813,34 @@ static void apple_nvme_flush_work(struct work_struct *work)
 	}
 }
 
+static void apple_nvme_iounmap(void *addr)
+{
+	iounmap((void __iomem *)addr);
+}
+
+/*
+ * Map part of @res with the mapping type devm_platform_ioremap_resource()
+ * would use for all of it: non-posted where the bus asks for it. Some
+ * controllers answer a posted access to these registers with an SError.
+ */
+static void __iomem *apple_nvme_devm_ioremap(struct device *dev,
+					     const struct resource *res,
+					     resource_size_t start,
+					     resource_size_t size)
+{
+	void __iomem *addr;
+
+	if (res->flags & IORESOURCE_MEM_NONPOSTED)
+		addr = ioremap_np(start, size);
+	else
+		addr = ioremap(start, size);
+	if (!addr)
+		return NULL;
+	if (devm_add_action_or_reset(dev, apple_nvme_iounmap, (void *)addr))
+		return NULL;
+	return addr;
+}
+
 static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -3936,13 +3964,14 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 			 * doorbells at +0x2490c/+0x24910) and [0x28000, 0x2c000) via
 			 * ioremap (downgraded to RO by apple_gl2_dma_ioremap_hook).
 			 */
-			anv->mmio_nvmmu = devm_ioremap(dev, res_nvmmu->start, 0x28000);
+			anv->mmio_nvmmu = apple_nvme_devm_ioremap(dev, res_nvmmu,
+						res_nvmmu->start, 0x28000);
 			if (!anv->mmio_nvmmu) {
 				ret = -ENOMEM;
 				goto out_detach_genpd;
 			}
-			anv->mmio_nvmmu_regs = devm_ioremap(dev, anv->nvmmu_reg_pa,
-							    SZ_16K);
+			anv->mmio_nvmmu_regs = apple_nvme_devm_ioremap(dev, res_nvmmu,
+						anv->nvmmu_reg_pa, SZ_16K);
 			if (!anv->mmio_nvmmu_regs) {
 				ret = -ENOMEM;
 				goto out_detach_genpd;
