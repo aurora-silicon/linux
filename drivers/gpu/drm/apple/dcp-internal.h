@@ -1949,7 +1949,9 @@ struct apple_dcp {
 	void (*test_push)(struct apple_dcp *dcp, const struct dcp_method_entry *call,
 			  dcp_callback_t cb, void *cookie);
 #endif
-#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) || IS_ENABLED(CONFIG_DRM_APPLE_PARSER_KUNIT_TEST)
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) || \
+	IS_ENABLED(CONFIG_DRM_APPLE_PARSER_KUNIT_TEST) || \
+	IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 	/* Lets a test intercept or fail mailbox sends in dcp_send_message_ret(). */
 	int (*test_send)(struct apple_dcp *dcp, u8 endpoint, u64 message);
 #endif
