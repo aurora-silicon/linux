@@ -3294,7 +3294,8 @@ pub(crate) fn encode_sksm_render_m5_for(
     } else if samples <= 1 {
         0
     } else if hal400 {
-        u64::from(samples) << 16
+        let partitions = u32::from(p.sample_size_bytes).div_ceil(32).max(1);
+        u64::from(samples * partitions) << 16
     } else {
         let sb = (u32::from(p.sample_size_bytes).max(8) + 7) & !7;
         let groups = sb.div_ceil(32);

@@ -1840,10 +1840,13 @@ mod tests {
             let mut r = good; edit(&mut r);
             eqs!(dr(&r, &classic).err() => Some(EINVAL)); checks!(dr(&r, &m5).is_ok());
         }
-        /* Stock's tile buffers: 64 KiB on M5, 32 KiB on G13/G14, G16S, G15G and G15C,
+        /* Stock's tile buffers: 96 KiB on G18 (HAL400 48-byte MSAA MRT; 1x stays capped at 64 KiB),
+         * 64 KiB on M5, 32 KiB on G13/G14, G16S, G15G and G15C,
          * 48 KiB on G15S, G16G, G16C and G17P. */
         for c in crate::chip::CHIPS.iter() {
-            let want = if c.m5.is_some() && !c.is_g17p_silicon() {
+            let want = if c.is_hal400() {
+                98304
+            } else if c.m5.is_some() && !c.is_g17p_silicon() {
                 65536
             } else if c.is_tier3()
                 || (c.is_sksm_v26b123() && c.gpu_variant == 'S' as u32)
@@ -13710,6 +13713,51 @@ mod tests {
         );
         check_words!(rd64, &ta; 0x92e => rargs.fl_ctrl_va);
         check_words!(rd64, &fs; 0x21c8 => rargs.fl_ctrl_va);
+
+        /* G18 48-byte layered MSAA MRT: 96 KiB MSAA tile budget, 2-partition sample control,
+         * while 1x renders remain capped at 64 KiB. */
+        let g18_lim = ring::RenderLimits::of(g18);
+        let rpkt_4x48 = uapi::drm_aurora_pkt_render {
+            layers: 4, samples: 4, utile_width_px: 32, utile_height_px: 16,
+            sample_size_bytes: 48, ..rpkt
+        };
+        let rpkt_2x48 = uapi::drm_aurora_pkt_render {
+            layers: 4, samples: 2, utile_width_px: 32, utile_height_px: 32,
+            sample_size_bytes: 48, ..rpkt
+        };
+        let rpkt_1x96 = uapi::drm_aurora_pkt_render {
+            layers: 1, samples: 1, utile_width_px: 32, utile_height_px: 32,
+            sample_size_bytes: 96, ..rpkt
+        };
+        let rpkt_4x48_over = uapi::drm_aurora_pkt_render {
+            layers: 2, samples: 4, utile_width_px: 32, utile_height_px: 32,
+            sample_size_bytes: 48, ..rpkt
+        };
+        checks!(
+            pkt_decode_render(&rpkt_4x48, &g18_lim).is_ok(),
+            pkt_decode_render(&rpkt_2x48, &g18_lim).is_ok(),
+            pkt_decode_render(&rpkt_1x96, &g18_lim).err() == Some(EINVAL),
+            pkt_decode_render(&rpkt_4x48_over, &g18_lim).err() == Some(EINVAL),
+            fs_regs.iter().any(|&(r, v)| r == 0x10051 && v == (4u64 << 16)),
+        );
+        let rargs_4x48 = cmd::SksmRenderArgs {
+            num_clusters: 2, j813: true, ..render_args(&rpkt_4x48)
+        };
+        cmd::encode_sksm_render_m5_for(&mut ta, &mut fs, &rargs_4x48, true);
+        let fs_regs_4x48 = descriptor_regs(&fs, 0xa0, rd32(&fs, 0x7a8) as usize);
+        checks!(
+            fs_regs_4x48.iter().any(|&(r, v)| r == 0x10051 && v == (8u64 << 16)),
+            rd64(&fs, 0x1f38) == (8u64 << 16),
+        );
+        let rargs_2x48 = cmd::SksmRenderArgs {
+            num_clusters: 2, j813: true, ..render_args(&rpkt_2x48)
+        };
+        cmd::encode_sksm_render_m5_for(&mut ta, &mut fs, &rargs_2x48, true);
+        let fs_regs_2x48 = descriptor_regs(&fs, 0xa0, rd32(&fs, 0x7a8) as usize);
+        checks!(
+            fs_regs_2x48.iter().any(|&(r, v)| r == 0x10051 && v == (4u64 << 16)),
+            rd64(&fs, 0x1f38) == (4u64 << 16),
+        );
         check_words!(rd32, &ta; 0x892 => 1);
         check_words!(rd32, &fs; 0x21f9 => 1);
         eqs!(fs[0x21fd] => 1);
