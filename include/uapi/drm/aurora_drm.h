@@ -37,6 +37,7 @@ extern "C" {
 #define DRM_AURORA_QUEUE_CREATE		0x08
 #define DRM_AURORA_QUEUE_DESTROY	0x09
 #define DRM_AURORA_KICK			0x0a
+#define DRM_AURORA_GEM_MADVISE		0x0b
 
 /* =========================================================================
  * Device Info (GET_INFO)
@@ -193,6 +194,8 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_ZLS_DEPTH_ONLY			= 1ULL << 21,
 	/* Render and compute packets accept DRM_AURORA_SUB_SCRATCH_HELPERS. */
 	DRM_AURORA_FEAT_SCRATCH_HELPERS			= 1ULL << 22,
+	/* DRM_IOCTL_AURORA_GEM_MADVISE accepts WILLNEED/DONTNEED on private BOs. */
+	DRM_AURORA_FEAT_GEM_MADVISE			= 1ULL << 23,
 };
 
 enum drm_aurora_sched_tier {
@@ -380,6 +383,18 @@ struct drm_aurora_gem_mmap_offset {
 	__u32 handle;
 	__u32 flags;			/* MBZ */
 	__u64 offset;			/* Output: mmap offset */
+};
+
+enum drm_aurora_gem_madv {
+	DRM_AURORA_GEM_MADV_WILLNEED = 0,
+	DRM_AURORA_GEM_MADV_DONTNEED = 1,
+};
+
+struct drm_aurora_gem_madvise {
+	__u32 handle;			/* Input: VM-private, non-exportable GEM handle */
+	__u32 madv;			/* Input: enum drm_aurora_gem_madv */
+	__u32 retained;			/* Output: 1 if contents retained, 0 if purged */
+	__u32 pad;			/* MBZ */
 };
 
 /* =========================================================================
@@ -880,6 +895,8 @@ enum {
 		DRM_IOW(DRM_COMMAND_BASE + DRM_AURORA_QUEUE_DESTROY, struct drm_aurora_queue_destroy),
 	DRM_IOCTL_AURORA_KICK =
 		DRM_IOW(DRM_COMMAND_BASE + DRM_AURORA_KICK, struct drm_aurora_kick),
+	DRM_IOCTL_AURORA_GEM_MADVISE =
+		DRM_IOWR(DRM_COMMAND_BASE + DRM_AURORA_GEM_MADVISE, struct drm_aurora_gem_madvise),
 };
 
 #if defined(__cplusplus)

@@ -97,6 +97,8 @@ impl drm::driver::Driver for AuroraDrmDriver {
             ioctl::AUTH | ioctl::RENDER_ALLOW, crate::file::AuroraFile::queue_destroy),
         (AURORA_KICK,            drm_aurora_kick,
             ioctl::AUTH | ioctl::RENDER_ALLOW, crate::file::AuroraFile::kick),
+        (AURORA_GEM_MADVISE,     drm_aurora_gem_madvise,
+            ioctl::AUTH | ioctl::RENDER_ALLOW, crate::file::AuroraFile::gem_madvise),
     }
 }
 
