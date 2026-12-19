@@ -667,7 +667,6 @@ impl platform::Driver for AuroraPlatformDriver {
                 limits = limits.with_private_heap(topo.total_system_ram);
             }
             let ledger = Arc::new(limits, GFP_KERNEL)?;
-            let idle = crate::file::IdleVms::new()?;
             let fw = Firmware::boot(
                 raw_dev,
                 raw_pdev,
@@ -679,6 +678,13 @@ impl platform::Driver for AuroraPlatformDriver {
                 asc,
                 sgx,
             )?;
+            let idle = match crate::file::IdleVms::new(fw.clone(), ledger.clone()) {
+                Ok(idle) => idle,
+                Err(e) => {
+                    fw.shutdown();
+                    return Err(e);
+                }
+            };
             /* Stopped GPU firmware does not start again on this boot (Classic re-probes time
              * out on the GFX power domain, G17P fails RTKit endpoint discovery), and it calls
              * back into this module: keep the module loaded until reboot. */

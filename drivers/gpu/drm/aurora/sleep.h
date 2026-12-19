@@ -59,5 +59,7 @@ int aurora_shim_memory_sysfs_register(struct device *dev, void *ctx,
 int aurora_shim_stage_a_sysfs_register(struct device *dev, void *ctx,
 				       aurora_stage_a_show_fn show,
 				       aurora_stage_a_store_fn store);
+struct dma_resv;
+bool aurora_shim_dma_resv_trylock(struct dma_resv *resv);
 
 #endif /* DRM_AURORA_SLEEP_H */

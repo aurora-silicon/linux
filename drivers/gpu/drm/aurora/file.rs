@@ -19,7 +19,7 @@ use kernel::sync::{new_mutex, Arc, Mutex};
 use kernel::uaccess::UserSlice;
 use kernel::uapi;
 
-use crate::chip::{ChipSpec, MAX_QUEUE_POOL};
+use crate::chip::{ChipSpec, MAX_QUEUE_POOL, PAGE_SIZE};
 use crate::driver::{AuroraDrmDevice, AuroraDrmDriver, AuroraRegData};
 use crate::fence::{EngineTime, ENGINE_COMPUTE, ENGINE_RENDER, ENGINE_TILING};
 use crate::fw::Firmware;
@@ -223,12 +223,192 @@ impl Drop for FileQueues {
     }
 }
 
+/// Linux `SHRINK_STOP` (`~0UL`): tell `mm/shrinker.c` this pass cannot make progress.
+const SHRINK_STOP: kernel::ffi::c_ulong = kernel::ffi::c_ulong::MAX;
+/// Stack snapshot cap for direct-reclaim shrinker scans (zero heap allocation in shrinker).
+const SHRINK_SNAPSHOT_MAX: usize = 64;
+
+fn queues_drained(fw: &Firmware, vm: &Arc<Vm>, queues: &Queues, attached: u32) -> bool {
+    // A VM between queues has no queue to check firmware state.
+    if attached == 0 && (!fw.is_healthy() || fw.stopped()) {
+        return false;
+    }
+    let Some(qs) = queues.try_lock() else {
+        return false;
+    };
+    let mut count = 0;
+    for q in qs.iter().filter(|q| Arc::ptr_eq(&q.vm, vm)) {
+        if !q.idle_for_reclaim() {
+            return false;
+        }
+        count += 1;
+    }
+    // Includes queues between attachment and publication, and queues
+    // removed from the file but still draining in their destructor.
+    count == attached
+}
+
+/// Device-wide OS memory shrinker reclaiming idle private GPU VMs under host/CPU pressure.
+struct IdleShrinker {
+    candidates: Candidates,
+    fw: Arc<Firmware>,
+    ledger: Arc<gem::Ledger>,
+    raw: *mut bindings::shrinker,
+}
+
+// SAFETY: Shrinker core serializes callback lifetimes until `shrinker_free` returns;
+// all inner fields are `Arc`-backed and internally synchronized.
+unsafe impl Send for IdleShrinker {}
+// SAFETY: Callbacks use only atomic loads and non-blocking `try_lock` operations.
+unsafe impl Sync for IdleShrinker {}
+
+impl IdleShrinker {
+    fn new(
+        candidates: Candidates,
+        fw: Arc<Firmware>,
+        ledger: Arc<gem::Ledger>,
+    ) -> Result<KBox<Self>> {
+        let mut owner = KBox::new(
+            Self {
+                candidates,
+                fw,
+                ledger,
+                raw: core::ptr::null_mut(),
+            },
+            GFP_KERNEL,
+        )?;
+        // SAFETY: Static NUL-terminated name with no format specifiers.
+        let raw = unsafe { bindings::shrinker_alloc(0, c"aurora-idle-vm".as_char_ptr()) };
+        if raw.is_null() {
+            return Err(ENOMEM);
+        }
+        owner.raw = raw;
+        // SAFETY: Newly allocated shrinker is exclusively owned prior to registration;
+        // `owner` lives in a stable `KBox` until `Drop` calls `shrinker_free(raw)`.
+        unsafe {
+            (*raw).count_objects = Some(Self::count);
+            (*raw).scan_objects = Some(Self::scan);
+            (*raw).private_data = core::ptr::from_ref(&*owner).cast_mut().cast();
+            (*raw).seeks = 2;
+            (*raw).batch = 256;
+            bindings::shrinker_register(raw);
+        }
+        Ok(owner)
+    }
+
+    /// Count reclaimable pages across idle private GPU VMs.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be this owner's live registered shrinker with valid `private_data`.
+    unsafe extern "C" fn count(
+        raw: *mut bindings::shrinker,
+        _sc: *mut bindings::shrink_control,
+    ) -> kernel::ffi::c_ulong {
+        // SAFETY: Registered shrinker keeps `owner` alive until `shrinker_free` drains callbacks.
+        let owner = unsafe { &*((*raw).private_data as *const Self) };
+        if owner.ledger.held_bytes() == 0 || !owner.fw.is_healthy() || owner.fw.stopped() {
+            return 0;
+        }
+        let Some(list) = owner.candidates.try_lock() else {
+            return 0;
+        };
+        let mut pages = 0u64;
+        for (vm, queues) in list.iter() {
+            pages = pages.saturating_add(vm.reclaim_idle_count(
+                gem::SHRINK_BO_BYTES,
+                |attached| queues_drained(&owner.fw, vm, queues, attached),
+            ));
+        }
+        kernel::ffi::c_ulong::try_from(pages).unwrap_or(kernel::ffi::c_ulong::MAX - 2)
+    }
+
+    /// Reclaim idle private GPU VM pages under kernel memory pressure.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be this owner's live registered shrinker and `sc` must be valid.
+    unsafe extern "C" fn scan(
+        raw: *mut bindings::shrinker,
+        sc: *mut bindings::shrink_control,
+    ) -> kernel::ffi::c_ulong {
+        // SAFETY: Registered shrinker keeps `owner` alive until `shrinker_free` drains callbacks.
+        let owner = unsafe { &*((*raw).private_data as *const Self) };
+        if owner.ledger.held_bytes() == 0 || !owner.fw.is_healthy() || owner.fw.stopped() {
+            return SHRINK_STOP;
+        }
+        // SAFETY: Shrinker core passes a valid `shrink_control`.
+        let nr_to_scan = unsafe { (*sc).nr_to_scan };
+        let mut target = u64::try_from(nr_to_scan)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(PAGE_SIZE as u64);
+        if target == 0 {
+            return 0;
+        }
+        // Snapshot onto the stack so direct reclaim never recurses into `GFP_KERNEL`.
+        let mut snapshot: [Option<(Arc<Vm>, Queues)>; SHRINK_SNAPSHOT_MAX] =
+            [const { None }; SHRINK_SNAPSHOT_MAX];
+        let mut snap_n = 0usize;
+        {
+            let Some(list) = owner.candidates.try_lock() else {
+                return SHRINK_STOP;
+            };
+            for (vm, queues) in list.iter() {
+                if snap_n >= SHRINK_SNAPSHOT_MAX {
+                    break;
+                }
+                snapshot[snap_n] = Some((vm.clone(), queues.clone()));
+                snap_n += 1;
+            }
+        }
+        let mut total_freed = 0u64;
+        for slot in snapshot.iter_mut().take(snap_n) {
+            let Some((vm, queues)) = slot.take() else { continue };
+            let freed = vm.reclaim_idle(target, gem::SHRINK_BO_BYTES, |attached| {
+                queues_drained(&owner.fw, &vm, &queues, attached)
+            });
+            total_freed = total_freed.saturating_add(freed);
+            if freed >= target {
+                break;
+            }
+            target -= freed;
+        }
+        let pages = total_freed / PAGE_SIZE as u64;
+        if pages == 0 {
+            SHRINK_STOP
+        } else {
+            kernel::ffi::c_ulong::try_from(pages).unwrap_or(kernel::ffi::c_ulong::MAX - 2)
+        }
+    }
+}
+
+impl Drop for IdleShrinker {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: Sole owner of registration; drains all callbacks before drop finishes.
+            unsafe { bindings::shrinker_free(self.raw) };
+        }
+    }
+}
+
 /// Snapshot references so page release never holds the registry lock.
-pub(crate) struct IdleVms(Candidates);
+pub(crate) struct IdleVms {
+    candidates: Candidates,
+    _shrinker: Option<KBox<IdleShrinker>>,
+}
 
 impl IdleVms {
-    pub(crate) fn new() -> Result<Self> {
-        Ok(Self(Arc::pin_init(new_mutex!(KVec::new()), GFP_KERNEL)?))
+    pub(crate) fn new(fw: Arc<Firmware>, ledger: Arc<gem::Ledger>) -> Result<Self> {
+        let candidates = Arc::pin_init(new_mutex!(KVec::new()), GFP_KERNEL)?;
+        let shrinker = if ledger.capacity != 0 {
+            Some(IdleShrinker::new(candidates.clone(), fw, ledger)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            candidates,
+            _shrinker: shrinker,
+        })
     }
 
     fn reclaim(&self, reg: &AuroraRegData<'_>, requester: Option<&Arc<Vm>>, incoming: u64) {
@@ -236,25 +416,15 @@ impl IdleVms {
         if target == 0 { return; }
         let mut snapshot = KVec::new();
         {
-            let Some(list) = self.0.try_lock() else { return };
+            let Some(list) = self.candidates.try_lock() else { return };
             for (vm, queues) in list.iter() {
                 if requester.is_some_and(|own| Arc::ptr_eq(own, vm)) { continue; }
                 if snapshot.push((vm.clone(), queues.clone()), GFP_KERNEL).is_err() { break; }
             }
         }
         for (vm, queues) in snapshot {
-            let freed = vm.reclaim_idle(|attached| {
-                // A VM between queues has no queue to check firmware state.
-                if attached == 0 && (!reg.fw.is_healthy() || reg.fw.stopped()) { return false; }
-                let Some(qs) = queues.try_lock() else { return false };
-                let mut count = 0;
-                for q in qs.iter().filter(|q| Arc::ptr_eq(&q.vm, &vm)) {
-                    if !q.idle_for_reclaim() { return false; }
-                    count += 1;
-                }
-                // Includes queues between attachment and publication, and queues
-                // removed from the file but still draining in their destructor.
-                count == attached
+            let freed = vm.reclaim_idle(target, gem::SHRINK_BO_BYTES, |attached| {
+                queues_drained(&reg.fw, &vm, &queues, attached)
             });
             if freed >= target { break; }
             target -= freed;
@@ -545,8 +715,8 @@ impl AuroraFile {
                 return Err(ENOSPC);
             }
             let pool = if reg.ledger.capacity != 0 {
-                reg.idle.0.lock().push((vm.clone(), inner.queues.0.clone()), GFP_KERNEL)?;
-                Some(reg.idle.0.clone())
+                reg.idle.candidates.lock().push((vm.clone(), inner.queues.0.clone()), GFP_KERNEL)?;
+                Some(reg.idle.candidates.clone())
             } else { None };
             vms.push(UserVm(vm, pool), GFP_KERNEL)?;
         }
@@ -582,7 +752,7 @@ impl AuroraFile {
     /* 5. DRM_IOCTL_AURORA_VM_BIND (synchronous: single per-VM lock, single coalesced TLBI) */
     pub(crate) fn vm_bind(
         dev: &AuroraDrmDevice<drm::Registered>,
-        _reg: &AuroraRegData<'_>,
+        reg: &AuroraRegData<'_>,
         args: &mut uapi::drm_aurora_vm_bind,
         file: &drm::File<Self>,
     ) -> Result<u32> {
@@ -590,7 +760,7 @@ impl AuroraFile {
         if trace {
             crate::shim::trace_vm_bind(0, args.num_ops, 0, 0, 0);
         }
-        let res = Self::vm_bind_inner(dev, args, file, trace);
+        let res = Self::vm_bind_inner(dev, reg, args, file, trace);
         if trace {
             let err = res.as_ref().err().map_or(0, |e| e.to_errno());
             crate::shim::trace_vm_bind(9, args.num_ops, 0, 0, err);
@@ -600,6 +770,7 @@ impl AuroraFile {
 
     fn vm_bind_inner(
         dev: &AuroraDrmDevice<drm::Registered>,
+        reg: &AuroraRegData<'_>,
         args: &uapi::drm_aurora_vm_bind,
         file: &drm::File<Self>,
         trace: bool,
@@ -639,8 +810,17 @@ impl AuroraFile {
             let mut ops: [(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>); STACK_OPS] =
                 core::array::from_fn(|i| (raw[i], None));
             let ops = ops.get_mut(..n).ok_or(EINVAL)?;
+            let mut unresident = 0u64;
             for (op, bo) in ops.iter_mut() {
                 *bo = Self::bind_op_bo(file, &vm, op)?;
+                if let Some(ref b) = bo {
+                    if b.resident_bytes() == 0 {
+                        unresident = unresident.saturating_add(b.size() as u64);
+                    }
+                }
+            }
+            if unresident != 0 && reg.ledger.capacity != 0 {
+                reg.idle.reclaim(reg, Some(&vm), unresident);
             }
             if trace {
                 crate::shim::trace_vm_bind(1, args.num_ops, 0, 0, 0);
@@ -651,6 +831,7 @@ impl AuroraFile {
 
         let mut ops: KVec<(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)> =
             KVec::with_capacity(n, GFP_KERNEL)?;
+        let mut unresident = 0u64;
         for _ in 0..n {
             let mut raw = [0u8; core::mem::size_of::<uapi::drm_aurora_vm_bind_op>()];
             reader.read_slice(&mut raw)?;
@@ -658,7 +839,15 @@ impl AuroraFile {
             let op: uapi::drm_aurora_vm_bind_op =
                 unsafe { core::ptr::read_unaligned(raw.as_ptr().cast()) };
             let bo_opt = Self::bind_op_bo(file, &vm, &op)?;
+            if let Some(ref b) = bo_opt {
+                if b.resident_bytes() == 0 {
+                    unresident = unresident.saturating_add(b.size() as u64);
+                }
+            }
             ops.push((op, bo_opt), GFP_KERNEL)?;
+        }
+        if unresident != 0 && reg.ledger.capacity != 0 {
+            reg.idle.reclaim(reg, Some(&vm), unresident);
         }
         if trace {
             crate::shim::trace_vm_bind(1, args.num_ops, 0, 0, 0);

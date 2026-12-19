@@ -461,6 +461,7 @@ shim_nonnull!(
 );
 shim_nonnull!(
     fn work_queue => aurora_shim_work_queue(work_ctx: *mut WorkCtx) -> bool;
+    fn dma_resv_trylock => aurora_shim_dma_resv_trylock(resv: *mut bindings::dma_resv) -> bool;
     fn delayed_work_arm => aurora_shim_delayed_work_arm(
         dwork_ctx: *mut DelayedWorkCtx, delay_ms: u32,
     ) -> bool;
