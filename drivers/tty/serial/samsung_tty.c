@@ -1514,17 +1514,23 @@ static void s3c24xx_serial_set_termios(struct uart_port *port,
 	/* check to see if we need  to change clock source */
 
 	if (ourport->baudclk != clk) {
-		clk_prepare_enable(clk);
+		if (clk_prepare_enable(clk)) {
+			clk_put(clk);
+			return;
+		}
 
 		s3c24xx_serial_setsource(port, clk_sel);
 
 		if (!IS_ERR(ourport->baudclk)) {
 			clk_disable_unprepare(ourport->baudclk);
+			clk_put(ourport->baudclk);
 			ourport->baudclk = ERR_PTR(-EINVAL);
 		}
 
 		ourport->baudclk = clk;
 		ourport->baudclk_rate = clk ? clk_get_rate(clk) : 0;
+	} else {
+		clk_put(clk);
 	}
 
 	if (ourport->info->has_divslot) {
@@ -1939,7 +1945,11 @@ static int s3c24xx_serial_init_port(struct s3c24xx_uart_port *ourport,
 	return 0;
 
 err:
+	ourport->clk = ERR_PTR(-EINVAL);
+	ourport->dma = NULL;
 	port->mapbase = 0;
+	port->membase = NULL;
+	port->dev = NULL;
 	return ret;
 }
 
@@ -1961,13 +1971,16 @@ static int s3c24xx_serial_probe(struct platform_device *pdev)
 {
 	struct device_node *np = pdev->dev.of_node;
 	struct s3c24xx_uart_port *ourport;
+	bool used_probe_index = true;
 	int index = probe_index;
 	int ret, prop = 0, fifosize_prop = 1;
 
 	if (np) {
 		ret = of_alias_get_id(np, "serial");
-		if (ret >= 0)
+		if (ret >= 0) {
 			index = ret;
+			used_probe_index = false;
+		}
 	}
 
 	if (index >= ARRAY_SIZE(s3c24xx_serial_ports)) {
@@ -1975,6 +1988,8 @@ static int s3c24xx_serial_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 	ourport = &s3c24xx_serial_ports[index];
+	if (ourport->port.mapbase != 0)
+		return -EINVAL;
 
 	s3c24xx_serial_init_port_default(index);
 
@@ -2043,25 +2058,38 @@ static int s3c24xx_serial_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return ret;
 
-	if (!s3c24xx_uart_drv.state) {
-		ret = uart_register_driver(&s3c24xx_uart_drv);
-		if (ret < 0) {
-			pr_err("Failed to register Samsung UART driver\n");
-			return ret;
-		}
-	}
-
 	pm_runtime_get_noresume(&pdev->dev);
 	pm_runtime_set_active(&pdev->dev);
 	pm_runtime_enable(&pdev->dev);
 
 	dev_dbg(&pdev->dev, "%s: adding port\n", __func__);
-	uart_add_one_port(&s3c24xx_uart_drv, &ourport->port);
 	platform_set_drvdata(pdev, &ourport->port);
+	ret = uart_add_one_port(&s3c24xx_uart_drv, &ourport->port);
+	if (ret < 0) {
+		platform_set_drvdata(pdev, NULL);
+		pm_runtime_disable(&pdev->dev);
+		pm_runtime_set_suspended(&pdev->dev);
+		pm_runtime_put_noidle(&pdev->dev);
+		if (!IS_ERR(ourport->baudclk)) {
+			clk_disable_unprepare(ourport->baudclk);
+			clk_put(ourport->baudclk);
+			ourport->baudclk = ERR_PTR(-EINVAL);
+		}
+		ourport->baudclk_rate = 0;
+		clk_disable_unprepare(ourport->clk);
+		clk_put(ourport->clk);
+		ourport->clk = ERR_PTR(-EINVAL);
+		ourport->dma = NULL;
+		ourport->port.mapbase = 0;
+		ourport->port.membase = NULL;
+		ourport->port.dev = NULL;
+		return ret;
+	}
 
 	pm_runtime_put_sync(&pdev->dev);
 
-	probe_index++;
+	if (used_probe_index)
+		probe_index++;
 
 	return 0;
 }
@@ -2076,15 +2104,24 @@ static void s3c24xx_serial_remove(struct platform_device *dev)
 		uart_remove_one_port(&s3c24xx_uart_drv, port);
 
 		clk_disable_unprepare(ourport->clk);
-		if (!IS_ERR(ourport->baudclk))
+		clk_put(ourport->clk);
+		ourport->clk = ERR_PTR(-EINVAL);
+		if (!IS_ERR(ourport->baudclk)) {
 			clk_disable_unprepare(ourport->baudclk);
+			clk_put(ourport->baudclk);
+			ourport->baudclk = ERR_PTR(-EINVAL);
+		}
+		ourport->baudclk_rate = 0;
+		ourport->dma = NULL;
+		port->mapbase = 0;
+		port->membase = NULL;
+		port->dev = NULL;
+		platform_set_drvdata(dev, NULL);
 
 		pm_runtime_disable(&dev->dev);
 		pm_runtime_set_suspended(&dev->dev);
 		pm_runtime_put_noidle(&dev->dev);
 	}
-
-	uart_unregister_driver(&s3c24xx_uart_drv);
 }
 
 /* UART power management code */
@@ -2372,10 +2409,12 @@ s3c24xx_serial_get_options(struct uart_port *port, int *baud,
 		sprintf(clk_name, "clk_uart_baud%d", clk_sel);
 
 		clk = clk_get(port->dev, clk_name);
-		if (!IS_ERR(clk))
+		if (!IS_ERR(clk)) {
 			rate = clk_get_rate(clk);
-		else
+			clk_put(clk);
+		} else {
 			rate = 1;
+		}
 
 		*baud = rate / (16 * (ubrdiv + 1));
 		dev_dbg(port->dev, "calculated baud %d\n", *baud);
@@ -2713,11 +2752,18 @@ static int __init samsung_serial_init(void)
 {
 	int ret;
 
+	ret = uart_register_driver(&s3c24xx_uart_drv);
+	if (ret) {
+		pr_err("Failed to register Samsung UART driver\n");
+		return ret;
+	}
+
 	s3c24xx_serial_register_console();
 
 	ret = platform_driver_register(&samsung_serial_driver);
 	if (ret) {
 		s3c24xx_serial_unregister_console();
+		uart_unregister_driver(&s3c24xx_uart_drv);
 		return ret;
 	}
 
@@ -2728,6 +2774,7 @@ static void __exit samsung_serial_exit(void)
 {
 	platform_driver_unregister(&samsung_serial_driver);
 	s3c24xx_serial_unregister_console();
+	uart_unregister_driver(&s3c24xx_uart_drv);
 }
 
 module_init(samsung_serial_init);
