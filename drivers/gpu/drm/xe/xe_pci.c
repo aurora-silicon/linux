@@ -1345,7 +1345,13 @@ static int xe_pci_resume(struct device *dev)
 	if (err)
 		return err;
 
-	pci_restore_state(pdev);
+	/*
+	 * pci_pm_resume_noirq() already restores saved config space (including
+	 * Resizable BAR sizing while memory decoding is disabled) and clears
+	 * state_saved. Avoid a redundant restore with PCI_COMMAND_MEMORY set.
+	 */
+	if (pdev->state_saved)
+		pci_restore_state(pdev);
 
 	err = pci_enable_device(pdev);
 	if (err)
