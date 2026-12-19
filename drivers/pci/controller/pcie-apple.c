@@ -11024,14 +11024,20 @@ static int apple_pcie_hib_dev_wakeup_check(struct pci_dev *pdev, void *data)
 	/*
 	 * brcmfmac and r8169 unconditionally enable device wakeup at attach
 	 * even when deep-sleep wake is unsupported, and apple_centauri
-	 * declares wakeup-source for s2idle Alpha MSI wake. Only keep an
-	 * endpoint powered/unquiesced across deep sleep when its DT node
-	 * declares wakeup-source (and for radios, when the platform relays
+	 * declares wakeup-source for s2idle Alpha MSI wake. Broadcom Wi-Fi
+	 * only keeps firmware alive for deep-sleep WoWLAN when its DT node
+	 * also declares apple,wowl-deep-hot-resume. Only keep an endpoint
+	 * powered/unquiesced across deep sleep when its DT node declares
+	 * deep-sleep wake support (and for radios, when the platform relays
 	 * radio wakes through the SMC).
 	 */
 	if (pdev->driver &&
-	    (((!strcmp(pdev->driver->name, "brcmfmac") ||
-	       !strcmp(pdev->driver->name, "apple_centauri")) &&
+	    ((!strcmp(pdev->driver->name, "brcmfmac") &&
+	      (!of_property_read_bool(pdev->dev.of_node, "wakeup-source") ||
+	       !of_property_read_bool(pdev->dev.of_node,
+				      "apple,wowl-deep-hot-resume") ||
+	       !apple_sleep_radio_wake_relayed())) ||
+	     (!strcmp(pdev->driver->name, "apple_centauri") &&
 	      (!of_property_read_bool(pdev->dev.of_node, "wakeup-source") ||
 	       !apple_sleep_radio_wake_relayed())) ||
 	     (!strcmp(pdev->driver->name, "r8169") &&
