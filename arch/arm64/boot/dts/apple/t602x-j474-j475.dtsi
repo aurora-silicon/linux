@@ -71,8 +71,7 @@
 /*
  * dcpext1 on die 0 drives the rear USB-C ports through the display crossbar
  * on all of these boards, M2 Ultra included: macOS routes a DP alt mode
- * display on the J475d's rear ports to DCPEXT1 as well. Only the USB4 and
- * PCIe-C wiring below stays non-Ultra.
+ * display on the J475d's rear ports to DCPEXT1 as well.
  */
 / {
 	aliases {
@@ -258,29 +257,13 @@
 	apple,pcie-tunnel = <&usb4_3_pcie_tunnel>;
 };
 
-/*
- * Let the PCIe driver cold-initialize Thunderbolt PCIe tunnel ports 0-2 when
- * no firmware preinit handoff is present (matching t602x-j414-j416.dtsi);
- * apciec[0-2]_dart already carry t602x-pciec-dart-tunables.dtsi in
- * t602x-dieX.dtsi.
- */
-&apciec0 {
-	apple,pciec-kernel-init;
-};
-
-&apciec1 {
-	apple,pciec-kernel-init;
-};
-
-&apciec2 {
-	apple,pciec-kernel-init;
-};
-
 /* Keep dptx_phy_ps on until DCP can sequence it during display bring-up. */
 &ps_dptx_phy_ps {
 	apple,always-on;
 };
 #endif
+
+#include "t602x-desktop-pciec.dtsi"
 
 &hpm0 {
 	interrupts = <44 IRQ_TYPE_LEVEL_LOW>;
