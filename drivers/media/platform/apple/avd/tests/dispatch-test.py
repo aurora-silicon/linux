@@ -112,8 +112,8 @@ struct avd_dev {
  const struct avd_variant *variant;
  const struct avd_backend_ops *backend; u64 fw_generation;
  struct avd_frame frames[AVD_MAX_FRAMES]; struct avd_buf *frame_fp[AVD_MAX_FRAMES];
- struct avd_ctx *deferred_ctx, *contexts, *compat_active; struct avd_frame *building;
- unsigned int inflight; u64 frame_seq; bool compat_held,stopping,faulted;
+ struct avd_ctx *deferred_ctx, *contexts, *compat_active, *compat_ctx; struct avd_frame *building;
+ unsigned int inflight; u64 frame_seq; bool compat_held,compat_pp_kicked,stopping,faulted;
  unsigned long rest_until,last_recover,storm_start; unsigned int storm_count;
  struct { const void *perf_ops; } pm;
  struct work_struct queue_work; int queue_lock,queue_mutex; void *dev,*m2m_dev;

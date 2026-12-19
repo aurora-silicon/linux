@@ -251,6 +251,8 @@ static void avd_reset_queue(struct avd_dev *avd, int status)
 		}
 	}
 	avd->compat_active = NULL;
+	avd->compat_pp_kicked = false;
+	avd->compat_ctx = NULL;
 	list_for_each_entry(ctx, &avd->contexts, queue_node)
 		ctx->session_started = false;
 	spin_lock_irqsave(&avd->queue_lock, flags);
@@ -771,6 +773,8 @@ void avd_queue_drain(struct avd_ctx *ctx)
 	    ctx->session_generation == avd->fw_generation)
 		avd->backend->session_stop(ctx);
 	ctx->session_started = false;
+	if (avd->compat_ctx == ctx)
+		avd->compat_ctx = NULL;
 	if (!avd->stopping)
 		mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
 	mutex_unlock(&avd->queue_mutex);
