@@ -2843,6 +2843,33 @@ static void apple_sleep_test_t8103_slp_ddr_policy(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(true, true, 0, false, true));
 }
 
+static void apple_sleep_test_cluster_cpu_backends(struct kunit *test)
+{
+	struct apple_sleep *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	struct cpumask parked;
+	unsigned int backend;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	for (backend = 0; backend < 2; backend++) {
+		int ret;
+
+		/* CPU0 cannot be parked, penned or stopped by either backend. */
+		s->ptmon_s2r = backend;
+		cpumask_setall(&parked);
+		sleep_cpus_parked_mask(s, &parked);
+		KUNIT_EXPECT_FALSE(test, cpumask_test_cpu(0, &parked));
+		KUNIT_EXPECT_FALSE(test, sleep_cpus_penned(s, 0));
+		KUNIT_EXPECT_FALSE(test, sleep_cpus_tracked_off(s, 0));
+		ret = sleep_cpus_power_off(s, cpumask_of(0));
+		if (s->ptmon_s2r && !apple_gl2_ptmon_active()) {
+			KUNIT_EXPECT_EQ(test, ret, -EOPNOTSUPP);
+			KUNIT_EXPECT_TRUE(test, cpumask_empty(&parked));
+		} else {
+			KUNIT_EXPECT_TRUE(test, ret == -EBUSY || ret == -EOPNOTSUPP);
+		}
+	}
+}
+
 static void apple_sleep_test_t6050_cluster_eligibility(struct kunit *test)
 {
 	struct t6050_cluster_rt pacc = {
@@ -2953,7 +2980,7 @@ static void apple_sleep_test_t6050_cluster_eligibility(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, cpumask_test_cpu(0, &to_stop));
 
 	/*
-	 * All cluster CPUs already in spin_table_cpus_off with none parked ->
+	 * All cluster CPUs already tracked off with none parked ->
 	 * rejected: T6050 requires at least one core to enter deep-WFI since
 	 * cluster power-on before dropping cluster PS.
 	 */
@@ -3903,6 +3930,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t8103_ans_fabric),
 	KUNIT_CASE(apple_sleep_test_t8103_slp_ddr_policy),
 	KUNIT_CASE(apple_sleep_test_engine_reset_power),
+	KUNIT_CASE(apple_sleep_test_cluster_cpu_backends),
 	KUNIT_CASE(apple_sleep_test_t6050_cluster_eligibility),
 	KUNIT_CASE(apple_sleep_test_t6050_cluster_dvfs),
 	KUNIT_CASE(apple_sleep_test_t6050_cluster_cpm_boot),
