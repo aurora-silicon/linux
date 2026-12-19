@@ -1007,6 +1007,48 @@ KUNIT_ARRAY_PARAM(cs42l42_test_pll_clks, cs42l42_test_pll_clks, cs42l42_test_clk
 KUNIT_ARRAY_PARAM(cs42l42_test_low_power, cs42l42_test_low_power, cs42l42_test_power_desc);
 KUNIT_ARRAY_PARAM(cs42l42_test_stops, cs42l42_test_stops, cs42l42_test_stop_desc);
 
+static void cs42l42_test_common_remove_unregisters_component(struct kunit *test)
+{
+	struct cs42l42_test_priv *priv = test->priv;
+	struct cs42l42_private *cs42l42 = &priv->cs42l42;
+
+	KUNIT_ASSERT_EQ(test,
+			cs42l42_common_probe(cs42l42, &cs42l42_soc_component, &cs42l42_dai),
+			0);
+	KUNIT_ASSERT_NOT_NULL(test, snd_soc_lookup_component(cs42l42->dev, NULL));
+
+	cs42l42->init_done = true;
+	cs42l42_common_remove(cs42l42);
+
+	/*
+	 * Component unregistration must happen synchronously inside
+	 * cs42l42_common_remove() rather than via devres after power-down.
+	 */
+	KUNIT_EXPECT_NULL(test, snd_soc_lookup_component(cs42l42->dev, NULL));
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L42_PWR_CTL1], 0xff);
+}
+
+static void cs42l42_test_init_error_preserves_probe_resources(struct kunit *test)
+{
+	struct cs42l42_test_priv *priv = test->priv;
+	struct cs42l42_private *cs42l42 = &priv->cs42l42;
+
+	cs42l42->devid = CS42L42_CHIP_ID;
+	KUNIT_ASSERT_EQ(test,
+			cs42l42_common_probe(cs42l42, &cs42l42_soc_component, &cs42l42_dai),
+			0);
+	KUNIT_ASSERT_NOT_NULL(test, snd_soc_lookup_component(cs42l42->dev, NULL));
+
+	/* Mismatched DEVID must fail init without tearing down probe resources. */
+	KUNIT_EXPECT_EQ(test, cs42l42_init(cs42l42), -ENODEV);
+	KUNIT_EXPECT_FALSE(test, cs42l42->init_done);
+	KUNIT_EXPECT_NOT_NULL(test, snd_soc_lookup_component(cs42l42->dev, NULL));
+
+	/* Caller unwind via cs42l42_common_remove() must unregister cleanly once. */
+	cs42l42_common_remove(cs42l42);
+	KUNIT_EXPECT_NULL(test, snd_soc_lookup_component(cs42l42->dev, NULL));
+}
+
 static struct kunit_case cs42l42_test_cases[] = {
 	KUNIT_CASE_PARAM(cs42l42_test_unmute_below_d0_does_nothing,
 			 cs42l42_test_low_power_gen_params),
@@ -1025,6 +1067,8 @@ static struct kunit_case cs42l42_test_cases[] = {
 			 cs42l42_test_pll_clks_gen_params),
 	KUNIT_CASE_PARAM(cs42l42_test_mute_returns_to_osc, cs42l42_test_pll_clks_gen_params),
 	KUNIT_CASE(cs42l42_test_unmute_no_pll),
+	KUNIT_CASE(cs42l42_test_common_remove_unregisters_component),
+	KUNIT_CASE(cs42l42_test_init_error_preserves_probe_resources),
 	{ } /* terminator */
 };
 
