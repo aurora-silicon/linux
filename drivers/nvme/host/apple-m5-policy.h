@@ -8,16 +8,13 @@
 struct apple_nvme_m5_policy {
 	u32 flush_nsid;
 	u32 shn;
-	unsigned int poweroff_shn_secs;
 	unsigned int drain_ms, flush_ms, shn_ms, shn_max_ms, wd2_margin_ms, rebuild_ms;
 };
 
-/* ANS2 flush and shutdown policy for system sleep and poweroff. */
+/* T6050's ANS2 in a system sleep: the namespace flushed, the controller's shutdown, the bounds. */
 static const struct apple_nvme_m5_policy apple_nvme_t6050_sleep_policy = {
 	.flush_nsid = 1,
 	.shn = NVME_CC_SHN_MASK,
-	/* Allow the controller to finish saving state before power is cut. */
-	.poweroff_shn_secs = 25,
 	.drain_ms = 1000,
 	.flush_ms = 10000,
 	/*
