@@ -1232,6 +1232,7 @@ static struct platform_driver avd_driver = {
 		.name = "avd",
 		.of_match_table = avd_of_match,
 		.pm = &avd_pm_ops,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 module_platform_driver(avd_driver);
