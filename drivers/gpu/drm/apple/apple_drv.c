@@ -4366,10 +4366,13 @@ MODULE_LICENSE("Dual MIT/GPL");
  * probe timeout (an encrypted root's passphrase prompt) gives up its routes.
  * The same holds for the routes' PHYs: on T6050 they are the combo PHYs of
  * atc-t6050-dp, which appledrm does not otherwise depend on.
+ * On T8152, iBoot DCPs wait for their connected apple,dpaudio ADMAC and its
+ * isochronous DART to runtime-suspend before powering the display off; while
+ * apple-admac is unbound, its runtime-PM device link holds the DART active.
  * DCP also asks for the battery temperature once while it starts (see
  * dcp_pmu_temperature()), so have the SMC battery registered by then.
  */
-MODULE_SOFTDEP("pre: mux-apple-display-crossbar atc-t6050-dp macsmc-power");
+MODULE_SOFTDEP("pre: mux-apple-display-crossbar atc-t6050-dp macsmc-power apple-admac");
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
 void apple_test_connector_reset(struct drm_connector *connector)
