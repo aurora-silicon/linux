@@ -56,4 +56,4 @@ T6040_PCIEC(0)
 T6040_PCIEC(1)
 T6040_PCIEC(2)
 
-#undef T6040_PCIEC
+/* Kept defined: a board with a fourth router (J575c) enables its tunnel with it. */
