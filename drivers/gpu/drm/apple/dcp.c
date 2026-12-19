@@ -262,6 +262,12 @@ int dcp_retain_live_session(struct apple_dcp *dcp)
  * probes and component binds with -EBUSY while still allowing all DMA buffers
  * and IOMMU group references to be released cleanly.
  */
+static bool dcp_system_running(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_system_running);
+	return system_state <= SYSTEM_RUNNING;
+}
+
 static void dcp_mark_session_halted(struct apple_dcp *dcp)
 {
 	struct dcp_session_ref *session, *existing;
@@ -269,11 +275,14 @@ static void dcp_mark_session_halted(struct apple_dcp *dcp)
 	bool duplicate = false;
 
 	WRITE_ONCE(dcp->quiescing, true);
-	if (system_state > SYSTEM_RUNNING)
+	if (!dcp_system_running())
 		return;
 	session = kzalloc_obj(*session);
-	if (!session)
+	if (!session) {
+		dev_warn(dcp->dev,
+			 "unbind: failed to record halted DCP session\n");
 		return;
+	}
 	if (!try_module_get(THIS_MODULE)) {
 		kfree(session);
 		return;
@@ -673,12 +682,33 @@ static bool dcp_shutdown_domains_off(struct apple_dcp *dcp)
 	       READ_ONCE(dcp->s2r_fw_down);
 }
 
+static bool dcp_coproc_reg_readable(struct apple_dcp *dcp)
+{
+	struct device_node *cpu_pd;
+	bool readable = true;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_coproc_reg_readable, dcp);
+	if (!dcp->dev || !dcp->dev->of_node)
+		return true;
+	cpu_pd = of_parse_phandle(dcp->dev->of_node, "resets", 0);
+	if (!cpu_pd)
+		cpu_pd = of_parse_phandle(dcp->dev->of_node, "power-domains", 0);
+	if (cpu_pd) {
+		if (!apple_sleep_domain_check(cpu_pd))
+			readable = apple_sleep_domain_full(cpu_pd);
+		of_node_put(cpu_pd);
+	}
+	return readable;
+}
+
 static bool dcp_coproc_running(struct apple_dcp *dcp)
 {
-	if (READ_ONCE(dcp->s2r_fw_down) || dcp->dpms_powered_off ||
-	    dcp->ext_idle_domains_off)
+	if (READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->sleep_cold_stopped) ||
+	    dcp->dpms_powered_off || dcp->ext_idle_domains_off)
 		return false;
-	if (!dcp->coproc_reg)
+	if (IS_ERR_OR_NULL(dcp->coproc_reg))
+		return false;
+	if (!dcp_coproc_reg_readable(dcp))
 		return false;
 	return !!(readl_relaxed(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL) &
 		  APPLE_DCP_COPROC_CPU_CONTROL_RUN);
@@ -10296,6 +10326,22 @@ static void dcp_v27_dpms_off_locked(struct apple_dcp *dcp);
 static int dcp_v27_dpms_on_locked(struct apple_dcp *dcp, bool present);
 static void dcp_unbind_stop_13_5(struct apple_dcp *dcp);
 
+static void dcp_unbind_quiesce_coproc(struct apple_dcp *dcp)
+{
+	dcp_unbind_stop_13_5(dcp);
+	if (!READ_ONCE(dcp->retain_dma) && !dcp_shutdown_domains_off(dcp) &&
+	    dcp_coproc_running(dcp)) {
+		dev_warn(dcp->dev,
+			 "unbind: DCP coprocessor still running; retaining live DMA buffers\n");
+		if (dcp_retain_live_session(dcp))
+			WRITE_ONCE(dcp->retain_dma, true);
+	}
+	if (READ_ONCE(dcp->retain_dma) && dcp->crtc && !dcp->drm_retained) {
+		drm_dev_get(dcp->crtc->base.dev);
+		dcp->drm_retained = true;
+	}
+}
+
 /*
  * Unbind after an S2R-style stop (DPMS off, or a sleep): the firmware no longer runs
  * and RTKit refuses every message to it, so asking an endpoint to shut down only waits
@@ -10554,18 +10600,7 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 	if (dcp->shmem)
 		iomfb_shutdown(dcp);
 
-	dcp_unbind_stop_13_5(dcp);
-	if (!READ_ONCE(dcp->retain_dma) && !dcp_shutdown_domains_off(dcp) &&
-	    dcp_coproc_running(dcp)) {
-		dev_warn(dcp->dev,
-			 "unbind: DCP coprocessor still running; retaining live DMA buffers\n");
-		if (dcp_retain_live_session(dcp))
-			WRITE_ONCE(dcp->retain_dma, true);
-		if (dcp->crtc && !dcp->drm_retained) {
-			drm_dev_get(dcp->crtc->base.dev);
-			dcp->drm_retained = true;
-		}
-	}
+	dcp_unbind_quiesce_coproc(dcp);
 
 	iomfb_queue_stop(dcp);
 	iomfb_v27_idle_cache_release_obj(dcp);
@@ -16741,15 +16776,64 @@ static void dcp_s2r_13_5_darts_lit(struct apple_dcp *dcp)
  * firmware refused to idle; it is running, and the sleep is refused, since the
  * sleep would cut its power anyway.
  */
+static int dcp_13_5_rtkit_idle(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_13_5_rtkit_idle, dcp);
+	apple_rtkit_set_oslog_echo(dcp->rtk, true);
+	return apple_rtkit_idle(dcp->rtk);
+}
+
+static int dcp_13_5_quiesce_and_halt(struct apple_dcp *dcp, const char *ctx)
+{
+	void __iomem *ctl = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	int ret, a500 = 0;
+
+	if (dcp->shmem) {
+		/* A busy channel can't be sent on: the calls before it are answered first. */
+		if (iomfb_wait_channels_idle(dcp, 100))
+			dev_warn(dcp->dev,
+				 "%s: firmware calls still in flight before A500\n",
+				 ctx);
+		a500 = dcp_s2r_13_5_a500(dcp);
+		/* The firmware's callbacks after A500 are answered before the idle. */
+		usleep_range(5000, 6000);
+		if (iomfb_wait_channels_idle(dcp, 100))
+			dev_warn(dcp->dev,
+				 "%s: firmware calls still in flight before idle\n",
+				 ctx);
+	}
+
+	ret = dcp_13_5_rtkit_idle(dcp);
+	if (ret)
+		return ret;
+
+	/* No RX from here: the mailbox is detached and its work flushed. */
+	dcp_s2r_mailbox_off(dcp);
+	/*
+	 * A call still unanswered (A500 timed out, or a settle above gave up) never
+	 * will be: the restart starts every channel empty.
+	 */
+	if (a500)
+		dev_warn(dcp->dev, "%s: no reply to A500 (%d)\n", ctx, a500);
+	dcp->ch_cmd.depth = 0;
+	dcp->ch_oobcmd.depth = 0;
+	dcp->ch_cb.depth = 0;
+	dcp->ch_oobcb.depth = 0;
+	dcp->ch_async.depth = 0;
+	dcp->ch_oobasync.depth = 0;
+
+	writel(readl(ctl) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
+	(void)readl(ctl);
+	return 0;
+}
+
 static int dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
 {
-	void __iomem *ctl;
 	bool ext, t8103;
-	int ret, a500;
+	int ret;
 
 	if (!dcp_s2r_13_5_wanted(dcp))
 		return 1;
-	ctl = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
 	ext = dcp_s2r_13_5_is_ext(dcp);
 	t8103 = dcp->hw.s2r_13_5_retaining_context;
 
@@ -16791,16 +16875,7 @@ static int dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
 		iomfb_sleep_v13_3(dcp);
 	}
 
-	/* A busy channel can't be sent on: the calls before it are answered first. */
-	if (iomfb_wait_channels_idle(dcp, 100))
-		dev_warn(dcp->dev, "13.5 S2R: firmware calls still in flight before A500\n");
-	a500 = dcp_s2r_13_5_a500(dcp);
-	/* The firmware's callbacks after A500 are answered before the idle. */
-	usleep_range(5000, 6000);
-	if (iomfb_wait_channels_idle(dcp, 100))
-		dev_warn(dcp->dev, "13.5 S2R: firmware calls still in flight before idle\n");
-	apple_rtkit_set_oslog_echo(dcp->rtk, true);
-	ret = apple_rtkit_idle(dcp->rtk);
+	ret = dcp_13_5_quiesce_and_halt(dcp, "13.5 S2R");
 	if (ret) {
 		/* Still running: AP power back on, then left as for s2idle. */
 		dev_warn(dcp->dev, "13.5 S2R: firmware idle failed (%d), refusing the sleep\n", ret);
@@ -16815,21 +16890,6 @@ static int dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
 			dcp_s2r_put_darts(dcp);
 		return -EBUSY;
 	}
-	/* No RX from here: the mailbox is detached and its work flushed. */
-	apple_rtkit_mailbox_off(dcp->rtk);
-	/*
-	 * A call still unanswered (A500 timed out, or a settle above gave up) never
-	 * will be: the restart starts every channel empty.
-	 */
-	if (a500)
-		dev_warn(dcp->dev, "13.5 S2R: no reply to A500 (%d)\n", a500);
-	dcp->ch_cmd.depth = 0;
-	dcp->ch_oobcmd.depth = 0;
-	dcp->ch_cb.depth = 0;
-	dcp->ch_oobcb.depth = 0;
-	dcp->ch_async.depth = 0;
-	dcp->ch_oobasync.depth = 0;
-	writel(readl(ctl) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
 	if (t8103) {
 		/*
 		 * T8020 DARTs lose TTBR/TCR when DISP_CPU powers off: stop and
@@ -17072,13 +17132,6 @@ static bool dcp_s2r_13_5_resume(struct apple_dcp *dcp)
 	return true;
 }
 
-static int dcp_unbind_13_5_rtkit_idle(struct apple_dcp *dcp)
-{
-	KUNIT_STATIC_STUB_REDIRECT(dcp_unbind_13_5_rtkit_idle, dcp);
-	apple_rtkit_set_oslog_echo(dcp->rtk, true);
-	return apple_rtkit_idle(dcp->rtk);
-}
-
 /*
  * Quiesce and halt a running 13.5 DCP coprocessor during component unbind
  * before devres releases PIODMA, RTKit shared buffers, and dcp->shmem.
@@ -17087,28 +17140,17 @@ static int dcp_unbind_13_5_rtkit_idle(struct apple_dcp *dcp)
  */
 static void dcp_unbind_stop_13_5(struct apple_dcp *dcp)
 {
-	void __iomem *ctl;
-	int ret, a500 = 0;
+	int ret;
 
-	if (READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->retain_dma) ||
-	    READ_ONCE(dcp->crashed) || IS_ERR_OR_NULL(dcp->rtk) ||
-	    IS_ERR_OR_NULL(dcp->coproc_reg))
+	if (READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->sleep_cold_stopped) ||
+	    READ_ONCE(dcp->retain_dma) || READ_ONCE(dcp->crashed) ||
+	    IS_ERR_OR_NULL(dcp->rtk) || IS_ERR_OR_NULL(dcp->coproc_reg) ||
+	    !dcp_coproc_reg_readable(dcp))
 		return;
 	if (!dcp_s2r_13_5_layout(dcp))
 		return;
 
-	if (dcp->shmem) {
-		if (iomfb_wait_channels_idle(dcp, 100))
-			dev_warn(dcp->dev,
-				 "unbind: firmware calls still in flight before A500\n");
-		a500 = dcp_s2r_13_5_a500(dcp);
-		usleep_range(5000, 6000);
-		if (iomfb_wait_channels_idle(dcp, 100))
-			dev_warn(dcp->dev,
-				 "unbind: firmware calls still in flight before idle\n");
-	}
-
-	ret = dcp_unbind_13_5_rtkit_idle(dcp);
+	ret = dcp_13_5_quiesce_and_halt(dcp, "unbind");
 	if (ret) {
 		dev_warn(dcp->dev,
 			 "unbind: 13.5 firmware idle failed (%d), retaining live session\n",
@@ -17119,18 +17161,6 @@ static void dcp_unbind_stop_13_5(struct apple_dcp *dcp)
 		return;
 	}
 
-	dcp_s2r_mailbox_off(dcp);
-	if (a500)
-		dev_warn(dcp->dev, "unbind: no reply to A500 (%d)\n", a500);
-	dcp->ch_cmd.depth = 0;
-	dcp->ch_oobcmd.depth = 0;
-	dcp->ch_cb.depth = 0;
-	dcp->ch_oobcb.depth = 0;
-	dcp->ch_async.depth = 0;
-	dcp->ch_oobasync.depth = 0;
-
-	ctl = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
-	writel(readl(ctl) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
 	WRITE_ONCE(dcp->s2r_fw_down, true);
 	dcp_mark_session_halted(dcp);
 }

@@ -37,6 +37,11 @@ MUTATIONS: dict[str, tuple[str, str, str]] = {
         "\tif (!retain && dcp_coproc_running(dcp)) {",
         "\tif (false && !retain && dcp_coproc_running(dcp)) {",
     ),
+    "drop-sleep-cold-stopped-guard": (
+        "dcp.c",
+        "\tif (READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->sleep_cold_stopped) ||",
+        "\tif (READ_ONCE(dcp->s2r_fw_down) ||",
+    ),
 }
 
 HARNESS = r"""
@@ -54,6 +59,8 @@ typedef uint64_t dma_addr_t;
 #define KUNIT_STATIC_STUB_REDIRECT(...) do {} while (0)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define IS_ERR_OR_NULL(ptr) (!(ptr) || (uintptr_t)(ptr) >= (uintptr_t)-4095L)
+#define ERR_PTR(err) ((void *)(intptr_t)(err))
 #define readl_relaxed(addr) (*(const volatile u32 *)(addr))
 #define dev_info(dev, fmt, ...) do { (void)(dev); } while (0)
 #define dev_warn(dev, fmt, ...) do { (void)(dev); } while (0)
@@ -78,8 +85,11 @@ enum system_states {
 
 static enum system_states system_state = SYSTEM_RUNNING;
 static bool fake_hibernating;
+static int fake_sleep_domain_check_ret;
+static bool fake_sleep_domain_full = true;
 
-struct device { int dummy; };
+struct device_node { int dummy; };
+struct device { struct device_node *of_node; };
 struct apple_rtkit { int id; };
 struct completion { int done; };
 struct kref { int ref; };
@@ -96,6 +106,7 @@ struct apple_dcp {
 	bool dpms_powered_off;
 	bool ext_idle_domains_off;
 	bool s2r_fw_down;
+	bool sleep_cold_stopped;
 	bool crashed;
 	bool t6041_ext_idle;
 	bool retain_dma;
@@ -113,6 +124,16 @@ static int shmem_free_calls;
 static int set_power_state_calls;
 
 static bool dcp_hibernating(void) { return fake_hibernating; }
+static struct device_node fake_cpu_pd;
+static struct device_node *of_parse_phandle(const struct device_node *np, const char *name, int index)
+{
+	(void)name;
+	(void)index;
+	return np ? &fake_cpu_pd : NULL;
+}
+static void of_node_put(struct device_node *np) { (void)np; }
+static int apple_sleep_domain_check(struct device_node *pd) { (void)pd; return fake_sleep_domain_check_ret; }
+static bool apple_sleep_domain_full(struct device_node *pd) { (void)pd; return fake_sleep_domain_full; }
 static void dcp_ext272_unbind_native(struct apple_dcp *dcp) { (void)dcp; }
 static int dcp_retain_live_session(struct apple_dcp *dcp)
 {
@@ -266,6 +287,30 @@ int main(void)
 		assert(retain_session_calls == 0 && !dcp.retain_dma);
 		assert(free_calls == 1 && retain_free_calls == 0);
 		assert(shmem_free_calls == 1 && !dcp.shmem && !dcp.shmem_iova);
+
+		/* 9. sleep_cold_stopped skips coproc MMIO read even if RUN bit would read 1. */
+		fake_coproc[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] =
+			APPLE_DCP_COPROC_CPU_CONTROL_RUN;
+		dcp.sleep_cold_stopped = true;
+		assert(!dcp_coproc_running(&dcp));
+		dcp.sleep_cold_stopped = false;
+
+		/* 10. ERR_PTR coproc_reg returns false without dereferencing. */
+		dcp.coproc_reg = ERR_PTR(-19);
+		assert(!dcp_coproc_running(&dcp));
+
+		/* 11. Powered-down DISP_CPU domain skips coproc MMIO read. */
+		{
+			struct device_node np = {};
+			dev.of_node = &np;
+			dcp.coproc_reg = fake_coproc;
+			fake_sleep_domain_check_ret = 0;
+			fake_sleep_domain_full = false;
+			assert(!dcp_coproc_running(&dcp));
+			fake_sleep_domain_full = true;
+			assert(dcp_coproc_running(&dcp));
+			dev.of_node = NULL;
+		}
 		dcp.coproc_reg = NULL;
 	}
 
@@ -309,6 +354,7 @@ def main() -> int:
     extracted = "\n\n".join([
         function(iomfb_c_src, r"^void iomfb_free_shmem\([^\n]*\n\{"),
         function(dcp_src, r"^static bool dcp_shutdown_domains_off\([^\n]*\n\{"),
+        function(dcp_src, r"^static bool dcp_coproc_reg_readable\([^\n]*\n\{"),
         function(dcp_src, r"^static bool dcp_coproc_running\([^\n]*\n\{"),
         function(dcp_src, r"^static bool dcp_unbind_wakes_ext_idle\([^\n]*\n\{"),
         function(dcp_src, r"^static void dcp_rtkit_free\([^\n]*\n\{"),
