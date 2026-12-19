@@ -4657,6 +4657,7 @@ int tipd_replug_request(struct tps6598x *tps, u8 seconds)
 		return -EOPNOTSUPP;
 	return tipd_replug_queue(tps, seconds);
 }
+EXPORT_SYMBOL_IF_KUNIT(tipd_replug_request);
 
 /* How long a restarted controller may take to run, after its first second (CD321X_RESET_MS). */
 #define CD321X_RESET_UP_MS	2000
