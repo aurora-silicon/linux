@@ -12,3 +12,7 @@
 &avd {
 	status = "okay";
 };
+
+&pmp_report_avd {
+	status = "okay";
+};
