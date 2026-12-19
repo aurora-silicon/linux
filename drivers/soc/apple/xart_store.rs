@@ -127,9 +127,6 @@ pub(crate) struct Store<I: XartIo = shim::StoreFile> {
     slots: KVec<Slot>,
     revision: u64,
     writes_enabled: bool,
-    /// Set when a block write succeeded but the follow-up `sync()` returned an
-    /// error; `flush_pending_deletes()` syncs before zeroing superseded slots.
-    needs_sync: bool,
     valid_records: usize,
     malformed_records: usize,
     duplicate_records: usize,
@@ -233,7 +230,6 @@ impl<I: XartIo> Store<I> {
             // Discovery is always read-only. Do not arm even repair writes
             // until the required root records have validated.
             writes_enabled: false,
-            needs_sync: false,
             valid_records: 0,
             malformed_records: 0,
             duplicate_records: 0,
@@ -374,21 +370,10 @@ impl<I: XartIo> Store<I> {
         self.file.sync()
     }
 
-    /// Zeroes and syncs every superseded `PendingDelete` slot. If a prior write
-    /// succeeded on the block device but failed `sync()`, syncs first so the
-    /// replacement slot is durable before any superseded slot is cleared.
+    /// Zeroes and syncs every `PendingDelete` slot, always rewriting the zero
+    /// header block before `sync()` so a failed buffered writeback is retried
+    /// cleanly.
     fn flush_pending_deletes(&mut self) -> Result<()> {
-        let has_pending = self
-            .slots
-            .iter()
-            .any(|slot| slot.state == SlotState::PendingDelete);
-        if !has_pending {
-            return Ok(());
-        }
-        if self.needs_sync {
-            self.file.sync()?;
-            self.needs_sync = false;
-        }
         let mut first_err: Option<Error> = None;
         for idx in 0..self.slots.len() {
             if self.slots[idx].state != SlotState::PendingDelete {
@@ -488,9 +473,9 @@ impl<I: XartIo> Store<I> {
             }
         }
 
-        // Retry any superseded slots left pending by an earlier I/O error
-        // before allocating a free slot.
-        let _ = self.flush_pending_deletes();
+        // Flush any slots left pending deletion by an earlier I/O error before
+        // allocating a fresh slot and writing a new record.
+        self.flush_pending_deletes()?;
 
         let old = self.find(key);
         // A new key skips the first free slot; a replacement reuses it.
@@ -507,12 +492,21 @@ impl<I: XartIo> Store<I> {
         raw[REVISION..REVISION + 8].copy_from_slice(&revision.to_le_bytes());
         raw[PAYLOAD..PAYLOAD + value.len()].copy_from_slice(value);
 
-        // Record the replacement slot and revision in memory as soon as its
-        // block write succeeds so a failed sync() never leaves memory behind
-        // disk. Keep any superseded slot in `PendingDelete` until both the
-        // replacement sync and the old slot's zero+sync succeed.
-        self.file
-            .write_block_exact(self.base + Self::slot_offset(fresh), &raw)?;
+        // The new record becomes authoritative only after its complete slot is
+        // durable. If writing or syncing `fresh` fails, keep `old` live and
+        // track `fresh` as `PendingDelete` (advancing `self.revision`) so a
+        // partial or unacknowledged write on the block device is never reused
+        // or left stale before being explicitly zeroed and synced.
+        self.revision = revision;
+        if let Err(e) = self
+            .file
+            .write_block_exact(self.base + Self::slot_offset(fresh), &raw)
+            .and_then(|()| self.file.sync())
+        {
+            self.slots[fresh].mark_pending_delete();
+            return Err(e);
+        }
+
         self.slots[fresh] = Slot {
             state: SlotState::Live,
             key: *key,
@@ -520,17 +514,10 @@ impl<I: XartIo> Store<I> {
             crc,
             revision,
         };
-        self.revision = revision;
         if let Some(old) = old {
             self.slots[old].mark_pending_delete();
         }
         self.valid_records = self.live_count();
-
-        if let Err(e) = self.file.sync() {
-            self.needs_sync = true;
-            return Err(e);
-        }
-        self.needs_sync = false;
 
         self.flush_pending_deletes()?;
         Ok(())
@@ -569,6 +556,9 @@ impl<I: XartIo> Store<I> {
             return Err(EINVAL);
         }
         let Some(idx) = self.find(key) else {
+            if self.writes_enabled {
+                self.flush_pending_deletes()?;
+            }
             return Ok(false);
         };
         if !self.writes_enabled {
@@ -577,17 +567,18 @@ impl<I: XartIo> Store<I> {
         if let Some(guard) = self.guard.as_mut() {
             guard.check(key, false)?;
         }
-        // Once the slot's header block is zeroed on the block device, reflect
-        // the removal in memory even if sync() subsequently returns an error.
-        self.write_zero_block(idx)?;
-        self.slots[idx] = Slot::FREE;
+
+        // Flush any older `PendingDelete` copies before removing the live slot
+        // so a crash or error cannot leave an older revision behind as the sole
+        // surviving copy and resurrect the deleted key on the next boot.
+        self.flush_pending_deletes()?;
+
+        // Keep `idx` in `PendingDelete` until both the zero block write and the
+        // follow-up `sync()` succeed so a failed buffered writeback never frees
+        // the slot early or lets a retry return `Ok(false)` unsynced.
+        self.slots[idx].mark_pending_delete();
         self.valid_records = self.live_count();
-        if let Err(e) = self.file.sync() {
-            self.needs_sync = true;
-            return Err(e);
-        }
-        self.needs_sync = false;
-        let _ = self.flush_pending_deletes();
+        self.flush_pending_deletes()?;
         Ok(true)
     }
 
@@ -676,18 +667,20 @@ pub(crate) const fn crc32_ieee(data: &[u8]) -> u32 {
 
 static_assert!(crc32_ieee(b"123456789") == 0xcbf4_3926);
 
-
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[::kernel::macros::kunit_tests(apple_sep_xart_store)]
 mod tests {
     use super::*;
     use kernel::sync::{Arc, Mutex};
 
     struct MemState {
-        slots: KVec<Option<KVec<u8>>>,
+        durable: KVec<Option<KVec<u8>>>,
+        staged: KVec<Option<KVec<u8>>>,
         write_calls: usize,
         sync_calls: usize,
         fail_write_at: Option<usize>,
         fail_sync_at: Option<usize>,
+        persist_on_sync_fail: bool,
     }
 
     #[derive(Clone)]
@@ -698,17 +691,21 @@ mod tests {
     impl MemoryBlock {
         fn new() -> Result<Self> {
             let num_slots = (STORE_SIZE / SLOT_SIZE as u64) as usize + 1;
-            let mut slots = KVec::with_capacity(num_slots, GFP_KERNEL)?;
+            let mut durable = KVec::with_capacity(num_slots, GFP_KERNEL)?;
+            let mut staged = KVec::with_capacity(num_slots, GFP_KERNEL)?;
             for _ in 0..num_slots {
-                slots.push(None, GFP_KERNEL)?;
+                durable.push(None, GFP_KERNEL)?;
+                staged.push(None, GFP_KERNEL)?;
             }
             let inner = Arc::pin_init(
                 kernel::new_mutex!(MemState {
-                    slots,
+                    durable,
+                    staged,
                     write_calls: 0,
                     sync_calls: 0,
                     fail_write_at: None,
                     fail_sync_at: None,
+                    persist_on_sync_fail: false,
                 }),
                 GFP_KERNEL,
             )?;
@@ -726,7 +723,8 @@ mod tests {
             raw[REVISION..REVISION + 8].copy_from_slice(&revision.to_le_bytes());
             raw[PAYLOAD..PAYLOAD + value.len()].copy_from_slice(value);
             let mut st = self.inner.lock();
-            st.slots[slot] = Some(raw);
+            st.durable[slot] = Some(raw);
+            st.staged[slot] = None;
             Ok(())
         }
 
@@ -742,11 +740,34 @@ mod tests {
             st.fail_sync_at = call;
         }
 
+        fn set_persist_on_sync_fail(&self, persist: bool) {
+            let mut st = self.inner.lock();
+            st.persist_on_sync_fail = persist;
+        }
+
         fn slot_kind(&self, slot: usize) -> u8 {
             let st = self.inner.lock();
-            st.slots[slot]
+            st.durable[slot]
                 .as_ref()
                 .map_or(0, |buf| buf[KEY_KIND])
+        }
+
+        /// Returns a fresh backing store containing only durable writes,
+        /// modeling a reboot that drops any unsynced page-cache pages.
+        fn snapshot_durable(&self) -> Result<Self> {
+            let snap = Self::new()?;
+            let st = self.inner.lock();
+            let mut dst = snap.inner.lock();
+            for idx in 0..st.durable.len() {
+                if let Some(src) = st.durable[idx].as_ref() {
+                    let mut copy = KVec::with_capacity(src.len(), GFP_KERNEL)?;
+                    copy.extend_from_slice(src.as_slice(), GFP_KERNEL)?;
+                    dst.durable[idx] = Some(copy);
+                }
+            }
+            drop(dst);
+            drop(st);
+            Ok(snap)
         }
     }
 
@@ -767,7 +788,8 @@ mod tests {
                 let slot = abs / SLOT_SIZE;
                 let off = abs % SLOT_SIZE;
                 let chunk = (SLOT_SIZE - off).min(buf.len() - pos);
-                match st.slots[slot].as_ref() {
+                let backing = st.staged[slot].as_ref().or(st.durable[slot].as_ref());
+                match backing {
                     Some(data) => buf[pos..pos + chunk].copy_from_slice(&data[off..off + chunk]),
                     None => buf[pos..pos + chunk].fill(0),
                 }
@@ -792,12 +814,16 @@ mod tests {
                 let slot = abs / SLOT_SIZE;
                 let off = abs % SLOT_SIZE;
                 let chunk = (SLOT_SIZE - off).min(buf.len() - pos);
-                if st.slots[slot].is_none() {
-                    let mut blank = KVec::with_capacity(SLOT_SIZE, GFP_KERNEL)?;
-                    blank.resize(SLOT_SIZE, 0, GFP_KERNEL)?;
-                    st.slots[slot] = Some(blank);
+                if st.staged[slot].is_none() {
+                    let mut page = KVec::with_capacity(SLOT_SIZE, GFP_KERNEL)?;
+                    if let Some(dur) = st.durable[slot].as_ref() {
+                        page.extend_from_slice(dur.as_slice(), GFP_KERNEL)?;
+                    } else {
+                        page.resize(SLOT_SIZE, 0, GFP_KERNEL)?;
+                    }
+                    st.staged[slot] = Some(page);
                 }
-                if let Some(data) = st.slots[slot].as_mut() {
+                if let Some(data) = st.staged[slot].as_mut() {
                     data[off..off + chunk].copy_from_slice(&buf[pos..pos + chunk]);
                 }
                 pos += chunk;
@@ -808,7 +834,21 @@ mod tests {
         fn sync(&self) -> Result<()> {
             let mut st = self.inner.lock();
             st.sync_calls += 1;
-            if st.fail_sync_at == Some(st.sync_calls) {
+            let failed = st.fail_sync_at == Some(st.sync_calls);
+            if failed && !st.persist_on_sync_fail {
+                // Model Linux buffered block writeback errors, which drop
+                // failed dirty pages and report the error once.
+                for slot in st.staged.iter_mut() {
+                    *slot = None;
+                }
+                return Err(EIO);
+            }
+            for idx in 0..st.staged.len() {
+                if let Some(page) = st.staged[idx].take() {
+                    st.durable[idx] = Some(page);
+                }
+            }
+            if failed {
                 return Err(EIO);
             }
             Ok(())
@@ -834,15 +874,15 @@ mod tests {
         disk.set_fail_write_at(Some(2));
         assert!(store.write(&key, b"new-value").is_err());
 
-        // Replacement is live in memory; old slot 2 is PendingDelete, not Free.
+        // Replacement is durable and live; old slot 2 is PendingDelete, not Free.
         assert_eq!(store.read(&key).unwrap().unwrap().as_slice(), b"new-value");
         assert_eq!(store.slots[2].state, SlotState::PendingDelete);
         assert_eq!(store.summary().1, 3);
         assert_eq!(store.summary().2, 11);
         assert_ne!(disk.slot_kind(2), 0);
 
-        // Reopening writable right now would fail closed due to duplicate on disk.
-        assert!(Store::open_file(disk.clone(), true, 0).is_err());
+        // Reopening writable right now fails closed due to the duplicate on disk.
+        assert!(Store::open_file(disk.snapshot_durable().unwrap(), true, 0).is_err());
 
         // Once storage recovers, the next write flushes PendingDelete slot 2.
         disk.set_fail_write_at(None);
@@ -850,7 +890,7 @@ mod tests {
         assert_eq!(store.slots[2].state, SlotState::Free);
         assert_eq!(disk.slot_kind(2), 0);
 
-        let reopened = Store::open_file(disk.clone(), true, 0).unwrap();
+        let reopened = Store::open_file(disk.snapshot_durable().unwrap(), true, 0).unwrap();
         let (_, valid, rev, malformed, dups, _, writable) = reopened.summary();
         assert!(writable);
         assert_eq!(valid, 4);
@@ -862,82 +902,197 @@ mod tests {
     }
 
     #[test]
-    fn test_write_sync_error_keeps_memory_and_revision_in_sync() {
+    fn test_write_sync_error_drops_dirty_pages_and_preserves_old_key() {
         let key = Key::new(3, [0x33; 16]);
+        let key2 = Key::new(3, [0x34; 16]);
         let disk = seeded_disk(key, b"v1").unwrap();
         let mut store = Store::open_file(disk.clone(), true, 0).unwrap();
 
-        // Fail the 1st sync() immediately after writing the replacement slot.
+        // Fail the 1st sync() after writing fresh slot 3; buffered writeback
+        // drops the unsynced dirty pages for slot 3.
         disk.set_fail_sync_at(Some(1));
         assert!(store.write(&key, b"v2").is_err());
 
-        // Memory and revision reflect v2; old slot 2 stays intact on disk
-        // in PendingDelete until v2 is synced.
-        assert!(store.needs_sync);
-        assert_eq!(store.read(&key).unwrap().unwrap().as_slice(), b"v2");
+        // Old slot 2 stays Live and readable; slot 3 is PendingDelete (not Free)
+        // and revision advanced so no future write collides with rev 11.
+        assert_eq!(store.slots[2].state, SlotState::Live);
+        assert_eq!(store.slots[3].state, SlotState::PendingDelete);
+        assert_eq!(store.summary().1, 3);
         assert_eq!(store.summary().2, 11);
-        assert_eq!(store.slots[2].state, SlotState::PendingDelete);
+        assert_ne!(disk.slot_kind(2), 0);
+        assert_eq!(disk.slot_kind(3), 0);
+        assert_eq!(store.read(&key).unwrap().unwrap().as_slice(), b"v1");
+
+        // Writing an unrelated key zeroes PendingDelete slot 3 and must NOT
+        // zero old slot 2, preserving `key = v1` across reboot.
+        disk.set_fail_sync_at(None);
+        assert!(store.write(&key2, b"other").is_ok());
+        assert_eq!(store.slots[2].state, SlotState::Live);
+        assert_eq!(store.slots[3].state, SlotState::Free);
         assert_ne!(disk.slot_kind(2), 0);
 
-        // Clear fault and write v3: pending sync + old slot 2 cleanup run first.
-        disk.set_fail_sync_at(None);
-        assert!(store.write(&key, b"v3").is_ok());
-        assert!(!store.needs_sync);
-        assert_eq!(store.summary().2, 12);
-
-        let reopened = Store::open_file(disk.clone(), true, 0).unwrap();
+        let reopened = Store::open_file(disk.snapshot_durable().unwrap(), true, 0).unwrap();
         let (_, valid, rev, malformed, dups, _, writable) = reopened.summary();
         assert!(writable);
-        assert_eq!(valid, 3);
+        assert_eq!(valid, 4);
         assert_eq!(rev, 12);
         assert_eq!(malformed, 0);
         assert_eq!(dups, 0);
-        assert_eq!(reopened.read(&key).unwrap().unwrap().as_slice(), b"v3");
+        assert_eq!(reopened.read(&key).unwrap().unwrap().as_slice(), b"v1");
+        assert_eq!(reopened.read(&key2).unwrap().unwrap().as_slice(), b"other");
+
+        // Replacing `key` afterward commits v3 cleanly.
+        assert!(store.write(&key, b"v3").is_ok());
+        let reopened2 = Store::open_file(disk.snapshot_durable().unwrap(), true, 0).unwrap();
+        assert!(reopened2.writes_enabled());
+        assert_eq!(reopened2.summary().4, 0);
+        assert_eq!(reopened2.read(&key).unwrap().unwrap().as_slice(), b"v3");
     }
 
     #[test]
-    fn test_delete_old_sync_error_keeps_pending_delete_until_synced() {
+    fn test_write_sync_error_after_persist_cleans_unacked_slot() {
+        let key = Key::new(3, [0x35; 16]);
+        let key2 = Key::new(3, [0x36; 16]);
+        let disk = seeded_disk(key, b"v1").unwrap();
+        let mut store = Store::open_file(disk.clone(), true, 0).unwrap();
+
+        // Model a cache-flush error where slot 3 actually reached disk before
+        // sync() returned EIO.
+        disk.set_persist_on_sync_fail(true);
+        disk.set_fail_sync_at(Some(1));
+        assert!(store.write(&key, b"v2").is_err());
+
+        assert_eq!(store.slots[2].state, SlotState::Live);
+        assert_eq!(store.slots[3].state, SlotState::PendingDelete);
+        assert_ne!(disk.slot_kind(2), 0);
+        assert_ne!(disk.slot_kind(3), 0);
+        assert_eq!(store.read(&key).unwrap().unwrap().as_slice(), b"v1");
+
+        // Next write clears the unacknowledged slot 3 before writing key2.
+        disk.set_persist_on_sync_fail(false);
+        disk.set_fail_sync_at(None);
+        assert!(store.write(&key2, b"other").is_ok());
+        assert_eq!(store.slots[3].state, SlotState::Free);
+        assert_eq!(disk.slot_kind(3), 0);
+
+        let reopened = Store::open_file(disk.snapshot_durable().unwrap(), true, 0).unwrap();
+        assert!(reopened.writes_enabled());
+        assert_eq!(reopened.summary().4, 0);
+        assert_eq!(reopened.read(&key).unwrap().unwrap().as_slice(), b"v1");
+        assert_eq!(reopened.read(&key2).unwrap().unwrap().as_slice(), b"other");
+    }
+
+    #[test]
+    fn test_delete_old_sync_error_rewrites_zero_block_on_retry() {
         let key = Key::new(3, [0x44; 16]);
         let key2 = Key::new(3, [0x55; 16]);
         let disk = seeded_disk(key, b"v1").unwrap();
         let mut store = Store::open_file(disk.clone(), true, 0).unwrap();
 
-        // 1st sync (fresh) succeeds; 2nd sync (delete_slot(old)) fails.
+        // 1st sync (fresh v2) succeeds; 2nd sync (delete_slot(old)) fails and
+        // drops the dirty zero block so slot 2 still holds v1 on disk.
         disk.set_fail_sync_at(Some(2));
         assert!(store.write(&key, b"v2").is_err());
         assert_eq!(store.slots[2].state, SlotState::PendingDelete);
+        assert_ne!(disk.slot_kind(2), 0);
         assert_eq!(store.read(&key).unwrap().unwrap().as_slice(), b"v2");
 
-        // Recovery clears PendingDelete slot 2 cleanly.
+        // Recovery rewrites the zero block to slot 2 and syncs it cleanly.
         disk.set_fail_sync_at(None);
         assert!(store.write(&key2, b"extra").is_ok());
         assert_eq!(store.slots[2].state, SlotState::Free);
+        assert_eq!(disk.slot_kind(2), 0);
 
-        let reopened = Store::open_file(disk.clone(), true, 0).unwrap();
+        let reopened = Store::open_file(disk.snapshot_durable().unwrap(), true, 0).unwrap();
         assert!(reopened.writes_enabled());
         assert_eq!(reopened.summary().4, 0);
         assert_eq!(reopened.read(&key).unwrap().unwrap().as_slice(), b"v2");
+        assert_eq!(reopened.read(&key2).unwrap().unwrap().as_slice(), b"extra");
     }
 
     #[test]
-    fn test_delete_sync_error_marks_slot_free() {
+    fn test_delete_flushes_pending_old_before_zeroing_live() {
+        let key = Key::new(3, [0x61; 16]);
+        let disk = seeded_disk(key, b"v1").unwrap();
+        let mut store = Store::open_file(disk.clone(), true, 0).unwrap();
+
+        // Leave slot 2 (v1) PendingDelete on disk while slot 3 (v2) is Live.
+        disk.set_fail_sync_at(Some(2));
+        assert!(store.write(&key, b"v2").is_err());
+        assert_eq!(store.slots[2].state, SlotState::PendingDelete);
+        assert_eq!(store.slots[3].state, SlotState::Live);
+        assert_ne!(disk.slot_kind(2), 0);
+        assert_ne!(disk.slot_kind(3), 0);
+
+        // If flushing PendingDelete slot 2 fails, delete() must fail before
+        // touching Live slot 3 so stale v1 can never become the sole survivor.
+        disk.set_fail_sync_at(None);
+        disk.set_fail_write_at(Some(1));
+        assert!(store.delete(&key).is_err());
+        assert_eq!(store.slots[2].state, SlotState::PendingDelete);
+        assert_eq!(store.slots[3].state, SlotState::Live);
+        assert_ne!(disk.slot_kind(2), 0);
+        assert_ne!(disk.slot_kind(3), 0);
+
+        // If clearing slot 2 succeeds (1st sync) and clearing slot 3 fails
+        // (2nd sync), slot 2 is already durably zeroed and cannot resurrect v1.
+        disk.set_fail_write_at(None);
+        disk.set_fail_sync_at(Some(2));
+        assert!(store.delete(&key).is_err());
+        assert_eq!(store.slots[2].state, SlotState::Free);
+        assert_eq!(disk.slot_kind(2), 0);
+        assert_eq!(store.slots[3].state, SlotState::PendingDelete);
+
+        // Retrying delete() finishes clearing slot 3 via the None branch.
+        disk.set_fail_sync_at(None);
+        assert_eq!(store.delete(&key).unwrap(), false);
+        assert_eq!(store.slots[3].state, SlotState::Free);
+        assert_eq!(disk.slot_kind(3), 0);
+
+        let reopened = Store::open_file(disk.snapshot_durable().unwrap(), true, 0).unwrap();
+        assert!(reopened.writes_enabled());
+        assert_eq!(reopened.summary().4, 0);
+        assert!(reopened.read(&key).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_delete_sync_error_keeps_pending_and_retries_on_none_branch() {
         let key = Key::new(3, [0x66; 16]);
         let disk = seeded_disk(key, b"to-delete").unwrap();
         let mut store = Store::open_file(disk.clone(), true, 0).unwrap();
 
-        // Zero block write succeeds; follow-up sync() fails.
+        // Zero block write succeeds; follow-up sync() fails and drops the dirty
+        // zero block so slot 2 still holds the record on disk.
         disk.set_fail_sync_at(Some(1));
         assert!(store.delete(&key).is_err());
 
-        // Slot 2 is already zeroed on disk and must be Free in memory.
-        assert_eq!(disk.slot_kind(2), 0);
-        assert_eq!(store.slots[2].state, SlotState::Free);
+        // Slot 2 must stay PendingDelete (not reusable by find_free).
+        assert_ne!(disk.slot_kind(2), 0);
+        assert_eq!(store.slots[2].state, SlotState::PendingDelete);
+        assert_ne!(store.find_free(0), Some(2));
         assert_eq!(store.summary().1, 2);
         assert!(store.read(&key).unwrap().is_none());
 
+        // Retrying delete() while sync() still fails must return Err, not Ok(false).
+        disk.set_fail_sync_at(Some(1));
+        assert!(store.delete(&key).is_err());
+        assert_eq!(store.slots[2].state, SlotState::PendingDelete);
+        assert_ne!(disk.slot_kind(2), 0);
+
+        // Once storage recovers, retrying delete() rewrites the zero block and
+        // syncs slot 2 before returning Ok(false).
         disk.set_fail_sync_at(None);
+        assert_eq!(store.delete(&key).unwrap(), false);
+        assert_eq!(store.slots[2].state, SlotState::Free);
+        assert_eq!(disk.slot_kind(2), 0);
+
+        let reopened_deleted = Store::open_file(disk.snapshot_durable().unwrap(), true, 0).unwrap();
+        assert!(reopened_deleted.writes_enabled());
+        assert_eq!(reopened_deleted.summary().4, 0);
+        assert!(reopened_deleted.read(&key).unwrap().is_none());
+
         assert!(store.write(&key, b"recreated").is_ok());
-        let reopened = Store::open_file(disk.clone(), true, 0).unwrap();
+        let reopened = Store::open_file(disk.snapshot_durable().unwrap(), true, 0).unwrap();
         assert!(reopened.writes_enabled());
         assert_eq!(reopened.summary().4, 0);
         assert_eq!(reopened.read(&key).unwrap().unwrap().as_slice(), b"recreated");
