@@ -8,6 +8,7 @@
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
@@ -89,6 +90,15 @@ static int reg_read(struct pasemi_smbus *smbus, int reg)
 #define TXFIFO_WR(smbus, reg)	reg_write((smbus), REG_MTXFIFO, (reg))
 #define RXFIFO_RD(smbus)	reg_read((smbus), REG_MRXFIFO)
 
+static void pasemi_sync_irq(struct pasemi_smbus *smbus)
+{
+#if IS_ENABLED(CONFIG_I2C_PASEMI_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(pasemi_sync_irq, smbus);
+#endif
+	if (smbus->irq > 0)
+		synchronize_irq(smbus->irq);
+}
+
 static void pasemi_reset(struct pasemi_smbus *smbus)
 {
 	u32 val = (CTL_MTR | CTL_MRR | CTL_UJM | (smbus->clk_div & CTL_CLK_M));
@@ -115,15 +125,26 @@ static int pasemi_smb_wait_idle(struct pasemi_smbus *smbus, unsigned int *status
  */
 static bool pasemi_smb_recover(struct pasemi_smbus *smbus, unsigned int status)
 {
+	unsigned long flags;
+
 	if (!smbus->reset)
 		return false;
 
 	dev_warn(smbus->dev, "Bus is stuck (status 0x%08x xfstatus 0x%08x), resetting the controller\n",
 		 status, reg_read(smbus, REG_XFSTA));
+	if (smbus->use_irq) {
+		spin_lock_irqsave(&smbus->irq_lock, flags);
+		smbus->irq_active = false;
+		reg_write(smbus, REG_IMASK, 0);
+		(void)reg_read(smbus, REG_IMASK);
+		spin_unlock_irqrestore(&smbus->irq_lock, flags);
+		pasemi_sync_irq(smbus);
+	}
 	if (reset_control_reset(smbus->reset))
 		return false;
 
 	reg_write(smbus, REG_IMASK, 0);
+	(void)reg_read(smbus, REG_IMASK);
 	pasemi_reset(smbus);
 	return true;
 }
@@ -230,12 +251,28 @@ static int pasemi_smb_waitready(struct pasemi_smbus *smbus)
 	if (smbus->use_irq) {
 		unsigned long timeout = msecs_to_jiffies(PASEMI_TRANSFER_TIMEOUT_MS);
 		unsigned long time_left;
+		unsigned long flags;
 
+		spin_lock_irqsave(&smbus->irq_lock, flags);
 		reinit_completion(&smbus->irq_completion);
+		smbus->irq_active = true;
 		reg_write(smbus, REG_IMASK, SMSTA_XEN | SMSTA_MTN);
+		spin_unlock_irqrestore(&smbus->irq_lock, flags);
+
 		time_left = wait_for_completion_timeout(&smbus->irq_completion,
 							timeout);
-		reg_write(smbus, REG_IMASK, 0);
+
+		spin_lock_irqsave(&smbus->irq_lock, flags);
+		if (smbus->irq_active) {
+			smbus->irq_active = false;
+			reg_write(smbus, REG_IMASK, 0);
+			(void)reg_read(smbus, REG_IMASK);
+		}
+		spin_unlock_irqrestore(&smbus->irq_lock, flags);
+
+		if (!time_left)
+			pasemi_sync_irq(smbus);
+
 		status = reg_read(smbus, REG_SMSTA);
 
 		if (!time_left && !(status & (SMSTA_XEN | SMSTA_MTN))) {
@@ -588,15 +625,27 @@ static const struct i2c_algorithm smbus_algorithm = {
 	.functionality = pasemi_smb_func,
 };
 
-void pasemi_i2c_init(struct pasemi_smbus *smbus)
+void pasemi_i2c_hw_init(struct pasemi_smbus *smbus)
 {
-	init_completion(&smbus->irq_completion);
+	unsigned long flags;
 
 	if (smbus->hw_rev != PASEMI_HW_REV_PCI)
 		smbus->hw_rev = reg_read(smbus, REG_REV);
 
+	spin_lock_irqsave(&smbus->irq_lock, flags);
+	smbus->irq_active = false;
 	reg_write(smbus, REG_IMASK, 0);
+	(void)reg_read(smbus, REG_IMASK);
+	spin_unlock_irqrestore(&smbus->irq_lock, flags);
 	pasemi_reset(smbus);
+}
+EXPORT_SYMBOL_GPL(pasemi_i2c_hw_init);
+
+void pasemi_i2c_init(struct pasemi_smbus *smbus)
+{
+	spin_lock_init(&smbus->irq_lock);
+	init_completion(&smbus->irq_completion);
+	pasemi_i2c_hw_init(smbus);
 }
 EXPORT_SYMBOL_GPL(pasemi_i2c_init);
 
@@ -625,15 +674,28 @@ EXPORT_SYMBOL_GPL(pasemi_i2c_common_probe);
 irqreturn_t pasemi_irq_handler(int irq, void *dev_id)
 {
 	struct pasemi_smbus *smbus = dev_id;
+	unsigned long flags;
 	u32 mask, status;
+
+	spin_lock_irqsave(&smbus->irq_lock, flags);
+	if (!smbus->irq_active) {
+		spin_unlock_irqrestore(&smbus->irq_lock, flags);
+		return IRQ_NONE;
+	}
 
 	mask = reg_read(smbus, REG_IMASK);
 	status = reg_read(smbus, REG_SMSTA);
-	if (!(status & mask))
+	if (!(status & mask)) {
+		spin_unlock_irqrestore(&smbus->irq_lock, flags);
 		return IRQ_NONE;
+	}
 
+	smbus->irq_active = false;
 	reg_write(smbus, REG_IMASK, 0);
+	(void)reg_read(smbus, REG_IMASK);
 	complete(&smbus->irq_completion);
+	spin_unlock_irqrestore(&smbus->irq_lock, flags);
+
 	return IRQ_HANDLED;
 }
 EXPORT_SYMBOL_GPL(pasemi_irq_handler);
