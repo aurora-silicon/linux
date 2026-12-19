@@ -1382,12 +1382,12 @@ static bool apple_sleep_coproc_ready_node(const struct device_node *np)
 
 /*
  * Deep sleep offered at all, on an untested SoC (apple_sleep_soc.untested, on a node without
- * apple,sleep-tested) or a binned part; and on such a node, the commit allowed. The second is
- * for one sleep at a time: aurora-sleep-test sets it and clears it after.
+ * apple,sleep-tested); and on such a node, the commit allowed. The second is for one sleep at
+ * a time: aurora-sleep-test sets it and clears it after.
  */
 static bool sleep_deep;
 module_param_named(deep, sleep_deep, bool, 0444);
-MODULE_PARM_DESC(deep, "Untested SoC or binned part: offer deep sleep in mem_sleep (never the default)");
+MODULE_PARM_DESC(deep, "Untested SoC: offer deep sleep in mem_sleep (never the default)");
 static bool sleep_untested_commit;
 module_param_named(untested_commit, sleep_untested_commit, bool, 0644);
 MODULE_PARM_DESC(untested_commit,
@@ -9184,8 +9184,7 @@ static int apple_sleep_valid(suspend_state_t state)
 	/* Without the board's lists a deep sleep can't save or restore its words: not offered. */
 	if (apple_sleep && apple_sleep->ps_unread)
 		return 0;
-	return !apple_sleep || (!apple_sleep->untested && !apple_sleep->fewer_cpus) ||
-	       READ_ONCE(sleep_deep);
+	return !apple_sleep || !apple_sleep->untested || READ_ONCE(sleep_deep);
 }
 
 static const struct platform_suspend_ops apple_sleep_ops = {
@@ -11010,18 +11009,10 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	    s->soc->s2idle_ps_extra.count || s->soc->s2idle_aon_off.count ||
 	    s->apcie_phy_tunable)
 		s2idle_set_ops(&apple_sleep_s2idle_ops);
-	/*
-	 * Off on a binned part: there a wake has been seen to leave the SD reader and the PMP
-	 * down until a reboot. apple_sleep.deep=1 offers it, and s2idle stays the default.
-	 */
-	if (s->fewer_cpus) {
-		if (mem_sleep_current == PM_SUSPEND_MEM)
-			mem_sleep_current = PM_SUSPEND_TO_IDLE;
-		dev_info(dev, "%u of the profile's %u CPUs: deep sleep is %s, s2idle stays the default\n",
-			 num_possible_cpus(), s->soc->cpu_count,
-			 READ_ONCE(sleep_deep) ? "offered (apple_sleep.deep=1)" :
-			 "off (apple_sleep.deep=1 offers it)");
-	}
+	/* A binned part sleeps as the full one does: probe checked each of its cores. */
+	if (s->fewer_cpus)
+		dev_info(dev, "%u of the profile's %u CPUs (a binned part)\n",
+			 num_possible_cpus(), s->soc->cpu_count);
 	/* Not on an untested node: there it is asked for by name. */
 	if (s->untested && mem_sleep_current == PM_SUSPEND_MEM)
 		mem_sleep_current = PM_SUSPEND_TO_IDLE;
