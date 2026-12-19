@@ -3959,10 +3959,8 @@ impl SksmRenderGraph {
         let now = Instant::<Monotonic>::now();
         let deferred = self.tvb_deferred.is_some_and(|t| now - t < TVB_GROWTH_RETRY);
         let bytes = ((required - blocks) * self.tvb_blk_bytes) as u64;
-        let admitted = (idle && mandatory) || ddev.registration_data_with(|reg| {
-                let limit = reg.ledger.device_limit();
-                reg.ledger.device_used().saturating_add(bytes) <= limit - limit / 8
-            });
+        let admitted = (idle && mandatory)
+            || ddev.registration_data_with(|reg| reg.ledger.growth_fits(bytes));
         let step = if mandatory { tvb_step(blocks, required, idle, deferred, admitted) } else {
             tvb_auto_step(blocks, required, idle, deferred, admitted)
         };
@@ -6309,10 +6307,47 @@ impl Queue {
             sr.m5_install_end = Some(((sr.ta_item_prod, sr.fs_item_prod), rgen, shim::timer_ns()));
         }
     }
+
+    fn classic_compute_idle(&self, pipe: &ClassicCompPipe) -> bool {
+        // SAFETY: Both offsets lie within fw_scratch (CL_PIPE_SCRATCH_BYTES).
+        unsafe {
+            self.fw.classic_qstate_idle(
+                pipe.fw_scratch.cpu.add(CL_QSTATE_OFF),
+                pipe.fw_scratch.cpu.add(CL_USER_STAMP_OFF),
+                (pipe.submitted != 0).then_some(pipe.last_target),
+            )
+        }
+    }
+
+    /// Called only with the VM closed to new submissions. A signalled fence
+    /// alone cannot distinguish a successful drain from a reset.
+    pub(crate) fn idle_for_reclaim(&self) -> bool {
+        let Some(g) = self.inner.try_lock() else { return false };
+        if !self.fw.is_healthy() || self.fw.stopped()
+            || g.destroyed || g.closed != Closed::Open || g.kept_any()
+            || self.stamp_slot.in_flight() != 0 || self.render_stamp_slot.in_flight() != 0
+        {
+            return false;
+        }
+        if self.spec.is_classic() {
+            // The render pair belongs to the VM, even with multiple queues.
+            return g.classic_comp.as_ref().is_some_and(|pipe| self.classic_compute_idle(pipe));
+        }
+        g.sksm_compute.as_ref().is_none_or(|c| c.is_drained() && c.pool_settled())
+            && g.sksm_render.as_ref().is_none_or(|r| r.is_drained())
+            && g.sksm_siblings.iter().all(|s| {
+                s.slot.in_flight() == 0 && s.graph.is_drained() && s.graph.pool_settled()
+            })
+            && g.render_sibling.as_ref().is_none_or(|s| {
+                s.slot.in_flight() == 0 && s.graph.is_drained()
+            })
+    }
+
     pub(crate) fn kick(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         file: &kernel::drm::File<AuroraFile>, args: &uapi::drm_aurora_kick,
     ) -> Result {
+        let _resident = self.vm.enter_gpu(ddev.as_ref().as_ref())?;
         let mut pending = self.pending_kick.lock();
         let (mut outputs, mut out) = match pending.take() {
             Some(saved) if saved.matches(args) => (
@@ -9684,6 +9719,16 @@ impl Queue {
             return Next::Idle;
         };
         if let Some(next) = self.close_for_open_client() { return next; }
+        let _resident = match self.vm.enter_gpu(reg.as_ref().as_ref()) {
+            Ok(lease) => lease,
+            Err(e) => {
+                // Repopulating shmem can fail under sustained pressure.
+                // Resolve deferred fences and leave the VM closed for the
+                // next explicit submission instead of spinning the worker.
+                self.cancel_backlog(e);
+                return Next::Idle;
+            }
+        };
         if let Some(next) = self.settle_restart() { return next; }
         let _pool_claim = self.claim_g17p_comp_pool();
         loop {
@@ -9877,6 +9922,12 @@ impl Queue {
         }
         let worker = self.inner.lock().worker.take();
         drop(worker);
+        // Replay slots are released and the worker is joined. An empty
+        // queue has no work that could justify restoring an idle VM.
+        if !self.inner.lock().kept_any() {
+            if self.spec.is_classic() { self.fw.classic_forget_waiter(self.id); }
+            return;
+        }
         let deadline = crate::fence::now_ns().saturating_add(1_000_000_000);
         loop {
             let left_ms = deadline.saturating_sub(crate::fence::now_ns()) / 1_000_000;
@@ -10877,10 +10928,7 @@ impl Queue {
         let mut made = PendingExtensions { vm: &self.vm, exts: KVec::new() };
         let mut added = KVec::new();
         let admitted = |bytes| {
-            ddev.registration_data_with(|reg| {
-                let limit = reg.ledger.device_limit();
-                limit == 0 || reg.ledger.device_used().saturating_add(bytes) <= limit - limit / 8
-            })
+            ddev.registration_data_with(|reg| reg.ledger.growth_fits(bytes))
         };
         let prepared = (|| -> Result {
             let count = want.div_ceil(TVB_EXTENSION_BLOCKS);
@@ -11205,14 +11253,7 @@ impl Queue {
             };
         }
         if let Some(mut pipe) = comp_pipe {
-            // SAFETY: offsets lie within `fw_scratch` (`CL_PIPE_SCRATCH_BYTES` = 0x5000).
-            let drained = unsafe {
-                self.fw.classic_qstate_idle(
-                    pipe.fw_scratch.cpu.add(CL_QSTATE_OFF),
-                    pipe.fw_scratch.cpu.add(CL_USER_STAMP_OFF),
-                    (pipe.submitted != 0).then_some(pipe.last_target),
-                )
-            };
+            let drained = self.classic_compute_idle(&pipe);
             pipe.stamp_base = self.stamp_slot.current_stamp();
             if drained {
                 self.fw.finish_slot(self.event_id);
