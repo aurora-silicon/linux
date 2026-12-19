@@ -1602,6 +1602,11 @@ impl ChipSpec {
         self
     }
 
+    pub(crate) const fn with_sleep_sram(mut self, sram: SleepSram) -> Self {
+        self.sleep_sram = Some(sram);
+        self
+    }
+
     /// Number of ASIDs (one per VM) available to clients.
     #[inline]
     pub(crate) const fn user_asid_count(&self) -> usize {
@@ -2710,7 +2715,12 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         0x04_0800_0000,
         &MMIO_PROFILE_G15C,
         &CLASSIC_LAYOUT_G15C,
-    ),
+    )
+    .with_sleep_sram(SleepSram {
+        offset: 0xd6_0000,
+        save_len: 0x2_0000,
+        restore_len: 0x1_4000,
+    }),
     classic_42(
         "Apple G15D (M3 Ultra)",
         0x6032,

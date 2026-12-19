@@ -13,6 +13,7 @@ struct apple_mbox;
 #define AURORA_SLEEP_F_COMMIT_RAISES		BIT(3)
 #define AURORA_SLEEP_F_STRICT_RAISE_POLL	BIT(4)
 #define AURORA_SLEEP_F_BUSY_TOLERANT_LOWER	BIT(5)
+#define AURORA_SLEEP_F_COMMIT_SRAM		BIT(6)
 
 struct aurora_sleep_peer {
 	struct apple_rtkit *rtk;

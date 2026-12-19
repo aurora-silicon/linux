@@ -4375,6 +4375,7 @@ void *aurora_shim_memcg_active(void)
 
 /* Stage A deep-sleep-assisted controlled warm restart (J773g and J700). */
 
+#define AURORA_PS_RESET_MASK	(BIT(31) | GENMASK(12, 10))
 #define AURORA_PS_AUTO_ENABLE	BIT(28)
 #define AURORA_PS_AUTO		GENMASK(27, 24)
 #define AURORA_PS_MIN		GENMASK(19, 16)
@@ -4389,6 +4390,8 @@ void *aurora_shim_memcg_active(void)
 #define AURORA_ASC_CPU_CONTROL	0x44
 #define AURORA_ASC_CPU_STATUS	0x4
 #define AURORA_ASC_CPU_RUN	BIT(4)
+#define AURORA_MBOX_RECV_STOPPED BIT(1)
+#define AURORA_MBOX_STOP_TIMEOUT_US 10000
 
 struct aurora_sleep_pd {
 	struct notifier_block nb;
@@ -4846,8 +4849,13 @@ bool aurora_shim_stage_a_supported(struct device *dev, u32 flags,
 	    IS_ERR(syscon_node_to_regmap(ps->parent)))
 		return false;
 
-	if (classic)
+	if (classic) {
+		if ((flags & AURORA_SLEEP_F_COMMIT_SRAM) && req &&
+		    (!IS_REACHABLE(CONFIG_APPLE_PMP_REPORT) || !of_device_is_available(req) ||
+		     !req->parent || !of_device_is_available(req->parent)))
+			return false;
 		return !peers[0].mbox && !peers[1].rtk && aurora_sleep_g16_resources(gpu, ps);
+	}
 	return aurora_sleep_g17_resources(ps, req, flags, peers);
 }
 
@@ -4870,10 +4878,13 @@ struct aurora_sleep_commit {
 	int request_ret;
 	int lower_ret;
 	bool lower_busy_latched;
+	bool early_pmp_withdrawn;
 };
 
 static void aurora_sleep_commit_free(struct aurora_sleep_commit *c)
 {
+	if (c->early_pmp_withdrawn && !c->ran && c->request)
+		apple_pmp_report_entry_request(c->request, true);
 	if (c->request) {
 		apple_pmp_report_entry_commit_owned(c->request, false);
 		of_node_put(c->request);
@@ -4924,6 +4935,24 @@ static bool aurora_sleep_ps_lowered(u32 val, bool allow_busy)
 	return allow_busy || !(val & AURORA_PS_BUSY);
 }
 
+static bool aurora_sleep_ps_manual_active(u32 val)
+{
+	u32 bad = AURORA_PS_RESET_MASK | AURORA_PS_AUTO_ENABLE | AURORA_PS_MIN;
+
+	return aurora_sleep_mmio_valid(val) && !(val & bad) &&
+	       FIELD_GET(AURORA_PS_ACTUAL, val) == AURORA_PS_ACTIVE &&
+	       FIELD_GET(AURORA_PS_TARGET, val) == AURORA_PS_ACTIVE;
+}
+
+static int aurora_sleep_commit_sram_check(void *data)
+{
+	struct aurora_sleep_commit *c = data;
+	u32 val;
+
+	return readl_poll_timeout_atomic(c->ps, val, aurora_sleep_ps_manual_active(val),
+					 1, AURORA_PS_TIMEOUT_US);
+}
+
 #if IS_ENABLED(CONFIG_DRM_AURORA_KUNIT_TEST)
 static void aurora_sleep_commit_error_test(struct kunit *test)
 {
@@ -4968,6 +4997,13 @@ static void aurora_sleep_readback_guard_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, aurora_sleep_ps_lowered(AURORA_PS_BUSY, false));
 	KUNIT_EXPECT_TRUE(test, aurora_sleep_ps_lowered(0x0f002100, true));
 	KUNIT_EXPECT_TRUE(test, aurora_sleep_ps_lowered(0x0f002100, false));
+
+	KUNIT_EXPECT_TRUE(test, aurora_sleep_ps_manual_active(0x0f0021ff));
+	KUNIT_EXPECT_FALSE(test, aurora_sleep_ps_manual_active(U32_MAX));
+	KUNIT_EXPECT_FALSE(test, aurora_sleep_ps_manual_active(0x0f0021ff | AURORA_PS_AUTO_ENABLE));
+	KUNIT_EXPECT_FALSE(test, aurora_sleep_ps_manual_active(0x0f0021ff | AURORA_PS_BUSY));
+	KUNIT_EXPECT_FALSE(test, aurora_sleep_ps_manual_active(0x0f0421ff));
+	KUNIT_EXPECT_FALSE(test, aurora_sleep_ps_manual_active(0x0f00210f));
 }
 
 static struct kunit_case aurora_sleep_cases[] = {
@@ -5018,12 +5054,84 @@ static void aurora_sleep_stop_peer(struct aurora_sleep_commit *c, unsigned int i
 	}
 }
 
+static int aurora_sleep_commit_stop_sram(struct aurora_sleep_commit *c)
+{
+	u32 val, mbox;
+	int ret;
+
+	c->ran = true;
+	val = readl(c->ps);
+	if (!aurora_sleep_ps_manual_active(val)) {
+		c->lower_ret = -EBUSY;
+		return c->lower_ret;
+	}
+	c->saved = val;
+
+	c->idle_ret[0] = apple_rtkit_sleep_idle_polled(c->peer[0].rtk, NULL,
+						       &c->idle_us[0]);
+	if (c->idle_ret[0])
+		return c->idle_ret[0];
+
+	apple_rtkit_mailbox_recv_off(c->peer[0].rtk);
+	ret = read_poll_timeout_atomic(apple_rtkit_mailbox_status, mbox,
+				       !aurora_sleep_mmio_valid(mbox) ||
+				       (mbox & AURORA_MBOX_RECV_STOPPED),
+				       10, AURORA_MBOX_STOP_TIMEOUT_US, false,
+				       c->peer[0].rtk);
+	if (ret || !aurora_sleep_mmio_valid(mbox)) {
+		c->idle_ret[0] = ret ?: -EIO;
+		return c->idle_ret[0];
+	}
+
+	if (!aurora_sleep_ps_manual_active(readl(c->ps))) {
+		c->idle_ret[0] = -EIO;
+		return c->idle_ret[0];
+	}
+	c->status[0] = readl(c->cpu[0]);
+	if (!aurora_sleep_mmio_valid(c->status[0])) {
+		c->idle_ret[0] = -EIO;
+		return c->idle_ret[0];
+	}
+	writel(0, c->cpu[0]);
+	if (!aurora_sleep_mmio_valid(readl(c->cpu[0]))) {
+		c->idle_ret[0] = -EIO;
+		return c->idle_ret[0];
+	}
+	writel(0, c->cpu[0]);
+
+	if (c->request) {
+		c->request_ret = apple_pmp_report_entry_withdraw_polled(c->request);
+		if (c->request_ret)
+			return c->request_ret;
+	}
+
+	val = readl(c->ps);
+	if (!aurora_sleep_ps_manual_active(val)) {
+		c->lower_ret = -EIO;
+		return c->lower_ret;
+	}
+	writel(val & ~(AURORA_PS_AUTO_ENABLE | AURORA_PS_BUSY | AURORA_PS_FLAGS), c->ps);
+	val = readl(c->ps);
+	if (!aurora_sleep_ps_manual_active(val)) {
+		c->lower_ret = -EIO;
+		return c->lower_ret;
+	}
+	writel((val & ~AURORA_PS_TARGET) | AURORA_PS_FLAGS, c->ps);
+	c->lower_ret = readl_poll_timeout_atomic(c->ps, c->lowered,
+						 aurora_sleep_ps_lowered(c->lowered, false),
+						 10, AURORA_PS_TIMEOUT_US);
+	return aurora_sleep_commit_error(c);
+}
+
 static int aurora_sleep_commit_stop(void *data)
 {
 	struct aurora_sleep_commit *c = data;
 	bool raise = c->flags & AURORA_SLEEP_F_COMMIT_RAISES;
 	u32 val, auto_en = 0;
 	unsigned int i;
+
+	if (c->flags & AURORA_SLEEP_F_COMMIT_SRAM)
+		return aurora_sleep_commit_stop_sram(c);
 
 	c->ran = true;
 	if (raise) {
@@ -5185,17 +5293,46 @@ void *aurora_shim_sleep_commit_prepare(struct device *dev, u32 flags,
 			req = NULL;
 		}
 	} else {
-		of_node_put(req);
-		req = NULL;
 		c->count = 1;
 		c->cpu[0] = aurora_sleep_map_res(dev->of_node, "asc", AURORA_ASC_CPU_CONTROL, 8);
 		if (!c->cpu[0])
 			goto err;
+		if (flags & AURORA_SLEEP_F_COMMIT_SRAM) {
+			ret = aurora_sleep_commit_sram_check(c);
+			if (ret)
+				goto err;
+			if (req) {
+				ret = apple_pmp_report_entry_commit_owned(req, true);
+				if (ret)
+					goto err;
+				c->request = req;
+				req = NULL;
+			}
+		} else {
+			of_node_put(req);
+			req = NULL;
+		}
 	}
 	ret = apple_sleep_coproc_register_first(dev, aurora_sleep_commit_stop, c);
 	if (ret)
 		goto err;
+	if (flags & AURORA_SLEEP_F_COMMIT_SRAM) {
+		ret = apple_sleep_coproc_set_last_check(dev, aurora_sleep_commit_sram_check);
+		if (ret) {
+			apple_sleep_coproc_unregister(dev);
+			goto err;
+		}
+	}
 	apple_sleep_coproc_set_ready(dev, true);
+	if ((flags & AURORA_SLEEP_F_COMMIT_SRAM) && c->request) {
+		ret = apple_pmp_report_entry_request(c->request, false);
+		if (ret) {
+			apple_sleep_coproc_unregister(dev);
+			apple_pmp_report_entry_request(c->request, true);
+			goto err;
+		}
+		c->early_pmp_withdrawn = true;
+	}
 	return c;
 err:
 	of_node_put(req);

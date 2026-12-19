@@ -22,6 +22,7 @@ pub(crate) const SLEEP_F_FABRIC_BRIDGE: u32 = 1 << 2;
 pub(crate) const SLEEP_F_COMMIT_RAISES: u32 = 1 << 3;
 pub(crate) const SLEEP_F_STRICT_RAISE_POLL: u32 = 1 << 4;
 pub(crate) const SLEEP_F_BUSY_TOLERANT_LOWER: u32 = 1 << 5;
+pub(crate) const SLEEP_F_COMMIT_SRAM: u32 = 1 << 6;
 
 /// Derive the C shim sleep-policy bitmask from `spec` architectural capabilities.
 pub(crate) const fn policy_flags(spec: &ChipSpec) -> u32 {
@@ -30,6 +31,9 @@ pub(crate) const fn policy_flags(spec: &ChipSpec) -> u32 {
         flags |= SLEEP_F_CLASSIC | SLEEP_F_STRICT_RAISE_POLL;
         if spec.is_classic_g16() && spec.has_flag(CHIP_F_AXI2AF) {
             flags |= SLEEP_F_BUSY_TOLERANT_LOWER;
+        }
+        if matches!(spec.sleep_stop, SleepStop::Commit) && spec.sleep_sram.is_some() {
+            flags |= SLEEP_F_COMMIT_SRAM;
         }
     } else {
         if spec.has_flag(CHIP_F_DUAL_ASC) {
@@ -58,7 +62,7 @@ pub(crate) fn supported(spec: &ChipSpec) -> bool {
                     && spec.has_flag(CHIP_F_AXI2AF))
                     || (spec.hal_gen == 100
                         && spec.is_classic_g15()
-                        && !spec.is_multicluster_host_block())
+                        && (!spec.is_multicluster_host_block() || spec.sleep_sram.is_some()))
             }
         }
     } else if spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
