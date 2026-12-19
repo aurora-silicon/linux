@@ -253,8 +253,10 @@ static int cs42l83_i2c_probe(struct i2c_client *i2c_client)
 		return ret;
 
 	ret = cs42l42_init(cs42l83);
-	if (ret)
+	if (ret) {
+		cs42l42_common_remove(cs42l83);
 		return ret;
+	}
 
 	device_enable_async_suspend(dev);
 	return 0;
