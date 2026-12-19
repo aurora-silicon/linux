@@ -53,6 +53,7 @@ struct xe_lrc_snapshot {
 
 #define LRC_PPHWSP_FLUSH_INVAL_SCRATCH_ADDR (0x34 * 4)
 #define LRC_PPHWSP_PXP_INVAL_SCRATCH_ADDR (0x40 * 4)
+#define LRC_PPHWSP_CCS_SEMAPHORE_OFFSET 0x540
 
 #define LRC_WA_BB_SIZE SZ_4K
 

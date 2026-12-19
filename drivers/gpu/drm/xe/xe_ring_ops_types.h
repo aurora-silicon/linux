@@ -11,7 +11,7 @@
 struct xe_gt;
 struct xe_sched_job;
 
-#define MAX_JOB_SIZE_DW 74
+#define MAX_JOB_SIZE_DW 92
 #define MAX_JOB_SIZE_BYTES (MAX_JOB_SIZE_DW * 4)
 
 /**
