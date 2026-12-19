@@ -403,6 +403,27 @@ static void apple_clpc_ane_states_test(struct kunit *test)
 	apple_clpc_ane_states_set(clpc, states);
 	KUNIT_EXPECT_EQ(test, clpc->ane_states[APPLE_CLPC_DCS], 0u);
 	KUNIT_EXPECT_EQ(test, clpc->ane_states[APPLE_CLPC_SOC], 3u);
+
+	/* gpu_max raises the debugfs rail ceiling above map/gpu on T6050. */
+	clpc->hw = &apple_clpc_hw_t6050;
+	states[APPLE_CLPC_DCS] = 6;
+	states[APPLE_CLPC_SOC] = 3;
+	apple_clpc_ane_states_set(clpc, states);
+	KUNIT_EXPECT_EQ(test, clpc->ane_states[APPLE_CLPC_DCS], 6u);
+	KUNIT_EXPECT_EQ(test, clpc->ane_states[APPLE_CLPC_SOC], 3u);
+	states[APPLE_CLPC_DCS] = 100;
+	states[APPLE_CLPC_SOC] = 100;
+	apple_clpc_ane_states_set(clpc, states);
+	KUNIT_EXPECT_EQ(test, clpc->ane_states[APPLE_CLPC_DCS], 6u);
+	KUNIT_EXPECT_EQ(test, clpc->ane_states[APPLE_CLPC_SOC], 3u);
+
+	/* Board DT apple,cpu-busy-floor overrides also extend the ceiling. */
+	clpc->cpu_top[APPLE_CLPC_DCS] = 7;
+	clpc->cpu_top[APPLE_CLPC_SOC] = 4;
+	clpc->cpu_top_set = true;
+	apple_clpc_ane_states_set(clpc, states);
+	KUNIT_EXPECT_EQ(test, clpc->ane_states[APPLE_CLPC_DCS], 7u);
+	KUNIT_EXPECT_EQ(test, clpc->ane_states[APPLE_CLPC_SOC], 4u);
 }
 
 static void apple_clpc_ane_no_provider_test(struct kunit *test)
