@@ -1972,7 +1972,9 @@ impl Drop for FwObj {
                 pool.retain_cached(self.take_retained(family));
                 return;
             }
-            pool.recycle(self.gpu_va, self.size);
+            if self.gpu_va != 0 {
+                pool.recycle(self.gpu_va, self.size);
+            }
         }
         if !self.handle.is_null() {
             shim::fw_free(self.handle);
@@ -2285,6 +2287,26 @@ impl FwPool {
         })
     }
 
+    pub(crate) fn alloc_lower_only_wc(
+        self: &Arc<Self>, lower_va: u64, req_size: usize, pte_attrs: u64,
+    ) -> Result<FwObj> {
+        let size = (req_size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        if size == 0 || lower_va == 0 { return Err(EINVAL); }
+        let (cpu, pages, handle) = shim::fw_alloc_wc(self.dev, size).ok_or(ENOMEM)?;
+        // SAFETY: `cpu` is an exclusive newly allocated WC buffer of `size` bytes.
+        unsafe { core::slice::from_raw_parts_mut(cpu, size).fill(0); }
+        shim::clean_range(cpu, size);
+        if let Err(e) = self.uat.map_lower_fw_pages(lower_va, &pages, pte_attrs) {
+            shim::fw_free(handle);
+            return Err(e);
+        }
+        self.uat.sync_and_mirror();
+        Ok(FwObj {
+            handle, cpu, pages, gpu_va: 0, lower_va, size,
+            pool: Some(self.clone()), wc: true, cached: None, reuse_fence: 0, poisoned: false,
+        })
+    }
+
     pub(crate) fn alloc(self: &Arc<Self>, req_size: usize, pte_attrs: u64) -> Result<FwObj> {
         self.alloc_raw(req_size, pte_attrs, true)
     }
@@ -2448,6 +2470,13 @@ impl Iterator for ActiveSlotIter {
 #[inline]
 pub(crate) const fn sksm_j813_defer_eps(spec: &ChipSpec) -> bool {
     spec.is_j813_forms()
+}
+
+/// Whether a v26B123 SKSM firmware defers `EP_FIRMWARE`/`EP_DOORBELL` start until after UAT
+/// root adoption and InitData publication (matching `drm/asahi` `g17/mod.rs` `Gpu::boot`).
+#[inline]
+pub(crate) const fn sksm_v26b123_defer_eps(spec: &ChipSpec) -> bool {
+    spec.is_sksm_v26b123()
 }
 
 /// Boot stage at which an SKSM chip clears `SGX_G17_GATING_CTRL` (`0x6` -> `0`), matching
@@ -4542,7 +4571,9 @@ impl Firmware {
         Ok(())
     }
 
-    fn alloc_and_init_sksm(&self, topo: &Topology, opp: &OppTable) -> Result<OwnedInitData> {
+    fn alloc_and_init_sksm(
+        &self, topo: &Topology, opp: &OppTable, preboot_lower: Option<FwObj>,
+    ) -> Result<OwnedInitData> {
         let p = self.profile;
         let (bundle_size, priv_size, cal) = if self.spec.is_sksm_v26b123() {
             let cal = opp.t6040_cal.as_ref().ok_or(EINVAL)?;
@@ -4666,7 +4697,7 @@ impl Firmware {
             _qos: Some(qos), _zero_page: Some(zero_page), _compute_sched: Some(compute_sched),
             _pb_desc: Some(pb_desc), _page_pool_desc: Some(page_pool_desc),
             _comp_ring0: Some(comp_ring0), _comp_ring1: Some(comp_ring1),
-            _lower_uma: kick_shared, _lower_param: None, _v26: extra, data,
+            _lower_uma: kick_shared, _lower_param: preboot_lower, _v26: extra, data,
         })
     }
 
@@ -5217,6 +5248,17 @@ impl Firmware {
         let await_ack = self.spec.has_flag(CHIP_F_SKSM_AWAIT_ACK);
         let j813 = sksm_j813_defer_eps(self.spec);
         let hal400 = self.spec.is_hal400();
+        let is_v26b123 = sksm_v26b123_defer_eps(self.spec);
+        /*
+         * Map PM_METRICS_VA in the kernel lower root before starting the ASC CPU:
+         * v26B123 firmware samples the lower root's top-level entries at startup
+         * (matching drm/asahi g17/mod.rs).
+         */
+        let pm_metrics = if is_v26b123 {
+            Some(self.pool.alloc_lower_only_wc(
+                v26::PM_METRICS_VA, v26::PM_METRICS_SIZE, PTE_GPU_FW_SHARED_RW,
+            )?)
+        } else { None };
         self.sksm_preboot_hw_setup()?;
         let rtk_pri = self.init_rtkit_instance(0, false, false)?;
         let rtk_sec = dual_asc.then(|| self.init_rtkit_instance(1, true, false)).transpose()?;
@@ -5232,9 +5274,9 @@ impl Firmware {
                 shim::dsb_sy();
             }
         } else {
-            Self::start_sksm_asc(rtk_pri, self.mbox_pri, Some(asc), true, false)?;
+            Self::start_sksm_asc(rtk_pri, self.mbox_pri, Some(asc), !is_v26b123, false)?;
             if let Some(sec) = rtk_sec {
-                Self::start_sksm_asc(sec, self.mbox_sec, None, true, false)?;
+                Self::start_sksm_asc(sec, self.mbox_sec, None, !is_v26b123, false)?;
             }
         }
         /* 5. Adopt PublishedRoots L1[2] BEFORE allocating & mapping InitData */
@@ -5247,9 +5289,8 @@ impl Firmware {
                 );
             }
         }
-        let is_v26b123 = self.spec.is_sksm_v26b123();
         self.pool.reset_cached_released();
-        let owned = self.alloc_and_init_sksm(topo, opp)?;
+        let owned = self.alloc_and_init_sksm(topo, opp, pm_metrics)?;
         let (root_va, log_va, pri_ctrl, sec_ctrl, ready_word) = (
             owned.data.root.gpu_va, owned.data.log_buf.gpu_va, owned.data.pri_ctrl_state,
             owned.data.sec_ctrl_state, owned.data.ready_ctrl_word,
@@ -5317,6 +5358,9 @@ impl Firmware {
                 };
             }
         } else {
+            if is_v26b123 {
+                Self::start_sksm_eps(rtk_pri)?;
+            }
             self.send_sksm_initdata(rtk_pri, root_va, await_ack)?;
             if is_v26b123 {
                 return self.poll_boot(3000, 1000, || {
