@@ -1993,7 +1993,7 @@ def no_swap_seq(root):
         'static u64 dcp_crtc_next_flip_seq(',
         'static u64 dcp_crtc_flip_seq_at(',
         'static void dcp_crtc_send_page_flip_event(',
-        'void dcp_drm_crtc_page_flip(',
+        'void dcp_drm_crtc_page_flip_at(',
         'void dcp_drm_crtc_no_swap(',
     ))
     return r'''
@@ -2068,7 +2068,7 @@ static unsigned flip(ktime_t at)
 {
     struct drm_pending_vblank_event e = {.event.base.type = DRM_EVENT_FLIP_COMPLETE};
     crtc.event = &e;
-    dcp_drm_crtc_page_flip(&dcp, at);
+    dcp_drm_crtc_page_flip_at(&dcp, at, KTIME_MIN);
     assert(!crtc.event && e.base.sent == 1 && e.base.at == at && e.pipe == 1);
     return e.event.vbl.sequence;
 }
@@ -2116,6 +2116,15 @@ int main(void)
     crtc.base.mode.hz = 0;
     assert(no_swap(t0 + MS(20000)) == crtc.flip_seq);
     crtc.base.mode.hz = 60;
+    /* Scanout can precede the submit reply and needs no latency correction. */
+    {
+        struct drm_pending_vblank_event e = {.event.base.type = DRM_EVENT_FLIP_COMPLETE};
+        ktime_t presented = t0 + MS(20000);
+        crtc.event = &e;
+        dcp.swap_start = presented + MS(1);
+        dcp_drm_crtc_page_flip_at(&dcp, presented + MS(3), presented);
+        assert(e.base.sent == 1 && e.base.at == presented && !crtc.event);
+    }
     /* Other event types and no pending event go the way they did. */
     {
         struct drm_pending_vblank_event e = {.event.base.type = DRM_EVENT_VBLANK};

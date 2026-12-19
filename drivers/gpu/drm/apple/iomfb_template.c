@@ -450,6 +450,15 @@ DCP_THUNK_OUT(dcp_finish_wake, dcpep_pipe_query_474, u32);
 #endif
 
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+/*
+ * Swap timestamps are in the firmware's continuous time. Firmware 27 counts
+ * it at 24 MHz, while the ARM counter Linux reads may run faster (1 GHz on
+ * T6050). A raw counter value then names a moment far in the future and the
+ * firmware holds the swap for it, so scale the counter to the firmware's
+ * timebase.
+ */
+#define DCP_V27_TIMEBASE_HZ 24000000U
+
 static u64 __maybe_unused dcp_swap_time(void);
 
 /*
@@ -469,6 +478,33 @@ static void dcp_external_stamp_submit(struct apple_dcp *dcp, struct dcp_swap_v27
 	if (trace_iomfb_swap_stamps_v27_enabled())
 		trace_iomfb_swap_stamps_v27(dcp, swap->swap_id, dcp_swap_time(),
 					    swap->timestamp);
+}
+
+/*
+ * Pair continuous and monotonic clocks. Discard a sample interrupted for
+ * more than the microsecond resolution of a DRM event.
+ */
+static u64 dcp_flip_clock_sample(ktime_t *mono)
+{
+	u64 ticks;
+
+	*mono = ktime_get();
+	ticks = dcp_swap_time();
+	if (ktime_get() - *mono > NSEC_PER_USEC)
+		return 0;
+	return ticks;
+}
+
+/*
+ * Pair continuous and monotonic clocks before dispatch. The acknowledgment
+ * can be processed after scanout.
+ */
+static void dcp_flip_clock_start(struct apple_dcp *dcp, u32 id)
+{
+	struct dcp_flip_clock *clock = &dcp->flip_clock;
+
+	clock->id = id;
+	clock->ticks = dcp_flip_clock_sample(&clock->mono);
 }
 
 /*
@@ -633,6 +669,7 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 				dcp_edr_prepare_v27(dcp, &dcp->present_v27_a407.swap,
 						    dcp->present_v27_a407.swap.brightness_update,
 						    dcp->edr_present_sdr);
+			dcp_flip_clock_start(dcp, request->swap.swap_id);
 			dcp_push(dcp, oob, &dcp_methods[dcpep_swap_submit],
 				 sizeof(struct dcp_swap_submit_req_v27_a407),
 				 sizeof(struct dcp_swap_submit_resp_h17p),
@@ -650,6 +687,7 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 			dcp_edr_prepare_v27(dcp, &dcp->present_v27.swap,
 					    dcp->present_v27.swap.brightness_update,
 					    dcp->edr_present_sdr);
+		dcp_flip_clock_start(dcp, request->swap.swap_id);
 		data = &dcp->present_v27;
 #else
 		data = &dcp->present_h17p;
@@ -1013,7 +1051,8 @@ static bool dcp_indicator_scanout_held(struct apple_dcp *dcp)
 	       dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G;
 }
 
-static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now, bool shown)
+static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now, bool shown,
+				     ktime_t presented)
 {
 	bool retire = true;
 	if (dcp_is_ext26(dcp)) {
@@ -1102,7 +1141,7 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 		/* H17 firmware says whether the swap reached the screen; older firmware cannot. */
 		if (!dcp_indicator_scanout_held(dcp))
 			dcp_indicator_swap_complete(dcp, id, !DCP_FW_H17(DCP_FW_VER) || shown);
-		dcp_drm_crtc_page_flip(dcp, now);
+		dcp_drm_crtc_page_flip_at(dcp, now, presented);
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 		if (shown) {
 			if (dcp_v27_idle_cache_supported(dcp))
@@ -1130,7 +1169,8 @@ struct dcp_peer_completion { u32 id; ktime_t time; bool shown; };
 static void dcp_peer_report_on_owner(struct apple_dcp *owner, void *data, void *cookie)
 {
 	struct dcp_peer_completion *completion = data;
-	dcp_report_swap_complete(owner, completion->id, completion->time, completion->shown);
+	dcp_report_swap_complete(owner, completion->id, completion->time, completion->shown,
+				 KTIME_MIN);
 }
 
 static void dcp_peer_queue_completion(struct apple_dcp *owner, u32 id, ktime_t time, bool shown)
@@ -1144,10 +1184,46 @@ static void dcp_peer_queue_completion(struct apple_dcp *owner, u32 id, ktime_t t
 }
 #endif
 
-/* Only the swap id of a swap_complete record is used. */
-static void dcp_swap_complete_id(struct apple_dcp *dcp, u32 swap_id, bool shown)
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+/*
+ * In a single displayed fw27 swap the matching stamps in the first
+ * SwapInfoBlob follow scanout cadence independently of worker latency.
+ * Interpolate between the dispatch and completion clock pairs so NTP
+ * slewing on CLOCK_MONOTONIC does not skew the converted timestamp.
+ */
+static ktime_t dcp_presented_v27(const struct dcp_flip_clock *clock,
+				 const struct dc_swap_complete_resp_h17p *resp,
+				 ktime_t now, u64 now_ticks)
 {
-	ktime_t now = dcp_is_ext26(dcp) ? ns_to_ktime(dcp->ext26_rx_ns) : ktime_get();
+	const u8 *info = resp->swap_info[0];
+	u64 stamp, dt_ticks;
+	s64 dt_ns;
+
+	if (!resp->unkbool || resp->swap_data_null || resp->completion_flag ||
+	    get_unaligned(&resp->swap_info_count) != 1 || !clock->ticks ||
+	    !now_ticks || clock->id != resp->swap_id)
+		return KTIME_MIN;
+
+	stamp = get_unaligned_le64(info + 0x10);
+	if (get_unaligned_le32(info + 0x38) != resp->swap_id ||
+	    stamp != get_unaligned_le64(info + 0x18) || stamp <= clock->ticks ||
+	    stamp > now_ticks || now_ticks <= clock->ticks)
+		return KTIME_MIN;
+
+	dt_ticks = now_ticks - clock->ticks;
+	dt_ns = ktime_to_ns(ktime_sub(now, clock->mono));
+	if (dt_ticks > DCP_V27_TIMEBASE_HZ || dt_ns <= 0 || dt_ns > NSEC_PER_SEC)
+		return KTIME_MIN;
+
+	return ktime_add_ns(clock->mono,
+			    mul_u64_u64_div_u64(dt_ns, stamp - clock->ticks,
+						dt_ticks));
+}
+#endif
+
+static void dcp_swap_complete_at(struct apple_dcp *dcp, u32 swap_id, bool shown,
+				 ktime_t now, ktime_t presented)
+{
 	trace_iomfb_swap_complete(dcp, swap_id);
 	dcp_note_swap_complete(dcp, swap_id, shown);
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
@@ -1157,7 +1233,14 @@ static void dcp_swap_complete_id(struct apple_dcp *dcp, u32 swap_id, bool shown)
 				      dcp_peer_queue_completion))
 		return;
 #endif
-	dcp_report_swap_complete(dcp, swap_id, now, shown);
+	dcp_report_swap_complete(dcp, swap_id, now, shown, presented);
+}
+
+static void dcp_swap_complete_id(struct apple_dcp *dcp, u32 swap_id, bool shown)
+{
+	ktime_t now = dcp_is_ext26(dcp) ? ns_to_ktime(dcp->ext26_rx_ns) : ktime_get();
+
+	dcp_swap_complete_at(dcp, swap_id, shown, now, KTIME_MIN);
 }
 
 static void dcpep_cb_swap_complete(struct apple_dcp *dcp,
@@ -1187,6 +1270,15 @@ static void dcpep_cb_swap_complete(struct apple_dcp *dcp,
 					      count >= 1 &&
 					      count <= ARRAY_SIZE(resp->swap_info) ?
 					      resp->swap_info[0] : NULL);
+	}
+	if (!dcp_is_ext26(dcp)) {
+		ktime_t now;
+		u64 now_ticks = dcp_flip_clock_sample(&now);
+
+		dcp_swap_complete_at(dcp, resp->swap_id, shown, now,
+				     dcp_presented_v27(&dcp->flip_clock, resp,
+						       now, now_ticks));
+		return;
 	}
 #endif
 	dcp_swap_complete_id(dcp, resp->swap_id, shown);
@@ -3991,15 +4083,6 @@ TRAMPOLINE_INOUT(trampoline_set_tiling_state_v26_6, dcpep_cb_set_tiling_state_v2
 		 struct dcpep_get_tiling_state_req, u32);
 #endif
 TRAMPOLINE_OUT(trampoline_create_backlight_service, dcpep_cb_create_backlight_service, u8);
-
-/*
- * Swap timestamps are in the firmware's continuous time. Firmware 27 counts
- * it at 24 MHz, while the ARM counter Linux reads may run faster (1 GHz on
- * T6050). A raw counter value then names a moment far in the future and the
- * firmware holds the swap for it, so scale the counter to the firmware's
- * timebase.
- */
-#define DCP_V27_TIMEBASE_HZ 24000000U
 
 static u64 __maybe_unused dcp_swap_time(void)
 {
