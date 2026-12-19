@@ -745,6 +745,10 @@ struct apple_dcp_afkep {
 
 	struct dentry *debugfs_entry;
 
+	/* Optional endpoint-specific cleanup run by afk_quiesce() after RX stops. */
+	void (*quiesce)(struct apple_dcp_afkep *ep);
+	void *quiesce_data;
+
 	bool match_epic_name;
 	/* Firmware 27: this endpoint's services end with the firmware's closed report. */
 	bool v27_closed_teardown;
@@ -798,6 +802,8 @@ int afk_pause_tx(struct apple_dcp_afkep *ep);
 int afk_pause_recheck(struct apple_dcp_afkep *ep);
 void afk_pause_rx(struct apple_dcp_afkep *ep);
 int afk_pause_rx_check(struct apple_dcp_afkep *ep);
+int afk_pause_rx_quiescent(struct apple_dcp_afkep *ep);
+void afk_discard_rx_ring(struct apple_dcp_afkep *ep);
 void afk_compact_rx_reset(struct apple_dcp_afkep *ep);
 void afk_resume_rx(struct apple_dcp_afkep *ep, bool replay);
 int afk_resume_tx(struct apple_dcp_afkep *ep);

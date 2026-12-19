@@ -8,8 +8,8 @@
  * function-sd_pwr_en, pKW8('pcIO', 0x0, 0x190000); it is behind dart-apcie1,
  * which answers only once the root complex is up. mapper-apcie1 names no
  * stream (the bridge requests one at run time), so the reader gets stream 1,
- * below the DART's first bypass stream (16). pci-bridge1's function-clkreq
- * (GPIO 77) is not described: the driver does not take CLKREQ# lines.
+ * below the DART's first bypass stream (16). Boards that mux CLKREQ#
+ * (pci-bridge1's function-clkreq, GPIO 77) set supports-clkreq on port01.
  *
  * The board includes this after its &pcie0 and gives what differs:
  *  - pcie0's "port1", "phy1", "intr2axi1" and "phy-shared" registers (apcie0

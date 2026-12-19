@@ -459,7 +459,9 @@ ASAHI_TESTS = {
                                    'partial-take-in-run',
                                    'omit-rebind-tvb-init',
                                    'late-rebind-latch',
-                                   'record-intra-ioctl-barrier'), []),
+                                   'record-intra-ioctl-barrier',
+                                   'highwater-barrier-mask',
+                                   'nonmonotonic-lost-init'), []),
     'legacy-pmgr-gpu-tracking-tests.py': [([], PASS)]
         + mutations('--mutation', ('double-stop-tracking',
                                    'busy-in-submit',
@@ -531,6 +533,20 @@ ASAHI_TESTS = {
     't8103-fpwm0-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('wrong-compat', 'drop-clocks', 'drop-pwm-cells',
                                    'disable-fpwm0', 'disable-ps-fpwm0', 'collide-fpwm1'),
+                    out('--output') + ['--dtc', '{dtc}']),
+    't8103-isp-dart-dapf-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-dapf-reg', 'drop-reg-names', 'wrong-reg-names',
+                                   'wrong-dapf-addr', 'enable-j274', 'add-dapf-ranges'),
+                    out('--output') + ['--dtc', '{dtc}']),
+    't8103-spmi-monitor-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('disable-monitor', 'restore-pmic1-irq',
+                                   'wrong-compat', 'short-counter-reg',
+                                   'drop-battery-monitor'),
+                    out('--output') + ['--dtc', '{dtc}']),
+    't8103-nub-spmi1-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('disable-bus', 'disable-simetra',
+                                   'drop-read-only', 'wrong-response-vector',
+                                   'add-simetra-child', 'wrong-simetra-compat'),
                     out('--output') + ['--dtc', '{dtc}']),
     # 70a00e583b032 underflows get_timeleft() on cur > bite and ignores the reconfig reg.
     # a0e5cf151159 stops WD1 at .suspend while a WD1 sleep owns it (#4247).
@@ -688,10 +704,14 @@ ASAHI_TESTS = {
     'brcmf-join-cancel-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('no-recheck', 'skip-retry-disassoc', 'retry-wedge', 'no-barrier-arm',
                                    'admit-unfenced', 'no-reset'), out()),
+    'brcmf-join-watchdog-roam-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('no-giving-up', 'no-connected-check', 'giving-up-any-vif',
+                                   'leak-giving-up', 'stop-before-unregister'), out()),
     'brcmf-disconnect-flowring-tests.py': [(out(), PASS)] + mutations(
         '--mutation', (
             'drop-disconnect-carrier', 'drop-link-down-carrier',
-            'drop-worker-carrier-guard'), out()),
+            'drop-worker-carrier-guard',
+            'drop-disconnect-wedge', 'drop-link-down-wedge'), out()),
     'brcmf-suspend-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('country-gate', 'queue-reasons', 'worker-gate',
                                    'resume-order', 'tx-drain', 'lpas-resume',
@@ -802,7 +822,9 @@ ASAHI_TESTS = {
                                      'suspend-ignore-borrowed', 'no-fabric',
                                      'no-native-unplug-fabric', 'native-unplug-gpio-error',
                                      'no-fabric-lock', 'no-suspend-fabric-lock',
-                                     'no-resume-check', 'no-suspend-check',
+                                     'no-resume-check', 'release-without-fw',
+                                     'no-release-after-restart', 'ignore-fw-start',
+                                     'no-suspend-check',
                                      'no-stale-dptx-release'), []),
     # Non-retained firmware-27 s2r_ext link withdrawal before deep sleep.
     'dcp-s2r-ext-disconnect-tests.py': [([], PASS)]
@@ -816,7 +838,8 @@ ASAHI_TESTS = {
                                      'early-pm-register', 'drop-sleep-tested', 'skip-layout-gate'), []),
     # fw27 external idle-off waits for the DP audio ADMAC and DART to suspend.
     'dcp-ext-idle-audio-dma-tests.py': [([], PASS)] + mutations(
-        '--mutation', ['skip-dart', 'skip-admac', 'skip-bound', 'leak-ep'], []),
+        '--mutation', ['skip-dart', 'skip-admac', 'skip-bound', 'leak-ep',
+                       'ignore-sio-domain', 'wait-for-shared-sio'], []),
     # External s2r_ext quiesce before A500/idle and live-firmware preservation on idle refusal.
     'dcp-s2r-ext-idle-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-quiesce', 'skip-post-a500-idle', 'retry-on-refusal',
@@ -1480,7 +1503,8 @@ ASAHI_TESTS = {
                                    'wrong-s2r-pme-turn-off-offset',
                                    'wrong-t8152-pme-turn-off-offset',
                                    'wrong-pme-turn-off-offset',
-                                   'drop-t8103-s2r-noirq'), []),
+                                   'drop-t8103-s2r-noirq',
+                                   'drop-t8112-s2r-noirq'), []),
     'pciec-policy-tests.py': [(out(), PASS)],
     'pmgr-bus-tests.py': [([], PASS)],
     'sep-suspend-errors-tests.py': [(out(), PASS)]
@@ -1504,7 +1528,7 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('ack-clobber', 'arm-ack', 'offset-seconds',
                                    'offset-sign', 'event-bit', 'wrong-control',
                                    'maverick-event', 'stowe-offset', 'reg-base', 'baku-limit',
-                                   'abbey-limit', 'set-no-round', 'set-negative',
+                                   'abbey-limit', 'sera-limit', 'set-no-round', 'set-negative',
                                    'init-sentinel', 'init-wall-sentinel'), out()),
     'perf-mmap-alias-lifecycle-tests.py': [([], PASS)],
     'qspi-nvram-tests.py': [(out('--output'), PASS)],
@@ -1574,7 +1598,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-cooling-cells', 'drop-sensor-cells',
                                    'wrong-sensor-index', 'drop-sustainable-power',
                                    'drop-integral-tc', 'wrong-e-cap',
-                                   'spill-other-board'),
+                                   'spill-other-board', 'drop-soc-die-passive',
+                                   'drop-soc-die-hot', 'wrong-soc-die-limits',
+                                   'inverted-soc-die-limits'),
                     out('--output') + ['--dtc', '{dtc}']),
     't8132-apcie-sleep-tests.py': [([], PASS)],
     't8132-display-gate-tests.py': [([], PASS)],

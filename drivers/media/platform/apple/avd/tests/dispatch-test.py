@@ -167,6 +167,8 @@ static void pm_runtime_mark_last_busy(void *d) { (void)d; }
 static void pm_runtime_put_autosuspend(void *d) { (void)d; assert(pm_refs);pm_refs--; }
 static void avd_pm_queue_changed(struct avd_dev *d) { (void)d; }
 static void avd_frame_put_refs(struct avd_frame *f) { (void)f; }
+static void avd_frame_attach_dst_fence(struct avd_dev *d, struct avd_frame *f) { (void)d; (void)f; }
+static void avd_frame_signal_dst_fence(struct avd_frame *f, int status) { (void)f; (void)status; }
 static bool avd_dst_reuse_waits(struct avd_ctx *c, struct vb2_v4l2_buffer *b) { (void)c; (void)b; return false; }
 static unsigned int perf_starts,perf_idles;
 static const void *last_perf_stream;
