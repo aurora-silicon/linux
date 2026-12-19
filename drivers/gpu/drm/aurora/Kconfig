@@ -4,7 +4,6 @@ config DRM_AURORA
 	tristate "Aurora Silicon AGX GPU driver in Rust (G13, G14, G15, G16, G17, G18)"
 	depends on RUST
 	depends on DRM=y
-	depends on DRM_ASAHI=n
 	depends on (ARM64 && ARCH_APPLE) || COMPILE_TEST
 	depends on ARM64_16K_PAGES || !ARM64
 	depends on MMU
@@ -24,8 +23,13 @@ config DRM_AURORA
 	  (G17D, two dies), told apart by the GPU's ID registers, and M6
 	  (G18G / t8152, J873g/J804/J833ct).
 
-	  It binds the same Device Tree nodes as DRM_ASAHI, so the two are
-	  exclusive: a kernel builds one or the other, never both.
+	  DRM_AURORA and DRM_ASAHI may both be enabled in the same kernel.
+	  When both are enabled, drm_aurora is the default driver on M3 and
+	  later (G15/G16/G17/G18) while aurora (drm/asahi) remains the default
+	  on M1 and M2 (G13/G14). Standalone builds (DRM_ASAHI=n) still bind
+	  all G13-G18 GPUs. The drm_aurora.g13_g14_support and
+	  drm_aurora.g15_plus_support module parameters override the default
+	  per-generation binding at boot.
 
 	  Implements a single data-driven, lock-minimal architecture with
 	  versioned firmware ABI profiles, shared-memory submission rings,

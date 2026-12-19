@@ -48,6 +48,7 @@ pub(crate) struct AuroraRegData<'a> {
     pub(crate) fw: Arc<Firmware>,
     /// GPU memory accounting and admission (stock `memacct::LEDGER`), shared with the firmware.
     pub(crate) ledger: Arc<crate::gem::Ledger>,
+    pub(crate) idle: crate::file::IdleVms,
     pub(crate) next_vm_id: AtomicU32,
     pub(crate) next_queue_id: AtomicU32,
     /// The device's pools shared between processes.
@@ -96,6 +97,8 @@ impl drm::driver::Driver for AuroraDrmDriver {
             ioctl::AUTH | ioctl::RENDER_ALLOW, crate::file::AuroraFile::queue_destroy),
         (AURORA_KICK,            drm_aurora_kick,
             ioctl::AUTH | ioctl::RENDER_ALLOW, crate::file::AuroraFile::kick),
+        (AURORA_GEM_MADVISE,     drm_aurora_gem_madvise,
+            ioctl::AUTH | ioctl::RENDER_ALLOW, crate::file::AuroraFile::gem_madvise),
     }
 }
 
@@ -151,11 +154,37 @@ kernel::of_device_table!(
         (of::DeviceId::new(c"apple,agx-t8142"), 0x8142u32),
         /* Every T6050 GPU node lists one of these (an M5 Max's starts with
          * "apple,agx-g17c"); the ID registers select the board (stock driver.rs:218-224). */
+        (of::DeviceId::new(c"gpu,t6050"), 0x6050u32),
         (of::DeviceId::new(c"apple,agx-t6050"), 0x6050u32),
         (of::DeviceId::new(c"apple,agx-g17s"), 0x6050u32),
         (of::DeviceId::new(c"apple,agx-t8152"), 0x8152u32),
     ]
 );
+
+/// Whether `drm/aurora` should bind a GPU of generation `gpu_gen`.
+///
+/// - `param == 0`: explicitly disabled.
+/// - `param > 0`: explicitly enabled.
+/// - `param < 0` (auto, default): M3+ (`gpu_gen >= 15`) always binds; M1/M2 (`gpu_gen < 15`)
+///   yields to `drm/asahi` when `CONFIG_DRM_ASAHI` is enabled, and binds in standalone kernels.
+pub(crate) const fn should_bind_generation(
+    gpu_gen: u32,
+    asahi_enabled: bool,
+    g13_g14_param: i32,
+    g15_plus_param: i32,
+) -> bool {
+    if gpu_gen < 15 {
+        if g13_g14_param == 0 {
+            false
+        } else if g13_g14_param > 0 {
+            true
+        } else {
+            !asahi_enabled
+        }
+    } else {
+        g15_plus_param != 0
+    }
+}
 
 struct SleepOps(bindings::dev_pm_ops);
 
@@ -300,6 +329,20 @@ static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
     ..unsafe { core::mem::zeroed() }
 });
 
+/// # Safety
+///
+/// Firmware holds the ledger until shutdown unregisters both attributes and
+/// drains their callbacks. Sysfs lends the callback an exclusive output page.
+unsafe extern "C" fn memory_sysfs_show(ctx: *mut c_void, buf: *mut u8, cap: usize) -> isize {
+    // SAFETY: See the registration and lifetime contract above.
+    let ledger = unsafe { &*ctx.cast::<crate::gem::Ledger>() };
+    // SAFETY: Sysfs supplies the output page and its length.
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf, cap) };
+    let mut w = BufWriter { buf: slice, pos: 0 };
+    let _ = ledger.snapshot(&mut w);
+    w.pos as isize
+}
+
 struct BufWriter<'a> {
     buf: &'a mut [u8],
     pos: usize,
@@ -388,22 +431,51 @@ impl platform::Driver for AuroraPlatformDriver {
         id_info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         let res: Result<Self::Data<'bound>> = (|| {
+            let chip_id = *id_info.ok_or(ENODEV)?;
+            let base_spec = chip::lookup_by_id(chip_id).ok_or(ENODEV)?;
+            if !should_bind_generation(
+                base_spec.gpu_gen,
+                cfg!(CONFIG_DRM_ASAHI),
+                crate::module_parameters::g13_g14_support.value(),
+                crate::module_parameters::g15_plus_support.value(),
+            ) {
+                dev_dbg!(
+                    pdev.as_ref(),
+                    "Aurora GPU: skipping {} probe by generation policy\n",
+                    base_spec.name,
+                );
+                return Err(ENODEV);
+            }
             /* Do not start GPU firmware in a restore kernel while hibernation resume from disk
              * is pending: the restored kernel expects a cold-staged ASC on cold restore. */
             // SAFETY: Only reads a global hibernation state flag.
             if unsafe { bindings::pm_hibernate_resume_pending() } {
                 return Err(EPROBE_DEFER);
             }
-            let chip_id = *id_info.ok_or(ENODEV)?;
             let mut spec = if chip_id == 0x8142 {
                 chip::select_t8142(crate::shim::of_machine_is_compatible(c"apple,j704"))
             } else {
-                chip::lookup_by_id(chip_id).ok_or(ENODEV)?
+                base_spec
             };
             let dev = pdev.as_ref();
             let raw_dev = dev.as_raw();
             if let Some(fw_ver) = crate::abi::read_os_fw_version(raw_dev) {
                 spec = chip::select_sksm_for_fw(spec, fw_ver);
+                let prof = crate::abi::select_profile(spec, raw_dev);
+                if crate::abi::firmware_predates_profile(spec, prof, fw_ver) {
+                    dev_err!(
+                        dev,
+                        "Aurora GPU: {} runs only {}.{}.{} (26B123) GPU firmware, but macOS {}.{}.{} firmware is booted; not starting the GPU\n",
+                        spec.name,
+                        prof.major,
+                        prof.minor,
+                        prof.patch,
+                        fw_ver[0],
+                        fw_ver[1],
+                        fw_ver[2],
+                    );
+                    return Err(ENODEV);
+                }
             }
             crate::abi::validate_device_handoff(spec, raw_dev)?;
             // SAFETY: `pdev` embeds `struct device` at `bindings::platform_device::dev`.
@@ -632,10 +704,11 @@ impl platform::Driver for AuroraPlatformDriver {
             /* Stage 4: RTKit firmware boot. The firmware reads the ledger's pressure for the kills it
              * holds (`fw::sksm_kill_now`). */
             dev_dbg!(dev, "Aurora GPU probe [4/5]: starting RTKit firmware\n");
-            let ledger = Arc::new(
-                crate::gem::Ledger::new(topo.memory_limit, topo.client_memory_limit),
-                GFP_KERNEL,
-            )?;
+            let mut limits = crate::gem::Ledger::new(topo.memory_limit, topo.client_memory_limit);
+            if spec.private_heap() {
+                limits = limits.with_private_heap(topo.total_system_ram);
+            }
+            let ledger = Arc::new(limits, GFP_KERNEL)?;
             let fw = Firmware::boot(
                 raw_dev,
                 raw_pdev,
@@ -647,6 +720,13 @@ impl platform::Driver for AuroraPlatformDriver {
                 asc,
                 sgx,
             )?;
+            let idle = match crate::file::IdleVms::new(fw.clone(), ledger.clone()) {
+                Ok(idle) => idle,
+                Err(e) => {
+                    fw.shutdown();
+                    return Err(e);
+                }
+            };
             /* Stopped GPU firmware does not start again on this boot (Classic re-probes time
              * out on the GFX power domain, G17P fails RTKit endpoint discovery), and it calls
              * back into this module: keep the module loaded until reboot. */
@@ -670,6 +750,7 @@ impl platform::Driver for AuroraPlatformDriver {
             }
 
             /* Stage 5: Register DRM device */
+            let reg_ledger = ledger.clone();
             let (drm_aref, reg) = match (|| -> Result<(ARef<AuroraDrmDevice>, drm::Registration<'bound, AuroraDrmDriver>)> {
                 let drm_unreg = drm::UnregisteredDevice::<AuroraDrmDriver>::new(pdev, Ok(()))?;
                 let drm_aref: ARef<AuroraDrmDevice> = (&*drm_unreg).into();
@@ -683,7 +764,8 @@ impl platform::Driver for AuroraPlatformDriver {
                     compute_policy,
                     uat: uat_reg,
                     fw: fw_reg,
-                    ledger,
+                    ledger: reg_ledger,
+                    idle,
                     next_vm_id: AtomicU32::new(1),
                     next_queue_id: AtomicU32::new(1),
                     quota,
@@ -703,6 +785,13 @@ impl platform::Driver for AuroraPlatformDriver {
             };
 
             fw.set_wedge_target(drm_aref.clone());
+            if ledger.capacity != 0 {
+                if let Err(e) = crate::shim::memory_sysfs_register(
+                    raw_dev, Arc::as_ptr(&ledger).cast::<c_void>().cast_mut(), memory_sysfs_show,
+                ) {
+                    dev_warn!(dev, "GPU memory accounting unavailable: {:?}\n", e);
+                }
+            }
             if fw.stage_a_available() {
                 if let Err(e) = crate::shim::stage_a_sysfs_register(
                     raw_dev,

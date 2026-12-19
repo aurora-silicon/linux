@@ -617,7 +617,7 @@
 			clock-latency-ns = <120000>;
 		};
 
-		t6050_p_opp_3648: opp10 {
+		opp10 {
 			opp-hz = /bits/ 64 <0xd9701000>;
 			opp-level = <0x0a>;
 			clock-latency-ns = <120000>;
@@ -641,7 +641,7 @@
 			clock-latency-ns = <120000>;
 		};
 
-		opp14 {
+		t6050_p_opp_4188: opp14 {
 			opp-hz = /bits/ 64 <0xf99fcf00>;
 			opp-level = <0x0e>;
 			clock-latency-ns = <120000>;
@@ -1080,7 +1080,7 @@
 				compatible = "apple,t6050-clpc", "apple,t6041-clpc";
 				reg = <0x01>;
 				apple,smc = <&smc>;
-				apple,ane-cpu-opp = <&t6050_p_opp_3648>;
+				apple,ane-cpu-opp = <&t6050_p_opp_4188>;
 				apple,cpu-busy-floor = <6 3>;
 				/*
 				 * GPU busy-share memory-state ladder split at 160, 500, and
@@ -1104,6 +1104,7 @@
 			mbox-names = "mbox";
 			iommus = <&dart_dcpext0 0x17>;
 			apple,hdcp-channels = <7 8>;
+			apple,iomfb-surfaces = <1 1 0 0>;
 			apple,bw-scratch = <&dcpext0_pmc 0x00 0x05 0x2c000>;
 			apple,dcp-index = <0x01>;
 			apple,clock-ids;
@@ -3631,6 +3632,7 @@
 			mbox-names = "mbox";
 			iommus = <&dart_dcpext1 0x17>;
 			apple,hdcp-channels = <9 10>;
+			apple,iomfb-surfaces = <1 1 0 0>;
 			apple,bw-scratch = <&dcpext0_pmc 0x00 0x05 0x30000>;
 			apple,dcp-index = <0x02>;
 			apple,clock-ids;
@@ -4405,6 +4407,7 @@
 			mbox-names = "mbox";
 			iommus = <&{/soc/iommu@302340000} 0x17>;
 			apple,hdcp-channels = <11 12>;
+			apple,iomfb-surfaces = <1 1 0 0>;
 			status = "disabled";
 
 			piodma {
@@ -4485,6 +4488,7 @@
 			mbox-names = "mbox";
 			iommus = <&{/soc/iommu@306340000} 0x17>;
 			apple,hdcp-channels = <13 14>;
+			apple,iomfb-surfaces = <1 1 0 0>;
 			status = "disabled";
 
 			piodma {

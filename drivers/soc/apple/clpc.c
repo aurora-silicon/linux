@@ -3002,13 +3002,17 @@ static int apple_clpc_ane_states_open(struct inode *inode, struct file *file)
 	return single_open(file, apple_clpc_ane_states_show, inode->i_private);
 }
 
-/* The top measured CPU/GPU states bound the rail's supported range. */
+/* The top measured CPU/GPU/ANE states bound the rail's supported range. */
 static void apple_clpc_ane_states_set(struct apple_clpc *clpc, const int *states)
 {
 	unsigned int rail, top;
 
 	for (rail = 0; rail < APPLE_CLPC_RAILS; rail++) {
-		top = max(clpc->hw->map[rail][APPLE_CLPC_LEVELS - 1], clpc->hw->gpu[rail]);
+		top = max(max(clpc->hw->map[rail][APPLE_CLPC_LEVELS - 1],
+			      clpc->hw->gpu[rail]),
+			  max(clpc->hw->gpu_max[rail], clpc->hw->ane[rail]));
+		if (clpc->cpu_top_set)
+			top = max(top, (unsigned int)clpc->cpu_top[rail]);
 		clpc->ane_states[rail] = clamp(states[rail], 0, (int)top);
 	}
 }

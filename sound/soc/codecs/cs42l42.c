@@ -2894,7 +2894,7 @@ int cs42l42_common_probe(struct cs42l42_private *cs42l42,
 	}
 
 	/* Register codec now so it can EPROBE_DEFER */
-	ret = devm_snd_soc_register_component(cs42l42->dev, component_drv, dai, 1);
+	ret = snd_soc_register_component(cs42l42->dev, component_drv, dai, 1);
 	if (ret < 0)
 		goto err;
 
@@ -2923,15 +2923,14 @@ int cs42l42_init(struct cs42l42_private *cs42l42)
 	if (devid < 0) {
 		ret = devid;
 		dev_err(cs42l42->dev, "Failed to read device ID: %d\n", ret);
-		goto err_disable;
+		return ret;
 	}
 
 	if (devid != cs42l42->devid) {
-		ret = -ENODEV;
 		dev_err(cs42l42->dev,
 			"CS42L%x Device ID (%X). Expected %X\n",
 			cs42l42->devid & 0xff, devid, cs42l42->devid);
-		goto err_disable;
+		return -ENODEV;
 	}
 
 	ret = regmap_read(cs42l42->regmap, CS42L42_REVID, &reg);
@@ -3006,23 +3005,17 @@ err_shutdown:
 	regmap_write(cs42l42->regmap, CS42L42_TSRS_PLUG_INT_MASK, 0xff);
 	regmap_write(cs42l42->regmap, CS42L42_PWR_CTL1, 0xff);
 
-err_disable:
-	if (cs42l42->irq)
-		free_irq(cs42l42->irq, cs42l42);
-
-	gpiod_set_value_cansleep(cs42l42->reset_gpio, 0);
-	regulator_bulk_disable(ARRAY_SIZE(cs42l42->supplies),
-				cs42l42->supplies);
 	return ret;
 }
 EXPORT_SYMBOL_NS_GPL(cs42l42_init, "SND_SOC_CS42L42_CORE");
 
 void cs42l42_common_remove(struct cs42l42_private *cs42l42)
 {
-	cancel_work_sync(&cs42l42->resume_unmute_work);
-
 	if (cs42l42->irq)
 		free_irq(cs42l42->irq, cs42l42);
+
+	snd_soc_unregister_component(cs42l42->dev);
+	cancel_work_sync(&cs42l42->resume_unmute_work);
 
 	/*
 	 * The driver might not have control of reset and power supplies,

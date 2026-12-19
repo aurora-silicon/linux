@@ -650,6 +650,69 @@ static void dcp_iboot_detach(struct dcp_iboot *ib)
 	WRITE_ONCE(dcp->rtk, NULL);
 }
 
+static bool dcp_iboot_dma_driver_enabled(struct device_node *dma)
+{
+	if (of_device_is_compatible(dma, "apple,t8152-display-admac") ||
+	    of_device_is_compatible(dma, "apple,t6050-display-admac") ||
+	    of_device_is_compatible(dma, "apple,admac"))
+		return IS_ENABLED(CONFIG_APPLE_ADMAC);
+	if (of_device_is_compatible(dma, "apple,sio"))
+		return IS_ENABLED(CONFIG_APPLE_SIO);
+	return true;
+}
+
+/*
+ * Defer probe until every available apple,dpaudio DMA controller connected to
+ * @dcp has bound. While an enabled ADMAC consumer remains unbound, its
+ * runtime-PM device link holds the isochronous DART supplier in RPM_ACTIVE,
+ * causing dcp_iboot_wait_audio_dma_idle() to time out with -EBUSY after the
+ * irreversible iBoot RTKit session has already been retained until reboot.
+ */
+static int dcp_iboot_check_audio_dma_ready(struct apple_dcp *dcp)
+{
+	struct device_node *ep, *audio, *dma;
+	struct platform_device *pdev;
+	bool ready;
+
+	if (!dcp || !dcp->dev || !dcp->dev->of_node)
+		return 0;
+
+	for_each_endpoint_of_node(dcp->dev->of_node, ep) {
+		audio = of_graph_get_remote_port_parent(ep);
+		if (!audio)
+			continue;
+		dma = (of_device_is_available(audio) &&
+		       of_device_is_compatible(audio, "apple,dpaudio")) ?
+		      of_parse_phandle(audio, "dmas", 0) : NULL;
+		of_node_put(audio);
+		if (!dma)
+			continue;
+		if (!of_device_is_available(dma) ||
+		    !dcp_iboot_dma_driver_enabled(dma)) {
+			of_node_put(dma);
+			continue;
+		}
+
+		pdev = of_find_device_by_node(dma);
+		ready = pdev && device_is_bound(&pdev->dev);
+		if (pdev)
+			put_device(&pdev->dev);
+		if (!ready) {
+			int ret;
+
+			ret = dev_err_probe(dcp->dev, -EPROBE_DEFER,
+					    "waiting for DP audio DMA controller %pOF\n",
+					    dma);
+			of_node_put(dma);
+			of_node_put(ep);
+			return ret;
+		}
+		of_node_put(dma);
+	}
+
+	return 0;
+}
+
 /*
  * Wait until the display's DP audio ADMAC and its isochronous DART are
  * runtime-suspended before asking DCP firmware to power the display off.
@@ -858,7 +921,7 @@ register_kms:
 	if (ret)
 		return ret;
 	WRITE_ONCE(ib->ready, true);
-	if (disp->hpd_gpio || disp->usbc)
+	if (disp->hpd_gpio || disp->usbc || disp->hdmi)
 		drmm_kms_helper_poll_init(&ib->drm);
 	if (disp->usbc)
 		queue_delayed_work(system_freezable_wq, &ib->hpd_work,
@@ -972,6 +1035,10 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 			 "no bootloader HDMI link to adopt");
 		return -ENODEV;
 	}
+
+	ret = dcp_iboot_check_audio_dma_ready(dcp);
+	if (ret)
+		return ret;
 
 	/*
 	 * A main DCP that the bootloader left without a display cannot power
