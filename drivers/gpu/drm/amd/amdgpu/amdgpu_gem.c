@@ -617,10 +617,12 @@ release_object:
 	return r;
 }
 
-int amdgpu_mode_dumb_mmap(struct drm_file *filp,
-			  struct drm_device *dev,
-			  uint32_t handle, uint64_t *offset_p)
+static int amdgpu_gem_mmap_offset(struct drm_file *filp,
+				  struct drm_device *dev,
+				  uint32_t handle, uint64_t *offset_p,
+				  bool dumb)
 {
+	struct amdgpu_device *adev = drm_to_adev(dev);
 	struct drm_gem_object *gobj;
 	struct amdgpu_bo *robj;
 
@@ -634,9 +636,29 @@ int amdgpu_mode_dumb_mmap(struct drm_file *filp,
 		drm_gem_object_put(gobj);
 		return -EPERM;
 	}
+	/*
+	 * Behind a non-posted VRAM BAR, a CPU fault on a VRAM-pinned scanout
+	 * BO fails with VM_FAULT_SIGBUS. Refuse userspace dumb-buffer mmaps
+	 * when display scanout cannot stay in GTT so clients like plymouth
+	 * skip this card cleanly instead of crashing with SIGBUS.
+	 */
+	if (dumb &&
+	    (pci_resource_flags(adev->pdev, 0) & IORESOURCE_MEM_NONPOSTED) &&
+	    !(amdgpu_display_supported_domains(adev, robj->flags) &
+	      AMDGPU_GEM_DOMAIN_GTT)) {
+		drm_gem_object_put(gobj);
+		return -EPERM;
+	}
 	*offset_p = amdgpu_bo_mmap_offset(robj);
 	drm_gem_object_put(gobj);
 	return 0;
+}
+
+int amdgpu_mode_dumb_mmap(struct drm_file *filp,
+			  struct drm_device *dev,
+			  uint32_t handle, uint64_t *offset_p)
+{
+	return amdgpu_gem_mmap_offset(filp, dev, handle, offset_p, true);
 }
 
 int amdgpu_gem_mmap_ioctl(struct drm_device *dev, void *data,
@@ -646,7 +668,8 @@ int amdgpu_gem_mmap_ioctl(struct drm_device *dev, void *data,
 	uint32_t handle = args->in.handle;
 
 	memset(args, 0, sizeof(*args));
-	return amdgpu_mode_dumb_mmap(filp, dev, handle, &args->out.addr_ptr);
+	return amdgpu_gem_mmap_offset(filp, dev, handle, &args->out.addr_ptr,
+				      false);
 }
 
 /**
