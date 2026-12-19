@@ -2435,6 +2435,22 @@ static bool __init ptmon_dt_requests_full_mode(void)
 			panic("apple_gl2_ptmon: " fmt, ##__VA_ARGS__);	\
 	} while (0)
 
+/*
+ * EL2 control registers the monitor does not mediate can no longer be written
+ * once this CPU holds GXF_CONFIG_EL1.EN, and the other CPUs are armed before
+ * they run any kernel code. Do the capability setup that writes such a
+ * register now, on the boot CPU; the monitor records the result at ARM_CPU(0)
+ * and replays it on every CPU it brings up. The capability's own cpu_enable
+ * then finds the bit set and writes nothing.
+ */
+static void __ptmon_init ptmon_pre_arm_cpu_setup(void)
+{
+	preempt_disable();
+	if (this_cpu_has_cap(ARM64_WORKAROUND_PMUV3_IMPDEF_TRAPS))
+		cpu_enable_impdef_pmuv3_traps(NULL);
+	preempt_enable();
+}
+
 static void __ptmon_init ptmon_complete_activation(void)
 {
 	struct apple_gl2_ptmon_selfcheck pre_arm;
@@ -2443,6 +2459,7 @@ static void __ptmon_init ptmon_complete_activation(void)
 	int rc;
 
 	layout_flags = ptmon_compute_layout_flags();
+	ptmon_pre_arm_cpu_setup();
 
 	t0 = ktime_get_ns();
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_SET_LAYOUT, layout_flags, 0, 0, 0, 0);
