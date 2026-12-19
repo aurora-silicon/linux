@@ -598,6 +598,10 @@ pub(crate) struct GpuManager {
     /// The firmware's timestamp aperture in the kernel VM, where timestamp buffers are bound.
     timestamp_range: Range<u64>,
     crashed: AtomicBool,
+    /// Latched when `shutdown()` could not confirm firmware stop and must keep
+    /// `GpuManager` (and its kernel DMA allocators and UAT page tables) pinned
+    /// until reboot.
+    retained_on_shutdown: AtomicBool,
     sleep_parked: AtomicBool,
     /// What the commit of the sleep under way parks the firmware with, null when none.
     sleep_commit: AtomicPtr<SleepCommit>,
@@ -1575,6 +1579,7 @@ impl GpuManager::ver {
                 hib_rx_held: AtomicBool::new(false),
                 hib_tables <- new_mutex!(None, "hib_tables"),
                 crashed: AtomicBool::new(false),
+                retained_on_shutdown: AtomicBool::new(false),
                 sleep_parked: AtomicBool::new(false),
                 sleep_commit: AtomicPtr::new(core::ptr::null_mut()),
                 garbage_held: AtomicBool::new(false),
@@ -2329,12 +2334,23 @@ impl Gpu for GpuManager::ver {
                 asc.is_some(),
             );
             if retain_resources {
-                dev_warn!(
-                    self.dev.as_ref(),
-                    "legacy GPU firmware stop unconfirmed; retaining RTKit buffers and module\n"
-                );
+                self.retained_on_shutdown.store(true, Ordering::Release);
                 rtk.retain_shared_buffers_on_drop();
-                let _ = crate::retain::retain_module(&LEGACY_MODULE_RETAINED);
+                match crate::retain::retain_module(&LEGACY_MODULE_RETAINED) {
+                    Ok(()) => {
+                        dev_warn!(
+                            self.dev.as_ref(),
+                            "legacy GPU firmware stop unconfirmed; retaining RTKit buffers, GPU manager, and module\n"
+                        );
+                    }
+                    Err(err) => {
+                        dev_warn!(
+                            self.dev.as_ref(),
+                            "legacy GPU firmware stop unconfirmed; retaining RTKit buffers and GPU manager (module pin failed: {:?})\n",
+                            err
+                        );
+                    }
+                }
             } else {
                 // RTKit is quiesced, the mailbox is off, and the ASC CPU is halted:
                 // cached handoff mappings can unmap cleanly without an FwCtl flush,
@@ -2360,8 +2376,10 @@ impl Gpu for GpuManager::ver {
         // SAFETY: `self.rx_work` is initialized for the lifetime of `self`.
         unsafe { kernel::bindings::flush_work(Work::raw_get(&self.rx_work)) };
 
-        // Break the remaining `Arc<dyn GpuManager>` self-cycles on the RX channels.
-        {
+        // Break the remaining `Arc<dyn GpuManager>` self-cycles on the RX channels
+        // only when firmware shutdown was confirmed; otherwise keep `GpuManager`
+        // (and its kernel DMA allocators and UAT page tables) pinned until reboot.
+        if !self.retained_on_shutdown.load(Ordering::Acquire) {
             let mut rxc = self.rx_channels.lock();
             rxc.event.clear_manager();
             rxc.stats.clear_manager();
@@ -3713,7 +3731,7 @@ fn legacy_shutdown_retains_resources(
     rtkit_stopped: bool,
     has_asc: bool,
 ) -> bool {
-    !has_asc || (!already_parked && (was_crashed || !rtkit_stopped))
+    !has_asc || was_crashed || (!already_parked && !rtkit_stopped)
 }
 
 #[kunit_tests(asahi_gpu_garbage)]
@@ -3831,9 +3849,11 @@ mod tests {
     fn legacy_shutdown_retention_policy_fails_closed() {
         // Confirmed RTKit stop + ASC halt releases buffers and allows module unload.
         assert!(!legacy_shutdown_retains_resources(false, false, true, true));
-        // Already parked + ASC halt also releases cleanly.
+        // Already parked (not crashed) + ASC halt also releases cleanly.
         assert!(!legacy_shutdown_retains_resources(true, false, false, true));
-        assert!(!legacy_shutdown_retains_resources(true, true, false, true));
+        // Crashed firmware always retains, even if marked parked.
+        assert!(legacy_shutdown_retains_resources(true, true, false, true));
+        assert!(legacy_shutdown_retains_resources(true, true, true, true));
 
         // Missing ASC control always retains.
         assert!(legacy_shutdown_retains_resources(false, false, true, false));
@@ -3902,6 +3922,89 @@ mod tests {
         assert!(unique.is_some());
         assert!(!dropped.load(Ordering::Acquire));
 
+        drop(unique);
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn legacy_shutdown_retained_preserves_manager_cycles_across_calls() {
+        #[pin_data(PinnedDrop)]
+        struct RetainedCycleNode {
+            dropped: Arc<AtomicBool>,
+            retained_on_shutdown: AtomicBool,
+            #[pin]
+            rtkit_ref: Mutex<Option<Arc<RetainedCycleNode>>>,
+            #[pin]
+            event_ref: Mutex<Option<Arc<RetainedCycleNode>>>,
+            #[pin]
+            stats_ref: Mutex<Option<Arc<RetainedCycleNode>>>,
+        }
+
+        #[pinned_drop]
+        impl PinnedDrop for RetainedCycleNode {
+            fn drop(self: Pin<&mut Self>) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        impl RetainedCycleNode {
+            fn shutdown(&self, retain_resources: bool) {
+                if let Some(rtk) = self.rtkit_ref.lock().take() {
+                    if retain_resources {
+                        self.retained_on_shutdown.store(true, Ordering::Release);
+                    }
+                    drop(rtk);
+                }
+                if !self.retained_on_shutdown.load(Ordering::Acquire) {
+                    let ev = self.event_ref.lock().take();
+                    drop(ev);
+                    let st = self.stats_ref.lock().take();
+                    drop(st);
+                }
+            }
+
+            fn release_test_cycles(&self) {
+                let ev = self.event_ref.lock().take();
+                drop(ev);
+                let st = self.stats_ref.lock().take();
+                drop(st);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false), GFP_KERNEL).unwrap();
+        let node_dropped = dropped.clone();
+        let node = Arc::pin_init(
+            pin_init!(RetainedCycleNode {
+                dropped: node_dropped,
+                retained_on_shutdown: AtomicBool::new(false),
+                rtkit_ref <- new_mutex!(None),
+                event_ref <- new_mutex!(None),
+                stats_ref <- new_mutex!(None),
+            }),
+            GFP_KERNEL,
+        )
+        .unwrap();
+
+        *node.rtkit_ref.lock() = Some(node.clone());
+        *node.event_ref.lock() = Some(node.clone());
+        *node.stats_ref.lock() = Some(node.clone());
+
+        // First call (unbind) latches retained_on_shutdown and drops rtkit only;
+        // second call (Drop) must still preserve RX channel manager backlinks so
+        // kernel DMA allocators and UAT mappings remain pinned until reboot.
+        node.shutdown(true);
+        node.shutdown(false);
+
+        assert!(node.retained_on_shutdown.load(Ordering::Acquire));
+        assert!(node.rtkit_ref.lock().is_none());
+        assert!(node.event_ref.lock().is_some());
+        assert!(node.stats_ref.lock().is_some());
+        assert!(!dropped.load(Ordering::Acquire));
+
+        // Break the cycle explicitly so KUnit exits without leaking memory.
+        node.release_test_cycles();
+        let unique = Arc::into_unique_or_drop(node);
+        assert!(unique.is_some());
         drop(unique);
         assert!(dropped.load(Ordering::Acquire));
     }
