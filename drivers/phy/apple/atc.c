@@ -10427,6 +10427,15 @@ static struct apple_atcphy *atcphy_from_cio_phy(struct phy *phy)
 	return atcphy->hw->gen == ATCPHY_GENERATION_T8132 ? atcphy : NULL;
 }
 
+/* The PHY needs its CIO calibration to restore the lanes after power loss. */
+bool apple_atcphy_cio_sleep_supported(struct phy *phy)
+{
+	struct apple_atcphy *atcphy = atcphy_from_cio_phy(phy);
+
+	return atcphy && atcphy->cio_tunables;
+}
+EXPORT_SYMBOL_GPL(apple_atcphy_cio_sleep_supported);
+
 /*
  * Set by the router's owner at PM_SUSPEND_PREPARE, ahead of the USB controller's notifier, and
  * cleared at PM_POST_SUSPEND: the suspend-to-idle being entered takes the router's CIO sleep, as
