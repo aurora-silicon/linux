@@ -9210,6 +9210,7 @@ VISIBLE_IF_KUNIT void dcp_disable_typec_work(struct apple_dcp *dcp, bool release
 	dcp_hdmi_disable(dcp);
 	disable_delayed_work_sync(&dcp->hdmi_settle_wq);
 	disable_delayed_work_sync(&dcp->hdmi_recheck_wq);
+	disable_work_sync(&dcp->hdmi_reclaim_wq);
 	disable_delayed_work_sync(&dcp->link_recovery_wq);
 	disable_work_sync(&dcp->tb_event_work);
 	scoped_guard(mutex, &dcp->tb_event_lock) {
@@ -9234,6 +9235,7 @@ VISIBLE_IF_KUNIT void dcp_enable_typec_work(struct apple_dcp *dcp)
 	enable_delayed_work(&dcp->announce_wq);
 	enable_delayed_work(&dcp->hdmi_settle_wq);
 	enable_delayed_work(&dcp->hdmi_recheck_wq);
+	enable_work(&dcp->hdmi_reclaim_wq);
 	enable_delayed_work(&dcp->link_recovery_wq);
 	enable_work(&dcp->tb_event_work);
 	enable_work(&dcp->t8132_port_work);
