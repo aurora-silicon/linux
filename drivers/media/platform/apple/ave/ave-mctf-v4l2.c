@@ -556,27 +556,10 @@ err_fh:
 	return ret;
 }
 
-static int ave_mctf_release(struct file *file)
-{
-	struct ave_ctx *ctx = ave_file_to_ctx(file);
-	struct ave_dev *ave = ctx->ave;
-
-	mutex_lock(&ave->vdev_lock);
-	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
-	mutex_unlock(&ave->vdev_lock);
-	cancel_delayed_work_sync(&ctx->poll_work);
-	cancel_work_sync(&ctx->run_work);
-	v4l2_ctrl_handler_free(&ctx->hdl);
-	v4l2_fh_del(&ctx->fh, file);
-	v4l2_fh_exit(&ctx->fh);
-	kfree(ctx);
-	return 0;
-}
-
 static const struct v4l2_file_operations ave_mctf_fops = {
 	.owner = THIS_MODULE,
 	.open = ave_mctf_open,
-	.release = ave_mctf_release,
+	.release = ave_release,
 	.poll = v4l2_m2m_fop_poll,
 	.unlocked_ioctl = video_ioctl2,
 	.mmap = v4l2_m2m_fop_mmap,
