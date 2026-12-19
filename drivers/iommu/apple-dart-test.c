@@ -3959,6 +3959,74 @@ static void apple_dart_test_ave_text_prot(struct kunit *test)
 	}
 	KUNIT_EXPECT_EQ(test, count, 2);
 	iommu_put_resv_regions(dev, &regions);
+
+	/* Shared multi-tuple TEXT reservation narrows both encoders to read-only. */
+	{
+		static const struct {
+			const char *path;
+			u64 text_dva;
+			u64 data_phys;
+			u64 data_dva;
+		} shared[] = {
+			{ "/kunit-ave-bus/encoder-shared0", 0x10000000000ULL,
+			  0x121154000ULL, 0x10000154000ULL },
+			{ "/kunit-ave-bus/encoder-shared1", 0x10100000000ULL,
+			  0x121288000ULL, 0x10100154000ULL },
+		};
+
+		for (unsigned int i = 0; i < ARRAY_SIZE(shared); i++) {
+			struct device_node *snp __free(device_node) =
+				of_find_node_by_path(shared[i].path);
+
+			KUNIT_ASSERT_NOT_NULL(test, snp);
+			dev->of_node = snp;
+			fwspec.iommu_fwnode = of_fwnode_handle(snp);
+			INIT_LIST_HEAD(&regions);
+			count = 0;
+
+			apple_dart_get_resv_regions(dev, &regions);
+			list_for_each_entry(region, &regions, list) {
+				int prot = IOMMU_READ | IOMMU_CACHE;
+
+				if (region->dva == shared[i].text_dva) {
+					KUNIT_EXPECT_EQ(test, region->start, 0x121000000ULL);
+					KUNIT_EXPECT_EQ(test, region->length, 0x154000);
+				} else {
+					KUNIT_EXPECT_EQ(test, region->dva, shared[i].data_dva);
+					KUNIT_EXPECT_EQ(test, region->start, shared[i].data_phys);
+					KUNIT_EXPECT_EQ(test, region->length, 0x134000);
+					prot |= IOMMU_WRITE;
+				}
+				KUNIT_EXPECT_EQ(test, region->type, IOMMU_RESV_TRANSLATED);
+				KUNIT_EXPECT_EQ(test, region->prot, prot);
+				count++;
+			}
+			KUNIT_EXPECT_EQ(test, count, 2);
+			iommu_put_resv_regions(dev, &regions);
+		}
+	}
+
+	/* Duplicate phandle tuples in iommu-addresses are rejected (prot stays RW). */
+	{
+		struct device_node *dnp __free(device_node) =
+			of_find_node_by_path("/kunit-ave-bus/encoder-dup");
+
+		KUNIT_ASSERT_NOT_NULL(test, dnp);
+		dev->of_node = dnp;
+		fwspec.iommu_fwnode = of_fwnode_handle(dnp);
+		INIT_LIST_HEAD(&regions);
+		count = 0;
+
+		apple_dart_get_resv_regions(dev, &regions);
+		list_for_each_entry(region, &regions, list) {
+			KUNIT_EXPECT_EQ(test, region->type, IOMMU_RESV_TRANSLATED);
+			KUNIT_EXPECT_EQ(test, region->prot,
+					IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE);
+			count++;
+		}
+		KUNIT_EXPECT_EQ(test, count, 2);
+		iommu_put_resv_regions(dev, &regions);
+	}
 }
 
 static void apple_dart_test_hib_defer_probe(struct kunit *test)

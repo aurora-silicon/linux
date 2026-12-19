@@ -5996,6 +5996,29 @@ static void apple_dart_fw_mirror_prot(struct device *dev, struct list_head *head
 }
 
 /*
+ * Find the single iommu-addresses tuple <&dev iova-hi iova-lo size-hi size-lo>
+ * matching @phandle. A reservation shared by multiple AVE instances holds one
+ * 5-cell tuple per encoder; missing, malformed, or duplicate entries return NULL.
+ */
+static const __be32 *apple_dart_ave_iommu_tuple(const __be32 *prop, int len,
+						u32 phandle)
+{
+	const unsigned int cells = 5;
+	const __be32 *match = NULL;
+
+	if (!prop || len <= 0 || len % (cells * sizeof(u32)))
+		return NULL;
+	for (unsigned int i = 0; i < len / sizeof(u32); i += cells) {
+		if (be32_to_cpup(prop + i) != phandle)
+			continue;
+		if (match)
+			return NULL;
+		match = prop + i;
+	}
+	return match;
+}
+
+/*
  * Aura describes the AVE's preloaded TEXT and DATA, in that order.
  * The generic OF reservations ask for RW on both. Narrow the exact TEXT
  * mapping of the one T6031 build known not to write its own code before
@@ -6024,8 +6047,8 @@ static void apple_dart_ave_text_prot(struct device *dev, struct list_head *head)
 		return;
 
 	map = of_get_property(text, "iommu-addresses", &len);
-	if (!map || len != 5 * sizeof(*map) || be32_to_cpup(map) != np->phandle ||
-	    of_read_number(map + 3, 2) != resource_size(&res))
+	map = apple_dart_ave_iommu_tuple(map, len, np->phandle);
+	if (!map || of_read_number(map + 3, 2) != resource_size(&res))
 		return;
 
 	list_for_each_entry(region, head, list) {
