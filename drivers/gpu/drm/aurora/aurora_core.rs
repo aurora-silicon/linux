@@ -9409,6 +9409,25 @@ mod tests {
     }
 
     #[test]
+    fn test_v26b123_status_b_recovery_offsets() {
+        let t6040 = ok!(chip::lookup_by_id(0x6040));
+        let t6041 = ok!(chip::lookup_by_id(0x6041));
+        let neo = ok!(chip::lookup_by_id(0x8140));
+        let m5 = ok!(chip::lookup_by_id(0x6050));
+        eqs!(
+            t6040_v26b123::STATUS_B_RECOVERY_INFO_OFF => 0x4298,
+            t6040_v26b123::STATUS_B_FWCTL_STATE_OFF => 0x4ac0,
+            t6040_v26b123::STATUS_B_FWCTL_RING_OFF => 0x4ac8,
+            t6040_v26b123::STATUS_B_RECOVERY_EPOCH_OFF => 0x4ad0,
+            t6040_v26b123::STATUS_B_RECOVERY_PHASE_OFF => 0x4ae0,
+            fw::sksm_recovery_phase_off(t6040) => t6040_v26b123::STATUS_B_OFF + 0x4ae0,
+            fw::sksm_recovery_phase_off(t6041) => t6040_v26b123::STATUS_B_OFF + 0x4ae0,
+            fw::sksm_recovery_phase_off(neo) => 0x340 + 0x4900,
+            fw::sksm_recovery_phase_off(m5) => 0x340 + 0x4ae0,
+        );
+    }
+
+    #[test]
     fn test_stage_b_mmio_bounds() {
         let (classic, dual) = (ok!(chip::lookup_by_id(0x8132)), ok!(chip::lookup_by_id(0x8140)));
         let t8122 = ok!(chip::lookup_by_id(0x8122));

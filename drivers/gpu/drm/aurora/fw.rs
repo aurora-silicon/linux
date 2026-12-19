@@ -2322,9 +2322,11 @@ const M5_RECOVERY_PHASE_OFF: usize = 0x340 + 0x4ae0;
 const CLASSIC_RECOVERY_PHASE_OFF: usize = 0x18000 + 0x5190;
 
 #[inline]
-const fn sksm_recovery_phase_off(spec: &ChipSpec) -> usize {
+pub(crate) const fn sksm_recovery_phase_off(spec: &ChipSpec) -> usize {
     if spec.is_m5_family() {
         M5_RECOVERY_PHASE_OFF
+    } else if spec.is_sksm_v26b123() {
+        v26::STATUS_B_OFF + v26::STATUS_B_RECOVERY_PHASE_OFF
     } else {
         G17P_RECOVERY_PHASE_OFF
     }
@@ -8537,8 +8539,11 @@ impl Firmware {
     }
 
     fn log_g17p_recovery_table(&self, priv_cpu: *mut u8, gen: u64) {
-        let base_off = if self.spec.is_sksm_v26b123() { v26::STATUS_B_OFF } else { 0x340 };
-        let table_off = base_off + 0x40b8;
+        let table_off = if self.spec.is_sksm_v26b123() {
+            v26::STATUS_B_OFF + v26::STATUS_B_RECOVERY_INFO_OFF
+        } else {
+            0x340 + 0x40b8
+        };
         const RECORDS: usize = 256;
         const SHOWN: usize = 16;
         let Some(dev) = (!priv_cpu.is_null()).then(|| self.dev()).flatten() else { return };
@@ -8682,7 +8687,11 @@ impl Firmware {
             } else if is_m5 {
                 (0x340 + 0x4ad0, 0x340 + 0x4ae0, "M5 HAL300")
             } else if self.spec.is_sksm_v26b123() {
-                (v26::STATUS_B_OFF + 0x48f0, v26::STATUS_B_OFF + 0x4900, "SKSM 26B123")
+                (
+                    v26::STATUS_B_OFF + v26::STATUS_B_RECOVERY_EPOCH_OFF,
+                    v26::STATUS_B_OFF + v26::STATUS_B_RECOVERY_PHASE_OFF,
+                    "SKSM 26B123",
+                )
             } else { (0x340 + 0x48f0, G17P_RECOVERY_PHASE_OFF, "G17P HAL200") };
             // SAFETY: `priv_cluster` covers `phase_off + 64` and stays valid until `shutdown()`.
             let phase_ptr = unsafe { priv_cpu.add(phase_off).cast::<u32>() };
