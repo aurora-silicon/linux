@@ -23,6 +23,7 @@ harness=r'''
 #![allow(dead_code,non_camel_case_types,private_interfaces)]
 use core::{ops::{Deref,DerefMut},pin::Pin,ptr,sync::atomic::{AtomicPtr,AtomicBool,AtomicUsize,Ordering}};
 use std::sync::{Arc,Mutex as StdMutex};
+macro_rules! dev_err { ($($arg:tt)*) => {}; }
 type Result<T=()> = std::result::Result<T,()>;const GFP_KERNEL:u32=0;
 struct Mutex<T>(StdMutex<T>);impl<T> Mutex<T>{fn new(v:T)->Self{Self(StdMutex::new(v))}fn lock(&self)->std::sync::MutexGuard<'_,T>{self.0.lock().unwrap()}}
 static SIGNALLING:AtomicBool=AtomicBool::new(false);
@@ -96,18 +97,24 @@ struct Firmware {
     slots: Slots,
     pools: Pools,
     recovery: Recovery,
+    failed: bool,
 }
 #[derive(Default)]
 struct Slots(bool);
 impl Slots { fn abandon(&mut self, _: &mut ()) { self.0 = true; } }
 #[derive(Default)]
-struct Pools(bool);
-impl Pools { fn quarantine_flight(&mut self, _: usize, pb: Option<()>) { self.0 = pb.is_some(); } }
+struct Pools { quarantined: bool, refuse: bool }
+impl Pools { fn quarantine_flight(&mut self, _: usize, pb: Option<()>) -> Result {
+    if self.refuse { return Err(()); }
+    self.quarantined = pb.is_some(); Ok(())
+} }
 #[derive(Default)]
 struct Recovery { aborted_receipts: u64 }
+fn complete(done: &mut Completions, job: &Arc<Job>, result: Result) { done.push(job, result); }
 impl Firmware {
     fn retain(&mut self, job: &Arc<Job>) { self.retained.push(job.clone()); }
     fn sync_quarantine_hints(&self) {}
+    fn fail_stop(&mut self, _: (), _: &mut Completions) { self.failed = true; }
     fn abort(&mut self, mut f: Flight, done: &mut Completions) {
 __ABORT__
         done.push(&f.job, Err(()));
@@ -132,7 +139,7 @@ fn passed_abort_releases_primary_and_folded_guards_after_client_close() {
     let other_flight = job.clone();
     fw.abort(Flight { job, group: vec![folded], renders: 1, pb_slot: 0,
                       pb: Some(()), claims: () }, &mut done);
-    assert!(fw.slots.0 && fw.pools.0);
+    assert!(fw.slots.0 && fw.pools.quarantined);
     assert_eq!(fw.recovery.aborted_receipts, 1);
     drop(client);
     complete_all(done);
@@ -147,9 +154,30 @@ fn passed_abort_releases_primary_and_folded_guards_after_client_close() {
     assert!(vm.upgrade().is_none());
     assert!(fw.retained.is_empty());
 }
+
+#[test]
+fn quarantine_refusal_fail_stops_and_keeps_primary_and_folded_guards() {
+    let queue = Box::leak(Box::new(Queue { pending: Mutex::new(Vec::with_capacity(4)) }));
+    QUEUE.store(queue, Ordering::Release);
+    let mut fw = Firmware::default();
+    fw.pools.refuse = true;
+    let mut done = Completions::new();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let client = Arc::new(VmState { alive: Arc::new(AtomicBool::new(true)) });
+    let job = Job::new(dropped.clone(), client.clone());
+    let folded = Job::new(dropped.clone(), client);
+    fw.abort(Flight { job, group: vec![folded], renders: 1, pb_slot: 0,
+                      pb: Some(()), claims: () }, &mut done);
+    assert!(fw.failed, "quarantine refusal left the device running");
+    assert_eq!(fw.retained.len(), 2, "failed flight's jobs were released");
+    assert!(!fw.slots.0, "failed quarantine must retain the original slot claims");
+    complete_all(done);
+    queue.drain();
+    assert_eq!(dropped.load(Ordering::Acquire), 0);
+}
 '''.replace('__ABORT__', abort).replace('__DEFERRED__',deferred).replace('__LINK__',link).replace('__COMPLETIONS__',completion).replace('__MAPPING_SOURCE__',mapping_source).replace('__MAPPING_VALUE__',mapping_value).replace('__GUARD_TYPE__', 'Deferred<MappingGuard>' if mapping else ('Deferred<Guard>' if wrapped else 'Guard')).replace('__GUARD_VALUE__','Deferred::new(guard).unwrap()' if wrapped else 'guard')
 unit=out/'job-guard-release.rs';unit.write_text(harness);log=''
 for command in [rustc()+['--edition=2021','--test',str(unit),'-o',str(out/'job-guard-release')],[str(out/'job-guard-release'),'--nocapture','--test-threads=1']]:
     result=subprocess.run(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True);log+=result.stdout;print(result.stdout,end='');(out/'job-guard-release.log').write_text(log)
     if result.returncode:raise SystemExit(result.returncode)
-(out/'job-guard-release.json').write_text(json.dumps({'passed':True,'cpu_only':True,'tests':2,'scope':'Copied production passed-abort branch, Completions and cleanup::Deferred Drop/Deref/new with Job guard field selected from copied production source; kernel enqueue and scheduler release mocked. Forces final Arc release under signalling scope; no real mapping or lockdep execution.','source_sha256':{'poll.rs':sha(root/'drivers/gpu/drm/asahi/g16/poll.rs'),'job.rs':sha(root/'drivers/gpu/drm/asahi/g16/job.rs'),'cleanup.rs':sha(root/'drivers/gpu/drm/asahi/cleanup.rs')}},indent=2)+'\n')
+(out/'job-guard-release.json').write_text(json.dumps({'passed':True,'cpu_only':True,'tests':3,'scope':'Copied production passed-abort branch, Completions and cleanup::Deferred Drop/Deref/new with Job guard field selected from copied production source; kernel enqueue and scheduler release mocked. Forces final Arc release under signalling scope; no real mapping or lockdep execution.','source_sha256':{'poll.rs':sha(root/'drivers/gpu/drm/asahi/g16/poll.rs'),'job.rs':sha(root/'drivers/gpu/drm/asahi/g16/job.rs'),'cleanup.rs':sha(root/'drivers/gpu/drm/asahi/cleanup.rs')}},indent=2)+'\n')
