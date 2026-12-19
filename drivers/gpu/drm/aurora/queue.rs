@@ -8989,7 +8989,6 @@ impl Queue {
                     if cmds.len() == KICK_BATCH { drained = false; break; }
                 }
             }
-            if !cmds.is_empty() { self.fw.poke_clpc(); }
             kick_long |= cmds.iter().any(|c| {
                 let traces = c.compute_ray.tables.enabled()
                     || c.render_ray.iter().any(|s| s.tables.enabled());
@@ -9630,6 +9629,7 @@ impl Queue {
                         db.flush();
                         continue 'retry;
                     }
+                    self.fw.poke_clpc();
                     let has_replay = replay.is_some();
                     let fence = if is_compute {
                         if self.spec.is_classic() {
