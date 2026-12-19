@@ -90,7 +90,12 @@ const ENODEV: Error = Error(-19);
 const EPERM: Error = Error(-1);
 const EBUSY: Error = Error(-16);
 
+type Result<T, E = Error> = std::result::Result<T, E>;
+
 macro_rules! dev_err {
+    ($($tt:tt)*) => {};
+}
+macro_rules! dev_warn {
     ($($tt:tt)*) => {};
 }
 
@@ -138,6 +143,7 @@ struct FaultPlan {
     fail_pcm_open: bool,
     fail_power_on: bool,
     refuse_indicator: bool,
+    fail_indicator_off: bool,
     fail_off: bool,
 }
 
@@ -203,8 +209,12 @@ impl SndSocAopData {
             return;
         }
         push_event(Event::IndicatorOff);
+        if PLAN.with(|p| p.borrow().fail_indicator_off) {
+            return;
+        }
         self.indicator_held.store(false, Release);
     }
+__REGATE_LOCKED__
     fn request_dma_channel(&self) -> Result<*mut bindings::dma_chan, Error> {
         push_event(Event::DmaRequest);
         PLAN.with(|p| {
@@ -688,6 +698,237 @@ fn success_dismisses_guards_and_increments_open_streams() {
         ]
     );
 }
+
+#[test]
+fn dark_wake_regate_defers_and_recovers_on_prepare() {
+    use bindings::*;
+    with_pcm(FaultPlan::default(), |stream, data| {
+        assert_eq!(unsafe { aop_pcm_open(stream) }, 0);
+        assert!(data.indicator_held.load(Acquire));
+        // Simulate s2idle sleep_stop() with an admitted capture.
+        data.regate.store(true, Release);
+        take_events();
+
+        // While resume_work is pending, trigger START/RESUME/PAUSE_RELEASE must refuse.
+        for cmd in [
+            SNDRV_PCM_TRIGGER_START,
+            SNDRV_PCM_TRIGGER_RESUME,
+            SNDRV_PCM_TRIGGER_PAUSE_RELEASE,
+        ] {
+            assert_eq!(
+                unsafe { aop_pcm_trigger(stream, cmd as i32) },
+                EPERM.to_errno()
+            );
+        }
+
+        // Dark wake: display is off when resume_work runs regate_locked().
+        PLAN.with(|p| p.borrow_mut().refuse_indicator = true);
+        assert_eq!(data.regate_locked(), Ok(()));
+        assert!(!data.regate.load(Acquire));
+        assert!(data.deferred.load(Acquire));
+        assert!(!data.indicator_held.load(Acquire));
+        assert_eq!(take_events(), vec![Event::IndicatorOff, Event::IndicatorOn]);
+
+        // Trigger remains refused while dark; prepare retries indicator without powering on.
+        assert_eq!(unsafe { aop_pcm_prepare(stream) }, 0);
+        assert_eq!(
+            unsafe { aop_pcm_trigger(stream, SNDRV_PCM_TRIGGER_START as i32) },
+            EPERM.to_errno()
+        );
+        assert_eq!(take_events(), vec![Event::IndicatorOn]);
+
+        // Display turns back on: prepare on the same open PCM recovers without reopen.
+        PLAN.with(|p| p.borrow_mut().refuse_indicator = false);
+        assert_eq!(unsafe { aop_pcm_prepare(stream) }, 0);
+        assert!(!data.deferred.load(Acquire));
+        assert!(!data.regate.load(Acquire));
+        assert!(data.indicator_held.load(Acquire));
+        trigger(stream, SNDRV_PCM_TRIGGER_START);
+        assert_eq!(
+            take_events(),
+            vec![
+                Event::IndicatorOn,
+                Event::Power(POWER_STATE_ON, 1),
+                Event::Trigger(SNDRV_PCM_TRIGGER_START),
+            ]
+        );
+    });
+}
+
+#[test]
+fn prepare_before_resume_work_regates_and_subsequent_work_is_noop() {
+    use bindings::*;
+    with_pcm(FaultPlan::default(), |stream, data| {
+        assert_eq!(unsafe { aop_pcm_open(stream) }, 0);
+        data.regate.store(true, Release);
+        take_events();
+
+        assert_eq!(unsafe { aop_pcm_prepare(stream) }, 0);
+        assert!(!data.regate.load(Acquire));
+        assert!(!data.deferred.load(Acquire));
+        assert!(data.indicator_held.load(Acquire));
+        assert_eq!(
+            take_events(),
+            vec![
+                Event::IndicatorOff,
+                Event::IndicatorOn,
+                Event::Power(POWER_STATE_ON, 1),
+            ]
+        );
+
+        // Late resume_work sees regate == false and does nothing.
+        assert_eq!(data.regate_locked(), Ok(()));
+        assert!(take_events().is_empty());
+        trigger(stream, SNDRV_PCM_TRIGGER_START);
+        assert_eq!(take_events(), vec![Event::Trigger(SNDRV_PCM_TRIGGER_START)]);
+    });
+}
+
+#[test]
+fn regate_power_on_failure_rolls_back_idle_and_indicator() {
+    use bindings::*;
+    with_pcm(FaultPlan::default(), |stream, data| {
+        assert_eq!(unsafe { aop_pcm_open(stream) }, 0);
+        data.regate.store(true, Release);
+        take_events();
+
+        // POWER_STATE_ON fails, rollback POWER_STATE_IDLE succeeds -> indicator released.
+        PLAN.with(|p| p.borrow_mut().fail_power_on = true);
+        assert_eq!(data.regate_locked(), Err(EIO));
+        assert!(!data.indicator_held.load(Acquire));
+        assert!(!data.stop_unconfirmed.load(Acquire));
+        assert!(data.deferred.load(Acquire));
+        assert!(!data.regate.load(Acquire));
+        assert_eq!(
+            unsafe { aop_pcm_trigger(stream, SNDRV_PCM_TRIGGER_START as i32) },
+            EPERM.to_errno()
+        );
+        assert_eq!(
+            take_events(),
+            vec![
+                Event::IndicatorOff,
+                Event::IndicatorOn,
+                Event::Power(POWER_STATE_ON, 1),
+                Event::Power(POWER_STATE_IDLE, 1),
+                Event::IndicatorOff,
+            ]
+        );
+    });
+}
+
+#[test]
+fn regate_power_on_and_idle_rollback_failure_keeps_indicator_until_confirmed() {
+    use bindings::*;
+    with_pcm(FaultPlan::default(), |stream, data| {
+        assert_eq!(unsafe { aop_pcm_open(stream) }, 0);
+        data.regate.store(true, Release);
+        take_events();
+
+        // Both POWER_STATE_ON and rollback POWER_STATE_IDLE fail: keep indicator.
+        PLAN.with(|p| {
+            let mut p = p.borrow_mut();
+            p.fail_power_on = true;
+            p.fail_idle = true;
+        });
+        assert_eq!(data.regate_locked(), Err(EIO));
+        assert!(data.indicator_held.load(Acquire));
+        assert!(data.stop_unconfirmed.load(Acquire));
+        assert!(data.deferred.load(Acquire));
+        assert!(!data.regate.load(Acquire));
+        assert_eq!(
+            unsafe { aop_pcm_trigger(stream, SNDRV_PCM_TRIGGER_START as i32) },
+            EPERM.to_errno()
+        );
+        assert_eq!(
+            take_events(),
+            vec![
+                Event::IndicatorOff,
+                Event::IndicatorOn,
+                Event::Power(POWER_STATE_ON, 1),
+                Event::Power(POWER_STATE_IDLE, 1),
+            ]
+        );
+
+        // Firmware recovers: prepare confirms IDLE first, then powers ON cleanly.
+        PLAN.with(|p| {
+            let mut p = p.borrow_mut();
+            p.fail_power_on = false;
+            p.fail_idle = false;
+        });
+        assert_eq!(unsafe { aop_pcm_prepare(stream) }, 0);
+        assert!(!data.stop_unconfirmed.load(Acquire));
+        assert!(!data.deferred.load(Acquire));
+        assert!(data.indicator_held.load(Acquire));
+        assert_eq!(
+            take_events(),
+            vec![
+                Event::Power(POWER_STATE_IDLE, 1),
+                Event::Power(POWER_STATE_ON, 1),
+            ]
+        );
+    });
+}
+
+#[test]
+fn regate_indicator_off_failure_stays_gated() {
+    use bindings::*;
+    with_pcm(FaultPlan::default(), |stream, data| {
+        assert_eq!(unsafe { aop_pcm_open(stream) }, 0);
+        data.regate.store(true, Release);
+        take_events();
+
+        PLAN.with(|p| p.borrow_mut().fail_indicator_off = true);
+        assert_eq!(unsafe { aop_pcm_prepare(stream) }, EBUSY.to_errno());
+        assert!(data.regate.load(Acquire));
+        assert!(data.indicator_held.load(Acquire));
+        assert_eq!(
+            unsafe { aop_pcm_trigger(stream, SNDRV_PCM_TRIGGER_START as i32) },
+            EPERM.to_errno()
+        );
+        assert_eq!(take_events(), vec![Event::IndicatorOff]);
+    });
+}
+
+#[test]
+fn regate_after_sleep_stop_indicator_release_defers_dark_and_recovers_lit() {
+    use bindings::*;
+    with_pcm(FaultPlan::default(), |stream, data| {
+        assert_eq!(unsafe { aop_pcm_open(stream) }, 0);
+        // Simulate sleep_stop() with idle.is_ok(): indicator released, regate armed.
+        data.indicator_off();
+        data.regate.store(true, Release);
+        take_events();
+        assert!(!data.indicator_held.load(Acquire));
+
+        // Dark wake: regate_locked() skips redundant IndicatorOff, asks IndicatorOn,
+        // and transitions regate -> deferred on refusal.
+        PLAN.with(|p| p.borrow_mut().refuse_indicator = true);
+        assert_eq!(data.regate_locked(), Ok(()));
+        assert!(!data.regate.load(Acquire));
+        assert!(data.deferred.load(Acquire));
+        assert!(!data.indicator_held.load(Acquire));
+        assert_eq!(take_events(), vec![Event::IndicatorOn]);
+        assert_eq!(
+            unsafe { aop_pcm_trigger(stream, SNDRV_PCM_TRIGGER_START as i32) },
+            EPERM.to_errno()
+        );
+
+        // Panel lights again: prepare on same open PCM re-admits cleanly.
+        PLAN.with(|p| p.borrow_mut().refuse_indicator = false);
+        assert_eq!(unsafe { aop_pcm_prepare(stream) }, 0);
+        assert!(!data.deferred.load(Acquire));
+        assert!(data.indicator_held.load(Acquire));
+        trigger(stream, SNDRV_PCM_TRIGGER_START);
+        assert_eq!(
+            take_events(),
+            vec![
+                Event::IndicatorOn,
+                Event::Power(POWER_STATE_ON, 1),
+                Event::Trigger(SNDRV_PCM_TRIGGER_START),
+            ]
+        );
+    });
+}
 '''
 
 
@@ -716,7 +957,22 @@ def main() -> int:
     fn_src = apply_mutation(fn_src, args.mutation)
     for name in ('aop_pcm_discard_pause', 'aop_pcm_prepare', 'aop_pcm_trigger'):
         fn_src += '\n' + extract_fn(src, f'unsafe extern "C" fn {name}(')
-    code = HARNESS.replace('__AOP_PCM_OPEN__', fn_src).replace('__HQAI_CONSTS__', hqai_consts(src))
+    regate_src = extract_fn(src, 'fn regate_locked(&self) -> Result<()>')
+    sleep_stop_src = extract_fn(src, 'fn sleep_stop(&self)')
+    sleep_restore_src = extract_fn(src, 'fn sleep_restore(&self)')
+    if 'data.power.lock()' not in sleep_stop_src:
+        raise RuntimeError('sleep_stop() must hold data.power.lock()')
+    if sleep_stop_src.index('snd_pcm_suspend_all(self.pcm)') > sleep_stop_src.index('data.power.lock()'):
+        raise RuntimeError('sleep_stop() must lock data.power after snd_pcm_suspend_all(self.pcm)')
+    if 'data.power.lock()' not in sleep_restore_src:
+        raise RuntimeError('sleep_restore() must hold data.power.lock()')
+    if 'if idle.is_ok() {' not in sleep_stop_src or 'data.indicator_off();' not in sleep_stop_src:
+        raise RuntimeError('sleep_stop() must release indicator via data.indicator_off() when idle.is_ok()')
+    code = (
+        HARNESS.replace('__AOP_PCM_OPEN__', fn_src)
+        .replace('__REGATE_LOCKED__', regate_src)
+        .replace('__HQAI_CONSTS__', hqai_consts(src))
+    )
 
     rustc = os.environ.get('RUSTC', 'rustc')
     with tempfile.TemporaryDirectory(prefix='aop-audio-open-') as tmp:
