@@ -4777,7 +4777,7 @@ impl Firmware {
         self.register_slot(
             crate::v27_2_rt::COMPUTE_EVENT_SLOT,
             rt.comp_slot(),
-            rt.compute_user_stamp_cpu(),
+            rt.compute_fw_stamp_cpu(),
             0,
             u32::MAX,
             None,
@@ -4785,7 +4785,7 @@ impl Firmware {
         self.register_slot(
             crate::v27_2_rt::FS_EVENT_SLOT,
             rt.render_slot(),
-            rt.fs_user_stamp_cpu(),
+            rt.fs_fw_stamp_cpu(),
             0,
             u32::MAX,
             None,
@@ -6489,7 +6489,7 @@ impl Firmware {
             }
             retired
         });
-        let drained = (self.spec.is_classic() || retired != 0)
+        let drained = (self.spec.is_classic_or_tier3() || retired != 0)
             && !self.any_active_in_flight_locked(&slots);
         let queue_idle_fl =
             retired != 0 && is_sksm_render_qid(ev) && self.maybe_queue_idle_fl_locked(&slots);

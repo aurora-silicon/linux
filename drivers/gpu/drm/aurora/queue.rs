@@ -11727,9 +11727,6 @@ impl Queue {
                     quarantined = true;
                 }
             }
-            if !self.fw.drain_tier3_vm(self.vm.uid()) {
-                quarantined = true;
-            }
             return Released {
                 keep_qid: false,
                 quarantined_vm: quarantined,
@@ -11890,7 +11887,14 @@ impl PinnedDrop for Queue {
         crate::shim::vma_revoke(self.progress_bo.as_raw(), self.owner_file);
         crate::shim::vma_revoke(self.ring_bo.as_raw(), self.owner_file);
         self.vm.note_asid_fence(self.fw.control_fence());
-        Vm::note_queue_detached(&self.vm, released.as_ref().is_some_and(|r| r.quarantined_vm));
+        let quarantined = released.as_ref().is_some_and(|r| r.quarantined_vm);
+        if self.spec.is_tier3() {
+            Vm::note_queue_detached_with(&self.vm, quarantined, || {
+                self.fw.drain_tier3_vm(self.vm.uid())
+            });
+        } else {
+            Vm::note_queue_detached(&self.vm, quarantined);
+        }
         if let Some(released) = released { self.finish_held(released); }
     }
 }

@@ -26,9 +26,7 @@ use crate::fw::{FwObj, FwPool};
 use crate::regs;
 use crate::ring::DecodedCmd;
 use crate::shim::{self, IoRegion};
-use crate::uat::{
-    Uat, PTE_FW_CACHED_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW,
-};
+use crate::uat::{Uat, PTE_FW_CACHED_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW};
 use crate::vm::Vm;
 use crate::v27_2_abi::{self, ComputeCommand, Layout, QueueError};
 use crate::v27_2_buffer::{
@@ -85,8 +83,72 @@ pub(crate) const TIER3_RENDER_CLUSTER_META_VA: u64 = 0x71_01c0_0000;
 pub(crate) const TIER3_RENDER_SLOT_STRIDE: u64 = 0x0100_0000;
 const RENDER_SCENE_HEAPMETA_OFF: usize = 0x1_4000;
 const RENDER_SCENE_PREEMPT_OFF: usize = 0x5_0000;
-const RENDER_CLUSTER_TILEMAPS_BYTES: usize = 0x40_0000;
-const RENDER_CLUSTER_META_BYTES: usize = 0x4_0000;
+pub(crate) const RENDER_SCENE_SCRATCH_BYTES: usize = 0x20_0000;
+pub(crate) const RENDER_TPC_BYTES: usize = 0x10_0000;
+pub(crate) const RENDER_TILEMAP_BYTES: usize = 0x40_0000;
+pub(crate) const RENDER_AUX_FB_BYTES: usize = PB_AUX_FB_BYTES;
+pub(crate) const RENDER_CLUSTER_TILEMAPS_BYTES: usize = 0x40_0000;
+pub(crate) const RENDER_CLUSTER_META_BYTES: usize = 0x4_0000;
+/// Page-aligned byte offsets for one pipelined render slot inside a VM's private
+/// Tier 3 render scratch allocation (`PinnedPages`).
+pub(crate) const RENDER_SCRATCH_TPC_OFF: usize = RENDER_SCENE_SCRATCH_BYTES;
+pub(crate) const RENDER_SCRATCH_TILEMAP_OFF: usize = RENDER_SCRATCH_TPC_OFF + RENDER_TPC_BYTES;
+pub(crate) const RENDER_SCRATCH_AUX_FB_OFF: usize =
+    RENDER_SCRATCH_TILEMAP_OFF + RENDER_TILEMAP_BYTES;
+pub(crate) const RENDER_SCRATCH_SINGLE_SLOT_BYTES: usize =
+    RENDER_SCRATCH_AUX_FB_OFF + RENDER_AUX_FB_BYTES;
+pub(crate) const RENDER_SCRATCH_CL_TILEMAPS_OFF: usize = RENDER_SCRATCH_SINGLE_SLOT_BYTES;
+pub(crate) const RENDER_SCRATCH_CL_META_OFF: usize =
+    RENDER_SCRATCH_CL_TILEMAPS_OFF + RENDER_CLUSTER_TILEMAPS_BYTES;
+pub(crate) const RENDER_SCRATCH_MULTI_SLOT_BYTES: usize =
+    RENDER_SCRATCH_CL_META_OFF + RENDER_CLUSTER_META_BYTES;
+
+pub(crate) const fn tier3_render_scratch_slot_bytes(multi_cluster: bool) -> usize {
+    if multi_cluster {
+        RENDER_SCRATCH_MULTI_SLOT_BYTES
+    } else {
+        RENDER_SCRATCH_SINGLE_SLOT_BYTES
+    }
+}
+
+pub(crate) const fn tier3_render_scratch_total_bytes(multi_cluster: bool) -> usize {
+    tier3_render_scratch_slot_bytes(multi_cluster) * RENDER_PASS_SLOTS
+}
+
+/// Populate `(gpu_va, size)` ranges to unmap a VM's private Tier 3 render scratch.
+pub(crate) fn tier3_render_scratch_unmap_ranges(
+    multi_cluster: bool,
+    out: &mut [(u64, u64); RENDER_PASS_SLOTS * 6],
+) -> usize {
+    let mut n = 0;
+    for slot in 0..RENDER_PASS_SLOTS {
+        let off = (slot as u64) * TIER3_RENDER_SLOT_STRIDE;
+        out[n] = (
+            TIER3_RENDER_SCENE_SCRATCH_VA + off,
+            RENDER_SCENE_SCRATCH_BYTES as u64,
+        );
+        n += 1;
+        out[n] = (TIER3_RENDER_TPC_VA + off, RENDER_TPC_BYTES as u64);
+        n += 1;
+        out[n] = (TIER3_RENDER_TILEMAP_VA + off, RENDER_TILEMAP_BYTES as u64);
+        n += 1;
+        out[n] = (TIER3_RENDER_AUX_FB_VA + off, RENDER_AUX_FB_BYTES as u64);
+        n += 1;
+        if multi_cluster {
+            out[n] = (
+                TIER3_RENDER_CLUSTER_TILEMAPS_VA + off,
+                RENDER_CLUSTER_TILEMAPS_BYTES as u64,
+            );
+            n += 1;
+            out[n] = (
+                TIER3_RENDER_CLUSTER_META_VA + off,
+                RENDER_CLUSTER_META_BYTES as u64,
+            );
+            n += 1;
+        }
+    }
+    n
+}
 /// SGX MMU fault registers (matching `drivers/gpu/drm/asahi/regs.rs`).
 const SGX_FAULT_INFO_G13_G14G: usize = 0x17030;
 const SGX_FAULT_INFO_G14X: usize = 0xd8c0;
@@ -553,6 +615,13 @@ impl Tier3DmQueue {
         shim::dsb_sy();
         Ok((next, self.published))
     }
+
+    fn rollback(&mut self, prev_head: u32, prev_published: u64) {
+        self.head = prev_head;
+        self.published = prev_published;
+        wr32_vol(self.positions.cpu, 0x40, prev_head);
+        shim::dsb_sy();
+    }
 }
 
 /// 48-slot double-buffered Tier 3 compute command pool (`#6154` invariants).
@@ -562,10 +631,9 @@ struct Tier3CompPool {
     tracking: FwObj,
     cursors: FwObj,
     stamps: FwObj,
-    /// Shared GPU-accessible compute preemption buffer in TTB1 (`PTE_GPU_SHARED_RW`).
-    preempt_buf: FwObj,
     state: PoolState,
     preempt1: u64,
+    preempt_bytes: usize,
 }
 
 impl Tier3CompPool {
@@ -576,7 +644,8 @@ impl Tier3CompPool {
         } else {
             PTE_FW_SHARED_RW
         };
-        let preempt_sz = ((preempt1 as usize) + 0x4000 + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let preempt_bytes =
+            (((preempt1 as usize) + 0x4000 + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)).max(PAGE_SIZE);
         let cp = KBox::init(
             try_init!(Self {
                 commands: pool.alloc_raw_wc(POOL_COMMANDS_BYTES, cmd_pte, true)?,
@@ -584,13 +653,9 @@ impl Tier3CompPool {
                 tracking: pool.alloc_raw_wc(POOL_TRACKING_BYTES, PTE_FW_SHARED_RW, true)?,
                 cursors: pool.alloc_raw_wc(POOL_CURSORS_BYTES, PTE_FW_SHARED_RW, true)?,
                 stamps: pool.alloc_raw_wc(POOL_STAMPS_BYTES, PTE_FW_SHARED_RW, true)?,
-                preempt_buf: pool.alloc_raw_wc(
-                    preempt_sz.max(PAGE_SIZE),
-                    PTE_GPU_FW_SHARED_RW,
-                    true,
-                )?,
                 state: PoolState::new(),
                 preempt1,
+                preempt_bytes,
             }),
             GFP_KERNEL,
         )?;
@@ -733,59 +798,6 @@ impl Tier3RenderCmdPool {
     }
 }
 
-/// Per-buffer heavy render client scratch (`aux_fb`, `scene_scratch`, `tpc_buf`,
-/// `tilemap_buf`, optional multi-cluster buffers), one set per pipelined pass slot.
-struct Tier3MetaBufs {
-    aux_fb: FwObj,
-    scene_scratch: FwObj,
-    tpc_buf: FwObj,
-    tilemap_buf: FwObj,
-    cluster_tilemaps: Option<FwObj>,
-    cluster_meta: Option<FwObj>,
-}
-
-impl Tier3MetaBufs {
-    #[inline(never)]
-    fn new(pool: &Arc<FwPool>, multi_cluster: bool) -> Result<KBox<Self>> {
-        let (cluster_tilemaps, cluster_meta) = if multi_cluster {
-            (
-                Some(pool.alloc_raw_wc(
-                    RENDER_CLUSTER_TILEMAPS_BYTES,
-                    PTE_GPU_FW_SHARED_RW,
-                    true,
-                )?),
-                Some(pool.alloc_raw_wc(RENDER_CLUSTER_META_BYTES, PTE_GPU_FW_SHARED_RW, true)?),
-            )
-        } else {
-            (None, None)
-        };
-        Ok(KBox::new(
-            Self {
-                aux_fb: pool.alloc_raw_wc(PB_AUX_FB_BYTES, PTE_GPU_FW_SHARED_RW, true)?,
-                scene_scratch: pool.alloc_raw_wc(0x20_0000, PTE_GPU_FW_SHARED_RW, true)?,
-                tpc_buf: pool.alloc_raw_wc(0x10_0000, PTE_GPU_FW_SHARED_RW, true)?,
-                tilemap_buf: pool.alloc_raw_wc(0x40_0000, PTE_GPU_FW_SHARED_RW, true)?,
-                cluster_tilemaps,
-                cluster_meta,
-            },
-            GFP_KERNEL,
-        )?)
-    }
-
-    fn scrub(&self) {
-        slice_mut(&self.aux_fb).fill(0);
-        slice_mut(&self.scene_scratch).fill(0);
-        slice_mut(&self.tpc_buf).fill(0);
-        slice_mut(&self.tilemap_buf).fill(0);
-        if let Some(ref cl_tm) = self.cluster_tilemaps {
-            slice_mut(cl_tm).fill(0);
-        }
-        if let Some(ref cl_meta) = self.cluster_meta {
-            slice_mut(cl_meta).fill(0);
-        }
-    }
-}
-
 /// Heap-boxed parameter-buffer backing allocations (including persistent `pb_info`,
 /// matching `drm/asahi/g14_v27_2_render.rs` `Binding::info`).
 struct Tier3PbBufs {
@@ -830,7 +842,7 @@ enum RenderCmdSlotState {
     Unacked,
 }
 
-/// Returns true when switching Tier 3 compute/render to `vm_uid` must wait for the previous VM
+/// Returns true when switching Tier 3 render to `vm_uid` must wait for the previous VM
 /// to drain both in-flight slots and firmware DM post-render retirement (`retired_cursor == head`).
 pub(crate) const fn tier3_vm_switch_blocked(
     last_vm_uid: u64,
@@ -869,7 +881,98 @@ pub(crate) const fn tier3_render_slot_unlinked(
     pub_ta_reg == 0 && pub_fs_reg == 0 && spare_ta_reg == 0 && spare_fs_reg == 0
 }
 
-/// Device-scoped Tier 3 parameter buffer, 16-slot command pool, and 4-slot render scratch.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Tier3PendingFs {
+    pub(crate) fs_stamp_val: u64,
+    pub(crate) ta_ord: u64,
+    pub(crate) fs_cmd_va: u64,
+}
+
+/// Bounded FIFO holding encoded 3D (fragment) passes whose TA (vertex) half has already
+/// been submitted to firmware, while at most one FS pass is published in `fs_queue`.
+///
+/// Firmware 27.2 coalesces completion notifications on `FS_EVENT_SLOT` when multiple FS
+/// commands sit in `fs_queue` concurrently, leaving later passes waiting for the delayed
+/// recheck timer. Keeping at most one FS published at a time (while pipelining up to
+/// `RENDER_PASS_SLOTS` TA passes ahead) ensures every FS completion transitions `fs_queue`
+/// from 1 to 0 and triggers an immediate hardware IRQ.
+pub(crate) struct Tier3PendingFsQueue {
+    published: Option<u64>,
+    entries: [Option<Tier3PendingFs>; RENDER_PASS_SLOTS],
+    head: usize,
+    len: usize,
+}
+
+impl Tier3PendingFsQueue {
+    pub(crate) const fn new() -> Self {
+        Self {
+            published: None,
+            entries: [None; RENDER_PASS_SLOTS],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    pub(crate) const fn should_defer(&self) -> bool {
+        self.published.is_some() || self.len > 0
+    }
+
+    pub(crate) const fn is_full(&self) -> bool {
+        self.len >= RENDER_PASS_SLOTS
+    }
+
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn mark_published(&mut self, fs_stamp_val: u64) {
+        self.published = Some(fs_stamp_val);
+    }
+
+    pub(crate) fn on_retire(&mut self, render_retired: u64) {
+        if self.published.is_some_and(|st| render_retired >= st) {
+            self.published = None;
+        }
+    }
+
+    pub(crate) fn push(&mut self, entry: Tier3PendingFs) -> bool {
+        if self.len >= RENDER_PASS_SLOTS {
+            return false;
+        }
+        let idx = (self.head + self.len) % RENDER_PASS_SLOTS;
+        self.entries[idx] = Some(entry);
+        self.len += 1;
+        true
+    }
+
+    pub(crate) fn peek_ready(&self) -> Option<Tier3PendingFs> {
+        if self.published.is_some() || self.len == 0 {
+            return None;
+        }
+        self.entries[self.head]
+    }
+
+    pub(crate) fn commit_front(&mut self) -> Option<Tier3PendingFs> {
+        if self.published.is_some() || self.len == 0 {
+            return None;
+        }
+        let entry = self.entries[self.head].take()?;
+        self.head = (self.head + 1) % RENDER_PASS_SLOTS;
+        self.len -= 1;
+        self.published = Some(entry.fs_stamp_val);
+        Some(entry)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.published = None;
+        self.entries = [None; RENDER_PASS_SLOTS];
+        self.head = 0;
+        self.len = 0;
+    }
+}
+
+/// Device-scoped Tier 3 parameter buffer and 16-slot render command pool (per-VM render
+/// scratch lives in `Vm::ensure_tier3_render_scratch` so VM switches never scrub).
 struct Tier3RenderState {
     pb_slots: KBox<PbSlotAllocator>,
     pb_token: Option<SlotToken>,
@@ -879,12 +982,11 @@ struct Tier3RenderState {
     cmd_pub_side: [usize; RENDER_CMD_SLOTS],
     cmd_state: [RenderCmdSlotState; RENDER_CMD_SLOTS],
     next_cmd_slot: usize,
-    meta: [KBox<Tier3MetaBufs>; RENDER_PASS_SLOTS],
     slot_state: [RenderSlotState; RENDER_PASS_SLOTS],
+    fs_fifo: Tier3PendingFsQueue,
     active_scenes: usize,
     next_buf: usize,
     pb_initialized: bool,
-    needs_scrub: bool,
     allocated_blocks: u32,
     published_blocks: u32,
     counter_seq: u32,
@@ -903,7 +1005,7 @@ impl Tier3RenderState {
     }
 
     #[inline(never)]
-    fn new(pool: &Arc<FwPool>, layout: &Layout, multi_cluster: bool) -> Result<KBox<Self>> {
+    fn new(pool: &Arc<FwPool>, layout: &Layout) -> Result<KBox<Self>> {
         let cmd_pte = if layout.commands_read_by_gpu() {
             PTE_GPU_FW_SHARED_RW
         } else {
@@ -911,12 +1013,6 @@ impl Tier3RenderState {
         };
         let pb = Tier3PbBufs::new(pool)?;
         let cmd_pool = Tier3RenderCmdPool::new(pool, cmd_pte)?;
-        let meta = [
-            Tier3MetaBufs::new(pool, multi_cluster)?,
-            Tier3MetaBufs::new(pool, multi_cluster)?,
-            Tier3MetaBufs::new(pool, multi_cluster)?,
-            Tier3MetaBufs::new(pool, multi_cluster)?,
-        ];
 
         let mut tvb_blocks = KVec::with_capacity(INITIAL_TVB_BLOCKS as usize, GFP_KERNEL)?;
         for blk_idx in 0..INITIAL_TVB_BLOCKS {
@@ -954,12 +1050,11 @@ impl Tier3RenderState {
                 cmd_pub_side: [0; RENDER_CMD_SLOTS],
                 cmd_state: [RenderCmdSlotState::Free; RENDER_CMD_SLOTS],
                 next_cmd_slot: 0,
-                meta,
                 slot_state: [const { RenderSlotState::Free }; RENDER_PASS_SLOTS],
+                fs_fifo: Tier3PendingFsQueue::new(),
                 active_scenes: 0,
                 next_buf: 0,
                 pb_initialized: false,
-                needs_scrub: false,
                 allocated_blocks: INITIAL_TVB_BLOCKS,
                 published_blocks: INITIAL_TVB_BLOCKS,
                 counter_seq: 0,
@@ -978,43 +1073,19 @@ impl Tier3RenderState {
             .iter()
             .find(|(u, _)| *u == uid)
             .map_or(0, |(_, cnt)| *cnt);
-        if start_idx == 0 {
-            for (slot, m) in self.meta.iter().enumerate() {
-                vm.map_internal_pages(
-                    Self::slot_va(TIER3_RENDER_SCENE_SCRATCH_VA, slot),
-                    &m.scene_scratch.pages,
-                )?;
-                /* `tpc_buf` is FW-writable while staying per-ASID in user TTB0. */
-                vm.map_internal_fw_user_pages(
-                    Self::slot_va(TIER3_RENDER_TPC_VA, slot),
-                    &m.tpc_buf.pages,
-                )?;
-                vm.map_internal_pages(
-                    Self::slot_va(TIER3_RENDER_TILEMAP_VA, slot),
-                    &m.tilemap_buf.pages,
-                )?;
-                vm.map_internal_pages(
-                    Self::slot_va(TIER3_RENDER_AUX_FB_VA, slot),
-                    &m.aux_fb.pages,
-                )?;
-                if let Some(ref cl_tm) = m.cluster_tilemaps {
-                    vm.map_internal_pages(
-                        Self::slot_va(TIER3_RENDER_CLUSTER_TILEMAPS_VA, slot),
-                        &cl_tm.pages,
-                    )?;
-                }
-                if let Some(ref cl_meta) = m.cluster_meta {
-                    vm.map_internal_pages(
-                        Self::slot_va(TIER3_RENDER_CLUSTER_META_VA, slot),
-                        &cl_meta.pages,
-                    )?;
-                }
-            }
+        let new_blks = self.allocated_blocks.saturating_sub(start_idx) as usize;
+        if start_idx != 0 && new_blks == 0 {
+            return Ok(());
         }
+        let mut batch: KVec<(u64, &[u64], u64)> = KVec::with_capacity(new_blks, GFP_KERNEL)?;
         for blk_idx in start_idx..self.allocated_blocks {
             let blk = self.tvb_blocks.get(blk_idx as usize).ok_or(EINVAL)?;
-            vm.map_internal_pages(Self::tvb_block_va(blk_idx), &blk.pages)?;
+            batch.push(
+                (Self::tvb_block_va(blk_idx), &blk.pages, PTE_GPU_SHARED_RW),
+                GFP_KERNEL,
+            )?;
         }
+        vm.map_internal_batch(&batch)?;
         if let Some((_, cnt)) = self.mapped_vms.iter_mut().find(|(u, _)| *u == uid) {
             *cnt = self.allocated_blocks;
         } else {
@@ -1032,29 +1103,12 @@ impl Tier3RenderState {
             return false;
         }
         let prev = self.allocated_blocks;
-        let mut mapped_end = prev;
-        let rollback = |tvb_blocks: &mut KVec<FwObj>, vm: &Option<Arc<Vm>>, end: u32| {
-            if let Some(ref vm) = vm {
-                if end > prev {
-                    let span = ((end - prev) as u64) * (PB_BLOCK_SIZE as u64);
-                    vm.unmap_internal_ranges(&[(Self::tvb_block_va(prev), span)]);
-                }
-            }
-            tvb_blocks.truncate(prev as usize);
-        };
         for blk_idx in prev..target {
             let Ok(blk) = pool.alloc_raw_wc(PB_BLOCK_SIZE, PTE_GPU_FW_SHARED_RW, true) else {
-                rollback(&mut self.tvb_blocks, &self.active_render_vm, mapped_end);
+                self.tvb_blocks.truncate(prev as usize);
                 return false;
             };
             let lower_va = Self::tvb_block_va(blk_idx);
-            if let Some(ref vm) = self.active_render_vm {
-                if vm.map_internal_pages(lower_va, &blk.pages).is_err() {
-                    rollback(&mut self.tvb_blocks, &self.active_render_vm, mapped_end);
-                    return false;
-                }
-                mapped_end = blk_idx + 1;
-            }
             if v27_2_buffer::encode_block_descriptor(
                 slice_mut(&self.pb.block_list),
                 blk_idx as usize,
@@ -1062,11 +1116,44 @@ impl Tier3RenderState {
             )
             .is_err()
             {
-                rollback(&mut self.tvb_blocks, &self.active_render_vm, mapped_end);
+                self.tvb_blocks.truncate(prev as usize);
                 return false;
             }
             if self.tvb_blocks.push(blk, GFP_KERNEL).is_err() {
-                rollback(&mut self.tvb_blocks, &self.active_render_vm, mapped_end);
+                self.tvb_blocks.truncate(prev as usize);
+                return false;
+            }
+        }
+        if let Some(ref vm) = self.active_render_vm {
+            let mapped = (|| -> bool {
+                let count = (target - prev) as usize;
+                let Ok(mut batch) = KVec::<(u64, &[u64], u64)>::with_capacity(count, GFP_KERNEL)
+                else {
+                    return false;
+                };
+                for blk_idx in prev..target {
+                    let Some(blk) = self.tvb_blocks.get(blk_idx as usize) else {
+                        return false;
+                    };
+                    if batch
+                        .push(
+                            (Self::tvb_block_va(blk_idx), &blk.pages, PTE_GPU_SHARED_RW),
+                            GFP_KERNEL,
+                        )
+                        .is_err()
+                    {
+                        return false;
+                    }
+                }
+                if vm.map_internal_batch(&batch).is_err() {
+                    let span = ((target - prev) as u64) * (PB_BLOCK_SIZE as u64);
+                    vm.unmap_internal_ranges(&[(Self::tvb_block_va(prev), span)]);
+                    return false;
+                }
+                true
+            })();
+            if !mapped {
+                self.tvb_blocks.truncate(prev as usize);
                 return false;
             }
         }
@@ -1098,7 +1185,6 @@ struct Tier3SubmitInner {
     comp_slot_stamp: [u64; v27_2_abi::POOL_SLOTS],
     comp_slot_vm: [Option<Arc<Vm>>; v27_2_abi::POOL_SLOTS],
     comp_in_flight: usize,
-    mapped_comp_vms: KVec<u64>,
     last_comp_vm_uid: u64,
     sequence: u64,
 }
@@ -1126,17 +1212,18 @@ pub(crate) struct Tier3Runtime {
     compute_state_va: u64,
     tiler_state_va: u64,
     frag_state_va: u64,
-    comp_user_stamp_cpu: usize,
+    comp_fw_stamp_cpu: usize,
     comp_real_user_stamp_cpu: usize,
     ta_fw_stamp_cpu: usize,
     ta_real_user_stamp_cpu: usize,
-    fs_user_stamp_cpu: usize,
+    fs_fw_stamp_cpu: usize,
     fs_real_user_stamp_cpu: usize,
     comp_pos_cpu: usize,
     ta_pos_cpu: usize,
     fs_pos_cpu: usize,
     comp_slot: Arc<StampSlot>,
     render_slot: Arc<StampSlot>,
+    comp_preempt_bytes: usize,
     #[pin]
     cursor_gate: SpinLockIrq<Tier3CursorGate>,
     #[pin]
@@ -1148,6 +1235,7 @@ pub(crate) struct Tier3Runtime {
     auto_pm_enabled: AtomicBool,
     pub(crate) healthy: AtomicBool,
     recovery_gen: AtomicU32,
+    render_recovery_epoch: AtomicU64,
     #[pin]
     submit: Mutex<KBox<Tier3SubmitInner>>,
     #[pin]
@@ -1237,12 +1325,12 @@ impl Tier3Runtime {
         self.render_slot.clone()
     }
 
-    pub(crate) fn compute_user_stamp_cpu(&self) -> usize {
-        self.comp_user_stamp_cpu
+    pub(crate) fn compute_fw_stamp_cpu(&self) -> usize {
+        self.comp_fw_stamp_cpu
     }
 
-    pub(crate) fn fs_user_stamp_cpu(&self) -> usize {
-        self.fs_user_stamp_cpu
+    pub(crate) fn fs_fw_stamp_cpu(&self) -> usize {
+        self.fs_fw_stamp_cpu
     }
 
     /// Decodes a Tier 3 firmware stamp word (`stamp_seq << 8`) into its `StampSlot` sequence.
@@ -1260,7 +1348,7 @@ impl Tier3Runtime {
         let mut gate = self.cursor_gate.lock();
         shim::dsb_ld();
         let raw_pos = rd32_vol(self.comp_pos_cpu as *mut u8, 0);
-        let fw = Self::decode_tier3_stamp(rd32_vol(self.comp_user_stamp_cpu as *mut u8, 0));
+        let fw = Self::decode_tier3_stamp(rd32_vol(self.comp_fw_stamp_cpu as *mut u8, 0));
         gate.completed_compute(raw_pos, fw)
     }
 
@@ -1300,7 +1388,7 @@ impl Tier3Runtime {
         shim::dsb_ld();
         let raw_ta = rd32_vol(self.ta_pos_cpu as *mut u8, 0);
         let raw_fs = rd32_vol(self.fs_pos_cpu as *mut u8, 0);
-        let fw = Self::decode_tier3_stamp(rd32_vol(self.fs_user_stamp_cpu as *mut u8, 0));
+        let fw = Self::decode_tier3_stamp(rd32_vol(self.fs_fw_stamp_cpu as *mut u8, 0));
         gate.completed_render(raw_ta, raw_fs, fw)
     }
 
@@ -1383,11 +1471,11 @@ impl Tier3Runtime {
         }
         let snap = self.cursor_gate.lock().snapshot();
         shim::dsb_ld();
-        let c_fw = rd32_vol(self.comp_user_stamp_cpu as *mut u8, 0);
+        let c_fw = rd32_vol(self.comp_fw_stamp_cpu as *mut u8, 0);
         let c_usr = rd32_vol(self.comp_real_user_stamp_cpu as *mut u8, 0);
         let ta_fw = rd32_vol(self.ta_fw_stamp_cpu as *mut u8, 0);
         let ta_usr = rd32_vol(self.ta_real_user_stamp_cpu as *mut u8, 0);
-        let fs_fw = rd32_vol(self.fs_user_stamp_cpu as *mut u8, 0);
+        let fs_fw = rd32_vol(self.fs_fw_stamp_cpu as *mut u8, 0);
         let fs_usr = rd32_vol(self.fs_real_user_stamp_cpu as *mut u8, 0);
         let c_pos = (
             rd32_vol(self.comp_pos_cpu as *mut u8, 0x00),
@@ -1496,9 +1584,9 @@ impl Tier3Runtime {
             let (cs, _) = self.completed_compute_stamp();
             let (rs, _) = self.completed_render_stamp();
             let _ = retire(cs, rs);
-            let done = {
+            let (done, fs_kicked) = {
                 let mut s = self.submit.lock();
-                self.reap_retired_locked(&mut s);
+                let kicked = self.reap_retired_locked(&mut s);
                 let comp_slot_busy = s
                     .comp_slot_vm
                     .iter()
@@ -1513,8 +1601,11 @@ impl Tier3Runtime {
                     && s.fs_queue.retired_cursor() == s.fs_queue.head;
                 let rend_busy =
                     tier3_vm_busy(rend_slot_busy, s.render.last_vm_uid, vm_uid, rend_drained);
-                !comp_busy && !rend_busy
+                (!comp_busy && !rend_busy, kicked)
             };
+            if fs_kicked {
+                let _ = self.send_doorbell(FS_DOORBELL);
+            }
             if done {
                 return true;
             }
@@ -1527,9 +1618,55 @@ impl Tier3Runtime {
         }
     }
 
-    /// Reaps every retired compute/render flight whose stamp has been retired by `StampSlot`
-    /// and reclaims unacked tracking slots once firmware unlinks them (`tracking[0x94] == 0`).
-    fn reap_retired_locked(&self, s: &mut Tier3SubmitInner) {
+    /// Promotes the next queued FS command onto `fs_queue` once the active FS has retired.
+    /// Returns `true` when an FS command was published and needs `FS_DOORBELL`.
+    fn pump_pending_fs_locked(&self, s: &mut Tier3SubmitInner) -> bool {
+        let Some(next) = s.render.fs_fifo.peek_ready() else {
+            return false;
+        };
+        if !self.healthy.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.tx_ring_has_space(FS_SUBMISSION_RING) || !s.fs_queue.can_push(2) {
+            return false;
+        }
+        let fs_first = !s.fs_queue.announced;
+        let prev_head = s.fs_queue.head;
+        let prev_published = s.fs_queue.published;
+        let Ok((fs_head, fs_ord)) = s.fs_queue.push_commands(&[
+            next.fs_cmd_va + v27_2_render::OWN_BARRIER_AT as u64,
+            next.fs_cmd_va,
+        ]) else {
+            return false;
+        };
+        self.cursor_gate
+            .lock()
+            .push_render(next.fs_stamp_val, next.ta_ord, fs_ord);
+        if self
+            .publish_tx_submission(
+                FS_SUBMISSION_RING,
+                1,
+                s.fs_queue.queue.gpu_va,
+                fs_head as u16,
+                s.fs_queue.event_slot as u8,
+                fs_first,
+            )
+            .is_err()
+        {
+            self.cursor_gate.lock().pop_back_render();
+            s.fs_queue.rollback(prev_head, prev_published);
+            return false;
+        }
+        s.fs_queue.announced = true;
+        let _ = s.render.fs_fifo.commit_front();
+        true
+    }
+
+    /// Reaps every retired compute/render flight whose stamp has been retired by `StampSlot`,
+    /// reclaims unacked tracking slots once firmware unlinks them (`tracking[0x94] == 0`),
+    /// and promotes the next deferred FS pass when `fs_queue` drains.
+    /// Returns `true` when a deferred FS command was published and needs `FS_DOORBELL`.
+    fn reap_retired_locked(&self, s: &mut Tier3SubmitInner) -> bool {
         let comp_retired = self.comp_slot.retired_lockless();
         let mut busy = s.comp_pool.state.busy_mask();
         while busy != 0 {
@@ -1627,6 +1764,8 @@ impl Tier3Runtime {
                 RenderCmdSlotState::Unacked
             };
         }
+        s.render.fs_fifo.on_retire(render_retired);
+        self.pump_pending_fs_locked(s)
     }
 
     fn drain_retired_ts(&self) {
@@ -1659,6 +1798,7 @@ impl Tier3Runtime {
                     s.render.cmd_state[cidx] = RenderCmdSlotState::Unacked;
                 }
             }
+            s.render.fs_fifo.clear();
             if s.render.active_scenes != 0 {
                 s.render.active_scenes = 0;
                 s.render.active_render_vm = None;
@@ -1667,9 +1807,6 @@ impl Tier3Runtime {
                 }
             }
             s.render.pb_initialized = false;
-            s.render.needs_scrub = true;
-        }
-        {
             let mut gate = self.cursor_gate.lock();
             shim::dsb_ld();
             let raw_comp = rd32_vol(self.comp_pos_cpu as *mut u8, 0);
@@ -1682,6 +1819,8 @@ impl Tier3Runtime {
                 self.comp_slot.retired_lockless(),
                 self.render_slot.retired_lockless(),
             );
+            drop(gate);
+            self.render_recovery_epoch.fetch_add(1, Ordering::AcqRel);
         }
         self.drain_retired_ts();
     }
@@ -2104,11 +2243,11 @@ impl Tier3Runtime {
         )?;
         /* Read `fw_stamp` (written after WAIT_FOR_IDLE in FINISH_COMPUTE/FINISH_FRAGMENT);
          * under depth >= 2, `user_stamp` can lag `fw_stamp` by 1-3 stamps indefinitely. */
-        let comp_user_stamp_cpu = compute_queue.fw_stamp.cpu as usize;
+        let comp_fw_stamp_cpu = compute_queue.fw_stamp.cpu as usize;
         let comp_real_user_stamp_cpu = compute_queue.user_stamp.cpu as usize;
         let ta_fw_stamp_cpu = ta_queue.fw_stamp.cpu as usize;
         let ta_real_user_stamp_cpu = ta_queue.user_stamp.cpu as usize;
-        let fs_user_stamp_cpu = fs_queue.fw_stamp.cpu as usize;
+        let fs_fw_stamp_cpu = fs_queue.fw_stamp.cpu as usize;
         let fs_real_user_stamp_cpu = fs_queue.user_stamp.cpu as usize;
         let comp_pos_cpu = compute_queue.positions.cpu as usize;
         let ta_pos_cpu = ta_queue.positions.cpu as usize;
@@ -2123,21 +2262,18 @@ impl Tier3Runtime {
             GFP_KERNEL,
         )?;
 
+        let comp_pool = Tier3CompPool::new(&pool, layout, preempt1)?;
+        let comp_preempt_bytes = comp_pool.preempt_bytes;
         let submit_inner = KBox::new(
             Tier3SubmitInner {
                 compute_queue,
                 ta_queue,
                 fs_queue,
-                comp_pool: Tier3CompPool::new(&pool, layout, preempt1)?,
-                render: Tier3RenderState::new(
-                    &pool,
-                    layout,
-                    topo.num_clusters_total > 1 && soc.clustering.is_some(),
-                )?,
+                comp_pool,
+                render: Tier3RenderState::new(&pool, layout)?,
                 comp_slot_stamp: [0; v27_2_abi::POOL_SLOTS],
                 comp_slot_vm: [const { None }; v27_2_abi::POOL_SLOTS],
                 comp_in_flight: 0,
-                mapped_comp_vms: KVec::new(),
                 last_comp_vm_uid: 0,
                 sequence: 1,
             },
@@ -2168,17 +2304,18 @@ impl Tier3Runtime {
                 compute_state_va,
                 tiler_state_va,
                 frag_state_va,
-                comp_user_stamp_cpu,
+                comp_fw_stamp_cpu,
                 comp_real_user_stamp_cpu,
                 ta_fw_stamp_cpu,
                 ta_real_user_stamp_cpu,
-                fs_user_stamp_cpu,
+                fs_fw_stamp_cpu,
                 fs_real_user_stamp_cpu,
                 comp_pos_cpu,
                 ta_pos_cpu,
                 fs_pos_cpu,
                 comp_slot,
                 render_slot,
+                comp_preempt_bytes,
                 cursor_gate <- new_spinlock_irq!(Tier3CursorGate::new(1, 0)),
                 event_ring_lock <- new_spinlock_irq!(()),
                 last_stall_comp: AtomicU64::new(u64::MAX),
@@ -2188,6 +2325,7 @@ impl Tier3Runtime {
                 auto_pm_enabled: AtomicBool::new(false),
                 healthy: AtomicBool::new(true),
                 recovery_gen: AtomicU32::new(0),
+                render_recovery_epoch: AtomicU64::new(0),
                 submit <- new_mutex!(submit_inner),
                 event_lock <- new_mutex!(()),
                 devctl_lock <- new_mutex!(()),
@@ -2366,20 +2504,12 @@ impl Tier3Runtime {
         let vm_asid = vm.asid();
         let vm_uid = vm.uid();
         let c = &decoded.compute;
+        vm.ensure_tier3_comp_preempt(TIER3_COMP_PREEMPT_LOWER_BASE, self.comp_preempt_bytes)?;
         let mut s = self.submit.lock();
-        self.reap_retired_locked(&mut s);
-
-        if tier3_vm_switch_blocked(
-            s.last_comp_vm_uid,
-            vm_uid,
-            s.comp_in_flight,
-            s.compute_queue.retired_cursor() == s.compute_queue.head,
-        ) {
-            return Ok(self
-                .comp_slot
-                .latest_pending()
-                .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+        if self.reap_retired_locked(&mut s) {
+            *pending_db |= TIER3_DB_FS;
         }
+
         if !self.tx_ring_has_space(V27_2_CHAN_COMPUTE_PRIO2)
             || !s.compute_queue.can_push(1)
             || self.comp_slot.in_flight() >= v27_2_abi::POOL_SLOTS
@@ -2388,16 +2518,6 @@ impl Tier3Runtime {
                 .comp_slot
                 .oldest_pending()
                 .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
-        }
-        if !s.mapped_comp_vms.iter().any(|&u| u == vm_uid) {
-            vm.map_internal_pages(
-                TIER3_COMP_PREEMPT_LOWER_BASE,
-                &s.comp_pool.preempt_buf.pages,
-            )?;
-            if s.mapped_comp_vms.len() >= 128 {
-                let _ = s.mapped_comp_vms.remove(0);
-            }
-            s.mapped_comp_vms.push(vm_uid, GFP_KERNEL)?;
         }
         let off = loop {
             let Some(cand) = s.comp_pool.state.allocate() else {
@@ -2433,13 +2553,7 @@ impl Tier3Runtime {
             }
             break cand;
         };
-        if s.last_comp_vm_uid != vm_uid {
-            if s.last_comp_vm_uid != 0 {
-                slice_mut(&s.comp_pool.preempt_buf).fill(0);
-                shim::dsb_sy();
-            }
-            s.last_comp_vm_uid = vm_uid;
-        }
+        s.last_comp_vm_uid = vm_uid;
 
         let slot = off.slot;
         let seq = s.sequence;
@@ -2452,9 +2566,10 @@ impl Tier3Runtime {
         let tracking_va = s.comp_pool.tracking.gpu_va + off.tracking as u64;
         let timestamps_va = s.comp_pool.stamps.gpu_va + off.stamps as u64;
 
-        slice_mut(&s.comp_pool.commands)[off.command..off.command + v27_2_abi::COMMAND_STRIDE]
-            .fill(0);
-        slice_mut(&s.comp_pool.streams)[off.stream..off.stream + v27_2_abi::STREAM_STRIDE].fill(0);
+        let cmd_bytes = self.layout.compute.command_buffer_bytes();
+        let stream_bytes = self.layout.compute.stream_bytes();
+        slice_mut(&s.comp_pool.commands)[off.command..off.command + cmd_bytes].fill(0);
+        slice_mut(&s.comp_pool.streams)[off.stream..off.stream + stream_bytes].fill(0);
         slice_mut(&s.comp_pool.stamps)[off.stamps..off.stamps + 16].fill(0);
         reset_tier3_tracking(
             &mut slice_mut(&s.comp_pool.tracking)
@@ -2606,39 +2721,47 @@ impl Tier3Runtime {
                 .map_err(|_| EINVAL)?;
         }
 
-        let mut prep = self.render_slot.prepare_with_flags(false, GFP_KERNEL)?;
-        self.drain_retired_ts();
-
-        let mut s = self.submit.lock();
-        self.reap_retired_locked(&mut s);
-
+        let multi_cluster = self.topo.num_clusters_total > 1 && cluster_cfg.is_some();
         if scratch_layout.user_buffer_bytes > RENDER_SCENE_HEAPMETA_OFF
             || RENDER_SCENE_HEAPMETA_OFF + scratch_layout.tvb_heapmeta_bytes
                 > RENDER_SCENE_PREEMPT_OFF
             || RENDER_SCENE_PREEMPT_OFF + scratch_layout.preempt_total_bytes
-                > s.render.meta[0].scene_scratch.size
-            || scratch_layout.tpc_bytes > s.render.meta[0].tpc_buf.size
-            || scratch_layout.tvb_tilemap_bytes > s.render.meta[0].tilemap_buf.size
+                > RENDER_SCENE_SCRATCH_BYTES
+            || scratch_layout.tpc_bytes > RENDER_TPC_BYTES
+            || scratch_layout.tvb_tilemap_bytes > RENDER_TILEMAP_BYTES
             || (eff_clusters > 1
-                && (s.render.meta[0]
-                    .cluster_tilemaps
-                    .as_ref()
-                    .map_or(true, |b| scratch_layout.cluster_tilemaps_bytes > b.size)
-                    || s.render.meta[0]
-                        .cluster_meta
-                        .as_ref()
-                        .map_or(true, |b| scratch_layout.cluster_meta_bytes > b.size)))
+                && (!multi_cluster
+                    || scratch_layout.cluster_tilemaps_bytes > RENDER_CLUSTER_TILEMAPS_BYTES
+                    || scratch_layout.cluster_meta_bytes > RENDER_CLUSTER_META_BYTES))
         {
             return Err(ENOMEM);
         }
 
-        if tier3_vm_switch_blocked(
-            s.render.last_vm_uid,
-            vm_uid,
-            s.render.active_scenes,
-            s.ta_queue.retired_cursor() == s.ta_queue.head
-                && s.fs_queue.retired_cursor() == s.fs_queue.head,
-        ) {
+        let scratch_epoch =
+            vm.ensure_tier3_render_scratch(multi_cluster, &self.render_recovery_epoch)?;
+
+        let mut prep = self.render_slot.prepare_with_flags(false, GFP_KERNEL)?;
+        self.drain_retired_ts();
+
+        let mut s = self.submit.lock();
+        // Abort advances the epoch under this lock. Reprepare outside it
+        // if the scratch we acquired belongs to the previous generation.
+        if scratch_epoch != self.render_recovery_epoch.load(Ordering::Relaxed) {
+            return Ok(Tier3Submit::Retry);
+        }
+        if self.reap_retired_locked(&mut s) {
+            *pending_db |= TIER3_DB_FS;
+        }
+
+        if s.render.last_vm_uid != vm_uid
+            && tier3_vm_switch_blocked(
+                s.render.last_vm_uid,
+                vm_uid,
+                s.render.active_scenes,
+                s.ta_queue.retired_cursor() == s.ta_queue.head
+                    && s.fs_queue.retired_cursor() == s.fs_queue.head,
+            )
+        {
             return Ok(self
                 .render_slot
                 .latest_pending()
@@ -2735,9 +2858,10 @@ impl Tier3Runtime {
             return Ok(Tier3Submit::Retry);
         };
 
-        if !self.tx_ring_has_space(FS_SUBMISSION_RING)
+        let defer_fs = s.render.fs_fifo.should_defer();
+        if (!defer_fs && (!self.tx_ring_has_space(FS_SUBMISSION_RING) || !s.fs_queue.can_push(2)))
+            || (defer_fs && s.render.fs_fifo.is_full())
             || !self.tx_ring_has_space(TA_SUBMISSION_RING)
-            || !s.fs_queue.can_push(2)
             || !s.ta_queue.can_push(2)
             || self.render_slot.in_flight() >= RENDER_PASS_SLOTS
         {
@@ -2803,15 +2927,9 @@ impl Tier3Runtime {
             }
         };
 
-        let submit_res: Result<()> = (|| {
+        let submit_res: Result<Option<Tier3PendingFs>> = (|| {
             let prev_vm_uid = s.render.last_vm_uid;
             let vm_changed = prev_vm_uid != vm_uid;
-            if (prev_vm_uid != 0 && vm_changed) || s.render.needs_scrub {
-                for m in s.render.meta.iter() {
-                    m.scrub();
-                }
-                s.render.needs_scrub = false;
-            }
             s.render.last_vm_uid = vm_uid;
             s.render.pb_token = Some(tok);
             let pb_op = v27_2_buffer::plan_buffer_op(
@@ -2854,12 +2972,26 @@ impl Tier3Runtime {
                 None
             };
 
-            slice_mut(&s.render.cmd_pool.commands)
-                [off.ta_cmd..off.fs_cmd + v27_2_abi::COMMAND_STRIDE]
-                .fill(0);
-            slice_mut(&s.render.cmd_pool.streams)
-                [off.ta_stream..off.fs_stream + v27_2_abi::STREAM_STRIDE]
-                .fill(0);
+            let ta_cmd_bytes = self.layout.render.vertex.bytes;
+            let fs_cmd_bytes = self.layout.render.fragment.bytes;
+            {
+                let cmds = slice_mut(&s.render.cmd_pool.commands);
+                cmds[off.ta_cmd..off.ta_cmd + ta_cmd_bytes].fill(0);
+                if pb_op.is_some() {
+                    cmds[off.ta_cmd + v27_2_render::INITBUF_AT
+                        ..off.ta_cmd + v27_2_render::INITBUF_AT + 0x40]
+                        .fill(0);
+                }
+                cmds[off.fs_cmd..off.fs_cmd + fs_cmd_bytes].fill(0);
+                cmds[off.fs_cmd + v27_2_render::OWN_BARRIER_AT
+                    ..off.fs_cmd + v27_2_render::OWN_BARRIER_AT + v27_2_render::OWN_BARRIER_SIZE]
+                    .fill(0);
+            }
+            {
+                let streams = slice_mut(&s.render.cmd_pool.streams);
+                streams[off.ta_stream..off.ta_stream + v27_2_abi::VERTEX_STREAM_BYTES].fill(0);
+                streams[off.fs_stream..off.fs_stream + v27_2_abi::FRAGMENT_STREAM_BYTES].fill(0);
+            }
             reset_tier3_tracking(
                 &mut slice_mut(&s.render.cmd_pool.tracking)
                     [off.ta_tracking..off.ta_tracking + v27_2_abi::TRACKING_STRIDE],
@@ -2874,10 +3006,12 @@ impl Tier3Runtime {
             );
             let scene_sl = &mut slice_mut(&s.render.cmd_pool.scenes)
                 [off.scene..off.scene + RENDER_SCENE_STRIDE];
-            let ctl_sl = &mut slice_mut(&s.render.cmd_pool.control_words)
-                [off.control_word..off.control_word + RENDER_CTL_STRIDE];
-            scene_sl.fill(0);
-            ctl_sl.fill(0);
+            scene_sl[..self.layout.render.scene_bytes].fill(0);
+            if control_word_va.is_some() {
+                slice_mut(&s.render.cmd_pool.control_words)
+                    [off.control_word..off.control_word + 0x40]
+                    .fill(0);
+            }
 
             let scratch_base = Tier3RenderState::slot_va(TIER3_RENDER_SCENE_SCRATCH_VA, bidx);
             let heapmeta_va = scratch_base + RENDER_SCENE_HEAPMETA_OFF as u64;
@@ -3103,13 +3237,10 @@ impl Tier3Runtime {
             wr32_vol(s.render.pb.counter.cpu, 0, s.render.counter_seq);
             shim::dsb_sy();
 
-            /* Push FS (with TA->3D barrier) and TA pointer rings, record ordinals before
-             * publishing TX entries so a fast IRQ can never race ahead of cursor_gate. */
-            let fs_first = !s.fs_queue.announced;
-            let (fs_head, fs_ord) = s.fs_queue.push_commands(&[
-                fs_cmd_va + v27_2_render::OWN_BARRIER_AT as u64,
-                fs_cmd_va,
-            ])?;
+            /* Push TA immediately so vertex work pipelines across up to RENDER_PASS_SLOTS.
+             * Publish FS now only when fs_queue is idle; otherwise hold FS in `fs_fifo`
+             * until the active FS retires so firmware always sends an immediate IRQ on
+             * FS_EVENT_SLOT instead of coalescing back-to-back fragment notifications. */
             let ta_first = !s.ta_queue.announced;
             let (ta_head, ta_ord) = if pb_op.is_some() {
                 s.ta_queue.push_commands(&[
@@ -3119,50 +3250,76 @@ impl Tier3Runtime {
             } else {
                 s.ta_queue.push_command(ta_cmd_va)?
             };
-            self.cursor_gate
-                .lock()
-                .push_render(fs_stamp_val, ta_ord, fs_ord);
-            if let Err(e) = self.publish_tx_submission(
-                FS_SUBMISSION_RING,
-                1,
-                s.fs_queue.queue.gpu_va,
-                fs_head as u16,
-                s.fs_queue.event_slot as u8,
-                fs_first,
-            ) {
-                self.cursor_gate.lock().pop_back_render();
-                return Err(e);
-            }
-            s.fs_queue.announced = true;
+            let deferred = if defer_fs {
+                self.publish_tx_submission(
+                    TA_SUBMISSION_RING,
+                    0,
+                    s.ta_queue.queue.gpu_va,
+                    ta_head as u16,
+                    s.ta_queue.event_slot as u8,
+                    ta_first,
+                )?;
+                s.ta_queue.announced = true;
+                Some(Tier3PendingFs {
+                    fs_stamp_val,
+                    ta_ord,
+                    fs_cmd_va,
+                })
+            } else {
+                let fs_first = !s.fs_queue.announced;
+                let (fs_head, fs_ord) = s.fs_queue.push_commands(&[
+                    fs_cmd_va + v27_2_render::OWN_BARRIER_AT as u64,
+                    fs_cmd_va,
+                ])?;
+                self.cursor_gate
+                    .lock()
+                    .push_render(fs_stamp_val, ta_ord, fs_ord);
+                if let Err(e) = self.publish_tx_submission(
+                    FS_SUBMISSION_RING,
+                    1,
+                    s.fs_queue.queue.gpu_va,
+                    fs_head as u16,
+                    s.fs_queue.event_slot as u8,
+                    fs_first,
+                ) {
+                    self.cursor_gate.lock().pop_back_render();
+                    return Err(e);
+                }
+                s.fs_queue.announced = true;
 
-            if let Err(e) = self.publish_tx_submission(
-                TA_SUBMISSION_RING,
-                0,
-                s.ta_queue.queue.gpu_va,
-                ta_head as u16,
-                s.ta_queue.event_slot as u8,
-                ta_first,
-            ) {
-                self.cursor_gate.lock().pop_back_render();
-                return Err(e);
-            }
-            s.ta_queue.announced = true;
+                if let Err(e) = self.publish_tx_submission(
+                    TA_SUBMISSION_RING,
+                    0,
+                    s.ta_queue.queue.gpu_va,
+                    ta_head as u16,
+                    s.ta_queue.event_slot as u8,
+                    ta_first,
+                ) {
+                    self.cursor_gate.lock().pop_back_render();
+                    return Err(e);
+                }
+                s.ta_queue.announced = true;
+                None
+            };
             if pb_op.is_some() {
                 s.render.pb_initialized = true;
                 s.render.published_blocks = s.render.allocated_blocks;
             }
-            Ok(())
+            Ok(deferred)
         })();
 
-        if let Err(e) = submit_res {
-            self.render_slot.rollback(fs_stamp_val, e);
-            if acquired_tok {
-                s.render.pb_initialized = false;
-                s.render.active_render_vm = None;
-                s.render.pb_slots.release(tok);
+        let deferred_fs = match submit_res {
+            Ok(d) => d,
+            Err(e) => {
+                self.render_slot.rollback(fs_stamp_val, e);
+                if acquired_tok {
+                    s.render.pb_initialized = false;
+                    s.render.active_render_vm = None;
+                    s.render.pb_slots.release(tok);
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
+        };
 
         s.render.cmd_pub_side[cidx] = spare;
         s.render.cmd_state[cidx] = RenderCmdSlotState::InFlight {
@@ -3175,7 +3332,13 @@ impl Tier3Runtime {
         };
         s.render.active_scenes += 1;
         s.render.next_buf = (bidx + 1) % RENDER_PASS_SLOTS;
-        *pending_db |= TIER3_DB_FS | TIER3_DB_TA;
+        if let Some(p) = deferred_fs {
+            let _ = kernel::warn_on!(!s.render.fs_fifo.push(p));
+            *pending_db |= TIER3_DB_TA;
+        } else {
+            s.render.fs_fifo.mark_published(fs_stamp_val);
+            *pending_db |= TIER3_DB_FS | TIER3_DB_TA;
+        }
         Ok(Tier3Submit::Submitted(fence))
     }
 
@@ -3333,9 +3496,12 @@ impl Tier3Runtime {
                 }
             }
         }
-        {
+        let fs_kicked = {
             let mut s = self.submit.lock();
-            self.reap_retired_locked(&mut s);
+            self.reap_retired_locked(&mut s)
+        };
+        if fs_kicked {
+            let _ = self.send_doorbell(FS_DOORBELL);
         }
         self.drain_retired_ts();
         self.drain_telemetry_rings();
@@ -3425,11 +3591,10 @@ impl Tier3Runtime {
                     break;
                 }
                 if v27_2_abi::stopped_tiler(flags) {
-                    let s = self.submit.lock();
-                    for m in s.render.meta.iter() {
-                        slice_mut(&m.tpc_buf).fill(0);
+                    let active_vm = self.submit.lock().render.active_render_vm.clone();
+                    if let Some(vm) = active_vm {
+                        let _ = vm.zero_tier3_render_tpc();
                     }
-                    shim::dsb_sy();
                     break;
                 }
             }

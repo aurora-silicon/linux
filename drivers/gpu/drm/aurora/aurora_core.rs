@@ -12509,6 +12509,52 @@ mod tests {
                 );
             }
         }
+
+        /* Verify Tier3PendingFsQueue keeps at most one FS published and promotes FIFO. */
+        let mut fifo = v27_2_rt::Tier3PendingFsQueue::new();
+        checks!(!fifo.should_defer(), fifo.peek_ready().is_none());
+        eqs!(fifo.len() => 0);
+        fifo.mark_published(10);
+        checks!(fifo.should_defer(), fifo.peek_ready().is_none());
+        let p1 = v27_2_rt::Tier3PendingFs {
+            fs_stamp_val: 11,
+            ta_ord: 3,
+            fs_cmd_va: 0x1000,
+        };
+        let p2 = v27_2_rt::Tier3PendingFs {
+            fs_stamp_val: 12,
+            ta_ord: 4,
+            fs_cmd_va: 0x2000,
+        };
+        checks!(fifo.push(p1), fifo.push(p2));
+        eqs!(fifo.len() => 2);
+        /* Still blocked until stamp 10 retires. */
+        fifo.on_retire(9);
+        checks!(fifo.should_defer(), fifo.peek_ready().is_none());
+        /* Retiring stamp 10 unlocks p1 for promotion, while should_defer() stays true
+         * because queued entries remain ahead of any newly submitted render. */
+        fifo.on_retire(10);
+        checks!(fifo.should_defer(), !fifo.is_full());
+        eqs!(fifo.peek_ready() => Some(p1));
+        eqs!(fifo.commit_front() => Some(p1));
+        checks!(fifo.should_defer(), fifo.peek_ready().is_none());
+        eqs!(fifo.len() => 1);
+        /* Filling to RENDER_PASS_SLOTS reports is_full() and rejects overflow. */
+        for i in 1..v27_2_rt::RENDER_PASS_SLOTS {
+            checks!(fifo.push(v27_2_rt::Tier3PendingFs {
+                fs_stamp_val: 20 + i as u64,
+                ta_ord: 10 + i as u64,
+                fs_cmd_va: 0x3000 + (i as u64) * 0x100,
+            }));
+        }
+        checks!(fifo.is_full(), !fifo.push(p2));
+        fifo.clear();
+        checks!(!fifo.should_defer(), !fifo.is_full(), fifo.peek_ready().is_none());
+        /* Retiring the sole published entry with an empty queue clears should_defer(). */
+        fifo.mark_published(11);
+        checks!(fifo.should_defer());
+        fifo.on_retire(11);
+        checks!(!fifo.should_defer(), fifo.peek_ready().is_none());
     }
 
     #[test]
@@ -12547,6 +12593,35 @@ mod tests {
             !v27_2_rt::tier3_vm_busy(false, 7, 7, true),
             !v27_2_rt::tier3_vm_busy(false, 9, 7, false)
         );
+        /* Per-VM private Tier 3 render scratch layout is page-aligned and produces
+         * exact non-overlapping unmap ranges for single- and multi-cluster SoCs. */
+        let pg = chip::PAGE_SIZE;
+        eqs!(
+            v27_2_rt::RENDER_SCRATCH_TPC_OFF % pg => 0,
+            v27_2_rt::RENDER_SCRATCH_TILEMAP_OFF % pg => 0,
+            v27_2_rt::RENDER_SCRATCH_AUX_FB_OFF % pg => 0,
+            v27_2_rt::RENDER_SCRATCH_SINGLE_SLOT_BYTES % pg => 0,
+            v27_2_rt::RENDER_SCRATCH_CL_TILEMAPS_OFF % pg => 0,
+            v27_2_rt::RENDER_SCRATCH_CL_META_OFF % pg => 0,
+            v27_2_rt::RENDER_SCRATCH_MULTI_SLOT_BYTES % pg => 0
+        );
+        let mut ranges = [(0u64, 0u64); v27_2_rt::RENDER_PASS_SLOTS * 6];
+        let n_single = v27_2_rt::tier3_render_scratch_unmap_ranges(false, &mut ranges);
+        eqs!(n_single => v27_2_rt::RENDER_PASS_SLOTS * 4);
+        let mut single_bytes = 0u64;
+        for &(va, sz) in &ranges[..n_single] {
+            assert!(va >= v27_2_rt::TIER3_RENDER_SCENE_SCRATCH_VA);
+            single_bytes += sz;
+        }
+        eqs!(single_bytes => v27_2_rt::tier3_render_scratch_total_bytes(false) as u64);
+        let n_multi = v27_2_rt::tier3_render_scratch_unmap_ranges(true, &mut ranges);
+        eqs!(n_multi => v27_2_rt::RENDER_PASS_SLOTS * 6);
+        let mut multi_bytes = 0u64;
+        for &(va, sz) in &ranges[..n_multi] {
+            assert!(va >= v27_2_rt::TIER3_RENDER_SCENE_SCRATCH_VA);
+            multi_bytes += sz;
+        }
+        eqs!(multi_bytes => v27_2_rt::tier3_render_scratch_total_bytes(true) as u64);
     }
 
     #[test]
