@@ -2966,6 +2966,126 @@ static void cft_test_clamp_fast_path_equivalence(struct kunit *test)
 	}
 }
 
+struct cft_opp_remove_capture {
+	unsigned int calls;
+	struct cpumask removed;
+};
+
+static struct cft_opp_remove_capture *cft_opp_capture;
+
+static void cft_stub_remove_opp_table(const struct cpumask *cpumask)
+{
+	if (!cft_opp_capture)
+		return;
+	cft_opp_capture->calls++;
+	cpumask_copy(&cft_opp_capture->removed, cpumask);
+}
+
+static void cft_restore_opp_capture(void *data)
+{
+	cft_opp_capture = NULL;
+}
+
+static void cft_free_policy_masks(void *data)
+{
+	struct cpufreq_policy *policy = data;
+
+	free_cpumask_var(policy->related_cpus);
+	free_cpumask_var(policy->cpus);
+}
+
+static struct apple_cpu_priv *cft_alloc_exit_priv(struct kunit *test,
+						  struct cpufreq_policy *policy,
+						  struct device *cpu_dev,
+						  const struct cpumask *opp_cpus)
+{
+	struct apple_cpu_priv *priv;
+	struct cpufreq_frequency_table *table;
+
+	priv = kzalloc_obj(*priv);
+	KUNIT_ASSERT_NOT_NULL(test, priv);
+	table = kcalloc(2, sizeof(*table), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, table);
+	table[0].frequency = 1200000;
+	table[1].frequency = CPUFREQ_TABLE_END;
+
+	priv->policy = policy;
+	priv->cpu_dev = cpu_dev;
+	priv->info = &soc_t8103_info;
+	raw_spin_lock_init(&priv->lock);
+	hrtimer_setup(&priv->verify_timer, apple_soc_cpufreq_verify,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL_HARD);
+	priv->pending_pstate = -1;
+	priv->waited = true;
+	cpumask_copy(&priv->opp_cpus, opp_cpus);
+
+	policy->driver_data = priv;
+	policy->freq_table = table;
+	return priv;
+}
+
+static void cft_test_exit_opp_cpus(struct kunit *test)
+{
+	struct cft_opp_remove_capture cap = {};
+	struct cpufreq_policy *policy;
+	struct cpumask expected;
+	struct device *cpu_dev;
+	unsigned int cpu;
+
+	cpumask_clear(&expected);
+	for_each_possible_cpu(cpu)
+		cpumask_set_cpu(cpu, &expected);
+	KUNIT_ASSERT_FALSE(test, cpumask_empty(&expected));
+
+	cpu_dev = kunit_device_register(test, "apple-cpufreq-exit-opp");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, cpu_dev);
+
+	policy = kunit_kzalloc(test, sizeof(*policy), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, policy);
+	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&policy->cpus, GFP_KERNEL));
+	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&policy->related_cpus, GFP_KERNEL));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, cft_free_policy_masks, policy),
+			0);
+
+	cft_opp_capture = &cap;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, cft_restore_opp_capture, NULL),
+			0);
+	kunit_activate_static_stub(test, apple_soc_cpufreq_remove_opp_table,
+				   cft_stub_remove_opp_table);
+
+	/*
+	 * 1. Early ->exit() during cpufreq_online() failure (before
+	 * cpumask_copy(policy->related_cpus, policy->cpus)): related_cpus is
+	 * empty, so teardown must use the saved priv->opp_cpus mask.
+	 */
+	cpumask_copy(policy->cpus, &expected);
+	cpumask_clear(policy->related_cpus);
+	cft_alloc_exit_priv(test, policy, cpu_dev, &expected);
+
+	apple_soc_cpufreq_exit(policy);
+	KUNIT_EXPECT_EQ(test, cap.calls, 1U);
+	KUNIT_EXPECT_TRUE(test, cpumask_equal(&cap.removed, &expected));
+	KUNIT_EXPECT_PTR_EQ(test, policy->driver_data, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, policy->freq_table, NULL);
+
+	/*
+	 * 2. Normal ->exit() after the last CPU of a cluster goes offline:
+	 * policy->cpus is empty, while priv->opp_cpus still holds the cluster.
+	 */
+	memset(&cap, 0, sizeof(cap));
+	cpumask_clear(policy->cpus);
+	cpumask_copy(policy->related_cpus, &expected);
+	cft_alloc_exit_priv(test, policy, cpu_dev, &expected);
+
+	apple_soc_cpufreq_exit(policy);
+	KUNIT_EXPECT_EQ(test, cap.calls, 1U);
+	KUNIT_EXPECT_TRUE(test, cpumask_equal(&cap.removed, &expected));
+	KUNIT_EXPECT_PTR_EQ(test, policy->driver_data, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, policy->freq_table, NULL);
+}
+
 static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_lazy_policy_limits_and_handoff),
 	KUNIT_CASE(cft_test_clamp_fast_path_equivalence),
@@ -3031,6 +3151,7 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_fast_die_init_required),
 	KUNIT_CASE(cft_test_fast_die_init_described),
 	KUNIT_CASE(cft_test_fast_die_init_invalid),
+	KUNIT_CASE(cft_test_exit_opp_cpus),
 	{}
 };
 
