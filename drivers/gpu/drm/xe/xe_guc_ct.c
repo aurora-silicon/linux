@@ -373,7 +373,7 @@ int xe_guc_ct_init(struct xe_guc_ct *ct)
 	struct xe_bo *bo;
 
 	bo = xe_managed_bo_create_pin_map(xe, tile, guc_h2g_size(),
-					  XE_BO_FLAG_SYSTEM |
+					  XE_BO_FLAG_VRAM_IF_DGFX(tile) |
 					  XE_BO_FLAG_GGTT |
 					  XE_BO_FLAG_GGTT_INVALIDATE |
 					  XE_BO_FLAG_PINNED_NORESTORE);
@@ -383,7 +383,7 @@ int xe_guc_ct_init(struct xe_guc_ct *ct)
 	ct->ctbs.h2g.bo = bo;
 
 	bo = xe_managed_bo_create_pin_map(xe, tile, guc_g2h_size(),
-					  XE_BO_FLAG_SYSTEM |
+					  XE_BO_FLAG_VRAM_IF_DGFX(tile) |
 					  XE_BO_FLAG_GGTT |
 					  XE_BO_FLAG_GGTT_INVALIDATE |
 					  XE_BO_FLAG_PINNED_NORESTORE);

@@ -84,14 +84,23 @@ static int send_tlb_inval_ggtt(struct xe_tlb_inval *tlb_inval, u32 seqno)
 			return -ECANCELED;
 
 		CLASS(xe_force_wake, fw_ref)(gt_to_fw(gt), XE_FW_GT);
+		if (!fw_ref.domains)
+			return -ECANCELED;
+
 		if (xe->info.platform == XE_PVC || GRAPHICS_VER(xe) >= 20) {
 			xe_mmio_write32(mmio, PVC_GUC_TLB_INV_DESC1,
 					PVC_GUC_TLB_INV_DESC1_INVALIDATE);
 			xe_mmio_write32(mmio, PVC_GUC_TLB_INV_DESC0,
 					PVC_GUC_TLB_INV_DESC0_VALID);
+			xe_mmio_wait32(mmio, PVC_GUC_TLB_INV_DESC0,
+				       PVC_GUC_TLB_INV_DESC0_VALID, 0,
+				       5000, NULL, false);
 		} else {
 			xe_mmio_write32(mmio, GUC_TLB_INV_CR,
 					GUC_TLB_INV_CR_INVALIDATE);
+			xe_mmio_wait32(mmio, GUC_TLB_INV_CR,
+				       GUC_TLB_INV_CR_INVALIDATE, 0,
+				       5000, NULL, false);
 		}
 	}
 

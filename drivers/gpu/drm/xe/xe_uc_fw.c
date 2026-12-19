@@ -11,6 +11,7 @@
 
 #include "regs/xe_guc_regs.h"
 #include "xe_bo.h"
+#include "xe_device.h"
 #include "xe_device_types.h"
 #include "xe_force_wake.h"
 #include "xe_gsc.h"
@@ -22,6 +23,7 @@
 #include "xe_mmio.h"
 #include "xe_module.h"
 #include "xe_sriov.h"
+#include "xe_tlb_inval.h"
 #include "xe_uc_fw.h"
 
 /*
@@ -815,6 +817,14 @@ static int uc_fw_copy(struct xe_uc_fw *uc_fw, const void *data, size_t size, u32
 		goto fail;
 	}
 
+	/*
+	 * Ensure firmware bytes written after pin/map are ordered and any
+	 * pre-GuC GGTT TLB invalidation has completed before DMA upload.
+	 */
+	xe_device_wmb(xe);
+	if (flags & XE_BO_FLAG_GGTT_INVALIDATE)
+		xe_tlb_inval_ggtt(&gt->tlb_inval);
+
 	uc_fw->bo = obj;
 	uc_fw->size = size;
 
@@ -836,6 +846,7 @@ fail:
 
 int xe_uc_fw_init(struct xe_uc_fw *uc_fw)
 {
+	struct xe_tile *tile = gt_to_tile(uc_fw_to_gt(uc_fw));
 	const struct firmware *fw = NULL;
 	int err;
 
@@ -848,7 +859,7 @@ int xe_uc_fw_init(struct xe_uc_fw *uc_fw)
 		return 0;
 
 	err = uc_fw_copy(uc_fw, fw->data, fw->size,
-			 XE_BO_FLAG_SYSTEM | XE_BO_FLAG_GGTT |
+			 XE_BO_FLAG_VRAM_IF_DGFX(tile) | XE_BO_FLAG_GGTT |
 			 XE_BO_FLAG_GGTT_INVALIDATE);
 
 	uc_fw_release(fw);

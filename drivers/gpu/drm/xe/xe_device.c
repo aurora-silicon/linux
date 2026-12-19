@@ -721,13 +721,22 @@ mask_err:
 	return err;
 }
 
-static void assert_lmem_ready(struct xe_device *xe)
+static int wait_for_lmem_ready(struct xe_device *xe)
 {
-	if (!IS_DGFX(xe) || IS_SRIOV_VF(xe))
-		return;
+	const unsigned int lmem_timeout = 20 * USEC_PER_SEC;
+	u32 gu_cntl = 0;
+	int err;
 
-	xe_assert(xe, xe_mmio_read32(xe_root_tile_mmio(xe), GU_CNTL) &
-		  LMEM_INIT);
+	if (!IS_DGFX(xe) || IS_SRIOV_VF(xe))
+		return 0;
+
+	err = xe_mmio_wait32(xe_root_tile_mmio(xe), GU_CNTL, LMEM_INIT,
+			     LMEM_INIT, lmem_timeout, &gu_cntl, false);
+	if (err)
+		drm_err(&xe->drm, "LMEM not initialized (GU_CNTL=0x%08x)\n",
+			gu_cntl);
+
+	return err;
 }
 
 static void vf_update_device_info(struct xe_device *xe)
@@ -813,10 +822,12 @@ int xe_device_probe_early(struct xe_device *xe)
 
 	/*
 	 * Make sure the lmem is initialized and ready to use. xe_pcode_ready()
-	 * is flagged after full initialization is complete. Assert if lmem is
-	 * not initialized.
+	 * is flagged after full initialization is complete; wait unconditionally
+	 * so non-debug builds also synchronize after Driver-FLR.
 	 */
-	assert_lmem_ready(xe);
+	err = wait_for_lmem_ready(xe);
+	if (err)
+		return err;
 
 	xe->wedged.mode = xe_device_validate_wedged_mode(xe, xe_modparam.wedged_mode) ?
 			  XE_DEFAULT_WEDGED_MODE : xe_modparam.wedged_mode;

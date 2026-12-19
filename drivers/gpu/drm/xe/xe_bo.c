@@ -3209,6 +3209,9 @@ int xe_managed_bo_reinit_in_vram(struct xe_device *xe, struct xe_tile *tile, str
 	struct xe_bo *bo;
 	u32 dst_flags = XE_BO_FLAG_VRAM_IF_DGFX(tile) | XE_BO_FLAG_GGTT;
 
+	if (xe_bo_is_vram(*src))
+		return 0;
+
 	dst_flags |= (*src)->flags & (XE_BO_FLAG_GGTT_INVALIDATE |
 				      XE_BO_FLAG_PINNED_NORESTORE);
 
