@@ -650,6 +650,7 @@ pub(crate) fn render_pair(
 pub(crate) struct Footprint {
     ranges: ring::Attachments,
     whole: bool,
+    objects: crate::vm::ObjectSpans,
 }
 
 impl Footprint {
@@ -658,12 +659,39 @@ impl Footprint {
             ranges: cmd.attachments,
             whole: cmd.render.render_flags
                 & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS != 0,
+            objects: crate::vm::ObjectSpans::empty(),
         })
     }
+
+    pub(crate) fn of_in_vm(cmd: &ring::DecodedCmd, vm: &Vm) -> Option<Self> {
+        (cmd.attachments.count != 0).then(|| Self {
+            ranges: cmd.attachments,
+            whole: cmd.render.render_flags
+                & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS != 0,
+            objects: vm.attachment_objects(&cmd.attachments.ranges[..cmd.attachments.count]),
+        })
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn with_objects(ranges: ring::Attachments, objects: crate::vm::ObjectSpans) -> Self {
+        Self { ranges, whole: false, objects }
+    }
+
     pub(crate) fn overlaps(&self, other: &Self) -> bool {
         let mine = &self.ranges.ranges[..self.ranges.count];
         let theirs = &other.ranges.ranges[..other.ranges.count];
-        mine.iter().any(|a| theirs.iter().any(|b| a.0 < b.1 && b.0 < a.1))
+        if mine.iter().any(|a| theirs.iter().any(|b| a.0 < b.1 && b.0 < a.1)) {
+            return true;
+        }
+        if self.objects.any && other.objects.any {
+            if self.objects.overflow || other.objects.overflow { return true; }
+            let my_objs = &self.objects.spans[..self.objects.count];
+            let their_objs = &other.objects.spans[..other.objects.count];
+            return my_objs.iter().any(|a| {
+                their_objs.iter().any(|b| a.object == b.object && a.start < b.end && b.start < a.end)
+            });
+        }
+        false
     }
 }
 
@@ -7482,7 +7510,7 @@ impl Queue {
         let other_pair = 1 - rend_pair;
         let other_busy = self.render_busy(g, other_pair);
         let mut other_fs_kick = if other_busy { g.last_fs_kick[other_pair] } else { None };
-        let footprint = Footprint::of(cmd).filter(|_| g.render_live.is_some());
+        let footprint = g.render_live.as_ref().and_then(|_| Footprint::of_in_vm(cmd, &self.vm));
         let mut hazards = [None; RENDER_PAIRS_MAX];
         if let (Some(f), Some(live)) = (footprint.as_ref(), g.render_live.as_ref()) {
             if !render_covered(cmd) {
@@ -8825,7 +8853,7 @@ impl Queue {
                         let layout = self.sksm_target_layout(cmd);
                         if g.sksm_render.is_none() { return Err(ENOMEM); }
                         if self.spec.render_pairs() > 1 {
-                            let footprint = Footprint::of(cmd).filter(|_| g.render_live.is_some());
+                            let footprint = g.render_live.as_ref().and_then(|_| Footprint::of_in_vm(cmd, &self.vm));
                             let prior = cross_pair_prior(cmd, footprint.is_some());
                             let join = prior.zip(footprint.as_ref())
                                 .and_then(|(after, f)| self.render_overlap(&g, f, None, after))
@@ -11468,7 +11496,7 @@ mod render_overlap_tests {
         assert!(live.resize(64, None, GFP_KERNEL).is_ok());
         let mut ranges = ring::Attachments { ranges: [(0, 0); ring::MAX_ATTACHMENTS], count: 1 };
         ranges.ranges[0] = (0x1000, 0x2000);
-        let footprint = Footprint { ranges, whole: false };
+        let footprint = Footprint { ranges, whole: false, objects: crate::vm::ObjectSpans::empty() };
         let kick = (7, 105);
         live[33] = Some(LiveRender { stamp: 33, seq: 33, ord: 33, fs_kick: kick, footprint });
         let lookup = |pairs, retired, pair, after| {
