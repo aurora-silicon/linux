@@ -873,6 +873,9 @@ struct dcp_flip_clock {
 	ktime_t mono;
 	u64 ticks;
 	u32 id;
+	/* The latest uninterrupted pair, from either end of a swap. */
+	ktime_t last_mono;
+	u64 last_ticks;
 };
 
 struct apple_dcp {
