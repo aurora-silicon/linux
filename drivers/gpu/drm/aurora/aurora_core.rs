@@ -8472,6 +8472,8 @@ mod tests {
         feed(&d, 1, 12, 1_200, 240_000, 10_000_000, &mut t, &mut now);
         checks!(!d.wanted(now), !d.bound(now), !d.take_pending());
         feed(&d, 1, 10, 1_200, 3_600, 150_000, &mut t, &mut now);
+        checks!(!d.wanted(now));
+        feed(&d, 1, 50, 1_200, 3_600, 150_000, &mut t, &mut now);
         checks!(d.wanted(now), d.take_pending(), !d.take_pending());
         let d2 = fw::FeedDetector::new(fence::COMMAND_TIMESTAMP_HZ);
         let (mut t2, mut now2) = (24_000, 2_000_000_000);
@@ -11017,6 +11019,85 @@ mod tests {
         check_initdata(j700, prof, rows);
         check_compute();
         check_render_templates();
+    }
+
+    #[test]
+    fn test_feed_detector_sustained_per_context_and_split_linger() {
+        const HZ: u64 = 24_000_000;
+        const US: u64 = HZ / 1_000_000;
+
+        let zero = fw::FeedDetector::new_gated(0);
+        for i in 0..20u64 {
+            zero.note(1, 1000 + i * 2000, 1000 + i * 2000 + 1000, 1_000_000 + i * 1_000_000);
+        }
+        assert!(!zero.wanted(1_000_000));
+        assert!(!zero.bound(1_000_000));
+
+        let short = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 1_000_000_000u64;
+        for _ in 0..12 {
+            short.note(1, t, t + 200 * US, now);
+            t += 400 * US;
+            now += 400_000;
+        }
+        assert!(!short.wanted(now));
+
+        let staggered = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 1_000_000_000u64;
+        for i in 0..24u32 {
+            staggered.note(i % 4, t, t + 400 * US, now);
+            t += 1000 * US;
+            now += 1_000_000;
+        }
+        assert!(!staggered.wanted(now));
+
+        let sustained = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 1_000_000_000u64;
+        for _ in 0..16 {
+            sustained.note(3, t, t + 400 * US, now);
+            t += 1000 * US;
+            now += 1_000_000;
+        }
+        let last_now = now - 1_000_000;
+        assert!(sustained.wanted(last_now));
+        assert!(sustained.wanted(last_now + fw::FeedDetector::FEED_LINGER_NS - 1));
+        assert!(!sustained.wanted(last_now + fw::FeedDetector::FEED_LINGER_NS));
+
+        let bound = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 1_000_000_000u64;
+        for _ in 0..16 {
+            bound.note(5, t, t + 950 * US, now);
+            t += 1000 * US;
+            now += 1_000_000;
+        }
+        let last_now = now - 1_000_000;
+        assert!(!bound.wanted(last_now));
+        assert!(bound.bound(last_now + fw::FeedDetector::BOUND_LINGER_NS - 1));
+        assert!(!bound.bound(last_now + fw::FeedDetector::BOUND_LINGER_NS));
+    }
+
+    #[test]
+    fn test_feed_detector_no_mod16_eviction() {
+        let hz = 24_000_000u64;
+        let det = fw::FeedDetector::new_gated(hz);
+        let pass_ticks = 4_800u64;
+        let gap_ticks = 2_400u64;
+        let mut t = 1_000_000u64;
+        let mut now_ns = 1_000_000_000u64;
+        for i in 0..48u32 {
+            let asid = if i % 2 == 0 { 5 } else { 21 };
+            det.note(asid, t, t + pass_ticks, now_ns);
+            t += pass_ticks + gap_ticks;
+            now_ns += 300_000;
+        }
+        let last_now = now_ns - 300_000;
+        assert!(det.wanted(last_now));
+        assert!(det.wanted(last_now + fw::FeedDetector::FEED_LINGER_NS - 1));
+        assert!(!det.wanted(last_now + fw::FeedDetector::FEED_LINGER_NS));
     }
 
     #[test]
