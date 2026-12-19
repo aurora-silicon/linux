@@ -40,12 +40,19 @@ if '--keep-after-sleep' in sys.argv:
 if '--keep-on-safe' in sys.argv:
     # The call in the port's SAFE state: the first of the fabric's unplug calls.
     src['dcp-fabric.c'] = src['dcp-fabric.c'].replace('dcp_dptx_unplug_oob(', 'dcp_dptx_disconnect_oob(', 1)
+if '--unlocked-blink' in sys.argv:
+    mutate('dcp-fabric.c', '\tguard(mutex)(&dcp_typec_fabric_lock);\n\tlist_for_each_entry(port, &dcp_typec_ports, link) {\n'
+           '\t\tif (!port->blink_held || !port->owner || port->owner->dcp != dcp)\n\t\t\tcontinue;\n'
+           '\t\tport->blink_held = false;\n\t\tport->applied_valid = false;\n\t\tdp.status',
+           '\tlist_for_each_entry(port, &dcp_typec_ports, link) {\n'
+           '\t\tif (!port->blink_held || !port->owner || port->owner->dcp != dcp)\n\t\t\tcontinue;\n'
+           '\t\tport->blink_held = false;\n\t\tport->applied_valid = false;\n\t\tdp.status')
 if '--ignore-replug' in sys.argv:
     mutate('iomfb.c', "\t      READ_ONCE(dcp->typec_cable_connected)) && conn->state)",
            "\t      false) && conn->state)")
 
 # Who ends a display (its CRTC is released) and who only its link. A new caller has to choose.
-ENDS = {'apple_connector_oob_hotplug', 'dcp_typec_unplug', 'dcp_typec_route_prepare', 'dcp_typec_route_apply',
+ENDS = {'apple_connector_oob_hotplug', 'dcp_typec_unplug', 'dcp_typec_route_prepare', 'dcp_typec_route_apply_locked',
         'dcp_hybrid_work', 'dcp_tb_release_locked', 'dcp_typec_pipeline_changed'}
 KEEPS = {'dcp_dptx_sink_irq', 'dcp_sink_irq_drop', 'dcp_link_recovery_work', 'dcp_typec_relink_work',
          'dcp_typec_move_starved_locked', 'dcp_typec_move_off_hybrid_locked',
@@ -64,6 +71,25 @@ for f, text in src.items():
             print(f'FAIL line {text.count(chr(10), 0, m.start()) + 1} of {f}: {caller}() calls {m.group(0)}...)',
                   file=sys.stderr)
             sys.exit(1)
+
+# The port controller's report ends a display (above) under dcp_typec_fabric_lock: applied by
+# the mux callback, or by typec_blink_wq once an HPD low it held runs out still low.
+fabric = src['dcp-fabric.c']
+starts = [(m.start(), m.group(1))
+          for m in re.finditer(r'^\w[\w \t*]*?\b(\w+)\([^;{}]*\)\n\{', fabric, re.M)]
+appliers = set()
+for m in re.finditer(r'\bdcp_typec_route_apply_locked\((?!struct)', fabric):
+    if '*' in fabric[fabric.rfind('\n', 0, m.start()):m.start()]:
+        continue        # a comment
+    at, caller = [s for s in starts if s[0] < m.start()][-1]
+    appliers.add(caller)
+    if 'guard(mutex)(&dcp_typec_fabric_lock);' not in fabric[at:m.start()]:
+        print(f'FAIL line {fabric.count(chr(10), 0, m.start()) + 1} of dcp-fabric.c: {caller}() applies '
+              'a Type-C report without dcp_typec_fabric_lock', file=sys.stderr)
+        sys.exit(1)
+if appliers != {'dcp_typec_route_apply', 'dcp_typec_blink_work'}:
+    print(f'FAIL line 0: Type-C reports applied by {sorted(appliers)}', file=sys.stderr)
+    sys.exit(1)
 
 # The port drivers' notifiers take tunnels down at PREPARE: this one has to come first.
 if not re.search(r'dcp_fabric_pm_nb = \{\s*\.notifier_call = dcp_fabric_pm_notify,\s*\.priority = INT_MAX,',

@@ -250,4 +250,30 @@ static inline void dcp_relink_enable(struct dcp_relink_state *s, bool enable)
 	}
 }
 
+/*
+ * A Type-C sink's HPD blink: with a VG278 on a Chrontel CH7213 USB-C-to-DP
+ * cable the connector goes down about 1.5 s after it came up and up again
+ * about 1.9 s later, expected (not yet measured on the port controller) to
+ * be either the sink or the DP-to-HDMI/DP converter taking HPD low and
+ * asserting it again. Reported as it comes, that is a whole unplug and plug:
+ * the desktop sees the output go and come back. An HPD low within
+ * DCP_TYPEC_BLINK_WINDOW_MS of HPD going high is held for
+ * DCP_TYPEC_BLINK_HOLD_MS instead, once per HPD rise: HPD back within it
+ * is a sink request (IRQ_HPD) to the firmware; still low then, the unplug
+ * goes on as before. The port leaving DP alt mode is never held.
+ */
+#define DCP_TYPEC_BLINK_WINDOW_MS	5000
+#define DCP_TYPEC_BLINK_HOLD_MS		3000
+
+/*
+ * Hold an HPD low @now? @up: when HPD last went high (0: unknown), @spent:
+ * that rise already had its hold, @held: a hold is running.
+ */
+static inline bool dcp_typec_blink_holds(unsigned long up, bool spent, bool held,
+					 unsigned long now)
+{
+	return up && !spent && !held &&
+	       time_before(now, up + msecs_to_jiffies(DCP_TYPEC_BLINK_WINDOW_MS));
+}
+
 #endif /* __APPLE_DCP_RELINK_H__ */

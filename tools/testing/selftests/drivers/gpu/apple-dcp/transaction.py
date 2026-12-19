@@ -5,6 +5,7 @@
 Firmware, MMIO and USB role operations are synthetic leaves. The concurrency
 case executes production transactions with real pthread connector/fabric locks.
 """
+import re
 import quiesce
 from common import block, apple_function
 
@@ -148,6 +149,29 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     static int __attribute__((unused)) of_property_read_string(void *np,const char *name,const char **out) { (void)np;(void)name;(void)out;return -EINVAL; }
     static void __attribute__((unused)) dcp_bind_connector(struct apple_dcp *d,struct apple_connector *c) { WRITE_ONCE(d->connector,c); }
     '''+''.join(apple_function(ROOT,name) for name in ('apple_connector_invalidate_edid','apple_connector_set_pipeline','dcp_modes_end_typec','dcp_typec_port_busy','dcp_tb_events_retire'))
+    if 'typec_blink_wq' in dcp:
+        # A direct DP-alt sink's HPD blink (dcp-relink.h): a held HPD low is the
+        # owner's typec_blink_wq; deactivation and HPD back both cancel it.
+        relink=(ROOT/'drivers/gpu/drm/apple/dcp-relink.h').read_text()
+        actual=actual.replace('struct apple_dcp { int external_lock,external_error;','struct apple_dcp { int external_lock,external_error;\n     struct delayed_work typec_blink_wq;',1)
+        actual=actual.replace('struct apple_dcp_typec_port { int link,routes; bool typec_yielded;','struct apple_dcp_typec_port { int link,routes; bool typec_yielded; unsigned long hpd_up_at; bool blink_spent,blink_held;',1)
+        actual=actual.replace('struct apple_dcp {','struct delayed_work { bool pending; };\nstruct apple_dcp {',1)
+        extra+='''
+    static unsigned long jiffies=100;
+    #define msecs_to_jiffies(ms) ((unsigned long)(ms))
+    #define jiffies_to_msecs(j) ((unsigned)(j))
+    #ifndef time_before
+    #define time_before(a,b) ((long)((a)-(b))<0)
+    #endif
+    static int freezable_wq, blink_queues, blink_cancels;
+    #define system_freezable_wq (&freezable_wq)
+    static unsigned long blink_delay;
+    static bool queue_delayed_work(int *wq,struct delayed_work *w,unsigned long delay)
+    { assert(wq==&freezable_wq&&w==&display.typec_blink_wq);if(w->pending)return false;w->pending=true;blink_queues++;blink_delay=delay;return true; }
+    static bool cancel_delayed_work(struct delayed_work *w)
+    { assert(w==&display.typec_blink_wq);bool was=w->pending;w->pending=false;blink_cancels++;return was; }
+    '''+''.join(m.group(0)+'\n' for m in re.finditer(r'^#define DCP_TYPEC_BLINK_\w+.*$',relink,re.M))
+        extra+=block(relink,'static inline bool dcp_typec_blink_holds(')+'\n'
     pos=actual.index('static int dcp_typec_route_deactivate(')
     if 'dcp_fabric_hdmi_converter_idle(' in block(dcp,dcp.rindex('static int dcp_typec_route_deactivate(')):
         # No pipeline in these scenarios has an HDMI converter to power down.
@@ -189,6 +213,10 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
         stub=block(actual,'static int dcp_typec_route_apply(')
         actual=actual.replace(stub, 'static int dcp_typec_route_apply(struct typec_mux_dev *,struct typec_mux_state *);', 1)
         pos=actual.index('static struct typec_mux_dev phy_provider')
+        if 'dcp_typec_route_apply_locked(' in route_apply:
+            # The blink hold split the body out: apply takes the fabric lock and
+            # runs the production body, which the hold's work runs as well.
+            route_apply=apple_function(ROOT,'dcp_typec_route_apply_locked')+route_apply
     actual=actual[:pos]+tunneled+block(dcp,'static bool dcp_typec_route_is_dp(')+'\n'+route_apply+block(dcp,'static int dcp_typec_route_set(')+'\n'+actual[pos:]
     actual=actual.replace(block(actual,'static int display_set('),'''static int display_set(struct typec_mux_dev *m,struct typec_mux_state *s) { event('S');return dcp_typec_route_set(m,s); }''',1)
     actual=actual.replace("(void)m;assert(s->mode==TYPEC_STATE_SAFE);event('L');", "(void)m;(void)s;event('L');",1)
@@ -233,6 +261,40 @@ static int late_finish_error(struct typec_mux_dev *m,struct typec_mux_state *s) 
       fprintf(stderr,"IRQ_HPD: ret=%d sink_irqs=%d\n",ret,sink_irqs);
       assert(ret==0&&sink_irqs==1);
       puts("PASS a connected sink's IRQ_HPD is passed to the firmware's DPTX port");
+      #ifdef DCP_TYPEC_BLINK_HOLD_MS
+      {
+       /*
+        * HPD blink: the sink came up through this port just now (hpd_up_at), so an
+        * HPD low inside DCP_TYPEC_BLINK_WINDOW_MS is held for DCP_TYPEC_BLINK_HOLD_MS:
+        * route, HPD and display stay; HPD back within the hold goes to the firmware
+        * as an IRQ_HPD. A rise has one hold: the next low is not held.
+        */
+       data.status=0;typec_mux_set(&mux,&dp);
+       data.status=DP_STATUS_HPD_STATE;jiffies=1000;assert(typec_mux_set(&mux,&dp)==0&&port.hpd);
+       assert(port.hpd_up_at==1000&&!port.blink_spent&&!port.blink_held);
+       int before_irqs=sink_irqs,before_stops=stops;
+       data.status=0;jiffies=1000+DCP_TYPEC_BLINK_WINDOW_MS-1;
+       ret=typec_mux_set(&mux,&dp);
+       fprintf(stderr,"blink low: ret=%d hpd=%d held=%d queues=%d delay=%lu stops=%d\n",ret,port.hpd,port.blink_held,blink_queues,blink_delay,stops);
+       assert(ret==0&&port.hpd&&port.owner==&route&&port.blink_held&&port.blink_spent&&port.applied_valid);
+       assert(blink_queues==1&&blink_delay==DCP_TYPEC_BLINK_HOLD_MS&&display.typec_blink_wq.pending&&stops==before_stops);
+       data.status=DP_STATUS_HPD_STATE;ret=typec_mux_set(&mux,&dp);
+       fprintf(stderr,"blink back: ret=%d hpd=%d held=%d sink_irqs=%d cancels=%d\n",ret,port.hpd,port.blink_held,sink_irqs,blink_cancels);
+       assert(ret==0&&port.hpd&&!port.blink_held&&!display.typec_blink_wq.pending&&sink_irqs==before_irqs+1);
+       data.status=0;ret=typec_mux_set(&mux,&dp);
+       assert(blink_queues==1&&!port.blink_held&&!display.typec_blink_wq.pending);
+       /* A low after the window is an unplug as before, never held. */
+       data.status=DP_STATUS_HPD_STATE;jiffies=50000;typec_mux_set(&mux,&dp);
+       assert(port.hpd_up_at==50000&&!port.blink_spent);
+       data.status=0;jiffies=50000+DCP_TYPEC_BLINK_WINDOW_MS;typec_mux_set(&mux,&dp);
+       assert(blink_queues==1&&!port.blink_held);
+       /* Deactivation ends a running hold. */
+       port.blink_held=true;display.typec_blink_wq.pending=true;port.owner=&route;
+       dcp_typec_route_deactivate(&route);
+       assert(!port.blink_held&&!display.typec_blink_wq.pending);
+       puts("PASS a direct sink's HPD blink is held once per rise and comes back as an IRQ_HPD");
+      }
+      #endif
      }
      if(argv[1][0]=='w') {
       /* Before the DRM device registers, a display waits unrouted, as for a busy pipeline; the wait is logged once. */
