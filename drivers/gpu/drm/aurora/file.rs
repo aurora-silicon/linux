@@ -233,6 +233,9 @@ fn queues_drained(fw: &Firmware, vm: &Arc<Vm>, queues: &Queues, attached: u32) -
     if attached == 0 && (!fw.is_healthy() || fw.stopped()) {
         return false;
     }
+    if fw.spec().is_tier3() && !fw.tier3_vm_idle_trylock(vm.uid()) {
+        return false;
+    }
     let Some(qs) = queues.try_lock() else {
         return false;
     };
@@ -380,6 +383,8 @@ impl IdleShrinker {
                 /* Release retired TsVmap pins on idle queues before inspecting BOs. */
                 if owner.fw.spec().is_classic() {
                     vm.drain_classic_render_timestamps_trylock();
+                } else if owner.fw.spec().is_tier3() {
+                    owner.fw.drain_tier3_timestamps_trylock();
                 }
                 if let Some(qs) = queues.try_lock() {
                     for q in qs.iter().filter(|q| Arc::ptr_eq(&q.vm, &vm)) {
@@ -463,6 +468,8 @@ impl IdleVms {
             /* Release retired TsVmap pins on idle queues before inspecting BOs. */
             if reg.spec.is_classic() {
                 vm.drain_classic_render_timestamps_trylock();
+            } else if reg.spec.is_tier3() {
+                reg.fw.drain_tier3_timestamps_trylock();
             }
             if let Some(qs) = queues.try_lock() {
                 for q in qs.iter().filter(|q| Arc::ptr_eq(&q.vm, &vm)) {

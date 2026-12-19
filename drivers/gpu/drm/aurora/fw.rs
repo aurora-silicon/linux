@@ -4856,6 +4856,23 @@ impl Firmware {
         rt.drain_vm(vm_uid, |cs, rs| self.retire_tier3_slots_values(cs, rs))
     }
 
+    pub(crate) fn tier3_vm_idle_trylock(&self, vm_uid: u64) -> bool {
+        if !self.is_healthy() || self.stopped() {
+            return false;
+        }
+        let Some(guard) = self.tier3.try_lock() else {
+            return false;
+        };
+        guard.as_ref().is_some_and(|rt| rt.vm_idle_trylock(vm_uid))
+    }
+
+    pub(crate) fn drain_tier3_timestamps_trylock(&self) {
+        let rt = self.tier3.try_lock().and_then(|g| g.clone());
+        if let Some(rt) = rt {
+            rt.drain_retired_ts();
+        }
+    }
+
     fn boot_classic(&self, topo: &Topology, opp: &OppTable, asc: &IoRegion) -> Result {
         let is_ring_hdr = self.spec.has_classic_ring_header_tx();
         let capture = self.stage_a_mmio_supported()

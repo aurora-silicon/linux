@@ -4255,7 +4255,7 @@ mod tests {
 
     #[test] fn test_private_heap_protocols() {
         for spec in chip::CHIPS.iter() {
-            eqs!(spec.private_heap() => !spec.is_tier3() && !spec.is_hal400());
+            eqs!(spec.private_heap() => !spec.is_hal400());
         }
     }
 
