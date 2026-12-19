@@ -74,6 +74,7 @@ SUITES = [
      ['drivers/hwmon/macsmc-hwmon*', 'drivers/mfd/macsmc*'], []),
     ('apple-aon-ptd', 'drivers/hwmon/apple-aon-ptd.kunitconfig', False, ['drivers/hwmon/apple-aon-ptd*'], []),
     ('hci-bcm4377', 'drivers/bluetooth/hci_bcm4377.kunitconfig', False, ['drivers/bluetooth/hci_bcm4377*'], []),
+    ('bt-hci-sync', 'net/bluetooth/.kunitconfig', False, ['net/bluetooth/hci_sync*'], []),
     ('apple-pmgr-clks', 'drivers/clk/apple/apple-pmgr-clks.kunitconfig', False, ['drivers/clk/apple/'], []),
     ('apple-aes', 'drivers/crypto/apple-aes.kunitconfig', False, ['drivers/crypto/apple-aes*'], []),
     ('apple-admac', 'drivers/dma/apple-admac.kunitconfig', False, ['drivers/dma/apple-admac*'], []),
