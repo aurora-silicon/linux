@@ -2318,13 +2318,16 @@ struct RtkitCookie {
 const CLASSIC_PSTATE_SELECTORS: [usize; 3] = [0x8c, 0x90, 0x9c];
 const CLASSIC_FLOOR_SELECTOR: u32 = 100;
 const G17P_RECOVERY_PHASE_OFF: usize = 0x340 + 0x4900;
+const V26B123_RECOVERY_PHASE_OFF: usize = v26::STATUS_B_OFF + 0x4900;
 const M5_RECOVERY_PHASE_OFF: usize = 0x340 + 0x4ae0;
 const CLASSIC_RECOVERY_PHASE_OFF: usize = 0x18000 + 0x5190;
 
 #[inline]
-const fn sksm_recovery_phase_off(spec: &ChipSpec) -> usize {
+pub(crate) const fn sksm_recovery_phase_off(spec: &ChipSpec) -> usize {
     if spec.is_m5_family() {
         M5_RECOVERY_PHASE_OFF
+    } else if spec.is_sksm_v26b123() {
+        V26B123_RECOVERY_PHASE_OFF
     } else {
         G17P_RECOVERY_PHASE_OFF
     }
@@ -10594,12 +10597,14 @@ impl Firmware {
         if data.priv_cluster.cpu.is_null() || phase_off + 4 > data.priv_cluster.size {
             return Err(ENODEV);
         }
-        // SAFETY: `phase_off + 4 <= priv_cluster.size` and both event states live for
+        let dual = self.spec.has_flag(CHIP_F_DUAL_ASC);
+        // SAFETY: `phase_off + 4 <= priv_cluster.size` and active event states live for
         // the device lifetime. Neither event consumer runs while parked.
         unsafe {
             let phase = data.priv_cluster.cpu.add(phase_off).cast::<u32>();
             if core::ptr::read_volatile(phase) != 0 { return Err(EBUSY); }
-            for st in [data.event_state, data.sec_event_state] {
+            let ev_count = if dual { 2 } else { 1 };
+            for st in [data.event_state, data.sec_event_state].into_iter().take(ev_count) {
                 if st.is_null() || core::ptr::read_volatile(&raw const (*st).consumer)
                         != core::ptr::read_volatile(&raw const (*st).producer) {
                     return Err(EBUSY);
@@ -10612,8 +10617,9 @@ impl Firmware {
         let tx = self.sksm_tx.lock();
         if tx.work_reserved != [0; 12] { return Err(EBUSY); }
         let work = tx.work_states.iter().copied().zip(tx.work_prod);
-        let control = [(primary, tx.devctl_prod), (secondary, 1)];
-        for (st, prod) in Iterator::chain(control.into_iter(), work) {
+        let ctrl_count = if dual { 2 } else { 1 };
+        let control = [(primary, tx.devctl_prod), (secondary, 1)].into_iter().take(ctrl_count);
+        for (st, prod) in Iterator::chain(control, work) {
             if st.is_null() { return Err(ENODEV); }
             // SAFETY: init_store owns these WC states throughout the warm session.
             let (cons, done, published) = unsafe {
@@ -10747,10 +10753,14 @@ impl Firmware {
     }
 
     fn stage_a_park_sksm(&self, allow_live: bool) -> Result {
-        for mbox in [self.mbox_sec, self.mbox_pri] {
-            // SAFETY: the provider owns this live mailbox and commit stopped its CPU.
-            to_result(unsafe { bindings::apple_mbox_ascwrap_v6_cpu_stopped(mbox.cast()) })?;
+        if self.spec.has_flag(CHIP_F_DUAL_ASC) {
+            // SAFETY: the provider owns this live secondary mailbox and commit stopped its CPU.
+            to_result(unsafe {
+                bindings::apple_mbox_ascwrap_v6_cpu_stopped(self.mbox_sec.cast())
+            })?;
         }
+        // SAFETY: the provider owns this live primary mailbox and commit stopped its CPU.
+        to_result(unsafe { bindings::apple_mbox_ascwrap_v6_cpu_stopped(self.mbox_pri.cast()) })?;
         self.clear_idle_fl_slots();
         self.sksm_comp_graphs.lock().clear();
         self.sksm_render_graphs.lock().graphs.clear();
@@ -10766,8 +10776,9 @@ impl Firmware {
         use crate::sleep::WakeStep;
         if !self.stage_a_supported() || !self.is_healthy() || self.stopped() { return Err(ENODEV); }
         let _guard = self.acquire_rtk_pri().ok_or(ENODEV)?;
+        let dual = self.spec.has_flag(CHIP_F_DUAL_ASC);
         let peers = crate::sleep::STOP_ORDER.map(|role| self.sleep_peer(role));
-        if peers.iter().any(|peer| peer.rtk.is_null()) { return Err(ENODEV); }
+        if peers[0].rtk.is_null() || (dual && peers[1].rtk.is_null()) { return Err(ENODEV); }
         let peer_for = |role| match role {
             crate::sleep::Asc::Gfx => peers[0],
             crate::sleep::Asc::Gfx1 => peers[1],

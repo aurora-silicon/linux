@@ -110,6 +110,8 @@ pub(crate) const CHIP_F_ZLS_DEPTH_ONLY: u32 = 1 << 28;
 pub(crate) const CHIP_F_RENDER_CROSS_WAITS: u32 = 1 << 29;
 /// Power GPU blocks via PMGR2 PSD MMIO services (`psd-sgx`, `psd-gfx1-asc`, `psd-gfx-asc`).
 pub(crate) const CHIP_F_PSD_POWER: u32 = 1 << 30;
+/// Disable PMGR auto-PM and wait for active power during sleep `.prepare()` (`T6041`).
+pub(crate) const CHIP_F_SLEEP_PREPARE_NO_AUTO: u32 = 1 << 31;
 
 /// Where the G16G Classic 27.2 firmware records on the PPL handoff page whether the GPU is
 /// powered, under the handoff lock (stock g16/hw.rs:1155-1159).
@@ -2813,7 +2815,8 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
             | CHIP_F_SKSM_V26B123
             | CHIP_F_UAT_MERGED_ROOTS
             | CHIP_F_T6040_CAL
-            | CHIP_F_RENDER_CROSS_WAITS,
+            | CHIP_F_RENDER_CROSS_WAITS
+            | CHIP_F_SLEEP_PREPARE_NO_AUTO,
         100,
         None,
         &KLPT_PREALLOC_MERGED,
