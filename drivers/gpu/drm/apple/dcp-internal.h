@@ -61,6 +61,8 @@
 #define DCP_MAX_PLANES 4
 /* Bounds the CRTC power cycles a rebuilt T6020 tunnel may trigger. */
 #define DCP_TUNNEL_POWER_CYCLES 2
+/* A display away this long or longer was replugged, not only its link lost. */
+#define DCP_HOTPLUG_REPLUG_GAP (3 * HZ)
 
 struct apple_dcp;
 struct iomfb_m4;
@@ -2073,11 +2075,39 @@ struct apple_dcp {
 	/*
 	 * A desktop 26.x Type-C display that came back from system sleep with a
 	 * partial mode list (the sink was not ready for its EDID yet) is
-	 * connected again after a retrain found no mode.
+	 * connected again after a retrain found no mode, and a Type-C display
+	 * after a failed mode set (dcp_link_recovery_arm()).
 	 */
 	struct delayed_work link_recovery_wq;
+	/*
+	 * link_recovery_tries and link_recovery_snap are under relink_lock, as
+	 * link_recovery_unplug_at: when the last unplug began, which gives the
+	 * tries back only if it was a replug (dcp_dptx_connect_oob()). A try
+	 * clears it, so that its connect sees an unplug that came meanwhile.
+	 */
 	unsigned int link_recovery_tries;
 	unsigned int link_recovery_snap;
+	unsigned long link_recovery_unplug_at;
+	/*
+	 * A Type-C display whose last mode set timed out or failed, tracked
+	 * only for the outputs dcp_typec_recovers_modeset() covers: its link
+	 * is connected again a few times (dcp_link_recovery_arm()), and its
+	 * next hotplug retrain power-cycles the CRTC. Both end with a mode set
+	 * that works, or with a real unplug (dcp_dptx_unplug_oob()).
+	 */
+	bool typec_modeset_failed;
+	/*
+	 * The link recovery took the link down and could not connect it again
+	 * yet (dcp_link_recovery_connect()): it still owes that connect.
+	 */
+	bool link_recovery_reconnect;
+	/*
+	 * The link recovery disconnected the display: the connect after it is
+	 * not a replug and does not start a new hotplug retrain window
+	 * (dcp_hotplug_retrain_note()). Set under hpd_mutex, with the session
+	 * the recovery drops (dcp_link_recovery_drop_locked()).
+	 */
+	bool link_recovery_unplug;
 	/*
 	 * Kernel retrains of an active CRTC from the hotplug worker in the
 	 * current window (dcp_hotplug_retrain_allowed()): a sink that answers

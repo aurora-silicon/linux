@@ -133,6 +133,10 @@ MUTATIONS = {
     # The detach leaves the link wait to run out.
     'detach-no-link-wake': ('dcp', '\t\tif (dcp->dptx_tunnel)\n\t\t\tcomplete(&dcp->dptxport[0].linkcfg_completion);\n',
                             ''),
+    # A released cable keeps the recovery of the display that went for the next bind.
+    'release-keeps-recovery': ('dcp',
+                               '\t\t\tWRITE_ONCE(dcp->link_recovery_reconnect, false);\n'
+                               '\t\t\tWRITE_ONCE(dcp->typec_modeset_failed, false);\n', ''),
     # The deferred connect may wake a CRTC turned off.
     'deferred-wakes-off-crtc': ('dcp', '\t */\n\tdcp->typec_reconnect_recovery = true;\n\tdcp_queue_typec_reconnect_locked(dcp, 0);',
                                 '\t */\n\tdcp_queue_typec_reconnect_locked(dcp, 0);'),
@@ -335,6 +339,7 @@ static mutex_ref mutex_ref_take(struct mutex *m) { mutex_lock(m); return m; }
 static struct mutex spin_dummy;
 #define scoped_take_spinlock_irqsave(lock) ((void)(lock), mutex_ref_take(&spin_dummy))
 #define lockdep_assert_held(l) assert((l)->held)
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 
 struct completion { int done; };
 static void reinit_completion(struct completion *c) { c->done = 0; }
@@ -455,6 +460,8 @@ struct apple_dcp {
 	struct work_struct t8132_port_work;
 	/* What dcp_disable_typec_work() and dcp_enable_typec_work() also stop and start */
 	struct { bool stopped; } announce;
+	bool typec_modeset_failed, link_recovery_reconnect, link_recovery_unplug;
+	unsigned long link_recovery_unplug_at;
 	struct delayed_work typec_relink_wq, announce_wq, external_stop_retry_wq, hdmi_settle_wq,
 			    hdmi_recheck_wq, link_recovery_wq, hotplug_retrain_retry_wq, hybrid_wq,
 			    hdmi_converter_off_wq;
@@ -488,6 +495,10 @@ static inline int dcp_fabric_pmp_assert(struct apple_dcp *d, const char *why) { 
 static inline void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
 static inline void dcp_fabric_pmp_stop(struct apple_dcp *d, const char *why) { (void)d; (void)why; }
 static inline void dcp_fabric_pmp_start(struct apple_dcp *d) { (void)d; }
+static int recovery_armed;
+static void dcp_link_recovery_arm(struct apple_dcp *d) { (void)d; recovery_armed++; }
+/* Only the link recovery's own drop checks; none here. */
+static bool dcp_link_recovery_drop_locked(struct apple_dcp *d, u64 g) { (void)d; (void)g; return true; }
 
 /* The DPTX calls, in order, and the firmware behind them. */
 static char rpcs[64][24];
@@ -1672,6 +1683,16 @@ static void lifetime_cases(void)
 	run_port_work();
 	assert(!dcp->t8132_release_late && !dcp->dptxport[0].release_owed);
 	puts("ok lifetime: nothing queues the port work after unbind; the next bind takes the answer");
+
+	/* A release of the work takes the display's recovery with it. */
+	recovery_armed = 0;
+	dcp->typec_modeset_failed = true;
+	dcp->link_recovery_reconnect = true;
+	dcp_disable_typec_work(dcp, true);
+	assert(!dcp->typec_modeset_failed && !dcp->link_recovery_reconnect);
+	dcp_enable_typec_work(dcp);
+	assert(!recovery_armed);
+	puts("ok lifetime: a released cable arms no link recovery on the next bind");
 }
 
 /*

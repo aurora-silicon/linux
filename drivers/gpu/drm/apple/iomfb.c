@@ -3454,6 +3454,87 @@ static int dcp_release_crtc(struct drm_crtc *crtc, struct drm_modeset_acquire_ct
 }
 
 /*
+ * A Type-C output whose failed mode sets the driver recovers: not the main
+ * display, not an external processor with a recovery of its own (a
+ * retained external pipe is powered on for each mode set by
+ * dcp_external_recover(), a native one retries its mode set through
+ * dcp_external_retry()), and, as for dcp_typec_probe_dropped(), neither
+ * H17P nor a USB4 tunnel, whose owners connect them again.
+ */
+static bool dcp_typec_recovers_modeset(struct apple_dcp *dcp)
+{
+	return !dcp->main_display && dcp_is_typec_output(dcp) &&
+	       !dcp_is_retained_external(dcp) && !dcp->external_native &&
+	       dcp->fw_compat != DCP_FIRMWARE_H17P && !dcp_is_usb4_output(dcp);
+}
+
+/*
+ * Such an output whose last mode set timed out or failed. Seen on a USB-C
+ * monitor with a built-in hub that drops off the bus during the mode set
+ * of a wake: the firmware fails that mode set with "prepareLink() failed"
+ * and "Modeset done, but pipe not enabled", and every mode set after it
+ * the same way, since nothing powers the pipe on again.
+ */
+static bool dcp_typec_last_modeset_failed(struct apple_dcp *dcp)
+{
+	return dcp_typec_recovers_modeset(dcp) &&
+	       READ_ONCE(dcp->typec_modeset_failed);
+}
+
+/*
+ * The end of a mode set of such an output. A failed one starts the link
+ * recovery (dcp_link_recovery_arm()), since no HPD edge follows it. The
+ * mode set that works after it ends the recovery and gives its power
+ * cycles and reconnects back: the hotplugs of a wake come before its mode
+ * set, never with the mode valid, so dcp_hotplug() would not give them
+ * back. The count of completed mode sets drops a reconnect still pending
+ * in dcp_link_recovery_work().
+ */
+static void dcp_typec_modeset_done(struct apple_dcp *dcp, int ret)
+{
+	bool failed = false;
+
+	if (!dcp_typec_recovers_modeset(dcp))
+		return;
+	if (ret) {
+		/* Not for a display unplugged meanwhile: the next one's is its own.
+		 * Checked and set under hpd_mutex, where an unplug clears the
+		 * flag, so that a cable taken during the mode set keeps no
+		 * recovery of the display that went.
+		 */
+		scoped_guard(mutex, &dcp->hpd_mutex) {
+			if (dcp->typec_cable_connected) {
+				WRITE_ONCE(dcp->typec_modeset_failed, true);
+				failed = true;
+			}
+		}
+		if (failed)
+			dcp_link_recovery_arm(dcp);
+	} else if (READ_ONCE(dcp->typec_modeset_failed)) {
+		/*
+		 * The count that drops a pending try goes in before the flag
+		 * clears: a recovery that reads the flag as clear must not
+		 * still find the count matching its own (dcp_link_recovery_done()
+		 * takes both under relink_lock).
+		 */
+		dcp_link_recovery_done(dcp);
+		WRITE_ONCE(dcp->typec_modeset_failed, false);
+		WRITE_ONCE(dcp->tunnel_power_cycles, 0);
+	}
+}
+
+/*
+ * Outputs whose hotplug retrain power-cycles the CRTC rather than only
+ * setting its mode again: a rebuilt T6020 tunnel, and a Type-C output whose
+ * last mode set failed.
+ */
+static bool dcp_retrain_power_cycles(struct apple_dcp *dcp)
+{
+	return dcp_uses_t6020_tunnel_flow(dcp) ||
+	       dcp_typec_last_modeset_failed(dcp);
+}
+
+/*
  * @power_cycle: the firmware powered the pipe down with the lost link, so a
  * modeset alone cannot bring it back. Turn the CRTC off and on instead, which
  * reconnects the DPTX and powers the pipe on before the mode is set.
@@ -3464,6 +3545,7 @@ static int dcp_retrain_active_crtc(struct apple_connector *connector,
 	struct drm_device *dev = connector->base.dev;
 	struct drm_modeset_acquire_ctx ctx;
 	struct drm_crtc *crtc;
+	bool counted = false;
 	int ret;
 
 	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, 0, ret);
@@ -3511,6 +3593,24 @@ static int dcp_retrain_active_crtc(struct apple_connector *connector,
 			ret = 0;
 		} else {
 			ret = dcp_set_crtc_active(NULL, crtc, &ctx, false);
+			/*
+			 * Counted once the CRTC is off, not again on a lock
+			 * backoff, for the outputs DCP_TUNNEL_POWER_CYCLES
+			 * bounds (dcp_retrain_power_cycles()); a fixed HDMI
+			 * display's power cycle is not.
+			 */
+			if (!ret && !crtc->state->active && !counted &&
+			    dcp_retrain_power_cycles(dcp)) {
+				unsigned int cycles =
+					READ_ONCE(dcp->tunnel_power_cycles) + 1;
+
+				counted = true;
+				WRITE_ONCE(dcp->tunnel_power_cycles, cycles);
+				dev_info(dcp->dev,
+					 "retrain: power-cycling the CRTC (%u/%u)\n",
+					 cycles,
+					 DCP_TUNNEL_POWER_CYCLES);
+			}
 			if (!ret && !crtc->state->active)
 				ret = dcp_set_crtc_active(connector, crtc, &ctx, true);
 			if (!ret && !READ_ONCE(dcp->mode_state.valid))
@@ -3966,7 +4066,6 @@ void dcp_route_failure_notify(struct apple_connector *connector)
  */
 #define DCP_HOTPLUG_RETRAIN_MAX		5
 #define DCP_HOTPLUG_RETRAIN_WINDOW	(30 * HZ)
-#define DCP_HOTPLUG_REPLUG_GAP		(3 * HZ)
 
 static void dcp_hotplug_retrain_reset(struct apple_dcp *dcp, const char *why)
 {
@@ -3986,10 +4085,12 @@ static void dcp_hotplug_retrain_note(struct apple_dcp *dcp, bool connected)
 			dcp->hotplug_disconnect_at = now ?: 1;
 		return;
 	}
-	if (dcp->hotplug_disconnect_at &&
+	/* A connect the link recovery made is not a replug, however long it took. */
+	if (dcp->hotplug_disconnect_at && !READ_ONCE(dcp->link_recovery_unplug) &&
 	    time_after_eq(now, dcp->hotplug_disconnect_at + DCP_HOTPLUG_REPLUG_GAP))
 		dcp_hotplug_retrain_reset(dcp, "replug");
 	dcp->hotplug_disconnect_at = 0;
+	WRITE_ONCE(dcp->link_recovery_unplug, false);
 }
 
 static bool dcp_hotplug_retrain_allowed(struct apple_dcp *dcp)
@@ -4080,13 +4181,15 @@ void dcp_hotplug(struct work_struct *work)
 	dev_dbg(dcp->dev, "%s() connected:%d valid_mode:%d nr_modes:%u\n", __func__,
 		 connector->connected, READ_ONCE(dcp->mode_state.valid), dcp->nr_modes);
 	if (READ_ONCE(dcp->mode_state.valid))
-		dcp->tunnel_power_cycles = 0;
+		WRITE_ONCE(dcp->tunnel_power_cycles, 0);
 	/*
 	 * T604x: HPD went low, as when a sink just woken asserts it again with its full
 	 * mode list: the plug that follows reads that list, so a link recovery
-	 * pending for the old one would only take the new link down.
+	 * pending for the old one would only take the new link down. Not one after
+	 * a failed mode set: that one connects the display the firmware dropped.
 	 */
-	if (!READ_ONCE(connector->connected) && dcp_ext_relinks(dcp))
+	if (!READ_ONCE(connector->connected) && dcp_ext_relinks(dcp) &&
+	    !READ_ONCE(dcp->typec_modeset_failed))
 		cancel_delayed_work(&dcp->link_recovery_wq);
 
 	/* An unplugged sink ends its HDCP session; a new link brings another. */
@@ -4157,23 +4260,25 @@ void dcp_hotplug(struct work_struct *work)
 		   /* T6040 S2R: applied again once the link work is through. */
 		   !READ_ONCE(dcp->ext_relinking) &&
 		   (!dcp_uses_t6020_tunnel_flow(dcp) ||
-		    dcp->tunnel_power_cycles < DCP_TUNNEL_POWER_CYCLES)) {
-		bool tunnel_cycle = dcp_uses_t6020_tunnel_flow(dcp);
-		bool hdmi_cycle = xchg(&dcp->hdmi_hpd_retrain, false);
-		bool power_cycle = tunnel_cycle || hdmi_cycle;
-
+		    READ_ONCE(dcp->tunnel_power_cycles) < DCP_TUNNEL_POWER_CYCLES)) {
 		/*
-		 * A rebuilt T6020 tunnel is power cycled here; a link reported
-		 * bad would only have userspace retry the modeset that fails.
-		 * A fixed HDMI display whose HPD returned while DCP kept its
-		 * link active also needs a CRTC power cycle: a modeset alone
-		 * hits DCP's "Already set" fast path and never retrains the
-		 * DP-to-HDMI converter, while marking the link bad triggers a
-		 * redundant userspace modeset.
+		 * A rebuilt T6020 tunnel and a Type-C output whose last mode set
+		 * failed are power cycled here; so is a fixed HDMI display whose
+		 * HPD returned while DCP kept its link active, which a modeset
+		 * alone only answers from DCP's "Already set" fast path and never
+		 * retrains the DP-to-HDMI converter. A link reported bad would
+		 * only have userspace retry the modeset that fails, and for HDMI
+		 * it triggers a redundant modeset instead. Once their power cycles
+		 * are spent, a T6020 tunnel is left alone, and any other output has
+		 * its link reported bad as before. The cycle itself is counted in
+		 * dcp_retrain_active_crtc(), once the CRTC is off.
 		 */
-		if (tunnel_cycle)
-			dcp->tunnel_power_cycles++;
-		else if (!hdmi_cycle && !dcp_hotplug_mark_bad(dcp, connector))
+		bool hdmi_cycle = xchg(&dcp->hdmi_hpd_retrain, false);
+		bool power_cycle = hdmi_cycle ||
+				   (dcp_retrain_power_cycles(dcp) &&
+				    READ_ONCE(dcp->tunnel_power_cycles) < DCP_TUNNEL_POWER_CYCLES);
+
+		if (!power_cycle && !dcp_hotplug_mark_bad(dcp, connector))
 			goto notify;
 
 		/*
@@ -7708,6 +7813,7 @@ static int dcp_crtc_modeset(struct drm_crtc *crtc,
 
 	action = dcp_mode_finish(&dcp->mode_state, !ret, dcp->connector ?
 				&dcp->connector->connected : NULL);
+	dcp_typec_modeset_done(dcp, ret);
 	/* A successful mode set makes the CRTC owner of this Type-C session. */
 	if (!ret && dcp_is_typec_output(dcp))
 		dcp_typec_claim(dcp);
