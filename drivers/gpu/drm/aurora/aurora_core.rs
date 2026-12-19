@@ -12223,9 +12223,10 @@ mod tests {
             let mut glob: KVec<u8> = ok!(KVec::with_capacity(layout.globals_bytes, GFP_KERNEL));
             ok!(glob.resize(layout.globals_bytes, 0, GFP_KERNEL));
             assert!(populate_v27_2_globals(&board, &mut glob).is_ok());
-            /* #6047 compute watchdog words (0x9c8=750, 0x9cc=800). */
-            assert_eq!(rd32(&glob, ok!(layout.globals_at(0x9c8))), 750);
-            assert_eq!(rd32(&glob, ok!(layout.globals_at(0x9cc))), 800);
+            /* Compute watchdog words: G13 counts 1 ms ticks (2500/3000 ms), G14 uses 750/800. */
+            let (exp_soft, exp_kill) = if soc.is_g13 { (2500, 3000) } else { (750, 800) };
+            assert_eq!(rd32(&glob, ok!(layout.globals_at(0x9c8))), exp_soft);
+            assert_eq!(rd32(&glob, ok!(layout.globals_at(0x9cc))), exp_kill);
 
             let mut power_buf: KVec<u8> =
                 ok!(KVec::with_capacity(V27_2_POWER_BYTES, GFP_KERNEL));

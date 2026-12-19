@@ -1336,7 +1336,7 @@ impl Tier3Runtime {
                         DecodedEvent::Grow(_)
                         | DecodedEvent::Fault
                         | DecodedEvent::Timeout { .. }
-                        | DecodedEvent::ChannelError,
+                        | DecodedEvent::ChannelError { .. },
                     ) => {
                         needs_work = true;
                         break;
@@ -3205,7 +3205,10 @@ impl Tier3Runtime {
                     let at = ((cons % V27_2_RING_RECORDS) as usize) * v27_2_root::V27_2_RX_BYTES;
                     let rec = &slice_ref(ring)[at..at + v27_2_root::V27_2_RX_BYTES];
                     let ev = v27_2_sched::decode_event_record(rec);
-                    let consume_now = !matches!(ev, Some(DecodedEvent::Grow(_)));
+                    let consume_now = !matches!(
+                        ev,
+                        Some(DecodedEvent::Grow(_) | DecodedEvent::ChannelError { .. })
+                    );
                     if consume_now {
                         let next_cons = (cons + 1) % V27_2_RING_RECORDS;
                         wr32_vol(st.cpu, 0x00, next_cons);
@@ -3239,9 +3242,82 @@ impl Tier3Runtime {
                         wr32_vol(st.cpu, 0x00, next_cons);
                         shim::dsb_sy();
                     }
-                    DecodedEvent::Fault
-                    | DecodedEvent::Timeout { .. }
-                    | DecodedEvent::ChannelError => {
+                    DecodedEvent::ChannelError {
+                        error_type,
+                        pipe_type,
+                        event_slot,
+                        event_value,
+                    } => {
+                        if !self.devctl_ring_has_space() {
+                            blocked = true;
+                            break;
+                        }
+                        let queue_va = {
+                            let s = self.submit.lock();
+                            match pipe_type {
+                                0 => s.ta_queue.queue.gpu_va,
+                                1 => s.fs_queue.queue.gpu_va,
+                                2 => s.compute_queue.queue.gpu_va,
+                                _ => 0,
+                            }
+                        };
+                        if !self.raw_dev.is_null() {
+                            let (finfo, faddr) = self.read_fault_regs();
+                            shim::dsb_ld();
+                            let phase = rd32_vol(self.control.cpu, self.layout.recovery_phase);
+                            let c_ret = rd32_vol(self.comp_pos_cpu as *mut u8, 0);
+                            let c_head = rd32_vol(self.comp_pos_cpu as *mut u8, 0x40);
+                            let ta_ret = rd32_vol(self.ta_pos_cpu as *mut u8, 0);
+                            let ta_head = rd32_vol(self.ta_pos_cpu as *mut u8, 0x40);
+                            let fs_ret = rd32_vol(self.fs_pos_cpu as *mut u8, 0);
+                            let fs_head = rd32_vol(self.fs_pos_cpu as *mut u8, 0x40);
+                            // SAFETY: `raw_dev` is live.
+                            let dev: &kernel::device::Device =
+                                unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                            dev_err!(
+                                dev,
+                                "Tier 3 ChannelError: err={} pipe={} slot={} val={:#x} qva={:#x} phase={} fender={:?} fault_info={:#x?} fault_addr={:#x?} q=c:{}/{},ta:{}/{},fs:{}/{}\n",
+                                error_type,
+                                pipe_type,
+                                event_slot,
+                                event_value,
+                                queue_va,
+                                phase,
+                                self.fender_word(),
+                                finfo,
+                                faddr,
+                                c_ret,
+                                c_head,
+                                ta_ret,
+                                ta_head,
+                                fs_ret,
+                                fs_head,
+                            );
+                        }
+                        let err = if error_type == 1 { ETIMEDOUT } else { EIO };
+                        let stamp_val = u64::from(event_value >> 8);
+                        if pipe_type == 2 {
+                            let _ = self.comp_slot.mark_entry_failed(stamp_val, err);
+                        } else if pipe_type <= 1 {
+                            let _ = self.render_slot.mark_entry_failed(stamp_val, err);
+                        }
+                        if queue_va != 0 {
+                            let reply = v27_2_abi::encode_recover_channel(
+                                pipe_type,
+                                queue_va,
+                                event_value,
+                            );
+                            if self.send_devctl_record(&reply) == Err(EBUSY) {
+                                blocked = true;
+                                break;
+                            }
+                        }
+                        let _ring_guard = self.event_ring_lock.lock();
+                        let next_cons = (cons + 1) % V27_2_RING_RECORDS;
+                        wr32_vol(st.cpu, 0x00, next_cons);
+                        shim::dsb_sy();
+                    }
+                    DecodedEvent::Fault | DecodedEvent::Timeout { .. } => {
                         if !self.raw_dev.is_null() {
                             let (finfo, faddr) = self.read_fault_regs();
                             shim::dsb_ld();

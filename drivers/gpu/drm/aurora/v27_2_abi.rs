@@ -86,6 +86,28 @@ impl GrowRequest {
     }
 }
 
+/// DeviceControl opcode 9 (`RecoverChannel` / `ChannelErrorAck`): acknowledges a per-channel
+/// firmware event 7 (`EventKind::ChannelError`) so firmware clears the channel's error hold
+/// and resumes retiring queued commands.
+pub(crate) const DEVCTL_RECOVER_CHANNEL: u32 = 9;
+
+/// Encodes a 64-byte DeviceControl `RecoverChannel` record (opcode 9) for `pipe_type`
+/// (`0 = TA`, `1 = FS`, `2 = Compute`), firmware queue address `queue_va`, and wire stamp
+/// `event_value`.
+pub(crate) const fn encode_recover_channel(
+    pipe_type: u32,
+    queue_va: u64,
+    event_value: u32,
+) -> [u32; 16] {
+    let mut record = [0u32; 16];
+    record[0] = DEVCTL_RECOVER_CHANNEL;
+    record[1] = pipe_type;
+    record[2] = queue_va as u32;
+    record[3] = (queue_va >> 32) as u32;
+    record[4] = event_value;
+    record
+}
+
 /// Control-object recovery words (the recovery block G16 and M3 answer in their FirmwareData):
 /// the u64 recovery generation, which growth requests also carry; 0x10 on, the recovery phase
 /// (firmware 1 -> host 2 -> firmware 3 -> host 0); the snapshot of the work the firmware
@@ -321,7 +343,8 @@ pub(crate) enum EventKind {
     Timeout,
     /// 6: a buffer growth request.
     Grow,
-    /// 7: the firmware rejected a channel record.
+    /// 7: per-channel error (MemoryError / DMKill / Aborted); firmware holds the queue until
+    /// acknowledged with `DEVCTL_RECOVER_CHANNEL` (opcode 9).
     ChannelError,
     /// Anything else (stage flags, statistics): nothing for the host to answer.
     Notification,
