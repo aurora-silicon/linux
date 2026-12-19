@@ -2098,6 +2098,9 @@ void xe_migrate_wait(struct xe_migrate *m)
 		dma_fence_wait(m->fence, false);
 }
 
+/* Level-0 updates consume whole host pages in each command. */
+#define MAX_SRAM_PTES_PER_SDI ALIGN_DOWN(MAX_PTE_PER_SDI, PAGE_SIZE / XE_PAGE_SIZE)
+
 static u32 pte_update_cmd_size(u64 size)
 {
 	u32 num_dword;
@@ -2107,14 +2110,14 @@ static u32 pte_update_cmd_size(u64 size)
 
 	/*
 	 * MI_STORE_DATA_IMM command is used to update page table. Each
-	 * instruction can update maximumly MAX_PTE_PER_SDI pte entries. To
-	 * update n (n <= MAX_PTE_PER_SDI) pte entries, we need:
+	 * level-0 command updates at most MAX_SRAM_PTES_PER_SDI entries.
+	 * For n entries in a command, we need:
 	 *
 	 * - 1 dword for the MI_STORE_DATA_IMM command header (opcode etc)
 	 * - 2 dword for the page table's physical location
 	 * - 2*n dword for value of pte to fill (each pte entry is 2 dwords)
 	 */
-	num_dword = (1 + 2) * DIV_U64_ROUND_UP(entries, MAX_PTE_PER_SDI);
+	num_dword = (1 + 2) * DIV_U64_ROUND_UP(entries, MAX_SRAM_PTES_PER_SDI);
 	num_dword += entries * 2;
 
 	return num_dword;
@@ -2137,7 +2140,7 @@ static void build_pt_update_batch_sram(struct xe_migrate *m,
 		u32 chunk = min(MAX_PTE_PER_SDI, ptes);
 
 		if (!level)
-			chunk = ALIGN_DOWN(chunk, PAGE_SIZE / XE_PAGE_SIZE);
+			chunk = min_t(u32, chunk, MAX_SRAM_PTES_PER_SDI);
 
 		bb->cs[bb->len++] = MI_STORE_DATA_IMM | MI_SDI_NUM_QW(chunk);
 		bb->cs[bb->len++] = pt_offset;
