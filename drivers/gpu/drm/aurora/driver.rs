@@ -679,6 +679,16 @@ impl platform::Driver for AuroraPlatformDriver {
                     );
                 }
             }
+            if spec.is_m5_family() && !opp.m5_has_valid_opps() {
+                dev_err!(
+                    dev,
+                    "Aurora GPU: M5 requires populated DT operating-points-v2 and apple,afr-opp tables (from_live_dt={}, count={}, aux={}); refusing fallback\n",
+                    opp.from_live_dt,
+                    opp.count,
+                    opp.aux_count,
+                );
+                return Err(ENODEV);
+            }
 
             /* Stage 3: UAT initialization */
             let uat = Uat::new(raw_dev, spec)?;

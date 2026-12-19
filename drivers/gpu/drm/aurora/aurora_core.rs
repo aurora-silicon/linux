@@ -11629,6 +11629,102 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_live_main_before_normalization() {
+        let hz = chip::M5_STATE_MHZ.map(|mhz| u64::from(mhz) * 1_000_000);
+        let n = chip::M5_STATE_MHZ.len();
+        let cells = [2; chip::M5_STATE_MHZ.len()];
+        let uv = [[800_000; chip::M5_PERF_TABLES]; chip::M5_STATE_MHZ.len()];
+        let main = chip::LoaderOpps {
+            hz: &hz,
+            core_uv: &uv,
+            sram_uv: &uv,
+            cells: &cells,
+            sram_cells: &cells,
+        };
+        let mut opp = chip::OppTable::load(core::ptr::null_mut(), false, 720);
+        opp.load_main_rows(main, 2, 720);
+        assert!(opp.from_live_dt);
+        assert_eq!(opp.count, n);
+        assert_eq!(&opp.freq_mhz[..n], &chip::M5_STATE_MHZ);
+        assert_eq!(opp.volt1_mv[7], 800);
+        assert_eq!(opp.sram_mv[7], 800);
+        let mut rejects = |rows, lanes| {
+            opp.load_main_rows(rows, lanes, 720);
+            !opp.from_live_dt && opp.count == 0
+        };
+        assert!(rejects(main, 0));
+        assert!(rejects(main, 1));
+        assert!(rejects(main, chip::M5_PERF_TABLES + 1));
+
+        let short = chip::LoaderOpps { hz: &hz[..n - 1], ..main };
+        assert!(rejects(short, 2));
+        let mut missing = cells;
+        missing[7] = 1;
+        let bad_core = chip::LoaderOpps { cells: &missing, ..main };
+        let bad_sram = chip::LoaderOpps { sram_cells: &missing, ..main };
+        assert!(rejects(bad_core, 2));
+        assert!(rejects(bad_sram, 2));
+
+        let mut missing_first = uv;
+        missing_first[7][0] = 0;
+        let first = chip::LoaderOpps { core_uv: &missing_first, ..main };
+        assert!(rejects(first, 2));
+        let mut missing_second = uv;
+        missing_second[7][1] = 0;
+        let second = chip::LoaderOpps { core_uv: &missing_second, ..main };
+        assert!(rejects(second, 2));
+        let mut fractional = uv;
+        fractional[7][1] = 800_001;
+        let rounded = chip::LoaderOpps { sram_uv: &fractional, ..main };
+        assert!(rejects(rounded, 2));
+        let mut wrong = hz;
+        wrong[7] += 1;
+        let shifted = chip::LoaderOpps { hz: &wrong, ..main };
+        assert!(rejects(shifted, 2));
+    }
+
+    #[test]
+    fn test_m5_live_dt_opp_validation_and_fallback_refusal() {
+        let zeros = [0u32; 14];
+        assert!(!chip::dt_opp_states_populated(&zeros, &zeros, 14));
+        assert!(!chip::dt_opp_states_populated(&zeros, &zeros, 1));
+
+        let mut main_f = [0u32; 14];
+        let mut main_v = [0u32; 14];
+        main_v[0] = 125;
+        for i in 1..14 {
+            main_f[i] = chip::M5_STATE_MHZ[i];
+            main_v[i] = 600 + (i as u32) * 30;
+        }
+        assert!(chip::dt_opp_states_populated(&main_f, &main_v, 14));
+
+        let mut bad_v = main_v;
+        bad_v[7] = 0;
+        assert!(!chip::dt_opp_states_populated(&main_f, &bad_v, 14));
+
+        let mut aux_f = main_f;
+        aux_f[0] = 24;
+        assert!(chip::dt_opp_states_populated(&aux_f, &main_v, 14));
+
+        let mut opp = chip::OppTable::load(core::ptr::null_mut(), false, 720);
+        opp.count = 9;
+        opp.aux_count = 0;
+        opp.from_live_dt = false;
+        opp.m5_rows = None;
+        assert!(!opp.m5_has_valid_opps());
+        opp.from_live_dt = true;
+        assert!(!opp.m5_has_valid_opps());
+        opp.aux_count = chip::M5_STATE_MHZ.len();
+        assert!(!opp.m5_has_valid_opps());
+        opp.count = chip::M5_STATE_MHZ.len();
+        assert!(opp.m5_has_valid_opps());
+        opp.aux_count -= 1;
+        assert!(!opp.m5_has_valid_opps());
+        opp.count -= 1;
+        assert!(!opp.m5_has_valid_opps());
+    }
+
+    #[test]
     fn test_g17p_open_compute_pool_vacate_policy() {
         use queue::{
             g17p_open_compute_pool_vacate_due, OpenComputePoolVacateState, OpenPoolVacate,
