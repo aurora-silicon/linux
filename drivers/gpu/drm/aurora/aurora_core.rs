@@ -6082,6 +6082,35 @@ mod tests {
         eqs!(pool.shrink_step(t10, 0) => Wait(None), pool.warm() => (1 << 0) | (1 << 3));
         pool.clear(); eqs!(bulks.load(Relaxed) => 10, kept.load(Relaxed) => 9);
     }
+
+    #[test]
+    fn test_pressure_warm_pool_shrink() {
+        use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        use fw::CachedPairStep::{Scrub, Trim, Wait};
+        use kernel::time::{Delta, Instant, Monotonic};
+        let (ms, t0) = (Delta::from_millis, Instant::<Monotonic>::now());
+        let (kept, bulks) = (AtomicU32::new(0), AtomicU32::new(0));
+        let g = |done| TestGraph::new([0; 64], &kept, &bulks, done);
+        let mut pool = fw::IdlePool::<TestGraph<'_>, 8>::new();
+        pool.put(1, ok!(g(true)), t0);
+        pool.put(3, ok!(g(false)), t0);
+        /* Normal timer keeps slot 1 warm; pressure shrink releases even the last warm
+         * finished graph while leaving in-flight (done=false) and held slots alone. */
+        eqs!(pool.shrink_all_warm(1 << 1) => 0, pool.warm() => (1 << 1) | (1 << 3));
+        eqs!(pool.shrink_all_warm(0) => 1, pool.warm() => 1 << 3, bulks.load(Relaxed) => 1);
+        pool.clear();
+
+        /* Classic cached pairs: keep_warm=true keeps the lowest scrubbed pair warm,
+         * while keep_warm=false trims it immediately (still honoring scrub & quarantine). */
+        let pairs = [Some((0u64, ms(10))), Some((42u64, ms(100)))];
+        eqs!(
+            fw::cached_pair_step_ex(&pairs, true, true) => Scrub(1),
+            fw::cached_pair_step_ex(&[Some((0u64, ms(10)))], true, true) => Wait(None),
+            fw::cached_pair_step_ex(&[Some((0u64, ms(10)))], true, false) => Trim(0),
+            fw::cached_pair_step_ex(&[Some((0u64, ms(10)))], false, false)
+                => Wait(Some(fw::CLASSIC_RENDER_TRIM_IDLE))
+        );
+    }
     #[test]
     fn test_sksm_shrink_keeps_retained_set() {
         use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
