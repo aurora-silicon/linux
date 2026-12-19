@@ -181,6 +181,7 @@ struct apple_dart_domain {
 struct apple_dart {
 	struct apple_dart_dcp *frontend[2];
 	bool dispext;
+	bool t8132_main_external;
 	bool retired;
 	bool regs_bad;
 	bool fault_pending;
