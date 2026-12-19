@@ -56,6 +56,8 @@ u64 aurora_shim_readq(const void __iomem *ptr);
 void aurora_shim_writeq(u64 val, void __iomem *ptr);
 int aurora_shim_memory_sysfs_register(struct device *dev, void *ctx,
 				      aurora_stage_a_show_fn show);
+int aurora_shim_stats_sysfs_register(struct device *dev, void *ctx,
+				     aurora_stage_a_show_fn show);
 int aurora_shim_stage_a_sysfs_register(struct device *dev, void *ctx,
 				       aurora_stage_a_show_fn show,
 				       aurora_stage_a_store_fn store);
