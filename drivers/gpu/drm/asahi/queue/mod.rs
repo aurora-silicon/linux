@@ -1348,7 +1348,7 @@ fn build_attachments(reader: &mut Reader<'_>, size: usize) -> Result<microseq::A
         // bounds [1, 6]? We don't know what this is exactly yet.
         let unk_e = 1;
 
-        let cache_lines = (att.size + 127) >> 7;
+        let cache_lines = att.size.div_ceil(128);
         attachments.list[i] = microseq::Attachment {
             address: U64(att.pointer),
             size: cache_lines.try_into()?,
@@ -2195,6 +2195,15 @@ mod tests {
     }
 
     const ATTACHMENT: usize = core::mem::size_of::<uapi::drm_asahi_attachment>();
+    const ATT_PTR_OFF: usize = core::mem::offset_of!(uapi::drm_asahi_attachment, pointer);
+    const ATT_SIZE_OFF: usize = core::mem::offset_of!(uapi::drm_asahi_attachment, size);
+
+    fn attachment_record(pointer: u64, size: u64) -> [u8; ATTACHMENT] {
+        let mut raw = [0u8; ATTACHMENT];
+        raw[ATT_PTR_OFF..ATT_PTR_OFF + 8].copy_from_slice(&pointer.to_le_bytes());
+        raw[ATT_SIZE_OFF..ATT_SIZE_OFF + 8].copy_from_slice(&size.to_le_bytes());
+        raw
+    }
 
     #[test]
     fn attachment_payload_must_hold_whole_records() {
@@ -2221,6 +2230,36 @@ mod tests {
         assert_eq!(list.count, 2);
         reader.skip(ATTACHMENT);
         assert!(reader.is_empty());
+    }
+
+    #[test]
+    fn attachment_size_rounds_up_without_overflow() {
+        let max_valid = u64::from(u32::MAX) << 7;
+        for (size, expected_lines) in [
+            (0u64, 0u32),
+            (1, 1),
+            (127, 1),
+            (128, 1),
+            (129, 2),
+            (max_valid, u32::MAX),
+        ] {
+            let raw = attachment_record(0x1234_5678_9abc_de00, size);
+            let mut reader = Reader::new(&raw);
+            let list = build_attachments(&mut reader, ATTACHMENT).expect("valid attachment size");
+            assert_eq!(list.count, 1);
+            assert_eq!(list.list[0].address.0, 0x1234_5678_9abc_de00);
+            assert_eq!(list.list[0].size, expected_lines);
+            assert!(reader.is_empty());
+        }
+
+        for size in [max_valid + 1, u64::MAX - 127, u64::MAX - 126, u64::MAX] {
+            let raw = attachment_record(0x1000, size);
+            let mut reader = Reader::new(&raw);
+            assert_eq!(
+                build_attachments(&mut reader, ATTACHMENT).err(),
+                Some(EINVAL)
+            );
+        }
     }
 
     #[test]
