@@ -1679,6 +1679,12 @@ static bool apple_sleep_deep_vetoed(void)
 	struct apple_sleep *s = apple_sleep;
 	struct apple_sleep_deep_veto *veto;
 
+	/* No S2R mailbox for this boot after a cold hibernate restore: .begin would refuse. */
+	if (READ_ONCE(s->mbox_lost)) {
+		dev_info(s->dev, "deep sleep vetoed: no S2R mailbox of this boot\n");
+		return true;
+	}
+
 	/* The same check as .begin's, which stays for a host that leaves after this one. */
 	if (sleep_apcie_ports_orphaned(s)) {
 		dev_info(s->dev, "deep sleep vetoed: no host sets the PCIe ports up again after one\n");
@@ -8550,7 +8556,7 @@ static int apple_sleep_begin(suspend_state_t state)
 	/* Before the PM core takes the other CPUs down: the wake's burst starts only these. */
 	cpumask_copy(&sleep_cpus_awake, cpu_online_mask);
 
-	if (apple_sleep->mbox_lost)
+	if (READ_ONCE(apple_sleep->mbox_lost))
 		return -ENODEV;
 
 	ret = apple_sleep_profile_check(apple_sleep);
@@ -10007,12 +10013,12 @@ static int apple_sleep_restore(struct device *dev)
 	devm_memunmap(dev, s->mbox);
 	s->mbox = mbox;
 	s->mbox_pa = pa;
-	s->mbox_lost = false;
+	WRITE_ONCE(s->mbox_lost, false);
 	dev_dbg(dev, "S2R mailbox of this boot at %llx\n", pa);
 	return 0;
 
 lost:
-	s->mbox_lost = true;
+	WRITE_ONCE(s->mbox_lost, true);
 	return 0;
 }
 

@@ -195,6 +195,7 @@ struct apple_sleep {
 	const struct apple_sleep_soc *soc;
 	struct device *dev;
 	bool apcie_ports_unowned;
+	bool mbox_lost;
 };
 
 static struct apple_sleep *apple_sleep;
@@ -306,6 +307,13 @@ int main(void)
 	unbind(&pmp);
 	assert(list_empty(&sleep_deep_vetoes));
 	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "veto gone: deep again");
+
+	/* Cold hibernate restore without a usable S2R mailbox: fall back to s2idle. */
+	s.mbox_lost = true;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "lost S2R mailbox: s2idle");
+	assert(strstr(logged, "deep sleep vetoed: no S2R mailbox of this boot"));
+	s.mbox_lost = false;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "S2R mailbox restored: deep");
 
 	/* T8132 with no host that sets its PCIe ports up again after a deep sleep. */
 	s.soc = &t8132;
