@@ -169,15 +169,6 @@ static inline bool apple_t8132_managed_radio(void)
 }
 
 /*
- * The Airs' USB-C host sequence: a DWC3 enters host mode before core init
- * and gets the CIO setup before xHCI starts. Every M4 Mac has these ATCs.
- */
-static inline bool apple_t8132_usb_host_first(void)
-{
-	return apple_t8132_air() || apple_t8132_pro_mini_imac();
-}
-
-/*
  * The Airs' MTP keyboard and trackpad, which iBoot leaves running: the
  * J604 has the same.
  */
