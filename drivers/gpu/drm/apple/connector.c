@@ -217,7 +217,9 @@ static int color_state_show(struct seq_file *m, void *data)
 		timing_id = dcp->mode.timing_mode_id;
 		color_id = dcp->mode.color_mode_id;
 		cm = dcp->active_color;
-		vrr_enabled = dcp->vrr_enabled;
+		vrr_enabled = dcp->fw_compat == DCP_FIRMWARE_V_14_7 ?
+			      READ_ONCE(apple_con->connected) && iomfb_v14_7_vrr_enabled(dcp) :
+			      dcp->vrr_enabled;
 		output_pq = dcp->output_pq;
 		output_hdr = dcp->output_hdr;
 		output_edr = dcp->output_edr;
