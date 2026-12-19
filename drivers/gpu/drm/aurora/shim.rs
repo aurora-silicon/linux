@@ -208,6 +208,12 @@ extern "C" {
     fn aurora_shim_backlog_selftest(
         cpus: *mut c_int, policy: *mut c_int, prio: *mut c_int, online: *mut c_int,
     ) -> c_int;
+    #[cfg(CONFIG_KUNIT = "y")]
+    fn aurora_shim_max_cap_selftest(
+        caps: *const core::ffi::c_ulong,
+        nr: u32,
+        mask_out: *mut u64,
+    ) -> bool;
     fn aurora_shim_backlog_kick(backlog: *mut c_void);
     fn aurora_shim_backlog_arm(
         backlog: *mut c_void, slot: u32, fence: *mut bindings::dma_fence,
@@ -1189,6 +1195,15 @@ pub(crate) fn backlog_selftest() -> Result<(i32, i32, i32, i32)> {
         return Err(Error::from_errno(ret));
     }
     Ok((cpus, policy, prio, online))
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn max_cap_selftest(caps: &[core::ffi::c_ulong]) -> (bool, u64) {
+    let mut mask = 0u64;
+    // SAFETY: `caps` pointer is valid for `caps.len()` elements and `mask` is valid for writes.
+    let restricted =
+        unsafe { aurora_shim_max_cap_selftest(caps.as_ptr(), caps.len() as u32, &mut mask) };
+    (restricted, mask)
 }
 
 impl Backlog {

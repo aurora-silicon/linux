@@ -4039,6 +4039,30 @@ mod tests {
         checks!(cpus >= 1);
     }
 
+    #[test]
+    fn test_max_capacity_cpu_selection() {
+        let m4pro: [core::ffi::c_ulong; 14] = [
+            1024, 384, 384, 384, 384, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024,
+        ];
+        let (restricted, mask) = shim::max_cap_selftest(&m4pro);
+        assert!(restricted);
+        assert_eq!(mask, (1u64 << 0) | (0x1ffu64 << 5));
+
+        let t6050: [core::ffi::c_ulong; 6] = [0x31a, 0x31a, 0x400, 0x400, 0x31a, 0x400];
+        let (restricted, mask) = shim::max_cap_selftest(&t6050);
+        assert!(restricted);
+        assert_eq!(mask, (1u64 << 2) | (1u64 << 3) | (1u64 << 5));
+
+        let uniform: [core::ffi::c_ulong; 4] = [1024, 1024, 1024, 1024];
+        let (restricted, mask) = shim::max_cap_selftest(&uniform);
+        assert!(!restricted);
+        assert_eq!(mask, 0xf);
+
+        let single: [core::ffi::c_ulong; 1] = [1024];
+        assert_eq!(shim::max_cap_selftest(&single), (false, 1));
+        assert_eq!(shim::max_cap_selftest(&[]), (false, 0));
+    }
+
     #[test] fn test_top_cpu_util_min() {
         use fw::{backlog_cpu_util_min as bg, top_cpu_util_min as top_u, WAIT_UTIL_MIN_BASE as B,
             WAIT_UTIL_MIN_CAP as CAP};
