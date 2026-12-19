@@ -251,10 +251,9 @@ pub(crate) struct UatQuirks {
     /// PXN (read) and UXN (write), the form the firmware itself uses, instead of AP 2.
     pub(crate) native_gpu_permissions: bool,
     /// Keep the shared pool window and the client-private window at their original split
-    /// (`hw::t8140::dynamic::LOWER`, `CLIENT_LOWER`) instead of the A18 Pro's
+    /// (`hw::t8140::dynamic::LOWER`, `CLIENT_LOWER`) instead of the wider split
     /// (`WIDE_LOWER`, `WIDE_CLIENT_LOWER`), which holds the render pools of every execution
-    /// context at once. The M4 Max uses the wider pool window too: with 40 cores its compute
-    /// pools outgrow the largest free range of the narrow one. The M4 Pro could too.
+    /// context at once. A18 Pro, M4 Pro and M4 Max all use the wider pool window.
     pub(crate) narrow_pool_window: bool,
 }
 

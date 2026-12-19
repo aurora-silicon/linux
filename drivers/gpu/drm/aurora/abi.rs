@@ -287,6 +287,18 @@ pub(crate) fn select_profile(spec: &ChipSpec, dev: *mut bindings::device) -> &'s
     }
 }
 
+/// Whether `spec` runs only the single-ASC SKSM 26B123 protocol of its profile `prof` and the
+/// booted OS firmware `fw_ver` predates that profile's release. Such a spec has no profile for
+/// older firmware (the T6040 and T6041 have none for 25G83, macOS 26.x): starting the 27.2
+/// protocol against it would talk to firmware with other structures, so probe refuses instead.
+pub(crate) fn firmware_predates_profile(
+    spec: &ChipSpec,
+    prof: &AbiProfile,
+    fw_ver: [u32; 3],
+) -> bool {
+    spec.is_sksm_v26b123() && fw_ver < [prof.major, prof.minor, prof.patch]
+}
+
 /// Generic Stage 2 GPU handoff version DT property (emitted alongside legacy per-SoC names).
 pub(crate) const GPU_HANDOFF_VERSION_PROP: &CStr = c"apple,gpu-handoff-version";
 

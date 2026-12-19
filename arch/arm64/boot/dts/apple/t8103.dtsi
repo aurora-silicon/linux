@@ -519,6 +519,7 @@
 				<0x2 0x4000000 0 0x1000000>;
 			reg-names = "asc", "sgx";
 			mboxes = <&agx_mbox>;
+			apple,clpc = <&clpc>;
 			power-domains = <&ps_gfx>;
 			memory-region = <&uat_ttbs>, <&uat_pagetables>, <&uat_handoff>,
 					<&gpu_hw_cal_a>, <&gpu_hw_cal_b>, <&gpu_globals>;
@@ -732,9 +733,15 @@
 			phandle = <&display>;
 		};
 
+		/*
+		 * The ISP's CPU DART. Its address filter is the page at
+		 * 0x22c0ec000 (ADT dart-isp reg[5]), which the bootloader programs.
+		 */
 		isp_dart0: iommu@22c0e8000 {
 			compatible = "apple,t8103-dart";
-			reg = <0x2 0x2c0e8000 0x0 0x4000>;
+			reg = <0x2 0x2c0e8000 0x0 0x4000>,
+			      <0x2 0x2c0ec000 0x0 0x4000>;
+			reg-names = "dart", "dapf";
 			#iommu-cells = <1>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 251 IRQ_TYPE_LEVEL_HIGH>;

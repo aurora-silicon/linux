@@ -94,7 +94,7 @@ macro_rules! shim_nonnull {
 
 opaque_types!(
     PmCtx, AppleMbox, ClpcCtx, CoolingCtx, FeedQosCtx, FwMemHandle,
-    RtWorkerCtx, WorkCtx, DelayedWorkCtx, GemVmapCookie,
+    RtWorkerCtx, WorkCtx, DelayedWorkCtx, HrtimerCtx, GemVmapCookie,
 );
 
 #[allow(improper_ctypes)]
@@ -161,6 +161,9 @@ extern "C" {
     fn aurora_shim_delayed_work_alloc(
         fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void,
     ) -> *mut DelayedWorkCtx;
+    fn aurora_shim_hrtimer_alloc(
+        fn_cb: unsafe extern "C" fn(*mut c_void) -> u64, ctx: *mut c_void,
+    ) -> *mut HrtimerCtx;
     fn aurora_shim_gem_vmap(
         obj: *mut bindings::drm_gem_object, cookie_out: *mut *mut GemVmapCookie,
     ) -> *mut c_void;
@@ -267,6 +270,24 @@ extern "C" {
         sram_uv: *mut u32, cells: *mut u32, sram_cells: *mut u32, max_cells: usize,
         max_count: usize,
     ) -> c_int;
+    fn aurora_shim_of_read_v27_2_opps(
+        dev: *mut bindings::device,
+        table: *const c_char,
+        hz: *mut u64,
+        pwr_mw: *mut u32,
+        volt_mv: *mut u32,
+        cells: *mut u32,
+        max_cells: usize,
+        max_count: usize,
+    ) -> c_int;
+    fn aurora_shim_of_read_adt_sram(out: *mut u8, max_bytes: usize) -> c_int;
+    fn aurora_shim_of_read_u32_var(
+        dev: *mut bindings::device,
+        prop: *const c_char,
+        out: *mut u32,
+        max_count: usize,
+    ) -> c_int;
+    fn aurora_shim_pmp_t602x_agx_vote(enable: bool) -> c_int;
     fn aurora_shim_adt_read_gpu_classic(out: *mut AdtGpuClassic) -> c_int;
     fn aurora_shim_adt_read_gpu_opps(
         freq_mhz: *mut u32, aux_freq_mhz: *mut u32, volt_mv: *mut u32, sram_mv: *mut u32,
@@ -355,6 +376,7 @@ shim_pass!(
     fn tlbi_pages => aurora_shim_tlbi_pages(asid: u32, va: u64, size: u64);
     fn mbox_get => aurora_shim_mbox_get(dev: *mut bindings::device, idx: i32) -> *mut AppleMbox;
     fn mbox_stop_cpu => aurora_shim_mbox_stop_cpu(mbox: *mut AppleMbox) -> bool;
+    fn available_bytes => aurora_shim_available_bytes() -> u64;
     fn sys_ram_bytes => aurora_shim_sys_ram_bytes() -> u64;
     fn timer_freq => aurora_shim_timer_freq() -> u64;
     fn timer_counter => aurora_shim_timer_counter() -> u64;
@@ -421,6 +443,9 @@ shim_result!(
     fn sleep_pmp_restore => aurora_shim_sleep_pmp_restore(
         dev: *mut bindings::device, required: bool,
     ): i32;
+    fn memory_sysfs_register => aurora_shim_memory_sysfs_register(
+        dev: *mut bindings::device, ctx: *mut c_void, show: StageAShowFn,
+    ): i32;
     fn stage_a_sysfs_register => aurora_shim_stage_a_sysfs_register(
         dev: *mut bindings::device, ctx: *mut c_void, show: StageAShowFn, store: StageAStoreFn,
     ): i32;
@@ -434,16 +459,23 @@ shim_nonnull!(
     fn work_destroy => aurora_shim_work_destroy(work_ctx: *mut WorkCtx);
     fn delayed_work_cancel => aurora_shim_delayed_work_cancel(dwork_ctx: *mut DelayedWorkCtx);
     fn delayed_work_destroy => aurora_shim_delayed_work_destroy(dwork_ctx: *mut DelayedWorkCtx);
+    fn hrtimer_cancel => aurora_shim_hrtimer_cancel(timer_ctx: *mut HrtimerCtx);
+    fn hrtimer_disable => aurora_shim_hrtimer_disable(timer_ctx: *mut HrtimerCtx);
+    fn hrtimer_destroy => aurora_shim_hrtimer_destroy(timer_ctx: *mut HrtimerCtx);
     fn clpc_poke => aurora_shim_clpc_poke(ctx: *mut ClpcCtx);
     fn clpc_set_power_mw => aurora_shim_clpc_set_power_mw(ctx: *mut ClpcCtx, power_mw: u32);
 );
 shim_nonnull!(
     fn work_queue => aurora_shim_work_queue(work_ctx: *mut WorkCtx) -> bool;
+    fn dma_resv_trylock => aurora_shim_dma_resv_trylock(resv: *mut bindings::dma_resv) -> bool;
     fn delayed_work_arm => aurora_shim_delayed_work_arm(
         dwork_ctx: *mut DelayedWorkCtx, delay_ms: u32,
     ) -> bool;
     fn delayed_work_mod => aurora_shim_delayed_work_mod(
         dwork_ctx: *mut DelayedWorkCtx, delay_ms: u32,
+    ) -> bool;
+    fn hrtimer_arm => aurora_shim_hrtimer_arm(
+        timer_ctx: *mut HrtimerCtx, delay_ns: u64,
     ) -> bool;
 );
 unsafe_send_sync!(
@@ -852,6 +884,15 @@ pub(crate) fn delayed_work_alloc(
 ) -> *mut DelayedWorkCtx {
     // SAFETY: caller ensures `ctx` remains valid until `delayed_work_destroy` completes.
     unsafe { aurora_shim_delayed_work_alloc(fn_cb, ctx) }
+}
+
+#[inline]
+pub(crate) fn hrtimer_alloc(
+    fn_cb: unsafe extern "C" fn(*mut c_void) -> u64,
+    ctx: *mut c_void,
+) -> *mut HrtimerCtx {
+    // SAFETY: caller ensures `ctx` remains valid until `hrtimer_destroy` completes.
+    unsafe { aurora_shim_hrtimer_alloc(fn_cb, ctx) }
 }
 
 #[inline]
@@ -1357,6 +1398,9 @@ pub(crate) fn rtkit_boot_with_log(
 
 static MODULE_RETAINED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Turns PMGR automatic PM on the GPU's power domain on or off. Off powers the domain up and
+/// waits for it. Process context; `EOPNOTSUPP` where PMGR does not manage automatic PM on the
+/// domain, `EBUSY` while the domain is not on.
 pub(crate) fn set_auto_pm(dev: *mut bindings::device, enable: bool) -> Result {
     if dev.is_null() {
         return Err(ENODEV);
@@ -1550,6 +1594,54 @@ pub(crate) fn adt_read_gpu_classic() -> Option<AdtGpuClassic> {
     } else {
         None
     }
+}
+
+#[inline]
+pub(crate) fn of_read_v27_2_opps(
+    dev: *mut bindings::device,
+    table: &CStr,
+    hz: &mut [u64],
+    pwr_mw: &mut [u32],
+    volt_mv: &mut [u32],
+    cells: &mut [u32],
+    max_cells: usize,
+) -> i32 {
+    let max_count = hz
+        .len()
+        .min(pwr_mw.len())
+        .min(cells.len())
+        .min(volt_mv.len() / max_cells.max(1));
+    // SAFETY: slices have capacity for `max_count` entries and `max_count * max_cells` volts.
+    unsafe {
+        aurora_shim_of_read_v27_2_opps(
+            dev,
+            table.as_char_ptr(),
+            hz.as_mut_ptr(),
+            pwr_mw.as_mut_ptr(),
+            volt_mv.as_mut_ptr(),
+            cells.as_mut_ptr(),
+            max_cells,
+            max_count,
+        )
+    }
+}
+
+#[inline]
+pub(crate) fn of_read_adt_sram(out: &mut [u8]) -> i32 {
+    // SAFETY: `out` is a valid writable byte slice of length `out.len()`.
+    unsafe { aurora_shim_of_read_adt_sram(out.as_mut_ptr(), out.len()) }
+}
+
+#[inline]
+pub(crate) fn of_read_u32_var(dev: *mut bindings::device, prop: &CStr, out: &mut [u32]) -> i32 {
+    // SAFETY: `out` is a valid writable u32 slice of length `out.len()`.
+    unsafe { aurora_shim_of_read_u32_var(dev, prop.as_char_ptr(), out.as_mut_ptr(), out.len()) }
+}
+
+#[inline]
+pub(crate) fn pmp_t602x_agx_vote(enable: bool) -> Result {
+    // SAFETY: delegates to PMP driver's synchronized T602x AGX vote bridge.
+    kernel::error::to_result(unsafe { aurora_shim_pmp_t602x_agx_vote(enable) })
 }
 
 #[inline]

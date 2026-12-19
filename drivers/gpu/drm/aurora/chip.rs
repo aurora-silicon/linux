@@ -40,9 +40,12 @@ pub(crate) const CLASSIC_VM_COMPUTE_PIPES: usize = 2;
 
 const VM_START_DEFAULT: u64 = 0x0000_0000_0000_4000;
 const VM_END_42BIT: u64 = 0x0000_02ff_fff8_0000;
+const VM_END_39BIT: u64 = 0x0000_006f_ffff_8000;
 const VM_KERNEL_MIN_DEFAULT: u64 = 0x0000_0002_0000_0000;
 const TTB1_BASE_42BIT: u64 = 0xffff_fc00_0000_0000;
+const TTB1_BASE_39BIT: u64 = 0xffff_ff80_0000_0000;
 const HOST_VA_42BIT: u64 = 0xffff_fc20_0000_0000;
+const HOST_VA_39BIT: u64 = 0xffff_ffa0_0000_0000;
 const SPARSE_RO_OFFSET_G17: u64 = 0x0000_0040_0000_0000;
 
 /* Chip behavior flags (architectural capabilities & firmware protocols) */
@@ -59,11 +62,10 @@ pub(crate) const CHIP_F_SKSM_AWAIT_ACK: u32 = 1 << 7;
 /// block size and address inventory (`SKSM_M5_RENDER_BLOCK_BYTES`,
 /// `SKSM_M5_RENDER_DIR_ENTRIES`) are this part's (stock J714 `render_pool`).
 pub(crate) const CHIP_F_M5_COMPUTE_RESOURCES: u32 = 1 << 8;
-/// The Classic firmware may power the GPU off while idle: the boot policy allows it, PMGR
-/// automatic PM is on, and the host reads GPU registers only while the PPL handoff byte at
-/// `CLASSIC_HANDOFF_POWERED` says the GPU is powered (stock g16/hw.rs:1137-1161 `FW_26B123`,
-/// `powered: Some(0x648)`, `idle_power_off: true`, which the T8132 runs). The G15S 26B123 layout
-/// keeps the GPU powered instead, without that byte (g16/hw.rs:497-517).
+/// The Classic boot power policy lets the firmware power the GPU off while idle: GLOBALS `0x30`
+/// and `DEVCTL_IDLE_POWER_OFF` allow it, the idle-off delays are set, and PMGR automatic PM is
+/// turned on once the firmware is ready (stock g16/hw.rs `FwLayout::idle_power_off`). How the
+/// host then reads GPU registers safely is [`ChipSpec::powered_access`].
 pub(crate) const CHIP_F_IDLE_POWER_OFF: u32 = 1 << 9;
 /// Invalidate UAT ranges one page at a time (`tlbi vae1os`, stock `UatQuirks::page_tlbi`).
 pub(crate) const CHIP_F_PAGE_TLBI: u32 = 1 << 10;
@@ -109,9 +111,24 @@ pub(crate) const CHIP_F_RENDER_CROSS_WAITS: u32 = 1 << 29;
 /// Power GPU blocks via PMGR2 PSD MMIO services (`psd-sgx`, `psd-gfx1-asc`, `psd-gfx-asc`).
 pub(crate) const CHIP_F_PSD_POWER: u32 = 1 << 30;
 
-/// Where the Classic 27.2 firmware that powers the GPU off while idle records on the PPL handoff
-/// page whether it is powered, under the handoff lock (stock g16/hw.rs:1155-1159).
+/// Where the G16G Classic 27.2 firmware records on the PPL handoff page whether the GPU is
+/// powered, under the handoff lock (stock g16/hw.rs:1155-1159).
 pub(crate) const CLASSIC_HANDOFF_POWERED: usize = 0x648;
+
+/// How the host keeps the GPU powered across an access to a register that takes an SError
+/// while the GPU is powered off.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PoweredAccess {
+    /// The firmware keeps the GPU powered while it runs: access directly.
+    Direct,
+    /// The firmware changes GPU power only under the PPL handoff lock and records it in the
+    /// handoff byte at this offset: access under the lock while the byte is non-zero.
+    HandoffByte(usize),
+    /// The firmware gates the GPU through PMGR automatic PM and publishes no handoff byte:
+    /// access only while the always-on pstate word is non-zero, with automatic PM held off
+    /// across a second look at it and the access (stock g16/boot.rs `while_powered`).
+    AutoPmHold,
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UatMode {
@@ -132,6 +149,7 @@ pub(crate) enum ClassicWireAbi {
     None,
     G15,
     G16,
+    Tier3,
 }
 
 /// SGX SRAM slice saved before stopping firmware and partially restored on wake.
@@ -237,6 +255,10 @@ pub(crate) struct ClassicHandoff {
 pub(crate) struct ClassicLayout {
     pub(crate) root_version: u64,
     pub(crate) handoff: Option<ClassicHandoff>,
+    /// Where on the PPL handoff page a firmware that powers the GPU off while idle records
+    /// whether it is powered; `None` where it publishes no such byte (stock g16/hw.rs
+    /// `FwLayout::powered`).
+    pub(crate) handoff_powered: Option<usize>,
     /// Whether Classic TX channels use the 8-byte inline ring-header layout (`TxLayout::RingHeader`:
     /// completion at +0x08, 8-byte submit ring header, `RTKIT_DB_DEVCTL_27_2`/`RTKIT_DB_G15S_RECV`).
     /// Single-cluster Classic GPUs (`T8122` G15G and `T8132` G16G) use `TxLayout::StateBlock`.
@@ -293,6 +315,7 @@ pub(crate) struct ClassicLayout {
 pub(crate) static CLASSIC_LAYOUT_G16G: ClassicLayout = ClassicLayout {
     root_version: crate::abi::ROOT_VER_CLASSIC_G16G_27_2,
     handoff: None,
+    handoff_powered: Some(CLASSIC_HANDOFF_POWERED),
     tx_ring_header: false,
     main_core_slots: None,
     voltage_lanes: 1,
@@ -322,7 +345,9 @@ pub(crate) static CLASSIC_LAYOUT_G16G: ClassicLayout = ClassicLayout {
 /// G15G (T8122 / M3, single cluster) 27.2 (`26B123`) Classic layout: G15 wire ABI
 /// (`V26B123G15S`) with single-cluster `StateBlock` TX transport (`tx_ring_header = false`),
 /// `apple,m3-handoff-version` v2 handoff validation (`g16/hw.rs::t8122`), single-cluster MAIN
-/// core-slots (`None`), and J613-measured mesh workgroup bound (128).
+/// core-slots (`None`), and J613-measured mesh workgroup bound (128). The firmware gates the GPU
+/// through PMGR automatic PM while idle, but its 16 KiB handoff page holds no powered byte: it
+/// reads the same with the GPU on and off (linux#4065).
 pub(crate) static CLASSIC_LAYOUT_G15G: ClassicLayout = ClassicLayout {
     root_version: crate::abi::ROOT_VER_CLASSIC_G15_27_2,
     handoff: Some(ClassicHandoff {
@@ -331,6 +356,7 @@ pub(crate) static CLASSIC_LAYOUT_G15G: ClassicLayout = ClassicLayout {
         compat: [27, 2],
         seg_flags: [0x1, 0x10, 0x0],
     }),
+    handoff_powered: None,
     tx_ring_header: false,
     main_core_slots: None,
     voltage_lanes: 1,
@@ -360,6 +386,7 @@ pub(crate) static CLASSIC_LAYOUT_G15G: ClassicLayout = ClassicLayout {
 pub(crate) static CLASSIC_LAYOUT_G15S: ClassicLayout = ClassicLayout {
     root_version: crate::abi::ROOT_VER_CLASSIC_G15_27_2,
     handoff: None,
+    handoff_powered: None,
     tx_ring_header: true,
     main_core_slots: Some(20),
     voltage_lanes: 1,
@@ -398,6 +425,7 @@ pub(crate) static CLASSIC_LAYOUT_G15C: ClassicLayout = ClassicLayout {
         compat: [27, 2],
         seg_flags: [0x1, 0x10, 0x0],
     }),
+    handoff_powered: None,
     tx_ring_header: true,
     main_core_slots: Some(40),
     voltage_lanes: 4,
@@ -478,6 +506,8 @@ pub(crate) struct ChipSpec {
     pub(crate) vm_start: u64,
     pub(crate) vm_end: u64,
     pub(crate) vm_kernel_min_size: u64,
+    pub(crate) uat_ias_bits: u32,
+    pub(crate) uat_oas_bits: u32,
     pub(crate) ttb1_base: u64,
     pub(crate) fw_host_va_base: u64,
     pub(crate) sparse_ro_offset: u64,
@@ -659,9 +689,9 @@ pub(crate) struct M5Board {
     /// Optional row indices selecting the main performance table from a loader-filled DT table
     /// containing multiple tables (e.g. J700's 16-row table A + B -> 11 table-A rows).
     pub(crate) loader_rows: Option<&'static [usize]>,
-    /// Minimum SRAM voltage (mV) applied when loader DT OPPs omit or zero `opp-microvolt-sram`.
-    pub(crate) loader_sram_floor_mv: u32,
-    /// Whether the board refuses to start without valid boot-loader DT voltages.
+    /// Whether the GPU starts only on voltages the boot loader read from this machine (stock
+    /// `Board::loader_required`): the board's own tables then only check them, and a board
+    /// voltage may lie [`LOADER_REQUIRED_SLACK_MV`] from them.
     pub(crate) loader_required: bool,
     /// Whether the board uses the G17P common 26B123 policy/Region-C InitData graph (J700 27.2)
     /// rather than the M5 policy/Region-C templates.
@@ -799,7 +829,6 @@ pub(crate) static M5_J714: M5Board = M5Board {
      * (stock initdata.rs:2990-2992). */
     compute_channels: 3,
     loader_rows: None,
-    loader_sram_floor_mv: 720,
     loader_required: false,
     common26_graph: false,
     aon_ptd: true,
@@ -904,7 +933,6 @@ pub(crate) static M5_J716C: M5Board = M5Board {
     /* One (stock initdata.rs:3029). */
     compute_channels: 1,
     loader_rows: None,
-    loader_sram_floor_mv: 720,
     loader_required: false,
     common26_graph: false,
     aon_ptd: true,
@@ -1077,7 +1105,6 @@ pub(crate) static M5_J775D: M5Board = M5Board {
     /* One (stock initdata.rs:3080). */
     compute_channels: 1,
     loader_rows: None,
-    loader_sram_floor_mv: 720,
     loader_required: false,
     common26_graph: false,
     aon_ptd: true,
@@ -1091,8 +1118,8 @@ pub(crate) const J700_STATE_MHZ: [u32; 14] = [
     0, 338, 492, 618, 796, 928, 1056, 1170, 1278, 1338, 1470, 1470, 1470, 1470,
 ];
 
-/// J700 ADT table-A perf-states (MHz, core mV, SRAM mV), used to validate boot-loader DT voltages
-/// (stock `J700_GPU_PERF_STATES`).
+/// J700 ADT table-A perf-states (MHz, core mV, SRAM mV) (stock `J700_GPU_PERF_STATES`). They only
+/// check the boot loader's DT voltages: 26B123 runs on the machine's own voltages or not at all.
 #[rustfmt::skip]
 static J700_GPU_PERF_STATES: [M5PerfState; 14] = one_table([
     (0, 125, 765), (338, 605, 765), (492, 630, 765), (618, 650, 765),
@@ -1169,7 +1196,6 @@ pub(crate) static M5_J700_26B123: M5Board = M5Board {
     compute_channels: 1,
     perf_state_count: 10,
     loader_rows: Some(&J700_LOADER_ROWS),
-    loader_sram_floor_mv: 765,
     loader_required: true,
     common26_graph: true,
     aon_ptd: false,
@@ -1298,7 +1324,6 @@ pub(crate) static M5_J813: M5Board = M5Board {
     rel_power: Some(&J813_RELATIVE_POWER),
     compute_channels: 1,
     loader_rows: None,
-    loader_sram_floor_mv: 720,
     loader_required: false,
     common26_graph: false,
     aon_ptd: true,
@@ -1444,7 +1469,6 @@ pub(crate) static M5_J873: M5Board = M5Board {
     rel_power: Some(&J873_RELATIVE_POWER),
     compute_channels: 1,
     loader_rows: None,
-    loader_sram_floor_mv: 720,
     loader_required: false,
     common26_graph: false,
     aon_ptd: true,
@@ -1584,6 +1608,31 @@ impl ChipSpec {
         (self.last_user_asid - self.first_user_asid + 1) as usize
     }
 
+    /// Number of L1 page-table entries (`1 << (uat_ias_bits - L1_SHIFT)`):
+    /// 8 on 39-bit IAS parts (G13/G14), 64 on 42-bit IAS parts (G15+).
+    #[inline]
+    pub(crate) const fn uat_l1_entries(&self) -> usize {
+        1usize << (self.uat_ias_bits - crate::uat::L1_SHIFT)
+    }
+
+    /// Physical address mask for UAT descriptors (`(1 << uat_oas_bits) - PAGE_SIZE`).
+    #[inline]
+    pub(crate) const fn uat_pa_mask(&self) -> u64 {
+        (1u64 << self.uat_oas_bits) - (PAGE_SIZE as u64)
+    }
+
+    /// Firmware MMIO register-map aperture base VA inside TTB1.
+    #[inline]
+    pub(crate) const fn fw_mmio_aperture_va(&self) -> u64 {
+        self.ttb1_base + (crate::initdata::FW_MMIO_APERTURE_42BIT - TTB1_BASE_42BIT)
+    }
+
+    /// Firmware scratch SRAM base VA inside TTB1.
+    #[inline]
+    pub(crate) const fn fw_scratch_va(&self) -> u64 {
+        self.ttb1_base + (crate::initdata::FW_SCRATCH_VA_42BIT - TTB1_BASE_42BIT)
+    }
+
     #[inline]
     pub(crate) const fn has_flag(&self, f: u32) -> bool {
         (self.flags & f) != 0
@@ -1591,7 +1640,30 @@ impl ChipSpec {
 
     #[inline]
     pub(crate) const fn is_classic(&self) -> bool {
-        self.sched_tier == uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_CLASSIC
+        matches!(self.classic_abi, ClassicWireAbi::G15 | ClassicWireAbi::G16)
+    }
+
+    #[inline]
+    pub(crate) const fn is_tier3(&self) -> bool {
+        matches!(self.classic_abi, ClassicWireAbi::Tier3)
+    }
+
+    /// User ASIDs share kernel TTB1 with published roots. Tier 3 also needs it
+    /// for the Parameter Manager to reach the kernel GPU page and block lists.
+    #[inline]
+    pub(crate) const fn shares_kernel_ttb1(&self) -> bool {
+        matches!(self.uat_mode, UatMode::PublishedRoots) || self.is_tier3()
+    }
+
+    #[inline]
+    pub(crate) const fn is_classic_or_tier3(&self) -> bool {
+        self.is_classic() || self.is_tier3()
+    }
+
+    /// Idle reclaim needs a drain check for every engine using the VM.
+    #[inline]
+    pub(crate) const fn private_heap(&self) -> bool {
+        self.is_classic_or_tier3() || matches!(self.cmd_abi, CmdAbi::SksmHal200 | CmdAbi::SksmHal300)
     }
 
     #[inline]
@@ -1613,6 +1685,24 @@ impl ChipSpec {
     #[inline]
     pub(crate) const fn is_multicluster_host_block(&self) -> bool {
         matches!(self.host_block, HostBlockMode::MultiCluster3)
+    }
+
+    /// Whether the boot power policy lets the firmware power the GPU off while idle.
+    #[inline]
+    pub(crate) const fn idle_power_off(&self) -> bool {
+        self.is_classic() && self.has_flag(CHIP_F_IDLE_POWER_OFF)
+    }
+
+    /// How the host keeps the GPU powered across a register access that faults while it is off.
+    #[inline]
+    pub(crate) const fn powered_access(&self) -> PoweredAccess {
+        if !self.idle_power_off() {
+            return PoweredAccess::Direct;
+        }
+        match self.classic_layout().handoff_powered {
+            Some(offset) => PoweredAccess::HandoffByte(offset),
+            None => PoweredAccess::AutoPmHold,
+        }
     }
 
     #[inline]
@@ -1732,7 +1822,7 @@ impl ChipSpec {
     /// M5 boards that do so in stock (`M5Board::firmware_cross_waits`;
     /// g17/runtime/backend.rs:181-186).
     pub(crate) fn firmware_cross_waits(&self) -> bool {
-        if self.is_classic() {
+        if self.is_classic_or_tier3() {
             return false;
         }
         self.m5.is_none_or(|board| board.firmware_cross_waits)
@@ -2390,6 +2480,8 @@ const fn classic_42(
         vm_start: VM_START_DEFAULT,
         vm_end: VM_END_42BIT,
         vm_kernel_min_size: VM_KERNEL_MIN_DEFAULT,
+        uat_ias_bits: 42,
+        uat_oas_bits: 42,
         ttb1_base: TTB1_BASE_42BIT,
         fw_host_va_base: HOST_VA_42BIT,
         sparse_ro_offset: 0,
@@ -2459,6 +2551,8 @@ const fn sksm_spec(
         vm_start: VM_START_DEFAULT,
         vm_end: VM_END_42BIT,
         vm_kernel_min_size: VM_KERNEL_MIN_DEFAULT,
+        uat_ias_bits: 42,
+        uat_oas_bits: 42,
         ttb1_base: TTB1_BASE_42BIT,
         fw_host_va_base: HOST_VA_42BIT,
         sparse_ro_offset: sparse_ro,
@@ -2468,6 +2562,74 @@ const fn sksm_spec(
         aon_ptd_records,
         classic: None,
         m5,
+    }
+}
+
+static MMIO_PROFILE_TIER3_EMPTY: MmioProfile = MmioProfile {
+    windows: &[],
+    max_slots: 60,
+    force_rw_pte: false,
+    empty_rw_mask: 0,
+};
+
+/// A Tier 3 (G13/G14, firmware 27.2) part: 39-bit IAS UAT with a 40-bit (single-die) or
+/// 42-bit (Pro/Max) OAS, the PPL handoff, and the v27_2 register map (`v27_2_hw`) in place of
+/// an `MmioProfile`. Its firmware is driven by the Tier 3 runtime (`v27_2_rt`), not the Classic
+/// or SKSM paths; it shares only the Classic command decoder limits (`CmdAbi::Classic`).
+const fn tier3_39(
+    name: &'static str,
+    chip_id: u32,
+    gpu_gen: u32,
+    variant: char,
+    uat_oas_bits: u32,
+    default_sgx_phys: u64,
+) -> ChipSpec {
+    ChipSpec {
+        name,
+        chip_id,
+        gpu_gen,
+        gpu_variant: variant as u32,
+        hal_gen: 100,
+        sched_tier: TIER_CLASSIC,
+        uat_mode: UatMode::PplHandoff,
+        cmd_abi: CmdAbi::Classic,
+        rt_tier: crate::rt::Tier::None,
+        classic_abi: ClassicWireAbi::Tier3,
+        host_block: HostBlockMode::None,
+        sleep_stop: SleepStop::Commit,
+        sleep_sram: None,
+        flags: CHIP_F_CLEAN_TABLES
+            | CHIP_F_TA_TICKS
+            | CHIP_F_RENDER_ATTACHMENTS
+            | CHIP_F_NO_VERTEX_CLUSTERING
+            | CHIP_F_PPL_MAGIC_V3
+            | CHIP_F_CLASSIC_PM
+            | CHIP_F_ADT_OPPS,
+        feed_floor_pct: 100,
+        gpu_bound_rx_util_min: None,
+        klpt_prealloc_l2: &[],
+        handoff_init_slot: 0,
+        handoff_init_unk2: 0,
+        first_user_asid: 1,
+        last_user_asid: 63,
+        max_tile_buffer_bytes: 32768,
+        max_mesh_workgroups: 0,
+        vm_compute_pipes: 1,
+        max_power_budget: 0,
+        vm_start: VM_START_DEFAULT,
+        vm_end: VM_END_39BIT,
+        vm_kernel_min_size: VM_KERNEL_MIN_DEFAULT,
+        uat_ias_bits: 39,
+        uat_oas_bits,
+        ttb1_base: TTB1_BASE_39BIT,
+        fw_host_va_base: HOST_VA_39BIT,
+        sparse_ro_offset: 0,
+        secondary_root_offset: 0,
+        default_sgx_phys,
+        mmio: &MMIO_PROFILE_TIER3_EMPTY,
+        aon_ptd_records: &AON_PTD_EMPTY,
+        classic: None,
+        m5: None,
     }
 }
 
@@ -2487,7 +2649,15 @@ const CHIP_F_M5_COMMON: u32 = CHIP_F_DUAL_ASC
     | CHIP_F_RENDER_ATTACHMENTS
     | CHIP_F_NONZERO_ASID_GEN;
 
-pub(crate) static CHIPS: [ChipSpec; 16] = [
+pub(crate) static CHIPS: [ChipSpec; 24] = [
+    tier3_39("Apple G13G (M1)", 0x8103, 13, 'G', 40, 0x02_0400_0000),
+    tier3_39("Apple G13S (M1 Pro)", 0x6000, 13, 'S', 42, 0x04_0400_0000),
+    tier3_39("Apple G13C (M1 Max)", 0x6001, 13, 'C', 42, 0x04_0400_0000),
+    tier3_39("Apple G13D (M1 Ultra)", 0x6002, 13, 'D', 42, 0x04_0400_0000),
+    tier3_39("Apple G14G (M2)", 0x8112, 14, 'G', 40, 0x02_0400_0000),
+    tier3_39("Apple G14S (M2 Pro)", 0x6020, 14, 'S', 42, 0x04_0400_0000),
+    tier3_39("Apple G14C (M2 Max)", 0x6021, 14, 'C', 42, 0x04_0400_0000),
+    tier3_39("Apple G14D (M2 Ultra)", 0x6022, 14, 'D', 42, 0x04_0400_0000),
     classic_42(
         "Apple G15G (M3)",
         0x8122,
@@ -2498,7 +2668,7 @@ pub(crate) static CHIPS: [ChipSpec; 16] = [
         HostBlockMode::Standard13,
         /* Stock TILE_BUFFER_32K (g16/hw.rs:860). */
         32768,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_SOFT_FAULTS_DEFAULT,
+        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_SOFT_FAULTS_DEFAULT | CHIP_F_IDLE_POWER_OFF,
         CLASSIC_VM_COMPUTE_PIPES as u8,
         0x02_9000_0000,
         &MMIO_PROFILE_G15G,
@@ -2915,14 +3085,15 @@ const _: () = {
         assert!(c.feed_floor_pct == if g17p_hal200 { 50 } else { 100 });
         assert!(matches!(c.gpu_bound_rx_util_min, Some(256)) == g17p_hal200);
         assert!(c.gpu_bound_rx_util_min.is_none() == !g17p_hal200);
+        assert!(!c.is_tier3() || c.uat_ias_bits == 39);
         i += 1;
     }
     assert!(CHIPS[T8142_J813_IDX].chip_id == 0x8142 && CHIPS[T8142_J813_IDX].max_power_budget == 24_240);
     assert!(CHIPS[T8142_J704_IDX].chip_id == 0x8142 && CHIPS[T8142_J704_IDX].max_power_budget == J704_MAX_POWER_MW);
 };
 
-const T8142_J813_IDX: usize = 13;
-const T8142_J704_IDX: usize = 14;
+const T8142_J813_IDX: usize = 21;
+const T8142_J704_IDX: usize = 22;
 
 /// The first spec with `chip_id`: for 0x6050 the M5 Pro's, which [`select_t6050`] refines;
 /// for 0x8140 the 26.6.2 HAL200 spec, which [`select_sksm_for_fw`] refines when booted on 27.2+.
@@ -2974,8 +3145,12 @@ pub(crate) fn select_t6050(id_version: u32, id_counts: u32) -> Option<&'static C
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct Topology {
     pub(crate) gpu_revision: u32,
+    pub(crate) gpu_rev_id: u32,
     pub(crate) id_version_raw: u32,
     pub(crate) id_counts_raw: u32,
+    pub(crate) id_unk18_raw: u32,
+    pub(crate) id_clusters_raw: u32,
+    pub(crate) core_mask_wide: u128,
     pub(crate) num_dies: u32,
     pub(crate) num_clusters_total: u32,
     pub(crate) num_cores_per_cluster: u32,
@@ -2997,8 +3172,12 @@ impl Topology {
     ) -> Self {
         let mut t = Self {
             gpu_revision: 0,
+            gpu_rev_id: 3,
             id_version_raw: 0,
             id_counts_raw: 0,
+            id_unk18_raw: 0,
+            id_clusters_raw: 0,
+            core_mask_wide: 0,
             num_dies: 1,
             num_clusters_total: 1,
             num_cores_per_cluster: 8,
@@ -3020,33 +3199,66 @@ impl Topology {
             };
             let id_ver = rd(regs::SGX_ID_VERSION);
             let counts = rd(regs::SGX_ID_COUNTS_1);
+            /* Only Tier 3 (G13/G14) reads these extra ID words; G15+ keeps its register reads. */
+            let tier3 = spec.is_tier3();
+            let id_unk18 = if tier3 { rd(regs::SGX_ID_UNK18) } else { 0 };
+            let id_clusters = if tier3 { rd(regs::SGX_ID_CLUSTERS) } else { 0 };
+            let family = (id_ver >> 24) & 0xff;
             let cores_per_cl = counts & 0xff;
-            let cl_per_die = (counts >> 8) & 0xff;
-            let dies = (counts >> 16) & 0xf;
 
             t.id_version_raw = id_ver;
             t.id_counts_raw = counts;
+            t.id_unk18_raw = id_unk18;
+            t.id_clusters_raw = id_clusters;
             t.gpu_revision = (id_ver >> 8) & 0xff;
+            t.gpu_rev_id = match t.gpu_revision {
+                0x00 => 1,
+                0x01 => 2,
+                0x10 => 3,
+                0x11 => 4,
+                0x20 => 5,
+                0x21 => 6,
+                _ => 3,
+            };
 
             if cores_per_cl != 0 {
                 t.num_cores_per_cluster = cores_per_cl;
             }
-            if dies != 0 {
-                t.num_dies = dies.clamp(1, MAX_DIES);
-            }
-            if cl_per_die != 0 {
-                t.num_clusters_total = (cl_per_die * t.num_dies).clamp(1, MAX_CLUSTERS as u32);
-            }
-
-            let total_slots = t.num_clusters_total * t.num_cores_per_cluster;
             let mut raw = [0u32; 3];
-            raw[0] = rd(regs::SGX_CORE_MASK_G14X_0);
-            if total_slots > 32 {
-                raw[1] = rd(regs::SGX_CORE_MASK_G14X_1);
+            if tier3 && matches!(family, 4 | 5) {
+                /* G13 and G14G store core masks at 0xd01500/0xd01514 and cluster count in
+                 * SGX_ID_CLUSTERS[19:12]. */
+                t.num_dies = crate::v27_2_root::lookup_v27_2_soc(spec.chip_id)
+                    .map_or(1, |s| s.num_dies)
+                    .clamp(1, MAX_DIES);
+                let clusters = (id_clusters >> 12) & 0xff;
+                if clusters != 0 {
+                    t.num_clusters_total = clusters.clamp(1, MAX_CLUSTERS as u32);
+                }
+                raw[0] = rd(regs::SGX_CORE_MASK_0);
+                raw[1] = rd(regs::SGX_CORE_MASK_1);
+            } else {
+                let cl_per_die = (counts >> 8) & 0xff;
+                let dies = (counts >> 16) & 0xf;
+                if dies != 0 {
+                    t.num_dies = dies.clamp(1, MAX_DIES);
+                }
+                if cl_per_die != 0 {
+                    t.num_clusters_total =
+                        (cl_per_die * t.num_dies).clamp(1, MAX_CLUSTERS as u32);
+                }
+                let total_slots = t.num_clusters_total * t.num_cores_per_cluster;
+                raw[0] = rd(regs::SGX_CORE_MASK_G14X_0);
+                if total_slots > 32 {
+                    raw[1] = rd(regs::SGX_CORE_MASK_G14X_1);
+                }
+                if total_slots > 64 {
+                    raw[2] = rd(regs::SGX_CORE_MASK_G14X_2);
+                }
             }
-            if total_slots > 64 {
-                raw[2] = rd(regs::SGX_CORE_MASK_G14X_2);
-            }
+            t.core_mask_wide = u128::from(raw[0])
+                | (u128::from(raw[1]) << 32)
+                | (u128::from(raw[2]) << 64);
             if raw[0] != 0 || raw[1] != 0 || raw[2] != 0 {
                 unpack_core_masks(&mut t, spec.gpu_gen, &raw);
             }
@@ -3064,9 +3276,7 @@ impl Topology {
 
         let ram = shim::sys_ram_bytes();
         t.total_system_ram = if ram != 0 { ram } else { 16u64 << 30 };
-        /* What userspace may hold that is never reclaimed, which with no idle reclaim is every
-         * user object: stock's shares of RAM, per device and per client, as its GET_PARAMS
-         * exports them for such VMs (`exported_limits`, memacct.rs:306-325). */
+        /* Fixed pins retain separate limits even when private shmem can be reclaimed. */
         t.memory_limit = crate::gem::pct_of(t.total_system_ram, crate::gem::UNRECLAIMABLE_PCT);
         t.client_memory_limit =
             crate::gem::pct_of(t.total_system_ram, crate::gem::CLIENT_UNRECLAIMABLE_PCT);
@@ -3430,9 +3640,13 @@ pub(crate) enum LoaderOppError {
 /// How far a loader voltage may lie from the board's table (stock `LOADER_VOLTAGE_SLACK_MV`).
 const LOADER_VOLTAGE_SLACK_MV: u32 = 50;
 
-fn loader_mv(uv: u32, board_mv: u32) -> Option<u32> {
+/// The same on a board that starts only on the loader's voltages, where a refusal costs the GPU
+/// (stock `LOADER_REQUIRED_SLACK_MV`): the J700 measured is already 45 mV from its board's table.
+const LOADER_REQUIRED_SLACK_MV: u32 = 100;
+
+fn loader_mv(uv: u32, board_mv: u32, slack_mv: u32) -> Option<u32> {
     let mv = uv / 1000;
-    (uv % 1000 == 0 && mv != 0 && mv.abs_diff(board_mv) <= LOADER_VOLTAGE_SLACK_MV).then_some(mv)
+    (uv % 1000 == 0 && mv != 0 && mv.abs_diff(board_mv) <= slack_mv).then_some(mv)
 }
 
 /// One operating-point table the loader filled, in DT order (stock `LoaderOpp`): per state its
@@ -3518,6 +3732,11 @@ impl M5PerfRows {
         let mut rows = *table;
         let main_n = main.states()?;
         let used = (board.perf_state_count as usize + 1).min(rows.len());
+        let slack = if board.loader_required {
+            LOADER_REQUIRED_SLACK_MV
+        } else {
+            LOADER_VOLTAGE_SLACK_MV
+        };
         if let Some(pick) = board.loader_rows {
             if pick.is_empty() || pick.len() > rows.len() {
                 return Err(LoaderOppError::Shape);
@@ -3527,29 +3746,21 @@ impl M5PerfRows {
                     return Err(LoaderOppError::Shape);
                 }
                 let row = &mut rows[state];
-                if main.cells[src] as usize != board.perf_tables {
-                    return Err(LoaderOppError::Shape);
-                }
-                let sc = main.sram_cells[src] as usize;
-                if sc != 0 && sc != board.perf_tables {
+                /* One core and one SRAM cell a voltage table: the loader fills both from this
+                 * machine's ADT, and an SRAM cell it left at zero fails as a voltage. */
+                if main.cells[src] as usize != board.perf_tables
+                    || main.sram_cells[src] as usize != board.perf_tables
+                {
                     return Err(LoaderOppError::Shape);
                 }
                 if main.hz[src] != u64::from(row.0) * 1_000_000 {
                     return Err(LoaderOppError::State(state));
                 }
                 for t in 0..board.perf_tables {
-                    let core = loader_mv(main.core_uv[src][t], row.1[t])
+                    let core = loader_mv(main.core_uv[src][t], row.1[t], slack)
                         .ok_or(LoaderOppError::Voltage(state))?;
-                    let sram_raw = if sc > t { main.sram_uv[src][t] } else { 0 };
-                    let sram = if sram_raw >= 100_000 {
-                        loader_mv(sram_raw, row.2[t]).ok_or(LoaderOppError::Voltage(state))?
-                    } else {
-                        let floor_sram = core.max(board.loader_sram_floor_mv);
-                        if floor_sram.abs_diff(row.2[t]) > LOADER_VOLTAGE_SLACK_MV {
-                            return Err(LoaderOppError::Voltage(state));
-                        }
-                        floor_sram
-                    };
+                    let sram = loader_mv(main.sram_uv[src][t], row.2[t], slack)
+                        .ok_or(LoaderOppError::Voltage(state))?;
                     row.1[t] = core;
                     row.2[t] = sram;
                 }
@@ -3573,9 +3784,9 @@ impl M5PerfRows {
                     return Err(LoaderOppError::State(state));
                 }
                 for t in 0..board.perf_tables {
-                    row.1[t] = loader_mv(main.core_uv[state][t], row.1[t])
+                    row.1[t] = loader_mv(main.core_uv[state][t], row.1[t], slack)
                         .ok_or(LoaderOppError::Voltage(state))?;
-                    row.2[t] = loader_mv(main.sram_uv[state][t], row.2[t])
+                    row.2[t] = loader_mv(main.sram_uv[state][t], row.2[t], slack)
                         .ok_or(LoaderOppError::Voltage(state))?;
                 }
             }
@@ -3609,12 +3820,12 @@ impl M5PerfRows {
                 return Err(LoaderOppError::State(state));
             }
             for lane in 0..lanes {
-                let core = loader_mv(opps.core_uv[state][lane], row.1[lane])
+                let core = loader_mv(opps.core_uv[state][lane], row.1[lane], slack)
                     .ok_or(LoaderOppError::Voltage(state))?;
                 /* The SRAM rule the board tables follow: the floor, or the core voltage above
                  * it. A floor far from the board's (zero, or misread) shows in the result. */
                 let sram = core.max(floor);
-                if sram.abs_diff(row.2[lane]) > LOADER_VOLTAGE_SLACK_MV {
+                if sram.abs_diff(row.2[lane]) > slack {
                     return Err(LoaderOppError::Voltage(state));
                 }
                 row.1[lane] = core;

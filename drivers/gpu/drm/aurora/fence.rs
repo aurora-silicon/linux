@@ -161,6 +161,10 @@ pub(crate) enum FwTimes {
     M5Render(*const u64),
     ClassicCompute(*const u8),
     ClassicRender(*const u8),
+    /// Tier 3 WC timestamp pointers read in hardirq on retirement: compute `[start, end]`, or
+    /// `(ta [start, end], fs [start, end])`.
+    Tier3Compute(*const u8),
+    Tier3Render(*const u8, *const u8),
 }
 
 impl FwTimes {
@@ -168,14 +172,15 @@ impl FwTimes {
         let stage_ok = |s: u64, e: u64| s != 0 && e >= s;
         match self {
             Self::None => [false, false],
-            Self::M5Compute(_) | Self::G17pCompute(_) | Self::ClassicCompute(_) => {
-                [stage_ok(t[0], t[1]), false]
-            }
+            Self::M5Compute(_)
+            | Self::G17pCompute(_)
+            | Self::ClassicCompute(_)
+            | Self::Tier3Compute(_) => [stage_ok(t[0], t[1]), false],
             Self::G17pRender(_) => {
                 let ok = stage_ok(t[0], t[1]) && stage_ok(t[2], t[3]);
                 [ok, ok]
             }
-            Self::M5Render(_) | Self::ClassicRender(_) => {
+            Self::M5Render(_) | Self::ClassicRender(_) | Self::Tier3Render(_, _) => {
                 [stage_ok(t[0], t[1]), stage_ok(t[2], t[3])]
             }
         }
@@ -183,9 +188,13 @@ impl FwTimes {
 
     fn valid(self, t: &[u64; 4]) -> bool {
         match (self, self.stages(t)) {
-            (Self::M5Compute(_) | Self::G17pCompute(_) | Self::ClassicCompute(_), [first, _]) => {
-                first
-            }
+            (
+                Self::M5Compute(_)
+                | Self::G17pCompute(_)
+                | Self::ClassicCompute(_)
+                | Self::Tier3Compute(_),
+                [first, _],
+            ) => first,
             (_, [first, fragment]) => first && fragment,
         }
     }
@@ -217,25 +226,48 @@ impl FwTimes {
         let stage_ok = |s: u64, e: u64| s != 0 && e >= s;
         match self {
             Self::None | Self::M5Compute(_) => false,
-            Self::G17pCompute(_) | Self::ClassicCompute(_) => stage_ok(t[0], t[1]),
+            Self::G17pCompute(_) | Self::ClassicCompute(_) | Self::Tier3Compute(_) => {
+                stage_ok(t[0], t[1])
+            }
             _ => stage_ok(t[2], t[3]),
         }
     }
 
     fn words(self) -> Option<[u64; 4]> {
+        let read_pair = |p: *const u8| -> [u64; 2] {
+            let mut out = [0u64; 2];
+            for (v, o) in out.iter_mut().zip([0usize, 8]) {
+                // SAFETY: `p` covers the 16-byte WC stamp pair while the command can retire.
+                let (lo, hi) = unsafe {
+                    (
+                        core::ptr::read_volatile(p.add(o).cast::<u32>()),
+                        core::ptr::read_volatile(p.add(o + 4).cast::<u32>()),
+                    )
+                };
+                *v = u64::from(u32::from_le(lo)) | (u64::from(u32::from_le(hi)) << 32);
+            }
+            out
+        };
         let (p, offs, cached): (*const u8, &[usize], bool) = match self {
             Self::None => return None,
             Self::M5Compute([start, end]) | Self::G17pCompute([start, end]) => {
                 return Some([start, end, 0, 0]);
             }
+            Self::Tier3Render(ta, fs) => {
+                shim::dsb_ld();
+                let [t0, t1] = read_pair(ta);
+                let [f0, f1] = read_pair(fs);
+                return Some([t0, t1, f0, f1]);
+            }
             Self::G17pRender(p) => (p.cast(), &[0, 8], false),
             Self::M5Render(p) => (p.cast(), &[0, 8, 0x10, 0x18], false),
             Self::ClassicCompute(p) => (p, &[0, 8], true),
             Self::ClassicRender(p) => (p, &[0, 8, 0x20, 0x28], false),
+            Self::Tier3Compute(p) => (p, &[0, 8], false),
         };
         if cached {
             shim::flush_inval_range(p, offs[offs.len() - 1] + 8);
-        } else if matches!(self, Self::ClassicRender(_)) {
+        } else if matches!(self, Self::ClassicRender(_) | Self::Tier3Compute(_)) {
             shim::dsb_ld();
         } else {
             core::sync::atomic::fence(Ordering::Acquire);
@@ -745,7 +777,7 @@ impl StampSlotInner {
 
 const LATE_KICKS: usize = 16;
 
-const fn stamp_covers(raw: u32, published: u64) -> bool {
+pub(crate) const fn stamp_covers(raw: u32, published: u64) -> bool {
     let delta = raw.wrapping_sub((published as u32) << 8);
     delta & 0xff == 0 && delta < 0x8000_0000
 }
@@ -1418,6 +1450,12 @@ impl StampSlot {
         g.head.wrapping_sub(g.tail)
     }
 
+    /// Pending count and last issued and retired stamps at the same instant.
+    pub(crate) fn flight_snapshot(&self) -> (usize, u64, u64) {
+        let g = self.inner.lock();
+        (g.head.wrapping_sub(g.tail), g.next_stamp, g.retired_stamp)
+    }
+
     pub(crate) fn progress_since(&self) -> Option<u64> {
         let g = self.inner.lock();
         let since = self.progress_ns.load(Ordering::Relaxed);
@@ -1754,6 +1792,28 @@ impl StampSlot {
         &self, hw_stamp: u64, gpu_ts: u64, mut on_pass: impl FnMut(u64, u64),
     ) -> u32 {
         self.retire_to(Some(hw_stamp), gpu_ts, &mut on_pass)
+    }
+
+    /// Mark the matching in-flight stamp entry failed without retiring it early, so callers
+    /// that wait for firmware queue retirement (`retired_cursor`) still deliver `err` on the
+    /// fence once hardware retires the slot.
+    pub(crate) fn mark_entry_failed(&self, hw_stamp: u64, err: Error) -> bool {
+        let mut g = self.inner.lock();
+        let delta = (hw_stamp as u32).wrapping_sub(g.retired_stamp as u32) & 0x00ff_ffff;
+        if delta == 0 || delta >= 0x0080_0000 {
+            return false;
+        }
+        let target = g.retired_stamp.wrapping_add(u64::from(delta));
+        let mut i = g.tail;
+        while i != g.head {
+            let idx = i & STAMP_RING_MASK;
+            if g.ring[idx].stamp_value == target {
+                g.ring[idx].failed = Some(err);
+                return true;
+            }
+            i = i.wrapping_add(1);
+        }
+        false
     }
 
     pub(crate) fn fail_entry(&self, hw_stamp: u64, err: Error) -> bool {
