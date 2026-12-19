@@ -37,6 +37,16 @@ struct xe_tlb_inval_ops {
 	int (*ggtt)(struct xe_tlb_inval *tlb_inval, u32 seqno);
 
 	/**
+	 * @engines: Invalidate GT engine TLBs
+	 * @tlb_inval: TLB invalidation client
+	 * @seqno: Seqno of TLB invalidation
+	 *
+	 * Return 0 on success, -ECANCELED if backend is mid-reset, error on
+	 * failure
+	 */
+	int (*engines)(struct xe_tlb_inval *tlb_inval, u32 seqno);
+
+	/**
 	 * @ppgtt: Invalidate per-process translation TLBs
 	 * @tlb_inval: TLB invalidation client
 	 * @seqno: Seqno of TLB invalidation
