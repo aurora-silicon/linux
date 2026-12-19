@@ -45,6 +45,14 @@ const M5_TAIL_SLICES: [(usize, u64); 5] =
     [(2, 0), (4, 0x4000), (5, 0x8000), (6, 0xc000), (7, 0x1_0000)];
 /// Bytes of the M5 slices after the segment tile maps.
 const M5_TAIL_BYTES: u64 = 0x4_0000;
+/// T6041 26B123: where the clustering metadata (`gtp[4..8]`) starts in the tail, and the bytes
+/// from there to the tail's end, one render's zeroed copy of it (`SksmTargets::render_meta`).
+const META_TAIL_OFF: u64 = M5_TAIL_SLICES[1].1;
+pub(crate) const META_SLOT_BYTES: u64 = M5_TAIL_BYTES - META_TAIL_OFF;
+const _: () = {
+    assert!(M5_TAIL_SLICES[1].0 == 4);
+    assert!(META_SLOT_BYTES % PAGE_SIZE as u64 == 0);
+};
 
 /// Grown records and TPC objects take GPU VA directly above the render graphs' compact slices
 /// (`SksmRenderLayout`, which end here), in the part of the compact window userspace leaves the
@@ -223,6 +231,22 @@ impl TpcGeometry {
             let tail = gtp[1] + M5_SEGMENTS * self.segment;
             for (i, off) in M5_TAIL_SLICES {
                 gtp[i] = tail + off;
+            }
+        }
+        gtp
+    }
+
+    /// As `gtp_va`, with the clustering metadata (`gtp[4..8]`) at `meta`, one render's own copy
+    /// of the tail from `gtp[4]` on, instead of in the shared object, when `meta` is given. The
+    /// slices keep their offsets from `gtp[4]`, and `meta` is page aligned, so every slice keeps
+    /// its alignment.
+    pub(crate) fn gtp_va_with_meta(&self, base: u64, is_m5: bool, meta: Option<u64>) -> [u64; 8] {
+        let mut gtp = self.gtp_va(base, is_m5);
+        if let (true, Some(meta)) = (is_m5, meta) {
+            for (i, off) in M5_TAIL_SLICES {
+                if i >= 4 {
+                    gtp[i] = meta + (off - META_TAIL_OFF);
+                }
             }
         }
         gtp
@@ -762,10 +786,16 @@ pub(crate) struct TargetRefusal {
 pub(crate) struct SksmTargets {
     is_m5: bool,
     has_gtp: bool,
+    /// T6041 26B123: each render gets its own zeroed copy of the clustering metadata
+    /// (`gtp[4..8]`) in `meta`, as it gets its own record; the TPC and tile maps stay shared.
+    per_render_meta: bool,
     stride: u64,
     geometry: TpcGeometry,
     records: Option<GrownObj>,
     tpc: Option<GrownObj>,
+    /// One `META_SLOT_BYTES` copy per render slot, with a kernel mapping; allocated before the
+    /// graph's first render and kept until `release`.
+    meta: Option<GrownObj>,
     /// Replaced objects with the target stamp of the last render that could use them.
     retired: KVec<(GrownObj, u32)>,
 }
@@ -777,6 +807,8 @@ pub(crate) struct TargetGrowthPlan {
     from: VaFrom,
     geometry: Option<TpcGeometry>,
     stride: Option<u64>,
+    /// Allocate the per-render metadata copies.
+    meta: bool,
     need: u64,
     cur_retired_len: usize,
 }
@@ -787,6 +819,7 @@ pub(crate) struct TargetGrowthAlloc {
     stride: Option<u64>,
     tpc: Option<GrownObj>,
     records: Option<GrownObj>,
+    meta: Option<GrownObj>,
     retired_buf: KVec<(GrownObj, u32)>,
 }
 
@@ -826,11 +859,26 @@ impl TargetGrowthPlan {
             }
             None => None,
         };
+        let meta = if self.meta {
+            let bytes = sat_mul(META_SLOT_BYTES, sksm_render_slots(self.is_m5) as u64);
+            match alloc(bytes, true) {
+                Ok(obj) => Some(obj),
+                Err(e) => {
+                    for obj in Iterator::chain(tpc.into_iter(), records) {
+                        obj.discard(vm);
+                    }
+                    return Err(refuse(e));
+                }
+            }
+        } else {
+            None
+        };
         Ok(TargetGrowthAlloc {
             geometry: self.geometry,
             stride: self.stride,
             tpc,
             records,
+            meta,
             retired_buf,
         })
     }
@@ -845,18 +893,24 @@ impl TargetGrowthAlloc {
         if let Some(r) = self.records {
             r.discard(vm);
         }
+        if let Some(m) = self.meta {
+            m.discard(vm);
+        }
     }
 }
 
 impl SksmTargets {
-    pub(crate) const fn new(is_m5: bool, has_gtp: bool) -> Self {
+    /// `per_render_meta` only with `has_gtp` on G17P: the metadata lies in the M5-style tail.
+    pub(crate) const fn new(is_m5: bool, has_gtp: bool, per_render_meta: bool) -> Self {
         Self {
             is_m5,
             has_gtp,
+            per_render_meta: per_render_meta && has_gtp && !is_m5,
             stride: DEFAULT_RECORD_STRIDE,
             geometry: TpcGeometry::default_for(has_gtp),
             records: None,
             tpc: None,
+            meta: None,
             retired: KVec::new(),
         }
     }
@@ -886,10 +940,38 @@ impl SksmTargets {
         self.tpc.as_ref().map(|t| t.gva)
     }
 
-    /// Whether the objects in use hold `layout`.
+    /// Whether the objects in use hold `layout`, and the per-render metadata copies exist where
+    /// renders need them.
     #[inline]
     pub(crate) fn holds(&self, layout: &SksmTargetLayout) -> bool {
+        self.objects_hold(layout) && !self.needs_meta()
+    }
+
+    #[inline]
+    fn objects_hold(&self, layout: &SksmTargetLayout) -> bool {
         layout.record <= self.stride && self.geometry.holds(layout, self.has_gtp)
+    }
+
+    #[inline]
+    fn needs_meta(&self) -> bool {
+        self.per_render_meta && self.meta.is_none()
+    }
+
+    /// GPU VA and kernel address of render slot `rslot`'s clustering-metadata copy
+    /// (`META_SLOT_BYTES`), `None` where renders use the shared object's. ERANGE when the graph
+    /// needs the copies and has none, or `rslot` lies past them.
+    pub(crate) fn render_meta(&self, rslot: usize) -> Result<Option<(u64, *mut u8)>> {
+        if !self.per_render_meta {
+            return Ok(None);
+        }
+        let meta = self.meta.as_ref().ok_or(ERANGE)?;
+        let off = (rslot as u64).checked_mul(META_SLOT_BYTES).ok_or(ERANGE)?;
+        if rslot >= sksm_render_slots(self.is_m5) || sat_add(off, META_SLOT_BYTES) > meta.bytes {
+            return Err(ERANGE);
+        }
+        let cpu = meta.cpu().ok_or(ERANGE)?;
+        // SAFETY: `off + META_SLOT_BYTES` lies inside the object's kernel mapping.
+        Ok(Some((meta.gva + off, unsafe { cpu.add(off as usize) })))
     }
 
     /// Whether replaced objects are waiting for their renders.
@@ -948,16 +1030,29 @@ impl SksmTargets {
         }
         let is_m5 = self.is_m5;
         let has_gtp = self.has_gtp;
+        let meta = self.needs_meta();
+        let meta_bytes = if meta {
+            sat_mul(META_SLOT_BYTES, sksm_render_slots(is_m5) as u64)
+        } else {
+            0
+        };
         let from = self.va_from();
         let (arena, avail) = Self::arena(from, fw, vm);
         let refuse = |err| TargetRefusal {
             err,
-            need: growth_from_default_with(layout, has_gtp).bytes_with(is_m5, has_gtp),
+            need: sat_add(
+                growth_from_default_with(layout, has_gtp).bytes_with(is_m5, has_gtp),
+                meta_bytes,
+            ),
             avail,
         };
-        let growth = plan_growth_with(self.stride, &self.geometry, layout, is_m5, has_gtp, arena)
-            .map_err(refuse)?;
-        if growth == Growth::default() {
+        let growth = if self.objects_hold(layout) {
+            Growth::default()
+        } else {
+            plan_growth_with(self.stride, &self.geometry, layout, is_m5, has_gtp, arena)
+                .map_err(refuse)?
+        };
+        if growth == Growth::default() && !meta {
             return Ok(None);
         }
         Ok(Some(TargetGrowthPlan {
@@ -966,7 +1061,8 @@ impl SksmTargets {
             from,
             geometry: growth.geometry,
             stride: growth.stride,
-            need: growth.bytes_with(is_m5, has_gtp),
+            meta,
+            need: sat_add(growth.bytes_with(is_m5, has_gtp), meta_bytes),
             cur_retired_len: self.retired.len(),
         }))
     }
@@ -1010,6 +1106,13 @@ impl SksmTargets {
                 let _ = discard_out.push_within_capacity(obj);
             }
         }
+        if let Some(obj) = alloc.meta.take() {
+            if self.per_render_meta && self.meta.is_none() {
+                self.meta = Some(obj);
+            } else {
+                let _ = discard_out.push_within_capacity(obj);
+            }
+        }
     }
 
     fn retire_noalloc(
@@ -1036,7 +1139,8 @@ impl SksmTargets {
     /// to the default objects. Only once no render may use them: the graph is drained, killed
     /// or past a GPU recovery. Never allocates.
     pub(crate) fn release(&mut self, vm: &Vm) {
-        for obj in Iterator::chain(self.records.take().into_iter(), self.tpc.take()) {
+        let grown = Iterator::chain(self.records.take().into_iter(), self.tpc.take());
+        for obj in Iterator::chain(grown, self.meta.take()) {
             obj.discard(vm);
         }
         for (obj, _) in self.retired.drain_all() {

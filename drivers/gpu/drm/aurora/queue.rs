@@ -4377,6 +4377,8 @@ impl SksmRenderGraph {
             let target_rec_gva = target_gva;
             let (tpc_gva, _) = lay.range(RendObj::Tpc);
             let target_bytes = lay.target_bytes();
+            // T6041: one zeroed clustering-metadata copy per render (`SksmTargets::render_meta`).
+            let per_render_meta = pb_layout.wide_render_pool && !is_hal400;
             let fl_ctrl = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
             let fl_state = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
             let retained_charge = charge_retained(
@@ -4406,7 +4408,8 @@ impl SksmRenderGraph {
                 tvb_blk_bytes, tvb_stride,
                 tvb_growth: Arc::pin_init(new_mutex!(tvb::Growth::default()), GFP_KERNEL)?,
                 tvb_published: false, mesh_storage: None, tvb_deferred: None, state_gva,
-                target_rec_gva, target_bytes, tpc_gva, targets: SksmTargets::new(is_m5, has_gtp),
+                target_rec_gva, target_bytes, tpc_gva,
+                targets: SksmTargets::new(is_m5, has_gtp, per_render_meta),
                 fl_ctrl, fl_state, bulk: Some(bulk), bulk_scrub: BulkScrub::default(),
                 rpool_bytes: rpool_bytes as usize, plan_pool: None, plan_pool_used: false,
                 ta_item_prod: 0, fs_item_prod: 0, ta_rec_item_end: [None; SKSM_RENDER_REC_SLOTS],
@@ -7559,6 +7562,7 @@ impl Queue {
         let (rec_gva, rec_cpu, bytes) = sr.records_in_use(bulk);
         let clear = layout.clear_range(is_m5, rslot, sr.targets.stride() as usize, bytes)
             .ok_or(ERANGE)?;
+        let render_meta = sr.targets.render_meta(rslot)?;
         let render_w = cmd.render.width_px.max(1);
         let render_h = cmd.render.height_px.max(1);
         if is_hal400 && !hal400::deflake_dims_valid(render_w, render_h) {
@@ -7707,7 +7711,17 @@ impl Queue {
         };
         let tpc_size = layout.tpc;
         let tpc_va = sr.tpc_in_use();
-        let gtp_va = sr.targets.geometry().gtp_va(tpc_va, has_gtp);
+        // Clustered tiling expects zeroed clustering metadata: give this render its slot's copy,
+        // zeroed as its record is, never one an earlier or still-running render of the target
+        // wrote. The render window (`render_depth`, the 32 slots) has retired the slot's
+        // previous render before this one is submitted.
+        if let Some((_, cpu)) = render_meta {
+            // SAFETY: `render_meta` checked the slot lies in the copies' kernel mapping.
+            // Publication orders the WC stores with the commands.
+            unsafe { core::ptr::write_bytes(cpu, 0, crate::target::META_SLOT_BYTES as usize) };
+        }
+        let gtp_va = sr.targets.geometry()
+            .gtp_va_with_meta(tpc_va, has_gtp, render_meta.map(|(gva, _)| gva));
         let (sgx_2104, sgx_210c) = self.fw.sgx_render_hw_ids();
         let rargs = SksmRenderArgs {
             pkt: &cmd.render,
@@ -10564,7 +10578,7 @@ impl Queue {
                 .plan_growth_unlocked(&self.fw, &self.vm, layout).map_err(|r| r.err)?;
             if let Some(plan) = plan {
                 let alloc = plan.allocate(ddev, &self.fw, &self.vm).map_err(|r| r.err)?;
-                let mut discard_out = KVec::with_capacity(2, GFP_KERNEL)?;
+                let mut discard_out = KVec::with_capacity(3, GFP_KERNEL)?;
                 sr.targets.install_growth(alloc, None, &mut discard_out);
                 for obj in discard_out { obj.discard(&self.vm); }
             }
@@ -10846,7 +10860,7 @@ impl Queue {
                     return Err(r.err);
                 }
             };
-            let mut discard_out = KVec::with_capacity(2, GFP_KERNEL)?;
+            let mut discard_out = KVec::with_capacity(3, GFP_KERNEL)?;
             let leftover = {
                 let mut g = self.inner.lock();
                 let sr = match pair {

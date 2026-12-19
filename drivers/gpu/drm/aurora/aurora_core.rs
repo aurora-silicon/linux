@@ -6503,7 +6503,30 @@ mod tests {
                 0x10_02f0_4000, 0x10_02f0_8000, 0x10_02f0_c000, 0x10_02f1_0000,
             ],
             g17p.gtp_va(0x10_0250_0000, false) => [0x10_0250_0000, 0, 0, 0, 0, 0, 0, 0],
+            // T6041: a render's own metadata copy takes gtp[4..8], at their offsets from gtp[4].
+            m5.gtp_va_with_meta(0x10_0250_0000, true, Some(0x10_4200_0000)) => [
+                0x10_0250_0000, 0x10_0270_0000, 0x10_02f0_0000, 0,
+                0x10_4200_0000, 0x10_4200_4000, 0x10_4200_8000, 0x10_4200_c000,
+            ],
+            m5.gtp_va_with_meta(0x10_0250_0000, true, None) => m5.gtp_va(0x10_0250_0000, true),
+            g17p.gtp_va_with_meta(0x10_0250_0000, false, Some(0x10_4200_0000))
+                => g17p.gtp_va(0x10_0250_0000, false),
+            // The copy runs from gtp[4] to the end of the shared object's tail.
+            crate::target::META_SLOT_BYTES => m5.bytes(true) - m5.gtp_va(0, true)[4],
         );
+        {
+            use crate::target::SksmTargets;
+            let (copies, shared, m5_targets) = (
+                SksmTargets::new(false, true, true), SksmTargets::new(false, true, false),
+                SksmTargets::new(true, true, true),
+            );
+            // A T6041 graph allocates its copies before its first render; others never do.
+            checks!(
+                !copies.holds(&swap), shared.holds(&swap), m5_targets.holds(&swap),
+                copies.render_meta(0).is_err(), matches!(shared.render_meta(0), Ok(None)),
+                matches!(m5_targets.render_meta(0), Ok(None)),
+            );
+        }
         checks!(
             m5.holds(&swap, true), g17p.holds(&swap, false),
             uhd.record > DEFAULT_RECORD_STRIDE, !m5.holds(&max, true),
