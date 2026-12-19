@@ -6,6 +6,7 @@
 //! Signalling belongs outside the device lock, after timestamp and VM-status writes.
 
 use super::context::WorkStateLease;
+use super::status::VmStatus;
 use crate::file::SyncItem;
 use core::cell::UnsafeCell;
 use core::mem::{ManuallyDrop, MaybeUninit};
@@ -245,17 +246,39 @@ impl<T, const N: usize> IntoIterator for InlineVec<T, N> {
 pub(crate) struct CompletionFence;
 
 unsafe extern "C" {
-    fn asahi_g17_finish_fence(fence: *mut bindings::dma_fence, error: i32, scoped: bool) -> bool;
+    fn asahi_g17_finish_fence(
+        fence: *mut bindings::dma_fence,
+        error: i32,
+        scoped: bool,
+        vm_status: *const core::ffi::c_void,
+    ) -> bool;
 }
 
 /// Sets `error` (if non-zero) and signals `fence` in one step under the fence's lock, unless it
 /// has already signalled: its waiters saw that result, and `dma_fence_set_error()` must neither
 /// follow nor race a signal. A scoped output drains the queue scopes it completes. Returns
 /// whether this call signalled the fence.
-fn finish_exported(fence: &dyn RawDmaFence, error: i32, scoped: bool) -> bool {
-    // SAFETY: The borrowed fence remains owned throughout synchronous signaling.
-    // Ready completion scopes are drained iteratively after its lock is released.
-    unsafe { asahi_g17_finish_fence(fence.raw(), error, scoped) }
+fn finish_exported(
+    fence: &dyn RawDmaFence,
+    error: i32,
+    scoped: bool,
+    status: Option<&VmStatus>,
+) -> bool {
+    let status = status.map_or(core::ptr::null(), |vm| core::ptr::from_ref(vm).cast());
+    // SAFETY: Both borrows live through this call. Only the synchronous
+    // signal_with_error path uses status, never a deferred scope callback.
+    unsafe { asahi_g17_finish_fence(fence.raw(), error, scoped, status) }
+}
+
+/// Called with the fence lock held, only if this error will reach waiters.
+///
+/// # Safety
+///
+/// The argument must be the non-null status borrowed by `finish_exported`.
+#[no_mangle]
+pub(super) unsafe extern "C" fn asahi_g17_count_fence_error(status: *const core::ffi::c_void) {
+    // SAFETY: signal_with_error passes the original live reference back.
+    unsafe { &*status.cast::<VmStatus>() }.count_fence_error();
 }
 
 #[vtable]
@@ -524,6 +547,8 @@ pub(crate) struct Submission {
     error: AtomicI32,
     /// Live Member objects, plus the enqueue guard, independently of signalling.
     owners: AtomicU8,
+    /// The enqueue guard was dropped without publishing this aggregate.
+    discarded: AtomicBool,
     firmware_source: bool,
     /// Total commands in a firmware source (`0` when `!firmware_source`, `1..=64` when eligible).
     source_members: u8,
@@ -622,6 +647,7 @@ impl Submission {
                 remaining: AtomicU8::new(1),
                 error: AtomicI32::new(0),
                 owners: AtomicU8::new(1),
+                discarded: AtomicBool::new(false),
                 firmware_source,
                 source_members,
                 has_render,
@@ -1055,6 +1081,7 @@ impl Submission {
             self.note_error(error);
         }
         if self.remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
+            // The final error: note_error may have set it before any member completed.
             let error = self.error.load(Ordering::Acquire);
             if error == 0 || self.owners.load(Ordering::SeqCst) == 0 {
                 self.release_state();
@@ -1062,7 +1089,14 @@ impl Submission {
             super::trace::output(fence, error);
             // An early completion path may already have signalled the fence: its waiters keep
             // the result they saw, even when this member was cancelled afterwards.
-            finish_exported(fence, error, fence.scoped);
+            // The enqueue guard releases its share of remaining only after deciding
+            // whether this aggregate will stay private on a retry or refusal.
+            let status = if error != 0 && !self.discarded.load(Ordering::Relaxed) {
+                self.vm_status.as_deref()
+            } else {
+                None
+            };
+            finish_exported(fence, error, fence.scoped, status);
             unwaited(&fence.waited);
             compute_unwaited(&fence.compute_waited);
         }
@@ -1418,10 +1452,18 @@ mod tests {
     fn contexts() -> FenceContexts {
         FenceContexts::new(1, c_str!("asahi_promise_test"), KEY).unwrap()
     }
-    fn aggregate(contexts: &FenceContexts) -> Aggregate {
+    fn status() -> Arc<VmStatus> {
+        Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap()
+    }
+    fn aggregate_for(contexts: &FenceContexts, status: Arc<VmStatus>) -> Aggregate {
         let mut fence = export_fallback(contexts).unwrap();
-        fence.source = Some(Submission::with_work(None, true).unwrap());
+        fence.source = Some(
+            Submission::with_work_and_status(None, Some(status), 1, false, 0, false).unwrap(),
+        );
         Aggregate(fence.into())
+    }
+    fn aggregate(contexts: &FenceContexts) -> Aggregate {
+        aggregate_for(contexts, status())
     }
 
     #[test]
@@ -1467,6 +1509,58 @@ mod tests {
             super::super::job::fence_status(&aggregate.fence()),
             ENOMEM.to_errno()
         );
+    }
+
+    #[test]
+    fn failed_output_fences_are_counted_once_before_they_signal() {
+        let contexts = contexts();
+        let status = status();
+        let fence_status =
+            |aggregate: &Aggregate| super::super::job::fence_status(&aggregate.fence());
+        // Success: no count.
+        let ok = aggregate_for(&contexts, status.clone());
+        let member = ok.member();
+        ok.finish_enqueue(Ok(()));
+        member.complete(Ok(()));
+        assert!(fence_status(&ok) > 0);
+        assert_eq!(status.fence_errors(), 0);
+        // A cancellation after an early success cannot change the fence or the count.
+        let early = aggregate_for(&contexts, status.clone());
+        let member = early.member();
+        early.finish_enqueue(Ok(()));
+        early.0.signal();
+        member.complete(Err(ECANCELED));
+        assert!(fence_status(&early) > 0);
+        assert_eq!(status.fence_errors(), 0);
+        // Two failed members of one submission: one failed fence, counted once.
+        let failed = aggregate_for(&contexts, status.clone());
+        let (a, b) = (failed.member(), failed.member());
+        failed.finish_enqueue(Ok(()));
+        a.complete(Err(ECANCELED));
+        // Another member still holds the fence.
+        assert_eq!(status.fence_errors(), 0);
+        b.complete(Err(ENODATA));
+        assert_eq!(fence_status(&failed), ECANCELED.to_errno());
+        assert_eq!(status.fence_errors(), 1);
+        // An error noted early fails the fence even if every member then succeeds.
+        let noted = aggregate_for(&contexts, status.clone());
+        let member = noted.member();
+        noted.finish_enqueue(Ok(()));
+        member.note_error(EIO);
+        member.complete(Ok(()));
+        assert_eq!(fence_status(&noted), EIO.to_errno());
+        assert_eq!(status.fence_errors(), 2);
+        // A member dropped without completing cancels its fence; so does an enqueue error.
+        let dropped = aggregate_for(&contexts, status.clone());
+        drop(dropped.member());
+        dropped.finish_enqueue(Ok(()));
+        assert_eq!(status.fence_errors(), 3);
+        let rejected = aggregate_for(&contexts, status.clone());
+        rejected.finish_enqueue(Err(ENOMEM));
+        assert_eq!(status.fence_errors(), 4);
+        // The reported VM status ignores these collateral errors; the count does not.
+        assert_eq!(status.reported_error(), 0);
+        drop((a, b, member));
     }
 
     #[test]
@@ -1739,6 +1833,7 @@ mod tests {
     fn a_restart_before_the_first_command_leaves_outputs_untouched() -> Result {
         let contexts = contexts();
         let allocation_failure = allocation_failure(&contexts)?;
+        let status = status();
         // A binary syncobj with a completed fence, and timelines at point 1.
         let binary = kernel::drm::syncobj::SyncObj::new_kunit()?;
         let previous = independent(&contexts)?;
@@ -1766,7 +1861,7 @@ mod tests {
         // The submission's fence is prepared before the first command, whose compute provisioning
         // is interrupted: SUBMIT's install gate (queue/mod.rs) keeps the outputs as they were.
         for (syncs, error) in [(syncs, ERESTARTSYS), (cumulative()?, ERESTARTSYS), (cumulative()?, EAGAIN)] {
-            let mut outputs = Outputs::new(&contexts, syncs, 0, &allocation_failure)?;
+            let mut outputs = Outputs::new(&contexts, syncs, 0, &allocation_failure, &status)?;
             let aggregate = outputs.publish_with(None, false, false)?;
             if !untouched(false, &Err(error)) {
                 outputs.install();
@@ -1776,13 +1871,14 @@ mod tests {
             outputs.set_result(result);
             drop(outputs);
             drop(aggregate);
+            assert_eq!(status.fence_errors(), 0);
         }
         let kept = binary.fence_get().unwrap();
         assert_eq!(kept.raw(), Fence::from_fence(&previous).raw());
         assert_eq!(timeline.fence_get().unwrap().chain_find_seqno(2).err(), Some(EINVAL));
         assert_eq!(anchor.fence_get().unwrap().chain_find_seqno(2).err(), Some(EINVAL));
         // The restarted SUBMIT publishes point 2 once, chained on point 1, without error.
-        let mut retry = Outputs::new(&contexts, cumulative()?, 0, &allocation_failure)?;
+        let mut retry = Outputs::new(&contexts, cumulative()?, 0, &allocation_failure, &status)?;
         let aggregate = retry.publish_with(None, false, false)?;
         let member = aggregate.member();
         retry.install();
@@ -1801,6 +1897,7 @@ mod tests {
     fn a_failed_admission_wait_fails_the_resolved_outputs() -> Result {
         let contexts = contexts();
         let allocation_failure = allocation_failure(&contexts)?;
+        let status = status();
         let binary = |syncobj: kernel::drm::syncobj::SyncObj| SyncItem {
             fence: None,
             syncobj,
@@ -1818,12 +1915,13 @@ mod tests {
             let mut syncs = KVVec::with_capacity(2, GFP_KERNEL)?;
             syncs.push(binary(out.clone()), GFP_KERNEL)?;
             syncs.push(timeline_item(timeline.clone(), point)?, GFP_KERNEL)?;
-            fail_unsubmitted(&contexts, syncs, 0, &allocation_failure, error);
+            fail_unsubmitted(&contexts, syncs, 0, &allocation_failure, error, &status);
             let fence = out.fence_get().unwrap();
             assert_eq!(super::super::job::fence_status(&fence), error.to_errno());
             let fence = timeline.fence_get().unwrap().chain_find_seqno(point)?.unwrap();
             assert!(super::super::job::fence_status(&fence) != 0);
         }
+        assert_eq!(status.fence_errors(), 2);
         // No fresh error fence to be had (its allocation fails): the queue's preallocated
         // failure fence still reaches both outputs.
         let out = kernel::drm::syncobj::SyncObj::new_kunit()?;
@@ -1840,7 +1938,8 @@ mod tests {
             let mut syncs = KVVec::with_capacity(2, GFP_KERNEL)?;
             syncs.push(binary(out.clone()), GFP_KERNEL)?;
             syncs.push(timeline_item(timeline.clone(), point)?, GFP_KERNEL)?;
-            fail_unsubmitted(&contexts, syncs, 0, &allocation_failure, error);
+            fail_unsubmitted(&contexts, syncs, 0, &allocation_failure, error, &status);
+            assert_eq!(status.fence_errors(), 2);
             assert!(out.fence_get().is_none());
             assert_eq!(timeline.fence_get().unwrap().chain_find_seqno(point).err(), Some(EINVAL));
         }
@@ -1855,6 +1954,7 @@ mod tests {
         }
         let contexts = contexts();
         let allocation_failure = allocation_failure(&contexts)?;
+        let status = status();
         let syncobj = kernel::drm::syncobj::SyncObj::new_kunit()?;
         let point1 = independent(&contexts)?;
         syncobj.add_point(
@@ -1867,7 +1967,7 @@ mod tests {
         let mut window = super::super::context::TestOrderWindow::new_full()?;
         let mut syncs = KVVec::with_capacity(1, GFP_KERNEL)?;
         syncs.push(timeline_item(syncobj.clone(), 2)?, GFP_KERNEL)?;
-        let mut outputs = Outputs::new(&contexts, syncs, 0, &allocation_failure)?;
+        let mut outputs = Outputs::new(&contexts, syncs, 0, &allocation_failure, &status)?;
 
         // SAFETY: Test-only KUnit helper raises SIGTERM on the current test kthread
         // and clears it immediately after `assign()` observes `-ERESTARTSYS`.
@@ -1901,7 +2001,7 @@ mod tests {
         cum_syncs.push(timeline_item(syncobj.clone(), 2)?, GFP_KERNEL)?;
         let bundle = super::super::sync_output::SignalBundle::new(&cum_syncs, 0)?;
         cum_syncs[0].cumulative = Some(bundle);
-        let mut cum_outputs = Outputs::new(&contexts, cum_syncs, 0, &allocation_failure)?;
+        let mut cum_outputs = Outputs::new(&contexts, cum_syncs, 0, &allocation_failure, &status)?;
         cum_outputs.set_result(Err(ERESTARTSYS));
         assert!(cum_outputs.output_fence().is_none());
         drop(cum_outputs);
@@ -1916,7 +2016,8 @@ mod tests {
 
         let mut restart_syncs = KVVec::with_capacity(1, GFP_KERNEL)?;
         restart_syncs.push(timeline_item(syncobj.clone(), 2)?, GFP_KERNEL)?;
-        let mut restart_outputs = Outputs::new(&contexts, restart_syncs, 0, &allocation_failure)?;
+        let mut restart_outputs =
+            Outputs::new(&contexts, restart_syncs, 0, &allocation_failure, &status)?;
         let aggregate = restart_outputs.publish_with(None, false, false)?;
         let member = aggregate.member();
         // Queue::submit() installs the outputs once the first command is queued.
@@ -1939,13 +2040,15 @@ mod tests {
         // an error fence.
         let mut fail_syncs = KVVec::with_capacity(1, GFP_KERNEL)?;
         fail_syncs.push(timeline_item(syncobj.clone(), 3)?, GFP_KERNEL)?;
-        let mut fail_outputs = Outputs::new(&contexts, fail_syncs, 0, &allocation_failure)?;
+        let mut fail_outputs =
+            Outputs::new(&contexts, fail_syncs, 0, &allocation_failure, &status)?;
         fail_outputs.set_result(Err(EBUSY));
         let fail_fence = fail_outputs.output_fence().unwrap();
         drop(fail_outputs);
         let point3 = syncobj.fence_get().unwrap().chain_find_seqno(3)?.unwrap();
         assert!(super::super::job::fence_status(&point3) > 0);
         assert_eq!(super::super::job::fence_status(&fail_fence), EBUSY.to_errno());
+        assert_eq!(status.fence_errors(), 1);
         Ok(())
     }
 
@@ -1953,6 +2056,7 @@ mod tests {
     fn unpublished_eagain_leaves_outputs_untouched_for_the_retry() -> Result {
         let contexts = contexts();
         let allocation_failure = allocation_failure(&contexts)?;
+        let status = status();
         let binary = kernel::drm::syncobj::SyncObj::new_kunit()?;
         let previous = independent(&contexts)?;
         binary.replace_fence(Some(&Fence::from_fence(&previous)));
@@ -1988,7 +2092,7 @@ mod tests {
         let mut syncs = KVVec::with_capacity(2, GFP_KERNEL)?;
         syncs.push(binary_item(), GFP_KERNEL)?;
         syncs.push(timeline_item(timeline.clone(), 2)?, GFP_KERNEL)?;
-        let mut outputs = Outputs::new(&contexts, syncs, 0, &allocation_failure)?;
+        let mut outputs = Outputs::new(&contexts, syncs, 0, &allocation_failure, &status)?;
         outputs.set_result(Err(EAGAIN));
         assert!(outputs.output_fence().is_none());
         drop(outputs);
@@ -1996,7 +2100,13 @@ mod tests {
         assert_eq!(kept.raw(), Fence::from_fence(&previous).raw());
         assert_eq!(timeline.fence_get().unwrap().chain_find_seqno(2).err(), Some(EINVAL));
 
-        let mut outputs = Outputs::new(&contexts, cumulative(&anchor, &timeline)?, 0, &allocation_failure)?;
+        let mut outputs = Outputs::new(
+            &contexts,
+            cumulative(&anchor, &timeline)?,
+            0,
+            &allocation_failure,
+            &status,
+        )?;
         outputs.set_result(Err(EAGAIN));
         assert!(outputs.output_fence().is_none());
         drop(outputs);
@@ -2004,7 +2114,13 @@ mod tests {
         assert_eq!(timeline.fence_get().unwrap().chain_find_seqno(2).err(), Some(EINVAL));
 
         // The retry publishes point 2 once, chained on point 1, without error.
-        let mut retry = Outputs::new(&contexts, cumulative(&anchor, &timeline)?, 0, &allocation_failure)?;
+        let mut retry = Outputs::new(
+            &contexts,
+            cumulative(&anchor, &timeline)?,
+            0,
+            &allocation_failure,
+            &status,
+        )?;
         let aggregate = retry.publish_with(None, false, false)?;
         let member = aggregate.member();
         retry.install();
@@ -2502,10 +2618,16 @@ pub(crate) fn fail_unsubmitted(
     input_count: usize,
     allocation_failure: &Fence,
     error: Error,
+    status: &VmStatus,
 ) {
     if untouched(false, &Err(error)) {
         return;
     }
+    if input_count > syncs.len() {
+        return;
+    }
+    // Both a fresh failure fence and the preallocated fallback publish one error.
+    status.count_fence_error();
     let fence = independent(contexts).map(|fence| {
         fence.set_error(error);
         fence.signal();
@@ -2553,6 +2675,9 @@ pub(crate) struct Outputs {
     chunks: KVec<Arc<ChunkWork>>,
     result: Result,
     cumulative: Option<super::sync_output::SignalBundle>,
+    /// The queue's VM status. An error fence installed instead of a published submission's
+    /// is counted in it first, as `Submission::member_done` counts a published one.
+    status: Arc<VmStatus>,
     /// The submission's fence is in the outputs ([`Self::install`]).
     installed: bool,
 }
@@ -2562,6 +2687,7 @@ impl Outputs {
         mut syncs: KVVec<SyncItem>,
         input_count: usize,
         allocation_failure: &Fence,
+        status: &Arc<VmStatus>,
     ) -> Result<Self> {
         if input_count > syncs.len() {
             return Err(EINVAL);
@@ -2573,6 +2699,8 @@ impl Outputs {
                 if untouched_refusal(false, &Err(error)) {
                     return Err(error);
                 }
+                // The outputs end with the queue's failed fence: count it before installing.
+                status.count_fence_error();
                 if let Some(bundle) = &mut cumulative {
                     bundle.fail(allocation_failure);
                 } else {
@@ -2589,6 +2717,7 @@ impl Outputs {
             chunks: KVec::new(),
             result: Err(ECANCELED),
             cumulative,
+            status: status.clone(),
             installed: false,
         })
     }
@@ -2671,7 +2800,14 @@ impl Outputs {
         firmware_source: bool,
         compute_only: bool,
     ) -> Result<Aggregate> {
-        let source = Submission::with_work(work, firmware_source)?;
+        let source = Submission::with_work_and_status(
+            work,
+            Some(self.status.clone()),
+            u8::from(firmware_source),
+            false,
+            0,
+            false,
+        )?;
         self.publish_source(source, compute_only)
     }
     fn publish_source(&mut self, source: Arc<Submission>, compute_only: bool) -> Result<Aggregate> {
@@ -2710,6 +2846,9 @@ impl Drop for Outputs {
                     bundle.fail(&submission.fence());
                 }
             }
+            if !self.installed {
+                submission.source().discarded.store(true, Ordering::Relaxed);
+            }
             submission.finish_enqueue(self.result);
             return;
         }
@@ -2720,6 +2859,10 @@ impl Drop for Outputs {
                 return;
             }
             if let Err(error) = self.result {
+                // A refusal leaves this fence private. Count only a visible failure.
+                if !untouched_refusal(false, &self.result) {
+                    self.status.count_fence_error();
+                }
                 fallback.set_error(error);
             }
             if untouched_refusal(false, &self.result) {

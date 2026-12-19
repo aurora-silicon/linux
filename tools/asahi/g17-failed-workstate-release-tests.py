@@ -174,7 +174,7 @@ impl std::ops::Deref for UserFence<ExportFence> {{
     fn deref(&self) -> &Self::Target {{ &self.0 }}
 }}
 
-fn finish_exported(fence: &UserFence<ExportFence>, error: i32, _scoped: bool) {{
+fn finish_exported(fence: &UserFence<ExportFence>, error: i32, _scoped: bool, _status: Option<&()>) {{
     fence.error.store(error, Ordering::Release);
     fence.signalled.store(true, Ordering::Release);
 }}
@@ -187,6 +187,8 @@ struct Submission {{
     owners: AtomicU8,
     error: AtomicI32,
     released: AtomicBool,
+    discarded: AtomicBool,
+    vm_status: Option<Arc<()>>,
 }}
 impl Submission {{
     fn new(work: Arc<WorkStateLease>) -> Arc<Self> {{
@@ -196,6 +198,8 @@ impl Submission {{
             owners: AtomicU8::new(1),
             error: AtomicI32::new(0),
             released: AtomicBool::new(false),
+            discarded: AtomicBool::new(false),
+            vm_status: None,
         }})
     }}
     fn note_error(&self, error: Error) -> bool {{
