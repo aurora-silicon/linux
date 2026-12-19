@@ -3,10 +3,12 @@
 #include <linux/dma-resv.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
 #include <linux/sizes.h>
+#include <linux/ww_mutex.h>
 
 #include "avd.h"
 #include "avd-queue-internal.h"
@@ -69,17 +71,15 @@ static const struct dma_fence_ops avd_fence_ops = {
 	.get_timeline_name = avd_fence_get_timeline_name,
 };
 
-static void avd_frame_attach_dst_fence(struct avd_dev *avd, struct avd_frame *f)
+unsigned int avd_frame_collect_dst_dbufs(struct avd_frame *f,
+					 struct dma_buf **dbufs)
 {
-	struct avd_ctx *ctx = f->ctx;
 	struct vb2_buffer *vb;
-	struct dma_buf *dbufs[VIDEO_MAX_PLANES];
 	unsigned int n_dbufs = 0;
-	struct dma_fence *fence;
 	unsigned int i, j;
 
 	if (!f->dst)
-		return;
+		return 0;
 	vb = &f->dst->vb2_buf;
 	for (i = 0; i < vb->num_planes; i++) {
 		struct dma_buf *dbuf = vb->planes[i].dbuf;
@@ -88,49 +88,127 @@ static void avd_frame_attach_dst_fence(struct avd_dev *avd, struct avd_frame *f)
 		if (!dbuf)
 			continue;
 		for (j = 0; j < n_dbufs; j++) {
-			if (dbufs[j] == dbuf) {
+			if (dbufs[j]->resv == dbuf->resv) {
 				dup = true;
 				break;
 			}
 		}
-		if (!dup)
+		if (!dup) {
+			get_dma_buf(dbuf);
 			dbufs[n_dbufs++] = dbuf;
+		}
 	}
+	return n_dbufs;
+}
+
+static void avd_unlock_dst_resvs(struct dma_buf **dbufs, unsigned int n_dbufs,
+				 struct ww_acquire_ctx *ww_ctx)
+{
+	while (n_dbufs--)
+		dma_resv_unlock(dbufs[n_dbufs]->resv);
+	ww_acquire_fini(ww_ctx);
+}
+
+static int avd_lock_dst_resvs(struct dma_buf **dbufs, unsigned int n_dbufs,
+			      struct ww_acquire_ctx *ww_ctx)
+{
+	int contended = -1;
+	int count = n_dbufs;
+	int i, ret;
+
+	ww_acquire_init(ww_ctx, &reservation_ww_class);
+
+retry:
+	if (contended != -1)
+		dma_resv_lock_slow(dbufs[contended]->resv, ww_ctx);
+
+	for (i = 0; i < count; i++) {
+		if (i == contended)
+			continue;
+
+		ret = dma_resv_lock(dbufs[i]->resv, ww_ctx);
+		if (ret) {
+			int j;
+
+			for (j = 0; j < i; j++)
+				dma_resv_unlock(dbufs[j]->resv);
+
+			if (contended != -1 && contended >= i)
+				dma_resv_unlock(dbufs[contended]->resv);
+
+			if (ret == -EDEADLK) {
+				contended = i;
+				goto retry;
+			}
+
+			WARN_ON(ret);
+			ww_acquire_fini(ww_ctx);
+			return ret;
+		}
+	}
+
+	ww_acquire_done(ww_ctx);
+	return 0;
+}
+
+struct dma_fence *avd_create_dst_fence(struct device *dev,
+				       struct dma_buf **dbufs,
+				       unsigned int n_dbufs, u64 fence_context,
+				       u64 fence_seqno)
+{
+	struct ww_acquire_ctx ww_ctx;
+	struct dma_fence *fence;
+	unsigned int i;
+	int ret;
+
 	if (!n_dbufs)
-		return;
+		return NULL;
 
 	fence = kzalloc(sizeof(*fence), GFP_KERNEL);
 	if (!fence)
-		return;
-	dma_fence_init64(fence, &avd_fence_ops, NULL, ctx->fence_context,
-			 ++ctx->fence_seqno);
+		return NULL;
+	dma_fence_init64(fence, &avd_fence_ops, NULL, fence_context,
+			 fence_seqno);
+
+	ret = avd_lock_dst_resvs(dbufs, n_dbufs, &ww_ctx);
+	if (ret) {
+		dma_fence_put(fence);
+		return NULL;
+	}
 
 	for (i = 0; i < n_dbufs; i++) {
-		int ret;
-
-		dma_resv_lock(dbufs[i]->resv, NULL);
 		ret = dma_resv_reserve_fences(dbufs[i]->resv, 1);
-		if (ret)
-			dev_warn_once(avd->dev,
+		if (ret) {
+			dev_warn_once(dev,
 				      "failed to reserve dma_resv fence slot (%d)\n",
 				      ret);
-		else
-			dma_resv_add_fence(dbufs[i]->resv, fence,
-					   DMA_RESV_USAGE_WRITE);
-		dma_resv_unlock(dbufs[i]->resv);
+			avd_unlock_dst_resvs(dbufs, n_dbufs, &ww_ctx);
+			dma_fence_put(fence);
+			return NULL;
+		}
 	}
-	f->dst_fence = fence;
+
+	for (i = 0; i < n_dbufs; i++)
+		dma_resv_add_fence(dbufs[i]->resv, fence, DMA_RESV_USAGE_WRITE);
+
+	avd_unlock_dst_resvs(dbufs, n_dbufs, &ww_ctx);
+	return fence;
 }
 
-static void avd_frame_signal_dst_fence(struct avd_frame *f, int status)
+void avd_frame_signal_dst_fence(struct avd_frame *f, int status)
 {
-	if (!f->dst_fence)
+	struct dma_fence *fence = f->dst_fence;
+	bool cookie;
+
+	if (!fence)
 		return;
-	if (status)
-		dma_fence_set_error(f->dst_fence, status);
-	dma_fence_signal(f->dst_fence);
-	dma_fence_put(f->dst_fence);
 	f->dst_fence = NULL;
+	cookie = dma_fence_begin_signalling();
+	if (status)
+		dma_fence_set_error(fence, status);
+	dma_fence_signal(fence);
+	dma_fence_end_signalling(cookie);
+	dma_fence_put(fence);
 }
 
 /* queue_mutex excludes callbacks and context destruction from retirement. */
@@ -262,6 +340,17 @@ static void avd_reset_queue(struct avd_dev *avd, int status)
 		if (f->state == AVD_FRAME_FREE)
 			continue;
 		/*
+		 * A slot attaching its CAPTURE dma_resv fence outside
+		 * queue_mutex is still owned by submit_work; record the error
+		 * so submit_work cancels it cleanly once it re-acquires
+		 * queue_mutex.
+		 */
+		if (f->state == AVD_FRAME_PREPARING) {
+			if (!f->status)
+				f->status = status;
+			continue;
+		}
+		/*
 		 * A copied partial slice has no firmware ownership. Keep its
 		 * successful completion and CAPTURE hold while the stream
 		 * handles any failure from the older picture.
@@ -370,7 +459,8 @@ static void avd_queue_worker(struct work_struct *work)
 		struct avd_frame *f = &avd->frames[i];
 		unsigned long remaining;
 
-		if (f->state == AVD_FRAME_FREE)
+		if (f->state == AVD_FRAME_FREE ||
+		    f->state == AVD_FRAME_PREPARING)
 			continue;
 		remaining = time_after(f->deadline, jiffies) ? f->deadline - jiffies : 0;
 		if (f->state == AVD_FRAME_RESERVED)
@@ -482,9 +572,10 @@ static void avd_queue_submit_work(struct work_struct *work)
 	struct avd_dev *avd = ctx->dev;
 	const struct avd_codec_frame_ops *ops = ctx->coded_fmt_desc->frame_ops;
 	struct vb2_v4l2_buffer *src, *dst;
+	struct dma_buf *dbufs[VIDEO_MAX_PLANES];
 	struct avd_frame *f = NULL;
 	unsigned long flags;
-	unsigned int i, inflight, streams;
+	unsigned int i, inflight, streams, n_dbufs;
 	bool dst_pinned;
 	int ret;
 
@@ -633,12 +724,58 @@ static void avd_queue_submit_work(struct work_struct *work)
 		goto queue_work;
 	}
 	v4l2_m2m_buf_copy_metadata(f->src, f->dst);
+	n_dbufs = avd_frame_collect_dst_dbufs(f, dbufs);
+	if (n_dbufs) {
+		struct dma_fence *fence;
+		u64 fence_ctx = ctx->fence_context;
+		u64 fence_seqno = ++ctx->fence_seqno;
+		u64 saved_gen = avd->fw_generation;
+
+		/*
+		 * Attach CAPTURE dma_resv fences outside queue_mutex so an
+		 * importer holding dma_resv_lock while waiting on an in-flight
+		 * fence cannot AB-BA deadlock with avd_retire().
+		 */
+		spin_lock_irqsave(&avd->queue_lock, flags);
+		f->state = AVD_FRAME_PREPARING;
+		spin_unlock_irqrestore(&avd->queue_lock, flags);
+		mutex_unlock(&avd->queue_mutex);
+
+		fence = avd_create_dst_fence(avd->dev, dbufs, n_dbufs,
+					     fence_ctx, fence_seqno);
+		for (i = 0; i < n_dbufs; i++)
+			dma_buf_put(dbufs[i]);
+
+		mutex_lock(&avd->queue_mutex);
+		f->dst_fence = fence;
+		spin_lock_irqsave(&avd->queue_lock, flags);
+		if (f->status || avd->stopping || ctx->draining ||
+		    READ_ONCE(avd->faulted) || ctx->broken ||
+		    (avd->rest_until && time_before(jiffies, avd->rest_until)) ||
+		    avd->fw_generation != saved_gen ||
+		    f->state != AVD_FRAME_PREPARING) {
+			if (!f->status)
+				f->status = avd->stopping ? -ESHUTDOWN : -ECANCELED;
+			f->state = AVD_FRAME_DONE;
+			spin_unlock_irqrestore(&avd->queue_lock, flags);
+			if (!f->scheduler_held)
+				v4l2_m2m_job_finish_detach(avd->m2m_dev,
+							   ctx->fh.m2m_ctx);
+			if (avd->stopping)
+				avd_retire(avd);
+			else
+				mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
+			goto unlock;
+		}
+		f->deadline = jiffies + AVD_FRAME_TIMEOUT;
+		f->state = AVD_FRAME_RESERVED;
+		spin_unlock_irqrestore(&avd->queue_lock, flags);
+	}
 	if (READ_ONCE(avd->pm.perf_ops)) {
 		avd_active_stream_stats(avd, &inflight, &streams);
 		avd_pm_perf_frame_start(avd, ctx, fmt_width(ctx),
 					fmt_height(ctx), inflight, streams);
 	}
-	avd_frame_attach_dst_fence(avd, f);
 	ret = avd_send_frame(avd, f);
 	if (ret && ret != -EBUSY) {
 		spin_lock_irqsave(&avd->queue_lock, flags);
@@ -703,6 +840,41 @@ static bool avd_ctx_has_frames(struct avd_dev *avd, struct avd_ctx *ctx)
 	return busy;
 }
 
+static bool avd_ctx_has_preparing(struct avd_dev *avd, struct avd_ctx *ctx)
+{
+	unsigned long flags;
+	unsigned int i;
+	bool preparing = false;
+
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	for (i = 0; i < AVD_MAX_FRAMES; i++) {
+		if (avd->frames[i].state == AVD_FRAME_PREPARING &&
+		    avd->frames[i].ctx == ctx) {
+			preparing = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
+	return preparing;
+}
+
+static bool avd_has_preparing(struct avd_dev *avd)
+{
+	unsigned long flags;
+	unsigned int i;
+	bool preparing = false;
+
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	for (i = 0; i < AVD_MAX_FRAMES; i++) {
+		if (avd->frames[i].state == AVD_FRAME_PREPARING) {
+			preparing = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
+	return preparing;
+}
+
 void avd_queue_drain(struct avd_ctx *ctx)
 {
 	struct avd_dev *avd = ctx->dev;
@@ -725,9 +897,13 @@ void avd_queue_drain(struct avd_ctx *ctx)
 	for (i = 0; i < AVD_MAX_FRAMES; i++) {
 		struct avd_frame *f = &avd->frames[i];
 
-		if (f->ctx == ctx && f->state == AVD_FRAME_RESERVED) {
+		if (f->ctx != ctx)
+			continue;
+		if (f->state == AVD_FRAME_RESERVED) {
 			f->status = -ECANCELED;
 			f->state = AVD_FRAME_DONE;
+		} else if (f->state == AVD_FRAME_PREPARING && !f->status) {
+			f->status = -ECANCELED;
 		}
 	}
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
@@ -750,8 +926,10 @@ void avd_queue_drain(struct avd_ctx *ctx)
 	 * DMA in flight, preceded the J616s hangs. Wait for this context's own
 	 * frames instead, without the queue mutex so the worker can retire them.
 	 */
-	if (ret >= 0 && !avd->stopping && avd_ctx_has_frames(avd, ctx)) {
-		mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
+	if ((ret >= 0 && !avd->stopping && avd_ctx_has_frames(avd, ctx)) ||
+	    avd_ctx_has_preparing(avd, ctx)) {
+		if (ret >= 0 && !avd->stopping)
+			mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
 		mutex_unlock(&avd->queue_mutex);
 		wait_event_timeout(avd->pm.idle_wait, !avd_ctx_has_frames(avd, ctx),
 				   AVD_FRAME_TIMEOUT + msecs_to_jiffies(1000));
@@ -854,9 +1032,14 @@ void avd_queue_cleanup(struct avd_dev *avd)
 	}
 	mutex_unlock(&avd->queue_mutex);
 	cancel_delayed_work_sync(&avd->queue_work);
+	if (avd_has_preparing(avd))
+		wait_event_timeout(avd->pm.idle_wait, !avd_has_preparing(avd),
+				   AVD_FRAME_TIMEOUT + msecs_to_jiffies(1000));
 	for (i = 0; i < AVD_MAX_FRAMES; i++) {
 		avd_buf_free(avd, avd->frames[i].prog);
 		if (avd->frame_fp[i])
 			avd_buf_free(avd, avd->frame_fp[i]);
 	}
 }
+
+MODULE_IMPORT_NS("DMA_BUF");

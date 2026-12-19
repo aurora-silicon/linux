@@ -24,6 +24,7 @@ static inline int avd_slot_reserve(struct avd_frame *f, struct avd_ctx *ctx,
 	f->status = 0;
 	f->vp_done = false;
 	f->vp_retired = false;
+	f->dst_fence = NULL;
 	f->prog_words = 0;
 	f->codec_priv = NULL;
 	return 0;
@@ -67,15 +68,16 @@ static inline bool avd_slot_expired(const struct avd_frame *f, unsigned long now
 		f->state == AVD_FRAME_RESERVED) && time_after_eq(now, f->deadline);
 }
 
-/* Posted frames may overlap, but never pass an earlier reserved frame. */
+/* Posted frames may overlap, but never pass an earlier pending frame. */
 static inline bool avd_slot_submit_first(const struct avd_frame *pool,
-					const struct avd_frame *f)
+					 const struct avd_frame *f)
 {
 	unsigned int i;
 
 	for (i = 0; i < AVD_MAX_FRAMES; i++)
-		if (pool[i].state == AVD_FRAME_RESERVED && pool[i].ctx == f->ctx &&
-		    pool[i].seq < f->seq)
+		if ((pool[i].state == AVD_FRAME_RESERVED ||
+		     pool[i].state == AVD_FRAME_PREPARING) &&
+		    pool[i].ctx == f->ctx && pool[i].seq < f->seq)
 			return false;
 	return true;
 }
@@ -84,5 +86,18 @@ static inline bool avd_inbox_full(unsigned int producer, unsigned int consumer)
 {
 	return ((producer + 1) & 7) == consumer;
 }
+
+#ifdef __KERNEL__
+struct device;
+struct dma_buf;
+
+unsigned int avd_frame_collect_dst_dbufs(struct avd_frame *f,
+					 struct dma_buf **dbufs);
+struct dma_fence *avd_create_dst_fence(struct device *dev,
+				       struct dma_buf **dbufs,
+				       unsigned int n_dbufs, u64 fence_context,
+				       u64 fence_seqno);
+void avd_frame_signal_dst_fence(struct avd_frame *f, int status);
+#endif
 
 #endif /* AVD_QUEUE_INTERNAL_H_ */
