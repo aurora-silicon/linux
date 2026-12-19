@@ -521,6 +521,18 @@ int avd_h264_validate_sps_ctrl(struct avd_ctx *ctx,
 int avd_hevc_validate_sps_fmt(struct avd_ctx *ctx,
 			      const struct v4l2_ctrl_hevc_sps *sps);
 size_t avd_h264_start_slices(const struct v4l2_ctrl_h264_sps *sps);
+struct avd_h264_kunit_bank_result {
+	bool pick_clears_old_dst;
+	bool done_preserves_live_bank;
+	bool done_clears_idle_stale;
+	bool done_retires_owner;
+	bool abort_checks_owner;
+	bool run_frame_clears_held_dst;
+	bool stop_clears_cap_banks;
+};
+
+int avd_h264_kunit_bank_ownership(struct device *dev,
+				  struct avd_h264_kunit_bank_result *res);
 int avd_try_capture_fmt(struct file *file, void *priv, struct v4l2_format *f);
 int avd_s_capture_fmt(struct file *file, void *priv, struct v4l2_format *f);
 int avd_vp9_check_tiling(const struct v4l2_ctrl_vp9_frame *frame);
