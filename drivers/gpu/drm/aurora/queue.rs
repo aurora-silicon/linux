@@ -11728,11 +11728,18 @@ impl Queue {
             let _ = owners.push_within_capacity(SiblingOwner(me));
         }
     }
-    /// Leaves both G17P pool owner lists, before the queue frees anything they reach.
-    fn unclaim_g17p_pools(&self) {
+    fn unclaim_g17p_comp_pool(&self) {
         let me = core::ptr::from_ref(self);
         self.fw.g17p_comp_pool_owners().lock().retain(|o| !core::ptr::eq(o.0, me));
+    }
+    fn unclaim_g17p_render_pool(&self) {
+        let me = core::ptr::from_ref(self);
         self.fw.g17p_render_pool_owners().lock().retain(|o| !core::ptr::eq(o.0, me));
+    }
+    /// Leaves both G17P pool owner lists, before the queue frees anything they reach.
+    fn unclaim_g17p_pools(&self) {
+        self.unclaim_g17p_comp_pool();
+        self.unclaim_g17p_render_pool();
     }
     #[allow(clippy::too_many_arguments)]
     fn prepare_render_pair_unlocked(
@@ -12239,8 +12246,15 @@ impl Queue {
         if drop_g17p_comp_claim {
             self.unclaim_g17p_comp_pool();
         }
+        let mut drop_g17p_render_claim = false;
         for reclaimed in rend_reclaimed.into_iter().flatten() {
+            if reclaimed.plan_pool.is_some() && !self.spec.is_m5_family() {
+                drop_g17p_render_claim = true;
+            }
             reclaimed.discard(&self.vm);
+        }
+        if drop_g17p_render_claim {
+            self.unclaim_g17p_render_pool();
         }
         for exts in discarded.into_iter().flatten() {
             for ext in exts {
