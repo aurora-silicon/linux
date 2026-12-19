@@ -621,6 +621,7 @@ void brcmf_cfg80211_arm_vif_event(struct brcmf_cfg80211_info *cfg,
 bool brcmf_cfg80211_vif_event_armed(struct brcmf_cfg80211_info *cfg);
 void brcmf_cfg80211_awdl_stop(struct brcmf_cfg80211_info *cfg);
 void brcmf_cfg80211_join_watchdog_stop(struct brcmf_cfg80211_info *cfg);
+void brcmf_cfg80211_escan_stop(struct brcmf_cfg80211_info *cfg);
 int brcmf_awdl_add_vif(struct wiphy *wiphy, const char *name);
 void brcmf_cfg80211_awdl_attach_pending(struct brcmf_if *ifp);
 int brcmf_awdl_del_vif(struct wiphy *wiphy, struct wireless_dev *wdev);
