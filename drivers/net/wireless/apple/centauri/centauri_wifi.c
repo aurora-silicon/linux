@@ -2902,7 +2902,7 @@ static int wifi_connect(struct wiphy *wiphy, struct net_device *netdev,
 	u8 rsn_body[255], target[255], ssid[35];
 	u8 *payload = wifi->connect_payload;
 	size_t size = 130, rsn_size = 0, rsn_prefix, rsn_tail;
-	u8 join_mode = (board && board->scan_tlvs) ? 5 : 0;
+	u8 join_mode = board ? board->join_mode : 0;
 	u8 roaming = 0;
 	u8 password[2 + SAE_PASSWORD_MAX_LEN];
 	int ret = 0, offset, band, fw_cipher = CONNECT_CIPHER_NONE;
