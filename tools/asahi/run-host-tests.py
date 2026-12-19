@@ -555,7 +555,7 @@ ASAHI_TESTS = {
                            (out() + ['--old-ref', 'a0e5cf151159'], KILL)]
         + mutations('--mutation', ('ignore-sleep-handoff', 'wd1-suspend-stops', 'no-bark-in-start',
                                    'no-status-clear', 'reconfig-before-bark', 'register-after-arm',
-                                   'hwrunning-after-arm', 'no-wd1-adopt',
+                                   'hwrunning-after-arm', 'no-wd1-adopt', 'adopt-without-pending',
                                    'no-t6050-wake-restore', 'wd1-hib-no-arm',
                                    'thaw-clobbers-backstop'), out()),
     # 9250adf4c15e8 recycles busnum before USB_BUS_REMOVE and notifies outside usb_bus_idr_lock.
@@ -570,6 +570,8 @@ ASAHI_TESTS = {
                                    'free-unchecked', 'no-flush'), out()),
     'hibernate-layout-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('hash-zero-rel', 'rel-nomap-not-kept',
+                                   'release-address-by-value',
+                                   'release-address-presence-only',
                                    'mbox-nomap-not-kept', 'no-t8103-exclude',
                                    'reject-identity-dma-ranges'), out()),
     'apple-m4-pmu-tests.py': [([], PASS)]
@@ -729,7 +731,7 @@ ASAHI_TESTS = {
     'brcmfmac-scan-timeout-tests.py': [(out('--output'), PASS)],
     'brcmfmac-sleep-lifetime-tests.py': [([], PASS)],
     'macsmc-session-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('stale-generation', 'skip-rail-check'), out()),
+        + mutations('--mutation', ('stale-generation', 'skip-rail-check', 'keep-lane'), out()),
     'macsmc-radio-relay-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('fallback-table',), out()),
     'macsmc-dark-wake-radio-tests.py': [(out(), PASS)]
@@ -831,6 +833,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('always-external', 'short-timeout', 'abort-on-hpd-err',
                                      'no-restore-crtc-off', 'no-hpd-rearm', 'skip-retained',
                                      'skip-split'), []),
+    # The external DCP's hibernation restore checks the always-on power word first.
+    'dcp-hib-ext27-power-tests.py': [([], PASS)]
+        + mutations('--mutation', ('always-on', 'stale-idle-power'), []),
     # Primary DCPs with external outputs route to dcp_s2r_ext_capable().
     'dcp-s2r-primary-ext-tests.py': [([], PASS)]
         + mutations('--mutation', ('keep-internal', 'drop-ext-route', 'ignore-ext-output',

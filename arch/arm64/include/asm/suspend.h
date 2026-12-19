@@ -53,14 +53,13 @@ int arch_hibernation_header_restore(void *addr);
  * @ex: Ranges that this boot keeps out of the image and that the layout check
  *	leaves out of the memory it compares, in ascending order.
  * @nex: Number of valid entries in @ex.
- * @have_base: Whether CPU release addresses are compared as offsets from @base.
- * @base: Base address for the release addresses, if @have_base.
+ * @spin_table_moves: Whether the boot loader moves its spin table between boots:
+ *	CPU release addresses are then compared with each other, not by value.
  */
 struct arm64_hibernate_layout {
 	u64 ex[2][2];
 	int nex;
-	bool have_base;
-	u64 base;
+	bool spin_table_moves;
 };
 
 /**

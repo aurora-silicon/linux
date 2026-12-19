@@ -66,6 +66,7 @@ static inline int fls64(u64 x) { return x ? 64 - __builtin_clzll(x) : 0; }
 #define DMA_BIT_MASK(n) (((n) == 64) ? ~0ULL : ((1ULL << (n)) - 1))
 #define check_add_overflow(a, b, d) __builtin_add_overflow(a, b, d)
 #define dev_info(dev, ...) ((void)0)
+#define dev_warn_ratelimited(dev, ...) ((void)0)
 #define MAX_DARTS_PER_DEVICE 8
 static void __set_bit(unsigned int n, unsigned long *p) { p[n / 64] |= 1UL << (n % 64); }
 
