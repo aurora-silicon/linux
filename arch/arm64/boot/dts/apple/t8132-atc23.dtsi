@@ -21,6 +21,13 @@
 	};
 };
 
+&i2c2 {
+	retimer@1b {
+		compatible = "apple,t8132-atcrt", "apple,atcrt";
+		reg = <0x1b>;
+	};
+};
+
 &soc {
 	nub_spmi_a1: spmi@388a08000 {
 		compatible = "apple,t8132-spmi", "apple,t8103-spmi";
