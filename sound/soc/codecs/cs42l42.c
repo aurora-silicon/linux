@@ -3011,11 +3011,11 @@ EXPORT_SYMBOL_NS_GPL(cs42l42_init, "SND_SOC_CS42L42_CORE");
 
 void cs42l42_common_remove(struct cs42l42_private *cs42l42)
 {
-	snd_soc_unregister_component(cs42l42->dev);
-	cancel_work_sync(&cs42l42->resume_unmute_work);
-
 	if (cs42l42->irq)
 		free_irq(cs42l42->irq, cs42l42);
+
+	snd_soc_unregister_component(cs42l42->dev);
+	cancel_work_sync(&cs42l42->resume_unmute_work);
 
 	/*
 	 * The driver might not have control of reset and power supplies,
