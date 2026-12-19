@@ -738,7 +738,7 @@ ASAHI_TESTS = {
     'centauri-awdl-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-awdl-suspend-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('awdl-before-refusal', 'no-recheck', 'no-restart-on-failure',
-                                   'ignore-disconnect-pending'), out()),
+                                   'no-ps-restart-on-failure', 'ignore-disconnect-pending'), out()),
     # dea0e6bc0f89 waits under tb->lock for PCI probe and removal (rtnl_mutex vs thunderbolt_net).
     # d6dae114164e stops a deauthorized router's PCIe-C after its tunnel paths are down.
     # 26bbc67098bf removes PCI functions inside the authorized store's active protection.
