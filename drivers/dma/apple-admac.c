@@ -26,6 +26,8 @@
 #include <linux/suspend.h>
 #include <linux/interrupt.h>
 
+#include <linux/dma/apple-admac.h>
+
 #include "dmaengine.h"
 
 #define NCHANNELS_MAX	64
@@ -1738,6 +1740,34 @@ static int admac_restore_early(struct device *dev)
 	return 0;
 }
 #endif
+
+/**
+ * apple_admac_chan_lost() - have a channel's registers programmed again
+ * @chan: a channel of this driver, held by the caller
+ *
+ * For a client whose firmware powered the controller down under its channel
+ * (an AOP serializer taken to idle): the channel's next start programs it
+ * from the configuration it was given, as after a system resume. Call it
+ * with the channel stopped.
+ */
+void apple_admac_chan_lost(struct dma_chan *chan)
+{
+	struct admac_chan *adchan;
+	unsigned long flags;
+
+	if (!chan || chan->device->device_issue_pending != admac_issue_pending)
+		return;
+	adchan = to_admac_chan(chan);
+
+	mutex_lock(&adchan->host->cache_alloc_lock);
+	adchan->host->ctl_programmed = false;
+	mutex_unlock(&adchan->host->cache_alloc_lock);
+
+	spin_lock_irqsave(&adchan->lock, flags);
+	adchan->lost = true;
+	spin_unlock_irqrestore(&adchan->lock, flags);
+}
+EXPORT_SYMBOL_GPL(apple_admac_chan_lost);
 
 /* Allocated channels must stay powered, including paused cyclic transfers. */
 static const struct dev_pm_ops admac_pm_ops = {
