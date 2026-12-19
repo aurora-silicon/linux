@@ -318,3 +318,126 @@ impl Drop for BioChardev {
         unsafe { sep_bio_unregister(self.dev) };
     }
 }
+
+extern "C" {
+    fn sep_stac_ta_is_detached() -> bool;
+    fn sep_ta_bio_trylock() -> bool;
+    fn sep_ta_bio_queue_locked(mode: u8) -> c_int;
+    fn sep_ta_bio_lock();
+    fn sep_ta_bio_unlock();
+    fn sep_ta_bio_arm_locked(mode: u8) -> c_int;
+    fn sep_ta_bio_idle();
+    fn sep_ta_bio_notify_detach();
+    fn sep_ta_bio_is_detached() -> bool;
+    fn sep_ta_bio_has_image() -> bool;
+    fn sep_ta_bio_take_image(out: *mut u8, max: usize) -> isize;
+    fn sep_ta_bio_lift_failed() -> bool;
+    fn sep_ta_bio_wait_lift_ms(ms: c_uint) -> bool;
+    fn sep_ta_bio_wait_ms(ms: c_uint) -> bool;
+}
+
+pub(crate) fn stac_ta_is_detached() -> bool {
+    // SAFETY: C shim handles atomic read.
+    unsafe { sep_stac_ta_is_detached() }
+}
+
+pub(crate) const TA_BIO_IMAGE_LEN: usize = 10817;
+pub(crate) const TA_BIO_CMD_MATCH: u8 = 0x7a;
+pub(crate) const TA_BIO_CMD_ENROL: u8 = 0x7c;
+
+/// Pin the active transport while selecting the keyboard and sending the
+/// capture command. The mutex must be released by the same thread.
+///
+/// # Invariants
+///
+/// The current thread owns the transport mutex for the lifetime of this guard.
+pub(crate) struct TaBioLock(core::marker::PhantomData<*mut ()>);
+
+impl TaBioLock {
+    pub(crate) fn lock() -> Self {
+        // SAFETY: The non-Send guard releases the mutex on the acquiring thread.
+        unsafe { sep_ta_bio_lock() };
+        Self(core::marker::PhantomData)
+    }
+
+    pub(crate) fn try_lock() -> Option<Self> {
+        // SAFETY: Only the acquiring thread constructs and drops this guard.
+        if unsafe { sep_ta_bio_trylock() } {
+            Some(Self(core::marker::PhantomData))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn queue(&self, mode: u8) -> Result<()> {
+        // SAFETY: The guard pins the transport while the shim queues the arm.
+        let rc = unsafe { sep_ta_bio_queue_locked(mode) };
+        if rc < 0 {
+            Err(Error::from_errno(rc))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn arm(&self, mode: u8) -> Result<()> {
+        // SAFETY: The guard holds the mutex and the shim checks attachment.
+        let rc = unsafe { sep_ta_bio_arm_locked(mode) };
+        if rc < 0 {
+            Err(Error::from_errno(rc))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for TaBioLock {
+    fn drop(&mut self) {
+        // SAFETY: This thread acquired the mutex in lock().
+        unsafe { sep_ta_bio_unlock() };
+    }
+}
+
+pub(crate) fn ta_bio_idle() {
+    // SAFETY: C shim handles locking and checks attachment.
+    unsafe { sep_ta_bio_idle() };
+}
+
+pub(crate) fn ta_bio_notify_detach() {
+    // SAFETY: C shim handles locking.
+    unsafe { sep_ta_bio_notify_detach() };
+}
+
+pub(crate) fn ta_bio_is_detached() -> bool {
+    // SAFETY: C shim handles atomic read.
+    unsafe { sep_ta_bio_is_detached() }
+}
+
+pub(crate) fn ta_bio_lift_failed() -> bool {
+    // SAFETY: The shim samples the touch and detach state under its lock.
+    unsafe { sep_ta_bio_lift_failed() }
+}
+
+pub(crate) fn ta_bio_has_image() -> bool {
+    // SAFETY: C shim handles locking.
+    unsafe { sep_ta_bio_has_image() }
+}
+
+pub(crate) fn ta_bio_take_image(out: &mut [u8]) -> Result<usize> {
+    // SAFETY: `out` is a valid writable slice of `out.len()` bytes.
+    let rc = unsafe { sep_ta_bio_take_image(out.as_mut_ptr(), out.len()) };
+    if rc < 0 {
+        Err(Error::from_errno(rc as c_int))
+    } else {
+        Ok(rc as usize)
+    }
+}
+
+pub(crate) fn ta_bio_wait_lift_ms(ms: u32) -> bool {
+    // SAFETY: the shim owns and synchronizes the wait queue and touch state.
+    unsafe { sep_ta_bio_wait_lift_ms(ms) }
+}
+
+pub(crate) fn ta_bio_wait_ms(ms: u32) -> bool {
+    // SAFETY: C shim waits on waitqueue with timeout.
+    unsafe { sep_ta_bio_wait_ms(ms) }
+}
