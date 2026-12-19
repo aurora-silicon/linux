@@ -29,6 +29,8 @@ struct dcp_v14_event {
 	u32 kind;
 	u32 size;
 	u64 message;
+	/* RTKit mailbox receive time (CLOCK_MONOTONIC), 0 if not known. */
+	u64 received_ns;
 	u8 data[];
 };
 
@@ -81,7 +83,7 @@ static void link_fail(struct dcp_v14_link *link)
 
 /* Called with the lock held. */
 static void link_event(struct dcp_v14_link *link, u32 kind, u64 message,
-		       const void *data, u32 size)
+		       u64 received_ns, const void *data, u32 size)
 {
 	struct dcp_v14_event *e;
 
@@ -98,6 +100,7 @@ static void link_event(struct dcp_v14_link *link, u32 kind, u64 message,
 	e->kind = kind;
 	e->size = size;
 	e->message = message;
+	e->received_ns = received_ns;
 	if (size)
 		memcpy(e->data, data, size);
 	list_add_tail(&e->list, &link->events);
@@ -198,8 +201,11 @@ err_free_rpc:
 	return ret;
 }
 
-/* RTKit receive worker: check, record and queue; never blocks on a call. */
-void dcp_v14_link_receive(struct dcp_v14_link *link, u64 message)
+/*
+ * RTKit receive worker: check, record and queue; never blocks on a call.
+ * @received_ns is RTKit's mailbox receive time, or 0 when it has none.
+ */
+void dcp_v14_link_receive(struct dcp_v14_link *link, u64 message, u64 received_ns)
 {
 	struct apple_dcp_link_stream_layout layout;
 	struct apple_dcp_link_rpc_view view;
@@ -239,7 +245,7 @@ void dcp_v14_link_receive(struct dcp_v14_link *link, u64 message)
 		if (memcmp(link->rpc + layout.local_offset + link->calls[nested].offset,
 			   &link->calls[nested].header, sizeof(link->calls[nested].header)))
 			goto error;
-		link_event(link, DCP_V14_EVENT_REPLY, message,
+		link_event(link, DCP_V14_EVENT_REPLY, message, received_ns,
 			   link->rpc + layout.local_offset + link->calls[nested].offset,
 			   link->calls[nested].size);
 		link->calls[nested].active = false;
@@ -262,7 +268,7 @@ void dcp_v14_link_receive(struct dcp_v14_link *link, u64 message)
 	link->callback_count++;
 	dev_dbg(link->dev, "callback %#x in %u out %u\n",
 		view.call, view.input_size, view.output_size);
-	link_event(link, DCP_V14_EVENT_CALLBACK, message,
+	link_event(link, DCP_V14_EVENT_CALLBACK, message, received_ns,
 		   link->rpc + layout.remote_offset + view.offset, view.total_size);
 	goto out;
 error:
@@ -347,6 +353,9 @@ static int link_submit(struct dcp_v14_link *link, const struct apple_dcp_link_rp
 	if (ret) {
 		link->calls[nested].active = false;
 		link_fail(link);
+	} else if (!nested && le32_to_cpu(rpc->call) == DCP_V14_TAG('A', 407)) {
+		link->completed_swap = 0;
+		link->completed_swap_ns = 0;
 	}
 out:
 	mutex_unlock(&link->lock);
@@ -438,9 +447,14 @@ static int link_callback(struct dcp_v14_link *link, struct dcp_v14_event *e,
 		dev_err(link->dev, "callback %#x (%u/%u bytes) failed: %d\n", tag, in, out, ret);
 		return ret;
 	}
-	if (tag == DCP_V14_TAG_D589 && in == DCP_V14_D589_IN_SIZE && completed)
-		*completed = get_unaligned_le32(h + 1);
-	return link_reply(link, e->message, e->data + sizeof(*h) + in, out);
+	ret = link_reply(link, e->message, e->data + sizeof(*h) + in, out);
+	if (!ret && tag == DCP_V14_TAG_D589 && in == DCP_V14_D589_IN_SIZE) {
+		link->completed_swap = get_unaligned_le32(h + 1);
+		link->completed_swap_ns = e->received_ns;
+		if (completed)
+			*completed = link->completed_swap;
+	}
+	return ret;
 }
 
 int dcp_v14_link_pump(struct dcp_v14_link *link, unsigned long timeout,
