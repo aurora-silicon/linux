@@ -385,7 +385,8 @@ ASAHI_TESTS = {
     'xe-dgfx-flr-fini-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-present-guard', 'drop-dgfx-flr-policy',
                                    'allow-igpu-flr-policy', 'allow-vf-flr-policy',
-                                   'drop-bios-flr-disable'), out()),
+                                   'drop-bios-flr-disable',
+                                   'flr-registered-after-ggtt'), out()),
     'dcpext26-crossbar-union-tests.py': [([], PASS), (['--drop-native26'], KILL), (['--drop-t8132'], KILL),
                                          (['--drop-on-link'], KILL)],
     'dcpext26-suspend-route-tests.py': [([], PASS), (['--native-parks'], KILL), (['--drop-h17p-park'], KILL)],

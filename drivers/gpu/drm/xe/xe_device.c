@@ -989,18 +989,19 @@ int xe_device_probe(struct xe_device *xe)
 		if (XE_GT_WA(gt, 16029380221))
 			xe->info.has_cached_pt = false;
 
+	/*
+	 * Register before xe_ggtt_init_early() so LIFO devres teardown
+	 * clears XE_GGTT_FLAGS_ONLINE and drains ggtt->wq before Driver-FLR.
+	 */
+	err = devm_add_action_or_reset(xe->drm.dev, xe_driver_flr_fini, xe);
+	if (err)
+		return err;
+
 	for_each_tile(tile, xe, id) {
 		err = xe_ggtt_init_early(tile->mem.ggtt);
 		if (err)
 			return err;
 	}
-
-	/*
-	 * From here on, if a step fails, make sure a Driver-FLR is triggereed
-	 */
-	err = devm_add_action_or_reset(xe->drm.dev, xe_driver_flr_fini, xe);
-	if (err)
-		return err;
 
 	if (xe_device_needs_flr_on_fini(xe))
 		xe->needs_flr_on_fini = true;
