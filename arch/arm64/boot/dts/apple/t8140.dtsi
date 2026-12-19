@@ -281,7 +281,7 @@
 			opp-level = <14>;
 			opp-microwatt = <3064600>;
 		};
-		opp15 {
+		t8140_p_opp_3924: opp15 {
 			opp-hz = /bits/ 64 <3924000000>;
 			opp-level = <15>;
 			opp-microwatt = <3223300>;
@@ -1686,6 +1686,7 @@
 				compatible = "apple,t8140-clpc";
 				reg = <1>;
 				apple,gpu-power-state = <&ps_gfx>;
+				apple,ane-cpu-opp = <&t8140_p_opp_3924>;
 			};
 		};
 

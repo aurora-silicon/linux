@@ -43,7 +43,7 @@ use crate::v27_2_pool::{
     POOL_STREAMS_BYTES, POOL_TRACKING_BYTES,
 };
 use crate::v27_2_render::{
-    self, Attachments, Common, GpuFamily, HelperProgram, QueueInfo as RenderQueueInfo, RenderParams,
+    self, Attachments, Common, GpuFamily, QueueInfo as RenderQueueInfo, RenderParams,
     RenderPrep, UscStage, ZlsBuffer,
 };
 use crate::v27_2_root::{
@@ -96,9 +96,40 @@ pub(crate) const QUEUE_CAPACITY: u32 = 0x500;
 /// Bounded synchronous wait (in microseconds) for firmware's post-processing epilogue
 /// to advance `positions[0x00]` (`retired_cursor`) once `fw_stamp` has already advanced.
 const TIER3_EPILOGUE_WAIT_US: i64 = 2000;
-/// Delay (milliseconds) before rechecking a compute queue that a service pass left with
-/// flights outstanding. Matches drm/asahi `RESOURCE_RETRY_MS`.
-pub(crate) const TIER3_RECHECK_MS: u32 = 10;
+/// Exponential backoff (nanoseconds) before rechecking a Tier 3 queue that a service
+/// pass left with pipelined flights outstanding after a coalesced notification IRQ.
+/// Starts sub-ms to eliminate multi-ms pipeline stalls on short/medium compute chains
+/// (e.g. `compute.chain d=4`), then backs off rapidly to 10 ms for long-running shaders.
+pub(crate) const TIER3_RECHECK_STEPS_NS: [u64; 7] = [
+    150_000,
+    300_000,
+    600_000,
+    1_200_000,
+    2_400_000,
+    5_000_000,
+    10_000_000,
+];
+
+/// Computes `(next_delay_ns, next_step)` for the adaptive Tier 3 hrtimer recheck.
+/// Returns `(None, 0)` once no flights remain or the queue is outside its progress window;
+/// resets to step 0 whenever any stamp retires or epilogue progress is seen.
+pub(crate) const fn tier3_recheck_next(
+    recheck_due: bool,
+    made_progress: bool,
+    step: u8,
+) -> (Option<u64>, u8) {
+    if !recheck_due {
+        return (None, 0);
+    }
+    let next_step = if made_progress {
+        0
+    } else if (step as usize) + 1 < TIER3_RECHECK_STEPS_NS.len() {
+        step + 1
+    } else {
+        (TIER3_RECHECK_STEPS_NS.len() - 1) as u8
+    };
+    (Some(TIER3_RECHECK_STEPS_NS[next_step as usize]), next_step)
+}
 /// Recovery handshake timeout (milliseconds), matching `drm/asahi/g14_v27_2.rs` (`HANDSHAKE_MS`).
 const TIER3_RECOVERY_HANDSHAKE_MS: i64 = 1000;
 /// Bounded wait (milliseconds) for stopped commands to leave DM queues after phase 3 -> 0.
@@ -366,8 +397,10 @@ pub(crate) const TIER3_DB_COMPUTE: u8 = 1 << 0;
 pub(crate) const TIER3_DB_FS: u8 = 1 << 1;
 pub(crate) const TIER3_DB_TA: u8 = 1 << 2;
 /// Initial and maximum TVB blocks held by one Tier 3 parameter buffer.
-const INITIAL_TVB_BLOCKS: u32 = 32;
-const MAX_TVB_BLOCKS: u32 = 512;
+/// 64 blocks (8 MiB) prevents TA/FS pipelining stalls across 4 concurrent 1080p
+/// geometry scenes before overflow stats trigger proactive growth.
+const INITIAL_TVB_BLOCKS: u32 = 64;
+const MAX_TVB_BLOCKS: u32 = 1024;
 
 /// Outcome of a non-blocking Tier 3 submission attempt.
 pub(crate) enum Tier3Submit {
@@ -1013,7 +1046,7 @@ impl Tier3RenderState {
         }
         for blk_idx in start_idx..self.allocated_blocks {
             let blk = self.tvb_blocks.get(blk_idx as usize).ok_or(EINVAL)?;
-            vm.map_internal_pages(Self::tvb_block_va(blk_idx), &blk.pages)?;
+            vm.map_internal_cached_pages(Self::tvb_block_va(blk_idx), &blk.pages)?;
         }
         if let Some((_, cnt)) = self.mapped_vms.iter_mut().find(|(u, _)| *u == uid) {
             *cnt = self.allocated_blocks;
@@ -1049,7 +1082,7 @@ impl Tier3RenderState {
             };
             let lower_va = Self::tvb_block_va(blk_idx);
             if let Some(ref vm) = self.active_render_vm {
-                if vm.map_internal_pages(lower_va, &blk.pages).is_err() {
+                if vm.map_internal_cached_pages(lower_va, &blk.pages).is_err() {
                     rollback(&mut self.tvb_blocks, &self.active_render_vm, mapped_end);
                     return false;
                 }
@@ -1143,6 +1176,8 @@ pub(crate) struct Tier3Runtime {
     event_ring_lock: SpinLockIrq<()>,
     last_stall_comp: AtomicU64,
     last_stall_render: AtomicU64,
+    last_channel_err_cons: AtomicU32,
+    last_channel_err_ns: AtomicU64,
     has_pwr_controller: bool,
     idle_off_allowed: AtomicBool,
     auto_pm_enabled: AtomicBool,
@@ -1336,7 +1371,7 @@ impl Tier3Runtime {
                         DecodedEvent::Grow(_)
                         | DecodedEvent::Fault
                         | DecodedEvent::Timeout { .. }
-                        | DecodedEvent::ChannelError,
+                        | DecodedEvent::ChannelError { .. },
                     ) => {
                         needs_work = true;
                         break;
@@ -1629,7 +1664,38 @@ impl Tier3Runtime {
         }
     }
 
-    fn drain_retired_ts(&self) {
+    /// Non-blocking check for whether `vm_uid` has zero in-flight Tier 3 compute
+    /// or render work (including unread firmware DM retired cursors). Safe to call
+    /// from OS shrinker and reclaim paths: returns `false` if `submit` is contended
+    /// or the runtime is unhealthy.
+    pub(crate) fn vm_idle_trylock(&self, vm_uid: u64) -> bool {
+        if !self.healthy.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(s) = self.submit.try_lock() else {
+            return false;
+        };
+        let comp_slot_busy = s
+            .comp_slot_vm
+            .iter()
+            .any(|v| v.as_ref().is_some_and(|vm| vm.uid() == vm_uid));
+        let comp_drained = s.compute_queue.retired_cursor() == s.compute_queue.head;
+        if tier3_vm_busy(comp_slot_busy, s.last_comp_vm_uid, vm_uid, comp_drained) {
+            return false;
+        }
+        let rend_slot_busy = s.render.slot_state.iter().any(|st| {
+            matches!(st, RenderSlotState::InFlight { _vm, .. } if _vm.uid() == vm_uid)
+        }) || s
+            .render
+            .active_render_vm
+            .as_ref()
+            .is_some_and(|vm| vm.uid() == vm_uid);
+        let rend_drained = s.ta_queue.retired_cursor() == s.ta_queue.head
+            && s.fs_queue.retired_cursor() == s.fs_queue.head;
+        !tier3_vm_busy(rend_slot_busy, s.render.last_vm_uid, vm_uid, rend_drained)
+    }
+
+    pub(crate) fn drain_retired_ts(&self) {
         self.comp_slot.drain_retired_timestamps();
         self.render_slot.drain_retired_timestamps();
     }
@@ -2183,6 +2249,8 @@ impl Tier3Runtime {
                 event_ring_lock <- new_spinlock_irq!(()),
                 last_stall_comp: AtomicU64::new(u64::MAX),
                 last_stall_render: AtomicU64::new(u64::MAX),
+                last_channel_err_cons: AtomicU32::new(u32::MAX),
+                last_channel_err_ns: AtomicU64::new(0),
                 has_pwr_controller: dt.pwr_controller_from_dt,
                 idle_off_allowed: AtomicBool::new(false),
                 auto_pm_enabled: AtomicBool::new(false),
@@ -2495,9 +2563,9 @@ impl Tier3Runtime {
             preempt1: s.comp_pool.preempt1,
             /* The firmware writes no user memory: StampSlot publishes user timestamps on IRQ. */
             user_timestamps: [0; 2],
-            helper_binary: 0,
-            helper_data: 0,
-            helper_config: 0,
+            helper_binary: decoded.helpers[0].binary,
+            helper_data: decoded.helpers[0].data,
+            helper_config: decoded.helpers[0].config,
             sampler_heap: c.sampler_heap,
             sampler_count: c.sampler_count,
         };
@@ -2579,7 +2647,7 @@ impl Tier3Runtime {
             utile_width: u16::from(r.utile_width_px),
             utile_height: u16::from(r.utile_height_px),
             ppp_ctrl: r.ppp_ctrl as u32,
-            vertex_helper_cfg: 0,
+            vertex_helper_cfg: decoded.helpers[0].config,
         };
         let preempt3 = if self.layout.wide_core_mask { 0x40 } else { 0x20 };
         let mut t_out =
@@ -2752,9 +2820,24 @@ impl Tier3Runtime {
         if !prev_active_vm {
             s.render.active_render_vm = Some(vm.clone());
         }
-        if (t_out.min_tvb_blocks as u32) > s.render.allocated_blocks {
-            let extra = (t_out.min_tvb_blocks as u32) - s.render.allocated_blocks;
-            if !s.render.grow_blocks(&self.pool, extra, false) {
+        shim::dsb_ld();
+        let max_pages_used =
+            rd32_vol(s.render.pb.stats.cpu, v27_2_buffer::PB_STATS_MAX_PAGES_OFF) as usize;
+        let stats_want = v27_2_buffer::stats_target_blocks(
+            max_pages_used,
+            s.render.allocated_blocks as usize,
+            MAX_TVB_BLOCKS as usize,
+        )
+        .map_or(0, |w| w as u32);
+        let need_blocks = (t_out.min_tvb_blocks as u32).max(stats_want);
+        if need_blocks > s.render.allocated_blocks {
+            let extra = need_blocks - s.render.allocated_blocks;
+            if s.render.grow_blocks(&self.pool, extra, false) {
+                if stats_want > 0 {
+                    let _ = v27_2_buffer::init_pb_stats(slice_mut(&s.render.pb.stats));
+                    shim::dsb_sy();
+                }
+            } else if (t_out.min_tvb_blocks as u32) > s.render.allocated_blocks {
                 if !prev_active_vm {
                     s.render.active_render_vm = None;
                 }
@@ -2993,8 +3076,8 @@ impl Tier3Runtime {
                 merge_upper_y: r.isp_merge_upper_y,
                 sampler_heap: r.sampler_heap,
                 sampler_count: r.sampler_count as u16,
-                vertex_helper: HelperProgram::default(),
-                fragment_helper: HelperProgram::default(),
+                vertex_helper: decoded.helpers[0],
+                fragment_helper: decoded.helpers[1],
                 background: UscStage {
                     resource_spec: r.bg.rsrc_spec,
                     usc: r.bg.usc_offset,
@@ -3205,7 +3288,10 @@ impl Tier3Runtime {
                     let at = ((cons % V27_2_RING_RECORDS) as usize) * v27_2_root::V27_2_RX_BYTES;
                     let rec = &slice_ref(ring)[at..at + v27_2_root::V27_2_RX_BYTES];
                     let ev = v27_2_sched::decode_event_record(rec);
-                    let consume_now = !matches!(ev, Some(DecodedEvent::Grow(_)));
+                    let consume_now = !matches!(
+                        ev,
+                        Some(DecodedEvent::Grow(_) | DecodedEvent::ChannelError { .. })
+                    );
                     if consume_now {
                         let next_cons = (cons + 1) % V27_2_RING_RECORDS;
                         wr32_vol(st.cpu, 0x00, next_cons);
@@ -3227,7 +3313,15 @@ impl Tier3Runtime {
                         }
                         let granted = {
                             let mut s = self.submit.lock();
-                            s.render.grow_blocks(&self.pool, 16, true)
+                            let add = (MAX_TVB_BLOCKS.saturating_sub(s.render.allocated_blocks))
+                                .min(64)
+                                .max(16);
+                            let ok = s.render.grow_blocks(&self.pool, add, true);
+                            if ok {
+                                let _ = v27_2_buffer::init_pb_stats(slice_mut(&s.render.pb.stats));
+                                shim::dsb_sy();
+                            }
+                            ok
                         };
                         let reply = req.reply(granted);
                         if self.send_devctl_record(&reply) == Err(EBUSY) {
@@ -3239,9 +3333,103 @@ impl Tier3Runtime {
                         wr32_vol(st.cpu, 0x00, next_cons);
                         shim::dsb_sy();
                     }
-                    DecodedEvent::Fault
-                    | DecodedEvent::Timeout { .. }
-                    | DecodedEvent::ChannelError => {
+                    DecodedEvent::ChannelError {
+                        error_type,
+                        pipe_type,
+                        event_slot,
+                        event_value,
+                    } => {
+                        if !self.devctl_ring_has_space() {
+                            blocked = true;
+                            break;
+                        }
+                        let queue_va = {
+                            let s = self.submit.lock();
+                            match pipe_type {
+                                0 => s.ta_queue.queue.gpu_va,
+                                1 => s.fs_queue.queue.gpu_va,
+                                2 => s.compute_queue.queue.gpu_va,
+                                _ => 0,
+                            }
+                        };
+                        let is_first_pass =
+                            self.last_channel_err_cons.swap(cons, Ordering::AcqRel) != cons;
+                        if !self.raw_dev.is_null() && is_first_pass {
+                            // SAFETY: `raw_dev` is live.
+                            let dev: &kernel::device::Device =
+                                unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                            if queue_va == 0 {
+                                dev_warn!(
+                                    dev,
+                                    "Tier 3 ChannelError: unexpected pipe={} (err={} slot={} val={:#x}); no recovery reply sent\n",
+                                    pipe_type,
+                                    error_type,
+                                    event_slot,
+                                    event_value,
+                                );
+                            } else {
+                                const CHANNEL_ERR_LOG_MIN_NS: u64 = 1_000_000_000;
+                                let now = crate::fence::now_ns();
+                                let prev = self.last_channel_err_ns.load(Ordering::Relaxed);
+                                if prev == 0 || now.saturating_sub(prev) >= CHANNEL_ERR_LOG_MIN_NS {
+                                    self.last_channel_err_ns.store(now, Ordering::Relaxed);
+                                    let (finfo, faddr) = self.read_fault_regs();
+                                    shim::dsb_ld();
+                                    let phase =
+                                        rd32_vol(self.control.cpu, self.layout.recovery_phase);
+                                    let c_ret = rd32_vol(self.comp_pos_cpu as *mut u8, 0);
+                                    let c_head = rd32_vol(self.comp_pos_cpu as *mut u8, 0x40);
+                                    let ta_ret = rd32_vol(self.ta_pos_cpu as *mut u8, 0);
+                                    let ta_head = rd32_vol(self.ta_pos_cpu as *mut u8, 0x40);
+                                    let fs_ret = rd32_vol(self.fs_pos_cpu as *mut u8, 0);
+                                    let fs_head = rd32_vol(self.fs_pos_cpu as *mut u8, 0x40);
+                                    dev_err!(
+                                        dev,
+                                        "Tier 3 ChannelError: err={} pipe={} slot={} val={:#x} qva={:#x} phase={} fender={:?} fault_info={:#x?} fault_addr={:#x?} q=c:{}/{},ta:{}/{},fs:{}/{}\n",
+                                        error_type,
+                                        pipe_type,
+                                        event_slot,
+                                        event_value,
+                                        queue_va,
+                                        phase,
+                                        self.fender_word(),
+                                        finfo,
+                                        faddr,
+                                        c_ret,
+                                        c_head,
+                                        ta_ret,
+                                        ta_head,
+                                        fs_ret,
+                                        fs_head,
+                                    );
+                                }
+                            }
+                        }
+                        let err = if error_type == 1 { ETIMEDOUT } else { EIO };
+                        let stamp_val = u64::from(event_value >> 8);
+                        if pipe_type == 2 {
+                            let _ = self.comp_slot.mark_entry_failed(stamp_val, err);
+                        } else if pipe_type <= 1 {
+                            let _ = self.render_slot.mark_entry_failed(stamp_val, err);
+                        }
+                        if queue_va != 0 {
+                            let reply = v27_2_abi::encode_recover_channel(
+                                pipe_type,
+                                queue_va,
+                                event_value,
+                            );
+                            if self.send_devctl_record(&reply) == Err(EBUSY) {
+                                blocked = true;
+                                break;
+                            }
+                        }
+                        let _ring_guard = self.event_ring_lock.lock();
+                        let next_cons = (cons + 1) % V27_2_RING_RECORDS;
+                        wr32_vol(st.cpu, 0x00, next_cons);
+                        shim::dsb_sy();
+                        self.last_channel_err_cons.store(u32::MAX, Ordering::Release);
+                    }
+                    DecodedEvent::Fault | DecodedEvent::Timeout { .. } => {
                         if !self.raw_dev.is_null() {
                             let (finfo, faddr) = self.read_fault_regs();
                             shim::dsb_ld();

@@ -4433,7 +4433,7 @@ static DEFINE_MUTEX(tipd_ports_lock);
 
 static void tipd_replug_work(struct work_struct *work);
 
-static void tipd_port_list_add(struct tps6598x *tps)
+VISIBLE_IF_KUNIT void tipd_port_list_add(struct tps6598x *tps)
 {
 	INIT_LIST_HEAD(&tps->port_node);
 	INIT_WORK(&tps->replug_work, tipd_replug_work);
@@ -4441,16 +4441,18 @@ static void tipd_port_list_add(struct tps6598x *tps)
 	list_add_tail(&tps->port_node, &tipd_ports);
 	mutex_unlock(&tipd_ports_lock);
 }
+EXPORT_SYMBOL_IF_KUNIT(tipd_port_list_add);
 
-static void tipd_port_list_del(struct tps6598x *tps)
+VISIBLE_IF_KUNIT void tipd_port_list_del(struct tps6598x *tps)
 {
 	if (!tps->port_node.next)
 		return;
 	mutex_lock(&tipd_ports_lock);
 	list_del_init(&tps->port_node);
 	mutex_unlock(&tipd_ports_lock);
-	cancel_work_sync(&tps->replug_work);
+	disable_work_sync(&tps->replug_work);
 }
+EXPORT_SYMBOL_IF_KUNIT(tipd_port_list_del);
 
 /* A port with a connector (MagSafe's controller has none) and a known LOCK key. */
 bool tipd_replug_supported(struct tps6598x *tps)
@@ -4475,7 +4477,7 @@ static void tipd_replug_work(struct work_struct *work)
 {
 	struct tps6598x *tps = container_of(work, struct tps6598x, replug_work);
 	static const u8 locked[4];
-	u8 seconds = tps->replug_seconds, result = 0;
+	u8 seconds = READ_ONCE(tps->replug_seconds), result = 0;
 	unsigned long timeout;
 	int ret, lock_ret, mode = -1;
 	unsigned int tries;
@@ -4526,16 +4528,33 @@ static void tipd_replug_work(struct work_struct *work)
 			 seconds, tries);
 }
 
+/* Context: tipd_ports_lock held. */
+static int tipd_replug_enqueue_locked(struct tps6598x *tps, u8 seconds)
+{
+	lockdep_assert_held(&tipd_ports_lock);
+	if (!tps->port_node.next || list_empty(&tps->port_node))
+		return -ENODEV;
+	if (work_busy(&tps->replug_work))
+		return -EBUSY;
+	WRITE_ONCE(tps->replug_seconds, seconds);
+	return queue_work(system_freezable_wq, &tps->replug_work) ? 0 : -EBUSY;
+}
+
+VISIBLE_IF_KUNIT int tipd_replug_enqueue(struct tps6598x *tps, u8 seconds)
+{
+	guard(mutex)(&tipd_ports_lock);
+	return tipd_replug_enqueue_locked(tps, seconds);
+}
+EXPORT_SYMBOL_IF_KUNIT(tipd_replug_enqueue);
+
 /* Context: tipd_ports_lock held, @tps on tipd_ports. */
 static int tipd_replug_queue(struct tps6598x *tps, u8 seconds)
 {
 	int ret;
 
-	lockdep_assert_held(&tipd_ports_lock);
-	if (work_pending(&tps->replug_work))
+	ret = tipd_replug_enqueue_locked(tps, seconds);
+	if (ret == -EBUSY)
 		return -EBUSY;
-	tps->replug_seconds = seconds;
-	ret = queue_work(system_freezable_wq, &tps->replug_work) ? 0 : -EBUSY;
 	dev_info(tps->dev, "port replug for its partner requested (%u s disconnected): %d\n",
 		 seconds, ret);
 	return ret;
@@ -4616,11 +4635,9 @@ static void cd321x_replug_kept_attach(struct tps6598x *tps)
 			return;
 	}
 
-	guard(mutex)(&tipd_ports_lock);
-	if (!tps->port_node.next || list_empty(&tps->port_node) || work_pending(&tps->replug_work))
+	ret = tipd_replug_enqueue(tps, CD321X_KEPT_ATTACH_REPLUG_S);
+	if (ret)
 		return;
-	tps->replug_seconds = CD321X_KEPT_ATTACH_REPLUG_S;
-	ret = queue_work(system_freezable_wq, &tps->replug_work) ? 0 : -EBUSY;
 	dev_info(tps->dev, "no partner, but the controller kept an earlier attach (%#04x): replugging the port: %d\n",
 		 state[CD321X_ATTACH_STATE_BYTE], ret);
 }
@@ -5348,6 +5365,13 @@ void tipd_shutdown(struct tps6598x *tps)
 {
 	u32 busy;
 	int ret;
+
+	/*
+	 * Take the port off tipd_ports and quiesce/disable replug_work while
+	 * the interrupt is still active, so an in-flight replug finishes its
+	 * relock and nothing can queue another one during or after shutdown.
+	 */
+	tipd_port_list_del(tps);
 
 	/* While the interrupt and the workers still run: the stop sends commands. */
 	tipd_shutdown_usb4(tps);

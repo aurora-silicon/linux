@@ -33,9 +33,9 @@ static int apple_dart_cio_init(struct apple_dart *dart, resource_size_t size, bo
 	return 0;
 }
 
-static void apple_dart_cio_unbind(void *data)
+static void apple_dart_cio_unbind(struct device *owner, void *data)
 {
-	struct apple_dart_cio *s = data;
+	struct apple_dart_cio *s = *(struct apple_dart_cio **)data;
 
 	if (READ_ONCE(s->dart->cio_active))
 		panic("Apple CIO: removing owner with unresolved DMA state");
@@ -43,35 +43,53 @@ static void apple_dart_cio_unbind(void *data)
 	module_put(THIS_MODULE);
 }
 
-int apple_dart_cio_bind(struct device *owner, struct device *provider,
-			struct apple_dart_cio **state)
+bool apple_dart_cio_is_owner(struct device *dev)
 {
-	struct apple_dart *dart;
-	struct apple_dart_cio *s;
-	int ret;
+	return devres_find(dev, apple_dart_cio_unbind, NULL, NULL) != NULL;
+}
+EXPORT_SYMBOL_GPL(apple_dart_cio_is_owner);
 
-	if (!provider || provider->driver != &apple_dart_driver.driver)
-		return -EPROBE_DEFER;
-	dart = dev_get_drvdata(provider);
-	if (!dart || !READ_ONCE(dart->iommu.ready))
-		return -EPROBE_DEFER;
-	s = dart->cio;
+static int apple_dart_cio_claim(struct device *owner, struct apple_dart *dart,
+				struct apple_dart_cio **state)
+{
+	struct apple_dart_cio *s = dart->cio;
+	struct apple_dart_cio **res;
+
 	if (!s || dart->managed_sids || dart->hw->ttbr_count != 1)
 		return -EOPNOTSUPP;
 	if (s->owner)
 		return -EBUSY;
 	if (!try_module_get(THIS_MODULE))
 		return -ENODEV;
-	s->link = device_link_add(owner, provider, DL_FLAG_AUTOREMOVE_CONSUMER);
+	res = devres_alloc(apple_dart_cio_unbind, sizeof(*res), GFP_KERNEL);
+	if (!res) {
+		module_put(THIS_MODULE);
+		return -ENOMEM;
+	}
+	s->link = device_link_add(owner, dart->dev, DL_FLAG_AUTOREMOVE_CONSUMER);
 	if (!s->link) {
+		devres_free(res);
 		module_put(THIS_MODULE);
 		return -EINVAL;
 	}
 	s->owner = owner;
-	ret = devm_add_action_or_reset(owner, apple_dart_cio_unbind, s);
-	if (!ret)
-		*state = s;
-	return ret;
+	*res = s;
+	devres_add(owner, res);
+	*state = s;
+	return 0;
+}
+
+int apple_dart_cio_bind(struct device *owner, struct device *provider,
+			struct apple_dart_cio **state)
+{
+	struct apple_dart *dart;
+
+	if (!provider || provider->driver != &apple_dart_driver.driver)
+		return -EPROBE_DEFER;
+	dart = dev_get_drvdata(provider);
+	if (!dart || !READ_ONCE(dart->iommu.ready))
+		return -EPROBE_DEFER;
+	return apple_dart_cio_claim(owner, dart, state);
 }
 EXPORT_SYMBOL_GPL(apple_dart_cio_bind);
 

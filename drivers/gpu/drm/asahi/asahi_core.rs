@@ -288,5 +288,13 @@ module! {
             default: 1,
             description: "G16: answer qualified firmware recovery handshakes",
         },
+        g13_g14_support: i32 {
+            default: -1,
+            description: "M1/M2 (G13/G14) binding (-1=auto: enabled, 0=disabled, 1=enabled)",
+        },
+        g15_plus_support: i32 {
+            default: -1,
+            description: "M3+ (G15-G18) binding (-1=auto: off with DRM_AURORA, 0=off, 1=on)",
+        },
     },
 }

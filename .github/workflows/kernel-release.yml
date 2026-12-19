@@ -253,14 +253,21 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ${{ runner.temp }}/kernel-ccache
-          key: kernel-v1-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-${{ needs.plan.outputs.sha }}
-          restore-keys: kernel-v1-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-
+          key: kernel-v2-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-${{ hashFiles('arch/arm64/configs/aurora_defconfig', 'arch/arm64/configs/asahi.config') }}-${{ needs.plan.outputs.sha }}
+          restore-keys: |
+            kernel-v2-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-${{ hashFiles('arch/arm64/configs/aurora_defconfig', 'arch/arm64/configs/asahi.config') }}-
+            kernel-v2-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-
 
       - name: Build
         env:
-          KBUILD_CC: ccache clang
           CCACHE_DIR: ${{ runner.temp }}/kernel-ccache
-          CCACHE_MAXSIZE: 2G
+          CCACHE_MAXSIZE: 5G
+          CCACHE_COMPRESSION: 'true'
+          CCACHE_COMPRESSIONLEVEL: '6'
+          CCACHE_COMPILERCHECK: content
+          CCACHE_NOHASHDIR: 'true'
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime,random_seed
           LOCALVERSION: ${{ needs.plan.outputs.localversion }}
           PKGBASE: ${{ needs.plan.outputs.pkgbase }}
         run: |
@@ -269,6 +276,14 @@ jobs:
           export PATH="$tc/llvm/bin:$tc/pahole/bin:$tc/bindgen/bin:$PATH"
           export LD_LIBRARY_PATH="$tc/pahole/lib:$tc/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export LIBCLANG_PATH="$tc/llvm/lib"
+          ccache_bin="$RUNNER_TEMP/ccache-bin"
+          mkdir -p "$ccache_bin"
+          printf '#!/bin/sh\nexec ccache "%s/llvm/bin/clang" "$@"\n' "$tc" > "$ccache_bin/clang"
+          printf '#!/bin/sh\nexec ccache "%s/llvm/bin/clang++" "$@"\n' "$tc" > "$ccache_bin/clang++"
+          chmod +x "$ccache_bin/clang" "$ccache_bin/clang++"
+          export KBUILD_CC="$ccache_bin/clang"
+          export KBUILD_HOSTCC="$ccache_bin/clang"
+          export KBUILD_HOSTCXX="$ccache_bin/clang++"
           ccache --zero-stats
           .github/scripts/kernel-release-build.sh "$RUNNER_TEMP/out" "$RUNNER_TEMP/dist" "$LOCALVERSION" "$PKGBASE"
           ccache --show-stats

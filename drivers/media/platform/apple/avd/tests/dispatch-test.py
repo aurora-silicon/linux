@@ -112,8 +112,8 @@ struct avd_dev {
  const struct avd_variant *variant;
  const struct avd_backend_ops *backend; u64 fw_generation;
  struct avd_frame frames[AVD_MAX_FRAMES]; struct avd_buf *frame_fp[AVD_MAX_FRAMES];
- struct avd_ctx *deferred_ctx, *contexts, *compat_active; struct avd_frame *building;
- unsigned int inflight; u64 frame_seq; bool compat_held,stopping,faulted;
+ struct avd_ctx *deferred_ctx, *contexts, *compat_active, *compat_ctx; struct avd_frame *building;
+ unsigned int inflight; u64 frame_seq; bool compat_held,compat_pp_kicked,stopping,faulted;
  unsigned long rest_until,last_recover,storm_start; unsigned int storm_count;
  struct { const void *perf_ops; } pm;
  struct work_struct queue_work; int queue_lock,queue_mutex; void *dev,*m2m_dev;
@@ -167,6 +167,8 @@ static void pm_runtime_mark_last_busy(void *d) { (void)d; }
 static void pm_runtime_put_autosuspend(void *d) { (void)d; assert(pm_refs);pm_refs--; }
 static void avd_pm_queue_changed(struct avd_dev *d) { (void)d; }
 static void avd_frame_put_refs(struct avd_frame *f) { (void)f; }
+static void avd_frame_attach_dst_fence(struct avd_dev *d, struct avd_frame *f) { (void)d; (void)f; }
+static void avd_frame_signal_dst_fence(struct avd_frame *f, int status) { (void)f; (void)status; }
 static bool avd_dst_reuse_waits(struct avd_ctx *c, struct vb2_v4l2_buffer *b) { (void)c; (void)b; return false; }
 static unsigned int perf_starts,perf_idles;
 static const void *last_perf_stream;

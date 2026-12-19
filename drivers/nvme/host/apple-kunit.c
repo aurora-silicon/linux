@@ -1201,6 +1201,147 @@ static void apple_nvme_test_gl2_nvmmu_mediation(struct kunit *test)
 }
 #endif /* CONFIG_APPLE_GL2_DMA_MEDIATION */
 
+struct apple_nvme_test_pd {
+	struct dev_pm_domain domain;
+	unsigned int detach_calls;
+	bool last_power_off;
+};
+
+static void apple_nvme_test_pd_detach(struct device *dev, bool power_off)
+{
+	struct apple_nvme_test_pd *pd =
+		container_of(dev->pm_domain, struct apple_nvme_test_pd, domain);
+
+	pd->detach_calls++;
+	pd->last_power_off = power_off;
+}
+
+static void apple_nvme_test_clear_pm_domain(void *data)
+{
+	struct device *dev = data;
+
+	dev->pm_domain = NULL;
+}
+
+/*
+ * apple_nvme_detach_genpd() must tolerate NULL array pointers (e.g., partial
+ * allocation failure), skip ERR_PTR slots, clear detached pointers and
+ * pd_count so repeated calls are idempotent, and leave retained controllers
+ * alone.
+ */
+static void apple_nvme_test_detach_genpd_null_and_idempotent(struct kunit *test)
+{
+	struct apple_nvme *anv = apple_nvme_test_anv(test, &apple_nvme_t8103_hw);
+	struct device *consumer, *pd0;
+	struct device *pd_devs[2] = { };
+	struct device_link *pd_links[2] = { };
+	struct apple_nvme_test_pd test_pd = {
+		.domain.detach = apple_nvme_test_pd_detach,
+	};
+
+	/* Both arrays NULL with pd_count > 1 must not dereference NULL. */
+	anv->pd_count = 2;
+	anv->pd_dev = NULL;
+	anv->pd_link = NULL;
+	apple_nvme_detach_genpd(anv);
+	KUNIT_EXPECT_EQ(test, anv->pd_count, 0);
+
+	/* pd_link NULL with ERR_PTR slot in pd_dev must scrub slots safely. */
+	pd_devs[0] = ERR_PTR(-EPROBE_DEFER);
+	pd_devs[1] = NULL;
+	anv->pd_count = 2;
+	anv->pd_dev = pd_devs;
+	anv->pd_link = NULL;
+	apple_nvme_detach_genpd(anv);
+	KUNIT_EXPECT_PTR_EQ(test, pd_devs[0], NULL);
+	KUNIT_EXPECT_PTR_EQ(test, pd_devs[1], NULL);
+	KUNIT_EXPECT_EQ(test, anv->pd_count, 0);
+
+	/* Real device link + pm_domain detach must run once across double detach. */
+	consumer = kunit_device_register(test, "nvme-genpd-consumer");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, consumer);
+	pd0 = kunit_device_register(test, "nvme-genpd-pd0");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pd0);
+
+	pd0->pm_domain = &test_pd.domain;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  apple_nvme_test_clear_pm_domain,
+						  pd0),
+			0);
+
+	pd_devs[0] = pd0;
+	pd_devs[1] = ERR_PTR(-EPROBE_DEFER);
+	pd_links[0] = device_link_add(consumer, pd0, DL_FLAG_STATELESS);
+	KUNIT_ASSERT_NOT_NULL(test, pd_links[0]);
+	pd_links[1] = NULL;
+
+	anv->pd_count = 2;
+	anv->pd_dev = pd_devs;
+	anv->pd_link = pd_links;
+
+	/* Retained/quarantined controllers keep their domains attached. */
+	WRITE_ONCE(anv->quarantined, true);
+	apple_nvme_detach_genpd(anv);
+	KUNIT_EXPECT_EQ(test, test_pd.detach_calls, 0U);
+	KUNIT_EXPECT_EQ(test, anv->pd_count, 2);
+	KUNIT_EXPECT_NOT_NULL(test, pd_links[0]);
+
+	/* Unretained detach cleans once and nulls slots; second call is a no-op. */
+	WRITE_ONCE(anv->quarantined, false);
+	apple_nvme_detach_genpd(anv);
+	KUNIT_EXPECT_EQ(test, test_pd.detach_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, test_pd.last_power_off);
+	KUNIT_EXPECT_PTR_EQ(test, pd_links[0], NULL);
+	KUNIT_EXPECT_PTR_EQ(test, pd_devs[0], NULL);
+	KUNIT_EXPECT_PTR_EQ(test, pd_devs[1], NULL);
+	KUNIT_EXPECT_EQ(test, anv->pd_count, 0);
+
+	apple_nvme_detach_genpd(anv);
+	KUNIT_EXPECT_EQ(test, test_pd.detach_calls, 1U);
+}
+
+/*
+ * apple_nvme_remove_dead_ctrl_work() must release the driver while still
+ * holding the nvme_ctrl reference that keeps anv and anv->dev alive. Putting
+ * the controller first frees anv when devres has already dropped its kref,
+ * turning device_release_driver(anv->dev) into a slab UAF.
+ */
+static void apple_nvme_test_remove_dead_ctrl_work_order(struct kunit *test)
+{
+	struct device *dev;
+	struct apple_nvme *anv;
+	unsigned int refs_before;
+	int ret;
+
+	dev = kunit_device_register(test, "nvme-dead-ctrl");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	refs_before = kref_read(&dev->kobj.kref);
+
+	anv = kzalloc_obj(*anv);
+	KUNIT_ASSERT_NOT_NULL(test, anv);
+	anv->dev = get_device(dev);
+	kref_init(&anv->ref);
+	INIT_WORK(&anv->remove_work, apple_nvme_remove_dead_ctrl_work);
+
+	ret = nvme_init_ctrl(&anv->ctrl, anv->dev, &nvme_ctrl_ops, 0);
+	if (ret) {
+		kref_put(&anv->ref, apple_nvme_release);
+		KUNIT_FAIL(test, "nvme_init_ctrl failed: %d", ret);
+		return;
+	}
+
+	KUNIT_ASSERT_TRUE(test, queue_work(nvme_wq, &anv->remove_work));
+	flush_workqueue(nvme_wq);
+
+	/*
+	 * anv->ref was 1 (simulating post-devres teardown), so nvme_put_ctrl()
+	 * at the end of remove_work must have freed anv and dropped its device
+	 * reference without triggering a UAF in device_release_driver().
+	 */
+	KUNIT_EXPECT_EQ(test, kref_read(&dev->kobj.kref), refs_before);
+}
+
 static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_inval_status),
 	KUNIT_CASE(apple_nvme_test_inval_fault_injection),
@@ -1218,6 +1359,8 @@ static struct kunit_case apple_nvme_test_cases[] = {
 #ifdef CONFIG_APPLE_GL2_DMA_MEDIATION
 	KUNIT_CASE(apple_nvme_test_gl2_nvmmu_mediation),
 #endif
+	KUNIT_CASE(apple_nvme_test_detach_genpd_null_and_idempotent),
+	KUNIT_CASE(apple_nvme_test_remove_dead_ctrl_work_order),
 	{}
 };
 

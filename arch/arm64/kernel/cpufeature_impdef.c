@@ -365,9 +365,10 @@ static const struct arm64_cpu_capabilities arm64_impdef_features[] = {
 };
 
 /*
- * Restore what these features keep per CPU, on a CPU that was reset without
- * going through CPU hotplug: its enable callbacks do not run again, and a
- * context switch only writes ACTLR when the thread's value changes.
+ * Restore per-CPU implementation-defined state after a CPU reset (system
+ * suspend resume or a reset-vector hotplug return from spin_table_cpus_off):
+ * a context switch only writes ACTLR when the thread's value changes, and
+ * reset clears EL1 system registers.
  */
 void arm64_impdef_cpu_reset_restore(void)
 {
