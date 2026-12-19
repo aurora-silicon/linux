@@ -1591,11 +1591,12 @@ impl Vm {
         let Some(mut inner) = self.inner.try_lock() else { return 0 };
         let VmInner { pt, mappings, binding, .. } = &mut *inner;
         let asid = binding.asid();
-        let mut freed = 0u64;
+        let spare_freed = (pt.drain_spare() as u64).saturating_mul(PAGE_SIZE as u64);
+        let mut bo_freed = 0u64;
         let mut skipped: [*const AuroraBo; 8] = [core::ptr::null(); 8];
         let mut skipped_len = 0usize;
         for _ in 0..64 {
-            if freed >= target {
+            if bo_freed.saturating_add(spare_freed) >= target {
                 break;
             }
             let Some(bo) = mappings
@@ -1635,7 +1636,7 @@ impl Vm {
             };
             match res {
                 Ok(n) => {
-                    freed = freed.saturating_add(n);
+                    bo_freed = bo_freed.saturating_add(n);
                 }
                 Err(gem::PurgeOutcome::Busy) => {
                     if skipped_len < skipped.len() {
@@ -1656,8 +1657,8 @@ impl Vm {
                 }
             }
         }
-        self.ledger.reclaimed.fetch_add(freed, Ordering::Relaxed);
-        freed
+        self.ledger.reclaimed.fetch_add(bo_freed, Ordering::Relaxed);
+        bo_freed.saturating_add(spare_freed)
     }
 
     fn idle_reclaim_eligible(&self, drained: impl FnOnce(u32) -> bool) -> bool {
@@ -1696,7 +1697,7 @@ impl Vm {
         let idle = self.idle_reclaim_eligible(drained);
         let mut seen = [0usize; 64];
         let mut seen_n = 0usize;
-        let mut bytes = 0u64;
+        let mut bytes = (inner.pt.spare_pages() as u64).saturating_mul(PAGE_SIZE as u64);
         for (_, m) in inner.mappings.tree.iter() {
             let Some(bo) = m._bo.as_ref() else { continue };
             let eligible = (!m.evicted && bo.purge_candidate(self.uid))
@@ -1742,12 +1743,16 @@ impl Vm {
 
         let VmInner { pt, mappings, binding, .. } = &mut *inner;
         let asid = binding.asid();
+        let spare_freed = (pt.drain_spare() as u64).saturating_mul(PAGE_SIZE as u64);
         const MAX_VICTIMS_PER_VM: usize = 64;
         let mut skipped = [0usize; 8];
         let mut skipped_n = 0usize;
-        let mut total_freed = 0u64;
+        let mut bo_freed = 0u64;
 
         for _ in 0..MAX_VICTIMS_PER_VM {
+            if bo_freed.saturating_add(spare_freed) >= target {
+                break;
+            }
             // Prefer a fresh victim over retrying one whose SG lease was busy.
             // Aliases can be partially restored or rebound between scans.
             let Some((_, bo)) = mappings.tree.iter().filter_map(|(_, m)| {
@@ -1778,7 +1783,7 @@ impl Vm {
             // been invalidated, and the VM lock excludes bind and restoration.
             let freed = unsafe { gem::release_idle(&bo) };
             self.ledger.reclaimed.fetch_add(freed, Ordering::Relaxed);
-            total_freed = total_freed.saturating_add(freed);
+            bo_freed = bo_freed.saturating_add(freed);
             if freed == 0 {
                 if skipped_n < skipped.len() {
                     skipped[skipped_n] = ptr;
@@ -1787,14 +1792,11 @@ impl Vm {
                     break;
                 }
             }
-            if total_freed >= target {
-                break;
-            }
         }
-        if total_freed == 0 && newly_closed {
+        if bo_freed == 0 && newly_closed {
             self.residency.reopen();
         }
-        total_freed
+        bo_freed.saturating_add(spare_freed)
     }
 
     pub(crate) fn attach_queue(&self, witnessed: u64, names: u64) -> Result {
@@ -2254,13 +2256,14 @@ impl Vm {
             let res = self.apply_batch(&mut g, ops, pages, &mut dropped, &stage);
             g.pt.trace_clean = false;
             g.mappings.trim();
+            let mut reclaimed_l2 = false;
             for (op, _) in ops {
-                g.pt.reclaim_empty(op.va, op.size);
+                reclaimed_l2 |= g.pt.reclaim_empty(op.va, op.size);
             }
             stage(6, 0, None);
             let asid = g.binding.asid();
             if asid != 0 {
-                if ops.len() > 16 || total_pages > 2048 {
+                if reclaimed_l2 || ops.len() > 16 || total_pages > 2048 {
                     self.uat.tlbi_asid(asid);
                 } else {
                     for (op, _) in ops {

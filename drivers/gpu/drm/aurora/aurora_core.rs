@@ -896,7 +896,7 @@ mod tests {
             pt.clear_range(base + SLOT + PG, PG) => 1,
             pt.lookup(base + SLOT + PG) => 0, pt.lookup(base + SLOT + 2 * PG) => zero,
             pt.clear_range(base, SLOT) => 2048, pt.l3_dma_of(base) => 0, pt.lookup(base) => 0);
-        pt.reclaim_empty(base, 3 * SLOT);
+        checks!(!pt.reclaim_empty(base, 3 * SLOT));
         checks!(pt.take_freed_pt().is_empty());
         set_c(&mut pt, base, SLOT, uat::CONST_SCRATCH, scratch);
         eqs!(pt.lookup(base + PG) => scratch);
@@ -910,7 +910,7 @@ mod tests {
         set_c(&mut pt, b2, SLOT, uat::CONST_ZERO, zero);
         eqs!(pt.l3_dma_of(b2) => own, pt.clear_range(b2 + PG, PG) => 1,
             pt.lookup(b2) => zero, pt.lookup(b2 + PG) => 0,
-            pt.unmap_range(base, 16 * SLOT) => 3 * 2048);
+            pt.unmap_range(base, 16 * SLOT) => 3 * 2048, pt.l2_dma(1) => 0);
         free_pt(&mut pt);
     }
 
@@ -932,12 +932,12 @@ mod tests {
         eqs!(pt.clear_range(va, size) => 4, pt.pt_pages => base + 3);
         pt.write_user(va, 16384, VM_RW, |_| 0x5000_0000);
         eqs!(pt.lookup(va) & uat::PTE_ADDR_MASK => 0x5000_0000);
-        pt.reclaim_empty(va, size);
+        checks!(!pt.reclaim_empty(va, size));
         let freed = pt.take_freed_pt();
         eqs!(pt.pt_pages => base + 2, freed.len() => 1);
         uat::PgTable::free_pt_pages(core::ptr::null_mut(), freed);
-        checks!(pt.lookup(va) != 0);
-        eqs!(pt.unmap_range(va, size) => 1, pt.pt_pages => base + 1);
+        checks!(pt.lookup(va) != 0, pt.l2_dma(0) != 0);
+        eqs!(pt.unmap_range(va, size) => 1, pt.pt_pages => base, pt.l2_dma(0) => 0);
         free_pt(&mut pt);
 
         let mut pt = ok!(uat::PgTable::new_user(core::ptr::null_mut()));
@@ -946,18 +946,129 @@ mod tests {
         let tables = pt.pt_pages;
         eqs!(pt.unmap_range(va, size) => 4);
         let freed = pt.take_freed_pt();
-        let kept = [ok!(freed.first()).1, ok!(freed.get(1)).1];
-        eqs!(freed.len() => 2);
+        let kept = [ok!(freed.first()).1, ok!(freed.get(1)).1, ok!(freed.get(2)).1];
+        eqs!(freed.len() => 3);
         checks!(pt.keep_spare(freed).is_empty());
-        eqs!(pt.pt_pages => tables - 2);
+        eqs!(pt.pt_pages => tables - 3, pt.l2_dma(0) => 0, pt.spare_pages() => 3);
         ok!(pt.prepare(va, size));
-        eqs!(pt.pt_pages => tables, pt.lookup(va) => 0);
+        eqs!(pt.pt_pages => tables, pt.lookup(va) => 0, pt.spare_pages() => 0);
         pt.write_user(va, size, VM_RW, |_| 0x5000_0000);
         eqs!(pt.lookup(va + 3 * 16384) & uat::PTE_ADDR_MASK => 0x5000_0000);
-        checks!(kept.contains(&pt.l3_dma_of(va)));
+        checks!(kept.contains(&pt.l3_dma_of(va)), kept.contains(&pt.l2_dma(0)));
         eqs!(pt.unmap_range(va, size) => 4);
         let freed = pt.take_freed_pt();
         checks!(pt.keep_spare(freed).is_empty());
+    }
+
+    #[test]
+    fn test_pt_l2_reclaim_and_drain_spare() {
+        const PG: u64 = 0x4000;
+        const SLOT: u64 = 1 << uat::L2_SHIFT;
+        const L1_SPAN: u64 = 1 << uat::L1_SHIFT;
+        let p = core::ptr::null_mut();
+
+        let mut pt = ok!(uat::PgTable::new(p));
+        let base_pages = pt.pt_pages;
+        let va1_a = L1_SPAN;
+        let va1_b = L1_SPAN + 7 * SLOT;
+        let va1_c = L1_SPAN + 2 * SLOT;
+        let va3 = 3 * L1_SPAN + 3 * SLOT;
+
+        /* Map across multiple L1 and L2 slots; verify hardware L3 DMA readback. */
+        ok!(pt.map_user_range(va1_a, 0x4000_0000, 2 * PG, VM_RW, false));
+        ok!(pt.map_user_range(va1_b, 0x5000_0000, 2 * PG, VM_RO, false));
+        ok!(pt.map_user_range(va3, 0x6000_0000, PG, VM_RW, false));
+        let l3_a = pt.l3_dma_of(va1_a);
+        let l3_b = pt.l3_dma_of(va1_b);
+        let l3_3 = pt.l3_dma_of(va3);
+        let l2_1 = pt.l2_dma(1);
+        let l2_3 = pt.l2_dma(3);
+        checks!(l3_a != 0, l3_b != 0, l3_3 != 0, l3_a != l3_b, l2_1 != 0, l2_3 != 0);
+        eqs!(l3_a & !uat::PTE_ADDR_MASK => 0, l3_b & !uat::PTE_ADDR_MASK => 0,
+            l3_3 & !uat::PTE_ADDR_MASK => 0,
+            pt.lookup(va1_a) & uat::PTE_ADDR_MASK => 0x4000_0000,
+            pt.lookup(va1_a + PG) & uat::PTE_ADDR_MASK => 0x4000_4000,
+            pt.lookup(va1_b + PG) & uat::PTE_ADDR_MASK => 0x5000_4000,
+            pt.lookup(va3) & uat::PTE_ADDR_MASK => 0x6000_0000,
+            pt.pt_pages => base_pages + 5);
+        // SAFETY: `pt.l1_cpu` is a valid L1 page with at least 4 entries.
+        let l1_desc_1 = unsafe { core::ptr::read_volatile(pt.l1_cpu.add(1)) };
+        eqs!(l1_desc_1 => (l2_1 & uat::PTE_ADDR_MASK) | uat::PTE_VALID | uat::PTE_TABLE);
+
+        /* Link a constant table in L1[1], then drop both owned L3s: L2[1] must stay live. */
+        let zero = uat::encode_user_pte(0x7000_0000, VM_RO);
+        ok!(pt.prepare_const(va1_c, SLOT, uat::CONST_ZERO, zero));
+        pt.write_const(va1_c, SLOT, uat::CONST_ZERO);
+        let const_dma = pt.l3_dma_of(va1_c);
+        checks!(const_dma != 0, const_dma != l3_a);
+        eqs!(pt.clear_range(va1_a, 2 * PG) => 2);
+        checks!(!pt.reclaim_empty(va1_a, 2 * PG));
+        eqs!(pt.l3_dma_of(va1_a) => 0, pt.l3_dma_of(va1_b) => l3_b, pt.l2_dma(1) => l2_1);
+        eqs!(pt.clear_range(va1_b, 2 * PG) => 2);
+        checks!(!pt.reclaim_empty(va1_b, 2 * PG));
+        eqs!(pt.l3_dma_of(va1_b) => 0, pt.l3_dma_of(va1_c) => const_dma, pt.l2_dma(1) => l2_1);
+        free_pt(&mut pt);
+
+        /* Clearing the last constant slot in L1[1] must reclaim the now-empty L2[1]. */
+        eqs!(pt.clear_range(va1_c, SLOT) => 2048);
+        checks!(pt.reclaim_empty(va1_c, SLOT));
+        let freed = pt.take_freed_pt();
+        eqs!(freed.len() => 1, ok!(freed.first()).1 => l2_1, pt.l2_dma(1) => 0);
+        // SAFETY: `pt.l1_cpu` is a valid L1 page.
+        eqs!(unsafe { core::ptr::read_volatile(pt.l1_cpu.add(1)) } => 0);
+        uat::PgTable::free_pt_pages(p, freed);
+
+        /* Multi-L1 reclaim drops L1[3]'s L3 and L2 while skipping already-empty L1 slots. */
+        eqs!(pt.clear_range(va3, PG) => 1);
+        checks!(pt.reclaim_empty(L1_SPAN, 3 * L1_SPAN));
+        let freed = pt.take_freed_pt();
+        eqs!(freed.len() => 2, pt.l2_dma(3) => 0);
+        checks!(freed.iter().any(|&(_, d)| d == l3_3), freed.iter().any(|&(_, d)| d == l2_3));
+        // SAFETY: `pt.l1_cpu` is a valid L1 page.
+        eqs!(unsafe { core::ptr::read_volatile(pt.l1_cpu.add(3)) } => 0);
+        uat::PgTable::free_pt_pages(p, freed);
+        /* Only L1 + the shared CONST_ZERO table remain allocated. */
+        eqs!(pt.pt_pages => base_pages + 1);
+
+        /* Explicitly preallocated (pinned) L2 stays linked even after its last L3 is unmapped. */
+        let pinned_dma = ok!(pt.prealloc_l2(5));
+        let va5 = 5 * L1_SPAN;
+        ok!(pt.map_user_range(va5, 0x8000_0000, PG, VM_RW, false));
+        eqs!(pt.clear_range(va5, PG) => 1);
+        checks!(!pt.reclaim_empty(va5, PG));
+        eqs!(pt.l2_dma(5) => pinned_dma, pt.l3_dma_of(va5) => 0);
+        free_pt(&mut pt);
+
+        /* Remapping the reclaimed L1[1] VA works cleanly and reclaims back to baseline. */
+        ok!(pt.map_user_range(va1_a, 0x9000_0000, 2 * PG, VM_RW, false));
+        checks!(pt.l2_dma(1) != 0, pt.l3_dma_of(va1_a) != 0);
+        eqs!(pt.lookup(va1_a) & uat::PTE_ADDR_MASK => 0x9000_0000,
+            pt.lookup(va1_a + PG) & uat::PTE_ADDR_MASK => 0x9000_4000,
+            pt.unmap_range(va1_a, 2 * PG) => 2,
+            pt.l2_dma(1) => 0);
+        free_pt(&mut pt);
+
+        /* User PgTable: drain_spare() frees all cached spares and keeps spare capacity usable. */
+        let mut upt = ok!(uat::PgTable::new_user(p));
+        let ubase = upt.pt_pages;
+        ok!(upt.map_user_range(L1_SPAN, 0x4000_0000, PG, VM_RW, false));
+        ok!(upt.map_user_range(L1_SPAN + SLOT, 0x4001_0000, PG, VM_RW, false));
+        ok!(upt.map_user_range(2 * L1_SPAN, 0x4002_0000, PG, VM_RW, false));
+        eqs!(upt.pt_pages => ubase + 5);
+        eqs!(upt.unmap_range(L1_SPAN, 2 * SLOT) => 2, upt.unmap_range(2 * L1_SPAN, PG) => 1);
+        let freed = upt.take_freed_pt();
+        eqs!(freed.len() => 5, upt.pt_pages => ubase, upt.l2_dma(1) => 0, upt.l2_dma(2) => 0);
+        checks!(upt.keep_spare(freed).is_empty());
+        eqs!(upt.spare_pages() => 5, upt.drain_spare() => 5,
+            upt.spare_pages() => 0, upt.drain_spare() => 0, upt.pt_pages => ubase);
+
+        /* After drain_spare(), keep_spare() must still retain spares without allocating. */
+        ok!(upt.map_user_range(L1_SPAN, 0x4003_0000, PG, VM_RW, false));
+        eqs!(upt.unmap_range(L1_SPAN, PG) => 1);
+        let freed = upt.take_freed_pt();
+        eqs!(freed.len() => 2);
+        checks!(upt.keep_spare(freed).is_empty());
+        eqs!(upt.spare_pages() => 2, upt.drain_spare() => 2, upt.spare_pages() => 0);
     }
 
     #[test]
