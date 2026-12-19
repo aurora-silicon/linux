@@ -1849,6 +1849,23 @@ impl Registry {
         }
         matched
     }
+    /// Bitmask of render slots (`slot < 64`) currently carrying a recorded `missed_event`.
+    pub(in crate::g17) fn render_missed_event_mask(&self) -> u64 {
+        let mut missed = 0u64;
+        let mut mask = self.render.populated_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if slot < 64
+                && self.render.entries[slot]
+                    .as_ref()
+                    .is_some_and(|entry| entry.missed_event)
+            {
+                missed |= 1u64 << slot;
+            }
+        }
+        missed
+    }
     pub(in crate::g17) fn render_needs_rescan(&self) -> bool {
         let mut mask = self.render.populated_mask;
         while mask != 0 {

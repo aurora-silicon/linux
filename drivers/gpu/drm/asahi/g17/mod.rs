@@ -1596,6 +1596,11 @@ struct Shared {
     /// waits for another, and finished after the device mutex is released.
     #[pin]
     render_collector: Mutex<runtime::DeferredBatch>,
+    /// Atomic mirror of `RenderState::entries[slot].missed_event` for `slot < 64`.
+    /// Event passes set bit `slot` with `Release` when a completion arrives for a
+    /// lent pair; returning borrowers clear bit `slot` under `state`. Direct batch
+    /// publishers poll this bit with `Acquire` between packets to yield early.
+    render_missed_events: AtomicU64,
     /// Restrict each scheduler's submit queue to the highest-capacity CPUs (`asahi_max_capacity_cpus`)
     /// on heterogeneous topologies so run and free work stays off efficiency cores. Single-die M5
     /// parts leave legacy drm_sched submit queues unrestricted.
@@ -1955,6 +1960,34 @@ impl Shared {
     fn note_changed(&self) {
         self.renders.notify();
         self.progress.notify();
+    }
+
+    /// Mirrors `entry.missed_event` bits (< 64) for lent render slots so off-lock
+    /// batch publishers can detect waiting completions without taking `state`.
+    pub(in crate::g17) fn note_render_missed_events(&self, slot_mask: u64) {
+        if slot_mask != 0 {
+            self.render_missed_events
+                .fetch_or(slot_mask, Ordering::Release);
+        }
+    }
+
+    /// Clears the mirrored missed-event bit for `slot` under `state` once the
+    /// borrowed pair has returned or its missed flag has been taken.
+    pub(in crate::g17) fn clear_render_missed_event(&self, slot: u8) {
+        if slot < 64 {
+            self.render_missed_events
+                .fetch_and(!(1u64 << slot), Ordering::Release);
+        }
+    }
+
+    /// Clears every mirrored render missed-event bit on a cold firmware reboot.
+    pub(in crate::g17) fn clear_all_render_missed_events(&self) {
+        self.render_missed_events.store(0, Ordering::Release);
+    }
+
+    /// Lock-free check whether an event pass recorded a completion for lent `slot`.
+    pub(in crate::g17) fn render_missed_event(&self, slot: u8) -> bool {
+        slot < 64 && (self.render_missed_events.load(Ordering::Acquire) & (1u64 << slot)) != 0
     }
 
     /// The session's port, valid while `lease` is held: shutdown and device loss join every
@@ -2539,6 +2572,7 @@ impl Gpu {
                     "g17::Shared::worker_deferred"
                 ),
                 render_collector <- new_mutex!(render_collector, "g17::Shared::render_collector"),
+                render_missed_events: AtomicU64::new(0),
                 pin_scheduler_cluster: !m5 || id.num_dies > 1,
                 submitter: AtomicU32::new(u32::MAX),
                 grow <- new_work!("g17::Shared::grow"),

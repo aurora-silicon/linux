@@ -142,6 +142,14 @@ impl event::Queues for Service<'_> {
         // Inline timeout and drain callers may discard the worker hints. The
         // queue owner retains stamps until its borrowed pair returns to scan.
         let matched = self.firmware.queues.retain_render_completions(masks);
+        if matched != [0; 2] {
+            let missed = self.firmware.queues.render_missed_event_mask();
+            self.firmware
+                .primary
+                .state
+                .shared
+                .note_render_missed_events(missed);
+        }
         self.render_masks[0] |= matched[0];
         self.render_masks[1] |= matched[1];
     }
