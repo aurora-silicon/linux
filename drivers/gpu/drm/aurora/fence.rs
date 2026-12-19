@@ -1794,6 +1794,28 @@ impl StampSlot {
         self.retire_to(Some(hw_stamp), gpu_ts, &mut on_pass)
     }
 
+    /// Mark the matching in-flight stamp entry failed without retiring it early, so callers
+    /// that wait for firmware queue retirement (`retired_cursor`) still deliver `err` on the
+    /// fence once hardware retires the slot.
+    pub(crate) fn mark_entry_failed(&self, hw_stamp: u64, err: Error) -> bool {
+        let mut g = self.inner.lock();
+        let delta = (hw_stamp as u32).wrapping_sub(g.retired_stamp as u32) & 0x00ff_ffff;
+        if delta == 0 || delta >= 0x0080_0000 {
+            return false;
+        }
+        let target = g.retired_stamp.wrapping_add(u64::from(delta));
+        let mut i = g.tail;
+        while i != g.head {
+            let idx = i & STAMP_RING_MASK;
+            if g.ring[idx].stamp_value == target {
+                g.ring[idx].failed = Some(err);
+                return true;
+            }
+            i = i.wrapping_add(1);
+        }
+        false
+    }
+
     pub(crate) fn fail_entry(&self, hw_stamp: u64, err: Error) -> bool {
         {
             let mut g = self.inner.lock();

@@ -1866,6 +1866,16 @@ pub(crate) fn populate_v27_2_globals(board: &V27_2BoardInput<'_>, data: &mut [u8
             put_u32(data, target, val);
         }
     }
+    /* On G13 firmware 27.2, Globals +0x9c8 (cl_context_switch_timeout_ms) and +0x9cc
+     * (cl_kill_timeout_ms) count in 1 ms ticks rather than 4 ms ticks, so 750 kills
+     * legitimate 1.5 s compute dispatches under contention (`compute.starve` / `mix.wedge`). */
+    if soc.is_g13 {
+        for (off, val) in [(0x9c8usize, 2500u32), (0x9cc, 3000)] {
+            if let Some(target) = layout.globals_at(off) {
+                put_u32(data, target, val);
+            }
+        }
+    }
     Ok(())
 }
 

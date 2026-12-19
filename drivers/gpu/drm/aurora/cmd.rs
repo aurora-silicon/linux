@@ -2036,7 +2036,14 @@ pub(crate) fn sksm_scene_registers(
     (scratch, pm_metric)
 }
 
-pub(crate) const M5_TVB_BLOCKS: usize = 48;
+/// Initial G17P HAL200 parameter-buffer block inventory (`32 × 128 KiB = 4 MiB`,
+/// matching stock `TVB_INITIAL_PAGES`); ahead-of-render auto-growth and firmware
+/// `host_req` growth expand on demand and idle shrink returns to this floor.
+pub(crate) const G17P_TVB_BLOCKS: usize = 32;
+/// Initial M5 / HAL300 parameter-buffer block inventory (`16 × 512 KiB = 8 MiB`),
+/// comfortably above every board's `min_parameter_buffer` (`1.5–5 MiB`); idle
+/// promotion and firmware TVB growth expand on demand and idle shrink returns here.
+pub(crate) const M5_TVB_BLOCKS: usize = 16;
 pub(crate) const M5_PB_BLOCK_PAGES: usize = 16;
 const M5_GROUP: usize = 33;
 const M5_MAX_SLOTS: usize = 7 * 0x1800 / M5_PB_BLOCK_PAGES / M5_GROUP * M5_GROUP;
@@ -2057,6 +2064,22 @@ pub(crate) struct PbLayout {
 
 pub(crate) const G17P_PB_GROW_STEP: usize = 10;
 pub(crate) const G17P_PB_GROW_FOUR_CLUSTERS: usize = 32;
+const G17P_NORMAL_MEMORY_SHARE: u64 = 64;
+const G17P_PB_BLOCK_BYTES: u64 = 0x20000;
+
+/// Scale the 128 KiB-block tiler heap normal maximum (`BM+0x80` and automatic pre-render
+/// growth cap) to 1/64 of RAM, clamped to `G17P_PB_NORMAL_BLOCKS..=G17P_PB_MAX_BLOCKS`
+/// (drm/asahi `neo_normal_blocks`, `g17/buffer/layout.rs`).
+pub(crate) const fn g17p_normal_blocks(ram: u64) -> usize {
+    let blocks = ram / G17P_NORMAL_MEMORY_SHARE / G17P_PB_BLOCK_BYTES;
+    if blocks < G17P_PB_NORMAL_BLOCKS as u64 {
+        G17P_PB_NORMAL_BLOCKS
+    } else if blocks > G17P_PB_MAX_BLOCKS as u64 {
+        G17P_PB_MAX_BLOCKS
+    } else {
+        blocks as usize
+    }
+}
 
 impl PbLayout {
     pub(crate) const fn new(m5: bool, ram: u64) -> Self {
@@ -2065,14 +2088,15 @@ impl PbLayout {
 
     pub(crate) const fn new_for(m5: bool, ram: u64, four_cluster_g17p: bool) -> Self {
         if !m5 {
+            let normal_blocks = if four_cluster_g17p {
+                G17P_PB_MAX_BLOCKS
+            } else {
+                g17p_normal_blocks(ram)
+            };
             return Self {
                 m5,
                 slots: G17P_PB_BLOCK_SLOTS,
-                normal_blocks: if four_cluster_g17p {
-                    G17P_PB_BLOCK_SLOTS
-                } else {
-                    G17P_PB_NORMAL_BLOCKS
-                },
+                normal_blocks,
                 grow_step: if four_cluster_g17p {
                     G17P_PB_GROW_FOUR_CLUSTERS
                 } else {
@@ -2116,6 +2140,30 @@ impl PbLayout {
             0x48000
         }
     }
+
+    pub(crate) const fn control_off(self) -> usize {
+        if self.m5 {
+            0x300
+        } else {
+            G17P_PB_CONTROL
+        }
+    }
+
+    pub(crate) const fn blocks_off(self) -> usize {
+        if self.m5 {
+            0x4000
+        } else {
+            G17P_PB_BLOCK_TABLE
+        }
+    }
+
+    pub(crate) const fn block_pages(self) -> usize {
+        if self.m5 {
+            M5_PB_BLOCK_PAGES
+        } else {
+            G17P_PB_BLOCK_PAGES
+        }
+    }
 }
 
 const _: () = {
@@ -2128,6 +2176,11 @@ const _: () = {
 };
 
 pub(crate) const G17P_PB_BLOCK_SLOTS: usize = 0x0d1a;
+/// The most blocks a G17P heap can hold: the block table is a ring that keeps one slot empty
+/// (drm/asahi `TVB_MAX_BLOCKS`, `hw/t8140.rs`). The normal maximum (drm/asahi
+/// `NORMAL_MAX_BLOCKS_FOUR_CLUSTERS` on four-cluster parts) stops here: `encode_sksm_pb_growth`
+/// refuses a target of `G17P_PB_BLOCK_SLOTS`, so growth aimed at it would never install.
+pub(crate) const G17P_PB_MAX_BLOCKS: usize = G17P_PB_BLOCK_SLOTS - 1;
 pub(crate) const G17P_PB_NORMAL_BLOCKS: usize = 0x45e;
 pub(crate) const G17P_PB_PAGE_LIST: usize = 0x8000;
 pub(crate) const G17P_PB_CONTROL: usize = 0x20000;
@@ -2285,6 +2338,53 @@ pub(crate) fn encode_sksm_pb_page_list(out: &mut [u8], layout: PbLayout, block_g
             put_u32(out, pages_off + (idx * pages_per_blk + pg) * 4, first_pg + (pg as u32));
         }
     }
+}
+
+/// Reset a drained SKSM parameter buffer graph (HAL200 G17P or HAL300 M5) back to its
+/// initial `base_blocks` inventory, clearing extended block-table/page-list entries and
+/// resetting the PB control block while preserving static header pointers, counters,
+/// and scene descriptors for subsequent kicks on the same open queue.
+pub(crate) fn encode_sksm_pb_shrink(
+    pb: &mut [u8],
+    layout: PbLayout,
+    base_blocks: &[u64],
+) -> Result<u32> {
+    let slots = layout.slots;
+    let pages_per_blk = layout.block_pages();
+    let blocks_off = layout.blocks_off();
+    let control_off = layout.control_off();
+    if pb.len() < layout.bytes() || base_blocks.is_empty() || base_blocks.len() >= slots {
+        return Err(EINVAL);
+    }
+    let page = |va: u64| -> Option<u32> {
+        if va < COMPACT_USER_BASE || va % 0x8000 != 0 {
+            return None;
+        }
+        u32::try_from(compact_va(va) / 0x8000)
+            .ok()
+            .filter(|p| p.checked_add(pages_per_blk as u32 - 1).is_some())
+    };
+    if base_blocks.iter().any(|&va| page(va).is_none()) {
+        return Err(EINVAL);
+    }
+    let n = base_blocks.len() as u32;
+    let pages = (base_blocks.len() * pages_per_blk) as u32;
+    if (pages as usize) * 4 > layout.page_bytes {
+        return Err(EINVAL);
+    }
+
+    pb[blocks_off..blocks_off + slots * 8].fill(0);
+    for (idx, &bva) in base_blocks.iter().enumerate() {
+        let first = page(bva).unwrap_or(0);
+        wr!(pb; d blocks_off + idx * 8 => first, d blocks_off + idx * 8 + 4 => 0);
+    }
+    encode_sksm_pb_page_list(pb, layout, base_blocks);
+    wr!(pb;
+        d 0x34 => pages, d 0x3c => n, d 0x40 => 0u32, d 0x54 => pages.saturating_sub(1),
+    );
+    pb[control_off..control_off + 0x80].fill(0);
+    wr!(pb; d control_off => n, d control_off + 0x04 => n, d control_off + 0x60 => 1u32);
+    Ok(pages)
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]

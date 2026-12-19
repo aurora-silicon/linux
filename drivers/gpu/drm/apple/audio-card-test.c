@@ -1076,6 +1076,91 @@ static void dcpaud_unbind_native_pcm_close_test(struct kunit *test)
 }
 #endif
 
+static int dcpaud_test_create_eld_fail(struct dcp_audio *dcpaud)
+{
+	return -ENOMEM;
+}
+
+/*
+ * Unbind clears card-owned pointers after void_work drains so a subsequent
+ * sleep callback cannot dereference a freed substream/pcm.
+ */
+static void dcpaud_sleep_quiesce_after_unbind_test(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *dcpaud = dcpaud_card_test_setup(test, &pdev);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcpaud->card);
+	KUNIT_ASSERT_NOT_NULL(test, dcpaud->substream);
+	KUNIT_ASSERT_NOT_NULL(test, dcpaud->eld_ctl);
+	if (IS_ENABLED(CONFIG_SND_JACK))
+		KUNIT_ASSERT_NOT_NULL(test, dcpaud->jack);
+
+	dcpaud_comp_unbind(&pdev->dev, NULL, NULL);
+
+	KUNIT_EXPECT_NULL(test, dcpaud->card);
+	KUNIT_EXPECT_NULL(test, dcpaud->substream);
+	KUNIT_EXPECT_NULL(test, dcpaud->eld_ctl);
+	KUNIT_EXPECT_NULL(test, dcpaud->jack);
+
+	dcpaud_sleep_quiesce(dcpaud);
+	KUNIT_EXPECT_EQ(test, dcpaud_pm_prepare(&pdev->dev), 0);
+	KUNIT_EXPECT_EQ(test, dcpaud_system_suspend(&pdev->dev), 0);
+}
+
+static void dcpaud_sleep_quiesce_after_standalone_quiesce_test(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *dcpaud = dcpaud_card_test_setup(test, &pdev);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcpaud->card);
+	KUNIT_ASSERT_NOT_NULL(test, dcpaud->substream);
+	KUNIT_ASSERT_NOT_NULL(test, dcpaud->eld_ctl);
+	if (IS_ENABLED(CONFIG_SND_JACK))
+		KUNIT_ASSERT_NOT_NULL(test, dcpaud->jack);
+
+	dcpaud_quiesce_standalone(dcpaud, pdev, true);
+
+	KUNIT_EXPECT_NULL(test, dcpaud->card);
+	KUNIT_EXPECT_NULL(test, dcpaud->substream);
+	KUNIT_EXPECT_NULL(test, dcpaud->eld_ctl);
+	KUNIT_EXPECT_NULL(test, dcpaud->jack);
+
+	dcpaud_sleep_quiesce(dcpaud);
+	KUNIT_EXPECT_EQ(test, dcpaud_pm_prepare(&pdev->dev), 0);
+	KUNIT_EXPECT_EQ(test, dcpaud_system_suspend(&pdev->dev), 0);
+}
+
+static void dcpaud_init_snd_card_err_clears_ptrs_test(struct kunit *test)
+{
+	struct dcp_audio *dcpaud = kunit_kzalloc(test, sizeof(*dcpaud), GFP_KERNEL);
+	struct platform_device *pdev;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcpaud);
+	pdev = kunit_platform_device_alloc(test, "dcpaud-card-err", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pdev), 0);
+	platform_set_drvdata(pdev, dcpaud);
+	kref_init(&dcpaud->refcount);
+	dcpaud->dev = &pdev->dev;
+	dcpaud->port_name = "Test";
+	dcpaud->port_id = "Test";
+	mutex_init(&dcpaud->data_lock);
+	mutex_init(&dcpaud->runtime_lock);
+	INIT_DELAYED_WORK(&dcpaud->void_work, dcpaud_void_work);
+
+	kunit_activate_static_stub(test, dcpaud_create_eld_ctl,
+				   dcpaud_test_create_eld_fail);
+
+	KUNIT_EXPECT_EQ(test, dcpaud_init_snd_card(dcpaud), -ENOMEM);
+	KUNIT_EXPECT_NULL(test, dcpaud->card);
+	KUNIT_EXPECT_NULL(test, dcpaud->substream);
+	KUNIT_EXPECT_NULL(test, dcpaud->eld_ctl);
+	KUNIT_EXPECT_NULL(test, dcpaud->jack);
+
+	dcpaud_sleep_quiesce(dcpaud);
+}
+
 static struct kunit_case dcpaud_card_cases[] = {
 	KUNIT_CASE(dcpaud_card_unbound_test),
 	KUNIT_CASE(dcpaud_disconnect_after_close_test),
@@ -1089,6 +1174,9 @@ static struct kunit_case dcpaud_card_cases[] = {
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	KUNIT_CASE(dcpaud_unbind_native_pcm_close_test),
 #endif
+	KUNIT_CASE(dcpaud_sleep_quiesce_after_unbind_test),
+	KUNIT_CASE(dcpaud_sleep_quiesce_after_standalone_quiesce_test),
+	KUNIT_CASE(dcpaud_init_snd_card_err_clears_ptrs_test),
 	{}
 };
 
