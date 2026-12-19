@@ -42,6 +42,14 @@ MUTATIONS = {
         '\t\t       hibernate_platform_pfn_nosave(PHYS_PFN(rel));',
         'kept = hibernate_platform_pfn_nosave(PHYS_PFN(rel));',
     ),
+    'release-address-by-value': (
+        'rel -= first_rel;',
+        ';',
+    ),
+    'release-address-presence-only': (
+        'rel -= first_rel;',
+        'rel = 1;',
+    ),
     'mbox-nomap-not-kept': (
         'kept = aura_hibernate_range_nosave(mbox, mbox + 1);',
         'kept = aura_hibernate_pfn_nosave(PHYS_PFN(mbox));',
@@ -132,8 +140,7 @@ static struct { unsigned long start, end; } aura_nosave[AURA_NOSAVE_MAX];
 static unsigned int aura_nosave_count;
 
 struct arm64_hibernate_layout {
-	bool have_base;
-	u64 base;
+	bool spin_table_moves;
 	u64 ex[2][2];
 	int nex;
 };
@@ -478,7 +485,7 @@ static void setup_t6040_boot(int64_t delta, bool shift_exec_win)
 
 int main(void)
 {
-	u64 h0, hm1, h_nomap, h_omit_cpu0, h_bad;
+	u64 h0, hm1, h_nomap, h_omit_cpu0, h_table, h_bad;
 
 	/* T8103 boot 0 vs boot -1 (real +0x534000 iBoot KASLR slide): must match. */
 	setup_t8103_boot(0, true, 0, false);
@@ -498,6 +505,13 @@ int main(void)
 	h_omit_cpu0 = hibernate_boot_layout();
 	CHECK(h_omit_cpu0 == h0);
 
+	/* The spin table moved as a whole against the mailbox (J815, 64 KiB): must match. */
+	setup_t8103_boot(0, true, 0, false);
+	for (int i = 1; i < 8; i++)
+		cpu_nodes[i].rel -= 0x10000;
+	h_table = hibernate_boot_layout();
+	CHECK(h_table == h0);
+
 	/* Fail closed: shifting a memblock region outside the fixed layout must mismatch. */
 	setup_t8103_boot(0, true, PAGE_SIZE, false);
 	h_bad = hibernate_boot_layout();
@@ -508,7 +522,7 @@ int main(void)
 	h_bad = hibernate_boot_layout();
 	CHECK(h_bad != h0);
 
-	/* Fail closed: changing a secondary CPU's offset from the S2R mailbox must mismatch. */
+	/* Fail closed: changing one secondary CPU's place in the spin table must mismatch. */
 	setup_t8103_boot(0, true, 0, false);
 	cpu_nodes[3].rel += 0x40;
 	h_bad = hibernate_boot_layout();

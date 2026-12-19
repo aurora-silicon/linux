@@ -145,8 +145,9 @@ static bool aura_hibernate_range_nosave(u64 start, u64 end)
  * again finds the release target the boot kernel wrote (both kernels run at the
  * window's fixed address), and the T6040 sleep driver takes this boot's mailbox
  * from aura's tree after the restore. What has to match is the spin table's
- * shape (the same CPUs, at the same offsets from the mailbox) and that this
- * boot keeps all of it out of the image.
+ * shape (the same CPUs, at the same distances from each other) and that this
+ * boot keeps all of it out of the image. aura places the spin table and the
+ * mailbox independently, so the distance between those two is not compared.
  */
 static u64 aura_hibernate_layout(u64 h, struct arm64_hibernate_layout *lay)
 {
@@ -169,8 +170,7 @@ static u64 aura_hibernate_layout(u64 h, struct arm64_hibernate_layout *lay)
 		h = arm64_hibernate_layout_mix(h, v, len);
 	}
 	if (np && !of_property_read_u64(np, "aurora,s2r-mailbox", &mbox)) {
-		lay->have_base = true;
-		lay->base = mbox;
+		lay->spin_table_moves = true;
 		kept = aura_hibernate_range_nosave(mbox, mbox + 1);
 		h = arm64_hibernate_layout_mix(h, "aurora,s2r-mailbox",
 					       strlen("aurora,s2r-mailbox"));

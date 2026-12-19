@@ -172,7 +172,7 @@ static bool hibernate_platform_pfn_nosave(unsigned long pfn)
 static u64 hibernate_boot_layout(void)
 {
 	struct arm64_hibernate_layout lay = {};
-	u64 h = 0xcbf29ce484222325ULL, rel, hwid;
+	u64 h = 0xcbf29ce484222325ULL, first_rel = 0, rel, hwid;
 	struct memblock_region *r;
 	struct device_node *np;
 	u8 kept;
@@ -187,18 +187,20 @@ static u64 hibernate_boot_layout(void)
 		kept = !memblock_is_map_memory(rel) ||
 		       hibernate_platform_pfn_nosave(PHYS_PFN(rel));
 		/*
-		 * Where the platform's boot loader moves its spin table with the
-		 * boot object (lay.have_base), only whether a CPU has a release
-		 * address counts, and that this boot keeps it out of the image.
-		 * The restored kernel never writes the image's release addresses
-		 * (cpu_prepare runs once, at boot; after a restore its CPUs come
-		 * from the boot kernel's pen or the platform's power-on), and
-		 * aura places the spin table and the mailbox independently, so
-		 * their distance can change between two boots, which would refuse
-		 * a valid image.
+		 * Where the platform's boot loader moves its spin table between
+		 * boots, the table as a whole may move and only its shape has
+		 * to match: the same CPUs with the same distances between their
+		 * release addresses. The restored kernel never writes the
+		 * image's release addresses (cpu_prepare runs once, at boot;
+		 * after a restore its CPUs come from the boot kernel's pen or
+		 * the platform's power-on), and the loader places the table
+		 * independently of its other allocations.
 		 */
-		if (lay.have_base)
-			rel = !!rel;
+		if (lay.spin_table_moves) {
+			if (!first_rel)
+				first_rel = rel;
+			rel -= first_rel;
+		}
 		h = arm64_hibernate_layout_mix(h, &hwid, sizeof(hwid));
 		h = arm64_hibernate_layout_mix(h, &rel, sizeof(rel));
 		h = arm64_hibernate_layout_mix(h, &kept, sizeof(kept));
