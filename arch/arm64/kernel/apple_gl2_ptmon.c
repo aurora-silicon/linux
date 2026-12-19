@@ -1890,21 +1890,6 @@ void apple_gl2_ptmon_parked_mask(struct cpumask *dst)
 }
 EXPORT_SYMBOL_GPL(apple_gl2_ptmon_parked_mask);
 
-/*
- * Cluster hotplug is serialized by the CPU hotplug write lock. Keep its
- * requests separate from the system suspend broadcast. Each parked target
- * replies in its own slot with HELD, STOPPED or a negative errno.
- */
-enum ptmon_cluster_phase {
-	PTMON_IDLE,
-	PTMON_HOLD,
-	PTMON_HELD,
-	PTMON_STOP,
-	PTMON_STOPPING,
-	PTMON_STOPPED,
-	PTMON_RELEASE,
-};
-
 static int ptmon_cluster_phase[GL2_PT_MAX_CPUS];
 
 static bool ptmon_cluster_idle(unsigned int cpu)
@@ -1930,9 +1915,7 @@ static int ptmon_cluster_request(const struct cpumask *cpus, int request, int re
 			/* Acquire the target's mask updates before reporting STOPPED. */
 			int phase = smp_load_acquire(&ptmon_cluster_phase[cpu]);
 
-			if (phase < 0)
-				ret = phase;
-			else if (phase != reply)
+			if (!ptmon_cluster_replied(phase, reply, &ret))
 				break;
 		}
 		if (cpu >= nr_cpu_ids)
@@ -1950,19 +1933,15 @@ static void ptmon_cluster_hold(unsigned int cpu, u64 mpidr)
 	int ret;
 
 	ret = ops->cpu_hold ? ops->cpu_hold(mpidr) : 0;
-	if (ret > 0)
-		ret = -EIO;
-	if (cmpxchg(phase, PTMON_HOLD, ret ?: PTMON_HELD) != PTMON_HOLD || ret)
+	if (!ptmon_cluster_ack_hold(phase, ret))
 		goto restore;
 
 	while (READ_ONCE(*phase) == PTMON_HELD)
 		wfe();
-	if (cmpxchg(phase, PTMON_STOP, PTMON_STOPPING) != PTMON_STOP)
+	if (!ptmon_cluster_claim_stop(phase))
 		goto restore;
 
 	ret = ptmon_cpu_suspend_enter(0);
-	if (ret > 0)
-		ret = -EIO;
 	if (!ret) {
 		ops->cpu_stop(mpidr);
 		cpumask_set_cpu(cpu, &ptmon_cpus_off);
@@ -1971,11 +1950,7 @@ static void ptmon_cluster_hold(unsigned int cpu, u64 mpidr)
 		cpumask_clear_cpu(cpu, &ptmon_cpus_parked);
 	}
 
-	if (cmpxchg(phase, PTMON_STOPPING, ret ?: PTMON_STOPPED) == PTMON_RELEASE) {
-		/* After a timeout, publish the boot path to the next cpu_boot(). */
-		smp_store_release(phase, PTMON_IDLE);
-	}
-	if (!ret) {
+	if (ptmon_cluster_finish_stop(phase, ret)) {
 		while (READ_ONCE(*phase) == PTMON_STOPPED)
 			wfe();
 		ops->cpu_off(mpidr);
@@ -2017,12 +1992,8 @@ int apple_gl2_ptmon_power_off_cpus(const struct cpumask *cpus)
 	 * partial failure. A CPU already in PREPARE_SLEEP owns its slot until
 	 * it publishes whether it needs a reset or can still unpark.
 	 */
-	for_each_cpu(cpu, cpus) {
-		int *phase = &ptmon_cluster_phase[cpu];
-
-		if (xchg(phase, PTMON_RELEASE) != PTMON_STOPPING)
-			WRITE_ONCE(*phase, PTMON_IDLE);
-	}
+	for_each_cpu(cpu, cpus)
+		ptmon_cluster_release(&ptmon_cluster_phase[cpu]);
 	dsb(ish);
 	sev();
 	return ret;

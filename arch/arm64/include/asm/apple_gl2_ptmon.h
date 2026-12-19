@@ -5,6 +5,7 @@
 #ifndef __ASSEMBLER__
 
 #include <linux/apple_gl2_ftpm.h>
+#include <linux/atomic.h>
 #include <linux/bits.h>
 #include <linux/build_bug.h>
 #include <linux/cpumask.h>
@@ -762,6 +763,67 @@ struct apple_gl2_ptmon_trace {
 	struct apple_gl2_ptmon_step steps[PTMON_STEP_COUNT];
 	struct apple_gl2_ptmon_selfcheck selfcheck;
 };
+
+/*
+ * Cluster hotplug is serialized by the CPU hotplug write lock. Keep its
+ * requests separate from the system suspend broadcast. Each parked target
+ * replies in its own slot with HELD, STOPPED or a negative errno.
+ */
+enum ptmon_cluster_phase {
+	PTMON_IDLE,
+	PTMON_HOLD,
+	PTMON_HELD,
+	PTMON_STOP,
+	PTMON_STOPPING,
+	PTMON_STOPPED,
+	PTMON_RELEASE,
+};
+
+static inline int ptmon_cluster_reply(int ret, int success)
+{
+	if (ret > 0)
+		ret = -EIO;
+	return ret ?: success;
+}
+
+static inline bool ptmon_cluster_ack_hold(int *phase, int ret)
+{
+	int reply = ptmon_cluster_reply(ret, PTMON_HELD);
+
+	return cmpxchg(phase, PTMON_HOLD, reply) == PTMON_HOLD && !ret;
+}
+
+static inline bool ptmon_cluster_claim_stop(int *phase)
+{
+	return cmpxchg(phase, PTMON_STOP, PTMON_STOPPING) == PTMON_STOP;
+}
+
+/* A committed target must power off even if the requester timed out. */
+static inline bool ptmon_cluster_finish_stop(int *phase, int ret)
+{
+	int reply = ptmon_cluster_reply(ret, PTMON_STOPPED);
+
+	if (cmpxchg(phase, PTMON_STOPPING, reply) == PTMON_RELEASE) {
+		/* Publish the boot path to the next cpu_boot(). */
+		smp_store_release(phase, PTMON_IDLE);
+	}
+	return !ret;
+}
+
+/* Record errors but wait for the remaining targets to reply. */
+static inline bool ptmon_cluster_replied(int phase, int reply, int *error)
+{
+	if (phase < 0)
+		*error = phase;
+	return phase < 0 || phase == reply;
+}
+
+static inline void ptmon_cluster_release(int *phase)
+{
+	/* Only a target in the middle of a stop must clear its own slot. */
+	if (xchg(phase, PTMON_RELEASE) != PTMON_STOPPING)
+		WRITE_ONCE(*phase, PTMON_IDLE);
+}
 
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON
 DECLARE_STATIC_KEY_FALSE(apple_gl2_ptmon_enabled);
