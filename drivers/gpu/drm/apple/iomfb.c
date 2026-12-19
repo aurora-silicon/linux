@@ -2000,6 +2000,64 @@ void iomfb_v27_blm_kick(struct apple_dcp *dcp)
 		drm_framebuffer_put(old_pending);
 }
 
+void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
+			      const struct drm_display_mode *mode,
+			      const struct drm_display_mode *phys_mode,
+			      bool primary_only,
+			      struct drm_framebuffer *primary_fb,
+			      const struct dcp_swap_submit_req_h17p *req)
+{
+	bool single_surface = primary_only;
+	unsigned int l;
+
+	for (l = 1; single_surface && l < SWAP_SURFACES; l++)
+		if (!req->surf_null[l])
+			single_surface = false;
+
+	if (dcp_v27_idle_cache_supported(dcp)) {
+		if (!single_surface) {
+			iomfb_v27_idle_cache_on_present(dcp, &req->surf[0].base,
+							&req->swap.src_rect[0],
+							&req->swap.dst_rect[0],
+							false);
+		} else if (req->swap.swap_enabled & BIT(0)) {
+			const struct dcp_rect *src = &req->swap.src_rect[0];
+			const struct dcp_rect *dst = &req->swap.dst_rect[0];
+			bool valid = !req->surf_null[0] &&
+				     iomfb_v27_idle_cache_fb_eligible(primary_fb) &&
+				     iomfb_v27_idle_cache_modes_eligible(mode, phys_mode,
+									 src, dst);
+
+			iomfb_v27_idle_cache_on_present(dcp, &req->surf[0].base,
+							src, dst, valid);
+		} else {
+			iomfb_v27_idle_cache_kick(dcp);
+		}
+	}
+	if (dcp_v27_blm_settle_supported(dcp)) {
+		if (!single_surface) {
+			iomfb_v27_blm_on_present(dcp, NULL, 0,
+						 &req->surf[0].base,
+						 &req->swap.src_rect[0],
+						 &req->swap.dst_rect[0],
+						 0, false);
+		} else if (req->swap.swap_enabled & BIT(0)) {
+			bool valid = !req->surf_null[0] && primary_fb &&
+				     req->surf_iova[0];
+
+			iomfb_v27_blm_on_present(dcp, primary_fb,
+						 req->surf_iova[0],
+						 &req->surf[0].base,
+						 &req->swap.src_rect[0],
+						 &req->swap.dst_rect[0],
+						 drm_mode_vrefresh(mode),
+						 valid);
+		} else {
+			iomfb_v27_blm_kick(dcp);
+		}
+	}
+}
+
 static void iomfb_v27_idle_invalidate_locked(struct apple_dcp *dcp,
 					     struct iomfb_v27_blm_refs *refs)
 {
@@ -8031,6 +8089,8 @@ int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
 	}
 	primary = crtc->primary ? drm_atomic_get_new_plane_state(commit, crtc->primary) : NULL;
 	in->primary_shown = primary && primary->crtc == crtc && primary->visible && primary->fb;
+	in->primary_only = crtc->primary &&
+			   !(crtc_state->plane_mask & ~drm_plane_mask(crtc->primary));
 
 	drm_mode_copy(&in->mode, &crtc_state->mode);
 	drm_mode_copy(&in->phys_mode, dcp_crtc_phys_mode(crtc_state));
@@ -8772,6 +8832,78 @@ bool iomfb_apply_backlight_h17p(struct apple_dcp *dcp,
 	dcp->edr_present_sdr = present.nits;
 	iomfb_encode_backlight_h17p(wire, present.nits,
 				    dcp->brightness.maximum, !ret);
+	return true;
+}
+
+bool iomfb_apply_backlight_v27(struct apple_dcp *dcp,
+			       const struct dcp_swap_submit_req_h17p *request,
+			       u8 *brightness_update, u64 *brightness_nits)
+{
+	struct iomfb_transaction *transaction = dcp->iomfb.active;
+	struct dcp_backlight_present present;
+	bool have_surface;
+	int ret;
+
+	lockdep_assert_held(&dcp->iomfb.lock);
+	*brightness_update = 0;
+	*brightness_nits = 0;
+
+	if (!dcp_backlight_active(dcp)) {
+		if (!dcp_has_panel(dcp)) {
+			u64 nits;
+
+			if (dcp->fw_compat != DCP_FIRMWARE_V_27_0)
+				return true;
+			if (!iomfb_present_has_surface_h17p(request))
+				return true;
+			if (xchg(&dcp->brightness.update, false)) {
+				if (dcp_ext_backlight_nits(dcp, &nits)) {
+					*brightness_update = 1;
+					*brightness_nits = nits;
+				} else if (dcp->connector &&
+					   READ_ONCE(dcp->connector->bl_level) >= 0) {
+					/* DisplayAttributes may still be on their way. */
+					smp_store_release(&dcp->brightness.update,
+							  true);
+				}
+			}
+			return true;
+		}
+		if (!dcp->brightness.maximum)
+			return false;
+		dcp->edr_present_sdr = 0;
+		return true;
+	}
+	if (!transaction || !dcp->brightness.maximum) {
+		/* The caller drops this present ("swap failed"): say why. */
+		dev_warn_ratelimited(dcp->dev,
+				     "present dropped: transaction %d brightness maximum %u\n",
+				     !!transaction, dcp->brightness.maximum);
+		return false;
+	}
+	have_surface = iomfb_present_has_surface_h17p(request);
+	/*
+	 * Firmware 27 takes a swap with no surface of its own (a plane removed
+	 * alone, every plane off) with the brightness block idle, as macOS sends
+	 * its cursor and clear swaps. The level waits for a present of a surface.
+	 */
+	if (!have_surface && dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
+		dcp->edr_present_sdr = 0;
+		return true;
+	}
+	ret = dcp_backlight_prepare(dcp, have_surface, &present);
+	if (ret && ret != -EALREADY) {
+		dev_warn_ratelimited(dcp->dev,
+				     "present dropped: backlight prepare %d\n", ret);
+		return false;
+	}
+	if (!ret) {
+		transaction->backlight = present;
+		transaction->backlight_reserved = true;
+		*brightness_update = 1;
+		*brightness_nits = iomfb_nits_binary64_h17p(present.nits);
+	}
+	dcp->edr_present_sdr = present.nits;
 	return true;
 }
 

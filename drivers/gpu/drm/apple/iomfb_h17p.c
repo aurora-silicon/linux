@@ -160,7 +160,7 @@ void iomfb_serialize_present_h17p(struct dcp_present_h17p *wire,
 }
 
 /* Integer commanded nits are exact binary64 values; no kernel FP is needed. */
-static u64 iomfb_nits_binary64_h17p(u32 nits)
+u64 iomfb_nits_binary64_h17p(u32 nits)
 {
 	u64 value = 0;
 	unsigned int exponent;

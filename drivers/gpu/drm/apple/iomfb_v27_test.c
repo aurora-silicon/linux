@@ -42,6 +42,7 @@
 #include "dcp.h"
 #include "dcp-internal.h"
 #include "iomfb.h"
+#include "iomfb_h17p.h"
 #include "iomfb_internal.h"
 #include "iomfb_v27.h"
 #include "plane.h"
@@ -2509,6 +2510,250 @@ static void v27_panel_edr_poweroff_sdr_no_boost_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp->edr_hm, 0U);
 }
 
+static void v27_apply_backlight_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct apple_connector *con = kunit_kzalloc(test, sizeof(*con), GFP_KERNEL);
+	struct dcp_swap_submit_req_h17p *req = kunit_kzalloc(test, sizeof(*req), GFP_KERNEL);
+	struct iomfb_transaction tx = {};
+	struct device *dev;
+	u64 expected, nits;
+	u8 update;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, con);
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	dev = drm_kunit_helper_alloc_device(test);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	dcp->dev = dev;
+	mutex_init(&dcp->iomfb.lock);
+	spin_lock_init(&dcp->backlight.lock);
+	dcp->connector = con;
+	dcp->ext_backlight = true;
+	dcp->ext_bl_min = 4U << 16;
+	dcp->ext_bl_max = 600U << 16;
+	con->bl_level = 500;
+	KUNIT_ASSERT_TRUE(test, dcp_ext_backlight_nits(dcp, &expected));
+
+	/* External non-v27 swaps leave brightness output zeroed and flag intact. */
+	dcp->fw_compat = DCP_FIRMWARE_H17P;
+	dcp->brightness.update = true;
+	memset(req->surf_null, 1, sizeof(req->surf_null));
+	req->surf_null[0] = 0;
+	update = 0xa5;
+	nits = 0xa5a5a5a5a5a5a5a5ULL;
+	mutex_lock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_TRUE(test, iomfb_apply_backlight_v27(dcp, req, &update, &nits));
+	mutex_unlock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_EQ(test, update, (u8)0);
+	KUNIT_EXPECT_EQ(test, nits, 0ULL);
+	KUNIT_EXPECT_TRUE(test, dcp->brightness.update);
+
+	/* External FW 27 surface-less swap keeps the update pending. */
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	req->surf_null[0] = 1;
+	mutex_lock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_TRUE(test, iomfb_apply_backlight_v27(dcp, req, &update, &nits));
+	mutex_unlock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_EQ(test, update, (u8)0);
+	KUNIT_EXPECT_EQ(test, nits, 0ULL);
+	KUNIT_EXPECT_TRUE(test, dcp->brightness.update);
+
+	/* External FW 27 swap with a surface emits brightness_update and nits. */
+	req->surf_null[0] = 0;
+	mutex_lock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_TRUE(test, iomfb_apply_backlight_v27(dcp, req, &update, &nits));
+	mutex_unlock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_EQ(test, update, (u8)1);
+	KUNIT_EXPECT_EQ(test, nits, expected);
+	KUNIT_EXPECT_FALSE(test, dcp->brightness.update);
+
+	/* External FW 27 with pending DisplayAttributes re-arms update if level chosen. */
+	dcp->ext_bl_max = 0;
+	dcp->brightness.update = true;
+	mutex_lock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_TRUE(test, iomfb_apply_backlight_v27(dcp, req, &update, &nits));
+	mutex_unlock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_EQ(test, update, (u8)0);
+	KUNIT_EXPECT_EQ(test, nits, 0ULL);
+	KUNIT_EXPECT_TRUE(test, dcp->brightness.update);
+
+	/* External FW 27 without a chosen level clears update. */
+	con->bl_level = -1;
+	mutex_lock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_TRUE(test, iomfb_apply_backlight_v27(dcp, req, &update, &nits));
+	mutex_unlock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_EQ(test, update, (u8)0);
+	KUNIT_EXPECT_EQ(test, nits, 0ULL);
+	KUNIT_EXPECT_FALSE(test, dcp->brightness.update);
+
+	/* Internal FW 27 panel without active backlight policy needs maximum > 0. */
+	dcp->panel.width_mm = 300;
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	dcp->edr_present_sdr = 123;
+	dcp->brightness.maximum = 0;
+	mutex_lock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_FALSE(test, iomfb_apply_backlight_v27(dcp, req, &update, &nits));
+	dcp->brightness.maximum = 500;
+	KUNIT_EXPECT_TRUE(test, iomfb_apply_backlight_v27(dcp, req, &update, &nits));
+	mutex_unlock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_EQ(test, update, (u8)0);
+	KUNIT_EXPECT_EQ(test, nits, 0ULL);
+	KUNIT_EXPECT_EQ(test, dcp->edr_present_sdr, 0U);
+
+	/* Active internal policy: missing active transaction drops the present. */
+	dcp->backlight.state.ready = true;
+	dcp->backlight.state.level = 250;
+	dcp->backlight.state.target = 250;
+	dcp->backlight.state.actual = 200;
+	dcp->backlight.state.dirty = true;
+	dcp->iomfb.active = NULL;
+	mutex_lock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_FALSE(test, iomfb_apply_backlight_v27(dcp, req, &update, &nits));
+	mutex_unlock(&dcp->iomfb.lock);
+
+	/* Active internal FW 27 surface-less swap leaves dirty armed and SDR at 0. */
+	dcp->iomfb.active = &tx;
+	dcp->edr_present_sdr = 200;
+	req->surf_null[0] = 1;
+	mutex_lock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_TRUE(test, iomfb_apply_backlight_v27(dcp, req, &update, &nits));
+	mutex_unlock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_EQ(test, update, (u8)0);
+	KUNIT_EXPECT_EQ(test, nits, 0ULL);
+	KUNIT_EXPECT_EQ(test, dcp->edr_present_sdr, 0U);
+	KUNIT_EXPECT_FALSE(test, tx.backlight_reserved);
+	KUNIT_EXPECT_TRUE(test, dcp->backlight.state.dirty);
+
+	/* Active internal FW 27 swap with surface reserves and encodes nits. */
+	req->surf_null[0] = 0;
+	mutex_lock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_TRUE(test, iomfb_apply_backlight_v27(dcp, req, &update, &nits));
+	mutex_unlock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_EQ(test, update, (u8)1);
+	KUNIT_EXPECT_EQ(test, nits, iomfb_nits_binary64_h17p(250));
+	KUNIT_EXPECT_TRUE(test, tx.backlight_reserved);
+	KUNIT_EXPECT_EQ(test, tx.backlight.nits, 250U);
+	KUNIT_EXPECT_EQ(test, dcp->edr_present_sdr, 250U);
+
+	/* After completion, -EALREADY skips wire update while carrying actual nits. */
+	KUNIT_ASSERT_TRUE(test, dcp_backlight_complete(dcp, tx.backlight.sequence, true));
+	memset(&tx, 0, sizeof(tx));
+	dcp->edr_present_sdr = 0;
+	mutex_lock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_TRUE(test, iomfb_apply_backlight_v27(dcp, req, &update, &nits));
+	mutex_unlock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_EQ(test, update, (u8)0);
+	KUNIT_EXPECT_EQ(test, nits, 0ULL);
+	KUNIT_EXPECT_FALSE(test, tx.backlight_reserved);
+	KUNIT_EXPECT_EQ(test, dcp->edr_present_sdr, 250U);
+}
+
+static void v27_multi_surface_fb_destroy(struct drm_framebuffer *fb)
+{
+}
+
+static const struct drm_framebuffer_funcs v27_multi_surface_fb_funcs = {
+	.destroy = v27_multi_surface_fb_destroy,
+};
+
+static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
+{
+	struct v27_idle_test *t;
+	struct apple_dcp *dcp;
+	struct dcp_swap_submit_req_h17p *req;
+	struct drm_crtc_state *cs;
+	struct drm_framebuffer *fb;
+
+	/*
+	 * Allocate fb before v27_idle_test_init() registers its exit action:
+	 * KUnit runs actions LIFO, so v27_idle_test_exit() must drop
+	 * dcp->v27_blm_fb and dcp->v27_blm_pending_fb before fb is freed.
+	 */
+	fb = kunit_kzalloc(test, sizeof(*fb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fb);
+
+	t = v27_idle_test_init(test, false);
+	dcp = &t->dcp;
+	req = kunit_kzalloc(test, sizeof(*req), GFP_KERNEL);
+	cs = kunit_kzalloc(test, sizeof(*cs), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	KUNIT_ASSERT_NOT_NULL(test, cs);
+
+	fb->funcs = &v27_multi_surface_fb_funcs;
+	kref_init(&fb->base.refcount);
+	dcp->panel.has_mini_led = true;
+	dcp->prc_cal_uploaded = true;
+
+	cs->mode.hdisplay = 2560;
+	cs->mode.vdisplay = 1664;
+	cs->mode.htotal = 2560;
+	cs->mode.vtotal = 1664;
+	cs->mode.clock = 255590;
+	cs->adjusted_mode = cs->mode;
+
+	req->surf[0].base.width = 2560;
+	req->surf[0].base.height = 1664;
+	req->surf[0].base.format = DCP_FORMAT_BGRA;
+	req->surf[0].base.pix_size = 4;
+	req->surf[0].base.pel_w = 1;
+	req->surf[0].base.pel_h = 1;
+	req->surf[0].base.stride = 2560 * 4;
+	req->surf[0].base.buf_size = 2560 * 1664 * 4;
+	req->surf[0].base.plane_cnt = 1;
+	req->surf[0].base.plane_cnt2 = 1;
+	req->surf[0].base.has_planes = true;
+	req->surf[0].base.planes[0].width = 2560;
+	req->surf[0].base.planes[0].height = 1664;
+	req->surf[0].base.planes[0].stride = 2560 * 4;
+	req->surf[0].base.planes[0].size = 2560 * 1664 * 4;
+	req->swap.src_rect[0].w = 2560;
+	req->swap.src_rect[0].h = 1664;
+	req->swap.dst_rect[0].w = 2560;
+	req->swap.dst_rect[0].h = 1664;
+	req->swap.swap_enabled = BIT(0);
+	req->surf_iova[0] = 0x100000;
+	memset(req->surf_null, 1, sizeof(req->surf_null));
+	req->surf_null[0] = 0;
+
+	/* Single primary plane arms both idle cache and BLM settle. */
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, fb, req);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_pending_valid);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_pending_valid);
+	KUNIT_ASSERT_PTR_EQ(test, dcp->v27_blm_pending_fb, fb);
+	iomfb_v27_idle_cache_on_displayed(dcp);
+	iomfb_v27_blm_on_displayed(dcp);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_valid);
+
+	/* Multi-plane state (primary_only == false) disarms both idle cache and BLM settle. */
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, false, fb, req);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_valid);
+	KUNIT_EXPECT_NULL(test, dcp->v27_blm_pending_fb);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_valid);
+	KUNIT_EXPECT_NULL(test, dcp->v27_blm_fb);
+
+	/* Re-arm single-surface, then verify surf_null[2] == false disarms both. */
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, fb, req);
+	iomfb_v27_idle_cache_on_displayed(dcp);
+	iomfb_v27_blm_on_displayed(dcp);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_valid);
+
+	req->surf_null[2] = 0;
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, fb, req);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_valid);
+	KUNIT_EXPECT_NULL(test, dcp->v27_blm_pending_fb);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_valid);
+	KUNIT_EXPECT_NULL(test, dcp->v27_blm_fb);
+}
+
 static void v27_idle_cache_disable_prc_gating_test(struct kunit *test)
 {
 	const struct dcp_method_entry *m272 = iomfb_v27_methods("27.2.0");
@@ -2908,6 +3153,8 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_panel_edr_hold_until_backlight_test),
 	KUNIT_CASE(v27_panel_edr_s2idle_zero_before_d598_test),
 	KUNIT_CASE(v27_panel_edr_poweroff_sdr_no_boost_test),
+	KUNIT_CASE(v27_apply_backlight_test),
+	KUNIT_CASE(v27_multi_surface_idle_blm_disarm_test),
 	KUNIT_CASE(v27_idle_cache_disable_prc_gating_test),
 	KUNIT_CASE(v27_prc_cal_parse_test),
 	KUNIT_CASE(v27_prc_restart_and_dpms_guard_test),

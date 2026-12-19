@@ -8116,19 +8116,30 @@ static void dcp_work_backlight_fallback(struct work_struct *work)
 /* Drop every framebuffer mirror before the fbdma domain goes away. */
 static void dcp_fb_unmirror_all(struct apple_dcp *dcp)
 {
+	struct iommu_domain *dom;
 	unsigned long index;
 	void *entry;
 
 	guard(mutex)(&dcp->fb_mirror_lock);
-	if (dcp->fb_dom) {
+	/* Stop new lockless readers before waiting for existing ones. */
+	WRITE_ONCE(dcp->fb_mirror_rcu, false);
+	dom = dcp->fb_dom;
+	if (dom) {
+		/* Wait for lockless RCU readers in dcp_fb_mirror() before unmapping. */
+		synchronize_rcu();
 		xa_for_each(&dcp->fb_mirrors, index, entry) {
 			/* An object stays in fb_mirrors only while it is alive. */
 			struct drm_gem_dma_object *obj = (void *)index;
 
-			iommu_unmap(dcp->fb_dom, obj->dma_addr, xa_to_value(entry));
+			iommu_unmap(dom, obj->dma_addr, xa_to_value(entry));
 		}
 	}
 	xa_destroy(&dcp->fb_mirrors);
+	/*
+	 * Keep fb_dom set until the XArray is destroyed so concurrent
+	 * dcp_fb_unmirror() calls block on fb_mirror_lock instead of returning
+	 * early while fb_mirrors still holds raw object pointers.
+	 */
 	WRITE_ONCE(dcp->fb_dom, NULL);
 }
 
@@ -8186,8 +8197,10 @@ static int dcp_create_fbdma_dev(struct apple_dcp *dcp)
 		dcp->fbdma = NULL;
 		return dev_err_probe(dcp->dev, ret, "fbdma: no IOMMU domain\n");
 	}
-	scoped_guard(mutex, &dcp->fb_mirror_lock)
+	scoped_guard(mutex, &dcp->fb_mirror_lock) {
 		WRITE_ONCE(dcp->fb_dom, dom);
+		WRITE_ONCE(dcp->fb_mirror_rcu, true);
+	}
 	dev_info(dcp->dev, "fbdma: framebuffers mirrored through %pOF\n", node);
 	return 0;
 }
@@ -8246,9 +8259,42 @@ int dcp_fb_mirror(struct apple_dcp *dcp, struct drm_framebuffer *fb)
 {
 	struct iommu_domain *src;
 	unsigned int i;
+	bool all_mirrored = true;
 
 	if (!READ_ONCE(dcp->fb_dom))
 		return 0;
+
+	/*
+	 * Fast path: check cached mirrors locklessly under RCU. Each entry in
+	 * fb_mirrors is a tagged size value published only after iommu_map()
+	 * completes, and @fb pins its GEM objects against dcp_fb_unmirror().
+	 * dcp_fb_unmirror_all() clears fb_mirror_rcu and runs synchronize_rcu()
+	 * before unmapping or destroying the XArray, while fb_dom stays set
+	 * until xa_destroy() has finished.
+	 */
+	if (READ_ONCE(dcp->fb_mirror_rcu)) {
+		rcu_read_lock();
+		if (READ_ONCE(dcp->fb_mirror_rcu)) {
+			for (i = 0; i < fb->format->num_planes; i++) {
+				struct drm_gem_dma_object *obj = drm_fb_dma_get_gem_obj(fb, i);
+
+				if (!obj) {
+					rcu_read_unlock();
+					return -EINVAL;
+				}
+				if (!xa_load(&dcp->fb_mirrors, (unsigned long)obj)) {
+					all_mirrored = false;
+					break;
+				}
+			}
+			rcu_read_unlock();
+			if (all_mirrored)
+				return 0;
+		} else {
+			rcu_read_unlock();
+		}
+	}
+
 	src = iommu_get_domain_for_dev(drm_dev_dma_dev(fb->dev));
 	guard(mutex)(&dcp->fb_mirror_lock);
 	if (!dcp->fb_dom || IS_ERR_OR_NULL(src))
@@ -8292,8 +8338,10 @@ void dcp_fb_unmirror(struct platform_device *pdev, struct drm_gem_dma_object *ob
 	if (!dcp || !READ_ONCE(dcp->fb_dom))
 		return;
 	guard(mutex)(&dcp->fb_mirror_lock);
+	if (!dcp->fb_dom)
+		return;
 	entry = xa_erase(&dcp->fb_mirrors, (unsigned long)obj);
-	if (entry && dcp->fb_dom)
+	if (entry)
 		iommu_unmap(dcp->fb_dom, obj->dma_addr, xa_to_value(entry));
 }
 EXPORT_SYMBOL_GPL(dcp_fb_unmirror);

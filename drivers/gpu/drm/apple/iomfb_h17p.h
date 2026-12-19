@@ -188,6 +188,7 @@ static inline struct dcp_apply_property_h17p dcp_opaque_x_property_h17p(void)
 }
 
 void iomfb_blank_h17p(struct apple_dcp *dcp);
+u64 iomfb_nits_binary64_h17p(u32 nits);
 void iomfb_encode_backlight_swap_h17p(u8 *swap, u32 nits, u32 maximum,
 				      bool update);
 void iomfb_encode_backlight_h17p(struct dcp_present_h17p *wire, u32 nits,

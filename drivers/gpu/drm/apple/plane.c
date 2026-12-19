@@ -55,16 +55,6 @@ MODULE_IMPORT_NS("DMA_BUF");
 #define APPLE_IX_P030_ALIGN	128
 #define FRAC_16_16(mult, div)    (((mult) << 16) / (div))
 
-struct apple_plane_layout {
-	struct dcp_image_layout image;
-	u32 width;
-	u32 height;
-	u32 offset;
-	u32 stride;
-	u32 size;
-	u32 tile_size;
-};
-
 /*
  * Bits per pixel of a plane in its Interchange tiles, which hold their
  * pixels without padding. A format block that holds a whole number of
@@ -497,18 +487,20 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 				    struct drm_atomic_commit *commit)
 {
 	struct drm_plane_state *new_plane_state;
+	struct apple_plane_state *apple_state;
 	struct drm_crtc_state *crtc_state;
 	struct platform_device *pdev;
 	struct apple_dcp *target;
 	struct drm_framebuffer *fb;
 	struct drm_rect *dst, src;
-	struct apple_plane_layout layouts[DCP_SURF_MAX_PLANES];
-	u32 buf_size, src_w, src_h, dst_w, dst_h;
-	bool scaled;
+	u32 src_w, src_h, dst_w, dst_h;
+	bool scaled, element_geometry;
 	int ret;
 
 	new_plane_state = drm_atomic_get_new_plane_state(commit, plane);
-	to_apple_plane_state(new_plane_state)->has_scaled_dst = false;
+	apple_state = to_apple_plane_state(new_plane_state);
+	apple_state->has_scaled_dst = false;
+	apple_state->layout_valid = false;
 
 	if (!new_plane_state->crtc)
 		return 0;
@@ -559,11 +551,15 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 	if (ret < 0)
 		return ret;
 
-	ret = apple_plane_get_fb_layout(new_plane_state->fb,
-					apple_plane_element_geometry(new_plane_state->crtc),
-					layouts, &buf_size);
+	element_geometry = apple_plane_element_geometry(new_plane_state->crtc);
+	ret = apple_plane_get_fb_layout(new_plane_state->fb, element_geometry,
+					apple_state->layouts,
+					&apple_state->buf_size);
 	if (ret)
 		return ret;
+	apple_state->layout_fb = new_plane_state->fb;
+	apple_state->layout_element_geometry = element_geometry;
+	apple_state->layout_valid = true;
 
 	if (!new_plane_state->visible)
 		return 0;
@@ -853,26 +849,17 @@ static enum dcp_colorspace get_colorspace(bool is_yuv,
 	}
 }
 
-/*
- * Describe @fb as a DCP surface. Planes and the kernel's own indicator surface
- * (dcp-indicator.c) both go through this, so DCP is told about a buffer the
- * same way whoever filled the swap slot.
- */
-int apple_surface_describe(struct drm_framebuffer *fb, bool premultiplied,
-			   enum drm_color_encoding encoding, enum drm_color_range range,
-			   u32 surface_id, bool element_geometry,
-			   struct dcp_surface *surf, u64 *iova)
+/* Describe @fb, whose layout apple_plane_get_fb_layout() gave, as a DCP surface. */
+static void apple_surface_describe_layout(struct drm_framebuffer *fb, bool premultiplied,
+					  enum drm_color_encoding encoding,
+					  enum drm_color_range range, u32 surface_id,
+					  bool element_geometry,
+					  const struct apple_plane_layout *layouts,
+					  u32 buf_size, struct dcp_surface *surf, u64 *iova)
 {
 	const struct drm_format_info *fmt = fb->format;
-	struct apple_plane_layout layouts[DCP_SURF_MAX_PLANES];
 	struct drm_gem_dma_object *obj;
 	bool is_premultiplied = premultiplied;
-	u32 buf_size;
-	int ret;
-
-	ret = apple_plane_get_fb_layout(fb, element_geometry, layouts, &buf_size);
-	if (ret)
-		return ret;
 
 	/*
 	 * DCP doesn't support XBGR8 / XRGB8 / XRGB2101010 natively. Blending as
@@ -971,6 +958,28 @@ int apple_surface_describe(struct drm_framebuffer *fb, bool premultiplied,
 	obj = drm_fb_dma_get_gem_obj(fb, 0);
 	if (obj)
 		*iova = obj->dma_addr + fb->offsets[0];
+}
+
+/*
+ * Describe @fb as a DCP surface. Planes and the kernel's own indicator surface
+ * (dcp-indicator.c) both go through this, so DCP is told about a buffer the
+ * same way whoever filled the swap slot.
+ */
+int apple_surface_describe(struct drm_framebuffer *fb, bool premultiplied,
+			   enum drm_color_encoding encoding, enum drm_color_range range,
+			   u32 surface_id, bool element_geometry,
+			   struct dcp_surface *surf, u64 *iova)
+{
+	struct apple_plane_layout layouts[DCP_SURF_MAX_PLANES];
+	u32 buf_size;
+	int ret;
+
+	ret = apple_plane_get_fb_layout(fb, element_geometry, layouts, &buf_size);
+	if (ret)
+		return ret;
+
+	apple_surface_describe_layout(fb, premultiplied, encoding, range, surface_id,
+				      element_geometry, layouts, buf_size, surf, iova);
 	return 0;
 }
 
@@ -979,6 +988,7 @@ static void apple_plane_atomic_update(struct drm_plane *plane,
 {
 	struct drm_plane_state *base = drm_atomic_get_new_plane_state(commit, plane);
 	struct apple_plane_state *new_state;
+	bool premultiplied, element_geometry;
 	struct drm_framebuffer *fb;
 
 	if (!base)
@@ -1002,11 +1012,23 @@ static void apple_plane_atomic_update(struct drm_plane *plane,
 		return;
 	}
 
-	if (WARN_ON_ONCE(apple_surface_describe(fb,
-						base->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI,
+	premultiplied = base->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI;
+	element_geometry = apple_plane_element_geometry(base->crtc);
+
+	/* atomic_check() already laid out this framebuffer for this CRTC. */
+	if (new_state->layout_valid && new_state->layout_fb == fb &&
+	    new_state->layout_element_geometry == element_geometry) {
+		apple_surface_describe_layout(fb, premultiplied,
+					      base->color_encoding, base->color_range,
+					      plane->base.id, element_geometry,
+					      new_state->layouts, new_state->buf_size,
+					      &new_state->surf, &new_state->iova);
+		return;
+	}
+
+	if (WARN_ON_ONCE(apple_surface_describe(fb, premultiplied,
 						base->color_encoding, base->color_range,
-						plane->base.id,
-						apple_plane_element_geometry(base->crtc),
+						plane->base.id, element_geometry,
 						&new_state->surf, &new_state->iova)))
 		memset(&new_state->surf, 0, sizeof(new_state->surf));
 }
