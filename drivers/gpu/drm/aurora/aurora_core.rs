@@ -5082,13 +5082,33 @@ mod tests {
     #[test]
     fn test_g17p_tvb_auto_growth() {
         use queue::{g17p_tvb_auto_target as t, tvb_auto_step as s, TvbStep as T};
-        eqs!(t(0, 48) => None, t(96, 48) => None, t(97, 48) => Some(73), t(192, 48) => Some(144),
-            t(576, 144) => Some(432), t(2000, 432) => Some(cmd::G17P_PB_NORMAL_BLOCKS),
-            t(4000, cmd::G17P_PB_NORMAL_BLOCKS) => None,
+        let base = cmd::G17P_PB_NORMAL_BLOCKS;
+        let full = cmd::G17P_PB_MAX_BLOCKS;
+        eqs!(cmd::g17p_normal_blocks(0) => base,
+            cmd::g17p_normal_blocks(8 << 30) => base,
+            cmd::g17p_normal_blocks(16 << 30) => 2048,
+            cmd::g17p_normal_blocks(24 << 30) => 3072,
+            cmd::g17p_normal_blocks(48 << 30) => full,
+            cmd::PbLayout::new_for(false, 48 << 30, false).normal_blocks => full,
+            t(0, 48, base) => None, t(96, 48, base) => None, t(97, 48, base) => Some(73),
+            t(192, 48, base) => Some(144), t(576, 144, base) => Some(432),
+            t(2000, 432, base) => Some(base), t(4000, base, base) => None,
+            t(4000, base, full) => Some(3000), t(8000, 3000, full) => Some(full),
+            t(8000, full, full) => None,
             s(48, 144, true, false, true) => T::Grow { idle: true },
             s(48, 144, false, false, true) => T::Grow { idle: false },
             s(48, 144, true, true, true) => T::Hold, s(48, 144, true, false, false) => T::Defer,
             s(144, 144, true, false, true) => T::Hold);
+        /* Automatic growth leaves a quarter of the grown-target arena free (160 KiB stride). */
+        let (arena, stride) = (0x3e00_0000u64, 0x28000u64);
+        let r = queue::g17p_tvb_host_room;
+        eqs!(r(1000, 48, arena, arena, stride) => 1000,
+            r(48, 48, arena, 0, stride) => 48, r(40, 48, arena, 0, stride) => 40,
+            r(1000, 48, arena, arena / 4, stride) => 48,
+            r(1000, 48, arena, arena / 4 + 10 * stride, stride) => 58,
+            r(1000, 48, arena, arena / 4 + 10 * stride - 1, stride) => 57,
+            r(6000, 48, arena, arena, stride)
+                => 48 + (arena - arena / 4) as usize / stride as usize);
     }
     #[test]
     fn test_mesh_admission_on_worker() {
@@ -12655,7 +12675,8 @@ mod tests {
         let pb4 = cmd::PbLayout::new_for(false, 64 << 30, true);
         let tvb4 = target::tvb::Layout::new(pb4);
         eqs!(
-            pb4.normal_blocks => cmd::G17P_PB_BLOCK_SLOTS,
+            pb4.normal_blocks => cmd::G17P_PB_MAX_BLOCKS,
+            pb4.normal_blocks + 1 => cmd::G17P_PB_BLOCK_SLOTS,
             pb4.grow_step => cmd::G17P_PB_GROW_FOUR_CLUSTERS,
             tvb4.firmware_step(48) => 32
         );

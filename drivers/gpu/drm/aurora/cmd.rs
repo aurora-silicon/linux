@@ -2057,6 +2057,22 @@ pub(crate) struct PbLayout {
 
 pub(crate) const G17P_PB_GROW_STEP: usize = 10;
 pub(crate) const G17P_PB_GROW_FOUR_CLUSTERS: usize = 32;
+const G17P_NORMAL_MEMORY_SHARE: u64 = 64;
+const G17P_PB_BLOCK_BYTES: u64 = 0x20000;
+
+/// Scale the 128 KiB-block tiler heap normal maximum (`BM+0x80` and automatic pre-render
+/// growth cap) to 1/64 of RAM, clamped to `G17P_PB_NORMAL_BLOCKS..=G17P_PB_MAX_BLOCKS`
+/// (drm/asahi `neo_normal_blocks`, `g17/buffer/layout.rs`).
+pub(crate) const fn g17p_normal_blocks(ram: u64) -> usize {
+    let blocks = ram / G17P_NORMAL_MEMORY_SHARE / G17P_PB_BLOCK_BYTES;
+    if blocks < G17P_PB_NORMAL_BLOCKS as u64 {
+        G17P_PB_NORMAL_BLOCKS
+    } else if blocks > G17P_PB_MAX_BLOCKS as u64 {
+        G17P_PB_MAX_BLOCKS
+    } else {
+        blocks as usize
+    }
+}
 
 impl PbLayout {
     pub(crate) const fn new(m5: bool, ram: u64) -> Self {
@@ -2065,14 +2081,15 @@ impl PbLayout {
 
     pub(crate) const fn new_for(m5: bool, ram: u64, four_cluster_g17p: bool) -> Self {
         if !m5 {
+            let normal_blocks = if four_cluster_g17p {
+                G17P_PB_MAX_BLOCKS
+            } else {
+                g17p_normal_blocks(ram)
+            };
             return Self {
                 m5,
                 slots: G17P_PB_BLOCK_SLOTS,
-                normal_blocks: if four_cluster_g17p {
-                    G17P_PB_BLOCK_SLOTS
-                } else {
-                    G17P_PB_NORMAL_BLOCKS
-                },
+                normal_blocks,
                 grow_step: if four_cluster_g17p {
                     G17P_PB_GROW_FOUR_CLUSTERS
                 } else {
@@ -2152,6 +2169,11 @@ const _: () = {
 };
 
 pub(crate) const G17P_PB_BLOCK_SLOTS: usize = 0x0d1a;
+/// The most blocks a G17P heap can hold: the block table is a ring that keeps one slot empty
+/// (drm/asahi `TVB_MAX_BLOCKS`, `hw/t8140.rs`). The normal maximum (drm/asahi
+/// `NORMAL_MAX_BLOCKS_FOUR_CLUSTERS` on four-cluster parts) stops here: `encode_sksm_pb_growth`
+/// refuses a target of `G17P_PB_BLOCK_SLOTS`, so growth aimed at it would never install.
+pub(crate) const G17P_PB_MAX_BLOCKS: usize = G17P_PB_BLOCK_SLOTS - 1;
 pub(crate) const G17P_PB_NORMAL_BLOCKS: usize = 0x45e;
 pub(crate) const G17P_PB_PAGE_LIST: usize = 0x8000;
 pub(crate) const G17P_PB_CONTROL: usize = 0x20000;

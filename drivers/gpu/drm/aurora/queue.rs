@@ -1876,15 +1876,34 @@ pub(crate) const fn tvb_step(
     }
 }
 
-pub(crate) const fn g17p_tvb_auto_target(used_pages: usize, current: usize) -> Option<usize> {
-    const MAX: usize = cmd::G17P_PB_NORMAL_BLOCKS;
+pub(crate) const fn g17p_tvb_auto_target(
+    used_pages: usize, current: usize, max_blocks: usize,
+) -> Option<usize> {
     const PAGES: usize = cmd::G17P_PB_BLOCK_PAGES;
-    if current >= MAX { return None; }
+    if current >= max_blocks { return None; }
     let need = used_pages.saturating_mul(2).div_ceil(PAGES);
-    let need = if need > MAX { MAX } else { need };
+    let need = if need > max_blocks { max_blocks } else { need };
     if need <= current { return None; }
     let target = used_pages.saturating_mul(3).div_ceil(PAGES);
-    Some(if target > MAX { MAX } else { target })
+    Some(if target > max_blocks { max_blocks } else { target })
+}
+
+/// The share of the device's grown-target arena (`Firmware::alloc_target_va`, one arena for
+/// every client) automatic heap growth leaves free, for other clients' heaps and grown targets:
+/// a quarter. It is checked before the growth allocates, so clients growing at the same time
+/// can each pass it; firmware grow requests and mesh growth are not limited by it.
+const G17P_TVB_ARENA_RESERVE_DIV: u64 = 4;
+
+/// `target` of an automatic G17P heap growth from `blocks`, cut so its extensions (`stride`
+/// bytes of VA per block) fit in the arena's largest free range (`largest_free` of
+/// `arena_bytes`) above the reserve. At most `blocks` when nothing fits.
+pub(crate) const fn g17p_tvb_host_room(
+    target: usize, blocks: usize, arena_bytes: u64, largest_free: u64, stride: u64,
+) -> usize {
+    if target <= blocks || stride == 0 { return target; }
+    let room = largest_free.saturating_sub(arena_bytes / G17P_TVB_ARENA_RESERVE_DIV) / stride;
+    let want = (target - blocks) as u64;
+    if room >= want { target } else { blocks + room as usize }
 }
 
 pub(crate) const fn tvb_auto_step(
@@ -4105,7 +4124,8 @@ impl SksmRenderGraph {
     }
     fn g17p_auto_tvb_target(&self) -> Option<usize> {
         let blocks = self.tvb_blocks + self.tvb_growth.lock().grown;
-        if blocks >= cmd::G17P_PB_NORMAL_BLOCKS { return None; }
+        let max_blocks = self.pb_layout.normal_blocks;
+        if blocks >= max_blocks { return None; }
         let since_bind = self.submitted.wrapping_sub(self.binding_start);
         if since_bind == 0 || (since_bind >= 8 && since_bind % 8 != 0) { return None; }
         if self.tvb_deferred.is_some_and(|t| Instant::<Monotonic>::now() - t < TVB_GROWTH_RETRY) {
@@ -4118,7 +4138,7 @@ impl SksmRenderGraph {
                 self.pb_graph .cpu .add(cmd::G17P_PB_MAX_PAGES_OFF) .cast::<u32>(),
             ))
         };
-        g17p_tvb_auto_target(used_pages as usize, blocks)
+        g17p_tvb_auto_target(used_pages as usize, blocks, max_blocks)
     }
     fn tvb_growth(
         &mut self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, required: usize,
@@ -11257,10 +11277,20 @@ impl Queue {
                 };
                 (target, true)
             } else {
-                let target = if mesh { G17P_MESH_TVB_BLOCKS } else if sr.is_v26b123 {
-                    return Ok(());
-                } else if let Some(target) = sr.g17p_auto_tvb_target() {
-                    target
+                let target = if mesh { G17P_MESH_TVB_BLOCKS } else if let Some(target) =
+                    sr.g17p_auto_tvb_target() {
+                    // Automatic growth never takes the device-wide grown-target arena (every
+                    // client's heap extensions and grown targets) below its reserve.
+                    let blocks = sr.tvb_blocks + sr.tvb_growth.lock().grown;
+                    let room = g17p_tvb_host_room(
+                        target, blocks, self.fw.target_arena_bytes(),
+                        self.fw.target_arena_free(), sr.tvb_stride,
+                    );
+                    if room <= blocks {
+                        sr.tvb_deferred = Some(Instant::<Monotonic>::now());
+                        return Ok(());
+                    }
+                    room
                 } else { return Ok(()); };
                 let TvbStep::Grow { idle } = sr.tvb_growth(ddev, target, mesh) else {
                     return Ok(());
