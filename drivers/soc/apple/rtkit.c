@@ -2235,8 +2235,7 @@ void apple_rtkit_hold_rx(struct apple_rtkit *rtk)
 {
 	apple_mbox_hold_rx(rtk->mbox);
 	apple_rtkit_private(rtk)->rx_held = true;
-	if (rtk->sync_syslog_ack)
-		flush_work(&rtk->sync_ack_work);
+	flush_work(&rtk->sync_ack_work);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_hold_rx);
 
@@ -2324,7 +2323,8 @@ int apple_rtkit_readopt(struct apple_rtkit *rtk)
 
 	apple_mbox_hold_rx(rtk->mbox);
 	/* Acknowledgments still queued belong to the instance that is gone. */
-	cancel_work_sync(&rtk->sync_ack_work);
+	if (cancel_work_sync(&rtk->sync_ack_work))
+		apple_rtkit_saved_job_done(rtk);
 	flush_workqueue(rtk->wq);
 	kfifo_reset(&rtk->sync_ack_fifo);
 
