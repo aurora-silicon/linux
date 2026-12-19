@@ -225,6 +225,9 @@ struct arm64_pgtable_batch_entry {
  *                   page cache. Requires @table_alloc and @table_free.
  * @devmem_allowed: Optional; return %false to refuse /dev/mem access to @pa
  *                  (e.g., monitor-private memory or reserved DMA ranges).
+ * @user_pfn_allowed: Optional; return %false to refuse a driver's raw PFN
+ *                    mapping of @pa into user space (remap_pfn_range(),
+ *                    vmf_insert_pfn(), vmf_insert_mixed()).
  *
  * All callbacks may be invoked from atomic, spinlock-held, or hard-IRQ context
  * (for example __set_fixmap() in ghes_iounmap_irq()) and must not sleep.
@@ -262,6 +265,7 @@ struct arm64_pgtable_write_ops {
 				     unsigned long caller);
 	bool use_table_cache;
 	bool (*devmem_allowed)(phys_addr_t pa);
+	bool (*user_pfn_allowed)(phys_addr_t pa);
 };
 
 DECLARE_STATIC_KEY_FALSE(arm64_pgtable_write_hooks_key);
@@ -312,6 +316,7 @@ void __arm64_pgtable_page_free(phys_addr_t pa, unsigned int order,
 			       unsigned int flags);
 void __arm64_pgtable_page_free_if_marked(phys_addr_t pa, unsigned int order);
 bool __arm64_pgtable_devmem_allowed(phys_addr_t pa);
+bool __arm64_pgtable_user_pfn_allowed(phys_addr_t pa);
 struct ptdesc *__arm64_pgtable_cache_alloc(struct mm_struct *mm,
 					   enum arm64_pgtable_cache_kind kind);
 bool __arm64_pgtable_cache_free_ptdesc(struct ptdesc *ptdesc,
@@ -367,6 +372,14 @@ arm64_pgtable_devmem_allowed(phys_addr_t pa)
 {
 	if (static_branch_unlikely(&arm64_pgtable_write_hooks_key))
 		return __arm64_pgtable_devmem_allowed(pa);
+	return true;
+}
+
+static __always_inline bool
+arm64_pgtable_user_pfn_allowed(phys_addr_t pa)
+{
+	if (static_branch_unlikely(&arm64_pgtable_write_hooks_key))
+		return __arm64_pgtable_user_pfn_allowed(pa);
 	return true;
 }
 
@@ -871,6 +884,11 @@ static __always_inline void arm64_pgtable_page_free_if_marked(phys_addr_t pa,
 }
 
 static __always_inline bool arm64_pgtable_devmem_allowed(phys_addr_t pa)
+{
+	return true;
+}
+
+static __always_inline bool arm64_pgtable_user_pfn_allowed(phys_addr_t pa)
 {
 	return true;
 }

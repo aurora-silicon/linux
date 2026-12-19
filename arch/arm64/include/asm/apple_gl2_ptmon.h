@@ -956,6 +956,7 @@ void apple_gl2_ptmon_release_cpus(const struct cpumask *cpus);
 void apple_gl2_ptmon_stop_finished(void);
 bool apple_gl2_ptmon_cpu_tracked_off(unsigned int cpu);
 bool apple_gl2_ptmon_devmem_allowed(phys_addr_t pa);
+bool apple_gl2_ptmon_user_pfn_allowed(phys_addr_t pa);
 #else
 struct spin_table_power_ops;
 struct cpumask;
