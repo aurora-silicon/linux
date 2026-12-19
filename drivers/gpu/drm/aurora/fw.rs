@@ -10961,6 +10961,7 @@ impl Firmware {
                     self.stage_c_drain()?;
                     self.s2idle_paused.store(true, Ordering::Release);
                 }
+                shim::delayed_work_cancel(self.classic_power_work());
                 let ctx = self.clpc_ctx.lock().clone();
                 if let Some(ctx) = ctx { shim::clpc_quiesce(ctx.raw()); }
                 Ok(())
