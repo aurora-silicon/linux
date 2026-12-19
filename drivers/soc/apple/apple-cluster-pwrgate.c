@@ -65,9 +65,13 @@ static void apple_cluster_pwrgate_resume(void *data)
 {
 	unsigned int i;
 
-	for (i = 0; i < apple_cluster_pwrgate_count; i++)
-		writel(readl(apple_cluster_pwrgates[i]) | CLUSTER_PWRGATE_EN,
-		       apple_cluster_pwrgates[i]);
+	for (i = 0; i < apple_cluster_pwrgate_count; i++) {
+		u32 was = readl(apple_cluster_pwrgates[i]);
+
+		if (!(was & CLUSTER_PWRGATE_EN))
+			writel(was | CLUSTER_PWRGATE_EN,
+			       apple_cluster_pwrgates[i]);
+	}
 }
 
 static const struct syscore_ops apple_cluster_pwrgate_syscore_ops = {
@@ -95,7 +99,8 @@ static int __init apple_cluster_pwrgate_init(void)
 		for (i = 0; (gate = of_iomap(np, i)); i++) {
 			u32 was = readl(gate);
 
-			writel(was | CLUSTER_PWRGATE_EN, gate);
+			if (!(was & CLUSTER_PWRGATE_EN))
+				writel(was | CLUSTER_PWRGATE_EN, gate);
 			pr_debug("%pOF: power gate %d %#x, now %#x\n", np, i, was,
 				 readl(gate));
 #ifdef CONFIG_PM_SLEEP

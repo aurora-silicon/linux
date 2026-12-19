@@ -11622,8 +11622,10 @@ static void t8142_cpm_on(struct apple_sleep *s)
 
 	for (i = 0; i < ARRAY_SIZE(s->soc->pwrgate_cpm); i++) {
 		void __iomem *reg = s->pwrgate + s->soc->pwrgate_cpm[i];
+		u32 val = readl(reg);
 
-		writel(readl(reg) | PWRGATE_ON, reg);
+		if (!(val & PWRGATE_ON))
+			writel(val | PWRGATE_ON, reg);
 	}
 }
 
@@ -12468,8 +12470,10 @@ static void t8142_wake(struct apple_sleep *s)
 
 	for (i = 0; i < ARRAY_SIZE(soc->pwrgate_wake); i++) {
 		void __iomem *reg = s->pwrgate + soc->pwrgate_wake[i];
+		u32 val = readl(reg);
 
-		writel(readl(reg) | PWRGATE_ON, reg);
+		if (!(val & PWRGATE_ON))
+			writel(val | PWRGATE_ON, reg);
 	}
 
 	sleep_ps_rewake(s);

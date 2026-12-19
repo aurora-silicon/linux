@@ -589,8 +589,10 @@ static void t8152_wake(struct apple_sleep *s)
 
 	for (i = 0; i < ARRAY_SIZE(soc->pwrgate_wake); i++) {
 		void __iomem *reg = s->pwrgate + soc->pwrgate_wake[i];
+		u32 val = readl(reg);
 
-		writel(readl(reg) | PWRGATE_ON, reg);
+		if (!(val & PWRGATE_ON))
+			writel(val | PWRGATE_ON, reg);
 	}
 
 	sleep_ps_rewake(s);
