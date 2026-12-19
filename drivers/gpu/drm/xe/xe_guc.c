@@ -1251,6 +1251,7 @@ static int __xe_guc_upload(struct xe_guc *guc)
 	/* Raise GT freq to speed up HuC/GuC load */
 	xe_guc_pc_raise_unslice(&guc->pc);
 
+	xe_device_wmb(guc_to_xe(guc));
 	guc_write_params(guc);
 	guc_prepare_xfer(guc);
 

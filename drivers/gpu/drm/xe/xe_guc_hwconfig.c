@@ -14,6 +14,7 @@
 #include "xe_gt_types.h"
 #include "xe_guc.h"
 #include "xe_map.h"
+#include "xe_sriov.h"
 
 static int send_get_hwconfig(struct xe_guc *guc, u64 ggtt_addr, u32 size)
 {
@@ -54,6 +55,8 @@ int xe_guc_hwconfig_init(struct xe_guc *guc)
 	struct xe_device *xe = guc_to_xe(guc);
 	struct xe_gt *gt = guc_to_gt(guc);
 	struct xe_tile *tile = gt_to_tile(gt);
+	u32 mem_flags = IS_SRIOV_VF(xe) ? XE_BO_FLAG_SYSTEM :
+			XE_BO_FLAG_VRAM_IF_DGFX(tile);
 	struct xe_bo *bo;
 	u32 size;
 	int err;
@@ -79,7 +82,7 @@ int xe_guc_hwconfig_init(struct xe_guc *guc)
 		return -EINVAL;
 
 	bo = xe_managed_bo_create_pin_map(xe, tile, PAGE_ALIGN(size),
-					  XE_BO_FLAG_SYSTEM |
+					  mem_flags |
 					  XE_BO_FLAG_GGTT |
 					  XE_BO_FLAG_GGTT_INVALIDATE);
 	if (IS_ERR(bo))

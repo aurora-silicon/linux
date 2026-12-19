@@ -541,6 +541,7 @@ int xe_gt_init_early(struct xe_gt *gt)
 		return -ETIMEDOUT;
 
 	xe_gt_mcr_init_early(gt);
+	xe_gt_mcr_set_implicit_defaults(gt);
 	xe_pat_init(gt);
 
 	return 0;

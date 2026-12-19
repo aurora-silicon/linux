@@ -370,10 +370,12 @@ int xe_guc_ct_init(struct xe_guc_ct *ct)
 	struct xe_device *xe = ct_to_xe(ct);
 	struct xe_gt *gt = ct_to_gt(ct);
 	struct xe_tile *tile = gt_to_tile(gt);
+	u32 h2g_flags = IS_SRIOV_VF(xe) ? XE_BO_FLAG_SYSTEM :
+			XE_BO_FLAG_VRAM_IF_DGFX(tile);
 	struct xe_bo *bo;
 
 	bo = xe_managed_bo_create_pin_map(xe, tile, guc_h2g_size(),
-					  XE_BO_FLAG_SYSTEM |
+					  h2g_flags |
 					  XE_BO_FLAG_GGTT |
 					  XE_BO_FLAG_GGTT_INVALIDATE |
 					  XE_BO_FLAG_PINNED_NORESTORE);
