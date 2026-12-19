@@ -11,7 +11,6 @@ Description:
 		uncompensated nominal capacity suitable for battery health
 		calculation against charge_full_design (B0DC).
 
-		Present only when the SMC exposes a readable ui16 B0NC key on
-		firmware with native-endian gas-gauge capacity keys.
+		Present only when the SMC exposes a readable ui16 B0NC key.
 
 		Access: Read
