@@ -4359,7 +4359,7 @@ static void t6050_sleep_pmu_wake(struct apple_sleep *s)
  * clusters (MACC1 cluster 1 and PACC cluster 2).
  *
  * When the last online CPU of an eligible cluster finishes cpu_kill(), its
- * parked cores are stopped through spin_table_power_off_cpus(), core power
+ * parked cores are stopped through sleep_cpus_power_off(), core power
  * status is verified while the cluster is still powered, ACC DVFS/APSC is
  * quiesced, the cluster's PTD vote is withdrawn through pmp-report, and the
  * cluster power-gate and PS registers are dropped until the sequencer finishes.
@@ -4733,13 +4733,13 @@ static void t6050_cluster_cpu_killed(struct apple_sleep *s, u64 mpidr)
 
 	spin_lock_irqsave(&r->cluster_lock, flags);
 
-	spin_table_parked_mask(&parked);
+	sleep_cpus_parked_mask(s, &parked);
 	cpumask_clear(&off);
 	cpumask_clear(&penned);
 	for_each_cpu(cpu, &cl->cpus) {
-		if (spin_table_cpu_tracked_off(cpu))
+		if (sleep_cpus_tracked_off(s, cpu))
 			cpumask_set_cpu(cpu, &off);
-		if (spin_table_cpu_penned(cpu))
+		if (sleep_cpus_penned(s, cpu))
 			cpumask_set_cpu(cpu, &penned);
 	}
 
@@ -4764,16 +4764,16 @@ static void t6050_cluster_cpu_killed(struct apple_sleep *s, u64 mpidr)
 	spin_unlock_irqrestore(&r->cluster_lock, flags);
 
 	atomic_set(&r->cpus_down[cl->hw->cluster], 0);
-	ret = spin_table_power_off_cpus(&to_stop);
+	ret = sleep_cpus_power_off(s, &to_stop);
 	if (ret) {
 		/*
-		 * Record any CPUs already visible in spin_table_cpus_off; any
+		 * Record CPUs already tracked off by the backend. Any
 		 * late-stopping CPU missed here is conservatively caught by
 		 * t6050_check_early_cpus() before deep S2R.
 		 */
 		spin_lock_irqsave(&r->cluster_lock, flags);
 		for_each_cpu(cpu, &to_stop) {
-			if (spin_table_cpu_tracked_off(cpu))
+			if (sleep_cpus_tracked_off(s, cpu))
 				cpumask_set_cpu(cpu, &r->dyn_cpus_off);
 		}
 		cl->cores_stopped_since_on = false;
@@ -4939,7 +4939,7 @@ static void t6050_cluster_sync_hw_on(struct apple_sleep *s, bool no_ack,
  * remains off (PS reads 0). Deep S2R wakes are already reconciled in
  * t6050_sleep_finish() before dpm_resume_early(); this covers cold hibernation
  * restore (PM_POST_HIBERNATION with pm_hibernate_restored_cold() != 0) and
- * refreshes dyn_cpus_off against spin_table.
+ * refreshes dyn_cpus_off against the active CPU power backend.
  */
 static void t6050_cluster_sync_after_restore(struct apple_sleep *s,
 					     const struct cpumask *tracked_off,

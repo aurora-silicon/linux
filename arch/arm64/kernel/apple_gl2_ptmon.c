@@ -2115,8 +2115,13 @@ static int ptmon_cpu_ops_kill(unsigned int cpu)
 		return -ERANGE;
 
 	for (us = 0; us < PTMON_WAIT_US; us += 10) {
-		if (cpumask_test_cpu(cpu, &ptmon_cpus_parked))
+		if (cpumask_test_cpu(cpu, &ptmon_cpus_parked)) {
+			const struct spin_table_power_ops *ops = READ_ONCE(ptmon_power_ops);
+
+			if (ops && ops->cpu_killed)
+				ops->cpu_killed(cpu_logical_map(cpu));
 			return 0;
+		}
 		udelay(10);
 	}
 	return -ETIMEDOUT;
@@ -2209,10 +2214,17 @@ static int ptmon_cpu_ops_boot(unsigned int cpu)
 
 	if (cpumask_test_cpu(cpu, &ptmon_cpus_off)) {
 		const struct spin_table_power_ops *ops = READ_ONCE(ptmon_power_ops);
+		u64 mpidr = cpu_logical_map(cpu);
 		int rc;
 
 		if (!ops || !ops->cpu_on)
 			return -EOPNOTSUPP;
+		/* Do not leave a live start request if cluster power-up fails. */
+		if (ops->cluster_on) {
+			rc = ops->cluster_on(mpidr);
+			if (rc)
+				return rc;
+		}
 		ret = apple_gl2_ptmon_call(GL2_PT_OP_SET_CPU_START, cpu,
 					   __pa_symbol(&ptmon_start_reqs[cpu]),
 					   0, 0, 0);
@@ -2220,7 +2232,7 @@ static int ptmon_cpu_ops_boot(unsigned int cpu)
 			ptmon_log_cpu_reset_diag(cpu, "wake SET_CPU_START failed");
 			return (int)ret.rc;
 		}
-		rc = ops->cpu_on(cpu_logical_map(cpu));
+		rc = ops->cpu_on(mpidr);
 		if (rc)
 			return rc;
 		dsb(ish);
@@ -2247,6 +2259,7 @@ static void ptmon_cpu_ops_postboot(void)
 	if (cpumask_test_and_clear_cpu(cpu, &ptmon_cpus_off)) {
 		const struct spin_table_power_ops *ops = READ_ONCE(ptmon_power_ops);
 
+		arm64_impdef_cpu_reset_restore();
 		if (ops && ops->cpu_restore)
 			ops->cpu_restore(read_cpuid_mpidr() & MPIDR_HWID_BITMASK);
 		ptmon_record_wake_status(cpu, "secondary wake");
