@@ -406,6 +406,11 @@ impl EventChannel::ver {
         self.gpu = Some(gpu);
     }
 
+    /// Clears the managing `Gpu` reference, breaking the strong `Arc` cycle on teardown.
+    pub(crate) fn clear_manager(&mut self) {
+        self.gpu = None;
+    }
+
     /// Returns the raw `ChannelRing` structure to pass to firmware.
     pub(crate) fn to_raw(&self) -> raw::ChannelRing<ChannelState, RawEventMsg> {
         self.ch.ring.to_raw()
@@ -699,6 +704,11 @@ impl StatsChannel::ver {
     /// Registers the manager that owns firmware objects retired by power events.
     pub(crate) fn set_manager(&mut self, gpu: Arc<dyn gpu::GpuManager>) {
         self.gpu = Some(gpu);
+    }
+
+    /// Clears the managing `Gpu` reference, breaking the strong `Arc` cycle on teardown.
+    pub(crate) fn clear_manager(&mut self) {
+        self.gpu = None;
     }
 
     /// Returns the raw `ChannelRing` structure to pass to firmware.

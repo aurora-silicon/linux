@@ -2297,7 +2297,12 @@ impl Drop for KernelMapping {
 
         // Firmware that does not use the handoff protocol cannot be asked to flush its cache.
         // Such firmware only caches kernel mappings that live until its coprocessors stop.
-        if self.0.prot.is_cached_noncoherent() && self.0.uat_inner.firmware == UatFirmware::Handoff
+        // Once legacy G13/G14 teardown has quiesced RTKit and halted the ASC CPU, no
+        // coprocessor can read or cache these mappings either, so skip the FwCtl flush and
+        // unmap the page tables cleanly on unbind/removal.
+        if self.0.prot.is_cached_noncoherent()
+            && self.0.uat_inner.firmware == UatFirmware::Handoff
+            && !self.0.uat_inner.is_asc_stopped()
         {
             mod_pr_debug!(
                 "MMU: remap as uncached {:#x}:{:#x}\n",
@@ -2544,6 +2549,9 @@ struct UatInner {
     m4_adopted: bool,
     /// An uncertain mapping/root is retained; future M4 allocation and publication fail.
     failed: AtomicBool,
+    /// Legacy G13/G14 teardown has quiesced RTKit and halted the ASC CPU, so cached
+    /// handoff mappings can unmap directly without an FwCtl cache flush.
+    asc_stopped: AtomicBool,
     /// Moves on when the firmware boots afresh knowing none of the clients' address spaces:
     /// the VMs created before then run nothing any more ([`Vm::outlived_firmware`]).
     firmware_epoch: AtomicU32,
@@ -2636,6 +2644,10 @@ pub(crate) struct M4HandoffGuard<'a> {
 }
 
 impl UatInner {
+    fn is_asc_stopped(&self) -> bool {
+        self.asc_stopped.load(Ordering::Acquire)
+    }
+
     /// Take the lock on the shared data and return the guard.
     fn lock(&self) -> Guard<'_, UatShared, MutexBackend> {
         self.shared.lock()
@@ -4333,6 +4345,7 @@ impl Uat {
                 firmware: UatFirmware::Handoff,
                 m4_adopted: !map_kernel_to_user,
                 failed: AtomicBool::new(false),
+                asc_stopped: AtomicBool::new(false),
                 firmware_epoch: AtomicU32::new(0),
                 client_epoch: AtomicU32::new(0),
                 // The G15 UAT walker does not snoop the CPU caches.
@@ -5268,6 +5281,7 @@ impl Uat {
                 firmware,
                 m4_adopted: false,
                 failed: AtomicBool::new(false),
+                asc_stopped: AtomicBool::new(false),
                 firmware_epoch: AtomicU32::new(0),
                 client_epoch: AtomicU32::new(0),
                 clean_poc: quirks.clean_tables,
@@ -5496,7 +5510,42 @@ impl Vm {
         Ok((used, largest))
     }
 }
+/// Returns `true` if a legacy G13/G14 handoff page already carries a prior
+/// session's PPL handshake magic.
+///
+/// The bootloader loads the GPU ASC firmware's mutable DRAM image once at cold
+/// boot and leaves the handoff page zeroed. Once a legacy session has booted
+/// and subsequently shut down (saving S2R state in firmware DRAM and unmapping
+/// its RTKit/InitData buffers), restarting the ASC CPU without a reboot fails
+/// endpoint discovery (`-ETIME`) because Linux cannot reload the bootloader's
+/// pristine firmware image.
+fn handoff_has_prior_session(magic_ap: u64, magic_fw: u64) -> bool {
+    magic_ap == PPL_MAGIC || magic_fw == PPL_MAGIC
+}
+
 impl Uat {
+    /// Checks whether the reserved `handoff` page already carries a prior
+    /// legacy PPL session before starting the ASC CPU.
+    pub(crate) fn check_legacy_handoff_clean(dev: &device::Device) -> Result {
+        let handoff = Self::map_region(dev, c"handoff", HANDOFF_SIZE, true)?;
+        // SAFETY: `map_region()` validated `HANDOFF_SIZE`; `Handoff` only
+        // contains aligned atomic fields.
+        let h = unsafe { &*handoff.map.ptr().cast::<Handoff>() };
+        if handoff_has_prior_session(
+            h.magic_ap.load(Ordering::Acquire),
+            h.magic_fw.load(Ordering::Acquire),
+        ) {
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+
+    /// Record that the legacy ASC coprocessor has been quiesced and halted,
+    /// allowing cached handoff mappings to unmap cleanly without an FwCtl flush.
+    pub(crate) fn mark_asc_stopped(&self) {
+        self.inner.asc_stopped.store(true, Ordering::Release);
+    }
+
     pub(crate) fn execution_contexts_used(&self) -> u32 {
         (self.inner.lock().execution_contexts & EXECUTION_CONTEXT_MASK).count_ones()
     }
@@ -6217,6 +6266,14 @@ mod flush_teardown_tests {
 
         assert_eq!(result, Err(ENODEV));
         assert_eq!(info.state.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn prior_session_magic_detected() {
+        assert!(!handoff_has_prior_session(0, 0));
+        assert!(handoff_has_prior_session(PPL_MAGIC, 0));
+        assert!(handoff_has_prior_session(0, PPL_MAGIC));
+        assert!(handoff_has_prior_session(PPL_MAGIC, PPL_MAGIC));
     }
 }
 
