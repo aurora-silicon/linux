@@ -178,7 +178,8 @@
 			reg = <0x10>;
 			label = "pmp-venc-sys";
 			#power-domain-cells = <0>;
-			power-domains = <&ps_venc_sys>, <&ps_afr>;
+			/* Not ps_venc_sys: AVE1 shares this entry and must not keep AVE0 on. */
+			power-domains = <&ps_afr>;
 			status = "disabled";
 		};
 
