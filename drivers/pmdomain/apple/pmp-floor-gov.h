@@ -145,6 +145,37 @@ static inline bool pmp_floor_fw_live(unsigned long long end, unsigned long long 
 	return now >= end && now - end < span;
 }
 
+/*
+ * True while a legacy firmware window is fresh enough to keep timed sampling
+ * active: within its own span or one governor sample period (@min_span),
+ * whichever is longer. A cleared window (@span == 0, e.g. on PowerOff) is
+ * never fresh.
+ */
+static inline bool pmp_floor_fw_fresh(unsigned long long end, unsigned long long span,
+				      unsigned long long min_span, unsigned long long now)
+{
+	unsigned long long hold = span > min_span ? span : min_span;
+
+	return span && now >= end && now - end < hold;
+}
+
+/* Convert a firmware counter delta at @hz into nanoseconds without 128-bit division. */
+static inline unsigned long long pmp_floor_ticks_to_ns(unsigned long long ticks,
+						       unsigned int hz)
+{
+	unsigned long long sec, rem, ns, frac;
+
+	if (!hz)
+		return 0;
+	sec = ticks / hz;
+	rem = ticks % hz;
+	if (sec > ~0ULL / 1000000000ULL)
+		return ~0ULL;
+	ns = sec * 1000000000ULL;
+	frac = rem * 1000000000ULL / hz;
+	return frac > ~0ULL - ns ? ~0ULL : ns + frac;
+}
+
 /* Share of @wall spent busy, in percent, 0..100. */
 static inline unsigned int pmp_floor_busy_pct(unsigned long long busy, unsigned long long wall)
 {
@@ -167,6 +198,20 @@ static inline unsigned int pmp_floor_busy_pct(unsigned long long busy, unsigned 
 	if (100 * rem < q * r)
 		q--;
 	return (unsigned int)q;
+}
+
+/*
+ * Legacy firmware GPU utilization over one governor sample, in percent 0..100.
+ * Short windows (< sample_wall) use sample_wall so brief bursts do not look
+ * like sustained load; long windows (> sample_wall) use fw_wall so a single
+ * low-utilization window arriving inside one sample cannot inflate above its
+ * measured percentage.
+ */
+static inline unsigned int pmp_floor_fw_busy_pct(unsigned long long fw_busy,
+						 unsigned long long fw_wall,
+						 unsigned long long sample_wall)
+{
+	return pmp_floor_busy_pct(fw_busy, fw_wall > sample_wall ? fw_wall : sample_wall);
 }
 
 /* CPU busy time from cumulative idle and wall time (cpufreq's get_cpu_idle_time). */
