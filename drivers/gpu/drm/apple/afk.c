@@ -266,11 +266,15 @@ void afk_quiesce(struct apple_dcp_afkep *afkep)
 	/* Drain any external TX sender that passed stopping before it was set. */
 	mutex_lock(&afkep->tx_lock);
 	mutex_unlock(&afkep->tx_lock);
+	for (i = 0; i < AFK_MAX_CHANNEL; i++) {
+		afk_service_abort_waiters(&afkep->services[i]);
+		if (i < afkep->num_channels && afkep->services[i].pending_open)
+			afk_discard_pending_open(&afkep->services[i]);
+	}
+	if (afkep->quiesce)
+		afkep->quiesce(afkep);
 	kvfree(afkep->compact_rx_data);
 	afkep->compact_rx_data = NULL;
-	for (i = 0; i < afkep->num_channels; i++)
-		if (afkep->services[i].pending_open)
-			afk_discard_pending_open(&afkep->services[i]);
 	debugfs_remove_recursive(afkep->debugfs_entry);
 	afkep->debugfs_entry = NULL;
 }
