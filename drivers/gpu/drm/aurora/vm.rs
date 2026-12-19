@@ -31,8 +31,8 @@ use crate::gem::{self, AuroraBo};
 use crate::shim::{self, PinnedPages};
 use crate::target::{target_arena_end, target_arena_start, VaArena};
 use crate::uat::{
-    encode_user_pte, PgTable, Uat, CONST_SCRATCH, CONST_ZERO, PTE_GPU_FW_SHARED_RW,
-    PTE_GPU_FW_USER_RW, PTE_GPU_SHARED_RO, PTE_GPU_SHARED_RW, PTE_NG,
+    encode_user_pte, PgTable, Uat, CONST_SCRATCH, CONST_ZERO, PTE_GPU_CACHED_RW,
+    PTE_GPU_FW_SHARED_RW, PTE_GPU_FW_USER_RW, PTE_GPU_SHARED_RO, PTE_GPU_SHARED_RW, PTE_NG,
 };
 
 const DEFAULT_KERNEL_HOLE_START: u64 = 0x70_0000_0000;
@@ -3875,6 +3875,12 @@ impl Vm {
         self.map_internal_pages_with_prot(gva, pages, PTE_GPU_SHARED_RW)
     }
 
+    /// Map GPU-only internal backing with full GPU L2 + SLC write-back caching (`PTE_ATTR_CACHED`).
+    /// Must only be used for pages that neither the CPU nor ASC firmware access while mapped.
+    pub(crate) fn map_internal_cached_pages(&self, gva: u64, pages: &[u64]) -> Result {
+        self.map_internal_pages_with_prot(gva, pages, PTE_GPU_CACHED_RW)
+    }
+
     pub(crate) fn map_internal_ro_pages(&self, gva: u64, pages: &[u64]) -> Result {
         self.map_internal_pages_with_prot(gva, pages, PTE_GPU_SHARED_RO)
     }
@@ -3891,6 +3897,22 @@ impl Vm {
     /// Unmap internal driver VA ranges from this VM with one coalesced ASID TLBI
     /// and reclaim emptied L3 tables strictly after invalidation.
     pub(crate) fn unmap_internal_ranges(&self, ranges: &[(u64, u64)]) {
+        let mut downgraded = false;
+        let downgrade_asid = {
+            let mut g = self.inner.lock();
+            for &(va, size) in ranges {
+                if size != 0 && g.pt.downgrade_cached_range(va, size) != 0 {
+                    downgraded = true;
+                }
+            }
+            if downgraded {
+                shim::dsb_sy();
+            }
+            g.binding.asid()
+        };
+        if downgraded {
+            self.tlbi_bound(downgrade_asid);
+        }
         let mut freed_l3: KVec<(*mut u8, u64)>;
         let mut any = false;
         let asid;

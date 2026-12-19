@@ -138,6 +138,14 @@ pub(crate) const PTE_GPU_FW_SHARED_RW: u64 = PTE_VALID
 /// Per-ASID FW+GPU RW mapping in user TTB0 (matches `drm/asahi` `PROT_GPU_FW_PRIV_RW`,
 /// required for Tier 3 `tpc_buf` which firmware writes while remaining ASID-scoped via `PTE_NG`).
 pub(crate) const PTE_GPU_FW_USER_RW: u64 = PTE_GPU_FW_SHARED_RW | PTE_NG;
+pub(crate) const PTE_GPU_CACHED_RW: u64 = PTE_VALID
+    | PTE_PAGE
+    | PTE_AP_GPU
+    | PTE_ATTR_CACHED
+    | PTE_AF
+    | PTE_NG
+    | PTE_UXN
+    | PTE_GPU_ACCESS;
 pub(crate) const PTE_GPU_SHARED_RW: u64 = PTE_VALID
     | PTE_PAGE
     | PTE_AP_GPU
@@ -995,6 +1003,54 @@ impl PgTable {
                 let old = unsafe { core::ptr::read_volatile(tbl.add(l3 + j)) };
                 if (old & PTE_VALID) != 0 {
                     let pte = self.store_pte(encode_user_pte(old & PTE_ADDR_MASK, prot));
+                    // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
+                    unsafe { core::ptr::write_volatile(tbl.add(l3 + j), pte) };
+                    rewritten += 1;
+                    any = true;
+                }
+            }
+            if any && self.clean_tables {
+                // SAFETY: `[l3 .. l3 + run)` lies within the L3 page.
+                self.clean_leaves(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
+            }
+        }
+        rewritten
+    }
+
+    /// Downgrade any valid GPU-cached (`PTE_ATTR_CACHED`) leaves in `[va, va + size)` to
+    /// `PTE_ATTR_UNCACHED` before unmapping, matching `reprot_user`'s SLC teardown ordering.
+    pub(crate) fn downgrade_cached_range(&mut self, va: u64, size: u64) -> u64 {
+        const ATTR_MASK: u64 = 3 << 2;
+        let mask = (PAGE_SIZE as u64) - 1;
+        if size == 0 || (va & mask) != 0 || (size & mask) != 0 {
+            return 0;
+        }
+        let total_pages = (size / (PAGE_SIZE as u64)) as usize;
+        let mut idx = 0usize;
+        let mut rewritten = 0u64;
+        while idx < total_pages {
+            if idx != 0 {
+                shim::cond_resched();
+            }
+            let cur = va + (idx as u64) * (PAGE_SIZE as u64);
+            let l1 = ((cur >> L1_SHIFT) as usize) & (self.l1_count - 1);
+            let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let l3 = ((cur >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let run = (PT_ENTRIES - l3).min(total_pages - idx);
+            idx += run;
+            let tbl = match self.l2[l1].as_ref() {
+                Some(entry) => entry.l3_cpu[l2],
+                None => core::ptr::null_mut(),
+            };
+            if tbl.is_null() {
+                continue;
+            }
+            let mut any = false;
+            for j in 0..run {
+                // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
+                let old = unsafe { core::ptr::read_volatile(tbl.add(l3 + j)) };
+                if (old & PTE_VALID) != 0 && (old & ATTR_MASK) == PTE_ATTR_CACHED {
+                    let pte = (old & !ATTR_MASK) | PTE_ATTR_UNCACHED;
                     // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
                     unsafe { core::ptr::write_volatile(tbl.add(l3 + j), pte) };
                     rewritten += 1;
