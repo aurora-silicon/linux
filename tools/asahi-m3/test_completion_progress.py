@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from completion_progress import CompletionProgress, parse
+from completion_progress import CompletionProgress, default_path, parse
 
 
 def snapshot(count=7, stamp=9_000_000_000, generation=1, healthy=1):
@@ -62,5 +62,17 @@ class ProgressTests(unittest.TestCase):
                        snapshot(count=-1),snapshot(1,0),snapshot(healthy=2)]:
             with self.subTest(sample=sample),self.assertRaises((RuntimeError,ValueError)):
                 parse(sample)
+
+    def test_default_path_prefers_aurora_with_legacy_fallback(self):
+        root = Path(self.directory.name)
+        primary = root / 'aurora-m3/progress'
+        legacy = root / 'asahi-m3/progress'
+        self.assertEqual(default_path(primary, legacy), primary)
+        legacy.parent.mkdir()
+        legacy.write_text(snapshot())
+        self.assertEqual(default_path(primary, legacy), legacy)
+        primary.parent.mkdir()
+        primary.write_text(snapshot())
+        self.assertEqual(default_path(primary, legacy), primary)
 
 if __name__=='__main__': unittest.main()

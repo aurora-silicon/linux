@@ -32,8 +32,8 @@ class ProProfile(unittest.TestCase):
                             ('m3_render_batch_override', '0'), ('m3_compute_batch_override', '0'),
                             ('m3_mixed_batch', '0')]:
             self.write('sys/module/asahi/parameters/' + name, value)
-        self.write('sys/kernel/debug/asahi-m3/completion_wait', '0')
-        self.write('sys/kernel/debug/asahi-m3/submit_overlap', '0')
+        self.write('sys/kernel/debug/aurora-m3/completion_wait', '0')
+        self.write('sys/kernel/debug/aurora-m3/submit_overlap', '0')
         for directory in ('etc', 'home'):
             (self.root / directory).mkdir()
 
@@ -67,6 +67,15 @@ class ProProfile(unittest.TestCase):
         for name, value in [('m3_render_batch_override', '4'), ('m3_compute_batch_override', '4'),
                             ('m3_mixed_batch', '1'), ('m3_pipeline_depth', '0'), ('m3_consistent_perf', '0')]:
             self.assertEqual((self.root / ('sys/module/asahi/parameters/' + name)).read_text(), value)
+        self.assertEqual((self.root / 'sys/kernel/debug/aurora-m3/completion_wait').read_text(), '25')
+        self.assertEqual((self.root / 'sys/kernel/debug/aurora-m3/submit_overlap').read_text(), '1')
+
+    def test_legacy_asahi_m3_debugfs_fallback(self):
+        shutil.rmtree(self.root / 'sys/kernel/debug/aurora-m3')
+        self.write('sys/kernel/debug/asahi-m3/completion_wait', '0')
+        self.write('sys/kernel/debug/asahi-m3/submit_overlap', '0')
+        run = self.run_helper('/opt/mesa-m3/native-pro/libexec/mesa-m3-pro-performance')
+        self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual((self.root / 'sys/kernel/debug/asahi-m3/completion_wait').read_text(), '25')
         self.assertEqual((self.root / 'sys/kernel/debug/asahi-m3/submit_overlap').read_text(), '1')
 

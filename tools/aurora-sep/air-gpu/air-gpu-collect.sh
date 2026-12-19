@@ -701,11 +701,14 @@ main() {
     tr ' ' '\n' <<<"$cmd" | grep '^asahi\.' || echo -
   } >"$d/asahi-params.txt" 2>&1
   {
+    m3_debugfs=$DEBUGFS/aurora-m3
+    # LEGACY-ASAHI(2027-02-28): older kernels expose $DEBUGFS/asahi-m3.
+    [[ -d $m3_debugfs || ! -d $DEBUGFS/asahi-m3 ]] || m3_debugfs=$DEBUGFS/asahi-m3
     for f in progress activity memory timing; do
-      echo "== $DEBUGFS/asahi-m3/$f"
-      head -c 65536 "$DEBUGFS/asahi-m3/$f" 2>&1 || true
+      echo "== $m3_debugfs/$f"
+      head -c 65536 "$m3_debugfs/$f" 2>&1 || true
     done
-  } >"$d/debugfs-asahi-m3.txt" 2>&1
+  } >"$d/debugfs-aurora-m3.txt" 2>&1
   # A devcoredump is a raw image of GPU-side memory. The default tgz is meant for a public
   # issue, so it records only each dump's presence and size, not its bytes. --include-dumps adds
   # the raw .bin for a private hand-over.
