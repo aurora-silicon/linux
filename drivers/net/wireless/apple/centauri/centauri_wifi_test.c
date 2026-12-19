@@ -123,9 +123,11 @@ static struct centauri_pm_fixture *centauri_pm_fixture_alloc(struct kunit *test)
 	f->wifi->a.context = f->context;
 	mutex_init(&f->wifi->lock);
 	mutex_init(&f->wifi->fwlog_lock);
+	spin_lock_init(&f->wifi->ps_tx_lock);
 	INIT_WORK(&f->wifi->scan_work, scan_worker);
 	INIT_WORK(&f->wifi->connect_work, connect_worker);
 	INIT_DELAYED_WORK(&f->wifi->link_work, link_worker);
+	INIT_DELAYED_WORK(&f->wifi->ps_work, ps_worker);
 	return f;
 }
 
@@ -977,6 +979,79 @@ static void centauri_eht_band_caps_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, data.eht_cap.has_eht);
 }
 
+static void ps_test_noop(struct work_struct *work)
+{
+}
+
+static void centauri_ps_window_test(struct kunit *test)
+{
+	struct centauri_wifi *wifi = kunit_kzalloc(test, sizeof(*wifi), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, wifi);
+	mutex_init(&wifi->lock);
+	spin_lock_init(&wifi->ps_tx_lock);
+	INIT_DELAYED_WORK(&wifi->ps_work, ps_test_noop);
+
+	/* Power save off: traffic bursts do not request a hold. */
+	ps_note(wifi, &wifi->ps_tx, PS_BUSY_FRAMES);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 0);
+
+	/* Power save on: hitting PS_BUSY_FRAMES in one window flags a burst. */
+	wifi->ps_user = true;
+	ps_note(wifi, &wifi->ps_tx, PS_BUSY_FRAMES - 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 0);
+	ps_note(wifi, &wifi->ps_tx, 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 1);
+	KUNIT_EXPECT_EQ(test, wifi->ps_tx.frames, 0U);
+	cancel_delayed_work_sync(&wifi->ps_work);
+
+	/* Invalidation bumps generation, zeros windows, and clears pending burst. */
+	wifi->ps_rx.frames = 10;
+	wifi->ps_tx.frames = 20;
+	mutex_lock(&wifi->lock);
+	ps_invalidate(wifi);
+	mutex_unlock(&wifi->lock);
+	KUNIT_EXPECT_EQ(test, wifi->ps_gen, 1U);
+	KUNIT_EXPECT_EQ(test, wifi->ps_rx.frames, 0U);
+	KUNIT_EXPECT_EQ(test, wifi->ps_tx.frames, 0U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 0);
+
+	/* Already suppressed: another burst does not re-flag. */
+	wifi->ps_suppressed = true;
+	ps_note(wifi, &wifi->ps_rx, PS_BUSY_FRAMES);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 0);
+}
+
+/* Teardown: nothing arms ps_work, and a late run leaves the netdev alone. */
+static void centauri_ps_stopping_test(struct kunit *test)
+{
+	struct centauri_wifi *wifi = kunit_kzalloc(test, sizeof(*wifi), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, wifi);
+	mutex_init(&wifi->lock);
+	spin_lock_init(&wifi->ps_tx_lock);
+	INIT_DELAYED_WORK(&wifi->ps_work, ps_worker);
+	wifi->configured = true;
+	wifi->connected = true;
+	wifi->ps_user = true;
+	WRITE_ONCE(wifi->stopping, true);
+
+	ps_note(wifi, &wifi->ps_tx, PS_BUSY_FRAMES);
+	KUNIT_EXPECT_EQ(test, wifi->ps_tx.frames, 0U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&wifi->ps_work));
+
+	wifi->ps_suppressed = true;
+	ps_restart(wifi);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&wifi->ps_work));
+
+	/* wifi->netdev is NULL here, as good as freed. */
+	atomic_set(&wifi->ps_burst_requested, 1);
+	ps_worker(&wifi->ps_work.work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&wifi->ps_work));
+}
+
 static atomic_t centauri_test_kick_runs;
 
 static void centauri_test_link_worker(struct work_struct *work)
@@ -996,11 +1071,13 @@ static void centauri_wifi_unregister_quiesces_kick_test(struct kunit *test)
 	wifi->control = c;
 	mutex_init(&wifi->lock);
 	mutex_init(&wifi->fwlog_lock);
+	spin_lock_init(&wifi->ps_tx_lock);
 	skb_queue_head_init(&wifi->data_tx_queue);
 	skb_queue_head_init(&wifi->rx_gro_queue);
 	INIT_WORK(&wifi->scan_work, scan_worker);
 	INIT_WORK(&wifi->connect_work, connect_worker);
 	INIT_DELAYED_WORK(&wifi->link_work, centauri_test_link_worker);
+	INIT_DELAYED_WORK(&wifi->ps_work, ps_test_noop);
 	wifi->connected = true;
 	/* Pairs with smp_load_acquire(&c->wifi) in centauri_wifi_kick(). */
 	smp_store_release(&c->wifi, wifi);
@@ -1073,6 +1150,8 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_tkip_test),
 	KUNIT_CASE(centauri_mic_failure_key_test),
 	KUNIT_CASE(centauri_eht_caps_test),
+	KUNIT_CASE(centauri_ps_window_test),
+	KUNIT_CASE(centauri_ps_stopping_test),
 	KUNIT_CASE(centauri_eht_band_caps_test),
 	KUNIT_CASE(centauri_wifi_unregister_quiesces_kick_test),
 	KUNIT_CASE(centauri_link_poll_delay_test),
