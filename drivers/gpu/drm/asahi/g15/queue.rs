@@ -33,6 +33,7 @@ use super::{
     hw,
     job::{Job, Scheduler},
     params,
+    proof::ProofCache,
     vm::{self, VmState},
     Gpu, Shared,
 };
@@ -93,6 +94,8 @@ pub(crate) struct Queue {
     /// Commands accepted per engine (render, compute) since creation, for EXACT_PRIOR.
     pub(crate) accepted: [u64; 2],
     vm: Arc<VmState>,
+    /// Spans of `vm` validated by earlier SUBMITs.
+    proofs: KBox<ProofCache>,
     shared: Arc<Shared>,
     timeline: Arc<Timeline>,
     mesh_supported: bool,
@@ -157,6 +160,7 @@ impl Queue {
             state,
             accepted: [0; 2],
             vm: vm_state,
+            proofs: ProofCache::new_boxed()?,
             shared: gpu.shared.clone(),
             timeline,
             mesh_supported: gpu.cfg.layout.mesh_output,
@@ -193,6 +197,7 @@ impl Queue {
                 usc_base: self.state.usc_base,
             },
             render_flags,
+            &mut self.proofs,
         )?;
         let mut inputs = KVec::with_capacity(syncs.inputs().len(), GFP_KERNEL)?;
         for sync in syncs.inputs() {
