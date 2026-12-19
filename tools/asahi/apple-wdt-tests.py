@@ -194,21 +194,14 @@ def apply_mutation(body, t6050_helpers, mutation):
             raise SystemExit(f'mutation {mutation}: target pattern not found')
         return body.replace(old, '\t/* omitted WD1 RESET_EN */'), t6050_helpers
     if mutation == 'thaw-clobbers-backstop':
-        old = ('static int apple_wdt_thaw(struct device *dev)\n'
-               '{\n'
-               '\tstruct apple_wdt *wdt = dev_get_drvdata(dev);\n'
+        old = ('\tif (!wdt->hib_backstop)\n'
+               '\t\treturn apple_wdt_resume(dev);\n'
                '\n'
-               '\tif (wdt->hib_backstop)\n'
-               '\t\treturn 0;\n'
-               '\n'
-               '\treturn apple_wdt_resume(dev);\n'
-               '}')
+               '\tif (apple_wdt_use_smc_deadline(wdt) || !wdt->reconfig)\n'
+               '\t\treturn 0;\n')
         if old not in body:
             raise SystemExit(f'mutation {mutation}: target pattern not found')
-        new = ('static int apple_wdt_thaw(struct device *dev)\n'
-               '{\n'
-               '\treturn apple_wdt_resume(dev);\n'
-               '}')
+        new = '\treturn apple_wdt_resume(dev);\n'
         return body.replace(old, new), t6050_helpers
     raise SystemExit(f'unknown mutation: {mutation}')
 
