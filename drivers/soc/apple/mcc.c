@@ -132,6 +132,8 @@ struct apple_mcc {
 	bool dcs_pg_active;
 	bool dcs_pg_sleep_restored;
 	bool enabled;
+	/* Counted in apple_mcc_slc_enabled(); KUnit's simulated controllers never are. */
+	bool slc_counted;
 	bool retained;
 	unsigned int amcc_planes;
 	u32 slc_status_on;
@@ -490,13 +492,25 @@ static int apple_mcc_enable(struct apple_mcc *mcc)
 	return 0;
 }
 
+static void apple_mcc_set_enabled(struct apple_mcc *mcc, bool enabled)
+{
+#if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_mcc_set_enabled, mcc, enabled);
+#endif
+	mcc->enabled = enabled;
+	if (mcc->slc_counted == enabled)
+		return;
+	mcc->slc_counted = enabled;
+	apple_mcc_slc_allocation_changed(enabled);
+}
+
 static void apple_mcc_quiesce(struct apple_mcc *mcc)
 {
 	if (!mcc->enabled || mcc->retained)
 		return;
 
 	apple_mcc_disable_planes(mcc, mcc->nr_planes);
-	mcc->enabled = false;
+	apple_mcc_set_enabled(mcc, false);
 }
 
 /* Turn allocation off for good: removal, or a boot DMA node detached. */
@@ -507,7 +521,7 @@ static void apple_mcc_turn_off(struct apple_mcc *mcc)
 	/* Without this driver nothing writes T8132's cache back before a deep sleep. */
 	if (mcc->retained) {
 		apple_mcc_disable_t8132(mcc);
-		mcc->enabled = false;
+		apple_mcc_set_enabled(mcc, false);
 		return;
 	}
 	apple_mcc_quiesce(mcc);
@@ -697,7 +711,7 @@ static int apple_mcc_probe(struct platform_device *pdev)
 	/* Allocation is only a performance setting: leave a cache that is not ready alone. */
 	ret = mcc->retained ? apple_mcc_enable_t8132(mcc) : apple_mcc_enable(mcc);
 	if (!ret) {
-		mcc->enabled = true;
+		apple_mcc_set_enabled(mcc, true);
 		apple_mcc_dcs_pg_enable(mcc, true);
 		apple_mcc_boot_dma_register_locked(&mcc->boot_dma);
 	}
@@ -780,7 +794,7 @@ static int apple_mcc_suspend_locked(struct device *dev)
 		mcc->dcs_pg_sleep_restored = dcs_was_active;
 		mcc->sleep_disabled = mcc->enabled;
 		mcc->s2idle_disabled = s2idle_slc;
-		mcc->enabled = false;
+		apple_mcc_set_enabled(mcc, false);
 		return 0;
 	}
 	if (!mcc->enabled)
@@ -820,7 +834,7 @@ static int apple_mcc_resume_locked(struct device *dev)
 		apple_mcc_set_ways(mcc, mcc->ways);
 	/* Only a performance setting: a cache not ready after the wake stays off. */
 	ret = mcc->retained ? apple_mcc_enable_t8132(mcc) : apple_mcc_enable(mcc);
-	mcc->enabled = !ret;
+	apple_mcc_set_enabled(mcc, !ret);
 	if (ret)
 		dev_warn(dev, "system level cache allocation stays off after the sleep: %d\n", ret);
 restore_dcs:
@@ -886,7 +900,7 @@ static int apple_mcc_restore_noirq(struct device *dev)
 			      readl(mcc->planes[0] + MCC_CACHE_WAYS)) != mcc->ways)
 			apple_mcc_set_ways(mcc, mcc->ways);
 		ret = mcc->retained ? apple_mcc_enable_t8132(mcc) : apple_mcc_enable(mcc);
-		mcc->enabled = !ret;
+		apple_mcc_set_enabled(mcc, !ret);
 		if (ret)
 			dev_warn(dev, "system level cache allocation stays off after hibernation: %d\n",
 				 ret);
