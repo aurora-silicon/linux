@@ -138,6 +138,9 @@ pub(super) struct Port {
     busy_below_top: AtomicBool,
     busy_inactive_since: AtomicU64,
     oldest_in_flight_any: AtomicU64,
+    /// The last busy share reported may count a QID left out since as quarantined
+    /// ([`Self::qos_set_quarantined`]); [`Self::clear_quarantined_busy`] reports 0 at idle.
+    busy_quarantined: AtomicBool,
     statistics_epoch: AtomicU64,
     last_submission_ns: AtomicU64,
     submissions: AtomicU64,
@@ -284,6 +287,7 @@ impl Port {
                 busy_below_top: AtomicBool::new(false),
                 busy_inactive_since: AtomicU64::new(0),
                 oldest_in_flight_any: AtomicU64::new(0),
+                busy_quarantined: AtomicBool::new(false),
                 statistics_epoch: AtomicU64::new(0),
                 last_submission_ns: AtomicU64::new(0),
                 submissions: AtomicU64::new(0),
@@ -1097,6 +1101,17 @@ impl Port {
         Ok(self.qos.lock().forget(&view, ids))
     }
 
+    /// Leaves the QIDs of quarantined queues out of the busy view (`Accounting::set_quarantined`).
+    /// QIDs in `keep` keep their earlier state.
+    pub(super) fn qos_set_quarantined(&self, qids: u128, keep: u128) {
+        let mut qos = self.qos.lock();
+        if qos.set_quarantined(qids, keep) {
+            self.busy_quarantined.store(true, Ordering::Relaxed);
+        }
+        self.oldest_in_flight_any
+            .store(qos.oldest_in_flight_any(), Ordering::Relaxed);
+    }
+
     pub(super) fn qos_complete(&self, owners: &[qos::Owner]) -> Result {
         let view = self.qos_view()?;
         {
@@ -1355,6 +1370,30 @@ impl Port {
             .store(busy.window_start().map_or(0, |s| s.max(1)), Ordering::Relaxed);
         self.busy_below_top
             .store(busy.below_top(), Ordering::Relaxed);
+    }
+
+    /// Reports 0 permille to CLPC at a confirmed idle after a QID was left out as quarantined
+    /// ([`Self::qos_set_quarantined`]): the last share may count its commands, which never
+    /// retire, and no later sample replaces it while the GPU stays idle. `submissions` is the
+    /// count the idle check cleared the effort for; a submission since keeps the share.
+    /// Returns true when such a submission keeps the stale share: it may have been refused
+    /// admission, and then no completion runs another idle check.
+    pub(super) fn clear_quarantined_busy(&self, submissions: u64) -> bool {
+        if !self.busy_quarantined.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut busy = self.busy.lock();
+        if self.submissions() != submissions {
+            return true;
+        }
+        self.busy_quarantined.store(false, Ordering::Relaxed);
+        busy.clear_to_idle();
+        if self.demand.has_provider() {
+            self.demand.set_busy(0);
+        }
+        self.busy_window_start.store(0, Ordering::Relaxed);
+        self.busy_below_top.store(busy.below_top(), Ordering::Relaxed);
+        false
     }
 
     /// Lifts CLPC to the top memory/fabric column immediately when a sustained busy run
