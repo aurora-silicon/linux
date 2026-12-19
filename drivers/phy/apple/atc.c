@@ -10972,6 +10972,7 @@ static const struct atcphy_hw atcphy_hw_t8142 = {
 	.park_dummy_phy = true,
 	.restore_after_pd_off = true,
 	.sleep_drops_common = true,
+	.idle_power_off = true,
 	.clear_boot_hold = true,
 };
 
