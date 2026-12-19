@@ -237,6 +237,7 @@ static void pf_pmp_resume_new_choice_test(struct kunit *test)
 
 	misc->pmp_owned = true;
 	misc->pmp_sleep = true;
+	misc->pmp_fabric_lowered = true;
 	misc->pmp_fabric = 5;
 	/* PMP moved the fabric since suspend: its choice is kept. */
 	writel(0xa5000033, f->fabric);
@@ -1976,11 +1977,106 @@ static void pf_gpu_sleep_dpm_order_test(struct kunit *test)
 #endif
 }
 
+static void pf_pmp_single_step_same_suspend_no_overwrite_test(struct kunit *test)
+{
+	struct pf_test *f = test->priv;
+	struct apple_pmgr_misc *misc = &f->misc;
+
+	/*
+	 * T8103 with PMP running has single_step=true and
+	 * suspend_state == active_state (4). suspend_noirq must not lower the
+	 * fabric, and resume_noirq must not mistake PMP's active state 4 for a
+	 * lowered suspend_state and clobber it with a stale pmp_fabric.
+	 */
+	pf_setup_t8103(test, f, false);
+	misc->pmp_owned = true;
+	misc->pmp_fabric_lowered = true;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_prepare(misc->dev), 0);
+	KUNIT_EXPECT_FALSE(test, misc->pmp_fabric_lowered);
+
+	misc->pmp_sleep = true;
+	misc->pmp_fabric = 1;
+	writel(0x00000422, f->fabric);
+	pf_step_cnt = 0;
+
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_suspend_noirq_target(misc, PM_SUSPEND_TO_IDLE), 0);
+	KUNIT_EXPECT_FALSE(test, misc->pmp_fabric_lowered);
+	KUNIT_EXPECT_EQ(test, pf_step_cnt, 0U);
+	KUNIT_EXPECT_EQ(test, readl(f->fabric), 0x00000422U);
+
+	/* PMP moves fabric to p-state 4 (== suspend_state) before resume. */
+	writel(0x00000444, f->fabric);
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_resume_noirq_target(misc, PM_SUSPEND_TO_IDLE), 0);
+	KUNIT_EXPECT_FALSE(test, misc->pmp_fabric_lowered);
+	KUNIT_EXPECT_EQ(test, pf_step_cnt, 0U);
+	KUNIT_EXPECT_EQ(test, readl(f->fabric), 0x00000444U);
+	apple_pmgr_misc_complete(misc->dev);
+}
+
+static void pf_pmp_single_step_lowered_restores_via_step_to_test(struct kunit *test)
+{
+	struct pf_test *f = test->priv;
+	struct apple_pmgr_misc *misc = &f->misc;
+
+	/*
+	 * When single_step=true, pmp_sleep=true, and suspend_state != active_state,
+	 * suspend lowers fabric step-by-step and resume must step back to
+	 * pmp_fabric via apple_pmgr_step_to() rather than a raw writel_relaxed().
+	 */
+	pf_setup_t8103(test, f, true);
+	misc->pmp_owned = true;
+	misc->pmp_sleep = true;
+	writel(0x00000433, f->fabric);
+	pf_step_cnt = 0;
+
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_suspend_noirq_target(misc, PM_SUSPEND_TO_IDLE), 0);
+	KUNIT_EXPECT_TRUE(test, misc->pmp_fabric_lowered);
+	KUNIT_EXPECT_EQ(test, misc->pmp_fabric, 3U);
+	KUNIT_ASSERT_EQ(test, pf_step_cnt, 2U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[0], 2U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[1], 1U);
+	KUNIT_EXPECT_EQ(test, readl(f->fabric), 0x00000411U);
+	KUNIT_EXPECT_EQ(test, readl(f->dcs), 0x00000666U);
+
+	pf_step_cnt = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_resume_noirq_target(misc, PM_SUSPEND_TO_IDLE), 0);
+	KUNIT_EXPECT_FALSE(test, misc->pmp_fabric_lowered);
+	KUNIT_ASSERT_EQ(test, pf_step_cnt, 2U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[0], 2U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[1], 3U);
+	KUNIT_EXPECT_EQ(test, readl(f->fabric), 0x00000433U);
+
+	/* If PMP moved fabric during s2idle, resume keeps PMP's choice. */
+	pf_step_cnt = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_suspend_noirq_target(misc, PM_SUSPEND_TO_IDLE), 0);
+	KUNIT_EXPECT_TRUE(test, misc->pmp_fabric_lowered);
+	writel(0x00000422, f->fabric);
+	pf_step_cnt = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_resume_noirq_target(misc, PM_SUSPEND_TO_IDLE), 0);
+	KUNIT_EXPECT_FALSE(test, misc->pmp_fabric_lowered);
+	KUNIT_EXPECT_EQ(test, pf_step_cnt, 0U);
+	KUNIT_EXPECT_EQ(test, readl(f->fabric), 0x00000422U);
+
+	/* Stepping timeout on resume propagates error and clears lowered flag. */
+	writel(0x00000433, f->fabric);
+	pf_step_cnt = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_suspend_noirq_target(misc, PM_SUSPEND_TO_IDLE), 0);
+	KUNIT_EXPECT_TRUE(test, misc->pmp_fabric_lowered);
+	pf_step_inject_busy = true;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmgr_misc_resume_noirq_target(misc, PM_SUSPEND_TO_IDLE),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, misc->pmp_fabric_lowered);
+	pf_step_inject_busy = false;
+}
+
 static struct kunit_case apple_pmgr_fabric_test_cases[] = {
 	KUNIT_CASE(pf_suspend_resume_test),
 	KUNIT_CASE(pf_suspend_absent_control_test),
 	KUNIT_CASE(pf_pmp_suspend_test),
 	KUNIT_CASE(pf_pmp_resume_new_choice_test),
+	KUNIT_CASE(pf_pmp_single_step_same_suspend_no_overwrite_test),
+	KUNIT_CASE(pf_pmp_single_step_lowered_restores_via_step_to_test),
 	KUNIT_CASE(pf_raise_test),
 	KUNIT_CASE(pf_raise_timeout_test),
 	KUNIT_CASE(pf_raise_skip_test),
