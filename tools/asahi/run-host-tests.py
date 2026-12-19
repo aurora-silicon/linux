@@ -378,6 +378,15 @@ ASAHI_TESTS = {
                                    'drop-gem-mmap-unplug-guard',
                                    'eager-mode-config-cleanup',
                                    'drop-ioctl-unplug-guard'), out()),
+    'nouveau-gsp-external-pcie-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-external-facing-walk',
+                                   'drop-link-speed-lock',
+                                   'allow-gen2-gen3-switch',
+                                   'drop-pcie-power-control',
+                                   'drop-registry-dedup',
+                                   'drop-r535-sysinfo-flags',
+                                   'drop-r570-sysinfo-flags',
+                                   'drop-fini-present-guard'), out()),
     'xe-16k-nonposted-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
                                    'emit-pte-page-size', 'query-min-align-4k',
