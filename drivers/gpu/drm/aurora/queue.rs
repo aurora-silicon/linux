@@ -932,11 +932,28 @@ pub(crate) fn may_defer_doorbell(
 pub(crate) struct ClassicTilemaps {
     next: u32,
     spans: [(u32, u32); CLASSIC_RENDER_SLOTS],
+    history: [u8; CLASSIC_RENDER_SLOTS],
+    hist_len: usize,
+    hist_pos: usize,
 }
 
 impl ClassicTilemaps {
     pub(crate) const fn new() -> Self {
-        Self { next: 0, spans: [(0, 0); CLASSIC_RENDER_SLOTS] }
+        Self {
+            next: 0,
+            spans: [(0, 0); CLASSIC_RENDER_SLOTS],
+            history: [0; CLASSIC_RENDER_SLOTS],
+            hist_len: 0,
+            hist_pos: 0,
+        }
+    }
+
+    fn record_history(&mut self, slot: usize) {
+        self.history[self.hist_pos] = slot as u8;
+        self.hist_pos = (self.hist_pos + 1) % CLASSIC_RENDER_SLOTS;
+        if self.hist_len < CLASSIC_RENDER_SLOTS {
+            self.hist_len += 1;
+        }
     }
 
     /// Called once per render, including passes that do not use clustered tiling.
@@ -948,6 +965,7 @@ impl ClassicTilemaps {
     ) -> (u64, Option<usize>) {
         if bytes == 0 {
             self.spans[slot] = (0, 0);
+            self.record_history(slot);
             return (0, None);
         }
         let size = (bytes as u32).next_multiple_of(PAGE_SIZE as u32);
@@ -959,10 +977,14 @@ impl ClassicTilemaps {
         let end = start + size;
         // The current slot has passed classic_pass_slot_retired, even when
         // retirement of its host fence lags behind the two device stamps.
-        let mut prior = slot;
+        let mut idx = self.hist_pos;
         let mut owner = None;
-        for _ in 0..pending.min(CLASSIC_RENDER_SLOTS - 1) {
-            prior = if prior == 0 { CLASSIC_RENDER_SLOTS - 1 } else { prior - 1 };
+        for _ in 0..pending.min(self.hist_len) {
+            idx = if idx == 0 { CLASSIC_RENDER_SLOTS - 1 } else { idx - 1 };
+            let prior = self.history[idx] as usize;
+            if prior == slot {
+                break;
+            }
             let (lo, hi) = self.spans[prior];
             if lo < end && start < hi {
                 owner = Some(prior);
@@ -971,6 +993,7 @@ impl ClassicTilemaps {
         }
         self.spans[slot] = (start, end);
         self.next = end;
+        self.record_history(slot);
         (u64::from(start), owner)
     }
 }
@@ -7165,7 +7188,9 @@ impl Queue {
         let st = (*rp_guard).as_mut().ok_or(ENODEV)?;
         let pending_renders = st.stamp_slot.in_flight();
         let render_in_flight = pending_renders != 0;
-        let rslot = (st.pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
+        let active_slots =
+            st.pipe.pool.as_deref().map_or(CLASSIC_RENDER_SLOTS, |rp| rp.slot_count());
+        let rslot = st.pipe.next_slot % active_slots;
         let fw_times = st.pipe.pool.as_deref().map_or(FwTimes::None, |rp| rp.pass_ticks(rslot));
         let (fence, stamp_val) = st.stamp_slot.push_full(stamp_prep, None, fw_times)?;
         let rollback = StampRollback::new(&self.fw, st.pipe.fs_event_id, &st.stamp_slot, stamp_val);
@@ -7239,6 +7264,7 @@ impl Queue {
         let prev_fs_target = pipe.last_target;
         let draw_uuid = self.fw.classic_next_draw_uuid();
         pipe.submitted = pipe.submitted.wrapping_add(1);
+        pipe.next_slot = (rslot + 1) % active_slots;
         pipe.last_target = target_stamp;
         pipe.last_rgen = prepared_rgen;
         g.published_render(cmd, mark);
@@ -10234,6 +10260,7 @@ impl Queue {
         let mut channels = self.spec.compute_channels();
         let mut computes_non_scs = false;
         let mut renders = false;
+        let mut render_count = 0usize;
         let mut scs = crate::rt::classic::Seeds::default();
         let mut render_scs = crate::rt::classic::Seeds::default();
         let mut max_m5_comp: Option<PoolGeometry> = None;
@@ -10279,6 +10306,7 @@ impl Queue {
                 } else { max_g17p_comp = max_g17p_comp.max(self.compute_pool_need(&cmd)?); }
             } else {
                 renders = true;
+                render_count += 1;
                 if classic {
                     let s = crate::rt::classic::Seeds::render(
                         self.num_cores, self.num_clusters,
@@ -10334,8 +10362,20 @@ impl Queue {
                 self.vm.ensure_classic_compute_mapped(ddev, &self.fw)?;
             }
             if renders {
+                let backlog_renders: usize = {
+                    let g = self.inner.lock();
+                    g.backlog
+                        .iter()
+                        .flat_map(Fifo::iter)
+                        .flat_map(|d| d.cmds.iter().skip(d.next))
+                        .filter(|c| c.pkt_type != compute_pkt)
+                        .count()
+                };
+                let min_slots = render_count.saturating_add(backlog_renders);
                 self.vm.claim_classic_render_at_kick()?;
-                self.vm.ensure_classic_render_ready(ddev, &self.fw, &self.usage, false)?;
+                self.vm.ensure_classic_render_ready(
+                    ddev, &self.fw, &self.usage, false, min_slots,
+                )?;
                 if render_scs.needed != 0 {
                     if self.vm.classic_scs_render_seeds() == 0 {
                         self.vm.ensure_classic_scs_render(ddev, &self.fw, render_scs.pool)?;

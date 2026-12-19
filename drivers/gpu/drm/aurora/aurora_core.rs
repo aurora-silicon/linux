@@ -8451,6 +8451,49 @@ mod tests {
     }
 
     #[test]
+    fn test_classic_render_lazy_slots() {
+        eqs!(
+            vm::CLASSIC_RENDER_INITIAL_SLOTS => 4,
+            vm::CLASSIC_RENDER_BASE_BYTES
+                + vm::CLASSIC_RENDER_SLOTS * vm::CLASSIC_PASS_SLOT_BYTES
+                => vm::CLASSIC_RENDER_POOL_BYTES
+        );
+        let init_bytes = vm::CLASSIC_RENDER_BASE_BYTES
+            + vm::CLASSIC_RENDER_INITIAL_SLOTS * vm::CLASSIC_PASS_SLOT_BYTES;
+        checks!(vm::CLASSIC_RENDER_POOL_BYTES - init_bytes >= 140 * 1024 * 1024);
+
+        eqs!(
+            vm::classic_render_target_slots(0, 0) => 4,
+            vm::classic_render_target_slots(0, 1) => 4,
+            vm::classic_render_target_slots(0, 4) => 4,
+            vm::classic_render_target_slots(0, 5) => 8,
+            vm::classic_render_target_slots(4, 4) => 4,
+            vm::classic_render_target_slots(4, 5) => 8,
+            vm::classic_render_target_slots(4, 9) => 16,
+            vm::classic_render_target_slots(8, 16) => 16,
+            vm::classic_render_target_slots(8, 17) => 32,
+            vm::classic_render_target_slots(16, 33) => 48,
+            vm::classic_render_target_slots(32, 64) => 48,
+            vm::classic_render_target_slots(48, 1) => 48
+        );
+
+        /* Clustered tilemap tracking across a 4-slot wrap and subsequent growth jump (3 -> 4). */
+        let mut ct = queue::ClassicTilemaps::new();
+        let cap = vm::CLASSIC_CT_BYTES as u64;
+        assert_eq!(ct.reserve(0, 0, cap / 4), (0, None));
+        assert_eq!(ct.reserve(1, 1, cap / 4), (cap / 4, None));
+        assert_eq!(ct.reserve(2, 2, cap / 4), (cap / 2, None));
+        assert_eq!(ct.reserve(3, 3, cap / 4), (3 * (cap / 4), None));
+        /* Wrap within 4 slots: slot 0 overlaps slot 1..3 only at [0, cap/4), owned by slot 0
+         * itself (which stops before self-depending). */
+        assert_eq!(ct.reserve(0, 4, cap / 2), (0, Some(1)));
+        /* Pool grows from 4 -> 8 and jumps next_slot to 4: [cap/2, cap) overlaps slot 3 (newest
+         * writer to the upper half), NOT slot 47. */
+        assert_eq!(ct.reserve(4, 4, cap / 2), (cap / 2, Some(3)));
+        assert_eq!(ct.reserve(5, 5, cap / 4), (0, Some(0)));
+    }
+
+    #[test]
     fn test_classic_render_ray_words() {
         let (mut w, mut q) = (kbuf!(0xca0), kbuf!(0x380));
         let (r, p, geo) = (cmd::ClassicRenderRefs::default(), cmd::ClassicPassRefs::default(),

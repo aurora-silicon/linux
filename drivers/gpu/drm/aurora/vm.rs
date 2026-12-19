@@ -66,6 +66,9 @@ const C_AUX_GVA: u64 = 0x70_0604_0000;
 const C_CTX_STORE_GVA: u64 = 0x70_0608_0000;
 
 pub(crate) const CLASSIC_RENDER_SLOTS: usize = 48;
+/// Initial pass slots allocated for a new Classic render pool (`4 × 3.28 MiB ≈ 13.1 MiB`).
+/// Deeper render pipelines grow the pool on demand in powers of two up to [`CLASSIC_RENDER_SLOTS`].
+pub(crate) const CLASSIC_RENDER_INITIAL_SLOTS: usize = 4;
 pub(crate) const CLASSIC_TPC_BYTES: usize = 0x0020_0000;
 pub(crate) const CLASSIC_TILEMAP_BYTES: usize = 0x0010_0000;
 const PB_HEAP_BLOCKS: u32 = 512;
@@ -96,19 +99,42 @@ const CLASSIC_PASS_SLOT_BOS: [usize; 8] = [
     CLASSIC_TILEMAP_BYTES,
 ];
 
-pub(crate) const CLASSIC_RENDER_POOL_BYTES: usize = {
+pub(crate) const CLASSIC_PASS_SLOT_BYTES: usize = {
     let mut slot = 0;
     let mut i = 0;
     while i < CLASSIC_PASS_SLOT_BOS.len() {
         slot += CLASSIC_PASS_SLOT_BOS[i];
         i += 1;
     }
-    PB_HEAP_BYTES
-        + COMPUTE_POOL_BYTES
-        + COMPUTE_STATE_BYTES
-        + COMPUTE_LIST_BYTES
-        + CLASSIC_RENDER_SLOTS * slot
+    slot
 };
+
+pub(crate) const CLASSIC_RENDER_BASE_BYTES: usize =
+    PB_HEAP_BYTES + COMPUTE_POOL_BYTES + COMPUTE_STATE_BYTES + COMPUTE_LIST_BYTES;
+
+pub(crate) const CLASSIC_RENDER_POOL_BYTES: usize =
+    CLASSIC_RENDER_BASE_BYTES + CLASSIC_RENDER_SLOTS * CLASSIC_PASS_SLOT_BYTES;
+
+/// Target number of pass slots for a Classic render pool given `current` allocated slots and
+/// `demand` concurrent renders (`in_flight + queued`). Starts at [`CLASSIC_RENDER_INITIAL_SLOTS`]
+/// and doubles until it covers `demand`, capped at [`CLASSIC_RENDER_SLOTS`].
+pub(crate) const fn classic_render_target_slots(current: usize, demand: usize) -> usize {
+    let cap = CLASSIC_RENDER_SLOTS;
+    if current >= cap {
+        return cap;
+    }
+    let mut target = if current < CLASSIC_RENDER_INITIAL_SLOTS {
+        CLASSIC_RENDER_INITIAL_SLOTS
+    } else {
+        current
+    };
+    let want = if demand > cap { cap } else { demand };
+    while target < want {
+        let next = target * 2;
+        target = if next > cap { cap } else { next };
+    }
+    target
+}
 
 /// Shmem bytes of one VM's Classic compute pool for a given seed count, preemption buffer,
 /// and context-store size.
@@ -260,6 +286,7 @@ struct ClassicRenderPassSlot {
     aux_gva: u64,
     ct_meta_gva: u64,
     ct_meta_bytes: usize,
+    _charge: gem::MemReservation,
 }
 
 /// The firmware objects of a Classic render pool that firmware addresses directly: the UMA and
@@ -316,6 +343,7 @@ pub(crate) struct ClassicRenderPool {
     last_vm_id: AtomicU32,
     owner_vm_uid: AtomicU64,
     ct: Option<PinnedPages>,
+    ct_meta_cap: usize,
     ct_meta_dirty: [AtomicU64; CLASSIC_RENDER_SLOTS],
     slots: KVec<ClassicRenderPassSlot>,
     _charge: gem::MemReservation,
@@ -413,6 +441,21 @@ impl ClassicRenderPool {
 
     pub(crate) fn owner(&self) -> u64 {
         self.owner_vm_uid.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Releases pass slots grown beyond [`CLASSIC_RENDER_INITIAL_SLOTS`] once a pair is idle and
+    /// unmapped from every VM. Returns `true` if any extra slots were freed.
+    pub(crate) fn trim_extra_slots(&mut self) -> bool {
+        if self.slots.len() > CLASSIC_RENDER_INITIAL_SLOTS {
+            self.slots.truncate(CLASSIC_RENDER_INITIAL_SLOTS);
+            true
+        } else {
+            false
+        }
     }
 
     /// Frees the pool of a cached pair that no VM maps and firmware has finished with, keeping
@@ -2826,7 +2869,7 @@ impl Vm {
 
     pub(crate) fn ensure_classic_render_ready(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, fw: &Arc<Firmware>,
-        usage: &Arc<EngineTime>, inline: bool,
+        usage: &Arc<EngineTime>, inline: bool, min_slots: usize,
     ) -> Result<bool> {
         if inline {
             return Ok(self.lease_classic_render_inline());
@@ -2839,9 +2882,10 @@ impl Vm {
             &self.classic_render_pipe,
             &self.classic_render_preparing,
             |st| !st.is_some_and(|st| self.classic_ready_here(st)),
-            |taken| self.prepare_classic_pair(ddev, fw, usage, taken),
+            |taken| self.prepare_classic_pair(ddev, fw, usage, taken, min_slots),
             |_| Ok(()),
         )?;
+        self.grow_classic_render_slots_mapped(ddev, fw, min_slots);
         Ok(true)
     }
 
@@ -2918,7 +2962,7 @@ impl Vm {
 
     fn prepare_classic_pair(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, fw: &Arc<Firmware>,
-        usage: &Arc<EngineTime>, taken: Option<VmClassicRenderState>,
+        usage: &Arc<EngineTime>, taken: Option<VmClassicRenderState>, min_slots: usize,
     ) -> (Option<VmClassicRenderState>, Result) {
         let mut st = match taken {
             Some(st) => st,
@@ -2937,23 +2981,35 @@ impl Vm {
         };
         if st.pipe.pool.is_none() {
             let pair_id = st.pipe.pair_id;
+            let initial = classic_render_target_slots(0, min_slots);
             match Self::create_classic_render_pool(
-                ddev, fw, self.spec, pair_id, &mut st.pipe.managers,
+                ddev, fw, self.spec, pair_id, initial, &mut st.pipe.managers,
             ) {
                 Ok(pool) => st.pipe.pool = Some(pool),
                 Err(e) => return (Some(st), Err(e)),
             }
         }
         if self.classic_render_mapped_pair.load(Ordering::Acquire) != st.pipe.pair_id {
-            if let Some(rp) = st.pipe.pool.as_deref() {
+            let idle_since = st.pipe.idle_since;
+            if let Some(rp) = st.pipe.pool.as_deref_mut() {
                 let owner = rp.owner();
                 if owner != 0 && owner != self.uid {
-                    Self::wait_classic_reinit_idle(st.pipe.idle_since);
+                    Self::wait_classic_reinit_idle(idle_since);
                     Self::wait_classic_recovery(fw);
                     if let Err(e) = Self::scrub_classic_render_slots(rp, true) {
                         return (Some(st), Err(e));
                     }
                     rp.owner_vm_uid.store(self.uid, Ordering::Release);
+                }
+                let target = classic_render_target_slots(rp.slots.len(), min_slots);
+                if target > rp.slots.len() {
+                    if let Ok(new_slots) = Self::alloc_classic_render_slots(
+                        ddev, fw, rp.is_g15_abi, rp.ct_meta_cap, rp.slots.len(), target,
+                    ) {
+                        for sl in new_slots {
+                            let _ = rp.slots.push_within_capacity(sl);
+                        }
+                    }
                 }
             }
         }
@@ -2966,6 +3022,96 @@ impl Vm {
         }
         let mapped = self.map_classic_pair(&st);
         (Some(st), mapped)
+    }
+
+    fn map_classic_slot(pt: &mut PgTable, sl: &ClassicRenderPassSlot, span: (u64, u64)) -> Result {
+        for (base_va, pages) in [
+            (sl.pre_gva[0], sl.pre0.pages()),
+            (sl.pre_gva[1], sl.pre1.pages()),
+            (sl.pre_gva[2], sl.pre2.pages()),
+            (sl.heap_gva, sl.heap_meta.pages()),
+            (sl.aux_gva, sl.aux.pages()),
+            (sl.scene_list_gva, sl.scene_list.pages()),
+            (sl.tpc_gva, sl.tpc.range(0, CLASSIC_TPC_BYTES)?),
+            (sl.tilemap_gva, sl.tilemap.range(0, CLASSIC_TILEMAP_BYTES)?),
+            (sl.scene_user_gva, sl.scene_user_fw.pages.as_slice()),
+        ] {
+            Self::map_within(pt, span, base_va, pages)?;
+        }
+        if let Some(ref ct_meta) = sl.ct_meta {
+            /* Keep ct_meta GPU-uncached: prepare_ct_meta() zeroes it from CPU via WC. */
+            Self::map_within(pt, span, sl.ct_meta_gva, ct_meta.pages())?;
+        }
+        Ok(())
+    }
+
+    /// Grows an already-mapped Classic render pool on demand while keeping `st` installed in
+    /// `self.classic_render_pipe` so concurrent compute barriers never observe a missing pair.
+    /// Caller must hold `self.classic_render_prep`. Under OOM, keeps the existing mapped slots
+    /// intact rather than failing the kick.
+    fn grow_classic_render_slots_mapped(
+        &self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        fw: &Arc<Firmware>,
+        min_slots: usize,
+    ) {
+        let (old_len, target, is_g15_abi, ct_meta_cap) = {
+            let guard = self.classic_render_pipe.lock();
+            let Some(st) = guard.as_ref() else { return };
+            if self.classic_render_mapped_pair.load(Ordering::Acquire) != st.pipe.pair_id {
+                return;
+            }
+            let Some(rp) = st.pipe.pool.as_deref() else { return };
+            let old_len = rp.slots.len();
+            let demand = st.stamp_slot.in_flight().saturating_add(min_slots);
+            let target = classic_render_target_slots(old_len, demand);
+            if target <= old_len {
+                return;
+            }
+            (old_len, target, rp.is_g15_abi, rp.ct_meta_cap)
+        };
+        let Ok(new_slots) = Self::alloc_classic_render_slots(
+            ddev, fw, is_g15_abi, ct_meta_cap, old_len, target,
+        ) else {
+            return;
+        };
+        let map_res: Result<u32> = (|| {
+            let mut g = self.inner.lock();
+            for (sl, &span) in new_slots
+                .iter()
+                .zip(CLASSIC_RENDER_CLIENT_RANGES[6 + old_len..6 + target].iter())
+            {
+                Self::map_classic_slot(&mut g.pt, sl, span)?;
+            }
+            Ok(g.binding.asid())
+        })();
+        match map_res {
+            Ok(asid) => self.tlbi_bound(asid),
+            Err(_) => {
+                self.unmap_internal_ranges(&CLASSIC_RENDER_CLIENT_RANGES[6 + old_len..6 + target]);
+                return;
+            }
+        }
+        let mut guard = self.classic_render_pipe.lock();
+        let Some(st) = (*guard).as_mut() else {
+            self.unmap_internal_ranges(&CLASSIC_RENDER_CLIENT_RANGES[6 + old_len..6 + target]);
+            return;
+        };
+        let Some(rp) = st.pipe.pool.as_deref_mut() else {
+            self.unmap_internal_ranges(&CLASSIC_RENDER_CLIENT_RANGES[6 + old_len..6 + target]);
+            return;
+        };
+        if rp.slots.len() != old_len {
+            self.unmap_internal_ranges(&CLASSIC_RENDER_CLIENT_RANGES[6 + old_len..6 + target]);
+            return;
+        }
+        for sl in new_slots {
+            let _ = rp.slots.push_within_capacity(sl);
+        }
+        let cur = st.pipe.next_slot % old_len;
+        if !Self::classic_pass_slot_retired(&st.pipe, cur) {
+            st.pipe.next_slot = old_len;
+        }
     }
 
     fn map_classic_pair(&self, st: &VmClassicRenderState) -> Result {
@@ -2996,23 +3142,7 @@ impl Vm {
                 .iter()
                 .zip(CLASSIC_RENDER_CLIENT_RANGES[6..].iter())
             {
-                for (base_va, pages) in [
-                    (sl.pre_gva[0], sl.pre0.pages()),
-                    (sl.pre_gva[1], sl.pre1.pages()),
-                    (sl.pre_gva[2], sl.pre2.pages()),
-                    (sl.heap_gva, sl.heap_meta.pages()),
-                    (sl.aux_gva, sl.aux.pages()),
-                    (sl.scene_list_gva, sl.scene_list.pages()),
-                    (sl.tpc_gva, sl.tpc.range(0, CLASSIC_TPC_BYTES)?),
-                    (sl.tilemap_gva, sl.tilemap.range(0, CLASSIC_TILEMAP_BYTES)?),
-                    (sl.scene_user_gva, sl.scene_user_fw.pages.as_slice()),
-                ] {
-                    Self::map_within(&mut g.pt, span, base_va, pages)?;
-                }
-                if let Some(ref ct_meta) = sl.ct_meta {
-                    /* Keep ct_meta GPU-uncached: prepare_ct_meta() zeroes it from CPU via WC. */
-                    Self::map_within(&mut g.pt, span, sl.ct_meta_gva, ct_meta.pages())?;
-                }
+                Self::map_classic_slot(&mut g.pt, sl, span)?;
             }
             if let Some(ref ct) = rp.ct {
                 Self::map_within_attr(
@@ -3114,7 +3244,7 @@ impl Vm {
                 return Err(ENOMEM);
             }
             let rp = st.pipe.pool.as_deref().ok_or(ENOMEM)?;
-            let rslot = (st.pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
+            let rslot = st.pipe.next_slot % rp.slots.len();
             let same_gen = rp.last_reset_gen.load(Ordering::Acquire) == fw.reset_generation();
             let busy = same_gen
                 && (!Self::classic_pass_slot_retired(&st.pipe, rslot)
@@ -3328,7 +3458,7 @@ impl Vm {
             None => (rp.uma_desc_fw.gpu_va, rp.uma_aux_fw.gpu_va, R_AUX_GVA),
         };
 
-        let sidx = rslot % CLASSIC_RENDER_SLOTS;
+        let sidx = rslot % rp.slots.len();
         let sl = &rp.slots[sidx];
         (
             ClassicRenderAcquire {
@@ -3360,50 +3490,23 @@ impl Vm {
         )
     }
 
-    fn create_classic_render_pool(
-        ddev: &AuroraDrmDevice<kernel::drm::Registered>, fw: &Arc<Firmware>,
-        spec: &'static ChipSpec, pair_id: u32, managers: &mut Option<ClassicRenderManagers>,
-    ) -> Result<KBox<ClassicRenderPool>> {
+    fn alloc_classic_render_slots(
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        fw: &Arc<Firmware>,
+        is_g15_abi: bool,
+        ct_meta_cap: usize,
+        from: usize,
+        to: usize,
+    ) -> Result<KVec<ClassicRenderPassSlot>> {
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
-
-        let is_g15_abi = spec.is_classic_g15();
-        let param_id = pair_id;
-
-        let (ct_meta_cap, charge) = ddev.registration_data_with(|reg| {
-            let cap = if is_g15_abi {
-                crate::cmd::classic_cluster_meta_capacity(reg.topo.num_clusters_total)
-            } else {
-                0
-            };
-            let extra = if cap > 0 {
-                CLASSIC_CT_BYTES + CLASSIC_RENDER_SLOTS * cap
-            } else {
-                0
-            };
-            (
-                cap,
-                gem::MemReservation::kernel(
-                    &reg.ledger,
-                    (CLASSIC_RENDER_POOL_BYTES + extra) as u64,
-                ),
-            )
-        });
-
         let dev = bound_dev.as_raw();
-        let pb_heap = PinnedPages::new(dev, PB_HEAP_BYTES)?;
-        let ct = if ct_meta_cap > 0 {
-            Some(PinnedPages::new(dev, CLASSIC_CT_BYTES)?)
-        } else {
-            None
-        };
-        let uma_pool = PinnedPages::new(dev, COMPUTE_POOL_BYTES)?;
-        let uma_state = PinnedPages::new(dev, COMPUTE_STATE_BYTES)?;
-        let uma_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
-
+        let slot_charge_bytes = (CLASSIC_PASS_SLOT_BYTES + ct_meta_cap) as u64;
         let mut slots: KVec<ClassicRenderPassSlot> =
-            KVec::with_capacity(CLASSIC_RENDER_SLOTS, GFP_KERNEL)?;
-
-        for s in 0..CLASSIC_RENDER_SLOTS {
+            KVec::with_capacity(to.saturating_sub(from), GFP_KERNEL)?;
+        for s in from..to {
+            let charge = ddev.registration_data_with(|reg| {
+                gem::MemReservation::kernel(&reg.ledger, slot_charge_bytes)
+            });
             let base = R_PASS_BASE_GVA + (s as u64) * R_PASS_STRIDE_GVA;
             let pre_gva = [base, base + 0x4000, base + 0x8000];
             let heap_gva = base + 0x10000;
@@ -3470,9 +3573,59 @@ impl Vm {
                     aux_gva,
                     ct_meta_gva,
                     ct_meta_bytes: ct_meta_cap,
+                    _charge: charge,
                 },
                 GFP_KERNEL,
             )?;
+        }
+        fw.sync_and_tlbi_fw();
+        Ok(slots)
+    }
+
+    fn create_classic_render_pool(
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>, fw: &Arc<Firmware>,
+        spec: &'static ChipSpec, pair_id: u32, initial_slots: usize,
+        managers: &mut Option<ClassicRenderManagers>,
+    ) -> Result<KBox<ClassicRenderPool>> {
+        let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
+
+        let is_g15_abi = spec.is_classic_g15();
+        let param_id = pair_id;
+
+        let (ct_meta_cap, charge) = ddev.registration_data_with(|reg| {
+            let cap = if is_g15_abi {
+                crate::cmd::classic_cluster_meta_capacity(reg.topo.num_clusters_total)
+            } else {
+                0
+            };
+            let extra = if cap > 0 { CLASSIC_CT_BYTES } else { 0 };
+            (
+                cap,
+                gem::MemReservation::kernel(
+                    &reg.ledger,
+                    (CLASSIC_RENDER_BASE_BYTES + extra) as u64,
+                ),
+            )
+        });
+
+        let dev = bound_dev.as_raw();
+        let pb_heap = PinnedPages::new(dev, PB_HEAP_BYTES)?;
+        let ct = if ct_meta_cap > 0 {
+            Some(PinnedPages::new(dev, CLASSIC_CT_BYTES)?)
+        } else {
+            None
+        };
+        let uma_pool = PinnedPages::new(dev, COMPUTE_POOL_BYTES)?;
+        let uma_state = PinnedPages::new(dev, COMPUTE_STATE_BYTES)?;
+        let uma_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
+
+        let mut slots: KVec<ClassicRenderPassSlot> =
+            KVec::with_capacity(CLASSIC_RENDER_SLOTS, GFP_KERNEL)?;
+        let initial = initial_slots.clamp(CLASSIC_RENDER_INITIAL_SLOTS, CLASSIC_RENDER_SLOTS);
+        let init_slots =
+            Self::alloc_classic_render_slots(ddev, fw, is_g15_abi, ct_meta_cap, 0, initial)?;
+        for sl in init_slots {
+            let _ = slots.push_within_capacity(sl);
         }
 
         let pool = KBox::<ClassicRenderPool>::new_uninit(GFP_KERNEL)?;
@@ -3507,6 +3660,7 @@ impl Vm {
             last_vm_id: AtomicU32::new(0),
             owner_vm_uid: AtomicU64::new(0),
             ct,
+            ct_meta_cap,
             ct_meta_dirty: [const { AtomicU64::new(0) }; CLASSIC_RENDER_SLOTS],
             slots,
             _charge: charge,

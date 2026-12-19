@@ -230,6 +230,7 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) ta_head: u32,
     pub(crate) fs_head: u32,
     pub(crate) submitted: u64,
+    pub(crate) next_slot: usize,
     pub(crate) stamp_base: u64,
     pub(crate) last_target: u32,
     pub(crate) tilemaps: crate::queue::ClassicTilemaps,
@@ -9216,7 +9217,7 @@ impl Firmware {
                 ClassicRenderPipe {
                     pair_id, ta_event_id, fs_event_id, rgraph, rgraph_cached, rwork, rwork_gva,
                     ta_head: 0,
-                    fs_head: 0, submitted: 0, stamp_base: 0, last_target: 0,
+                    fs_head: 0, submitted: 0, next_slot: 0, stamp_base: 0, last_target: 0,
                     tilemaps: crate::queue::ClassicTilemaps::new(), last_rgen: 0,
                     slot_target: [None; crate::vm::CLASSIC_RENDER_SLOTS],
                     slot_ta_head: [0; crate::vm::CLASSIC_RENDER_SLOTS],
@@ -9291,9 +9292,16 @@ impl Firmware {
             if let CachedPairStep::Trim(_) = step {
                 if let Some(rp) = pipe.pool.take() {
                     pipe.managers = Some(crate::vm::ClassicRenderPool::trim(rp));
+                    pipe.next_slot = 0;
                 }
-            } else if let Some(rp) = pipe.pool.as_deref() {
-                let _ = crate::vm::Vm::scrub_classic_render_pair(rp);
+            } else if pipe.pool.is_some() {
+                if trim && pipe.pool.as_deref_mut().is_some_and(|rp| rp.trim_extra_slots()) {
+                    pipe.next_slot = 0;
+                    pipe.slot_target[crate::vm::CLASSIC_RENDER_INITIAL_SLOTS..].fill(None);
+                }
+                if let Some(rp) = pipe.pool.as_deref() {
+                    let _ = crate::vm::Vm::scrub_classic_render_pair(rp);
+                }
             }
             let id = pipe.pair_id as usize;
             let mut pool = self.classic_render_pipes.lock();
