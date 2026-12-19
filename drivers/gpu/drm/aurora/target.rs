@@ -23,16 +23,20 @@ use crate::queue::{sksm_render_compact_slice, sksm_render_slots, SKSM_RENDER_COM
 use crate::shim::PinnedPages;
 use crate::vm::Vm;
 
-/// Target record stride of a render graph's default records object, one record per render slot.
-pub(crate) const DEFAULT_RECORD_STRIDE: u64 = 0x2_0000;
+/// Target record stride of a render graph's default records object, one record per render slot
+/// (`64 KiB`, holding single-sample passes up to 4K 32x32 and 1080p 16x16 MSAA without growth;
+/// larger passes grow on demand via [`SksmTargets`]).
+pub(crate) const DEFAULT_RECORD_STRIDE: u64 = 0x1_0000;
 /// The TA mesh rendering buffer's unit: its chunks are 64 KiB aligned, and its register counts
 /// them (stock `MESH_STORAGE_CHUNK`, g17/buffer/compact.rs:28-30).
 pub(crate) const MESH_STORAGE_CHUNK: u64 = 0x1_0000;
 /// Chunks of the buffer a render graph maps for its task-stage renders: stock's
 /// `m5_mesh_storage_chunks` default (asahi_core.rs:152-155), 32 MiB.
 pub(crate) const MESH_STORAGE_CHUNKS: u64 = 0x200;
-/// TPC bytes a render graph's default TPC object holds.
-const DEFAULT_TPC_BYTES: u64 = 0x20_0000;
+/// TPC bytes a render graph's default TPC object holds (`512 KiB`, >= stock `TPC_MIN` `192 KiB`,
+/// holding 2560x1600/2976x1872 and 4K 32x32 passes without growth; larger passes grow on demand
+/// via [`SksmTargets`]).
+const DEFAULT_TPC_BYTES: u64 = 0x8_0000;
 /// Partial-render segments the M5 tiler can split a pass into, each with its own tile map
 /// (`gtp[1]`) and layer metadata (`gtp[2]`): stock `m5_slices` passes 64.
 pub(crate) const M5_SEGMENTS: u64 = 64;
@@ -1139,15 +1143,42 @@ impl SksmTargets {
     /// to the default objects. Only once no render may use them: the graph is drained, killed
     /// or past a GPU recovery. Never allocates.
     pub(crate) fn release(&mut self, vm: &Vm) {
-        let grown = Iterator::chain(self.records.take().into_iter(), self.tpc.take());
-        for obj in Iterator::chain(grown, self.meta.take()) {
-            obj.discard(vm);
-        }
-        for (obj, _) in self.retired.drain_all() {
-            obj.discard(vm);
-        }
+        self.take_all().discard(vm);
+    }
+
+    /// Detach all grown target objects without allocating or acquiring `vm.inner`, resetting
+    /// the target layout to its defaults. Callers holding `Queue::inner` discard the returned
+    /// [`TakenTargets`] outside `Queue::inner`.
+    pub(crate) fn take_all(&mut self) -> TakenTargets {
+        let taken = TakenTargets {
+            records: self.records.take(),
+            tpc: self.tpc.take(),
+            meta: self.meta.take(),
+            retired: core::mem::take(&mut self.retired),
+        };
         self.stride = DEFAULT_RECORD_STRIDE;
         self.geometry = TpcGeometry::default_for(self.has_gtp);
+        taken
+    }
+}
+
+/// Grown target objects detached under `Queue::inner` for lock-order-safe discard outside it.
+pub(crate) struct TakenTargets {
+    records: Option<GrownObj>,
+    tpc: Option<GrownObj>,
+    meta: Option<GrownObj>,
+    retired: KVec<(GrownObj, u32)>,
+}
+
+impl TakenTargets {
+    pub(crate) fn discard(self, vm: &Vm) {
+        let grown = Iterator::chain(self.records.into_iter(), self.tpc);
+        for obj in Iterator::chain(grown, self.meta) {
+            obj.discard(vm);
+        }
+        for (obj, _) in self.retired {
+            obj.discard(vm);
+        }
     }
 }
 

@@ -2459,7 +2459,7 @@ mod tests {
         let (m5, g17p) = (ok!(chip::lookup_by_id(0x6050)), ok!(chip::lookup_by_id(0x8140)));
         let page = chip::PAGE_SIZE as u64;
         for (spec, is_m5, ckib, rkib) in [
-            (g17p, false, 23_616, 55_456), (m5, true, 40_976, 35_168),
+            (g17p, false, 23_616, 51_872), (m5, true, 40_976, 13_152),
         ] {
             let mut all: KVec<(u64, u64)> = KVec::new();
             let mut check = |cl: &[(u64, u64)], lo: &[(u64, u64)]| {
@@ -2743,9 +2743,11 @@ mod tests {
             let g17 = queue::SksmRenderLayout::new(cmd::PbLayout::new(false, 24 << 30), pair);
             let (va, len) = lay.range(queue::RendObj::Tvb);
             let base = queue::SKSM_RENDER_COMPACT_BASE + u64::from(pair) * slice;
-            eqs!(lay.tvb_geometry() => (48, 0x80000, 0x88000), lay.tvb_bytes() => 24 << 20,
-                va => base + 0x01c0_0000, len => 47 * 0x88000 + 0x80000,
-                g17.tvb_geometry() => (48, 0x20000, 0x28000));
+            eqs!(lay.tvb_geometry() => (cmd::M5_TVB_BLOCKS, 0x80000, 0x88000),
+                lay.tvb_bytes() => cmd::M5_TVB_BLOCKS * 0x80000,
+                va => base + 0x01c0_0000,
+                len => (cmd::M5_TVB_BLOCKS as u64 - 1) * 0x88000 + 0x80000,
+                g17.tvb_geometry() => (cmd::G17P_TVB_BLOCKS, 0x20000, 0x28000));
             checks!(va + len <= base + slice);
             for &(o, n) in &lay.client_ranges() {
                 if n != 0 && (o, n) != (va, len) && (base..base + slice).contains(&o) {
@@ -2756,7 +2758,7 @@ mod tests {
         let lay = cmd::PbLayout::new(true, 24 << 30);
         eqs!((lay.slots, lay.slots / 3) => (2475, 825),
             (lay.pages_off, lay.page_bytes) => (0xc000, 0x28000));
-        for (ram, slots) in [(16 << 30, 1650), (u64::MAX, 2673), (0, 165)] {
+        for (ram, slots) in [(16 << 30, 1650), (u64::MAX, 2673), (0, 66)] {
             eqs!(cmd::PbLayout::new(true, ram).slots => slots);
         }
         let (n, mut blocks) = (cmd::M5_TVB_BLOCKS, [0u64; 48]);
@@ -2792,7 +2794,7 @@ mod tests {
         const LAYOUT: cmd::PbLayout = cmd::PbLayout::new(true, 24 << 30);
         const SLOTS: u32 = LAYOUT.slots as u32;
         for (peak, cur, want) in [
-            (384, BASE, None), (385, BASE, Some(73)), (512, BASE, Some(96)), (768, 96, None),
+            (128, BASE, None), (129, BASE, Some(25)), (512, BASE, Some(96)), (768, 96, None),
             (769, 96, Some(145)), (u32::MAX, 145, Some(825)), (u32::MAX, 825, None),
         ] { eqs!(LAYOUT.m5_idle_target(peak, cur) => want); }
         for (inv, b, want) in [
@@ -2805,8 +2807,8 @@ mod tests {
         let mut pb = wire_buf(LAYOUT.bytes());
         let (h, list) = pb.split_at_mut(LAYOUT.pages_off);
         for (blocks, gva, read, n, total) in [
-            (0, 0x10_03c0_0000, 2452, BASE, 25), (BASE, 0x10_8200_0000, 2452, 96, 73),
-            (96, 0x10_a000_0000, 2452, 825, 802), (0, 0x10_03c0_0000, 0, BASE, N),
+            (0, 0x10_03c0_0000, 2465, BASE, 6), (BASE, 0x10_8200_0000, 2465, 96, 86),
+            (96, 0x10_a000_0000, 2465, 825, 815), (0, 0x10_03c0_0000, 0, BASE, N),
         ] {
             let addrs = (0..n - blocks).map(|i| gva + i as u64 * 0x88000);
             let (cur, pages) = LAYOUT.m5_idle_heap(h, blocks, addrs, read,
@@ -2836,7 +2838,11 @@ mod tests {
     fn test_pb_page_list_reseed() {
         for is_m5 in [false, true] {
             let lay = cmd::PbLayout::new(is_m5, 24 << 30);
-            let (n, stride) = if is_m5 { (cmd::M5_TVB_BLOCKS, 0x88000u64) } else { (48, 0x28000) };
+            let (n, stride) = if is_m5 {
+                (cmd::M5_TVB_BLOCKS, 0x88000u64)
+            } else {
+                (cmd::G17P_TVB_BLOCKS, 0x28000)
+            };
             let mut blocks = [0u64; 48];
             for (i, b) in blocks.iter_mut().take(n).enumerate() {
                 *b = 0x10_02e0_0000 + i as u64 * stride;
@@ -6630,6 +6636,7 @@ mod tests {
                 l.record => l.heap_off + 0x200,
             );
         }
+        let desk = Lay::new(&render_target(2560, 1600, 1, 32, false), 2);
         let swap = Lay::new(&render_target(2976, 1872, 1, 16, false), 2);
         let uhd = Lay::new(&render_target(3840, 2160, 1, 16, false), 2);
         let few = Lay::new(&render_target(3840, 2160, 1, 16, true), 2);
@@ -6640,15 +6647,15 @@ mod tests {
             (few.segment, few.tpc) => (0, uhd.tpc),
             Lay::new(&render_target(3840, 2160, 1, 16, false), 1).segment => 0,
             (max.tilemap, max.tpc, max.record) => (u64::MAX, u64::MAX, u64::MAX),
-            m5.bytes(true) => 0xa4_0000, g17p.bytes(false) => 0x20_0000,
+            m5.bytes(true) => 0x4c_0000, g17p.bytes(false) => 0x8_0000,
             m5.gtp_va(0x10_0250_0000, true) => [
-                0x10_0250_0000, 0x10_0270_0000, 0x10_02f0_0000, 0,
-                0x10_02f0_4000, 0x10_02f0_8000, 0x10_02f0_c000, 0x10_02f1_0000,
+                0x10_0250_0000, 0x10_0258_0000, 0x10_0298_0000, 0,
+                0x10_0298_4000, 0x10_0298_8000, 0x10_0298_c000, 0x10_0299_0000,
             ],
             g17p.gtp_va(0x10_0250_0000, false) => [0x10_0250_0000, 0, 0, 0, 0, 0, 0, 0],
             // T6041: a render's own metadata copy takes gtp[4..8], at their offsets from gtp[4].
             m5.gtp_va_with_meta(0x10_0250_0000, true, Some(0x10_4200_0000)) => [
-                0x10_0250_0000, 0x10_0270_0000, 0x10_02f0_0000, 0,
+                0x10_0250_0000, 0x10_0258_0000, 0x10_0298_0000, 0,
                 0x10_4200_0000, 0x10_4200_4000, 0x10_4200_8000, 0x10_4200_c000,
             ],
             m5.gtp_va_with_meta(0x10_0250_0000, true, None) => m5.gtp_va(0x10_0250_0000, true),
@@ -6665,14 +6672,15 @@ mod tests {
             );
             // A T6041 graph allocates its copies before its first render; others never do.
             checks!(
-                !copies.holds(&swap), shared.holds(&swap), m5_targets.holds(&swap),
+                !copies.holds(&desk), shared.holds(&desk), m5_targets.holds(&desk),
                 copies.render_meta(0).is_err(), matches!(shared.render_meta(0), Ok(None)),
                 matches!(m5_targets.render_meta(0), Ok(None)),
             );
         }
         checks!(
-            m5.holds(&swap, true), g17p.holds(&swap, false),
-            uhd.record > DEFAULT_RECORD_STRIDE, !m5.holds(&max, true),
+            m5.holds(&desk, true), g17p.holds(&desk, false), g17p.holds(&swap, false),
+            swap.record > DEFAULT_RECORD_STRIDE, uhd.record > DEFAULT_RECORD_STRIDE,
+            !m5.holds(&max, true),
         );
         let (pages, gtp, end) =
             ((16u64 * 0x8_0000).div_ceil(0x8000), m5.gtp_va(0, true), m5.bytes(true));
@@ -6717,17 +6725,24 @@ mod tests {
         let pm = |s, g: &TpcGeometry, l: &SksmTargetLayout| plan_growth(s, g, l, true, m5_a);
         let pn = |l: &SksmTargetLayout| plan_growth(DEF, &dn, l, false, neo_a);
 
-        let (swap, uhd) = (lay(2976, 1872, 1, 16, 2), lay(3840, 2160, 1, 16, 2));
+        let (desk, swap, uhd) = (
+            lay(2560, 1600, 1, 32, 2), lay(2976, 1872, 1, 16, 2), lay(3840, 2160, 1, 16, 2),
+        );
         let (casc, big) = (lay(4096, 4096, 4, 32, 2), lay(16384, 16384, 1, 32, 2));
-        let (grown, layered) = (geo(0x20_0000, 0x3_2000), lay(16384, 16384, 2, 16, 2));
+        let (grown, layered) = (geo(0xa_0000, 0x3_2000), lay(16384, 16384, 2, 16, 2));
         let (g_uhd, g_big) = (ok!(pm(DEF, &dm, &uhd)), ok!(pm(DEF, &dm, &big)));
         eqs!(
-            swap.record_stride() => DEF, pm(DEF, &dm, &swap) => Ok(Growth::default()),
-            pn(&swap) => Ok(Growth::default()), g_uhd => gr(0x3_4000, Some(grown)),
-            g_uhd.bytes(true) => 64 * 0x3_4000 + 0xec_0000, pn(&uhd) => Ok(gr(0x3_4000, None)),
+            desk.record_stride() => 0x8000, pm(DEF, &dm, &desk) => Ok(Growth::default()),
+            pn(&desk) => Ok(Growth::default()),
+            swap.record_stride() => 0x2_0000,
+            pm(DEF, &dm, &swap) => Ok(gr(0x2_0000, Some(geo(0x8_0000, 0x1_e000)))),
+            pn(&swap) => Ok(gr(0x2_0000, None)),
+            g_uhd => gr(0x3_4000, Some(grown)),
+            g_uhd.bytes(true) => 64 * 0x3_4000 + 0xd6_0000,
+            pn(&uhd) => Ok(gr(0x3_4000, Some(geo(0xa_0000, 0)))),
             pm(0x3_4000, &grown, &swap) => Ok(Growth::default()),
             (casc.record, casc.tpc) => (0x5_0300, 0x10_0000),
-            pm(0x3_4000, &grown, &casc) => Ok(gr(0x5_4000, Some(geo(0x20_0000, 0x5_0000)))),
+            pm(0x3_4000, &grown, &casc) => Ok(gr(0x5_4000, Some(geo(0x10_0000, 0x5_0000)))),
             g_big.geometry => Some(geo(0x40_0000, 0x14_0000)),
             pn(&lay(16384, 16384, 1, 16, 1)) => Ok(gr(0x50_4000, Some(geo(0x80_0000, 0)))),
             pn(&layered) => Err(E2BIG),
@@ -10668,7 +10683,7 @@ mod tests {
         );
         let rend_end =
             queue::SKSM_RENDER_COMPACT_BASE + queue::sksm_render_compact_slice(false, false);
-        eqs!(op_sz => 0x44000, tp_s => 0x00a4_0000);
+        eqs!(op_sz => 0x44000, tp_s => 0x004c_0000);
         checks!(op_va + op_sz <= cpool_va, tr_v + tr_s <= tp_v,
                 tp_v + tp_s <= tv_v, tv_v + tv_s <= rend_end);
         let (mut cdesc, mut ke) = (kbuf!(0x1000), [0u8; 0x200]);

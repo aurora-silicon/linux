@@ -49,7 +49,7 @@ use crate::ring::{self, DecodedCmd};
 use crate::shim::{self, PinnedPages};
 use crate::target::{
     target_arena_end, target_arena_start, tvb, GrownObj, SksmTargetLayout, SksmTargets,
-    TpcGeometry, DEFAULT_RECORD_STRIDE,
+    TakenTargets, TpcGeometry, DEFAULT_RECORD_STRIDE,
 };
 use crate::template;
 use crate::vm::{
@@ -1793,6 +1793,9 @@ impl SksmComputeLayout {
     pub(crate) fn lower_ranges(&self) -> [(u64, u64); SKSM_COMPUTE_MAPS.len()] {
         table_ranges(&SKSM_COMPUTE_MAPS, self.is_m5, true, |o| self.range(o))
     }
+    pub(crate) fn bulk_client_ranges(&self) -> [(u64, u64); SKSM_COMPUTE_MAPS.len()] {
+        bulk_only(&SKSM_COMPUTE_MAPS, self.client_ranges())
+    }
     pub(crate) fn bulk_lower_ranges(&self) -> [(u64, u64); SKSM_COMPUTE_MAPS.len()] {
         bulk_only(&SKSM_COMPUTE_MAPS, self.lower_ranges())
     }
@@ -1850,10 +1853,12 @@ const _: () = assert!(
 );
 const _: () = assert!(crate::fw::SKSM_RENDER_GRAPH_SLOTS == 32);
 const _: () = assert!(
-    0x01c0_0000 + (cmd::M5_TVB_BLOCKS as u64 - 1) * 0x88000 + 0x80000 == 0x0357_8000
-        && 0x0357_8000 <= sksm_render_compact_slice(true, false)
-        && 0x0357_8000 <= sksm_render_compact_slice(true, true)
+    0x01c0_0000 + (cmd::M5_TVB_BLOCKS as u64 - 1) * 0x88000 + 0x80000
+        <= sksm_render_compact_slice(true, false)
+        && 0x01c0_0000 + (cmd::M5_TVB_BLOCKS as u64 - 1) * 0x88000 + 0x80000
+            <= sksm_render_compact_slice(true, true)
         && cmd::M5_TVB_BLOCKS <= 48
+        && cmd::G17P_TVB_BLOCKS <= 48
 );
 
 const G17P_MESH_TVB_BLOCKS: usize = cmd::G17P_PB_NORMAL_BLOCKS;
@@ -1941,10 +1946,59 @@ impl Drop for PendingExtensions<'_> {
 }
 
 /// Idle window after which a drained SKSM render queue shrinks its grown TVB
-/// extensions back to the base parameter buffer inventory.
+/// extensions back to the base parameter buffer inventory, or an idle open SKSM
+/// compute/render graph releases its bulk memory back to the OS.
 pub(crate) const TVB_SHRINK_IDLE_NS: u64 = 5_000_000_000;
+pub(crate) const SKSM_BULK_RECLAIM_IDLE_NS: u64 = TVB_SHRINK_IDLE_NS;
 const TVB_SHRINK_IDLE_MS: u32 = 5_000;
 const TVB_SHRINK_RETRY_MS: u32 = 1_000;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BulkReclaimDecision {
+    Skip,
+    ReclaimNow,
+    Wait(u64),
+}
+
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct BulkReclaimState {
+    pub(crate) has_bulk: bool,
+    pub(crate) open: bool,
+    pub(crate) claimed: bool,
+    pub(crate) has_lane_backlog: bool,
+    pub(crate) in_flight: bool,
+    pub(crate) drained: bool,
+    pub(crate) pool_settled: bool,
+    pub(crate) healthy: bool,
+    pub(crate) killed: bool,
+    pub(crate) channel_ack_pending: bool,
+    pub(crate) traversal_running: bool,
+    pub(crate) restart_pending: bool,
+    pub(crate) m5_install_pending: bool,
+}
+
+pub(crate) const fn sksm_bulk_reclaim_due(
+    s: BulkReclaimState,
+    now_ns: u64,
+    last_pub_ns: u64,
+    pressed: bool,
+) -> BulkReclaimDecision {
+    if !s.has_bulk || !s.open || s.claimed || s.has_lane_backlog || s.in_flight
+        || !s.drained || !s.pool_settled || !s.healthy || s.killed || s.channel_ack_pending
+        || s.traversal_running || s.restart_pending || s.m5_install_pending
+    {
+        return BulkReclaimDecision::Skip;
+    }
+    if pressed {
+        return BulkReclaimDecision::ReclaimNow;
+    }
+    let elapsed = now_ns.saturating_sub(last_pub_ns);
+    if elapsed >= SKSM_BULK_RECLAIM_IDLE_NS {
+        BulkReclaimDecision::ReclaimNow
+    } else {
+        BulkReclaimDecision::Wait(SKSM_BULK_RECLAIM_IDLE_NS - elapsed)
+    }
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TvbShrinkDecision {
@@ -2025,7 +2079,7 @@ const _: () = {
     let tpc_gtp_end = 0x0080_0000 + (sksm_render_slots(false) as u64) * DEFAULT_RECORD_STRIDE
         + TpcGeometry::default_for(true).bytes(true);
     let tvb_start = 0x0180_0000u64;
-    let tvb_end = tvb_start + (48u64 - 1) * 0x28000 + 0x20000;
+    let tvb_end = tvb_start + (cmd::G17P_TVB_BLOCKS as u64 - 1) * 0x28000 + 0x20000;
     assert!(tpc_gtp_end <= tvb_start);
     assert!(tvb_end <= sksm_render_compact_slice(false, false));
 };
@@ -2077,7 +2131,11 @@ impl SksmRenderLayout {
     pub(crate) fn slots(&self) -> usize { sksm_render_slots(self.is_m5) }
     #[inline]
     pub(crate) fn tvb_geometry(&self) -> (usize, usize, u64) {
-        if self.is_m5 { (cmd::M5_TVB_BLOCKS, 0x80000, 0x88000) } else { (48, 0x20000, 0x28000) }
+        if self.is_m5 {
+            (cmd::M5_TVB_BLOCKS, 0x80000, 0x88000)
+        } else {
+            (cmd::G17P_TVB_BLOCKS, 0x20000, 0x28000)
+        }
     }
     #[inline]
     pub(crate) fn target_bytes(&self) -> usize {
@@ -2140,6 +2198,9 @@ impl SksmRenderLayout {
             }
         }
         ranges
+    }
+    pub(crate) fn bulk_client_ranges(&self) -> [(u64, u64); SKSM_RENDER_MAPS.len()] {
+        bulk_only(&SKSM_RENDER_MAPS, self.client_ranges())
     }
     pub(crate) fn bulk_lower_ranges(&self) -> [(u64, u64); SKSM_RENDER_MAPS.len()] {
         bulk_only(&SKSM_RENDER_MAPS, self.lower_ranges())
@@ -2537,6 +2598,7 @@ pub(crate) struct SksmComputeGraph {
     pool_gva: u64,
     pool_bytes: usize,
     grown_pool: Option<GrownPool>,
+    comp_last_pub_ns: u64,
     grown_pool_last_pub_ns: u64,
     fl_slot: u32,
     fl_gen: u64,
@@ -2566,6 +2628,39 @@ pub(crate) struct SksmComputeGraph {
 struct SksmComputeBulk {
     pool: Arc<PinnedPages>,
     _charge: gem::MemReservation,
+}
+
+struct ReclaimedComputeBulk {
+    bulk: SksmComputeBulk,
+    client_ranges: [(u64, u64); SKSM_COMPUTE_MAPS.len()],
+    grown_pool: Option<GrownPool>,
+}
+
+impl ReclaimedComputeBulk {
+    fn discard(self, vm: &Vm) {
+        vm.unmap_internal_ranges(&self.client_ranges);
+        if let Some(gp) = self.grown_pool {
+            vm.unmap_internal_ranges(&[(gp.obj.gva, gp.obj.bytes)]);
+            drop(gp);
+        }
+        drop(self.bulk);
+    }
+}
+
+fn map_compute_bulk_client(
+    vm: &Vm, fw: &Firmware, lay: &SksmComputeLayout, bulk: &SksmComputeBulk,
+) -> Result {
+    for m in SKSM_COMPUTE_MAPS.iter().filter(|m| m.bulk) {
+        let src = match m.obj {
+            CompObj::Pool => MapPages::Pages(bulk.pool.range(0, lay.pool().total)?),
+            _ => MapPages::None,
+        };
+        if let Err(e) = map_graph_range(vm, fw, lay.range(m.obj), m.perm(lay.is_m5), false, src) {
+            vm.unmap_internal_ranges(&lay.bulk_client_ranges());
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 fn charge_retained(
@@ -3231,6 +3326,59 @@ impl SksmComputeGraph {
         self.fw.sync_and_tlbi_fw();
         Ok(())
     }
+    fn reclaim_open_bulk_take(&mut self) -> Option<ReclaimedComputeBulk> {
+        if self.bulk.is_none() || !self.is_drained() || !self.pool_settled()
+            || !self.fw.is_healthy() || self.fw.stopped() || self.fw.is_classic_recovering()
+        {
+            return None;
+        }
+        if self.pool_used {
+            if !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
+                return None;
+            }
+            self.fl_gen = next_freelist_gen(self.fl_gen);
+            self.needs_reconfig = true;
+            self.pool_used = false;
+        }
+        let bulk = self.bulk.take()?;
+        let grown_pool = self.grown_pool.take();
+        let lay = self.layout();
+        self.fw.unmap_lower_ranges(&lay.bulk_lower_ranges());
+        self.bulk_scrub.dropped();
+        self.comp_last_pub_ns = 0;
+        self.grown_pool_last_pub_ns = 0;
+        Some(ReclaimedComputeBulk { bulk, client_ranges: lay.bulk_client_ranges(), grown_pool })
+    }
+    fn install_open_bulk(&mut self, vm: &Vm, bulk: &mut Option<SksmComputeBulk>) -> Result {
+        let taken = bulk.take().ok_or(EINVAL)?;
+        self.bulk = Some(taken);
+        if let Err(e) = self.map_bulk_lower(vm) {
+            self.fw.unmap_lower_ranges(&self.layout().bulk_lower_ranges());
+            self.bulk_scrub.dropped();
+            *bulk = self.bulk.take();
+            return Err(e);
+        }
+        let pool = self.layout().pool();
+        if self.is_m5 {
+            pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+        } else {
+            let mut submitted = [0u8; 8];
+            self.fl_state.sync_for_cpu(0, 64);
+            // SAFETY: `fl_state` is a 16 KiB coherent DMA page; submitted count is at +0.
+            unsafe {
+                core::ptr::copy_nonoverlapping(self.fl_state.cpu, submitted.as_mut_ptr(), 8);
+            }
+            pool.reinstall_g17p_completed(
+                &self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state, submitted,
+            );
+        }
+        self.bulk_scrub.fresh();
+        self.bulk_scrub.mapped();
+        self.needs_reconfig = true;
+        self.comp_last_pub_ns = fence::now_ns();
+        self.fw.sync_and_tlbi_fw();
+        Ok(())
+    }
     pub(crate) fn unbind_vm(&mut self, vm: &Vm) {
         vm.unmap_internal_ranges(&self.client_ranges());
         if let Some(p) = self.grown_pool.take() {
@@ -3295,6 +3443,7 @@ impl SksmComputeGraph {
             self.mapped_asid = vm.asid();
         }
         self.mapped_vm_id = vm.id;
+        self.comp_last_pub_ns = fence::now_ns();
         Ok(())
     }
     #[allow(clippy::too_many_arguments)]
@@ -3444,7 +3593,7 @@ impl SksmComputeGraph {
             ctx: ContextBinding::new(ctx.clone()), preempt, preempt_gva, usage, usage_gva, operand,
             operand_gva, context_high, fl_ctrl, fl_state, bulk: Some(bulk),
             bulk_scrub: BulkScrub::default(), pool_gva, pool_bytes: pool.total, grown_pool: None,
-            grown_pool_last_pub_ns: 0,
+            comp_last_pub_ns: fence::now_ns(), grown_pool_last_pub_ns: 0,
             fl_slot, fl_gen: 1, pool_used: false, item_prod: 0, desc_slots,
             rec_item_end: [None; SKSM_COMP_REC_SLOTS], desc_item_end: [None; SKSM_COMP_DESC_SLOTS],
             last_target_stamp: None, submitted: 0, wn_since: None, room_since: None,
@@ -3809,6 +3958,63 @@ struct SksmRenderBulk {
     _charge: gem::MemReservation,
 }
 
+struct ReclaimedRenderBulk {
+    bulk: SksmRenderBulk,
+    client_ranges: [(u64, u64); SKSM_RENDER_MAPS.len()],
+    plan_pool: Option<GrownPool>,
+    mesh_storage: Option<GrownObj>,
+    tvb_exts: KVec<GrownObj>,
+    targets: TakenTargets,
+}
+
+impl ReclaimedRenderBulk {
+    fn discard(self, vm: &Vm) {
+        vm.unmap_internal_ranges(&self.client_ranges);
+        for ext in self.tvb_exts {
+            ext.discard(vm);
+        }
+        if let Some(pp) = self.plan_pool {
+            vm.unmap_internal_ranges(&[(pp.obj.gva, pp.obj.bytes)]);
+            drop(pp);
+        }
+        if let Some(ms) = self.mesh_storage {
+            ms.discard(vm);
+        }
+        self.targets.discard(vm);
+        drop(self.bulk);
+    }
+}
+
+fn map_render_bulk_client(
+    vm: &Vm, fw: &Firmware, lay: &SksmRenderLayout, bulk: &SksmRenderBulk,
+) -> Result {
+    let (tvb_blocks, tvb_blk_bytes, tvb_stride) = lay.tvb_geometry();
+    let target_bytes = lay.target_bytes();
+    let (_, rpool_bytes) = lay.range(RendObj::Pool);
+    for m in SKSM_RENDER_MAPS.iter().filter(|m| m.bulk) {
+        let src = match m.obj {
+            RendObj::State => MapPages::Pages(&bulk.state_obj.pages),
+            RendObj::PbScratch => MapPages::Pages(bulk.pb_aux.range(0, 4 * PAGE_SIZE)?),
+            RendObj::PbDiscard => MapPages::Pages(bulk.pb_aux.range(4 * PAGE_SIZE, 2 * PAGE_SIZE)?),
+            RendObj::Tvb => MapPages::Blocks {
+                pages: bulk.tvb.pages(), n: tvb_blocks, blk: tvb_blk_bytes, stride: tvb_stride,
+            },
+            RendObj::TargetRec => MapPages::Pages(&bulk.target_rec.pages),
+            RendObj::Tpc => MapPages::Pages(bulk.target.range(0, target_bytes)?),
+            RendObj::Pool => match &bulk.rpool {
+                Some(mem) => MapPages::Pages(mem.range(0, rpool_bytes as usize)?),
+                None => MapPages::None,
+            },
+            _ => MapPages::None,
+        };
+        if let Err(e) = map_graph_range(vm, fw, lay.range(m.obj), m.perm(lay.is_m5), false, src) {
+            vm.unmap_internal_ranges(&lay.bulk_client_ranges());
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 impl SksmRenderBulk {
     fn new(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>, fw: &Firmware, lay: &SksmRenderLayout,
@@ -3936,6 +4142,105 @@ impl SksmRenderGraph {
                 (tvb_blocks * (tvb_blk_bytes / 0x8000)) as u32,
             );
         }
+        self.fw.sync_and_tlbi_fw();
+        Ok(())
+    }
+    fn reclaim_open_bulk_take(&mut self) -> Option<ReclaimedRenderBulk> {
+        if self.bulk.is_none() || !self.is_drained() || !self.fw.is_healthy()
+            || self.fw.stopped() || self.fw.is_classic_recovering()
+        {
+            return None;
+        }
+        // Unpublish TVB before releasing freelist/bulk so no firmware TVB-grow worker can
+        // commit an extension concurrently.
+        self.unpublish_tvb();
+        if self.plan_pool_used {
+            if !self.release_freelist_if_needed() {
+                return None;
+            }
+            self.fl_gen = next_freelist_gen(self.fl_gen);
+            self.needs_reconfig = true;
+            self.plan_pool_used = false;
+        }
+        let tvb_exts = {
+            let mut tg = self.tvb_growth.lock();
+            tg.grown = 0;
+            core::mem::take(&mut tg.exts)
+        };
+        self.tvb_deferred = None;
+        self.tvb_last_pub_ns = 0;
+        self.pb_initialized = false;
+        self.pb_token = self.fw.next_pb_token();
+        self.needs_reconfig = true;
+        self.fw.clear_idle_fl_slot(self.slot_id);
+        let plan_pool = self.plan_pool.take();
+        let mesh_storage = self.mesh_storage.take();
+        let targets = self.targets.take_all();
+        let bulk = self.bulk.take()?;
+        let lay = self.layout();
+        self.fw.unmap_lower_ranges(&lay.bulk_lower_ranges());
+        self.bulk_scrub.dropped();
+        Some(ReclaimedRenderBulk {
+            bulk,
+            client_ranges: lay.bulk_client_ranges(),
+            plan_pool,
+            mesh_storage,
+            tvb_exts,
+            targets,
+        })
+    }
+    fn install_open_bulk(&mut self, vm: &Vm, bulk: &mut Option<SksmRenderBulk>) -> Result {
+        let lay = self.layout();
+        let taken = bulk.take().ok_or(EINVAL)?;
+        self.bulk = Some(taken);
+        if let Err(e) = self.map_bulk_lower(vm) {
+            self.fw.unmap_lower_ranges(&lay.bulk_lower_ranges());
+            self.bulk_scrub.dropped();
+            *bulk = self.bulk.take();
+            return Err(e);
+        }
+        let mut block_gvas = [0u64; 48];
+        let n = self.tvb_blocks.min(block_gvas.len());
+        for (i, bva) in block_gvas.iter_mut().take(n).enumerate() {
+            *bva = self.tvb_gva + (i as u64) * self.tvb_stride;
+        }
+        // SAFETY: `pb_graph.cpu` covers `pb_graph.size` bytes (`>= pb_layout.bytes()`).
+        let pb = unsafe { core::slice::from_raw_parts_mut(self.pb_graph.cpu, self.pb_graph.size) };
+        let pages = match cmd::encode_sksm_pb_shrink(pb, self.pb_layout, &block_gvas[..n]) {
+            Ok(pages) => pages,
+            Err(e) => {
+                self.fw.unmap_lower_ranges(&lay.bulk_lower_ranges());
+                self.bulk_scrub.dropped();
+                *bulk = self.bulk.take();
+                return Err(e);
+            }
+        };
+        let blocks_off = self.pb_layout.blocks_off();
+        let control_off = self.pb_layout.control_off();
+        self.pb_graph.clean_range(0, 0xc0);
+        self.pb_graph.clean_range(blocks_off, self.pb_layout.slots * 8);
+        self.pb_graph.clean_range(self.pb_layout.pages_off, self.pb_layout.page_bytes);
+        shim::dsb_sy();
+        self.pb_graph.clean_range(control_off, 0x80);
+        shim::dsb_sy();
+        self.fw.sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
+        if let Some(pool) = lay.pool() {
+            let mut submitted = [0u8; 8];
+            self.fl_state.sync_for_cpu(0, 64);
+            // SAFETY: `fl_state` is a 16 KiB coherent DMA page; submitted count is at +0.
+            unsafe {
+                core::ptr::copy_nonoverlapping(self.fl_state.cpu, submitted.as_mut_ptr(), 8);
+            }
+            pool.reinstall_g17p_completed(
+                &self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state, submitted,
+            );
+        }
+        self.bulk_scrub.fresh();
+        self.bulk_scrub.mapped();
+        self.aux_fb_dirty = [true; SKSM_RENDER_SLOTS_MAX];
+        self.pb_initialized = false;
+        self.needs_reconfig = true;
+        self.tvb_last_pub_ns = fence::now_ns();
         self.fw.sync_and_tlbi_fw();
         Ok(())
     }
@@ -4257,6 +4562,7 @@ impl SksmRenderGraph {
         }
         self.aux_fb_dirty = [true; SKSM_RENDER_SLOTS_MAX];
         self.mapped_vm_id = vm.id;
+        self.tvb_last_pub_ns = fence::now_ns();
         Ok(())
     }
     fn set_cluster_affinity(&mut self, affinity: u32) {
@@ -4541,7 +4847,8 @@ impl SksmRenderGraph {
                 metrics_client_gva, pb_scratch_gva, pb_discard_gva, tvb_gva, tvb_blocks,
                 tvb_blk_bytes, tvb_stride,
                 tvb_growth: Arc::pin_init(new_mutex!(tvb::Growth::default()), GFP_KERNEL)?,
-                tvb_published: false, tvb_last_pub_ns: 0, mesh_storage: None, tvb_deferred: None,
+                tvb_published: false, tvb_last_pub_ns: fence::now_ns(), mesh_storage: None,
+                tvb_deferred: None,
                 state_gva,
                 target_rec_gva, target_bytes, tpc_gva,
                 targets: SksmTargets::new(is_m5, has_gtp, per_render_meta),
@@ -6633,12 +6940,15 @@ impl Queue {
                 s.slot.in_flight() == 0 && s.graph.is_drained()
             });
         if idle {
-            let grown = g.sksm_render.as_ref().is_some_and(|r| {
-                r.grown_tvb_state_trylock().unwrap_or(false)
-            }) || g.render_sibling.as_ref().is_some_and(|s| {
-                s.graph.grown_tvb_state_trylock().unwrap_or(false)
-            });
-            if grown {
+            let reclaimable = g.sksm_compute.as_ref().is_some_and(|c| c.bulk.is_some())
+                || g.sksm_siblings.iter().any(|s| s.graph.bulk.is_some())
+                || g.sksm_render.as_ref().is_some_and(|r| {
+                    r.bulk.is_some() || r.grown_tvb_state_trylock().unwrap_or(false)
+                })
+                || g.render_sibling.as_ref().is_some_and(|s| {
+                    s.graph.bulk.is_some() || s.graph.grown_tvb_state_trylock().unwrap_or(false)
+                });
+            if reclaimable {
                 self.request_tvb_pressure_shrink();
             }
         }
@@ -7101,6 +7411,8 @@ impl Queue {
         let parent_pipelined = parent_ts == 0 || parent_retired;
         sc.submitted = sc.submitted.wrapping_add(1);
         sc.pool_used = true;
+        sc.comp_last_pub_ns = fence::now_ns();
+        self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
         let wn_off = 0x4000 + wn_idx * 0x100;
         let work_node_va = sc.ctx.va() + wn_off as u64;
         let desc_off = dslot * SKSM_COMP_DESC_STRIDE;
@@ -9355,7 +9667,7 @@ impl Queue {
                         if is_compute {
                             let need = self.compute_pool_need(cmd)?;
                             let sc: &mut SksmComputeGraph = g.comp_graph(comp_ch)?;
-                            if sc.pool_blocks() < need { return Err(ENOMEM); }
+                            if sc.bulk.is_none() || sc.pool_blocks() < need { return Err(ENOMEM); }
                             if sc.last_reset_gen != prep_rgen {
                                 sc.last_reset_gen = prep_rgen;
                                 sc.needs_reconfig = true;
@@ -9409,6 +9721,7 @@ impl Queue {
                             }
                         } else {
                             let sr: &mut SksmRenderGraph = g.render_graph(rend_pair)?;
+                            if sr.bulk.is_none() { return Err(ENOMEM); }
                             if sr.last_reset_gen != prep_rgen {
                                 sr.last_reset_gen = prep_rgen;
                                 sr.needs_reconfig = true;
@@ -10805,15 +11118,20 @@ impl Queue {
                 }
             }
         }
-        if is_m5 {
-            if let Some(geom) = max_m5_comp {
-                let n_ch = 1 + self.inner.lock().sksm_siblings.len();
-                for ch in 0..n_ch {
-                    self.prepare_sksm_pool_unlocked(ddev, false, ch, Some(geom), geom.blocks)?;
-                }
+        if computes {
+            let n_ch = 1 + self.inner.lock().sksm_siblings.len();
+            for ch in 0..n_ch {
+                self.ensure_sksm_compute_bulk_unlocked(ddev, ch)?;
             }
-        } else if max_g17p_comp > 0 {
-            self.prepare_sksm_pool_unlocked(ddev, false, 0, None, max_g17p_comp)?;
+            if is_m5 {
+                if let Some(geom) = max_m5_comp {
+                    for ch in 0..n_ch {
+                        self.prepare_sksm_pool_unlocked(ddev, false, ch, Some(geom), geom.blocks)?;
+                    }
+                }
+            } else if max_g17p_comp > 0 {
+                self.prepare_sksm_pool_unlocked(ddev, false, 0, None, max_g17p_comp)?;
+            }
         }
         if renders {
             let n_pairs = {
@@ -10823,6 +11141,7 @@ impl Queue {
             };
             let g17p_rend_blocks = self.g17p_render_need()?;
             for pair in 0..n_pairs {
+                self.ensure_sksm_render_bulk_unlocked(ddev, pair)?;
                 self.prepare_render_pair_unlocked(
                     ddev, pair, &render_targets, need_m5_mesh, need_g17p_mesh, max_m5_rend,
                     g17p_rend_blocks,
@@ -10830,6 +11149,88 @@ impl Queue {
             }
         }
         Ok(prepared_ts)
+    }
+    fn ensure_sksm_compute_bulk_unlocked(
+        &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, ch: usize,
+    ) -> Result {
+        let lay = {
+            let g = self.inner.lock();
+            if g.closed != Closed::Open || self.vm.is_faulted() { return Ok(()); }
+            let sc = if ch == 0 { g.sksm_compute.as_deref() } else {
+                g.sksm_siblings.get(ch - 1).map(|s| &*s.graph)
+            };
+            match sc {
+                Some(sc) if sc.bulk.is_none() => sc.layout(),
+                _ => return Ok(()),
+            }
+        };
+        let mut pending_bulk = Some(SksmComputeBulk::new(ddev, &lay)?);
+        if let Some(ref b) = pending_bulk {
+            map_compute_bulk_client(&self.vm, &self.fw, &lay, b)?;
+        }
+        let res = {
+            let mut g = self.inner.lock();
+            let sc = if g.closed != Closed::Open || self.vm.is_faulted() {
+                None
+            } else if ch == 0 {
+                g.sksm_compute.as_deref_mut()
+            } else {
+                g.sksm_siblings.get_mut(ch - 1).map(|s| &mut *s.graph)
+            };
+            match sc {
+                Some(sc) if sc.bulk.is_none() => sc.install_open_bulk(&self.vm, &mut pending_bulk),
+                _ => Ok(()),
+            }
+        };
+        if let Some(unused) = pending_bulk {
+            self.vm.unmap_internal_ranges(&lay.bulk_client_ranges());
+            drop(unused);
+            return res;
+        }
+        res?;
+        self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
+        Ok(())
+    }
+    fn ensure_sksm_render_bulk_unlocked(
+        &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, pair: usize,
+    ) -> Result {
+        let lay = {
+            let g = self.inner.lock();
+            if g.closed != Closed::Open || self.vm.is_faulted() { return Ok(()); }
+            let sr = if pair == 0 { g.sksm_render.as_deref() } else {
+                g.render_sibling.as_ref().map(|s| &*s.graph)
+            };
+            match sr {
+                Some(sr) if sr.bulk.is_none() => sr.layout(),
+                _ => return Ok(()),
+            }
+        };
+        let mut pending_bulk = Some(SksmRenderBulk::new(ddev, &self.fw, &lay)?);
+        if let Some(ref b) = pending_bulk {
+            map_render_bulk_client(&self.vm, &self.fw, &lay, b)?;
+        }
+        let res = {
+            let mut g = self.inner.lock();
+            let sr = if g.closed != Closed::Open || self.vm.is_faulted() {
+                None
+            } else if pair == 0 {
+                g.sksm_render.as_deref_mut()
+            } else {
+                g.render_sibling.as_mut().map(|s| &mut *s.graph)
+            };
+            match sr {
+                Some(sr) if sr.bulk.is_none() => sr.install_open_bulk(&self.vm, &mut pending_bulk),
+                _ => Ok(()),
+            }
+        };
+        if let Some(unused) = pending_bulk {
+            self.vm.unmap_internal_ranges(&lay.bulk_client_ranges());
+            drop(unused);
+            return res;
+        }
+        res?;
+        self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
+        Ok(())
     }
     fn presize_new_compute_sibling(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, sc: &mut SksmComputeGraph,
@@ -11376,7 +11777,20 @@ impl Queue {
         }
         let pressed = self.tvb_pressure_shrink.swap(false, Ordering::AcqRel)
             || self.ledger_pressed();
+        // Serialize against `Queue::kick` (`prepare_kick_unlocked`) so open-queue bulk
+        // unmapping outside `self.inner` can never race a concurrent restore of the same fixed VA.
+        let Some(_kick_guard) = self.pending_kick.try_lock() else {
+            if pressed {
+                self.tvb_pressure_shrink.store(true, Ordering::Release);
+            }
+            self.arm_tvb_idle_work(TVB_SHRINK_RETRY_MS);
+            return;
+        };
         let now = fence::now_ns();
+        let mut comp_reclaimed: [Option<ReclaimedComputeBulk>; COMPUTE_CHANNELS_MAX] =
+            [const { None }; COMPUTE_CHANNELS_MAX];
+        let mut rend_reclaimed: [Option<ReclaimedRenderBulk>; RENDER_PAIRS_MAX] =
+            [const { None }; RENDER_PAIRS_MAX];
         let mut discarded: [Option<KVec<GrownObj>>; RENDER_PAIRS_MAX] = [None, None];
         let mut next_ms: Option<u32> = None;
         let mut any_shrunk = false;
@@ -11394,78 +11808,192 @@ impl Queue {
                 return;
             }
             let claimed = self.g17p_comp_pool_claimed.load(Ordering::Acquire) != 0;
+            let has_comp_backlog = !inner.backlog[LANE_COMPUTE].is_empty();
             let has_render_backlog = !inner.backlog[LANE_RENDER].is_empty();
             let healthy =
                 self.fw.is_healthy() && !self.fw.stopped() && !self.fw.is_classic_recovering();
-            let mut eval_pair =
-                |sr: &mut SksmRenderGraph, slot: &StampSlot, out: &mut Option<KVec<GrownObj>>| {
-                    let Some(has_grown) = sr.grown_tvb_state_trylock() else {
-                        next_ms = Some(
-                            next_ms.map_or(TVB_SHRINK_RETRY_MS, |m| m.min(TVB_SHRINK_RETRY_MS)),
-                        );
-                        return;
-                    };
-                    let in_flight = slot.in_flight() != 0;
-                    let drained = sr.is_drained();
-                    let state = TvbShrinkState {
-                        has_grown_tvb: has_grown,
-                        open,
-                        claimed,
-                        has_render_backlog,
-                        in_flight,
-                        drained,
-                        healthy,
-                        killed: sr.ctx.killed(),
-                        channel_ack_pending: self.fw.channel_ack_pending(&sr.qids(), true),
-                        restart_pending: slot.kept_since().is_some(),
-                        m5_install_pending: sr.m5_install_end.is_some(),
-                    };
-                    match sksm_tvb_shrink_due(state, now, sr.tvb_last_pub_ns, pressed) {
-                        TvbShrinkDecision::ShrinkNow => {
-                            if let Some((_grown, exts)) = sr.shrink_grown_tvb_take() {
-                                *out = Some(exts);
-                                any_shrunk = true;
-                            } else if sr.grown_tvb_state_trylock().unwrap_or(true) {
-                                next_ms = Some(next_ms.map_or(
-                                    TVB_SHRINK_RETRY_MS,
-                                    |m| m.min(TVB_SHRINK_RETRY_MS),
-                                ));
-                            }
-                        }
-                        TvbShrinkDecision::Wait(rem_ns) => {
-                            let rem_ms =
-                                rem_ns.div_ceil(1_000_000).clamp(1, u64::from(u32::MAX)) as u32;
-                            next_ms = Some(next_ms.map_or(rem_ms, |m| m.min(rem_ms)));
-                        }
-                        TvbShrinkDecision::Skip => {
-                            if has_grown || in_flight || !drained {
-                                let retry = if pressed && has_grown {
-                                    TVB_SHRINK_RETRY_MS
-                                } else {
-                                    TVB_SHRINK_IDLE_MS
-                                };
-                                next_ms = Some(next_ms.map_or(retry, |m| m.min(retry)));
-                            }
+            let mut bump_next = |ms: u32| {
+                next_ms = Some(next_ms.map_or(ms, |m| m.min(ms)));
+            };
+            let mut eval_comp = |sc: &mut SksmComputeGraph,
+                                 slot: &StampSlot,
+                                 out: &mut Option<ReclaimedComputeBulk>| {
+                let has_bulk = sc.bulk.is_some();
+                let in_flight = slot.in_flight() != 0;
+                let drained = sc.is_drained();
+                let pool_settled = sc.pool_settled();
+                let state = BulkReclaimState {
+                    has_bulk,
+                    open,
+                    claimed,
+                    has_lane_backlog: has_comp_backlog,
+                    in_flight,
+                    drained,
+                    pool_settled,
+                    healthy,
+                    killed: sc.ctx.killed(),
+                    channel_ack_pending: self.fw.channel_ack_pending(&[sc.qid], true),
+                    traversal_running: !sc.is_m5 && slot.traversal_running(),
+                    restart_pending: slot.kept_since().is_some(),
+                    m5_install_pending: sc.m5_install_end.is_some(),
+                };
+                match sksm_bulk_reclaim_due(state, now, sc.comp_last_pub_ns, pressed) {
+                    BulkReclaimDecision::ReclaimNow => {
+                        if let Some(reclaimed) = sc.reclaim_open_bulk_take() {
+                            *out = Some(reclaimed);
+                        } else if sc.bulk.is_some() {
+                            bump_next(TVB_SHRINK_RETRY_MS);
                         }
                     }
+                    BulkReclaimDecision::Wait(rem_ns) => {
+                        let rem_ms =
+                            rem_ns.div_ceil(1_000_000).clamp(1, u64::from(u32::MAX)) as u32;
+                        bump_next(rem_ms);
+                    }
+                    BulkReclaimDecision::Skip => {
+                        if has_bulk && open && healthy && !state.killed {
+                            let retry = if pressed {
+                                TVB_SHRINK_RETRY_MS
+                            } else {
+                                TVB_SHRINK_IDLE_MS
+                            };
+                            bump_next(retry);
+                        }
+                    }
+                }
+            };
+            if let Some(sc) = inner.sksm_compute.as_deref_mut() {
+                eval_comp(sc, &self.stamp_slot, &mut comp_reclaimed[0]);
+            }
+            for (idx, sib) in inner.sksm_siblings.iter_mut().enumerate() {
+                if let Some(slot) = comp_reclaimed.get_mut(idx + 1) {
+                    eval_comp(&mut sib.graph, &sib.slot, slot);
+                }
+            }
+            let mut eval_pair = |sr: &mut SksmRenderGraph,
+                                 slot: &StampSlot,
+                                 bulk_out: &mut Option<ReclaimedRenderBulk>,
+                                 tvb_out: &mut Option<KVec<GrownObj>>| {
+                let has_bulk = sr.bulk.is_some();
+                let in_flight = slot.in_flight() != 0;
+                let drained = sr.is_drained();
+                let killed = sr.ctx.killed();
+                let channel_ack_pending = self.fw.channel_ack_pending(&sr.qids(), true);
+                let restart_pending = slot.kept_since().is_some();
+                let m5_install_pending = sr.m5_install_end.is_some();
+                let bulk_state = BulkReclaimState {
+                    has_bulk,
+                    open,
+                    claimed,
+                    has_lane_backlog: has_render_backlog,
+                    in_flight,
+                    drained,
+                    pool_settled: true,
+                    healthy,
+                    killed,
+                    channel_ack_pending,
+                    traversal_running: false,
+                    restart_pending,
+                    m5_install_pending,
                 };
+                match sksm_bulk_reclaim_due(bulk_state, now, sr.tvb_last_pub_ns, pressed) {
+                    BulkReclaimDecision::ReclaimNow => {
+                        if let Some(reclaimed) = sr.reclaim_open_bulk_take() {
+                            *bulk_out = Some(reclaimed);
+                            any_shrunk = true;
+                            return;
+                        }
+                    }
+                    BulkReclaimDecision::Wait(rem_ns) => {
+                        let rem_ms =
+                            rem_ns.div_ceil(1_000_000).clamp(1, u64::from(u32::MAX)) as u32;
+                        bump_next(rem_ms);
+                    }
+                    BulkReclaimDecision::Skip => {
+                        if has_bulk && open && healthy && !killed {
+                            let retry = if pressed {
+                                TVB_SHRINK_RETRY_MS
+                            } else {
+                                TVB_SHRINK_IDLE_MS
+                            };
+                            bump_next(retry);
+                        }
+                    }
+                }
+                let Some(has_grown) = sr.grown_tvb_state_trylock() else {
+                    bump_next(TVB_SHRINK_RETRY_MS);
+                    return;
+                };
+                let state = TvbShrinkState {
+                    has_grown_tvb: has_grown,
+                    open,
+                    claimed,
+                    has_render_backlog,
+                    in_flight,
+                    drained,
+                    healthy,
+                    killed,
+                    channel_ack_pending,
+                    restart_pending,
+                    m5_install_pending,
+                };
+                match sksm_tvb_shrink_due(state, now, sr.tvb_last_pub_ns, pressed) {
+                    TvbShrinkDecision::ShrinkNow => {
+                        if let Some((_grown, exts)) = sr.shrink_grown_tvb_take() {
+                            *tvb_out = Some(exts);
+                            any_shrunk = true;
+                        } else if sr.grown_tvb_state_trylock().unwrap_or(true) {
+                            bump_next(TVB_SHRINK_RETRY_MS);
+                        }
+                    }
+                    TvbShrinkDecision::Wait(rem_ns) => {
+                        let rem_ms =
+                            rem_ns.div_ceil(1_000_000).clamp(1, u64::from(u32::MAX)) as u32;
+                        bump_next(rem_ms);
+                    }
+                    TvbShrinkDecision::Skip => {
+                        if has_grown || in_flight || !drained {
+                            let retry = if pressed && has_grown {
+                                TVB_SHRINK_RETRY_MS
+                            } else {
+                                TVB_SHRINK_IDLE_MS
+                            };
+                            bump_next(retry);
+                        }
+                    }
+                }
+            };
             if let Some(sr) = inner.sksm_render.as_deref_mut() {
-                eval_pair(sr, &self.render_stamp_slot, &mut discarded[0]);
+                eval_pair(sr, &self.render_stamp_slot, &mut rend_reclaimed[0], &mut discarded[0]);
             }
             if let Some(sib) = inner.render_sibling.as_mut() {
-                eval_pair(&mut sib.graph, &sib.slot, &mut discarded[1]);
+                eval_pair(&mut sib.graph, &sib.slot, &mut rend_reclaimed[1], &mut discarded[1]);
             }
             if any_shrunk {
                 inner.want_tvb_promote = false;
             }
         }
-        // Discard extension BOs strictly outside `self.inner` to preserve lock ordering
-        // with `self.vm.inner` (`unmap_internal_ranges`).
+        // Discard reclaimed bulk objects and TVB extensions strictly outside `self.inner`
+        // (while still holding `_kick_guard`) to preserve lock ordering with `self.vm.inner`.
+        let mut drop_g17p_comp_claim = false;
+        for reclaimed in comp_reclaimed.into_iter().flatten() {
+            if reclaimed.grown_pool.is_some() && !self.spec.is_m5_family() {
+                drop_g17p_comp_claim = true;
+            }
+            reclaimed.discard(&self.vm);
+        }
+        if drop_g17p_comp_claim {
+            self.unclaim_g17p_comp_pool();
+        }
+        for reclaimed in rend_reclaimed.into_iter().flatten() {
+            reclaimed.discard(&self.vm);
+        }
         for exts in discarded.into_iter().flatten() {
             for ext in exts {
                 ext.discard(&self.vm);
             }
         }
+        drop(_kick_guard);
         if let Some(ms) = next_ms {
             self.arm_tvb_idle_work(ms);
         }
@@ -12072,7 +12600,7 @@ mod sksm_tvb_shrink_tests {
     fn test_sksm_pb_shrink_hal200_and_hal300() {
         for is_m5 in [false, true] {
             let lay = cmd::PbLayout::new(is_m5, 24 << 30);
-            let n = if is_m5 { cmd::M5_TVB_BLOCKS } else { 48 };
+            let n = if is_m5 { cmd::M5_TVB_BLOCKS } else { cmd::G17P_TVB_BLOCKS };
             let base = make_base_blocks(is_m5);
             let base_slice = &base[..n];
             let pages_per_blk = lay.block_pages();
@@ -12178,7 +12706,7 @@ mod sksm_tvb_shrink_tests {
     fn test_sksm_tvb_shrink_state_and_guards() {
         for is_m5 in [false, true] {
             let lay = cmd::PbLayout::new(is_m5, 24 << 30);
-            let n = if is_m5 { cmd::M5_TVB_BLOCKS } else { 48 };
+            let n = if is_m5 { cmd::M5_TVB_BLOCKS } else { cmd::G17P_TVB_BLOCKS };
             let base = make_base_blocks(is_m5);
             let base_slice = &base[..n];
             let expected_pages = (n * lay.block_pages()) as u32;
@@ -12309,6 +12837,180 @@ mod sksm_tvb_shrink_tests {
             assert_eq!(
                 sksm_tvb_shrink_due(st, t0 + TVB_SHRINK_IDLE_NS * 2, t0, false),
                 TvbShrinkDecision::Skip,
+            );
+        }
+    }
+}
+
+#[kernel::macros::kunit_tests(aurora_sksm_base_mem)]
+mod sksm_base_mem_tests {
+    use super::*;
+
+    fn render_pkt(w: u32, h: u32, layers: u16, utile: u8) -> uapi::drm_aurora_pkt_render {
+        uapi::drm_aurora_pkt_render {
+            width_px: w,
+            height_px: h,
+            layers,
+            samples: 1,
+            utile_width_px: utile,
+            utile_height_px: utile,
+            sample_size_bytes: 16,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_sksm_trimmed_base_footprint_hal200_and_hal300() {
+        // HAL200 (J700 MacBook Neo): 32 base TVB blocks (4 MiB), 64 KiB target records (2 MiB),
+        // 512 KiB default TPC.
+        let g17p_pb = cmd::PbLayout::new(false, 8 << 30);
+        let g17p_r = SksmRenderLayout::new(g17p_pb, 0);
+        assert_eq!(g17p_r.tvb_geometry(), (32, 0x20000, 0x28000));
+        assert_eq!(g17p_r.tvb_bytes(), 4 << 20);
+        assert_eq!(g17p_r.target_bytes(), 512 << 10);
+        assert_eq!(g17p_r.range(RendObj::TargetRec).1, 32 * 0x1_0000);
+        assert_eq!(g17p_r.pinned_bytes(), 51_872 * 1024);
+
+        // HAL300 (M5 / M5 Pro / M5 Max / J700 27.2): 16 base TVB blocks (8 MiB), 64 KiB target
+        // records (4 MiB), 4.75 MiB default TPC+GTP (512 KiB TPC + 64 * 64 KiB segs + 256 KiB).
+        let m5_pb = cmd::PbLayout::new(true, 16 << 30);
+        let m5_r = SksmRenderLayout::new(m5_pb, 0);
+        assert_eq!(m5_r.tvb_geometry(), (16, 0x80000, 0x88000));
+        assert_eq!(m5_r.tvb_bytes(), 8 << 20);
+        assert_eq!(m5_r.target_bytes(), 0x4c_0000);
+        assert_eq!(m5_r.range(RendObj::TargetRec).1, 64 * 0x1_0000);
+        assert_eq!(m5_r.pinned_bytes(), 13_152 * 1024);
+
+        // Bulk client ranges cover ONLY bulk objects and never touch retained control objects.
+        for is_m5 in [false, true] {
+            let clay = SksmComputeLayout::new(is_m5, 32);
+            let c_all = clay.client_ranges();
+            let c_bulk = clay.bulk_client_ranges();
+            for ((all, bulk), map) in c_all.iter().zip(c_bulk.iter()).zip(SKSM_COMPUTE_MAPS.iter())
+            {
+                if map.bulk {
+                    assert_eq!(bulk, all);
+                    assert_ne!(bulk.1, 0);
+                } else {
+                    assert_eq!(*bulk, (0, 0));
+                }
+            }
+            let rlay = SksmRenderLayout::new(cmd::PbLayout::new(is_m5, 16 << 30), 0);
+            let r_all = rlay.client_ranges();
+            let r_bulk = rlay.bulk_client_ranges();
+            for ((all, bulk), map) in r_all.iter().zip(r_bulk.iter()).zip(SKSM_RENDER_MAPS.iter())
+            {
+                if map.bulk {
+                    assert_eq!(bulk, all);
+                } else {
+                    assert_eq!(*bulk, (0, 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_sksm_default_targets_cover_desktop_and_grow_cleanly() {
+        // Common desktop passes up to 4K 32x32 and 1080p 16x16 MSAA fit without growth.
+        for (is_m5, has_gtp, clusters) in [(false, false, 1u32), (true, true, 2), (true, true, 4)] {
+            let targets = SksmTargets::new(is_m5, has_gtp, false);
+            for (w, h, utile) in [
+                (256u32, 256u32, 32u8),
+                (1920, 1080, 32),
+                (1920, 1080, 16),
+                (2560, 1600, 32),
+                (3840, 2160, 32),
+            ] {
+                let lay = SksmTargetLayout::new(&render_pkt(w, h, 1, utile), clusters);
+                assert!(targets.holds(&lay));
+            }
+            // Oversized 4K 16x16 or 4-layer passes exceed defaults and trigger target growth.
+            let uhd_msaa = SksmTargetLayout::new(&render_pkt(3840, 2160, 1, 16), clusters);
+            assert!(!targets.holds(&uhd_msaa));
+            let layered = SksmTargetLayout::new(&render_pkt(4096, 4096, 4, 32), clusters);
+            assert!(!targets.holds(&layered));
+        }
+
+        // `SksmTargets::take_all()` resets stride and geometry back to trimmed defaults.
+        let mut t = SksmTargets::new(true, true, false);
+        let _ = t.take_all();
+        assert_eq!(t.stride(), DEFAULT_RECORD_STRIDE);
+        assert_eq!(t.geometry(), TpcGeometry::default_for(true));
+    }
+
+    #[test]
+    fn test_sksm_bulk_reclaim_idle_pressure_and_guards() {
+        let idle = BulkReclaimState {
+            has_bulk: true,
+            open: true,
+            claimed: false,
+            has_lane_backlog: false,
+            in_flight: false,
+            drained: true,
+            pool_settled: true,
+            healthy: true,
+            killed: false,
+            channel_ack_pending: false,
+            traversal_running: false,
+            restart_pending: false,
+            m5_install_pending: false,
+        };
+        let t0 = 50_000_000_000u64;
+
+        // Pressure reclaims immediately on a drained open graph.
+        assert_eq!(
+            sksm_bulk_reclaim_due(idle, t0, t0, true),
+            BulkReclaimDecision::ReclaimNow,
+        );
+        // Normal idle waits for SKSM_BULK_RECLAIM_IDLE_NS (5 s).
+        assert_eq!(
+            sksm_bulk_reclaim_due(idle, t0 + 2_000_000_000, t0, false),
+            BulkReclaimDecision::Wait(SKSM_BULK_RECLAIM_IDLE_NS - 2_000_000_000),
+        );
+        assert_eq!(
+            sksm_bulk_reclaim_due(idle, t0 + SKSM_BULK_RECLAIM_IDLE_NS, t0, false),
+            BulkReclaimDecision::ReclaimNow,
+        );
+
+        // Compute-idle engine on an actively rendering client reclaims independently while
+        // the active render engine (in_flight = true) is untouched.
+        let mut active_render = idle;
+        active_render.in_flight = true;
+        assert_eq!(
+            sksm_bulk_reclaim_due(idle, t0 + SKSM_BULK_RECLAIM_IDLE_NS, t0, false),
+            BulkReclaimDecision::ReclaimNow,
+        );
+        assert_eq!(
+            sksm_bulk_reclaim_due(active_render, t0 + SKSM_BULK_RECLAIM_IDLE_NS, t0, true),
+            BulkReclaimDecision::Skip,
+        );
+
+        // Every safety guard blocks both idle expiry and pressure reclaim.
+        let guards: [&dyn Fn(&mut BulkReclaimState); 13] = [
+            &|s| s.has_bulk = false,
+            &|s| s.open = false,
+            &|s| s.claimed = true,
+            &|s| s.has_lane_backlog = true,
+            &|s| s.in_flight = true,
+            &|s| s.drained = false,
+            &|s| s.pool_settled = false,
+            &|s| s.healthy = false,
+            &|s| s.killed = true,
+            &|s| s.channel_ack_pending = true,
+            &|s| s.traversal_running = true,
+            &|s| s.restart_pending = true,
+            &|s| s.m5_install_pending = true,
+        ];
+        for g in guards {
+            let mut st = idle;
+            g(&mut st);
+            assert_eq!(
+                sksm_bulk_reclaim_due(st, t0 + SKSM_BULK_RECLAIM_IDLE_NS * 2, t0, true),
+                BulkReclaimDecision::Skip,
+            );
+            assert_eq!(
+                sksm_bulk_reclaim_due(st, t0 + SKSM_BULK_RECLAIM_IDLE_NS * 2, t0, false),
+                BulkReclaimDecision::Skip,
             );
         }
     }

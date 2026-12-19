@@ -2036,7 +2036,14 @@ pub(crate) fn sksm_scene_registers(
     (scratch, pm_metric)
 }
 
-pub(crate) const M5_TVB_BLOCKS: usize = 48;
+/// Initial G17P HAL200 parameter-buffer block inventory (`32 × 128 KiB = 4 MiB`,
+/// matching stock `TVB_INITIAL_PAGES`); ahead-of-render auto-growth and firmware
+/// `host_req` growth expand on demand and idle shrink returns to this floor.
+pub(crate) const G17P_TVB_BLOCKS: usize = 32;
+/// Initial M5 / HAL300 parameter-buffer block inventory (`16 × 512 KiB = 8 MiB`),
+/// comfortably above every board's `min_parameter_buffer` (`1.5–5 MiB`); idle
+/// promotion and firmware TVB growth expand on demand and idle shrink returns here.
+pub(crate) const M5_TVB_BLOCKS: usize = 16;
 pub(crate) const M5_PB_BLOCK_PAGES: usize = 16;
 const M5_GROUP: usize = 33;
 const M5_MAX_SLOTS: usize = 7 * 0x1800 / M5_PB_BLOCK_PAGES / M5_GROUP * M5_GROUP;
