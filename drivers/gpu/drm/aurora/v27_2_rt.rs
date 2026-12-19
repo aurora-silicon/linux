@@ -41,7 +41,7 @@ use crate::v27_2_pool::{
     POOL_STREAMS_BYTES, POOL_TRACKING_BYTES,
 };
 use crate::v27_2_render::{
-    self, Attachments, Common, GpuFamily, HelperProgram, QueueInfo as RenderQueueInfo, RenderParams,
+    self, Attachments, Common, GpuFamily, QueueInfo as RenderQueueInfo, RenderParams,
     RenderPrep, UscStage, ZlsBuffer,
 };
 use crate::v27_2_root::{
@@ -2610,9 +2610,9 @@ impl Tier3Runtime {
             preempt1: s.comp_pool.preempt1,
             /* The firmware writes no user memory: StampSlot publishes user timestamps on IRQ. */
             user_timestamps: [0; 2],
-            helper_binary: 0,
-            helper_data: 0,
-            helper_config: 0,
+            helper_binary: decoded.helpers[0].binary,
+            helper_data: decoded.helpers[0].data,
+            helper_config: decoded.helpers[0].config,
             sampler_heap: c.sampler_heap,
             sampler_count: c.sampler_count,
         };
@@ -2694,7 +2694,7 @@ impl Tier3Runtime {
             utile_width: u16::from(r.utile_width_px),
             utile_height: u16::from(r.utile_height_px),
             ppp_ctrl: r.ppp_ctrl as u32,
-            vertex_helper_cfg: 0,
+            vertex_helper_cfg: decoded.helpers[0].config,
         };
         let preempt3 = if self.layout.wide_core_mask { 0x40 } else { 0x20 };
         let mut t_out =
@@ -3127,8 +3127,8 @@ impl Tier3Runtime {
                 merge_upper_y: r.isp_merge_upper_y,
                 sampler_heap: r.sampler_heap,
                 sampler_count: r.sampler_count as u16,
-                vertex_helper: HelperProgram::default(),
-                fragment_helper: HelperProgram::default(),
+                vertex_helper: decoded.helpers[0],
+                fragment_helper: decoded.helpers[1],
                 background: UscStage {
                     resource_spec: r.bg.rsrc_spec,
                     usc: r.bg.usc_offset,

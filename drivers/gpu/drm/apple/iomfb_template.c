@@ -450,6 +450,15 @@ DCP_THUNK_OUT(dcp_finish_wake, dcpep_pipe_query_474, u32);
 #endif
 
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+/*
+ * Swap timestamps are in the firmware's continuous time. Firmware 27 counts
+ * it at 24 MHz, while the ARM counter Linux reads may run faster (1 GHz on
+ * T6050). A raw counter value then names a moment far in the future and the
+ * firmware holds the swap for it, so scale the counter to the firmware's
+ * timebase.
+ */
+#define DCP_V27_TIMEBASE_HZ 24000000U
+
 static u64 __maybe_unused dcp_swap_time(void);
 
 /*
@@ -469,6 +478,33 @@ static void dcp_external_stamp_submit(struct apple_dcp *dcp, struct dcp_swap_v27
 	if (trace_iomfb_swap_stamps_v27_enabled())
 		trace_iomfb_swap_stamps_v27(dcp, swap->swap_id, dcp_swap_time(),
 					    swap->timestamp);
+}
+
+/*
+ * Pair continuous and monotonic clocks. Discard a sample interrupted for
+ * more than the microsecond resolution of a DRM event.
+ */
+static u64 dcp_flip_clock_sample(ktime_t *mono)
+{
+	u64 ticks;
+
+	*mono = ktime_get();
+	ticks = dcp_swap_time();
+	if (ktime_get() - *mono > NSEC_PER_USEC)
+		return 0;
+	return ticks;
+}
+
+/*
+ * Pair continuous and monotonic clocks before dispatch. The acknowledgment
+ * can be processed after scanout.
+ */
+static void dcp_flip_clock_start(struct apple_dcp *dcp, u32 id)
+{
+	struct dcp_flip_clock *clock = &dcp->flip_clock;
+
+	clock->id = id;
+	clock->ticks = dcp_flip_clock_sample(&clock->mono);
 }
 
 /*
@@ -619,6 +655,7 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 				cb(dcp, NULL, cookie);
 			return;
 		}
+		iomfb_present_sent_h17p(dcp, request, NULL);
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 		if (dcp->v27_a407) {
 			/* The statements below on the A407 record. */
@@ -632,6 +669,7 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 				dcp_edr_prepare_v27(dcp, &dcp->present_v27_a407.swap,
 						    dcp->present_v27_a407.swap.brightness_update,
 						    dcp->edr_present_sdr);
+			dcp_flip_clock_start(dcp, request->swap.swap_id);
 			dcp_push(dcp, oob, &dcp_methods[dcpep_swap_submit],
 				 sizeof(struct dcp_swap_submit_req_v27_a407),
 				 sizeof(struct dcp_swap_submit_resp_h17p),
@@ -649,6 +687,7 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 			dcp_edr_prepare_v27(dcp, &dcp->present_v27.swap,
 					    dcp->present_v27.swap.brightness_update,
 					    dcp->edr_present_sdr);
+		dcp_flip_clock_start(dcp, request->swap.swap_id);
 		data = &dcp->present_v27;
 #else
 		data = &dcp->present_h17p;
@@ -1012,7 +1051,8 @@ static bool dcp_indicator_scanout_held(struct apple_dcp *dcp)
 	       dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G;
 }
 
-static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now, bool shown)
+static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now, bool shown,
+				     ktime_t presented)
 {
 	bool retire = true;
 	if (dcp_is_ext26(dcp)) {
@@ -1075,7 +1115,7 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 			if (dcp->boot_scanout_reserved)
 				apple_mcc_boot_scanout_retired(dcp->dev->of_node);
 		}
-		retire = iomfb_present_complete_h17p(dcp, shown);
+		retire = iomfb_present_complete_h17p(dcp, id, shown);
 	}
 #endif
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
@@ -1101,7 +1141,7 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 		/* H17 firmware says whether the swap reached the screen; older firmware cannot. */
 		if (!dcp_indicator_scanout_held(dcp))
 			dcp_indicator_swap_complete(dcp, id, !DCP_FW_H17(DCP_FW_VER) || shown);
-		dcp_drm_crtc_page_flip(dcp, now);
+		dcp_drm_crtc_page_flip_at(dcp, now, presented);
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 		if (shown) {
 			if (dcp_v27_idle_cache_supported(dcp))
@@ -1129,7 +1169,8 @@ struct dcp_peer_completion { u32 id; ktime_t time; bool shown; };
 static void dcp_peer_report_on_owner(struct apple_dcp *owner, void *data, void *cookie)
 {
 	struct dcp_peer_completion *completion = data;
-	dcp_report_swap_complete(owner, completion->id, completion->time, completion->shown);
+	dcp_report_swap_complete(owner, completion->id, completion->time, completion->shown,
+				 KTIME_MIN);
 }
 
 static void dcp_peer_queue_completion(struct apple_dcp *owner, u32 id, ktime_t time, bool shown)
@@ -1143,10 +1184,46 @@ static void dcp_peer_queue_completion(struct apple_dcp *owner, u32 id, ktime_t t
 }
 #endif
 
-/* Only the swap id of a swap_complete record is used. */
-static void dcp_swap_complete_id(struct apple_dcp *dcp, u32 swap_id, bool shown)
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+/*
+ * In a single displayed fw27 swap the matching stamps in the first
+ * SwapInfoBlob follow scanout cadence independently of worker latency.
+ * Interpolate between the dispatch and completion clock pairs so NTP
+ * slewing on CLOCK_MONOTONIC does not skew the converted timestamp.
+ */
+static ktime_t dcp_presented_v27(const struct dcp_flip_clock *clock,
+				 const struct dc_swap_complete_resp_h17p *resp,
+				 ktime_t now, u64 now_ticks)
 {
-	ktime_t now = dcp_is_ext26(dcp) ? ns_to_ktime(dcp->ext26_rx_ns) : ktime_get();
+	const u8 *info = resp->swap_info[0];
+	u64 stamp, dt_ticks;
+	s64 dt_ns;
+
+	if (!resp->unkbool || resp->swap_data_null || resp->completion_flag ||
+	    get_unaligned(&resp->swap_info_count) != 1 || !clock->ticks ||
+	    !now_ticks || clock->id != resp->swap_id)
+		return KTIME_MIN;
+
+	stamp = get_unaligned_le64(info + 0x10);
+	if (get_unaligned_le32(info + 0x38) != resp->swap_id ||
+	    stamp != get_unaligned_le64(info + 0x18) || stamp <= clock->ticks ||
+	    stamp > now_ticks || now_ticks <= clock->ticks)
+		return KTIME_MIN;
+
+	dt_ticks = now_ticks - clock->ticks;
+	dt_ns = ktime_to_ns(ktime_sub(now, clock->mono));
+	if (dt_ticks > DCP_V27_TIMEBASE_HZ || dt_ns <= 0 || dt_ns > NSEC_PER_SEC)
+		return KTIME_MIN;
+
+	return ktime_add_ns(clock->mono,
+			    mul_u64_u64_div_u64(dt_ns, stamp - clock->ticks,
+						dt_ticks));
+}
+#endif
+
+static void dcp_swap_complete_at(struct apple_dcp *dcp, u32 swap_id, bool shown,
+				 ktime_t now, ktime_t presented)
+{
 	trace_iomfb_swap_complete(dcp, swap_id);
 	dcp_note_swap_complete(dcp, swap_id, shown);
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
@@ -1156,7 +1233,14 @@ static void dcp_swap_complete_id(struct apple_dcp *dcp, u32 swap_id, bool shown)
 				      dcp_peer_queue_completion))
 		return;
 #endif
-	dcp_report_swap_complete(dcp, swap_id, now, shown);
+	dcp_report_swap_complete(dcp, swap_id, now, shown, presented);
+}
+
+static void dcp_swap_complete_id(struct apple_dcp *dcp, u32 swap_id, bool shown)
+{
+	ktime_t now = dcp_is_ext26(dcp) ? ns_to_ktime(dcp->ext26_rx_ns) : ktime_get();
+
+	dcp_swap_complete_at(dcp, swap_id, shown, now, KTIME_MIN);
 }
 
 static void dcpep_cb_swap_complete(struct apple_dcp *dcp,
@@ -1186,6 +1270,15 @@ static void dcpep_cb_swap_complete(struct apple_dcp *dcp,
 					      count >= 1 &&
 					      count <= ARRAY_SIZE(resp->swap_info) ?
 					      resp->swap_info[0] : NULL);
+	}
+	if (!dcp_is_ext26(dcp)) {
+		ktime_t now;
+		u64 now_ticks = dcp_flip_clock_sample(&now);
+
+		dcp_swap_complete_at(dcp, resp->swap_id, shown, now,
+				     dcp_presented_v27(&dcp->flip_clock, resp,
+						       now, now_ticks));
+		return;
 	}
 #endif
 	dcp_swap_complete_id(dcp, resp->swap_id, shown);
@@ -3362,8 +3455,12 @@ bool DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 	kref_get(&cookie->refcount);
 
 #if DCP_FW_H17(DCP_FW_VER)
-	if (dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G ||
-	    !dcp_has_panel(dcp))
+	/*
+	 * With the other method profiles the IOMFB queue sends the swap start
+	 * after the presents in flight, whose completions read the swap record
+	 * they sent: dcp_swap_clear_started() prepares the clear when it runs.
+	 */
+	if (dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G)
 		dcp_prepare_clear_swap(dcp, swap);
 #else
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
@@ -3987,15 +4084,6 @@ TRAMPOLINE_INOUT(trampoline_set_tiling_state_v26_6, dcpep_cb_set_tiling_state_v2
 #endif
 TRAMPOLINE_OUT(trampoline_create_backlight_service, dcpep_cb_create_backlight_service, u8);
 
-/*
- * Swap timestamps are in the firmware's continuous time. Firmware 27 counts
- * it at 24 MHz, while the ARM counter Linux reads may run faster (1 GHz on
- * T6050). A raw counter value then names a moment far in the future and the
- * firmware holds the swap for it, so scale the counter to the firmware's
- * timebase.
- */
-#define DCP_V27_TIMEBASE_HZ 24000000U
-
 static u64 __maybe_unused dcp_swap_time(void)
 {
 	u64 now = arch_timer_read_counter();
@@ -4112,6 +4200,9 @@ static void dcp_swap_started(struct apple_dcp *dcp, void *data, void *cookie)
 	}
 	if (!dcp_indicator_scanout_held(dcp))
 		dcp_indicator_swap_started(dcp, resp->swap_id);
+#if DCP_FW_H17(DCP_FW_VER)
+	iomfb_prepare_cursor_h17p(dcp);
+#endif
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 	if (dcp_peer_start_second(dcp, resp))
 		return;
@@ -5305,7 +5396,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
  * fixed.  Sent ahead of the frame's colour updates and swap, which @next
  * continues with.  Returns true when it took over the frame.
  */
-static bool dcp_vrr_update(struct apple_dcp *dcp, struct drm_crtc_state *crtc_state,
+static bool dcp_vrr_update(struct apple_dcp *dcp, bool vrr_enabled,
 			   dcp_callback_t next)
 {
 	struct dcp_set_parameter_dcp param = {
@@ -5320,11 +5411,11 @@ static bool dcp_vrr_update(struct apple_dcp *dcp, struct drm_crtc_state *crtc_st
 
 	/* minRR (16.16 Hz), then mediaTargetRate and the fractional rate */
 	if (!dcp->vrr_enabled ||
-	    !dcp_vrr_floor_next(&dcp->vrr_floor, crtc_state->vrr_enabled,
+	    !dcp_vrr_floor_next(&dcp->vrr_floor, vrr_enabled,
 				&param.value[0]))
 		return false;
 	dev_dbg(dcp->dev, "adaptive sync minimum %#x (VRR_ENABLED %u)\n",
-		param.value[0], crtc_state->vrr_enabled);
+		param.value[0], vrr_enabled);
 	dcp_set_parameter_dcp(dcp, false, &param, next, NULL);
 	return true;
 }
@@ -5336,18 +5427,39 @@ static void dcp_matrix_then_swap(struct apple_dcp *dcp, void *out, void *cookie)
 }
 #endif
 
+#if DCP_FW_H17(DCP_FW_VER)
+/*
+ * A queued present starts after its commit's tail returned, so it reads only
+ * the copy iomfb_atomic_input_get() made of the commit.
+ */
+void DCP_FW_NAME(iomfb_flush_input)(struct apple_dcp *dcp, const struct iomfb_atomic_input *in)
+#else
 void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, struct drm_atomic_commit *commit)
+#endif
 {
+#if !DCP_FW_H17(DCP_FW_VER)
 	struct drm_plane *plane;
 	struct drm_plane_state *new_state, *old_state;
+	struct drm_crtc_state *crtc_state;
+	int plane_idx;
+#endif
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 	struct drm_framebuffer *primary_fb = NULL;
 #endif
 	struct dcp_indicator_frame *ind;
 	bool ind_clear;
-	struct drm_crtc_state *crtc_state;
 	struct DCP_FW_NAME(dcp_swap_submit_req) *req = &DCP_FW_SWAP(dcp);
-	int plane_idx, l;
+	const struct drm_display_mode *phys_mode;
+	const struct drm_color_ctm *ctm;
+	bool enable, active, planes_changed, color_mgmt_changed;
+#if DCP_VRR_LIVE
+	bool vrr_enabled;
+#endif
+	struct drm_framebuffer *fb;
+	const struct dcp_surface *surf;
+	const struct dcp_rect *src_rect, *dst_rect;
+	u64 iova;
+	int l;
 	int has_surface = 0;
 	u32 notch_y;
 
@@ -5355,7 +5467,28 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	bool update_brightness;
 #endif
 
+#if DCP_FW_H17(DCP_FW_VER)
+	phys_mode = &in->phys_mode;
+	ctm = in->has_ctm ? &in->ctm : NULL;
+	enable = in->enable;
+	active = in->active;
+#if DCP_VRR_LIVE
+	vrr_enabled = in->vrr_enabled;
+#endif
+	planes_changed = in->planes_changed;
+	color_mgmt_changed = in->color_mgmt_changed;
+#else
 	crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
+	phys_mode = dcp_crtc_phys_mode(crtc_state);
+	ctm = crtc_state->ctm ? crtc_state->ctm->data : NULL;
+	enable = crtc_state->enable;
+	active = crtc_state->active;
+#if DCP_VRR_LIVE
+	vrr_enabled = crtc_state->vrr_enabled;
+#endif
+	planes_changed = crtc_state->planes_changed;
+	color_mgmt_changed = crtc_state->color_mgmt_changed;
+#endif
 
 	/* Reset all surfaces to defaults */
 	memset(req, 0, sizeof(*req));
@@ -5388,6 +5521,20 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		dcp->surfaces_cleared = true;
 	}
 
+#if DCP_FW_H17(DCP_FW_VER)
+	for (l = 0; l < SWAP_SURFACES; l++) {
+		if (!(in->slots & BIT(l)))
+			continue;
+		req->swap.swap_enabled |= BIT(l);
+
+		fb = in->fb[l];
+		if (!fb)
+			continue;
+		surf = &in->surf[l];
+		src_rect = &in->src_rect[l];
+		dst_rect = &in->dst_rect[l];
+		iova = in->iova[l];
+#else
 	for_each_oldnew_plane_in_state(commit, plane, old_state, new_state, plane_idx) {
 		struct apple_plane_state *apple_state = to_apple_plane_state(new_state);
 		struct apple_plane *apl_plane = to_apple_plane(plane);
@@ -5401,33 +5548,40 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 
 		if (!new_state->fb || !new_state->visible)
 			continue;
+		fb = new_state->fb;
+		surf = &apple_state->surf;
+		src_rect = &apple_state->src_rect;
+		dst_rect = &apple_state->dst_rect;
+		iova = apple_state->iova;
+#endif
 		/* Never submit a surface with no translation in the scanout DART. */
-		if (dcp_fb_mirror(dcp, new_state->fb))
+		if (dcp_fb_mirror(dcp, fb))
 			continue;
 		req->surf_null[l] = false;
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+		/* The framebuffer the queued present copied (iomfb_atomic_input_get()). */
 		if (!l)
-			primary_fb = new_state->fb;
+			primary_fb = fb;
 #endif
 		has_surface = 1;
 
-		req->swap.src_rect[l] = apple_state->src_rect;
-		req->swap.dst_rect[l] = apple_state->dst_rect;
+		req->swap.src_rect[l] = *src_rect;
+		req->swap.dst_rect[l] = *dst_rect;
 
 #if !DCP_FW_H17(DCP_FW_VER) && !DCP_FW_DESKTOP_26(DCP_FW_VER)
 		req->swap.surf_ids[apl_plane->iomfb_surf] = plane->base.id;
 #endif
 
 		/* A notch-free mode is scanned out below the notch rows. */
-		notch_y = dcp_notch_offset(dcp_crtc_phys_mode(crtc_state),
+		notch_y = dcp_notch_offset(phys_mode,
 					   READ_ONCE(dcp->notch_panel_rows),
 					   dcp->notch_rows);
 		/* Published once the firmware takes the swap (dcp_swapped()). */
 		WRITE_ONCE(dcp->notch_swap_y, notch_y);
 		req->swap.dst_rect[l].y += dcp->notch_height + notch_y;
 
-		req->surf_iova[l] = apple_state->iova;
-		req->surf[l].base = apple_state->surf;
+		req->surf_iova[l] = iova;
+		req->surf[l].base = *surf;
 #if DCP_FW_H17(DCP_FW_VER)
 		req->surf[l].base.surface_id = 0;
 #endif
@@ -5439,7 +5593,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->surf[l].base.colorspace = dcp_panel_sdr_colorspace(
 			dcp->connector_type == DRM_MODE_CONNECTOR_eDP,
 			dcp->fw_compat == DCP_FIRMWARE_V_27_0,
-			new_state->fb->format->is_yuv,
+			fb->format->is_yuv,
 			req->surf[l].base.colorspace);
 
 		/*
@@ -5450,7 +5604,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		 * primaries so DCP passes them through without sRGB gamut
 		 * remapping.
 		 */
-		if (!new_state->fb->format->is_yuv) {
+		if (!fb->format->is_yuv) {
 			if (dcp->output_pq || dcp->output_edr) {
 				req->surf[l].base.colorspace = DCP_COLORSPACE_BT2020;
 				req->surf[l].base.xfer_func = DCP_XFER_FUNC_PQ;
@@ -5492,7 +5646,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #if DCP_FW_H17(DCP_FW_VER)
 		req->surf[l].base.colorspace = dcp_h17p_ext_sdr_colorspace(
 			dcp_hw_is_h17p_external(&dcp->hw),
-			new_state->fb->format->is_yuv,
+			fb->format->is_yuv,
 			req->surf[l].base.colorspace,
 			dcp->active_color.score >= 0 &&
 				dcp->active_color.colorimetry ==
@@ -5506,7 +5660,21 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	 * slot is held by the swap: the H17 scanout snapshot or the non-H17
 	 * pending image keeps the image alive until it is off the panel.
 	 */
+#if DCP_FW_H17(DCP_FW_VER)
+	{
+		struct drm_crtc_state ind_cs = {
+			.active = active,
+			.mode = in->mode,
+			.adjusted_mode = in->phys_mode,
+			.ctm = in->ctm_blob,
+			.gamma_lut = in->gamma_lut_blob,
+		};
+
+		ind = dcp_indicator_swap_frame(dcp, &ind_cs);
+	}
+#else
 	ind = dcp_indicator_swap_frame(dcp, crtc_state);
+#endif
 	/* One reference goes to the swap's holder, this one covers the fill below. */
 	if (ind)
 		drm_framebuffer_get(&ind->fb);
@@ -5529,7 +5697,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->swap.dst_rect[l] = ind->dst;
 		/* Native scanout coordinates, placed like the planes' (see above). */
 		req->swap.dst_rect[l].y += dcp->notch_height +
-			dcp_notch_offset(dcp_crtc_phys_mode(crtc_state),
+			dcp_notch_offset(phys_mode,
 					 READ_ONCE(dcp->notch_panel_rows), dcp->notch_rows);
 		req->surf_iova[l] = ind->iova;
 		req->surf[l].base = ind->surf;
@@ -5561,17 +5729,24 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->swap.swap_enabled |= BIT(0);
 #endif
 
-	if (!has_surface && !crtc_state->color_mgmt_changed) {
-		if (crtc_state->enable && crtc_state->active && !ind_clear &&
-		    !crtc_state->planes_changed && !dcp->boot_surface_pending) {
+	if (!has_surface && !color_mgmt_changed) {
+		if (enable && active && !ind_clear &&
+		    !planes_changed && !dcp->boot_surface_pending) {
 			schedule_work(&dcp->vblank_wq);
 			return;
 		}
 
-		/* Set black background */
-		req->swap.swap_enabled |= IOMFB_SET_BACKGROUND;
-		req->swap.bg_color = 0xFF000000;
-		req->clear = 1;
+		/*
+		 * Set black background, unless a surface this present leaves
+		 * alone stays on screen: with a cursor plane, hiding one plane
+		 * leaves the others shown.
+		 */
+		if (!dcp->cursor_has_surf ||
+		    !iomfb_scanout_keeps_surface_h17p(dcp, req->swap.swap_enabled)) {
+			req->swap.swap_enabled |= IOMFB_SET_BACKGROUND;
+			req->swap.bg_color = 0xFF000000;
+			req->clear = 1;
+		}
 	}
 
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
@@ -5614,9 +5789,9 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		if (req->swap.swap_enabled & BIT(0)) {
 			bool valid = !req->surf_null[0] &&
 				     iomfb_v27_idle_cache_fb_eligible(primary_fb) &&
-				     iomfb_v27_idle_cache_geom_eligible(crtc_state,
-									&req->swap.src_rect[0],
-									&req->swap.dst_rect[0]);
+				     iomfb_v27_idle_cache_modes_eligible(&in->mode, phys_mode,
+									 &req->swap.src_rect[0],
+									 &req->swap.dst_rect[0]);
 
 			iomfb_v27_idle_cache_on_present(dcp, &req->surf[0].base,
 							&req->swap.src_rect[0],
@@ -5635,7 +5810,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 						 &req->surf[0].base,
 						 &req->swap.src_rect[0],
 						 &req->swap.dst_rect[0],
-						 drm_mode_vrefresh(&crtc_state->mode),
+						 drm_mode_vrefresh(&in->mode),
 						 valid);
 		} else {
 			iomfb_v27_blm_kick(dcp);
@@ -5710,13 +5885,12 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #endif
 #endif
 
-	if (crtc_state->color_mgmt_changed) {
+	if (color_mgmt_changed) {
 		struct iomfb_set_matrix_req mat = {
 			.location = 9,
 		};
 
-		dcp_ctm_to_fw(mat.matrix, crtc_state->ctm ?
-			      crtc_state->ctm->data : NULL);
+		dcp_ctm_to_fw(mat.matrix, ctm);
 
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 		if (dcp_peer_color_v27(dcp, &mat)) {
@@ -5729,18 +5903,34 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #endif
 #if DCP_VRR_LIVE
 		dcp->vrr_matrix = mat;
-		if (dcp_vrr_update(dcp, crtc_state, dcp_matrix_then_swap))
+		if (dcp_vrr_update(dcp, vrr_enabled, dcp_matrix_then_swap))
 			return;
 #endif
 		iomfb_set_matrix(dcp, false, &mat, dcp_set_matrix_done, NULL);
 	} else {
 #if DCP_VRR_LIVE
-		if (dcp_vrr_update(dcp, crtc_state, dcp_swap_tail))
+		if (dcp_vrr_update(dcp, vrr_enabled, dcp_swap_tail))
 			return;
 #endif
 		dcp_swap_tail(dcp, NULL, NULL);
 	}
 }
+
+#if DCP_FW_H17(DCP_FW_VER)
+/* DRM took the commit: allocate nothing that can fail before it is sent. */
+void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc,
+			      struct drm_atomic_commit *commit)
+{
+	struct iomfb_atomic_input *in = &dcp->iomfb.flush_input;
+
+	if (iomfb_atomic_input_get(in, crtc, commit)) {
+		schedule_work(&dcp->vblank_wq);
+		return;
+	}
+	DCP_FW_NAME(iomfb_flush_input)(dcp, in);
+	iomfb_atomic_input_put(in);
+}
+#endif
 
 static void res_is_main_display(struct apple_dcp *dcp, void *out, void *cookie)
 {
