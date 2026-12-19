@@ -7224,6 +7224,11 @@ static bool _dcp_poweroff(struct apple_dcp *dcp, bool pipe_unplugged)
 			stop_confirmed = iomfb_poweroff_v27(dcp);
 		}
 		iomfb_edr_poweroff_v27(dcp);
+		/* The next display, or this one again, learns its own latch lead. */
+		scoped_guard(mutex, &dcp->iomfb.lock) {
+			WRITE_ONCE(dcp->flip_period_ns, 0);
+			WRITE_ONCE(dcp->flip_gen, dcp->flip_gen + 1);
+		}
 		break;
 	default:
 		WARN_ONCE(true, "Unexpected firmware version: %u\n", dcp->fw_compat);

@@ -508,7 +508,12 @@ static void dcp_flip_clock_start(struct apple_dcp *dcp, u32 id)
 	if (clock->ticks) {
 		clock->last_mono = clock->mono;
 		clock->last_ticks = clock->ticks;
+	} else {
+		/* Read before an interruption of unknown length. */
+		clock->mono = KTIME_MIN;
 	}
+	clock->period_ns = READ_ONCE(dcp->flip_period_ns);
+	clock->gen = READ_ONCE(dcp->flip_gen);
 }
 
 /*
@@ -1257,6 +1262,72 @@ static ktime_t dcp_presented_v27(const struct dcp_flip_clock *clock,
 }
 #endif
 
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+/*
+ * The flip time to report for a swap of a fixed-rate external display
+ * scanned out at @presented: @swap is its clock record, NULL when the
+ * completion is not of the swap last sent.
+ *
+ * The firmware takes a swap for a vblank only when the swap reaches it some
+ * time before that vblank, and shows a later swap a frame later.  DRM clients
+ * time their next commit from the flip time as the vblank, so with the flip
+ * stamped at the scanout itself they commit inside that window and lose
+ * every other frame: a 144 Hz HDMI display presented 72 frames a second, a
+ * 60 Hz one 39 on average (T6040).  So the flip is reported the latch's lead
+ * before the scanout, the last moment a commit still makes the next frame.
+ *
+ * The lead is learned from the swaps themselves, as the scanout of a swap
+ * falls on its vblank: one that waited a whole frame and a remainder from
+ * submission to scanout missed its first vblank by a lead of that remainder,
+ * so the latch needs more.  The latch varies by a few hundred us from swap
+ * to swap, so the longest such miss is kept, not a typical one; a swap that
+ * made its vblank with a shorter lead proves nothing about the next one.  A
+ * miss by half a frame or more does not count: a lead that long would leave
+ * a client no time to commit in, and only a swap held up for another reason
+ * shows one.  A new physical frame time, or a power-off of the pipe (which
+ * a display plugged in after it, at whatever frame time, follows), starts
+ * over; the frame time is the one of the commit the swap was
+ * sent for, so a completion never reads the CRTC's mode.
+ */
+static ktime_t dcp_flip_latch_v27(struct apple_dcp *dcp,
+				  const struct dcp_flip_clock *swap,
+				  ktime_t presented)
+{
+	struct dcp_flip_latch *latch = &dcp->flip_latch;
+	u64 waited, frames, rem;
+
+	if (presented == KTIME_MIN || !dcp_external_swap_stamps(dcp) ||
+	    READ_ONCE(dcp->vrr_enabled))
+		return presented;
+
+	if (!swap) {
+		/* A swap sent before the latest change keeps its scanout time. */
+		if (!latch->period_ns || latch->gen != READ_ONCE(dcp->flip_gen))
+			return presented;
+		return ktime_sub_ns(presented, latch->missed_ns);
+	}
+
+	if (!swap->period_ns)
+		return presented;
+	if (latch->gen != swap->gen || latch->period_ns != swap->period_ns)
+		*latch = (struct dcp_flip_latch) {
+			.period_ns = swap->period_ns,
+			.gen = swap->gen,
+		};
+
+	/* Learn from a swap whose submission is known; report every one. */
+	if (swap->mono == KTIME_MIN || presented <= swap->mono)
+		return ktime_sub_ns(presented, latch->missed_ns);
+
+	waited = ktime_to_ns(ktime_sub(presented, swap->mono));
+	frames = div64_u64_rem(waited, latch->period_ns, &rem);
+	if (frames == 1 && rem < (u64)latch->period_ns / 2)
+		latch->missed_ns = max_t(s64, latch->missed_ns, rem);
+
+	return ktime_sub_ns(presented, latch->missed_ns);
+}
+#endif
+
 static void dcp_swap_complete_at(struct apple_dcp *dcp, u32 swap_id, bool shown,
 				 ktime_t now, ktime_t presented)
 {
@@ -1316,6 +1387,9 @@ static void dcpep_cb_swap_complete(struct apple_dcp *dcp,
 			dcp->flip_clock.last_ticks = now_ticks;
 		}
 		presented = dcp_presented_v27(&dcp->flip_clock, resp, now, now_ticks);
+		presented = dcp_flip_latch_v27(dcp, dcp->flip_clock.id == resp->swap_id ?
+						    &dcp->flip_clock : NULL,
+					       presented);
 		dcp_swap_complete_at(dcp, resp->swap_id, shown, now, presented);
 		return;
 	}
@@ -4811,7 +4885,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		if (ret != -EOPNOTSUPP) {
 			dcp->desktop->mode_live = !ret;
 			/* The pair runs with the mode's adaptive-sync rate. */
-			dcp->vrr_enabled = !ret && mode->vrr;
+			WRITE_ONCE(dcp->vrr_enabled, !ret && mode->vrr);
 			if (!ret)
 				atomic_inc(&dcp->modesets_done);
 			return ret;
@@ -4927,7 +5001,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		ret = 0;
 	}
 	WRITE_ONCE(dcp->desktop->modeset_active, false);
-	dcp->vrr_enabled = !ret && modeset->vrr;
+	WRITE_ONCE(dcp->vrr_enabled, !ret && modeset->vrr);
 	if (dcp->vrr_enabled && dcp_vrr_live(dcp))
 		dcp_vrr_floor_arm(&dcp->vrr_floor, mode->min_vrr, mode->max_vrr,
 				  drm_mode_vrefresh(phys) << 16);
@@ -5338,7 +5412,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	if (cookie->vrr_mode_bound && !READ_ONCE(cookie->replied)) {
 		ret = (int)READ_ONCE(cookie->status);
 		if (!cookie->vrr_staged)
-			dcp->vrr_enabled = false;
+			WRITE_ONCE(dcp->vrr_enabled, false);
 		if (ret == -EOPNOTSUPP)
 			dev_err(dcp->dev, "adaptive sync refused, no mode set\n");
 		else if (atomic_read(&cookie->stage) != DCP_MODESET_FOLLOWUP)
@@ -5362,7 +5436,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 #endif
 	vrr_refused = READ_ONCE(cookie->vrr_refused);
 	if (vrr_refused && !cookie->vrr_staged)
-		dcp->vrr_enabled = false;
+		WRITE_ONCE(dcp->vrr_enabled, false);
 	kref_put(&cookie->refcount, release_wait_cookie);
 	/*
 	 * A staged external display keeps the previous minimum on refusal.
@@ -5370,7 +5444,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	 * request arms the new minimum.
 	 */
 	if (!vrr_refused) {
-		dcp->vrr_enabled = vrr;
+		WRITE_ONCE(dcp->vrr_enabled, vrr);
 		if (vrr && dcp_vrr_live(dcp))
 			dcp_vrr_floor_arm(&dcp->vrr_floor, mode->min_vrr,
 					  mode->max_vrr,
@@ -5527,6 +5601,20 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #endif
 	planes_changed = crtc_state->planes_changed;
 	color_mgmt_changed = crtc_state->color_mgmt_changed;
+#endif
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+	{
+		s64 period = 0;
+
+		if (enable && active && phys_mode->clock > 0 &&
+		    phys_mode->htotal && phys_mode->vtotal)
+			period = div_u64((u64)phys_mode->htotal * phys_mode->vtotal *
+					 NSEC_PER_MSEC, phys_mode->clock);
+		if (period != dcp->flip_period_ns) {
+			WRITE_ONCE(dcp->flip_period_ns, period);
+			WRITE_ONCE(dcp->flip_gen, dcp->flip_gen + 1);
+		}
+	}
 #endif
 
 	/* Reset all surfaces to defaults */
