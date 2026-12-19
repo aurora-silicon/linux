@@ -10549,7 +10549,7 @@ impl Firmware {
         if !self.stage_a_mmio_supported() { return Err(ENODEV); }
         let peers = crate::sleep::STOP_ORDER.map(|role| self.sleep_peer(role));
         let null = core::ptr::null_mut();
-        if self.spec.is_classic() {
+        if self.spec.is_classic_or_tier3() {
             if self.any_work_in_flight() || self.kick_in_flight.load(Ordering::Acquire) != 0 {
                 return Err(EBUSY);
             }
@@ -10574,9 +10574,27 @@ impl Firmware {
                     }
                 }
             }
-            return shim::sleep_commit_prepare(
+            let runtime = if self.spec.is_tier3() {
+                let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
+                if let Err(e) = rt.sleep_prepare(&self.crashed) {
+                    if !rt.healthy.load(Ordering::Acquire) {
+                        self.fail_stop("Tier 3 sleep preparation lost device health");
+                    }
+                    return Err(e);
+                }
+                Some(rt)
+            } else { None };
+            let result = shim::sleep_commit_prepare(
                 self.raw_dev, crate::sleep::policy_flags(self.spec), peers, null, null,
             );
+            if result.is_err() {
+                if let Some(rt) = runtime {
+                    if rt.sleep_complete(false, &self.crashed).is_err() {
+                        self.fail_stop("Tier 3 sleep rollback failed");
+                    }
+                }
+            }
+            return result;
         }
         let ack = self.channel_acks.lock();
         let pending = ack.head != ack.tail || ack.overflow.iter().any(|&v| v != 0);
@@ -10675,6 +10693,12 @@ impl Firmware {
     }
 
     fn stage_a_resume_workers(&self) {
+        if self.spec.is_tier3() {
+            shim::work_enable(load_ptr(&self.feed_work));
+            shim::work_enable(load_ptr(&self.tier3_event_work));
+            queue_work(&self.tier3_event_work);
+            return;
+        }
         if self.spec.is_classic() {
             shim::work_enable(load_ptr(&self.feed_work));
             self.classic_power_service(false);
@@ -10864,7 +10888,14 @@ impl Firmware {
         self.force_clear_pmp_gpu_busy();
         let ctx = self.clpc_ctx.lock().clone();
         if let Some(ctx) = ctx { shim::clpc_quiesce(ctx.raw()); }
-        if !self.spec.is_classic() { self.stage_a_pause_sksm(); }
+        if self.spec.is_tier3() {
+            shim::work_disable(load_ptr(&self.tier3_event_work));
+            shim::delayed_work_cancel(load_ptr(&self.tier3_recheck_work));
+            shim::work_disable(load_ptr(&self.feed_work));
+            let _ = shim::feed_qos_apply(load_ptr(&self.feed_qos), false);
+        } else if !self.spec.is_classic() {
+            self.stage_a_pause_sksm();
+        }
     }
 
     pub(crate) fn hib_freeze(&self) -> Result {
@@ -10952,6 +10983,8 @@ impl Firmware {
                 Ok(())
             }
             crate::sleep::PrepareAction::KeepParked => {
+                // Firmware already idled this domain before the first commit.
+                if self.spec.is_tier3() { return Ok(()); }
                 let res = shim::sleep_power_lower(
                     self.raw_dev, crate::sleep::policy_flags(self.spec),
                 );
@@ -10969,7 +11002,7 @@ impl Firmware {
                         Ok(())
                     }
                     Err(e) => {
-                        self.stage_a_resume_workers();
+                        if self.is_healthy() { self.stage_a_resume_workers(); }
                         self.stage_a.lock().abort_prepare_before_commit();
                         if paused_live { self.unpause_sleep(); }
                         Err(e)
@@ -10988,9 +11021,11 @@ impl Firmware {
         } else {
             let (ran, ok) = shim::sleep_commit_finish(commit, &mut saved_ps);
             let stopped = ran && ok
-                && (self.spec.is_classic() || self.stage_a_park_sksm(auto_live).is_ok());
+                && (self.spec.is_classic_or_tier3() || self.stage_a_park_sksm(auto_live).is_ok());
             if stopped {
-                if self.pool.all_cached_retained() { self.pool.release_cached(); }
+                if !self.spec.is_tier3() && self.pool.all_cached_retained() {
+                    self.pool.release_cached();
+                }
                 self.stage_a_saved_ps.store(saved_ps, Ordering::Release);
             }
             (ran, stopped)
@@ -11005,6 +11040,15 @@ impl Firmware {
         match action {
             crate::sleep::CompleteAction::Noop | crate::sleep::CompleteAction::DeferDarkWake => {}
             crate::sleep::CompleteAction::AbortedBeforeStop => {
+                if self.spec.is_tier3() {
+                    let rt = self.tier3.lock().clone();
+                    let res = rt.ok_or(ENODEV).and_then(|r| r.sleep_complete(false, &self.crashed));
+                    if res.is_err() {
+                        self.fail_stop("Tier 3 sleep abort failed");
+                        self.unpause_sleep();
+                        return;
+                    }
+                }
                 let hib = crate::sleep::HibState::from_u8(self.hib_state.load(Ordering::Acquire));
                 if matches!(hib, crate::sleep::HibState::Running) && self.is_healthy() {
                     self.stage_a_resume_workers();
@@ -11022,7 +11066,9 @@ impl Firmware {
                 self.unpause_sleep();
             }
             crate::sleep::CompleteAction::WarmRestart { generation } => {
-                let res = if self.spec.is_classic() {
+                let res = if self.spec.is_tier3() {
+                    self.stage_a_warm_restart_tier3()
+                } else if self.spec.is_classic() {
                     self.stage_a_warm_restart_classic()
                 } else { self.stage_a_warm_restart_sksm(saved_ps) };
                 let ok = res.is_ok();
@@ -11043,6 +11089,19 @@ impl Firmware {
                 }
             }
         }
+    }
+
+    fn stage_a_warm_restart_tier3(&self) -> Result {
+        if !self.stage_a_supported() || !self.is_healthy() || self.stopped() { return Err(ENODEV); }
+        let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
+        let guard = self.acquire_rtk_pri().ok_or(ENODEV)?;
+        // SAFETY: stage_a_supported checked the live ASC mapping through CPU_STATUS.
+        let cpu = unsafe { self.asc_base.add(regs::ASC_CPU_CONTROL) };
+        shim::rtkit_sleep_return(guard.ptr, cpu)?;
+        rt.sleep_complete(true, &self.crashed)?;
+        self.reset_gen.fetch_add(1, Ordering::AcqRel);
+        self.stage_a_resume_workers();
+        Ok(())
     }
 
     fn stage_a_warm_restart_classic(&self) -> Result {
