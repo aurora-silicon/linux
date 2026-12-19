@@ -505,6 +505,10 @@ static void dcp_flip_clock_start(struct apple_dcp *dcp, u32 id)
 
 	clock->id = id;
 	clock->ticks = dcp_flip_clock_sample(&clock->mono);
+	if (clock->ticks) {
+		clock->last_mono = clock->mono;
+		clock->last_ticks = clock->ticks;
+	}
 }
 
 /*
@@ -1191,6 +1195,35 @@ static void dcp_peer_queue_completion(struct apple_dcp *owner, u32 id, ktime_t t
  * Interpolate between the dispatch and completion clock pairs so NTP
  * slewing on CLOCK_MONOTONIC does not skew the converted timestamp.
  */
+/*
+ * Convert a scanout stamp with the latest uninterrupted clock pair, for a
+ * swap without both of its own.  CLOCK_MONOTONIC counts the same counter as
+ * the firmware's continuous time, so the two drift apart only by NTP
+ * slewing, at most 500 ppm: from a pair at most 100 ms old (pairs are taken
+ * at every swap) the result is within 50 us, and within a few us from the
+ * previous swap's pair.  Such a swap's flip time otherwise falls back to the
+ * callback estimate, around a millisecond off the frames either side of it.
+ */
+static ktime_t dcp_presented_last_pair(const struct dcp_flip_clock *clock,
+				       u64 stamp, ktime_t now)
+{
+	u64 dt_ticks;
+	s64 dt_ns;
+
+	if (!clock->last_ticks)
+		return KTIME_MIN;
+	dt_ticks = stamp >= clock->last_ticks ? stamp - clock->last_ticks :
+						clock->last_ticks - stamp;
+	if (dt_ticks > DCP_V27_TIMEBASE_HZ / 10)
+		return KTIME_MIN;
+	dt_ns = mul_u64_u32_div(dt_ticks, NSEC_PER_SEC, DCP_V27_TIMEBASE_HZ);
+	if (stamp < clock->last_ticks)
+		dt_ns = -dt_ns;
+	if (ktime_add_ns(clock->last_mono, dt_ns) > now)
+		return KTIME_MIN;
+	return ktime_add_ns(clock->last_mono, dt_ns);
+}
+
 static ktime_t dcp_presented_v27(const struct dcp_flip_clock *clock,
 				 const struct dc_swap_complete_resp_h17p *resp,
 				 ktime_t now, u64 now_ticks)
@@ -1200,14 +1233,17 @@ static ktime_t dcp_presented_v27(const struct dcp_flip_clock *clock,
 	s64 dt_ns;
 
 	if (!resp->unkbool || resp->swap_data_null || resp->completion_flag ||
-	    get_unaligned(&resp->swap_info_count) != 1 || !clock->ticks ||
-	    !now_ticks || clock->id != resp->swap_id)
+	    get_unaligned(&resp->swap_info_count) != 1)
 		return KTIME_MIN;
 
 	stamp = get_unaligned_le64(info + 0x10);
 	if (get_unaligned_le32(info + 0x38) != resp->swap_id ||
-	    stamp != get_unaligned_le64(info + 0x18) || stamp <= clock->ticks ||
-	    stamp > now_ticks || now_ticks <= clock->ticks)
+	    stamp != get_unaligned_le64(info + 0x18))
+		return KTIME_MIN;
+
+	if (!clock->ticks || !now_ticks || clock->id != resp->swap_id)
+		return dcp_presented_last_pair(clock, stamp, now);
+	if (stamp <= clock->ticks || stamp > now_ticks || now_ticks <= clock->ticks)
 		return KTIME_MIN;
 
 	dt_ticks = now_ticks - clock->ticks;
@@ -1272,12 +1308,15 @@ static void dcpep_cb_swap_complete(struct apple_dcp *dcp,
 					      resp->swap_info[0] : NULL);
 	}
 	if (!dcp_is_ext26(dcp)) {
-		ktime_t now;
+		ktime_t now, presented;
 		u64 now_ticks = dcp_flip_clock_sample(&now);
 
-		dcp_swap_complete_at(dcp, resp->swap_id, shown, now,
-				     dcp_presented_v27(&dcp->flip_clock, resp,
-						       now, now_ticks));
+		if (now_ticks) {
+			dcp->flip_clock.last_mono = now;
+			dcp->flip_clock.last_ticks = now_ticks;
+		}
+		presented = dcp_presented_v27(&dcp->flip_clock, resp, now, now_ticks);
+		dcp_swap_complete_at(dcp, resp->swap_id, shown, now, presented);
 		return;
 	}
 #endif
