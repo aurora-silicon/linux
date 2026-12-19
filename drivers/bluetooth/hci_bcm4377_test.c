@@ -8,6 +8,7 @@
 #include <linux/delay.h>
 #include <linux/kthread.h>
 #include <linux/ktime.h>
+#include <linux/sched/signal.h>
 #include <linux/vmalloc.h>
 
 #define BCM4377_TEST_BAR0_SIZE 0x200
@@ -270,12 +271,27 @@ static int bcm4377_kunit_cfg_write(struct pci_bus *bus, unsigned int devfn,
 				   int where, int size, u32 val)
 {
 	struct bcm4377_kunit_cfg *cfg = bus->sysdata;
+	u32 shift, mask, word;
 
-	if (where < 0 || where + size > sizeof(cfg->regs) || size != 4)
+	if (where < 0 || where + size > sizeof(cfg->regs))
 		return PCIBIOS_BAD_REGISTER_NUMBER;
 	if (cfg->absent)
 		return PCIBIOS_SUCCESSFUL;
-	cfg->regs[where / 4] = val;
+	if (size == 4) {
+		cfg->regs[where / 4] = val;
+		return PCIBIOS_SUCCESSFUL;
+	}
+	if (size == 2 && !(where & 1)) {
+		shift = (where & 2) * 8;
+		mask = 0xffffU << shift;
+	} else if (size == 1) {
+		shift = (where & 3) * 8;
+		mask = 0xffU << shift;
+	} else {
+		return PCIBIOS_BAD_REGISTER_NUMBER;
+	}
+	word = cfg->regs[where / 4];
+	cfg->regs[where / 4] = (word & ~mask) | ((val << shift) & mask);
 	return PCIBIOS_SUCCESSFUL;
 }
 
@@ -1205,6 +1221,223 @@ static void bcm4377_hci_close_needs_reset_locks_rings_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, bcm4377->hci_acl_ack_ring.enabled);
 }
 
+struct bcm4377_signal_wait_ctx {
+	struct bcm4377_data *bcm4377;
+	struct completion started;
+	struct completion finished;
+	unsigned long timeout;
+	int ret;
+	bool rti;
+	u32 state;
+};
+
+static int bcm4377_signal_wait_fn(void *data)
+{
+	struct bcm4377_signal_wait_ctx *ctx = data;
+
+	allow_signal(SIGINT);
+	send_sig(SIGINT, current, 1);
+	complete(&ctx->started);
+	ctx->ret = bcm4377_wait_for_state(ctx->bcm4377, ctx->rti, ctx->state,
+					  ctx->timeout);
+	complete(&ctx->finished);
+	return 0;
+}
+
+/*
+ * Firmware boot and RTI handshakes run with DMA live and no caller handles
+ * -ERESTARTSYS: a pending signal must neither abort bcm4377_wait_for_state()
+ * nor turn a real timeout into -ERESTARTSYS.
+ */
+static void bcm4377_wait_for_state_ignores_signal_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_signal_wait_ctx *wctx;
+	struct task_struct *task;
+
+	wctx = kunit_kzalloc(test, sizeof(*wctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wctx);
+
+	init_waitqueue_head(&bcm4377->event);
+	WRITE_ONCE(bcm4377->bootstage, 0);
+
+	wctx->bcm4377 = bcm4377;
+	wctx->rti = false;
+	wctx->state = 2;
+	wctx->timeout = msecs_to_jiffies(500);
+	wctx->ret = -EINVAL;
+	init_completion(&wctx->started);
+	init_completion(&wctx->finished);
+
+	task = kthread_create(bcm4377_signal_wait_fn, wctx, "bcm4377-kunit-sigwait");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	get_task_struct(task);
+	wake_up_process(task);
+
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wctx->started, HZ), 0UL);
+	msleep(20);
+	KUNIT_EXPECT_FALSE(test, completion_done(&wctx->finished));
+	WRITE_ONCE(bcm4377->bootstage, 2);
+	wake_up_all(&bcm4377->event);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wctx->finished, HZ), 0UL);
+	kthread_stop_put(task);
+	KUNIT_EXPECT_EQ(test, wctx->ret, 0);
+
+	/* Without a state transition, a pending signal still reports -ETIMEDOUT. */
+	WRITE_ONCE(bcm4377->bootstage, 0);
+	wctx->timeout = msecs_to_jiffies(30);
+	wctx->ret = -EINVAL;
+	reinit_completion(&wctx->started);
+	reinit_completion(&wctx->finished);
+
+	task = kthread_create(bcm4377_signal_wait_fn, wctx, "bcm4377-kunit-sigto");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	get_task_struct(task);
+	wake_up_process(task);
+
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wctx->started, HZ), 0UL);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wctx->finished, HZ), 0UL);
+	kthread_stop_put(task);
+	KUNIT_EXPECT_EQ(test, wctx->ret, -ETIMEDOUT);
+}
+
+struct bcm4377_signal_enqueue_ctx {
+	struct bcm4377_data *bcm4377;
+	struct bcm4377_transfer_ring *ring;
+	struct completion started;
+	struct completion finished;
+	int ret;
+};
+
+static int bcm4377_signal_enqueue_fn(void *data)
+{
+	struct bcm4377_signal_enqueue_ctx *ctx = data;
+	u8 payload[8] = { 0x11, 0x22, 0x33, 0x44 };
+
+	allow_signal(SIGINT);
+	send_sig(SIGINT, current, 1);
+	complete(&ctx->started);
+	ctx->ret = bcm4377_enqueue(ctx->bcm4377, ctx->ring, payload,
+				   sizeof(payload), true);
+	complete(&ctx->finished);
+	return 0;
+}
+
+/*
+ * Synchronous control-ring sends in bcm4377_enqueue() must complete or time out
+ * with -ETIMEDOUT even when the calling task has a pending signal.
+ */
+static void bcm4377_enqueue_wait_ignores_signal_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_transfer_ring *ring = &bcm4377->control_h2d_ring;
+	const size_t slot = sizeof(struct bcm4377_xfer_ring_entry) + 16;
+	struct bcm4377_signal_enqueue_ctx *ectx;
+	struct task_struct *task;
+	unsigned long flags, deadline;
+	bool armed = false;
+
+	ectx = kunit_kzalloc(test, sizeof(*ectx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ectx);
+
+	ring->ring_id = BCM4377_XFER_RING_CONTROL;
+	ring->n_entries = 4;
+	ring->payload_size = 16;
+	ring->sync = true;
+	ring->allow_wait = true;
+	spin_lock_init(&ring->lock);
+	ring->ring = kunit_kzalloc(test, ring->n_entries * slot, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ring->ring);
+	ring->events = kunit_kcalloc(test, ring->n_entries, sizeof(*ring->events),
+				     GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ring->events);
+	bitmap_zero(ring->msgids, ring->n_entries);
+
+	ectx->bcm4377 = bcm4377;
+	ectx->ring = ring;
+	ectx->ret = -EINVAL;
+	init_completion(&ectx->started);
+	init_completion(&ectx->finished);
+
+	task = kthread_create(bcm4377_signal_enqueue_fn, ectx, "bcm4377-kunit-enqsig");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	get_task_struct(task);
+	wake_up_process(task);
+
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ectx->started, HZ), 0UL);
+
+	deadline = jiffies + HZ;
+	while (time_before(jiffies, deadline)) {
+		spin_lock_irqsave(&ring->lock, flags);
+		armed = !!ring->events[0];
+		spin_unlock_irqrestore(&ring->lock, flags);
+		if (armed)
+			break;
+		usleep_range(1000, 2000);
+	}
+	KUNIT_EXPECT_TRUE(test, armed);
+	msleep(20);
+	KUNIT_EXPECT_FALSE(test, completion_done(&ectx->finished));
+
+	spin_lock_irqsave(&ring->lock, flags);
+	if (ring->events[0])
+		complete(ring->events[0]);
+	spin_unlock_irqrestore(&ring->lock, flags);
+
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ectx->finished, HZ), 0UL);
+	kthread_stop_put(task);
+	KUNIT_EXPECT_EQ(test, ectx->ret, 0);
+	KUNIT_EXPECT_NULL(test, ring->events[0]);
+
+	/* Without an ACK completion, a pending signal still yields -ETIMEDOUT. */
+	ectx->ret = -EINVAL;
+	reinit_completion(&ectx->started);
+	reinit_completion(&ectx->finished);
+
+	task = kthread_create(bcm4377_signal_enqueue_fn, ectx, "bcm4377-kunit-enqto");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	get_task_struct(task);
+	wake_up_process(task);
+
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ectx->started, HZ), 0UL);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ectx->finished,
+							  BCM4377_TIMEOUT + HZ), 0UL);
+	kthread_stop_put(task);
+	KUNIT_EXPECT_EQ(test, ectx->ret, -ETIMEDOUT);
+	KUNIT_EXPECT_NULL(test, ring->events[1]);
+}
+
+/*
+ * On firmware boot failure, low-window controllers must drop PCI bus mastering
+ * before freeing the coherent firmware buffer, while shared high-window radios
+ * preserve their PCI command state.
+ */
+static void bcm4377_stop_boot_dma_clears_master_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_kunit_cfg *cfg = bcm4377_test_attach_pci(test, bcm4377);
+
+	bcm4377->dma_window_base = 0;
+	ctx->pdev->is_busmaster = 1;
+	cfg->regs[PCI_COMMAND / 4] = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
+
+	bcm4377_stop_boot_dma(bcm4377);
+	KUNIT_EXPECT_EQ(test, cfg->regs[PCI_COMMAND / 4] & PCI_COMMAND_MASTER, 0U);
+	KUNIT_EXPECT_NE(test, cfg->regs[PCI_COMMAND / 4] & PCI_COMMAND_MEMORY, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->pdev->is_busmaster);
+
+	bcm4377->dma_window_base = 1ULL << 40;
+	ctx->pdev->is_busmaster = 1;
+	cfg->regs[PCI_COMMAND / 4] = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
+
+	bcm4377_stop_boot_dma(bcm4377);
+	KUNIT_EXPECT_NE(test, cfg->regs[PCI_COMMAND / 4] & PCI_COMMAND_MASTER, 0U);
+	KUNIT_EXPECT_TRUE(test, ctx->pdev->is_busmaster);
+}
+
 static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_enqueue_uses_host_head_test),
 	KUNIT_CASE(bcm4377_footer_event_len_test),
@@ -1230,6 +1463,9 @@ static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_resume_recovery_unblock_and_sleep_finish_test),
 	KUNIT_CASE(bcm4377_create_transfer_ring_resets_msgids_test),
 	KUNIT_CASE(bcm4377_hci_close_needs_reset_locks_rings_test),
+	KUNIT_CASE(bcm4377_wait_for_state_ignores_signal_test),
+	KUNIT_CASE(bcm4377_enqueue_wait_ignores_signal_test),
+	KUNIT_CASE(bcm4377_stop_boot_dma_clears_master_test),
 	{}
 };
 
