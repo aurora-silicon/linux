@@ -947,6 +947,13 @@ struct apple_dart_domain {
 	 * (apple_dart_retire_check()).
 	 */
 	bool retire_failed;
+	/*
+	 * The table is exactly as wide as the walk of a locked three-level
+	 * stream on a wider DART. The hardware does not translate the IOVA
+	 * bits above @mask, so the DMA window and the boot loader's reserved
+	 * regions may differ in them (apple_dart_iova_to_dva()).
+	 */
+	bool high_bits_ignored;
 	u64 mask;
 	dma_addr_t dma_offset;
 	struct mutex init_lock;
@@ -3660,8 +3667,16 @@ static int apple_dart_iova_to_dva(const struct apple_dart_domain *dart_domain,
 
 	if (check_add_overflow(iova, (u64)dart_domain->dma_offset, &addr))
 		return -ERANGE;
-	if (dart_domain->domain.type == IOMMU_DOMAIN_DMA ||
-	    dart_domain->domain.type == IOMMU_DOMAIN_DMA_FQ) {
+	/*
+	 * A table narrower than the hardware walk must not alias an IOVA from
+	 * outside the DMA window. Where the walk itself stops at the table
+	 * width the window is only an alias of the table, and the boot loader
+	 * describes its reserved regions by the low bits alone (the T602x
+	 * display DARTs: window at 1 TiB, regions below 64 GiB).
+	 */
+	if (!dart_domain->high_bits_ignored &&
+	    (dart_domain->domain.type == IOMMU_DOMAIN_DMA ||
+	     dart_domain->domain.type == IOMMU_DOMAIN_DMA_FQ)) {
 		/*
 		 * Validate only upper bits that the DART hardware translates
 		 * (within dart->ias) yet a narrowed page table omits. Bits
@@ -4186,6 +4201,7 @@ static int __apple_dart_finalize_domain(struct apple_dart_domain *dart_domain,
 	dma_addr_t dma_min = cfg->dma_min;
 	dma_addr_t dma_max = cfg->dma_max;
 	u64 translated_max;
+	bool high_bits_ignored = false;
 	u32 ias;
 	int ret = 0;
 	int i, j;
@@ -4305,6 +4321,7 @@ static int __apple_dart_finalize_domain(struct apple_dart_domain *dart_domain,
 			} else if (ias > 36) {
 				dev_dbg(dart->dev, "Limited to ias=36 due to lock\n");
 				pgtbl_cfg.ias = 36;
+				high_bits_ignored = true;
 				if (dma_min == 0 && dma_max == DMA_BIT_MASK(dart->ias)) {
 					dma_max = DMA_BIT_MASK(pgtbl_cfg.ias);
 				} else if ((dma_min ^ dma_max) & ~DMA_BIT_MASK(36)) {
@@ -4325,6 +4342,7 @@ static int __apple_dart_finalize_domain(struct apple_dart_domain *dart_domain,
 	}
 
 	dart_domain->mask = DMA_BIT_MASK(pgtbl_cfg.ias);
+	dart_domain->high_bits_ignored = high_bits_ignored;
 	dart_domain->domain.pgsize_bitmap = pgtbl_cfg.pgsize_bitmap;
 	dart_domain->domain.geometry.aperture_start = dma_min;
 	dart_domain->domain.geometry.aperture_end = dma_max;
