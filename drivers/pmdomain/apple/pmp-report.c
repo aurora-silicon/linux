@@ -2411,6 +2411,9 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t600x = {
  */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t602x = {
 	PMP_PTD_OFFSETS(0x200, 0x208),
+	.update = PMP_FLOOR_UPDATE_BASE,
+	.dvfs_first = 0x210,
+	.dvfs_count = 0x30,
 	.floor_ordered_slots = true,
 	.floor_all_clients = true,
 };

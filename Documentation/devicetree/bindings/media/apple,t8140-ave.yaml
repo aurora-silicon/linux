@@ -96,6 +96,15 @@ allOf:
         minItems: 1
         maxItems: 6
 
+      apple,pmp-perf-domain:
+        $ref: /schemas/types.yaml#/definitions/phandle
+        description: |
+          Optional PMP report entry for the encoder's SOC performance request.
+          The bootloader enables the entry and substitutes it for the perf
+          power domain only after deriving its request from the machine's
+          Apple Device Tree. The report entry retains the original perf domain
+          as a parent. Without the handoff, the original perf domain is used.
+
       power-domain-names:
         oneOf:
           - minItems: 5
