@@ -80,6 +80,7 @@ struct aurora_pm_ctx {
 	struct device *dev;
 	int count;
 	bool is_classic;
+	bool rpm_adopted;
 	bool rpm_enabled;
 	bool rpm_active;
 	struct device *pds[AURORA_MAX_PDS];
@@ -87,6 +88,36 @@ struct aurora_pm_ctx {
 	struct device_node *pmp_report_np;
 	bool pmp_report_active;
 };
+
+static int aurora_sleep_resolve_domains(struct device_node *gpu,
+					struct device_node **ps_out,
+					struct device_node **req_out);
+
+#define AURORA_PS_AUTO_ENABLE	BIT(28)
+#define AURORA_PS_AUTO		GENMASK(27, 24)
+#define AURORA_PS_MIN		GENMASK(19, 16)
+#define AURORA_PS_BUSY		BIT(11)
+#define AURORA_PS_FLAGS		GENMASK(9, 8)
+#define AURORA_PS_ACTUAL	GENMASK(7, 4)
+#define AURORA_PS_TARGET	GENMASK(3, 0)
+#define AURORA_PS_ACTIVE	0xf
+
+/* An auto-idled or active PMGR domain can answer SGX accesses without a forced raise. */
+static bool aurora_pm_ps_live(u32 word)
+{
+	return !(word & AURORA_PS_BUSY) &&
+	       FIELD_GET(AURORA_PS_TARGET, word) == AURORA_PS_ACTIVE &&
+	       (FIELD_GET(AURORA_PS_ACTUAL, word) == AURORA_PS_ACTIVE ||
+		(word & AURORA_PS_AUTO_ENABLE));
+}
+
+/* Only a deliberately lowered (zeroed) domain may be raised by probe. */
+static bool aurora_pm_ps_unexpected_off(u32 word)
+{
+	return !aurora_pm_ps_live(word) &&
+	       (word & (AURORA_PS_BUSY | AURORA_PS_TARGET |
+			AURORA_PS_ACTUAL | AURORA_PS_AUTO_ENABLE));
+}
 
 struct aurora_pm_ctx *aurora_shim_pm_attach(struct device *dev,
 					    bool is_classic, bool prepare_pmp);
@@ -351,10 +382,68 @@ void aurora_shim_vma_revoke(struct drm_gem_object *obj, struct drm_file *file)
 		drm_vma_node_revoke(&obj->vma_node, file);
 }
 
+/*
+ * Mirror drm/asahi's G17 probe power handoff (asahi_g17_power_for_probe):
+ * unwrap a single PMP report entry to its PMGR power-state node, inspect the
+ * live hardware word, record the bootloader handoff via apple_pmgr_ps_handoff(),
+ * and adopt an already-live domain without forcing pm_runtime_resume_and_get().
+ *
+ * Returns 1 to adopt live bootloader power state, 0 to fall through to runtime
+ * PM raise (cleanly lowered domain or non-PMGR power topology), or a negative
+ * errno (e.g. -EIO if a non-live domain carries unexpected bits).
+ */
+static int aurora_probe_adopt_live_power(struct device *dev)
+{
+	struct device_node *ps_np = NULL;
+	struct regmap *regmap;
+	u32 offset, word, saved;
+	bool live;
+	int ret;
+
+	if (!dev || !dev->of_node)
+		return 0;
+
+	ret = aurora_sleep_resolve_domains(dev->of_node, &ps_np, NULL);
+	if (ret)
+		return 0;
+
+	ret = of_property_read_u32(ps_np, "reg", &offset);
+	if (ret) {
+		of_node_put(ps_np);
+		return 0;
+	}
+	regmap = ps_np->parent ? syscon_node_to_regmap(ps_np->parent) : ERR_PTR(-EINVAL);
+	if (IS_ERR(regmap)) {
+		of_node_put(ps_np);
+		return 0;
+	}
+
+	ret = regmap_read(regmap, offset, &word);
+	if (ret) {
+		of_node_put(ps_np);
+		return ret;
+	}
+
+	dev_info(dev, "Aurora GPU domain at probe: %#x\n", word);
+	live = aurora_pm_ps_live(word);
+	if (aurora_pm_ps_unexpected_off(word)) {
+		of_node_put(ps_np);
+		return -EIO;
+	}
+
+	ret = apple_pmgr_ps_handoff(ps_np, live ? word : 0, &saved);
+	of_node_put(ps_np);
+	if (ret)
+		return dev_err_probe(dev, ret, "GPU power handoff unavailable\n");
+
+	return live ? 1 : 0;
+}
+
 struct aurora_pm_ctx *aurora_shim_pm_attach(struct device *dev,
 					    bool is_classic, bool prepare_pmp)
 {
 	struct aurora_pm_ctx *ctx;
+	bool adopt_live = is_classic;
 	int i, n, ret;
 
 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
@@ -388,12 +477,20 @@ struct aurora_pm_ctx *aurora_shim_pm_attach(struct device *dev,
 		}
 	}
 
+	if (dev && !is_classic && n == 1) {
+		ret = aurora_probe_adopt_live_power(dev);
+		if (ret < 0)
+			goto err;
+		adopt_live = ret > 0;
+	}
+
 	if (dev) {
-		if (is_classic) {
-			/* Match G15/G16 active-hold sequence on Classic 27.2 */
+		if (adopt_live) {
+			/* Adopt already-live bootloader power state without forcing a raise */
 			pm_runtime_get_noresume(dev);
 			pm_runtime_set_active(dev);
 			pm_runtime_enable(dev);
+			ctx->rpm_adopted = true;
 			ctx->rpm_enabled = true;
 			ctx->rpm_active = true;
 		} else {
@@ -472,7 +569,7 @@ void aurora_shim_pm_detach(struct aurora_pm_ctx *ctx)
 		ctx->rpm_enabled = false;
 		if (ctx->rpm_active) {
 			ctx->rpm_active = false;
-			if (ctx->is_classic)
+			if (ctx->rpm_adopted)
 				pm_runtime_put_noidle(ctx->dev);
 			else
 				pm_runtime_put_sync(ctx->dev);
@@ -4402,14 +4499,6 @@ void *aurora_shim_memcg_active(void)
 
 /* Stage A deep-sleep-assisted controlled warm restart (J773g and J700). */
 
-#define AURORA_PS_AUTO_ENABLE	BIT(28)
-#define AURORA_PS_AUTO		GENMASK(27, 24)
-#define AURORA_PS_MIN		GENMASK(19, 16)
-#define AURORA_PS_BUSY		BIT(11)
-#define AURORA_PS_FLAGS		GENMASK(9, 8)
-#define AURORA_PS_ACTUAL	GENMASK(7, 4)
-#define AURORA_PS_TARGET	GENMASK(3, 0)
-#define AURORA_PS_ACTIVE	0xf
 #define AURORA_PS_POLL_US	100
 #define AURORA_PS_BUSY_SETTLE_US 1000
 #define AURORA_PS_TIMEOUT_US	50000
@@ -4997,10 +5086,34 @@ static void aurora_sleep_readback_guard_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, aurora_sleep_ps_lowered(0x0f002100, false));
 }
 
+static void aurora_pm_probe_live_test(struct kunit *test)
+{
+	/* Active domain (target=0xf, actual=0xf) and auto-idled domain (target=0xf, auto=1). */
+	KUNIT_EXPECT_TRUE(test, aurora_pm_ps_live(0x000000ff));
+	KUNIT_EXPECT_FALSE(test, aurora_pm_ps_unexpected_off(0x000000ff));
+	KUNIT_EXPECT_TRUE(test, aurora_pm_ps_live(AURORA_PS_AUTO_ENABLE | 0x0004004f));
+	KUNIT_EXPECT_FALSE(test, aurora_pm_ps_unexpected_off(AURORA_PS_AUTO_ENABLE | 0x0004004f));
+
+	/* Cleanly lowered domain (all four state fields zero) may be raised by probe. */
+	KUNIT_EXPECT_FALSE(test, aurora_pm_ps_live(0));
+	KUNIT_EXPECT_FALSE(test, aurora_pm_ps_unexpected_off(0));
+	KUNIT_EXPECT_FALSE(test, aurora_pm_ps_live(0x00040000));
+	KUNIT_EXPECT_FALSE(test, aurora_pm_ps_unexpected_off(0x00040000));
+
+	/* Unexpected non-live states (busy, target!=0xf with auto, or actual!=0xf without auto). */
+	KUNIT_EXPECT_FALSE(test, aurora_pm_ps_live(AURORA_PS_BUSY | 0xff));
+	KUNIT_EXPECT_TRUE(test, aurora_pm_ps_unexpected_off(AURORA_PS_BUSY | 0xff));
+	KUNIT_EXPECT_FALSE(test, aurora_pm_ps_live(0x0000004f));
+	KUNIT_EXPECT_TRUE(test, aurora_pm_ps_unexpected_off(0x0000004f));
+	KUNIT_EXPECT_FALSE(test, aurora_pm_ps_live(AURORA_PS_AUTO_ENABLE | 0x44));
+	KUNIT_EXPECT_TRUE(test, aurora_pm_ps_unexpected_off(AURORA_PS_AUTO_ENABLE | 0x44));
+}
+
 static struct kunit_case aurora_sleep_cases[] = {
 	KUNIT_CASE(aurora_sleep_topology_test),
 	KUNIT_CASE(aurora_sleep_commit_error_test),
 	KUNIT_CASE(aurora_sleep_readback_guard_test),
+	KUNIT_CASE(aurora_pm_probe_live_test),
 	{}
 };
 
