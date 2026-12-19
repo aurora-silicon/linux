@@ -12493,6 +12493,23 @@ mod tests {
     }
 
     #[test]
+    fn test_g17p_render_pool_give_back() {
+        use queue::{g17p_render_pool_pressure_pick, g17p_wide_render_pools};
+        /* Only the four-cluster 26B123 part places wide render pools in the shared window. */
+        let t6041 = ok!(chip::lookup_by_id(0x6041));
+        eqs!(
+            g17p_wide_render_pools(t6041, 4) => true,
+            g17p_wide_render_pools(t6041, 2) => false
+        );
+        /* Pressure gives back the least recently used pool first, one per placement retry. */
+        eqs!(
+            g17p_render_pool_pressure_pick([(30u64, 'a'), (10, 'b'), (20, 'c')]) => Some('b'),
+            g17p_render_pool_pressure_pick([(5u64, 'a')]) => Some('a'),
+            g17p_render_pool_pressure_pick(core::iter::empty::<(u64, char)>()) => None
+        );
+    }
+
+    #[test]
     fn test_t6041_m4max_v26b123_and_4cluster_features() {
         let spec = ok!(chip::lookup_by_id(0x6041));
         eqs!(
