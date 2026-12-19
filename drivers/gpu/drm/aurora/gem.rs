@@ -6,6 +6,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel::bindings;
 use kernel::drm::gem::{self, shmem, BaseObject, IntoGEMObject};
+use kernel::mm::{Mm, RssCounter};
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
 use kernel::sync::Arc;
@@ -23,16 +24,31 @@ pub(crate) struct FileMem {
     /// Objects without a revocable private shmem mapping.
     unreclaimable: AtomicU64,
     memcg: shim::MemCgroup,
+    /// Opening process address space for OOM killer `MM_SHMEMPAGES` attribution.
+    mm: Option<ARef<Mm>>,
 }
 
 impl FileMem {
-    /// For a file the current task opens: its memory cgroup.
+    /// For a file the current task opens: its memory cgroup and mm.
     pub(crate) fn new() -> Self {
+        let mm = kernel::current!().mm().map(|mm| ARef::from(&**mm));
         Self {
             total: AtomicU64::new(0),
             resident: AtomicU64::new(0),
             unreclaimable: AtomicU64::new(0),
             memcg: shim::MemCgroup::current(),
+            mm,
+        }
+    }
+
+    #[cfg(all(CONFIG_DRM_AURORA_KUNIT_TEST = "y", not(MODULE)))]
+    pub(crate) fn with_mm(mm: Option<ARef<Mm>>) -> Self {
+        Self {
+            total: AtomicU64::new(0),
+            resident: AtomicU64::new(0),
+            unreclaimable: AtomicU64::new(0),
+            memcg: shim::MemCgroup::current(),
+            mm,
         }
     }
 
@@ -69,8 +85,10 @@ const OS_RESERVE_DIVISOR: u64 = 8;
 /// Protect 1/16 of the fixed client allowance (1/32 of RAM) for other
 /// files, including the compositor. Keep that much available on large grows.
 const CLIENT_RESERVE_DIVISOR: u64 = 16;
-/// Exclude small objects from the headroom check and idle victim selection.
+/// Exclude small objects from the headroom check.
 pub(crate) const LARGE_BO_BYTES: usize = 1 << 20;
+/// Minimum private object size eligible for idle reclaim and OS shrinker scans.
+pub(crate) const SHRINK_BO_BYTES: usize = 256 << 10;
 /// Limit direct reclaim for bulk allocations and their eventual restores.
 const BOUNDED_RECLAIM_BYTES: usize = 256 << 20;
 /// Rate-limit walks of other clients during allocation bursts.
@@ -222,6 +240,11 @@ impl Ledger {
         self.fixed_used().saturating_add(self.held.load(Ordering::Relaxed))
     }
 
+    /// Resident private shmem bytes currently held across all VMs.
+    pub(crate) fn held_bytes(&self) -> u64 {
+        self.held.load(Ordering::Relaxed)
+    }
+
     /// Preserve the fixed pin budget's 1/8 margin for kernel growth. Private
     /// backing competes for the aggregate budget. Other clients can still
     /// grow their tile buffers when one file reaches its private ceiling.
@@ -267,6 +290,21 @@ pub(crate) struct MemReservation {
     /// The file a user object counts for.
     file: Option<Arc<FileMem>>,
     resident: AtomicU64,
+    /// Whether `pages_changed` tracks this reservation's resident pages in `MM_SHMEMPAGES`.
+    rss_tracked: bool,
+}
+
+fn update_rss(mm: Option<&Mm>, old_bytes: u64, new_bytes: u64) {
+    let Some(mm) = mm else { return };
+    let old_pages = old_bytes / PAGE_SIZE as u64;
+    let new_pages = new_bytes / PAGE_SIZE as u64;
+    if new_pages > old_pages {
+        let delta = isize::try_from(new_pages - old_pages).unwrap_or(isize::MAX);
+        mm.add_rss_counter(RssCounter::Shmem, delta);
+    } else if old_pages > new_pages {
+        let delta = isize::try_from(old_pages - new_pages).unwrap_or(isize::MAX);
+        mm.add_rss_counter(RssCounter::Shmem, -delta);
+    }
 }
 
 impl MemReservation {
@@ -279,23 +317,32 @@ impl MemReservation {
             ledger: None,
             file: None,
             resident: AtomicU64::new(0),
+            rss_tracked: false,
         }
     }
 
     /// Count this BO's pages as resident in its file's tally, once.
     fn note_resident(&self) {
         if let (Charge::User, Some(file)) = (self.charge, self.file.as_ref()) {
-            if self.resident.swap(self.bytes, Ordering::Relaxed) == 0 {
+            if !self.rss_tracked && self.resident.swap(self.bytes, Ordering::Relaxed) == 0 {
                 file.resident.fetch_add(self.bytes, Ordering::Relaxed);
             }
         }
     }
 
-    /// A user object of `bytes` that `file` creates, a GEM object or a userptr, admitted as stock
-    /// admits an object of a VM without idle reclaim (`Ledger::admit`, `reserve`,
-    /// memacct.rs:382-461): within the file's limit on its user objects, then within the device's
-    /// on all user objects; else ENOMEM, with nothing taken.
+    /// A user shmem object of `bytes` that `file` creates, admitted within the file's and
+    /// device's fixed limits; `pages_changed()` tracks its actual resident pages and
+    /// `MM_SHMEMPAGES` OOM attribution.
     pub(crate) fn user(ledger: &Arc<Ledger>, bytes: u64, file: &Arc<FileMem>) -> Result<Self> {
+        Self::user_with_rss(ledger, bytes, file, true)
+    }
+
+    fn user_with_rss(
+        ledger: &Arc<Ledger>,
+        bytes: u64,
+        file: &Arc<FileMem>,
+        rss_tracked: bool,
+    ) -> Result<Self> {
         if !try_add_within(&file.unreclaimable, bytes, ledger.client_limit, 0) {
             return Err(ENOMEM);
         }
@@ -314,6 +361,7 @@ impl MemReservation {
             ledger: Some(ledger.clone()),
             file: Some(file.clone()),
             resident: AtomicU64::new(0),
+            rss_tracked,
         })
     }
 
@@ -330,20 +378,43 @@ impl MemReservation {
             ledger: Some(ledger.clone()),
             file: Some(file.clone()),
             resident: AtomicU64::new(0),
+            rss_tracked: true,
         })
     }
 
     /// Called under the shmem reservation for both SG backing and individual CPU faults.
     pub(crate) fn update_held(&self, bytes: u64) {
-        let (Charge::Private(_), Some(l), Some(f)) =
-            (self.charge, self.ledger.as_ref(), self.file.as_ref()) else { return };
-        let old = self.resident.swap(bytes, Ordering::Relaxed);
-        for counter in [&l.held, &f.resident] {
-            if bytes > old {
-                counter.fetch_add(bytes - old, Ordering::Relaxed);
-            } else if bytes < old {
-                sub(counter, old - bytes);
+        let bytes = bytes.min(self.bytes);
+        match (self.charge, self.ledger.as_ref(), self.file.as_ref()) {
+            (Charge::Private(_), Some(l), Some(f)) => {
+                let old = self.resident.swap(bytes, Ordering::AcqRel);
+                if bytes == old {
+                    return;
+                }
+                for counter in [&l.held, &f.resident] {
+                    if bytes > old {
+                        counter.fetch_add(bytes - old, Ordering::Relaxed);
+                    } else {
+                        sub(counter, old - bytes);
+                    }
+                }
+                if self.rss_tracked {
+                    update_rss(f.mm.as_deref(), old, bytes);
+                }
             }
+            (Charge::User, _, Some(f)) if self.rss_tracked => {
+                let old = self.resident.swap(bytes, Ordering::AcqRel);
+                if bytes == old {
+                    return;
+                }
+                if bytes > old {
+                    f.resident.fetch_add(bytes - old, Ordering::Relaxed);
+                } else {
+                    sub(&f.resident, old - bytes);
+                }
+                update_rss(f.mm.as_deref(), old, bytes);
+            }
+            _ => {}
         }
     }
 
@@ -353,7 +424,7 @@ impl MemReservation {
         bytes: u64,
         file: &Arc<FileMem>,
     ) -> Result<Self> {
-        let res = Self::user(ledger, bytes, file)?;
+        let res = Self::user_with_rss(ledger, bytes, file, false)?;
         res.note_resident();
         Ok(res)
     }
@@ -368,6 +439,7 @@ impl MemReservation {
             ledger: Some(ledger.clone()),
             file: None,
             resident: AtomicU64::new(0),
+            rss_tracked: false,
         }
     }
 }
@@ -388,12 +460,15 @@ impl Drop for MemReservation {
                 }
             }
             Charge::User => {
+                if self.rss_tracked {
+                    self.update_held(0);
+                }
                 sub(&ledger.committed, self.bytes);
                 sub(&ledger.user, self.bytes);
                 if let Some(file) = self.file.as_ref() {
                     sub(&file.unreclaimable, self.bytes);
                     sub(&file.total, self.bytes);
-                    if *self.resident.get_mut() != 0 {
+                    if !self.rss_tracked && *self.resident.get_mut() != 0 {
                         sub(&file.resident, self.bytes);
                     }
                 }
@@ -452,7 +527,8 @@ impl gem::DriverObject for AuroraGemData {
     }
 
     fn pages_changed(obj: &AuroraBo, resident: usize) {
-        obj.reservation.update_held((resident * PAGE_SIZE) as u64);
+        let bytes = resident.saturating_mul(PAGE_SIZE);
+        obj.reservation.update_held(u64::try_from(bytes).unwrap_or(u64::MAX));
     }
 
     /// Objects the DRM core allocates for the driver, dma-bufs imported from other devices,
@@ -520,15 +596,44 @@ impl AuroraGemData {
         self.reservation.charge == Charge::Private(uid)
             && self.reservation.resident.load(Ordering::Relaxed) != 0
     }
+
+    pub(crate) fn resident_bytes(&self) -> u64 {
+        self.reservation.resident.load(Ordering::Relaxed)
+    }
 }
 
-/// The caller has invalidated every GPU alias and excluded new mappings and submissions.
-/// A competing bind may already hold an SG lease. The shmem helper then refuses release.
+/// Non-blocking check that `bo`'s pages can be released (no active SG lease, vmap, or pin).
+/// Avoids displacing GPU PTEs for objects pinned by `TsVmap` or concurrent binds.
+pub(crate) fn idle_releasable(bo: &AuroraBo) -> bool {
+    if bo.reservation.resident.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    // SAFETY: The referenced GEM object owns this reservation for its full lifetime.
+    let resv = unsafe { (*bo.as_raw()).resv };
+    if !shim::dma_resv_trylock(resv) {
+        return false;
+    }
+    // SAFETY: Reservation lock is held above.
+    let ok = bo.reservation.resident.load(Ordering::Relaxed) != 0
+        && unsafe { bo.unleased_pages_releasable_locked() };
+    // SAFETY: Acquired above.
+    unsafe { bindings::dma_resv_unlock(resv) };
+    ok
+}
+
+/// Release idle pages of a private shmem BO after GPU aliases have been invalidated.
+/// Uses `trylock` so shrinker direct-reclaim callers never invert against a held `dma_resv`.
+///
+/// # Safety
+///
+/// The caller must have invalidated every GPU alias of `bo` and excluded concurrent GPU
+/// submissions and new mappings while releasing its pages.
 pub(crate) unsafe fn release_idle(bo: &AuroraBo) -> u64 {
     // SAFETY: The referenced GEM object owns this reservation for its full lifetime.
     let resv = unsafe { (*bo.as_raw()).resv };
-    // SAFETY: No other reservation is held. This is a private, unexported object.
-    if unsafe { bindings::dma_resv_lock(resv, core::ptr::null_mut()) } != 0 { return 0; }
+    if !shim::dma_resv_trylock(resv) {
+        return 0;
+    }
     let bytes = bo.reservation.resident.load(Ordering::Relaxed);
     // SAFETY: The VM holds off device access as required above, and we hold the reservation.
     let released = bytes != 0 && unsafe { bo.release_idle_pages_locked() }.is_ok();
@@ -619,9 +724,7 @@ pub(crate) fn create_userptr_bo(
     }
     /* Bounded by the file's and the device's share of RAM, not RLIMIT_MEMLOCK, as stock bounds
      * userptr pins (gem.rs:493-501, file.rs:894-898, 1299-1307): checked before pinning. */
-    let reservation = MemReservation::user(ledger, size, file_mem)?;
-    /* The pin below holds every page. */
-    reservation.note_resident();
+    let reservation = MemReservation::user_pinned(ledger, size, file_mem)?;
     let readonly = (flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_USERPTR_RO) != 0;
     let pin = UserptrPin::pin(raw_dev, userptr, size, readonly)?;
     AuroraBo::new(

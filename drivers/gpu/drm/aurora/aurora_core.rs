@@ -4033,7 +4033,54 @@ mod tests {
         all_private.update_held(88);
         let kernel = gem::MemReservation::kernel(&ledger, 2);
         checks!(!ledger.pressed(), ledger.growth_fits(1), !ledger.growth_fits(2));
+        eqs!(ledger.held_bytes() => 88);
         drop((kernel, all_private));
+        eqs!(ledger.held_bytes() => 0);
+    }
+
+    #[cfg(not(MODULE))]
+    #[test] fn test_shmem_oom_rss_attribution() {
+        use kernel::mm::{Mm, RssCounter};
+        use kernel::sync::{aref::ARef, Arc};
+        let pg = chip::PAGE_SIZE as u64;
+        // SAFETY: `mm_alloc()` returns a fresh mm with one user count, or NULL.
+        let raw = unsafe { kernel::bindings::mm_alloc() };
+        checks!(!raw.is_null());
+        // SAFETY: `raw` is live until `mmput(raw)` below.
+        let mm = ARef::<Mm>::from(unsafe { Mm::from_raw(raw) });
+        let ledger = ok!(Arc::new(
+            gem::Ledger::new(67 * pg, 50 * pg).with_private_heap(104 * pg),
+            GFP_KERNEL,
+        ));
+        let file = ok!(Arc::new(gem::FileMem::with_mm(Some(mm.clone())), GFP_KERNEL));
+        eqs!(mm.rss_counter(RssCounter::Shmem) => 0);
+
+        let priv_res = ok!(gem::MemReservation::private(&ledger, 4 * pg, &file, 1));
+        priv_res.update_held(4 * pg);
+        eqs!(mm.rss_counter(RssCounter::Shmem) => 4, ledger.held_bytes() => 4 * pg);
+        priv_res.update_held(0);
+        eqs!(mm.rss_counter(RssCounter::Shmem) => 0, ledger.held_bytes() => 0);
+        priv_res.update_held(3 * pg);
+        eqs!(mm.rss_counter(RssCounter::Shmem) => 3);
+        drop(priv_res);
+        eqs!(mm.rss_counter(RssCounter::Shmem) => 0, ledger.held_bytes() => 0);
+
+        let user_res = ok!(gem::MemReservation::user(&ledger, 2 * pg, &file));
+        user_res.update_held(2 * pg);
+        eqs!(mm.rss_counter(RssCounter::Shmem) => 2);
+        drop(user_res);
+        eqs!(mm.rss_counter(RssCounter::Shmem) => 0);
+
+        // `user_pinned` (userptr / VM metadata) must not double-count `MM_SHMEMPAGES`.
+        let pinned = ok!(gem::MemReservation::user_pinned(&ledger, 3 * pg, &file));
+        eqs!(mm.rss_counter(RssCounter::Shmem) => 0);
+        drop(pinned);
+        eqs!(mm.rss_counter(RssCounter::Shmem) => 0);
+
+        drop(file);
+        drop(mm);
+        // SAFETY: Drops the initial user count from `mm_alloc()`.
+        unsafe { kernel::bindings::mmput(raw) };
     }
 
     #[test] fn test_private_heap_protocols() {

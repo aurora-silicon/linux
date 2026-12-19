@@ -1529,56 +1529,134 @@ impl Vm {
         Ok(Some(lease))
     }
 
-    /// Revoke one large object per idle VM per scan. Leave scratch PTEs so
-    /// overlapping unmaps cannot free a page table needed on the next kick.
-    pub(crate) fn reclaim_idle(&self, drained: impl FnOnce(u32) -> bool) -> u64 {
+    fn idle_reclaim_eligible(&self, drained: impl FnOnce(u32) -> bool) -> bool {
+        let attached = self.active_queues.load(Ordering::Acquire);
+        // Ignore gaps between adjacent frames or inference submissions.
+        const IDLE_MS: u64 = 250;
+        let elapsed = shim::timer_counter()
+            .saturating_sub(self.last_submit.load(Ordering::Relaxed));
+        elapsed >= shim::timer_freq() * IDLE_MS / 1000
+            && drained(attached)
+            && (!self.spec.is_classic() || classic_render_drained(
+                &self.classic_render_prep, &self.classic_render_pipe, |st| {
+                    st.stamp_slot.in_flight() == 0 && st.fw.is_healthy() && !st.fw.stopped()
+                        && Self::classic_render_idle(st)
+                },
+            ))
+            && !self.is_faulted()
+            && !self.user_released.load(Ordering::Acquire)
+            && !self.quarantined.load(Ordering::Acquire)
+    }
+
+    /// Count reclaimable pages on this VM for the OS shrinker without allocating or blocking.
+    pub(crate) fn reclaim_idle_count(
+        &self,
+        min_bytes: usize,
+        drained: impl FnOnce(u32) -> bool,
+    ) -> u64 {
+        let Some(inner) = self.inner.try_lock() else { return 0 };
+        if !self.idle_reclaim_eligible(drained) {
+            return 0;
+        }
+        let mut seen = [0usize; 64];
+        let mut seen_n = 0usize;
+        let mut bytes = 0u64;
+        for (_, m) in inner.mappings.tree.iter() {
+            let Some(bo) = m._bo.as_ref() else { continue };
+            if bo.size() < min_bytes || !bo.reclaimable(self.uid) {
+                continue;
+            }
+            let ptr = core::ptr::from_ref(&**bo) as usize;
+            if seen[..seen_n].contains(&ptr) {
+                continue;
+            }
+            if seen_n < seen.len() {
+                seen[seen_n] = ptr;
+                seen_n += 1;
+            }
+            bytes = bytes.saturating_add(bo.resident_bytes());
+        }
+        bytes / PAGE_SIZE as u64
+    }
+
+    /// Revoke reclaimable objects on this idle VM until `target` bytes are freed (or bounded
+    /// per-VM cap reached). Leave scratch PTEs so overlapping unmaps cannot free a page table
+    /// needed on the next kick, and pre-check `idle_releasable` so pinned objects (e.g. cached
+    /// `TsVmap` BOs) are never pointlessly displaced.
+    pub(crate) fn reclaim_idle(
+        &self,
+        target: u64,
+        min_bytes: usize,
+        drained: impl FnOnce(u32) -> bool,
+    ) -> u64 {
+        if target == 0 {
+            return 0;
+        }
         let Some(mut inner) = self.inner.try_lock() else { return 0 };
         let Some(newly_closed) = self.residency.close_idle() else { return 0 };
         let abort = || {
             if newly_closed { self.residency.reopen(); }
             0
         };
-        let attached = self.active_queues.load(Ordering::Acquire);
-        // Ignore gaps between adjacent frames or inference submissions.
-        const IDLE_MS: u64 = 250;
-        let elapsed = shim::timer_counter()
-            .saturating_sub(self.last_submit.load(Ordering::Relaxed));
-        if elapsed < shim::timer_freq() * IDLE_MS / 1000
-            || !drained(attached)
-            || (self.spec.is_classic() && !classic_render_drained(
-                &self.classic_render_prep, &self.classic_render_pipe, |st| {
-                    st.stamp_slot.in_flight() == 0 && st.fw.is_healthy() && !st.fw.stopped()
-                        && Self::classic_render_idle(st)
-                },
-            ))
-            || self.is_faulted()
-            || self.user_released.load(Ordering::Acquire)
-            || self.quarantined.load(Ordering::Acquire)
-        {
+        if !self.idle_reclaim_eligible(drained) {
             return abort();
         }
 
         let VmInner { pt, mappings, binding, .. } = &mut *inner;
-        // Prefer a fresh victim over retrying one whose SG lease was busy.
-        // Aliases can be partially restored or rebound between scans.
-        let Some((_, bo)) = mappings.tree.iter().filter_map(|(_, m)| {
-            let bo = m._bo.as_ref()?;
-            (bo.size() >= gem::LARGE_BO_BYTES && bo.reclaimable(self.uid))
-                .then_some((!m.evicted, bo))
-        }).max_by_key(|(fresh, bo)| (*fresh, bo.size())) else {
-            return abort();
-        };
-        let bo = bo.clone();
         let asid = binding.asid();
-        mappings.displace(pt, self.scratch_page_dma,
-            |m| m._bo.as_ref().is_some_and(|b| core::ptr::eq(&**b, &*bo)),
-            || if asid != 0 { self.tlbi_bound(asid); } else { shim::dsb_sy(); },
-        );
-        // SAFETY: No other VM can bind this private object. All aliases have
-        // been invalidated, and the VM lock excludes bind and restoration.
-        let freed = unsafe { gem::release_idle(&bo) };
-        self.ledger.reclaimed.fetch_add(freed, Ordering::Relaxed);
-        freed
+        const MAX_VICTIMS_PER_VM: usize = 64;
+        let mut skipped = [0usize; 8];
+        let mut skipped_n = 0usize;
+        let mut total_freed = 0u64;
+
+        for _ in 0..MAX_VICTIMS_PER_VM {
+            // Prefer a fresh victim over retrying one whose SG lease was busy.
+            // Aliases can be partially restored or rebound between scans.
+            let Some((_, bo)) = mappings.tree.iter().filter_map(|(_, m)| {
+                let bo = m._bo.as_ref()?;
+                let ptr = core::ptr::from_ref(&**bo) as usize;
+                (bo.size() >= min_bytes
+                    && bo.reclaimable(self.uid)
+                    && !skipped[..skipped_n].contains(&ptr))
+                    .then_some((!m.evicted, bo))
+            }).max_by_key(|(fresh, bo)| (*fresh, bo.size())) else {
+                break;
+            };
+            let bo = bo.clone();
+            let ptr = core::ptr::from_ref(&*bo) as usize;
+            if !gem::idle_releasable(&bo) {
+                if skipped_n < skipped.len() {
+                    skipped[skipped_n] = ptr;
+                    skipped_n += 1;
+                    continue;
+                }
+                break;
+            }
+            mappings.displace(pt, self.scratch_page_dma,
+                |m| m._bo.as_ref().is_some_and(|b| core::ptr::eq(&**b, &*bo)),
+                || if asid != 0 { self.tlbi_bound(asid); } else { shim::dsb_sy(); },
+            );
+            // SAFETY: No other VM can bind this private object. All aliases have
+            // been invalidated, and the VM lock excludes bind and restoration.
+            let freed = unsafe { gem::release_idle(&bo) };
+            self.ledger.reclaimed.fetch_add(freed, Ordering::Relaxed);
+            total_freed = total_freed.saturating_add(freed);
+            if freed == 0 {
+                if skipped_n < skipped.len() {
+                    skipped[skipped_n] = ptr;
+                    skipped_n += 1;
+                } else {
+                    break;
+                }
+            }
+            if total_freed >= target {
+                break;
+            }
+        }
+        if total_freed == 0 && newly_closed {
+            self.residency.reopen();
+        }
+        total_freed
     }
 
     pub(crate) fn attach_queue(&self, witnessed: u64, names: u64) -> Result {
