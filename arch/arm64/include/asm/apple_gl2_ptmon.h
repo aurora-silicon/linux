@@ -7,6 +7,7 @@
 #include <linux/apple_gl2_ftpm.h>
 #include <linux/bits.h>
 #include <linux/build_bug.h>
+#include <linux/cpumask.h>
 #include <linux/jump_label.h>
 #include <linux/types.h>
 
@@ -948,7 +949,6 @@ static inline void __ptmon_init apple_gl2_kvm_register_guest_vbars(void)
 #endif
 
 struct spin_table_power_ops;
-struct cpumask;
 
 int apple_gl2_ptmon_set_user_perm(u64 perm);
 int apple_gl2_ptmon_set_cpu_start(unsigned int cpu,
@@ -964,11 +964,12 @@ void apple_gl2_ptmon_release_stopped(void);
 void apple_gl2_ptmon_release_cpus(const struct cpumask *cpus);
 void apple_gl2_ptmon_stop_finished(void);
 bool apple_gl2_ptmon_cpu_tracked_off(unsigned int cpu);
+void apple_gl2_ptmon_parked_mask(struct cpumask *dst);
+int apple_gl2_ptmon_power_off_cpus(const struct cpumask *cpus);
 bool apple_gl2_ptmon_devmem_allowed(phys_addr_t pa);
 bool apple_gl2_ptmon_user_pfn_allowed(phys_addr_t pa);
 #else
 struct spin_table_power_ops;
-struct cpumask;
 
 static __always_inline bool apple_gl2_ptmon_active(void)
 {
@@ -1031,6 +1032,16 @@ static inline void apple_gl2_ptmon_stop_finished(void)
 static inline bool apple_gl2_ptmon_cpu_tracked_off(unsigned int cpu)
 {
 	return false;
+}
+
+static inline void apple_gl2_ptmon_parked_mask(struct cpumask *dst)
+{
+	cpumask_clear(dst);
+}
+
+static inline int apple_gl2_ptmon_power_off_cpus(const struct cpumask *cpus)
+{
+	return -EOPNOTSUPP;
 }
 #endif /* CONFIG_ARM64_APPLE_GL2_PTMON */
 
