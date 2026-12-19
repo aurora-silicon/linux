@@ -4,6 +4,7 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 
+#include "ane_fw_cold.h"
 #include "ane_fw_platform.h"
 #include "ane_h16_boot.h"
 #include "ane_h16_preload.h"
@@ -180,7 +181,9 @@ static void ane_t6030_platform_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, p->peer_spill_dsid, 0xeU);
 	KUNIT_EXPECT_TRUE(test, p->sleep_cold);
 	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 2U);
-	KUNIT_EXPECT_PTR_EQ(test, p->h16_profiles[0].preload, &ane_h16_preload_26b123_t6030);
+	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity,
+			   "H15 T6030 27.2 26B123 (iBoot-filled ranges zeroed)");
+	KUNIT_EXPECT_EQ(test, p->h16_profiles[0].preload->patchbay_start, 0x65e8U);
 	KUNIT_EXPECT_STREQ(test, p->h16_profiles[1].identity, "H15 T6030 27.2 26B123 J516s");
 	KUNIT_EXPECT_TRUE(test, p->require_cold_boot);
 	KUNIT_EXPECT_TRUE(test, ane_fw_preload_ranges_valid(p, phys,
@@ -216,13 +219,16 @@ static void ane_t6031_platform_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, p->power_words[1], 0x5a8U);
 	KUNIT_EXPECT_EQ(test, p->power_words[4], 0x5c0U);
 	KUNIT_EXPECT_TRUE(test, p->sleep_cold);
-	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 1U);
-	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity, "H15 T6031 27.2 26B123");
+	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 2U);
+	KUNIT_EXPECT_EQ(test, p->h16_profiles[0].preload->patchbay_start, 0x65e8U);
+	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity, "H15 T6031 26B123/26B131");
+	KUNIT_EXPECT_STREQ(test, p->h16_profiles[1].identity, "H15 T6031 27.2 26B123");
 	KUNIT_EXPECT_TRUE(test, p->require_cold_boot);
 	KUNIT_EXPECT_TRUE(test, ane_fw_preload_ranges_valid(p, phys,
 							    p->preload_size,
 							    p->preload_dva));
-	KUNIT_EXPECT_EQ(test, ane_fw_platform_preflight(pdev, p), -ENODEV);
+	KUNIT_EXPECT_EQ(test, ane_fw_platform_preflight(pdev, p),
+			ane_fw_raw_boot() ? -EINVAL : -ENODEV);
 	platform_device_put(pdev);
 }
 
@@ -264,8 +270,10 @@ static void ane_t8112_platform_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, p->has_xl);
 	KUNIT_EXPECT_TRUE(test, p->sleep_cold);
 	KUNIT_EXPECT_FALSE(test, p->sleep_warm);
-	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 1U);
-	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity, "H14 T8112 27.2 26B123 J473");
+	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 2U);
+	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity,
+			   "H14 T8112 27.2 26B123 (iBoot-filled ranges zeroed)");
+	KUNIT_EXPECT_STREQ(test, p->h16_profiles[1].identity, "H14 T8112 27.2 26B123 J473");
 	KUNIT_EXPECT_EQ(test, p->h16_profiles[0].preload->text_size, 0xd8000U);
 	KUNIT_EXPECT_EQ(test, p->h16_profiles[0].preload->data_size, 0x614000U);
 	KUNIT_EXPECT_TRUE(test, ane_fw_preload_ranges_valid(p, phys, size, dva));

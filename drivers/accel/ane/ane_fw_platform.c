@@ -283,7 +283,7 @@ const struct ane_fw_platform ane_t6030_platform = {
 };
 
 /*
- * M3 Max (T6031): H15 engine running the macOS 27.2 (26B123) firmware on the
+ * M3 Max (T6031): H15 engine running the macOS 27.2/27.2.1 (26B123/26B131) firmware on the
  * shared H16 backend, with six ADT reg windows (engine, pmgr, aux-0, aux-1,
  * aux-3, aux-4), all five ANE power words in the T6031 PMGR 0x500 block, DART
  * rev 0x0200 (ane_h15_mmio_t8122), and five DAPF records at DART0 + 0x4000
@@ -291,8 +291,8 @@ const struct ane_fw_platform ane_t6030_platform = {
  * program replay across sleep.
  */
 const struct ane_fw_platform ane_t6031_platform = {
-	.h16_profiles = ane_t6031_profiles_26b123,
-	.h16_profile_count = ARRAY_SIZE(ane_t6031_profiles_26b123),
+	.h16_profiles = ane_t6031_profiles_27_2,
+	.h16_profile_count = ARRAY_SIZE(ane_t6031_profiles_27_2),
 	.h16_mmio = ane_h15_mmio_t8122,
 	.h16_mmio_count = ARRAY_SIZE(ane_h15_mmio_t8122),
 	.dart_params = 0x8,
@@ -319,7 +319,7 @@ const struct ane_fw_platform ane_t6031_platform = {
 	.irq_ack = 0x1850000,
 	.power_words = ane_t6031_power_words,
 	.power_count = ARRAY_SIZE(ane_t6031_power_words),
-	.build_name = "27.2 26B123",
+	.build_name = "27.2/27.2.1 26B123/26B131",
 	.preload_dva = { 0x10000000000, 0x100000c8000 },
 	.preload_size = { 0xc8000, 0x2a4000 },
 	.stream_mask = BIT(0),

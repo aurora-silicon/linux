@@ -907,7 +907,30 @@ static const struct ane_h16_preload_rule ane_h15_preload_26b123_t6031 = {
 	},
 };
 
-static const struct ane_h16_profile ane_t6031_profiles_26b123[] __maybe_unused = {
+/* erebus pc5x in 26B123 and 26B131 has the same normalized identity. */
+static const struct ane_h16_preload_rule ane_h15_preload_27_2_t6031 = {
+	.patchbay_start = 0x65e8,
+	.patchbay_end = 0x6829,
+	.text_zero_start = 0xc573a,
+	.text_zero_end = 0xc575a,
+	.zero_start = 0x18830,
+	.zero_end = 0x18de0,
+	.text_size = 0xc8000,
+	.data_size = 0x2a4000,
+	.digest = {
+		0xe7, 0xdd, 0xc5, 0x4c, 0x7b, 0x73, 0xab, 0x8c,
+		0xf9, 0x31, 0x98, 0x63, 0xef, 0xbf, 0xed, 0xce,
+		0x52, 0xc3, 0xee, 0x21, 0xac, 0x86, 0x92, 0x3f,
+		0x06, 0x83, 0xed, 0x3c, 0x14, 0x05, 0xa9, 0xfc,
+	},
+};
+
+static const struct ane_h16_profile ane_t6031_profiles_27_2[] __maybe_unused = {
+	{
+		.identity = "H15 T6031 26B123/26B131",
+		.preload = &ane_h15_preload_27_2_t6031,
+		.build = &ane_h15_build_t8122_26b123,
+	},
 	{
 		.identity = "H15 T6031 27.2 26B123",
 		.preload = &ane_h15_preload_26b123_t6031,

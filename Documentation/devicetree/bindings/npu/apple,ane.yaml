@@ -184,7 +184,7 @@ properties:
         - description: Physical start address, inclusive
         - description: Physical end address, inclusive
     description:
-      Four (five on T6050, T8122 and T8132; four on T8112) DART address protection filter (DAPF)
+      Four (five on T6030, T6031, T6050, T8122 and T8132; four on T8112) DART address protection filter (DAPF)
       ranges, in hardware record order. Each pair contains inclusive 64-bit physical
       bounds, not a base and length. The same records apply to all three ANE DARTs.
       Firmware accesses these registers through identity mappings of the

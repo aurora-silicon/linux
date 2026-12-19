@@ -358,8 +358,8 @@ static void preload_profiles_test(struct kunit *test)
 	preload_profiles_check(test, ane_t8132_profiles, ARRAY_SIZE(ane_t8132_profiles));
 	preload_profiles_check(test, ane_t8132_profiles_26b123,
 			       ARRAY_SIZE(ane_t8132_profiles_26b123));
-	preload_profiles_check(test, ane_t6031_profiles_26b123,
-			       ARRAY_SIZE(ane_t6031_profiles_26b123));
+	preload_profiles_check(test, ane_t6031_profiles_27_2,
+			       ARRAY_SIZE(ane_t6031_profiles_27_2));
 	/* The T8132 builds never share an identity across preload sizes. */
 	for (i = 0; i < ARRAY_SIZE(ane_t8132_profiles_26b123); i++) {
 		KUNIT_EXPECT_FALSE(test, ane_t8132_profiles_26b123[i].require_dart_unlocked);

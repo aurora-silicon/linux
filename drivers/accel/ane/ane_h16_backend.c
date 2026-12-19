@@ -1653,16 +1653,8 @@ static int ane_h16_map(void *ctx)
 		return ret;
 	for (i = 0; i < b->soc->dapf_count; i++) {
 		u64 page = round_down(b->ranges[i][0], SZ_16K);
-		unsigned int j;
-		bool dup = false;
 
-		for (j = 0; j < i; j++) {
-			if (round_down(b->ranges[j][0], SZ_16K) == page) {
-				dup = true;
-				break;
-			}
-		}
-		if (dup)
+		if (ane_h16_dapf_page_seen(b->ranges, i))
 			continue;
 		ret = ane_h16_map_range(h, page, page, SZ_16K,
 					IOMMU_READ | IOMMU_WRITE | IOMMU_MMIO);
@@ -3317,7 +3309,6 @@ static const struct file_operations ane_h16_execute_fops = {
 int ane_h16_backend_probe(struct platform_device *pdev, const struct ane_fw_platform *soc)
 {
 	struct ane_h16_device *h;
-	unsigned int i, j;
 	int ret;
 
 	mutex_lock(&ane_h16_lock);
@@ -3353,16 +3344,9 @@ int ane_h16_backend_probe(struct platform_device *pdev, const struct ane_fw_plat
 					 &h->boot.ranges[0][0], soc->dapf_count * 2);
 	if (ret)
 		goto free;
-	for (i = 0; i < soc->dapf_count; i++) {
-		u64 start = h->boot.ranges[i][0], end = h->boot.ranges[i][1];
-
+	if (!ane_h16_dapf_ranges_valid(h->boot.ranges, soc->dapf_count)) {
 		ret = -EINVAL;
-		if (!start || end < start || round_down(start, SZ_16K) != round_down(end, SZ_16K))
-			goto free;
-		/* Allow disjoint records sharing one 16 KiB page (e.g. T6031 PMGR). */
-		for (j = 0; j < i; j++)
-			if (!(end < h->boot.ranges[j][0] || start > h->boot.ranges[j][1]))
-				goto free;
+		goto free;
 	}
 	if (!ane_h16_debugfs_users++)
 		ane_h16_debugfs = debugfs_create_dir("ane-h16", NULL);
