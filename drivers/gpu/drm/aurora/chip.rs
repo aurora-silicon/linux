@@ -1603,6 +1603,23 @@ impl ChipSpec {
         self.m5.map_or(1, |board| usize::from(board.compute_channels))
     }
 
+    /// Select the large parameter buffer profile shared by the four-cluster graphs.
+    pub(crate) fn wide_pb(&self, clusters: u32, cores: u32) -> bool {
+        self.is_sksm_v26b123() && clusters >= 4 && cores <= 32
+    }
+
+    /// A physical second pair needs both the firmware wait path and attachment
+    /// tracking. Keep the capability off until the complete graph is qualified.
+    pub(crate) fn queue_render_pairs(&self, clusters: u32, cores: u32) -> usize {
+        if self.cmd_abi == CmdAbi::SksmHal200 && self.firmware_render_cross_waits()
+            && self.has_flag(CHIP_F_RENDER_ATTACHMENTS) && self.wide_pb(clusters, cores)
+            && cores == 32 && clusters == 4 {
+            2
+        } else {
+            self.render_pairs()
+        }
+    }
+
     /// Render pairs one command queue may run its renders on: its M5 board's
     /// (`render_pairs_for_clusters`), one elsewhere.
     pub(crate) fn render_pairs(&self) -> usize {

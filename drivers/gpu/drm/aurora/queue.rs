@@ -215,6 +215,10 @@ impl FwWaits {
     }
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn live_count(&self) -> usize { self.live_foreign_count(None) }
+    pub(crate) fn first_unsignalled(&self) -> Option<Fence> {
+        if !self.adopted { return None; }
+        self.fences.iter().flatten().find(|f| !shim::fence_is_signaled(f.raw())).cloned()
+    }
     pub(crate) fn first_foreign_fence(&self, own_qid: Option<u32>) -> Option<Fence> {
         if !self.adopted { return None; }
         self.srcs.iter().zip(self.fences.iter()).find_map(|(src, f)| {
@@ -407,6 +411,12 @@ pub(crate) fn settle_inputs_max(
 pub(crate) const fn g17p_fw_wait_representable(
     live_foreign: usize, has_local_render_producer: bool,
 ) -> bool { live_foreign == 0 || (live_foreign == 1 && !has_local_render_producer) }
+// A HAL200 restart entry can retain two producers. Compute may have a
+// dependency on both render rings, leaving no slot for a third fence.
+fn paired_waits_fit(local: usize, foreign: usize, own: bool) -> bool {
+    local + foreign + usize::from(own) <= 2
+}
+
 pub(crate) const fn prepare_on_worker(ready: bool, from_kick: bool) -> bool { !ready && from_kick }
 pub(crate) fn g17p_render_power_waits(
     registered: Option<u8>, prio: u8, release_pending: bool,
@@ -570,14 +580,30 @@ fn render_covered(cmd: &ring::DecodedCmd) -> bool {
     cmd.render.ta_prior_render != 0 || cmd.render.frag_prior_render != 0
 }
 
+fn backlog_max_fw_waits(
+    is_m5: bool, render_cross_waits: bool, is_compute: bool, local_render_busy: bool,
+) -> usize {
+    if is_m5 && render_cross_waits {
+        FW_WAITS
+    } else if !is_compute && render_cross_waits {
+        1
+    } else if is_compute && !local_render_busy {
+        1
+    } else {
+        0
+    }
+}
 fn render_prefix_target(cmd: &DecodedCmd) -> u64 {
-    let r = &cmd.render;
-    let back = match (r.ta_prior_render, r.frag_prior_render) {
-        (0, 0) => return 0,
-        (a, 0) | (0, a) => a,
-        (a, b) => a.min(b),
+    let stage = |prior: u64| {
+        if prior == 0 {
+            0
+        } else if prior >= cmd.rseq {
+            cmd.rseq.saturating_sub(1)
+        } else {
+            cmd.rseq - prior
+        }
     };
-    cmd.rseq.saturating_sub(back)
+    stage(cmd.render.ta_prior_render).max(stage(cmd.render.frag_prior_render))
 }
 
 fn renders_independent(cmds: &[DecodedCmd], i: usize, j: usize) -> bool {
@@ -701,6 +727,21 @@ pub(crate) struct LiveRender {
     pub(crate) ord: u64,
     pub(crate) fs_kick: (u32, u64),
     pub(crate) footprint: Footprint,
+}
+
+// HAL200 has no same-pair fragment dependency class for split passes. For
+// each physical ring one wait on the last required fragment also orders
+// all earlier fragments. A prefix does not cover later attachment aliases.
+// An omitted attachment list supplies no proof that tile stores are disjoint.
+fn hal200_fragment_wait(
+    pair: &[Option<LiveRender>], retired: u64, prefix: u64, footprint: &Footprint,
+) -> Option<((u32, u64), u64)> {
+    pair.iter().flatten().filter(|e| e.stamp > retired).filter(|e| {
+        (prefix != 0 && e.ord <= prefix)
+            || footprint.ranges.count == 0
+            || e.footprint.ranges.count == 0
+            || footprint.overlaps(&e.footprint)
+    }).max_by_key(|e| e.stamp).map(|e| (e.fs_kick, e.stamp))
 }
 
 fn prior_fragment(
@@ -3882,6 +3923,7 @@ impl SksmRenderGraph {
                 self.pb_discard_gva, self.pb_slot,
             );
             self.pb_graph.clean_all();
+            self.cluster_affinity = 0;
         }
     }
     fn bind_vm(&mut self, vm: &Vm) -> Result {
@@ -3931,6 +3973,9 @@ impl SksmRenderGraph {
     ) -> Result<KBox<Self>> {
         let affinity = if spec.is_m5_family() {
             render_cluster_affinity(pair, crate::chip::m5_board().clusters)
+        } else if pair > 0 {
+            let clusters = ddev.registration_data_with(|reg| reg.topo.num_clusters_total);
+            render_cluster_affinity(pair, clusters)
         } else { 0 };
         let (slot_id, existing) = fw.checkout_sksm_render_slot()?;
         if let Some(mut sr) = existing {
@@ -4105,7 +4150,7 @@ impl SksmRenderGraph {
                 reg.topo.total_system_ram, reg.topo.num_clusters_total, reg.topo.num_cores_total,
             ));
             let pb_layout = cmd::PbLayout::new_for(
-                is_m5, ram, is_v26b123 && clusters >= 4 && cores <= 32,
+                is_m5, ram, spec.wide_pb(clusters, cores),
             );
             let lay = SksmRenderLayout::new_for_compact(pb_layout, g17p_compact, has_gtp, pair_idx);
             let (pb_page_list_client, _) = lay.range(RendObj::PbPageList);
@@ -4473,6 +4518,10 @@ struct RenderSibling {
     graph: KBox<SksmRenderGraph>,
     slot: Arc<StampSlot>,
     claim: Option<QuotaClaim>,
+    // Kept render stamps are local to this slot, including after a new
+    // sibling acquires the same physical QID. Drop its history with it.
+    retained: KVVec<Option<Retained>>,
+    replay_seen: u64,
 }
 
 struct G17pCompPoolClaim<'a>(&'a AtomicU32);
@@ -4598,6 +4647,21 @@ struct Retained {
 const RETAINED: [usize; 2] = [SKSM_COMP_WINDOW, render_depth(false, 1)];
 const RETAINED_COMPUTE: usize = 0;
 const RETAINED_RENDER: usize = 1;
+const RETAINED_SIBLING: usize = RETAINED_RENDER + 1;
+const _: () = assert!(RENDER_PAIRS_MAX == 2);
+
+fn render_engine(pair: usize) -> usize {
+    RETAINED_RENDER + pair
+}
+
+fn retained_index(engine: usize, stamp: u64) -> usize {
+    let depth = match engine {
+        RETAINED_COMPUTE => SKSM_COMP_WINDOW,
+        RETAINED_SIBLING => render_depth(false, 2),
+        _ => render_depth(false, 1),
+    };
+    stamp as usize % depth
+}
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ComputeVisibility {
     last_unflushed: Option<u64>,
@@ -4702,20 +4766,33 @@ impl QueueInner {
             unsafe { core::ptr::write_volatile(&raw mut (*self.progress_vmap_ptr).ring_cons, to) };
         }
     }
+    // A fault can release the graphs while the queue and its worker
+    // remain live. Disconnect the slot before handing it to teardown.
+    fn take_render_sibling(&mut self) -> Option<RenderSibling> {
+        let sibling = self.render_sibling.take()?;
+        if !sibling.retained.is_empty() {
+            sibling.slot.set_replay_worker(core::ptr::null_mut());
+        }
+        Some(sibling)
+    }
     fn take_held(&mut self) -> Held {
         Held {
             comp_pipe: self.classic_comp.take(), sksm_comp: self.sksm_compute.take(),
             sksm_siblings: core::mem::take(&mut self.sksm_siblings),
-            sksm_rend: self.sksm_render.take(), rend_sib: self.render_sibling.take(),
+            sksm_rend: self.sksm_render.take(), rend_sib: self.take_render_sibling(),
             qid_claim: self.qid_claim.take(), rend_claim: self.sksm_render_claim.take(),
         }
     }
     fn retain(
         &mut self, engine: usize, stamp: u64, cmd: &DecodedCmd, producers: [Option<Fence>; 2],
     ) {
-        let Some(n) = RETAINED.get(engine) else { return; };
-        if let Some(r) = self.retained
-            .get_mut(engine).and_then(|store| store.get_mut(stamp as usize % n)) {
+        let store = if engine == RETAINED_SIBLING {
+            self.render_sibling.as_mut().map(|s| &mut s.retained)
+        } else {
+            self.retained.get_mut(engine)
+        };
+        let Some(store) = store else { return; };
+        if let Some(r) = store.get_mut(retained_index(engine, stamp)) {
             *r = Some(Retained {
                 stamp,
                 cmd: cmd.clone(),
@@ -4724,8 +4801,12 @@ impl QueueInner {
         }
     }
     fn retained(&self, engine: usize, stamp: u64) -> Option<&Retained> {
-        let n = RETAINED.get(engine)?;
-        self.retained.get(engine)?.get(stamp as usize % n)?.as_ref().filter(|r| r.stamp == stamp)
+        let store = if engine == RETAINED_SIBLING {
+            &self.render_sibling.as_ref()?.retained
+        } else {
+            self.retained.get(engine)?
+        };
+        store.get(retained_index(engine, stamp))?.as_ref().filter(|r| r.stamp == stamp)
     }
     fn comp_graph(&mut self, ch: usize) -> Result<&mut SksmComputeGraph> {
         match ch {
@@ -4764,6 +4845,7 @@ pub(crate) struct Queue {
     spec: &'static ChipSpec,
     num_clusters: u32,
     num_cores: u32,
+    render_pairs: usize,
     compute_policy: Option<M5Policy>,
     fw: Arc<Firmware>,
     dev: ARef<AuroraDrmDevice>,
@@ -4901,7 +4983,49 @@ struct Deferred {
     parts: Option<Arc<KickParts>>,
 }
 
+// Each restart set is FIFO within one physical pair. Restore logical
+// render order across pairs before publishing either set. Move parked
+// fences and producer references with the command, leaving an already
+// consumed prefix alone. No allocations under the queue lock.
+fn merge_render_replays<C, R>(
+    front: &mut [C], saved: &mut [R], tail: &mut [C], pending: &mut [R],
+    order: impl Fn(&C) -> u64,
+) {
+    // Insert one front item at a time into the sorted tail. The smallest
+    // item replaces it. Both runs are bounded by the per-pair ring depth.
+    for (cmd, state) in front.iter_mut().zip(saved.iter_mut()) {
+        let n = tail.partition_point(|c| order(c) < order(cmd));
+        if n == 0 { continue; }
+        core::mem::swap(cmd, &mut tail[0]);
+        core::mem::swap(state, &mut pending[0]);
+        tail[..n].rotate_left(1);
+        pending[..n].rotate_left(1);
+    }
+}
+
+fn order_render_replays(backlog: &mut Fifo<Deferred>) {
+    // A second reset may leave several short, partly consumed batches.
+    // Finish each prefix against every remaining run. Comparing neighbours
+    // alone cannot move enough entries through a shorter intervening run.
+    let pending = &mut backlog.slots[backlog.head..];
+    let count = pending.iter().take_while(|d| d.as_ref()
+        .is_some_and(|d| !d.failed && d.next < d.replay.len())).count();
+    let mut runs = &mut pending[..count];
+    while let Some((current, rest)) = runs.split_first_mut() {
+        let Some(front) = current.as_mut() else { break; };
+        for tail in rest.iter_mut().flatten() {
+            merge_render_replays(
+                &mut front.cmds[front.next..], &mut front.replay[front.next..],
+                &mut tail.cmds[tail.next..], &mut tail.replay[tail.next..], |c| c.rseq,
+            );
+        }
+        runs = rest;
+    }
+}
+
 struct Replayed {
+    // A recycled sibling has a different stamp and fence namespace.
+    sibling: Option<Arc<StampSlot>>,
     parked: Parked,
     producers: [Option<Fence>; 2],
 }
@@ -5007,11 +5131,18 @@ impl RenderLog {
         if overlap.is_some() && overlap == last { return last; }
         overlap.max(fs_kick_through(last, self.through(target, pair)))
     }
+    pub(crate) fn clear_pair(&mut self, pair: usize) {
+        for m in self.marks.iter_mut() {
+            if m.seq != 0 && usize::from(m.pair) == pair {
+                *m = RenderMark::EMPTY;
+            }
+        }
+    }
     pub(crate) fn through(&self, target: u64, pair: usize) -> Through {
         let floor = self.newest.saturating_sub(RENDER_LOG as u64);
         let at = self.marks
             .iter().filter(|m| m.seq > floor && m.seq <= target && usize::from(m.pair) == pair)
-            .max_by_key(|m| m.kick);
+            .max_by_key(|m| m.seq);
         match at {
             Some(m) => Through::At(*m),
             None if self.newest > RENDER_LOG as u64 => Through::Newest,
@@ -5508,7 +5639,7 @@ pub(crate) fn render_scs_pages(
         crate::rt::classic::required_render_seeds(cores, clusters, &pages)?;
         return Ok(pages);
     }
-    let pairs = u8::try_from(spec.render_pairs()).map_err(|_| EINVAL)?;
+    let pairs = u8::try_from(spec.queue_render_pairs(clusters, cores)).map_err(|_| EINVAL)?;
     let blocks = crate::rt::g17p_render_blocks(cores, clusters, pages, pairs)?;
     g17p_pool_fits(blocks)?;
     Ok(pages)
@@ -5656,10 +5787,12 @@ impl Queue {
             core::ptr::write_bytes(ring_ptr, 0, total_ring_bo_size);
             core::ptr::write_bytes(prog_ptr.cast::<u8>(), 0, PAGE_SIZE);
         }
-        let render_live = if spec.is_m5_family() {
+        let render_pairs = spec.queue_render_pairs(num_clusters, num_cores);
+        let render_live = if spec.is_m5_family() || render_pairs > 1 {
             let mut live = KVVec::new();
             live.resize(
-                spec.render_pairs() * render_depth(true, spec.render_pairs()), None, GFP_KERNEL,
+                render_pairs * render_depth(spec.is_m5_family(), render_pairs),
+                None, GFP_KERNEL,
             )?;
             Some(live)
         } else { None };
@@ -5733,6 +5866,7 @@ impl Queue {
                 progress_mmap_offset,
                 vm,
                 spec,
+                render_pairs,
                 num_clusters: num_clusters.max(1),
                 num_cores: num_cores.max(1),
                 compute_policy: if spec.is_m5_family() { compute_policy } else { None },
@@ -5787,7 +5921,7 @@ impl Queue {
         q.inner.lock().classic_comp = classic_comp;
         if !q.spec.is_classic() {
             q.fw.note_sksm_queue(true);
-            if q.spec.render_pairs() > 1 { q.reclaim_render_siblings(); }
+            if q.render_pairs > 1 { q.reclaim_render_siblings(); }
         }
         crate::shim::vma_allow(q.ring_bo.as_raw(), owner_file)?;
         crate::shim::vma_allow(q.progress_bo.as_raw(), owner_file)?;
@@ -5858,7 +5992,7 @@ impl Queue {
         Ok(())
     }
     fn g17p_render_blocks(&self, pages: [u16; 2]) -> Result<usize> {
-        let pairs = u8::try_from(self.spec.render_pairs()).map_err(|_| EINVAL)?;
+        let pairs = u8::try_from(self.render_pairs).map_err(|_| EINVAL)?;
         crate::rt::g17p_render_blocks(self.num_cores, self.num_clusters, pages, pairs)
     }
     fn g17p_render_need(&self) -> Result<usize> {
@@ -6491,6 +6625,13 @@ impl Queue {
                 Some(Through::At(m)) => { self.render_stamp_slot.pending_fence(m.stamp) }
                 _ => self.render_stamp_slot.latest_pending(),
             });
+        let sibling_producer = if !self.spec.is_m5_family() && comp_prior_render[1].is_some() {
+            g.render_sibling.as_ref().and_then(|sib| match through[1] {
+                Through::Nothing => None,
+                Through::At(m) => sib.slot.pending_fence(m.stamp),
+                Through::Newest => sib.slot.latest_pending(),
+            })
+        } else { None };
         let shared_comp_seq = g.comp_seq;
         let sc: &mut SksmComputeGraph = g.comp_graph(comp_ch)?;
         let wn_turn = match (wn, wn_share) {
@@ -6778,6 +6919,14 @@ impl Queue {
             } else if let Some(pf) = fw_waits.first_foreign_fence(Some(comp_qid)) {
                 comp_slot.set_producer(stamp_val, &pf);
                 retained_producers[0] = Some(pf);
+            }
+            if let Some(p) = sibling_producer {
+                if let Some(sib) = &g.render_sibling {
+                    sib.slot.note_firmware_consumer(&p);
+                }
+                comp_slot.set_producer(stamp_val, &p);
+                let index = usize::from(retained_producers[0].is_some());
+                retained_producers[index] = Some(p);
             }
             if let Some(own) = fw_waits.own_fence(comp_qid) {
                 comp_slot.note_firmware_consumer(&own);
@@ -7176,15 +7325,31 @@ impl Queue {
         let other_pair = 1 - rend_pair;
         let other_busy = self.render_busy(g, other_pair);
         let mut other_fs_kick = if other_busy { g.last_fs_kick[other_pair] } else { None };
-        let footprint = g.render_live.as_ref().and_then(|_| Footprint::of_in_vm(cmd, &self.vm));
+        let paired_hal200 = !self.spec.is_m5_family() && g.render_live.is_some();
+        let footprint = g.render_live.as_ref().and_then(|_| {
+            Footprint::of_in_vm(cmd, &self.vm).or_else(|| paired_hal200.then(|| Footprint {
+                ranges: cmd.attachments, whole: false, objects: crate::vm::ObjectSpans::empty(),
+            }))
+        });
         let mut hazards = [None; RENDER_PAIRS_MAX];
+        let mut other_stamp = None;
         if let (Some(f), Some(live)) = (footprint.as_ref(), g.render_live.as_ref()) {
-            if !render_covered(cmd) {
-                let depth = render_depth(true, self.spec.render_pairs());
+            if paired_hal200 {
+                let prefix = render_prefix_target(cmd);
+                let retired = self.render_retired(g);
+                let depth = render_depth(false, self.render_pairs);
+                for (p, pair) in live.chunks_exact(depth).enumerate() {
+                    if let Some((kick, stamp)) = hal200_fragment_wait(pair, retired[p], prefix, f) {
+                        hazards[p] = Some(kick);
+                        if p == other_pair { other_stamp = Some(stamp); }
+                    }
+                }
+            } else if !render_covered(cmd) {
+                let depth = render_depth(true, self.render_pairs);
                 let start = rend_pair * depth;
                 hazards[rend_pair] = prior_fragment(
                     &live[start..start + depth], f, rend_slot.retired_lockless(), stamp_val,
-                    self.spec.render_pairs() == 1,
+                    self.render_pairs == 1,
                 );
                 if other_busy {
                     hazards[other_pair] = self.render_overlap(g, f, Some(other_pair), 0)
@@ -7220,7 +7385,7 @@ impl Queue {
         let mut fs_comp_deps = [(0u32, 0u64, 0u64); COMPUTE_CHANNELS_MAX];
         let (ta_comp_n, fs_comp_n) = resolve_render_compute_deps(
             &g.comp_log, &prior_comp_kicks, ta_comp_target, frag_comp_target,
-            promote_frag_compute_to_ta(is_m5_pre, self.spec.render_pairs(), other_busy),
+            promote_frag_compute_to_ta(is_m5_pre, self.render_pairs, other_busy),
             comp_dep_class, &mut ta_comp_deps, &mut fs_comp_deps,
         );
         let sr: &mut SksmRenderGraph = g.render_graph(rend_pair)?;
@@ -7376,7 +7541,8 @@ impl Queue {
             )
         } else {
             M5SamePairOrder {
-                ta_wait_ts: (ordinal > 0 && cmd.render.ta_prior_render != 0).then_some(prev_ts),
+                ta_wait_ts: (!paired_hal200 && ordinal > 0 && cmd.render.ta_prior_render != 0)
+                    .then_some(prev_ts),
                 skip_same_pair_hazard_ta: false, fs_parent_class: 3, fs_aux_control: 3,
             }
         };
@@ -7517,8 +7683,9 @@ impl Queue {
         let mut ta_deps = [(0u32, 0u64, 0u64);
             1 + RENDER_PAIRS_MAX + COMPUTE_CHANNELS_MAX + FW_WAITS];
         let mut ta_deps_len = 0usize;
+        // The paired HAL200 plan already contains both explicit and implicit waits.
         let prior_render = if is_m5 { render_covered(cmd) } else {
-            cmd.render.ta_prior_render != 0
+            !paired_hal200 && cmd.render.ta_prior_render != 0
         };
         if let Some(wait_ts) = m5_order.ta_wait_ts {
             ta_deps[ta_deps_len] = (sr.fs_qid, wait_ts, 2u64);
@@ -7770,12 +7937,30 @@ impl Queue {
                 self.stamp_slot.note_firmware_consumer(p);
                 rend_slot.set_producer(stamp_val, p);
             }
-            g.retain(RETAINED_RENDER, stamp_val, cmd, [producer, None]);
+            let mut saved = [producer, None];
+            if paired_hal200 {
+                let other = if other_pair == 0 { Some(&*self.render_stamp_slot) } else {
+                    g.render_sibling.as_ref().map(|s| &*s.slot)
+                };
+                if let (Some(slot), Some(stamp)) = (other, other_stamp) {
+                    if let Some(p) = slot.pending_fence(stamp) {
+                        slot.note_firmware_consumer(&p);
+                        rend_slot.set_producer(stamp_val, &p);
+                        saved[1] = Some(p);
+                    }
+                }
+                if let Some(p) = fw_waits.first_foreign_fence(None) {
+                    rend_slot.set_producer(stamp_val, &p);
+                    let index = usize::from(saved[0].is_some());
+                    saved[index] = Some(p);
+                }
+            }
+            g.retain(render_engine(rend_pair), stamp_val, cmd, saved);
         }
         g.render_live_seq = g.render_live_seq.wrapping_add(1);
         let seq = g.render_live_seq;
         if let Some(live) = g.render_live.as_mut() {
-            let per_pair = render_depth(true, self.spec.render_pairs());
+            let per_pair = render_depth(true, self.render_pairs);
             live[rend_pair * per_pair + (stamp_val as usize) % per_pair] =
                 footprint.map(|footprint| LiveRender {
                     stamp: stamp_val, seq, ord: cmd.rseq, fs_kick: (fs_qid_rec, kick_ts), footprint,
@@ -7829,6 +8014,7 @@ impl Queue {
                 let mut waiting: [Option<Fence>; LANES] = [const { None }; LANES];
                 let mut chosen = None;
                 let rend0_busy = self.render_stamp_slot.in_flight() > 0;
+                let rend1_busy = g.render_sibling.as_ref().is_some_and(|s| s.slot.in_flight() > 0);
                 let g17p_own_qid = (!self.spec.is_m5_family() && !self.spec.is_classic())
                     .then(|| g.sksm_compute.as_ref().map(|sc| sc.qid)).flatten();
                 for (lane, (backlog, wait)) in
@@ -7851,12 +8037,15 @@ impl Queue {
                             == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
                     let max_waits = if first.next >= first.cmds.len() {
                         0
-                    } else if self.spec.firmware_render_cross_waits() {
-                        FW_WAITS
-                    } else if is_first_compute
-                        && !(ring::render_target(&first.cmds[first.next]).is_some() && rend0_busy) {
-                        1
-                    } else { 0 };
+                    } else {
+                        let local_render_busy = is_first_compute
+                            && ring::render_target(&first.cmds[first.next]).is_some()
+                            && (rend0_busy || rend1_busy);
+                        backlog_max_fw_waits(
+                            self.spec.is_m5_family(), self.spec.firmware_render_cross_waits(),
+                            is_first_compute, local_render_busy,
+                        )
+                    };
                     let own_qid = if is_first_compute { g17p_own_qid } else { None };
                     let no_query_access =
                         deferred_no_query_access(first.no_query_access, &first.cmds[first.next..]);
@@ -7937,7 +8126,7 @@ impl Queue {
         let ring_view =
             unsafe { ring::RingView::from_raw(g.ring_vmap_ptr, self.ring_bytes as usize) };
         let ring_mask = self.ring_bytes - 1;
-        let render_limits = ring::RenderLimits::of(self.spec);
+        let render_limits = ring::RenderLimits::for_queue(self.spec, self.render_pairs);
         let compute_resources = self.compute_policy.as_ref().map(|policy| ring::PlanResources {
                 policy,
                 priority: self.policy.prio,
@@ -8164,7 +8353,15 @@ impl Queue {
                     } else if !is_compute {
                         let layout = self.sksm_target_layout(cmd);
                         if g.sksm_render.is_none() { return Err(ENOMEM); }
-                        if self.spec.render_pairs() > 1 {
+                        // Replay bypasses placement only. submit_sksm_render rebuilds
+                        // waits from the current generation's live fragment stamps.
+                        if let Some(r) = head.as_ref().and_then(|h| h.replay.get(h.next)) {
+                            if let Some(slot) = &r.sibling {
+                                let sib = g.render_sibling.as_ref().ok_or(ENODEV)?;
+                                if !core::ptr::eq(&*sib.slot, &**slot) { return Err(ENODEV); }
+                                rend_pair = 1;
+                            }
+                        } else if self.render_pairs > 1 {
                             let footprint = g.render_live.as_ref().and_then(|_| Footprint::of_in_vm(cmd, &self.vm));
                             let prior = cross_pair_prior(cmd, footprint.is_some());
                             let join = prior.zip(footprint.as_ref())
@@ -8232,7 +8429,7 @@ impl Queue {
                         } else if is_compute { (&*comp_slot, SKSM_COMP_WINDOW) } else {
                             (
                                 &*rend_slot,
-                                render_depth(self.spec.is_m5_family(), self.spec.render_pairs()),
+                                render_depth(self.spec.is_m5_family(), self.render_pairs),
                             )
                         };
                         if slot_ref.in_flight() >= cap {
@@ -8313,15 +8510,53 @@ impl Queue {
                             can_fw_wait && fw_waits.settled(is_compute, channel, prep_rgen);
                         let g17p_own_qid = (!self.spec.is_m5_family() && is_compute)
                             .then(|| g.sksm_compute.as_ref().map(|sc| sc.qid)).flatten();
-                        let local_render_prod = !self.spec.is_m5_family() && is_compute
-                            && ring::render_target(cmd).is_some() && self.render_busy(&g, 0);
-                        let representable = self.spec.is_m5_family() || g17p_fw_wait_representable(
-                                fw_waits.live_foreign_count(g17p_own_qid), local_render_prod,
-                            );
+                        let paired = !self.spec.is_m5_family() && g.render_live.is_some();
+                        let local_render = !self.spec.is_m5_family() && is_compute
+                            && ring::render_target(cmd).is_some();
+                        let primary = local_render && self.render_busy(&g, 0);
+                        let sibling = local_render && paired && self.render_busy(&g, 1);
+                        let representable = if self.spec.is_m5_family() { true } else {
+                            let foreign = fw_waits.live_foreign_count(g17p_own_qid);
+                            g17p_fw_wait_representable(foreign, primary || sibling)
+                            && (!paired || !fw_waits.has_pending() || if is_compute {
+                                paired_waits_fit(
+                                    usize::from(primary) + usize::from(sibling), foreign,
+                                    g17p_own_qid.is_some_and(|qid| fw_waits.own_fence(qid).is_some()),
+                                )
+                            } else {
+                                let (ta, fs) = ring::render_compute_targets(cmd);
+                                paired_waits_fit(
+                                    usize::from(self.render_busy(&g, 1 - rend_pair)), foreign,
+                                    ta.max(fs).is_some() && self.stamp_slot.in_flight() != 0,
+                                )
+                            })
+                        };
                         let host_ts_blocked = is_compute && query_access && fw_waits.has_host_ts();
                         if (!can_fw_wait && fw_waits.has_pending())
                             || (can_fw_wait && (!settled || !representable || host_ts_blocked)) {
-                            blocked = Some((ci, tmp_cons, None, KeepReason::FwSettle));
+                            let blocker = fw_waits.first_unsignalled().or_else(|| {
+                                if is_compute {
+                                    primary.then(|| self.render_stamp_slot.latest_pending())
+                                        .flatten()
+                                        .or_else(|| {
+                                            sibling.then(|| {
+                                                g.render_sibling.as_ref()
+                                                    .and_then(|s| s.slot.latest_pending())
+                                            }).flatten()
+                                        })
+                                } else {
+                                    let other = 1 - rend_pair;
+                                    self.render_busy(&g, other).then(|| {
+                                        if other == 0 {
+                                            self.render_stamp_slot.latest_pending()
+                                        } else {
+                                            g.render_sibling.as_ref()
+                                                .and_then(|s| s.slot.latest_pending())
+                                        }
+                                    }).flatten().or_else(|| self.stamp_slot.latest_pending())
+                                }
+                            });
+                            blocked = Some((ci, tmp_cons, blocker, KeepReason::FwSettle));
                             continue 'cmds;
                         }
                         if can_fw_wait && fw_waits.has_host_ts()
@@ -8374,7 +8609,7 @@ impl Queue {
                         if g.last_sksm_reset_gen != prep_rgen {
                             g.last_sksm_reset_gen = prep_rgen;
                             self.keep_surviving_kicks(&mut g);
-                            let pairs = self.spec.render_pairs();
+                            let pairs = self.render_pairs;
                             g.forget_live(0, pairs);
                             g.forget_live(1, pairs);
                         }
@@ -9108,16 +9343,21 @@ impl Queue {
     fn settle_restart(&self) -> Option<Next> {
         if self.spec.is_classic() || self.spec.is_m5_family() { return None; }
         let mut next = None;
-        for engine in [RETAINED_COMPUTE, RETAINED_RENDER] {
-            if let Some(n) = self.settle_engine(engine) { next = Some(n); }
+        for (engine, slot) in [
+            (RETAINED_COMPUTE, &self.stamp_slot), (RETAINED_RENDER, &self.render_stamp_slot),
+        ] {
+            if let Some(n) = self.settle_engine(engine, slot) { next = Some(n); }
+        }
+        if self.render_pairs > 1 {
+            let sibling = self.inner.lock().render_sibling.as_ref().map(|s| s.slot.clone());
+            if let Some(slot) = sibling {
+                if let Some(n) = self.settle_engine(RETAINED_SIBLING, &slot) { next = Some(n); }
+            }
         }
         next
     }
-    fn settle_engine(&self, engine: usize) -> Option<Next> {
+    fn settle_engine(&self, engine: usize, slot: &Arc<StampSlot>) -> Option<Next> {
         let lane = if engine == RETAINED_COMPUTE { LANE_COMPUTE } else { LANE_RENDER };
-        let slot = if engine == RETAINED_COMPUTE { &*self.stamp_slot } else {
-            &*self.render_stamp_slot
-        };
         let Some(kept_at) = slot.kept_since() else {
             slot.watch_restart(false);
             return None;
@@ -9125,6 +9365,10 @@ impl Queue {
         if self.fw.is_classic_recovering() { return Some(Next::Later); }
         let now = fence::now_ns();
         let mut g = self.inner.lock();
+        if engine == RETAINED_SIBLING && !g.render_sibling.as_ref()
+            .is_some_and(|s| core::ptr::eq(&*s.slot, &**slot)) {
+            return None;
+        }
         let mut members = core::mem::take(&mut g.replay_members);
         members.clear();
         slot.restart_set(&mut members);
@@ -9136,7 +9380,12 @@ impl Queue {
             slot.release_kept(through);
             return Some(Next::Later);
         }
-        let Some(seen) = g.replay_seen.get_mut(engine) else {
+        let seen = if engine == RETAINED_SIBLING {
+            g.render_sibling.as_mut().map(|s| &mut s.replay_seen)
+        } else {
+            g.replay_seen.get_mut(engine)
+        };
+        let Some(seen) = seen else {
             g.replay_members = members;
             return None;
         };
@@ -9224,6 +9473,7 @@ impl Queue {
                 continue;
             }
             if let Err(back) = replay.push_within_capacity(Replayed {
+                sibling: (engine == RETAINED_SIBLING).then(|| slot.clone()),
                 parked: p,
                 producers,
             }) {
@@ -9250,6 +9500,9 @@ impl Queue {
                 self.qid, self.vm.asid(), n, what, "are published again", "", words,
             );
             return None;
+        }
+        if lane == LANE_RENDER && self.render_pairs > 1 {
+            order_render_replays(&mut g.backlog[lane]);
         }
         drop(g);
         self.fw.note_restart_replay(
@@ -9280,7 +9533,16 @@ impl Queue {
             slot.set_replay_worker(core::ptr::null_mut());
             slot.release_kept(u64::MAX);
         }
-        let worker = self.inner.lock().worker.take();
+        let (worker, sibling) = {
+            let mut g = self.inner.lock();
+            let sibling = g.render_sibling.as_ref().filter(|s| !s.retained.is_empty())
+                .map(|s| s.slot.clone());
+            (g.worker.take(), sibling)
+        };
+        if let Some(slot) = sibling {
+            slot.set_replay_worker(core::ptr::null_mut());
+            slot.release_kept(u64::MAX);
+        }
         drop(worker);
         let deadline = crate::fence::now_ns().saturating_add(1_000_000_000);
         loop {
@@ -9361,11 +9623,15 @@ impl Queue {
         &self, g: &QueueInner, footprint: &Footprint, pair: Option<usize>, after: u64,
     ) -> Option<(usize, (u32, u64), u64)> {
         let live = g.render_live.as_ref()?;
-        let retired = [
-            self.render_stamp_slot.retired_lockless(), g.render_sibling .as_ref()
-            .map_or(u64::MAX, |sib| sib.slot.retired_lockless()),
-        ];
-        find_live_render_overlap(live, self.spec.render_pairs(), retired, footprint, pair, after)
+        find_live_render_overlap(
+            live, self.render_pairs, self.render_retired(g), footprint, pair, after,
+        )
+    }
+    fn render_retired(&self, g: &QueueInner) -> [u64; RENDER_PAIRS_MAX] {
+        [
+            self.render_stamp_slot.retired_lockless(),
+            g.render_sibling.as_ref().map_or(u64::MAX, |sib| sib.slot.retired_lockless()),
+        ]
     }
     fn keep_surviving_kicks(&self, g: &mut QueueInner) {
         let QueueInner { last_comp_kick, last_fs_kick, sksm_siblings, render_sibling, .. } = g;
@@ -9449,6 +9715,10 @@ impl Queue {
     fn build_render_sibling(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, claim: QuotaClaim,
     ) -> Result<RenderSibling> {
+        let mut retained = KVVec::new();
+        if !self.spec.is_m5_family() {
+            retained.resize(render_depth(false, self.render_pairs), None, GFP_KERNEL)?;
+        }
         let slot = Arc::pin_init(StampSlot::new(self.qid, self.vm.status_page_ptr()), GFP_KERNEL)?;
         slot.set_usage(self.usage.clone());
         slot.set_allowance(self.render_stamp_slot.allowance_ms());
@@ -9456,7 +9726,7 @@ impl Queue {
             ddev, self.fw.clone(), &self.vm, self.spec, &self.policy, self.owner_pid,
             self.sksm_ctx()?, &slot, 1,
         )?;
-        Ok(RenderSibling { graph, slot, claim: Some(claim) })
+        Ok(RenderSibling { graph, slot, claim: Some(claim), retained, replay_seen: 0 })
     }
     fn prepare_kick_unlocked(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, prod_bytes: u32,
@@ -9476,7 +9746,7 @@ impl Queue {
         let ring_view =
             unsafe { ring::RingView::from_raw(ring_vmap_ptr, self.ring_bytes as usize) };
         let ring_mask = self.ring_bytes - 1;
-        let render_limits = ring::RenderLimits::of(self.spec);
+        let render_limits = ring::RenderLimits::for_queue(self.spec, self.render_pairs);
         let compute_resources = self.compute_policy.as_ref().map(|policy| ring::PlanResources {
                 policy,
                 priority: self.policy.prio,
@@ -9760,7 +10030,7 @@ impl Queue {
                 }
             }
         }
-        if renders && self.spec.render_pairs() > 1 {
+        if renders && self.render_pairs > 1 {
             let want_rsib = {
                 let g = self.inner.lock();
                 g.closed == Closed::Open && !self.vm.is_faulted()
@@ -9777,6 +10047,11 @@ impl Queue {
                             let mut g = self.inner.lock();
                             if g.closed == Closed::Open && !self.vm.is_faulted()
                                 && g.render_sibling.is_none() && g.render_sibling_claimed {
+                                if !sib.retained.is_empty() {
+                                    if let Some(worker) = g.worker.as_ref() {
+                                        sib.slot.set_replay_worker(worker.as_raw());
+                                    }
+                                }
                                 g.render_sibling = Some(sib);
                                 None
                             } else { Some(sib) }
@@ -10314,12 +10589,16 @@ impl Queue {
                     let q = unsafe { &*owners[i].0 };
                     let taken = match q.inner.try_lock() {
                         Some(mut g)
-                            if g.render_sibling.is_some() == bound && !q.render_busy(&g, 1) => {
+                            if g.render_sibling.is_some() == bound && !q.render_busy(&g, 1)
+                                && (q.spec.is_m5_family() || !g.kept_any()) => {
+                            // Kept stamps stay in flight until take_set. It queues
+                            // the replay under this same lock before releasing it.
                             g.render_sibling_claimed = false;
                             g.last_fs_kick[1] = None;
                             g.render_order[1] = 0;
-                            g.forget_live(1, q.spec.render_pairs());
-                            Some((g.render_sibling.take(), q.vm.clone(), q.fw.clone()))
+                            g.forget_live(1, q.render_pairs);
+                            g.render_log.clear_pair(1);
+                            Some((g.take_render_sibling(), q.vm.clone(), q.fw.clone()))
                         }
                         _ => None,
                     };
@@ -10704,6 +10983,133 @@ impl PinnedDrop for Queue {
 #[kernel::macros::kunit_tests(aurora_render_overlap)]
 mod render_overlap_tests {
     use super::*;
+    #[test]
+    fn test_hal200_replay_order() {
+        let mut cmds = [2, 4, 5];
+        let mut saved = [12, 14, 15];
+        let mut tail = [0, 1, 3, 6];
+        let mut pending = [10, 11, 13, 16];
+        merge_render_replays(&mut cmds, &mut saved, &mut tail[1..], &mut pending[1..], |c| *c);
+        assert_eq!(cmds, [1, 2, 3]);
+        assert_eq!(saved, [11, 12, 13]);
+        assert_eq!(tail, [0, 4, 5, 6]);
+        assert_eq!(pending, [10, 14, 15, 16]);
+        assert!(render_engine(0) != render_engine(1));
+        assert!(paired_waits_fit(2, 0, false));
+        assert!(!paired_waits_fit(2, 0, true));
+        assert!(paired_waits_fit(1, 1, false));
+        assert!(!paired_waits_fit(1, 1, true));
+        assert_eq!(render_engine(1), RETAINED_SIBLING);
+    }
+    #[test]
+    fn test_hal200_review_fixes() {
+        // 1. render_prefix_target keeps full wait when prior >= rseq, and takes max of stages.
+        let mut a = DecodedCmd::zeroed();
+        a.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+        a.rseq = 1;
+        a.attachments.count = 1;
+        a.attachments.ranges[0] = (0x1000, 0x2000);
+        let mut b = DecodedCmd::zeroed();
+        b.pkt_type = a.pkt_type;
+        b.rseq = 2;
+        b.attachments.count = 1;
+        b.attachments.ranges[0] = (0x4000, 0x5000);
+        assert_eq!(render_prefix_target(&b), 0);
+        b.render.ta_prior_render = 2;
+        assert_eq!(render_prefix_target(&b), 1);
+        assert!(!renders_independent(&[a.clone(), b.clone()], 0, 1));
+        b.render.ta_prior_render = 5;
+        assert_eq!(render_prefix_target(&b), 1);
+        assert!(!renders_independent(&[a.clone(), b.clone()], 0, 1));
+        let mut c = b.clone();
+        c.rseq = 3;
+        c.render.ta_prior_render = 5;
+        c.render.frag_prior_render = 2;
+        assert_eq!(render_prefix_target(&c), 2);
+        c.render.ta_prior_render = 0;
+        assert_eq!(render_prefix_target(&c), 1);
+        let mut first = a.clone();
+        first.render.ta_prior_render = 1;
+        assert_eq!(render_prefix_target(&first), 0);
+
+        // 2. RenderLog::clear_pair drops reclaimed sibling entries and through() orders by seq.
+        let mut log = RenderLog::new().unwrap();
+        log.note(RenderMark { seq: 1, kick: 500, stamp: 1, pair: 1, initbm: false });
+        log.note(RenderMark { seq: 2, kick: 100, stamp: 2, pair: 0, initbm: false });
+        log.clear_pair(1);
+        assert_eq!(log.through(2, 1), Through::Nothing);
+        assert_eq!(
+            log.through(2, 0),
+            Through::At(RenderMark { seq: 2, kick: 100, stamp: 2, pair: 0, initbm: false }),
+        );
+        log.note(RenderMark { seq: 3, kick: 900, stamp: 3, pair: 1, initbm: false });
+        log.note(RenderMark { seq: 4, kick: 10, stamp: 1, pair: 1, initbm: false });
+        assert_eq!(
+            log.through(4, 1),
+            Through::At(RenderMark { seq: 4, kick: 10, stamp: 1, pair: 1, initbm: false }),
+        );
+
+        // 3. Non-M5 backlog caps firmware waits at 1 and rejects compute with busy local render.
+        assert_eq!(backlog_max_fw_waits(true, true, false, false), FW_WAITS);
+        assert_eq!(backlog_max_fw_waits(false, true, false, false), 1);
+        assert_eq!(backlog_max_fw_waits(false, true, true, false), 1);
+        assert_eq!(backlog_max_fw_waits(false, true, true, true), 0);
+    }
+    #[test]
+    fn test_hal200_fragment_wait() {
+        let mut live = KVVec::new();
+        let depth = render_depth(false, 2);
+        assert!(live.resize(2 * depth, None, GFP_KERNEL).is_ok());
+        let mut ranges = ring::Attachments { ranges: [(0, 0); ring::MAX_ATTACHMENTS], count: 1 };
+        ranges.ranges[0] = (100, 200);
+        let mut objects = crate::vm::ObjectSpans::empty();
+        objects.push(17, 0, 100);
+        let mut f = Footprint { ranges, whole: true, objects };
+        let at = |stamp, ord, q, footprint| Some(LiveRender {
+            stamp, seq: ord, ord, fs_kick: (q, stamp), footprint,
+        });
+        live[1] = at(1, 1, 7, f);
+        f.ranges.ranges[0] = (200, 300);
+        f.objects.spans[0].object = 18;
+        live[depth + 1] = at(1, 2, 9, f);
+        live[depth + 2] = at(2, 3, 9, f);
+        let wait = |p: usize, retired, prefix, f: &Footprint| {
+            hal200_fragment_wait(&live[p * depth..(p + 1) * depth], retired, prefix, f)
+                .map(|(kick, _)| kick)
+        };
+        assert_eq!(wait(0, 0, 0, &f), None);
+        assert_eq!(wait(1, 0, 2, &f), Some((9, 2)));
+        f.ranges.ranges[0] = (300, 400);
+        f.objects.spans[0].object = 17;
+        assert_eq!(wait(0, 0, 0, &f), Some((7, 1)));
+        assert_eq!(wait(1, 0, 0, &f), None);
+        assert_eq!(wait(1, 0, 2, &f), Some((9, 1)));
+        assert_eq!(wait(1, 1, 2, &f), None);
+        f.ranges.count = 0;
+        assert_eq!(wait(1, 1, 0, &f), Some((9, 2)));
+        assert_eq!(wait(0, 1, 0, &f), None);
+        live[depth + 2] = at(2, 3, 9, f);
+        f.ranges.count = 1;
+        assert_eq!(hal200_fragment_wait(&live[depth..], 0, 0, &f), Some(((9, 2), 2)));
+        clear_live_render_pair(&mut live, 1, 2);
+        assert_eq!(hal200_fragment_wait(&live[depth..], 0, 0, &f), None);
+
+        // Reset clears old identities. Pair zero's replay publishes a new
+        // stamp and kick before the next pair's TA resolves its waits.
+        clear_live_render_pair(&mut live, 0, 2);
+        assert_eq!(hal200_fragment_wait(&live[..depth], 0, 1, &f), None);
+        let new_stamp = depth as u64 + 1;
+        live[1] = Some(LiveRender {
+            stamp: new_stamp, seq: 4, ord: 1, fs_kick: (13, 900), footprint: f,
+        });
+        for prefix in [0, 1] {
+            assert_eq!(
+                hal200_fragment_wait(&live[..depth], new_stamp - 1, prefix, &f),
+                Some(((13, 900), new_stamp)),
+            );
+        }
+        assert_eq!(hal200_fragment_wait(&live[..depth], new_stamp, 1, &f), None);
+    }
     #[test]
     fn test_upper_half_render_hazard() {
         let mut live = KVVec::new();

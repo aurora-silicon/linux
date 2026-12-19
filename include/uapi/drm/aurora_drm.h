@@ -101,8 +101,10 @@ enum drm_aurora_cap_flags {
  * DRM_AURORA_FEAT_RENDER_ATTACHMENTS: DRM_AURORA_PKT_RENDER packets accept one
  * DRM_AURORA_SUB_ATTACHMENTS sub-block listing the ranges the render's tile
  * stores may write (struct drm_aurora_attachment entries). The kernel orders
- * renders of a queue that run on different render pairs by them. Without this
- * bit, the sub-block is refused with EOPNOTSUPP.
+ * renders of a queue that run on different render pairs by them. Attachment
+ * ranges and DRM_AURORA_RENDER_WHOLE_ATTACHMENTS do not synchronize separate
+ * queues. Use explicit syncobjs for dependencies across queues. Without
+ * this feature bit the sub-block is refused with EOPNOTSUPP.
  *
  * DRM_AURORA_FEAT_COMPUTE_RAY_QUERY: DRM_AURORA_PKT_COMPUTE packets accept one
  * DRM_AURORA_SUB_RAY_QUERY sub-block holding one struct drm_aurora_ray_query:

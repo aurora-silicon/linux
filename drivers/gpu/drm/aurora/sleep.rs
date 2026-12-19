@@ -544,18 +544,10 @@ impl StageAController {
                 self.last_outcome = "quiesced";
                 Ok(PrepareAction::ArmCommitStop { generation })
             }
-            StageAState::Stopped {
-                generation,
-                auto_live,
-                ..
-            } => {
+            StageAState::Stopped { .. } => {
                 if via_firmware {
-                    // A previous dark wake cannot vouch for the next sleep.
-                    self.state = StageAState::Stopped {
-                        generation,
-                        pre_resume_count: cur_resume_count,
-                        auto_live,
-                    };
+                    // Preserve `pre_resume_count` from before firmware stopped so an aborted
+                    // dark-wake re-entry still sees that a physical sleep already occurred.
                     Ok(PrepareAction::KeepParked)
                 } else {
                     Err(EBUSY)
@@ -665,6 +657,16 @@ impl StageAController {
             return CompleteAction::PinFailed { reason };
         }
 
+        let physical_wake_proven = stop_in_prepare
+            || (post_resume_count > pre_resume_count
+                && (already_stopped || resumed_via_firmware));
+        if !physical_wake_proven {
+            let reason = "no_physical_wake";
+            self.state = StageAState::FailedPinned { reason };
+            self.last_outcome = reason;
+            return CompleteAction::PinFailed { reason };
+        }
+
         if dark_wake {
             self.state = StageAState::Stopped {
                 generation,
@@ -673,13 +675,6 @@ impl StageAController {
             };
             self.last_outcome = "dark_wake_parked";
             return CompleteAction::DeferDarkWake;
-        }
-
-        if !stop_in_prepare && (!resumed_via_firmware || post_resume_count <= pre_resume_count) {
-            let reason = "no_physical_wake";
-            self.state = StageAState::FailedPinned { reason };
-            self.last_outcome = reason;
-            return CompleteAction::PinFailed { reason };
         }
 
         self.state = StageAState::Restarting { generation };

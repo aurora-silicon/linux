@@ -7,9 +7,12 @@
 
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/regmap.h>
 
 #include "tps6598x.h"
+
+static DEFINE_MUTEX(tps6598x_i2c_probe_lock);
 
 static int tps6598x_probe_i2c(struct i2c_client *client)
 {
@@ -43,7 +46,14 @@ static int tps6598x_probe_i2c(struct i2c_client *client)
 	if (i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
 		tps->i2c_protocol = true;
 
+	/*
+	 * Probing is asynchronous, but the controllers of one Mac probe one at a
+	 * time: two probes deferring at the same time kept triggering each other
+	 * again (J473, J413, J313 at boot).
+	 */
+	mutex_lock(&tps6598x_i2c_probe_lock);
 	ret = tipd_init(tps);
+	mutex_unlock(&tps6598x_i2c_probe_lock);
 
 	if (ret == 0) {
 		i2c_set_clientdata(client, tps);
