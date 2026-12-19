@@ -11511,6 +11511,92 @@ mod tests {
         check_render_templates();
     }
 
+    /* The A18 Pro on 27.2 runs the M5 command layout over G17P's Gen1 register file (#5996):
+     * its compute ray registers take the Gen1 table words, scratch size, tail, stack and window
+     * (drm/asahi #6127), while every other M5 board keeps the M5 words. */
+    #[test]
+    fn test_j700_27_2_compute_ray_gen1_registers() {
+        let hal200 = ok!(chip::lookup_by_id(0x8140));
+        let j700 = chip::select_sksm_for_fw(hal200, [27, 2, 0]);
+        let limits = ring::RenderLimits::of(j700);
+        checks!(limits.ray == rt::Tier::M5, limits.ray_gen1_regs, !limits.render_ray,
+                !ring::RenderLimits::of(hal200).ray_gen1_regs);
+        let mut gen1_chips = 0;
+        for s in crate::chip::CHIPS.iter() {
+            let want = s.is_m5_family() && s.is_g17p_silicon();
+            eqs!(ring::RenderLimits::of(s).ray_gen1_regs => want);
+            gen1_chips += usize::from(want);
+        }
+        eqs!(gen1_chips => 1);
+
+        /* Both models from one layout: the Gen2 pool envelope stays, the registers take Gen1. */
+        let layout = 0x0130_0000_6001_0070;
+        let q = mesa_ray_query(layout, 0x10_0040_0000);
+        let m5 = ok!(rt::ComputeRay::new(&q, rt::Tier::M5));
+        let ray = ok!(m5.on_gen1_registers());
+        checks!(ray.gen1 == ok!(rt::Gen1Scratch::new(layout)), ray.gen2 == m5.gen2,
+                ray.tables == m5.tables, ray.scratch() && ray.traces());
+        eqs!((ray.gen1.pages(), ray.gen2.pages(), ray.auxiliary) => (989, 0x3f3, 0));
+
+        let mut d = [0u8; 0x1000];
+        let args = cmd::SksmComputeArgs {
+            num_clusters: 1, j813: true, g17p_regs: true, ray, ..compute_args()
+        };
+        cmd::encode_sksm_compute_m5(&mut d, &args);
+        let rq = desc_regs_at(&d, 0x40, 0x748);
+        eqs!(rq.first().copied() => Some((0x17d9, 1)), compute_checkpoints(&d) => [35, 36, 36, 37],
+             rq.len() => 37, rt_reg(&rq, 0x1a141) => None);
+        check_rt_tbl(&rq, [0x1a089, 0x1a091, 0x1a059, 0x1a061, 0x1a0b9, 0x1a0c1],
+                     ray.tables.gen1_words());
+        check_rt_regs(&rq, &[
+            (0x1a089, 0x10_0040_0080), (0x1a091, 0xc000_3800), (0x1a059, 0x6f_0000_0000),
+            (0x1a061, 0x3feff), (0x1a0b9, 0x100_1002_0000), (0x1a0c1, 0x160_0000_0000),
+            (0x101d1, ray.gen1.size_word()), (0x0d479, rt::G17P_TAIL),
+            (0x1a0e9, ray.gen1.stack_word()), (0x107a1, ray.gen1.window_word()),
+        ]);
+        check_rt_regs(&rq, &[(0x101d1, 0x403dd), (0x1a0e9, 0x70), (0x107a1, 0x160_0000)]);
+
+        /* Without scratch: the native disabled words, no SCS bracket. */
+        let tables = ok!(rt::ComputeRay::new(&mesa_ray_query(0, 0x10_0040_0000), rt::Tier::M5));
+        let tables = ok!(tables.on_gen1_registers());
+        checks!(tables.traces() && !tables.scratch());
+        let args = cmd::SksmComputeArgs { ray: tables, ..args };
+        cmd::encode_sksm_compute_m5(&mut d, &args);
+        let plain = desc_regs_at(&d, 0x40, 0x748);
+        eqs!(compute_checkpoints(&d) => [34, 35, 35, 36], plain.len() => 36);
+        check_rt_regs(&plain, &[
+            (0x1a089, 0x10_0040_0080), (0x101d1, 0), (0x0d479, 0), (0x1a0e9, 8),
+            (0x107a1, 0xff_0000),
+        ]);
+        checks!(plain.iter().all(|&(r, _)| r != 0x17d9));
+
+        /* Gen1 owns its tail: an auxiliary allocation is refused. */
+        let mut aux_q = q;
+        aux_q.auxiliary = 16;
+        let aux = ok!(rt::ComputeRay::new(&aux_q, rt::Tier::M5));
+        eqs!(aux.on_gen1_registers().err() => Some(EINVAL));
+
+        /* Cliques without a payload enable Gen2 storage but no Gen1 scratch: refused. */
+        let lone = ok!(rt::ComputeRay::new(
+            &mesa_ray_query((1 << 24) | 8, 0x10_0040_0000), rt::Tier::M5));
+        checks!(lone.gen2.enabled() && !lone.gen1.enabled());
+        eqs!(lone.on_gen1_registers().err() => Some(EINVAL));
+
+        /* Other M5 boards keep the M5 table words, Gen2 scratch and auxiliary word. */
+        let mut m5_args = cmd::SksmComputeArgs { ray: aux, ..compute_args() };
+        cmd::encode_sksm_compute_m5(&mut d, &m5_args);
+        let m5_regs = desc_regs_at(&d, 0x40, 0x748);
+        check_rt_regs(&m5_regs, &[
+            (0x1a089, 0x8_0010_0040_0080), (0x1a059, 0x10_0040_0000), (0x1a061, 1),
+            (0x101d1, 0x403f3), (0x0d479, 16), (0x1a141, 0x13e_c000),
+        ]);
+        m5_args.ray = ray;
+        cmd::encode_sksm_compute_m5(&mut d, &m5_args);
+        check_rt_regs(&desc_regs_at(&d, 0x40, 0x748), &[
+            (0x1a089, 0x8_0010_0040_0080), (0x101d1, 0x403f3), (0x0d479, 0),
+        ]);
+    }
+
     #[test]
     fn test_feed_detector_sustained_per_context_and_split_linger() {
         const HZ: u64 = 24_000_000;
