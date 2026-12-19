@@ -286,8 +286,8 @@ pub(crate) struct M5Runtime {
     session: Option<KBox<M5Session>>,
     application: bool,
     faulted: bool,
-    application_generation: u32,
-    application_compute_generation: u32,
+    application_generation: u64,
+    application_compute_generation: u64,
 }
 
 impl M5Runtime {
@@ -382,7 +382,7 @@ impl M5Runtime {
         usc_required: [u64; 2],
     ) -> Result<crate::m5::completion::M5GraphicsCompletion> {
         if !self.application || self.is_crashed() { return Err(ENODEV); }
-        // Reuse retired ring storage while keeping completion stamps unique.
+        // Reuse retired ring storage while keeping 40-bit SKSM stamps monotonic.
         if self.application_generation >= MAX_GRAPHICS_GENERATION { return Err(EBUSY); }
         let generation = self.application_generation + 1;
         let session = self.session.as_deref_mut().ok_or(EIO)?;

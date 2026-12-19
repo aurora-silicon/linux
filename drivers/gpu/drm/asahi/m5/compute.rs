@@ -38,7 +38,7 @@ pub(crate) struct M5ComputeDescriptor {
     pub(crate) queue_id: u32,
     pub(crate) queue_ordinal: u32,
     pub(crate) has_event: bool,
-    pub(crate) submission_index: u32,
+    pub(crate) submission_index: u64,
     pub(crate) status: [u64; 2],
     pub(crate) shared_control: u64,
     pub(crate) shared_control_enabled: bool,
@@ -83,7 +83,7 @@ pub(crate) fn encode_m5_compute_descriptor(
         (0xf20, (p.registers.dispatch_identity >> 32) as u32),
         (0xf28, u32::MAX), (0xf50, p.event_machine_stamp),
         (0xf54, p.queue_id), (0xf58, p.queue_ordinal),
-        (0xf5c, u32::from(p.has_event)), (0xf60, p.submission_index),
+        (0xf5c, u32::from(p.has_event)),
         (0xf70, p.descriptor_work_ordinal),
     ] {
         raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
@@ -94,6 +94,7 @@ pub(crate) fn encode_m5_compute_descriptor(
         (0xed8, p.registers.preempt_base), (0xee0, p.cdm_terminator),
         (0xf08, 0x0000_0001_5402_4201),
         (0xf40, p.dispatch_stamps[0]), (0xf48, p.dispatch_stamps[1]),
+        (0xf60, p.submission_index),
         (0xf68, p.registers.dispatch_identity & 0xffff_ffff),
         (0xf7c, p.status[0]), (0xf84, p.status[1]),
         (0xfb2, p.shared_control), (0xfcb, p.zero_page),
@@ -242,5 +243,55 @@ pub(crate) fn encode_m5_compute_registers(
         bytes[offset + 4..offset + 12].copy_from_slice(&register.value.to_le_bytes());
     }
     Ok(())
+}
+
+#[kernel::macros::kunit_tests(asahi_m5_compute_descriptor)]
+mod tests {
+    use super::*;
+    use kernel::prelude::*;
+
+    #[test]
+    fn encodes_40bit_kick_timestamp_and_wrapped_stamp() {
+        let mut raw = KVec::with_capacity(M5_COMPUTE_DESCRIPTOR_BYTES, GFP_KERNEL).unwrap();
+        raw.resize(M5_COMPUTE_DESCRIPTOR_BYTES, 0, GFP_KERNEL).unwrap();
+        let kick = 0x0012_3456_789au64;
+        let desc = M5ComputeDescriptor {
+            registers: M5ComputeParameters {
+                preempt_base: 0x10_0002_0000,
+                cdm_base: 0x10_0001_0000,
+                dispatch_identity: 0x0000_0001_0000_0001,
+                context_id: 1,
+                work_ordinal: 0,
+                robustness: 0x10_0002_4000,
+                operand_state_base: 0x10_0000_0000,
+                private_pool_hw_id: 1,
+                descriptor_control_530: 0x54b,
+                descriptor_control_538: 0xf5,
+                descriptor_flag_60a: false,
+                descriptor_flag_60b: false,
+            },
+            submit_sequence: 0,
+            scheduler_record: 0xffff_fc20_c040_4000,
+            descriptor_low_alias: 0x70_0038_0000,
+            cdm_terminator: 0x10_0001_002c,
+            dispatch_stamps: [0xffff_fc20_c041_0040, 0xffff_fc20_c041_0080],
+            event_machine_stamp: 0,
+            queue_id: 12,
+            queue_ordinal: 0,
+            has_event: false,
+            submission_index: kick,
+            status: [0xffff_fc20_c041_00c0, 0xffff_fc20_c041_00c8],
+            shared_control: 0xffff_fc20_c101_c000,
+            shared_control_enabled: true,
+            event_metadata: [0; 16],
+            zero_page: 0xffff_fc20_c040_8000,
+            owner_id: 1,
+            descriptor_work_ordinal: 0,
+        };
+        assert_eq!(encode_m5_compute_descriptor(desc, &mut raw), Ok(()));
+        assert_eq!(u32::from_le_bytes(raw[0xf50..0xf54].try_into().unwrap()), 0);
+        assert_eq!(u64::from_le_bytes(raw[0xf60..0xf68].try_into().unwrap()), kick);
+        assert_eq!(u64::from_le_bytes(raw[0xf68..0xf70].try_into().unwrap()), 1);
+    }
 }
 

@@ -7,8 +7,8 @@
 use super::{graphics_job::M5GraphicsJob, graphics_usc,
     firmware_view::FirmwareDataView, MappedObject};
 use crate::{driver::AsahiDrmDevice, m5::submission, m5::command,
-    m5::channel, m5::completion::{graphics_pointer_head, GRAPHICS_POINTER_COUNT,
-    MAX_GRAPHICS_GENERATION}, m5::compute, m5::sksm, mmu};
+    m5::channel, m5::completion::{graphics_pointer_head, graphics_stamp_value,
+    GRAPHICS_POINTER_COUNT, MAX_GRAPHICS_GENERATION}, m5::compute, m5::sksm, mmu};
 use kernel::prelude::*;
 
 pub(super) const QUEUE_ID: u8 = 12;
@@ -25,11 +25,11 @@ const _: () = assert!(CONFIG + 0x300 <= CONTROL);
 /// appends the same three -- descriptor, channel config, kick -- so the
 /// producer head runs 1, 4, 7, ... (mod 0x500) exactly as
 /// graphics_pointer_head() does for queues 10/11.
-pub(super) const fn compute_pointer_head(generation: u32) -> u32 {
+pub(super) const fn compute_pointer_head(generation: u64) -> u32 {
     graphics_pointer_head(generation)
 }
 
-pub(super) const fn compute_generation_admitted(generation: u32) -> bool {
+pub(super) const fn compute_generation_admitted(generation: u64) -> bool {
     generation >= 1 && generation <= MAX_GRAPHICS_GENERATION
 }
 
@@ -156,7 +156,7 @@ impl M5ApplicationCompute {
     /// the next generation's completion gate before the dispatch even ran.
     fn encode_descriptor(descriptor: &mut MappedObject, job: &M5GraphicsJob,
         command: &command::TranslatedComputeCommand, storage: u64,
-        generation: u32) -> Result {
+        generation: u64) -> Result {
         if !compute_generation_admitted(generation) { return Err(EINVAL); }
         descriptor.with_bytes_mut(|out| {
             out[0x4000..0x4000 + 0xc8].fill(0);
@@ -178,7 +178,8 @@ impl M5ApplicationCompute {
                 descriptor_low_alias: DESC_LOW,
                 cdm_terminator: command.control_stream_terminator,
                 dispatch_stamps: [SIGNALS + 0x40, SIGNALS + 0x80],
-                event_machine_stamp: generation * 0x100, queue_id: u32::from(QUEUE_ID),
+                event_machine_stamp: graphics_stamp_value(generation),
+                queue_id: u32::from(QUEUE_ID),
                 queue_ordinal: 0, has_event: false, submission_index: generation,
                 status: [SIGNALS + 0xc0, SIGNALS + 0xc8],
                 shared_control: job.usc_control(), shared_control_enabled: true,
@@ -188,9 +189,9 @@ impl M5ApplicationCompute {
         })
     }
 
-    fn prepare_entry(generation: u32) -> Result<sksm::PreparedM5SksmEntry> {
+    fn prepare_entry(generation: u64) -> Result<sksm::PreparedM5SksmEntry> {
         if !compute_generation_admitted(generation) { return Err(EINVAL); }
-        let stamp = u64::from(generation);
+        let stamp = generation;
         sksm::prepare_m5_sksm_entry(sksm::M5SksmQueue {
             id: QUEUE_ID, priority: 2, current_stamp: stamp, submitted: 0,
             previous_stamp: if generation == 1 { None } else { Some(stamp - 1) },
@@ -207,18 +208,19 @@ impl M5ApplicationCompute {
         }).map_err(|_| EINVAL)
     }
 
-    fn prepare_kick(generation: u32) -> Result<[u8; 21]> {
+    fn prepare_kick(generation: u64) -> Result<[u8; 21]> {
         if !compute_generation_admitted(generation) { return Err(EINVAL); }
-        sksm::encode_m5_sksm_add_kicks(QUEUE_ID, 2, u64::from(generation), 1)
+        sksm::encode_m5_sksm_add_kicks(QUEUE_ID, 2, generation, 1)
             .map_err(|_| EINVAL)
     }
 
     /// Stage a further dispatch on the installed queue. Nothing here is
     /// published: the producer head moves only in publish_dispatch().
     pub(super) fn prepare_next_dispatch(&mut self, job: &M5GraphicsJob,
-        command: &command::TranslatedComputeCommand, generation: u32) -> Result {
+        command: &command::TranslatedComputeCommand, generation: u64) -> Result {
         if generation < 2 || !compute_generation_admitted(generation) { return Err(EINVAL); }
-        if self.counters()? != [compute_pointer_head(generation - 1); 3]
+        let previous_head = compute_pointer_head(generation - 1);
+        if self.counters()? != [previous_head; 3]
             || !self.installed()? { return Err(EBUSY); }
         Self::encode_descriptor(&mut self.descriptor, job, command,
             self.storage, generation)?;
@@ -239,9 +241,10 @@ impl M5ApplicationCompute {
             out[CONFIG + 0x200..CONFIG + 0x200 + kick.len()].copy_from_slice(&kick);
             for (index, address) in [DESC, GRAPH + CONFIG as u64 + 0x100,
                 GRAPH + CONFIG as u64 + 0x200].into_iter().enumerate() {
-                let absolute = 1 + (generation as usize - 1) * 3 + index;
-                let offset = ITEMS + (absolute % GRAPHICS_POINTER_COUNT as usize) * 8;
-                if absolute < GRAPHICS_POINTER_COUNT as usize
+                let slot = (previous_head as usize + index) % GRAPHICS_POINTER_COUNT as usize;
+                let offset = ITEMS + slot * 8;
+                if generation <= u64::from(GRAPHICS_POINTER_COUNT)
+                    && 1 + (generation - 1) * 3 + (index as u64) < u64::from(GRAPHICS_POINTER_COUNT)
                     && out[offset..offset + 8].iter().any(|byte| *byte != 0) {
                     return Err(EBUSY);
                 }
@@ -270,7 +273,7 @@ impl M5ApplicationCompute {
             && (header >> 16) & 0xff == 4 && bitmap == 1u64 << QUEUE_ID)
     }
 
-    pub(super) fn publish_dispatch(&mut self, generation: u32) -> Result {
+    pub(super) fn publish_dispatch(&mut self, generation: u64) -> Result {
         if !compute_generation_admitted(generation) { return Err(EINVAL); }
         if self.counters()? != [compute_pointer_head(generation - 1); 3]
             || !self.installed()? { return Err(EBUSY); }
@@ -289,11 +292,11 @@ impl M5ApplicationCompute {
         })
     }
 
-    pub(super) fn complete(&mut self, signalled: u128, generation: u32) -> Result<bool> {
+    pub(super) fn complete(&mut self, signalled: u128, generation: u64) -> Result<bool> {
         if !compute_generation_admitted(generation) { return Err(EINVAL); }
         Ok(self.counters()? == [compute_pointer_head(generation); 3]
             && self.completion(signalled)?
-                .complete_at(LIST, QUEUE_ID, generation * 0x100))
+                .complete_at(LIST, QUEUE_ID, graphics_stamp_value(generation)))
     }
 }
 
