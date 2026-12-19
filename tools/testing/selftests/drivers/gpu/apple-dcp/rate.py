@@ -889,7 +889,7 @@ def publication(root):
     state = n['state']
     state = state.replace('struct apple_connector {', '''struct drm_device { void *dev; struct { bool mutex; } mode_config; };
 struct drm_connector { struct drm_device *dev; int registration_state; void *state;
-    struct { struct { unsigned min_vfreq,max_vfreq; } monitor_range; int width_mm,height_mm; } display_info;
+    struct { struct { unsigned min_vfreq,max_vfreq; } monitor_range; int width_mm,height_mm; u16 source_physical_address; } display_info;
 };
 struct apple_connector {''')
     state = state.replace('    struct { int registration_state; } base;', '    struct drm_connector base;')
@@ -974,6 +974,8 @@ static bool cancel_work_sync(struct work_struct *w) { assert(!w->scheduled); ret
 /* Native audio is out of scope: reject entry instead of silently queueing it. */
 static void dcp_external_audio_start(struct apple_dcp *d) { assert(!d->external_native); }
 static void av_audio_sink_changed(struct apple_dcp *d) { (void)d; }
+/* CEC is out of scope: the sink EDID address handoff is a no-op. */
+static void dcp_cec_set_edid_phys_addr(struct apple_dcp *d,u16 pa) { (void)d;(void)pa; }
 /* The stubbed read always carries an EDID: nothing asks for a re-probe. */
 static bool dcpavserv_edid_retry(struct apple_dcp *d,u64 e) { (void)d;(void)e;assert(0);return false; }
 static void dcpavserv_edid_retry_reset(struct apple_dcp *d) { assert(d->dcpavserv.lock); }
@@ -1367,7 +1369,7 @@ def panel_dimensions(root):
     unit = unit.replace('bool modes_lock,modes_admitted,',
                         'bool external_physically_absent,modes_lock,modes_admitted,', 1)
     # The connector's physical size, which DRM keeps in display_info.
-    old = 'struct { struct { unsigned min_vfreq,max_vfreq; } monitor_range; int width_mm,height_mm; } display_info;'
+    old = 'struct { struct { unsigned min_vfreq,max_vfreq; } monitor_range; int width_mm,height_mm; u16 source_physical_address; } display_info;'
     assert unit.count(old) == 1
     dcp = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
     unit = unit.replace(block(unit, 'static bool __attribute__((unused)) dcp_has_panel('),

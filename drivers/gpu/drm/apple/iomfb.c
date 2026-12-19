@@ -4200,6 +4200,8 @@ notify:
 	dcp_test_point(dcp, DCP_TEST_HOTPLUG_EVENT);
 	if (connected && connector == dcp->fixed_connector)
 		dcp_cec_poll_edid(dcp);
+	else if (connector == dcp->fixed_connector)
+		dcp_cec_set_edid_phys_addr(dcp, CEC_PHYS_ADDR_INVALID);
 	/* The announcement already decided what an H17P external reports. */
 	if (gated)
 		drm_kms_helper_connector_hotplug_event(&connector->base);
@@ -5254,6 +5256,10 @@ int dcp_get_modes(struct drm_connector *connector)
 			apple_connector->drm_edid_firmware_derived = false;
 			if (dcp->hw.link_report)
 				dcp_note_edid(apple_connector, apple_connector->drm_edid);
+			/* The sink's own EDID: its HDMI VSDB address for CEC. */
+			if (apple_connector == dcp->fixed_connector)
+				dcp_cec_set_edid_phys_addr(dcp,
+					connector->display_info.source_physical_address);
 		}
 	} else {
 		u64 generation = 0;

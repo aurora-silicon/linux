@@ -71,6 +71,16 @@ struct dcp_cec {
 	bool pa_reconcile_pending;
 	bool la_sync_pending;
 
+	/*
+	 * Fallback physical address from the sink EDID that DRM parsed (HDMI
+	 * VSDB), for firmware that reports none. drm_pa is the latest DRM
+	 * value (INVALID while unplugged); drm_pa_applied is the address the
+	 * fallback put on the adapter, INVALID if it did not.
+	 */
+	u16 drm_pa;
+	u16 drm_pa_applied;
+	bool drm_pa_pending;
+
 	u64 tx_seq;
 	u64 tx_active_seq;
 	unsigned long tx_started;
@@ -417,6 +427,61 @@ static void dcp_cec_rx_work(struct work_struct *work)
 	}
 }
 
+/*
+ * The firmware query or report had no valid physical address: let the DRM
+ * EDID fallback apply again if DRM has one.
+ */
+static void dcp_cec_rearm_drm_pa(struct dcp_cec *cec)
+{
+	guard(spinlock_irqsave)(&cec->lock);
+	if (!cec->stopping && cec->drm_pa != CEC_PHYS_ADDR_INVALID)
+		cec->drm_pa_pending = true;
+}
+
+/* The adapter holds the address the DRM EDID fallback applied. */
+static bool dcp_cec_drm_pa_held(struct dcp_cec *cec, struct cec_adapter *adap)
+{
+	u16 cur = READ_ONCE(adap->phys_addr);
+
+	guard(spinlock_irqsave)(&cec->lock);
+	return cur != CEC_PHYS_ADDR_INVALID && cur == cec->drm_pa_applied &&
+	       cur == cec->drm_pa;
+}
+
+/*
+ * Never overrides the firmware: a valid DRM address is applied only while
+ * the adapter has none or still holds an earlier fallback address, and an
+ * unplug withdraws it only while the adapter still holds the address the
+ * fallback applied.
+ */
+static void dcp_cec_apply_drm_pa(struct dcp_cec *cec, struct cec_adapter *adap,
+				 u16 pa)
+{
+	u16 cur = READ_ONCE(adap->phys_addr);
+	bool withdraw = false;
+	bool apply = false;
+
+	scoped_guard(spinlock_irqsave, &cec->lock) {
+		if (cec->stopping || cec->sleeping || cec->drm_pa != pa)
+			return;
+		if (pa != CEC_PHYS_ADDR_INVALID) {
+			if (cur == CEC_PHYS_ADDR_INVALID ||
+			    (cur == cec->drm_pa_applied && cur != pa)) {
+				cec->drm_pa_applied = pa;
+				apply = true;
+			}
+		} else if (cec->drm_pa_applied != CEC_PHYS_ADDR_INVALID) {
+			withdraw = cur == cec->drm_pa_applied;
+			cec->drm_pa_applied = CEC_PHYS_ADDR_INVALID;
+		}
+	}
+
+	if (apply)
+		cec_s_phys_addr(adap, pa, false);
+	else if (withdraw)
+		cec_phys_addr_invalidate(adap);
+}
+
 static void dcp_cec_lifecycle_open(struct dcp_cec *cec,
 				   struct cec_adapter *adap,
 				   struct apple_epic_service *srv, u64 gen)
@@ -457,8 +522,10 @@ static void dcp_cec_lifecycle_open(struct dcp_cec *cec,
 	 * poll after the hotplug EDID read can supply the address later.
 	 */
 	if (dcp_cec_cmd_get_edid_attrs(srv, &pa) != 0 ||
-	    pa == CEC_PHYS_ADDR_INVALID)
+	    pa == CEC_PHYS_ADDR_INVALID) {
+		dcp_cec_rearm_drm_pa(cec);
 		return;
+	}
 
 	scoped_guard(spinlock_irqsave, &cec->lock) {
 		has_newer_pa = cec->pa_event_pending ||
@@ -491,6 +558,8 @@ static void dcp_cec_lifecycle_work(struct work_struct *work)
 		bool do_la_sync = false;
 		bool sync_enabled = false;
 		u16 sync_la_mask = 0;
+		bool do_drm_pa = false;
+		u16 drm_pa = CEC_PHYS_ADDR_INVALID;
 		u64 gen = 0;
 
 		scoped_guard(spinlock_irqsave, &cec->lock) {
@@ -546,6 +615,10 @@ static void dcp_cec_lifecycle_work(struct work_struct *work)
 				srv = afk_service_get(cec->srv);
 				gen = cec->gen;
 				do_poll_pa = !!srv;
+			} else if (cec->drm_pa_pending) {
+				cec->drm_pa_pending = false;
+				drm_pa = cec->drm_pa;
+				do_drm_pa = true;
 			}
 		}
 
@@ -590,6 +663,8 @@ static void dcp_cec_lifecycle_work(struct work_struct *work)
 				if (adap && dcp_cec_gen_current(cec, srv, gen) &&
 				    pa != CEC_PHYS_ADDR_INVALID)
 					cec_s_phys_addr(adap, pa, false);
+				else if (pa == CEC_PHYS_ADDR_INVALID)
+					dcp_cec_rearm_drm_pa(cec);
 			}
 			afk_service_put(srv);
 			continue;
@@ -617,10 +692,12 @@ static void dcp_cec_lifecycle_work(struct work_struct *work)
 				if (ret >= 0)
 					ret = dcp_cec_cmd_get_edid_attrs(srv, &pa);
 				if (dcp_cec_gen_current(cec, srv, gen)) {
-					if (!ret && pa != CEC_PHYS_ADDR_INVALID)
+					if (!ret && pa != CEC_PHYS_ADDR_INVALID) {
 						cec_s_phys_addr(adap, pa, false);
-					else
+					} else if (!dcp_cec_drm_pa_held(cec, adap)) {
 						cec_phys_addr_invalidate(adap);
+						dcp_cec_rearm_drm_pa(cec);
+					}
 				}
 			}
 			afk_service_put(srv);
@@ -633,11 +710,20 @@ static void dcp_cec_lifecycle_work(struct work_struct *work)
 			if (adap &&
 			    READ_ONCE(adap->phys_addr) == CEC_PHYS_ADDR_INVALID &&
 			    dcp_cec_ensure_open(cec, srv, gen) >= 0 &&
-			    dcp_cec_cmd_get_edid_attrs(srv, &pa) == 0 &&
-			    pa != CEC_PHYS_ADDR_INVALID &&
-			    dcp_cec_gen_current(cec, srv, gen))
-				cec_s_phys_addr(adap, pa, false);
+			    dcp_cec_cmd_get_edid_attrs(srv, &pa) == 0) {
+				if (pa != CEC_PHYS_ADDR_INVALID &&
+				    dcp_cec_gen_current(cec, srv, gen))
+					cec_s_phys_addr(adap, pa, false);
+				else if (pa == CEC_PHYS_ADDR_INVALID)
+					dcp_cec_rearm_drm_pa(cec);
+			}
 			afk_service_put(srv);
+			continue;
+		}
+
+		if (do_drm_pa) {
+			if (adap)
+				dcp_cec_apply_drm_pa(cec, adap, drm_pa);
 			continue;
 		}
 
@@ -852,6 +938,8 @@ static struct dcp_cec *dcp_cec_ensure_state(struct apple_dcp *dcp)
 		return NULL;
 
 	cec->dcp = dcp;
+	cec->drm_pa = CEC_PHYS_ADDR_INVALID;
+	cec->drm_pa_applied = CEC_PHYS_ADDR_INVALID;
 	mutex_init(&cec->open_lock);
 	spin_lock_init(&cec->lock);
 	spin_lock_init(&cec->rx_lock);
@@ -936,6 +1024,9 @@ static void dcp_cec_stop_and_drain(struct dcp_cec *cec)
 		cec->poll_pa_pending = false;
 		cec->pa_reconcile_pending = false;
 		cec->la_sync_pending = false;
+		/* The adapter goes away; drm_pa stays for a rebind. */
+		cec->drm_pa_pending = false;
+		cec->drm_pa_applied = CEC_PHYS_ADDR_INVALID;
 		if (cec->terminate_pending) {
 			cec->terminate_pending = false;
 			if (cec->srv && cec->gen == cec->terminate_gen) {
@@ -1027,6 +1118,8 @@ int dcp_cec_register_connector(struct apple_dcp *dcp,
 		/* Re-open a pinned service across component unbind/rebind. */
 		cec->opened_gen = 0;
 		cec->open_attempted_gen = 0;
+		cec->drm_pa_applied = CEC_PHYS_ADDR_INVALID;
+		cec->drm_pa_pending = cec->drm_pa != CEC_PHYS_ADDR_INVALID;
 	}
 
 	WRITE_ONCE(cec->adap, adap);
@@ -1040,7 +1133,7 @@ int dcp_cec_register_connector(struct apple_dcp *dcp,
 	}
 
 	scoped_guard(spinlock_irqsave, &cec->lock) {
-		if (!cec->stopping && cec->srv)
+		if (!cec->stopping && (cec->srv || cec->drm_pa_pending))
 			queue_work(system_dfl_wq, &cec->lifecycle_work);
 	}
 
@@ -1100,6 +1193,33 @@ void dcp_cec_poll_edid(struct apple_dcp *dcp)
 	}
 }
 
+/*
+ * DRM parsed the sink EDID of the fixed HDMI connector (@phys_addr is its
+ * HDMI VSDB source physical address), or the sink went away
+ * (CEC_PHYS_ADDR_INVALID). Some firmware never reports a physical address
+ * through GetEDIDAttributes or the EDID attributes report even with an HDMI
+ * sink connected; the adapter then takes the address from the EDID.
+ * Needs no EPIC service and sends no RPC.
+ */
+void dcp_cec_set_edid_phys_addr(struct apple_dcp *dcp, u16 phys_addr)
+{
+	struct dcp_cec *cec;
+
+	if (!dcp || !dcp->cec ||
+	    dcp->fixed_connector_type != DRM_MODE_CONNECTOR_HDMIA)
+		return;
+
+	cec = dcp->cec;
+	scoped_guard(spinlock_irqsave, &cec->lock) {
+		cec->drm_pa = phys_addr;
+		if (cec->stopping)
+			return;
+		cec->drm_pa_pending = true;
+		if (!cec->sleeping && READ_ONCE(cec->adap))
+			queue_work(system_dfl_wq, &cec->lifecycle_work);
+	}
+}
+
 bool dcp_cec_busy(struct apple_dcp *dcp)
 {
 	struct dcp_cec *cec;
@@ -1142,9 +1262,12 @@ void dcp_cec_pm_sleep(struct apple_dcp *dcp, bool sleep)
 			if (cec->srv && !cec->hpd_event_pending &&
 			    !cec->pa_event_pending)
 				cec->pa_reconcile_pending = true;
+			if (cec->drm_pa != CEC_PHYS_ADDR_INVALID ||
+			    cec->drm_pa_applied != CEC_PHYS_ADDR_INVALID)
+				cec->drm_pa_pending = true;
 			if (cec->srv || cec->pa_invalidate_pending ||
 			    cec->hpd_event_pending || cec->pa_event_pending ||
-			    cec->la_sync_pending)
+			    cec->la_sync_pending || cec->drm_pa_pending)
 				queue_work(system_dfl_wq, &cec->lifecycle_work);
 		}
 	}

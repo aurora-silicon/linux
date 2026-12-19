@@ -1325,6 +1325,155 @@ static void cec_adap_pm_sleep_local_disable_and_clear_la_test(struct kunit *test
 	dcp_cec_test_teardown(ctx);
 }
 
+/* A full-length HPD report body (status in byte 0). */
+static void dcp_cec_emit_hpd(struct apple_epic_service *srv, bool hpd)
+{
+	u8 body[DCP_CEC_RPT_HPD_LEN] = {};
+
+	body[0] = hpd;
+	dcp_cec_emit_report(srv, DCP_CEC_RPT_HPD, body, sizeof(body));
+}
+
+/*
+ * Firmware that never reports a physical address (GetEDIDAttributes and the
+ * EDID attributes report both say f.f.f.f) while DRM has the sink EDID: the
+ * adapter takes the HDMI VSDB address from DRM and drops it on unplug.
+ */
+static void cec_adap_drm_edid_pa_fallback_test(struct kunit *test)
+{
+	struct dcp_cec_test_ctx *ctx = dcp_cec_test_setup(test);
+	struct dcp_cec *cec = ctx->dcp->cec;
+	struct cec_adapter *adap = cec->adap;
+	unsigned int edid_calls;
+
+	ctx->dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	ctx->dcp->avep = ctx->ep;
+	ctx->ep->endpoint = AV_ENDPOINT;
+	ctx->ep->compact = false;
+	ctx->srv[0].ops = &dcp_cec_classic_ops[2];
+
+	/* No EPIC service yet: the EDID address alone, and no RPC for it. */
+	dcp_cec_set_edid_phys_addr(ctx->dcp, 0x1000);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x1000);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->get_edid_calls, 0U);
+
+	/* DRM unplug withdraws it. */
+	dcp_cec_set_edid_phys_addr(ctx->dcp, CEC_PHYS_ADDR_INVALID);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, CEC_PHYS_ADDR_INVALID);
+
+	/* The service opens, the firmware has no address, DRM does. */
+	ctx->edid_pa = CEC_PHYS_ADDR_INVALID;
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPDPCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 1U);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, CEC_PHYS_ADDR_INVALID);
+
+	dcp_cec_set_edid_phys_addr(ctx->dcp, 0x1000);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x1000);
+
+	/* The hotplug poll does not query over an address the adapter has. */
+	edid_calls = ctx->get_edid_calls;
+	dcp_cec_poll_edid(ctx->dcp);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->get_edid_calls, edid_calls);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x1000);
+
+	/* Firmware HPD low drops it; HPD high with no firmware PA restores it. */
+	dcp_cec_emit_hpd(&ctx->srv[0], 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, CEC_PHYS_ADDR_INVALID);
+	dcp_cec_emit_hpd(&ctx->srv[0], 1);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x1000);
+
+	/* Resume reconcile with no firmware PA keeps the EDID address. */
+	KUNIT_EXPECT_TRUE(test, dcp_cec_drm_pa_held(cec, adap));
+	dcp_cec_pm_sleep(ctx->dcp, true);
+	dcp_cec_pm_sleep(ctx->dcp, false);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x1000);
+
+	/* A new sink EDID moves it, unplug withdraws it. */
+	dcp_cec_set_edid_phys_addr(ctx->dcp, CEC_PHYS_ADDR_INVALID);
+	dcp_cec_set_edid_phys_addr(ctx->dcp, 0x2000);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x2000);
+	dcp_cec_set_edid_phys_addr(ctx->dcp, CEC_PHYS_ADDR_INVALID);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, CEC_PHYS_ADDR_INVALID);
+	dcp_cec_set_edid_phys_addr(ctx->dcp, 0x2000);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x2000);
+
+	/* Unregister and rebind keep the DRM address for the new adapter. */
+	dcp_cec_test_teardown(ctx);
+	KUNIT_EXPECT_EQ(test, cec->drm_pa, (u16)0x2000);
+	KUNIT_EXPECT_FALSE(test, cec->drm_pa_pending);
+	KUNIT_EXPECT_EQ(test, cec->drm_pa_applied, CEC_PHYS_ADDR_INVALID);
+}
+
+/* A valid firmware address always wins over the DRM EDID fallback. */
+static void cec_adap_drm_edid_pa_firmware_wins_test(struct kunit *test)
+{
+	struct dcp_cec_test_ctx *ctx = dcp_cec_test_setup(test);
+	struct dcp_cec *cec = ctx->dcp->cec;
+	struct cec_adapter *adap = cec->adap;
+	u8 edid_body[DCP_CEC_RPT_EDID_ATTRS_LEN] = {};
+
+	ctx->edid_pa = 0x2100;
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPAVCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x2100);
+
+	/* DRM reading another address does not override the firmware. */
+	dcp_cec_set_edid_phys_addr(ctx->dcp, 0x1000);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x2100);
+
+	/* Nor does a DRM unplug take away an address it never applied. */
+	dcp_cec_set_edid_phys_addr(ctx->dcp, CEC_PHYS_ADDR_INVALID);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x2100);
+
+	/* Firmware HPD low still invalidates. */
+	dcp_cec_emit_hpd(&ctx->srv[0], 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, CEC_PHYS_ADDR_INVALID);
+
+	/* Fallback first, then a firmware report replaces it ... */
+	ctx->edid_pa = CEC_PHYS_ADDR_INVALID;
+	dcp_cec_emit_hpd(&ctx->srv[0], 1);
+	dcp_cec_set_edid_phys_addr(ctx->dcp, 0x1000);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x1000);
+
+	put_unaligned_le16(0x3400, edid_body + 0x00);
+	dcp_cec_emit_report(&ctx->srv[0], DCP_CEC_RPT_EDID_ATTRS,
+			    edid_body, sizeof(edid_body));
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x3400);
+
+	/* ... and the DRM unplug leaves the firmware's address alone. */
+	dcp_cec_set_edid_phys_addr(ctx->dcp, CEC_PHYS_ADDR_INVALID);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x3400);
+
+	/* Sleep with no pending fallback leaves the firmware address. */
+	ctx->edid_pa = 0x3400;
+	dcp_cec_pm_sleep(ctx->dcp, true);
+	dcp_cec_pm_sleep(ctx->dcp, false);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x3400);
+
+	dcp_cec_test_teardown(ctx);
+}
+
 static struct kunit_case dcp_cec_adap_cases[] = {
 	KUNIT_CASE(cec_adap_pa_and_terminate_test),
 	KUNIT_CASE(cec_adap_la_mask_and_singleton_replace_test),
@@ -1346,6 +1495,8 @@ static struct kunit_case dcp_cec_adap_cases[] = {
 	KUNIT_CASE(cec_adap_pm_sleep_same_service_reconcile_test),
 	KUNIT_CASE(cec_adap_pm_sleep_terminate_without_replacement_test),
 	KUNIT_CASE(cec_adap_pm_sleep_local_disable_and_clear_la_test),
+	KUNIT_CASE(cec_adap_drm_edid_pa_fallback_test),
+	KUNIT_CASE(cec_adap_drm_edid_pa_firmware_wins_test),
 	{}
 };
 
