@@ -108,16 +108,20 @@ extern "C" {
     fn sep_tk_set_blob_len(p: *mut c_void, n: c_uint);
 }
 
-/// Soundness rests on [`unregister`] resetting the framework's static calls
-/// before it reclaims the `Arc`: no op runs after that, and while one runs the
-/// pointer is live.
+/// Soundness rests on [`unregister`] calling `sep_tk_unregister()` before
+/// reclaiming the `Arc`: the C shim withdraws the trusted-key source and then
+/// takes its `sep_tk_registration_lock` rwsem for write, draining every
+/// in-flight `tk_seal`/`tk_unseal`/`tk_get_random` callback and clearing the
+/// shim pointers before returning. `tk_init` and `tk_exit` run synchronously
+/// under `sep_tk_register()` / `sep_tk_unregister()`, while `SEP` is live.
 fn with_sep<T>(f: impl FnOnce(&SepData) -> T) -> Option<T> {
     let ptr = SEP.load(Ordering::Acquire);
     if ptr.is_null() {
         return None;
     }
     // SAFETY: produced by `into_foreign` in `register`, reclaimed only by
-    // `unregister` after ops stop dispatching, so live for this borrow.
+    // `unregister` after `sep_tk_unregister()` drains every active callback,
+    // so live for this borrow.
     let borrow = unsafe { <Arc<SepData> as ForeignOwnable>::borrow(ptr) };
     Some(f(&borrow))
 }
@@ -326,8 +330,9 @@ pub(crate) fn register(sep: Arc<SepData>) -> Result<()> {
 }
 
 /// Safe to call even if [`register`] never ran. Resets the framework's static
-/// calls and runs `exit()` before reclaiming the `Arc`, so no op is in flight
-/// against freed data once this returns.
+/// calls, runs `exit()`, and drains every in-flight callback under the shim's
+/// `sep_tk_registration_lock` write lock before reclaiming the `Arc`, so no op
+/// can run against freed data once this returns.
 pub(crate) fn unregister() {
     if SEP.load(Ordering::Acquire).is_null() {
         return;
