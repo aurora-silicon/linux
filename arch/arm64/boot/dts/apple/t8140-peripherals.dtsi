@@ -320,7 +320,7 @@
 		      <0x3 0x02000000 0x0 0x1000000>;
 		#clock-cells = <1>;
 		apple,pmgr = <&pmgr>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	/* ADT /arm-io/aop-gpio; coprocessor/firmware ownership unqualified. */

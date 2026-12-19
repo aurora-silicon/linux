@@ -203,6 +203,12 @@ struct dcp_display_mode {
 	 */
 	bool sdr_unsafe;
 	/*
+	 * The timing has SDR color elements and UnsafeColorElementIDs lists
+	 * every one of them, DSC or not: the firmware judges that the link to
+	 * the display cannot carry it. Outside the external SDR path.
+	 */
+	bool sdr_link_unsafe;
+	/*
 	 * The timing's DSCRequiredColorElementIDs lists its default SDR element
 	 * (color_mode_id) or its PQ element. Taken from the timing's own list:
 	 * colors[] keeps only the best DCP_MAX_COLOR_ENTRIES and can drop either.
@@ -252,6 +258,15 @@ struct dimension {
  */
 #define DCP_MAX_TIMING_MODES 1024
 
+/*
+ * The range of a backlight the DCP drives, in nits, as the display's
+ * DisplayAttributes give it (dcp_display_backlight_nits()); a @max_nits of 0
+ * for a display without one.
+ */
+struct dcp_display_backlight {
+	u32 min_nits, max_nits;
+};
+
 int parse(const void *blob, size_t size, struct dcp_parse_ctx *ctx);
 bool dcp_property_complete(const void *blob, size_t received, size_t advertised);
 #if IS_ENABLED(CONFIG_KUNIT)
@@ -300,6 +315,8 @@ int parse_panel_product_metadata(struct dcp_parse_ctx *handle,
 int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
 			     int *height_mm, bool *backlight_control,
 			     u32 *bl_min, u32 *bl_max);
+struct dcp_display_backlight dcp_display_backlight_nits(bool backlight_control,
+							u32 bl_min, u32 bl_max);
 int parse_epic_service_init(struct dcp_parse_ctx *handle, const char **name,
 			    const char **class, s64 *unit, bool h17p_keys,
 			    bool epic_unit_first);

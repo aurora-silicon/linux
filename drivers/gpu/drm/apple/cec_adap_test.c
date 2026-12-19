@@ -185,6 +185,7 @@ static struct dcp_cec_test_ctx *dcp_cec_test_setup(struct kunit *test)
 	ctx->dcp = kunit_kzalloc(test, sizeof(*ctx->dcp), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx->dcp);
 	ctx->dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	ctx->dcp->hdmi_cec = true;
 
 	ctx->ep = kunit_kzalloc(test, sizeof(*ctx->ep), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx->ep);
@@ -1001,6 +1002,50 @@ static void cec_adap_classic_ep29_lifecycle_test(struct kunit *test)
 	dcp_cec_test_teardown(ctx);
 }
 
+/*
+ * A fixed HDMI port without apple,hdmi-cec (no CEC line on the board) gets no
+ * CEC service, no CEC-only AV endpoint and no adapter, whatever the firmware
+ * offers.
+ */
+static void cec_adap_unwired_port_test(struct kunit *test)
+{
+	struct dcp_cec_test_ctx *ctx = dcp_cec_test_setup(test);
+	struct dcp_cec *cec = ctx->dcp->cec;
+
+	ctx->dcp->hdmi_cec = false;
+
+	/* Compact 0x2b, as offered on a desktop processor. */
+	ctx->dcp->avep = ctx->ep;
+	KUNIT_EXPECT_FALSE(test, dcp_cec_has_endpoint(ctx->dcp));
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPDPCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 0U);
+	KUNIT_EXPECT_NULL(test, cec->srv);
+
+	/* Classic 0x29 on firmware 27.x, as on the M2 Mac mini (J473). */
+	ctx->dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	ctx->ep->endpoint = AV_ENDPOINT;
+	ctx->ep->compact = false;
+	ctx->srv[0].ops = &dcp_cec_classic_ops[2];
+	KUNIT_EXPECT_FALSE(test, dcp_cec_has_endpoint(ctx->dcp));
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPDPCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 0U);
+	KUNIT_EXPECT_NULL(test, cec->srv);
+
+	/* No CEC-only AV endpoint is started either. */
+	ctx->dcp->avep = NULL;
+	KUNIT_EXPECT_EQ(test, dcp_cec_init_avep(ctx->dcp), 0);
+	KUNIT_EXPECT_NULL(test, ctx->dcp->avep);
+
+	/* The same port with apple,hdmi-cec is admitted. */
+	ctx->dcp->hdmi_cec = true;
+	ctx->dcp->avep = ctx->ep;
+	KUNIT_EXPECT_TRUE(test, dcp_cec_has_endpoint(ctx->dcp));
+}
+
 static void cec_adap_classic_ep29_fw_gate_test(struct kunit *test)
 {
 	static const enum dcp_firmware_version refused[] = {
@@ -1296,6 +1341,7 @@ static struct kunit_case dcp_cec_adap_cases[] = {
 	KUNIT_CASE(cec_adap_stop_and_drain_retires_pending_terminate_test),
 	KUNIT_CASE(cec_adap_classic_ep29_lifecycle_test),
 	KUNIT_CASE(cec_adap_classic_ep29_fw_gate_test),
+	KUNIT_CASE(cec_adap_unwired_port_test),
 	KUNIT_CASE(cec_adap_pm_sleep_pauses_and_resumes_test),
 	KUNIT_CASE(cec_adap_pm_sleep_same_service_reconcile_test),
 	KUNIT_CASE(cec_adap_pm_sleep_terminate_without_replacement_test),

@@ -468,7 +468,7 @@ static int of_irq_parse_pci(const struct pci_dev *pdev, struct of_phandle_args *
 	struct pci_dev *ppdev;
 	__be32 laddr[3];
 	u8 pin;
-	int rc;
+	int rc, len;
 
 	/*
 	 * Check if we have a device node, if yes, fallback to standard
@@ -543,6 +543,14 @@ static int of_irq_parse_pci(const struct pci_dev *pdev, struct of_phandle_args *
 		pin = pci_swizzle_interrupt_pin(pdev, pin);
 		pdev = ppdev;
 	}
+
+	/*
+	 * An explicitly empty interrupt-map on an MSI-capable node means legacy
+	 * INTx pins are not wired; return quietly without logging an error.
+	 */
+	if (of_property_present(ppnode, "msi-parent") &&
+	    of_find_property(ppnode, "interrupt-map", &len) && !len)
+		return -ENODEV;
 
 	out_irq->np = ppnode;
 	out_irq->args_count = 1;
