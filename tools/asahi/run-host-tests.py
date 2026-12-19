@@ -1643,6 +1643,9 @@ ASAHI_TESTS = {
                                    'encrypted-extent', 'compressed', 'hole', 'gap', 'no-size-limit',
                                    'no-binding', 'first-calibration', 'no-pairing', 'trust-bytes',
                                    'trust-name', 'no-reseal', 'standalone-fscl'), out()),
+    'xe-egpu-16k-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('remapped-align-page-size', 'mem-pool-short-alloc',
+                                   'drop-dumb-nonposted-sys', 'dg2-force-probe-always'), out()),
     'bar-safe-tests.py': [(out('--output'), PASS)],
 }
 
