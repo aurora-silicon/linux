@@ -6951,6 +6951,20 @@ impl Queue {
             // The render pair belongs to the VM, even with multiple queues.
             return g.classic_comp.as_ref().is_some_and(|pipe| self.classic_compute_idle(pipe));
         }
+        if self.spec.is_tier3() {
+            let comp_idle = g
+                .tier3_comp_fence
+                .as_ref()
+                .is_none_or(|f| shim::fence_is_signaled(f.raw()));
+            let rend_idle = g
+                .tier3_render_fence
+                .as_ref()
+                .is_none_or(|f| shim::fence_is_signaled(f.raw()));
+            return comp_idle
+                && rend_idle
+                && g.backlog.iter().all(|b| b.is_empty())
+                && self.fw.tier3_vm_idle_trylock(self.vm.uid());
+        }
         let idle = g.sksm_compute.as_ref().is_none_or(|c| c.is_drained() && c.pool_settled())
             && g.sksm_render.as_ref().is_none_or(|r| r.is_drained())
             && g.sksm_siblings.iter().all(|s| {

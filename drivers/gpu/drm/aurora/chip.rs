@@ -1661,10 +1661,9 @@ impl ChipSpec {
     }
 
     /// Idle reclaim needs a drain check for every engine using the VM.
-    /// Tier 3 also uses CmdAbi::Classic but has a separate submission path.
     #[inline]
     pub(crate) const fn private_heap(&self) -> bool {
-        self.is_classic() || matches!(self.cmd_abi, CmdAbi::SksmHal200 | CmdAbi::SksmHal300)
+        self.is_classic_or_tier3() || matches!(self.cmd_abi, CmdAbi::SksmHal200 | CmdAbi::SksmHal300)
     }
 
     #[inline]

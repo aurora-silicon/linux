@@ -1631,7 +1631,38 @@ impl Tier3Runtime {
         }
     }
 
-    fn drain_retired_ts(&self) {
+    /// Non-blocking check for whether `vm_uid` has zero in-flight Tier 3 compute
+    /// or render work (including unread firmware DM retired cursors). Safe to call
+    /// from OS shrinker and reclaim paths: returns `false` if `submit` is contended
+    /// or the runtime is unhealthy.
+    pub(crate) fn vm_idle_trylock(&self, vm_uid: u64) -> bool {
+        if !self.healthy.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(s) = self.submit.try_lock() else {
+            return false;
+        };
+        let comp_slot_busy = s
+            .comp_slot_vm
+            .iter()
+            .any(|v| v.as_ref().is_some_and(|vm| vm.uid() == vm_uid));
+        let comp_drained = s.compute_queue.retired_cursor() == s.compute_queue.head;
+        if tier3_vm_busy(comp_slot_busy, s.last_comp_vm_uid, vm_uid, comp_drained) {
+            return false;
+        }
+        let rend_slot_busy = s.render.slot_state.iter().any(|st| {
+            matches!(st, RenderSlotState::InFlight { _vm, .. } if _vm.uid() == vm_uid)
+        }) || s
+            .render
+            .active_render_vm
+            .as_ref()
+            .is_some_and(|vm| vm.uid() == vm_uid);
+        let rend_drained = s.ta_queue.retired_cursor() == s.ta_queue.head
+            && s.fs_queue.retired_cursor() == s.fs_queue.head;
+        !tier3_vm_busy(rend_slot_busy, s.render.last_vm_uid, vm_uid, rend_drained)
+    }
+
+    pub(crate) fn drain_retired_ts(&self) {
         self.comp_slot.drain_retired_timestamps();
         self.render_slot.drain_retired_timestamps();
     }
