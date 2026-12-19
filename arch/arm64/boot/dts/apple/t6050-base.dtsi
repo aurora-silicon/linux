@@ -320,7 +320,7 @@
 			clock-latency-ns = <120000>;
 			opp-microwatt = <4466400>;
 		};
-		t6050_p_opp_3648: opp10 {
+		opp10 {
 			opp-hz = /bits/ 64 <3648000000>;
 			opp-level = <10>;
 			clock-latency-ns = <120000>;
@@ -344,7 +344,7 @@
 			clock-latency-ns = <120000>;
 			opp-microwatt = <6853400>;
 		};
-		opp14 {
+		t6050_p_opp_4188: opp14 {
 			opp-hz = /bits/ 64 <4188000000>;
 			opp-level = <14>;
 			clock-latency-ns = <120000>;
