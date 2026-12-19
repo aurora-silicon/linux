@@ -527,15 +527,13 @@ pub(crate) enum ComputeSetup {
 /// slot and the work queue's index in the command's tracking record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ComputeSlots {
-    /// G14G, as its encoder has always written them: the event slot in JobMeta +0x18 and in
-    /// StartCompute +0x34; JobMeta +0x14 stays zero.
-    Combined,
-    /// G14X. JobMeta +0x10 holds the event's (stamp value, slot) pair, so the slot lands in
-    /// JobMeta +0x14, and JobMeta +0x18 holds the work queue's index ([`COMPUTE_QUEUE_INDEX`]).
-    /// StartCompute carries the index at +0x3c and the slot at `start_slot` (+0x170). The G14S
-    /// firmware indexes its per-slot table with that StartCompute byte and the tracking record
-    /// with the index (its post-processing sets a bit of tracking +0x70 and a pointer at
-    /// tracking +0x74 + 8 * index).
+    /// Both G14G/G13G and G14X on firmware 27.2: JobMeta +0x10 holds the event's
+    /// (stamp value, slot) pair, so the slot lands in JobMeta +0x14, and JobMeta +0x18 holds
+    /// the work queue's index ([`COMPUTE_QUEUE_INDEX`]). StartCompute carries the index at
+    /// +0x34 + `start_shift` (+0x34 on G14G, +0x3c on G14X) and the event slot at
+    /// `start_slot` (+0x168 on G14G, +0x170 on G14X). Firmware indexes its per-slot table
+    /// with that StartCompute byte and the tracking record with the index (its post-processing
+    /// sets a bit of tracking +0x70 and a pointer at tracking +0x74 + 8 * index).
     Split { start_slot: usize },
 }
 
@@ -637,8 +635,9 @@ const START_SLOT: usize = 0x34;
 const START_JOB_PARAMETERS2: usize = 0x3c;
 const START_FLAG: usize = 0x158;
 const START_SEQUENCE: usize = 0x160;
-/// The G14X StartCompute's last word, the event slot (the command's slot word at +0x824; the
-/// G14S firmware reads it as a byte).
+/// The G14G/G14X StartCompute's last word, the event slot (the command's slot word at
+/// `JobMeta + 0x14`; firmware reads it as a byte).
+const START_EVENT_SLOT_G14G: usize = 0x168;
 const START_EVENT_SLOT_G14X: usize = 0x170;
 
 /// The G14G 27.2 compute command (0x358 bytes): JobParameters1 at +0x68 (13.5 G14 values for
@@ -652,7 +651,7 @@ pub(crate) const COMPUTE_G14G: ComputeLayout = ComputeLayout {
     encoder_mask: 0x270,
     samplers: COMPUTE_SAMPLER_HEAP,
     job_meta: 0x298,
-    slots: ComputeSlots::Combined,
+    slots: ComputeSlots::Split { start_slot: START_EVENT_SLOT_G14G },
     flush_stamps: COMPUTE_FLUSH_STAMPS,
     command_time: 0x2c4,
     timestamps: 0x2cc,
@@ -842,18 +841,15 @@ const PARAMETERS_UNK_38: u64 = 0x8c60;
 const PARAMETERS_UNK_58: u64 = 1;
 
 /// Encodes a type-3 compute command and its start/finish stream in the family's layout. Both
-/// buffers must be zeroed. Returns `false`, writing nothing, if either is too small or if a
-/// G14X event slot is not below [`EVENT_SLOTS`].
+/// buffers must be zeroed. Returns `false`, writing nothing, if either is too small or if the
+/// event slot is not below [`EVENT_SLOTS`].
 pub(crate) fn encode_compute(l: &ComputeLayout, cmd: &mut [u8], stream: &mut [u8],
                              c: &ComputeCommand) -> bool {
     if cmd.len() < l.command_bytes || stream.len() < l.stream_bytes() {
         return false;
     }
-    let (meta_slot, start_slot) = match l.slots {
-        ComputeSlots::Combined => (None, None),
-        ComputeSlots::Split { start_slot } => (Some(c.slot), Some(start_slot)),
-    };
-    if meta_slot.is_some() && c.slot >= EVENT_SLOTS {
+    let ComputeSlots::Split { start_slot } = l.slots;
+    if c.slot >= EVENT_SLOTS {
         return false;
     }
     put32(cmd, 0, COMPUTE_COMMAND);
@@ -884,10 +880,8 @@ pub(crate) fn encode_compute(l: &ComputeLayout, cmd: &mut [u8], stream: &mut [u8
     put64(cmd, l.job_meta, c.stamp);
     put64(cmd, l.job_meta + 8, c.fw_stamp);
     put32(cmd, l.job_meta + 0x10, c.stamp_value);
-    if let Some(slot) = meta_slot {
-        put32(cmd, l.job_meta + 0x14, slot);
-    }
-    put32(cmd, l.job_meta + 0x18, meta_slot.map_or(c.slot, |_| COMPUTE_QUEUE_INDEX));
+    put32(cmd, l.job_meta + 0x14, c.slot);
+    put32(cmd, l.job_meta + 0x18, COMPUTE_QUEUE_INDEX);
     // flush_stamps, as the render commands and the M3 27.2 compute command set it.
     put32(cmd, l.flush_stamps, 1);
     put64(cmd, l.timestamps, c.timestamps);
@@ -919,10 +913,8 @@ pub(crate) fn encode_compute(l: &ComputeLayout, cmd: &mut [u8], stream: &mut [u8
     put64(stream, START_STATE + s, c.compute_state);
     put64(stream, START_QUEUE + s, c.queue);
     put32(stream, START_CONTEXT + s, c.context);
-    put32(stream, START_SLOT + s, start_slot.map_or(c.slot, |_| COMPUTE_QUEUE_INDEX));
-    if let Some(at) = start_slot {
-        put32(stream, at, c.slot);
-    }
+    put32(stream, START_SLOT + s, COMPUTE_QUEUE_INDEX);
+    put32(stream, start_slot, c.slot);
     put64(stream, START_JOB_PARAMETERS2 + s, c.cmd_va + l.job_parameters2 as u64);
     put64(stream, START_FLAG + s, c.cmd_va + l.start_flag as u64);
     let [first, wait, second, finish, end] = l.stream_ops();
@@ -3016,7 +3008,8 @@ mod tests {
         put64(cmd, 0x298, c.stamp);
         put64(cmd, 0x2a0, c.fw_stamp);
         put32(cmd, 0x2a8, c.stamp_value);
-        put32(cmd, 0x2b0, c.slot);
+        put32(cmd, 0x2ac, c.slot);
+        put32(cmd, 0x2b0, COMPUTE_QUEUE_INDEX);
         put32(cmd, 0x2b4, 1);
         put64(cmd, 0x2cc, c.timestamps);
         put64(cmd, 0x2d4, c.timestamps + 8);
@@ -3040,7 +3033,8 @@ mod tests {
         put64(stream, 0x14, c.compute_state);
         put64(stream, 0x1c, c.queue);
         put32(stream, 0x24, c.context);
-        put32(stream, 0x34, c.slot);
+        put32(stream, 0x34, COMPUTE_QUEUE_INDEX);
+        put32(stream, 0x168, c.slot);
         put64(stream, 0x3c, cmd_va + 0x1f4);
         put64(stream, 0x158, cmd_va + 0x340);
         for (at, op, selected) in [(0x16c, 0x8000_0003u32, 0x2ccu64), (0x1bc, 3, 0x2d4)] {
@@ -3111,7 +3105,8 @@ mod tests {
         assert_eq!(l.setup, ComputeSetup::Parameters { pointee: 0x18, parameters: 0x68 });
         assert_eq!((l.stream, l.job_parameters2, l.preempt, l.encoder_mask), (0x1e8, 0x1f4, 0x220, 0x270));
         assert_eq!((l.samplers, l.job_meta, l.flush_stamps), (0x284, 0x298, 0x2b4));
-        assert_eq!(l.slots, ComputeSlots::Combined);
+        assert_eq!(l.slots, ComputeSlots::Split { start_slot: START_EVENT_SLOT_G14G });
+        assert_eq!(START_EVENT_SLOT_G14G + 4, l.start_bytes());
         assert_eq!((l.command_time, l.timestamps, l.user_timestamps), (0x2c4, 0x2cc, 0x2dc));
         assert_eq!((l.timestamp_words, l.finish_word), ([0x314, 0x264], 0x304));
         assert_eq!((l.latch, l.start_flag, l.start_shift, l.wait_for_idle), (0x334, 0x340, 0, 0x0080_0000));
@@ -3293,6 +3288,28 @@ mod tests {
         // index where the post-processing indexes the tracking record (+0x828) with it.
         assert_eq!((word32(&cmd, 0x824), word32(&stream, 0x170)), (c.slot, c.slot));
         assert_eq!((word32(&cmd, 0x828), word32(&stream, 0x3c)), (0, 0));
+    }
+
+    /// G14G/G13G 27.2 firmware likewise stores the event slot in JobMeta +0x14 (+0x2ac) and
+    /// StartCompute +0x168 while keeping the work-queue tracking index 0 in JobMeta +0x18 (+0x2b0)
+    /// and StartCompute +0x34. Writing a non-zero event slot into JobMeta +0x18 / StartCompute
+    /// +0x34 faults ASC firmware on G13G.
+    #[test]
+    fn the_g14g_tracking_index_stays_in_the_record() {
+        for c in sample_commands() {
+            let (mut cmd, mut stream) = ([0u8; G14G_COMMAND], [0u8; STREAM]);
+            assert!(encode_compute(&COMPUTE_G14G, &mut cmd, &mut stream, &c));
+            let index = word32(&cmd, COMPUTE_G14G.job_meta + 0x18) as usize;
+            assert_eq!(index, COMPUTE_QUEUE_INDEX as usize);
+            assert!(0x74 + 8 * index + 8 <= 0xc8);
+            assert_eq!(word32(&cmd, COMPUTE_G14G.job_meta + 0x14), c.slot);
+            assert_eq!(word32(&stream, START_SLOT), COMPUTE_QUEUE_INDEX);
+            assert_eq!(word32(&stream, START_EVENT_SLOT_G14G), c.slot);
+        }
+        let (mut cmd, mut stream) = ([0u8; G14G_COMMAND], [0u8; STREAM]);
+        let bad = ComputeCommand { slot: EVENT_SLOTS, ..sample_commands()[0] };
+        assert!(!encode_compute(&COMPUTE_G14G, &mut cmd, &mut stream, &bad));
+        assert!(cmd.iter().all(|&b| b == 0) && stream.iter().all(|&b| b == 0));
     }
 
     /// The post-processing callback marks the queue's index in the command's 0xc8-byte
