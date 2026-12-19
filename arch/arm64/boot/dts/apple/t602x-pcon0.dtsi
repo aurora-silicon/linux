@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/* Boards with the first HDMI protocol converter. */
+
+&i2c8 {
+	status = "okay";
+
+	display-converter@8 {
+		compatible = "apple,t6020-display-pcon", "apple,display-pcon";
+		reg = <0x8>;
+	};
+};
