@@ -94,7 +94,7 @@ macro_rules! shim_nonnull {
 
 opaque_types!(
     PmCtx, AppleMbox, ClpcCtx, CoolingCtx, FeedQosCtx, FwMemHandle,
-    RtWorkerCtx, WorkCtx, DelayedWorkCtx, GemVmapCookie,
+    RtWorkerCtx, WorkCtx, DelayedWorkCtx, HrtimerCtx, GemVmapCookie,
 );
 
 #[allow(improper_ctypes)]
@@ -161,6 +161,9 @@ extern "C" {
     fn aurora_shim_delayed_work_alloc(
         fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void,
     ) -> *mut DelayedWorkCtx;
+    fn aurora_shim_hrtimer_alloc(
+        fn_cb: unsafe extern "C" fn(*mut c_void) -> u64, ctx: *mut c_void,
+    ) -> *mut HrtimerCtx;
     fn aurora_shim_gem_vmap(
         obj: *mut bindings::drm_gem_object, cookie_out: *mut *mut GemVmapCookie,
     ) -> *mut c_void;
@@ -456,6 +459,9 @@ shim_nonnull!(
     fn work_destroy => aurora_shim_work_destroy(work_ctx: *mut WorkCtx);
     fn delayed_work_cancel => aurora_shim_delayed_work_cancel(dwork_ctx: *mut DelayedWorkCtx);
     fn delayed_work_destroy => aurora_shim_delayed_work_destroy(dwork_ctx: *mut DelayedWorkCtx);
+    fn hrtimer_cancel => aurora_shim_hrtimer_cancel(timer_ctx: *mut HrtimerCtx);
+    fn hrtimer_disable => aurora_shim_hrtimer_disable(timer_ctx: *mut HrtimerCtx);
+    fn hrtimer_destroy => aurora_shim_hrtimer_destroy(timer_ctx: *mut HrtimerCtx);
     fn clpc_poke => aurora_shim_clpc_poke(ctx: *mut ClpcCtx);
     fn clpc_set_power_mw => aurora_shim_clpc_set_power_mw(ctx: *mut ClpcCtx, power_mw: u32);
 );
@@ -467,6 +473,9 @@ shim_nonnull!(
     ) -> bool;
     fn delayed_work_mod => aurora_shim_delayed_work_mod(
         dwork_ctx: *mut DelayedWorkCtx, delay_ms: u32,
+    ) -> bool;
+    fn hrtimer_arm => aurora_shim_hrtimer_arm(
+        timer_ctx: *mut HrtimerCtx, delay_ns: u64,
     ) -> bool;
 );
 unsafe_send_sync!(
@@ -875,6 +884,15 @@ pub(crate) fn delayed_work_alloc(
 ) -> *mut DelayedWorkCtx {
     // SAFETY: caller ensures `ctx` remains valid until `delayed_work_destroy` completes.
     unsafe { aurora_shim_delayed_work_alloc(fn_cb, ctx) }
+}
+
+#[inline]
+pub(crate) fn hrtimer_alloc(
+    fn_cb: unsafe extern "C" fn(*mut c_void) -> u64,
+    ctx: *mut c_void,
+) -> *mut HrtimerCtx {
+    // SAFETY: caller ensures `ctx` remains valid until `hrtimer_destroy` completes.
+    unsafe { aurora_shim_hrtimer_alloc(fn_cb, ctx) }
 }
 
 #[inline]

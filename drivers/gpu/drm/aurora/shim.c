@@ -130,6 +130,11 @@ bool aurora_shim_delayed_work_arm(void *dwork_ctx, unsigned int delay_ms);
 bool aurora_shim_delayed_work_mod(void *dwork_ctx, unsigned int delay_ms);
 void aurora_shim_delayed_work_cancel(void *dwork_ctx);
 void aurora_shim_delayed_work_destroy(void *dwork_ctx);
+void *aurora_shim_hrtimer_alloc(u64 (*fn)(void *), void *ctx);
+bool aurora_shim_hrtimer_arm(void *timer_ctx, u64 delay_ns);
+void aurora_shim_hrtimer_cancel(void *timer_ctx);
+void aurora_shim_hrtimer_disable(void *timer_ctx);
+void aurora_shim_hrtimer_destroy(void *timer_ctx);
 void *aurora_shim_gem_vmap(struct drm_gem_object *obj, void **cookie_out);
 void aurora_shim_gem_vunmap(struct drm_gem_object *obj, void *cookie);
 void aurora_shim_clean_range(const void *addr, size_t len);
@@ -1183,6 +1188,106 @@ void aurora_shim_delayed_work_destroy(void *dwork_ctx)
 	if (!item)
 		return;
 	cancel_delayed_work_sync(&item->dwork);
+	kfree(item);
+}
+
+struct aurora_hrtimer_ctx {
+	struct hrtimer timer;
+	spinlock_t lock;
+	u64 (*fn)(void *);
+	void *ctx;
+	bool disabled;
+};
+
+static enum hrtimer_restart aurora_hrtimer_trampoline(struct hrtimer *t)
+{
+	struct aurora_hrtimer_ctx *item =
+		container_of(t, struct aurora_hrtimer_ctx, timer);
+	unsigned long flags;
+	u64 next_ns;
+	bool disabled;
+
+	spin_lock_irqsave(&item->lock, flags);
+	disabled = item->disabled;
+	spin_unlock_irqrestore(&item->lock, flags);
+	if (disabled)
+		return HRTIMER_NORESTART;
+
+	next_ns = item->fn(item->ctx);
+
+	spin_lock_irqsave(&item->lock, flags);
+	if (!next_ns || item->disabled) {
+		spin_unlock_irqrestore(&item->lock, flags);
+		return HRTIMER_NORESTART;
+	}
+	hrtimer_forward_now(t, ns_to_ktime(next_ns));
+	spin_unlock_irqrestore(&item->lock, flags);
+	return HRTIMER_RESTART;
+}
+
+void *aurora_shim_hrtimer_alloc(u64 (*fn)(void *), void *ctx)
+{
+	struct aurora_hrtimer_ctx *item;
+
+	if (!fn)
+		return NULL;
+	item = kzalloc(sizeof(*item), GFP_KERNEL);
+	if (!item)
+		return NULL;
+	spin_lock_init(&item->lock);
+	hrtimer_setup(&item->timer, aurora_hrtimer_trampoline, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL_HARD);
+	item->fn = fn;
+	item->ctx = ctx;
+	return item;
+}
+
+bool aurora_shim_hrtimer_arm(void *timer_ctx, u64 delay_ns)
+{
+	struct aurora_hrtimer_ctx *item = timer_ctx;
+	unsigned long flags;
+	bool armed = false;
+
+	if (!item || !delay_ns)
+		return false;
+	spin_lock_irqsave(&item->lock, flags);
+	if (!item->disabled && !hrtimer_active(&item->timer)) {
+		hrtimer_start(&item->timer, ns_to_ktime(delay_ns),
+			      HRTIMER_MODE_REL_HARD);
+		armed = true;
+	}
+	spin_unlock_irqrestore(&item->lock, flags);
+	return armed;
+}
+
+void aurora_shim_hrtimer_cancel(void *timer_ctx)
+{
+	struct aurora_hrtimer_ctx *item = timer_ctx;
+
+	if (item)
+		hrtimer_cancel(&item->timer);
+}
+
+void aurora_shim_hrtimer_disable(void *timer_ctx)
+{
+	struct aurora_hrtimer_ctx *item = timer_ctx;
+	unsigned long flags;
+
+	if (!item)
+		return;
+	spin_lock_irqsave(&item->lock, flags);
+	item->disabled = true;
+	spin_unlock_irqrestore(&item->lock, flags);
+	hrtimer_cancel(&item->timer);
+}
+
+void aurora_shim_hrtimer_destroy(void *timer_ctx)
+{
+	struct aurora_hrtimer_ctx *item = timer_ctx;
+
+	if (!item)
+		return;
+	aurora_shim_hrtimer_disable(item);
 	kfree(item);
 }
 

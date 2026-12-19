@@ -2569,16 +2569,46 @@ fw_work_cb! {
             } else if rt.recheck_due() {
                 // A wakeup can cover a compute or render batch of which only a prefix
                 // has retired, and the rest may arrive without another notification.
-                // Armed only while a flight is outstanding, so idle and fully drained
-                // passes add no timer.
-                shim::delayed_work_arm(
-                    load_ptr(&fw.tier3_recheck_work),
-                    crate::v27_2_rt::TIER3_RECHECK_MS,
+                // Arm an adaptive hardirq hrtimer only while a flight is outstanding,
+                // so idle and fully drained passes add no timer.
+                fw.tier3_recheck_step.store(0, Ordering::Relaxed);
+                shim::hrtimer_arm(
+                    load_ptr(&fw.tier3_recheck_timer),
+                    crate::v27_2_rt::TIER3_RECHECK_STEPS_NS[0],
                 );
             }
         }
     };
-    tier3_recheck_work_cb => |fw| queue_work(&fw.tier3_event_work);
+}
+
+unsafe extern "C" fn tier3_recheck_timer_cb(ctx: *mut c_void) -> u64 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` is a live `Firmware` pointer until `hrtimer_disable`/`hrtimer_destroy`.
+    let fw = unsafe { &*(ctx as *const Firmware) };
+    let state = {
+        let guard = fw.tier3.lock();
+        guard.as_ref().map(|rt| {
+            let (cs, c_ep) = rt.completed_compute_stamp();
+            let (rs, r_ep) = rt.completed_render_stamp();
+            let due = rt.recheck_due();
+            (cs, c_ep, rs, r_ep, due)
+        })
+    };
+    let Some((cs, c_ep, rs, r_ep, due)) = state else {
+        fw.tier3_recheck_step.store(0, Ordering::Relaxed);
+        return 0;
+    };
+    let retired = fw.retire_tier3_slots_values(cs, rs);
+    let progressed = retired != 0 || c_ep || r_ep;
+    if progressed {
+        queue_work(&fw.tier3_event_work);
+    }
+    let cur_step = fw.tier3_recheck_step.load(Ordering::Relaxed);
+    let (next_ns, next_step) = crate::v27_2_rt::tier3_recheck_next(due, progressed, cur_step);
+    fw.tier3_recheck_step.store(next_step, Ordering::Relaxed);
+    next_ns.unwrap_or(0)
 }
 
 const M5_BUNDLE_POLICY_OFF: usize = 0x5380;
@@ -3697,7 +3727,8 @@ pub(crate) struct Firmware {
     #[pin]
     tier3: SpinLockIrq<Option<Arc<crate::v27_2_rt::Tier3Runtime>>>,
     tier3_event_work: AtomicU64,
-    tier3_recheck_work: AtomicU64,
+    tier3_recheck_timer: AtomicU64,
+    tier3_recheck_step: AtomicU8,
     progress_watchdog: AtomicU64,
     wedged_work: AtomicU64,
     kick_in_flight: AtomicU32,
@@ -4148,7 +4179,8 @@ impl Firmware {
                 classic_power_steady: AtomicU64::new(0), classic_globals_cpu: AtomicU64::new(0),
                 power_epoch: Instant::now(), classic_recovery_active: AtomicBool::new(false),
                 tier3 <- new_spinlock_irq!(None), tier3_event_work: AtomicU64::new(0),
-                tier3_recheck_work: AtomicU64::new(0),
+                tier3_recheck_timer: AtomicU64::new(0),
+                tier3_recheck_step: AtomicU8::new(0),
                 kick_in_flight: AtomicU32::new(0), classic_last_fault_info: AtomicU64::new(0),
                 classic_last_fault_addr: AtomicU64::new(0),
                 classic_fault_read_deferred: AtomicBool::new(false),
@@ -4281,7 +4313,10 @@ impl Firmware {
         store_ptr(&fw.feed_qos, shim::feed_qos_alloc(u32::from(spec.feed_floor_pct)));
         if spec.is_tier3() {
             add_work(&fw.tier3_event_work, tier3_event_work_cb)?;
-            add_dwork(&fw.tier3_recheck_work, tier3_recheck_work_cb)?;
+            put_ptr(
+                &fw.tier3_recheck_timer,
+                shim::hrtimer_alloc(tier3_recheck_timer_cb, ctx).cast(),
+            )?;
             fw.boot_tier3(topo, &fw._asc, &fw._sgx)?;
         } else if spec.is_classic() {
             add_work(&fw.classic_reclaim_work, classic_reclaim_work_cb)?;
@@ -5411,6 +5446,7 @@ impl Firmware {
             return false;
         }
         if self.spec.is_tier3() {
+            self.tier3_recheck_step.store(0, Ordering::Relaxed);
             let state = {
                 let guard = self.tier3.lock();
                 guard.as_ref().map(|rt| {
@@ -10870,6 +10906,7 @@ impl Firmware {
 
     fn stage_a_pause_workers(&self) {
         shim::delayed_work_cancel(load_ptr(&self.progress_watchdog));
+        shim::hrtimer_cancel(load_ptr(&self.tier3_recheck_timer));
         shim::delayed_work_cancel(self.classic_power_work());
         shim::delayed_work_cancel(self.classic_scrub_work());
         shim::delayed_work_cancel(self.classic_waiter_work());
@@ -11175,9 +11212,10 @@ impl Firmware {
         shim::work_disable(feed_work);
         shim::work_disable(tier3_work);
         shim::feed_qos_destroy(feed_qos);
+        shim::hrtimer_disable(load_ptr(&self.tier3_recheck_timer));
         for dw in [
             &self.sksm_shrink_work, &self.sksm_scrub_work,
-            &self.channel_ack_work, &self.progress_watchdog, &self.tier3_recheck_work,
+            &self.channel_ack_work, &self.progress_watchdog,
         ] { shim::delayed_work_cancel(load_ptr(dw)); }
         let ww: *mut shim::WorkCtx = swap_ptr(&self.wedged_work);
         shim::work_disable(ww);
@@ -11355,9 +11393,10 @@ impl Firmware {
 impl PinnedDrop for Firmware {
     fn drop(self: Pin<&mut Self>) {
         self.shutdown();
+        shim::hrtimer_destroy(swap_ptr(&self.tier3_recheck_timer));
         for dw in [
             &self.sksm_shrink_work, &self.sksm_scrub_work, &self.channel_ack_work,
-            &self.progress_watchdog, &self.tier3_recheck_work,
+            &self.progress_watchdog,
             &self.m5_idle_work, &self.m5_thermal_work,
             &self.classic_power_work, &self.classic_scrub_work, &self.classic_waiter_work,
         ] { shim::delayed_work_destroy(swap_ptr(dw)); }
