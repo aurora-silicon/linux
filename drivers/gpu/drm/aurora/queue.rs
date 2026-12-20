@@ -1119,6 +1119,8 @@ pub(crate) struct ClassicRenderSubmit {
     pub(crate) new_queue: bool,
     pub(crate) ta_entries: u32,
     pub(crate) fs_entries: u32,
+    pub(crate) pair_id: u32,
+    pub(crate) seq: u64,
 }
 
 #[inline]
@@ -1128,6 +1130,7 @@ pub(crate) const fn can_coalesce_classic_render(
     !init_buffer
         && !next.new_queue
         && !existing.new_queue
+        && existing.pair_id == next.pair_id
         && existing.fs_qinfo_va == next.fs_qinfo_va
         && existing.ta_qinfo_va == next.ta_qinfo_va
         && existing.fs_event_id == next.fs_event_id
@@ -1152,6 +1155,7 @@ pub(crate) trait DoorbellPort {
     fn refused(&self, key: DoorbellKey, error: Error);
     fn enqueue_classic(
         &self, room: &mut Self::Room, qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
+        render_order: Option<(u32, u64)>,
     ) -> Result<u32>;
     fn ring_classic(&self, ch: u32) -> Result;
     fn refused_classic(&self, ch: u32, error: Error);
@@ -1179,23 +1183,29 @@ impl<P: DoorbellPort> DoorbellBatch<P> {
         }
         allocate(GFP_KERNEL)
     }
-    fn flush_classic_render(&mut self) {
+    fn enqueue_pending_classic_render(&mut self, defer_doorbell: bool) {
         let Some(mut p) = self.classic_render_pending.take() else { return; };
         let port = &self.port;
+        let order = Some((p.rec.pair_id, p.rec.seq));
         match port.enqueue_classic(
             &mut p.fs_room, p.rec.fs_qinfo_va, p.rec.fs_head, p.rec.fs_event_id, p.rec.new_queue,
+            order,
         ) {
             Ok(ch) => self.state.mark_classic_pending(ch),
             Err(e) => port.refused_classic(1, e),
         }
         match port.enqueue_classic(
             &mut p.ta_room, p.rec.ta_qinfo_va, p.rec.ta_head, p.rec.ta_event_id, p.rec.new_queue,
+            order,
         ) {
             Ok(ch) => self.state.mark_classic_pending(ch),
             Err(e) => port.refused_classic(0, e),
         }
         drop(p.fs_room);
         drop(p.ta_room);
+        if defer_doorbell && self.state.has_classic_hold() {
+            return;
+        }
         let mut classic_rang = None;
         let classic_rung = self.state.flush_classic(|ch| {
             classic_rang = Some(ch);
@@ -1204,6 +1214,9 @@ impl<P: DoorbellPort> DoorbellBatch<P> {
         if let (Err(error), Some(ch)) = (classic_rung, classic_rang) {
             port.refused_classic(ch, error);
         }
+    }
+    fn flush_classic_render(&mut self) {
+        self.enqueue_pending_classic_render(false);
     }
     pub(crate) fn flush(&mut self) {
         let port = &self.port;
@@ -1250,7 +1263,7 @@ impl<P: DoorbellPort> DoorbellBatch<P> {
     }
     pub(crate) fn publish_classic_render(
         &mut self, rec: ClassicRenderSubmit, mut fs_room: P::Room, mut ta_room: P::Room,
-        defer: bool, init_buffer: bool,
+        coalesce_tx: bool, defer_doorbell: bool, init_buffer: bool,
     ) {
         if self.state.classic_cross_engine(1) {
             self.flush();
@@ -1259,18 +1272,19 @@ impl<P: DoorbellPort> DoorbellBatch<P> {
             if can_coalesce_classic_render(&p.rec, &rec, init_buffer) {
                 p.rec.fs_head = rec.fs_head;
                 p.rec.ta_head = rec.ta_head;
+                p.rec.seq = rec.seq;
                 p.rec.ta_entries = p.rec.ta_entries.saturating_add(rec.ta_entries);
                 p.rec.fs_entries = p.rec.fs_entries.saturating_add(rec.fs_entries);
                 drop(fs_room);
                 drop(ta_room);
-                if !defer {
-                    self.flush_classic_render();
+                if !coalesce_tx {
+                    self.enqueue_pending_classic_render(defer_doorbell);
                 }
                 return;
             }
             self.flush_classic_render();
         }
-        if defer && !init_buffer && !rec.new_queue {
+        if coalesce_tx && !init_buffer && !rec.new_queue {
             let hold = if !self.state.has_classic_hold() { self.port.hold() } else { None };
             if self.state.has_classic_hold() || hold.is_some() {
                 self.state.hold_classic(hold);
@@ -1279,17 +1293,20 @@ impl<P: DoorbellPort> DoorbellBatch<P> {
                 return;
             }
         }
-        // Emit FS before TA immediately so FS barriers are armed before TA starts.
+        let ring_defer = defer_doorbell && !init_buffer && !rec.new_queue;
+        let order = Some((rec.pair_id, rec.seq));
+        // Emit FS before TA inside `rp_guard` so TX heads stay monotonic and FS barriers
+        // are armed before TA starts; only the RTKit doorbell may be deferred past unlock.
         match self.port.enqueue_classic(
-            &mut fs_room, rec.fs_qinfo_va, rec.fs_head, rec.fs_event_id, rec.new_queue,
+            &mut fs_room, rec.fs_qinfo_va, rec.fs_head, rec.fs_event_id, rec.new_queue, order,
         ) {
-            Ok(ch) => self.publish_classic(ch, false),
+            Ok(ch) => self.publish_classic(ch, ring_defer),
             Err(e) => self.port.refused_classic(1, e),
         }
         match self.port.enqueue_classic(
-            &mut ta_room, rec.ta_qinfo_va, rec.ta_head, rec.ta_event_id, rec.new_queue,
+            &mut ta_room, rec.ta_qinfo_va, rec.ta_head, rec.ta_event_id, rec.new_queue, order,
         ) {
-            Ok(ch) => self.publish_classic(ch, false),
+            Ok(ch) => self.publish_classic(ch, ring_defer),
             Err(e) => self.port.refused_classic(0, e),
         }
     }
@@ -1313,8 +1330,9 @@ impl<'a> DoorbellPort for &'a Firmware {
     }
     fn enqueue_classic(
         &self, room: &mut RingRoom<'a>, qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
+        render_order: Option<(u32, u64)>,
     ) -> Result<u32> {
-        self.enqueue_classic_work(room, qinfo_va, head, event_slot, new_queue)
+        self.enqueue_classic_work_ordered(room, qinfo_va, head, event_slot, new_queue, render_order)
     }
     fn ring_classic(&self, ch: u32) -> Result { self.ring_classic_doorbell(ch) }
     fn refused_classic(&self, ch: u32, error: Error) {
@@ -9109,11 +9127,13 @@ impl Queue {
         }
         let ta_entries = ta_head.wrapping_sub(ta_head_before) & 0xff;
         let fs_entries = fs_head.wrapping_sub(fs_head_before) & 0xff;
-        // Coalesce consecutive busy same-pipe Classic render passes into one FS + TA SubmitRecord,
-        // keeping cold-first / unregistered / InitBM passes separate so the GPU starts at once.
-        let defer = may_defer_classic_doorbell(
+        // Coalesce consecutive busy same-pipe Classic render passes inside a kick batch into one
+        // FS + TA SubmitRecord, while enqueueing single kicks and batch tails inside `rp_guard`
+        // so concurrent queues sharing one VM render pipe never emit TX heads out of order.
+        let defer_doorbell = may_defer_classic_doorbell(
             render_in_flight, false, is_first_r, cmds.get(ci + 1), drained,
         );
+        let coalesce_tx = defer_doorbell && cmds.get(ci + 1).is_some();
         let rec = ClassicRenderSubmit {
             fs_qinfo_va,
             ta_qinfo_va,
@@ -9124,9 +9144,13 @@ impl Queue {
             new_queue: is_first_r,
             ta_entries,
             fs_entries,
+            pair_id: pipe.pair_id,
+            seq: pipe.submitted,
         };
         if let (Some(fs_room), Some(ta_room)) = (room.take(), room2.take()) {
-            db.publish_classic_render(rec, fs_room, ta_room, defer, acq.init_buffer);
+            db.publish_classic_render(
+                rec, fs_room, ta_room, coalesce_tx, defer_doorbell, acq.init_buffer,
+            );
         }
         pipe.slot_target[rslot] = Some(target_stamp);
         pipe.slot_ta_head[rslot] = ta_head;
