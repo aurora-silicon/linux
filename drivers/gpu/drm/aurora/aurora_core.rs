@@ -1922,14 +1922,21 @@ mod tests {
         let sksm = ring::RenderLimits::KUNIT;
         let classic = ring::RenderLimits {
             classic: true, compute_flags: sksm.compute_flags & !ring::COST_MASK, ..sksm };
+        let tier3 = ring::RenderLimits {
+            scratch_va: Some((0x10_0000_0000, 0x70_0000_0000)), ..classic };
         for lim in [&sksm, &classic] {
             checks!(dc(base, base + 4, lim).is_ok());
             for (b, e) in [(0, 0x100), (base | 2, base + 0x100), (base, base + 0x102),
                 (base, base), (base + 0x100, base)] { eqs!(dc(b, e, lim).err() => Some(EINVAL)); }
         }
+        checks!(dc(base, base, &tier3).is_ok(), dc(base, base + 4, &tier3).is_ok());
+        for (b, e) in [(0, 0), (0, 0x100), (base | 2, base | 2), (base, base + 2),
+            (base + 4, base)] { eqs!(dc(b, e, &tier3).err() => Some(EINVAL)); }
         let huge = base + (1 << 31) + 4;
-        checks!(dc(base, huge, &sksm).is_ok(), dc(base, huge - 4, &classic).is_ok());
-        eqs!(dc(base, huge, &classic).err() => Some(EINVAL));
+        checks!(dc(base, huge, &sksm).is_ok(), dc(base, huge - 4, &classic).is_ok(),
+            dc(base, huge - 4, &tier3).is_ok());
+        eqs!(dc(base, huge, &classic).err() => Some(EINVAL),
+            dc(base, huge, &tier3).err() => Some(EINVAL));
         for f in [ring::COST_AUTO, ring::COST_LIGHT, ring::COST_HEAVY] {
             checks!(df(0, u64::from(u32::MAX), f, &sksm).is_ok());
             eqs!(df(0, 1 << 32, f, &sksm).err() => Some(EINVAL),
