@@ -3240,6 +3240,15 @@ pub(crate) struct Topology {
 }
 
 impl Topology {
+    pub(crate) fn memory_ledger(&self, spec: &ChipSpec) -> crate::gem::Ledger {
+        let limits = crate::gem::Ledger::new(self.memory_limit, self.client_memory_limit);
+        if spec.private_heap() {
+            limits.with_private_heap(self.total_system_ram)
+        } else {
+            limits
+        }
+    }
+
     pub(crate) fn discover(
         spec: &ChipSpec,
         sgx_base: *mut u8,

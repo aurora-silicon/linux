@@ -776,11 +776,7 @@ impl platform::Driver for AuroraPlatformDriver {
             /* Stage 4: RTKit firmware boot. The firmware reads the ledger's pressure for the kills it
              * holds (`fw::sksm_kill_now`). */
             dev_dbg!(dev, "Aurora GPU probe [4/5]: starting RTKit firmware\n");
-            let mut limits = crate::gem::Ledger::new(topo.memory_limit, topo.client_memory_limit);
-            if spec.private_heap() {
-                limits = limits.with_private_heap(topo.total_system_ram);
-            }
-            let ledger = Arc::new(limits, GFP_KERNEL)?;
+            let ledger = Arc::new(topo.memory_ledger(spec), GFP_KERNEL)?;
             let fw = Firmware::boot(
                 raw_dev,
                 raw_pdev,
