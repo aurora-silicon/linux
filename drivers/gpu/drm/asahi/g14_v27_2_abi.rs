@@ -3891,10 +3891,10 @@ mod tests {
         let wedged_before = (1..=64u64)
             .filter(|seed| pool_run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), false, 20_000).is_some())
             .count();
-        assert!(wedged_before > 0, "the model must reproduce the linux#7122 wedge");
+        // The model must reproduce the linux#7122 wedge under the old admission.
+        assert!(wedged_before > 0);
         for seed in 1..=64u64 {
-            assert_eq!(pool_run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), true, 20_000), None,
-                       "seed {seed}");
+            assert!(pool_run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), true, 20_000).is_none());
         }
     }
 }
