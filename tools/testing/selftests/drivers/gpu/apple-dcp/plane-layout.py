@@ -300,6 +300,9 @@ static bool apple_commit_underscan(struct apple_dcp *dcp, void *crtc, struct drm
         prefix += block(plane, 'static int apple_plane_check_scaled(') + '\n'
     else:
         prefix += '#define HAS_HW_SCALING 0\n'
+    if 'apple_primary_check_cursor(' in plane:
+        # The cursor-over-XRGB refusal has its own KUnit case (apple-dcp-v27).
+        prefix += 'static int apple_primary_check_cursor(struct drm_atomic_commit *c, struct drm_plane *p, struct drm_plane_state *s, struct apple_dcp *t) { (void)c; (void)p; (void)s; (void)t; return 0; }\n'
     for name in ('static int apple_plane_atomic_check(',
                  'static struct dcp_rect drm_to_dcp_rect(',
                  'static struct dcp_rect drm_to_dcp_rect_fp(',

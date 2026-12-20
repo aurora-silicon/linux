@@ -568,6 +568,30 @@ static int apple_cursor_check_primary(struct drm_atomic_commit *commit,
 	return -EINVAL;
 }
 
+/*
+ * A primary switched to XRGB under a cursor still shown, which a commit
+ * without the cursor in it does: refused as the cursor's check would.
+ */
+static int apple_primary_check_cursor(struct drm_atomic_commit *commit,
+				      struct drm_plane *plane,
+				      struct drm_plane_state *state,
+				      struct apple_dcp *target)
+{
+	struct drm_plane_state *cs;
+	struct drm_plane *cursor;
+
+	if (plane->type != DRM_PLANE_TYPE_PRIMARY || !target ||
+	    !target->cursor_has_surf)
+		return 0;
+	cursor = apple_crtc_cursor_plane(state->crtc);
+	if (!cursor || drm_atomic_get_new_plane_state(commit, cursor))
+		return 0;
+	cs = apple_plane_state_peek(commit, cursor);
+	if (IS_ERR(cs))
+		return PTR_ERR(cs);
+	return apple_cursor_check_primary(commit, state->crtc, cs, state);
+}
+
 static int apple_plane_atomic_check(struct drm_plane *plane,
 				    struct drm_atomic_commit *commit)
 {
@@ -643,21 +667,9 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 	if (!new_plane_state->visible)
 		return 0;
 
-	/* A primary switched to XRGB under a cursor still shown: as the cursor's check. */
-	if (plane->type == DRM_PLANE_TYPE_PRIMARY && target && target->cursor_has_surf) {
-		struct drm_plane *cursor = apple_crtc_cursor_plane(new_plane_state->crtc);
-
-		if (cursor && !drm_atomic_get_new_plane_state(commit, cursor)) {
-			struct drm_plane_state *cs = apple_plane_state_peek(commit, cursor);
-
-			if (IS_ERR(cs))
-				return PTR_ERR(cs);
-			ret = apple_cursor_check_primary(commit, new_plane_state->crtc,
-							 cs, new_plane_state);
-			if (ret)
-				return ret;
-		}
-	}
+	ret = apple_primary_check_cursor(commit, plane, new_plane_state, target);
+	if (ret)
+		return ret;
 
 	if (scaled)
 		return apple_plane_check_scaled(target, new_plane_state,
