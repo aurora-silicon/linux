@@ -12,6 +12,7 @@ config DRM_AURORA
 	depends on APPLE_PMP || !APPLE_PMP
 	select DRM_GEM_SHMEM_HELPER
 	select RUST_DRM_GEM_SHMEM_HELPER
+	select APPLE_PMP_REPORT if OF && PM
 	select APPLE_T6030_GPU_PMP_LINK if APPLE_DISPLAY_GATE
 	help
 	  Clean-slate Rust DRM driver for Apple Silicon AGX GPUs. Binds M1 and
