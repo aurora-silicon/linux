@@ -2938,6 +2938,30 @@ impl FwPoolInner {
 
 struct CachedPoolView(Arc<FwPool>);
 
+/// debugfs `drm-aurora/render_pairs`: how G17P queues of a GPU with two render pairs per queue
+/// use the second one ([`crate::queue::G17pPairPolicy`]): 1 one pair, 2 gated (default), 3 eager
+/// (claim whenever idle, place by load), 4 gated with fragment-only cross-pair fragment prefixes
+/// ([`crate::queue::g17p_partial_guard`]). Applies from the next render of every queue without a
+/// reboot; changes nothing where probe chose one pair.
+struct RenderPairsKnob;
+
+impl kernel::debugfs::Writer for RenderPairsKnob {
+    fn write(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
+        writeln!(f, "{}", crate::queue::g17p_pair_policy_raw())
+    }
+}
+
+impl kernel::debugfs::Reader for RenderPairsKnob {
+    fn read_from_slice(&self, reader: &mut kernel::uaccess::UserSliceReader) -> Result {
+        let mut buf = [0u8; 4];
+        let n = reader.len();
+        if n == 0 || n > buf.len() { return Err(EINVAL); }
+        reader.read_slice(&mut buf[..n])?;
+        let s = core::str::from_utf8(&buf[..n]).map_err(|_| EINVAL)?;
+        crate::queue::set_g17p_pair_policy(s.trim().parse::<u8>().map_err(|_| EINVAL)?)
+    }
+}
+
 impl kernel::debugfs::Writer for CachedPoolView {
     fn write(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
         let s = self.0.inner.lock().stats;
@@ -2957,6 +2981,9 @@ impl kernel::debugfs::Writer for CachedPoolView {
             ("queue_park_timeout", s.queue_park_timeout),
             ("render_pool_pressure_timeout", s.render_pool_pressure_timeout),
         ] {
+            writeln!(f, "{}={}", k, v)?;
+        }
+        for (k, v) in crate::queue::G17P_PAIR_STATS.rows() {
             writeln!(f, "{}={}", k, v)?;
         }
         Ok(())
@@ -5636,6 +5663,7 @@ pub(crate) struct Firmware {
     ledger: Arc<crate::gem::Ledger>,
     #[pin]
     _cached_pool: kernel::debugfs::File<CachedPoolView>,
+    _render_pairs: Pin<KBox<kernel::debugfs::File<RenderPairsKnob>>>,
     debugfs_state: Arc<DebugfsState>,
     _debugfs_files: Pin<KBox<DebugfsFiles>>,
     pool: Arc<FwPool>,
@@ -5842,6 +5870,8 @@ pub(crate) struct Firmware {
     #[pin]
     held_kills: Mutex<KVec<HeldKill>>,
     kill_beside_at: AtomicU64,
+    /// When a G17P pool placement last found the pool window full (`timer_ns`, 0: never).
+    g17p_pool_pressure_ns: AtomicU64,
     sksm_queues: AtomicU32,
     /// Queues that wait for their first render graph (`Queue::park_retry`).
     first_graph_waits: AtomicU32,
@@ -6247,6 +6277,9 @@ impl Firmware {
         let pool = FwPool::new(raw_dev, spec, uat.clone())?;
         let directory = kernel::debugfs::Dir::new(c"drm-aurora");
         let view = CachedPoolView(pool.clone());
+        let render_pairs = KBox::pin_init(
+            directory.read_write_file(c"render_pairs", RenderPairsKnob), GFP_KERNEL,
+        )?;
         let debugfs_state = DebugfsState::new(spec)?;
         let debugfs_files = create_debugfs_files(&directory, &debugfs_state)?;
         let progress = shim::Progress::new()?;
@@ -6431,6 +6464,7 @@ impl Firmware {
             pin_init!(Self {
                 raw_dev, spec, profile, uat, ledger,
                 _cached_pool <- directory.read_only_file(c"cached_pool", view),
+                _render_pairs: render_pairs,
                 debugfs_state, _debugfs_files: debugfs_files,
                 pool, _sgx: sgx, _asc: asc, sgx_phys, sgx_base, sgx_size, asc_base, asc_size,
                 mbox_pri, mbox_sec, rtk_pri: AtomicU64::new(0), rtk_sec: AtomicU64::new(0),
@@ -6560,8 +6594,8 @@ impl Firmware {
                 quarantined_sksm_render <- new_mutex!(quarantined_sksm_render_init),
                 sksm_quarantine_waiting: QuarantineWaiting::new(),
                 held_kills <- new_mutex!(KVec::new()),
-                kill_beside_at: AtomicU64::new(0), sksm_queues: AtomicU32::new(0),
-                first_graph_waits: AtomicU32::new(0),
+                kill_beside_at: AtomicU64::new(0), g17p_pool_pressure_ns: AtomicU64::new(0),
+                sksm_queues: AtomicU32::new(0), first_graph_waits: AtomicU32::new(0),
                 render_sibling_owners <- new_mutex!(KVec::new()),
                 g17p_comp_pool_owners <- new_mutex!(KVec::new()),
                 g17p_render_pool_owners <- new_mutex!(KVec::new()),
@@ -13485,6 +13519,27 @@ impl Firmware {
             return Ok(Some(va));
         }
         self.sksm_render_pool_arena.lock().try_alloc(bytes, PAGE_SIZE as u64)
+    }
+
+    /// Free bytes, and the largest free range, of the G17P pool window (both of its ranges).
+    pub(crate) fn g17p_pool_room(&self) -> (u64, u64) {
+        let (f0, l0) = { let a = self.m5_pool_arena.lock(); (a.free_bytes(), a.largest_free()) };
+        let (f1, l1) = {
+            let a = self.sksm_render_pool_arena.lock();
+            (a.free_bytes(), a.largest_free())
+        };
+        (f0 + f1, l0.max(l1))
+    }
+
+    /// A G17P pool placement found the pool window full.
+    pub(crate) fn note_g17p_pool_pressure(&self) {
+        self.g17p_pool_pressure_ns.store(crate::shim::timer_ns(), Ordering::Relaxed);
+    }
+
+    /// Whether a G17P pool placement found the pool window full in the last two seconds.
+    pub(crate) fn g17p_pool_pressure_recent(&self) -> bool {
+        let at = self.g17p_pool_pressure_ns.load(Ordering::Relaxed);
+        at != 0 && crate::shim::timer_ns().saturating_sub(at) < 2_000_000_000
     }
 
     pub(crate) fn free_g17p_pool_va(&self, gva: u64) {
