@@ -555,6 +555,27 @@ static bool xe_pt_exact_leaf_required_but_invalid(u64 addr, u64 next,
 		!xe_pt_hugepte_possible(addr, next, level, xe_walk);
 }
 
+static u16 xe_pt_effective_pat_index(struct xe_device *xe, struct xe_bo *bo,
+				     bool is_null_or_purged, bool is_vram,
+				     u16 pat_index)
+{
+	/*
+	 * Discrete GPUs allow XE_COH_NONE PAT indices in VM_BIND for
+	 * VRAM-capable BOs even when the BO is backed by system memory (via
+	 * placement, eviction, or CPU-fault migration behind non-posted BARs).
+	 * Promote XE_COH_NONE leaf PTEs to XE_CACHE_WB on discrete system
+	 * memory mappings so GPU accesses remain coherent and ordered across
+	 * both coherent (ttm_cached) and non-coherent (ttm_write_combined)
+	 * hosts, while leaving VRAM and iGPU PTEs untouched.
+	 */
+	if (IS_DGFX(xe) && !is_null_or_purged && !is_vram &&
+	    bo && bo->ttm.ttm &&
+	    xe_pat_index_get_coh_mode(xe, pat_index) == XE_COH_NONE)
+		return xe_cache_pat_idx(xe, XE_CACHE_WB);
+
+	return pat_index;
+}
+
 static int
 xe_pt_stage_bind_entry(struct xe_ptw *parent, pgoff_t offset,
 		       unsigned int level, u64 addr, u64 next,
@@ -595,6 +616,10 @@ xe_pt_stage_bind_entry(struct xe_ptw *parent, pgoff_t offset,
 		if (xe_walk->clear_pt) {
 			pte = 0;
 		} else {
+			u16 effective_pat = xe_pt_effective_pat_index(vm->xe, bo,
+								      is_null_or_purged,
+								      is_vram,
+								      pat_index);
 			/*
 			 * For purged BOs, treat like null VMAs - pass address 0.
 			 * The pte_encode_vma will set XE_PTE_NULL flag for scratch mapping.
@@ -603,7 +628,7 @@ xe_pt_stage_bind_entry(struct xe_ptw *parent, pgoff_t offset,
 							 xe_res_dma(curs) +
 							 xe_walk->dma_offset,
 							 xe_walk->vma,
-							 pat_index, level);
+							 effective_pat, level);
 			if (!is_null_or_purged)
 				pte |= is_vram ? xe_walk->default_vram_pte :
 					xe_walk->default_system_pte;

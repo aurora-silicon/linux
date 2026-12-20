@@ -143,11 +143,11 @@ u32 brcmf_flowring_create(struct brcmf_flowring *flow, u8 da[ETH_ALEN],
 				break;
 		}
 		if (i == flow->nrofrings)
-			return -ENOMEM;
+			return BRCMF_FLOWRING_INVALID_ID;
 
 		ring = kzalloc_obj(*ring, GFP_ATOMIC);
 		if (!ring)
-			return -ENOMEM;
+			return BRCMF_FLOWRING_INVALID_ID;
 
 		memcpy(hash[hash_idx].mac, mac, ETH_ALEN);
 		hash[hash_idx].fifo = fifo;
@@ -232,6 +232,9 @@ void brcmf_flowring_delete(struct brcmf_flowring *flow, u16 flowid)
 	u16 hash_idx;
 	u8 ifidx;
 	struct sk_buff *skb;
+
+	if (flowid >= flow->nrofrings)
+		return;
 
 	ring = flow->rings[flowid];
 	if (!ring)

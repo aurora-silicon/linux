@@ -34,6 +34,7 @@
 #include "xe_guc_klv_helpers.h"
 #include "xe_guc_submit_types.h"
 #include "xe_hw_engine.h"
+#include "xe_hw_fence.h"
 #include "xe_lrc.h"
 #include "xe_macros.h"
 #include "xe_map.h"
@@ -2833,17 +2834,41 @@ static void guc_exec_queue_start(struct xe_exec_queue *q)
 		trace_xe_exec_queue_resubmit(q);
 		if (job) {
 			for (i = 0; i < q->width; ++i) {
+				struct xe_lrc *lrc = q->lrc[i];
+				u32 ring_head = job->ptrs[i].head;
+
 				/*
 				 * The GuC context is unregistered at this point
-				 * time, adjusting software ring tail ensures
-				 * jobs are rewritten in original placement,
-				 * adjusting LRC tail ensures the newly loaded
-				 * GuC / contexts only view the LRC tail
-				 * increasing as jobs are written out.
+				 * in time. Adjusting software ring tail ensures
+				 * jobs are rewritten in original placement, and
+				 * advancing LRC head and tail to the first
+				 * pending job prevents GuC from replaying
+				 * already-completed jobs whose resources may
+				 * have been unmapped before the reset. Keep
+				 * head and tail at 0 when no job has completed
+				 * and RING_HEAD is still 0 so the one-time LRC
+				 * ring preamble still runs.
 				 */
-				q->lrc[i]->ring.tail = job->ptrs[i].head;
-				xe_lrc_set_ring_tail(q->lrc[i],
-						     xe_lrc_ring_head(q->lrc[i]));
+				lrc->ring.tail = job->ptrs[i].head;
+				if (!xe_lrc_ring_head(lrc) &&
+				    xe_lrc_seqno(lrc) == XE_FENCE_INITIAL_SEQNO - 1)
+					ring_head = 0;
+				xe_lrc_set_ring_head(lrc, ring_head);
+				xe_lrc_set_ring_tail(lrc, ring_head);
+			}
+		} else {
+			for (i = 0; i < q->width; ++i) {
+				struct xe_lrc *lrc = xe_exec_queue_get_lrc(q, i);
+
+				if (!lrc)
+					continue;
+
+				if (xe_lrc_seqno(lrc) != XE_FENCE_INITIAL_SEQNO - 1 ||
+				    xe_lrc_ring_head(lrc)) {
+					xe_lrc_set_ring_head(lrc, lrc->ring.tail);
+					xe_lrc_set_ring_tail(lrc, lrc->ring.tail);
+				}
+				xe_lrc_put(lrc);
 			}
 		}
 		xe_sched_resubmit_jobs(sched);
