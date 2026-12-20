@@ -37,6 +37,7 @@ enum nvram_parser_state {
  *
  * @state: current parser state.
  * @data: input buffer being parsed.
+ * @data_len: length of input buffer.
  * @nvram: output buffer with parse result.
  * @nvram_len: length of parse result.
  * @line: current line.
@@ -51,12 +52,13 @@ enum nvram_parser_state {
 struct nvram_parser {
 	enum nvram_parser_state state;
 	const u8 *data;
+	size_t data_len;
 	u8 *nvram;
 	u32 nvram_len;
 	u32 line;
 	u32 column;
-	u32 pos;
-	u32 entry;
+	size_t pos;
+	size_t entry;
 	bool multi_dev_v1;
 	bool multi_dev_v2;
 	bool boardrev_found;
@@ -144,17 +146,18 @@ static enum nvram_parser_state
 brcmf_nvram_handle_value(struct nvram_parser *nvp)
 {
 	char c;
-	char *skv;
-	char *ekv;
-	u32 cplen;
+	const u8 *skv;
+	const u8 *ekv;
+	size_t cplen;
 
 	c = nvp->data[nvp->pos];
 	if (!is_nvram_char(c)) {
 		/* key,value pair complete */
-		ekv = (u8 *)&nvp->data[nvp->pos];
-		skv = (u8 *)&nvp->data[nvp->entry];
+		ekv = &nvp->data[nvp->pos];
+		skv = &nvp->data[nvp->entry];
 		cplen = ekv - skv;
-		if (nvp->nvram_len + cplen + 1 >= BRCMF_FW_MAX_NVRAM_SIZE)
+		if (cplen >= BRCMF_FW_MAX_NVRAM_SIZE ||
+		    nvp->nvram_len + cplen + 1 >= BRCMF_FW_MAX_NVRAM_SIZE)
 			return END;
 		/* copy to output buffer */
 		memcpy(&nvp->nvram[nvp->nvram_len], skv, cplen);
@@ -171,21 +174,26 @@ brcmf_nvram_handle_value(struct nvram_parser *nvp)
 static enum nvram_parser_state
 brcmf_nvram_handle_comment(struct nvram_parser *nvp)
 {
-	char *eoc, *sol;
+	enum nvram_parser_state st = END;
+	const u8 *sol, *nl, *nul, *eoc;
+	size_t rem;
 
-	sol = (char *)&nvp->data[nvp->pos];
-	eoc = strchr(sol, '\n');
-	if (!eoc) {
-		eoc = strchr(sol, '\0');
-		if (!eoc)
-			return END;
+	if (nvp->pos < nvp->data_len) {
+		sol = &nvp->data[nvp->pos];
+		rem = nvp->data_len - nvp->pos;
+		nl = memchr(sol, '\n', rem);
+		nul = memchr(sol, '\0', nl ? (size_t)(nl - sol) : rem);
+		eoc = nul ?: nl;
+		if (eoc) {
+			/* eat all moving to next line */
+			nvp->line++;
+			nvp->column = 1;
+			nvp->pos += (size_t)(eoc - sol) + 1;
+			st = IDLE;
+		}
 	}
 
-	/* eat all moving to next line */
-	nvp->line++;
-	nvp->column = 1;
-	nvp->pos += (eoc - sol) + 1;
-	return IDLE;
+	return st;
 }
 
 static enum nvram_parser_state brcmf_nvram_handle_end(struct nvram_parser *nvp)
@@ -203,6 +211,18 @@ static enum nvram_parser_state
 	brcmf_nvram_handle_end
 };
 
+static size_t brcmf_fw_nvram_alloc_size(size_t base_len)
+{
+	size_t size = base_len;
+
+	/* Add space for properties we may add */
+	size += strlen(BRCMF_FW_DEFAULT_BOARDREV) + 1;
+	size += BRCMF_FW_MACADDR_LEN + 1;
+	/* Alloc for extra 0 byte + roundup by 4 + length field */
+	size += 1 + 3 + sizeof(u32);
+	return size;
+}
+
 static int brcmf_init_nvram_parser(struct nvram_parser *nvp,
 				   const u8 *data, size_t data_len)
 {
@@ -210,17 +230,13 @@ static int brcmf_init_nvram_parser(struct nvram_parser *nvp,
 
 	memset(nvp, 0, sizeof(*nvp));
 	nvp->data = data;
+	nvp->data_len = data_len;
 	/* Limit size to MAX_NVRAM_SIZE, some files contain lot of comment */
 	if (data_len > BRCMF_FW_MAX_NVRAM_SIZE)
 		size = BRCMF_FW_MAX_NVRAM_SIZE;
 	else
 		size = data_len;
-	/* Add space for properties we may add */
-	size += strlen(BRCMF_FW_DEFAULT_BOARDREV) + 1;
-	size += BRCMF_FW_MACADDR_LEN + 1;
-	/* Alloc for extra 0 byte + roundup by 4 + length field */
-	size += 1 + 3 + sizeof(u32);
-	nvp->nvram = kzalloc(size, GFP_KERNEL);
+	nvp->nvram = kzalloc(brcmf_fw_nvram_alloc_size(size), GFP_KERNEL);
 	if (!nvp->nvram)
 		return -ENOMEM;
 
@@ -245,15 +261,15 @@ static void brcmf_fw_strip_multi_v1(struct nvram_parser *nvp, u16 domain_nr,
 
 	u32 i, j;
 	bool found;
-	u8 *nvram;
+	u8 *nvram = NULL;
 	u8 id;
-
-	nvram = kzalloc(nvp->nvram_len + 1 + 3 + sizeof(u32), GFP_KERNEL);
-	if (!nvram)
-		goto fail;
 
 	/* min length: devpath0=pcie/1/4/ + 0:x=y */
 	if (nvp->nvram_len < BRCMF_FW_NVRAM_DEVPATH_LEN + 6)
+		goto fail;
+
+	nvram = kzalloc(brcmf_fw_nvram_alloc_size(nvp->nvram_len), GFP_KERNEL);
+	if (!nvram)
 		goto fail;
 
 	/* First search for the devpathX and see if it is the configuration
@@ -267,7 +283,7 @@ static void brcmf_fw_strip_multi_v1(struct nvram_parser *nvp, u16 domain_nr,
 	pcie_len = strlen(pcie_path);
 	found = false;
 	i = 0;
-	while (i < nvp->nvram_len - BRCMF_FW_NVRAM_DEVPATH_LEN) {
+	while (i + BRCMF_FW_NVRAM_DEVPATH_LEN < nvp->nvram_len) {
 		/* Format: devpathX=pcie/Y/Z/
 		 * Y = domain_nr, Z = bus_nr, X = virtual ID
 		 */
@@ -278,7 +294,7 @@ static void brcmf_fw_strip_multi_v1(struct nvram_parser *nvp, u16 domain_nr,
 			found = true;
 			break;
 		}
-		while (nvp->nvram[i] != 0)
+		while (i < nvp->nvram_len && nvp->nvram[i] != 0)
 			i++;
 		i++;
 	}
@@ -289,11 +305,12 @@ static void brcmf_fw_strip_multi_v1(struct nvram_parser *nvp, u16 domain_nr,
 	i = 0;
 	j = 0;
 	while (i < nvp->nvram_len) {
-		if ((nvp->nvram[i] - '0' == id) && (nvp->nvram[i + 1] == ':')) {
+		if (i + 2 < nvp->nvram_len &&
+		    (nvp->nvram[i] - '0' == id) && (nvp->nvram[i + 1] == ':')) {
 			i += 2;
 			if (strncmp(&nvp->nvram[i], "boardrev", 8) == 0)
 				nvp->boardrev_found = true;
-			while (nvp->nvram[i] != 0) {
+			while (i < nvp->nvram_len && nvp->nvram[i] != 0) {
 				nvram[j] = nvp->nvram[i];
 				i++;
 				j++;
@@ -301,7 +318,7 @@ static void brcmf_fw_strip_multi_v1(struct nvram_parser *nvp, u16 domain_nr,
 			nvram[j] = 0;
 			j++;
 		}
-		while (nvp->nvram[i] != 0)
+		while (i < nvp->nvram_len && nvp->nvram[i] != 0)
 			i++;
 		i++;
 	}
@@ -329,26 +346,31 @@ static void brcmf_fw_strip_multi_v2(struct nvram_parser *nvp, u16 domain_nr,
 	u32 i, j;
 	u8 *nvram;
 
-	nvram = kzalloc(nvp->nvram_len + 1 + 3 + sizeof(u32), GFP_KERNEL);
-	if (!nvram) {
-		nvp->nvram_len = 0;
-		return;
-	}
-
 	/* Copy all valid entries, release old nvram and assign new one.
 	 * Valid entries are of type pcie/X/Y/ where X = domain_nr and
 	 * Y = bus_nr.
 	 */
 	snprintf(prefix, sizeof(prefix), "pcie/%d/%d/", domain_nr, bus_nr);
 	len = strlen(prefix);
+	if (nvp->nvram_len <= len) {
+		nvp->nvram_len = 0;
+		return;
+	}
+
+	nvram = kzalloc(brcmf_fw_nvram_alloc_size(nvp->nvram_len), GFP_KERNEL);
+	if (!nvram) {
+		nvp->nvram_len = 0;
+		return;
+	}
+
 	i = 0;
 	j = 0;
-	while (i < nvp->nvram_len - len) {
+	while (i + len < nvp->nvram_len) {
 		if (strncmp(&nvp->nvram[i], prefix, len) == 0) {
 			i += len;
 			if (strncmp(&nvp->nvram[i], "boardrev", 8) == 0)
 				nvp->boardrev_found = true;
-			while (nvp->nvram[i] != 0) {
+			while (i < nvp->nvram_len && nvp->nvram[i] != 0) {
 				nvram[j] = nvp->nvram[i];
 				i++;
 				j++;
@@ -356,7 +378,7 @@ static void brcmf_fw_strip_multi_v2(struct nvram_parser *nvp, u16 domain_nr,
 			nvram[j] = 0;
 			j++;
 		}
-		while (nvp->nvram[i] != 0)
+		while (i < nvp->nvram_len && nvp->nvram[i] != 0)
 			i++;
 		i++;
 	}
@@ -377,7 +399,7 @@ static void brcmf_fw_add_defaults(struct nvram_parser *nvp)
 	nvp->nvram_len++;
 }
 
-static void brcmf_fw_add_macaddr(struct nvram_parser *nvp, u8 *mac)
+static void brcmf_fw_add_macaddr(struct nvram_parser *nvp, const u8 *mac)
 {
 	int len;
 
@@ -387,25 +409,19 @@ static void brcmf_fw_add_macaddr(struct nvram_parser *nvp, u8 *mac)
 	nvp->nvram_len += len + 1;
 }
 
-/* brcmf_nvram_strip :Takes a buffer of "<var>=<value>\n" lines read from a fil
- * and ending in a NUL. Removes carriage returns, empty lines, comment lines,
- * and converts newlines to NULs. Shortens buffer as needed and pads with NULs.
- * End of buffer is completed with token identifying length of buffer.
- */
-static void *brcmf_fw_nvram_strip(const u8 *data, size_t data_len,
-				  u32 *new_length, u16 domain_nr, u16 bus_nr,
-				  struct device *dev)
+static void *brcmf_fw_nvram_strip_mac(const u8 *data, size_t data_len,
+				      u32 *new_length, u16 domain_nr,
+				      u16 bus_nr, const u8 *mac)
 {
 	struct nvram_parser nvp;
 	u32 pad;
 	u32 token;
 	__le32 token_le;
-	u8 mac[ETH_ALEN];
 
 	if (brcmf_init_nvram_parser(&nvp, data, data_len) < 0)
 		return NULL;
 
-	if (eth_platform_get_mac_address(dev, mac) == 0)
+	if (mac)
 		nvp.strip_mac = true;
 
 	while (nvp.pos < data_len) {
@@ -446,6 +462,25 @@ static void *brcmf_fw_nvram_strip(const u8 *data, size_t data_len,
 	*new_length += sizeof(token_le);
 
 	return nvp.nvram;
+}
+
+/* brcmf_nvram_strip :Takes a buffer of "<var>=<value>\n" lines read from a fil
+ * and ending in a NUL. Removes carriage returns, empty lines, comment lines,
+ * and converts newlines to NULs. Shortens buffer as needed and pads with NULs.
+ * End of buffer is completed with token identifying length of buffer.
+ */
+static void *brcmf_fw_nvram_strip(const u8 *data, size_t data_len,
+				  u32 *new_length, u16 domain_nr, u16 bus_nr,
+				  struct device *dev)
+{
+	u8 mac[ETH_ALEN];
+	const u8 *platform_mac = NULL;
+
+	if (eth_platform_get_mac_address(dev, mac) == 0)
+		platform_mac = mac;
+
+	return brcmf_fw_nvram_strip_mac(data, data_len, new_length,
+					domain_nr, bus_nr, platform_mac);
 }
 
 void brcmf_fw_nvram_free(void *nvram)
@@ -866,3 +901,194 @@ brcmf_fw_alloc_request(u32 chip, u32 chiprev,
 
 	return fwreq;
 }
+
+#if defined(CONFIG_KUNIT) && defined(CONFIG_BRCMFMAC_KUNIT_TEST)
+#include <kunit/test.h>
+
+static bool brcmf_nvram_has_entry(const u8 *nvram, u32 len, const char *entry)
+{
+	size_t elen = strlen(entry);
+	u32 pos = 0;
+
+	if (len <= sizeof(u32))
+		return false;
+	len -= sizeof(u32);
+
+	while (pos < len && nvram[pos] != '\0') {
+		size_t slen = strnlen(&nvram[pos], len - pos);
+
+		if (slen == elen && memcmp(&nvram[pos], entry, elen) == 0)
+			return true;
+		pos += slen + 1;
+	}
+	return false;
+}
+
+static void brcmf_nvram_check_token(struct kunit *test, const u8 *nvram, u32 len)
+{
+	u32 words;
+	u32 expected;
+	__le32 actual;
+
+	KUNIT_ASSERT_GT(test, len, (u32)sizeof(u32));
+	KUNIT_EXPECT_EQ(test, len % 4, 0U);
+	words = (len - sizeof(u32)) / 4;
+	expected = (~words << 16) | (words & 0x0000FFFF);
+	memcpy(&actual, nvram + len - sizeof(u32), sizeof(actual));
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(actual), expected);
+}
+
+static void brcmf_nvram_unterminated_comment_test(struct kunit *test)
+{
+	static const char comment_eof[] = "foo=1\n#unterminated";
+	static const char only_comment[] = "#no_newline_no_nul";
+	static const char nul_comment[] = "#comment\0bar=2\n";
+	static const char bad_key_eof[] = "badkey";
+	u32 nvram_len = 0;
+	u8 *in, *out;
+
+	/* Non-NUL-terminated trailing comment in exact-size allocation */
+	in = kunit_kmalloc(test, sizeof(comment_eof) - 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, in);
+	memcpy(in, comment_eof, sizeof(comment_eof) - 1);
+	out = brcmf_fw_nvram_strip_mac(in, sizeof(comment_eof) - 1, &nvram_len,
+				       0, 0, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len, "foo=1"));
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len,
+						      BRCMF_FW_DEFAULT_BOARDREV));
+	brcmf_nvram_check_token(test, out, nvram_len);
+	brcmf_fw_nvram_free(out);
+
+	/* Comment-only non-NUL-terminated buffer */
+	in = kunit_kmalloc(test, sizeof(only_comment) - 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, in);
+	memcpy(in, only_comment, sizeof(only_comment) - 1);
+	out = brcmf_fw_nvram_strip_mac(in, sizeof(only_comment) - 1, &nvram_len,
+				       0, 0, NULL);
+	KUNIT_EXPECT_NULL(test, out);
+
+	/* NUL-delimited comment must stop at NUL before later newline */
+	in = kunit_kmalloc(test, sizeof(nul_comment) - 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, in);
+	memcpy(in, nul_comment, sizeof(nul_comment) - 1);
+	out = brcmf_fw_nvram_strip_mac(in, sizeof(nul_comment) - 1, &nvram_len,
+				       0, 0, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len, "bar=2"));
+	brcmf_nvram_check_token(test, out, nvram_len);
+	brcmf_fw_nvram_free(out);
+
+	/* Unterminated invalid key at EOF */
+	in = kunit_kmalloc(test, sizeof(bad_key_eof) - 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, in);
+	memcpy(in, bad_key_eof, sizeof(bad_key_eof) - 1);
+	out = brcmf_fw_nvram_strip_mac(in, sizeof(bad_key_eof) - 1, &nvram_len,
+				       0, 0, NULL);
+	KUNIT_EXPECT_NULL(test, out);
+}
+
+static void brcmf_nvram_multi_v1_headroom_test(struct kunit *test)
+{
+	static const char v1_short[] = "devpath0=pcie/0/1/\n0:a=1\n";
+	static const u8 mac[ETH_ALEN] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+	u32 nvram_len = 0;
+	u8 *in, *out;
+
+	in = kunit_kmalloc(test, sizeof(v1_short) - 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, in);
+	memcpy(in, v1_short, sizeof(v1_short) - 1);
+
+	/* With strip_mac=true (adds boardrev + macaddr + pad + token) */
+	out = brcmf_fw_nvram_strip_mac(in, sizeof(v1_short) - 1, &nvram_len,
+				       0, 1, mac);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len, "a=1"));
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len,
+						      BRCMF_FW_DEFAULT_BOARDREV));
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len,
+						      "macaddr=02:11:22:33:44:55"));
+	brcmf_nvram_check_token(test, out, nvram_len);
+	brcmf_fw_nvram_free(out);
+
+	/* With strip_mac=false */
+	out = brcmf_fw_nvram_strip_mac(in, sizeof(v1_short) - 1, &nvram_len,
+				       0, 1, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len, "a=1"));
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len,
+						      BRCMF_FW_DEFAULT_BOARDREV));
+	brcmf_nvram_check_token(test, out, nvram_len);
+	brcmf_fw_nvram_free(out);
+
+	/* Unmatched bus returns NULL cleanly */
+	out = brcmf_fw_nvram_strip_mac(in, sizeof(v1_short) - 1, &nvram_len,
+				       0, 9, mac);
+	KUNIT_EXPECT_NULL(test, out);
+}
+
+static void brcmf_nvram_multi_v2_bounds_and_headroom_test(struct kunit *test)
+{
+	static const char v2_underflow[] = "pcie/=1\n";
+	static const char v2_equal_len[] = "pcie/0=1\n";
+	static const char v2_short[] = "pcie/0/1/a=1\n";
+	static const u8 mac[ETH_ALEN] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
+	u32 nvram_len = 0;
+	u8 *in, *out;
+
+	/* nvram_len (8) < strlen("pcie/0/1/") (9): must not underflow size_t */
+	in = kunit_kmalloc(test, sizeof(v2_underflow) - 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, in);
+	memcpy(in, v2_underflow, sizeof(v2_underflow) - 1);
+	out = brcmf_fw_nvram_strip_mac(in, sizeof(v2_underflow) - 1, &nvram_len,
+				       0, 1, mac);
+	KUNIT_EXPECT_NULL(test, out);
+
+	/* nvram_len (9) == strlen("pcie/0/1/") (9) */
+	in = kunit_kmalloc(test, sizeof(v2_equal_len) - 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, in);
+	memcpy(in, v2_equal_len, sizeof(v2_equal_len) - 1);
+	out = brcmf_fw_nvram_strip_mac(in, sizeof(v2_equal_len) - 1, &nvram_len,
+				       0, 1, mac);
+	KUNIT_EXPECT_NULL(test, out);
+
+	/* Short matching v2 entry with strip_mac=true (kmalloc-32 overflow case) */
+	in = kunit_kmalloc(test, sizeof(v2_short) - 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, in);
+	memcpy(in, v2_short, sizeof(v2_short) - 1);
+	out = brcmf_fw_nvram_strip_mac(in, sizeof(v2_short) - 1, &nvram_len,
+				       0, 1, mac);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len, "a=1"));
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len,
+						      BRCMF_FW_DEFAULT_BOARDREV));
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len,
+						      "macaddr=02:aa:bb:cc:dd:ee"));
+	brcmf_nvram_check_token(test, out, nvram_len);
+	brcmf_fw_nvram_free(out);
+
+	/* Same with strip_mac=false */
+	out = brcmf_fw_nvram_strip_mac(in, sizeof(v2_short) - 1, &nvram_len,
+				       0, 1, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len, "a=1"));
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len,
+						      BRCMF_FW_DEFAULT_BOARDREV));
+	brcmf_nvram_check_token(test, out, nvram_len);
+	brcmf_fw_nvram_free(out);
+}
+
+static struct kunit_case brcmf_nvram_parse_cases[] = {
+	KUNIT_CASE(brcmf_nvram_unterminated_comment_test),
+	KUNIT_CASE(brcmf_nvram_multi_v1_headroom_test),
+	KUNIT_CASE(brcmf_nvram_multi_v2_bounds_and_headroom_test),
+	{}
+};
+
+static struct kunit_suite brcmf_nvram_parse_suite = {
+	.name = "brcmfmac-nvram-parse",
+	.test_cases = brcmf_nvram_parse_cases,
+};
+
+kunit_test_suite(brcmf_nvram_parse_suite);
+#endif
