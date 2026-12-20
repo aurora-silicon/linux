@@ -248,7 +248,6 @@ int aurora_shim_of_read_u32_array_exact(struct device *dev, const char *prop,
 					u32 *out, size_t count);
 int aurora_shim_of_read_u64_array_exact(struct device *dev, const char *prop,
 					u64 *out, size_t count);
-bool aurora_shim_of_machine_is_compatible(const char *compat);
 int aurora_shim_of_read_chosen_string(const char *prop, char *out,
 				      size_t max_len);
 struct aurora_clpc_ctx;
@@ -3067,11 +3066,6 @@ int aurora_shim_of_read_u64_array_exact(struct device *dev, const char *prop,
 	if ((size_t)n != count)
 		return -EINVAL;
 	return of_property_read_u64_array(dev->of_node, prop, out, count);
-}
-
-bool aurora_shim_of_machine_is_compatible(const char *compat)
-{
-	return compat && of_machine_is_compatible(compat);
 }
 
 int aurora_shim_of_read_chosen_string(const char *prop, char *out,
