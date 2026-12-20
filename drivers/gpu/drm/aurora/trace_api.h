@@ -18,5 +18,7 @@ void aurora_trace_vm_bind(u8 phase, u32 ops, u64 pages, u64 value, s32 result);
 bool aurora_trace_complete_enabled(void);
 void aurora_trace_complete(u32 qid, u64 stamp, u64 hw_stamp, u64 gpu_start,
 			   u64 gpu_end, struct dma_fence *fence);
+void aurora_trace_memory_refused(u64 bytes, u64 used, u64 kernel, u64 limit,
+				 bool device, bool unreclaimable, bool transfer);
 
 #endif
