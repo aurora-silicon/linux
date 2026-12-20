@@ -3874,6 +3874,7 @@ pub(crate) struct AgxStatsSnapshot {
     pub(crate) device: u32,
     pub(crate) pstate_status: u32,
     pub(crate) pstate: u32,
+    pub(crate) requested_frequency_hz: Option<u64>,
     pub(crate) achieved_frequency_hz: u64,
     pub(crate) busy_status: u32,
     pub(crate) busy_ns: u64,
@@ -3900,7 +3901,11 @@ impl AgxStatsSnapshot {
         } else {
             writeln!(w, "pstate {}", stats_quality(self.pstate_status))?;
         }
-        writeln!(w, "requested_frequency_hz unsupported")?;
+        if let Some(hz) = self.requested_frequency_hz {
+            writeln!(w, "requested_frequency_hz {}", hz)?;
+        } else {
+            writeln!(w, "requested_frequency_hz unsupported")?;
+        }
         if self.pstate_status == STATS_VALID
             && (self.achieved_frequency_hz != 0 || self.pstate == 0)
         {
@@ -3950,7 +3955,7 @@ pub(crate) struct AgxStats {
     util_period_ticks: u64,
     max_age_ns: u64,
     supported: bool,
-    pstate_epoch: FwPstateEpoch,
+    pub(crate) pstate_epoch: FwPstateEpoch,
 }
 
 impl AgxStats {
@@ -4077,6 +4082,21 @@ impl AgxStats {
         self.gated = true;
     }
 
+    /// Classic reports transitions only. Use the always-on sample until this power
+    /// epoch sees a report, without hiding a malformed or conflicting report.
+    pub(crate) fn classic_snapshot(
+        &self, now_ns: u64, mhz: &[u32], live: u32, requested: Option<u32>,
+    ) -> AgxStatsSnapshot {
+        let mapped = |state: u32| mhz.get(state as usize).copied().filter(|&m| m != 0);
+        let mut view = self.pstate_epoch.view;
+        if !self.pstate_epoch.has_pstate && mapped(live).is_some() {
+            view = (PSTATE_VALID << 8) | live;
+        }
+        let mut snap = self.snapshot(now_ns, view, mhz);
+        snap.requested_frequency_hz = requested.and_then(mapped).map(|m| u64::from(m) * 1_000_000);
+        snap
+    }
+
     pub(crate) fn snapshot(&self, now_ns: u64, pstate_view: u32, mhz: &[u32]) -> AgxStatsSnapshot {
         if !self.supported {
             return AgxStatsSnapshot {
@@ -4086,6 +4106,7 @@ impl AgxStats {
                 device: 0,
                 pstate_status: STATS_UNSUPPORTED,
                 pstate: 0,
+                requested_frequency_hz: None,
                 achieved_frequency_hz: 0,
                 busy_status: STATS_UNSUPPORTED,
                 busy_ns: 0,
@@ -4128,6 +4149,7 @@ impl AgxStats {
             device,
             pstate_status,
             pstate,
+            requested_frequency_hz: None,
             achieved_frequency_hz,
             busy_status: if self.util_period_ticks != 0 {
                 STATS_VALID
@@ -6749,13 +6771,14 @@ impl Firmware {
         self.stats_draining.store(false, Ordering::Release);
     }
 
-    fn observe_stats_power(&self) {
-        if self.sgx_base.is_null() || self.sgx_size <= 0xe01004 { return; }
-        // SAFETY: bounds checked above.
-        let pwr = unsafe { core::ptr::read_volatile(self.sgx_base.add(0xe01000).cast::<u32>()) };
-        let powered = pwr & 0xf != 0;
+    fn observe_stats_power(&self) -> u32 {
+        if self.sgx_base.is_null() || self.sgx_size < (regs::SGX_CORE_PSTATE + 4) as u64 {
+            return 0;
+        }
+        let live = self.gpu_pstate();
+        let powered = live != 0;
         let prev = self.pstate.powered.swap(powered, Ordering::AcqRel);
-        if prev == powered { return; }
+        if prev == powered { return live; }
         {
             let mut st = self.agx_stats.lock();
             let v = st.pstate_epoch.end_epoch(!powered);
@@ -6776,6 +6799,7 @@ impl Firmware {
                 if producer < STATS_RECORDS { cutoff.store(producer, Ordering::Relaxed); }
             }
         }
+        live
     }
 
     /// # Safety
@@ -6858,7 +6882,14 @@ impl Firmware {
             } else {
                 self.observe_stats_power();
                 self.drain_stats_rings_now(now_ns);
-                self.observe_stats_power();
+                let live = self.observe_stats_power();
+                if self.spec.is_classic() {
+                    let requested = {
+                        let power = self.classic_power.lock();
+                        power.ready.then_some(power.effective)
+                    };
+                    return self.agx_stats.lock().classic_snapshot(now_ns, &mhz[..len], live, requested);
+                }
             }
         }
         let pstate_view = self.pstate.view.load(Ordering::Acquire);
