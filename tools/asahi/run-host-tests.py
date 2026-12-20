@@ -638,7 +638,10 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('writer-free-always', 'writer-ignore-map-page',
                                    'free-unchecked', 'no-flush'), out()),
     'hibernate-layout-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('hash-zero-rel', 'rel-nomap-not-kept',
+        + mutations('--mutation', ('sep-session-not-hashed',
+                                   'sep-session-presence-only',
+                                   'sep-session-iova-not-hashed',
+                                   'hash-zero-rel', 'rel-nomap-not-kept',
                                    'release-address-by-value',
                                    'release-address-presence-only',
                                    'mbox-nomap-not-kept', 'no-t8103-exclude',

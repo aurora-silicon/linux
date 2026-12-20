@@ -4,10 +4,11 @@
 
 Extracts arm64_hibernate_layout_mix(), hibernate_mix_span(), and
 hibernate_boot_layout() from arch/arm64/kernel/hibernate.c alongside
-aura_hibernate_pfn_nosave(), aura_hibernate_range_nosave(), and
-aura_hibernate_layout() from drivers/soc/apple/aura-hibernate.c, and runs them
-against simulated T8103 and T6040 boot layouts with real KASLR shifts, EFI
-MEMBLOCK_NOMAP regions, and fail-closed negative controls.
+aura_hibernate_pfn_nosave(), aura_hibernate_range_nosave(),
+aura_hibernate_sep_layout() and aura_hibernate_layout() from
+drivers/soc/apple/aura-hibernate.c, and runs them against simulated T8103 and
+T6040 boot layouts with real KASLR shifts, EFI MEMBLOCK_NOMAP regions, a SEP
+session handed over by the boot loader, and fail-closed negative controls.
 """
 from pathlib import Path
 import argparse
@@ -27,12 +28,25 @@ ARM64_NAMES = (
 AURA_NAMES = (
     'aura_hibernate_pfn_nosave',
     'aura_hibernate_range_nosave',
+    'aura_hibernate_sep_layout',
     'aura_hibernate_layout',
     'aura_fdt_read_cells',
     'aura_fdt_dma_ranges_identity',
 )
 
 MUTATIONS = {
+    'sep-session-not-hashed': (
+        'return aura_hibernate_sep_layout(h);',
+        'return h;',
+    ),
+    'sep-session-presence-only': (
+        'for (i = 0; i < ARRAY_SIZE(props); i++) {\n\t\tv = of_get_property(np, props[i], &len);',
+        'for (i = 0; i < 0; i++) {\n\t\tv = of_get_property(np, props[i], &len);',
+    ),
+    'sep-session-iova-not-hashed': (
+        '"shmem-pa", "shmem-iova", "shmem-size",',
+        '"shmem-pa", "shmem-size",',
+    ),
     'hash-zero-rel': (
         'if (of_property_read_u64(np, "cpu-release-addr", &rel) || !rel)',
         'if (of_property_read_u64(np, "cpu-release-addr", &rel))',
@@ -158,6 +172,8 @@ static bool hibernate_platform_pfn_nosave(unsigned long pfn)
 	       hibernate_platform->pfn_nosave(pfn);
 }
 
+#define AURA_SEP_HANDOFF "/chosen/aurora,sep-handoff"
+
 struct device_node {
 	bool is_chosen;
 	u64 hwid;
@@ -170,6 +186,16 @@ static bool chosen_present;
 static bool chosen_have_layout, chosen_have_dt, chosen_have_win, chosen_have_mbox;
 static u64 chosen_layout[2], chosen_dt, chosen_win[2], chosen_mbox;
 static u8 chosen_layout_be[16], chosen_dt_be[8], chosen_win_be[16];
+
+/* The session node: the buffer addresses, and what differs on every boot. */
+static struct device_node sep_node;
+static bool sep_present;
+static struct { const char *name; u64 val; } sep_props[] = {
+	{ "shmem-pa", 0x107db37c000ULL }, { "shmem-iova", 0x10000004000ULL },
+	{ "xarm-in-pa", 0x107db3bc000ULL }, { "mbl-pa", 0x107db3dc000ULL },
+	{ "sks-seq", 7 }, { "mbl-size", 1112 },
+};
+static u8 sep_prop_be[8];
 
 #define MAX_CPUS 16
 static struct device_node cpu_nodes[MAX_CPUS];
@@ -185,6 +211,8 @@ static struct device_node *of_find_node_by_path(const char *path)
 {
 	if (!strcmp(path, "/chosen") && chosen_present)
 		return &chosen_node;
+	if (!strcmp(path, AURA_SEP_HANDOFF) && sep_present)
+		return &sep_node;
 	return NULL;
 }
 
@@ -195,6 +223,17 @@ static void of_node_put(struct device_node *np)
 
 static const void *of_get_property(const struct device_node *np, const char *name, int *lenp)
 {
+	if (np == &sep_node) {
+		for (size_t i = 0; i < ARRAY_SIZE(sep_props); i++) {
+			if (strcmp(name, sep_props[i].name))
+				continue;
+			put_be64(sep_prop_be, sep_props[i].val);
+			if (lenp)
+				*lenp = sizeof(sep_prop_be);
+			return sep_prop_be;
+		}
+		return NULL;
+	}
 	if (!np || !np->is_chosen)
 		return NULL;
 	if (!strcmp(name, "aura,hibernate-layout") && chosen_have_layout) {
@@ -350,6 +389,7 @@ static void reset_state(void)
 	chosen_have_dt = false;
 	chosen_have_win = false;
 	chosen_have_mbox = false;
+	sep_present = false;
 	hibernate_platform = &test_platform;
 }
 
@@ -485,7 +525,7 @@ static void setup_t6040_boot(int64_t delta, bool shift_exec_win)
 
 int main(void)
 {
-	u64 h0, hm1, h_nomap, h_omit_cpu0, h_table, h_bad;
+	u64 h0, hm1, h_nomap, h_omit_cpu0, h_table, h_sep, h_bad;
 
 	/* T8103 boot 0 vs boot -1 (real +0x534000 iBoot KASLR slide): must match. */
 	setup_t8103_boot(0, true, 0, false);
@@ -560,6 +600,25 @@ int main(void)
 	chosen_dt += 0x200000ULL;
 	h_bad = hibernate_boot_layout();
 	CHECK(h_bad != h0);
+
+	/* A session handed over on only one of the two boots must mismatch. */
+	setup_t8103_boot(0, true, 0, false);
+	sep_present = true;
+	h_sep = hibernate_boot_layout();
+	CHECK(h_sep != h0);
+
+	/* A session at the same addresses matches, whatever its counters and log say. */
+	sep_props[4].val = 12;
+	sep_props[5].val = 1240;
+	CHECK(hibernate_boot_layout() == h_sep);
+
+	/* Fail closed: a moved buffer, or the same one at another bus address, must mismatch. */
+	for (int i = 0; i < 4; i++) {
+		sep_props[i].val += PAGE_SIZE;
+		CHECK(hibernate_boot_layout() != h_sep);
+		sep_props[i].val -= PAGE_SIZE;
+	}
+	CHECK(hibernate_boot_layout() == h_sep);
 
 	/* T6040 CTXR execute window: outside-window slide matches; inside-window change fails. */
 	setup_t6040_boot(0, false);

@@ -23,11 +23,17 @@
  *
  * aura itself moves with the boot object, and with it its S2R mailbox: a restored kernel reads the
  * mailbox of the boot it runs on from that tree too (aura_hibernate_boot_chosen_u64()).
+ *
+ * aura may also hand over a live Secure Enclave session (/chosen/aurora,sep-handoff). That session
+ * belongs to one boot: a restored kernel has to take over the one of the boot that resumed it, and
+ * finds it in the same tree (aura_hibernate_boot_node_prop()). Without the tree at a fixed address
+ * it could only register with the enclave a second time, so hibernation is refused then.
  */
 
 #define pr_fmt(fmt) "aura-hibernate: " fmt
 
 #include <linux/device.h>
+#include <linux/err.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/libfdt.h>
@@ -49,8 +55,9 @@ static bool aura_layout_fixed;
 static bool aura_sep_handoff __ro_after_init;
 static u64 aura_layout[2];
 /* Where aura puts the device tree on every boot; 0 when it does not. */
-static phys_addr_t aura_boot_dt;
+static phys_addr_t aura_boot_dt __ro_after_init;
 #define AURA_BOOT_DT_MAX SZ_2M
+#define AURA_SEP_HANDOFF "/chosen/aurora,sep-handoff"
 
 /*
  * Ranges kept out of the image, in page frames. Filled once at late_initcall,
@@ -77,7 +84,7 @@ static unsigned int aura_nosave_count;
 static bool aura_hibernate_blocked(void)
 {
 	return of_machine_is_compatible("apple,arm-platform") &&
-		(!aura_layout_fixed || aura_sep_handoff);
+		(!aura_layout_fixed || (aura_sep_handoff && !aura_boot_dt));
 }
 
 static bool aura_hibernate_pfn_nosave(unsigned long pfn)
@@ -129,6 +136,41 @@ static bool aura_hibernate_range_nosave(u64 start, u64 end)
 		pfn = next;
 	}
 	return true;
+}
+
+/*
+ * Adds the buffers of the SEP session aura handed over to the layout hash. The
+ * restored kernel maps them, for the CPU and through the SEP's DART, where the
+ * boot that wrote the image had them, and takes over the resuming boot's
+ * session there. A boot with the buffers elsewhere, or only one of the two
+ * boots with a session, does not match. The rest of the node describes the
+ * session and not its memory, and is read from the resuming boot.
+ */
+static u64 aura_hibernate_sep_layout(u64 h)
+{
+	static const char * const props[] = {
+		"version", "flags",
+		"shmem-pa", "shmem-iova", "shmem-size",
+		"xarm-in-pa", "xarm-in-iova", "xarm-out-pa", "xarm-out-iova", "xarm-size",
+		"sks-in-pa", "sks-in-iova", "sks-out-pa", "sks-out-iova", "sks-size",
+		"mbl-pa",
+	};
+	struct device_node *np = of_find_node_by_path(AURA_SEP_HANDOFF);
+	const void *v;
+	int i, len;
+
+	if (!np)
+		return h;
+	h = arm64_hibernate_layout_mix(h, AURA_SEP_HANDOFF, strlen(AURA_SEP_HANDOFF));
+	for (i = 0; i < ARRAY_SIZE(props); i++) {
+		v = of_get_property(np, props[i], &len);
+		if (!v)
+			continue;
+		h = arm64_hibernate_layout_mix(h, props[i], strlen(props[i]));
+		h = arm64_hibernate_layout_mix(h, v, len);
+	}
+	of_node_put(np);
+	return h;
 }
 
 /*
@@ -203,7 +245,7 @@ static u64 aura_hibernate_layout(u64 h, struct arm64_hibernate_layout *lay)
 		}
 	}
 	of_node_put(np);
-	return h;
+	return aura_hibernate_sep_layout(h);
 }
 
 static const struct arm64_hibernate_platform aura_hibernate_platform = {
@@ -270,6 +312,67 @@ static bool aura_slot_tree_valid(const void *fdt, phys_addr_t slot, const u64 la
 }
 
 /*
+ * Maps the device tree of the running boot. Undo with memunmap(). Returns -ENODEV when aura does
+ * not hand it over at a fixed address, -EINVAL when the slot holds no tree for this layout.
+ */
+static void *aura_boot_tree_map(void)
+{
+	void *fdt;
+
+	if (!aura_boot_dt)
+		return ERR_PTR(-ENODEV);
+	fdt = memremap(aura_boot_dt, AURA_BOOT_DT_MAX, MEMREMAP_WB);
+	if (!fdt)
+		return ERR_PTR(-ENOMEM);
+	if (!aura_slot_tree_valid(fdt, aura_boot_dt, aura_layout)) {
+		memunmap(fdt);
+		return ERR_PTR(-EINVAL);
+	}
+	return fdt;
+}
+
+/*
+ * Copies the property @name of the node at @path from the device tree of the running boot into
+ * @buf of @size bytes, and returns its length. A NULL @name only looks for the node. Returns
+ * -ENODEV when aura does not hand the tree over at a fixed address, -EINVAL when the slot holds no
+ * tree for this layout, -ENOENT when the tree has no such node, -ENODATA when the node has no such
+ * property and -E2BIG when it does not fit.
+ */
+int aura_hibernate_boot_node_prop(const char *path, const char *name, void *buf, int size)
+{
+	const void *v;
+	int node, len, ret;
+	void *fdt;
+
+	fdt = aura_boot_tree_map();
+	if (IS_ERR(fdt))
+		return PTR_ERR(fdt);
+	node = fdt_path_offset(fdt, path);
+	if (node < 0) {
+		/* Only a tree without the node says so; a damaged one does not. */
+		ret = node == -FDT_ERR_NOTFOUND ? -ENOENT : -EINVAL;
+		goto out;
+	}
+	ret = 0;
+	if (!name)
+		goto out;
+	v = fdt_getprop(fdt, node, name, &len);
+	if (!v) {
+		ret = len == -FDT_ERR_NOTFOUND ? -ENODATA : -EINVAL;
+		goto out;
+	}
+	ret = -E2BIG;
+	if (len > size)
+		goto out;
+	memcpy(buf, v, len);
+	ret = len;
+out:
+	memunmap(fdt);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(aura_hibernate_boot_node_prop);
+
+/*
  * Reads the u64 property @name of /chosen from the device tree of the running boot, which after a
  * resume from disk is not the one the kernel was started with. Returns 0, -ENODEV when aura does
  * not hand the tree over at a fixed address, -EINVAL when the slot holds no tree for this layout,
@@ -281,14 +384,9 @@ int aura_hibernate_boot_chosen_u64(const char *name, u64 *val)
 	int node, len, ret;
 	void *fdt;
 
-	if (!aura_boot_dt)
-		return -ENODEV;
-	fdt = memremap(aura_boot_dt, AURA_BOOT_DT_MAX, MEMREMAP_WB);
-	if (!fdt)
-		return -ENOMEM;
-	ret = -EINVAL;
-	if (!aura_slot_tree_valid(fdt, aura_boot_dt, aura_layout))
-		goto out;
+	fdt = aura_boot_tree_map();
+	if (IS_ERR(fdt))
+		return PTR_ERR(fdt);
 	ret = -ENOENT;
 	node = fdt_path_offset(fdt, "/chosen");
 	v = node < 0 ? NULL : fdt_getprop(fdt, node, name, &len);
@@ -401,15 +499,12 @@ int aura_hibernate_boot_fw_regions(struct device_node *np, struct aura_fw_region
 	char *path;
 	void *fdt;
 
-	if (!aura_boot_dt || !np)
+	if (!np)
 		return -ENODEV;
-	fdt = memremap(aura_boot_dt, AURA_BOOT_DT_MAX, MEMREMAP_WB);
-	if (!fdt)
-		return -ENOMEM;
-	ret = -EINVAL;
 	/* The tree aura handed over on this boot, with the same fixed layout. */
-	if (!aura_slot_tree_valid(fdt, aura_boot_dt, aura_layout))
-		goto out;
+	fdt = aura_boot_tree_map();
+	if (IS_ERR(fdt))
+		return PTR_ERR(fdt);
 
 	path = kasprintf(GFP_KERNEL, "%pOF", np);
 	if (!path) {
@@ -551,7 +646,7 @@ int aura_hibernate_reprobe_after_thaw(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(aura_hibernate_reprobe_after_thaw);
 
-static int __init aura_hibernate_init(void)
+static void __init aura_hibernate_layout_init(void)
 {
 	unsigned long kstart = PFN_DOWN(__pa_symbol(_text)), kend = PFN_UP(__pa_symbol(_end));
 	struct device_node *chosen, *rmem, *child;
@@ -560,31 +655,15 @@ static int __init aura_hibernate_init(void)
 	u64 layout[2], dt_slot;
 	int i, n;
 
-	if (!of_machine_is_compatible("apple,arm-platform"))
-		return 0;
-
-	aura_reprobe_wq = alloc_ordered_workqueue("aura_hib_reprobe", WQ_FREEZABLE);
-
-	/*
-	 * A restored image cannot adopt the new boot's live SEP session.
-	 * Rebinding from the saved tree would register a second time. Keep
-	 * both image creation and restore closed even with a fixed layout.
-	 */
-	child = of_find_node_by_path("/chosen/aurora,sep-handoff");
-	aura_sep_handoff = !!child;
-	of_node_put(child);
-	hibernation_set_platform_check(aura_hibernate_blocked, aura_sep_handoff ?
-			"the boot loader has already registered the SEP session" :
-			"coprocessor firmware state is not restored from an image");
-	arm64_hibernate_set_platform(&aura_hibernate_platform);
-
 	/* Only a boot loader that keeps the layout fixed publishes it. */
 	chosen = of_find_node_by_path("/chosen");
 	if (!chosen ||
 	    of_property_read_u64_array(chosen, "aura,hibernate-layout", layout, 2)) {
 		of_node_put(chosen);
-		return 0;
+		return;
 	}
+	aura_layout[0] = layout[0];
+	aura_layout[1] = layout[1];
 	/*
 	 * The device tree slot. Trusted where this kernel's tree is, or, when a later stage (U-Boot
 	 * and the EFI stub) handed the kernel its own copy of aura's tree, where the slot still
@@ -642,14 +721,32 @@ static int __init aura_hibernate_init(void)
 
 	if (aura_nosave_count > AURA_NOSAVE_MAX) {
 		aura_nosave_count = 0;
-		return 0;
+		return;
 	}
-	aura_layout[0] = layout[0];
-	aura_layout[1] = layout[1];
 	aura_layout_fixed = true;
 	pr_info("fixed boot layout [%#llx, %#llx), %u reserved ranges kept out of the image%s\n",
 		layout[0], layout[1], count,
 		aura_boot_dt ? ", device tree at a fixed address" : "");
+}
+
+static int __init aura_hibernate_init(void)
+{
+	struct device_node *np;
+
+	if (!of_machine_is_compatible("apple,arm-platform"))
+		return 0;
+
+	aura_reprobe_wq = alloc_ordered_workqueue("aura_hib_reprobe", WQ_FREEZABLE);
+
+	np = of_find_node_by_path(AURA_SEP_HANDOFF);
+	aura_sep_handoff = !!np;
+	of_node_put(np);
+	aura_hibernate_layout_init();
+	hibernation_set_platform_check(aura_hibernate_blocked,
+				       aura_layout_fixed && aura_sep_handoff ?
+			"the SEP session of the resuming boot cannot be found from an image" :
+			"coprocessor firmware state is not restored from an image");
+	arm64_hibernate_set_platform(&aura_hibernate_platform);
 	return 0;
 }
 late_initcall(aura_hibernate_init);
