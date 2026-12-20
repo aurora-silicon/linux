@@ -1134,6 +1134,7 @@ struct Tier3SubmitInner {
     mapped_comp_vms: KVec<u64>,
     last_comp_vm_uid: u64,
     sequence: u64,
+    auto_pm: v27_2_abi::AutoPmState,
 }
 
 struct Tier3BootTables {
@@ -1159,6 +1160,7 @@ impl Tier3SubmitInner {
         layout: &'static Layout,
         preempt1: u64,
         multi_cluster: bool,
+        auto_pm: v27_2_abi::AutoPmState,
     ) -> Result<KBox<Self>> {
         let comp_pool = Tier3CompPool::new(pool, layout, preempt1)?;
         let render = Tier3RenderState::new(pool, layout, multi_cluster)?;
@@ -1175,6 +1177,7 @@ impl Tier3SubmitInner {
             mapped_comp_vms: KVec::new(),
             last_comp_vm_uid: 0,
             sequence: 1,
+            auto_pm,
         }))
     }
 }
@@ -1223,7 +1226,6 @@ pub(crate) struct Tier3Runtime {
     last_channel_err_ns: AtomicU64,
     has_pwr_controller: bool,
     idle_off_allowed: AtomicBool,
-    auto_pm_enabled: AtomicBool,
     pub(crate) healthy: AtomicBool,
     recovery_gen: AtomicU32,
     #[pin]
@@ -2205,11 +2207,10 @@ impl Tier3Runtime {
         let hw_cfg = v27_2_hw::lookup_v27_2_hw(spec.chip_id).ok_or(ENODEV)?;
         let layout = soc.layout;
 
-        match shim::set_auto_pm(raw_dev, false) {
-            Ok(()) => {}
-            Err(e) if e == EOPNOTSUPP => {}
-            Err(e) => return Err(e),
-        }
+        let auto_pm = v27_2_abi::AutoPmState::probe_clear(
+            shim::set_auto_pm(raw_dev, false),
+            EOPNOTSUPP,
+        )?;
 
         if layout.pmp_agx_vote {
             shim::pmp_t602x_agx_vote(true)?;
@@ -2283,6 +2284,7 @@ impl Tier3Runtime {
             layout,
             preempt1,
             topo.num_clusters_total > 1 && soc.clustering.is_some(),
+            auto_pm,
         )?;
 
         shim::dsb_sy();
@@ -2328,7 +2330,6 @@ impl Tier3Runtime {
                 last_channel_err_ns: AtomicU64::new(0),
                 has_pwr_controller,
                 idle_off_allowed: AtomicBool::new(false),
-                auto_pm_enabled: AtomicBool::new(false),
                 healthy: AtomicBool::new(true),
                 recovery_gen: AtomicU32::new(0),
                 submit <- new_mutex!(submit_inner),
@@ -2392,12 +2393,18 @@ impl Tier3Runtime {
 
         if rt.has_pwr_controller && rt.set_idle_policy(true, crashed).is_ok() {
             rt.idle_off_allowed.store(true, Ordering::Release);
-            if shim::set_auto_pm(raw_dev, true).is_ok() {
-                rt.auto_pm_enabled.store(true, Ordering::Release);
-            }
+            rt.submit.lock().auto_pm.ensure_enabled(true, || shim::set_auto_pm(raw_dev, true));
         }
 
         if !raw_dev.is_null() {
+            let auto_pm = rt.submit.lock().auto_pm;
+            let auto_pm_str = if auto_pm.is_enabled() {
+                "enabled"
+            } else if auto_pm.is_unsupported() {
+                "unsupported"
+            } else {
+                "disabled"
+            };
             // SAFETY: `raw_dev` is live during probe.
             let dev: &kernel::device::Device = unsafe { kernel::device::Device::from_raw(raw_dev) };
             dev_info!(
@@ -2407,7 +2414,7 @@ impl Tier3Runtime {
                 topo.num_clusters_total,
                 topo.num_cores_per_cluster,
                 rt.idle_off_allowed.load(Ordering::Acquire),
-                rt.auto_pm_enabled.load(Ordering::Acquire),
+                auto_pm_str,
             );
         }
         Ok(rt)
@@ -3789,77 +3796,71 @@ impl Tier3Runtime {
         consume(V27_2_CHAN_TRACE, 0, V27_2_TRACE_RECORDS);
     }
 
-    pub(crate) fn sleep_prepare(&self, deep: bool, crashed: &AtomicI32) -> Result {
-        self.wait_cond(2000, crashed, || {
-            self.service_events(|cs, rs| {
-                let gpu_ts = shim::timer_counter();
-                let mut total = 0u32;
-                if self.comp_slot.in_flight() != 0 {
-                    total += self.comp_slot.retire_hardirq(cs, gpu_ts);
-                }
-                if self.render_slot.in_flight() != 0 {
-                    total += self.render_slot.retire_hardirq(rs, gpu_ts);
-                }
-                total
-            });
-            self.comp_slot.in_flight() == 0 && self.render_slot.in_flight() == 0
-        })?;
-        let _s = self.submit.lock();
-        if !deep {
-            /* s2idle keeps firmware live with idle_off/auto_pm untouched. */
-            return Ok(());
-        }
-        if !self.has_pwr_controller {
+    /// Called after the submission gate closes and the event worker is disabled.
+    pub(crate) fn sleep_prepare(&self, crashed: &AtomicI32) -> Result {
+        // Only transition an idle policy that firmware acknowledged.
+        if !self.has_pwr_controller || !self.idle_off_allowed.load(Ordering::Acquire) {
             return Err(EBUSY);
         }
-        if !self.idle_off_allowed.load(Ordering::Acquire) {
-            self.set_idle_policy(true, crashed)?;
-            self.idle_off_allowed.store(true, Ordering::Release);
+        self.wait_cond(2000, crashed, || {
+            self.retire_slots_if_ready();
+            self.comp_slot.in_flight() == 0 && self.render_slot.in_flight() == 0
+                && self.all_dm_queues_drained()
+        })?;
+        let mut submit = self.submit.lock();
+        if submit.auto_pm.is_uncertain() {
+            return Err(EBUSY);
         }
-        let start = Instant::<Monotonic>::now();
-        while !self.gpu_powered_off() {
-            self.drain_telemetry_rings();
-            if start.elapsed() >= Delta::from_millis(500) {
-                return Err(ETIMEDOUT);
-            }
-            fsleep(Delta::from_millis(1));
+        self.reap_retired_locked(&mut submit);
+        self.wait_cond(500, crashed, || self.gpu_powered_off())?;
+        shim::dsb_ld();
+        if !self.healthy.load(Ordering::Acquire) || crashed.load(Ordering::Acquire) != 0
+            || rd32_vol(self.control.cpu, self.layout.recovery_phase) != 0
+        {
+            return Err(EBUSY);
         }
-        if self.auto_pm_enabled.swap(false, Ordering::AcqRel) {
-            let _ = shim::set_auto_pm(self.raw_dev, false);
+        let clear = submit
+            .auto_pm
+            .clear_for_transition(|| shim::set_auto_pm(self.raw_dev, false));
+        if let Err(e) = clear {
+            // A failed power transition leaves the hardware state uncertain.
+            self.healthy.store(false, Ordering::Release);
+            return Err(e);
         }
         Ok(())
     }
 
-    pub(crate) fn sleep_complete(&self, restarted: bool, crashed: &AtomicI32) {
+    /// A refusal before commit only needs the automatic power policy restored.
+    pub(crate) fn sleep_complete(&self, restarted: bool, crashed: &AtomicI32) -> Result {
+        if !self.healthy.load(Ordering::Acquire) || crashed.load(Ordering::Acquire) != 0 {
+            return Err(EIO);
+        }
         if restarted {
-            if self.set_idle_policy(false, crashed).is_err() {
-                self.healthy.store(false, Ordering::Release);
-                return;
-            }
-            let start = Instant::<Monotonic>::now();
-            while !self.gpu_powered() {
-                self.drain_telemetry_rings();
-                if start.elapsed() >= Delta::from_millis(500) {
-                    break;
-                }
-                fsleep(Delta::from_millis(1));
-            }
-        }
-        if self.has_pwr_controller
-            && self.set_idle_policy(true, crashed).is_ok()
-            && shim::set_auto_pm(self.raw_dev, true).is_ok()
-        {
+            self.set_idle_policy(false, crashed)?;
+            self.idle_off_allowed.store(false, Ordering::Release);
+            self.wait_cond(500, crashed, || self.gpu_powered())?;
+            self.set_idle_policy(true, crashed)?;
             self.idle_off_allowed.store(true, Ordering::Release);
-            self.auto_pm_enabled.store(true, Ordering::Release);
         }
+        let mut submit = self.submit.lock();
+        if submit.auto_pm.is_uncertain() {
+            return Err(EIO);
+        }
+        submit.auto_pm.ensure_enabled(
+            self.idle_off_allowed.load(Ordering::Acquire),
+            || shim::set_auto_pm(self.raw_dev, true),
+        );
+        Ok(())
     }
 
     pub(crate) fn shutdown(&self, crashed: &AtomicI32) {
         self.healthy.store(false, Ordering::Release);
         self.abort_in_flight(ENODEV);
-        if self.auto_pm_enabled.swap(false, Ordering::AcqRel) {
-            let _ = shim::set_auto_pm(self.raw_dev, false);
-        }
+        let _ = self
+            .submit
+            .lock()
+            .auto_pm
+            .clear_for_transition(|| shim::set_auto_pm(self.raw_dev, false));
         if !self.idle_off_allowed.load(Ordering::Acquire) {
             let _ = self.set_idle_policy(true, crashed);
             self.idle_off_allowed.store(true, Ordering::Release);
