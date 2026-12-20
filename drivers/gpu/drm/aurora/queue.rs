@@ -5039,9 +5039,17 @@ impl SksmRenderGraph {
     fn attach_bulk_and_init(
         &mut self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, fw: &Firmware, spec: &ChipSpec,
         policy: &SksmPolicy, owner_pid: u32, ctx: &Arc<SksmContext>, lay: &SksmRenderLayout,
+        ta_mode_1: bool,
     ) -> Result {
-        if !(self.is_v26b123 || self.is_hal400) {
-            self.template = Some(template::TemplateSlot::new_for(self.is_m5)?);
+        if !self.is_hal400 {
+            let variant = if self.is_m5 {
+                template::Variant::M5
+            } else if self.is_v26b123 {
+                template::Variant::V25g83 { ta_mode_1 }
+            } else {
+                template::Variant::G17p
+            };
+            self.template = Some(template::TemplateSlot::new_for_variant(variant)?);
         }
         self.bulk = Some(SksmRenderBulk::new(ddev, fw, lay)?);
         self.init_buffers(ddev, spec, policy, owner_pid, ctx);
@@ -5084,7 +5092,9 @@ impl SksmRenderGraph {
                 return Err(e);
             }
         };
-        g.attach_bulk_and_init(ddev, &fw, spec, policy, owner_pid, ctx, &lay)?;
+        g.attach_bulk_and_init(
+            ddev, &fw, spec, policy, owner_pid, ctx, &lay, clusters >= 4 && cores > 32,
+        )?;
         if let Err(e) = g.map_ranges(vm, true) { g.unbind_vm(vm); return Err(e); }
         g.mapped_vm_id = vm.id;
         // A failed mapping returns both QIDs without exposing this pair.

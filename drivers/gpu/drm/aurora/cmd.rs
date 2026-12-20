@@ -3187,11 +3187,16 @@ pub(crate) struct SksmRenderDynamic {
 }
 
 impl SksmRenderDynamic {
-    pub(crate) fn new(a: &SksmRenderArgs<'_>, is_m5: bool) -> Self {
-        Self::with(a, &SksmRenderPassDerived::compute(a.pkt, a.usc_exec_base), is_m5)
+    pub(crate) fn new(a: &SksmRenderArgs<'_>, is_m5: bool, is_v26b123: bool) -> Self {
+        Self::with(a, &SksmRenderPassDerived::compute(a.pkt, a.usc_exec_base), is_m5, is_v26b123)
     }
 
-    pub(crate) fn with(a: &SksmRenderArgs<'_>, d: &SksmRenderPassDerived, is_m5: bool) -> Self {
+    pub(crate) fn with(
+        a: &SksmRenderArgs<'_>,
+        d: &SksmRenderPassDerived,
+        is_m5: bool,
+        is_v26b123: bool,
+    ) -> Self {
         let p = a.pkt;
         let (deflake_base, deflake_aux, deflake_stream) = if is_m5 {
             let (aux_off, stream_off): (u64, u64) = match a.num_clusters.max(1) {
@@ -3202,10 +3207,15 @@ impl SksmRenderDynamic {
             let base = compact_va(a.deflake_va);
             (base, base + aux_off, base + stream_off)
         } else {
+            let (aux_off, stream_off) = if is_v26b123 {
+                v25g83_deflake_offsets(a.num_clusters)
+            } else {
+                (0x20, 0x2a0)
+            };
             (
                 compact_va(a.deflake_va) & 0xffff_ffff,
-                compact_va(a.deflake_va + 0x20) & 0xffff_ffff,
-                compact_va(a.deflake_va + 0x2a0) & 0xffff_ffff,
+                compact_va(a.deflake_va + aux_off) & 0xffff_ffff,
+                compact_va(a.deflake_va + stream_off) & 0xffff_ffff,
             )
         };
         let layermeta = if is_m5 && p.layers == 1 { a.heapmeta_va } else { a.layermeta_va };
@@ -3774,7 +3784,7 @@ pub(crate) fn encode_sksm_render_m5_for(
     hal400: bool,
 ) -> (KickSlots, KickSlots) {
     let d = SksmRenderPassDerived::compute(a.pkt, a.usc_exec_base);
-    let v = SksmRenderDynamic::with(a, &d, true);
+    let v = SksmRenderDynamic::with(a, &d, true, false);
     let ta_slots = encode_sksm_render_m5_ta(ta, a, &d, &v, hal400);
     let fs_slots = encode_sksm_render_m5_fs(fs, a, &d, &v, hal400);
     (ta_slots, fs_slots)
