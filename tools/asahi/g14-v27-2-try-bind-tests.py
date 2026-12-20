@@ -69,7 +69,8 @@ def build_harness(mutation=None):
     g14_src = (ASAHI / 'g14_v27_2.rs').read_text()
     pmgr_src = (ASAHI / 'pmgr.rs').read_text()
     # The CLPC cap's ceiling steps, as production computes them.
-    clpc_ceiling_fn = extract_item((ASAHI / 'g14_v27_2_abi.rs').read_text(),
+    abi = (ASAHI / 'g14_v27_2_abi.rs').read_text()
+    clpc_ceiling_fn = extract_item(abi,
                                    'pub(crate) const fn clpc_ceiling(').replace('pub(crate) ', 'pub ', 1)
 
     # Structural assertions on production sources.
@@ -1136,6 +1137,8 @@ impl DelayedWork {{
 
 mod g14_v27_2_abi {{
 {clpc_ceiling_fn}
+    {extract_item(abi, 'pub(crate) enum PoolAdmission', attributes=True)}
+    {extract_item(abi, 'pub(crate) const fn pool_admission(')}
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub enum TimeoutAction {{
         FailAll,
