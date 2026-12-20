@@ -2311,7 +2311,8 @@ mod tests {
             drm_aurora_render_flags_DRM_AURORA_RENDER_VERTEX_SCRATCH as SCRATCH,
             drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS as WHOLE,
         };
-        const COMMON: u32 = EMPTY | DBIAS | FEW | MESH;
+        const BASE_COMMON: u32 = EMPTY | DBIAS | FEW;
+        const COMMON: u32 = BASE_COMMON | MESH;
         let render = |flags, lim: &ring::RenderLimits| pkt_decode_render(
             &uapi::drm_aurora_pkt_render {
                 render_flags: flags, width_px: 64, height_px: 64, layers: 1, samples: 1,
@@ -2331,9 +2332,9 @@ mod tests {
         for (id, takes, ctakes) in [
             (0x8122, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
             (0x6030, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
-            (0x6031, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
-            (0x6032, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
-            (0x6034, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
+            (0x6031, BASE_COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
+            (0x6032, BASE_COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
+            (0x6034, BASE_COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
             (0x8132, COMMON, AS_BUILD | NO_QUERY), (0x8140, COMMON, AS_BUILD | NO_QUERY),
             (0x6050, COMMON | WRITES | WHOLE, MATRIX | VISIBLE | NO_QUERY | ring::COST_MASK),
         ] {
@@ -5466,7 +5467,7 @@ mod tests {
         let (mut newest, mut held) = ([[0u32; 64]; 2], [usize::MAX; 4]);
         for i in 0..(64 * 6 + 5) {
             let c = usize::from(i % 3 == 2);
-            let (idx, word) = ok!(ok!(contexts.get(c)).claim_with(|next| table.claim(next)));
+            let (idx, word) = ok!(ok!(contexts.get(c)).claim_with(|owner, next| table.claim_for(owner, next)));
             let last = ok!(newest.get_mut(c).and_then(|n| n.get_mut(idx)));
             eqs!(idx => (word & 63) as usize);
             checks!(idx < vm::SKSM_WN_COUNT, word >= 0x40, !held.contains(&idx), word > *last);
@@ -5586,6 +5587,58 @@ mod tests {
             !ak(true, 2, true, true, false), !ak(true, 2, false, false, false),
             !ak(false, 2, true, false, false), !ak(true, 1, true, false, false));
     }
+    #[test]
+    fn test_hal200_render_topology() {
+        let mut wide = *ok!(chip::lookup_by_id(0x6041));
+        wide.flags |= chip::CHIP_F_RENDER_ATTACHMENTS;
+        for (clusters, cores, pairs) in [(4, 32, 2), (4, 40, 1), (2, 20, 1), (4, 0, 1)] {
+            eqs!(wide.queue_render_pairs(clusters, cores) => pairs);
+            let lim = ring::RenderLimits::for_queue(&wide, pairs);
+            eqs!(lim.render_prior => pairs == 2, lim.attachments => pairs == 2);
+        }
+        wide.flags &= !chip::CHIP_F_RENDER_CROSS_WAITS;
+        eqs!(wide.queue_render_pairs(4, 32) => 1);
+        for id in [0x8122, 0x8132, 0x6040, 0x8140] {
+            eqs!(ok!(chip::lookup_by_id(id)).queue_render_pairs(4, 32) => 1);
+        }
+    }
+
+    #[test]
+    fn test_hal200_pair_regions() {
+        use queue::{RendObj, SksmRenderLayout};
+        let fields = [RendObj::TaKickRing, RendObj::FsKickRing, RendObj::Tvb, RendObj::PbScratch,
+            RendObj::PbPageList, RendObj::State, RendObj::TargetRec, RendObj::Descriptors,
+            RendObj::Tpc, RendObj::Pool];
+        for wide_pool in [false, true] {
+            let pb = cmd::PbLayout::new_for(false, 0, true).with_wide_render_pool(wide_pool);
+            let layout = |i| SksmRenderLayout::new_for_compact_hal(pb, false, true, false, i);
+            for i in 0..fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
+                let (ta, _) = fw::sksm_render_pair_qids(i);
+                eqs!(tvb::pair(2 + fw::sksm_render_pair_of(ta)) => Some(i as usize));
+                let a = layout(i);
+                if wide_pool {
+                    eqs!(
+                        a.range(RendObj::TaKickRing).0 => target::G17P_WIDE_RENDER_CTRL_BASE
+                            + u64::from(i) * target::G17P_WIDE_RENDER_CTRL_STRIDE,
+                        a.range(RendObj::Pool) => (0, 0)
+                    );
+                }
+                for j in 0..i {
+                    let b = layout(j);
+                    for x in fields {
+                        let (start, len) = a.range(x);
+                        if len == 0 { continue; }
+                        for y in fields {
+                            let (other, size) = b.range(y);
+                            if size == 0 { continue; }
+                            checks!(start + len <= other || other + size <= start);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_render_pairs_per_board() {
         use queue::render_depth as rd;
@@ -13232,6 +13285,138 @@ mod tests {
             pb4.grow_step => cmd::G17P_PB_GROW_FOUR_CLUSTERS,
             tvb4.firmware_step(48) => 32
         );
+    }
+
+    #[test]
+    fn test_wn_allocation_does_not_wrap_past_oldest_live_node() {
+        let mut table = vm::WnTable::new();
+        let mut next = 0x40u32;
+        let (idx0, word0) = ok!(table.claim_for(1, &mut next));
+        assert_eq!((idx0, word0), (0, 0x40));
+        for expected in 1..vm::SKSM_WN_COUNT {
+            let (idx, word) = ok!(table.claim_for(1, &mut next));
+            assert_eq!(idx, expected);
+            assert_eq!(word, 0x40 + expected as u32);
+            table.release(idx);
+        }
+        assert_eq!(next, 0x40 + vm::SKSM_WN_COUNT as u32);
+        assert_eq!(table.claim_for(1, &mut next), None);
+        assert_eq!(next, 0x7f);
+        assert_eq!(table.claim_for(1, &mut next), None);
+        assert_eq!(next, 0x7f);
+        table.release(idx0);
+        assert_eq!(table.claim_for(1, &mut next), Some((0, 0x80)));
+        assert_eq!(next, 0x81);
+        table.release(0);
+
+        let (idx1, word1) = ok!(table.claim_for(1, &mut next));
+        assert_eq!((idx1, word1), (1, 0x81));
+        for expected in 2..vm::SKSM_WN_COUNT {
+            let (idx, _) = ok!(table.claim_for(1, &mut next));
+            assert_eq!(idx, expected);
+            table.release(idx);
+        }
+        assert_eq!(table.claim_for(1, &mut next), Some((0, 0xc0)));
+        table.release(0);
+        assert_eq!(next, 0xc1);
+        assert_eq!(table.claim_for(1, &mut next), None);
+        assert_eq!(next, 0xc1);
+        table.release(idx1);
+    }
+
+    #[test]
+    fn test_classic_user_empty_ttb1_root() {
+        let slot = 5usize;
+        let kpt_dma = 0x8_1000_0000u64;
+        let empty_dma = 0x8_2000_0000u64;
+        assert_eq!(
+            uat::user_ttb1_entry(false, kpt_dma, empty_dma, slot),
+            empty_dma | uat::PTE_VALID | ((slot as u64) << 48),
+        );
+        assert_eq!(
+            uat::user_ttb1_entry(true, kpt_dma, empty_dma, slot),
+            kpt_dma | uat::PTE_VALID | ((slot as u64) << 48),
+        );
+        assert_eq!(
+            uat::user_ttb1_entry(false, kpt_dma, 0, slot),
+            0,
+        );
+    }
+
+    #[test]
+    fn test_classic_mesh_output_flag_gated_by_bound() {
+        use uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT as MESH;
+        let g16g = ok!(chip::lookup_by_id(0x8132));
+        assert!(g16g.is_classic() && g16g.max_mesh_workgroups > 0);
+        assert!(ring::RenderLimits::of(g16g).render_flags & MESH != 0);
+        let g15c = ok!(chip::lookup_by_id(0x6031));
+        assert!(g15c.is_classic() && g15c.max_mesh_workgroups == 0);
+        assert_eq!(ring::RenderLimits::of(g15c).render_flags & MESH, 0);
+        let m5 = ok!(chip::lookup_by_id(0x6050));
+        assert!(m5.is_m5_family() && m5.max_mesh_workgroups == 0);
+        assert!(ring::RenderLimits::of(m5).render_flags & MESH != 0);
+    }
+
+    #[test]
+    fn test_classic_priority_aging() {
+        use fw::{classic_effective_prio as eff, classic_outranked as outranked, CLASSIC_AGE_TURNS as AGE};
+        assert_eq!(eff(3, 0), 3);
+        assert_eq!(eff(3, AGE - 1), 3);
+        assert_eq!(eff(3, AGE), 2);
+        assert_eq!(eff(3, 2 * AGE), 1);
+        assert_eq!(eff(3, 10 * AGE), 0);
+        assert!(outranked(1, eff(3, AGE - 1), [(2, eff(2, 0))]));
+        assert!(!outranked(1, eff(3, AGE), [(2, eff(2, 0))]));
+        assert!(outranked(2, eff(2, 0), [(1, eff(3, 2 * AGE))]));
+    }
+
+    #[test]
+    fn test_classic_multibank_fault_ambiguity() {
+        let mk = |asid: u64| 1u64 | (asid << 17);
+        assert_eq!(fw::select_unambiguous_fault(&[(0, 0), (0, 0)]), (0, 0, false));
+        assert_eq!(
+            fw::select_unambiguous_fault(&[(0, 0), (mk(5), 0x1000)]),
+            (mk(5), 0x1000, false),
+        );
+        assert_eq!(
+            fw::select_unambiguous_fault(&[(mk(5), 0x1000), (mk(5), 0x2000)]),
+            (mk(5), 0x1000, false),
+        );
+        assert_eq!(
+            fw::select_unambiguous_fault(&[(mk(5), 0x1000), (mk(7), 0x2000)]),
+            (0, 0, true),
+        );
+    }
+
+    #[test]
+    fn test_vm_bind_break_before_make_clear_count() {
+        let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
+        let va = 0x2000_0000u64;
+        let page = chip::PAGE_SIZE as u64;
+        let prot = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
+            | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
+        ok!(pt.prepare(va, 2 * page));
+        assert_eq!(pt.clear_range(va, 2 * page), 0);
+        pt.write_user(va, 2 * page, prot, |i| 0x8_0000_0000 + (i as u64) * page);
+        assert_eq!(pt.clear_range(va, 2 * page), 2);
+        assert_eq!(pt.clear_range(va, 2 * page), 0);
+        pt.write_user(va, 2 * page, prot, |i| 0x9_0000_0000 + (i as u64) * page);
+        assert_eq!(pt.clear_range(va, 2 * page), 2);
+    }
+
+    #[test]
+    fn test_fault_bank_inventory_and_persistent_kill_ack() {
+        assert_eq!(ok!(chip::lookup_by_id(0x8132)).fault_banks, 8);
+        assert_eq!(ok!(chip::lookup_by_id(0x6030)).fault_banks, 2);
+        assert_eq!(ok!(chip::lookup_by_id(0x8140)).fault_banks, 0);
+        for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
+            assert_eq!(spec.fault_banks, 0);
+        }
+        let acked = core::sync::atomic::AtomicBool::new(false);
+        assert!(!queue::persist_kill_ack(&acked, 0x42, |_| false));
+        assert!(queue::persist_kill_ack(&acked, 0x42, |c| c == 0x42));
+        assert!(queue::persist_kill_ack(&acked, 0x42, |_| false));
+        assert!(!queue::persist_kill_ack(&acked, 0, |_| true));
     }
 
     #[test]

@@ -29,8 +29,11 @@ const NO_VERTEX_CLUSTERING: u32 =
     uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING;
 const WHOLE_ATTACHMENTS: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS;
 const MESH_OUTPUT: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT;
-/// Render flags every tier takes (stock g16/command.rs:573-592, g17/command.rs:65-72).
-const RENDER_FLAGS: u32 = PROCESS_EMPTY_TILES | DBIAS_IS_INT | FEW_PRIMITIVES | MESH_OUTPUT;
+/// Render flags every tier takes before capability checks (stock g16/command.rs:573-592,
+/// g17/command.rs:65-72).
+const BASE_RENDER_FLAGS: u32 = PROCESS_EMPTY_TILES | DBIAS_IS_INT | FEW_PRIMITIVES;
+/// Render flags every SKSM tier takes.
+const RENDER_FLAGS: u32 = BASE_RENDER_FLAGS | MESH_OUTPUT;
 /// Render flags only the HAL300 command set takes (stock g17/command.rs:69, 842-849).
 const M5_RENDER_FLAGS: u32 = SHADER_WRITES | WHOLE_ATTACHMENTS;
 
@@ -133,13 +136,17 @@ impl RenderLimits {
                 } else {
                     0
                 };
-                /* Mesh output and RT AS builds start at generation 15 (none on G13/G14,
-                 * linux#5972; g16/command.rs:687-692). */
-                let mesh = if spec.gpu_gen >= 15 { MESH_OUTPUT } else { 0 };
+                /* Unify Classic mesh-output admission with advertised max_mesh_workgroups
+                 * (linux#5972; g16/hw.rs `supports_mesh_output()`). RT AS builds start at gen 15. */
+                let mesh = if spec.gpu_gen >= 15 && spec.max_mesh_workgroups != 0 {
+                    MESH_OUTPUT
+                } else {
+                    0
+                };
                 let as_build = if spec.gpu_gen >= 15 { AS_BUILD } else { 0 };
                 let scratch = if spec.is_tier3() { VERTEX_SCRATCH } else { 0 };
                 (
-                    (RENDER_FLAGS & !MESH_OUTPUT) | mesh | clustering | scratch,
+                    BASE_RENDER_FLAGS | mesh | clustering | scratch,
                     as_build | NO_QUERY_ACCESS,
                 )
             }
@@ -167,6 +174,15 @@ impl RenderLimits {
             ray: rt_tier(spec),
             render_ray: render_ray(spec),
         }
+    }
+
+    pub(crate) fn for_queue(spec: &crate::chip::ChipSpec, pairs: usize) -> Self {
+        let mut limits = Self::of(spec);
+        if spec.cmd_abi == crate::chip::CmdAbi::SksmHal200 {
+            limits.render_prior = pairs > 1;
+            limits.attachments &= limits.render_prior;
+        }
+        limits
     }
 
     fn check(&self, r: &uapi::drm_aurora_pkt_render) -> Result {
