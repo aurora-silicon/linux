@@ -971,6 +971,7 @@ pub(crate) struct ClassicEngineTrack {
     waiting: KVec<ClassicWaiter>,
     initbm: Option<Fence>,
     drain_for: Option<ClassicDrain>,
+    pub_turn: u64,
     next_waiter_seq: u64,
     gate_ctx: FenceContexts,
 }
@@ -989,6 +990,17 @@ struct ClassicWaiter {
     kind: ClassicWaitKind,
     gate: Option<Fence>,
     since: u64,
+    since_turn: u64,
+}
+
+/// Publications a waiting Classic queue may wait before its effective priority rises one level
+/// (stock `AGE_TURNS`, g16/engine.rs, linux#5432 / linux#5581).
+pub(crate) const CLASSIC_AGE_TURNS: u64 = 64;
+
+/// Effective priority class (smaller = higher priority) after waiting `waited_turns` publications.
+pub(crate) fn classic_effective_prio(prio: u8, waited_turns: u64) -> u8 {
+    let levels = u8::try_from(waited_turns / CLASSIC_AGE_TURNS).unwrap_or(u8::MAX);
+    prio.saturating_sub(levels)
 }
 
 pub(crate) const CLASSIC_WAITER_GRACE_NS: u64 = 20_000_000;
@@ -997,6 +1009,28 @@ pub(crate) const fn classic_waiter_live(waits: Option<bool>, since: u64, now: u6
     match waits {
         Some(false) => true,
         _ => now.saturating_sub(since) < CLASSIC_WAITER_GRACE_NS,
+    }
+}
+
+/// Select a fault `(status, addr)` from scanned SGX fault bank entries `(status, addr)`:
+/// returns `(first_status, first_addr, false)` when all latched entries (`status & 1 != 0`) agree
+/// on the faulting ASID (`(status >> 17) & 0x3f`), `(0, 0, true)` when latched banks disagree
+/// (ambiguous blame, linux#5865), and `(0, 0, false)` when no bank is latched.
+pub(crate) fn select_unambiguous_fault(entries: &[(u64, u64)]) -> (u64, u64, bool) {
+    let asid_of = |st: u64| ((st >> 17) & 0x3f) as u32;
+    let mut first: Option<(u64, u64, u32)> = None;
+    for &(st, addr) in entries {
+        if st & 1 == 0 { continue; }
+        let asid = asid_of(st);
+        match first {
+            None => first = Some((st, addr, asid)),
+            Some((_, _, prev)) if prev != asid => return (0, 0, true),
+            Some(_) => {}
+        }
+    }
+    match first {
+        Some((st, addr, _)) => (st, addr, false),
+        None => (0, 0, false),
     }
 }
 
@@ -1058,6 +1092,7 @@ impl ClassicEngineTrack {
             waiting: KVec::with_capacity(16, GFP_KERNEL)?,
             initbm: None,
             drain_for: None,
+            pub_turn: 0,
             next_waiter_seq: 1,
             gate_ctx: FenceContexts::new(
                 1,
@@ -1193,6 +1228,7 @@ impl ClassicEngineTrack {
                     kind,
                     gate: Some(gate.clone()),
                     since: now,
+                    since_turn: self.pub_turn,
                 },
                 GFP_NOWAIT,
             )
@@ -1225,7 +1261,9 @@ impl ClassicEngineTrack {
         if self.drain_for.as_ref().is_some_and(|d| d.queue != w.queue) {
             return true;
         }
-        if !self.is_drain_owner(w.queue) && self.outranked(w.vm_id, w.prio) {
+        if !self.is_drain_owner(w.queue)
+            && self.outranked(ClassicTurn { queue: w.queue, prio: w.prio }, w.vm_id)
+        {
             return true;
         }
         let woken_conflict = self.waiting.iter().any(|o| {
@@ -1330,8 +1368,9 @@ impl ClassicEngineTrack {
             if w.gate.is_none() || self.waiter_blocked(w, now) {
                 continue;
             }
-            if best.is_none_or(|(_, bp, bs)| (w.prio, w.seq) < (bp, bs)) {
-                best = Some((idx, w.prio, w.seq));
+            let eff = classic_effective_prio(w.prio, self.pub_turn.saturating_sub(w.since_turn));
+            if best.is_none_or(|(_, bp, bs)| (eff, w.seq) < (bp, bs)) {
+                best = Some((idx, eff, w.seq));
             }
         }
         let (idx, _, _) = best?;
@@ -1455,8 +1494,23 @@ impl ClassicEngineTrack {
         self.waiting.len()
     }
 
-    fn outranked(&self, vm_id: u32, prio: u8) -> bool {
-        classic_outranked(vm_id, prio, self.waiting.iter().map(|w| (w.vm_id, w.prio)))
+    fn outranked(&self, turn: ClassicTurn, vm_id: u32) -> bool {
+        let my_waited = self
+            .waiting
+            .iter()
+            .find(|w| w.queue == turn.queue)
+            .map_or(0, |w| self.pub_turn.saturating_sub(w.since_turn));
+        let my_eff = classic_effective_prio(turn.prio, my_waited);
+        classic_outranked(
+            vm_id,
+            my_eff,
+            self.waiting.iter().map(|w| {
+                (
+                    w.vm_id,
+                    classic_effective_prio(w.prio, self.pub_turn.saturating_sub(w.since_turn)),
+                )
+            }),
+        )
     }
 
     pub(crate) fn render_blockers(
@@ -1489,6 +1543,7 @@ impl ClassicEngineTrack {
     }
 
     pub(crate) fn note_render(&mut self, vm_id: u32, fence: &Fence, mesh: bool, initbm: bool) {
+        self.pub_turn = self.pub_turn.wrapping_add(1);
         note_newest(&mut self.active_renders, vm_id, fence);
         if mesh { note_newest(&mut self.active_mesh, vm_id, fence); }
         if initbm { self.initbm = Some(fence.clone()); }
@@ -4005,6 +4060,7 @@ pub(crate) struct Firmware {
     shutdown_done: AtomicBool,
     halted: AtomicBool,
     fault_count: AtomicU64,
+    fault_banks: usize,
     fw_event_log_budget: AtomicU32,
     fw_event_log_last_tick: AtomicU64,
     reset_gen: AtomicU64,
@@ -4312,32 +4368,54 @@ impl Firmware {
         }
     }
 
-    /// The Classic UAT fault registers, `(fault_info, fault_addr)`; `(0, 0)` when unmapped.
-    /// The GPU must be powered.
-    fn classic_read_fault_regs(&self) -> (u64, u64) {
+    /// The Classic UAT fault registers, `(fault_info, fault_addr, fault_conflict)`;
+    /// `(0, 0, false)` when unmapped. The GPU must be powered.
+    fn classic_read_fault_regs(&self) -> (u64, u64, bool) {
         if self.sgx_base.is_null() || self.sgx_size <= 0xd8d0 {
-            return (0, 0);
+            return (0, 0, false);
         }
         // SAFETY: `sgx_size > 0xd8d0` covers every offset read and written below.
         unsafe {
             let read = |off| core::ptr::read_volatile(self.sgx_base.add(off).cast::<u64>());
-            let (i0, a0) = (read(0xd8c0), read(0xd8c8));
-            if i0 != 0 || a0 != 0 || !self.spec.is_sksm_v26b123() {
-                return (i0, a0);
+            if self.fault_banks == 0 {
+                let (i0, a0) = (read(0xd8c0), read(0xd8c8));
+                if i0 != 0 || a0 != 0 || !self.spec.is_sksm_v26b123() {
+                    return (i0, a0, false);
+                }
+                let sel_ptr = self.sgx_base.add(0xd800).cast::<u64>();
+                let saved = core::ptr::read_volatile(sel_ptr);
+                let mut out = (i0, a0, false);
+                for bank in 0u64..2 {
+                    core::ptr::write_volatile(sel_ptr, (saved & !1) | bank);
+                    let (fi, fa) = (read(0xd8c0), read(0xd8c8));
+                    if fi != 0 || fa != 0 {
+                        out = (fi, fa, false);
+                        break;
+                    }
+                }
+                core::ptr::write_volatile(sel_ptr, saved);
+                return out;
             }
+            let mut entries = [(0u64, 0u64); 9];
+            let mut n = 0usize;
             let sel_ptr = self.sgx_base.add(0xd800).cast::<u64>();
             let saved = core::ptr::read_volatile(sel_ptr);
-            let mut out = (i0, a0);
-            for bank in 0u64..2 {
-                core::ptr::write_volatile(sel_ptr, (saved & !1) | bank);
-                let (fi, fa) = (read(0xd8c0), read(0xd8c8));
-                if fi != 0 || fa != 0 {
-                    out = (fi, fa);
-                    break;
+            if saved >= self.fault_banks as u64 {
+                let st = read(0xd8c0);
+                if st & 1 != 0 {
+                    entries[n] = (st, read(0xd8c8));
+                    n += 1;
                 }
             }
+            for bank in 0..self.fault_banks {
+                core::ptr::write_volatile(sel_ptr, bank as u64);
+                let st = read(0xd8c0);
+                let addr = if st != 0 { read(0xd8c8) } else { 0 };
+                entries[n] = (st, addr);
+                n += 1;
+            }
             core::ptr::write_volatile(sel_ptr, saved);
-            out
+            select_unambiguous_fault(&entries[..n])
         }
     }
 
@@ -4623,7 +4701,9 @@ impl Firmware {
                 crashed: AtomicI32::new(0), init_acked: AtomicBool::new(false),
                 power_on_done: AtomicBool::new(false), healthy: AtomicBool::new(false),
                 shutdown_done: AtomicBool::new(false), halted: AtomicBool::new(false),
-                fault_count: AtomicU64::new(0), fw_event_log_budget: AtomicU32::new(16),
+                fault_count: AtomicU64::new(0),
+                fault_banks: usize::from(spec.fault_banks).min(8),
+                fw_event_log_budget: AtomicU32::new(16),
                 fw_event_log_last_tick: AtomicU64::new(0), reset_gen: AtomicU64::new(0),
                 classic_recovery_work: AtomicU64::new(0), classic_reclaim_work: AtomicU64::new(0),
                 progress_watchdog: AtomicU64::new(0), wedged_work: AtomicU64::new(0),
@@ -6181,22 +6261,29 @@ impl Firmware {
                         let [w0, w1, w2, w3, ..] = words;
                         // Holding PMGR automatic PM off takes a mutex and waits for the domain,
                         // so under `AutoPmHold` the recovery worker reads the registers.
-                        let (finfo, faddr) = match self.spec.powered_access() {
+                        let (finfo, faddr, fault_conflict) = match self.spec.powered_access() {
                             PoweredAccess::Direct => self.classic_read_fault_regs(),
                             PoweredAccess::HandoffByte(offset) => self
                                 .uat
                                 .while_gpu_powered(offset, || self.classic_read_fault_regs())
-                                .unwrap_or((0, 0)),
+                                .unwrap_or((0, 0, false)),
                             PoweredAccess::AutoPmHold => {
                                 self.classic_fault_read_deferred.store(true, Ordering::Release);
-                                (0, 0)
+                                (0, 0, false)
                             }
                         };
                         if let Some(dev) = self.dev().filter(|_| self.allow_fw_event_log()) {
-                            dev_warn!(dev,
-                                "fw event tag={} w=[{:#x},{:#x},{:#x},{:#x}] fault_info={:#x} fault_addr={:#x}\n",
-                                tag, w0, w1, w2, w3, finfo, faddr,
-                            );
+                            if fault_conflict {
+                                dev_warn!(dev,
+                                    "fw event tag={} w=[{:#x},{:#x},{:#x},{:#x}] conflicting fault bank contexts; ignoring fault ASID\n",
+                                    tag, w0, w1, w2, w3,
+                                );
+                            } else {
+                                dev_warn!(dev,
+                                    "fw event tag={} w=[{:#x},{:#x},{:#x},{:#x}] fault_info={:#x} fault_addr={:#x}\n",
+                                    tag, w0, w1, w2, w3, finfo, faddr,
+                                );
+                            }
                         }
                         self.fault_count.fetch_add(1, Ordering::Relaxed);
                         self.classic_last_fault_info.store(finfo, Ordering::Release);
@@ -9023,7 +9110,7 @@ impl Firmware {
                     wake_n = n;
                     grace_delay = delay;
                     Ok(ClassicBegin::Blocked(blocker))
-                } else if tr.outranked(vm_id, turn.prio) {
+                } else if tr.outranked(turn, vm_id) {
                     let gate = tr.register_waiter(turn, vm_id, kind, None, now);
                     grace_delay = tr.next_grace_delay_ns(now);
                     Ok(ClassicBegin::Blocked(gate))
@@ -9102,7 +9189,7 @@ impl Firmware {
                     if let Some(f) = to_wait {
                         Some(tr.register_waiter(turn, vm_id, kind, Some(f), now))
                     } else if peer
-                        || (!tr.is_drain_owner(turn.queue) && tr.outranked(vm_id, turn.prio))
+                        || (!tr.is_drain_owner(turn.queue) && tr.outranked(turn, vm_id))
                     {
                         Some(tr.register_waiter(turn, vm_id, kind, None, now))
                     } else {
@@ -9148,6 +9235,7 @@ impl Firmware {
             tr.active_rt.retain(|(_, f)| !shim::fence_is_signaled(f.raw()));
             let _ = tr.active_rt.push_within_capacity((vm_id, fence.clone()));
         }
+        tr.pub_turn = tr.pub_turn.wrapping_add(1);
         let _ = tr.active_comps.push_within_capacity((vm_id, fence));
     }
 
@@ -9307,10 +9395,16 @@ impl Firmware {
         let mut finfo = self.classic_last_fault_info.swap(0, Ordering::AcqRel);
         let mut faddr = self.classic_last_fault_addr.swap(0, Ordering::AcqRel);
         if self.classic_fault_read_deferred.swap(false, Ordering::AcqRel) {
-            (finfo, faddr) =
-                self.with_gpu_powered(|| self.classic_read_fault_regs()).unwrap_or((0, 0));
+            let fault_conflict;
+            (finfo, faddr, fault_conflict) = self
+                .with_gpu_powered(|| self.classic_read_fault_regs())
+                .unwrap_or((0, 0, false));
             if let Some(dev) = self.dev().filter(|_| self.allow_fw_event_log()) {
-                dev_warn!(dev, "fw event fault_info={:#x} fault_addr={:#x}\n", finfo, faddr);
+                if fault_conflict {
+                    dev_warn!(dev, "fw event conflicting fault bank contexts; ignoring fault ASID\n");
+                } else {
+                    dev_warn!(dev, "fw event fault_info={:#x} fault_addr={:#x}\n", finfo, faddr);
+                }
             }
         }
         let blamed_qid = self.classic_last_blamed_qid.swap(-1, Ordering::AcqRel);

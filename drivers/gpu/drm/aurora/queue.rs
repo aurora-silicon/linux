@@ -2673,6 +2673,8 @@ pub(crate) struct SksmComputeGraph {
     started: u8,
     kick_parent: KickParent,
     kill_cookie: u64,
+    /// Persists firmware kill ack even if the rolling cookie ring wraps.
+    kill_acked: AtomicBool,
     quarantine_rgen: u64,
     pinned_vm: Option<Arc<Vm>>,
     quarantine_claim: Option<QuotaClaim>,
@@ -2740,10 +2742,11 @@ impl WnWords {
         Self { next: core::sync::atomic::AtomicU32::new(0x40) }
     }
     pub(crate) fn claim_with(
-        &self, claim: impl FnOnce(&mut u32) -> Option<(usize, u32)>,
+        &self, claim: impl FnOnce(u64, &mut u32) -> Option<(usize, u32)>,
     ) -> Option<(usize, u32)> {
+        let owner = core::ptr::from_ref(self) as usize as u64;
         let mut next = self.next.load(Ordering::Relaxed);
-        let claimed = claim(&mut next);
+        let claimed = claim(owner, &mut next);
         self.next.store(next, Ordering::Relaxed);
         claimed
     }
@@ -3234,7 +3237,7 @@ fn claim_sksm_wn<'a>(
 ) -> Result<WnClaimed<'a>> {
     loop {
         let seen = fw.progress_observe();
-        if let Some((idx, word)) = words.claim_with(|next| vm.claim_sksm_wn(next)) {
+        if let Some((idx, word)) = words.claim_with(|owner, next| vm.claim_sksm_wn(owner, next)) {
             *since = None;
             return Ok(WnClaimed::Claimed(WnClaim { vm, idx, word }));
         }
@@ -3459,14 +3462,19 @@ impl SksmComputeGraph {
             self.unbind_vm(&vm);
         }
     }
+    fn observe_kill_ack(&self, was_killed: impl Fn(u64) -> bool) -> bool {
+        persist_kill_ack(&self.kill_acked, self.kill_cookie, was_killed)
+    }
+
     pub(crate) fn can_reclaim(
         &self, cur_rgen: u64, stopped: bool, was_killed: impl Fn(u64) -> bool,
     ) -> bool {
         if self.held_until_stop { return stopped; }
         let killed = self.kill_cookie != 0;
+        let acked = killed && self.observe_kill_ack(was_killed);
         let restarted = cur_rgen > self.quarantine_rgen;
         quarantine_settled(
-            killed, killed && was_killed(self.kill_cookie),
+            killed, acked,
             || self.is_drained() && self.pool_settled(), restarted, stopped,
         ) && compute_quarantine_pool_settled(
             self.is_m5, self.pool_used, || self.is_drained() && self.freelist_counters_settled(),
@@ -3683,6 +3691,7 @@ impl SksmComputeGraph {
                 last_target_stamp: None, submitted: 0, wn_since: None, room_since: None,
                 m5_installed: false, m5_install_end: None, consume_since: None, policy: *policy,
                 owner_pid, started: 0, kick_parent: KickParent::none(), kill_cookie: 0,
+                kill_acked: AtomicBool::new(false),
                 quarantine_rgen: 0, pinned_vm: None, quarantine_claim: None,
                 held_until_stop: false,
             }? Error),
@@ -3859,6 +3868,7 @@ impl SksmComputeGraph {
                 g.unbind_pinned_vm();
                 g.last_target_stamp = None;
                 g.kill_cookie = 0;
+                g.kill_acked.store(false, Ordering::Release);
                 drop(g.quarantine_claim.take());
                 drop(g.ctx.consumed());
                 fw.return_sksm_comp_graph(g);
@@ -4054,6 +4064,8 @@ pub(crate) struct SksmRenderGraph {
     cluster_affinity: u32,
     aux_fb_dirty: [bool; SKSM_RENDER_SLOTS_MAX],
     kill_cookie: u64,
+    /// Persists firmware kill ack even if the rolling cookie ring wraps.
+    kill_acked: AtomicBool,
     quarantine_rgen: u64,
     pinned_vm: Option<Arc<Vm>>,
     quarantine_claim: Option<QuotaClaim>,
@@ -4623,13 +4635,18 @@ impl SksmRenderGraph {
             self.unbind_vm(&vm);
         }
     }
+    fn observe_kill_ack(&self, was_killed: impl Fn(u64) -> bool) -> bool {
+        persist_kill_ack(&self.kill_acked, self.kill_cookie, was_killed)
+    }
+
     pub(crate) fn can_reclaim(
         &self, cur_rgen: u64, stopped: bool, was_killed: impl Fn(u64) -> bool,
     ) -> bool {
         if self.held_until_stop { return stopped; }
         let killed = self.kill_cookie != 0;
+        let acked = killed && self.observe_kill_ack(was_killed);
         quarantine_settled(
-            killed, killed && was_killed(self.kill_cookie), || self.is_drained(),
+            killed, acked, || self.is_drained(),
             cur_rgen > self.quarantine_rgen, stopped,
         )
     }
@@ -5008,7 +5025,8 @@ impl SksmRenderGraph {
                 policy: *policy, owner_pid, started: 0, registered: None,
                 registered_sleep_epoch,
                 aux_fb_dirty <- pin_init::init_array_from_fn(|_| true),
-                kill_cookie: 0, quarantine_rgen: 0, pinned_vm: None, quarantine_claim: None,
+                kill_cookie: 0, kill_acked: AtomicBool::new(false),
+                quarantine_rgen: 0, pinned_vm: None, quarantine_claim: None,
                 held_until_stop: false,
                 _qids: RenderQids { fw: fw_qids, ta: *ta_qid, fs: *fs_qid },
             }? Error),
@@ -5273,6 +5291,7 @@ impl SksmRenderGraph {
                 g.unbind_pinned_vm();
                 g.last_target_stamp = None;
                 g.kill_cookie = 0;
+                g.kill_acked.store(false, Ordering::Release);
                 drop(g.quarantine_claim.take());
                 let rebound = g.previous_queues.is_none();
                 if rebound { drop(g.ctx.consumed()); }
@@ -6597,6 +6616,20 @@ pub(crate) const fn next_freelist_gen(gen: u64) -> u64 {
 pub(crate) fn quarantine_settled(
     killed: bool, kill_acked: bool, drained: impl FnOnce() -> bool, restarted: bool, stopped: bool,
 ) -> bool { if killed { kill_acked || stopped } else { restarted || drained() } }
+
+/// Latches a firmware kill acknowledgement onto a quarantined graph so subsequent kills rotating
+/// the rolling cookie history never drop an already-observed acknowledgement.
+pub(crate) fn persist_kill_ack(
+    acked: &AtomicBool, cookie: u64, was_killed: impl Fn(u64) -> bool,
+) -> bool {
+    if cookie == 0 { return false; }
+    if acked.load(Ordering::Acquire) { return true; }
+    if was_killed(cookie) {
+        acked.store(true, Ordering::Release);
+        return true;
+    }
+    false
+}
 pub(crate) fn compute_quarantine_pool_settled(
     is_m5: bool, pool_used: bool, drained_and_counters: impl FnOnce() -> bool, restarted: bool,
     stopped: bool,
@@ -13002,6 +13035,7 @@ impl Queue {
         sc.kill_cookie = sc.ctx.kill(
             (u64::from(qid) + 1) | (sc.submitted.wrapping_add(1) << 16), kill, failed,
         );
+        sc.kill_acked.store(false, Ordering::Release);
         self.fw.log_sksm_quarantine(
             "compute", qid, self.vm.asid(), log_drained, sc.submitted,
             sc.item_prod, sc.read_item_done(),
@@ -13076,6 +13110,7 @@ impl Queue {
             (u64::from(sr.fs_qid) + 1) | (sr.submitted.wrapping_add(1) << 16) | (1u64 << 63), kill,
             failed,
         );
+        sr.kill_acked.store(false, Ordering::Release);
         let (d_ta, d_fs) = sr.read_pair_done();
         fw.log_sksm_quarantine(
             "render", sr.fs_qid, vm.asid(), log_drained, sr.submitted,
