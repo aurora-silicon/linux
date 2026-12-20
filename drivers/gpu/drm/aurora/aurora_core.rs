@@ -13599,6 +13599,26 @@ mod tests {
     }
 
     #[test]
+    fn test_classic_compute_scratch_slots_and_scs_uma_base() {
+        /* Concurrent same-VM compute pipes get distinct scratch slots; same-pipe FIFO reuses. */
+        eqs!(
+            vm::pick_classic_compute_scratch(&[(0, false), (0, false)], 10) => Some(0),
+            vm::pick_classic_compute_scratch(&[(10, true), (0, false)], 10) => Some(0),
+            vm::pick_classic_compute_scratch(&[(10, true), (0, false)], 12) => Some(1),
+            vm::pick_classic_compute_scratch(&[(10, true), (12, true)], 12) => Some(1),
+            vm::pick_classic_compute_scratch(&[(10, true), (12, true)], 14) => None,
+            vm::pick_classic_compute_scratch(&[(10, true), (12, false)], 14) => Some(1),
+        );
+        let s0 = vm::classic_compute_scratch_ranges(8192, 0x4000, 0x4_0000, 0);
+        let s1 = vm::classic_compute_scratch_ranges(8192, 0x4000, 0x4_0000, 1);
+        checks!(
+            s0[1].0 + s0[1].1 <= s1[0].0,
+            vm::CLASSIC_SCS_UMA_BASE >= 2,
+            vm::CLASSIC_SCS_UMA_BASE + vm::CLASSIC_SCS_UNITS as u32 <= 32,
+        );
+    }
+
+    #[test]
     fn test_classic_long_compute_gap_deadline_and_priority_yield() {
         let now = 5_000_000_000u64;
         /* A compute that retired 2 s ago must not reopen a fresh 50 ms gap at discovery time. */

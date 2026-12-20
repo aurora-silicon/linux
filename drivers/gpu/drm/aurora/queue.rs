@@ -8020,19 +8020,19 @@ impl Queue {
         });
         let (fence, stamp_val) = self.stamp_slot.push_full(stamp_prep, None, fw_times)?;
         let rollback = StampRollback::new(&self.fw, self.event_id, &self.stamp_slot, stamp_val);
+        let pipe: &mut ClassicCompPipe = &mut **g.classic_comp.as_mut().ok_or(ENODEV)?;
+        let cl_room = room.as_mut().ok_or(ENODEV)?;
+        let cur_rgen = self.fw.reset_generation();
         let (pool, unit, manager) = if scs.needed != 0 {
             let (refs, _seeds, k, page) = self.vm.commit_classic_scs()?;
             (refs, Some(k), page)
         } else {
-            let (refs, page) = self.vm.commit_classic_compute_pool()?;
+            let (refs, page) = self.vm.commit_classic_compute_pool(&fence, cur_rgen)?;
             (refs, None, page)
         };
         self.stamp_slot.set_ray(stamp_val, long, false);
-        let pipe: &mut ClassicCompPipe = &mut **g.classic_comp.as_mut().ok_or(ENODEV)?;
-        let cl_room = room.as_mut().ok_or(ENODEV)?;
         rollback.commit();
         attach_cmd_timestamps(&self.stamp_slot, stamp_val, cmd, has_replay, head, prepared_ts);
-        let cur_rgen = self.fw.reset_generation();
         if pipe.last_rgen != cur_rgen { pipe.clear_slots(); }
         let cwork = &pipe.work_obj;
         let scratch = &pipe.fw_scratch;
