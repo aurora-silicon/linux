@@ -4318,19 +4318,73 @@ mod tests {
         let (a, b) = (ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL)),
             ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL)));
         let a1 = ok!(gem::MemReservation::user(&ledger, 50 * page, &a));
-        eqs!(gem::MemReservation::user(&ledger, page, &a).err() => Some(ENOMEM),
-            (a.unreclaimable(), ledger.totals()) => (50 * page, (50 * page, 0)),
-            a.bytes() => (50 * page, 0));
+        assert_eq!(ledger.refused_count(), 0);
+        let client_ref = gem::MemReservation::user_checked(&ledger, page, &a).err();
+        assert_eq!(
+            client_ref,
+            Some(gem::Refusal {
+                bytes: page,
+                used: 50 * page,
+                limit: 50 * page,
+                kernel: None,
+            })
+        );
+        assert!(!client_ref.unwrap().is_device());
+        assert!(!client_ref.unwrap().overflow());
+        assert_eq!(
+            gem::MemReservation::user(&ledger, page, &a).err(),
+            Some(ENOMEM)
+        );
+        assert_eq!(ledger.refused_count(), 1);
+        assert_eq!(
+            (a.unreclaimable(), ledger.totals()),
+            (50 * page, (50 * page, 0))
+        );
+        assert_eq!(a.bytes(), (50 * page, 0));
         let b1 = ok!(gem::MemReservation::user(&ledger, 17 * page, &b));
-        eqs!(gem::MemReservation::user(&ledger, page, &b).err() => Some(ENOMEM),
-            b.unreclaimable() => 17 * page);
+        let dev_ref = gem::MemReservation::user_checked(&ledger, page, &b).err();
+        assert_eq!(
+            dev_ref,
+            Some(gem::Refusal {
+                bytes: page,
+                used: 67 * page,
+                limit: 67 * page,
+                kernel: Some(0),
+            })
+        );
+        assert!(dev_ref.unwrap().is_device());
+        assert_eq!(b.unreclaimable(), 17 * page);
+        assert_eq!(
+            gem::MemReservation::user(&ledger, page, &b).err(),
+            Some(ENOMEM)
+        );
+        assert_eq!(ledger.refused_count(), 2);
+        assert_eq!(b.unreclaimable(), 17 * page);
         drop(b1);
         let k = gem::MemReservation::kernel(&ledger, 80 * page);
         eqs!(ledger.totals() => (50 * page, 80 * page), ledger.device_used() => 130 * page);
         let b2 = ok!(gem::MemReservation::user(&ledger, 17 * page, &b));
         eqs!(ledger.totals() => (67 * page, 80 * page), b.unreclaimable() => 17 * page);
         let k2 = gem::MemReservation::kernel(&ledger, page);
-        eqs!(gem::MemReservation::user(&ledger, page, &b).err() => Some(ENOMEM));
+        let dev_k_ref = gem::MemReservation::user_checked(&ledger, page, &b).err();
+        assert_eq!(
+            dev_k_ref,
+            Some(gem::Refusal {
+                bytes: page,
+                used: 67 * page,
+                limit: 67 * page,
+                kernel: Some(81 * page),
+            })
+        );
+        assert_eq!(
+            gem::MemReservation::user(&ledger, page, &b).err(),
+            Some(ENOMEM)
+        );
+        assert_eq!(ledger.refused_count(), 3);
+        let ovf = gem::MemReservation::user_checked(&ledger, u64::MAX, &a).err();
+        assert!(ovf.is_some());
+        assert!(ovf.unwrap().overflow());
+        assert_eq!(a.unreclaimable(), 50 * page);
         drop((b, b2, gem::MemReservation::none(), k, k2)); eqs!(ledger.totals() => (50 * page, 0));
         drop(a1); eqs!(ledger.totals() => (0, 0), (a.unreclaimable(), a.bytes()) => (0, (0, 0)));
     }

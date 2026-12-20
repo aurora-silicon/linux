@@ -107,19 +107,53 @@ pub(crate) const fn pct_of(total: u64, pct: u64) -> u64 {
     total / 100 * pct + total % 100 * pct / 100
 }
 
+/// The inputs of the failing atomic memory check. Sampling counters later can miss a short peak.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    pub(crate) bytes: u64,
+    pub(crate) used: u64,
+    pub(crate) limit: u64,
+    /// `Some(kernel)` for a device-scope check (even when 0), `None` for a client-scope check.
+    pub(crate) kernel: Option<u64>,
+}
+
+impl Refusal {
+    pub(crate) const fn is_device(&self) -> bool {
+        self.kernel.is_some()
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) const fn overflow(&self) -> bool {
+        self.bytes > u64::MAX - self.used
+    }
+}
+
 /// Add `bytes` to `counter` unless it would then exceed `limit` (0: no limit) together with
 /// `extra`; concurrent callers cannot overshoot (stock `try_add_within`, memacct.rs:198-212).
-fn try_add_within(counter: &AtomicU64, bytes: u64, limit: u64, extra: u64) -> bool {
+/// `kernel` tags a device-scope check (`Some(observed_kernel)`) vs a client-scope check (`None`)
+/// without altering the comparison (`extra` controls whether additional bytes count against
+/// `limit`).
+fn try_add_within(
+    counter: &AtomicU64,
+    bytes: u64,
+    limit: u64,
+    extra: u64,
+    kernel: Option<u64>,
+) -> core::result::Result<(), Refusal> {
     let mut cur = counter.load(Ordering::Relaxed);
     loop {
-        let Some(new) = cur.checked_add(bytes) else {
-            return false;
+        let refused = || Refusal {
+            bytes,
+            used: cur,
+            limit,
+            kernel,
         };
+        let new = cur.checked_add(bytes).ok_or_else(refused)?;
         if limit != 0 && new.saturating_add(extra) > limit {
-            return false;
+            return Err(refused());
         }
         match counter.compare_exchange_weak(cur, new, Ordering::AcqRel, Ordering::Relaxed) {
-            Ok(_) => return true,
+            Ok(_) => return Ok(()),
             Err(actual) => cur = actual,
         }
     }
@@ -152,6 +186,8 @@ pub(crate) struct Ledger {
     user: AtomicU64,
     /// Kernel objects (stock `kernel_resident`).
     kernel: AtomicU64,
+    /// Reservations refused by a client or device limit.
+    refused: AtomicU64,
     /// The device's limit on `user`.
     device_limit: u64,
     /// Each client's limit on its user objects (`FileMem::unreclaimable`).
@@ -169,9 +205,30 @@ impl Ledger {
             next_scan: AtomicU64::new(0),
             user: AtomicU64::new(0),
             kernel: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
             device_limit,
             client_limit,
         }
+    }
+
+    fn record_refusal(&self, r: Refusal, unreclaimable: bool) -> Error {
+        self.refused.fetch_add(1, Ordering::Relaxed);
+        shim::trace_memory_refused(
+            r.bytes,
+            r.used,
+            r.kernel.unwrap_or(0),
+            r.limit,
+            r.is_device(),
+            unreclaimable,
+            false,
+        );
+        ENOMEM
+    }
+
+    /// Number of user reservations refused by a limit.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn refused_count(&self) -> u64 {
+        self.refused.load(Ordering::Relaxed)
     }
 
     pub(crate) fn with_private_heap(mut self, ram: u64) -> Self {
@@ -189,15 +246,19 @@ impl Ledger {
 
     /// Fixed and private objects share the file ceiling. Returning idle pages
     /// preserves both commitments until the last reference goes away.
-    fn commit(&self, file: &FileMem, bytes: u64) -> Result {
-        if !try_add_within(&file.total, bytes, self.client_capacity(), 0) {
-            return Err(ENOMEM);
-        }
-        if !try_add_within(&self.committed, bytes, self.capacity, 0) {
+    fn commit_checked(&self, file: &FileMem, bytes: u64) -> core::result::Result<(), Refusal> {
+        try_add_within(&file.total, bytes, self.client_capacity(), 0, None)?;
+        let kernel = self.kernel.load(Ordering::Relaxed);
+        if let Err(r) = try_add_within(&self.committed, bytes, self.capacity, 0, Some(kernel)) {
             sub(&file.total, bytes);
-            return Err(ENOMEM);
+            return Err(r);
         }
         Ok(())
+    }
+
+    fn commit(&self, file: &FileMem, bytes: u64) -> Result {
+        self.commit_checked(file, bytes)
+            .map_err(|r| self.record_refusal(r, false))
     }
 
     pub(crate) fn snapshot(&self, w: &mut impl core::fmt::Write) -> core::fmt::Result {
@@ -351,23 +412,44 @@ impl MemReservation {
         Self::user_with_rss(ledger, bytes, file, true)
     }
 
+    /// Same as [`Self::user`], returning the exact failed check inputs on refusal after rolling
+    /// back any partial client charge.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn user_checked(
+        ledger: &Arc<Ledger>,
+        bytes: u64,
+        file: &Arc<FileMem>,
+    ) -> core::result::Result<Self, Refusal> {
+        Self::user_checked_with_rss(ledger, bytes, file, true).map_err(|(r, _)| r)
+    }
+
     fn user_with_rss(
         ledger: &Arc<Ledger>,
         bytes: u64,
         file: &Arc<FileMem>,
         rss_tracked: bool,
     ) -> Result<Self> {
-        if !try_add_within(&file.unreclaimable, bytes, ledger.client_limit, 0) {
-            return Err(ENOMEM);
-        }
-        if !try_add_within(&ledger.user, bytes, ledger.device_limit, 0) {
+        Self::user_checked_with_rss(ledger, bytes, file, rss_tracked)
+            .map_err(|(r, unreclaimable)| ledger.record_refusal(r, unreclaimable))
+    }
+
+    fn user_checked_with_rss(
+        ledger: &Arc<Ledger>,
+        bytes: u64,
+        file: &Arc<FileMem>,
+        rss_tracked: bool,
+    ) -> core::result::Result<Self, (Refusal, bool)> {
+        try_add_within(&file.unreclaimable, bytes, ledger.client_limit, 0, None)
+            .map_err(|r| (r, true))?;
+        let kernel = ledger.kernel.load(Ordering::Relaxed);
+        if let Err(r) = try_add_within(&ledger.user, bytes, ledger.device_limit, 0, Some(kernel)) {
             sub(&file.unreclaimable, bytes);
-            return Err(ENOMEM);
+            return Err((r, true));
         }
-        if let Err(e) = ledger.commit(file, bytes) {
+        if let Err(r) = ledger.commit_checked(file, bytes) {
             sub(&ledger.user, bytes);
             sub(&file.unreclaimable, bytes);
-            return Err(e);
+            return Err((r, false));
         }
         Ok(Self {
             bytes,
