@@ -1912,6 +1912,14 @@ pub(crate) struct ScsBinding {
 impl ScsBinding {
     pub(crate) const NONE: Self = Self { bound: None, replaced: None };
 
+    pub(crate) fn bound_ptr(&self) -> u64 {
+        self.bound.as_ref().map_or(0, |b| Arc::as_ptr(b) as usize as u64)
+    }
+
+    pub(crate) fn has_replaced(&self) -> bool {
+        self.replaced.is_some()
+    }
+
     pub(crate) fn bind(
         &mut self, page: &Arc<crate::vm::ClassicScsFw>, fence: &Fence,
     ) -> Option<Arc<crate::vm::ClassicScsFw>> {
@@ -1980,7 +1988,9 @@ impl Drop for ClassicSubmitGuard<'_> {
                 if self.rt { remove_vm(&mut tr.pub_rt, self.vm_id); }
                 if self.long_compute { remove_vm(&mut tr.pub_long_comps, self.vm_id); }
             } else { tr.release_render(self.vm_id, self.mesh); }
-            tr.take_next_wakes(shim::timer_ns(), &mut wakes)
+            let res = tr.take_next_wakes(shim::timer_ns(), &mut wakes);
+            self.fw.sync_classic_waiter_count(&tr);
+            res
         };
         for f in wakes[..wake_n].iter().flatten() { f.signal(); }
         self.fw.arm_classic_waiter_grace(grace_delay);
@@ -4611,6 +4621,8 @@ pub(crate) struct Firmware {
     classic_boot_graph: Mutex<Option<FwObj>>,
     #[pin]
     classic_base_bound: Mutex<ScsBinding>,
+    classic_base_bound_ptr: AtomicU64,
+    classic_base_has_replaced: AtomicBool,
     #[pin]
     classic_comp_pipes: Mutex<KBox<[Option<KBox<ClassicCompPipe>>; CLASSIC_COMP_MAX_PIPES]>>,
     #[pin]
@@ -4623,6 +4635,7 @@ pub(crate) struct Firmware {
     classic_quarantine_waiting: QuarantineWaiting,
     #[pin]
     classic_engine_track: SpinLockIrq<KBox<ClassicEngineTrack>>,
+    classic_waiter_count: AtomicU32,
     #[pin]
     classic_scs_bound: Mutex<KBox<[ScsBinding; crate::vm::CLASSIC_SCS_UNITS]>>,
     progress: shim::Progress,
@@ -5239,12 +5252,15 @@ impl Firmware {
                 init_store <- new_mutex!(None),
                 classic_boot_graph <- new_mutex!(None),
                 classic_base_bound <- new_mutex!(ScsBinding::NONE),
+                classic_base_bound_ptr: AtomicU64::new(0),
+                classic_base_has_replaced: AtomicBool::new(false),
                 classic_comp_pipes <- new_mutex!(classic_comp_pipes_init),
                 classic_render_pipes <- new_mutex!(classic_render_pipes_init),
                 quarantined_classic_comp <- new_mutex!(quarantined_classic_comp_init),
                 quarantined_classic_render <- new_mutex!(quarantined_classic_render_init),
                 classic_quarantine_waiting: QuarantineWaiting::new(),
                 classic_engine_track <- new_spinlock_irq!(classic_engine_track_init),
+                classic_waiter_count: AtomicU32::new(0),
                 classic_scs_bound <- new_mutex!(classic_scs_bound_init),
                 progress,
                 mesh_admission <- new_mutex!(Admission::new()),
@@ -9649,14 +9665,28 @@ impl Firmware {
         }
     }
 
+    #[inline]
+    fn sync_classic_waiter_count(&self, tr: &ClassicEngineTrack) {
+        let n = tr.waiting.iter().filter(|w| w.gate.is_some()).count() as u32;
+        if self.classic_waiter_count.load(Ordering::Relaxed) != n {
+            self.classic_waiter_count.store(n, Ordering::Release);
+        }
+    }
+
     fn classic_wake_next_waiter(&self) {
         if !self.spec.is_classic() { return; }
+        // Pair with the SeqCst fence after waiter registration in classic_begin_* so an
+        // empty fast-path skip can never miss a sleeping waiter after retiring a stamp.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if self.classic_waiter_count.load(Ordering::Acquire) == 0 { return; }
         let mut wakes: [Option<Fence>; CLASSIC_WAKE_BATCH] =
             [const { None }; CLASSIC_WAKE_BATCH];
-        let (wake_n, grace_delay) = self
-            .classic_engine_track
-            .lock()
-            .take_next_wakes(shim::timer_ns(), &mut wakes);
+        let (wake_n, grace_delay) = {
+            let mut tr = self.classic_engine_track.lock();
+            let res = tr.take_next_wakes(shim::timer_ns(), &mut wakes);
+            self.sync_classic_waiter_count(&tr);
+            res
+        };
         for f in wakes[..wake_n].iter().flatten() { f.signal(); }
         self.arm_classic_waiter_grace(grace_delay);
     }
@@ -9666,7 +9696,12 @@ impl Firmware {
         loop {
             let mut batch: [Option<Fence>; CLASSIC_WAKE_BATCH] =
                 [const { None }; CLASSIC_WAKE_BATCH];
-            let n = self.classic_engine_track.lock().drain_all_gates(&mut batch);
+            let n = {
+                let mut tr = self.classic_engine_track.lock();
+                let n = tr.drain_all_gates(&mut batch);
+                self.sync_classic_waiter_count(&tr);
+                n
+            };
             for f in batch[..n].iter().flatten() {
                 f.signal();
             }
@@ -9722,7 +9757,17 @@ impl Firmware {
                 }
             };
             if let Some(gate) = parked {
-                grace_delay = tr.next_grace_delay_ns(now);
+                self.sync_classic_waiter_count(&tr);
+                core::sync::atomic::fence(Ordering::SeqCst);
+                tr.sweep_active();
+                if tr.waiting.iter().any(|w| w.gate.is_some() && !tr.waiter_blocked(w, now)) {
+                    let (n, delay) = tr.take_next_wakes(now, &mut wakes);
+                    wake_n = n;
+                    grace_delay = delay;
+                    self.sync_classic_waiter_count(&tr);
+                } else {
+                    grace_delay = tr.next_grace_delay_ns(now);
+                }
                 Ok(ClassicBegin::Blocked(gate))
             } else if is_long
                 && now_mono < tr.long_compute_gap_ns
@@ -9731,6 +9776,7 @@ impl Firmware {
                 })
             {
                 let (own, n, delay) = tr.forget_waiter_batch(turn.queue, now, &mut wakes);
+                self.sync_classic_waiter_count(&tr);
                 own_gate = own;
                 wake_n = n;
                 grace_delay = delay;
@@ -9749,12 +9795,16 @@ impl Firmware {
                 let limit = if rt { 1 } else { usize::from(self.spec.vm_compute_pipes) };
                 if classic_compute_share_capped(tr.is_contended(now), own_comp.is_some(), own_pub) {
                     let gate = tr.register_waiter(turn, vm_id, kind, own_comp, now);
+                    self.sync_classic_waiter_count(&tr);
+                    core::sync::atomic::fence(Ordering::SeqCst);
                     let (n, delay) = tr.take_next_wakes(now, &mut wakes);
+                    self.sync_classic_waiter_count(&tr);
                     wake_n = n;
                     grace_delay = delay;
                     Ok(ClassicBegin::Blocked(gate))
                 } else if let Some(blocker) = tr.compute_local_blocker(vm_id, pipe, rt, limit) {
                     let (own, n, delay) = tr.forget_waiter_batch(turn.queue, now, &mut wakes);
+                    self.sync_classic_waiter_count(&tr);
                     own_gate = own;
                     wake_n = n;
                     grace_delay = delay;
@@ -9763,7 +9813,10 @@ impl Firmware {
                     || tr.compute_yields_to_waiter(turn, vm_id, is_long, now)
                 {
                     let gate = tr.register_waiter(turn, vm_id, kind, None, now);
+                    self.sync_classic_waiter_count(&tr);
+                    core::sync::atomic::fence(Ordering::SeqCst);
                     let (n, delay) = tr.take_next_wakes(now, &mut wakes);
+                    self.sync_classic_waiter_count(&tr);
                     wake_n = n;
                     grace_delay = delay;
                     Ok(ClassicBegin::Blocked(gate))
@@ -9776,6 +9829,7 @@ impl Firmware {
                         wake_n = n;
                         grace_delay = delay;
                     }
+                    self.sync_classic_waiter_count(&tr);
                     reserve.map(|()| ClassicBegin::Held)
                 }
             }
@@ -9794,10 +9848,12 @@ impl Firmware {
     pub(crate) fn classic_forget_waiter(&self, queue: u32) {
         let mut wakes: [Option<Fence>; CLASSIC_WAKE_BATCH] =
             [const { None }; CLASSIC_WAKE_BATCH];
-        let (own, wake_n, grace_delay) = self
-            .classic_engine_track
-            .lock()
-            .forget_waiter_batch(queue, shim::timer_ns(), &mut wakes);
+        let (own, wake_n, grace_delay) = {
+            let mut tr = self.classic_engine_track.lock();
+            let res = tr.forget_waiter_batch(queue, shim::timer_ns(), &mut wakes);
+            self.sync_classic_waiter_count(&tr);
+            res
+        };
         if let Some(f) = own { f.signal(); }
         for f in wakes[..wake_n].iter().flatten() { f.signal(); }
         self.arm_classic_waiter_grace(grace_delay);
@@ -9858,7 +9914,17 @@ impl Firmware {
                 }
             };
             if let Some(gate) = parked {
-                grace_delay = tr.next_grace_delay_ns(now);
+                self.sync_classic_waiter_count(&tr);
+                core::sync::atomic::fence(Ordering::SeqCst);
+                tr.sweep_active();
+                if tr.waiting.iter().any(|w| w.gate.is_some() && !tr.waiter_blocked(w, now)) {
+                    let (n, delay) = tr.take_next_wakes(now, &mut wakes);
+                    wake_n = n;
+                    grace_delay = delay;
+                    self.sync_classic_waiter_count(&tr);
+                } else {
+                    grace_delay = tr.next_grace_delay_ns(now);
+                }
                 Ok(ClassicBegin::Blocked(gate))
             } else {
                 own_gate = tr.remove_waiter(turn.queue);
@@ -9869,6 +9935,7 @@ impl Firmware {
                     wake_n = n;
                     grace_delay = delay;
                 }
+                self.sync_classic_waiter_count(&tr);
                 claimed.map(|()| ClassicBegin::Held)
             }
         };
@@ -9912,7 +9979,19 @@ impl Firmware {
 
     pub(crate) fn classic_base_bind(
         &self, page: &Arc<crate::vm::ClassicScsFw>, fence: &Fence,
-    ) -> Option<Arc<crate::vm::ClassicScsFw>> { self.classic_base_bound.lock().bind(page, fence) }
+    ) -> Option<Arc<crate::vm::ClassicScsFw>> {
+        let ptr = Arc::as_ptr(page) as usize as u64;
+        if self.classic_base_bound_ptr.load(Ordering::Acquire) == ptr
+            && !self.classic_base_has_replaced.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let mut guard = self.classic_base_bound.lock();
+        let freed = guard.bind(page, fence);
+        self.classic_base_bound_ptr.store(guard.bound_ptr(), Ordering::Release);
+        self.classic_base_has_replaced.store(guard.has_replaced(), Ordering::Release);
+        freed
+    }
 
     pub(crate) fn classic_scs_bind(
         &self, k: usize, page: &Arc<crate::vm::ClassicScsFw>, fence: &Fence,
@@ -12630,6 +12709,8 @@ impl Firmware {
         if !self.stage_a_supported() || !self.is_healthy() || self.stopped() { return Err(ENODEV); }
         let guard = self.acquire_rtk_pri().ok_or(ENODEV)?;
         let rtk = guard.ptr;
+        self.classic_base_bound_ptr.store(0, Ordering::Release);
+        self.classic_base_has_replaced.store(false, Ordering::Release);
         *self.classic_base_bound.lock() = ScsBinding::NONE;
         **self.classic_scs_bound.lock() =
             [const { ScsBinding::NONE }; crate::vm::CLASSIC_SCS_UNITS];
@@ -12891,6 +12972,8 @@ impl Firmware {
             tr.long_compute_gap_ns = 0;
         }
         self.classic_wake_all_waiters();
+        self.classic_base_bound_ptr.store(0, Ordering::Release);
+        self.classic_base_has_replaced.store(false, Ordering::Release);
         let _ = core::mem::replace(&mut *self.classic_base_bound.lock(), ScsBinding::NONE);
         let _ = core::mem::replace(
             &mut **self.classic_scs_bound.lock(),

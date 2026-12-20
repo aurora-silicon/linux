@@ -1566,6 +1566,7 @@ pub(crate) struct Vm {
     #[pin]
     ts_vmaps: Mutex<KVec<Arc<crate::fence::TsVmap>>>,
     classic_render_mapped_pair: AtomicU32,
+    has_classic_render_ts: AtomicBool,
     #[pin]
     target_window: Mutex<VaArena>,
     #[pin]
@@ -1702,6 +1703,7 @@ impl Vm {
                 sksm_wn <- new_spinlock!(WnTable::new()),
                 ts_vmaps <- new_mutex!(KVec::new()),
                 classic_render_mapped_pair: AtomicU32::new(u32::MAX),
+                has_classic_render_ts: AtomicBool::new(false),
                 target_window <- new_mutex!(VaArena::new(
                     target_arena_start(true, spec.is_g17p_silicon()),
                     target_arena_end(true, spec.is_g17p_silicon()),
@@ -3606,7 +3608,10 @@ impl Vm {
             }
             let Some(rp) = st.pipe.pool.as_deref() else { return };
             let old_len = rp.slots.len();
-            let demand = st.stamp_slot.in_flight().saturating_add(min_slots);
+            let in_flight = st.stamp_slot.in_flight();
+            // Grow one step ahead when renders are already pipelining so the next kick avoids
+            // spinning on the last occupied pass slot before slot 0 retires.
+            let demand = in_flight.saturating_add(min_slots).saturating_add(usize::from(in_flight > 0));
             let target = classic_render_target_slots(old_len, demand);
             if target <= old_len {
                 return;
@@ -3846,14 +3851,30 @@ impl Vm {
         (id != u32::MAX).then_some(id)
     }
 
+    #[inline]
+    pub(crate) fn note_classic_render_ts(&self) {
+        self.has_classic_render_ts.store(true, Ordering::Release);
+    }
+
     pub(crate) fn drain_classic_render_timestamps(&self) {
+        if !self.has_classic_render_ts.load(Ordering::Acquire) {
+            return;
+        }
+        if !self.has_classic_render_ts.swap(false, Ordering::AcqRel) {
+            return;
+        }
         let slot = self.classic_render_pipe.lock().as_ref().map(|st| st.stamp_slot.clone());
         if let Some(slot) = slot {
-            slot.drain_retired_timestamps();
+            if slot.drain_retired_timestamps_pending() {
+                self.has_classic_render_ts.store(true, Ordering::Release);
+            }
         }
     }
 
     pub(crate) fn drain_classic_render_timestamps_trylock(&self) {
+        if !self.has_classic_render_ts.load(Ordering::Acquire) {
+            return;
+        }
         let slot = self
             .classic_render_pipe
             .try_lock()

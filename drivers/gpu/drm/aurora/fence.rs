@@ -1163,6 +1163,15 @@ impl StampSlot {
         drop(drops);
     }
 
+    pub(crate) fn drain_retired_timestamps_pending(&self) -> bool {
+        let (drops, pending) = {
+            let mut g = self.inner.lock();
+            (g.retired_ts.take_all(), g.host_ts_through > g.retired_stamp)
+        };
+        drop(drops);
+        pending
+    }
+
     pub(crate) fn pending_fence(&self, stamp: u64) -> Option<Fence> {
         let g = self.inner.lock();
         let mut i = g.tail;

@@ -8868,9 +8868,14 @@ impl Queue {
         let rollback = StampRollback::new(&self.fw, st.pipe.fs_event_id, &st.stamp_slot, stamp_val);
         let want_scs = render_scs.needed != 0;
         let mode_changed = st.pipe.scs_mode != want_scs;
-        let mut scs_guard = self.vm.lock_classic_scs_render();
-        let scs_alloc = if want_scs { Some(&mut **(*scs_guard).as_mut().ok_or(ENODEV)?) } else {
+        let mut scs_guard = if want_scs {
+            Some(self.vm.lock_classic_scs_render())
+        } else {
             None
+        };
+        let scs_alloc = match scs_guard.as_mut() {
+            Some(g) => Some(g.as_deref_mut().ok_or(ENODEV)?),
+            None => None,
         };
         let scs_page = scs_alloc.as_deref().map(Vm::classic_scs_render_page);
         let (acq, reset_changed) = Vm::classic_render_acquire(
@@ -8882,6 +8887,7 @@ impl Queue {
         st.stamp_slot.set_ray(stamp_val, long, false);
         rollback.commit();
         attach_cmd_timestamps(&st.stamp_slot, stamp_val, cmd, has_replay, head, prepared_ts);
+        if cmd.has_timestamps { self.vm.note_classic_render_ts(); }
         st.last_render_had_initbm = acq.init_buffer;
         if acq.init_buffer { st.stamp_slot.note_initbm(stamp_val, self.fw.classic_initbm_live()); }
         let initbm_live = self.fw.classic_initbm_in_flight();
@@ -12281,14 +12287,33 @@ impl Queue {
         pool_claim: &mut [Option<G17pCompPoolClaim<'_>>; 2],
         pkt_buf: &mut [u8], plan: &mut KeepPlan,
     ) -> Result<KVec<(u32, KBox<TsDropNode>)>> {
-        let (cons_start, ring_vmap_ptr) = {
-            let g = self.inner.lock();
+        let (cons_start, ring_vmap_ptr, taken_cmd) = {
+            let mut g = self.inner.lock();
             if g.destroyed || g.closed != Closed::Open
                 || self.vm.is_faulted() || prod_bytes.wrapping_sub(g.cons_bytes) > self.ring_bytes {
                 return Ok(KVec::new());
             }
-            (g.cons_bytes, g.ring_vmap_ptr)
+            (g.cons_bytes, g.ring_vmap_ptr, g.cmd_scratch.take())
         };
+        struct CmdScratchGuard<'a> {
+            inner: &'a Mutex<QueueInner>,
+            cmd: Option<KBox<DecodedCmd>>,
+        }
+        impl Drop for CmdScratchGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(cmd) = self.cmd.take() {
+                    self.inner.lock().cmd_scratch = Some(cmd);
+                }
+            }
+        }
+        let mut cmd_guard = CmdScratchGuard {
+            inner: &self.inner,
+            cmd: Some(match taken_cmd {
+                Some(b) => b,
+                None => DecodedCmd::new_boxed()?,
+            }),
+        };
+        let Some(cmd) = cmd_guard.cmd.as_mut() else { return Err(ENOMEM); };
         // SAFETY: the ring BO's vmap covers `self.ring_bytes` bytes of the pinned shmem BO and
         // `self.pending_kick` serializes all `KICK` ioctls (only `KICK` advances `cons_bytes`).
         let ring_view =
@@ -12307,16 +12332,15 @@ impl Queue {
         let compute_pkt = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
         let mut cons = cons_start;
         let mut prepared_ts: KVec<(u32, KBox<TsDropNode>)> = KVec::new();
-        let mut cmd = DecodedCmd::new_boxed()?;
         if self.spec.is_tier3() {
             /* Tier 3 plans nothing ahead: resolve the timestamps of the commands as
              * `kick_tier3` decodes them. */
             while let Some(is_nop) = ring::read_next_into(
                 ring_view, ring_mask, &mut cons, prod_bytes, pkt_buf, &render_limits, None,
-                &mut cmd,
+                cmd,
             )? {
                 if is_nop { continue; }
-                if let Some(writes) = self.resolve_timestamps(&cmd, cmd.pkt_type == compute_pkt)? {
+                if let Some(writes) = self.resolve_timestamps(cmd, cmd.pkt_type == compute_pkt)? {
                     prepared_ts.push((cmd.end_cons, writes), GFP_KERNEL)?;
                 }
             }
@@ -12348,14 +12372,14 @@ impl Queue {
         }
         while let Some(is_nop) = ring::read_next_into(
             ring_view, ring_mask, &mut cons, prod_bytes, pkt_buf, &render_limits,
-            compute_resources.as_ref(), &mut cmd,
+            compute_resources.as_ref(), cmd,
         )? {
-            self.plan_fits(&cmd)?;
+            self.plan_fits(cmd)?;
             if is_nop { continue; }
             cmd_count += 1;
             let is_compute = cmd.pkt_type == compute_pkt;
             if cmd.has_timestamps {
-                if let Some(writes) = self.resolve_timestamps(&cmd, is_compute)? {
+                if let Some(writes) = self.resolve_timestamps(cmd, is_compute)? {
                     prepared_ts.push((cmd.end_cons, writes), GFP_KERNEL)?;
                 }
             }
@@ -12382,12 +12406,12 @@ impl Queue {
                         });
                     }
                 } else if is_m5 {
-                    let need = self.compute_pool_need(&cmd)?;
+                    let need = self.compute_pool_need(cmd)?;
                     if need > 0
                         && max_m5_comp.is_none_or(|g| cmd.compute_plan.geometry.blocks > g.blocks) {
                         max_m5_comp = Some(cmd.compute_plan.geometry);
                     }
-                } else { max_g17p_comp = max_g17p_comp.max(self.compute_pool_need(&cmd)?); }
+                } else { max_g17p_comp = max_g17p_comp.max(self.compute_pool_need(cmd)?); }
             } else {
                 renders = true;
                 render_count += 1;
@@ -12398,7 +12422,7 @@ impl Queue {
                     )?;
                     render_scs = render_scs.fold(s);
                 } else {
-                    let layout = self.sksm_target_layout(&cmd);
+                    let layout = self.sksm_target_layout(cmd);
                     let covered = render_targets.iter().any(|(l, _)| {
                         l.tpc >= layout.tpc && l.record >= layout.record
                             && l.tilemap >= layout.tilemap && l.segment >= layout.segment
@@ -12409,7 +12433,7 @@ impl Queue {
                             && m5_tvb_should_latch(0, cmd.render.width_px, cmd.render.height_px) {
                             large_m5_render = true;
                         }
-                        let need = self.m5_render_need(&cmd)?;
+                        let need = self.m5_render_need(cmd)?;
                         if max_m5_rend.is_none_or(|g| need.blocks > g.blocks) {
                             max_m5_rend = Some(need);
                         }
