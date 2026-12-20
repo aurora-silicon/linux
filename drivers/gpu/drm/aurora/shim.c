@@ -4035,7 +4035,7 @@ int aurora_shim_clpc_get(struct device *dev, struct aurora_clpc_ctx **out)
 	INIT_DELAYED_WORK(&ctx->idle_work, aurora_clpc_idle_fn);
 	atomic_set(&ctx->active, 0);
 	/* Only track PMGR GPU busy directly on chips without a CLPC GPU input. */
-	if (!gpu && IS_ENABLED(CONFIG_APPLE_PMGR_MISC)) {
+	if (!apple_clpc_gpu_has_demand(gpu) && IS_ENABLED(CONFIG_APPLE_PMGR_MISC)) {
 		apple_pmgr_gpu_tracking_start();
 		ctx->pmgr_tracked = true;
 	}

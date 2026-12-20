@@ -279,6 +279,7 @@ struct apple_clpc_vote {
 struct apple_clpc_gpu {
 	struct kref ref;
 	spinlock_t lock;
+	bool has_demand;
 	bool active;
 	u64 updated_ns;
 	u64 sequence;
@@ -612,6 +613,23 @@ unsigned int apple_clpc_gpu_power_cap_level(struct apple_clpc_gpu *gpu,
 }
 EXPORT_SYMBOL_GPL(apple_clpc_gpu_power_cap_level);
 
+/**
+ * apple_clpc_gpu_has_demand() - Whether CLPC uses this handle to drive memory/fabric demand
+ * @gpu: the GPU handle, from apple_clpc_gpu_get() (may be NULL)
+ *
+ * Standalone CLPC providers (without a PMC) can hand out a GPU handle solely
+ * for low-power or low-battery adapter power capping. Callers that fall back
+ * to direct PMGR GPU-busy tracking when CLPC does not drive GPU demand should
+ * check this helper rather than testing @gpu != NULL.
+ *
+ * Return: true if the provider is PMC-backed and consumes GPU demand inputs.
+ */
+bool apple_clpc_gpu_has_demand(const struct apple_clpc_gpu *gpu)
+{
+	return gpu && gpu->has_demand;
+}
+EXPORT_SYMBOL_GPL(apple_clpc_gpu_has_demand);
+
 void apple_clpc_gpu_put(struct apple_clpc_gpu *gpu)
 {
 	if (gpu) {
@@ -685,19 +703,27 @@ int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 	if (!of_device_is_available(np))
 		return 0;
 	/*
-	 * A standalone CLPC node ("apple,clpc") only provides an optional
-	 * low-power GPU cap when apple,low-power-gpu-cap and a low-power
-	 * platform profile (populated via apple,low-power-frequency-max-mhz)
-	 * are available and the provider binds. Never turn an unavailable
-	 * standalone profile into a GPU probe dependency.
+	 * A standalone CLPC node ("apple,clpc") only provides an optional GPU
+	 * cap when either:
+	 * - apple,low-power-gpu-cap and a low-power platform profile
+	 *   (populated via apple,low-power-frequency-max-mhz) are available, or
+	 * - apple,smc is present for the low-battery AC adapter cap.
+	 * Never turn an unavailable standalone profile into a GPU probe
+	 * dependency.
 	 */
 	if (standalone) {
 		u32 mhz = 0;
+		bool low_power_cap, adapter_cap;
 
-		if (!IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE) ||
-		    !of_property_read_bool(np, "apple,low-power-gpu-cap") ||
-		    of_property_read_u32(np, "apple,low-power-frequency-max-mhz", &mhz) ||
-		    !mhz)
+		if (!IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE))
+			return 0;
+		low_power_cap =
+			of_property_read_bool(np, "apple,low-power-gpu-cap") &&
+			!of_property_read_u32(np, "apple,low-power-frequency-max-mhz", &mhz) &&
+			mhz;
+		adapter_cap = IS_ENABLED(CONFIG_MFD_MACSMC) &&
+			      of_find_property(np, "apple,smc", NULL);
+		if (!low_power_cap && !adapter_cap)
 			return 0;
 	}
 
@@ -1944,6 +1970,7 @@ static int apple_clpc_read_adapter_state(struct apple_clpc *clpc,
 		return ret;
 	if (buic > 100)
 		return -ENODATA;
+	*soc = buic;
 	if (chis && (clpc->adapter_cap_active ||
 		     buic <= APPLE_CLPC_ADAPTER_ENGAGE_SOC)) {
 		ret = apple_smc_read_u32(smc, SMC_KEY(ACPW), &acpw);
@@ -1953,7 +1980,6 @@ static int apple_clpc_read_adapter_state(struct apple_clpc *clpc,
 			return -ENODATA;
 	}
 	*ac_online = !!chis;
-	*soc = buic;
 	*acpw_mw = acpw;
 	return 0;
 }
@@ -2142,7 +2168,7 @@ static int apple_clpc_read_energy_mw(struct apple_clpc *clpc)
 	clpc->energy_ns = now_ns;
 	if (cpu_mw < 0)
 		return cpu_mw;
-	if (clpc->gpu)
+	if (clpc->gpu && clpc->gpu_power_cap)
 		gpu_mw = READ_ONCE(clpc->gpu->power_mw);
 	return min_t(u64, (u64)cpu_mw + gpu_mw, INT_MAX);
 }
@@ -2378,13 +2404,15 @@ static int apple_clpc_adapter_poll(struct apple_clpc *clpc, unsigned long now,
 	bool ac_online = false;
 	unsigned int acpw_mw = 0, target, fast_mw;
 	int ret, pstr, a_step = 0;
-	u8 soc = 100;
+	u8 soc = 0xff;
 
 	if (!apple_clpc_adapter_poll_enabled(clpc) ||
 	    time_before(now, clpc->adapter_next))
 		return 0;
 
 	ret = apple_clpc_read_adapter_state(clpc, &ac_online, &soc, &acpw_mw);
+	if (soc <= 100)
+		WRITE_ONCE(clpc->adapter_soc, soc);
 	if (ret) {
 		if ((clpc->adapter_cap_active || apple_clpc_adapter_limited(clpc)) &&
 		    ++clpc->adapter_errors >= APPLE_CLPC_ADAPTER_MAX_ERRORS) {
@@ -2394,7 +2422,6 @@ static int apple_clpc_adapter_poll(struct apple_clpc *clpc, unsigned long now,
 		goto out;
 	}
 
-	WRITE_ONCE(clpc->adapter_soc, soc);
 	WRITE_ONCE(clpc->adapter_acpw_mw, ac_online ? acpw_mw : 0);
 	if (!apple_clpc_adapter_should_cap(clpc->adapter_cap_active,
 					   ac_online, soc, acpw_mw)) {
@@ -4455,14 +4482,17 @@ static int apple_clpc_probe(struct platform_device *pdev)
 		return ret;
 
 	/*
-	 * Allocate the GPU handle for PMC-backed GPU demand or a standalone
-	 * low-power GPU cap (apple,low-power-gpu-cap).
+	 * Allocate the GPU handle for PMC-backed GPU demand, a standalone
+	 * low-power GPU cap (apple,low-power-gpu-cap), or a low-battery AC
+	 * adapter cap (apple,smc).
 	 */
 	if ((clpc->has_pmc && (clpc->hw->gpu_input || clpc->hw->gpu_dense)) ||
-	    clpc->gpu_power_cap) {
+	    clpc->gpu_power_cap || clpc->smc_np) {
 		clpc->gpu = kzalloc_obj(*clpc->gpu);
 		if (!clpc->gpu)
 			return -ENOMEM;
+		clpc->gpu->has_demand = clpc->has_pmc &&
+					(clpc->hw->gpu_input || clpc->hw->gpu_dense);
 		kref_init(&clpc->gpu->ref);
 		spin_lock_init(&clpc->gpu->lock);
 		ret = devm_add_action_or_reset(dev, apple_clpc_gpu_owner_put, clpc->gpu);

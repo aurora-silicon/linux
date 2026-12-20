@@ -2554,6 +2554,7 @@ static void apple_clpc_adapter_cap_policy_test(struct kunit *test)
 
 struct apple_clpc_adapter_stub_state {
 	int state_ret;
+	bool soc_valid_on_err;
 	bool ac_online;
 	u8 soc;
 	unsigned int acpw_mw;
@@ -2566,8 +2567,11 @@ static int apple_clpc_test_read_adapter_state(struct apple_clpc *clpc,
 					      bool *ac_online, u8 *soc,
 					      unsigned int *acpw_mw)
 {
-	if (apple_clpc_adapter_stub.state_ret)
+	if (apple_clpc_adapter_stub.state_ret) {
+		if (apple_clpc_adapter_stub.soc_valid_on_err)
+			*soc = apple_clpc_adapter_stub.soc;
 		return apple_clpc_adapter_stub.state_ret;
+	}
 	*ac_online = apple_clpc_adapter_stub.ac_online;
 	*soc = apple_clpc_adapter_stub.soc;
 	*acpw_mw = apple_clpc_adapter_stub.acpw_mw;
@@ -2663,26 +2667,46 @@ static void apple_clpc_adapter_profile_limit_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, apple_clpc_adapter_limited(clpc));
 
 	apple_clpc_adapter_stub.state_ret = -ENODATA;
+	apple_clpc_adapter_stub.soc_valid_on_err = false;
 	clpc->power_next = jiffies;
 	clpc->adapter_next = jiffies;
 	apple_clpc_profile_limit(clpc);
 	KUNIT_EXPECT_TRUE(test, clpc->adapter_cap_active);
 	KUNIT_EXPECT_EQ(test, clpc->adapter_errors, (u8)1);
+	KUNIT_EXPECT_EQ(test, clpc->adapter_soc, (u8)25);
 
+	/* Valid BUIC with out-of-range ACPW (-ENODATA) still refreshes adapter_soc. */
+	apple_clpc_adapter_stub.soc_valid_on_err = true;
+	apple_clpc_adapter_stub.soc = 26;
 	clpc->power_next = jiffies;
 	clpc->adapter_next = jiffies;
 	apple_clpc_profile_limit(clpc);
 	KUNIT_EXPECT_TRUE(test, clpc->adapter_cap_active);
 	KUNIT_EXPECT_EQ(test, clpc->adapter_errors, (u8)2);
+	KUNIT_EXPECT_EQ(test, clpc->adapter_soc, (u8)26);
 
+	apple_clpc_adapter_stub.soc = 30;
 	clpc->power_next = jiffies;
 	clpc->adapter_next = jiffies;
+	now = jiffies;
 	apple_clpc_profile_limit(clpc);
 	KUNIT_EXPECT_FALSE(test, clpc->adapter_cap_active);
 	KUNIT_EXPECT_FALSE(test, apple_clpc_adapter_limited(clpc));
+	KUNIT_EXPECT_EQ(test, clpc->adapter_soc, (u8)30);
+	KUNIT_EXPECT_GE(test, (long)(clpc->adapter_next - now),
+			(long)msecs_to_jiffies(APPLE_CLPC_ADAPTER_IDLE_MS - 100));
 
-	/* Standalone CLPC (!has_pmc) queues deferrable idle_work when supported. */
+	/* Standalone CLPC (!has_pmc) queues deferrable idle_work when supported
+	 * and leaves gpu->wake unset and apple_clpc_gpu_has_demand() false.
+	 */
 	clpc->has_pmc = false;
+	apple_clpc_gpu_wake_init(clpc);
+	KUNIT_EXPECT_NULL(test, clpc->gpu->wake);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_gpu_has_demand(NULL));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_gpu_has_demand(clpc->gpu));
+	clpc->gpu->has_demand = true;
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_has_demand(clpc->gpu));
+	clpc->gpu->has_demand = false;
 	apple_clpc_queue(clpc, true);
 	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&clpc->idle_work));
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->work));
