@@ -342,7 +342,7 @@ extern "C" {
     fn aurora_shim_userptr_headroom_selftest() -> c_int;
     fn aurora_shim_sg_cursor_init_indexed(
         c: *mut SgCursor, cache: *mut SgSeekCache, sgt: *mut bindings::sg_table,
-        start: usize, count: usize,
+        backing_gen: u64, start: usize, count: usize,
     ) -> c_int;
     fn aurora_shim_sg_seek_cache_free(cache: *mut SgSeekCache);
     fn aurora_shim_sg_cursor_fill(c: *mut SgCursor, out: *mut u64, n: usize);
@@ -2037,6 +2037,7 @@ pub(crate) struct SgSeekCache {
     prefix_bytes: u64,
     total_bytes: u64,
     nonzero_seeks: u8,
+    backing_gen: u64,
 }
 
 // SAFETY: Access is serialized by the owning BO's mutex; raw pointers are only dereferenced
@@ -2054,12 +2055,16 @@ impl SgSeekCache {
             prefix_bytes: 0,
             total_bytes: 0,
             nonzero_seeks: 0,
+            backing_gen: 0,
         }
     }
 
+    /// A cursor at page `start` of `sgt`. `backing_gen` names the owner's backing: an index
+    /// built for another generation is dropped, even when a rebuilt table reuses the address.
     pub(crate) fn cursor(
         &mut self,
         sgt: *mut bindings::sg_table,
+        backing_gen: u64,
         start: usize,
         count: usize,
     ) -> Result<SgCursor> {
@@ -2069,7 +2074,9 @@ impl SgSeekCache {
             off: 0,
         };
         // SAFETY: `self` is exclusively locked, `sgt` is valid for this lease, and `c` is writable.
-        to_result(unsafe { aurora_shim_sg_cursor_init_indexed(&mut c, self, sgt, start, count) })?;
+        to_result(unsafe {
+            aurora_shim_sg_cursor_init_indexed(&mut c, self, sgt, backing_gen, start, count)
+        })?;
         Ok(c)
     }
 }

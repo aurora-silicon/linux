@@ -308,7 +308,7 @@ int aurora_shim_sg_cursor_init(struct aurora_sg_cursor *c, struct sg_table *sgt,
 			       size_t start, size_t count);
 int aurora_shim_sg_cursor_init_indexed(struct aurora_sg_cursor *c,
 				       struct aurora_sg_seek_cache *cache,
-				       struct sg_table *sgt,
+				       struct sg_table *sgt, u64 backing_gen,
 				       size_t start, size_t count);
 void aurora_shim_sg_seek_cache_free(struct aurora_sg_seek_cache *cache);
 void aurora_shim_sg_cursor_fill(struct aurora_sg_cursor *c, u64 *out, size_t n);
@@ -4978,6 +4978,7 @@ struct aurora_sg_seek_cache {
 	u64 prefix_bytes;
 	u64 total_bytes;
 	u8 nonzero_seeks;
+	u64 backing_gen;
 };
 
 void aurora_shim_sg_seek_cache_free(struct aurora_sg_seek_cache *cache)
@@ -5043,7 +5044,7 @@ static void aurora_sg_seek_build(struct aurora_sg_seek_cache *cache,
 
 int aurora_shim_sg_cursor_init_indexed(struct aurora_sg_cursor *c,
 				       struct aurora_sg_seek_cache *cache,
-				       struct sg_table *sgt,
+				       struct sg_table *sgt, u64 backing_gen,
 				       size_t start, size_t count)
 {
 	u64 skip, need;
@@ -5056,10 +5057,17 @@ int aurora_shim_sg_cursor_init_indexed(struct aurora_sg_cursor *c,
 	if (!cache || start == 0 || sgt->nents <= 1)
 		return aurora_shim_sg_cursor_init(c, sgt, start, count);
 
-	if (cache->sgt != sgt || cache->nents != sgt->nents) {
+	/*
+	 * A released shmem table is kfree()d and a later rebuild may reuse its
+	 * address and entry count, so the table pointer alone cannot tell a
+	 * stale index apart: the owner bumps @backing_gen before each release.
+	 */
+	if (cache->sgt != sgt || cache->nents != sgt->nents ||
+	    cache->backing_gen != backing_gen) {
 		aurora_shim_sg_seek_cache_free(cache);
 		cache->sgt = sgt;
 		cache->nents = sgt->nents;
+		cache->backing_gen = backing_gen;
 	}
 
 	/* Keep the first nonzero seek linear without index allocation. */
@@ -5127,24 +5135,24 @@ int aurora_shim_sg_seek_index_selftest(void)
 	sgt.nents = segs;
 
 	/* Zero-offset seek must NOT allocate index. */
-	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 0, 1) || cache.ends) {
+	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 0, 0, 1) || cache.ends) {
 		ret = 1;
 		goto out;
 	}
 	/* First nonzero seek must stay linear (no index yet). */
-	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 1, 1) || cache.ends) {
+	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 0, 1, 1) || cache.ends) {
 		ret = 2;
 		goto out;
 	}
 	/* Second nonzero seek lazily builds the index covering all 32 segments. */
-	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 2, 1) ||
+	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 0, 2, 1) ||
 	    !cache.ends || cache.indexed != segs) {
 		ret = 3;
 		goto out;
 	}
 	/* Verify exact equivalence with linear cursor across every single page offset. */
 	for (i = 0; i < total_pages; i++) {
-		if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, i, 1) ||
+		if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 0, i, 1) ||
 		    aurora_shim_sg_cursor_init(&c_lin, &sgt, i, 1)) {
 			ret = 10 + (int)i;
 			goto out;
@@ -5157,9 +5165,42 @@ int aurora_shim_sg_seek_index_selftest(void)
 		}
 	}
 	/* Out-of-range request must return -EINVAL. */
-	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, total_pages, 1) != -EINVAL) {
+	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 0,
+					       total_pages, 1) != -EINVAL) {
 		ret = 4;
 		goto out;
+	}
+
+	/*
+	 * Release and rebuild the table at the same address with the same
+	 * number of entries but different segment lengths, as a shmem BO's
+	 * idle release and restore can. The index built over the old table
+	 * must not be used once the backing generation moves on.
+	 */
+	sg_free_table(&sgt);
+	if (sg_alloc_table(&sgt, segs, GFP_KERNEL)) {
+		aurora_shim_sg_seek_cache_free(&cache);
+		return -ENOMEM;
+	}
+	for_each_sg(sgt.sgl, sg, segs, i) {
+		unsigned int np = 4 - (i % 4);
+
+		sg_dma_address(sg) = (u64)(i + 101) * SZ_1G;
+		sg_dma_len(sg) = np * PAGE_SIZE;
+	}
+	sgt.nents = segs;
+	for (i = 1; i < total_pages; i++) {
+		if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 1, i, 1) ||
+		    aurora_shim_sg_cursor_init(&c_lin, &sgt, i, 1)) {
+			ret = 5000 + (int)i;
+			goto out;
+		}
+		aurora_shim_sg_cursor_fill(&c_idx, &addr_idx, 1);
+		aurora_shim_sg_cursor_fill(&c_lin, &addr_lin, 1);
+		if (addr_idx != addr_lin) {
+			ret = 6000 + (int)i;
+			goto out;
+		}
 	}
 
 out:
