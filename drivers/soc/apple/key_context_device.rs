@@ -546,18 +546,24 @@ fn auth_password_req<O: PasswordAuthOps>(
     req: &mut AuthPassword,
     mut write_out: impl FnMut(&AuthPassword) -> Result,
 ) -> Result {
-    if req.id == 0 || req.outcome != 0 {
-        return Err(EINVAL);
-    }
-    let uid = ops.bag().ok_or(EOPNOTSUPP)?;
-    let bag = keys::bag_user(uid)?;
-    let deadline_ns = deadline(req.timeout_ms)?;
-    let pw = keys::check_password(&req.password)?;
-    let request = ops.new_request(req.id, deadline_ns)?;
-    ops.authenticate(&request)?;
-    let status = ops.execute_auth(bag, pw, &request);
-    if let Err(error) = status {
-        ops.revoke(error);
+    let mut admitted = false;
+    let status = (|| {
+        if req.id == 0 || req.outcome != 0 {
+            return Err(EINVAL);
+        }
+        let uid = ops.bag().ok_or(EOPNOTSUPP)?;
+        let bag = keys::bag_user(uid)?;
+        let deadline_ns = deadline(req.timeout_ms)?;
+        let pw = keys::check_password(&req.password)?;
+        let request = ops.new_request(req.id, deadline_ns)?;
+        ops.authenticate(&request)?;
+        admitted = true;
+        ops.execute_auth(bag, pw, &request)
+    })();
+    if admitted {
+        if let Err(error) = status {
+            ops.revoke(error);
+        }
     }
     req.outcome = match status {
         Ok(()) => OUTCOME_OK,
@@ -567,7 +573,9 @@ fn auth_password_req<O: PasswordAuthOps>(
     crate::image::wipe(&mut req.password.bytes);
     req.password.len = 0;
     if let Err(error) = write_out(req) {
-        ops.revoke(error);
+        if admitted && status.is_ok() {
+            ops.revoke(error);
+        }
         return Err(error);
     }
     status
@@ -688,16 +696,24 @@ mod tests {
         }
     }
 
+    fn assert_wiped(out: &AuthPassword, expected_outcome: u32) {
+        assert_eq!(out.outcome, expected_outcome);
+        assert_eq!(out.password.len, 0);
+        assert!(out.password.bytes.iter().all(|&b| b == 0));
+    }
+
     #[test]
     fn invalid_password_leaves_new_context_usable() {
         let ctx = FakeAuthContext::new(Some(1000));
         let mut writes = 0u32;
 
-        // Empty password: EINVAL, context remains New and unrevoked.
+        // Empty password: EINVAL, wipes caller buffer, context stays New.
         let mut empty = make_req(1, b"");
+        empty.password.bytes[0] = b'z';
         assert_eq!(
-            auth_password_req(&ctx, &mut empty, |_| {
+            auth_password_req(&ctx, &mut empty, |out| {
                 writes += 1;
+                assert_wiped(out, OUTCOME_FAILED);
                 Ok(())
             }),
             Err(EINVAL)
@@ -706,8 +722,9 @@ mod tests {
         let mut too_long = make_req(2, b"x");
         too_long.password.len = (keys::PASSWORD_MAX + 1) as u32;
         assert_eq!(
-            auth_password_req(&ctx, &mut too_long, |_| {
+            auth_password_req(&ctx, &mut too_long, |out| {
                 writes += 1;
+                assert_wiped(out, OUTCOME_FAILED);
                 Ok(())
             }),
             Err(EINVAL)
@@ -716,8 +733,9 @@ mod tests {
         let mut bad_res = make_req(3, b"secret");
         bad_res.password.reserved = 1;
         assert_eq!(
-            auth_password_req(&ctx, &mut bad_res, |_| {
+            auth_password_req(&ctx, &mut bad_res, |out| {
                 writes += 1;
+                assert_wiped(out, OUTCOME_FAILED);
                 Ok(())
             }),
             Err(EINVAL)
@@ -730,21 +748,19 @@ mod tests {
             assert_eq!(inner.execute_calls, 0);
             assert_eq!(inner.revoke_calls, 0);
         }
-        assert_eq!(writes, 0);
+        assert_eq!(writes, 3);
 
         // Subsequent valid password succeeds on the same context and wipes its copy.
         let mut valid = make_req(4, b"correct-horse");
         assert_eq!(
             auth_password_req(&ctx, &mut valid, |out| {
                 writes += 1;
-                assert_eq!(out.outcome, OUTCOME_OK);
-                assert_eq!(out.password.len, 0);
-                assert!(out.password.bytes.iter().all(|&b| b == 0));
+                assert_wiped(out, OUTCOME_OK);
                 Ok(())
             }),
             Ok(())
         );
-        assert_eq!(writes, 1);
+        assert_eq!(writes, 4);
         let inner = ctx.0.borrow();
         assert!(inner.life.phase == Phase::Authorized);
         assert_eq!(inner.life.reason, None);
@@ -760,8 +776,9 @@ mod tests {
         ctx.0.borrow_mut().new_request_err = Some(ENOMEM);
         let mut oom_req = make_req(1, b"pass");
         assert_eq!(
-            auth_password_req(&ctx, &mut oom_req, |_| {
+            auth_password_req(&ctx, &mut oom_req, |out| {
                 writes += 1;
+                assert_wiped(out, OUTCOME_FAILED);
                 Ok(())
             }),
             Err(ENOMEM)
@@ -772,25 +789,27 @@ mod tests {
         assert_eq!(ctx.0.borrow_mut().ids.cancel_ahead(5), Ok(true));
         let mut canceled_req = make_req(5, b"pass");
         assert_eq!(
-            auth_password_req(&ctx, &mut canceled_req, |_| {
+            auth_password_req(&ctx, &mut canceled_req, |out| {
                 writes += 1;
+                assert_wiped(out, OUTCOME_FAILED);
                 Ok(())
             }),
             Err(ECANCELED)
         );
         assert!(ctx.0.borrow().life.phase == Phase::New);
         assert_eq!(ctx.0.borrow().revoke_calls, 0);
-        assert_eq!(writes, 0);
+        assert_eq!(writes, 2);
 
         let mut next_req = make_req(6, b"pass");
         assert_eq!(
-            auth_password_req(&ctx, &mut next_req, |_| {
+            auth_password_req(&ctx, &mut next_req, |out| {
                 writes += 1;
+                assert_wiped(out, OUTCOME_OK);
                 Ok(())
             }),
             Ok(())
         );
-        assert_eq!(writes, 1);
+        assert_eq!(writes, 3);
         assert!(ctx.0.borrow().life.phase == Phase::Authorized);
     }
 
@@ -802,29 +821,32 @@ mod tests {
         assert!(ctx.0.borrow().life.phase == Phase::Authorized);
 
         let mut writes = 0u32;
-        // Repeat with rising id and valid password -> EKEYREVOKED, stays Authorized.
+        // Repeat with rising id and valid password -> EKEYREVOKED, wipes buffer, stays Authorized.
         let mut second = make_req(2, b"pass");
         assert_eq!(
-            auth_password_req(&ctx, &mut second, |_| {
+            auth_password_req(&ctx, &mut second, |out| {
                 writes += 1;
+                assert_wiped(out, OUTCOME_FAILED);
                 Ok(())
             }),
             Err(EKEYREVOKED)
         );
-        // Repeat with reused id -> EINVAL, stays Authorized.
+        // Repeat with reused id -> EINVAL, wipes buffer, stays Authorized.
         let mut dup_id = make_req(1, b"pass");
         assert_eq!(
-            auth_password_req(&ctx, &mut dup_id, |_| {
+            auth_password_req(&ctx, &mut dup_id, |out| {
                 writes += 1;
+                assert_wiped(out, OUTCOME_FAILED);
                 Ok(())
             }),
             Err(EINVAL)
         );
-        // Repeat with empty password -> EINVAL, stays Authorized.
+        // Repeat with empty password -> EINVAL, wipes buffer, stays Authorized.
         let mut bad_pw = make_req(3, b"");
         assert_eq!(
-            auth_password_req(&ctx, &mut bad_pw, |_| {
+            auth_password_req(&ctx, &mut bad_pw, |out| {
                 writes += 1;
+                assert_wiped(out, OUTCOME_FAILED);
                 Ok(())
             }),
             Err(EINVAL)
@@ -835,7 +857,7 @@ mod tests {
         assert_eq!(inner.life.reason, None);
         assert_eq!(inner.execute_calls, 1);
         assert_eq!(inner.revoke_calls, 0);
-        assert_eq!(writes, 0);
+        assert_eq!(writes, 3);
     }
 
     #[test]
@@ -850,8 +872,9 @@ mod tests {
         let mut writes = 0u32;
         let mut second = make_req(2, b"pass");
         assert_eq!(
-            auth_password_req(&ctx, &mut second, |_| {
+            auth_password_req(&ctx, &mut second, |out| {
                 writes += 1;
+                assert_wiped(out, OUTCOME_FAILED);
                 Ok(())
             }),
             Err(EKEYREVOKED)
@@ -862,7 +885,75 @@ mod tests {
         assert_eq!(inner.life.reason, None);
         assert_eq!(inner.execute_calls, 0);
         assert_eq!(inner.revoke_calls, 0);
-        assert_eq!(writes, 0);
+        assert_eq!(writes, 1);
+    }
+
+    #[test]
+    fn pre_admission_copyout_error_does_not_revoke_context() {
+        // Copyout failure on a pre-admission error keeps a New context usable.
+        let ctx = FakeAuthContext::new(Some(1000));
+        assert_eq!(ctx.0.borrow_mut().ids.cancel_ahead(5), Ok(true));
+        let mut canceled_req = make_req(5, b"secret");
+        assert_eq!(
+            auth_password_req(&ctx, &mut canceled_req, |out| {
+                assert_wiped(out, OUTCOME_FAILED);
+                Err(EFAULT)
+            }),
+            Err(EFAULT)
+        );
+        {
+            let inner = ctx.0.borrow();
+            assert!(inner.life.phase == Phase::New);
+            assert_eq!(inner.life.reason, None);
+            assert_eq!(inner.revoke_calls, 0);
+        }
+
+        // Early header/bag/timeout errors also wipe and copyout without revoking.
+        let mut bad_id = make_req(0, b"secret");
+        let mut writes = 0u32;
+        assert_eq!(
+            auth_password_req(&ctx, &mut bad_id, |out| {
+                writes += 1;
+                assert_wiped(out, OUTCOME_FAILED);
+                Ok(())
+            }),
+            Err(EINVAL)
+        );
+        assert_eq!(writes, 1);
+        assert!(ctx.0.borrow().life.phase == Phase::New);
+        assert_eq!(ctx.0.borrow().revoke_calls, 0);
+
+        let no_bag = FakeAuthContext::new(None);
+        let mut no_bag_req = make_req(1, b"secret");
+        assert_eq!(
+            auth_password_req(&no_bag, &mut no_bag_req, |out| {
+                writes += 1;
+                assert_wiped(out, OUTCOME_FAILED);
+                Ok(())
+            }),
+            Err(EOPNOTSUPP)
+        );
+        assert_eq!(writes, 2);
+        assert!(no_bag.0.borrow().life.phase == Phase::New);
+        assert_eq!(no_bag.0.borrow().revoke_calls, 0);
+
+        // Authorize the New context, then verify pre-admission copyout failure leaves it intact.
+        let mut valid = make_req(6, b"pass");
+        assert_eq!(auth_password_req(&ctx, &mut valid, |_| Ok(())), Ok(()));
+        assert!(ctx.0.borrow().life.phase == Phase::Authorized);
+
+        let mut repeat = make_req(7, b"secret");
+        assert_eq!(
+            auth_password_req(&ctx, &mut repeat, |out| {
+                assert_wiped(out, OUTCOME_FAILED);
+                Err(EFAULT)
+            }),
+            Err(EFAULT)
+        );
+        let inner = ctx.0.borrow();
+        assert!(inner.life.phase == Phase::Authorized);
+        assert_eq!(inner.life.reason, None);
+        assert_eq!(inner.revoke_calls, 0);
     }
 
     #[test]
@@ -875,8 +966,7 @@ mod tests {
         assert_eq!(
             auth_password_req(&ctx, &mut req, |out| {
                 out_outcome = out.outcome;
-                assert_eq!(out.password.len, 0);
-                assert!(out.password.bytes.iter().all(|&b| b == 0));
+                assert_wiped(out, OUTCOME_NOT_MATCHED);
                 Ok(())
             }),
             Err(EACCES)
@@ -895,6 +985,7 @@ mod tests {
         assert_eq!(
             auth_password_req(&ctx_io, &mut req_io, |out| {
                 out_outcome = out.outcome;
+                assert_wiped(out, OUTCOME_FAILED);
                 Ok(())
             }),
             Err(EIO)
@@ -902,6 +993,22 @@ mod tests {
         assert_eq!(out_outcome, OUTCOME_FAILED);
         assert!(ctx_io.0.borrow().life.phase == Phase::Revoking);
         assert_eq!(ctx_io.0.borrow().life.reason, Some(EIO));
+
+        // Copyout failure after an enclave error does not double-revoke or clobber reason.
+        let ctx_fault = FakeAuthContext::new(Some(1000));
+        ctx_fault.0.borrow_mut().execute_result = Err(EACCES);
+        let mut req_fault = make_req(1, b"wrong");
+        assert_eq!(
+            auth_password_req(&ctx_fault, &mut req_fault, |out| {
+                assert_wiped(out, OUTCOME_NOT_MATCHED);
+                Err(EFAULT)
+            }),
+            Err(EFAULT)
+        );
+        let inner = ctx_fault.0.borrow();
+        assert!(inner.life.phase == Phase::Revoking);
+        assert_eq!(inner.life.reason, Some(EACCES));
+        assert_eq!(inner.revoke_calls, 1);
     }
 
     #[test]
@@ -911,9 +1018,7 @@ mod tests {
 
         assert_eq!(
             auth_password_req(&ctx, &mut req, |out| {
-                assert_eq!(out.outcome, OUTCOME_OK);
-                assert_eq!(out.password.len, 0);
-                assert!(out.password.bytes.iter().all(|&b| b == 0));
+                assert_wiped(out, OUTCOME_OK);
                 Err(EFAULT)
             }),
             Err(EFAULT)
