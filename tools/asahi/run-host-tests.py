@@ -452,6 +452,9 @@ ASAHI_TESTS = {
     'dcpext26-edid-tests.py': [([], PASS)],
     'dcpext26-changeset-tests.py': [([], PASS)],
     'dcpext26-admission-tests.py': [([], PASS)],
+    'xe-migrate-ccs-chunk-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('use-sz-4k', 'drop-ccs-branch',
+                                   'wrong-nonccs-fallback', 'drop-roundup'), out()),
 
     'dcpext26-startup-tests.py': [([], PASS)],
     'iomfb-startup-tests.py': [([], PASS)],
