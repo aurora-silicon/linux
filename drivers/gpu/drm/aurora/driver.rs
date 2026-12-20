@@ -469,13 +469,30 @@ impl platform::Driver for AuroraPlatformDriver {
             if unsafe { bindings::pm_hibernate_resume_pending() } {
                 return Err(EPROBE_DEFER);
             }
+            let dev = pdev.as_ref();
+            let raw_dev = dev.as_raw();
+            #[inline(never)]
+            fn select_t8142_spec(dev: &kernel::device::Device) -> Result<&'static chip::ChipSpec> {
+                let opp_count = dev
+                    .of_node()
+                    .and_then(|n| n.parse_phandle(c"operating-points-v2", 0))
+                    .map(|tbl| tbl.children().count());
+                opp_count
+                    .and_then(chip::select_t8142_for_opp_count)
+                    .ok_or_else(|| {
+                        dev_err!(
+                            dev,
+                            "Aurora GPU: no T8142 configuration matches operating-points-v2 table ({:?} entries)\n",
+                            opp_count,
+                        );
+                        ENODEV
+                    })
+            }
             let spec = if chip_id == 0x8142 {
-                chip::select_t8142(crate::shim::of_machine_is_compatible(c"apple,j704"))
+                select_t8142_spec(dev)?
             } else {
                 base_spec
             };
-            let dev = pdev.as_ref();
-            let raw_dev = dev.as_raw();
             #[inline(never)]
             fn select_and_validate_fw(
                 dev: &kernel::device::Device,

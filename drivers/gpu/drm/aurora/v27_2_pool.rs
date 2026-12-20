@@ -119,9 +119,22 @@ impl PoolState {
     /// only when actually publishing to the firmware queue.
     pub(crate) fn allocate(&mut self) -> Option<SlotOffsets> {
         let slot = abi::find_free_slot(self.busy, self.unacked, self.next_slot)?;
+        self.allocate_slot(slot)
+    }
+
+    /// Claims a specific free slot that is neither `busy` nor `unacked`, marks it
+    /// `busy`, advances `next_slot`, and returns its **spare** buffer [`SlotOffsets`].
+    pub(crate) fn allocate_slot(&mut self, slot: usize) -> Option<SlotOffsets> {
+        if slot >= abi::POOL_SLOTS || ((self.busy | self.unacked) & (1u64 << slot)) != 0 {
+            return None;
+        }
         self.busy |= 1u64 << slot;
         self.next_slot = (slot + 1) % abi::POOL_SLOTS;
         slot_offsets(slot, self.spare_buffer(slot))
+    }
+
+    pub(crate) const fn next_slot(&self) -> usize {
+        self.next_slot
     }
 
     /// Commits a previously allocated slot's spare buffer as the newly published buffer,

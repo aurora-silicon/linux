@@ -543,12 +543,12 @@ class Tree:
         return result
 
 
-def build_j700(dtc, tmp):
-    """Preprocess and compile the J700 tree, as scripts/Makefile.dtbs does."""
+def build_tree(dtc, tmp, source):
+    """Preprocess and compile an Apple tree, as scripts/Makefile.dtbs does."""
     text = subprocess.check_output(['cpp', '-nostdinc', '-undef', '-D__DTS__',
                                     '-I', str(ROOT / 'scripts/dtc/include-prefixes'),
-                                    '-x', 'assembler-with-cpp', str(ROOT / J700)])
-    dtb = Path(tmp) / 't8140-j700.dtb'
+                                    '-x', 'assembler-with-cpp', str(source)])
+    dtb = Path(tmp) / source.with_suffix('.dtb').name
     subprocess.run([dtc, '-q', '-I', 'dts', '-O', 'dtb', '-o', str(dtb)], input=text, check=True)
     return Tree(dtb.read_bytes())
 
@@ -590,6 +590,20 @@ def check_scanout(tree, output):
     radio = tree.paths[tree.phandle(tree.words(host, 'iommu-map')[1])]
     assert len(dcps) == 2 and radio == '/soc/iommu@390000000', (dcps, radio)
     assert not picked & (dcps | {radio})
+
+    # D201 maps each DCP allocation at the same IOVA on the display DART.
+    for dcp in (n for n in nodes if 'apple,dcp' in tree.compatible(n)):
+        child = tree.paths[dcp] + '/piodma'
+        assert child in tree.paths, child
+        piodma = tree.paths.index(child)
+        (src, src_sid), = tree.iommus(dcp)
+        (dst, dst_sid), = tree.iommus(piodma)
+        assert src_sid == (23,) and dst_sid == (16,)
+        assert tree.paths[dst] in picked
+        window = tree.words(src, 'apple,dma-range')
+        assert window == (0x100, 0, 0x10, 0), tree.paths[src]
+        assert tree.words(dst, 'apple,dma-range') == window, tree.paths[dst]
+
     print(f'scanout-dt: {darts} DARTs; scan-out {", ".join(sorted(picked))}; '
           f'not the DCP firmware DARTs {", ".join(sorted(dcps))} or the Wi-Fi DART {radio}')
 
@@ -639,7 +653,7 @@ def main():
 
     failed = False
     with tempfile.TemporaryDirectory(prefix='dart-tlb-stall-') as tmp:
-        tree = build_j700(args.dtc, tmp) if scanout else None
+        tree = build_tree(args.dtc, tmp, ROOT / J700) if scanout else None
         code = ('\n'.join(defines) + PRELUDE + '\n'.join(bodies) +
                 (dt_table(tree) if tree else '') + MAIN)
         source = Path(tmp) / 'production.c'

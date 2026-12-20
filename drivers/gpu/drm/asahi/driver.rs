@@ -21,7 +21,8 @@ use kernel::{
     sync::{
         aref::ARef,
         Arc, //
-    }, //
+    },
+    types::ScopeGuard, //
 };
 
 use crate::{
@@ -759,6 +760,7 @@ impl platform::Driver for AsahiPlatformDriver {
         }
         if let Some(gpu) = this.legacy.as_ref() {
             gpu.sleep_unpause();
+            gpu.shutdown(this.asc.as_ref());
         }
         if let Some(tracking) = this.legacy_pmgr.as_ref() {
             tracking.stop();
@@ -858,9 +860,24 @@ impl platform::Driver for AsahiPlatformDriver {
         // Initialize misc MMIO
         resources.init_mmio()?;
 
+        // Refuse to restart a legacy G13/G14 ASC over bootloader-loaded
+        // firmware DRAM that already ran a session on this boot: after
+        // `Gpu::shutdown()` idles RTKit and unmaps its buffers, Linux cannot
+        // reload a pristine firmware image without a reboot.
+        if let Err(err) = crate::mmu::Uat::check_legacy_handoff_clean(pdev.as_ref()) {
+            if err == EBUSY {
+                dev_err!(
+                    pdev.as_ref(),
+                    "Legacy GPU firmware session already ran on this boot; reboot required\n"
+                );
+            }
+            return Err(err);
+        }
+
         // Start the coprocessor CPU, so UAT can initialize the handoff
         let asc = regs::AscControl::new(pdev)?;
         asc.start_cpu();
+        let asc_guard = ScopeGuard::new_with_data(asc, |asc| asc.stop_cpu());
 
         let drm = drm::UnregisteredDevice::<AsahiDrmDriver>::new(pdev, Ok(()))?;
         // SAFETY: Every adapter calls close_binding in unbind before devres;
@@ -884,6 +901,10 @@ impl platform::Driver for AsahiPlatformDriver {
                 gpu::GpuManagerG14XV13_5::new(&drm, &resources, cfg)? as Arc<dyn gpu::Gpu>
             }
         };
+        let asc = asc_guard.dismiss();
+        let gpu_guard = ScopeGuard::new_with_data((gpu.clone(), asc), |(gpu, asc)| {
+            gpu.shutdown(Some(&asc));
+        });
         gpu.init()?;
         let legacy_pmgr = crate::pmgr::GpuTracking::start();
 
@@ -913,6 +934,7 @@ impl platform::Driver for AsahiPlatformDriver {
             stats.is_some() && module_parameters::stats_export.value() != 0,
         )?;
 
+        let (_gpu_ref, asc) = gpu_guard.dismiss();
         let driver = AsahiPlatformDriverData {
             binding,
             _device: reg.device().into(),
@@ -1387,6 +1409,7 @@ impl Drop for AsahiPlatformDriverData<'_> {
         }
         if let Some(gpu) = self.legacy.as_ref() {
             gpu.sleep_unpause();
+            gpu.shutdown(self.asc.as_ref());
         }
         if let Some(tracking) = self.legacy_pmgr.as_ref() {
             tracking.stop();

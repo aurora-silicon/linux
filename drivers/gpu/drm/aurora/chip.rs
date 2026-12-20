@@ -510,10 +510,16 @@ pub(crate) struct ChipSpec {
     pub(crate) max_tile_buffer_bytes: u32,
     pub(crate) max_mesh_workgroups: u32,
     /// Classic: compute pipes one VM may have compute in flight on at once, stock's
-    /// `Config::vm_compute_pipes` (g16/hw.rs, d1091dda497e): 1 on the T6030, where a VM's compute
-    /// on two pipes at once stalls one of them and firmware recovers the GPU about half a second
-    /// later (linux#5416); stock's `MAX_VM_COMPUTE_PIPES`, 2, on the T8132. 0 for SKSM.
+    /// `Config::vm_compute_pipes` (g16/hw.rs, d1091dda497e): 1 on multi-cluster Classic G15
+    /// GPUs (T6030/T6031/T6032/T6034), where a VM's compute on two pipes at once stalls one of
+    /// them and firmware recovers the GPU about half a second later (linux#5416); stock's
+    /// `MAX_VM_COMPUTE_PIPES`, 2, on single-cluster Classic GPUs (T8122, T8132). 0 for SKSM.
     pub(crate) vm_compute_pipes: u8,
+    /// Whether a render can overlap a long compute dispatch in the same VM.
+    /// Matches the Classic scheduler policy in drm/asahi/g16/hw.rs.
+    pub(crate) render_beside_long_compute: bool,
+    /// Hardware MMU fault banks scanned on Classic fault events (0 on SKSM).
+    pub(crate) fault_banks: u8,
     pub(crate) max_power_budget: u32,
     pub(crate) vm_start: u64,
     pub(crate) vm_end: u64,
@@ -1608,6 +1614,11 @@ pub(crate) fn select_m5_board(spec: &ChipSpec) {
 }
 
 impl ChipSpec {
+    const fn with_render_beside_long_compute(mut self) -> Self {
+        self.render_beside_long_compute = true;
+        self
+    }
+
     pub(crate) const fn with_sleep_prepare(mut self, sram: SleepSram) -> Self {
         self.sleep_stop = SleepStop::Prepare;
         self.sleep_sram = Some(sram);
@@ -1862,6 +1873,23 @@ impl ChipSpec {
     /// (`compute_channels_per_owner`, g17/pairs.rs:69-92).
     pub(crate) fn compute_channels(&self) -> usize {
         self.m5.map_or(1, |board| usize::from(board.compute_channels))
+    }
+
+    /// Select the large parameter buffer profile shared by the four-cluster graphs.
+    pub(crate) fn wide_pb(&self, clusters: u32, cores: u32) -> bool {
+        self.is_sksm_v26b123() && clusters >= 4 && cores <= 32
+    }
+
+    /// A physical second pair needs both the firmware wait path and attachment
+    /// tracking. Keep the capability off until the complete graph is qualified.
+    pub(crate) fn queue_render_pairs(&self, clusters: u32, cores: u32) -> usize {
+        if self.cmd_abi == CmdAbi::SksmHal200 && self.firmware_render_cross_waits()
+            && self.has_flag(CHIP_F_RENDER_ATTACHMENTS) && self.wide_pb(clusters, cores)
+            && cores == 32 && clusters == 4 {
+            2
+        } else {
+            self.render_pairs()
+        }
     }
 
     /// Render pairs one command queue may run its renders on: its M5 board's
@@ -2468,6 +2496,7 @@ const fn classic_42(
     max_tile: u32,
     extra_flags: u32,
     vm_compute_pipes: u8,
+    fault_banks: u8,
     default_sgx_phys: u64,
     mmio: &'static MmioProfile,
     classic: &'static ClassicLayout,
@@ -2505,6 +2534,8 @@ const fn classic_42(
         max_tile_buffer_bytes: max_tile,
         max_mesh_workgroups: classic.max_mesh_workgroups,
         vm_compute_pipes,
+        render_beside_long_compute: false,
+        fault_banks,
         max_power_budget: 0,
         vm_start: VM_START_DEFAULT,
         vm_end: VM_END_42BIT,
@@ -2576,6 +2607,8 @@ const fn sksm_spec(
         max_tile_buffer_bytes,
         max_mesh_workgroups,
         vm_compute_pipes: 0,
+        render_beside_long_compute: false,
+        fault_banks: 0,
         max_power_budget,
         vm_start: VM_START_DEFAULT,
         vm_end: VM_END_42BIT,
@@ -2644,6 +2677,8 @@ const fn tier3_39(
         max_tile_buffer_bytes: 32768,
         max_mesh_workgroups: 0,
         vm_compute_pipes: 1,
+        render_beside_long_compute: false,
+        fault_banks: 0,
         max_power_budget: 0,
         vm_start: VM_START_DEFAULT,
         vm_end: VM_END_39BIT,
@@ -2699,6 +2734,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         32768,
         CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_SOFT_FAULTS_DEFAULT | CHIP_F_IDLE_POWER_OFF,
         CLASSIC_VM_COMPUTE_PIPES as u8,
+        1,
         0x02_9000_0000,
         &MMIO_PROFILE_G15G,
         &CLASSIC_LAYOUT_G15G,
@@ -2714,10 +2750,12 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         49152,
         CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY | CHIP_F_DEFAULT_VERTEX_CLUSTERING,
         1,
+        2,
         0x02_9000_0000,
         &MMIO_PROFILE_G15X,
         &CLASSIC_LAYOUT_G15S,
     )
+    .with_render_beside_long_compute()
     .with_sleep_prepare(SleepSram {
         offset: 0xd6_0000,
         save_len: 0x2_0000,
@@ -2734,11 +2772,13 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         /* Stock TILE_BUFFER_32K on T6031 26B123 (g16/hw.rs:670). */
         32768,
         CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
-        CLASSIC_VM_COMPUTE_PIPES as u8,
+        1,
+        2,
         0x04_0800_0000,
         &MMIO_PROFILE_G15C,
         &CLASSIC_LAYOUT_G15C,
-    ),
+    )
+    .with_render_beside_long_compute(),
     classic_42(
         "Apple G15D (M3 Ultra)",
         0x6032,
@@ -2749,7 +2789,8 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         HostBlockMode::MultiCluster3,
         32768,
         CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
-        CLASSIC_VM_COMPUTE_PIPES as u8,
+        1,
+        2,
         0x04_0800_0000,
         &MMIO_PROFILE_G15D,
         &CLASSIC_LAYOUT_G15D,
@@ -2764,11 +2805,13 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         HostBlockMode::MultiCluster3,
         32768,
         CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
-        CLASSIC_VM_COMPUTE_PIPES as u8,
+        1,
+        2,
         0x04_0800_0000,
         &MMIO_PROFILE_G15C_6MCC,
         &CLASSIC_LAYOUT_G15C,
-    ),
+    )
+    .with_render_beside_long_compute(),
     classic_42(
         "Apple G16G (M4)",
         0x8132,
@@ -2786,6 +2829,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
             | CHIP_F_SOFT_FAULTS_DEFAULT
             | CHIP_F_ZLS_DEPTH_ONLY,
         CLASSIC_VM_COMPUTE_PIPES as u8,
+        8,
         0x03_0000_0000,
         &MMIO_PROFILE_G16G,
         &CLASSIC_LAYOUT_G16G,
@@ -2812,7 +2856,8 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         &KLPT_PREALLOC_MERGED,
         u32::MAX,
         0,
-        32768,
+        /* 48 KiB tile buffer, matching G16G (M4), G16C (M4 Max), and G17P. */
+        49152,
         256,
         5,
         62,
@@ -3041,7 +3086,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         &AON_PTD_J813,
         Some(&M5_J813),
     ),
-    /* M5 (T8142, G17G, MacBook Pro 14-inch J704) selected when root is `apple,j704`. */
+    /* M5 (T8142, G17G, 13-state profile) selected when `operating-points-v2` has 14 entries. */
     sksm_spec(
         "Apple G17G (M5, J704)",
         0x8142,
@@ -3088,7 +3133,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         &KLPT_PREALLOC_M5,
         0xffff,
         1,
-        65536,
+        131072,
         0,
         5,
         62,
@@ -3145,14 +3190,16 @@ pub(crate) fn select_sksm_for_fw(spec: &'static ChipSpec, fw_ver: [u32; 3]) -> &
     spec
 }
 
-/// The T8142 spec for this Mac's board: J704 when the root DT node matches `apple,j704`,
-/// J813 (also run by J815) otherwise (stock `hw/t8142.rs:142` `config`).
-pub(crate) fn select_t8142(is_j704: bool) -> &'static ChipSpec {
-    if is_j704 {
-        &CHIPS[T8142_J704_IDX]
-    } else {
-        &CHIPS[T8142_J813_IDX]
-    }
+/// Select the T8142 GPU spec whose M5 profile matches `opp_count` entries in the GPU node's
+/// `operating-points-v2` table (including the off state: 13 for the 12-state fanless profile,
+/// 14 for the 13-state higher-current profile). Unsupported tables return `None` so probe fails
+/// closed.
+pub(crate) fn select_t8142_for_opp_count(opp_count: usize) -> Option<&'static ChipSpec> {
+    [&CHIPS[T8142_J813_IDX], &CHIPS[T8142_J704_IDX]]
+        .into_iter()
+        .find(|c| {
+            c.m5.is_some_and(|b| b.perf_state_count as usize + 1 == opp_count)
+        })
 }
 
 /// The T6050 spec whose board the SGX ID registers name (stock `hw/t6050.rs:439` `config`:
