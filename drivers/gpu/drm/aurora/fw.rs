@@ -5249,6 +5249,36 @@ pub(crate) const fn shutdown_writes_g17_gating(spec: &ChipSpec) -> bool {
     !spec.is_classic_or_tier3() && spec.has_flag(CHIP_F_FABRIC_BRIDGE)
 }
 
+#[inline]
+pub(crate) fn pin_classic_producer_in(
+    table: &[Option<Arc<ClassicPipePin>>],
+    event_id: u32,
+    vm_id: u32,
+    rgen: u64,
+) -> Option<ClassicPipePinGuard> {
+    let idx = event_id as usize;
+    if vm_id == 0 || idx >= table.len() {
+        return None;
+    }
+    let pin = table[idx].as_ref()?;
+    if pin.event_id != event_id
+        || pin.vm_id.load(Ordering::Acquire) != vm_id
+        || pin.rgen.load(Ordering::Acquire) != rgen
+    {
+        return None;
+    }
+    pin.pins.fetch_add(1, Ordering::AcqRel);
+    Some(ClassicPipePinGuard(Arc::clone(pin)))
+}
+
+#[inline]
+pub(crate) fn clear_classic_producer_vm(
+    _table: &[Option<Arc<ClassicPipePin>>],
+    pin: &ClassicPipePin,
+) {
+    pin.vm_id.store(0, Ordering::Release);
+}
+
 impl Firmware {
     #[inline(always)]
     fn dev(&self) -> Option<&kernel::device::Device> {
@@ -11562,19 +11592,11 @@ impl Firmware {
         &self, event_id: u32, vm_id: u32, rgen: u64,
     ) -> Option<ClassicPipePinGuard> {
         let idx = event_id as usize;
-        if idx >= MAX_QIDS as usize {
+        if vm_id == 0 || idx >= MAX_QIDS as usize {
             return None;
         }
         let table = self.classic_producers.lock();
-        let pin = table[idx].as_ref()?;
-        if pin.event_id != event_id
-            || pin.vm_id.load(Ordering::Acquire) != vm_id
-            || pin.rgen.load(Ordering::Acquire) != rgen
-        {
-            return None;
-        }
-        pin.pins.fetch_add(1, Ordering::AcqRel);
-        Some(ClassicPipePinGuard(Arc::clone(pin)))
+        pin_classic_producer_in(&table[..], event_id, vm_id, rgen)
     }
 
     pub(crate) fn checkout_classic_comp_pipe(&self, qid: u32) -> Result<KBox<ClassicCompPipe>> {
@@ -11652,8 +11674,11 @@ impl Firmware {
     }
 
     pub(crate) fn return_classic_comp_pipe(&self, mut pipe: KBox<ClassicCompPipe>) {
-        if pipe.pin.pin_count() == 0 {
-            pipe.pin.vm_id.store(0, Ordering::Release);
+        // Clear vm_id under the leaf producer-table lock before recycling so active
+        // consumers cannot re-pin and pin_classic_producer cannot race 0 -> 1.
+        {
+            let table = self.classic_producers.lock();
+            clear_classic_producer_vm(&table[..], &pipe.pin);
         }
         pipe.clear_slots();
         let qid = pipe.qid as usize;

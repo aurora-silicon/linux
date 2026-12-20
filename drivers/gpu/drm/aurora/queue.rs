@@ -8509,7 +8509,7 @@ impl Queue {
     ) -> Result<ClassicComputeOutcome> {
         let mut cross_pins: [Option<(crate::fw::ClassicPipePinGuard, FwSource, Fence)>; 2] =
             [const { None }; 2];
-        if self.spec.is_classic_g16() && can_fw_wait && fw_waits.has_pending() {
+        if self.spec.firmware_cross_waits() && can_fw_wait && fw_waits.has_pending() {
             if let Some(blocker) = self.resolve_classic_cross_pins(
                 g, fw_waits, channel, prep_rgen, &mut cross_pins,
             ) {
@@ -8626,8 +8626,9 @@ impl Queue {
         if cross_bar_count != 0 || fw_waits.has_pending() {
             fw_waits.mark_classic_taken(true, 0);
         }
+        // Store rgen before vm_id (Release) so consumers loading vm_id (Acquire) see matching rgen.
+        pipe.pin.rgen.store(cur_rgen, Ordering::Relaxed);
         pipe.pin.vm_id.store(self.vm.id, Ordering::Release);
-        pipe.pin.rgen.store(cur_rgen, Ordering::Release);
         // SAFETY: ring lies inside `fw_cached`, threshold and qstate inside `fw_scratch`.
         unsafe {
             push_classic_ring(cached, CL_RING_OFF, &mut c_head, work_fw_va);

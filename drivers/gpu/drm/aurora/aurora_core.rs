@@ -14623,8 +14623,8 @@ mod tests {
         );
         let pin = ok!(fw::ClassicPipePin::new(0x21, 0x70_0001_0000));
         eqs!(pin.pin_count() => 0);
+        pin.rgen.store(7, core::sync::atomic::Ordering::Relaxed);
         pin.vm_id.store(42, core::sync::atomic::Ordering::Release);
-        pin.rgen.store(7, core::sync::atomic::Ordering::Release);
 
         let prod_slot = stamp_slot!(21);
         let cons_slot = stamp_slot!(22);
@@ -14676,6 +14676,40 @@ mod tests {
         eqs!(pin.pin_count() => 0);
         eqs!(shim::fence_error(cf2.raw()) => ECANCELED.to_errno());
         let _ = p2;
+
+        /* Producer table pinning: vm_id == 0 is always rejected, clearing vm_id while a
+         * guard is held blocks new pins both during and after the guard's lifetime, and
+         * writing rgen before vm_id (Release) publishes the new (vm_id, rgen) pair. */
+        let mut table: [Option<Arc<fw::ClassicPipePin>>; 0x22] = [const { None }; 0x22];
+        table[0x21] = Some(Arc::clone(&pin));
+
+        /* vm_id == 0 must always be rejected even if the pin itself holds vm_id == 0. */
+        let zero_pin = ok!(fw::ClassicPipePin::new(0x20, 0x70_0002_0000));
+        table[0x20] = Some(Arc::clone(&zero_pin));
+        assert!(fw::pin_classic_producer_in(&table, 0x20, 0, 0).is_none());
+
+        /* Active guard held when vm_id is cleared under the table lock. */
+        let held = fw::pin_classic_producer_in(&table, 0x21, 42, 7);
+        assert!(held.is_some());
+        eqs!(pin.pin_count() => 1);
+        fw::clear_classic_producer_vm(&table, &pin);
+        assert!(fw::pin_classic_producer_in(&table, 0x21, 42, 7).is_none());
+        assert!(fw::pin_classic_producer_in(&table, 0x21, 0, 7).is_none());
+        eqs!(pin.pin_count() => 1);
+        drop(held);
+        eqs!(pin.pin_count() => 0);
+        assert!(fw::pin_classic_producer_in(&table, 0x21, 42, 7).is_none());
+
+        /* Re-publish with rgen before vm_id (Release): old pair rejected, new pair accepted. */
+        pin.rgen.store(8, core::sync::atomic::Ordering::Relaxed);
+        pin.vm_id.store(43, core::sync::atomic::Ordering::Release);
+        assert!(fw::pin_classic_producer_in(&table, 0x21, 42, 7).is_none());
+        assert!(fw::pin_classic_producer_in(&table, 0x21, 43, 7).is_none());
+        let repinned = fw::pin_classic_producer_in(&table, 0x21, 43, 8);
+        assert!(repinned.is_some());
+        eqs!(pin.pin_count() => 1);
+        drop(repinned);
+        eqs!(pin.pin_count() => 0);
     }
 
     #[test]
