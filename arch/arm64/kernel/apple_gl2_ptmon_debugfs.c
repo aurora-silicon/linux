@@ -794,6 +794,8 @@ static int ptmon_pgtable_stats_show(struct seq_file *m, void *v)
 	seq_printf(m, "patch_exec_calls: %llu (words=%llu)\n",
 		   s.patch_exec_calls, s.patch_exec_words);
 	seq_printf(m, "nx_skipped_patches: %llu\n", s.nx_skipped_patches);
+	seq_printf(m, "unformed_rw_nx_patches: %llu\n",
+		   s.unformed_rw_nx_patches);
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
 	{
 		u32 freq = arch_timer_get_cntfrq();

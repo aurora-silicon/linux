@@ -142,14 +142,15 @@ static u32 ptmon_patch_buf[GL2_PT_MAX_CPUS][GL2_PT_MAX_PATCH_WORDS] __aligned(64
 
 /* --- Lockless swapper_pg_dir helpers --- */
 
-static inline ptval_t *ptmon_pa_to_kptr(phys_addr_t pa)
+static inline ptval_t *notrace __kprobes ptmon_pa_to_kptr(phys_addr_t pa)
 {
 	if (pa >= __pa_symbol(_text) && pa < __pa_symbol(_end))
 		return (ptval_t *)__phys_to_kimg(pa);
 	return (ptval_t *)__va(pa);
 }
 
-static inline unsigned int ptmon_level_entries(int lvl, int root_lvl)
+static inline unsigned int notrace __kprobes ptmon_level_entries(int lvl,
+								 int root_lvl)
 {
 	unsigned int shift = PAGE_SHIFT + (3 - lvl) * PTDESC_TABLE_SHIFT;
 	unsigned int bits = (lvl == root_lvl) ?
@@ -158,10 +159,10 @@ static inline unsigned int ptmon_level_entries(int lvl, int root_lvl)
 	return 1U << bits;
 }
 
-static bool ptmon_swapper_find_l3_slot(unsigned long va,
-				       phys_addr_t *l3_pa_out,
-				       unsigned int *idx_out,
-				       ptval_t *pte_out)
+static bool notrace __kprobes ptmon_swapper_find_l3_slot(unsigned long va,
+							 phys_addr_t *l3_pa_out,
+							 unsigned int *idx_out,
+							 ptval_t *pte_out)
 {
 	int root_lvl = arm64_pgtable_root_level();
 	phys_addr_t tbl_pa = __pa_symbol(swapper_pg_dir);
@@ -197,8 +198,10 @@ static bool ptmon_swapper_find_l3_slot(unsigned long va,
 	return false;
 }
 
-static bool ptmon_swapper_find_l3(unsigned long va, phys_addr_t *l3_pa_out,
-				  unsigned int *idx_out, ptval_t *pte_out)
+static bool notrace __kprobes ptmon_swapper_find_l3(unsigned long va,
+						    phys_addr_t *l3_pa_out,
+						    unsigned int *idx_out,
+						    ptval_t *pte_out)
 {
 	ptval_t pte = 0;
 
@@ -1351,6 +1354,41 @@ static bool notrace __kprobes ptmon_range_in_pre_adopt_nx(unsigned long addr,
 				     __init_boot_text_end);
 }
 
+/*
+ * Module text allocated via execmem starts as writable, non-executable
+ * ORDINARY pages. Under CONFIG_FTRACE, ftrace_module_init() patches call sites
+ * into NOPs before complete_formation() promotes those pages via APPROVE_EXEC.
+ * Allow the standard patch_map writer to handle strictly RW+NX pages outside
+ * the core kernel image; APPROVE_EXEC still scans and seals their final
+ * instructions before making them executable.
+ */
+static bool notrace __kprobes ptmon_range_is_unformed_rw_nx(unsigned long addr,
+							    size_t len)
+{
+	unsigned long cur, end;
+
+	if (!len || addr > ULONG_MAX - len)
+		return false;
+	if (addr < (unsigned long)_end && addr + len > (unsigned long)_text)
+		return false;
+
+	cur = addr & PAGE_MASK;
+	end = PAGE_ALIGN(addr + len);
+	if (end < cur)
+		return false;
+
+	for (; cur < end; cur += PAGE_SIZE) {
+		ptval_t pte = 0;
+
+		if (!ptmon_swapper_find_l3(cur, NULL, NULL, &pte))
+			return false;
+		if (!(pte & PTE_PXN) || (pte & PTE_RDONLY))
+			return false;
+	}
+
+	return true;
+}
+
 static int notrace __kprobes ptmon_tp_write_insn(void *addr, u32 insn)
 {
 	if (unlikely(!READ_ONCE(ptmon_full_adopted)))
@@ -1360,6 +1398,12 @@ static int notrace __kprobes ptmon_tp_write_insn(void *addr, u32 insn)
 						 sizeof(u32)))) {
 		raw_cpu_inc(ptmon_pg_stats.nx_skipped_patches);
 		return ARM64_TEXT_PROTECT_HANDLED;
+	}
+
+	if (unlikely(ptmon_range_is_unformed_rw_nx((unsigned long)addr,
+						   sizeof(u32)))) {
+		raw_cpu_inc(ptmon_pg_stats.unformed_rw_nx_patches);
+		return 0;
 	}
 
 	return ptmon_patch_exec_call((u64)addr, (u64)insn, 1, 0);
@@ -1374,6 +1418,12 @@ static int notrace __kprobes ptmon_tp_write_literal_u64(void *addr, u64 val)
 						 sizeof(u64)))) {
 		raw_cpu_inc(ptmon_pg_stats.nx_skipped_patches);
 		return ARM64_TEXT_PROTECT_HANDLED;
+	}
+
+	if (unlikely(ptmon_range_is_unformed_rw_nx((unsigned long)addr,
+						   sizeof(u64)))) {
+		raw_cpu_inc(ptmon_pg_stats.unformed_rw_nx_patches);
+		return 0;
 	}
 
 	return ptmon_patch_exec_call((u64)addr, val, 2,
@@ -1395,6 +1445,10 @@ static int notrace __kprobes ptmon_tp_copy_insn(void *dst, const void *src,
 	if (unlikely(ptmon_range_in_pre_adopt_nx(cur_dst, len))) {
 		raw_cpu_inc(ptmon_pg_stats.nx_skipped_patches);
 		return ARM64_TEXT_PROTECT_HANDLED;
+	}
+	if (unlikely(ptmon_range_is_unformed_rw_nx(cur_dst, len))) {
+		raw_cpu_inc(ptmon_pg_stats.unformed_rw_nx_patches);
+		return 0;
 	}
 
 	while (len) {
@@ -1452,6 +1506,10 @@ static int notrace __kprobes ptmon_tp_set_insn(void *dst, u32 insn, size_t len)
 	if (unlikely(ptmon_range_in_pre_adopt_nx(cur_dst, len))) {
 		raw_cpu_inc(ptmon_pg_stats.nx_skipped_patches);
 		return ARM64_TEXT_PROTECT_HANDLED;
+	}
+	if (unlikely(ptmon_range_is_unformed_rw_nx(cur_dst, len))) {
+		raw_cpu_inc(ptmon_pg_stats.unformed_rw_nx_patches);
+		return 0;
 	}
 
 	while (len) {
@@ -2827,6 +2885,7 @@ void apple_gl2_pgtable_read_stats(struct apple_gl2_pgtable_stats *total)
 		total->patch_exec_calls += READ_ONCE(s->patch_exec_calls);
 		total->patch_exec_words += READ_ONCE(s->patch_exec_words);
 		total->nx_skipped_patches += READ_ONCE(s->nx_skipped_patches);
+		total->unformed_rw_nx_patches += READ_ONCE(s->unformed_rw_nx_patches);
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
 		total->lin_prot_walk_ticks += READ_ONCE(s->lin_prot_walk_ticks);
 		total->lin_prot_mon_ticks += READ_ONCE(s->lin_prot_mon_ticks);

@@ -900,6 +900,7 @@ struct apple_gl2_pgtable_stats {
 	u64 patch_exec_calls;
 	u64 patch_exec_words;
 	u64 nx_skipped_patches;
+	u64 unformed_rw_nx_patches;
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
 	u64 lin_prot_walk_ticks;
 	u64 lin_prot_mon_ticks;
