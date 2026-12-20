@@ -740,6 +740,7 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 	s64 *color_scores;
 	unsigned int best_sdr_rank = 0, best_unsafe_rank = 0, best_pq_rank = 0;
 	unsigned int best_unsafe_pq_rank = 0, best_rgb_rank = 0;
+	bool sdr_seen = false, sdr_safe_seen = false;
 	int ret = 0;
 
 	out->sdr_444.score = -1;
@@ -752,6 +753,7 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 	out->sdr_usable = false;
 	out->sdr_dsc_safe = false;
 	out->sdr_unsafe = false;
+	out->sdr_link_unsafe = false;
 	out->has_bootstrap = false;
 
 	ret = iterator_begin(handle, &outer_it, false);
@@ -851,6 +853,13 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 		record_color_entry(out, color_scores, &cmode, limits,
 				   limits_known, downstream_420);
 
+		if (cmode.eotf == DCP_EOTF_SDR_GAMMA) {
+			sdr_seen = true;
+			if (!limits_known ||
+			    !timing_color_contains(&limits->unsafe, cmode.id))
+				sdr_safe_seen = true;
+		}
+
 		if (limits_known)
 			collect_pq_mode(&out->pq, &best_pq_rank, &cmode, limits,
 					handle->pq_dsc, downstream_420);
@@ -926,6 +935,12 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 		}
 		fill_color_mode(&out->best, &cmode);
 	}
+
+	/*
+	 * The external SDR path never takes an unsafe element: a timing with
+	 * only those has no colour mode there and is dropped already.
+	 */
+	out->sdr_link_unsafe = !external_sdr && sdr_seen && !sdr_safe_seen;
 
 	/*
 	 * Timings above HDMI 1.4's 340 MHz clock behind DP-to-HDMI 2.0 bridges
@@ -1733,6 +1748,21 @@ int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
 	*height_mm = 10 * height_cm;
 
 	return 0;
+}
+
+/*
+ * The backlight range of parse_display_attributes() (16.16 cd/m², 0 when not
+ * reported) in whole nits, rounded inwards. None without control of the
+ * backlight, or without a range of at least one whole nit above zero.
+ */
+struct dcp_display_backlight dcp_display_backlight_nits(bool backlight_control,
+							u32 bl_min, u32 bl_max)
+{
+	u32 min = ((u64)bl_min + 0xffff) >> 16, max = bl_max >> 16;
+
+	if (!backlight_control || !min || min >= max)
+		return (struct dcp_display_backlight){};
+	return (struct dcp_display_backlight){ .min_nits = min, .max_nits = max };
 }
 
 /* Metadata strings must fit an EDID text descriptor without hidden suffixes. */

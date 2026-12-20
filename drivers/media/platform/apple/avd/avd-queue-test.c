@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
+#include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/unaligned.h>
 
@@ -249,6 +250,100 @@ static void avd_open_submit_needs_fifo(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, avd->compat_active);
 }
 
+static unsigned int avd_test_compat_submits;
+
+static void avd_test_compat_submit(struct avd_ctx *ctx)
+{
+	avd_test_compat_submits++;
+}
+
+static void avd_open_drain_clears_compat_ctx(struct kunit *test)
+{
+	static const struct avd_backend_ops backend = { .name = "test" };
+	static const struct avd_coded_fmt_ops codec_ops = {
+		.submit = avd_test_compat_submit,
+	};
+	static const struct avd_coded_fmt_desc desc = {
+		.ops = &codec_ops,
+	};
+	struct avd_dev *avd;
+	struct avd_ctx *ctx_a, *ctx_b;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	ctx_a = kunit_kzalloc(test, sizeof(*ctx_a), GFP_KERNEL);
+	ctx_b = kunit_kzalloc(test, sizeof(*ctx_b), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	KUNIT_ASSERT_NOT_NULL(test, ctx_a);
+	KUNIT_ASSERT_NOT_NULL(test, ctx_b);
+
+	avd->dev = kunit_device_register(test, "avd-drain-compat");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, avd->dev);
+	avd_pm_init(avd, &backend, NULL);
+	KUNIT_ASSERT_EQ(test, avd_queue_init(avd), 0);
+
+	ctx_a->dev = avd;
+	ctx_a->coded_fmt_desc = &desc;
+	ctx_b->dev = avd;
+	ctx_b->coded_fmt_desc = &desc;
+	avd->compat_ctx = ctx_a;
+	avd_test_compat_submits = 0;
+
+	/* Draining an unrelated context leaves the active compat_ctx intact. */
+	avd_queue_drain(ctx_b);
+	KUNIT_EXPECT_PTR_EQ(test, avd->compat_ctx, ctx_a);
+
+	/* Draining ctx_a (as in STREAMOFF) must clear compat_ctx before priv/inst free. */
+	avd_queue_drain(ctx_a);
+	KUNIT_EXPECT_NULL(test, avd->compat_ctx);
+
+	/* A late VP DONE IRQ after drain must not invoke ops->submit on ctx_a. */
+	KUNIT_EXPECT_EQ(test, avd_open_complete(avd, 0x100), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, avd_test_compat_submits, 0U);
+
+	avd_queue_cleanup(avd);
+}
+
+static void avd_open_reset_clears_compat_ctx(struct kunit *test)
+{
+	static const struct avd_backend_ops backend = { .name = "test" };
+	static const struct avd_coded_fmt_ops codec_ops = {
+		.submit = avd_test_compat_submit,
+	};
+	static const struct avd_coded_fmt_desc desc = {
+		.ops = &codec_ops,
+	};
+	struct avd_dev *avd;
+	struct avd_ctx *ctx;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	avd->dev = kunit_device_register(test, "avd-reset-compat");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, avd->dev);
+	avd_pm_init(avd, &backend, NULL);
+	KUNIT_ASSERT_EQ(test, avd_queue_init(avd), 0);
+
+	ctx->dev = avd;
+	ctx->coded_fmt_desc = &desc;
+	avd->compat_active = &avd->frames[0];
+	avd->compat_pp_kicked = true;
+	avd->compat_ctx = ctx;
+	avd->faulted = true;
+	avd->inflight = 1;
+	avd_test_compat_submits = 0;
+
+	/* Cleanup with inflight work exercises avd_reset_queue() without HW I/O. */
+	avd_queue_cleanup(avd);
+	KUNIT_EXPECT_NULL(test, avd->compat_active);
+	KUNIT_EXPECT_FALSE(test, avd->compat_pp_kicked);
+	KUNIT_EXPECT_NULL(test, avd->compat_ctx);
+
+	KUNIT_EXPECT_EQ(test, avd_open_complete(avd, 0x100), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, avd_test_compat_submits, 0U);
+}
+
 static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_slots_and_tags),
 	KUNIT_CASE(avd_retirement_order),
@@ -258,6 +353,8 @@ static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_dispatch_reservation),
 	KUNIT_CASE(avd_submit_order),
 	KUNIT_CASE(avd_open_submit_needs_fifo),
+	KUNIT_CASE(avd_open_drain_clears_compat_ctx),
+	KUNIT_CASE(avd_open_reset_clears_compat_ctx),
 	{}
 };
 

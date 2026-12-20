@@ -18,7 +18,9 @@
 #include <linux/bits.h>
 #include <linux/err.h>
 #include <linux/kconfig.h>
+#include <linux/kref.h>
 #include <linux/types.h>
+#include <uapi/linux/capture_privacy.h>
 
 struct device;
 struct fwnode_handle;
@@ -49,13 +51,49 @@ enum capture_privacy_cover {
 };
 
 /*
- * How the indicator looks: its style, and where the desktop would like the
- * dot (points relative to the provider's default place). The provider clamps
- * the position to its own bounds; it never hides or lowers the indicator.
+ * Immutable, reference-counted validated custom sprite (straight ARGB8888).
+ * Created and validated by the capture privacy core before publication.
+ */
+struct capture_privacy_sprite {
+	struct kref ref;
+	u16 width, height;
+	u16 vis_x, vis_y, vis_w, vis_h;
+	u32 solid_pixels;
+	bool has_internal_contrast;
+	bool has_chromatic_vis;
+	u32 pixel_count;
+	u32 pixels[] __counted_by(pixel_count);
+};
+
+/*
+ * Immutable, reference-counted validated v3 indicator theme. Providers may
+ * retain a reference with capture_privacy_theme_get() and must drop it with
+ * capture_privacy_theme_put() outside spinlocks.
+ */
+struct capture_privacy_theme {
+	struct kref ref;
+	u64 seq;
+	u32 style;
+	u32 placement;
+	u32 pos_x, pos_y;
+	u32 dot_size_pt;
+	u32 camera_rgb;
+	u32 mic_rgb;
+	u32 mic_raw_rgb;
+	struct capture_privacy_sprite *sprites[CAPTURE_PRIVACY_SLOT_MAX];
+};
+
+/*
+ * How the indicator looks: its style, where the desktop would like the dot
+ * (points relative to the provider's default place), and an optional validated
+ * v3 theme (NULL for built-in default). The provider clamps the v2 hint and
+ * enforces all v3 visibility/bounds invariants, falling back to the built-in
+ * default if a geometry or colour-stage change invalidates @theme.
  */
 struct capture_privacy_look {
 	enum capture_privacy_style style;
 	s16 dx_pt, dy_pt;
+	struct capture_privacy_theme *theme;
 };
 
 struct capture_privacy_provider;
@@ -77,6 +115,21 @@ struct capture_privacy_provider_ops {
 		    const struct capture_privacy_look *look);
 	/* Optional: whether another display the user can see is lit. */
 	bool (*other_output_lit)(struct capture_privacy_provider *p);
+	/*
+	 * Optional: validate a proposed v3 theme/look against this display's
+	 * active scanout geometry, cutout/corner clearance, pixel density floor,
+	 * and active colour stages before committing it. Called with cp_lock
+	 * and panel->ctl held. Returns 0 if valid or a negative error.
+	 */
+	int (*validate_look)(struct capture_privacy_provider *p,
+			     const struct capture_privacy_look *look);
+	/*
+	 * Optional: report this display's scanout width, height (native pixels)
+	 * and scale (native pixels per point) for GET_CAPS. Called with cp_lock
+	 * and panel->ctl held.
+	 */
+	void (*get_geometry)(struct capture_privacy_provider *p,
+			     u32 *width, u32 *height, u32 *scale);
 };
 
 /* The provider reports every completed present carrying the indicator. */
@@ -137,6 +190,9 @@ bool capture_privacy_kernel_covers(struct fwnode_handle *panel);
 bool capture_privacy_enforced(void);
 bool capture_privacy_claims(struct fwnode_handle *panel, enum capture_privacy_kind kind);
 bool capture_privacy_camera_gated(bool hw_light);
+struct capture_privacy_theme *
+capture_privacy_theme_get(struct capture_privacy_theme *theme);
+void capture_privacy_theme_put(struct capture_privacy_theme *theme);
 #else
 static inline int capture_privacy_provider_register(struct capture_privacy_provider *p)
 {
@@ -186,6 +242,14 @@ static inline bool capture_privacy_camera_gated(bool hw_light)
 {
 	return !hw_light;
 }
+
+static inline struct capture_privacy_theme *
+capture_privacy_theme_get(struct capture_privacy_theme *theme)
+{
+	return theme;
+}
+
+static inline void capture_privacy_theme_put(struct capture_privacy_theme *theme) {}
 #endif
 
 #endif /* _LINUX_CAPTURE_PRIVACY_H */
