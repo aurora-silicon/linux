@@ -35,7 +35,9 @@ REVISION=${KBUILD_BUILD_VERSION:-$(git -C "$S" log -1 --format=%ct HEAD)}
 export KBUILD_BUILD_VERSION=$REVISION
 
 make_compiler=()
-if [[ -n "${KBUILD_CC:-}" ]]; then make_compiler=("CC=$KBUILD_CC"); fi
+if [[ -n "${KBUILD_CC:-}" ]]; then make_compiler+=("CC=$KBUILD_CC"); fi
+if [[ -n "${KBUILD_HOSTCC:-}" ]]; then make_compiler+=("HOSTCC=$KBUILD_HOSTCC"); fi
+if [[ -n "${KBUILD_HOSTCXX:-}" ]]; then make_compiler+=("HOSTCXX=$KBUILD_HOSTCXX"); fi
 mk() { make -C "$S" O="$O" LOCALVERSION="$LV" -j"$JOBS" "${make_compiler[@]}" "$@"; }
 
 mkdir -p "$O" "$D"

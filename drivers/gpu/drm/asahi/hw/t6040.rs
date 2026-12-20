@@ -57,7 +57,8 @@ const BASE: Config = Config {
     perf: Some(&PERF),
     opps: OPPS,
     // The no-map tables are needed until the boot loader adds the UAT ranges to /memory. The
-    // rest is the policy the M4 Pro has run with; none of it was tested otherwise.
+    // rest is the policy the M4 Pro has run with; none of it was tested otherwise, except the
+    // shared pool window split.
     uat_quirks: UatQuirks {
         reserved_tables: true,
         clean_tables: true,
@@ -66,7 +67,7 @@ const BASE: Config = Config {
         handoff_slot: 0xffff_ffff,
         handoff_unk2: 0,
         native_gpu_permissions: true,
-        narrow_pool_window: true,
+        narrow_pool_window: false,
     },
     region_c: Some(&REGION_C),
     chip: None,

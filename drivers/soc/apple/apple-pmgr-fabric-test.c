@@ -67,6 +67,7 @@ static void pf_gpu_reset(void)
 	apple_pmgr_gpu.busy_ns = 0;
 	apple_pmgr_gpu.sleeping = false;
 	apple_pmgr_gpu.wake = NULL;
+	apple_pmgr_gpu.owner = NULL;
 	spin_unlock_irqrestore(&apple_pmgr_gpu.lock, flags);
 }
 
@@ -153,7 +154,8 @@ static void pf_test_exit(struct kunit *test)
 	}
 	scoped_guard(mutex, &f->misc.lock) {
 		f->misc.sleeping = true;
-		apple_pmgr_gpu_sleep_set(NULL, false);
+		f->misc.gpu_sleeping = false;
+		apple_pmgr_gpu_owner_clear();
 	}
 	cancel_delayed_work_sync(&f->misc.idle_work);
 	cancel_delayed_work_sync(&f->misc.idle_work_prompt);
@@ -1889,6 +1891,91 @@ destroy:
 	return ret;
 }
 
+/*
+ * GPU busy admission must stay open through .prepare (while GPU drivers pause
+ * and drain in-flight jobs after freeze_processes()), reject with -EAGAIN across
+ * .suspend/.freeze/.poweroff .. .resume/.thaw/.restore, and re-open at .resume
+ * (including synchronous rail confirmation) before .complete runs regardless of
+ * dpm_list order.
+ */
+static void pf_gpu_sleep_dpm_order_test(struct kunit *test)
+{
+	struct pf_test *f = test->priv;
+	struct apple_pmgr_misc *misc = &f->misc;
+	void *disp_buf = kunit_kzalloc(test, sizeof(u32), GFP_KERNEL);
+	void __iomem *disp;
+
+	KUNIT_ASSERT_NOT_NULL(test, disp_buf);
+	disp = (__force void __iomem *)disp_buf;
+	writel(0x00000233, disp);
+	pf_step_cnt = 0;
+	pf_step_inject_busy = false;
+	pf_step_inject_bad_desired = false;
+	kunit_activate_static_stub(test, apple_pmgr_perf_step, pf_fake_perf_step);
+	misc->single_step = true;
+	misc->devices[DEV_FABRIC].active_state = 4;
+	misc->devices[DEV_FABRIC].suspend_state = 1;
+	misc->devices[DEV_DCS].active_state = 6;
+	misc->devices[DEV_DCS].suspend_state = 6;
+	misc->devices[DEV_DISP].base = disp;
+	misc->devices[DEV_DISP].active_state = 3;
+	misc->devices[DEV_DISP].suspend_state = 2;
+	misc->fabric_now = 1;
+	misc->dcs_now = 6;
+	misc->disp_now = 3;
+	writel(0x00000411, f->fabric);
+	writel(0x00000666, f->dcs);
+	pf_publish(f);
+	WRITE_ONCE(idle_fabric_pstate, 1);
+
+	/* .prepare raises rails and parks the governor, but keeps GPU admission open. */
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_prepare(misc->dev), 0);
+	KUNIT_EXPECT_TRUE(test, misc->sleeping);
+	KUNIT_EXPECT_FALSE(test, misc->gpu_sleeping);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 1U);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work_prompt));
+	apple_pmgr_gpu_busy_put();
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 0U);
+
+	/* .suspend (after all .prepare callbacks) closes GPU admission. */
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_suspend(misc->dev), 0);
+	KUNIT_EXPECT_TRUE(test, misc->gpu_sleeping);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 0U);
+
+	/*
+	 * .resume (before any .complete callback) re-opens GPU admission and
+	 * confirms unsettled rails even before .complete restarts the governor.
+	 */
+	writel(0x00000222, disp);
+	misc->disp_now = U32_MAX;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_resume(misc->dev), 0);
+	KUNIT_EXPECT_TRUE(test, misc->sleeping);
+	KUNIT_EXPECT_FALSE(test, misc->gpu_sleeping);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
+	KUNIT_EXPECT_EQ(test, misc->disp_now, 3U);
+	KUNIT_EXPECT_EQ(test, readl(disp), 0x00000233U);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work_prompt));
+	apple_pmgr_gpu_busy_put();
+
+	/* .complete clears misc->sleeping and restarts the governor. */
+	apple_pmgr_misc_complete(misc->dev);
+	KUNIT_EXPECT_FALSE(test, misc->sleeping);
+	KUNIT_EXPECT_FALSE(test, misc->gpu_sleeping);
+	cancel_delayed_work_sync(&misc->idle_work);
+	cancel_delayed_work_sync(&misc->idle_work_prompt);
+
+#ifdef CONFIG_PM_SLEEP
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_misc_pm_ops.suspend, &apple_pmgr_misc_suspend);
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_misc_pm_ops.resume, &apple_pmgr_misc_resume);
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_misc_pm_ops.freeze, &apple_pmgr_misc_suspend);
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_misc_pm_ops.thaw, &apple_pmgr_misc_resume);
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_misc_pm_ops.poweroff, &apple_pmgr_misc_suspend);
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_misc_pm_ops.restore, &apple_pmgr_misc_resume);
+#endif
+}
+
 static struct kunit_case apple_pmgr_fabric_test_cases[] = {
 	KUNIT_CASE(pf_suspend_resume_test),
 	KUNIT_CASE(pf_suspend_absent_control_test),
@@ -1920,6 +2007,7 @@ static struct kunit_case apple_pmgr_fabric_test_cases[] = {
 	KUNIT_CASE(pf_dt_voters_missing_test),
 	KUNIT_CASE(pf_dt_voters_duplicate_test),
 	KUNIT_CASE(pf_dt_pmp_unbound_test),
+	KUNIT_CASE(pf_gpu_sleep_dpm_order_test),
 	{}
 };
 

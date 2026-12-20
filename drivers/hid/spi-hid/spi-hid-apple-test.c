@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Fault injection for the Apple SPI HID command/response path. */
 #include <kunit/device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 
 static const u8 spihid_test_dimensions[] = {
@@ -17,6 +18,15 @@ struct spihid_test {
 	unsigned int corrupt_replies;
 	int spi_error;
 	bool stale_first;
+	bool answer_probe;
+	bool in_irq;
+	unsigned int reg_calls;
+	u8 reg_devices[SPIHID_MAX_DEVICES];
+	int reg_fail_device;
+	int reg_fail_err;
+	bool reg_saw_irq_context;
+	bool reg_tp_get_report;
+	int reg_tp_get_report_ret;
 };
 
 static void spihid_test_reply(struct spihid_test *ctx, u8 device, u8 id, u8 report, bool corrupt)
@@ -44,6 +54,109 @@ static void spihid_test_reply(struct spihid_test *ctx, u8 device, u8 id, u8 repo
 	spihid_process_read(spihid);
 }
 
+static void spihid_test_send_response(struct spihid_test *ctx, u8 device,
+				      u8 unk0, u8 unk1, u8 unk2, u8 id,
+				      const u8 *payload, size_t len)
+{
+	struct spihid_apple *spihid = ctx->spihid;
+	struct spihid_transfer_packet *pkt = (void *)spihid->rx_buf;
+	struct spihid_msg_hdr *hdr = (void *)pkt->data;
+
+	memset(pkt, 0, sizeof(*pkt));
+	pkt->flags = SPIHID_WRITE_PACKET;
+	pkt->device = device;
+	pkt->length = cpu_to_le16(sizeof(*hdr) + len + sizeof(__le16));
+	hdr->unknown0 = unk0;
+	hdr->unknown1 = unk1;
+	hdr->unknown2 = unk2;
+	hdr->id = id;
+	hdr->length = cpu_to_le16(len);
+	memcpy(pkt->data + sizeof(*hdr), payload, len);
+	put_unaligned_le16(crc16(0, pkt->data, sizeof(*hdr) + len),
+			   pkt->data + sizeof(*hdr) + len);
+	pkt->crc16 = cpu_to_le16(crc16(0, (u8 *)pkt,
+				       offsetof(struct spihid_transfer_packet, crc16)));
+	ctx->in_irq = true;
+	spihid_process_read(spihid);
+	ctx->in_irq = false;
+}
+
+static void spihid_test_answer_probe_req(struct spihid_test *ctx,
+					 const struct spihid_msg_hdr *hdr)
+{
+	static const u8 report_desc[16] = {
+		0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01,
+		0xa1, 0x00, 0x05, 0x09, 0x19, 0x01, 0xc0, 0xc0,
+	};
+
+	switch (hdr->unknown1) {
+	case 0x01: {
+		static const char vendor[] = "Apple Inc.";
+		static const char product[] = "Apple Internal Keyboard / Trackpad";
+		static const char serial[] = "TEST0001";
+		struct spihid_device_info *info;
+		u8 payload[128] = {};
+		u16 off = sizeof(*info);
+
+		info = (struct spihid_device_info *)payload;
+		info->num_devices = cpu_to_le16(4);
+		info->vendor_id = cpu_to_le16(0x05ac);
+		info->product_id = cpu_to_le16(0x0281);
+		info->version_number = cpu_to_le16(0x0100);
+		info->vendor_str[0] = cpu_to_le16(off);
+		info->vendor_str[1] = cpu_to_le16(strlen(vendor));
+		memcpy(payload + off, vendor, strlen(vendor));
+		off += strlen(vendor);
+		info->product_str[0] = cpu_to_le16(off);
+		info->product_str[1] = cpu_to_le16(strlen(product));
+		memcpy(payload + off, product, strlen(product));
+		off += strlen(product);
+		info->serial_str[0] = cpu_to_le16(off);
+		info->serial_str[1] = cpu_to_le16(strlen(serial));
+		memcpy(payload + off, serial, strlen(serial));
+		off += strlen(serial);
+		spihid_test_send_response(ctx, SPIHID_DEVICE_ID_MNGT, 0x20,
+					  0x01, SPIHID_DEVICE_ID_INFO, hdr->id,
+					  payload, off);
+		break;
+	}
+	case 0x02: {
+		static const char * const names[SPIHID_MAX_DEVICES] = {
+			"Mngt", "Keyboard", "Trackpad", "Actuator"
+		};
+		struct spihid_iface_info *info;
+		u8 payload[64] = {};
+		u16 off = sizeof(*info);
+		const char *name;
+		size_t nlen;
+
+		if (hdr->unknown2 >= SPIHID_MAX_DEVICES)
+			break;
+		name = names[hdr->unknown2];
+		nlen = strlen(name);
+		info = (struct spihid_iface_info *)payload;
+		info->interface_num = hdr->unknown2;
+		info->max_input_report_len = cpu_to_le16(64);
+		info->max_output_report_len = cpu_to_le16(64);
+		info->max_control_report_len = cpu_to_le16(64);
+		info->name_offset = cpu_to_le16(off);
+		info->name_length = cpu_to_le16(nlen);
+		memcpy(payload + off, name, nlen);
+		spihid_test_send_response(ctx, SPIHID_DEVICE_ID_MNGT, 0x20,
+					  0x02, hdr->unknown2, hdr->id,
+					  payload, off + nlen);
+		break;
+	}
+	case 0x10:
+		spihid_test_send_response(ctx, SPIHID_DEVICE_ID_MNGT, 0x20,
+					  0x10, hdr->unknown2, hdr->id,
+					  report_desc, sizeof(report_desc));
+		break;
+	default:
+		break;
+	}
+}
+
 static int spihid_test_transfer(struct spi_controller *ctlr,
 				struct spi_message *msg)
 {
@@ -66,7 +179,14 @@ static int spihid_test_transfer(struct spi_controller *ctlr,
 	} else {
 		memcpy(spihid->status_buf, spi_hid_apple_status_ok,
 		       sizeof(spi_hid_apple_status_ok));
-		if (hdr->unknown0 == 0x32) {
+		if (hdr->unknown0 == 0x20 && ctx->answer_probe) {
+			spihid_test_answer_probe_req(ctx, hdr);
+		} else if (hdr->unknown0 == 0x32 && !ctx->in_irq) {
+			/*
+			 * Mirror IRQF_ONESHOT: a GET_REPORT sent while the
+			 * threaded IRQ handler is still blocked cannot receive
+			 * its reply packet until the handler returns.
+			 */
 			if (ctx->stale_first) {
 				spihid_test_reply(ctx, SPIHID_DEVICE_ID_KBD,
 						  hdr->id, hdr->unknown1, false);
@@ -872,6 +992,175 @@ static void spihid_test_booted_short_packet(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, woken);
 }
 
+static int spihid_test_register_hid_stub(struct spihid_apple *spihid,
+					 struct spihid_interface *iface,
+					 u8 device)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct spihid_test *ctx = test->priv;
+	struct hid_device *hid;
+
+	if (ctx->in_irq)
+		ctx->reg_saw_irq_context = true;
+	if (ctx->reg_calls < ARRAY_SIZE(ctx->reg_devices))
+		ctx->reg_devices[ctx->reg_calls] = device;
+	ctx->reg_calls++;
+
+	iface->id = device;
+	if (ctx->reg_fail_device == device)
+		return ctx->reg_fail_err;
+
+	if (ctx->reg_tp_get_report && device == SPIHID_DEVICE_ID_TP) {
+		u8 buf[32] = {};
+
+		/*
+		 * Mimic hid-magicmouse -> mousedev_connect() -> magicmouse_open()
+		 * issuing GET_REPORT 0xd9 synchronously inside hid_add_device().
+		 */
+		ctx->reg_tp_get_report_ret = spihid_get_report(spihid, iface,
+							       0xd9, buf,
+							       sizeof(buf));
+		if (ctx->reg_tp_get_report_ret == sizeof(spihid_test_dimensions))
+			KUNIT_EXPECT_MEMEQ(test, buf, spihid_test_dimensions,
+					   sizeof(spihid_test_dimensions));
+	}
+
+	hid = hid_allocate_device();
+	if (IS_ERR(hid))
+		return PTR_ERR(hid);
+	/* Pairs with smp_load_acquire() in spihid_process_input_report(). */
+	smp_store_release(&iface->hid, hid);
+	return 0;
+}
+
+/*
+ * Descriptor arrival in IRQ context only stores the descriptor and wakes
+ * probe; it must not synchronously register the HID device.
+ */
+static void spihid_test_report_desc_defers_hid_registration(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	static const u8 desc[8] = { 0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0xc0, 0x00 };
+	bool woken = false;
+	wait_queue_entry_t wq_entry = {
+		.private = &woken,
+		.func = spihid_test_wake_cb,
+	};
+
+	spihid->tp.hid_desc = kunit_kzalloc(test, SPIHID_DESC_MAX, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, spihid->tp.hid_desc);
+	kunit_activate_static_stub(test, spihid_register_hid_device,
+				   spihid_test_register_hid_stub);
+	add_wait_queue(&spihid->wait, &wq_entry);
+
+	ctx->in_irq = true;
+	KUNIT_EXPECT_TRUE(test,
+			  spihid_process_iface_hid_report_desc(spihid,
+							       SPIHID_DEVICE_ID_TP,
+							       (u8 *)desc,
+							       sizeof(desc)));
+	ctx->in_irq = false;
+
+	remove_wait_queue(&spihid->wait, &wq_entry);
+	KUNIT_EXPECT_TRUE(test, woken);
+	KUNIT_EXPECT_EQ(test, spihid_hid_desc_len(&spihid->tp), sizeof(desc));
+	KUNIT_EXPECT_MEMEQ(test, spihid->tp.hid_desc, desc, sizeof(desc));
+	KUNIT_EXPECT_EQ(test, ctx->reg_calls, 0U);
+	KUNIT_EXPECT_NULL(test, spihid->tp.hid);
+}
+
+/*
+ * Probe registers HID devices after the descriptor loop, outside IRQ context,
+ * so synchronous GET_REPORT 0xd9 during trackpad driver open completes without
+ * IRQF_ONESHOT self-deadlock and all iface->hid pointers are visible on return.
+ */
+static void spihid_test_probe_registers_hid_outside_irq(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *orig = ctx->spihid;
+	struct spi_device *spi = orig->spidev;
+	struct spihid_test_ops *t = spihid_test_ops_init(test, spi);
+	struct spihid_apple *probed;
+	void *group;
+	int ret;
+
+	t->boot = true;
+	ctx->answer_probe = true;
+	ctx->reg_tp_get_report = true;
+	kunit_activate_static_stub(test, spihid_register_hid_device,
+				   spihid_test_register_hid_stub);
+
+	group = devres_open_group(&spi->dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+
+	ret = spihid_apple_core_probe(spi, &t->ops);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	probed = spi_get_drvdata(spi);
+	KUNIT_EXPECT_FALSE(test, ctx->reg_saw_irq_context);
+	KUNIT_EXPECT_EQ(test, ctx->reg_calls, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->reg_devices[0], SPIHID_DEVICE_ID_KBD);
+	KUNIT_EXPECT_EQ(test, ctx->reg_devices[1], SPIHID_DEVICE_ID_TP);
+	KUNIT_EXPECT_EQ(test, ctx->reg_devices[2], SPIHID_DEVICE_ID_AUX);
+	KUNIT_EXPECT_EQ(test, ctx->reg_tp_get_report_ret,
+			(int)sizeof(spihid_test_dimensions));
+	KUNIT_EXPECT_NOT_NULL(test, probed->kbd.hid);
+	KUNIT_EXPECT_NOT_NULL(test, probed->tp.hid);
+	KUNIT_EXPECT_NOT_NULL(test, probed->aux.hid);
+
+	spihid_apple_core_remove(spi);
+	KUNIT_EXPECT_NULL(test, probed->kbd.hid);
+	KUNIT_EXPECT_NULL(test, probed->tp.hid);
+	KUNIT_EXPECT_NULL(test, probed->aux.hid);
+
+	ctx->spihid = orig;
+	spi_set_drvdata(spi, orig);
+	devres_release_group(&spi->dev, group);
+}
+
+/*
+ * A HID registration error during probe rolls back previously registered HID
+ * devices, disables the IRQ, and powers the controller off.
+ */
+static void spihid_test_probe_hid_register_rollback(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *orig = ctx->spihid;
+	struct spi_device *spi = orig->spidev;
+	struct spihid_test_ops *t = spihid_test_ops_init(test, spi);
+	struct spihid_apple *probed;
+	void *group;
+	int ret;
+
+	t->boot = true;
+	ctx->answer_probe = true;
+	ctx->reg_fail_device = SPIHID_DEVICE_ID_TP;
+	ctx->reg_fail_err = -ENOMEM;
+	kunit_activate_static_stub(test, spihid_register_hid_device,
+				   spihid_test_register_hid_stub);
+
+	group = devres_open_group(&spi->dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+
+	ret = spihid_apple_core_probe(spi, &t->ops);
+	probed = spi_get_drvdata(spi);
+
+	KUNIT_EXPECT_EQ(test, ret, -ENOMEM);
+	KUNIT_EXPECT_EQ(test, ctx->reg_calls, 2U);
+	KUNIT_EXPECT_STREQ(test, t->log, "on irq-on irq-off off ");
+	KUNIT_EXPECT_EQ(test, t->irq_enabled, 0);
+	KUNIT_EXPECT_TRUE(test, t->hid_at_irq_off);
+	KUNIT_EXPECT_EQ(test, t->power_at_irq_off, SPIHID_PWR_OFF);
+	KUNIT_EXPECT_NULL(test, probed->kbd.hid);
+	KUNIT_EXPECT_NULL(test, probed->tp.hid);
+	KUNIT_EXPECT_NULL(test, probed->aux.hid);
+
+	ctx->spihid = orig;
+	spi_set_drvdata(spi, orig);
+	devres_release_group(&spi->dev, group);
+}
+
 static struct kunit_case spihid_test_cases[] = {
 	KUNIT_CASE(spihid_test_bad_status),
 	KUNIT_CASE(spihid_test_later_get_bad_status),
@@ -898,6 +1187,9 @@ static struct kunit_case spihid_test_cases[] = {
 	KUNIT_CASE(spihid_test_short_continuation),
 	KUNIT_CASE(spihid_test_tiny_reassembled_rejected),
 	KUNIT_CASE(spihid_test_booted_short_packet),
+	KUNIT_CASE(spihid_test_report_desc_defers_hid_registration),
+	KUNIT_CASE(spihid_test_probe_registers_hid_outside_irq),
+	KUNIT_CASE(spihid_test_probe_hid_register_rollback),
 	{}
 };
 

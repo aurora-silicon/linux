@@ -152,7 +152,8 @@ static int v27_idle_test_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
 			t->bad_wire = true;
 			return -EINVAL;
 		}
-		t->saw_negotiate = true;
+		if (get_unaligned_le32(in) == 138)
+			t->saw_negotiate = true;
 		put_unaligned_le32(0, out);
 	} else if (v27_idle_test_tag_eq(hdr->tag, dcp->v27_methods[dcpep_swap_start].tag)) {
 		struct dcp_swap_start_resp_h17p resp = {
@@ -1687,7 +1688,7 @@ static void v27_ox_wire_present(struct v27_ox_wire *w)
 	struct apple_dcp *dcp = &w->dcp;
 
 	mutex_lock(&dcp->iomfb.lock);
-	iomfb_present_complete_h17p(dcp, true);
+	iomfb_present_complete_h17p(dcp, 0, true);
 	iomfb_enqueue_opaque_x(dcp);
 	mutex_unlock(&dcp->iomfb.lock);
 	schedule_work(&dcp->iomfb.work);
@@ -2508,6 +2509,363 @@ static void v27_panel_edr_poweroff_sdr_no_boost_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp->edr_hm, 0U);
 }
 
+static void v27_idle_cache_disable_prc_gating_test(struct kunit *test)
+{
+	const struct dcp_method_entry *m272 = iomfb_v27_methods("27.2.0");
+	const struct dcp_method_entry *m272_h17p =
+		iomfb_v27_variant_methods("27.2.0", DCP_V27_VARIANT_H17P);
+	const struct dcp_method_entry *m270 = iomfb_v27_methods("27.0.0");
+	const struct dcp_method_entry *m273 = iomfb_v27_methods("27.3.0");
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, m272);
+	KUNIT_ASSERT_NOT_NULL(test, m272_h17p);
+	KUNIT_ASSERT_NOT_NULL(test, m270);
+	KUNIT_ASSERT_NOT_NULL(test, m273);
+
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hw.v27_idle_cache = true;
+	dcp->main_display = true;
+	dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
+	dcp->panel.width_mm = 345;
+	dcp->panel.has_mini_led = true;
+	dcp->v27_methods = m272;
+
+	/* Property id lookup is restricted to builds where 114 is verified. */
+	KUNIT_EXPECT_EQ(test, iomfb_v27_prc_property(m272), 114U);
+	KUNIT_EXPECT_EQ(test, iomfb_v27_prc_property(m272_h17p), 0U);
+	KUNIT_EXPECT_EQ(test, iomfb_v27_prc_property(m270), 0U);
+	KUNIT_EXPECT_EQ(test, iomfb_v27_prc_property(m273), 0U);
+	KUNIT_EXPECT_EQ(test, iomfb_v27_prc_property(NULL), 0U);
+
+	/* Fallback path when no calibration has been uploaded. */
+	KUNIT_EXPECT_TRUE(test, dcp_v27_idle_cache_disable_prc(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_v27_idle_cache_supported(dcp));
+	{
+		u32 prop_id = 0, val = 99;
+
+		KUNIT_EXPECT_TRUE(test,
+				  dcp_v27_prc_poweron_update(dcp, &prop_id, &val));
+		KUNIT_EXPECT_EQ(test, prop_id, 114U);
+		KUNIT_EXPECT_EQ(test, val, 0U);
+	}
+
+	/* Once calibration is uploaded after prior disable, power-on re-enables PRC. */
+	dcp->prc_cal_uploaded = true;
+	dcp->prc_disabled_in_fw = true;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_disable_prc(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_v27_idle_cache_supported(dcp));
+	{
+		u32 prop_id = 0, val = 99;
+
+		KUNIT_EXPECT_TRUE(test,
+				  dcp_v27_prc_poweron_update(dcp, &prop_id, &val));
+		KUNIT_EXPECT_EQ(test, prop_id, 114U);
+		KUNIT_EXPECT_EQ(test, val, 1U);
+	}
+	/* Once PRC is active in firmware, no further power-on A352 is needed. */
+	dcp->prc_disabled_in_fw = false;
+	{
+		u32 prop_id = 0, val = 99;
+
+		KUNIT_EXPECT_FALSE(test,
+				   dcp_v27_prc_poweron_update(dcp, &prop_id, &val));
+	}
+	dcp->prc_cal_uploaded = false;
+
+	dcp->panel.has_mini_led = false;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_disable_prc(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_v27_idle_cache_supported(dcp));
+	dcp->panel.has_mini_led = true;
+
+	dcp->hw.v27_idle_cache = false;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_disable_prc(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_supported(dcp));
+	dcp->hw.v27_idle_cache = true;
+
+	dcp->external = true;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_disable_prc(dcp));
+	dcp->external = false;
+
+	/* Builds without verified PRC property id neither clear it nor claim replay without cal. */
+	dcp->v27_methods = m270;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_disable_prc(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_supported(dcp));
+
+	dcp->v27_methods = m273;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_prc_cal_needed(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_disable_prc(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_supported(dcp));
+	dcp->v27_methods = m272;
+
+	dcp->fw_compat = DCP_FIRMWARE_H17P;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_disable_prc(dcp));
+}
+
+static void v27_prc_write_chunk(u8 *dst, u32 ver_major, u16 temp, u16 dur,
+				u16 bl, u16 pol, u16 skip_flag, u16 seed)
+{
+	u32 words = ver_major == 1 ? 392 : 393;
+	u8 *lut;
+
+	put_unaligned_le32(0x20505243U, dst);
+	put_unaligned_le32(ver_major << 16, dst + 4);
+	put_unaligned_le32(words, dst + 8);
+	if (ver_major == 1) {
+		put_unaligned_le16(temp, dst + 12);
+		put_unaligned_le16(dur, dst + 14);
+		put_unaligned_le16(bl, dst + 16);
+		put_unaligned_le16(pol, dst + 18);
+		lut = dst + 20;
+	} else {
+		put_unaligned_le16(0, dst + 12);
+		put_unaligned_le16(temp, dst + 14);
+		put_unaligned_le16(dur, dst + 16);
+		put_unaligned_le16(bl, dst + 18);
+		put_unaligned_le16(pol, dst + 20);
+		put_unaligned_le16(skip_flag, dst + 22);
+		lut = dst + 24;
+	}
+	for (u32 ch = 0; ch < DCP_PRC_LUT_CHANNELS; ch++) {
+		for (u32 i = 0; i < DCP_PRC_LUT_ENTRIES; i++)
+			put_unaligned_le16(seed + ch * 1000 + i,
+					   lut + (ch * 258 + i) * 2);
+		/* Trailing pad word stripped on wire. */
+		put_unaligned_le16(0xbeef, lut + (ch * 258 + 257) * 2);
+	}
+}
+
+static size_t v27_prc_der_len(u8 *dst, size_t len)
+{
+	if (len < 0x80) {
+		dst[0] = len;
+		return 1;
+	}
+	if (len <= 0xff) {
+		dst[0] = 0x81;
+		dst[1] = len;
+		return 2;
+	}
+	dst[0] = 0x82;
+	dst[1] = len >> 8;
+	dst[2] = len & 0xff;
+	return 3;
+}
+
+static void v27_prc_cal_parse_test(struct kunit *test)
+{
+	const size_t chunk_sz = 393 * 4;
+	const size_t lcda_sz = 12 + 5 * chunk_sz;
+	u8 *lcda, *env;
+	struct dcp_prc_cal *cal = NULL;
+	struct dcp_iomfb_set_block_req *req;
+	size_t off, im4p_len, img4_len;
+
+	lcda = kunit_kzalloc(test, lcda_sz, GFP_KERNEL);
+	req = kunit_kzalloc(test, sizeof(*req), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, lcda);
+	KUNIT_ASSERT_NOT_NULL(test, req);
+
+	put_unaligned_le32(0x4144434cU, lcda);
+	put_unaligned_le32(0x00030000U, lcda + 4);
+	put_unaligned_le32(lcda_sz / 4, lcda + 8);
+	/* Unsorted 2x1x2x1 grid plus one skipped v2 chunk. */
+	v27_prc_write_chunk(lcda + 12 + 0 * chunk_sz, 2, 300, 4, 100, 1, 0, 10);
+	v27_prc_write_chunk(lcda + 12 + 1 * chunk_sz, 2, 200, 2, 100, 1, 0, 20);
+	v27_prc_write_chunk(lcda + 12 + 2 * chunk_sz, 2, 300, 2, 100, 1, 0, 30);
+	v27_prc_write_chunk(lcda + 12 + 3 * chunk_sz, 2, 200, 4, 100, 1, 0, 40);
+	v27_prc_write_chunk(lcda + 12 + 4 * chunk_sz, 2, 999, 9, 100, 1, 1, 50);
+
+	/* Raw LCDA payload. */
+	KUNIT_ASSERT_EQ(test, dcp_prc_cal_parse(lcda, lcda_sz, &cal), 0);
+	KUNIT_ASSERT_NOT_NULL(test, cal);
+	KUNIT_EXPECT_EQ(test, cal->nr_luts, 4U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cal->config.version), 1U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cal->config.temp_cnt), 2U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cal->config.temperatures[0]), 200U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cal->config.temperatures[1]), 300U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cal->config.bl_cnt), 1U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cal->config.backlight_levels[0]), 100U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cal->config.dur_cnt), 2U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cal->config.durations[0]), 2U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cal->config.durations[1]), 4U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cal->config.polarity_cnt), 1U);
+
+	/* First entry is (temp=300->idx 1, dur=4->idx 1, bl=100->idx 0, pol=1). */
+	dcp_prc_cal_fill_config_req(cal, req);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(req->args.block_type),
+			DCP_IOMFB_BLOCK_PRC_CONFIG);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(req->args.param_count), 0U);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(req->data_size), 0x134ULL);
+
+	dcp_prc_cal_fill_lut_req(cal, 0, req);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(req->args.block_type),
+			DCP_IOMFB_BLOCK_PRC_LUTS);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(req->args.param_count), 5U);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(req->args.params[0]), 0ULL);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(req->args.params[1]), 1ULL);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(req->args.params[2]), 1ULL);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(req->args.params[3]), 0ULL);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(req->args.params[4]), 1ULL);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(req->data_size), 0x60cULL);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cal->luts[0].wire.version), 2U);
+	KUNIT_EXPECT_EQ(test, le16_to_cpu(cal->luts[0].wire.lut[0][0]), 10);
+	KUNIT_EXPECT_EQ(test, le16_to_cpu(cal->luts[0].wire.lut[2][256]),
+			10 + 2000 + 256);
+	kvfree(cal);
+	cal = NULL;
+
+	/* IMG4 -> IM4P -> ADCL DER wrapper. */
+	im4p_len = (2 + 4) + (2 + 4) + (2 + 3) + (1 + 3 + lcda_sz);
+	img4_len = (2 + 4) + (1 + 3 + im4p_len);
+	env = kunit_kzalloc(test, 1 + 3 + img4_len, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, env);
+	off = 0;
+	env[off++] = 0x30;
+	off += v27_prc_der_len(env + off, img4_len);
+	memcpy(env + off, "\x16\x04IMG4", 6);
+	off += 6;
+	env[off++] = 0x30;
+	off += v27_prc_der_len(env + off, im4p_len);
+	memcpy(env + off, "\x16\x04" "IM4P" "\x16\x04" "ADCL" "\x16\x03" "1.0", 17);
+	off += 17;
+	env[off++] = 0x04;
+	off += v27_prc_der_len(env + off, lcda_sz);
+	memcpy(env + off, lcda, lcda_sz);
+	off += lcda_sz;
+
+	KUNIT_ASSERT_EQ(test, dcp_prc_cal_parse(env, off, &cal), 0);
+	KUNIT_EXPECT_EQ(test, cal->nr_luts, 4U);
+	kvfree(cal);
+	cal = NULL;
+
+	/* Truncated DER or incomplete grid is rejected cleanly. */
+	KUNIT_EXPECT_LT(test, dcp_prc_cal_parse(env, off - 5, &cal), 0);
+	KUNIT_EXPECT_NULL(test, cal);
+	/* Corrupt chunk 3 into a duplicate of chunk 0 -> rejected. */
+	v27_prc_write_chunk(lcda + 12 + 3 * chunk_sz, 2, 300, 4, 100, 1, 0, 40);
+	KUNIT_EXPECT_LT(test, dcp_prc_cal_parse(lcda, lcda_sz, &cal), 0);
+	KUNIT_EXPECT_NULL(test, cal);
+}
+
+struct v27_prc_upload_ctx {
+	struct apple_dcp dcp;
+	unsigned int calls;
+	u32 reply_status;
+	bool unwind;
+};
+
+static void v27_prc_upload_test_push(struct apple_dcp *dcp,
+				     const struct dcp_method_entry *call,
+				     dcp_callback_t cb, void *cookie)
+{
+	struct v27_prc_upload_ctx *ctx =
+		container_of(dcp, struct v27_prc_upload_ctx, dcp);
+	__le32 reply = cpu_to_le32(ctx->reply_status);
+
+	ctx->calls++;
+	if (cb)
+		cb(dcp, ctx->unwind ? NULL : &reply, cookie);
+}
+
+static void v27_prc_upload_test_exit(void *data)
+{
+	struct v27_prc_upload_ctx *ctx = data;
+
+	iomfb_queue_stop(&ctx->dcp);
+}
+
+static void v27_prc_restart_and_dpms_guard_test(struct kunit *test)
+{
+	struct v27_prc_upload_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct dcp_prc_cal *cal;
+	struct apple_dcp *dcp;
+	struct device *dev;
+	u32 prop_id = 0, val = 99;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dev = drm_kunit_helper_alloc_device(test);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	cal = kunit_kzalloc(test, struct_size(cal, luts, 1), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cal);
+	cal->nr_luts = 1;
+
+	dcp = &ctx->dcp;
+	dcp->dev = dev;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hw.v27_idle_cache = true;
+	dcp->main_display = true;
+	dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
+	dcp->panel.width_mm = 345;
+	dcp->panel.has_mini_led = true;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
+	dcp->prc_cal = cal;
+	mutex_init(&dcp->s2r_prewarm_lock);
+	mutex_init(&dcp->prc_cal_lock);
+	v27_test_queue_init(dcp);
+	dcp->test_push = v27_prc_upload_test_push;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, v27_prc_upload_test_exit, ctx), 0);
+
+	/* Background upload skips with -EAGAIN across DPMS off / sleep / fw-down states. */
+	dcp->v27_dpms_soft_off = true;
+	KUNIT_EXPECT_EQ(test, dcp_v27_upload_prc_cal(dcp), -EAGAIN);
+	dcp->v27_dpms_soft_off = false;
+
+	dcp->dpms_powered_off = true;
+	KUNIT_EXPECT_EQ(test, dcp_v27_upload_prc_cal(dcp), -EAGAIN);
+	dcp->dpms_powered_off = false;
+
+	dcp->s2r_fw_down = true;
+	KUNIT_EXPECT_EQ(test, dcp_v27_upload_prc_cal(dcp), -EAGAIN);
+	dcp->s2r_fw_down = false;
+
+	dcp->v27_dpms_pm_suspend = true;
+	KUNIT_EXPECT_EQ(test, dcp_v27_upload_prc_cal(dcp), -EAGAIN);
+	dcp->v27_dpms_pm_suspend = false;
+
+	dcp->sleep_v27_closed = DCP_V27_TX_PANEL_OPEN;
+	KUNIT_EXPECT_EQ(test, dcp_v27_upload_prc_cal(dcp), -EAGAIN);
+	dcp->sleep_v27_closed = DCP_V27_TX_LIVE;
+	KUNIT_EXPECT_EQ(test, ctx->calls, 0U);
+	KUNIT_EXPECT_FALSE(test, dcp->prc_cal_uploaded);
+
+	/* Failed upload (non-zero status or unwound) keeps prc_cal_uploaded false for retry. */
+	ctx->reply_status = 1;
+	KUNIT_EXPECT_EQ(test, dcp_v27_upload_prc_cal(dcp), -EREMOTEIO);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->prc_cal_uploaded);
+
+	ctx->reply_status = 0;
+	ctx->unwind = true;
+	KUNIT_EXPECT_EQ(test, dcp_v27_upload_prc_cal(dcp), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 2U);
+	KUNIT_EXPECT_FALSE(test, dcp->prc_cal_uploaded);
+
+	/* Retry succeeds once firmware answers 0, sending config + 1 LUT. */
+	ctx->unwind = false;
+	KUNIT_EXPECT_EQ(test, dcp_v27_upload_prc_cal(dcp), 0);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 4U);
+	KUNIT_EXPECT_TRUE(test, dcp->prc_cal_uploaded);
+
+	/* Warm restart clears uploaded + disabled flags so wake must re-upload or disable PRC. */
+	dcp->prc_disabled_in_fw = true;
+	iomfb_v27_prc_restarted(dcp);
+	KUNIT_EXPECT_FALSE(test, dcp->prc_cal_uploaded);
+	KUNIT_EXPECT_FALSE(test, dcp->prc_disabled_in_fw);
+	KUNIT_EXPECT_TRUE(test, dcp_v27_prc_poweron_update(dcp, &prop_id, &val));
+	KUNIT_EXPECT_EQ(test, prop_id, 114U);
+	KUNIT_EXPECT_EQ(test, val, 0U);
+
+	/* Wake-path re-upload succeeds even while sleep_v27_closed == DCP_V27_TX_PANEL_OPEN. */
+	dcp->sleep_v27_closed = DCP_V27_TX_PANEL_OPEN;
+	KUNIT_EXPECT_EQ(test, dcp_v27_upload_prc_cal_locked(dcp, true), 0);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 6U);
+	KUNIT_EXPECT_TRUE(test, dcp->prc_cal_uploaded);
+	KUNIT_EXPECT_FALSE(test, dcp_v27_prc_poweron_update(dcp, &prop_id, &val));
+}
+
 static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_complete_table_admits_test),
 	KUNIT_CASE(v27_unusable_table_refuses_test),
@@ -2550,6 +2908,9 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_panel_edr_hold_until_backlight_test),
 	KUNIT_CASE(v27_panel_edr_s2idle_zero_before_d598_test),
 	KUNIT_CASE(v27_panel_edr_poweroff_sdr_no_boost_test),
+	KUNIT_CASE(v27_idle_cache_disable_prc_gating_test),
+	KUNIT_CASE(v27_prc_cal_parse_test),
+	KUNIT_CASE(v27_prc_restart_and_dpms_guard_test),
 	{}
 };
 

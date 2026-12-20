@@ -103,6 +103,7 @@ static int pci_save_state(struct pci_dev *p)
 static bool centauri_t6050_ipc_fenced(struct centauri_t6050_ipc *p)
 { return !p || p->fenced; }
 static void cancel_delayed_work_sync(int *p) { (void)p; event(STOP_BOOT); }
+static void centauri_t6050_aspm_disable(struct centauri_t6050 *c) { (void)c; }
 static int centauri_t6050_beta_call(struct centauri_t6050_rewake *r, bool release)
 {
     struct centauri_t6050 *c = r->control->dev.data;
@@ -453,6 +454,7 @@ static int centauri_t6050_quiesce(struct centauri_t6050 *c)
     return 0;
 }
 static void centauri_t6050_detach_ipc(struct centauri_t6050_ipc *ipc) { (void)ipc; }
+static void centauri_t6050_leave(struct centauri_t6050 *c) { (void)c; }
 static void apple_centauri_sleep_recovery_needed(struct pci_dev *fn, int ret)
 { (void)fn; (void)ret; requests++; }
 static int centauri_t6050_beta_call(struct centauri_t6050_rewake *rw, bool release)
@@ -607,6 +609,8 @@ static bool apple_pcie_t6050_can_recycle(struct pci_dev *b)
 { (void)b; return can_recycle_val; }
 static int centauri_t6050_quiesce(struct centauri_t6050 *c)
 { (void)c; quiesce_calls++; return 0; }
+static void centauri_t6050_leave(struct centauri_t6050 *c) { (void)c; }
+static void centauri_t6050_aspm_disable(struct centauri_t6050 *c) { (void)c; }
 static void dev_warn(const void *d, const char *f, ...) { (void)d; (void)f; }
 static void dev_info(const void *d, const char *f, ...) { (void)d; (void)f; }
 static void pci_warn(const void *d, const char *f, ...) { (void)d; (void)f; }
