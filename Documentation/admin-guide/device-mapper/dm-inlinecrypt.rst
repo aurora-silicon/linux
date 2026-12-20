@@ -74,6 +74,8 @@ Parameters::
     Number of optional parameters. If there are no optional parameters,
     the optional parameters section can be skipped or #opt_params can be zero.
     Otherwise #opt_params is the number of following arguments.
+    Repeated ``keytype`` or ``sector_size`` options must agree. Conflicting
+    values cause the table load to fail regardless of their order.
 
     An example with four optional parameters::
 

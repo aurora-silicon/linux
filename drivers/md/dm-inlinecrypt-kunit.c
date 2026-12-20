@@ -72,6 +72,36 @@ static void inlinecrypt_feature_count_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ti.num_discard_bios, 1);
 }
 
+static void inlinecrypt_conflicting_options_test(struct kunit *test)
+{
+	static const struct {
+		char *first;
+		char *second;
+		int expected;
+	} cases[] = {
+		{ "keytype:hw-wrapped", "keytype:raw", -EINVAL },
+		{ "keytype:raw", "keytype:hw-wrapped", -EINVAL },
+		{ "sector_size:4096", "sector_size:512", -EINVAL },
+		{ "sector_size:512", "sector_size:4096", -EINVAL },
+		{ "keytype:hw-wrapped", "keytype:hw-wrapped", 0 },
+		{ "sector_size:4096", "sector_size:4096", 0 },
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct inlinecrypt_ctx ctx = {
+			.key_type = BLK_CRYPTO_KEY_TYPE_RAW,
+			.sector_size = SECTOR_SIZE,
+		};
+		struct dm_target ti = { .private = &ctx };
+		char *args[4] = { "3", cases[i].first, cases[i].second, "iv_large_sectors" };
+		int ret = inlinecrypt_ctr_optional(&ti, ARRAY_SIZE(args), args);
+
+		KUNIT_EXPECT_EQ_MSG(test, ret, cases[i].expected, "%s %s",
+				    cases[i].first, cases[i].second);
+	}
+}
+
 #ifdef CONFIG_KEYS
 static void inlinecrypt_logon_lifetime_test(struct kunit *test)
 {
@@ -198,6 +228,7 @@ static struct kunit_case inlinecrypt_test_cases[] = {
 	KUNIT_CASE(inlinecrypt_dun_width_test),
 	KUNIT_CASE(inlinecrypt_last_sector_test),
 	KUNIT_CASE(inlinecrypt_feature_count_test),
+	KUNIT_CASE(inlinecrypt_conflicting_options_test),
 #ifdef CONFIG_KEYS
 	KUNIT_CASE(inlinecrypt_logon_lifetime_test),
 #endif
