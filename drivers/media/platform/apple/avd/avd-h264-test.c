@@ -4,6 +4,7 @@
  * video decoder.
  */
 
+#include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/sizes.h>
 #include <media/v4l2-common.h>
@@ -1628,6 +1629,23 @@ static void avd_frame_mode_framing_test(struct kunit *test)
 			-EINVAL);
 }
 
+static void avd_h264_bank_ownership_test(struct kunit *test)
+{
+	struct avd_h264_kunit_bank_result res;
+	struct device *dev;
+
+	dev = kunit_device_register(test, "avd-h264-bank-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, avd_h264_kunit_bank_ownership(dev, &res), 0);
+	KUNIT_EXPECT_TRUE(test, res.pick_clears_old_dst);
+	KUNIT_EXPECT_TRUE(test, res.done_preserves_live_bank);
+	KUNIT_EXPECT_TRUE(test, res.done_clears_idle_stale);
+	KUNIT_EXPECT_TRUE(test, res.done_retires_owner);
+	KUNIT_EXPECT_TRUE(test, res.abort_checks_owner);
+	KUNIT_EXPECT_TRUE(test, res.run_frame_clears_held_dst);
+	KUNIT_EXPECT_TRUE(test, res.stop_clears_cap_banks);
+}
+
 static struct kunit_case avd_h264_test_cases[] = {
 	KUNIT_CASE(avd_scaling_flat_test),
 	KUNIT_CASE_PARAM(avd_slice_data_test, avd_slice_data_gen_params),
@@ -1647,6 +1665,7 @@ static struct kunit_case avd_h264_test_cases[] = {
 	KUNIT_CASE(avd_slice_hdr_pred_weights_test),
 	KUNIT_CASE(avd_slice_hdr_marking_test),
 	KUNIT_CASE(avd_slice_hdr_real_annexb_test),
+	KUNIT_CASE(avd_h264_bank_ownership_test),
 	{}
 };
 

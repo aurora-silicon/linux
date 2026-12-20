@@ -636,6 +636,15 @@ impl AuroraFile {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RESOURCES);
         }
+        if reg.spec.is_hal400()
+            && crate::hal400::UmaPlan::for_uscs(reg.topo.num_cores_total).is_ok()
+        {
+            args.feat_compat |= u64::from(
+                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_COMPUTE_RESOURCES,
+            ) | u64::from(
+                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH,
+            );
+        }
         if reg.fw.compute_ti_spill_launch() {
             args.feat_compat |= u64::from(
                 uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH,
@@ -848,9 +857,10 @@ impl AuroraFile {
         let vm = file.inner().find_vm(args.vm_id)?;
         let bound_dev: &kernel::device::Device<kernel::device::Bound> = dev.as_ref().as_ref();
         let n = args.num_ops as usize;
+        let total_bytes = n.checked_mul(stride as usize).ok_or(EINVAL)?;
         let mut reader = UserSlice::new(
             kernel::uaccess::UserPtr::from_addr(args.ops_ptr as usize),
-            n * (stride as usize),
+            total_bytes,
         )
         .reader();
 
@@ -859,10 +869,10 @@ impl AuroraFile {
         if n <= STACK_OPS {
             // SAFETY: `drm_aurora_vm_bind_op` is a plain-old-data UAPI struct.
             let mut raw: [uapi::drm_aurora_vm_bind_op; STACK_OPS] = unsafe { core::mem::zeroed() };
-            // SAFETY: `raw` is contiguous POD memory covering `n * stride` bytes (`stride` is
-            // the struct's size).
+            // SAFETY: `raw` is contiguous POD memory covering `total_bytes` (`n * stride`, where
+            // `stride` is the struct's size).
             let bytes = unsafe {
-                core::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u8>(), n * stride as usize)
+                core::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u8>(), total_bytes)
             };
             reader.read_slice(bytes)?;
             let mut ops: [(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>); STACK_OPS] =
@@ -887,15 +897,20 @@ impl AuroraFile {
             return Ok(0);
         }
 
+        // SAFETY: `drm_aurora_vm_bind_op` is a plain-old-data UAPI struct with no implicit padding.
+        let mut raw_ops: KVec<uapi::drm_aurora_vm_bind_op> =
+            KVec::from_elem(unsafe { core::mem::zeroed() }, n, GFP_KERNEL)?;
+        // SAFETY: `raw_ops` is contiguous POD memory covering `total_bytes` (`n * stride`, where
+        // `stride` is the struct's size).
+        let raw_bytes = unsafe {
+            core::slice::from_raw_parts_mut(raw_ops.as_mut_ptr().cast::<u8>(), total_bytes)
+        };
+        reader.read_slice(raw_bytes)?;
+
         let mut ops: KVec<(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)> =
             KVec::with_capacity(n, GFP_KERNEL)?;
         let mut unresident = 0u64;
-        for _ in 0..n {
-            let mut raw = [0u8; core::mem::size_of::<uapi::drm_aurora_vm_bind_op>()];
-            reader.read_slice(&mut raw)?;
-            // SAFETY: `drm_aurora_vm_bind_op` is a UAPI POD struct; all bit patterns are valid.
-            let op: uapi::drm_aurora_vm_bind_op =
-                unsafe { core::ptr::read_unaligned(raw.as_ptr().cast()) };
+        for op in raw_ops {
             let bo_opt = Self::bind_op_bo(file, &vm, &op)?;
             if let Some(ref b) = bo_opt {
                 if b.resident_bytes() == 0 {
@@ -1295,9 +1310,10 @@ impl AuroraFile {
             return Err(EINVAL);
         }
         let sz = core::mem::size_of::<uapi::drm_aurora_sync>();
+        let total_bytes = total.checked_mul(sz).ok_or(EINVAL)?;
         let mut reader = UserSlice::new(
             kernel::uaccess::UserPtr::from_addr(args.syncs_ptr as usize),
-            total * sz,
+            total_bytes,
         )
         .reader();
 
@@ -1305,23 +1321,22 @@ impl AuroraFile {
             // SAFETY: `drm_aurora_sync` is a plain-old-data UAPI struct.
             let mut stack_syncs: [uapi::drm_aurora_sync; STACK_SYNCS] =
                 unsafe { core::mem::zeroed() };
-            // SAFETY: `stack_syncs` is contiguous POD memory covering `total * sz` bytes.
+            // SAFETY: `stack_syncs` is contiguous POD memory covering `total_bytes` (`total * sz`).
             let raw_bytes = unsafe {
-                core::slice::from_raw_parts_mut(stack_syncs.as_mut_ptr().cast::<u8>(), total * sz)
+                core::slice::from_raw_parts_mut(stack_syncs.as_mut_ptr().cast::<u8>(), total_bytes)
             };
             reader.read_slice(raw_bytes)?;
             return run(&stack_syncs[..in_count], &stack_syncs[in_count..total]);
         }
 
-        let mut syncs: KVec<uapi::drm_aurora_sync> = KVec::with_capacity(total, GFP_KERNEL)?;
-        for _ in 0..total {
-            let mut raw = [0u8; core::mem::size_of::<uapi::drm_aurora_sync>()];
-            reader.read_slice(&mut raw)?;
-            // SAFETY: `drm_aurora_sync` is a UAPI POD struct.
-            let s: uapi::drm_aurora_sync =
-                unsafe { core::ptr::read_unaligned(raw.as_ptr().cast()) };
-            syncs.push(s, GFP_KERNEL)?;
-        }
+        // SAFETY: `drm_aurora_sync` is a plain-old-data UAPI struct with no implicit padding.
+        let mut syncs: KVec<uapi::drm_aurora_sync> =
+            KVec::from_elem(unsafe { core::mem::zeroed() }, total, GFP_KERNEL)?;
+        // SAFETY: `syncs` is contiguous POD memory covering `total_bytes` (`total * sz`).
+        let raw_bytes = unsafe {
+            core::slice::from_raw_parts_mut(syncs.as_mut_ptr().cast::<u8>(), total_bytes)
+        };
+        reader.read_slice(raw_bytes)?;
 
         run(&syncs[..in_count], &syncs[in_count..])
     }

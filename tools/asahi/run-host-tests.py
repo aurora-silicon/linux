@@ -378,10 +378,35 @@ ASAHI_TESTS = {
                                    'drop-gem-mmap-unplug-guard',
                                    'eager-mode-config-cleanup',
                                    'drop-ioctl-unplug-guard'), out()),
+    'pci-rebar-bridge-bar-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-bridge-bar-release',
+                                   'drop-active-sibling-guard',
+                                   'drop-driver-name-guard',
+                                   'drop-restore-bridge-win-guard',
+                                   'drop-success-bridge-win-guard',
+                                   'drop-bridge-msix-guard',
+                                   'drop-downstream-msix-guard',
+                                   'drop-bridge-trylock',
+                                   'drop-downstream-trylock',
+                                   'drop-saved-assigned-check',
+                                   'drop-resize-dev-cmd-check',
+                                   'drop-resize-dev-subordinate-walk'), out()),
     'xe-16k-nonposted-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
                                    'emit-pte-page-size', 'query-min-align-4k',
-                                   'drop-xe-nonposted-io', 'drop-xe-fault-migrate'), out()),
+                                   'drop-xe-nonposted-io', 'drop-xe-fault-migrate',
+                                   'drop-xe-prefer-smem', 'drop-xe-fault-rebalance',
+                                   'mutate-bo-flags-cpu-access',
+                                   'scan-placements-can-migrate'), out()),
+    'xe-guc-resubmit-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-pending-ring-head',
+                                   'skip-first-job-preamble',
+                                   'ignore-ring-head-for-preamble',
+                                   'ignore-seqno-for-preamble',
+                                   'drop-idle-ring-head',
+                                   'advance-fresh-idle-preamble',
+                                   'drop-idle-null-lrc-guard',
+                                   'drop-idle-lrc-put'), out()),
     'dcpext26-crossbar-union-tests.py': [([], PASS), (['--drop-native26'], KILL), (['--drop-t8132'], KILL),
                                          (['--drop-on-link'], KILL)],
     'dcpext26-suspend-route-tests.py': [([], PASS), (['--native-parks'], KILL), (['--drop-h17p-park'], KILL)],
@@ -389,6 +414,12 @@ ASAHI_TESTS = {
                                  (['--ignore-nomodeset'], KILL), (['--drop-failed-completion'], KILL),
                                  (['--ignore-external-node'], KILL), (['--drop-board-scope'], KILL)],
     'display-sleep-merge-tests.py': [(out(), PASS)],
+    'xe-unplug-ioctl-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-ioctl-unplug-entry',
+                                   'drop-compat-unplug-entry',
+                                   'drop-ioctl-unplug-race',
+                                   'drop-compat-unplug-race',
+                                   'revert-pm-get-sync'), out()),
     'dual-stream-pairing-tests.py': [(out(), PASS)],
     'dcpext26-slot-unregister-tests.py': [(out(), PASS)],
     'dcpext26-budget-tests.py': [([], PASS)],
@@ -402,6 +433,13 @@ ASAHI_TESTS = {
                                   (['--release-at-prepare'], KILL), (['--keep-after-sleep'], KILL),
                                   (['--keep-on-safe'], KILL), (['--ignore-replug'], KILL)],
     'dcpext26-queue-tests.py': [([], PASS), (['--drop-v27-close'], KILL)],
+    'xe-dg2-hold-ccs-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-ccs-gate',
+                                   'drop-ring-call',
+                                   'wrong-pphwsp-offset',
+                                   'drop-atomic-cs-stall',
+                                   'wrong-sem-compare-val',
+                                   'small-max-job-size'), out()),
     'rtkit-v27-late-tests.py': [(out(), PASS), (out() + ['--consume-committed'], KILL),
                                 (out() + ['--fail-foreign'], KILL)],
     'dcpext26-retrain-tests.py': [([], PASS), (['--negative-control'], KILL)],
@@ -414,6 +452,9 @@ ASAHI_TESTS = {
     'dcpext26-edid-tests.py': [([], PASS)],
     'dcpext26-changeset-tests.py': [([], PASS)],
     'dcpext26-admission-tests.py': [([], PASS)],
+    'xe-migrate-ccs-chunk-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('use-sz-4k', 'drop-ccs-branch',
+                                   'wrong-nonccs-fallback', 'drop-roundup'), out()),
 
     'dcpext26-startup-tests.py': [([], PASS)],
     'iomfb-startup-tests.py': [([], PASS)],
@@ -431,6 +472,10 @@ ASAHI_TESTS = {
     'm3-empty-packet-order-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('early-empty-retire', 'coalesce-past-empty'), out()),
     'm3-packet-completion-tests.py': [(out(), PASS), (out() + ['--mutate'], KILL)],
+    'xe-dgfx-smem-pat-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-dgfx-guard', 'drop-null-guard',
+                                   'drop-vram-guard', 'drop-bo-guard',
+                                   'drop-coh-guard', 'bypass-effective-pat'), out()),
     'm3-recovery-tests.py': [(out(), PASS), (out() + ['--mutate'], KILL)],
     'm3-sleep-steps-tests.py': [(out(), PASS)]
         + mutations('--mutate', (
@@ -446,6 +491,11 @@ ASAHI_TESTS = {
     'm3-batch-select-tests.py': [(out(), PASS),
                                   (out() + ['--mutation', 'unbudgeted'], KILL)],
     'hardware-defaults-tests.py': [([], PASS)],
+    'xe-dgfx-flr-fini-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-present-guard', 'drop-dgfx-flr-policy',
+                                   'allow-igpu-flr-policy', 'allow-vf-flr-policy',
+                                   'drop-bios-flr-disable',
+                                   'flr-registered-after-ggtt'), out()),
     'j613-mtp-s2idle-tests.py': [([], PASS)],
     'legacy-progress-tests.py': [([], PASS)],
     'legacy-probe-compat-tests.py': [([], PASS)]
@@ -484,6 +534,25 @@ ASAHI_TESTS = {
     'mtp-tx-frame-tests.py': [(out(), PASS),
                               (out() + ['--old-transport', '11eccbedc3ed'], PASS)],
     'pmgr-ppt-tests.py': [([], PASS)],
+    'xe-early-guc-tlb-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('uc-fw-smem-instead-of-vram',
+                                   'uc-fw-gsc-vram-instead-of-smem',
+                                   'drop-uc-fw-post-copy-inval',
+                                   'drop-reinit-vram-early-return',
+                                   'drop-lmem-ready-wait',
+                                   'drop-gt-early-mcr-defaults',
+                                   'drop-tlb-fw-guard',
+                                   'drop-tlb-cr-poll',
+                                   'drop-tlb-timeout-warn',
+                                   'drop-uc-init-guc-reset',
+                                   'guc-log-smem-instead-of-vram',
+                                   'guc-ads-smem-instead-of-vram',
+                                   'guc-ct-h2g-smem-instead-of-vram',
+                                   'guc-ct-g2h-vram-instead-of-smem',
+                                   'drop-vf-smem-guard-ct',
+                                   'guc-hwconfig-smem-instead-of-vram',
+                                   'drop-vf-smem-guard-hwconfig',
+                                   'drop-guc-upload-wmb'), out()),
     'queue-priority-tests.py': [([], PASS)],
     # The old revision reports a DART fault that clears before the second latch read as success.
     'ane-tm-transient-fault-tests.py': [([], PASS),
@@ -1517,7 +1586,9 @@ ASAHI_TESTS = {
                                    'wrong-t8152-pme-turn-off-offset',
                                    'wrong-pme-turn-off-offset',
                                    'drop-t8103-s2r-noirq',
-                                   'drop-t8112-s2r-noirq'), []),
+                                   'drop-t8112-s2r-noirq',
+                                   'quiesce-intmskset-only',
+                                   'quiesce-mask-aer-only'), []),
     'pciec-policy-tests.py': [(out(), PASS)],
     'pmgr-bus-tests.py': [([], PASS)],
     'sep-suspend-errors-tests.py': [(out(), PASS)]
@@ -1657,6 +1728,9 @@ ASAHI_TESTS = {
                                    'encrypted-extent', 'compressed', 'hole', 'gap', 'no-size-limit',
                                    'no-binding', 'first-calibration', 'no-pairing', 'trust-bytes',
                                    'trust-name', 'no-reseal', 'standalone-fscl'), out()),
+    'xe-egpu-16k-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('remapped-align-page-size', 'mem-pool-short-alloc',
+                                   'drop-dumb-nonposted-sys', 'dg2-force-probe-always'), out()),
     'bar-safe-tests.py': [(out('--output'), PASS)],
 }
 

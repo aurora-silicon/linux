@@ -379,8 +379,6 @@ shim_pass!(
     fn rt_worker_alloc => aurora_shim_rt_worker_alloc() -> *mut RtWorkerCtx;
     fn work_flush => aurora_shim_work_flush(work_ctx: *mut WorkCtx);
     fn work_enable => aurora_shim_work_enable(work_ctx: *mut WorkCtx);
-    fn dsb_sy => aurora_shim_dsb_sy();
-    fn dsb_ld => aurora_shim_dsb_ld();
     fn fence_is_signaled => aurora_shim_fence_is_signaled(
         fence: *mut bindings::dma_fence,
     ) -> bool;
@@ -428,6 +426,63 @@ shim_pass!(
         dev: *mut bindings::device,
     );
 );
+
+#[cfg(not(target_arch = "aarch64"))]
+extern "C" {
+    fn aurora_shim_dsb_sy();
+    fn aurora_shim_dsb_ld();
+}
+
+/// Full-system data synchronization barrier (`dsb sy` on aarch64; C shim `smp_mb()` fallback).
+/// Always full-system (never `ish`) because ASC/AGX observe Normal-NC/WC rings outside ISH.
+#[inline(always)]
+pub(crate) fn dsb_sy() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: architectural full-system barrier; default asm options act as a compiler memory
+    // barrier (matching `asm volatile("dsb sy" ::: "memory")`).
+    unsafe {
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    // SAFETY: C shim full memory barrier fallback on non-aarch64 hosts.
+    unsafe {
+        aurora_shim_dsb_sy();
+    }
+}
+
+/// Full-system store synchronization barrier (`dsb st` on aarch64; C shim `smp_mb()` fallback).
+/// Always full-system (never `ishst`) because ASC/AGX observe Normal-NC/WC rings outside ISH.
+#[inline(always)]
+pub(crate) fn dsb_st() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: architectural full-system store barrier; default asm options act as a compiler
+    // memory barrier.
+    unsafe {
+        core::arch::asm!("dsb st", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    // SAFETY: C shim full memory barrier fallback on non-aarch64 hosts.
+    unsafe {
+        aurora_shim_dsb_sy();
+    }
+}
+
+/// Full-system load synchronization barrier (`dsb ld` on aarch64; C shim `smp_rmb()` fallback).
+#[inline(always)]
+pub(crate) fn dsb_ld() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: architectural full-system load barrier; default asm options act as a compiler
+    // memory barrier.
+    unsafe {
+        core::arch::asm!("dsb ld", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    // SAFETY: C shim read memory barrier fallback on non-aarch64 hosts.
+    unsafe {
+        aurora_shim_dsb_ld();
+    }
+}
+
 shim_result!(
     fn mbox_check_lifecycle => aurora_shim_mbox_check_lifecycle(
         dev: *mut bindings::device, idx: i32,

@@ -135,9 +135,18 @@ pub(crate) const PTE_GPU_FW_SHARED_RW: u64 = PTE_VALID
     | PTE_PXN
     | PTE_UXN
     | PTE_GPU_ACCESS;
-/// Per-ASID FW+GPU RW mapping in user TTB0 (matches `drm/asahi` `PROT_GPU_FW_PRIV_RW`,
-/// required for Tier 3 `tpc_buf` which firmware writes while remaining ASID-scoped via `PTE_NG`).
-pub(crate) const PTE_GPU_FW_USER_RW: u64 = PTE_GPU_FW_SHARED_RW | PTE_NG;
+pub(crate) const PTE_GPU_FW_CACHED_RW: u64 = PTE_VALID
+    | PTE_PAGE
+    | PTE_AP_FW_GPU
+    | PTE_ATTR_CACHED
+    | PTE_AF
+    | PTE_PXN
+    | PTE_UXN
+    | PTE_GPU_ACCESS;
+/// Per-ASID FW+GPU RW cached mapping in user TTB0 (matches `drm/asahi` `PROT_GPU_FW_PRIV_RW`,
+/// required for Tier 3 `tpc_buf` which firmware and the hardware tiler access while remaining
+/// ASID-scoped via `PTE_NG`).
+pub(crate) const PTE_GPU_FW_USER_RW: u64 = PTE_GPU_FW_CACHED_RW | PTE_NG;
 pub(crate) const PTE_GPU_CACHED_RW: u64 = PTE_VALID
     | PTE_PAGE
     | PTE_AP_GPU
