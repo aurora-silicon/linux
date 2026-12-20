@@ -11401,7 +11401,7 @@ impl Firmware {
         if let Some(ctx) = ctx { shim::clpc_quiesce(ctx.raw()); }
         if self.spec.is_tier3() {
             shim::work_disable(load_ptr(&self.tier3_event_work));
-            shim::delayed_work_cancel(load_ptr(&self.tier3_recheck_work));
+            shim::hrtimer_cancel(load_ptr(&self.tier3_recheck_timer));
             shim::work_disable(load_ptr(&self.feed_work));
             let _ = shim::feed_qos_apply(load_ptr(&self.feed_qos), false);
         } else if !self.spec.is_classic() {
