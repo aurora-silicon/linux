@@ -13293,6 +13293,30 @@ mod tests {
     }
 
     #[test]
+    fn test_tier3_render_needs_fs_barrier() {
+        /* Independent renders (frag_prior_render == 0) never emit a prior-FS barrier. */
+        checks!(
+            !v27_2_rt::tier3_render_needs_fs_barrier(0, 0, None),
+            !v27_2_rt::tier3_render_needs_fs_barrier(0, 1, Some(0x100)),
+            !v27_2_rt::tier3_render_needs_fs_barrier(0, 2, Some(0x200))
+        );
+        /* Dependent renders require an in-flight prior render with a recorded stamp (including 0 on wrap). */
+        checks!(
+            !v27_2_rt::tier3_render_needs_fs_barrier(1, 0, None),
+            !v27_2_rt::tier3_render_needs_fs_barrier(1, 0, Some(0x100)),
+            !v27_2_rt::tier3_render_needs_fs_barrier(1, 1, None),
+            v27_2_rt::tier3_render_needs_fs_barrier(1, 1, Some(0)),
+            v27_2_rt::tier3_render_needs_fs_barrier(1, 1, Some(0x100)),
+            v27_2_rt::tier3_render_needs_fs_barrier(3, 2, Some(0x200))
+        );
+        checks!(
+            v27_2_render::FS_BARRIER_AT >= v27_2_render::OWN_BARRIER_AT + v27_2_render::OWN_BARRIER_SIZE,
+            v27_2_render::FS_BARRIER_AT + v27_2_render::OWN_BARRIER_SIZE
+                <= v27_2_abi::COMMAND_STRIDE
+        );
+    }
+
+    #[test]
     fn test_tier3_render_shares_compute_priority_group() {
         /* Render (TA/FS) and compute must share normal priority group 2 so
          * sustained render queues do not starve concurrent compute queues. */

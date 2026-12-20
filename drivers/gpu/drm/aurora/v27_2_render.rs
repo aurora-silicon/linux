@@ -31,7 +31,10 @@ pub(crate) const FRAGMENT_JOB_PARAMETERS3: usize = 0x4b8;
 /// Sub-allocations inside a render command slot buffer.
 pub(crate) const INITBUF_AT: usize = 0xf00;
 pub(crate) const OWN_BARRIER_AT: usize = 0xf40;
+pub(crate) const FS_BARRIER_AT: usize = 0xf80;
 pub(crate) const OWN_BARRIER_SIZE: usize = 0x40;
+
+const _: () = assert!(FS_BARRIER_AT + OWN_BARRIER_SIZE <= abi::COMMAND_STRIDE);
 
 /// 13.5 offset of the sampler array (encoder_params), where the 27.2 +0x10 band starts.
 const FRAG_SAMPLERS13: usize = 0x8ac;
