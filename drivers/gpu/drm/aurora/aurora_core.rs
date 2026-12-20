@@ -1859,10 +1859,12 @@ mod tests {
             let mut r = good; edit(&mut r);
             eqs!(dr(&r, &classic).err() => Some(EINVAL)); checks!(dr(&r, &m5).is_ok());
         }
-        /* Stock's tile buffers: 64 KiB on M5, 32 KiB on G13/G14, G16S, G15G and G15C,
-         * 48 KiB on G15S, G16G, G16C and G17P. */
+        /* Stock's tile buffers: 128 KiB on M6 (G18G), 64 KiB on M5,
+         * 32 KiB on G13/G14, G16S, G15G and G15C, 48 KiB on G15S, G16G, G16C and G17P. */
         for c in crate::chip::CHIPS.iter() {
-            let want = if c.m5.is_some() && !c.is_g17p_silicon() {
+            let want = if c.is_hal400() {
+                131072
+            } else if c.m5.is_some() && !c.is_g17p_silicon() {
                 65536
             } else if c.is_tier3()
                 || (c.is_sksm_v26b123() && c.gpu_variant == 'S' as u32)
@@ -1875,6 +1877,30 @@ mod tests {
             };
             assert_eq!(c.max_tile_buffer_bytes, want);
         }
+        /* G18G (HAL400) admits up to 128 KiB single-sample utiles and 96 KiB 2x/4x MSAA utiles. */
+        let g18 = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8152)));
+        let g18_1x_128 = Pkt {
+            samples: 1, utile_width_px: 32, utile_height_px: 32, sample_size_bytes: 128, ..good
+        };
+        let g18_1x_136 = Pkt { sample_size_bytes: 136, ..g18_1x_128 };
+        let g18_4x_48 = Pkt {
+            samples: 4, utile_width_px: 32, utile_height_px: 16, sample_size_bytes: 48, ..good
+        };
+        let g18_4x_64 = Pkt { sample_size_bytes: 64, ..g18_4x_48 };
+        let g18_2x_48 = Pkt {
+            samples: 2, utile_width_px: 32, utile_height_px: 32, sample_size_bytes: 48, ..good
+        };
+        let g18_2x_64 = Pkt { sample_size_bytes: 64, ..g18_2x_48 };
+        checks!(
+            dr(&g18_1x_128, &g18).is_ok(),
+            dr(&g18_4x_48, &g18).is_ok(),
+            dr(&g18_2x_48, &g18).is_ok(),
+        );
+        eqs!(
+            dr(&g18_1x_136, &g18).err() => Some(EINVAL),
+            dr(&g18_4x_64, &g18).err() => Some(EINVAL),
+            dr(&g18_2x_64, &g18).err() => Some(EINVAL),
+        );
     }
 
     #[test]
@@ -14424,10 +14450,31 @@ mod tests {
             load_regs.iter().any(|&(r, v)| r == 0x10039 && (v & (1 << 16)) != 0),
         );
         check_words!(rd64, &ta; 0x92e => rargs.fl_ctrl_va);
-        check_words!(rd64, &fs; 0x21c8 => rargs.fl_ctrl_va);
+        check_words!(rd64, &fs; 0x21c8 => rargs.fl_ctrl_va, 0x1f38 => 0x4_0000);
         check_words!(rd32, &ta; 0x892 => 1);
         check_words!(rd32, &fs; 0x21f9 => 1);
         eqs!(fs[0x21fd] => 1);
+
+        /* HAL400 MSAA partition scaling (0x10051 / +0x1f38) and 0xa5f1 resource word. */
+        for (samples, uw, uh, ssz, want_ctrl, want_rw) in [
+            (4u16, 32u8, 16u8, 48u16, 0x8_0000u64, msaa4_rw),
+            (2u16, 32u8, 32u8, 48u16, 0x4_0000u64, msaa4_rw),
+            (2u16, 32u8, 32u8, 16u16, 0x2_0000u64, msaa4_rw),
+            (1u16, 32u8, 32u8, 128u16, 0u64, hal400::DEFAULT_RESOURCE_WORD),
+        ] {
+            let mpkt = uapi::drm_aurora_pkt_render {
+                samples, utile_width_px: uw, utile_height_px: uh, sample_size_bytes: ssz, ..rpkt
+            };
+            let margs = cmd::SksmRenderArgs { num_clusters: 2, j813: true, ..render_args(&mpkt) };
+            cmd::encode_sksm_render_m5_for(&mut ta, &mut fs, &margs, true);
+            let mregs = descriptor_regs(&fs, 0xa0, rd32(&fs, 0x7a8) as usize);
+            checks!(
+                mregs.iter().any(|&(r, v)| r == 0x10051 && v == want_ctrl),
+                mregs.iter().any(|&(r, v)| r == 0xa5f1 && v == want_rw),
+            );
+            check_words!(rd64, &fs; 0x1f38 => want_ctrl);
+            check_words!(rd32, &fs; 0x1fb0 => u32::from(ssz));
+        }
     }
 
     #[test]
