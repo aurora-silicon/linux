@@ -239,8 +239,13 @@ MODULE_PARM_DESC(t6050_sd_port_wake,
 #define PORT_T602X_PERST	0x082c
 /* T8152: lane PIPE reset is released by clearing this after PERST#. */
 #define   PORT_T8152_PIPE_RST	BIT(16)
+#define   PORT_T8152_UCTRL_IDLE	BIT(24)
 #define PORT_T8152_PIPE_RST_STS	0x00a8
 #define   PORT_T8152_PIPE_RST_STS_LANES	GENMASK(3, 0)
+#define   PORT_T8152_PIPE_RST_STS_IDLE	BIT(16)
+#define PORT_T8152_CFG		0x0130
+#define PORT_T8152_PERST_GUARD	0x013c
+#define   PORT_T8152_PERST_GUARD_EN	BIT(8)
 #define PORT_T602X_RID2SID	0x3000
 #define PORT_T602X_MSIMAP	0x3800
 
@@ -814,6 +819,7 @@ struct apple_pcie_port {
 	unsigned int		pme_irq;
 	bool			pme_irq_disabled;
 	u32			saved_intmask;
+	u32			saved_port_cfg;
 	int			sid_map_sz;
 	struct gpio_desc	*perst_gpio;
 	struct gpio_desc	*aux_reset_gpios[MAX_AUX_PERST];
@@ -11048,6 +11054,8 @@ static void apple_pcie_hib_save(struct apple_pcie *pcie)
 			port->hib_link_up = linksts != U32_MAX && (linksts & PORT_LINKSTS_UP);
 		}
 		port->saved_intmask = apple_pcie_port_readl(port, PORT_INTMSK);
+		if (pcie->hw->pipe_rst)
+			port->saved_port_cfg = apple_pcie_port_readl(port, PORT_T8152_CFG);
 		for_each_set_bit(i, port->sid_map, port->sid_map_sz)
 			port->saved_rid2sid[i] =
 				apple_pcie_port_readl(port, port_rid2sid_offset(port, i));
@@ -11341,8 +11349,9 @@ static int apple_pcie_hib_port_trained(struct apple_pcie *pcie, struct apple_pci
 					 stat & PORT_LINKSTS_UP, 100, link_up_timeout * 1000);
 	if (ret) {
 		dev_err(pcie->dev,
-			"S2R: %pOF status %#x link %#x perst %#x pipe %#x phy %#x/%#x after training\n",
+			"S2R: %pOF status %#x link %#x ltssm %#x perst %#x pipe %#x phy %#x/%#x after training\n",
 			port->np, apple_pcie_port_readl(port, PORT_STATUS), stat,
+			apple_pcie_port_ltssm(pcie, port),
 			apple_pcie_port_readl(port, pcie->hw->port_perst),
 			apple_pcie_port_readl(port, PORT_T8152_PIPE_RST_STS),
 			port->phy ? readl_relaxed(port->phy) : 0,
@@ -11355,8 +11364,38 @@ static int apple_pcie_hib_port_trained(struct apple_pcie *pcie, struct apple_pci
 	return 0;
 }
 
+/*
+ * Reset a T8152 port's W1C status / L2 / control registers and restore its
+ * pre-sleep PORT_T8152_CFG (+0x130) value before cold S2R link training.
+ * Matches apple_pcie_t6050_port_enable() and centauri_port_cycle() while
+ * leaving MSI routing to apple_pcie_tunnel_restore_irq_hw().
+ */
+static void apple_pcie_t8152_port_reset(struct apple_pcie_port *port)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(apple_pcie_t6050_reset_regs); i++) {
+		u32 off = apple_pcie_t6050_reset_regs[i].offset;
+
+		if (off == PORT_MSICFG || off == PORT_T602X_MSIADDR)
+			continue;
+		apple_pcie_port_writel(port, apple_pcie_t6050_reset_regs[i].value, off);
+	}
+	for (i = 0; i < ARRAY_SIZE(apple_pcie_t6050_reset_regs_late); i++) {
+		u32 off = apple_pcie_t6050_reset_regs_late[i].offset;
+
+		if (off == PORT_T8152_CFG) {
+			if (port->saved_port_cfg)
+				apple_pcie_port_writel(port, port->saved_port_cfg, off);
+			continue;
+		}
+		apple_pcie_port_writel(port, apple_pcie_t6050_reset_regs_late[i].value, off);
+	}
+}
+
 /* Probe's bring-up of a conventional port, with the state this kernel had programmed. */
-static int apple_pcie_hib_port_up(struct apple_pcie *pcie, struct apple_pcie_port *port)
+static int apple_pcie_hib_port_up(struct apple_pcie *pcie, struct apple_pcie_port *port,
+				  bool noirq)
 {
 	int tries = pcie->hw->pipe_rst ? 3 : 1;
 	int attempt, ret = 0;
@@ -11364,23 +11403,63 @@ static int apple_pcie_hib_port_up(struct apple_pcie *pcie, struct apple_pcie_por
 
 	for (attempt = 0; attempt < tries; attempt++) {
 		if (attempt > 0) {
+			void __iomem *perst = port->base + pcie->hw->port_perst;
+
 			dev_info(pcie->dev, "S2R: %pOF retrying link training (attempt %d/%d)\n",
 				 port->np, attempt + 1, tries);
 			apple_pcie_port_writel(port, 0, PORT_LTSSMCTL);
-			rmw_clear(PORT_PERST_OFF, port->base + pcie->hw->port_perst);
-			rmw_set(PORT_T8152_PIPE_RST, port->base + pcie->hw->port_perst);
 			gpiod_set_value_cansleep(port->perst_gpio, 1);
+			if (pcie->hw->pipe_rst) {
+				rmw_set(PORT_T8152_PERST_GUARD_EN,
+					port->base + PORT_T8152_PERST_GUARD);
+				rmw_set(PORT_T8152_UCTRL_IDLE, perst);
+				readl_relaxed_poll_timeout(port->base + PORT_T8152_PIPE_RST_STS,
+							   stat,
+							   stat & PORT_T8152_PIPE_RST_STS_IDLE,
+							   10, 2000);
+				rmw_set(PORT_T8152_PIPE_RST, perst);
+				usleep_range(10, 20);
+				rmw_clear(PORT_PERST_OFF, perst);
+				usleep_range(10, 20);
+				rmw_clear(PORT_T8152_UCTRL_IDLE, perst);
+				rmw_clear(PORT_T8152_PERST_GUARD_EN,
+					  port->base + PORT_T8152_PERST_GUARD);
+				if (port->phy) {
+					void __iomem *lane = port->phy + PHY_LANE_CFG;
+					const u32 ack = PHY_LANE_CFG_REFCLK0ACK |
+							PHY_LANE_CFG_REFCLK1ACK;
+
+					rmw_clear(PHY_LANE_CFG_REFCLKCGEN | PHY_LANE_CFG_REFCLKEN,
+						  lane);
+					if (pcie->hw->refbuf_off)
+						rmw_set(PHY_LANE_CFG_REFBUF_OFF, lane);
+					rmw_clear(PHY_LANE_CFG_REFCLK0REQ | PHY_LANE_CFG_REFCLK1REQ,
+						  lane);
+					readl_relaxed_poll_timeout(lane, stat, !(stat & ack),
+								   10, 50000);
+				}
+				apple_pcie_port_writel(port, ~0U, PORT_INTSTAT);
+				rmw_clear(PORT_APPCLK_EN, port->base + PORT_APPCLK);
+				readl_relaxed_poll_timeout(port->base + PORT_STATUS, stat,
+							   !(stat & PORT_STATUS_READY),
+							   100, 250000);
+			} else {
+				rmw_clear(PORT_PERST_OFF, perst);
+			}
 			msleep(100);
 			if (IS_REACHABLE(CONFIG_MFD_MACSMC) &&
 			    port->hib_warm_reset.count) {
 				int wr_ret = apple_smc_warm_reset(&port->hib_warm_reset,
-								  true);
+								  noirq);
 				if (wr_ret)
 					dev_warn(pcie->dev,
 						 "S2R: %pOF warm reset failed (%d)\n",
 						 port->np, wr_ret);
 			}
 		}
+
+		if (pcie->hw->pipe_rst)
+			apple_pcie_t8152_port_reset(port);
 
 		/*
 		 * On T8152, the lane PHY config register retains its pre-sleep
@@ -11593,7 +11672,7 @@ static void apple_pcie_hib_ports_up_noirq(struct apple_pcie *pcie)
 		list_for_each_entry(port, &pcie->ports, entry) {
 			if (!port->hib_cold)
 				continue;
-			ret = apple_pcie_hib_port_up(pcie, port);
+			ret = apple_pcie_hib_port_up(pcie, port, true);
 			if (ret)
 				apple_pcie_hib_port_failed(pcie, port, ret);
 			else
@@ -11778,7 +11857,7 @@ static int apple_pcie_hib_resume(struct device *dev, const char *what,
 			apple_pcie_port_enable_irq(port);
 			continue;
 		}
-		ret = apple_pcie_hib_port_up(pcie, port);
+		ret = apple_pcie_hib_port_up(pcie, port, false);
 		if (ret) {
 			dev_err(dev, "%s: %pOF link not back (%d), its functions stay unreachable\n",
 				what, port->np, ret);
