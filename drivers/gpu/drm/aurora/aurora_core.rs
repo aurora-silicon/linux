@@ -14279,11 +14279,12 @@ mod tests {
         eqs!(PB_HEAP_EXT_RANGES[1] => (0x70_c800_0000, 128 * 1024 * 1024));
         eqs!(PB_HEAP_EXT_RANGES[1].0 + PB_HEAP_EXT_RANGES[1].1 => 0x70_d000_0000);
 
-        /* Light single-pass clients stay at 64 MiB; deep TVB overlap grows to 128 -> 256 MiB. */
+        /* Light d=1/2 clients stay at 64 MiB; deep d>=4 overlap jumps straight to 256 MiB. */
         eqs!(classic_pb_target_tier(0, 4) => 0);
         eqs!(classic_pb_target_tier(1, 4) => 0);
-        eqs!(classic_pb_target_tier(2, 4) => 1);
-        eqs!(classic_pb_target_tier(1, 6) => 1);
+        eqs!(classic_pb_target_tier(2, 4) => 0);
+        eqs!(classic_pb_target_tier(1, 6) => 0);
+        eqs!(classic_pb_target_tier(3, 4) => 2);
         eqs!(classic_pb_target_tier(3, 6) => 2);
         eqs!(classic_pb_target_tier(1, 8) => 2);
 
