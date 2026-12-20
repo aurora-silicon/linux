@@ -170,7 +170,7 @@ impl platform::Driver for Driver {
         pdev: &'bound platform::Device<Core<'_>>,
         info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
-        if !crate::driver::g15_plus_enabled() {
+        if !crate::driver::g15_g16_enabled(pdev.as_ref()) {
             dev_dbg!(
                 pdev.as_ref(),
                 "G16: skipping probe by generation policy\n"
