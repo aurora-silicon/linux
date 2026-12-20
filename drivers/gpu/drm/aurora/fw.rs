@@ -326,6 +326,10 @@ pub(crate) fn pick_qid(
 }
 
 pub(crate) const SKSM_RENDER_GRAPH_SLOTS: usize = SKSM_COMP_GRAPH_SLOTS;
+/// Open SKSM queues a G17P device takes. A queue holds a compute QID and a render graph only
+/// while it uses them: an idle client's are parked (`queue::park_idle_queue`) when another
+/// client needs one, so more clients than slots can stay open.
+pub(crate) const SKSM_QUEUE_LIMIT: usize = 3 * SKSM_COMP_GRAPH_SLOTS;
 
 const SKSM_LOW_RENDER_PAIRS: u32 = SKSM_COMP_QID_BASE / 2;
 
@@ -2095,6 +2099,10 @@ pub(crate) struct FwCachedStats {
     pub(crate) render_pool_installed: u64,
     pub(crate) render_pool_idle_vacated: u64,
     pub(crate) render_pool_pressure_vacated: u64,
+    pub(crate) queue_parked_render: u64,
+    pub(crate) queue_parked_qid: u64,
+    pub(crate) queue_park_timeout: u64,
+    pub(crate) render_pool_pressure_timeout: u64,
 }
 
 impl FwCachedStats {
@@ -2286,6 +2294,10 @@ impl kernel::debugfs::Writer for CachedPoolView {
             ("render_pool_installed", s.render_pool_installed),
             ("render_pool_idle_vacated", s.render_pool_idle_vacated),
             ("render_pool_pressure_vacated", s.render_pool_pressure_vacated),
+            ("queue_parked_render", s.queue_parked_render),
+            ("queue_parked_qid", s.queue_parked_qid),
+            ("queue_park_timeout", s.queue_park_timeout),
+            ("render_pool_pressure_timeout", s.render_pool_pressure_timeout),
         ] {
             writeln!(f, "{}={}", k, v)?;
         }
@@ -4392,6 +4404,14 @@ pub(crate) struct Firmware {
     /// `queue::vacate_open_g17p_render_pools`).
     #[pin]
     g17p_render_pool_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
+    /// Open G17P queues, whose idle render graph or compute QID another client may park
+    /// (`queue::park_idle_queue`).
+    #[pin]
+    sksm_park_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
+    /// Held by the client that parks an idle queue's graph or QID until its own checkout took
+    /// what it freed (`Queue::park_retry`), so another waiting client does not take it first.
+    #[pin]
+    sksm_park_turn: Mutex<()>,
     #[pin]
     sksm_target_arena: Mutex<VaArena>,
     #[pin]
@@ -4988,6 +5008,8 @@ impl Firmware {
                 render_sibling_owners <- new_mutex!(KVec::new()),
                 g17p_comp_pool_owners <- new_mutex!(KVec::new()),
                 g17p_render_pool_owners <- new_mutex!(KVec::new()),
+                sksm_park_owners <- new_mutex!(KVec::new()),
+                sksm_park_turn <- new_mutex!(()),
                 sksm_target_arena <- new_mutex!(VaArena::new(
                     target_arena_start(spec.is_m5_family(), spec.is_g17p_silicon()),
                     target_arena_end(spec.is_m5_family(), spec.is_g17p_silicon()),
@@ -5031,6 +5053,7 @@ impl Firmware {
         fw.render_sibling_owners.lock().reserve(SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL)?;
         fw.g17p_comp_pool_owners.lock().reserve(SKSM_COMP_GRAPH_SLOTS, GFP_KERNEL)?;
         fw.g17p_render_pool_owners.lock().reserve(2 * SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL)?;
+        fw.sksm_park_owners.lock().reserve(SKSM_QUEUE_LIMIT, GFP_KERNEL)?;
         let ctx = Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void;
         let put_ptr = |slot: &AtomicU64, p: *mut c_void| -> Result {
             if p.is_null() { return Err(ENOMEM); }
@@ -10587,6 +10610,12 @@ impl Firmware {
         Ok((id, pool.graphs.take(id as usize)))
     }
 
+    /// Every render graph slot is checked out (by a queue or the quarantine).
+    pub(crate) fn sksm_render_slots_full(&self) -> bool {
+        let all = u32::MAX >> (u32::BITS - SKSM_RENDER_GRAPH_SLOTS as u32);
+        self.sksm_render_graphs.lock().in_use & all == all
+    }
+
     pub(crate) fn note_sksm_queue(&self, open: bool) {
         if open {
             self.sksm_queues.fetch_add(1, Ordering::Relaxed);
@@ -10605,6 +10634,38 @@ impl Firmware {
         &self.g17p_render_pool_owners
     }
 
+    pub(crate) fn sksm_park_owners(&self) -> &Mutex<KVec<crate::queue::SiblingOwner>> {
+        &self.sksm_park_owners
+    }
+
+    pub(crate) fn sksm_park_turn(&self) -> &Mutex<()> { &self.sksm_park_turn }
+
+    pub(crate) fn sksm_queue_count(&self) -> usize {
+        self.sksm_queues.load(Ordering::Relaxed) as usize
+    }
+
+    /// Counts a G17P pool placement that found no render pool to give back before its deadline
+    /// (debugfs `cached_pool`).
+    pub(crate) fn note_render_pool_pressure_timeout(&self) {
+        self.pool.inner.lock().stats.render_pool_pressure_timeout += 1;
+    }
+
+    /// Counts a checkout that found nothing to park before its deadline (debugfs `cached_pool`).
+    pub(crate) fn note_queue_park_timeout(&self) {
+        self.pool.inner.lock().stats.queue_park_timeout += 1;
+    }
+
+    /// Counts an idle client's render graph or compute QID parked for another client (debugfs
+    /// `cached_pool`).
+    pub(crate) fn note_queue_parked(&self, render: bool) {
+        let mut pool = self.pool.inner.lock();
+        if render {
+            pool.stats.queue_parked_render += 1;
+        } else {
+            pool.stats.queue_parked_qid += 1;
+        }
+    }
+
     /// Counts a wide render pool installed for an open client (debugfs `cached_pool`).
     pub(crate) fn note_render_pool_installed(&self) {
         self.pool.inner.lock().stats.render_pool_installed += 1;
@@ -10621,8 +10682,12 @@ impl Firmware {
         }
     }
 
+    pub(crate) const fn spec_is_g17p(spec: &ChipSpec) -> bool {
+        !spec.is_classic_or_tier3() && !spec.is_m5_family()
+    }
+
     pub(crate) fn is_g17p(&self) -> bool {
-        !self.spec.is_classic() && !self.spec.is_m5_family()
+        Self::spec_is_g17p(self.spec)
     }
 
     pub(crate) fn render_pair_demand(&self, siblings: usize) -> usize {
@@ -10790,7 +10855,7 @@ impl Firmware {
                 }
             }
         }
-        if !self.spec.is_classic() && !self.spec.is_m5_family()
+        if self.is_g17p()
             && !self.shutdown_done.load(Ordering::Acquire) && self.is_healthy() {
             let Some(_gate) = self.try_enter_kick_gate() else { return; };
             if let Some(w) =
