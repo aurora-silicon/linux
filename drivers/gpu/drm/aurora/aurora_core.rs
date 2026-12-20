@@ -3658,10 +3658,20 @@ mod tests {
     }
 
     #[test] fn test_g17p_compute_pool_settled_before_release() {
-        use queue::compute_quarantine_pool_settled as s;
+        use core::sync::atomic::AtomicU64;
+        use queue::{compute_quarantine_pool_settled as s, quarantine_restarted_since_kill as rsk};
         checks!(s(true, true, || false, false, false), s(false, false, || false, false, false),
             s(false, true, || true, false, false), !s(false, true, || false, false, false),
             s(false, true, || false, true, false), s(false, true, || false, false, true));
+        /* Recovery triggered by ContextKill itself must not count as a post-kill restart. */
+        let ack_rgen = AtomicU64::new(0);
+        checks!(!rsk(true, false, 6, 5, &ack_rgen),
+            !rsk(true, true, 6, 5, &ack_rgen),
+            !s(false, true, || false, rsk(true, true, 6, 5, &ack_rgen), false),
+            rsk(true, true, 7, 5, &ack_rgen),
+            s(false, true, || false, rsk(true, true, 7, 5, &ack_rgen), false),
+            !rsk(false, false, 5, 5, &AtomicU64::new(0)),
+            rsk(false, false, 6, 5, &AtomicU64::new(0)));
     }
 
     #[test] fn test_failed_context_killed_once_before_pooling() {
