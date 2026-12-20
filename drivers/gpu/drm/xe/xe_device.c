@@ -8,6 +8,7 @@
 #include <linux/aperture.h>
 #include <linux/delay.h>
 #include <linux/fault-inject.h>
+#include <linux/pci.h>
 #include <linux/units.h>
 
 #include <drm/drm_client.h>
@@ -612,6 +613,9 @@ static bool xe_driver_flr_disabled(struct xe_device *xe)
 	if (IS_SRIOV_VF(xe))
 		return true;
 
+	if (!pci_device_is_present(to_pci_dev(xe->drm.dev)))
+		return true;
+
 	if (xe_mmio_read32(xe_root_tile_mmio(xe), GU_CNTL_PROTECTED) & DRIVERINT_FLR_DIS) {
 		drm_info(&xe->drm, "Driver-FLR disabled by BIOS\n");
 		return true;
@@ -685,6 +689,11 @@ static void xe_driver_flr(struct xe_device *xe)
 		return;
 
 	__xe_driver_flr(xe);
+}
+
+static bool xe_device_needs_flr_on_fini(struct xe_device *xe)
+{
+	return IS_DGFX(xe) && !IS_SRIOV_VF(xe);
 }
 
 static void xe_driver_flr_fini(void *arg)
@@ -986,18 +995,22 @@ int xe_device_probe(struct xe_device *xe)
 		if (XE_GT_WA(gt, 16029380221))
 			xe->info.has_cached_pt = false;
 
+	/*
+	 * Register before xe_ggtt_init_early() so LIFO devres teardown
+	 * clears XE_GGTT_FLAGS_ONLINE and drains ggtt->wq before Driver-FLR.
+	 */
+	err = devm_add_action_or_reset(xe->drm.dev, xe_driver_flr_fini, xe);
+	if (err)
+		return err;
+
 	for_each_tile(tile, xe, id) {
 		err = xe_ggtt_init_early(tile->mem.ggtt);
 		if (err)
 			return err;
 	}
 
-	/*
-	 * From here on, if a step fails, make sure a Driver-FLR is triggereed
-	 */
-	err = devm_add_action_or_reset(xe->drm.dev, xe_driver_flr_fini, xe);
-	if (err)
-		return err;
+	if (xe_device_needs_flr_on_fini(xe))
+		xe->needs_flr_on_fini = true;
 
 	err = probe_has_flat_ccs(xe);
 	if (err)

@@ -491,6 +491,11 @@ ASAHI_TESTS = {
     'm3-batch-select-tests.py': [(out(), PASS),
                                   (out() + ['--mutation', 'unbudgeted'], KILL)],
     'hardware-defaults-tests.py': [([], PASS)],
+    'xe-dgfx-flr-fini-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-present-guard', 'drop-dgfx-flr-policy',
+                                   'allow-igpu-flr-policy', 'allow-vf-flr-policy',
+                                   'drop-bios-flr-disable',
+                                   'flr-registered-after-ggtt'), out()),
     'j613-mtp-s2idle-tests.py': [([], PASS)],
     'legacy-progress-tests.py': [([], PASS)],
     'legacy-probe-compat-tests.py': [([], PASS)]
