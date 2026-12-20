@@ -6626,6 +6626,19 @@ mod tests {
             eqs!(got => want);
         }
         eqs!(queue::render_cluster_affinity(1, 0) => 0);
+
+        let m5 = ok!(chip::lookup_by_id(0x6050));
+        for (b, want) in [(&chip::M5_J714, [0, 1, 0, 1]), (&chip::M5_J716C, [0, 1, 2, 3])] {
+            let got: [u32; 4] =
+                core::array::from_fn(|i| queue::sksm_render_cluster_affinity(m5, i, b.clusters));
+            eqs!(got => want);
+        }
+        for (id, clusters) in [(0x6041, 4), (0x6040, 2), (0x8132, 1)] {
+            let spec = ok!(chip::lookup_by_id(id));
+            let got: [u32; 4] =
+                core::array::from_fn(|i| queue::sksm_render_cluster_affinity(spec, i, clusters));
+            eqs!(got => [0, 0, 0, 0]);
+        }
     }
     #[test]
     fn test_compute_heavy_run() {

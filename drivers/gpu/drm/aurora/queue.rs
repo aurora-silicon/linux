@@ -642,6 +642,16 @@ pub(crate) fn render_cluster_affinity(pair: usize, clusters: u32) -> u32 {
     (pair as u32) % clusters.max(1)
 }
 
+/// Parameter-buffer cluster affinity for `pair`: M5 names `pair % clusters` in both
+/// `pb_graph + 0x10` and `ta[0x01c]`; HAL200/G17P leaves both at zero.
+pub(crate) fn sksm_render_cluster_affinity(spec: &ChipSpec, pair: usize, clusters: u32) -> u32 {
+    if spec.is_m5_family() {
+        render_cluster_affinity(pair, clusters)
+    } else {
+        0
+    }
+}
+
 pub(crate) const fn render_depth(is_m5: bool, pairs: usize) -> usize {
     if pairs > 1 { 32 } else { sksm_render_slots(is_m5) }
 }
@@ -5974,12 +5984,11 @@ impl SksmRenderGraph {
         spec: &ChipSpec, policy: &SksmPolicy, owner_pid: u32, ctx: &Arc<SksmContext>,
         render_stamp_slot: &Arc<StampSlot>, pair: usize,
     ) -> Result<KBox<Self>> {
-        let affinity = if spec.is_m5_family() {
-            render_cluster_affinity(pair, crate::chip::m5_board().clusters)
-        } else if pair > 0 {
-            let clusters = ddev.registration_data_with(|reg| reg.topo.num_clusters_total);
-            render_cluster_affinity(pair, clusters)
-        } else { 0 };
+        let affinity = sksm_render_cluster_affinity(
+            spec,
+            pair,
+            if spec.is_m5_family() { crate::chip::m5_board().clusters } else { 0 },
+        );
         let (slot_id, existing) = fw.checkout_sksm_render_slot()?;
         if let Some(mut sr) = existing {
             if !sr.bulk_scrub.usable() { sr.free_bulk(); }
