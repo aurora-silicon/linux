@@ -472,6 +472,10 @@ ASAHI_TESTS = {
     'm3-empty-packet-order-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('early-empty-retire', 'coalesce-past-empty'), out()),
     'm3-packet-completion-tests.py': [(out(), PASS), (out() + ['--mutate'], KILL)],
+    'xe-dgfx-smem-pat-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-dgfx-guard', 'drop-null-guard',
+                                   'drop-vram-guard', 'drop-bo-guard',
+                                   'drop-coh-guard', 'bypass-effective-pat'), out()),
     'm3-recovery-tests.py': [(out(), PASS), (out() + ['--mutate'], KILL)],
     'm3-sleep-steps-tests.py': [(out(), PASS)]
         + mutations('--mutate', (
