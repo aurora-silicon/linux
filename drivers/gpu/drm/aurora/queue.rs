@@ -8413,7 +8413,7 @@ impl Queue {
         &'a self, g: &mut QueueInner, db: &mut KickDoorbells<'a>, head: &mut Option<KBox<Deferred>>,
         prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>, cmd: &DecodedCmd, cmds: &[DecodedCmd],
         ci: usize, stamp_prep: &mut StampPrep, room: &mut Option<RingRoom<'a>>,
-        scs: crate::rt::classic::Seeds, classic_rt: bool,
+        scs: crate::rt::classic::Seeds, classic_guard: Option<crate::fw::ClassicSubmitGuard<'a>>,
         prior_render_bar: Option<(u64, u32, u32, bool)>, is_g15_abi: bool, drained: bool,
         long: bool, has_replay: bool, manager_freed: &mut Option<Arc<crate::vm::ClassicScsFw>>,
     ) -> Result<Fence> {
@@ -8533,11 +8533,13 @@ impl Queue {
             db.publish_classic_compute(rec, c_room, coalesce_tx, defer);
         }
         pipe.registered = true;
-        self.fw.classic_note_compute(self.vm.id, fence.clone(), classic_rt, &self.stamp_slot);
         *manager_freed = match unit {
             Some(k) => self.fw.classic_scs_bind(k, &manager, &fence),
             None => self.fw.classic_base_bind(&manager, &fence),
         };
+        if let Some(guard) = classic_guard {
+            guard.finish_compute(fence.clone(), &self.stamp_slot);
+        }
         g.published_compute(
             cmd,
             ComputeMark { seq: cmd.cseq, kick: stamp_val, stamp: u64::from(target_stamp), ch: 0 },
@@ -8963,6 +8965,7 @@ impl Queue {
         prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>, cmd: &DecodedCmd, cmds: &[DecodedCmd],
         ci: usize, stamp_prep: &mut StampPrep, room: &mut Option<RingRoom<'a>>,
         room2: &mut Option<RingRoom<'a>>, classic_render: Option<(ClassicRenderGuard<'_>, u64)>,
+        classic_guard: Option<crate::fw::ClassicSubmitGuard<'a>>,
         render_scs: crate::rt::classic::Seeds, is_g15_abi: bool, drained: bool, long: bool,
         has_replay: bool, manager_freed: &mut Option<Arc<crate::vm::ClassicScsFw>>,
     ) -> Result<Fence> {
@@ -9276,10 +9279,9 @@ impl Queue {
         }
         if !self.fw.is_healthy() { st.stamp_slot.abort_all(EIO); }
         drop(rp_guard);
-        self.fw.classic_note_render(
-            self.vm.id, fence.clone(), cmd.render.render_flags
-            & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT != 0, acq.init_buffer,
-        );
+        if let Some(guard) = classic_guard {
+            guard.finish_render(fence.clone(), acq.init_buffer);
+        }
         if cmd.has_timestamps { g.pending_render_ts = true; }
         g.last_was_compute = false;
         Ok(fence)
@@ -11394,7 +11396,7 @@ impl Queue {
                             || cmd.compute_ray.traces() || cmd.compute.compute_flags
                                 & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_AS_BUILD != 0);
                     let mut _manager_freed: Option<Arc<crate::vm::ClassicScsFw>> = None;
-                    let _classic_guard = if self.spec.is_classic() {
+                    let mut classic_guard = if self.spec.is_classic() {
                         let turn = crate::fw::ClassicTurn {
                             queue: self.id,
                             prio: self.policy.prio,
@@ -11488,8 +11490,9 @@ impl Queue {
                         if self.spec.is_classic() {
                             self.submit_classic_compute(
                                 &mut g, &mut db, &mut head, prepared_ts, cmd, &cmds, ci,
-                                &mut stamp_prep, &mut room, scs, classic_rt, prior_render_bar,
-                                is_g15_abi, drained, long, has_replay, &mut _manager_freed,
+                                &mut stamp_prep, &mut room, scs, classic_guard.take(),
+                                prior_render_bar, is_g15_abi, drained, long, has_replay,
+                                &mut _manager_freed,
                             )?
                         } else {
                             self.submit_sksm_compute(
@@ -11502,7 +11505,8 @@ impl Queue {
                         self.submit_classic_render(
                             &mut g, &mut db, &mut head, prepared_ts, cmd, &cmds, ci,
                             &mut stamp_prep, &mut room, &mut room2, classic_render.take(),
-                            render_scs, is_g15_abi, drained, long, has_replay, &mut _manager_freed,
+                            classic_guard.take(), render_scs, is_g15_abi, drained, long,
+                            has_replay, &mut _manager_freed,
                         )?
                     } else {
                         self.submit_sksm_render(

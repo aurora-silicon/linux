@@ -1907,6 +1907,37 @@ impl ClassicEngineTrack {
         if mesh { remove_vm(&mut self.pub_mesh, vm_id); }
     }
 
+    pub(crate) fn note_compute_locked(
+        &mut self,
+        sep_long: bool,
+        vm_id: u32,
+        fence: Fence,
+        rt: bool,
+        slot: &Arc<StampSlot>,
+        now_mono: u64,
+    ) {
+        self.sep_long = sep_long;
+        let mut i = 0usize;
+        while i < self.active_comps.len() {
+            if shim::fence_is_signaled(self.active_comps[i].1.raw()) {
+                let _ = self.active_comps.swap_remove(i);
+            } else { i += 1; }
+        }
+        self.prune_comp_timing(now_mono);
+        if rt {
+            self.active_rt.retain(|(_, f)| !shim::fence_is_signaled(f.raw()));
+            let _ = self.active_rt.push_within_capacity((vm_id, fence.clone()));
+        }
+        self.pub_turn = self.pub_turn.wrapping_add(1);
+        let _ = self.comp_timing.push_within_capacity(ClassicCompTiming {
+            vm_id,
+            fence: fence.clone(),
+            slot: slot.clone(),
+            published_ns: now_mono,
+        });
+        let _ = self.active_comps.push_within_capacity((vm_id, fence));
+    }
+
     pub(crate) fn note_render(&mut self, vm_id: u32, fence: &Fence, mesh: bool, initbm: bool) {
         self.pub_turn = self.pub_turn.wrapping_add(1);
         note_newest(&mut self.active_renders, vm_id, fence);
@@ -2022,22 +2053,83 @@ pub(crate) struct ClassicSubmitGuard<'a> {
     mesh: bool,
     rt: bool,
     long_compute: bool,
+    released: bool,
 }
 
-impl Drop for ClassicSubmitGuard<'_> {
-    fn drop(&mut self) {
+impl ClassicSubmitGuard<'_> {
+    fn release_locked(&self, tr: &mut ClassicEngineTrack) {
+        if self.is_compute {
+            remove_vm(&mut tr.pub_comps, self.vm_id);
+            if self.rt { remove_vm(&mut tr.pub_rt, self.vm_id); }
+            if self.long_compute { remove_vm(&mut tr.pub_long_comps, self.vm_id); }
+        } else {
+            tr.release_render(self.vm_id, self.mesh);
+        }
+    }
+
+    fn wake_locked(
+        &self,
+        tr: &mut ClassicEngineTrack,
+        wakes: &mut [Option<Fence>; CLASSIC_WAKE_BATCH],
+    ) -> (usize, Option<u64>) {
+        if tr.waiting.is_empty() {
+            return (0, None);
+        }
+        let res = tr.take_next_wakes(shim::timer_ns(), wakes);
+        self.fw.sync_classic_waiter_count(tr);
+        res
+    }
+
+    pub(crate) fn finish_compute(mut self, fence: Fence, slot: &Arc<StampSlot>) {
+        debug_assert!(self.is_compute);
+        self.released = true;
+        let now_mono = crate::fence::now_ns();
         let mut wakes: [Option<Fence>; CLASSIC_WAKE_BATCH] =
             [const { None }; CLASSIC_WAKE_BATCH];
         let (wake_n, grace_delay) = {
             let mut tr = self.fw.classic_engine_track.lock();
-            if self.is_compute {
-                remove_vm(&mut tr.pub_comps, self.vm_id);
-                if self.rt { remove_vm(&mut tr.pub_rt, self.vm_id); }
-                if self.long_compute { remove_vm(&mut tr.pub_long_comps, self.vm_id); }
-            } else { tr.release_render(self.vm_id, self.mesh); }
-            let res = tr.take_next_wakes(shim::timer_ns(), &mut wakes);
-            self.fw.sync_classic_waiter_count(&tr);
-            res
+            tr.note_compute_locked(
+                !self.fw.spec.render_beside_long_compute,
+                self.vm_id,
+                fence,
+                self.rt,
+                slot,
+                now_mono,
+            );
+            self.release_locked(&mut tr);
+            self.wake_locked(&mut tr, &mut wakes)
+        };
+        for f in wakes[..wake_n].iter().flatten() { f.signal(); }
+        self.fw.arm_classic_waiter_grace(grace_delay);
+    }
+
+    pub(crate) fn finish_render(mut self, fence: Fence, initbm: bool) {
+        debug_assert!(!self.is_compute);
+        self.released = true;
+        let mut wakes: [Option<Fence>; CLASSIC_WAKE_BATCH] =
+            [const { None }; CLASSIC_WAKE_BATCH];
+        let (wake_n, grace_delay) = {
+            let mut tr = self.fw.classic_engine_track.lock();
+            tr.note_render(self.vm_id, &fence, self.mesh, initbm);
+            self.release_locked(&mut tr);
+            self.wake_locked(&mut tr, &mut wakes)
+        };
+        for f in wakes[..wake_n].iter().flatten() { f.signal(); }
+        self.fw.arm_classic_waiter_grace(grace_delay);
+    }
+}
+
+impl Drop for ClassicSubmitGuard<'_> {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let mut wakes: [Option<Fence>; CLASSIC_WAKE_BATCH] =
+            [const { None }; CLASSIC_WAKE_BATCH];
+        let (wake_n, grace_delay) = {
+            let mut tr = self.fw.classic_engine_track.lock();
+            self.release_locked(&mut tr);
+            self.wake_locked(&mut tr, &mut wakes)
         };
         for f in wakes[..wake_n].iter().flatten() { f.signal(); }
         self.fw.arm_classic_waiter_grace(grace_delay);
@@ -10000,7 +10092,13 @@ impl Firmware {
         match outcome? {
             ClassicBegin::Blocked(f) => Ok(ClassicClaim::Blocked(f)),
             ClassicBegin::Held => Ok(ClassicClaim::Held(ClassicSubmitGuard {
-                fw: self, vm_id, is_compute: true, mesh: false, rt, long_compute: is_long,
+                fw: self,
+                vm_id,
+                is_compute: true,
+                mesh: false,
+                rt,
+                long_compute: is_long,
+                released: false,
             })),
         }
     }
@@ -10105,36 +10203,15 @@ impl Firmware {
         match outcome? {
             ClassicBegin::Blocked(f) => Ok(ClassicClaim::Blocked(f)),
             ClassicBegin::Held => Ok(ClassicClaim::Held(ClassicSubmitGuard {
-                fw: self, vm_id, is_compute: false, mesh, rt: false, long_compute: false,
+                fw: self,
+                vm_id,
+                is_compute: false,
+                mesh,
+                rt: false,
+                long_compute: false,
+                released: false,
             })),
         }
-    }
-
-    pub(crate) fn classic_note_compute(
-        &self, vm_id: u32, fence: Fence, rt: bool, slot: &Arc<StampSlot>,
-    ) {
-        let now_mono = crate::fence::now_ns();
-        let mut tr = self.classic_engine_track.lock();
-        tr.sep_long = !self.spec.render_beside_long_compute;
-        let mut i = 0usize;
-        while i < tr.active_comps.len() {
-            if shim::fence_is_signaled(tr.active_comps[i].1.raw()) {
-                let _ = tr.active_comps.swap_remove(i);
-            } else { i += 1; }
-        }
-        tr.prune_comp_timing(now_mono);
-        if rt {
-            tr.active_rt.retain(|(_, f)| !shim::fence_is_signaled(f.raw()));
-            let _ = tr.active_rt.push_within_capacity((vm_id, fence.clone()));
-        }
-        tr.pub_turn = tr.pub_turn.wrapping_add(1);
-        let _ = tr.comp_timing.push_within_capacity(ClassicCompTiming {
-            vm_id,
-            fence: fence.clone(),
-            slot: slot.clone(),
-            published_ns: now_mono,
-        });
-        let _ = tr.active_comps.push_within_capacity((vm_id, fence));
     }
 
     pub(crate) fn classic_base_bind(
@@ -10157,10 +10234,6 @@ impl Firmware {
         &self, k: usize, page: &Arc<crate::vm::ClassicScsFw>, fence: &Fence,
     ) -> Option<Arc<crate::vm::ClassicScsFw>> {
         self.classic_scs_bound.lock().get_mut(k)?.bind(page, fence)
-    }
-
-    pub(crate) fn classic_note_render(&self, vm_id: u32, fence: Fence, mesh: bool, initbm: bool) {
-        self.classic_engine_track.lock().note_render(vm_id, &fence, mesh, initbm);
     }
 
     pub(crate) fn register_sksm_queue(&self, qid: u32, queue_va: u64, pblock_cpu: usize) {
