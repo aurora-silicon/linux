@@ -23,6 +23,12 @@ config DRM_ASAHI
 	help
 	  DRM driver for Apple AGX GPUs, from the M1 family onwards.
 
+	  May coexist with DRM_AURORA in the same kernel: when both are
+	  enabled, this driver remains the default on M1 and M2 (G13/G14)
+	  while yielding M3 and later (G15/G16/G17/G18) to drm_aurora.
+	  The aurora.g13_g14_support and aurora.g15_plus_support module
+	  parameters override the default per-generation binding at boot.
+
 	  To compile this driver as a module, choose M here: the module will
 	  be called aurora. It keeps "asahi" as a module alias.
 

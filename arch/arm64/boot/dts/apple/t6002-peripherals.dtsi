@@ -830,14 +830,14 @@
 		compatible = "apple,t6000-pmgr-clocks", "apple,pmgr-clocks";
 		#clock-cells = <1>;
 		apple,pmgr = <&pmgr>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	peripheral_clocks_die1: clock-controller-die1 {
 		compatible = "apple,t6000-pmgr-clocks", "apple,pmgr-clocks";
 		#clock-cells = <1>;
 		apple,pmgr = <&pmgr_die1>;
-		status = "disabled";
+		status = "okay";
 	};
 };
 

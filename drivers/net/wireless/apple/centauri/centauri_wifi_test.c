@@ -372,6 +372,49 @@ static void centauri_wowlan_pending_event_test(struct kunit *test)
 	desc[15] = 4;
 	KUNIT_EXPECT_TRUE(test, centauri_wifi_wowlan_event_pending(f->c));
 }
+
+/* Consumed slots are posted up to the firmware's tail, never past it. */
+static void centauri_refill_tail_test(struct kunit *test)
+{
+	struct centauri_pm_fixture *f = centauri_pm_fixture_alloc(test);
+	struct centauri_wifi *wifi = f->wifi;
+	const unsigned int ring = 3;
+	u16 last = ring_size[ring] - 1;
+	u8 *window;
+
+	window = vzalloc(rx_buffer[ring] + ring_size[ring] * BUFFER_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, window);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  centauri_pm_fixture_vfree,
+						  window), 0);
+	wifi->a.window = window;
+	wifi->a.index[1] = 0;
+	wifi->a.index[3] = 32;
+	index_write(wifi, 1, ring, 0);
+
+	/* Rings that were never used post nothing. */
+	KUNIT_EXPECT_FALSE(test, refill_receive(wifi, ring));
+
+	/* Three slots consumed, none released yet: all wait. */
+	wifi->rx_head[ring] = last;
+	wifi->rx_next[ring] = 3;
+	wifi->rx_seen[ring] = 3;
+	KUNIT_EXPECT_FALSE(test, refill_receive(wifi, ring));
+	KUNIT_EXPECT_EQ(test, wifi->rx_head[ring], last);
+
+	/* Two released: the head wraps and stops one short of the tail. */
+	index_write(wifi, 1, ring, 2);
+	KUNIT_EXPECT_TRUE(test, refill_receive(wifi, ring));
+	KUNIT_EXPECT_EQ(test, wifi->rx_head[ring], 1);
+	KUNIT_EXPECT_EQ(test, index_read(wifi, 3, ring), 1);
+
+	/* A tail ahead of the host: every consumed slot is posted. */
+	index_write(wifi, 1, ring, 5);
+	KUNIT_EXPECT_TRUE(test, refill_receive(wifi, ring));
+	KUNIT_EXPECT_EQ(test, wifi->rx_head[ring], 2);
+	KUNIT_EXPECT_FALSE(test, refill_receive(wifi, ring));
+}
 #endif
 
 static void centauri_suspend_transport_posted_timeout_test(struct kunit *test)
@@ -985,6 +1028,27 @@ static void centauri_wifi_unregister_quiesces_kick_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&centauri_test_kick_runs), 1);
 }
 
+static void centauri_link_poll_delay_test(struct kunit *test)
+{
+	/* Polled boards without Alpha MSIs always keep the 20 ms ring poll. */
+	KUNIT_EXPECT_EQ(test, link_poll_delay(false, false, false, false),
+			LINK_POLL_INTERVAL);
+	KUNIT_EXPECT_EQ(test, link_poll_delay(false, false, false, true),
+			LINK_POLL_INTERVAL);
+
+	/* Queued TX or active AWDL traffic stays on the 20 ms cadence even with MSI. */
+	KUNIT_EXPECT_EQ(test, link_poll_delay(true, true, false, false),
+			LINK_POLL_INTERVAL);
+	KUNIT_EXPECT_EQ(test, link_poll_delay(true, false, true, false),
+			LINK_POLL_INTERVAL);
+
+	/* Idle MSI links back off to CQM interval (when armed) or the slow watchdog. */
+	KUNIT_EXPECT_EQ(test, link_poll_delay(true, false, false, true),
+			CQM_RSSI_INTERVAL);
+	KUNIT_EXPECT_EQ(test, link_poll_delay(true, false, false, false),
+			LINK_MSI_WATCHDOG_INTERVAL);
+}
+
 static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_station_stats_len_test),
 	KUNIT_CASE(centauri_connect_state_guards_test),
@@ -999,6 +1063,7 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_wowlan_s2idle_msi_gate_test),
 	KUNIT_CASE(centauri_wowlan_trigger_events_test),
 	KUNIT_CASE(centauri_wowlan_pending_event_test),
+	KUNIT_CASE(centauri_refill_tail_test),
 #endif
 	KUNIT_CASE(centauri_suspend_transport_posted_timeout_test),
 	KUNIT_CASE(centauri_resume_failure_recovery_test),
@@ -1010,6 +1075,7 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_eht_caps_test),
 	KUNIT_CASE(centauri_eht_band_caps_test),
 	KUNIT_CASE(centauri_wifi_unregister_quiesces_kick_test),
+	KUNIT_CASE(centauri_link_poll_delay_test),
 	{}
 };
 

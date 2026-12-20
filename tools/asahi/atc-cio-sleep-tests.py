@@ -48,6 +48,9 @@ def main():
                                    'false'),
         'drop-s2idle-plan': ('WRITE_ONCE(atcphy->cio_sleep_planned, planned);',
                              'WRITE_ONCE(atcphy->cio_sleep_planned, false && planned);'),
+        'power-off-held-s2idle': ('if (atcphy->pd_hold_sleep)\n\t\treturn 0;',
+                                  'if (false)\n\t\treturn 0;'),
+        'leak-pd-hold-sleep': ('atcphy->pd_hold_sleep = false;', ''),
     }
     variants = {'real': methods}
     for name, (old, new) in mutations.items():

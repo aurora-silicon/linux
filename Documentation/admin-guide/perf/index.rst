@@ -16,6 +16,7 @@ Performance monitor support
    starfive_starlink_pmu
    mrvl-odyssey-ddr-pmu
    mrvl-odyssey-tad-pmu
+   apple_mcc_pmu
    arm-ccn
    arm-cmn
    arm-ni
