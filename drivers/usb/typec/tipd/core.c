@@ -5415,36 +5415,46 @@ int tipd_suspend(struct tps6598x *tps)
 }
 EXPORT_SYMBOL_GPL(tipd_suspend);
 
-int tipd_resume(struct tps6598x *tps)
+/**
+ * tipd_resume_events - undo what tipd_suspend() did to the event interrupt and the poll
+ * @tps: the controller
+ *
+ * Also after a resume that failed: the transport enables the interrupt once, so a wake arm
+ * left in place keeps it disabled, and a poll not started again leaves a polled port without
+ * events, until the next boot.
+ */
+void tipd_resume_events(struct tps6598x *tps)
 {
-	int ret;
-
-	ret = tps6598x_check_mode(tps);
-	if (ret < 0)
-		return ret;
-
-	if (ret == TPS_MODE_PTCH) {
-		ret = tps->data->init(tps);
-		if (ret)
-			return ret;
-	}
-
-	if (tps->wakeup && tps->irq && !tps->sleep_event) {
-		if (tps->irq_wake_armed) {
-			disable_irq_wake(tps->irq);
-			tps->irq_wake_armed = false;
-			enable_irq(tps->irq);
-		}
-	} else if (!tps->wakeup && tps->reset) {
-		gpiod_set_value_cansleep(tps->reset, 0);
-		msleep(TPS_SETUP_MS);
+	if (tps->irq_wake_armed) {
+		disable_irq_wake(tps->irq);
+		tps->irq_wake_armed = false;
+		enable_irq(tps->irq);
 	}
 
 	if (!tps->irq)
 		queue_delayed_work(system_power_efficient_wq, &tps->wq_poll,
 				   msecs_to_jiffies(POLL_INTERVAL));
+}
+EXPORT_SYMBOL_GPL(tipd_resume_events);
 
-	return 0;
+int tipd_resume(struct tps6598x *tps)
+{
+	int ret;
+
+	ret = tps6598x_check_mode(tps);
+	if (ret == TPS_MODE_PTCH)
+		ret = tps->data->init(tps);
+	else if (ret > 0)
+		ret = 0;
+
+	if (!ret && !tps->wakeup && tps->reset) {
+		gpiod_set_value_cansleep(tps->reset, 0);
+		msleep(TPS_SETUP_MS);
+	}
+
+	tipd_resume_events(tps);
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(tipd_resume);
 
