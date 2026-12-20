@@ -5198,7 +5198,6 @@ impl SksmRenderGraph {
     /// descriptor, record, kick-ring, work-node, and item-ring stores in the full-system domain.
     /// Callers follow with work-ring submission (or an explicit `dsb_st`) before ringing the
     /// mailbox doorbell.
-    #[inline(always)]
     fn publish_item_prods(&self) {
         shim::dsb_st();
         let rel = cmd::sksm_pointer_prod_off(self.is_v26b123);
@@ -8997,7 +8996,6 @@ impl Queue {
         let is_m5 = sr.is_m5;
         let is_v26b123 = sr.is_v26b123;
         let is_hal400 = sr.is_hal400;
-        let has_gtp = sr.has_gtp;
         let g17d = is_m5 && crate::chip::m5_board().g17d_forms;
         let j813 = is_m5 && self.spec.is_j813_forms();
         let m5_host = is_m5 && !j813;
@@ -9012,7 +9010,7 @@ impl Queue {
         } else {
             Some(room2.as_mut().ok_or(ENODEV)?)
         };
-        let state_obj = &bulk.state_obj;
+        let (state_cpu, state_gva) = (bulk.state_obj.cpu, bulk.state_obj.gpu_va);
         let ordinal = sr.submitted;
         let is_first = ordinal == 0;
         let rslot = (ordinal as usize) % sksm_render_slots(is_m5);
@@ -9068,77 +9066,7 @@ impl Queue {
         let ta_ann_va = sr.records.gpu_va + (rec_off + 0x200) as u64;
         let fs_ann_va = sr.records.gpu_va + (rec_off + 0x300) as u64;
         let ts_va = sr.records.gpu_va + (rec_off + SKSM_REC_TS_OFF) as u64;
-        let state_off = rslot * sksm_state_slot_stride(is_hal400);
-        let (ta_page, fs_page, aux_page) =
-            sksm_state_pages_for(is_m5, is_hal400, self.num_clusters);
-        let deflake_va = sr.state_gva + state_off as u64;
-        let ta_status_va = deflake_va + ta_page as u64;
-        let [ta_usage_fw_va, fs_usage_fw_va] = if is_m5 {
-            let (off, usage) = m5_render_usage(sr.ta_support.gpu_va, rslot);
-            // SAFETY: rslot owns this pair within the support page until
-            // retirement. The ring publish orders these WC stores.
-            unsafe { core::ptr::write_bytes(sr.ta_support.cpu.add(off), 0, 2 * M5_USAGE_BYTES); }
-            usage
-        } else { [0; 2] };
-        let fs_status_va = deflake_va + fs_page as u64;
-        let fs_status_fw_va = state_obj.gpu_va + (state_off + fs_page) as u64;
-        let aux_fb_va = deflake_va + aux_page as u64;
-        let num_clusters: u32 = self.num_clusters;
-        // SAFETY: offsets lie inside `sksm_state_slot_stride(is_hal400)` of `state_obj`.
-        unsafe {
-            core::ptr::write_bytes(state_obj.cpu.add(state_off + ta_page), 0, 64);
-            core::ptr::write_bytes(state_obj.cpu.add(state_off + fs_page), 0, 64);
-            let zero_deflake = sr.aux_fb_dirty[rslot];
-            if zero_deflake {
-                let aux_bytes = if is_hal400 { hal400::AUX_FB_BYTES } else { 0x8000 };
-                core::ptr::write_bytes(state_obj.cpu.add(state_off + aux_page), 0, aux_bytes);
-                sr.aux_fb_dirty[rslot] = false;
-            }
-            if is_hal400 {
-                let deflake = core::slice::from_raw_parts_mut(
-                    state_obj.cpu.add(state_off), hal400::DEFLAKE_BYTES,
-                );
-                let _ = hal400::write_deflake_viewport(deflake, render_w, render_h, zero_deflake);
-            } else if !is_m5 && !is_v26b123 {
-                let vp = core::slice::from_raw_parts_mut(
-                    state_obj.cpu.add(state_off + 0x900), 0x28,
-                );
-                cmd::encode_sksm_viewport(
-                    vp, cmd.render.width_px.max(1), cmd.render.height_px.max(1), 0x0c00,
-                );
-            } else if num_clusters <= 4 {
-                let vp_off = if num_clusters == 4 { 0x1000 } else { 0x9c0 };
-                let vp = core::slice::from_raw_parts_mut(
-                    state_obj.cpu.add(state_off + vp_off), 0x28,
-                );
-                cmd::encode_sksm_viewport(
-                    vp, cmd.render.width_px.max(1), cmd.render.height_px.max(1), 0x3000,
-                );
-            }
-        }
-        let scene_idx = if is_m5 {
-            SKSM_PB_FIRST_SCENE + ((ordinal as usize) % (SKSM_PB_SCENES - SKSM_PB_FIRST_SCENE))
-        } else { SKSM_PB_FIRST_SCENE + rslot };
-        let scene_table_off: usize = if is_m5 { 0x400 } else { 0x38000 };
         let pb_counter_off: usize = if is_m5 { 0x200 } else { 0x28000 };
-        let scene_off = scene_table_off + scene_idx * 0x80;
-        // SAFETY: `scene_off + 0x80` and `0x0c` lie inside `pb_graph`.
-        unsafe {
-            core::ptr::write_volatile(sr.pb_graph.cpu.add(scene_off + 0x48).cast::<u32>(), 0);
-            core::ptr::copy_nonoverlapping(
-                1u64.to_le_bytes().as_ptr(), sr.pb_graph.cpu.add(scene_off + 0x4c), 8,
-            );
-            core::ptr::write_volatile(sr.pb_graph.cpu.add(0x0c).cast::<u32>(), sr.pb_slot.to_le());
-        }
-        let scene_va = pb_va + (scene_off as u64);
-        let scene_end_va = pb_va + (scene_table_off as u64) + (SKSM_PB_SCENES as u64) * 0x80;
-        let (scratch_slots, scratch_stride, metric_stride) = if is_m5 {
-            (SKSM_PB_SCENES, 64usize, 64usize)
-        } else { (0x24usize, 0x20usize, 4usize) };
-        let (pm_scratch, pm_metric) = cmd::sksm_scene_registers(
-            is_m5, scene_idx, sr.pb_scratch_gva, sr.metrics_client_gva, scratch_slots,
-            scratch_stride, metric_stride,
-        );
         let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
         sr.last_target_stamp = Some(target_stamp);
         let prev_target = target_stamp.wrapping_sub(0x100);
@@ -9164,45 +9092,110 @@ impl Queue {
             }
         };
         let m5_pair_busy = is_m5 && fragment_busy && busy(&sr.ta_support);
-        let (tilemap_va, layermeta_va, heapmeta_va) = {
-            let base_va = rec_gva + clear.start as u64;
-            // SAFETY: clear_range checked the slot and backing before commit.
-            // Publication orders the WC stores with the commands.
-            unsafe { core::ptr::write_bytes(rec_cpu.add(clear.start), 0, clear.len()) };
-            (base_va, base_va + layout.layer_off, base_va + layout.heap_off)
-        };
-        let tpc_size = layout.tpc;
-        let tpc_va = sr.tpc_in_use();
-        // Clustered tiling expects zeroed clustering metadata: give this render its slot's copy,
-        // zeroed as its record is, never one an earlier or still-running render of the target
-        // wrote. The render window (`render_depth`, the 32 slots) has retired the slot's
-        // previous render before this one is submitted.
-        if let Some((_, cpu)) = render_meta {
-            // SAFETY: `render_meta` checked the slot lies in the copies' kernel mapping.
-            // Publication orders the WC stores with the commands.
-            unsafe { core::ptr::write_bytes(cpu, 0, crate::target::META_SLOT_BYTES as usize) };
-        }
-        let gtp_va = sr.targets.geometry()
-            .gtp_va_with_meta(tpc_va, has_gtp, render_meta.map(|(gva, _)| gva));
-        let (sgx_2104, sgx_210c) = self.fw.sgx_render_hw_ids();
         #[inline(never)]
         #[allow(clippy::too_many_arguments)]
         fn encode_render_descriptors(
             q: &Queue, sr: &mut SksmRenderGraph, cmd: &DecodedCmd, rend_pair: usize,
             ta_desc_low_va: u64, fs_desc_low_va: u64, target_stamp: u32, ordinal: u64,
-            kick_ts: u64, pass_seq: u8, pb_va: u64, scene_va: u64, scene_end_va: u64,
-            pm_scratch: u64, pm_metric: u64, kick_record_va: u64, tilemap_va: u64,
-            heapmeta_va: u64, layermeta_va: u64, tpc_va: u64, tpc_size: u64, gtp_va: &[u64; 8],
-            deflake_va: u64, ta_status_va: u64, ta_usage_fw_va: u64, fs_status_va: u64,
-            fs_status_fw_va: u64, fs_usage_fw_va: u64, aux_fb_va: u64, ts_va: u64,
-            sgx_2104: u32, sgx_210c: u32, num_clusters: u32, fragment_busy: bool,
-            fs_aux_control: u64, rend_in_flight: usize, batch_renders: u16,
-            render_backlog: usize, wn_word: u32, ta_ids: u64, fs_ids: u64,
-            g17d: bool, j813: bool, mesh_storage: u64, desc_off: usize, rslot: usize,
+            kick_ts: u64, pass_seq: u8, pb_va: u64, kick_record_va: u64, ts_va: u64,
+            state_cpu: *mut u8, state_gva: u64, rec_gva: u64, rec_cpu: *mut u8,
+            layout: &SksmTargetLayout, clear: core::ops::Range<usize>,
+            render_meta: Option<(u64, *mut u8)>, render_w: u32, render_h: u32,
+            fragment_busy: bool, fs_aux_control: u64, rend_in_flight: usize,
+            batch_renders: u16, render_backlog: usize, wn_word: u32, ta_ids: u64,
+            fs_ids: u64, g17d: bool, j813: bool, mesh_storage: u64, desc_off: usize,
+            rslot: usize,
         ) -> (cmd::KickSlots, cmd::KickSlots) {
             let is_m5 = sr.is_m5;
             let is_hal400 = sr.is_hal400;
             let is_v26b123 = sr.is_v26b123;
+            let num_clusters: u32 = q.num_clusters;
+            let state_off = rslot * sksm_state_slot_stride(is_hal400);
+            let (ta_page, fs_page, aux_page) =
+                sksm_state_pages_for(is_m5, is_hal400, num_clusters);
+            let deflake_va = sr.state_gva + state_off as u64;
+            let ta_status_va = deflake_va + ta_page as u64;
+            let [ta_usage_fw_va, fs_usage_fw_va] = if is_m5 {
+                let (off, usage) = m5_render_usage(sr.ta_support.gpu_va, rslot);
+                // SAFETY: rslot owns this pair within the support page until
+                // retirement. The ring publish orders these WC stores.
+                unsafe { core::ptr::write_bytes(sr.ta_support.cpu.add(off), 0, 2 * M5_USAGE_BYTES); }
+                usage
+            } else { [0; 2] };
+            let fs_status_va = deflake_va + fs_page as u64;
+            let fs_status_fw_va = state_gva + (state_off + fs_page) as u64;
+            let aux_fb_va = deflake_va + aux_page as u64;
+            // SAFETY: offsets lie inside `sksm_state_slot_stride(is_hal400)` of `state_obj`.
+            unsafe {
+                core::ptr::write_bytes(state_cpu.add(state_off + ta_page), 0, 64);
+                core::ptr::write_bytes(state_cpu.add(state_off + fs_page), 0, 64);
+                let zero_deflake = sr.aux_fb_dirty[rslot];
+                if zero_deflake {
+                    let aux_bytes = if is_hal400 { hal400::AUX_FB_BYTES } else { 0x8000 };
+                    core::ptr::write_bytes(state_cpu.add(state_off + aux_page), 0, aux_bytes);
+                    sr.aux_fb_dirty[rslot] = false;
+                }
+                if is_hal400 {
+                    let deflake = core::slice::from_raw_parts_mut(
+                        state_cpu.add(state_off), hal400::DEFLAKE_BYTES,
+                    );
+                    let _ = hal400::write_deflake_viewport(deflake, render_w, render_h, zero_deflake);
+                } else if !is_m5 && !is_v26b123 {
+                    let vp = core::slice::from_raw_parts_mut(
+                        state_cpu.add(state_off + 0x900), 0x28,
+                    );
+                    cmd::encode_sksm_viewport(vp, render_w, render_h, 0x0c00);
+                } else if num_clusters <= 4 {
+                    let vp_off = if num_clusters == 4 { 0x1000 } else { 0x9c0 };
+                    let vp = core::slice::from_raw_parts_mut(
+                        state_cpu.add(state_off + vp_off), 0x28,
+                    );
+                    cmd::encode_sksm_viewport(vp, render_w, render_h, 0x3000);
+                }
+            }
+            let scene_idx = if is_m5 {
+                SKSM_PB_FIRST_SCENE + ((ordinal as usize) % (SKSM_PB_SCENES - SKSM_PB_FIRST_SCENE))
+            } else { SKSM_PB_FIRST_SCENE + rslot };
+            let scene_table_off: usize = if is_m5 { 0x400 } else { 0x38000 };
+            let scene_off = scene_table_off + scene_idx * 0x80;
+            // SAFETY: `scene_off + 0x80` and `0x0c` lie inside `pb_graph`.
+            unsafe {
+                core::ptr::write_volatile(sr.pb_graph.cpu.add(scene_off + 0x48).cast::<u32>(), 0);
+                core::ptr::copy_nonoverlapping(
+                    1u64.to_le_bytes().as_ptr(), sr.pb_graph.cpu.add(scene_off + 0x4c), 8,
+                );
+                core::ptr::write_volatile(sr.pb_graph.cpu.add(0x0c).cast::<u32>(), sr.pb_slot.to_le());
+            }
+            let scene_va = pb_va + (scene_off as u64);
+            let scene_end_va = pb_va + (scene_table_off as u64) + (SKSM_PB_SCENES as u64) * 0x80;
+            let (scratch_slots, scratch_stride, metric_stride) = if is_m5 {
+                (SKSM_PB_SCENES, 64usize, 64usize)
+            } else { (0x24usize, 0x20usize, 4usize) };
+            let (pm_scratch, pm_metric) = cmd::sksm_scene_registers(
+                is_m5, scene_idx, sr.pb_scratch_gva, sr.metrics_client_gva, scratch_slots,
+                scratch_stride, metric_stride,
+            );
+            let (tilemap_va, layermeta_va, heapmeta_va) = {
+                let base_va = rec_gva + clear.start as u64;
+                // SAFETY: clear_range checked the slot and backing before commit.
+                // Publication orders the WC stores with the commands.
+                unsafe { core::ptr::write_bytes(rec_cpu.add(clear.start), 0, clear.len()) };
+                (base_va, base_va + layout.layer_off, base_va + layout.heap_off)
+            };
+            let tpc_size = layout.tpc;
+            let tpc_va = sr.tpc_in_use();
+            // Clustered tiling expects zeroed clustering metadata: give this render its slot's copy,
+            // zeroed as its record is, never one an earlier or still-running render of the target
+            // wrote. The render window (`render_depth`, the 32 slots) has retired the slot's
+            // previous render before this one is submitted.
+            if let Some((_, cpu)) = render_meta {
+                // SAFETY: `render_meta` checked the slot lies in the copies' kernel mapping.
+                // Publication orders the WC stores with the commands.
+                unsafe { core::ptr::write_bytes(cpu, 0, crate::target::META_SLOT_BYTES as usize) };
+            }
+            let gtp_va = sr.targets.geometry()
+                .gtp_va_with_meta(tpc_va, sr.has_gtp, render_meta.map(|(gva, _)| gva));
+            let (sgx_2104, sgx_210c) = q.fw.sgx_render_hw_ids();
             let rargs = SksmRenderArgs {
                 pkt: &cmd.render,
                 usc_exec_base: q.usc_exec_base,
@@ -9237,7 +9230,7 @@ impl Queue {
                 layermeta_va,
                 tpc_va,
                 tpc_size,
-                gtp_va: *gtp_va,
+                gtp_va,
                 deflake_va,
                 ta_status_va,
                 ta_usage_fw_va,
@@ -9300,42 +9293,52 @@ impl Queue {
         }
         let (ta_rce, fs_rce) = encode_render_descriptors(
             self, sr, cmd, rend_pair, ta_desc_low_va, fs_desc_low_va, target_stamp, ordinal,
-            kick_ts, pass_seq, pb_va, scene_va, scene_end_va, pm_scratch, pm_metric,
-            kick_record_va, tilemap_va, heapmeta_va, layermeta_va, tpc_va, tpc_size, &gtp_va,
-            deflake_va, ta_status_va, ta_usage_fw_va, fs_status_va, fs_status_fw_va,
-            fs_usage_fw_va, aux_fb_va, ts_va, sgx_2104, sgx_210c, num_clusters, fragment_busy,
+            kick_ts, pass_seq, pb_va, kick_record_va, ts_va, state_cpu, state_gva, rec_gva,
+            rec_cpu, &layout, clear, render_meta, render_w, render_h, fragment_busy,
             if j813 { 0 } else { m5_order.fs_aux_control }, rend_in_flight, batch_renders,
             render_backlog, wn_word, ta_ids, fs_ids, g17d, j813, mesh_storage, desc_off, rslot,
         );
         let init_bm_va = sr.records.gpu_va + (rec_off + 0x400) as u64;
         let emit_init_bm = is_v26b123 && !sr.pb_initialized;
         let prev_seed = prev_ts | (u64::from(pass_seq.wrapping_sub(1)) << 40);
-        // SAFETY: `rec_off + SKSM_REC_TS_OFF + 0x20 <= records.size`.
-        unsafe {
-            let rbase = sr.records.cpu.add(rec_off);
-            core::ptr::write_bytes(rbase.add(SKSM_REC_TS_OFF), 0, 0x20);
-            if emit_init_bm {
-                let init_bm = core::slice::from_raw_parts_mut(rbase.add(0x400), 0x18);
-                cmd::encode_sksm_init_buffer_manager(
-                    init_bm, self.vm.asid(), sr.pb_slot, pb_va, target_stamp,
-                );
-            }
-            if emit_cfg {
-                let cfg = core::slice::from_raw_parts_mut(rbase, 0x1c0);
-                self.encode_render_configs(
-                    sr, cfg, is_first, cfg_update, cfg_update.then_some([prev_seed; 2]),
-                );
-            }
-            let ta = core::slice::from_raw_parts_mut(rbase.add(0x200), 0x40);
-            let fs = core::slice::from_raw_parts_mut(rbase.add(0x300), 0x40);
-            if m5_host {
-                cmd::encode_sksm_kick_predecessor(ta, sr.ta_qid, kick_ts);
-                cmd::encode_sksm_kick_predecessor(fs, sr.fs_qid, kick_ts);
-            } else {
-                cmd::encode_sksm_kick_announce(ta, sr.ta_qid, prio, 0, kick_ts);
-                cmd::encode_sksm_kick_announce(fs, sr.fs_qid, prio, 1, kick_ts);
+        #[inline(never)]
+        #[allow(clippy::too_many_arguments)]
+        fn encode_sksm_render_records(
+            q: &Queue, sr: &SksmRenderGraph, rec_off: usize, pb_va: u64, target_stamp: u32,
+            emit_init_bm: bool, emit_cfg: bool, is_first: bool, cfg_update: bool,
+            prev_seed: u64, m5_host: bool, prio: u8, kick_ts: u64,
+        ) {
+            // SAFETY: `rec_off + SKSM_REC_TS_OFF + 0x20 <= records.size`.
+            unsafe {
+                let rbase = sr.records.cpu.add(rec_off);
+                core::ptr::write_bytes(rbase.add(SKSM_REC_TS_OFF), 0, 0x20);
+                if emit_init_bm {
+                    let init_bm = core::slice::from_raw_parts_mut(rbase.add(0x400), 0x18);
+                    cmd::encode_sksm_init_buffer_manager(
+                        init_bm, q.vm.asid(), sr.pb_slot, pb_va, target_stamp,
+                    );
+                }
+                if emit_cfg {
+                    let cfg = core::slice::from_raw_parts_mut(rbase, 0x1c0);
+                    q.encode_render_configs(
+                        sr, cfg, is_first, cfg_update, cfg_update.then_some([prev_seed; 2]),
+                    );
+                }
+                let ta = core::slice::from_raw_parts_mut(rbase.add(0x200), 0x40);
+                let fs = core::slice::from_raw_parts_mut(rbase.add(0x300), 0x40);
+                if m5_host {
+                    cmd::encode_sksm_kick_predecessor(ta, sr.ta_qid, kick_ts);
+                    cmd::encode_sksm_kick_predecessor(fs, sr.fs_qid, kick_ts);
+                } else {
+                    cmd::encode_sksm_kick_announce(ta, sr.ta_qid, prio, 0, kick_ts);
+                    cmd::encode_sksm_kick_announce(fs, sr.fs_qid, prio, 1, kick_ts);
+                }
             }
         }
+        encode_sksm_render_records(
+            self, sr, rec_off, pb_va, target_stamp, emit_init_bm, emit_cfg, is_first,
+            cfg_update, prev_seed, m5_host, prio, kick_ts,
+        );
         let ke_off = kick_entry_off(kick_ts);
         // The paired HAL200 plan already contains both explicit and implicit waits.
         let prior_render = if is_m5 { render_covered(cmd) } else {
@@ -9624,14 +9627,21 @@ impl Queue {
                 initbm: false,
             },
         );
-        if !is_m5 {
+        #[inline(never)]
+        #[allow(clippy::too_many_arguments)]
+        fn retain_non_m5_render_fences(
+            q: &Queue, g: &mut QueueInner, fw_waits: &FwWaits, cmd: &DecodedCmd,
+            rend_slot: &Arc<StampSlot>, rend_pair: usize, other_pair: usize,
+            paired_hal200: bool, stamp_val: u64, producer: Option<Fence>,
+            other_stamp: Option<u64>,
+        ) {
             if let Some(p) = producer.as_ref() {
-                self.stamp_slot.note_firmware_consumer(p);
+                q.stamp_slot.note_firmware_consumer(p);
                 rend_slot.set_producer(stamp_val, p);
             }
             let mut saved = [producer, None];
             if paired_hal200 {
-                let other = if other_pair == 0 { Some(&*self.render_stamp_slot) } else {
+                let other = if other_pair == 0 { Some(&*q.render_stamp_slot) } else {
                     g.render_sibling.as_ref().map(|s| &*s.slot)
                 };
                 if let (Some(slot), Some(stamp)) = (other, other_stamp) {
@@ -9648,6 +9658,12 @@ impl Queue {
                 }
             }
             g.retain(render_engine(rend_pair), stamp_val, cmd, saved);
+        }
+        if !is_m5 {
+            retain_non_m5_render_fences(
+                self, g, fw_waits, cmd, rend_slot, rend_pair, other_pair,
+                paired_hal200, stamp_val, producer, other_stamp,
+            );
         }
         #[inline(never)]
         #[allow(clippy::too_many_arguments)]
