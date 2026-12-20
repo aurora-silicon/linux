@@ -17,6 +17,7 @@ PRELUDE = r"""
 static int pm_suspend_target_state = PM_SUSPEND_MEM;
 #define READ_ONCE(x) (x)
 #define BIT(n) (1UL << (n))
+#define BITS_PER_LONG 64
 #define PCI_SLOT(x) (((x) >> 3) & 31)
 #define PCI_FUNC(x) ((x) & 7)
 struct pci_dev;
@@ -34,7 +35,7 @@ struct apple_pcie_port {
 struct apple_pcie {
   struct apple_pcie_port *t6050_port;
   bool t6050_woke, t6050_warm_done, t6050_keep_alive, t6050_lost, t6050_down;
-  unsigned long t6050_cold_lost;
+  unsigned long t6050_cold_lost, t6050_keep;
   unsigned int t6050_retired_fns, t6050_reset_slot;
 };
 struct pci_host_bridge {
@@ -102,10 +103,16 @@ int main(void) {
     host.t6050_cold_lost = mask;
     for (int saved = 0; saved < 2; saved++) {
       ports[1].cold_rp_state = saved;
-      assert(pci_pm_config_unavailable(&sd) == (saved && (mask & 2)));
-      assert(!pci_pm_config_unavailable(&port));
-      assert(!pci_pm_config_unavailable(&other));
-      checked += 3;
+      for (int keep = 0; keep < 4; keep++) {
+        /* A port kept over the sleep is unreachable while it is still lost. */
+        host.t6050_keep = keep;
+        assert(pci_pm_config_unavailable(&sd) ==
+               ((saved && (mask & 2)) || (keep & mask & 2)));
+        assert(pci_pm_config_unavailable(&port) == !!(keep & mask & 1));
+        assert(!pci_pm_config_unavailable(&other));
+        checked += 3;
+      }
+      host.t6050_keep = 0;
     }
   }
   printf("PASS %u routing cases, %u matching endpoints, opt-out default "
@@ -127,8 +134,10 @@ def main():
     parser.add_argument("--cc", default="cc")
     args = parser.parse_args()
     pci = args.source / "drivers/pci"
-    host = function(pci / "controller/pcie-apple.c",
-                    "static bool apple_pcie_t6050_config_unavailable(")
+    source = pci / "controller/pcie-apple.c"
+    host = function(source, "static bool apple_pcie_t6050_config_unavailable(")
+    if "apple_pcie_t6050_kept_unreachable(" in host:
+        host = function(source, "static bool apple_pcie_t6050_kept_unreachable(") + host
     core = function(pci / "pci-driver.c", "static bool pci_pm_config_unavailable(")
     with tempfile.TemporaryDirectory() as directory:
         binary = Path(directory) / "resume"
