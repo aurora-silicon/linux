@@ -8664,6 +8664,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_classic_compute_tx_coalesce() {
+        use queue::{
+            can_coalesce_classic_compute, may_defer_classic_doorbell as defer,
+            ClassicComputeSubmit, CLASSIC_COMPUTE_COALESCE_MAX_RING_ENTRIES as CAP,
+        };
+        let cc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16);
+        let mk = |head: u16, new_q: bool, entries: u32| ClassicComputeSubmit {
+            qinfo_va: 0x3000, head, event_id: 0x42, new_queue: new_q, entries,
+        };
+
+        let mb = FakeMailbox::new();
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb), FakeQueueLock::lock(&mb));
+            let mut h = 250u16;
+            for i in 0..16usize {
+                h = (h + 1) & 0xff;
+                let next = (i + 1 < 16).then_some(&cc);
+                let d = defer(true, true, false, next, true);
+                let coalesce = d && next.is_some();
+                db.publish_classic_compute(mk(h, false, 1), 2, coalesce, d);
+            }
+            eqs!(mb.tx_len.get() => 1, mb.rh() => (0, 1));
+            queue::unlock_then_ring(g, &mut db);
+            eqs!(
+                mb.tx_len.get() => 1,
+                mb.rh() => (1, 0),
+                mb.tx_rec(0) => Some((2, 0x3000, (250 + 16) & 0xff, 0x42, false))
+            );
+        }
+
+        let base = mk(10, false, CAP - 1);
+        checks!(
+            can_coalesce_classic_compute(&base, &mk(11, false, 1)),
+            !can_coalesce_classic_compute(&base, &mk(12, false, 2)),
+            !can_coalesce_classic_compute(&base, &mk(11, true, 1))
+        );
+    }
+
     fn fw_va(o: u64) -> u64 { 0xffff_fc20_0000_0000 | o }
 
     fn mesa_ray_query(layout: u64, pool: u64) -> uapi::drm_aurora_ray_query {

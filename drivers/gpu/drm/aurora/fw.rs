@@ -8289,6 +8289,53 @@ impl Firmware {
         self.enqueue_classic_work_ordered(room, qinfo_va, head, event_slot, new_queue, None)
     }
 
+    /// Write a Classic 24-byte TX SubmitRecord without advancing the producer index.
+    ///
+    /// # Safety
+    /// Caller guarantees `priv_cpu` covers `CLASSIC_PRIV_CLUSTER_SIZE`, `ch < 3`, and
+    /// `prod < 256`.
+    #[inline]
+    unsafe fn write_classic_tx_rec(
+        priv_cpu: *mut u8, ring_hdr: usize, ch: usize, prod: u32,
+        qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
+    ) {
+        let rg_off = 0x31000 + ch * 0x2000;
+        let rec_off = rg_off + ring_hdr + (prod as usize) * 0x18;
+        // SAFETY: offsets are inside `priv_cluster` (`CLASSIC_PRIV_CLUSTER_SIZE` bytes).
+        unsafe {
+            let p = priv_cpu.add(rec_off);
+            let slice = core::slice::from_raw_parts_mut(p, 0x18);
+            slice.fill(0);
+            put_u64(slice, 0x00, shim::timer_counter());
+            put_u64(slice, 0x08, qinfo_va);
+            put_u32(slice, 0x10, ch as u32);
+            slice[0x14..0x16].copy_from_slice(&head.to_le_bytes());
+            slice[0x16] = event_slot;
+            slice[0x17] = u8::from(new_queue);
+        }
+    }
+
+    /// Advance a Classic TX ring producer index.
+    ///
+    /// # Safety
+    /// Caller guarantees `priv_cpu` covers `CLASSIC_PRIV_CLUSTER_SIZE` and `ch < 3`.
+    #[inline]
+    unsafe fn write_classic_tx_prod(
+        priv_cpu: *mut u8, ring_hdr: usize, ch: usize, next_prod: u32,
+    ) {
+        let st_off = 0x400 + ch * 0x40;
+        let rg_off = 0x31000 + ch * 0x2000;
+        // SAFETY: offsets are inside `priv_cluster` (`CLASSIC_PRIV_CLUSTER_SIZE` bytes).
+        unsafe {
+            let wp = if ring_hdr != 0 {
+                priv_cpu.add(rg_off).cast::<u32>()
+            } else {
+                priv_cpu.add(st_off + 0x20).cast::<u32>()
+            };
+            core::ptr::write_volatile(wp, next_prod.to_le());
+        }
+    }
+
     pub(crate) fn enqueue_classic_work_ordered(
         &self, room: &mut RingRoom<'_>, qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
         render_order: Option<(u32, u64)>,
@@ -8305,35 +8352,82 @@ impl Firmware {
                 return Ok(ch as u32);
             }
         }
-        let st_off = 0x400 + ch * 0x40;
-        let rg_off = 0x31000 + ch * 0x2000;
         let prod = tx.prod[ch] & 0xff;
-        let rec_off = rg_off + ring_hdr + (prod as usize) * 0x18;
+        let next_prod = (prod + 1) & 0xff;
         // SAFETY: offsets are inside `priv_cluster` (`CLASSIC_PRIV_CLUSTER_SIZE` bytes).
         unsafe {
-            let p = priv_cpu.add(rec_off);
-            let slice = core::slice::from_raw_parts_mut(p, 0x18);
-            slice.fill(0);
-            put_u64(slice, 0x00, shim::timer_counter());
-            put_u64(slice, 0x08, qinfo_va);
-            put_u32(slice, 0x10, ch as u32);
-            slice[0x14..0x16].copy_from_slice(&head.to_le_bytes());
-            slice[0x16] = event_slot;
-            slice[0x17] = u8::from(new_queue);
+            Self::write_classic_tx_rec(
+                priv_cpu, ring_hdr, ch, prod, qinfo_va, head, event_slot, new_queue,
+            );
+            // Full-system barrier orders prior QSTATE writes and the TX SubmitRecord before prod.
             shim::dsb_sy();
-            let next_prod = (prod + 1) & 0xff;
             tx.prod[ch] = next_prod;
-            if ring_hdr != 0 {
-                let wp = priv_cpu.add(rg_off).cast::<u32>();
-                core::ptr::write_volatile(wp, next_prod.to_le());
-            } else {
-                let wp = priv_cpu.add(st_off + 0x20).cast::<u32>();
-                core::ptr::write_volatile(wp, next_prod.to_le());
-            }
+            Self::write_classic_tx_prod(priv_cpu, ring_hdr, ch, next_prod);
             shim::dsb_sy();
         }
         drop(tx);
         Ok(ch as u32)
+    }
+
+    /// Enqueue a Classic render FS+TA pair under one RTKit guard, one power-service check, and
+    /// one `classic_tx` lock while preserving strict FS-before-TA ordering and monotonic TX
+    /// SubmitRecords.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn enqueue_classic_render_pair(
+        &self, fs_room: &mut RingRoom<'_>, ta_room: &mut RingRoom<'_>,
+        fs_qinfo_va: u64, fs_head: u16, fs_event_slot: u8,
+        ta_qinfo_va: u64, ta_head: u16, ta_event_slot: u8,
+        new_queue: bool, pair_id: u32, seq: u64,
+    ) -> Result<(u32, u32)> {
+        let ring_hdr: usize = if self.spec.has_classic_ring_header_tx() { 8 } else { 0 };
+        let Some(_rtk) = self.acquire_rtk_pri() else { return Err(ENODEV); };
+        let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
+        if priv_cpu.is_null() { return Err(ENODEV); }
+        self.classic_power_service(true);
+        let mut tx = self.classic_tx.lock();
+        let fs_ch = fs_room.take(&mut tx.reserved);
+        let ta_ch = ta_room.take(&mut tx.reserved);
+        let fs_ok = tx.render_tx.admit(fs_ch, pair_id as usize, fs_qinfo_va, seq, new_queue);
+        let ta_ok = tx.render_tx.admit(ta_ch, pair_id as usize, ta_qinfo_va, seq, new_queue);
+        if !fs_ok && !ta_ok {
+            return Ok((fs_ch as u32, ta_ch as u32));
+        }
+        let fs_prod = tx.prod[fs_ch] & 0xff;
+        let ta_prod = tx.prod[ta_ch] & 0xff;
+        // SAFETY: offsets are inside `priv_cluster` (`CLASSIC_PRIV_CLUSTER_SIZE` bytes).
+        unsafe {
+            if fs_ok {
+                Self::write_classic_tx_rec(
+                    priv_cpu, ring_hdr, fs_ch, fs_prod, fs_qinfo_va, fs_head, fs_event_slot,
+                    new_queue,
+                );
+            }
+            if ta_ok {
+                Self::write_classic_tx_rec(
+                    priv_cpu, ring_hdr, ta_ch, ta_prod, ta_qinfo_va, ta_head, ta_event_slot,
+                    new_queue,
+                );
+            }
+            // Full-system barrier orders prior QSTATE stores and both SubmitRecords before prod.
+            shim::dsb_sy();
+            if fs_ok {
+                let next_fs = (fs_prod + 1) & 0xff;
+                tx.prod[fs_ch] = next_fs;
+                Self::write_classic_tx_prod(priv_cpu, ring_hdr, fs_ch, next_fs);
+            }
+            if fs_ok && ta_ok {
+                // Pure WC store-to-store ordering keeps FS visible strictly before TA.
+                shim::dsb_st();
+            }
+            if ta_ok {
+                let next_ta = (ta_prod + 1) & 0xff;
+                tx.prod[ta_ch] = next_ta;
+                Self::write_classic_tx_prod(priv_cpu, ring_hdr, ta_ch, next_ta);
+            }
+            shim::dsb_sy();
+        }
+        drop(tx);
+        Ok((fs_ch as u32, ta_ch as u32))
     }
 
     pub(crate) fn ring_classic_doorbell(&self, ch: u32) -> Result {
