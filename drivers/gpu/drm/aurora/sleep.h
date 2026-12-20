@@ -13,6 +13,7 @@ struct apple_mbox;
 #define AURORA_SLEEP_F_COMMIT_RAISES		BIT(3)
 #define AURORA_SLEEP_F_STRICT_RAISE_POLL	BIT(4)
 #define AURORA_SLEEP_F_BUSY_TOLERANT_LOWER	BIT(5)
+#define AURORA_SLEEP_F_IDLE_OFF			BIT(9)
 
 struct aurora_sleep_peer {
 	struct apple_rtkit *rtk;
@@ -56,6 +57,8 @@ u64 aurora_shim_readq(const void __iomem *ptr);
 void aurora_shim_writeq(u64 val, void __iomem *ptr);
 int aurora_shim_memory_sysfs_register(struct device *dev, void *ctx,
 				      aurora_stage_a_show_fn show);
+int aurora_shim_stats_sysfs_register(struct device *dev, void *ctx,
+				     aurora_stage_a_show_fn show);
 int aurora_shim_stage_a_sysfs_register(struct device *dev, void *ctx,
 				       aurora_stage_a_show_fn show,
 				       aurora_stage_a_store_fn store);

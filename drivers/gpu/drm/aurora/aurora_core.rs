@@ -61,6 +61,14 @@ kernel::module_platform_driver! {
             default: 5000,
             description: "Hardware hang timeout in milliseconds",
         },
+        g13_g14_support: i32 {
+            default: -1,
+            description: "M1/M2 (G13/G14) binding (-1=auto: off with DRM_ASAHI, 0=off, 1=on)",
+        },
+        g15_plus_support: i32 {
+            default: -1,
+            description: "M3+ (G15/G16/G17/G18) binding (-1=auto: enabled, 0=disabled, 1=enabled)",
+        },
     },
 }
 
@@ -839,6 +847,25 @@ mod tests {
     }
 
     #[test]
+    fn test_pt_downgrade_cached_range() {
+        let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
+        let va = 0x70_0000_0000u64;
+        let cached_pages = [0x4000_0000u64, 0x4000_4000];
+        let uncached_pages = [0x4000_8000u64, 0x4000_c000];
+        ok!(pt.map_fw_pages(va, &cached_pages, uat::PTE_GPU_CACHED_RW));
+        ok!(pt.map_fw_pages(va + 2 * 16384, &uncached_pages, uat::PTE_GPU_SHARED_RW));
+        eqs!(pt.downgrade_cached_range(va, 4 * 16384) => 2);
+        eqs!(
+            pt.lookup(va) => cached_pages[0] | uat::PTE_GPU_SHARED_RW,
+            pt.lookup(va + 16384) => cached_pages[1] | uat::PTE_GPU_SHARED_RW,
+            pt.lookup(va + 2 * 16384) => uncached_pages[0] | uat::PTE_GPU_SHARED_RW,
+            pt.downgrade_cached_range(va, 4 * 16384) => 0,
+            pt.unmap_range(va, 4 * 16384) => 4
+        );
+        free_pt(&mut pt);
+    }
+
+    #[test]
     fn test_vm_downgrade_cached_overlaps() {
         const PG: u64 = 0x4000;
         let (c_rw, c_ro) = (VM_RW | VM_CA, VM_RO | VM_CA);
@@ -896,7 +923,7 @@ mod tests {
             pt.clear_range(base + SLOT + PG, PG) => 1,
             pt.lookup(base + SLOT + PG) => 0, pt.lookup(base + SLOT + 2 * PG) => zero,
             pt.clear_range(base, SLOT) => 2048, pt.l3_dma_of(base) => 0, pt.lookup(base) => 0);
-        pt.reclaim_empty(base, 3 * SLOT);
+        checks!(!pt.reclaim_empty(base, 3 * SLOT));
         checks!(pt.take_freed_pt().is_empty());
         set_c(&mut pt, base, SLOT, uat::CONST_SCRATCH, scratch);
         eqs!(pt.lookup(base + PG) => scratch);
@@ -910,7 +937,7 @@ mod tests {
         set_c(&mut pt, b2, SLOT, uat::CONST_ZERO, zero);
         eqs!(pt.l3_dma_of(b2) => own, pt.clear_range(b2 + PG, PG) => 1,
             pt.lookup(b2) => zero, pt.lookup(b2 + PG) => 0,
-            pt.unmap_range(base, 16 * SLOT) => 3 * 2048);
+            pt.unmap_range(base, 16 * SLOT) => 3 * 2048, pt.l2_dma(1) => 0);
         free_pt(&mut pt);
     }
 
@@ -932,12 +959,12 @@ mod tests {
         eqs!(pt.clear_range(va, size) => 4, pt.pt_pages => base + 3);
         pt.write_user(va, 16384, VM_RW, |_| 0x5000_0000);
         eqs!(pt.lookup(va) & uat::PTE_ADDR_MASK => 0x5000_0000);
-        pt.reclaim_empty(va, size);
+        checks!(!pt.reclaim_empty(va, size));
         let freed = pt.take_freed_pt();
         eqs!(pt.pt_pages => base + 2, freed.len() => 1);
         uat::PgTable::free_pt_pages(core::ptr::null_mut(), freed);
-        checks!(pt.lookup(va) != 0);
-        eqs!(pt.unmap_range(va, size) => 1, pt.pt_pages => base + 1);
+        checks!(pt.lookup(va) != 0, pt.l2_dma(0) != 0);
+        eqs!(pt.unmap_range(va, size) => 1, pt.pt_pages => base, pt.l2_dma(0) => 0);
         free_pt(&mut pt);
 
         let mut pt = ok!(uat::PgTable::new_user(core::ptr::null_mut()));
@@ -946,18 +973,129 @@ mod tests {
         let tables = pt.pt_pages;
         eqs!(pt.unmap_range(va, size) => 4);
         let freed = pt.take_freed_pt();
-        let kept = [ok!(freed.first()).1, ok!(freed.get(1)).1];
-        eqs!(freed.len() => 2);
+        let kept = [ok!(freed.first()).1, ok!(freed.get(1)).1, ok!(freed.get(2)).1];
+        eqs!(freed.len() => 3);
         checks!(pt.keep_spare(freed).is_empty());
-        eqs!(pt.pt_pages => tables - 2);
+        eqs!(pt.pt_pages => tables - 3, pt.l2_dma(0) => 0, pt.spare_pages() => 3);
         ok!(pt.prepare(va, size));
-        eqs!(pt.pt_pages => tables, pt.lookup(va) => 0);
+        eqs!(pt.pt_pages => tables, pt.lookup(va) => 0, pt.spare_pages() => 0);
         pt.write_user(va, size, VM_RW, |_| 0x5000_0000);
         eqs!(pt.lookup(va + 3 * 16384) & uat::PTE_ADDR_MASK => 0x5000_0000);
-        checks!(kept.contains(&pt.l3_dma_of(va)));
+        checks!(kept.contains(&pt.l3_dma_of(va)), kept.contains(&pt.l2_dma(0)));
         eqs!(pt.unmap_range(va, size) => 4);
         let freed = pt.take_freed_pt();
         checks!(pt.keep_spare(freed).is_empty());
+    }
+
+    #[test]
+    fn test_pt_l2_reclaim_and_drain_spare() {
+        const PG: u64 = 0x4000;
+        const SLOT: u64 = 1 << uat::L2_SHIFT;
+        const L1_SPAN: u64 = 1 << uat::L1_SHIFT;
+        let p = core::ptr::null_mut();
+
+        let mut pt = ok!(uat::PgTable::new(p));
+        let base_pages = pt.pt_pages;
+        let va1_a = L1_SPAN;
+        let va1_b = L1_SPAN + 7 * SLOT;
+        let va1_c = L1_SPAN + 2 * SLOT;
+        let va3 = 3 * L1_SPAN + 3 * SLOT;
+
+        /* Map across multiple L1 and L2 slots; verify hardware L3 DMA readback. */
+        ok!(pt.map_user_range(va1_a, 0x4000_0000, 2 * PG, VM_RW, false));
+        ok!(pt.map_user_range(va1_b, 0x5000_0000, 2 * PG, VM_RO, false));
+        ok!(pt.map_user_range(va3, 0x6000_0000, PG, VM_RW, false));
+        let l3_a = pt.l3_dma_of(va1_a);
+        let l3_b = pt.l3_dma_of(va1_b);
+        let l3_3 = pt.l3_dma_of(va3);
+        let l2_1 = pt.l2_dma(1);
+        let l2_3 = pt.l2_dma(3);
+        checks!(l3_a != 0, l3_b != 0, l3_3 != 0, l3_a != l3_b, l2_1 != 0, l2_3 != 0);
+        eqs!(l3_a & !uat::PTE_ADDR_MASK => 0, l3_b & !uat::PTE_ADDR_MASK => 0,
+            l3_3 & !uat::PTE_ADDR_MASK => 0,
+            pt.lookup(va1_a) & uat::PTE_ADDR_MASK => 0x4000_0000,
+            pt.lookup(va1_a + PG) & uat::PTE_ADDR_MASK => 0x4000_4000,
+            pt.lookup(va1_b + PG) & uat::PTE_ADDR_MASK => 0x5000_4000,
+            pt.lookup(va3) & uat::PTE_ADDR_MASK => 0x6000_0000,
+            pt.pt_pages => base_pages + 5);
+        // SAFETY: `pt.l1_cpu` is a valid L1 page with at least 4 entries.
+        let l1_desc_1 = unsafe { core::ptr::read_volatile(pt.l1_cpu.add(1)) };
+        eqs!(l1_desc_1 => (l2_1 & uat::PTE_ADDR_MASK) | uat::PTE_VALID | uat::PTE_TABLE);
+
+        /* Link a constant table in L1[1], then drop both owned L3s: L2[1] must stay live. */
+        let zero = uat::encode_user_pte(0x7000_0000, VM_RO);
+        ok!(pt.prepare_const(va1_c, SLOT, uat::CONST_ZERO, zero));
+        pt.write_const(va1_c, SLOT, uat::CONST_ZERO);
+        let const_dma = pt.l3_dma_of(va1_c);
+        checks!(const_dma != 0, const_dma != l3_a);
+        eqs!(pt.clear_range(va1_a, 2 * PG) => 2);
+        checks!(!pt.reclaim_empty(va1_a, 2 * PG));
+        eqs!(pt.l3_dma_of(va1_a) => 0, pt.l3_dma_of(va1_b) => l3_b, pt.l2_dma(1) => l2_1);
+        eqs!(pt.clear_range(va1_b, 2 * PG) => 2);
+        checks!(!pt.reclaim_empty(va1_b, 2 * PG));
+        eqs!(pt.l3_dma_of(va1_b) => 0, pt.l3_dma_of(va1_c) => const_dma, pt.l2_dma(1) => l2_1);
+        free_pt(&mut pt);
+
+        /* Clearing the last constant slot in L1[1] must reclaim the now-empty L2[1]. */
+        eqs!(pt.clear_range(va1_c, SLOT) => 2048);
+        checks!(pt.reclaim_empty(va1_c, SLOT));
+        let freed = pt.take_freed_pt();
+        eqs!(freed.len() => 1, ok!(freed.first()).1 => l2_1, pt.l2_dma(1) => 0);
+        // SAFETY: `pt.l1_cpu` is a valid L1 page.
+        eqs!(unsafe { core::ptr::read_volatile(pt.l1_cpu.add(1)) } => 0);
+        uat::PgTable::free_pt_pages(p, freed);
+
+        /* Multi-L1 reclaim drops L1[3]'s L3 and L2 while skipping already-empty L1 slots. */
+        eqs!(pt.clear_range(va3, PG) => 1);
+        checks!(pt.reclaim_empty(L1_SPAN, 3 * L1_SPAN));
+        let freed = pt.take_freed_pt();
+        eqs!(freed.len() => 2, pt.l2_dma(3) => 0);
+        checks!(freed.iter().any(|&(_, d)| d == l3_3), freed.iter().any(|&(_, d)| d == l2_3));
+        // SAFETY: `pt.l1_cpu` is a valid L1 page.
+        eqs!(unsafe { core::ptr::read_volatile(pt.l1_cpu.add(3)) } => 0);
+        uat::PgTable::free_pt_pages(p, freed);
+        /* Only L1 + the shared CONST_ZERO table remain allocated. */
+        eqs!(pt.pt_pages => base_pages + 1);
+
+        /* Explicitly preallocated (pinned) L2 stays linked even after its last L3 is unmapped. */
+        let pinned_dma = ok!(pt.prealloc_l2(5));
+        let va5 = 5 * L1_SPAN;
+        ok!(pt.map_user_range(va5, 0x8000_0000, PG, VM_RW, false));
+        eqs!(pt.clear_range(va5, PG) => 1);
+        checks!(!pt.reclaim_empty(va5, PG));
+        eqs!(pt.l2_dma(5) => pinned_dma, pt.l3_dma_of(va5) => 0);
+        free_pt(&mut pt);
+
+        /* Remapping the reclaimed L1[1] VA works cleanly and reclaims back to baseline. */
+        ok!(pt.map_user_range(va1_a, 0x9000_0000, 2 * PG, VM_RW, false));
+        checks!(pt.l2_dma(1) != 0, pt.l3_dma_of(va1_a) != 0);
+        eqs!(pt.lookup(va1_a) & uat::PTE_ADDR_MASK => 0x9000_0000,
+            pt.lookup(va1_a + PG) & uat::PTE_ADDR_MASK => 0x9000_4000,
+            pt.unmap_range(va1_a, 2 * PG) => 2,
+            pt.l2_dma(1) => 0);
+        free_pt(&mut pt);
+
+        /* User PgTable: drain_spare() frees all cached spares and keeps spare capacity usable. */
+        let mut upt = ok!(uat::PgTable::new_user(p));
+        let ubase = upt.pt_pages;
+        ok!(upt.map_user_range(L1_SPAN, 0x4000_0000, PG, VM_RW, false));
+        ok!(upt.map_user_range(L1_SPAN + SLOT, 0x4001_0000, PG, VM_RW, false));
+        ok!(upt.map_user_range(2 * L1_SPAN, 0x4002_0000, PG, VM_RW, false));
+        eqs!(upt.pt_pages => ubase + 5);
+        eqs!(upt.unmap_range(L1_SPAN, 2 * SLOT) => 2, upt.unmap_range(2 * L1_SPAN, PG) => 1);
+        let freed = upt.take_freed_pt();
+        eqs!(freed.len() => 5, upt.pt_pages => ubase, upt.l2_dma(1) => 0, upt.l2_dma(2) => 0);
+        checks!(upt.keep_spare(freed).is_empty());
+        eqs!(upt.spare_pages() => 5, upt.drain_spare() => 5,
+            upt.spare_pages() => 0, upt.drain_spare() => 0, upt.pt_pages => ubase);
+
+        /* After drain_spare(), keep_spare() must still retain spares without allocating. */
+        ok!(upt.map_user_range(L1_SPAN, 0x4003_0000, PG, VM_RW, false));
+        eqs!(upt.unmap_range(L1_SPAN, PG) => 1);
+        let freed = upt.take_freed_pt();
+        eqs!(freed.len() => 2);
+        checks!(upt.keep_spare(freed).is_empty());
+        eqs!(upt.spare_pages() => 2, upt.drain_spare() => 2, upt.spare_pages() => 0);
     }
 
     #[test]
@@ -1721,10 +1859,12 @@ mod tests {
             let mut r = good; edit(&mut r);
             eqs!(dr(&r, &classic).err() => Some(EINVAL)); checks!(dr(&r, &m5).is_ok());
         }
-        /* Stock's tile buffers: 64 KiB on M5, 32 KiB on G13/G14, G16S, G15G and G15C,
-         * 48 KiB on G15S, G16G, G16C and G17P. */
+        /* Stock's tile buffers: 128 KiB on M6 (G18G), 64 KiB on M5,
+         * 32 KiB on G13/G14, G16S, G15G and G15C, 48 KiB on G15S, G16G, G16C and G17P. */
         for c in crate::chip::CHIPS.iter() {
-            let want = if c.m5.is_some() && !c.is_g17p_silicon() {
+            let want = if c.is_hal400() {
+                131072
+            } else if c.m5.is_some() && !c.is_g17p_silicon() {
                 65536
             } else if c.is_tier3()
                 || (c.is_sksm_v26b123() && c.gpu_variant == 'S' as u32)
@@ -1737,6 +1877,30 @@ mod tests {
             };
             assert_eq!(c.max_tile_buffer_bytes, want);
         }
+        /* G18G (HAL400) admits up to 128 KiB single-sample utiles and 96 KiB 2x/4x MSAA utiles. */
+        let g18 = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8152)));
+        let g18_1x_128 = Pkt {
+            samples: 1, utile_width_px: 32, utile_height_px: 32, sample_size_bytes: 128, ..good
+        };
+        let g18_1x_136 = Pkt { sample_size_bytes: 136, ..g18_1x_128 };
+        let g18_4x_48 = Pkt {
+            samples: 4, utile_width_px: 32, utile_height_px: 16, sample_size_bytes: 48, ..good
+        };
+        let g18_4x_64 = Pkt { sample_size_bytes: 64, ..g18_4x_48 };
+        let g18_2x_48 = Pkt {
+            samples: 2, utile_width_px: 32, utile_height_px: 32, sample_size_bytes: 48, ..good
+        };
+        let g18_2x_64 = Pkt { sample_size_bytes: 64, ..g18_2x_48 };
+        checks!(
+            dr(&g18_1x_128, &g18).is_ok(),
+            dr(&g18_4x_48, &g18).is_ok(),
+            dr(&g18_2x_48, &g18).is_ok(),
+        );
+        eqs!(
+            dr(&g18_1x_136, &g18).err() => Some(EINVAL),
+            dr(&g18_4x_64, &g18).err() => Some(EINVAL),
+            dr(&g18_2x_64, &g18).err() => Some(EINVAL),
+        );
     }
 
     #[test]
@@ -1965,6 +2129,19 @@ mod tests {
     }
 
     #[test]
+    fn test_classic_tracker_claim_capacity() {
+        let mut tr = ok!(fw::ClassicEngineTrack::new());
+        for _ in 0..fw::CLASSIC_COMP_MAX_PIPES {
+            ok!(tr.claim_compute(1, true));
+            ok!(tr.claim_render(1, true));
+        }
+        eqs!(tr.claim_compute(1, true).err() => Some(ENOMEM),
+            tr.claim_render(1, true).err() => Some(ENOMEM));
+        tr.release_render(1, true);
+        ok!(tr.claim_render(1, true));
+    }
+
+    #[test]
     fn test_classic_mesh_renders_exclude_other_vms() {
         let slot = stamp_slot!(3);
         let ((plain, _), (mesh, last)) = (ok!(slot.push(false)), ok!(slot.push(false)));
@@ -2173,7 +2350,8 @@ mod tests {
             drm_aurora_render_flags_DRM_AURORA_RENDER_VERTEX_SCRATCH as SCRATCH,
             drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS as WHOLE,
         };
-        const COMMON: u32 = EMPTY | DBIAS | FEW | MESH;
+        const BASE_COMMON: u32 = EMPTY | DBIAS | FEW;
+        const COMMON: u32 = BASE_COMMON | MESH;
         let render = |flags, lim: &ring::RenderLimits| pkt_decode_render(
             &uapi::drm_aurora_pkt_render {
                 render_flags: flags, width_px: 64, height_px: 64, layers: 1, samples: 1,
@@ -2193,9 +2371,9 @@ mod tests {
         for (id, takes, ctakes) in [
             (0x8122, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
             (0x6030, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
-            (0x6031, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
-            (0x6032, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
-            (0x6034, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
+            (0x6031, BASE_COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
+            (0x6032, BASE_COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
+            (0x6034, BASE_COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
             (0x8132, COMMON, AS_BUILD | NO_QUERY), (0x8140, COMMON, AS_BUILD | NO_QUERY),
             (0x6050, COMMON | WRITES | WHOLE, MATRIX | VISIBLE | NO_QUERY | ring::COST_MASK),
         ] {
@@ -2459,7 +2637,7 @@ mod tests {
         let (m5, g17p) = (ok!(chip::lookup_by_id(0x6050)), ok!(chip::lookup_by_id(0x8140)));
         let page = chip::PAGE_SIZE as u64;
         for (spec, is_m5, ckib, rkib) in [
-            (g17p, false, 23_616, 55_456), (m5, true, 40_976, 35_168),
+            (g17p, false, 23_616, 51_872), (m5, true, 40_976, 13_152),
         ] {
             let mut all: KVec<(u64, u64)> = KVec::new();
             let mut check = |cl: &[(u64, u64)], lo: &[(u64, u64)]| {
@@ -2499,7 +2677,7 @@ mod tests {
             }
         }
         let ranges = &vm::CLASSIC_RENDER_CLIENT_RANGES;
-        eqs!(vm::CLASSIC_RENDER_POOL_BYTES => 255_888 * 1024,
+        eqs!(vm::CLASSIC_RENDER_POOL_BYTES => 268_176 * 1024,
             ranges.len() => 6 + vm::CLASSIC_RENDER_SLOTS);
         for s in 0..vm::CLASSIC_RENDER_SLOTS {
             let (base, size) = *ok!(ranges.get(6 + s));
@@ -2743,9 +2921,11 @@ mod tests {
             let g17 = queue::SksmRenderLayout::new(cmd::PbLayout::new(false, 24 << 30), pair);
             let (va, len) = lay.range(queue::RendObj::Tvb);
             let base = queue::SKSM_RENDER_COMPACT_BASE + u64::from(pair) * slice;
-            eqs!(lay.tvb_geometry() => (48, 0x80000, 0x88000), lay.tvb_bytes() => 24 << 20,
-                va => base + 0x01c0_0000, len => 47 * 0x88000 + 0x80000,
-                g17.tvb_geometry() => (48, 0x20000, 0x28000));
+            eqs!(lay.tvb_geometry() => (cmd::M5_TVB_BLOCKS, 0x80000, 0x88000),
+                lay.tvb_bytes() => cmd::M5_TVB_BLOCKS * 0x80000,
+                va => base + 0x01c0_0000,
+                len => (cmd::M5_TVB_BLOCKS as u64 - 1) * 0x88000 + 0x80000,
+                g17.tvb_geometry() => (cmd::G17P_TVB_BLOCKS, 0x20000, 0x28000));
             checks!(va + len <= base + slice);
             for &(o, n) in &lay.client_ranges() {
                 if n != 0 && (o, n) != (va, len) && (base..base + slice).contains(&o) {
@@ -2756,7 +2936,7 @@ mod tests {
         let lay = cmd::PbLayout::new(true, 24 << 30);
         eqs!((lay.slots, lay.slots / 3) => (2475, 825),
             (lay.pages_off, lay.page_bytes) => (0xc000, 0x28000));
-        for (ram, slots) in [(16 << 30, 1650), (u64::MAX, 2673), (0, 165)] {
+        for (ram, slots) in [(16 << 30, 1650), (u64::MAX, 2673), (0, 66)] {
             eqs!(cmd::PbLayout::new(true, ram).slots => slots);
         }
         let (n, mut blocks) = (cmd::M5_TVB_BLOCKS, [0u64; 48]);
@@ -2792,7 +2972,7 @@ mod tests {
         const LAYOUT: cmd::PbLayout = cmd::PbLayout::new(true, 24 << 30);
         const SLOTS: u32 = LAYOUT.slots as u32;
         for (peak, cur, want) in [
-            (384, BASE, None), (385, BASE, Some(73)), (512, BASE, Some(96)), (768, 96, None),
+            (128, BASE, None), (129, BASE, Some(25)), (512, BASE, Some(96)), (768, 96, None),
             (769, 96, Some(145)), (u32::MAX, 145, Some(825)), (u32::MAX, 825, None),
         ] { eqs!(LAYOUT.m5_idle_target(peak, cur) => want); }
         for (inv, b, want) in [
@@ -2805,8 +2985,8 @@ mod tests {
         let mut pb = wire_buf(LAYOUT.bytes());
         let (h, list) = pb.split_at_mut(LAYOUT.pages_off);
         for (blocks, gva, read, n, total) in [
-            (0, 0x10_03c0_0000, 2452, BASE, 25), (BASE, 0x10_8200_0000, 2452, 96, 73),
-            (96, 0x10_a000_0000, 2452, 825, 802), (0, 0x10_03c0_0000, 0, BASE, N),
+            (0, 0x10_03c0_0000, 2465, BASE, 6), (BASE, 0x10_8200_0000, 2465, 96, 86),
+            (96, 0x10_a000_0000, 2465, 825, 815), (0, 0x10_03c0_0000, 0, BASE, N),
         ] {
             let addrs = (0..n - blocks).map(|i| gva + i as u64 * 0x88000);
             let (cur, pages) = LAYOUT.m5_idle_heap(h, blocks, addrs, read,
@@ -2836,7 +3016,11 @@ mod tests {
     fn test_pb_page_list_reseed() {
         for is_m5 in [false, true] {
             let lay = cmd::PbLayout::new(is_m5, 24 << 30);
-            let (n, stride) = if is_m5 { (cmd::M5_TVB_BLOCKS, 0x88000u64) } else { (48, 0x28000) };
+            let (n, stride) = if is_m5 {
+                (cmd::M5_TVB_BLOCKS, 0x88000u64)
+            } else {
+                (cmd::G17P_TVB_BLOCKS, 0x28000)
+            };
             let mut blocks = [0u64; 48];
             for (i, b) in blocks.iter_mut().take(n).enumerate() {
                 *b = 0x10_02e0_0000 + i as u64 * stride;
@@ -3828,7 +4012,7 @@ mod tests {
             fw::classic_boot_reg_pte(3) => uat::PTE_FW_SHARED_RW,
             attr(uat::PTE_FW_CACHED_RW) => 0,
             attr(uat::PTE_FW_SHARED_RW) => 2,
-            shim::classic_vertex_clustering() => 1
+            shim::classic_vertex_clustering() => -1
         );
         checks!(
             fw::CL_QSTATE_OFF + 0x80 <= fw::CL_PIPE_SCRATCH_BYTES,
@@ -3912,6 +4096,30 @@ mod tests {
         let (cpus, policy, prio, online) = ok!(shim::backlog_selftest());
         eqs!(cpus => online, policy => 1, prio => 1); // SCHED_FIFO == 1
         checks!(cpus >= 1);
+    }
+
+    #[test]
+    fn test_max_capacity_cpu_selection() {
+        let m4pro: [core::ffi::c_ulong; 14] = [
+            1024, 384, 384, 384, 384, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024,
+        ];
+        let (restricted, mask) = shim::max_cap_selftest(&m4pro);
+        assert!(restricted);
+        assert_eq!(mask, (1u64 << 0) | (0x1ffu64 << 5));
+
+        let t6050: [core::ffi::c_ulong; 6] = [0x31a, 0x31a, 0x400, 0x400, 0x31a, 0x400];
+        let (restricted, mask) = shim::max_cap_selftest(&t6050);
+        assert!(restricted);
+        assert_eq!(mask, (1u64 << 2) | (1u64 << 3) | (1u64 << 5));
+
+        let uniform: [core::ffi::c_ulong; 4] = [1024, 1024, 1024, 1024];
+        let (restricted, mask) = shim::max_cap_selftest(&uniform);
+        assert!(!restricted);
+        assert_eq!(mask, 0xf);
+
+        let single: [core::ffi::c_ulong; 1] = [1024];
+        assert_eq!(shim::max_cap_selftest(&single), (false, 1));
+        assert_eq!(shim::max_cap_selftest(&[]), (false, 0));
     }
 
     #[test] fn test_top_cpu_util_min() {
@@ -4136,7 +4344,7 @@ mod tests {
 
     #[test] fn test_private_heap_protocols() {
         for spec in chip::CHIPS.iter() {
-            eqs!(spec.private_heap() => !spec.is_tier3() && !spec.is_hal400());
+            eqs!(spec.private_heap() => !spec.is_hal400());
         }
     }
 
@@ -4150,19 +4358,73 @@ mod tests {
         let (a, b) = (ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL)),
             ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL)));
         let a1 = ok!(gem::MemReservation::user(&ledger, 50 * page, &a));
-        eqs!(gem::MemReservation::user(&ledger, page, &a).err() => Some(ENOMEM),
-            (a.unreclaimable(), ledger.totals()) => (50 * page, (50 * page, 0)),
-            a.bytes() => (50 * page, 0));
+        assert_eq!(ledger.refused_count(), 0);
+        let client_ref = gem::MemReservation::user_checked(&ledger, page, &a).err();
+        assert_eq!(
+            client_ref,
+            Some(gem::Refusal {
+                bytes: page,
+                used: 50 * page,
+                limit: 50 * page,
+                kernel: None,
+            })
+        );
+        assert!(!client_ref.unwrap().is_device());
+        assert!(!client_ref.unwrap().overflow());
+        assert_eq!(
+            gem::MemReservation::user(&ledger, page, &a).err(),
+            Some(ENOMEM)
+        );
+        assert_eq!(ledger.refused_count(), 1);
+        assert_eq!(
+            (a.unreclaimable(), ledger.totals()),
+            (50 * page, (50 * page, 0))
+        );
+        assert_eq!(a.bytes(), (50 * page, 0));
         let b1 = ok!(gem::MemReservation::user(&ledger, 17 * page, &b));
-        eqs!(gem::MemReservation::user(&ledger, page, &b).err() => Some(ENOMEM),
-            b.unreclaimable() => 17 * page);
+        let dev_ref = gem::MemReservation::user_checked(&ledger, page, &b).err();
+        assert_eq!(
+            dev_ref,
+            Some(gem::Refusal {
+                bytes: page,
+                used: 67 * page,
+                limit: 67 * page,
+                kernel: Some(0),
+            })
+        );
+        assert!(dev_ref.unwrap().is_device());
+        assert_eq!(b.unreclaimable(), 17 * page);
+        assert_eq!(
+            gem::MemReservation::user(&ledger, page, &b).err(),
+            Some(ENOMEM)
+        );
+        assert_eq!(ledger.refused_count(), 2);
+        assert_eq!(b.unreclaimable(), 17 * page);
         drop(b1);
         let k = gem::MemReservation::kernel(&ledger, 80 * page);
         eqs!(ledger.totals() => (50 * page, 80 * page), ledger.device_used() => 130 * page);
         let b2 = ok!(gem::MemReservation::user(&ledger, 17 * page, &b));
         eqs!(ledger.totals() => (67 * page, 80 * page), b.unreclaimable() => 17 * page);
         let k2 = gem::MemReservation::kernel(&ledger, page);
-        eqs!(gem::MemReservation::user(&ledger, page, &b).err() => Some(ENOMEM));
+        let dev_k_ref = gem::MemReservation::user_checked(&ledger, page, &b).err();
+        assert_eq!(
+            dev_k_ref,
+            Some(gem::Refusal {
+                bytes: page,
+                used: 67 * page,
+                limit: 67 * page,
+                kernel: Some(81 * page),
+            })
+        );
+        assert_eq!(
+            gem::MemReservation::user(&ledger, page, &b).err(),
+            Some(ENOMEM)
+        );
+        assert_eq!(ledger.refused_count(), 3);
+        let ovf = gem::MemReservation::user_checked(&ledger, u64::MAX, &a).err();
+        assert!(ovf.is_some());
+        assert!(ovf.unwrap().overflow());
+        assert_eq!(a.unreclaimable(), 50 * page);
         drop((b, b2, gem::MemReservation::none(), k, k2)); eqs!(ledger.totals() => (50 * page, 0));
         drop(a1); eqs!(ledger.totals() => (0, 0), (a.unreclaimable(), a.bytes()) => (0, (0, 0)));
     }
@@ -5082,13 +5344,33 @@ mod tests {
     #[test]
     fn test_g17p_tvb_auto_growth() {
         use queue::{g17p_tvb_auto_target as t, tvb_auto_step as s, TvbStep as T};
-        eqs!(t(0, 48) => None, t(96, 48) => None, t(97, 48) => Some(73), t(192, 48) => Some(144),
-            t(576, 144) => Some(432), t(2000, 432) => Some(cmd::G17P_PB_NORMAL_BLOCKS),
-            t(4000, cmd::G17P_PB_NORMAL_BLOCKS) => None,
+        let base = cmd::G17P_PB_NORMAL_BLOCKS;
+        let full = cmd::G17P_PB_MAX_BLOCKS;
+        eqs!(cmd::g17p_normal_blocks(0) => base,
+            cmd::g17p_normal_blocks(8 << 30) => base,
+            cmd::g17p_normal_blocks(16 << 30) => 2048,
+            cmd::g17p_normal_blocks(24 << 30) => 3072,
+            cmd::g17p_normal_blocks(48 << 30) => full,
+            cmd::PbLayout::new_for(false, 48 << 30, false).normal_blocks => full,
+            t(0, 48, base) => None, t(96, 48, base) => None, t(97, 48, base) => Some(73),
+            t(192, 48, base) => Some(144), t(576, 144, base) => Some(432),
+            t(2000, 432, base) => Some(base), t(4000, base, base) => None,
+            t(4000, base, full) => Some(3000), t(8000, 3000, full) => Some(full),
+            t(8000, full, full) => None,
             s(48, 144, true, false, true) => T::Grow { idle: true },
             s(48, 144, false, false, true) => T::Grow { idle: false },
             s(48, 144, true, true, true) => T::Hold, s(48, 144, true, false, false) => T::Defer,
             s(144, 144, true, false, true) => T::Hold);
+        /* Automatic growth leaves a quarter of the grown-target arena free (160 KiB stride). */
+        let (arena, stride) = (0x3e00_0000u64, 0x28000u64);
+        let r = queue::g17p_tvb_host_room;
+        eqs!(r(1000, 48, arena, arena, stride) => 1000,
+            r(48, 48, arena, 0, stride) => 48, r(40, 48, arena, 0, stride) => 40,
+            r(1000, 48, arena, arena / 4, stride) => 48,
+            r(1000, 48, arena, arena / 4 + 10 * stride, stride) => 58,
+            r(1000, 48, arena, arena / 4 + 10 * stride - 1, stride) => 57,
+            r(6000, 48, arena, arena, stride)
+                => 48 + (arena - arena / 4) as usize / stride as usize);
     }
     #[test]
     fn test_mesh_admission_on_worker() {
@@ -5224,7 +5506,7 @@ mod tests {
         let (mut newest, mut held) = ([[0u32; 64]; 2], [usize::MAX; 4]);
         for i in 0..(64 * 6 + 5) {
             let c = usize::from(i % 3 == 2);
-            let (idx, word) = ok!(ok!(contexts.get(c)).claim_with(|next| table.claim(next)));
+            let (idx, word) = ok!(ok!(contexts.get(c)).claim_with(|owner, next| table.claim_for(owner, next)));
             let last = ok!(newest.get_mut(c).and_then(|n| n.get_mut(idx)));
             eqs!(idx => (word & 63) as usize);
             checks!(idx < vm::SKSM_WN_COUNT, word >= 0x40, !held.contains(&idx), word > *last);
@@ -5344,6 +5626,58 @@ mod tests {
             !ak(true, 2, true, true, false), !ak(true, 2, false, false, false),
             !ak(false, 2, true, false, false), !ak(true, 1, true, false, false));
     }
+    #[test]
+    fn test_hal200_render_topology() {
+        let mut wide = *ok!(chip::lookup_by_id(0x6041));
+        wide.flags |= chip::CHIP_F_RENDER_ATTACHMENTS;
+        for (clusters, cores, pairs) in [(4, 32, 2), (4, 40, 1), (2, 20, 1), (4, 0, 1)] {
+            eqs!(wide.queue_render_pairs(clusters, cores) => pairs);
+            let lim = ring::RenderLimits::for_queue(&wide, pairs);
+            eqs!(lim.render_prior => pairs == 2, lim.attachments => pairs == 2);
+        }
+        wide.flags &= !chip::CHIP_F_RENDER_CROSS_WAITS;
+        eqs!(wide.queue_render_pairs(4, 32) => 1);
+        for id in [0x8122, 0x8132, 0x6040, 0x8140] {
+            eqs!(ok!(chip::lookup_by_id(id)).queue_render_pairs(4, 32) => 1);
+        }
+    }
+
+    #[test]
+    fn test_hal200_pair_regions() {
+        use queue::{RendObj, SksmRenderLayout};
+        let fields = [RendObj::TaKickRing, RendObj::FsKickRing, RendObj::Tvb, RendObj::PbScratch,
+            RendObj::PbPageList, RendObj::State, RendObj::TargetRec, RendObj::Descriptors,
+            RendObj::Tpc, RendObj::Pool];
+        for wide_pool in [false, true] {
+            let pb = cmd::PbLayout::new_for(false, 0, true).with_wide_render_pool(wide_pool);
+            let layout = |i| SksmRenderLayout::new_for_compact_hal(pb, false, true, false, i);
+            for i in 0..fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
+                let (ta, _) = fw::sksm_render_pair_qids(i);
+                eqs!(tvb::pair(2 + fw::sksm_render_pair_of(ta)) => Some(i as usize));
+                let a = layout(i);
+                if wide_pool {
+                    eqs!(
+                        a.range(RendObj::TaKickRing).0 => target::G17P_WIDE_RENDER_CTRL_BASE
+                            + u64::from(i) * target::G17P_WIDE_RENDER_CTRL_STRIDE,
+                        a.range(RendObj::Pool) => (0, 0)
+                    );
+                }
+                for j in 0..i {
+                    let b = layout(j);
+                    for x in fields {
+                        let (start, len) = a.range(x);
+                        if len == 0 { continue; }
+                        for y in fields {
+                            let (other, size) = b.range(y);
+                            if size == 0 { continue; }
+                            checks!(start + len <= other || other + size <= start);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_render_pairs_per_board() {
         use queue::render_depth as rd;
@@ -5812,7 +6146,8 @@ mod tests {
             matches!(blk(&act, &[3], 3, ctx(&fb), 1), Some(None)),
             blk(&act, &[3], 3, ctx(&fb), 2).is_none());
         for s in crate::chip::CHIPS.iter().filter(|s| s.is_classic()) {
-            eqs!(s.vm_compute_pipes => if s.chip_id == 0x6030 { 1 } else { 2 });
+            let expected = if s.is_classic_g15() && s.is_multicluster_host_block() { 1 } else { 2 };
+            eqs!(s.vm_compute_pipes => expected);
         }
     }
     #[test]
@@ -6493,6 +6828,96 @@ mod tests {
         eqs!(state_frequency(&[0; 14], v | 13) => None);
     }
     #[test]
+    fn test_agx_stats_telemetry() {
+        use crate::fw::{
+            AgxStats, PSTATE_GATED, PSTATE_VALID, STATS_STALE, STATS_UNAVAILABLE,
+            STATS_UNSUPPORTED, STATS_UTIL_MAX_AGE_NS_8MS, STATS_UTIL_PERIOD_TICKS_8MS,
+            STATS_VALID,
+        };
+        struct FixedBuf {
+            buf: [u8; 512],
+            len: usize,
+        }
+        impl core::fmt::Write for FixedBuf {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let b = s.as_bytes();
+                let n = b.len().min(self.buf.len().saturating_sub(self.len));
+                self.buf[self.len..self.len + n].copy_from_slice(&b[..n]);
+                self.len += n;
+                Ok(())
+            }
+        }
+        let mhz = &crate::chip::M5_STATE_MHZ[..];
+        let mut st = AgxStats::new(true, STATS_UTIL_PERIOD_TICKS_8MS, STATS_UTIL_MAX_AGE_NS_8MS);
+        let init = st.snapshot(10_000_000, 0, mhz);
+        eqs!(init.util_status => STATS_UNAVAILABLE);
+        eqs!(init.pstate_status => STATS_UNAVAILABLE);
+        eqs!(init.busy_status => STATS_VALID);
+        eqs!(init.busy_ns => 0);
+
+        /* First sample sets busy mark; second integrates 8 ms @ 65% = 5.2 ms. */
+        st.record_util(1_000_000, 25, 75, 50, 100_000_000, true);
+        st.record_util(1_192_000, 35, 85, 65, 108_000_000, true);
+        /* Duplicate timestamp is not double-counted; pre-cutoff record credits busy only. */
+        st.record_util(1_192_000, 100, 100, 100, 108_000_000, false);
+        /* Long gap (> 2 periods) clamps to one 8 ms period @ 50% = 4.0 ms. */
+        st.record_util(2_000_000, 50, 50, 50, 109_000_000, false);
+        let pv = (PSTATE_VALID << 8) | 1;
+        let snap = st.snapshot(110_000_000, pv, mhz);
+        eqs!(snap.util_status => STATS_VALID);
+        eqs!(snap.tiler => 30);
+        eqs!(snap.renderer => 80);
+        eqs!(snap.device => 57);
+        eqs!(snap.util_samples => 2);
+        eqs!(snap.pstate_status => STATS_VALID);
+        eqs!(snap.pstate => 1);
+        eqs!(snap.achieved_frequency_hz => 338_000_000);
+        eqs!(snap.busy_ns => 9_200_000);
+
+        /* Verify qualified agx_stats sysfs text schema. */
+        let mut out = FixedBuf { buf: [0; 512], len: 0 };
+        checks!(snap.write(&mut out).is_ok());
+        let text = core::str::from_utf8(&out.buf[..out.len]).unwrap_or("");
+        checks!(text.contains("utilisation_status valid\n"));
+        checks!(text.contains("util_tiler_percent 30\n"));
+        checks!(text.contains("util_renderer_percent 80\n"));
+        checks!(text.contains("util_device_percent 57\n"));
+        checks!(text.contains("pstate_status valid\n"));
+        checks!(text.contains("pstate 1\n"));
+        checks!(text.contains("requested_frequency_hz unsupported\n"));
+        checks!(text.contains("achieved_frequency_hz 338000000\n"));
+        checks!(text.contains("busy_ns 9200000\n"));
+        checks!(text.contains("utilisation_source firmware-statistics-tag-0x13\n"));
+
+        /* Window expiry marks utilisation stale while powered. */
+        let stale = st.snapshot(200_000_000, pv, mhz);
+        eqs!(stale.util_status => STATS_STALE);
+
+        /* Power-gated cores read idle 0% and pstate 0 (0 Hz) once window expires. */
+        st.gate();
+        let gated = st.snapshot(200_000_000, pv | PSTATE_GATED, mhz);
+        eqs!(gated.util_status => STATS_VALID);
+        eqs!(gated.tiler => 0);
+        eqs!(gated.renderer => 0);
+        eqs!(gated.device => 0);
+        eqs!(gated.pstate_status => STATS_VALID);
+        eqs!(gated.pstate => 0);
+        eqs!(gated.achieved_frequency_hz => 0);
+        eqs!(gated.busy_ns => 9_200_000);
+
+        /* Out-of-range percentages invalidate utilisation. */
+        st.invalidate();
+        st.record_util(2_192_000, 101, 50, 50, 210_000_000, true);
+        eqs!(st.snapshot(211_000_000, pv, mhz).util_status => STATS_UNAVAILABLE);
+
+        /* Tier 3 (unsupported) exports unsupported across all qualified fields. */
+        let unsup = AgxStats::new(false, 0, 0).snapshot(100_000_000, 0, &[]);
+        eqs!(unsup.util_status => STATS_UNSUPPORTED);
+        eqs!(unsup.pstate_status => STATS_UNSUPPORTED);
+        eqs!(unsup.busy_status => STATS_UNSUPPORTED);
+        checks!(!unsup.util_supported);
+    }
+    #[test]
     fn test_m5_compute_record_ticks() {
         use fence::{EngineTime, FwTimes, ENGINE_COMPUTE};
         let freq = fence::COMMAND_TIMESTAMP_HZ;
@@ -6630,6 +7055,7 @@ mod tests {
                 l.record => l.heap_off + 0x200,
             );
         }
+        let desk = Lay::new(&render_target(2560, 1600, 1, 32, false), 2);
         let swap = Lay::new(&render_target(2976, 1872, 1, 16, false), 2);
         let uhd = Lay::new(&render_target(3840, 2160, 1, 16, false), 2);
         let few = Lay::new(&render_target(3840, 2160, 1, 16, true), 2);
@@ -6640,15 +7066,15 @@ mod tests {
             (few.segment, few.tpc) => (0, uhd.tpc),
             Lay::new(&render_target(3840, 2160, 1, 16, false), 1).segment => 0,
             (max.tilemap, max.tpc, max.record) => (u64::MAX, u64::MAX, u64::MAX),
-            m5.bytes(true) => 0xa4_0000, g17p.bytes(false) => 0x20_0000,
+            m5.bytes(true) => 0x4c_0000, g17p.bytes(false) => 0x8_0000,
             m5.gtp_va(0x10_0250_0000, true) => [
-                0x10_0250_0000, 0x10_0270_0000, 0x10_02f0_0000, 0,
-                0x10_02f0_4000, 0x10_02f0_8000, 0x10_02f0_c000, 0x10_02f1_0000,
+                0x10_0250_0000, 0x10_0258_0000, 0x10_0298_0000, 0,
+                0x10_0298_4000, 0x10_0298_8000, 0x10_0298_c000, 0x10_0299_0000,
             ],
             g17p.gtp_va(0x10_0250_0000, false) => [0x10_0250_0000, 0, 0, 0, 0, 0, 0, 0],
             // T6041: a render's own metadata copy takes gtp[4..8], at their offsets from gtp[4].
             m5.gtp_va_with_meta(0x10_0250_0000, true, Some(0x10_4200_0000)) => [
-                0x10_0250_0000, 0x10_0270_0000, 0x10_02f0_0000, 0,
+                0x10_0250_0000, 0x10_0258_0000, 0x10_0298_0000, 0,
                 0x10_4200_0000, 0x10_4200_4000, 0x10_4200_8000, 0x10_4200_c000,
             ],
             m5.gtp_va_with_meta(0x10_0250_0000, true, None) => m5.gtp_va(0x10_0250_0000, true),
@@ -6665,14 +7091,15 @@ mod tests {
             );
             // A T6041 graph allocates its copies before its first render; others never do.
             checks!(
-                !copies.holds(&swap), shared.holds(&swap), m5_targets.holds(&swap),
+                !copies.holds(&desk), shared.holds(&desk), m5_targets.holds(&desk),
                 copies.render_meta(0).is_err(), matches!(shared.render_meta(0), Ok(None)),
                 matches!(m5_targets.render_meta(0), Ok(None)),
             );
         }
         checks!(
-            m5.holds(&swap, true), g17p.holds(&swap, false),
-            uhd.record > DEFAULT_RECORD_STRIDE, !m5.holds(&max, true),
+            m5.holds(&desk, true), g17p.holds(&desk, false), g17p.holds(&swap, false),
+            swap.record > DEFAULT_RECORD_STRIDE, uhd.record > DEFAULT_RECORD_STRIDE,
+            !m5.holds(&max, true),
         );
         let (pages, gtp, end) =
             ((16u64 * 0x8_0000).div_ceil(0x8000), m5.gtp_va(0, true), m5.bytes(true));
@@ -6717,17 +7144,24 @@ mod tests {
         let pm = |s, g: &TpcGeometry, l: &SksmTargetLayout| plan_growth(s, g, l, true, m5_a);
         let pn = |l: &SksmTargetLayout| plan_growth(DEF, &dn, l, false, neo_a);
 
-        let (swap, uhd) = (lay(2976, 1872, 1, 16, 2), lay(3840, 2160, 1, 16, 2));
+        let (desk, swap, uhd) = (
+            lay(2560, 1600, 1, 32, 2), lay(2976, 1872, 1, 16, 2), lay(3840, 2160, 1, 16, 2),
+        );
         let (casc, big) = (lay(4096, 4096, 4, 32, 2), lay(16384, 16384, 1, 32, 2));
-        let (grown, layered) = (geo(0x20_0000, 0x3_2000), lay(16384, 16384, 2, 16, 2));
+        let (grown, layered) = (geo(0xa_0000, 0x3_2000), lay(16384, 16384, 2, 16, 2));
         let (g_uhd, g_big) = (ok!(pm(DEF, &dm, &uhd)), ok!(pm(DEF, &dm, &big)));
         eqs!(
-            swap.record_stride() => DEF, pm(DEF, &dm, &swap) => Ok(Growth::default()),
-            pn(&swap) => Ok(Growth::default()), g_uhd => gr(0x3_4000, Some(grown)),
-            g_uhd.bytes(true) => 64 * 0x3_4000 + 0xec_0000, pn(&uhd) => Ok(gr(0x3_4000, None)),
+            desk.record_stride() => 0x8000, pm(DEF, &dm, &desk) => Ok(Growth::default()),
+            pn(&desk) => Ok(Growth::default()),
+            swap.record_stride() => 0x2_0000,
+            pm(DEF, &dm, &swap) => Ok(gr(0x2_0000, Some(geo(0x8_0000, 0x1_e000)))),
+            pn(&swap) => Ok(gr(0x2_0000, None)),
+            g_uhd => gr(0x3_4000, Some(grown)),
+            g_uhd.bytes(true) => 64 * 0x3_4000 + 0xd6_0000,
+            pn(&uhd) => Ok(gr(0x3_4000, Some(geo(0xa_0000, 0)))),
             pm(0x3_4000, &grown, &swap) => Ok(Growth::default()),
             (casc.record, casc.tpc) => (0x5_0300, 0x10_0000),
-            pm(0x3_4000, &grown, &casc) => Ok(gr(0x5_4000, Some(geo(0x20_0000, 0x5_0000)))),
+            pm(0x3_4000, &grown, &casc) => Ok(gr(0x5_4000, Some(geo(0x10_0000, 0x5_0000)))),
             g_big.geometry => Some(geo(0x40_0000, 0x14_0000)),
             pn(&lay(16384, 16384, 1, 16, 1)) => Ok(gr(0x50_4000, Some(geo(0x80_0000, 0)))),
             pn(&layered) => Err(E2BIG),
@@ -7186,6 +7620,73 @@ mod tests {
         let part = ok!(work.parts.first());
         eqs!(work.parts.len() => 1, (part.lane, part.cmds.len()) => (LANE_COMPUTE, 1));
     }
+    #[inline(never)]
+    fn mixed_kick_packet(buf: &mut [u8], render: bool) -> usize {
+        if render {
+            let pkt = uapi::drm_aurora_pkt_render {
+                width_px: 64, height_px: 64, layers: 1, samples: 1, sample_size_bytes: 8,
+                utile_width_px: 32, utile_height_px: 32, vdm_ctrl_stream_base: 0x10_1000_0000,
+                isp_scissor_base: 0x10_1000_1000, ..Default::default()
+            };
+            let (off, _) = pkt_hdr_put(buf, uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER,
+                core::mem::size_of_val(&pkt));
+            put_pod(buf, off, &pkt)
+        } else {
+            let pkt = uapi::drm_aurora_pkt_compute {
+                cdm_ctrl_stream_base: 0x10_0000_4000, cdm_ctrl_stream_end: 0x10_0000_8000,
+                ..Default::default()
+            };
+            let (off, _) = pkt_hdr_put(buf, uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE,
+                core::mem::size_of_val(&pkt));
+            put_pod(buf, off, &pkt)
+        }
+    }
+
+    #[test]
+    fn test_classic_keep_mixed_kick() {
+        use queue::{KeepPlan, KeepReason, LANE_RENDER};
+
+        let limits = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8132)));
+        let mut buf = wire_buf(32768);
+        let mut pkt = wire_buf(ring::MAX_PKT_BYTES as usize);
+        let mut cmd = ok!(ring::DecodedCmd::new_boxed());
+        for (count, nr) in [(35usize, 14usize), (44, 18), (64, 18)] {
+            let mut end = 0;
+            for i in 0..count {
+                end += mixed_kick_packet(ok!(buf.get_mut(end..)), i < 2 * nr && i % 2 == 0);
+            }
+            let mut plan = KeepPlan::new([true, true]);
+            ok!(plan.reserve_classic(count));
+            let parts = plan.parts.as_ptr();
+            let reserved = ok!(plan.classic_cmds.as_ref());
+            let (ptr, cap) = (reserved.as_ptr(), reserved.capacity());
+            checks!(cap >= count, plan.parts.capacity() >= 1);
+            let (mut cons, mut renders, mut computes, mut index) = (0, 0, 0, 0);
+            while let Some(nop) = ok!(ring::read_next_into(
+                ring::RingView::from_slice(&buf), buf.len() as u32 - 1, &mut cons, end as u32,
+                &mut pkt, &limits, None, &mut cmd,
+            )) {
+                checks!(!nop);
+                ring::number(&mut cmd, &mut renders, &mut computes);
+                ok!(plan.keep(LANE_RENDER, &cmd, None, (KeepReason::Waits, index), None));
+                index += 1;
+            }
+            eqs!(cons => end as u32, plan.parts.len() => 1, index => count);
+            checks!(parts == plan.parts.as_ptr());
+            let cmds = &ok!(plan.parts.first()).cmds;
+            checks!(ptr == cmds.as_ptr(), cap == cmds.capacity());
+            for (i, c) in cmds.iter().enumerate() {
+                let n = (i + 1) as u64;
+                let render = n.div_ceil(2).min(nr as u64);
+                eqs!((c.rseq, c.cseq) => (render, n - render));
+            }
+            // A rewritten ring cannot force a growth allocation on the second scan.
+            eqs!(plan.keep(LANE_RENDER, &cmd, None, (KeepReason::Waits, count), None).err()
+                => Some(EINVAL));
+            eqs!(ok!(queue::drain_classic_for_test(ok!(plan.parts.pop()))) => (32, count));
+        }
+    }
+
     #[test]
     fn test_keep_plan_lanes() {
         use queue::{After, KeepPlan, KeepReason, LANE_COMPUTE, LANE_RENDER};
@@ -8466,6 +8967,37 @@ mod tests {
     }
 
     #[test]
+    fn test_classic_16k_target() {
+        let mut pkt = ring::DecodedCmd::zeroed().render;
+        pkt.width_px = 16384;
+        pkt.height_px = 16384;
+        pkt.samples = 1;
+        for (layers, uw, uh, clusters, entries) in [
+            (1, 32, 32, 1, 0x4_0000),
+            (1, 32, 16, 1, 0x8_0000),
+            (1, 16, 16, 1, 0x10_0000),
+            (2, 32, 32, 1, 0x8_0000),
+            (1, 32, 32, 2, 0x4_0000),
+        ] {
+            pkt.layers = layers;
+            pkt.utile_width_px = uw;
+            pkt.utile_height_px = uh;
+            let geo = cmd::ClassicGeometry::new(&pkt, 0, clusters, 16);
+            eqs!(geo.tilemap_bytes => entries * 5,
+                geo.tpc_bytes => entries * 8 * u64::from(clusters));
+            let mut limit = None;
+            let result = queue::check_classic_target(&geo, |b| limit = Some((b.need, b.avail)));
+            if entries > 0x4_0000 {
+                eqs!(result => Err(E2BIG), limit => Some((geo.tilemap_bytes, 0x14_0000)));
+            } else if clusters > 1 {
+                eqs!(result => Err(E2BIG), limit => Some((geo.tpc_bytes, 0x20_0000)));
+            } else {
+                eqs!(result => Ok(()), limit => None);
+            }
+        }
+    }
+
+    #[test]
     fn test_classic_g15s_vertex_clustering() {
         let mut pkt = ring::DecodedCmd::zeroed().render;
         pkt.width_px = 1920;
@@ -8503,6 +9035,29 @@ mod tests {
             uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING;
         assert!(!cmd::classic_cluster_eligible(&pkt_nocl, &geo, true, 2, 3));
         assert!(!cmd::classic_cluster_eligible(&pkt_nocl, &geo, true, 8, 3));
+
+        let g15s = ok!(chip::lookup_by_id(0x6030));
+        let g15c = ok!(chip::lookup_by_id(0x6031));
+        let g15c_30 = ok!(chip::lookup_by_id(0x6034));
+        let g15d = ok!(chip::lookup_by_id(0x6032));
+        eqs!(
+            g15s.classic_vertex_clustering_mode(-1) => 1,
+            g15s.classic_vertex_clustering_mode(0) => 0,
+            g15s.classic_vertex_clustering_mode(2) => 2,
+            g15c.classic_vertex_clustering_mode(-1) => 0,
+            g15c.classic_vertex_clustering_mode(1) => 1,
+            g15c_30.classic_vertex_clustering_mode(-1) => 0,
+            g15d.classic_vertex_clustering_mode(-1) => 0
+        );
+        assert!(cmd::classic_cluster_eligible(
+            &pkt, &geo, true, 2, g15s.classic_vertex_clustering_mode(-1),
+        ));
+        assert!(!cmd::classic_cluster_eligible(
+            &pkt, &geo, true, 4, g15c.classic_vertex_clustering_mode(-1),
+        ));
+        assert!(cmd::classic_cluster_eligible(
+            &pkt, &geo, true, 4, g15c.classic_vertex_clustering_mode(1),
+        ));
 
         let cl = ok!(cmd::ClassicClusterLayout::new_for(
             &geo,
@@ -8575,6 +9130,49 @@ mod tests {
         assert_eq!(ct.reserve(5, 2, cap), (0, Some(4)));
         assert_eq!(ct.reserve(6, 0, 32), (0, None));
         assert_eq!(ct.reserve(7, 1, 32), (crate::chip::PAGE_SIZE as u64, None));
+    }
+
+    #[test]
+    fn test_classic_render_lazy_slots() {
+        eqs!(
+            vm::CLASSIC_RENDER_INITIAL_SLOTS => 4,
+            vm::CLASSIC_RENDER_BASE_BYTES
+                + vm::CLASSIC_RENDER_SLOTS * vm::CLASSIC_PASS_SLOT_BYTES
+                => vm::CLASSIC_RENDER_POOL_BYTES
+        );
+        let init_bytes = vm::CLASSIC_RENDER_BASE_BYTES
+            + vm::CLASSIC_RENDER_INITIAL_SLOTS * vm::CLASSIC_PASS_SLOT_BYTES;
+        checks!(vm::CLASSIC_RENDER_POOL_BYTES - init_bytes >= 140 * 1024 * 1024);
+
+        eqs!(
+            vm::classic_render_target_slots(0, 0) => 4,
+            vm::classic_render_target_slots(0, 1) => 4,
+            vm::classic_render_target_slots(0, 4) => 4,
+            vm::classic_render_target_slots(0, 5) => 8,
+            vm::classic_render_target_slots(4, 4) => 4,
+            vm::classic_render_target_slots(4, 5) => 8,
+            vm::classic_render_target_slots(4, 9) => 16,
+            vm::classic_render_target_slots(8, 16) => 16,
+            vm::classic_render_target_slots(8, 17) => 32,
+            vm::classic_render_target_slots(16, 33) => 48,
+            vm::classic_render_target_slots(32, 64) => 48,
+            vm::classic_render_target_slots(48, 1) => 48
+        );
+
+        /* Clustered tilemap tracking across a 4-slot wrap and subsequent growth jump (3 -> 4). */
+        let mut ct = queue::ClassicTilemaps::new();
+        let cap = vm::CLASSIC_CT_BYTES as u64;
+        assert_eq!(ct.reserve(0, 0, cap / 4), (0, None));
+        assert_eq!(ct.reserve(1, 1, cap / 4), (cap / 4, None));
+        assert_eq!(ct.reserve(2, 2, cap / 4), (cap / 2, None));
+        assert_eq!(ct.reserve(3, 3, cap / 4), (3 * (cap / 4), None));
+        /* Wrap within 4 slots: slot 0 overlaps slot 1..3 only at [0, cap/4), owned by slot 0
+         * itself (which stops before self-depending). */
+        assert_eq!(ct.reserve(0, 4, cap / 2), (0, Some(1)));
+        /* Pool grows from 4 -> 8 and jumps next_slot to 4: [cap/2, cap) overlaps slot 3 (newest
+         * writer to the upper half), NOT slot 47. */
+        assert_eq!(ct.reserve(4, 4, cap / 2), (cap / 2, Some(3)));
+        assert_eq!(ct.reserve(5, 5, cap / 4), (0, Some(0)));
     }
 
     #[test]
@@ -8656,7 +9254,7 @@ mod tests {
              Seeds::render(40, 4, [1525, 1525], [1525, 1525]) => Err(E2BIG),
              Seeds::compute(40, 1500) => Err(E2BIG),
              r[0] => (0x70_d000_0000, 190 << 20), r[1] => (0x70_d000_0000 + (190 << 20), 0x40_0000),
-             r[2] => (0x70_1212_0000, 0x4000), r[3] => (0x70_1213_0000, 0x4000),
+             r[2] => (0x70_1852_0000, 0x4000), r[3] => (0x70_1853_0000, 0x4000),
              max[1].0 + max[1].1 => 0x70_e000_0000,
              wide_max[1].0 + wide_max[1].1 => 0x70_f000_0000);
     }
@@ -9160,6 +9758,28 @@ mod tests {
     }
 
     #[test]
+    fn test_tier3_sleep_policy() {
+        let asc = (regs::ASC_CPU_STATUS + 4) as u64;
+        let mut seen = false;
+        for spec in &chip::CHIPS {
+            if !spec.is_tier3() {
+                assert_eq!(sleep::policy_flags(spec) & sleep::SLEEP_F_IDLE_OFF, 0);
+                continue;
+            }
+            seen = true;
+            assert!(sleep::supported(spec));
+            assert!(sleep::StageAController::new().can_restart(spec));
+            assert_eq!(sleep::policy_flags(spec), sleep::SLEEP_F_CLASSIC | sleep::SLEEP_F_IDLE_OFF);
+            assert!(sleep::mmio_supported(spec, asc, 0));
+            assert!(!sleep::mmio_supported(spec, asc - 1, 0));
+            let mut dual = *spec;
+            dual.flags |= chip::CHIP_F_DUAL_ASC;
+            assert!(!sleep::supported(&dual));
+        }
+        assert!(seen);
+    }
+
+    #[test]
     fn test_stage_b_capabilities() {
         use chip::{CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE, CHIP_F_M5_FW_PREP};
         let mut classic = *ok!(chip::lookup_by_id(0x8132));
@@ -9650,27 +10270,18 @@ mod tests {
         /* Fabric validation accepts full 4-cluster + CS/AFR + 8-MCC + power sampling ADT and
          * rejects missing/invalid tables, row overflows, or absent/too-short power sampling. */
         assert!(initdata::validate_classic_fabric(spec, &opp, 40));
-        let mut bad = opp;
-        bad.tables = 1;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 40));
-        bad = opp;
-        bad.count = 12;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 40));
-        bad = opp;
-        bad.cs_count = 0;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 40));
-        bad = opp;
-        bad.memory_controllers = 6;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 40));
-        bad = opp;
-        bad.power_sample_clks = 0;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 40));
-        bad = opp;
-        bad.avg_power_filter_tc_ms = 0;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 40));
-        bad = opp;
-        bad.avg_power_filter_tc_ms = 10;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 40));
+        let mut check_bad = |mutate: fn(&mut chip::OppTable), restore: fn(&mut chip::OppTable)| {
+            mutate(&mut opp);
+            assert!(!initdata::validate_classic_fabric(spec, &opp, 40));
+            restore(&mut opp);
+        };
+        check_bad(|o| o.tables = 1, |o| o.tables = 4);
+        check_bad(|o| o.count = 12, |o| o.count = 9);
+        check_bad(|o| o.cs_count = 0, |o| o.cs_count = 4);
+        check_bad(|o| o.memory_controllers = 6, |o| o.memory_controllers = 8);
+        check_bad(|o| o.power_sample_clks = 0, |o| o.power_sample_clks = 240_000);
+        check_bad(|o| o.avg_power_filter_tc_ms = 0, |o| o.avg_power_filter_tc_ms = 200);
+        check_bad(|o| o.avg_power_filter_tc_ms = 10, |o| o.avg_power_filter_tc_ms = 200);
 
         let rd32 = |b: &[u8], off: usize| -> u32 {
             u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
@@ -10011,11 +10622,12 @@ mod tests {
 
         /* Six-channel G15C accepts 6 MCCs and refuses T6031's 8 MCCs. */
         assert!(initdata::validate_classic_fabric(spec, &opp, 30));
-        let mut bad = opp;
-        bad.memory_controllers = 8;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 30));
-        bad.memory_controllers = 0;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 30));
+        let saved_mccs = opp.memory_controllers;
+        opp.memory_controllers = 8;
+        assert!(!initdata::validate_classic_fabric(spec, &opp, 30));
+        opp.memory_controllers = 0;
+        assert!(!initdata::validate_classic_fabric(spec, &opp, 30));
+        opp.memory_controllers = saved_mccs;
 
         let rd32 = |b: &[u8], off: usize| -> u32 {
             u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
@@ -10198,18 +10810,15 @@ mod tests {
         /* Dual-die fabric requires 8 voltage tables, 2-die CS/AFR tables, and 16 MCCs. */
         assert!(initdata::validate_classic_fabric(spec, &opp, 80));
         assert!(initdata::validate_classic_fabric(spec, &opp, 60));
-        let mut bad = opp;
-        bad.tables = 4;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 80));
-        bad = opp;
-        bad.cs_dies = 1;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 80));
-        bad = opp;
-        bad.afr_dies = 1;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 80));
-        bad = opp;
-        bad.memory_controllers = 8;
-        assert!(!initdata::validate_classic_fabric(spec, &bad, 80));
+        let mut check_bad = |mutate: fn(&mut chip::OppTable), restore: fn(&mut chip::OppTable)| {
+            mutate(&mut opp);
+            assert!(!initdata::validate_classic_fabric(spec, &opp, 80));
+            restore(&mut opp);
+        };
+        check_bad(|o| o.tables = 4, |o| o.tables = 8);
+        check_bad(|o| o.cs_dies = 1, |o| o.cs_dies = 2);
+        check_bad(|o| o.afr_dies = 1, |o| o.afr_dies = 2);
+        check_bad(|o| o.memory_controllers = 8, |o| o.memory_controllers = 16);
 
         /* Verify dual-die MMIO instances on slots 1, 3, 13, and 18. */
         let find_win = |slot: u8| {
@@ -10625,7 +11234,7 @@ mod tests {
         );
         let rend_end =
             queue::SKSM_RENDER_COMPACT_BASE + queue::sksm_render_compact_slice(false, false);
-        eqs!(op_sz => 0x44000, tp_s => 0x00a4_0000);
+        eqs!(op_sz => 0x44000, tp_s => 0x004c_0000);
         checks!(op_va + op_sz <= cpool_va, tr_v + tr_s <= tp_v,
                 tp_v + tp_s <= tv_v, tv_v + tv_s <= rend_end);
         let (mut cdesc, mut ke) = (kbuf!(0x1000), [0u8; 0x200]);
@@ -10713,6 +11322,79 @@ mod tests {
         }
         g.busy(t);
         assert!(g.govern(t, 8, true) > power::FLOOR);
+    }
+
+    #[test]
+    fn test_queue_budget_backpressure_and_close_wake() {
+        assert_eq!(
+            queue::BUDGET_UNITS,
+            queue::BUDGET_COMMANDS * queue::BUDGET_COMMAND_UNITS
+        );
+        /* 1) Charges fill the budget until they drop; a single submission admitted below the
+         *    limit may cross past it and still clears cleanly on drop. */
+        let budget = ok!(queue::QueueBudget::with_limit(10));
+        let first = budget.charge(4);
+        let second = budget.charge(6);
+        assert!(budget.full());
+        assert_eq!(budget.used(), 10);
+        drop(first);
+        assert!(!budget.full());
+        assert_eq!(budget.used(), 6);
+        drop(second);
+        assert_eq!(budget.used(), 0);
+        let large = budget.charge(25);
+        assert!(budget.full());
+        drop(large);
+        assert!(!budget.full());
+        assert_eq!(budget.used(), 0);
+
+        /* 2) A sleeping submitter wakes once another worker drops a charge below the limit. */
+        let b2 = ok!(queue::QueueBudget::with_limit(1));
+        let c2 = b2.charge(1);
+        assert!(b2.full());
+        ok!(kernel::workqueue::system().try_spawn(GFP_KERNEL, move || {
+            kernel::time::delay::fsleep(kernel::time::Delta::from_millis(20));
+            drop(c2);
+        }));
+        assert_eq!(b2.wait_for_room(), Ok(()));
+        assert!(!b2.full());
+        assert_eq!(b2.used(), 0);
+
+        /* 3) Closing or destroying the queue immediately wakes a sleeping submitter even while
+         *    charges remain live so KICK proceeds to report ENODEV/EIO and attach error fences. */
+        let b3 = ok!(queue::QueueBudget::with_limit(1));
+        let _held = b3.charge(1);
+        assert!(b3.full());
+        let b3_wake = b3.clone();
+        ok!(kernel::workqueue::system().try_spawn(GFP_KERNEL, move || {
+            kernel::time::delay::fsleep(kernel::time::Delta::from_millis(20));
+            b3_wake.close();
+        }));
+        assert_eq!(b3.wait_for_room(), Ok(()));
+        assert!(!b3.full());
+    }
+
+    #[test]
+    fn test_queue_budget_min_charge_and_terminal_wake() {
+        assert_eq!(queue::deferred_budget_units(0, 0, 0), queue::BUDGET_COMMAND_UNITS);
+        assert_eq!(queue::deferred_budget_units(0, 2, 1), queue::BUDGET_COMMAND_UNITS);
+        assert_eq!(
+            queue::deferred_budget_units(2, 3, 1),
+            2 * queue::BUDGET_COMMAND_UNITS + 4
+        );
+
+        let budget = ok!(queue::QueueBudget::with_limit(queue::BUDGET_COMMAND_UNITS));
+        let _hold = budget.charge(queue::deferred_budget_units(0, 0, 0));
+        assert!(budget.full());
+        /* When terminal health flips false while full, wait_for_room_while returns cleanly. */
+        let mut checks = 0u32;
+        assert!(budget
+            .wait_for_room_while(|| {
+                checks += 1;
+                checks < 2
+            })
+            .is_ok());
+        assert_eq!(checks, 2);
     }
 
     #[test]
@@ -11065,7 +11747,7 @@ mod tests {
             let mut opp = chip::OppTable::load(core::ptr::null_mut(), false, 765);
             opp.count = 10;
             opp.lanes = 1;
-            opp.m5_rows = Some(*rows);
+            opp.m5_rows = KBox::new(*rows, GFP_KERNEL).ok();
             for i in 0..10usize {
                 opp.freq_mhz[i] = chip::J700_STATE_MHZ[i + 1];
                 opp.volt_mv[i] = 650 + (i as u32) * 35;
@@ -11432,6 +12114,102 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_live_main_before_normalization() {
+        let hz = chip::M5_STATE_MHZ.map(|mhz| u64::from(mhz) * 1_000_000);
+        let n = chip::M5_STATE_MHZ.len();
+        let cells = [2; chip::M5_STATE_MHZ.len()];
+        let uv = [[800_000; chip::M5_PERF_TABLES]; chip::M5_STATE_MHZ.len()];
+        let main = chip::LoaderOpps {
+            hz: &hz,
+            core_uv: &uv,
+            sram_uv: &uv,
+            cells: &cells,
+            sram_cells: &cells,
+        };
+        let mut opp = chip::OppTable::load(core::ptr::null_mut(), false, 720);
+        opp.load_main_rows(main, 2, 720);
+        assert!(opp.from_live_dt);
+        assert_eq!(opp.count, n);
+        assert_eq!(&opp.freq_mhz[..n], &chip::M5_STATE_MHZ);
+        assert_eq!(opp.volt1_mv[7], 800);
+        assert_eq!(opp.sram_mv[7], 800);
+        let mut rejects = |rows, lanes| {
+            opp.load_main_rows(rows, lanes, 720);
+            !opp.from_live_dt && opp.count == 0
+        };
+        assert!(rejects(main, 0));
+        assert!(rejects(main, 1));
+        assert!(rejects(main, chip::M5_PERF_TABLES + 1));
+
+        let short = chip::LoaderOpps { hz: &hz[..n - 1], ..main };
+        assert!(rejects(short, 2));
+        let mut missing = cells;
+        missing[7] = 1;
+        let bad_core = chip::LoaderOpps { cells: &missing, ..main };
+        let bad_sram = chip::LoaderOpps { sram_cells: &missing, ..main };
+        assert!(rejects(bad_core, 2));
+        assert!(rejects(bad_sram, 2));
+
+        let mut missing_first = uv;
+        missing_first[7][0] = 0;
+        let first = chip::LoaderOpps { core_uv: &missing_first, ..main };
+        assert!(rejects(first, 2));
+        let mut missing_second = uv;
+        missing_second[7][1] = 0;
+        let second = chip::LoaderOpps { core_uv: &missing_second, ..main };
+        assert!(rejects(second, 2));
+        let mut fractional = uv;
+        fractional[7][1] = 800_001;
+        let rounded = chip::LoaderOpps { sram_uv: &fractional, ..main };
+        assert!(rejects(rounded, 2));
+        let mut wrong = hz;
+        wrong[7] += 1;
+        let shifted = chip::LoaderOpps { hz: &wrong, ..main };
+        assert!(rejects(shifted, 2));
+    }
+
+    #[test]
+    fn test_m5_live_dt_opp_validation_and_fallback_refusal() {
+        let zeros = [0u32; 14];
+        assert!(!chip::dt_opp_states_populated(&zeros, &zeros, 14));
+        assert!(!chip::dt_opp_states_populated(&zeros, &zeros, 1));
+
+        let mut main_f = [0u32; 14];
+        let mut main_v = [0u32; 14];
+        main_v[0] = 125;
+        for i in 1..14 {
+            main_f[i] = chip::M5_STATE_MHZ[i];
+            main_v[i] = 600 + (i as u32) * 30;
+        }
+        assert!(chip::dt_opp_states_populated(&main_f, &main_v, 14));
+
+        let mut bad_v = main_v;
+        bad_v[7] = 0;
+        assert!(!chip::dt_opp_states_populated(&main_f, &bad_v, 14));
+
+        let mut aux_f = main_f;
+        aux_f[0] = 24;
+        assert!(chip::dt_opp_states_populated(&aux_f, &main_v, 14));
+
+        let mut opp = chip::OppTable::load(core::ptr::null_mut(), false, 720);
+        opp.count = 9;
+        opp.aux_count = 0;
+        opp.from_live_dt = false;
+        opp.m5_rows = None;
+        assert!(!opp.m5_has_valid_opps());
+        opp.from_live_dt = true;
+        assert!(!opp.m5_has_valid_opps());
+        opp.aux_count = chip::M5_STATE_MHZ.len();
+        assert!(!opp.m5_has_valid_opps());
+        opp.count = chip::M5_STATE_MHZ.len();
+        assert!(opp.m5_has_valid_opps());
+        opp.aux_count -= 1;
+        assert!(!opp.m5_has_valid_opps());
+        opp.count -= 1;
+        assert!(!opp.m5_has_valid_opps());
+    }
+
+    #[test]
     fn test_g17p_open_compute_pool_vacate_policy() {
         use queue::{
             g17p_open_compute_pool_vacate_due, OpenComputePoolVacateState, OpenPoolVacate,
@@ -11594,6 +12372,16 @@ mod tests {
             !v27_2_rt::tier3_recheck_due(true, true, Some(100 * ms), 10_100 * ms, 10_000 * ms),
             v27_2_rt::tier3_recheck_due(true, true, Some(100 * ms), 10_099 * ms, 10_000 * ms),
             v27_2_rt::tier3_recheck_due(true, true, Some(200 * ms), 100 * ms, 10_000 * ms)
+        );
+        // Adaptive hrtimer backoff resets on progress, doubles on idle ticks, and stops when idle.
+        eqs!(
+            v27_2_rt::tier3_recheck_next(false, false, 4) => (None, 0),
+            v27_2_rt::tier3_recheck_next(false, true, 4) => (None, 0),
+            v27_2_rt::tier3_recheck_next(true, true, 5) => (Some(150_000), 0),
+            v27_2_rt::tier3_recheck_next(true, false, 0) => (Some(300_000), 1),
+            v27_2_rt::tier3_recheck_next(true, false, 1) => (Some(600_000), 2),
+            v27_2_rt::tier3_recheck_next(true, false, 5) => (Some(10_000_000), 6),
+            v27_2_rt::tier3_recheck_next(true, false, 6) => (Some(10_000_000), 6)
         );
     }
 
@@ -12026,9 +12814,10 @@ mod tests {
             let mut glob: KVec<u8> = ok!(KVec::with_capacity(layout.globals_bytes, GFP_KERNEL));
             ok!(glob.resize(layout.globals_bytes, 0, GFP_KERNEL));
             assert!(populate_v27_2_globals(&board, &mut glob).is_ok());
-            /* #6047 compute watchdog words (0x9c8=750, 0x9cc=800). */
-            assert_eq!(rd32(&glob, ok!(layout.globals_at(0x9c8))), 750);
-            assert_eq!(rd32(&glob, ok!(layout.globals_at(0x9cc))), 800);
+            /* Compute watchdog words: G13 counts 1 ms ticks (2500/3000 ms), G14 uses 750/800. */
+            let (exp_soft, exp_kill) = if soc.is_g13 { (2500, 3000) } else { (750, 800) };
+            assert_eq!(rd32(&glob, ok!(layout.globals_at(0x9c8))), exp_soft);
+            assert_eq!(rd32(&glob, ok!(layout.globals_at(0x9cc))), exp_kill);
 
             let mut power_buf: KVec<u8> =
                 ok!(KVec::with_capacity(V27_2_POWER_BYTES, GFP_KERNEL));
@@ -12597,6 +13386,23 @@ mod tests {
     }
 
     #[test]
+    fn test_g17p_render_pool_give_back() {
+        use queue::{g17p_render_pool_pressure_pick, g17p_wide_render_pools};
+        /* Only the four-cluster 26B123 part places wide render pools in the shared window. */
+        let t6041 = ok!(chip::lookup_by_id(0x6041));
+        eqs!(
+            g17p_wide_render_pools(t6041, 4) => true,
+            g17p_wide_render_pools(t6041, 2) => false
+        );
+        /* Pressure gives back the least recently used pool first, one per placement retry. */
+        eqs!(
+            g17p_render_pool_pressure_pick([(30u64, 'a'), (10, 'b'), (20, 'c')]) => Some('b'),
+            g17p_render_pool_pressure_pick([(5u64, 'a')]) => Some('a'),
+            g17p_render_pool_pressure_pick(core::iter::empty::<(u64, char)>()) => None
+        );
+    }
+
+    #[test]
     fn test_t6041_m4max_v26b123_and_4cluster_features() {
         let spec = ok!(chip::lookup_by_id(0x6041));
         eqs!(
@@ -12687,10 +13493,143 @@ mod tests {
         let pb4 = cmd::PbLayout::new_for(false, 64 << 30, true);
         let tvb4 = target::tvb::Layout::new(pb4);
         eqs!(
-            pb4.normal_blocks => cmd::G17P_PB_BLOCK_SLOTS,
+            pb4.normal_blocks => cmd::G17P_PB_MAX_BLOCKS,
+            pb4.normal_blocks + 1 => cmd::G17P_PB_BLOCK_SLOTS,
             pb4.grow_step => cmd::G17P_PB_GROW_FOUR_CLUSTERS,
             tvb4.firmware_step(48) => 32
         );
+    }
+
+    #[test]
+    fn test_wn_allocation_does_not_wrap_past_oldest_live_node() {
+        let mut table = vm::WnTable::new();
+        let mut next = 0x40u32;
+        let (idx0, word0) = ok!(table.claim_for(1, &mut next));
+        assert_eq!((idx0, word0), (0, 0x40));
+        for expected in 1..vm::SKSM_WN_COUNT {
+            let (idx, word) = ok!(table.claim_for(1, &mut next));
+            assert_eq!(idx, expected);
+            assert_eq!(word, 0x40 + expected as u32);
+            table.release(idx);
+        }
+        assert_eq!(next, 0x40 + vm::SKSM_WN_COUNT as u32);
+        assert_eq!(table.claim_for(1, &mut next), None);
+        assert_eq!(next, 0x7f);
+        assert_eq!(table.claim_for(1, &mut next), None);
+        assert_eq!(next, 0x7f);
+        table.release(idx0);
+        assert_eq!(table.claim_for(1, &mut next), Some((0, 0x80)));
+        assert_eq!(next, 0x81);
+        table.release(0);
+
+        let (idx1, word1) = ok!(table.claim_for(1, &mut next));
+        assert_eq!((idx1, word1), (1, 0x81));
+        for expected in 2..vm::SKSM_WN_COUNT {
+            let (idx, _) = ok!(table.claim_for(1, &mut next));
+            assert_eq!(idx, expected);
+            table.release(idx);
+        }
+        assert_eq!(table.claim_for(1, &mut next), Some((0, 0xc0)));
+        table.release(0);
+        assert_eq!(next, 0xc1);
+        assert_eq!(table.claim_for(1, &mut next), None);
+        assert_eq!(next, 0xc1);
+        table.release(idx1);
+    }
+
+    #[test]
+    fn test_classic_user_empty_ttb1_root() {
+        let slot = 5usize;
+        let kpt_dma = 0x8_1000_0000u64;
+        let empty_dma = 0x8_2000_0000u64;
+        assert_eq!(
+            uat::user_ttb1_entry(false, kpt_dma, empty_dma, slot),
+            empty_dma | uat::PTE_VALID | ((slot as u64) << 48),
+        );
+        assert_eq!(
+            uat::user_ttb1_entry(true, kpt_dma, empty_dma, slot),
+            kpt_dma | uat::PTE_VALID | ((slot as u64) << 48),
+        );
+        assert_eq!(
+            uat::user_ttb1_entry(false, kpt_dma, 0, slot),
+            0,
+        );
+    }
+
+    #[test]
+    fn test_classic_mesh_output_flag_gated_by_bound() {
+        use uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT as MESH;
+        let g16g = ok!(chip::lookup_by_id(0x8132));
+        assert!(g16g.is_classic() && g16g.max_mesh_workgroups > 0);
+        assert!(ring::RenderLimits::of(g16g).render_flags & MESH != 0);
+        let g15c = ok!(chip::lookup_by_id(0x6031));
+        assert!(g15c.is_classic() && g15c.max_mesh_workgroups == 0);
+        assert_eq!(ring::RenderLimits::of(g15c).render_flags & MESH, 0);
+        let m5 = ok!(chip::lookup_by_id(0x6050));
+        assert!(m5.is_m5_family() && m5.max_mesh_workgroups == 0);
+        assert!(ring::RenderLimits::of(m5).render_flags & MESH != 0);
+    }
+
+    #[test]
+    fn test_classic_priority_aging() {
+        use fw::{classic_effective_prio as eff, classic_outranked as outranked, CLASSIC_AGE_TURNS as AGE};
+        assert_eq!(eff(3, 0), 3);
+        assert_eq!(eff(3, AGE - 1), 3);
+        assert_eq!(eff(3, AGE), 2);
+        assert_eq!(eff(3, 2 * AGE), 1);
+        assert_eq!(eff(3, 10 * AGE), 0);
+        assert!(outranked(1, eff(3, AGE - 1), [(2, eff(2, 0))]));
+        assert!(!outranked(1, eff(3, AGE), [(2, eff(2, 0))]));
+        assert!(outranked(2, eff(2, 0), [(1, eff(3, 2 * AGE))]));
+    }
+
+    #[test]
+    fn test_classic_multibank_fault_ambiguity() {
+        let mk = |asid: u64| 1u64 | (asid << 17);
+        assert_eq!(fw::select_unambiguous_fault(&[(0, 0), (0, 0)]), (0, 0, false));
+        assert_eq!(
+            fw::select_unambiguous_fault(&[(0, 0), (mk(5), 0x1000)]),
+            (mk(5), 0x1000, false),
+        );
+        assert_eq!(
+            fw::select_unambiguous_fault(&[(mk(5), 0x1000), (mk(5), 0x2000)]),
+            (mk(5), 0x1000, false),
+        );
+        assert_eq!(
+            fw::select_unambiguous_fault(&[(mk(5), 0x1000), (mk(7), 0x2000)]),
+            (0, 0, true),
+        );
+    }
+
+    #[test]
+    fn test_vm_bind_break_before_make_clear_count() {
+        let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
+        let va = 0x2000_0000u64;
+        let page = chip::PAGE_SIZE as u64;
+        let prot = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
+            | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
+        ok!(pt.prepare(va, 2 * page));
+        assert_eq!(pt.clear_range(va, 2 * page), 0);
+        pt.write_user(va, 2 * page, prot, |i| 0x8_0000_0000 + (i as u64) * page);
+        assert_eq!(pt.clear_range(va, 2 * page), 2);
+        assert_eq!(pt.clear_range(va, 2 * page), 0);
+        pt.write_user(va, 2 * page, prot, |i| 0x9_0000_0000 + (i as u64) * page);
+        assert_eq!(pt.clear_range(va, 2 * page), 2);
+    }
+
+    #[test]
+    fn test_fault_bank_inventory_and_persistent_kill_ack() {
+        assert_eq!(ok!(chip::lookup_by_id(0x8132)).fault_banks, 8);
+        assert_eq!(ok!(chip::lookup_by_id(0x6030)).fault_banks, 2);
+        assert_eq!(ok!(chip::lookup_by_id(0x8140)).fault_banks, 0);
+        for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
+            assert_eq!(spec.fault_banks, 0);
+        }
+        let acked = core::sync::atomic::AtomicBool::new(false);
+        assert!(!queue::persist_kill_ack(&acked, 0x42, |_| false));
+        assert!(queue::persist_kill_ack(&acked, 0x42, |c| c == 0x42));
+        assert!(queue::persist_kill_ack(&acked, 0x42, |_| false));
+        assert!(!queue::persist_kill_ack(&acked, 0, |_| true));
     }
 
     #[test]
@@ -13586,9 +14525,116 @@ mod tests {
             load_regs.iter().any(|&(r, v)| r == 0x10039 && (v & (1 << 16)) != 0),
         );
         check_words!(rd64, &ta; 0x92e => rargs.fl_ctrl_va);
-        check_words!(rd64, &fs; 0x21c8 => rargs.fl_ctrl_va);
+        check_words!(rd64, &fs; 0x21c8 => rargs.fl_ctrl_va, 0x1f38 => 0x4_0000);
         check_words!(rd32, &ta; 0x892 => 1);
         check_words!(rd32, &fs; 0x21f9 => 1);
         eqs!(fs[0x21fd] => 1);
+
+        /* HAL400 MSAA partition scaling (0x10051 / +0x1f38) and 0xa5f1 resource word. */
+        for (samples, uw, uh, ssz, want_ctrl, want_rw) in [
+            (4u16, 32u8, 16u8, 48u16, 0x8_0000u64, msaa4_rw),
+            (2u16, 32u8, 32u8, 48u16, 0x4_0000u64, msaa4_rw),
+            (2u16, 32u8, 32u8, 16u16, 0x2_0000u64, msaa4_rw),
+            (1u16, 32u8, 32u8, 128u16, 0u64, hal400::DEFAULT_RESOURCE_WORD),
+        ] {
+            let mpkt = uapi::drm_aurora_pkt_render {
+                samples, utile_width_px: uw, utile_height_px: uh, sample_size_bytes: ssz, ..rpkt
+            };
+            let margs = cmd::SksmRenderArgs { num_clusters: 2, j813: true, ..render_args(&mpkt) };
+            cmd::encode_sksm_render_m5_for(&mut ta, &mut fs, &margs, true);
+            let mregs = descriptor_regs(&fs, 0xa0, rd32(&fs, 0x7a8) as usize);
+            checks!(
+                mregs.iter().any(|&(r, v)| r == 0x10051 && v == want_ctrl),
+                mregs.iter().any(|&(r, v)| r == 0xa5f1 && v == want_rw),
+            );
+            check_words!(rd64, &fs; 0x1f38 => want_ctrl);
+            check_words!(rd32, &fs; 0x1fb0 => u32::from(ssz));
+        }
+    }
+
+    #[test]
+    fn test_classic_t6031_128m_render_uma_pool() {
+        let g15g = ok!(chip::lookup_by_id(0x8122));
+        let g15s = ok!(chip::lookup_by_id(0x6030));
+        let g16g = ok!(chip::lookup_by_id(0x8132));
+        let g15c = ok!(chip::lookup_by_id(0x6031));
+        let g15d = ok!(chip::lookup_by_id(0x6032));
+        eqs!(
+            g15g.classic_render_seeds() => 8192,
+            g15s.classic_render_seeds() => 8192,
+            g16g.classic_render_seeds() => 8192,
+            g15c.classic_render_seeds() => 32768,
+            g15d.classic_render_seeds() => 32768,
+            vm::classic_render_client_ranges(8192) => vm::CLASSIC_RENDER_CLIENT_RANGES,
+            vm::classic_render_base_bytes(8192) => vm::CLASSIC_RENDER_BASE_BYTES,
+            vm::classic_render_pool_bytes(8192) => vm::CLASSIC_RENDER_POOL_BYTES,
+        );
+        let r128 = vm::classic_render_client_ranges(32768);
+        eqs!(
+            r128[1] => (0x70_1000_0000, 0x0800_0000),
+            r128[2] => (0x70_1800_0000, 0x0040_0000),
+            r128[3] => (0x70_1840_0000, 0x0000_4000),
+            r128[4] => (0x70_1841_0000, 0x0000_4000),
+            r128[5] => (0x70_1842_0000, 0x0000_8000),
+            vm::classic_render_base_bytes(32768) =>
+                vm::CLASSIC_RENDER_BASE_BYTES + (96 << 20) + (4096 - 128) * 1024,
+            vm::classic_render_pool_bytes(32768) =>
+                vm::CLASSIC_RENDER_POOL_BYTES + (96 << 20) + (4096 - 128) * 1024,
+        );
+        let mut desc = [0u8; 0xa0];
+        vm::Vm::encode_classic_uma_manager_sized(
+            &mut desc,
+            0xffff_fc20_0010_0000,
+            33,
+            r128[2].0,
+            r128[3].0,
+            0xffff_fc20_0010_4000,
+            32768,
+            rt::classic::freelist_records(32768),
+        );
+        check_words!(rd64, &desc; 0x14 => r128[2].0, 0x30 => r128[3].0);
+        check_words!(rd32, &desc;
+            0x1c => rt::classic::SCS_FREELIST_RECORDS,
+            0x24 => 32768,
+            0x2c => 32768,
+            0x48 => 512,
+        );
+    }
+
+    #[test]
+    fn test_coexistence_default_binding_policy() {
+        let mut g13_g14 = 0usize;
+        let mut g15_plus = 0usize;
+        for spec in chip::CHIPS.iter() {
+            if spec.gpu_gen < 15 {
+                g13_g14 += 1;
+                checks!(
+                    /* Coexistence default: drm/asahi owns M1/M2 (G13/G14). */
+                    !driver::should_bind_generation(spec.gpu_gen, true, -1, -1),
+                    !driver::should_bind_generation(spec.gpu_gen, true, -2, -1),
+                    /* Coexistence explicit opt-in via drm_aurora.g13_g14_support=1. */
+                    driver::should_bind_generation(spec.gpu_gen, true, 1, -1),
+                    driver::should_bind_generation(spec.gpu_gen, true, 2, 0),
+                    /* Standalone CONFIG_DRM_AURORA=m, CONFIG_DRM_ASAHI=n binds G13/G14. */
+                    driver::should_bind_generation(spec.gpu_gen, false, -1, -1),
+                    /* Explicit disable overrides standalone default. */
+                    !driver::should_bind_generation(spec.gpu_gen, false, 0, -1),
+                );
+            } else {
+                g15_plus += 1;
+                checks!(
+                    /* Coexistence and standalone default: drm/aurora owns M3+ (G15-G18). */
+                    driver::should_bind_generation(spec.gpu_gen, true, -1, -1),
+                    driver::should_bind_generation(spec.gpu_gen, true, -1, -2),
+                    driver::should_bind_generation(spec.gpu_gen, false, -1, -1),
+                    /* Coexistence explicit opt-out via drm_aurora.g15_plus_support=0. */
+                    !driver::should_bind_generation(spec.gpu_gen, true, -1, 0),
+                    !driver::should_bind_generation(spec.gpu_gen, false, 1, 0),
+                    /* Explicit enable works in both modes. */
+                    driver::should_bind_generation(spec.gpu_gen, true, 0, 1),
+                );
+            }
+        }
+        eqs!(g13_g14 => 8, g15_plus => 16);
     }
 }

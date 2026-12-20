@@ -3655,15 +3655,26 @@ apple_dart_inherited_phys(struct apple_dart_domain *domain, dma_addr_t address)
 static int apple_dart_iova_to_dva(const struct apple_dart_domain *dart_domain,
 				  u64 iova, u64 *dva)
 {
-	u64 addr, window;
+	const struct apple_dart *dart = dart_domain->stream_maps[0].dart;
+	u64 addr, window, check_mask;
 
 	if (check_add_overflow(iova, (u64)dart_domain->dma_offset, &addr))
 		return -ERANGE;
 	if (dart_domain->domain.type == IOMMU_DOMAIN_DMA ||
 	    dart_domain->domain.type == IOMMU_DOMAIN_DMA_FQ) {
+		/*
+		 * Validate only upper bits that the DART hardware translates
+		 * (within dart->ias) yet a narrowed page table omits. Bits
+		 * above dart->ias are truncated by hardware (for example,
+		 * 36-bit asc-firmware direct mappings on 32-bit T8020/T8103
+		 * AOP DARTs).
+		 */
+		check_mask = (dart && dart->ias && dart->ias < 64) ?
+			     (DMA_BIT_MASK(dart->ias) & ~dart_domain->mask) :
+			     ~dart_domain->mask;
 		window = ((u64)dart_domain->domain.geometry.aperture_start +
-			  (u64)dart_domain->dma_offset) & ~dart_domain->mask;
-		if ((addr & ~dart_domain->mask) != window)
+			  (u64)dart_domain->dma_offset) & check_mask;
+		if ((addr & check_mask) != window)
 			return -ERANGE;
 	}
 	*dva = addr & dart_domain->mask;
@@ -5985,6 +5996,29 @@ static void apple_dart_fw_mirror_prot(struct device *dev, struct list_head *head
 }
 
 /*
+ * Find the single iommu-addresses tuple <&dev iova-hi iova-lo size-hi size-lo>
+ * matching @phandle. A reservation shared by multiple AVE instances holds one
+ * 5-cell tuple per encoder; missing, malformed, or duplicate entries return NULL.
+ */
+static const __be32 *apple_dart_ave_iommu_tuple(const __be32 *prop, int len,
+						u32 phandle)
+{
+	const unsigned int cells = 5;
+	const __be32 *match = NULL;
+
+	if (!prop || len <= 0 || len % (cells * sizeof(u32)))
+		return NULL;
+	for (unsigned int i = 0; i < len / sizeof(u32); i += cells) {
+		if (be32_to_cpup(prop + i) != phandle)
+			continue;
+		if (match)
+			return NULL;
+		match = prop + i;
+	}
+	return match;
+}
+
+/*
  * Aura describes the AVE's preloaded TEXT and DATA, in that order.
  * The generic OF reservations ask for RW on both. Narrow the exact TEXT
  * mapping of the one T6031 build known not to write its own code before
@@ -6013,8 +6047,8 @@ static void apple_dart_ave_text_prot(struct device *dev, struct list_head *head)
 		return;
 
 	map = of_get_property(text, "iommu-addresses", &len);
-	if (!map || len != 5 * sizeof(*map) || be32_to_cpup(map) != np->phandle ||
-	    of_read_number(map + 3, 2) != resource_size(&res))
+	map = apple_dart_ave_iommu_tuple(map, len, np->phandle);
+	if (!map || of_read_number(map + 3, 2) != resource_size(&res))
 		return;
 
 	list_for_each_entry(region, head, list) {
@@ -6869,6 +6903,30 @@ static bool apple_dart_streams_translated(struct apple_dart *dart)
 			return false;
 	}
 	return true;
+}
+
+/*
+ * Aura Stage 2 initializes T8152's Gen3 SEP DART stream 0 for SEP CSR
+ * measured-boot handoff before Linux boots, leaving SID 0 enabled in
+ * translation with a valid TTBR and publishing /chosen/aurora,sep-handoff.
+ * Validate that exact state so cold_sep accepts the handed-off stream while
+ * still rejecting unexpected enabled streams when no handoff is present.
+ */
+static bool apple_dart_cold_sep_handoff_valid(struct apple_dart *dart,
+					      bool has_handoff_node)
+{
+	u32 enabled, tcr, ttbr;
+
+	if (!has_handoff_node || !dart->hw->gen3 || !dart->cold_gen3 ||
+	    dart->cold_gen3_sids != BIT(0))
+		return false;
+	enabled = apple_dart_readl(dart, dart->hw->enable_streams);
+	if ((enabled & dart->cold_gen3_sids) != BIT(0))
+		return false;
+	tcr = apple_dart_readl(dart, DART_TCR(dart, 0));
+	ttbr = apple_dart_readl(dart, DART_TTBR(dart, 0, 0));
+	return (tcr & ~dart->hw->tcr_4level) == dart->hw->tcr_enabled &&
+	       (ttbr & dart->hw->ttbr_valid);
 }
 
 static void apple_dart_iounmap_np(void *data)
@@ -8326,12 +8384,19 @@ params_done:
 	}
 	if (dart->hw->gen3) {
 		struct resource *tlbi;
+		bool cold_sep_handoff = false;
 
 		/* Cold setup only for the instances a T8152 compatible selects. */
 		if (!dart->locked && !dart->cold_gen3) {
 			dev_err(dev, "Gen3 DART is not locked; cold setup is not supported\n");
 			ret = -ENODEV;
 			goto err_clk_disable;
+		}
+		if (cold_sep) {
+			struct device_node *handoff __free(device_node) =
+				of_find_node_by_path("/chosen/aurora,sep-handoff");
+
+			cold_sep_handoff = apple_dart_cold_sep_handoff_valid(dart, handoff != NULL);
 		}
 		if (dart->cold_gen3 &&
 		    (dart->locked || dart->version != 0x300 ||
@@ -8346,7 +8411,8 @@ params_done:
 				   !dev->pm_domain) :
 		      dart->num_streams != 32) ||
 		     (dart->cold_gen3_4level && !dart->four_level) ||
-		     (apple_dart_readl(dart, dart->hw->enable_streams) & dart->cold_gen3_sids))) {
+		     (!cold_sep_handoff &&
+		      (apple_dart_readl(dart, dart->hw->enable_streams) & dart->cold_gen3_sids)))) {
 			ret = -EINVAL;
 			goto err_clk_disable;
 		}
@@ -11695,7 +11761,17 @@ static struct platform_driver apple_dart_driver = {
 	.shutdown = apple_dart_shutdown,
 };
 
-module_platform_driver(apple_dart_driver);
+static int __init apple_dart_driver_init(void)
+{
+	return platform_driver_register(&apple_dart_driver);
+}
+fs_initcall(apple_dart_driver_init);
+
+static void __exit apple_dart_driver_exit(void)
+{
+	platform_driver_unregister(&apple_dart_driver);
+}
+module_exit(apple_dart_driver_exit);
 
 #if IS_ENABLED(CONFIG_KUNIT) && !defined(MODULE)
 static void apple_dart_fw_leaf_test(struct kunit *test)

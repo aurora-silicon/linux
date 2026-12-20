@@ -426,11 +426,18 @@ def check(root, output):
         anchor='void *debugfs_entry;'
         assert queued.count(anchor)==1
         queued=queued.replace(anchor,anchor+'void (*quiesce)(struct apple_dcp_afkep *);void *quiesce_data;',1)
+    if 'afk_free_bfr(' in af:
+        anchor='void *debugfs_entry;'
+        assert queued.count(anchor)==1
+        queued=queued.replace(anchor,'void *bfr;dma_addr_t bfr_dma;size_t bfr_size;bool bfr_owned;void *rx_scratch;'+anchor,1)
     for signature in ['static inline unsigned int afk_ring_drain_budget(', 'static inline unsigned int afk_ring_drain(']:
         queued+=extract(afh,signature)+'\n'
+    extra_afk = []
+    if 'static void afk_free_bfr(' in af:
+        extra_afk.extend(['static void afk_free_bfr(', 'static void afk_reclaim_orphaned_cmds('])
     for signature in ['static bool afk_recv_entry(', 'static void afk_recv_drain(',
                       'static void afk_handle_rx_word(',
-                      'static void afk_receive_message_worker(', 'int afk_receive_message(', 'void afk_quiesce(', 'static void afk_release_context(']:
+                      'static void afk_receive_message_worker(', 'int afk_receive_message(', 'void afk_quiesce('] + extra_afk + ['static void afk_release_context(']:
         queued+=extract(af,signature)+'\n'
     quiesce_hook_decl=''
     quiesce_hook_arm=''

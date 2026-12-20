@@ -773,7 +773,15 @@ impl Job::ver {
             return Err(EIO);
         }
 
-        inner.pending.reserve(command_count, GFP_KERNEL)?;
+        if inner.pending.capacity() - inner.pending.len() < command_count {
+            pr_err!(
+                "WorkQueue: pending queue capacity {} exhausted (len {}, need {})\n",
+                inner.pending.capacity(),
+                inner.pending.len(),
+                command_count
+            );
+            return Err(ENOMEM);
+        }
 
         mod_dev_dbg!(
             inner.dev,
@@ -794,11 +802,10 @@ impl Job::ver {
             inner.info_mut().ring[wptr as usize] = command.inner.gpu_va().get();
             wptr = next_wptr;
 
-            // Cannot fail, since we did a reserve(1) above
-            inner
-                .pending
-                .push(command, GFP_KERNEL)
-                .expect("push() failed after reserve()");
+            // Cannot fail: `pending` is pre-sized to `inner.size` and checked above.
+            if inner.pending.push_within_capacity(command).is_err() {
+                unreachable!("WorkQueue: push_within_capacity() failed after capacity check");
+            }
         }
 
         self.submitted = true;
@@ -1073,7 +1080,10 @@ impl WorkQueue::ver {
             pipe_type,
             size,
             wptr: 0,
-            pending: KVec::with_capacity(8, GFP_KERNEL)?,
+            // Pre-size to the full ring capacity so `Job::submit()` never
+            // allocates while holding `WorkQueue::inner` (which `signal()`
+            // acquires under `dma_fence::SignallingGuard`).
+            pending: KVec::with_capacity(size as usize, GFP_KERNEL)?,
             last_completed_work: None,
             last_token: None,
             event: None,
@@ -1638,5 +1648,41 @@ mod tests {
         q.publish(2, j3_end, j3_e + 1);
         assert!(q.has_published(j3_e + 1));
         assert_eq!(q.wait_target(false), Some((j3_end, j3_e + 1)));
+    }
+
+    #[test]
+    fn preallocated_pending_ring_fills_without_realloc() -> kernel::error::Result {
+        const RING_SIZE: usize = 0x500;
+        let mut pending: kernel::alloc::KVec<u32> =
+            kernel::alloc::KVec::with_capacity(RING_SIZE, kernel::alloc::flags::GFP_KERNEL)?;
+        let cap = pending.capacity();
+        assert!(cap >= RING_SIZE);
+
+        let signalling = kernel::dma_fence::SignallingGuard::new();
+        // Push up to the full `free_space()` bound (RING_SIZE - 1) in multi-command
+        // batches (> 8, exceeding the old initial capacity) without reallocating.
+        let mut next: u32 = 0;
+        while RING_SIZE - pending.len() - 1 > 0 {
+            let free_space = RING_SIZE - pending.len() - 1;
+            let batch = core::cmp::min(16, free_space);
+            assert!(pending.capacity() - pending.len() >= batch);
+            for _ in 0..batch {
+                assert!(pending.push_within_capacity(next).is_ok());
+                next += 1;
+            }
+        }
+        assert_eq!(pending.len(), RING_SIZE - 1);
+        assert_eq!(pending.capacity(), cap);
+
+        // Drain half and refill across wrap-around, still with zero reallocations.
+        let _ = pending.drain(..640);
+        for _ in 0..640 {
+            assert!(pending.push_within_capacity(next).is_ok());
+            next += 1;
+        }
+        assert_eq!(pending.len(), RING_SIZE - 1);
+        assert_eq!(pending.capacity(), cap);
+        drop(signalling);
+        Ok(())
     }
 }

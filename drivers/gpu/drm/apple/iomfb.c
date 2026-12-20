@@ -5573,7 +5573,7 @@ static int dcp_takeover_adopt(struct apple_dcp *dcp, const struct drm_display_mo
 			dcp->active_color.score = -1;
 		dcp->output_pq = false;
 		dcp->output_hdr = false;
-		dcp->vrr_enabled = false;
+		WRITE_ONCE(dcp->vrr_enabled, false);
 	}
 	dcp->use_timestamps = sel->needs_timestamps;
 	d->mode_live = true;
@@ -10293,6 +10293,15 @@ int iomfb_start_rtkit(struct apple_dcp *dcp)
 		return 0;
 	}
 
+	if (dcp->shmem) {
+		if (!READ_ONCE(dcp->retain_dma)) {
+			iomfb_free_shmem(dcp);
+		} else {
+			dcp->shmem = NULL;
+			dcp->shmem_iova = 0;
+		}
+	}
+
 	dcp->shmem = dma_alloc_coherent(dcp->dev, DCP_SHMEM_SIZE, &shmem_iova,
 					GFP_KERNEL);
 	if (!dcp->shmem)
@@ -10333,6 +10342,17 @@ void iomfb_shutdown(struct apple_dcp *dcp)
 		WARN_ONCE(true, "Unexpected firmware version: %u\n", dcp->fw_compat);
 		break;
 	}
+}
+
+void iomfb_free_shmem(struct apple_dcp *dcp)
+{
+	if (!dcp->shmem)
+		return;
+
+	dma_free_coherent(dcp->dev, DCP_SHMEM_SIZE, dcp->shmem,
+			  dcp->shmem_iova);
+	dcp->shmem = NULL;
+	dcp->shmem_iova = 0;
 }
 
 /*

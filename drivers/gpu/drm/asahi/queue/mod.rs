@@ -591,6 +591,10 @@ pub(crate) struct QueueJob {
     sj_comp: Option<SubQueueJob::ver>,
     fence: UserFence<JobFence::ver>,
     notifier: Arc<GpuObject<fw::event::Notifier::ver>>,
+    /// Pre-allocated storage for `PublishedPmgrGuard`, populated in `run()`
+    /// via `KBox::write()` so the `drm_sched` run_job path never calls
+    /// `GFP_KERNEL` while holding `WorkQueue::inner` or `SignallingGuard`.
+    pmgr_guard_slot: Option<KBox<core::mem::MaybeUninit<gpu::PublishedPmgrGuard>>>,
     notification_count: u32,
     /// Zero until the ioctl tries publication, one for success, or a negative
     /// errno for a failed attempt. The scheduler consumes the recorded result.
@@ -953,6 +957,12 @@ impl sched::JobImpl for QueueJob::ver {
             let mut vtx_job = job.sj_vtx.as_mut().and_then(|sj| sj.job.take());
             let mut comp_job = job.sj_comp.as_mut().and_then(|sj| sj.job.take());
 
+            // Annotate the publication critical section identically across both
+            // drm_sched worker and inline-submit callers so lockdep enforces the
+            // `dma_fence_map -> WorkQueue::inner` order and forbids `GFP_KERNEL`
+            // allocations while workqueue locks are held.
+            let signalling = dma_fence::SignallingGuard::new();
+
             // First submit all the commands for each queue. This can fail.
             let frag_sub = if let Some(wqjob) = frag_job.as_mut() {
                 mod_dev_dbg!(job.dev, "QueueJob {}: Submit fragment\n", job.id);
@@ -975,13 +985,15 @@ impl sched::JobImpl for QueueJob::ver {
                 None
             };
 
-            // Pre-allocate the fence ownership box while rollback is still safe.
+            // Populate the pre-allocated fence ownership slot without allocating
+            // while rollback is still safe.
             let published_guard = if let Some(busy) = pmgr_busy {
                 if frag_sub.is_some() || vtx_sub.is_some() || comp_sub.is_some() {
-                    Some(KBox::new(
+                    let slot = job.pmgr_guard_slot.take().ok_or(ENOMEM)?;
+                    Some(KBox::write(
+                        slot,
                         gpu::PublishedPmgrGuard::new(busy, job.sleep_admit.take()),
-                        GFP_KERNEL,
-                    )?)
+                    ))
                 } else {
                     drop(busy);
                     job.sleep_admit = None;
@@ -1025,6 +1037,8 @@ impl sched::JobImpl for QueueJob::ver {
             if let Some(gate) = job.comp_gate.as_ref() {
                 gate.mark_published();
             }
+
+            drop(signalling);
 
             mod_dev_dbg!(job.dev, "QueueJob {}: Drop compute job\n", job.id);
             core::mem::drop(comp_job);
@@ -1691,6 +1705,7 @@ impl Queue for Queue::ver {
             .into();
 
         let mut carried_init = false;
+        let pmgr_guard_slot = Some(KBox::new_uninit(GFP_KERNEL)?);
 
         let mut job = self.entities[kind.index()].new_job(
             1,
@@ -1713,6 +1728,7 @@ impl Queue for Queue::ver {
                     .map(|a| a.new_job(Fence::from_fence(&fence), vm_job.clone(), vm_bind.clone())),
                 fence,
                 notifier: self.inner.notifier.clone(),
+                pmgr_guard_slot,
 
                 // Each render command generates 2 notifications: 1 for the
                 // vertex part, 1 for the fragment part. Each compute command
@@ -2641,6 +2657,40 @@ mod tests {
         drop(sched_c);
         drop(sched_r);
         drop(reg);
+        Ok(())
+    }
+
+    #[test]
+    fn preallocated_guard_slot_populates_under_signalling_guard_without_alloc() -> Result {
+        struct DropTracker(Arc<AtomicU32>);
+
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let drops = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
+
+        // Dropping an unused pre-allocated slot (pre-publication abort) frees
+        // the backing allocation without running the inner Drop impl.
+        let unused_slot = KBox::<DropTracker>::new_uninit(GFP_KERNEL)?;
+        drop(unused_slot);
+        assert_eq!(drops.load(Ordering::Acquire), 0);
+
+        // Pre-allocate before entering dma_fence::SignallingGuard, then populate
+        // via KBox::write() inside the signalling critical section without any
+        // GFP_KERNEL allocation, and hand off via into_raw/from_raw like JobFence.
+        let slot = KBox::<DropTracker>::new_uninit(GFP_KERNEL)?;
+        let ptr = {
+            let _signalling = kernel::dma_fence::SignallingGuard::new();
+            let initialized = KBox::write(slot, DropTracker(drops.clone()));
+            KBox::into_raw(initialized)
+        };
+        assert_eq!(drops.load(Ordering::Acquire), 0);
+        // SAFETY: `ptr` came from `KBox::into_raw(initialized)` above.
+        drop(unsafe { KBox::from_raw(ptr) });
+        assert_eq!(drops.load(Ordering::Acquire), 1);
         Ok(())
     }
 }

@@ -718,6 +718,18 @@ void brcmf_cfg80211_join_watchdog_stop(struct brcmf_cfg80211_info *cfg)
 	wiphy_unlock(cfg->wiphy);
 }
 
+/*
+ * Stop escan timeout handling permanently before interfaces or private buffers
+ * are torn down. timer_shutdown_sync() prevents any racing scan path from
+ * re-arming escan_timeout before wiphy_unregister() completes.
+ */
+void brcmf_cfg80211_escan_stop(struct brcmf_cfg80211_info *cfg)
+{
+	timer_shutdown_sync(&cfg->escan_timeout);
+	cancel_work_sync(&cfg->escan_timeout_work);
+	cfg->escan_info.ifp = NULL;
+}
+
 static void brcmf_awdl_timeout(struct wiphy *wiphy, struct wiphy_work *work)
 {
 	struct brcmf_cfg80211_info *cfg =
@@ -1199,22 +1211,28 @@ s32 brcmf_notify_escan_complete(struct brcmf_cfg80211_info *cfg,
 
 	timer_delete_sync(&cfg->escan_timeout);
 
-	if (fw_abort) {
-		u32 len;
-		void *data = drvr->scan_param_handler.get_struct_for_request(cfg, &len, NULL);
-		if (!data){
-			bphy_err(drvr, "Scan abort failed to prepare abort struct\n");
-			return 0;
-		}
-		/* Do a scan abort to stop the driver's scan engine */
-		brcmf_dbg(SCAN, "ABORT scan in firmware\n");
-		err = brcmf_fil_cmd_data_set(ifp, BRCMF_C_SCAN, data, len);
-		kfree(data);
-		if (err)
-			bphy_err(drvr, "Scan abort failed\n");
-	}
+	if (ifp) {
+		if (fw_abort) {
+			u32 len;
+			void *data;
 
-	brcmf_scan_config_mpc(ifp, 1);
+			data = drvr->scan_param_handler.get_struct_for_request(cfg, &len,
+								       NULL);
+
+			if (!data) {
+				bphy_err(drvr, "Scan abort failed to prepare abort struct\n");
+				return 0;
+			}
+			/* Do a scan abort to stop the driver's scan engine */
+			brcmf_dbg(SCAN, "ABORT scan in firmware\n");
+			err = brcmf_fil_cmd_data_set(ifp, BRCMF_C_SCAN, data, len);
+			kfree(data);
+			if (err)
+				bphy_err(drvr, "Scan abort failed\n");
+		}
+
+		brcmf_scan_config_mpc(ifp, 1);
+	}
 
 	/*
 	 * e-scan can be initiated internally
@@ -1298,12 +1316,18 @@ int brcmf_cfg80211_del_iface(struct wiphy *wiphy, struct wireless_dev *wdev)
 		return -EBUSY;
 
 	if (ndev) {
-		if (test_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status) &&
-		    cfg->escan_info.ifp == netdev_priv(ndev))
-			brcmf_notify_escan_complete(cfg, netdev_priv(ndev), true,
-						    !READ_ONCE(cfg->scan_busy_deferred));
+		struct brcmf_if *ifp = netdev_priv(ndev);
 
-		brcmf_fil_iovar_int_set(netdev_priv(ndev), "mpc", 1);
+		if (cfg->escan_info.ifp == ifp) {
+			if (test_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status))
+				brcmf_notify_escan_complete(cfg, ifp, true,
+							    !READ_ONCE(cfg->scan_busy_deferred));
+			timer_delete_sync(&cfg->escan_timeout);
+			cancel_work_sync(&cfg->escan_timeout_work);
+			cfg->escan_info.ifp = NULL;
+		}
+
+		brcmf_fil_iovar_int_set(ifp, "mpc", 1);
 	}
 
 	switch (wdev->iftype) {
@@ -4312,6 +4336,8 @@ static s32 brcmf_inform_bss(struct brcmf_cfg80211_info *cfg)
 	size_t remaining;
 
 	bss_list = (struct brcmf_scan_results *)cfg->escan_info.escan_buf;
+	if (!bss_list)
+		return -EINVAL;
 	if (bss_list->count != 0 &&
 	    !brcmf_bss_info_version_supported(bss_list->version)) {
 		bphy_err(drvr, "BSS info version %d unsupported\n",
@@ -4477,13 +4503,17 @@ void brcmf_abort_scanning(struct brcmf_cfg80211_info *cfg)
 static void brcmf_cfg80211_escan_timeout_worker(struct work_struct *work)
 {
 	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_if *ifp;
 	bool deferred;
 
 	cfg = container_of(work, struct brcmf_cfg80211_info, escan_timeout_work);
+	ifp = cfg->escan_info.ifp;
+	if (!ifp)
+		return;
 	deferred = READ_ONCE(cfg->scan_busy_deferred);
 	if (!deferred)
 		brcmf_inform_bss(cfg);
-	brcmf_notify_escan_complete(cfg, cfg->escan_info.ifp, true, !deferred);
+	brcmf_notify_escan_complete(cfg, ifp, true, !deferred);
 }
 
 static void brcmf_escan_timeout(struct timer_list *t)
@@ -9028,6 +9058,7 @@ static void wl_deinit_priv(struct brcmf_cfg80211_info *cfg)
 {
 	cfg->dongle_up = false;	/* dongle down */
 	brcmf_abort_scanning(cfg);
+	brcmf_cfg80211_escan_stop(cfg);
 	brcmf_deinit_priv_mem(cfg);
 	brcmf_clear_assoc_ies(cfg);
 }
@@ -11030,7 +11061,72 @@ void brcmf_cfg80211_detach(struct brcmf_cfg80211_info *cfg)
 	brcmf_cfg80211_join_watchdog_stop(cfg);
 	cancel_delayed_work_sync(&cfg->ps_nap.work);
 	wl_deinit_priv(cfg);
-	cancel_work_sync(&cfg->escan_timeout_work);
 	brcmf_free_wiphy(cfg->wiphy);
 	kfree(cfg);
 }
+
+#if defined(CONFIG_KUNIT) && defined(CONFIG_BRCMFMAC_KUNIT_TEST)
+#include <kunit/test.h>
+
+static void brcmf_escan_stop_shuts_down_timer_and_work(struct kunit *test)
+{
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_if *ifp;
+
+	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	ifp = kunit_kzalloc(test, sizeof(*ifp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_ASSERT_NOT_NULL(test, ifp);
+
+	timer_setup(&cfg->escan_timeout, brcmf_escan_timeout, 0);
+	INIT_WORK(&cfg->escan_timeout_work, brcmf_cfg80211_escan_timeout_worker);
+	cfg->escan_info.ifp = ifp;
+	mod_timer(&cfg->escan_timeout, jiffies + HZ * 60);
+	KUNIT_ASSERT_TRUE(test, timer_pending(&cfg->escan_timeout));
+
+	brcmf_cfg80211_escan_stop(cfg);
+	KUNIT_EXPECT_FALSE(test, timer_pending(&cfg->escan_timeout));
+	KUNIT_EXPECT_NULL(test, cfg->escan_info.ifp);
+
+	/* A shut-down timer must not be re-armable during detach. */
+	mod_timer(&cfg->escan_timeout, jiffies + HZ * 60);
+	KUNIT_EXPECT_FALSE(test, timer_pending(&cfg->escan_timeout));
+}
+
+static void brcmf_wl_deinit_priv_stops_escan_before_free(struct kunit *test)
+{
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_if *ifp;
+
+	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	ifp = kunit_kzalloc(test, sizeof(*ifp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_ASSERT_NOT_NULL(test, ifp);
+
+	cfg->escan_info.escan_buf = kzalloc(BRCMF_ESCAN_BUF_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cfg->escan_info.escan_buf);
+	timer_setup(&cfg->escan_timeout, brcmf_escan_timeout, 0);
+	INIT_WORK(&cfg->escan_timeout_work, brcmf_cfg80211_escan_timeout_worker);
+	cfg->escan_info.ifp = ifp;
+	mod_timer(&cfg->escan_timeout, jiffies + HZ * 60);
+
+	wl_deinit_priv(cfg);
+	KUNIT_EXPECT_FALSE(test, timer_pending(&cfg->escan_timeout));
+	KUNIT_EXPECT_NULL(test, cfg->escan_info.ifp);
+	KUNIT_EXPECT_NULL(test, cfg->escan_info.escan_buf);
+	KUNIT_EXPECT_EQ(test, brcmf_inform_bss(cfg), -EINVAL);
+}
+
+static struct kunit_case brcmf_escan_teardown_cases[] = {
+	KUNIT_CASE(brcmf_escan_stop_shuts_down_timer_and_work),
+	KUNIT_CASE(brcmf_wl_deinit_priv_stops_escan_before_free),
+	{}
+};
+
+static struct kunit_suite brcmf_escan_teardown_suite = {
+	.name = "brcmfmac-escan-teardown",
+	.test_cases = brcmf_escan_teardown_cases,
+};
+
+kunit_test_suite(brcmf_escan_teardown_suite);
+#endif

@@ -152,7 +152,10 @@ struct aura_s2r_mailbox {
 #define CLUSTER_TIMEOUT_US	5000
 
 
-/* Watchdog block, ADT /arm-io/wdt reg[0]. WD2 is the sleep safety net. */
+/*
+ * Watchdog block, ADT /arm-io/wdt reg[0]. The sleep's safety net is WD1 on a SoC with
+ * .wdt_wd1, else WD2 (apple_sleep_set_wd2()).
+ */
 #define WDT_WD0_COUNT		0x00
 #define WDT_WD0_CTL		0x0c
 #define WDT_WD1_COUNT		0x10
@@ -1675,6 +1678,12 @@ static bool apple_sleep_deep_vetoed(void)
 {
 	struct apple_sleep *s = apple_sleep;
 	struct apple_sleep_deep_veto *veto;
+
+	/* No S2R mailbox for this boot after a cold hibernate restore: .begin would refuse. */
+	if (READ_ONCE(s->mbox_lost)) {
+		dev_info(s->dev, "deep sleep vetoed: no S2R mailbox of this boot\n");
+		return true;
+	}
 
 	/* The same check as .begin's, which stays for a host that leaves after this one. */
 	if (sleep_apcie_ports_orphaned(s)) {
@@ -8547,7 +8556,7 @@ static int apple_sleep_begin(suspend_state_t state)
 	/* Before the PM core takes the other CPUs down: the wake's burst starts only these. */
 	cpumask_copy(&sleep_cpus_awake, cpu_online_mask);
 
-	if (apple_sleep->mbox_lost)
+	if (READ_ONCE(apple_sleep->mbox_lost))
 		return -ENODEV;
 
 	ret = apple_sleep_profile_check(apple_sleep);
@@ -10004,12 +10013,12 @@ static int apple_sleep_restore(struct device *dev)
 	devm_memunmap(dev, s->mbox);
 	s->mbox = mbox;
 	s->mbox_pa = pa;
-	s->mbox_lost = false;
+	WRITE_ONCE(s->mbox_lost, false);
 	dev_dbg(dev, "S2R mailbox of this boot at %llx\n", pa);
 	return 0;
 
 lost:
-	s->mbox_lost = true;
+	WRITE_ONCE(s->mbox_lost, true);
 	return 0;
 }
 
@@ -13156,7 +13165,12 @@ static struct platform_driver apple_sleep_driver = {
 	},
 	.probe = apple_sleep_probe,
 };
-builtin_platform_driver(apple_sleep_driver);
+
+static int __init apple_sleep_driver_init(void)
+{
+	return platform_driver_register(&apple_sleep_driver);
+}
+fs_initcall(apple_sleep_driver_init);
 
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP_KUNIT_TEST)
 #include "sleep-test.c"

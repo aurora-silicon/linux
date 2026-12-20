@@ -794,7 +794,7 @@ ASAHI_TESTS = {
     'sio-engine-reset-tests.py': [([], PASS)],
     'pmp-t8103-sram-tests.py': [([], PASS)]
         + mutations('--mutation', ('fixed-2f000', 'include-text', 'drop-verify',
-                                   'ignore-sram-keep', 'drop-hi-check'), []),
+                                   'ignore-sram-keep', 'read-u64'), []),
     'sio-rpm-issue-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('publish-while-suspended', 'skip-rpm-get',
                                      'drop-tx-pm-early', 'skip-issue-flush',
@@ -1307,6 +1307,17 @@ ASAHI_TESTS = {
                                    'skip-render-direct-nondefer-flush',
                                    'skip-host-only-doorbell-flush',
                                    'skip-prereserve-before-fence'), []),
+    'g17-direct-render-batch-tests.py': [([], PASS)]
+        + mutations('--mutation', ('ignore-missed-event-break',
+                                   'skip-unused-rollback',
+                                   'merge-different-slots',
+                                   'skip-clear-missed-mirror',
+                                   'skip-note-missed-mirror',
+                                   'allow-sources-in-batch',
+                                   'skip-batch-doorbell-flush',
+                                   'skip-fast-observe-clear',
+                                   'early-return-discard-prepared',
+                                   'drop-published-wdog-on-err'), []),
     'g17-submit-alloc-lock-slim-tests.py': [([], PASS)]
         + mutations('--mutation', ('file-double-mutex-lock',
                                    'file-zero-size-locks',
@@ -1481,7 +1492,9 @@ ASAHI_TESTS = {
                                    'block-non-pipe-rst',
                                    'noirq-skip-rc-check',
                                    'noirq-port-failed-no-disconnect',
-                                   'noirq-rc-stopped-keep-hib-saved'), []),
+                                   'noirq-rc-stopped-keep-hib-saved',
+                                   'skip-save-port-cfg',
+                                   'resume-port-up-noirq'), []),
     'pcie-apple-storm-guard-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-gated-count', 'no-stop-flag'), []),
     'pcie-apple-phased-resume-tests.py': [([], PASS)]
@@ -1610,7 +1623,8 @@ ASAHI_TESTS = {
                                    'fallback-any-error', 'drop-precheck-priority'), []),
     # A deep sleep that a driver vetoes before it starts goes to s2idle instead.
     'sleep-deep-veto-tests.py': [([], PASS)]
-        + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored', 'acio-silent'), []),
+        + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored',
+                                   'mbox-lost-ignored', 'acio-silent'), []),
     # A board whose ADT can't give the power-word lists keeps the driver; only deep sleep goes.
     'sleep-adt-unread-tests.py': [([], PASS)]
         + mutations('--mutation', ('unread-fails-probe', 'deep-still-offered', 'unread-silent',
@@ -2306,7 +2320,7 @@ SUITES = [
 APPLE_TESTS = ['aop-als.py', 'aop-devmotion.py', 'aop-las.py', 'aop-motion.py', 'aop-temp.py', 'atc-sleep-pd.py', 'atc-t8132-usb3.py', 'bcm4377-dma-window.py',
                'bcm4377-radio-sids.py', 'bcm4377-rti-address.py', 'bcm4377-state-wait.py',
                'centauri-t6050-probe.py', 'dart-s2idle-retention.py', 'dwc3-initial-role.py',
-               'dwc3-sleep-gadget.py', 'macsmc-j713.py', 'pci-resume.py',
+               'dwc3-sleep-gadget.py', 'macsmc-j713.py', 'pci-resume.py', 'pinctrl-apple-gpio.py',
                'pmgr-inherited.py', 'sn201202x-transport.py']
 APPLE_HARDWARE = ['j616s-parity.py', 'sep-ioctl-fuzz.py']
 

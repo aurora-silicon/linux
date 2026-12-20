@@ -3578,6 +3578,33 @@ static void apple_sleep_test_engine_reset_power(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fake_ps[0], 0x0000000fU);
 }
 
+static void apple_sleep_test_mbox_lost_veto(struct kunit *test)
+{
+	struct apple_sleep_test_coproc_state *st;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+
+	scoped_guard(mutex, &apple_sleep_coprocs_lock) {
+		st->saved_sleep = apple_sleep;
+		memcpy(st->saved_coprocs, apple_sleep_coprocs, sizeof(apple_sleep_coprocs));
+		memset(apple_sleep_coprocs, 0, sizeof(apple_sleep_coprocs));
+		st->sleep.dev = &st->dummy_dev;
+		st->sleep.soc = &st->soc;
+		apple_sleep = &st->sleep;
+	}
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_coproc_restore, st), 0);
+
+	WRITE_ONCE(st->sleep.mbox_lost, false);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+
+	WRITE_ONCE(st->sleep.mbox_lost, true);
+	KUNIT_EXPECT_TRUE(test, apple_sleep_deep_vetoed());
+	KUNIT_EXPECT_EQ(test, apple_sleep_begin(PM_SUSPEND_MEM), -ENODEV);
+	KUNIT_EXPECT_EQ(test, apple_sleep_begin(PM_SUSPEND_TO_IDLE), 0);
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t6031_ane),
 	KUNIT_CASE(apple_sleep_test_adt_ps),
@@ -3633,6 +3660,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_disabled_gate),
 	KUNIT_CASE(apple_sleep_test_t6031_topology),
 	KUNIT_CASE(apple_sleep_test_t8152_topology),
+	KUNIT_CASE(apple_sleep_test_mbox_lost_veto),
 	{}
 };
 

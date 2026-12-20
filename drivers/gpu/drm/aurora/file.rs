@@ -233,6 +233,9 @@ fn queues_drained(fw: &Firmware, vm: &Arc<Vm>, queues: &Queues, attached: u32) -
     if attached == 0 && (!fw.is_healthy() || fw.stopped()) {
         return false;
     }
+    if fw.spec().is_tier3() && !fw.tier3_vm_idle_trylock(vm.uid()) {
+        return false;
+    }
     let Some(qs) = queues.try_lock() else {
         return false;
     };
@@ -380,6 +383,8 @@ impl IdleShrinker {
                 /* Release retired TsVmap pins on idle queues before inspecting BOs. */
                 if owner.fw.spec().is_classic() {
                     vm.drain_classic_render_timestamps_trylock();
+                } else if owner.fw.spec().is_tier3() {
+                    owner.fw.drain_tier3_timestamps_trylock();
                 }
                 if let Some(qs) = queues.try_lock() {
                     for q in qs.iter().filter(|q| Arc::ptr_eq(&q.vm, &vm)) {
@@ -463,6 +468,8 @@ impl IdleVms {
             /* Release retired TsVmap pins on idle queues before inspecting BOs. */
             if reg.spec.is_classic() {
                 vm.drain_classic_render_timestamps_trylock();
+            } else if reg.spec.is_tier3() {
+                reg.fw.drain_tier3_timestamps_trylock();
             }
             if let Some(qs) = queues.try_lock() {
                 for q in qs.iter().filter(|q| Arc::ptr_eq(&q.vm, &vm)) {
@@ -660,7 +667,8 @@ impl AuroraFile {
                     );
         }
         /* Split passes can depend on attachments even on a single M5 render pair. */
-        let render_limits = crate::ring::RenderLimits::of(reg.spec);
+        let pairs = reg.spec.queue_render_pairs(reg.topo.num_clusters_total, reg.topo.num_cores_total);
+        let render_limits = crate::ring::RenderLimits::for_queue(reg.spec, pairs);
         if render_limits.attachments {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_ATTACHMENTS);
@@ -693,9 +701,8 @@ impl AuroraFile {
         /* Every tier waits for the render a compute's prior_render names (`ring::render_target`). */
         args.feat_compat |=
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR);
-        /* Only a queue with two render pairs can skip a later dependency.
-         * Tiling still waits for the latest fragment on its own pair. */
-        if reg.spec.render_pairs() > 1 {
+        /* Only a queue with two render pairs can skip a later dependency. */
+        if render_limits.render_prior {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_RENDER_PRIOR);
         }

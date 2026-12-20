@@ -154,11 +154,37 @@ kernel::of_device_table!(
         (of::DeviceId::new(c"apple,agx-t8142"), 0x8142u32),
         /* Every T6050 GPU node lists one of these (an M5 Max's starts with
          * "apple,agx-g17c"); the ID registers select the board (stock driver.rs:218-224). */
+        (of::DeviceId::new(c"gpu,t6050"), 0x6050u32),
         (of::DeviceId::new(c"apple,agx-t6050"), 0x6050u32),
         (of::DeviceId::new(c"apple,agx-g17s"), 0x6050u32),
         (of::DeviceId::new(c"apple,agx-t8152"), 0x8152u32),
     ]
 );
+
+/// Whether `drm/aurora` should bind a GPU of generation `gpu_gen`.
+///
+/// - `param == 0`: explicitly disabled.
+/// - `param > 0`: explicitly enabled.
+/// - `param < 0` (auto, default): M3+ (`gpu_gen >= 15`) always binds; M1/M2 (`gpu_gen < 15`)
+///   yields to `drm/asahi` when `CONFIG_DRM_ASAHI` is enabled, and binds in standalone kernels.
+pub(crate) const fn should_bind_generation(
+    gpu_gen: u32,
+    asahi_enabled: bool,
+    g13_g14_param: i32,
+    g15_plus_param: i32,
+) -> bool {
+    if gpu_gen < 15 {
+        if g13_g14_param == 0 {
+            false
+        } else if g13_g14_param > 0 {
+            true
+        } else {
+            !asahi_enabled
+        }
+    } else {
+        g15_plus_param != 0
+    }
+}
 
 struct SleepOps(bindings::dev_pm_ops);
 
@@ -317,6 +343,23 @@ unsafe extern "C" fn memory_sysfs_show(ctx: *mut c_void, buf: *mut u8, cap: usiz
     w.pos as isize
 }
 
+/// # Safety
+///
+/// `ctx` must point to a live `Firmware` throughout the callback.
+/// `buf` must be writable for `cap` bytes with exclusive access.
+unsafe extern "C" fn stats_sysfs_show(ctx: *mut c_void, buf: *mut u8, cap: usize) -> isize {
+    if ctx.is_null() || buf.is_null() || cap == 0 {
+        return EINVAL.to_errno() as isize;
+    }
+    // SAFETY: `ctx` is `Arc::as_ptr(&fw)` and the devm sysfs attr is removed before `fw` drops.
+    let fw = unsafe { &*ctx.cast::<Firmware>() };
+    // SAFETY: sysfs passes a valid `PAGE_SIZE` writable buffer (`cap`).
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf, cap) };
+    let mut w = BufWriter { buf: slice, pos: 0 };
+    let _ = fw.agx_stats_snapshot().write(&mut w);
+    w.pos as isize
+}
+
 struct BufWriter<'a> {
     buf: &'a mut [u8],
     pos: usize,
@@ -405,39 +448,62 @@ impl platform::Driver for AuroraPlatformDriver {
         id_info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         let res: Result<Self::Data<'bound>> = (|| {
+            let chip_id = *id_info.ok_or(ENODEV)?;
+            let base_spec = chip::lookup_by_id(chip_id).ok_or(ENODEV)?;
+            if !should_bind_generation(
+                base_spec.gpu_gen,
+                cfg!(CONFIG_DRM_ASAHI),
+                crate::module_parameters::g13_g14_support.value(),
+                crate::module_parameters::g15_plus_support.value(),
+            ) {
+                dev_dbg!(
+                    pdev.as_ref(),
+                    "Aurora GPU: skipping {} probe by generation policy\n",
+                    base_spec.name,
+                );
+                return Err(ENODEV);
+            }
             /* Do not start GPU firmware in a restore kernel while hibernation resume from disk
              * is pending: the restored kernel expects a cold-staged ASC on cold restore. */
             // SAFETY: Only reads a global hibernation state flag.
             if unsafe { bindings::pm_hibernate_resume_pending() } {
                 return Err(EPROBE_DEFER);
             }
-            let chip_id = *id_info.ok_or(ENODEV)?;
-            let mut spec = if chip_id == 0x8142 {
+            let spec = if chip_id == 0x8142 {
                 chip::select_t8142(crate::shim::of_machine_is_compatible(c"apple,j704"))
             } else {
-                chip::lookup_by_id(chip_id).ok_or(ENODEV)?
+                base_spec
             };
             let dev = pdev.as_ref();
             let raw_dev = dev.as_raw();
-            if let Some(fw_ver) = crate::abi::read_os_fw_version(raw_dev) {
-                spec = chip::select_sksm_for_fw(spec, fw_ver);
-                let prof = crate::abi::select_profile(spec, raw_dev);
-                if crate::abi::firmware_predates_profile(spec, prof, fw_ver) {
-                    dev_err!(
-                        dev,
-                        "Aurora GPU: {} runs only {}.{}.{} (26B123) GPU firmware, but macOS {}.{}.{} firmware is booted; not starting the GPU\n",
-                        spec.name,
-                        prof.major,
-                        prof.minor,
-                        prof.patch,
-                        fw_ver[0],
-                        fw_ver[1],
-                        fw_ver[2],
-                    );
-                    return Err(ENODEV);
+            #[inline(never)]
+            fn select_and_validate_fw(
+                dev: &kernel::device::Device,
+                raw_dev: *mut bindings::device,
+                mut spec: &'static chip::ChipSpec,
+            ) -> Result<&'static chip::ChipSpec> {
+                if let Some(fw_ver) = crate::abi::read_os_fw_version(raw_dev) {
+                    spec = chip::select_sksm_for_fw(spec, fw_ver);
+                    let prof = crate::abi::select_profile(spec, raw_dev);
+                    if crate::abi::firmware_predates_profile(spec, prof, fw_ver) {
+                        dev_err!(
+                            dev,
+                            "Aurora GPU: {} runs only {}.{}.{} (26B123) GPU firmware, but macOS {}.{}.{} firmware is booted; not starting the GPU\n",
+                            spec.name,
+                            prof.major,
+                            prof.minor,
+                            prof.patch,
+                            fw_ver[0],
+                            fw_ver[1],
+                            fw_ver[2],
+                        );
+                        return Err(ENODEV);
+                    }
                 }
+                crate::abi::validate_device_handoff(spec, raw_dev)?;
+                Ok(spec)
             }
-            crate::abi::validate_device_handoff(spec, raw_dev)?;
+            let spec = select_and_validate_fw(dev, raw_dev, spec)?;
             // SAFETY: `pdev` embeds `struct device` at `bindings::platform_device::dev`.
             let raw_pdev =
                 unsafe { kernel::container_of!(raw_dev, bindings::platform_device, dev) };
@@ -499,146 +565,175 @@ impl platform::Driver for AuroraPlatformDriver {
             let soft_faults =
                 sf_param == 1 || (sf_param == 2 && spec.has_flag(chip::CHIP_F_SOFT_FAULTS_DEFAULT));
             let topo = Topology::discover(spec, sgx.base, sgx.size, soft_faults);
-            if spec.has_flag(chip::CHIP_F_ID_SELECT) {
-                /* Every T6050 board binds the same node; the ID registers name the board (stock
-                 * hw/t6050.rs:439). Nothing has reached the firmware yet. */
-                spec = chip::select_t6050(topo.id_version_raw, topo.id_counts_raw).ok_or_else(
-                    || {
-                        dev_err!(
-                            dev,
-                            "Aurora GPU: no T6050 board for GPU family {:#x} variant {:#x} with {} dies (id={:#010x} counts={:#010x}); M5 Pro is variant 3 and M5 Max variant 4 on one die, M5 Ultra variant 6 on two\n",
-                            (topo.id_version_raw >> 24) & 0xff,
-                            (topo.id_version_raw >> 16) & 0xff,
-                            topo.num_dies,
-                            topo.id_version_raw,
-                            topo.id_counts_raw,
-                        );
-                        ENODEV
-                    },
-                )?;
-            }
-            if let Some(board) = spec.m5 {
-                chip::select_m5_board(spec);
-                dev_info!(
-                    dev,
-                    "Aurora GPU: {} (board {}, ID variant {}, {} die(s)): {} clusters x {} cores, {} of {} cores enabled, revision {:#x}\n",
-                    spec.name,
-                    board.board,
-                    (topo.id_version_raw >> 16) & 0xff,
-                    topo.num_dies,
-                    topo.num_clusters_total,
-                    topo.num_cores_per_cluster,
-                    topo.num_cores_total,
-                    board.gpu_cores,
-                    topo.gpu_revision,
-                );
-                if topo.num_clusters_total != board.clusters
-                    || topo.num_clusters_total * topo.num_cores_per_cluster != board.gpu_cores
-                {
-                    dev_warn!(
-                        dev,
-                        "Aurora GPU: ID registers give {} x {} core slots, board {} has {} x {}\n",
-                        topo.num_clusters_total,
-                        topo.num_cores_per_cluster,
-                        board.board,
-                        board.clusters,
-                        board.gpu_cores / board.clusters.max(1),
-                    );
+            #[inline(never)]
+            fn resolve_m5_topology(
+                dev: &kernel::device::Device,
+                mut spec: &'static chip::ChipSpec,
+                topo: &Topology,
+            ) -> Result<(&'static chip::ChipSpec, Option<M5Policy>)> {
+                if spec.has_flag(chip::CHIP_F_ID_SELECT) {
+                    /* Every T6050 board binds the same node; the ID registers name the board (stock
+                     * hw/t6050.rs:439). Nothing has reached the firmware yet. */
+                    spec = chip::select_t6050(topo.id_version_raw, topo.id_counts_raw).ok_or_else(
+                        || {
+                            dev_err!(
+                                dev,
+                                "Aurora GPU: no T6050 board for GPU family {:#x} variant {:#x} with {} dies (id={:#010x} counts={:#010x}); M5 Pro is variant 3 and M5 Max variant 4 on one die, M5 Ultra variant 6 on two\n",
+                                (topo.id_version_raw >> 24) & 0xff,
+                                (topo.id_version_raw >> 16) & 0xff,
+                                topo.num_dies,
+                                topo.id_version_raw,
+                                topo.id_counts_raw,
+                            );
+                            ENODEV
+                        },
+                    )?;
                 }
-            }
-            let compute_policy = if spec.has_flag(crate::chip::CHIP_F_M5_COMPUTE_RESOURCES) {
-                let clusters = (topo.num_clusters_total as usize).min(topo.core_masks.len());
-                let board = spec.m5.unwrap_or(&chip::M5_J714);
-                match M5Policy::new(
-                    board,
-                    &topo.core_masks[..clusters],
-                    topo.num_cores_per_cluster,
-                ) {
-                    Ok(policy) => Some(policy),
-                    Err(e) => {
-                        dev_warn!(
-                            dev,
-                            "Aurora GPU: no compute resource policy for this topology ({:?})\n",
-                            e
-                        );
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            let mut min_sram_uv = [0u32; 1];
-            let sram_floor_mv = if crate::shim::of_read_u32_array(
-                raw_dev,
-                c"apple,min-sram-microvolt",
-                &mut min_sram_uv,
-            ) == 0
-                && min_sram_uv[0] >= 100_000
-            {
-                min_sram_uv[0] / 1000
-            } else {
-                720
-            };
-            let mut opp = OppTable::load_for_spec(raw_dev, spec, sram_floor_mv);
-            if let Some(board) = spec.m5 {
-                opp.load_m5_rows(raw_dev, board);
-                match opp.m5_rows.map(|r| r.loader) {
-                    Some(Ok(changed)) => dev_dbg!(
-                        dev,
-                        "Aurora GPU: voltages from the boot loader's ADT tables: {} states differ from board {}'s\n",
-                        changed,
-                        board.board,
-                    ),
-                    Some(Err(why)) if board.loader_required => {
-                        dev_err!(
-                            dev,
-                            "Aurora GPU: refusing to start board {} without valid boot-loader DT operating points ({:?})\n",
-                            board.board,
-                            why,
-                        );
-                        return Err(ENODEV);
-                    }
-                    Some(Err(chip::LoaderOppError::NotFilled)) => dev_dbg!(
-                        dev,
-                        "Aurora GPU: DT operating points not filled, board {}'s tables\n",
-                        board.board,
-                    ),
-                    Some(Err(why)) => dev_warn!(
-                        dev,
-                        "Aurora GPU: operating points not used ({:?}), board {}'s tables instead\n",
-                        why,
-                        board.board,
-                    ),
-                    None if board.loader_required => {
-                        dev_err!(
-                            dev,
-                            "Aurora GPU: refusing to start board {} without boot-loader DT operating points\n",
-                            board.board,
-                        );
-                        return Err(ENODEV);
-                    }
-                    None => {}
-                }
-            } else if spec.has_flag(chip::CHIP_F_T6040_CAL) {
-                opp.load_t6040_calibration(raw_dev, &topo).inspect_err(|e| {
-                    dev_err!(
-                        dev,
-                        "Aurora GPU: T604x v2 loader calibration missing or invalid ({:?})\n",
-                        e
-                    );
-                })?;
-                if let Some(cal) = opp.t6040_cal {
+                if let Some(board) = spec.m5 {
+                    chip::select_m5_board(spec);
                     dev_info!(
                         dev,
-                        "Aurora GPU: T604x v2 loader calibration loaded (clusters={}, max_power={} mW, core_mask={:#x}, cs={}, afr={})\n",
-                        cal.clusters,
-                        cal.max_power_mw,
-                        cal.core_mask,
-                        cal.cs_count,
-                        cal.afr_count,
+                        "Aurora GPU: {} (board {}, ID variant {}, {} die(s)): {} clusters x {} cores, {} of {} cores enabled, revision {:#x}\n",
+                        spec.name,
+                        board.board,
+                        (topo.id_version_raw >> 16) & 0xff,
+                        topo.num_dies,
+                        topo.num_clusters_total,
+                        topo.num_cores_per_cluster,
+                        topo.num_cores_total,
+                        board.gpu_cores,
+                        topo.gpu_revision,
                     );
+                    if topo.num_clusters_total != board.clusters
+                        || topo.num_clusters_total * topo.num_cores_per_cluster != board.gpu_cores
+                    {
+                        dev_warn!(
+                            dev,
+                            "Aurora GPU: ID registers give {} x {} core slots, board {} has {} x {}\n",
+                            topo.num_clusters_total,
+                            topo.num_cores_per_cluster,
+                            board.board,
+                            board.clusters,
+                            board.gpu_cores / board.clusters.max(1),
+                        );
+                    }
                 }
+                let compute_policy = if spec.has_flag(crate::chip::CHIP_F_M5_COMPUTE_RESOURCES) {
+                    let clusters = (topo.num_clusters_total as usize).min(topo.core_masks.len());
+                    let board = spec.m5.unwrap_or(&chip::M5_J714);
+                    match M5Policy::new(
+                        board,
+                        &topo.core_masks[..clusters],
+                        topo.num_cores_per_cluster,
+                    ) {
+                        Ok(policy) => Some(policy),
+                        Err(e) => {
+                            dev_warn!(
+                                dev,
+                                "Aurora GPU: no compute resource policy for this topology ({:?})\n",
+                                e
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                Ok((spec, compute_policy))
             }
+            let (spec, compute_policy) = resolve_m5_topology(dev, spec, &topo)?;
+            #[inline(never)]
+            fn load_opp_and_cal(
+                dev: &kernel::device::Device,
+                raw_dev: *mut bindings::device,
+                spec: &'static chip::ChipSpec,
+                topo: &Topology,
+            ) -> Result<KBox<OppTable>> {
+                let mut min_sram_uv = [0u32; 1];
+                let sram_floor_mv = if crate::shim::of_read_u32_array(
+                    raw_dev,
+                    c"apple,min-sram-microvolt",
+                    &mut min_sram_uv,
+                ) == 0
+                    && min_sram_uv[0] >= 100_000
+                {
+                    min_sram_uv[0] / 1000
+                } else {
+                    720
+                };
+                let mut opp = OppTable::load_for_spec_boxed(raw_dev, spec, sram_floor_mv)?;
+                if let Some(board) = spec.m5 {
+                    opp.load_m5_rows(raw_dev, board);
+                    match opp.m5_rows.as_ref().map(|r| r.loader) {
+                        Some(Ok(changed)) => dev_dbg!(
+                            dev,
+                            "Aurora GPU: voltages from the boot loader's ADT tables: {} states differ from board {}'s\n",
+                            changed,
+                            board.board,
+                        ),
+                        Some(Err(why)) if board.loader_required => {
+                            dev_err!(
+                                dev,
+                                "Aurora GPU: refusing to start board {} without valid boot-loader DT operating points ({:?})\n",
+                                board.board,
+                                why,
+                            );
+                            return Err(ENODEV);
+                        }
+                        Some(Err(chip::LoaderOppError::NotFilled)) => dev_dbg!(
+                            dev,
+                            "Aurora GPU: DT operating points not filled, board {}'s tables\n",
+                            board.board,
+                        ),
+                        Some(Err(why)) => dev_warn!(
+                            dev,
+                            "Aurora GPU: operating points not used ({:?}), board {}'s tables instead\n",
+                            why,
+                            board.board,
+                        ),
+                        None if board.loader_required => {
+                            dev_err!(
+                                dev,
+                                "Aurora GPU: refusing to start board {} without boot-loader DT operating points\n",
+                                board.board,
+                            );
+                            return Err(ENODEV);
+                        }
+                        None => {}
+                    }
+                } else if spec.has_flag(chip::CHIP_F_T6040_CAL) {
+                    opp.load_t6040_calibration(raw_dev, topo).inspect_err(|e| {
+                        dev_err!(
+                            dev,
+                            "Aurora GPU: T604x v2 loader calibration missing or invalid ({:?})\n",
+                            e
+                        );
+                    })?;
+                    if let Some(ref cal) = opp.t6040_cal {
+                        dev_info!(
+                            dev,
+                            "Aurora GPU: T604x v2 loader calibration loaded (clusters={}, max_power={} mW, core_mask={:#x}, cs={}, afr={})\n",
+                            cal.clusters,
+                            cal.max_power_mw,
+                            cal.core_mask,
+                            cal.cs_count,
+                            cal.afr_count,
+                        );
+                    }
+                }
+                if spec.is_m5_family() && !opp.m5_has_valid_opps() {
+                    dev_err!(
+                        dev,
+                        "Aurora GPU: M5 requires populated DT operating-points-v2 and apple,afr-opp tables (from_live_dt={}, count={}, aux={}); refusing fallback\n",
+                        opp.from_live_dt,
+                        opp.count,
+                        opp.aux_count,
+                    );
+                    return Err(ENODEV);
+                }
+                Ok(opp)
+            }
+            let opp = load_opp_and_cal(dev, raw_dev, spec, &topo)?;
 
             /* Stage 3: UAT initialization */
             let uat = Uat::new(raw_dev, spec)?;
@@ -751,6 +846,13 @@ impl platform::Driver for AuroraPlatformDriver {
                 ) {
                     dev_warn!(dev, "GPU memory accounting unavailable: {:?}\n", e);
                 }
+            }
+            if let Err(e) = crate::shim::stats_sysfs_register(
+                raw_dev,
+                Arc::as_ptr(&fw).cast::<c_void>().cast_mut(),
+                stats_sysfs_show,
+            ) {
+                dev_warn!(dev, "GPU telemetry sysfs unavailable: {:?}\n", e);
             }
             if fw.stage_a_available() {
                 if let Err(e) = crate::shim::stage_a_sysfs_register(
