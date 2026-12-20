@@ -6009,6 +6009,33 @@ mod tests {
         eqs!(wn => 1, wrapped[0] => 0);
         mask.clear(0);
         checks!(mask.is_empty());
+
+        // clear_if_idle must leave an already-busy slot set without clearing it,
+        // clear an idle slot, and re-arm if a flight appears between the clear and recheck.
+        mask.set(v27_2_rt::FS_EVENT_SLOT);
+        let calls = core::sync::atomic::AtomicUsize::new(0);
+        checks!(
+            !mask.clear_if_idle(v27_2_rt::FS_EVENT_SLOT, || {
+                calls.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                1
+            }),
+            mask.is_set(v27_2_rt::FS_EVENT_SLOT)
+        );
+        eqs!(calls.load(core::sync::atomic::Ordering::Relaxed) => 1);
+
+        let raced = core::sync::atomic::AtomicUsize::new(0);
+        checks!(
+            !mask.clear_if_idle(v27_2_rt::FS_EVENT_SLOT, || {
+                raced.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+            }),
+            mask.is_set(v27_2_rt::FS_EVENT_SLOT)
+        );
+        eqs!(raced.load(core::sync::atomic::Ordering::Relaxed) => 2);
+
+        checks!(
+            mask.clear_if_idle(v27_2_rt::FS_EVENT_SLOT, || 0),
+            !mask.is_set(v27_2_rt::FS_EVENT_SLOT)
+        );
     }
     #[test]
     fn test_syncobj_wait_hint_ms() {

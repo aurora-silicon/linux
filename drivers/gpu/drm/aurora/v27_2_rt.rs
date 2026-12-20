@@ -1439,12 +1439,31 @@ impl Tier3Runtime {
         let _ = gate.completed_compute_q(0, raw_pos, fw);
     }
 
+    /// Bitmask of Tier 3 stamp slots that currently have unretired fences: bits
+    /// `0..COMP_QUEUES` cover compute queues and bit `COMP_QUEUES` covers render.
+    #[inline]
+    pub(crate) fn in_flight_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        for (qi, slot) in self.comp_slots.iter().enumerate() {
+            if slot.in_flight() != 0 {
+                mask |= 1u8 << qi;
+            }
+        }
+        if self.render_slot.in_flight() != 0 {
+            mask |= 1u8 << COMP_QUEUES;
+        }
+        mask
+    }
+
     /// True when the last service pass left compute or render outstanding and that queue
     /// is still inside its progress window: the caller arms one delayed service pass.
     pub(crate) fn recheck_due(&self) -> bool {
         let (comp_out, render_out) = {
             let gate = self.cursor_gate.lock();
-            (gate.compute_outstanding(), gate.render_outstanding())
+            (
+                gate.compute_outstanding() || self.comp_slots.iter().any(|s| s.in_flight() != 0),
+                gate.render_outstanding() || self.render_slot.in_flight() != 0,
+            )
         };
         if !comp_out && !render_out {
             return false;
