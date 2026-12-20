@@ -1868,14 +1868,13 @@ mod tests {
             eqs!(dr(&r, &classic).err() => Some(EINVAL)); checks!(dr(&r, &m5).is_ok());
         }
         /* Stock's tile buffers: 128 KiB on M6 (G18G), 64 KiB on M5,
-         * 32 KiB on G13/G14, G16S, G15G and G15C, 48 KiB on G15S, G16G, G16C and G17P. */
+         * 32 KiB on G13/G14, G15G and G15C, 48 KiB on G15S, G16G, G16S, G16C and G17P. */
         for c in crate::chip::CHIPS.iter() {
             let want = if c.is_hal400() {
                 131072
             } else if c.m5.is_some() && !c.is_g17p_silicon() {
                 65536
             } else if c.is_tier3()
-                || (c.is_sksm_v26b123() && c.gpu_variant == 'S' as u32)
                 || (c.is_classic() && !c.classic_layout().supports_render_scs)
                 || c.chip_id == 0x8122
             {
@@ -11394,7 +11393,7 @@ mod tests {
                 spec.has_flag(chip::CHIP_F_NATIVE_GPU_PERMS));
         let rw = uat::to_native_gpu_pte(uat::PTE_GPU_SHARED_RW);
         let ro = uat::to_native_gpu_pte(uat::PTE_GPU_SHARED_RO);
-        eqs!(spec.max_tile_buffer_bytes => 32768, spec.max_mesh_workgroups => 256,
+        eqs!(spec.max_tile_buffer_bytes => 49152, spec.max_mesh_workgroups => 256,
              abi::root_version_word(spec, prof) => abi::ROOT_VER_SKSM_26B123,
              rw & (3u64 << 6) => 0, ro & (3u64 << 6) => 0, ro & (1u64 << 54) => 0,
              uat::to_native_gpu_pte(uat::PTE_FW_SHARED_RW) => uat::PTE_FW_SHARED_RW,

@@ -2842,7 +2842,8 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         &KLPT_PREALLOC_MERGED,
         u32::MAX,
         0,
-        32768,
+        /* 48 KiB tile buffer, matching G16G (M4), G16C (M4 Max), and G17P. */
+        49152,
         256,
         5,
         62,
