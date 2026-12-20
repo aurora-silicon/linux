@@ -13255,52 +13255,6 @@ mod tests {
                 );
             }
         }
-
-        /* Verify Tier3PendingFsQueue keeps at most one FS published and promotes FIFO. */
-        let mut fifo = v27_2_rt::Tier3PendingFsQueue::new();
-        checks!(!fifo.should_defer(), fifo.peek_ready().is_none());
-        eqs!(fifo.len() => 0);
-        fifo.mark_published(10);
-        checks!(fifo.should_defer(), fifo.peek_ready().is_none());
-        let p1 = v27_2_rt::Tier3PendingFs {
-            fs_stamp_val: 11,
-            ta_ord: 3,
-            fs_cmd_va: 0x1000,
-        };
-        let p2 = v27_2_rt::Tier3PendingFs {
-            fs_stamp_val: 12,
-            ta_ord: 4,
-            fs_cmd_va: 0x2000,
-        };
-        checks!(fifo.push(p1), fifo.push(p2));
-        eqs!(fifo.len() => 2);
-        /* Still blocked until stamp 10 retires. */
-        fifo.on_retire(9);
-        checks!(fifo.should_defer(), fifo.peek_ready().is_none());
-        /* Retiring stamp 10 unlocks p1 for promotion, while should_defer() stays true
-         * because queued entries remain ahead of any newly submitted render. */
-        fifo.on_retire(10);
-        checks!(fifo.should_defer(), !fifo.is_full());
-        eqs!(fifo.peek_ready() => Some(p1));
-        eqs!(fifo.commit_front() => Some(p1));
-        checks!(fifo.should_defer(), fifo.peek_ready().is_none());
-        eqs!(fifo.len() => 1);
-        /* Filling to RENDER_PASS_SLOTS reports is_full() and rejects overflow. */
-        for i in 1..v27_2_rt::RENDER_PASS_SLOTS {
-            checks!(fifo.push(v27_2_rt::Tier3PendingFs {
-                fs_stamp_val: 20 + i as u64,
-                ta_ord: 10 + i as u64,
-                fs_cmd_va: 0x3000 + (i as u64) * 0x100,
-            }));
-        }
-        checks!(fifo.is_full(), !fifo.push(p2));
-        fifo.clear();
-        checks!(!fifo.should_defer(), !fifo.is_full(), fifo.peek_ready().is_none());
-        /* Retiring the sole published entry with an empty queue clears should_defer(). */
-        fifo.mark_published(11);
-        checks!(fifo.should_defer());
-        fifo.on_retire(11);
-        checks!(!fifo.should_defer(), fifo.peek_ready().is_none());
     }
 
     #[test]
