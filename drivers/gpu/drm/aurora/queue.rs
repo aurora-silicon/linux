@@ -10183,6 +10183,11 @@ impl Queue {
         shim::out_resolve(&out, &leaves, err);
     }
 
+    fn tier3_render_waits_prior_render(cmd: &DecodedCmd) -> bool {
+        u32::from(cmd.pkt_type) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER
+            && cmd.render.ta_prior_render != 0
+    }
+
     fn submit_tier3_cmd(
         &self,
         g: &mut QueueInner,
@@ -10205,6 +10210,20 @@ impl Queue {
         };
         if let Some(f) = other.as_ref().filter(|f| !shim::fence_is_signaled(f.raw())) {
             return Ok(Tier3Submit::Wait(f.clone()));
+        }
+        /* Tier3Runtime pipelines TA immediately ahead of prior FS without an
+         * FS->TA firmware barrier. When a render's vertex/tiling half depends
+         * on an earlier render (ta_prior_render != 0, e.g. fragment->vertex
+         * barriers where DRM_ASAHI_RENDER_FRAGMENT_BARRIERS is not set), wait
+         * for the prior render's FS fence before publishing TA. */
+        if Self::tier3_render_waits_prior_render(cmd) {
+            if let Some(f) = g
+                .tier3_render_fence
+                .as_ref()
+                .filter(|f| !shim::fence_is_signaled(f.raw()))
+            {
+                return Ok(Tier3Submit::Wait(f.clone()));
+            }
         }
         let mut ts_node = ts_list
             .iter()
@@ -14726,6 +14745,19 @@ mod kick_output_tests {
     #[test]
     fn test_partial_kick_timeline_waits_for_published_prefix_on_error() {
         assert!(matches!(retry_timeline(), Ok(true)));
+    }
+    #[test]
+    fn test_tier3_render_waits_prior_render_only_on_ta_prior() {
+        let mut cmd = DecodedCmd::zeroed();
+        cmd.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+        cmd.render.frag_prior_render = 1;
+        assert!(!Queue::tier3_render_waits_prior_render(&cmd));
+        cmd.render.ta_prior_render = 1;
+        assert!(Queue::tier3_render_waits_prior_render(&cmd));
+        cmd.render.ta_prior_render = 2;
+        assert!(Queue::tier3_render_waits_prior_render(&cmd));
+        cmd.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+        assert!(!Queue::tier3_render_waits_prior_render(&cmd));
     }
 }
 
