@@ -116,6 +116,16 @@ pub(crate) fn render_cluster_affinity(pair: usize, clusters: u32) -> u32 {
     (pair as u32) % clusters.max(1)
 }
 
+/// Parameter-buffer cluster affinity for `pair`: M5 names `pair % clusters` in both
+/// `pb_graph + 0x10` and `ta[0x01c]`; HAL200/G17P leaves both at zero.
+pub(crate) fn sksm_render_cluster_affinity(spec: &ChipSpec, pair: usize, clusters: u32) -> u32 {
+    if spec.is_m5_family() {
+        render_cluster_affinity(pair, clusters)
+    } else {
+        0
+    }
+}
+
 pub(crate) const fn render_depth(is_m5: bool, pairs: usize) -> usize {
     if pairs > 1 { 32 } else { sksm_render_slots(is_m5) }
 }
