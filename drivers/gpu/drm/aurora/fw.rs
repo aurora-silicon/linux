@@ -4080,7 +4080,7 @@ pub(crate) struct Firmware {
     m5_hist_count: AtomicU64,
     m5_cap_active: AtomicBool,
     #[pin]
-    m5_power_cap: SpinLockIrq<power::M5PowerCap>,
+    m5_power_cap: SpinLockIrq<KBox<power::M5PowerCap>>,
     #[pin]
     clpc_ctx: SpinLockIrq<Option<Arc<shim::ClpcGuard>>>,
     #[pin]
@@ -4705,6 +4705,7 @@ impl Firmware {
                 let w = crate::queue::g17p_pool_window(spec, topo.num_clusters_total);
                 (w[0].start, w[0].end, w[1].start, w[1].end)
             };
+        let m5_power_cap_box = KBox::new(power::M5PowerCap::new(), GFP_KERNEL)?;
         let fw = Arc::pin_init(
             pin_init!(Self {
                 raw_dev, spec, profile, uat, ledger,
@@ -4737,7 +4738,7 @@ impl Firmware {
                 m5_hist_gen: AtomicU32::new(0), m5_hist_period: AtomicU64::new(0),
                 m5_hist_count: AtomicU64::new(0),
                 m5_cap_active: AtomicBool::new(false),
-                m5_power_cap <- new_spinlock_irq!(power::M5PowerCap::new()),
+                m5_power_cap <- new_spinlock_irq!(m5_power_cap_box),
                 clpc_ctx <- new_spinlock_irq!(None),
                 clpc_set_lock <- new_mutex!(()),
                 clpc_raw: AtomicU64::new(0), clpc_poking: AtomicU32::new(0),
@@ -7675,8 +7676,7 @@ impl Firmware {
     fn run_m5_gating_idle(&self) {
         if self.shutdown_done.load(Ordering::Acquire) || !self.m5_needs_idle() { return; }
         let _tx = self.sksm_tx.lock();
-        if self.shutdown_done.load(Ordering::Acquire)
-            || !self.m5_gating_held.load(Ordering::Acquire) { return; }
+        if self.shutdown_done.load(Ordering::Acquire) || !self.m5_needs_idle() { return; }
         match m5_gating_idle_action(
             self.any_work_in_flight(), shim::timer_counter(),
             self.m5_last_busy.load(Ordering::Relaxed), shim::timer_freq(),
@@ -7688,7 +7688,9 @@ impl Firmware {
             }
             M5GatingIdleAction::Release => {
                 self.service_m5_power_cap(true);
-                self.release_m5_gating_hold();
+                if self.m5_gating_held.load(Ordering::Acquire) {
+                    self.release_m5_gating_hold();
+                }
             }
         }
     }
@@ -8075,6 +8077,7 @@ impl Firmware {
     /// Apply or restore CLPC's low-power GPU cap on M5 (`drm/asahi` `d66564acbf5f`, `#5738`).
     /// Use the graph's status target when populated. A missing mapping or a zero target
     /// leaves the live Region C budget as the only source of the uncapped limit.
+    #[inline(never)]
     fn service_m5_power_cap(&self, restore: bool) {
         if !self.spec.is_m5_family() { return; }
         let cap_mw = if restore {
@@ -8130,7 +8133,15 @@ impl Firmware {
                 shim::clean_range(rc.add(rc_line), 64);
             }
         }
-        self.m5_cap_active.store(guard.is_active(), Ordering::Release);
+        let active = guard.is_active();
+        self.m5_cap_active.store(active, Ordering::Release);
+        drop(guard);
+        if active && !restore && !self.m5_gating_held.load(Ordering::Relaxed) {
+            self.m5_last_busy.store(shim::timer_counter(), Ordering::Relaxed);
+            if !self.shutdown_done.load(Ordering::Acquire) {
+                shim::delayed_work_arm(self.m5_idle_work(), M5_GATING_IDLE_MS);
+            }
+        }
     }
 
     pub(crate) fn set_clpc_ctx(&self, ctx: Option<Arc<shim::ClpcGuard>>) {
