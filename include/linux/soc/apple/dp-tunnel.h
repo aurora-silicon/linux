@@ -85,7 +85,7 @@ static inline int apple_dp_tunnel_t6030_pclk(unsigned int source, unsigned int d
 }
 
 /*
- * T8132's external pipes are crossbar sources 2 (dcpext0) and 4 (dcpext1).
+ * T8132 and T8142 use crossbar sources 2 (dcpext0) and 4 (dcpext1).
  * Either feeds DP IN0 through DPTX PCLK1 and DP IN1 through PCLK2.
  */
 static inline int apple_dp_tunnel_t8132_pclk(unsigned int source, unsigned int dpin)
@@ -108,8 +108,8 @@ static inline unsigned int apple_dp_tunnel_pclks(unsigned int users)
 }
 
 /*
- * T8132: both DP IN streams of a PHY must run at one link rate, or the
- * DP IN 1 stream stays dark. 0 if a stream may run at link rate code @rate
+ * T8132 and T8142: both DP IN streams of a PHY share a link rate. The
+ * helper returns 0 if a stream can run at link rate code @rate
  * next to the other stream's @other (0: none running), -EBUSY if not.
  */
 static inline int apple_dp_tunnel_t8132_rate_ok(u8 rate, u8 other)
@@ -118,8 +118,8 @@ static inline int apple_dp_tunnel_t8132_rate_ok(u8 rate, u8 other)
 }
 
 /*
- * T6030 and T8132: identify the source across rate changes and stop.
- * On T8132, a rate conflict during link retraining releases the caller's
+ * T6030, T8132 and T8142: retain the source across rate changes and stop.
+ * On a shared clock, a rate conflict during retraining releases the caller's
  * previous clock and leaves the peer running.
  */
 int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
