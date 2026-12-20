@@ -540,6 +540,58 @@ fn admissible_orphan_target(
     Ok(())
 }
 
+/// What to tell the user when the enclave refuses the stored enrolment.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RefusedAdvice {
+    /// The OS identity is explicit or Aura's Stage 2 attached the enclave and
+    /// answered its GET_OS_UUID: a refusal here is almost always an identity
+    /// lane mismatch (missing or stale aurora/sep-os-identity on the Stage 1
+    /// ESP). Enrolling again would put new fingerprints in the wrong lane and
+    /// orphan them once the mirror is fixed, so point at the mirror instead.
+    IdentityMirror,
+    /// The kernel itself answered with /chosen/apfs-preboot-uuid: the lane is
+    /// the one enrolment used, so the stored set really is gone.
+    EnrolAgain,
+}
+
+pub(crate) fn refused_enrolment_advice(
+    explicit_identity: bool,
+    stage2_handoff: bool,
+) -> RefusedAdvice {
+    if explicit_identity || stage2_handoff {
+        RefusedAdvice::IdentityMirror
+    } else {
+        RefusedAdvice::EnrolAgain
+    }
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_refused_enrolment_advice)]
+mod refused_advice_tests {
+    use super::RefusedAdvice::{EnrolAgain, IdentityMirror};
+    use super::*;
+
+    fn advice(explicit: bool, handoff: bool) -> RefusedAdvice {
+        refused_enrolment_advice(explicit, handoff)
+    }
+
+    #[test]
+    fn explicit_identity_points_at_the_mirror() {
+        assert_eq!(advice(true, false), IdentityMirror);
+    }
+
+    #[test]
+    fn stage2_handoff_points_at_the_mirror() {
+        assert_eq!(advice(false, true), IdentityMirror);
+        assert_eq!(advice(true, true), IdentityMirror);
+    }
+
+    #[test]
+    fn kernel_chosen_identity_without_handoff_says_enrol_again() {
+        assert_eq!(advice(false, false), EnrolAgain);
+    }
+}
+
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[::kernel::macros::kunit_tests(apple_sep_enrol_admission)]
 mod admission_tests {
@@ -4513,10 +4565,18 @@ impl SepData {
                 Some(0) if self.stored_set_refused.load(Relaxed) => {
                     self.templates_restored.store(false, Relaxed);
                     diag::restore(diag::Restore::Refused);
-                    dev_err_ratelimited!(
-                        self.dev,
-                        "Touch ID: the enclave refused the stored enrolment; it cannot be restored and has to be enrolled again\n"
-                    );
+                    let explicit = module_parameters::os_uuid_hi.value() != 0
+                        || module_parameters::os_uuid_lo.value() != 0;
+                    match refused_enrolment_advice(explicit, self.handoff.is_some()) {
+                        RefusedAdvice::IdentityMirror => dev_err_ratelimited!(
+                            self.dev,
+                            "Touch ID: the enclave refused the stored enrolment, most likely because the OS identity it was given does not match the one it was enrolled under (aurora/sep-os-identity on the Stage 1 ESP); do NOT enrol again, that would orphan the stored fingerprints: run 'systemctl start aurora-sep-identity-mirror.service' as root and reboot\n"
+                        ),
+                        RefusedAdvice::EnrolAgain => dev_err_ratelimited!(
+                            self.dev,
+                            "Touch ID: the enclave refused the stored enrolment; it cannot be restored and has to be enrolled again\n"
+                        ),
+                    }
                 }
                 Some(0) => {
                     self.templates_restored.store(false, Relaxed);
