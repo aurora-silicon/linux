@@ -185,7 +185,7 @@ static void apple_clpc_t6041_policy_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t6041.gpu_demand);
 	KUNIT_EXPECT_TRUE(test, apple_clpc_hw_t6041.gpu_input);
 	KUNIT_EXPECT_TRUE(test, apple_clpc_hw_t6041.idle_on_time);
-	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t6040.idle_on_time);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_hw_t6040.idle_on_time);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.low_power_khz, 2808000u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.low_power_mw, 0u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6040.low_power_khz, 0u);

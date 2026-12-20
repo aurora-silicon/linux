@@ -4231,9 +4231,10 @@ static const struct apple_clpc_hw apple_clpc_hw_t8140 = {
  * in a row (12 ms). At idle a single busy sample raised the floor about 60 %
  * of the time, from short bursts of background work; three in a row bring
  * that to about 11 %. A cluster in the upper half asks on its first sample.
- * GPU demand bypasses the CPU streak and uses the same qualified DCS 5 /
- * fabric 2 states until publication/in-flight demand ends and HOLD_MS expires.
- * GFX supplier power cannot drive this input: firmware keeps it always on.
+ * GPU demand bypasses the CPU streak and uses the board DT busy-share memory
+ * states where present, or the qualified DCS 5 / fabric 2 states otherwise,
+ * until publication/in-flight demand ends and HOLD_MS expires. GFX supplier
+ * power cannot drive this input: firmware keeps it always on.
  */
 static const struct apple_clpc_hw apple_clpc_hw_t6040 = {
 	.rail = { [APPLE_CLPC_DCS] = 0, [APPLE_CLPC_SOC] = 1 },
@@ -4259,6 +4260,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t6040 = {
 	.ane_cluster = 2,
 	.ane_cluster_khz = 3756000,
 	.ane_cluster_machine = "apple,t6040",
+	.idle_on_time = true,
 };
 
 /*
