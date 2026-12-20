@@ -1,25 +1,37 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
 //! Decisions of the M3 thermal limit (see `m3_thermal`), kept free of kernel dependencies so
-//! that host tests drive exactly this code (`tools/asahi/m3-thermal-policy-tests.rs`).
+//! that host tests drive exactly this code (`tools/asahi/m3-runtime-tests.rs`).
 //!
 //! Times are monotonic nanoseconds from any fixed origin, temperatures millidegrees Celsius, and
 //! states indices of the published performance-state table.
 
-/// Required thermal-zone bits: SMC die (bit 0), PMP hotspot (bit 1).
-/// A missing or malformed compatible list requires both zones.
+// Bit positions follow ZONES in m3_thermal.
+const SMC_DIE: u32 = 1;
+const PMP_HOTSPOT: u32 = 1 << 1;
+pub(crate) const BOTH_ZONES: u32 = SMC_DIE | PMP_HOTSPOT;
+
+/// Select the required sensors from the root SoC compatible, as used for GPU admission.
+/// T8122 has no PMP hotspot. On T6030 the die alone can miss a hot CPU cluster.
+/// Keep both requirements on malformed data or conflicting M3 compatibles.
 pub(crate) fn required_zones(compatible: &[u8]) -> u32 {
-    if compatible.is_empty() || compatible.last() != Some(&0) {
-        return 3;
+    let Some(names) = compatible.strip_suffix(b"\0") else {
+        return BOTH_ZONES;
+    };
+    let mut required = 0;
+    for name in names.split(|b| *b == 0) {
+        match name {
+            b"" | b"apple,t6030" => return BOTH_ZONES,
+            b"apple,t8122" => required = SMC_DIE,
+            _ => {}
+        }
     }
-    let has = |name: &[u8]| compatible.split(|b| *b == 0).any(|s| s == name);
-    if has(b"apple,j514s") || has(b"apple,j516s") {
-        3
-    } else if has(b"apple,t8122") || has(b"apple,j613") || has(b"apple,j615") {
-        1
-    } else {
-        0
-    }
+    required
+}
+
+/// A partial sample is usable only when it includes every required zone.
+pub(crate) fn covered_temp(required: u32, zones: u32, hottest: Option<i32>) -> Option<i32> {
+    hottest.filter(|_| zones & required == required)
 }
 
 /// Nanoseconds per millisecond and per second.
@@ -261,26 +273,71 @@ impl Policy {
 
 #[cfg(test)]
 mod zone_tests {
-    use super::required_zones;
+    use super::{required_zones, covered_temp, Policy, Reading, Source, Why, S};
 
     #[test]
-    fn every_t8122_board_requires_the_die_zone() {
-        for board in ["j613", "j615", "j504", "j433", "j434"] {
+    fn t8122_requires_the_die_zone() {
+        for board in ["j613", "j615", "j504", "j433", "j434", "sibling"] {
             let compatible = format!("apple,{board}\0apple,t8122\0apple,arm-platform\0");
             assert_eq!(required_zones(compatible.as_bytes()), 1);
         }
-        assert_eq!(required_zones(b"apple,j613\0"), 1);
-        assert_eq!(required_zones(b"apple,j615\0"), 1);
-        assert_eq!(required_zones(b"apple,j504\0apple,t8122\0"), 1);
+        assert_eq!(required_zones(b"apple,t8122\0"), 1);
     }
 
     #[test]
-    fn pro_and_malformed_lists_keep_both_zone_requirement() {
-        assert_eq!(required_zones(b"apple,j514s\0apple,t6030\0"), 3);
-        assert_eq!(required_zones(b"apple,j516s\0apple,t6030\0"), 3);
+    fn t6030_always_requires_both_zones() {
+        for board in ["j514s", "j516s", "sibling"] {
+            let compatible = format!("apple,{board}\0apple,t6030\0apple,arm-platform\0");
+            assert_eq!(required_zones(compatible.as_bytes()), 3);
+        }
+        assert_eq!(required_zones(b"apple,t8122\0apple,t6030\0"), 3);
+        assert_eq!(required_zones(b"apple,t6030\0apple,t8122\0"), 3);
+    }
+
+    #[test]
+    fn malformed_lists_require_both_zones() {
         assert_eq!(required_zones(b""), 3);
+        assert_eq!(required_zones(b"\0"), 3);
         assert_eq!(required_zones(b"apple,t8122"), 3);
+        assert_eq!(required_zones(b"apple,t8122\0\0"), 3);
+        assert_eq!(required_zones(b"\0apple,t8122\0"), 3);
+    }
+
+    #[test]
+    fn unrelated_compatibles_do_not_select_a_sensor_set() {
         assert_eq!(required_zones(b"apple,j274\0apple,t8103\0"), 0);
         assert_eq!(required_zones(b"apple,t81220\0"), 0);
+        assert_eq!(required_zones(b"apple,t6030-gpu\0"), 0);
+    }
+
+    #[test]
+    fn partial_samples_must_cover_the_required_zones() {
+        let die = required_zones(b"apple,t8122\0");
+        let both = required_zones(b"apple,t6030\0");
+        let temp = Some(60_000);
+        assert_eq!(covered_temp(die, 1, temp), temp);
+        assert_eq!(covered_temp(die, 2, temp), None);
+        assert_eq!(covered_temp(both, 1, temp), None);
+        assert_eq!(covered_temp(both, 2, temp), None);
+        assert_eq!(covered_temp(both, 3, temp), temp);
+        assert_eq!(covered_temp(0, 0, None), None);
+    }
+
+    #[test]
+    fn losing_a_required_zone_restores_the_safe_cap() {
+        let mut policy = Policy::new(true, 5, 8, 80_000);
+        let cool = Reading::Temp {
+            mc: 60_000,
+            at: 0,
+            zones: 3,
+        };
+        let _ = policy.update(0, cool);
+        assert_eq!(policy.cap(), 6);
+
+        // read_zones reports ENODEV when a required zone disappears.
+        let missing = Reading::Failed { errno: -19, at: S };
+        let (_, change) = policy.update(S, missing);
+        assert_eq!(change.unwrap().why, Why::NoTemperature(Source::Failed(-19)));
+        assert_eq!(policy.cap(), policy.safe());
     }
 }

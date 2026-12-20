@@ -60,7 +60,7 @@ use kernel::{
 use crate::{
     m3::m3_adt_config::PstatePolicy,
     m3::m3_params::{self, ThermalMode},
-    m3::m3_thermal_policy::{Change, Policy, Reading, Source, Why, S},
+    m3::m3_thermal_policy::{covered_temp, Change, Policy, Reading, Source, Why, BOTH_ZONES, S},
 };
 
 /// The thermal zones read, each the hottest of a set of SoC die sensors: the SMC's die sensors
@@ -71,12 +71,13 @@ use crate::{
 /// exceeded 85 C and the cap stepped down. Without the PMP running, the cap stays safe.
 /// Every T8122 board requires the SMC die zone; T8122 has no PMP hotspot zone.
 const ZONES: [&CStr; 2] = [c_str!("macsmc_soc_die"), c_str!("apple_pmp_hotspot")];
-// Do not raise its cap on a partial reconstruction of that sensor set.
-const J516_REQUIRED_ZONES: u32 = 3;
+
 fn required_zones() -> u32 {
-    let Some(root) = kernel::of::root() else { return J516_REQUIRED_ZONES; };
+    let Some(root) = kernel::of::root() else {
+        return BOTH_ZONES;
+    };
     let Ok(compatible) = root.get_property::<KVec<u8>>(c_str!("compatible")) else {
-        return J516_REQUIRED_ZONES;
+        return BOTH_ZONES;
     };
     crate::m3::m3_thermal_policy::required_zones(&compatible)
 }
@@ -151,10 +152,8 @@ fn read_zones(required: u32) -> Result<(i32, u32)> {
             Err(e) => return Err(e),
         }
     }
-    if zones & required != required {
-        return Err(ENODEV);
-    }
-    hottest.map(|t| (t, zones)).ok_or(ENODEV)
+    let temp = covered_temp(required, zones, hottest).ok_or(ENODEV)?;
+    Ok((temp, zones))
 }
 
 impl WorkItem for Sensor {
