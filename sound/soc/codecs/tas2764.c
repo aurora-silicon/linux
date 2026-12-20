@@ -1599,6 +1599,10 @@ static void tas2764_codec_remove(struct snd_soc_component *component)
 	/* As before the probe: nothing reaches the amp once its SDZ vote is gone */
 	regcache_cache_only(tas2764->regmap, true);
 
+	/* Back into hardware shutdown, as the probe's error path does */
+	if (tas2764->sdz_gpio)
+		gpiod_set_value_cansleep(tas2764->sdz_gpio, 0);
+
 	/* A failed group's supply was forced off: there is no enable left to balance. */
 	if (tas2764_group_failed(tas2764))
 		return;
