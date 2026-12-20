@@ -8415,9 +8415,11 @@ impl Queue {
         ci: usize, stamp_prep: &mut StampPrep, room: &mut Option<RingRoom<'a>>,
         scs: crate::rt::classic::Seeds, classic_guard: Option<crate::fw::ClassicSubmitGuard<'a>>,
         prior_render_bar: Option<(u64, u32, u32, bool)>, is_g15_abi: bool, drained: bool,
-        long: bool, has_replay: bool, manager_freed: &mut Option<Arc<crate::vm::ClassicScsFw>>,
+        long: bool, classic_rt: bool, has_replay: bool,
+        manager_freed: &mut Option<Arc<crate::vm::ClassicScsFw>>,
     ) -> Result<Fence> {
-        let comp_in_flight = self.stamp_slot.in_flight() > 0;
+        let comp_in_flight_n = self.stamp_slot.in_flight();
+        let comp_in_flight = comp_in_flight_n > 0;
         let fw_times = g.classic_comp.as_ref().map_or(FwTimes::None, |pipe| {
             if cmd.compute.sampler_heap != 0 || cmd.compute.sampler_count != 0 {
                 return FwTimes::None;
@@ -8529,8 +8531,28 @@ impl Queue {
             new_queue: is_first,
             entries,
         };
-        if let Some(c_room) = room.take() {
-            db.publish_classic_compute(rec, c_room, coalesce_tx, defer);
+        let ioctl_coalesce = !coalesce_tx
+            && cmds.get(ci + 1).is_none()
+            && !db.is_pending()
+            && crate::fw::classic_ioctl_coalesce_eligible(
+                comp_in_flight_n, is_first, false, classic_rt,
+                prior_render_bar.is_some(), false, drained, self.fw.classic_waiter_count(),
+            );
+        if let Some(mut c_room) = room.take() {
+            if ioctl_coalesce {
+                match self.fw.enqueue_classic_compute_coalesce(
+                    &mut c_room, rec.qinfo_va, rec.head, rec.event_id, rec.entries,
+                ) {
+                    Ok(crate::fw::ClassicTxCoalesceOutcome::Deferred) => {}
+                    Ok(crate::fw::ClassicTxCoalesceOutcome::Enqueued(ch)) => {
+                        db.publish_classic(ch, false);
+                    }
+                    Ok(crate::fw::ClassicTxCoalesceOutcome::EnqueuedPair(..)) => {}
+                    Err(e) => self.fw.published_or_lost(Err(e), "compute doorbell refused"),
+                }
+            } else {
+                db.publish_classic_compute(rec, c_room, coalesce_tx, defer);
+            }
         }
         pipe.registered = true;
         *manager_freed = match unit {
@@ -9265,10 +9287,38 @@ impl Queue {
             pair_id: pipe.pair_id,
             seq: pipe.submitted,
         };
-        if let (Some(fs_room), Some(ta_room)) = (room.take(), room2.take()) {
-            db.publish_classic_render(
-                rec, fs_room, ta_room, coalesce_tx, defer_doorbell, acq.init_buffer,
+        let ioctl_coalesce = !coalesce_tx
+            && cmds.get(ci + 1).is_none()
+            && !db.is_pending()
+            && crate::fw::classic_ioctl_coalesce_eligible(
+                pending_renders, is_first_r, acq.init_buffer, false,
+                ct_wait.is_some() || ta_comp_bar.is_some() || frag_comp_bar.is_some()
+                    || ta_waited_kick != 0,
+                false, drained, self.fw.classic_waiter_count(),
             );
+        if let (Some(mut fs_room), Some(mut ta_room)) = (room.take(), room2.take()) {
+            if ioctl_coalesce {
+                match self.fw.enqueue_classic_render_coalesce(
+                    &mut fs_room, &mut ta_room,
+                    rec.fs_qinfo_va, rec.fs_head, rec.fs_event_id,
+                    rec.ta_qinfo_va, rec.ta_head, rec.ta_event_id,
+                    rec.pair_id, rec.seq, rec.ta_entries, rec.fs_entries,
+                ) {
+                    Ok(crate::fw::ClassicTxCoalesceOutcome::Deferred) => {}
+                    Ok(crate::fw::ClassicTxCoalesceOutcome::EnqueuedPair(fs_ch, ta_ch)) => {
+                        db.publish_classic(fs_ch, false);
+                        db.publish_classic(ta_ch, false);
+                    }
+                    Ok(crate::fw::ClassicTxCoalesceOutcome::Enqueued(ch)) => {
+                        db.publish_classic(ch, false);
+                    }
+                    Err(e) => self.fw.published_or_lost(Err(e), "render doorbell refused"),
+                }
+            } else {
+                db.publish_classic_render(
+                    rec, fs_room, ta_room, coalesce_tx, defer_doorbell, acq.init_buffer,
+                );
+            }
         }
         pipe.slot_target[rslot] = Some(target_stamp);
         pipe.slot_ta_head[rslot] = ta_head;
@@ -11491,7 +11541,7 @@ impl Queue {
                             self.submit_classic_compute(
                                 &mut g, &mut db, &mut head, prepared_ts, cmd, &cmds, ci,
                                 &mut stamp_prep, &mut room, scs, classic_guard.take(),
-                                prior_render_bar, is_g15_abi, drained, long, has_replay,
+                                prior_render_bar, is_g15_abi, drained, long, classic_rt, has_replay,
                                 &mut _manager_freed,
                             )?
                         } else {

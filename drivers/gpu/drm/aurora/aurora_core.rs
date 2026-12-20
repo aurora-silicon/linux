@@ -14129,6 +14129,71 @@ mod tests {
     }
 
     #[test]
+    fn test_classic_tx_coalescer_rules() {
+        use fw::{
+            classic_ioctl_coalesce_eligible, ClassicTxCoalescer, PendingClassicTx,
+            CLASSIC_COALESCE_MAX_CMDS, CLASSIC_COALESCE_MAX_ENTRIES,
+        };
+
+        /* d=1 (in_flight=0) and d=2 (in_flight=1) flush immediately with zero added latency. */
+        assert!(!classic_ioctl_coalesce_eligible(0, false, false, false, false, false, false, 0));
+        assert!(!classic_ioctl_coalesce_eligible(1, false, false, false, false, false, false, 0));
+        assert!(classic_ioctl_coalesce_eligible(2, false, false, false, false, false, false, 0));
+        /* Disqualifiers: first, initbm, rt, prior_barrier, cross_wait, drained, waiter_count. */
+        assert!(!classic_ioctl_coalesce_eligible(4, true, false, false, false, false, false, 0));
+        assert!(!classic_ioctl_coalesce_eligible(4, false, true, false, false, false, false, 0));
+        assert!(!classic_ioctl_coalesce_eligible(4, false, false, true, false, false, false, 0));
+        assert!(!classic_ioctl_coalesce_eligible(4, false, false, false, true, false, false, 0));
+        assert!(!classic_ioctl_coalesce_eligible(4, false, false, false, false, true, false, 0));
+        assert!(!classic_ioctl_coalesce_eligible(4, false, false, false, false, false, true, 0));
+        assert!(!classic_ioctl_coalesce_eligible(4, false, false, false, false, false, false, 1));
+
+        let mut c = ClassicTxCoalescer::new();
+        assert!(!c.matches_event(0x20));
+        c.pending = Some(PendingClassicTx::Compute {
+            ch: 2, qinfo_va: 0x1000, head: 4, event_id: 0x20, entries: 100, cmds: 1,
+        });
+        assert!(c.matches_event(0x20));
+        assert!(!c.matches_event(0x21));
+        assert!(c.can_merge_compute(2, 0x1000, 0x20, 140));
+        /* Exceeds entry cap (240). */
+        assert!(!c.can_merge_compute(2, 0x1000, 0x20, CLASSIC_COALESCE_MAX_ENTRIES - 99));
+        /* Mismatch on ch, qinfo_va, or event_id. */
+        assert!(!c.can_merge_compute(1, 0x1000, 0x20, 1));
+        assert!(!c.can_merge_compute(2, 0x2000, 0x20, 1));
+        assert!(!c.can_merge_compute(2, 0x1000, 0x21, 1));
+
+        /* Count cap (6). */
+        c.pending = Some(PendingClassicTx::Compute {
+            ch: 2, qinfo_va: 0x1000, head: 4, event_id: 0x20, entries: 10,
+            cmds: CLASSIC_COALESCE_MAX_CMDS,
+        });
+        assert!(!c.can_merge_compute(2, 0x1000, 0x20, 1));
+
+        /* Render drain-ahead matches both FS and TA event IDs and enforces merge rules. */
+        c.pending = Some(PendingClassicTx::Render {
+            fs_ch: 1, ta_ch: 0, fs_qinfo_va: 0x3000, fs_head: 6, fs_event_id: 0x71,
+            ta_qinfo_va: 0x4000, ta_head: 7, ta_event_id: 0x70,
+            ta_entries: 120, fs_entries: 120, pair_id: 0, seq: 5,
+            fs_dirty: true, ta_dirty: true, cmds: 2,
+        });
+        assert!(c.matches_event(0x70));
+        assert!(c.matches_event(0x71));
+        assert!(!c.matches_event(0x72));
+        assert!(c.can_merge_render(1, 0, 0x3000, 0x4000, 0x71, 0x70, 0, 120, 120));
+        assert!(!c.can_merge_render(1, 0, 0x3000, 0x4000, 0x71, 0x70, 0, 121, 1));
+        assert!(!c.can_merge_render(1, 0, 0x3000, 0x4000, 0x71, 0x70, 1, 1, 1));
+        assert!(!c.can_merge_compute(2, 0x1000, 0x20, 1));
+
+        let mut reserved = [0u32; 12];
+        reserved[0] = 2;
+        reserved[1] = 2;
+        c.discard_unreserve(&mut reserved);
+        assert!(c.pending.is_none());
+        eqs!(reserved[0] => 1, reserved[1] => 1);
+    }
+
+    #[test]
     fn test_classic_multibank_fault_ambiguity() {
         let mk = |asid: u64| 1u64 | (asid << 17);
         assert_eq!(fw::select_unambiguous_fault(&[(0, 0), (0, 0)]), (0, 0, false));
