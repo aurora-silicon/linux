@@ -4080,6 +4080,9 @@ pub(crate) struct Firmware {
     m5_hist_gen: AtomicU32,
     m5_hist_period: AtomicU64,
     m5_hist_count: AtomicU64,
+    m5_cap_active: AtomicBool,
+    #[pin]
+    m5_power_cap: SpinLockIrq<KBox<power::M5PowerCap>>,
     #[pin]
     clpc_ctx: SpinLockIrq<Option<Arc<shim::ClpcGuard>>>,
     #[pin]
@@ -4704,6 +4707,7 @@ impl Firmware {
                 let w = crate::queue::g17p_pool_window(spec, topo.num_clusters_total);
                 (w[0].start, w[0].end, w[1].start, w[1].end)
             };
+        let m5_power_cap_box = KBox::new(power::M5PowerCap::new(), GFP_KERNEL)?;
         let fw = Arc::pin_init(
             pin_init!(Self {
                 raw_dev, spec, profile, uat, ledger,
@@ -4735,6 +4739,8 @@ impl Firmware {
                 m5_status_cfg_cpu: AtomicU64::new(0), m5_hist_seq: AtomicU32::new(0),
                 m5_hist_gen: AtomicU32::new(0), m5_hist_period: AtomicU64::new(0),
                 m5_hist_count: AtomicU64::new(0),
+                m5_cap_active: AtomicBool::new(false),
+                m5_power_cap <- new_spinlock_irq!(m5_power_cap_box),
                 clpc_ctx <- new_spinlock_irq!(None),
                 clpc_set_lock <- new_mutex!(()),
                 clpc_raw: AtomicU64::new(0), clpc_poking: AtomicU32::new(0),
@@ -5305,12 +5311,10 @@ impl Firmware {
         store_ptr(&self.sksm_pb_cpu, owned.data.pb_desc.cpu);
         store_ptr(&self.sksm_bundle_cpu, owned.data.bundle.cpu);
         store_ptr(&self.sksm_policy_cpu, owned.data.policy.cpu);
-        if is_m5 && !self.spec.is_j813_forms() {
-            // SAFETY: `priv_cluster` is `0x180000` bytes; M5 `status_config` starts at `0x00ea80`.
-            store_ptr(
-                &self.m5_status_cfg_cpu,
-                unsafe { owned.data.priv_cluster.cpu.add(0x00ea80) },
-            );
+        if is_m5 {
+            // SAFETY: both layouts put the status configuration in the 0x180000-byte cluster.
+            let sc = unsafe { owned.data.priv_cluster.cpu.add(initdata::M5_STATUS_CONFIG_OFF) };
+            store_ptr(&self.m5_status_cfg_cpu, sc);
             self.m5_hist_seq.store(0, Ordering::Release);
         }
         {
@@ -7300,8 +7304,13 @@ impl Firmware {
         retired
     }
 
+    // Mailbox submissions can apply a power cap without acquiring a host clock hold.
+    fn m5_needs_idle(&self) -> bool {
+        self.m5_gating_held.load(Ordering::Acquire) || self.m5_cap_active.load(Ordering::Acquire)
+    }
+
     fn note_m5_busy(&self) {
-        if self.m5_gating_held.load(Ordering::Relaxed) {
+        if self.m5_needs_idle() {
             self.m5_last_busy.store(shim::timer_counter(), Ordering::Relaxed);
             shim::delayed_work_arm(self.m5_idle_work(), M5_GATING_IDLE_MS);
         }
@@ -7669,11 +7678,9 @@ impl Firmware {
     }
 
     fn run_m5_gating_idle(&self) {
-        if self.shutdown_done.load(Ordering::Acquire)
-            || !self.m5_gating_held.load(Ordering::Acquire) { return; }
+        if self.shutdown_done.load(Ordering::Acquire) || !self.m5_needs_idle() { return; }
         let _tx = self.sksm_tx.lock();
-        if self.shutdown_done.load(Ordering::Acquire)
-            || !self.m5_gating_held.load(Ordering::Acquire) { return; }
+        if self.shutdown_done.load(Ordering::Acquire) || !self.m5_needs_idle() { return; }
         match m5_gating_idle_action(
             self.any_work_in_flight(), shim::timer_counter(),
             self.m5_last_busy.load(Ordering::Relaxed), shim::timer_freq(),
@@ -7683,7 +7690,12 @@ impl Firmware {
                     shim::delayed_work_arm(self.m5_idle_work(), delay);
                 }
             }
-            M5GatingIdleAction::Release => self.release_m5_gating_hold(),
+            M5GatingIdleAction::Release => {
+                self.service_m5_power_cap(true);
+                if self.m5_gating_held.load(Ordering::Acquire) {
+                    self.release_m5_gating_hold();
+                }
+            }
         }
     }
 
@@ -7960,6 +7972,9 @@ impl Firmware {
                     wr64(0x21068, low);
                 }
                 if advance {
+                    /* Apply any active CLPC low-power GPU cap while holding `sksm_tx` (after the
+                     * submission's slot fence is live), serialized against `run_m5_gating_idle()`. */
+                    self.service_m5_power_cap(false);
                     self.m5_ksm_advance_locked(qid);
                     if !already_held {
                         self.m5_last_busy.store(shim::timer_counter(), Ordering::Relaxed);
@@ -8020,6 +8035,7 @@ impl Firmware {
                 tx.work_rings[ch], prod, queue_va, (ch % 3) as u32, qid, items_end, first,
             );
         }
+        if self.spec.is_m5_family() { self.service_m5_power_cap(false); }
         Self::publish_work_prod(&mut tx, ch, (prod + 1) & 0xff);
     }
 
@@ -8038,6 +8054,7 @@ impl Firmware {
             self.write_work_slot(tx.work_rings[ch_fs], p_fs, fs_qva, 1, fs_qid, fs_end, first);
             self.write_work_slot(tx.work_rings[ch_ta], p_ta, ta_qva, 0, ta_qid, ta_end, first);
         }
+        if self.spec.is_m5_family() { self.service_m5_power_cap(false); }
         Self::publish_work_prod(&mut tx, ch_fs, (p_fs + 1) & 0xff);
         Self::publish_work_prod(&mut tx, ch_ta, (p_ta + 1) & 0xff);
     }
@@ -8057,7 +8074,78 @@ impl Firmware {
             self.write_work_slot(tx.work_rings[ch], p0, fs_qva, 2, fs_qid, fs_end, first);
             self.write_work_slot(tx.work_rings[ch], p1, ta_qva, 2, ta_qid, ta_end, first);
         }
+        self.service_m5_power_cap(false);
         Self::publish_work_prod(&mut tx, ch, (p0 + 2) & 0xff);
+    }
+
+    /// Apply or restore CLPC's low-power GPU cap on M5 (`drm/asahi` `d66564acbf5f`, `#5738`).
+    /// Use the graph's status target when populated. A missing mapping or a zero target
+    /// leaves the live Region C budget as the only source of the uncapped limit.
+    #[inline(never)]
+    fn service_m5_power_cap(&self, restore: bool) {
+        if !self.spec.is_m5_family() { return; }
+        let cap_mw = if restore {
+            0
+        } else {
+            let guard = { self.clpc_ctx.lock().clone() };
+            match guard {
+                Some(clpc) => shim::clpc_power_cap(clpc.raw()),
+                None => 0,
+            }
+        };
+        if cap_mw == 0 && !self.m5_cap_active.load(Ordering::Acquire) { return; }
+        let sc = core::ptr::NonNull::new(load_ptr::<u8>(&self.m5_status_cfg_cpu));
+        let rc = load_ptr::<u8>(&self.sksm_policy_cpu);
+        if rc.is_null() { return; }
+        let [enable_off, target_off, reason_off] =
+            power::m5_power_target_words(self.spec.is_common26_graph());
+        let mut guard = self.m5_power_cap.lock();
+        let rc_line = power::REGION_C_POWER_BUDGET & !63;
+        let status_mw = sc.map_or(0, |base| {
+            // SAFETY: both target offsets are within the live WC status configuration.
+            unsafe { u32::from_le(base.as_ptr().add(target_off).cast::<u32>().read_volatile()) }
+        });
+        // SAFETY: the budget and its cache line are inside the live cacheable Region C.
+        // Invalidate before sampling so a firmware rewrite is observed.
+        let rc_mw = unsafe {
+            shim::flush_inval_range(rc.add(rc_line), 64);
+            u32::from_le(rc.add(power::REGION_C_POWER_BUDGET).cast::<u32>().read_volatile())
+        };
+        let writes = guard.evaluate(cap_mw, status_mw, rc_mw);
+        if let (Some(sc), Some((target_mw, reason))) = (sc, writes.status_target) {
+            let sc = sc.as_ptr();
+            // Firmware may already be sampling an enabled target. Drain the reason first,
+            // then the target, even when the enable word stays set across a cap update.
+            // SAFETY: all three words are within the write-combined status configuration.
+            unsafe {
+                core::ptr::write_volatile(sc.add(reason_off).cast::<u32>(), reason.to_le());
+                shim::dsb_sy();
+                core::ptr::write_volatile(sc.add(target_off).cast::<u32>(), target_mw.to_le());
+                shim::dsb_sy();
+                core::ptr::write_volatile(sc.add(enable_off).cast::<u32>(), 1u32.to_le());
+            }
+            shim::dsb_sy();
+        }
+        if let Some(budget_mw) = writes.region_c_budget {
+            // SAFETY: `REGION_C_POWER_BUDGET` (`0x88`) lies inside cacheable M5 `RegionC`; clean
+            // its 64-byte cacheline (`0x80..0xbf`) to PoC so the non-coherent ASC observes it.
+            unsafe {
+                core::ptr::write_volatile(
+                    rc.add(power::REGION_C_POWER_BUDGET).cast::<u32>(),
+                    budget_mw.to_le(),
+                );
+                shim::clean_range(rc.add(rc_line), 64);
+            }
+        }
+        let active = guard.is_active();
+        self.m5_cap_active.store(active, Ordering::Release);
+        drop(guard);
+        if active && !restore && !self.m5_gating_held.load(Ordering::Relaxed) {
+            self.m5_last_busy.store(shim::timer_counter(), Ordering::Relaxed);
+            if !self.shutdown_done.load(Ordering::Acquire) {
+                shim::delayed_work_arm(self.m5_idle_work(), M5_GATING_IDLE_MS);
+            }
+        }
     }
 
     pub(crate) fn set_clpc_ctx(&self, ctx: Option<Arc<shim::ClpcGuard>>) {
@@ -8211,6 +8299,8 @@ impl Firmware {
     }
 
     pub(crate) fn note_m5_submission_history(&self, submissions: u8) {
+        // The shorter mailbox configuration has no host submission history.
+        if self.spec.is_j813_forms() { return; }
         let base = load_ptr::<u8>(&self.m5_status_cfg_cpu);
         if base.is_null() || submissions == 0 { return; }
         let (off_hist, off_gen, off_slots) =
@@ -8529,6 +8619,9 @@ impl Firmware {
                         wr64(0x21068, low);
                     }
                 }
+                /* Apply any active CLPC low-power cap under `sksm_tx` before ringing the doorbell so
+                 * `run_m5_gating_idle()` cannot observe zero in-flight work and undo it. */
+                self.service_m5_power_cap(false);
                 self.m5_ksm_advance_locked(fs_qid);
                 self.m5_ksm_advance_locked(ta_qid);
                 shim::dsb_sy();
@@ -8549,6 +8642,9 @@ impl Firmware {
             // SAFETY: bounds checked above (`sgx_size > 0xe01004`); stamp pointers are coherent DMA.
             unsafe {
                 let newly_held = !self.hold_m5_gating_locked(true);
+                /* Apply any active CLPC low-power cap under `sksm_tx` before ringing the doorbell so
+                 * `run_m5_gating_idle()` cannot observe zero in-flight work and undo it. */
+                self.service_m5_power_cap(false);
                 self.m5_ksm_advance_locked(fs_qid);
                 self.m5_ksm_advance_locked(ta_qid);
                 shim::dsb_sy();
@@ -12086,6 +12182,10 @@ impl Firmware {
         shim::delayed_work_cancel(self.classic_scrub_work());
         shim::delayed_work_cancel(self.classic_waiter_work());
         self.abort_all_slots(ENODEV);
+        self.service_m5_power_cap(true);
+        self.m5_status_cfg_cpu.store(0, Ordering::Release);
+        self.sksm_policy_cpu.store(0, Ordering::Release);
+        self.release_m5_gating_hold();
         self.force_clear_pmp_gpu_busy();
         self.set_clpc_ctx(None);
         let is_classic = self.spec.is_classic();
