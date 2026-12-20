@@ -13299,6 +13299,180 @@ mod tests {
     }
 
     #[test]
+    fn test_tier3_pool_admission_prevents_all_linked_stall() {
+        use v27_2_abi::{pool_admission, PoolAdmission, POOL_SLOTS};
+
+        eqs!(
+            pool_admission(0, 1, false) => PoolAdmission::Unlink,
+            pool_admission(0, 1, true) => PoolAdmission::Unlink,
+            pool_admission(1, 2, false) => PoolAdmission::Unlink,
+            pool_admission(1, 1, true) => PoolAdmission::Settle,
+            pool_admission(2, 2, true) => PoolAdmission::Settle,
+            pool_admission(1, 1, false) => PoolAdmission::Take,
+            pool_admission(2, 1, true) => PoolAdmission::Take,
+            pool_admission(2, 1, false) => PoolAdmission::Take
+        );
+
+        let mut pstate = v27_2_pool::PoolState::new();
+        eqs!(pstate.next_slot() => 0);
+        let s3 = ok!(pstate.allocate_slot(3));
+        eqs!(s3.slot => 3, pstate.next_slot() => 4);
+        assert!(pstate.allocate_slot(3).is_none());
+        pstate.retire(3, true);
+        assert!(pstate.allocate_slot(3).is_none());
+        pstate.ack(3);
+        let s3_again = ok!(pstate.allocate_slot(3));
+        eqs!(s3_again.slot => 3, pstate.next_slot() => 4);
+
+        /* Adversarial 48-slot firmware retirement-scan model across 64 interleavings:
+         * naive admission (taking the last free slot while others are unsettled) wedges
+         * all 64/64 runs; pool_admission wedges 0/64 and continues retiring commands. */
+        struct PoolModel {
+            linked: u64,
+            busy: u64,
+            finished: u64,
+            recorded: u64,
+            unacked: u64,
+            order: [usize; 64],
+            head: usize,
+            tail: usize,
+            next_slot: usize,
+        }
+
+        impl PoolModel {
+            fn new() -> Self {
+                Self {
+                    linked: 0,
+                    busy: 0,
+                    finished: 0,
+                    recorded: 0,
+                    unacked: 0,
+                    order: [0; 64],
+                    head: 0,
+                    tail: 0,
+                    next_slot: 0,
+                }
+            }
+
+            fn inflight(&self) -> usize {
+                self.tail - self.head
+            }
+
+            fn fw_finish(&mut self) -> bool {
+                if self.head == self.tail {
+                    return false;
+                }
+                let slot = self.order[self.head % 64];
+                self.head += 1;
+                let settled = self.linked & !self.busy & !self.unacked & !self.finished;
+                self.linked &= !(settled & !(1u64 << slot));
+                self.finished |= 1u64 << slot;
+                true
+            }
+
+            fn fw_record(&mut self, pick: usize) -> bool {
+                let waiting = (self.finished | self.unacked) & !self.recorded & self.linked;
+                if waiting == 0 {
+                    return false;
+                }
+                let mut bits = waiting;
+                for _ in 0..(pick % waiting.count_ones() as usize) {
+                    bits &= bits - 1;
+                }
+                self.recorded |= 1u64 << bits.trailing_zeros();
+                true
+            }
+
+            fn host_service(&mut self, fixed: bool) {
+                let done = self.busy & self.finished;
+                self.busy &= !done;
+                self.finished &= !done;
+                self.unacked |= done;
+                let acked = self.unacked & self.recorded;
+                self.unacked &= !acked;
+
+                while self.inflight() < POOL_SLOTS - 1 {
+                    let blocked = self.busy | self.unacked;
+                    let mut chosen = None;
+                    let mut free = 0usize;
+                    for k in 0..POOL_SLOTS {
+                        let slot = (self.next_slot + k) % POOL_SLOTS;
+                        if ((blocked | self.linked) & (1u64 << slot)) != 0 {
+                            continue;
+                        }
+                        if chosen.is_none() {
+                            chosen = Some(slot);
+                        }
+                        free += 1;
+                        if free > 1 {
+                            break;
+                        }
+                    }
+                    let take = if fixed {
+                        pool_admission(free, 1, blocked != 0) == PoolAdmission::Take
+                    } else {
+                        free >= 1
+                    };
+                    if !take {
+                        break;
+                    }
+                    let Some(slot) = chosen else { break };
+                    self.busy |= 1u64 << slot;
+                    self.linked |= 1u64 << slot;
+                    self.recorded &= !(1u64 << slot);
+                    self.order[self.tail % 64] = slot;
+                    self.tail += 1;
+                    self.next_slot = (slot + 1) % POOL_SLOTS;
+                }
+            }
+
+            fn wedged(&self) -> bool {
+                let all = (1u64 << POOL_SLOTS) - 1;
+                self.linked == all && self.busy == 0 && self.unacked == 0 && self.inflight() == 0
+            }
+        }
+
+        let mut old_wedges = 0usize;
+        let mut new_wedges = 0usize;
+        let mut new_completed = 0usize;
+        for seed in 0..64u64 {
+            for fixed in [false, true] {
+                let mut m = PoolModel::new();
+                let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xa5a5_5a5a_1234_5678;
+                m.host_service(fixed);
+                for _ in 0..2000 {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let r = (rng >> 33) as usize;
+                    match r % 5 {
+                        0 | 1 => {
+                            m.fw_finish();
+                        }
+                        2 => {
+                            m.fw_record(r >> 3);
+                        }
+                        _ => {
+                            m.host_service(fixed);
+                        }
+                    }
+                    if m.wedged() {
+                        if fixed {
+                            new_wedges += 1;
+                        } else {
+                            old_wedges += 1;
+                        }
+                        break;
+                    }
+                }
+                if fixed {
+                    new_completed += m.head;
+                }
+            }
+        }
+        eqs!(old_wedges => 64, new_wedges => 0);
+        assert!(new_completed > 10000);
+    }
+
+    #[test]
     fn test_tier3_fw_stamp_retires_when_user_stamp_lags() {
         use kernel::dma_fence::RawDmaFence;
         let slot = ok!(kernel::sync::Arc::pin_init(
