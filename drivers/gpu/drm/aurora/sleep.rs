@@ -11,7 +11,7 @@ use kernel::prelude::*;
 
 use crate::chip::{
     ChipSpec, SleepSram, SleepStop, CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE,
-    CHIP_F_M5_FW_PREP,
+    CHIP_F_M5_FW_PREP, CHIP_F_PSD_POWER,
 };
 use crate::regs;
 
@@ -22,9 +22,14 @@ pub(crate) const SLEEP_F_FABRIC_BRIDGE: u32 = 1 << 2;
 pub(crate) const SLEEP_F_COMMIT_RAISES: u32 = 1 << 3;
 pub(crate) const SLEEP_F_STRICT_RAISE_POLL: u32 = 1 << 4;
 pub(crate) const SLEEP_F_BUSY_TOLERANT_LOWER: u32 = 1 << 5;
+// Firmware has already idled the GPU. Only the ASC needs a commit-time stop.
+pub(crate) const SLEEP_F_IDLE_OFF: u32 = 1 << 9;
 
 /// Derive the C shim sleep-policy bitmask from `spec` architectural capabilities.
 pub(crate) const fn policy_flags(spec: &ChipSpec) -> u32 {
+    if spec.is_tier3() {
+        return SLEEP_F_CLASSIC | SLEEP_F_IDLE_OFF;
+    }
     let mut flags = 0u32;
     if spec.is_classic() {
         flags |= SLEEP_F_CLASSIC | SLEEP_F_STRICT_RAISE_POLL;
@@ -46,12 +51,25 @@ pub(crate) const fn policy_flags(spec: &ChipSpec) -> u32 {
 
 /// Whether deep-sleep warm firmware restart is supported on `spec`.
 pub(crate) fn supported(spec: &ChipSpec) -> bool {
+    if spec.is_tier3() {
+        return spec.sleep_stop == SleepStop::Commit
+            && !spec.has_flag(CHIP_F_DUAL_ASC | CHIP_F_FABRIC_BRIDGE);
+    }
     if spec.is_classic() {
         if spec.has_flag(CHIP_F_DUAL_ASC | CHIP_F_FABRIC_BRIDGE) {
             return false;
         }
-        (spec.hal_gen == 200 && spec.is_classic_g16() && spec.has_flag(CHIP_F_AXI2AF))
-            || (spec.sleep_stop == SleepStop::Prepare && spec.sleep_sram.is_some())
+        match spec.sleep_stop {
+            SleepStop::Prepare => spec.sleep_sram.is_some(),
+            SleepStop::Commit => {
+                (spec.hal_gen == 200
+                    && spec.is_classic_g16()
+                    && spec.has_flag(CHIP_F_AXI2AF))
+                    || (spec.hal_gen == 100
+                        && spec.is_classic_g15()
+                        && !spec.is_multicluster_host_block())
+            }
+        }
     } else if spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
         spec.hal_gen == 200
             && (spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
@@ -62,6 +80,7 @@ pub(crate) fn supported(spec: &ChipSpec) -> bool {
             && spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL300
             && spec.has_flag(CHIP_F_DUAL_ASC)
             && spec.has_flag(CHIP_F_M5_FW_PREP)
+            && !spec.has_flag(CHIP_F_PSD_POWER)
     }
 }
 
@@ -75,12 +94,17 @@ pub(crate) fn live_clients_supported(spec: &ChipSpec) -> bool {
 
 /// Missing mappings have size zero. Dual ASC CPU control lives in the mailbox providers.
 pub(crate) fn mmio_supported(spec: &ChipSpec, asc: u64, sgx: u64) -> bool {
+    if spec.is_tier3() {
+        return asc >= (regs::ASC_CPU_STATUS + 4) as u64;
+    }
     if spec.is_classic() {
         let asc_ok = asc >= (regs::ASC_CPU_STATUS + 4) as u64;
         if let Some(sram) = spec.sleep_sram {
             asc_ok && sram.is_valid(sgx)
-        } else {
+        } else if spec.has_flag(CHIP_F_AXI2AF) {
             asc_ok && FabricSnapshot::supported(spec, sgx)
+        } else {
+            asc_ok
         }
     } else {
         let last = if spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
@@ -440,7 +464,7 @@ impl StageAController {
 
     pub(crate) fn can_restart(&self, spec: &ChipSpec) -> bool {
         supported(spec)
-            && (!spec.is_classic() || spec.sleep_sram.is_some() || self.fabric.is_valid())
+            && (!spec.is_classic() || !spec.has_flag(CHIP_F_AXI2AF) || self.fabric.is_valid())
     }
 
     /// Arm a one-shot controlled restart across the next genuine deep sleep.

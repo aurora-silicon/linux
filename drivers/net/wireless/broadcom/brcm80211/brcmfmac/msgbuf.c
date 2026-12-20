@@ -2295,6 +2295,8 @@ int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr)
 
 fail:
 	if (msgbuf) {
+		if (msgbuf->txflow_wq)
+			destroy_workqueue(msgbuf->txflow_wq);
 		kfree(msgbuf->flow_map);
 		kfree(msgbuf->txstatus_done_map);
 		brcmf_msgbuf_release_pktids(msgbuf);
@@ -2304,8 +2306,6 @@ fail:
 					  BRCMF_TX_IOCTL_MAX_MSG_SIZE,
 					  msgbuf->ioctbuf,
 					  msgbuf->ioctbuf_handle);
-		if (msgbuf->txflow_wq)
-			destroy_workqueue(msgbuf->txflow_wq);
 		kfree(msgbuf);
 	}
 	return -ENOMEM;
@@ -2349,7 +2349,11 @@ void brcmf_proto_msgbuf_detach(struct brcmf_pub *drvr)
 	brcmf_dbg(TRACE, "Enter\n");
 	if (drvr->proto->pd) {
 		msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
+		WRITE_ONCE(msgbuf->tx_suspended, true);
 		cancel_work_sync(&msgbuf->flowring_work);
+		cancel_work_sync(&msgbuf->txflow_work);
+		if (msgbuf->txflow_wq)
+			destroy_workqueue(msgbuf->txflow_wq);
 		while (!list_empty(&msgbuf->work_queue)) {
 			work = list_first_entry(&msgbuf->work_queue,
 						struct brcmf_msgbuf_work_item,
@@ -2359,16 +2363,123 @@ void brcmf_proto_msgbuf_detach(struct brcmf_pub *drvr)
 		}
 		kfree(msgbuf->flow_map);
 		kfree(msgbuf->txstatus_done_map);
-		if (msgbuf->txflow_wq)
-			destroy_workqueue(msgbuf->txflow_wq);
 
-		brcmf_flowring_detach(msgbuf->flow);
-		dma_free_coherent(drvr->bus_if->dev,
-				  BRCMF_TX_IOCTL_MAX_MSG_SIZE,
-				  msgbuf->ioctbuf, msgbuf->ioctbuf_handle);
+		if (msgbuf->flow)
+			brcmf_flowring_detach(msgbuf->flow);
+		if (msgbuf->ioctbuf)
+			dma_free_coherent(drvr->bus_if->dev,
+					  BRCMF_TX_IOCTL_MAX_MSG_SIZE,
+					  msgbuf->ioctbuf, msgbuf->ioctbuf_handle);
 		brcmf_msgbuf_release_pktids(msgbuf);
 		kfree(msgbuf->flowring_dma_handle);
 		kfree(msgbuf);
 		drvr->proto->pd = NULL;
 	}
 }
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && !defined(MODULE)
+#include <kunit/test.h>
+#include <linux/completion.h>
+
+struct brcmf_msgbuf_kunit_blocker {
+	struct work_struct work;
+	struct completion started;
+	struct completion release;
+};
+
+static void brcmf_msgbuf_kunit_blocker_fn(struct work_struct *work)
+{
+	struct brcmf_msgbuf_kunit_blocker *b =
+		container_of(work, struct brcmf_msgbuf_kunit_blocker, work);
+
+	complete(&b->started);
+	wait_for_completion_timeout(&b->release, msecs_to_jiffies(20));
+}
+
+static void brcmf_msgbuf_detach_stops_queued_txflow_before_free_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_kunit_blocker blocker;
+	struct brcmf_msgbuf_work_item *item;
+	struct brcmf_proto proto = {};
+	struct brcmf_pub drvr = { .proto = &proto };
+	struct brcmf_msgbuf *msgbuf;
+
+	msgbuf = kzalloc_obj(*msgbuf, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, msgbuf);
+	msgbuf->drvr = &drvr;
+	msgbuf->max_flowrings = 8;
+	msgbuf->flow_map = kzalloc_objs(unsigned long,
+					BITS_TO_LONGS(msgbuf->max_flowrings),
+					GFP_KERNEL);
+	msgbuf->txstatus_done_map = kzalloc_objs(unsigned long,
+						 BITS_TO_LONGS(msgbuf->max_flowrings),
+						 GFP_KERNEL);
+	msgbuf->txflow_wq = alloc_ordered_workqueue("brcmf_msgbuf_kunit", 0);
+	KUNIT_ASSERT_NOT_NULL(test, msgbuf->flow_map);
+	KUNIT_ASSERT_NOT_NULL(test, msgbuf->txstatus_done_map);
+	KUNIT_ASSERT_NOT_NULL(test, msgbuf->txflow_wq);
+
+	INIT_WORK(&msgbuf->txflow_work, brcmf_msgbuf_txflow_worker);
+	INIT_WORK(&msgbuf->flowring_work, brcmf_msgbuf_flowring_worker);
+	INIT_LIST_HEAD(&msgbuf->work_queue);
+	spin_lock_init(&msgbuf->flowring_work_lock);
+
+	item = kzalloc_obj(*item, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, item);
+	list_add_tail(&item->queue, &msgbuf->work_queue);
+	set_bit(0, msgbuf->flow_map);
+	proto.pd = msgbuf;
+
+	/*
+	 * Hold txflow_wq busy so txflow_work is queued behind the blocker when
+	 * brcmf_proto_msgbuf_detach() runs. Freeing flow_map before stopping
+	 * txflow_wq would let drain_workqueue() run brcmf_msgbuf_txflow_worker()
+	 * against the freed flow_map and NULL flowrings.
+	 */
+	init_completion(&blocker.started);
+	init_completion(&blocker.release);
+	INIT_WORK(&blocker.work, brcmf_msgbuf_kunit_blocker_fn);
+	queue_work(msgbuf->txflow_wq, &blocker.work);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&blocker.started,
+						    msecs_to_jiffies(1000)),
+			0UL);
+
+	queue_work(msgbuf->txflow_wq, &msgbuf->txflow_work);
+	schedule_work(&msgbuf->flowring_work);
+
+	brcmf_proto_msgbuf_detach(&drvr);
+
+	KUNIT_EXPECT_NULL(test, proto.pd);
+}
+
+static void brcmf_msgbuf_txflow_worker_skips_when_suspended_test(struct kunit *test)
+{
+	struct brcmf_msgbuf *msgbuf;
+	unsigned long flow_map = BIT(0);
+
+	msgbuf = kunit_kzalloc(test, sizeof(*msgbuf), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, msgbuf);
+	msgbuf->max_flowrings = 8;
+	msgbuf->flow_map = &flow_map;
+	WRITE_ONCE(msgbuf->tx_suspended, true);
+	INIT_WORK(&msgbuf->txflow_work, brcmf_msgbuf_txflow_worker);
+
+	/* Must return immediately without touching flow_map or NULL flowrings. */
+	brcmf_msgbuf_txflow_worker(&msgbuf->txflow_work);
+	KUNIT_EXPECT_EQ(test, flow_map, BIT(0));
+}
+
+static struct kunit_case brcmf_msgbuf_detach_cases[] = {
+	KUNIT_CASE(brcmf_msgbuf_detach_stops_queued_txflow_before_free_test),
+	KUNIT_CASE(brcmf_msgbuf_txflow_worker_skips_when_suspended_test),
+	{}
+};
+
+static struct kunit_suite brcmf_msgbuf_detach_suite = {
+	.name = "brcmfmac-msgbuf-detach",
+	.test_cases = brcmf_msgbuf_detach_cases,
+};
+
+kunit_test_suite(brcmf_msgbuf_detach_suite);
+#endif

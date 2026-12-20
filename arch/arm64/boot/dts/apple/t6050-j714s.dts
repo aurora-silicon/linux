@@ -17,6 +17,7 @@
 /* ADT /arm-io/acio2: the right port's USB4/Thunderbolt router */
 #define T6050_ATC2_USB4_ROUTER
 #include <dt-bindings/leds/common.h>
+#include <dt-bindings/pinctrl/apple.h>
 #include "t6050-max.dtsi"
 
 /* The console on the USB debug link: ADT dockchannel-uart, channel 1 */
@@ -101,6 +102,8 @@
 	bus-range = <0 4>;
 	/* dart_apcie1 probes only once port 1 is up: the host must not wait for it */
 	post-init-providers = <&dart_apcie1>;
+	pinctrl-0 = <&wifi_clkreq_pins &sd_clkreq_pins>;
+	pinctrl-names = "default";
 	status = "okay";
 
 	port00: pci@0,0 {
@@ -110,6 +113,7 @@
 		apple,link-trained-by-bootloader;
 		/* PERST#: ADT pci-bridge0 function-perst, GPIO 80 */
 		reset-gpios = <&pinctrl_ap 80 GPIO_ACTIVE_LOW>;
+		supports-clkreq;
 		status = "disabled";
 
 		#address-cells = <3>;
@@ -152,6 +156,7 @@
 &port01 {
 	/* Down at boot: the kernel trains it, powering the reader first */
 	pwren-gpios = <&smc_pcio 0 GPIO_ACTIVE_HIGH>;
+	supports-clkreq;
 	/* pci-bridge1's link tunables */
 	apple,apcie-config-tunables = <0x140 4 0x1 0x1>,
 		<0x144 4 0xffffff 0x253770>,
@@ -174,13 +179,22 @@
 
 /*
  * Pin 112 takes an SError when read (as on J716c and J716s), so only the pins
- * nodes here name are exposed: 80 and 81, PCIe ports 0 and 1's PERST#; 106 and 107,
- * the speaker amps' interrupt and shutdown line; 134 and 139, the jack codec's
- * interrupt and reset; 136 and 137, the speaker ID; 138, the Touch ID sensor's
- * data-ready line.
+ * named here are exposed. PCIe ports 0 and 1 use 76 and 77 for CLKREQ#
+ * (ADT pci-bridge0 and pci-bridge1 function-clkreq) and 80 and 81 for
+ * PERST#. The speaker amps use 106 and 107 for interrupt and shutdown,
+ * the jack codec uses 134 and 139 for interrupt and reset, the speaker
+ * ID uses 136 and 137, and Touch ID uses 138 for data ready.
  */
 &pinctrl_ap {
-	gpio-reserved-ranges = <0 80>, <82 24>, <108 26>, <135 1>, <140 81>;
+	gpio-reserved-ranges = <0 76>, <78 2>, <82 24>, <108 26>, <135 1>, <140 81>;
+
+	wifi_clkreq_pins: wifi-clkreq-pins {
+		pinmux = <APPLE_PINMUX(76, 1)>;
+	};
+
+	sd_clkreq_pins: sd-clkreq-pins {
+		pinmux = <APPLE_PINMUX(77, 1)>;
+	};
 };
 
 / {
@@ -191,6 +205,11 @@
 };
 
 #include "t6050-kbd-backlight.dtsi"
+
+&kbd_led {
+	/* The J714s ADT pwm0/kbd-backlight brightness scale tops out at 35%. */
+	max-duty-cycle-bp = <3500>;
+};
 
 /* The MTP and its DockChannel FIFO, which carry the keyboard and trackpad */
 &mtp_mbox {
@@ -349,23 +368,11 @@
 	};
 };
 
-/*
- * Right port (ATC2): hpm2 on nub-spmi-a1, with USB and the USB4/Thunderbolt router. The
- * inventory's nub-spmi-a1 has the generation 4 bus's three register windows and IRQ (ADT
- * nub-spmi-a1). The driver polls it and refuses an interrupt, so it takes the command window
- * and the fault queue's (ADT reg[0] and reg[1]), as for nub-spmi-a0 below.
- */
+/* Use the command and fault queue windows of the right port's SPMI bus. */
 &nub_spmi_a1 {
 	reg = <0x2 0x8a1a8000 0x0 0x4000>,
 	      <0x2 0x8a1a4000 0x0 0x4000>;
-	/delete-property/ interrupts;
 	status = "okay";
-};
-
-/* nub-spmi-a0's fault queue window (ADT reg[1]), which macOS empties when the controller starts */
-&nub_spmi_a0 {
-	reg = <0x2 0x8a188000 0x0 0x4000>,
-	      <0x2 0x8a184000 0x0 0x4000>;
 };
 
 #include "t6050-max-atc2.dtsi"
@@ -476,16 +483,6 @@
 #include "hwmon-laptop.dtsi"
 
 &smc_hwmon {
-	/*
-	 * SoC die limits from the J714sAP ADT's PMP nub (iop-pmp0-nub): the PMP's
-	 * fast die control holds the average die temperature at
-	 * fast-die-ctrl-ts-avg-temp (100 C), and its lts-config carries the 110 C
-	 * limit that T6030 and T8132 give as the fast-die-ctrl-loop target. The GPU
-	 * thermal governor settles the hotspot at the passive trip.
-	 */
-	apple,soc-die-passive-millicelsius = <100000>;
-	apple,soc-die-hot-millicelsius = <110000>;
-
 	/delete-node/ temperature-th0x;
 	/delete-node/ temperature-tb0t;
 	/delete-node/ temperature-tchp;
@@ -606,29 +603,46 @@
 #include "t6050-j714s-dpaudio.dtsi"
 
 /*
+ * The ADT lists event, sleep and wake interrupts on each HPM (types 0, 2, 3).
  * The port controllers: the sleep's command rules, a reset and more probe tries after a failed
  * probe, and for the USB-C ports LOCK's key, the board number reversed ("417J"; their debug mode
  * and a partner replug, "DISC", need it).
  */
 &hpm0 {
+	interrupts = <11 IRQ_TYPE_EDGE_RISING>,
+		     <17 IRQ_TYPE_EDGE_RISING>,
+		     <19 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
 	apple,reset-on-failed-probe;
 	apple,debug-lock-key = "417J";
 };
 
 &hpm1 {
+	interrupts = <37 IRQ_TYPE_EDGE_RISING>,
+		     <43 IRQ_TYPE_EDGE_RISING>,
+		     <45 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
 	apple,reset-on-failed-probe;
 	apple,debug-lock-key = "417J";
 };
 
 &hpm2 {
+	interrupts = <11 IRQ_TYPE_EDGE_RISING>,
+		     <17 IRQ_TYPE_EDGE_RISING>,
+		     <19 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
 	apple,reset-on-failed-probe;
 	apple,debug-lock-key = "417J";
 };
 
 &hpm5 {
+	interrupts = <63 IRQ_TYPE_EDGE_RISING>,
+		     <69 IRQ_TYPE_EDGE_RISING>,
+		     <71 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
 	apple,reset-on-failed-probe;
 };

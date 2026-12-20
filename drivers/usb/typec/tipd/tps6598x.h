@@ -739,6 +739,9 @@ int cd321x_reboot_notify(struct notifier_block *nb, unsigned long action,
 			 void *data);
 int cd321x_session_pm(struct notifier_block *nb, unsigned long event, void *unused);
 void tipd_shutdown_usb4(struct tps6598x *tps);
+void tipd_port_list_add(struct tps6598x *tps);
+void tipd_port_list_del(struct tps6598x *tps);
+int tipd_replug_enqueue(struct tps6598x *tps, u8 seconds);
 struct typec_thunderbolt_switch *
 cd321x_tbt_switch_get(struct device *dev, struct fwnode_handle *fwnode,
 		      bool *late);

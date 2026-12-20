@@ -56,10 +56,16 @@ struct vb2_v4l2_buffer {
 	struct vb2_buffer { int unused; } vb2_buf;
 };
 
-static struct ave_vb2_mem *ave_vb2_get(struct vb2_buffer *vb)
+static struct ave_vb2_mem *ave_vb2_get_plane(struct vb2_buffer *vb,
+					     unsigned int plane)
 {
 	assert(vb);
+	(void)plane;
 	return NULL;
+}
+static struct ave_vb2_mem *ave_vb2_get(struct vb2_buffer *vb)
+{
+	return ave_vb2_get_plane(vb, 0);
 }
 static void ave_vb2_put(void *mem) { assert(!mem); }
 
