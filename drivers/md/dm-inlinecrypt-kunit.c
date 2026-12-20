@@ -46,6 +46,7 @@ static void inlinecrypt_last_sector_test(struct kunit *test)
 static void inlinecrypt_logon_lifetime_test(struct kunit *test)
 {
 	u8 payload[64], loaded[BLK_CRYPTO_MAX_ANY_KEY_SIZE] = {};
+	u8 replacement[64], reloaded[BLK_CRYPTO_MAX_ANY_KEY_SIZE] = {};
 	char desc[sizeof("inlinecrypt:") + UUID_STRING_LEN];
 	char arg[sizeof(":64:logon:") + sizeof(desc)];
 	char *ref = arg;
@@ -63,7 +64,7 @@ static void inlinecrypt_logon_lifetime_test(struct kunit *test)
 	ring = lookup_user_key(KEY_SPEC_THREAD_KEYRING, KEY_LOOKUP_CREATE, KEY_NEED_WRITE);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ring);
 	key = key_create(ring, "logon", desc, payload, sizeof(payload),
-			 KEY_POS_SEARCH, KEY_ALLOC_IN_QUOTA);
+			 KEY_POS_SEARCH | KEY_POS_WRITE, KEY_ALLOC_IN_QUOTA);
 	KUNIT_EXPECT_NOT_ERR_OR_NULL(test, key);
 	if (IS_ERR_OR_NULL(key))
 		goto put_ring;
@@ -71,12 +72,23 @@ static void inlinecrypt_logon_lifetime_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, inlinecrypt_get_key(ref, loaded, size - 1), -EINVAL);
 	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(loaded, 0, sizeof(loaded)), NULL);
 	KUNIT_EXPECT_EQ(test, inlinecrypt_get_key(ref, loaded, size), 0);
+
+	/* Updating a logon key affects future loads of the same reference. */
+	memset(replacement, 0x5a, sizeof(replacement));
+	KUNIT_EXPECT_EQ(test, key_update(key, replacement, size - 1), 0);
+	KUNIT_EXPECT_EQ(test, inlinecrypt_get_key(ref, reloaded, size), -EINVAL);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(reloaded, 0, sizeof(reloaded)), NULL);
+	KUNIT_EXPECT_EQ(test, key_update(key, replacement, size), 0);
+	KUNIT_EXPECT_EQ(test, inlinecrypt_get_key(ref, reloaded, size), 0);
+
 	key_revoke(key_ref_to_ptr(key));
 	KUNIT_EXPECT_EQ(test, key_unlink(key_ref_to_ptr(ring), key_ref_to_ptr(key)), 0);
 	key_ref_put(key);
 
 	/* Existing tables have a copy, while new loads need a live key. */
 	KUNIT_EXPECT_MEMEQ(test, loaded, payload, sizeof(payload));
+	KUNIT_EXPECT_MEMEQ(test, reloaded, replacement, sizeof(replacement));
+	memzero_explicit(reloaded, sizeof(reloaded));
 	memzero_explicit(loaded, sizeof(loaded));
 	KUNIT_EXPECT_EQ(test, inlinecrypt_get_key(ref, loaded, size), -ENOKEY);
 	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(loaded, 0, sizeof(loaded)), NULL);
