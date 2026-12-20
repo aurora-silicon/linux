@@ -276,6 +276,8 @@ struct apple_clpc_gpu {
 	 * GPU drivers that cap by discrete P-state ceiling (READ_ONCE).
 	 */
 	unsigned int cap_level;
+	/* Active platform profile mirrored from CLPC (READ_ONCE) */
+	enum platform_profile_option profile;
 };
 
 /* One ANE publisher, with storage surviving provider removal. */
@@ -576,6 +578,21 @@ unsigned int apple_clpc_gpu_power_cap_level(struct apple_clpc_gpu *gpu,
 	return gpu ? READ_ONCE(gpu->cap_level) : 0;
 }
 EXPORT_SYMBOL_GPL(apple_clpc_gpu_power_cap_level);
+
+/**
+ * apple_clpc_gpu_profile() - Active platform profile for GPU thermal policy
+ * @gpu: the GPU input, from apple_clpc_gpu_get()
+ *
+ * Mirrors the CLPC provider's active platform profile (balanced when @gpu is
+ * NULL or after the provider unbinds).
+ *
+ * Return: the active enum platform_profile_option.
+ */
+enum platform_profile_option apple_clpc_gpu_profile(const struct apple_clpc_gpu *gpu)
+{
+	return gpu ? READ_ONCE(gpu->profile) : PLATFORM_PROFILE_BALANCED;
+}
+EXPORT_SYMBOL_GPL(apple_clpc_gpu_profile);
 
 void apple_clpc_gpu_put(struct apple_clpc_gpu *gpu)
 {
@@ -3136,6 +3153,7 @@ static void apple_clpc_stop(void *data)
 	if (clpc->gpu) {
 		WRITE_ONCE(clpc->gpu->cap_mw, 0);
 		WRITE_ONCE(clpc->gpu->cap_level, 0);
+		WRITE_ONCE(clpc->gpu->profile, PLATFORM_PROFILE_BALANCED);
 	}
 	/* The SMC keeps this mode after the driver's profile state is gone. */
 	mutex_lock(&clpc->sample_lock);
@@ -3360,6 +3378,8 @@ static int apple_clpc_profile_set(struct device *dev, enum platform_profile_opti
 		}
 	}
 	WRITE_ONCE(clpc->profile, profile);
+	if (clpc->gpu)
+		WRITE_ONCE(clpc->gpu->profile, profile);
 	if (low_profile != clpc->low_power) {
 		unsigned int cpu;
 
@@ -3953,6 +3973,7 @@ static int apple_clpc_probe(struct platform_device *pdev)
 			return -ENOMEM;
 		kref_init(&clpc->gpu->ref);
 		spin_lock_init(&clpc->gpu->lock);
+		clpc->gpu->profile = PLATFORM_PROFILE_BALANCED;
 		ret = devm_add_action_or_reset(dev, apple_clpc_gpu_owner_put, clpc->gpu);
 		if (ret)
 			return ret;

@@ -4,6 +4,7 @@
 
 #include <linux/device.h>
 #include <linux/errno.h>
+#include <linux/platform_profile.h>
 #include <linux/property.h>
 
 struct apple_clpc_gpu;
@@ -18,6 +19,7 @@ void apple_clpc_gpu_set_power_mw(struct apple_clpc_gpu *gpu, unsigned int power_
 unsigned int apple_clpc_gpu_power_cap(struct apple_clpc_gpu *gpu);
 unsigned int apple_clpc_gpu_power_cap_level(struct apple_clpc_gpu *gpu,
 					    unsigned int *max_level);
+enum platform_profile_option apple_clpc_gpu_profile(const struct apple_clpc_gpu *gpu);
 void apple_clpc_gpu_put(struct apple_clpc_gpu *gpu);
 /* Optional, single-publisher input: success with NULL means no provider. */
 int apple_clpc_ane_get(struct device *dev, struct apple_clpc_ane **out);
@@ -47,6 +49,13 @@ static inline unsigned int apple_clpc_gpu_power_cap_level(struct apple_clpc_gpu 
 		*max_level = 0;
 	return 0;
 }
+
+static inline enum platform_profile_option
+apple_clpc_gpu_profile(const struct apple_clpc_gpu *gpu)
+{
+	return PLATFORM_PROFILE_BALANCED;
+}
+
 static inline void apple_clpc_gpu_put(struct apple_clpc_gpu *gpu) {}
 
 /* ANE remains usable when the optional floor provider is not reachable. */
