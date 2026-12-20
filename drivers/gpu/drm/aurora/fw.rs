@@ -4022,6 +4022,19 @@ impl ClassicTxCoalescer {
         }
     }
 
+    pub(crate) const fn should_drain_ahead(&self, ev: u32, left: usize) -> bool {
+        match self.pending {
+            Some(PendingClassicTx::Compute { event_id, cmds, .. }) => {
+                event_id as u32 == ev && left <= (cmds as usize).saturating_add(1)
+            }
+            Some(PendingClassicTx::Render { fs_event_id, ta_event_id, cmds, .. }) => {
+                (fs_event_id as u32 == ev || ta_event_id as u32 == ev)
+                    && left <= (cmds as usize).saturating_add(1)
+            }
+            None => false,
+        }
+    }
+
     pub(crate) const fn can_merge_compute(
         &self, ch: usize, qinfo_va: u64, event_id: u8, entries: u32,
     ) -> bool {
@@ -8194,9 +8207,7 @@ impl Firmware {
             retired != 0 && is_sksm_render_qid(ev) && self.maybe_queue_idle_fl_locked(&slots);
         drop(slots);
         if self.spec.is_classic() && retired != 0 {
-            if slot_in_flight <= 1 {
-                self.flush_classic_tx_if_event(ev);
-            }
+            self.flush_classic_tx_if_event(ev, slot_in_flight);
             self.classic_wake_next_waiter();
         }
         if drained {
@@ -8829,7 +8840,8 @@ impl Firmware {
         let Some(rtk) = self.acquire_rtk_pri() else {
             return Err(ENODEV);
         };
-        for ch in 0..3u32 {
+        // Ring FS (1) before TA (0) so FS barriers are armed before TA starts, then Compute (2).
+        for ch in [1u32, 0u32, 2u32] {
             if (mask & (1u32 << ch)) != 0 {
                 let db_msg = CLASSIC_DOORBELL_PREFIX | u64::from(ch);
                 if let Err(e) = self.send_traced_doorbell_atomic(rtk.ptr, db_msg, ch, 0) {
@@ -8837,6 +8849,7 @@ impl Firmware {
                         let _ = self.classic_coalesce_err.compare_exchange(
                             0, e.to_errno(), Ordering::AcqRel, Ordering::Acquire,
                         );
+                        queue_work(&self.wedged_work);
                     }
                     return Err(e);
                 }
@@ -8867,12 +8880,12 @@ impl Firmware {
         self.flush_classic_tx_coalesced_ctx(false);
     }
 
-    fn flush_classic_tx_if_event(&self, ev: u32) {
+    fn flush_classic_tx_if_event(&self, ev: u32, left: usize) {
         let ring_hdr: usize = if self.spec.has_classic_ring_header_tx() { 8 } else { 0 };
         let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
         let mask = {
             let mut tx = self.classic_tx.lock();
-            if !tx.coalesce.matches_event(ev) {
+            if !tx.coalesce.should_drain_ahead(ev, left) {
                 return;
             }
             self.flush_pending_tx_locked(&mut tx, priv_cpu, ring_hdr)
@@ -11176,6 +11189,9 @@ impl Firmware {
                 if recovered {
                     if !is_classic && !is_m5 { self.log_g17p_recovery_table(priv_cpu, fw_gen); }
                     write_phase(0);
+                    if is_classic {
+                        self.classic_coalesce_err.store(0, Ordering::Release);
+                    }
                     let r = self.reset_gen.fetch_add(1, Ordering::AcqRel) + 1;
                     if let Some(dev) = self.dev() {
                         dev_warn!(
@@ -11508,14 +11524,26 @@ impl Firmware {
 
     pub(crate) fn checkout_classic_comp_pipe(&self, qid: u32) -> Result<KBox<ClassicCompPipe>> {
         if (qid as usize) >= CLASSIC_COMP_MAX_PIPES { return Err(EINVAL); }
-        {
-            let mut pipes = self.classic_comp_pipes.lock();
-            if pipes[qid as usize].as_ref().is_some_and(|p| p.pin.pin_count() > 0) {
-                return Err(EBUSY);
+        let mut waited = 0u32;
+        let existing = loop {
+            let pinned = {
+                let mut pipes = self.classic_comp_pipes.lock();
+                if pipes[qid as usize].as_ref().is_some_and(|p| p.pin.pin_count() > 0) {
+                    true
+                } else {
+                    break pipes[qid as usize].take();
+                }
+            };
+            if pinned {
+                if waited >= 250 || !self.is_healthy() {
+                    return Err(EBUSY);
+                }
+                waited += 1;
+                fsleep(Delta::from_millis(2));
             }
-            if let Some(pipe) = pipes[qid as usize].take() {
-                return Ok(pipe);
-            }
+        };
+        if let Some(pipe) = existing {
+            return Ok(pipe);
         }
         let is_g15_abi = self.spec.is_classic_g15();
         let event_id = 15 + qid;
@@ -12914,6 +12942,14 @@ impl Firmware {
     }
 
     fn report_wedged(&self) {
+        let coalesce_err = self.classic_coalesce_err.load(Ordering::Acquire);
+        if coalesce_err != 0 && self.is_healthy() {
+            self.fail_stop_with(
+                Error::from_errno(coalesce_err),
+                "coalesced classic doorbell refused",
+            );
+            return;
+        }
         let Some(ddev) = self.wedge_target.lock().clone() else { return };
         if let Err(e) = ddev.report_wedged() {
             if let Some(dev) = self.dev() {
@@ -13724,6 +13760,7 @@ impl Firmware {
                 }
             }
         }
+        self.classic_coalesce_err.store(0, Ordering::Release);
         self.reset_gen.fetch_add(1, Ordering::AcqRel);
         self.stage_a_resume_workers();
         Ok(())

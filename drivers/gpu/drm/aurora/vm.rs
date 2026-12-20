@@ -89,9 +89,9 @@ const PB_HEAP_GVA: u64 = 0x70_c000_0000;
 
 #[inline]
 pub(crate) const fn classic_pb_target_tier(in_flight: usize, slots: usize) -> usize {
-    if in_flight >= 4 || slots >= 16 {
+    if in_flight >= 3 || slots >= 8 {
         2
-    } else if in_flight >= 3 || slots >= 8 {
+    } else if in_flight >= 2 || slots >= 6 {
         1
     } else {
         0
@@ -3799,6 +3799,25 @@ impl Vm {
             let Some(charge) = charge else { return; };
             let Ok(ext_bytes) = usize::try_from(range.1) else { return; };
             let Ok(pages) = PinnedPages::new(dev, ext_bytes) else { return; };
+            let mut guard = self.classic_render_pipe.lock();
+            let Some(st) = (*guard).as_mut() else {
+                drop(guard);
+                drop(charge);
+                drop(pages);
+                return;
+            };
+            let Some(rp) = st.pipe.pool.as_deref_mut() else {
+                drop(guard);
+                drop(charge);
+                drop(pages);
+                return;
+            };
+            if rp.pb_heap_ext[ext_idx].is_some() {
+                drop(guard);
+                drop(charge);
+                drop(pages);
+                return;
+            }
             let map_res: Result<u32> = (|| {
                 let mut g = self.inner.lock();
                 Self::map_within(&mut g.pt, range, range.0, pages.pages())?;
@@ -3810,22 +3829,6 @@ impl Vm {
                     self.unmap_internal_ranges(&[range]);
                     return;
                 }
-            }
-            let mut guard = self.classic_render_pipe.lock();
-            let Some(st) = (*guard).as_mut() else {
-                drop(guard);
-                self.unmap_internal_ranges(&[range]);
-                return;
-            };
-            let Some(rp) = st.pipe.pool.as_deref_mut() else {
-                drop(guard);
-                self.unmap_internal_ranges(&[range]);
-                return;
-            };
-            if rp.pb_heap_ext[ext_idx].is_some() {
-                drop(guard);
-                self.unmap_internal_ranges(&[range]);
-                return;
             }
             Self::append_pb_block_and_page_entries(&rp.managers, start_block, end_block);
             rp.pb_heap_ext[ext_idx] = Some(pages);

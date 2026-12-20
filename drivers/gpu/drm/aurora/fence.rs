@@ -1955,6 +1955,7 @@ impl StampSlot {
 
             {
                 let mut g = self.inner.lock();
+                let prev_retired_ns = self.retired_at_ns.load(Ordering::Relaxed);
                 if let Some(hw) = apply_hw.take() {
                     let delta = (hw as u32).wrapping_sub(g.retired_stamp as u32) & 0x00ff_ffff;
                     if delta != 0 && delta < 0x0080_0000 {
@@ -2040,18 +2041,24 @@ impl StampSlot {
                             (false, _, Some(t)) if t[2] != 0 && t[3] > t[2] => Some((t[2], t[3])),
                             _ => None,
                         };
+                        let cur_now_ns = if pass.is_none() && (gpu_ts != 0 || is_compute) {
+                            now_ns()
+                        } else {
+                            0
+                        };
                         if let Some((start, end)) = pass {
                             on_pass(start, end);
-                        } else if inner.ring[idx].published_ns != 0 {
-                            let started = inner.ring[idx].published_ns;
-                            let end_ns = now_ns();
+                        } else if gpu_ts != 0 {
+                            let started = inner.ring[idx].published_ns.max(prev_retired_ns);
                             let freq = u128::from(shim::timer_freq());
-                            if freq != 0 && end_ns > started {
-                                let start_t =
-                                    (u128::from(started) * freq / 1_000_000_000) as u64;
-                                let end_t = (u128::from(end_ns) * freq / 1_000_000_000) as u64;
-                                if start_t != 0 && end_t > start_t {
-                                    on_pass(start_t, end_t);
+                            if started != 0 && freq != 0 {
+                                let dur_ns = cur_now_ns.saturating_sub(started).max(1);
+                                let delta_ticks =
+                                    ((u128::from(dur_ns) * freq) / 1_000_000_000).max(1) as u64;
+                                let end = gpu_ts;
+                                let start = gpu_ts.saturating_sub(delta_ticks);
+                                if start != 0 && end > start {
+                                    on_pass(start, end);
                                 }
                             }
                         }
@@ -2065,9 +2072,9 @@ impl StampSlot {
                                 None => {
                                     let started = inner.ring[idx]
                                         .published_ns
-                                        .max(self.retired_at_ns.load(Ordering::Relaxed));
+                                        .max(prev_retired_ns);
                                     if started != 0 {
-                                        (now_ns().saturating_sub(started) / 1000)
+                                        (cur_now_ns.saturating_sub(started) / 1000)
                                             .min(u64::from(u32::MAX)) as u32
                                     } else {
                                         0

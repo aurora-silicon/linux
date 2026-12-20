@@ -8441,6 +8441,10 @@ impl Queue {
         long: bool, classic_rt: bool, has_replay: bool,
         manager_freed: &mut Option<Arc<crate::vm::ClassicScsFw>>,
     ) -> Result<Fence> {
+        let max_cross = 2usize.saturating_sub(usize::from(prior_render_bar.is_some()));
+        if cross_pins.iter().filter(|s| s.is_some()).count() > max_cross {
+            return Err(EAGAIN);
+        }
         let comp_in_flight_n = self.stamp_slot.in_flight();
         let comp_in_flight = comp_in_flight_n > 0;
         let fw_times = g.classic_comp.as_ref().map_or(FwTimes::None, |pipe| {
@@ -8528,12 +8532,7 @@ impl Queue {
             }
         }
         let mut cross_bar_count = 0usize;
-        let max_cross = 2usize.saturating_sub(usize::from(prior_render_bar.is_some()));
         for slot in cross_pins.iter_mut() {
-            if cross_bar_count >= max_cross {
-                let _ = slot.take();
-                continue;
-            }
             let Some((pin, src, prod_fence)) = slot.take() else { continue; };
             let bar_off = cb_off + (usize::from(prior_render_bar.is_some()) + cross_bar_count) * 0x40;
             let hold = is_g15_abi || pin.had_initbm() || self.fw.classic_initbm_in_flight();

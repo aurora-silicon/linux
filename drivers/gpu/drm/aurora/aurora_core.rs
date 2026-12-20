@@ -14157,6 +14157,10 @@ mod tests {
         });
         assert!(c.matches_event(0x20));
         assert!(!c.matches_event(0x21));
+        assert!(c.should_drain_ahead(0x20, 2));
+        assert!(!c.should_drain_ahead(0x20, 3));
+        assert!(!c.should_drain_ahead(0x21, 1));
+        assert!(!c.should_drain_ahead(0x20, usize::MAX));
         assert!(c.can_merge_compute(2, 0x1000, 0x20, 140));
         /* Exceeds entry cap (240). */
         assert!(!c.can_merge_compute(2, 0x1000, 0x20, CLASSIC_COALESCE_MAX_ENTRIES - 99));
@@ -14182,6 +14186,10 @@ mod tests {
         assert!(c.matches_event(0x70));
         assert!(c.matches_event(0x71));
         assert!(!c.matches_event(0x72));
+        assert!(c.should_drain_ahead(0x70, 3));
+        assert!(c.should_drain_ahead(0x71, 3));
+        assert!(!c.should_drain_ahead(0x70, 4));
+        assert!(!c.should_drain_ahead(0x72, 1));
         assert!(c.can_merge_render(1, 0, 0x3000, 0x4000, 0x71, 0x70, 0, 120, 120));
         assert!(!c.can_merge_render(1, 0, 0x3000, 0x4000, 0x71, 0x70, 0, 121, 1));
         assert!(!c.can_merge_render(1, 0, 0x3000, 0x4000, 0x71, 0x70, 1, 1, 1));
@@ -14273,11 +14281,11 @@ mod tests {
 
         /* Light single-pass clients stay at 64 MiB; deep TVB overlap grows to 128 -> 256 MiB. */
         eqs!(classic_pb_target_tier(0, 4) => 0);
-        eqs!(classic_pb_target_tier(2, 4) => 0);
-        eqs!(classic_pb_target_tier(3, 4) => 1);
-        eqs!(classic_pb_target_tier(1, 8) => 1);
-        eqs!(classic_pb_target_tier(4, 8) => 2);
-        eqs!(classic_pb_target_tier(2, 16) => 2);
+        eqs!(classic_pb_target_tier(1, 4) => 0);
+        eqs!(classic_pb_target_tier(2, 4) => 1);
+        eqs!(classic_pb_target_tier(1, 6) => 1);
+        eqs!(classic_pb_target_tier(3, 6) => 2);
+        eqs!(classic_pb_target_tier(1, 8) => 2);
 
         let ext0 = PB_HEAP_EXT_RANGES[0].1;
         let ext1 = PB_HEAP_EXT_RANGES[1].1;
