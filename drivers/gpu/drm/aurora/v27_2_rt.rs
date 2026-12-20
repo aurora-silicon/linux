@@ -27,7 +27,8 @@ use crate::regs;
 use crate::ring::DecodedCmd;
 use crate::shim::{self, IoRegion};
 use crate::uat::{
-    Uat, PTE_FW_CACHED_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW,
+    Uat, PTE_FW_CACHED_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_CACHED_RW, PTE_GPU_FW_SHARED_RW,
+    PTE_GPU_SHARED_RW,
 };
 use crate::vm::Vm;
 use crate::v27_2_abi::{self, ComputeCommand, Layout, QueueError};
@@ -176,13 +177,13 @@ impl Tier3QueueCursor {
 /// `retired_cursor == head`. Gating completion on BOTH `retired_cursor` and `fw_stamp` guarantees
 /// teardown has finished without ever stalling on `user_stamp` coalescing.
 pub(crate) struct Tier3CursorGate {
-    comp_cursor: Tier3QueueCursor,
+    comp_cursor: [Tier3QueueCursor; COMP_QUEUES],
     ta_cursor: Tier3QueueCursor,
     fs_cursor: Tier3QueueCursor,
-    comp_flights: [(u64, u64); COMP_FLIGHT_RING],
-    comp_head: usize,
-    comp_len: usize,
-    comp_retired_stamp: u64,
+    comp_flights: [[(u64, u64); COMP_FLIGHT_RING]; COMP_QUEUES],
+    comp_head: [usize; COMP_QUEUES],
+    comp_len: [usize; COMP_QUEUES],
+    comp_retired_stamp: [u64; COMP_QUEUES],
     render_flights: [(u64, u64, u64); RENDER_FLIGHT_RING],
     render_head: usize,
     render_len: usize,
@@ -210,33 +211,32 @@ pub(crate) const fn tier3_recheck_due(
 }
 
 impl Tier3CursorGate {
-    pub(crate) const fn new(comp_base: u64, render_base: u64) -> Self {
-        Self {
-            comp_cursor: Tier3QueueCursor::new(),
-            ta_cursor: Tier3QueueCursor::new(),
-            fs_cursor: Tier3QueueCursor::new(),
-            comp_flights: [(0, 0); COMP_FLIGHT_RING],
-            comp_head: 0,
-            comp_len: 0,
-            comp_retired_stamp: comp_base,
-            render_flights: [(0, 0, 0); RENDER_FLIGHT_RING],
-            render_head: 0,
-            render_len: 0,
-            render_retired_stamp: render_base,
+    #[inline(never)]
+    pub(crate) fn new_boxed(comp_base: u64, render_base: u64) -> Result<KBox<Self>> {
+        let mut uninit = KBox::<Self>::new_uninit(GFP_KERNEL)?;
+        // SAFETY: all fields of `Tier3CursorGate` are primitive integers / arrays where
+        // all-zero is a valid bit pattern; we initialize non-zero bases immediately below.
+        let mut gate = unsafe {
+            let p = uninit.as_mut_ptr();
+            core::ptr::write_bytes(p, 0, 1);
+            uninit.assume_init()
+        };
+        gate.comp_retired_stamp[0] = comp_base;
+        gate.render_retired_stamp = render_base;
+        Ok(gate)
+    }
+
+    pub(crate) fn push_compute(&mut self, qi: usize, stamp: u64, comp_ordinal: u64) {
+        if self.comp_len[qi] < COMP_FLIGHT_RING {
+            let idx = (self.comp_head[qi] + self.comp_len[qi]) & (COMP_FLIGHT_RING - 1);
+            self.comp_flights[qi][idx] = (stamp, comp_ordinal);
+            self.comp_len[qi] += 1;
         }
     }
 
-    pub(crate) fn push_compute(&mut self, stamp: u64, comp_ordinal: u64) {
-        if self.comp_len < COMP_FLIGHT_RING {
-            let idx = (self.comp_head + self.comp_len) & (COMP_FLIGHT_RING - 1);
-            self.comp_flights[idx] = (stamp, comp_ordinal);
-            self.comp_len += 1;
-        }
-    }
-
-    pub(crate) fn pop_back_compute(&mut self) {
-        if self.comp_len != 0 {
-            self.comp_len -= 1;
+    pub(crate) fn pop_back_compute(&mut self, qi: usize) {
+        if self.comp_len[qi] != 0 {
+            self.comp_len[qi] -= 1;
         }
     }
 
@@ -261,9 +261,9 @@ impl Tier3CursorGate {
         crate::fence::stamp_covers((fw_stamp as u32) << 8, stamp)
     }
 
-    /// True while a compute flight has not retired.
-    pub(crate) const fn compute_outstanding(&self) -> bool {
-        self.comp_len != 0
+    /// True while any compute flight has not retired.
+    pub(crate) fn compute_outstanding(&self) -> bool {
+        self.comp_len.iter().any(|&n| n != 0)
     }
 
     /// True while a render flight has not retired.
@@ -271,20 +271,25 @@ impl Tier3CursorGate {
         self.render_len != 0
     }
 
-    /// Returns `(completed_stamp, epilogue_pending)` for the compute DM queue.
-    pub(crate) fn completed_compute(&mut self, raw_pos: u32, fw_stamp: u64) -> (u64, bool) {
-        let retired_ord = self.comp_cursor.advance_raw(raw_pos, QUEUE_CAPACITY);
-        while self.comp_len != 0 {
-            let (stamp, ord) = self.comp_flights[self.comp_head];
+    /// Returns `(completed_stamp, epilogue_pending)` for compute DM queue `qi`.
+    pub(crate) fn completed_compute_q(
+        &mut self,
+        qi: usize,
+        raw_pos: u32,
+        fw_stamp: u64,
+    ) -> (u64, bool) {
+        let retired_ord = self.comp_cursor[qi].advance_raw(raw_pos, QUEUE_CAPACITY);
+        while self.comp_len[qi] != 0 {
+            let (stamp, ord) = self.comp_flights[qi][self.comp_head[qi]];
             let covered = Self::covers(fw_stamp, stamp);
             if !covered || ord > retired_ord {
-                return (self.comp_retired_stamp, covered);
+                return (self.comp_retired_stamp[qi], covered);
             }
-            self.comp_retired_stamp = self.comp_retired_stamp.max(stamp);
-            self.comp_head = (self.comp_head + 1) & (COMP_FLIGHT_RING - 1);
-            self.comp_len -= 1;
+            self.comp_retired_stamp[qi] = self.comp_retired_stamp[qi].max(stamp);
+            self.comp_head[qi] = (self.comp_head[qi] + 1) & (COMP_FLIGHT_RING - 1);
+            self.comp_len[qi] -= 1;
         }
-        (self.comp_retired_stamp, false)
+        (self.comp_retired_stamp[qi], false)
     }
 
     /// Returns `(completed_stamp, epilogue_pending)` for the TA + 3D render DM queues.
@@ -312,22 +317,24 @@ impl Tier3CursorGate {
     /// Synchronize cursors and discard aborted in-flight entries after firmware recovery.
     pub(crate) fn reset_after_abort(
         &mut self,
-        raw_comp: u32,
+        raw_comp: [u32; COMP_QUEUES],
         raw_ta: u32,
         raw_fs: u32,
-        comp_retired: u64,
+        comp_retired: [u64; COMP_QUEUES],
         render_retired: u64,
     ) {
-        self.comp_cursor.advance_raw(raw_comp, QUEUE_CAPACITY);
+        for qi in 0..COMP_QUEUES {
+            self.comp_cursor[qi].advance_raw(raw_comp[qi], QUEUE_CAPACITY);
+            self.comp_head[qi] = 0;
+            self.comp_len[qi] = 0;
+            if comp_retired[qi] > self.comp_retired_stamp[qi] {
+                self.comp_retired_stamp[qi] = comp_retired[qi];
+            }
+        }
         self.ta_cursor.advance_raw(raw_ta, QUEUE_CAPACITY);
         self.fs_cursor.advance_raw(raw_fs, QUEUE_CAPACITY);
-        self.comp_head = 0;
-        self.comp_len = 0;
         self.render_head = 0;
         self.render_len = 0;
-        if comp_retired > self.comp_retired_stamp {
-            self.comp_retired_stamp = comp_retired;
-        }
         if render_retired > self.render_retired_stamp {
             self.render_retired_stamp = render_retired;
         }
@@ -336,10 +343,10 @@ impl Tier3CursorGate {
     /// Snapshot of cursor-gate counters for stall diagnostics.
     pub(crate) fn snapshot(&self) -> Tier3CursorSnapshot {
         Tier3CursorSnapshot {
-            comp_last_raw: self.comp_cursor.last_raw,
-            comp_retired_total: self.comp_cursor.retired_total,
-            comp_len: self.comp_len,
-            comp_retired_stamp: self.comp_retired_stamp,
+            comp_last_raw: self.comp_cursor[0].last_raw,
+            comp_retired_total: self.comp_cursor[0].retired_total,
+            comp_len: self.comp_len.iter().sum(),
+            comp_retired_stamp: self.comp_retired_stamp[0],
             ta_last_raw: self.ta_cursor.last_raw,
             ta_retired_total: self.ta_cursor.retired_total,
             fs_last_raw: self.fs_cursor.last_raw,
@@ -383,9 +390,43 @@ pub(crate) fn reset_tier3_tracking(tracking: &mut [u8], cursor: &mut [u8]) {
     cursor[..cur_len].fill(0);
 }
 /// Event slots assigned to the Tier 3 compute / TA / 3D DM queues.
-pub(crate) const COMPUTE_EVENT_SLOT: u32 = 0;
+pub(crate) const COMP_QUEUES: usize = 4;
+pub(crate) const COMP_EVENT_SLOTS: [u32; COMP_QUEUES] = [0, 3, 4, 5];
+pub(crate) const COMPUTE_EVENT_SLOT: u32 = COMP_EVENT_SLOTS[0];
 const TA_EVENT_SLOT: u32 = 1;
 pub(crate) const FS_EVENT_SLOT: u32 = 2;
+
+/// Selects a Tier 3 hardware compute DM queue (`0..COMP_QUEUES`) for `queue_id`.
+/// Preserves sticky affinity while a userspace queue has an in-flight compute fence,
+/// uses queue 0 when idle (single-queue fast path), and spreads concurrent queues
+/// across `1..COMP_QUEUES` picking the least-loaded slot.
+pub(crate) fn tier3_pick_comp_queue(
+    queue_id: u32,
+    sticky_qi: Option<usize>,
+    in_flight: &[usize; COMP_QUEUES],
+) -> usize {
+    if let Some(q) = sticky_qi {
+        return q.min(COMP_QUEUES - 1);
+    }
+    if in_flight[0] == 0 {
+        return 0;
+    }
+    let base = 1 + ((queue_id as usize) % (COMP_QUEUES - 1));
+    let mut best = base;
+    let mut best_in_flight = in_flight[base];
+    for off in 1..(COMP_QUEUES - 1) {
+        let cand = 1 + ((queue_id as usize + off) % (COMP_QUEUES - 1));
+        let inf = in_flight[cand];
+        if inf < best_in_flight {
+            best = cand;
+            best_in_flight = inf;
+            if inf == 0 {
+                break;
+            }
+        }
+    }
+    best
+}
 /// Render group / submission channels (group 0: TA=0, FS=1).
 const RENDER_GROUP: usize = 0;
 const TA_SUBMISSION_RING: usize = 0;
@@ -595,10 +636,9 @@ struct Tier3CompPool {
     tracking: FwObj,
     cursors: FwObj,
     stamps: FwObj,
-    /// Shared GPU-accessible compute preemption buffer in TTB1 (`PTE_GPU_SHARED_RW`).
-    preempt_buf: FwObj,
     state: PoolState,
     preempt1: u64,
+    preempt_bytes: usize,
 }
 
 impl Tier3CompPool {
@@ -617,13 +657,9 @@ impl Tier3CompPool {
                 tracking: pool.alloc_raw_wc(POOL_TRACKING_BYTES, PTE_FW_SHARED_RW, true)?,
                 cursors: pool.alloc_raw_wc(POOL_CURSORS_BYTES, PTE_FW_SHARED_RW, true)?,
                 stamps: pool.alloc_raw_wc(POOL_STAMPS_BYTES, PTE_FW_SHARED_RW, true)?,
-                preempt_buf: pool.alloc_raw_wc(
-                    preempt_sz.max(PAGE_SIZE),
-                    PTE_GPU_FW_SHARED_RW,
-                    true,
-                )?,
                 state: PoolState::new(),
                 preempt1,
+                preempt_bytes: preempt_sz.max(PAGE_SIZE),
             }),
             GFP_KERNEL,
         )?;
@@ -837,7 +873,12 @@ impl Tier3PbBufs {
         let pb = KBox::new(
             Self {
                 pb_info: pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?,
-                page_list: pool.alloc_raw_wc(PB_PAGE_LIST_BYTES, PTE_GPU_FW_SHARED_RW, true)?,
+                page_list: pool.alloc_raw_wc_with(
+                    PB_PAGE_LIST_BYTES,
+                    crate::fw::CachedFamily::Descriptor,
+                    true,
+                    |_| PTE_GPU_FW_CACHED_RW,
+                )?,
                 block_list: pool.alloc_raw_wc(PB_BLOCK_LIST_BYTES, PTE_GPU_FW_SHARED_RW, true)?,
                 block_ctl: pool.alloc_raw_wc(PB_BLOCK_CTL_BYTES, PTE_GPU_FW_SHARED_RW, true)?,
                 counter: pool.alloc_raw_wc(PB_COUNTER_BYTES, PTE_GPU_FW_SHARED_RW, true)?,
@@ -1123,16 +1164,17 @@ impl Tier3RenderState {
 }
 
 struct Tier3SubmitInner {
-    compute_queue: KBox<Tier3DmQueue>,
+    compute_queues: [KBox<Tier3DmQueue>; COMP_QUEUES],
     ta_queue: KBox<Tier3DmQueue>,
     fs_queue: KBox<Tier3DmQueue>,
     comp_pool: KBox<Tier3CompPool>,
     render: KBox<Tier3RenderState>,
     comp_slot_stamp: [u64; v27_2_abi::POOL_SLOTS],
+    comp_slot_qi: [u8; v27_2_abi::POOL_SLOTS],
     comp_slot_vm: [Option<Arc<Vm>>; v27_2_abi::POOL_SLOTS],
     comp_in_flight: usize,
-    mapped_comp_vms: KVec<u64>,
-    last_comp_vm_uid: u64,
+    comp_tx_pending_mask: u8,
+    last_comp_vm_uid: [u64; COMP_QUEUES],
     sequence: u64,
     auto_pm: v27_2_abi::AutoPmState,
 }
@@ -1153,7 +1195,7 @@ struct Tier3BootTables {
 impl Tier3SubmitInner {
     #[inline(never)]
     fn new_boxed(
-        compute_queue: KBox<Tier3DmQueue>,
+        compute_queues: [KBox<Tier3DmQueue>; COMP_QUEUES],
         ta_queue: KBox<Tier3DmQueue>,
         fs_queue: KBox<Tier3DmQueue>,
         pool: &Arc<FwPool>,
@@ -1161,24 +1203,29 @@ impl Tier3SubmitInner {
         preempt1: u64,
         multi_cluster: bool,
         auto_pm: v27_2_abi::AutoPmState,
-    ) -> Result<KBox<Self>> {
+    ) -> Result<(KBox<Self>, usize)> {
         let comp_pool = Tier3CompPool::new(pool, layout, preempt1)?;
+        let comp_preempt_bytes = comp_pool.preempt_bytes;
         let render = Tier3RenderState::new(pool, layout, multi_cluster)?;
         let slot = KBox::<Self>::new_uninit(GFP_KERNEL)?;
-        Ok(slot.write(Self {
-            compute_queue,
-            ta_queue,
-            fs_queue,
-            comp_pool,
-            render,
-            comp_slot_stamp: [0; v27_2_abi::POOL_SLOTS],
-            comp_slot_vm: [const { None }; v27_2_abi::POOL_SLOTS],
-            comp_in_flight: 0,
-            mapped_comp_vms: KVec::new(),
-            last_comp_vm_uid: 0,
-            sequence: 1,
-            auto_pm,
-        }))
+        Ok((
+            slot.write(Self {
+                compute_queues,
+                ta_queue,
+                fs_queue,
+                comp_pool,
+                render,
+                comp_slot_stamp: [0; v27_2_abi::POOL_SLOTS],
+                comp_slot_qi: [0; v27_2_abi::POOL_SLOTS],
+                comp_slot_vm: [const { None }; v27_2_abi::POOL_SLOTS],
+                comp_in_flight: 0,
+                comp_tx_pending_mask: 0,
+                last_comp_vm_uid: [0; COMP_QUEUES],
+                sequence: 1,
+                auto_pm,
+            }),
+            comp_preempt_bytes,
+        ))
     }
 }
 
@@ -1205,19 +1252,20 @@ pub(crate) struct Tier3Runtime {
     compute_state_va: u64,
     tiler_state_va: u64,
     frag_state_va: u64,
-    comp_user_stamp_cpu: usize,
-    comp_real_user_stamp_cpu: usize,
+    comp_user_stamp_cpu: [usize; COMP_QUEUES],
+    comp_real_user_stamp_cpu: [usize; COMP_QUEUES],
     ta_fw_stamp_cpu: usize,
     ta_real_user_stamp_cpu: usize,
     fs_user_stamp_cpu: usize,
     fs_real_user_stamp_cpu: usize,
-    comp_pos_cpu: usize,
+    comp_pos_cpu: [usize; COMP_QUEUES],
     ta_pos_cpu: usize,
     fs_pos_cpu: usize,
-    comp_slot: Arc<StampSlot>,
+    comp_slots: [Arc<StampSlot>; COMP_QUEUES],
     render_slot: Arc<StampSlot>,
+    comp_preempt_bytes: usize,
     #[pin]
-    cursor_gate: SpinLockIrq<Tier3CursorGate>,
+    cursor_gate: SpinLockIrq<KBox<Tier3CursorGate>>,
     #[pin]
     event_ring_lock: SpinLockIrq<()>,
     last_stall_comp: AtomicU64,
@@ -1309,20 +1357,28 @@ impl Tier3Runtime {
         Ok(())
     }
 
-    pub(crate) fn comp_slot(&self) -> Arc<StampSlot> {
-        self.comp_slot.clone()
+    pub(crate) fn comp_slot(&self, qi: usize) -> Arc<StampSlot> {
+        self.comp_slots[qi].clone()
     }
 
     pub(crate) fn render_slot(&self) -> Arc<StampSlot> {
         self.render_slot.clone()
     }
 
-    pub(crate) fn compute_user_stamp_cpu(&self) -> usize {
-        self.comp_user_stamp_cpu
+    pub(crate) fn compute_user_stamp_cpu(&self, qi: usize) -> usize {
+        self.comp_user_stamp_cpu[qi]
     }
 
     pub(crate) fn fs_user_stamp_cpu(&self) -> usize {
         self.fs_user_stamp_cpu
+    }
+
+    pub(crate) fn pick_comp_queue(&self, queue_id: u32, sticky_qi: Option<usize>) -> usize {
+        let mut in_flight = [0usize; COMP_QUEUES];
+        for qi in 0..COMP_QUEUES {
+            in_flight[qi] = self.comp_slots[qi].in_flight();
+        }
+        tier3_pick_comp_queue(queue_id, sticky_qi, &in_flight)
     }
 
     /// Decodes a Tier 3 firmware stamp word (`stamp_seq << 8`) into its `StampSlot` sequence.
@@ -1330,18 +1386,40 @@ impl Tier3Runtime {
         (raw >> 8) as u64
     }
 
-    /// Returns `(completed_stamp, epilogue_pending)` for compute, gated on both
-    /// `compute_queue.positions[0x00]` (`retired_cursor`) and `fw_stamp`. Hardirq-safe.
+    /// Returns `(completed_stamps, any_epilogue_pending)` for all compute DM queues, gated on
+    /// both `positions[0x00]` (`retired_cursor`) and `fw_stamp`. Hardirq-safe.
     ///
     /// Reads `positions[0x00]` and `fw_stamp` inside `cursor_gate.lock()` so concurrent
     /// hardirq and submit/workqueue callers can never feed an older `raw_pos` after a newer
     /// one already advanced `last_raw` (which would wrap `advance_raw()` by `+QUEUE_CAPACITY-1`).
-    pub(crate) fn completed_compute_stamp(&self) -> (u64, bool) {
+    pub(crate) fn completed_compute_stamps(&self) -> ([u64; COMP_QUEUES], bool) {
+        let mut gate = self.cursor_gate.lock();
+        let mut stamps = gate.comp_retired_stamp;
+        let mut any_ep = false;
+        let mut fenced = false;
+        for qi in 0..COMP_QUEUES {
+            if gate.comp_len[qi] == 0 {
+                continue;
+            }
+            if !fenced {
+                shim::dsb_ld();
+                fenced = true;
+            }
+            let raw_pos = rd32_vol(self.comp_pos_cpu[qi] as *mut u8, 0);
+            let fw = Self::decode_tier3_stamp(rd32_vol(self.comp_user_stamp_cpu[qi] as *mut u8, 0));
+            let (st, ep) = gate.completed_compute_q(qi, raw_pos, fw);
+            stamps[qi] = st;
+            any_ep |= ep;
+        }
+        (stamps, any_ep)
+    }
+
+    fn sync_boot_compute_cursor(&self) {
         let mut gate = self.cursor_gate.lock();
         shim::dsb_ld();
-        let raw_pos = rd32_vol(self.comp_pos_cpu as *mut u8, 0);
-        let fw = Self::decode_tier3_stamp(rd32_vol(self.comp_user_stamp_cpu as *mut u8, 0));
-        gate.completed_compute(raw_pos, fw)
+        let raw_pos = rd32_vol(self.comp_pos_cpu[0] as *mut u8, 0);
+        let fw = Self::decode_tier3_stamp(rd32_vol(self.comp_user_stamp_cpu[0] as *mut u8, 0));
+        let _ = gate.completed_compute_q(0, raw_pos, fw);
     }
 
     /// True when the last service pass left compute or render outstanding and that queue
@@ -1358,19 +1436,24 @@ impl Tier3Runtime {
         let now = crate::fence::now_ns();
         let timeout_ns =
             u64::from(crate::module_parameters::hang_timeout_ms.value().max(1)) * 1_000_000;
-        tier3_recheck_due(
-            healthy,
-            comp_out,
-            self.comp_slot.progress_since(),
-            now,
-            timeout_ns,
-        ) || tier3_recheck_due(
-            healthy,
-            render_out,
-            self.render_slot.progress_since(),
-            now,
-            timeout_ns,
-        )
+        let comp_due = comp_out
+            && self.comp_slots.iter().any(|slot| {
+                tier3_recheck_due(
+                    healthy,
+                    slot.in_flight() != 0,
+                    slot.progress_since(),
+                    now,
+                    timeout_ns,
+                )
+            });
+        comp_due
+            || tier3_recheck_due(
+                healthy,
+                render_out,
+                self.render_slot.progress_since(),
+                now,
+                timeout_ns,
+            )
     }
 
     /// Returns `(completed_stamp, epilogue_pending)` for render, gated on both TA and 3D
@@ -1454,7 +1537,7 @@ impl Tier3Runtime {
     /// Logs a one-shot diagnostic snapshot when the hang-detection watchdog sees no
     /// Tier 3 stamp progress past `hang_timeout_ms`. Strictly diagnostic: never retires fences.
     pub(crate) fn log_stall_diagnostics(&self, dev: &kernel::device::Device, timeout_ms: u32) {
-        let comp_ret = self.comp_slot.retired_lockless();
+        let comp_ret: u64 = self.comp_slots.iter().map(|s| s.retired_lockless()).sum();
         let render_ret = self.render_slot.retired_lockless();
         let prev_c = self.last_stall_comp.swap(comp_ret, Ordering::AcqRel);
         let prev_r = self.last_stall_render.swap(render_ret, Ordering::AcqRel);
@@ -1463,16 +1546,16 @@ impl Tier3Runtime {
         }
         let snap = self.cursor_gate.lock().snapshot();
         shim::dsb_ld();
-        let c_fw = rd32_vol(self.comp_user_stamp_cpu as *mut u8, 0);
-        let c_usr = rd32_vol(self.comp_real_user_stamp_cpu as *mut u8, 0);
+        let c_fw = rd32_vol(self.comp_user_stamp_cpu[0] as *mut u8, 0);
+        let c_usr = rd32_vol(self.comp_real_user_stamp_cpu[0] as *mut u8, 0);
         let ta_fw = rd32_vol(self.ta_fw_stamp_cpu as *mut u8, 0);
         let ta_usr = rd32_vol(self.ta_real_user_stamp_cpu as *mut u8, 0);
         let fs_fw = rd32_vol(self.fs_user_stamp_cpu as *mut u8, 0);
         let fs_usr = rd32_vol(self.fs_real_user_stamp_cpu as *mut u8, 0);
         let c_pos = (
-            rd32_vol(self.comp_pos_cpu as *mut u8, 0x00),
-            rd32_vol(self.comp_pos_cpu as *mut u8, 0x30),
-            rd32_vol(self.comp_pos_cpu as *mut u8, 0x40),
+            rd32_vol(self.comp_pos_cpu[0] as *mut u8, 0x00),
+            rd32_vol(self.comp_pos_cpu[0] as *mut u8, 0x30),
+            rd32_vol(self.comp_pos_cpu[0] as *mut u8, 0x40),
         );
         let ta_pos = (
             rd32_vol(self.ta_pos_cpu as *mut u8, 0x00),
@@ -1491,11 +1574,12 @@ impl Tier3Runtime {
         let st_cp = (rd32_vol(st_st.cpu, 0x00), rd32_vol(st_st.cpu, 0x20));
         let tr_cp = (rd32_vol(tr_st.cpu, 0x00), rd32_vol(tr_st.cpu, 0x20));
         let phase = rd32_vol(self.control.cpu, self.layout.recovery_phase);
+        let comp_in_flight: usize = self.comp_slots.iter().map(|s| s.in_flight()).sum();
         dev_warn!(
             dev,
             "Tier 3 stall >{}ms: in_flight=c:{},r:{} comp(fw={:#x},usr={:#x},pos={:?},gate={}/{}/len={}/ret={}) ta(fw={:#x},usr={:#x},pos={:?},gate={}/{}) fs(fw={:#x},usr={:#x},pos={:?},gate={}/{}/len={}/ret={}) rings(ev={:?},st={:?},tr={:?}) phase={} fender={:#x?}\n",
             timeout_ms,
-            self.comp_slot.in_flight(),
+            comp_in_flight,
             self.render_slot.in_flight(),
             c_fw,
             c_usr,
@@ -1530,10 +1614,14 @@ impl Tier3Runtime {
     pub(crate) fn retire_slots_if_ready(&self) -> bool {
         let gpu_ts = shim::timer_counter();
         let mut any = false;
-        if self.comp_slot.in_flight() != 0 {
-            let (hw, _) = self.completed_compute_stamp();
-            if self.comp_slot.retire_hardirq(hw, gpu_ts) != 0 {
-                any = true;
+        if self.comp_slots.iter().any(|s| s.in_flight() != 0) {
+            let (hw, _) = self.completed_compute_stamps();
+            for qi in 0..COMP_QUEUES {
+                if self.comp_slots[qi].in_flight() != 0
+                    && self.comp_slots[qi].retire_hardirq(hw[qi], gpu_ts) != 0
+                {
+                    any = true;
+                }
             }
         }
         if self.render_slot.in_flight() != 0 {
@@ -1570,10 +1658,14 @@ impl Tier3Runtime {
     /// `vm_uid` has completed firmware retirement (`retired_cursor == head` when `vm_uid` was
     /// the last VM on that queue) and been reaped, so `Vm::note_queue_detached` never clears
     /// `TTBAT[asid]` while firmware or `gPM` is still finishing post-render teardown.
-    pub(crate) fn drain_vm(&self, vm_uid: u64, mut retire: impl FnMut(u64, u64) -> u32) -> bool {
+    pub(crate) fn drain_vm(
+        &self,
+        vm_uid: u64,
+        mut retire: impl FnMut([u64; COMP_QUEUES], u64) -> u32,
+    ) -> bool {
         let start = Instant::<Monotonic>::now();
         loop {
-            let (cs, _) = self.completed_compute_stamp();
+            let (cs, _) = self.completed_compute_stamps();
             let (rs, _) = self.completed_render_stamp();
             let _ = retire(cs, rs);
             let done = {
@@ -1583,9 +1675,11 @@ impl Tier3Runtime {
                     .comp_slot_vm
                     .iter()
                     .any(|v| v.as_ref().is_some_and(|vm| vm.uid() == vm_uid));
-                let comp_drained = s.compute_queue.retired_cursor() == s.compute_queue.head;
-                let comp_busy =
-                    tier3_vm_busy(comp_slot_busy, s.last_comp_vm_uid, vm_uid, comp_drained);
+                let comp_busy = comp_slot_busy
+                    || (0..COMP_QUEUES).any(|qi| {
+                        s.last_comp_vm_uid[qi] == vm_uid
+                            && s.compute_queues[qi].retired_cursor() != s.compute_queues[qi].head
+                    });
                 let rend_slot_busy = s.render.slot_state.iter().any(|st| {
                     matches!(st, RenderSlotState::InFlight { _vm, .. } if _vm.uid() == vm_uid)
                 });
@@ -1610,13 +1704,17 @@ impl Tier3Runtime {
     /// Reaps every retired compute/render flight whose stamp has been retired by `StampSlot`
     /// and reclaims unacked tracking slots once firmware unlinks them (`tracking[0x94] == 0`).
     fn reap_retired_locked(&self, s: &mut Tier3SubmitInner) {
-        let comp_retired = self.comp_slot.retired_lockless();
+        let mut comp_retired = [0u64; COMP_QUEUES];
+        for qi in 0..COMP_QUEUES {
+            comp_retired[qi] = self.comp_slots[qi].retired_lockless();
+        }
         let mut busy = s.comp_pool.state.busy_mask();
         while busy != 0 {
             let slot = busy.trailing_zeros() as usize;
             busy &= busy - 1;
             let stamp = s.comp_slot_stamp[slot];
-            if stamp == 0 || comp_retired < stamp {
+            let qi = s.comp_slot_qi[slot] as usize;
+            if stamp == 0 || comp_retired[qi] < stamp {
                 continue;
             }
             s.comp_slot_vm[slot] = None;
@@ -1639,7 +1737,8 @@ impl Tier3Runtime {
             let slot = pending.trailing_zeros() as usize;
             pending &= pending - 1;
             let pending_stamp = s.comp_slot_stamp[slot];
-            if pending_stamp != 0 && comp_retired < pending_stamp {
+            let qi = s.comp_slot_qi[slot] as usize;
+            if pending_stamp != 0 && comp_retired[qi] < pending_stamp {
                 continue;
             }
             let Some(off) = s.comp_pool.state.published_offsets(slot) else {
@@ -1724,8 +1823,12 @@ impl Tier3Runtime {
             .comp_slot_vm
             .iter()
             .any(|v| v.as_ref().is_some_and(|vm| vm.uid() == vm_uid));
-        let comp_drained = s.compute_queue.retired_cursor() == s.compute_queue.head;
-        if tier3_vm_busy(comp_slot_busy, s.last_comp_vm_uid, vm_uid, comp_drained) {
+        if comp_slot_busy
+            || (0..COMP_QUEUES).any(|qi| {
+                s.last_comp_vm_uid[qi] == vm_uid
+                    && s.compute_queues[qi].retired_cursor() != s.compute_queues[qi].head
+            })
+        {
             return false;
         }
         let rend_slot_busy = s.render.slot_state.iter().any(|st| {
@@ -1741,13 +1844,17 @@ impl Tier3Runtime {
     }
 
     pub(crate) fn drain_retired_ts(&self) {
-        self.comp_slot.drain_retired_timestamps();
+        for slot in self.comp_slots.iter() {
+            slot.drain_retired_timestamps();
+        }
         self.render_slot.drain_retired_timestamps();
     }
 
     fn abort_in_flight(&self, err: Error) {
         self.retire_slots_if_ready();
-        self.comp_slot.abort_all(err);
+        for slot in self.comp_slots.iter() {
+            slot.abort_all(err);
+        }
         self.render_slot.abort_all(err);
         {
             let mut s = self.submit.lock();
@@ -1760,6 +1867,7 @@ impl Tier3Runtime {
                 s.comp_pool.state.retire(slot, true);
             }
             s.comp_in_flight = 0;
+            s.comp_tx_pending_mask = 0;
             for bidx in 0..RENDER_PASS_SLOTS {
                 if matches!(s.render.slot_state[bidx], RenderSlotState::InFlight { .. }) {
                     s.render.slot_state[bidx] = RenderSlotState::Free;
@@ -1783,14 +1891,19 @@ impl Tier3Runtime {
         {
             let mut gate = self.cursor_gate.lock();
             shim::dsb_ld();
-            let raw_comp = rd32_vol(self.comp_pos_cpu as *mut u8, 0);
+            let mut raw_comp = [0u32; COMP_QUEUES];
+            let mut comp_ret = [0u64; COMP_QUEUES];
+            for qi in 0..COMP_QUEUES {
+                raw_comp[qi] = rd32_vol(self.comp_pos_cpu[qi] as *mut u8, 0);
+                comp_ret[qi] = self.comp_slots[qi].retired_lockless();
+            }
             let raw_ta = rd32_vol(self.ta_pos_cpu as *mut u8, 0);
             let raw_fs = rd32_vol(self.fs_pos_cpu as *mut u8, 0);
             gate.reset_after_abort(
                 raw_comp,
                 raw_ta,
                 raw_fs,
-                self.comp_slot.retired_lockless(),
+                comp_ret,
                 self.render_slot.retired_lockless(),
             );
         }
@@ -1800,7 +1913,31 @@ impl Tier3Runtime {
     /// Ring any coalesced Tier 3 doorbells (always FS before TA when both are set).
     pub(crate) fn ring_doorbells(&self, mask: u8) -> Result {
         if (mask & TIER3_DB_COMPUTE) != 0 {
-            self.send_doorbell(V27_2_COMPUTE_KICK_PRIO2)?;
+            let need_db = {
+                let mut s = self.submit.lock();
+                let mut sent = false;
+                for qi in 0..COMP_QUEUES {
+                    let bit = 1u8 << qi;
+                    if (s.comp_tx_pending_mask & bit) != 0 {
+                        let first = !s.compute_queues[qi].announced;
+                        self.publish_tx_submission(
+                            V27_2_CHAN_COMPUTE_PRIO2,
+                            2,
+                            s.compute_queues[qi].queue.gpu_va,
+                            s.compute_queues[qi].head as u16,
+                            s.compute_queues[qi].event_slot as u8,
+                            first,
+                        )?;
+                        s.compute_queues[qi].announced = true;
+                        s.comp_tx_pending_mask &= !bit;
+                        sent = true;
+                    }
+                }
+                sent
+            };
+            if need_db {
+                self.send_doorbell(V27_2_COMPUTE_KICK_PRIO2)?;
+            }
         }
         if (mask & TIER3_DB_FS) != 0 {
             self.send_doorbell(FS_DOORBELL)?;
@@ -1948,12 +2085,20 @@ impl Tier3Runtime {
         }
     }
 
-    fn tx_ring_has_space(&self, ring_idx: usize) -> bool {
+    fn tx_ring_free(&self, ring_idx: usize) -> usize {
         let st = &self.channels[2 * ring_idx];
         shim::dsb_ld();
         let prod = rd32_vol(st.cpu, 0x20);
         let cons = rd32_vol(st.cpu, 0x00);
-        prod < V27_2_RING_RECORDS && ((prod + 1) % V27_2_RING_RECORDS) != cons
+        if prod >= V27_2_RING_RECORDS || cons >= V27_2_RING_RECORDS {
+            return 0;
+        }
+        let used = (prod + V27_2_RING_RECORDS - cons) % V27_2_RING_RECORDS;
+        (V27_2_RING_RECORDS - 1 - used) as usize
+    }
+
+    fn tx_ring_has_space(&self, ring_idx: usize) -> bool {
+        self.tx_ring_free(ring_idx) > 0
     }
 
     fn publish_tx_submission(
@@ -2231,14 +2376,40 @@ impl Tier3Runtime {
             has_pwr_controller,
         } = KBox::into_inner(tables);
 
-        let compute_queue = Tier3DmQueue::new(
-            &pool,
-            layout,
-            2,
-            V27_2_CHAN_COMPUTE_PRIO2,
-            2,
-            COMPUTE_EVENT_SLOT,
-        )?;
+        let compute_queues = [
+            Tier3DmQueue::new(
+                &pool,
+                layout,
+                2,
+                V27_2_CHAN_COMPUTE_PRIO2,
+                2,
+                COMP_EVENT_SLOTS[0],
+            )?,
+            Tier3DmQueue::new(
+                &pool,
+                layout,
+                2,
+                V27_2_CHAN_COMPUTE_PRIO2,
+                2,
+                COMP_EVENT_SLOTS[1],
+            )?,
+            Tier3DmQueue::new(
+                &pool,
+                layout,
+                2,
+                V27_2_CHAN_COMPUTE_PRIO2,
+                2,
+                COMP_EVENT_SLOTS[2],
+            )?,
+            Tier3DmQueue::new(
+                &pool,
+                layout,
+                2,
+                V27_2_CHAN_COMPUTE_PRIO2,
+                2,
+                COMP_EVENT_SLOTS[3],
+            )?,
+        ];
         let ta_queue = Tier3DmQueue::new(
             &pool,
             layout,
@@ -2257,27 +2428,46 @@ impl Tier3Runtime {
         )?;
         /* Read `fw_stamp` (written after WAIT_FOR_IDLE in FINISH_COMPUTE/FINISH_FRAGMENT);
          * under depth >= 2, `user_stamp` can lag `fw_stamp` by 1-3 stamps indefinitely. */
-        let comp_user_stamp_cpu = compute_queue.fw_stamp.cpu as usize;
-        let comp_real_user_stamp_cpu = compute_queue.user_stamp.cpu as usize;
+        let mut comp_user_stamp_cpu = [0usize; COMP_QUEUES];
+        let mut comp_real_user_stamp_cpu = [0usize; COMP_QUEUES];
+        let mut comp_pos_cpu = [0usize; COMP_QUEUES];
+        for qi in 0..COMP_QUEUES {
+            comp_user_stamp_cpu[qi] = compute_queues[qi].fw_stamp.cpu as usize;
+            comp_real_user_stamp_cpu[qi] = compute_queues[qi].user_stamp.cpu as usize;
+            comp_pos_cpu[qi] = compute_queues[qi].positions.cpu as usize;
+        }
         let ta_fw_stamp_cpu = ta_queue.fw_stamp.cpu as usize;
         let ta_real_user_stamp_cpu = ta_queue.user_stamp.cpu as usize;
         let fs_user_stamp_cpu = fs_queue.fw_stamp.cpu as usize;
         let fs_real_user_stamp_cpu = fs_queue.user_stamp.cpu as usize;
-        let comp_pos_cpu = compute_queue.positions.cpu as usize;
         let ta_pos_cpu = ta_queue.positions.cpu as usize;
         let fs_pos_cpu = fs_queue.positions.cpu as usize;
-        /* BootJob consumes compute stamp 1 (`0x100`), so user compute stamps start at 2. */
-        let comp_slot = Arc::pin_init(
-            StampSlot::new_with_base(COMPUTE_EVENT_SLOT, 1, core::ptr::null_mut()),
-            GFP_KERNEL,
-        )?;
+        /* BootJob consumes compute stamp 1 (`0x100`) on queue 0; queues 1.. start at 0. */
+        let comp_slots = [
+            Arc::pin_init(
+                StampSlot::new_with_base(COMP_EVENT_SLOTS[0], 1, core::ptr::null_mut()),
+                GFP_KERNEL,
+            )?,
+            Arc::pin_init(
+                StampSlot::new_with_base(COMP_EVENT_SLOTS[1], 0, core::ptr::null_mut()),
+                GFP_KERNEL,
+            )?,
+            Arc::pin_init(
+                StampSlot::new_with_base(COMP_EVENT_SLOTS[2], 0, core::ptr::null_mut()),
+                GFP_KERNEL,
+            )?,
+            Arc::pin_init(
+                StampSlot::new_with_base(COMP_EVENT_SLOTS[3], 0, core::ptr::null_mut()),
+                GFP_KERNEL,
+            )?,
+        ];
         let render_slot = Arc::pin_init(
             StampSlot::new_with_base(FS_EVENT_SLOT, 0, core::ptr::null_mut()),
             GFP_KERNEL,
         )?;
 
-        let submit_inner = Tier3SubmitInner::new_boxed(
-            compute_queue,
+        let (submit_inner, comp_preempt_bytes) = Tier3SubmitInner::new_boxed(
+            compute_queues,
             ta_queue,
             fs_queue,
             &pool,
@@ -2286,6 +2476,7 @@ impl Tier3Runtime {
             topo.num_clusters_total > 1 && soc.clustering.is_some(),
             auto_pm,
         )?;
+        let cursor_gate_box = Tier3CursorGate::new_boxed(1, 0)?;
 
         shim::dsb_sy();
 
@@ -2320,9 +2511,10 @@ impl Tier3Runtime {
                 comp_pos_cpu,
                 ta_pos_cpu,
                 fs_pos_cpu,
-                comp_slot,
+                comp_slots,
                 render_slot,
-                cursor_gate <- new_spinlock_irq!(Tier3CursorGate::new(1, 0)),
+                comp_preempt_bytes,
+                cursor_gate <- new_spinlock_irq!(cursor_gate_box),
                 event_ring_lock <- new_spinlock_irq!(()),
                 last_stall_comp: AtomicU64::new(u64::MAX),
                 last_stall_render: AtomicU64::new(u64::MAX),
@@ -2375,10 +2567,10 @@ impl Tier3Runtime {
         let (boot_slot, boot_stamp, boot_trk_cpu, boot_cur_cpu) = rt.submit_boot_job()?;
         rt.wait_cond(3000, crashed, || {
             let s = rt.submit.lock();
-            s.compute_queue.read_user_stamp() >= boot_stamp
-                && s.compute_queue.retired_cursor() == s.compute_queue.head
+            s.compute_queues[0].read_user_stamp() >= boot_stamp
+                && s.compute_queues[0].retired_cursor() == s.compute_queues[0].head
         })?;
-        let _ = rt.completed_compute_stamp();
+        rt.sync_boot_compute_cursor();
         let _ = rt.wait_cond(200, crashed, || {
             shim::dsb_ld();
             rd32_vol(boot_trk_cpu, 0x0c) != 0
@@ -2424,7 +2616,7 @@ impl Tier3Runtime {
         let mut s = self.submit.lock();
         let off = s.comp_pool.state.allocate().ok_or(EBUSY)?;
         let slot = off.slot;
-        let stamp_val = s.compute_queue.next_stamp();
+        let stamp_val = s.compute_queues[0].next_stamp();
         let cdm = TIER3_BOOT_CLIENT_LOW_VA + s.comp_pool.preempt1 + 0x2000;
         // SAFETY: `off.tracking` and `off.cursor` lie within `tracking` / `cursors` allocations.
         let trk_cpu = unsafe { s.comp_pool.tracking.cpu.add(off.tracking) };
@@ -2450,10 +2642,10 @@ impl Tier3Runtime {
             stream_va,
             tracking: tracking_va,
             timestamps: timestamps_va,
-            queue: s.compute_queue.queue.gpu_va,
-            slot: s.compute_queue.event_slot,
-            stamp: s.compute_queue.user_stamp.gpu_va,
-            fw_stamp: s.compute_queue.fw_stamp.gpu_va,
+            queue: s.compute_queues[0].queue.gpu_va,
+            slot: s.compute_queues[0].event_slot,
+            stamp: s.compute_queues[0].user_stamp.gpu_va,
+            fw_stamp: s.compute_queues[0].fw_stamp.gpu_va,
             compute_state: self.compute_state_va,
             stamp_value: stamp_val,
             context: 0,
@@ -2480,27 +2672,29 @@ impl Tier3Runtime {
         }
         shim::dsb_sy();
 
-        let first = !s.compute_queue.announced;
-        let (head, _) = s.compute_queue.push_command(cmd_va)?;
+        let first = !s.compute_queues[0].announced;
+        let (head, _) = s.compute_queues[0].push_command(cmd_va)?;
         s.comp_pool.state.publish(slot);
         s.comp_slot_stamp[slot] = u64::from(stamp_val >> 8);
+        s.comp_slot_qi[slot] = 0;
         self.publish_tx_submission(
             V27_2_CHAN_COMPUTE_PRIO2,
             2,
-            s.compute_queue.queue.gpu_va,
+            s.compute_queues[0].queue.gpu_va,
             head as u16,
-            s.compute_queue.event_slot as u8,
+            s.compute_queues[0].event_slot as u8,
             first,
         )?;
-        s.compute_queue.announced = true;
+        s.compute_queues[0].announced = true;
         self.send_doorbell(V27_2_COMPUTE_KICK_PRIO2)?;
         Ok((slot, stamp_val, trk_cpu, cur_cpu))
     }
 
     /// Submit one decoded UAPI compute command asynchronously on Tier 3 firmware 27.2.
-    /// Signals the returned `Fence` via `comp_slot` from the firmware event IRQ.
+    /// Signals the returned `Fence` via `comp_slots[qi]` from the firmware event IRQ.
     pub(crate) fn submit_compute(
         &self,
+        qi: usize,
         vm: &Arc<Vm>,
         usc_exec_base: u64,
         decoded: &DecodedCmd,
@@ -2510,51 +2704,41 @@ impl Tier3Runtime {
         if !self.healthy.load(Ordering::Acquire) {
             return Err(ENODEV);
         }
-        let mut prep = self.comp_slot.prepare_with_flags(true, GFP_KERNEL)?;
+        let mut prep = self.comp_slots[qi].prepare_with_flags(true, GFP_KERNEL)?;
         self.drain_retired_ts();
 
         let vm_asid = vm.asid();
         let vm_uid = vm.uid();
         let c = &decoded.compute;
+        vm.ensure_tier3_comp_preempt(
+            TIER3_COMP_PREEMPT_LOWER_BASE,
+            self.comp_preempt_bytes * COMP_QUEUES,
+        )?;
         let mut s = self.submit.lock();
         self.reap_retired_locked(&mut s);
 
-        if tier3_vm_switch_blocked(
-            s.last_comp_vm_uid,
-            vm_uid,
-            s.comp_in_flight,
-            s.compute_queue.retired_cursor() == s.compute_queue.head,
-        ) {
-            return Ok(self
-                .comp_slot
-                .latest_pending()
-                .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
-        }
-        if !self.tx_ring_has_space(V27_2_CHAN_COMPUTE_PRIO2)
-            || !s.compute_queue.can_push(1)
-            || self.comp_slot.in_flight() >= v27_2_abi::POOL_SLOTS
+        let bit = 1u8 << qi;
+        let need_tx = (s.comp_tx_pending_mask | bit).count_ones() as usize;
+        let total_comp_in_flight: usize = self.comp_slots.iter().map(|sl| sl.in_flight()).sum();
+        if (((s.comp_tx_pending_mask & bit) == 0)
+            && self.tx_ring_free(V27_2_CHAN_COMPUTE_PRIO2) < need_tx)
+            || !s.compute_queues[qi].can_push(1)
+            || total_comp_in_flight >= v27_2_abi::POOL_SLOTS
         {
-            return Ok(self
-                .comp_slot
+            let wait_f = self.comp_slots[qi]
                 .oldest_pending()
-                .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
-        }
-        if !s.mapped_comp_vms.iter().any(|&u| u == vm_uid) {
-            vm.map_internal_pages(
-                TIER3_COMP_PREEMPT_LOWER_BASE,
-                &s.comp_pool.preempt_buf.pages,
-            )?;
-            if s.mapped_comp_vms.len() >= 128 {
-                let _ = s.mapped_comp_vms.remove(0);
-            }
-            s.mapped_comp_vms.push(vm_uid, GFP_KERNEL)?;
+                .or_else(|| self.comp_slots.iter().find_map(|sl| sl.oldest_pending()));
+            return Ok(wait_f.map_or(Tier3Submit::Retry, Tier3Submit::Wait));
         }
         let off = loop {
             let Some(cand) = s.comp_pool.state.allocate() else {
-                if let Some(f) = self.comp_slot.oldest_pending() {
+                let wait_f = self.comp_slots[qi]
+                    .oldest_pending()
+                    .or_else(|| self.comp_slots.iter().find_map(|sl| sl.oldest_pending()));
+                if let Some(f) = wait_f {
                     return Ok(Tier3Submit::Wait(f));
                 }
-                if s.compute_queue.announced {
+                if s.compute_queues.iter().any(|q| q.announced) {
                     let _ = self.send_doorbell(V27_2_COMPUTE_KICK_PRIO2);
                 }
                 return Ok(Tier3Submit::Retry);
@@ -2583,13 +2767,7 @@ impl Tier3Runtime {
             }
             break cand;
         };
-        if s.last_comp_vm_uid != vm_uid {
-            if s.last_comp_vm_uid != 0 {
-                slice_mut(&s.comp_pool.preempt_buf).fill(0);
-                shim::dsb_sy();
-            }
-            s.last_comp_vm_uid = vm_uid;
-        }
+        s.last_comp_vm_uid[qi] = vm_uid;
 
         let slot = off.slot;
         let seq = s.sequence;
@@ -2612,7 +2790,7 @@ impl Tier3Runtime {
             &mut slice_mut(&s.comp_pool.cursors)[off.cursor..off.cursor + v27_2_abi::CURSOR_STRIDE],
         );
 
-        let (fence, stamp_val) = match self.comp_slot.push_full(
+        let (fence, stamp_val) = match self.comp_slots[qi].push_full(
             &mut prep,
             ts_node.take(),
             FwTimes::Tier3Compute(ts_cpu.cast_const()),
@@ -2630,10 +2808,10 @@ impl Tier3Runtime {
             stream_va,
             tracking: tracking_va,
             timestamps: timestamps_va,
-            queue: s.compute_queue.queue.gpu_va,
-            slot: s.compute_queue.event_slot,
-            stamp: s.compute_queue.user_stamp.gpu_va,
-            fw_stamp: s.compute_queue.fw_stamp.gpu_va,
+            queue: s.compute_queues[qi].queue.gpu_va,
+            slot: s.compute_queues[qi].event_slot,
+            stamp: s.compute_queues[qi].user_stamp.gpu_va,
+            fw_stamp: s.compute_queues[qi].fw_stamp.gpu_va,
             compute_state: self.compute_state_va,
             stamp_value: wire_stamp,
             context: vm_asid,
@@ -2641,7 +2819,7 @@ impl Tier3Runtime {
             cdm_base: c.cdm_ctrl_stream_base,
             cdm_end: c.cdm_ctrl_stream_end,
             usc_base: usc_exec_base,
-            preempt: TIER3_COMP_PREEMPT_LOWER_BASE,
+            preempt: TIER3_COMP_PREEMPT_LOWER_BASE + (qi * self.comp_preempt_bytes) as u64,
             preempt1: s.comp_pool.preempt1,
             /* The firmware writes no user memory: StampSlot publishes user timestamps on IRQ. */
             user_timestamps: [0; 2],
@@ -2656,42 +2834,27 @@ impl Tier3Runtime {
         let stream_slice = &mut slice_mut(&s.comp_pool.streams)
             [off.stream..off.stream + v27_2_abi::STREAM_STRIDE];
         if !v27_2_abi::encode_compute(&self.layout.compute, cmd_slice, stream_slice, &cmd) {
-            self.comp_slot.rollback(stamp_val, EINVAL);
+            self.comp_slots[qi].rollback(stamp_val, EINVAL);
             s.comp_pool.state.cancel(slot);
             return Err(EINVAL);
         }
         shim::dsb_sy();
 
-        let first = !s.compute_queue.announced;
-        let (head, comp_ord) = match s.compute_queue.push_command(cmd_va) {
+        let (_head, comp_ord) = match s.compute_queues[qi].push_command(cmd_va) {
             Ok(h) => h,
             Err(e) => {
-                self.comp_slot.rollback(stamp_val, e);
+                self.comp_slots[qi].rollback(stamp_val, e);
                 s.comp_pool.state.cancel(slot);
                 return Err(e);
             }
         };
-        self.cursor_gate.lock().push_compute(stamp_val, comp_ord);
-        if let Err(e) = self.publish_tx_submission(
-            V27_2_CHAN_COMPUTE_PRIO2,
-            2,
-            s.compute_queue.queue.gpu_va,
-            head as u16,
-            s.compute_queue.event_slot as u8,
-            first,
-        ) {
-            self.cursor_gate.lock().pop_back_compute();
-            self.comp_slot.rollback(stamp_val, e);
-            s.comp_pool.state.publish(slot);
-            s.comp_slot_stamp[slot] = stamp_val;
-            s.comp_pool.state.retire(slot, true);
-            return Err(e);
-        }
+        self.cursor_gate.lock().push_compute(qi, stamp_val, comp_ord);
         s.comp_pool.state.publish(slot);
         s.comp_slot_stamp[slot] = stamp_val;
+        s.comp_slot_qi[slot] = qi as u8;
         s.comp_slot_vm[slot] = Some(vm.clone());
         s.comp_in_flight += 1;
-        s.compute_queue.announced = true;
+        s.comp_tx_pending_mask |= bit;
         *pending_db |= TIER3_DB_COMPUTE;
         Ok(Tier3Submit::Submitted(fence))
     }
@@ -3351,7 +3514,10 @@ impl Tier3Runtime {
     /// `event_ring_lock` (always dropped before sleeping calls) and routes every slot
     /// retirement through `retire(comp_stamp, render_stamp)` so `Firmware` updates feed,
     /// `active_slots`, PMP busy state, and `progress_notify()`.
-    pub(crate) fn service_events(&self, mut retire: impl FnMut(u64, u64) -> u32) -> bool {
+    pub(crate) fn service_events(
+        &self,
+        mut retire: impl FnMut([u64; COMP_QUEUES], u64) -> u32,
+    ) -> bool {
         let _ev_guard = self.event_lock.lock();
         let st = &self.channels[2 * V27_2_CHAN_EVENT];
         let ring = &self.channels[2 * V27_2_CHAN_EVENT + 1];
@@ -3425,12 +3591,16 @@ impl Tier3Runtime {
                             blocked = true;
                             break;
                         }
+                        let comp_qi = COMP_EVENT_SLOTS
+                            .iter()
+                            .position(|&es| es == event_slot)
+                            .unwrap_or(0);
                         let queue_va = {
                             let s = self.submit.lock();
                             match pipe_type {
                                 0 => s.ta_queue.queue.gpu_va,
                                 1 => s.fs_queue.queue.gpu_va,
-                                2 => s.compute_queue.queue.gpu_va,
+                                2 => s.compute_queues[comp_qi].queue.gpu_va,
                                 _ => 0,
                             }
                         };
@@ -3459,8 +3629,9 @@ impl Tier3Runtime {
                                     shim::dsb_ld();
                                     let phase =
                                         rd32_vol(self.control.cpu, self.layout.recovery_phase);
-                                    let c_ret = rd32_vol(self.comp_pos_cpu as *mut u8, 0);
-                                    let c_head = rd32_vol(self.comp_pos_cpu as *mut u8, 0x40);
+                                    let c_ret = rd32_vol(self.comp_pos_cpu[comp_qi] as *mut u8, 0);
+                                    let c_head =
+                                        rd32_vol(self.comp_pos_cpu[comp_qi] as *mut u8, 0x40);
                                     let ta_ret = rd32_vol(self.ta_pos_cpu as *mut u8, 0);
                                     let ta_head = rd32_vol(self.ta_pos_cpu as *mut u8, 0x40);
                                     let fs_ret = rd32_vol(self.fs_pos_cpu as *mut u8, 0);
@@ -3490,7 +3661,7 @@ impl Tier3Runtime {
                         let err = if error_type == 1 { ETIMEDOUT } else { EIO };
                         let stamp_val = u64::from(event_value >> 8);
                         if pipe_type == 2 {
-                            let _ = self.comp_slot.mark_entry_failed(stamp_val, err);
+                            let _ = self.comp_slots[comp_qi].mark_entry_failed(stamp_val, err);
                         } else if pipe_type <= 1 {
                             let _ = self.render_slot.mark_entry_failed(stamp_val, err);
                         }
@@ -3516,8 +3687,8 @@ impl Tier3Runtime {
                             let (finfo, faddr) = self.read_fault_regs();
                             shim::dsb_ld();
                             let phase = rd32_vol(self.control.cpu, self.layout.recovery_phase);
-                            let c_ret = rd32_vol(self.comp_pos_cpu as *mut u8, 0);
-                            let c_head = rd32_vol(self.comp_pos_cpu as *mut u8, 0x40);
+                            let c_ret = rd32_vol(self.comp_pos_cpu[0] as *mut u8, 0);
+                            let c_head = rd32_vol(self.comp_pos_cpu[0] as *mut u8, 0x40);
                             let ta_ret = rd32_vol(self.ta_pos_cpu as *mut u8, 0);
                             let ta_head = rd32_vol(self.ta_pos_cpu as *mut u8, 0x40);
                             let fs_ret = rd32_vol(self.fs_pos_cpu as *mut u8, 0);
@@ -3572,7 +3743,7 @@ impl Tier3Runtime {
         // the retired cursor alone does not generate another notification.
         let mut delivered = None;
         let mut sample = || {
-            let (cs, comp_pending) = self.completed_compute_stamp();
+            let (cs, comp_pending) = self.completed_compute_stamps();
             let (rs, render_pending) = self.completed_render_stamp();
             if delivered != Some((cs, rs)) {
                 // An IRQ may have retired these stamps already. Its count
@@ -3630,7 +3801,8 @@ impl Tier3Runtime {
             slot.progress_since()
                 .is_some_and(|since| now.saturating_sub(since) < timeout_ns)
         };
-        (comp_pending && recent(&self.comp_slot)) || (render_pending && recent(&self.render_slot))
+        (comp_pending && self.comp_slots.iter().any(|s| recent(s)))
+            || (render_pending && recent(&self.render_slot))
     }
 
     fn read_recovery_gen(&self) -> u64 {
@@ -3645,7 +3817,9 @@ impl Tier3Runtime {
         let drained = |pos_cpu: usize| {
             rd32_vol(pos_cpu as *mut u8, 0x00) == rd32_vol(pos_cpu as *mut u8, 0x40)
         };
-        drained(self.comp_pos_cpu) && drained(self.ta_pos_cpu) && drained(self.fs_pos_cpu)
+        self.comp_pos_cpu.iter().all(|&p| drained(p))
+            && drained(self.ta_pos_cpu)
+            && drained(self.fs_pos_cpu)
     }
 
     fn answer_recovery_if_open(&self, wait_for_phase1: bool) {
@@ -3804,7 +3978,8 @@ impl Tier3Runtime {
         }
         self.wait_cond(2000, crashed, || {
             self.retire_slots_if_ready();
-            self.comp_slot.in_flight() == 0 && self.render_slot.in_flight() == 0
+            self.comp_slots.iter().all(|s| s.in_flight() == 0)
+                && self.render_slot.in_flight() == 0
                 && self.all_dm_queues_drained()
         })?;
         let mut submit = self.submit.lock();

@@ -12414,25 +12414,25 @@ mod tests {
 
     #[test]
     fn test_tier3_compute_partial_wakeup_recheck() {
-        let mut g = v27_2_rt::Tier3CursorGate::new(1, 0);
+        let mut g = ok!(v27_2_rt::Tier3CursorGate::new_boxed(1, 0));
         checks!(!g.compute_outstanding());
         // Two commands in one submission: stamps 2 and 3, cursor ordinals 2 and 3.
-        g.push_compute(2, 2);
-        g.push_compute(3, 3);
+        g.push_compute(0, 2, 2);
+        g.push_compute(0, 3, 3);
         checks!(g.compute_outstanding());
         // The only wakeup sees the first command retired and the second stamp absent.
         // Nothing is pending an epilogue, so only the outstanding flight asks for a recheck.
-        eqs!(g.completed_compute(2, 2) => (2, false));
+        eqs!(g.completed_compute_q(0, 2, 2) => (2, false));
         checks!(g.compute_outstanding());
         // The stamp arrives without a notification, then the cursor.
-        eqs!(g.completed_compute(2, 3) => (2, true));
+        eqs!(g.completed_compute_q(0, 2, 3) => (2, true));
         checks!(g.compute_outstanding());
-        eqs!(g.completed_compute(3, 3) => (3, false));
+        eqs!(g.completed_compute_q(0, 3, 3) => (3, false));
         checks!(!g.compute_outstanding());
         // A later batch that retires in one pass leaves nothing to recheck.
-        g.push_compute(4, 4);
-        g.push_compute(5, 5);
-        eqs!(g.completed_compute(5, 5) => (5, false));
+        g.push_compute(0, 4, 4);
+        g.push_compute(0, 5, 5);
+        eqs!(g.completed_compute_q(0, 5, 5) => (5, false));
         checks!(!g.compute_outstanding());
 
         // Pipelined render passes share FS_EVENT_SLOT too: a partial wakeup
@@ -13061,7 +13061,7 @@ mod tests {
          * bits 50 & 63 clear. */
         let mut ranges: [(u64, u64); 1 + 6 * v27_2_rt::RENDER_PASS_SLOTS] =
             [(0, 0); 1 + 6 * v27_2_rt::RENDER_PASS_SLOTS];
-        ranges[0] = (v27_2_rt::TIER3_COMP_PREEMPT_LOWER_BASE, 0x10_0000);
+        ranges[0] = (v27_2_rt::TIER3_COMP_PREEMPT_LOWER_BASE, 0x20_0000);
         for s in 0..v27_2_rt::RENDER_PASS_SLOTS {
             let off = (s as u64) * v27_2_rt::TIER3_RENDER_SLOT_STRIDE;
             ranges[1 + 6 * s] = (v27_2_rt::TIER3_RENDER_SCENE_SCRATCH_VA + off, 0x20_0000);
@@ -13219,14 +13219,18 @@ mod tests {
 
     #[test]
     fn test_tier3_cursor_gate() {
-        let mut g = v27_2_rt::Tier3CursorGate::new(1, 0);
-        // BootJob retired cursor 1; first user compute is stamp 2, ordinal 2.
-        eqs!(g.completed_compute(1, 1) => (1, false));
-        g.push_compute(2, 2);
+        let mut g = ok!(v27_2_rt::Tier3CursorGate::new_boxed(1, 0));
+        // BootJob retired cursor 1 on queue 0; first user compute is stamp 2, ordinal 2.
+        eqs!(g.completed_compute_q(0, 1, 1) => (1, false));
+        g.push_compute(0, 2, 2);
+        // Independent queue 1 starts at stamp 0 and retires independently of queue 0.
+        g.push_compute(1, 1, 1);
+        eqs!(g.completed_compute_q(1, 0, 1) => (0, true));
+        eqs!(g.completed_compute_q(1, 1, 1) => (1, false));
         // fw_stamp advances BEFORE positions[0x00]: do NOT retire yet, flag epilogue pending.
-        eqs!(g.completed_compute(1, 2) => (1, true));
+        eqs!(g.completed_compute_q(0, 1, 2) => (1, true));
         // Once firmware advances positions[0x00] to 2, compute retires cleanly.
-        eqs!(g.completed_compute(2, 2) => (2, false));
+        eqs!(g.completed_compute_q(0, 2, 2) => (2, false));
 
         // Render flight 1: TA pushed 2 (INITBUF + TA), FS pushed 2 (BARRIER + FS).
         g.push_render(1, 2, 2);
@@ -13242,15 +13246,15 @@ mod tests {
 
         // Wrap-around across QUEUE_CAPACITY (0x500): advance to 0x4ff then wrap to 1.
         let cap = v27_2_rt::QUEUE_CAPACITY;
-        eqs!(g.completed_compute(cap - 1, 2) => (2, false));
-        g.push_compute(3, u64::from(cap) + 1);
-        eqs!(g.completed_compute(cap - 1, 3) => (2, true));
-        eqs!(g.completed_compute(0, 3) => (2, true));
-        eqs!(g.completed_compute(1, 3) => (3, false));
+        eqs!(g.completed_compute_q(0, cap - 1, 2) => (2, false));
+        g.push_compute(0, 3, u64::from(cap) + 1);
+        eqs!(g.completed_compute_q(0, cap - 1, 3) => (2, true));
+        eqs!(g.completed_compute_q(0, 0, 3) => (2, true));
+        eqs!(g.completed_compute_q(0, 1, 3) => (3, false));
 
         // Recovery abort clears in-flight rings and preserves monotonic retired stamps.
         g.push_render(3, 4, 6);
-        g.reset_after_abort(1, 4, 6, 3, 3);
+        g.reset_after_abort([1, 1, 0, 0], 4, 6, [3, 1, 0, 0], 3);
         eqs!(g.completed_render(4, 6, 3) => (3, false));
         g.push_render(4, 5, 8);
         eqs!(g.completed_render(4, 6, 4) => (3, true));
@@ -13260,13 +13264,13 @@ mod tests {
     #[test]
     fn test_tier3_stamp_wrap() {
         let wrap = 1u64 << 24;
-        let mut g = v27_2_rt::Tier3CursorGate::new(wrap - 2, wrap - 1);
+        let mut g = ok!(v27_2_rt::Tier3CursorGate::new_boxed(wrap - 2, wrap - 1));
 
         // A single wrapped firmware update covers both sides of the boundary.
-        g.push_compute(wrap - 1, 1);
-        g.push_compute(wrap, 2);
-        eqs!(g.completed_compute(1, 0) => (wrap - 1, true));
-        eqs!(g.completed_compute(2, 0) => (wrap, false));
+        g.push_compute(0, wrap - 1, 1);
+        g.push_compute(0, wrap, 2);
+        eqs!(g.completed_compute_q(0, 1, 0) => (wrap - 1, true));
+        eqs!(g.completed_compute_q(0, 2, 0) => (wrap, false));
 
         // A stale pre-wrap stamp cannot release a new flight, even with both
         // cursors ready. A later stamp still has to wait for the 3D cursor.
@@ -13275,6 +13279,24 @@ mod tests {
         eqs!(g.completed_render(1, 2, wrap - 1) => (wrap - 1, false));
         eqs!(g.completed_render(2, 2, 1) => (wrap, true));
         eqs!(g.completed_render(2, 4, 1) => (wrap + 1, false));
+    }
+
+    #[test]
+    fn test_tier3_comp_queue_selection() {
+        // Sticky queue affinity preserves strict per-queue FIFO ordering while in flight.
+        eqs!(
+            v27_2_rt::tier3_pick_comp_queue(1, Some(2), &[0, 0, 4, 0]) => 2,
+            v27_2_rt::tier3_pick_comp_queue(7, Some(99), &[0, 0, 0, 0]) => v27_2_rt::COMP_QUEUES - 1
+        );
+        // Idle queue 0 is always picked first for single-queue locality.
+        eqs!(v27_2_rt::tier3_pick_comp_queue(5, None, &[0, 0, 0, 0]) => 0);
+        // When queue 0 is busy, concurrent queues spread to the least-loaded queue in 1..4.
+        eqs!(
+            v27_2_rt::tier3_pick_comp_queue(0, None, &[1, 0, 0, 0]) => 1,
+            v27_2_rt::tier3_pick_comp_queue(1, None, &[1, 0, 0, 0]) => 2,
+            v27_2_rt::tier3_pick_comp_queue(2, None, &[1, 0, 0, 0]) => 3,
+            v27_2_rt::tier3_pick_comp_queue(0, None, &[2, 3, 1, 2]) => 2
+        );
     }
 
     #[test]
@@ -13393,6 +13415,11 @@ mod tests {
         assert_ne!(priv_pte, shared_pte);
         eqs!((priv_pte >> 2) & 0x7 => 0);
         eqs!((shared_pte >> 2) & 0x7 => 2);
+        /* Tier 3 GPU+FW cached page_list and ASID-scoped tpc_buf PTEs use attr index 0. */
+        eqs!((uat::PTE_GPU_FW_CACHED_RW >> 2) & 0x7 => 0);
+        eqs!((uat::PTE_GPU_FW_USER_RW >> 2) & 0x7 => 0);
+        eqs!(uat::PTE_GPU_FW_USER_RW & uat::PTE_NG => uat::PTE_NG);
+        eqs!(uat::PTE_GPU_FW_CACHED_RW & uat::PTE_NG => 0);
     }
 
     #[test]

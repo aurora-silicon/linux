@@ -2803,7 +2803,7 @@ unsafe extern "C" fn tier3_recheck_timer_cb(ctx: *mut c_void) -> u64 {
     let state = {
         let guard = fw.tier3.lock();
         guard.as_ref().map(|rt| {
-            let (cs, c_ep) = rt.completed_compute_stamp();
+            let (cs, c_ep) = rt.completed_compute_stamps();
             let (rs, r_ep) = rt.completed_render_stamp();
             let due = rt.recheck_due();
             (cs, c_ep, rs, r_ep, due)
@@ -5583,14 +5583,16 @@ impl Firmware {
             &self.shmem_ready,
             &self.crashed,
         )?;
-        self.register_slot(
-            crate::v27_2_rt::COMPUTE_EVENT_SLOT,
-            rt.comp_slot(),
-            rt.compute_user_stamp_cpu(),
-            0,
-            u32::MAX,
-            None,
-        );
+        for qi in 0..crate::v27_2_rt::COMP_QUEUES {
+            self.register_slot(
+                crate::v27_2_rt::COMP_EVENT_SLOTS[qi],
+                rt.comp_slot(qi),
+                rt.compute_user_stamp_cpu(qi),
+                0,
+                u32::MAX,
+                None,
+            );
+        }
         self.register_slot(
             crate::v27_2_rt::FS_EVENT_SLOT,
             rt.render_slot(),
@@ -5605,6 +5607,8 @@ impl Firmware {
 
     pub(crate) fn submit_tier3_compute(
         &self,
+        queue_id: u32,
+        sticky_qi: &mut Option<usize>,
         vm: &Arc<crate::vm::Vm>,
         usc_exec_base: u64,
         decoded: &crate::ring::DecodedCmd,
@@ -5613,15 +5617,18 @@ impl Firmware {
     ) -> Result<crate::v27_2_rt::Tier3Submit> {
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
         let _ = self.retire_tier3_slots_hardirq(&rt);
+        let qi = rt.pick_comp_queue(queue_id, *sticky_qi);
+        let ev = crate::v27_2_rt::COMP_EVENT_SLOTS[qi];
         /* Mark the event slot and PMP memory-floor busy before publishing so a fast
          * IRQ can neither miss active_slots nor race ahead of the busy edge. */
-        self.note_slot_active(crate::v27_2_rt::COMPUTE_EVENT_SLOT);
+        self.note_slot_active(ev);
         self.note_pmp_gpu_busy();
-        let res = rt.submit_compute(vm, usc_exec_base, decoded, ts_node, pending_db);
+        let res = rt.submit_compute(qi, vm, usc_exec_base, decoded, ts_node, pending_db);
         if matches!(res, Ok(crate::v27_2_rt::Tier3Submit::Submitted(_))) {
-            self.note_slot_active(crate::v27_2_rt::COMPUTE_EVENT_SLOT);
+            *sticky_qi = Some(qi);
+            self.note_slot_active(ev);
         } else {
-            self.clear_slot_if_idle(crate::v27_2_rt::COMPUTE_EVENT_SLOT, &rt.comp_slot());
+            self.clear_slot_if_idle(ev, &rt.comp_slot(qi));
             self.maybe_clear_pmp_gpu_busy();
         }
         res
@@ -6239,7 +6246,7 @@ impl Firmware {
                 let guard = self.tier3.lock();
                 guard.as_ref().map(|rt| {
                     let (saw_notif, needs_work) = rt.drain_event_notifications_hardirq();
-                    let (cs, c_ep) = rt.completed_compute_stamp();
+                    let (cs, c_ep) = rt.completed_compute_stamps();
                     let (rs, r_ep) = rt.completed_render_stamp();
                     (saw_notif, needs_work, cs, c_ep, rs, r_ep)
                 })
@@ -7399,10 +7406,24 @@ impl Firmware {
         }
     }
 
-    fn retire_tier3_slots_values(&self, cs: u64, rs: u64) -> u32 {
+    fn retire_tier3_slots_values(
+        &self,
+        cs: [u64; crate::v27_2_rt::COMP_QUEUES],
+        rs: u64,
+    ) -> u32 {
         let gpu_ts = shim::timer_counter();
-        let rc = self.retire_tier3_slot_hardirq(crate::v27_2_rt::COMPUTE_EVENT_SLOT, cs, gpu_ts);
-        let rr = self.retire_tier3_slot_hardirq(crate::v27_2_rt::FS_EVENT_SLOT, rs, gpu_ts);
+        let mut rc = 0u32;
+        for qi in 0..crate::v27_2_rt::COMP_QUEUES {
+            let ev = crate::v27_2_rt::COMP_EVENT_SLOTS[qi];
+            if self.active_slots.is_set(ev) {
+                rc = rc.saturating_add(self.retire_tier3_slot_hardirq(ev, cs[qi], gpu_ts));
+            }
+        }
+        let rr = if self.active_slots.is_set(crate::v27_2_rt::FS_EVENT_SLOT) {
+            self.retire_tier3_slot_hardirq(crate::v27_2_rt::FS_EVENT_SLOT, rs, gpu_ts)
+        } else {
+            0
+        };
         let total = rc.saturating_add(rr);
         if total != 0 {
             self.progress.notify();
@@ -7411,7 +7432,7 @@ impl Firmware {
     }
 
     fn retire_tier3_slots_hardirq(&self, rt: &crate::v27_2_rt::Tier3Runtime) -> u32 {
-        let (cs, _) = rt.completed_compute_stamp();
+        let (cs, _) = rt.completed_compute_stamps();
         let (rs, _) = rt.completed_render_stamp();
         self.retire_tier3_slots_values(cs, rs)
     }
@@ -11101,10 +11122,19 @@ impl Firmware {
         let timeout_ns = u64::from(timeout_ms) * 1_000_000;
         let mut next: Option<u64> = None;
         let mut stalled = false;
-        for slot in [rt.comp_slot(), rt.render_slot()] {
+        for qi in 0..crate::v27_2_rt::COMP_QUEUES {
+            let slot = rt.comp_slot(qi);
             let Some(since) = slot.progress_since() else {
                 continue;
             };
+            let deadline = since.saturating_add(timeout_ns);
+            if now > deadline {
+                stalled = true;
+            } else {
+                next = Some(next.map_or(deadline, |n| n.min(deadline)));
+            }
+        }
+        if let Some(since) = rt.render_slot().progress_since() {
             let deadline = since.saturating_add(timeout_ns);
             if now > deadline {
                 stalled = true;
