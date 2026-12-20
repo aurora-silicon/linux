@@ -1095,15 +1095,20 @@ pub(crate) const fn classic_share_contended(contended_ns: Option<u64>, now: u64)
     }
 }
 
-/// Whether a Classic compute claim of `vm_id` must wait behind its own in-flight compute while
-/// the engine is contended (`contended == true`): caps to 1 in-flight compute so waiting VMs
-/// (e.g. a compositor) can enter between commands (drm/asahi #5417).
+/// Whether a Classic compute claim of `vm_id` must wait behind its own in-flight compute to keep
+/// at most 1 active flight so waiting peer VMs (e.g. a compositor) can enter promptly (#5417):
+/// - Always caps when another VM currently has a live waiter (`peer_waiting`).
+/// - Under recent contention (`contended`), caps long-running compute (`is_long`) to bridge
+///   compositor pauses, while allowing short light compute to keep pipelining when no peer is
+///   actually waiting.
 pub(crate) const fn classic_compute_share_capped(
     contended: bool,
+    peer_waiting: bool,
+    is_long: bool,
     own_active: bool,
     own_publishing: bool,
 ) -> bool {
-    contended && (own_active || own_publishing)
+    (peer_waiting || (contended && is_long)) && (own_active || own_publishing)
 }
 
 pub(crate) const fn classic_waiter_live(waits: Option<bool>, since: u64, now: u64) -> bool {
@@ -1518,8 +1523,15 @@ impl ClassicEngineTrack {
                 {
                     return true;
                 }
+                let contended_blocker = self.waiting.iter().any(|o| {
+                    o.vm_id != w.vm_id
+                        || (o.queue != w.queue
+                            && matches!(o.kind, ClassicWaitKind::LongCompute { .. }))
+                });
                 if classic_compute_share_capped(
                     self.is_contended(now),
+                    contended_blocker,
+                    false,
                     self.active_comps.iter().any(|(id, _)| *id == w.vm_id),
                     self.pub_comps.contains(&w.vm_id),
                 ) {
@@ -1540,8 +1552,11 @@ impl ClassicEngineTrack {
                 {
                     return true;
                 }
+                let peer_waiting = self.waiting.iter().any(|o| o.vm_id != w.vm_id);
                 if classic_compute_share_capped(
                     self.is_contended(now),
+                    peer_waiting,
+                    true,
                     self.active_comps.iter().any(|(id, _)| *id == w.vm_id),
                     self.pub_comps.contains(&w.vm_id),
                 ) {
@@ -2055,6 +2070,8 @@ struct ClassicCooling {
     zone_backstop: power::ZoneBackstop,
     last_cooling_ns: Option<u64>,
     cached_cooling_level: u32,
+    cached_cap_level: u32,
+    cached_cap_max: u32,
 }
 
 // SAFETY: `cooling` is only accessed under `Firmware::classic_cooling` and cleared before teardown.
@@ -5224,6 +5241,8 @@ impl Firmware {
                     zone_backstop: power::ZoneBackstop::new(),
                     last_cooling_ns: None,
                     cached_cooling_level: 0,
+                    cached_cap_level: 0,
+                    cached_cap_max: 0,
                 }),
                 classic_power_work: AtomicU64::new(0), classic_scrub_work: AtomicU64::new(0),
                 classic_waiter_work: AtomicU64::new(0),
@@ -7896,8 +7915,10 @@ impl Firmware {
         let (has_cooling, cooling_level, cooling_due_ns, idle_poll_ns) = if c.cooling.is_null() {
             (false, 0u32, None, None)
         } else {
-            if power::read_due(c.last_cooling_ns, cooling_now) || (publishing && !was_busy) {
-                let s = shim::cooling_sample(c.cooling, cooling_now, !was_busy && !publishing);
+            // Keep synchronous cooling_sample() off the hot submit path: rely on the periodic
+            // delayed worker while preserving fail-closed cached_cooling_level clamping.
+            if !publishing && (power::read_due(c.last_cooling_ns, cooling_now) || !was_busy) {
+                let s = shim::cooling_sample(c.cooling, cooling_now, !was_busy);
                 let level = if shim::cooling_has_pmp(c.cooling) {
                     power::effective_pmp_cooling_level(s.governor, s.power, s.backstop)
                 } else {
@@ -7929,16 +7950,24 @@ impl Firmware {
                 poll_ns,
             )
         };
-        let (cap_level, cap_max) = {
+        let (cap_level, cap_max) = if publishing {
+            (c.cached_cap_level, c.cached_cap_max)
+        } else {
             let guard = {
                 let slot = self.clpc_ctx.lock();
                 slot.as_ref().cloned()
             };
-            match guard {
+            let caps = match guard {
                 Some(clpc) => shim::clpc_power_cap_level(clpc.raw().cast_const()),
                 None => (0, 0),
-            }
+            };
+            c.cached_cap_level = caps.0;
+            c.cached_cap_max = caps.1;
+            caps
         };
+        let cooling_due_ns = cooling_due_ns.or_else(|| {
+            (self.clpc_raw.load(Ordering::Relaxed) != 0).then_some(power::SAMPLE_NS)
+        });
         let (next, steady, clpc_action) = {
             let mut p = self.classic_power.lock();
             if !p.ready { return; }
@@ -9889,8 +9918,11 @@ impl Firmware {
                     .find(|(id, f)| *id == vm_id && !shim::fence_is_signaled(f.raw()))
                     .map(|(_, f)| f.clone());
                 let own_pub = tr.pub_comps.contains(&vm_id);
+                let peer_waiting = tr.waiting.iter().any(|w| w.vm_id != vm_id);
                 let limit = if rt { 1 } else { usize::from(self.spec.vm_compute_pipes) };
-                if classic_compute_share_capped(tr.is_contended(now), own_comp.is_some(), own_pub) {
+                if classic_compute_share_capped(
+                    tr.is_contended(now), peer_waiting, is_long, own_comp.is_some(), own_pub,
+                ) {
                     let gate = tr.register_waiter(turn, vm_id, kind, own_comp, now);
                     self.sync_classic_waiter_count(&tr);
                     core::sync::atomic::fence(Ordering::SeqCst);
