@@ -8176,7 +8176,7 @@ impl Firmware {
         shim::dsb_sy();
         // SAFETY: `st` is the ring's valid device-lifetime `FwRingState` (`try_reserve`).
         unsafe { core::ptr::write_volatile(&raw mut (*st).producer, next.to_le()); }
-        shim::dsb_sy();
+        shim::dsb_st();
     }
 
     pub(crate) fn submit_sksm_work_slot(
@@ -8204,13 +8204,24 @@ impl Firmware {
         let ch_ta = ta_room.take(&mut tx.work_reserved);
         let p_fs = tx.work_prod[ch_fs] & 0xff;
         let p_ta = tx.work_prod[ch_ta] & 0xff;
-        // SAFETY: `try_reserve` checked both rings; `p_fs, p_ta < 256`.
+        let next_fs = (p_fs + 1) & 0xff;
+        let next_ta = (p_ta + 1) & 0xff;
+        let st_fs = tx.work_states[ch_fs];
+        let st_ta = tx.work_states[ch_ta];
+        // SAFETY: `try_reserve` checked both rings; `p_fs, p_ta < 256` and `work_states` are live.
         unsafe {
             self.write_work_slot(tx.work_rings[ch_fs], p_fs, fs_qva, 1, fs_qid, fs_end, first);
             self.write_work_slot(tx.work_rings[ch_ta], p_ta, ta_qva, 0, ta_qid, ta_end, first);
+            tx.work_prod[ch_fs] = next_fs;
+            tx.work_prod[ch_ta] = next_ta;
+            // Full-system store barrier orders both work slots (and prior item-ring / producer
+            // stores) before either work-ring producer pointer becomes visible to ASC/AGX.
+            shim::dsb_st();
+            core::ptr::write_volatile(&raw mut (*st_fs).producer, next_fs.to_le());
+            core::ptr::write_volatile(&raw mut (*st_ta).producer, next_ta.to_le());
+            // Full-system store barrier orders both producer pointers before the mailbox doorbell.
+            shim::dsb_st();
         }
-        Self::publish_work_prod(&mut tx, ch_fs, (p_fs + 1) & 0xff);
-        Self::publish_work_prod(&mut tx, ch_ta, (p_ta + 1) & 0xff);
     }
 
     #[allow(clippy::too_many_arguments)]
