@@ -526,20 +526,27 @@ pub(super) fn g17p_cross_pair_waits(
     let mut w = G17pCrossPair::default();
     if !other_busy { return w; }
     let last = g.last_fs_kick[other_pair];
+    let other_newest_stamp = || -> Option<u64> {
+        g.render_log.newest_live(other_pair, other_retired).map(|m| m.stamp).or_else(|| {
+            let st = if other_pair == 0 {
+                q.render_stamp_slot.current_stamp()
+            } else {
+                g.render_sibling.as_ref()?.slot.current_stamp()
+            };
+            (st > other_retired).then_some(st)
+        })
+    };
     let through = |back: u64| -> Option<((u32, u64), Option<u64>)> {
         match back {
             0 => None,
             b if b >= cmd.rseq => {
-                let newest = g.render_log.newest_live(other_pair, other_retired).map(|m| m.stamp);
-                last.map(|k| (k, newest))
+                last.map(|k| (k, other_newest_stamp()))
             }
             b => match g.render_log.through(cmd.rseq - b, other_pair) {
                 Through::At(m) if m.stamp <= other_retired => None,
                 Through::At(m) => fs_kick_through(last, Through::At(m)).map(|k| (k, Some(m.stamp))),
                 Through::Newest => {
-                    let newest =
-                        g.render_log.newest_live(other_pair, other_retired).map(|m| m.stamp);
-                    last.map(|k| (k, newest))
+                    last.map(|k| (k, other_newest_stamp()))
                 }
                 Through::Nothing => None,
             },

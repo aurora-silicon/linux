@@ -1795,6 +1795,7 @@ impl Queue {
             let want = match policy {
                 G17pPairPolicy::Eager => true,
                 G17pPairPolicy::One => false,
+                G17pPairPolicy::Gated if !from_kick => false,
                 G17pPairPolicy::Gated if !pairs[0].2 => {
                     bump(&G17P_PAIR_STATS.sibling_light);
                     false

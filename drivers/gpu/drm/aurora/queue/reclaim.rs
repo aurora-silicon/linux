@@ -1782,6 +1782,7 @@ impl Queue {
                 // and the list's lock is held.
                 let q = unsafe { &*owners[i].0 };
                 let is_self = core::ptr::eq(q, self);
+                let mut drop_unbuilt = false;
                 let taken = match q.inner.try_lock() {
                     Some(mut g) if q.render_sibling_vacatable(&g, is_self) => {
                         g.render_sibling_claimed = false;
@@ -1793,15 +1794,31 @@ impl Queue {
                         q.sync_has_sibling_stamps(&g);
                         sib.map(|sib| (sib, q.vm.clone(), q.fw.clone()))
                     }
+                    Some(mut g)
+                        if !is_self
+                            && g.render_sibling.is_none()
+                            && g.render_sibling_claimed
+                            && g.closed == Closed::Open
+                            && !g.destroyed
+                            && (q.spec.is_m5_family() || !g.kept_any())
+                            && !q.g17p_claimed(true) =>
+                    {
+                        g.render_sibling_claimed = false;
+                        g.render_sibling_backoff_until = until;
+                        drop_unbuilt = true;
+                        None
+                    }
                     _ => None,
                 };
-                let Some(entry) = taken else {
+                if let Some(entry) = taken {
+                    owners.swap_remove(i);
+                    n += 1;
+                    let _ = vacated.push_within_capacity(entry);
+                } else if drop_unbuilt {
+                    owners.swap_remove(i);
+                } else {
                     i += 1;
-                    continue;
-                };
-                owners.swap_remove(i);
-                n += 1;
-                let _ = vacated.push_within_capacity(entry);
+                }
             }
         }
         for (mut sib, vm, fw) in vacated {
