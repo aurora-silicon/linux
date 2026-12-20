@@ -590,6 +590,20 @@ def check_scanout(tree, output):
     radio = tree.paths[tree.phandle(tree.words(host, 'iommu-map')[1])]
     assert len(dcps) == 2 and radio == '/soc/iommu@390000000', (dcps, radio)
     assert not picked & (dcps | {radio})
+
+    # D201 maps each DCP allocation at the same IOVA on the display DART.
+    for dcp in (n for n in nodes if 'apple,dcp' in tree.compatible(n)):
+        child = tree.paths[dcp] + '/piodma'
+        assert child in tree.paths, child
+        piodma = tree.paths.index(child)
+        (src, src_sid), = tree.iommus(dcp)
+        (dst, dst_sid), = tree.iommus(piodma)
+        assert src_sid == (23,) and dst_sid == (16,)
+        assert tree.paths[dst] in picked
+        window = tree.words(src, 'apple,dma-range')
+        assert window == (0x100, 0, 0x10, 0), tree.paths[src]
+        assert tree.words(dst, 'apple,dma-range') == window, tree.paths[dst]
+
     print(f'scanout-dt: {darts} DARTs; scan-out {", ".join(sorted(picked))}; '
           f'not the DCP firmware DARTs {", ".join(sorted(dcps))} or the Wi-Fi DART {radio}')
 
