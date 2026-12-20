@@ -41,6 +41,59 @@
 };
 
 /*
+ * This SMC has no Ftst unlock key. It accepts a manual speed for both fans and
+ * takes them back when the request is dropped, but does not regulate a manual
+ * fan, so the driver watches the guard keys meanwhile: TCMz, the hottest CPU
+ * hotspot, and the higher key of each GPU pair.
+ *
+ * The limit is fast-die-ctrl-ts-avg-temp of this machine's ADT
+ * (/arm-io/pmp/iop-pmp-nub), 5 C below the control trip of the CPU zones. The
+ * hysteresis is hand-chosen. Short peaks reach the limit under sustained load
+ * also with the SMC in control.
+ *
+ * The M1 Max has two more GPU sensor pairs than the M1 Pro, with the same 9.2 C
+ * offset. Keep them after the shared temperature nodes: the thermal zones refer
+ * to those by index.
+ */
+&smc_hwmon {
+	apple,fan-guard-keys = "TCMz", "Tg05", "Tg0D", "Tg0L", "Tg0T";
+	apple,fan-guard-millicelsius = <100000>;
+	apple,fan-guard-hysteresis-millicelsius = <10000>;
+
+	fan-f0ac {
+		apple,fan-manual-control;
+	};
+
+	fan-f1ac {
+		apple,fan-manual-control;
+	};
+
+	temperature-Tg0K {
+		apple,key-id = "Tg0K";
+		label = "GPU Tg0K";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0L {
+		apple,key-id = "Tg0L";
+		label = "GPU Tg0L";
+		apple,no-data-below-millicelsius = <15000>;
+	};
+
+	temperature-Tg0S {
+		apple,key-id = "Tg0S";
+		label = "GPU Tg0S";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0T {
+		apple,key-id = "Tg0T";
+		label = "GPU Tg0T";
+		apple,no-data-below-millicelsius = <15000>;
+	};
+};
+
+/*
  * The J314s/J316s lines, read from those machines' platform device trees
  * (/arm-io/spi2/mesa) and identical on the 14" and 16" M1 Pro: the power
  * line is gpio0 pin 196 (function-mesa_pwr, active high) and the data-ready

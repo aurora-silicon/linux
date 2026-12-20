@@ -8,6 +8,7 @@
 #include <linux/aperture.h>
 #include <linux/delay.h>
 #include <linux/fault-inject.h>
+#include <linux/pci.h>
 #include <linux/units.h>
 
 #include <drm/drm_client.h>
@@ -224,15 +225,18 @@ static long xe_drm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	struct xe_device *xe = to_xe_device(file_priv->minor->dev);
 	long ret;
 
+	if (drm_dev_is_unplugged(&xe->drm))
+		return -ENODEV;
+
 	if (xe_device_wedged(xe))
 		return -ECANCELED;
 
 	ACQUIRE(xe_pm_runtime_ioctl, pm)(xe);
 	ret = ACQUIRE_ERR(xe_pm_runtime_ioctl, &pm);
-	if (ret >= 0)
-		ret = drm_ioctl(file, cmd, arg);
+	if (ret < 0)
+		return drm_dev_is_unplugged(&xe->drm) ? -ENODEV : ret;
 
-	return ret;
+	return drm_ioctl(file, cmd, arg);
 }
 
 #ifdef CONFIG_COMPAT
@@ -242,15 +246,18 @@ static long xe_drm_compat_ioctl(struct file *file, unsigned int cmd, unsigned lo
 	struct xe_device *xe = to_xe_device(file_priv->minor->dev);
 	long ret;
 
+	if (drm_dev_is_unplugged(&xe->drm))
+		return -ENODEV;
+
 	if (xe_device_wedged(xe))
 		return -ECANCELED;
 
 	ACQUIRE(xe_pm_runtime_ioctl, pm)(xe);
 	ret = ACQUIRE_ERR(xe_pm_runtime_ioctl, &pm);
-	if (ret >= 0)
-		ret = drm_compat_ioctl(file, cmd, arg);
+	if (ret < 0)
+		return drm_dev_is_unplugged(&xe->drm) ? -ENODEV : ret;
 
-	return ret;
+	return drm_compat_ioctl(file, cmd, arg);
 }
 #else
 /* similarly to drm_compat_ioctl, let's it be assigned to .compat_ioct unconditionally */
@@ -606,6 +613,9 @@ static bool xe_driver_flr_disabled(struct xe_device *xe)
 	if (IS_SRIOV_VF(xe))
 		return true;
 
+	if (!pci_device_is_present(to_pci_dev(xe->drm.dev)))
+		return true;
+
 	if (xe_mmio_read32(xe_root_tile_mmio(xe), GU_CNTL_PROTECTED) & DRIVERINT_FLR_DIS) {
 		drm_info(&xe->drm, "Driver-FLR disabled by BIOS\n");
 		return true;
@@ -681,6 +691,11 @@ static void xe_driver_flr(struct xe_device *xe)
 	__xe_driver_flr(xe);
 }
 
+static bool xe_device_needs_flr_on_fini(struct xe_device *xe)
+{
+	return IS_DGFX(xe) && !IS_SRIOV_VF(xe);
+}
+
 static void xe_driver_flr_fini(void *arg)
 {
 	struct xe_device *xe = arg;
@@ -721,13 +736,22 @@ mask_err:
 	return err;
 }
 
-static void assert_lmem_ready(struct xe_device *xe)
+static int wait_for_lmem_ready(struct xe_device *xe)
 {
-	if (!IS_DGFX(xe) || IS_SRIOV_VF(xe))
-		return;
+	const unsigned int lmem_timeout = 20 * USEC_PER_SEC;
+	u32 gu_cntl = 0;
+	int err;
 
-	xe_assert(xe, xe_mmio_read32(xe_root_tile_mmio(xe), GU_CNTL) &
-		  LMEM_INIT);
+	if (!IS_DGFX(xe) || IS_SRIOV_VF(xe))
+		return 0;
+
+	err = xe_mmio_wait32(xe_root_tile_mmio(xe), GU_CNTL, LMEM_INIT,
+			     LMEM_INIT, lmem_timeout, &gu_cntl, false);
+	if (err)
+		drm_err(&xe->drm, "LMEM not initialized (GU_CNTL=0x%08x)\n",
+			gu_cntl);
+
+	return err;
 }
 
 static void vf_update_device_info(struct xe_device *xe)
@@ -813,10 +837,12 @@ int xe_device_probe_early(struct xe_device *xe)
 
 	/*
 	 * Make sure the lmem is initialized and ready to use. xe_pcode_ready()
-	 * is flagged after full initialization is complete. Assert if lmem is
-	 * not initialized.
+	 * is flagged after full initialization is complete; wait unconditionally
+	 * so non-debug builds also synchronize after Driver-FLR.
 	 */
-	assert_lmem_ready(xe);
+	err = wait_for_lmem_ready(xe);
+	if (err)
+		return err;
 
 	xe->wedged.mode = xe_device_validate_wedged_mode(xe, xe_modparam.wedged_mode) ?
 			  XE_DEFAULT_WEDGED_MODE : xe_modparam.wedged_mode;
@@ -980,18 +1006,22 @@ int xe_device_probe(struct xe_device *xe)
 		if (XE_GT_WA(gt, 16029380221))
 			xe->info.has_cached_pt = false;
 
+	/*
+	 * Register before xe_ggtt_init_early() so LIFO devres teardown
+	 * clears XE_GGTT_FLAGS_ONLINE and drains ggtt->wq before Driver-FLR.
+	 */
+	err = devm_add_action_or_reset(xe->drm.dev, xe_driver_flr_fini, xe);
+	if (err)
+		return err;
+
 	for_each_tile(tile, xe, id) {
 		err = xe_ggtt_init_early(tile->mem.ggtt);
 		if (err)
 			return err;
 	}
 
-	/*
-	 * From here on, if a step fails, make sure a Driver-FLR is triggereed
-	 */
-	err = devm_add_action_or_reset(xe->drm.dev, xe_driver_flr_fini, xe);
-	if (err)
-		return err;
+	if (xe_device_needs_flr_on_fini(xe))
+		xe->needs_flr_on_fini = true;
 
 	err = probe_has_flat_ccs(xe);
 	if (err)

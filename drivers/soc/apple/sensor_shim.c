@@ -15,6 +15,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
+#include <linux/refcount.h>
 #include <linux/slab.h>
 #include <linux/spi/spi.h>
 #include <linux/unaligned.h>
@@ -47,6 +48,14 @@ MODULE_PARM_DESC(sensor_spi_mode,
 struct sep_sensor_lifetime {
 	/* Serializes sensor operations with this device's resource teardown. */
 	struct mutex lock;
+	/*
+	 * One reference for the probe/remove binding and one per active
+	 * sep_lock_sensor() caller. The holder that drops the last one frees
+	 * @sensor after its own mutex_unlock(&sensor->lock) has returned:
+	 * mutex_unlock() can still touch the mutex after a waiter has taken
+	 * it, so remove must not free @sensor while a caller is unlocking.
+	 */
+	refcount_t refs;
 	/* The power last written; a failed write counts as on. */
 	bool powered;
 	/* Set across a system sleep: bus and power requests are refused. */
@@ -65,16 +74,32 @@ static const u8 sep_sensor_cmd_sleep[] = { 0x80, 0x31, 0x00, 0x07, 0x00, 0x00, 0
 static DEFINE_MUTEX(sep_sensor_registry_lock);
 static struct sep_sensor_lifetime *sep_active_sensor;
 
+static void sep_sensor_put(struct sep_sensor_lifetime *sensor)
+{
+	if (refcount_dec_and_test(&sensor->refs)) {
+		mutex_destroy(&sensor->lock);
+		kfree(sensor);
+	}
+}
+
 static struct sep_sensor_lifetime *sep_lock_sensor(void)
 {
 	struct sep_sensor_lifetime *sensor;
 
 	mutex_lock(&sep_sensor_registry_lock);
 	sensor = sep_active_sensor;
-	if (sensor)
+	if (sensor) {
+		refcount_inc(&sensor->refs);
 		mutex_lock(&sensor->lock);
+	}
 	mutex_unlock(&sep_sensor_registry_lock);
 	return sensor;
+}
+
+static void sep_unlock_sensor(struct sep_sensor_lifetime *sensor)
+{
+	mutex_unlock(&sensor->lock);
+	sep_sensor_put(sensor);
 }
 
 static void sep_sensor_irq_teardown_locked(void);
@@ -429,10 +454,11 @@ static int sep_sensor_probe(struct spi_device *spi)
 	struct sep_sensor_lifetime *sensor;
 	int error;
 
-	sensor = devm_kzalloc(&spi->dev, sizeof(*sensor), GFP_KERNEL);
+	sensor = kzalloc_obj(*sensor);
 	if (!sensor)
 		return -ENOMEM;
 	mutex_init(&sensor->lock);
+	refcount_set(&sensor->refs, 1);
 	mutex_lock(&sep_sensor_registry_lock);
 	if (sep_active_sensor) {
 		error = -EBUSY;
@@ -446,6 +472,8 @@ static int sep_sensor_probe(struct spi_device *spi)
 		}
 	}
 	mutex_unlock(&sep_sensor_registry_lock);
+	if (error)
+		sep_sensor_put(sensor);
 	return error;
 }
 
@@ -460,8 +488,10 @@ static void sep_sensor_remove(struct spi_device *spi)
 	sep_release_power();
 	sep_spi = NULL;
 	sep_diag_set_sensor_bound(false);
+	spi_set_drvdata(spi, NULL);
 	mutex_unlock(&sensor->lock);
 	mutex_unlock(&sep_sensor_registry_lock);
+	sep_sensor_put(sensor);
 }
 
 static int sep_sensor_suspend(struct device *dev)
@@ -791,7 +821,7 @@ int sep_sensor_bound(void)
 	if (!sensor)
 		return 0;
 	result = sep_sensor_bound_locked();
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -803,7 +833,7 @@ int sep_sensor_cs_timing_mode(void)
 	if (!sensor)
 		return 0;
 	result = sep_sensor_cs_timing_mode_locked();
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -815,7 +845,7 @@ int sep_sensor_power_cycle(void)
 	if (!sensor)
 		return -ENODEV;
 	result = sep_sensor_awake_locked(sensor) ?: sep_sensor_power_cycle_locked(sensor);
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -827,7 +857,7 @@ int sep_sensor_power_source(void)
 	if (!sensor)
 		return 0;
 	result = sep_sensor_power_source_locked();
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -839,7 +869,7 @@ int sep_sensor_power_line(void)
 	if (!sensor)
 		return -ENODEV;
 	result = sep_sensor_power_line_locked();
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -851,7 +881,7 @@ const char *sep_sensor_firmware_name(unsigned int index)
 	if (!sensor)
 		return NULL;
 	result = sep_sensor_firmware_name_locked(index);
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -863,7 +893,7 @@ int sep_sensor_power(int on)
 	if (!sensor)
 		return -ENODEV;
 	result = sep_sensor_awake_locked(sensor) ?: sep_sensor_power_locked(sensor, on);
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -875,7 +905,7 @@ int sep_sensor_irq_setup(void)
 	if (!sensor)
 		return -ENODEV;
 	result = sep_sensor_irq_setup_locked();
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -886,7 +916,7 @@ void sep_sensor_irq_teardown(void)
 	if (!sensor)
 		return;
 	sep_sensor_irq_teardown_locked();
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 }
 
 int sep_sensor_irq_available(void)
@@ -897,7 +927,7 @@ int sep_sensor_irq_available(void)
 	if (!sensor)
 		return 0;
 	result = sep_sensor_irq_available_locked();
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -908,7 +938,7 @@ void sep_sensor_irq_arm(void)
 	if (!sensor)
 		return;
 	sep_sensor_irq_arm_locked();
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 }
 
 int sep_sensor_irq_wait(unsigned int timeout_ms)
@@ -919,7 +949,7 @@ int sep_sensor_irq_wait(unsigned int timeout_ms)
 	if (!sensor)
 		return -ENODEV;
 	result = sep_sensor_irq_wait_locked(timeout_ms);
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -931,7 +961,7 @@ int sep_sensor_xfer(const void *tx, void *rx, size_t len)
 	if (!sensor)
 		return -ENODEV;
 	result = sep_sensor_awake_locked(sensor) ?: sep_sensor_xfer_locked(tx, rx, len);
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -943,7 +973,7 @@ int sep_sensor_xfer_tx(const void *tx, size_t len)
 	if (!sensor)
 		return -ENODEV;
 	result = sep_sensor_awake_locked(sensor) ?: sep_sensor_xfer_tx_locked(tx, len);
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -956,7 +986,7 @@ int sep_sensor_xfer2(const void *tx, size_t tx_len, void *rx, size_t rx_len)
 		return -ENODEV;
 	result = sep_sensor_awake_locked(sensor) ?:
 		 sep_sensor_xfer2_locked(tx, tx_len, rx, rx_len);
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 

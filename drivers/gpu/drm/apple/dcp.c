@@ -136,7 +136,9 @@ static bool dcp_session_retained(struct device *dev)
 
 	spin_lock_irqsave(&dcp_retained_sessions_lock, flags);
 	list_for_each_entry(session, &dcp_retained_sessions, link) {
-		if (dev_fwnode(session->dev) == dev_fwnode(dev)) {
+		if (session->dev == dev ||
+		    (dev_fwnode(dev) &&
+		     dev_fwnode(session->dev) == dev_fwnode(dev))) {
 			retained = true;
 			break;
 		}
@@ -242,12 +244,64 @@ int dcp_retain_live_session(struct apple_dcp *dcp)
 {
 	struct dcp_session_ref *session;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_retain_live_session, dcp);
 	session = dcp_retain_live_session_prepare(dcp);
 	if (IS_ERR(session))
 		return PTR_ERR(session);
 	if (session && !dcp_retain_live_session_commit(dcp, session))
 		dcp_retain_live_session_abort(session);
 	return 0;
+}
+
+/*
+ * Record that a 13.5 DCP's bootloader-loaded firmware session was cleanly
+ * halted and its DMA buffers released during runtime unbind. Because the
+ * bootloader loads the firmware's mutable dcp_data DRAM image only once at
+ * boot, restarting the coprocessor later without a reboot resumes saved S2R
+ * state against now-unmapped IOVAs and faults the DART. Refuse subsequent
+ * probes and component binds with -EBUSY while still allowing all DMA buffers
+ * and IOMMU group references to be released cleanly.
+ */
+static bool dcp_system_running(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_system_running);
+	return system_state <= SYSTEM_RUNNING;
+}
+
+static void dcp_mark_session_halted(struct apple_dcp *dcp)
+{
+	struct dcp_session_ref *session, *existing;
+	unsigned long flags;
+	bool duplicate = false;
+
+	WRITE_ONCE(dcp->quiescing, true);
+	if (!dcp_system_running())
+		return;
+	session = kzalloc_obj(*session);
+	if (!session) {
+		dev_warn(dcp->dev,
+			 "unbind: failed to record halted DCP session\n");
+		return;
+	}
+	if (!try_module_get(THIS_MODULE)) {
+		kfree(session);
+		return;
+	}
+	session->dev = get_device(dcp->dev);
+	spin_lock_irqsave(&dcp_retained_sessions_lock, flags);
+	list_for_each_entry(existing, &dcp_retained_sessions, link) {
+		if (existing->dev == dcp->dev ||
+		    (dev_fwnode(dcp->dev) &&
+		     dev_fwnode(existing->dev) == dev_fwnode(dcp->dev))) {
+			duplicate = true;
+			break;
+		}
+	}
+	if (!duplicate)
+		list_add_tail(&session->link, &dcp_retained_sessions);
+	spin_unlock_irqrestore(&dcp_retained_sessions_lock, flags);
+	if (duplicate)
+		dcp_retain_live_session_abort(session);
 }
 
 static int dcp_pin_live_session(struct apple_dcp *dcp)
@@ -622,9 +676,42 @@ static bool dcp_hibernating(void);
 
 static bool dcp_shutdown_domains_off(struct apple_dcp *dcp)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_shutdown_domains_off, dcp);
 	return system_state > SYSTEM_RUNNING &&
 	       (dcp->dpms_powered_off || dcp->ext_idle_domains_off) &&
 	       READ_ONCE(dcp->s2r_fw_down);
+}
+
+static bool dcp_coproc_reg_readable(struct apple_dcp *dcp)
+{
+	struct device_node *cpu_pd;
+	bool readable = true;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_coproc_reg_readable, dcp);
+	if (!dcp->dev || !dcp->dev->of_node)
+		return true;
+	cpu_pd = of_parse_phandle(dcp->dev->of_node, "resets", 0);
+	if (!cpu_pd)
+		cpu_pd = of_parse_phandle(dcp->dev->of_node, "power-domains", 0);
+	if (cpu_pd) {
+		if (!apple_sleep_domain_check(cpu_pd))
+			readable = apple_sleep_domain_full(cpu_pd);
+		of_node_put(cpu_pd);
+	}
+	return readable;
+}
+
+static bool dcp_coproc_running(struct apple_dcp *dcp)
+{
+	if (READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->sleep_cold_stopped) ||
+	    dcp->dpms_powered_off || dcp->ext_idle_domains_off)
+		return false;
+	if (IS_ERR_OR_NULL(dcp->coproc_reg))
+		return false;
+	if (!dcp_coproc_reg_readable(dcp))
+		return false;
+	return !!(readl_relaxed(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL) &
+		  APPLE_DCP_COPROC_CPU_CONTROL_RUN);
 }
 
 static bool dcp_unbind_wakes_ext_idle(struct apple_dcp *dcp)
@@ -633,16 +720,35 @@ static bool dcp_unbind_wakes_ext_idle(struct apple_dcp *dcp)
 	       (dcp->t6041_ext_idle && !dcp_hibernating());
 }
 
+static void dcp_rtkit_free(struct apple_rtkit *rtk, bool retain)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_rtkit_free, rtk, retain);
+	if (retain)
+		apple_rtkit_free_retaining_buffers(rtk);
+	else
+		apple_rtkit_free(rtk);
+}
+
 static void dcp_release_rtkit(void *data)
 {
 	struct apple_dcp *dcp = data;
+	bool retain;
 
 	dcp_ext272_unbind_native(dcp);
-	if (dcp->retain_dma || dcp_shutdown_domains_off(dcp)) {
+	retain = READ_ONCE(dcp->retain_dma) || dcp_shutdown_domains_off(dcp);
+	if (!retain && dcp_coproc_running(dcp)) {
+		dev_warn(dcp->dev,
+			 "DCP coprocessor still running at RTKit release; retaining live DMA buffers\n");
+		if (dcp_retain_live_session(dcp))
+			WRITE_ONCE(dcp->retain_dma, true);
+		retain = true;
+	}
+	if (retain) {
 		WRITE_ONCE(dcp->quiescing, true);
-		apple_rtkit_free_retaining_buffers(dcp->rtk);
+		dcp_rtkit_free(dcp->rtk, true);
 	} else {
-		apple_rtkit_free(dcp->rtk);
+		dcp_rtkit_free(dcp->rtk, false);
+		iomfb_free_shmem(dcp);
 	}
 	dcp->rtk = NULL;
 }
@@ -1339,17 +1445,26 @@ bool dcp_swap_lost(struct apple_dcp *dcp, u32 swap_id)
 	return lost;
 }
 
-void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now)
+void dcp_drm_crtc_page_flip_at(struct apple_dcp *dcp, ktime_t now, ktime_t presented)
 {
 	unsigned long flags;
 	struct apple_crtc *crtc = dcp->crtc;
 
 	spin_lock_irqsave(&crtc->base.dev->event_lock, flags);
 	if (crtc->event) {
-		if (crtc->event->event.base.type == DRM_EVENT_FLIP_COMPLETE)
-			dcp_crtc_send_page_flip_event(crtc, crtc->event, now, dcp->swap_start);
-		else
+		if (crtc->event->event.base.type == DRM_EVENT_FLIP_COMPLETE) {
+			ktime_t start = dcp->swap_start;
+
+			/* A measured flip needs no callback latency correction. */
+			if (presented != KTIME_MIN && presented <= now &&
+			    presented > crtc->flip_seq_time) {
+				now = presented;
+				start = KTIME_MIN;
+			}
+			dcp_crtc_send_page_flip_event(crtc, crtc->event, now, start);
+		} else {
 			drm_crtc_send_vblank_event(&crtc->base, crtc->event);
+		}
 		crtc->event = NULL;
 		dcp->swap_start = KTIME_MIN;
 	}
@@ -2764,7 +2879,9 @@ int dcp_send_message_ret(struct apple_dcp *dcp, u8 endpoint, u64 message)
 	/* Resume from disk: nothing reaches a firmware session not yet rebuilt. */
 	if (dcp_hib_tx_gated(dcp))
 		return -ESHUTDOWN;
-#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) || IS_ENABLED(CONFIG_DRM_APPLE_PARSER_KUNIT_TEST)
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) || \
+	IS_ENABLED(CONFIG_DRM_APPLE_PARSER_KUNIT_TEST) || \
+	IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 	if (dcp->test_send)
 		return dcp->test_send(dcp, endpoint, message);
 #endif
@@ -3075,9 +3192,9 @@ static bool dcp_t8132_fw27(const struct apple_dcp *dcp)
  * of a display whose tunnel went, or a release owed, is unanswered
  * (dcp_dptx_release_locked()): the firmware may still be working on it, and
  * its transport keeps the call's slot for the answer. No connect uses the
- * port meanwhile, nor sends a release again, and the firmware's link calls
- * are not acted on (dcp_t8132_late_release()). Only the answer to that call
- * ends it (dcp_t8132_settle_locked()).
+ * port meanwhile or sends a release again. Only the old fixed PHY's
+ * DEACTIVATE is acted on (dptxport_call()). Only the release answer
+ * ends the hold (dcp_t8132_settle_locked()).
  */
 static bool dcp_t8132_port_held_locked(struct apple_dcp *dcp)
 {
@@ -3479,7 +3596,7 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	dcp->dptxport[port].tunnel_drive_count = 0;
 	dcp->dptxport[port].link_rate = 0;
 	dcp->dptxport[port].pending_link_rate = 0;
-	dcp->dptxport[port].atcphy = dcp->phy;
+	WRITE_ONCE(dcp->dptxport[port].atcphy, dcp->phy);
 	/* A desktop 26.x route powers its PHY when the display connects. */
 	ret = dcp_typec_phy_on(dcp);
 	if (ret)
@@ -3580,8 +3697,20 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		if (ret)
 			goto out_withdraw;
 	}
-	timeout = dcp_uses_t6020_tunnel_flow(dcp) ?
-		  DPTX_TUNNEL_CONNECT_TIMEOUT : DPTX_CONNECT_TIMEOUT;
+	/*
+	 * Keep the existing T6020 wait. Other tunnels get the longer wait
+	 * only when this connect runs from the Type-C reconnect work, off
+	 * the fabric lock (see dcp_tb_external()), and the firmware can
+	 * train before the wait ends. Late HPD and compact paths can
+	 * intentionally time out here.
+	 */
+	if (dcp_uses_t6020_tunnel_flow(dcp) ||
+	    (dcp_is_usb4_output(dcp) &&
+	     (dcp->external || dcp_t8132_ext_hw(dcp)) &&
+	     !late_hpd && !compact))
+		timeout = DPTX_TUNNEL_CONNECT_TIMEOUT;
+	else
+		timeout = DPTX_CONNECT_TIMEOUT;
 	/*
 	 * A converter just powered up needs longer to boot than this wait,
 	 * and its port does not need the link configuration (below): do not
@@ -3692,6 +3821,8 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		}
 	}
 
+	if (!port)
+		dcp_hdr_metadata_replay(dcp);
 	if (dcp->avep)
 		av_service_connect(dcp);
 
@@ -4298,7 +4429,7 @@ static int dcp_desktop_dptx_connect(struct apple_dcp *dcp, u32 port)
 		goto out_unlock;
 
 	reinit_completion(&dptx->linkcfg_completion);
-	dptx->atcphy = dcp->phy;
+	WRITE_ONCE(dptx->atcphy, dcp->phy);
 	ret = dptxport_connect(dptx->service, 0, dcp->dptx_phy, dcp->dptx_die, true);
 	if (ret) {
 		dev_warn(dcp->dev, "DPTX port %u: connect failed: %d\n", port, ret);
@@ -5428,16 +5559,15 @@ static int dcp_dptx_release_locked(struct apple_dcp *dcp, u32 port)
 			 * the next tunnel is not refused on it, but the DPTX
 			 * port is held until the firmware answers
 			 * (dcp_t8132_port_held_locked()): its transport keeps
-			 * the call's slot for that answer, the link callbacks
-			 * the firmware makes for the release meanwhile are not
-			 * acted on (dcp_t8132_late_release()), and no connect
-			 * uses the port nor sends the release again. An owed
-			 * release holds also once a replacement tunnel is bound,
-			 * whose connect sends it (dcp_dptx_connect_raw()), and
-			 * after a failed connect on a live link. Any other
-			 * failure, a release not sent or refused, or the release
-			 * of a display connected on a live link, is returned as
-			 * on every other path.
+			 * the call's slot for that answer, late link callbacks
+			 * cannot touch a replacement route (dptxport_call()),
+			 * and no connect uses the port or sends the release
+			 * again. An owed release holds even with a replacement
+			 * tunnel bound (its connect sends the release in
+			 * dcp_dptx_connect_raw()), and after a failed connect
+			 * on a live link. Any other failure, a release not sent
+			 * or refused, or the release of a display connected on
+			 * a live link, is returned as on every other path.
 			 */
 			dcp_t8132_dptx_teardown_log(dcp, port, "release_display", ret);
 			WRITE_ONCE(dcp->t8132_release_late, true);
@@ -7207,6 +7337,11 @@ static bool _dcp_poweroff(struct apple_dcp *dcp, bool pipe_unplugged)
 			stop_confirmed = iomfb_poweroff_v27(dcp);
 		}
 		iomfb_edr_poweroff_v27(dcp);
+		/* The next display, or this one again, learns its own latch lead. */
+		scoped_guard(mutex, &dcp->iomfb.lock) {
+			WRITE_ONCE(dcp->flip_period_ns, 0);
+			WRITE_ONCE(dcp->flip_gen, dcp->flip_gen + 1);
+		}
 		break;
 	default:
 		WARN_ONCE(true, "Unexpected firmware version: %u\n", dcp->fw_compat);
@@ -7359,29 +7494,28 @@ static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 int dcp_wait_ready(struct platform_device *pdev, u64 timeout)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
-	int ret;
+	unsigned long jiffies_timeout;
 
 	if (iomfb_is_m4(dcp))
 		return iomfb_m4_health(dcp);
 
-	if (dcp->crashed)
+	if (READ_ONCE(dcp->crashed))
 		return -ENODEV;
-	if (dcp->active)
+	if (READ_ONCE(dcp->active))
 		return dcp_enable_dp2hdmi_hpd(dcp);
-	if (timeout <= 0)
+	if (!timeout)
 		return -ETIMEDOUT;
 
-	ret = wait_for_completion_timeout(&dcp->start_done, timeout);
-	if (ret < 0)
-		return ret;
+	jiffies_timeout = min_t(u64, timeout, MAX_SCHEDULE_TIMEOUT);
+	wait_for_completion_timeout(&dcp->start_done, jiffies_timeout);
 
-	if (dcp->crashed)
+	if (READ_ONCE(dcp->crashed))
 		return -ENODEV;
 
-	if (dcp->active)
-		dcp_enable_dp2hdmi_hpd(dcp);
+	if (READ_ONCE(dcp->active))
+		return dcp_enable_dp2hdmi_hpd(dcp);
 
-	return dcp->active ? 0 : -ETIMEDOUT;
+	return -ETIMEDOUT;
 }
 
 #define DCP_BL_FALLBACK_DELAY msecs_to_jiffies(2000)
@@ -9909,8 +10043,12 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 			 * J616s panel's user-accessible SDR maximum.
 			 */
 			if (of_property_read_u32(panel_np, "apple,max-brightness",
-						 &dcp->brightness.maximum))
+						 &dcp->brightness.maximum)) {
+				dev_warn_once(dev,
+					      "DT panel missing apple,max-brightness; falling back to %u nits\n",
+					      DCP_DESKTOP_MAX_NITS);
 				dcp->brightness.maximum = DCP_DESKTOP_MAX_NITS;
+			}
 		} else if (of_device_is_available(panel_np)) {
 			ret = of_property_read_u32(panel_np, "apple,max-brightness",
 						   &dcp->brightness.maximum);
@@ -10213,6 +10351,23 @@ static void dcp_v27_dpms_complete(struct apple_dcp *dcp);
 static void dcp_v27_dpms_handoff(struct apple_dcp *dcp);
 static void dcp_v27_dpms_off_locked(struct apple_dcp *dcp);
 static int dcp_v27_dpms_on_locked(struct apple_dcp *dcp, bool present);
+static void dcp_unbind_stop_13_5(struct apple_dcp *dcp);
+
+static void dcp_unbind_quiesce_coproc(struct apple_dcp *dcp)
+{
+	dcp_unbind_stop_13_5(dcp);
+	if (!READ_ONCE(dcp->retain_dma) && !dcp_shutdown_domains_off(dcp) &&
+	    dcp_coproc_running(dcp)) {
+		dev_warn(dcp->dev,
+			 "unbind: DCP coprocessor still running; retaining live DMA buffers\n");
+		if (dcp_retain_live_session(dcp))
+			WRITE_ONCE(dcp->retain_dma, true);
+	}
+	if (READ_ONCE(dcp->retain_dma) && dcp->crtc && !dcp->drm_retained) {
+		drm_dev_get(dcp->crtc->base.dev);
+		dcp->drm_retained = true;
+	}
+}
 
 /*
  * Unbind after an S2R-style stop (DPMS off, or a sleep): the firmware no longer runs
@@ -10472,6 +10627,8 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 	if (dcp->shmem)
 		iomfb_shutdown(dcp);
 
+	dcp_unbind_quiesce_coproc(dcp);
+
 	iomfb_queue_stop(dcp);
 	iomfb_v27_idle_cache_release_obj(dcp);
 	dcp_unbind_step(dcp, "piodma");
@@ -10557,7 +10714,7 @@ static int dcp_fixed_output_error(struct apple_dcp *dcp, int err, const char *wh
 	if (!IS_ERR_OR_NULL(dcp->typec_mux))
 		typec_mux_put(dcp->typec_mux);
 	dcp->typec_mux = NULL;
-	dcp->phy_managed_by_typec = false;
+	dcp->fixed_phy_managed_by_typec = false;
 	/* A requested HPD interrupt stays disabled: nothing enables it now. */
 	dcp->hdmi_hpd_irq = 0;
 	dcp->hdmi_hpd = NULL;
@@ -11512,6 +11669,8 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	dcp->fixed_connector_type = dcp_connector_type_from_dt(dev->of_node);
+	dcp->hdmi_cec = dcp->fixed_connector_type == DRM_MODE_CONNECTOR_HDMIA &&
+			of_property_read_bool(dev->of_node, "apple,hdmi-cec");
 	dcp->connector_type = dcp->fixed_connector_type;
 	dcp->scaling_mode = dcp_default_scaling_mode(dcp->fixed_connector_type);
 	of_property_read_u32(dev->of_node, "apple,dcp-index", &dcp->index);
@@ -11685,18 +11844,22 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	}
 
 	bitmap_zero(dcp->iomfb_surfaces, DCP_MAX_PLANES);
-	if (!of_property_present(dev->of_node, "apple,iomfb-surfaces"))
+	if (!of_property_present(dev->of_node, "apple,iomfb-surfaces")) {
+		dev_warn_once(dev,
+			      "DT missing apple,iomfb-surfaces; assuming legacy surface layout\n");
 		num_surfs = 0;
-	else
+	} else {
 		num_surfs = of_property_count_elems_of_size(dev->of_node,
 						    "apple,iomfb-surfaces",
 						    sizeof(u32));
+	}
 
 	if (fw_compat == DCP_FIRMWARE_V_14_7 || fw_compat == DCP_FIRMWARE_V_26_6) {
 		set_bit(0, dcp->iomfb_surfaces);
 	} else if (num_surfs == 0 || num_surfs == -ENODATA) {
 		set_bit(0, dcp->iomfb_surfaces);
 		set_bit(1, dcp->iomfb_surfaces);
+		dcp->iomfb_surfaces_synth = true;
 	} else if (num_surfs < 0) {
 		return num_surfs;
 	} else if (num_surfs > DCP_MAX_PLANES) {
@@ -11864,7 +12027,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 				int ret = typec_mux_set(dcp->typec_mux, &state);
 				dev_info(dev, "typec_mux_set() returned: %d\n", ret);
 				if (!ret)
-					dcp->phy_managed_by_typec = true;
+					dcp->fixed_phy_managed_by_typec = true;
 			} else {
 				dev_info(dev, "fwnode_typec_mux_get() returned: %ld\n",
 						IS_ERR(dcp->typec_mux) ? PTR_ERR(dcp->typec_mux) : 0);
@@ -12965,6 +13128,31 @@ static bool dcp_island_dev_busy(struct device *dev)
 }
 
 /*
+ * SIO also serves non-display clients and can stay active until system
+ * sleep. When its DART shares the SIO power domain, neither loses power
+ * with the display. Open audio channels still pin the DCP through
+ * ext_idle_audio_users.
+ */
+static bool dcp_audio_dma_on_sio(struct device_node *dma)
+{
+	struct device_node *dart __free(device_node) = NULL;
+	struct device_node *sio_pd __free(device_node) = NULL;
+	struct device_node *dart_pd __free(device_node) = NULL;
+
+	if (!of_device_is_compatible(dma, "apple,sio"))
+		return false;
+
+	dart = of_parse_phandle(dma, "iommus", 0);
+	if (!dart || of_property_count_u32_elems(dma, "power-domains") != 1 ||
+	    of_property_count_u32_elems(dart, "power-domains") != 1)
+		return false;
+
+	sio_pd = of_parse_phandle(dma, "power-domains", 0);
+	dart_pd = of_parse_phandle(dart, "power-domains", 0);
+	return sio_pd && sio_pd == dart_pd;
+}
+
+/*
  * The DP audio ADMAC and its DART sit in the external display island that the
  * idle power-off below cuts with direct PMGR writes, in their own genpd
  * domain. Cutting the island while either may still access its registers
@@ -12987,6 +13175,10 @@ static bool dcp_audio_dma_busy(struct apple_dcp *dcp)
 		of_node_put(audio);
 		if (!dma)
 			continue;
+		if (dcp_audio_dma_on_sio(dma)) {
+			of_node_put(dma);
+			continue;
+		}
 
 		pdev = of_find_device_by_node(dma);
 		if (pdev) {
@@ -14814,6 +15006,7 @@ static int dcp_s2r_warm_rtkit_boot(struct apple_dcp *dcp)
 /* Restore the stopped, powered-down state after a failed post-domain start. */
 static void dcp_s2r_mailbox_off(struct apple_dcp *dcp)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_mailbox_off, dcp);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 	if (dcp->s2r_test_ops && dcp->s2r_test_ops->mailbox_off) {
 		dcp->s2r_test_ops->mailbox_off(dcp);
@@ -16612,15 +16805,64 @@ static void dcp_s2r_13_5_darts_lit(struct apple_dcp *dcp)
  * firmware refused to idle; it is running, and the sleep is refused, since the
  * sleep would cut its power anyway.
  */
+static int dcp_13_5_rtkit_idle(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_13_5_rtkit_idle, dcp);
+	apple_rtkit_set_oslog_echo(dcp->rtk, true);
+	return apple_rtkit_idle(dcp->rtk);
+}
+
+static int dcp_13_5_quiesce_and_halt(struct apple_dcp *dcp, const char *ctx)
+{
+	void __iomem *ctl = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	int ret, a500 = 0;
+
+	if (dcp->shmem) {
+		/* A busy channel can't be sent on: the calls before it are answered first. */
+		if (iomfb_wait_channels_idle(dcp, 100))
+			dev_warn(dcp->dev,
+				 "%s: firmware calls still in flight before A500\n",
+				 ctx);
+		a500 = dcp_s2r_13_5_a500(dcp);
+		/* The firmware's callbacks after A500 are answered before the idle. */
+		usleep_range(5000, 6000);
+		if (iomfb_wait_channels_idle(dcp, 100))
+			dev_warn(dcp->dev,
+				 "%s: firmware calls still in flight before idle\n",
+				 ctx);
+	}
+
+	ret = dcp_13_5_rtkit_idle(dcp);
+	if (ret)
+		return ret;
+
+	/* No RX from here: the mailbox is detached and its work flushed. */
+	dcp_s2r_mailbox_off(dcp);
+	/*
+	 * A call still unanswered (A500 timed out, or a settle above gave up) never
+	 * will be: the restart starts every channel empty.
+	 */
+	if (a500)
+		dev_warn(dcp->dev, "%s: no reply to A500 (%d)\n", ctx, a500);
+	dcp->ch_cmd.depth = 0;
+	dcp->ch_oobcmd.depth = 0;
+	dcp->ch_cb.depth = 0;
+	dcp->ch_oobcb.depth = 0;
+	dcp->ch_async.depth = 0;
+	dcp->ch_oobasync.depth = 0;
+
+	writel(readl(ctl) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
+	(void)readl(ctl);
+	return 0;
+}
+
 static int dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
 {
-	void __iomem *ctl;
 	bool ext, t8103;
-	int ret, a500;
+	int ret;
 
 	if (!dcp_s2r_13_5_wanted(dcp))
 		return 1;
-	ctl = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
 	ext = dcp_s2r_13_5_is_ext(dcp);
 	t8103 = dcp->hw.s2r_13_5_retaining_context;
 
@@ -16662,16 +16904,7 @@ static int dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
 		iomfb_sleep_v13_3(dcp);
 	}
 
-	/* A busy channel can't be sent on: the calls before it are answered first. */
-	if (iomfb_wait_channels_idle(dcp, 100))
-		dev_warn(dcp->dev, "13.5 S2R: firmware calls still in flight before A500\n");
-	a500 = dcp_s2r_13_5_a500(dcp);
-	/* The firmware's callbacks after A500 are answered before the idle. */
-	usleep_range(5000, 6000);
-	if (iomfb_wait_channels_idle(dcp, 100))
-		dev_warn(dcp->dev, "13.5 S2R: firmware calls still in flight before idle\n");
-	apple_rtkit_set_oslog_echo(dcp->rtk, true);
-	ret = apple_rtkit_idle(dcp->rtk);
+	ret = dcp_13_5_quiesce_and_halt(dcp, "13.5 S2R");
 	if (ret) {
 		/* Still running: AP power back on, then left as for s2idle. */
 		dev_warn(dcp->dev, "13.5 S2R: firmware idle failed (%d), refusing the sleep\n", ret);
@@ -16686,21 +16919,6 @@ static int dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
 			dcp_s2r_put_darts(dcp);
 		return -EBUSY;
 	}
-	/* No RX from here: the mailbox is detached and its work flushed. */
-	apple_rtkit_mailbox_off(dcp->rtk);
-	/*
-	 * A call still unanswered (A500 timed out, or a settle above gave up) never
-	 * will be: the restart starts every channel empty.
-	 */
-	if (a500)
-		dev_warn(dcp->dev, "13.5 S2R: no reply to A500 (%d)\n", a500);
-	dcp->ch_cmd.depth = 0;
-	dcp->ch_oobcmd.depth = 0;
-	dcp->ch_cb.depth = 0;
-	dcp->ch_oobcb.depth = 0;
-	dcp->ch_async.depth = 0;
-	dcp->ch_oobasync.depth = 0;
-	writel(readl(ctl) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
 	if (t8103) {
 		/*
 		 * T8020 DARTs lose TTBR/TCR when DISP_CPU powers off: stop and
@@ -16941,6 +17159,39 @@ static bool dcp_s2r_13_5_resume(struct apple_dcp *dcp)
 	dev_info(dcp->dev, "13.5 S2R: firmware warm-restarted%s\n",
 		 pm_resume_via_firmware() ? "" : " after a refused sleep");
 	return true;
+}
+
+/*
+ * Quiesce and halt a running 13.5 DCP coprocessor during component unbind
+ * before devres releases PIODMA, RTKit shared buffers, and dcp->shmem.
+ * If the firmware refuses to idle, undo AP idle and retain the live session
+ * so DMA mappings are never torn down under a running coprocessor.
+ */
+static void dcp_unbind_stop_13_5(struct apple_dcp *dcp)
+{
+	int ret;
+
+	if (READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->sleep_cold_stopped) ||
+	    READ_ONCE(dcp->retain_dma) || READ_ONCE(dcp->crashed) ||
+	    IS_ERR_OR_NULL(dcp->rtk) || IS_ERR_OR_NULL(dcp->coproc_reg) ||
+	    !dcp_coproc_reg_readable(dcp))
+		return;
+	if (!dcp_s2r_13_5_layout(dcp))
+		return;
+
+	ret = dcp_13_5_quiesce_and_halt(dcp, "unbind");
+	if (ret) {
+		dev_warn(dcp->dev,
+			 "unbind: 13.5 firmware idle failed (%d), retaining live session\n",
+			 ret);
+		dcp_s2r_idle_undo(dcp);
+		if (dcp_retain_live_session(dcp))
+			WRITE_ONCE(dcp->retain_dma, true);
+		return;
+	}
+
+	WRITE_ONCE(dcp->s2r_fw_down, true);
+	dcp_mark_session_halted(dcp);
 }
 
 /*
@@ -17434,6 +17685,7 @@ static int dcp_platform_resume(struct device *dev)
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 	bool fw_runs = true;
 
+	dcp_hdr_metadata_replay(dcp);
 	if (dcp->sleep_fw_runs)
 		dcp_resume_check_fw_lost(dcp);
 	dcp->sleep_fw_runs = false;
@@ -21333,4 +21585,149 @@ void dcp_unregister(void)
 #include "dcp-firmware-test.c"
 #include "dcp_s2r_test.c"
 #include "dcp_s2r_pmc_test.c"
+#include "dcp_shmem_test.c"
+#endif
+
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/platform_device.h>
+#include <kunit/test.h>
+
+struct dcp_wait_ready_test_ctx {
+	struct platform_device *pdev;
+	struct apple_dcp *dcp;
+	struct delayed_work wake_work;
+	bool set_active;
+	bool set_crashed;
+};
+
+static void dcp_wait_ready_wake_fn(struct work_struct *work)
+{
+	struct dcp_wait_ready_test_ctx *t =
+		container_of(work, struct dcp_wait_ready_test_ctx,
+			     wake_work.work);
+
+	if (t->set_crashed)
+		WRITE_ONCE(t->dcp->crashed, true);
+	if (t->set_active)
+		WRITE_ONCE(t->dcp->active, true);
+	complete(&t->dcp->start_done);
+}
+
+static void dcp_wait_ready_test_cleanup(void *data)
+{
+	struct dcp_wait_ready_test_ctx *t = data;
+
+	cancel_delayed_work_sync(&t->wake_work);
+}
+
+static struct dcp_wait_ready_test_ctx *
+dcp_wait_ready_test_setup(struct kunit *test)
+{
+	struct dcp_wait_ready_test_ctx *t;
+
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	t->dcp = kunit_kzalloc(test, sizeof(*t->dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t->dcp);
+
+	t->pdev = kunit_platform_device_alloc(test, "dcp-wait-ready-test",
+					      PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->pdev);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, t->pdev), 0);
+	platform_set_drvdata(t->pdev, t->dcp);
+
+	t->dcp->dev = &t->pdev->dev;
+	init_completion(&t->dcp->start_done);
+	INIT_DELAYED_WORK(&t->wake_work, dcp_wait_ready_wake_fn);
+
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  dcp_wait_ready_test_cleanup,
+						  t),
+			0);
+	return t;
+}
+
+static void dcp_wait_ready_already_active_test(struct kunit *test)
+{
+	struct dcp_wait_ready_test_ctx *t = dcp_wait_ready_test_setup(test);
+
+	WRITE_ONCE(t->dcp->active, true);
+	KUNIT_EXPECT_EQ(test, dcp_wait_ready(t->pdev, 0), 0);
+}
+
+static void dcp_wait_ready_crashed_before_wait_test(struct kunit *test)
+{
+	struct dcp_wait_ready_test_ctx *t = dcp_wait_ready_test_setup(test);
+
+	WRITE_ONCE(t->dcp->crashed, true);
+	KUNIT_EXPECT_EQ(test, dcp_wait_ready(t->pdev, HZ), -ENODEV);
+}
+
+static void dcp_wait_ready_zero_and_expire_timeout_test(struct kunit *test)
+{
+	struct dcp_wait_ready_test_ctx *t = dcp_wait_ready_test_setup(test);
+
+	KUNIT_EXPECT_EQ(test, dcp_wait_ready(t->pdev, 0), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, dcp_wait_ready(t->pdev, 1), -ETIMEDOUT);
+}
+
+static void dcp_wait_ready_succeeds_and_crashes_test(struct kunit *test)
+{
+	struct dcp_wait_ready_test_ctx *t = dcp_wait_ready_test_setup(test);
+
+	t->set_active = true;
+	schedule_delayed_work(&t->wake_work, msecs_to_jiffies(10));
+	KUNIT_EXPECT_EQ(test, dcp_wait_ready(t->pdev, 5 * HZ), 0);
+	flush_delayed_work(&t->wake_work);
+
+	WRITE_ONCE(t->dcp->active, false);
+	reinit_completion(&t->dcp->start_done);
+	t->set_active = false;
+	t->set_crashed = true;
+	schedule_delayed_work(&t->wake_work, msecs_to_jiffies(10));
+	KUNIT_EXPECT_EQ(test, dcp_wait_ready(t->pdev, 5 * HZ), -ENODEV);
+	flush_delayed_work(&t->wake_work);
+}
+
+static void dcp_wait_ready_large_timeout_no_truncation_test(struct kunit *test)
+{
+	struct dcp_wait_ready_test_ctx *t = dcp_wait_ready_test_setup(test);
+
+	/* Remaining jiffies > INT_MAX must not truncate to negative int. */
+	t->set_active = true;
+	schedule_delayed_work(&t->wake_work, msecs_to_jiffies(10));
+	KUNIT_EXPECT_EQ(test, dcp_wait_ready(t->pdev, (u64)INT_MAX + 1000), 0);
+	flush_delayed_work(&t->wake_work);
+
+	/* Timeouts above MAX_SCHEDULE_TIMEOUT must clamp safely. */
+	WRITE_ONCE(t->dcp->active, false);
+	reinit_completion(&t->dcp->start_done);
+	schedule_delayed_work(&t->wake_work, msecs_to_jiffies(10));
+	KUNIT_EXPECT_EQ(test, dcp_wait_ready(t->pdev, U64_MAX), 0);
+	flush_delayed_work(&t->wake_work);
+
+	/* Completed without active/crashed must still return -ETIMEDOUT. */
+	WRITE_ONCE(t->dcp->active, false);
+	reinit_completion(&t->dcp->start_done);
+	complete(&t->dcp->start_done);
+	KUNIT_EXPECT_EQ(test, dcp_wait_ready(t->pdev, (u64)INT_MAX + 1000),
+			-ETIMEDOUT);
+}
+
+static struct kunit_case dcp_wait_ready_test_cases[] = {
+	KUNIT_CASE(dcp_wait_ready_already_active_test),
+	KUNIT_CASE(dcp_wait_ready_crashed_before_wait_test),
+	KUNIT_CASE(dcp_wait_ready_zero_and_expire_timeout_test),
+	KUNIT_CASE(dcp_wait_ready_succeeds_and_crashes_test),
+	KUNIT_CASE(dcp_wait_ready_large_timeout_no_truncation_test),
+	{}
+};
+
+static struct kunit_suite dcp_wait_ready_test_suite = {
+	.name = "apple-dcp-wait-ready",
+	.test_cases = dcp_wait_ready_test_cases,
+};
+
+kunit_test_suite(dcp_wait_ready_test_suite);
 #endif

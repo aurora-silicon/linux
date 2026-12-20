@@ -229,14 +229,13 @@ static void wake_up_all(wait_queue_head_t *q)
     wakes++;
 }
 static int inject_tick(void);
-#define wait_event_interruptible_timeout(q,condition,budget) ({ \
-    (void)&(q); long left=(budget), result=0; \
+#define wait_event_timeout(q,condition,budget) ({ \
+    (void)&(q); unsigned long left=(budget), result=0; \
     while (!(condition) && left) { \
-        int signal=inject_tick(); \
-        if (signal) { result=signal; break; } \
+        (void)inject_tick(); \
         left--; \
     } \
-    if (!result && (condition)) result=left ? left : 1; \
+    if (condition) result=left ? left : 1; \
     result; \
 })
 '''
@@ -300,11 +299,14 @@ int main(void)
     assert(bcm4377_wait_for_state(&b,true,2,5)==-ETIMEDOUT && ticks==5);
 
     reset(&b,2,1);
-    count++; steps[count++]=(struct step){.signal=-ERESTARTSYS};
-    assert(bcm4377_wait_for_state(&b,true,2,5)==-ERESTARTSYS && ticks==2);
+    count++; steps[count++]=(struct step){.signal=-ERESTARTSYS}; update(2,2);
+    assert(bcm4377_wait_for_state(&b,true,2,5)==0 && ticks==3);
+    reset(&b,2,1);
+    steps[count++]=(struct step){.signal=-ERESTARTSYS};
+    assert(bcm4377_wait_for_state(&b,true,2,5)==-ETIMEDOUT && ticks==5);
     reset(&b,2,2);
     assert(bcm4377_wait_for_state(&b,true,2,5)==0 && !ticks);
-    puts("BCM4377 state waits: publication order, stale/spurious/intermediate events, terminal states, fixed deadline and signals PASS");
+    puts("BCM4377 state waits: publication order, stale/spurious/intermediate events, terminal states, fixed deadline and ignored signals PASS");
 }
 '''
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))

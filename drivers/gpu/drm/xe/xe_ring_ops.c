@@ -101,6 +101,35 @@ static int emit_user_interrupt(u32 *dw, int i)
 	return i;
 }
 
+/* Wa_14014475959:dg2 */
+static int emit_ccs_hold_switchout(struct xe_lrc *lrc, u32 *dw, int i)
+{
+	u32 addr = xe_lrc_ggtt_addr(lrc) + LRC_PPHWSP_CCS_SEMAPHORE_OFFSET;
+	int j;
+
+	dw[i++] = MI_ATOMIC_INLINE | MI_ATOMIC_GLOBAL_GTT |
+		  MI_ATOMIC_CS_STALL | MI_ATOMIC_MOVE;
+	dw[i++] = addr;
+	dw[i++] = 0;
+	dw[i++] = 1;
+
+	/*
+	 * When MI_ATOMIC_INLINE_DATA is set the command is 11 DW, plus 1
+	 * MI_NOOP to maintain QWORD alignment: 4 DWs above + 8 DWs here.
+	 */
+	for (j = 0; j < 8; j++)
+		dw[i++] = 0;
+
+	dw[i++] = MI_SEMAPHORE_WAIT | MI_SEMW_GGTT | MI_SEMW_POLL |
+		  MI_SEMW_COMPARE(SAD_EQ_SDD);
+	dw[i++] = 0;
+	dw[i++] = addr;
+	dw[i++] = 0;
+	dw[i++] = 0; /* unused token */
+
+	return i;
+}
+
 static int emit_store_imm_ggtt(u32 addr, u32 value, u32 *dw, int i)
 {
 	dw[i++] = MI_STORE_DATA_IMM | MI_SDI_GGTT | MI_SDI_NUM_DW(1);
@@ -371,6 +400,10 @@ static void __emit_job_gen12_simple(struct xe_sched_job *job, struct xe_lrc *lrc
 
 	i = emit_user_interrupt(dw, i);
 
+	/* Wa_14014475959:dg2 */
+	if (XE_GT_WA(gt, 14014475959) && job->q->class == XE_ENGINE_CLASS_COMPUTE)
+		i = emit_ccs_hold_switchout(lrc, dw, i);
+
 	xe_gt_assert(gt, i <= MAX_JOB_SIZE_DW);
 
 	xe_lrc_write_ring(lrc, dw, i * sizeof(*dw));
@@ -436,6 +469,10 @@ static void __emit_job_gen12_video(struct xe_sched_job *job, struct xe_lrc *lrc,
 
 	i = emit_user_interrupt(dw, i);
 
+	/* Wa_14014475959:dg2 */
+	if (XE_GT_WA(gt, 14014475959) && job->q->class == XE_ENGINE_CLASS_COMPUTE)
+		i = emit_ccs_hold_switchout(lrc, dw, i);
+
 	xe_gt_assert(gt, i <= MAX_JOB_SIZE_DW);
 
 	xe_lrc_write_ring(lrc, dw, i * sizeof(*dw));
@@ -499,6 +536,10 @@ static void __emit_job_gen12_render_compute(struct xe_sched_job *job,
 	i = emit_pipe_imm_ggtt(job->q, xe_lrc_seqno_ggtt_addr(lrc), seqno, lacks_render, dw, i);
 
 	i = emit_user_interrupt(dw, i);
+
+	/* Wa_14014475959:dg2 */
+	if (XE_GT_WA(gt, 14014475959) && job->q->class == XE_ENGINE_CLASS_COMPUTE)
+		i = emit_ccs_hold_switchout(lrc, dw, i);
 
 	xe_gt_assert(gt, i <= MAX_JOB_SIZE_DW);
 
