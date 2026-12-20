@@ -3353,9 +3353,12 @@
 	wake-gpios = <&pinctrl 40 GPIO_ACTIVE_HIGH>;
 };
 
-/* macOS offers High Power mode on 14- and 16-inch M4 Pro MacBook Pros */
+/* 14- and 16-inch M4 Pro MacBook Pros support High Power mode and Low Power SMC notice */
 &clpc {
 	apple,high-power-mode;
+	apple,low-power-smc-notice;
+	apple,low-power-gpu-cap;
+	apple,power-key-id = "PHPC";
 };
 
 /*
