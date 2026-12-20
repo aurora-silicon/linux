@@ -4275,6 +4275,15 @@ static void apple_dart_test_piodma_window(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, mapped, (size_t)SZ_16K);
 		KUNIT_EXPECT_EQ(test, dd->pgtbl_ops->iova_to_phys(dd->pgtbl_ops, 0xfffd80000ULL),
 				(phys_addr_t)SZ_1M);
+		/* J700 and T602x low firmware IOVAs stay valid alongside the 1 TiB window. */
+		KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(dd, 0x1ea0000ULL, &dva), 0);
+		KUNIT_EXPECT_EQ(test, dva, 0x1ea0000ULL);
+		KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(dd, 0x75f8000ULL, &dva), 0);
+		KUNIT_EXPECT_EQ(test, dva, 0x75f8000ULL);
+		KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(dd, 0x40000000ULL, &dva), 0);
+		KUNIT_EXPECT_EQ(test, dva, 0x40000000ULL);
+		KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(dd, 0x19ac000ULL, &dva), 0);
+		KUNIT_EXPECT_EQ(test, dva, 0x19ac000ULL);
 		KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(dd, iova ^ BIT_ULL(41), &dva),
 				-ERANGE);
 		iommu_iotlb_gather_init(&gather);
@@ -4282,6 +4291,7 @@ static void apple_dart_test_piodma_window(struct kunit *test)
 							     &gather), (size_t)SZ_16K);
 		KUNIT_EXPECT_EQ(test, apple_dart_iova_to_phys(&dd->domain, iova), 0);
 		dd->dma_offset = SZ_16K;
+		KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(dd, 0x1ea0000ULL, &dva), -ERANGE);
 		KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(dd, U64_MAX, &dva), -ERANGE);
 		free_io_pgtable_ops(dd->pgtbl_ops);
 	}
