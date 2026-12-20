@@ -1400,6 +1400,9 @@ pub(crate) struct Vm {
     #[pin]
     target_window: Mutex<VaArena>,
     #[pin]
+    tier3_comp_preempt: Mutex<Option<(u64, PinnedPages)>>,
+    tier3_comp_preempt_mapped: AtomicBool,
+    #[pin]
     classic_compute_state: Mutex<Option<KBox<VmClassicComputeState>>>,
     classic_compute_mapped: AtomicBool,
     #[pin]
@@ -1531,6 +1534,8 @@ impl Vm {
                     target_arena_start(true, spec.is_g17p_silicon()),
                     target_arena_end(true, spec.is_g17p_silicon()),
                 )),
+                tier3_comp_preempt <- new_mutex!(None),
+                tier3_comp_preempt_mapped: AtomicBool::new(false),
                 classic_compute_state <- new_mutex!(None),
                 classic_compute_mapped: AtomicBool::new(false),
                 classic_scs <- new_mutex!(None),
@@ -4038,6 +4043,24 @@ impl Vm {
         self.map_internal_pages_with_prot(gva, pages, PTE_GPU_FW_USER_RW)
     }
 
+    /// Lazily allocate and map a private per-VM Tier 3 compute preemption buffer
+    /// (covering all `COMP_QUEUES` hardware compute queues) outside the global submit
+    /// lock, eliminating cross-VM compute serialization and preemption-buffer scrubbing.
+    pub(crate) fn ensure_tier3_comp_preempt(&self, gva: u64, size: usize) -> Result {
+        if self.tier3_comp_preempt_mapped.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut slot = self.tier3_comp_preempt.lock();
+        if self.tier3_comp_preempt_mapped.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mem = PinnedPages::new(self.raw_dev, size)?;
+        self.map_internal_cached_pages(gva, mem.pages())?;
+        *slot = Some((gva, mem));
+        self.tier3_comp_preempt_mapped.store(true, Ordering::Release);
+        Ok(())
+    }
+
     /// Unmap internal driver VA ranges from this VM with one coalesced ASID TLBI
     /// and reclaim emptied L3 tables strictly after invalidation.
     pub(crate) fn unmap_internal_ranges(&self, ranges: &[(u64, u64)]) {
@@ -4295,6 +4318,11 @@ impl PinnedDrop for Vm {
                 core::mem::forget(claim);
                 let _ = KBox::into_raw(pipe);
             }
+        }
+        let tier3_preempt = self.tier3_comp_preempt.lock().take();
+        if let Some((gva, mem)) = tier3_preempt {
+            self.unmap_internal_ranges(&[(gva, mem.size() as u64)]);
+            drop(mem);
         }
         let classic_comp = self.classic_compute_state.lock().take();
         if let Some(_comp) = classic_comp {

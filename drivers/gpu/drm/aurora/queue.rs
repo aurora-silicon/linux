@@ -5832,6 +5832,7 @@ struct QueueInner {
     sksm_render_claim: Option<QuotaClaim>,
     last_was_compute: bool,
     tier3_comp_fence: Option<Fence>,
+    tier3_comp_qi: Option<usize>,
     tier3_render_fence: Option<Fence>,
     last_comp_kick: [Option<(u32, u64)>; COMPUTE_CHANNELS_MAX],
     last_fs_kick: [Option<(u32, u64)>; RENDER_PAIRS_MAX],
@@ -7300,7 +7301,7 @@ impl Queue {
                     render_seq: 0, ring_renders: 0, renders_published: 0, render_log,
                     ring_computes: 0, computes_published: 0, comp_log, qid_claim: Some(qid_claim),
                     sksm_render_claim: None, last_was_compute: true,
-                    tier3_comp_fence: None, tier3_render_fence: None,
+                    tier3_comp_fence: None, tier3_comp_qi: None, tier3_render_fence: None,
                     last_comp_kick: [None; COMPUTE_CHANNELS_MAX],
                     last_fs_kick: [None; RENDER_PAIRS_MAX], render_live, render_live_seq: 0,
                     pending_render_ts: false, pending_comp_ts: false,
@@ -9893,13 +9894,24 @@ impl Queue {
             .position(|(end, _)| *end == cmd.end_cons)
             .map(|pos| ts_list.swap_remove(pos).1);
         let res = if is_compute {
-            self.fw.submit_tier3_compute(
+            let mut sticky_qi = g
+                .tier3_comp_fence
+                .as_ref()
+                .filter(|f| !shim::fence_is_signaled(f.raw()))
+                .and(g.tier3_comp_qi);
+            let r = self.fw.submit_tier3_compute(
+                self.id,
+                &mut sticky_qi,
                 &self.vm,
                 self.usc_exec_base,
                 cmd,
                 &mut ts_node,
                 pending_db,
-            )
+            );
+            if matches!(r, Ok(Tier3Submit::Submitted(_))) {
+                g.tier3_comp_qi = sticky_qi;
+            }
+            r
         } else {
             self.fw.submit_tier3_render(
                 &self.vm,
