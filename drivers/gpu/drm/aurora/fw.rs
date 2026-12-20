@@ -1038,17 +1038,15 @@ pub(crate) const fn classic_long_compute_gap_deadline(retired_ns: u64, now_mono:
 
 /// The last unsignaled fence of `list` from `vm_id` itself goes to `to_wait`; signaled ones leave.
 fn same_vm_fences(list: &mut KVec<(u32, Fence)>, vm_id: u32, to_wait: &mut Option<Fence>) {
-    let mut i = 0usize;
-    while i < list.len() {
-        if shim::fence_is_signaled(list[i].1.raw()) {
-            let _ = list.swap_remove(i);
-        } else {
-            if list[i].0 == vm_id {
-                *to_wait = Some(list[i].1.clone());
-            }
-            i += 1;
+    list.retain(|(id, f)| {
+        if shim::fence_is_signaled(f.raw()) {
+            return false;
         }
-    }
+        if *id == vm_id {
+            *to_wait = Some(f.clone());
+        }
+        true
+    });
 }
 
 #[derive(Copy, Clone)]
@@ -1092,15 +1090,21 @@ pub(crate) const fn classic_share_contended(contended_ns: Option<u64>, now: u64)
     }
 }
 
-/// Whether a Classic compute claim of `vm_id` must wait behind its own in-flight compute while
-/// the engine is contended (`contended == true`): caps to 1 in-flight compute so waiting VMs
-/// (e.g. a compositor) can enter between commands (drm/asahi #5417).
+/// Keep one successor queued to cover the CPU wakeup after a compute retires.
+/// Once a peer is owed a turn, drain both flights before admitting more work.
+pub(crate) const CLASSIC_SHARE_COMPUTE_DEPTH: usize = 2;
+
 pub(crate) const fn classic_compute_share_capped(
     contended: bool,
-    own_active: bool,
-    own_publishing: bool,
+    peer_waiting: bool,
+    own_active: usize,
+    own_publishing: usize,
 ) -> bool {
-    contended && (own_active || own_publishing)
+    if !contended {
+        return false;
+    }
+    let limit = if peer_waiting { 1 } else { CLASSIC_SHARE_COMPUTE_DEPTH };
+    own_active.saturating_add(own_publishing) >= limit
 }
 
 pub(crate) const fn classic_waiter_live(waits: Option<bool>, since: u64, now: u64) -> bool {
@@ -1136,44 +1140,26 @@ pub(crate) fn classic_outranked(
     vm_id: u32, prio: u8, waiters: impl IntoIterator<Item = (u32, u8)>,
 ) -> bool { waiters.into_iter().any(|(v, p)| v != vm_id && p < prio) }
 
+// Keep publication order so a compute claimant can wait for the oldest or newest flight.
 fn sweep_signaled(list: &mut KVec<(u32, Fence)>) {
-    let mut i = 0usize;
-    while i < list.len() {
-        if shim::fence_is_signaled(list[i].1.raw()) {
-            let _ = list.swap_remove(i);
-        } else {
-            i += 1;
-        }
-    }
+    list.retain(|(_, f)| !shim::fence_is_signaled(f.raw()));
 }
 
 fn other_vms_fences(list: &mut KVec<(u32, Fence)>, vm_id: u32, to_wait: &mut Option<Fence>) {
-    let mut i = 0usize;
-    while i < list.len() {
-        if shim::fence_is_signaled(list[i].1.raw()) {
-            let _ = list.swap_remove(i);
-        } else {
-            if list[i].0 != vm_id {
-                *to_wait = Some(list[i].1.clone());
-            }
-            i += 1;
+    list.retain(|(id, f)| {
+        if shim::fence_is_signaled(f.raw()) {
+            return false;
         }
-    }
+        if *id != vm_id {
+            *to_wait = Some(f.clone());
+        }
+        true
+    });
 }
 
 fn note_newest(list: &mut KVec<(u32, Fence)>, vm_id: u32, fence: &Fence) {
-    let mut updated = false;
-    let mut i = 0usize;
-    while i < list.len() {
-        if list[i].0 == vm_id {
-            list[i].1 = fence.clone();
-            updated = true;
-            i += 1;
-        } else if shim::fence_is_signaled(list[i].1.raw()) {
-            let _ = list.swap_remove(i);
-        } else { i += 1; }
-    }
-    if !updated { let _ = list.push_within_capacity((vm_id, fence.clone())); }
+    list.retain(|(id, f)| *id != vm_id && !shim::fence_is_signaled(f.raw()));
+    let _ = list.push_within_capacity((vm_id, fence.clone()));
 }
 
 impl ClassicEngineTrack {
@@ -1320,15 +1306,20 @@ impl ClassicEngineTrack {
     /// - While contended (`is_contended(now)`), yields to any other VM's waiting queue with
     ///   equal or higher effective priority that is ahead of `turn.queue` (or any such waiter
     ///   when `turn.queue` is not yet in `waiting`), so a compute stream released from the
-    ///   1-in-flight share cap cannot reclaim the engine ahead of a waiting peer VM for
+    ///   share cap cannot reclaim the engine ahead of a waiting peer VM for
     ///   `CLASSIC_AGE_TURNS` publications.
     /// - When `is_long` is true on a chip that separates same-VM renders from long compute,
     ///   also yields to any waiting or woken same-VM non-long queue (renders or short compute)
     ///   with equal or higher effective priority ahead of `turn.queue`, preventing long compute
     ///   from starving same-VM work after `long_compute_gap_ns` expires.
-    /// - While contended (`is_contended(now)`), short compute also yields to an earlier-queued
-    ///   or woken same-VM short compute waiter so queues sharing the 1-in-flight contended cap
-    ///   rotate fairly in arrival order instead of starving a render queue's follow-up compute.
+    /// - While contended, same-VM short queues rotate with short peers and long queues
+    ///   with long peers by effective priority, then arrival order, letting the depth-2
+    ///   pipeline drain for a directed handoff.
+    /// - While contended, a short compute claimant still runs ahead of a freshly parked
+    ///   equal-priority same-VM `LongCompute` waiter (preserving render-adjacent compute
+    ///   blits), but yields to a same-VM `LongCompute` waiter with strictly higher effective
+    ///   priority, or one that has aged by at least `CLASSIC_AGE_TURNS` publications to equal
+    ///   effective priority, bounding short-to-long starvation.
     pub(crate) fn compute_yields_to_waiter(
         &self,
         turn: ClassicTurn,
@@ -1347,13 +1338,25 @@ impl ClassicEngineTrack {
             if w.queue == turn.queue {
                 return false;
             }
+            let w_waited = self.pub_turn.saturating_sub(w.since_turn);
+            let w_eff = classic_effective_prio(w.prio, w_waited);
             let same_vm_long_yield = is_long
                 && w.vm_id == vm_id
                 && !matches!(w.kind, ClassicWaitKind::LongCompute { .. });
             let same_vm_contended_comp = contended
                 && w.vm_id == vm_id
-                && matches!(w.kind, ClassicWaitKind::Compute { .. });
-            if w.vm_id == vm_id && !same_vm_long_yield && !same_vm_contended_comp {
+                && (matches!(w.kind, ClassicWaitKind::Compute { .. })
+                    || (is_long && matches!(w.kind, ClassicWaitKind::LongCompute { .. })));
+            let same_vm_short_to_long = contended
+                && !is_long
+                && w.vm_id == vm_id
+                && matches!(w.kind, ClassicWaitKind::LongCompute { .. })
+                && (w_eff < my_eff || (w_eff == my_eff && w_waited >= CLASSIC_AGE_TURNS));
+            if w.vm_id == vm_id
+                && !same_vm_long_yield
+                && !same_vm_contended_comp
+                && !same_vm_short_to_long
+            {
                 return false;
             }
             if w.gate.is_none() && now.saturating_sub(w.since) < CLASSIC_WAITER_GRACE_NS {
@@ -1362,8 +1365,6 @@ impl ClassicEngineTrack {
             if !contended && !same_vm_long_yield {
                 return false;
             }
-            let w_eff =
-                classic_effective_prio(w.prio, self.pub_turn.saturating_sub(w.since_turn));
             if w_eff < my_eff {
                 return true;
             }
@@ -1401,14 +1402,9 @@ impl ClassicEngineTrack {
 
     pub(crate) fn engine_busy(&mut self, to_wait: &mut Option<Fence>) -> bool {
         for list in [&mut self.active_comps, &mut self.active_renders] {
-            let mut i = 0usize;
-            while i < list.len() {
-                if shim::fence_is_signaled(list[i].1.raw()) {
-                    let _ = list.swap_remove(i);
-                } else {
-                    *to_wait = Some(list[i].1.clone());
-                    i += 1;
-                }
+            sweep_signaled(list);
+            if let Some((_, f)) = list.last() {
+                *to_wait = Some(f.clone());
             }
         }
         to_wait.is_some() || !self.pub_comps.is_empty() || !self.pub_renders.is_empty()
@@ -1488,6 +1484,14 @@ impl ClassicEngineTrack {
         own
     }
 
+    // A queue parked on a directed gate is itself waiting for a turn. Keep the
+    // drain rule for handoff between queues. Other VMs have already been excluded.
+    fn compute_waiter_blocked(&self, now: u64) -> bool {
+        classic_compute_share_capped(
+            self.is_contended(now), true, self.active_comps.len(), self.pub_comps.len(),
+        )
+    }
+
     fn waiter_blocked(&self, w: &ClassicWaiter, now: u64) -> bool {
         if self.initbm.is_some() {
             return true;
@@ -1520,11 +1524,7 @@ impl ClassicEngineTrack {
                 {
                     return true;
                 }
-                if classic_compute_share_capped(
-                    self.is_contended(now),
-                    self.active_comps.iter().any(|(id, _)| *id == w.vm_id),
-                    self.pub_comps.contains(&w.vm_id),
-                ) {
+                if self.compute_waiter_blocked(now) {
                     return true;
                 }
                 if rt {
@@ -1542,11 +1542,7 @@ impl ClassicEngineTrack {
                 {
                     return true;
                 }
-                if classic_compute_share_capped(
-                    self.is_contended(now),
-                    self.active_comps.iter().any(|(id, _)| *id == w.vm_id),
-                    self.pub_comps.contains(&w.vm_id),
-                ) {
+                if self.compute_waiter_blocked(now) {
                     return true;
                 }
                 if self.long_compute_gap_ns != 0
@@ -1727,6 +1723,33 @@ impl ClassicEngineTrack {
         (own, next)
     }
 
+    /// A publishing claim counts against the budget even before it has a fence.
+    /// Wait for the first free slot to refill the pipeline, or drain for a peer.
+    pub(crate) fn compute_share_blocker(
+        &self, vm_id: u32, peer_waiting: bool, now: u64,
+    ) -> Option<Option<Fence>> {
+        let contended = self.is_contended(now);
+        if !contended {
+            return None;
+        }
+        let mut own_active = 0;
+        let mut oldest_own_comp = None;
+        let mut newest_own_comp = None;
+        for (id, f) in &self.active_comps {
+            if *id == vm_id && !shim::fence_is_signaled(f.raw()) {
+                own_active += 1;
+                oldest_own_comp.get_or_insert(f);
+                newest_own_comp = Some(f);
+            }
+        }
+        let own_pub = self.pub_comps.iter().filter(|&&id| id == vm_id).count();
+        if !classic_compute_share_capped(contended, peer_waiting, own_active, own_pub) {
+            return None;
+        }
+        let wait_fence = if peer_waiting { newest_own_comp } else { oldest_own_comp };
+        Some(wait_fence.cloned())
+    }
+
     /// Check same-VM compute blockers (`rt_compute_blocker`, `pub_rt`,
     /// `vm_pipe_blocker`) that do not park on a `ClassicEngineTrack` gate.
     pub(crate) fn compute_local_blocker(
@@ -1735,9 +1758,16 @@ impl ClassicEngineTrack {
         pipe: u64,
         rt: bool,
         limit: usize,
+        now: u64,
     ) -> Option<Option<Fence>> {
         sweep_signaled(&mut self.active_comps);
-        self.active_rt.retain(|(_, f)| !shim::fence_is_signaled(f.raw()));
+        sweep_signaled(&mut self.active_rt);
+        // The pipe limit allows reuse of the same pipe. Keep contended RT at one flight.
+        if rt && self.is_contended(now) {
+            if let Some((_, f)) = self.active_comps.iter().find(|(id, _)| *id == vm_id) {
+                return Some(Some(f.clone()));
+            }
+        }
         if let Some(f) = rt_compute_blocker(&self.active_comps, &self.active_rt, vm_id, rt) {
             return Some(Some(f));
         }
@@ -1776,6 +1806,11 @@ impl ClassicEngineTrack {
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn set_sep_long_for_test(&mut self, sep_long: bool) {
         self.sep_long = sep_long;
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn advance_pub_turn_for_test(&mut self, turns: u64) {
+        self.pub_turn = self.pub_turn.wrapping_add(turns);
     }
 
     #[cfg(CONFIG_KUNIT = "y")]
@@ -9747,32 +9782,32 @@ impl Firmware {
                 grace_delay = delay;
                 Ok(ClassicBegin::Blocked(None))
             } else {
-                /* While another VM recently contended for the engine, keep at most one compute
-                 * flight active per VM so waiting compositor frames enter between compute commands
-                 * (#5417). */
-                let own_comp = tr
-                    .active_comps
-                    .iter()
-                    .rev()
-                    .find(|(id, f)| *id == vm_id && !shim::fence_is_signaled(f.raw()))
-                    .map(|(_, f)| f.clone());
-                let own_pub = tr.pub_comps.contains(&vm_id);
+                let peer_waiting = tr.compute_yields_to_waiter(turn, vm_id, is_long, now);
                 let limit = if rt { 1 } else { usize::from(self.spec.vm_compute_pipes) };
-                if classic_compute_share_capped(tr.is_contended(now), own_comp.is_some(), own_pub) {
-                    let gate = tr.register_waiter(turn, vm_id, kind, own_comp, now);
-                    let (n, delay) = tr.take_next_wakes(now, &mut wakes);
-                    wake_n = n;
-                    grace_delay = delay;
-                    Ok(ClassicBegin::Blocked(gate))
-                } else if let Some(blocker) = tr.compute_local_blocker(vm_id, pipe, rt, limit) {
-                    let (own, n, delay) = tr.forget_waiter_batch(turn.queue, now, &mut wakes);
-                    own_gate = own;
-                    wake_n = n;
-                    grace_delay = delay;
-                    Ok(ClassicBegin::Blocked(blocker))
-                } else if tr.outranked(turn, vm_id)
-                    || tr.compute_yields_to_waiter(turn, vm_id, is_long, now)
-                {
+                let blocker = tr.compute_share_blocker(vm_id, peer_waiting, now)
+                    .or_else(|| tr.compute_local_blocker(vm_id, pipe, rt, limit, now));
+                if let Some(wait_fence) = blocker {
+                    // Keep a different queue's place in the same-VM rotation. A stream
+                    // refilling its own pipe can sleep directly on the retiring fence.
+                    if !peer_waiting
+                        && tr.is_contended(now)
+                        && wait_fence.as_ref().is_some_and(|f| {
+                            shim::fence_context_seqno(f.raw()).0 != pipe
+                        })
+                    {
+                        let gate = tr.register_waiter(turn, vm_id, kind, wait_fence, now);
+                        let (n, delay) = tr.take_next_wakes(now, &mut wakes);
+                        wake_n = n;
+                        grace_delay = delay;
+                        Ok(ClassicBegin::Blocked(gate))
+                    } else {
+                        let (own, n, delay) = tr.forget_waiter_batch(turn.queue, now, &mut wakes);
+                        own_gate = own;
+                        wake_n = n;
+                        grace_delay = delay;
+                        Ok(ClassicBegin::Blocked(wait_fence))
+                    }
+                } else if tr.outranked(turn, vm_id) || peer_waiting {
                     let gate = tr.register_waiter(turn, vm_id, kind, None, now);
                     let (n, delay) = tr.take_next_wakes(now, &mut wakes);
                     wake_n = n;
@@ -9900,15 +9935,10 @@ impl Firmware {
         let now_mono = crate::fence::now_ns();
         let mut tr = self.classic_engine_track.lock();
         tr.sep_long = !self.spec.render_beside_long_compute;
-        let mut i = 0usize;
-        while i < tr.active_comps.len() {
-            if shim::fence_is_signaled(tr.active_comps[i].1.raw()) {
-                let _ = tr.active_comps.swap_remove(i);
-            } else { i += 1; }
-        }
+        sweep_signaled(&mut tr.active_comps);
         tr.prune_comp_timing(now_mono);
         if rt {
-            tr.active_rt.retain(|(_, f)| !shim::fence_is_signaled(f.raw()));
+            sweep_signaled(&mut tr.active_rt);
             let _ = tr.active_rt.push_within_capacity((vm_id, fence.clone()));
         }
         tr.pub_turn = tr.pub_turn.wrapping_add(1);
