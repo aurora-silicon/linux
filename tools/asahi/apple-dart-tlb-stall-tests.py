@@ -543,12 +543,12 @@ class Tree:
         return result
 
 
-def build_j700(dtc, tmp):
-    """Preprocess and compile the J700 tree, as scripts/Makefile.dtbs does."""
+def build_tree(dtc, tmp, source):
+    """Preprocess and compile an Apple tree, as scripts/Makefile.dtbs does."""
     text = subprocess.check_output(['cpp', '-nostdinc', '-undef', '-D__DTS__',
                                     '-I', str(ROOT / 'scripts/dtc/include-prefixes'),
-                                    '-x', 'assembler-with-cpp', str(ROOT / J700)])
-    dtb = Path(tmp) / 't8140-j700.dtb'
+                                    '-x', 'assembler-with-cpp', str(source)])
+    dtb = Path(tmp) / source.with_suffix('.dtb').name
     subprocess.run([dtc, '-q', '-I', 'dts', '-O', 'dtb', '-o', str(dtb)], input=text, check=True)
     return Tree(dtb.read_bytes())
 
@@ -653,7 +653,7 @@ def main():
 
     failed = False
     with tempfile.TemporaryDirectory(prefix='dart-tlb-stall-') as tmp:
-        tree = build_j700(args.dtc, tmp) if scanout else None
+        tree = build_tree(args.dtc, tmp, ROOT / J700) if scanout else None
         code = ('\n'.join(defines) + PRELUDE + '\n'.join(bodies) +
                 (dt_table(tree) if tree else '') + MAIN)
         source = Path(tmp) / 'production.c'

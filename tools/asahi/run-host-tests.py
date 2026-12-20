@@ -654,6 +654,7 @@ ASAHI_TESTS = {
                                    'ignore-no-window-r0', 'ignore-no-window-ctrl',
                                    'reject-mapping-only',
                                    'skip-ctrl-length', 'ignore-ctrl', 'wrong-default-ctrl'), out()),
+    'apple-dart-dcp-dtb-tests.py': [(['--dtc', '{dtc}'], PASS)],
     'apple-dart-dcp-placeholder-tests.py': [([], PASS), (['--keep-placeholders'], KILL)],
     'apple-dart-fw-tests.py': [(out(), PASS)],
     'apple-dart-fw-harness-tests.py': [([], PASS)],
