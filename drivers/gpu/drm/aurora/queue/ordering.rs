@@ -10,6 +10,42 @@ pub(super) const OUT_LEAVES: usize = COMPUTE_CHANNELS_MAX + RENDER_PAIRS_MAX + F
 const _: () = assert!(OUT_LEAVES == 8);
 pub(super) const SIBLING_MIN_IN_FLIGHT: usize = 2;
 pub(super) const SIBLING_HEADROOM_BACKOFF_NS: u64 = 10_000_000;
+/// How long a G17P queue whose second render pair could not get or keep its render pool, or
+/// gave it back under pool pressure, runs on one pair before it asks for one again.
+pub(super) const RENDER_SIBLING_BACKOFF_NS: u64 = 1_000_000_000;
+/// How long a G17P queue whose idle second render pair was given back
+/// ([`G17P_SIBLING_IDLE_NS`]) runs on one pair before it may claim one again: its renders kept
+/// to the first pair, and a rebuilt pair costs a graph and a whole render pool.
+const G17P_SIBLING_DROP_BACKOFF_NS: u64 = 4_000_000_000;
+/// Idle give-backs in a row after which the backoff stops doubling (4 s << 4 = 64 s).
+const G17P_SIBLING_DROP_BACKOFF_SHIFT_MAX: u8 = 4;
+/// Renders a G17P second pair must have taken before its idle give-back resets the backoff.
+const G17P_SIBLING_USEFUL_RENDERS: u32 = 64;
+
+/// How long a G17P queue waits before it may claim a second render pair again after the
+/// `streak`th idle give-back in a row of a second pair that took fewer than
+/// [`G17P_SIBLING_USEFUL_RENDERS`] renders: 4 s, doubling up to 64 s.
+pub(crate) const fn g17p_sibling_drop_backoff(streak: u8) -> u64 {
+    let shift = if streak > G17P_SIBLING_DROP_BACKOFF_SHIFT_MAX {
+        G17P_SIBLING_DROP_BACKOFF_SHIFT_MAX
+    } else { streak };
+    G17P_SIBLING_DROP_BACKOFF_NS << shift
+}
+/// The idle give-back streak after a second pair that took `renders` renders was given back.
+pub(crate) const fn g17p_sibling_drop_streak(streak: u8, renders: u32) -> u8 {
+    if renders >= G17P_SIBLING_USEFUL_RENDERS { 0 } else { streak.saturating_add(1) }
+}
+
+/// Whether a G17P render placed on one pair would go to a second, idle pair if the queue held
+/// one ([`render_pair`] with that pair added): only then is a second pair worth its graph and
+/// pool.
+pub(crate) fn g17p_sibling_demand(
+    pair0: (usize, u64, bool), depth: usize, join: Option<usize>, burst: impl FnOnce() -> bool,
+) -> bool {
+    let pairs = [pair0, (0, 0, false)];
+    render_pair(&pairs, depth, join, false) == 1 || (join.is_none() && burst()
+        && render_pair(&pairs, depth, join, true) == 1)
+}
 pub(crate) fn compute_kick_count(is_m5: bool, shared: u64, local: u64) -> u32 {
     (if is_m5 { shared } else { local }) as u32
 }
@@ -752,6 +788,14 @@ impl RenderLog {
     ) -> Option<(u32, u64)> {
         if overlap.is_some() && overlap == last { return last; }
         overlap.max(fs_kick_through(last, self.through(target, pair)))
+    }
+    /// The newest render of `pair` in the log whose stamp is past `retired`: still in flight.
+    /// The log holds more renders than both pairs can have in flight, so none older is.
+    pub(crate) fn newest_live(&self, pair: usize, retired: u64) -> Option<RenderMark> {
+        let floor = self.newest.saturating_sub(RENDER_LOG as u64);
+        self.marks.iter()
+            .filter(|m| m.seq > floor && usize::from(m.pair) == pair && m.stamp > retired)
+            .max_by_key(|m| m.seq).copied()
     }
     pub(crate) fn clear_pair(&mut self, pair: usize) {
         for m in self.marks.iter_mut() {

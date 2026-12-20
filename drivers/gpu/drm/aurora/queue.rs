@@ -5,7 +5,7 @@
 //! management, and direct Classic 27.2 / SKSM hardware dispatch.
 
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use kernel::alloc::kvec::{InsertError, PushError};
 use kernel::bindings;
 use kernel::device::{Bound, Device};
@@ -179,6 +179,15 @@ struct QueueInner {
     sksm_render: Option<KBox<SksmRenderGraph>>,
     render_sibling: Option<RenderSibling>,
     render_sibling_claimed: bool,
+    /// When this queue last placed a render on its second render pair (or built it).
+    render_sibling_used_ns: u64,
+    /// Give the second render pair back at the next kick (`G17pPairPolicy::Gated`): it sat idle.
+    render_sibling_drop: bool,
+    /// Renders placed on the current second render pair since it was built.
+    render_sibling_renders: u32,
+    /// Idle give-backs in a row of second pairs that took few renders
+    /// ([`g17p_sibling_drop_backoff`]).
+    render_sibling_drop_streak: u8,
     render_order: [u64; RENDER_PAIRS_MAX],
     render_seq: u64,
     ring_renders: u64,
@@ -353,6 +362,17 @@ impl QueueInner {
     }
     fn forget_live(&mut self, pair: usize, pairs: usize) {
         if let Some(live) = self.render_live.as_mut() { clear_live_render_pair(live, pair, pairs); }
+    }
+    /// Forget the second render pair's kicks; returns whether a built one never took a render.
+    fn forget_sibling(&mut self, pairs: usize) -> bool {
+        let unused = self.render_sibling.is_some() && self.render_sibling_renders == 0;
+        self.render_sibling_renders = 0;
+        self.last_fs_kick[1] = None;
+        self.render_order[1] = 0;
+        self.forget_live(1, pairs);
+        self.render_log.clear_pair(1);
+        self.render_sibling_drop = false;
+        unused
     }
     fn render_graph(&mut self, pair: usize) -> Result<&mut SksmRenderGraph> {
         match pair {
@@ -604,7 +624,7 @@ pub(crate) fn render_scs_pages(
         crate::rt::classic::required_render_seeds(cores, clusters, &pages)?;
         return Ok(pages);
     }
-    let pairs = u8::try_from(spec.queue_render_pairs(clusters, cores)).map_err(|_| EINVAL)?;
+    let pairs = g17p_pool_pairs(spec)?;
     let blocks = crate::rt::g17p_render_blocks(cores, clusters, pages, pairs)?;
     g17p_pool_fits(blocks)?;
     Ok(pages)
@@ -850,7 +870,10 @@ impl Queue {
                     comp_visibility: [ComputeVisibility::default(); COMPUTE_CHANNELS_MAX],
                     comp_seq: 0, sksm_render: None, render_sibling: None, sibling_backoff_until: 0,
                     render_sibling_backoff_until: 0,
-                    render_sibling_claimed: false, render_order: [0; RENDER_PAIRS_MAX],
+                    render_sibling_claimed: false,
+                    render_sibling_used_ns: 0, render_sibling_drop: false,
+                    render_sibling_renders: 0, render_sibling_drop_streak: 0,
+                    render_order: [0; RENDER_PAIRS_MAX],
                     render_seq: 0, ring_renders: 0, renders_published: 0, render_log,
                     ring_computes: 0, computes_published: 0, comp_log, qid_claim: None,
                     sksm_render_claim: None, last_use_ns: [0; 2], last_was_compute: true,

@@ -53,7 +53,7 @@ impl Queue {
         Ok(())
     }
     pub(super) fn g17p_render_blocks(&self, pages: [u16; 2]) -> Result<usize> {
-        let pairs = u8::try_from(self.render_pairs).map_err(|_| EINVAL)?;
+        let pairs = g17p_pool_pairs(self.spec)?;
         crate::rt::g17p_render_blocks(self.num_cores, self.num_clusters, pages, pairs)
     }
     pub(super) fn g17p_render_need(&self) -> Result<usize> {
@@ -386,14 +386,15 @@ impl Queue {
         pool_claim: &mut [Option<G17pCompPoolClaim<'_>>; 2],
         pkt_buf: &mut [u8], plan: &mut KeepPlan, publishes: bool,
     ) -> Result<KVec<(u32, KBox<TsDropNode>)>> {
-        let (cons_start, ring_vmap_ptr) = {
-            let g = self.inner.lock();
+        let (cons_start, ring_vmap_ptr, drop_sibling) = {
+            let mut g = self.inner.lock();
             if g.destroyed || g.closed != Closed::Open
                 || self.vm.is_faulted() || prod_bytes.wrapping_sub(g.cons_bytes) > self.ring_bytes {
                 return Ok(KVec::new());
             }
-            (g.cons_bytes, g.ring_vmap_ptr)
+            (g.cons_bytes, g.ring_vmap_ptr, core::mem::take(&mut g.render_sibling_drop))
         };
+        if drop_sibling { self.drop_idle_render_sibling(None); }
         // SAFETY: the ring BO's vmap covers `self.ring_bytes` bytes of the pinned shmem BO and
         // `self.pending_kick` serializes all `KICK` ioctls (only `KICK` advances `cons_bytes`).
         let ring_view =
@@ -893,23 +894,27 @@ impl Queue {
                     let need_build = backoff_ok
                         && !has_sib
                         && (g.render_sibling_claimed
-                            || render_sibling_demand(
-                                self.render_stamp_slot.in_flight(),
-                                !g.backlog[LANE_RENDER].is_empty(),
-                                has_render_burst(),
-                            ));
+                            || (is_m5
+                                && render_sibling_demand(
+                                    self.render_stamp_slot.in_flight(),
+                                    !g.backlog[LANE_RENDER].is_empty(),
+                                    has_render_burst(),
+                                )));
                     if need_build && !g.render_sibling_claimed {
                         g.render_sibling_claimed = self.try_claim_render_sibling();
                     }
                     (need_build && g.render_sibling_claimed, has_sib, backoff_ok)
                 };
                 if need_build {
+                    let g17p_blocks = if is_m5 { 0 } else { g17p_rend_blocks };
+                    let mut installed = false;
                     let built = self.quota.claim(QuotaKind::SksmSecondGraph)
                         .and_then(|claim| self.build_render_sibling(ddev, claim));
                     match built {
                         Ok(mut sib) => {
                             let sized = self.presize_new_render_sibling(
                                 ddev, &mut sib.graph, &render_targets, need_m5_mesh, max_m5_rend,
+                                g17p_blocks,
                             );
                             let (rejected, failed) = if sized.is_ok() {
                                 let mut g = self.inner.lock();
@@ -921,15 +926,23 @@ impl Queue {
                                         }
                                     }
                                     g.render_sibling = Some(sib);
+                                    g.render_sibling_used_ns = shim::timer_ns();
+                                    g.render_sibling_renders = 0;
                                     self.sync_has_sibling_stamps(&g);
+                                    installed = true;
+                                    if !is_m5 {
+                                        G17P_PAIR_STATS.siblings.fetch_add(1, Ordering::Relaxed);
+                                    }
                                     (None, false)
                                 } else { (Some(sib), false) }
                             } else {
-                                let mut g = self.inner.lock();
-                                g.render_sibling_backoff_until =
-                                    shim::timer_ns().saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
-                                g.render_sibling_claimed = false;
-                                (Some(sib), true)
+                                if is_m5 {
+                                    let mut g = self.inner.lock();
+                                    g.render_sibling_backoff_until = shim::timer_ns()
+                                        .saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+                                    g.render_sibling_claimed = false;
+                                }
+                                (Some(sib), is_m5)
                             };
                             if let Some(mut sib) = rejected {
                                 self.release_sksm_render(
@@ -941,14 +954,17 @@ impl Queue {
                             }
                         }
                         Err(_) => {
-                            let mut g = self.inner.lock();
-                            g.render_sibling_backoff_until =
-                                shim::timer_ns().saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
-                            g.render_sibling_claimed = false;
-                            drop(g);
-                            self.unclaim_render_sibling_if_unclaimed();
+                            if is_m5 {
+                                let mut g = self.inner.lock();
+                                g.render_sibling_backoff_until =
+                                    shim::timer_ns().saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+                                g.render_sibling_claimed = false;
+                                drop(g);
+                                self.unclaim_render_sibling_if_unclaimed();
+                            }
                         }
                     }
+                    if !installed && !is_m5 { self.back_off_render_sibling(); }
                 }
                 let prepare_sib = (has_sib && backoff_ok)
                     || (need_build && self.inner.lock().render_sibling.is_some());
@@ -959,9 +975,15 @@ impl Queue {
                             g17p_rend_blocks,
                         )
                     });
+                    /* An idle G17P second pair that cannot grow is given back: its renders run on
+                     * the first pair. */
                     if sib_res.is_err() {
-                        self.inner.lock().render_sibling_backoff_until =
-                            shim::timer_ns().saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+                        if is_m5
+                            || !self.drop_idle_render_sibling(Some(RENDER_SIBLING_BACKOFF_NS))
+                        {
+                            self.inner.lock().render_sibling_backoff_until =
+                                shim::timer_ns().saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+                        }
                     }
                 }
             }
@@ -1061,11 +1083,12 @@ impl Queue {
                 && g.render_sibling.is_none()
                 && sib_backoff_ok
                 && (g.render_sibling_claimed
-                    || render_sibling_demand(
-                        self.render_stamp_slot.in_flight(),
-                        false,
-                        has_render_burst(),
-                    ))
+                    || (is_m5
+                        && render_sibling_demand(
+                            self.render_stamp_slot.in_flight(),
+                            false,
+                            has_render_burst(),
+                        )))
             {
                 return false;
             }
@@ -1462,8 +1485,34 @@ impl Queue {
     pub(super) fn presize_new_render_sibling(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, sr: &mut SksmRenderGraph,
         render_targets: &[(SksmTargetLayout, uapi::drm_aurora_pkt_render)], need_m5_mesh: bool,
-        max_m5_rend: Option<PoolGeometry>,
+        max_m5_rend: Option<PoolGeometry>, g17p_blocks: usize,
     ) -> Result {
+        if g17p_blocks > sr.g17p_pool_blocks() {
+            if g17p_blocks > crate::rt::G17P_MAX_BLOCKS { return Err(EINVAL); }
+            let pool0 = SksmPoolLayout::g17p_with_blocks(true, 0, g17p_blocks);
+            let bytes = pool0.total as u64;
+            /* Optional: never vacates another queue's pool for it. */
+            let obj = self.alloc_sksm_pool_obj(
+                ddev, true, 1, bytes, g17p_blocks, pool0.table_bytes, 0, false,
+            )?;
+            let pool = SksmPoolLayout::g17p_with_blocks(true, obj.gva, g17p_blocks);
+            if let Err(e) = pool.seed_tables(obj.mem()) {
+                self.vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
+                return Err(e);
+            }
+            let mut pending = Some(obj);
+            let res = sr.install_render_pool_unlocked(
+                self.vm.id, self.vm.asid(), &mut pending, g17p_blocks, pool,
+            );
+            if let Some(unused) = pending {
+                self.vm.unmap_internal_ranges(&[(unused.gva, unused.bytes)]);
+            }
+            match res {
+                Ok(Some(old)) => self.vm.unmap_internal_ranges(&[(old.obj.gva, old.obj.bytes)]),
+                Ok(None) => {}
+                Err(e) => return Err(e),
+            }
+        }
         for (layout, _) in render_targets.iter() {
             let plan = sr.targets
                 .plan_growth_unlocked(&self.fw, &self.vm, layout).map_err(|r| r.err)?;
@@ -1641,6 +1690,9 @@ impl Queue {
         let va = match crate::target::PoolVaGuard::reserve(&self.fw, bytes, align, top_down) {
             Ok(va) => va,
             Err(e) if e == ENOSPC && allow_vacate => {
+                if !self.spec.is_m5_family() {
+                    self.fw.note_g17p_pool_pressure();
+                }
                 let me = core::ptr::from_ref(self);
                 let wait_ns = (u64::from(self.wait_timeout_ms()) * 1_000_000)
                     .max(G17P_PRESSURE_WAIT_NS);

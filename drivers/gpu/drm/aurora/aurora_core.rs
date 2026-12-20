@@ -63,6 +63,10 @@ kernel::module_platform_driver! {
             default: 5000,
             description: "Hardware hang timeout in milliseconds",
         },
+        render_pairs: u8 {
+            default: 0,
+            description: "Render pairs per queue on the 32-core M4 Max (0=auto: two, 1=one)",
+        },
         g13_g14_support: i32 {
             default: -1,
             description: "M1/M2 (G13/G14) binding (-1=auto: off with DRM_ASAHI, 0=off, 1=on)",

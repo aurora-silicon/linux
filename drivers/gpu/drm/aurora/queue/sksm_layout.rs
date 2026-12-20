@@ -159,6 +159,12 @@ pub(crate) fn sksm_pool_windows(
     }
 }
 
+/// Render pairs one render pool serves (`rt::g17p_render_blocks`): every pair of a queue on M5,
+/// one on G17P, where each render pair's graph has a pool of its own.
+pub(crate) fn g17p_pool_pairs(spec: &crate::chip::ChipSpec) -> Result<u8> {
+    if spec.is_m5_family() { u8::try_from(spec.render_pairs()).map_err(|_| EINVAL) } else { Ok(1) }
+}
+
 pub(crate) fn g17p_pool_fits(blocks: usize) -> Result {
     let total = u64::try_from(SksmPoolLayout::g17p_with_blocks(false, 0, blocks).total)
         .map_err(|_| E2BIG)?;
@@ -335,6 +341,253 @@ const _: () = {
     assert!(air.total as u64 <= crate::target::M5_DEFAULT_POOL_SLOT);
     assert!(mbp.total as u64 <= crate::target::M5_DEFAULT_POOL_SLOT);
 };
+
+/// How G17P queues with two render pairs place and order their renders (debugfs `cached_pool`),
+/// so that a trial shows the second pair takes renders, why a render went where it did, and
+/// what the pairs wait on each other for. A wait counts only when the kick it names has not yet
+/// retired: one on finished work is not emitted at all.
+pub(crate) struct G17pPairStats {
+    pub(crate) kicks: [AtomicU64; RENDER_PAIRS_MAX],
+    pub(crate) spread: AtomicU64,
+    pub(crate) place_overlap: AtomicU64,
+    pub(crate) place_prefix: AtomicU64,
+    pub(crate) place_load: AtomicU64,
+    pub(crate) ta_waits: AtomicU64,
+    pub(crate) fs_waits: AtomicU64,
+    pub(crate) ta_prefix: AtomicU64,
+    pub(crate) ta_overlap: AtomicU64,
+    pub(crate) ta_order: AtomicU64,
+    pub(crate) ta_partial: AtomicU64,
+    pub(crate) prefix_none: AtomicU64,
+    pub(crate) prefix_ta_prev: AtomicU64,
+    pub(crate) prefix_ta_exact: AtomicU64,
+    pub(crate) prefix_frag_prev: AtomicU64,
+    pub(crate) prefix_frag_exact: AtomicU64,
+    pub(crate) siblings: AtomicU64,
+    pub(crate) sibling_light: AtomicU64,
+    pub(crate) sibling_no_room: AtomicU64,
+    pub(crate) sibling_dropped: AtomicU64,
+    pub(crate) sibling_unused: AtomicU64,
+    pub(crate) sibling_no_demand: AtomicU64,
+}
+
+pub(crate) static G17P_PAIR_STATS: G17pPairStats = G17pPairStats {
+    kicks: [const { AtomicU64::new(0) }; RENDER_PAIRS_MAX],
+    spread: AtomicU64::new(0),
+    place_overlap: AtomicU64::new(0),
+    place_prefix: AtomicU64::new(0),
+    place_load: AtomicU64::new(0),
+    ta_waits: AtomicU64::new(0),
+    fs_waits: AtomicU64::new(0),
+    ta_prefix: AtomicU64::new(0),
+    ta_overlap: AtomicU64::new(0),
+    ta_order: AtomicU64::new(0),
+    ta_partial: AtomicU64::new(0),
+    prefix_none: AtomicU64::new(0),
+    prefix_ta_prev: AtomicU64::new(0),
+    prefix_ta_exact: AtomicU64::new(0),
+    prefix_frag_prev: AtomicU64::new(0),
+    prefix_frag_exact: AtomicU64::new(0),
+    siblings: AtomicU64::new(0),
+    sibling_light: AtomicU64::new(0),
+    sibling_no_room: AtomicU64::new(0),
+    sibling_dropped: AtomicU64::new(0),
+    sibling_unused: AtomicU64::new(0),
+    sibling_no_demand: AtomicU64::new(0),
+};
+static G17P_PAIR1_SEEN: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn bump(a: &AtomicU64) { a.fetch_add(1, Ordering::Relaxed); }
+
+impl G17pPairStats {
+    pub(crate) fn rows(&self) -> [(&'static str, u64); 24] {
+        let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        [
+            ("render_pair0_kicks", ld(&self.kicks[0])), ("render_pair1_kicks", ld(&self.kicks[1])),
+            ("render_pair_spread", ld(&self.spread)),
+            ("render_pair_place_overlap", ld(&self.place_overlap)),
+            ("render_pair_place_prefix", ld(&self.place_prefix)),
+            ("render_pair_place_load", ld(&self.place_load)),
+            ("render_pair_ta_waits", ld(&self.ta_waits)),
+            ("render_pair_fs_waits", ld(&self.fs_waits)),
+            ("render_pair_ta_prefix", ld(&self.ta_prefix)),
+            ("render_pair_ta_overlap", ld(&self.ta_overlap)),
+            ("render_pair_ta_order", ld(&self.ta_order)),
+            ("render_pair_ta_partial", ld(&self.ta_partial)),
+            ("render_prefix_none", ld(&self.prefix_none)),
+            ("render_prefix_ta_prev", ld(&self.prefix_ta_prev)),
+            ("render_prefix_ta_exact", ld(&self.prefix_ta_exact)),
+            ("render_prefix_frag_prev", ld(&self.prefix_frag_prev)),
+            ("render_prefix_frag_exact", ld(&self.prefix_frag_exact)),
+            ("render_pair_siblings", ld(&self.siblings)),
+            ("render_pair_sibling_light", ld(&self.sibling_light)),
+            ("render_pair_sibling_no_room", ld(&self.sibling_no_room)),
+            ("render_pair_sibling_dropped", ld(&self.sibling_dropped)),
+            ("render_pair_sibling_unused", ld(&self.sibling_unused)),
+            ("render_pair_sibling_no_demand", ld(&self.sibling_no_demand)),
+            ("render_pair_policy", u64::from(g17p_pair_policy_raw())),
+        ]
+    }
+
+    pub(super) fn note_kick(&self, pair: usize) {
+        if let Some(n) = self.kicks.get(pair) { bump(n); }
+        if pair == 1 && !G17P_PAIR1_SEEN.swap(true, Ordering::Relaxed) {
+            pr_info!("first render on the second render pair\n");
+        }
+    }
+
+    pub(super) fn note_prefix(&self, cmd: &DecodedCmd) {
+        let r = &cmd.render;
+        let kind = |back: u64, prev: &AtomicU64, exact: &AtomicU64| match back {
+            0 => {}
+            b if b == 1 || b >= cmd.rseq => bump(prev),
+            _ => bump(exact),
+        };
+        if r.ta_prior_render == 0 && r.frag_prior_render == 0 { bump(&self.prefix_none); }
+        kind(r.ta_prior_render, &self.prefix_ta_prev, &self.prefix_ta_exact);
+        kind(r.frag_prior_render, &self.prefix_frag_prev, &self.prefix_frag_exact);
+    }
+}
+
+/// How a G17P queue of a GPU with two render pairs per queue uses its second pair (debugfs
+/// `drm-aurora/render_pairs`, read at each render, so a change applies without a reboot).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum G17pPairPolicy {
+    /// One pair: no queue claims a second pair, and idle second pairs are given back.
+    One = 1,
+    /// Two pairs (default): demand-driven claim under sustained heavy renders and pool room,
+    /// prefix-aware placement, idle give-back with doubling backoff.
+    Gated = 2,
+    /// Eager: claim whenever the first pair is idle, place by load. For A/B only.
+    Eager = 3,
+}
+
+static G17P_PAIR_POLICY: AtomicU8 = AtomicU8::new(G17pPairPolicy::Gated as u8);
+
+/// Policy 4: [`G17pPairPolicy::Gated`] without the tiling partial-render wait on fragment
+/// prefixes ([`g17p_partial_guard`]). For A/B only.
+pub(crate) const G17P_PAIR_POLICY_FRAG_ONLY: u8 = 4;
+
+pub(crate) fn g17p_pair_policy() -> G17pPairPolicy {
+    match G17P_PAIR_POLICY.load(Ordering::Relaxed) {
+        1 => G17pPairPolicy::One,
+        3 => G17pPairPolicy::Eager,
+        _ => G17pPairPolicy::Gated,
+    }
+}
+
+pub(crate) fn g17p_pair_policy_raw() -> u8 { G17P_PAIR_POLICY.load(Ordering::Relaxed) }
+
+/// Whether a render's tiling also waits for the other pair's fragment work its fragment prefix
+/// names, keeping partial renders ordered behind that fragment work.
+pub(crate) fn g17p_partial_guard() -> bool {
+    g17p_pair_policy_raw() != G17P_PAIR_POLICY_FRAG_ONLY
+}
+
+pub(crate) fn set_g17p_pair_policy(v: u8) -> Result {
+    if !(1..=G17P_PAIR_POLICY_FRAG_ONLY).contains(&v) { return Err(EINVAL); }
+    G17P_PAIR_POLICY.store(v, Ordering::Relaxed);
+    Ok(())
+}
+
+/// How long a G17P second render pair may sit idle before it is given back, with its render
+/// pool ([`G17pPairPolicy::Gated`]).
+pub(crate) const G17P_SIBLING_IDLE_NS: u64 = 250_000_000;
+
+/// What a render of a G17P queue with two render pairs waits for on the other pair.
+#[derive(Clone, Copy, Default)]
+pub(super) struct G17pCrossPair {
+    pub(super) ta_fs: [Option<(u32, u64)>; 2],
+    pub(super) ta_ta: Option<(u32, u64)>,
+    pub(super) fs_fs: Option<(u32, u64)>,
+    pub(super) other_stamp: Option<u64>,
+}
+
+/// Of two render prefixes counted back from the render with sequence `rseq` (0 none, a count past
+/// the start of the queue every earlier render), the one that names more renders.
+pub(crate) fn wider_prefix(a: u64, b: u64, rseq: u64) -> u64 {
+    match (a, b) {
+        (0, x) | (x, 0) => x,
+        (a, _) if a >= rseq => a,
+        (_, b) if b >= rseq => b,
+        (a, b) => a.min(b),
+    }
+}
+
+/// The waits of `cmd` on `other_pair` ([`G17pCrossPair`]). Combines explicit tiling/fragment
+/// prefixes (with partial-render ordering when [`g17p_partial_guard`] holds) with live
+/// attachment-overlap / omitted-attachment safety via [`hal200_fragment_wait`], and returns the
+/// latest depended-on stamp on `other_pair` for restart-replay producer tracking.
+pub(super) fn g17p_cross_pair_waits(
+    q: &Queue, g: &QueueInner, cmd: &DecodedCmd, other_pair: usize, other_busy: bool,
+    other_retired: u64, fp: &Footprint,
+) -> G17pCrossPair {
+    let mut w = G17pCrossPair::default();
+    if !other_busy { return w; }
+    let last = g.last_fs_kick[other_pair];
+    let through = |back: u64| -> Option<((u32, u64), Option<u64>)> {
+        match back {
+            0 => None,
+            b if b >= cmd.rseq => {
+                let newest = g.render_log.newest_live(other_pair, other_retired).map(|m| m.stamp);
+                last.map(|k| (k, newest))
+            }
+            b => match g.render_log.through(cmd.rseq - b, other_pair) {
+                Through::At(m) if m.stamp <= other_retired => None,
+                Through::At(m) => fs_kick_through(last, Through::At(m)).map(|k| (k, Some(m.stamp))),
+                Through::Newest => {
+                    let newest =
+                        g.render_log.newest_live(other_pair, other_retired).map(|m| m.stamp);
+                    last.map(|k| (k, newest))
+                }
+                Through::Nothing => None,
+            },
+        }
+    };
+    let mut note_stamp = |st: Option<u64>| {
+        if let Some(st) = st {
+            w.other_stamp = Some(w.other_stamp.map_or(st, |cur| cur.max(st)));
+        }
+    };
+    let ta_only = through(cmd.render.ta_prior_render);
+    let ta_pref = if g17p_partial_guard() {
+        through(wider_prefix(cmd.render.ta_prior_render, cmd.render.frag_prior_render, cmd.rseq))
+    } else { ta_only };
+    if let Some((kick, st)) = ta_pref {
+        w.ta_fs[0] = Some(kick);
+        note_stamp(st);
+    }
+    let partial = w.ta_fs[0].is_some() && ta_only.is_none();
+    if let Some(live) = g.render_live.as_ref() {
+        let depth = render_depth(false, q.render_pairs);
+        if let Some(other_live) = live.get(other_pair * depth..(other_pair + 1) * depth) {
+            if let Some((kick, stamp)) = hal200_fragment_wait(other_live, other_retired, 0, fp) {
+                w.ta_fs[1] = Some(kick);
+                note_stamp(Some(stamp));
+            }
+        }
+    }
+    if let Some((kick, st)) = through(cmd.render.frag_prior_render) {
+        w.fs_fs = Some(kick);
+        note_stamp(st);
+    }
+    if w.ta_fs[0].is_none() {
+        let ta_qid = match other_pair {
+            0 => g.sksm_render.as_ref().map(|sr| sr.ta_qid),
+            _ => g.render_sibling.as_ref().map(|sib| sib.graph.ta_qid),
+        };
+        w.ta_ta = w.fs_fs.zip(ta_qid).map(|((_, ts), qid)| (qid, ts));
+    }
+    let s = &G17P_PAIR_STATS;
+    if w.ta_fs[0].is_some() { bump(&s.ta_prefix); }
+    if partial { bump(&s.ta_partial); }
+    if w.ta_fs[1].is_some() { bump(&s.ta_overlap); }
+    if w.ta_ta.is_some() { bump(&s.ta_order); }
+    if w.ta_fs.iter().any(Option::is_some) { bump(&s.ta_waits); }
+    if w.fs_fs.is_some() { bump(&s.fs_waits); }
+    w
+}
 
 pub(super) fn render_wait_on_compute_class(is_m5: bool) -> u64 {
     if is_m5 && !crate::chip::m5_board().g17d_forms { 1 } else { 2 }

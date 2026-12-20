@@ -1732,6 +1732,26 @@ impl Firmware {
         self.request_event_pass();
     }
 
+    /// Free bytes, and the largest free range, of the G17P pool window (both of its ranges).
+    pub(crate) fn g17p_pool_room(&self) -> (u64, u64) {
+        let arenas = self.sksm_pool_arenas.lock();
+        (
+            arenas[0].free_bytes() + arenas[1].free_bytes(),
+            arenas[0].largest_free().max(arenas[1].largest_free()),
+        )
+    }
+
+    /// A G17P pool placement found the pool window full.
+    pub(crate) fn note_g17p_pool_pressure(&self) {
+        self.g17p_pool_pressure_ns.store(crate::shim::timer_ns(), Ordering::Relaxed);
+    }
+
+    /// Whether a G17P pool placement found the pool window full in the last two seconds.
+    pub(crate) fn g17p_pool_pressure_recent(&self) -> bool {
+        let at = self.g17p_pool_pressure_ns.load(Ordering::Relaxed);
+        at != 0 && crate::shim::timer_ns().saturating_sub(at) < 2_000_000_000
+    }
+
     pub(crate) fn target_arena_bytes(&self) -> u64 { self.sksm_target_arena.lock().bytes() }
 
     pub(crate) fn target_arena_free(&self) -> u64 { self.sksm_target_arena.lock().largest_free() }

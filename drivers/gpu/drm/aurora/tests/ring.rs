@@ -431,6 +431,29 @@ mod suite {
             long.through(3, 0) => Through::Newest,
             long.through(4, 0) => Through::At(mk(4, 0, 1004)),
             long.through(n, 1) => Through::Newest);
+        /* Two-pair placement: the newest in-flight render of a pair, and a given-back pair. */
+        let mut two = ok!(RenderLog::new());
+        for (s, p) in [(1, 0), (2, 1), (3, 0), (4, 1)] { two.note(mk(s, p, 100 + s)); }
+        eqs!(two.newest_live(0, 0) => Some(mk(3, 0, 103)),
+            two.newest_live(1, 0) => Some(mk(4, 1, 104)), two.newest_live(0, 3) => None,
+            two.newest_live(1, 3) => Some(mk(4, 1, 104)));
+        two.clear_pair(1);
+        eqs!(two.newest_live(1, 0) => None, two.through(4, 1) => Through::Nothing,
+            two.newest_live(0, 1) => Some(mk(3, 0, 103)));
+        use crate::queue::{
+            g17p_pair_policy, g17p_partial_guard, set_g17p_pair_policy, wider_prefix,
+            G17pPairPolicy,
+        };
+        eqs!(g17p_pair_policy() => G17pPairPolicy::Gated, set_g17p_pair_policy(0).is_err() => true,
+            set_g17p_pair_policy(5).is_err() => true);
+        for (v, want, guard) in [(1, G17pPairPolicy::One, true), (3, G17pPairPolicy::Eager, true),
+            (4, G17pPairPolicy::Gated, false), (2, G17pPairPolicy::Gated, true)] {
+            eqs!(set_g17p_pair_policy(v).is_ok() => true, g17p_pair_policy() => want,
+                g17p_partial_guard() => guard);
+        }
+        eqs!(wider_prefix(0, 0, 9) => 0, wider_prefix(0, 3, 9) => 3, wider_prefix(4, 0, 9) => 4,
+            wider_prefix(4, 2, 9) => 2, wider_prefix(1, 5, 9) => 1, wider_prefix(9, 2, 9) => 9,
+            wider_prefix(3, 12, 9) => 12);
     }
 
     #[test]

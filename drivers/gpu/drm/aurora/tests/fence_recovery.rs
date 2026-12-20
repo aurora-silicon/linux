@@ -1658,12 +1658,31 @@ mod suite {
     }
 
     #[test]
+    fn test_g17p_sibling_claim_demand() {
+        use queue::{g17p_sibling_demand as dm, g17p_sibling_drop_backoff as bo,
+            g17p_sibling_drop_streak as st, render_depth};
+        let d = render_depth(true, 2);
+        // Prefix-1 renders join a non-full first pair: no claim, burst or not.
+        checks!(!dm((3, 5, true), d, Some(0), || true), dm((d, 5, true), d, Some(0), || false),
+            // Load placement fans out past a backlog of one while sustained.
+            !dm((0, 5, true), d, None, || false), !dm((1, 5, true), d, None, || false),
+            dm((2, 5, true), d, None, || false), !dm((2, 5, false), d, None, || false),
+            // An independent burst spreads at once.
+            dm((1, 5, true), d, None, || true), dm((0, 5, false), d, None, || true));
+        let s = 1_000_000_000u64;
+        eqs!(bo(0) => 4 * s, bo(1) => 8 * s, bo(4) => 64 * s, bo(9) => 64 * s,
+            st(0, 0) => 1, st(3, 63) => 4, st(255, 0) => 255, st(5, 64) => 0);
+    }
+
+    #[test]
     fn test_render_heavy_run() {
         use fence::render_heavy_run as rhr;
         let heavy = 20_000 * fence::COMMAND_TIMESTAMP_HZ / 1_000_000_000;
         eqs!(rhr(0, 1000, 1000 + heavy - 1) => 0, rhr(0, 0, heavy * 4) => 0,
             rhr(0, 1000, 1000 + heavy) => 1, rhr(1, 2000, 2000 + heavy) => 2,
-            rhr(2, 3000, 3000 + heavy - 1) => 0);
+            rhr(2, 3000, 3000 + heavy - 1) => 1, rhr(4, 1000, 1000 + heavy) => 4,
+            rhr(4, 1000, 1000 + heavy - 1) => 3, rhr(3, 1000, 1000 + heavy - 1) => 2,
+            rhr(4, 9000, 1000) => 0);
         let (slot, mut st) = (stamp_slot!(41), [0u64; 2]);
         let mut recs = [[1000, 1100, 1200, 1000 + heavy]; 2];
         for (r, s) in recs.iter_mut().zip(st.iter_mut()) {

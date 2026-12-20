@@ -827,7 +827,8 @@ pub(crate) fn park_idle_queue(fw: &Firmware, exclude: *const Queue, park: Park) 
             let Some(sr) = g.sksm_render.take() else { return false; };
             g.last_fs_kick[0] = None;
             g.render_order[0] = 0;
-            g.forget_live(0, q.spec.render_pairs());
+            g.forget_live(0, q.render_pairs);
+            g.render_log.clear_pair(0);
             /* The queue's render graph quota entry goes back with the graph: a parked queue
              * claims one again at its next render, as at its first. */
             let mut claim = g.sksm_render_claim.take();
@@ -1637,10 +1638,9 @@ impl Queue {
                             // Kept stamps stay in flight until take_set. It queues
                             // the replay under this same lock before releasing it.
                             g.render_sibling_claimed = false;
-                            g.last_fs_kick[1] = None;
-                            g.render_order[1] = 0;
-                            g.forget_live(1, q.render_pairs);
-                            g.render_log.clear_pair(1);
+                            if g.forget_sibling(q.render_pairs) && !q.spec.is_m5_family() {
+                                bump(&G17P_PAIR_STATS.sibling_unused);
+                            }
                             let sib = g.take_render_sibling();
                             let failure = sksm_release_failure(
                                 q.spec.is_m5_family(),
@@ -1687,6 +1687,130 @@ impl Queue {
             }
             sib.slot.drain_retired_timestamps();
         }
+    }
+
+    /// Run on one render pair for a while: drop the claim on a second one
+    /// ([`RENDER_SIBLING_BACKOFF_NS`]).
+    pub(super) fn back_off_render_sibling(&self) {
+        {
+            let mut g = self.inner.lock();
+            if g.render_sibling.is_some() { return; }
+            g.render_sibling_claimed = false;
+            g.render_sibling_backoff_until =
+                shim::timer_ns().saturating_add(RENDER_SIBLING_BACKOFF_NS);
+        }
+        self.unclaim_render_sibling_if_unclaimed();
+    }
+
+    /// Whether `g`'s second render pair is idle, drained, and safe to release.
+    pub(super) fn render_sibling_vacatable(&self, g: &QueueInner, allow_claimed: bool) -> bool {
+        if g.closed != Closed::Open || g.destroyed || self.render_busy(g, 1) {
+            return false;
+        }
+        if !self.spec.is_m5_family() && g.kept_any() {
+            return false;
+        }
+        if !allow_claimed && self.g17p_claimed(true) {
+            return false;
+        }
+        g.render_sibling.as_ref().is_some_and(|sib| {
+            render_sibling_vacatable(
+                sib.graph.items_consumed(),
+                sib.graph.is_drained(),
+                sib.graph.pool_settled(),
+            ) && !sib.graph.ctx.killed()
+                && !self.fw.channel_ack_pending(&sib.graph.qids(), true)
+                && !sib.slot.traversal_running()
+                && sib.slot.kept_since().is_none()
+        })
+    }
+
+    /// Give back this queue's second render pair if it has no render in flight, and back off
+    /// for `backoff` ns, or, for one given back because it sat idle (`None`), for
+    /// [`g17p_sibling_drop_backoff`] of the idle give-backs in a row. Whether it was given back.
+    pub(super) fn drop_idle_render_sibling(&self, backoff: Option<u64>) -> bool {
+        /* Releasing a render graph issues a firmware request: never while it sleeps. */
+        let Some(_gate) = self.fw.try_enter_kick_gate() else { return false; };
+        let (taken, unused) = {
+            let mut g = self.inner.lock();
+            if !self.render_sibling_vacatable(&g, true) { return false; }
+            g.render_sibling_claimed = false;
+            let backoff = backoff.unwrap_or_else(|| {
+                let streak = g.render_sibling_drop_streak;
+                g.render_sibling_drop_streak =
+                    g17p_sibling_drop_streak(streak, g.render_sibling_renders);
+                g17p_sibling_drop_backoff(streak)
+            });
+            g.render_sibling_backoff_until = shim::timer_ns().saturating_add(backoff);
+            let unused = g.forget_sibling(self.render_pairs);
+            let sib = g.take_render_sibling();
+            self.sync_has_sibling_stamps(&g);
+            (sib, unused)
+        };
+        self.unclaim_render_sibling_if_unclaimed();
+        let Some(mut sib) = taken else { return false; };
+        if self.release_sksm_render(sib.graph, &sib.slot, &mut sib.claim, false) {
+            self.vm.note_quarantine();
+        }
+        sib.slot.drain_retired_timestamps();
+        if !self.spec.is_m5_family() {
+            bump(&G17P_PAIR_STATS.sibling_dropped);
+            if unused { bump(&G17P_PAIR_STATS.sibling_unused); }
+        }
+        true
+    }
+
+    /// Under G17P pool pressure: give back the second render pair, and with it the render pool,
+    /// of every queue (this one too) whose second pair has no render in flight, and back off
+    /// their claims ([`RENDER_SIBLING_BACKOFF_NS`]). How many were given back.
+    #[allow(dead_code)]
+    pub(super) fn vacate_idle_render_siblings(&self) -> usize {
+        /* Releasing render graphs issues firmware requests: never while it sleeps. */
+        let Some(_gate) = self.fw.try_enter_kick_gate() else { return 0; };
+        type Vacated = (RenderSibling, Arc<Vm>, Arc<Firmware>);
+        let Ok(mut vacated): Result<KVec<Vacated>> =
+            KVec::with_capacity(crate::fw::SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL)
+                .map_err(|_| ENOMEM)
+        else { return 0; };
+        let until = shim::timer_ns().saturating_add(RENDER_SIBLING_BACKOFF_NS);
+        let mut n = 0usize;
+        {
+            let mut owners = self.fw.render_sibling_owners().lock();
+            let mut i = 0;
+            while i < owners.len() && vacated.len() < vacated.capacity() {
+                // SAFETY: a queue in the list stays alive while it is there (`SiblingOwner`),
+                // and the list's lock is held.
+                let q = unsafe { &*owners[i].0 };
+                let is_self = core::ptr::eq(q, self);
+                let taken = match q.inner.try_lock() {
+                    Some(mut g) if q.render_sibling_vacatable(&g, is_self) => {
+                        g.render_sibling_claimed = false;
+                        g.render_sibling_backoff_until = until;
+                        if g.forget_sibling(q.render_pairs) && !q.spec.is_m5_family() {
+                            bump(&G17P_PAIR_STATS.sibling_unused);
+                        }
+                        let sib = g.take_render_sibling();
+                        q.sync_has_sibling_stamps(&g);
+                        sib.map(|sib| (sib, q.vm.clone(), q.fw.clone()))
+                    }
+                    _ => None,
+                };
+                let Some(entry) = taken else {
+                    i += 1;
+                    continue;
+                };
+                owners.swap_remove(i);
+                n += 1;
+                let _ = vacated.push_within_capacity(entry);
+            }
+        }
+        for (mut sib, vm, fw) in vacated {
+            if Self::release_sksm_render_of(&fw, &vm, sib.graph, &sib.slot, &mut sib.claim, false) {
+                vm.note_quarantine();
+            }
+            sib.slot.drain_retired_timestamps();
+        }
+        n
     }
 
     pub(super) fn release_context(

@@ -208,6 +208,9 @@ impl Firmware {
         let pool = FwPool::new(raw_dev, spec, uat.clone())?;
         let directory = kernel::debugfs::Dir::new(c"drm-aurora");
         let view = CachedPoolView(pool.clone());
+        let render_pairs = KBox::pin_init(
+            directory.read_write_file(c"render_pairs", RenderPairsKnob), GFP_KERNEL,
+        )?;
         let debugfs_state = DebugfsState::new(spec)?;
         let debugfs_files = create_debugfs_files(&directory, &debugfs_state)?;
         let progress = shim::Progress::new()?;
@@ -382,6 +385,7 @@ impl Firmware {
             pin_init!(Self {
                 raw_dev, spec, profile, uat, ledger,
                 _cached_pool <- directory.read_only_file(c"cached_pool", view),
+                _render_pairs: render_pairs,
                 debugfs_state, _debugfs_files: debugfs_files,
                 pool, _sgx: sgx, _asc: asc, sgx_phys, sgx_base, sgx_size, asc_base, asc_size,
                 mbox_pri, mbox_sec, rtk_pri: AtomicU64::new(0), rtk_sec: AtomicU64::new(0),
@@ -514,8 +518,8 @@ impl Firmware {
                 quarantined_sksm_render <- new_mutex!(quarantined_sksm_render_init),
                 sksm_quarantine_waiting: QuarantineWaiting::new(),
                 held_kills <- new_mutex!(KVec::new()),
-                kill_beside_at: AtomicU64::new(0), sksm_queues: AtomicU32::new(0),
-                first_graph_waits: AtomicU32::new(0),
+                kill_beside_at: AtomicU64::new(0), g17p_pool_pressure_ns: AtomicU64::new(0),
+                sksm_queues: AtomicU32::new(0), first_graph_waits: AtomicU32::new(0),
                 render_sibling_owners <- new_mutex!(KVec::new()),
                 sksm_park_owners <- new_mutex!(KVec::new()),
                 sksm_park_turn <- new_mutex!(()),
