@@ -6952,6 +6952,27 @@ mod tests {
         checks!(text.contains("busy_ns 9200000\n"));
         checks!(text.contains("utilisation_source firmware-statistics-tag-0x13\n"));
 
+        let table = &[0, 310, 680, 0];
+        let mut classic = AgxStats::new(true, STATS_UTIL_PERIOD_TICKS_8MS, STATS_UTIL_MAX_AGE_NS_8MS);
+        let live = classic.classic_snapshot(0, table, 2, Some(1));
+        eqs!(live.pstate_status => STATS_VALID, live.pstate => 2);
+        eqs!(live.achieved_frequency_hz => 680_000_000);
+        let mut out = FixedBuf { buf: [0; 512], len: 0 };
+        checks!(live.write(&mut out).is_ok());
+        let text = core::str::from_utf8(&out.buf[..out.len]).unwrap_or("");
+        checks!(text.contains("requested_frequency_hz 310000000\n"));
+        for bad in [0, 3, 15] {
+            let snap = classic.classic_snapshot(0, table, bad, Some(bad));
+            eqs!(snap.pstate_status => STATS_UNAVAILABLE, snap.requested_frequency_hz => None);
+        }
+        classic.gate();
+        eqs!(classic.classic_snapshot(0, table, 0, Some(1)).achieved_frequency_hz => 0);
+        classic.invalidate();
+        let _ = classic.pstate_epoch.note_record(0, [0x1b, 1, 0, 1], 2);
+        eqs!(classic.classic_snapshot(0, table, 2, None).pstate => 1);
+        let _ = classic.pstate_epoch.note_record(0, [0x1b, 2, 0, 2], 2);
+        eqs!(classic.classic_snapshot(0, table, 2, None).pstate_status => STATS_UNAVAILABLE);
+
         /* Window expiry marks utilisation stale while powered. */
         let stale = st.snapshot(200_000_000, pv, mhz);
         eqs!(stale.util_status => STATS_STALE);
