@@ -256,6 +256,12 @@ static int inlinecrypt_ctr_optional(struct dm_target *ti,
 	if (err)
 		return err;
 
+	/* This is the final group. Never ignore a trailing key type. */
+	if (as.argc != opt_params) {
+		ti->error = _args[0].error;
+		return -EINVAL;
+	}
+
 	while (opt_params--) {
 		opt_string = dm_shift_arg(&as);
 		if (!opt_string) {
