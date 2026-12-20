@@ -745,45 +745,94 @@ static void m1_pmu_disable_event(struct perf_event *event)
 	isb();
 }
 
-static irqreturn_t m1_pmu_handle_irq(struct arm_pmu *cpu_pmu)
+struct m1_pmu_irq_ops {
+	u64 (*read_overflow)(void);
+	void (*clear_iact)(void);
+	u64 (*event_update)(struct perf_event *event);
+	int (*event_set_period)(struct perf_event *event);
+	int (*event_overflow)(struct perf_event *event,
+			      struct perf_sample_data *data,
+			      struct pt_regs *regs);
+};
+
+static u64 m1_pmu_read_overflow(void)
 {
-	struct pmu_hw_events *cpuc = this_cpu_ptr(cpu_pmu->hw_events);
-	struct pt_regs *regs;
-	u64 overflow, state;
+	return read_sysreg_s(SYS_IMP_APL_PMSR_EL1);
+}
+
+static void m1_pmu_clear_iact(void)
+{
+	u64 state;
+
+	state = read_sysreg_s(SYS_IMP_APL_PMCR0_EL1);
+	state &= ~PMCR0_IACT;
+	write_sysreg_s(state, SYS_IMP_APL_PMCR0_EL1);
+	isb();
+}
+
+static const struct m1_pmu_irq_ops m1_pmu_hw_irq_ops = {
+	.read_overflow		= m1_pmu_read_overflow,
+	.clear_iact		= m1_pmu_clear_iact,
+	.event_update		= armpmu_event_update,
+	.event_set_period	= armpmu_event_set_period,
+	.event_overflow		= perf_event_overflow,
+};
+
+static irqreturn_t __m1_pmu_handle_irq(struct arm_pmu *cpu_pmu,
+				       struct pmu_hw_events *cpuc,
+				       struct pt_regs *regs,
+				       const struct m1_pmu_irq_ops *ops)
+{
+	u64 overflow;
+	bool handled = false;
 	int idx;
 
-	overflow = read_sysreg_s(SYS_IMP_APL_PMSR_EL1);
+	overflow = ops->read_overflow();
 	if (!overflow) {
 		/* Spurious interrupt? */
-		state = read_sysreg_s(SYS_IMP_APL_PMCR0_EL1);
-		state &= ~PMCR0_IACT;
-		write_sysreg_s(state, SYS_IMP_APL_PMCR0_EL1);
-		isb();
+		ops->clear_iact();
 		return IRQ_NONE;
 	}
-
-	cpu_pmu->stop(cpu_pmu);
-
-	regs = get_irq_regs();
 
 	for_each_set_bit(idx, cpu_pmu->cntr_mask, M1_PMU_NR_COUNTERS) {
 		struct perf_event *event = cpuc->events[idx];
 		struct perf_sample_data data;
 
-		if (!event)
+		if (!(overflow & BIT_ULL(idx)))
 			continue;
 
-		armpmu_event_update(event);
+		if (!event || (event->hw.state & PERF_HES_STOPPED))
+			continue;
+
+		if (!handled) {
+			cpu_pmu->stop(cpu_pmu);
+			handled = true;
+		}
+
+		ops->event_update(event);
 		perf_sample_data_init(&data, 0, event->hw.last_period);
-		if (!armpmu_event_set_period(event))
+		if (!ops->event_set_period(event))
 			continue;
 
-		perf_event_overflow(event, &data, regs);
+		ops->event_overflow(event, &data, regs);
+	}
+
+	if (!handled) {
+		ops->clear_iact();
+		return IRQ_NONE;
 	}
 
 	cpu_pmu->start(cpu_pmu);
 
 	return IRQ_HANDLED;
+}
+
+static irqreturn_t m1_pmu_handle_irq(struct arm_pmu *cpu_pmu)
+{
+	struct pmu_hw_events *cpuc = this_cpu_ptr(cpu_pmu->hw_events);
+
+	return __m1_pmu_handle_irq(cpu_pmu, cpuc, get_irq_regs(),
+				   &m1_pmu_hw_irq_ops);
 }
 
 static u64 m1_pmu_read_counter(struct perf_event *event)

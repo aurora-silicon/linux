@@ -326,6 +326,10 @@ pub(crate) fn pick_qid(
 }
 
 pub(crate) const SKSM_RENDER_GRAPH_SLOTS: usize = SKSM_COMP_GRAPH_SLOTS;
+/// Open SKSM queues a G17P device takes. A queue holds a compute QID and a render graph only
+/// while it uses them: an idle client's are parked (`queue::park_idle_queue`) when another
+/// client needs one, so more clients than slots can stay open.
+pub(crate) const SKSM_QUEUE_LIMIT: usize = 3 * SKSM_COMP_GRAPH_SLOTS;
 
 const SKSM_LOW_RENDER_PAIRS: u32 = SKSM_COMP_QID_BASE / 2;
 
@@ -2296,6 +2300,10 @@ pub(crate) struct FwCachedStats {
     pub(crate) render_pool_installed: u64,
     pub(crate) render_pool_idle_vacated: u64,
     pub(crate) render_pool_pressure_vacated: u64,
+    pub(crate) queue_parked_render: u64,
+    pub(crate) queue_parked_qid: u64,
+    pub(crate) queue_park_timeout: u64,
+    pub(crate) render_pool_pressure_timeout: u64,
 }
 
 impl FwCachedStats {
@@ -2487,6 +2495,10 @@ impl kernel::debugfs::Writer for CachedPoolView {
             ("render_pool_installed", s.render_pool_installed),
             ("render_pool_idle_vacated", s.render_pool_idle_vacated),
             ("render_pool_pressure_vacated", s.render_pool_pressure_vacated),
+            ("queue_parked_render", s.queue_parked_render),
+            ("queue_parked_qid", s.queue_parked_qid),
+            ("queue_park_timeout", s.queue_park_timeout),
+            ("render_pool_pressure_timeout", s.render_pool_pressure_timeout),
         ] {
             writeln!(f, "{}={}", k, v)?;
         }
@@ -3004,7 +3016,7 @@ unsafe extern "C" fn tier3_recheck_timer_cb(ctx: *mut c_void) -> u64 {
     let state = {
         let guard = fw.tier3.lock();
         guard.as_ref().map(|rt| {
-            let (cs, c_ep) = rt.completed_compute_stamp();
+            let (cs, c_ep) = rt.completed_compute_stamps();
             let (rs, r_ep) = rt.completed_render_stamp();
             let due = rt.recheck_due();
             (cs, c_ep, rs, r_ep, due)
@@ -3651,10 +3663,60 @@ impl Drop for AutoPmHold<'_> {
     }
 }
 
+pub(crate) struct ClassicRenderTxMarks {
+    enqueued: [[(u64, u64); CLASSIC_RENDER_MAX_PAIRS]; 2],
+}
+
+impl ClassicRenderTxMarks {
+    pub(crate) const fn new() -> Self {
+        Self { enqueued: [[(0, 0); CLASSIC_RENDER_MAX_PAIRS]; 2] }
+    }
+
+    /// Admit a Classic render TX record for `(ch, pair_id)` only when it advances the channel's
+    /// monotonic submission sequence for `qinfo_va` (or opens a new queue). Returns `false` if a
+    /// newer or equal sequence was already enqueued by another queue sharing the same VM render
+    /// pipe, preventing an older `head` from being submitted out of order.
+    pub(crate) fn admit(
+        &mut self, ch: usize, pair_id: usize, qinfo_va: u64, seq: u64, new_queue: bool,
+    ) -> bool {
+        let Some(slot) = self.enqueued.get_mut(ch).and_then(|c| c.get_mut(pair_id)) else {
+            return true;
+        };
+        if !new_queue && slot.0 == qinfo_va && slot.1 >= seq {
+            return false;
+        }
+        *slot = (qinfo_va, seq);
+        true
+    }
+}
+
+impl Default for ClassicRenderTxMarks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 struct ClassicTxState {
     prod: [u32; 12],
     reserved: [u32; 12],
     devctl_prod: u32,
+    render_tx: ClassicRenderTxMarks,
+}
+
+#[inline(never)]
+fn alloc_classic_tx() -> Result<KBox<ClassicTxState>> {
+    KBox::init(
+        init!(ClassicTxState {
+            prod: [0; 12],
+            reserved: [0; 12],
+            devctl_prod: 1,
+            render_tx <- init!(ClassicRenderTxMarks {
+                enqueued <- pin_init::init_array_from_fn(|_| [(0u64, 0u64); CLASSIC_RENDER_MAX_PAIRS]),
+            }),
+        }),
+        GFP_KERNEL,
+    )
+    .map_err(Into::into)
 }
 
 struct SksmTxState {
@@ -4075,6 +4137,7 @@ pub(crate) struct AgxStatsSnapshot {
     pub(crate) device: u32,
     pub(crate) pstate_status: u32,
     pub(crate) pstate: u32,
+    pub(crate) requested_frequency_hz: Option<u64>,
     pub(crate) achieved_frequency_hz: u64,
     pub(crate) busy_status: u32,
     pub(crate) busy_ns: u64,
@@ -4101,7 +4164,11 @@ impl AgxStatsSnapshot {
         } else {
             writeln!(w, "pstate {}", stats_quality(self.pstate_status))?;
         }
-        writeln!(w, "requested_frequency_hz unsupported")?;
+        if let Some(hz) = self.requested_frequency_hz {
+            writeln!(w, "requested_frequency_hz {}", hz)?;
+        } else {
+            writeln!(w, "requested_frequency_hz unsupported")?;
+        }
         if self.pstate_status == STATS_VALID
             && (self.achieved_frequency_hz != 0 || self.pstate == 0)
         {
@@ -4151,7 +4218,7 @@ pub(crate) struct AgxStats {
     util_period_ticks: u64,
     max_age_ns: u64,
     supported: bool,
-    pstate_epoch: FwPstateEpoch,
+    pub(crate) pstate_epoch: FwPstateEpoch,
 }
 
 impl AgxStats {
@@ -4278,6 +4345,21 @@ impl AgxStats {
         self.gated = true;
     }
 
+    /// Classic reports transitions only. Use the always-on sample until this power
+    /// epoch sees a report, without hiding a malformed or conflicting report.
+    pub(crate) fn classic_snapshot(
+        &self, now_ns: u64, mhz: &[u32], live: u32, requested: Option<u32>,
+    ) -> AgxStatsSnapshot {
+        let mapped = |state: u32| mhz.get(state as usize).copied().filter(|&m| m != 0);
+        let mut view = self.pstate_epoch.view;
+        if !self.pstate_epoch.has_pstate && mapped(live).is_some() {
+            view = (PSTATE_VALID << 8) | live;
+        }
+        let mut snap = self.snapshot(now_ns, view, mhz);
+        snap.requested_frequency_hz = requested.and_then(mapped).map(|m| u64::from(m) * 1_000_000);
+        snap
+    }
+
     pub(crate) fn snapshot(&self, now_ns: u64, pstate_view: u32, mhz: &[u32]) -> AgxStatsSnapshot {
         if !self.supported {
             return AgxStatsSnapshot {
@@ -4287,6 +4369,7 @@ impl AgxStats {
                 device: 0,
                 pstate_status: STATS_UNSUPPORTED,
                 pstate: 0,
+                requested_frequency_hz: None,
                 achieved_frequency_hz: 0,
                 busy_status: STATS_UNSUPPORTED,
                 busy_ns: 0,
@@ -4329,6 +4412,7 @@ impl AgxStats {
             device,
             pstate_status,
             pstate,
+            requested_frequency_hz: None,
             achieved_frequency_hz,
             busy_status: if self.util_period_ticks != 0 {
                 STATS_VALID
@@ -4571,6 +4655,14 @@ pub(crate) struct Firmware {
     /// `queue::vacate_open_g17p_render_pools`).
     #[pin]
     g17p_render_pool_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
+    /// Open G17P queues, whose idle render graph or compute QID another client may park
+    /// (`queue::park_idle_queue`).
+    #[pin]
+    sksm_park_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
+    /// Held by the client that parks an idle queue's graph or QID until its own checkout took
+    /// what it freed (`Queue::park_retry`), so another waiting client does not take it first.
+    #[pin]
+    sksm_park_turn: Mutex<()>,
     #[pin]
     sksm_target_arena: Mutex<VaArena>,
     #[pin]
@@ -4580,7 +4672,7 @@ pub(crate) struct Firmware {
     #[pin]
     sksm_tvb_queue: SpinLockIrq<KBox<TvbGrowQueue>>,
     #[pin]
-    classic_tx: Mutex<ClassicTxState>,
+    classic_tx: Mutex<KBox<ClassicTxState>>,
     classic_draws: AtomicU64,
     classic_computes: AtomicU64,
     classic_initbm_live: Arc<AtomicU32>,
@@ -4940,6 +5032,7 @@ impl Firmware {
             }),
             GFP_KERNEL,
         )?;
+        let classic_tx_init = alloc_classic_tx()?;
         let sksm_tx_init = KBox::init(
             init!(SksmTxState {
                 work_prod: [0; 12],
@@ -5167,6 +5260,8 @@ impl Firmware {
                 render_sibling_owners <- new_mutex!(KVec::new()),
                 g17p_comp_pool_owners <- new_mutex!(KVec::new()),
                 g17p_render_pool_owners <- new_mutex!(KVec::new()),
+                sksm_park_owners <- new_mutex!(KVec::new()),
+                sksm_park_turn <- new_mutex!(()),
                 sksm_target_arena <- new_mutex!(VaArena::new(
                     target_arena_start(spec.is_m5_family(), spec.is_g17p_silicon()),
                     target_arena_end(spec.is_m5_family(), spec.is_g17p_silicon()),
@@ -5176,9 +5271,7 @@ impl Firmware {
                     render_pool_start, render_pool_end,
                 )),
                 sksm_tvb_queue <- new_spinlock_irq!(sksm_tvb_queue_init),
-                classic_tx <- new_mutex!(ClassicTxState {
-                    prod: [0; 12], reserved: [0; 12], devctl_prod: 1,
-                }),
+                classic_tx <- new_mutex!(classic_tx_init),
                 classic_draws: AtomicU64::new(0), classic_computes: AtomicU64::new(0),
                 classic_initbm_live,
                 sksm_tx <- new_mutex!(sksm_tx_init),
@@ -5210,6 +5303,7 @@ impl Firmware {
         fw.render_sibling_owners.lock().reserve(SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL)?;
         fw.g17p_comp_pool_owners.lock().reserve(SKSM_COMP_GRAPH_SLOTS, GFP_KERNEL)?;
         fw.g17p_render_pool_owners.lock().reserve(2 * SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL)?;
+        fw.sksm_park_owners.lock().reserve(SKSM_QUEUE_LIMIT, GFP_KERNEL)?;
         let ctx = Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void;
         let put_ptr = |slot: &AtomicU64, p: *mut c_void| -> Result {
             if p.is_null() { return Err(ENOMEM); }
@@ -5784,18 +5878,20 @@ impl Firmware {
             &self.shmem_ready,
             &self.crashed,
         )?;
-        self.register_slot(
-            crate::v27_2_rt::COMPUTE_EVENT_SLOT,
-            rt.comp_slot(),
-            rt.compute_user_stamp_cpu(),
-            0,
-            u32::MAX,
-            None,
-        );
+        for qi in 0..crate::v27_2_rt::COMP_QUEUES {
+            self.register_slot(
+                crate::v27_2_rt::COMP_EVENT_SLOTS[qi],
+                rt.comp_slot(qi),
+                rt.compute_user_stamp_cpu(qi),
+                0,
+                u32::MAX,
+                None,
+            );
+        }
         self.register_slot(
             crate::v27_2_rt::FS_EVENT_SLOT,
             rt.render_slot(),
-            rt.fs_user_stamp_cpu(),
+            rt.fs_fw_stamp_cpu(),
             0,
             u32::MAX,
             None,
@@ -5806,6 +5902,8 @@ impl Firmware {
 
     pub(crate) fn submit_tier3_compute(
         &self,
+        queue_id: u32,
+        sticky_qi: &mut Option<usize>,
         vm: &Arc<crate::vm::Vm>,
         usc_exec_base: u64,
         decoded: &crate::ring::DecodedCmd,
@@ -5814,15 +5912,18 @@ impl Firmware {
     ) -> Result<crate::v27_2_rt::Tier3Submit> {
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
         let _ = self.retire_tier3_slots_hardirq(&rt);
+        let qi = rt.pick_comp_queue(queue_id, *sticky_qi);
+        let ev = crate::v27_2_rt::COMP_EVENT_SLOTS[qi];
         /* Mark the event slot and PMP memory-floor busy before publishing so a fast
          * IRQ can neither miss active_slots nor race ahead of the busy edge. */
-        self.note_slot_active(crate::v27_2_rt::COMPUTE_EVENT_SLOT);
+        self.note_slot_active(ev);
         self.note_pmp_gpu_busy();
-        let res = rt.submit_compute(vm, usc_exec_base, decoded, ts_node, pending_db);
+        let res = rt.submit_compute(qi, vm, usc_exec_base, decoded, ts_node, pending_db);
         if matches!(res, Ok(crate::v27_2_rt::Tier3Submit::Submitted(_))) {
-            self.note_slot_active(crate::v27_2_rt::COMPUTE_EVENT_SLOT);
+            *sticky_qi = Some(qi);
+            self.note_slot_active(ev);
         } else {
-            self.clear_slot_if_idle(crate::v27_2_rt::COMPUTE_EVENT_SLOT, &rt.comp_slot());
+            self.clear_slot_if_idle(ev, &rt.comp_slot(qi));
             self.maybe_clear_pmp_gpu_busy();
         }
         res
@@ -6440,7 +6541,7 @@ impl Firmware {
                 let guard = self.tier3.lock();
                 guard.as_ref().map(|rt| {
                     let (saw_notif, needs_work) = rt.drain_event_notifications_hardirq();
-                    let (cs, c_ep) = rt.completed_compute_stamp();
+                    let (cs, c_ep) = rt.completed_compute_stamps();
                     let (rs, r_ep) = rt.completed_render_stamp();
                     (saw_notif, needs_work, cs, c_ep, rs, r_ep)
                 })
@@ -6950,13 +7051,14 @@ impl Firmware {
         self.stats_draining.store(false, Ordering::Release);
     }
 
-    fn observe_stats_power(&self) {
-        if self.sgx_base.is_null() || self.sgx_size <= 0xe01004 { return; }
-        // SAFETY: bounds checked above.
-        let pwr = unsafe { core::ptr::read_volatile(self.sgx_base.add(0xe01000).cast::<u32>()) };
-        let powered = pwr & 0xf != 0;
+    fn observe_stats_power(&self) -> u32 {
+        if self.sgx_base.is_null() || self.sgx_size < (regs::SGX_CORE_PSTATE + 4) as u64 {
+            return 0;
+        }
+        let live = self.gpu_pstate();
+        let powered = live != 0;
         let prev = self.pstate.powered.swap(powered, Ordering::AcqRel);
-        if prev == powered { return; }
+        if prev == powered { return live; }
         {
             let mut st = self.agx_stats.lock();
             let v = st.pstate_epoch.end_epoch(!powered);
@@ -6977,6 +7079,7 @@ impl Firmware {
                 if producer < STATS_RECORDS { cutoff.store(producer, Ordering::Relaxed); }
             }
         }
+        live
     }
 
     /// # Safety
@@ -7059,7 +7162,14 @@ impl Firmware {
             } else {
                 self.observe_stats_power();
                 self.drain_stats_rings_now(now_ns);
-                self.observe_stats_power();
+                let live = self.observe_stats_power();
+                if self.spec.is_classic() {
+                    let requested = {
+                        let power = self.classic_power.lock();
+                        power.ready.then_some(power.effective)
+                    };
+                    return self.agx_stats.lock().classic_snapshot(now_ns, &mhz[..len], live, requested);
+                }
             }
         }
         let pstate_view = self.pstate.view.load(Ordering::Acquire);
@@ -7600,10 +7710,24 @@ impl Firmware {
         }
     }
 
-    fn retire_tier3_slots_values(&self, cs: u64, rs: u64) -> u32 {
+    fn retire_tier3_slots_values(
+        &self,
+        cs: [u64; crate::v27_2_rt::COMP_QUEUES],
+        rs: u64,
+    ) -> u32 {
         let gpu_ts = shim::timer_counter();
-        let rc = self.retire_tier3_slot_hardirq(crate::v27_2_rt::COMPUTE_EVENT_SLOT, cs, gpu_ts);
-        let rr = self.retire_tier3_slot_hardirq(crate::v27_2_rt::FS_EVENT_SLOT, rs, gpu_ts);
+        let mut rc = 0u32;
+        for qi in 0..crate::v27_2_rt::COMP_QUEUES {
+            let ev = crate::v27_2_rt::COMP_EVENT_SLOTS[qi];
+            if self.active_slots.is_set(ev) {
+                rc = rc.saturating_add(self.retire_tier3_slot_hardirq(ev, cs[qi], gpu_ts));
+            }
+        }
+        let rr = if self.active_slots.is_set(crate::v27_2_rt::FS_EVENT_SLOT) {
+            self.retire_tier3_slot_hardirq(crate::v27_2_rt::FS_EVENT_SLOT, rs, gpu_ts)
+        } else {
+            0
+        };
         let total = rc.saturating_add(rr);
         if total != 0 {
             self.progress.notify();
@@ -7612,7 +7736,7 @@ impl Firmware {
     }
 
     fn retire_tier3_slots_hardirq(&self, rt: &crate::v27_2_rt::Tier3Runtime) -> u32 {
-        let (cs, _) = rt.completed_compute_stamp();
+        let (cs, _) = rt.completed_compute_stamps();
         let (rs, _) = rt.completed_render_stamp();
         self.retire_tier3_slots_values(cs, rs)
     }
@@ -7654,7 +7778,7 @@ impl Firmware {
             }
             retired
         });
-        let drained = (self.spec.is_classic() || retired != 0)
+        let drained = (self.spec.is_classic_or_tier3() || retired != 0)
             && !self.any_active_in_flight_locked(&slots);
         let queue_idle_fl =
             retired != 0 && is_sksm_render_qid(ev) && self.maybe_queue_idle_fl_locked(&slots);
@@ -8146,6 +8270,13 @@ impl Firmware {
     pub(crate) fn enqueue_classic_work(
         &self, room: &mut RingRoom<'_>, qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
     ) -> Result<u32> {
+        self.enqueue_classic_work_ordered(room, qinfo_va, head, event_slot, new_queue, None)
+    }
+
+    pub(crate) fn enqueue_classic_work_ordered(
+        &self, room: &mut RingRoom<'_>, qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
+        render_order: Option<(u32, u64)>,
+    ) -> Result<u32> {
         let ring_hdr: usize = if self.spec.has_classic_ring_header_tx() { 8 } else { 0 };
         let Some(_rtk) = self.acquire_rtk_pri() else { return Err(ENODEV); };
         let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
@@ -8153,6 +8284,11 @@ impl Firmware {
         self.classic_power_service(true);
         let mut tx = self.classic_tx.lock();
         let ch = room.take(&mut tx.reserved);
+        if let Some((pair_id, seq)) = render_order {
+            if !tx.render_tx.admit(ch, pair_id as usize, qinfo_va, seq, new_queue) {
+                return Ok(ch as u32);
+            }
+        }
         let st_off = 0x400 + ch * 0x40;
         let rg_off = 0x31000 + ch * 0x2000;
         let prod = tx.prod[ch] & 0xff;
@@ -8377,7 +8513,7 @@ impl Firmware {
         shim::dsb_sy();
         // SAFETY: `st` is the ring's valid device-lifetime `FwRingState` (`try_reserve`).
         unsafe { core::ptr::write_volatile(&raw mut (*st).producer, next.to_le()); }
-        shim::dsb_sy();
+        shim::dsb_st();
     }
 
     pub(crate) fn submit_sksm_work_slot(
@@ -8405,13 +8541,24 @@ impl Firmware {
         let ch_ta = ta_room.take(&mut tx.work_reserved);
         let p_fs = tx.work_prod[ch_fs] & 0xff;
         let p_ta = tx.work_prod[ch_ta] & 0xff;
-        // SAFETY: `try_reserve` checked both rings; `p_fs, p_ta < 256`.
+        let next_fs = (p_fs + 1) & 0xff;
+        let next_ta = (p_ta + 1) & 0xff;
+        let st_fs = tx.work_states[ch_fs];
+        let st_ta = tx.work_states[ch_ta];
+        // SAFETY: `try_reserve` checked both rings; `p_fs, p_ta < 256` and `work_states` are live.
         unsafe {
             self.write_work_slot(tx.work_rings[ch_fs], p_fs, fs_qva, 1, fs_qid, fs_end, first);
             self.write_work_slot(tx.work_rings[ch_ta], p_ta, ta_qva, 0, ta_qid, ta_end, first);
+            tx.work_prod[ch_fs] = next_fs;
+            tx.work_prod[ch_ta] = next_ta;
+            // Full-system store barrier orders both work slots (and prior item-ring / producer
+            // stores) before either work-ring producer pointer becomes visible to ASC/AGX.
+            shim::dsb_st();
+            core::ptr::write_volatile(&raw mut (*st_fs).producer, next_fs.to_le());
+            core::ptr::write_volatile(&raw mut (*st_ta).producer, next_ta.to_le());
+            // Full-system store barrier orders both producer pointers before the mailbox doorbell.
+            shim::dsb_st();
         }
-        Self::publish_work_prod(&mut tx, ch_fs, (p_fs + 1) & 0xff);
-        Self::publish_work_prod(&mut tx, ch_ta, (p_ta + 1) & 0xff);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10772,6 +10919,12 @@ impl Firmware {
         Ok((id, pool.graphs.take(id as usize)))
     }
 
+    /// Every render graph slot is checked out (by a queue or the quarantine).
+    pub(crate) fn sksm_render_slots_full(&self) -> bool {
+        let all = u32::MAX >> (u32::BITS - SKSM_RENDER_GRAPH_SLOTS as u32);
+        self.sksm_render_graphs.lock().in_use & all == all
+    }
+
     pub(crate) fn note_sksm_queue(&self, open: bool) {
         if open {
             self.sksm_queues.fetch_add(1, Ordering::Relaxed);
@@ -10790,6 +10943,38 @@ impl Firmware {
         &self.g17p_render_pool_owners
     }
 
+    pub(crate) fn sksm_park_owners(&self) -> &Mutex<KVec<crate::queue::SiblingOwner>> {
+        &self.sksm_park_owners
+    }
+
+    pub(crate) fn sksm_park_turn(&self) -> &Mutex<()> { &self.sksm_park_turn }
+
+    pub(crate) fn sksm_queue_count(&self) -> usize {
+        self.sksm_queues.load(Ordering::Relaxed) as usize
+    }
+
+    /// Counts a G17P pool placement that found no render pool to give back before its deadline
+    /// (debugfs `cached_pool`).
+    pub(crate) fn note_render_pool_pressure_timeout(&self) {
+        self.pool.inner.lock().stats.render_pool_pressure_timeout += 1;
+    }
+
+    /// Counts a checkout that found nothing to park before its deadline (debugfs `cached_pool`).
+    pub(crate) fn note_queue_park_timeout(&self) {
+        self.pool.inner.lock().stats.queue_park_timeout += 1;
+    }
+
+    /// Counts an idle client's render graph or compute QID parked for another client (debugfs
+    /// `cached_pool`).
+    pub(crate) fn note_queue_parked(&self, render: bool) {
+        let mut pool = self.pool.inner.lock();
+        if render {
+            pool.stats.queue_parked_render += 1;
+        } else {
+            pool.stats.queue_parked_qid += 1;
+        }
+    }
+
     /// Counts a wide render pool installed for an open client (debugfs `cached_pool`).
     pub(crate) fn note_render_pool_installed(&self) {
         self.pool.inner.lock().stats.render_pool_installed += 1;
@@ -10806,8 +10991,12 @@ impl Firmware {
         }
     }
 
+    pub(crate) const fn spec_is_g17p(spec: &ChipSpec) -> bool {
+        !spec.is_classic_or_tier3() && !spec.is_m5_family()
+    }
+
     pub(crate) fn is_g17p(&self) -> bool {
-        !self.spec.is_classic() && !self.spec.is_m5_family()
+        Self::spec_is_g17p(self.spec)
     }
 
     pub(crate) fn render_pair_demand(&self, siblings: usize) -> usize {
@@ -10822,8 +11011,8 @@ impl Firmware {
 
     pub(crate) fn free_target_va(&self, gva: u64) { self.sksm_target_arena.lock().free(gva); }
 
-    pub(crate) fn alloc_pool_va(&self, bytes: u64) -> Result<u64> {
-        self.m5_pool_arena.lock().alloc(bytes, PAGE_SIZE as u64)
+    pub(crate) fn alloc_pool_va(&self, bytes: u64, align: u64) -> Result<u64> {
+        self.m5_pool_arena.lock().alloc(bytes, align)
     }
 
     pub(crate) fn free_pool_va(&self, gva: u64) { self.m5_pool_arena.lock().free(gva); }
@@ -10975,7 +11164,7 @@ impl Firmware {
                 }
             }
         }
-        if !self.spec.is_classic() && !self.spec.is_m5_family()
+        if self.is_g17p()
             && !self.shutdown_done.load(Ordering::Acquire) && self.is_healthy() {
             let Some(_gate) = self.try_enter_kick_gate() else { return; };
             if let Some(w) =
@@ -11338,10 +11527,19 @@ impl Firmware {
         let timeout_ns = u64::from(timeout_ms) * 1_000_000;
         let mut next: Option<u64> = None;
         let mut stalled = false;
-        for slot in [rt.comp_slot(), rt.render_slot()] {
+        for qi in 0..crate::v27_2_rt::COMP_QUEUES {
+            let slot = rt.comp_slot(qi);
             let Some(since) = slot.progress_since() else {
                 continue;
             };
+            let deadline = since.saturating_add(timeout_ns);
+            if now > deadline {
+                stalled = true;
+            } else {
+                next = Some(next.map_or(deadline, |n| n.min(deadline)));
+            }
+        }
+        if let Some(since) = rt.render_slot().progress_since() {
             let deadline = since.saturating_add(timeout_ns);
             if now > deadline {
                 stalled = true;

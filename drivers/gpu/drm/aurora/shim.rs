@@ -5,6 +5,7 @@
 use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 use kernel::bindings;
 use kernel::error::{from_err_ptr, to_result, Result};
+use kernel::mm::{Mm, RssCounter};
 use kernel::prelude::*;
 
 macro_rules! opaque_types {
@@ -329,12 +330,16 @@ extern "C" {
     fn aurora_shim_userptr_pin(
         dev: *mut bindings::device, userptr: u64, size: u64, readonly: bool,
         pages_out: *mut *mut *mut bindings::page, nr_pages_out: *mut c_ulong,
-        sgt_out: *mut *mut bindings::sg_table, mm_out: *mut *mut bindings::mm_struct,
+        file_pages_out: *mut c_ulong, sgt_out: *mut *mut bindings::sg_table,
+        mm_out: *mut *mut bindings::mm_struct,
     ) -> c_int;
     fn aurora_shim_userptr_unpin(
         dev: *mut bindings::device, pages: *mut *mut bindings::page, nr_pages: c_ulong,
-        sgt: *mut bindings::sg_table, readonly: bool, mm: *mut bindings::mm_struct,
+        file_pages: c_ulong, sgt: *mut bindings::sg_table, readonly: bool,
+        mm: *mut bindings::mm_struct,
     );
+    #[cfg(CONFIG_KUNIT = "y")]
+    fn aurora_shim_userptr_headroom_selftest() -> c_int;
     fn aurora_shim_sg_cursor_init_indexed(
         c: *mut SgCursor, cache: *mut SgSeekCache, sgt: *mut bindings::sg_table,
         start: usize, count: usize,
@@ -383,8 +388,6 @@ shim_pass!(
     fn rt_worker_alloc => aurora_shim_rt_worker_alloc() -> *mut RtWorkerCtx;
     fn work_flush => aurora_shim_work_flush(work_ctx: *mut WorkCtx);
     fn work_enable => aurora_shim_work_enable(work_ctx: *mut WorkCtx);
-    fn dsb_sy => aurora_shim_dsb_sy();
-    fn dsb_ld => aurora_shim_dsb_ld();
     fn fence_is_signaled => aurora_shim_fence_is_signaled(
         fence: *mut bindings::dma_fence,
     ) -> bool;
@@ -432,6 +435,63 @@ shim_pass!(
         dev: *mut bindings::device,
     );
 );
+
+#[cfg(not(target_arch = "aarch64"))]
+extern "C" {
+    fn aurora_shim_dsb_sy();
+    fn aurora_shim_dsb_ld();
+}
+
+/// Full-system data synchronization barrier (`dsb sy` on aarch64; C shim `smp_mb()` fallback).
+/// Always full-system (never `ish`) because ASC/AGX observe Normal-NC/WC rings outside ISH.
+#[inline(always)]
+pub(crate) fn dsb_sy() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: architectural full-system barrier; default asm options act as a compiler memory
+    // barrier (matching `asm volatile("dsb sy" ::: "memory")`).
+    unsafe {
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    // SAFETY: C shim full memory barrier fallback on non-aarch64 hosts.
+    unsafe {
+        aurora_shim_dsb_sy();
+    }
+}
+
+/// Full-system store synchronization barrier (`dsb st` on aarch64; C shim `smp_mb()` fallback).
+/// Always full-system (never `ishst`) because ASC/AGX observe Normal-NC/WC rings outside ISH.
+#[inline(always)]
+pub(crate) fn dsb_st() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: architectural full-system store barrier; default asm options act as a compiler
+    // memory barrier.
+    unsafe {
+        core::arch::asm!("dsb st", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    // SAFETY: C shim full memory barrier fallback on non-aarch64 hosts.
+    unsafe {
+        aurora_shim_dsb_sy();
+    }
+}
+
+/// Full-system load synchronization barrier (`dsb ld` on aarch64; C shim `smp_rmb()` fallback).
+#[inline(always)]
+pub(crate) fn dsb_ld() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: architectural full-system load barrier; default asm options act as a compiler
+    // memory barrier.
+    unsafe {
+        core::arch::asm!("dsb ld", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    // SAFETY: C shim read memory barrier fallback on non-aarch64 hosts.
+    unsafe {
+        aurora_shim_dsb_ld();
+    }
+}
+
 shim_result!(
     fn mbox_check_lifecycle => aurora_shim_mbox_check_lifecycle(
         dev: *mut bindings::device, idx: i32,
@@ -1870,12 +1930,23 @@ pub(crate) fn cpu_capacity_bounds() -> (u32, u32) {
     (max_non_top, top)
 }
 
+/// The pages of a `GEM_USERPTR` object, pinned long-term in the creating process and DMA-mapped.
+///
+/// The pages count in the process's `pinned_vm` and, for the OOM killer, in its `MM_SHMEMPAGES`
+/// for as long as they are pinned: long-term pinned file pages cannot be evicted even when no CPU
+/// page table maps them (never faulted in, or unmapped by reclaim), and pinned anonymous pages
+/// outlive their VMA, so without this a process holding gigabytes of them scores only its mapped
+/// RSS in `oom_badness()` and the OOM killer picks the compositor instead. Pages the process also
+/// maps count twice while mapped, on purpose: the pinner must be the one the OOM killer picks.
 pub(crate) struct UserptrPin {
     pub(crate) dev: *mut bindings::device,
     pub(crate) pages: *mut *mut bindings::page,
     pub(crate) nr_pages: c_ulong,
+    /// Pages among `pages` accounted with `si_mem_account_pinned_file_pages()`.
+    file_pages: c_ulong,
     pub(crate) sgt: *mut bindings::sg_table,
     pub(crate) readonly: bool,
+    /// The creating process's mm, held by `mmgrab()` until the pages are uncharged and unpinned.
     mm: *mut bindings::mm_struct,
 }
 
@@ -1885,6 +1956,7 @@ impl UserptrPin {
     ) -> Result<Self> {
         let mut pages = core::ptr::null_mut();
         let mut nr_pages = 0;
+        let mut file_pages = 0;
         let mut sgt = core::ptr::null_mut();
         let mut mm = core::ptr::null_mut();
         // SAFETY: `dev` is valid and output pointers are valid locals.
@@ -1896,29 +1968,47 @@ impl UserptrPin {
                 readonly,
                 &mut pages,
                 &mut nr_pages,
+                &mut file_pages,
                 &mut sgt,
                 &mut mm,
             )
         })?;
-        Ok(Self {
+        let this = Self {
             dev,
             pages,
             nr_pages,
+            file_pages,
             sgt,
             readonly,
             mm,
-        })
+        };
+        this.charge_rss(true);
+        Ok(this)
+    }
+
+    /// Adds the pinned pages to the owning mm's `MM_SHMEMPAGES` (`held`) or takes them off again.
+    fn charge_rss(&self, held: bool) {
+        // `nr_pages` is at most `INT_MAX` (`aurora_shim_userptr_pin`).
+        let pages = self.nr_pages as isize;
+        // SAFETY: `mm` was returned by `aurora_shim_userptr_pin` with an `mmgrab()` reference,
+        // dropped only by `aurora_shim_userptr_unpin`, which keeps it and its counters alive.
+        let mm = unsafe { Mm::from_raw(self.mm) };
+        mm.add_rss_counter(RssCounter::Shmem, if held { pages } else { -pages });
     }
 }
 
 impl Drop for UserptrPin {
     fn drop(&mut self) {
+        // Uncharged before the unpin drops the `mmgrab()` reference: `__mmdrop()` reports a
+        // counter left non-zero.
+        self.charge_rss(false);
         // SAFETY: fields were populated by `aurora_shim_userptr_pin`.
         unsafe {
             aurora_shim_userptr_unpin(
                 self.dev,
                 self.pages,
                 self.nr_pages,
+                self.file_pages,
                 self.sgt,
                 self.readonly,
                 self.mm,
@@ -2002,6 +2092,13 @@ pub(crate) fn sg_cursor_selftest() -> i32 {
 pub(crate) fn sg_seek_index_selftest() -> i32 {
     // SAFETY: No arguments; the C side builds, tests, and frees its own table and cache.
     unsafe { aurora_shim_sg_seek_index_selftest() }
+}
+
+/// Runs the `GEM_USERPTR` headroom policy cases: 0, or the number of the first that fails.
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn userptr_headroom_selftest() -> i32 {
+    // SAFETY: No arguments; the C side only evaluates pure functions on constants.
+    unsafe { aurora_shim_userptr_headroom_selftest() }
 }
 
 pub(crate) fn sg_fill(c: &mut SgCursor, out: &mut [u64]) {

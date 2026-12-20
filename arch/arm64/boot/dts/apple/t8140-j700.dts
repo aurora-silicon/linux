@@ -2239,7 +2239,11 @@
 	status = "okay";
 };
 
-/* Allocate scanout buffers in the window used by the inherited firmware. */
+/* PIODMA on DISPEXT0 SID16 maps buffers at their DCPEXT0 SID23 IOVAs. */
+&dispext0_dart {
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+};
+
 &dcpext0_dart {
 	apple,dma-range = <0x100 0x0 0x10 0x0>;
 };
