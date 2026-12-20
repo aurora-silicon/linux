@@ -475,6 +475,7 @@ struct StampEntry {
     watch_carried: bool,
     firmware_consumer: bool,
     producers: [Option<Fence>; 2],
+    classic_pins: [Option<crate::fw::ClassicPipePinGuard>; 2],
     initbm: bool,
     long: bool,
     traversal: bool,
@@ -512,6 +513,7 @@ impl StampEntry {
             watch_carried: false,
             firmware_consumer: false,
             producers: [None, None],
+            classic_pins: [None, None],
             initbm: false,
             long: false,
             traversal: false,
@@ -1110,6 +1112,7 @@ impl StampSlot {
                 watch_carried: prep.watch.is_some(),
                 firmware_consumer: false,
                 producers: [None, None],
+                classic_pins: [None, None],
                 initbm: false,
                 long: false,
                 traversal: false,
@@ -1125,7 +1128,7 @@ impl StampSlot {
     }
 
     pub(crate) fn rollback(&self, stamp: u64, err: Error) -> bool {
-        let (fence, replayed) = {
+        let (fence, replayed, pins) = {
             let mut g = self.inner.lock();
             if g.head == g.tail || g.next_stamp != stamp {
                 return false;
@@ -1135,6 +1138,10 @@ impl StampSlot {
                 return false;
             }
             let fence = g.ring[idx].fence.take();
+            let pins = [
+                g.ring[idx].classic_pins[0].take(),
+                g.ring[idx].classic_pins[1].take(),
+            ];
             if let Some(ts) = g.ring[idx].timestamps.take() {
                 g.retired_ts.push(ts);
             }
@@ -1145,8 +1152,9 @@ impl StampSlot {
             if g.head == g.tail {
                 self.progress_ns.store(0, Ordering::Relaxed);
             }
-            (fence, replayed)
+            (fence, replayed, pins)
         };
+        drop(pins);
         if let Some(f) = fence.filter(|_| !replayed) {
             f.set_error(err);
             f.signal();
@@ -1815,6 +1823,38 @@ impl StampSlot {
         }
     }
 
+    pub(crate) fn set_classic_pin(&self, stamp: u64, pin: crate::fw::ClassicPipePinGuard) {
+        let mut g = self.inner.lock();
+        let mut i = g.tail;
+        while i != g.head {
+            let idx = i & STAMP_RING_MASK;
+            if g.ring[idx].stamp_value == stamp {
+                for dst in g.ring[idx].classic_pins.iter_mut() {
+                    if dst.is_none() {
+                        *dst = Some(pin);
+                        return;
+                    }
+                }
+                return;
+            }
+            i = i.wrapping_add(1);
+        }
+        drop(g);
+        drop(pin);
+    }
+
+    pub(crate) fn has_initbm_pending(&self) -> bool {
+        let g = self.inner.lock();
+        let mut i = g.tail;
+        while i != g.head {
+            if g.ring[i & STAMP_RING_MASK].initbm {
+                return true;
+            }
+            i = i.wrapping_add(1);
+        }
+        false
+    }
+
     pub(crate) fn set_producer(&self, stamp: u64, producer: &Fence) {
         let mut g = self.inner.lock();
         let mut i = g.tail;
@@ -1909,6 +1949,8 @@ impl StampSlot {
             let retired_hw: u64;
             let mut more = false;
             let mut to_signal: [Option<Fence>; RETIRE_BATCH] = [const { None }; RETIRE_BATCH];
+            let mut to_drop_pins: [Option<crate::fw::ClassicPipePinGuard>; RETIRE_BATCH * 2] =
+                [const { None }; RETIRE_BATCH * 2];
             let mut to_trace: [(u64, u64, u64); RETIRE_BATCH] = [(0, 0, 0); RETIRE_BATCH];
 
             {
@@ -2075,6 +2117,9 @@ impl StampSlot {
                         }
                     }
                     to_signal[retired as usize] = fence;
+                    let pb = (retired as usize) * 2;
+                    to_drop_pins[pb] = g.ring[idx].classic_pins[0].take();
+                    to_drop_pins[pb + 1] = g.ring[idx].classic_pins[1].take();
                     newest = newest.max(g.ring[idx].published);
                     if failed.is_none() {
                         executed = executed.max(g.ring[idx].published);
@@ -2136,36 +2181,55 @@ impl StampSlot {
     }
 
     fn abort(&self, err: Error, hold_qos: bool) {
-        let mut count = 0usize;
-        let mut to_signal: [Option<Fence>; STAMP_RING_SIZE] = [const { None }; STAMP_RING_SIZE];
-        {
-            let mut g = self.inner.lock();
-            while g.tail != g.head {
-                let idx = g.tail & STAMP_RING_MASK;
-                if let Some(ts_node) = g.ring[idx].timestamps.take() {
-                    g.retired_ts.push(ts_node);
+        const ABORT_BATCH: usize = 8;
+        loop {
+            let mut count = 0usize;
+            let mut to_signal: [Option<Fence>; ABORT_BATCH] = [const { None }; ABORT_BATCH];
+            let mut to_drop_pins: [Option<crate::fw::ClassicPipePinGuard>; ABORT_BATCH * 2] =
+                [const { None }; ABORT_BATCH * 2];
+            let mut more = false;
+            {
+                let mut g = self.inner.lock();
+                while g.tail != g.head {
+                    if count == ABORT_BATCH {
+                        more = true;
+                        break;
+                    }
+                    let idx = g.tail & STAMP_RING_MASK;
+                    if let Some(ts_node) = g.ring[idx].timestamps.take() {
+                        g.retired_ts.push(ts_node);
+                    }
+                    if hold_qos && g.ring[idx].traversal && g.ring[idx].failed.is_none() {
+                        g.held_traversal = g.held_traversal.max(g.ring[idx].stamp_value);
+                    }
+                    let e = g.ring[idx].failed.take().unwrap_or(err);
+                    self.settled_unfinished.fetch_max(g.ring[idx].stamp_value, Ordering::AcqRel);
+                    if let Some(f) = g.ring[idx].fence.take() {
+                        f.set_error(e);
+                        to_signal[count] = Some(f);
+                    }
+                    let pb = count * 2;
+                    to_drop_pins[pb] = g.ring[idx].classic_pins[0].take();
+                    to_drop_pins[pb + 1] = g.ring[idx].classic_pins[1].take();
+                    if hold_qos {
+                        g.hold_qos(idx);
+                    }
+                    g.leaves(idx);
+                    g.tail = g.tail.wrapping_add(1);
+                    count += 1;
                 }
-                if hold_qos && g.ring[idx].traversal && g.ring[idx].failed.is_none() {
-                    g.held_traversal = g.held_traversal.max(g.ring[idx].stamp_value);
+                if !more {
+                    self.progress_ns.store(0, Ordering::Relaxed);
                 }
-                let e = g.ring[idx].failed.take().unwrap_or(err);
-                self.settled_unfinished.fetch_max(g.ring[idx].stamp_value, Ordering::AcqRel);
-                if let Some(f) = g.ring[idx].fence.take() {
-                    f.set_error(e);
-                    to_signal[count] = Some(f);
-                }
-                if hold_qos {
-                    g.hold_qos(idx);
-                }
-                g.leaves(idx);
-                g.tail = g.tail.wrapping_add(1);
-                count += 1;
             }
-            self.progress_ns.store(0, Ordering::Relaxed);
-        }
-        for f in to_signal[..count].iter_mut() {
-            if let Some(fence) = f.take() {
-                fence.signal();
+            drop(to_drop_pins);
+            for f in to_signal[..count].iter_mut() {
+                if let Some(fence) = f.take() {
+                    fence.signal();
+                }
+            }
+            if !more {
+                break;
             }
         }
     }

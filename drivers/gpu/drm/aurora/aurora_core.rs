@@ -527,8 +527,9 @@ mod tests {
             checks!(core::ptr::eq(ok!(s.m5), board), var != 'D' || ok!(s.m5).g17d_forms);
         }
         for spec in chip::CHIPS.iter().filter(|s| s.m5.is_none()) {
-            let cross = spec.has_flag(chip::CHIP_F_RENDER_CROSS_WAITS);
-            eqs!(compute(spec) => (1, !spec.is_classic_or_tier3(), false, cross));
+            let cross = spec.has_flag(chip::CHIP_F_RENDER_CROSS_WAITS) || spec.is_classic_g16();
+            let comp = !spec.is_classic_or_tier3() || spec.is_classic_g16();
+            eqs!(compute(spec) => (1, comp, spec.is_classic_g16(), cross));
         }
         checks!([(0x0b06_1100, 0x0001_040a), (0x0b04_1100, 0x0002_040a), (0x0a04_1100, 0x0001_040a)]
             .iter().all(|&(id, cnt)| chip::select_t6050(id, cnt).is_none()),
@@ -6008,7 +6009,7 @@ mod tests {
         eqs!(
             fw::CL_WORK_SLOTS => 64,
             fw::CL_WORK_TOTAL_BYTES => 64 * fw::CL_WORK_SLOT_STRIDE,
-            fw::CLASSIC_MAX_COMP_RING_ENTRIES => 2
+            fw::CLASSIC_MAX_COMP_RING_ENTRIES => 3
         );
         checks!(
             fw::CL_WORK_SLOTS <= fence::STAMP_RING_SIZE,
@@ -14191,6 +14192,66 @@ mod tests {
         c.discard_unreserve(&mut reserved);
         assert!(c.pending.is_none());
         eqs!(reserved[0] => 1, reserved[1] => 1);
+    }
+
+    #[test]
+    fn test_classic_cross_queue_pin_and_adoption() {
+        use kernel::dma_fence::RawDmaFence;
+        let pin = ok!(fw::ClassicPipePin::new(0x21, 0x70_0001_0000, false));
+        eqs!(pin.pin_count() => 0);
+        pin.vm_id.store(42, core::sync::atomic::Ordering::Release);
+        pin.rgen.store(7, core::sync::atomic::Ordering::Release);
+
+        let prod_slot = stamp_slot!(21);
+        let cons_slot = stamp_slot!(22);
+        let (pf, _) = ok!(prod_slot.push(true));
+        let (cf, c_stamp) = ok!(cons_slot.push(true));
+        fence::export_source(
+            &pf,
+            fence::FwSource {
+                qid: 0x21, ts: 0x100, render: false, vm: 42, gen: 7, has_host_ts: false,
+            },
+        );
+
+        let mut waits = queue::FwWaits::new();
+        /* Cross-VM fence must be rejected. */
+        assert!(!waits.adopt(&pf, 99, true));
+        /* Same-VM fence is adopted. */
+        assert!(waits.adopt(&pf, 42, true));
+        let mut out: [Option<(fence::FwSource, kernel::dma_fence::Fence)>; 2] =
+            [const { None }; 2];
+        /* Own event_id is skipped for compute self-waits. */
+        eqs!(waits.peek_classic_sources(true, 0, Some(0x21), &mut out) => 0);
+        /* Foreign queue sees the source. */
+        eqs!(waits.peek_classic_sources(true, 0, Some(0x22), &mut out) => 1);
+        waits.mark_classic_taken(true, 0);
+        eqs!(waits.peek_classic_sources(true, 0, Some(0x22), &mut out) => 0);
+
+        /* Pin held by consumer StampSlot drops to 0 on retirement. */
+        pin.pins.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        let guard = fw::ClassicPipePinGuard(Arc::clone(&pin));
+        eqs!(pin.pin_count() => 1);
+        cons_slot.set_producer(c_stamp, &pf);
+        cons_slot.set_classic_pin(c_stamp, guard);
+        eqs!(pin.pin_count() => 1);
+        eqs!(cons_slot.retire_hardirq(c_stamp, 1) => 1);
+        eqs!(pin.pin_count() => 0);
+        assert!(shim::fence_is_signaled(cf.raw()));
+
+        /* Producer failure propagates ECANCELED to consumer. */
+        let (pf2, p2) = ok!(prod_slot.push(true));
+        let (cf2, c2) = ok!(cons_slot.push(true));
+        pin.pins.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        let guard2 = fw::ClassicPipePinGuard(Arc::clone(&pin));
+        cons_slot.set_producer(c2, &pf2);
+        cons_slot.set_classic_pin(c2, guard2);
+        eqs!(pin.pin_count() => 1);
+        prod_slot.abort_all(EIO);
+        assert!(shim::fence_error(pf2.raw()) < 0);
+        eqs!(cons_slot.retire_hardirq(c2, 2) => 1);
+        eqs!(pin.pin_count() => 0);
+        eqs!(shim::fence_error(cf2.raw()) => ECANCELED.to_errno());
+        let _ = p2;
     }
 
     #[test]
