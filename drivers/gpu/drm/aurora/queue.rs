@@ -1505,6 +1505,10 @@ pub(crate) enum PoolWait<F> {
     Retire(F),
 }
 
+pub(crate) const fn needs_sksm_pool_retire(is_classic: bool, covers: bool) -> bool {
+    !is_classic && !covers
+}
+
 pub(crate) fn pool_wait<F>(from_kick: bool, retire: Option<F>) -> PoolWait<F> {
     match (from_kick, retire) {
         (true, _) => PoolWait::KeepForWorker,
@@ -11013,19 +11017,22 @@ impl Queue {
                             }
                         }
                     }
-                    let pool_retire = if is_compute {
+                    let pool_retire = if self.spec.is_classic() {
+                        None
+                    } else if is_compute {
                         let need = self.compute_pool_need(cmd)?;
                         let covers = g
                             .comp_graph(comp_ch)
                             .is_ok_and(|sc| sc.pool_covers_compute(cmd, need));
-                        (!covers).then(|| comp_slot.latest_pending())
-                    } else if !is_compute && self.spec.is_m5_family() {
+                        needs_sksm_pool_retire(self.spec.is_classic(), covers)
+                            .then(|| comp_slot.latest_pending())
+                    } else if self.spec.is_m5_family() {
                         let need = self.m5_render_need(cmd)?;
                         let sr = g.render_graph(rend_pair)?;
                         (!sr.plan_pool_holds(&need)).then(|| {
                             sr.plan_pool_used.then(|| rend_slot.latest_pending()).flatten()
                         })
-                    } else if !is_compute && self.g17p_render_need()? != 0 {
+                    } else if self.g17p_render_need()? != 0 {
                         let need = self.g17p_render_need()?;
                         let sr = g.render_graph(rend_pair)?;
                         (sr.g17p_pool_blocks() < need).then(|| {

@@ -5230,6 +5230,11 @@ mod tests {
             w(false, false, B, B) => W::TimedOut);
     }
     #[test]
+    fn test_classic_skips_sksm_pool_retire() {
+        use queue::needs_sksm_pool_retire as r;
+        checks!(!r(true, false), !r(true, true), r(false, false), !r(false, true));
+    }
+    #[test]
     fn test_m5_killed_in_fence_on_worker() {
         use queue::{fw_settle as s, FwSettle as F};
         eqs!(s(true, 3, 3) => F::Drop, s(true, 2, 3) => F::Drop,
