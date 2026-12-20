@@ -4198,6 +4198,96 @@ static void apple_dart_test_retained_mtp_translated_ias(struct kunit *test)
 	pm_runtime_disable(dart->dev);
 }
 
+static void apple_dart_test_piodma_window(struct kunit *test)
+{
+	static const char * const paths[] = {
+		"/kunit-dart-clients/dcp/piodma",
+		"/kunit-dart-clients/legacy/dcp/piodma",
+	};
+	const u64 iova = 0x10fffd80000ULL;
+	struct apple_dart *dart;
+	int i;
+
+	if (PAGE_SIZE < SZ_16K)
+		kunit_skip(test, "needs kernel pages of at least 16 KiB");
+
+	KUNIT_ASSERT_EQ(test, of_overlay_apply_kunit(test, apple_dart_clients_test), 0);
+	dart = apple_dart_test_t8110(test, "apple-dart-piodma");
+	dart->pgsize = SZ_16K;
+	dart->ias = 42;
+	dart->oas = 42;
+	dart->locked = true;
+	dart->num_streams = 32;
+	writel(dart->hw->ttbr_valid, dart->regs + DART_TTBR(dart, 16, 0));
+
+	for (i = 0; i < ARRAY_SIZE(paths); i++) {
+		struct device_node *np __free(device_node) = of_find_node_by_path(paths[i]);
+		struct apple_dart_master_cfg master = {};
+		struct apple_dart_domain *dd;
+		struct of_phandle_args args;
+		struct device dev = { .of_node = np };
+		struct iommu_iotlb_gather gather;
+		size_t mapped = 0;
+		u64 range[2], dva;
+		int ret;
+
+		KUNIT_ASSERT_NOT_NULL(test, np);
+		KUNIT_ASSERT_EQ(test, of_parse_phandle_with_args(np, "iommus", "#iommu-cells",
+								 0, &args), 0);
+		dart->dma_min = 0;
+		dart->dma_max = DMA_BIT_MASK(dart->ias);
+		ret = of_property_read_u64_array(args.np, "apple,dma-range", range, 2);
+		KUNIT_EXPECT_EQ(test, ret, i ? -EINVAL : 0);
+		if (!ret) {
+			dart->dma_min = range[0];
+			dart->dma_max = range[0] + range[1] - 1;
+		}
+		/* An explicit zero-based stream must keep its own window. */
+		if (ret == -EINVAL) {
+			struct of_phandle_args stream = {
+				.np = args.np, .args_count = 5, .args = { 16, 0, 0, 0x10, 0 },
+			};
+
+			ret = apple_dart_parse_dma_window(&dev, dart, &stream,
+							  &master.dma_min, &master.dma_max);
+			KUNIT_EXPECT_EQ(test, ret, 0);
+			KUNIT_EXPECT_EQ(test, master.dma_min, 0);
+			KUNIT_EXPECT_EQ(test, master.dma_max, SZ_64G - 1);
+		}
+		ret = apple_dart_parse_dma_window(&dev, dart, &args, &master.dma_min,
+						  &master.dma_max);
+		of_node_put(args.np);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		master.stream_maps[0].dart = dart;
+		__set_bit(args.args[0], master.stream_maps[0].sidmap);
+
+		dd = kunit_kzalloc(test, sizeof(*dd), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, dd);
+		mutex_init(&dd->init_lock);
+		dd->domain.type = IOMMU_DOMAIN_DMA;
+		KUNIT_ASSERT_EQ(test, apple_dart_finalize_domain(dd, &master), 0);
+		KUNIT_EXPECT_EQ(test, dd->domain.geometry.aperture_start, BIT_ULL(40));
+		KUNIT_EXPECT_EQ(test, dd->domain.geometry.aperture_end, BIT_ULL(40) + SZ_64G - 1);
+		KUNIT_EXPECT_EQ(test, dd->mask, DMA_BIT_MASK(36));
+		ret = apple_dart_map_pages(&dd->domain, iova, SZ_1M, SZ_16K, 1,
+					   IOMMU_READ | IOMMU_WRITE, GFP_KERNEL, &mapped);
+		KUNIT_EXPECT_EQ(test, ret, 0);
+		KUNIT_EXPECT_EQ(test, mapped, (size_t)SZ_16K);
+		KUNIT_EXPECT_EQ(test, dd->pgtbl_ops->iova_to_phys(dd->pgtbl_ops, 0xfffd80000ULL),
+				(phys_addr_t)SZ_1M);
+		KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(dd, iova ^ BIT_ULL(41), &dva),
+				-ERANGE);
+		iommu_iotlb_gather_init(&gather);
+		KUNIT_EXPECT_EQ(test, apple_dart_unmap_pages(&dd->domain, iova, SZ_16K, 1,
+							     &gather), (size_t)SZ_16K);
+		KUNIT_EXPECT_EQ(test, apple_dart_iova_to_phys(&dd->domain, iova), 0);
+		dd->dma_offset = SZ_16K;
+		KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(dd, U64_MAX, &dva), -ERANGE);
+		free_io_pgtable_ops(dd->pgtbl_ops);
+	}
+	pm_runtime_disable(dart->dev);
+}
+
 /*
  * apple_dart_iova_to_dva() must reject upper IOVA bits that fall within
  * dart->ias but outside a narrowed page table (catching silent table
@@ -5030,6 +5120,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_streams_translated),
 	KUNIT_CASE(apple_dart_test_cold_sep_handoff),
 	KUNIT_CASE(apple_dart_test_retained_mtp_translated_ias),
+	KUNIT_CASE(apple_dart_test_piodma_window),
 	KUNIT_CASE(apple_dart_test_iova_to_dva_hw_ias),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_validation),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_transition),
