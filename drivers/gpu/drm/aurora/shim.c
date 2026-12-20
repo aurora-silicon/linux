@@ -25,6 +25,7 @@
 #include <linux/mfd/macsmc.h>
 #include <linux/mfd/syscon.h>
 #include <linux/mm.h>
+#include <linux/mm_subpage.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/of.h>
@@ -295,11 +296,13 @@ int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 			    unsigned long *nr_pages_out,
 			    unsigned long *file_pages_out,
 			    struct sg_table **sgt_out,
-			    struct mm_struct **mm_out);
+			    struct mm_struct **mm_out,
+			    void **frags_out);
 void aurora_shim_userptr_unpin(struct device *dev, struct page **pages,
 			       unsigned long nr_pages,
 			       unsigned long file_pages, struct sg_table *sgt,
-			       bool readonly, struct mm_struct *mm);
+			       bool readonly, struct mm_struct *mm,
+			       void *frags);
 int aurora_shim_userptr_headroom_selftest(void);
 struct aurora_sg_cursor;
 struct aurora_sg_seek_cache;
@@ -4642,6 +4645,155 @@ static unsigned long aurora_userptr_count_file_lru(struct page **pages,
 	return file_pages;
 }
 
+#ifdef CONFIG_MM_SUBPAGE
+struct aurora_user_fragments {
+	unsigned long count;
+	unsigned long max_records;
+	unsigned long granule;
+	unsigned long per_page;
+	struct user_page_fragment records[];
+};
+
+static struct page *aurora_whole_native_page(const struct user_page_fragment *rec,
+					     unsigned long n,
+					     unsigned long granule)
+{
+	unsigned long i;
+
+	if (!IS_ALIGNED(rec->offset, PAGE_SIZE))
+		return NULL;
+	for (i = 0; i < n; i++) {
+		if (rec[i].folio != rec->folio || rec[i].length != granule ||
+		    rec[i].offset != rec->offset + i * granule)
+			return NULL;
+	}
+	return folio_page(rec->folio, rec->offset >> PAGE_SHIFT);
+}
+
+static int aurora_userptr_alloc_fragments(struct mm_struct *mm,
+					  unsigned long nr_pages,
+					  void **frags_out)
+{
+	unsigned long granule = mm_page_size(mm);
+	unsigned long per_page;
+	struct aurora_user_fragments *frags;
+
+	*frags_out = NULL;
+	if (granule >= PAGE_SIZE)
+		return 0;
+
+	per_page = PAGE_SIZE / granule;
+	if (nr_pages > (ULONG_MAX >> PAGE_SHIFT) / per_page)
+		return -ENOMEM;
+
+	frags = kvzalloc(struct_size(frags, records, nr_pages * per_page),
+			 GFP_KERNEL_ACCOUNT);
+	if (!frags)
+		return -ENOMEM;
+
+	frags->max_records = nr_pages * per_page;
+	frags->granule = granule;
+	frags->per_page = per_page;
+	*frags_out = frags;
+	return 0;
+}
+
+static long aurora_pin_user_fragments_chunk(struct mm_struct *mm,
+					    unsigned long start,
+					    unsigned long chunk_pages,
+					    unsigned int gup_flags,
+					    struct page **pages,
+					    void *frags_opaque)
+{
+	struct aurora_user_fragments *frags = frags_opaque;
+	unsigned long start_rec = frags->count;
+	unsigned long length = chunk_pages << PAGE_SHIFT;
+	unsigned long done = 0;
+	unsigned long i;
+
+	while (done < length) {
+		long n;
+
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		if (frags->count >= frags->max_records)
+			return -EFAULT;
+
+		n = pin_user_fragments_remote(mm, start + done, length - done,
+					      gup_flags,
+					      frags->records + frags->count,
+					      frags->max_records - frags->count);
+		if (n <= 0)
+			return n ? n : -EFAULT;
+		for (i = frags->count; i < frags->count + n; i++)
+			done += frags->records[i].length;
+		frags->count += n;
+	}
+
+	if (frags->count - start_rec != chunk_pages * frags->per_page)
+		return -EFAULT;
+
+	for (i = 0; i < chunk_pages; i++) {
+		const struct user_page_fragment *rec =
+			&frags->records[start_rec + i * frags->per_page];
+
+		pages[i] = aurora_whole_native_page(rec, frags->per_page,
+						    frags->granule);
+		if (!pages[i])
+			return -EFAULT;
+	}
+	return (long)chunk_pages;
+}
+
+static void aurora_release_pinned_pages(struct page **pages,
+					unsigned long nr_pages, void *frags,
+					bool dirty, bool dirty_lock)
+{
+	if (frags) {
+		struct aurora_user_fragments *sub = frags;
+
+		if (sub->count)
+			release_user_fragments(sub->records, sub->count, dirty);
+		kvfree(sub);
+	} else if (nr_pages) {
+		if (dirty_lock)
+			unpin_user_pages_dirty_lock(pages, nr_pages, dirty);
+		else
+			unpin_user_pages(pages, nr_pages);
+	}
+}
+#else
+static int aurora_userptr_alloc_fragments(struct mm_struct *mm,
+					  unsigned long nr_pages,
+					  void **frags_out)
+{
+	*frags_out = NULL;
+	return 0;
+}
+
+static long aurora_pin_user_fragments_chunk(struct mm_struct *mm,
+					    unsigned long start,
+					    unsigned long chunk_pages,
+					    unsigned int gup_flags,
+					    struct page **pages,
+					    void *frags_opaque)
+{
+	return -EOPNOTSUPP;
+}
+
+static void aurora_release_pinned_pages(struct page **pages,
+					unsigned long nr_pages, void *frags,
+					bool dirty, bool dirty_lock)
+{
+	if (nr_pages) {
+		if (dirty_lock)
+			unpin_user_pages_dirty_lock(pages, nr_pages, dirty);
+		else
+			unpin_user_pages(pages, nr_pages);
+	}
+}
+#endif
+
 /*
  * Pins @size bytes at @userptr in the current process, long-term, and maps
  * them for @dev. All of the range is pinned or none of it. Fails with -ENOMEM
@@ -4655,7 +4807,8 @@ int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 			    unsigned long *nr_pages_out,
 			    unsigned long *file_pages_out,
 			    struct sg_table **sgt_out,
-			    struct mm_struct **mm_out)
+			    struct mm_struct **mm_out,
+			    void **frags_out)
 {
 	unsigned long nr_pages = size >> PAGE_SHIFT;
 	unsigned int gup_flags = FOLL_LONGTERM | (readonly ? 0 : FOLL_WRITE);
@@ -4665,6 +4818,7 @@ int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 	unsigned long done = 0;
 	struct page **pages;
 	struct sg_table *sgt;
+	void *frags = NULL;
 	u64 reserve = 0;
 	int ret;
 
@@ -4693,6 +4847,12 @@ int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 	if (!pages)
 		return -ENOMEM;
 
+	ret = aurora_userptr_alloc_fragments(mm, nr_pages, &frags);
+	if (ret) {
+		kvfree(pages);
+		return ret;
+	}
+
 	while (done < nr_pages) {
 		unsigned long chunk = min(nr_pages - done,
 					  AURORA_USERPTR_PIN_CHUNK);
@@ -4706,8 +4866,17 @@ int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 		}
 		if (enforce)
 			avail_before = aurora_userptr_mem_available();
-		pinned = pin_user_pages_fast(userptr + (done << PAGE_SHIFT),
-					     chunk, gup_flags, pages + done);
+		if (frags)
+			pinned = aurora_pin_user_fragments_chunk(mm,
+								 userptr + (done << PAGE_SHIFT),
+								 chunk,
+								 gup_flags,
+								 pages + done,
+								 frags);
+		else
+			pinned = pin_user_pages_fast(userptr + (done << PAGE_SHIFT),
+						     chunk, gup_flags,
+						     pages + done);
 		if (pinned <= 0) {
 			ret = pinned ? (int)pinned : -EFAULT;
 			goto unpin;
@@ -4754,6 +4923,7 @@ int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 	*file_pages_out = file_pages;
 	*sgt_out = sgt;
 	*mm_out = mm;
+	*frags_out = frags;
 	return 0;
 
 free_table:
@@ -4761,8 +4931,7 @@ free_table:
 free_sgt:
 	kfree(sgt);
 unpin:
-	if (done)
-		unpin_user_pages(pages, done);
+	aurora_release_pinned_pages(pages, done, frags, false, false);
 	if (file_pages)
 		si_mem_account_pinned_file_pages(-(long)file_pages);
 	kvfree(pages);
@@ -4772,7 +4941,8 @@ unpin:
 void aurora_shim_userptr_unpin(struct device *dev, struct page **pages,
 			       unsigned long nr_pages,
 			       unsigned long file_pages, struct sg_table *sgt,
-			       bool readonly, struct mm_struct *mm)
+			       bool readonly, struct mm_struct *mm,
+			       void *frags)
 {
 	if (sgt) {
 		if (dev)
@@ -4784,7 +4954,8 @@ void aurora_shim_userptr_unpin(struct device *dev, struct page **pages,
 		kfree(sgt);
 	}
 	if (pages) {
-		unpin_user_pages_dirty_lock(pages, nr_pages, !readonly);
+		aurora_release_pinned_pages(pages, nr_pages, frags, !readonly,
+					    true);
 		kvfree(pages);
 	}
 	if (file_pages)
