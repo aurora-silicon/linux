@@ -469,6 +469,7 @@ pub(crate) struct ClassicRenderPool {
     pb_heap_ext: [Option<PinnedPages>; 2],
     pb_ext_charges: [Option<gem::MemReservation>; 2],
     pb_mgr_ext: [Option<FwObj>; 2],
+    pb_blocks_ext: [Option<FwObj>; 2],
     active_pb_mgr_va: AtomicU64,
     pb_mapped_blocks: AtomicU32,
     pb_active_blocks: AtomicU32,
@@ -594,6 +595,14 @@ impl ClassicRenderPool {
         match blocks {
             PB_HEAP_TIER1_BLOCKS => self.pb_mgr_ext[0].as_ref(),
             PB_HEAP_MAX_BLOCKS => self.pb_mgr_ext[1].as_ref(),
+            _ => None,
+        }
+    }
+
+    fn pb_blocks_ext_for_blocks(&self, blocks: u32) -> Option<&FwObj> {
+        match blocks {
+            PB_HEAP_TIER1_BLOCKS => self.pb_blocks_ext[0].as_ref(),
+            PB_HEAP_MAX_BLOCKS => self.pb_blocks_ext[1].as_ref(),
             _ => None,
         }
     }
@@ -2845,13 +2854,13 @@ impl Vm {
         let mgr = &rp.managers;
         let ranges = classic_render_client_ranges(rp.uma_seeds);
         let active_blocks = rp.pb_active_blocks.load(Ordering::Acquire).max(PB_HEAP_BLOCKS);
-        let mapped_blocks = rp.pb_mapped_blocks.load(Ordering::Acquire).max(PB_HEAP_BLOCKS);
         let pb_mgr = rp.pb_mgr_ext_for_blocks(active_blocks).unwrap_or(&mgr.pb_mgr_fw);
+        let pb_blocks = rp.pb_blocks_ext_for_blocks(active_blocks).unwrap_or(&mgr.pb_blocks_fw);
         Self::zero_internal(&rp.uma_state, rp.uma_state.size())?;
         Self::zero_internal(&rp.uma_list, rp.uma_list.size())?;
         Self::seed_uma_pool(&rp.uma_state, &rp.uma_list, ranges[1].0, rp.uma_seeds)?;
-        Self::seed_pb_page_list_for(&mgr.pb_pages_fw, mapped_blocks);
-        // SAFETY: `pb_blocks_fw` is a 0x8000-byte and every other object a 16 KiB coherent DMA
+        Self::seed_pb_page_list_for(&mgr.pb_pages_fw, active_blocks);
+        // SAFETY: `pb_blocks` is a 0x8000-byte and every other object a 16 KiB coherent DMA
         unsafe {
             Self::encode_classic_uma_manager_sized(
                 core::slice::from_raw_parts_mut(mgr.uma_desc_fw.cpu, PAGE_SIZE),
@@ -2866,9 +2875,9 @@ impl Vm {
             core::ptr::write_bytes(mgr.uma_submitted_fw.cpu, 0, PAGE_SIZE);
             core::ptr::write_bytes(mgr.uma_aux_fw.cpu, 0, PAGE_SIZE);
             Self::encode_classic_pb_block_list_range(
-                core::slice::from_raw_parts_mut(mgr.pb_blocks_fw.cpu, 0x8000),
+                core::slice::from_raw_parts_mut(pb_blocks.cpu, 0x8000),
                 0,
-                mapped_blocks,
+                active_blocks,
             );
             let rr = core::slice::from_raw_parts_mut(mgr.pb_ring_fw.cpu, PAGE_SIZE);
             rr.fill(0);
@@ -2885,7 +2894,7 @@ impl Vm {
                 rp.parameter_id,
                 mgr.pb_pages_fw.gpu_va,
                 ranges[5].0,
-                mgr.pb_blocks_fw.gpu_va,
+                pb_blocks.gpu_va,
                 mgr.pb_ring_fw.gpu_va,
                 mgr.pb_counter_fw.gpu_va,
                 active_blocks,
@@ -2895,7 +2904,7 @@ impl Vm {
             &mgr.uma_desc_fw,
             &mgr.uma_submitted_fw,
             &mgr.uma_aux_fw,
-            &mgr.pb_blocks_fw,
+            pb_blocks,
             &mgr.pb_ring_fw,
             &mgr.pb_counter_fw,
             pb_mgr,
@@ -3792,13 +3801,25 @@ impl Vm {
             let Some(charge) = charge else { return; };
             let Ok(ext_bytes) = usize::try_from(range.1) else { return; };
             let Ok(pages) = PinnedPages::new(dev, ext_bytes) else { return; };
-            // Allocate a brand-new PB manager page per growth tier so ASC firmware never
-            // sees a rewritten VA against a stale non-coherent D-cache line.
+            // Allocate a brand-new PB manager page and ASC-cached block list per growth tier
+            // so ASC firmware never sees a mutated non-coherent D-cache line at a reused VA.
             let Ok(fresh_mgr) = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false) else { return; };
+            let Ok(fresh_blocks) = fw.alloc_fw_obj_wb_fw_cached_nosync(0x8000) else {
+                drop(fresh_mgr);
+                return;
+            };
+            // SAFETY: `fresh_blocks` is an exclusively owned 0x8000-byte DMA object,
+            // not yet visible to firmware; seed it once so it is never mutated after exposure.
+            unsafe {
+                let bb = core::slice::from_raw_parts_mut(fresh_blocks.cpu, 0x8000);
+                Self::encode_classic_pb_block_list_range(bb, 0, end_block);
+            }
+            fresh_blocks.clean_all();
             fw.sync_and_tlbi_fw();
             let mut guard = self.classic_render_pipe.lock();
             let Some(st) = (*guard).as_mut() else {
                 drop(guard);
+                drop(fresh_blocks);
                 drop(fresh_mgr);
                 drop(charge);
                 drop(pages);
@@ -3806,6 +3827,7 @@ impl Vm {
             };
             let Some(rp) = st.pipe.pool.as_deref_mut() else {
                 drop(guard);
+                drop(fresh_blocks);
                 drop(fresh_mgr);
                 drop(charge);
                 drop(pages);
@@ -3813,6 +3835,7 @@ impl Vm {
             };
             if rp.pb_heap_ext[ext_idx].is_some() {
                 drop(guard);
+                drop(fresh_blocks);
                 drop(fresh_mgr);
                 drop(charge);
                 drop(pages);
@@ -3828,6 +3851,7 @@ impl Vm {
                 Err(_) => {
                     self.unmap_internal_ranges(&[range]);
                     drop(guard);
+                    drop(fresh_blocks);
                     drop(fresh_mgr);
                     drop(charge);
                     drop(pages);
@@ -3836,10 +3860,12 @@ impl Vm {
             }
             // Do not mutate `pb_blocks_fw`, `pb_pages_fw`, `pb_ring_fw`, `pb_counter_fw`,
             // or `pb_mgr_fw` while renders are in flight; `classic_render_acquire()` reseeds
-            // everything and swaps to `fresh_mgr` on the next idle InitBM.
+            // the uncached tables and swaps to `fresh_mgr` / `fresh_blocks` on the next idle
+            // InitBM.
             rp.pb_heap_ext[ext_idx] = Some(pages);
             rp.pb_ext_charges[ext_idx] = Some(charge);
             rp.pb_mgr_ext[ext_idx] = Some(fresh_mgr);
+            rp.pb_blocks_ext[ext_idx] = Some(fresh_blocks);
             rp.pb_mapped_blocks.store(end_block, Ordering::Release);
         }
     }
@@ -4217,12 +4243,18 @@ impl Vm {
         let sub = prev + 2;
         let mapped_blocks = rp.pb_mapped_blocks.load(Ordering::Acquire).max(PB_HEAP_BLOCKS);
         let mut active_blocks = rp.pb_active_blocks.load(Ordering::Acquire).max(PB_HEAP_BLOCKS);
-        let fresh_pb_mgr = if mapped_blocks > active_blocks {
-            rp.pb_mgr_ext_for_blocks(mapped_blocks)
+        let (fresh_pb_mgr, fresh_pb_blocks) = if mapped_blocks > active_blocks {
+            (
+                rp.pb_mgr_ext_for_blocks(mapped_blocks),
+                rp.pb_blocks_ext_for_blocks(mapped_blocks),
+            )
         } else {
-            None
+            (None, None)
         };
-        let pb_grow = idle && mapped_blocks > active_blocks && fresh_pb_mgr.is_some();
+        let pb_grow = idle
+            && mapped_blocks > active_blocks
+            && fresh_pb_mgr.is_some()
+            && fresh_pb_blocks.is_some();
         let init_buffer = classic_initbm(prev, reset_changed, prev_vm, vm_id)
             || mode_changed
             || pb_grow;
@@ -4231,14 +4263,12 @@ impl Vm {
                 active_blocks = mapped_blocks;
             }
             let ranges = classic_render_client_ranges(rp.uma_seeds);
-            // SAFETY: `pb_pages_fw`/`pb_blocks_fw` are 0x8000-byte and `pb_ring_fw`/
-            // `pb_counter_fw`/`fresh_mgr` are 16 KiB coherent DMA buffers.
+            // SAFETY: `pb_pages_fw` is a 0x8000-byte and `pb_ring_fw`/`pb_counter_fw`/
+            // `fresh_mgr` are 16 KiB coherent DMA buffers.
             unsafe {
                 if pb_grow {
                     let pp = core::slice::from_raw_parts_mut(rp.managers.pb_pages_fw.cpu, 0x8000);
                     Self::encode_classic_pb_page_list_range(pp, 0, active_blocks);
-                    let bb = core::slice::from_raw_parts_mut(rp.managers.pb_blocks_fw.cpu, 0x8000);
-                    Self::encode_classic_pb_block_list_range(bb, 0, active_blocks);
                 }
                 let meta_len = if pb_grow { PAGE_SIZE } else { 0x40 };
                 let rr = core::slice::from_raw_parts_mut(rp.managers.pb_ring_fw.cpu, meta_len);
@@ -4248,7 +4278,9 @@ impl Vm {
                 let cc = core::slice::from_raw_parts_mut(rp.managers.pb_counter_fw.cpu, meta_len);
                 cc.fill(0);
                 put_u64(cc, 0, 1);
-                if let Some(fresh_mgr) = fresh_pb_mgr.filter(|_| pb_grow) {
+                if let Some((fresh_mgr, fresh_blocks)) =
+                    fresh_pb_mgr.zip(fresh_pb_blocks).filter(|_| pb_grow)
+                {
                     let mm = core::slice::from_raw_parts_mut(fresh_mgr.cpu, PAGE_SIZE);
                     mm.fill(0);
                     crate::cmd::encode_classic_pb_manager(
@@ -4257,7 +4289,7 @@ impl Vm {
                         rp.parameter_id,
                         rp.managers.pb_pages_fw.gpu_va,
                         ranges[5].0,
-                        rp.managers.pb_blocks_fw.gpu_va,
+                        fresh_blocks.gpu_va,
                         rp.managers.pb_ring_fw.gpu_va,
                         rp.managers.pb_counter_fw.gpu_va,
                         active_blocks,
@@ -4266,7 +4298,6 @@ impl Vm {
             }
             if let Some(fresh_mgr) = fresh_pb_mgr.filter(|_| pb_grow) {
                 rp.managers.pb_pages_fw.clean_all();
-                rp.managers.pb_blocks_fw.clean_all();
                 rp.managers.pb_ring_fw.clean_all();
                 rp.managers.pb_counter_fw.clean_all();
                 fresh_mgr.clean_all();
@@ -4459,6 +4490,7 @@ impl Vm {
                 pb_heap_ext: [None, None],
                 pb_ext_charges: [None, None],
                 pb_mgr_ext: [None, None],
+                pb_blocks_ext: [None, None],
                 active_pb_mgr_va: AtomicU64::new(initial_pb_mgr_va),
                 pb_mapped_blocks: AtomicU32::new(PB_HEAP_BLOCKS),
                 pb_active_blocks: AtomicU32::new(PB_HEAP_BLOCKS),
