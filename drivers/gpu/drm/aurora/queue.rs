@@ -3067,12 +3067,6 @@ fn seed_pointer_blocks(buf: &mut [u8], offsets: [usize; 2], v26: bool) {
     }
 }
 
-enum RenderProducers {
-    Fragment,
-    Tiling,
-    Both,
-}
-
 #[inline]
 fn kick_entry_off(ts: u64) -> usize { ((ts & 0xff) as usize) * 0x200 }
 #[inline]
@@ -3745,8 +3739,12 @@ impl SksmComputeGraph {
         }
         self.item_prod = (self.item_prod + 1) % SKSM_ITEM_RING_ENTRIES;
     }
+    /// Publish the compute item-ring producer pointer after ordering all prior descriptor,
+    /// record, and item-ring stores in the full-system domain. Callers immediately follow with
+    /// `submit_sksm_work_slot`, which orders this producer store before work-ring publication
+    /// and doorbell ringing.
     fn publish_item_prod(&self) {
-        shim::dsb_sy();
+        shim::dsb_st();
         let prod_off = SKSM_GRAPH_CURSORS_OFF + cmd::sksm_pointer_prod_off(self.is_v26b123);
         // SAFETY: `prod_off + 4 <= 0xc000` inside `graph`.
         unsafe {
@@ -3754,7 +3752,6 @@ impl SksmComputeGraph {
                 self.graph.cpu.add(prod_off).cast::<u32>(), self.item_prod.to_le(),
             );
         }
-        shim::dsb_sy();
     }
     fn read_item_done(&self) -> u32 {
         // SAFETY: `SKSM_GRAPH_CURSORS_OFF` is inside `graph`.
@@ -5123,22 +5120,21 @@ impl SksmRenderGraph {
         }
         self.fs_item_prod = (self.fs_item_prod + 1) % SKSM_ITEM_RING_ENTRIES;
     }
+    /// Publish both fragment and tiling item-ring producer pointers after ordering all prior
+    /// descriptor, record, kick-ring, work-node, and item-ring stores in the full-system domain.
+    /// Callers follow with work-ring submission (or an explicit `dsb_st`) before ringing the
+    /// mailbox doorbell.
     #[inline(always)]
-    fn publish_item_prods(&self, stages: RenderProducers) {
-        shim::dsb_sy();
+    fn publish_item_prods(&self) {
+        shim::dsb_st();
         let rel = cmd::sksm_pointer_prod_off(self.is_v26b123);
         // SAFETY: both pointer blocks lie within queues[0x9000..0x9100].
         unsafe {
-            if !matches!(stages, RenderProducers::Tiling) {
-                let fs = self.queues.cpu.add(0x9080 + rel).cast::<u32>();
-                core::ptr::write_volatile(fs, self.fs_item_prod.to_le());
-            }
-            if !matches!(stages, RenderProducers::Fragment) {
-                let ta = self.queues.cpu.add(0x9000 + rel).cast::<u32>();
-                core::ptr::write_volatile(ta, self.ta_item_prod.to_le());
-            }
+            let fs = self.queues.cpu.add(0x9080 + rel).cast::<u32>();
+            core::ptr::write_volatile(fs, self.fs_item_prod.to_le());
+            let ta = self.queues.cpu.add(0x9000 + rel).cast::<u32>();
+            core::ptr::write_volatile(ta, self.ta_item_prod.to_le());
         }
-        shim::dsb_sy();
     }
     fn read_pair_done(&self) -> (u32, u32) {
         // SAFETY: `0x9000` and `0x9080` lie inside `queues`.
@@ -7409,7 +7405,7 @@ impl Queue {
             self.encode_render_configs(sr, cfg, !reconfig, true, Some([ta_seed, init_seed]));
             sr.append_ta_item(ta_cfg_va);
             sr.append_fs_item(fs_cfg_va);
-            sr.publish_item_prods(RenderProducers::Both);
+            sr.publish_item_prods();
             let ring = 1u8 << prio;
             self.fw.submit_sksm_work_pair_m5(
                 &mut room, sr.fs_qva, sr.fs_qid, sr.fs_item_prod as u16,
@@ -9189,24 +9185,17 @@ impl Queue {
                 ancestor, false,
             );
         } else {
-            sr.append_fs_item(fs_desc_fw_va);
-            if emit_cfg { sr.append_fs_item(fs_cfg_va); }
-            sr.publish_item_prods(RenderProducers::Fragment);
             encode_sksm_render_fs_kick(
                 sr, &fs_comp_deps[..fs_comp_n], is_m5, j813, g17d, prio, kick_ts, prev_ts,
                 m5_order.fs_parent_class, ke_off, fs_desc_fw_va, fs_desc_low_va, qos_slot, fs_rce,
                 ancestor, cmd.render_ray[1].scratch.enabled(),
             );
-            shim::dsb_sy();
-            sr.append_fs_item(fs_ann_va);
-            sr.publish_item_prods(RenderProducers::Fragment);
             encode_sksm_render_ta_kick(
                 sr, fw_waits, rend_pair, &m5_order, prior_render, other_fs_kick, hazards,
                 &ta_comp_deps[..ta_comp_n], is_m5, j813, g17d, prio, kick_ts, prev_ts, ke_off,
                 ta_desc_fw_va, ta_desc_low_va, qos_slot, ta_rce,
                 cmd.render_ray[0].scratch.enabled(),
             );
-            shim::dsb_sy();
             publish_qos(sr);
             if sr.registered != Some(prio) {
                 if is_v26b123 {
@@ -9238,11 +9227,14 @@ impl Queue {
             core::ptr::write_volatile(pb_cnt, pnv.to_le());
         }
         if !is_m5 {
+            sr.append_fs_item(fs_desc_fw_va);
+            if emit_cfg { sr.append_fs_item(fs_cfg_va); }
+            sr.append_fs_item(fs_ann_va);
             if emit_init_bm { sr.append_ta_item(init_bm_va); sr.pb_initialized = true; }
             sr.append_ta_item(ta_desc_fw_va);
             if emit_cfg { sr.append_ta_item(ta_cfg_va); }
             sr.append_ta_item(ta_ann_va);
-            sr.publish_item_prods(RenderProducers::Tiling);
+            sr.publish_item_prods();
             sr.ta_rec_item_end[rec_slot] = Some(sr.ta_item_prod);
             sr.fs_rec_item_end[rec_slot] = Some(sr.fs_item_prod);
             drop(render_power.take());
@@ -9253,6 +9245,8 @@ impl Queue {
                     sr.ta_qid, sr.ta_item_prod as u16, sr.started & ring == 0,
                 );
                 sr.started |= ring;
+            } else {
+                shim::dsb_st();
             }
             self.fw.published_or_lost(
                 self.fw.ring_sksm_mailbox_doorbell(sksm_render_doorbell_dm(false, false), prio),
@@ -9269,7 +9263,7 @@ impl Queue {
             sr.append_fs_item(fs_ann_va);
             sr.append_ta_item(ta_desc_fw_va);
             sr.append_ta_item(ta_ann_va);
-            sr.publish_item_prods(RenderProducers::Both);
+            sr.publish_item_prods();
             sr.ta_rec_item_end[rec_slot] = Some(sr.ta_item_prod);
             sr.fs_rec_item_end[rec_slot] = Some(sr.fs_item_prod);
             if crate::fw::sksm_idle_render_freelist_release(self.spec) {
@@ -9327,7 +9321,7 @@ impl Queue {
             } else {
                 sr.append_ta_item(ta_ann_va);
                 sr.append_fs_item(fs_ann_va);
-                sr.publish_item_prods(RenderProducers::Both);
+                sr.publish_item_prods();
                 sr.ta_rec_item_end[rec_slot] = Some(sr.ta_item_prod);
                 sr.fs_rec_item_end[rec_slot] = Some(sr.fs_item_prod);
                 self.fw.submit_sksm_work_pair_m5(
