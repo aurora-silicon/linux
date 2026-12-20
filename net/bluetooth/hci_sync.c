@@ -3493,14 +3493,21 @@ int hci_write_le_host_supported_sync(struct hci_dev *hdev, u8 le, u8 simul)
 
 	err = __hci_cmd_sync_status(hdev, HCI_OP_WRITE_LE_HOST_SUPPORTED,
 				    sizeof(cp), &cp, HCI_CMD_TIMEOUT);
-	if (err || !cis_capable(hdev))
+	if (err || !le || !cis_capable(hdev))
 		return err;
 
 	/* The CIS host feature is set during init based on LE being enabled,
 	 * which is not repeated when LE is enabled afterwards, e.g. while the
-	 * controller is still auto powered on, so update it here.
+	 * controller is still auto powered on, so update it here without
+	 * failing the LE toggle if the controller rejects it (e.g. while an
+	 * ACL connection is active).
 	 */
-	return hci_le_set_host_feature_sync(hdev, 32, iso_enabled(hdev));
+	err = hci_le_set_host_feature_sync(hdev, 32, iso_enabled(hdev));
+	if (err)
+		bt_dev_warn(hdev, "Failed to update CIS host feature (%d)",
+			    err);
+
+	return 0;
 }
 
 static int hci_powered_update_adv_sync(struct hci_dev *hdev)
