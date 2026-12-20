@@ -1602,10 +1602,6 @@ const _: () = {
     assert!(mbp.total as u64 <= crate::target::M5_DEFAULT_POOL_SLOT);
 };
 
-/// Last fragment kick `(fs_qid << 40) | (kick_ts & 0xff_ffff_ffff)` published on a J813/J704
-/// board: every cross-pair TA kick waits on it with class 2 (stock `CrossPairOrder::All`).
-static LAST_J813_FRAGMENT: AtomicU64 = AtomicU64::new(0);
-
 fn m5_dependency_class(is_m5: bool) -> u64 {
     if is_m5 && !crate::chip::m5_board().g17d_forms { 1 } else { 2 }
 }
@@ -9425,7 +9421,7 @@ impl Queue {
             sr: &SksmRenderGraph, fw_waits: &mut FwWaits, rend_pair: usize,
             m5_order: &M5SamePairOrder, prior_render: bool, other_fs_kick: Option<(u32, u64)>,
             hazards: &[Option<(u32, u64)>; RENDER_PAIRS_MAX], ta_comp_deps: &[(u32, u64, u64)],
-            j813: bool, g17d: bool, prio: u8, kick_ts: u64, prev_ts: u64,
+            j813_fragment: Option<u64>, g17d: bool, prio: u8, kick_ts: u64, prev_ts: u64,
             ke_off: usize, ta_desc_fw_va: u64, ta_desc_low_va: u64, qos_slot: u32,
             ta_rce: cmd::KickSlots, ray_scratch: bool,
         ) {
@@ -9455,7 +9451,7 @@ impl Queue {
             }
             let fw_taken = fw_waits.take(false, rend_pair, &mut ta_deps[ta_deps_len..]);
             ta_deps_len += fw_taken;
-            if j813 {
+            if let Some(last) = j813_fragment {
                 /*
                  * J813 common26: every TA/3D wait takes class 1, except
                  * cross-pair TA wait (class 2).
@@ -9463,7 +9459,6 @@ impl Queue {
                 for dep in &mut ta_deps[..ta_deps_len] {
                     dep.2 = 1;
                 }
-                let last = LAST_J813_FRAGMENT.load(Ordering::Acquire);
                 if last != 0 {
                     let lqid = (last >> 40) as u32;
                     let lts = last & ((1u64 << 40) - 1);
@@ -9531,10 +9526,11 @@ impl Queue {
                 qos_share,
             );
         };
+        let j813_fragment = j813.then(|| self.fw.last_j813_fragment());
         if is_m5 {
             encode_sksm_render_ta_kick(
                 sr, fw_waits, rend_pair, &m5_order, prior_render, other_fs_kick, &hazards,
-                &ta_comp_deps[..ta_comp_n], j813, g17d, prio, kick_ts, prev_ts, ke_off,
+                &ta_comp_deps[..ta_comp_n], j813_fragment, g17d, prio, kick_ts, prev_ts, ke_off,
                 ta_desc_fw_va, ta_desc_low_va, qos_slot, ta_rce, false,
             );
             encode_sksm_render_fs_kick(
@@ -9550,7 +9546,7 @@ impl Queue {
             );
             encode_sksm_render_ta_kick(
                 sr, fw_waits, rend_pair, &m5_order, prior_render, other_fs_kick, &hazards,
-                &ta_comp_deps[..ta_comp_n], j813, g17d, prio, kick_ts, prev_ts, ke_off,
+                &ta_comp_deps[..ta_comp_n], j813_fragment, g17d, prio, kick_ts, prev_ts, ke_off,
                 ta_desc_fw_va, ta_desc_low_va, qos_slot, ta_rce,
                 cmd.render_ray[0].scratch.enabled(),
             );
@@ -9647,9 +9643,8 @@ impl Queue {
                 DoorbellKey { compute: false, dm: sksm_render_doorbell_dm(true, !is_hal400), prio },
                 may_defer_doorbell(true, rend_busy, cmds.get(ci + 1), false),
             );
-            LAST_J813_FRAGMENT.store(
+            self.fw.set_last_j813_fragment(
                 (u64::from(sr.fs_qid) << 40) | (kick_ts & ((1u64 << 40) - 1)),
-                Ordering::Release,
             );
         } else {
             shim::dsb_sy();

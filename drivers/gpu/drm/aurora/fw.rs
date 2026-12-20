@@ -4419,6 +4419,13 @@ pub(crate) struct Firmware {
     s2idle_paused: AtomicBool,
     sleep_epoch: AtomicU64,
     hib_state: AtomicU8,
+    /// A resume from disk power-cycled the GPU: the boot that resumed the image staged its
+    /// firmware anew and left the ASC CPUs halted, so teardown must not touch the hardware.
+    hib_lost: AtomicBool,
+    /// Last fragment kick `(fs_qid << 40) | (kick_ts & 0xff_ffff_ffff)` published on a J813/J704
+    /// board: every cross-pair TA kick waits on it with class 2 (stock `CrossPairOrder::All`).
+    /// Per-instance so a fresh probe after hibernation does not wait on a pre-image QID/stamp.
+    last_j813_fragment: AtomicU64,
 }
 
 pub(crate) struct ClientOpenGuard(Arc<Firmware>);
@@ -5003,6 +5010,8 @@ impl Firmware {
                 sleep_paused: AtomicBool::new(false), s2idle_paused: AtomicBool::new(false),
                 sleep_epoch: AtomicU64::new(0),
                 hib_state: AtomicU8::new(crate::sleep::HibState::Running as u8),
+                hib_lost: AtomicBool::new(false),
+                last_j813_fragment: AtomicU64::new(0),
             }),
             GFP_KERNEL,
         )?;
@@ -11437,6 +11446,16 @@ impl Firmware {
 
     pub(crate) fn sleep_epoch(&self) -> u64 { self.sleep_epoch.load(Ordering::Acquire) }
 
+    #[inline]
+    pub(crate) fn last_j813_fragment(&self) -> u64 {
+        self.last_j813_fragment.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn set_last_j813_fragment(&self, val: u64) {
+        self.last_j813_fragment.store(val, Ordering::Release);
+    }
+
     pub(crate) fn fail_stop(&self, why: &str) { self.fail_stop_with(EIO, why); }
 
     pub(crate) fn fail_stop_with(&self, err: Error, why: &str) {
@@ -12047,10 +12066,27 @@ impl Firmware {
             crate::sleep::HibRestoreAction::ContainCold => {
                 self.hib_state.store(crate::sleep::HibState::Contained as u8, Ordering::Release);
                 self.crashed.store(1, Ordering::Release);
+                /* > 0: the boot that resumed the image started from power-off and staged a fresh
+                 * firmware (the probe deferred while the resume was pending, so it is halted).
+                 * Probe again once tasks thaw, as at boot. Unknown (-ENODATA) stays contained. */
+                let reprobe = restored_cold > 0 && !self.raw_dev.is_null();
+                if reprobe { self.hib_lost.store(true, Ordering::Release); }
                 self.fail_stop_with(
                     ENODEV,
-                    "hibernation cold restore: GPU firmware lost; contained until reboot",
+                    if reprobe {
+                        "hibernation cold restore: GPU firmware restarted by the boot; probing again"
+                    } else {
+                        "hibernation cold restore: GPU firmware lost; contained until reboot"
+                    },
                 );
+                if reprobe {
+                    let ret = shim::hib_reprobe(self.raw_dev);
+                    if ret != 0 {
+                        if let Some(dev) = self.dev() {
+                            dev_err!(dev, "hibernation cold restore: probe not queued ({}); contained until reboot\n", ret);
+                        }
+                    }
+                }
             }
             crate::sleep::HibRestoreAction::ThawInPlace => self.hib_thaw(),
             crate::sleep::HibRestoreAction::Noop => {}
@@ -12354,9 +12390,14 @@ impl Firmware {
             fsleep(Delta::from_micros(200));
         }
         shim::delayed_work_cancel(self.m5_idle_work());
+        let lost = self.hib_lost.load(Ordering::Acquire);
         {
             let _tx = self.sksm_tx.lock();
-            self.release_m5_gating_hold();
+            if lost {
+                self.m5_gating_held.store(false, Ordering::Release);
+            } else {
+                self.release_m5_gating_hold();
+            }
         }
         /* Phase A: Quiesce GFX first then GFX1 on Classic; reversed on SKSM. */
         let idle_allowed = self.spec.idle_power_off();
@@ -12395,30 +12436,39 @@ impl Firmware {
                 }
             }
         }
-        /* Phase B: Mask mailbox RX and stop ASC CPUs (Secondary then Primary on SKSM). */
-        if !sec.is_null() {
-            // SAFETY: `sec` is valid until `apple_rtkit_free`.
-            unsafe { bindings::apple_rtkit_set_recv_enabled(sec, false) };
-        }
-        let _ = shim::mbox_stop_cpu(self.mbox_sec);
-        if !pri.is_null() {
-            // SAFETY: `pri` is valid until `apple_rtkit_free`.
-            unsafe { bindings::apple_rtkit_set_recv_enabled(pri, false) };
-        }
-        if !shim::mbox_stop_cpu(self.mbox_pri) { self.halt_asc_cpu(); }
-        if !pri.is_null() && shutdown_writes_g17_gating(self.spec) {
-            self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0, 0x4, true);
-        }
-        self.halted.store(true, Ordering::Release);
-        /* Disable G17 GPU-to-fabric bridge AFTER both ASC CPUs stop and BEFORE
-         * apple_rtkit_free releases mailbox power references (required for M5 reprobe). */
-        if !is_classic && self.spec.has_flag(CHIP_F_FABRIC_BRIDGE)
-            && !self.sgx_base.is_null() && self.sgx_size >= (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64
-        {
-            for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {
-                self.sgx_rmw32(off, 1, 0, false);
+        /* Phase B: Mask mailbox RX and stop ASC CPUs (Secondary then Primary on SKSM). After a
+         * resume from disk the boot left the hardware as at power-on, which the next probe
+         * expects: forget the CPUs and touch nothing. */
+        if lost {
+            self.uat.detach();
+            shim::mbox_forget_cpu(self.mbox_sec);
+            shim::mbox_forget_cpu(self.mbox_pri);
+            self.halted.store(true, Ordering::Release);
+        } else {
+            if !sec.is_null() {
+                // SAFETY: `sec` is valid until `apple_rtkit_free`.
+                unsafe { bindings::apple_rtkit_set_recv_enabled(sec, false) };
             }
-            shim::dsb_sy();
+            let _ = shim::mbox_stop_cpu(self.mbox_sec);
+            if !pri.is_null() {
+                // SAFETY: `pri` is valid until `apple_rtkit_free`.
+                unsafe { bindings::apple_rtkit_set_recv_enabled(pri, false) };
+            }
+            if !shim::mbox_stop_cpu(self.mbox_pri) { self.halt_asc_cpu(); }
+            if !pri.is_null() && shutdown_writes_g17_gating(self.spec) {
+                self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0, 0x4, true);
+            }
+            self.halted.store(true, Ordering::Release);
+            /* Disable G17 GPU-to-fabric bridge AFTER both ASC CPUs stop and BEFORE
+             * apple_rtkit_free releases mailbox power references (required for M5 reprobe). */
+            if !is_classic && self.spec.has_flag(CHIP_F_FABRIC_BRIDGE)
+                && !self.sgx_base.is_null() && self.sgx_size >= (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64
+            {
+                for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {
+                    self.sgx_rmw32(off, 1, 0, false);
+                }
+                shim::dsb_sy();
+            }
         }
         for (rtk, cookie_slot) in [(sec, &self.cookie_sec), (pri, &self.cookie_pri)] {
             if !rtk.is_null() {

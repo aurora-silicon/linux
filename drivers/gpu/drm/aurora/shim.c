@@ -47,6 +47,7 @@
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
 #include <linux/soc/apple/clpc.h>
+#include <linux/soc/apple/aura-hibernate.h>
 #include <linux/soc/apple/mailbox.h>
 #include <linux/soc/apple/pmgr-misc.h>
 #include <linux/soc/apple/pmgr-pwrstate.h>
@@ -231,6 +232,8 @@ struct apple_mbox *aurora_shim_mbox_get(struct device *dev, int idx);
 int aurora_shim_mbox_check_lifecycle(struct device *dev, int idx);
 int aurora_shim_mbox_start_cpu(struct apple_mbox *mbox);
 bool aurora_shim_mbox_stop_cpu(struct apple_mbox *mbox);
+void aurora_shim_mbox_forget_cpu(struct apple_mbox *mbox);
+int aurora_shim_hib_reprobe(struct device *dev);
 int aurora_shim_psd_set(struct device *dev, const char *name, u32 target);
 int aurora_shim_rtkit_boot_with_log(struct apple_rtkit *rtk, u64 log_msg,
 				    const atomic_t *shmem_ready,
@@ -2878,12 +2881,27 @@ bool aurora_shim_mbox_stop_cpu(struct apple_mbox *mbox)
 {
 	return mbox && apple_mbox_ascwrap_v6_stop_cpu(mbox) == 0;
 }
+
+/* The boot that resumed the image left the ASC CPU halted: drop the started mark, no MMIO. */
+void aurora_shim_mbox_forget_cpu(struct apple_mbox *mbox)
+{
+	if (mbox)
+		apple_mbox_ascwrap_v6_cpu_stopped(mbox);
+}
 #else
 struct apple_mbox *aurora_shim_mbox_get(struct device *dev, int idx) { return NULL; }
 int aurora_shim_mbox_check_lifecycle(struct device *dev, int idx) { return -ENODEV; }
 int aurora_shim_mbox_start_cpu(struct apple_mbox *mbox) { return 0; }
 bool aurora_shim_mbox_stop_cpu(struct apple_mbox *mbox) { return false; }
+void aurora_shim_mbox_forget_cpu(struct apple_mbox *mbox) {}
 #endif
+
+int aurora_shim_hib_reprobe(struct device *dev)
+{
+	if (!IS_ENABLED(CONFIG_APPLE_AURA_HIBERNATE))
+		return -EOPNOTSUPP;
+	return aura_hibernate_reprobe_after_thaw(dev);
+}
 
 int aurora_shim_psd_set(struct device *dev, const char *name, u32 target)
 {

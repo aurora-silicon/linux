@@ -1434,6 +1434,9 @@ pub(crate) struct Uat {
     live_vms: AtomicU32,
     /// Sticky latch set if any `Vm::drop` had to retain an address space after failed detach.
     address_space_leaked: AtomicBool,
+    /// Set when the driver unbinds: the DT tables (TTBAT, handoff, kernel L0-L2) then belong to
+    /// the next probe, so objects of this instance freed later must not write them.
+    detached: AtomicBool,
 }
 
 // SAFETY: Interior pointers are synchronized by `asids`, `kernel_pt`, `kernel_lower_pt`, or PPL lock.
@@ -1481,6 +1484,17 @@ impl Uat {
     #[inline]
     pub(crate) fn live_vms(&self) -> u32 {
         self.live_vms.load(Ordering::Acquire)
+    }
+
+    /// Hand the shared tables over to the next probe (see `detached`). Kernel mappings and
+    /// ASIDs of this instance are leaked from here on: its firmware is stopped or gone.
+    pub(crate) fn detach(&self) {
+        self.detached.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn is_detached(&self) -> bool {
+        self.detached.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -1791,6 +1805,7 @@ impl Uat {
                 binding_published: AtomicU64::new(0),
                 live_vms: AtomicU32::new(0),
                 address_space_leaked: AtomicBool::new(false),
+                detached: AtomicBool::new(false),
             }),
             GFP_KERNEL,
         )?;
@@ -1809,12 +1824,18 @@ impl Uat {
         size: u64,
         attrs: u64,
     ) -> Result {
+        if self.is_detached() {
+            return Err(ENODEV);
+        }
         self.kernel_pt
             .lock()
             .map_fw_range(va_rel, phys, size, attrs)
     }
 
     pub(crate) fn map_kernel_fw_pages(&self, va_rel: u64, pages: &[u64], attrs: u64) -> Result {
+        if self.is_detached() {
+            return Err(ENODEV);
+        }
         self.kernel_pt.lock().map_fw_pages(va_rel, pages, attrs)
     }
 
@@ -1824,12 +1845,18 @@ impl Uat {
         pages: &[u64],
         attr_for: impl FnMut(usize) -> u64,
     ) -> Result {
+        if self.is_detached() {
+            return Err(ENODEV);
+        }
         self.kernel_pt
             .lock()
             .map_fw_pages_with(va_rel, pages, attr_for)
     }
 
     pub(crate) fn unmap_kernel_fw_range(&self, va_rel: u64, size: u64) {
+        if self.is_detached() {
+            return;
+        }
         let freed = {
             let mut kpt = self.kernel_pt.lock();
             let _ = kpt.unmap_range(va_rel, size);
@@ -1847,12 +1874,18 @@ impl Uat {
     }
 
     pub(crate) fn map_lower_fw_range(&self, va: u64, phys: u64, size: u64, attrs: u64) -> Result {
+        if self.is_detached() {
+            return Err(ENODEV);
+        }
         self.kernel_lower_pt
             .lock()
             .map_fw_range(va, phys, size, attrs)
     }
 
     pub(crate) fn map_lower_fw_pages(&self, va: u64, pages: &[u64], attrs: u64) -> Result {
+        if self.is_detached() {
+            return Err(ENODEV);
+        }
         self.kernel_lower_pt.lock().map_fw_pages(va, pages, attrs)
     }
 
@@ -1863,6 +1896,9 @@ impl Uat {
     /// Unmap several lower-table ranges under one lock and one TLBI, freeing emptied tables
     /// only after the invalidation.
     pub(crate) fn unmap_lower_fw_ranges(&self, ranges: &[(u64, u64)]) {
+        if self.is_detached() {
+            return;
+        }
         let freed = {
             let mut klpt = self.kernel_lower_pt.lock();
             for &(va, size) in ranges {
@@ -1897,6 +1933,9 @@ impl Uat {
     /// mutual exclusion (`ppl_lock_locked`..`ppl_unlock_locked`). Serializes concurrent AP task
     /// callers (`alloc_asid`/`free_asid`) and hard-IRQ callers (`while_gpu_powered`).
     fn with_ppl_lock<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        if self.is_detached() {
+            return None;
+        }
         let _irq = self.ppl_ap_lock.lock();
         if !self.ppl_lock_locked() {
             return None;
@@ -2180,6 +2219,9 @@ impl Uat {
     }
 
     pub(crate) fn sync_and_mirror(&self) {
+        if self.is_detached() {
+            return;
+        }
         /* Every write to the kernel and lower tables cleaned its own entries as it was made
          * (`PgTable` writers: `write_leaves`, `clear_range`, `reclaim_empty`, `get_l3`,
          * `prealloc_l2`, `adopt_l2`, a new table in `alloc_pt_page`), as stock cleans only the
@@ -2215,6 +2257,9 @@ impl Uat {
         names: u64,
         owner: u64,
     ) -> Result<(u32, u8, u8)> {
+        if self.is_detached() {
+            return Err(ENODEV);
+        }
         let (slot, generation) = {
             let mut g = self.asids.lock();
             let Some((free, _)) = pick_asid(!g.bitmap, &g.returns, &g.fences, names, witnessed)
@@ -2311,7 +2356,9 @@ impl Uat {
                 shim::dsb_sy();
             }
         };
-        if use_ppl {
+        if self.is_detached() {
+            /* The next probe owns the TTBAT: leave its slot alone. */
+        } else if use_ppl {
             if self.with_ppl_lock(clear_ttbat).is_none() {
                 /* Do not modify TTBAT or recycle this ASID without the firmware handoff lock. */
                 return false;
