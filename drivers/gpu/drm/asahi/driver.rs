@@ -165,6 +165,55 @@ pub(crate) enum ProbeConfig {
     M5,
 }
 
+impl ProbeConfig {
+    const fn is_g15_plus(&self) -> bool {
+        !matches!(self, Self::Legacy(_))
+    }
+}
+
+/// Whether `drm/asahi` should bind a GPU in the given generation tier.
+///
+/// - `param == 0`: explicitly disabled.
+/// - `param > 0`: explicitly enabled.
+/// - `param < 0` (auto, default): M1/M2 (`!is_g15_plus`) always binds; M3+ (`is_g15_plus`)
+///   yields to `drm/aurora` when `CONFIG_DRM_AURORA` is enabled, and binds in standalone kernels.
+pub(crate) const fn should_bind_generation(
+    is_g15_plus: bool,
+    aurora_enabled: bool,
+    g13_g14_param: i32,
+    g15_plus_param: i32,
+) -> bool {
+    if is_g15_plus {
+        if g15_plus_param == 0 {
+            false
+        } else if g15_plus_param > 0 {
+            true
+        } else {
+            !aurora_enabled
+        }
+    } else {
+        g13_g14_param != 0
+    }
+}
+
+fn g13_g14_enabled() -> bool {
+    should_bind_generation(
+        false,
+        cfg!(CONFIG_DRM_AURORA),
+        module_parameters::g13_g14_support.value(),
+        module_parameters::g15_plus_support.value(),
+    )
+}
+
+pub(crate) fn g15_plus_enabled() -> bool {
+    should_bind_generation(
+        true,
+        cfg!(CONFIG_DRM_AURORA),
+        module_parameters::g13_g14_support.value(),
+        module_parameters::g15_plus_support.value(),
+    )
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum LegacyGpuManagerKind {
     G13V12_3,
@@ -722,6 +771,20 @@ impl platform::Driver for AsahiPlatformDriver {
         pdev: &'bound platform::Device<Core<'_>>,
         info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
+        let info = info.ok_or(ENODEV)?;
+        let allowed = if info.is_g15_plus() {
+            g15_plus_enabled()
+        } else {
+            g13_g14_enabled()
+        };
+        if !allowed {
+            dev_dbg!(
+                pdev.as_ref(),
+                "aurora: skipping probe by generation policy\n"
+            );
+            return Err(ENODEV);
+        }
+
         // Do not start GPU firmware in a restore kernel while a resume-from-disk attempt
         // is pending: the restored kernel expects a cold-staged ASC on cold restore.
         // SAFETY: Only reads a global hibernation state flag.
@@ -736,7 +799,6 @@ impl platform::Driver for AsahiPlatformDriver {
 
         dev_dbg!(pdev.as_ref(), "Probing...\n");
 
-        let info = info.ok_or(ENODEV)?;
         sleep_pd_init(pdev.as_ref())?;
 
         let cfg = match info {
@@ -1333,5 +1395,43 @@ impl Drop for AsahiPlatformDriverData<'_> {
         if let Some(backend) = self.g14_v27_2.as_ref() {
             backend.stop();
         }
+    }
+}
+
+#[kunit_tests(asahi_driver_policy)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coexistence_default_binding_policy() {
+        /* Legacy M1/M2 (G13/G14) configs are not G15+. */
+        assert!(!ProbeConfig::Legacy(&hw::t8103::HWCONFIG).is_g15_plus());
+        assert!(!ProbeConfig::Legacy(&hw::t8112::HWCONFIG).is_g15_plus());
+
+        /* M3+ configs are G15+. */
+        assert!(ProbeConfig::M3(crate::m3::Chip::T8122).is_g15_plus());
+        assert!(ProbeConfig::M3(crate::m3::Chip::T6032).is_g15_plus());
+        assert!(ProbeConfig::G17(&hw::t6040::CONFIG).is_g15_plus());
+        assert!(ProbeConfig::G17(&hw::t8140::CONFIG).is_g15_plus());
+        assert!(ProbeConfig::G17M5.is_g15_plus());
+        assert!(ProbeConfig::M5.is_g15_plus());
+
+        /* Coexistence default: drm/asahi owns M1/M2 and yields M3+ to drm/aurora. */
+        assert!(should_bind_generation(false, true, -1, -1));
+        assert!(should_bind_generation(false, true, -2, -1));
+        assert!(!should_bind_generation(true, true, -1, -1));
+        assert!(!should_bind_generation(true, true, -1, -2));
+
+        /* Standalone CONFIG_DRM_ASAHI=m, CONFIG_DRM_AURORA=n binds all generations. */
+        assert!(should_bind_generation(false, false, -1, -1));
+        assert!(should_bind_generation(true, false, -1, -1));
+
+        /* Runtime escape hatches override the default in both modes. */
+        assert!(should_bind_generation(true, true, -1, 1));
+        assert!(should_bind_generation(true, true, 0, 2));
+        assert!(!should_bind_generation(true, false, -1, 0));
+        assert!(!should_bind_generation(false, true, 0, -1));
+        assert!(!should_bind_generation(false, false, 0, 1));
+        assert!(should_bind_generation(false, true, 1, 0));
     }
 }

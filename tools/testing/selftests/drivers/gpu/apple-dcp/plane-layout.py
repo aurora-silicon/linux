@@ -310,6 +310,10 @@ static bool apple_commit_underscan(struct apple_dcp *dcp, void *crtc, struct drm
     # Planes and the kernel's indicator surface share the surface description.
     if 'int apple_surface_describe(' in plane:
         prefix += block(plane, 'int apple_surface_describe(') + '\n'
+    if 'apple_plane_scanout_fb(' in plane:
+        prefix += 'static struct drm_framebuffer *apple_plane_scanout_fb(struct drm_plane_state *state) { return state->fb; }\n'
+    if 'apple_cursor_update_rects(' in plane:
+        prefix += 'static bool apple_cursor_update_rects(struct apple_plane_state *as, const struct drm_display_mode *mode) { (void)as; (void)mode; return true; }\n'
     prefix += block(plane, 'static void apple_plane_atomic_update(') + '\n'
     return prefix + MAIN
 

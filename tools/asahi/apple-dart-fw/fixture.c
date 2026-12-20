@@ -81,6 +81,8 @@ struct apple_dart {
 	/* A J714s display sleep's and its firmware 27 provider's, never set here. */
 	struct device *m5_sleep_owner;
 	bool v27_provider, v27_lost, isp_host;
+	bool retained_mtp_translated;
+	bool retained_mtp_narrowed;
 };
 struct apple_dart_stream_map {struct apple_dart*dart;unsigned long sidmap[1];};
 struct apple_dart_atomic_stream_map {struct apple_dart*dart;unsigned long sidmap[1];};

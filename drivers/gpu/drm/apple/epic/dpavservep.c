@@ -46,6 +46,7 @@ static bool dcpavserv_hdr_class(const char *class)
 		(!strcmp(class, "DCPDP13Service") ||
 		 !strcmp(class, "DCPDP2XService") ||
 		 !strcmp(class, "DCPDPService") ||
+		 !strcmp(class, "AppleDCPBaobabExternalDisplay") ||
 		 !strcmp(class, "AppleDCPDP2HDMI") ||
 		 !strcmp(class, "AppleDCPMCDP29XX") ||
 		 !strcmp(class, "AppleDCPMCDP2900") ||
@@ -98,13 +99,15 @@ static bool dcpavserv_identity(struct apple_epic_service *service, const char *n
 	 * EPICUnit 0; the interface-id (the channel) is dynamic across
 	 * reconnects. External display processors announce the generic
 	 * DCPDP13Service (M3/M4 Air), DCPDP2XService (M2 Air Thunderbolt DP
-	 * tunnel), and DCPDPService (M1 dcpext) there the same way.
+	 * tunnel), DCPDPService (M1 dcpext), or AppleDCPBaobabExternalDisplay
+	 * there the same way.
 	 */
 	return service->ep->endpoint == DPAVSERV_ENDPOINT && unit == 0 &&
 		(!strcmp(class, "AppleDCPMCDP29XX") ||
 		 !strcmp(class, "AppleDCPMCDP2900") ||
 		 !strcmp(class, "AppleDCPPS186") ||
 		 !strcmp(class, "AppleDCPPS190") ||
+		 !strcmp(class, "AppleDCPBaobabExternalDisplay") ||
 		 !strcmp(class, "DCPDP13Service") ||
 		 !strcmp(class, "DCPDP2XService") ||
 		 !strcmp(class, "DCPDPService"));
