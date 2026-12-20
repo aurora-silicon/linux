@@ -163,7 +163,6 @@
 		      <0x5 0x022a0000 0x0 0x4000>;
 		#clock-cells = <1>;
 		apple,pmgr = <&pmgr>;
-		/* No Linux clock provider driver yet; enabling defers scalers. */
-		status = "disabled";
+		status = "okay";
 	};
 };
