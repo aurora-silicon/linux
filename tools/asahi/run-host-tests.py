@@ -433,6 +433,13 @@ ASAHI_TESTS = {
                                   (['--release-at-prepare'], KILL), (['--keep-after-sleep'], KILL),
                                   (['--keep-on-safe'], KILL), (['--ignore-replug'], KILL)],
     'dcpext26-queue-tests.py': [([], PASS), (['--drop-v27-close'], KILL)],
+    'xe-dg2-hold-ccs-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-ccs-gate',
+                                   'drop-ring-call',
+                                   'wrong-pphwsp-offset',
+                                   'drop-atomic-cs-stall',
+                                   'wrong-sem-compare-val',
+                                   'small-max-job-size'), out()),
     'rtkit-v27-late-tests.py': [(out(), PASS), (out() + ['--consume-committed'], KILL),
                                 (out() + ['--fail-foreign'], KILL)],
     'dcpext26-retrain-tests.py': [([], PASS), (['--negative-control'], KILL)],
