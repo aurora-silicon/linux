@@ -6,7 +6,7 @@ if not __debug__:
 
 import argparse,hashlib,json,subprocess,tarfile,urllib.request,shutil,os,sys
 from pathlib import Path
-P=Path(__file__).resolve().parent;ap=argparse.ArgumentParser();ap.add_argument('--output-dir',default=P/'build',type=Path);ap.add_argument('--archive',type=Path);ap.add_argument('--jobs',type=int,default=2);a=ap.parse_args();assert 1<=a.jobs<=2
+P=Path(__file__).resolve().parent;ap=argparse.ArgumentParser();ap.add_argument('--output-dir',default=P/'build',type=Path);ap.add_argument('--archive',type=Path);ap.add_argument('--jobs',type=int,default=max(1,os.cpu_count() or 2));a=ap.parse_args();assert a.jobs>=1
 O=a.output_dir.resolve();assert not O.exists(),'refusing to overwrite an existing source or tool';O.mkdir(parents=True)
 m=json.loads((P/'sources.json').read_text());sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest();archive=O/'source.tar.gz'
 if a.archive:shutil.copyfile(a.archive,archive)
