@@ -598,10 +598,12 @@ static int dcp_phy_tunnel_rate(struct phy *phy, unsigned int dpin, u8 rate)
 	return phy_configure(phy, &opts);
 }
 
+static bool dcp_xbar_t8142(struct mux_control *mux);
+
 static int dcp_route_clock_rate(struct apple_dcp_typec_route *route,
 				struct phy *phy, unsigned int dpin, u8 rate)
 {
-	bool t8132 = dcp_t8132_ext_hw(route->dcp);
+	bool dcpext;
 	int ret;
 
 	/*
@@ -629,11 +631,16 @@ static int dcp_route_clock_rate(struct apple_dcp_typec_route *route,
 		return ret;
 	}
 
-	/* A T8132 dcpext names its source (2 or 4), as T6030 does. */
-	if (dcp_fabric_t6030_xbar() || t8132) {
+	/*
+	 * Keep each external DCP's source across rate changes and teardown.
+	 * Passing the implicit source 0 for both makes a second tunnel look
+	 * like the first pipeline trying to claim another DP IN.
+	 */
+	dcpext = dcp_t8132_ext_hw(route->dcp) || dcp_xbar_t8142(route->xbar);
+	if (dcp_fabric_t6030_xbar() || dcpext) {
 		typeof(apple_atc_dp_tunnel_rate_source) *fn;
 
-		if (t8132 ? apple_dp_tunnel_t8132_pclk(route->mux_index, dpin) < 0 :
+		if (dcpext ? apple_dp_tunnel_t8132_pclk(route->mux_index, dpin) < 0 :
 			    dcp_fabric_t6030_pclk(route->mux_index, dpin) < 0)
 			return -EOPNOTSUPP;
 		fn = symbol_get(apple_atc_dp_tunnel_rate_source);
@@ -691,7 +698,6 @@ static int dcp_dpxbar_preselect(struct mux_control *mux, int state);
 static bool dcp_dpxbar_idle_unselected(struct mux_control *mux);
 static int dcp_tunnel_prepare(struct apple_dcp_typec_route *route,
 			      struct mux_control *xbar);
-static bool dcp_xbar_t8142(struct mux_control *mux);
 static bool dcp_xbar_t6041(struct mux_control *mux);
 
 static int dcp_dpxbar_tunnel_select_source(struct mux_control *mux, int state)

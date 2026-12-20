@@ -30,7 +30,7 @@ typedef uint64_t u64;
 /* REGISTER_DEFINES */
 struct atcphy_hw {
 	enum atcphy_generation gen;
-	bool restore_after_pd_off;
+	bool restore_after_pd_off, dcpext_tunnel_clocks;
 };
 struct apple_atcphy {
 	const struct atcphy_hw *hw;
@@ -77,7 +77,7 @@ struct apple_dcp_typec_route {
 	unsigned mux_index, tunnel_dpin;
 	u64 tunnel_generation;
 	bool xbar_up;
-	void *active_xbar;
+	void *xbar, *active_xbar;
 	u8 tunnel_rate;
 };
 struct apple_dcp {
@@ -116,6 +116,12 @@ static __attribute__((unused)) bool dcp_fabric_t6050_xbar(void)
 {
 	return !strcmp(machine, "apple,t6050");
 }
+
+static bool dcp_xbar_t8142(void *xbar)
+{
+	return xbar && !strcmp(machine, "apple,t8142");
+}
+
 static int atcphy_restore_after_pd_off(struct apple_atcphy *p)
 {
 	return 0;
@@ -266,6 +272,7 @@ static int clock_call(struct phy *phy, unsigned source, unsigned dpin, u8 rate)
 			       .dptx_dfp_port = dpin + 1,
 			       .tb_generation = 7 };
 	struct apple_dcp_typec_route r = { .dcp = &d,
+					   .xbar = phy,
 					   .mux_index = source,
 					   .tunnel_dpin = dpin,
 					   .tunnel_generation = 7 };
@@ -310,11 +317,36 @@ int main(int argc, char **argv)
 				  .mode = APPLE_ATCPHY_MODE_USB4 };
 	running_phy = &d;
 	struct phy phy = { .ops = &apple_atc_dp_phy_ops, .data = &d };
+	if (!strncmp(name, "t8142-pair-", 11)) {
+		unsigned int first = !strcmp(name, "t8142-pair-1"), other = 1 - first;
+		unsigned int saved;
+
+		machine = "apple,t8142";
+		hw.dcpext_tunnel_clocks = true;
+		assert(clock_call(&phy, 0, first, 0x14) == -EOPNOTSUPP);
+		assert(!writes);
+		assert(!clock_call(&phy, 4, first, 0x14));
+		assert(d.tunnel_users == BIT(first) && d.tunnel_source[first] == 4);
+		saved = writes;
+		assert(clock_call(&phy, 4, other, 0x14) == -EBUSY);
+		assert(clock_call(&phy, 2, other, 0x0a) == -EBUSY);
+		assert(clock_call(&phy, 2, first, 0) == -ESTALE);
+		assert(writes == saved);
+		assert(!clock_call(&phy, 2, other, 0x14));
+		assert(d.tunnel_users == 3 && d.tunnel_source[other] == 2);
+		assert(!clock_call(&phy, 4, first, 0));
+		assert(d.tunnel_users == BIT(other) && d.tunnel_clock_on);
+		assert(!clock_call(&phy, 2, other, 0));
+		assert(!d.tunnel_users && !d.tunnel_clock_on);
+		printf("PASS %s: independent sources, common rate and last stop\n", name);
+		return 0;
+	}
 	if (!strncmp(name, "retry-stop-", 11)) {
 		unsigned int old = !strcmp(name, "retry-stop-1"), next = 1 - old;
 		unsigned int saved;
 
 		hw.gen = ATCPHY_GENERATION_T8132;
+		hw.dcpext_tunnel_clocks = true;
 		assert(!apple_atc_dp_tunnel_rate_source(&phy, 4, old, 0x1e));
 		faults = UINT64_C(1) << polls;
 		assert(apple_atc_dp_tunnel_rate_source(&phy, 4, old, 0) == -ETIMEDOUT);
