@@ -10375,8 +10375,8 @@ impl Firmware {
 
     pub(crate) fn free_target_va(&self, gva: u64) { self.sksm_target_arena.lock().free(gva); }
 
-    pub(crate) fn alloc_pool_va(&self, bytes: u64) -> Result<u64> {
-        self.m5_pool_arena.lock().alloc(bytes, PAGE_SIZE as u64)
+    pub(crate) fn alloc_pool_va(&self, bytes: u64, align: u64) -> Result<u64> {
+        self.m5_pool_arena.lock().alloc(bytes, align)
     }
 
     pub(crate) fn free_pool_va(&self, gva: u64) { self.m5_pool_arena.lock().free(gva); }

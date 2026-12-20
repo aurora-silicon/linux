@@ -609,7 +609,14 @@ impl GrownObj {
         vm: &Vm,
         bytes: u64,
     ) -> Result<Self> {
-        Self::alloc(ddev, fw, vm, VaFrom::Pools, bytes, false, WHOLE)
+        let place = if fw.spec().is_hal400() {
+            Place::Whole {
+                align: crate::hal400::UMA_BLOCK_BYTES as u64,
+            }
+        } else {
+            WHOLE
+        };
+        Self::alloc(ddev, fw, vm, VaFrom::Pools, bytes, false, place)
     }
 
     /// G17P: a compute or render pool grown for ray queries, at VA from the G17P pool window.
@@ -692,7 +699,7 @@ impl GrownObj {
         }
         let gva = match from {
             VaFrom::Targets => fw.alloc_target_va(span, align)?,
-            VaFrom::Pools => fw.alloc_pool_va(span)?,
+            VaFrom::Pools => fw.alloc_pool_va(span, align)?,
             VaFrom::Window => vm.alloc_window_va(span, align)?,
             VaFrom::RenderPools => fw.alloc_render_pool_va(span, align)?,
             VaFrom::G17pPools => g17p_va.ok_or(EINVAL)?,

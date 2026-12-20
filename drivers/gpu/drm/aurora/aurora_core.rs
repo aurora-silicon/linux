@@ -176,6 +176,8 @@ mod tests {
             num_clusters: 2, matrix_ops: false,
             resource_control: resources::DEFAULT_RESOURCE_CONTROL,
             resource_policy: resources::DEFAULT_RESOURCE_POLICY,
+            g18_resource_word: 0,
+            g18_sma_units: 0,
             g17d: false, j813: false, g17p_regs: false, ray: rt::ComputeRay::default(),
         }
     }
@@ -11818,6 +11820,8 @@ mod tests {
                 matrix_ops: false,
                 resource_control: resources::J813_DEFAULT_RESOURCE_CONTROL,
                 resource_policy: resources::G17P_DEFAULT_RESOURCE_POLICY,
+                g18_resource_word: 0,
+                g18_sma_units: 0,
                 channel_index: 0,
                 g17d: false,
                 j813: true,
@@ -14586,5 +14590,163 @@ mod tests {
             }
         }
         eqs!(g13_g14 => 8, g15_plus => 16);
+    }
+
+    #[test]
+    fn test_hal400_compute_resources() {
+        let base_res = uapi::drm_aurora_g18_compute_resources {
+            version: 2,
+            flags: 1,
+            registers_16: 128,
+            scratch_bytes: 384,
+            spectpr_scratch_bytes: 384,
+            staging_16: 16,
+            constant_registers_16: 0,
+            constant_scratch_bytes: 0,
+            constant_staging_16: 0,
+            local_bytes: 0,
+            imageblock_stride: 0,
+            variable_shared_bytes: 0,
+            local_size: [64, 1, 1],
+            reserved: 0,
+        };
+        let plan = ok!(hal400::plan_compute_uapi(&base_res, 12));
+        checks!(
+            plan.geometry.blocks >= 24,
+            plan.geometry.blocks % 2 == 0,
+            plan.ideal_bytes == (plan.geometry.blocks as u64) * (hal400::UMA_BLOCK_BYTES as u64),
+            plan.g18.chunk_demand > hal400::COMPUTE_CHUNK_COUNTERS[1],
+            plan.g18.sma_units >= 128 + 4 + 32 + 10,
+            plan.resource_control()
+                == (u64::from(plan.g18.register_pair[0])
+                    | (u64::from(plan.g18.register_pair[1]) << 16)),
+        );
+        let pool_lay = ok!(queue::SksmPoolLayout::g18_with_blocks(
+            false, 0x86_0000_0000, plan.geometry.blocks, 12
+        ));
+        eqs!(ok!(plan.geometry.backing_bytes()) => pool_lay.total);
+
+        /* Version 1 scales shared storage by 4x; version 2 uses raw byte footprints. */
+        let mut sh_v1 = uapi::drm_aurora_g18_compute_resources {
+            version: 1,
+            registers_16: 32,
+            scratch_bytes: 0,
+            spectpr_scratch_bytes: 0,
+            local_bytes: 8192,
+            ..base_res
+        };
+        let p_v1 = ok!(hal400::plan_compute_uapi(&sh_v1, 12));
+        sh_v1.local_bytes = 8193;
+        eqs!(hal400::plan_compute_uapi(&sh_v1, 12).err() => Some(EINVAL));
+        let sh_v2 = uapi::drm_aurora_g18_compute_resources {
+            version: 2,
+            local_bytes: 32768,
+            ..sh_v1
+        };
+        let p_v2 = ok!(hal400::plan_compute_uapi(&sh_v2, 12));
+        eqs!(p_v1 => p_v2);
+
+        /* Unknown local geometry requires local_size == [0; 3]. */
+        let unk_ok = uapi::drm_aurora_g18_compute_resources {
+            flags: 1 | 8,
+            local_size: [0; 3],
+            ..base_res
+        };
+        checks!(hal400::plan_compute_uapi(&unk_ok, 12).is_ok());
+        let unk_bad = uapi::drm_aurora_g18_compute_resources {
+            flags: 1 | 8,
+            local_size: [1, 1, 1],
+            ..base_res
+        };
+        eqs!(hal400::plan_compute_uapi(&unk_bad, 12).err() => Some(EINVAL));
+
+        /* Constant scratch is rejected with EOPNOTSUPP; malformed metadata with EINVAL. */
+        let const_scratch = uapi::drm_aurora_g18_compute_resources {
+            flags: 1 | 2 | 4,
+            constant_registers_16: 16,
+            constant_scratch_bytes: 64,
+            constant_staging_16: 8,
+            ..base_res
+        };
+        eqs!(hal400::plan_compute_uapi(&const_scratch, 12).err() => Some(EOPNOTSUPP));
+        for bad in [
+            uapi::drm_aurora_g18_compute_resources { version: 0, ..base_res },
+            uapi::drm_aurora_g18_compute_resources { version: 3, ..base_res },
+            uapi::drm_aurora_g18_compute_resources { flags: 0, ..base_res },
+            uapi::drm_aurora_g18_compute_resources { flags: 0x11, ..base_res },
+            uapi::drm_aurora_g18_compute_resources { reserved: 1, ..base_res },
+            uapi::drm_aurora_g18_compute_resources { registers_16: 0, ..base_res },
+            uapi::drm_aurora_g18_compute_resources { registers_16: 257, ..base_res },
+            uapi::drm_aurora_g18_compute_resources { imageblock_stride: 16, ..base_res },
+            uapi::drm_aurora_g18_compute_resources { local_size: [32, 32, 2], ..base_res },
+        ] {
+            eqs!(hal400::plan_compute_uapi(&bad, 12).err() => Some(EINVAL));
+        }
+
+        /* Monotonic high-water-mark union expands blocks when combined demand + SMA grows. */
+        let a = hal400::ComputePoolHwm { blocks: 10, chunk_demand: 600, sma_units: 180, header: 7 };
+        let b = hal400::ComputePoolHwm { blocks: 10, chunk_demand: 100, sma_units: 700, header: 7 };
+        checks!(!a.covers(&b), !b.covers(&a));
+        let u = ok!(a.union(b, 12));
+        checks!(u.covers(&a), u.covers(&b), u.blocks >= 16, u.chunk_demand == 600, u.sma_units == 700);
+
+        /* Packet decode: accepted on HAL400 compute, refused EOPNOTSUPP on M5 or render. */
+        let g18_spec = ok!(chip::lookup_by_id(0x8152));
+        let g18_lim = ring::RenderLimits::for_queue_uscs(g18_spec, 1, 12);
+        let m5_spec = ok!(chip::lookup_by_id(0x8142));
+        let m5_lim = ring::RenderLimits::for_queue_uscs(m5_spec, 1, 10);
+        let hdr_sz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+        let comp_sz = core::mem::size_of::<uapi::drm_aurora_pkt_compute>();
+        let sub_sz = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
+        let res_sz = core::mem::size_of::<uapi::drm_aurora_g18_compute_resources>();
+        let pkt_sz = hdr_sz + comp_sz + sub_sz + res_sz;
+        let mut pkt = wire_buf(pkt_sz);
+        let phdr = uapi::drm_aurora_pkt_hdr {
+            type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16,
+            flags: 0,
+            size_bytes: pkt_sz as u32,
+        };
+        let body = uapi::drm_aurora_pkt_compute {
+            cdm_ctrl_stream_base: 0x10_1000_0000,
+            cdm_ctrl_stream_end: 0x10_1000_0100,
+            ..Default::default()
+        };
+        let shdr = uapi::drm_aurora_sub_hdr {
+            type_: uapi::drm_aurora_sub_type_DRM_AURORA_SUB_G18_COMPUTE_RESOURCES as u16,
+            count: 1,
+            size_bytes: (sub_sz + res_sz) as u32,
+        };
+        put_pod(&mut pkt, 0, &phdr);
+        put_pod(&mut pkt, hdr_sz, &body);
+        put_pod(&mut pkt, hdr_sz + comp_sz, &shdr);
+        put_pod(&mut pkt, hdr_sz + comp_sz + sub_sz, &base_res);
+        let dec = ok!(ring::decode_packet(&pkt, &g18_lim, None));
+        checks!(dec.has_resources);
+        eqs!(dec.compute_plan => plan);
+        eqs!(ring::decode_packet(&pkt, &m5_lim, None).err() => Some(EOPNOTSUPP));
+
+        /* HAL400 compute descriptor encodes 0xa5e1 and 0x10241 from planned words. */
+        let mut cd = kbuf!(hal400::COMPUTE_CMD_BYTES);
+        let cargs = cmd::SksmComputeArgs {
+            num_clusters: 2,
+            kick_count: 1,
+            j813: true,
+            free_list_slot: 7,
+            g18_resource_word: plan.resource_control(),
+            g18_sma_units: u64::from(plan.g18.sma_units),
+            ..compute_args()
+        };
+        let _ = cmd::encode_sksm_compute_m5_for(&mut cd, &cargs, true, 6);
+        let n_main = rd16(&cd, 0x748) as usize;
+        let reg_val = |reg: u32| {
+            (0..n_main)
+                .map(|i| 0x40 + i * 12)
+                .find(|&o| rd32(&cd, o) == reg)
+                .map(|o| rd64(&cd, o + 4))
+        };
+        eqs!(
+            reg_val(0xa5e1) => Some(plan.resource_control()),
+            reg_val(0x10241) => Some(7u64 | (u64::from(plan.g18.sma_units) << 16)),
+        );
     }
 }

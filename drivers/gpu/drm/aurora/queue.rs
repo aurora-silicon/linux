@@ -2334,6 +2334,8 @@ pub(crate) struct SksmPoolLayout {
     g18_block_list_off: usize,
     g18_dir_stride: u64,
     g18_dir_base_off: u64,
+    g18_chunks: [u32; 2],
+    g18_policy: u32,
     pub(crate) blocks: usize,
     pub(crate) blk_bytes: usize,
     pub(crate) table_bytes: usize,
@@ -2358,7 +2360,8 @@ impl SksmPoolLayout {
         let table_bytes = G17P_POOL_PAGE_LIST_BYTES + G17P_POOL_RUN_LIST_BYTES;
         Self {
             is_m5: false, j813: false, is_hal400: false, g17p_regs: false, is_render, gva,
-            dir_entries: 0, g18_block_list_off: 0, g18_dir_stride: 0, g18_dir_base_off: 0, blocks,
+            dir_entries: 0, g18_block_list_off: 0, g18_dir_stride: 0, g18_dir_base_off: 0,
+            g18_chunks: [0; 2], g18_policy: 0, blocks,
             blk_bytes: G17P_POOL_BLOCK_BYTES, table_bytes,
             total: table_bytes + blocks * G17P_POOL_BLOCK_BYTES,
         }
@@ -2378,7 +2381,7 @@ impl SksmPoolLayout {
         Self {
             is_m5: true, j813: board.j813_forms, is_hal400: false, g17p_regs: board.g17p_regs,
             is_render, gva, dir_entries, g18_block_list_off: 0, g18_dir_stride: 0,
-            g18_dir_base_off: 0, blocks, blk_bytes, table_bytes,
+            g18_dir_base_off: 0, g18_chunks: [0; 2], g18_policy: 0, blocks, blk_bytes, table_bytes,
             total: table_bytes + blocks * blk_bytes,
         }
     }
@@ -2397,8 +2400,19 @@ impl SksmPoolLayout {
             is_m5: true, j813: true, is_hal400: true, g17p_regs: false, is_render, gva,
             dir_entries: plan.block_count, g18_block_list_off: plan.block_list_off,
             g18_dir_stride: plan.dir_stride, g18_dir_base_off: plan.dir_gpu_off,
+            g18_chunks: if is_render {
+                hal400::RENDER_CHUNK_COUNTERS
+            } else {
+                hal400::COMPUTE_CHUNK_COUNTERS
+            },
+            g18_policy: hal400::DEFAULT_POOL_POLICY,
             blocks, blk_bytes, table_bytes: plan.table_bytes, total,
         })
+    }
+    const fn with_g18_compute_plan(mut self, chunk_demand: u32) -> Self {
+        self.g18_chunks = [0, chunk_demand];
+        self.g18_policy = hal400::COMPUTE_PLANNED_POLICY;
+        self
     }
     fn for_spec(
         spec: &crate::chip::ChipSpec, is_render: bool, gva: u64, blocks: usize, uscs: u32,
@@ -2549,25 +2563,28 @@ impl SksmPoolLayout {
     fn install_g18(
         &self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj, zero_state: bool,
     ) {
+        let preempt_val = if zero_state {
+            0
+        } else {
+            fl_state.sync_for_cpu(0, 64);
+            // SAFETY: `fl_state` is a 16 KiB coherent DMA page; preempt counter is at +0.
+            unsafe { u64::from_le(core::ptr::read_volatile(fl_state.cpu.cast::<u64>())) }
+        };
         let mut state_bytes = hal400::encode_pool_ctrl(&hal400::PoolCtrl {
             stats_id: 1,
             grow_eng: 2,
             prio: 2,
             dir_gva: self.gva + self.g18_dir_base_off,
             dir_stride: self.g18_dir_stride,
-            chunks: if self.is_render {
-                hal400::RENDER_CHUNK_COUNTERS
-            } else {
-                hal400::COMPUTE_CHUNK_COUNTERS
-            },
+            chunks: self.g18_chunks,
             list_gva: self.gva + self.g18_block_list_off as u64,
             blocks: self.blocks as u32,
             units_64k: (self.blk_bytes >> 16) as u32,
             sma_mode: 0,
             preempt_gva: fl_state.gpu_va,
-            preempt_val: 0,
+            preempt_val,
             is_compute: !self.is_render,
-            policy: 1,
+            policy: self.g18_policy,
         });
         put_u32(&mut state_bytes, 0x08, fl_slot);
         let mut prefix = [0u8; hal400::UMA_STATE_PREFIX_BYTES];
@@ -2713,6 +2730,7 @@ pub(crate) struct SksmComputeGraph {
     pool_gva: u64,
     pool_bytes: usize,
     grown_pool: Option<GrownPool>,
+    g18_hwm: Option<hal400::ComputePoolHwm>,
     comp_last_pub_ns: u64,
     grown_pool_last_pub_ns: u64,
     fl_slot: u32,
@@ -3464,6 +3482,7 @@ impl SksmComputeGraph {
         }
         let bulk = self.bulk.take()?;
         let grown_pool = self.grown_pool.take();
+        self.g18_hwm = None;
         let lay = self.layout();
         self.fw.unmap_lower_ranges(&lay.bulk_lower_ranges());
         self.bulk_scrub.dropped();
@@ -3745,7 +3764,8 @@ impl SksmComputeGraph {
                 bulk_scrub: BulkScrub::default(),
                 pool_gva: lay.pool().gva,
                 pool_bytes: lay.pool().total,
-                grown_pool: None, comp_last_pub_ns: shim::coarse_now_ns(), grown_pool_last_pub_ns: 0,
+                grown_pool: None, g18_hwm: None,
+                comp_last_pub_ns: shim::coarse_now_ns(), grown_pool_last_pub_ns: 0,
                 fl_slot, fl_gen: 1, pool_used: false, item_prod: 0, desc_slots: lay.desc_slots(),
                 rec_item_end <- pin_init::init_array_from_fn(|_| None),
                 desc_item_end <- pin_init::init_array_from_fn(|_| None),
@@ -3855,6 +3875,48 @@ impl SksmComputeGraph {
     fn pool_blocks(&self) -> usize {
         self.grown_pool.as_ref().map_or(self.layout().pool().blocks, |p| p.blocks)
     }
+    fn current_pool_gva(&self) -> u64 {
+        self.grown_pool.as_ref().map_or(self.layout().pool().gva, |p| p.obj.gva)
+    }
+    fn pool_covers_compute(&self, cmd: &DecodedCmd, need: usize) -> bool {
+        if self.is_hal400 && cmd.has_resources {
+            let req = cmd.compute_plan.g18_hwm();
+            self.g18_hwm.is_some_and(|cur| cur.covers(&req) && self.pool_blocks() >= cur.blocks)
+        } else {
+            self.pool_blocks() >= need
+        }
+    }
+    fn install_g18_pool_unlocked(
+        &mut self, vm_id: u32, asid: u32, obj: &mut Option<GrownObj>,
+        hwm: hal400::ComputePoolHwm, pool: SksmPoolLayout,
+    ) -> Result<Option<GrownPool>> {
+        if self.mapped_vm_id != vm_id || !self.is_hal400 { return Err(EINVAL); }
+        if self.g18_hwm.is_some_and(|cur| cur.covers(&hwm) && self.pool_blocks() >= cur.blocks) {
+            return Ok(None);
+        }
+        if !self.is_drained() || !self.pool_settled() { return Err(EAGAIN); }
+        if self.pool_used {
+            if !self.ctx.release_freelist(self.fl_gen, self.fl_slot) { return Err(EIO); }
+            self.fl_gen = next_freelist_gen(self.fl_gen);
+            self.pool_used = false;
+        }
+        let replaced = if let Some(new_obj) = obj.take() {
+            pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+            self.fw.sync_and_tlbi_fw();
+            self.fw.log_m5_compute_pool_grown(self.qid, asid, pool.blocks, new_obj.gva);
+            self.grown_pool_last_pub_ns = shim::coarse_now_ns();
+            self.grown_pool.replace(GrownPool { obj: new_obj, blocks: pool.blocks })
+        } else {
+            if self.pool_blocks() < hwm.blocks { return Err(EINVAL); }
+            pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+            self.fw.sync_and_tlbi_fw();
+            None
+        };
+        let mut stored = hwm;
+        stored.blocks = self.pool_blocks();
+        self.g18_hwm = Some(stored);
+        Ok(replaced)
+    }
     fn install_pool_unlocked(
         &mut self, vm_id: u32, asid: u32, obj: &mut Option<GrownObj>, blocks: usize,
         pool: SksmPoolLayout,
@@ -3893,7 +3955,8 @@ impl SksmComputeGraph {
         self.grown_pool.take()
     }
     fn restore_default_pool(&mut self) {
-        if self.grown_pool.is_none() { return; }
+        if self.grown_pool.is_none() && self.g18_hwm.is_none() { return; }
+        self.g18_hwm = None;
         let pool = self.layout().pool();
         if self.is_m5 {
             pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
@@ -8296,6 +8359,16 @@ impl Queue {
             } else {
                 resources::DEFAULT_RESOURCE_POLICY
             },
+            g18_resource_word: if sc.is_hal400 && cmd.has_resources {
+                cmd.compute_plan.resource_control()
+            } else {
+                0
+            },
+            g18_sma_units: if sc.is_hal400 && cmd.has_resources {
+                u64::from(cmd.compute_plan.g18.sma_units)
+            } else {
+                0
+            },
             g17d: is_m5 && crate::chip::m5_board().g17d_forms,
             j813,
             g17p_regs: board.is_some_and(|b| b.g17p_regs),
@@ -10243,7 +10316,8 @@ impl Queue {
         let ring_view =
             unsafe { ring::RingView::from_raw(g.ring_vmap_ptr, self.ring_bytes as usize) };
         let ring_mask = self.ring_bytes - 1;
-        let render_limits = ring::RenderLimits::for_queue(self.spec, self.render_pairs);
+        let render_limits =
+            ring::RenderLimits::for_queue_uscs(self.spec, self.render_pairs, self.num_cores);
         let compute_resources = self.compute_policy.as_ref().map(|policy| ring::PlanResources {
                 policy,
                 priority: self.policy.prio,
@@ -10542,8 +10616,10 @@ impl Queue {
                     }
                     let pool_retire = if is_compute {
                         let need = self.compute_pool_need(cmd)?;
-                        let held = g.comp_graph(comp_ch).map_or(0, |sc| sc.pool_blocks());
-                        (held < need).then(|| comp_slot.latest_pending())
+                        let covers = g
+                            .comp_graph(comp_ch)
+                            .is_ok_and(|sc| sc.pool_covers_compute(cmd, need));
+                        (!covers).then(|| comp_slot.latest_pending())
                     } else if !is_compute && self.spec.is_m5_family() {
                         let need = self.m5_render_need(cmd)?;
                         let sr = g.render_graph(rend_pair)?;
@@ -10740,7 +10816,9 @@ impl Queue {
                         if is_compute {
                             let need = self.compute_pool_need(cmd)?;
                             let sc: &mut SksmComputeGraph = g.comp_graph(comp_ch)?;
-                            if sc.bulk.is_none() || sc.pool_blocks() < need { return Err(ENOMEM); }
+                            if sc.bulk.is_none() || !sc.pool_covers_compute(cmd, need) {
+                                return Err(ENOMEM);
+                            }
                             if sc.last_reset_gen != prep_rgen {
                                 sc.last_reset_gen = prep_rgen;
                                 sc.needs_reconfig = true;
@@ -11923,7 +12001,8 @@ impl Queue {
         let ring_view =
             unsafe { ring::RingView::from_raw(ring_vmap_ptr, self.ring_bytes as usize) };
         let ring_mask = self.ring_bytes - 1;
-        let render_limits = ring::RenderLimits::for_queue(self.spec, self.render_pairs);
+        let render_limits =
+            ring::RenderLimits::for_queue_uscs(self.spec, self.render_pairs, self.num_cores);
         let compute_resources = self.compute_policy.as_ref().map(|policy| ring::PlanResources {
                 policy,
                 priority: self.policy.prio,
@@ -11959,6 +12038,7 @@ impl Queue {
         let mut scs = crate::rt::classic::Seeds::default();
         let mut render_scs = crate::rt::classic::Seeds::default();
         let mut max_m5_comp: Option<PoolGeometry> = None;
+        let mut max_g18_comp: Option<hal400::ComputePoolHwm> = None;
         let mut max_g17p_comp = 0usize;
         let mut max_m5_rend: Option<PoolGeometry> = None;
         let mut render_targets: KVec<(SksmTargetLayout, uapi::drm_aurora_pkt_render)> = KVec::new();
@@ -12000,6 +12080,14 @@ impl Queue {
                     )?;
                     if s.needed == 0 { computes_non_scs = true; }
                     scs = scs.fold(s);
+                } else if self.spec.is_hal400() {
+                    if cmd.has_resources {
+                        let req = cmd.compute_plan.g18_hwm();
+                        max_g18_comp = Some(match max_g18_comp {
+                            Some(cur) => cur.union(req, self.num_cores)?,
+                            None => req,
+                        });
+                    }
                 } else if is_m5 {
                     let need = self.compute_pool_need(&cmd)?;
                     if need > 0
@@ -12114,7 +12202,17 @@ impl Queue {
             for d in g.backlog.iter().flat_map(Fifo::iter) {
                 for cmd in d.cmds.iter().skip(d.next) {
                     if cmd.pkt_type == compute_pkt {
-                        if is_m5 {
+                        if self.spec.is_hal400() {
+                            if cmd.has_resources {
+                                let req = cmd.compute_plan.g18_hwm();
+                                if let Ok(next) = match max_g18_comp {
+                                    Some(cur) => cur.union(req, self.num_cores),
+                                    None => Ok(req),
+                                } {
+                                    max_g18_comp = Some(next);
+                                }
+                            }
+                        } else if is_m5 {
                             if let Ok(need) = self.compute_pool_need(cmd) {
                                 if need > 0 && max_m5_comp
                                         .is_none_or(|m| cmd.compute_plan.geometry.blocks > m.blocks)
@@ -12239,7 +12337,11 @@ impl Queue {
                 let sibling = self.quota.claim(QuotaKind::Queue)
                     .and_then(|claim| self.build_compute_sibling(ddev, claim));
                 if let Ok(mut sib) = sibling {
-                    let sized = if is_m5 {
+                    let sized = if self.spec.is_hal400() {
+                        if let Some(hwm) = max_g18_comp {
+                            self.presize_new_g18_compute_sibling(ddev, &mut sib.graph, hwm)
+                        } else { Ok(()) }
+                    } else if is_m5 {
                         if let Some(geom) = max_m5_comp {
                             self.presize_new_compute_sibling(ddev, &mut sib.graph, geom)
                         } else { Ok(()) }
@@ -12301,7 +12403,13 @@ impl Queue {
             for ch in 0..n_ch {
                 self.ensure_sksm_compute_bulk_unlocked(ddev, ch)?;
             }
-            if is_m5 {
+            if self.spec.is_hal400() {
+                if let Some(hwm) = max_g18_comp {
+                    for ch in 0..n_ch {
+                        self.prepare_g18_compute_pool_unlocked(ddev, ch, hwm)?;
+                    }
+                }
+            } else if is_m5 {
                 if let Some(geom) = max_m5_comp {
                     for ch in 0..n_ch {
                         self.prepare_sksm_pool_unlocked(ddev, false, ch, Some(geom), geom.blocks)?;
@@ -12413,6 +12521,173 @@ impl Queue {
             return res;
         }
         res
+    }
+    #[inline(never)]
+    fn presize_new_g18_compute_sibling(
+        &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, sc: &mut SksmComputeGraph,
+        hwm: hal400::ComputePoolHwm,
+    ) -> Result {
+        let mut pending = if sc.pool_blocks() < hwm.blocks {
+            let geom = PoolGeometry::g18(hwm.blocks, self.num_cores)?;
+            let bytes = geom.backing_bytes()? as u64;
+            if SksmPoolLayout::g18_with_blocks(false, 0, hwm.blocks, self.num_cores)?.total as u64
+                != bytes
+            {
+                return Err(EINVAL);
+            }
+            let obj = GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes)?;
+            let pool = match SksmPoolLayout::g18_with_blocks(
+                false, obj.gva, hwm.blocks, self.num_cores,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
+                    return Err(e);
+                }
+            };
+            if let Err(e) = pool.seed_tables(obj.mem()) {
+                self.vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
+                return Err(e);
+            }
+            Some((obj, pool.with_g18_compute_plan(hwm.chunk_demand)))
+        } else {
+            None
+        };
+        let (mut pending_obj, pool) = match pending.take() {
+            Some((obj, pool)) => (Some(obj), pool),
+            None => (
+                None,
+                SksmPoolLayout::g18_with_blocks(
+                    false, sc.current_pool_gva(), sc.pool_blocks(), self.num_cores,
+                )?
+                .with_g18_compute_plan(hwm.chunk_demand),
+            ),
+        };
+        let res = sc.install_g18_pool_unlocked(
+            self.vm.id, self.vm.asid(), &mut pending_obj, hwm, pool,
+        );
+        if let Some(unused) = pending_obj {
+            self.vm.unmap_internal_ranges(&[(unused.gva, unused.bytes)]);
+        }
+        match res {
+            Ok(Some(old)) => {
+                self.vm.unmap_internal_ranges(&[(old.obj.gva, old.obj.bytes)]);
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+    #[inline(never)]
+    fn prepare_g18_compute_pool_unlocked(
+        &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, ch: usize,
+        hwm: hal400::ComputePoolHwm,
+    ) -> Result {
+        let target = {
+            let g = self.inner.lock();
+            if g.closed != Closed::Open || self.vm.is_faulted() { return Ok(()); }
+            let sc = if ch == 0 { g.sksm_compute.as_deref() } else {
+                g.sksm_siblings.get(ch - 1).map(|s| &*s.graph)
+            };
+            let Some(sc) = sc else { return Ok(()); };
+            match sc.g18_hwm {
+                Some(cur) if cur.covers(&hwm) && sc.pool_blocks() >= cur.blocks => return Ok(()),
+                Some(cur) => {
+                    let next = cur.union(hwm, self.num_cores)?;
+                    (next, next.blocks > sc.pool_blocks(), sc.current_pool_gva(), sc.pool_blocks())
+                }
+                None => (hwm, hwm.blocks > sc.pool_blocks(), sc.current_pool_gva(), sc.pool_blocks()),
+            }
+        };
+        let (target_hwm, need_alloc, cur_gva, cur_blocks) = target;
+        let (mut pending_obj, pool) = if need_alloc {
+            let geom = PoolGeometry::g18(target_hwm.blocks, self.num_cores)?;
+            let bytes = geom.backing_bytes()? as u64;
+            if SksmPoolLayout::g18_with_blocks(
+                false, 0, target_hwm.blocks, self.num_cores,
+            )?.total as u64
+                != bytes
+            {
+                return Err(EINVAL);
+            }
+            let obj = GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes)?;
+            let pool = match SksmPoolLayout::g18_with_blocks(
+                false, obj.gva, target_hwm.blocks, self.num_cores,
+            ) {
+                Ok(p) => p.with_g18_compute_plan(target_hwm.chunk_demand),
+                Err(e) => {
+                    self.vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
+                    return Err(e);
+                }
+            };
+            if let Err(e) = pool.seed_tables(obj.mem()) {
+                self.vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
+                return Err(e);
+            }
+            (Some(obj), pool)
+        } else {
+            let pool = SksmPoolLayout::g18_with_blocks(
+                false, cur_gva, cur_blocks, self.num_cores,
+            )?
+            .with_g18_compute_plan(target_hwm.chunk_demand);
+            (None, pool)
+        };
+        let deadline =
+            fence::now_ns().saturating_add(u64::from(self.wait_timeout_ms()) * 1_000_000);
+        let res: Result<Option<GrownPool>> = loop {
+            let (step, wait_fence) = {
+                let mut g = self.inner.lock();
+                if g.closed != Closed::Open || self.vm.is_faulted() { break Ok(None); }
+                let slot = if ch == 0 { Some(self.stamp_slot.clone()) } else {
+                    g.sksm_siblings.get(ch - 1).map(|s| s.slot.clone())
+                };
+                let sc = if ch == 0 { g.sksm_compute.as_deref_mut() } else {
+                    g.sksm_siblings.get_mut(ch - 1).map(|s| &mut *s.graph)
+                };
+                match sc {
+                    Some(sc) => {
+                        let effective_pool = if pending_obj.is_some() {
+                            pool
+                        } else {
+                            match SksmPoolLayout::g18_with_blocks(
+                                false, sc.current_pool_gva(), sc.pool_blocks(), self.num_cores,
+                            ) {
+                                Ok(p) => p.with_g18_compute_plan(target_hwm.chunk_demand),
+                                Err(e) => break Err(e),
+                            }
+                        };
+                        (
+                            sc.install_g18_pool_unlocked(
+                                self.vm.id, self.vm.asid(), &mut pending_obj, target_hwm,
+                                effective_pool,
+                            ),
+                            slot.and_then(|s| s.latest_pending()),
+                        )
+                    }
+                    None => break Ok(None),
+                }
+            };
+            match step {
+                Ok(old) => break Ok(old),
+                Err(e) if e == EAGAIN => {
+                    let left_ms = deadline.saturating_sub(fence::now_ns()) / 1_000_000;
+                    if left_ms == 0 || !self.fw.is_healthy() { break Err(EAGAIN); }
+                    if let Some(f) = wait_fence {
+                        if let Err(we) = shim::fence_wait(f.raw(), left_ms.min(50) as u32) {
+                            if we == EINTR || we == ERESTARTSYS { break Err(we); }
+                        }
+                    } else { fsleep(Delta::from_micros(50)); }
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        if let Some(unused) = pending_obj {
+            self.vm.unmap_internal_ranges(&[(unused.gva, unused.bytes)]);
+        }
+        if let Some(old) = res? {
+            self.vm.unmap_internal_ranges(&[(old.obj.gva, old.obj.bytes)]);
+        }
+        Ok(())
     }
     fn presize_new_compute_sibling(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, sc: &mut SksmComputeGraph,
