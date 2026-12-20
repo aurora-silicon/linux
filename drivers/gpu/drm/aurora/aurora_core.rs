@@ -4361,8 +4361,50 @@ mod tests {
 
     #[test] fn test_private_heap_protocols() {
         for spec in chip::CHIPS.iter() {
-            eqs!(spec.private_heap() => !spec.is_hal400());
+            checks!(spec.private_heap());
         }
+    }
+
+    #[test]
+    fn test_hal400_private_heap() {
+        use kernel::sync::Arc;
+
+        let spec = ok!(chip::lookup_by_id(0x8152));
+        eqs!(spec.cmd_abi => chip::CmdAbi::SksmHal400);
+        let topo = chip::Topology::discover(spec, core::ptr::null_mut(), 0, false);
+        let ledger = ok!(Arc::new(topo.memory_ledger(spec), GFP_KERNEL));
+        let ram = topo.total_system_ram;
+        let capacity = ram - ram / 8;
+        let client = capacity - ram / 32;
+        // Nonzero capacity registers the shrinker, VM candidates and gpu_memory.
+        eqs!(ledger.capacity => capacity, ledger.client_capacity() => client);
+        let mut buf = kbuf!(512);
+        ok!(ledger.snapshot(&mut kernel::str::Formatter::new(&mut buf)));
+        let snapshot = ok!(core::str::from_utf8(&buf));
+        let field = |key: &str| {
+            snapshot.lines().find_map(|line| line.strip_prefix(key))?.parse::<u64>().ok()
+        };
+        eqs!(
+            field("limit ") => Some(capacity),
+            field("client_limit ") => Some(client),
+            field("held_limit ") => Some(ram / 2),
+            field("unreclaimable_limit ") => Some(gem::pct_of(ram, 67)),
+        );
+
+        // Private commitments may exceed the fixed pin limit. Only resident
+        // pages contribute to the shrinker and IdleVms::reclaim scan target.
+        let file = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
+        let page = chip::PAGE_SIZE as u64;
+        let private = ok!(gem::MemReservation::private(&ledger, client, &file, 1));
+        eqs!(gem::MemReservation::private(&ledger, page, &file, 1).err() => Some(ENOMEM),
+            ledger.scan_target(client) => 0);
+        private.update_held(ram / 2);
+        eqs!(ledger.held_bytes() => ram / 2, ledger.scan_target(0) => 0,
+            ledger.scan_target(page) => page);
+        private.set_madv_locked(1);
+        eqs!(file.purgeable() => ram / 2);
+        private.update_held(0);
+        eqs!(file.bytes() => (client, 0), ledger.held_bytes() => 0, file.purgeable() => 0);
     }
 
     #[test] fn test_mem_ledger_unreclaimable() {
