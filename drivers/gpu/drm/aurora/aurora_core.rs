@@ -6014,7 +6014,7 @@ mod tests {
         checks!(
             fw::CL_WORK_SLOTS <= fence::STAMP_RING_SIZE,
             fw::CL_WORK_SLOTS * (fw::CLASSIC_MAX_COMP_RING_ENTRIES as usize) < 0x100,
-            fw::CL_WORK_SLOT_STRIDE >= 0x3040,
+            fw::CL_WORK_SLOT_STRIDE >= 0x30c0,
             fw::CL_QSTATE_OFF + 0x80 <= fw::CL_PIPE_SCRATCH_BYTES,
             initdata::CLASSIC_LOWER_UMA_VA + 0x8000 <= initdata::CLASSIC_LOWER_PARAM_VA,
             initdata::CLASSIC_LOWER_PARAM_VA + 0x8000 <= fw::CL_WORK_BASE_GVA
@@ -6044,11 +6044,12 @@ mod tests {
             fw::classic_comp_ring_ready(10, 140, 140, true),
             !fw::classic_comp_ring_ready(10, 140, 142, true),
             !fw::classic_comp_ring_ready(10, 140, 0, true),
-            fw::classic_comp_ring_ready(253, 0, 0, true),
+            fw::classic_comp_ring_ready(252, 0, 0, true),
+            !fw::classic_comp_ring_ready(253, 0, 0, true),
             !fw::classic_comp_ring_ready(254, 0, 0, true),
             !fw::classic_comp_ring_ready(255, 0, 0, true),
             fw::classic_comp_ring_ready(128, 0, 126, false),
-            !fw::classic_comp_ring_ready(254, 0, 0, false)
+            !fw::classic_comp_ring_ready(253, 0, 0, false)
         );
     }
     #[test]
@@ -14197,6 +14198,7 @@ mod tests {
     #[test]
     fn test_classic_cross_queue_pin_and_adoption() {
         use kernel::dma_fence::RawDmaFence;
+        use kernel::sync::Arc;
         let pin = ok!(fw::ClassicPipePin::new(0x21, 0x70_0001_0000, false));
         eqs!(pin.pin_count() => 0);
         pin.vm_id.store(42, core::sync::atomic::Ordering::Release);
@@ -14252,6 +14254,68 @@ mod tests {
         eqs!(pin.pin_count() => 0);
         eqs!(shim::fence_error(cf2.raw()) => ECANCELED.to_errno());
         let _ = p2;
+    }
+
+    #[test]
+    fn test_classic_pb_heap_tiers_and_layout() {
+        use vm::{
+            classic_pb_target_tier, classic_pb_tier_eligible, Vm, PB_HEAP_BYTES,
+            PB_HEAP_EXT_RANGES, PB_HEAP_MAX_BLOCKS, PB_HEAP_MAX_BYTES, PB_HEAP_TIER1_BLOCKS,
+            PB_HEAP_TIER_BLOCKS,
+        };
+
+        eqs!(PB_HEAP_TIER_BLOCKS => [512, 1024, 2048]);
+        eqs!(PB_HEAP_BYTES => 64 * 1024 * 1024);
+        eqs!(PB_HEAP_MAX_BYTES => 256 * 1024 * 1024);
+        eqs!(PB_HEAP_EXT_RANGES[0] => (0x70_c400_0000, 64 * 1024 * 1024));
+        eqs!(PB_HEAP_EXT_RANGES[1] => (0x70_c800_0000, 128 * 1024 * 1024));
+        eqs!(PB_HEAP_EXT_RANGES[1].0 + PB_HEAP_EXT_RANGES[1].1 => 0x70_d000_0000);
+
+        /* Light single-pass clients stay at 64 MiB; deep TVB overlap grows to 128 -> 256 MiB. */
+        eqs!(classic_pb_target_tier(0, 4) => 0);
+        eqs!(classic_pb_target_tier(2, 4) => 0);
+        eqs!(classic_pb_target_tier(3, 4) => 1);
+        eqs!(classic_pb_target_tier(1, 8) => 1);
+        eqs!(classic_pb_target_tier(4, 8) => 2);
+        eqs!(classic_pb_target_tier(2, 16) => 2);
+
+        let ext0 = PB_HEAP_EXT_RANGES[0].1;
+        let ext1 = PB_HEAP_EXT_RANGES[1].1;
+        assert!(!classic_pb_tier_eligible(0, 512, ext0, u64::MAX, true));
+        assert!(!classic_pb_tier_eligible(1, 1024, ext0, u64::MAX, true));
+        assert!(!classic_pb_tier_eligible(1, 512, ext0, ext0 * 4 - 1, true));
+        assert!(!classic_pb_tier_eligible(1, 512, ext0, ext0 * 4, false));
+        assert!(classic_pb_tier_eligible(1, 512, ext0, ext0 * 4, true));
+        assert!(classic_pb_tier_eligible(2, 1024, ext1, ext1 * 4, true));
+        assert!(!classic_pb_tier_eligible(2, 2048, ext1, ext1 * 4, true));
+
+        /* Verify 512 / 1024 / 2048 block and page table encoding fits in 0x8000 bytes. */
+        let mut bb = KVVec::new();
+        ok!(bb.resize(0x8000, 0u8, GFP_KERNEL));
+        let mut pp = KVVec::new();
+        ok!(pp.resize(0x8000, 0u8, GFP_KERNEL));
+        Vm::encode_classic_pb_block_list_range(&mut bb, 0, 512);
+        Vm::encode_classic_pb_page_list_range(&mut pp, 0, 512);
+        Vm::encode_classic_pb_block_list_range(&mut bb, 512, PB_HEAP_TIER1_BLOCKS);
+        Vm::encode_classic_pb_page_list_range(&mut pp, 512, PB_HEAP_TIER1_BLOCKS);
+        Vm::encode_classic_pb_block_list_range(&mut bb, PB_HEAP_TIER1_BLOCKS, PB_HEAP_MAX_BLOCKS);
+        Vm::encode_classic_pb_page_list_range(&mut pp, PB_HEAP_TIER1_BLOCKS, PB_HEAP_MAX_BLOCKS);
+
+        let base = (0x70_c000_0000u64 - 0x10_0000_0000u64) / 0x8000;
+        let rd64 = |b: &[u8], off: usize| u64::from_le_bytes(ok!(b[off..off + 8].try_into()));
+        let rd32 = |b: &[u8], off: usize| u32::from_le_bytes(ok!(b[off..off + 4].try_into()));
+        eqs!(
+            rd64(&bb, 0) => base,
+            rd64(&bb, 511 * 8) => base + 511 * 4,
+            rd64(&bb, 512 * 8) => base + 512 * 4,
+            rd64(&bb, 1024 * 8) => base + 1024 * 4,
+            rd64(&bb, 2047 * 8) => base + 2047 * 4,
+            rd64(&bb, 2048 * 8) => 0,
+            rd32(&pp, 0) => base as u32,
+            rd32(&pp, 512 * 4 * 4) => (base + 512 * 4) as u32,
+            rd32(&pp, 1024 * 4 * 4) => (base + 1024 * 4) as u32,
+            rd32(&pp, 8191 * 4) => (base + 8191) as u32
+        );
     }
 
     #[test]
