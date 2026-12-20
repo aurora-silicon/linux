@@ -245,6 +245,7 @@ def build_harness(src: dict) -> str:
         job_src, "impl<B: InlineDoorbellBackend> Drop for InlineDoorbellGuard<'_, B>"
     )
     drain_next_enum = item(job_src, 'enum DrainNext')
+    batch_outcome_struct = item(job_src, 'pub(crate) struct QueuedBatchOutcome')
     reap_fn = item(job_src, '    fn reap_completed(&mut self,')
     oldest_fn = item(job_src, '    fn oldest_active_fence(&self) -> Option<Fence>')
     peek_fn = item(job_src, '    fn peek_next(')
@@ -495,6 +496,9 @@ impl Packet {{
             }},
         }})
     }}
+    fn is_published(&self) -> bool {{
+        false
+    }}
 }}
 
 struct RtEntry {{
@@ -603,6 +607,10 @@ unsafe fn asahi_g17_rt_sub_cancel_wdog(sub: *mut core::ffi::c_void) {{
     s.wdog_cancels.fetch_add(1, Ordering::Relaxed);
 }}
 
+const MAX_LOAN_BATCH: usize = 4;
+
+{adapt(batch_outcome_struct)}
+
 {adapt(guard_trait)}
 {adapt(guard_struct)}
 {adapt(guard_impl)}
@@ -615,6 +623,15 @@ trait Backend: InlineDoorbellBackend {{
         doorbells: &mut Self::InlineDoorbell,
         defer_doorbell: bool,
     ) -> Option<Result>;
+    fn try_publish_queued_batch(
+        &self,
+        _packets: &[&Arc<Packet>],
+        _doorbells: &mut Self::InlineDoorbell,
+        _drain_started: bool,
+        _has_more_after_batch: bool,
+    ) -> Option<QueuedBatchOutcome> {{
+        None
+    }}
     fn prepare(&self, packet: &Arc<Packet>) -> Option<Fence>;
     fn publish(&self, packet: Arc<Packet>) -> Result<Fence>;
     fn count_backlog(&self, packet: &Packet);
