@@ -42,17 +42,17 @@ mid=r'''
 struct Quirks{handoff_lock:bool,clean_tables:bool}
 struct SlotTTBS{ttb0:AtomicU64,ttb1:AtomicU64}struct UatShared{handoff:Handoff,ttbs:[SlotTTBS;64],map_kernel_to_user:bool,user_upper:Option<UatPageTable>,kernel_ttb1:u64,binding_generations:[u64;64],binding_published:[bool;64],owned_user_roots:[u64;64],clean_poc:bool,quirks:Quirks}
 impl UatShared{fn handoff(&self)->&Handoff{&self.handoff}fn ttbs(&self)->&[SlotTTBS;64]{&self.ttbs}}
-struct UatInner{firmware:UatFirmware,m4_adopted:bool,clean_poc:bool,failed:AtomicBool,shared:Mutex<UatShared>}
+struct UatInner{firmware:UatFirmware,m4_adopted:bool,clean_poc:bool,failed:AtomicBool,asc_stopped:AtomicBool,shared:Mutex<UatShared>}
 '''
 mid=mid.replace('impl UatShared{','impl UatShared{'+''.join(body(mm,m) for m in ['fn handoff_lock(', 'fn handoff_unlock(', 'fn publish_slot(', 'fn application_upper(']))
 raii='#[path="'+str(ROOT/'drivers/gpu/drm/asahi/mmu/ppl.rs')+'"]mod ppl;\n'+'\n'.join(body(mm,m) for m in [
  'struct M4Transport<', 'impl ppl::Memory for M4Transport', 'enum HandoffGuard<',
  'impl HandoffGuard<', 'impl Drop for HandoffGuard<'
 ])
-inner='impl UatInner{\n'+'\n'.join(body(mm,m) for m in ['fn lock(&self) -> Guard', 'fn check_m4(', 'fn lock_handoff(', 'fn lock_m4_upper('])+'\n}\n'
+inner='impl UatInner{\n'+'\n'.join(body(mm,m) for m in ['fn is_asc_stopped(', 'fn lock(&self) -> Guard', 'fn check_m4(', 'fn lock_handoff(', 'fn lock_m4_upper('])+'\n}\n'
 models=r'''
 fn uat(m4:bool,firmware:UatFirmware)->Rc<UatInner>{uat_with(m4,firmware,false,false)}
-fn uat_with(m4:bool,firmware:UatFirmware,clean_poc:bool,clean_tables:bool)->Rc<UatInner>{Rc::new(UatInner{firmware,m4_adopted:m4,clean_poc,failed:AtomicBool::new(false),shared:Mutex::new(UatShared{handoff:Handoff::new(),ttbs:std::array::from_fn(|_|SlotTTBS{ttb0:AtomicU64::new(0),ttb1:AtomicU64::new(0)}),map_kernel_to_user:!m4,user_upper:m4.then(||UatPageTable{retained:true,ttb_owned:true,ttb:0x900000000,va_range:0..0x4000}),kernel_ttb1:0x800000000,binding_generations:[0;64],binding_published:[false;64],owned_user_roots:[0;64],clean_poc,quirks:Quirks{handoff_lock:true,clean_tables}})})}
+fn uat_with(m4:bool,firmware:UatFirmware,clean_poc:bool,clean_tables:bool)->Rc<UatInner>{Rc::new(UatInner{firmware,m4_adopted:m4,clean_poc,failed:AtomicBool::new(false),asc_stopped:AtomicBool::new(false),shared:Mutex::new(UatShared{handoff:Handoff::new(),ttbs:std::array::from_fn(|_|SlotTTBS{ttb0:AtomicU64::new(0),ttb1:AtomicU64::new(0)}),map_kernel_to_user:!m4,user_upper:m4.then(||UatPageTable{retained:true,ttb_owned:true,ttb:0x900000000,va_range:0..0x4000}),kernel_ttb1:0x800000000,binding_generations:[0;64],binding_published:[false;64],owned_user_roots:[0;64],clean_poc,quirks:Quirks{handoff_lock:true,clean_tables}})})}
 #[derive(Clone,Copy)]struct Prot{cached:bool}impl Prot{fn is_cached_noncoherent(&self)->bool{self.cached}}
 struct Mutation;impl Drop for Mutation{fn drop(&mut self){MUTATIONS.fetch_sub(1,Ordering::Relaxed);}}
 struct MapTable{fail:bool}impl MapTable{fn unmap_pages(&mut self,_r:Range<u64>)->Result{LEAF_CLEARS.fetch_add(1,Ordering::Relaxed);if self.fail{Err(EIO)}else{Ok(())}}
@@ -98,6 +98,7 @@ fn mapping_tests(){
  reset();let u=uat(true,UatFirmware::Handoff);let (m,bo)=mapping(u.clone(),false,true);drop(m);assert_eq!(LEAF_CLEARS.load(Ordering::Relaxed),1);assert_eq!(NODE_DROPS.load(Ordering::Relaxed),0);assert_eq!(Rc::strong_count(&bo),2);assert!(u.failed.load(Ordering::Acquire));assert_eq!(u.shared.lock().handoff.lock_ap.load(Ordering::Relaxed),0);assert_eq!(MUTATIONS.load(Ordering::Relaxed),0);
  reset();let u=uat(true,UatFirmware::Handoff);u.failed.store(true,Ordering::Release);let(m,bo)=mapping(u.clone(),false,false);drop(m);assert_eq!(NODE_DROPS.load(Ordering::Relaxed),0);assert_eq!(LEAF_CLEARS.load(Ordering::Relaxed),0);assert_eq!(Rc::strong_count(&bo),2);
  reset();FAIL_FWCTL.store(true,Ordering::Relaxed);let u=uat(false,UatFirmware::Handoff);let(m,bo)=mapping(u.clone(),true,false);drop(m);assert_eq!(FWCTL.load(Ordering::Relaxed),1);assert_eq!(LEAF_CLEARS.load(Ordering::Relaxed),0);assert_eq!(NODE_DROPS.load(Ordering::Relaxed),0);assert_eq!(Rc::strong_count(&bo),2);assert!(!u.failed.load(Ordering::Acquire));
+ reset();FAIL_FWCTL.store(true,Ordering::Relaxed);let u=uat(false,UatFirmware::Handoff);u.asc_stopped.store(true,Ordering::Release);let(m,bo)=mapping(u.clone(),true,false);drop(m);assert_eq!(FWCTL.load(Ordering::Relaxed),0);assert_eq!(LEAF_CLEARS.load(Ordering::Relaxed),1);assert_eq!(NODE_DROPS.load(Ordering::Relaxed),1);assert_eq!(Rc::strong_count(&bo),1);assert!(!u.failed.load(Ordering::Acquire));
 }
 fn fail_stop_race_tests(){
  // Fault becomes visible after the pre-lock check, while this caller waits for shared lock.

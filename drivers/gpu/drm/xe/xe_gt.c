@@ -665,6 +665,10 @@ static int gt_init_with_all_forcewake(struct xe_gt *gt)
 		}
 	}
 
+	err = xe_uc_load_hw(&gt->uc);
+	if (err)
+		return err;
+
 	if (xe_gt_is_main_type(gt)) {
 		struct xe_tile *tile = gt_to_tile(gt);
 
@@ -672,10 +676,6 @@ static int gt_init_with_all_forcewake(struct xe_gt *gt)
 		if (err)
 			return err;
 	}
-
-	err = xe_uc_load_hw(&gt->uc);
-	if (err)
-		return err;
 
 	/* Configure default CCS mode of 1 engine with all resources */
 	if (xe_gt_ccs_mode_enabled(gt)) {

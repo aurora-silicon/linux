@@ -142,6 +142,7 @@ static bool pci_wait_for_pending_transaction(struct pci_dev *p)
 { return can_config(p) && !p->pending && !force_pending; }
 static int work_busy(int *p) { return *p; }
 static void cancel_delayed_work_sync(int *p) { *p = 0; boot_users = 0; }
+static void centauri_t6050_aspm_disable(struct centauri_t6050 *c) { (void)c; }
 static void centauri_t6050_wifi_unregister(struct centauri_t6050 *c)
 { assert(c->removing); wifi_users = 0; }
 static int pci_irq_vector(struct pci_dev *p, int n) { (void)p; return n; }
@@ -169,6 +170,7 @@ static void dma_free_coherent(struct device *d, size_t size, void *p, dma_addr_t
 static void centauri_t6050_release_ipc(struct centauri_t6050_ipc *p)
 { if (p && p->buffer) { dma_free_coherent(&p->function[0]->dev, 1, p->buffer, 0); p->buffer = NULL; } }
 static void centauri_t6050_detach_ipc(struct centauri_t6050_ipc *p) { (void)p; }
+static void centauri_t6050_leave(struct centauri_t6050 *c) { (void)c; }
 static int model_beta_quiesce(void *p)
 {
  struct cen_bt *b = p;

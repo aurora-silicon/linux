@@ -48,7 +48,7 @@ static void frame(struct ave_ctx *ctx, unsigned int slot, bool force)
 {
 	struct vb2_v4l2_buffer src = {};
 
-	assert(ave_cmd_process(ctx, slot, &src, 0x10012340000ULL,
+	assert(ave_cmd_process(ctx, slot, &src, 0x10012340000ULL, 0,
 			       ctx->sess->p.bitrate, force, false) == 0);
 }
 
@@ -96,6 +96,12 @@ static void facts(void)
 	dev.layout = ave_layout_for_crc(dev.text_crc);
 	assert(dev.layout == &ave_layout_6070_11_1);
 	assert(ave_fw_check_build(&dev) == 0);
+	/* The M1 (T8103) 22G74 image runs the 6070.11.1 command layout. */
+	dev.text_crc = AVE_FW_TEXT_CRC_T8103_22G74;
+	dev.layout = ave_layout_for_crc(dev.text_crc);
+	assert(dev.layout == &ave_layout_6070_11_1);
+	assert(ave_fw_check_build(&dev) == 0);
+	assert(!ave_layout_for_crc(AVE_FW_TEXT_CRC_T8103_22G74 ^ 1));
 	dev.text_crc = 0x460c7a7c;
 	dev.layout = ave_layout_for_crc(dev.text_crc);
 	assert(ave_fw_check_build(&dev) == 0);
@@ -110,7 +116,19 @@ static void facts(void)
 	probe_only.regs = NULL;
 	dev.variant = &probe_only;
 	assert(ave_fw_check_build(&dev) == -EOPNOTSUPP);
+	dev.variant = &ave_t6031;
+	dev.text_crc = AVE_FW_TEXT_CRC_T6031_26B123;
+	dev.layout = ave_layout_for_crc(dev.text_crc);
+	assert(ave_fw_check_boot(&dev) == 0);
+	assert(ave_fw_check_build(&dev) == 0);
+	dev.variant = &ave_t6031_probe_only;
+	assert(ave_fw_check_boot(&dev) == -EOPNOTSUPP);
+	assert(ave_fw_check_build(&dev) == -EOPNOTSUPP);
+	dev.variant = &ave_t6031;
+	dev.text_crc ^= 1U;
+	assert(ave_fw_check_boot(&dev) == -EOPNOTSUPP);
 	dev.variant = &test_variant;
+	dev.text_crc = 0x87279429;
 	dev.layout = &ave_layout_26a428;
 
 	for (unsigned int codec = 1; codec <= 2; codec++) {
@@ -171,12 +189,12 @@ static void facts(void)
 		       480000);
 		unsigned int before = submissions;
 
-		assert(ave_cmd_process(&ctx, session.p.slots, NULL, 0,
+		assert(ave_cmd_process(&ctx, session.p.slots, NULL, 0, 0,
 				       session.p.bitrate, false, false) == -EINVAL);
 
-		assert(ave_cmd_process(&ctx, 0, NULL, 0, session.p.bitrate,
+		assert(ave_cmd_process(&ctx, 0, NULL, 0, 0, session.p.bitrate,
 				       true, false) == -EOPNOTSUPP);
-		assert(ave_cmd_process(&ctx, 0, NULL, 0, 12000000, false, false) ==
+		assert(ave_cmd_process(&ctx, 0, NULL, 0, 0, 12000000, false, false) ==
 		       -EOPNOTSUPP);
 		assert(submissions == before);
 		dev.sessions[0] = &ctx;
@@ -234,7 +252,7 @@ static void facts(void)
 		assert(get_unaligned_le32(wire + 0x1370 + d) == 1U);
 		assert(get_unaligned_le32(wire + 0x29d8 + d) == 2U);
 		assert(get_unaligned_le32(wire + 0x29dc + d) == 0xffffffffU);
-		assert(ave_cmd_process(&ctx, 1, &src, 0x8f0000000ULL,
+		assert(ave_cmd_process(&ctx, 1, &src, 0x8f0000000ULL, 0,
 				       2000000U, false, false) == 0);
 		assert(session.slot[1].src == &src);
 		assert(session.slot[1].bitrate == 2000000U);

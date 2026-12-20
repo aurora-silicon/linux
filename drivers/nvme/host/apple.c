@@ -33,6 +33,7 @@
 #include <linux/ktime.h>
 #include <linux/mempool.h>
 #include <linux/mm.h>
+#include <linux/string.h>
 #include <linux/overflow.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -827,10 +828,81 @@ static int apple_nvme_rtkit_shutdown(struct apple_nvme *anv)
 	return 0;
 }
 
+static bool apple_nvme_rtkit_ctx_is(const char *ctx, const char *file)
+{
+	size_t len = strlen(file);
+	const char *p;
+
+	if (strncmp(ctx, file, len) || ctx[len] != ':' || !ctx[len + 1])
+		return false;
+	for (p = ctx + len + 1; *p; p++) {
+		if (*p < '0' || *p > '9')
+			return false;
+	}
+	return true;
+}
+
+static bool apple_nvme_rtkit_contains_ci(const char *haystack,
+					 const char *needle)
+{
+	size_t nlen = strlen(needle);
+	const char *p;
+
+	for (p = haystack; *p; p++) {
+		size_t i;
+
+		for (i = 0; i < nlen && p[i]; i++) {
+			char c = p[i];
+
+			if (c >= 'A' && c <= 'Z')
+				c += 'a' - 'A';
+			if (c != needle[i])
+				break;
+		}
+		if (i == nlen)
+			return true;
+	}
+	return false;
+}
+
+static bool apple_nvme_rtkit_syslog_is_debug(void *cookie, const char *context,
+					     const char *message)
+{
+	if (apple_nvme_rtkit_contains_ci(message, "fail") ||
+	    apple_nvme_rtkit_contains_ci(message, "error") ||
+	    apple_nvme_rtkit_contains_ci(message, "timeout") ||
+	    apple_nvme_rtkit_contains_ci(message, "timed out") ||
+	    apple_nvme_rtkit_contains_ci(message, "fault") ||
+	    apple_nvme_rtkit_contains_ci(message, "panic") ||
+	    apple_nvme_rtkit_contains_ci(message, "abort") ||
+	    apple_nvme_rtkit_contains_ci(message, "assert") ||
+	    apple_nvme_rtkit_contains_ci(message, "warn") ||
+	    apple_nvme_rtkit_contains_ci(message, "bug") ||
+	    apple_nvme_rtkit_contains_ci(message, "unable") ||
+	    apple_nvme_rtkit_contains_ci(message, "cannot"))
+		return false;
+
+	if (apple_nvme_rtkit_ctx_is(context, "cmd.c"))
+		return !strcmp(message, " boot mode normal") ||
+		       str_has_prefix(message, "NVMe shutdown start seg->lba: ") ||
+		       (str_has_prefix(message, "seg->lba ") &&
+			strstr(message, " saveCtx "));
+
+	if (apple_nvme_rtkit_ctx_is(context, "gc_search_bm.c"))
+		return !strcmp(message, "Finished rebuilding GC Search BM") ||
+		       str_has_prefix(message, "Restarting rebuild from lba ");
+
+	if (apple_nvme_rtkit_ctx_is(context, "blog.c"))
+		return str_has_prefix(message, "New BlogBuf low ");
+
+	return false;
+}
+
 static const struct apple_rtkit_ops apple_nvme_rtkit_ops = {
 	.crashed = apple_nvme_rtkit_crashed,
 	.shmem_setup = apple_nvme_sart_dma_setup,
 	.shmem_destroy = apple_nvme_sart_dma_destroy,
+	.syslog_is_debug = apple_nvme_rtkit_syslog_is_debug,
 };
 
 #ifdef CONFIG_FAULT_INJECTION_DEBUG_FS
@@ -3180,8 +3252,8 @@ static void apple_nvme_remove_dead_ctrl_work(struct work_struct *work)
 	struct apple_nvme *anv =
 		container_of(work, struct apple_nvme, remove_work);
 
-	nvme_put_ctrl(&anv->ctrl);
 	device_release_driver(anv->dev);
+	nvme_put_ctrl(&anv->ctrl);
 }
 
 static int apple_nvme_reg_read32(struct nvme_ctrl *ctrl, u32 off, u32 *val)
@@ -3399,38 +3471,48 @@ static void apple_nvme_detach_genpd(struct apple_nvme *anv)
 		return;
 
 	for (i = anv->pd_count - 1; i >= 0; i--) {
-		if (anv->pd_link[i])
+		if (anv->pd_link && anv->pd_link[i]) {
 			device_link_del(anv->pd_link[i]);
-		if (!IS_ERR_OR_NULL(anv->pd_dev[i]))
-			dev_pm_domain_detach(anv->pd_dev[i], true);
+			anv->pd_link[i] = NULL;
+		}
+		if (anv->pd_dev) {
+			if (!IS_ERR_OR_NULL(anv->pd_dev[i]))
+				dev_pm_domain_detach(anv->pd_dev[i], true);
+			anv->pd_dev[i] = NULL;
+		}
 	}
+	anv->pd_count = 0;
 }
 
 static int apple_nvme_attach_genpd(struct apple_nvme *anv)
 {
 	struct device *dev = anv->dev;
-	int i;
+	int i, pd_count, ret;
 
-	anv->pd_count = of_count_phandle_with_args(
-		dev->of_node, "power-domains", "#power-domain-cells");
-	if (anv->pd_count <= 1)
+	pd_count = of_count_phandle_with_args(dev->of_node, "power-domains",
+					      "#power-domain-cells");
+	if (pd_count <= 1)
 		return 0;
 
-	anv->pd_dev = devm_kcalloc(dev, anv->pd_count, sizeof(*anv->pd_dev),
+	anv->pd_dev = devm_kcalloc(dev, pd_count, sizeof(*anv->pd_dev),
 				   GFP_KERNEL);
 	if (!anv->pd_dev)
 		return -ENOMEM;
 
-	anv->pd_link = devm_kcalloc(dev, anv->pd_count, sizeof(*anv->pd_link),
+	anv->pd_link = devm_kcalloc(dev, pd_count, sizeof(*anv->pd_link),
 				    GFP_KERNEL);
 	if (!anv->pd_link)
 		return -ENOMEM;
 
+	anv->pd_count = pd_count;
+
 	for (i = 0; i < anv->pd_count; i++) {
 		anv->pd_dev[i] = dev_pm_domain_attach_by_id(dev, i);
 		if (IS_ERR(anv->pd_dev[i])) {
+			ret = PTR_ERR(anv->pd_dev[i]);
+			anv->pd_dev[i] = NULL;
 			apple_nvme_detach_genpd(anv);
-			return PTR_ERR(anv->pd_dev[i]);
+			return ret;
 		}
 
 		anv->pd_link[i] = device_link_add(dev, anv->pd_dev[i],
@@ -3540,16 +3622,13 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 	device_enable_async_suspend(&pdev->dev);
 
 	anv->hw = of_device_get_match_data(&pdev->dev);
-	if (!anv->hw) {
-		ret = -ENODEV;
-		goto out_detach_genpd;
-	}
+	if (!anv->hw)
+		return ERR_PTR(-ENODEV);
 
 	ret = apple_nvme_attach_genpd(anv);
-	if (ret < 0) {
-		dev_err_probe(dev, ret, "Failed to attach power domains");
-		goto out_detach_genpd;
-	}
+	if (ret < 0)
+		return ERR_PTR(dev_err_probe(dev, ret,
+					     "Failed to attach power domains"));
 	if (dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64))) {
 		ret = -ENXIO;
 		goto out_detach_genpd;
@@ -4701,6 +4780,7 @@ static struct platform_driver apple_nvme_driver = {
 	.driver = {
 		.name = "nvme-apple",
 		.of_match_table = apple_nvme_of_match,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 		.pm = pm_sleep_ptr(&apple_nvme_pm_ops),
 	},
 	.probe = apple_nvme_probe,
@@ -4723,6 +4803,7 @@ module_init(apple_nvme_init);
 static void __exit apple_nvme_exit(void)
 {
 	platform_driver_unregister(&apple_nvme_driver);
+	flush_workqueue(nvme_wq);
 	apple_nvme_fault_exit();
 }
 module_exit(apple_nvme_exit);

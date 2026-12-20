@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Render command template cache for M5 and G17P (patching per-render fields into WC ring slots).
+//! Render command template cache for M5, G17P, and V25G83 (patching per-render fields into WC ring slots).
 
 use kernel::prelude::*;
 use kernel::uapi;
@@ -18,6 +18,25 @@ const TA_PROGRAM: usize = 0x60;
 const FRAGMENT_PROGRAMS: [usize; 4] = [0xa0, 0x7c0, 0xee0, 0x1600];
 const PROGRAM_AREA: usize = 0x700;
 const REGISTER_BYTES: usize = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Variant {
+    M5,
+    G17p,
+    V25g83 { ta_mode_1: bool },
+}
+
+impl Variant {
+    #[inline]
+    const fn is_m5(self) -> bool {
+        matches!(self, Self::M5)
+    }
+
+    #[inline]
+    const fn is_v25g83(self) -> bool {
+        matches!(self, Self::V25g83 { .. })
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State { Empty, Pending, Admitted, Rejected }
@@ -48,6 +67,8 @@ struct Key {
     num_clusters: u32,
     stages: [crate::resources::StagePlan; 2],
     g17d: bool,
+    j813: bool,
+    g17p_regs: bool,
     mesh_class: u8,
     mesh_storage: u64,
     ray: [crate::rt::StageRay; 2],
@@ -60,7 +81,8 @@ struct Key {
 }
 
 impl Key {
-    fn new(a: &SksmRenderArgs<'_>) -> Self {
+    #[inline(never)]
+    fn new(a: &SksmRenderArgs<'_>, variant: Variant) -> Self {
         let SksmRenderArgs {
             pkt, usc_exec_base, context_id, context_generation, pb_slot, cluster_affinity,
             fl_slot, fl_ctrl_va, kick_record_va: _, pb_va, scene_va: _, scene_end_va,
@@ -71,8 +93,13 @@ impl Key {
             ta_stamp_va, ta_aux_stamp_va, fs_stamp_va, fs_aux_stamp_va, ordinal: _,
             ta_kick_ts: _, fs_kick_ts: _, pass_seq: _, stamp_val: _, sgx_2104, sgx_210c,
             num_clusters, fragment_busy: _, fs_aux_control: _, ta_notify: _, work_state_word: _,
-            ta_ids: _, fs_ids: _, stages, g17d, mesh_class, mesh_storage, ray,
+            ta_ids: _, fs_ids: _, stages, g17d, j813, g17p_regs, mesh_class, mesh_storage, ray,
         } = *a;
+        let gtp_va = if variant.is_v25g83() {
+            [gtp_va[0], gtp_va[1], gtp_va[2], gtp_va[3], 0, 0, 0, 0]
+        } else {
+            gtp_va
+        };
         let uapi::drm_aurora_pkt_render {
             ta_prior_render: _, ta_prior_compute: _, frag_prior_render: _, frag_prior_compute: _,
             vdm_ctrl_stream_base: _, isp_scissor_base: _, isp_dbias_base: _, isp_oclqry_base: _,
@@ -88,7 +115,8 @@ impl Key {
             usc_exec_base, context_id, context_generation, pb_slot, cluster_affinity, fl_slot,
             fl_ctrl_va, pb_va, scene_end_va, tpc_va, tpc_size, gtp_va, ta_qid, render_channel,
             fs_qid, stamps: [ta_stamp_va, ta_aux_stamp_va, fs_stamp_va, fs_aux_stamp_va],
-            sgx: [sgx_2104, sgx_210c], num_clusters, stages, g17d, mesh_class, mesh_storage, ray,
+            sgx: [sgx_2104, sgx_210c], num_clusters, stages, g17d, j813, g17p_regs, mesh_class,
+            mesh_storage, ray,
             surfaces: [depth_base, depth_comp_base, stencil_base, stencil_comp_base],
             controls: [zls_ctrl, ppp_ctrl, ppp_multisamplectl],
             rsrc_specs: [bg.rsrc_spec, eot.rsrc_spec, partial_bg.rsrc_spec, partial_eot.rsrc_spec],
@@ -135,6 +163,10 @@ struct TaOffsets {
     ids: [u16; 3],
     key: [u16; 3],
     ta_status: u16,
+    gtp4: u16,
+    gtp5: u16,
+    gtp6: [u16; 2],
+    gtp7: u16,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -210,23 +242,31 @@ fn find<const N: usize>(cmd: &[u8], base: usize, is_m5: bool, want: [u32; N]) ->
 
 impl TaOffsets {
     /// `0x1c880` appears twice: first VDM stream, then deflake stream.
-    fn discover(ta: &[u8], is_m5: bool) -> Option<Self> {
+    fn discover(ta: &[u8], variant: Variant) -> Option<Self> {
+        let is_m5 = variant.is_m5();
         let r = find(ta, TA_PROGRAM, is_m5, [
             0x1c039, 0x1c9c8, 0x1c031, 0x1c9c0, 0x10111, 0x1c9b0, 0x1c880, 0x10119, 0x1c9b8,
             0x1c950, 0x1c880, 0x1c079, 0x1c9d8, 0x1ca30, 0x16c39, 0x1c910, 0x1ca10, 0x014a1,
             0x0a349, 0x10209, 0x1c9f0, 0x14320, 0x14318,
         ])?;
+        let (gtp4, gtp5, gtp6, gtp7) = if variant.is_v25g83() {
+            let g = find(ta, TA_PROGRAM, false, [0x1c948, 0x1c888, 0x16c41, 0x1ca40, 0x1c920])?;
+            (g[0], g[1], [g[2], g[3]], g[4])
+        } else {
+            (0, 0, [0, 0], 0)
+        };
         Some(Self {
             tilemap: [r[0], r[1]], heapmeta: [r[2], r[3]], vdm: r[6],
             deflake_stream: [r[4], r[5], r[10]], deflake_aux: [r[7], r[8]], deflake: r[9],
             layermeta: [r[11], r[12]], pm_scratch: [r[13], r[14]], pm_metric: r[15],
             ids: [r[16], r[17], r[18]], key: [r[19], r[20], r[21]], ta_status: r[22],
+            gtp4, gtp5, gtp6, gtp7,
         })
     }
 }
 
 impl FragOffsets {
-    fn discover(fs: &[u8], is_m5: bool) -> Option<Self> {
+    fn discover(fs: &[u8], is_m5: bool, g17p_regs: bool) -> Option<Self> {
         let [main, store, resume, load] = FRAGMENT_PROGRAMS;
         let m = find(fs, main, is_m5, [
             0x15381, 0x15371, 0x16098, 0x15301, 0x15309, 0x15311, 0x16429, 0x16060, 0x16461,
@@ -235,18 +275,19 @@ impl FragOffsets {
         let s = find(fs, store, is_m5, [0x15381])?;
         let r = find(fs, resume, is_m5, [0x15381, 0x15371, 0x15309])?;
         let l = find(fs, load, is_m5, [0x15371, 0x15309])?;
-        let (store_pipeline_2, aux_control, scissor, dbias, sp2, rp2, lp2) = if is_m5 {
-            let [sp, aux] = find(fs, main, true, [0x153b9, 0x0a741])?;
-            (
-                sp, aux, 0, 0,
-                find(fs, store, true, [0x153b9])?[0],
-                find(fs, resume, true, [0x153b9])?[0],
-                find(fs, load, true, [0x153b9])?[0],
-            )
-        } else {
-            let [sc, db] = find(fs, main, false, [0x15109, 0x15101])?;
-            (0, 0, sc, db, 0, 0, 0)
-        };
+        let (store_pipeline_2, aux_control, scissor, dbias, sp2, rp2, lp2) =
+            if is_m5 && !g17p_regs {
+                let [sp, aux] = find(fs, main, true, [0x153b9, 0x0a741])?;
+                (
+                    sp, aux, 0, 0,
+                    find(fs, store, true, [0x153b9])?[0],
+                    find(fs, resume, true, [0x153b9])?[0],
+                    find(fs, load, true, [0x153b9])?[0],
+                )
+            } else {
+                let [sc, db] = find(fs, main, is_m5, [0x15109, 0x15101])?;
+                (0, 0, sc, db, 0, 0, 0)
+            };
         Some(Self {
             eot_va: m[0], store_pipeline_2, bg_va: m[1], heapmeta: m[2], scissor, dbias,
             depth_clear: m[3], stencil_clear: m[4], occlusion: m[5], tilemap: m[6],
@@ -279,15 +320,17 @@ fn put64_all(out: &mut [u8], offs: &[u16], value: u64) {
 }
 
 /// Write per-render fields of `a` into a pair's commands with stores only (WC-safe).
+#[inline(never)]
 fn patch_pair(
-    is_m5: bool,
+    variant: Variant,
     ta_off: &TaOffsets,
     fs_off: &FragOffsets,
     ta: &mut [u8],
     fs: &mut [u8; FRAGMENT_BYTES],
     a: &SksmRenderArgs<'_>,
 ) {
-    let v = cmd::SksmRenderDynamic::new(a, is_m5);
+    let (is_m5, is_v26b123) = (variant.is_m5(), variant.is_v25g83());
+    let v = cmd::SksmRenderDynamic::new(a, is_m5, is_v26b123);
     let p = a.pkt;
     let at = usize::from;
 
@@ -304,6 +347,12 @@ fn patch_pair(
     put64_all(ta, &ta_off.deflake_aux, v.deflake_aux);
     put64(ta, at(ta_off.deflake), v.deflake);
     put64(ta, at(ta_off.vdm), v.vdm);
+    if is_v26b123 {
+        put64(ta, at(ta_off.gtp4), cmd::compact_va(a.gtp_va[4]));
+        put64(ta, at(ta_off.gtp5), cmd::compact_va(a.gtp_va[5]));
+        put64_all(ta, &ta_off.gtp6, cmd::compact_va(a.gtp_va[6]) & !127);
+        put64(ta, at(ta_off.gtp7), cmd::compact_va(a.gtp_va[7]));
+    }
     put64_all(ta, &ta_off.layermeta, v.ta_layermeta);
     put64_all(ta, &ta_off.pm_scratch, a.pm_scratch);
     put64(ta, at(ta_off.pm_metric), a.pm_metric);
@@ -311,7 +360,7 @@ fn patch_pair(
     put64_all(ta, &ta_off.key, v.key);
     put64(ta, at(ta_off.ta_status), a.ta_status_va | 1);
     put32(ta, 0x7a0, a.stamp_val);
-    put32(ta, 0x7a4, u32::from(a.fragment_busy));
+    put32(ta, 0x7a4, u32::from(!is_v26b123 && a.fragment_busy));
     put64(ta, 0x7a8, a.fs_kick_ts & 0x00ff_ffff_ffff);
     ta[0x7b0] = a.pass_seq;
     ta[0x7b1] = a.pass_seq;
@@ -339,10 +388,11 @@ fn patch_pair(
         put32(ta, 0x8d6, a.ordinal as u32);
     }
     put64(ta, 0x8fe, a.timestamp_va);
+    let tail_shift = if a.j813 { 6 } else { 0 };
     if is_m5 {
         put64(ta, 0x906, a.timestamp_va + 8);
-        put64(ta, 0x937, v.tail_descriptor);
-        put64(ta, 0x93f, a.ta_usage_fw_va);
+        put64(ta, 0x937 + tail_shift, v.tail_descriptor);
+        put64(ta, 0x93f + tail_shift, a.ta_usage_fw_va);
     } else {
         let (b0, b1) = if a.ordinal == 0 { (0xd0, 0x91) } else { (0, 0) };
         ta[0x93e] = b0;
@@ -359,13 +409,15 @@ fn patch_pair(
         put64(fs, base + PROGRAM_AREA, a.fs_desc_low_va + base as u64);
     }
     put64(fs, at(fs_off.eot_va), v.eot_va);
-    if is_m5 {
+    if fs_off.store_pipeline_2 != 0 {
         put64(fs, at(fs_off.store_pipeline_2), v.eot_va);
     }
     put64(fs, at(fs_off.bg_va), v.bg_va);
     put64(fs, at(fs_off.heapmeta), a.heapmeta_va);
-    if !is_m5 {
+    if fs_off.scissor != 0 {
         put64(fs, at(fs_off.scissor), p.isp_scissor_base);
+    }
+    if fs_off.dbias != 0 {
         put64(fs, at(fs_off.dbias), p.isp_dbias_base);
     }
     put64(fs, at(fs_off.depth_clear), u64::from(p.depth_clear_value));
@@ -376,8 +428,8 @@ fn patch_pair(
     put64_all(fs, &fs_off.aux_fb, a.aux_fb_va);
     put64_all(fs, &fs_off.ids, a.fs_ids);
     put64(fs, at(fs_off.pm_scratch), a.pm_scratch);
-    if is_m5 {
-        put64(fs, at(fs_off.aux_control), a.fs_aux_control);
+    if fs_off.aux_control != 0 {
+        put64(fs, at(fs_off.aux_control), if a.j813 { 0 } else { a.fs_aux_control });
     }
     put64_all(fs, &fs_off.key, v.key);
     put64(fs, at(fs_off.frag_status), a.fs_status_va | 1);
@@ -388,9 +440,13 @@ fn patch_pair(
     put64(fs, at(po.resume_stencil), v.stencil_word);
     put64(fs, at(po.load_bg_va), v.pbg_va);
     put64(fs, at(po.load_stencil), v.stencil_word);
-    if is_m5 {
+    if po.store_pipeline_2 != 0 {
         put64(fs, at(po.store_pipeline_2), v.peot_va);
+    }
+    if po.resume_pipeline_2 != 0 {
         put64(fs, at(po.resume_pipeline_2), v.peot_va);
+    }
+    if po.load_pipeline_2 != 0 {
         put64(fs, at(po.load_pipeline_2), v.eot_va);
     }
     put64(fs, 0x1d20, p.isp_dbias_base);
@@ -410,13 +466,15 @@ fn patch_pair(
     if is_m5 {
         put32(fs, 0x2158, a.render_channel);
         put32(fs, 0x215c, 0);
+    } else if is_v26b123 {
+        put32(fs, 0x215c, u32::from(a.ordinal == 0));
     }
     put64(fs, 0x2160, v.fs_completion);
     put64(fs, 0x2168, a.fs_ids & 0xffff_ffff);
     if is_m5 {
         put64(fs, 0x2198, a.timestamp_va + 16);
         put64(fs, 0x21a0, a.timestamp_va + 24);
-        put64(fs, 0x21d9, a.fs_usage_fw_va);
+        put64(fs, 0x21d9 + tail_shift, a.fs_usage_fw_va);
     } else {
         put32(fs, 0x2170, a.ordinal as u32);
         put64(fs, 0x2198, a.timestamp_va);
@@ -439,7 +497,7 @@ struct TemplateEntry {
 }
 
 pub(crate) struct TemplateSlot {
-    is_m5: bool,
+    variant: Variant,
     next_generation: u64,
     use_clock: u64,
     last_hit: usize,
@@ -456,16 +514,21 @@ pub(crate) struct TemplateSlot {
 impl TemplateSlot {
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new() -> Result<KVBox<Self>> {
-        Self::new_for(true)
+        Self::new_for_variant(Variant::M5)
     }
 
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new_for(is_m5: bool) -> Result<KVBox<Self>> {
+        Self::new_for_variant(if is_m5 { Variant::M5 } else { Variant::G17p })
+    }
+
+    pub(crate) fn new_for_variant(variant: Variant) -> Result<KVBox<Self>> {
         let t = KVBox::<Self>::new_uninit(GFP_KERNEL)?;
         let p = t.as_ptr().cast_mut();
-        // SAFETY: all fields except `entries` are valid zeroed; `is_m5`/`entries` written next.
+        // SAFETY: all fields except `variant`/`entries` are valid zeroed; both written next.
         unsafe {
             core::ptr::write_bytes(p, 0, 1);
-            core::ptr::addr_of_mut!((*p).is_m5).write(is_m5);
+            core::ptr::addr_of_mut!((*p).variant).write(variant);
             core::ptr::addr_of_mut!((*p).entries).write([const { None }; TEMPLATE_CACHE_ENTRIES]);
             Ok(t.assume_init())
         }
@@ -473,7 +536,7 @@ impl TemplateSlot {
 
     #[inline]
     fn ta_len(&self) -> usize {
-        if self.is_m5 { TA_BYTES } else { G17P_TA_BYTES }
+        if self.variant.is_m5() { TA_BYTES } else { G17P_TA_BYTES }
     }
 
     pub(crate) fn forget_slots(&mut self) {
@@ -527,11 +590,12 @@ impl TemplateSlot {
         *counter
     }
 
+    #[inline(never)]
     fn capture(&mut self, slot: usize, key: Key, tag: u64, slots: (KickSlots, KickSlots)) -> Path {
         let Some(v) = self.victim() else { return Path::Full };
         let ta_len = self.ta_len();
-        let offsets = TaOffsets::discover(&self.work_ta[..ta_len], self.is_m5)
-            .zip(FragOffsets::discover(&self.work_fs, self.is_m5));
+        let offsets = TaOffsets::discover(&self.work_ta[..ta_len], self.variant)
+            .zip(FragOffsets::discover(&self.work_fs, self.variant.is_m5(), key.g17p_regs));
         let (Some((ta_off, fs_off)), Some(e)) = (offsets, self.entries[v].as_deref_mut()) else {
             self.clear(v);
             return Path::Unmapped;
@@ -552,15 +616,26 @@ impl TemplateSlot {
         Path::Full
     }
 
+    #[inline(never)]
     fn encode_full(&mut self, a: &SksmRenderArgs<'_>) -> (KickSlots, KickSlots) {
-        if self.is_m5 {
-            cmd::encode_sksm_render_m5(&mut self.work_ta[..TA_BYTES], &mut self.work_fs, a)
-        } else {
-            cmd::encode_sksm_render_g17p(&mut self.work_ta[..G17P_TA_BYTES], &mut self.work_fs, a)
+        match self.variant {
+            Variant::M5 => {
+                cmd::encode_sksm_render_m5(&mut self.work_ta[..TA_BYTES], &mut self.work_fs, a)
+            }
+            Variant::G17p => {
+                cmd::encode_sksm_render_g17p(&mut self.work_ta[..G17P_TA_BYTES], &mut self.work_fs, a)
+            }
+            Variant::V25g83 { ta_mode_1 } => cmd::encode_sksm_render_v25g83_with(
+                &mut self.work_ta[..G17P_TA_BYTES],
+                &mut self.work_fs,
+                a,
+                ta_mode_1,
+            ),
         }
     }
 }
 
+#[inline(never)]
 pub(crate) fn encode(
     ta: &mut [u8; TA_BYTES],
     fs: &mut [u8; FRAGMENT_BYTES],
@@ -571,6 +646,7 @@ pub(crate) fn encode(
     encode_slice(&mut ta[..], fs, slot, a, tpl)
 }
 
+#[inline(never)]
 pub(crate) fn encode_g17p(
     ta: &mut [u8; G17P_TA_BYTES],
     fs: &mut [u8; FRAGMENT_BYTES],
@@ -588,8 +664,8 @@ fn encode_slice(
     a: &SksmRenderArgs<'_>,
     tpl: &mut TemplateSlot,
 ) -> ((KickSlots, KickSlots), Path) {
-    let (ta_len, is_m5) = (tpl.ta_len(), tpl.is_m5);
-    let key = Key::new(a);
+    let (ta_len, variant) = (tpl.ta_len(), tpl.variant);
+    let key = Key::new(a, variant);
     let tag = key.tag();
     let Some((i, slot)) = tpl.lookup(tag, &key).zip((slot < RING_SLOTS_MAX).then_some(slot)) else {
         let out = tpl.encode_full(a);
@@ -609,11 +685,11 @@ fn encode_slice(
     e.last_used = now;
     match e.state {
         State::Admitted if tpl.slot_gen[slot] == e.generation => {
-            patch_pair(is_m5, &e.ta_off, &e.fs_off, &mut ta[..ta_len], fs, a);
+            patch_pair(variant, &e.ta_off, &e.fs_off, &mut ta[..ta_len], fs, a);
             (e.slots, Path::Patched)
         }
         State::Admitted => {
-            patch_pair(is_m5, &e.ta_off, &e.fs_off, &mut e.ta[..ta_len], &mut e.fs, a);
+            patch_pair(variant, &e.ta_off, &e.fs_off, &mut e.ta[..ta_len], &mut e.fs, a);
             ta[..ta_len].copy_from_slice(&e.ta[..ta_len]);
             fs.copy_from_slice(&e.fs);
             tpl.slot_gen[slot] = e.generation;
@@ -624,7 +700,7 @@ fn encode_slice(
             tpl.verify_fs.copy_from_slice(&e.fs);
             let (ta_off, fs_off, generation, seen) = (e.ta_off, e.fs_off, e.generation, e.slots);
             patch_pair(
-                is_m5, &ta_off, &fs_off, &mut tpl.verify_ta[..ta_len], &mut tpl.verify_fs, a,
+                variant, &ta_off, &fs_off, &mut tpl.verify_ta[..ta_len], &mut tpl.verify_fs, a,
             );
             let out = tpl.encode_full(a);
             ta[..ta_len].copy_from_slice(&tpl.work_ta[..ta_len]);
@@ -650,5 +726,279 @@ fn encode_slice(
             tpl.slot_gen[slot] = 0;
             (out, Path::Full)
         }
+    }
+}
+
+#[kernel::macros::kunit_tests(aurora_template)]
+mod tests {
+    use super::*;
+    use crate::resources::RENDER_DEFAULT_STAGES;
+    use crate::rt::StageRay;
+
+    fn alloc_buf(len: usize, fill: u8) -> Result<KVec<u8>> {
+        let mut v = KVec::new();
+        v.resize(len, fill, GFP_KERNEL)?;
+        Ok(v)
+    }
+
+    fn base_pkt() -> uapi::drm_aurora_pkt_render {
+        let mut p = uapi::drm_aurora_pkt_render {
+            vdm_ctrl_stream_base: 0x5a_fd00_0000,
+            isp_scissor_base: 0x5a_fe00_0000,
+            isp_dbias_base: 0x5a_fe10_0000,
+            isp_oclqry_base: 0x5a_fe20_0000,
+            depth_clear_value: 0x3f80_0000,
+            isp_bgobjvals: 0x1234_5678,
+            width_px: 1920,
+            height_px: 1080,
+            layers: 1,
+            samples: 1,
+            sample_size_bytes: 4,
+            utile_width_px: 32,
+            utile_height_px: 32,
+            sampler_heap: 0x5a_ff00_0000,
+            sampler_count: 4,
+            ..Default::default()
+        };
+        p.bg.usc_offset = 0x100;
+        p.eot.usc_offset = 0x200;
+        p.partial_bg.usc_offset = 0x300;
+        p.partial_eot.usc_offset = 0x400;
+        p
+    }
+
+    fn base_args<'a>(pkt: &'a uapi::drm_aurora_pkt_render, num_clusters: u32) -> SksmRenderArgs<'a> {
+        SksmRenderArgs {
+            pkt,
+            usc_exec_base: 0x10_0000_0000,
+            context_id: 3,
+            context_generation: 2,
+            pb_slot: 2,
+            cluster_affinity: 0,
+            fl_slot: 129,
+            fl_ctrl_va: 0x70_0001_0000,
+            kick_record_va: 0x70_0002_0000,
+            pb_va: 0x70_0010_0000,
+            scene_va: 0x70_0020_0000,
+            scene_end_va: 0x70_0030_0000,
+            pm_scratch: 0x70_0040_0000,
+            pm_metric: 0x70_0041_0000,
+            tilemap_va: 0x70_0050_0000,
+            layermeta_va: 0x70_0060_0000,
+            heapmeta_va: 0x70_0070_0000,
+            tpc_va: 0x70_0100_0000,
+            tpc_size: 0x0008_0000,
+            gtp_va: [
+                0x70_0100_0000,
+                0x70_0108_0000,
+                0x70_0110_0000,
+                0x70_0118_0000,
+                0x70_0200_0000,
+                0x70_0200_4000,
+                0x70_0200_8040,
+                0x70_0200_c000,
+            ],
+            deflake_va: 0x70_0300_0000,
+            ta_status_va: 0x70_0400_0000,
+            fs_status_va: 0x70_0400_1000,
+            fs_status_fw_va: 0x70_0400_2000,
+            aux_fb_va: 0x70_0400_4000,
+            ta_usage_fw_va: 0x70_0400_8000,
+            fs_usage_fw_va: 0x70_0400_c000,
+            timestamp_va: 0x70_0401_0000,
+            ta_qid: 4,
+            render_channel: 0,
+            fs_qid: 5,
+            ta_desc_low_va: 0x70_0500_0000,
+            fs_desc_low_va: 0x70_0500_4000,
+            ta_stamp_va: 0x70_0600_0000,
+            ta_aux_stamp_va: 0x70_0600_0008,
+            fs_stamp_va: 0x70_0600_1000,
+            fs_aux_stamp_va: 0x70_0600_1008,
+            ordinal: 0,
+            ta_kick_ts: 0x100,
+            fs_kick_ts: 0x100,
+            pass_seq: 0,
+            stamp_val: 1,
+            sgx_2104: 0x11,
+            sgx_210c: 0x22,
+            num_clusters,
+            fragment_busy: false,
+            fs_aux_control: 0,
+            ta_notify: true,
+            work_state_word: 0x40,
+            ta_ids: 0x5_0000_0001,
+            fs_ids: 0x5_0000_0002,
+            stages: RENDER_DEFAULT_STAGES,
+            g17d: false,
+            j813: false,
+            g17p_regs: false,
+            mesh_class: 0,
+            mesh_storage: 0,
+            ray: [StageRay::default(); 2],
+        }
+    }
+
+    #[inline(never)]
+    fn check_v25g83_case(num_clusters: u32, ta_mode_1: bool) -> Result {
+        let mut tpl = TemplateSlot::new_for_variant(Variant::V25g83 { ta_mode_1 })?;
+        let mut s0t = alloc_buf(G17P_TA_BYTES, 0xa5)?;
+        let mut s0f = alloc_buf(FRAGMENT_BYTES, 0x5a)?;
+        let mut s1t = alloc_buf(G17P_TA_BYTES, 0x3c)?;
+        let mut s1f = alloc_buf(FRAGMENT_BYTES, 0xc3)?;
+        let mut s2t = alloc_buf(G17P_TA_BYTES, 0x69)?;
+        let mut s2f = alloc_buf(FRAGMENT_BYTES, 0x96)?;
+        let mut ref_ta = alloc_buf(G17P_TA_BYTES, 0xee)?;
+        let mut ref_fs = alloc_buf(FRAGMENT_BYTES, 0xdd)?;
+
+        let p0 = base_pkt();
+        let mut p1 = uapi::drm_aurora_pkt_render {
+            vdm_ctrl_stream_base: 0x61_0000_0000,
+            isp_scissor_base: 0x61_0010_0000,
+            isp_dbias_base: 0x61_0020_0000,
+            isp_oclqry_base: 0x61_0030_0000,
+            depth_clear_value: 0x3f00_0000,
+            isp_bgobjvals: 0xdead_beef,
+            sampler_heap: 0x61_0040_0000,
+            sampler_count: 11,
+            ..p0
+        };
+        p1.bg.usc_offset = 0x500;
+        p1.eot.usc_offset = 0x600;
+        p1.partial_bg.usc_offset = 0x700;
+        p1.partial_eot.usc_offset = 0x800;
+
+        let a0 = base_args(&p0, num_clusters);
+        let mut a1 = SksmRenderArgs {
+            pkt: &p1,
+            kick_record_va: 0x70_0002_8000,
+            scene_va: 0x70_0020_4000,
+            pm_scratch: 0x70_0040_1000,
+            pm_metric: 0x70_0041_1000,
+            tilemap_va: 0x70_0051_0000,
+            layermeta_va: 0x70_0061_0000,
+            heapmeta_va: 0x70_0071_0000,
+            deflake_va: 0x70_0301_0000,
+            ta_status_va: 0x70_0400_0100,
+            fs_status_va: 0x70_0400_1100,
+            fs_status_fw_va: 0x70_0400_2100,
+            aux_fb_va: 0x70_0400_4100,
+            timestamp_va: 0x70_0401_0100,
+            ta_desc_low_va: 0x70_0500_8000,
+            fs_desc_low_va: 0x70_0500_c000,
+            ordinal: 1,
+            ta_kick_ts: 0x201,
+            fs_kick_ts: 0x202,
+            pass_seq: 1,
+            stamp_val: 2,
+            fragment_busy: true,
+            ta_notify: false,
+            work_state_word: 0x41,
+            ta_ids: 0x6_0000_0003,
+            fs_ids: 0x6_0000_0004,
+            ..a0
+        };
+        // Rotate per-render clustering metadata gtp_va[4..8] for rslot 1 (including low bits on [6]).
+        a1.gtp_va[4] = 0x70_0210_0000;
+        a1.gtp_va[5] = 0x70_0210_4000;
+        a1.gtp_va[6] = 0x70_0210_807f;
+        a1.gtp_va[7] = 0x70_0210_c000;
+
+        let mut a2 = SksmRenderArgs {
+            ordinal: 2,
+            ta_kick_ts: 0x301,
+            fs_kick_ts: 0x302,
+            pass_seq: 2,
+            stamp_val: 3,
+            fragment_busy: false,
+            ta_notify: true,
+            work_state_word: 0x42,
+            ta_ids: 0x7_0000_0005,
+            fs_ids: 0x7_0000_0006,
+            ta_desc_low_va: 0x70_0500_0000,
+            fs_desc_low_va: 0x70_0500_4000,
+            ..a1
+        };
+        a2.gtp_va[4] = 0x70_0220_0000;
+        a2.gtp_va[5] = 0x70_0220_4000;
+        a2.gtp_va[6] = 0x70_0220_8055;
+        a2.gtp_va[7] = 0x70_0220_c000;
+
+        // Re-check ordinal == 0 on a fresh rslot (copy-and-patch path) with fragment_busy == true.
+        let mut a3 = SksmRenderArgs {
+            ordinal: 0,
+            fragment_busy: true,
+            ta_notify: false,
+            pass_seq: 3,
+            stamp_val: 4,
+            ta_desc_low_va: 0x70_0501_0000,
+            fs_desc_low_va: 0x70_0501_4000,
+            ..a0
+        };
+        a3.gtp_va[4] = 0x70_0230_0000;
+        a3.gtp_va[5] = 0x70_0230_4000;
+        a3.gtp_va[6] = 0x70_0230_8020;
+        a3.gtp_va[7] = 0x70_0230_c000;
+
+        let mut run_enc =
+            |tb: &mut [u8], fb: &mut [u8], slot: usize, a: &SksmRenderArgs<'_>|
+             -> Result<((KickSlots, KickSlots), Path)> {
+                let ta: &mut [u8; G17P_TA_BYTES] = tb.try_into().map_err(|_| EINVAL)?;
+                let fs: &mut [u8; FRAGMENT_BYTES] = fb.try_into().map_err(|_| EINVAL)?;
+                Ok(encode_g17p(ta, fs, slot, a, &mut tpl))
+            };
+
+        let (rce0, path0) = run_enc(&mut s0t, &mut s0f, 0, &a0)?;
+        assert_eq!(path0, Path::Full);
+        let exp0 = cmd::encode_sksm_render_v25g83_with(&mut ref_ta, &mut ref_fs, &a0, ta_mode_1);
+        assert_eq!(rce0, exp0);
+        assert_eq!(s0t.as_slice(), ref_ta.as_slice());
+        assert_eq!(s0f.as_slice(), ref_fs.as_slice());
+
+        let (rce1, path1) = run_enc(&mut s1t, &mut s1f, 1, &a1)?;
+        assert_eq!(path1, Path::Verified);
+        let exp1 = cmd::encode_sksm_render_v25g83_with(&mut ref_ta, &mut ref_fs, &a1, ta_mode_1);
+        assert_eq!(rce1, exp1);
+        assert_eq!(s1t.as_slice(), ref_ta.as_slice());
+        assert_eq!(s1f.as_slice(), ref_fs.as_slice());
+
+        // Same slot 0 (in-place patch into previously populated slot) with different gtp_va[4..8].
+        let (rce2, path2) = run_enc(&mut s0t, &mut s0f, 0, &a2)?;
+        assert_eq!(path2, Path::Patched);
+        let exp2 = cmd::encode_sksm_render_v25g83_with(&mut ref_ta, &mut ref_fs, &a2, ta_mode_1);
+        assert_eq!(rce2, exp2);
+        assert_eq!(s0t.as_slice(), ref_ta.as_slice());
+        assert_eq!(s0f.as_slice(), ref_fs.as_slice());
+
+        // Cold slot 2 (template copy + patch) with ordinal == 0 and fragment_busy == true.
+        let (rce3, path3) = run_enc(&mut s2t, &mut s2f, 2, &a3)?;
+        assert_eq!(path3, Path::Patched);
+        let exp3 = cmd::encode_sksm_render_v25g83_with(&mut ref_ta, &mut ref_fs, &a3, ta_mode_1);
+        assert_eq!(rce3, exp3);
+        assert_eq!(s2t.as_slice(), ref_ta.as_slice());
+        assert_eq!(s2f.as_slice(), ref_fs.as_slice());
+        // Verify V25G83-specific tail words: ta[0x7a4] stays 0 even when fragment_busy is true,
+        // and fs[0x215c] tracks ordinal == 0 (0 for a2, 1 for a3).
+        assert_eq!(u32::from_le_bytes(s2t[0x7a4..0x7a8].try_into().map_err(|_| EINVAL)?), 0);
+        assert_eq!(u32::from_le_bytes(s0f[0x215c..0x2160].try_into().map_err(|_| EINVAL)?), 0);
+        assert_eq!(u32::from_le_bytes(s2f[0x215c..0x2160].try_into().map_err(|_| EINVAL)?), 1);
+
+        // Changing keyed gtp_va[1] must miss the cache rather than silently patching.
+        let mut a4 = a2;
+        a4.gtp_va[1] = 0x70_0199_0000;
+        let (rce4, path4) = run_enc(&mut s0t, &mut s0f, 0, &a4)?;
+        assert_eq!(path4, Path::Full);
+        let exp4 = cmd::encode_sksm_render_v25g83_with(&mut ref_ta, &mut ref_fs, &a4, ta_mode_1);
+        assert_eq!(rce4, exp4);
+        assert_eq!(s0t.as_slice(), ref_ta.as_slice());
+        assert_eq!(s0f.as_slice(), ref_fs.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn v25g83_t6041_template_verifies_and_patches() -> Result {
+        check_v25g83_case(4, false)?;
+        check_v25g83_case(4, true)?;
+        check_v25g83_case(2, false)
     }
 }

@@ -350,10 +350,13 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 			timeout);
 	}
 	if (ps->strict_state) {
-		dev_info(ps->dev, "GFX target=%#x written=%#x actual=%#x error=%d\n",
-			 pstate, reg, cur, ret);
-		if (ret)
+		if (ret) {
+			dev_err(ps->dev, "GFX target=%#x written=%#x actual=%#x error=%d\n",
+				pstate, reg, cur, ret);
 			return ret;
+		}
+		dev_dbg(ps->dev, "GFX target=%#x written=%#x actual=%#x error=%d\n",
+			pstate, reg, cur, ret);
 	}
 
 	/*
@@ -2294,7 +2297,11 @@ static struct platform_driver apple_pmgr_ps_driver = {
 MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");
 MODULE_DESCRIPTION("PMGR power state driver for Apple SoCs");
 
-builtin_platform_driver(apple_pmgr_ps_driver);
+static int __init apple_pmgr_ps_driver_init(void)
+{
+	return platform_driver_register(&apple_pmgr_ps_driver);
+}
+subsys_initcall_sync(apple_pmgr_ps_driver_init);
 
 #if IS_ENABLED(CONFIG_APPLE_PMGR_PWRSTATE_KUNIT_TEST)
 #include "pmgr-pwrstate-test.c"

@@ -209,6 +209,7 @@ struct apple_pmgr_misc {
 	u32 idle_disp_pstate;			/* validated DT disp floor, 0 = disabled */
 	unsigned int holds;			/* protected by lock */
 	bool sleeping;				/* protected by lock */
+	bool gpu_sleeping;			/* protected by lock; .suspend..resume */
 	bool single_step;
 	bool tiered_scaling;
 	u32 light_fabric;
@@ -216,6 +217,7 @@ struct apple_pmgr_misc {
 	bool voters_ok;
 	bool pmp_owned; /* PMP is described: no governor, holds don't raise */
 	bool pmp_sleep; /* PMP runs: this sleep leaves DCS to it (see prepare) */
+	bool pmp_fabric_lowered; /* suspend_noirq lowered fabric under PMP */
 	u32 pmp_fabric; /* PMP's desired fabric p-state, saved across suspend */
 	struct icc_provider dcs_provider;
 	struct icc_onecell_data *dcs_data;
@@ -251,6 +253,7 @@ static struct {
 	u64 busy_ns;
 	bool sleeping;
 	struct apple_pmgr_misc *wake;
+	struct apple_pmgr_misc *owner;
 } apple_pmgr_gpu = {
 	.lock = __SPIN_LOCK_UNLOCKED(apple_pmgr_gpu.lock),
 };
@@ -1130,6 +1133,19 @@ static void apple_pmgr_gpu_sleep_set(struct apple_pmgr_misc *wake, bool sleeping
 	spin_lock_irqsave(&apple_pmgr_gpu.lock, flags);
 	apple_pmgr_gpu.sleeping = sleeping;
 	apple_pmgr_gpu.wake = wake;
+	if (wake)
+		apple_pmgr_gpu.owner = wake;
+	spin_unlock_irqrestore(&apple_pmgr_gpu.lock, flags);
+}
+
+static void apple_pmgr_gpu_owner_clear(void)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&apple_pmgr_gpu.lock, flags);
+	apple_pmgr_gpu.sleeping = false;
+	apple_pmgr_gpu.wake = NULL;
+	apple_pmgr_gpu.owner = NULL;
 	spin_unlock_irqrestore(&apple_pmgr_gpu.lock, flags);
 }
 
@@ -1277,7 +1293,7 @@ static int apple_pmgr_gpu_confirm_rails(void)
 	if (!misc)
 		return 0;
 	guard(mutex)(&misc->lock);
-	if (misc->sleeping)
+	if (misc->gpu_sleeping)
 		return -EAGAIN;
 	if (!misc->tiered_scaling) {
 		ret = apple_pmgr_raise_fabric(misc);
@@ -1290,7 +1306,7 @@ int apple_pmgr_gpu_busy_get(void)
 {
 	unsigned long flags;
 	u64 now = ktime_get_ns();
-	struct apple_pmgr_misc *wake;
+	struct apple_pmgr_misc *wake, *owner;
 	bool confirm_rails;
 	int ret;
 
@@ -1300,7 +1316,8 @@ int apple_pmgr_gpu_busy_get(void)
 		return -EAGAIN;
 	}
 	wake = apple_pmgr_gpu.wake;
-	confirm_rails = wake && (!wake->tiered_scaling || wake->devices[DEV_DISP].base);
+	owner = apple_pmgr_gpu.owner;
+	confirm_rails = owner && (!owner->tiered_scaling || owner->devices[DEV_DISP].base);
 	if (apple_pmgr_gpu.busy_count++ == 0) {
 		apple_pmgr_gpu.busy_since_ns = now;
 		if (wake && (READ_ONCE(idle_fabric_pstate) || wake->idle_dcs_pstate) &&
@@ -1886,10 +1903,16 @@ static int __maybe_unused apple_pmgr_misc_prepare(struct device *dev)
 			return -EIO;
 		if (misc->devices[DEV_FABRIC].base) {
 			misc->sleeping = true;
-			apple_pmgr_gpu_sleep_set(NULL, true);
+			/*
+			 * Park governor wakeups now, but leave GPU busy admission
+			 * open until .suspend so GPU drivers draining in-flight
+			 * work in .prepare never race dpm_list order.
+			 */
+			apple_pmgr_gpu_sleep_set(NULL, false);
 		}
 	}
 	misc->pmp_sleep = misc->pmp_owned && apple_pmgr_pmp_running();
+	misc->pmp_fabric_lowered = false;
 	if (misc->pmp_owned && !misc->pmp_sleep)
 		dev_warn_once(dev, "PMP is described but not running: sleeping without it\n");
 	if (!misc->devices[DEV_FABRIC].base)
@@ -1909,6 +1932,30 @@ static int __maybe_unused apple_pmgr_misc_prepare(struct device *dev)
 	return 0;
 }
 
+static int __maybe_unused apple_pmgr_misc_suspend(struct device *dev)
+{
+	struct apple_pmgr_misc *misc = dev_get_drvdata(dev);
+
+	if (!misc->devices[DEV_FABRIC].base)
+		return 0;
+	guard(mutex)(&misc->lock);
+	misc->gpu_sleeping = true;
+	apple_pmgr_gpu_sleep_set(NULL, true);
+	return 0;
+}
+
+static int __maybe_unused apple_pmgr_misc_resume(struct device *dev)
+{
+	struct apple_pmgr_misc *misc = dev_get_drvdata(dev);
+
+	if (!misc->devices[DEV_FABRIC].base)
+		return 0;
+	guard(mutex)(&misc->lock);
+	misc->gpu_sleeping = false;
+	apple_pmgr_gpu_sleep_set(NULL, false);
+	return 0;
+}
+
 static void __maybe_unused apple_pmgr_misc_complete(struct device *dev)
 {
 	struct apple_pmgr_misc *misc = dev_get_drvdata(dev);
@@ -1917,6 +1964,7 @@ static void __maybe_unused apple_pmgr_misc_complete(struct device *dev)
 		return;
 	scoped_guard(mutex, &misc->lock) {
 		misc->sleeping = false;
+		misc->gpu_sleeping = false;
 		misc->gov_primed = false;
 		if (misc->tiered_scaling && !misc->pmp_owned)
 			apple_pmgr_gov_force_tier(&misc->gov, APPLE_PMGR_TIER_FULL,
@@ -1964,12 +2012,19 @@ static int apple_pmgr_misc_suspend_noirq_target(struct apple_pmgr_misc *misc,
 		 * fabric alone is safe and saves ~0.35 W in s2idle on t6000.
 		 * Keep PMP's choice to hand back on resume.
 		 */
-		void __iomem *base = misc->devices[DEV_FABRIC].base;
+		struct apple_pmgr_sys_device *fab = &misc->devices[DEV_FABRIC];
 
-		if (base) {
+		misc->pmp_fabric_lowered = false;
+		if (fab->base && fab->suspend_state != fab->active_state) {
+			void __iomem *reg = fab->base + APPLE_CLKGEN_PSTATE;
+			int ret;
+
 			misc->pmp_fabric = FIELD_GET(APPLE_CLKGEN_PSTATE_DESIRED,
-						     readl_relaxed(base + APPLE_CLKGEN_PSTATE));
-			return apple_pmgr_sys_dev_set_pstate(misc, DEV_FABRIC, false);
+						     readl_relaxed(reg));
+			ret = apple_pmgr_sys_dev_set_pstate(misc, DEV_FABRIC, false);
+			if (ret)
+				return ret;
+			misc->pmp_fabric_lowered = true;
 		}
 		return 0;
 	}
@@ -2009,22 +2064,36 @@ static int apple_pmgr_misc_resume_noirq_target(struct apple_pmgr_misc *misc,
 		return 0;
 	}
 	if (misc->pmp_sleep) {
+		bool lowered = misc->pmp_fabric_lowered;
+
+		misc->pmp_fabric_lowered = false;
 		misc->fabric_now = misc->devices[DEV_FABRIC].active_state;
 		misc->dcs_now = misc->devices[DEV_DCS].active_state;
 		misc->disp_now = misc->devices[DEV_DISP].active_state;
-		if (misc->devices[DEV_FABRIC].base) {
+		if (lowered && misc->devices[DEV_FABRIC].base) {
 			void __iomem *reg = misc->devices[DEV_FABRIC].base + APPLE_CLKGEN_PSTATE;
 			u32 val = readl_relaxed(reg);
 
 			/* PMP keeps running: never overwrite a choice it made since. */
 			if (FIELD_GET(APPLE_CLKGEN_PSTATE_DESIRED, val) ==
 			    misc->devices[DEV_FABRIC].suspend_state) {
-				val &= ~APPLE_CLKGEN_PSTATE_DESIRED;
-				val |= FIELD_PREP(APPLE_CLKGEN_PSTATE_DESIRED, misc->pmp_fabric);
-				writel_relaxed(val, reg);
+				if (misc->single_step) {
+					u32 last = 0;
+
+					err = apple_pmgr_step_to(reg, misc->pmp_fabric, 0, &last);
+					if (err)
+						dev_err(misc->dev,
+							"restore fabric ps to %u failed: %d (%#x)\n",
+							misc->pmp_fabric, err, last);
+				} else {
+					val &= ~APPLE_CLKGEN_PSTATE_DESIRED;
+					val |= FIELD_PREP(APPLE_CLKGEN_PSTATE_DESIRED,
+							  misc->pmp_fabric);
+					writel_relaxed(val, reg);
+				}
 			}
 		}
-		return 0;
+		return err;
 	}
 	for (i = 0; i < DEV_MAX; i++) {
 		int ret = apple_pmgr_sys_dev_set_pstate(misc, i, true);
@@ -2209,7 +2278,8 @@ static void apple_pmgr_misc_teardown(void *data)
 		return;
 	scoped_guard(mutex, &misc->lock) {
 		misc->sleeping = true;
-		apple_pmgr_gpu_sleep_set(NULL, false);
+		misc->gpu_sleeping = false;
+		apple_pmgr_gpu_owner_clear();
 	}
 	cancel_delayed_work_sync(&misc->idle_work);
 	cancel_delayed_work_sync(&misc->idle_work_prompt);
@@ -2378,6 +2448,8 @@ MODULE_DEVICE_TABLE(of, apple_pmgr_misc_of_match);
 static const struct dev_pm_ops apple_pmgr_misc_pm_ops = {
 	.prepare = apple_pmgr_misc_prepare,
 	.complete = apple_pmgr_misc_complete,
+	SET_SYSTEM_SLEEP_PM_OPS(apple_pmgr_misc_suspend,
+				apple_pmgr_misc_resume)
 	SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(apple_pmgr_misc_suspend_noirq,
 				      apple_pmgr_misc_resume_noirq)
 };

@@ -600,7 +600,6 @@
 			#address-cells = <0x1>;
 			#size-cells = <0x0>;
 			power-domains = <&ps_i2c4>;
-			status = "disabled";
 		};
 
 		i2c6: i2c@289028000 {

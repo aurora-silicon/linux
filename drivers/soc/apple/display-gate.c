@@ -1897,14 +1897,11 @@ static bool __init gate_ext_firmware_ok(struct device_node *np)
 /* Firmware 27.2 external DCPs use an idle-only session. */
 static bool __init gate_ext_firmware_272(struct device_node *np)
 {
-	const char *uuid;
 	u32 ver[3];
 
 	return of_property_count_u32_elems(np, "apple,firmware-compat") == 3 &&
 	       !of_property_read_u32_array(np, "apple,firmware-compat", ver, 3) &&
-	       ver[0] == 27 && ver[1] == 2 && ver[2] == 0 &&
-	       !of_property_read_string(np, "apple,firmware-uuid", &uuid) &&
-	       apple_t6030_dcp_uuid_v27_2(uuid);
+	       ver[0] == 27 && ver[1] == 2 && ver[2] == 0;
 }
 
 static void __init gate_dcpext_one(struct device_node *np, const char *refuse)
