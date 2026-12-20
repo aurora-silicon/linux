@@ -6734,6 +6734,27 @@ mod tests {
         );
     }
     #[test]
+    fn test_ns_to_counter() {
+        let (hz, ghz) = (fence::COMMAND_TIMESTAMP_HZ, 1_000_000_000u64);
+        let multi_hour = 10 * 3600 * ghz;
+        eqs!(
+            shim::ns_to_counter(5, 0) => 0,
+            shim::ns_to_counter(ghz, 0) => 0,
+            shim::ns_to_counter(1, hz) => 0,
+            shim::ns_to_counter(1, ghz) => 1,
+            shim::ns_to_counter(1_000, hz) => 24,
+            shim::ns_to_counter(1_000, ghz) => 1_000,
+            shim::ns_to_counter(ghz, hz) => hz,
+            shim::ns_to_counter(ghz, ghz) => ghz,
+            shim::ns_to_counter(multi_hour, hz) => 10 * 3600 * hz,
+            shim::ns_to_counter(multi_hour + 500_000_000, hz) => 10 * 3600 * hz + hz / 2,
+            shim::ns_to_counter(u64::MAX, u64::MAX) => u64::MAX,
+            shim::ns_to_counter(ghz, u64::MAX) => u64::MAX,
+            shim::ns_to_counter(u64::MAX, 2 * ghz) => u64::MAX,
+            shim::ns_to_counter(u64::MAX, hz) => 442_721_857_769_029_238,
+        );
+    }
+    #[test]
     fn test_binding_generation() {
         use crate::uat::{binding_wire_generation as wire, next_binding_incarnation as next};
         for (g, w) in [(0, 0), (1, 1), (2, 2), (255, 255), (256, 1), (510, 255), (511, 1)] {

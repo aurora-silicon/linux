@@ -920,14 +920,16 @@ impl ClassicComputeTemplate {
                 cmd::encode_classic_compute(&mut self.verify_w, Some(&mut self.verify_s), p);
                 let ok = w[..CL_COMP_WORK_BYTES] == self.verify_w[..]
                     && s[..CL_COMP_SEQ_BYTES] == self.verify_s[..];
-                clean_w(0, CL_COMP_WORK_BYTES);
-                clean_s(0, CL_COMP_SEQ_BYTES);
                 if ok {
                     self.states[slot] = State::Admitted;
+                    clean_w(0, CL_COMP_WORK_BYTES);
+                    clean_s(0, CL_COMP_SEQ_BYTES);
                     Path::Verified
                 } else {
                     w[..CL_COMP_WORK_BYTES].copy_from_slice(&self.verify_w);
                     s[..CL_COMP_SEQ_BYTES].copy_from_slice(&self.verify_s);
+                    clean_w(0, CL_COMP_WORK_BYTES);
+                    clean_s(0, CL_COMP_SEQ_BYTES);
                     self.states[slot] = State::Rejected;
                     Path::Mismatch
                 }
@@ -1316,12 +1318,12 @@ impl ClassicRenderTemplate {
                     && ta_s[..CL_R_TA_SEQ_BYTES] == self.verify_ta_s[..]
                     && fs_w[..CL_R_FS_WORK_BYTES] == self.verify_fs_w[..]
                     && fs_s[..fs_seq_bytes] == self.verify_fs_s[..fs_seq_bytes];
-                clean_ta_w(0, CL_R_TA_WORK_BYTES);
-                clean_ta_s(0, CL_R_TA_SEQ_BYTES);
-                clean_fs_w(0, CL_R_FS_WORK_BYTES);
-                clean_fs_s(0, fs_seq_bytes);
                 if ok {
                     self.states[slot] = State::Admitted;
+                    clean_ta_w(0, CL_R_TA_WORK_BYTES);
+                    clean_ta_s(0, CL_R_TA_SEQ_BYTES);
+                    clean_fs_w(0, CL_R_FS_WORK_BYTES);
+                    clean_fs_s(0, fs_seq_bytes);
                     Path::Verified
                 } else {
                     sc[..CL_R_SCENE_BYTES].copy_from_slice(&self.verify_sc);
@@ -1329,6 +1331,10 @@ impl ClassicRenderTemplate {
                     ta_s[..CL_R_TA_SEQ_BYTES].copy_from_slice(&self.verify_ta_s);
                     fs_w[..CL_R_FS_WORK_BYTES].copy_from_slice(&self.verify_fs_w);
                     fs_s[..fs_seq_bytes].copy_from_slice(&self.verify_fs_s[..fs_seq_bytes]);
+                    clean_ta_w(0, CL_R_TA_WORK_BYTES);
+                    clean_ta_s(0, CL_R_TA_SEQ_BYTES);
+                    clean_fs_w(0, CL_R_FS_WORK_BYTES);
+                    clean_fs_s(0, fs_seq_bytes);
                     self.states[slot] = State::Rejected;
                     Path::Mismatch
                 }
@@ -2222,6 +2228,253 @@ mod tests {
                 |_, _| {}, |_, _| {}, |_, _| {}, |_, _| {},
             );
             assert_eq!(p3, Path::Full);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn classic_compute_template_cleans_after_pending_mismatch() -> Result {
+        use crate::cmd::ComputeEncodeParams;
+        for is_g15s in [false, true] {
+            let mut tpl = ClassicComputeTemplate::new()?;
+            let mut w = KVBox::new([0u8; CL_COMP_WORK_BYTES], GFP_KERNEL)?;
+            let mut s = KVBox::new([0u8; CL_COMP_SEQ_BYTES], GFP_KERNEL)?;
+            let mut ref_w = KVBox::new([0u8; CL_COMP_WORK_BYTES], GFP_KERNEL)?;
+            let mut ref_s = KVBox::new([0u8; CL_COMP_SEQ_BYTES], GFP_KERNEL)?;
+            let base = ComputeEncodeParams {
+                desc_low_va: 0x70_0800_0000,
+                desc_fw_va: 0xffff_fc20_0000_0000,
+                seq_fw_va: 0xffff_fc20_0000_2000,
+                qinfo_fw_va: 0xffff_fc20_0001_0000,
+                notifier_fw_va: 0xffff_fc20_0002_0000,
+                fw_stamp_va: 0xffff_fc20_0003_0000,
+                stats_fw_va: 0xffff_fc20_0004_0000,
+                descriptor_fw_va: 0xffff_fc20_0005_0000,
+                counter_fw_va: 0xffff_fc20_0006_0000,
+                its_fw_va: 0xffff_fc20_0007_0000,
+                aux_fw_va: 0xffff_fc20_0008_0000,
+                aux_gva: 0x70_0900_0000,
+                context_store_gva: 0x70_0a00_0000,
+                pool_state_gva: 0x70_0b00_0000,
+                page_list_gva: 0x70_0c00_0000,
+                cdm_base_va: 0x10_1000_0000,
+                cdm_end_va: 0x10_1000_1000,
+                sampler_heap_va: 0,
+                sampler_count: 0,
+                usc_exec_base: 0x10_2000_0000,
+                preempt_va: 0x70_0d00_0000,
+                stamp_va: 0xffff_fc20_0009_0000,
+                ts_start_va: 0,
+                ts_end_va: 0,
+                context_id: 3,
+                stamp_val: 0x100,
+                event_slot: 15,
+                uma_slot: 1,
+                compute_index: 1,
+                binding_generation: 7,
+                is_g15s,
+                classic: if is_g15s {
+                    Some(&crate::chip::CLASSIC_LAYOUT_G15S)
+                } else {
+                    Some(&crate::chip::CLASSIC_LAYOUT_G16G)
+                },
+                ray: crate::rt::ComputeRay::default(),
+            };
+            assert_eq!(tpl.encode(0, &mut *w, &mut *s, &base, |_, _| {}, |_, _| {}), Path::Full);
+
+            let p1 = ComputeEncodeParams { stamp_val: 0x200, compute_index: 2, ..base };
+            cmd::encode_classic_compute(&mut *ref_w, Some(&mut *ref_s), &p1);
+            // Corrupt unpatched bytes so State::Pending detects a mismatch and restores verify_*.
+            w[0] ^= 0xff;
+            s[0] ^= 0xff;
+            let w_ptr = w.as_ptr();
+            let s_ptr = s.as_ptr();
+            let mut w_clean_saw_fallback = false;
+            let mut s_clean_saw_fallback = false;
+            let path = tpl.encode(
+                0, &mut *w, &mut *s, &p1,
+                |off, len| {
+                    assert_eq!((off, len), (0, CL_COMP_WORK_BYTES));
+                    // SAFETY: `encode` does not mutate `w` while invoking `clean_w`.
+                    let snap = unsafe { core::slice::from_raw_parts(w_ptr, CL_COMP_WORK_BYTES) };
+                    assert_eq!(snap, ref_w.as_slice());
+                    w_clean_saw_fallback = true;
+                },
+                |off, len| {
+                    assert_eq!((off, len), (0, CL_COMP_SEQ_BYTES));
+                    // SAFETY: `encode` does not mutate `s` while invoking `clean_s`.
+                    let snap = unsafe { core::slice::from_raw_parts(s_ptr, CL_COMP_SEQ_BYTES) };
+                    assert_eq!(snap, ref_s.as_slice());
+                    s_clean_saw_fallback = true;
+                },
+            );
+            assert_eq!(path, Path::Mismatch);
+            assert!(w_clean_saw_fallback);
+            assert!(s_clean_saw_fallback);
+            assert_eq!(tpl.encode(0, &mut *w, &mut *s, &p1, |_, _| {}, |_, _| {}), Path::Full);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn classic_render_template_cleans_after_pending_mismatch() -> Result {
+        for is_g15s in [false, true] {
+            let mut tpl = ClassicRenderTemplate::new()?;
+            let mut sc = KVBox::new([0u8; CL_R_SCENE_BYTES], GFP_KERNEL)?;
+            let mut ta_w = KVBox::new([0u8; CL_R_TA_WORK_BYTES], GFP_KERNEL)?;
+            let mut ta_s = KVBox::new([0u8; CL_R_TA_SEQ_BYTES], GFP_KERNEL)?;
+            let mut fs_w = KVBox::new([0u8; CL_R_FS_WORK_BYTES], GFP_KERNEL)?;
+            let mut fs_s = KVBox::new([0u8; CL_R_FS_SEQ_BYTES], GFP_KERNEL)?;
+            let mut ref_sc = KVBox::new([0u8; CL_R_SCENE_BYTES], GFP_KERNEL)?;
+            let mut ref_ta_w = KVBox::new([0u8; CL_R_TA_WORK_BYTES], GFP_KERNEL)?;
+            let mut ref_ta_s = KVBox::new([0u8; CL_R_TA_SEQ_BYTES], GFP_KERNEL)?;
+            let mut ref_fs_w = KVBox::new([0u8; CL_R_FS_WORK_BYTES], GFP_KERNEL)?;
+            let mut ref_fs_s = KVBox::new([0u8; CL_R_FS_SEQ_BYTES], GFP_KERNEL)?;
+            let fs_seq_bytes = if is_g15s { 0x340 } else { CL_R_FS_SEQ_BYTES };
+            let fs_uma_ptc = if is_g15s {
+                crate::chip::CLASSIC_LAYOUT_G15S.fs_uma_ptc
+            } else {
+                crate::chip::CLASSIC_LAYOUT_G16G.fs_uma_ptc
+            };
+            let r0 = cmd::ClassicRenderRefs {
+                ta_notifier: 0xffff_fc20_0010_0000,
+                fs_notifier: 0xffff_fc20_0011_0000,
+                qinfo: [0xffff_fc20_0012_0000, 0xffff_fc20_0013_0000],
+                user_stamp: [0xffff_fc20_0014_0000, 0xffff_fc20_0015_0000],
+                fw_stamp: [0xffff_fc20_0016_0000, 0xffff_fc20_0017_0000],
+                uma_mgr: 0xffff_fc20_0018_0000,
+                uma_aux: [0xffff_fc20_0019_0000, 0xffff_fc20_001a_0000],
+                uma_gpu: 0x70_0400_0000,
+                pb_mgr: 0xffff_fc20_001b_0000,
+                pb_init_blocks: 512,
+                parameter_id: 1,
+                activity: [0xffff_fc20_001c_0000, 0xffff_fc20_001d_0000],
+                counter: [2, 1],
+                uma_submitted: 2,
+                uuid: 100,
+                usc_base: 0x10_2000_0000,
+                event: [0x70, 0x71],
+                binding_generation: 3,
+            };
+            let prefs = cmd::ClassicPassRefs {
+                ta_work: 0xffff_fc20_0020_0000,
+                ta_work_gva: 0x70_0500_0000,
+                fs_work: 0xffff_fc20_0020_4000,
+                fs_work_gva: 0x70_0500_4000,
+                ta_seq: 0xffff_fc20_0020_2000,
+                fs_seq: 0xffff_fc20_0020_6000,
+                scene: 0xffff_fc20_0030_0000,
+                tpc_gva: 0x70_0600_0000,
+                tpc_fw: 0xffff_fc20_0040_0000,
+                tilemap_gva: 0x70_0700_0000,
+                heap_gva: 0x70_0800_0000,
+                scene_user_gva: 0x70_0900_0000,
+                scene_list_gva: 0x70_0a00_0000,
+                scratch_fw: 0xffff_fc20_0050_0000,
+                pre_gva: [0x70_0b00_0000, 0x70_0b01_0000, 0x70_0b02_0000],
+                aux_gva: 0x70_0c00_0000,
+            };
+            let pkt0 = uapi::drm_aurora_pkt_render {
+                vdm_ctrl_stream_base: 0x10_1100_0000,
+                isp_scissor_base: 0x10_1200_0000,
+                isp_dbias_base: 0x10_1300_0000,
+                isp_oclqry_base: 0x10_1400_0000,
+                depth_clear_value: 0x3f80_0000,
+                isp_bgobjvals: 0x3ff,
+                width_px: 1920,
+                height_px: 1080,
+                layers: 1,
+                samples: 1,
+                sample_size_bytes: 16,
+                utile_width_px: 32,
+                utile_height_px: 32,
+                ..uapi::drm_aurora_pkt_render::default()
+            };
+            let geo = cmd::ClassicGeometry::new(&pkt0, prefs.heap_gva, 1, 16);
+            let ray = [crate::rt::StageRay::default(); 2];
+            let atts: &[(u64, u64)] = &[(0x10_5000_0000, 0x10_5001_0000)];
+            assert_eq!(
+                tpl.encode(
+                    0, &mut *sc, &mut *ta_w, &mut *ta_s, &mut *fs_w, &mut *fs_s,
+                    is_g15s, fs_uma_ptc, &r0, &prefs, &pkt0, &geo, None, 5, 0x100, false, &ray,
+                    atts, |_, _| {}, |_, _| {}, |_, _| {}, |_, _| {},
+                ),
+                Path::Full
+            );
+
+            let r1 = cmd::ClassicRenderRefs {
+                counter: [4, 3],
+                uma_submitted: 4,
+                uuid: 101,
+                binding_generation: 4,
+                ..r0
+            };
+            cmd::encode_classic_scene(&mut *ref_sc, &r1, &prefs, 5, 0x200, false);
+            cmd::encode_classic_ta_v26(
+                &mut *ref_ta_w, &mut *ref_ta_s, is_g15s, &r1, &prefs, &pkt0, &geo, None, 5, 0x200,
+                &ray[0],
+            );
+            cmd::encode_classic_fs_v26_for(
+                &mut *ref_fs_w, &mut *ref_fs_s, is_g15s, fs_uma_ptc, &r1, &prefs, &pkt0, &geo, 5,
+                0x200, &ray[1],
+            );
+            cmd::encode_classic_fs_attachments(&mut *ref_fs_s, is_g15s, atts);
+
+            // Corrupt unpatched bytes so State::Pending detects a mismatch and restores verify_*.
+            sc[0] ^= 0xff;
+            ta_w[0] ^= 0xff;
+            ta_s[0] ^= 0xff;
+            fs_w[0] ^= 0xff;
+            fs_s[0] ^= 0xff;
+            let ta_w_ptr = ta_w.as_ptr();
+            let ta_s_ptr = ta_s.as_ptr();
+            let fs_w_ptr = fs_w.as_ptr();
+            let fs_s_ptr = fs_s.as_ptr();
+            let (mut saw_ta_w, mut saw_ta_s, mut saw_fs_w, mut saw_fs_s) =
+                (false, false, false, false);
+            let p1 = tpl.encode(
+                0, &mut *sc, &mut *ta_w, &mut *ta_s, &mut *fs_w, &mut *fs_s,
+                is_g15s, fs_uma_ptc, &r1, &prefs, &pkt0, &geo, None, 5, 0x200, false, &ray, atts,
+                |off, len| {
+                    assert_eq!((off, len), (0, CL_R_TA_WORK_BYTES));
+                    // SAFETY: `encode_cold` does not mutate `ta_w` while invoking `clean_ta_w`.
+                    let snap = unsafe { core::slice::from_raw_parts(ta_w_ptr, CL_R_TA_WORK_BYTES) };
+                    assert_eq!(snap, ref_ta_w.as_slice());
+                    saw_ta_w = true;
+                },
+                |off, len| {
+                    assert_eq!((off, len), (0, CL_R_TA_SEQ_BYTES));
+                    // SAFETY: `encode_cold` does not mutate `ta_s` while invoking `clean_ta_s`.
+                    let snap = unsafe { core::slice::from_raw_parts(ta_s_ptr, CL_R_TA_SEQ_BYTES) };
+                    assert_eq!(snap, ref_ta_s.as_slice());
+                    saw_ta_s = true;
+                },
+                |off, len| {
+                    assert_eq!((off, len), (0, CL_R_FS_WORK_BYTES));
+                    // SAFETY: `encode_cold` does not mutate `fs_w` while invoking `clean_fs_w`.
+                    let snap = unsafe { core::slice::from_raw_parts(fs_w_ptr, CL_R_FS_WORK_BYTES) };
+                    assert_eq!(snap, ref_fs_w.as_slice());
+                    saw_fs_w = true;
+                },
+                |off, len| {
+                    assert_eq!((off, len), (0, fs_seq_bytes));
+                    // SAFETY: `encode_cold` does not mutate `fs_s` while invoking `clean_fs_s`.
+                    let snap = unsafe { core::slice::from_raw_parts(fs_s_ptr, fs_seq_bytes) };
+                    assert_eq!(snap, &ref_fs_s[..fs_seq_bytes]);
+                    saw_fs_s = true;
+                },
+            );
+            assert_eq!(p1, Path::Mismatch);
+            assert!(saw_ta_w && saw_ta_s && saw_fs_w && saw_fs_s);
+            assert_eq!(sc.as_slice(), ref_sc.as_slice());
+            assert_eq!(
+                tpl.encode(
+                    0, &mut *sc, &mut *ta_w, &mut *ta_s, &mut *fs_w, &mut *fs_s,
+                    is_g15s, fs_uma_ptc, &r1, &prefs, &pkt0, &geo, None, 5, 0x200, false, &ray,
+                    atts, |_, _| {}, |_, _| {}, |_, _| {}, |_, _| {},
+                ),
+                Path::Full
+            );
         }
         Ok(())
     }

@@ -2038,11 +2038,10 @@ impl StampSlot {
                             on_pass(start, end);
                         } else if gpu_ts != 0 {
                             let started = inner.ring[idx].published_ns.max(prev_retired_ns);
-                            let freq = u128::from(shim::timer_freq());
+                            let freq = shim::timer_freq();
                             if started != 0 && freq != 0 {
                                 let dur_ns = cur_now_ns.saturating_sub(started).max(1);
-                                let delta_ticks =
-                                    ((u128::from(dur_ns) * freq) / 1_000_000_000).max(1) as u64;
+                                let delta_ticks = shim::ns_to_counter(dur_ns, freq).max(1);
                                 let end = gpu_ts;
                                 let start = gpu_ts.saturating_sub(delta_ticks);
                                 if start != 0 && end > start {

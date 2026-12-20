@@ -7509,6 +7509,11 @@ fn attach_cmd_timestamps(
     }
 }
 
+enum ClassicComputeOutcome {
+    Submitted(Fence),
+    Blocked(Fence),
+}
+
 impl Queue {
     /// The compute QID this queue holds, [`NO_QID`] while it holds none.
     pub(crate) fn qid(&self) -> u32 { self.qid.load(Ordering::Acquire) }
@@ -8429,18 +8434,53 @@ impl Queue {
         })
     }
     #[inline(never)]
+    fn resolve_classic_cross_pins(
+        &self, g: &QueueInner, fw_waits: &FwWaits, channel: usize, prep_rgen: u64,
+        out: &mut [Option<(crate::fw::ClassicPipePinGuard, FwSource, Fence)>; 2],
+    ) -> Option<Fence> {
+        let mut srcs: [Option<(FwSource, Fence)>; 2] = [const { None }; 2];
+        let own_ev = g.classic_comp.as_ref().map(|cp| cp.event_id);
+        let n = fw_waits.peek_classic_sources(true, channel, own_ev, &mut srcs);
+        for (i, entry) in srcs[..n].iter_mut().enumerate() {
+            let Some((src, f)) = entry.take() else { continue; };
+            if src.render {
+                return Some(f);
+            }
+            if shim::fence_is_signaled(f.raw()) {
+                if shim::fence_error(f.raw()) < 0 {
+                    return Some(f);
+                }
+                continue;
+            }
+            if let Some(pin) = self.fw.pin_classic_producer(src.qid, self.vm.id, prep_rgen) {
+                out[i] = Some((pin, src, f));
+            } else {
+                return Some(f);
+            }
+        }
+        None
+    }
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn submit_classic_compute<'a>(
         &'a self, g: &mut QueueInner, db: &mut KickDoorbells<'a>, head: &mut Option<KBox<Deferred>>,
         prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>, fw_waits: &mut FwWaits, cmd: &DecodedCmd,
         cmds: &[DecodedCmd], ci: usize, stamp_prep: &mut StampPrep, room: &mut Option<RingRoom<'a>>,
         scs: crate::rt::classic::Seeds, classic_guard: Option<crate::fw::ClassicSubmitGuard<'a>>,
-        prior_render_bar: Option<(u64, u32, u32, bool)>,
-        cross_pins: &mut [Option<(crate::fw::ClassicPipePinGuard, FwSource, Fence)>; 2],
-        prep_rgen: u64, is_g15_abi: bool, drained: bool,
-        long: bool, classic_rt: bool, has_replay: bool,
-        manager_freed: &mut Option<Arc<crate::vm::ClassicScsFw>>,
-    ) -> Result<Fence> {
+        prior_render_bar: Option<(u64, u32, u32, bool)>, channel: usize, can_fw_wait: bool,
+        prep_rgen: u64, is_g15_abi: bool, drained: bool, long: bool, classic_rt: bool,
+        has_replay: bool, manager_freed: &mut Option<Arc<crate::vm::ClassicScsFw>>,
+    ) -> Result<ClassicComputeOutcome> {
+        let mut cross_pins: [Option<(crate::fw::ClassicPipePinGuard, FwSource, Fence)>; 2] =
+            [const { None }; 2];
+        if self.spec.is_classic_g16() && can_fw_wait && fw_waits.has_pending() {
+            if let Some(blocker) = self.resolve_classic_cross_pins(
+                g, fw_waits, channel, prep_rgen, &mut cross_pins,
+            ) {
+                drop(cross_pins);
+                return Ok(ClassicComputeOutcome::Blocked(blocker));
+            }
+        }
         let max_cross = 2usize.saturating_sub(usize::from(prior_render_bar.is_some()));
         if cross_pins.iter().filter(|s| s.is_some()).count() > max_cross {
             return Err(EAGAIN);
@@ -8637,7 +8677,7 @@ impl Queue {
         }
         if cmd.has_timestamps { g.pending_comp_ts = true; }
         g.last_was_compute = true;
-        Ok(fence)
+        Ok(ClassicComputeOutcome::Submitted(fence))
     }
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -11615,55 +11655,23 @@ impl Queue {
                         continue 'retry;
                     }
                     self.fw.poke_clpc();
-                    let mut classic_cross_pins: [Option<(
-                        crate::fw::ClassicPipePinGuard, FwSource, Fence,
-                    )>; 2] = [const { None }; 2];
-                    if self.spec.is_classic_g16() && is_compute && can_fw_wait
-                        && fw_waits.has_pending()
-                    {
-                        let mut srcs: [Option<(FwSource, Fence)>; 2] = [const { None }; 2];
-                        let own_ev = g.classic_comp.as_ref().map(|cp| cp.event_id);
-                        let n = fw_waits.peek_classic_sources(
-                            true, channel, own_ev, &mut srcs,
-                        );
-                        let mut unpinnable = None;
-                        for (i, entry) in srcs[..n].iter_mut().enumerate() {
-                            let Some((src, f)) = entry.take() else { continue; };
-                            if src.render {
-                                unpinnable = Some(f);
-                                break;
-                            }
-                            if shim::fence_is_signaled(f.raw()) {
-                                if shim::fence_error(f.raw()) < 0 {
-                                    unpinnable = Some(f);
-                                    break;
-                                }
-                                continue;
-                            }
-                            if let Some(pin) = self.fw.pin_classic_producer(
-                                src.qid, self.vm.id, prep_rgen,
-                            ) {
-                                classic_cross_pins[i] = Some((pin, src, f));
-                            } else {
-                                unpinnable = Some(f);
-                                break;
-                            }
-                        }
-                        if let Some(blocker) = unpinnable {
-                            drop(classic_cross_pins);
-                            blocked = Some((ci, tmp_cons, Some(blocker), KeepReason::FwSettle));
-                            continue 'cmds;
-                        }
-                    }
                     let has_replay = replay.is_some();
                     let fence = if is_compute {
                         if self.spec.is_classic() {
-                            self.submit_classic_compute(
+                            match self.submit_classic_compute(
                                 &mut g, &mut db, &mut head, prepared_ts, fw_waits, cmd, &cmds, ci,
                                 &mut stamp_prep, &mut room, scs, classic_guard.take(),
-                                prior_render_bar, &mut classic_cross_pins, prep_rgen, is_g15_abi,
+                                prior_render_bar, channel, can_fw_wait, prep_rgen, is_g15_abi,
                                 drained, long, classic_rt, has_replay, &mut _manager_freed,
-                            )?
+                            )? {
+                                ClassicComputeOutcome::Submitted(f) => f,
+                                ClassicComputeOutcome::Blocked(blocker) => {
+                                    blocked = Some((
+                                        ci, tmp_cons, Some(blocker), KeepReason::FwSettle,
+                                    ));
+                                    continue 'cmds;
+                                }
+                            }
                         } else {
                             self.submit_sksm_compute(
                                 &mut g, &mut db, &mut head, prepared_ts, fw_waits, cmd, &cmds, ci,
