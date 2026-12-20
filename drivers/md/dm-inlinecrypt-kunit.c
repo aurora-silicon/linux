@@ -110,7 +110,48 @@ static void inlinecrypt_logon_status_test(struct kunit *test)
 			   "3 keytype:hw-wrapped sector_size:4096 iv_large_sectors");
 }
 
+static void inlinecrypt_failed_load_test(struct kunit *test)
+{
+	struct dm_target ti = {};
+	char hex[2 * 64 + 1] = {};
+	char malformed[] = "aabbccxx";
+	char ref[] = ":64:logon:";
+	char *args[5] = { "aes-xts-plain64", hex, "invalid", "unused", "0" };
+
+	/* A decoded key must be discarded if a later argument fails. */
+	memset(hex, 'a', sizeof(hex) - 1);
+	KUNIT_EXPECT_EQ(test, inlinecrypt_ctr(&ti, ARRAY_SIZE(args), args), -EINVAL);
+	KUNIT_EXPECT_STREQ(test, ti.error, "Invalid iv_offset sector");
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(hex, 0, sizeof(hex)), NULL);
+	KUNIT_EXPECT_NULL(test, ti.private);
+
+	args[1] = malformed;
+	KUNIT_EXPECT_EQ(test, inlinecrypt_ctr(&ti, ARRAY_SIZE(args), args), -EINVAL);
+	KUNIT_EXPECT_STREQ(test, ti.error, "Malformed key string");
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(malformed, 0, sizeof(malformed)), NULL);
+	KUNIT_EXPECT_NULL(test, ti.private);
+
+	/* get_key_size() can advance past the length prefix. */
+	args[1] = ref;
+	KUNIT_EXPECT_EQ(test, inlinecrypt_ctr(&ti, ARRAY_SIZE(args), args), -EINVAL);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(ref, 0, sizeof(ref)), NULL);
+	KUNIT_EXPECT_NULL(test, ti.private);
+}
+
+static void inlinecrypt_short_table_test(struct kunit *test)
+{
+	struct dm_target ti = {};
+	char hex[] = "aabbccdd";
+	char *args[2] = { "aes-xts-plain64", hex };
+
+	KUNIT_EXPECT_EQ(test, inlinecrypt_ctr(&ti, 0, NULL), -EINVAL);
+	KUNIT_EXPECT_EQ(test, inlinecrypt_ctr(&ti, ARRAY_SIZE(args), args), -EINVAL);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(hex, 0, sizeof(hex)), NULL);
+}
+
 static struct kunit_case inlinecrypt_test_cases[] = {
+	KUNIT_CASE(inlinecrypt_failed_load_test),
+	KUNIT_CASE(inlinecrypt_short_table_test),
 	KUNIT_CASE(inlinecrypt_single_unit_test),
 	KUNIT_CASE(inlinecrypt_dun_width_test),
 	KUNIT_CASE(inlinecrypt_last_sector_test),
