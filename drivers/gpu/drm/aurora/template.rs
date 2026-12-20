@@ -1152,9 +1152,14 @@ impl ClassicRenderTemplate {
         let ts_start: usize = if is_g15s { 0x1e4 } else { 0x1ec };
         let f: usize = if is_g15s { 0x280 } else { 0x288 };
 
+        put64(sc, 0x4c, 0);
+        put32(sc, 0x54, 0);
+        put64(sc, 0x100, 0);
+        put64(sc, 0x200, 0);
         put32(sc, 0x340 + 0x14, target);
         put32(sc, 0x340 + 0x24, target);
         put64(sc, 0x500, r.uma_submitted);
+        sc[0x600..0x630].fill(0);
 
         put64(ta_w, 0x04, r.counter[0]);
         put64(ta_w, o.ta_vdm as usize, cmd::compact_va(pkt.vdm_ctrl_stream_base) & !3);
@@ -1163,10 +1168,12 @@ impl ClassicRenderTemplate {
         }
         put32(ta_w, 0x780, target);
         put64(ta_w, 0x784, 0);
+        put64(ta_w, 0x83c, 0);
         put64(ta_w, 0x85c, 0);
         put32(ta_w, 0x878 + 0x10, target);
         put32(ta_w, 0x878 + 0x20, r.uuid);
         put64(ta_w, 0x8a8, 0);
+        put64(ta_w, 0x8c0, 0);
         put64(ta_w, 0x8c8, prefs.scene + 0x600);
         put64(ta_w, 0x8d0, prefs.scene + 0x608);
         put64(ta_w, 0x917, u64::from(r.binding_generation));
@@ -1195,10 +1202,12 @@ impl ClassicRenderTemplate {
         put64(fs_w, 0xa28, (bgobjvals << 32) | u64::from(pkt.depth_clear_value));
         put64(fs_w, 0xa58, 0);
         put64(fs_w, 0xb70, 0);
+        put64(fs_w, 0xb84, 0);
         put64(fs_w, 0xbb0, 0);
         put32(fs_w, 0xbc0 + 0x10, target);
         put32(fs_w, 0xbc0 + 0x20, r.uuid);
         put64(fs_w, 0xbf0, 0);
+        put64(fs_w, 0xc08, 0);
         put64(fs_w, 0xc10, prefs.scene + 0x620);
         put64(fs_w, 0xc18, prefs.scene + 0x628);
         put64(fs_w, 0xc5f, u64::from(r.binding_generation));
@@ -1286,7 +1295,7 @@ impl ClassicRenderTemplate {
                 clean_ta_w(o.ta_vdm as usize, 8);
                 clean_ta_w(o.ta_uuid_min as usize, o.ta_uuid_len as usize);
                 clean_ta_w(0x780, 0x0c);
-                clean_ta_w(0x85c, 0xdc);
+                clean_ta_w(0x83c, 0xfc);
                 clean_ta_s(0x07c, 4);
                 clean_ta_s(0x1b8, 8);
                 clean_ta_s(0x210, 0xac);
@@ -1296,9 +1305,8 @@ impl ClassicRenderTemplate {
                 clean_fs_w(0x7a0, 0x28);
                 clean_fs_w(0xa28, 8);
                 clean_fs_w(0xa58, 8);
-                clean_fs_w(0xb70, 8);
-                clean_fs_w(0xbb0, 0x48);
-                clean_fs_w(0xc10, 0x10);
+                clean_fs_w(0xb70, 0x20);
+                clean_fs_w(0xbb0, 0x70);
                 clean_fs_w(0xc5f, 0x20);
                 clean_fs_s(0x0a0, 4);
                 clean_fs_s(0x1d8, 8);

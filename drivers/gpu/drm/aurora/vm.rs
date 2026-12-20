@@ -3530,12 +3530,16 @@ impl Vm {
             match Self::create_classic_render_pool(
                 ddev, fw, self.spec, pair_id, initial, &mut st.pipe.managers,
             ) {
-                Ok(pool) => st.pipe.pool = Some(pool),
+                Ok(pool) => {
+                    st.pipe.pool = Some(pool);
+                    st.pipe.render_template.invalidate_all();
+                }
                 Err(e) => return (Some(st), Err(e)),
             }
         }
         if self.classic_render_mapped_pair.load(Ordering::Acquire) != st.pipe.pair_id {
             let idle_since = st.pipe.idle_since;
+            let mut scrubbed = false;
             if let Some(rp) = st.pipe.pool.as_deref_mut() {
                 let owner = rp.owner();
                 if owner != 0 && owner != self.uid {
@@ -3545,6 +3549,7 @@ impl Vm {
                         return (Some(st), Err(e));
                     }
                     rp.owner_vm_uid.store(self.uid, Ordering::Release);
+                    scrubbed = true;
                 }
                 let target = classic_render_target_slots(rp.slots.len(), min_slots);
                 if target > rp.slots.len() {
@@ -3557,13 +3562,21 @@ impl Vm {
                     }
                 }
             }
+            if scrubbed {
+                st.pipe.render_template.invalidate_all();
+            }
         }
+        let mut rec_scrubbed = false;
         if let Some(rp) = st.pipe.pool.as_deref() {
             if rp.recovery_scrub_pending() {
                 if let Err(e) = Self::scrub_classic_render_slots(rp, false) {
                     return (Some(st), Err(e));
                 }
+                rec_scrubbed = true;
             }
+        }
+        if rec_scrubbed {
+            st.pipe.render_template.invalidate_all();
         }
         let mapped = self.map_classic_pair(&st);
         (Some(st), mapped)
@@ -3777,7 +3790,7 @@ impl Vm {
                 *slot_since = None;
                 return Err(EIO);
             }
-            let guard = self.classic_render_pipe.lock();
+            let mut guard = self.classic_render_pipe.lock();
             if self.classic_render_preparing.load(Ordering::Acquire) {
                 drop(guard);
                 if !flushed {
@@ -3801,7 +3814,13 @@ impl Vm {
                 && (!Self::classic_pass_slot_retired(&st.pipe, rslot)
                     || (st.pipe.registered && !Self::classic_ring_has_room(&st.pipe)));
             if !busy {
+                let need_scrub = rp.recovery_scrub_pending();
                 let prepared_rgen = Self::classic_render_prepare(rp)?;
+                if need_scrub {
+                    if let Some(st_mut) = (*guard).as_mut() {
+                        st_mut.pipe.render_template.invalidate_all();
+                    }
+                }
                 *slot_since = None;
                 return Ok(ClassicRenderLock::Locked(guard, prepared_rgen));
             }

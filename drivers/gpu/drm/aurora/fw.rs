@@ -1095,20 +1095,45 @@ pub(crate) const fn classic_share_contended(contended_ns: Option<u64>, now: u64)
     }
 }
 
-/// Whether a Classic compute claim of `vm_id` must wait behind its own in-flight compute to keep
-/// at most 1 active flight so waiting peer VMs (e.g. a compositor) can enter promptly (#5417):
-/// - Always caps when another VM currently has a live waiter (`peer_waiting`).
-/// - Under recent contention (`contended`), caps long-running compute (`is_long`) to bridge
-///   compositor pauses, while allowing short light compute to keep pipelining when no peer is
-///   actually waiting.
+/// Contended in-flight compute budget (us): while another VM recently contended for the engine,
+/// keep total estimated in-flight compute per VM within ~2 ms so a compositor returning from a
+/// pause never waits behind stacked 10-40 ms dispatches (#5417), while light microsecond compute
+/// keeps pipelining across depths.
+pub(crate) const CLASSIC_CONTENDED_BUDGET_US: u32 = 2_000;
+
+/// Whether a Classic compute claim of `vm_id` must wait behind its own in-flight compute so
+/// waiting peer VMs (e.g. a compositor) can enter promptly (#5417):
+/// - Always caps to 1 in-flight when another VM currently has a live waiter (`peer_waiting`).
+/// - Under recent contention (`contended`), caps long compute (`is_long`) or dispatches with
+///   `ewma_us >= CLASSIC_CONTENDED_BUDGET_US` to 1 in-flight, unknown history (`ewma_us == 0`)
+///   to 2 in-flight, and shorter light compute to `CLASSIC_CONTENDED_BUDGET_US / ewma_us`
+///   (clamped to `1..=64`).
 pub(crate) const fn classic_compute_share_capped(
     contended: bool,
     peer_waiting: bool,
     is_long: bool,
-    own_active: bool,
-    own_publishing: bool,
+    ewma_us: u32,
+    own_flights: usize,
 ) -> bool {
-    (peer_waiting || (contended && is_long)) && (own_active || own_publishing)
+    if own_flights == 0 {
+        return false;
+    }
+    if peer_waiting {
+        return true;
+    }
+    if !contended {
+        return false;
+    }
+    if is_long || ewma_us >= CLASSIC_CONTENDED_BUDGET_US {
+        return true;
+    }
+    let cap = if ewma_us == 0 {
+        2usize
+    } else {
+        let n = (CLASSIC_CONTENDED_BUDGET_US / ewma_us) as usize;
+        if n < 1 { 1 } else if n > 64 { 64 } else { n }
+    };
+    own_flights >= cap
 }
 
 pub(crate) const fn classic_waiter_live(waits: Option<bool>, since: u64, now: u64) -> bool {
@@ -1528,12 +1553,14 @@ impl ClassicEngineTrack {
                         || (o.queue != w.queue
                             && matches!(o.kind, ClassicWaitKind::LongCompute { .. }))
                 });
+                let own_flights = self.active_comps.iter().filter(|(id, _)| *id == w.vm_id).count()
+                    + usize::from(self.pub_comps.contains(&w.vm_id));
                 if classic_compute_share_capped(
                     self.is_contended(now),
                     contended_blocker,
                     false,
-                    self.active_comps.iter().any(|(id, _)| *id == w.vm_id),
-                    self.pub_comps.contains(&w.vm_id),
+                    0,
+                    own_flights,
                 ) {
                     return true;
                 }
@@ -1553,12 +1580,14 @@ impl ClassicEngineTrack {
                     return true;
                 }
                 let peer_waiting = self.waiting.iter().any(|o| o.vm_id != w.vm_id);
+                let own_flights = self.active_comps.iter().filter(|(id, _)| *id == w.vm_id).count()
+                    + usize::from(self.pub_comps.contains(&w.vm_id));
                 if classic_compute_share_capped(
                     self.is_contended(now),
                     peer_waiting,
                     true,
-                    self.active_comps.iter().any(|(id, _)| *id == w.vm_id),
-                    self.pub_comps.contains(&w.vm_id),
+                    CLASSIC_CONTENDED_BUDGET_US,
+                    own_flights,
                 ) {
                     return true;
                 }
@@ -8021,7 +8050,7 @@ impl Firmware {
         self.apply_classic_clpc_busy(clpc_action);
         if let Some(ns) = next {
             let delay_ms = ns.div_ceil(1_000_000).min(u64::from(u32::MAX)) as u32;
-            if has_cooling {
+            if has_cooling && !publishing {
                 shim::delayed_work_mod(self.classic_power_work(), delay_ms);
             } else {
                 shim::delayed_work_arm(self.classic_power_work(), delay_ms);
@@ -9911,17 +9940,19 @@ impl Firmware {
                 /* While another VM recently contended for the engine, keep at most one compute
                  * flight active per VM so waiting compositor frames enter between compute commands
                  * (#5417). */
-                let own_comp = tr
-                    .active_comps
-                    .iter()
-                    .rev()
-                    .find(|(id, f)| *id == vm_id && !shim::fence_is_signaled(f.raw()))
-                    .map(|(_, f)| f.clone());
-                let own_pub = tr.pub_comps.contains(&vm_id);
+                let mut own_comp: Option<Fence> = None;
+                let mut own_active_count = 0usize;
+                for (id, f) in tr.active_comps.iter() {
+                    if *id == vm_id && !shim::fence_is_signaled(f.raw()) {
+                        own_active_count += 1;
+                        own_comp = Some(f.clone());
+                    }
+                }
+                let own_flights = own_active_count + usize::from(tr.pub_comps.contains(&vm_id));
                 let peer_waiting = tr.waiting.iter().any(|w| w.vm_id != vm_id);
                 let limit = if rt { 1 } else { usize::from(self.spec.vm_compute_pipes) };
                 if classic_compute_share_capped(
-                    tr.is_contended(now), peer_waiting, is_long, own_comp.is_some(), own_pub,
+                    tr.is_contended(now), peer_waiting, is_long, ewma_us, own_flights,
                 ) {
                     let gate = tr.register_waiter(turn, vm_id, kind, own_comp, now);
                     self.sync_classic_waiter_count(&tr);
@@ -10970,6 +11001,7 @@ impl Firmware {
                 if let Some(rp) = pipe.pool.take() {
                     pipe.managers = Some(crate::vm::ClassicRenderPool::trim(rp));
                     pipe.next_slot = 0;
+                    pipe.render_template.invalidate_all();
                 }
             } else if pipe.pool.is_some() {
                 if trim && pipe.pool.as_deref_mut().is_some_and(|rp| rp.trim_extra_slots()) {
@@ -10979,6 +11011,7 @@ impl Firmware {
                 }
                 if let Some(rp) = pipe.pool.as_deref() {
                     let _ = crate::vm::Vm::scrub_classic_render_pair(rp);
+                    pipe.render_template.invalidate_all();
                 }
             }
             let id = pipe.pair_id as usize;
@@ -12841,9 +12874,12 @@ impl Firmware {
         if !self.stage_a_supported() || !self.is_healthy() || self.stopped() { return Err(ENODEV); }
         let guard = self.acquire_rtk_pri().ok_or(ENODEV)?;
         let rtk = guard.ptr;
-        self.classic_base_bound_ptr.store(0, Ordering::Release);
-        self.classic_base_has_replaced.store(false, Ordering::Release);
-        *self.classic_base_bound.lock() = ScsBinding::NONE;
+        {
+            let mut guard = self.classic_base_bound.lock();
+            *guard = ScsBinding::NONE;
+            self.classic_base_bound_ptr.store(0, Ordering::Release);
+            self.classic_base_has_replaced.store(false, Ordering::Release);
+        }
         **self.classic_scs_bound.lock() =
             [const { ScsBinding::NONE }; crate::vm::CLASSIC_SCS_UNITS];
         let saved_ps = self.stage_a_saved_ps.load(Ordering::Acquire);
@@ -13104,9 +13140,12 @@ impl Firmware {
             tr.long_compute_gap_ns = 0;
         }
         self.classic_wake_all_waiters();
-        self.classic_base_bound_ptr.store(0, Ordering::Release);
-        self.classic_base_has_replaced.store(false, Ordering::Release);
-        let _ = core::mem::replace(&mut *self.classic_base_bound.lock(), ScsBinding::NONE);
+        {
+            let mut guard = self.classic_base_bound.lock();
+            let _ = core::mem::replace(&mut *guard, ScsBinding::NONE);
+            self.classic_base_bound_ptr.store(0, Ordering::Release);
+            self.classic_base_has_replaced.store(false, Ordering::Release);
+        }
         let _ = core::mem::replace(
             &mut **self.classic_scs_bound.lock(),
             [const { ScsBinding::NONE }; crate::vm::CLASSIC_SCS_UNITS],

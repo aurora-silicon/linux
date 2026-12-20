@@ -65,6 +65,7 @@
 #ifdef CONFIG_ARM64
 #include <asm/arch_timer.h>
 #include <asm/cache.h>
+#include <asm/cpufeature.h>
 #include <asm/cputype.h>
 #endif
 
@@ -355,9 +356,19 @@ void aurora_shim_gem_set_ro_mmap(struct drm_gem_object *obj)
 }
 
 #ifdef CONFIG_ARM64
+static size_t aurora_dcache_stride_cached;
+
 static inline size_t aurora_dcache_line_size(void)
 {
-	return 4UL << SYS_FIELD_GET(CTR_EL0, DminLine, read_cpuid_cachetype());
+	size_t stride = READ_ONCE(aurora_dcache_stride_cached);
+
+	if (unlikely(!stride)) {
+		u64 ctr = read_sanitised_ftr_reg(SYS_CTR_EL0);
+
+		stride = 4UL << SYS_FIELD_GET(CTR_EL0, DminLine, ctr);
+		WRITE_ONCE(aurora_dcache_stride_cached, stride);
+	}
+	return stride;
 }
 
 static void aurora_shim_flush_inval_range_nodsb(const void *addr, size_t len)

@@ -14015,24 +14015,26 @@ mod tests {
             t0 + fw::CLASSIC_SHARE_WINDOW_NS
         ));
 
-        /* Uncontended, no peer waiting: stacking a second compute flight is permitted. */
-        assert!(!fw::classic_compute_share_capped(false, false, false, true, false));
-        assert!(!fw::classic_compute_share_capped(false, false, false, false, true));
-        assert!(!fw::classic_compute_share_capped(false, false, true, true, true));
+        /* Uncontended, no peer waiting: stacking compute flights is permitted. */
+        assert!(!fw::classic_compute_share_capped(false, false, false, 15_000, 1));
+        assert!(!fw::classic_compute_share_capped(false, false, false, 20, 16));
+        assert!(!fw::classic_compute_share_capped(false, false, true, 60_000, 4));
 
-        /* Recently contended, no peer waiting: short light compute keeps pipelining, while long
-         * compute stays capped at 1 in-flight to bridge compositor pauses (#5417). */
-        assert!(!fw::classic_compute_share_capped(true, false, false, true, false));
-        assert!(!fw::classic_compute_share_capped(true, false, false, false, true));
-        assert!(fw::classic_compute_share_capped(true, false, true, true, false));
-        assert!(fw::classic_compute_share_capped(true, false, true, false, true));
+        /* Recently contended, no peer waiting: time-budgeted cap (~2 ms) lets microsecond light
+         * compute pipeline while capping 10-40 ms and long compute at 1 in-flight (#5417). */
+        assert!(!fw::classic_compute_share_capped(true, false, false, 20, 1));
+        assert!(!fw::classic_compute_share_capped(true, false, false, 20, 63));
+        assert!(fw::classic_compute_share_capped(true, false, false, 20, 64));
+        assert!(!fw::classic_compute_share_capped(true, false, false, 0, 1));
+        assert!(fw::classic_compute_share_capped(true, false, false, 0, 2));
+        assert!(fw::classic_compute_share_capped(true, false, false, 15_000, 1));
+        assert!(fw::classic_compute_share_capped(true, false, true, 60_000, 1));
 
         /* Live peer waiter: 0 in-flight enters; >=1 active or publishing caps both short and long
          * compute immediately so waiting peers (e.g. compositor) enter between commands. */
-        assert!(!fw::classic_compute_share_capped(false, true, false, false, false));
-        assert!(fw::classic_compute_share_capped(false, true, false, true, false));
-        assert!(fw::classic_compute_share_capped(false, true, false, false, true));
-        assert!(fw::classic_compute_share_capped(true, true, true, true, true));
+        assert!(!fw::classic_compute_share_capped(false, true, false, 20, 0));
+        assert!(fw::classic_compute_share_capped(false, true, false, 20, 1));
+        assert!(fw::classic_compute_share_capped(true, true, true, 60_000, 1));
 
         /* Equal-priority peer render waiter must not starve behind share-capped compute. */
         use kernel::dma_fence::{Fence, RawDmaFence};
