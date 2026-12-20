@@ -1308,8 +1308,13 @@ impl ClassicEngineTrack {
     ///   with equal or higher effective priority ahead of `turn.queue`, preventing long compute
     ///   from starving same-VM work after `long_compute_gap_ns` expires.
     /// - While contended, same-VM short queues rotate with short peers and long queues
-    ///   with long peers by effective priority, then arrival order. This lets the pipeline
-    ///   drain for a directed handoff. Short compute still ignores same-VM long waiters.
+    ///   with long peers by effective priority, then arrival order, letting the depth-2
+    ///   pipeline drain for a directed handoff.
+    /// - While contended, a short compute claimant still runs ahead of a freshly parked
+    ///   equal-priority same-VM `LongCompute` waiter (preserving render-adjacent compute
+    ///   blits), but yields to a same-VM `LongCompute` waiter with strictly higher effective
+    ///   priority, or one that has aged by at least `CLASSIC_AGE_TURNS` publications to equal
+    ///   effective priority, bounding short-to-long starvation.
     pub(crate) fn compute_yields_to_waiter(
         &self,
         turn: ClassicTurn,
@@ -1328,6 +1333,8 @@ impl ClassicEngineTrack {
             if w.queue == turn.queue {
                 return false;
             }
+            let w_waited = self.pub_turn.saturating_sub(w.since_turn);
+            let w_eff = classic_effective_prio(w.prio, w_waited);
             let same_vm_long_yield = is_long
                 && w.vm_id == vm_id
                 && !matches!(w.kind, ClassicWaitKind::LongCompute { .. });
@@ -1335,7 +1342,16 @@ impl ClassicEngineTrack {
                 && w.vm_id == vm_id
                 && (matches!(w.kind, ClassicWaitKind::Compute { .. })
                     || (is_long && matches!(w.kind, ClassicWaitKind::LongCompute { .. })));
-            if w.vm_id == vm_id && !same_vm_long_yield && !same_vm_contended_comp {
+            let same_vm_short_to_long = contended
+                && !is_long
+                && w.vm_id == vm_id
+                && matches!(w.kind, ClassicWaitKind::LongCompute { .. })
+                && (w_eff < my_eff || (w_eff == my_eff && w_waited >= CLASSIC_AGE_TURNS));
+            if w.vm_id == vm_id
+                && !same_vm_long_yield
+                && !same_vm_contended_comp
+                && !same_vm_short_to_long
+            {
                 return false;
             }
             if w.gate.is_none() && now.saturating_sub(w.since) < CLASSIC_WAITER_GRACE_NS {
@@ -1344,8 +1360,6 @@ impl ClassicEngineTrack {
             if !contended && !same_vm_long_yield {
                 return false;
             }
-            let w_eff =
-                classic_effective_prio(w.prio, self.pub_turn.saturating_sub(w.since_turn));
             if w_eff < my_eff {
                 return true;
             }
@@ -1787,6 +1801,11 @@ impl ClassicEngineTrack {
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn set_sep_long_for_test(&mut self, sep_long: bool) {
         self.sep_long = sep_long;
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn advance_pub_turn_for_test(&mut self, turns: u64) {
+        self.pub_turn = self.pub_turn.wrapping_add(turns);
     }
 
     #[cfg(CONFIG_KUNIT = "y")]

@@ -14282,7 +14282,8 @@ mod tests {
             assert_eq!(tr.take_next_wakes(now, &mut wakes).0, 0);
             let peer = tr.compute_yields_to_waiter(a, 1, true, now);
             assert!(peer);
-            assert!(!tr.compute_yields_to_waiter(a, 1, false, now));
+            assert_eq!(tr.compute_yields_to_waiter(a, 1, false, now), prio < a.prio);
+            assert!(!tr.compute_yields_to_waiter(a, 1, false, now + fw::CLASSIC_SHARE_WINDOW_NS));
             let drain = ok!(tr.compute_share_blocker(1, peer, now));
             assert_eq!(ok!(drain).raw(), c2.raw());
 
@@ -14291,6 +14292,67 @@ mod tests {
             assert!(tr.compute_share_blocker(1, true, now).is_none());
             assert!(tr.compute_yields_to_waiter(a, 1, true, now));
             let gate_a = ok!(tr.register_waiter(a, 1, long, None, now));
+            assert_eq!(tr.take_next_wakes(now, &mut wakes).0, 1);
+            ok!(wakes[0].as_ref()).signal();
+            assert!(shim::fence_is_signaled(gate_b.raw()));
+            assert!(!shim::fence_is_signaled(gate_a.raw()));
+        }
+    }
+
+    #[test]
+    fn test_classic_share_same_vm_short_to_long_rotation() {
+        use kernel::dma_fence::{Fence, RawDmaFence};
+
+        let now = 1_000_000u64;
+        let short = fw::ClassicWaitKind::Compute { rt: false };
+        let long = fw::ClassicWaitKind::LongCompute { rt: false };
+
+        // Higher-priority same-VM long waiter yields immediately; equal-priority (including
+        // top priority 0) and lower-priority long waiters yield once aged by CLASSIC_AGE_TURNS,
+        // then drain the 2-flight short pipeline in 2 retirements.
+        for (a_prio, b_prio, age_turns) in [
+            (2u8, 1u8, 0u64),
+            (2, 2, fw::CLASSIC_AGE_TURNS),
+            (0, 0, fw::CLASSIC_AGE_TURNS),
+            (2, 3, fw::CLASSIC_AGE_TURNS),
+        ] {
+            let a = fw::ClassicTurn { queue: 1, prio: a_prio };
+            let b = fw::ClassicTurn { queue: 2, prio: b_prio };
+            let mut tr = ok!(fw::ClassicEngineTrack::new());
+            tr.set_sep_long_for_test(true);
+            tr.note_contention(now);
+            let slot = stamp_slot!(a.queue);
+            let (c1, _) = ok!(slot.push(true));
+            let (c2, _) = ok!(slot.push(true));
+            ok!(tr.note_compute_for_test(1, c1, false));
+            ok!(tr.note_compute_for_test(1, c2.clone(), false));
+
+            let gate_b = ok!(tr.register_waiter(b, 1, long, None, now));
+            assert!(!tr.compute_yields_to_waiter(a, 1, false, now + fw::CLASSIC_SHARE_WINDOW_NS));
+            let mut wakes: [Option<Fence>; 2] = [None, None];
+            assert_eq!(tr.take_next_wakes(now, &mut wakes).0, 0);
+
+            if age_turns > 0 {
+                assert!(!tr.compute_yields_to_waiter(a, 1, false, now));
+                tr.advance_pub_turn_for_test(age_turns - 1);
+                assert!(!tr.compute_yields_to_waiter(a, 1, false, now));
+                tr.advance_pub_turn_for_test(1);
+            }
+
+            // C1 retires: contended short stream must drain C2 instead of refilling.
+            assert_eq!(slot.retire_hardirq(1, 1), 1);
+            assert_eq!(tr.take_next_wakes(now, &mut wakes).0, 0);
+            let peer = tr.compute_yields_to_waiter(a, 1, false, now);
+            assert!(peer);
+            assert!(!tr.compute_yields_to_waiter(a, 1, false, now + fw::CLASSIC_SHARE_WINDOW_NS));
+            let drain = ok!(tr.compute_share_blocker(1, peer, now));
+            assert_eq!(ok!(drain).raw(), c2.raw());
+
+            // C2 retires (2 retirements total): short stream yields and B wakes.
+            assert_eq!(slot.retire_hardirq(2, 2), 1);
+            assert!(tr.compute_share_blocker(1, true, now).is_none());
+            assert!(tr.compute_yields_to_waiter(a, 1, false, now));
+            let gate_a = ok!(tr.register_waiter(a, 1, short, None, now));
             assert_eq!(tr.take_next_wakes(now, &mut wakes).0, 1);
             ok!(wakes[0].as_ref()).signal();
             assert!(shim::fence_is_signaled(gate_b.raw()));
