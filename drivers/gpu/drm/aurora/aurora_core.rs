@@ -2638,7 +2638,7 @@ mod tests {
             }
         }
         let ranges = &vm::CLASSIC_RENDER_CLIENT_RANGES;
-        eqs!(vm::CLASSIC_RENDER_POOL_BYTES => 255_888 * 1024,
+        eqs!(vm::CLASSIC_RENDER_POOL_BYTES => 268_176 * 1024,
             ranges.len() => 6 + vm::CLASSIC_RENDER_SLOTS);
         for s in 0..vm::CLASSIC_RENDER_SLOTS {
             let (base, size) = *ok!(ranges.get(6 + s));
@@ -8804,6 +8804,37 @@ mod tests {
              rt::ComputeRay::new(&aux, rt::Tier::Classic).err() => Some(EINVAL));
         for s in crate::chip::CHIPS.iter().filter(|s| s.is_classic()) {
             assert_eq!(ring::rt_tier(s), rt::Tier::Classic);
+        }
+    }
+
+    #[test]
+    fn test_classic_16k_target() {
+        let mut pkt = ring::DecodedCmd::zeroed().render;
+        pkt.width_px = 16384;
+        pkt.height_px = 16384;
+        pkt.samples = 1;
+        for (layers, uw, uh, clusters, entries) in [
+            (1, 32, 32, 1, 0x4_0000),
+            (1, 32, 16, 1, 0x8_0000),
+            (1, 16, 16, 1, 0x10_0000),
+            (2, 32, 32, 1, 0x8_0000),
+            (1, 32, 32, 2, 0x4_0000),
+        ] {
+            pkt.layers = layers;
+            pkt.utile_width_px = uw;
+            pkt.utile_height_px = uh;
+            let geo = cmd::ClassicGeometry::new(&pkt, 0, clusters, 16);
+            eqs!(geo.tilemap_bytes => entries * 5,
+                geo.tpc_bytes => entries * 8 * u64::from(clusters));
+            let mut limit = None;
+            let result = queue::check_classic_target(&geo, |b| limit = Some((b.need, b.avail)));
+            if entries > 0x4_0000 {
+                eqs!(result => Err(E2BIG), limit => Some((geo.tilemap_bytes, 0x14_0000)));
+            } else if clusters > 1 {
+                eqs!(result => Err(E2BIG), limit => Some((geo.tpc_bytes, 0x20_0000)));
+            } else {
+                eqs!(result => Ok(()), limit => None);
+            }
         }
     }
 

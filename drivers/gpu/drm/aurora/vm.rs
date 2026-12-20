@@ -66,11 +66,13 @@ const C_AUX_GVA: u64 = 0x70_0604_0000;
 const C_CTX_STORE_GVA: u64 = 0x70_0608_0000;
 
 pub(crate) const CLASSIC_RENDER_SLOTS: usize = 48;
-/// Initial pass slots allocated for a new Classic render pool (`4 × 3.28 MiB ≈ 13.1 MiB`).
+/// Initial pass slots allocated for a new Classic render pool.
 /// Deeper render pipelines grow the pool on demand in powers of two up to [`CLASSIC_RENDER_SLOTS`].
 pub(crate) const CLASSIC_RENDER_INITIAL_SLOTS: usize = 4;
 pub(crate) const CLASSIC_TPC_BYTES: usize = 0x0020_0000;
-pub(crate) const CLASSIC_TILEMAP_BYTES: usize = 0x0010_0000;
+/// Each utile needs five tilemap bytes and eight TPC bytes per cluster.
+/// A single cluster can use the full TPC for 512 × 512 utiles.
+pub(crate) const CLASSIC_TILEMAP_BYTES: usize = CLASSIC_TPC_BYTES / 8 * 5;
 const PB_HEAP_BLOCKS: u32 = 512;
 pub(crate) const PB_HEAP_BYTES: usize = (PB_HEAP_BLOCKS as usize) * 0x20000;
 const PB_HEAP_GVA: u64 = 0x70_c000_0000;
@@ -155,7 +157,13 @@ const fn classic_compute_vm_bytes(seeds: u32, preempt_bytes: usize, ctx_bytes: u
     pool_bytes + state_bytes + COMPUTE_LIST_BYTES + preempt_bytes + ctx_bytes
 }
 
-const R_PASS_SPAN_BYTES: u64 = 0x28_0000 + CLASSIC_TILEMAP_BYTES as u64;
+const R_PASS_TPC_OFF: u64 = 0x8_0000;
+const R_PASS_TILEMAP_OFF: u64 = R_PASS_TPC_OFF + CLASSIC_TPC_BYTES as u64;
+const R_PASS_SPAN_BYTES: u64 = R_PASS_TILEMAP_OFF + CLASSIC_TILEMAP_BYTES as u64;
+const _: () = {
+    assert!(CLASSIC_TILEMAP_BYTES % PAGE_SIZE == 0);
+    assert!(R_PASS_SPAN_BYTES <= R_PASS_STRIDE_GVA);
+};
 
 pub(crate) const fn classic_render_client_ranges(
     seeds: u32,
@@ -3810,8 +3818,8 @@ impl Vm {
         let aux_gva = base + 0x30000;
         let scene_list_gva = base + 0x50000;
         let ct_meta_gva = if ct_meta_cap > 0 { base + 0x60000 } else { 0 };
-        let tpc_gva = base + 0x080000;
-        let tilemap_gva = base + 0x280000;
+        let tpc_gva = base + R_PASS_TPC_OFF;
+        let tilemap_gva = base + R_PASS_TILEMAP_OFF;
 
         let pre0 = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[0])?;
         let pre1 = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[1])?;

@@ -952,6 +952,26 @@ pub(crate) fn may_defer_doorbell(
     m5: bool, target_busy: bool, next: Option<&DecodedCmd>, ends_run: bool,
 ) -> bool { m5 && match next { Some(cmd) => target_busy && !cmd.has_timestamps, None => ends_run } }
 
+pub(crate) fn check_classic_target(
+    geo: &ClassicGeometry, warn: impl FnOnce(&shim::RenderTargetBytes),
+) -> Result {
+    let (need, avail) = if geo.tilemap_bytes > CLASSIC_TILEMAP_BYTES as u64 {
+        (geo.tilemap_bytes, CLASSIC_TILEMAP_BYTES as u64)
+    } else if geo.tpc_bytes > CLASSIC_TPC_BYTES as u64 {
+        (geo.tpc_bytes, CLASSIC_TPC_BYTES as u64)
+    } else {
+        return Ok(());
+    };
+    warn(&shim::RenderTargetBytes {
+        tilemap: geo.tilemap_bytes,
+        record: geo.tilemap_bytes,
+        tpc: geo.tpc_bytes,
+        need,
+        avail,
+    });
+    Err(E2BIG)
+}
+
 /// Scratch for a clustered TA is live until that TA completes. Keep the existing
 /// pool allocation but give consecutive passes distinct page-aligned slices.
 /// The render pipe lock protects both this cursor and the pass stamp ring.
@@ -10113,23 +10133,9 @@ impl Queue {
                             let probe_geo = ClassicGeometry::new(
                                 &cmd.render, 0, self.num_clusters, self.spec.gpu_gen,
                             );
-                            if probe_geo.tpc_bytes > CLASSIC_TPC_BYTES as u64
-                                || probe_geo.tilemap_bytes > CLASSIC_TILEMAP_BYTES as u64 {
-                                let (need, avail) =
-                                    if probe_geo.tilemap_bytes > CLASSIC_TILEMAP_BYTES as u64 {
-                                        (probe_geo.tilemap_bytes, CLASSIC_TILEMAP_BYTES as u64)
-                                    } else { (probe_geo.tpc_bytes, CLASSIC_TPC_BYTES as u64) };
-                                self.fw.warn_render_target(
-                                    E2BIG,
-                                    &cmd.render,
-                                    &shim::RenderTargetBytes {
-                                        tilemap: probe_geo.tilemap_bytes,
-                                        record: probe_geo.tilemap_bytes, tpc: probe_geo.tpc_bytes,
-                                        need, avail,
-                                    },
-                                );
-                                return Err(E2BIG);
-                            }
+                            check_classic_target(&probe_geo, |bytes| {
+                                self.fw.warn_render_target(E2BIG, &cmd.render, bytes);
+                            })?;
                             if render_scs.needed != 0 {
                                 let have = self.vm.classic_scs_render_seeds();
                                 if have == 0 { return Err(ENOMEM); }
