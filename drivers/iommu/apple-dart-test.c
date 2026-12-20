@@ -3959,6 +3959,74 @@ static void apple_dart_test_ave_text_prot(struct kunit *test)
 	}
 	KUNIT_EXPECT_EQ(test, count, 2);
 	iommu_put_resv_regions(dev, &regions);
+
+	/* Shared multi-tuple TEXT reservation narrows both encoders to read-only. */
+	{
+		static const struct {
+			const char *path;
+			u64 text_dva;
+			u64 data_phys;
+			u64 data_dva;
+		} shared[] = {
+			{ "/kunit-ave-bus/encoder-shared0", 0x10000000000ULL,
+			  0x121154000ULL, 0x10000154000ULL },
+			{ "/kunit-ave-bus/encoder-shared1", 0x10100000000ULL,
+			  0x121288000ULL, 0x10100154000ULL },
+		};
+
+		for (unsigned int i = 0; i < ARRAY_SIZE(shared); i++) {
+			struct device_node *snp __free(device_node) =
+				of_find_node_by_path(shared[i].path);
+
+			KUNIT_ASSERT_NOT_NULL(test, snp);
+			dev->of_node = snp;
+			fwspec.iommu_fwnode = of_fwnode_handle(snp);
+			INIT_LIST_HEAD(&regions);
+			count = 0;
+
+			apple_dart_get_resv_regions(dev, &regions);
+			list_for_each_entry(region, &regions, list) {
+				int prot = IOMMU_READ | IOMMU_CACHE;
+
+				if (region->dva == shared[i].text_dva) {
+					KUNIT_EXPECT_EQ(test, region->start, 0x121000000ULL);
+					KUNIT_EXPECT_EQ(test, region->length, 0x154000);
+				} else {
+					KUNIT_EXPECT_EQ(test, region->dva, shared[i].data_dva);
+					KUNIT_EXPECT_EQ(test, region->start, shared[i].data_phys);
+					KUNIT_EXPECT_EQ(test, region->length, 0x134000);
+					prot |= IOMMU_WRITE;
+				}
+				KUNIT_EXPECT_EQ(test, region->type, IOMMU_RESV_TRANSLATED);
+				KUNIT_EXPECT_EQ(test, region->prot, prot);
+				count++;
+			}
+			KUNIT_EXPECT_EQ(test, count, 2);
+			iommu_put_resv_regions(dev, &regions);
+		}
+	}
+
+	/* Duplicate phandle tuples in iommu-addresses are rejected (prot stays RW). */
+	{
+		struct device_node *dnp __free(device_node) =
+			of_find_node_by_path("/kunit-ave-bus/encoder-dup");
+
+		KUNIT_ASSERT_NOT_NULL(test, dnp);
+		dev->of_node = dnp;
+		fwspec.iommu_fwnode = of_fwnode_handle(dnp);
+		INIT_LIST_HEAD(&regions);
+		count = 0;
+
+		apple_dart_get_resv_regions(dev, &regions);
+		list_for_each_entry(region, &regions, list) {
+			KUNIT_EXPECT_EQ(test, region->type, IOMMU_RESV_TRANSLATED);
+			KUNIT_EXPECT_EQ(test, region->prot,
+					IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE);
+			count++;
+		}
+		KUNIT_EXPECT_EQ(test, count, 2);
+		iommu_put_resv_regions(dev, &regions);
+	}
 }
 
 static void apple_dart_test_hib_defer_probe(struct kunit *test)
@@ -4139,15 +4207,17 @@ static void apple_dart_test_retained_mtp_translated_ias(struct kunit *test)
  */
 static void apple_dart_test_iova_to_dva_hw_ias(struct kunit *test)
 {
-	struct apple_dart dart = { };
+	struct apple_dart *dart;
 	struct apple_dart_domain dd = { };
 	u64 dva = 0;
 
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
 	dd.domain.type = IOMMU_DOMAIN_DMA;
-	dd.stream_maps[0].dart = &dart;
+	dd.stream_maps[0].dart = dart;
 
 	/* T8103 32-bit AOP DART with full 32-bit table: 36-bit direct IOVA truncates to 32-bit. */
-	dart.ias = 32;
+	dart->ias = 32;
 	dd.mask = DMA_BIT_MASK(32);
 	dd.domain.geometry.aperture_start = 0;
 	dd.dma_offset = 0;
@@ -4155,7 +4225,7 @@ static void apple_dart_test_iova_to_dva_hw_ias(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dva, 0x05834000ULL);
 
 	/* T8142 42-bit DART narrowed to 29-bit table: 41-bit DVA inside hw IAS is rejected. */
-	dart.ias = 42;
+	dart->ias = 42;
 	dd.mask = DMA_BIT_MASK(29);
 	dd.domain.geometry.aperture_start = 0x02000000ULL;
 	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, 0x1059a138000ULL, &dva),
@@ -4164,7 +4234,7 @@ static void apple_dart_test_iova_to_dva_hw_ias(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dva, 0x04000000ULL);
 
 	/* 32-bit DART narrowed to 28-bit: bit in IAS fails, bit above truncates. */
-	dart.ias = 32;
+	dart->ias = 32;
 	dd.mask = DMA_BIT_MASK(28);
 	dd.domain.geometry.aperture_start = 0;
 	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, 0x20000000ULL, &dva),
@@ -4173,7 +4243,7 @@ static void apple_dart_test_iova_to_dva_hw_ias(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dva, 0x05834000ULL);
 
 	/* 42-bit DART, 36-bit table at 1 TiB: matching prefix passes, mismatch fails. */
-	dart.ias = 42;
+	dart->ias = 42;
 	dd.mask = DMA_BIT_MASK(36);
 	dd.domain.geometry.aperture_start = BIT_ULL(40);
 	KUNIT_EXPECT_EQ(test,
@@ -4183,8 +4253,28 @@ static void apple_dart_test_iova_to_dva_hw_ias(struct kunit *test)
 			apple_dart_iova_to_dva(&dd, BIT_ULL(41) + 0x100000ULL, &dva),
 			-ERANGE);
 
-	/* Addition overflow with dma_offset is always rejected. */
+	/* J700 DCP firmware uses low IOVAs alongside the 1 TiB DMA window. */
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, 0x1ea0000, &dva), 0);
+	KUNIT_EXPECT_EQ(test, dva, 0x1ea0000ULL);
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, 0x75f8000, &dva), 0);
+	KUNIT_EXPECT_EQ(test, dva, 0x75f8000ULL);
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, dd.mask, &dva), 0);
+	KUNIT_EXPECT_EQ(test, dva, dd.mask);
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, dd.mask + 1, &dva), -ERANGE);
+
+	dd.domain.type = IOMMU_DOMAIN_DMA_FQ;
+	dd.domain.geometry.aperture_start = BIT_ULL(36);
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, 0x1ea0000, &dva), 0);
+	KUNIT_EXPECT_EQ(test, dva, 0x1ea0000ULL);
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, 0x75f8000, &dva), 0);
+	KUNIT_EXPECT_EQ(test, dva, 0x75f8000ULL);
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, BIT_ULL(36), &dva), 0);
+	KUNIT_EXPECT_EQ(test, dva, 0ULL);
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, BIT_ULL(37), &dva), -ERANGE);
+
+	/* Offset domains still require the translated prefix and reject overflow. */
 	dd.dma_offset = 0x1000;
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, 0x1ea0000, &dva), -ERANGE);
 	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, U64_MAX, &dva), -ERANGE);
 }
 
