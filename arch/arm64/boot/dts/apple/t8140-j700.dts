@@ -671,6 +671,7 @@
 
 &sep {
 	status = "okay";
+	apple,firmware-gated-biometric-sensor;
 };
 
 /*
