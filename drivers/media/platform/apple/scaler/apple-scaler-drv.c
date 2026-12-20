@@ -546,11 +546,12 @@ static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplan
 	u32 w = pix->width, h = pix->height;
 	struct v4l2_pix_format_mplane in = *pix;
 
-	if (!asc_fmt_ok(asc, f) && asc->variant->fw_fronted)
-		f = asc_find_format(default_fourcc == V4L2_PIX_FMT_ARGB32 ?
-				    V4L2_PIX_FMT_ABGR32 : V4L2_PIX_FMT_NV12);
-	else if (!asc_fmt_ok(asc, f))
-		f = asc_find_format(default_fourcc);
+	if (!asc_fmt_ok(asc, f)) {
+		if (asc->variant->fw_fronted && default_fourcc != V4L2_PIX_FMT_ABGR32)
+			f = asc_find_format(V4L2_PIX_FMT_NV12);
+		else
+			f = asc_find_format(default_fourcc);
+	}
 	if (asc->variant->fw_fronted) {
 		/* the builder's range: even sizes, 64 to 4096 */
 		w = clamp_t(u32, ALIGN(w, 2), MSR23_MIN_SIZE, MSR23_MAX_WIDTH);
@@ -742,7 +743,7 @@ static int asc_try_fmt_pair(const struct apple_scaler_ctx *ctx,
 		dst->width = ctx->dst_width_req ?: src->width;
 		dst->height = ctx->dst_height_req ?: src->height;
 	}
-	return asc_fill(ctx->asc, dst, src, V4L2_PIX_FMT_ARGB32);
+	return asc_fill(ctx->asc, dst, src, V4L2_PIX_FMT_ABGR32);
 }
 
 static int asc_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
@@ -756,7 +757,7 @@ static int asc_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct apple_scaler_ctx *ctx = asc_file_to_ctx(file);
 
-	return asc_fill(ctx->asc, &f->fmt.pix_mp, &ctx->src, V4L2_PIX_FMT_ARGB32);
+	return asc_fill(ctx->asc, &f->fmt.pix_mp, &ctx->src, V4L2_PIX_FMT_ABGR32);
 }
 
 static int asc_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
@@ -787,7 +788,7 @@ static int asc_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 
 	if (vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
 		return -EBUSY;
-	ret = asc_fill(ctx->asc, &f->fmt.pix_mp, &ctx->src, V4L2_PIX_FMT_ARGB32);
+	ret = asc_fill(ctx->asc, &f->fmt.pix_mp, &ctx->src, V4L2_PIX_FMT_ABGR32);
 	if (ret)
 		return ret;
 	ctx->dst_ycbcr_req = req.ycbcr_enc;
@@ -1137,8 +1138,8 @@ static int asc_open(struct file *file)
 	asc_fill(ctx->asc, &ctx->src, NULL, V4L2_PIX_FMT_NV12M);
 	ctx->dst.width = 1920;
 	ctx->dst.height = 1080;
-	ctx->dst.pixelformat = V4L2_PIX_FMT_ARGB32;
-	asc_fill(ctx->asc, &ctx->dst, &ctx->src, V4L2_PIX_FMT_ARGB32);
+	ctx->dst.pixelformat = V4L2_PIX_FMT_ABGR32;
+	asc_fill(ctx->asc, &ctx->dst, &ctx->src, V4L2_PIX_FMT_ABGR32);
 	ctx->crop = asc_full_rect(&ctx->src);
 	ctx->compose = asc_full_rect(&ctx->dst);
 	v4l2_fh_init(&ctx->fh, video_devdata(file));
@@ -2785,12 +2786,12 @@ struct apple_scaler_ctx *asc_kunit_alloc_ctx(struct apple_scaler *asc,
 	ctx->fh.m2m_ctx = m2m_ctx;
 	ctx->src.width = 640;
 	ctx->src.height = 480;
-	ctx->src.pixelformat = V4L2_PIX_FMT_ARGB32;
-	asc_fill(asc, &ctx->src, NULL, V4L2_PIX_FMT_ARGB32);
+	ctx->src.pixelformat = V4L2_PIX_FMT_ABGR32;
+	asc_fill(asc, &ctx->src, NULL, V4L2_PIX_FMT_ABGR32);
 	ctx->dst.width = 640;
 	ctx->dst.height = 480;
-	ctx->dst.pixelformat = V4L2_PIX_FMT_ARGB32;
-	asc_fill(asc, &ctx->dst, &ctx->src, V4L2_PIX_FMT_ARGB32);
+	ctx->dst.pixelformat = V4L2_PIX_FMT_ABGR32;
+	asc_fill(asc, &ctx->dst, &ctx->src, V4L2_PIX_FMT_ABGR32);
 	return ctx;
 }
 EXPORT_SYMBOL_IF_KUNIT(asc_kunit_alloc_ctx);

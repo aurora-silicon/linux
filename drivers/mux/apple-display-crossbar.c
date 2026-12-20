@@ -1849,9 +1849,21 @@ static int apple_dpxbar_domains(struct device *dev, struct apple_dpxbar *xbar)
 	struct device *pd;
 	int ret;
 
-	/* Older handoff-only trees have no Linux-managed domains. */
-	if (!of_property_present(dev->of_node, "power-domain-names"))
+	/*
+	 * Single-domain trees (T8142) attach their ATC USB power domain
+	 * directly to @dev via the platform bus. Manage @dev through common_pd
+	 * so idle USB-C ports can power-gate their ATC domains; handoff-only
+	 * trees with no power-domains leave dev->pm_domain unset.
+	 */
+	if (!of_property_present(dev->of_node, "power-domain-names")) {
+		if (!dev->pm_domain)
+			return 0;
+		ret = devm_pm_runtime_set_active_enabled(dev);
+		if (ret)
+			return ret;
+		xbar->common_pd = dev;
 		return 0;
+	}
 
 	pd = dev_pm_domain_attach_by_name(dev, "usb-aon");
 	if (IS_ERR_OR_NULL(pd))
@@ -2778,9 +2790,61 @@ static void apple_dpxbar_t8142_aux_acquire_test(struct kunit *test)
 			-EOPNOTSUPP);
 }
 
+static void apple_dpxbar_t8142_rpm_test(struct kunit *test)
+{
+	struct apple_dpxbar_pm_test_flags flags = { .fw_suspend = true, .fw_resume = true };
+	struct apple_dpxbar *xbar;
+	void *regs;
+
+	test->priv = &flags;
+	kunit_activate_static_stub(test, apple_dpxbar_suspend_via_firmware,
+				   apple_dpxbar_test_suspend_via_firmware);
+	kunit_activate_static_stub(test, apple_dpxbar_resume_via_firmware,
+				   apple_dpxbar_test_resume_via_firmware);
+
+	xbar = apple_dpxbar_test_alloc(test, "apple-dpxbar-t8142-rpm",
+				       &apple_dpxbar_hw_t8142, &regs);
+	KUNIT_ASSERT_EQ(test, devm_pm_runtime_enable(xbar->dev), 0);
+	xbar->common_pd = xbar->dev;
+
+	/* Idle crossbar starts suspended with no runtime PM references held. */
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(xbar->dev));
+	KUNIT_EXPECT_EQ(test, atomic_read(&xbar->dev->power.usage_count), 0);
+
+	/* Selecting an output resumes common_pd; deselecting suspends it again. */
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_set_t8142(&xbar->chip->mux[0], 2), 0);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_active(xbar->dev));
+	KUNIT_EXPECT_EQ(test, atomic_read(&xbar->dev->power.usage_count), 1);
+
+	/* Firmware sleep releases and restores the held common_pd reference. */
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_suspend(xbar->dev), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&xbar->dev->power.usage_count), 0);
+	KUNIT_EXPECT_TRUE(test, test_bit(0, &xbar->sleep_rpm_released));
+	memset(regs, 0, 0x1000);
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_pm_ops.resume(xbar->dev), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&xbar->dev->power.usage_count), 1);
+	KUNIT_EXPECT_FALSE(test, test_bit(0, &xbar->sleep_rpm_released));
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x44), 0x00200200U);
+
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_set_t8142(&xbar->chip->mux[0],
+						     MUX_IDLE_DISCONNECT), 0);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(xbar->dev));
+	KUNIT_EXPECT_EQ(test, atomic_read(&xbar->dev->power.usage_count), 0);
+
+	/* AUX acquire/release balances runtime PM references on common_pd. */
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_aux_acquire(&xbar->chip->mux[0],
+						       APPLE_DPXBAR_SRC_AUX0), 0);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_active(xbar->dev));
+	KUNIT_EXPECT_EQ(test, atomic_read(&xbar->dev->power.usage_count), 1);
+	apple_dpxbar_aux_release(&xbar->chip->mux[0]);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(xbar->dev));
+	KUNIT_EXPECT_EQ(test, atomic_read(&xbar->dev->power.usage_count), 0);
+}
+
 static struct kunit_case apple_dpxbar_test_cases[] = {
 	KUNIT_CASE(apple_dpxbar_hibernation_restore_test),
 	KUNIT_CASE(apple_dpxbar_t8142_aux_acquire_test),
+	KUNIT_CASE(apple_dpxbar_t8142_rpm_test),
 	{}
 };
 

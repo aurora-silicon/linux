@@ -381,6 +381,21 @@ static void centauri_ftab_entry_test(struct kunit *test)
 			-EINVAL);
 }
 
+static void centauri_aspm_sync_null_pdev_test(struct kunit *test)
+{
+	struct centauri *c = centauri_test_alloc(test);
+
+	/* Must be a safe no-op without a PCI device (synthetic test state). */
+	centauri_aspm_sync(NULL);
+	centauri_aspm_sync(c);
+	centauri_aspm_suspend(NULL);
+	centauri_aspm_suspend(c);
+	KUNIT_EXPECT_FALSE(test, c->aspm_sleep_held);
+	centauri_aspm_resume(NULL);
+	centauri_aspm_resume(c);
+	KUNIT_EXPECT_NULL(test, c->pdev);
+}
+
 static struct kunit_case centauri_pci_cases[] = {
 	KUNIT_CASE(centauri_pm_prepare_refuses_active_recovery_test),
 	KUNIT_CASE(centauri_pm_defers_and_requeues_recovery_test),
@@ -391,6 +406,7 @@ static struct kunit_case centauri_pci_cases[] = {
 	KUNIT_CASE(centauri_removing_refuses_recovery_and_boot_test),
 	KUNIT_CASE(centauri_ftab_validate_test),
 	KUNIT_CASE(centauri_ftab_entry_test),
+	KUNIT_CASE(centauri_aspm_sync_null_pdev_test),
 	{}
 };
 

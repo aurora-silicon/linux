@@ -71,7 +71,7 @@ impl Backend {
   Ok(false)
  }
  fn admission_open(&self)->Result {Ok(())}
- fn wait_deadline(&self,clock:&mut WaitClock,bound:u64)->Result<u64> {Ok(clock.deadline(rt::now_ns(),false,bound))}
+ fn wait_deadline(&self,clock:&mut WaitClock,_why:&str)->Result<u64> {Ok(clock.deadline(rt::now_ns(),false,rt::QUEUE_WAIT_NS))}
 }
 ''' + code + r'''
 fn run(mode:usize)->(Result,u64,usize) {

@@ -49,6 +49,7 @@ FIXTURE = r'''
 #define PM_SUSPEND_PREPARE 3
 #define PM_POST_SUSPEND 4
 #define EINVAL 22
+#define EOPNOTSUPP 95
 #define EPROBE_DEFER 517
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
@@ -207,6 +208,12 @@ static struct platform_device nhi_pdev;
 /* The port's PHY: one per port, a reference per NHI handle. */
 struct phy { unsigned refs, sets; bool planned; };
 static struct phy port_phy;
+static bool calibrated = true;
+static bool apple_atcphy_cio_sleep_supported(struct phy *phy)
+{
+	assert(phy == &port_phy && phy->refs);
+	return calibrated;
+}
 static struct mutex phy_lock = { L_PHY };
 
 static void phy_put_action(void *data)
@@ -239,7 +246,7 @@ static void apple_atcphy_cio_sleep_plan(struct phy *phy, bool planned)
 
 /* The NHI's DART: bound once per NHI. */
 static struct platform_device dart_pdev;
-static int dart_cio;
+static int dart_cio, bind_error;
 static int of_parse_phandle_with_args(struct device_node *np, const char *list, const char *cells,
 				      int index, struct of_phandle_args *args)
 {
@@ -255,6 +262,9 @@ static struct platform_device *of_find_device_by_node(struct device_node *np)
 static int apple_dart_cio_bind(struct device *dev, struct device *dart, void **cio)
 {
 	(void)dev; (void)dart;
+	assert(calibrated);
+	if (bind_error)
+		return bind_error;
 	*cio = &dart_cio;
 	return 0;
 }
@@ -267,7 +277,7 @@ struct apple_cio {
 	struct device_node *np;
 	struct dev_pm_domain_list *pd_list;
 	struct mutex lock, pcie_tunnel_lock;
-	bool removing, resume_recovery_failed;
+	bool removing, resume_recovery_failed, wake_restart_owed;
 	unsigned current_cable_info;
 	struct platform_device *nhi_pdev;
 	struct notifier_block pm_notifier_s2idle;
@@ -278,6 +288,7 @@ struct apple_nhi {
 	struct device *dev;
 	struct device_node *np;
 	struct apple_cio *acio;
+	void *tb;
 	void *cio_dart;
 	struct phy *cio_phy;
 	struct { int (*router_sleep)(struct tb_nhi *nhi); int (*router_wake)(struct tb_nhi *nhi); } ops;
@@ -287,6 +298,7 @@ struct apple_nhi {
 
 static int apple_nhi_cio_router_sleep(struct tb_nhi *nhi) { (void)nhi; return 0; }
 static int apple_nhi_cio_router_wake(struct tb_nhi *nhi) { (void)nhi; return 0; }
+static bool tb_cio_wake_aborted(void *tb) { (void)tb; return false; }
 
 static bool no_platform, s2idle_teardown;
 static bool pm_suspend_no_platform(void) { return no_platform; }
@@ -388,6 +400,23 @@ static void sleep_post(void)
 	call_chain(PM_POST_SUSPEND);
 }
 
+static void check_unbound(bool phy_ready, int dart_error, int expected)
+{
+	struct apple_nhi port = { .dev = &nhi_pdev.dev, .acio = &acio_port };
+
+	calibrated = phy_ready;
+	bind_error = dart_error;
+	device_lock(port.dev);
+	assert(apple_nhi_cio_bind_owner(&port) == expected);
+	assert(!port.cio_dart && !port.cio_cycles && !port.cio_phy);
+	assert(!port.ops.router_sleep && !port.ops.router_wake);
+	devres_release_all(port.dev);
+	device_unlock(port.dev);
+	assert(!port_phy.refs);
+	calibrated = true;
+	bind_error = 0;
+}
+
 int main(void)
 {
 	static struct dev_pm_domain_list pds = { 4 };
@@ -401,6 +430,14 @@ int main(void)
 	register_pm_notifier(&dwc3_nb);
 	register_pm_notifier(&teardown_nb);
 	acio_probe(&acio_port);
+
+#ifndef OLD_REF
+	/* A partial port must not install sleep callbacks or plan a PHY cycle. */
+	check_unbound(false, 0, -EOPNOTSUPP);
+	check_unbound(true, -EOPNOTSUPP, -EOPNOTSUPP);
+	check_unbound(true, -EPROBE_DEFER, -EPROBE_DEFER);
+	cases += 3;
+#endif
 	cable_start();
 
 	/* A suspend-to-idle with a PCIe tunnel up: planned ahead of DWC3, ended after the wake. */
@@ -568,7 +605,8 @@ def main():
         out = args.output or Path(tmp)
         out.mkdir(parents=True, exist_ok=True)
         if args.old_ref:
-            result = build_run(out, 'old', fixture(show(args.old_ref, ACIO), show(args.old_ref, SLEEP)))
+            old = fixture(show(args.old_ref, ACIO), show(args.old_ref, SLEEP))
+            result = build_run(out, 'old', '#define OLD_REF\n' + old)
             print(json.dumps({'old': result}, indent=2))
             return 1 if result['exit'] else 0
         acio, sleep = (ROOT / ACIO).read_text(), (ROOT / SLEEP).read_text()

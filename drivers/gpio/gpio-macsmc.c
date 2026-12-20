@@ -16,7 +16,6 @@
 #include <linux/mfd/macsmc.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
-#include <linux/soc/apple/t8132.h>
 #include <linux/unaligned.h>
 
 #define MAX_GPIO 64
@@ -39,7 +38,7 @@
 
 /*
  * Fallback for device trees that predate apple,output-templates on gP13: on
- * the T8132 boards (apple_t8132_managed_radio()) and the J716s, gP13 is the
+ * the affected T8132 boards and the J716s, gP13 is the
  * radio's power line (ADT /amfm/function-reg_on, on the J716s the N1's
  * pci-bridge0 function-reset), written as this template with the level in its
  * low bits and with no readback. A tree that lists gP13 in
@@ -547,6 +546,12 @@ static int macsmc_gpio_parse_templates(struct macsmc_gpio *smcgp)
 	return 0;
 }
 
+/* Only for old trees that lack the gP13 output template described above. */
+static const char * const macsmc_legacy_radio_machines[] = {
+	"apple,j713", "apple,j715", "apple,j604", "apple,j623",
+	"apple,j624", "apple,j773g", "apple,j716s", NULL,
+};
+
 static int macsmc_gpio_probe(struct platform_device *pdev)
 {
 	struct macsmc_gpio *smcgp;
@@ -574,7 +579,7 @@ static int macsmc_gpio_probe(struct platform_device *pdev)
 
 	if (smcgp->base_key == (smc_key)_SMC_KEY("gP\0\0") &&
 	    !macsmc_gpio_has_output_template(smcgp, MACSMC_LEGACY_RADIO_REG_ON_GPIO) &&
-	    (apple_t8132_managed_radio() || of_machine_is_compatible("apple,j716s"))) {
+	    of_machine_compatible_match(macsmc_legacy_radio_machines)) {
 		smcgp->output_template[MACSMC_LEGACY_RADIO_REG_ON_GPIO] =
 			MACSMC_LEGACY_RADIO_REG_ON_TEMPLATE;
 		set_bit(MACSMC_LEGACY_RADIO_REG_ON_GPIO, smcgp->output_template_valid);
@@ -646,7 +651,18 @@ static struct platform_driver macsmc_gpio_driver = {
 	},
 	.probe = macsmc_gpio_probe,
 };
-module_platform_driver(macsmc_gpio_driver);
+
+static int __init macsmc_gpio_driver_init(void)
+{
+	return platform_driver_register(&macsmc_gpio_driver);
+}
+fs_initcall(macsmc_gpio_driver_init);
+
+static void __exit macsmc_gpio_driver_exit(void)
+{
+	platform_driver_unregister(&macsmc_gpio_driver);
+}
+module_exit(macsmc_gpio_driver_exit);
 
 MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");
 MODULE_LICENSE("Dual MIT/GPL");

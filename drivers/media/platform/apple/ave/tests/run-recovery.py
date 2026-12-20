@@ -52,6 +52,8 @@ def main():
     dual_engine = not args.ref or 'struct ave_complete_pending {' in recovery
     if dual_engine:
         code += '#define TEST_AVE_DUAL_ENGINE 1\n'
+    if 'input_mem[2]' in header:
+        code += '#define TEST_AVE_MPLANE 1\n'
     code += source(recovery)
     for name in ('AVE_MAX_SLOTS', 'AVE_MAX_REFS', 'AVE_TILE_BUFS',
                  'AVE_ENTROPY_SETS', 'AVE_NEIGHBOUR_SETS', 'AVE_MAX_SESSIONS',

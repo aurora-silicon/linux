@@ -18,9 +18,10 @@ static inline int apple_atc_t602x_gate(bool own_wiring, u64 base, u64 size)
 	if (!own_wiring)
 		return -EOPNOTSUPP;
 
-	/* Only the four die-0 PHYs have qualified tunnel clocks. */
+	/* Die-0 PHYs (0-3) and M2 Ultra die-1 front PHYs (4-5) have qualified tunnel clocks. */
 	if (base != 0x703000000ULL && base != 0xb03000000ULL &&
-	    base != 0xf03000000ULL && base != 0x1303000000ULL)
+	    base != 0xf03000000ULL && base != 0x1303000000ULL &&
+	    base != 0x2703000000ULL && base != 0x2b03000000ULL)
 		return -EINVAL;
 
 	if (size < ACIOPHY_DP_PCLK_STAT + sizeof(u32))

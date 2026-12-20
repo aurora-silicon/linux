@@ -5696,6 +5696,11 @@ int hci_dev_close_sync(struct hci_dev *hdev)
 	hdev->flags &= BIT(HCI_RAW);
 	hci_dev_clear_volatile_flags(hdev);
 	hci_dev_clear_flag(hdev, HCI_CMD_DRAIN_WORKQUEUE);
+	hdev->suspended = false;
+	hdev->scanning_paused = false;
+	hdev->discovery_paused = false;
+	hdev->advertising_paused = false;
+	hdev->suspend_state = BT_RUNNING;
 
 	memset(hdev->eir, 0, sizeof(hdev->eir));
 	memset(hdev->dev_class, 0, sizeof(hdev->dev_class));
@@ -8116,3 +8121,7 @@ int hci_le_set_phy(struct hci_conn *conn, u8 tx_phys, u8 rx_phys)
 
 	return (err == -EEXIST) ? 0 : err;
 }
+
+#if IS_ENABLED(CONFIG_BT_KUNIT_TEST)
+#include "hci_sync_test.c"
+#endif

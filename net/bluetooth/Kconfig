@@ -152,4 +152,14 @@ config BT_FEATURE_DEBUG
 	  This provides an option to enable/disable debugging statements
 	  at runtime via the experimental features interface.
 
+config BT_KUNIT_TEST
+	bool "KUnit tests for Bluetooth core" if !KUNIT_ALL_TESTS
+	depends on BT && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Build KUnit tests into the Bluetooth core module to test HCI
+	  synchronization and controller lifecycle state transitions,
+	  including suspend/pause flag teardown across controller close
+	  and reset paths.
+
 source "drivers/bluetooth/Kconfig"
