@@ -1658,6 +1658,57 @@ static void ave_26b123_process_dyn_rc(struct kunit *test)
 }
 
 /*
+ * 26A428 Process commands carry no per-frame bit rate. A V4L2 bit-rate change
+ * while streaming must keep the session's rate there, not fail the frame
+ * (and with it the stream); 26B123 takes the new rate per frame.
+ */
+static void ave_26a428_live_bitrate(struct kunit *test)
+{
+	const enum ave_codec codecs[] = { AVE_CODEC_H264, AVE_CODEC_HEVC };
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(codecs); i++) {
+		enum ave_codec codec = codecs[i];
+		const struct ave_fw_layout *fw = &ave_layout_26a428;
+		struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+		struct ave_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+		struct ave_session *sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+		size_t len = fw->bytes[codec - 1][AVE_IMAGE_PROCESS];
+		u8 *cmd = kunit_kzalloc(test, len, GFP_KERNEL);
+		u32 rate;
+
+		KUNIT_ASSERT_NOT_NULL(test, ave);
+		KUNIT_ASSERT_NOT_NULL(test, ctx);
+		KUNIT_ASSERT_NOT_NULL(test, sess);
+		KUNIT_ASSERT_NOT_NULL(test, cmd);
+
+		ave->layout = fw;
+		ctx->ave = ave;
+		ctx->sess = sess;
+		ave_test_session(sess, codec, 1280, 720, false);
+		sess->frames = 5;
+
+		KUNIT_ASSERT_EQ(test, fw->process[codec - 1].bitrate, 0U);
+		/* The writer refuses a rate it cannot carry... */
+		KUNIT_EXPECT_EQ(test,
+				ave_build_process(ctx, cmd, len, 0, 0x8f0000000ULL,
+						  2000000U, false, false),
+				-EOPNOTSUPP);
+		/* ...so Process keeps the session rate on this layout. */
+		rate = ave_process_bitrate(fw, &sess->p, 2000000U);
+		KUNIT_EXPECT_EQ(test, rate, sess->p.bitrate);
+		KUNIT_EXPECT_EQ(test,
+				ave_build_process(ctx, cmd, len, 0, 0x8f0000000ULL,
+						  rate, false, false),
+				0);
+
+		KUNIT_EXPECT_EQ(test,
+				ave_process_bitrate(&ave_layout_26b123, &sess->p,
+						    2000000U),
+				2000000U);
+	}
+}
+
+/*
  * The M2 with the 27.2 stub: the reserved segment sizes select the 27.2
  * build's own start (device 12, handshake type 12) and the 26B123 layout;
  * the 13.5 build keeps the M2's 6070 start. Other sizes fall back to
@@ -3447,6 +3498,7 @@ static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_t6031_rejects_and_guards),
 	KUNIT_CASE(ave_26b123_layout),
 	KUNIT_CASE(ave_26b123_process_dyn_rc),
+	KUNIT_CASE(ave_26a428_live_bitrate),
 	KUNIT_CASE(ave_t8112_26b123_build),
 	KUNIT_CASE(ave_t8122_25g83_build),
 	KUNIT_CASE(ave_t8132_25g83_build),

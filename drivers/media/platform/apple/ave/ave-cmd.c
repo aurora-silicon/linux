@@ -213,6 +213,7 @@ int ave_cmd_process(struct ave_ctx *ctx, unsigned int slot,
 	cmd = ave_ipc_cmd(ave, buf, len);
 	if (!cmd)
 		return -EBUSY;
+	bitrate = ave_process_bitrate(fw, p, bitrate);
 	ret = ave_build_process_planes(ctx, cmd, len, slot, y, uv, bitrate,
 				       force_key, last);
 	if (ret)

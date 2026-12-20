@@ -1215,6 +1215,20 @@ static u32 ave_live_rate(const struct ave_ctx *ctx, u32 rate)
 	return ave_scale_rate(rate, p->fps_int, fps_num, fps_den);
 }
 
+/*
+ * The bit rate a Process command carries for a live V4L2 bit rate. A layout
+ * without a per-frame bit rate keeps the rate its session started with, so a
+ * rate change while streaming waits for the next session instead of failing
+ * the stream.
+ */
+u32 ave_process_bitrate(const struct ave_fw_layout *fw,
+			const struct ave_params *p, u32 bitrate)
+{
+	if (!fw->process[p->codec - 1].bitrate)
+		return p->bitrate;
+	return bitrate;
+}
+
 int ave_build_process_planes(struct ave_ctx *ctx, u8 *cmd, size_t len,
 			     unsigned int slot, dma_addr_t y, dma_addr_t uv,
 			     u32 bitrate, bool force_key, bool last)
