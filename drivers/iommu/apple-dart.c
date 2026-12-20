@@ -3674,7 +3674,13 @@ static int apple_dart_iova_to_dva(const struct apple_dart_domain *dart_domain,
 			     ~dart_domain->mask;
 		window = ((u64)dart_domain->domain.geometry.aperture_start +
 			  (u64)dart_domain->dma_offset) & check_mask;
-		if ((addr & check_mask) != window)
+		/*
+		 * DCP firmware can supply table-relative IOVAs even when
+		 * the DMA allocator uses a high window. With no DMA offset,
+		 * those addresses fit the table without dropping any bits.
+		 */
+		if ((addr & check_mask) != window &&
+		    (dart_domain->dma_offset || addr > dart_domain->mask))
 			return -ERANGE;
 	}
 	*dva = addr & dart_domain->mask;
