@@ -2979,8 +2979,10 @@ static int apple_probe_per_dcp(struct device *dev,
 		return -ENOMEM;
 	ret = drm_crtc_init_with_planes(drm, &crtc->base, planes[0], NULL,
 					&apple_crtc_funcs, NULL);
-	if (ret)
+	if (ret) {
+		kfree(crtc);
 		return ret;
+	}
 
 	drm_crtc_helper_add(&crtc->base, &apple_crtc_helper_funcs);
 	/*
