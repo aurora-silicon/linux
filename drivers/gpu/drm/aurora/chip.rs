@@ -1686,7 +1686,10 @@ impl ChipSpec {
     /// Idle reclaim needs a drain check for every engine using the VM.
     #[inline]
     pub(crate) const fn private_heap(&self) -> bool {
-        self.is_classic_or_tier3() || matches!(self.cmd_abi, CmdAbi::SksmHal200 | CmdAbi::SksmHal300)
+        match self.cmd_abi {
+            CmdAbi::Classic => self.is_classic_or_tier3(),
+            CmdAbi::SksmHal200 | CmdAbi::SksmHal300 | CmdAbi::SksmHal400 => true,
+        }
     }
 
     #[inline]
@@ -2856,7 +2859,8 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         &KLPT_PREALLOC_MERGED,
         u32::MAX,
         0,
-        32768,
+        /* 48 KiB tile buffer, matching G16G (M4), G16C (M4 Max), and G17P. */
+        49152,
         256,
         5,
         62,
@@ -3239,6 +3243,15 @@ pub(crate) struct Topology {
 }
 
 impl Topology {
+    pub(crate) fn memory_ledger(&self, spec: &ChipSpec) -> crate::gem::Ledger {
+        let limits = crate::gem::Ledger::new(self.memory_limit, self.client_memory_limit);
+        if spec.private_heap() {
+            limits.with_private_heap(self.total_system_ram)
+        } else {
+            limits
+        }
+    }
+
     pub(crate) fn discover(
         spec: &ChipSpec,
         sgx_base: *mut u8,

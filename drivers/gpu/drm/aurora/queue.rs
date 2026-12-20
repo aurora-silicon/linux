@@ -2905,6 +2905,8 @@ pub(crate) struct SksmComputeGraph {
     kill_cookie: u64,
     /// Persists firmware kill ack even if the rolling cookie ring wraps.
     kill_acked: AtomicBool,
+    /// Reset generation (+1) at which `ContextKilled` was first observed settled.
+    kill_ack_rgen: AtomicU64,
     quarantine_rgen: u64,
     pinned_vm: Option<Arc<Vm>>,
     quarantine_claim: Option<QuotaClaim>,
@@ -3697,7 +3699,9 @@ impl SksmComputeGraph {
         if self.held_until_stop { return stopped; }
         let killed = self.kill_cookie != 0;
         let acked = killed && self.observe_kill_ack(was_killed);
-        let restarted = cur_rgen > self.quarantine_rgen;
+        let restarted = quarantine_restarted_since_kill(
+            killed, acked, cur_rgen, self.quarantine_rgen, &self.kill_ack_rgen,
+        );
         quarantine_settled(
             killed, acked,
             || self.is_drained() && self.pool_settled(), restarted, stopped,
@@ -3917,7 +3921,7 @@ impl SksmComputeGraph {
                 last_target_stamp: None, submitted: 0, wn_since: None, room_since: None,
                 m5_installed: false, m5_install_end: None, consume_since: None, policy: *policy,
                 owner_pid, started: 0, kick_parent: KickParent::none(), kill_cookie: 0,
-                kill_acked: AtomicBool::new(false),
+                kill_acked: AtomicBool::new(false), kill_ack_rgen: AtomicU64::new(0),
                 quarantine_rgen: 0, pinned_vm: None, quarantine_claim: None,
                 held_until_stop: false,
             }? Error),
@@ -4152,6 +4156,7 @@ impl SksmComputeGraph {
                 g.last_target_stamp = None;
                 g.kill_cookie = 0;
                 g.kill_acked.store(false, Ordering::Release);
+                g.kill_ack_rgen.store(0, Ordering::Release);
                 drop(g.quarantine_claim.take());
                 drop(g.ctx.consumed());
                 fw.return_sksm_comp_graph(g);
@@ -4349,6 +4354,8 @@ pub(crate) struct SksmRenderGraph {
     kill_cookie: u64,
     /// Persists firmware kill ack even if the rolling cookie ring wraps.
     kill_acked: AtomicBool,
+    /// Reset generation (+1) at which `ContextKilled` was first observed settled.
+    kill_ack_rgen: AtomicU64,
     quarantine_rgen: u64,
     pinned_vm: Option<Arc<Vm>>,
     quarantine_claim: Option<QuotaClaim>,
@@ -4942,10 +4949,14 @@ impl SksmRenderGraph {
         if self.held_until_stop { return stopped; }
         let killed = self.kill_cookie != 0;
         let acked = killed && self.observe_kill_ack(was_killed);
-        quarantine_settled(
-            killed, acked, || self.is_drained(),
-            cur_rgen > self.quarantine_rgen, stopped,
-        )
+        let restarted = quarantine_restarted_since_kill(
+            killed, acked, cur_rgen, self.quarantine_rgen, &self.kill_ack_rgen,
+        );
+        quarantine_settled(killed, acked, || self.is_drained(), restarted, stopped)
+            && compute_quarantine_pool_settled(
+                self.is_m5, self.queues_published() && self.plan_pool_used,
+                || self.is_drained(), restarted, stopped,
+            )
     }
     pub(crate) fn qids(&self) -> [u32; 2] { [self.ta_qid, self.fs_qid] }
     fn scrub_bulk(&self) -> Result {
@@ -5253,7 +5264,7 @@ impl SksmRenderGraph {
         let (ta_kick_gva, ta_kick_bytes) = lay.range(RendObj::TaKickRing);
         let (fs_kick_gva, fs_kick_bytes) = lay.range(RendObj::FsKickRing);
         let (desc_gva, desc_bytes) = lay.range(RendObj::Descriptors);
-        let per_render_meta = pb_layout.wide_render_pool && !is_hal400;
+        let per_render_meta = (pb_layout.wide_render_pool || is_v26b123) && !is_hal400;
         let pb_bytes = pb_layout.bytes();
         let obj_pred = cmd::render_graph_object().ok_or(EOVERFLOW)?;
         let pb_token = fw.next_pb_token();
@@ -5327,6 +5338,7 @@ impl SksmRenderGraph {
                 registered_sleep_epoch,
                 aux_fb_dirty <- pin_init::init_array_from_fn(|_| true),
                 kill_cookie: 0, kill_acked: AtomicBool::new(false),
+                kill_ack_rgen: AtomicU64::new(0),
                 quarantine_rgen: 0, pinned_vm: None, quarantine_claim: None,
                 held_until_stop: false,
                 _qids: RenderQids { fw: fw_qids, ta: *ta_qid, fs: *fs_qid },
@@ -5600,6 +5612,7 @@ impl SksmRenderGraph {
                 g.last_target_stamp = None;
                 g.kill_cookie = 0;
                 g.kill_acked.store(false, Ordering::Release);
+                g.kill_ack_rgen.store(0, Ordering::Release);
                 drop(g.quarantine_claim.take());
                 let rebound = g.previous_queues.is_none();
                 if rebound { drop(g.ctx.consumed()); }
@@ -7277,6 +7290,29 @@ pub(crate) fn persist_kill_ack(
         return true;
     }
     false
+}
+/// Tracks whether a GPU restart completed *after* `ContextKilled` was first observed at a
+/// settled generation (non-recovery). On non-M5 SKSM firmware, `ContextKill` itself can
+/// trigger a fault/recovery generation bump before the firmware finishes dropping internal
+/// references to unretired kicks on the pool; counting that recovery as a post-kill restart
+/// would prematurely emit `DEVCTL_FREELIST_RELEASE` on an active pool slot.
+pub(crate) fn quarantine_restarted_since_kill(
+    killed: bool, acked: bool, cur_rgen: u64, quarantine_rgen: u64, kill_ack_rgen: &AtomicU64,
+) -> bool {
+    if !killed {
+        return cur_rgen > quarantine_rgen;
+    }
+    if !acked {
+        return false;
+    }
+    let encoded = cur_rgen.saturating_add(1);
+    let latched = match kill_ack_rgen.compare_exchange(
+        0, encoded, Ordering::AcqRel, Ordering::Acquire,
+    ) {
+        Ok(_) => encoded,
+        Err(prev) => prev,
+    };
+    encoded > latched
 }
 pub(crate) fn compute_quarantine_pool_settled(
     is_m5: bool, pool_used: bool, drained_and_counters: impl FnOnce() -> bool, restarted: bool,
@@ -14447,6 +14483,7 @@ impl Queue {
             (u64::from(qid) + 1) | (sc.submitted.wrapping_add(1) << 16), kill, failed,
         );
         sc.kill_acked.store(false, Ordering::Release);
+        sc.kill_ack_rgen.store(0, Ordering::Release);
         self.fw.log_sksm_quarantine(
             "compute", qid, self.vm.asid(), log_drained, sc.submitted,
             sc.item_prod, sc.read_item_done(),
@@ -14522,6 +14559,7 @@ impl Queue {
             failed,
         );
         sr.kill_acked.store(false, Ordering::Release);
+        sr.kill_ack_rgen.store(0, Ordering::Release);
         let (d_ta, d_fs) = sr.read_pair_done();
         fw.log_sksm_quarantine(
             "render", sr.fs_qid, vm.asid(), log_drained, sr.submitted,

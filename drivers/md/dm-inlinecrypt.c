@@ -74,9 +74,10 @@ static void inlinecrypt_dtr(struct dm_target *ti)
 			blk_crypto_evict_key(ctx->dev->bdev, &ctx->key);
 		dm_put_device(ti, ctx->dev);
 	}
-	kfree(ctx->key_ref);
+	kfree_sensitive(ctx->key_ref);
 	kfree_sensitive(ctx->cipher_string);
 	kfree_sensitive(ctx);
+	ti->private = NULL;
 }
 
 #ifdef CONFIG_KEYS
@@ -255,6 +256,12 @@ static int inlinecrypt_ctr_optional(struct dm_target *ti,
 	if (err)
 		return err;
 
+	/* This is the final group. Never ignore a trailing key type. */
+	if (as.argc != opt_params) {
+		ti->error = _args[0].error;
+		return -EINVAL;
+	}
+
 	while (opt_params--) {
 		opt_string = dm_shift_arg(&as);
 		if (!opt_string) {
@@ -338,13 +345,15 @@ static int inlinecrypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 
 	if (argc < 5) {
 		ti->error = "Not enough arguments";
-		return -EINVAL;
+		err = -EINVAL;
+		goto out;
 	}
 
 	ctx = kzalloc_obj(*ctx);
 	if (!ctx) {
 		ti->error = "Out of memory";
-		return -ENOMEM;
+		err = -ENOMEM;
+		goto out;
 	}
 	ti->private = ctx;
 
@@ -460,6 +469,9 @@ static int inlinecrypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 bad:
 	inlinecrypt_dtr(ti);
 out:
+	/* Wipe the original token, including any keyring size prefix. */
+	if (argc > 1)
+		memzero_explicit(argv[1], strlen(argv[1]));
 	memzero_explicit(key_bytes, sizeof(key_bytes));
 	return err;
 }

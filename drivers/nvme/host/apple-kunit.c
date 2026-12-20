@@ -1206,6 +1206,28 @@ static void apple_nvme_test_remove_dead_ctrl_work_order(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, kref_read(&dev->kobj.kref), refs_before);
 }
 
+static void apple_nvme_test_inline_crypto_key_size(struct kunit *test)
+{
+	static const unsigned int sizes[] = {
+		32, 63, 64, 65, BLK_CRYPTO_MAX_HW_WRAPPED_KEY_SIZE,
+	};
+	u8 opaque[BLK_CRYPTO_MAX_HW_WRAPPED_KEY_SIZE] = {};
+	struct blk_crypto_key key;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(sizes); i++) {
+		KUNIT_ASSERT_EQ(test, blk_crypto_init_key(&key, opaque, sizes[i],
+				BLK_CRYPTO_KEY_TYPE_HW_WRAPPED,
+				BLK_ENCRYPTION_MODE_AES_256_XTS, 8, 4096,
+				BLK_CRYPTO_CFG_ALLOW_HW), 0);
+		kunit_warning_suppress(test) {
+			KUNIT_EXPECT_EQ_MSG(test, apple_nvme_crypto_key_supported(&key),
+					    sizes[i] == 64, "size %u", sizes[i]);
+			KUNIT_EXPECT_SUPPRESSED_WARNING_COUNT(test, 0);
+		}
+	}
+}
+
 /* Synthetic bytes only. No controller, SEP or live request is involved. */
 static void apple_nvme_test_inline_crypto_tcb(struct kunit *test)
 {
@@ -1267,6 +1289,7 @@ static void apple_nvme_test_inline_crypto_tcb(struct kunit *test)
 }
 
 static struct kunit_case apple_nvme_test_cases[] = {
+	KUNIT_CASE(apple_nvme_test_inline_crypto_key_size),
 	KUNIT_CASE(apple_nvme_test_inline_crypto_tcb),
 	KUNIT_CASE(apple_nvme_test_inval_status),
 	KUNIT_CASE(apple_nvme_test_inval_fault_injection),

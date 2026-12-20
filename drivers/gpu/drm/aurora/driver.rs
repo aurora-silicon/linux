@@ -498,14 +498,17 @@ impl platform::Driver for AuroraPlatformDriver {
                 dev: &kernel::device::Device,
                 raw_dev: *mut bindings::device,
                 mut spec: &'static chip::ChipSpec,
-            ) -> Result<&'static chip::ChipSpec> {
-                if let Some(fw_ver) = crate::abi::read_os_fw_version(raw_dev) {
-                    spec = chip::select_sksm_for_fw(spec, fw_ver);
-                    let prof = crate::abi::select_profile(spec, raw_dev);
+            ) -> Result<(&'static chip::ChipSpec, &'static crate::abi::AbiProfile)> {
+                let version = crate::fw_compat::read_os_fw_version(dev);
+                if let Some(ver) = version {
+                    spec = chip::select_sksm_for_fw(spec, ver);
+                }
+                let prof = crate::abi::select_profile(spec, version);
+                if let Some(fw_ver) = version {
                     if crate::abi::firmware_predates_profile(spec, prof, fw_ver) {
-                        dev_err!(
+                        dev_info!(
                             dev,
-                            "Aurora GPU: {} runs only {}.{}.{} (26B123) GPU firmware, but macOS {}.{}.{} firmware is booted; not starting the GPU\n",
+                            "Aurora GPU: {} needs firmware >= {}.{}.{}, booted {}.{}.{}\n",
                             spec.name,
                             prof.major,
                             prof.minor,
@@ -518,9 +521,9 @@ impl platform::Driver for AuroraPlatformDriver {
                     }
                 }
                 crate::abi::validate_device_handoff(spec, raw_dev)?;
-                Ok(spec)
+                Ok((spec, prof))
             }
-            let spec = select_and_validate_fw(dev, raw_dev, spec)?;
+            let (spec, profile) = select_and_validate_fw(dev, raw_dev, spec)?;
             // SAFETY: `pdev` embeds `struct device` at `bindings::platform_device::dev`.
             let raw_pdev =
                 unsafe { kernel::container_of!(raw_dev, bindings::platform_device, dev) };
@@ -776,14 +779,10 @@ impl platform::Driver for AuroraPlatformDriver {
             /* Stage 4: RTKit firmware boot. The firmware reads the ledger's pressure for the kills it
              * holds (`fw::sksm_kill_now`). */
             dev_dbg!(dev, "Aurora GPU probe [4/5]: starting RTKit firmware\n");
-            let mut limits = crate::gem::Ledger::new(topo.memory_limit, topo.client_memory_limit);
-            if spec.private_heap() {
-                limits = limits.with_private_heap(topo.total_system_ram);
-            }
-            let ledger = Arc::new(limits, GFP_KERNEL)?;
+            let ledger = Arc::new(topo.memory_ledger(spec), GFP_KERNEL)?;
             let fw = Firmware::boot(
                 raw_dev,
-                raw_pdev,
+                profile,
                 spec,
                 &topo,
                 &opp,

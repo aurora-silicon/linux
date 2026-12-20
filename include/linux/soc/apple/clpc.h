@@ -11,6 +11,7 @@ struct apple_clpc_ane;
 
 #if IS_REACHABLE(CONFIG_APPLE_CLPC)
 int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out);
+bool apple_clpc_gpu_has_demand(const struct apple_clpc_gpu *gpu);
 void apple_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active);
 void apple_clpc_gpu_set_busy(struct apple_clpc_gpu *gpu, unsigned int permille);
 void apple_clpc_gpu_clear_busy(struct apple_clpc_gpu *gpu);
@@ -29,6 +30,12 @@ static inline int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu *
 	*out = NULL;
 	return device_property_present(dev, "apple,clpc") ? -ENODEV : 0;
 }
+
+static inline bool apple_clpc_gpu_has_demand(const struct apple_clpc_gpu *gpu)
+{
+	return false;
+}
+
 static inline void apple_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active) {}
 static inline void apple_clpc_gpu_set_busy(struct apple_clpc_gpu *gpu, unsigned int permille) {}
 static inline void apple_clpc_gpu_clear_busy(struct apple_clpc_gpu *gpu) {}

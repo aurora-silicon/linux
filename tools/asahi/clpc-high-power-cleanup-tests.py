@@ -95,11 +95,13 @@ struct apple_clpc {
     bool has_pmc, stopped, high_power, high_power_sent, policy_nb_added, low_power, cpuhp_added;
     bool low_power_notice, low_power_sent;
     bool cpg_keepalive_synced;
+    bool adapter_cap_active;
     /* the record counter: high_power_seq before the Low Power notice, zetm_seq after */
     u8 high_power_seq, zetm_seq;
     enum platform_profile_option profile;
     unsigned long power_next, ane_until;
     unsigned low_power_khz, low_power_mw, ane_qos_khz, nr_clusters, agent, mask, saved_floor;
+    unsigned low_power_gpu_cap_mw, adapter_gpu_cap_mw;
     unsigned nr_energy_regs;
     /* the SMC's last power reading, -1 = none yet (reset on a low-power profile change) */
     int smc_power_mw;
