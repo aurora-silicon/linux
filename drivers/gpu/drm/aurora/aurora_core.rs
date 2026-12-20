@@ -9161,7 +9161,7 @@ mod tests {
         let (mut w, mut q) = (kbuf!(0xca0), kbuf!(0x380));
         let (r, p) = (cmd::ClassicRenderRefs::default(), cmd::ClassicPassRefs::default());
         let none = rt::StageRay::default();
-        cmd::encode_classic_ta_v26(&mut w, &mut q, true, &r, &p, &pkt, &geo, Some(&cl), 5, 0x100, &none);
+        cmd::encode_classic_ta_v26(&mut w, &mut q, true, &r, &p, &pkt, &geo, Some(&cl), 5, 0x100, &none, None);
         let v = desc_regs_at(&w, 0x40, 0x748);
         eqs!(
             rt_reg(&v, 0x1c041) => Some(cl.ct - cmd::COMPACT_USER_BASE),
@@ -9248,11 +9248,11 @@ mod tests {
         let (none, tbl) = (rt::StageRay::default(), ray.tables.gen1_words());
         for g15s in [false, true] {
             let base_n = if g15s { 74 } else { 66 };
-            cmd::encode_classic_ta_v26(&mut w, &mut q, g15s, &r, &p, &pkt, &geo, None, 5, 0x100, &none);
+            cmd::encode_classic_ta_v26(&mut w, &mut q, g15s, &r, &p, &pkt, &geo, None, 5, 0x100, &none, None);
             let v = desc_regs_at(&w, 0x40, 0x748);
             eqs!(v.len() => base_n, rt_reg(&v, 0x017d9) => None, rd32(&q, 0x60) => 0);
             check_rt_regs(&v, &[(0x1a099, 0), (0x0d471, 0), (0x1a0f1, 8), (0x10799, 0xff_0000)]);
-            cmd::encode_classic_ta_v26(&mut w, &mut q, g15s, &r, &p, &pkt, &geo, None, 5, 0x100, &ray);
+            cmd::encode_classic_ta_v26(&mut w, &mut q, g15s, &r, &p, &pkt, &geo, None, 5, 0x100, &ray, None);
             let v = desc_regs_at(&w, 0x40, 0x748);
             check_rt_tbl(&v, [0x1a099, 0x1a0a1, 0x1a069, 0x1a071, 0x1a0c9, 0x1a0d1], tbl);
             check_rt_regs(&v, &[

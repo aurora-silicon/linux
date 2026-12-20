@@ -1254,7 +1254,7 @@ pub(crate) struct ClassicPassRefs {
     pub(crate) aux_gva: u64,
 }
 
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ClassicGeometry {
     pub(crate) pixels: u32,
     pub(crate) screen: u32,
@@ -1685,32 +1685,42 @@ const _: () = {
     assert!(CLASSIC_TA_SEL_G15S[32] == 0x1c920);
 };
 
+#[inline]
+pub(crate) fn classic_scratch_word(scratch: u64) -> u64 {
+    1
+        | ((scratch.wrapping_add(if (scratch & (1 << 42)) != 0 {
+            0
+        } else {
+            0x70_0000_0000
+        })) & 0x7f_ffff_fffe)
+        | ((scratch & (1 << 42)) >> 3)
+}
+
+pub(crate) const G15_TA_BYTES: usize = CLASSIC_TA_SEL_G15S.len() * 12;
+pub(crate) const G15_FS_BYTES: usize = CLASSIC_FS_SEL_G15S.len() * 12;
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(crate) fn encode_classic_ta_v26(
     w: &mut [u8], q: &mut [u8], is_g15s: bool, r: &ClassicRenderRefs, p: &ClassicPassRefs,
     pkt: &uapi::drm_aurora_pkt_render, geo: &ClassicGeometry, cl: Option<&ClassicClusterLayout>,
-    ctx: u32, target: u32, rt: &crate::rt::StageRay,
+    ctx: u32, target: u32, rt: &crate::rt::StageRay, program: Option<&[u8]>,
 ) {
     const TA_TILER_CFG: u64 = 0x0003 | (0x006b << 16) | (0x0012 << 32) | (0x003a << 48);
     const G16G_PTC: u64 = 0x20 | (0x40 << 16) | (0x60 << 32);
     const G15S_TA_PTC: u64 = 0x20 | (0x40 << 16) | (0x7f << 32);
     const DUPM: u64 = 1 | (2 << 32);
 
-    w[..0x940].fill(0);
+    w[..0x40].fill(0);
+    w[0x40 + program.map_or(0, <[u8]>::len)..0x940].fill(0);
     q[..0x300].fill(0);
 
-    let scratch = p.scene_user_gva;
-    let scratch_word = 1
-        | ((scratch.wrapping_add(if (scratch & (1 << 42)) != 0 {
-            0
-        } else {
-            0x70_0000_0000
-        })) & 0x7f_ffff_fffe)
-        | ((scratch & (1 << 42)) >> 3);
-
+    let scratch_word = classic_scratch_word(p.scene_user_gva);
     let scs = rt.scratch.enabled();
-    let count: u16 = if !is_g15s {
+    let count: u16 = if let Some(bytes) = program {
+        w[0x40..0x40 + G15_TA_BYTES].copy_from_slice(bytes);
+        CLASSIC_TA_SEL_G15S.len() as u16
+    } else if !is_g15s {
         let mut val: [u64; 66] = [
             1, 0x200, compact_va(p.tilemap_gva), compact_va(p.tilemap_gva), compact_va(p.tpc_gva),
             compact_va(p.heap_gva) | (1 << 63), compact_va(p.heap_gva) | (1 << 63), TA_TILER_CFG,
@@ -1827,7 +1837,7 @@ pub(crate) fn encode_classic_fs_v26(
     } else {
         crate::chip::CLASSIC_LAYOUT_G16G.fs_uma_ptc
     };
-    encode_classic_fs_v26_for(w, q, is_g15s, fs_uma_ptc, r, p, pkt, geo, ctx, target, rt);
+    encode_classic_fs_v26_for(w, q, is_g15s, fs_uma_ptc, r, p, pkt, geo, ctx, target, rt, None);
 }
 
 /// Wire-exact Classic 27.2 Fragment descriptor + microsequence with layout-supplied FS UMA PTC word.
@@ -1845,12 +1855,14 @@ pub(crate) fn encode_classic_fs_v26_for(
     ctx: u32,
     target: u32,
     rt: &crate::rt::StageRay,
+    program: Option<&[u8]>,
 ) {
     const DUPM: u64 = 1 | (2 << 32);
     const ISP_DEF: u64 = 0x10_0000;
     const ZLS_MASK: u64 = 0x0404_0404;
 
-    w[..0xca0].fill(0);
+    w[..0x80].fill(0);
+    w[0x80 + program.map_or(0, <[u8]>::len)..0xca0].fill(0);
     let seq_size: usize = if is_g15s { 0x340 } else { 0x380 };
     q[..seq_size].fill(0);
 
@@ -1863,7 +1875,10 @@ pub(crate) fn encode_classic_fs_v26_for(
     let rt_win: u64 = 0xff0000 | (1 << 9);
     let scs = rt.scratch.enabled();
 
-    let count = if !is_g15s {
+    let count = if let Some(bytes) = program {
+        w[0x80..0x80 + G15_FS_BYTES].copy_from_slice(bytes);
+        CLASSIC_FS_SEL_G15S.len() as u16
+    } else if !is_g15s {
         let mut val: [u64; 82] = [
             1, u64::from(geo.utile_config), pkt.eot.rsrc_spec, eot_va, pkt.bg.rsrc_spec, bg_va,
             u64::from(pkt.isp_merge_upper_x), u64::from(pkt.isp_merge_upper_y), 0, 0, 0, 0,

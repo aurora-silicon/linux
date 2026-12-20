@@ -8756,14 +8756,16 @@ impl Queue {
             let ta_s = core::slice::from_raw_parts_mut(rw.cpu.add(ta_seq_off), 0x300);
             let fs_w = core::slice::from_raw_parts_mut(rw.cpu.add(fs_work_off), 0xca0);
             let fs_s = core::slice::from_raw_parts_mut(rw.cpu.add(fs_seq_off), 0x380);
-            cmd::encode_classic_ta_v26(
-                ta_w, ta_s, is_g15_abi, &rrefs, &prefs, &cmd.render, &geo, cl.as_ref(), self.vm.asid(),
-                target_stamp, &cmd.render_ray[0],
-            );
-            cmd::encode_classic_fs_v26_for(
-                fs_w, fs_s, is_g15_abi, self.spec.classic_fs_uma_ptc(),
-                &rrefs, &prefs, &cmd.render, &geo, self.vm.asid(),
-                target_stamp, &cmd.render_ray[1],
+            if acq.init_buffer || reset_changed {
+                if let Some(cache) = pipe.programs.as_mut() { cache.invalidate(); }
+            }
+            template::encode_classic(
+                ta_w, ta_s, fs_w, fs_s, pipe.programs.as_mut(),
+                &template::ClassicArgs {
+                    g15: is_g15_abi, fs_uma_ptc: self.spec.classic_fs_uma_ptc(),
+                    r: &rrefs, p: &prefs, pkt: &cmd.render, geo: &geo, cl: cl.as_ref(),
+                    ctx: self.vm.asid(), target: target_stamp, ray: &cmd.render_ray,
+                },
             );
             cmd::encode_classic_fs_attachments(
                 fs_s, is_g15_abi, cmd.attachments .ranges .get(..cmd.attachments.count)
