@@ -3972,7 +3972,7 @@ mod tests {
             fw::classic_boot_reg_pte(3) => uat::PTE_FW_SHARED_RW,
             attr(uat::PTE_FW_CACHED_RW) => 0,
             attr(uat::PTE_FW_SHARED_RW) => 2,
-            shim::classic_vertex_clustering() => 1
+            shim::classic_vertex_clustering() => -1
         );
         checks!(
             fw::CL_QSTATE_OFF + 0x80 <= fw::CL_PIPE_SCRATCH_BYTES,
@@ -4056,6 +4056,30 @@ mod tests {
         let (cpus, policy, prio, online) = ok!(shim::backlog_selftest());
         eqs!(cpus => online, policy => 1, prio => 1); // SCHED_FIFO == 1
         checks!(cpus >= 1);
+    }
+
+    #[test]
+    fn test_max_capacity_cpu_selection() {
+        let m4pro: [core::ffi::c_ulong; 14] = [
+            1024, 384, 384, 384, 384, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024,
+        ];
+        let (restricted, mask) = shim::max_cap_selftest(&m4pro);
+        assert!(restricted);
+        assert_eq!(mask, (1u64 << 0) | (0x1ffu64 << 5));
+
+        let t6050: [core::ffi::c_ulong; 6] = [0x31a, 0x31a, 0x400, 0x400, 0x31a, 0x400];
+        let (restricted, mask) = shim::max_cap_selftest(&t6050);
+        assert!(restricted);
+        assert_eq!(mask, (1u64 << 2) | (1u64 << 3) | (1u64 << 5));
+
+        let uniform: [core::ffi::c_ulong; 4] = [1024, 1024, 1024, 1024];
+        let (restricted, mask) = shim::max_cap_selftest(&uniform);
+        assert!(!restricted);
+        assert_eq!(mask, 0xf);
+
+        let single: [core::ffi::c_ulong; 1] = [1024];
+        assert_eq!(shim::max_cap_selftest(&single), (false, 1));
+        assert_eq!(shim::max_cap_selftest(&[]), (false, 0));
     }
 
     #[test] fn test_top_cpu_util_min() {
@@ -6657,6 +6681,96 @@ mod tests {
         eqs!(state_frequency(&[0; 14], v | 13) => None);
     }
     #[test]
+    fn test_agx_stats_telemetry() {
+        use crate::fw::{
+            AgxStats, PSTATE_GATED, PSTATE_VALID, STATS_STALE, STATS_UNAVAILABLE,
+            STATS_UNSUPPORTED, STATS_UTIL_MAX_AGE_NS_8MS, STATS_UTIL_PERIOD_TICKS_8MS,
+            STATS_VALID,
+        };
+        struct FixedBuf {
+            buf: [u8; 512],
+            len: usize,
+        }
+        impl core::fmt::Write for FixedBuf {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let b = s.as_bytes();
+                let n = b.len().min(self.buf.len().saturating_sub(self.len));
+                self.buf[self.len..self.len + n].copy_from_slice(&b[..n]);
+                self.len += n;
+                Ok(())
+            }
+        }
+        let mhz = &crate::chip::M5_STATE_MHZ[..];
+        let mut st = AgxStats::new(true, STATS_UTIL_PERIOD_TICKS_8MS, STATS_UTIL_MAX_AGE_NS_8MS);
+        let init = st.snapshot(10_000_000, 0, mhz);
+        eqs!(init.util_status => STATS_UNAVAILABLE);
+        eqs!(init.pstate_status => STATS_UNAVAILABLE);
+        eqs!(init.busy_status => STATS_VALID);
+        eqs!(init.busy_ns => 0);
+
+        /* First sample sets busy mark; second integrates 8 ms @ 65% = 5.2 ms. */
+        st.record_util(1_000_000, 25, 75, 50, 100_000_000, true);
+        st.record_util(1_192_000, 35, 85, 65, 108_000_000, true);
+        /* Duplicate timestamp is not double-counted; pre-cutoff record credits busy only. */
+        st.record_util(1_192_000, 100, 100, 100, 108_000_000, false);
+        /* Long gap (> 2 periods) clamps to one 8 ms period @ 50% = 4.0 ms. */
+        st.record_util(2_000_000, 50, 50, 50, 109_000_000, false);
+        let pv = (PSTATE_VALID << 8) | 1;
+        let snap = st.snapshot(110_000_000, pv, mhz);
+        eqs!(snap.util_status => STATS_VALID);
+        eqs!(snap.tiler => 30);
+        eqs!(snap.renderer => 80);
+        eqs!(snap.device => 57);
+        eqs!(snap.util_samples => 2);
+        eqs!(snap.pstate_status => STATS_VALID);
+        eqs!(snap.pstate => 1);
+        eqs!(snap.achieved_frequency_hz => 338_000_000);
+        eqs!(snap.busy_ns => 9_200_000);
+
+        /* Verify qualified agx_stats sysfs text schema. */
+        let mut out = FixedBuf { buf: [0; 512], len: 0 };
+        checks!(snap.write(&mut out).is_ok());
+        let text = core::str::from_utf8(&out.buf[..out.len]).unwrap_or("");
+        checks!(text.contains("utilisation_status valid\n"));
+        checks!(text.contains("util_tiler_percent 30\n"));
+        checks!(text.contains("util_renderer_percent 80\n"));
+        checks!(text.contains("util_device_percent 57\n"));
+        checks!(text.contains("pstate_status valid\n"));
+        checks!(text.contains("pstate 1\n"));
+        checks!(text.contains("requested_frequency_hz unsupported\n"));
+        checks!(text.contains("achieved_frequency_hz 338000000\n"));
+        checks!(text.contains("busy_ns 9200000\n"));
+        checks!(text.contains("utilisation_source firmware-statistics-tag-0x13\n"));
+
+        /* Window expiry marks utilisation stale while powered. */
+        let stale = st.snapshot(200_000_000, pv, mhz);
+        eqs!(stale.util_status => STATS_STALE);
+
+        /* Power-gated cores read idle 0% and pstate 0 (0 Hz) once window expires. */
+        st.gate();
+        let gated = st.snapshot(200_000_000, pv | PSTATE_GATED, mhz);
+        eqs!(gated.util_status => STATS_VALID);
+        eqs!(gated.tiler => 0);
+        eqs!(gated.renderer => 0);
+        eqs!(gated.device => 0);
+        eqs!(gated.pstate_status => STATS_VALID);
+        eqs!(gated.pstate => 0);
+        eqs!(gated.achieved_frequency_hz => 0);
+        eqs!(gated.busy_ns => 9_200_000);
+
+        /* Out-of-range percentages invalidate utilisation. */
+        st.invalidate();
+        st.record_util(2_192_000, 101, 50, 50, 210_000_000, true);
+        eqs!(st.snapshot(211_000_000, pv, mhz).util_status => STATS_UNAVAILABLE);
+
+        /* Tier 3 (unsupported) exports unsupported across all qualified fields. */
+        let unsup = AgxStats::new(false, 0, 0).snapshot(100_000_000, 0, &[]);
+        eqs!(unsup.util_status => STATS_UNSUPPORTED);
+        eqs!(unsup.pstate_status => STATS_UNSUPPORTED);
+        eqs!(unsup.busy_status => STATS_UNSUPPORTED);
+        checks!(!unsup.util_supported);
+    }
+    #[test]
     fn test_m5_compute_record_ticks() {
         use fence::{EngineTime, FwTimes, ENGINE_COMPUTE};
         let freq = fence::COMMAND_TIMESTAMP_HZ;
@@ -8677,6 +8791,29 @@ mod tests {
         assert!(!cmd::classic_cluster_eligible(&pkt_nocl, &geo, true, 2, 3));
         assert!(!cmd::classic_cluster_eligible(&pkt_nocl, &geo, true, 8, 3));
 
+        let g15s = ok!(chip::lookup_by_id(0x6030));
+        let g15c = ok!(chip::lookup_by_id(0x6031));
+        let g15c_30 = ok!(chip::lookup_by_id(0x6034));
+        let g15d = ok!(chip::lookup_by_id(0x6032));
+        eqs!(
+            g15s.classic_vertex_clustering_mode(-1) => 1,
+            g15s.classic_vertex_clustering_mode(0) => 0,
+            g15s.classic_vertex_clustering_mode(2) => 2,
+            g15c.classic_vertex_clustering_mode(-1) => 0,
+            g15c.classic_vertex_clustering_mode(1) => 1,
+            g15c_30.classic_vertex_clustering_mode(-1) => 0,
+            g15d.classic_vertex_clustering_mode(-1) => 0
+        );
+        assert!(cmd::classic_cluster_eligible(
+            &pkt, &geo, true, 2, g15s.classic_vertex_clustering_mode(-1),
+        ));
+        assert!(!cmd::classic_cluster_eligible(
+            &pkt, &geo, true, 4, g15c.classic_vertex_clustering_mode(-1),
+        ));
+        assert!(cmd::classic_cluster_eligible(
+            &pkt, &geo, true, 4, g15c.classic_vertex_clustering_mode(1),
+        ));
+
         let cl = ok!(cmd::ClassicClusterLayout::new_for(
             &geo,
             0x70_8000_0000,
@@ -8872,7 +9009,7 @@ mod tests {
              Seeds::render(40, 4, [1525, 1525], [1525, 1525]) => Err(E2BIG),
              Seeds::compute(40, 1500) => Err(E2BIG),
              r[0] => (0x70_d000_0000, 190 << 20), r[1] => (0x70_d000_0000 + (190 << 20), 0x40_0000),
-             r[2] => (0x70_1212_0000, 0x4000), r[3] => (0x70_1213_0000, 0x4000),
+             r[2] => (0x70_1852_0000, 0x4000), r[3] => (0x70_1853_0000, 0x4000),
              max[1].0 + max[1].1 => 0x70_e000_0000,
              wide_max[1].0 + wide_max[1].1 => 0x70_f000_0000);
     }
@@ -9373,6 +9510,28 @@ mod tests {
             ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(0x8152))), quiet, 0),
             Err(EOPNOTSUPP)
         );
+    }
+
+    #[test]
+    fn test_tier3_sleep_policy() {
+        let asc = (regs::ASC_CPU_STATUS + 4) as u64;
+        let mut seen = false;
+        for spec in &chip::CHIPS {
+            if !spec.is_tier3() {
+                assert_eq!(sleep::policy_flags(spec) & sleep::SLEEP_F_IDLE_OFF, 0);
+                continue;
+            }
+            seen = true;
+            assert!(sleep::supported(spec));
+            assert!(sleep::StageAController::new().can_restart(spec));
+            assert_eq!(sleep::policy_flags(spec), sleep::SLEEP_F_CLASSIC | sleep::SLEEP_F_IDLE_OFF);
+            assert!(sleep::mmio_supported(spec, asc, 0));
+            assert!(!sleep::mmio_supported(spec, asc - 1, 0));
+            let mut dual = *spec;
+            dual.flags |= chip::CHIP_F_DUAL_ASC;
+            assert!(!sleep::supported(&dual));
+        }
+        assert!(seen);
     }
 
     #[test]
@@ -11648,6 +11807,102 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_live_main_before_normalization() {
+        let hz = chip::M5_STATE_MHZ.map(|mhz| u64::from(mhz) * 1_000_000);
+        let n = chip::M5_STATE_MHZ.len();
+        let cells = [2; chip::M5_STATE_MHZ.len()];
+        let uv = [[800_000; chip::M5_PERF_TABLES]; chip::M5_STATE_MHZ.len()];
+        let main = chip::LoaderOpps {
+            hz: &hz,
+            core_uv: &uv,
+            sram_uv: &uv,
+            cells: &cells,
+            sram_cells: &cells,
+        };
+        let mut opp = chip::OppTable::load(core::ptr::null_mut(), false, 720);
+        opp.load_main_rows(main, 2, 720);
+        assert!(opp.from_live_dt);
+        assert_eq!(opp.count, n);
+        assert_eq!(&opp.freq_mhz[..n], &chip::M5_STATE_MHZ);
+        assert_eq!(opp.volt1_mv[7], 800);
+        assert_eq!(opp.sram_mv[7], 800);
+        let mut rejects = |rows, lanes| {
+            opp.load_main_rows(rows, lanes, 720);
+            !opp.from_live_dt && opp.count == 0
+        };
+        assert!(rejects(main, 0));
+        assert!(rejects(main, 1));
+        assert!(rejects(main, chip::M5_PERF_TABLES + 1));
+
+        let short = chip::LoaderOpps { hz: &hz[..n - 1], ..main };
+        assert!(rejects(short, 2));
+        let mut missing = cells;
+        missing[7] = 1;
+        let bad_core = chip::LoaderOpps { cells: &missing, ..main };
+        let bad_sram = chip::LoaderOpps { sram_cells: &missing, ..main };
+        assert!(rejects(bad_core, 2));
+        assert!(rejects(bad_sram, 2));
+
+        let mut missing_first = uv;
+        missing_first[7][0] = 0;
+        let first = chip::LoaderOpps { core_uv: &missing_first, ..main };
+        assert!(rejects(first, 2));
+        let mut missing_second = uv;
+        missing_second[7][1] = 0;
+        let second = chip::LoaderOpps { core_uv: &missing_second, ..main };
+        assert!(rejects(second, 2));
+        let mut fractional = uv;
+        fractional[7][1] = 800_001;
+        let rounded = chip::LoaderOpps { sram_uv: &fractional, ..main };
+        assert!(rejects(rounded, 2));
+        let mut wrong = hz;
+        wrong[7] += 1;
+        let shifted = chip::LoaderOpps { hz: &wrong, ..main };
+        assert!(rejects(shifted, 2));
+    }
+
+    #[test]
+    fn test_m5_live_dt_opp_validation_and_fallback_refusal() {
+        let zeros = [0u32; 14];
+        assert!(!chip::dt_opp_states_populated(&zeros, &zeros, 14));
+        assert!(!chip::dt_opp_states_populated(&zeros, &zeros, 1));
+
+        let mut main_f = [0u32; 14];
+        let mut main_v = [0u32; 14];
+        main_v[0] = 125;
+        for i in 1..14 {
+            main_f[i] = chip::M5_STATE_MHZ[i];
+            main_v[i] = 600 + (i as u32) * 30;
+        }
+        assert!(chip::dt_opp_states_populated(&main_f, &main_v, 14));
+
+        let mut bad_v = main_v;
+        bad_v[7] = 0;
+        assert!(!chip::dt_opp_states_populated(&main_f, &bad_v, 14));
+
+        let mut aux_f = main_f;
+        aux_f[0] = 24;
+        assert!(chip::dt_opp_states_populated(&aux_f, &main_v, 14));
+
+        let mut opp = chip::OppTable::load(core::ptr::null_mut(), false, 720);
+        opp.count = 9;
+        opp.aux_count = 0;
+        opp.from_live_dt = false;
+        opp.m5_rows = None;
+        assert!(!opp.m5_has_valid_opps());
+        opp.from_live_dt = true;
+        assert!(!opp.m5_has_valid_opps());
+        opp.aux_count = chip::M5_STATE_MHZ.len();
+        assert!(!opp.m5_has_valid_opps());
+        opp.count = chip::M5_STATE_MHZ.len();
+        assert!(opp.m5_has_valid_opps());
+        opp.aux_count -= 1;
+        assert!(!opp.m5_has_valid_opps());
+        opp.count -= 1;
+        assert!(!opp.m5_has_valid_opps());
+    }
+
+    #[test]
     fn test_g17p_open_compute_pool_vacate_policy() {
         use queue::{
             g17p_open_compute_pool_vacate_due, OpenComputePoolVacateState, OpenPoolVacate,
@@ -13760,6 +14015,55 @@ mod tests {
         check_words!(rd32, &ta; 0x892 => 1);
         check_words!(rd32, &fs; 0x21f9 => 1);
         eqs!(fs[0x21fd] => 1);
+    }
+
+    #[test]
+    fn test_classic_t6031_128m_render_uma_pool() {
+        let g15g = ok!(chip::lookup_by_id(0x8122));
+        let g15s = ok!(chip::lookup_by_id(0x6030));
+        let g16g = ok!(chip::lookup_by_id(0x8132));
+        let g15c = ok!(chip::lookup_by_id(0x6031));
+        let g15d = ok!(chip::lookup_by_id(0x6032));
+        eqs!(
+            g15g.classic_render_seeds() => 8192,
+            g15s.classic_render_seeds() => 8192,
+            g16g.classic_render_seeds() => 8192,
+            g15c.classic_render_seeds() => 32768,
+            g15d.classic_render_seeds() => 32768,
+            vm::classic_render_client_ranges(8192) => vm::CLASSIC_RENDER_CLIENT_RANGES,
+            vm::classic_render_base_bytes(8192) => vm::CLASSIC_RENDER_BASE_BYTES,
+            vm::classic_render_pool_bytes(8192) => vm::CLASSIC_RENDER_POOL_BYTES,
+        );
+        let r128 = vm::classic_render_client_ranges(32768);
+        eqs!(
+            r128[1] => (0x70_1000_0000, 0x0800_0000),
+            r128[2] => (0x70_1800_0000, 0x0040_0000),
+            r128[3] => (0x70_1840_0000, 0x0000_4000),
+            r128[4] => (0x70_1841_0000, 0x0000_4000),
+            r128[5] => (0x70_1842_0000, 0x0000_8000),
+            vm::classic_render_base_bytes(32768) =>
+                vm::CLASSIC_RENDER_BASE_BYTES + (96 << 20) + (4096 - 128) * 1024,
+            vm::classic_render_pool_bytes(32768) =>
+                vm::CLASSIC_RENDER_POOL_BYTES + (96 << 20) + (4096 - 128) * 1024,
+        );
+        let mut desc = [0u8; 0xa0];
+        vm::Vm::encode_classic_uma_manager_sized(
+            &mut desc,
+            0xffff_fc20_0010_0000,
+            33,
+            r128[2].0,
+            r128[3].0,
+            0xffff_fc20_0010_4000,
+            32768,
+            rt::classic::freelist_records(32768),
+        );
+        check_words!(rd64, &desc; 0x14 => r128[2].0, 0x30 => r128[3].0);
+        check_words!(rd32, &desc;
+            0x1c => rt::classic::SCS_FREELIST_RECORDS,
+            0x24 => 32768,
+            0x2c => 32768,
+            0x48 => 512,
+        );
     }
 
     #[test]

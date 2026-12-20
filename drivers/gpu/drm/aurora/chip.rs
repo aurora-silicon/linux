@@ -110,6 +110,9 @@ pub(crate) const CHIP_F_ZLS_DEPTH_ONLY: u32 = 1 << 28;
 pub(crate) const CHIP_F_RENDER_CROSS_WAITS: u32 = 1 << 29;
 /// Power GPU blocks via PMGR2 PSD MMIO services (`psd-sgx`, `psd-gfx1-asc`, `psd-gfx-asc`).
 pub(crate) const CHIP_F_PSD_POWER: u32 = 1 << 30;
+/// Enable Classic multi-cluster vertex clustering (mode 1: 32x32 1x utiles) by default when
+/// `classic_vertex_clustering` is `-1` (per-GPU default; G15S 2-cluster only).
+pub(crate) const CHIP_F_DEFAULT_VERTEX_CLUSTERING: u32 = 1 << 31;
 
 /// Where the G16G Classic 27.2 firmware records on the PPL handoff page whether the GPU is
 /// powered, under the handoff lock (stock g16/hw.rs:1155-1159).
@@ -294,6 +297,8 @@ pub(crate) struct ClassicLayout {
     pub(crate) supports_render_scs: bool,
     /// Base compute UMA pool seeds (`8192` = 32 MiB on 1/2 clusters, `32768` = 128 MiB on G15C).
     pub(crate) compute_seeds: u32,
+    /// Base render UMA pool seeds (`8192` = 32 MiB on 1/2 clusters, `32768` = 128 MiB on G15C/D).
+    pub(crate) render_seeds: u32,
     /// Preemption buffer saved-state tail offset (`0xd80 + 0x700 * clusters`).
     pub(crate) compute_preempt_tail: u64,
     /// Compute preemption buffer size (`0x4000` for <=4 clusters, `0x8000` for 8 clusters).
@@ -332,6 +337,7 @@ pub(crate) static CLASSIC_LAYOUT_G16G: ClassicLayout = ClassicLayout {
     max_mesh_workgroups: 1024,
     supports_render_scs: true,
     compute_seeds: 8192,
+    render_seeds: 8192,
     compute_preempt_tail: 0x1480,
     compute_preempt_bytes: 0x4000,
     compute_ctx_offs: [0, 0xf400, 0x1e800, 0x1f000],
@@ -373,6 +379,7 @@ pub(crate) static CLASSIC_LAYOUT_G15G: ClassicLayout = ClassicLayout {
     max_mesh_workgroups: 128,
     supports_render_scs: true,
     compute_seeds: 8192,
+    render_seeds: 8192,
     compute_preempt_tail: 0x1b80,
     compute_preempt_bytes: 0x4000,
     compute_ctx_offs: [0, 0x1e400, 0x3c800, 0x3d800],
@@ -403,6 +410,7 @@ pub(crate) static CLASSIC_LAYOUT_G15S: ClassicLayout = ClassicLayout {
     max_mesh_workgroups: 1024,
     supports_render_scs: true,
     compute_seeds: 8192,
+    render_seeds: 8192,
     compute_preempt_tail: 0x1b80,
     compute_preempt_bytes: 0x4000,
     compute_ctx_offs: [0, 0x1e400, 0x3c800, 0x3d800],
@@ -442,6 +450,7 @@ pub(crate) static CLASSIC_LAYOUT_G15C: ClassicLayout = ClassicLayout {
     max_mesh_workgroups: 0,
     supports_render_scs: false,
     compute_seeds: 32768,
+    render_seeds: 32768,
     compute_preempt_tail: 0x2980,
     compute_preempt_bytes: 0x4000,
     compute_ctx_offs: [0, 0x3c400, 0x78800, 0x7a800],
@@ -1743,8 +1752,25 @@ impl ChipSpec {
     }
 
     #[inline]
+    pub(crate) const fn classic_render_seeds(&self) -> u32 {
+        self.classic_layout().render_seeds
+    }
+
+    #[inline]
     pub(crate) const fn classic_fs_uma_ptc(&self) -> u64 {
         self.classic_layout().fs_uma_ptc
+    }
+
+    /// Effective Classic multi-cluster vertex-clustering mode: negative parameter values (`-1`,
+    /// default) select this GPU's qualified default (`1` when `CHIP_F_DEFAULT_VERTEX_CLUSTERING`
+    /// is set, `0` otherwise), while non-negative values (`0..=3`) override it at boot or runtime.
+    #[inline]
+    pub(crate) const fn classic_vertex_clustering_mode(&self, param: i32) -> u32 {
+        if param < 0 {
+            if self.has_flag(CHIP_F_DEFAULT_VERTEX_CLUSTERING) { 1 } else { 0 }
+        } else {
+            param as u32
+        }
     }
 
     /// Whether the GPU speaks the HAL300 / common 26B123 SKSM firmware protocol
@@ -2683,7 +2709,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         49152,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
+        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY | CHIP_F_DEFAULT_VERTEX_CLUSTERING,
         1,
         0x02_9000_0000,
         &MMIO_PROFILE_G15X,
@@ -3379,6 +3405,9 @@ pub(crate) struct OppTable {
     pub(crate) aux_freq_mhz: [u32; 16],
     pub(crate) aux_volt0_mv: [u32; 16],
     pub(crate) aux_volt1_mv: [u32; 16],
+    /// Whether `freq_mhz`..`sram1_mv` came from populated live DT `operating-points-v2` rows
+    /// rather than unfilled placeholders or the generic fallback table.
+    pub(crate) from_live_dt: bool,
     /// Classic ADT `cs-perf-states` and `afr-perf-states` tables (when present; 1 or 2 dies).
     pub(crate) cs_dies: usize,
     pub(crate) cs_count: usize,
@@ -3623,6 +3652,17 @@ impl T6040Calibration {
     }
 }
 
+/// Returns `true` when `n >= 2` DT OPP entries carry populated non-zero active frequencies and
+/// voltages (allowing an optional state-0 OFF entry with `freqs[0] == 0`). Rejects unfilled
+/// all-zero DT placeholder tables (e.g. `t6050-g17s-gpu-opp.dtsi` before boot-loader fill).
+pub(crate) fn dt_opp_states_populated(freqs: &[u32], volts: &[u32], n: usize) -> bool {
+    if n < 2 || n > freqs.len() || n > volts.len() {
+        return false;
+    }
+    let start = usize::from(freqs[0] == 0);
+    (start..n).all(|i| freqs[i] > 0 && freqs[i] <= 3000 && volts[i] > 0)
+}
+
 /// Why the boot loader's operating points were not taken (stock `g17/fw/m5/initdata.rs`
 /// `LoaderOppError`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -3661,6 +3701,22 @@ pub(crate) struct LoaderOpps<'a> {
 }
 
 impl LoaderOpps<'_> {
+    /// Validate the unmodified loader table before the generic reader can fill missing lanes.
+    fn complete_main(&self, lanes: usize) -> bool {
+        let n = M5_STATE_MHZ.len();
+        self.states() == Ok(n)
+            && (1..=M5_PERF_TABLES).contains(&lanes)
+            && M5_STATE_MHZ.iter().enumerate().all(|(i, &mhz)| {
+                self.hz[i] == u64::from(mhz) * 1_000_000
+                    && self.cells[i] as usize == lanes
+                    && self.sram_cells[i] as usize == lanes
+                    && self.core_uv[i][..lanes]
+                        .iter()
+                        .chain(&self.sram_uv[i][..lanes])
+                        .all(|&uv| (100_000..=1_100_000).contains(&uv) && uv % 1000 == 0)
+            })
+    }
+
     /// The table's states, all its columns having one each.
     fn states(&self) -> Result<usize, LoaderOppError> {
         let n = self.hz.len();
@@ -3977,15 +4033,54 @@ impl OppTable {
         Ok(())
     }
 
+    /// Without fallback rows, each firmware state needs its original DT index.
+    /// Validate both voltage columns before publishing any part of the table.
+    pub(super) fn load_main_rows(&mut self, rows: LoaderOpps<'_>, lanes: usize, floor: u32) {
+        self.from_live_dt = false;
+        self.count = 0;
+        if !rows.complete_main(lanes) {
+            return;
+        }
+
+        let second = usize::from(lanes > 1);
+        for (i, &mhz) in M5_STATE_MHZ.iter().enumerate() {
+            let voltage = |k: usize| {
+                let core = rows.core_uv[i][k] / 1000;
+                let sram = rows.sram_uv[i][k] / 1000;
+                (core, sram.max(core).max(floor).min(1100))
+            };
+            self.freq_mhz[i] = mhz;
+            (self.volt_mv[i], self.sram_mv[i]) = voltage(0);
+            (self.volt1_mv[i], self.sram1_mv[i]) = voltage(second);
+        }
+        self.lanes = lanes.min(2);
+        self.count = M5_STATE_MHZ.len();
+        self.from_live_dt = true;
+    }
+
     pub(crate) fn load_for_spec(
         dev: *mut bindings::device,
         spec: &ChipSpec,
         sram_floor_mv: u32,
     ) -> Self {
-        Self::load(dev, spec.has_flag(CHIP_F_ADT_OPPS), sram_floor_mv)
+        let required_lanes = spec
+            .m5
+            .filter(|board| board.perf_states.is_none())
+            .map(|board| board.perf_tables);
+        Self::load_with_lanes(dev, spec.has_flag(CHIP_F_ADT_OPPS), sram_floor_mv, required_lanes)
     }
 
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn load(dev: *mut bindings::device, is_classic: bool, sram_floor_mv: u32) -> Self {
+        Self::load_with_lanes(dev, is_classic, sram_floor_mv, None)
+    }
+
+    fn load_with_lanes(
+        dev: *mut bindings::device,
+        is_classic: bool,
+        sram_floor_mv: u32,
+        required_lanes: Option<usize>,
+    ) -> Self {
         const DEF_FREQ: [u32; 9] = [0, 338, 444, 618, 796, 924, 1056, 1200, 1380];
         const DEF_VOLT: [u32; 9] = [600, 600, 620, 650, 690, 730, 780, 840, 900];
         const DEF_SRAM: [u32; 9] = [720, 720, 720, 720, 720, 750, 800, 860, 920];
@@ -4008,6 +4103,7 @@ impl OppTable {
             aux_freq_mhz: [0; 16],
             aux_volt0_mv: [0; 16],
             aux_volt1_mv: [0; 16],
+            from_live_dt: false,
             cs_dies: 0,
             cs_count: 0,
             cs_sram_floor_mv: [0; 2],
@@ -4066,6 +4162,7 @@ impl OppTable {
                     opp.power_sample_clks = adt.power_sample_clks;
                     opp.avg_power_filter_tc_ms = adt.avg_power_filter_tc_ms;
                     opp.count = n;
+                    opp.from_live_dt = true;
                     return opp;
                 }
             }
@@ -4077,10 +4174,23 @@ impl OppTable {
             &mut opp.aux_volt0_mv,
             &mut opp.aux_volt1_mv,
         );
-        if aux_n >= 2 {
-            opp.aux_count = aux_n.min(16);
+        let aux_used = aux_n.min(16);
+        if dt_opp_states_populated(&opp.aux_freq_mhz, &opp.aux_volt0_mv, aux_used) {
+            opp.aux_count = aux_used;
             opp.aux_lanes = aux_lanes;
             opp.aux_sram_floor_mv = aux_floor;
+        } else {
+            opp.aux_freq_mhz.fill(0);
+            opp.aux_volt0_mv.fill(0);
+            opp.aux_volt1_mv.fill(0);
+        }
+
+        if let Some(lanes) = required_lanes {
+            // A partial table must never fall through to the generic sort and filter.
+            if let Ok(buf) = LoaderOppsBuf::read(dev, c"operating-points-v2") {
+                opp.load_main_rows(buf.opps(), lanes, sram_floor_mv);
+            }
+            return opp;
         }
 
         let mut raw_f = [0u32; MAX_OPPS];
@@ -4098,29 +4208,31 @@ impl OppTable {
         );
         opp.lanes = lanes;
 
-        if raw_n >= 2 {
-            /* Preserve exact DT order when state 0 is already 0 MHz (e.g. T8140 16-OPP / M5 14-OPP) */
+        let raw_used = raw_n.min(MAX_OPPS);
+        if raw_used >= 2 {
+            /* Preserve DT order when the table already starts with the OFF state,
+             * provided the active states are actually populated (not zero placeholders). */
             let has_off = raw_f[0] == 0;
-            if has_off {
-                let n = raw_n.min(MAX_OPPS);
-                for i in 0..n {
+            if has_off && dt_opp_states_populated(&raw_f, &raw_v, raw_used) {
+                for i in 0..raw_used {
                     opp.freq_mhz[i] = raw_f[i];
                     opp.volt_mv[i] = raw_v[i].clamp(100, 1100);
                     opp.sram_mv[i] = raw_s[i].max(opp.volt_mv[i]).max(sram_floor_mv).min(1100);
                     opp.volt1_mv[i] = raw_v1[i].clamp(100, 1100);
                     opp.sram1_mv[i] = raw_s1[i].max(opp.volt1_mv[i]).max(sram_floor_mv).min(1100);
                 }
-                opp.count = n;
+                opp.count = raw_used;
+                opp.from_live_dt = true;
                 return opp;
             }
 
             /* Otherwise prepend state 0 (off) and sort active states ascending */
             let mut n = 1usize;
-            for i in 0..raw_n {
+            for i in 0..raw_used {
                 if n >= MAX_OPPS {
                     break;
                 }
-                if raw_f[i] == 0 || raw_f[i] > 3000 {
+                if raw_f[i] == 0 || raw_f[i] > 3000 || raw_v[i] == 0 {
                     continue;
                 }
                 let mv = raw_v[i].clamp(100, 1100);
@@ -4158,6 +4270,7 @@ impl OppTable {
                         .max(opp.sram1_mv[i - 1]);
                 }
                 opp.count = n;
+                opp.from_live_dt = true;
                 return opp;
             }
         }
@@ -4191,6 +4304,16 @@ impl OppTable {
             opp.sram1_mv[i] = DEF_SRAM[i].max(sram_floor_mv);
         }
         opp
+    }
+
+    /// M5 firmware requires both a populated main GPU OPP table and a CS/AFR auxiliary table
+    /// (from the boot loader's live DT/ADT handoff or validated `m5_rows`); booting M5 firmware
+    /// with the generic fallback OPPs or an empty auxiliary table crashes firmware on probe.
+    pub(crate) fn m5_has_valid_opps(&self) -> bool {
+        self.m5_rows.is_some()
+            || (self.from_live_dt
+                && self.count == M5_STATE_MHZ.len()
+                && self.aux_count == M5_STATE_MHZ.len())
     }
 
     /// Derive Classic power-sampling wire parameters `(power_sample_clks, power_sample_us,

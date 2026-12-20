@@ -5612,7 +5612,7 @@ static int dcp_takeover_adopt(struct apple_dcp *dcp, const struct drm_display_mo
 			dcp->active_color.score = -1;
 		dcp->output_pq = false;
 		dcp->output_hdr = false;
-		dcp->vrr_enabled = false;
+		WRITE_ONCE(dcp->vrr_enabled, false);
 	}
 	dcp->use_timestamps = sel->needs_timestamps;
 	d->mode_live = true;

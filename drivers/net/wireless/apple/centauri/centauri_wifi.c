@@ -4959,7 +4959,6 @@ static int data_probe_locked(struct centauri_wifi *wifi, unsigned int id, bool i
 		eth_broadcast_addr(message + 0x34 + 4);
 	}
 	ret = alpha_message(wifi, message, (transfer ? 0x34 : 0x2c) + 10);
-	msleep(1000);
 	dev_info(&wifi->control->pdev->dev,
 		 "data %s probe id=%u index=%u extension=10 rc=%d stage=%u head=%u tail=%u\n",
 		 transfer ? "TR" : "CR", id, vector, ret, readl(wifi->a.bar + 8),
@@ -4987,7 +4986,6 @@ static int data_probe_locked(struct centauri_wifi *wifi, unsigned int id, bool i
 		index_write(wifi, 3, vector, size - 1);
 		dma_wmb();
 		writel(1, wifi->a.bar + 0x1050);
-		msleep(100);
 		dev_info(&wifi->control->pdev->dev,
 			 "data RX buffers ring=%u posted=%u stage=%u tr_tail=%u cr_head=%u\n",
 			 id, size - 1, readl(wifi->a.bar + 8),

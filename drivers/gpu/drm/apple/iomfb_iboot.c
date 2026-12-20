@@ -921,7 +921,7 @@ register_kms:
 	if (ret)
 		return ret;
 	WRITE_ONCE(ib->ready, true);
-	if (disp->hpd_gpio || disp->usbc)
+	if (disp->hpd_gpio || disp->usbc || disp->hdmi)
 		drmm_kms_helper_poll_init(&ib->drm);
 	if (disp->usbc)
 		queue_delayed_work(system_freezable_wq, &ib->hpd_work,
