@@ -327,6 +327,66 @@ static void color_no_dsc_picks_uncompressed(struct kunit *test)
 }
 
 /*
+ * 3840x2160@60 behind the DP-to-HDMI 2.0 bridge: the timing's own pick is
+ * 8-bit full-range RGB, listed in UnsafeColorElementIDs, next to a safe
+ * limited-range YCbCr 4:2:0 element. A compositor's max_bpc cap alone must
+ * not move a default SDR request off the timing's own pick.
+ */
+static void color_max_bpc_keeps_default_sdr(struct kunit *test)
+{
+	struct dcp_display_mode mode = {
+		.color_mode_id = 80,
+		.sdr_rgb = { .id = 80, .score = 1, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+			     .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB,
+			     .range = DCP_COLOR_YCBCR_RANGE_FULL },
+		.sdr_444 = { .score = -1 }, .sdr = { .score = -1 }, .best = { .score = -1 },
+		.pq = { .score = -1 },
+		.nr_colors = 2,
+		.colors = {
+			{ .id = 80, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+			  .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB,
+			  .range = DCP_COLOR_YCBCR_RANGE_FULL,
+			  .flags = DCP_COLOR_FLAG_UNSAFE },
+			{ .id = 103, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+			  .format = DCP_COLOR_FORMAT_YCBCR420,
+			  .colorimetry = DCP_COLORIMETRY_BT709,
+			  .range = DCP_COLOR_YCBCR_RANGE_LIMITED },
+		},
+	};
+	struct dcp_color_request req = {
+		.eotf = HDMI_EOTF_TRADITIONAL_GAMMA_SDR,
+		.colorspace = DRM_MODE_COLORIMETRY_DEFAULT,
+		.color_format = DRM_CONNECTOR_COLOR_FORMAT_AUTO,
+		.broadcast_rgb = DRM_HDMI_BROADCAST_RGB_AUTO,
+	};
+	struct dcp_color_mode out;
+
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 80);
+
+	/* Hyprland's 8 bpc and a 10 bpc cap keep the timing's own RGB pick. */
+	req.max_bpc = 8;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 80);
+	KUNIT_EXPECT_EQ(test, out.format, DCP_COLOR_FORMAT_RGB);
+	req.max_bpc = 10;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 80);
+
+	/* An explicit format still goes through the filtered scan. */
+	req.max_bpc = 8;
+	req.color_format = DRM_CONNECTOR_COLOR_FORMAT_RGB444;
+	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(&mode, &req, &out), -EINVAL);
+
+	/* A default deeper than the cap falls back to the scan. */
+	req.color_format = DRM_CONNECTOR_COLOR_FORMAT_AUTO;
+	mode.sdr_rgb.depth = 10;
+	mode.colors[0].depth = 10;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 103);
+}
+
+/*
  * colors[] keeps the best DCP_MAX_COLOR_ENTRIES elements only. A DSC-required
  * default element below 64 higher-scored uncompressed SDR elements is not in
  * it, and a clockless engine must still not be given it.
@@ -3334,6 +3394,86 @@ static void parser_unsafe_preferred_usable_wins(struct kunit *test)
 	}
 }
 
+/* As iomfb.c asks it: the default is the mode marked DRM_MODE_TYPE_PREFERRED. */
+static bool parser_beyond_link(const struct dcp_display_mode *mode,
+			       bool fw27_typec)
+{
+	return dcp_mode_beyond_link(mode, mode->mode.type & DRM_MODE_TYPE_PREFERRED,
+				    fw27_typec);
+}
+
+/*
+ * A timing whose SDR elements are all unsafe is over the link: a firmware-27
+ * Type-C output does not offer it, unless it is the default.  On the Dell
+ * S2725QS catalog that leaves 3840x2160@60 (the default, though unsafe) and
+ * drops 2560x1440@120.  A timing with one safe element, or one that only
+ * needs DSC, is not over the link; nor is anything on another output.
+ */
+static void parser_unsafe_beyond_link(struct kunit *test)
+{
+	struct parser_unsafe_timing timings[] = {
+		{ 72, 16349, 1920, 2200, 88, 44, 1080, 1125, 4, 5, 120, true, false },
+		{ 50, 16598, 3840, 4400, 176, 88, 2160, 2250, 8, 10, 60, true, true },
+		{ 48, 15379, 3840, 4400, 176, 88, 2160, 2250, 8, 10, 30, false, false },
+		{ 77, 6442, 2560, 2720, 48, 32, 1440, 1525, 3, 5, 120, false, true },
+		/* Unsafe and DSC required: still only unsafe elements. */
+		{ 78, 6441, 2560, 2720, 48, 32, 1440, 1525, 3, 5, 144, false, true, true },
+		/* Only DSC required: the firmware can compress it. */
+		{ 86, 6440, 3840, 4400, 176, 88, 2160, 2250, 8, 10, 120, false, false, true },
+		/* One unsafe element and one safe one. */
+		{ 79, 6439, 2560, 2720, 48, 32, 1440, 1525, 3, 5, 100, false, true,
+		  false, true },
+	};
+	static const bool over[] = { false, true, false, true, true, false, false };
+	struct parser_blob *blob = kunit_kzalloc(test, sizeof(*blob), GFP_KERNEL);
+	const struct dcp_display_mode *def;
+	struct dcp_display_mode *modes;
+	unsigned int count, i;
+
+	static_assert(ARRAY_SIZE(over) == ARRAY_SIZE(timings));
+	KUNIT_ASSERT_NOT_NULL(test, blob);
+	modes = parser_unsafe_modes(test, blob, timings, ARRAY_SIZE(timings),
+				    false, &count);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
+	KUNIT_ASSERT_EQ(test, count, (unsigned int)ARRAY_SIZE(timings));
+	def = parser_default_mode(modes, count);
+	KUNIT_ASSERT_NOT_NULL(test, def);
+	KUNIT_EXPECT_EQ(test, def->timing_mode_id, 50);
+	for (i = 0; i < count; i++) {
+		bool flagged = timings[i].unsafe && !timings[i].second;
+
+		KUNIT_EXPECT_EQ(test, modes[i].timing_mode_id, timings[i].id);
+		KUNIT_EXPECT_EQ(test, modes[i].sdr_link_unsafe, flagged);
+		KUNIT_EXPECT_EQ(test, parser_beyond_link(&modes[i], true),
+				over[i] && &modes[i] != def);
+		KUNIT_EXPECT_FALSE(test, parser_beyond_link(&modes[i], false));
+	}
+	/* The default keeps its timing: the unsafe 60 Hz one stays on offer. */
+	KUNIT_EXPECT_FALSE(test, parser_beyond_link(def, true));
+	kfree(modes);
+
+	/* Not preferred, 3840x2160@60 is no longer the default, and is dropped. */
+	timings[1].preferred = false;
+	modes = parser_unsafe_modes(test, blob, timings, ARRAY_SIZE(timings),
+				    false, &count);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
+	KUNIT_ASSERT_EQ(test, count, (unsigned int)ARRAY_SIZE(timings));
+	def = parser_default_mode(modes, count);
+	KUNIT_ASSERT_NOT_NULL(test, def);
+	KUNIT_EXPECT_EQ(test, def->timing_mode_id, 72);
+	KUNIT_EXPECT_TRUE(test, parser_beyond_link(&modes[1], true));
+	KUNIT_EXPECT_FALSE(test, parser_beyond_link(&modes[0], true));
+	kfree(modes);
+
+	/* The external SDR path drops unsafe-only timings itself and flags none. */
+	modes = parser_unsafe_modes(test, blob, timings, ARRAY_SIZE(timings),
+				    true, &count);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
+	for (i = 0; i < count; i++)
+		KUNIT_EXPECT_FALSE(test, modes[i].sdr_link_unsafe);
+	kfree(modes);
+}
+
 /*
  * On a DSC-capable external pipe (ctx.dsc_default), a safe DSC-required
  * native timing such as 3840x2160@120 Hz beats 3840x2160@60 Hz as the default
@@ -3446,6 +3586,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_tiled_size_keeps_dsc_modes),
 	KUNIT_CASE(color_unclocked_dsc_refusal_port),
 	KUNIT_CASE(color_no_dsc_picks_uncompressed),
+	KUNIT_CASE(color_max_bpc_keeps_default_sdr),
 	KUNIT_CASE(color_no_dsc_survives_full_cache),
 	KUNIT_CASE(color_no_dsc_picks_uncompressed_pq),
 	KUNIT_CASE(color_modeset_fallback_respects_no_dsc),
@@ -3484,6 +3625,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_unsafe_preferred_dsc),
 	KUNIT_CASE(parser_unsafe_external_sdr),
 	KUNIT_CASE(parser_unsafe_preferred_usable_wins),
+	KUNIT_CASE(parser_unsafe_beyond_link),
 	KUNIT_CASE(parser_dsc_default_prefers_higher_refresh),
 	KUNIT_CASE(parser_resolve_phys_mode_policy),
 	KUNIT_CASE(parser_scaling_mode_mask),

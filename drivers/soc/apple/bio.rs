@@ -1132,11 +1132,17 @@ fn verify_start(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
     let request: VerifyStart = UserSlice::new(user, core::mem::size_of::<VerifyStart>())
         .reader()
         .read()?;
+    verify_start_request(ctx, &request)
+}
+
+fn verify_start_request(ctx: &mut Context<'_>, request: &VerifyStart) -> Result<Handled> {
     // VERIFY_ACCOUNT names the Unix account in `account_uid`: the match runs
     // in that user's own domain when their key bag is loaded.
     let account = match request.flags {
         0 if request.account_uid == 0 => None,
-        VERIFY_ACCOUNT if ctx.verify_account && request.account_uid != u32::MAX => Some(request.account_uid),
+        VERIFY_ACCOUNT if ctx.verify_account && request.account_uid != u32::MAX => {
+            Some(request.account_uid)
+        }
         _ => return Err(EINVAL),
     };
     require_sensor(ctx.sensor_present)?;
@@ -1174,6 +1180,7 @@ fn verify_start(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
         terminal: None,
         guidance: Guidance::Place,
     };
+    ctx.session.unseen = false;
     Ok(Handled {
         ret: 0,
         wake: false,
@@ -1240,19 +1247,19 @@ pub(crate) fn waiting_on_worker(session: &Session, opening: bool) -> bool {
     session.worker_epoch.is_some() && session.op.may_start() && session.open != opening
 }
 
-fn verify_poll(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
+/// What a verify poll reports now, and whether it consumes the match token.
+fn verify_poll_report(session: &Session) -> Result<(VerifyPoll, bool)> {
     let mut out = VerifyPoll::default();
-    // Spend the token only after the copy to user succeeds; a fault must not lose a match.
     let mut consume_token = false;
 
-    match &ctx.session.op {
+    match &session.op {
         Op::Idle => out.state = State::Idle,
         Op::Enrol { .. } => return Err(EBUSY),
         Op::Verify { nonce, terminal, guidance, .. } => {
             out.guidance = *guidance;
             match terminal {
                 None => {
-                    out.state = if ctx.session.unseen {
+                    out.state = if session.unseen {
                         State::Progress
                     } else {
                         State::Pending
@@ -1269,7 +1276,7 @@ fn verify_poll(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
                 }
                 Some(VerifyOutcome::Matched(evidence)) => {
                     out.state = State::Done;
-                    match ctx.session.token.as_ref() {
+                    match session.token.as_ref() {
                         Some(token) if token.usable(nonce, &evidence.identity) => {
                             out.result = MatchResult::Match;
                             out.uuid = evidence.identity;
@@ -1285,6 +1292,13 @@ fn verify_poll(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
             }
         }
     }
+
+    Ok((out, consume_token))
+}
+
+fn verify_poll(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
+    // Spend the token only after the copy to user succeeds; a fault must not lose a match.
+    let (out, consume_token) = verify_poll_report(ctx.session)?;
 
     UserSlice::new(user, core::mem::size_of::<VerifyPoll>())
         .writer()
@@ -1429,6 +1443,131 @@ pub(crate) fn open(session: &mut Session) -> Result<()> {
 
 pub(crate) fn release(session: &mut Session) {
     session.reset();
+}
+
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_verify_start)]
+mod verify_start_tests {
+    use super::*;
+
+    fn account_req(uid: u32, nonce_byte: u8) -> VerifyStart {
+        VerifyStart {
+            flags: VERIFY_ACCOUNT,
+            account_uid: uid,
+            nonce: [nonce_byte; NONCE_LEN],
+        }
+    }
+
+    fn default_req(nonce_byte: u8) -> VerifyStart {
+        VerifyStart {
+            flags: 0,
+            account_uid: 0,
+            nonce: [nonce_byte; NONCE_LEN],
+        }
+    }
+
+    fn make_ctx<'a>(session: &'a mut Session, index: &'a IdentityIndex) -> Context<'a> {
+        Context {
+            session,
+            index,
+            sensor_present: true,
+            live_identity_count: Some(1),
+            verify_account: true,
+            account_identities: &[],
+        }
+    }
+
+    #[test]
+    fn verify_start_clears_stale_unseen_after_cancel() {
+        let mut session = Session::new();
+        let index = IdentityIndex::new();
+        assert!(open(&mut session).is_ok());
+
+        let mut ctx = make_ctx(&mut session, &index);
+        let started = verify_start_request(&mut ctx, &account_req(1000, 1));
+        assert!(started.is_ok());
+        assert!(!ctx.session.ready());
+
+        // Cancel sets terminal + unseen = true; caller restarts without polling.
+        assert!(cancel(&mut ctx).is_ok());
+        assert!(ctx.session.ready());
+        let epoch = ctx.session.worker_epoch.unwrap();
+        worker_stopped(ctx.session, epoch);
+
+        let restarted = verify_start_request(&mut ctx, &account_req(1000, 2));
+        assert!(restarted.is_ok());
+        assert!(!ctx.session.ready());
+        let (poll, _) = verify_poll_report(ctx.session).unwrap();
+        assert_eq!(poll.state as u32, State::Pending as u32);
+    }
+
+    #[test]
+    fn verify_start_clears_stale_unseen_after_empty_index() {
+        let mut session = Session::new();
+        let index = IdentityIndex::new();
+        assert!(open(&mut session).is_ok());
+
+        let mut ctx = make_ctx(&mut session, &index);
+        // Empty index completes immediately with NoMatch and unseen = true.
+        let h = verify_start_request(&mut ctx, &default_req(1)).unwrap();
+        assert!(h.wake);
+        assert!(!h.start_verify);
+        assert!(ctx.session.ready());
+
+        // Starting an account verify without polling must clear stale unseen.
+        let h2 = verify_start_request(&mut ctx, &account_req(1000, 2)).unwrap();
+        assert!(h2.start_verify);
+        assert!(!ctx.session.ready());
+        let (poll, _) = verify_poll_report(ctx.session).unwrap();
+        assert_eq!(poll.state as u32, State::Pending as u32);
+    }
+
+    #[test]
+    fn verify_start_clears_stale_unseen_after_suspend_abort() {
+        let mut session = Session::new();
+        let index = IdentityIndex::new();
+        assert!(open(&mut session).is_ok());
+
+        let mut ctx = make_ctx(&mut session, &index);
+        assert!(verify_start_request(&mut ctx, &account_req(1000, 1)).is_ok());
+        let epoch = ctx.session.worker_epoch.unwrap();
+        assert!(abort_capture(ctx.session));
+        assert!(ctx.session.ready());
+        worker_stopped(ctx.session, epoch);
+
+        assert!(verify_start_request(&mut ctx, &account_req(1000, 2)).is_ok());
+        assert!(!ctx.session.ready());
+        let (poll, _) = verify_poll_report(ctx.session).unwrap();
+        assert_eq!(poll.state as u32, State::Pending as u32);
+    }
+
+    #[test]
+    fn verify_start_clears_stale_unseen_after_finish_and_guidance_reports_progress() {
+        let mut session = Session::new();
+        let index = IdentityIndex::new();
+        assert!(open(&mut session).is_ok());
+
+        let mut ctx = make_ctx(&mut session, &index);
+        assert!(verify_start_request(&mut ctx, &account_req(1000, 1)).is_ok());
+        let epoch = ctx.session.worker_epoch.unwrap();
+        assert!(verify_finish(ctx.session, epoch, VerifyOutcome::NoMatch, [0u8; TOKEN_LEN]));
+        assert!(ctx.session.ready());
+        worker_stopped(ctx.session, epoch);
+
+        // Restart without polling: must start Pending with ready() == false.
+        assert!(verify_start_request(&mut ctx, &account_req(1000, 2)).is_ok());
+        assert!(!ctx.session.ready());
+        let (poll, _) = verify_poll_report(ctx.session).unwrap();
+        assert_eq!(poll.state as u32, State::Pending as u32);
+
+        // Genuine sensor guidance during the new capture transitions to Progress.
+        let epoch2 = ctx.session.worker_epoch.unwrap();
+        assert!(capture_guide(ctx.session, epoch2, Guidance::Lift));
+        assert!(ctx.session.ready());
+        let (poll2, _) = verify_poll_report(ctx.session).unwrap();
+        assert_eq!(poll2.state as u32, State::Progress as u32);
+    }
 }
 
 /// KUnit hooks for `sep_ioctl_test.c`: a `/dev/sep-bio` session driven

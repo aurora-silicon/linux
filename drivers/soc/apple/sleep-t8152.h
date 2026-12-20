@@ -589,8 +589,10 @@ static void t8152_wake(struct apple_sleep *s)
 
 	for (i = 0; i < ARRAY_SIZE(soc->pwrgate_wake); i++) {
 		void __iomem *reg = s->pwrgate + soc->pwrgate_wake[i];
+		u32 val = readl(reg);
 
-		writel(readl(reg) | PWRGATE_ON, reg);
+		if (!(val & PWRGATE_ON))
+			writel(val | PWRGATE_ON, reg);
 	}
 
 	sleep_ps_rewake(s);
@@ -690,6 +692,8 @@ static void t8152_wake(struct apple_sleep *s)
 			/* Park AUS5 PHY, restore lane-cfg while cold, ungate PHY, ready RC. */
 			writel(readl(phyphy) & ~(0x200000U | BIT(27)), phyphy);
 			writel((readl(phyphy + 4) | 0x20) & ~0x10, phyphy + 4);
+			readl_poll_timeout_atomic(phyphy + 8, v, !(v & 0x10),
+						  1, APCIE_POLL_US);
 			udelay(100);
 			writel(readl(s->apcie_phy + APCIE_PHY_COMMON) & ~BIT(0),
 			       s->apcie_phy + APCIE_PHY_COMMON);

@@ -3252,8 +3252,8 @@ static void apple_nvme_remove_dead_ctrl_work(struct work_struct *work)
 	struct apple_nvme *anv =
 		container_of(work, struct apple_nvme, remove_work);
 
-	nvme_put_ctrl(&anv->ctrl);
 	device_release_driver(anv->dev);
+	nvme_put_ctrl(&anv->ctrl);
 }
 
 static int apple_nvme_reg_read32(struct nvme_ctrl *ctrl, u32 off, u32 *val)
@@ -3471,38 +3471,48 @@ static void apple_nvme_detach_genpd(struct apple_nvme *anv)
 		return;
 
 	for (i = anv->pd_count - 1; i >= 0; i--) {
-		if (anv->pd_link[i])
+		if (anv->pd_link && anv->pd_link[i]) {
 			device_link_del(anv->pd_link[i]);
-		if (!IS_ERR_OR_NULL(anv->pd_dev[i]))
-			dev_pm_domain_detach(anv->pd_dev[i], true);
+			anv->pd_link[i] = NULL;
+		}
+		if (anv->pd_dev) {
+			if (!IS_ERR_OR_NULL(anv->pd_dev[i]))
+				dev_pm_domain_detach(anv->pd_dev[i], true);
+			anv->pd_dev[i] = NULL;
+		}
 	}
+	anv->pd_count = 0;
 }
 
 static int apple_nvme_attach_genpd(struct apple_nvme *anv)
 {
 	struct device *dev = anv->dev;
-	int i;
+	int i, pd_count, ret;
 
-	anv->pd_count = of_count_phandle_with_args(
-		dev->of_node, "power-domains", "#power-domain-cells");
-	if (anv->pd_count <= 1)
+	pd_count = of_count_phandle_with_args(dev->of_node, "power-domains",
+					      "#power-domain-cells");
+	if (pd_count <= 1)
 		return 0;
 
-	anv->pd_dev = devm_kcalloc(dev, anv->pd_count, sizeof(*anv->pd_dev),
+	anv->pd_dev = devm_kcalloc(dev, pd_count, sizeof(*anv->pd_dev),
 				   GFP_KERNEL);
 	if (!anv->pd_dev)
 		return -ENOMEM;
 
-	anv->pd_link = devm_kcalloc(dev, anv->pd_count, sizeof(*anv->pd_link),
+	anv->pd_link = devm_kcalloc(dev, pd_count, sizeof(*anv->pd_link),
 				    GFP_KERNEL);
 	if (!anv->pd_link)
 		return -ENOMEM;
 
+	anv->pd_count = pd_count;
+
 	for (i = 0; i < anv->pd_count; i++) {
 		anv->pd_dev[i] = dev_pm_domain_attach_by_id(dev, i);
 		if (IS_ERR(anv->pd_dev[i])) {
+			ret = PTR_ERR(anv->pd_dev[i]);
+			anv->pd_dev[i] = NULL;
 			apple_nvme_detach_genpd(anv);
-			return PTR_ERR(anv->pd_dev[i]);
+			return ret;
 		}
 
 		anv->pd_link[i] = device_link_add(dev, anv->pd_dev[i],
@@ -3612,16 +3622,13 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 	device_enable_async_suspend(&pdev->dev);
 
 	anv->hw = of_device_get_match_data(&pdev->dev);
-	if (!anv->hw) {
-		ret = -ENODEV;
-		goto out_detach_genpd;
-	}
+	if (!anv->hw)
+		return ERR_PTR(-ENODEV);
 
 	ret = apple_nvme_attach_genpd(anv);
-	if (ret < 0) {
-		dev_err_probe(dev, ret, "Failed to attach power domains");
-		goto out_detach_genpd;
-	}
+	if (ret < 0)
+		return ERR_PTR(dev_err_probe(dev, ret,
+					     "Failed to attach power domains"));
 	if (dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64))) {
 		ret = -ENXIO;
 		goto out_detach_genpd;
@@ -4796,6 +4803,7 @@ module_init(apple_nvme_init);
 static void __exit apple_nvme_exit(void)
 {
 	platform_driver_unregister(&apple_nvme_driver);
+	flush_workqueue(nvme_wq);
 	apple_nvme_fault_exit();
 }
 module_exit(apple_nvme_exit);

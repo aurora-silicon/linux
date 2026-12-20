@@ -687,6 +687,15 @@ static void emit_pte(struct xe_migrate *m,
 	}
 }
 
+#define EMIT_FLUSH_DW_DW 4
+static void emit_flush_dw(struct xe_bb *bb, u32 flags)
+{
+	bb->cs[bb->len++] = MI_FLUSH_DW | MI_FLUSH_IMM_DW | flags;
+	bb->cs[bb->len++] = 0;
+	bb->cs[bb->len++] = 0;
+	bb->cs[bb->len++] = 0;
+}
+
 #define EMIT_COPY_CCS_DW 5
 static void emit_copy_ccs(struct xe_gt *gt, struct xe_bb *bb,
 			  u64 dst_ofs, bool dst_is_indirect,
@@ -909,6 +918,8 @@ static struct dma_fence *__xe_migrate_copy(struct xe_migrate *m,
 	bool copy_ccs = xe_device_has_flat_ccs(xe) &&
 		xe_bo_needs_ccs_pages(src_bo) && xe_bo_needs_ccs_pages(dst_bo);
 	bool copy_system_ccs = copy_ccs && (!src_is_vram || !dst_is_vram);
+	bool emit_ccs_flush = !copy_only_ccs && needs_ccs_emit &&
+		(copy_ccs || (IS_DGFX(xe) ? dst_is_vram : dst_is_pltt));
 
 	/*
 	 * For decompression operation, always use the compression PAT index.
@@ -988,6 +999,7 @@ static struct dma_fence *__xe_migrate_copy(struct xe_migrate *m,
 
 		/* Add copy commands size here */
 		batch_size += ((copy_only_ccs) ? 0 : emit_copy_cmd_len(xe)) +
+			(emit_ccs_flush ? EMIT_FLUSH_DW_DW : 0) +
 			((needs_ccs_emit ? EMIT_COPY_CCS_DW : 0));
 
 		bb = xe_bb_new(gt, batch_size, usm);
@@ -1016,6 +1028,9 @@ static struct dma_fence *__xe_migrate_copy(struct xe_migrate *m,
 
 		if (!copy_only_ccs)
 			emit_copy(gt, bb, src_L0_ofs, dst_L0_ofs, src_L0, XE_PAGE_SIZE);
+
+		if (emit_ccs_flush)
+			emit_flush_dw(bb, MI_FLUSH_DW_CCS);
 
 		if (needs_ccs_emit)
 			flush_flags = xe_migrate_ccs_copy(m, bb, src_L0_ofs,
@@ -1651,7 +1666,8 @@ struct dma_fence *xe_migrate_clear(struct xe_migrate *m,
 					avail_pts);
 
 		if (xe_migrate_needs_ccs_emit(xe))
-			batch_size += EMIT_COPY_CCS_DW;
+			batch_size += (clear_bo_data ? EMIT_FLUSH_DW_DW : 0) +
+				EMIT_COPY_CCS_DW;
 
 		/* Clear commands */
 
@@ -1681,6 +1697,8 @@ struct dma_fence *xe_migrate_clear(struct xe_migrate *m,
 			emit_clear(gt, bb, clear_L0_ofs, clear_L0, XE_PAGE_SIZE, clear_vram);
 
 		if (xe_migrate_needs_ccs_emit(xe)) {
+			if (clear_bo_data)
+				emit_flush_dw(bb, MI_FLUSH_DW_CCS);
 			emit_copy_ccs(gt, bb, clear_L0_ofs, true,
 				      m->cleared_mem_ofs, false, clear_L0);
 			flush_flags |= MI_FLUSH_DW_CCS;

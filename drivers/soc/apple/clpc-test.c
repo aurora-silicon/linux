@@ -403,6 +403,27 @@ static void apple_clpc_ane_states_test(struct kunit *test)
 	apple_clpc_ane_states_set(clpc, states);
 	KUNIT_EXPECT_EQ(test, clpc->ane_states[APPLE_CLPC_DCS], 0u);
 	KUNIT_EXPECT_EQ(test, clpc->ane_states[APPLE_CLPC_SOC], 3u);
+
+	/* gpu_max raises the debugfs rail ceiling above map/gpu on T6050. */
+	clpc->hw = &apple_clpc_hw_t6050;
+	states[APPLE_CLPC_DCS] = 6;
+	states[APPLE_CLPC_SOC] = 3;
+	apple_clpc_ane_states_set(clpc, states);
+	KUNIT_EXPECT_EQ(test, clpc->ane_states[APPLE_CLPC_DCS], 6u);
+	KUNIT_EXPECT_EQ(test, clpc->ane_states[APPLE_CLPC_SOC], 3u);
+	states[APPLE_CLPC_DCS] = 100;
+	states[APPLE_CLPC_SOC] = 100;
+	apple_clpc_ane_states_set(clpc, states);
+	KUNIT_EXPECT_EQ(test, clpc->ane_states[APPLE_CLPC_DCS], 6u);
+	KUNIT_EXPECT_EQ(test, clpc->ane_states[APPLE_CLPC_SOC], 3u);
+
+	/* Board DT apple,cpu-busy-floor overrides also extend the ceiling. */
+	clpc->cpu_top[APPLE_CLPC_DCS] = 7;
+	clpc->cpu_top[APPLE_CLPC_SOC] = 4;
+	clpc->cpu_top_set = true;
+	apple_clpc_ane_states_set(clpc, states);
+	KUNIT_EXPECT_EQ(test, clpc->ane_states[APPLE_CLPC_DCS], 7u);
+	KUNIT_EXPECT_EQ(test, clpc->ane_states[APPLE_CLPC_SOC], 4u);
 }
 
 static void apple_clpc_ane_no_provider_test(struct kunit *test)
@@ -685,20 +706,48 @@ static void apple_clpc_profile_choices_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, choices, low | balanced | high);
 }
 
+struct apple_clpc_work_probe {
+	struct apple_clpc clpc;
+	atomic_t work_runs;
+	atomic_t idle_runs;
+};
+
+static void apple_clpc_test_work_run(struct work_struct *work)
+{
+	struct apple_clpc *clpc =
+		container_of(to_delayed_work(work), struct apple_clpc, work);
+	struct apple_clpc_work_probe *probe =
+		container_of(clpc, struct apple_clpc_work_probe, clpc);
+
+	atomic_inc(&probe->work_runs);
+}
+
+static void apple_clpc_test_idle_work_run(struct work_struct *work)
+{
+	struct apple_clpc *clpc =
+		container_of(to_delayed_work(work), struct apple_clpc, idle_work);
+	struct apple_clpc_work_probe *probe =
+		container_of(clpc, struct apple_clpc_work_probe, clpc);
+
+	atomic_inc(&probe->idle_runs);
+}
+
 static void apple_clpc_profile_ops_test(struct kunit *test)
 {
-	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_clpc_work_probe *probe = kunit_kzalloc(test, sizeof(*probe), GFP_KERNEL);
+	struct apple_clpc *clpc;
 	struct device_node smc_np = {};
 	struct device dev = {};
 	enum platform_profile_option prof = PLATFORM_PROFILE_BALANCED;
 
-	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_NOT_NULL(test, probe);
+	clpc = &probe->clpc;
 	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&clpc->covered, GFP_KERNEL));
 	cpumask_copy(clpc->covered, cpu_possible_mask);
 	mutex_init(&clpc->sample_lock);
 	mutex_init(&clpc->qos_lock);
-	INIT_DELAYED_WORK(&clpc->work, apple_clpc_work);
-	INIT_DEFERRABLE_WORK(&clpc->idle_work, apple_clpc_idle_work);
+	INIT_DELAYED_WORK(&clpc->work, apple_clpc_test_work_run);
+	INIT_DEFERRABLE_WORK(&clpc->idle_work, apple_clpc_test_idle_work_run);
 	clpc->hw = &apple_clpc_hw_generic;
 	clpc->low_power_khz = 1960000;
 	clpc->has_pmc = false;
@@ -718,20 +767,25 @@ static void apple_clpc_profile_ops_test(struct kunit *test)
 	/* Static standalone ceiling (low_power_mw == 0) must not queue periodic work. */
 	WRITE_ONCE(clpc->stopped, false);
 	apple_clpc_queue(clpc, true);
-	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->work));
-	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->idle_work));
+	flush_delayed_work(&clpc->work);
+	flush_delayed_work(&clpc->idle_work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&probe->work_runs), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&probe->idle_runs), 0);
 
 	/* A power target without an SMC to read keeps the static ceiling: no polling. */
 	clpc->low_power_mw = 15000;
 	apple_clpc_queue(clpc, true);
-	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->work));
+	flush_delayed_work(&clpc->work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&probe->work_runs), 0);
 
 	/* With the SMC as well, standalone low-power schedules 100 ms polling. */
 	clpc->smc_np = &smc_np;
 	apple_clpc_queue(clpc, true);
-	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&clpc->work));
+	flush_delayed_work(&clpc->work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&probe->work_runs), 1);
 	WRITE_ONCE(clpc->stopped, true);
 	cancel_delayed_work_sync(&clpc->work);
+	cancel_delayed_work_sync(&clpc->idle_work);
 	clpc->smc_np = NULL;
 	clpc->low_power_mw = 0;
 
@@ -1956,11 +2010,13 @@ static void apple_clpc_t6031_policy_test(struct kunit *test)
 		.freq_table = p_table,
 		.cpuinfo = { .min_freq = 708000, .max_freq = 4056000 },
 	};
-	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_clpc_work_probe *probe = kunit_kzalloc(test, sizeof(*probe), GFP_KERNEL);
+	struct apple_clpc *clpc;
 	struct device_node smc_np = {};
 	unsigned int rail, level;
 
-	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_NOT_NULL(test, probe);
+	clpc = &probe->clpc;
 
 	/* Standalone T6031 defaults: J514c (2616 MHz / 23 W) vs J516c (2808 MHz / 30 W). */
 	KUNIT_EXPECT_PTR_EQ(test,
@@ -2026,8 +2082,8 @@ static void apple_clpc_t6031_policy_test(struct kunit *test)
 	cpumask_copy(clpc->covered, cpu_possible_mask);
 	mutex_init(&clpc->sample_lock);
 	mutex_init(&clpc->qos_lock);
-	INIT_DELAYED_WORK(&clpc->work, apple_clpc_work);
-	INIT_DEFERRABLE_WORK(&clpc->idle_work, apple_clpc_idle_work);
+	INIT_DELAYED_WORK(&clpc->work, apple_clpc_test_work_run);
+	INIT_DEFERRABLE_WORK(&clpc->idle_work, apple_clpc_test_idle_work_run);
 	clpc->hw = &apple_clpc_hw_t6031;
 	clpc->low_power_khz = clpc->hw->low_power_khz;
 	clpc->low_power_mw = clpc->hw->low_power_mw;
@@ -2035,12 +2091,15 @@ static void apple_clpc_t6031_policy_test(struct kunit *test)
 	clpc->low_power = true;
 	clpc->stopped = false;
 	apple_clpc_queue(clpc, true);
-	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->work));
+	flush_delayed_work(&clpc->work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&probe->work_runs), 0);
 	clpc->smc_np = &smc_np;
 	apple_clpc_queue(clpc, true);
-	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&clpc->work));
+	flush_delayed_work(&clpc->work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&probe->work_runs), 1);
 	WRITE_ONCE(clpc->stopped, true);
 	cancel_delayed_work_sync(&clpc->work);
+	cancel_delayed_work_sync(&clpc->idle_work);
 	clpc->smc_np = NULL;
 	free_cpumask_var(clpc->covered);
 }
@@ -2051,20 +2110,18 @@ apple_clpc_test_no_policy(const struct apple_clpc_cluster *cl)
 	return NULL;
 }
 
-static void apple_clpc_test_noop_work(struct work_struct *work)
-{
-}
-
 static void apple_clpc_policy_lifecycle_test(struct kunit *test)
 {
-	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_clpc_work_probe *probe = kunit_kzalloc(test, sizeof(*probe), GFP_KERNEL);
+	struct apple_clpc *clpc;
 	struct cpufreq_policy *pol = kunit_kzalloc(test, sizeof(*pol), GFP_KERNEL);
 	struct device *dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
 	struct apple_clpc_policy_snap snap[APPLE_CLPC_MAX_CLUSTERS] = {};
 	unsigned int next_khz = 0;
 	unsigned int sib = nr_cpu_ids > 1 ? 1 : 0;
 
-	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_NOT_NULL(test, probe);
+	clpc = &probe->clpc;
 	KUNIT_ASSERT_NOT_NULL(test, pol);
 	KUNIT_ASSERT_NOT_NULL(test, dev);
 	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&clpc->covered, GFP_KERNEL));
@@ -2166,7 +2223,8 @@ static void apple_clpc_policy_lifecycle_test(struct kunit *test)
 	clpc->low_power = false;
 	clpc->stopped = false;
 	cpumask_copy(clpc->covered, cpu_possible_mask);
-	INIT_DELAYED_WORK(&clpc->work, apple_clpc_test_noop_work);
+	INIT_DELAYED_WORK(&clpc->work, apple_clpc_test_work_run);
+	INIT_DEFERRABLE_WORK(&clpc->idle_work, apple_clpc_test_idle_work_run);
 	cpumask_clear(clpc->clusters[0].cpus);
 	cpumask_set_cpu(0, clpc->clusters[0].cpus);
 	atomic_set(&clpc->policy_recreated, 0);
@@ -2176,8 +2234,10 @@ static void apple_clpc_policy_lifecycle_test(struct kunit *test)
 			apple_clpc_profile_set(dev, PLATFORM_PROFILE_LOW_POWER),
 			0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&clpc->policy_recreated), 1);
-	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&clpc->work));
+	flush_delayed_work(&clpc->work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&probe->work_runs), 1);
 	cancel_delayed_work_sync(&clpc->work);
+	cancel_delayed_work_sync(&clpc->idle_work);
 	clpc->stopped = true;
 	kunit_deactivate_static_stub(test, apple_clpc_cluster_policy_get);
 
@@ -2238,16 +2298,18 @@ static void apple_clpc_float_to_mw_test(struct kunit *test)
  */
 static void apple_clpc_resume_static_low_power_test(struct kunit *test)
 {
-	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_clpc_work_probe *probe = kunit_kzalloc(test, sizeof(*probe), GFP_KERNEL);
+	struct apple_clpc *clpc;
 	struct device dev = {};
 
-	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_NOT_NULL(test, probe);
+	clpc = &probe->clpc;
 	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&clpc->covered, GFP_KERNEL));
 	cpumask_copy(clpc->covered, cpu_possible_mask);
 	mutex_init(&clpc->sample_lock);
 	mutex_init(&clpc->qos_lock);
-	INIT_DELAYED_WORK(&clpc->work, apple_clpc_work);
-	INIT_DEFERRABLE_WORK(&clpc->idle_work, apple_clpc_idle_work);
+	INIT_DELAYED_WORK(&clpc->work, apple_clpc_test_work_run);
+	INIT_DEFERRABLE_WORK(&clpc->idle_work, apple_clpc_test_idle_work_run);
 	clpc->hw = &apple_clpc_hw_generic;
 	clpc->has_pmc = false;
 	clpc->low_power_khz = 1950000;
@@ -2264,18 +2326,24 @@ static void apple_clpc_resume_static_low_power_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 0u);
 	KUNIT_EXPECT_EQ(test, clpc->clusters[1].max_khz, 0u);
 	KUNIT_EXPECT_EQ(test, atomic_read(&clpc->policy_recreated), 1);
-	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&clpc->work));
+	flush_delayed_work(&clpc->work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&probe->work_runs), 1);
 	WRITE_ONCE(clpc->stopped, true);
 	cancel_delayed_work_sync(&clpc->work);
 	cancel_delayed_work_sync(&clpc->idle_work);
 
 	/* Resuming outside low-power must not queue unnecessary work. */
+	atomic_set(&probe->work_runs, 0);
+	atomic_set(&probe->idle_runs, 0);
 	clpc->profile = PLATFORM_PROFILE_BALANCED;
 	clpc->low_power = false;
 	atomic_set(&clpc->policy_recreated, 0);
 	KUNIT_EXPECT_EQ(test, apple_clpc_resume(&dev), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&clpc->policy_recreated), 0);
-	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->work));
+	flush_delayed_work(&clpc->work);
+	flush_delayed_work(&clpc->idle_work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&probe->work_runs), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&probe->idle_runs), 0);
 	WRITE_ONCE(clpc->stopped, true);
 	cancel_delayed_work_sync(&clpc->work);
 	cancel_delayed_work_sync(&clpc->idle_work);

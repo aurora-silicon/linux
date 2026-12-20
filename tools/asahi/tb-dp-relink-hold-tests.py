@@ -82,11 +82,12 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 TBDIR = ROOT / 'drivers/thunderbolt'
-FILES = {'tb': 'tb.c', 'tunnel': 'tunnel.c', 'apple': 'apple.c', 'dpin': 'apple-dpin-state.c',
+FILES = {'tb': 'tb.c', 'tunnel': 'tunnel.c', 'tunnel_h': 'tunnel.h',
+         'apple': 'apple.c', 'dpin': 'apple-dpin-state.c',
          'request': 'apple-dpin-request.h'}
 
 FUNCTIONS = [
-    ('tunnel', 'dprx_timeout_to_ktime'), ('tunnel', 'tb_tunnel_set_active'),
+    ('tunnel', 'dprx_timeout_to_ktime'), ('tunnel_h', 'tb_tunnel_set_active'),
     ('tunnel', 'tb_dp_host_awaits_display'), ('tunnel', 'tb_dp_dprx_work'),
     ('tunnel', 'tb_dp_tunnel_dprx_pending'), ('tunnel', 'tb_dp_tunnel_release_display'),
     ('tunnel', 'tb_dp_tunnel_retirable'),
@@ -523,7 +524,7 @@ struct tb_tunnel {
 };
 struct tb_cm {
     struct list_head tunnel_list, dp_resources;
-    bool hotplug_active, stopping;
+    bool hotplug_active, stopping, cio_wake_aborted;
     struct work_struct dp_tunnel_work;
     bool dp_tunnel_pending;
     struct delayed_work dp_relink_work;

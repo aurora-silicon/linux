@@ -3,6 +3,7 @@
 
 #include <kunit/test.h>
 #include <kunit/test-bug.h>
+#include <linux/kthread.h>
 
 struct sep_fake_hw {
 	/* 's' for a send, '0' and '1' for power writes, in order. */
@@ -149,6 +150,149 @@ static void sep_sensor_sleep_command_is_framed(struct kunit *test)
 			sizeof(sep_sensor_cmd_sleep));
 }
 
+struct sep_sensor_test_remove {
+	struct spi_device *spi;
+	struct completion started;
+	struct completion done;
+};
+
+static int sep_sensor_test_remove_fn(void *data)
+{
+	struct sep_sensor_test_remove *rm = data;
+
+	complete(&rm->started);
+	sep_sensor_remove(rm->spi);
+	complete(&rm->done);
+	return 0;
+}
+
+static struct sep_sensor_lifetime *
+sep_sensor_test_bind_fake(struct kunit *test, struct spi_device *spi)
+{
+	struct sep_sensor_lifetime *sensor, *prev;
+
+	sensor = kzalloc_obj(*sensor);
+	KUNIT_ASSERT_NOT_NULL(test, sensor);
+	mutex_init(&sensor->lock);
+	refcount_set(&sensor->refs, 1);
+
+	mutex_lock(&sep_sensor_registry_lock);
+	prev = sep_active_sensor;
+	if (!prev) {
+		spi_set_drvdata(spi, sensor);
+		sep_active_sensor = sensor;
+	}
+	mutex_unlock(&sep_sensor_registry_lock);
+	if (prev) {
+		sep_sensor_put(sensor);
+		KUNIT_ASSERT_NULL(test, prev);
+	}
+	return sensor;
+}
+
+/*
+ * Holding sensor->lock across a concurrent sep_sensor_remove() must keep
+ * @sensor alive even after remove finishes and drops the binding reference,
+ * so the caller's mutex_unlock() slowpath never touches freed slab memory.
+ */
+static void sep_sensor_remove_keeps_lifetime_until_unlock(struct kunit *test)
+{
+	struct spi_device *spi = kunit_kzalloc(test, sizeof(*spi), GFP_KERNEL);
+	struct sep_sensor_lifetime *sensor, *locked;
+	struct sep_sensor_test_remove rm;
+	struct task_struct *task;
+
+	KUNIT_ASSERT_NOT_NULL(test, spi);
+	sensor = sep_sensor_test_bind_fake(test, spi);
+
+	locked = sep_lock_sensor();
+	KUNIT_ASSERT_PTR_EQ(test, locked, sensor);
+	KUNIT_EXPECT_EQ(test, refcount_read(&sensor->refs), 2U);
+
+	rm.spi = spi;
+	init_completion(&rm.started);
+	init_completion(&rm.done);
+	task = kthread_run(sep_sensor_test_remove_fn, &rm, "sep-sensor-rm");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&rm.started, 2 * HZ));
+
+	/* Remove must block on sensor->lock while the caller holds it. */
+	KUNIT_EXPECT_FALSE(test, wait_for_completion_timeout(&rm.done, HZ / 20));
+
+	/*
+	 * Split mutex_unlock() and sep_sensor_put() to deterministically cover
+	 * the worst-case interleaving where remove returns and drops its ref
+	 * before the unlocking caller finishes.
+	 */
+	mutex_unlock(&sensor->lock);
+	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&rm.done, 2 * HZ));
+
+	KUNIT_EXPECT_NULL(test, spi_get_drvdata(spi));
+	KUNIT_EXPECT_NULL(test, sep_lock_sensor());
+	KUNIT_EXPECT_EQ(test, refcount_read(&sensor->refs), 1U);
+
+	sep_sensor_put(sensor);
+}
+
+/*
+ * Repeated concurrent sep_unlock_sensor() vs sep_sensor_remove() stress to
+ * catch mutex slowpath slab UAFs under slub_debug=FPZ and DEBUG_MUTEXES.
+ */
+static void sep_sensor_unlock_remove_race_stress(struct kunit *test)
+{
+	struct spi_device *spi = kunit_kzalloc(test, sizeof(*spi), GFP_KERNEL);
+	struct sep_sensor_test_remove rm;
+	int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, spi);
+	for (i = 0; i < 64; i++) {
+		struct sep_sensor_lifetime *sensor, *locked;
+		struct task_struct *task;
+
+		sensor = sep_sensor_test_bind_fake(test, spi);
+		locked = sep_lock_sensor();
+		KUNIT_ASSERT_PTR_EQ(test, locked, sensor);
+
+		rm.spi = spi;
+		init_completion(&rm.started);
+		init_completion(&rm.done);
+		task = kthread_run(sep_sensor_test_remove_fn, &rm,
+				   "sep-sensor-race");
+		KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+		KUNIT_ASSERT_TRUE(test,
+				  wait_for_completion_timeout(&rm.started, 2 * HZ));
+		/* Give remove time to queue as a contended waiter on sensor->lock. */
+		usleep_range(50, 150);
+
+		sep_unlock_sensor(sensor);
+		KUNIT_ASSERT_TRUE(test,
+				  wait_for_completion_timeout(&rm.done, 2 * HZ));
+		KUNIT_EXPECT_NULL(test, spi_get_drvdata(spi));
+		KUNIT_EXPECT_NULL(test, sep_lock_sensor());
+	}
+}
+
+/* A rejected probe (-EBUSY) must free its own lifetime without disturbing active. */
+static void sep_sensor_probe_busy_drops_rejected_lifetime(struct kunit *test)
+{
+	struct spi_device *active_spi = kunit_kzalloc(test, sizeof(*active_spi), GFP_KERNEL);
+	struct spi_device *other_spi = kunit_kzalloc(test, sizeof(*other_spi), GFP_KERNEL);
+	struct sep_sensor_lifetime *sensor;
+
+	KUNIT_ASSERT_NOT_NULL(test, active_spi);
+	KUNIT_ASSERT_NOT_NULL(test, other_spi);
+	sensor = sep_sensor_test_bind_fake(test, active_spi);
+
+	KUNIT_EXPECT_EQ(test, sep_sensor_probe(other_spi), -EBUSY);
+	KUNIT_EXPECT_NULL(test, spi_get_drvdata(other_spi));
+	KUNIT_EXPECT_PTR_EQ(test, spi_get_drvdata(active_spi), sensor);
+	KUNIT_EXPECT_EQ(test, refcount_read(&sensor->refs), 1U);
+
+	sep_sensor_remove(active_spi);
+	KUNIT_EXPECT_NULL(test, spi_get_drvdata(active_spi));
+	KUNIT_EXPECT_NULL(test, sep_lock_sensor());
+}
+
 static struct kunit_case sep_sensor_sleep_cases[] = {
 	KUNIT_CASE(sep_sensor_sleep_sends_the_command_then_cuts_power),
 	KUNIT_CASE(sep_sensor_sleep_leaves_an_unpowered_sensor_alone),
@@ -157,6 +301,9 @@ static struct kunit_case sep_sensor_sleep_cases[] = {
 	KUNIT_CASE(sep_sensor_requests_wait_for_the_resume),
 	KUNIT_CASE(sep_sensor_power_writes_are_tracked),
 	KUNIT_CASE(sep_sensor_sleep_command_is_framed),
+	KUNIT_CASE(sep_sensor_remove_keeps_lifetime_until_unlock),
+	KUNIT_CASE(sep_sensor_unlock_remove_race_stress),
+	KUNIT_CASE(sep_sensor_probe_busy_drops_rejected_lifetime),
 	{}
 };
 

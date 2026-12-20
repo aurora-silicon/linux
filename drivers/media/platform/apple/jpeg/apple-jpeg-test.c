@@ -81,6 +81,15 @@ static u32 apple_jpeg_last(const struct apple_jpeg_write *w, int n, u32 offset)
 	return value;
 }
 
+/* The first write to @offset at or after @from, or -1. */
+static int apple_jpeg_index(const struct apple_jpeg_write *w, int n, int from, u32 offset)
+{
+	for (int i = from; i < n; i++)
+		if (w[i].offset == offset)
+			return i;
+	return -1;
+}
+
 static void apple_jpeg_job_420_test(struct kunit *test)
 {
 	struct apple_jpeg_write *w = kunit_kcalloc(test, APPLE_JPEG_MAX_WRITES, sizeof(*w),
@@ -143,6 +152,122 @@ static void apple_jpeg_job_422_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_JPEG_IO_FLAGS), 0x31);
 	/* Large pictures get three cycles per input byte. */
 	KUNIT_EXPECT_EQ(test, apple_jpeg_timeout(8192, 8192), 3 * 8192 * 8192);
+}
+
+static void apple_jpeg_job_444_test(struct kunit *test)
+{
+	const struct apple_jpeg_reg_layout *layouts[] = {
+		apple_jpeg_t8140.layout, apple_jpeg_t6000.layout,
+	};
+	struct apple_jpeg_write *w = kunit_kcalloc(test, APPLE_JPEG_MAX_WRITES, sizeof(*w),
+						   GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	for (unsigned int i = 0; i < ARRAY_SIZE(layouts); i++) {
+		const struct apple_jpeg_reg_layout *l = layouts[i];
+		struct apple_jpeg_layout rl;
+		struct apple_jpeg_job job = apple_jpeg_test_job();
+		int n;
+
+		job.width = 641;
+		job.height = 481;
+		job.subsampling = AJ_SUBSAMPLING_444;
+		apple_jpeg_raw_layout(job.width, job.height, AJ_SUBSAMPLING_444, &rl);
+		job.luma_stride = rl.bytesperline;
+		job.chroma_stride = rl.chroma_stride;
+		job.luma = l->dma_addr_bits == 32 ? 0x100000 : 0x10000100000ULL;
+		job.chroma = job.luma + rl.chroma_offset;
+		job.input_end = job.luma + rl.sizeimage - 1;
+		job.output = l->dma_addr_bits == 32 ? 0x1000000 : 0x10001000000ULL;
+
+		n = apple_jpeg_build_job(l, &job, w, APPLE_JPEG_MAX_WRITES);
+		KUNIT_ASSERT_GT(test, n, 0);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_CODEC), (u32)AJ_CODEC_444);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_USE_PLANE1), 1U);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_MCUS_W), 81U);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_MCUS_H), 61U);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE0_WIDTH_M1), 640U);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE0_HEIGHT_M1), 480U);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE0_TILE_H), 1U);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE0_TILE_V), 8U);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE1_WIDTH_M1), 1281U);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE1_HEIGHT_M1), 480U);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE1_TILE_H), 2U);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE1_TILE_V), 8U);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE1_STRIDE),
+				rl.chroma_stride);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, l->pipe_limit0), 0xcU);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, l->pipe_limit1), 2U);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_JPEG_IO_FLAGS),
+				(u32)(AJ_IO_FLAGS_ORDER | AJ_IO_FLAGS_444));
+		KUNIT_EXPECT_EQ(test, w[n - 1].offset, (u32)AJ_COMMAND);
+
+		/* NV24 chroma stride must cover 2 * width; input_end must cover chroma. */
+		job.chroma_stride = 2 * job.width - 1;
+		KUNIT_EXPECT_EQ(test, apple_jpeg_build_job(l, &job, w, APPLE_JPEG_MAX_WRITES),
+				-EINVAL);
+		job.chroma_stride = rl.chroma_stride;
+		job.input_end--;
+		KUNIT_EXPECT_EQ(test, apple_jpeg_build_job(l, &job, w, APPLE_JPEG_MAX_WRITES),
+				-EINVAL);
+	}
+}
+
+static void apple_jpeg_job_grey_test(struct kunit *test)
+{
+	const struct apple_jpeg_reg_layout *layouts[] = {
+		apple_jpeg_t8140.layout, apple_jpeg_t6000.layout,
+	};
+	struct apple_jpeg_write *w = kunit_kcalloc(test, APPLE_JPEG_MAX_WRITES, sizeof(*w),
+						   GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	for (unsigned int i = 0; i < ARRAY_SIZE(layouts); i++) {
+		const struct apple_jpeg_reg_layout *l = layouts[i];
+		struct apple_jpeg_layout rl;
+		struct apple_jpeg_job job = apple_jpeg_test_job();
+		int n, open_idx;
+
+		job.width = 642;
+		job.height = 481;
+		job.subsampling = AJ_SUBSAMPLING_GREY;
+		apple_jpeg_raw_layout(job.width, job.height, AJ_SUBSAMPLING_GREY, &rl);
+		job.luma_stride = rl.bytesperline;
+		job.chroma_stride = 0;
+		job.luma = l->dma_addr_bits == 32 ? 0x100000 : 0x10000100000ULL;
+		job.chroma = job.luma;
+		job.input_end = job.luma + rl.sizeimage - 1;
+		job.output = l->dma_addr_bits == 32 ? 0x1000000 : 0x10001000000ULL;
+
+		n = apple_jpeg_build_job(l, &job, w, APPLE_JPEG_MAX_WRITES);
+		KUNIT_ASSERT_GT(test, n, 0);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_CODEC), (u32)AJ_CODEC_GREY);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_USE_PLANE1), 0U);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_MCUS_W), 81U);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_MCUS_H), 61U);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE0_WIDTH_M1), 641U);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE0_HEIGHT_M1), 480U);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE0_TILE_H), 1U);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE0_TILE_V), 8U);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, l->pipe_limit0), 0xbU);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, l->pipe_limit1), 2U);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_JPEG_IO_FLAGS),
+				(u32)(AJ_IO_FLAGS_ORDER | AJ_IO_FLAGS_GREY));
+		KUNIT_EXPECT_EQ(test, w[n - 1].offset, (u32)AJ_COMMAND);
+
+		/* Plane-1 geometry/stride stay at reset defaults (1) after MODE_OPEN. */
+		open_idx = apple_jpeg_index(w, n, 1, AJ_MODE);
+		KUNIT_ASSERT_GT(test, open_idx, 0);
+		for (u32 reg = AJ_PX_PLANE1_WIDTH_M1; reg <= AJ_PX_PLANE1_STRIDE; reg += 4) {
+			KUNIT_EXPECT_EQ(test, apple_jpeg_index(w, n, open_idx + 1, reg), -1);
+			KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, reg), 1U);
+		}
+
+		/* MCU-padded luma rows must fit within input_end. */
+		job.input_end--;
+		KUNIT_EXPECT_EQ(test, apple_jpeg_build_job(l, &job, w, APPLE_JPEG_MAX_WRITES),
+				-EINVAL);
+	}
 }
 
 static void apple_jpeg_job_reject_test(struct kunit *test)
@@ -275,22 +400,22 @@ static void apple_jpeg_t6050_layout_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_jpeg_dma_ids(l, 0, NULL, 1), -EINVAL);
 	KUNIT_EXPECT_EQ(test, apple_jpeg_defaults(NULL, true, w, ARRAY_SIZE(w)), -EINVAL);
 	KUNIT_EXPECT_EQ(test, apple_jpeg_defaults(l, true, NULL, 1), -EINVAL);
-	/* The T6050 job takes every subsampling; the older ones 4:2:0 and 4:2:2. */
+	/* All layouts accept 4:2:0, 4:2:2, 4:4:4 and greyscale; reject invalid values. */
 	KUNIT_EXPECT_TRUE(test, apple_jpeg_has_subsampling(l, AJ_SUBSAMPLING_420));
 	KUNIT_EXPECT_TRUE(test, apple_jpeg_has_subsampling(l, AJ_SUBSAMPLING_422));
 	KUNIT_EXPECT_TRUE(test, apple_jpeg_has_subsampling(l, AJ_SUBSAMPLING_444));
 	KUNIT_EXPECT_TRUE(test, apple_jpeg_has_subsampling(l, AJ_SUBSAMPLING_GREY));
+	KUNIT_EXPECT_TRUE(test, apple_jpeg_has_subsampling(wide, AJ_SUBSAMPLING_420));
 	KUNIT_EXPECT_TRUE(test, apple_jpeg_has_subsampling(wide, AJ_SUBSAMPLING_422));
-	KUNIT_EXPECT_FALSE(test, apple_jpeg_has_subsampling(wide, AJ_SUBSAMPLING_444));
-}
-
-/* The first write to @offset at or after @from, or -1. */
-static int apple_jpeg_index(const struct apple_jpeg_write *w, int n, int from, u32 offset)
-{
-	for (int i = from; i < n; i++)
-		if (w[i].offset == offset)
-			return i;
-	return -1;
+	KUNIT_EXPECT_TRUE(test, apple_jpeg_has_subsampling(wide, AJ_SUBSAMPLING_444));
+	KUNIT_EXPECT_TRUE(test, apple_jpeg_has_subsampling(wide, AJ_SUBSAMPLING_GREY));
+	KUNIT_EXPECT_TRUE(test, apple_jpeg_has_subsampling(apple_jpeg_t6000.layout,
+							   AJ_SUBSAMPLING_444));
+	KUNIT_EXPECT_TRUE(test, apple_jpeg_has_subsampling(apple_jpeg_t6000.layout,
+							   AJ_SUBSAMPLING_GREY));
+	KUNIT_EXPECT_FALSE(test, apple_jpeg_has_subsampling(NULL, AJ_SUBSAMPLING_420));
+	KUNIT_EXPECT_FALSE(test, apple_jpeg_has_subsampling(wide, AJ_SUBSAMPLING_GREY + 1));
+	KUNIT_EXPECT_FALSE(test, apple_jpeg_has_subsampling(l, AJ_SUBSAMPLING_GREY + 1));
 }
 
 /* The T6050 programming of the subsamplings besides 4:2:0, as checked on a J815 */
@@ -1867,6 +1992,315 @@ static void apple_jpeg_suspend_error_resumes_m2m_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, tctx->run_count, 1U);
 }
 
+static void aj_test_free_dec_ctx_action(void *data)
+{
+	aj_kunit_free_dec_ctx(data);
+}
+
+static struct apple_jpeg_ctx *
+aj_test_setup_dec_m2m(struct kunit *test, const char *name,
+		      struct v4l2_m2m_ctx **m2m_ctx_out)
+{
+	struct aj_test_m2m_ctx *tctx;
+	struct v4l2_m2m_dev *m2m_dev;
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct device *dev;
+	struct apple_jpeg *jpeg;
+	struct apple_jpeg_ctx *ctx;
+	int ret;
+
+	tctx = kunit_kzalloc(test, sizeof(*tctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tctx);
+
+	dev = kunit_device_register(test, name);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	m2m_dev = v4l2_m2m_init(&aj_test_m2m_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m2m_dev));
+	ret = kunit_add_action_or_reset(test, aj_test_release_m2m_action,
+					m2m_dev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	jpeg = aj_kunit_alloc_dev(dev, m2m_dev);
+	KUNIT_ASSERT_NOT_NULL(test, jpeg);
+	ret = kunit_add_action_or_reset(test, aj_test_free_dev_action, jpeg);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	ctx = aj_kunit_alloc_dec_ctx(jpeg);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ret = kunit_add_action_or_reset(test, aj_test_free_dec_ctx_action, ctx);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	tctx->dev = dev;
+	mutex_init(&tctx->lock);
+	tctx->m2m_dev = m2m_dev;
+	m2m_ctx = v4l2_m2m_ctx_init(m2m_dev, tctx, aj_test_queue_init);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m2m_ctx));
+	tctx->m2m_ctx = m2m_ctx;
+	ret = kunit_add_action_or_reset(test, aj_test_release_m2m_ctx_action,
+					m2m_ctx);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	aj_kunit_bind_dec_m2m(ctx, m2m_ctx);
+	v4l2_m2m_get_src_vq(m2m_ctx)->streaming = 1;
+	v4l2_m2m_get_dst_vq(m2m_ctx)->streaming = 1;
+	*m2m_ctx_out = m2m_ctx;
+	return ctx;
+}
+
+static void apple_jpeg_drc_capture_restart_preserves_drain_test(struct kunit *test)
+{
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct apple_jpeg_ctx *ctx;
+	struct vb2_queue *dst_vq;
+	bool cap_restart = true, change_last = true;
+
+	ctx = aj_test_setup_dec_m2m(test, "aj-drc-cap-restart", &m2m_ctx);
+	dst_vq = v4l2_m2m_get_dst_vq(m2m_ctx);
+
+	aj_kunit_set_dec_state(ctx, true, true, false);
+	m2m_ctx->is_draining = true;
+	m2m_ctx->next_buf_last = true;
+
+	/* OUTPUT is still streaming: CAPTURE restart preserves pending STOP drain. */
+	aj_kunit_stop_streaming(dst_vq);
+	dst_vq->streaming = 0;
+
+	KUNIT_EXPECT_TRUE(test, m2m_ctx->is_draining);
+	KUNIT_EXPECT_TRUE(test, m2m_ctx->next_buf_last);
+	aj_kunit_get_dec_state(ctx, NULL, &cap_restart, &change_last);
+	KUNIT_EXPECT_FALSE(test, cap_restart);
+	KUNIT_EXPECT_FALSE(test, change_last);
+}
+
+static void apple_jpeg_streamoff_both_clears_drain_after_drc_test(struct kunit *test)
+{
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct apple_jpeg_ctx *ctx;
+	struct vb2_queue *src_vq, *dst_vq;
+	bool stalled = true, cap_restart = true, change_last = true;
+
+	ctx = aj_test_setup_dec_m2m(test, "aj-drc-streamoff-both", &m2m_ctx);
+	src_vq = v4l2_m2m_get_src_vq(m2m_ctx);
+	dst_vq = v4l2_m2m_get_dst_vq(m2m_ctx);
+
+	/* DRC already delivered LAST on a CAPTURE buffer, and DEC_CMD_STOP is active. */
+	aj_kunit_set_dec_state(ctx, true, true, false);
+	m2m_ctx->is_draining = true;
+
+	/* Client stops OUTPUT first, then stops CAPTURE to reuse the fd. */
+	aj_kunit_stop_streaming(src_vq);
+	src_vq->streaming = 0;
+	KUNIT_ASSERT_TRUE(test, m2m_ctx->next_buf_last);
+
+	aj_kunit_stop_streaming(dst_vq);
+	dst_vq->streaming = 0;
+
+	/* Drain state must not leak onto the next stream after both queues stop. */
+	KUNIT_EXPECT_FALSE(test, m2m_ctx->is_draining);
+	KUNIT_EXPECT_FALSE(test, m2m_ctx->next_buf_last);
+	KUNIT_EXPECT_FALSE(test, m2m_ctx->has_stopped);
+	KUNIT_EXPECT_PTR_EQ(test, m2m_ctx->last_src_buf, NULL);
+	aj_kunit_get_dec_state(ctx, &stalled, &cap_restart, &change_last);
+	KUNIT_EXPECT_FALSE(test, stalled);
+	KUNIT_EXPECT_FALSE(test, cap_restart);
+	KUNIT_EXPECT_FALSE(test, change_last);
+}
+
+static void apple_jpeg_reverse_streamoff_clears_drain_after_drc_test(struct kunit *test)
+{
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct apple_jpeg_ctx *ctx;
+	struct vb2_queue *src_vq, *dst_vq;
+	struct vb2_v4l2_buffer dummy_src = { };
+	bool stalled = true, cap_restart = true, change_last = true;
+
+	ctx = aj_test_setup_dec_m2m(test, "aj-drc-reverse-streamoff", &m2m_ctx);
+	src_vq = v4l2_m2m_get_src_vq(m2m_ctx);
+	dst_vq = v4l2_m2m_get_dst_vq(m2m_ctx);
+
+	/* DRC + DEC_CMD_STOP active; client stops CAPTURE first, then aborts OUTPUT. */
+	aj_kunit_set_dec_state(ctx, true, true, false);
+	m2m_ctx->is_draining = true;
+	m2m_ctx->last_src_buf = &dummy_src;
+
+	aj_kunit_stop_streaming(dst_vq);
+	dst_vq->streaming = 0;
+	KUNIT_ASSERT_TRUE(test, m2m_ctx->is_draining);
+	KUNIT_ASSERT_PTR_EQ(test, m2m_ctx->last_src_buf, &dummy_src);
+
+	aj_kunit_stop_streaming(src_vq);
+	src_vq->streaming = 0;
+
+	/* Both queues are stopped: drain state must be cleared, not armed for EOS. */
+	KUNIT_EXPECT_FALSE(test, m2m_ctx->is_draining);
+	KUNIT_EXPECT_FALSE(test, m2m_ctx->next_buf_last);
+	KUNIT_EXPECT_FALSE(test, m2m_ctx->has_stopped);
+	KUNIT_EXPECT_PTR_EQ(test, m2m_ctx->last_src_buf, NULL);
+	aj_kunit_get_dec_state(ctx, &stalled, &cap_restart, &change_last);
+	KUNIT_EXPECT_FALSE(test, stalled);
+	KUNIT_EXPECT_FALSE(test, cap_restart);
+	KUNIT_EXPECT_FALSE(test, change_last);
+}
+
+static void apple_jpeg_output_seek_clears_empty_drc_wedge_test(struct kunit *test)
+{
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct apple_jpeg_ctx *ctx;
+	struct vb2_queue *src_vq;
+	bool stalled = true, cap_restart = true, change_last = true;
+
+	ctx = aj_test_setup_dec_m2m(test, "aj-drc-output-seek", &m2m_ctx);
+	src_vq = v4l2_m2m_get_src_vq(m2m_ctx);
+
+	/* DRC fired on empty CAPTURE before aj_dec_adopt(): LAST not yet delivered. */
+	aj_kunit_set_dec_state(ctx, true, true, true);
+
+	/* OUTPUT-only seek drops the stalling JPEG without restarting CAPTURE. */
+	aj_kunit_stop_streaming(src_vq);
+	src_vq->streaming = 0;
+
+	aj_kunit_get_dec_state(ctx, &stalled, &cap_restart, &change_last);
+	KUNIT_EXPECT_FALSE(test, stalled);
+	KUNIT_EXPECT_FALSE(test, change_last);
+	KUNIT_EXPECT_FALSE(test, cap_restart);
+}
+
+static void apple_jpeg_output_seek_after_adopt_preserves_drc_restart_test(struct kunit *test)
+{
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct apple_jpeg_ctx *ctx;
+	struct vb2_queue *src_vq, *dst_vq;
+	bool stalled = true, cap_restart = false, change_last = false;
+
+	ctx = aj_test_setup_dec_m2m(test, "aj-drc-post-adopt-seek", &m2m_ctx);
+	src_vq = v4l2_m2m_get_src_vq(m2m_ctx);
+	dst_vq = v4l2_m2m_get_dst_vq(m2m_ctx);
+
+	/*
+	 * aj_dec_adopt() already switched ctx->cfg/ctx->dst to the new format
+	 * and cleared ctx->stalled, while LAST has not yet been delivered.
+	 */
+	aj_kunit_set_dec_state(ctx, false, true, true);
+
+	/* OUTPUT-only seek must not drop cap_restart/change_last after adoption. */
+	aj_kunit_stop_streaming(src_vq);
+	src_vq->streaming = 0;
+
+	aj_kunit_get_dec_state(ctx, &stalled, &cap_restart, &change_last);
+	KUNIT_EXPECT_FALSE(test, stalled);
+	KUNIT_EXPECT_TRUE(test, change_last);
+	KUNIT_EXPECT_TRUE(test, cap_restart);
+
+	/* Stopping CAPTURE finishes the restart cleanly. */
+	aj_kunit_stop_streaming(dst_vq);
+	dst_vq->streaming = 0;
+
+	aj_kunit_get_dec_state(ctx, &stalled, &cap_restart, &change_last);
+	KUNIT_EXPECT_FALSE(test, change_last);
+	KUNIT_EXPECT_FALSE(test, cap_restart);
+}
+
+static void apple_jpeg_low_quality_quant_job_test(struct kunit *test)
+{
+	static const u32 qualities[] = { 1, 38, 43 };
+	struct apple_jpeg_write *w = kunit_kcalloc(test, APPLE_JPEG_MAX_WRITES, sizeof(*w),
+						   GFP_KERNEL);
+	struct apple_jpeg_job job = apple_jpeg_test_job();
+	u8 luma[64], chroma[64];
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	job.luma = 0x100000;
+	job.chroma = 0x400000;
+	job.input_end = 0x4fffff;
+	job.output = 0x1000000;
+
+	/*
+	 * Quality <= 43 yields quant entries >= 128; packing them into the
+	 * legacy32 AJ_QTBL registers must not trigger signed << 24 shift UB.
+	 */
+	for (unsigned int q = 0; q < ARRAY_SIZE(qualities); q++) {
+		int n;
+
+		job.quality = qualities[q];
+		apple_jpeg_quant_tables(job.quality, luma, chroma);
+		n = apple_jpeg_build_job(apple_jpeg_t6000.layout, &job, w, APPLE_JPEG_MAX_WRITES);
+		KUNIT_ASSERT_GT(test, n, 0);
+
+		for (unsigned int i = 0; i < 16; i++) {
+			u32 exp_y = ((u32)luma[4 * i] << 24) | ((u32)luma[4 * i + 1] << 16) |
+				    ((u32)luma[4 * i + 2] << 8) | luma[4 * i + 3];
+			u32 exp_c = ((u32)chroma[4 * i] << 24) | ((u32)chroma[4 * i + 1] << 16) |
+				    ((u32)chroma[4 * i + 2] << 8) | chroma[4 * i + 3];
+
+			KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_QTBL(0) + 4 * i), exp_y);
+			KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_QTBL(1) + 4 * i), exp_c);
+		}
+	}
+}
+
+static void apple_jpeg_decode_chroma_stride_tile_bound_test(struct kunit *test)
+{
+	static const struct {
+		enum apple_jpeg_subsampling coded;
+		enum apple_jpeg_subsampling out;
+		u32 cwidth;
+		u32 hw_min_stride;
+	} cases[] = {
+		/* width=17: 4:2:0 -> 4:4:4 writes 2*4*8 = 64 B/row (cwidth=34). */
+		{ AJ_SUBSAMPLING_420, AJ_SUBSAMPLING_444, 34, 64 },
+		/* width=17: 4:4:4 -> 4:4:4 writes 3*2*8 = 48 B/row (cwidth=34). */
+		{ AJ_SUBSAMPLING_444, AJ_SUBSAMPLING_444, 34, 48 },
+		/* width=17: 4:2:0 -> 4:2:0 writes 2*2*8 = 32 B/row (cwidth=18). */
+		{ AJ_SUBSAMPLING_420, AJ_SUBSAMPLING_420, 18, 32 },
+		/* width=17: 4:2:2 -> 4:2:2 writes 2*2*8 = 32 B/row (cwidth=18). */
+		{ AJ_SUBSAMPLING_422, AJ_SUBSAMPLING_422, 18, 32 },
+	};
+	static const struct apple_jpeg_variant * const variants[] = {
+		&apple_jpeg_t6000,
+		&apple_jpeg_t6050,
+	};
+	struct apple_jpeg_write *w = kunit_kcalloc(test, APPLE_JPEG_MAX_WRITES, sizeof(*w),
+						   GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+
+	for (unsigned int v = 0; v < ARRAY_SIZE(variants); v++) {
+		for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+			struct apple_jpeg_dec_job job = {
+				.width = 17,
+				.height = 17,
+				.coded = cases[i].coded,
+				.out = cases[i].out,
+				.input = 0x100000,
+				.input_size = 0x1000,
+				.luma = 0x200000,
+				.chroma = 0x210000,
+				.output_end = 0x2fffff,
+				.luma_stride = 32,
+			};
+
+			job.chroma_stride = cases[i].cwidth;
+			KUNIT_EXPECT_EQ(test,
+					apple_jpeg_build_decode(variants[v], &job, w,
+								APPLE_JPEG_MAX_WRITES),
+					-EINVAL);
+
+			job.chroma_stride = cases[i].hw_min_stride - 1;
+			KUNIT_EXPECT_EQ(test,
+					apple_jpeg_build_decode(variants[v], &job, w,
+								APPLE_JPEG_MAX_WRITES),
+					-EINVAL);
+
+			job.chroma_stride = cases[i].hw_min_stride;
+			KUNIT_EXPECT_GT(test,
+					apple_jpeg_build_decode(variants[v], &job, w,
+								APPLE_JPEG_MAX_WRITES),
+					0);
+		}
+	}
+}
+
 static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_hwrev_test),
 	KUNIT_CASE(apple_jpeg_layout_test),
@@ -1879,6 +2313,8 @@ static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_quant_test),
 	KUNIT_CASE(apple_jpeg_job_420_test),
 	KUNIT_CASE(apple_jpeg_job_422_test),
+	KUNIT_CASE(apple_jpeg_job_444_test),
+	KUNIT_CASE(apple_jpeg_job_grey_test),
 	KUNIT_CASE(apple_jpeg_job_reject_test),
 	KUNIT_CASE(apple_jpeg_raw_layout_test),
 	KUNIT_CASE(apple_jpeg_coded_size_test),
@@ -1894,6 +2330,13 @@ static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_unbind_job_test),
 	KUNIT_CASE(apple_jpeg_suspend_cancels_watchdog_test),
 	KUNIT_CASE(apple_jpeg_suspend_error_resumes_m2m_test),
+	KUNIT_CASE(apple_jpeg_drc_capture_restart_preserves_drain_test),
+	KUNIT_CASE(apple_jpeg_streamoff_both_clears_drain_after_drc_test),
+	KUNIT_CASE(apple_jpeg_reverse_streamoff_clears_drain_after_drc_test),
+	KUNIT_CASE(apple_jpeg_output_seek_clears_empty_drc_wedge_test),
+	KUNIT_CASE(apple_jpeg_output_seek_after_adopt_preserves_drc_restart_test),
+	KUNIT_CASE(apple_jpeg_low_quality_quant_job_test),
+	KUNIT_CASE(apple_jpeg_decode_chroma_stride_tile_bound_test),
 	{ }
 };
 

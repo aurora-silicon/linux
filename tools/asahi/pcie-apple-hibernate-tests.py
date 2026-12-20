@@ -96,6 +96,7 @@ typedef uint32_t u32;
 #define PORT_INTSTAT 0x100
 #define PORT_INTMSK 0x104
 #define PORT_PERST 0x108
+#define PORT_T8152_CFG 0x130
 #define PORT_LINKSTS 0x208
 #define PORT_LINKSTS_UP (1U << 0)
 #define PORT_APPCLK 0x800
@@ -203,7 +204,9 @@ struct apple_pcie_port {
 	u32 reg_appclk;
 	u32 reg_intmsk;
 	u32 reg_intstat;
+	u32 reg_port_cfg;
 	u32 saved_intmask;
+	u32 saved_port_cfg;
 	unsigned long sid_map[1];
 	int sid_map_sz;
 	u32 hw_rid2sid[4];
@@ -214,6 +217,7 @@ struct apple_pcie_port {
 	int rid2sid_calls;
 	int port_up_calls;
 	int port_up_ret;
+	bool port_up_noirq;
 	int disconnect_calls;
 	int dart_resume_calls;
 };
@@ -311,6 +315,8 @@ static u32 apple_pcie_port_readl(struct apple_pcie_port *port, u32 off)
 		return port->reg_appclk;
 	if (off == PORT_INTMSK)
 		return port->reg_intmsk;
+	if (off == PORT_T8152_CFG)
+		return port->reg_port_cfg;
 	if (off >= 0x828 && off < 0x838)
 		return port->hw_rid2sid[(off - 0x828) / 4];
 	return 0;
@@ -353,10 +359,12 @@ static void apple_pcie_hib_rid2sid(struct apple_pcie *pcie, struct apple_pcie_po
 	port->rid2sid_calls++;
 }
 
-static int apple_pcie_hib_port_up(struct apple_pcie *pcie, struct apple_pcie_port *port)
+static int apple_pcie_hib_port_up(struct apple_pcie *pcie, struct apple_pcie_port *port,
+				  bool noirq)
 {
 	(void)pcie;
 	port->port_up_calls++;
+	port->port_up_noirq = noirq;
 	if (!port->port_up_ret) {
 		port->reg_linksts = PORT_LINKSTS_UP;
 		port->reg_appclk = PORT_APPCLK_EN;
@@ -704,18 +712,25 @@ int main(void)
 	assert(g_restore_order[0] == g_root_dev.id);
 	assert(g_restore_order[1] == g_ep_dev.id);
 
-	/* 8b. T8152 pipe_rst deferred bring-up still blocks ECAM until apple_pcie_resume() */
+	/* 8b. T8152 pipe_rst deferred bring-up saves PORT_T8152_CFG, blocks ECAM until resume(),
+	 *     and brings the port up with noirq=false.
+	 */
 	reset_globals();
 	hw = (struct hw_info){ .s2r_noirq = false, .pipe_rst = true };
 	init_host(&pcie, &dev, &hw, &bridge, &port, &np);
+	port.reg_port_cfg = 0x208U;
 	set_rc_running(true);
 	apple_pcie_hib_save(&pcie);
+	assert(port.saved_port_cfg == 0x208U);
 	port.reg_linksts = 0;
+	port.reg_port_cfg = 0x200U;
 	g_fw_resume = true;
 	apple_pcie_hib_restore_noirq(&pcie, "S2R", !pcie.hw->s2r_noirq);
 	assert(port.hib_cold == true);
 	assert(port.hib_config_blocked == true);
 	assert(apple_pcie_resume(&dev) == 0);
+	assert(port.port_up_calls == 1);
+	assert(port.port_up_noirq == false);
 	assert(port.hib_cold == false);
 	assert(port.hib_config_blocked == false);
 
@@ -965,6 +980,14 @@ def apply_mutation(src: str, mutation: str | None) -> str:
         old = "\t\tapple_pcie_hib_free_fns(pcie);\n\t\tpcie->hib_saved = false;\n\t\treturn;"
         assert old in src
         return src.replace(old, "\t\tapple_pcie_hib_free_fns(pcie);\n\t\treturn;", 1)
+    if mutation == "skip-save-port-cfg":
+        old = "\t\tif (pcie->hw->pipe_rst)\n\t\t\tport->saved_port_cfg = apple_pcie_port_readl(port, PORT_T8152_CFG);"
+        assert old in src
+        return src.replace(old, "", 1)
+    if mutation == "resume-port-up-noirq":
+        old = "\t\tret = apple_pcie_hib_port_up(pcie, port, false);"
+        assert old in src
+        return src.replace(old, "\t\tret = apple_pcie_hib_port_up(pcie, port, true);", 1)
     raise ValueError(f"unknown mutation: {mutation}")
 
 

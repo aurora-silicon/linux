@@ -790,11 +790,13 @@ fn select(
         return Ok(t6020());
     }
     // t6020.dtsi is defined as a cut-down t6021: it includes t6021.dtsi and
-    // disables the parts the smaller die lacks. Both pull in t602x-die0.dtsi,
-    // so the SEP, its DART and the SPI controller sit at the same addresses
-    // with the same interrupts on either part, and the T6020 constants apply
-    // to the M2 Max unchanged.
-    if has(b"apple,t6021") {
+    // disables the parts the smaller die lacks, while t6022.dtsi joins two
+    // t6021 dies. All three pull in t602x-die0.dtsi, so the SEP, its mailbox,
+    // its DART and the SPI controller sit at the same die-0 addresses with the
+    // same interrupts on every part, and the T6020 constants apply to the M2
+    // Max and M2 Ultra unchanged. Boards that omit the sep alias (J180d) leave
+    // the SEP without boot manifests and do not attach.
+    if has(b"apple,t6021") || has(b"apple,t6022") {
         return Ok(t6020());
     }
     if has(b"apple,t6000") {
@@ -1020,6 +1022,11 @@ mod tests {
         assert_eq!(picked(&[b"apple,j804", b"apple,t8152"]), Some(T8152.name));
         assert_eq!(picked(&[b"apple,t8152"]), Some(T8152.name));
         assert_eq!(picked(&[b"apple,j316s", b"apple,t6000"]), Some(T6000.name));
+        assert_eq!(picked(&[b"apple,j414s", b"apple,t6020"]), Some(T6020.name));
+        assert_eq!(picked(&[b"apple,j414c", b"apple,t6021"]), Some(T6020.name));
+        assert_eq!(picked(&[b"apple,j475d", b"apple,t6022"]), Some(T6020.name));
+        assert_eq!(picked(&[b"apple,j180d", b"apple,t6022"]), Some(T6020.name));
+        assert_eq!(picked(&[b"apple,t6022"]), Some(T6020.name));
         assert_eq!(picked(&[b"apple,j413", b"apple,t8112"]), Some(T8112.name));
         assert_eq!(picked(&[b"apple,j713"]), None);
         assert_eq!(picked(&[b"apple,t6002"]), None);
