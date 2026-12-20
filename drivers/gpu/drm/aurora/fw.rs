@@ -3958,7 +3958,7 @@ pub(crate) struct Firmware {
     opp_mhz_len: AtomicU32,
     pstate: FwPstate,
     #[pin]
-    agx_stats: SpinLockIrq<AgxStats>,
+    agx_stats: SpinLockIrq<KBox<AgxStats>>,
     priv_cpu_ptr: AtomicU64,
     priv_gpu_va: AtomicU64,
     classic_sched_ctx_va: AtomicU64,
@@ -4523,6 +4523,22 @@ impl Firmware {
         let slots_init = KBox::init(pin_init::init_array_from_fn(|_| None), GFP_KERNEL)?;
         let stage_a_init = KBox::new(crate::sleep::StageAController::new(), GFP_KERNEL)?;
         let m5_thermal_init = KBox::new(M5ThermalState::new(), GFP_KERNEL)?;
+        let agx_stats_init = KBox::new(
+            AgxStats::new(
+                !spec.is_tier3(),
+                if spec.is_g17p_silicon() {
+                    STATS_UTIL_PERIOD_TICKS_16MS
+                } else {
+                    STATS_UTIL_PERIOD_TICKS_8MS
+                },
+                if spec.is_g17p_silicon() {
+                    STATS_UTIL_MAX_AGE_NS_16MS
+                } else {
+                    STATS_UTIL_MAX_AGE_NS_8MS
+                },
+            ),
+            GFP_KERNEL,
+        )?;
         let classic_power_init = KBox::new(
             ClassicPower {
                 gov: Governor::new(power::FLOOR),
@@ -4581,19 +4597,7 @@ impl Firmware {
                 opp_mhz: [const { AtomicU32::new(0) }; STATS_STATE_CAP],
                 opp_mhz_len: AtomicU32::new(0),
                 pstate: FwPstate::new(),
-                agx_stats <- new_spinlock_irq!(AgxStats::new(
-                    !spec.is_tier3(),
-                    if spec.is_g17p_silicon() {
-                        STATS_UTIL_PERIOD_TICKS_16MS
-                    } else {
-                        STATS_UTIL_PERIOD_TICKS_8MS
-                    },
-                    if spec.is_g17p_silicon() {
-                        STATS_UTIL_MAX_AGE_NS_16MS
-                    } else {
-                        STATS_UTIL_MAX_AGE_NS_8MS
-                    },
-                )),
+                agx_stats <- new_spinlock_irq!(agx_stats_init),
                 priv_cpu_ptr: AtomicU64::new(0),
                 priv_gpu_va: AtomicU64::new(0), classic_sched_ctx_va: AtomicU64::new(0),
                 sksm_zero_cpu: AtomicU64::new(0), sksm_csched_va: AtomicU64::new(0), sksm_qos,
