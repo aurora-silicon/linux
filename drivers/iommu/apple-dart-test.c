@@ -15,6 +15,27 @@ struct apple_dart_test_window {
 	u64 size;
 };
 
+static void apple_dart_test_dcp_adt_target(struct kunit *test)
+{
+	static const u8 air[] = "J713";
+	static const u8 mini[] = "J773g";
+	static const u8 sibling[] = "J999";
+	static const u8 bad_id[] = "J7aa";
+	static const u8 padded[] = "J713\0";
+	static const u8 no_nul[] = { 'J', '7', '1', '3', 'x' };
+
+	KUNIT_EXPECT_TRUE(test, dcp_adt_target_matches("apple,j713", air, sizeof(air)));
+	KUNIT_EXPECT_TRUE(test, dcp_adt_target_matches("apple,j773g", mini, sizeof(mini)));
+	KUNIT_EXPECT_TRUE(test, dcp_adt_target_matches("apple,j999", sibling, sizeof(sibling)));
+	KUNIT_EXPECT_FALSE(test, dcp_adt_target_matches("apple,j7aa", bad_id, sizeof(bad_id)));
+	KUNIT_EXPECT_FALSE(test, dcp_adt_target_matches("apple,j715", air, sizeof(air)));
+	KUNIT_EXPECT_FALSE(test, dcp_adt_target_matches("apple,t8132", air, sizeof(air)));
+	KUNIT_EXPECT_FALSE(test, dcp_adt_target_matches("apple,j773", mini, sizeof(mini)));
+	KUNIT_EXPECT_FALSE(test, dcp_adt_target_matches("apple,j713", air, 0));
+	KUNIT_EXPECT_FALSE(test, dcp_adt_target_matches("apple,j713", padded, sizeof(padded)));
+	KUNIT_EXPECT_FALSE(test, dcp_adt_target_matches("apple,j713", no_nul, sizeof(no_nul)));
+}
+
 /* PARAMS read back from a window that is not a DART must not probe. */
 static void apple_dart_test_topology(struct kunit *test)
 {
@@ -4956,6 +4977,7 @@ static void apple_dart_test_sleep_passthrough_failure(struct kunit *test)
 }
 
 static struct kunit_case apple_dart_test_cases[] = {
+	KUNIT_CASE(apple_dart_test_dcp_adt_target),
 	KUNIT_CASE(apple_dart_test_client_links),
 	KUNIT_CASE(apple_dart_test_ave_text_prot),
 	KUNIT_CASE(apple_dart_test_cache_coherency),
