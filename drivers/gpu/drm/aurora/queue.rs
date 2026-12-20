@@ -240,7 +240,7 @@ impl FwWaits {
     fn drain_into(&mut self, waits: &mut KVec<Fence>) -> Result {
         if !self.adopted { return Ok(()); }
         let count = self.fences.iter().flatten().count();
-        waits.reserve(count, GFP_NOWAIT)?;
+        waits.reserve(count, GFP_KERNEL)?;
         for f in self.fences.iter_mut() {
             if let Some(f) = f.take() { let _ = waits.push_within_capacity(f); }
         }
@@ -359,7 +359,7 @@ pub(crate) fn publication_waits(
     }
     if published.iter().all(Option::is_none) { return Ok(false); }
     let count = published.iter().flatten().count();
-    out.reserve(count, GFP_NOWAIT)?;
+    out.reserve(count, GFP_KERNEL)?;
     for p in published.into_iter().flatten() { let _ = out.push_within_capacity(p); }
     Ok(true)
 }
@@ -400,7 +400,7 @@ pub(crate) fn settle_inputs_max(
         let mut back = KVec::new();
         fw_waits.drain_into(&mut back)?;
     }
-    waits.reserve(inputs.len(), GFP_NOWAIT)?;
+    waits.reserve(inputs.len(), GFP_KERNEL)?;
     for f in inputs.drain_all() { let _ = waits.push_within_capacity(f); }
     Ok(())
 }
@@ -5779,7 +5779,7 @@ struct QueueInner {
     replay_seen: [u64; 2],
     destroyed: bool,
     closed: Closed,
-    cmds_scratch: KVec<DecodedCmd>,
+    cmds_scratch: KVVec<DecodedCmd>,
     cmd_scratch: Option<KBox<DecodedCmd>>,
     retained: [KVVec<Option<Retained>>; 2],
     replay_members: KVec<SetMember>,
@@ -6084,14 +6084,15 @@ pub(crate) struct KickParts {
 
 pub(crate) struct PlannedPart {
     pub(crate) lane: usize,
-    pub(crate) cmds: KVec<DecodedCmd>,
+    pub(crate) cmds: KVVec<DecodedCmd>,
     gate: Option<Fence>,
     pub(crate) after: Option<After>,
     why: (KeepReason, usize),
 }
 
 pub(crate) struct KeepPlan {
-    pub(crate) parts: KVec<PlannedPart>,
+    pub(crate) parts: KVVec<PlannedPart>,
+    pub(crate) classic_cmds: Option<KVVec<DecodedCmd>>,
     open: [Option<usize>; LANES],
     newest: [Option<usize>; LANES],
     pub(crate) held: [bool; LANES],
@@ -6099,14 +6100,27 @@ pub(crate) struct KeepPlan {
 
 impl KeepPlan {
     pub(crate) fn new(held: [bool; LANES]) -> Self {
-        Self { parts: KVec::new(), open: [None; LANES], newest: [None; LANES], held }
+        Self {
+            parts: KVVec::new(), classic_cmds: None, open: [None; LANES],
+            newest: [None; LANES], held,
+        }
+    }
+    // Both Classic engines share a single part. Reserve large kicks during the unlocked
+    // scan, before either a whole kick or a blocked suffix can be retained.
+    pub(crate) fn reserve_classic(&mut self, count: usize) -> Result {
+        let per_page = kernel::page::PAGE_SIZE / core::mem::size_of::<DecodedCmd>();
+        if count > KICK_BATCH.min(per_page) {
+            self.parts.reserve(1, GFP_KERNEL)?;
+            self.classic_cmds = Some(KVVec::with_capacity(count, GFP_KERNEL)?);
+        }
+        Ok(())
     }
     fn is_empty(&self) -> bool { self.parts.is_empty() }
     pub(crate) fn ensure_part(&mut self, why: (KeepReason, usize)) -> Result {
         if self.is_empty() {
             self.parts.push(
-                PlannedPart { lane: LANE_RENDER, cmds: KVec::new(), gate: None, after: None, why },
-                GFP_NOWAIT,
+                PlannedPart { lane: LANE_RENDER, cmds: KVVec::new(), gate: None, after: None, why },
+                GFP_KERNEL,
             )?;
         }
         Ok(())
@@ -6120,9 +6134,13 @@ impl KeepPlan {
         let i = match open {
             Some(i) => i,
             None => {
-                self.parts.push(
-                    PlannedPart { lane, cmds: KVec::new(), gate, after, why }, GFP_NOWAIT,
-                )?;
+                let cmds = self.classic_cmds.as_mut().map(core::mem::take).unwrap_or_default();
+                let part = PlannedPart { lane, cmds, gate, after, why };
+                if self.classic_cmds.is_some() {
+                    self.parts.push_within_capacity(part).map_err(|_| EINVAL)?;
+                } else {
+                    self.parts.push(part, GFP_KERNEL)?;
+                }
                 let i = self.parts.len() - 1;
                 if let (Some(o), Some(n)) = (self.open.get_mut(lane), self.newest.get_mut(lane)) {
                     *o = Some(i);
@@ -6131,7 +6149,16 @@ impl KeepPlan {
                 i
             }
         };
-        self.parts.get_mut(i).ok_or(EINVAL)?.cmds.push(cmd.clone(), GFP_NOWAIT)?;
+        let cmds = &mut self.parts.get_mut(i).ok_or(EINVAL)?.cmds;
+        if self.classic_cmds.is_some() {
+            // Userspace can rewrite the ring between scans. Never outgrow the reservation.
+            if cmds.len() == cmds.capacity() { return Err(EINVAL); }
+            DecodedCmd::push_into_capacity(cmds, cmd)?;
+        } else {
+            // Split lanes have data-dependent part sizes. The queue mutex can sleep and
+            // callers flush pending doorbells before planning.
+            DecodedCmd::push_growing(cmds, cmd)?;
+        }
         if let Some(h) = self.held.get_mut(lane) {
             *h = true;
         }
@@ -6155,7 +6182,7 @@ struct Deferred {
     gate: Option<Fence>,
     failed: bool,
     no_query_access: bool,
-    cmds: KVec<DecodedCmd>,
+    cmds: KVVec<DecodedCmd>,
     next: usize,
     out: Option<Fence>,
     replay: KVec<Replayed>,
@@ -6222,9 +6249,52 @@ impl core::fmt::Write for RestartList {
 }
 
 impl Deferred {
+    fn copy_batch(&self, cmds: &mut KVVec<DecodedCmd>) -> Result<bool> {
+        for cmd in self.cmds.iter().skip(self.next).take(KICK_BATCH) {
+            DecodedCmd::push_into_capacity(cmds, cmd)?;
+        }
+        Ok(self.next + cmds.len() == self.cmds.len())
+    }
+
     fn pending_wait(&mut self) -> Option<Fence> {
         next_wait(&mut self.gate, &mut self.waits, &mut self.failed)
     }
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+#[inline(never)]
+pub(crate) fn drain_classic_for_test(part: PlannedPart) -> Result<(usize, usize)> {
+    let mut backlog = Fifo::with_capacity(1)?;
+    let mut batch = KVVec::with_capacity(KICK_BATCH, GFP_KERNEL)?;
+    let budget = QueueBudget::new()?;
+    let units = deferred_budget_units(part.cmds.len(), 0, 0);
+    let d = Deferred {
+        waits: KVec::new(), inputs: KVec::new(), gate: part.gate, failed: false,
+        no_query_access: false, cmds: part.cmds, next: 0, out: None, replay: KVec::new(),
+        parked_at: 0, lane: part.lane, seq: 0, after: None, nowait_retries: 0,
+        ts_writes: KVec::new(), parts: None, _charge: budget.charge(units),
+    };
+    backlog.push_back(d).map_err(|_| EINVAL)?;
+    let mut head = backlog.pop_front().ok_or(EINVAL)?;
+    let mut first = 0;
+    loop {
+        batch.clear();
+        let drained = head.copy_batch(&mut batch)?;
+        if batch.is_empty() { return Err(EINVAL); }
+        if head.next == 0 { first = batch.len(); }
+        for cmd in batch.iter() {
+            let src = head.cmds.get(head.next).ok_or(EINVAL)?;
+            if (cmd.end_cons, cmd.rseq, cmd.cseq) != (src.end_cons, src.rseq, src.cseq) {
+                return Err(EINVAL);
+            }
+            head.next += 1;
+        }
+        if drained { break; }
+    }
+    let total = head.next;
+    drop(head);
+    if budget.used() != 0 { return Err(EINVAL); }
+    Ok((first, total))
 }
 
 pub(crate) const RENDER_LOG: usize = 128;
@@ -6473,13 +6543,8 @@ impl<T> Fifo<T> {
     pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
         self.slots[self.head..].iter().flatten()
     }
-    pub(crate) fn reserve_nowait(&mut self) -> Result { self.reserve_for_flags(1, GFP_NOWAIT) }
-    pub(crate) fn reserve_for_nowait(&mut self, n: usize) -> Result {
-        self.reserve_for_flags(n, GFP_NOWAIT)
-    }
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn reserve(&mut self) -> Result { self.reserve_for_flags(1, GFP_KERNEL) }
-    fn reserve_for_flags(&mut self, n: usize, flags: kernel::alloc::Flags) -> Result {
+    pub(crate) fn reserve(&mut self) -> Result { self.reserve_for(1) }
+    fn reserve_for(&mut self, n: usize) -> Result {
         if self.is_empty() {
             self.slots.clear();
             self.head = 0;
@@ -6487,7 +6552,7 @@ impl<T> Fifo<T> {
             self.slots.retain(|s| s.is_some());
             self.head = 0;
         }
-        Ok(self.slots.reserve(n, flags)?)
+        Ok(self.slots.reserve(n, GFP_KERNEL)?)
     }
     pub(crate) fn needs_grow(&self, n: usize) -> Option<usize> {
         let live = self.len();
@@ -6949,7 +7014,7 @@ impl Queue {
         let total_ring_bo_size = ring_bytes as usize;
         let mut pkt_buf = KVec::with_capacity(ring::MAX_PKT_BYTES as usize, GFP_KERNEL)?;
         pkt_buf.resize(ring::MAX_PKT_BYTES as usize, 0, GFP_KERNEL)?;
-        let cmds_scratch = KVec::with_capacity(KICK_BATCH, GFP_KERNEL)?;
+        let cmds_scratch = KVVec::with_capacity(KICK_BATCH, GFP_KERNEL)?;
         let cmd_scratch = Some(DecodedCmd::new_boxed()?);
         let sksm_siblings = KVec::with_capacity(COMPUTE_CHANNELS_MAX, GFP_KERNEL)?;
         let backlog = [Fifo::with_capacity(FIFO_KEEP)?, Fifo::with_capacity(FIFO_KEEP)?];
@@ -7693,13 +7758,16 @@ impl Queue {
             if let Err(e) = pushed { return self.kick_failed(e, resumed, outputs, out); }
         }
         let _pool_claim = self.claim_g17p_comp_pool();
-        let prepared = self.mem.charging(|| self.prepare_kick_unlocked(ddev, prod_bytes, pkt_buf));
+        let mut plan = KeepPlan::new([true; LANES]);
+        let prepared = self.mem.charging(|| {
+            self.prepare_kick_unlocked(ddev, prod_bytes, pkt_buf, &mut plan)
+        });
         let mut prepared_ts = match prepared {
             Ok(ts) => ts,
             Err(e) => return self.kick_failed(e, resumed, outputs, out),
         };
         self.kick_core(
-            ddev, Some(prod_bytes), pkt_buf, no_query_access, &mut fw_waits, waits, inputs,
+            &mut plan, Some(prod_bytes), pkt_buf, no_query_access, &mut fw_waits, waits, inputs,
             &mut prepared_ts, outputs, out, resumed,
         )?;
         if let Some((util_min, duration_ms)) = self.fw.syncobj_wait_hint() {
@@ -9829,14 +9897,14 @@ impl Queue {
         if let Some((start_idx, gate)) = defer_from {
             let defer_res: Result<Fence> = (|| {
                 let out_fence = out.fence.take().ok_or(ENOMEM)?;
-                g.backlog[0].reserve_for_nowait(1)?;
+                g.backlog[0].reserve()?;
                 for f in inputs {
                     waits.push(f, GFP_KERNEL)?;
                 }
-                let mut rem_cmds: KVec<DecodedCmd> =
-                    KVec::with_capacity(cmds.len().saturating_sub(start_idx), GFP_KERNEL)?;
+                let mut rem_cmds: KVVec<DecodedCmd> =
+                    KVVec::with_capacity(cmds.len().saturating_sub(start_idx), GFP_KERNEL)?;
                 for cmd in cmds.iter().skip(start_idx) {
-                    rem_cmds.push(cmd.clone(), GFP_KERNEL)?;
+                    DecodedCmd::push_into_capacity(&mut rem_cmds, cmd)?;
                 }
                 let ts_writes = core::mem::take(prepared_ts);
                 let was_idle = g.backlog[0].is_empty();
@@ -9887,10 +9955,10 @@ impl Queue {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn kick_core(
-        &self, _ddev: &AuroraDrmDevice<kernel::drm::Registered>, ring_prod: Option<u32>,
-        pkt_buf: &mut [u8], kick_no_query_access: bool, fw_waits: &mut FwWaits, waits: KVec<Fence>,
-        inputs: KVec<Fence>, prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>,
-        outputs: &mut KickOutputs, out: &mut OutFenceLease<'_>, resumed: bool,
+        &self, plan: &mut KeepPlan, ring_prod: Option<u32>, pkt_buf: &mut [u8],
+        kick_no_query_access: bool, fw_waits: &mut FwWaits, waits: KVec<Fence>, inputs: KVec<Fence>,
+        prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>, outputs: &mut KickOutputs,
+        out: &mut OutFenceLease<'_>, resumed: bool,
     ) -> Result<Next> {
         if self.spec.is_tier3() {
             return self.kick_tier3(ring_prod, pkt_buf, waits, inputs, prepared_ts, outputs, out);
@@ -9972,10 +10040,9 @@ impl Queue {
             let why = if !waits.is_empty() {
                 KeepReason::Waits
             } else if !inputs.is_empty() { KeepReason::Inputs } else { KeepReason::BehindEngine };
-            let mut plan = KeepPlan::new([true; LANES]);
             let mut index = 0;
             let kept = self.plan_ring(
-                    &mut plan, &mut g, (cons, prod_bytes), (why, &mut index), ring_view, ring_mask,
+                    plan, &mut g, (cons, prod_bytes), (why, &mut index), ring_view, ring_mask,
                     &render_limits, compute_resources.as_ref(), pkt_buf, &mut cmd_scratch,
                 ).and_then(|()| {
                     self.keep_parts(
@@ -10012,9 +10079,9 @@ impl Queue {
         let mut blocked: Option<(usize, u32, Option<Fence>, KeepReason)> = None;
         let mut classic_engine_parked = false;
         let mut kick_index = 0usize;
-        let mut plan = KeepPlan::new(core::array::from_fn(|l| {
+        plan.held = core::array::from_fn(|l| {
             !classic && g.backlog.get(l).is_some_and(|b| !b.is_empty())
-        }));
+        });
         let mut kick_long = false;
         let mut kick_scs = crate::rt::classic::Seeds::default();
         let mut kick_render_scs = crate::rt::classic::Seeds::default();
@@ -10026,10 +10093,7 @@ impl Queue {
             let mut tmp_cons = g.cons_bytes;
             let mut drained = true;
             if let Some(h) = head.as_ref() {
-                for cmd in h.cmds.iter().skip(h.next).take(KICK_BATCH) {
-                    DecodedCmd::push_into_capacity(&mut cmds, cmd)?;
-                }
-                drained = h.next + cmds.len() == h.cmds.len();
+                drained = h.copy_batch(&mut cmds)?;
             }
             let mut renders = g.ring_renders;
             let mut computes = g.ring_computes;
@@ -10075,7 +10139,7 @@ impl Queue {
                 if let Some(b) = blocked.take() {
                     if head.is_some() { blocked = Some(b); return Err(EAGAIN); }
                     db.flush();
-                    self.plan_blocked(&mut plan, &mut g, &cmds, b, &mut kick_index)?;
+                    self.plan_blocked(plan, &mut g, &cmds, b, &mut kick_index)?;
                 }
                 classic_engine_parked = false;
                 if head.is_none() {
@@ -10715,7 +10779,7 @@ impl Queue {
             if let Some(b) = blocked.take() {
                 if head.is_some() { blocked = Some(b); return Err(EAGAIN); }
                 db.flush();
-                self.plan_blocked(&mut plan, &mut g, &cmds, b, &mut kick_index)?;
+                self.plan_blocked(plan, &mut g, &cmds, b, &mut kick_index)?;
             }
             g.advance_cons(tmp_cons);
             if drained { return Ok(()); }
@@ -10732,7 +10796,7 @@ impl Queue {
                 plan.held = [true; LANES];
                 let cons = g.cons_bytes;
                 self.plan_ring(
-                    &mut plan, &mut g, (cons, prod_bytes), (KeepReason::Room, &mut kick_index),
+                    plan, &mut g, (cons, prod_bytes), (KeepReason::Room, &mut kick_index),
                     ring_view, ring_mask, &render_limits, compute_resources.as_ref(), pkt_buf,
                     &mut cmd_scratch,
                 )
@@ -10758,21 +10822,10 @@ impl Queue {
                     h.gate = blocker;
                     Self::requeue_boxed(&mut g, h);
                 }
-            } else if head.is_none() && res.is_ok() && !plan.is_empty() {
-                kept = Some(self.keep_parts(
-                    &mut g, plan, KVec::new(), KVec::new(), prepared_ts, fw_waits,
-                    kick_no_query_access, out,
-                ));
-            } else if head.is_none() && res.is_ok() && fw_waits.untaken() {
-                db.flush();
-                let mut plan = KeepPlan::new([true; LANES]);
-                kept = Some(plan.ensure_part((KeepReason::Waits, kick_index)).and_then(
-                    |()| {
-                        self.keep_parts(
-                            &mut g, plan, KVec::new(), KVec::new(), prepared_ts, fw_waits,
-                            kick_no_query_access, out,
-                        )
-                    },
+            } else if head.is_none() && res.is_ok() && (!plan.is_empty() || fw_waits.untaken()) {
+                if plan.is_empty() { db.flush(); }
+                kept = Some(self.keep_suffix(
+                    &mut g, plan, kick_index, prepared_ts, fw_waits, kick_no_query_access, out,
                 ));
             }
         }
@@ -10837,6 +10890,14 @@ impl Queue {
             return self.kick_failed(e, resumed || last_fence.is_some(), outputs, out)
                 .map(|()| Next::Done);
         }
+        self.kick_outputs(last_fence, last_was_compute, outputs, out)
+    }
+    // Keep the pending fences and leaf arrays off the submission loop's stack frame.
+    #[inline(never)]
+    fn kick_outputs(
+        &self, last_fence: Option<Fence>, last_was_compute: bool, outputs: &mut KickOutputs,
+        out: &mut OutFenceLease<'_>,
+    ) -> Result<Next> {
         outputs.published = false;
         if last_fence.is_some() { self.fw.arm_progress_watchdog(); }
         let (mut pending, mut rend, foreign) = self.pending();
@@ -10950,10 +11011,23 @@ impl Queue {
         *index += 1;
         Ok(())
     }
+    // A wait left over after submission needs a part even without any remaining commands.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn keep_suffix(
+        &self, g: &mut QueueInner, plan: &mut KeepPlan, index: usize,
+        prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>, fw_waits: &mut FwWaits,
+        no_query_access: bool, out: &mut OutFenceLease<'_>,
+    ) -> Result<Fence> {
+        plan.ensure_part((KeepReason::Waits, index))?;
+        self.keep_parts(
+            g, plan, KVec::new(), KVec::new(), prepared_ts, fw_waits, no_query_access, out,
+        )
+    }
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn keep_parts(
-        &self, g: &mut QueueInner, plan: KeepPlan, waits: KVec<Fence>, mut inputs: KVec<Fence>,
+        &self, g: &mut QueueInner, plan: &mut KeepPlan, waits: KVec<Fence>, mut inputs: KVec<Fence>,
         prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>, fw_waits: &mut FwWaits,
         no_query_access: bool, out: &mut OutFenceLease<'_>,
     ) -> Result<Fence> {
@@ -10966,7 +11040,7 @@ impl Queue {
             }
         }
         for (b, n) in g.backlog.iter_mut().zip(per_lane) {
-            if n > 0 { b.reserve_for_nowait(n)?; }
+            if n > 0 { b.reserve_for(n)?; }
         }
         let n = plan.parts.len();
         let shared = if n > 1 {
@@ -10975,24 +11049,26 @@ impl Queue {
                     left: core::sync::atomic::AtomicU32::new(n as u32),
                     error: core::sync::atomic::AtomicI32::new(0),
                 },
-                GFP_NOWAIT,
+                GFP_KERNEL,
             )?)
         } else { None };
-        let mut copies = KVec::with_capacity(n.saturating_sub(1), GFP_NOWAIT)?;
+        let mut copies = KVVec::with_capacity(n.saturating_sub(1), GFP_KERNEL)?;
         for _ in 1..n {
-            let mut w = KVec::with_capacity(waits.len(), GFP_NOWAIT)?;
-            let mut i = KVec::with_capacity(inputs.len(), GFP_NOWAIT)?;
+            let mut w = KVec::with_capacity(waits.len(), GFP_KERNEL)?;
+            let mut i = KVec::with_capacity(inputs.len(), GFP_KERNEL)?;
             for f in waits.iter() { let _ = w.push_within_capacity(f.clone()); }
             for f in inputs.iter() { let _ = i.push_within_capacity(f.clone()); }
             let _ = copies.push_within_capacity((w, i));
         }
-        let mut seqs = KVec::with_capacity(n, GFP_NOWAIT)?;
-        let mut ts_vecs: KVec<KVec<(u32, KBox<TsDropNode>)>> = KVec::with_capacity(n, GFP_NOWAIT)?;
-        for p in plan.parts.iter() {
+        // One part has no intra-kick edges and can take the timestamp vector directly.
+        let split = if n > 1 { n } else { 0 };
+        let mut seqs = KVVec::with_capacity(split, GFP_KERNEL)?;
+        let mut ts_vecs = KVVec::with_capacity(split, GFP_KERNEL)?;
+        for p in plan.parts.iter().take(split) {
             let want_ts = if prepared_ts.is_empty() {
                 0
             } else { p.cmds.iter().filter(|c| c.has_timestamps).count() };
-            let v = if want_ts > 0 { KVec::with_capacity(want_ts, GFP_NOWAIT)? } else {
+            let v = if want_ts > 0 { KVec::with_capacity(want_ts, GFP_KERNEL)? } else {
                 KVec::new()
             };
             let _ = ts_vecs.push_within_capacity(v);
@@ -11015,9 +11091,9 @@ impl Queue {
         let mut last = Some((waits, inputs));
         let mut copies = copies.into_iter();
         let mut ts_vecs = ts_vecs.into_iter();
-        for p in plan.parts {
+        for p in plan.parts.drain_all() {
             let (w, i) = copies.next().or_else(|| last.take()).ok_or(EINVAL)?;
-            let mut ts_writes = ts_vecs.next().unwrap_or_else(KVec::new);
+            let mut ts_writes = ts_vecs.next().unwrap_or_else(|| core::mem::take(prepared_ts));
             let seq = g.lane_seq.get(p.lane).copied().ok_or(EINVAL)?;
             if let Some(s) = g.lane_seq.get_mut(p.lane) {
                 *s += 1;
@@ -11026,7 +11102,7 @@ impl Queue {
                 After::Part(j) => seqs.get(j).copied(),
                 After::Seq(s) => Some((LANES - 1 - p.lane, s)),
             });
-            let _ = seqs.push_within_capacity((p.lane, seq));
+            if n > 1 { let _ = seqs.push_within_capacity((p.lane, seq)); }
             self.trace_keep(p.cmds.first(), p.why, p.gate.as_ref().or(w.last()).or(i.last()));
             if !prepared_ts.is_empty() {
                 for cmd in p.cmds.iter() {
@@ -11039,7 +11115,11 @@ impl Queue {
                     }
                 }
             }
-            let units = deferred_budget_units(p.cmds.len(), w.len(), i.len());
+            // A blocked suffix can retain the entire Classic reservation.
+            let retained = if plan.classic_cmds.is_some() {
+                p.cmds.capacity()
+            } else { p.cmds.len() };
+            let units = deferred_budget_units(retained, w.len(), i.len());
             let d = Deferred {
                 waits: w, inputs: i, gate: p.gate, failed: false, no_query_access, cmds: p.cmds,
                 next: 0, out: Some(fence.clone()), replay: KVec::new(), parked_at: 0, lane: p.lane,
@@ -11141,8 +11221,8 @@ impl Queue {
             let mut out = OutFenceLease::empty(self);
             let mut no_ts = KVec::new();
             match self.kick_core(
-                &reg, None, &mut [], false, &mut FwWaits::new(), KVec::new(), KVec::new(),
-                &mut no_ts, &mut outputs, &mut out, false,
+                &mut KeepPlan::new([false; LANES]), None, &mut [], false, &mut FwWaits::new(),
+                KVec::new(), KVec::new(), &mut no_ts, &mut outputs, &mut out, false,
             ) {
                 Ok(Next::Done) => continue,
                 Ok(next) => return next,
@@ -11226,16 +11306,16 @@ impl Queue {
             return Some(Next::Later);
         }
         *seen = 0;
-        let mut cmds: KVec<DecodedCmd> = KVec::new();
+        let mut cmds: KVVec<DecodedCmd> = KVVec::new();
         let mut replay: KVec<Replayed> = KVec::new();
         let mut parked: KVec<Parked> = KVec::new();
         let exhausted = set().next().is_some_and(|m| m.group.exhausted);
         let ready = decision == ReplayDecision::Replay && !exhausted
             && set().all(|m| g.retained(engine, m.stamp).is_some())
-            && cmds.reserve(members.len(), GFP_NOWAIT).is_ok()
-            && replay.reserve(members.len(), GFP_NOWAIT).is_ok()
-            && parked.reserve(fence::STAMP_RING_SIZE, GFP_NOWAIT).is_ok() && g.backlog
-                .get_mut(lane).is_some_and(|b| b.reserve_nowait().is_ok());
+            && cmds.reserve(members.len(), GFP_KERNEL).is_ok()
+            && replay.reserve(members.len(), GFP_KERNEL).is_ok()
+            && parked.reserve(fence::STAMP_RING_SIZE, GFP_KERNEL).is_ok() && g.backlog
+                .get_mut(lane).is_some_and(|b| b.reserve().is_ok());
         let what = if engine == RETAINED_COMPUTE { "compute" } else {
             "render"
         };
@@ -11515,7 +11595,7 @@ impl Queue {
     #[inline(never)]
     fn prepare_kick_unlocked(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, prod_bytes: u32,
-        pkt_buf: &mut [u8],
+        pkt_buf: &mut [u8], plan: &mut KeepPlan,
     ) -> Result<KVec<(u32, KBox<TsDropNode>)>> {
         let (cons_start, ring_vmap_ptr) = {
             let g = self.inner.lock();
@@ -11650,6 +11730,7 @@ impl Queue {
                 }
             }
         }
+        if classic { plan.reserve_classic(cmd_count)?; }
         let min_room = cmd_count.max(1);
         for l in 0..LANES {
             let grow_cap = self.inner.lock().backlog[l].needs_grow(min_room);

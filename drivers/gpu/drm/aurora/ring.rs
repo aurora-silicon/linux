@@ -349,12 +349,12 @@ impl DecodedCmd {
     }
 
     #[inline(never)]
-    pub(crate) fn push_into_capacity(dst: &mut KVec<Self>, src: &Self) -> Result {
+    pub(crate) fn push_into_capacity(dst: &mut KVVec<Self>, src: &Self) -> Result {
         dst.push_within_capacity(src.clone()).map_err(|_| ENOMEM)
     }
 
     #[inline(never)]
-    pub(crate) fn push_growing(dst: &mut KVec<Self>, src: &Self) -> Result {
+    pub(crate) fn push_growing(dst: &mut KVVec<Self>, src: &Self) -> Result {
         dst.reserve(1, GFP_KERNEL)?;
         dst.push_within_capacity(src.clone()).map_err(|_| ENOMEM)
     }
