@@ -411,6 +411,12 @@ ASAHI_TESTS = {
                                  (['--ignore-nomodeset'], KILL), (['--drop-failed-completion'], KILL),
                                  (['--ignore-external-node'], KILL), (['--drop-board-scope'], KILL)],
     'display-sleep-merge-tests.py': [(out(), PASS)],
+    'xe-unplug-ioctl-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-ioctl-unplug-entry',
+                                   'drop-compat-unplug-entry',
+                                   'drop-ioctl-unplug-race',
+                                   'drop-compat-unplug-race',
+                                   'revert-pm-get-sync'), out()),
     'dual-stream-pairing-tests.py': [(out(), PASS)],
     'dcpext26-slot-unregister-tests.py': [(out(), PASS)],
     'dcpext26-budget-tests.py': [([], PASS)],
