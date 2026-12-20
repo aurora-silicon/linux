@@ -1171,12 +1171,15 @@ pub(crate) struct TakenTargets {
 }
 
 impl TakenTargets {
-    pub(crate) fn discard(self, vm: &Vm) {
-        let grown = Iterator::chain(self.records.into_iter(), self.tpc);
-        for obj in Iterator::chain(grown, self.meta) {
+    pub(crate) fn discard(mut self, vm: &Vm) {
+        self.discard_in_place(vm);
+    }
+
+    pub(crate) fn discard_in_place(&mut self, vm: &Vm) {
+        for obj in [self.records.take(), self.tpc.take(), self.meta.take()].into_iter().flatten() {
             obj.discard(vm);
         }
-        for (obj, _) in self.retired {
+        while let Some((obj, _)) = self.retired.pop() {
             obj.discard(vm);
         }
     }
