@@ -1083,17 +1083,25 @@ fn note_newest(list: &mut KVec<(u32, Fence)>, vm_id: u32, fence: &Fence) {
 }
 
 impl ClassicEngineTrack {
+    #[inline(never)]
     pub(crate) fn new() -> Result<Self> {
+        // One waiter or outstanding claim per queue. Compute runs on one VM at a time,
+        // with a stamp ring per active pipe. Render keeps only the newest fence per VM.
+        // Include claims that have published their fence but have yet to drop their guard.
+        const QUEUES: usize = CLASSIC_COMP_MAX_PIPES;
+        const COMPUTE: usize =
+            crate::chip::CLASSIC_VM_COMPUTE_PIPES * crate::fence::STAMP_RING_SIZE + QUEUES;
+        const RENDER: usize = CLASSIC_RENDER_MAX_PAIRS + QUEUES;
         Ok(Self {
-            active_comps: KVec::new(),
-            active_rt: KVec::new(),
-            pub_rt: KVec::new(),
-            active_renders: KVec::new(),
-            active_mesh: KVec::new(),
-            pub_comps: KVec::new(),
-            pub_renders: KVec::new(),
-            pub_mesh: KVec::new(),
-            waiting: KVec::with_capacity(16, GFP_KERNEL)?,
+            active_comps: KVec::with_capacity(COMPUTE, GFP_KERNEL)?,
+            active_rt: KVec::with_capacity(COMPUTE, GFP_KERNEL)?,
+            pub_rt: KVec::with_capacity(QUEUES, GFP_KERNEL)?,
+            active_renders: KVec::with_capacity(RENDER, GFP_KERNEL)?,
+            active_mesh: KVec::with_capacity(RENDER, GFP_KERNEL)?,
+            pub_comps: KVec::with_capacity(QUEUES, GFP_KERNEL)?,
+            pub_renders: KVec::with_capacity(QUEUES, GFP_KERNEL)?,
+            pub_mesh: KVec::with_capacity(QUEUES, GFP_KERNEL)?,
+            waiting: KVec::with_capacity(QUEUES, GFP_KERNEL)?,
             initbm: None,
             drain_for: None,
             pub_turn: 0,
@@ -1221,23 +1229,17 @@ impl ClassicEngineTrack {
         };
         let seq = self.next_waiter_seq;
         self.next_waiter_seq = self.next_waiter_seq.wrapping_add(1).max(1);
-        if self
-            .waiting
-            .push(
-                ClassicWaiter {
-                    queue: turn.queue,
-                    vm_id,
-                    prio: turn.prio,
-                    seq,
-                    kind,
-                    gate: Some(gate.clone()),
-                    since: now,
-                    since_turn: self.pub_turn,
-                },
-                GFP_NOWAIT,
-            )
-            .is_ok()
-        {
+        let waiter = ClassicWaiter {
+            queue: turn.queue,
+            vm_id,
+            prio: turn.prio,
+            seq,
+            kind,
+            gate: Some(gate.clone()),
+            since: now,
+            since_turn: self.pub_turn,
+        };
+        if self.waiting.push_within_capacity(waiter).is_ok() {
             Some(gate)
         } else {
             gate.signal();
@@ -1528,17 +1530,35 @@ impl ClassicEngineTrack {
         other(&self.pub_comps) || other(&self.pub_mesh) || (mesh && other(&self.pub_renders))
     }
 
-    pub(crate) fn claim_render(&mut self, vm_id: u32, mesh: bool) -> Result {
-        let pending = self.pub_renders.len() + 1;
-        self.active_renders.reserve(pending, GFP_NOWAIT)?;
-        if mesh {
-            let pending = self.pub_mesh.len() + 1;
-            self.active_mesh.reserve(pending, GFP_NOWAIT)?;
-            self.pub_mesh.reserve(1, GFP_NOWAIT)?;
+    // Called under classic_engine_track's IRQ spinlock. Reserve a fence slot for
+    // every pending publisher before recording either half of a paired claim.
+    fn claim(
+        vm_id: u32, active: &KVec<(u32, Fence)>, pending: &mut KVec<u32>,
+        extra: Option<(&KVec<(u32, Fence)>, &mut KVec<u32>)>,
+    ) -> Result {
+        if active.capacity() - active.len() <= pending.len()
+            || pending.len() == pending.capacity() {
+            return Err(ENOMEM);
         }
-        self.pub_renders.push(vm_id, GFP_NOWAIT)?;
-        if mesh { let _ = self.pub_mesh.push_within_capacity(vm_id); }
-        Ok(())
+        if let Some((special, claims)) = extra {
+            if special.capacity() - special.len() <= claims.len() { return Err(ENOMEM); }
+            claims.push_within_capacity(vm_id).map_err(|_| ENOMEM)?;
+        }
+        pending.push_within_capacity(vm_id).map_err(|_| ENOMEM)
+    }
+
+    pub(crate) fn claim_render(&mut self, vm_id: u32, mesh: bool) -> Result {
+        Self::claim(
+            vm_id, &self.active_renders, &mut self.pub_renders,
+            mesh.then_some((&self.active_mesh, &mut self.pub_mesh)),
+        )
+    }
+
+    pub(crate) fn claim_compute(&mut self, vm_id: u32, rt: bool) -> Result {
+        Self::claim(
+            vm_id, &self.active_comps, &mut self.pub_comps,
+            rt.then_some((&self.active_rt, &mut self.pub_rt)),
+        )
     }
 
     pub(crate) fn release_render(&mut self, vm_id: u32, mesh: bool) {
@@ -9139,18 +9159,7 @@ impl Firmware {
                     Ok(ClassicBegin::Blocked(gate))
                 } else {
                     own_gate = tr.remove_waiter(turn.queue);
-                    let pending = tr.pub_comps.len() + 1;
-                    let reserve = (|| -> Result {
-                        tr.active_comps.reserve(pending, GFP_NOWAIT)?;
-                        if rt {
-                            let pending = tr.pub_rt.len() + 1;
-                            tr.active_rt.reserve(pending, GFP_NOWAIT)?;
-                            tr.pub_rt.reserve(1, GFP_NOWAIT)?;
-                        }
-                        tr.pub_comps.push(vm_id, GFP_NOWAIT)?;
-                        if rt { let _ = tr.pub_rt.push_within_capacity(vm_id); }
-                        Ok(())
-                    })();
+                    let reserve = tr.claim_compute(vm_id, rt);
                     if reserve.is_err() {
                         tr.release_drain(turn.queue);
                         let (n, delay) = tr.take_next_wakes(now, &mut wakes);

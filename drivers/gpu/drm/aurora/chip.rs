@@ -510,9 +510,10 @@ pub(crate) struct ChipSpec {
     pub(crate) max_tile_buffer_bytes: u32,
     pub(crate) max_mesh_workgroups: u32,
     /// Classic: compute pipes one VM may have compute in flight on at once, stock's
-    /// `Config::vm_compute_pipes` (g16/hw.rs, d1091dda497e): 1 on the T6030, where a VM's compute
-    /// on two pipes at once stalls one of them and firmware recovers the GPU about half a second
-    /// later (linux#5416); stock's `MAX_VM_COMPUTE_PIPES`, 2, on the T8132. 0 for SKSM.
+    /// `Config::vm_compute_pipes` (g16/hw.rs, d1091dda497e): 1 on multi-cluster Classic G15
+    /// GPUs (T6030/T6031/T6032/T6034), where a VM's compute on two pipes at once stalls one of
+    /// them and firmware recovers the GPU about half a second later (linux#5416); stock's
+    /// `MAX_VM_COMPUTE_PIPES`, 2, on single-cluster Classic GPUs (T8122, T8132). 0 for SKSM.
     pub(crate) vm_compute_pipes: u8,
     /// Hardware MMU fault banks scanned on Classic fault events (0 on SKSM).
     pub(crate) fault_banks: u8,
@@ -2759,7 +2760,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         /* Stock TILE_BUFFER_32K on T6031 26B123 (g16/hw.rs:670). */
         32768,
         CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
-        CLASSIC_VM_COMPUTE_PIPES as u8,
+        1,
         2,
         0x04_0800_0000,
         &MMIO_PROFILE_G15C,
@@ -2775,7 +2776,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         HostBlockMode::MultiCluster3,
         32768,
         CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
-        CLASSIC_VM_COMPUTE_PIPES as u8,
+        1,
         2,
         0x04_0800_0000,
         &MMIO_PROFILE_G15D,
@@ -2791,7 +2792,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         HostBlockMode::MultiCluster3,
         32768,
         CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
-        CLASSIC_VM_COMPUTE_PIPES as u8,
+        1,
         2,
         0x04_0800_0000,
         &MMIO_PROFILE_G15C_6MCC,
