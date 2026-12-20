@@ -4,7 +4,6 @@
 //! direct lockless doorbell submission, and hard-IRQ event retirement.
 
 use core::ffi::c_void;
-use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use kernel::bindings;
 use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence};

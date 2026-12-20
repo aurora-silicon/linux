@@ -13534,6 +13534,7 @@ mod tests {
         assert!(fw::classic_compute_share_capped(true, true, true));
 
         /* Equal-priority peer render waiter must not starve behind share-capped compute. */
+        use kernel::dma_fence::{Fence, RawDmaFence};
         let mut tr = ok!(fw::ClassicEngineTrack::new());
         let comp_turn = fw::ClassicTurn { queue: 1, prio: 2 };
         let rend_turn = fw::ClassicTurn { queue: 2, prio: 2 };
@@ -13550,7 +13551,7 @@ mod tests {
         let gate_c = ok!(tr.register_waiter(comp_turn, 1, comp_kind, None, t0 + 1_000));
 
         /* take_next_wakes wakes VM 2 render first, keeping VM 1 compute parked. */
-        let mut wakes: [Option<fence::Fence>; 4] = [const { None }; 4];
+        let mut wakes: [Option<Fence>; 4] = [const { None }; 4];
         let (n, delay) = tr.take_next_wakes(t0 + 1_000, &mut wakes);
         assert_eq!(n, 1);
         assert!(delay.is_some());
