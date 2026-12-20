@@ -748,21 +748,45 @@ fn whole(v: F32) -> u32 {
 /// valid values, refuses: the boot loader then used neither the fuse nor the stand-in.
 fn leak_fuse(dev: &device::Device, lf: &crate::m3::m3_soc::LeakFuse) -> Result<Option<[F32; 2]>> {
     let chosen = kernel::of::chosen();
-    let switch = chosen
-        .as_ref()
-        .and_then(|c| c.get_property::<KVec<u8>>(lf.switch).ok())
-        .is_some_and(|v| v.as_slice() == b"1\0");
-    let values: Option<KVec<F32>> = chosen.as_ref().and_then(|c| c.get_property(lf.values).ok());
     // Positive, finite, nonzero.
     let valid = |v: &F32| {
         let b = v.to_bits();
         b != 0 && b >> 31 == 0 && (b >> 23) & 0xff != 0xff
     };
-    let pair = values
+    // Prefer `aurora,` when it carries a valid value; fall back to `asahi,` if absent or degenerate.
+    let (values_name, pair, values_present) = chosen
         .as_ref()
-        .filter(|v| v.len() == 2 && v.iter().all(valid))
-        .map(|v| [v[0], v[1]]);
-    let names = (lf.values.to_str().unwrap_or("?"), lf.switch.to_str().unwrap_or("?"));
+        .and_then(|c| {
+            lf.values.into_iter().find_map(|name| {
+                let v: KVec<F32> = c.get_property(name).ok()?;
+                match v.as_slice() {
+                    [a, b] if valid(a) && valid(b) => Some((name, Some([*a, *b]), true)),
+                    _ => None,
+                }
+            })
+        })
+        .unwrap_or_else(|| {
+            match chosen.as_ref().and_then(|c| {
+                lf.values
+                    .into_iter()
+                    .find(|name| c.get_property::<KVec<u8>>(name).is_ok())
+            }) {
+                Some(name) => (name, None, true),
+                None => (lf.values[0], None, false),
+            }
+        });
+    let (switch_name, switch) = chosen
+        .as_ref()
+        .and_then(|c| {
+            lf.switch.into_iter().find_map(|name| {
+                let v = c.get_property::<KVec<u8>>(name).ok()?;
+                v.first()
+                    .is_some_and(|&b| b != 0)
+                    .then_some((name, v.as_slice() == b"1\0"))
+            })
+        })
+        .unwrap_or((lf.switch[0], false));
+    let names = (values_name.to_str().unwrap_or("?"), switch_name.to_str().unwrap_or("?"));
     match (pair, switch) {
         (Some([a, b]), true) => {
             dev_info!(
@@ -796,7 +820,7 @@ fn leak_fuse(dev: &device::Device, lf: &crate::m3::m3_soc::LeakFuse) -> Result<O
             Err(EINVAL)
         }
         (None, false) => {
-            if values.is_some() {
+            if values_present {
                 dev_warn!(dev, "M3: /chosen/{} is malformed; ignored\n", names.0);
             }
             Ok(None)
@@ -1277,6 +1301,16 @@ pub(crate) struct PstateWatch {
     register_noted: bool,
     unknown_noted: bool,
     excused_noted: bool,
+}
+
+/// Read the firmware's live performance-state and frequency words from `HardwareDataA`.
+pub(crate) fn read_hw_pstate(hwdata: &mut Buffer) -> Result<(u32, u32, u32)> {
+    type A = raw::HwDataAG15V14_8_3;
+    Ok((
+        hwdata.read_u32(HWDATA_A + offset_of!(A, actual_pstate))?,
+        hwdata.read_u32(HWDATA_A + offset_of!(A, cur_pstate))?,
+        hwdata.read_u32(HWDATA_A + offset_of!(A, freq_mhz))?,
+    ))
 }
 
 impl PstateWatch {

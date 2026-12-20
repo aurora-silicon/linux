@@ -20,7 +20,6 @@
 struct pasemi_platform_i2c_data {
 	struct pasemi_smbus smbus;
 	struct clk *clk_ref;
-	int irq;
 };
 
 static int pasemi_platform_i2c_runtime_suspend(struct device *dev)
@@ -28,7 +27,7 @@ static int pasemi_platform_i2c_runtime_suspend(struct device *dev)
 	struct pasemi_platform_i2c_data *data = dev_get_drvdata(dev);
 
 	if (data->smbus.use_irq)
-		disable_irq(data->irq);
+		disable_irq(data->smbus.irq);
 	clk_disable_unprepare(data->clk_ref);
 
 	return 0;
@@ -44,16 +43,19 @@ static int pasemi_platform_i2c_runtime_resume(struct device *dev)
 		return error;
 
 	/* Restore the divider, enable bit and FIFOs after domain power loss. */
-	pasemi_i2c_init(&data->smbus);
+	pasemi_i2c_hw_init(&data->smbus);
 	if (data->smbus.use_irq)
-		enable_irq(data->irq);
+		enable_irq(data->smbus.irq);
 
 	return 0;
 }
 
-static DEFINE_RUNTIME_DEV_PM_OPS(pasemi_platform_i2c_pm_ops,
-				 pasemi_platform_i2c_runtime_suspend,
-				 pasemi_platform_i2c_runtime_resume, NULL);
+static const struct dev_pm_ops pasemi_platform_i2c_pm_ops = {
+	LATE_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+				 pm_runtime_force_resume)
+	RUNTIME_PM_OPS(pasemi_platform_i2c_runtime_suspend,
+		       pasemi_platform_i2c_runtime_resume, NULL)
+};
 
 static void pasemi_platform_i2c_disable_pm(void *arg)
 {
@@ -145,8 +147,8 @@ static int pasemi_platform_i2c_probe(struct platform_device *pdev)
 					 "pasemi_apple_i2c", smbus);
 		if (error)
 			goto disable_clk;
+		smbus->irq = irq_num;
 		smbus->use_irq = 1;
-		data->irq = irq_num;
 	}
 
 	pm_runtime_get_noresume(dev);
@@ -167,12 +169,14 @@ static int pasemi_platform_i2c_probe(struct platform_device *pdev)
 	smbus->runtime_pm = true;
 	smbus->adapter.dev.of_node = dev->of_node;
 	error = pasemi_i2c_register_adapter(smbus);
+	if (!error)
+		device_enable_async_suspend(dev);
 	pm_runtime_put_autosuspend(dev);
 	return error;
 
 disable_clk:
 	if (smbus->use_irq)
-		devm_free_irq(dev, data->irq, smbus);
+		devm_free_irq(dev, smbus->irq, smbus);
 	clk_disable_unprepare(data->clk_ref);
 	return error;
 }

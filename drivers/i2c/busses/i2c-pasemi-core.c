@@ -8,6 +8,7 @@
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
@@ -18,6 +19,9 @@
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/stddef.h>
+#if IS_ENABLED(CONFIG_I2C_PASEMI_KUNIT_TEST)
+#include <kunit/static_stub.h>
+#endif
 
 #include "i2c-pasemi-core.h"
 
@@ -62,15 +66,22 @@
  */
 #define PASEMI_TRANSFER_TIMEOUT_MS	100
 
-static inline void reg_write(struct pasemi_smbus *smbus, int reg, int val)
+static void reg_write(struct pasemi_smbus *smbus, int reg, int val)
 {
+#if IS_ENABLED(CONFIG_I2C_PASEMI_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(reg_write, smbus, reg, val);
+#endif
 	dev_dbg(smbus->dev, "smbus write reg %x val %08x\n", reg, val);
 	iowrite32(val, smbus->ioaddr + reg);
 }
 
-static inline int reg_read(struct pasemi_smbus *smbus, int reg)
+static int reg_read(struct pasemi_smbus *smbus, int reg)
 {
 	int ret;
+
+#if IS_ENABLED(CONFIG_I2C_PASEMI_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(reg_read, smbus, reg);
+#endif
 	ret = ioread32(smbus->ioaddr + reg);
 	dev_dbg(smbus->dev, "smbus read reg %x val %08x\n", reg, ret);
 	return ret;
@@ -78,6 +89,15 @@ static inline int reg_read(struct pasemi_smbus *smbus, int reg)
 
 #define TXFIFO_WR(smbus, reg)	reg_write((smbus), REG_MTXFIFO, (reg))
 #define RXFIFO_RD(smbus)	reg_read((smbus), REG_MRXFIFO)
+
+static void pasemi_sync_irq(struct pasemi_smbus *smbus)
+{
+#if IS_ENABLED(CONFIG_I2C_PASEMI_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(pasemi_sync_irq, smbus);
+#endif
+	if (smbus->irq > 0)
+		synchronize_irq(smbus->irq);
+}
 
 static void pasemi_reset(struct pasemi_smbus *smbus)
 {
@@ -105,15 +125,26 @@ static int pasemi_smb_wait_idle(struct pasemi_smbus *smbus, unsigned int *status
  */
 static bool pasemi_smb_recover(struct pasemi_smbus *smbus, unsigned int status)
 {
+	unsigned long flags;
+
 	if (!smbus->reset)
 		return false;
 
 	dev_warn(smbus->dev, "Bus is stuck (status 0x%08x xfstatus 0x%08x), resetting the controller\n",
 		 status, reg_read(smbus, REG_XFSTA));
+	if (smbus->use_irq) {
+		spin_lock_irqsave(&smbus->irq_lock, flags);
+		smbus->irq_active = false;
+		reg_write(smbus, REG_IMASK, 0);
+		(void)reg_read(smbus, REG_IMASK);
+		spin_unlock_irqrestore(&smbus->irq_lock, flags);
+		pasemi_sync_irq(smbus);
+	}
 	if (reset_control_reset(smbus->reset))
 		return false;
 
 	reg_write(smbus, REG_IMASK, 0);
+	(void)reg_read(smbus, REG_IMASK);
 	pasemi_reset(smbus);
 	return true;
 }
@@ -149,41 +180,9 @@ static int pasemi_smb_clear(struct pasemi_smbus *smbus)
 	return 0;
 }
 
-static int pasemi_smb_waitready(struct pasemi_smbus *smbus)
+static int pasemi_smb_status_err(struct pasemi_smbus *smbus,
+				 unsigned int status)
 {
-	unsigned int status;
-
-	if (smbus->use_irq) {
-		reinit_completion(&smbus->irq_completion);
-		reg_write(smbus, REG_IMASK, SMSTA_XEN | SMSTA_MTN);
-		int ret = wait_for_completion_timeout(
-				&smbus->irq_completion,
-				msecs_to_jiffies(PASEMI_TRANSFER_TIMEOUT_MS));
-		reg_write(smbus, REG_IMASK, 0);
-		status = reg_read(smbus, REG_SMSTA);
-
-		if (ret < 0) {
-			dev_err(smbus->dev,
-				"Completion wait failed with %d, status 0x%08x\n",
-				ret, status);
-			return ret;
-		} else if (ret == 0) {
-			dev_err(smbus->dev, "Timeout, status 0x%08x\n", status);
-			return -ETIME;
-		}
-	} else {
-		int ret = readx_poll_timeout(
-				ioread32, smbus->ioaddr + REG_SMSTA,
-				status, status & SMSTA_XEN,
-				USEC_PER_MSEC,
-				USEC_PER_MSEC * PASEMI_TRANSFER_TIMEOUT_MS);
-
-		if (ret < 0) {
-			dev_err(smbus->dev, "Timeout, status 0x%08x\n", status);
-			return -ETIME;
-		}
-	}
-
 	/* Controller timeout? */
 	if (status & SMSTA_TOM) {
 		dev_err(smbus->dev, "Controller timeout, status 0x%08x\n", status);
@@ -213,6 +212,89 @@ static int pasemi_smb_waitready(struct pasemi_smbus *smbus)
 		return -ENXIO;
 	}
 
+	return 0;
+}
+
+static int pasemi_smb_read_block_len(struct pasemi_smbus *smbus, u8 *len_out)
+{
+	unsigned int status, rd;
+	int ret;
+
+	ret = readx_poll_timeout(ioread32, smbus->ioaddr + REG_SMSTA, status,
+				 status & (SMSTA_MRNE | SMSTA_TOM | SMSTA_MTO |
+					   SMSTA_MTA | SMSTA_MTN),
+				 USEC_PER_MSEC,
+				 USEC_PER_MSEC * PASEMI_TRANSFER_TIMEOUT_MS);
+	if (ret < 0) {
+		dev_err(smbus->dev, "Block length timeout, status 0x%08x\n",
+			status);
+		return -ETIME;
+	}
+
+	ret = pasemi_smb_status_err(smbus, status);
+	if (ret)
+		return ret;
+
+	rd = RXFIFO_RD(smbus);
+	if (rd & MRXFIFO_EMPTY)
+		return -ENODATA;
+
+	*len_out = rd & MRXFIFO_DATA_M;
+	return 0;
+}
+
+static int pasemi_smb_waitready(struct pasemi_smbus *smbus)
+{
+	unsigned int status;
+	int err;
+
+	if (smbus->use_irq) {
+		unsigned long timeout = msecs_to_jiffies(PASEMI_TRANSFER_TIMEOUT_MS);
+		unsigned long time_left;
+		unsigned long flags;
+
+		spin_lock_irqsave(&smbus->irq_lock, flags);
+		reinit_completion(&smbus->irq_completion);
+		smbus->irq_active = true;
+		reg_write(smbus, REG_IMASK, SMSTA_XEN | SMSTA_MTN);
+		spin_unlock_irqrestore(&smbus->irq_lock, flags);
+
+		time_left = wait_for_completion_timeout(&smbus->irq_completion,
+							timeout);
+
+		spin_lock_irqsave(&smbus->irq_lock, flags);
+		if (smbus->irq_active) {
+			smbus->irq_active = false;
+			reg_write(smbus, REG_IMASK, 0);
+			(void)reg_read(smbus, REG_IMASK);
+		}
+		spin_unlock_irqrestore(&smbus->irq_lock, flags);
+
+		if (!time_left)
+			pasemi_sync_irq(smbus);
+
+		status = reg_read(smbus, REG_SMSTA);
+
+		if (!time_left && !(status & (SMSTA_XEN | SMSTA_MTN))) {
+			dev_err(smbus->dev, "Timeout, status 0x%08x\n", status);
+			return -ETIME;
+		}
+	} else {
+		int ret = readx_poll_timeout(ioread32, smbus->ioaddr + REG_SMSTA,
+					     status, status & SMSTA_XEN,
+					     USEC_PER_MSEC,
+					     USEC_PER_MSEC * PASEMI_TRANSFER_TIMEOUT_MS);
+
+		if (ret < 0) {
+			dev_err(smbus->dev, "Timeout, status 0x%08x\n", status);
+			return -ETIME;
+		}
+	}
+
+	err = pasemi_smb_status_err(smbus, status);
+	if (err)
+		return err;
+
 	/* Still stuck in a transaction? */
 	if (status & SMSTA_XIP) {
 		dev_err(smbus->dev, "Bus stuck, status 0x%08x\n", status);
@@ -233,6 +315,19 @@ static int pasemi_i2c_xfer_msg(struct i2c_adapter *adapter,
 	u32 rd;
 
 	read = msg->flags & I2C_M_RD ? 1 : 0;
+
+	if (!msg->len) {
+		TXFIFO_WR(smbus, MTXFIFO_START | i2c_8bit_addr_from_msg(msg) |
+			  (stop ? MTXFIFO_STOP : 0));
+
+		if (stop) {
+			err = pasemi_smb_waitready(smbus);
+			if (err)
+				goto reset_out;
+		}
+
+		return 0;
+	}
 
 	TXFIFO_WR(smbus, MTXFIFO_START | i2c_8bit_addr_from_msg(msg));
 
@@ -278,6 +373,11 @@ static int pasemi_i2c_xfer(struct i2c_adapter *adapter,
 {
 	struct pasemi_smbus *smbus = adapter->algo_data;
 	int ret, i;
+
+	for (i = 0; i < num; i++) {
+		if ((msgs[i].flags & I2C_M_RD) && msgs[i].len > MTXFIFO_DATA_M)
+			return -EOPNOTSUPP;
+	}
 
 	if (smbus->runtime_pm) {
 		ret = pm_runtime_resume_and_get(smbus->dev);
@@ -368,19 +468,31 @@ static int pasemi_smb_xfer_unlocked(struct i2c_adapter *adapter, u16 addr,
 		TXFIFO_WR(smbus, addr | MTXFIFO_START);
 		TXFIFO_WR(smbus, command);
 		if (read_write) {
+			u8 block_len;
+
 			TXFIFO_WR(smbus, addr | I2C_SMBUS_READ | MTXFIFO_START);
 			TXFIFO_WR(smbus, 1 | MTXFIFO_READ);
-			rd = RXFIFO_RD(smbus);
-			len = min_t(u8, (rd & MRXFIFO_DATA_M),
-				    I2C_SMBUS_BLOCK_MAX);
+			err = pasemi_smb_read_block_len(smbus, &block_len);
+			if (err)
+				goto reset_out;
+			if (!block_len || block_len > I2C_SMBUS_BLOCK_MAX) {
+				err = -EPROTO;
+				goto reset_out;
+			}
+			len = block_len;
 			TXFIFO_WR(smbus, len | MTXFIFO_READ |
 					 MTXFIFO_STOP);
 		} else {
 			len = min_t(u8, data->block[0], I2C_SMBUS_BLOCK_MAX);
-			TXFIFO_WR(smbus, len);
-			for (i = 1; i < len; i++)
-				TXFIFO_WR(smbus, data->block[i]);
-			TXFIFO_WR(smbus, data->block[len] | MTXFIFO_STOP);
+			if (!len) {
+				TXFIFO_WR(smbus, MTXFIFO_STOP);
+			} else {
+				TXFIFO_WR(smbus, len);
+				for (i = 1; i < len; i++)
+					TXFIFO_WR(smbus, data->block[i]);
+				TXFIFO_WR(smbus, data->block[len] |
+						 MTXFIFO_STOP);
+			}
 		}
 		break;
 	case I2C_SMBUS_PROC_CALL:
@@ -392,7 +504,9 @@ static int pasemi_smb_xfer_unlocked(struct i2c_adapter *adapter, u16 addr,
 		TXFIFO_WR(smbus, addr | I2C_SMBUS_READ | MTXFIFO_START);
 		TXFIFO_WR(smbus, 2 | MTXFIFO_STOP | MTXFIFO_READ);
 		break;
-	case I2C_SMBUS_BLOCK_PROC_CALL:
+	case I2C_SMBUS_BLOCK_PROC_CALL: {
+		u8 block_len;
+
 		len = min_t(u8, data->block[0], I2C_SMBUS_BLOCK_MAX - 1);
 		read_write = I2C_SMBUS_READ;
 		TXFIFO_WR(smbus, addr | MTXFIFO_START);
@@ -400,13 +514,19 @@ static int pasemi_smb_xfer_unlocked(struct i2c_adapter *adapter, u16 addr,
 		TXFIFO_WR(smbus, len);
 		for (i = 1; i <= len; i++)
 			TXFIFO_WR(smbus, data->block[i]);
-		TXFIFO_WR(smbus, addr | I2C_SMBUS_READ);
+		TXFIFO_WR(smbus, addr | I2C_SMBUS_READ | MTXFIFO_START);
 		TXFIFO_WR(smbus, MTXFIFO_READ | 1);
-		rd = RXFIFO_RD(smbus);
-		len = min_t(u8, (rd & MRXFIFO_DATA_M),
-			    I2C_SMBUS_BLOCK_MAX - len);
+		err = pasemi_smb_read_block_len(smbus, &block_len);
+		if (err)
+			goto reset_out;
+		if (!block_len || block_len > I2C_SMBUS_BLOCK_MAX - len) {
+			err = -EPROTO;
+			goto reset_out;
+		}
+		len = block_len;
 		TXFIFO_WR(smbus, len | MTXFIFO_READ | MTXFIFO_STOP);
 		break;
+	}
 
 	default:
 		dev_warn(&adapter->dev, "Unsupported transaction %d\n", size);
@@ -495,21 +615,37 @@ static int pasemi_smb_xfer(struct i2c_adapter *adapter,
 	return ret;
 }
 
+static const struct i2c_adapter_quirks pasemi_i2c_quirks = {
+	.max_read_len = MTXFIFO_DATA_M,
+};
+
 static const struct i2c_algorithm smbus_algorithm = {
 	.xfer = pasemi_i2c_xfer,
 	.smbus_xfer = pasemi_smb_xfer,
 	.functionality = pasemi_smb_func,
 };
 
-void pasemi_i2c_init(struct pasemi_smbus *smbus)
+void pasemi_i2c_hw_init(struct pasemi_smbus *smbus)
 {
-	init_completion(&smbus->irq_completion);
+	unsigned long flags;
 
 	if (smbus->hw_rev != PASEMI_HW_REV_PCI)
 		smbus->hw_rev = reg_read(smbus, REG_REV);
 
+	spin_lock_irqsave(&smbus->irq_lock, flags);
+	smbus->irq_active = false;
 	reg_write(smbus, REG_IMASK, 0);
+	(void)reg_read(smbus, REG_IMASK);
+	spin_unlock_irqrestore(&smbus->irq_lock, flags);
 	pasemi_reset(smbus);
+}
+EXPORT_SYMBOL_GPL(pasemi_i2c_hw_init);
+
+void pasemi_i2c_init(struct pasemi_smbus *smbus)
+{
+	spin_lock_init(&smbus->irq_lock);
+	init_completion(&smbus->irq_completion);
+	pasemi_i2c_hw_init(smbus);
 }
 EXPORT_SYMBOL_GPL(pasemi_i2c_init);
 
@@ -520,6 +656,7 @@ int pasemi_i2c_register_adapter(struct pasemi_smbus *smbus)
 		 "PA Semi SMBus adapter (%s)", dev_name(smbus->dev));
 	smbus->adapter.algo = &smbus_algorithm;
 	smbus->adapter.algo_data = smbus;
+	smbus->adapter.quirks = &pasemi_i2c_quirks;
 
 	/* set up the sysfs linkage to our parent device */
 	smbus->adapter.dev.parent = smbus->dev;
@@ -537,9 +674,28 @@ EXPORT_SYMBOL_GPL(pasemi_i2c_common_probe);
 irqreturn_t pasemi_irq_handler(int irq, void *dev_id)
 {
 	struct pasemi_smbus *smbus = dev_id;
+	unsigned long flags;
+	u32 mask, status;
 
+	spin_lock_irqsave(&smbus->irq_lock, flags);
+	if (!smbus->irq_active) {
+		spin_unlock_irqrestore(&smbus->irq_lock, flags);
+		return IRQ_NONE;
+	}
+
+	mask = reg_read(smbus, REG_IMASK);
+	status = reg_read(smbus, REG_SMSTA);
+	if (!(status & mask)) {
+		spin_unlock_irqrestore(&smbus->irq_lock, flags);
+		return IRQ_NONE;
+	}
+
+	smbus->irq_active = false;
 	reg_write(smbus, REG_IMASK, 0);
+	(void)reg_read(smbus, REG_IMASK);
 	complete(&smbus->irq_completion);
+	spin_unlock_irqrestore(&smbus->irq_lock, flags);
+
 	return IRQ_HANDLED;
 }
 EXPORT_SYMBOL_GPL(pasemi_irq_handler);

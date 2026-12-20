@@ -37,6 +37,33 @@ The driver leaves fan policy to the SMC until userspace writes a nonzero
 shutdown and removal release only fans taken over by such a request; resume
 does not reapply it. A new target write is required after resume.
 
+Some firmware keeps its fans in a system mode of its own. With an unlock key
+the driver uses that key. Without one it asks for manual mode directly, once,
+and writes the target only after it has read manual mode back. fanX_target then
+fails with -EIO if the SMC refuses, and with -ETIMEDOUT if an accepted request
+shows no effect within three seconds; the driver then hands the fan back.
+Kernel thermal policies do not ask such firmware and get -EOPNOTSUPP.
+
+A userspace target is a lease. It lapses ``fan_lease_s`` seconds (module
+parameter, 10 to 3600, default 120) after the last nonzero write, and the fan
+goes back to the SMC, so a fan tool that exits or crashes cannot leave a fan
+at a fixed speed. A tool that wants to keep a speed writes it again within the
+lease. The lease cannot be turned off.
+
+The SMC does no thermal management of a fan in manual mode. When the
+Devicetree gives ``apple,fan-guard-keys``, the driver watches those
+temperature channels every 2 s while userspace holds a fan. When the hottest
+of them reaches ``apple,fan-guard-millicelsius``, or cannot be read, every fan
+the driver may set runs at its maximum. Until the hottest is
+``apple,fan-guard-hysteresis-millicelsius`` below the limit, writes to
+``fanX_target`` (including 0) fail with -EAGAIN. Then the fans go back to the
+SMC. The driver has no built-in limit or margin: guard keys without both
+properties, or with none of the keys present, refuse manual control. The
+guard channels show the limit as ``tempX_crit`` and the release temperature
+as ``tempX_crit_hyst``. The module parameter ``fan_guard_c`` (degrees Celsius)
+can lower the limit, never raise it. Without ``apple,fan-guard-keys`` there is
+no temperature guard and only the lease applies.
+
 A kernel thermal policy (the M5 GPU governor) sets the fans through
 macsmc_hwmon_fans_request() (every fan whose node names its mode, target,
 minimum and maximum keys, with or without apple,fan-manual-control) or
@@ -69,7 +96,22 @@ enabled, their hottest reading supplies the ``macsmc_soc_die`` thermal zone.
 A failed or implausible reading fails the zone read rather than reporting a
 partial result. Keys absent from the firmware are skipped.
 With ``apple,discover-temperatures`` the listed keys add no channels: the
-discovered channel of each listed key, labelled with the key, joins the zone.
+discovered channel of each listed key joins the zone.
+
+Discovered temperatures use their SMC key as ``tempX_label`` by default.
+The optional ``apple,temperature-labels`` property can give discovered
+channels physical labels where their locations are known. It does not
+change which channels are exposed or which keys are used for thermal policy.
+
+Each optional ``die-group-*`` child describes a region of the die by its
+``label`` and an explicit subset of the die keys in ``apple,sensor-keys``.
+The driver appends a read-only ``tempX_input`` for each complete group after
+the individual temperatures. Its ``tempX_label`` is the region name followed
+by " max". The value is the hottest member in millidegrees Celsius, sampled
+sequentially on each read. A missing or unsupported key at probe omits the
+group. A failed, powered-down or implausible sample fails the whole group
+read, including the first one. Reading a group leaves the thermal zone's
+sensor history and fan control unchanged.
 
 The optional ``apple,thermal-pressure-key`` on the same node describes a
 readable signed 32-bit firmware thermal pressure level. Neither feature needs

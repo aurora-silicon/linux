@@ -10,7 +10,11 @@
  * directly from its framebuffer where it can be (mapped in a SID0 window of
  * the DCP's display DART), else copied into a SID0 surface; either way it is
  * swapped in, its flip completed with the swap (D590).
+ *
+ * A display whose backlight the DCP drives gets a backlight device on its
+ * connector, as on the other DCPs (dcp_backlight.c).
  */
+#include <linux/backlight.h>
 #include <linux/device.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
@@ -36,6 +40,7 @@
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_edid.h>
+#include <drm/drm_eld.h>
 #include <drm/drm_encoder.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
@@ -49,6 +54,7 @@
 #include <drm/drm_simple_kms_helper.h>
 #include <drm/drm_vblank.h>
 
+#include "av.h"
 #include "iomfb_m4.h"
 #include "t8132_ext_drm.h"
 
@@ -101,10 +107,23 @@ struct t8132_ext_out {
 	bool first_frame;
 	/* A frame was not shown, so the next one goes whole */
 	bool frame_lost;
+	/* Cached copy of connector.eld for DCP audio lookup (t8132_ext_lock) */
+	u8 eld[MAX_ELD_BYTES];
+	unsigned int eld_gen;
+	bool eld_valid;
+	bool eld_lost;
 	/* The last framebuffers copied instead of scanned out, and why */
 	struct drm_framebuffer *refused_fb[8];
 	const char *refused_why[8];
 	unsigned int refused_next;
+	/*
+	 * The backlight device, while a display with a backlight is connected:
+	 * registered and dropped by bl_work, dropped once the connector is
+	 * unregistered. bl_commit_work sends a level that no frame carried.
+	 */
+	struct backlight_device *bl_dev;
+	struct work_struct bl_work;
+	struct work_struct bl_commit_work;
 };
 
 static DEFINE_SPINLOCK(t8132_ext_lock);
@@ -621,14 +640,69 @@ static const struct drm_crtc_funcs t8132_ext_crtc_funcs = {
 	.atomic_destroy_state = t8132_ext_crtc_destroy_state,
 };
 
+static bool t8132_ext_eld_invalidate_locked(struct t8132_ext_out *out)
+{
+	bool had = out->eld_valid || memchr_inv(out->eld, 0, sizeof(out->eld));
+
+	out->eld_gen++;
+	out->eld_valid = false;
+	out->eld_lost = true;
+	memset(out->eld, 0, sizeof(out->eld));
+	return had;
+}
+
+static bool t8132_ext_eld_publish(struct t8132_ext_out *out,
+				  unsigned int start_gen,
+				  const u8 eld[MAX_ELD_BYTES])
+{
+	unsigned long flags;
+	bool published = false;
+
+	spin_lock_irqsave(&t8132_ext_lock, flags);
+	if (out->eld_gen == start_gen) {
+		memcpy(out->eld, eld, sizeof(out->eld));
+		out->eld_valid = true;
+		if (eld[DRM_ELD_VER])
+			out->eld_lost = false;
+		published = true;
+	}
+	spin_unlock_irqrestore(&t8132_ext_lock, flags);
+	return published;
+}
+
+static bool t8132_ext_hotplug_note_locked(struct t8132_ext_out *out,
+					  bool relinking, bool sink_lost)
+{
+	if (relinking) {
+		out->hotplug_held = true;
+		return false;
+	}
+	if (sink_lost)
+		t8132_ext_eld_invalidate_locked(out);
+	return true;
+}
+
 static enum drm_connector_status t8132_ext_detect(struct drm_connector *connector,
 						  bool force)
 {
 	struct t8132_ext_out *out = container_of(connector, struct t8132_ext_out, connector);
 	struct apple_dcp *owner = t8132_ext_owner(out);
 
-	return owner && iomfb_m4_ext_detect(owner) > 0 ? connector_status_connected :
-							  connector_status_disconnected;
+	if (owner && iomfb_m4_ext_detect(owner) > 0)
+		return connector_status_connected;
+
+	drm_edid_connector_update(connector, NULL);
+	{
+		unsigned long flags;
+		bool had;
+
+		spin_lock_irqsave(&t8132_ext_lock, flags);
+		had = t8132_ext_eld_invalidate_locked(out);
+		spin_unlock_irqrestore(&t8132_ext_lock, flags);
+		if (owner && had)
+			av_audio_sink_changed(owner);
+	}
+	return connector_status_disconnected;
 }
 
 /*
@@ -640,11 +714,19 @@ static int t8132_ext_get_modes(struct drm_connector *connector)
 {
 	struct t8132_ext_out *out = container_of(connector, struct t8132_ext_out, connector);
 	struct apple_dcp *owner = t8132_ext_owner(out);
+	const struct drm_property_blob *blob;
 	const struct drm_edid *edid;
+	unsigned long flags;
+	unsigned int start_gen;
+	u8 eld[MAX_ELD_BYTES];
 	int count;
 
 	if (!owner)
 		return 0;
+	spin_lock_irqsave(&t8132_ext_lock, flags);
+	start_gen = out->eld_gen;
+	spin_unlock_irqrestore(&t8132_ext_lock, flags);
+
 	count = iomfb_m4_ext_get_modes(owner, connector);
 	edid = iomfb_m4_ext_edid(owner);
 	if (IS_ERR(edid)) {
@@ -653,15 +735,140 @@ static int t8132_ext_get_modes(struct drm_connector *connector)
 		edid = NULL;
 	}
 	drm_edid_connector_update(connector, edid);
+	/* A failed update may have left the previous EDID published. */
+	blob = connector->edid_blob_ptr;
+	iomfb_m4_ext_edid_published(owner, blob ? blob->data : NULL);
 	drm_edid_free(edid);
+
+	scoped_guard(mutex, &connector->eld_mutex)
+		memcpy(eld, connector->eld, sizeof(eld));
+	t8132_ext_eld_publish(out, start_gen, eld);
+	av_audio_sink_changed(owner);
 	return count;
+}
+
+/*
+ * Until a level is chosen the display runs at its highest, which the device
+ * reports; systemd-backlight writes what it reads back when it has nothing
+ * saved, which changes nothing.
+ */
+static int t8132_ext_bl_update_status(struct backlight_device *bd)
+{
+	struct t8132_ext_out *out = bl_get_data(bd);
+	struct apple_dcp *owner = t8132_ext_owner(out);
+	int level = bd->props.brightness;
+
+	if (!owner || (iomfb_m4_ext_backlight_level(owner) < 0 &&
+		       level == bd->props.max_brightness))
+		return 0;
+	iomfb_m4_ext_backlight_set(owner, level);
+	/* From a work item: a slider's writes collapse into a few commits. */
+	if (!READ_ONCE(out->dying))
+		queue_work(system_freezable_wq, &out->bl_commit_work);
+	return 0;
+}
+
+/* DRM owns the display's power: fbdev blanking changes nothing. */
+static bool t8132_ext_bl_controls_device(struct backlight_device *bd,
+					 struct device *display_dev)
+{
+	return false;
+}
+
+static const struct backlight_ops t8132_ext_bl_ops = {
+	.update_status = t8132_ext_bl_update_status,
+	.controls_device = t8132_ext_bl_controls_device,
+};
+
+static void t8132_ext_bl_register(struct t8132_ext_out *out, u32 max, int level)
+{
+	struct backlight_properties props = {
+		.type = BACKLIGHT_RAW,
+		.max_brightness = max,
+		.brightness = level < 0 ? max : min_t(u32, level, max),
+	};
+	struct backlight_device *bd;
+	char name[32];
+
+	/* The name of the other DCPs' external backlights, for its sort order. */
+	snprintf(name, sizeof(name), "dcp-%s-bl", out->connector.name);
+	bd = backlight_device_register(name, out->connector.kdev, out, &t8132_ext_bl_ops, &props);
+	if (IS_ERR(bd)) {
+		drm_warn(out->connector.dev, "%s: failed to register backlight: %pe\n",
+			 out->connector.name, bd);
+		return;
+	}
+	out->bl_dev = bd;
+}
+
+static void t8132_ext_bl_work(struct work_struct *work)
+{
+	struct t8132_ext_out *out = container_of(work, struct t8132_ext_out, bl_work);
+	struct apple_dcp *owner = t8132_ext_owner(out);
+	u32 max = owner ? iomfb_m4_ext_backlight_max(owner) : 0;
+	int level;
+
+	/* The scale is the display's own range. */
+	if (out->bl_dev && out->bl_dev->props.max_brightness != max) {
+		backlight_device_unregister(out->bl_dev);
+		out->bl_dev = NULL;
+	}
+	if (!max || out->bl_dev)
+		return;
+	level = iomfb_m4_ext_backlight_level(owner);
+	t8132_ext_bl_register(out, max, level);
+	/* The level, chosen before or the highest, goes out on a static desktop too. */
+	if (!READ_ONCE(out->dying))
+		queue_work(system_freezable_wq, &out->bl_commit_work);
+}
+
+/* The CRTC's current frame presented again, which carries the level. */
+static void t8132_ext_bl_commit_work(struct work_struct *work)
+{
+	struct t8132_ext_out *out = container_of(work, struct t8132_ext_out, bl_commit_work);
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_crtc_state *crtc_state;
+	struct drm_atomic_commit *state;
+	int ret;
+
+	state = drm_atomic_commit_alloc(out->crtc.dev);
+	if (!state)
+		return;
+	drm_modeset_acquire_init(&ctx, 0);
+	state->acquire_ctx = &ctx;
+retry:
+	crtc_state = drm_atomic_get_crtc_state(state, &out->crtc);
+	ret = PTR_ERR_OR_ZERO(crtc_state);
+	if (!ret && crtc_state->active) {
+		ret = drm_atomic_add_affected_planes(state, &out->crtc);
+		if (!ret)
+			ret = drm_atomic_commit(state);
+	}
+	if (ret == -EDEADLK) {
+		drm_atomic_commit_clear(state);
+		ret = drm_modeset_backoff(&ctx);
+		if (!ret)
+			goto retry;
+	}
+	drm_atomic_commit_put(state);
+	drm_modeset_drop_locks(&ctx);
+	drm_modeset_acquire_fini(&ctx);
+	/* The next frame carries the level anyway. */
+	if (ret)
+		drm_dbg_kms(out->crtc.dev, "%s: backlight commit: %d\n",
+			    out->connector.name, ret);
 }
 
 static void t8132_ext_hotplug_work(struct work_struct *work)
 {
 	struct t8132_ext_out *out = container_of(work, struct t8132_ext_out, hotplug_work);
+	struct apple_dcp *owner = t8132_ext_owner(out);
 
 	drm_kms_helper_connector_hotplug_event(&out->connector);
+	if (owner)
+		av_audio_sink_changed(owner);
+	/* A display that went takes its backlight with it. */
+	schedule_work(&out->bl_work);
 }
 
 /* Registered: hotplug reports from the DCP are passed on from now. */
@@ -680,6 +887,42 @@ static int t8132_ext_late_register(struct drm_connector *connector)
 		}
 	}
 	spin_unlock_irqrestore(&t8132_ext_lock, flags);
+	if (!ret) {
+		struct apple_dcp *owner = t8132_ext_owner(out);
+
+		if (owner)
+			av_audio_sink_changed(owner);
+		/* A display may have connected before. */
+		schedule_work(&out->bl_work);
+	}
+	return ret;
+}
+
+int t8132_ext_drm_sink_eld(struct device *dcpext, u8 *eld, size_t size)
+{
+	unsigned long flags;
+	int ret = -ENODEV;
+
+	memset(eld, 0, size);
+	if (!dcpext)
+		return -ENODEV;
+	spin_lock_irqsave(&t8132_ext_lock, flags);
+	for (unsigned int i = 0; i < T8132_EXT_MAX; i++) {
+		struct t8132_ext_out *out = t8132_ext_live[i];
+
+		if (out && !out->dying && &out->pdev->dev == dcpext) {
+			if (out->eld_lost) {
+				ret = -ENOLINK;
+			} else {
+				if (out->eld_valid)
+					memcpy(eld, out->eld,
+					       min(size, sizeof(out->eld)));
+				ret = 0;
+			}
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&t8132_ext_lock, flags);
 	return ret;
 }
 
@@ -694,6 +937,12 @@ static void t8132_ext_early_unregister(struct drm_connector *connector)
 			t8132_ext_live[i] = NULL;
 	spin_unlock_irqrestore(&t8132_ext_lock, flags);
 	cancel_work_sync(&out->hotplug_work);
+	cancel_work_sync(&out->bl_work);
+	/* A child of the connector's device, which goes next. */
+	if (out->bl_dev)
+		backlight_device_unregister(out->bl_dev);
+	out->bl_dev = NULL;
+	cancel_work_sync(&out->bl_commit_work);
 }
 
 static const struct drm_connector_funcs t8132_ext_connector_funcs = {
@@ -782,6 +1031,18 @@ void t8132_ext_drm_flip_done(struct device *dcpext)
 	spin_unlock_irqrestore(&t8132_ext_lock, flags);
 }
 
+void t8132_ext_drm_backlight(struct device *dcpext)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&t8132_ext_lock, flags);
+	for (unsigned int i = 0; i < T8132_EXT_MAX; i++)
+		if (t8132_ext_live[i] && &t8132_ext_live[i]->pdev->dev == dcpext &&
+		    !t8132_ext_live[i]->dying)
+			schedule_work(&t8132_ext_live[i]->bl_work);
+	spin_unlock_irqrestore(&t8132_ext_lock, flags);
+}
+
 void t8132_ext_drm_hotplug(struct device *dcpext)
 {
 	unsigned long flags;
@@ -790,6 +1051,7 @@ void t8132_ext_drm_hotplug(struct device *dcpext)
 	for (unsigned int i = 0; i < T8132_EXT_MAX; i++) {
 		struct t8132_ext_out *out = t8132_ext_live[i];
 		struct apple_dcp *owner;
+		bool relinking, sink_lost;
 
 		if (!out || &out->pdev->dev != dcpext || out->dying)
 			continue;
@@ -797,13 +1059,16 @@ void t8132_ext_drm_hotplug(struct device *dcpext)
 		 * Released for a deep sleep and connected again after it: the
 		 * connector stays as it was meanwhile, and its hotplug waits for
 		 * the end of the hold (t8132_ext_hold_end()).
+		 *
+		 * Only invalidate cached ELD and mark it lost when the sink or
+		 * route is actually gone (not on an EDID retry or service-driven
+		 * refresh while the same sink stays connected).
 		 */
 		owner = t8132_ext_owner(out);
-		if (owner && iomfb_m4_ext_relinking(owner)) {
-			out->hotplug_held = true;
-			continue;
-		}
-		schedule_work(&out->hotplug_work);
+		relinking = owner && iomfb_m4_ext_relinking(owner);
+		sink_lost = !relinking && (!owner || iomfb_m4_ext_detect(owner) <= 0);
+		if (t8132_ext_hotplug_note_locked(out, relinking, sink_lost))
+			schedule_work(&out->hotplug_work);
 	}
 	spin_unlock_irqrestore(&t8132_ext_lock, flags);
 }
@@ -882,14 +1147,34 @@ static int t8132_ext_sleep_prepare(struct t8132_ext_out *out)
  * finds what the sleep changed, if anything (a display gone, also from a
  * CRTC that is off, or a new link or sink).
  */
+static bool t8132_ext_hold_end_locked(struct t8132_ext_out *out, bool hotplug,
+				      bool sink_lost)
+{
+	bool schedule = false;
+
+	if ((hotplug || out->hotplug_held) && !out->dying) {
+		if (sink_lost)
+			t8132_ext_eld_invalidate_locked(out);
+		else
+			out->eld_gen++;
+		schedule = true;
+	}
+	out->hotplug_held = false;
+	return schedule;
+}
+
 static void t8132_ext_hold_end(struct t8132_ext_out *out, bool hotplug)
 {
 	unsigned long flags;
 
 	spin_lock_irqsave(&t8132_ext_lock, flags);
-	if ((hotplug || out->hotplug_held) && !out->dying)
-		schedule_work(&out->hotplug_work);
-	out->hotplug_held = false;
+	{
+		struct apple_dcp *owner = t8132_ext_owner(out);
+		bool sink_lost = !owner || iomfb_m4_ext_detect(owner) <= 0;
+
+		if (t8132_ext_hold_end_locked(out, hotplug, sink_lost))
+			schedule_work(&out->hotplug_work);
+	}
 	spin_unlock_irqrestore(&t8132_ext_lock, flags);
 }
 
@@ -1091,6 +1376,8 @@ void t8132_ext_drm_fini(struct drm_device *drm)
 		WRITE_ONCE(out->dying, true);
 		spin_unlock_irqrestore(&t8132_ext_lock, flags);
 		cancel_work_sync(&out->hotplug_work);
+		cancel_work_sync(&out->bl_work);
+		cancel_work_sync(&out->bl_commit_work);
 		cancel_delayed_work_sync(&out->flip_work);
 		owner = t8132_ext_owner(out);
 		if (out->sleep_entered && owner) {
@@ -1125,6 +1412,8 @@ static int t8132_ext_out_init(struct drm_device *drm, struct platform_device *pd
 		dev_warn(&pdev->dev, "no PM link to the DRM device\n");
 	INIT_WORK(&out->hotplug_work, t8132_ext_hotplug_work);
 	INIT_DELAYED_WORK(&out->flip_work, t8132_ext_flip_work);
+	INIT_WORK(&out->bl_work, t8132_ext_bl_work);
+	INIT_WORK(&out->bl_commit_work, t8132_ext_bl_commit_work);
 	/* The CRTC this plane may use is the next one initialised. */
 	ret = drm_universal_plane_init(drm, &out->plane, BIT(drm->mode_config.num_crtc),
 				       &t8132_ext_plane_funcs, t8132_ext_formats,
@@ -1194,11 +1483,19 @@ int t8132_ext_drm_init(struct drm_device *drm)
 {
 	struct device_node *np;
 	unsigned int count = 0;
+	bool any_ready = false;
 	int err;
 	bool mine;
 	int ret = 0;
 
-	if (!apple_t8132_firmware_path())
+	for_each_compatible_node(np, NULL, "apple,t8132-dcpext") {
+		if (of_device_is_available(np) && apple_t8132_dcpext_m4_ready(np)) {
+			any_ready = true;
+			of_node_put(np);
+			break;
+		}
+	}
+	if (!any_ready)
 		return 0;
 	/* Sleep handling for the outputs of one DRM device only. */
 	mutex_lock(&t8132_ext_reg_lock);
@@ -1210,12 +1507,10 @@ int t8132_ext_drm_init(struct drm_device *drm)
 		drm_warn(drm, "T8132 external outputs: sleep handled for another DRM device: none for these\n");
 	for_each_compatible_node(np, NULL, "apple,t8132-dcpext") {
 		struct platform_device *pdev;
-		u32 ready;
 
 		/* Only a DCP the boot loader handed over can ever be adopted. */
 		if (!of_device_is_available(np) || count >= T8132_EXT_MAX ||
-		    of_property_read_u32(np, "apple,t8132-dcpext-firmware-ready", &ready) ||
-		    ready != 1)
+		    !apple_t8132_dcpext_m4_ready(np))
 			continue;
 		pdev = of_find_device_by_node(np);
 		if (!pdev)
@@ -1233,3 +1528,274 @@ int t8132_ext_drm_init(struct drm_device *drm)
 		drm_info(drm, "%u T8132 external output(s): %d\n", count, ret);
 	return ret;
 }
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) && IS_ENABLED(CONFIG_DRM_APPLE_AUDIO)
+#include <kunit/platform_device.h>
+#include <kunit/test.h>
+#include "audio.h"
+#include "dcp-internal.h"
+
+struct t8132_ext_eld_test_slot {
+	struct t8132_ext_out *out;
+	int slot;
+};
+
+static void t8132_ext_eld_test_unreg(void *data)
+{
+	struct t8132_ext_eld_test_slot *reg = data;
+	unsigned long flags;
+
+	spin_lock_irqsave(&t8132_ext_lock, flags);
+	if (reg->slot >= 0 && reg->slot < T8132_EXT_MAX &&
+	    t8132_ext_live[reg->slot] == reg->out)
+		t8132_ext_live[reg->slot] = NULL;
+	spin_unlock_irqrestore(&t8132_ext_lock, flags);
+}
+
+static void t8132_ext_eld_fill(u8 eld[MAX_ELD_BYTES], const char *name)
+{
+	size_t len = strlen(name);
+
+	memset(eld, 0, MAX_ELD_BYTES);
+	eld[DRM_ELD_VER] = DRM_ELD_VER_CEA861D;
+	eld[DRM_ELD_CEA_EDID_VER_MNL] = DRM_ELD_CEA_EDID_VER_CEA861BCD | len;
+	memcpy(eld + DRM_ELD_MONITOR_NAME_STRING, name, len);
+}
+
+static void t8132_ext_eld_sink_lookup_test(struct kunit *test)
+{
+	struct t8132_ext_eld_test_slot *reg;
+	struct platform_device *pdev;
+	struct apple_dcp *dcp;
+	struct t8132_ext_out *out;
+	u8 mon_a[MAX_ELD_BYTES], mon_b[MAX_ELD_BYTES], empty[MAX_ELD_BYTES];
+	u8 eld[MAX_ELD_BYTES];
+	unsigned long flags;
+	unsigned int gen_a, gen_b;
+	bool scheduled;
+
+	pdev = kunit_platform_device_alloc(test, "t8132-ext-eld-test",
+					   PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pdev), 0);
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	out = kunit_kzalloc(test, sizeof(*out), GFP_KERNEL);
+	reg = kunit_kzalloc(test, sizeof(*reg), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_ASSERT_NOT_NULL(test, reg);
+	platform_set_drvdata(pdev, dcp);
+	out->pdev = pdev;
+	reg->out = out;
+	reg->slot = -1;
+
+	t8132_ext_eld_fill(mon_a, "MPG 325CQRXF");
+	t8132_ext_eld_fill(mon_b, "QG270 S3");
+	memset(empty, 0, sizeof(empty));
+
+	/* NULL device fails closed and zeroes caller buffer. */
+	memset(eld, 0x5a, sizeof(eld));
+	KUNIT_EXPECT_EQ(test, t8132_ext_drm_sink_eld(NULL, eld, sizeof(eld)),
+			-ENODEV);
+	KUNIT_EXPECT_MEMEQ(test, eld, empty, sizeof(eld));
+
+	/* Unregistered output fails closed and zeroes caller buffer. */
+	memset(eld, 0x5a, sizeof(eld));
+	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)),
+			-ENODEV);
+	KUNIT_EXPECT_MEMEQ(test, eld, empty, sizeof(eld));
+
+	spin_lock_irqsave(&t8132_ext_lock, flags);
+	for (unsigned int i = 0; i < T8132_EXT_MAX; i++) {
+		if (!t8132_ext_live[i]) {
+			t8132_ext_live[i] = out;
+			reg->slot = i;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&t8132_ext_lock, flags);
+	KUNIT_ASSERT_GE(test, reg->slot, 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, t8132_ext_eld_test_unreg, reg),
+			0);
+
+	/* Live output before EDID publish returns 0 with zeroed buffer. */
+	memset(eld, 0x5a, sizeof(eld));
+	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
+	KUNIT_EXPECT_MEMEQ(test, eld, empty, sizeof(eld));
+
+	/* Publish Monitor A ELD and verify full, short-buffer, and ALSA refresh. */
+	spin_lock_irqsave(&t8132_ext_lock, flags);
+	gen_a = out->eld_gen;
+	spin_unlock_irqrestore(&t8132_ext_lock, flags);
+	KUNIT_EXPECT_TRUE(test, t8132_ext_eld_publish(out, gen_a, mon_a));
+
+	memset(eld, 0x5a, sizeof(eld));
+	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
+	KUNIT_EXPECT_MEMEQ(test, eld, mon_a, sizeof(eld));
+
+	/* ALSA-visible ELD picks up Monitor A when audio is connected. */
+	{
+		u8 alsa_eld[MAX_ELD_BYTES];
+
+		memset(alsa_eld, 0, sizeof(alsa_eld));
+		KUNIT_EXPECT_TRUE(test,
+				  dcpaud_kunit_refresh_eld(&pdev->dev, alsa_eld, true));
+		KUNIT_EXPECT_EQ(test, drm_eld_mnl(alsa_eld), 12);
+		KUNIT_EXPECT_MEMEQ(test, alsa_eld + DRM_ELD_MONITOR_NAME_STRING,
+				   "MPG 325CQRXF", 12);
+
+		/* Short-buffer clamping copies only requested length and leaves tail untouched. */
+		memset(eld, 0x5a, sizeof(eld));
+		KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, 24), 0);
+		KUNIT_EXPECT_MEMEQ(test, eld, mon_a, 24);
+		KUNIT_EXPECT_EQ(test, eld[24], 0x5a);
+
+		/* Deep-sleep relinking hotplug holds notification and preserves Monitor A ELD. */
+		spin_lock_irqsave(&t8132_ext_lock, flags);
+		scheduled = t8132_ext_hotplug_note_locked(out, true, false);
+		spin_unlock_irqrestore(&t8132_ext_lock, flags);
+		KUNIT_EXPECT_FALSE(test, scheduled);
+		KUNIT_EXPECT_TRUE(test, out->hotplug_held);
+		memset(eld, 0x5a, sizeof(eld));
+		KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
+		KUNIT_EXPECT_MEMEQ(test, eld, mon_a, sizeof(eld));
+		KUNIT_EXPECT_FALSE(test,
+				   dcpaud_kunit_refresh_eld(&pdev->dev, alsa_eld, true));
+		KUNIT_EXPECT_MEMEQ(test, alsa_eld + DRM_ELD_MONITOR_NAME_STRING,
+				   "MPG 325CQRXF", 12);
+
+		/* Connected sleep-hold release bumps eld_gen while keeping Monitor A in ALSA. */
+		spin_lock_irqsave(&t8132_ext_lock, flags);
+		scheduled = t8132_ext_hold_end_locked(out, false, false);
+		gen_b = out->eld_gen;
+		spin_unlock_irqrestore(&t8132_ext_lock, flags);
+		KUNIT_EXPECT_TRUE(test, scheduled);
+		KUNIT_EXPECT_FALSE(test, out->hotplug_held);
+		KUNIT_EXPECT_NE(test, gen_b, gen_a);
+		memset(eld, 0x5a, sizeof(eld));
+		KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
+		KUNIT_EXPECT_MEMEQ(test, eld, mon_a, sizeof(eld));
+		KUNIT_EXPECT_FALSE(test,
+				   dcpaud_kunit_refresh_eld(&pdev->dev, alsa_eld, true));
+		KUNIT_EXPECT_MEMEQ(test, alsa_eld + DRM_ELD_MONITOR_NAME_STRING,
+				   "MPG 325CQRXF", 12);
+
+		/* Disconnected sleep-hold release marks eld_lost and clears ALSA Monitor A. */
+		spin_lock_irqsave(&t8132_ext_lock, flags);
+		scheduled = t8132_ext_hold_end_locked(out, true, true);
+		gen_a = out->eld_gen;
+		spin_unlock_irqrestore(&t8132_ext_lock, flags);
+		KUNIT_EXPECT_TRUE(test, scheduled);
+		memset(eld, 0x5a, sizeof(eld));
+		KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)),
+				-ENOLINK);
+		KUNIT_EXPECT_MEMEQ(test, eld, empty, sizeof(eld));
+		KUNIT_EXPECT_TRUE(test,
+				  dcpaud_kunit_refresh_eld(&pdev->dev, alsa_eld, true));
+		KUNIT_EXPECT_EQ(test, drm_eld_mnl(alsa_eld), 0);
+
+		/* Re-publish Monitor A for the connected EDID retry & fast-swap checks. */
+		KUNIT_EXPECT_TRUE(test, t8132_ext_eld_publish(out, gen_a, mon_a));
+		KUNIT_EXPECT_TRUE(test,
+				  dcpaud_kunit_refresh_eld(&pdev->dev, alsa_eld, true));
+		KUNIT_EXPECT_MEMEQ(test, alsa_eld + DRM_ELD_MONITOR_NAME_STRING,
+				   "MPG 325CQRXF", 12);
+
+		/*
+		 * Ordinary EDID retry / connected hotplug refresh schedules
+		 * reprobe without setting eld_lost, so ALSA retains Monitor A
+		 * both when audio is notified immediately and across an empty
+		 * EDID publish before the next read succeeds.
+		 */
+		spin_lock_irqsave(&t8132_ext_lock, flags);
+		scheduled = t8132_ext_hotplug_note_locked(out, false, false);
+		spin_unlock_irqrestore(&t8132_ext_lock, flags);
+		KUNIT_EXPECT_TRUE(test, scheduled);
+		memset(eld, 0x5a, sizeof(eld));
+		KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
+		KUNIT_EXPECT_MEMEQ(test, eld, mon_a, sizeof(eld));
+		KUNIT_EXPECT_FALSE(test,
+				   dcpaud_kunit_refresh_eld(&pdev->dev, alsa_eld, true));
+		KUNIT_EXPECT_MEMEQ(test, alsa_eld + DRM_ELD_MONITOR_NAME_STRING,
+				   "MPG 325CQRXF", 12);
+
+		KUNIT_EXPECT_TRUE(test, t8132_ext_eld_publish(out, gen_a, empty));
+		memset(eld, 0x5a, sizeof(eld));
+		KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
+		KUNIT_EXPECT_MEMEQ(test, eld, empty, sizeof(eld));
+		KUNIT_EXPECT_FALSE(test,
+				   dcpaud_kunit_refresh_eld(&pdev->dev, alsa_eld, true));
+		KUNIT_EXPECT_MEMEQ(test, alsa_eld + DRM_ELD_MONITOR_NAME_STRING,
+				   "MPG 325CQRXF", 12);
+
+		/*
+		 * Fast swap: confirmed sink loss followed by reconnect and an
+		 * empty initial EDID publish must keep returning -ENOLINK until
+		 * Monitor B publishes a valid ELD, so ALSA cannot stay stuck on
+		 * Monitor A.
+		 */
+		KUNIT_EXPECT_TRUE(test, t8132_ext_eld_publish(out, gen_a, mon_a));
+		spin_lock_irqsave(&t8132_ext_lock, flags);
+		scheduled = t8132_ext_hotplug_note_locked(out, false, true);
+		gen_b = out->eld_gen;
+		spin_unlock_irqrestore(&t8132_ext_lock, flags);
+		KUNIT_EXPECT_TRUE(test, scheduled);
+		KUNIT_EXPECT_NE(test, gen_b, gen_a);
+		spin_lock_irqsave(&t8132_ext_lock, flags);
+		scheduled = t8132_ext_hotplug_note_locked(out, false, false);
+		spin_unlock_irqrestore(&t8132_ext_lock, flags);
+		KUNIT_EXPECT_TRUE(test, scheduled);
+		KUNIT_EXPECT_TRUE(test, t8132_ext_eld_publish(out, gen_b, empty));
+		memset(eld, 0x5a, sizeof(eld));
+		KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)),
+				-ENOLINK);
+		KUNIT_EXPECT_MEMEQ(test, eld, empty, sizeof(eld));
+		KUNIT_EXPECT_TRUE(test,
+				  dcpaud_kunit_refresh_eld(&pdev->dev, alsa_eld, true));
+		KUNIT_EXPECT_EQ(test, alsa_eld[DRM_ELD_VER], DRM_ELD_VER_CEA861D);
+		KUNIT_EXPECT_EQ(test, drm_eld_mnl(alsa_eld), 0);
+
+		/* A racing stale Monitor A publish from before the swap is rejected. */
+		KUNIT_EXPECT_FALSE(test, t8132_ext_eld_publish(out, gen_a, mon_a));
+		memset(eld, 0x5a, sizeof(eld));
+		KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)),
+				-ENOLINK);
+		KUNIT_EXPECT_MEMEQ(test, eld, empty, sizeof(eld));
+
+		/* Fresh Monitor B publish succeeds and replaces ALSA-visible ELD. */
+		KUNIT_EXPECT_TRUE(test, t8132_ext_eld_publish(out, gen_b, mon_b));
+		memset(eld, 0x5a, sizeof(eld));
+		KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
+		KUNIT_EXPECT_MEMEQ(test, eld, mon_b, sizeof(eld));
+		KUNIT_EXPECT_TRUE(test,
+				  dcpaud_kunit_refresh_eld(&pdev->dev, alsa_eld, true));
+		KUNIT_EXPECT_EQ(test, drm_eld_mnl(alsa_eld), 8);
+		KUNIT_EXPECT_MEMEQ(test, alsa_eld + DRM_ELD_MONITOR_NAME_STRING,
+				   "QG270 S3", 8);
+	}
+
+	/* Dying output fails closed and zeroes caller buffer. */
+	KUNIT_EXPECT_TRUE(test, t8132_ext_eld_publish(out, gen_b, mon_b));
+	spin_lock_irqsave(&t8132_ext_lock, flags);
+	out->dying = true;
+	spin_unlock_irqrestore(&t8132_ext_lock, flags);
+	memset(eld, 0x5a, sizeof(eld));
+	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)),
+			-ENODEV);
+	KUNIT_EXPECT_MEMEQ(test, eld, empty, sizeof(eld));
+}
+
+static struct kunit_case t8132_ext_eld_cases[] = {
+	KUNIT_CASE(t8132_ext_eld_sink_lookup_test),
+	{}
+};
+
+static struct kunit_suite t8132_ext_eld_suite = {
+	.name = "apple-t8132-ext-eld",
+	.test_cases = t8132_ext_eld_cases,
+};
+
+kunit_test_suite(t8132_ext_eld_suite);
+#endif

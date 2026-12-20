@@ -489,7 +489,7 @@ static int apple_gpio_regmap_access(struct device *dev, unsigned int npins,
 static int apple_gpio_register(struct apple_gpio_pinctrl *pctl)
 {
 	struct gpio_irq_chip *girq = &pctl->gpio_chip.irq;
-	void **irq_data = NULL;
+	void **irq_data;
 	int ret;
 
 	pctl->gpio_chip.label = dev_name(pctl->dev);
@@ -510,19 +510,18 @@ static int apple_gpio_register(struct apple_gpio_pinctrl *pctl)
 		gpio_irq_chip_set_chip(girq, &apple_gpio_irqchip);
 		girq->parent_handler = apple_gpio_irq_handler;
 
-		girq->parents = kmalloc_array(girq->num_parents,
-					      sizeof(*girq->parents),
-					      GFP_KERNEL);
-		irq_data = kmalloc_objs(*irq_data, girq->num_parents);
-		if (!girq->parents || !irq_data) {
-			ret = -ENOMEM;
-			goto out_free_irq_data;
-		}
+		girq->parents = devm_kcalloc(pctl->dev, girq->num_parents,
+					     sizeof(*girq->parents),
+					     GFP_KERNEL);
+		irq_data = devm_kcalloc(pctl->dev, girq->num_parents,
+					sizeof(*irq_data), GFP_KERNEL);
+		if (!girq->parents || !irq_data)
+			return -ENOMEM;
 
 		for (i = 0; i < girq->num_parents; i++) {
 			ret = platform_get_irq(to_platform_device(pctl->dev), i);
 			if (ret < 0)
-				goto out_free_irq_data;
+				return ret;
 
 			girq->parents[i] = ret;
 			pctl->irqgrps[i].pctl = pctl;
@@ -536,13 +535,7 @@ static int apple_gpio_register(struct apple_gpio_pinctrl *pctl)
 		girq->handler = handle_level_irq;
 	}
 
-	ret = devm_gpiochip_add_data(pctl->dev, &pctl->gpio_chip, pctl);
-
-out_free_irq_data:
-	kfree(girq->parents);
-	kfree(irq_data);
-
-	return ret;
+	return devm_gpiochip_add_data(pctl->dev, &pctl->gpio_chip, pctl);
 }
 
 static int apple_gpio_pinctrl_probe(struct platform_device *pdev)
@@ -677,7 +670,12 @@ static int apple_gpio_pinctrl_probe(struct platform_device *pdev)
 					     "Failed to register function.");
 	}
 
-	return apple_gpio_register(pctl);
+	res = apple_gpio_register(pctl);
+	if (res)
+		return res;
+
+	device_enable_async_suspend(&pdev->dev);
+	return 0;
 }
 
 static const struct of_device_id apple_gpio_pinctrl_of_match[] = {
@@ -685,6 +683,7 @@ static const struct of_device_id apple_gpio_pinctrl_of_match[] = {
 	{ .compatible = "apple,t8132-pinctrl", .data = &apple_gpio_uncached_hw },
 	{ .compatible = "apple,t6050-pinctrl", .data = &apple_gpio_uncached_hw },
 	{ .compatible = "apple,t6030-pinctrl", .data = &apple_gpio_uncached_hw },
+	{ .compatible = "apple,t6031-pinctrl", .data = &apple_gpio_uncached_hw },
 	{ .compatible = "apple,t8103-pinctrl", },
 	{ .compatible = "apple,pinctrl", },
 	{ }
@@ -696,14 +695,9 @@ MODULE_DEVICE_TABLE(of, apple_gpio_pinctrl_of_match);
  * a consumer sets a pin up again. Slots that fault aren't readable in the regmap,
  * so they stay out of this.
  */
-static int apple_gpio_pinctrl_suspend_noirq(struct device *dev)
+static void apple_gpio_pinctrl_save(struct apple_gpio_pinctrl *pctl)
 {
-	struct apple_gpio_pinctrl *pctl = dev_get_drvdata(dev);
 	unsigned int i;
-
-	if (!pctl->saved || pm_suspend_target_state != PM_SUSPEND_MEM ||
-	    !pm_suspend_via_firmware())
-		return 0;
 
 	/*
 	 * Only the pins this driver configured. The others belong to the firmware or another
@@ -713,17 +707,11 @@ static int apple_gpio_pinctrl_suspend_noirq(struct device *dev)
 	for_each_set_bit(i, pctl->touched, pctl->pinctrl_desc.npins)
 		if (!regmap_read(pctl->map, REG_GPIO(i), &pctl->saved[i]))
 			set_bit(i, pctl->saved_valid);
-
-	return 0;
 }
 
-static int apple_gpio_pinctrl_resume_noirq(struct device *dev)
+static void apple_gpio_pinctrl_put_back(struct device *dev, struct apple_gpio_pinctrl *pctl)
 {
-	struct apple_gpio_pinctrl *pctl = dev_get_drvdata(dev);
 	unsigned int i, val, restored = 0;
-
-	if (!pctl->saved || !pm_resume_via_firmware())
-		return 0;
 
 	for_each_set_bit(i, pctl->saved_valid, pctl->pinctrl_desc.npins) {
 		if (!regmap_read(pctl->map, REG_GPIO(i), &val) && val == pctl->saved[i])
@@ -734,13 +722,77 @@ static int apple_gpio_pinctrl_resume_noirq(struct device *dev)
 	dev_dbg(dev, "resume: %u of %u configured pins put back\n", restored,
 		bitmap_weight(pctl->saved_valid, pctl->pinctrl_desc.npins));
 	bitmap_zero(pctl->saved_valid, pctl->pinctrl_desc.npins);
+}
 
+static int apple_gpio_pinctrl_suspend_noirq(struct device *dev)
+{
+	struct apple_gpio_pinctrl *pctl = dev_get_drvdata(dev);
+
+	if (!pctl->saved || pm_suspend_target_state != PM_SUSPEND_MEM ||
+	    !pm_suspend_via_firmware())
+		return 0;
+
+	apple_gpio_pinctrl_save(pctl);
 	return 0;
 }
 
+static int apple_gpio_pinctrl_resume_noirq(struct device *dev)
+{
+	struct apple_gpio_pinctrl *pctl = dev_get_drvdata(dev);
+
+	if (!pctl->saved || !pm_resume_via_firmware())
+		return 0;
+
+	apple_gpio_pinctrl_put_back(dev, pctl);
+	return 0;
+}
+
+/*
+ * A hibernation image is restored after a reboot, with the pins as the boot
+ * firmware and the kernel that loaded the image left them: the image's own
+ * setup goes back. Without a cache it is saved when the image is made, as for
+ * a firmware-driven suspend; a thaw finds the block as it was and leaves it.
+ */
+static int apple_gpio_pinctrl_freeze_noirq(struct device *dev)
+{
+	struct apple_gpio_pinctrl *pctl = dev_get_drvdata(dev);
+
+	if (pctl->saved)
+		apple_gpio_pinctrl_save(pctl);
+	return 0;
+}
+
+static int apple_gpio_pinctrl_thaw_noirq(struct device *dev)
+{
+	struct apple_gpio_pinctrl *pctl = dev_get_drvdata(dev);
+
+	if (pctl->saved)
+		bitmap_zero(pctl->saved_valid, pctl->pinctrl_desc.npins);
+	return 0;
+}
+
+static int apple_gpio_pinctrl_restore_noirq(struct device *dev)
+{
+	struct apple_gpio_pinctrl *pctl = dev_get_drvdata(dev);
+
+	if (pctl->saved) {
+		apple_gpio_pinctrl_put_back(dev, pctl);
+		return 0;
+	}
+	/*
+	 * The cache holds the image's setup and the pins differ from it: write
+	 * back what this kernel changed from the block as it found it at probe.
+	 */
+	regcache_mark_dirty(pctl->map);
+	return regcache_sync(pctl->map);
+}
+
 static const struct dev_pm_ops apple_gpio_pinctrl_pm_ops = {
-	NOIRQ_SYSTEM_SLEEP_PM_OPS(apple_gpio_pinctrl_suspend_noirq,
-				  apple_gpio_pinctrl_resume_noirq)
+	.suspend_noirq = pm_sleep_ptr(apple_gpio_pinctrl_suspend_noirq),
+	.resume_noirq = pm_sleep_ptr(apple_gpio_pinctrl_resume_noirq),
+	.freeze_noirq = pm_sleep_ptr(apple_gpio_pinctrl_freeze_noirq),
+	.thaw_noirq = pm_sleep_ptr(apple_gpio_pinctrl_thaw_noirq),
+	.restore_noirq = pm_sleep_ptr(apple_gpio_pinctrl_restore_noirq),
 };
 
 static struct platform_driver apple_gpio_pinctrl_driver = {
@@ -752,7 +804,18 @@ static struct platform_driver apple_gpio_pinctrl_driver = {
 	},
 	.probe = apple_gpio_pinctrl_probe,
 };
-module_platform_driver(apple_gpio_pinctrl_driver);
+
+static int __init apple_gpio_pinctrl_driver_init(void)
+{
+	return platform_driver_register(&apple_gpio_pinctrl_driver);
+}
+fs_initcall(apple_gpio_pinctrl_driver_init);
+
+static void __exit apple_gpio_pinctrl_driver_exit(void)
+{
+	platform_driver_unregister(&apple_gpio_pinctrl_driver);
+}
+module_exit(apple_gpio_pinctrl_driver_exit);
 
 MODULE_DESCRIPTION("Apple pinctrl/GPIO driver");
 MODULE_AUTHOR("Stan Skowronek <stan@corellium.com>");

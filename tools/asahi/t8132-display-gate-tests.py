@@ -45,17 +45,23 @@ def main():
 
     uuid_lines = '\n'.join(
         line for line in disp_hdr.splitlines()
-        if line.startswith('#define APPLE_T8132_DCP_26B123_UUID')
+        if line.startswith(('#define APPLE_T8132_DCP_26B123_UUID',
+                            '#define APPLE_T8132_DCP_26B131_UUID'))
     )
     helpers = '\n'.join([
         uuid_lines,
         extract_block(disp_hdr, r'^static inline bool apple_dcp_image_v27_2\('),
+        extract_block(disp_hdr, r'^static inline bool apple_t8132_dcp_any_v27_2\('),
         extract_block(disp_hdr, r'^static inline bool apple_t8132_dcp_v27_2\('),
+        extract_block(t8132_hdr, r'^static inline bool apple_t8132_dcp_fw_26_6_2\('),
+        extract_block(t8132_hdr, r'^static inline bool apple_t8132_dcp_m4_ready\('),
+        extract_block(t8132_hdr, r'^static inline bool apple_t8132_dcpext_m4_ready\('),
         extract_block(t8132_hdr, r'^static inline bool apple_t8132_dcpext_v27_2\('),
         extract_block(gate_src, r'^static struct device_node \*__init gate_target\('),
         extract_block(gate_src, r'^static struct of_changeset \*__init gate_cs_alloc\('),
         extract_block(gate_src, r'^static void __init gate_cs_free\('),
         extract_block(gate_src, r'^static int __init gate_ext_routes\('),
+        extract_block(gate_src, r'^static void __init gate_j713_dcpext_routes\('),
         extract_block(gate_src, r'^static bool __init gate_t8132_v27_memory\('),
         extract_block(gate_src, r'^static bool __init gate_has_typec_routes\('),
         extract_block(gate_src, r'^static int __init gate_t8132_v27_display_iommus\('),
@@ -106,7 +112,6 @@ static const struct gate_soc gate_t8132 = {
 	.display_compat = "apple,t8132-display-subsystem",
 };
 static bool nomodeset;
-static bool legacy_fw_path;
 static unsigned int err_count, info_count;
 
 static void count_log(unsigned int *cnt, const char *fmt, ...)
@@ -119,7 +124,6 @@ static void count_log(unsigned int *cnt, const char *fmt, ...)
 #define pr_err(fmt, ...) count_log(&err_count, fmt, ##__VA_ARGS__)
 
 static bool video_firmware_drivers_only(void) { return nomodeset; }
-static bool apple_t8132_firmware_path(void) { return legacy_fw_path; }
 
 struct property {
 	const char *name;
@@ -145,6 +149,10 @@ struct device_node {
 	u32 fw_compat[3];
 	int fw_compat_cells;
 	bool has_clock_ids;
+	bool has_dcp_ready;
+	u32 dcp_ready;
+	bool has_dcpext_ready;
+	u32 dcpext_ready;
 
 	/* Phandle references */
 	const char *phy_names[4];
@@ -272,10 +280,29 @@ static bool of_property_present(const struct device_node *np, const char *name)
 		return np->fw_compat_cells > 0;
 	if (!strcmp(name, "apple,clock-ids"))
 		return np->has_clock_ids;
+	if (!strcmp(name, "apple,t8132-dcp-firmware-ready"))
+		return np->has_dcp_ready;
+	if (!strcmp(name, "apple,t8132-dcpext-firmware-ready"))
+		return np->has_dcpext_ready;
 	return false;
 }
 
-static int of_property_count_strings(const struct device_node *np, const char *name)
+static int of_property_read_u32(const struct device_node *np, const char *name, u32 *out)
+{
+	if (!np)
+		return -EINVAL;
+	if (!strcmp(name, "apple,t8132-dcp-firmware-ready") && np->has_dcp_ready) {
+		*out = np->dcp_ready;
+		return 0;
+	}
+	if (!strcmp(name, "apple,t8132-dcpext-firmware-ready") && np->has_dcpext_ready) {
+		*out = np->dcpext_ready;
+		return 0;
+	}
+	return -EINVAL;
+}
+
+static int __attribute__((unused)) of_property_count_strings(const struct device_node *np, const char *name)
 {
 	assert(!strcmp(name, "apple,firmware-uuid"));
 	return np ? np->fw_uuid_count : -EINVAL;
@@ -464,6 +491,10 @@ static struct device_node *of_find_compatible_node(struct device_node *from,
 	return NULL;
 }
 
+#define for_each_compatible_node(dn, type, compatible) \
+	for (dn = of_find_compatible_node(NULL, type, compatible); dn; \
+	     dn = of_find_compatible_node(dn, type, compatible))
+
 #define for_each_compatible_node_scoped(dn, type, compatible) \
 	for (struct device_node *dn __free(device_node) = \
 	     of_find_compatible_node(NULL, type, compatible); dn; \
@@ -605,7 +636,6 @@ static void init_fixture(struct fixture *f)
 	memset(f, 0, sizeof(*f));
 	nr_nodes = 0;
 	nomodeset = false;
-	legacy_fw_path = false;
 	err_count = info_count = 0;
 
 	/* Deliberately use non-J773g paths to prove resolution is phandle-driven. */
@@ -873,10 +903,10 @@ int main(void)
 	 * boot loader enabled, and its DART, disabled: the GPU starts on the boot
 	 * framebuffer.
 	 */
-	/* 6. Unapproved firmware UUID on dcpext0 -> chain stays disabled, disp0 disabled. */
+	/* 6. Unsupported firmware version (27.0.0) on dcpext0 -> chain stays disabled, disp0 disabled. */
 	init_fixture(&f);
 	f.disp0_dart.available = true;
-	f.dcpext0.fw_uuid = "00000000-0000-0000-0000-000000000000";
+	f.dcpext0.fw_compat[1] = 0;
 	gate_t8132_run();
 	expect_fixed_chain(&f, false);
 	expect_gpu_on_boot_framebuffer(&f);
@@ -1013,12 +1043,19 @@ int main(void)
 	check_refs_zero();
 
 	/*
-	 * 18. Legacy M4 path (Air on 27.2): pre-enabled Type-C dcpext enables its
-	 * disabled piodma and routes and appends its display DART; disabled fixed
+	 * 18. Per-DCP M4 internal handoff (26.6.2 + ready=1) with pre-enabled
+	 * 27.2 Type-C dcpext: pre-enabled Type-C dcpext enables its disabled
+	 * piodma and routes and appends its display DART; disabled fixed
 	 * dcpext0 is skipped and display stays on.
 	 */
 	init_fixture(&f);
-	legacy_fw_path = true;
+	f.main_dcp.available = true;
+	f.main_dcp.fw_ver[0] = 26;
+	f.main_dcp.fw_ver[1] = 6;
+	f.main_dcp.fw_ver[2] = 2;
+	f.main_dcp.fw_ver_cells = 3;
+	f.main_dcp.has_dcp_ready = true;
+	f.main_dcp.dcp_ready = 1;
 	f.disp0_dart.available = true;
 	set_v27_2(&f.dcpext1);
 	f.dcpext1.available = true;
@@ -1032,6 +1069,28 @@ int main(void)
 	assert(f.display.iommu_count == 2);
 	assert(f.display.iommus[0] == &f.disp0_dart && f.display.iommu_args[0] == 0);
 	assert(f.display.iommus[1] == &f.tc_disp_dart && f.display.iommu_args[1] == 0);
+	assert(err_count == 0);
+	check_refs_zero();
+
+	/*
+	 * 18b. Clockless 26.5.1 with ready=1 does not qualify for the borrowed
+	 * 26.6.2 M4 layout: apple_t8132_dcp_m4_ready() refuses it and
+	 * gate_t8132_run() does not treat it as an M4 legacy internal handoff.
+	 */
+	init_fixture(&f);
+	clear_fw(&f.dcpext0);
+	f.main_dcp.available = true;
+	f.main_dcp.fw_ver[0] = 26;
+	f.main_dcp.fw_ver[1] = 5;
+	f.main_dcp.fw_ver[2] = 1;
+	f.main_dcp.fw_ver_cells = 3;
+	f.main_dcp.has_dcp_ready = true;
+	f.main_dcp.dcp_ready = 1;
+	f.disp0_dart.available = true;
+	assert(!apple_t8132_dcp_m4_ready(&f.main_dcp));
+	gate_t8132_run();
+	expect_fixed_chain(&f, false);
+	assert(!f.display.available && f.disp0_dart.available);
 	assert(err_count == 0);
 	check_refs_zero();
 
@@ -1063,6 +1122,94 @@ int main(void)
 	expect_gpu_on_boot_framebuffer(&f);
 	assert(err_count == 1);
 	check_refs_zero();
+
+	/* 21. macOS 27.2.1 (26B131), newer point-release, and absent UUIDs are admitted on 27.2.0. */
+	init_fixture(&f);
+	f.main_dcp.available = true;
+	set_v27_2(&f.main_dcp);
+	f.main_dcp.fw_uuid = APPLE_T8132_DCP_26B131_UUID;
+	f.main_dcp.has_clock_ids = true;
+	f.dcpext0.fw_uuid = "11111111-2222-3333-4444-555555555555";
+	f.dcpext0.fw_ver[2] = 1;
+	set_v27_2(&f.dcpext1);
+	f.dcpext1.fw_uuid = NULL;
+	f.dcpext1.fw_uuid_count = 0;
+	f.disp0_dart.available = true;
+	assert(apple_t8132_dcp_v27_2(&f.main_dcp));
+	assert(apple_t8132_dcpext_v27_2(&f.dcpext0));
+	assert(apple_t8132_dcpext_v27_2(&f.dcpext1));
+	gate_t8132_run();
+	expect_fixed_chain(&f, true);
+	expect_typec_chain(&f, true);
+	assert(f.display.available);
+	assert(f.display.iommu_count == 3);
+	assert(err_count == 0);
+	check_refs_zero();
+
+	/* 22. Hybrid dcpext0 (fixed dp-phy + typec-routes) enables both when Type-C driver is on. */
+	init_fixture(&f);
+	set_v27_2(&f.dcpext1);
+	f.disp0_dart.available = true;
+	{
+		struct device_node h_route = {
+			.path = "/soc/dcp@999e00000/typec-routes/route@0",
+			.available = false,
+		};
+		struct device_node h_routes = {
+			.path = "/soc/dcp@999e00000/typec-routes",
+			.available = true,
+			.children = { &h_route },
+			.child_count = 1,
+		};
+
+		register_node(&h_route);
+		register_node(&h_routes);
+		f.dcpext0.typec_routes_child = &h_routes;
+		gate_t8132_run();
+		expect_fixed_chain(&f, true);
+		expect_typec_chain(&f, true);
+		assert(h_route.available);
+		assert(f.display.available);
+		assert(f.display.iommu_count == 2);
+		assert(err_count == 0);
+		check_refs_zero();
+		cleanup_applied();
+	}
+
+	/* 23. Hybrid dcpext0 without Type-C driver keeps dp-phy on and leaves Type-C routes off. */
+	init_fixture(&f);
+	set_v27_2(&f.dcpext1);
+	f.disp0_dart.available = true;
+	{
+		struct device_node h_route = {
+			.path = "/soc/dcp@999e00000/typec-routes/route@0",
+			.available = false,
+		};
+		struct device_node h_routes = {
+			.path = "/soc/dcp@999e00000/typec-routes",
+			.available = true,
+			.children = { &h_route },
+			.child_count = 1,
+		};
+		struct of_changeset *cs = gate_cs_alloc();
+
+		assert(cs);
+		register_node(&h_route);
+		register_node(&h_routes);
+		f.dcpext0.typec_routes_child = &h_routes;
+		assert(gate_t8132_prepare(cs, &f.display, &f.main_dcp, false, true, false) == 0);
+		assert(!list_empty(&cs->entries));
+		assert(of_changeset_apply(cs) == 0);
+		expect_fixed_chain(&f, true);
+		expect_typec_chain(&f, false);
+		assert(!h_route.available);
+		assert(f.display.available);
+		assert(f.display.iommu_count == 1);
+		assert(f.display.iommus[0] == &f.disp_dart);
+		assert(err_count == 0);
+		check_refs_zero();
+		cleanup_applied();
+	}
 
 	cleanup_applied();
 	puts("PASS T8132 external display gate: fixed-DP and Type-C chains, scanout iommus, fail-closed controls");

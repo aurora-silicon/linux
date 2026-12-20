@@ -32,7 +32,7 @@ offered:
 ``hidden``
   the notch-free modes are offered.
 
-The starting value is the boot loader's ``chosen/asahi,show-notch`` (``"1"``:
+The starting value is the boot loader's ``chosen/aurora,show-notch`` (``"1"``:
 shown). A compositor can set the property in an atomic commit, usually
 together with the matching mode. A change sends a hotplug event, so that
 compositors and the console probe the connector again; a compositor that

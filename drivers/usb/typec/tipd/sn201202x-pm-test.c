@@ -42,6 +42,7 @@ struct sn201202x_test {
 	int wakeup_error;
 	unsigned int wakeups;
 	bool irq_enabled_at_wakeup;
+	suspend_state_t saved_target;
 };
 
 static bool sn201202x_test_irq_enabled(struct sn201202x_test *t)
@@ -573,7 +574,9 @@ static void sn201202x_sleep_from_idle_failed_wakeup_test(struct kunit *test)
 
 static void sn201202x_test_restore_target(void *data)
 {
-	pm_suspend_target_state = (suspend_state_t)(unsigned long)data;
+	struct sn201202x_test *t = data;
+
+	pm_suspend_target_state = t->saved_target;
 }
 
 static void sn201202x_test_wakeup_off(void *data)
@@ -585,14 +588,13 @@ static void sn201202x_test_wakeup_off(void *data)
 static void sn201202x_watched_sleep_from_idle_test(struct kunit *test)
 {
 	struct sn201202x_test *t = sn201202x_test_port(test);
-	suspend_state_t target;
 
 	KUNIT_ASSERT_EQ(test, device_init_wakeup(t->dev, true), 0);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sn201202x_test_wakeup_off,
 							t->dev), 0);
-	target = pm_suspend_target_state;
+	t->saved_target = pm_suspend_target_state;
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sn201202x_test_restore_target,
-							(void *)(unsigned long)target), 0);
+							t), 0);
 	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
 
 	KUNIT_ASSERT_EQ(test, pm_runtime_suspend(t->dev), 0);

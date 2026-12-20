@@ -6,12 +6,15 @@
 #include <linux/err.h>
 #include <linux/errno.h>
 #include <linux/kconfig.h>
+#include <linux/ktime.h>
 
 struct apple_dcp;
 struct device;
 struct dentry;
+struct drm_color_ctm;
 struct drm_connector;
 struct drm_edid;
+struct edid;
 struct drm_display_mode;
 struct drm_rect;
 struct iosys_map;
@@ -50,10 +53,14 @@ int iomfb_m4_health(struct apple_dcp *dcp);
 int iomfb_m4_error(struct apple_dcp *dcp);
 bool iomfb_m4_external_ready(struct apple_dcp *dcp);
 void iomfb_m4_external_link_gone(struct apple_dcp *dcp);
+int iomfb_m4_peer_hints(struct apple_dcp *dcp, unsigned int port_unit,
+			const void *data, size_t size, void *reply, size_t reply_size);
 /* An adopted external DCP's sink, for its DRM connector (t8132_ext_drm.c). */
 int iomfb_m4_ext_detect(struct apple_dcp *dcp);
 int iomfb_m4_ext_get_modes(struct apple_dcp *dcp, struct drm_connector *connector);
 const struct drm_edid *iomfb_m4_ext_edid(struct apple_dcp *dcp);
+/* The EDID its connector now publishes, NULL for none: the gamut of its frames. */
+void iomfb_m4_ext_edid_published(struct apple_dcp *dcp, const struct edid *edid);
 /* DRM drives the external output: modeset, copied frames, disable. */
 int iomfb_m4_ext_mode_ids(struct apple_dcp *dcp, const struct drm_display_mode *mode,
 			  struct iomfb_m4_ext_ids *ids);
@@ -64,6 +71,12 @@ int iomfb_m4_ext_present(struct apple_dcp *dcp, const struct iosys_map *src, u32
 int iomfb_m4_ext_blank(struct apple_dcp *dcp);
 /* 0 once submitted, its flip later (t8132_ext_drm_flip_done()); 1: its flip now. */
 int iomfb_m4_ext_present_direct(struct apple_dcp *dcp, const struct iomfb_m4_ext_fb *fb);
+/* The highest level of the sink's backlight in nits, 0 if it has none. */
+u32 iomfb_m4_ext_backlight_max(struct apple_dcp *dcp);
+/* The level chosen for this output in nits, -1 before one is. */
+int iomfb_m4_ext_backlight_level(struct apple_dcp *dcp);
+/* Choose it: sent with the next frame, bounded by the range of the sink. */
+void iomfb_m4_ext_backlight_set(struct apple_dcp *dcp, u32 nits);
 /* Why an external DCP's display refuses system sleep, or NULL. */
 const char *iomfb_m4_ext_sleep_veto(struct apple_dcp *dcp);
 /* An external output through a system sleep. */
@@ -83,13 +96,24 @@ void iomfb_m4_ext_relink_wait(struct apple_dcp *dcp, unsigned long deadline,
 int iomfb_m4_ext_relink_end(struct apple_dcp *dcp);
 bool iomfb_m4_ext_stopped(struct apple_dcp *dcp);
 bool iomfb_m4_sleep_stopped(struct apple_dcp *dcp);
+bool iomfb_m4_ext_failed(struct apple_dcp *dcp);
+bool iomfb_m4_ext_route_ready(struct apple_dcp *dcp);
+void iomfb_m4_ext_idle_kick(struct apple_dcp *dcp);
+int iomfb_m4_ext_idle_wake(struct apple_dcp *dcp);
+void iomfb_m4_ext_idle_release(struct apple_dcp *dcp);
+void iomfb_m4_ext_idle_close(struct apple_dcp *dcp, bool wake);
 
 /* The caller has waited for the producer fence before publishing the DMA GEM. */
 int iomfb_m4_present(struct apple_dcp *dcp, struct drm_framebuffer *fb,
 		     dma_addr_t dva, size_t mapped);
 int iomfb_m4_present_at(struct apple_dcp *dcp, struct drm_framebuffer *fb,
-			dma_addr_t dva, size_t mapped, u32 dst_y);
+			dma_addr_t dva, size_t mapped, u32 dst_y, ktime_t *presented);
 int iomfb_m4_blank(struct apple_dcp *dcp);
+/* The internal panel's CRTC colour matrix (DRM CTM; NULL: none). */
+bool iomfb_m4_has_ctm(struct apple_dcp *dcp);
+int iomfb_m4_set_ctm(struct apple_dcp *dcp, const struct drm_color_ctm *ctm,
+		     bool present, ktime_t *presented);
+int iomfb_m4_sync_edr(struct apple_dcp *dcp, ktime_t *presented);
 int iomfb_m4_suspend(struct apple_dcp *dcp);
 int iomfb_m4_resume(struct apple_dcp *dcp);
 void iomfb_m4_configure_backlight(struct apple_dcp *dcp);
@@ -112,6 +136,12 @@ static inline int iomfb_m4_health(struct apple_dcp *dcp) { return -ENODEV; }
 static inline int iomfb_m4_error(struct apple_dcp *dcp) { return -ENODEV; }
 static inline bool iomfb_m4_external_ready(struct apple_dcp *dcp) { return false; }
 static inline void iomfb_m4_external_link_gone(struct apple_dcp *dcp) { }
+static inline int iomfb_m4_peer_hints(struct apple_dcp *dcp, unsigned int port_unit,
+				      const void *data, size_t size, void *reply,
+				      size_t reply_size)
+{
+	return -ENODEV;
+}
 static inline int iomfb_m4_ext_detect(struct apple_dcp *dcp) { return -ENODEV; }
 static inline int iomfb_m4_ext_get_modes(struct apple_dcp *dcp, struct drm_connector *connector)
 {
@@ -121,6 +151,11 @@ static inline int iomfb_m4_ext_get_modes(struct apple_dcp *dcp, struct drm_conne
 static inline const struct drm_edid *iomfb_m4_ext_edid(struct apple_dcp *dcp)
 {
 	return ERR_PTR(-ENODEV);
+}
+
+static inline void iomfb_m4_ext_edid_published(struct apple_dcp *dcp,
+					       const struct edid *edid)
+{
 }
 
 static inline int iomfb_m4_ext_mode_ids(struct apple_dcp *dcp,
@@ -149,6 +184,9 @@ static inline int iomfb_m4_ext_present_direct(struct apple_dcp *dcp,
 	return -ENODEV;
 }
 
+static inline u32 iomfb_m4_ext_backlight_max(struct apple_dcp *dcp) { return 0; }
+static inline int iomfb_m4_ext_backlight_level(struct apple_dcp *dcp) { return -1; }
+static inline void iomfb_m4_ext_backlight_set(struct apple_dcp *dcp, u32 nits) { }
 static inline const char *iomfb_m4_ext_sleep_veto(struct apple_dcp *dcp) { return NULL; }
 static inline bool iomfb_m4_ext_sleep_mark(struct apple_dcp *dcp) { return false; }
 static inline void iomfb_m4_ext_sleep_down(struct apple_dcp *dcp) { }
@@ -170,6 +208,12 @@ static inline void iomfb_m4_ext_relink_wait(struct apple_dcp *dcp, unsigned long
 static inline int iomfb_m4_ext_relink_end(struct apple_dcp *dcp) { return 0; }
 static inline bool iomfb_m4_ext_stopped(struct apple_dcp *dcp) { return false; }
 static inline bool iomfb_m4_sleep_stopped(struct apple_dcp *dcp) { return false; }
+static inline bool iomfb_m4_ext_failed(struct apple_dcp *dcp) { return false; }
+static inline bool iomfb_m4_ext_route_ready(struct apple_dcp *dcp) { return false; }
+static inline void iomfb_m4_ext_idle_kick(struct apple_dcp *dcp) { }
+static inline int iomfb_m4_ext_idle_wake(struct apple_dcp *dcp) { return 0; }
+static inline void iomfb_m4_ext_idle_release(struct apple_dcp *dcp) { }
+static inline void iomfb_m4_ext_idle_close(struct apple_dcp *dcp, bool wake) { }
 
 static inline int iomfb_m4_present(struct apple_dcp *dcp, struct drm_framebuffer *fb,
 				  dma_addr_t dva, size_t mapped)
@@ -178,11 +222,22 @@ static inline int iomfb_m4_present(struct apple_dcp *dcp, struct drm_framebuffer
 }
 
 static inline int iomfb_m4_present_at(struct apple_dcp *dcp, struct drm_framebuffer *fb,
-				      dma_addr_t dva, size_t mapped, u32 dst_y)
+				      dma_addr_t dva, size_t mapped, u32 dst_y,
+				      ktime_t *presented)
 {
 	return -ENODEV;
 }
 static inline int iomfb_m4_blank(struct apple_dcp *dcp) { return -ENODEV; }
+static inline bool iomfb_m4_has_ctm(struct apple_dcp *dcp) { return false; }
+static inline int iomfb_m4_set_ctm(struct apple_dcp *dcp, const struct drm_color_ctm *ctm,
+				   bool present, ktime_t *presented)
+{
+	return -ENODEV;
+}
+static inline int iomfb_m4_sync_edr(struct apple_dcp *dcp, ktime_t *presented)
+{
+	return -ENODEV;
+}
 static inline int iomfb_m4_suspend(struct apple_dcp *dcp) { return -ENODEV; }
 static inline int iomfb_m4_resume(struct apple_dcp *dcp) { return -ENODEV; }
 static inline void iomfb_m4_configure_backlight(struct apple_dcp *dcp) { }

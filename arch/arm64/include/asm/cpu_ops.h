@@ -55,6 +55,8 @@ struct cpu_operations {
  *		running, and stays coherent, until @cpu_off.
  * @cpu_off:	Power off the calling CPU, which must not return.
  * @cpu_on:	Start a CPU that @cpu_off powered off, at its reset vector.
+ * @cpu_killed:	Optional hook run in cpu_kill() after the CPU reaches the park.
+ * @cluster_on:	Optional hook run in cpu_boot() before @cpu_on for an off CPU.
  *
  * Each takes the CPU's MPIDR hardware ID.
  */
@@ -66,17 +68,30 @@ struct spin_table_power_ops {
 	void	(*cpu_stop)(u64 mpidr);
 	void	(*cpu_off)(u64 mpidr);
 	int	(*cpu_on)(u64 mpidr);
+	void	(*cpu_killed)(u64 mpidr);
+	int	(*cluster_on)(u64 mpidr);
 };
 
 struct cpumask;
 
 #ifdef CONFIG_HOTPLUG_CPU
 int spin_table_set_power_ops(const struct spin_table_power_ops *ops);
+#ifdef CONFIG_HIBERNATION
+extern char spin_table_hibernate_pen[];
+extern const struct cpu_operations smp_rvbar_spin_table_ops;
+int spin_table_hibernate_pen_begin(phys_addr_t image_ttbr1, int primary);
+void spin_table_hibernate_pen_end(bool frozen);
+void spin_table_hibernate_restored(void);
+bool spin_table_hibernate_cpus_stuck(void);
+#endif
 int spin_table_hold_parked(void);
 void spin_table_unhold_parked(void);
 int spin_table_stop_parked(void);
 void spin_table_release_stopped(void);
 void spin_table_release_cpus(const struct cpumask *cpus);
+int spin_table_power_off_cpus(const struct cpumask *cpus);
+void spin_table_parked_mask(struct cpumask *dst);
+bool spin_table_cpu_penned(unsigned int cpu);
 void spin_table_pen_deep_arm(bool on);
 void spin_table_pen_deep_el1(bool on);
 void spin_table_stop_finished(void);
@@ -97,6 +112,18 @@ static inline int spin_table_stop_parked(void)
 
 static inline void spin_table_release_stopped(void) {}
 static inline void spin_table_release_cpus(const struct cpumask *cpus) {}
+static inline int spin_table_power_off_cpus(const struct cpumask *cpus)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void spin_table_parked_mask(struct cpumask *dst) {}
+
+static inline bool spin_table_cpu_penned(unsigned int cpu)
+{
+	return false;
+}
+
 static inline void spin_table_pen_deep_arm(bool on) {}
 static inline void spin_table_pen_deep_el1(bool on) {}
 static inline void spin_table_stop_finished(void) {}
@@ -112,6 +139,21 @@ static inline bool spin_table_cpu_tracked_off(unsigned int cpu)
 }
 
 static inline bool spin_table_cpus_stuck(void)
+{
+	return false;
+}
+#endif
+
+#if !defined(CONFIG_HOTPLUG_CPU) || !defined(CONFIG_HIBERNATION)
+static inline int spin_table_hibernate_pen_begin(phys_addr_t image_ttbr1, int primary)
+{
+	return 0;
+}
+
+static inline void spin_table_hibernate_pen_end(bool frozen) {}
+static inline void spin_table_hibernate_restored(void) {}
+
+static inline bool spin_table_hibernate_cpus_stuck(void)
 {
 	return false;
 }

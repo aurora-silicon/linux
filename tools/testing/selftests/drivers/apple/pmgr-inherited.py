@@ -10,8 +10,8 @@ import subprocess
 import tempfile
 
 
-def function(source, name):
-    match = re.search(r"^static [^\n]*\b" + name + r"\(", source, re.M)
+def function(source, name, linkage="static "):
+    match = re.search(r"^" + linkage + r"[^\n]*\b" + name + r"\(", source, re.M)
     assert match, name
     start = source.index("{", match.start())
     depth, end = 1, start + 1
@@ -28,6 +28,7 @@ def main():
         print("# SKIP: requires the matching kernel source tree")
         return 4
     source = path.read_text()
+    sleep = (root / "drivers/soc/apple/sleep.c").read_text()
     start = source.index("#define APPLE_PMGR_RESET")
     end = source.index("\n", source.index("#define rcdev_to_apple_pmgr_ps", start))
     definitions = source[start:end] + "\n"
@@ -64,17 +65,21 @@ typedef unsigned long long resource_size_t;
 #define dev_dbg(...) ((void)0)
 #define dev_info(...) ((void)0)
 #define dev_err_ratelimited(...) ((void)0)
-#define dev_err_probe(dev,err,...) (err)
 #define usleep_range(...) ((void)0)
 #define __iomem
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define PD_FLAG_NO_DEV_LINK BIT(0)
+struct list_head { struct list_head *next, *prev; };
+/* The boot census only logs; this test covers admission, not the census. */
+#define apple_pmgr_ps_census_add(ps) ((void)(ps))
 struct device_node {
     struct device_node *parent;
     const char *name, *conflict;
     bool inherited, firmware, status;
 };
 struct device { struct device_node *of_node; };
+static int dev_err_probe(struct device *d, int err, const char *fmt, ...)
+{ (void)d; (void)fmt; return err; }
 struct platform_device { struct device dev; };
 struct dev_pm_ops { int (*runtime_suspend)(struct device *); };
 struct dev_pm_domain { struct dev_pm_ops ops; };
@@ -107,8 +112,20 @@ static bool platform_handoff, firmware_path;
 #define IS_ENABLED(option) (option)
 static bool apple_t8132_firmware_path(void) { return firmware_path; }
 static bool apple_sleep_domain_is_down(struct device_node *n) { (void)n; return false; }
+struct apple_sleep;
+struct sleep_ops { bool (*domain_kept)(struct apple_sleep *s, int off); };
+struct sleep_soc { const struct sleep_ops *ops; };
+struct apple_sleep { const struct sleep_soc *soc; };
+static struct apple_sleep *apple_sleep;
+static int sleep_offset;
+static bool suspend_via_firmware = true;
+static bool pm_suspend_via_firmware(void) { return suspend_via_firmware; }
+static int sleep_ps_offset(struct apple_sleep *s, struct device_node *pd)
+{ (void)s; (void)pd; return sleep_offset; }
 static struct device_node *of_parse_phandle(struct device_node *n, const char *p, int i)
 { (void)n; (void)p; (void)i; return NULL; }
+static bool of_device_is_available(const struct device_node *n)
+{ (void)n; return true; }
 static bool of_device_is_compatible(struct device_node *n, const char *p)
 { return n && !strcmp(p,"apple,t8132-pmgr-pwrstate"); }
 static bool of_machine_is_compatible(const char *p) { (void)p; return false; }
@@ -168,23 +185,38 @@ static void pm_genpd_remove(struct generic_pm_domain *g) { (void)g; }
 static void of_genpd_del_provider(struct device_node *n) { (void)n; }
 static int devm_reset_controller_register(struct device *d, struct reset_controller_dev *r)
 { (void)d; (void)r; reset_count++; return 0; }
-#define of_for_each_phandle(it,ret,...) for ((ret)=0; false; )
-static int of_phandle_iterator_args(struct of_phandle_iterator *it, int *a, unsigned n)
-{ (void)it; (void)a; (void)n; return 0; }
-static int of_genpd_add_subdomain(struct of_phandle_args *p, struct of_phandle_args *c)
-{ (void)p; (void)c; return 0; }
+/* The inherited T8132 fixture has no T6030 ATC PHY nodes. */
+#define for_each_compatible_node(np, ...) for ((np) = NULL; (np); (np) = NULL)
+#define of_for_each_phandle(it,ret,...) for ((ret) = 0; (ret) != 0; )
+static int of_genpd_add_subdomains(struct device_node *np, struct generic_pm_domain *g)
+{ (void)np; (void)g; return 0; }
 '''
     fake_set = r'''
-static int apple_pmgr_ps_set(struct generic_pm_domain *g, u32 state, bool auto_enable)
-{ struct apple_pmgr_ps *ps=genpd_to_apple_pmgr_ps(g);
-  (void)state; (void)auto_enable; ps->regmap->writes++; return 0; }
+static int __apple_pmgr_ps_set(struct generic_pm_domain *g, u32 state, bool auto_enable,
+                               bool clear_auto_pm, bool allow_unlatch)
+{
+    struct apple_pmgr_ps *ps = genpd_to_apple_pmgr_ps(g);
+    struct regmap *m = ps->regmap;
+
+    m->writes++;
+    if (state == APPLE_PMGR_PS_ACTIVE)
+        return m->error;
+    if (m->error)
+        assert(state == APPLE_PMGR_PS_PWRGATE && !auto_enable && !clear_auto_pm && !allow_unlatch);
+    return 0;
+}
 '''
-    names = ["apple_pmgr_ps_is_active", "apple_pmgr_ps_check_inherited", "apple_pmgr_ps_power_on",
+    names = ["apple_pmgr_ps_linux_owned", "apple_pmgr_ps_set",
+             "apple_pmgr_ps_is_active", "apple_pmgr_ps_check_inherited", "apple_pmgr_ps_power_on",
              "apple_pmgr_ps_power_off", "apple_pmgr_reset_assert", "apple_pmgr_reset_deassert",
              "apple_pmgr_reset_reset", "apple_pmgr_reset_status", "apple_pmgr_reset_xlate",
              "apple_pmgr_ps_hold_parents", "apple_pmgr_ps_release_parents",
-             "apple_pmgr_ps_always_on", "apple_pmgr_ps_probe"]
+             "apple_pmgr_ps_check_parents", "apple_pmgr_t6030_atc3_usb_needs_always_on",
+             "apple_pmgr_ps_always_on", "apple_pmgr_ps_probe_auto_enable",
+             "apple_pmgr_ps_probe_with_regmap", "apple_pmgr_ps_probe"]
     tests = r'''
+static bool keeps_428(struct apple_sleep *s, int off)
+{ assert(s==apple_sleep && off>=0); return off==0x428; }
 static void clean(u32 value, int error)
 { map=(struct regmap){ .value=value, .error=error }; init_count=provider_count=reset_count=0;
   initialized_off=true; free(driver_data); driver_data=NULL; }
@@ -245,8 +277,36 @@ int main(void)
     ps->system_sleep=true;
     assert(apple_pmgr_ps_power_off(&ps->genpd)==-EBUSY && !map.writes);
     puts("ok 3 - read errors and lost inherited activity never request a transition");
+    /* Only while the system sleeps, and only a domain the sleep provider itself keeps. */
+    const struct sleep_ops no_hook={0}, hook={ .domain_kept=keeps_428 };
+    struct sleep_soc soc={ .ops=&no_hook };
+    struct apple_sleep s={ .soc=&soc };
+    ps->inherited_on=false; map.error=0;
+    assert(!apple_pmgr_ps_power_off(&ps->genpd) && map.writes==1);
+    apple_sleep=&s; sleep_offset=0x428;
+    assert(!apple_pmgr_ps_power_off(&ps->genpd) && map.writes==2);
+    soc.ops=&hook;
+    assert(apple_pmgr_ps_power_off(&ps->genpd)==-EBUSY && map.writes==2);
+    suspend_via_firmware=false;
+    assert(!apple_pmgr_ps_power_off(&ps->genpd) && map.writes==3);
+    suspend_via_firmware=true;
+    sleep_offset=-ENODEV;
+    assert(!apple_pmgr_ps_power_off(&ps->genpd) && map.writes==4);
+    sleep_offset=0x430;
+    assert(!apple_pmgr_ps_power_off(&ps->genpd) && map.writes==5);
+    sleep_offset=0x428; ps->system_sleep=false;
+    assert(!apple_pmgr_ps_power_off(&ps->genpd) && map.writes==6);
+    apple_sleep=NULL;
+    puts("ok 4 - a domain the sleep provider keeps stays on through firmware sleep only");
+    map.error = -EIO;
+    map.writes = 0;
+    assert(apple_pmgr_ps_power_on(&ps->genpd) == -EIO && map.writes == 2);
+    ps->system_sleep = true;
+    assert(apple_pmgr_ps_power_on(&ps->genpd) == -EIO && map.writes == 3);
+    puts("ok 5 - failed power-on rolls back without unlatching only outside system sleep");
     const char *conflicts[]={"apple,firmware-owned","apple,sleep-retained","apple,always-on","apple,min-state",
-        "apple,force-disable","apple,force-reset","apple,externally-clocked","apple,auto-managed"};
+        "apple,force-disable","apple,force-reset","apple,externally-clocked","apple,auto-managed",
+        "apple,auto-pm"};
     for(unsigned i=0;i<sizeof(conflicts)/sizeof(*conflicts);i++) {
         n.conflict=conflicts[i];
         assert(probe(&n,0xff,0)==-EINVAL);
@@ -258,12 +318,13 @@ int main(void)
     assert(!apple_pmgr_ps_power_on(&ps->genpd) && !apple_pmgr_ps_power_off(&ps->genpd));
     assert(!map.reads && !map.writes);
     free(driver_data); driver_data=NULL;
-    puts("ok 4 - contradictory policy fails before MMIO; firmware policy remains unchanged");
+    puts("ok 6 - contradictory policy fails before MMIO; firmware policy remains unchanged");
     return 0;
 }
 '''
-    program = preamble + definitions + fake_set + "\n".join(function(source,n) for n in names) + tests
-    print("TAP version 13\n1..5", flush=True)
+    kept = function(sleep, "apple_sleep_domain_kept", "")
+    program = preamble + definitions + fake_set + kept + "\n".join(function(source,n) for n in names) + tests
+    print("TAP version 13\n1..7", flush=True)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with tempfile.TemporaryDirectory(prefix="apple-pmgr-inherited-") as temporary:
         tmp=Path(temporary)
@@ -274,9 +335,17 @@ int main(void)
                                 str(c),"-o",str(tmp/"test")],check=True)
         subprocess.run([str(tmp/"test")],check=True)
         controls = {
+            "rollback-unlatch": program.replace(
+                "APPLE_PMGR_PS_PWRGATE, false, false, false);",
+                "APPLE_PMGR_PS_PWRGATE, false, false, true);", 1),
             "unchecked-active-state": program.replace("return -EBUSY;", "return 0;", 1),
             "reset-without-ownership": program.replace(
-                "ps->firmware_owned || ps->inherited_on", "ps->firmware_owned", 1),
+                "!ps->firmware_owned && !ps->inherited_on && !ps->auto_managed",
+                "!ps->firmware_owned && !ps->auto_managed", 1),
+            "kept-domain-gated": program.replace(
+                " ||\n\t     apple_sleep_domain_kept(ps->dev->of_node)", "", 1),
+            "s2idle-keeps-domain": program.replace(
+                " || !pm_suspend_via_firmware()", "", 1),
         }
         for name, negative in controls.items():
             assert negative != program
@@ -286,7 +355,7 @@ int main(void)
             result = subprocess.run([str(tmp/"test")],capture_output=True)
             if result.returncode == 0:
                 raise RuntimeError(f"negative control passed: {name}")
-        print("ok 5 - unchecked admission and unowned reset negative controls are rejected")
+        print("ok 7 - admission, reset, kept-domain and rollback negative controls are rejected")
     return 0
 
 

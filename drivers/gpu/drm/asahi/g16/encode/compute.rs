@@ -13,10 +13,6 @@ const REG_STAGE_CTRL: u32 = 0x101d9;
 const REG_HAL200_USC_BASE: u32 = 0x10071;
 /// Default compute stage hardware control word (`0x101d9` / G15 `0x12091`).
 const STAGE_CTRL_DEFAULT: u64 = 0x1c;
-/// Packed compute UMA page-table cache (PTC) policy word (`0xa599`): min=0x20, mid=0x40, max=0x132.
-const COMPUTE_UMA_PTC: u64 = 0x20 | (0x40 << 16) | (0x132 << 32);
-/// Packed compute DUPM resource-control word (`0xd411`): lo=1, hi=2.
-const DEFAULT_DUPM_CONTROL: u64 = 1 | (2 << 32);
 
 /// Stores the binding generation `v` as a little-endian integer of `bytes` (1 or 8) bytes.
 pub(super) fn put_generation(b: &mut [u8], off: usize, bytes: usize, v: u8) {
@@ -225,17 +221,6 @@ pub(crate) fn validate_compute_descriptor(
     validate_compute_descriptor_inner(r, old, submitted_before, true, r.work)
 }
 
-/// Validates a retained VM-shared compute UMA manager descriptor at an idle boundary before reuse.
-/// Unlike a per-unit descriptor whose `WORK` header holds the unit's work image VA, a VM-shared
-/// descriptor anchors `WORK` to its own `descriptor_fw` VA (matching render's shared UMA manager).
-pub(crate) fn validate_shared_compute_descriptor(
-    r: &ComputeRefs,
-    old: &[u8; compute::DESCRIPTOR_SIZE],
-    submitted_before: u64,
-) -> Result<u64, ComputeEncodeError> {
-    validate_compute_descriptor_inner(r, old, submitted_before, true, r.descriptor_fw)
-}
-
 /// Restores the complete allocator descriptor into a newly encoded, unpublished work after
 /// the engine has proved A retired, distinct B displaced A in the same UMA slot, and B retired.
 /// Numeric checks here do not establish that ownership proof. The old descriptor's completion
@@ -338,6 +323,17 @@ pub(crate) fn encode_compute_rt(
     w: &mut [u8; compute::WORK_SIZE],
     q: &mut [u8; compute::SEQ_SIZE],
 ) -> Result<(), ComputeEncodeError> {
+    // 26B123 stores its internal compute ticks in the work image (`work_ticks`), which is
+    // ASC-cached: after the firmware served the command, the host can read 0/0 or an earlier
+    // command's ticks there until the ASC evicts the line. Without user timestamps, name the
+    // unit's uncached ITS pair as the Timestamp operations' destinations, so the firmware also
+    // writes the ticks where the host reads them, as 25G83 writes its internal ticks there.
+    let internal = [r.its, r.its + 8];
+    let ts_va = if layout.work_ticks.is_some() && *ts_va == [0; 2] {
+        &internal
+    } else {
+        ts_va
+    };
     // Whole 2-MiB pool rows within the freelist the manager reports, which is never smaller
     // than a base unit's.
     if rt.seeds == 0
@@ -377,7 +373,7 @@ pub(crate) fn encode_compute_rt(
         || !gpu(r.auxiliary_gva, compute::AUX_SIZE as u64, 0x4000)
         || !gpu(
             r.context_store_gva,
-            compute::CONTEXT_STORE_SIZE as u64,
+            layout.context_store_size as u64,
             0x4000,
         )
         // The freelist: one u64 seed address per record.
@@ -420,9 +416,10 @@ pub(crate) fn encode_compute_rt(
             return Err(ComputeEncodeError::Attachment);
         }
     }
-    // Timestamp aliases are independent firmware-write mappings of held user BO slices.
+    // Timestamp aliases are independent firmware-write mappings of held user BO slices, or the
+    // unit's own ITS pair (above).
     for &va in ts_va {
-        if va != 0 && !range(va, 8, 8, FW_END, 0xfffffc3000000000) {
+        if va != 0 && *ts_va != internal && !range(va, 8, 8, FW_END, 0xfffffc3000000000) {
             return Err(ComputeEncodeError::Address);
         }
     }
@@ -449,8 +446,8 @@ pub(crate) fn encode_compute_rt(
         rt.tail,
         rt.stack,
         rt.window,
-        COMPUTE_UMA_PTC,
-        DEFAULT_DUPM_CONTROL,
+        layout.uma_ptc,
+        layout.dupm,
         1,
         1,
         1,

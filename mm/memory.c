@@ -1207,8 +1207,8 @@ static int copy_pinned_subpage(struct vm_area_struct *dst_vma, pte_t *dst_pte,
 		return -EAGAIN;
 	new = mm_subpage_folio(dest);
 	VM_BUG_ON_FOLIO(!folio_test_locked(new), new);
-	ret = copy_user_subpage_range(&new->page, mm_subpage_offset(dest),
-				&mm_subpage_folio(source)->page, mm_subpage_offset(source),
+	ret = copy_user_subpage_range(mm_subpage_page(dest), mm_subpage_offset(dest),
+				mm_subpage_page(source), mm_subpage_offset(source),
 				mm_subpage_size(source));
 	if (ret)
 		return ret;
@@ -1276,6 +1276,61 @@ static __always_inline void __copy_present_ptes(struct vm_area_struct *dst_vma,
 	set_ptes(dst_vma->vm_mm, addr, dst_pte, pte, nr);
 }
 
+#ifdef CONFIG_MM_SUBPAGE
+#define SUBPAGE_PTE_BATCH_MAX 16
+
+static int copy_present_subpage_batch(struct vm_area_struct *dst_vma,
+		struct vm_area_struct *src_vma, struct folio *folio,
+		pte_t *dst_pte, pte_t *src_pte, pte_t pte,
+		unsigned long addr, int max_nr, int *rss)
+{
+	struct mm_subpage *slots[SUBPAGE_PTE_BATCH_MAX];
+	struct mm_struct *src_mm = src_vma->vm_mm;
+	unsigned long page_size = mm_page_size(src_mm);
+	phys_addr_t base_phys = pte_phys_mm(src_mm, pte);
+	fpb_t flags = FPB_MERGE_WRITE;
+	unsigned int batch_max, nr, i, j;
+
+	if (!(src_vma->vm_flags & VM_SHARED))
+		flags |= FPB_RESPECT_DIRTY;
+	if (vma_soft_dirty_enabled(src_vma))
+		flags |= FPB_RESPECT_SOFT_DIRTY;
+
+	batch_max = min_t(unsigned int, max_nr, SUBPAGE_PTE_BATCH_MAX);
+	nr = folio_subpage_pte_batch_flags(src_vma, folio, src_pte, &pte,
+					   batch_max, flags);
+	if (nr <= 1)
+		return 0;
+
+	for (i = 0; i < nr; i++) {
+		slots[i] = mm_subpage_get_from_phys(base_phys + i * page_size);
+		if (!slots[i] || mm_subpage_pincount(slots[i])) {
+			if (slots[i])
+				mm_subpage_put(slots[i]);
+			while (i--)
+				mm_subpage_put(slots[i]);
+			return 0;
+		}
+	}
+
+	for (i = 0; i < nr; i++) {
+		if (mm_subpage_dup_anon_rmap(slots[i], dst_vma, src_vma,
+					     addr + i * page_size)) {
+			for (j = 0; j < i; j++)
+				mm_subpage_remove_anon_rmap(slots[j], dst_vma);
+			for (j = 0; j < nr; j++)
+				mm_subpage_put(slots[j]);
+			return 0;
+		}
+	}
+
+	/* Each lookup reference becomes the child's PTE reference. */
+	rss[MM_ANONPAGES] += nr;
+	__copy_present_ptes(dst_vma, src_vma, dst_pte, src_pte, pte, addr, nr);
+	return nr;
+}
+#endif
+
 /*
  * Copy one present PTE, trying to batch-process subsequent PTEs that map
  * consecutive pages of the same folio by copying them as well.
@@ -1305,6 +1360,14 @@ copy_present_ptes(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma
 		if (folio_test_anon(folio)) {
 			struct mm_subpage *slot;
 
+			if (unlikely(!*subprealloc && folio_test_large(folio) &&
+				     max_nr > 1)) {
+				nr = copy_present_subpage_batch(dst_vma, src_vma,
+						folio, dst_pte, src_pte, pte,
+						addr, max_nr, rss);
+				if (nr > 0)
+					return nr;
+			}
 			slot = mm_subpage_get_from_phys(pte_phys_mm(src_vma->vm_mm, pte));
 			if (WARN_ON_ONCE(!slot))
 				return -EINVAL;
@@ -1780,6 +1843,7 @@ copy_pmd_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
 	src_pmd = pmd_offset_mm(src_vma->vm_mm, src_pud, addr);
 	do {
 		next = pmd_addr_end_mm(src_vma->vm_mm, addr, end);
+		split_subpage_pmd(src_vma, src_pmd, addr);
 		if (pmd_is_huge(*src_pmd)) {
 			int err;
 
@@ -2149,6 +2213,54 @@ static void zap_present_subpage(struct mmu_gather *tlb,
 		*force_break = true;
 	}
 }
+
+static int zap_present_subpage_batch(struct mmu_gather *tlb,
+		struct vm_area_struct *vma, struct folio *folio, pte_t *pte,
+		pte_t ptent, unsigned int max_nr, unsigned long addr, int *rss,
+		bool *force_flush, bool *force_break, bool *any_skipped)
+{
+	struct mm_subpage *slots[SUBPAGE_PTE_BATCH_MAX];
+	struct mm_struct *mm = tlb->mm;
+	unsigned long page_size = mm_page_size(mm);
+	phys_addr_t base_phys = pte_phys_mm(mm, ptent);
+	unsigned int batch_max, nr, i;
+
+	batch_max = min_t(unsigned int, max_nr, SUBPAGE_PTE_BATCH_MAX);
+	nr = folio_subpage_pte_batch(vma, folio, pte, ptent, batch_max, 0);
+	nr = tlb_subpage_room(tlb, nr);
+	if (nr <= 1) {
+		zap_present_subpage(tlb, vma, pte, ptent, addr, rss,
+				    force_flush, force_break, any_skipped);
+		return 1;
+	}
+
+	for (i = 0; i < nr; i++) {
+		slots[i] = mm_subpage_get_from_phys(base_phys + i * page_size);
+		if (WARN_ON_ONCE(!slots[i])) {
+			while (i--)
+				mm_subpage_put(slots[i]);
+			zap_present_subpage(tlb, vma, pte, ptent, addr, rss,
+					    force_flush, force_break, any_skipped);
+			return 1;
+		}
+	}
+
+	clear_full_ptes(mm, addr, pte, nr, tlb->fullmm);
+	arch_check_zapped_pte(vma, ptent);
+	tlb_remove_tlb_entries(tlb, pte, nr, addr);
+	rss[MM_ANONPAGES] -= nr;
+	for (i = 0; i < nr; i++) {
+		mm_subpage_remove_anon_rmap(slots[i], vma);
+		/* Drop the lookup ref, then transfer the PTE ref to the TLB batch. */
+		mm_subpage_put(slots[i]);
+		if (__tlb_remove_subpage(tlb, slots[i])) {
+			*force_flush = true;
+			*force_break = true;
+			VM_WARN_ON_ONCE(i + 1 < nr);
+		}
+	}
+	return nr;
+}
 #endif
 
 /*
@@ -2190,6 +2302,12 @@ static inline int zap_present_ptes(struct mmu_gather *tlb,
 #ifdef CONFIG_MM_SUBPAGE
 	if (mm_page_size(mm) < PAGE_SIZE) {
 		if (folio_test_anon(folio)) {
+			if (unlikely(folio_test_large(folio) && max_nr > 1 &&
+				     !userfaultfd_pte_wp(vma, ptent)))
+				return zap_present_subpage_batch(tlb, vma, folio,
+						pte, ptent, max_nr, addr, rss,
+						force_flush, force_break,
+						any_skipped);
 			zap_present_subpage(tlb, vma, pte, ptent, addr, rss,
 					    force_flush, force_break, any_skipped);
 			return 1;
@@ -6867,6 +6985,213 @@ static unsigned long anon_subpage_missing_mask(pte_t *first, unsigned int nr,
 	return mask;
 }
 
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+#ifdef CONFIG_MM_SUBPAGE_PMD
+/*
+ * A private, write-first block can keep all 512 logical PTE mappings
+ * intact until the first operation needing finer granularity. Never
+ * replace an existing table, even if all its entries appear empty.
+ */
+static vm_fault_t do_anonymous_subpage_pmd(struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct mm_struct *mm = vma->vm_mm;
+	unsigned long addr = vmf->address & pmd_mask_mm(mm);
+	const unsigned int order = get_order(SZ_2M);
+	const unsigned int nr = SZ_2M / PAGE_SIZE;
+	const unsigned int slots = SZ_2M / SZ_4K;
+	struct mm_subpage_owner **owners;
+	struct folio *folio;
+	pgtable_t table;
+	vm_fault_t ret;
+	gfp_t gfp;
+	pte_t entry;
+
+	if (!thp_vma_suitable_order(vma, addr, order) ||
+	    vma_anon_page_offset_at(vma, addr).offset)
+		return VM_FAULT_FALLBACK;
+
+	ret = vmf_anon_prepare(vmf);
+	if (ret)
+		return ret;
+	ret = VM_FAULT_FALLBACK;
+	table = pte_alloc_one(mm);
+	if (!table)
+		goto fallback;
+	owners = kmalloc_array(nr, sizeof(*owners), GFP_KERNEL);
+	if (!owners)
+		goto free_table;
+	gfp = vma_thp_gfp_mask(vma);
+	folio = vma_alloc_folio(gfp, order, vma, addr);
+	if (!folio)
+		goto free_owners;
+	if (mem_cgroup_charge(folio, mm, gfp)) {
+		count_mthp_stat(order, MTHP_STAT_ANON_FAULT_FALLBACK_CHARGE);
+		goto put;
+	}
+	if (folio_memcg_alloc_deferred(folio))
+		goto put;
+	folio_throttle_swaprate(folio, gfp);
+	if (user_alloc_needs_zeroing())
+		folio_zero_user(folio, vmf->address);
+	__folio_mark_uptodate(folio);
+	if (mm_subpage_alloc_large_owners(folio, mm_page_shift(mm), GFP_KERNEL, owners))
+		goto put;
+
+	vmf->ptl = pmd_lock(mm, vmf->pmd);
+	ret = check_stable_address_space(mm);
+	if (ret || !pmd_none(*vmf->pmd)) {
+		spin_unlock(vmf->ptl);
+		mm_subpage_free_large_owners(folio, owners, nr);
+		goto put;
+	}
+	mm_subpage_add_new_anon_rmap_large(folio, owners, nr, vma, addr);
+	add_mm_counter(mm, MM_ANONPAGES, slots);
+	mm_inc_nr_ptes(mm);
+	entry = phys_pte_mm(mm, PFN_PHYS(folio_pfn(folio)), vma->vm_page_prot);
+	entry = pte_mkwrite(pte_mkdirty(pte_sw_mkyoung(entry)), vma);
+	/* Charge page-table-check once at the logical 4K granularity. */
+	set_ptes(mm, addr, table, entry, slots);
+	mm_subpage_deposit(owners[0], table);
+	/* Publish the backing data and complete fragment before the block. */
+	smp_wmb();
+	set_pmd(vmf->pmd, pmd_mkhuge(pte_pmd(entry)));
+	folio_add_lru_vma(folio, vma);
+	spin_unlock(vmf->ptl);
+	kfree(owners);
+	count_mthp_stat(order, MTHP_STAT_ANON_FAULT_ALLOC);
+	return 0;
+put:
+	folio_put(folio);
+free_owners:
+	kfree(owners);
+free_table:
+	pte_free(mm, table);
+fallback:
+	if (ret == VM_FAULT_FALLBACK)
+		count_mthp_stat(order, MTHP_STAT_ANON_FAULT_FALLBACK);
+	return ret;
+}
+#endif
+
+#define MM_SUBPAGE_LARGE_MAX_ORDER 4
+
+static vm_fault_t do_anonymous_subpage_large(struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct mm_struct *mm = vma->vm_mm;
+	unsigned int order = mm_subpage_contpte_order(mm);
+	struct mm_subpage_owner *owners[1U << MM_SUBPAGE_LARGE_MAX_ORDER];
+	unsigned long size, haddr;
+	unsigned int nr_owners, nr_ptes;
+	struct folio *folio;
+	vm_fault_t ret;
+	pte_t entry;
+	gfp_t gfp;
+	bool empty;
+	int err;
+
+	if (!order || order > MM_SUBPAGE_LARGE_MAX_ORDER ||
+	    userfaultfd_missing(vma) || userfaultfd_wp(vma))
+		return VM_FAULT_FALLBACK;
+	if (!thp_vma_allowable_orders(vma, vma->vm_flags, TVA_PAGEFAULT,
+				      BIT(order)))
+		return VM_FAULT_FALLBACK;
+
+	size = PAGE_SIZE << order;
+	haddr = ALIGN_DOWN(vmf->address, size);
+	if (haddr < vma->vm_start || haddr + size > vma->vm_end)
+		return VM_FAULT_FALLBACK;
+	if (vma_anon_page_offset_at(vma, haddr).offset != 0)
+		return VM_FAULT_FALLBACK;
+
+	nr_owners = 1U << order;
+	nr_ptes = size >> mm_page_shift(mm);
+
+	vmf->pte = pte_offset_map_mm(mm, vmf->pmd, haddr);
+	if (!vmf->pte)
+		return 0;
+	empty = pte_range_none(vmf->pte, nr_ptes);
+	pte_unmap(vmf->pte);
+	vmf->pte = NULL;
+	if (!empty)
+		return VM_FAULT_FALLBACK;
+
+	gfp = vma_thp_gfp_mask(vma);
+	folio = vma_alloc_folio(gfp, order, vma, haddr);
+	if (!folio) {
+		count_mthp_stat(order, MTHP_STAT_ANON_FAULT_FALLBACK);
+		return VM_FAULT_FALLBACK;
+	}
+	if (mem_cgroup_charge(folio, mm, gfp)) {
+		count_mthp_stat(order, MTHP_STAT_ANON_FAULT_FALLBACK_CHARGE);
+		count_mthp_stat(order, MTHP_STAT_ANON_FAULT_FALLBACK);
+		folio_put(folio);
+		return VM_FAULT_FALLBACK;
+	}
+	if (order > 1 && folio_memcg_alloc_deferred(folio)) {
+		count_mthp_stat(order, MTHP_STAT_ANON_FAULT_FALLBACK);
+		folio_put(folio);
+		return VM_FAULT_FALLBACK;
+	}
+	folio_throttle_swaprate(folio, gfp);
+	if (user_alloc_needs_zeroing())
+		folio_zero_user(folio, vmf->address);
+	__folio_mark_uptodate(folio);
+
+	err = mm_subpage_alloc_large_owners(folio, mm_page_shift(mm),
+					    GFP_KERNEL, owners);
+	if (err) {
+		count_mthp_stat(order, MTHP_STAT_ANON_FAULT_FALLBACK);
+		folio_put(folio);
+		return VM_FAULT_FALLBACK;
+	}
+
+	vmf->pte = pte_offset_map_lock(mm, vmf->pmd, haddr, &vmf->ptl);
+	if (!vmf->pte) {
+		mm_subpage_free_large_owners(folio, owners, nr_owners);
+		folio_put(folio);
+		return 0;
+	}
+	if (!pte_range_none(vmf->pte, nr_ptes)) {
+		update_mmu_tlb_range(vma, haddr, vmf->pte, nr_ptes);
+		ret = VM_FAULT_FALLBACK;
+		goto unlock_abort;
+	}
+	ret = check_stable_address_space(mm);
+	if (ret)
+		goto unlock_abort;
+	if (userfaultfd_missing(vma)) {
+		pte_unmap_unlock(vmf->pte, vmf->ptl);
+		vmf->pte = NULL;
+		mm_subpage_free_large_owners(folio, owners, nr_owners);
+		folio_put(folio);
+		return handle_userfault(vmf, VM_UFFD_MISSING);
+	}
+
+	mm_subpage_add_new_anon_rmap_large(folio, owners, nr_owners, vma, haddr);
+	folio_add_lru_vma(folio, vma);
+	add_mm_counter(mm, MM_ANONPAGES, nr_ptes);
+	entry = phys_pte_mm(mm, PFN_PHYS(folio_pfn(folio)), vma->vm_page_prot);
+	entry = pte_sw_mkyoung(entry);
+	if (vma->vm_flags & VM_WRITE)
+		entry = pte_mkwrite(pte_mkdirty(entry), vma);
+	set_ptes(mm, haddr, vmf->pte, entry, nr_ptes);
+	update_mmu_cache_range(vmf, vma, haddr, vmf->pte, nr_ptes);
+	pte_unmap_unlock(vmf->pte, vmf->ptl);
+	vmf->pte = NULL;
+	count_mthp_stat(order, MTHP_STAT_ANON_FAULT_ALLOC);
+	return 0;
+
+unlock_abort:
+	pte_unmap_unlock(vmf->pte, vmf->ptl);
+	vmf->pte = NULL;
+	mm_subpage_free_large_owners(folio, owners, nr_owners);
+	folio_put(folio);
+	return ret;
+}
+#endif
+
 static vm_fault_t do_anonymous_subpage(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
@@ -6881,6 +7206,12 @@ static vm_fault_t do_anonymous_subpage(struct vm_fault *vmf)
 	vm_fault_t ret;
 	pte_t *first;
 	int err;
+
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+	ret = do_anonymous_subpage_large(vmf);
+	if (ret != VM_FAULT_FALLBACK)
+		return ret;
+#endif
 
 	/* One native linear index, clipped to the VMA and this PTE table. */
 	lower = max(vma->vm_start, vmf->address & pmd_mask_mm(mm));
@@ -8646,6 +8977,17 @@ retry_pud:
 	if (pud_trans_unstable(vmf.pud))
 		goto retry_pud;
 
+#ifdef CONFIG_MM_SUBPAGE_PMD
+	if (subpage_pmd_mm(mm) && pmd_none(*vmf.pmd) &&
+	    (flags & FAULT_FLAG_WRITE) && (vm_flags & VM_WRITE) &&
+	    vma_is_anonymous(vma) && !(vm_flags & (VM_SHARED | VM_DROPPABLE)) &&
+	    !userfaultfd_armed(vma) &&
+	    thp_vma_allowable_order(vma, vm_flags, TVA_PAGEFAULT, get_order(SZ_2M))) {
+		ret = do_anonymous_subpage_pmd(&vmf);
+		if (ret != VM_FAULT_FALLBACK)
+			return ret;
+	}
+#endif
 	if (pmd_none(*vmf.pmd) &&
 	    thp_vma_allowable_order(vma, vm_flags, TVA_PAGEFAULT, PMD_ORDER)) {
 		ret = create_huge_pmd(&vmf);
@@ -8668,6 +9010,17 @@ retry_pud:
 		return 0;
 	}
 	if (pmd_trans_huge(vmf.orig_pmd)) {
+#ifdef CONFIG_MM_SUBPAGE_PMD
+		if (subpage_pmd_mm(mm)) {
+			/* A racing writer can arrive after the first fault won. */
+			vmf.ptl = pmd_lock(mm, vmf.pmd);
+			vmf.orig_pmd = pmdp_get(vmf.pmd);
+			if (pmd_trans_huge(vmf.orig_pmd) && !pmd_young(vmf.orig_pmd))
+				set_pmd(vmf.pmd, pmd_mkyoung(vmf.orig_pmd));
+			spin_unlock(vmf.ptl);
+			return 0;
+		}
+#endif
 		if (pmd_protnone(vmf.orig_pmd) && vma_is_accessible(vma)) {
 			if (userfaultfd_huge_pmd_rwp(vma, vmf.orig_pmd))
 				return do_huge_pmd_uffd_rwp(&vmf);

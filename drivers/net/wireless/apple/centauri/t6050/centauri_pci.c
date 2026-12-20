@@ -20,9 +20,11 @@
 #include <linux/pm_runtime.h>
 #include <linux/reboot.h>
 #include <linux/sizes.h>
+#include <linux/soc/apple/sleep.h>
 #include <linux/suspend.h>
 #include <linux/unaligned.h>
 
+#include "../centauri_ftab.h"
 #include "centauri_t6050.h"
 
 /* Registry owns one reference, registrations and queued work own additional ones. */
@@ -51,6 +53,8 @@ struct centauri_t6050_rewake {
 	size_t arena_size;
 	bool beta_lease;
 	bool beta_fallback;
+	/* The host's reset of the last wake already went to an enumeration. */
+	bool host_reset_used;
 };
 
 static LIST_HEAD(cen_recovery_owners);
@@ -95,6 +99,13 @@ static struct centauri_t6050_rewake *centauri_t6050_owner_get(struct pci_dev *fn
 	INIT_DELAYED_WORK(&rw->fault_work, centauri_t6050_fault_worker);
 	rw->bridge = pci_dev_get(fn->bus->self);
 	rw->slot = PCI_SLOT(fn->devfn);
+	/*
+	 * A new owner (first probe, or a module reload in the middle of a
+	 * wake) cannot know whether this wake's host warm reset was already
+	 * used: take it as used, so the next recovery cycles the port. The
+	 * suspend-prepare notifier clears it for the first sleep it sees.
+	 */
+	rw->host_reset_used = true;
 	list_add_tail(&rw->node, &cen_recovery_owners);
 	kref_get(&rw->ref);
 	return rw;
@@ -315,6 +326,7 @@ static int centauri_t6050_rom_boot(struct centauri_t6050 *c)
 {
 	const struct firmware *fw;
 	struct device *dev = &c->pdev->dev;
+	const char *reason = NULL;
 	u32 stage;
 	int ret;
 
@@ -323,8 +335,18 @@ static int centauri_t6050_rom_boot(struct centauri_t6050 *c)
 	if (!c->link_ready || c->boot_attempted)
 		return -EBUSY;
 	stage = readl(c->bar + 0x8000);
-	if (stage != 0)
-		return -EBUSY;
+	if (stage != 0) {
+		/*
+		 * Past the ROM: an earlier binding's firmware (a module reload)
+		 * still runs. Only a warm reset gets the ROM back, so hand this to
+		 * the fault recovery as a failed boot.
+		 */
+		if (!c->warm_reset)
+			return -EBUSY;
+		dev_info(dev, "N1 not in its ROM (stage %#x); warm reset\n", stage);
+		c->boot_hw_failed = true;
+		return -EIO;
+	}
 
 	ret = request_firmware_direct(&fw, c->firmware_name, dev);
 	if (ret) {
@@ -335,9 +357,9 @@ static int centauri_t6050_rom_boot(struct centauri_t6050 *c)
 		ret = -ECANCELED;
 		goto release;
 	}
-	if (fw->size < 0x30 || fw->size > SZ_64M ||
-	    memcmp(fw->data + 0x20, "rkosftab", 8)) {
-		ret = -EINVAL;
+	ret = centauri_ftab_validate(fw->data, fw->size, true, &reason);
+	if (ret) {
+		dev_err(dev, "ROM boot: %s: %s\n", c->firmware_name, reason);
 		goto release;
 	}
 	c->firmware_size = PAGE_ALIGN(fw->size);
@@ -385,8 +407,11 @@ static int centauri_t6050_rom_boot(struct centauri_t6050 *c)
 
 	if (!ret && stage != 4)
 		ret = -EIO;
-	if (ret == -EIO || ret == -ETIMEDOUT)
+	if (ret == -EIO || ret == -ETIMEDOUT) {
+		dev_err(dev, "ROM firmware failed: response=%#x stage=%#x ret=%d\n",
+			c->image_response, stage, ret);
 		c->boot_hw_failed = true;
+	}
 	goto release;
 free_buffers:
 	centauri_t6050_free_boot(c);
@@ -488,11 +513,44 @@ static int centauri_t6050_cycle(struct centauri_t6050 *c)
 	return ret;
 }
 
+#define CENTAURI_T6050_ASPM_STATES \
+	(PCIE_LINK_STATE_L1 | PCIE_LINK_STATE_L1_1 | PCIE_LINK_STATE_L1_2 | \
+	 PCIE_LINK_STATE_L1_1_PCIPM | PCIE_LINK_STATE_L1_2_PCIPM)
+
+static void centauri_t6050_aspm_enable(struct centauri_t6050 *c)
+{
+	struct pci_dev *bridge = c->pdev->bus->self;
+	struct device_node *np = bridge ? pci_device_to_OF_node(bridge) : NULL;
+
+	if (!np || !of_property_read_bool(np, "supports-clkreq"))
+		return;
+	if (atomic_cmpxchg(&c->aspm_enabled, 0, 1))
+		return;
+	/*
+	 * Operational firmware is up and sibling functions have been rescanned:
+	 * release the host's ROM-personality ASPM hold and enable L1/L1SS across
+	 * all functions on the link.
+	 */
+	pci_enable_link_state(c->pdev, CENTAURI_T6050_ASPM_STATES);
+	pcie_aspm_sleep_restore(c->pdev, PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1);
+}
+
+static void centauri_t6050_aspm_disable(struct centauri_t6050 *c)
+{
+	int ret;
+
+	if (!atomic_xchg(&c->aspm_enabled, 0))
+		return;
+	ret = pcie_aspm_sleep_disable(c->pdev, PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1);
+	if (ret)
+		pci_warn(c->pdev, "failed to suppress ASPM: %d\n", ret);
+}
+
 static void centauri_t6050_boot_worker(struct work_struct *work)
 {
 	struct centauri_t6050 *c = container_of(to_delayed_work(work), struct centauri_t6050, boot_work);
 	struct pci_dev *beta = NULL;
-	bool retry = false, fault = false;
+	bool retry = false, fault = false, ready_aspm = false;
 	int ret;
 
 	mutex_lock(&c->boot_lock);
@@ -511,8 +569,10 @@ static void centauri_t6050_boot_worker(struct work_struct *work)
 			break;
 		case CEN_BOOT_IPC:
 			ret = centauri_t6050_start_ipc(c, &beta);
-			if (!ret)
+			if (!ret) {
 				c->boot_phase = CEN_BOOT_READY;
+				ready_aspm = true;
+			}
 			break;
 		default:
 			goto out;
@@ -536,6 +596,8 @@ out:
 	mutex_unlock(&c->boot_lock);
 	if (beta)
 		centauri_t6050_attach_beta(c, beta);
+	if (ready_aspm && !READ_ONCE(c->removing))
+		centauri_t6050_aspm_enable(c);
 	if (fault)
 		centauri_t6050_fault_report(c, "startup failed");
 	if (retry && !READ_ONCE(c->removing))
@@ -631,12 +693,28 @@ static int centauri_t6050_probe(struct pci_dev *pdev, const struct pci_device_id
 	return 0;
 }
 
+/*
+ * Deauthenticate while commands still pass: quiesce sets removing first.
+ * Best effort: do not wait for boot_lock, which a boot worker can hold for a
+ * 20 s ROM poll; on contention removal goes on without the deauth.
+ */
+static void centauri_t6050_leave(struct centauri_t6050 *c)
+{
+	if (!mutex_trylock(&c->boot_lock)) {
+		dev_info(&c->pdev->dev, "Wi-Fi leave: boot work busy, no deauth\n");
+		return;
+	}
+	centauri_t6050_wifi_leave(c);
+	mutex_unlock(&c->boot_lock);
+}
+
 static void centauri_t6050_remove(struct pci_dev *pdev)
 {
 	struct centauri_t6050 *c = pci_get_drvdata(pdev);
 	struct centauri_t6050_rewake *rw = c->recovery;
 	int ret;
 
+	centauri_t6050_leave(c);
 	ret = centauri_t6050_quiesce(c);
 	/* Independent ownership before devm c is destroyed, including failed fences. */
 	centauri_t6050_detach_ipc(c->ipc);
@@ -855,6 +933,7 @@ static int centauri_t6050_quiesce(struct centauri_t6050 *c)
 	/* Pairs with control_ready: no new consumer can attach. */
 	smp_store_release(&c->ready, false);
 	cancel_delayed_work_sync(&c->boot_work);
+	centauri_t6050_aspm_disable(c);
 	/* Never hold boot_lock over an HCI close or Bluetooth work cancellation. */
 	ret = centauri_t6050_beta_call(c->recovery, false);
 	mutex_lock(&c->boot_lock);
@@ -890,6 +969,7 @@ static int centauri_t6050_rewake_teardown(struct centauri_t6050_rewake *rw)
 {
 	struct pci_dev *fn = pci_get_slot(rw->bridge->subordinate, PCI_DEVFN(rw->slot, 0));
 	struct centauri_t6050 *c;
+	bool wifi_dead = false;
 	int ret = 0;
 
 	if (!fn)
@@ -921,6 +1001,7 @@ static int centauri_t6050_rewake_teardown(struct centauri_t6050_rewake *rw)
 			stalled = (c->boot_hw_failed && c->link_ready) ||
 				  centauri_t6050_wifi_stalled(c);
 		mutex_unlock(&c->boot_lock);
+		wifi_dead = stalled;
 		if (!stalled) {
 			ret = -ECANCELED;
 			goto out;
@@ -954,6 +1035,13 @@ static int centauri_t6050_rewake_teardown(struct centauri_t6050_rewake *rw)
 		}
 	}
 	mutex_unlock(&cen_recovery_lock);
+	/*
+	 * Quiesce unregisters Wi-Fi; tell the AP first, as remove does, so it
+	 * does not keep the old association. Skip it only when Wi-Fi's own
+	 * firmware is stopped: the leave would just wait out its timeouts.
+	 */
+	if (c && !wifi_dead)
+		centauri_t6050_leave(c);
 	if (c)
 		ret = centauri_t6050_quiesce(c);
 	/* F0 may have unbound already; the independent owner holds its resources. */
@@ -1014,7 +1102,7 @@ static void centauri_t6050_rewake_worker(struct work_struct *work)
 	ktime_t begin, start, up_at;
 	unsigned int sleep_flags;
 	u16 lnksta = 0, first = 0;
-	bool force_recycle, need_recycle, smc_locked = false, exiting;
+	bool force_recycle, reset_used, need_recycle, smc_locked = false, exiting;
 	int i, ret;
 
 	sleep_flags = lock_system_sleep();
@@ -1039,8 +1127,14 @@ static void centauri_t6050_rewake_worker(struct work_struct *work)
 		goto unlock;
 	mutex_lock(&cen_recovery_lock);
 	force_recycle = rw->force_recycle;
+	reset_used = rw->host_reset_used;
 	mutex_unlock(&cen_recovery_lock);
-	need_recycle = force_recycle || !apple_pcie_t6050_warm_reset_done(bridge);
+	/*
+	 * The host's flag stays set until the next suspend: once a new enumeration has run on
+	 * this wake's reset (or a port cycle since), a later recovery needs its own reset.
+	 */
+	need_recycle = force_recycle || reset_used ||
+		       !apple_pcie_t6050_warm_reset_done(bridge);
 	if (need_recycle) {
 		smc_locked = apple_pcie_t6050_recycle_lock(bridge);
 		if (!smc_locked) {
@@ -1066,6 +1160,7 @@ static void centauri_t6050_rewake_worker(struct work_struct *work)
 	rw->teardown_active = false;
 	rw->force_recycle = false;
 	rw->fault_only = false;
+	rw->host_reset_used = true;
 	mutex_unlock(&cen_recovery_lock);
 	/*
 	 * The host resets the N1 in its noirq resume, while the port is still down. A reset given
@@ -1190,6 +1285,8 @@ void centauri_t6050_fault_report(struct centauri_t6050 *c, const char *why)
 	struct centauri_t6050_rewake *rw = c ? c->recovery : NULL;
 	bool queued;
 
+	if (c)
+		centauri_t6050_aspm_disable(c);
 	if (!rw || !c->warm_reset || READ_ONCE(c->removing))
 		return;
 	guard(mutex)(&cen_recovery_lock);
@@ -1392,6 +1489,39 @@ static void centauri_t6050_complete(struct device *dev)
 		apple_centauri_sleep_recovery_needed(c->pdev, error);
 }
 
+static int centauri_t6050_alpha_set_irq_wake(struct centauri_t6050 *c, bool enable)
+{
+	struct pci_dev *fn1 = c->alpha_irqs.pdev;
+	unsigned int i, armed = 0;
+	int ret;
+
+	if (!fn1 || !c->alpha_irqs.count)
+		return enable ? -ENODEV : 0;
+	if (enable) {
+		if (c->alpha_irq_wake)
+			return 0;
+		for (i = 0; i < c->alpha_irqs.count; i++)
+			synchronize_irq(pci_irq_vector(fn1, i));
+		for (i = 0; i < c->alpha_irqs.count; i++) {
+			ret = enable_irq_wake(pci_irq_vector(fn1, i));
+			if (ret) {
+				while (armed--)
+					disable_irq_wake(pci_irq_vector(fn1, armed));
+				return ret;
+			}
+			armed++;
+		}
+		WRITE_ONCE(c->alpha_irq_wake, true);
+		return 0;
+	}
+	if (!READ_ONCE(c->alpha_irq_wake))
+		return 0;
+	WRITE_ONCE(c->alpha_irq_wake, false);
+	for (i = 0; i < c->alpha_irqs.count; i++)
+		disable_irq_wake(pci_irq_vector(fn1, i));
+	return 0;
+}
+
 static int centauri_t6050_suspend(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
@@ -1403,7 +1533,18 @@ static int centauri_t6050_suspend(struct device *dev)
 	if (!apple_centauri_sleep_reboot(pdev)) {
 		switch (READ_ONCE(c->boot_phase)) {
 		case CEN_BOOT_READY:
-			return pci_save_state(pdev);
+			if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+			    device_may_wakeup(dev) &&
+			    centauri_t6050_wifi_wowlan_armed(c)) {
+				ret = centauri_t6050_alpha_set_irq_wake(c, true);
+				if (ret)
+					return ret;
+				device_set_awake_path(dev);
+			}
+			ret = pci_save_state(pdev);
+			if (ret)
+				centauri_t6050_alpha_set_irq_wake(c, false);
+			return ret;
 		case CEN_BOOT_FAILED:
 		case CEN_BOOT_STOPPED:
 			/*
@@ -1483,6 +1624,7 @@ static int centauri_t6050_suspend(struct device *dev)
 			centauri_t6050_save_memswap(pdev, c->saved_memswap[0]);
 			centauri_t6050_save_memswap(fn1, c->saved_memswap[1]);
 			apple_pcie_t6050_sleep_keep_alive(pdev->bus->self);
+			apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, true);
 			c->keep_alive_pme = true;
 			c->firmware_kept = true;
 			dev_dbg(dev, "N1 kept alive for firmware sleep\n");
@@ -1523,7 +1665,8 @@ static int centauri_t6050_suspend(struct device *dev)
 	ret = centauri_t6050_smc_writes(pdev->bus->self, "apple,endpoint-sleep-smc-writes");
 	if (ret)
 		goto recover;
-	apple_pcie_t6050_sleep_reset(pdev->bus->self);
+	/* Only Control survives in ROM until the rewake worker rescans. */
+	apple_pcie_t6050_sleep_reset(pdev, BIT(1) | BIT(2));
 	ret = pci_save_state(pdev);
 	if (!ret)
 		return 0;
@@ -1598,6 +1741,7 @@ static int centauri_t6050_resume(struct device *dev)
 
 		c->firmware_kept = false;
 		c->control_sleep_sent = false;
+		apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, false);
 		pci_read_config_dword(pdev, PCI_VENDOR_ID, &id0);
 		if (fn1)
 			pci_read_config_dword(fn1, PCI_VENDOR_ID, &id1);
@@ -1617,12 +1761,23 @@ static int centauri_t6050_resume(struct device *dev)
 			ret, id0, id1,
 			id0 == c->saved_pci_id[0] ? readl(c->bar + 0x8000) : ~0U,
 			id0 == c->saved_pci_id[0] ? readl(c->bar + 0x8050) : ~0U);
+		centauri_t6050_aspm_disable(c);
 		apple_centauri_sleep_recovery_needed(pdev, ret);
 		return 0;
 	}
 
-	if (!c->firmware_sleep)
+	if (!c->firmware_sleep) {
+		centauri_t6050_alpha_set_irq_wake(c, false);
+		/*
+		 * Across s2idle Alpha stays running while suspend_device_irqs()
+		 * disables its MSI vectors. Kick NAPI and the link worker on
+		 * wake so completions whose interrupts fired while masked are
+		 * drained promptly.
+		 */
+		if (READ_ONCE(c->boot_phase) == CEN_BOOT_READY && c->wifi)
+			centauri_t6050_wifi_s2idle_resume(c);
 		return 0;
+	}
 	ret = centauri_t6050_smc_writes(pdev->bus->self, "apple,endpoint-wake-smc-writes");
 	if (ret)
 		dev_warn(dev, "N1 after the sleep: SMC writes: %d\n", ret);
@@ -1638,8 +1793,10 @@ static void centauri_t6050_shutdown(struct pci_dev *pdev)
 	mutex_lock(&cen_recovery_lock);
 	cen_exiting = true;
 	mutex_unlock(&cen_recovery_lock);
-	if (c)
+	if (c) {
+		centauri_t6050_leave(c);
 		centauri_t6050_quiesce(c);
+	}
 }
 
 static void centauri_t6050_stop_recovery(void)
@@ -1677,6 +1834,26 @@ static int centauri_t6050_reboot_notify(struct notifier_block *nb,
 
 static struct notifier_block cen_reboot_nb = {
 	.notifier_call = centauri_t6050_reboot_notify,
+};
+
+/* The host clears its warm-reset flag here too; the next wake's reset is unused. */
+static int centauri_t6050_pm_notify(struct notifier_block *nb,
+				    unsigned long action, void *data)
+{
+	struct centauri_t6050_rewake *rw;
+
+	if (action != PM_SUSPEND_PREPARE)
+		return NOTIFY_DONE;
+	guard(mutex)(&cen_recovery_lock);
+	list_for_each_entry(rw, &cen_recovery_owners, node)
+		rw->host_reset_used = false;
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block cen_pm_nb = {
+	.notifier_call = centauri_t6050_pm_notify,
+	/* Let the PCIe host invalidate its previous warm reset first. */
+	.priority = -1,
 };
 
 static const struct dev_pm_ops centauri_t6050_pm_ops = {
@@ -1720,8 +1897,15 @@ static int __init centauri_t6050_init(void)
 		destroy_workqueue(cen_rewake_wq);
 		return ret;
 	}
+	ret = register_pm_notifier(&cen_pm_nb);
+	if (ret) {
+		unregister_reboot_notifier(&cen_reboot_nb);
+		destroy_workqueue(cen_rewake_wq);
+		return ret;
+	}
 	ret = pci_register_driver(&centauri_t6050_driver);
 	if (ret) {
+		unregister_pm_notifier(&cen_pm_nb);
 		unregister_reboot_notifier(&cen_reboot_nb);
 		destroy_workqueue(cen_rewake_wq);
 	}
@@ -1733,6 +1917,7 @@ static void __exit centauri_t6050_exit(void)
 {
 	struct centauri_t6050_rewake *rw, *next;
 
+	unregister_pm_notifier(&cen_pm_nb);
 	unregister_reboot_notifier(&cen_reboot_nb);
 	/* Drain before unregister: no worker can race callback data destruction. */
 	centauri_t6050_stop_recovery();

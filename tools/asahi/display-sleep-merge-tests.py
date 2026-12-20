@@ -50,19 +50,22 @@ common = '#include <assert.h>\n#include <stdbool.h>\n#include <stdint.h>\n#inclu
 dcp = (A / 'dcp.c').read_text()
 prefix = dcp[dcp.index('static int dcp_platform_prepare('):]
 prefix = prefix[:prefix.index('\t/*\n\t * J713:')]
+assert prefix.count('dcp_v27_dpms_prepare(dcp, deep_v27 || early)') == 1
 v27 = re.search(r'\tif \((?:deep_v27|pm_suspend_via_firmware\(\) && dcp_v27_sleep_selected\(dcp\))\) \{.*?\n\t\}', prefix, re.S)[0]
 native = re.search(r'\tif \(dcp_is_ext26\(dcp\)\) \{.*?\n\t\}', prefix, re.S)[0]
 assert prefix.index(v27) < prefix.index(native)
 pre = common + r'''
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
-struct apple_dcp { bool v27, native26, crashed, sleep_cold_stopped, ext26_blocked, ext26_pm_preparing, ext26_pm_work_off; int ext26_blank_work; struct dcp_ext272 *ext272; };
+struct apple_dcp { bool v27, early, native26, crashed, sleep_cold_stopped, ext26_blocked, ext26_pm_preparing, ext26_pm_work_off; int ext26_blank_work; struct dcp_ext272 *ext272; };
 struct device { struct apple_dcp *d; };
 static int invalidations, cancellations, disables; static bool firmware;
 static void *dev_get_drvdata(struct device *v) { return v->d; }
 static bool pm_suspend_via_firmware(void) { return firmware; }
 static bool dcp_v27_sleep_selected(struct apple_dcp *d) { return d->v27; }
-static int dcp_v27_dpms_prepare(struct apple_dcp *d, bool deep) { (void)d; (void)deep; return 0; }
+static bool dcp_v27_early_selected(struct apple_dcp *d) { return d->early; }
+static int dpms_prepares, dpms_deep; /* calls, last deep argument */
+static int dcp_v27_dpms_prepare(struct apple_dcp *d, bool deep) { (void)d; dpms_prepares++; dpms_deep = deep; return 0; }
 static void dcp_v27_sleep_invalidate(struct apple_dcp *d) { invalidations++; }
 static bool dcp_is_ext26(struct apple_dcp *d) { return d->native26; }
 static void cancel_work_sync(int *w) { cancellations++; }
@@ -76,13 +79,103 @@ int main(void) {
  d.crashed=false; assert(dcp_platform_prepare(&dev)==0 && cancellations==1 && disables==1 && d.ext26_pm_work_off);
  d.native26=false; d.v27=true; firmware=false; assert(dcp_platform_prepare(&dev)==42 && invalidations==1);
  d.sleep_cold_stopped=true; firmware=true; assert(dcp_platform_prepare(&dev)==0 && invalidations==1 && cancellations==1);
+ /* The early firmware stop also powers the panel back up: DPMS prepare sees a deep sleep, no late invalidation. */
+ d.sleep_cold_stopped=false; d.v27=false; d.early=true; firmware=true; int n=dpms_prepares;
+ assert(dcp_platform_prepare(&dev)==42 && dpms_prepares==n+1 && dpms_deep && invalidations==1);
+ firmware=false; assert(dcp_platform_prepare(&dev)==42 && dpms_prepares==n+2 && !dpms_deep && invalidations==1);
+ d.early=false; firmware=true; assert(dcp_platform_prepare(&dev)==42 && dpms_prepares==n+3 && !dpms_deep);
+ d.v27=true; assert(dcp_platform_prepare(&dev)==0 && dpms_prepares==n+4 && dpms_deep && invalidations==2);
 }
 '''
 for label, body, negative in [('prepare', prefix, False),
                               ('prepare-drop-v27', prefix.replace(v27, ''), True),
                               ('prepare-drop-native', prefix.replace(native, ''), True),
-                              ('prepare-reverse-order', prefix.replace(v27, '').replace(native, native + '\n' + v27), True)]:
+                              ('prepare-reverse-order', prefix.replace(v27, '').replace(native, native + '\n' + v27), True),
+                              ('prepare-late-only-dpms', prefix.replace('dcp_v27_dpms_prepare(dcp, deep_v27 || early)', 'dcp_v27_dpms_prepare(dcp, deep_v27)'), True)]:
     run(label, pre + body + '\nreturn 42;\n}\n' + tests, negative)
+
+sleep = (A / 'dcp-v27-sleep.inc').read_text()
+endpoints = re.search(r'static const u8 v27_sleep_endpoints\[\] = \{.*?\};\n', sleep, re.S)[0]
+check = function(sleep, 'dcp_v27_sleep_endpoints_check')
+opener = function(sleep, 'dcp_v27_sleep_endpoints_open')
+preflight = '\tret = dcp_v27_sleep_endpoints_check(dcp);\n\tif (ret)\n\t\treturn ret;\n'
+tracked = '\t\tep = READ_ONCE(dcp->sleep_v27_ep[id - 0x20]);\n\t\tif (ep)\n\t\t\tcontinue;\n'
+assert opener.count(preflight) == 1 and opener.count(tracked) == 1
+# The order reviewed at 7987e8f8: each endpoint checked in the loop that starts the ones before it.
+in_loop = opener.replace(preflight, '').replace(tracked, '\t\tif (!apple_rtkit_has_endpoint(dcp->rtk, id))\n\t\t\treturn -ENODEV;\n' + tracked +
+                                                '\t\tif (!IS_ERR_OR_NULL(dcp_afkep(dcp, id)))\n\t\t\treturn -EPROTO;\n')
+pre = common + r'''
+typedef uint8_t u8;
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
+#define ARRAY_SIZE(a) ((int)(sizeof(a)/sizeof((a)[0])))
+#define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
+#define PTR_ERR(p) ((long)(intptr_t)(p))
+#define IS_ERR_OR_NULL(p) (!(p) || IS_ERR(p))
+#define WQ_UNBOUND 0
+#define AV_AUDIO_ENDPOINT_DESKTOP 0x2b
+#define read_poll_timeout(op,val,cond,sleep_us,timeout_us,before,...) ({ (val) = op(__VA_ARGS__); (cond) ? 0 : -ETIMEDOUT; })
+struct apple_epic_service_ops { const char *name; };
+struct apple_dcp_afkep { u8 endpoint; bool match_epic_name, inline_v2, v27_closed_teardown, sleep_poisoned, sleep_closed; };
+struct apple_rtkit { bool present[0x20]; };
+struct dcp_v27_sleep { void *ext_wq; bool ext_wq_owned; };
+struct apple_dcp { struct apple_rtkit *rtk; struct dcp_v27_sleep *sleep_v27; void *dev;
+                   struct apple_dcp_afkep *sleep_v27_ep[0x20], *running[0x20]; };
+static const struct apple_epic_service_ops dcp_v27_ext_services[1], dcp_v27_ext_av_services[1];
+static bool t6050_ext_services;
+static struct apple_dcp_afkep pool[64]; static int inits, starts, controls; static u8 started[64];
+static bool dcp_v27_external(struct apple_dcp *d) { return false; }
+static bool apple_rtkit_has_endpoint(struct apple_rtkit *r, u8 id) { return r->present[id - 0x20]; }
+/* As the driver's: the sleep's own endpoint if tracked, else a ring something else runs. */
+static struct apple_dcp_afkep *dcp_afkep(struct apple_dcp *d, u8 id) { return d->sleep_v27_ep[id - 0x20] ?: d->running[id - 0x20]; }
+static void *alloc_workqueue(const char *n, int f, int m) { return NULL; }
+static int devm_add_action(void *dev, void (*fn)(void *), void *data) { return 0; }
+static void dcp_v27_ext_wq_destroy(void *data) {}
+static struct apple_dcp_afkep *afk_init(struct apple_dcp *d, u8 id, const struct apple_epic_service_ops *ops) {
+ struct apple_dcp_afkep *ep=&pool[inits]; assert(inits < 64); started[inits++]=id; ep->endpoint=id; d->sleep_v27_ep[id - 0x20]=ep; return ep;
+}
+static int afk_start(struct apple_dcp_afkep *ep) { starts++; return 0; }
+static int afk_v27_sleep_check(struct apple_dcp_afkep *ep) { return 0; }
+static int afk_v27_sleep_control(struct apple_dcp_afkep *ep, bool open) { assert(open); controls++; return 0; }
+''' + endpoints
+tests = r'''
+static void reset(struct apple_dcp *d) {
+ inits=starts=controls=0; memset(pool,0,sizeof(pool)); memset(d->sleep_v27_ep,0,sizeof(d->sleep_v27_ep)); memset(d->running,0,sizeof(d->running));
+ for (int i=0;i<ARRAY_SIZE(v27_sleep_endpoints);i++) d->rtk->present[v27_sleep_endpoints[i]-0x20]=true;
+}
+static void untouched(struct apple_dcp *d) {
+ assert(inits==0 && starts==0 && controls==0);
+ for (int i=0;i<0x20;i++) assert(!d->sleep_v27_ep[i]);
+}
+int main(void) {
+ struct apple_rtkit rtk={0}; struct dcp_v27_sleep s={0}; struct apple_dcp d={.rtk=&rtk,.sleep_v27=&s};
+ struct apple_dcp_afkep foreign={.endpoint=0x2b}, kept={.endpoint=0x28};
+ int n=ARRAY_SIZE(v27_sleep_endpoints);
+ /* 0x20 would start first; 0x2b, later in the set, runs a ring the sleep does not track. */
+ reset(&d); d.running[0x2b-0x20]=&foreign;
+ assert(dcp_v27_sleep_endpoints_open(&d)==-EPROTO); untouched(&d); assert(!foreign.sleep_poisoned);
+ /* The same with the conflict on the set's last endpoint. */
+ reset(&d); d.running[v27_sleep_endpoints[n-1]-0x20]=&foreign;
+ assert(dcp_v27_sleep_endpoints_open(&d)==-EPROTO); untouched(&d);
+ /* The set's last endpoint missing: refused before the first start too. */
+ reset(&d); rtk.present[v27_sleep_endpoints[n-1]-0x20]=false;
+ assert(dcp_v27_sleep_endpoints_open(&d)==-ENODEV); untouched(&d);
+ /* An endpoint the sleep already tracks is kept, not refused; the rest start in order. */
+ reset(&d); d.sleep_v27_ep[0x28-0x20]=&kept;
+ assert(dcp_v27_sleep_endpoints_open(&d)==0 && inits==n-1 && starts==n-1 && controls==n-1 && !kept.sleep_poisoned);
+ for (int i=0,j=0;i<n;i++) if (v27_sleep_endpoints[i]!=0x28) assert(started[j++]==v27_sleep_endpoints[i]);
+ /* Nothing running: every endpoint starts once; a second open finds them all tracked. */
+ reset(&d); assert(dcp_v27_sleep_endpoints_open(&d)==0 && inits==n && starts==n && controls==n);
+ assert(dcp_v27_sleep_endpoints_open(&d)==0 && inits==n && starts==n);
+}
+'''
+for label, c, o, negative in [('endpoints', check, opener, False),
+                              ('endpoints-check-in-loop', check, in_loop, True),
+                              ('endpoints-drop-preflight', check, opener.replace(preflight, ''), True),
+                              ('endpoints-drop-running', check.replace('\t\tif (!IS_ERR_OR_NULL(dcp_afkep(dcp, id)))\n\t\t\treturn -EPROTO;\n', ''), opener, True),
+                              ('endpoints-refuse-tracked', check.replace('\t\tif (READ_ONCE(dcp->sleep_v27_ep[id - 0x20]))\n\t\t\tcontinue;\n', ''), opener, True)]:
+    assert negative == (c + o != check + opener)
+    run(label, pre + c + o + tests, negative)
 
 iomfb = (A / 'iomfb.c').read_text()
 start = iomfb.index('\tif (out_len && dcp->push_out_prefill)')
@@ -190,6 +283,7 @@ pre = common + r'''
 #define DCP_FW_NAME(n) n
 #define DCP_IOMFB_METHODS_H17P_EXTERNAL 2
 #define dev_info(...) ((void)0)
+#define dev_dbg(...) ((void)0)
 static bool DCP_INHERIT_BOOT_MODE;
 struct apple_dcp { bool native26; struct { int iomfb_method_profile; } hw; };
 struct cookie { int refcount; };
@@ -227,5 +321,32 @@ for label, body, version, negative in [('mode26', mode, 26, False), ('mode27', m
     code = pre + 'static int evaluate(struct apple_dcp *dcp,bool keep_mode,struct cookie *cookie) { int ret;\n' + body + '{ modesets++; }\nreturn 0;\n}\n' + tests
     run(label, code, negative, extra=(f'-DDCP_FW_VER={version}',))
 
-assert len(results) == 17
-print('PASS: 17 compiled merge-boundary runs, including runtime controls', flush=True)
+# Early restart and refused-stop recovery: a panel that was soft-off before sleep keeps no mode and gets no replayed frame.
+keeps = re.findall(r'\tWRITE_ONCE\(dcp->v27_keep_mode, !READ_ONCE\(dcp->v27_dpms_was_soft_off\)\);\n(?:[^\n]*\n){1,3}?\t\tiomfb_v27_wake_present\(dcp\);\n', sleep)
+assert len(keeps) == 2 and all('reopen(dcp, e);' in k for k in keeps)
+soft_off = '!READ_ONCE(dcp->v27_dpms_was_soft_off)'
+pre = common + r"""
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
+struct apple_dcp { bool v27_keep_mode, v27_dpms_was_soft_off, s2r_fw_down, pipe_enabled_h17p; };
+static int reopens, presents;
+static void dcp_v27_early_reopen(struct apple_dcp *d, void *e) { reopens++; }
+static void iomfb_v27_wake_present(struct apple_dcp *d) { presents++; }
+"""
+tests = r"""
+int main(void) {
+ struct apple_dcp d={.v27_dpms_was_soft_off=true,.pipe_enabled_h17p=true};
+ evaluate(&d,0); assert(!d.v27_keep_mode && reopens==1 && presents==0);
+ d.v27_dpms_was_soft_off=false; evaluate(&d,0); assert(d.v27_keep_mode && reopens==2 && presents==1);
+ d.pipe_enabled_h17p=false; evaluate(&d,0); assert(d.v27_keep_mode && reopens==3 && presents==1);
+}
+"""
+for i, keep in enumerate(keeps):
+    assert keep.count(soft_off) == 1
+    for label, body, negative in [(f'restart-keep-{i}', keep, False),
+                                  (f'restart-keep-{i}-always', keep.replace(soft_off, 'true'), True)]:
+        run(label, pre + 'static void evaluate(struct apple_dcp *dcp, void *e) {\n' + body + '}\n' + tests, negative,
+            extra=('-Wno-unused-label',))
+
+assert len(results) == 27
+print('PASS: 27 compiled merge-boundary runs, including runtime controls', flush=True)

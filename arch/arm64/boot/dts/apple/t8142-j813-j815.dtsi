@@ -13,6 +13,7 @@
 	aliases {
 		mtp = &mtp;
 		keyboard = &keyboard;
+		sio = &sio;
 	};
 
 	/* State 1 is 300 MHz; firmware SRAM OPP tables begin at state 2. */
@@ -167,7 +168,7 @@
 			opp-microwatt = <3841000>;
 		};
 
-		opp-4176000000 {
+		pcluster_opp_4176: opp-4176000000 {
 			opp-hz = /bits/ 64 <4176000000>;
 			opp-level = <14>;
 			opp-microwatt = <4520000>;
@@ -206,6 +207,23 @@
 };
 
 &{/soc} {
+	cpu_energy: power-monitor@210059000 {
+		compatible = "apple,t8142-acc-energy", "apple,acc-energy";
+		reg = <0x2 0x10059000 0x0 0x10>,
+		      <0x2 0x10159000 0x0 0x10>,
+		      <0x2 0x10259000 0x0 0x10>,
+		      <0x2 0x10359000 0x0 0x10>,
+		      <0x2 0x10459000 0x0 0x10>,
+		      <0x2 0x10559000 0x0 0x10>,
+		      <0x2 0x10e48000 0x0 0x10>,
+		      <0x2 0x11059000 0x0 0x10>,
+		      <0x2 0x11159000 0x0 0x10>,
+		      <0x2 0x11259000 0x0 0x10>,
+		      <0x2 0x11359000 0x0 0x10>,
+		      <0x2 0x11e48000 0x0 0x10>;
+		apple,picojoules-per-tick = <25>;
+	};
+
 	cpufreq_e: performance-controller@210e20000 {
 		compatible = "apple,t8142-cluster-cpufreq";
 		reg = <0x2 0x10e20000 0 0x1000>;
@@ -244,6 +262,22 @@
 			compatible = "apple,t8142-clpc";
 			reg = <1>;
 			/*
+			 * The low-power profile holds PPSM, the SoC power the
+			 * SMC measures, at the boot loader's apple,low-power-mw.
+			 * PPSM updates once a second and stays live under Linux;
+			 * the SMC's package power keys (PZC0, PZC1) read 0 here.
+			 * A GPU load takes the limit on the GPU's budget first.
+			 */
+			apple,smc = <&smc>;
+			apple,power-key-id = "PPSM";
+			apple,low-power-gpu-cap;
+			/* Tell the SMC when the low-power platform profile is on. */
+			apple,low-power-smc-notice;
+			apple,low-power-capacity-ceiling;
+			apple,energy-monitor = <&cpu_energy>;
+			/* The ANE engine clock follows the P cluster's frequency */
+			apple,ane-cpu-opp = <&pcluster_opp_4176>;
+			/*
 			 * T8142 GPU busy-share memory-state ladder (shared by
 			 * J813/J815 M5 MacBook Air): DCS 1, 2, 5, 7 and fabric
 			 * 0, 0, 1, 4 at 160, 500 and 800 permille. The top
@@ -273,6 +307,11 @@
 		reg = <3 0x8c600000 0 0x4000>, <3 0x8de00000 0 0x120000>;
 		reg-names = "smc", "sram";
 		mboxes = <&smc_mbox>;
+		/*
+		 * Told of a deep sleep after the other coprocessors stopped: ANS
+		 * fails its IDLE handshake when the SMC hears first.
+		 */
+		apple,sleep-late-notice;
 
 		smc_hwmon: hwmon {
 			compatible = "apple,smc-hwmon";
@@ -282,6 +321,13 @@
 			compatible = "apple,smc-gpio";
 			gpio-controller;
 			#gpio-cells = <2>;
+		};
+
+		smc_gpio_low: gpio-low {
+			compatible = "apple,smc-low-gpio";
+			gpio-controller;
+			#gpio-cells = <2>;
+			apple,output-templates = <0xe 0x00800000>;
 		};
 	};
 
@@ -354,70 +400,17 @@
 			 * stays firmware-driven and there is no Force Touch stage.
 			 */
 			actuator { };
+
+			/* Trackpad accelerometer (MTP interface 5 "tp-accel"). */
+			tp-accel { };
 		};
 	};
 };
 
-#include "t8142-j813-psci-idle.dtsi"
-#include "t8142-j813-nvme.dtsi"
+#include "t8142-nvme.dtsi"
 #include "t8142-j813-power.dtsi"
 
-/*
- * CPU topology: DT cpu0-5 are the E cores (cluster 0), cpu6-9 (MPIDR
- * 0x10100-0x10103) the P cores (cluster 1). The scheduler then knows the
- * two clusters are asymmetric (SD_ASYM_CPUCAPACITY) and places heavy tasks
- * on the P cores. Linux boots on a P core, so logical cpu0 and 7-9 are P.
- * capacity-dmips-mhz (per MHz, scaled by each cluster's top OPP): E 671 /
- * P 1024, measured on J815 (boot 0f4c4bbd, pinned integer loop at the top
- * OPP of each cluster, best of 3: E 0.1045 / P 0.1597 per MHz). The T8132
- * (M4) ratio this replaces, 754, overstated the E cores by 12%; E capacity
- * at 2964 MHz is now ~445 of 1024 (4464 MHz P).
- */
-&{/cpus} {
-	cpu-map {
-		cluster0 {
-			core0 { cpu = <&cpu0>; };
-			core1 { cpu = <&cpu1>; };
-			core2 { cpu = <&cpu2>; };
-			core3 { cpu = <&cpu3>; };
-			core4 { cpu = <&cpu4>; };
-			core5 { cpu = <&cpu5>; };
-		};
-
-		cluster1 {
-			core0 { cpu = <&cpu6>; };
-			core1 { cpu = <&cpu7>; };
-			core2 { cpu = <&cpu8>; };
-			core3 { cpu = <&cpu9>; };
-		};
-	};
-};
-
-&cpu0 { capacity-dmips-mhz = <671>; };
-&cpu1 { capacity-dmips-mhz = <671>; };
-&cpu2 { capacity-dmips-mhz = <671>; };
-&cpu3 { capacity-dmips-mhz = <671>; };
-&cpu4 { capacity-dmips-mhz = <671>; };
-&cpu5 { capacity-dmips-mhz = <671>; };
-&cpu6 { capacity-dmips-mhz = <1024>; };
-&cpu7 { capacity-dmips-mhz = <1024>; };
-&cpu8 { capacity-dmips-mhz = <1024>; };
-&cpu9 { capacity-dmips-mhz = <1024>; };
-
 &{/soc} {
-	/*
-	 * The CPU clusters' power-gate enables, in /arm-io/pmgr reg[34]: E at
-	 * +0x0 and P at +0x60, the offsets T8132 has and the two words
-	 * AppleT8142PMGR's restoreHW sets. iBoot leaves P's clear, and the
-	 * boot core (P core 0) then never powers down in WFI. The PMGR is the
-	 * SoC's, so J815 has the same words.
-	 */
-	cluster_pwrgate: power-gate@380724000 {
-		compatible = "apple,t8142-cluster-pwrgate", "apple,cluster-pwrgate";
-		reg = <0x3 0x80724000 0x0 0x4>,
-		      <0x3 0x80724060 0x0 0x4>;
-	};
-
 	/*
 	 * The internal display's power words for a DCP firmware stop (DPMS off):
 	 * /arm-io/pmgr reg[34] (pwrgate: DISP_CPU's retention words 0x11cc and
@@ -445,22 +438,120 @@
 	apple,ps-wr-dis-bit = <6>;
 };
 
+&ps_uart_p {
+	status = "okay";
+};
+
+&ps_sio_cpu {
+	/*
+	 * The SIO firmware brings up its native SPI and UART DMA shims when it
+	 * takes its shim table, so their parent states must be on while it
+	 * runs. Sleep reads the SIO's run bit at commit, so it stays on until
+	 * then.
+	 */
+	power-domains = <&ps_sio>, <&ps_spi_p>, <&ps_uart_p>;
+	apple,always-on;
+	status = "okay";
+};
+
+&sio_mbox {
+	status = "okay";
+};
+
 /*
- * SIO AES engine, software keys only. It registers below the CPU's aes-ce, so
- * it is used only when asked for by driver name.
+ * ADT /arm-io/aon-ptd ptd_data_table: the battery record ("IFtb", layout 1,
+ * slots 0x56-0x59) and package thermal power budget ("2PCR" / RCP2, layout 1,
+ * slot 0xa8). Only its peek aperture is read.
  */
-&ps_sio {
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0x56 4>;
+	apple,power-budget-record = <0x32504352 1 0xa8 1>;
 	status = "okay";
 };
 
-&ps_aes {
-	status = "okay";
+&pmp_report {
+	/*
+	 * AVE is soc-device record 18 (0x12), DVFS ordinal 8 -> SOC-DEV-DVFS
+	 * entry 0x3f (0x37 + 8). Its performance request votes the SOC rail
+	 * through the PMP's static PMC voter agent while encoding.
+	 */
+	pmp_report_ave: report@12 {
+		compatible = "apple,t8142-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x12>;
+		label = "pmp-ave";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_venc_sys>;
+		apple,dvfs = <0x3f 2>;
+	};
+
+	/*
+	 * MSR (scaler0) is soc-device record 20 (0x14), DVFS ordinal 10 ->
+	 * SOC-DEV-DVFS entry 0x41 (0x37 + 10). Its performance request votes
+	 * the SOC rail through the PMP's static PMC voter agent while scaling.
+	 */
+	pmp_report_msr: report@14 {
+		compatible = "apple,t8142-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x14>;
+		label = "pmp-msr";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_msr>;
+		apple,dvfs = <0x41 2>;
+	};
+
+	/*
+	 * Both JPEG engines share soc-device record 21 (0x15), DVFS ordinal 11
+	 * -> SOC-DEV-DVFS entry 0x42 (0x37 + 11).
+	 */
+	pmp_report_jpg: report@15 {
+		compatible = "apple,t8142-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x15>;
+		label = "pmp-jpg";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_jpg>;
+		apple,dvfs = <0x42 2>;
+	};
+
+	/*
+	 * ProRes (SCODEC) is soc-device record 22 (0x16), DVFS ordinal 12 ->
+	 * SOC-DEV-DVFS entry 0x43 (0x37 + 12).
+	 */
+	pmp_report_prores: report@16 {
+		compatible = "apple,t8142-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x16>;
+		label = "pmp-prores";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_scodec>;
+		apple,dvfs = <0x43 2>;
+	};
 };
 
-&sio_dart {
-	status = "okay";
+&ave {
+	power-domains = <&ps_venc_dma>, <&ps_venc_pipe4>,
+			<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>,
+			<&pmp_report_ave>;
+	power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
 };
 
-&aes {
-	status = "okay";
+&scaler0 {
+	power-domains = <&ps_msr>, <&ps_msr_ase_core>, <&pmp_report_msr>;
+	power-domain-names = "msr", "ase", "perf";
+};
+
+&jpeg0 {
+	power-domains = <&ps_jpg>, <&pmp_report_jpg>;
+	power-domain-names = "core", "perf";
+};
+
+&jpeg1 {
+	power-domains = <&ps_jpg>, <&pmp_report_jpg>;
+	power-domain-names = "core", "perf";
+};
+
+&apr {
+	power-domains = <&ps_scodec>, <&pmp_report_prores>;
+	power-domain-names = "core", "perf";
 };

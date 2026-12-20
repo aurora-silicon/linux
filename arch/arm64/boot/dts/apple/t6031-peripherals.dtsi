@@ -101,6 +101,7 @@
 		compatible = "apple,t6031-dart-smmu", "apple,dart-smmu";
 		reg = <0x2 0x85020000 0x0 0x4000>;
 		power-domains = <&ps_venc0_sys>;
+		status = "disabled";
 	};
 
 	dart_ave03: filter@285044000 {
@@ -132,6 +133,7 @@
 		compatible = "apple,t6031-dart-smmu", "apple,dart-smmu";
 		reg = <0x3 0xc5020000 0x0 0x4000>;
 		power-domains = <&ps_venc1_sys>;
+		status = "disabled";
 	};
 
 	dart_ave13: filter@3c5044000 {
@@ -148,12 +150,14 @@
 		compatible = "apple,t6031-dart-smmu", "apple,dart-smmu";
 		reg = <0x3 0x8e4b0000 0x0 0x4000>;
 		power-domains = <&ps_isp_sys>;
+		status = "disabled";
 	};
 
 	dart_isp0_companion4: iommu@38e4b8000 {
 		compatible = "apple,t6031-dart-smmu", "apple,dart-smmu";
 		reg = <0x3 0x8e4b8000 0x0 0x4000>;
 		power-domains = <&ps_isp_sys>;
+		status = "disabled";
 	};
 
 	dart_isp0_companion5: filter@38e4ac000 {
@@ -170,6 +174,7 @@
 		compatible = "apple,t6031-dart-smmu", "apple,dart-smmu";
 		reg = <0x3 0x85300000 0x0 0x4000>;
 		power-domains = <&ps_disp_fe>;
+		status = "disabled";
 	};
 
 	dart_ane0_companion3: filter@3c9804000 {
@@ -181,24 +186,28 @@
 		compatible = "apple,t6031-dart-smmu", "apple,dart-smmu";
 		reg = <0x3 0x05300000 0x0 0x4000>;
 		power-domains = <&ps_dispext0_cpu>;
+		status = "disabled";
 	};
 
 	dart_dispext1_companion1: iommu@449300000 {
 		compatible = "apple,t6031-dart-smmu", "apple,dart-smmu";
 		reg = <0x4 0x49300000 0x0 0x4000>;
 		power-domains = <&ps_dispext1_cpu>;
+		status = "disabled";
 	};
 
 	dart_dispext2_companion1: iommu@44d300000 {
 		compatible = "apple,t6031-dart-smmu", "apple,dart-smmu";
 		reg = <0x4 0x4d300000 0x0 0x4000>;
 		power-domains = <&ps_dispext2_cpu>;
+		status = "disabled";
 	};
 
 	dart_dispext3_companion1: iommu@2c9300000 {
 		compatible = "apple,t6031-dart-smmu", "apple,dart-smmu";
 		reg = <0x2 0xc9300000 0x0 0x4000>;
 		power-domains = <&ps_dispext3_cpu>;
+		status = "disabled";
 	};
 
 	/* Keep disabled: internal PCIe PIODMA stalls under ASPM L1.2 (#3345). */
@@ -221,42 +230,6 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1502 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&pcie0_dart_1 15>;
-		status = "disabled";
-	};
-
-	apciec0_piodma: dma-controller@722000000 {
-		compatible = "apple,t6031-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x7 0x22000000 0x0 0x4000>,
-		      <0x7 0x22004000 0x0 0x4000>,
-		      <0x7 0x22008000 0x0 0x4000>,
-		      <0x7 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1349 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&pciec0_dart 15>;
-		status = "disabled";
-	};
-
-	apciec1_piodma: dma-controller@b22000000 {
-		compatible = "apple,t6031-pciec-piodma", "apple,pciec-piodma";
-		reg = <0xb 0x22000000 0x0 0x4000>,
-		      <0xb 0x22004000 0x0 0x4000>,
-		      <0xb 0x22008000 0x0 0x4000>,
-		      <0xb 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1377 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&pciec1_dart 15>;
-		status = "disabled";
-	};
-
-	apciec2_piodma: dma-controller@f22000000 {
-		compatible = "apple,t6031-pciec-piodma", "apple,pciec-piodma";
-		reg = <0xf 0x22000000 0x0 0x4000>,
-		      <0xf 0x22004000 0x0 0x4000>,
-		      <0xf 0x22008000 0x0 0x4000>,
-		      <0xf 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1405 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&pciec2_dart 15>;
 		status = "disabled";
 	};
 
@@ -302,19 +275,17 @@
 		interrupts = <AIC_IRQ 0 1661 IRQ_TYPE_LEVEL_HIGH>;
 	};
 
-	mcc: memory-controller@2903c0000 {
+	mcc: memory-controller@220000000 {
 		compatible = "apple,t6031-mcc", "apple,mcc";
-		reg = <0x2 0x903c0000 0x0 0x20000>,
-		      <0x2 0x904d0000 0x0 0x149c>,
-		      <0x2 0x92818000 0x0 0x4000>,
-		      <0x2 0x20000000 0x0 0x2000000>,
-		      <0x2 0x22000000 0x0 0x2000000>,
-		      <0x2 0x24000000 0x0 0x2000000>,
-		      <0x2 0x26000000 0x0 0x2000000>,
-		      <0x2 0x28000000 0x0 0x2000000>,
-		      <0x2 0x2a000000 0x0 0x2000000>,
-		      <0x2 0x2c000000 0x0 0x2000000>,
-		      <0x2 0x2e000000 0x0 0x2000000>;
+		reg = <0x2 0x20000000 0x0 0x200000>,
+		      <0x2 0x22000000 0x0 0x200000>,
+		      <0x2 0x24000000 0x0 0x200000>,
+		      <0x2 0x26000000 0x0 0x200000>,
+		      <0x2 0x28000000 0x0 0x200000>,
+		      <0x2 0x2a000000 0x0 0x200000>,
+		      <0x2 0x2c000000 0x0 0x200000>,
+		      <0x2 0x2e000000 0x0 0x200000>;
+		status = "disabled";
 	};
 
 	error_handler: error-handler@388c40000 {
@@ -603,6 +574,7 @@
 		             <AIC_IRQ 0 234 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 0 235 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_gfx>;
+		status = "disabled";
 	};
 
 	dwi: dwi@2929b0000 {
@@ -803,7 +775,8 @@
 		reg = <0x2 0xcf000000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1282 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_jpg>;
+		power-domains = <&ps_jpg>, <&pmp_report_jpg>;
+		power-domain-names = "core", "perf";
 		iommus = <&dart_jpeg0 0>;
 		status = "okay";
 	};
@@ -813,7 +786,8 @@
 		reg = <0x2 0xcf008000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1287 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_jpg>;
+		power-domains = <&ps_jpg>, <&pmp_report_jpg>;
+		power-domain-names = "core", "perf";
 		iommus = <&dart_jpeg1 0>;
 		status = "okay";
 	};
@@ -860,4 +834,88 @@
 		status = "disabled";
 	};
 
+	ane0_dart0: iommu@3c9800000 {
+		compatible = "apple,t6031-dart", "apple,t8110-dart";
+		reg = <0x3 0xc9800000 0x0 0x4000>;
+		#iommu-cells = <1>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 984 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_ane_sys>;
+		status = "disabled";
+	};
+
+	ane0_dart1: iommu@3c9810000 {
+		compatible = "apple,t6031-dart", "apple,t8110-dart";
+		reg = <0x3 0xc9810000 0x0 0x4000>;
+		#iommu-cells = <1>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 984 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_ane_sys>;
+		status = "disabled";
+	};
+
+	ane0_dart2: iommu@3c9820000 {
+		compatible = "apple,t6031-dart", "apple,t8110-dart";
+		reg = <0x3 0xc9820000 0x0 0x4000>;
+		#iommu-cells = <1>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 984 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_ane_sys>;
+		status = "disabled";
+	};
+
+	/*
+	 * The ANE's ASC (ADT "iop,ascwrap-v6": engine + 0x1400000, 0x6c000) has
+	 * its mailbox at the ASC + 0x8000, as on the SIO of the same wrapper
+	 * revision. The ADT lists the four mailbox interrupts in the SIO's order.
+	 */
+	ane0_mbox: mailbox@3c9408000 {
+		compatible = "apple,t6031-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x3 0xc9408000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 964 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 0 965 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 0 966 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 0 967 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		power-domains = <&ps_ane_cpu>;
+		status = "disabled";
+	};
+
+	/*
+	 * H15 Neural Engine. The ADT's two ASC windows lie inside "engine" and
+	 * are not repeated. iBoot preloads the ANE firmware on T6031 the way
+	 * it does on T8122; boards with a verified preload pin enable the node
+	 * and its three DARTs while leaving the ASC mailbox disabled.
+	 */
+	ane0: ane@3c8000000 {
+		compatible = "apple,t6031-ane";
+		reg = <0x3 0xc8000000 0x0 0x2000000>,
+		      <0x2 0x92280000 0x0 0x10000>,
+		      <0x2 0x92290000 0x0 0x4000>,
+		      <0x2 0x903c0000 0x0 0x30000>,
+		      <0x4 0x04000000 0x0 0x2000000>,
+		      <0x2 0xa02dc000 0x0 0x4000>;
+		reg-names = "engine", "pmgr", "aux-0", "aux-1", "aux-3", "aux-4";
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 983 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&ane0_dart0 0>, <&ane0_dart1 0>, <&ane0_dart2 0>;
+		dma-coherent;
+		power-domains = <&ps_ane_sys>, <&ps_ane_cpu>, <&ps_ane_mpm>,
+				<&ps_ane_td>, <&ps_ane_base>;
+		mboxes = <&ane0_mbox>;
+		apple,ane-type = <0xe0>;
+		apple,firmware-preloaded;
+		/* ADT dapf-instance-0: inclusive CPU addresses, in record order. */
+		apple,dapf-ranges = /bits/ 64 <0x292280520 0x292280523>,
+				    /bits/ 64 <0x2922805a0 0x2922805c3>,
+				    /bits/ 64 <0x292829a9c 0x292829a9f>,
+				    /bits/ 64 <0x38d468000 0x38d468003>,
+				    /bits/ 64 <0x40a468000 0x40a468003>;
+		/* Default layout; the loader supplies per-boot physical reservations. */
+		apple,firmware-iovas = /bits/ 64 <0x10000000000 0x100000c8000>;
+		status = "disabled";
+	};
 };

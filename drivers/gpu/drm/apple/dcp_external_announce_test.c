@@ -9,6 +9,7 @@
 #include <linux/workqueue.h>
 
 #include <drm/drm_device.h>
+#include <drm/drm_edid.h>
 
 #include "connector.h"
 #include "dcp.h"
@@ -100,6 +101,7 @@ static struct announce_test *announce_test_init(struct kunit *test)
 
 	dcp->dev = &t->pdev->dev;
 	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17P_EXTERNAL;
+	dcp_indicator_init(dcp);
 	iomfb_queue_init(dcp);
 	mutex_init(&dcp->hpd_mutex);
 	mutex_init(&dcp->tb_event_lock);
@@ -110,19 +112,24 @@ static struct announce_test *announce_test_init(struct kunit *test)
 	INIT_DELAYED_WORK(&dcp->typec_reconnect_wq, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->placeholder_edid_wq, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->typec_relink_wq, announce_test_noop);
+	INIT_DELAYED_WORK(&dcp->typec_dropped_wq, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->hdmi_settle_wq, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->hdmi_recheck_wq, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->link_recovery_wq, announce_test_noop);
+	INIT_DELAYED_WORK(&dcp->hotplug_retrain_retry_wq, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->hybrid_wq, announce_test_noop);
+	INIT_DELAYED_WORK(&dcp->hdmi_converter_off_wq, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->bl_fallback_wq, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->backlight.fade_work, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->brightness.fade_work, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->backlight.retry_work, announce_test_noop);
 	INIT_WORK(&dcp->external_stop_work, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->external_stop_retry_wq, announce_test_noop);
+	INIT_DELAYED_WORK(&dcp->swap_watchdog_wq, announce_test_noop);
 	INIT_WORK(&dcp->vblank_wq, announce_test_noop);
 	INIT_WORK(&dcp->dimensions_wq, announce_test_noop);
 	INIT_WORK(&dcp->tb_event_work, announce_test_noop);
+	INIT_WORK(&dcp->t8132_port_work, announce_test_noop);
 	INIT_WORK(&t->con.hotplug_wq, announce_test_event);
 	mutex_init(&t->drm.mode_config.mutex);
 
@@ -375,6 +382,52 @@ static void announce_new_connection_sleep_again_test(struct kunit *test)
 	announce_test_sleep_again(test, false, DCP_ANNOUNCE_TIMEOUT_MS);
 }
 
+/*
+ * Desktop 26.x / T6050 27.x external processors keep a fixed HDMI sink across
+ * s2idle without resending DisplayAttributes on wake. Pausing Type-C work
+ * without releasing the cable must keep cached sink metadata usable, while a
+ * real cable release still clears it for the next sink.
+ */
+static void sink_metadata_preserved_on_pause_test(struct kunit *test)
+{
+	struct announce_test *t = announce_test_init(test);
+	struct apple_dcp *dcp = &t->dcp;
+	struct dcp_display_metadata attrs = {
+		.manufacturer = "SAM",
+		.name = "Test HDMI",
+		.width_cm = 60,
+		.height_cm = 34,
+		.year = 2025,
+		.week = 1,
+	};
+	const struct drm_edid *edid;
+	u64 before_gen = 0, gen = 0;
+	u32 defaults = 0;
+
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	dcp->hw.sink_metadata_edid = true;
+	dcp_firmware_metadata_connection(dcp, 0, true);
+	dcp_firmware_metadata_begin(dcp);
+	dcp->chunks.payload_complete = true;
+	dcp_firmware_metadata_attributes(dcp, &attrs);
+
+	edid = dcp_firmware_edid(dcp, &before_gen, &defaults);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(edid));
+	KUNIT_EXPECT_GT(test, before_gen, 0ULL);
+	drm_edid_free(edid);
+
+	dcp_disable_typec_work(dcp, false);
+	edid = dcp_firmware_edid(dcp, &gen, &defaults);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(edid));
+	KUNIT_EXPECT_EQ(test, gen, before_gen);
+	drm_edid_free(edid);
+
+	dcp_disable_typec_work(dcp, true);
+	edid = dcp_firmware_edid(dcp, &gen, &defaults);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(edid));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(edid), -ENODATA);
+}
+
 static struct kunit_case external_announce_cases[] = {
 	KUNIT_CASE(announce_cold_timeout_probe_test),
 	KUNIT_CASE(announce_timer_probe_once_test),
@@ -385,6 +438,7 @@ static struct kunit_case external_announce_cases[] = {
 	KUNIT_CASE(announce_release_while_stopped_test),
 	KUNIT_CASE(announce_resume_hold_sleep_again_test),
 	KUNIT_CASE(announce_new_connection_sleep_again_test),
+	KUNIT_CASE(sink_metadata_preserved_on_pause_test),
 	{}
 };
 

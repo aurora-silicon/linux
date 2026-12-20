@@ -11,15 +11,25 @@
 
 #include "t6031.dtsi"
 #include "t6031-dcp.dtsi"
+#include "t6031-dpaudio.dtsi"
 #include "t603x-j514-j516.dtsi"
+#include "t6031-j514-j516-sleep.dtsi"
+#include "qspi-nvram.dtsi"
+#include "t6031-j514c-j516c.dtsi"
 
 / {
 	compatible = "apple,j514c", "apple,t6031", "apple,arm-platform";
 	model = "Apple MacBook Pro (14-inch, M3 Max, 16 CPU cores, Nov 2023)";
+
 };
 
 &mtp_mt {
 	firmware-name = "apple/tpmtfw-j514c.bin";
+};
+
+&mesa {
+	/* Per-device factory data from this Mac's own iBoot system container. */
+	firmware-name = "apple/mesacal-j514c.bin";
 };
 
 &wifi0 {
@@ -48,7 +58,6 @@
 
 &aop_audio {
 	apple,chassis-name = "J514";
-	apple,machine-kind = "MacBook Pro";
 };
 
 &sound {
@@ -56,20 +65,4 @@
 	model = "MacBook Pro J514";
 };
 
-
-&i2c4 {
-	sd_card_control: card-control@20 {
-		compatible = "apple,t6031-sd-card-control", "apple,sd-card-control";
-		reg = <0x20>;
-		status = "disabled";
-	};
-};
-
-&i2c8 {
-	status = "okay";
-
-	display_pcon: display-converter@8 {
-		compatible = "apple,t6031-display-pcon", "apple,display-pcon";
-		reg = <0x8>;
-	};
-};
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"

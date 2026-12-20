@@ -934,6 +934,7 @@ struct nvmem_device *nvmem_register(const struct nvmem_config *config)
 	nvmem->ops = ops;
 
 	device_initialize(&nvmem->dev);
+	device_enable_async_suspend(&nvmem->dev);
 
 	if (!config->ignore_wp)
 		nvmem->wp_gpio = gpiod_get_optional(config->dev, "wp",
@@ -2094,6 +2095,9 @@ int nvmem_device_write(struct nvmem_device *nvmem,
 
 	if (!nvmem)
 		return -EINVAL;
+
+	if (nvmem->read_only)
+		return -EROFS;
 
 	rc = nvmem_reg_write(nvmem, offset, buf, bytes);
 

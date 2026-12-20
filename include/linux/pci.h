@@ -663,6 +663,13 @@ struct pci_host_bridge {
 	 * core locks inline (schedule work instead).
 	 */
 	void (*pm_state_change)(struct pci_host_bridge *bridge, struct pci_dev *dev);
+	/*
+	 * True while the host owns configuration recovery for a device
+	 * unavailable during system resume. Called as early as noirq.
+	 * The host must restore it or arrange its re-enumeration.
+	 */
+	bool (*resume_config_unavailable)(struct pci_host_bridge *bridge,
+					  struct pci_dev *dev);
 	void		*release_data;
 	unsigned int	ignore_reset_delay:1;	/* For entire hierarchy */
 	unsigned int	no_ext_tags:1;		/* No Extended Tags */
@@ -1970,6 +1977,8 @@ int pci_disable_link_state(struct pci_dev *pdev, int state);
 int pci_disable_link_state_locked(struct pci_dev *pdev, int state);
 int pci_enable_link_state(struct pci_dev *pdev, int state);
 int pci_enable_link_state_locked(struct pci_dev *pdev, int state);
+int pcie_aspm_sleep_disable(struct pci_dev *pdev, int state);
+void pcie_aspm_sleep_restore(struct pci_dev *pdev, int state);
 void pcie_no_aspm(void);
 bool pcie_aspm_support_enabled(void);
 bool pcie_aspm_enabled(struct pci_dev *pdev);
@@ -1982,6 +1991,9 @@ static inline int pci_enable_link_state(struct pci_dev *pdev, int state)
 { return 0; }
 static inline int pci_enable_link_state_locked(struct pci_dev *pdev, int state)
 { return 0; }
+static inline int pcie_aspm_sleep_disable(struct pci_dev *pdev, int state)
+{ return 0; }
+static inline void pcie_aspm_sleep_restore(struct pci_dev *pdev, int state) { }
 static inline void pcie_no_aspm(void) { }
 static inline bool pcie_aspm_support_enabled(void) { return false; }
 static inline bool pcie_aspm_enabled(struct pci_dev *pdev) { return false; }

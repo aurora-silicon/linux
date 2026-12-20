@@ -6,6 +6,7 @@ from common import kernel_root, output_dir, rustc, frozen_bindings
 import hashlib
 import json
 import pathlib
+import re
 import subprocess
 import tempfile
 
@@ -15,6 +16,7 @@ OUT = output_dir()
 source = SOURCE.read_text()
 fence_source = (SOURCE.parent / 'fence.rs').read_text()
 command_source = (SOURCE.parent / 'command.rs').read_text()
+logic = (SOURCE.parent / 'recovery/logic.rs').read_text()
 queue_source = (SOURCE.parent / 'queue.rs').read_text()
 order_source = command_source[command_source.index('/// Exact queue-local command ordinal'):command_source.index('/// A validated render command.')]
 
@@ -33,8 +35,9 @@ def function(text, name):
     return function_from(text, 'fn ' + name + '(')
 
 queue_methods = '\n'.join(function(queue_source, name) for name in ['cancel', 'check', 'cancelled_through', 'is_compute_retired'])
-methods = '\n'.join(function(source, name) for name in ['latch_failure', 'complete', 'finish', 'is_started', 'try_start_inline', 'start', 'check_command_dependencies', 'command_retired', 'note_full_retirement', 'mark_terminal_retired', 'waits_on_queue'])
+methods = '\n'.join(function(source, name) for name in ['latch_failure', 'complete', 'finish', 'is_started', 'try_start_inline', 'start', 'check_command_dependencies', 'command_retired', 'note_retirement', 'mark_terminal_retired', 'waits_on_queue'])
 push_method = function_from(source, 'pub(crate) fn push(&mut self, job: Arc<Job>')
+sched_new_method = function_from(source, 'pub(crate) fn new(dev: &device::Device)')
 fence_methods = '\n'.join(function(fence_source, name) for name in ['dependency_status', 'check_dependencies', 'wait_dependencies'])
 harness = r'''
 #![allow(dead_code)]
@@ -49,6 +52,8 @@ const EIO:Error=Error(-5); const ENODEV:Error=Error(-19); const ECANCELED:Error=
 const ETIMEDOUT:Error=Error(-110);const ENOMEM:Error=Error(-12);const EAGAIN:Error=Error(-11); const EINVAL:Error=Error(-22);
 const EOVERFLOW:Error=Error(-75); const NONE:u16=u16::MAX; const RENDER:usize=0; const COMPUTE:usize=1;
 ORDER_SOURCE
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+RETIREMENT_SOURCE
 pub mod task { pub const MAX_SCHEDULE_TIMEOUT:i64=i64::MAX; }
 struct InputState { status:AtomicI32,waits:AtomicUsize,interrupted:AtomicI64,gate:Mutex<()>,changed:Condvar }
 #[derive(Clone)]struct InputFence(Arc<InputState>);
@@ -108,7 +113,7 @@ impl FenceOrigin {
     fn mark_failed(&self) { self.failed.store(true,Ordering::Release); }
     fn is_failed(&self)->bool { self.failed.load(Ordering::Acquire) }
 }
-struct Job { id:u64,vm:Vm,_guard:Guard,progress:Progress,started:AtomicBool,accepted:AtomicBool,fence:Fence,commands:Vec<()>,inputs:Vec<InputFence>,origin:Arc<FenceOrigin>,fw_waits:Vec<Arc<FenceOrigin>>,orders:Vec<Order>,queue:Arc<QueueState>,full_retired:AtomicU64,terminal_retired:AtomicBool }
+struct Job { id:u64,vm:Vm,_guard:Guard,progress:Progress,started:AtomicBool,accepted:AtomicBool,fence:Fence,commands:Vec<()>,inputs:Vec<InputFence>,origin:Arc<FenceOrigin>,fw_waits:Vec<Arc<FenceOrigin>>,orders:Vec<Order>,queue:Arc<QueueState>,passed:AtomicU64,had_abort:AtomicBool,terminal_retired:AtomicBool }
 struct Shared { crashed:AtomicBool,sleeping:AtomicBool,recovering:AtomicBool,contended:AtomicBool,submitted:Mutex<Vec<u64>>,submit_result:Result }
 impl Shared {
     fn new()->Arc<Self> {
@@ -193,7 +198,7 @@ fn job_with_orders(id:u64,status:Arc<Status>,inputs:Vec<InputFence>,orders:Vec<O
     Arc::new(Job{id,vm:Vm{status:status.clone()},_guard:Guard(AtomicBool::new(false)),
         progress:Progress{signaled:AtomicBool::new(false),sent:AtomicU32::new(0),next:AtomicU32::new(0),pending:AtomicBool::new(false)},started:AtomicBool::new(false),accepted:AtomicBool::new(true),
         fence:Fence{vm:status,signals:Mutex::new(vec![])},commands:vec![();orders.len()],inputs,origin,fw_waits:vec![],orders,queue,
-        full_retired:AtomicU64::new(0),terminal_retired:AtomicBool::new(false)})
+        passed:AtomicU64::new(0),had_abort:AtomicBool::new(false),terminal_retired:AtomicBool::new(false)})
 }
 #[test]
 fn a_failed_vm_is_rejected_without_an_input_error() {
@@ -406,9 +411,9 @@ fn terminal_full_error_keeps_sticky_status_without_mapping_quarantine() {
     queued.progress.sent.store(2,Ordering::Release);
     queued.progress.next.store(1,Ordering::Release);
     queued.progress.pending.store(true,Ordering::Release);
-    queued.note_full_retirement(0,1).unwrap();
+    queued.note_retirement(0,1,Retirement::Full).unwrap();
     assert_eq!(queued.mark_terminal_retired(),Err(EIO));
-    queued.note_full_retirement(1,1).unwrap();
+    queued.note_retirement(1,1,Retirement::Full).unwrap();
     queued.progress.next.store(2,Ordering::Release);
     assert_eq!(queued.mark_terminal_retired(),Err(EIO),"future publication must first be removed");
     queued.progress.pending.store(false,Ordering::Release);
@@ -420,14 +425,34 @@ fn terminal_full_error_keeps_sticky_status_without_mapping_quarantine() {
     assert_eq!(queued.fence.signals.lock().unwrap()[0],(Err(EIO),-5));
 }
 #[test]
-fn aborted_earlier_owner_cannot_gain_terminal_full_proof() {
+fn missing_receipt_cannot_gain_terminal_full_proof() {
     let queued=job(1,Arc::new(Status::new()));
     queued.progress.sent.store(2,Ordering::Release);
     queued.progress.next.store(2,Ordering::Release);
-    queued.note_full_retirement(0,1).unwrap();
+    queued.note_retirement(0,1,Retirement::Full).unwrap();
     assert_eq!(queued.mark_terminal_retired(),Err(EIO));
     queued.latch_failure(EIO);
     assert!(queued._guard.0.load(Ordering::Acquire));
+}
+#[test]
+fn passed_abort_and_full_receipt_in_either_order_keep_quarantine_without_fail_stop() {
+    for order in [[0, 1], [1, 0]] {
+        let job = job(1, Arc::new(Status::new()));
+        job.progress.sent.store(2, Ordering::Release);
+        assert_eq!(job.note_retirement(0, 1, Retirement::Pending), Err(EINVAL));
+        for index in order {
+            let receipt = [Retirement::Aborted, Retirement::Full][index];
+            job.note_retirement(index as u32, 1, receipt).unwrap();
+            job.progress.next.fetch_add(1, Ordering::Release);
+        }
+        assert_eq!(job.note_retirement(0, 1, Retirement::Full), Err(EIO));
+        job.mark_terminal_retired().unwrap();
+        assert!(!job.terminal_retired.load(Ordering::Acquire));
+        job.latch_failure(EIO);
+        job.complete(Err(EIO));
+        assert!(job._guard.0.load(Ordering::Acquire));
+        assert_eq!(job.fence.signals.lock().unwrap()[0], (Err(EIO), -5));
+    }
 }
 #[test]
 fn never_published_refusal_needs_no_mapping_quarantine() {
@@ -452,17 +477,17 @@ fn never_published_capacity_failure_closes_only_its_queue() {
 #[test]
 fn full_receipts_are_unique_bounded_and_allow_cross_engine_order() {
     let queued=job(1,Arc::new(Status::new()));
-    assert_eq!(queued.note_full_retirement(0,1),Err(EINVAL));
+    assert_eq!(queued.note_retirement(0,1,Retirement::Full),Err(EINVAL));
     queued.progress.sent.store(2,Ordering::Release);
-    assert_eq!(queued.note_full_retirement(0,0),Err(EINVAL));
+    assert_eq!(queued.note_retirement(0,0,Retirement::Full),Err(EINVAL));
     // Command 1 may retire before command 0 when compute and render run concurrently.
-    queued.note_full_retirement(1,1).unwrap();
-    assert_eq!(queued.note_full_retirement(1,1),Err(EIO));
+    queued.note_retirement(1,1,Retirement::Full).unwrap();
+    assert_eq!(queued.note_retirement(1,1,Retirement::Full),Err(EIO));
     assert_eq!(queued.mark_terminal_retired(),Err(EIO));
-    queued.note_full_retirement(0,1).unwrap();
-    assert_eq!(queued.note_full_retirement(0,1),Err(EIO));
-    assert_eq!(queued.note_full_retirement(1,2),Err(EINVAL));
-    assert_eq!(queued.note_full_retirement(u32::MAX,1),Err(EOVERFLOW));
+    queued.note_retirement(0,1,Retirement::Full).unwrap();
+    assert_eq!(queued.note_retirement(0,1,Retirement::Full),Err(EIO));
+    assert_eq!(queued.note_retirement(1,2,Retirement::Full),Err(EINVAL));
+    assert_eq!(queued.note_retirement(u32::MAX,1,Retirement::Full),Err(EOVERFLOW));
     queued.progress.next.store(2,Ordering::Release);
     queued.mark_terminal_retired().unwrap();
 }
@@ -603,7 +628,7 @@ fn fw_wait_defers_until_producer_queue_publishes_and_propagates_failure() {
         fence:Fence{vm:status,signals:Mutex::new(vec![])},commands:vec![()],inputs:vec![],
         origin:FenceOrigin::new(q2.clone(),[None,Some(1)]),
         fw_waits:vec![prod.origin.clone()],orders:c_orders,queue:q2.clone(),
-        full_retired:AtomicU64::new(0),terminal_retired:AtomicBool::new(false),
+        passed:AtomicU64::new(0),had_abort:AtomicBool::new(false),terminal_retired:AtomicBool::new(false),
     });
     assert!(cons.waits_on_queue(&q1));
     assert!(!cons.waits_on_queue(&q2));
@@ -632,13 +657,117 @@ fn fw_wait_cancels_when_producer_queue_cancels_ordinal() {
         fence:Fence{vm:status,signals:Mutex::new(vec![])},commands:vec![()],inputs:vec![],
         origin:FenceOrigin::new(q2.clone(),[None,Some(1)]),
         fw_waits:vec![prod.origin.clone()],orders:c_orders,queue:q2,
-        full_retired:AtomicU64::new(0),terminal_retired:AtomicBool::new(false),
+        passed:AtomicU64::new(0),had_abort:AtomicBool::new(false),terminal_retired:AtomicBool::new(false),
     });
     assert_eq!(cons.check_command_dependencies(0),Ok(()));
     q1.cancel(&p_orders,0);
     assert_eq!(cons.check_command_dependencies(0),Err(ECANCELED));
 }
-'''.replace('QUEUE_METHODS', queue_methods).replace('ORDER_SOURCE', order_source).replace('FENCE_METHODS', fence_methods).replace('METHODS', methods.replace('super::fence::','fence::').replace('super::command::','command::')).replace('PUSH_METHOD', push_method)
+mod scheduler_new_check {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::cell::Cell;
+    use std::sync::{Arc, Mutex};
+    type Result<T = ()> = core::result::Result<T, super::Error>;
+    const GFP_KERNEL: u32 = 0;
+    macro_rules! c_str { ($s:expr) => { $s }; }
+    thread_local! {
+        static CLUSTER_WEIGHT: Cell<u32> = const { Cell::new(4) };
+        static HIGHPRI_CALLS: Cell<u32> = const { Cell::new(0) };
+        static NORMAL_CALLS: Cell<u32> = const { Cell::new(0) };
+        static RESTRICT_CALLS: Cell<u32> = const { Cell::new(0) };
+    }
+    mod device { pub struct Device; }
+    mod hw {
+        pub mod sizes { pub const SCHEDULER_CREDITS: u32 = 64; }
+        pub mod tuning { pub const SCHED_TIMEOUT_MS: u32 = 1000; }
+    }
+    struct CpuId;
+    impl CpuId { fn current() -> Self { Self } }
+    struct Cpumask(u32);
+    impl Cpumask {
+        fn cluster_of(_cpu: CpuId) -> Self { Self(CLUSTER_WEIGHT.with(Cell::get)) }
+        fn weight(&self) -> u32 { self.0 }
+    }
+    mod workqueue {
+        use super::*;
+        pub struct OwnedQueue;
+        impl OwnedQueue {
+            pub fn new_ordered_highpri_reclaim(_name: &str) -> Result<Self> {
+                HIGHPRI_CALLS.with(|c| c.set(c.get() + 1));
+                Ok(Self)
+            }
+            pub fn new_ordered_reclaim(_name: &str) -> Result<Self> {
+                NORMAL_CALLS.with(|c| c.set(c.get() + 1));
+                Ok(Self)
+            }
+            pub fn restrict(&self, _mask: Cpumask) -> Result {
+                RESTRICT_CALLS.with(|c| c.set(c.get() + 1));
+                Ok(())
+            }
+        }
+    }
+    mod sched {
+        use super::*;
+        pub enum Priority { Kernel }
+        pub struct Scheduler<T>(core::marker::PhantomData<T>);
+        impl<T> Scheduler<T> {
+            pub fn new_with_queues(
+                _dev: &device::Device,
+                _rqs: u32,
+                _credits: u32,
+                _hang: u32,
+                _timeout: u32,
+                _name: &str,
+                submit: Option<Arc<workqueue::OwnedQueue>>,
+                _timeout_wq: Option<Arc<workqueue::OwnedQueue>>,
+            ) -> Result<Self> {
+                assert!(submit.is_some());
+                Ok(Self(core::marker::PhantomData))
+            }
+        }
+        pub struct Entity<T>(core::marker::PhantomData<T>);
+        impl<T> Entity<T> {
+            pub fn new(_s: &Scheduler<T>, _p: Priority) -> Result<Self> {
+                Ok(Self(core::marker::PhantomData))
+            }
+        }
+    }
+    struct SchedJob;
+    struct Scheduler {
+        entity: sched::Entity<SchedJob>,
+        _scheduler: sched::Scheduler<SchedJob>,
+        pending_sched: Arc<AtomicUsize>,
+    }
+    struct ArcNew;
+    trait ArcExt<T> { fn new_gfp(v: T, _gfp: u32) -> Result<Arc<T>>; }
+    impl<T> ArcExt<T> for Arc<T> { fn new_gfp(v: T, _gfp: u32) -> Result<Arc<T>> { Ok(Arc::new(v)) } }
+    impl Scheduler {
+        SCHED_NEW_METHOD
+    }
+    #[test]
+    fn scheduler_new_uses_unrestricted_highpri_wq() {
+        HIGHPRI_CALLS.with(|c| c.set(0));
+        NORMAL_CALLS.with(|c| c.set(0));
+        RESTRICT_CALLS.with(|c| c.set(0));
+
+        // Submit queue uses WQ_HIGHPRI unconditionally without restrict(), keeping its
+        // unbound worker pool disjoint from aurora_g16_events_unbound's cluster-restricted pools.
+        CLUSTER_WEIGHT.with(|c| c.set(6));
+        let _s = Scheduler::new(&device::Device).unwrap();
+        assert_eq!(HIGHPRI_CALLS.with(Cell::get), 1);
+        assert_eq!(NORMAL_CALLS.with(Cell::get), 0);
+        assert_eq!(RESTRICT_CALLS.with(Cell::get), 0, "submit wq must not share cluster-restricted pools");
+
+        CLUSTER_WEIGHT.with(|c| c.set(1));
+        let _s2 = Scheduler::new(&device::Device).unwrap();
+        assert_eq!(HIGHPRI_CALLS.with(Cell::get), 2);
+        assert_eq!(NORMAL_CALLS.with(Cell::get), 0);
+        assert_eq!(RESTRICT_CALLS.with(Cell::get), 0);
+        let _ = (Mutex::new(()), ArcNew, Ordering::Relaxed, CpuId::current(), Cpumask::cluster_of(CpuId::current()).weight());
+    }
+}
+'''.replace('RETIREMENT_SOURCE', function_from(logic, 'pub(crate) enum Retirement {') + '\n' +
+            function_from(logic, 'impl Retirement {')).replace('QUEUE_METHODS', queue_methods).replace('ORDER_SOURCE', order_source).replace('FENCE_METHODS', fence_methods).replace('METHODS', methods.replace('super::fence::','fence::').replace('super::command::','command::')).replace('PUSH_METHOD', push_method).replace('SCHED_NEW_METHOD', sched_new_method.replace('Arc::new(', 'Arc::new_gfp(').replace('core::sync::atomic::AtomicUsize', 'AtomicUsize'))
 
 with tempfile.TemporaryDirectory(prefix='m4-rust-job-') as directory:
     directory=pathlib.Path(directory); test=directory/'test.rs'; test.write_text(harness)
@@ -649,6 +778,6 @@ with tempfile.TemporaryDirectory(prefix='m4-rust-job-') as directory:
     (OUT/'job-failure-host.log').write_text(result.stdout+result.stderr)
     (OUT/'job-failure-host.json').write_text(json.dumps({
         'source':str(SOURCE),'sha256':hashlib.sha256(SOURCE.read_bytes()).hexdigest(),
-        'result':'pass','test_groups':25,
+        'result':'pass','test_groups':int(re.search(r'test result: ok\. (\d+) passed', result.stdout)[1]),
         'limitations':'Production Job methods with host VM/fence mocks; actual DRM scheduler and firmware publication gates require kernel and execution integration validation.'
     },indent=2)+'\n')

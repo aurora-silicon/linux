@@ -136,8 +136,14 @@
 	       <&atcphy1 PHY_TYPE_DP>, <&atcphy2 PHY_TYPE_DP>;
 	phy-names = "dp-phy", "typec0", "typec1", "typec2";
 	mux-controls = <&atcphy3_xbar 0>, <&atcphy0_xbar 0>,
-		       <&atcphy1_xbar 0>, <&atcphy2_xbar 0>;
-	mux-control-names = "dp-xbar", "typec0", "typec1", "typec2";
+		       <&atcphy1_xbar 0>, <&atcphy2_xbar 0>,
+		       <&atcphy0_xbar 1>, <&atcphy1_xbar 1>,
+		       <&atcphy2_xbar 1>,
+		       <&atcphy0_xbar 2>, <&atcphy1_xbar 2>,
+		       <&atcphy2_xbar 2>;
+	mux-control-names = "dp-xbar", "typec0", "typec1", "typec2",
+			    "typec0-dpin0", "typec1-dpin0", "typec2-dpin0",
+			    "typec0-dpin1", "typec1-dpin1", "typec2-dpin1";
 	mux-index = <0>;
 	apple,dptx-phy = <3>;
 
@@ -227,8 +233,14 @@
 	       <&atcphy2 PHY_TYPE_DP>;
 	phy-names = "typec0", "typec1", "typec2";
 	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
-		       <&atcphy2_xbar 0>;
-	mux-control-names = "typec0", "typec1", "typec2";
+		       <&atcphy2_xbar 0>,
+		       <&atcphy0_xbar 1>, <&atcphy1_xbar 1>,
+		       <&atcphy2_xbar 1>,
+		       <&atcphy0_xbar 2>, <&atcphy1_xbar 2>,
+		       <&atcphy2_xbar 2>;
+	mux-control-names = "typec0", "typec1", "typec2",
+			    "typec0-dpin0", "typec1-dpin0", "typec2-dpin0",
+			    "typec0-dpin1", "typec1-dpin1", "typec2-dpin1";
 	apple,typec-mux-indices = <2 2 2>;
 	apple,typec-dptx-phys = <0 1 2>;
 
@@ -287,16 +299,16 @@
 	status = "okay";
 };
 
-&ps_atc0_common {
-	apple,always-on;
+&ps_atc0_pcie {
+	/delete-property/ apple,always-on;
 };
 
-&ps_atc1_common {
-	apple,always-on;
+&ps_atc1_pcie {
+	/delete-property/ apple,always-on;
 };
 
-&ps_atc2_common {
-	apple,always-on;
+&ps_atc2_pcie {
+	/delete-property/ apple,always-on;
 };
 
 &usb4_0_acio {
@@ -658,69 +670,6 @@
 #endif
 
 /* USB controllers */
-&dwc3_0 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			dwc3_0_hs: endpoint {
-				remote-endpoint = <&typec0_connector_hs>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			dwc3_0_ss: endpoint {
-				remote-endpoint = <&atcphy0_usb3>;
-			};
-		};
-	};
-};
-
-&dwc3_1 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			dwc3_1_hs: endpoint {
-				remote-endpoint = <&typec1_connector_hs>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			dwc3_1_ss: endpoint {
-				remote-endpoint = <&atcphy1_usb3>;
-			};
-		};
-	};
-};
-
-&dwc3_2 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			dwc3_2_hs: endpoint {
-				remote-endpoint = <&typec2_connector_hs>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			dwc3_2_ss: endpoint {
-				remote-endpoint = <&atcphy2_usb3>;
-			};
-		};
-	};
-};
-
 /*
  * ps_atc3_usb_aon power-domain is always-on to keep dwc3 working over suspend.
  * atc3 is used exclusively for the DP-to-HDMI so do not keep this always on.
@@ -759,66 +708,15 @@
 
 /* Type-C PHYs */
 &atcphy0 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			atcphy0_typec_lanes: endpoint {
-				remote-endpoint = <&typec0_connector_ss>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			atcphy0_usb3: endpoint {
-				remote-endpoint = <&dwc3_0_ss>;
-			};
-		};
-	};
+	apple,idle-power-off;
 };
 
 &atcphy1 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			atcphy1_typec_lanes: endpoint {
-				remote-endpoint = <&typec1_connector_ss>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			atcphy1_usb3: endpoint {
-				remote-endpoint = <&dwc3_1_ss>;
-			};
-		};
-	};
+	apple,idle-power-off;
 };
 
 &atcphy2 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			atcphy2_typec_lanes: endpoint {
-				remote-endpoint = <&typec2_connector_ss>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			atcphy2_usb3: endpoint {
-				remote-endpoint = <&dwc3_2_ss>;
-			};
-		};
-	};
+	apple,idle-power-off;
 };
 
 &atcphy3 {
@@ -847,15 +745,42 @@
        status = "okay";
 };
 
+&aop_audio {
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
+};
+
 &aop {
-       status = "okay";
+	status = "okay";
+
+	/*
+	 * Every 14" and 16" M1 Pro/Max MacBook Pro has the same AOP-hosted
+	 * inertial sensor. The child only binds once the AOP firmware announces
+	 * the service, and the sensor starts only with the calibration that the
+	 * bootloader copies in from the Apple device tree.
+	 */
+	accel {
+		compatible = "apple,t6000-aop-accel", "apple,aop-accel";
+	};
+
+	gyro {
+		compatible = "apple,t6000-aop-gyro", "apple,aop-gyro";
+	};
+};
+
+/* The sensor is on the logic board, in the base. */
+&aop_accel {
+	label = "accel-base";
 };
 
 / {
 	sound: sound {
 		/* compatible is set per machine */
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speakers";
 			dai-tdm-idle-mode-0 = "zero";
 			dai-tdm-idle-mode-3 = "zero";
@@ -876,6 +801,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -922,69 +848,6 @@
 };
 
 /* USB4 */
-&usb4_0_acio {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		/* 1: USB4 port */
-		port@1 {
-			reg = <1>;
-			usb4_0_acio_tbt: endpoint {
-				remote-endpoint = <&typec0_con_tbt>;
-			};
-		};
-
-		/* 2: unused(?) USB4 port */
-		/* 3: PCIe */
-		/* 4: USB3 */
-		/* 5: DP0 */
-		/* 6: DP1 */
-	};
-};
-
-&usb4_1_acio {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		/* 1: USB4 port */
-		port@1 {
-			reg = <1>;
-			usb4_1_acio_tbt: endpoint {
-				remote-endpoint = <&typec1_con_tbt>;
-			};
-		};
-
-		/* 2: unused(?) USB4 port */
-		/* 3: PCIe */
-		/* 4: USB3 */
-		/* 5: DP0 */
-		/* 6: DP1 */
-	};
-};
-
-&usb4_2_acio {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		/* 1: USB4 port */
-		port@1 {
-			reg = <1>;
-			usb4_2_acio_tbt: endpoint {
-				remote-endpoint = <&typec2_con_tbt>;
-			};
-		};
-
-		/* 2: unused(?) USB4 port */
-		/* 3: PCIe */
-		/* 4: USB3 */
-		/* 5: DP0 */
-		/* 6: DP1 */
-	};
-};
-
 /* ATC3 is used for DP-to-HDMI only and has no USB4 host router */
 /delete-node/ &usb4_3_acio;
 /delete-node/ &usb4_3_mbox;
@@ -993,6 +856,7 @@
 #include "hwmon-laptop.dtsi"
 #include "hwmon-fan-dual.dtsi"
 
+#ifndef NO_T600X_HWMON
 /*
  * GPU temperatures. The SMC publishes them only while the GPU is powered:
  * with the GPU off, Tg04/Tg0C read 0 C and Tg05/Tg0D read 9.2 C (they
@@ -1613,6 +1477,7 @@
 		};
 	};
 };
+#endif
 
 #include "isp-imx558.dtsi"
 
@@ -1627,3 +1492,6 @@
 #ifdef APPLE_T600X_NON_ULTRA
 #include "t600x-j314-j316-control.dtsi"
 #endif
+
+#include "apple-typec-ports-01.dtsi"
+#include "apple-typec-port-2.dtsi"

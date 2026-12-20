@@ -56,7 +56,8 @@ def build(src, out, baseline):
             code += m[0] + '\n'
     # Later firmware builds; an older baseline does not define them.
     for name in ('AVE_MCTF_BUFS', 'AVE_MCTF_IN_BUFS',
-                 'AVE_MCTF_OUT_BUFS', 'AVE_MCTF_POOL_LENT', 'AVE_MCTF_POOL_READY'):
+                 'AVE_MCTF_OUT_BUFS', 'AVE_MCTF_POOL_LENT', 'AVE_MCTF_POOL_READY',
+                 'AVE_QP_BD_OFFSET_10'):
         m = re.search(r'^#define ' + name + r'\s+[^\n]+', header, re.M)
         if m:
             code += m[0] + '\n'
@@ -80,6 +81,11 @@ def build(src, out, baseline):
         code += source((src / 'ave-layout.c').read_text())
     code += source((src / 'ave-regs.h').read_text())
     code += source((src / 'ave-sizes.h').read_text())
+    if (src / 'ave-recovery.h').exists():
+        rec = (src / 'ave-recovery.h').read_text()
+        for name in ('ave_slot_reuse_fresh', 'ave_slot_reply_fresh'):
+            if f' {name}(' in rec:
+                code += function(rec, name)
     code += (Path(__file__).parent / 'boundary.h').read_text()
     code += source((src / 'ave-image.c').read_text())
     if per_abi:
@@ -100,7 +106,11 @@ def build(src, out, baseline):
     if not baseline:
         fw = (src / 'ave-fw.c').read_text()
         if per_abi:
-            code += function(fw, 'ave_fw_check_boot')
+            code += 'static const struct ave_coproc_regs test_t6031_regs;\n'
+            code += 'const struct ave_variant ave_t6031 = { .regs = &test_t6031_regs, .boot_qualified = true };\n'
+            code += 'const struct ave_variant ave_t6031_probe_only = { .boot_qualified = false };\n'
+            if 'ave_fw_check_boot(' in fw:
+                code += function(fw, 'ave_fw_check_boot')
         code += function(fw, 'ave_fw_check_build')
     code += (Path(__file__).parent / 'test.c').read_text()
     out.mkdir(parents=True, exist_ok=True)
@@ -109,7 +119,8 @@ def build(src, out, baseline):
                     '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
                     # host.c pastes whole driver files: helpers the tests don't call are fine.
                     '-Wno-unused-function',
-                    '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                    '-fno-omit-frame-pointer',
                     str(out / 'host.c'), '-o', str(out / 'ave-test')], check=True)
     return out / 'ave-test'
 

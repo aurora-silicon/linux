@@ -24,6 +24,8 @@ pub(crate) struct GpuAdt {
     pub(crate) text: Range<u64>,
     pub(crate) data: Range<u64>,
     pub(crate) performance: perf::Source,
+    /// The clock domains and memory controllers of a GPU whose layout needs them.
+    pub(crate) fabric: Option<perf::Fabric>,
     /// The firmware layout the boot loader's handoff describes.
     pub(crate) layout: &'static hw::FwLayout,
 }
@@ -166,9 +168,24 @@ pub(crate) fn layout(dev: &device::Device, cfg: &Config) -> Option<&'static hw::
         .find(|layout| layout.matches(version, &vas, &flags))
 }
 
+/// The reserved physical regions in the handoff's order (TTBAT, page tables, handoff page, shared
+/// L2, TEXT, DATA) and the firmware layout the handoff describes.
+pub(crate) struct Regions {
+    regions: [Range<u64>; 6],
+    layout: &'static hw::FwLayout,
+}
+
+impl Regions {
+    /// Where the firmware's TEXT is loaded, and the size of its DATA.
+    pub(crate) fn image(&self) -> (Range<u64>, u64) {
+        let data = &self.regions[5];
+        (self.regions[4].clone(), data.end - data.start)
+    }
+}
+
 /// Validates the FDT contract and returns the reserved physical regions, read-only.
 #[inline(never)]
-pub(crate) fn read(dev: &device::Device, cfg: &Config) -> Result<KBox<GpuAdt>> {
+pub(crate) fn regions(dev: &device::Device, cfg: &Config) -> Result<Regions> {
     let node = dev.of_node().ok_or(EINVAL)?;
     let (version, vas, flags) = handoff(dev, cfg)?;
     let names: KVec<u8> = node.get_property(c_str!("memory-region-names"))?;
@@ -249,8 +266,15 @@ pub(crate) fn read(dev: &device::Device, cfg: &Config) -> Result<KBox<GpuAdt>> {
         }
         regions[index] = start..end;
     }
+    Ok(Regions { regions, layout })
+}
+
+/// Reads the original ADT's performance data for the handoff that has `regions`.
+#[inline(never)]
+pub(crate) fn read(dev: &device::Device, cfg: &Config, regions: Regions) -> Result<KBox<GpuAdt>> {
+    let Regions { regions, layout } = regions;
     let (copy, source_pa) = performance_source(&regions)?;
-    let performance = perf::parse(&copy, cfg.adt_compatible).map_err(|error| {
+    let performance = perf::parse(&copy, cfg.adt_compatible, cfg.perf_tables).map_err(|error| {
         dev_err!(
             dev,
             "M4 original ADT performance data rejected: {:?}\n",
@@ -258,6 +282,18 @@ pub(crate) fn read(dev: &device::Device, cfg: &Config) -> Result<KBox<GpuAdt>> {
         );
         EINVAL
     })?;
+    let fabric = if layout.initdata.aux_tables.is_some() {
+        Some(perf::parse_fabric(&copy).map_err(|error| {
+            dev_err!(
+                dev,
+                "G16: the ADT's CS and AFR states or memory controllers rejected: {:?}\n",
+                error
+            );
+            EINVAL
+        })?)
+    } else {
+        None
+    };
     dev_info!(
         dev,
         "M4 original ADT performance source PA={:#x} bytes={:#x} sha256={} states={}\n",
@@ -276,6 +312,7 @@ pub(crate) fn read(dev: &device::Device, cfg: &Config) -> Result<KBox<GpuAdt>> {
             text,
             data,
             performance,
+            fabric,
             layout,
         }),
         GFP_KERNEL,

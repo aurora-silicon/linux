@@ -202,15 +202,12 @@ impl WorkQueueOrder {
 
     /// Check whether `event_seq` from an earlier submission reached firmware.
     ///
-    /// A single high-water `published_event_seq` is exact here because every
-    /// `Queue` runs its `QueueJob`s strictly FIFO on one `drm_sched::Entity`
-    /// (and `can_submit_inline()` requires the prior job's fence to be
-    /// signaled and `submit_seq == cmd_seq`), while cross-submission explicit
-    /// barriers (`index == 0`) always capture `wait_target()` = the latest
-    /// committed `event_seq` under the queue lock. A dependent consumer waiting
-    /// on `event_seq = k` therefore always runs after producer `k` and before
-    /// any later producer `m > k` can publish, so `published_event_seq >= k`
-    /// holds if and only if producer `k` itself published.
+    /// On a single workqueue, `published_event_seq` advances strictly in
+    /// `submit_seq` order (`publish()` only runs after earlier jobs have
+    /// published or aborted). Cross-entity explicit barriers in `queue/mod.rs`
+    /// track each producer's exact [`PublishFence`] so a later independent
+    /// producer cannot mask an aborted earlier producer.
+    #[cfg(CONFIG_KUNIT)]
     fn has_published(&self, event_seq: u64) -> bool {
         self.published_event_seq >= event_seq
     }
@@ -275,6 +272,9 @@ pub(crate) struct RetiredContext {
     /// Firmware structures of the context's queues. They must not be freed, and so must not be
     /// reused, until firmware has powered off after the invalidation completed.
     pub(crate) retained: KVec<RetainedObject>,
+    /// Firmware epoch this context was created for. Contexts from an earlier epoch belong to a
+    /// firmware instance that was cold-restarted and must be dropped without sending invalidation.
+    pub(crate) fw_epoch: u32,
 }
 
 /// A GPU context tracking structure, which must be explicitly invalidated when dropped.
@@ -288,6 +288,7 @@ pub(crate) struct GpuContext {
     dev: driver::AsahiDevice,
     data: Option<KBox<GpuObject<fw::workqueue::GpuContextData>>>,
     retained: Pin<KBox<Mutex<KVec<RetainedObject>>>>,
+    fw_epoch: u32,
 }
 no_debug!(GpuContext);
 
@@ -297,6 +298,7 @@ impl GpuContext {
         dev: driver::AsahiDevice,
         alloc: &mut gpu::KernelAllocators,
         buffer: Arc<dyn core::any::Any + Send + Sync>,
+        fw_epoch: u32,
     ) -> Result<GpuContext> {
         Ok(GpuContext {
             dev,
@@ -314,6 +316,7 @@ impl GpuContext {
                 ),
                 GFP_KERNEL,
             )?,
+            fw_epoch,
         })
     }
 
@@ -333,6 +336,7 @@ impl Drop for GpuContext {
     fn drop(&mut self) {
         let data = self.data.take().unwrap();
         let retained = core::mem::take(&mut *self.retained.lock());
+        let fw_epoch = self.fw_epoch;
 
         let Some(guard) = self.dev.registration_guard() else {
             return;
@@ -342,7 +346,11 @@ impl Drop for GpuContext {
             // A context only exists for the manager whose allocators created it, so the manager is
             // always present.
             if let Some(gpu) = reg_data.gpu.manager() {
-                gpu.free_context(RetiredContext { data, retained });
+                gpu.free_context(RetiredContext {
+                    data,
+                    retained,
+                    fw_epoch,
+                });
             }
         })
     }
@@ -554,6 +562,13 @@ impl Job::ver {
         self.event_info.value.increment();
     }
 
+
+    /// Pre-reserve space for the expected number of commands in this job,
+    /// so that add()/add_cb() calls do not trigger per-command KVec reallocs.
+    pub(crate) fn reserve(&mut self, command_count: usize) -> Result {
+        self.pending.reserve(command_count, GFP_KERNEL)?;
+        Ok(())
+    }
     pub(crate) fn add<O: OpaqueCommandObject + 'static>(
         &mut self,
         command: O,
@@ -758,7 +773,15 @@ impl Job::ver {
             return Err(EIO);
         }
 
-        inner.pending.reserve(command_count, GFP_KERNEL)?;
+        if inner.pending.capacity() - inner.pending.len() < command_count {
+            pr_err!(
+                "WorkQueue: pending queue capacity {} exhausted (len {}, need {})\n",
+                inner.pending.capacity(),
+                inner.pending.len(),
+                command_count
+            );
+            return Err(ENOMEM);
+        }
 
         mod_dev_dbg!(
             inner.dev,
@@ -779,11 +802,10 @@ impl Job::ver {
             inner.info_mut().ring[wptr as usize] = command.inner.gpu_va().get();
             wptr = next_wptr;
 
-            // Cannot fail, since we did a reserve(1) above
-            inner
-                .pending
-                .push(command, GFP_KERNEL)
-                .expect("push() failed after reserve()");
+            // Cannot fail: `pending` is pre-sized to `inner.size` and checked above.
+            if inner.pending.push_within_capacity(command).is_err() {
+                unreachable!("WorkQueue: push_within_capacity() failed after capacity check");
+            }
         }
 
         self.submitted = true;
@@ -976,13 +998,11 @@ impl WorkQueue::ver {
         let ring = alloc.shared.array_empty(size as usize)?;
         let mut prio = *raw::PRIORITY.get(priority as usize).ok_or(EINVAL)?;
 
+        let _ = cfg;
         #[ver(G == G14X)]
-        let preempt_auto = cfg.chip_id == 0x6021;
+        let preempt_auto = true;
         #[ver(G != G14X)]
-        let preempt_auto = {
-            let _ = cfg;
-            false
-        };
+        let preempt_auto = false;
         let preempt = match module_parameters::compute_preempt.value() {
             -1 => preempt_auto || debug_enabled(DebugFlags::Debug0),
             value => value != 0,
@@ -1060,7 +1080,10 @@ impl WorkQueue::ver {
             pipe_type,
             size,
             wptr: 0,
-            pending: KVec::new(),
+            // Pre-size to the full ring capacity so `Job::submit()` never
+            // allocates while holding `WorkQueue::inner` (which `signal()`
+            // acquires under `dma_fence::SignallingGuard`).
+            pending: KVec::with_capacity(size as usize, GFP_KERNEL)?,
             last_completed_work: None,
             last_token: None,
             event: None,
@@ -1099,16 +1122,13 @@ impl WorkQueue::ver {
         })
     }
 
-    pub(crate) fn has_published(&self, event_seq: u64) -> bool {
-        self.inner.lock().order.has_published(event_seq)
-    }
-
     pub(crate) fn new_job(
         self: &Arc<Self>,
         fence: dma_fence::Fence,
         vm_job: Arc<mmu::VmJobGuard>,
         vm_bind: Arc<mmu::VmBind>,
     ) -> Result<Job::ver> {
+        let pending = KVec::with_capacity(2, GFP_KERNEL)?;
         let mut inner = self.inner.lock();
 
         if inner.event.is_none() {
@@ -1148,7 +1168,7 @@ impl WorkQueue::ver {
                 info_ptr: self.info_pointer,
             },
             start_value,
-            pending: KVec::new(),
+            pending,
             event_count: 0,
             committed: false,
             submitted: false,
@@ -1403,15 +1423,19 @@ impl WorkQueue for WorkQueue::ver {
 
 /// Returns whether writing `count` ring entries from `wptr` would move the write pointer onto
 /// `doneptr`, the firmware's done pointer, in a ring of `size` entries.
+///
+/// O(1) modular range check: `doneptr` lies in `(wptr, wptr + count] mod size`.
 fn ring_reaches_done(wptr: u32, count: usize, size: u32, doneptr: u32) -> bool {
-    let mut wptr = wptr;
-    for _ in 0..count {
-        wptr = (wptr + 1) % size;
-        if wptr == doneptr {
-            return true;
-        }
+    if count == 0 || size == 0 || doneptr >= size || wptr >= size {
+        return false;
     }
-    false
+    // Forward distance from wptr to doneptr, excluding wptr itself.
+    let distance = if doneptr > wptr {
+        doneptr - wptr - 1
+    } else {
+        size - wptr - 1 + doneptr
+    };
+    (distance as usize) < count
 }
 
 #[kunit_tests(asahi_legacy_inline_workqueue)]
@@ -1429,10 +1453,45 @@ mod tests {
         assert!(ring_reaches_done(5, 3, 8, 6));
         assert!(ring_reaches_done(5, 3, 8, 0));
         assert!(!ring_reaches_done(5, 3, 8, 1));
-        // A done pointer outside the ring never matches here; submit() refuses it on its own
-        // (`doneptr >= size`) before asking.
+    }
+
+    #[test]
+    fn ring_reaches_done_zero_count_is_always_false() {
+        assert!(!ring_reaches_done(0, 0, 8, 1));
+        assert!(!ring_reaches_done(5, 0, 8, 6));
+        assert!(!ring_reaches_done(0, 0, 8, 0));
+    }
+
+    #[test]
+    fn ring_reaches_done_full_ring_wrap() {
+        // Writing 7 entries in a ring of 8 starting from 6: covers slots 7,0,1,2,3,4,5.
+        assert!(ring_reaches_done(6, 7, 8, 7));
+        assert!(ring_reaches_done(6, 7, 8, 0));
+        assert!(ring_reaches_done(6, 7, 8, 5));
+        // Slot 6 (the starting wptr) is not written.
+        assert!(!ring_reaches_done(6, 7, 8, 6));
+    }
+
+    #[test]
+    fn ring_reaches_done_single_entry() {
+        // Writing 1 entry from slot 3 covers only slot 4.
+        assert!(ring_reaches_done(3, 1, 8, 4));
+        assert!(!ring_reaches_done(3, 1, 8, 3));
+        assert!(!ring_reaches_done(3, 1, 8, 5));
+        // Wrap: writing 1 entry from slot 7 covers only slot 0.
+        assert!(ring_reaches_done(7, 1, 8, 0));
+        assert!(!ring_reaches_done(7, 1, 8, 7));
+        assert!(!ring_reaches_done(7, 1, 8, 1));
+    }
+
+    #[test]
+    fn ring_reaches_done_out_of_range_is_false() {
+        // doneptr >= size or wptr >= size are out of range; submit() rejects
+        // them before calling, but the function must still return false.
         assert!(!ring_reaches_done(5, 3, 8, 8));
         assert!(!ring_reaches_done(5, 3, 8, u32::MAX));
+        assert!(!ring_reaches_done(8, 3, 8, 1));
+        assert!(!ring_reaches_done(u32::MAX, 3, 8, 1));
     }
 
     #[test]
@@ -1589,5 +1648,41 @@ mod tests {
         q.publish(2, j3_end, j3_e + 1);
         assert!(q.has_published(j3_e + 1));
         assert_eq!(q.wait_target(false), Some((j3_end, j3_e + 1)));
+    }
+
+    #[test]
+    fn preallocated_pending_ring_fills_without_realloc() -> kernel::error::Result {
+        const RING_SIZE: usize = 0x500;
+        let mut pending: kernel::alloc::KVec<u32> =
+            kernel::alloc::KVec::with_capacity(RING_SIZE, kernel::alloc::flags::GFP_KERNEL)?;
+        let cap = pending.capacity();
+        assert!(cap >= RING_SIZE);
+
+        let signalling = kernel::dma_fence::SignallingGuard::new();
+        // Push up to the full `free_space()` bound (RING_SIZE - 1) in multi-command
+        // batches (> 8, exceeding the old initial capacity) without reallocating.
+        let mut next: u32 = 0;
+        while RING_SIZE - pending.len() - 1 > 0 {
+            let free_space = RING_SIZE - pending.len() - 1;
+            let batch = core::cmp::min(16, free_space);
+            assert!(pending.capacity() - pending.len() >= batch);
+            for _ in 0..batch {
+                assert!(pending.push_within_capacity(next).is_ok());
+                next += 1;
+            }
+        }
+        assert_eq!(pending.len(), RING_SIZE - 1);
+        assert_eq!(pending.capacity(), cap);
+
+        // Drain half and refill across wrap-around, still with zero reallocations.
+        let _ = pending.drain(..640);
+        for _ in 0..640 {
+            assert!(pending.push_within_capacity(next).is_ok());
+            next += 1;
+        }
+        assert_eq!(pending.len(), RING_SIZE - 1);
+        assert_eq!(pending.capacity(), cap);
+        drop(signalling);
+        Ok(())
     }
 }

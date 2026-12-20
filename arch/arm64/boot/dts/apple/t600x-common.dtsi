@@ -18,6 +18,17 @@
 		#endif
 	};
 
+	/*
+	 * The boot loader adds macOS's Low Power mode CPU ceiling and, where
+	 * the machine has one, its package power target from the ADT
+	 * (pmgr/clpc cpu-low-power-frequency-max and pkg-lpm-power-target).
+	 */
+	clpc: performance-controller {
+		compatible = "apple,t6000-clpc", "apple,clpc";
+		apple,smc = <&smc>;
+		apple,power-key-id = "PHPC";
+	};
+
 	cpus {
 		#address-cells = <2>;
 		#size-cells = <0>;
@@ -75,6 +86,7 @@
 			operating-points-v2 = <&icestorm_e0_opp>;
 			capacity-dmips-mhz = <714>;
 			performance-domains = <&cpufreq_e>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e01: cpu@1 {
@@ -89,6 +101,7 @@
 			operating-points-v2 = <&icestorm_e0_opp>;
 			capacity-dmips-mhz = <714>;
 			performance-domains = <&cpufreq_e>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p00: cpu@10100 {
@@ -103,6 +116,7 @@
 			operating-points-v2 = <&firestorm_p0_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p01: cpu@10101 {
@@ -117,6 +131,7 @@
 			operating-points-v2 = <&firestorm_p0_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p02: cpu@10102 {
@@ -131,6 +146,7 @@
 			operating-points-v2 = <&firestorm_p0_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p03: cpu@10103 {
@@ -145,6 +161,7 @@
 			operating-points-v2 = <&firestorm_p0_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p10: cpu@10200 {
@@ -159,6 +176,7 @@
 			operating-points-v2 = <&firestorm_p1_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p11: cpu@10201 {
@@ -173,6 +191,7 @@
 			operating-points-v2 = <&firestorm_p1_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p12: cpu@10202 {
@@ -187,6 +206,7 @@
 			operating-points-v2 = <&firestorm_p1_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p13: cpu@10203 {
@@ -201,6 +221,7 @@
 			operating-points-v2 = <&firestorm_p1_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1>;
+			#cooling-cells = <2>;
 		};
 
 		l2_cache_0: l2-cache-0 {

@@ -66,10 +66,13 @@ def fixture():
     # A stampless retirement defers its Retired before it keeps the group for its stamps.
     ordered(item(render, 'fn retire_front_command('), 'if stampless {\n            retirement::note_stampless(',
             'defer(Deferred::Retired(', 'front.stamps_owed = true;')
-    # The watchdog path retires and fails the pair in one hold; its batch finishes after it.
+    # The watchdog path reports, then retires and fails the pair in one hold; its batch finishes
+    # after it.
     ordered(item(settle, 'pub(in crate::g17) fn timeout_render('),
-            'firmware.fail_render_packet(packet, ETIMEDOUT, &mut deferred)', 'deferred.finish();')
-    ordered(item(settle, 'pub(super) fn fail_render_packet('), 'pair.expire_stamp_wait(packet, stamps, state)?;',
+            'firmware.report_render_timeout_first(packet)',
+            'firmware.fail_render_packet_reported(packet, ETIMEDOUT, reported, &mut deferred)', 'deferred.finish();')
+    ordered(item(settle, 'pub(super) fn fail_render_packet('), 'self.fail_render_packet_reported(packet, error, false, deferred)')
+    ordered(item(settle, 'fn fail_render_packet_reported('), 'pair.expire_stamp_wait(packet, stamps, state)?;',
             'pair.retire(None, generation, state, host,', 'pair.fail_after_observation(packet, error, host,')
     # A first signal gives the lease back without ending a quarantine (the `complete` mock).
     ordered(item(completion, 'fn complete_with_compute('),
@@ -85,7 +88,7 @@ def fixture():
     backlog = pairs[at:pairs.index('\n}\n', pairs.index('fn sibling_backlog', at)) + 3]
     state = '\n'.join(item(admission, name) for name in [
         'const fn new(', 'fn owns_live(', 'fn has_live_owner(', 'fn exhausted(', 'fn owner_quarantine(', 'fn refusal(', 'fn advance(',
-        'fn set_owner(', 'fn take_idle(', 'fn acquire(', 'fn acquire_for(', 'fn live_owners(', 'fn live_siblings(',
+        'fn set_owner(', 'fn take_idle(', 'fn acquire(', 'fn acquire_for(', 'fn acquire_for_burst(', 'fn live_owners(', 'fn live_siblings(',
         'fn reclaimable_siblings_in(', 'fn reclaimable_siblings(', 'fn promotes_reclaimable_sibling(',
         'fn can_lease_slot(', 'fn unavailable_released(', 'fn total_pair_demand(', 'fn pair_demand(',
         'fn claim_sibling(', 'fn usable(', 'fn position(', 'fn release(',
@@ -149,6 +152,7 @@ struct InFlight { owner: u64, sequence: u64, slot: Option<u8>, ticket: u64 }
 pub struct Pool { state: Mutex<State>, wakes: AtomicUsize }
 impl Pool {
     fn returned(&self) { self.wakes.fetch_add(1, SeqCst); }
+    fn notify_queue_waiters(&self) {}
 ''' + pool + '\n}\n' + item(admission, 'pub(crate) struct RenderLease {') + '\nimpl RenderLease {\n' + lease + '\n}\n' \
         + item(admission, 'impl Drop for RenderLease {') + r'''
 
@@ -158,8 +162,14 @@ impl Status {
     fn record_if_device_loss(&self, _: Error) {}
     fn report_failure(&self, _: Error) {}
 }
-pub struct Output;
-impl Output { fn finish(&self, _: Result<[u64; 4]>, _: &Status) {} }
+pub struct Member;
+impl Member { fn release_owner(&self) {} }
+pub struct Output { member: Member }
+impl Output {
+    fn new() -> Self { Self { member: Member } }
+    fn finish(&self, _: Result<[u64; 4]>, _: &Status) {}
+    fn output(&self) -> &Self { self }
+}
 pub struct Sources;
 impl Sources { fn release(&self) {} }
 
@@ -192,6 +202,8 @@ impl Completion {
     fn status(&self) -> &Arc<Status> { &self.status }
     fn report(&self, _: Error) {}
     fn signal_terminal(&self, result: Result<[u64; 4]>) { *self.result.lock() = Some(result); }
+    /// The real one also notes a failure in the engine's failure log around the signals.
+    fn signal_result(&self, result: Result<[u64; 4]>) { self.signal_terminal(result); }
     /// The lease handling of the real complete_with_compute (checked against it above).
     fn complete(&self, result: Result<[u64; 4]>) -> bool { self.complete_with_compute(result, None) }
     fn complete_with_compute(&self, result: Result<[u64; 4]>, _: Option<[u64; 2]>) -> bool {
@@ -226,7 +238,10 @@ impl<T> Ring<T> {
     fn len(&self) -> usize { self.0.len() }
 }
 pub struct Memory { retired: Vec<u64> }
-impl Memory { fn retire(&mut self, ordinal: u64) -> Result { self.retired.push(ordinal); Ok(()) } }
+impl Memory {
+    fn retire(&mut self, ordinal: u64) -> Result { self.retired.push(ordinal); Ok(()) }
+    fn mark_auxiliary_dirty(&mut self) {}
+}
 /// The firmware state behind `Pair::firmware_drained`: cursors done == write, free-list
 /// blocks returned, and stamps covering the last publication or the context's kill acknowledged.
 pub trait Host {
@@ -289,9 +304,9 @@ fn pool() -> Arc<Pool> {
     let mut state = State::new();
     state.build_room = false;
     for slot in 1..SLOTS {
-        state.owners[slot] = 1000 + slot as u64;
+        state.set_owner(slot, 1000 + slot as u64);
     }
-    state.owners[19] = OWNER;
+    state.set_owner(19, OWNER);
     Arc::new(Pool { state: Mutex::new(state), wakes: AtomicUsize::new(0) })
 }
 fn lease(pool: &Arc<Pool>, owner: u64) -> RenderLease {
@@ -304,7 +319,7 @@ fn command(pool: &Arc<Pool>, lease: RenderLease) -> Command {
     let vm = Arc::new(AtomicBool::new(false));
     let guard = VmJobGuard { pool: pool.clone(), slot: lease.slot(), quarantined: pin.clone(), vm: vm.clone() };
     let completion = Arc::new(Completion {
-        status: Arc::new(Status), output: Output, sources: Some(Arc::new(Sources)),
+        status: Arc::new(Status), output: Output::new(), sources: Some(Arc::new(Sources)),
         vm_job: Mutex::new(Some(guard)), render: Mutex::new(Some(lease)),
         is_compute: false,
         signalled: AtomicBool::new(false), accepted: AtomicBool::new(true), spared: AtomicBool::new(false),

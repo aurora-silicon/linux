@@ -70,6 +70,7 @@ mod queue;
 mod recovery;
 pub(crate) mod regs;
 mod slots;
+pub(crate) mod stats;
 mod timestamp;
 pub(crate) mod uat;
 mod vm;
@@ -202,6 +203,13 @@ impl platform::Driver for Driver<'_> {
         // after probe_g15 started firmware would return an unbound device.
         try_pin_init!(Driver {
             _driver: {
+                if !crate::driver::g15_plus_enabled() {
+                    dev_dbg!(
+                        pdev.as_ref(),
+                        "G15: skipping probe by generation policy\n"
+                    );
+                    return Err(ENODEV);
+                }
                 // Not EPROBE_DEFER: a deferred device stays listed in devices_deferred until the
                 // deferred-probe work runs, even after activate()'s probe fails for good. Activation
                 // reprobes every unbound device; a device added later sees MODULE_READY set.
@@ -243,6 +251,9 @@ static MODULE_READY: AtomicBool = AtomicBool::new(false);
 /// No fallible module initialization may follow this call.
 pub(crate) fn activate() {
     MODULE_READY.store(true, Ordering::Release);
+    if !crate::driver::g15_plus_enabled() {
+        return;
+    }
     // SAFETY: The helper only reads the device tree.
     unsafe { boot::glue::asahi_g15_report_loader_gpu() };
     // SAFETY: Both pinned platform registrations are fully initialized and remain owned
@@ -410,6 +421,7 @@ pub(crate) struct Gpu {
     pub(crate) shared: Arc<Shared>,
     /// The adopted UAT, for creating and binding user VMs without the device lock.
     pub(crate) uat: Arc<mmu::Uat>,
+    stats: Arc<crate::stats::StatsSnapshot>,
 }
 
 impl Gpu {
@@ -457,11 +469,24 @@ impl Gpu {
         let (id, max_frequency_khz) = (booted.id, booted.max_frequency_khz);
         // The backend: graphs, slots, pools, engine, recovery and VM registry.
         let firmware = Firmware::start_backend(dev, cfg, booted, &shared)?;
+        let table_a = board::table_a_mhz(&firmware.session.adt);
+        let freq_table =
+            crate::stats_m3::FreqTable::from_slice(&table_a, (board::DVFS_STATES - 1) as u32);
         *shared.state.lock() = Some(firmware);
         // The engine's statistics file (a debugfs failure does not fail the probe).
         if let Err(error) = shared.start_engine() {
             dev_warn!(dev.as_ref(), "G15: no aurora-g15 debugfs ({:?})\n", error);
         }
+        let stats = Arc::new(
+            crate::stats::StatsSnapshot {
+                qualified_reader: Some(crate::stats::QualifiedReader::G15(stats::Reader(
+                    shared.clone(),
+                    freq_table,
+                ))),
+                ..Default::default()
+            },
+            GFP_KERNEL,
+        )?;
         let gpu = Arc::new(
             Gpu {
                 cfg,
@@ -470,6 +495,7 @@ impl Gpu {
                 ids: Default::default(),
                 shared,
                 uat,
+                stats,
             },
             GFP_KERNEL,
         )?;
@@ -584,17 +610,40 @@ impl Firmware {
             } = KBox::into_inner(firmware);
             return Err(orphan(session, objects, channels, init, events, e));
         }
+        if cfg.platform == hw::Platform::DeviceTree {
+            // With a T6031-layout PMP report nothing else sets its AGX request, and without it
+            // memory stays at its idle floor. Set it after setup; -ENODEV means the DT has no such
+            // report, and any other failure leaves the GPU running without it.
+            // SAFETY: Plain C call; the session is retained until reboot, and the request with it.
+            let ret = unsafe { boot::glue::apple_pmp_report_t6031_gfx(true) };
+            if ret == 0 {
+                dev_info!(
+                    dev.as_ref(),
+                    "G15: PMP AGX request set (memory bandwidth scaling)\n"
+                );
+            } else if ret != ENODEV.to_errno() {
+                dev_warn!(
+                    dev.as_ref(),
+                    "G15: PMP AGX request failed ({}); bandwidth scaling unavailable\n",
+                    ret
+                );
+            }
+        }
         Ok(firmware)
     }
 }
 
 impl gpu::Gpu for Gpu {
+    fn supports_high_priority(&self) -> bool {
+        true
+    }
+
     fn max_cmdbuf_size(&self) -> usize {
         command::MAX_CMDBUF
     }
 
     fn stats_snapshot(&self) -> Option<Arc<crate::stats::StatsSnapshot>> {
-        None
+        Some(self.stats.clone())
     }
 
     fn as_any(&self) -> &dyn Any {

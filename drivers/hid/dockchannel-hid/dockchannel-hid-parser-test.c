@@ -527,6 +527,207 @@ static void dchid_wait_ready_timeout_clears_starting_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, iface->starting);
 }
 
+static void dchid_report_ts_wake_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct {
+		struct dchid_subhdr sub;
+		u64 timestamp;
+		u8 report[MT_REPORT_BUTTON + 1];
+	} __packed pkt = {
+		.sub = {
+			.flags = FIELD_PREP(FLAGS_GROUP, HID_INPUT_REPORT),
+			.length = sizeof(pkt.report),
+		},
+		.timestamp = 0x1122334455667788ULL,
+	};
+
+	iface->name = "multi-touch";
+	pkt.report[0] = MT_REPORT_ID;
+	pkt.report[MT_REPORT_BUTTON] = 0;
+	KUNIT_EXPECT_FALSE(test, dchid_wake_report(iface, &pkt, DCHID_TS_SIZE));
+
+	pkt.report[MT_REPORT_BUTTON] = 1;
+	KUNIT_EXPECT_TRUE(test, dchid_wake_report(iface, &pkt, DCHID_TS_SIZE));
+
+	iface->name = "keyboard";
+	KUNIT_EXPECT_TRUE(test, dchid_wake_report(iface, &pkt, DCHID_TS_SIZE));
+	pkt.sub.length = 0;
+	KUNIT_EXPECT_FALSE(test, dchid_wake_report(iface, &pkt, DCHID_TS_SIZE));
+}
+
+static void dchid_report_ts_short_packet_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dchid_work *work;
+	struct dchid_subhdr *shdr;
+
+	/* Header shorter than subheader + 8-byte timestamp must be dropped. */
+	work = kzalloc(sizeof(*work) + sizeof(*shdr) + 4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, work);
+	work->iface = iface;
+	work->hdr.channel = DCHID_CHANNEL_REPORT_TS;
+	work->hdr.length = sizeof(*shdr) + 4;
+	shdr = (void *)work->data;
+	shdr->flags = FIELD_PREP(FLAGS_GROUP, HID_INPUT_REPORT);
+	shdr->length = 1;
+	dchid_packet_work(&work->work);
+
+	/* Payload extending past hdr.length minus timestamp must be dropped. */
+	work = kzalloc(sizeof(*work) + sizeof(*shdr) + DCHID_TS_SIZE + 4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, work);
+	work->iface = iface;
+	work->hdr.channel = DCHID_CHANNEL_REPORT_TS;
+	work->hdr.length = sizeof(*shdr) + DCHID_TS_SIZE + 4;
+	shdr = (void *)work->data;
+	shdr->flags = FIELD_PREP(FLAGS_GROUP, HID_INPUT_REPORT);
+	shdr->length = 8;
+	dchid_packet_work(&work->work);
+}
+
+static void dchid_scm_ring_write_wrap_test(struct kunit *test)
+{
+	const size_t ring_size = DCHID_RING_HEADER_SIZE + 16;
+	const u8 src[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+	u8 ring[DCHID_RING_HEADER_SIZE + 16] = {};
+	u8 *data = ring + DCHID_RING_HEADER_SIZE;
+
+	dchid_scm_ring_write(ring, ring_size, 12, src, sizeof(src));
+
+	KUNIT_EXPECT_MEMEQ(test, data + 12, src, 4);
+	KUNIT_EXPECT_MEMEQ(test, data, src + 4, 4);
+}
+
+static struct {
+	bool fail_header;
+	unsigned int recv_calls;
+	unsigned int await_calls;
+} dchid_rx_stub;
+
+static int dchid_stub_dc_recv(struct dockchannel *dc, void *buf, size_t count)
+{
+	dchid_rx_stub.recv_calls++;
+	if (dchid_rx_stub.fail_header)
+		return 0;
+
+	if (count == sizeof(struct dchid_hdr)) {
+		struct dchid_hdr hdr = {
+			.hdr_len = sizeof(struct dchid_hdr),
+			.length = 0,
+		};
+
+		memcpy(buf, &hdr, sizeof(hdr));
+		return sizeof(hdr);
+	}
+
+	if (count == 4) {
+		put_unaligned_le32(U32_MAX - sizeof(struct dchid_hdr), buf);
+		return 4;
+	}
+
+	return 0;
+}
+
+static int dchid_stub_dc_await(struct dockchannel *dc,
+			       void (*cb)(void *cookie, size_t avail),
+			       void *cookie, size_t count)
+{
+	dchid_rx_stub.await_calls++;
+	return 0;
+}
+
+static void dchid_handle_packet_restore_resync_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dockchannel_hid *dchid = iface->dchid;
+	unsigned int i;
+
+	dev_set_drvdata(dchid->dev, dchid);
+	memset(&dchid_rx_stub, 0, sizeof(dchid_rx_stub));
+	kunit_activate_static_stub(test, dchid_dc_recv, dchid_stub_dc_recv);
+	kunit_activate_static_stub(test, dchid_dc_await, dchid_stub_dc_await);
+
+	/* Normal boot (no restore): short wake attempts recv and failure stops. */
+	dchid_rx_stub.fail_header = true;
+	dchid_handle_packet(dchid, 0);
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.recv_calls, 1U);
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.await_calls, 0U);
+
+	/* Freeze arms rx_resync for the saved image; thaw clears it. */
+	KUNIT_EXPECT_EQ(test, dockchannel_hid_arm_rx_resync(dchid->dev), 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(dchid->rx_resync),
+			(unsigned int)DCHID_RESTORE_RX_RETRIES);
+	KUNIT_EXPECT_EQ(test, dockchannel_hid_clear_rx_resync(dchid->dev), 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(dchid->rx_resync), 0U);
+
+	dchid_rx_stub.recv_calls = 0;
+	dchid_rx_stub.await_calls = 0;
+	dchid_handle_packet(dchid, sizeof(struct dchid_hdr));
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.recv_calls, 1U);
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.await_calls, 0U);
+
+	/*
+	 * Restore window (armed by freeze_noirq/restore_noirq): short wake
+	 * re-arms without calling recv, header failure re-arms, and the first
+	 * valid header clears rx_resync.
+	 */
+	KUNIT_EXPECT_EQ(test, dockchannel_hid_arm_rx_resync(dchid->dev), 0);
+	dchid_rx_stub.recv_calls = 0;
+	dchid_rx_stub.await_calls = 0;
+	dchid_handle_packet(dchid, 0);
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.recv_calls, 0U);
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.await_calls, 1U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(dchid->rx_resync),
+			(unsigned int)(DCHID_RESTORE_RX_RETRIES - 1));
+
+	dchid_rx_stub.recv_calls = 0;
+	dchid_rx_stub.await_calls = 0;
+	dchid_handle_packet(dchid, sizeof(struct dchid_hdr));
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.recv_calls, 1U);
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.await_calls, 1U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(dchid->rx_resync),
+			(unsigned int)(DCHID_RESTORE_RX_RETRIES - 2));
+
+	dchid_rx_stub.fail_header = false;
+	dchid_rx_stub.await_calls = 0;
+	dchid_handle_packet(dchid, sizeof(struct dchid_hdr));
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.await_calls, 1U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(dchid->rx_resync), 0U);
+
+	/* After resync completes, failures no longer re-arm. */
+	dchid_rx_stub.fail_header = true;
+	dchid_rx_stub.recv_calls = 0;
+	dchid_rx_stub.await_calls = 0;
+	dchid_handle_packet(dchid, 0);
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.recv_calls, 1U);
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.await_calls, 0U);
+
+	dchid_rx_stub.recv_calls = 0;
+	dchid_rx_stub.await_calls = 0;
+	dchid_handle_packet(dchid, sizeof(struct dchid_hdr));
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.recv_calls, 1U);
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.await_calls, 0U);
+
+	/* Subsequent non-hibernation resume_noirq clears an unused rx_resync. */
+	KUNIT_EXPECT_EQ(test, dockchannel_hid_arm_rx_resync(dchid->dev), 0);
+	KUNIT_EXPECT_EQ(test, dockchannel_hid_clear_rx_resync(dchid->dev), 0);
+	dchid_rx_stub.await_calls = 0;
+	dchid_handle_packet(dchid, sizeof(struct dchid_hdr));
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.await_calls, 0U);
+
+	/* Persistent post-restore header failures are bounded by retry budget. */
+	KUNIT_EXPECT_EQ(test, dockchannel_hid_arm_rx_resync(dchid->dev), 0);
+	for (i = 0; i < DCHID_RESTORE_RX_RETRIES; i++) {
+		dchid_rx_stub.await_calls = 0;
+		dchid_handle_packet(dchid, sizeof(struct dchid_hdr));
+		KUNIT_EXPECT_EQ(test, dchid_rx_stub.await_calls, 1U);
+	}
+	KUNIT_EXPECT_EQ(test, READ_ONCE(dchid->rx_resync), 0U);
+	dchid_rx_stub.await_calls = 0;
+	dchid_handle_packet(dchid, sizeof(struct dchid_hdr));
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.await_calls, 0U);
+}
+
 static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_unaligned_checksum_test),
 	KUNIT_CASE(dchid_short_ack_test),
@@ -546,6 +747,10 @@ static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_ring_bad_header_test),
 	KUNIT_CASE(dchid_pm2_fallback_binds_afe_reset_test),
 	KUNIT_CASE(dchid_wait_ready_timeout_clears_starting_test),
+	KUNIT_CASE(dchid_report_ts_wake_test),
+	KUNIT_CASE(dchid_report_ts_short_packet_test),
+	KUNIT_CASE(dchid_scm_ring_write_wrap_test),
+	KUNIT_CASE(dchid_handle_packet_restore_resync_test),
 	{}
 };
 

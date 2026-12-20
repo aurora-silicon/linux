@@ -4,7 +4,7 @@ Apple display module parameters
 ===============================
 
 The notch rows of a built-in panel are no longer a module parameter: the
-boot loader's ``chosen/asahi,show-notch`` sets the starting choice and the
+boot loader's ``chosen/aurora,show-notch`` sets the starting choice and the
 ``notch`` connector property changes it at run time; see
 :doc:`apple-dcp-notch`.
 

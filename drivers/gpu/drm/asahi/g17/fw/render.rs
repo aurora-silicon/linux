@@ -39,10 +39,10 @@ pub(crate) const RENDER_KICK_EVENT_MASK: [u64; 4] = [0; 4];
 /// from it rather than addresses.
 const USER_BASE: u64 = 0x10_0000_0000;
 /// The VDM control-stream register holds a 39-bit offset from [`USER_BASE`].
-const VDM_OFFSET_LIMIT: u64 = 1 << 39;
+pub(crate) const VDM_OFFSET_LIMIT: u64 = 1 << 39;
 /// The deflake (context) buffer holds three sub-buffers: at its start and at two offsets
 /// that follow the control words of each cluster.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Deflake {
     /// Offsets of the second and third sub-buffers.
     pub(crate) sub: [u64; 2],
@@ -166,7 +166,7 @@ const ZLS_COMPRESS_DEPTH: u64 = 1 << 6;
 const ZLS_COMPRESS_STENCIL: u64 = 1 << 8;
 /// Bits of the main word a partial render sets for itself.
 const ZLS_PARTIAL_CLEAR: u64 = ZLS_COMPRESS_DEPTH | ZLS_COMPRESS_STENCIL | 0xf << 56;
-const STENCIL_CLEAR_BASE: u32 = 0x300;
+pub(crate) const STENCIL_CLEAR_BASE: u32 = 0x300;
 /// Value of the ZLS swizzle registers and descriptor field.
 const ZLS_SWIZZLE: u32 = 0x0404_0404;
 /// Value of register 0x15359 in the partial store and resume arrays; the
@@ -176,10 +176,10 @@ const UNK_15359_PARTIAL: u64 = 0x20;
 /// +0x1f50.
 const UNK_15049: u64 = 0x10_0000;
 /// USC program offsets carry tag bits that are not part of the address.
-const USC_OFFSET_TAG_MASK: u32 = 7;
+pub(crate) const USC_OFFSET_TAG_MASK: u32 = 7;
 
 /// A depth or stencil surface.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ZlsSurface {
     /// GPU address of the surface, or zero when it is not attached.
     pub(crate) va: u64,
@@ -192,7 +192,7 @@ pub(crate) struct ZlsSurface {
 }
 
 /// A USC program and the resource specifier it is launched with.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UscProgram {
     /// Tagged offset of the program in the queue's USC window.
     pub(crate) offset: u32,
@@ -201,7 +201,7 @@ pub(crate) struct UscProgram {
 }
 
 /// Render-pass state from the userspace command.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RenderPass {
     /// Width of the render target in pixels.
     pub(crate) width: u32,
@@ -287,7 +287,7 @@ pub(crate) struct RenderPass {
 }
 
 /// Kernel-owned objects and identities a render pass uses.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RenderResources {
     /// UAT context the pass runs in.
     pub(crate) context_id: u16,
@@ -357,7 +357,7 @@ pub(crate) struct RenderResources {
 }
 
 /// Per-stage inputs of a render pass.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RenderStage {
     /// Queue the stage is kicked on.
     pub(crate) qid: u8,
@@ -401,7 +401,7 @@ pub(crate) struct RenderArgs<'a> {
 impl RenderArgs<'_> {
     /// Completion stamp value of this pass: the pass's sequence number is the
     /// pair's submission ordinal plus one.
-    fn stamp_value(&self) -> u32 {
+    pub(super) fn stamp_value(&self) -> u32 {
         stamp_value((self.ordinal as u32).wrapping_add(1))
     }
 }
@@ -574,12 +574,12 @@ impl PassWords {
 }
 
 /// Offset of an address from the user window base.
-fn user_offset(va: u64) -> Result<u64> {
+pub(crate) fn user_offset(va: u64) -> Result<u64> {
     va.checked_sub(USER_BASE).ok_or(EINVAL)
 }
 
 /// Offset of an address from the user window base that fits 32 bits.
-fn user_offset32(va: u64) -> Result<u32> {
+pub(crate) fn user_offset32(va: u64) -> Result<u32> {
     u32::try_from(user_offset(va)?).map_err(|_| EINVAL)
 }
 
@@ -709,48 +709,36 @@ fn ta_registers_25g83(
     g: &Geometry,
     w: &PassWords,
 ) -> Result<([RegisterWrite; TA_REGISTERS_25G83 + 1], usize)> {
-    let a = ta_registers(args, g, w)?;
+    let p = args.pass;
     let r = args.resources;
+    let tilemap = user_offset(r.tilemap_va)?;
+    let layermeta = user_offset(r.layermeta_va)?;
+    let heapmeta = user_offset(r.heapmeta_va)? | 1 << 63;
+    let tpc = user_offset(r.tpc_va)?;
+    let [deflake_20, deflake_2a0] = args.deflake.sub;
+    let deflake = u64::from(user_offset32(r.deflake_va)?);
+    let deflake_20 = u64::from(user_offset32(offset_va(r.deflake_va, deflake_20)?)?);
+    let deflake_2a0 = u64::from(user_offset32(offset_va(r.deflake_va, deflake_2a0)?)?);
+    let vdm = user_offset(p.vdm_va)?;
+    if vdm >= VDM_OFFSET_LIMIT {
+        return Err(EINVAL);
+    }
     let gtp = |index: usize| -> Result<u64> {
         match r.gtp_va[index] {
             0 => Ok(0),
             va => user_offset(va),
         }
     };
-    let find = |reg: u32, nth: usize| -> Result<RegisterWrite> {
-        a.iter()
-            .filter(|write| write.reg == reg)
-            .nth(nth)
-            .copied()
-            .ok_or(EINVAL)
-    };
     let gtp1 = gtp(1)?;
     let gtp2 = gtp(2)?;
+    let gtp4 = gtp(4)?;
+    let gtp5 = gtp(5)?;
     let gtp6 = gtp(6)? & !127;
-    let scs = usize::from(args.ray_query[0].scratch.enabled());
-    let mut out = [RegisterWrite::new(0, 0); TA_REGISTERS_25G83 + 1];
-    let mut n = 0;
-    let mut push = |write: RegisterWrite| {
-        out[n] = write;
-        n += 1;
-    };
-    if scs != 0 {
-        push(find(SCS_ENABLE, 0)?);
-    }
-    for reg in [0x10141, 0x1c039, 0x1c9c8] {
-        push(find(reg, 0)?);
-    }
-    push(RegisterWrite::new(0x1c041, gtp1));
-    push(RegisterWrite::new(0x1c9d0, gtp1));
-    for reg in [
-        0x1c0a1, 0x1c031, 0x1c9c0, 0x1c051, 0x1c061, 0x10149, 0x10139, 0x10111, 0x1c9b0, 0x10119,
-        0x1c9b8, 0x1c958, 0x1c950, 0x1c930,
-    ] {
-        push(find(reg, 0)?);
-    }
-    push(find(0x1c880, 0)?);
-    push(RegisterWrite::new(0x1c948, gtp(4)?));
-    push(RegisterWrite::new(0x1c888, gtp(5)?));
+    let gtp7 = gtp(7)?;
+    let key = work_key(r.context_id, args.ta.state_word);
+    let ids = r.ta_ids.word();
+    let rt = args.ray_query[0];
+    let ift = rt.intersection.words();
     let multi = (!args.ta_mode_1 && args.clusters > 2)
         .then(|| {
             super::m5::target::cluster_control(
@@ -766,37 +754,101 @@ fn ta_registers_25g83(
         (false, Some([control, index, pages])) => (control, index, pages),
         (false, None) => (VDM_SEGMENT_CONTROL, VDM_SEGMENT_INDEX, MIN_FREE_TVB_PAGES),
     };
-    push(RegisterWrite::new(0x1c890, segment_control));
-    push(RegisterWrite::new(0x1c918, segment_index));
-    push(find(0x1c079, 0)?);
-    push(find(0x1c9d8, 0)?);
-    push(RegisterWrite::new(0x1c089, gtp2));
-    push(RegisterWrite::new(0x1c9e0, gtp2));
-    push(RegisterWrite::new(0x16c41, gtp6));
-    push(RegisterWrite::new(0x1ca40, gtp6));
-    push(RegisterWrite::new(0x1c9a8, free_pages));
-    push(RegisterWrite::new(0x1c920, gtp(7)?));
-    for reg in [0x10151, 0x1c199, 0x1c1a1, 0x1c1a9, 0x1c1b1, 0x1c1b9, 0x1c8f8, 0x1c0b1, 0x1c850] {
-        push(find(reg, 0)?);
+    let scs = usize::from(rt.scratch.enabled());
+    let base: [RegisterWrite; TA_REGISTERS_25G83] = [
+        RegisterWrite::new(0x10141, 0x200),
+        RegisterWrite::new(0x1c039, tilemap),
+        RegisterWrite::new(0x1c9c8, tilemap),
+        RegisterWrite::new(0x1c041, gtp1),
+        RegisterWrite::new(0x1c9d0, gtp1),
+        RegisterWrite::new(0x1c0a1, tpc),
+        RegisterWrite::new(0x1c031, heapmeta),
+        RegisterWrite::new(0x1c9c0, heapmeta),
+        RegisterWrite::new(0x1c051, 0x003a_0012_006b_0003),
+        RegisterWrite::new(0x1c061, 1),
+        RegisterWrite::new(0x10149, w.utile_config),
+        RegisterWrite::new(0x10139, p.msaa_control),
+        RegisterWrite::new(0x10111, deflake_2a0),
+        RegisterWrite::new(0x1c9b0, deflake_2a0),
+        RegisterWrite::new(0x10119, deflake_20),
+        RegisterWrite::new(0x1c9b8, deflake_20),
+        RegisterWrite::new(0x1c958, 1),
+        RegisterWrite::new(0x1c950, deflake | 1 << 50),
+        RegisterWrite::new(0x1c930, 0),
+        RegisterWrite::new(0x1c880, vdm),
+        RegisterWrite::new(0x1c948, gtp4),
+        RegisterWrite::new(0x1c888, gtp5),
+        RegisterWrite::new(0x1c890, segment_control),
+        RegisterWrite::new(0x1c918, segment_index),
+        RegisterWrite::new(0x1c079, layermeta),
+        RegisterWrite::new(0x1c9d8, layermeta),
+        RegisterWrite::new(0x1c089, gtp2),
+        RegisterWrite::new(0x1c9e0, gtp2),
+        RegisterWrite::new(0x16c41, gtp6),
+        RegisterWrite::new(0x1ca40, gtp6),
+        RegisterWrite::new(0x1c9a8, free_pages),
+        RegisterWrite::new(0x1c920, gtp7),
+        RegisterWrite::new(0x10151, 0),
+        RegisterWrite::new(0x1c199, 0),
+        RegisterWrite::new(0x1c1a1, 0),
+        RegisterWrite::new(0x1c1a9, 0),
+        RegisterWrite::new(0x1c1b1, 0),
+        RegisterWrite::new(0x1c1b9, 0),
+        RegisterWrite::new(0x1c8f8, UNK_1C8F8),
+        RegisterWrite::new(0x1c0b1, g.region_size),
+        RegisterWrite::new(0x1c850, g.region_size),
+        RegisterWrite::new(0x10131, 0x88),
+        RegisterWrite::new(0x10121, p.ppp_control),
+        RegisterWrite::new(0x10129, g.pixels),
+        RegisterWrite::new(0x101b9, g.screen),
+        RegisterWrite::new(0x1c069, g.x_blocks),
+        RegisterWrite::new(0x1c071, g.y_blocks),
+        RegisterWrite::new(0x1c081, g.macro_tiles),
+        RegisterWrite::new(0x1c0a9, g.utile_slots),
+        RegisterWrite::new(0x10171, 0x100),
+        RegisterWrite::new(0x10169, w.layer_mode),
+        RegisterWrite::new(0x0a309, 0),
+        RegisterWrite::new(0x1c8e0, u64::MAX),
+        RegisterWrite::new(0x1c8e8, u64::MAX),
+        RegisterWrite::new(0x1c898, 0),
+        RegisterWrite::new(0x101e1, UNK_101D9),
+        RegisterWrite::new(0x1c9e8, w.layer_mode & LAYER_MODE_PIPE_MASK),
+        RegisterWrite::new(0x1a099, ift[0]),
+        RegisterWrite::new(0x1a0a1, ift[1]),
+        RegisterWrite::new(0x1a069, ift[2]),
+        RegisterWrite::new(0x1a071, ift[3]),
+        RegisterWrite::new(0x1a0c9, ift[4]),
+        RegisterWrite::new(0x1a0d1, ift[5]),
+        RegisterWrite::new(0x101c9, rt.scratch.size_word()),
+        RegisterWrite::new(0x0d471, rt.scratch.tail_word()),
+        RegisterWrite::new(0x1a0f1, rt.scratch.stack_word()),
+        RegisterWrite::new(0x10799, rt.scratch.window_word()),
+        RegisterWrite::new(0x1c830, u64::from(r.pb_slot)),
+        RegisterWrite::new(0x1ca30, r.pm_scratch),
+        RegisterWrite::new(0x16c39, r.pm_scratch),
+        RegisterWrite::new(0x1c910, r.pm_metric),
+        RegisterWrite::new(0x0a5a1, UNK_0A599),
+        RegisterWrite::new(0x0d419, UNK_0D411),
+        RegisterWrite::new(0x1ca10, ids),
+        RegisterWrite::new(0x014a1, ids),
+        RegisterWrite::new(0x0a349, ids),
+        RegisterWrite::new(0x10209, key),
+        RegisterWrite::new(0x1c9f0, key),
+        RegisterWrite::new(0x14320, key),
+        RegisterWrite::new(0x14308, u64::from(r.free_list_slot)),
+        RegisterWrite::new(0x14318, r.ta_status_va | 1),
+        RegisterWrite::new(0x1c880, deflake_2a0),
+        RegisterWrite::new(0x1c898, 1),
+    ];
+    let mut out = [RegisterWrite::new(0, 0); TA_REGISTERS_25G83 + 1];
+    if scs != 0 {
+        out[0] = RegisterWrite::new(SCS_ENABLE, 1);
+        out[1..].copy_from_slice(&base);
+    } else {
+        out[..TA_REGISTERS_25G83].copy_from_slice(&base);
     }
-    push(RegisterWrite::new(0x10131, 0x88));
-    for reg in [
-        0x10121, 0x10129, 0x101b9, 0x1c069, 0x1c071, 0x1c081, 0x1c0a9, 0x10171, 0x10169, 0x0a309,
-        0x1c8e0, 0x1c8e8,
-    ] {
-        push(find(reg, 0)?);
-    }
-    push(find(0x1c898, 0)?);
-    for reg in [
-        0x101e1, 0x1c9e8, 0x1a099, 0x1a0a1, 0x1a069, 0x1a071, 0x1a0c9, 0x1a0d1, 0x101c9, 0x0d471,
-        0x1a0f1, 0x10799, 0x1c830, 0x1ca30, 0x16c39, 0x1c910, 0x0a5a1, 0x0d419, 0x1ca10, 0x014a1,
-        0x0a349, 0x10209, 0x1c9f0, 0x14320, 0x14308, 0x14318,
-    ] {
-        push(find(reg, 0)?);
-    }
-    push(find(0x1c880, 1)?);
-    push(find(0x1c898, 1)?);
-    if n != TA_REGISTERS_25G83 + scs || out[TA_SLOT_INDEX_25G83 as usize + scs].reg != 0x14308 {
+    let n = TA_REGISTERS_25G83 + scs;
+    if out[TA_SLOT_INDEX_25G83 as usize + scs].reg != 0x14308 {
         return Err(EINVAL);
     }
     Ok((out, n))
@@ -1263,24 +1315,40 @@ static_assert!(core::mem::offset_of!(TaDescriptor, status_va) == 0x945);
 unsafe impl Zeroable for TaDescriptor {}
 
 impl TaDescriptor {
-    const ARRAY_OFFSET: u64 = core::mem::offset_of!(Self, registers) as u64;
+    pub(super) const ARRAY_OFFSET: u64 = core::mem::offset_of!(Self, registers) as u64;
     const UNK_876: u32 = u32::MAX;
     const UNK_932: u8 = 0x44;
     const UNK_93C: u8 = 1;
-    const UNK_93E_FIRST_KICK: [u8; 2] = [0xd0, 0x91];
+    pub(super) const UNK_93E_FIRST_KICK: [u8; 2] = [0xd0, 0x91];
 
     /// Writes the complete descriptor except the completion link.
+    #[cfg(any(test, CONFIG_KUNIT = "y"))]
     pub(crate) fn write(&mut self, args: &RenderArgs<'_>) -> Result {
+        let geometry = Geometry::new(args.pass)?;
+        let words = PassWords::new(args.pass)?;
+        self.write_with(args, &geometry, &words)
+    }
+
+    fn write_with(&mut self, args: &RenderArgs<'_>, geometry: &Geometry, words: &PassWords) -> Result {
+        enum TaRegs {
+            G17P([RegisterWrite; TA_REGISTERS_MAX]),
+            V25G83([RegisterWrite; TA_REGISTERS_25G83 + 1], usize),
+        }
+
         let pass = args.pass;
         let resources = args.resources;
-        let geometry = Geometry::new(pass)?;
-        let words = PassWords::new(pass)?;
-        let registers = ta_registers(args, &geometry, &words)?;
         let deflake_2a0_offset =
             user_offset32(offset_va(resources.deflake_va, args.deflake.sub[1])?)?;
         let array_va = offset_va(args.ta.descriptor_va, Self::ARRAY_OFFSET)?;
         let sampler_max = sampler_max(pass.sampler_count)?;
         let stamp_value = args.stamp_value();
+        let scs_register = args.ray_query[0].scratch.enabled();
+        let ta_regs = if args.programs == RegisterPrograms::V25G83 {
+            let (registers, count) = ta_registers_25g83(args, geometry, words)?;
+            TaRegs::V25G83(registers, count)
+        } else {
+            TaRegs::G17P(ta_registers(args, geometry, words)?)
+        };
 
         clear(self);
         self.tag = CommandTag::Tiling as u32;
@@ -1291,17 +1359,21 @@ impl TaDescriptor {
         self.pb_va = resources.pb_va;
         self.scene_va = resources.scene_va;
         self.scene_end_va = resources.scene_end_va;
-        let scs_register = args.ray_query[0].scratch.enabled();
-        self.checkpoints = TA_CHECKPOINTS.map(|count| count + u16::from(scs_register));
         self.unk_48 = (args.ordinal as u32).wrapping_add((args.ordinal / 2) as u32);
-        if args.programs == RegisterPrograms::V25G83 {
-            self.checkpoints = TA_CHECKPOINTS_25G83.map(|count| count + u16::from(scs_register));
-            let (registers, count) = ta_registers_25g83(args, &geometry, &words)?;
-            self.registers.set(array_va, &registers[..count])?;
-        } else if scs_register {
-            self.registers.set(array_va, &registers)?;
-        } else {
-            self.registers.set_without(array_va, &registers, TA_SCS_ENABLE_INDEX)?;
+        match &ta_regs {
+            TaRegs::V25G83(registers, count) => {
+                self.checkpoints = TA_CHECKPOINTS_25G83.map(|c| c + u16::from(scs_register));
+                self.registers.set(array_va, &registers[..*count])?;
+            }
+            TaRegs::G17P(registers) => {
+                self.checkpoints = TA_CHECKPOINTS.map(|c| c + u16::from(scs_register));
+                if scs_register {
+                    self.registers.set(array_va, registers)?;
+                } else {
+                    self.registers
+                        .set_without(array_va, registers, TA_SCS_ENABLE_INDEX)?;
+                }
+            }
         }
         self.tpc_va = resources.tpc_va;
         self.tpc_size = resources.tpc_size;
@@ -1551,7 +1623,7 @@ unsafe impl Zeroable for FragmentDescriptor {}
 
 impl FragmentDescriptor {
     /// Offset of register array `index` within the descriptor.
-    const fn array_offset(index: usize) -> u64 {
+    pub(super) const fn array_offset(index: usize) -> u64 {
         (core::mem::offset_of!(Self, arrays) + index * size_of::<RegisterArray>()) as u64
     }
 
@@ -1608,99 +1680,11 @@ impl FragmentSlot {
 
     /// Writes the complete descriptor except the completion link. The padding
     /// after it is never read.
+    #[cfg(any(test, CONFIG_KUNIT = "y"))]
     pub(crate) fn write(&mut self, args: &RenderArgs<'_>) -> Result {
-        let pass = args.pass;
-        let resources = args.resources;
-        let geometry = Geometry::new(pass)?;
-        let words = PassWords::new(pass)?;
-        let base = args.fragment.descriptor_va;
-        let array_va = |index| offset_va(base, FragmentDescriptor::array_offset(index));
-        let arrays = [array_va(0)?, array_va(1)?, array_va(2)?, array_va(3)?];
-        let timestamp_end_va = timestamp_end_va(resources.timestamp_va)?;
-        let desc = &mut self.descriptor;
-
-        clear(desc);
-        desc.tag = CommandTag::Fragment as u32;
-        desc.submit_sequence = args.ordinal.wrapping_mul(2);
-        desc.context_id = resources.context_id.into();
-        desc.kick_record_va = resources.kick_record_va;
-        desc.pb_va = resources.pb_va;
-        desc.scene_va = resources.scene_va;
-        desc.scene_end_va = resources.scene_end_va;
-        desc.tilemap_va = resources.tilemap_va;
-        desc.msaa_control = pass.msaa_control;
-        desc.samples = 1 << pass.samples_log2;
-        desc.macro_size = geometry.macro_size as u32;
-        desc.merge_upper_x = pass.merge_upper_x;
-        desc.merge_upper_y = pass.merge_upper_y;
-        desc.tiles = geometry.tiles_x * geometry.tiles_y;
-        let scs_register = args.ray_query[1].scratch.enabled();
-        let extra = u16::from(scs_register);
-        desc.checkpoints = FRAGMENT_CHECKPOINTS.map(|count| count + extra);
-        desc.entries = FRAGMENT_REGISTERS as u16 + extra;
-        let registers = fragment_registers(args, &geometry, &words);
-        if args.programs == RegisterPrograms::V25G83 {
-            desc.checkpoints = FRAGMENT_CHECKPOINTS_25G83.map(|count| count + extra);
-            desc.entries = FRAGMENT_REGISTERS_25G83 as u16 + extra;
-            let (registers, count) = fragment_registers_25g83(args, &geometry, &words)?;
-            desc.arrays[0].set(arrays[0], &registers[..count])?;
-        } else if scs_register {
-            desc.arrays[0].set(arrays[0], &registers)?;
-        } else {
-            desc.arrays[0].set_without(arrays[0], &registers, FRAGMENT_SCS_ENABLE_INDEX)?;
-        }
-        desc.arrays[1].set(arrays[1], &partial_store_registers(pass, &words))?;
-        desc.arrays[2].set(arrays[2], &partial_resume_registers(pass, &words))?;
-        desc.arrays[3].set(arrays[3], &partial_load_registers(pass, &words))?;
-        desc.depth_bias_va = pass.depth_bias_va;
-        desc.scissor_va = pass.scissor_va;
-        desc.occlusion_query_va = pass.occlusion_query_va;
-        desc.bg_rsrc_spec = words.bg_rsrc_spec;
-        desc.bg_va = words.bg_va;
-        desc.partial_bg_rsrc_spec = words.partial_bg_rsrc_spec;
-        desc.partial_bg_va = words.partial_bg_va;
-        desc.zls_swizzle = ZLS_SWIZZLE;
-        desc.tib_blocks = words.tib_blocks;
-        desc.aux_fb_flags = words.aux_fb_flags;
-        desc.width = pass.width;
-        desc.height = pass.height;
-        desc.unk_1f50 = UNK_15049;
-        desc.tile_config = words.tile_config;
-        desc.eot_rsrc_spec = words.eot_rsrc_spec as u32;
-        desc.eot_va = words.eot_va;
-        desc.partial_eot_rsrc_spec = words.partial_eot_rsrc_spec as u32;
-        desc.partial_eot_va = words.partial_eot_va;
-        desc.depth_clear = pass.depth_clear;
-        desc.unk_1fac = words.tib_blocks << Self::UNK_1FAC_TIB_SHIFT | Self::UNK_1FAC_BASE;
-        desc.unk_2104 = resources.unk_2104;
-        desc.predecessor_id = resources.fragment_ids.predecessor;
-        desc.unk_210c = resources.unk_210c;
-        desc.unk_2110 = Self::UNK_2110;
-        desc.unk_2124 = Self::UNK_2124;
-        desc.stamp_va = args.fragment.stamp_va;
-        desc.aux_stamp_va = args.fragment.aux_stamp_va;
-        desc.stamp_value = args.stamp_value();
-        desc.qid = args.fragment.qid.into();
-        desc.first_kick = u32::from(args.ordinal == 0);
-        desc.current_id = resources.fragment_ids.current.into();
-        desc.ordinal = args.ordinal as u32;
-        desc.timestamp_start_va = resources.timestamp_va;
-        desc.timestamp_end_va = timestamp_end_va;
-        desc.unk_21a8[..8].copy_from_slice(&resources.timestamp_window[2].to_le_bytes());
-        desc.unk_21a8[8..16].copy_from_slice(&resources.timestamp_window[3].to_le_bytes());
-        desc.unk_21cc = match args.programs == RegisterPrograms::V25G83 {
-            true => FRAGMENT_SLOT_INDEX_25G83 + u8::from(args.ray_query[1].scratch.enabled()),
-            false => Self::UNK_21CC,
-        };
-        desc.free_list_control_va = resources.free_list_control_va;
-        desc.unk_21d6 = Self::UNK_21D6;
-        desc.status_va = resources.fragment_status_va;
-        desc.status_fw_va = resources.fragment_status_fw_va;
-        desc.context_generation = resources.context_generation;
-        desc.unk_2208 = Self::UNK_2208;
-        desc.unk_220c = Self::UNK_220C;
-        desc.unk_222d = Self::UNK_222D;
-        Ok(())
+        let geometry = Geometry::new(args.pass)?;
+        let words = PassWords::new(args.pass)?;
+        write_fragment_descriptor(&mut self.descriptor, args, &geometry, &words)
     }
 
     /// Links the pass to the timestamp of its fragment kick.
@@ -1713,6 +1697,127 @@ impl FragmentSlot {
     }
 }
 
+fn write_fragment_descriptor(
+    desc: &mut FragmentDescriptor,
+    args: &RenderArgs<'_>,
+    geometry: &Geometry,
+    words: &PassWords,
+) -> Result {
+    let pass = args.pass;
+    let resources = args.resources;
+    let base = args.fragment.descriptor_va;
+    let array_va = |index| offset_va(base, FragmentDescriptor::array_offset(index));
+    let arrays = [array_va(0)?, array_va(1)?, array_va(2)?, array_va(3)?];
+    let timestamp_end_va = timestamp_end_va(resources.timestamp_va)?;
+
+    clear(desc);
+    desc.tag = CommandTag::Fragment as u32;
+    desc.submit_sequence = args.ordinal.wrapping_mul(2);
+    desc.context_id = resources.context_id.into();
+    desc.kick_record_va = resources.kick_record_va;
+    desc.pb_va = resources.pb_va;
+    desc.scene_va = resources.scene_va;
+    desc.scene_end_va = resources.scene_end_va;
+    desc.tilemap_va = resources.tilemap_va;
+    desc.msaa_control = pass.msaa_control;
+    desc.samples = 1 << pass.samples_log2;
+    desc.macro_size = geometry.macro_size as u32;
+    desc.merge_upper_x = pass.merge_upper_x;
+    desc.merge_upper_y = pass.merge_upper_y;
+    desc.tiles = geometry.tiles_x * geometry.tiles_y;
+    let scs_register = args.ray_query[1].scratch.enabled();
+    let extra = u16::from(scs_register);
+    desc.checkpoints = FRAGMENT_CHECKPOINTS.map(|count| count + extra);
+    desc.entries = FRAGMENT_REGISTERS as u16 + extra;
+    if args.programs == RegisterPrograms::V25G83 {
+        desc.checkpoints = FRAGMENT_CHECKPOINTS_25G83.map(|count| count + extra);
+        desc.entries = FRAGMENT_REGISTERS_25G83 as u16 + extra;
+        let (registers, count) = fragment_registers_25g83(args, geometry, words)?;
+        desc.arrays[0].set(arrays[0], &registers[..count])?;
+    } else {
+        let registers = fragment_registers(args, geometry, words);
+        if scs_register {
+            desc.arrays[0].set(arrays[0], &registers)?;
+        } else {
+            desc.arrays[0].set_without(arrays[0], &registers, FRAGMENT_SCS_ENABLE_INDEX)?;
+        }
+    }
+    desc.arrays[1].set(arrays[1], &partial_store_registers(pass, words))?;
+    desc.arrays[2].set(arrays[2], &partial_resume_registers(pass, words))?;
+    desc.arrays[3].set(arrays[3], &partial_load_registers(pass, words))?;
+    desc.depth_bias_va = pass.depth_bias_va;
+    desc.scissor_va = pass.scissor_va;
+    desc.occlusion_query_va = pass.occlusion_query_va;
+    desc.bg_rsrc_spec = words.bg_rsrc_spec;
+    desc.bg_va = words.bg_va;
+    desc.partial_bg_rsrc_spec = words.partial_bg_rsrc_spec;
+    desc.partial_bg_va = words.partial_bg_va;
+    desc.zls_swizzle = ZLS_SWIZZLE;
+    desc.tib_blocks = words.tib_blocks;
+    desc.aux_fb_flags = words.aux_fb_flags;
+    desc.width = pass.width;
+    desc.height = pass.height;
+    desc.unk_1f50 = UNK_15049;
+    desc.tile_config = words.tile_config;
+    desc.eot_rsrc_spec = words.eot_rsrc_spec as u32;
+    desc.eot_va = words.eot_va;
+    desc.partial_eot_rsrc_spec = words.partial_eot_rsrc_spec as u32;
+    desc.partial_eot_va = words.partial_eot_va;
+    desc.depth_clear = pass.depth_clear;
+    desc.unk_1fac =
+        words.tib_blocks << FragmentSlot::UNK_1FAC_TIB_SHIFT | FragmentSlot::UNK_1FAC_BASE;
+    desc.unk_2104 = resources.unk_2104;
+    desc.predecessor_id = resources.fragment_ids.predecessor;
+    desc.unk_210c = resources.unk_210c;
+    desc.unk_2110 = FragmentSlot::UNK_2110;
+    desc.unk_2124 = FragmentSlot::UNK_2124;
+    desc.stamp_va = args.fragment.stamp_va;
+    desc.aux_stamp_va = args.fragment.aux_stamp_va;
+    desc.stamp_value = args.stamp_value();
+    desc.qid = args.fragment.qid.into();
+    desc.first_kick = u32::from(args.ordinal == 0);
+    desc.current_id = resources.fragment_ids.current.into();
+    desc.ordinal = args.ordinal as u32;
+    desc.timestamp_start_va = resources.timestamp_va;
+    desc.timestamp_end_va = timestamp_end_va;
+    desc.unk_21a8[..8].copy_from_slice(&resources.timestamp_window[2].to_le_bytes());
+    desc.unk_21a8[8..16].copy_from_slice(&resources.timestamp_window[3].to_le_bytes());
+    desc.unk_21cc = match args.programs == RegisterPrograms::V25G83 {
+        true => FRAGMENT_SLOT_INDEX_25G83 + u8::from(args.ray_query[1].scratch.enabled()),
+        false => FragmentSlot::UNK_21CC,
+    };
+    desc.free_list_control_va = resources.free_list_control_va;
+    desc.unk_21d6 = FragmentSlot::UNK_21D6;
+    desc.status_va = resources.fragment_status_va;
+    desc.status_fw_va = resources.fragment_status_fw_va;
+    desc.context_generation = resources.context_generation;
+    desc.unk_2208 = FragmentSlot::UNK_2208;
+    desc.unk_220c = FragmentSlot::UNK_220C;
+    desc.unk_222d = FragmentSlot::UNK_222D;
+    Ok(())
+}
+
+/// Writes both descriptors of a render pass, deriving [`Geometry`] and
+/// [`PassWords`] once.
+pub(super) fn write_pair(
+    ta: &mut TaDescriptor,
+    fragment: &mut FragmentSlot,
+    args: &RenderArgs<'_>,
+) -> Result {
+    write_pair_descriptors(ta, &mut fragment.descriptor, args)
+}
+
+pub(super) fn write_pair_descriptors(
+    ta: &mut TaDescriptor,
+    fragment: &mut FragmentDescriptor,
+    args: &RenderArgs<'_>,
+) -> Result {
+    let geometry = Geometry::new(args.pass)?;
+    let words = PassWords::new(args.pass)?;
+    ta.write_with(args, &geometry, &words)?;
+    write_fragment_descriptor(fragment, args, &geometry, &words)
+}
+
 #[kunit_tests(asahi_g17_ta_mode)]
 mod ta_mode_tests {
     use super::*;
@@ -1722,18 +1827,22 @@ mod ta_mode_tests {
         variant::{Firmware, Variant, V25F84, V25G83, V26A428},
     };
 
-    fn selected(firmware: &Firmware) -> &'static Variant {
+    /// The variant of the build `firmware` admits for macOS `os_version`.
+    fn selected(firmware: &Firmware, os_version: [u32; 3]) -> &'static Variant {
         match firmware {
             Firmware::Fixed(variant) => variant,
-            Firmware::Identified(builds) => {
-                assert_eq!(builds.len(), 1);
-                builds[0].variant
+            Firmware::Identified(builds) | Firmware::IdentifiedOrUnmeasured { builds, .. } => {
+                let mut matching = builds.iter().filter(|b| b.os_version == os_version);
+                let build = matching.next().unwrap();
+                assert!(matching.next().is_none());
+                build.variant
             }
         }
     }
 
-    /// The variants of the builds T6041 admits: 25F84, 40-core 25G83, 32-core 25G83, and 26B123.
-    fn t6041_variants() -> [&'static Variant; 4] {
+    /// The variants of the builds T6041 admits: 25F84, 40-core 25G83, 32-core 25G83, 40-core
+    /// 26B123, and 32-core 26B123.
+    fn t6041_variants() -> [&'static Variant; 5] {
         let Firmware::Identified(builds) = crate::hw::t6041::CONFIG.firmware else {
             panic!("T6041 must identify its loaded firmware");
         };
@@ -1743,27 +1852,28 @@ mod ta_mode_tests {
             assert_eq!(full.compute, cut.compute);
             assert_eq!(full.programs, cut.programs);
         }
-        assert_eq!(builds[3].variant.ta_mode_1, builds[4].variant.ta_mode_1);
         [
             builds[0].variant,
             builds[1].variant,
             builds[2].variant,
             builds[3].variant,
+            builds[4].variant,
         ]
     }
 
-    /// The TA mode of the non-clustered T6041 builds (25F84, 40-core 25G83, and 26B123).
+    /// The TA mode of the non-clustered T6041 builds (25F84, 40-core 25G83, and 40-core 26B123).
     fn t6041_ta_mode_1() -> bool {
-        let [f84, g83_40, _, b123] = t6041_variants();
+        let [f84, g83_40, _, b123_40, _] = t6041_variants();
         assert_eq!(f84.ta_mode_1, g83_40.ta_mode_1);
-        assert_eq!(f84.ta_mode_1, b123.ta_mode_1);
+        assert_eq!(f84.ta_mode_1, b123_40.ta_mode_1);
         f84.ta_mode_1
     }
 
     #[test]
     fn policy_is_local_to_the_admitted_t6041_builds() {
-        let [f84, g83_40, g83_32, b123] = t6041_variants();
-        let pro = selected(&crate::hw::t6040::CONFIG.firmware);
+        let [f84, g83_40, g83_32, b123_40, b123_32] = t6041_variants();
+        let pro = selected(&crate::hw::t6040::CONFIG.firmware, [26, 6, 2]);
+        let pro_b123 = selected(&crate::hw::t6040::CONFIG.firmware, [27, 2, 0]);
         assert_eq!(f84.compute, crate::g17::fw::compute::ComputeProgram::V25F84);
         assert!(f84.split_firmware_area);
         // 25G83 keeps the M4 Pro's queue and compute rules on the M4 Max.
@@ -1775,27 +1885,41 @@ mod ta_mode_tests {
             assert_eq!(g83.registration, pro.registration);
         }
         // 26B123 runs 25F84's compute program with one firmware area.
-        assert_eq!(b123.compute, f84.compute);
-        assert!(!b123.split_firmware_area);
-        for max in [f84, g83_40, g83_32, b123] {
+        for b123 in [b123_40, b123_32] {
+            assert_eq!(b123.compute, f84.compute);
+            assert!(!b123.split_firmware_area);
+            assert!(b123.render_id_at_create);
+        }
+        for max in [f84, g83_40, g83_32, b123_40, b123_32] {
             assert_eq!(max.programs, RegisterPrograms::V25G83);
         }
-        // 25F84 and 40-core 25G83 keep TA mode 1; 32-core 25G83 tiles clustered with a heap that
-        // may fill the block table.
+        // 25F84 and 40-core 25G83/26B123 keep TA mode 1; 32-core 25G83/26B123 tile clustered
+        // with a heap that may fill the block table.
         assert!(f84.ta_mode_1);
         assert!(g83_40.ta_mode_1);
+        assert!(b123_40.ta_mode_1);
         assert!(!g83_32.ta_mode_1);
+        assert!(!b123_32.ta_mode_1);
         assert_eq!(
             g83_32.tvb_normal_blocks,
             crate::g17::fw::buffer::NORMAL_MAX_BLOCKS_FOUR_CLUSTERS,
         );
+        assert_eq!(
+            b123_32.tvb_normal_blocks,
+            crate::g17::fw::buffer::NORMAL_MAX_BLOCKS_FOUR_CLUSTERS,
+        );
         assert_eq!(g83_40.tvb_normal_blocks, crate::g17::fw::buffer::NORMAL_MAX_BLOCKS);
+        assert_eq!(b123_40.tvb_normal_blocks, crate::g17::fw::buffer::NORMAL_MAX_BLOCKS);
         assert_eq!(f84.tvb_normal_blocks, crate::g17::fw::buffer::NORMAL_MAX_BLOCKS);
         assert_eq!(pro.tvb_normal_blocks, crate::g17::fw::buffer::NORMAL_MAX_BLOCKS);
-        // 26B123 keeps 25F84's TA mode 1 and heap maximum.
-        assert!(b123.ta_mode_1);
-        assert_eq!(b123.tvb_normal_blocks, crate::g17::fw::buffer::NORMAL_MAX_BLOCKS);
         assert!(!pro.ta_mode_1);
+        // The M4 Pro runs 26B123 with the M4 Max's 26B123 rules, but keeps TA mode 0.
+        assert_eq!(pro_b123.compute, b123_40.compute);
+        assert_eq!(pro_b123.split_firmware_area, b123_40.split_firmware_area);
+        assert_eq!(pro_b123.programs, b123_40.programs);
+        assert!(!pro_b123.ta_mode_1);
+        assert_eq!(pro_b123.tvb_normal_blocks, b123_40.tvb_normal_blocks);
+        assert_eq!(pro_b123.render_id_at_create, b123_40.render_id_at_create);
         assert!(!V25F84.ta_mode_1);
         assert!(!V25G83.ta_mode_1);
         assert!(!V26A428.ta_mode_1);

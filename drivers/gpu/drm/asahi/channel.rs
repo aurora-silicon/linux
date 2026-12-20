@@ -137,6 +137,13 @@ where
     pub(crate) fn peek(&mut self, index: usize) -> Option<U> {
         self.get_or_peek(index, true)
     }
+
+    /// Resets host and shared ring cursors to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.rptr = Default::default();
+        self.ring.state.with(|raw, _inner| T::reset(raw));
+        mem::sync();
+    }
 }
 
 /// A transmit (driver->FW) channel.
@@ -236,6 +243,13 @@ where
             Err(ETIMEDOUT)
         })
     }
+
+    /// Resets host and shared ring cursors to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.wptr = 0;
+        self.ring.state.with(|raw, _inner| T::reset(raw));
+        mem::sync();
+    }
 }
 
 /// Device Control channel for global device management commands.
@@ -275,6 +289,11 @@ impl DeviceControlChannel::ver {
     pub(crate) fn wait_for(&mut self, wptr: u32) -> Result {
         self.ch.wait_for(wptr, Self::COMMAND_TIMEOUT_MS)
     }
+
+    /// Resets channel pointers to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.ch.reset();
+    }
 }
 
 /// Pipe channel to submit WorkQueue execution requests.
@@ -306,6 +325,11 @@ impl PipeChannel::ver {
     pub(crate) fn send(&mut self, msg: &PipeMsg::ver) {
         cls_dev_dbg!(PipeCh, self.dev, "Pipe: {:?}\n", msg);
         self.ch.put(msg);
+    }
+
+    /// Resets channel pointers to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.ch.reset();
     }
 }
 
@@ -340,6 +364,11 @@ impl FwCtlChannel {
     /// Waits for a previously submitted Firmware Control command to complete.
     pub(crate) fn wait_for(&mut self, wptr: u32) -> Result {
         self.ch.wait_for(wptr, Self::COMMAND_TIMEOUT_MS)
+    }
+
+    /// Resets channel pointers to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.ch.reset();
     }
 }
 
@@ -484,6 +513,11 @@ impl EventChannel::ver {
             }
         }
     }
+
+    /// Resets channel pointers to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.ch.reset();
+    }
 }
 
 /// Firmware Log channel. This one is pretty special, since it has 6 sub-channels (for different log
@@ -578,6 +612,11 @@ impl FwLogChannel {
             }
         }
     }
+
+    /// Resets channel pointers to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.ch.reset();
+    }
 }
 
 pub(crate) struct KTraceChannel {
@@ -609,6 +648,11 @@ impl KTraceChannel {
         while let Some(msg) = self.ch.get(0) {
             cls_dev_dbg!(KTraceCh, self.dev, "KTrace: {:?}\n", msg);
         }
+    }
+
+    /// Resets channel pointers to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.ch.reset();
     }
 }
 
@@ -677,52 +721,56 @@ impl StatsChannel::ver {
                     cls_dev_dbg!(StatsCh, self.dev, "Stats: {:?}\n", msg);
                     self.record_raw(&msg);
 
+                    let export = module_parameters::stats_export.value() != 0;
                     match &msg {
-                        StatsMsg::ver::PowerOn { .. } => power.power_on(),
-                        StatsMsg::ver::PowerOff { .. } => power.power_off(),
-                        _ => {}
-                    }
-
-                    if module_parameters::stats_export.value() != 0 {
-                        // Retain the latest values for /sys/class/drm/card*/
-                        // device/agx_stats. Read-only with respect to
-                        // scheduling or power behaviour: the firmware already
-                        // sent the message, we only keep what it said.
-                        match &msg {
-                            StatsMsg::ver::Utilization {
-                                timestamp,
-                                util1,
-                                util2,
-                                util3,
-                                util4,
-                            } => {
+                        StatsMsg::ver::Utilization {
+                            timestamp,
+                            util1,
+                            util2,
+                            util3,
+                            util4,
+                        } => {
+                            let util = [*util1, *util2, *util3, *util4]
+                                .into_iter()
+                                .max()
+                                .unwrap_or(0)
+                                .min(100);
+                            #[cfg(CONFIG_APPLE_PMP_REPORT)]
+                            let (start, hz) = self.busy.window_clock(timestamp.0);
+                            let busy = self.busy.utilization(timestamp.0, util);
+                            // SAFETY: both inputs describe the same completed window.
+                            #[cfg(CONFIG_APPLE_PMP_REPORT)]
+                            unsafe {
+                                kernel::bindings::apple_pmp_floor_gpu_account(
+                                    start, timestamp.0, hz, busy, util,
+                                )
+                            };
+                            if export {
                                 self.snap.util1.store(*util1, Ordering::Relaxed);
                                 self.snap.util2.store(*util2, Ordering::Relaxed);
                                 self.snap.util3.store(*util3, Ordering::Relaxed);
                                 self.snap.util4.store(*util4, Ordering::Relaxed);
-                                // busy_ns: utilization-weighted busy time in
-                                // nanoseconds. Each Utilization window
-                                // contributes its duration scaled by the
-                                // busiest subqueue's percentage. MEASURED on
-                                // T6021 (round-3 window): util1..4 read 100
-                                // across a saturated 30 s matmul and 0-2 on
-                                // an idle desktop, while FwBusy timestamp
-                                // deltas (the prior producer) covered 0.17%
-                                // of that matmul.
-                                let util = [*util1, *util2, *util3, *util4]
-                                    .into_iter()
-                                    .max()
-                                    .unwrap_or(0);
-                                let busy = self.busy.utilization(timestamp.0, util);
                                 if busy != 0 {
                                     self.snap.busy_ns.fetch_add(busy, Ordering::Relaxed);
                                 }
                             }
-                            // No Utilization is sent while the GPU is off:
-                            // the next window must not span the gap.
-                            StatsMsg::ver::PowerOn { .. } | StatsMsg::ver::PowerOff { .. } => {
-                                self.busy.power_changed();
+                        }
+                        StatsMsg::ver::PowerOn { .. } | StatsMsg::ver::PowerOff { .. } => {
+                            if matches!(&msg, StatsMsg::ver::PowerOn { .. }) {
+                                power.power_on();
+                            } else {
+                                power.power_off();
                             }
+                            self.busy.power_changed();
+                            // SAFETY: a power transition closes the previous window.
+                            #[cfg(CONFIG_APPLE_PMP_REPORT)]
+                            unsafe { kernel::bindings::apple_pmp_floor_gpu_account(0, 0, 0, 0, 0) };
+                        }
+                        _ => {}
+                    }
+
+                    if export {
+                        match &msg {
                             StatsMsg::ver::PowerState { pstate, .. } => {
                                 self.snap.pstate.store(*pstate, Ordering::Relaxed);
                             }
@@ -836,6 +884,11 @@ impl StatsChannel::ver {
             // The remaining tags are not decoded by the driver.
             _ => {}
         }
+    }
+
+    /// Resets channel pointers to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.ch.reset();
     }
 }
 

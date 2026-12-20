@@ -88,12 +88,15 @@ static int pm_runtime_resume_and_get(struct device *d) {
 static void pm_runtime_put(struct device *d) {
     pm_runtime_put_noidle(d);
     if (!d->refs && d->rpm && d->active) {
+        /* Never suspend with APPLE_PWM_CTRL (offset 0) still driving output. */
+        assert(registers[0] == 0);
         assert(!apple_pwm_runtime_suspend(d));
         d->active = false;
         memset(registers, 0, sizeof(registers)); /* domain loses context */
     }
 }
 static void pm_runtime_enable(struct device *d) { d->rpm = true; }
+static void device_enable_async_suspend(struct device *d) { (void)d; }
 static void pm_runtime_disable(struct device *d) { d->rpm = false; }
 static bool pm_runtime_status_suspended(struct device *d) { return !d->active; }
 static int pm_runtime_set_active(struct device *d) {
@@ -150,15 +153,19 @@ int main(void) {
         assert(pdev.dev.refs == 1 && got.enabled && got.period == 40000);
     }
     puts("PASS enabled output pins power; repeated apply/get_state do not leak");
+    state.duty_cycle = 40000;
+    assert(!apple_pwm_apply(&chip, &pwm, &state));
+    assert(pdev.dev.active && pdev.dev.refs == 1 && clock_model.refs == 1);
+    assert(registers[APPLE_PWM_CTRL / 4] != 0);
     state.duty_cycle = 0;
     assert(!apple_pwm_apply(&chip, &pwm, &state));
     assert(!pdev.dev.active && !pdev.dev.refs && !clock_model.refs);
-    assert(!apple_pwm_get_state(&chip, &pwm, &got) && got.enabled && !got.duty_cycle);
+    assert(!apple_pwm_get_state(&chip, &pwm, &got) && got.enabled && !got.duty_cycle && got.period == 40000);
     assert(!pdev.dev.active && !pdev.dev.refs && !clock_model.refs);
     state.duty_cycle = 10000;
     assert(!apple_pwm_apply(&chip, &pwm, &state));
     assert(pdev.dev.active && pdev.dev.refs == 1 && clock_model.refs == 1);
-    puts("PASS enabled zero-duty output suspends and resumes cleanly");
+    puts("PASS enabled full->zero-duty clears CTRL before suspend and resumes cleanly");
     state.enabled = false;
     assert(!apple_pwm_apply(&chip, &pwm, &state));
     assert(!pdev.dev.active && !pdev.dev.refs && !clock_model.refs);

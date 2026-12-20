@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
+#include <kunit/device.h>
 #include <kunit/test.h>
+#include <linux/debugfs.h>
+#include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/module.h>
 
 #include "afk.h"
+#include "dcp-internal.h"
 #include "dptx-service.h"
 
 static const struct apple_epic_service_ops reusable_ops = {
@@ -340,12 +345,393 @@ static void afk_service_singleton_reannounce_test(struct kunit *test)
 	afk_service_put(owned);
 }
 
+static void afk_service_supersede_aborts_waiter_test(struct kunit *test)
+{
+	struct apple_epic_service *slots, *old, *next;
+	struct completion comp;
+	bool aborted = false;
+	const unsigned int nr = 2;
+	unsigned int i;
+
+	slots = kunit_kcalloc(test, nr, sizeof(*slots), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, slots);
+	for (i = 0; i < nr; i++)
+		spin_lock_init(&slots[i].lock);
+
+	old = afk_test_announce(slots, nr, &singleton_audio_ops, 11);
+	KUNIT_ASSERT_NOT_NULL(test, old);
+	init_completion(&comp);
+	set_bit(2, old->cmd_map);
+	old->cmds[2].completion = &comp;
+	old->cmds[2].aborted = &aborted;
+	old->cmds[2].done = false;
+	old->cmds[2].free_on_ack = false;
+	old->cmds[2].keep_on_abort = false;
+
+	/* Firmware announces channel 15 superseding channel 11 while Close is in flight. */
+	next = afk_test_announce(slots, nr, &singleton_audio_ops, 15);
+	KUNIT_ASSERT_NOT_NULL(test, next);
+	KUNIT_ASSERT_PTR_NE(test, next, old);
+	KUNIT_EXPECT_TRUE(test, completion_done(&comp));
+	KUNIT_EXPECT_TRUE(test, aborted);
+	KUNIT_EXPECT_TRUE(test, old->cmds[2].free_on_ack);
+	KUNIT_EXPECT_PTR_EQ(test, old->cmds[2].completion, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, old->cmds[2].aborted, NULL);
+	/* Slot stays matched and non-reclaimable until the late reply releases cmd_map. */
+	KUNIT_EXPECT_TRUE(test, afk_service_matches(old, 11));
+	KUNIT_EXPECT_FALSE(test, afk_service_reinit(old, NULL, &singleton_audio_ops, 19));
+	clear_bit(2, old->cmd_map);
+	KUNIT_EXPECT_FALSE(test, afk_service_matches(old, 11));
+	KUNIT_EXPECT_TRUE(test, afk_service_reinit(old, NULL, &singleton_audio_ops, 19));
+}
+
+static void afk_service_abort_waiters_rules_test(struct kunit *test)
+{
+	struct apple_epic_service *service = test->priv;
+	struct completion done_comp, ext26_comp, live_comp;
+	bool done_aborted = false, ext26_aborted = false, live_aborted = false;
+
+	KUNIT_ASSERT_TRUE(test, afk_service_reinit(service, NULL, &reusable_ops, 7));
+	init_completion(&done_comp);
+	init_completion(&ext26_comp);
+	init_completion(&live_comp);
+
+	/* Slot 0: already done; abort must leave it alone. */
+	set_bit(0, service->cmd_map);
+	service->cmds[0].done = true;
+	service->cmds[0].completion = &done_comp;
+	service->cmds[0].aborted = &done_aborted;
+
+	/* Slot 1: keep_on_abort (ext26) wakes waiter without enabling free_on_ack. */
+	set_bit(1, service->cmd_map);
+	service->cmds[1].keep_on_abort = true;
+	service->cmds[1].completion = &ext26_comp;
+	service->cmds[1].aborted = &ext26_aborted;
+
+	/* Slot 2: normal in-flight waiter wakes with free_on_ack = true. */
+	set_bit(2, service->cmd_map);
+	service->cmds[2].completion = &live_comp;
+	service->cmds[2].aborted = &live_aborted;
+
+	afk_service_abort_waiters(service);
+
+	KUNIT_EXPECT_FALSE(test, completion_done(&done_comp));
+	KUNIT_EXPECT_FALSE(test, done_aborted);
+	KUNIT_EXPECT_FALSE(test, service->cmds[0].free_on_ack);
+
+	KUNIT_EXPECT_TRUE(test, completion_done(&ext26_comp));
+	KUNIT_EXPECT_TRUE(test, ext26_aborted);
+	KUNIT_EXPECT_FALSE(test, service->cmds[1].free_on_ack);
+
+	KUNIT_EXPECT_TRUE(test, completion_done(&live_comp));
+	KUNIT_EXPECT_TRUE(test, live_aborted);
+	KUNIT_EXPECT_TRUE(test, service->cmds[2].free_on_ack);
+
+	bitmap_zero(service->cmd_map, MAX_PENDING_CMDS);
+}
+
+#if IS_ENABLED(CONFIG_DRM_APPLE)
+
+#define AFK_TEST_RBEP_GETBUF		0x89ULL
+#define AFK_TEST_RBEP_INIT_RX		0x8bULL
+#define AFK_TEST_RBEP_SHUTDOWN		0xc0ULL
+
+struct afk_kunit_env {
+	struct device *dev;
+	struct apple_dcp *dcp;
+	void *devres_group;
+	struct apple_dcp_afkep *ep;
+	bool ack_shutdown;
+};
+
+static struct afk_kunit_env *afk_kunit_active_env;
+
+static int afk_kunit_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
+{
+	struct afk_kunit_env *env = afk_kunit_active_env;
+	u16 type = message >> 48;
+
+	if (env && env->dcp == dcp && env->ack_shutdown &&
+	    type == AFK_TEST_RBEP_SHUTDOWN)
+		complete_all(&env->ep->stopped);
+	return 0;
+}
+
+static void afk_kunit_release_env(void *data)
+{
+	struct afk_kunit_env *env = data;
+
+	if (afk_kunit_active_env == env)
+		afk_kunit_active_env = NULL;
+	if (env->devres_group) {
+		devres_release_group(env->dev, env->devres_group);
+		env->devres_group = NULL;
+	}
+}
+
+static struct afk_kunit_env *afk_kunit_setup_env(struct kunit *test)
+{
+	struct afk_kunit_env *env;
+
+	env = kunit_kzalloc(test, sizeof(*env), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, env);
+	env->dev = kunit_device_register(test, "afk-kunit");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(env->dev));
+	KUNIT_ASSERT_EQ(test, dma_coerce_mask_and_coherent(env->dev, DMA_BIT_MASK(64)), 0);
+
+	env->dcp = kunit_kzalloc(test, sizeof(*env->dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, env->dcp);
+	env->dcp->dev = env->dev;
+	spin_lock_init(&env->dcp->afk_tx_lock);
+	env->dcp->test_send = afk_kunit_send;
+
+	env->devres_group = devres_open_group(env->dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, env->devres_group);
+	afk_kunit_active_env = env;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, afk_kunit_release_env, env), 0);
+
+	env->ep = afk_init(env->dcp, 0x20, NULL);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(env->ep));
+	return env;
+}
+
+struct afk_kunit_busy_work {
+	struct work_struct work;
+	struct apple_dcp_afkep *ep;
+	struct completion entered;
+	bool valid;
+};
+
+static void afk_kunit_busy_worker(struct work_struct *work)
+{
+	struct afk_kunit_busy_work *bw = container_of(work, struct afk_kunit_busy_work, work);
+	struct apple_dcp_afkep *ep = bw->ep;
+
+	complete(&bw->entered);
+	msleep(30);
+	if (ep->rx_scratch && ep->bfr &&
+	    ((u8 *)ep->rx_scratch)[0] == 0x5a &&
+	    ((u8 *)ep->bfr)[64] == 0xa5) {
+		((u8 *)ep->rx_scratch)[1] = 0x3c;
+		((u8 *)ep->bfr)[65] = 0xc3;
+		bw->valid = true;
+	}
+}
+
+/*
+ * devres unwind must stop ep->wq before freeing ep->rx_scratch and ep->bfr,
+ * even though both buffers are allocated asynchronously on ep->wq after
+ * afk_init() registered afk_release_context().
+ */
+static void afk_devres_teardown_drains_wq_before_free_test(struct kunit *test)
+{
+	struct afk_kunit_env *env = afk_kunit_setup_env(test);
+	struct apple_dcp_afkep *ep = env->ep;
+	struct afk_kunit_busy_work *bw;
+	u64 getbuf_msg, init_rx_msg;
+
+	/* GETBUF: size = 0x40 << 6 (4096 bytes), tag = 1. */
+	getbuf_msg = (AFK_TEST_RBEP_GETBUF << 48) | (0x40ULL << 16) | 1ULL;
+	KUNIT_ASSERT_EQ(test, afk_receive_message(ep, getbuf_msg), 0);
+	flush_workqueue(ep->wq);
+	KUNIT_ASSERT_NOT_NULL(test, ep->bfr);
+	KUNIT_EXPECT_TRUE(test, ep->bfr_owned);
+	KUNIT_EXPECT_EQ(test, ep->bfr_size, 0x1000UL);
+
+	/* Header bufsz = 0x400 with total size = 0x4c0 (0x13 << 6) -> stride 0x40. */
+	*(__le32 *)ep->bfr = cpu_to_le32(0x400);
+	init_rx_msg = (AFK_TEST_RBEP_INIT_RX << 48) | (0x13ULL << 16) | 1ULL;
+	KUNIT_ASSERT_EQ(test, afk_receive_message(ep, init_rx_msg), 0);
+	flush_workqueue(ep->wq);
+	KUNIT_ASSERT_NOT_NULL(test, ep->rx_scratch);
+	KUNIT_EXPECT_TRUE(test, ep->rxbfr.ready);
+
+	((u8 *)ep->rx_scratch)[0] = 0x5a;
+	((u8 *)ep->bfr)[64] = 0xa5;
+
+	bw = kunit_kzalloc(test, sizeof(*bw), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bw);
+	bw->ep = ep;
+	init_completion(&bw->entered);
+	INIT_WORK(&bw->work, afk_kunit_busy_worker);
+	queue_work(ep->wq, &bw->work);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&bw->entered, HZ), 0UL);
+
+	/*
+	 * Releasing the devres group while bw is active on ep->wq must drain
+	 * ep->wq inside afk_release_context() before rx_scratch or bfr is freed.
+	 */
+	devres_release_group(env->dev, env->devres_group);
+	env->devres_group = NULL;
+
+	KUNIT_EXPECT_TRUE(test, bw->valid);
+}
+
+/*
+ * afk_shutdown() with a firmware shutdown ACK (or confirmed down firmware)
+ * must reclaim orphaned free_on_ack command DMA buffers and free ep->bfr,
+ * while preserving non-free_on_ack slots.
+ */
+static void afk_shutdown_reclaims_orphaned_cmds_and_bfr_test(struct kunit *test)
+{
+	struct afk_kunit_env *env = afk_kunit_setup_env(test);
+	struct apple_dcp_afkep *ep = env->ep;
+	struct apple_epic_service *svc = &ep->services[0];
+	dma_addr_t rx_dma, tx_dma;
+	void *rxbuf, *txbuf;
+
+	env->ack_shutdown = true;
+
+	ep->bfr = dma_alloc_coherent(env->dev, 0x1000, &ep->bfr_dma, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ep->bfr);
+	ep->bfr_size = 0x1000;
+	ep->bfr_owned = true;
+	ep->rxbfr.ready = true;
+	ep->rx_scratch = kmalloc(0x400, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ep->rx_scratch);
+
+	rxbuf = dma_alloc_coherent(env->dev, 0x100, &rx_dma, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, rxbuf);
+	txbuf = dma_alloc_coherent(env->dev, 0x100, &tx_dma, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, txbuf);
+
+	/* Slot 0: orphaned free_on_ack command with coherent DMA buffers. */
+	__set_bit(0, svc->cmd_map);
+	svc->cmds[0].free_on_ack = true;
+	svc->cmds[0].completion = NULL;
+	svc->cmds[0].rxbuf = rxbuf;
+	svc->cmds[0].rxbuf_dma = rx_dma;
+	svc->cmds[0].rxlen = 0x100;
+	svc->cmds[0].txbuf = txbuf;
+	svc->cmds[0].txbuf_dma = tx_dma;
+	svc->cmds[0].txlen = 0x100;
+
+	/* Slot 1: ext26-style pinned slot (free_on_ack == false) stays untouched. */
+	__set_bit(1, svc->cmd_map);
+	svc->cmds[1].free_on_ack = false;
+	svc->cmds[1].completion = NULL;
+
+	afk_shutdown(ep);
+
+	KUNIT_EXPECT_NULL(test, ep->wq);
+	KUNIT_EXPECT_NULL(test, ep->rx_scratch);
+	KUNIT_EXPECT_NULL(test, ep->bfr);
+	KUNIT_EXPECT_FALSE(test, ep->bfr_owned);
+	KUNIT_EXPECT_FALSE(test, ep->rxbfr.ready);
+	KUNIT_EXPECT_FALSE(test, test_bit(0, svc->cmd_map));
+	KUNIT_EXPECT_FALSE(test, svc->cmds[0].free_on_ack);
+	KUNIT_EXPECT_NULL(test, svc->cmds[0].rxbuf);
+	KUNIT_EXPECT_NULL(test, svc->cmds[0].txbuf);
+	KUNIT_EXPECT_TRUE(test, test_bit(1, svc->cmd_map));
+
+	__clear_bit(1, svc->cmd_map);
+}
+
+/*
+ * When shutdown is not acknowledged by live firmware (and neither crashed nor
+ * s2r_fw_down), afk_shutdown() must keep DMA buffers mapped until firmware
+ * teardown completes (dcp->rtk == NULL at devres release).
+ */
+static void afk_shutdown_unacked_preserves_dma_until_release_test(struct kunit *test)
+{
+	struct afk_kunit_env *env = afk_kunit_setup_env(test);
+	struct apple_dcp_afkep *ep = env->ep;
+	struct apple_epic_service *svc = &ep->services[0];
+	dma_addr_t tx_dma;
+	void *txbuf;
+
+	/* Non-NULL sentinel simulates live RTKit during an unacked shutdown. */
+	env->dcp->rtk = (struct apple_rtkit *)(uintptr_t)0x1;
+	ep->tx_paused = true;
+
+	ep->bfr = dma_alloc_coherent(env->dev, 0x1000, &ep->bfr_dma, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ep->bfr);
+	ep->bfr_size = 0x1000;
+	ep->bfr_owned = true;
+	ep->rx_scratch = kmalloc(0x400, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ep->rx_scratch);
+
+	txbuf = dma_alloc_coherent(env->dev, 0x100, &tx_dma, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, txbuf);
+	__set_bit(0, svc->cmd_map);
+	svc->cmds[0].free_on_ack = true;
+	svc->cmds[0].completion = NULL;
+	svc->cmds[0].txbuf = txbuf;
+	svc->cmds[0].txbuf_dma = tx_dma;
+	svc->cmds[0].txlen = 0x100;
+
+	afk_shutdown(ep);
+
+	KUNIT_EXPECT_NULL(test, ep->wq);
+	KUNIT_EXPECT_NULL(test, ep->rx_scratch);
+	KUNIT_EXPECT_NOT_NULL(test, ep->bfr);
+	KUNIT_EXPECT_TRUE(test, test_bit(0, svc->cmd_map));
+	KUNIT_EXPECT_TRUE(test, svc->cmds[0].free_on_ack);
+
+	/* Once RTKit is gone, devres release reclaims both ep->bfr and slot 0. */
+	env->dcp->rtk = NULL;
+	devres_release_group(env->dev, env->devres_group);
+	env->devres_group = NULL;
+}
+
+static void afk_kunit_remove_debugfs(void *data)
+{
+	debugfs_remove_recursive(data);
+}
+
+/*
+ * afkep->debugfs_entry is borrowed from dcp->ep_debugfs[]: afk_quiesce() must
+ * remove only child service entries and leave the parent directory intact.
+ */
+static void afk_quiesce_preserves_parent_debugfs_test(struct kunit *test)
+{
+	struct afk_kunit_env *env = afk_kunit_setup_env(test);
+	struct apple_dcp_afkep *ep = env->ep;
+	struct dentry *parent, *child, *found, *recreated;
+
+	if (!IS_ENABLED(CONFIG_DEBUG_FS))
+		kunit_skip(test, "CONFIG_DEBUG_FS is disabled");
+
+	parent = debugfs_create_dir("afk-kunit-parent", NULL);
+	if (IS_ERR_OR_NULL(parent))
+		kunit_skip(test, "debugfs_create_dir unavailable");
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, afk_kunit_remove_debugfs, parent), 0);
+
+	child = debugfs_create_dir("DCPAVAudioInterface", parent);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(child));
+
+	ep->debugfs_entry = parent;
+	ep->services[0].debugfs.entry = child;
+
+	afk_quiesce(ep);
+
+	KUNIT_EXPECT_NULL(test, ep->debugfs_entry);
+	KUNIT_EXPECT_NULL(test, ep->services[0].debugfs.entry);
+
+	found = debugfs_lookup("DCPAVAudioInterface", parent);
+	KUNIT_EXPECT_NULL(test, found);
+	if (found)
+		dput(found);
+
+	found = debugfs_lookup("afk-kunit-parent", NULL);
+	KUNIT_EXPECT_PTR_EQ(test, found, parent);
+	if (found)
+		dput(found);
+
+	recreated = debugfs_create_dir("DCPAVAudioInterface", parent);
+	KUNIT_EXPECT_FALSE(test, IS_ERR_OR_NULL(recreated));
+}
+
+#endif
+
 static struct kunit_case afk_service_cases[] = {
 	KUNIT_CASE(afk_service_admission_test),
 	KUNIT_CASE(dptx_service_identity_test),
 	KUNIT_CASE(dptx_service_duplicate_close_test),
 	KUNIT_CASE(afk_service_many_generations_test),
 	KUNIT_CASE(afk_service_singleton_reannounce_test),
+	KUNIT_CASE(afk_service_supersede_aborts_waiter_test),
+	KUNIT_CASE(afk_service_abort_waiters_rules_test),
 	KUNIT_CASE(afk_service_reader_pin_test),
 	KUNIT_CASE(afk_service_pending_reply_test),
 	KUNIT_CASE(afk_service_completed_reader_test),
@@ -354,6 +740,12 @@ static struct kunit_case afk_service_cases[] = {
 	KUNIT_CASE(afk_service_unconverted_owner_test),
 	KUNIT_CASE(afk_service_retired_channel_test),
 	KUNIT_CASE(afk_service_declined_channel_test),
+#if IS_ENABLED(CONFIG_DRM_APPLE)
+	KUNIT_CASE(afk_devres_teardown_drains_wq_before_free_test),
+	KUNIT_CASE(afk_shutdown_reclaims_orphaned_cmds_and_bfr_test),
+	KUNIT_CASE(afk_shutdown_unacked_preserves_dma_until_release_test),
+	KUNIT_CASE(afk_quiesce_preserves_parent_debugfs_test),
+#endif
 	{ }
 };
 

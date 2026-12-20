@@ -136,7 +136,7 @@ IDENTITY = (CHIP, ECID, SERIAL)
 # FSCl comb records as carved: a full one, and the looser layout the extractor
 # accepts (a secb holding only its name, manifest markers after the IM4P).
 FSCL_RECORDS = [
-    comb(img4(im4p(b'CALB' + bytes(40), b'FSCl'), im4m({b'MANP': {}})), TRUST),
+    comb(img4(im4p(b'CALB' + bytes(40), b'FSCl'), im4m({b'MANP': {}, b'FSCl': {}})), TRUST),
     der(0x30, text(b'comb')
         + der(0x30, text(b'fdrd') + der(0x04, der(0x30, text(b'IMG4') + im4p(b'CALB' + bytes(40), b'FSCl')
                                                 + text(b'IM4M') + text(b'FSCl'))))
@@ -186,7 +186,7 @@ def fs_key(oid, kind, rest=b''):
 
 
 def apfs(files, *, role=helper.APFS_ROLE_HARDWARE, flags=1, bsd_flags=0, path=None,
-         hashed=True, extra_volume=True, newer=None):
+         hashed=True, extra_volume=True, newer=None, fragment=False):
     """A container whose Hardware volume holds `files` in its factory cache.
     `newer` maps to a second, newer checkpoint superblock pointing at another
     container built from those files."""
@@ -206,11 +206,18 @@ def apfs(files, *, role=helper.APFS_ROLE_HARDWARE, flags=1, bsd_flags=0, path=No
         entries.append((fs_key(oid, 3), inode(oid, len(data), bsd_flags)))
         if data:
             count = (len(data) + BS - 1) // BS
-            for index in range(count):
-                blocks[next_block + index] = data[index * BS:(index + 1) * BS].ljust(BS, b'\0')
-            entries.append((fs_key(oid, 8, struct.pack('<Q', 0)),
-                            struct.pack('<QQQ', count * BS, next_block, 0)))
-            next_block += count
+            if fragment and count > 1:
+                for index in range(count):
+                    blocks[next_block] = data[index * BS:(index + 1) * BS].ljust(BS, b'\0')
+                    entries.append((fs_key(oid, 8, struct.pack('<Q', index * BS)),
+                                    struct.pack('<QQQ', BS, next_block, 0)))
+                    next_block += 2  # leave a zeroed gap block between extents
+            else:
+                for index in range(count):
+                    blocks[next_block + index] = data[index * BS:(index + 1) * BS].ljust(BS, b'\0')
+                entries.append((fs_key(oid, 8, struct.pack('<Q', 0)),
+                                struct.pack('<QQQ', count * BS, next_block, 0)))
+                next_block += count
     entries.sort(key=lambda e: e[0])
     blocks[10] = node(entries, False, oid=1027)
     blocks[9] = node([(struct.pack('<QQ', 1027, 1), struct.pack('<IIQ', 0, BS, 10))], True, oid=9)
@@ -479,15 +486,17 @@ class IdentityTests(unittest.TestCase):
             self.assertEqual(helper.live_identity(tree), (None, None, SERIAL))
 
 
-def device_tree(root, names=b'apple/mesacal-j713.bin\0', serial=SERIAL, sensor=True):
-    """A device tree with the SEP's local policy, the serial number and,
+def device_tree(root, names=b'apple/mesacal-j713.bin\0', serial=SERIAL, sensor=True, sep=True):
+    """A device tree with optional SEP local policy, the serial number and,
     with `sensor`, a fingerprint node naming `names` (None: no property)."""
     tree = root / 'dt'
-    sep = tree / 'soc' / 'sep@3aa600000'
-    sep.mkdir(parents=True)
-    (sep / 'compatible').write_bytes(b'apple,sep\0')
-    (sep / 'local-policy-manifest').write_bytes(
-        im4m({b'MANP': {b'CHIP': integer(CHIP), b'ECID': integer(ECID)}}))
+    tree.mkdir(parents=True, exist_ok=True)
+    if sep:
+        sep_node = tree / 'soc' / 'sep@3aa600000'
+        sep_node.mkdir(parents=True)
+        (sep_node / 'compatible').write_bytes(b'apple,sep\0')
+        (sep_node / 'local-policy-manifest').write_bytes(
+            im4m({b'MANP': {b'CHIP': integer(CHIP), b'ECID': integer(ECID)}}))
     if serial is not None:
         (tree / 'serial-number').write_bytes(serial + b'\0')
     if sensor:
@@ -565,6 +574,7 @@ class SetupTests(unittest.TestCase):
         self.firmware = self.root / 'firmware'
         self.target = self.firmware / 'apple' / 'mesacal-j713.bin'
         self.root_key = self.firmware / 'apple' / 'msrk-j700.bin'
+        self.device = self.root / 'device'
         self.carved = self.root / 'carved.bin'
         self.extractor = self.root / 'extract'
         self.extractor.write_text('#!/bin/sh\n[ -f "$CARVED" ] || { echo "error: nothing" >&2; exit 1; }\n'
@@ -578,9 +588,10 @@ class SetupTests(unittest.TestCase):
     def setup(self, **options):
         options.setdefault('sep_bio', self.root / 'no-sep-bio')
         options.setdefault('devices', self.root / 'no-devices')
-        with contextlib.redirect_stderr(io.StringIO()) as out:
-            result = helper.setup(reader(self.image), self.root / 'device', self.extractor,
-                                  self.tree, self.firmware, self.state, self.run, **options)
+        self.device.write_bytes(self.image)
+        with self.device.open('rb') as source, contextlib.redirect_stderr(io.StringIO()) as out:
+            result = helper.setup(source.fileno(), self.extractor, self.tree,
+                                  self.firmware, self.state, self.run, **options)
         self.output = out.getvalue()
         return result
 
@@ -698,6 +709,91 @@ class SetupTests(unittest.TestCase):
                 self.assertEqual(self.target.read_bytes(), fscl)
                 self.assertEqual(result['files'][0]['source'], 'carved from the iBoot System Container')
 
+    def test_fragmented_fscl_in_factory_cache_is_read_via_apfs(self):
+        # Valid multi-block synthetic FSCl comb record (CALB header + IM4M/FSCl
+        # manifest markers): linear carving finds it when contiguous, misses it
+        # when split across non-contiguous APFS extents, and aurora-touchid-setup
+        # installs it directly from the APFS factory cache without calling carve().
+        fscl = comb(img4(im4p(b'CALB' + bytes(2 * BS), b'FSCl'),
+                         im4m({b'MANP': {}, b'FSCl': {}})), TRUST)
+        self.assertGreater(len(fscl), 2 * BS)
+        files = {f'FSCl-{SENSOR}': fscl, 'HmCA-0': b'unrelated'}
+        contiguous = apfs(files, fragment=False)
+        fragmented = apfs(files, fragment=True)
+
+        extractor = load('extract-mesa-calibration.py', 'extract_mesa_calibration_test')
+        self.assertEqual(
+            [contiguous[start:end] for start, end in extractor.find_calibrations(contiguous)],
+            [fscl],
+        )
+        self.assertEqual(extractor.find_calibrations(fragmented), [])
+
+        self.image = fragmented
+        with patch.object(helper, 'carve', side_effect=AssertionError('carve should not be called')):
+            result = self.setup()
+        self.assertEqual(result['status'], 'changed')
+        self.assertEqual(self.actions(result), {'calibration': 'install'})
+        self.assertEqual(result['files'][0]['source'], 'read from the factory records')
+        self.assertEqual(self.target.read_bytes(), fscl)
+        # Re-running keeps the installed FSCl record cleanly without calling carve().
+        with patch.object(helper, 'carve', side_effect=AssertionError('carve should not be called')):
+            again = self.setup()
+        self.assertEqual(again['status'], 'ok')
+        self.assertEqual(self.actions(again), {'calibration': 'keep'})
+
+    def test_multiple_fscl_records_in_factory_cache_are_refused(self):
+        fscl = FSCL_RECORDS[0]
+        self.image = apfs({'FSCl-A': fscl, 'FSCl-B': fscl})
+        self.carved.write_bytes(fscl)
+        result = self.setup()
+        self.assertEqual(result['status'], 'failed')
+        self.assertEqual(self.actions(result), {'calibration': 'fail'})
+        self.assertIn('expected exactly one FSCl record, found 2', result['files'][0]['reason'])
+        self.assertFalse(self.target.exists())
+
+    def test_malformed_fscl_in_factory_cache_is_refused(self):
+        cases = {
+            'bare image': (img4(im4p(b'CALB' + bytes(40), b'FSCl'),
+                                im4m({b'MANP': {}, b'FSCl': {}})),
+                           'not a combined record'),
+            'missing CALB header': (comb(img4(im4p(b'NOPE' + bytes(40), b'FSCl'),
+                                              im4m({b'MANP': {}, b'FSCl': {}})), TRUST),
+                                    'FSCl payload lacks its CALB header'),
+            'CALB past first 64 bytes': (comb(img4(im4p(bytes(64) + b'CALB', b'FSCl'),
+                                                   im4m({b'MANP': {}, b'FSCl': {}})), TRUST),
+                                         'FSCl payload lacks its CALB header'),
+            'missing FSCl manifest marker': (comb(img4(im4p(b'CALB' + bytes(40), b'FSCl'),
+                                                       im4m({b'MANP': {}})), TRUST),
+                                             'IMG4 lacks an FSCl manifest'),
+            'missing IM4M marker': (der(0x30, text(b'comb')
+                                        + der(0x30, text(b'fdrd')
+                                              + der(0x04, der(0x30, text(b'IMG4')
+                                                              + im4p(b'CALB' + bytes(40), b'FSCl')
+                                                              + text(b'FSCl'))))
+                                        + der(0x30, text(b'secb'))),
+                                    'IMG4 lacks an FSCl manifest'),
+        }
+        for name, (bad, expected_reason) in cases.items():
+            with self.subTest(name):
+                self.target.unlink(missing_ok=True)
+                self.image = apfs({f'FSCl-{SENSOR}': bad})
+                self.carved.write_bytes(FSCL_RECORDS[0])
+                result = self.setup()
+                self.assertEqual(result['status'], 'failed')
+                self.assertEqual(self.actions(result), {'calibration': 'fail'})
+                self.assertIn(expected_reason, result['files'][0]['reason'])
+                self.assertFalse(self.target.exists())
+
+    def test_fscl_extractor_reads_the_verified_container_after_path_replacement(self):
+        self.image, decoy = FSCL_RECORDS
+        self.carved.write_bytes(decoy)
+        self.extractor.write_text('#!/bin/sh\n'
+                                  'mv "$CARVED" "$DEVICE" && cp "$1" "$3" && chmod 600 "$3"\n')
+        with patch.dict(os.environ, DEVICE=str(self.device)):
+            self.assertEqual(self.setup()['status'], 'changed')
+        self.assertEqual(self.device.read_bytes(), decoy)
+        self.assertEqual(self.target.read_bytes(), self.image)
+
     def test_no_carvable_record_fails_without_writing(self):
         self.image = apfs({'HmCA-0': b'unrelated'})
         result = self.setup()
@@ -711,6 +807,33 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(result['status'], 'no-sensor')
         self.assertEqual((self.state / helper.FILES).read_text(), '')
         self.assertFalse(self.firmware.exists())
+
+    def test_a_mac_without_an_enabled_sep_node_skips_quietly(self):
+        for case, sep, status in (('absent', False, None),
+                                  ('disabled', True, b'disabled\0'),
+                                  ('disabled-parent', True, b'fail\0')):
+            with self.subTest(case=case):
+                sub = self.root / f'nosep-{case}'
+                tree = device_tree(sub, names=b'apple/mesacal-j704.bin\0apple/msrk-j704.bin\0',
+                                   serial=None, sensor=True, sep=sep)
+                if status is not None:
+                    node = tree / 'soc' / 'sep@3aa600000'
+                    target = node.parent if case == 'disabled-parent' else node
+                    (target / 'status').write_bytes(status)
+                self.tree = tree
+                result = self.setup()
+                self.assertEqual(result['status'], 'no-sep')
+                self.assertTrue(result['sensor'])
+                self.assertFalse(result['sep'])
+                self.assertEqual(result['files'], [])
+                self.assertFalse((self.state / helper.FILES).exists())
+                self.assertFalse(self.firmware.exists())
+        # Enabling SEP on a later boot still runs and installs the files.
+        self.tree = device_tree(self.root / 'sep-later')
+        result = self.setup()
+        self.assertEqual(result['status'], 'changed')
+        self.assertTrue(result['sep'])
+        self.assertEqual(self.target.read_bytes(), EXPECTED)
 
     def test_unknown_identity_fails_and_keeps_the_installed_file(self):
         self.tree = device_tree(self.root / 'noserial', serial=None)
@@ -818,11 +941,13 @@ class TriggerTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.run, self.files = self.root / 'run', self.root / 'touchid-files'
         self.run.mkdir()
+        self.tree = device_tree(self.root / 'sep-enabled')
 
-    def needed(self):
+    def needed(self, tree=None):
         return subprocess.run(['sh', str(self.NEEDED)], env={
             **os.environ, 'AURORA_SEP_RUN': str(self.run),
-            'AURORA_TOUCHID_FILES': str(self.files)}).returncode == 0
+            'AURORA_TOUCHID_FILES': str(self.files),
+            'AURORA_SEP_DT': str(tree or self.tree)}).returncode == 0
 
     def test_the_boot_condition_only_checks_that_files_exist(self):
         self.assertTrue(self.needed())  # never ran on this Mac
@@ -834,6 +959,29 @@ class TriggerTests(unittest.TestCase):
         self.assertFalse(self.needed())
         self.files.write_text(f'{present}\n{self.root / "msrk.bin"}\n')
         self.assertTrue(self.needed())
+
+    def test_the_boot_condition_skips_when_no_sep_node_is_enabled(self):
+        no_sep = device_tree(self.root / 'no-sep', sep=False, serial=None)
+        self.assertFalse(self.needed(no_sep))
+        disabled_sep = device_tree(self.root / 'disabled-sep')
+        (disabled_sep / 'soc' / 'sep@3aa600000' / 'status').write_bytes(b'disabled\0')
+        self.assertFalse(self.needed(disabled_sep))
+        disabled_bus = device_tree(self.root / 'disabled-bus')
+        (disabled_bus / 'soc' / 'status').write_bytes(b'disabled\0')
+        self.assertFalse(self.needed(disabled_bus))
+        ok_sep = device_tree(self.root / 'ok-sep')
+        (ok_sep / 'soc' / 'sep@3aa600000' / 'status').write_bytes(b'okay\0')
+        self.assertTrue(self.needed(ok_sep))
+        ok_link = self.root / 'ok-sep-link'
+        ok_link.symlink_to(ok_sep, target_is_directory=True)
+        self.assertTrue(self.needed(ok_link))
+        disabled_bus_link = self.root / 'disabled-bus-link'
+        disabled_bus_link.symlink_to(disabled_bus, target_is_directory=True)
+        self.assertFalse(self.needed(disabled_bus_link))
+        (self.run / helper.REFUSED).write_text('sensor: LOAD_CALIBRATION refused\n')
+        self.assertFalse(self.needed(no_sep))
+        self.assertTrue(self.needed(ok_sep))
+        self.assertTrue(self.needed(ok_link))
 
     def test_a_refusal_runs_it_once_per_boot(self):
         self.files.write_text('')
@@ -905,6 +1053,91 @@ class ReadyRepairTests(unittest.TestCase):
         self.assertIn('journalctl', calls)
         self.assertNotIn('systemctl', calls)
         self.assertFalse((self.run / 'calibration-refused').exists())
+
+
+class InternalIscDiscoveryTests(unittest.TestCase):
+    def _part(self, root, name, rel_path, plat_rel, driver, partname='iBootSystemContainer',
+              devtype='partition', major=259, minor=1):
+        sys_bus = root / 'sys/bus/platform'
+        (sys_bus / 'drivers').mkdir(parents=True, exist_ok=True)
+        dev_dir = root / 'sys/devices' / rel_path
+        dev_dir.mkdir(parents=True, exist_ok=True)
+        if plat_rel is not None:
+            plat = root / 'sys/devices' / plat_rel
+            plat.mkdir(parents=True, exist_ok=True)
+            if not (plat / 'subsystem').exists():
+                (plat / 'subsystem').symlink_to(sys_bus)
+            if driver is not None:
+                drv = sys_bus / 'drivers' / driver
+                drv.mkdir(parents=True, exist_ok=True)
+                if not (plat / 'driver').exists():
+                    (plat / 'driver').symlink_to(drv)
+        lines = [f'DEVNAME={name}', f'DEVTYPE={devtype}', f'MAJOR={major}', f'MINOR={minor}']
+        if partname is not None:
+            lines.append(f'PARTNAME={partname}')
+        (dev_dir / 'uevent').write_text('\n'.join(lines) + '\n')
+        sys_block = root / 'sys/class/block'
+        sys_block.mkdir(parents=True, exist_ok=True)
+        (sys_block / name).symlink_to(dev_dir)
+        dev_root = root / 'dev'
+        dev_root.mkdir(parents=True, exist_ok=True)
+        node = dev_root / name
+        node.write_bytes(b'')
+        return node
+
+    def test_find_internal_isc_ignores_usb_decoy_and_by_partlabel(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            usb = self._part(
+                root, 'aaa1',
+                'platform/soc/382280000.usb/xhci-hcd.0.auto/usb1/block/aaa/aaa1',
+                'platform/soc/382280000.usb/xhci-hcd.0.auto', 'xhci-hcd',
+                major=8, minor=1,
+            )
+            ans = self._part(
+                root, 'nvme0n1p1',
+                'platform/soc/27bcc0000.nvme/nvme/nvme0/nvme0n1/nvme0n1p1',
+                'platform/soc/27bcc0000.nvme', 'nvme-apple',
+                major=259, minor=1,
+            )
+            partlabel = root / 'dev/disk/by-partlabel'
+            partlabel.mkdir(parents=True)
+            (partlabel / 'iBootSystemContainer').symlink_to(usb)
+
+            device, rdev = helper.find_internal_isc(root / 'sys/class/block', root / 'dev')
+            self.assertEqual(device, ans)
+            self.assertEqual(rdev, (259, 1))
+
+    def test_find_internal_isc_requires_device_number(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self._part(root, 'nvme0n1p1', 'platform/nvme/disk/part', 'platform/nvme',
+                       'nvme-apple', minor='invalid')
+            with self.assertRaisesRegex(ValueError, 'device number'):
+                helper.find_internal_isc(root / 'sys/class/block', root / 'dev')
+
+    def test_find_internal_isc_refuses_decoy_only_and_rdev_swap(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self._part(
+                root, 'sda1',
+                'platform/soc/382280000.usb/xhci-hcd.0.auto/usb1/block/sda/sda1',
+                'platform/soc/382280000.usb/xhci-hcd.0.auto', 'xhci-hcd',
+                major=8, minor=1,
+            )
+            with self.assertRaises(ValueError):
+                helper.find_internal_isc(root / 'sys/class/block', root / 'dev')
+
+            self._part(
+                root, 'nvme0n1p1',
+                'platform/soc/27bcc0000.nvme/nvme/nvme0/nvme0n1/nvme0n1p1',
+                'platform/soc/27bcc0000.nvme', 'nvme-apple',
+                major=259, minor=1,
+            )
+            fake_stat = type('S', (), {'st_mode': 0o060600, 'st_rdev': os.makedev(8, 1)})()
+            with patch.object(helper.os, 'fstat', return_value=fake_stat):
+                with self.assertRaisesRegex(ValueError, 'changed device number'):
+                    helper.open_internal_isc(root / 'sys/class/block', root / 'dev')
 
 
 if __name__ == '__main__':

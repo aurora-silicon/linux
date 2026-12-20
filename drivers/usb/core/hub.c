@@ -44,6 +44,9 @@
 #include "otg_productlist.h"
 #include "trace.h"
 
+#define USB_VENDOR_APPLE			0x05ac
+#define USB_PRODUCT_APPLE_USB2_HUB		0x800f
+#define USB_PRODUCT_APPLE_USB3_HUB		0x8010
 #define USB_VENDOR_GENESYS_LOGIC		0x05e3
 #define USB_VENDOR_SMSC				0x0424
 #define USB_PRODUCT_USB5534B			0x5534
@@ -3334,8 +3337,8 @@ static int hub_port_reset(struct usb_hub *hub, int port1,
 		status = set_port_feature(hub->hdev, port1, (warm ?
 					USB_PORT_FEAT_BH_PORT_RESET :
 					USB_PORT_FEAT_RESET));
-		if (status == -ENODEV) {
-			;	/* The hub is gone */
+		if (status == -ENODEV || status == -ESHUTDOWN) {
+			;	/* The hub or its host controller is gone */
 		} else if (status) {
 			dev_err(&port_dev->dev,
 					"cannot %sreset (err = %d)\n",
@@ -3354,6 +3357,7 @@ static int hub_port_reset(struct usb_hub *hub, int port1,
 		 * reset attempts to avoid warm reset loop.
 		 */
 		if (status == 0 || status == -ENOTCONN || status == -ENODEV ||
+		    status == -ESHUTDOWN ||
 		    (status == -EBUSY && i == PORT_RESET_TRIES - 1)) {
 			usb_clear_port_feature(hub->hdev, port1,
 					USB_PORT_FEAT_C_RESET);
@@ -5074,7 +5078,7 @@ static int hub_port_disable(struct usb_hub *hub, int port1, int set_state)
 	}
 	if (port_dev->child && set_state)
 		usb_set_device_state(port_dev->child, USB_STATE_NOTATTACHED);
-	if (ret && ret != -ENODEV)
+	if (ret && ret != -ENODEV && ret != -ESHUTDOWN)
 		dev_err(&port_dev->dev, "cannot disable (err = %d)\n", ret);
 	return ret;
 }
@@ -6504,6 +6508,16 @@ static const struct usb_device_id hub_id_table[] = {
       .driver_info = HUB_QUIRK_DISABLE_AUTOSUSPEND},
     { .match_flags = USB_DEVICE_ID_MATCH_VENDOR
 			| USB_DEVICE_ID_MATCH_PRODUCT,
+      .idVendor = USB_VENDOR_APPLE,
+      .idProduct = USB_PRODUCT_APPLE_USB2_HUB,
+      .driver_info = HUB_QUIRK_DISABLE_AUTOSUSPEND},
+    { .match_flags = USB_DEVICE_ID_MATCH_VENDOR
+			| USB_DEVICE_ID_MATCH_PRODUCT,
+      .idVendor = USB_VENDOR_APPLE,
+      .idProduct = USB_PRODUCT_APPLE_USB3_HUB,
+      .driver_info = HUB_QUIRK_DISABLE_AUTOSUSPEND},
+    { .match_flags = USB_DEVICE_ID_MATCH_VENDOR
+			| USB_DEVICE_ID_MATCH_PRODUCT,
       .idVendor = USB_VENDOR_VIA_LABS,
       .idProduct = USB_PRODUCT_VL122,
       .driver_info = HUB_QUIRK_DISABLE_AUTOSUSPEND},
@@ -6705,7 +6719,8 @@ static int usb_reset_and_verify_device(struct usb_device *udev)
 		 * Other endpoints will be handled by re-enumeration. */
 		usb_ep0_reinit(udev);
 		ret = hub_port_init(parent_hub, udev, port1, i, &descriptor);
-		if (ret >= 0 || ret == -ENOTCONN || ret == -ENODEV)
+		if (ret >= 0 || ret == -ENOTCONN || ret == -ENODEV ||
+		    ret == -ESHUTDOWN)
 			break;
 	}
 	mutex_unlock(hcd->address0_mutex);

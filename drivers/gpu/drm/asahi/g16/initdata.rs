@@ -103,6 +103,7 @@ pub(crate) fn build(
     cfg: &super::Config,
     regs: &super::regs::Regs,
     enabled_cores: u32,
+    allow_idle: bool,
     objects: &mut Objects,
 ) -> Result<(InitData, Channels, u32)> {
     let abi = adt.layout.abi;
@@ -227,8 +228,47 @@ pub(crate) fn build(
         );
         return Err(EINVAL);
     }
+    // The firmware's CS and AFR rows take the ADT's states as they are.
+    let aux = adt.fabric.map(|fabric| {
+        fabric.aux.map(|states| wire::AuxTable {
+            count: states.count,
+            frequency: states.frequency_mhz,
+            voltage: states.mv,
+            sram_floor: states.sram_floor_mv,
+        })
+    });
+    if let Some(aux) = &aux {
+        for (name, table) in ["CS", "AFR"].into_iter().zip(aux) {
+            dev_info!(
+                dev,
+                "G16: {} clock domain: {} states, top {} MHz at {} mV, SRAM floor {} mV\n",
+                name,
+                table.count,
+                table.frequency[table.count - 1],
+                table.voltage[table.count - 1],
+                table.sram_floor
+            );
+        }
+    }
+    let memory_controllers = adt.fabric.map_or(0, |fabric| fabric.memory_controllers);
+    for entry in layout.loaders {
+        // The banked window is one per memory controller, so a machine with fewer has no
+        // registers behind some of it.
+        if adt.fabric.is_some() && entry.banks() > 1 && entry.banks() != memory_controllers as usize
+        {
+            dev_err!(
+                dev,
+                "G16: {} memory controllers in the ADT, {} in the register map\n",
+                memory_controllers,
+                entry.banks()
+            );
+            return Err(ENOTSUPP);
+        }
+    }
     let mut input = wire::Input {
         performance,
+        aux,
+        memory_controllers,
         power_sample_clks,
         power_sample_us,
         power_sample_period_ms,
@@ -307,6 +347,9 @@ pub(crate) fn build(
             .ok_or(EINVAL)?,
         GFP_KERNEL,
     )?;
+    if allow_idle {
+        wire::set_runtime_idle_delays(layout, &mut images[id::GLOBALS]).map_err(|()| EINVAL)?;
+    }
     // Host startup policy: Main and PowerPerformance contain the top row, but the
     // published selectors remain S1 until the thermal owner admits a raise.
     for at in layout.pstate_selectors {

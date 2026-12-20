@@ -6,7 +6,9 @@
 //! flight together, in publication order; both render units alternate slot 33, one at a time. Firmware retirement and a later
 //! distinct retired owner are both required before reuse.
 //! Private backing and old VM leases survive until a distinct replacement fully retires.
-//! Aborted storage remains mapped and quarantined. Pool cursors are never scrubbed.
+//! Aborted storage remains mapped and quarantined, except that render pass slots a passed abort
+//! left come back once a later render retires ([`Slots::abandon`]). Pool cursors are never
+//! scrubbed.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel::{prelude::*, sync::Arc};
@@ -140,6 +142,10 @@ pub(crate) enum Placement {
     /// other records at their own client addresses, sharing ledger index and UMA slot `1 + k`
     /// with base unit k.
     Scs { seeds: u32 },
+    /// A VM's shared compute UMA pool of more than the base seeds
+    /// ([`super::hw::Config::compute_seeds`]): the pool, its freelist and its pool table in
+    /// one large window ([`client::large_compute_pool`]). Never a unit's or a render pool.
+    Large { seeds: u32 },
 }
 
 impl Placement {
@@ -147,6 +153,7 @@ impl Placement {
         match self {
             Placement::Base => client::compute_pool(k),
             Placement::Scs { .. } => client::scs_compute_pool(k),
+            Placement::Large { .. } => client::large_compute_pool(k),
         }
     }
     /// The base of the unit's list, preempt, auxiliary and context records.
@@ -154,20 +161,40 @@ impl Placement {
         match self {
             Placement::Base => client::compute_state(k),
             Placement::Scs { .. } => client::scs_compute_records(k),
+            // Its pool table follows the freelist ([`Self::list`]).
+            Placement::Large { .. } => self.freelist(k),
         }
     }
-    /// The unit's freelist: a base unit's at its state, an SCS unit's right after its pool.
+    /// The unit's freelist: a base unit's at its state, an SCS or large one right after its
+    /// pool.
     pub(crate) fn freelist(self, k: u64) -> u64 {
         match self {
             Placement::Base => client::compute_state(k),
-            Placement::Scs { .. } => self.pool(k) + self.pool_bytes() as u64,
+            Placement::Scs { .. } | Placement::Large { .. } => {
+                self.pool(k) + self.pool_bytes() as u64
+            }
+        }
+    }
+    /// The pool table: at the list offset from the state, a large pool's after its freelist.
+    pub(crate) fn list(self, k: u64) -> u64 {
+        match self {
+            Placement::Large { .. } => self.freelist(k) + self.freelist_bytes() as u64,
+            _ => self.state(k) + client::COMPUTE_LIST_OFF,
+        }
+    }
+    /// The placement of a VM's shared compute UMA pool of `seeds` pages.
+    pub(crate) fn shared_compute(seeds: u32) -> Self {
+        if seeds > super::rt::BASE_SEEDS {
+            Placement::Large { seeds }
+        } else {
+            Placement::Base
         }
     }
     /// Freelist entries of the unit's pool.
     pub(crate) fn seeds(self) -> u32 {
         match self {
             Placement::Base => super::rt::BASE_SEEDS,
-            Placement::Scs { seeds } => seeds,
+            Placement::Scs { seeds } | Placement::Large { seeds } => seeds,
         }
     }
     /// Bytes of the unit's pool: its seeds of 4 KiB.
@@ -181,12 +208,28 @@ impl Placement {
     /// An SCS unit's pool fits [`super::rt::MAX_SCS_SEEDS`] in whole rows, so it and its
     /// freelist fit its window.
     pub(crate) fn check(self) -> Result {
+        self.check_with_limit(super::rt::MAX_SCS_SEEDS)
+    }
+
+    pub(crate) fn check_render(self, wide: bool) -> Result {
+        self.check_with_limit(super::rt::render_geometry(wide).max_seeds)
+    }
+
+    fn check_with_limit(self, limit: u32) -> Result {
         match self {
             Placement::Base => Ok(()),
             Placement::Scs { seeds } => {
-                if seeds == 0
+                if seeds == 0 || seeds % super::rt::SEEDS_PER_ROW != 0 || seeds > limit {
+                    Err(E2BIG)
+                } else {
+                    Ok(())
+                }
+            }
+            // Its pool, freelist and pool table fit one large window.
+            Placement::Large { seeds } => {
+                if seeds <= super::rt::BASE_SEEDS
                     || seeds % super::rt::SEEDS_PER_ROW != 0
-                    || seeds > super::rt::MAX_SCS_SEEDS
+                    || super::rt::window_bytes(seeds) + 0x4000 > client::LARGE_COMPUTE_STRIDE
                 {
                     Err(E2BIG)
                 } else {
@@ -197,14 +240,25 @@ impl Placement {
     }
 }
 const _: () = assert!(
+    super::rt::MAX_RENDER_SEEDS as usize / super::rt::SEEDS_PER_ROW as usize
+        * super::fw::buffer::uma_pools::POOL_TABLE_STRIDE
+        <= 0x4000
+);
+const _: () = assert!(
     sizes::POOL_BYTES == super::rt::BASE_SEEDS as u64 * super::rt::SEED_BYTES
         && super::rt::window_bytes(super::rt::MAX_SCS_SEEDS) <= client::SCS_POOL_WINDOW
 );
+const _: () = assert!(
+    sizes::BASE_COMPUTE_SEEDS == super::rt::BASE_SEEDS
+        && sizes::T6031_COMPUTE_SEEDS % super::rt::SEEDS_PER_ROW == 0
+        && super::rt::window_bytes(sizes::T6031_COMPUTE_SEEDS) + 0x4000
+            <= client::LARGE_COMPUTE_STRIDE
+);
 
-/// Initializes the private pool exactly once, before it is exposed. Never called on reuse.
-/// `seeds` 4-KiB freelist entries and their 2-MiB pool-table rows; 8192 is the 32 MiB pool
-/// every unit had before SCS. The freelist `state` holds every seed, the pool table `list`
-/// every row.
+/// Initializes a pool before it is first exposed, or reseeds a drained shared pool
+/// ([`reseed_uma_pool`]). `seeds` 4-KiB freelist entries and their 2-MiB pool-table rows; 8192
+/// is the 32 MiB pool every unit had before SCS. The freelist `state` holds every seed in its
+/// first `seeds` records, the pool table `list` every row.
 pub(crate) fn init_uma_pool(state: &FwObject, list: &FwObject, pool: u64, seeds: u32) -> Result {
     let seeds = seeds as usize;
     let rows = seeds / super::rt::SEEDS_PER_ROW as usize;
@@ -224,8 +278,57 @@ pub(crate) fn init_uma_pool(state: &FwObject, list: &FwObject, pool: u64, seeds:
         }
         state.write(first * 8, &chunk)?;
     }
+    init_uma_rows(list, pool, seeds as u32)
+}
+
+/// Writes the pool-table rows of a pool of `seeds` entries at `pool` into `list`.
+pub(crate) fn init_uma_rows(list: &FwObject, pool: u64, seeds: u32) -> Result {
+    use super::fw::buffer::uma_pools::{row, POOL_SIZE, POOL_TABLE_STRIDE};
+    let rows = (seeds / super::rt::SEEDS_PER_ROW) as usize;
+    if rows * POOL_TABLE_STRIDE > list.size {
+        return Err(EINVAL);
+    }
     for i in 0..rows {
-        list.w64(i * 64, (1u64 << 61) | (pool + i as u64 * 0x200000))?;
+        list.w64(i * POOL_TABLE_STRIDE, row(pool + i as u64 * POOL_SIZE))?;
+    }
+    Ok(())
+}
+
+/// Byte offset of the last record of the freelist of a pool of `seeds` entries.
+const fn last_uma_record(seeds: u32) -> usize {
+    (super::rt::freelist_records(seeds) as usize - 1) * super::rt::RECORD_BYTES as usize
+}
+
+/// Whether the freelist `state` of a drained pool of `seeds` entries at `pool` still holds its
+/// seed in its first `seeds` records. Then allocator cursors restarted at their seed (head 0,
+/// tail `seeds`) name every page of the pool exactly once, wherever the hardware cursors were.
+///
+/// The freelist is a ring of [`super::rt::freelist_records`] records, more than the pool's
+/// seeds. The hardware takes pages at the head cursor (+0x20) and returns them at the tail
+/// cursor (+0x24). Both wrap at the record count (+0x1c) that bind loads with them. Only a
+/// return writes a record. So after a restart, returns fill the records from `seeds` upwards,
+/// and none reaches the first `seeds` records before one has written the last record of the
+/// ring. That record reads zero until then: the freelist is zeroed when it is allocated,
+/// [`reseed_uma_pool`] clears it, the seed stops short of it, and a returned record holds the
+/// address of a page.
+///
+/// The first record is checked too. Every restart puts the head on it, so if taking a page
+/// wrote its record, the first record would show it.
+///
+/// What the hardware held when its cursors were lost (pages it had taken, returns it had not
+/// written yet) does not matter: the first `seeds` records hold every page exactly once either
+/// way, and with no command in flight no page is in use.
+pub(crate) fn uma_seed_intact(state: &FwObject, pool: u64, seeds: u32) -> Result<bool> {
+    Ok(state.r64(last_uma_record(seeds))? == 0 && state.r64(0)? == pool)
+}
+
+/// Seeds a drained pool afresh ([`init_uma_pool`]), and clears the last record of its
+/// freelist if returns reached it, so that [`uma_seed_intact`] can trust the seed again.
+pub(crate) fn reseed_uma_pool(state: &FwObject, list: &FwObject, pool: u64, seeds: u32) -> Result {
+    init_uma_pool(state, list, pool, seeds)?;
+    let last = last_uma_record(seeds);
+    if state.r64(last)? != 0 {
+        state.w64(last, 0)?;
     }
     Ok(())
 }
@@ -252,6 +355,10 @@ impl ComputeSlot {
         cmds: &UnitCmds,
     ) -> Result<Self> {
         placement.check()?;
+        // A large pool is only ever a VM's shared one; its window holds no unit records.
+        if matches!(placement, Placement::Large { .. }) {
+            return Err(EINVAL);
+        }
         let sh = Class::Shared;
         let state = placement.state(k);
         // Keep the per-VM UMA manager descriptor and submission counter in one VM-free Class::Fw
@@ -317,7 +424,7 @@ impl ComputeSlot {
             barrier: cmds.barrier.clone(),
             context_store: alloc(
                 o,
-                0x40000,
+                fw_factory.compute_layout().context_store_size,
                 sh,
                 Client::nc(state + client::COMPUTE_CONTEXT_OFF),
                 0,
@@ -347,16 +454,20 @@ impl ComputeSlot {
     /// Unit `k` sharing its VM's [`super::resources::SharedComputeUma`] descriptor and pool.
     /// Keeps no reference to any specific UMA slot so the VM can migrate on quarantine without
     /// rebuilding per-unit arenas.
-    pub(crate) fn new_shared_in(o: &mut Objects, k: u64, cmds: &UnitCmds) -> Result<Self> {
+    pub(crate) fn new_shared_in(
+        o: &mut Objects,
+        fw_factory: &Factory,
+        k: u64,
+        cmds: &UnitCmds,
+    ) -> Result<Self> {
         let sh = Class::Shared;
-        let state = Placement::Base.state(k);
         Ok(Self {
             its: alloc(o, 16, sh, None, 0, false)?,
             preempt: alloc(
                 o,
                 0x4000,
                 sh,
-                Client::nc(state + client::COMPUTE_PREEMPT_OFF),
+                Client::nc(client::compute_preempt(k)),
                 0,
                 false,
             )?,
@@ -365,20 +476,13 @@ impl ComputeSlot {
             barrier: cmds.barrier.clone(),
             context_store: alloc(
                 o,
-                0x40000,
+                fw_factory.compute_layout().context_store_size,
                 sh,
-                Client::nc(state + client::COMPUTE_CONTEXT_OFF),
+                Client::nc(client::compute_context(k)),
                 0,
                 false,
             )?,
-            aux: alloc(
-                o,
-                0x4000,
-                sh,
-                Client::nc(state + client::COMPUTE_AUX_OFF),
-                0,
-                false,
-            )?,
+            aux: alloc(o, 0x4000, sh, Client::nc(client::compute_aux(k)), 0, false)?,
             private_uma: None,
         })
     }
@@ -400,7 +504,7 @@ impl ComputeSlot {
         }
         self.seq.fill(0, 0, 0x300)?;
         self.aux.fill(0, 0, 0x4000)?;
-        self.context_store.fill(0, 0, 0x40000)?;
+        self.context_store.fill(0, 0, self.context_store.size)?;
         self.preempt.fill(0, 0, 0x4000)
     }
 }
@@ -489,6 +593,7 @@ pub(crate) struct PassSlot {
     pub(crate) pre: KVec<Arc<FwObject>>,
     pub(crate) tpc: Arc<FwObject>,
     pub(crate) tilemap: Arc<FwObject>,
+    pub(crate) ct_meta: Option<Arc<FwObject>>,
     pub(crate) heap: Arc<FwObject>,
     pub(crate) scene_user: Arc<FwObject>,
     pub(crate) scene_list: Arc<FwObject>,
@@ -513,7 +618,13 @@ pub(crate) struct PassSlot {
 impl PassSlot {
     /// Allocates pass slot `i`'s objects, with their client leaf classes, around the
     /// device-lifetime command records `cmds` of index `i`.
-    pub(crate) fn new(o: &mut Objects, i: u64, pre_records: u32, cmds: &PassCmds) -> Result<Self> {
+    pub(crate) fn new(
+        o: &mut Objects,
+        i: u64,
+        pre_records: u32,
+        cmds: &PassCmds,
+        ct_meta_size: usize,
+    ) -> Result<Self> {
         let sh = Class::Shared;
         let off = client::pass_off(i);
         let tpc = if i >= sizes::BASE_RENDER_SLOTS as u64 {
@@ -558,6 +669,18 @@ impl PassSlot {
             0,
             false,
         )?;
+        let ct_meta = if ct_meta_size > 0 {
+            Some(alloc(
+                o,
+                ct_meta_size,
+                sh,
+                Client::nc(client::CT_META + off),
+                0,
+                false,
+            )?)
+        } else {
+            None
+        };
         let heap = alloc(
             o,
             0x4000,
@@ -595,6 +718,7 @@ impl PassSlot {
             pre,
             tpc,
             tilemap,
+            ct_meta,
             heap,
             scene_user,
             scene_list,
@@ -634,6 +758,7 @@ impl PassSlot {
         tilemap_start: u64,
         tilemap_len: u64,
         heap_dirty: u64,
+        ct_meta_dirty: u64,
     ) -> Result {
         if tilemap_len != 0 {
             self.tilemap
@@ -641,6 +766,11 @@ impl PassSlot {
         }
         if heap_dirty != 0 {
             self.heap.fill(0, 0, heap_dirty as usize)?;
+        }
+        if ct_meta_dirty != 0 {
+            if let Some(ct_meta) = self.ct_meta.as_deref() {
+                ct_meta.fill(0, 0, ct_meta_dirty as usize)?;
+            }
         }
         Ok(())
     }
@@ -651,11 +781,12 @@ impl PassSlot {
         tilemap_start: u64,
         tilemap_len: u64,
         heap_dirty: u64,
+        ct_meta_dirty: u64,
         full: bool,
         stats: &mut SlotStats,
     ) -> Result {
         if !full {
-            self.scrub_clean(tilemap_start, tilemap_len, heap_dirty)?;
+            self.scrub_clean(tilemap_start, tilemap_len, heap_dirty, ct_meta_dirty)?;
             stats.tilemap_clear_bytes = stats.tilemap_clear_bytes.saturating_add(tilemap_len);
             stats.pass_scrubs = stats.pass_scrubs.saturating_add(1);
             return Ok(());
@@ -674,6 +805,9 @@ impl PassSlot {
         stats.tilemap_clear_bytes = stats.tilemap_clear_bytes.saturating_add(tilemap_len);
         self.aux.fill(0, 0, 0x20000)?;
         self.heap.fill(0, 0, 0x4000)?;
+        if let Some(ct_meta) = self.ct_meta.as_deref() {
+            ct_meta.fill(0, 0, ct_meta.size)?;
+        }
         self.scene.fill(0, 0, super::fw::work::scene::SIZE)?;
         self.scene_user.fill(0, 0, 0x10000)?;
         self.scene_list
@@ -716,6 +850,64 @@ impl PassSlot {
     }
 }
 
+/// Device-lifetime UMA manager records per hardware compute UMA slot. The firmware's slot
+/// table can still name one record (the shared manager it bound last); the host rewrites only
+/// a record the table does not name, which takes a second record ([`Slots::bind_compute_uma`]).
+pub(crate) const UMA_RECORDS: usize = 2;
+const _: () = assert!(UMA_RECORDS == 2);
+/// [`Claims::uma_rec`] of a flight that names no slot record.
+pub(crate) const NO_UMA_RECORD: u8 = UMA_RECORDS as u8;
+/// Bitmask covering every shared manager record (`0..UMA_RECORDS`).
+const ALL_SHARED_UMA_DIRTY: u8 = (1u8 << UMA_RECORDS) - 1;
+/// Dirty bit for an aborted private (SCS) manager on a hardware compute UMA slot.
+const PRIVATE_UMA_DIRTY: u8 = 1u8 << UMA_RECORDS;
+/// Maximum distinct aborted `FwLease`s retained per hardware compute UMA slot (both shared
+/// manager records plus up to two concurrent private units sharing `k % COMPUTE_UMA_SLOTS`).
+const ABORTED_UMA_SLOTS: usize = UMA_RECORDS + 2;
+
+/// Retains `item` in `entries` without duplicating an identical `Arc`. Returns `false` only if
+/// `entries` has no free slot left for a new distinct reference.
+fn retain_unique<T, const M: usize>(entries: &mut [Option<Arc<T>>; M], item: Arc<T>) -> bool {
+    if entries
+        .iter()
+        .any(|slot| slot.as_ref().is_some_and(|prev| Arc::ptr_eq(prev, &item)))
+    {
+        return true;
+    }
+    for slot in entries.iter_mut() {
+        if slot.is_none() {
+            *slot = Some(item);
+            return true;
+        }
+    }
+    false
+}
+
+/// What the firmware's compute UMA slot table names for one hardware slot, as far as the host
+/// knows. The 26B123 firmware installs a manager there when a command naming it starts (bind
+/// loads the incoming record only and never saves the outgoing manager) and clears the entry
+/// when it saves a manager: after a command finishes with COMPLETED equal to `*counter`, it
+/// copies the hardware allocator cursors back into the record.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum UmaBound {
+    /// Nothing: never used, or the last private unit there was saved.
+    None,
+    /// Record `0..UMA_RECORDS` of the slot.
+    Record(u8),
+    /// A private (SCS) unit's own descriptor.
+    Private,
+}
+
+/// The shared manager that last ran in a slot: its record holds its allocator cursors, saved when
+/// its last command completed, and nothing replaced it in the slot since.
+#[derive(Copy, Clone)]
+struct UmaLive {
+    id: u64,
+    rec: u8,
+    /// [`ComputeOwners::uma_live_gen`] when it was bound.
+    gen: u64,
+}
+
 #[derive(Copy, Clone)]
 pub(crate) struct Claims {
     pub(crate) slot: [u32; sizes::COMPUTE_SLOTS],
@@ -734,6 +926,12 @@ pub(crate) struct Claims {
     /// `Slots::scrub_gen` observed when these claims were published; a recovery invalidation
     /// advances `scrub_gen` so in-flight slots still force a full scrub after retiring.
     pub(crate) scrub_gen: u64,
+    /// The UMA manager record (`0..UMA_RECORDS`, else [`NO_UMA_RECORD`]) of hardware compute
+    /// UMA slot `uma_slot` the shared-UMA commands name, and the hardware compute UMA slots
+    /// whose own descriptors private (SCS) commands name.
+    pub(crate) uma_rec: u8,
+    pub(crate) uma_slot: u8,
+    pub(crate) uma_private: u32,
 }
 impl Claims {
     pub(crate) const fn new() -> Self {
@@ -749,6 +947,9 @@ impl Claims {
             ct_count: 0,
             rotating: true,
             scrub_gen: 0,
+            uma_rec: NO_UMA_RECORD,
+            uma_slot: 0,
+            uma_private: 0,
         }
     }
 }
@@ -779,6 +980,17 @@ pub(crate) struct SlotStats {
     pub(crate) tpc_clear_bytes: u64,
     pub(crate) tilemap_clear_bytes: u64,
     pub(crate) pass_scrubs: u64,
+    /// Shared compute UMA manager records rebuilt, those of them that reseeded their freelist,
+    /// and residency invalidations ([`Slots::bind_compute_uma`],
+    /// [`Slots::invalidate_compute_uma`]).
+    pub(crate) uma_rebuilds: u64,
+    pub(crate) uma_reseeds: u64,
+    pub(crate) uma_invalidations: u64,
+    /// Render pass slots, compute units and compute UMA slots abandoned by a passed abort and
+    /// released by a later retirement ([`Slots::abandon`]).
+    pub(crate) pass_releases: u64,
+    pub(crate) compute_releases: u64,
+    pub(crate) compute_uma_releases: u64,
 }
 
 /// Displacement ledger and VM leases of the compute units (see [`Slots`]).
@@ -791,24 +1003,58 @@ pub(crate) struct ComputeOwners {
     /// descriptor when a later owner displaces it, after its VM's client closed.
     arena: [Option<Arc<super::resources::ComputeArena>>; sizes::COMPUTE_UNITS],
     pending_arena: [Option<Arc<super::resources::ComputeArena>>; sizes::COMPUTE_UNITS],
-    /// VM-free firmware leases keeping each hardware compute UMA slot's `descriptor` + `counter`
-    /// mapped in context-0 UAT across closed-VM reclaim until a later compute retirement
-    /// overwrites firmware `uma_mgr_table[COMPUTE_UMA_SLOT + slot]`.
+    /// VM-free firmware leases keeping each hardware compute UMA slot's `counter` (and a private
+    /// unit's `descriptor`; a shared manager's record is device-lifetime) mapped in context-0 UAT
+    /// across closed-VM reclaim until a later compute retirement overwrites firmware
+    /// `uma_mgr_table[COMPUTE_UMA_SLOT + slot]`.
     retained_uma: [Option<Arc<FwLease>>; sizes::COMPUTE_UMA_SLOTS],
+    /// Distinct aborted `FwLease`s explicitly retained per hardware compute UMA slot until a
+    /// post-abort clean retirement on that slot displaces them (or `Slots` drops).
+    aborted_uma: [[Option<Arc<FwLease>>; ABORTED_UMA_SLOTS]; sizes::COMPUTE_UMA_SLOTS],
+    /// Compute UMA residency per hardware slot ([`Slots::bind_compute_uma`]): what the firmware
+    /// slot table named last, the shared manager that ran there last, and the shared and private
+    /// (SCS) commands in flight there. Only identities and counts are kept: no VM storage stays
+    /// alive for the ledger.
+    uma_bound: [UmaBound; sizes::COMPUTE_UMA_SLOTS],
+    uma_live: [Option<UmaLive>; sizes::COMPUTE_UMA_SLOTS],
+    uma_shared_flights: [u32; sizes::COMPUTE_UMA_SLOTS],
+    uma_private_flights: [u32; sizes::COMPUTE_UMA_SLOTS],
+    /// Advanced whenever the saved cursors of shared managers are no longer used
+    /// ([`Slots::invalidate_compute_uma`]).
+    uma_live_gen: u64,
+    /// A shared manager ran since the last advance of [`Self::uma_live_gen`].
+    uma_held: bool,
+    /// Advanced whenever no drained shared freelist is trusted to hold its seed, whatever it
+    /// shows ([`super::resources::SharedComputeUmaInner::init_record`]): after a system sleep
+    /// or a recovery ([`Slots::restart_compute_uma`]), or a shared command that failed
+    /// ([`Slots::mark_dirty`]) or was aborted ([`Slots::quarantine`]).
+    uma_seed_gen: u64,
     pending_uma: [Option<Arc<FwLease>>; sizes::COMPUTE_UNITS],
     pending_uma_slot: [usize; sizes::COMPUTE_UNITS],
     /// In-flight VM-shared compute UMA backing (`None` for private/SCS units). Dropped on clean
-    /// retirement (`retained_uma[slot]` keeps the VM-free `FwLease`) and moved into
-    /// `quarantined_shared_uma[slot]` on abort so an aborted flight's 32 MiB pool stays mapped
-    /// until reboot while the VM migrates to a fresh slot.
+    /// retirement (`retained_uma[slot]` keeps the VM-free `FwLease`) and retained in
+    /// `quarantined_shared_uma[slot]` on abort until a post-abort clean retirement on that slot
+    /// displaces it (or `Slots` drops on permanent quarantine).
     pending_shared_uma: [Option<Arc<super::resources::SharedComputeUma>>; sizes::COMPUTE_UNITS],
     quarantined_shared_uma:
-        [Option<Arc<super::resources::SharedComputeUma>>; sizes::COMPUTE_UMA_SLOTS],
+        [[Option<Arc<super::resources::SharedComputeUma>>; UMA_RECORDS]; sizes::COMPUTE_UMA_SLOTS],
     /// Last retired hardware compute UMA slot index on each unit (`COMPUTE_UMA_SLOTS` = unset),
     /// forcing a full work write when a VM migrates to a fresh UMA slot.
     owner_uma_slot: [usize; sizes::COMPUTE_UNITS],
     /// Bitmask of permanently quarantined hardware compute UMA slots (`0..COMPUTE_UMA_SLOTS`).
     uma_quarantined: u32,
+    /// Hardware compute UMA slots abandoned by a passed abort: `(pipe_mask, sequence)` at
+    /// abandon, cleared pipe-by-pipe once nothing is in flight on the slot and a later compute
+    /// published on each pipe in `pipe_mask` retires cleanly.
+    uma_abandoned: [(u32, u64); sizes::COMPUTE_UMA_SLOTS],
+    /// Bitmask of shared manager records (`0..UMA_RECORDS`) and [`PRIVATE_UMA_DIRTY`] dirtied by
+    /// a passed abort on each hardware compute UMA slot; cleared only when a post-abort clean
+    /// compute flight on that same slot retires with a non-dirty manager and overwrites firmware
+    /// `uma_mgr_table[COMPUTE_UMA_SLOT + slot]`.
+    uma_dirty_recs: [u8; sizes::COMPUTE_UMA_SLOTS],
+    /// Publication sequence when [`Self::uma_dirty_recs`] was last updated on each slot; only a
+    /// clean retirement published strictly after this sequence proves displacement.
+    uma_dirty_seq: [u64; sizes::COMPUTE_UMA_SLOTS],
     /// Force a full scrub on next claim (first use, cancel, error, or firmware recovery).
     scrub_full: [bool; sizes::COMPUTE_UNITS],
     /// Whether the most recent claim of each compute unit required a full scrub/work write.
@@ -896,13 +1142,15 @@ impl PendingScrub {
             let last = d.tilemap_last.load(Ordering::Acquire);
             let already = d.tilemap_clean.load(Ordering::Acquire);
             let heap = d.heap.load(Ordering::Acquire);
+            let ct_meta = d.ct_meta.load(Ordering::Acquire);
             let target = if last != 0 { dirty.min(last) } else { dirty };
             let len = target.saturating_sub(already);
-            match pass.scrub_clean(already, len, heap) {
+            match pass.scrub_clean(already, len, heap, ct_meta) {
                 Ok(()) => {
                     // Order scrubbed WC bytes before clearing dirty / publishing clean_mask.
                     super::engine::wmb();
                     d.heap.store(0, Ordering::Release);
+                    d.ct_meta.store(0, Ordering::Release);
                     if target >= dirty {
                         d.tilemap.store(0, Ordering::Release);
                         d.tilemap_clean.store(0, Ordering::Release);
@@ -1035,6 +1283,16 @@ impl ScrubQueue {
     }
 }
 
+/// Claimable compute units kept idle while compute is in flight, so that a recovery abandoning
+/// every in-flight compute unit still leaves one to claim for the compute that releases them
+/// ([`Lifetime::admits`]).
+const COMPUTE_RESERVE: u32 = 1;
+
+/// Render pass slots kept idle while renders are in flight, so that a recovery abandoning all
+/// of them still leaves one to claim for the render that releases them
+/// ([`Lifetime::admits`]).
+const RENDER_RESERVE: u32 = 2;
+
 /// Displacement ledger and VM leases of the render pass slots (see [`Slots`]).
 pub(crate) struct RenderOwners {
     lifetime: Lifetime<{ sizes::RENDER_SLOTS }>,
@@ -1082,19 +1340,32 @@ impl Slots {
             scrub: Arc::new(ScrubState::new(), GFP_KERNEL)?,
             compute: KBox::init(
                 init!(ComputeOwners {
-                    lifetime: Lifetime::new(true),
+                    lifetime: Lifetime::new(true).reserve(COMPUTE_RESERVE),
                     owner: [const { None }; sizes::COMPUTE_UNITS],
                     pending_retarget: [None; sizes::COMPUTE_UNITS],
                     pending_owner: [const { None }; sizes::COMPUTE_UNITS],
                     arena: [const { None }; sizes::COMPUTE_UNITS],
                     pending_arena: [const { None }; sizes::COMPUTE_UNITS],
                     retained_uma: [const { None }; sizes::COMPUTE_UMA_SLOTS],
+                    aborted_uma: [const { [const { None }; ABORTED_UMA_SLOTS] };
+                        sizes::COMPUTE_UMA_SLOTS],
+                    uma_bound: [UmaBound::None; sizes::COMPUTE_UMA_SLOTS],
+                    uma_live: [None; sizes::COMPUTE_UMA_SLOTS],
+                    uma_shared_flights: [0; sizes::COMPUTE_UMA_SLOTS],
+                    uma_private_flights: [0; sizes::COMPUTE_UMA_SLOTS],
+                    uma_live_gen: 0,
+                    uma_held: false,
+                    uma_seed_gen: 0,
                     pending_uma: [const { None }; sizes::COMPUTE_UNITS],
                     pending_uma_slot: [sizes::COMPUTE_UMA_SLOTS; sizes::COMPUTE_UNITS],
                     pending_shared_uma: [const { None }; sizes::COMPUTE_UNITS],
-                    quarantined_shared_uma: [const { None }; sizes::COMPUTE_UMA_SLOTS],
+                    quarantined_shared_uma: [const { [const { None }; UMA_RECORDS] };
+                        sizes::COMPUTE_UMA_SLOTS],
                     owner_uma_slot: [sizes::COMPUTE_UMA_SLOTS; sizes::COMPUTE_UNITS],
                     uma_quarantined: 0,
+                    uma_abandoned: [(0, 0); sizes::COMPUTE_UMA_SLOTS],
+                    uma_dirty_recs: [0; sizes::COMPUTE_UMA_SLOTS],
+                    uma_dirty_seq: [0; sizes::COMPUTE_UMA_SLOTS],
                     scrub_full: [true; sizes::COMPUTE_UNITS],
                     last_full: [true; sizes::COMPUTE_UNITS],
                 }),
@@ -1103,7 +1374,7 @@ impl Slots {
             render: KBox::init(
                 init!(RenderOwners {
                     // Every render queue pair feeds the TA and FS engines in publication order.
-                    lifetime: Lifetime::new(true).ordered(),
+                    lifetime: Lifetime::new(true).ordered().reserve(RENDER_RESERVE),
                     owner: [const { None }; sizes::RENDER_SLOTS],
                     pending_retarget: [None; sizes::RENDER_SLOTS],
                     pending_owner: [const { None }; sizes::RENDER_SLOTS],
@@ -1135,20 +1406,30 @@ impl Slots {
         }
         Ok(self.render.lifetime.generation(k))
     }
+    fn uma_held_mask(&self) -> u32 {
+        let mut mask = self.compute.uma_quarantined;
+        for (slot, &(pipes, _)) in self.compute.uma_abandoned.iter().enumerate() {
+            if pipes != 0 {
+                mask |= 1u32 << slot;
+            }
+        }
+        mask & COMPUTE_UMA_MASK
+    }
     pub(crate) fn compute_exhausted(&self) -> bool {
         // Ledger indices above the most units a VM gets never have an owner.
         self.compute
             .lifetime
             .exhausted_within(super::params::compute_units())
-            || (self.compute.uma_quarantined & COMPUTE_UMA_MASK) == COMPUTE_UMA_MASK
+            || self.uma_held_mask() == COMPUTE_UMA_MASK
     }
-    /// Bitmask of permanently quarantined hardware compute UMA slots (`0..COMPUTE_UMA_SLOTS`).
+    /// Bitmask of held hardware compute UMA slots (`0..COMPUTE_UMA_SLOTS`): permanently
+    /// quarantined or abandoned and awaiting release.
     pub(crate) fn quarantined_compute_uma_mask(&self) -> u32 {
-        self.compute.uma_quarantined
+        self.uma_held_mask()
     }
-    /// Whether any hardware compute UMA slot in `uma_mask` has been permanently quarantined.
+    /// Whether any hardware compute UMA slot in `uma_mask` is held (quarantined or abandoned).
     pub(crate) fn compute_uma_quarantined(&self, uma_mask: u32) -> bool {
-        (self.compute.uma_quarantined & uma_mask) != 0
+        (self.uma_held_mask() & uma_mask) != 0
     }
     /// Whether none of the first `n` compute units (a VM's own) can ever be claimed again.
     #[allow(dead_code)]
@@ -1156,11 +1437,11 @@ impl Slots {
         self.compute.lifetime.exhausted_within(n)
     }
     /// Whether none of the compute units in `mask` (bit `k` -> unit `k`) can ever be claimed.
-    pub(crate) fn compute_exhausted_in_mask(&self, mask: u32) -> bool {
+    pub(crate) fn compute_exhausted_in_mask(&self, mask: u64) -> bool {
         self.compute.lifetime.exhausted_in_mask(mask)
     }
     /// Bitmask of permanently quarantined compute units (`0..COMPUTE_UNITS`).
-    pub(crate) fn quarantined_compute_mask(&self) -> u32 {
+    pub(crate) fn quarantined_compute_mask(&self) -> u64 {
         self.compute.lifetime.quarantined_mask()
     }
     pub(crate) fn render_exhausted(&self) -> bool {
@@ -1176,11 +1457,18 @@ impl Slots {
             .lifetime
             .any_quarantined_within(super::resources::BASE_COMPUTE_UNITS)
     }
-    /// Whether any base render pass slot (`0..BASE_RENDER_SLOTS`) is permanently quarantined.
-    pub(crate) fn base_render_quarantined(&self) -> bool {
-        self.render
-            .lifetime
-            .any_quarantined_within(super::resources::BASE_RENDER_SLOTS)
+    /// Bitmask of compute pipes (`0..COMPUTE_PIPES`) holding abandoned compute units or compute
+    /// UMA slots awaiting release by a later clean retirement on the same pipe.
+    pub(crate) fn abandoned_compute_pipes(&self) -> u32 {
+        let mut pipes = self.compute.lifetime.abandoned_pipes();
+        for &(slot_pipes, _) in &self.compute.uma_abandoned {
+            pipes |= slot_pipes;
+        }
+        pipes
+    }
+    /// Bitmask of permanently quarantined render pass slots (`0..RENDER_SLOTS`).
+    pub(crate) fn quarantined_render_mask(&self) -> u64 {
+        self.render.lifetime.quarantined_mask()
     }
     pub(crate) fn lifetime_counts(&self) -> [super::pools::lifetime::Counts; 2] {
         [self.compute.lifetime.counts(), self.render.lifetime.counts()]
@@ -1191,7 +1479,10 @@ impl Slots {
         (0..n.min(sizes::COMPUTE_UNITS)).any(|k| self.compute.lifetime.available(k))
     }
     /// Whether any compute unit in `mask` can be claimed now.
-    pub(crate) fn compute_available_in_mask(&self, mask: u32) -> bool {
+    pub(crate) fn compute_available_in_mask(&self, mask: u64) -> bool {
+        if !self.compute.lifetime.admits(0) {
+            return false;
+        }
         let mut rem = mask;
         while rem != 0 {
             let k = rem.trailing_zeros() as usize;
@@ -1206,11 +1497,11 @@ impl Slots {
     /// Pipe 0 may claim any bit in `mask`; secondary pipes stay in
     /// `PIPE1_COMPUTE_START..COMPUTE_UNITS` so `0..PIPE1_COMPUTE_START` only ever hold pipe-0
     /// leases.
-    pub(crate) fn compute_available_in_mask_for_pipe(&self, mask: u32, pipe: usize) -> bool {
+    pub(crate) fn compute_available_in_mask_for_pipe(&self, mask: u64, pipe: usize) -> bool {
         let allowed = if pipe == 0 {
             mask
         } else {
-            mask & !((1u32 << sizes::PIPE1_COMPUTE_START) - 1)
+            mask & !((1u64 << sizes::PIPE1_COMPUTE_START) - 1)
         };
         self.compute_available_in_mask(allowed)
     }
@@ -1218,16 +1509,19 @@ impl Slots {
     #[allow(dead_code)]
     pub(crate) fn compute_available_for_pipe(&self, n: usize, pipe: usize) -> bool {
         let limit = n.min(sizes::COMPUTE_UNITS);
-        let mask = if limit >= 32 {
-            u32::MAX
+        let mask = if limit >= 64 {
+            u64::MAX
         } else {
-            (1u32 << limit) - 1
+            (1u64 << limit) - 1
         };
         self.compute_available_in_mask_for_pipe(mask, pipe)
     }
     /// Whether one of the first `n` render pass slots can be claimed now.
     #[allow(dead_code)]
     pub(crate) fn pass_available(&self, n: usize) -> bool {
+        if !self.render.lifetime.admits(self.pass_busy) {
+            return false;
+        }
         let mut saw_scrubbing = false;
         let limit = n.min(sizes::RENDER_SLOTS);
         for k in 0..limit {
@@ -1399,11 +1693,7 @@ impl Slots {
                     self.scrub.waiter.store(true, Ordering::SeqCst);
                 }
                 if !self.scrub.is_scrubbing(k) {
-                    self.render.owner[k] = None;
-                    self.render.arena[k] = None;
-                    self.render.scrub_full[k] = true;
-                    self.render.last_full[k] = true;
-                    self.scrub.clear_clean(k);
+                    self.drop_pass_lease(k);
                 } else {
                     remaining = true;
                 }
@@ -1412,6 +1702,43 @@ impl Slots {
             }
         }
         remaining
+    }
+    /// Forgets the last owner of idle, displaced render pass slot `k`.
+    fn drop_pass_lease(&mut self, k: usize) {
+        self.render.owner[k] = None;
+        self.render.arena[k] = None;
+        self.render.scrub_full[k] = true;
+        self.render.last_full[k] = true;
+        self.scrub.clear_clean(k);
+    }
+    /// Releases the leases of VM `vm_id`, which has no render left, on the render pass slots
+    /// `slots`, so that the arena backing them can go while the VM stays open. A lease may go in
+    /// the state [`Self::reclaim_closed`] needs. Returns `false`, and releases nothing, if one
+    /// may not yet.
+    pub(crate) fn release_idle_passes(
+        &mut self,
+        vm_id: u64,
+        slots: core::ops::Range<usize>,
+    ) -> bool {
+        let owns = |lease: &Option<Arc<super::vm::VmState>>| {
+            lease.as_ref().is_some_and(|vm| vm.id == vm_id)
+        };
+        for k in slots.clone() {
+            let idle = self.pass_busy & (1u64 << k) == 0
+                && self.render.lifetime.available(k)
+                && self.render.pending_owner[k].is_none()
+                && self.render.pending_arena[k].is_none()
+                && !self.scrub.is_scrubbing(k);
+            if owns(&self.render.pending_owner[k]) || (owns(&self.render.owner[k]) && !idle) {
+                return false;
+            }
+        }
+        for k in slots {
+            if owns(&self.render.owner[k]) {
+                self.drop_pass_lease(k);
+            }
+        }
+        true
     }
     /// Compute units published and not yet retired.
     pub(crate) fn compute_published(&self) -> u32 {
@@ -1431,12 +1758,12 @@ impl Slots {
     pub(crate) fn free_compute_in(&self, n: usize) -> u32 {
         self.free_compute_in_for_pipe(n, 0)
     }
-    /// Available compute units in `mask` eligible for `pipe`.
-    pub(crate) fn free_compute_in_mask_for_pipe(&self, mask: u32, pipe: usize) -> u32 {
+    /// Reserve-adjusted claimable compute units in `mask` eligible for `pipe`.
+    pub(crate) fn free_compute_in_mask_for_pipe(&self, mask: u64, pipe: usize) -> u32 {
         let mut rem = if pipe == 0 {
             mask
         } else {
-            mask & !((1u32 << sizes::PIPE1_COMPUTE_START) - 1)
+            mask & !((1u64 << sizes::PIPE1_COMPUTE_START) - 1)
         };
         let mut count = 0u32;
         while rem != 0 {
@@ -1446,16 +1773,16 @@ impl Slots {
                 count += 1;
             }
         }
-        count
+        count.min(self.compute.lifetime.admissible())
     }
     /// Available compute units within the first `n` units eligible for `pipe`.
     #[allow(dead_code)]
     pub(crate) fn free_compute_in_for_pipe(&self, n: usize, pipe: usize) -> u32 {
         let limit = n.min(sizes::COMPUTE_UNITS);
-        let mask = if limit >= 32 {
-            u32::MAX
+        let mask = if limit >= 64 {
+            u64::MAX
         } else {
-            (1u32 << limit) - 1
+            (1u64 << limit) - 1
         };
         self.free_compute_in_mask_for_pipe(mask, pipe)
     }
@@ -1469,9 +1796,13 @@ impl Slots {
         self.scrub.clear_all_clean();
     }
 
-    /// Forces a full scrub on the next claim of the units in `f` (after an affected error).
+    /// Forces a full scrub on the next claim of the units in `f` (after an affected error) and,
+    /// if `f` ran shared compute commands, a reseed at the next rebuild of every shared manager.
     #[allow(dead_code)]
     pub(crate) fn mark_dirty(&mut self, f: &Claims) {
+        if f.uma_rec != NO_UMA_RECORD {
+            self.distrust_compute_uma_seeds();
+        }
         for &k in &f.slot[..(f.slot_count as usize).min(f.slot.len())] {
             if let Some(dirty) = self.compute.scrub_full.get_mut(k as usize) {
                 *dirty = true;
@@ -1520,7 +1851,7 @@ impl Slots {
         vm_id: Option<u64>,
         pipe: usize,
     ) -> Result<Option<usize>> {
-        if f.slot_count as usize >= f.slot.len() {
+        if f.slot_count as usize >= f.slot.len() || !self.compute.lifetime.admits(0) {
             return Ok(None);
         }
         // Prefer a warm unit already owned by `vm_id` (`!scrub_full`), then an unowned unit,
@@ -1531,18 +1862,18 @@ impl Slots {
         let allowed = if pipe == 0 {
             mask
         } else {
-            mask & !((1u32 << sizes::PIPE1_COMPUTE_START) - 1)
+            mask & !((1u64 << sizes::PIPE1_COMPUTE_START) - 1)
         };
         if allowed == 0 {
             return Ok(None);
         }
         let n = sizes::COMPUTE_UNITS;
         let base_cursor = (self.cursor as usize) % n;
-        let p0_mask = (1u32 << sizes::PIPE1_COMPUTE_START) - 1;
+        let p0_mask = (1u64 << sizes::PIPE1_COMPUTE_START) - 1;
         // On pipe 0, prefer pipe-0-exclusive units (`0..PIPE1_COMPUTE_START`) before spilling
         // into secondary-pipe units (`PIPE1_COMPUTE_START..COMPUTE_UNITS`) so concurrent
         // secondary pipes keep maximum unit headroom.
-        let tiers: [u32; 2] = if pipe == 0 {
+        let tiers: [u64; 2] = if pipe == 0 {
             [allowed & p0_mask, allowed & !p0_mask]
         } else {
             [allowed, 0]
@@ -1556,7 +1887,7 @@ impl Slots {
                 }
                 for i in 0..n {
                     let k = (base_cursor + i) % n;
-                    if (tier & (1u32 << k)) != 0
+                    if (tier & (1u64 << k)) != 0
                         && !self.compute.scrub_full[k]
                         && self.compute.owner[k]
                             .as_ref()
@@ -1576,7 +1907,7 @@ impl Slots {
                     }
                     for i in 0..n {
                         let k = (base_cursor + i) % n;
-                        if (tier & (1u32 << k)) != 0
+                        if (tier & (1u64 << k)) != 0
                             && self.compute.owner[k].is_none()
                             && self.compute.lifetime.claim(k)
                         {
@@ -1595,7 +1926,7 @@ impl Slots {
                 }
                 for i in 0..n {
                     let k = (base_cursor + i) % n;
-                    if (tier & (1u32 << k)) != 0 && self.compute.lifetime.claim(k) {
+                    if (tier & (1u64 << k)) != 0 && self.compute.lifetime.claim(k) {
                         chosen = Some(k);
                         break 'any;
                     }
@@ -1639,6 +1970,9 @@ impl Slots {
         geo: &Geometry,
         picked: u64,
     ) -> Option<usize> {
+        if !self.render.lifetime.admits(self.pass_busy | picked) {
+            return None;
+        }
         let n = arena.passes.len().min(sizes::RENDER_SLOTS);
         let mut fallback = None;
         let mut saw_scrubbing = false;
@@ -1690,8 +2024,8 @@ impl Slots {
         self.pick_pass_in_for(resources, geo, picked, None)
     }
     /// Selects a render pass slot in `resources` with capacity for `geo`, preferring slots
-    /// already owned by `vm_id` (clean before dirty) and unowned slots before retargeting
-    /// another VM's warm pass slot.
+    /// already owned by `vm_id` (already-scrubbed first, then smallest remaining synchronous WC
+    /// scrub span) and unowned slots before retargeting another VM's warm pass slot.
     pub(crate) fn pick_pass_in_for(
         &self,
         resources: &super::resources::Prepared,
@@ -1699,15 +2033,28 @@ impl Slots {
         picked: u64,
         vm_id: Option<u64>,
     ) -> Option<usize> {
+        if !self.render.lifetime.admits(self.pass_busy | picked) {
+            return None;
+        }
         let n = resources.render_passes().ok()?.min(sizes::RENDER_SLOTS);
-        let mut same_clean_partial = None;
-        let mut same_dirty = None;
+        let mut same_fallback: Option<(usize, u64, bool)> = None;
         let mut unowned_clean = None;
         let mut unowned_dirty = None;
         let mut other_full_clean = None;
-        let mut other_clean_partial = None;
-        let mut other_dirty = None;
+        let mut other_fallback: Option<(usize, u64, bool)> = None;
         let mut saw_scrubbing = false;
+        let better_fallback =
+            |best: &mut Option<(usize, u64, bool)>, k: usize, bytes: u64, clean: bool| {
+                let replace = match *best {
+                    None => true,
+                    Some((_, best_bytes, best_clean)) => {
+                        bytes < best_bytes || (bytes == best_bytes && clean && !best_clean)
+                    }
+                };
+                if replace {
+                    *best = Some((k, bytes, clean));
+                }
+            };
         for i in 0..n {
             let k = (self.pass_cursor as usize + i) % n;
             let Ok(p) = resources.render_pass(k) else {
@@ -1723,12 +2070,16 @@ impl Slots {
                     continue;
                 }
                 let clean = self.scrub.is_clean(k);
-                let full_clean = clean
-                    && resources.render_pass_dirty(k).is_ok_and(|d| {
-                        let need = d.tilemap.load(Ordering::Acquire).min(geo.tilemap_bytes);
-                        need <= d.tilemap_clean.load(Ordering::Acquire)
-                            && d.heap.load(Ordering::Acquire) == 0
-                    });
+                let sync_bytes = resources.render_pass_dirty(k).map_or(u64::MAX, |d| {
+                    let need = d.tilemap.load(Ordering::Acquire).min(geo.tilemap_bytes);
+                    let already = d.tilemap_clean.load(Ordering::Acquire);
+                    let heap = d.heap.load(Ordering::Acquire);
+                    let ct_meta = d.ct_meta.load(Ordering::Acquire);
+                    need.saturating_sub(already)
+                        .saturating_add(heap)
+                        .saturating_add(ct_meta)
+                });
+                let full_clean = clean && sync_bytes == 0;
                 if let Some(id) = vm_id {
                     let same_vm = !self.render.scrub_full[k]
                         && self.render.owner[k].as_ref().is_some_and(|o| o.id == id);
@@ -1736,11 +2087,7 @@ impl Slots {
                         if full_clean {
                             return Some(k);
                         }
-                        if clean {
-                            same_clean_partial.get_or_insert(k);
-                        } else {
-                            same_dirty.get_or_insert(k);
-                        }
+                        better_fallback(&mut same_fallback, k, sync_bytes, clean);
                     } else if self.render.owner[k].is_none() {
                         if full_clean {
                             unowned_clean.get_or_insert(k);
@@ -1749,27 +2096,22 @@ impl Slots {
                         }
                     } else if full_clean {
                         other_full_clean.get_or_insert(k);
-                    } else if clean {
-                        other_clean_partial.get_or_insert(k);
                     } else {
-                        other_dirty.get_or_insert(k);
+                        better_fallback(&mut other_fallback, k, sync_bytes, clean);
                     }
                 } else if full_clean {
                     return Some(k);
-                } else if clean {
-                    other_clean_partial.get_or_insert(k);
                 } else {
-                    other_dirty.get_or_insert(k);
+                    better_fallback(&mut other_fallback, k, sync_bytes, clean);
                 }
             }
         }
-        if let Some(k) = same_clean_partial
-            .or(same_dirty)
+        if let Some(k) = same_fallback
+            .map(|(k, _, _)| k)
             .or(unowned_clean)
             .or(unowned_dirty)
             .or(other_full_clean)
-            .or(other_clean_partial)
-            .or(other_dirty)
+            .or(other_fallback.map(|(k, _, _)| k))
         {
             return Some(k);
         }
@@ -1828,7 +2170,7 @@ impl Slots {
         if full {
             let prev_tpc = arena.tpc_dirty[k].load(Ordering::Acquire);
             let prev_tilemap = arena.tilemap_dirty[k].load(Ordering::Acquire);
-            if let Err(e) = p.scrub(prev_tpc, 0, prev_tilemap, 0x4000, true, &mut self.stats) {
+            if let Err(e) = p.scrub(prev_tpc, 0, prev_tilemap, 0x4000, 0, true, &mut self.stats) {
                 self.render.lifetime.cancel(k);
                 return Err(e);
             }
@@ -1837,17 +2179,20 @@ impl Slots {
             arena.tilemap_last[k].store(0, Ordering::Relaxed);
             arena.tilemap_clean[k].store(0, Ordering::Relaxed);
             arena.heap_dirty[k].store(0, Ordering::Relaxed);
+            arena.ct_meta_dirty[k].store(0, Ordering::Relaxed);
         } else {
             let prev_dirty = arena.tilemap_dirty[k].load(Ordering::Acquire);
             let already = arena.tilemap_clean[k].load(Ordering::Acquire);
             let heap = arena.heap_dirty[k].load(Ordering::Acquire);
+            let ct_meta = arena.ct_meta_dirty[k].load(Ordering::Acquire);
             let delta = prev_dirty.saturating_sub(already);
-            if !(pre_cleaned && delta == 0 && heap == 0) {
-                if let Err(e) = p.scrub(0, already, delta, heap, false, &mut self.stats) {
+            if !(pre_cleaned && delta == 0 && heap == 0 && ct_meta == 0) {
+                if let Err(e) = p.scrub(0, already, delta, heap, ct_meta, false, &mut self.stats) {
                     self.render.lifetime.cancel(k);
                     return Err(e);
                 }
                 arena.heap_dirty[k].store(0, Ordering::Relaxed);
+                arena.ct_meta_dirty[k].store(0, Ordering::Relaxed);
                 arena.tilemap_dirty[k].store(0, Ordering::Relaxed);
                 arena.tilemap_clean[k].store(0, Ordering::Relaxed);
             }
@@ -1882,7 +2227,7 @@ impl Slots {
         if full {
             let prev_tpc = d.tpc.load(Ordering::Acquire);
             let prev_tilemap = d.tilemap.load(Ordering::Acquire);
-            if let Err(e) = p.scrub(prev_tpc, 0, prev_tilemap, 0x4000, true, &mut self.stats) {
+            if let Err(e) = p.scrub(prev_tpc, 0, prev_tilemap, 0x4000, 0, true, &mut self.stats) {
                 self.render.lifetime.cancel(k);
                 return Err(e);
             }
@@ -1891,21 +2236,24 @@ impl Slots {
             d.tilemap_last.store(0, Ordering::Relaxed);
             d.tilemap_clean.store(0, Ordering::Relaxed);
             d.heap.store(0, Ordering::Relaxed);
+            d.ct_meta.store(0, Ordering::Relaxed);
         } else {
             // On clean same-VM reuse, zero only the uncleaned overlap with the current pass's
-            // tilemap (`already..need`) and the active heap span; preserve the high-water mark
-            // in `d.tilemap` for cross-VM or recovery full scrubs.
+            // tilemap (`already..need`), active heap span, and clustering metadata; preserve the
+            // high-water mark in `d.tilemap` for cross-VM or recovery full scrubs.
             let prev_dirty = d.tilemap.load(Ordering::Acquire);
             let already = d.tilemap_clean.load(Ordering::Acquire);
             let heap = d.heap.load(Ordering::Acquire);
+            let ct_meta = d.ct_meta.load(Ordering::Acquire);
             let need = prev_dirty.min(tilemap_bytes);
             let delta = need.saturating_sub(already);
-            if !(pre_cleaned && delta == 0 && heap == 0) {
-                if let Err(e) = p.scrub(0, already, delta, heap, false, &mut self.stats) {
+            if !(pre_cleaned && delta == 0 && heap == 0 && ct_meta == 0) {
+                if let Err(e) = p.scrub(0, already, delta, heap, ct_meta, false, &mut self.stats) {
                     self.render.lifetime.cancel(k);
                     return Err(e);
                 }
                 d.heap.store(0, Ordering::Relaxed);
+                d.ct_meta.store(0, Ordering::Relaxed);
                 if prev_dirty != 0 && need >= prev_dirty {
                     d.tilemap.store(0, Ordering::Relaxed);
                     d.tilemap_clean.store(0, Ordering::Relaxed);
@@ -1936,6 +2284,162 @@ impl Slots {
             old_generation: old.generation,
             new_generation: new.generation,
         })
+    }
+
+    /// The slot record `shared`'s next command names, or `None` while it has to wait (a
+    /// retirement on the slot repolls publication). [`Self::note_compute_uma_published`]
+    /// records the use once it is visible.
+    ///
+    /// The firmware saves and unbinds a shared manager when its last command completes, so a
+    /// slot whose commands all retired holds no binding: its next user binds afresh. So, in order:
+    /// - The manager's record is current in this residency generation (its own commands are in
+    ///   flight, or it drained and nothing since displaced or invalidated it: see
+    ///   [`Self::invalidate_compute_uma`]): keep its record and write nothing.
+    /// - Commands of another user of the slot (a private SCS unit, or this manager while its
+    ///   binding is uncertain) are in flight: wait. Another VM's manager never runs in the slot
+    ///   at the same time (the engine's UMA conflict check).
+    /// - Otherwise its saved cursors are not used (displaced, or an idle power-down, a sleep or
+    ///   a recovery since): rebuild a record the slot table did not name last
+    ///   ([`super::resources::SharedComputeUmaInner::init_record`] restarts the cursors and
+    ///   COMPLETED together, and reseeds the drained freelist only if it may no longer hold
+    ///   its seed).
+    pub(crate) fn bind_compute_uma(
+        &mut self,
+        shared: &Arc<super::resources::SharedComputeUma>,
+    ) -> Result<Option<usize>> {
+        let slot = shared.uma_slot_idx;
+        if slot >= sizes::COMPUTE_UMA_SLOTS {
+            return Err(EINVAL);
+        }
+        let c = &mut self.compute;
+        if let Some(live) = c.uma_live[slot] {
+            if live.id == shared.id && live.gen == c.uma_live_gen {
+                return Ok(Some(live.rec as usize));
+            }
+        }
+        if shared.outstanding() != 0 || c.uma_private_flights[slot] != 0 {
+            return Ok(None);
+        }
+        let rec = (0..UMA_RECORDS)
+            .find(|&r| {
+                c.uma_bound[slot] != UmaBound::Record(r as u8)
+                    && (c.uma_dirty_recs[slot] & (1u8 << r)) == 0
+            })
+            .ok_or(EINVAL)?;
+        let reseeded = shared.init_record(rec, c.uma_seed_gen)?;
+        self.stats.uma_rebuilds = self.stats.uma_rebuilds.saturating_add(1);
+        if reseeded {
+            self.stats.uma_reseeds = self.stats.uma_reseeds.saturating_add(1);
+        }
+        Ok(Some(rec))
+    }
+
+    /// Whether a private (SCS) command may bind its own descriptor in hardware compute UMA slot
+    /// `slot` now: no shared manager's commands are in flight there.
+    pub(crate) fn compute_uma_private_ready(&self, slot: usize) -> bool {
+        self.compute
+            .uma_shared_flights
+            .get(slot)
+            .is_some_and(|&flights| flights == 0)
+    }
+
+    /// Records a visible publication of `count` commands of `shared` naming slot record
+    /// `f.uma_rec`.
+    pub(crate) fn note_compute_uma_published(
+        &mut self,
+        f: &Claims,
+        shared: &super::resources::SharedComputeUma,
+        count: u32,
+    ) {
+        let (slot, rec) = (f.uma_slot as usize, f.uma_rec as usize);
+        if rec >= UMA_RECORDS || slot >= sizes::COMPUTE_UMA_SLOTS || slot != shared.uma_slot_idx {
+            return;
+        }
+        let c = &mut self.compute;
+        c.uma_bound[slot] = UmaBound::Record(rec as u8);
+        c.uma_live[slot] = Some(UmaLive {
+            id: shared.id,
+            rec: rec as u8,
+            gen: c.uma_live_gen,
+        });
+        c.uma_shared_flights[slot] = c.uma_shared_flights[slot].saturating_add(count);
+        c.uma_held = true;
+        shared.note_published(count);
+    }
+
+    /// Records a visible publication of private (SCS) commands in the slots `f.uma_private`:
+    /// each binds its own descriptor there, after the shared manager there was saved.
+    pub(crate) fn note_private_uma_published(&mut self, f: &Claims) {
+        let c = &mut self.compute;
+        let mut mask = f.uma_private & COMPUTE_UMA_MASK;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            c.uma_private_flights[slot] = c.uma_private_flights[slot].saturating_add(1);
+            c.uma_bound[slot] = UmaBound::Private;
+            c.uma_live[slot] = None;
+        }
+    }
+
+    /// Records the clean retirement of a flight whose `count` commands used `shared`. Aborted
+    /// flights never come here: their slot stays quarantined with the manager and their commands
+    /// stay counted for good, so `publish_prefix_body` fails a job naming a quarantined slot
+    /// before it waits on these counts, and no shared or private command publishes there again.
+    pub(crate) fn retire_compute_uma(
+        &mut self,
+        f: &Claims,
+        shared: &super::resources::SharedComputeUma,
+        count: u32,
+    ) {
+        let (slot, rec) = (f.uma_slot as usize, f.uma_rec as usize);
+        if rec >= UMA_RECORDS || slot >= sizes::COMPUTE_UMA_SLOTS || slot != shared.uma_slot_idx {
+            return;
+        }
+        let c = &mut self.compute;
+        c.uma_shared_flights[slot] = c.uma_shared_flights[slot].saturating_sub(count);
+        shared.note_retired(count);
+    }
+
+    /// Records the clean retirement of a flight with private (SCS) commands in the slots
+    /// `f.uma_private`. A private unit retires only once its counter and COMPLETED both equal
+    /// its submissions, so the firmware saved it and cleared the slot entry.
+    pub(crate) fn retire_private_uma(&mut self, f: &Claims) {
+        let c = &mut self.compute;
+        let mut mask = f.uma_private & COMPUTE_UMA_MASK;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            c.uma_private_flights[slot] = c.uma_private_flights[slot].saturating_sub(1);
+            if c.uma_private_flights[slot] == 0 && c.uma_bound[slot] == UmaBound::Private {
+                c.uma_bound[slot] = UmaBound::None;
+            }
+        }
+    }
+
+    /// The GPU may have powered down while idle. Trust no shared manager's saved cursors: each
+    /// rebuilds a record the slot table did not name last once its own commands have retired.
+    pub(crate) fn invalidate_compute_uma(&mut self) {
+        let c = &mut self.compute;
+        c.uma_live_gen = c.uma_live_gen.wrapping_add(1);
+        c.uma_held = false;
+        self.stats.uma_invalidations = self.stats.uma_invalidations.saturating_add(1);
+    }
+
+    /// A system sleep restarted the firmware, or a recovery reloaded or abandoned slots: as
+    /// [`Self::invalidate_compute_uma`], and each manager's rebuild also reseeds its freelist.
+    pub(crate) fn restart_compute_uma(&mut self) {
+        self.invalidate_compute_uma();
+        self.distrust_compute_uma_seeds();
+    }
+
+    /// Makes the next rebuild of every shared manager reseed its freelist, whatever it shows.
+    fn distrust_compute_uma_seeds(&mut self) {
+        self.compute.uma_seed_gen = self.compute.uma_seed_gen.wrapping_add(1);
+    }
+
+    /// Whether a shared manager ran since the last [`Self::invalidate_compute_uma`].
+    pub(crate) fn compute_uma_held(&self) -> bool {
+        self.compute.uma_held
     }
 
     /// Records a host transfer only after every queue producer and doorbell succeeded.
@@ -2204,6 +2708,8 @@ impl Slots {
                 }
             }
         }
+        let compute_released = c.take_released();
+        let released = p.take_released();
         self.compute.lifetime = c;
         self.render.lifetime = p;
         let clean_scrub = f.scrub_gen == self.scrub_gen;
@@ -2233,6 +2739,106 @@ impl Slots {
                 self.render.scrub_full[k] = false;
             }
         }
+        // Abandoned compute units this retirement released on the same pipe: the aborted owners'
+        // leases become the last owners, as their retirement would have made them. They stay due
+        // a full scrub and a full work write (`owner_uma_slot` unset).
+        let mut mask = compute_released;
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if k < sizes::COMPUTE_UNITS {
+                self.compute.owner[k] = self.compute.pending_owner[k].take();
+                self.compute.arena[k] = self.compute.pending_arena[k].take();
+                self.compute.pending_uma[k] = None;
+                self.compute.pending_uma_slot[k] = sizes::COMPUTE_UMA_SLOTS;
+                self.compute.pending_shared_uma[k] = None;
+                self.compute.owner_uma_slot[k] = sizes::COMPUTE_UMA_SLOTS;
+            }
+        }
+        self.stats.compute_releases = self
+            .stats
+            .compute_releases
+            .saturating_add(compute_released.count_ones().into());
+        // Clean compute retirement proves firmware displaced any abandoned compute UMA slot on
+        // the same pipe once nothing remains in flight there. A post-abort clean retirement on
+        // slot `s` itself with a non-dirty manager (after slot abandonment was already released)
+        // also proves firmware overwrote `uma_mgr_table[COMPUTE_UMA_SLOT + s]`, clearing prior
+        // dirty bits and releasing displaced aborted leases on `s`.
+        if f.slot_count != 0 {
+            let retiring_pipe = f.compute_pipe;
+            let retiring_pub = self.compute.lifetime.publication(f.slot[0] as usize);
+            let mut own_uma_mask = f.uma_private & COMPUTE_UMA_MASK;
+            if (f.uma_rec as usize) < UMA_RECORDS
+                && (f.uma_slot as usize) < sizes::COMPUTE_UMA_SLOTS
+            {
+                own_uma_mask |= 1u32 << f.uma_slot;
+            }
+            for &k in &f.slot[..f.slot_count as usize] {
+                let slot = self.compute.owner_uma_slot[k as usize];
+                if slot < sizes::COMPUTE_UMA_SLOTS {
+                    own_uma_mask |= 1u32 << slot;
+                }
+            }
+            let mut own = own_uma_mask & COMPUTE_UMA_MASK;
+            while own != 0 {
+                let s = own.trailing_zeros() as usize;
+                own &= own - 1;
+                if self.compute.uma_dirty_recs[s] == 0 && self.compute.uma_dirty_seq[s] == 0 {
+                    continue;
+                }
+                let clean_rec = (f.uma_rec as usize) >= UMA_RECORDS
+                    || f.uma_slot as usize != s
+                    || (self.compute.uma_dirty_recs[s] & (1u8 << f.uma_rec)) == 0;
+                if (self.compute.uma_quarantined & (1u32 << s)) == 0
+                    && self.compute.uma_abandoned[s].0 == 0
+                    && clean_rec
+                    && retiring_pub > self.compute.uma_dirty_seq[s]
+                {
+                    self.compute.uma_dirty_recs[s] = 0;
+                    self.compute.uma_dirty_seq[s] = 0;
+                    self.compute.aborted_uma[s] = [const { None }; ABORTED_UMA_SLOTS];
+                    self.compute.quarantined_shared_uma[s] = [const { None }; UMA_RECORDS];
+                }
+            }
+            let pipe_bit = if (retiring_pipe as usize) < 32 {
+                1u32 << retiring_pipe
+            } else {
+                0
+            };
+            for s in 0..sizes::COMPUTE_UMA_SLOTS {
+                if (own_uma_mask & (1u32 << s)) != 0
+                    || (self.compute.uma_quarantined & (1u32 << s)) != 0
+                    || self.compute.uma_shared_flights[s] != 0
+                    || self.compute.uma_private_flights[s] != 0
+                {
+                    continue;
+                }
+                let (pipes, ab_seq) = &mut self.compute.uma_abandoned[s];
+                if (*pipes & pipe_bit) != 0 && retiring_pub > *ab_seq {
+                    *pipes &= !pipe_bit;
+                    if *pipes == 0 {
+                        *ab_seq = 0;
+                        self.stats.compute_uma_releases =
+                            self.stats.compute_uma_releases.saturating_add(1);
+                    }
+                }
+            }
+        }
+        // Abandoned pass slots this retirement released: the aborted owners' leases become the
+        // last owners, as their retirement would have made them. They stay due a full scrub.
+        let mut mask = released;
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if k < sizes::RENDER_SLOTS {
+                self.render.owner[k] = self.render.pending_owner[k].take();
+                self.render.arena[k] = self.render.pending_arena[k].take();
+            }
+        }
+        self.stats.pass_releases = self
+            .stats
+            .pass_releases
+            .saturating_add(released.count_ones().into());
         self.pass_busy &= !f.pass_mask;
         f.slot_count = 0;
         f.compute_pipe = 0;
@@ -2242,16 +2848,110 @@ impl Slots {
         Ok(())
     }
     pub(crate) fn quarantine(&mut self, f: &mut Claims) {
+        self.hold(f, false);
+    }
+    /// A passed abort: the firmware will not run the flight again. Its compute units, compute UMA
+    /// slots and render pass slots are abandoned until a later clean retirement on the same
+    /// compute pipe (or any render pair) displaces them ([`Lifetime::abandon`]). Until then they
+    /// count as quarantined, and aborted UMA manager leases stay mapped until overwritten.
+    pub(crate) fn abandon(&mut self, f: &mut Claims) {
+        self.hold(f, true);
+    }
+    fn hold(&mut self, f: &mut Claims, abandon: bool) {
+        // The aborted manager stays quarantined with its slot; no other rebuild trusts a seed.
+        if f.uma_rec != NO_UMA_RECORD {
+            self.distrust_compute_uma_seeds();
+        }
+        let seq = self.compute.lifetime.sequence();
+        let pipe = f.compute_pipe;
+        let pipe_bit = if (pipe as usize) < 32 {
+            1u32 << pipe
+        } else {
+            0
+        };
+        let mut handled_uma_mask = 0u32;
+        if abandon {
+            if (f.uma_rec as usize) < UMA_RECORDS
+                && (f.uma_slot as usize) < sizes::COMPUTE_UMA_SLOTS
+            {
+                let slot = f.uma_slot as usize;
+                handled_uma_mask |= 1u32 << slot;
+                self.compute.uma_shared_flights[slot] =
+                    self.compute.uma_shared_flights[slot].saturating_sub(f.slot_count);
+                self.compute.uma_live[slot] = None;
+                self.compute.uma_dirty_recs[slot] |= 1u8 << f.uma_rec;
+                self.compute.uma_dirty_seq[slot] = self.compute.uma_dirty_seq[slot].max(seq);
+                if (self.compute.uma_quarantined & (1u32 << slot)) == 0 {
+                    if (self.compute.uma_dirty_recs[slot] & ALL_SHARED_UMA_DIRTY)
+                        == ALL_SHARED_UMA_DIRTY
+                    {
+                        self.compute.uma_quarantined |= 1u32 << slot;
+                        self.compute.uma_abandoned[slot] = (0, 0);
+                    } else {
+                        let (pipes, ab_seq) = &mut self.compute.uma_abandoned[slot];
+                        *pipes |= pipe_bit;
+                        *ab_seq = (*ab_seq).max(seq);
+                    }
+                }
+            }
+            let mut pm = f.uma_private & COMPUTE_UMA_MASK;
+            while pm != 0 {
+                let slot = pm.trailing_zeros() as usize;
+                pm &= pm - 1;
+                handled_uma_mask |= 1u32 << slot;
+                self.compute.uma_private_flights[slot] =
+                    self.compute.uma_private_flights[slot].saturating_sub(1);
+                self.compute.uma_live[slot] = None;
+                self.compute.uma_dirty_recs[slot] |= PRIVATE_UMA_DIRTY;
+                self.compute.uma_dirty_seq[slot] = self.compute.uma_dirty_seq[slot].max(seq);
+                if (self.compute.uma_quarantined & (1u32 << slot)) == 0 {
+                    let (pipes, ab_seq) = &mut self.compute.uma_abandoned[slot];
+                    *pipes |= pipe_bit;
+                    *ab_seq = (*ab_seq).max(seq);
+                }
+            }
+        }
         for &k in &f.slot[..f.slot_count as usize] {
-            self.compute.lifetime.quarantine(k as usize);
+            if abandon {
+                self.compute.lifetime.abandon(k as usize);
+            } else {
+                self.compute.lifetime.quarantine(k as usize);
+            }
             let slot = self.compute.pending_uma_slot[k as usize];
             if slot < sizes::COMPUTE_UMA_SLOTS {
-                self.compute.uma_quarantined |= 1u32 << slot;
+                if !abandon {
+                    self.compute.uma_quarantined |= 1u32 << slot;
+                    self.compute.uma_abandoned[slot] = (0, 0);
+                } else if (handled_uma_mask & (1u32 << slot)) == 0
+                    && (self.compute.uma_quarantined & (1u32 << slot)) == 0
+                {
+                    self.compute.uma_dirty_seq[slot] = self.compute.uma_dirty_seq[slot].max(seq);
+                    let (pipes, ab_seq) = &mut self.compute.uma_abandoned[slot];
+                    *pipes |= pipe_bit;
+                    *ab_seq = (*ab_seq).max(seq);
+                }
                 if let Some(lease) = self.compute.pending_uma[k as usize].take() {
-                    self.compute.retained_uma[slot] = Some(lease);
+                    if self.compute.retained_uma[slot]
+                        .as_ref()
+                        .is_some_and(|prev| Arc::ptr_eq(prev, &lease))
+                    {
+                        self.compute.retained_uma[slot] = None;
+                    }
+                    let stored = retain_unique(&mut self.compute.aborted_uma[slot], lease);
+                    if !stored
+                        || self.compute.aborted_uma[slot]
+                            .iter()
+                            .all(Option::is_some)
+                    {
+                        self.compute.uma_quarantined |= 1u32 << slot;
+                        self.compute.uma_abandoned[slot] = (0, 0);
+                    }
                 }
                 if let Some(shared) = self.compute.pending_shared_uma[k as usize].take() {
-                    self.compute.quarantined_shared_uma[slot] = Some(shared);
+                    if !retain_unique(&mut self.compute.quarantined_shared_uma[slot], shared) {
+                        self.compute.uma_quarantined |= 1u32 << slot;
+                        self.compute.uma_abandoned[slot] = (0, 0);
+                    }
                 }
             }
             self.compute.pending_retarget[k as usize] = None;
@@ -2261,7 +2961,11 @@ impl Slots {
         while mask != 0 {
             let k = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            self.render.lifetime.quarantine(k);
+            if abandon {
+                self.render.lifetime.abandon(k);
+            } else {
+                self.render.lifetime.quarantine(k);
+            }
             self.render.pending_retarget[k] = None;
             self.render.scrub_full[k] = true;
             self.scrub.clear_clean(k);
@@ -2272,6 +2976,9 @@ impl Slots {
         f.pass_count = 0;
         f.pass_mask = 0;
         f.ct_count = 0;
+        f.uma_rec = NO_UMA_RECORD;
+        f.uma_slot = 0;
+        f.uma_private = 0;
     }
     /// Cancels preparation only. Published units require retire() or quarantine().
     pub(crate) fn release(&mut self, f: &mut Claims) {

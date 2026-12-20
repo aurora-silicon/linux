@@ -210,9 +210,9 @@ pub(crate) const ATTACH: Retry = Retry {
     budget_ms: 10_000,
 };
 
-/// Before a verify, which someone is waiting on: three attempts, back to
+/// Before an interactive capture: three attempts, back to
 /// back.
-pub(crate) const VERIFY: Retry = Retry {
+pub(crate) const CAPTURE: Retry = Retry {
     attempts: 3,
     first_pause_ms: 0,
     budget_ms: u64::MAX,
@@ -265,6 +265,10 @@ impl Outcome {
 pub(crate) trait Attempts {
     /// One bring-up, from a power-cycled sensor.
     fn attempt(&mut self) -> bool;
+    /// Whether this failure can be recovered by a new registration.
+    fn retryable(&self) -> bool {
+        true
+    }
     /// Whether the result is still wanted.
     fn wanted(&self) -> bool;
     /// Milliseconds since the first attempt began.
@@ -284,6 +288,9 @@ pub(crate) fn bring_up(retry: &Retry, steps: &mut impl Attempts) -> Outcome {
     loop {
         if steps.attempt() {
             return Outcome::Online(attempt);
+        }
+        if !steps.retryable() {
+            return Outcome::GaveUp(attempt);
         }
         let Some(pause) = retry.pause_before(attempt + 1, steps.elapsed_ms()) else {
             return Outcome::GaveUp(attempt);
@@ -323,6 +330,22 @@ pub(crate) fn after_round(complete: bool, round_left: bool) -> AttachState {
     }
 }
 
+/// The attach state and whether to request a late attach when no SPI sensor
+/// is bound yet during `attach_bringup()`.
+///
+/// A present nonce-session sensor whose SPI probe is still deferred (for
+/// example waiting on its SMC supplier) skips the immediate power-cycle loop
+/// but keeps the automatic late attach so login recovers once it binds. When
+/// the device tree or handoff marks the sensor absent, or on profiles without
+/// a nonce session, no late attach is requested.
+pub(crate) fn unbound_attach(nonce_session: bool, sensor_absent: bool) -> (AttachState, bool) {
+    if nonce_session && !sensor_absent {
+        (AttachState::Retrying, true)
+    } else {
+        (AttachState::NotReady, false)
+    }
+}
+
 #[kernel::macros::kunit_tests(apple_sep_registration)]
 mod tests {
     use super::*;
@@ -337,6 +360,14 @@ mod tests {
                 register_sensor: false
             }
         );
+    }
+
+    #[test]
+    fn unbound_attach_preserves_late_retry_for_present_nonce_sensor() {
+        assert_eq!(unbound_attach(true, false), (AttachState::Retrying, true));
+        assert_eq!(unbound_attach(true, true), (AttachState::NotReady, false));
+        assert_eq!(unbound_attach(false, false), (AttachState::NotReady, false));
+        assert_eq!(unbound_attach(false, true), (AttachState::NotReady, false));
     }
 
     #[test]
@@ -669,13 +700,13 @@ mod tests {
 
     #[test]
     fn verify_attempts_follow_each_other_at_once() {
-        assert_eq!(VERIFY.pause_before(2, 0), Some(0));
-        assert_eq!(VERIFY.pause_before(3, u64::MAX - 1), Some(0));
-        assert_eq!(VERIFY.pause_before(4, 0), None);
+        assert_eq!(CAPTURE.pause_before(2, 0), Some(0));
+        assert_eq!(CAPTURE.pause_before(3, u64::MAX - 1), Some(0));
+        assert_eq!(CAPTURE.pause_before(4, 0), None);
 
         let mut m = Model::new();
         m.nonce = [false; 8];
-        assert_eq!(bring_up(&VERIFY, &mut m), Outcome::GaveUp(3));
+        assert_eq!(bring_up(&CAPTURE, &mut m), Outcome::GaveUp(3));
         assert_eq!(m.paused, 0);
         assert_eq!(m.failed, 2);
     }
@@ -732,14 +763,17 @@ mod tests {
         stage: u32,
         session: bool,
         shares: [bool; 8],
+        clears: usize,
+        /// Stage at power-on and the SBIO status returned by REGISTER_SERIAL.
+        serial_replies: [Option<(u32, u16)>; 8],
         attempt: usize,
         /// The first `fail` attempts fail after the session commit, as at
         /// the sequence counter's challenge.
         fail: usize,
         /// As the J314s did after a failed sequence counter init: the
-        /// enclave refuses the serial re-registration that follows
-        /// CLEAR_STATE, and a fresh registration starts a new session.
-        clear_refused: bool,
+        /// enclave accepts CLEAR_STATE but refuses the REGISTER_SERIAL
+        /// that follows it. A fresh registration is accepted.
+        refuse_serial_after_clear: bool,
         /// Whether the system begins to sleep during this attempt, once the
         /// serial is registered and before the session share.
         suspend_at: Option<usize>,
@@ -752,9 +786,11 @@ mod tests {
                 stage: FRESH,
                 session: false,
                 shares: [false; 8],
+                clears: 0,
+                serial_replies: [None; 8],
                 attempt: 0,
                 fail,
-                clear_refused: false,
+                refuse_serial_after_clear: false,
                 suspend_at: None,
                 suspending: false,
             }
@@ -767,12 +803,18 @@ mod tests {
                 self.stage = retry_stage(self.stage, false, retry);
             }
             let clear = plan(self.stage, true, false, true).clear_state;
-            if clear && self.clear_refused {
-                // REGISTER_SERIAL after CLEAR_STATE: 0x16.
-                return false;
-            }
-            if clear || (self.clear_refused && self.stage == FRESH) {
+            if clear {
+                self.clears += 1;
                 self.session = false;
+            }
+            let status = if clear && self.refuse_serial_after_clear {
+                crate::sbio::SBIO_STATUS_16
+            } else {
+                0
+            };
+            self.serial_replies[this] = Some((self.stage, status));
+            if status != 0 {
+                return false;
             }
             self.stage = ESTABLISHED;
             if self.suspend_at == Some(this) {
@@ -837,7 +879,7 @@ mod tests {
         // The J314s: after a failed sequence counter init, the CLEAR_STATE
         // re-registration is refused for the rest of the boot.
         let mut e = SessionEnclave::new(1);
-        e.clear_refused = true;
+        e.refuse_serial_after_clear = true;
         let mut round = Round {
             enclave: &mut e,
             retry: 0,
@@ -847,6 +889,32 @@ mod tests {
         // re-registration, attempt 3 started fresh and shared again.
         assert_eq!(&e.shares[..3], &[true, false, true]);
         assert_eq!(e.stage, ESTABLISHED);
+    }
+
+    #[test]
+    fn t6000_verify_retries_register_serial_0x16_from_fresh() {
+        // On J316c an established registration cleared successfully, then
+        // REGISTER_SERIAL returned 0x16 at 26-33 ms after power-on. Keep
+        // returning that status on re-registration to exercise the fresh try.
+        let mut e = SessionEnclave::new(0);
+        e.stage = ESTABLISHED;
+        e.session = true;
+        e.refuse_serial_after_clear = true;
+        let mut round = Round {
+            enclave: &mut e,
+            retry: 0,
+        };
+        assert_eq!(bring_up(&CAPTURE, &mut round), Outcome::Online(3));
+        assert_eq!(e.clears, 2);
+        assert_eq!(
+            &e.serial_replies[..3],
+            &[
+                Some((ESTABLISHED, 0x16)),
+                Some((ESTABLISHED, 0x16)),
+                Some((FRESH, 0)),
+            ]
+        );
+        assert_eq!(&e.shares[..3], &[false, false, true]);
     }
 
     #[test]

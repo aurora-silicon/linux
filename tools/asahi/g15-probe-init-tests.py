@@ -68,6 +68,8 @@ const EPROBE_DEFER: i32 = -517;
 const GFP_KERNEL: u32 = 0;
 #[allow(unused_macros)]
 macro_rules! c_str { ($s:literal) => { $s }; }
+#[allow(unused_macros)]
+macro_rules! dev_dbg { ($($x:tt)*) => {{}}; }
 macro_rules! dev_info { ($($x:tt)*) => {{}}; }
 macro_rules! dev_err { ($($x:tt)*) => {{}}; }
 thread_local! {
@@ -81,11 +83,13 @@ thread_local! {
     static ACTIVATED: Cell<bool> = const { Cell::new(false) };
     static BINDING_READY: Cell<bool> = const { Cell::new(false) };
     static QUEUE_SHARE_READY: Cell<bool> = const { Cell::new(false) };
+    static RESIDENCY_READY: Cell<bool> = const { Cell::new(false) };
     static EXEC_SHARE_READY: Cell<bool> = const { Cell::new(false) };
     static G17_READY: Cell<bool> = const { Cell::new(false) };
     static ATTACH_ERROR: Cell<bool> = const { Cell::new(false) };
     static PROBE_ERROR: Cell<i32> = const { Cell::new(0) };
     static PRE_ACTIVATION: Cell<u32> = const { Cell::new(0) };
+    static G15_PLUS_ENABLED: Cell<bool> = const { Cell::new(true) };
 }
 struct Core<'a>(PhantomData<&'a ()>);
 struct Device { data: Cell<*mut core::ffi::c_void>, g16_handoff: bool }
@@ -157,9 +161,17 @@ pub trait InPlaceModule: Sized {
 mod binding {
     pub unsafe fn init() { crate::BINDING_READY.set(true); }
 }
+// Boot-memory bookkeeping for a resume from disk; no control reads it.
+mod boot_memory {
+    pub unsafe fn init() {}
+}
 // The queue-share registry must also be ready before an adapter can probe.
 mod queue_share {
     pub unsafe fn init() { crate::QUEUE_SHARE_READY.set(true); }
+}
+// So must the list of VMs whose idle backing the held-memory ceiling evicts.
+mod mmu {
+    pub unsafe fn residency_init() { crate::RESIDENCY_READY.set(true); }
 }
 // So must the registry of execution contexts shared by a VM's G17P queues.
 mod g17 {
@@ -184,6 +196,7 @@ mod driver {
         pub fn new(name: &'static std::ffi::CStr, _module: &'static ThisModule) -> impl PinInit<Self, Error> {
             assert!(BINDING_READY.get(), "adapter registered before binding registry init");
             assert!(QUEUE_SHARE_READY.get(), "adapter registered before queue-share registry init");
+            assert!(RESIDENCY_READY.get(), "adapter registered before the idle-VM eviction list init");
             assert!(EXEC_SHARE_READY.get(), "adapter registered before execution-context share registry init");
             assert!(G17_READY.get(), "adapter registered before g17 compute-waiter target registry init");
             try_pin_init!(Self {
@@ -213,6 +226,7 @@ mod driver {
             })
         }
     }
+    pub fn g15_plus_enabled() -> bool { G15_PLUS_ENABLED.with(Cell::get) }
     pub struct AsahiPlatformDriverData<'bound> { value: u8, bound: PhantomData<&'bound ()> }
     pub struct AsahiPlatformDriver;
     impl AsahiPlatformDriver {
@@ -247,10 +261,11 @@ fn reset(fail_alloc: bool, touch: bool, error: i32) {
     MODULE_READY.store(true, Ordering::Release);
     BINDING_READY.set(false);
     QUEUE_SHARE_READY.set(false);
+    RESIDENCY_READY.set(false);
     EXEC_SHARE_READY.set(false);
     G17_READY.set(false);
     FAIL_ALLOC.set(fail_alloc); TOUCH.set(touch); PROBE_ERROR.set(error);
-    RETAINED.set(false); ALLOCS.set(0); PROBES.set(0);
+    RETAINED.set(false); ALLOCS.set(0); PROBES.set(0); G15_PLUS_ENABLED.set(true);
 }
 static CFG: Config = Config { name: "test", chip_id: 0x6030 };
 static PDEV: platform::Device<Core<'static>> = platform::Device {
@@ -331,6 +346,19 @@ fn main() {
     assert_eq!(callback::<Driver<'static>>(&pdev, Some(&cfg)), Err(ENODEV));
     assert_eq!(PROBES.get(), 0);
     println!("g16-handoff-declined: PASS");
+    reset(false, true, 0);
+    G15_PLUS_ENABLED.set(false);
+    let pdev = platform::Device {
+        base: Device { data: Cell::new(core::ptr::null_mut()), g16_handoff: false },
+        ctx: PhantomData,
+    };
+    assert_eq!(callback::<Driver<'static>>(&pdev, Some(&cfg)), Err(ENODEV));
+    assert_eq!(PROBES.get(), 0);
+    ACTIVATED.set(false);
+    g15::activate();
+    assert!(!ACTIVATED.get());
+    assert_eq!(PROBES.get(), 0);
+    println!("g15-plus-disabled-declined: PASS");
     module_cases();
 }
 '''
@@ -478,7 +506,7 @@ int main(void) {
             if name == "actual":
                 receipt["g16_control" if enable_g16 else "control"] = result
                 if r.returncode: raise SystemExit(r.stderr)
-                if r.stdout.count(": PASS\n") != (11 if enable_g16 else 10): raise SystemExit("control did not run every case")
+                if r.stdout.count(": PASS\n") != (12 if enable_g16 else 11): raise SystemExit("control did not run every case")
             else:
                 receipt["mutants"][label] = result
                 if r.returncode == 0: raise SystemExit("SURVIVED: " + name)

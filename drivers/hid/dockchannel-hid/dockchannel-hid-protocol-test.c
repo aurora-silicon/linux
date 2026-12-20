@@ -175,6 +175,45 @@ static void dchid_ring_refused_register_stays_on_fifo_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dchid_ring_stays_on_fifo(true, 0, true));
 }
 
+static void dchid_scm_ring_init_msg_test(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test,
+			dchid_scm_ring_init_msg(0x1007fe00000ULL,
+						DCHID_SCM_OP_INIT_IOP2AP_IMM),
+			0x1007fe000a0ULL);
+	KUNIT_EXPECT_EQ(test,
+			dchid_scm_ring_init_msg(0x1007fdfc000ULL,
+						DCHID_SCM_OP_INIT_IOP2AP_OPP),
+			0x1007fdfc0a1ULL);
+	KUNIT_EXPECT_EQ(test,
+			dchid_scm_ring_init_msg(0x1007fa00fffULL,
+						DCHID_SCM_OP_INIT_AP2IOP_TX),
+			0x1007fa000b0ULL);
+}
+
+static void dchid_channel_ts_size_test(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, dchid_channel_ts_size(DCHID_CHANNEL_REPORT_TS),
+			(size_t)DCHID_TS_SIZE);
+	KUNIT_EXPECT_EQ(test, dchid_channel_ts_size(0x12), (size_t)0);
+	KUNIT_EXPECT_EQ(test, dchid_channel_ts_size(0x11), (size_t)0);
+	KUNIT_EXPECT_EQ(test, dchid_channel_ts_size(0x00), (size_t)0);
+}
+
+static void dchid_ring_free_space_test(struct kunit *test)
+{
+	/* Empty 64-byte ring leaves 63 bytes free (1 byte distinguishes full). */
+	KUNIT_EXPECT_EQ(test, dchid_ring_free_space(0, 0, 64), 63);
+	KUNIT_EXPECT_EQ(test, dchid_ring_free_space(16, 0, 64), 47);
+	/* Wrapped producer behind consumer: used = (64 - 48) + 8 = 24. */
+	KUNIT_EXPECT_EQ(test, dchid_ring_free_space(8, 48, 64), 39);
+	/* Reject misaligned or out-of-range indices. */
+	KUNIT_EXPECT_EQ(test, dchid_ring_free_space(0, 2, 64), -EPROTO);
+	KUNIT_EXPECT_EQ(test, dchid_ring_free_space(2, 0, 64), -EPROTO);
+	KUNIT_EXPECT_EQ(test, dchid_ring_free_space(0, 64, 64), -EPROTO);
+	KUNIT_EXPECT_EQ(test, dchid_ring_free_space(64, 0, 64), -EPROTO);
+}
+
 static struct kunit_case dchid_protocol_test_cases[] = {
 	KUNIT_CASE(dchid_pm1_command_test),
 	KUNIT_CASE(dchid_pm2_will_change_test),
@@ -187,6 +226,9 @@ static struct kunit_case dchid_protocol_test_cases[] = {
 	KUNIT_CASE(dchid_ring_success_is_not_a_refusal_test),
 	KUNIT_CASE(dchid_ring_failed_prepare_is_not_a_refusal_test),
 	KUNIT_CASE(dchid_ring_refused_register_stays_on_fifo_test),
+	KUNIT_CASE(dchid_scm_ring_init_msg_test),
+	KUNIT_CASE(dchid_channel_ts_size_test),
+	KUNIT_CASE(dchid_ring_free_space_test),
 	{}
 };
 

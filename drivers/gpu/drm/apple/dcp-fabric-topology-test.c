@@ -102,7 +102,10 @@ static void topology_pipeline_identity_test(struct kunit *test)
 
 			dcp_typec_port_bind_connector(&t->port[p], false, connector, t->pdev[i]);
 			KUNIT_EXPECT_PTR_EQ(test, connector->dcp, NULL);
-			KUNIT_EXPECT_FALSE(test, dcp_typec_narrows(&t->dcp[i]));
+			/* Even a different tunnel owner must leave this fixed mask alone. */
+			dcp_typec_publish_owner(&t->route[p][i ^ 1], connector, true);
+			KUNIT_EXPECT_EQ(test, connector->port_encoder->possible_crtcs,
+					drm_crtc_mask(&t->crtc[i].base));
 			for (dpin = 0; dpin < DCP_FABRIC_DPIN_MAX; dpin++) {
 				route->tunnel_dpin = dpin;
 				KUNIT_EXPECT_PTR_EQ(test,
@@ -403,17 +406,65 @@ static void topology_route_skip_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, cs);
 	KUNIT_EXPECT_FALSE(test, of_device_is_available(route_np));
 
-	/* A changeset still applied must not be destroyed */
+	/* A repeated refusal neither allocates a changeset nor replaces status. */
+	KUNIT_EXPECT_NULL(test, dcp_typec_routes_disable_nodes(dev, NULL, route_np));
+	KUNIT_EXPECT_NULL(test, dcp_typec_routes_disable_nodes(dev, route_np->parent, NULL));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(dcp_typec_route_skip(dev, route_np, "typec1")),
+			-ENODEV);
+	KUNIT_EXPECT_FALSE(test, of_device_is_available(route_np));
+
+	/*
+	 * A changeset still applied must not be destroyed here: retain it so
+	 * the test can revert before overlay removal.
+	 */
 	KUNIT_ASSERT_EQ(test, of_changeset_revert(cs), 0);
-	of_changeset_destroy(cs);
-	kfree(cs);
+	dcp_typec_routes_disable_free(cs);
+	KUNIT_EXPECT_TRUE(test, of_device_is_available(route_np));
+}
+
+/* Permanent changes retain their properties, but not changeset node refs. */
+static void topology_route_disable_cleanup_test(struct kunit *test)
+{
+	struct device_node *route_np;
+	struct property *status;
+	struct device *dev;
+	unsigned int refs;
+
+	KUNIT_ASSERT_EQ(test, 0, of_overlay_apply_kunit(test, dcp_route_supplier_test));
+	dev = kunit_device_register(test, "dcp-route-disable");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dev->of_node = of_find_node_by_path("/dcp-route-supplier-test/dcp");
+	KUNIT_ASSERT_NOT_NULL(test, dev->of_node);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, topology_route_supplier_put, dev), 0);
+	route_np = of_find_node_by_path("/dcp-route-supplier-test/dcp/typec-routes/route@1");
+	KUNIT_ASSERT_NOT_NULL(test, route_np);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, topology_route_node_put, route_np), 0);
+	refs = kref_read(&route_np->kobj.kref);
+
+	KUNIT_ASSERT_FALSE(test, of_property_present(route_np, "status"));
+	dcp_typec_routes_disable_dev(dev);
+	KUNIT_EXPECT_FALSE(test, of_device_is_available(route_np));
+	KUNIT_EXPECT_EQ(test, kref_read(&route_np->kobj.kref), refs);
+	status = of_find_property(route_np, "status", NULL);
+	KUNIT_ASSERT_NOT_NULL(test, status);
+	KUNIT_EXPECT_STREQ(test, status->value, "disabled");
+
+	dcp_typec_routes_disable_dev(dev);
+	KUNIT_EXPECT_PTR_EQ(test, of_find_property(route_np, "status", NULL), status);
+	KUNIT_EXPECT_EQ(test, kref_read(&route_np->kobj.kref), refs);
+
+	/* The permanent disable outlives its changeset, but not the test overlay. */
+	KUNIT_EXPECT_EQ(test, of_remove_property(route_np, status), 0);
 	KUNIT_EXPECT_TRUE(test, of_device_is_available(route_np));
 }
 
 /*
  * apple_typec_port_rgb8_only(): a Type-C port is 8-bit RGB only if one of
  * the pipelines in scope (all of them, or only @pipeline) is a candidate for
- * the port and runs the native26 (ext26) IOMFB method set.
+ * the port and runs the native26 (ext26) IOMFB method set or is a 14.7
+ * external pipe.
  */
 enum { RGB8_PLAIN, RGB8_EXT26, RGB8_NODATA, RGB8_PIPES };
 enum { RGB8_BOTH, RGB8_PLAIN_ONLY, RGB8_NODATA_EXT26, RGB8_NONE, RGB8_PORTS };
@@ -462,6 +513,8 @@ static struct topology_rgb8 *topology_rgb8_init(struct kunit *test)
 		if (i != RGB8_NODATA)
 			platform_set_drvdata(t->pdev[i], &t->dcp[i]);
 	}
+	/* A 10-bit pipeline that is not on the default method set */
+	t->dcp[RGB8_PLAIN].hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17G;
 	t->dcp[RGB8_EXT26].hw.iomfb_method_profile = DCP_IOMFB_METHODS_J613_EXT26;
 	/* An ext26 method set that cannot be reached: no drvdata */
 	t->dcp[RGB8_NODATA].hw.iomfb_method_profile = DCP_IOMFB_METHODS_J613_EXT26;
@@ -491,6 +544,9 @@ static void topology_rgb8_only_test(struct kunit *test)
 	struct platform_device *nodata_first[] = {
 		t->pdev[RGB8_NODATA], t->pdev[RGB8_PLAIN], t->pdev[RGB8_EXT26],
 	};
+	struct platform_device *ext26_first[] = {
+		t->pdev[RGB8_EXT26], t->pdev[RGB8_PLAIN], t->pdev[RGB8_NODATA],
+	};
 	struct platform_device *plain = t->pdev[RGB8_PLAIN];
 	struct platform_device *ext26 = t->pdev[RGB8_EXT26];
 	struct platform_device *nodata = t->pdev[RGB8_NODATA];
@@ -505,6 +561,7 @@ static void topology_rgb8_only_test(struct kunit *test)
 	/* Any pipeline: an ext26 candidate after a 10-bit one */
 	KUNIT_EXPECT_TRUE(test, apple_typec_port_rgb8_only(all, 3, NULL, both));
 	KUNIT_EXPECT_TRUE(test, apple_typec_port_rgb8_only(nodata_first, 3, NULL, both));
+	KUNIT_EXPECT_TRUE(test, apple_typec_port_rgb8_only(ext26_first, 3, NULL, both));
 
 	/* One pipeline: only its own method set counts */
 	KUNIT_EXPECT_FALSE(test, apple_typec_port_rgb8_only(all, 3, plain, both));
@@ -524,6 +581,97 @@ static void topology_rgb8_only_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_typec_port_rgb8_only(all, 3, NULL, none));
 	KUNIT_EXPECT_FALSE(test, apple_typec_port_rgb8_only(all, 3, NULL,
 							    t->first + RGB8_PORTS));
+
+	/* A 14.7 external pipe has no PQ or 10-bit output either */
+	t->dcp[RGB8_PLAIN].fw_compat = DCP_FIRMWARE_V_14_7;
+	t->dcp[RGB8_PLAIN].external = true;
+	t->dcp[RGB8_PLAIN].external_native = true;
+	KUNIT_EXPECT_TRUE(test, apple_typec_port_rgb8_only(all, 3, plain, both));
+	KUNIT_EXPECT_TRUE(test, apple_typec_port_rgb8_only(all, 3, NULL, plain_only));
+	/* Only an external one: not the 14.7 panel DCP */
+	t->dcp[RGB8_PLAIN].external = false;
+	t->dcp[RGB8_PLAIN].external_native = false;
+	KUNIT_EXPECT_FALSE(test, apple_typec_port_rgb8_only(all, 3, NULL, plain_only));
+}
+
+struct topology_sleep_release {
+	struct apple_dcp_typec_route *route;
+	unsigned int calls;
+	bool routed;
+};
+
+/* The real one clears the cable flag, under the route that makes the pipe a Type-C output. */
+static int topology_sleep_disconnect(struct platform_device *pdev, u32 port)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct topology_sleep_release *r = test->priv;
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	r->calls++;
+	r->routed = dcp->active_typec_route == r->route && dcp_is_usb4_output(dcp);
+	WRITE_ONCE(dcp->typec_cable_connected, false);
+	return 0;
+}
+
+/*
+ * A tunnelled display whose CRTC the suspend powered off: the link is down, the
+ * cable still attached. The sleep's release drops the attachment before the route,
+ * so that nothing connected is left to refuse the sleep.
+ */
+static void topology_sleep_release_tunnel_test(struct kunit *test)
+{
+	struct dcp_topology_test *t = topology_init(test);
+	struct apple_dcp *dcp = &t->dcp[0];
+	struct apple_dcp_typec_route *route = &t->route[0][0];
+	struct apple_dcp_typec_port *port = &t->port[0];
+	struct topology_sleep_release r = { .route = route };
+	unsigned int pass;
+	s64 ms[2];
+
+	test->priv = &r;
+	INIT_DELAYED_WORK(&dcp->typec_reconnect_wq, topology_noop);
+	kunit_activate_static_stub(test, dcp_dptx_disconnect_oob, topology_sleep_disconnect);
+	for (pass = 0; pass < 2; pass++) {
+		bool cable = !pass;
+
+		r.calls = 0;
+		r.routed = false;
+		scoped_guard(mutex, &dcp_typec_fabric_lock) {
+			route->tunnel = true;
+			route->tunnel_dpin = 0;
+			route->selected = true;
+			route->deactivate_xbar_done = true;
+			dcp->active_typec_route = route;
+			dcp->dptxport[0].connected = false;
+			dcp->typec_cable_connected = cable;
+			*dcp_tb_slot(port, 0) = route;
+		}
+		KUNIT_EXPECT_EQ(test, dcp_fabric_sleep_release(dcp, ms), 1);
+		KUNIT_EXPECT_EQ(test, r.calls, cable ? 1U : 0U);
+		KUNIT_EXPECT_EQ(test, r.routed, cable);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->typec_cable_connected));
+		KUNIT_EXPECT_PTR_EQ(test, dcp->active_typec_route, NULL);
+		KUNIT_EXPECT_PTR_EQ(test, *dcp_tb_slot(port, 0), NULL);
+	}
+
+	/* A tunnelled display whose link is still up still refuses, untouched. */
+	r.calls = 0;
+	scoped_guard(mutex, &dcp_typec_fabric_lock) {
+		route->tunnel = true;
+		route->deactivate_xbar_done = true;
+		dcp->active_typec_route = route;
+		dcp->dptxport[0].connected = true;
+		dcp->typec_cable_connected = true;
+		*dcp_tb_slot(port, 0) = route;
+	}
+	KUNIT_EXPECT_EQ(test, dcp_fabric_sleep_release(dcp, ms), -EBUSY);
+	KUNIT_EXPECT_EQ(test, r.calls, 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->typec_cable_connected));
+	KUNIT_EXPECT_PTR_EQ(test, dcp->active_typec_route, route);
+	scoped_guard(mutex, &dcp_typec_fabric_lock) {
+		dcp->active_typec_route = NULL;
+		*dcp_tb_slot(port, 0) = NULL;
+	}
 }
 
 static struct kunit_case dcp_topology_cases[] = {
@@ -533,7 +681,9 @@ static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_connector_group_test),
 	KUNIT_CASE(topology_route_supplier_test),
 	KUNIT_CASE(topology_route_skip_test),
+	KUNIT_CASE(topology_route_disable_cleanup_test),
 	KUNIT_CASE(topology_rgb8_only_test),
+	KUNIT_CASE(topology_sleep_release_tunnel_test),
 	{}
 };
 

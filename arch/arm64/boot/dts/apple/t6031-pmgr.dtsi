@@ -350,7 +350,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(aes);
-		apple,always-on;
 		power-domains = <&DIE_NODE(ps_sio)>;
 	};
 
@@ -838,6 +837,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(ane_sys);
+		apple,no-auto-pm;
 		power-domains = <&DIE_NODE(ps_afnc5_lw0)>, <&DIE_NODE(ps_afnc6_lw0)>;
 	};
 
@@ -919,6 +919,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(ane_cpu);
+		apple,no-auto-pm;
 		power-domains = <&DIE_NODE(ps_ane_sys)>;
 	};
 

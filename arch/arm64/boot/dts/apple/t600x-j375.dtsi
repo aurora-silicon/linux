@@ -38,7 +38,6 @@
 		usb4-2-nhi = &usb4_2_nhi;
 		usb4-3-acio = &usb4_3_acio;
 		usb4-3-nhi = &usb4_3_nhi;
-#if defined(APPLE_T600X_NON_ULTRA) || defined(APPLE_T602X_NON_ULTRA)
 		usb4-0-pcie-adapter = &usb4_0_acio;
 		usb4-0-pcie = &apciec0;
 		usb4-1-pcie-adapter = &usb4_1_acio;
@@ -47,7 +46,6 @@
 		usb4-2-pcie = &apciec2;
 		usb4-3-pcie-adapter = &usb4_3_acio;
 		usb4-3-pcie = &apciec3;
-#endif
 		wifi0 = &wifi0;
 
 		usb4_0_rc = &usb4_0_acio;
@@ -206,6 +204,9 @@
 	apple,always-on;
 };
 
+#endif
+
+/* The die-0 routers' PCIe tunnels (t600x-pciec.dtsi), on the Ultra too */
 &usb4_0_acio {
 	apple,pcie-tunnel = <&usb4_0_pcie_tunnel>;
 };
@@ -221,7 +222,6 @@
 &usb4_3_acio {
 	apple,pcie-tunnel = <&usb4_3_pcie_tunnel>;
 };
-#endif
 
 /* remove once m1n1 enables sio nodes after setup */
 &sio {
@@ -405,176 +405,6 @@
 };
 #endif
 
-/* USB controllers */
-&dwc3_0 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			dwc3_0_hs: endpoint {
-				remote-endpoint = <&typec0_connector_hs>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			dwc3_0_ss: endpoint {
-				remote-endpoint = <&atcphy0_usb3>;
-			};
-		};
-	};
-};
-
-&dwc3_1 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			dwc3_1_hs: endpoint {
-				remote-endpoint = <&typec1_connector_hs>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			dwc3_1_ss: endpoint {
-				remote-endpoint = <&atcphy1_usb3>;
-			};
-		};
-	};
-};
-
-&dwc3_2 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			dwc3_2_hs: endpoint {
-				remote-endpoint = <&typec2_connector_hs>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			dwc3_2_ss: endpoint {
-				remote-endpoint = <&atcphy2_usb3>;
-			};
-		};
-	};
-};
-
-&dwc3_3 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			dwc3_3_hs: endpoint {
-				remote-endpoint = <&typec3_connector_hs>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			dwc3_3_ss: endpoint {
-				remote-endpoint = <&atcphy3_usb3>;
-			};
-		};
-	};
-};
-
-/* Type-C PHYs */
-&atcphy0 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			atcphy0_typec_lanes: endpoint {
-				remote-endpoint = <&typec0_connector_ss>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			atcphy0_usb3: endpoint {
-				remote-endpoint = <&dwc3_0_ss>;
-			};
-		};
-	};
-};
-
-&atcphy1 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			atcphy1_typec_lanes: endpoint {
-				remote-endpoint = <&typec1_connector_ss>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			atcphy1_usb3: endpoint {
-				remote-endpoint = <&dwc3_1_ss>;
-			};
-		};
-	};
-};
-
-&atcphy2 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			atcphy2_typec_lanes: endpoint {
-				remote-endpoint = <&typec2_connector_ss>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			atcphy2_usb3: endpoint {
-				remote-endpoint = <&dwc3_2_ss>;
-			};
-		};
-	};
-};
-
-&atcphy3 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			atcphy3_typec_lanes: endpoint {
-				remote-endpoint = <&typec3_connector_ss>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			atcphy3_usb3: endpoint {
-				remote-endpoint = <&dwc3_3_ss>;
-			};
-		};
-	};
-};
-
 /* Audio */
 &i2c1 {
 	status = "okay";
@@ -603,6 +433,14 @@
 	};
 };
 
+/*
+ * ADT i2c6: present on the Mac Studio with no devices listed under it. The
+ * controller itself is described, so it is enabled.
+ */
+&i2c6 {
+	status = "okay";
+};
+
 &nco_clkref {
 	clock-frequency = <1068000000>;
 };
@@ -610,8 +448,11 @@
 / {
 	sound: sound {
 		/* compatible is set per machine */
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speaker";
 
 			cpu {
@@ -623,6 +464,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -741,88 +583,8 @@
 };
 
 /* USB4 */
-&usb4_0_acio {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		/* 1: USB4 port */
-		port@1 {
-			reg = <1>;
-			usb4_0_acio_tbt: endpoint {
-				remote-endpoint = <&typec0_con_tbt>;
-			};
-		};
-
-		/* 2: unused(?) USB4 port */
-		/* 3: PCIe */
-		/* 4: USB3 */
-		/* 5: DP0 */
-		/* 6: DP1 */
-	};
-};
-
-&usb4_1_acio {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		/* 1: USB4 port */
-		port@1 {
-			reg = <1>;
-			usb4_1_acio_tbt: endpoint {
-				remote-endpoint = <&typec1_con_tbt>;
-			};
-		};
-
-		/* 2: unused(?) USB4 port */
-		/* 3: PCIe */
-		/* 4: USB3 */
-		/* 5: DP0 */
-		/* 6: DP1 */
-	};
-};
-
-&usb4_2_acio {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		/* 1: USB4 port */
-		port@1 {
-			reg = <1>;
-			usb4_2_acio_tbt: endpoint {
-				remote-endpoint = <&typec2_con_tbt>;
-			};
-		};
-
-		/* 2: unused(?) USB4 port */
-		/* 3: PCIe */
-		/* 4: USB3 */
-		/* 5: DP0 */
-		/* 6: DP1 */
-	};
-};
-
-&usb4_3_acio {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		/* 1: USB4 port */
-		port@1 {
-			reg = <1>;
-			usb4_3_acio_tbt: endpoint {
-				remote-endpoint = <&typec3_con_tbt>;
-			};
-		};
-
-		/* 2: unused(?) USB4 port */
-		/* 3: PCIe */
-		/* 4: USB3 */
-		/* 5: DP0 */
-		/* 6: DP1 */
-	};
-};
-
 #include "spi1-nvram.dtsi"
+
+#include "apple-typec-ports-01.dtsi"
+#include "apple-typec-port-2.dtsi"
+#include "apple-typec-port-3.dtsi"

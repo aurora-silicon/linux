@@ -5002,9 +5002,13 @@ static int hci_set_event_mask_page_2_sync(struct hci_dev *hdev)
 				     sizeof(events), events, HCI_CMD_TIMEOUT);
 }
 
-/* Read local codec list if the HCI command is supported */
+/* Populate the local codec list for SCO offload. */
 static int hci_read_local_codecs_sync(struct hci_dev *hdev)
 {
+	/* The SCO codec socket option requires an offload data path. */
+	if (!hdev->get_data_path_id)
+		return 0;
+
 	if (hdev->commands[45] & 0x04)
 		hci_read_supported_codecs_v2(hdev);
 	else if (hdev->commands[29] & 0x20)
@@ -5692,6 +5696,11 @@ int hci_dev_close_sync(struct hci_dev *hdev)
 	hdev->flags &= BIT(HCI_RAW);
 	hci_dev_clear_volatile_flags(hdev);
 	hci_dev_clear_flag(hdev, HCI_CMD_DRAIN_WORKQUEUE);
+	hdev->suspended = false;
+	hdev->scanning_paused = false;
+	hdev->discovery_paused = false;
+	hdev->advertising_paused = false;
+	hdev->suspend_state = BT_RUNNING;
 
 	memset(hdev->eir, 0, sizeof(hdev->eir));
 	memset(hdev->dev_class, 0, sizeof(hdev->dev_class));
@@ -8112,3 +8121,7 @@ int hci_le_set_phy(struct hci_conn *conn, u8 tx_phys, u8 rx_phys)
 
 	return (err == -EEXIST) ? 0 : err;
 }
+
+#if IS_ENABLED(CONFIG_BT_KUNIT_TEST)
+#include "hci_sync_test.c"
+#endif

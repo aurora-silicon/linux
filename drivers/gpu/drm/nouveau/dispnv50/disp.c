@@ -261,6 +261,7 @@ nv50_dmac_create(struct nouveau_drm *drm,
 	dmac->push.bgn = dmac->push.mem.object.map.ptr;
 	dmac->push.cur = dmac->push.bgn;
 	dmac->push.end = dmac->push.bgn;
+	dmac->push.is_iomem = !!(dmac->push.mem.type & NVIF_MEM_VRAM);
 	dmac->max = 0x1000/4 - 1;
 
 	/* EVO channels are affected by a HW bug where the last 12 DWORDs
@@ -2190,6 +2191,17 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
 	drm_atomic_helper_update_legacy_modeset_state(dev, state);
 	drm_atomic_helper_calc_timestamping_constants(state);
 
+	/* Unpark idle MCLK before enabling any CRTC scanout. */
+	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
+		if (!old_crtc_state->active && new_crtc_state->active) {
+			struct nvkm_fb *fb = nvxx_fb(drm);
+
+			if (fb && fb->ram)
+				gp100_ram_idle_touch(fb->ram);
+			break;
+		}
+	}
+
 	if (atom->lock_core)
 		mutex_lock(&disp->mutex);
 
@@ -2815,6 +2827,25 @@ static void
 nv50_display_destroy(struct drm_device *dev)
 {
 	struct nv50_disp *disp = nv50_disp(dev);
+	struct drm_plane *plane;
+	struct drm_crtc *crtc;
+	struct drm_encoder *encoder;
+
+	if (!disp)
+		return;
+
+	drm_for_each_plane(plane, dev)
+		nv50_wndw_fini_hw(nv50_wndw(plane));
+
+	drm_for_each_crtc(crtc, dev)
+		nv50_head_fini_hw(nv50_head(crtc));
+
+	drm_for_each_encoder(encoder, dev) {
+		if (encoder->encoder_type == DRM_MODE_ENCODER_DPMST)
+			continue;
+		nv50_mstm_del(&nouveau_encoder(encoder)->dp.mstm);
+		nvif_outp_dtor(&nouveau_encoder(encoder)->outp);
+	}
 
 	nv50_audio_component_fini(nouveau_drm(dev));
 
@@ -2825,6 +2856,7 @@ nv50_display_destroy(struct drm_device *dev)
 	nouveau_bo_unpin_del(&disp->sync);
 
 	nouveau_display(dev)->priv = NULL;
+	nouveau_display(dev)->dtor = NULL;
 	kfree(disp);
 }
 

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 //! J873/26A428 queue registration and one bounded compute submission.
 //!
-//! Native kernelcache: AGXChannel::resetChannelState 0xfffffe0008bdd178;
-//! AGXCLChannelSKSM::submitBuffer 0xfffffe0008be3ddc..0x8be3fcc.
+//! Native kernelcache: AGXChannel::resetChannelState;
+//! AGXCLChannelSKSM::submitBuffer.
 //! GFX b000: dispatcher 0x1267c, tag15 target 0x12824, table 0xb90b8.
 //! M6 adds 12 bytes at config +0x6e; never use M5's 0x86-byte packet here.
 
@@ -47,12 +47,11 @@ impl FirmwareDataView {
     fn new(dev: &AsahiDrmDevice) -> Result<Self> {
         let resource = dev.as_ref().as_ref().of_node().ok_or(EINVAL)?
             .reserved_mem_region_to_resource_byname(c_str!("gfx-data"))?;
-        if resource.size() != DATA_SIZE as u64 || resource.start() < 0x100_0000_0000
-            || resource.start() & 0x3fff != 0
-            || resource.start().checked_add(resource.size()).ok_or(EOVERFLOW)? > 0x104_0000_0000
-        {
-            return Err(EINVAL);
-        }
+        mmu::validate_t8152_reserved_region(
+            resource.start(),
+            resource.size(),
+            DATA_SIZE as u64,
+        )?;
         let ctr: u64;
         // SAFETY: Architectural read-only cache geometry register.
         unsafe { core::arch::asm!("mrs {ctr}, ctr_el0", ctr = out(reg) ctr,
@@ -139,8 +138,8 @@ impl G18QueueProbe {
             put32(out, POINTERS + 0x60, CAPACITY);
             put64(out, JOB_LIST + 8, GRAPH_BASE + JOB_LIST as u64);
             if bind_scheduler {
-                // 26A428 AGXCommandQueueReclaimableState::init at
-                // 0xfffffe0008bf9014. Both indices start unallocated.
+                // 26A428 AGXCommandQueueReclaimableState::init:
+                // both indices start unallocated.
                 out[CONTROL..CONTROL + 2].fill(0xff);
                 out[CONTROL + 5] = 1;
                 out[CONTROL + 0x33] = 0xff;

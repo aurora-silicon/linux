@@ -39,6 +39,14 @@
 };
 
 &dcp {
+	/*
+	 * The DCP scans out swap slots 0, 1 and 3 together, never slot 2. Keep
+	 * slots 0 and 1 for DRM and give slot 3, above both, to the software
+	 * camera indicator.
+	 */
+	apple,iomfb-surfaces = <1 1 0 0>;
+	apple,camera-indicator-surface = <3>;
+
 	panel: panel {
 		compatible = "apple,panel-j415", "apple,panel";
 		width-mm = <327>;
@@ -203,6 +211,8 @@
 
 &aop_audio {
 	apple,chassis-name = "J415";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 	apple,machine-kind = "MacBook Air";
 };
 
@@ -210,8 +220,11 @@
 	sound {
 		compatible = "apple,j415-macaudio", "apple,macaudio";
 		model = "MacBook Air J415";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speakers";
 			dai-tdm-idle-mode-0 = "zero";
 			dai-tdm-idle-mode-3 = "zero";
@@ -232,6 +245,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -262,6 +276,9 @@
 
 	multi-touch {
 		firmware-name = "apple/tpmtfw-j415.bin";
+		/* Touch states and path IDs verified from J415 hid-recorder traces (#3565). */
+		apple,touch-states;
+		apple,tool-resolution = <100>;
 	};
 
 	keyboard: keyboard {
@@ -306,6 +323,8 @@
 &isp {
 	apple,platform-id = <15>;
 	apple,temporal-filter = <1>;
+	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 };
 
 &pmp_report_isp_sys {
@@ -314,3 +333,6 @@
 
 
 #include "t8112-j415-peripherals.dtsi"
+#include "t8112-j413-j415-j493-sleep.dtsi"
+
+#include "macbook-air-15-camera-cutout.dtsi"

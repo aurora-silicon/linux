@@ -13,8 +13,8 @@
  *  - SPMI sideband (T8112): the bus and queue fault counters. These are
  *    plain 32-bit counters; the interrupt status and acknowledge words of
  *    the window are left out, since clearing them takes a write.
- *  - SPMI monitor (T6000, T6001, T6002): the sixteen fault counters of the
- *    primary bus. The fault queue window next to them is mapped but never
+ *  - SPMI monitor (T8103, T6000, T6001, T6002): the sixteen fault counters of
+ *    the primary bus. The fault queue window next to them is mapped but never
  *    read, because reading its data port consumes a queued entry.
  *
  * Copyright The Asahi Linux Contributors
@@ -27,6 +27,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -137,17 +138,28 @@ EXPORT_SYMBOL_IF_KUNIT(apple_regview_stride);
 
 VISIBLE_IF_KUNIT int apple_regview_check(const struct apple_regview *rv)
 {
-	const struct apple_regview_hw *hw = rv->hw;
+	const struct apple_regview_hw *hw;
 	unsigned int i;
+
+	if (!rv || !rv->hw || !rv->maps)
+		return -EINVAL;
+	hw = rv->hw;
+	if (!hw->nr_ranges || !hw->nr_regs || !hw->ranges)
+		return -EINVAL;
 
 	for (i = 0; i < hw->nr_ranges; i++) {
 		const struct apple_regview_range *r = &hw->ranges[i];
-		u64 last;
+		u32 stride = apple_regview_stride(r);
+		u64 span, last;
 
-		if (r->reg >= hw->nr_regs || !r->count)
+		if (r->reg >= hw->nr_regs || !r->count || !r->name)
 			return -EINVAL;
-		last = r->offset + (u64)(r->count - 1) * apple_regview_stride(r) + 4;
-		if (last > rv->maps[r->reg].size)
+		if ((r->offset & 3) || (stride & 3))
+			return -EINVAL;
+		if (check_mul_overflow((u64)(r->count - 1), (u64)stride, &span) ||
+		    check_add_overflow((u64)r->offset, span, &last) ||
+		    last > U32_MAX ||
+		    last + 4 > rv->maps[r->reg].size)
 			return -EINVAL;
 	}
 
@@ -167,9 +179,9 @@ VISIBLE_IF_KUNIT int apple_regview_show(struct seq_file *s, void *unused)
 		u32 stride = apple_regview_stride(r);
 
 		for (j = 0; j < r->count; j++) {
-			u32 off = r->offset + j * stride;
+			u64 off = (u64)r->offset + (u64)j * stride;
 
-			seq_printf(s, "%u+0x%07x %s[%u]: 0x%08x\n",
+			seq_printf(s, "%u+0x%07llx %s[%u]: 0x%08x\n",
 				   r->reg, off, r->name, j,
 				   readl_relaxed(map->base + off));
 		}
@@ -220,8 +232,8 @@ static int apple_regview_probe(struct platform_device *pdev)
 		ret = of_address_to_resource(dev->of_node, i, &res);
 		if (ret)
 			return dev_err_probe(dev, ret, "missing reg %u\n", i);
-		if (resource_size(&res) & 3)
-			return dev_err_probe(dev, -EINVAL, "reg %u not word sized\n", i);
+		if ((res.start & 3) || (resource_size(&res) & 3))
+			return dev_err_probe(dev, -EINVAL, "reg %u not word aligned\n", i);
 
 		/*
 		 * Mapping does not touch the hardware. Other drivers may own
@@ -249,6 +261,8 @@ VISIBLE_IF_KUNIT const struct of_device_id apple_regview_of_match[] = {
 	{ .compatible = "apple,t6000-mcc", .data = &apple_regview_t6000_mcc_hw },
 	{ .compatible = "apple,t8112-spmi-sideband",
 	  .data = &apple_regview_t8112_spmi_sb_hw },
+	{ .compatible = "apple,t8103-spmi-monitor",
+	  .data = &apple_regview_t6000_spmi_mon_hw },
 	{ .compatible = "apple,t6000-spmi-monitor",
 	  .data = &apple_regview_t6000_spmi_mon_hw },
 	{}

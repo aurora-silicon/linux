@@ -469,6 +469,14 @@ void of_genpd_del_provider(struct device_node *np);
 int of_genpd_add_device(const struct of_phandle_args *args, struct device *dev);
 int of_genpd_add_subdomain(const struct of_phandle_args *parent_spec,
 			   const struct of_phandle_args *subdomain_spec);
+int of_genpd_add_subdomains(struct device_node *np,
+			    struct generic_pm_domain *subdomain);
+int of_genpd_attach_subdomains(struct generic_pm_domain *parent,
+			       const struct of_phandle_args *specs,
+			       unsigned int count);
+void of_genpd_detach_subdomains(struct generic_pm_domain *parent,
+				const struct of_phandle_args *specs,
+				unsigned int count);
 int of_genpd_remove_subdomain(const struct of_phandle_args *parent_spec,
 			      const struct of_phandle_args *subdomain_spec);
 struct generic_pm_domain *of_genpd_remove_last(struct device_node *np);
@@ -510,6 +518,25 @@ static inline int of_genpd_add_subdomain(const struct of_phandle_args *parent_sp
 					 const struct of_phandle_args *subdomain_spec)
 {
 	return -ENODEV;
+}
+
+static inline int of_genpd_add_subdomains(struct device_node *np,
+					  struct generic_pm_domain *subdomain)
+{
+	return -ENODEV;
+}
+
+static inline int of_genpd_attach_subdomains(struct generic_pm_domain *parent,
+					     const struct of_phandle_args *specs,
+					     unsigned int count)
+{
+	return -ENODEV;
+}
+
+static inline void of_genpd_detach_subdomains(struct generic_pm_domain *parent,
+					      const struct of_phandle_args *specs,
+					      unsigned int count)
+{
 }
 
 static inline int of_genpd_remove_subdomain(const struct of_phandle_args *parent_spec,

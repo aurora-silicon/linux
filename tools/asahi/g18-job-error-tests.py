@@ -28,6 +28,7 @@ What it shows:
 import argparse
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -46,7 +47,7 @@ PREPARE = handoff.PREPARE
 
 EXTRA = r'''
 thread_local! {
-    static UNMAPPED: RefCell<Vec<(u64, u64)>> = RefCell::new(Vec::new());
+    static FAIL_ENCODE: RefCell<Vec<u64>> = RefCell::new(Vec::new());
     static CLOSED: RefCell<Vec<u64>> = RefCell::new(Vec::new());
     static POISONED: RefCell<Vec<u64>> = RefCell::new(Vec::new());
     static STOPPED: RefCell<bool> = RefCell::new(false);
@@ -59,6 +60,9 @@ impl Errno for i32 { fn to_errno(&self) -> i32 { -*self } fn from_errno(errno: i
 pub struct Status(u64);
 impl Status { pub fn record(&self, _: Error) { POISONED.with(|p| p.borrow_mut().push(self.0)); } }
 macro_rules! dev_err { ($($t:tt)*) => {}; }
+struct Delta;
+impl Delta { fn from_millis(_: i64) -> Self { Self } }
+fn fsleep(_: Delta) {}
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32};
 #[derive(Debug)] struct G18Recovery;
 #[derive(Debug, Clone, Copy)] enum JobPath { Render, Compute }
@@ -100,7 +104,7 @@ impl G18FirmwareMemory {
 @@COMPUTE@@
 }
 
-struct Device { session: Mutex<Retained>, failed: AtomicBool, quarantined: AtomicU32 }
+struct Device { session: Mutex<Retained>, failed: AtomicBool, quarantined: AtomicU32, sleeping: AtomicBool }
 impl Device {
     fn job<R>(&self, f: impl FnOnce(&mut ApplicationJob) -> R) -> R {
         f(self.session.lock().0.as_mut().unwrap().application_job.as_mut().unwrap())
@@ -110,7 +114,7 @@ impl Device {
         let v = mmu::Vm { id: vm };
         let mut r = render(target);
         r.parameters.scissor_array = scissor;
-        let code = ApplicationOwner::outcome(&self.session, &self.failed, &self.quarantined, |s| s.submit_prepare(&v, &r));
+        let code = ApplicationOwner::outcome(&self.session, &self.failed, &self.quarantined, @@SLEEPING@@|s| s.submit_prepare(&v, &r));
         let result = ApplicationOwner::finish(&v, ApplicationOwner::decode(code));
         if result.is_ok() && retire { self.job(|j| j.retired()); }
         result
@@ -122,7 +126,7 @@ fn device(crashed: bool) -> Device {
         application_job: Some(new_job()), memory: Some(Memory), crashed };
     STOPPED.with(|s| *s.borrow_mut() = false);
     Device { session: Mutex(std::sync::Mutex::new(Retained(Some(session)))), failed: AtomicBool::new(false),
-        quarantined: AtomicU32::new(0) }
+        quarantined: AtomicU32::new(0), sleeping: AtomicBool::new(false) }
 }
 fn refused(d: &Device, result: Result, errno: i32, what: &str, generation: u32) {
     assert_eq!(result, Err(errno), "{}: the submitter must get the job's own errno", what);
@@ -138,9 +142,9 @@ fn main() {
     let d = device(false);
     d.render(1, SCISSOR, 64, true).unwrap();
     d.render(1, SCISSOR, 64, true).unwrap();
-    UNMAPPED.with(|u| u.borrow_mut().push((2, SCISSOR)));
-    let r = d.render(2, SCISSOR, 64, true); refused(&d, r, EFAULT, "unmapped scissor", 2);
-    UNMAPPED.with(|u| u.borrow_mut().clear());
+    FAIL_ENCODE.with(|u| u.borrow_mut().push(2));
+    let r = d.render(2, SCISSOR, 64, true); refused(&d, r, EFAULT, "late prepare refusal", 2);
+    FAIL_ENCODE.with(|u| u.borrow_mut().clear());
     d.render(2, SCISSOR, 64, true).unwrap();
     CLOSED.with(|c| c.borrow_mut().push(3));
     let r = d.render(3, SCISSOR, 64, true); refused(&d, r, ENOENT, "closed VM", 3);
@@ -149,13 +153,13 @@ fn main() {
     d.render(1, SCISSOR, 64, true).unwrap();
     assert_eq!(d.job(|j| j.generation), 4);
     d.render(2, SCISSOR, ALLOC_LIMIT, true).unwrap();
-    println!("PASS render: unmapped address, closed VM and failed target allocation fail their job only; the session, its path and the client VMs serve on");
+    println!("PASS render: late prepare refusal, closed VM and failed target allocation fail their job only; the session, its path and the client VMs serve on");
 
     drop(d);
     let d = device(false);
-    UNMAPPED.with(|u| u.borrow_mut().push((1, SCISSOR)));
+    FAIL_ENCODE.with(|u| u.borrow_mut().push(1));
     let r = d.render(1, SCISSOR, 64, true); refused(&d, r, EFAULT, "first frame", 0);
-    UNMAPPED.with(|u| u.borrow_mut().clear());
+    FAIL_ENCODE.with(|u| u.borrow_mut().clear());
     d.render(1, SCISSOR, 64, true).unwrap();
     d.render(2, SCISSOR, 64, true).unwrap();
     println!("PASS render: a first frame refused after its kernel aliases were made is prepared again");
@@ -166,9 +170,9 @@ fn main() {
     assert!(d.render(1, SCISSOR, 64, true).is_err() && !d.live(), "a job that did not retire must still end the session");
     drop(d);
     let d = device(true);
-    UNMAPPED.with(|u| u.borrow_mut().push((1, SCISSOR)));
+    FAIL_ENCODE.with(|u| u.borrow_mut().push(1));
     assert!(d.render(1, SCISSOR, 64, true).is_err() && !d.live(), "a crashed firmware must still end the session");
-    UNMAPPED.with(|u| u.borrow_mut().clear());
+    FAIL_ENCODE.with(|u| u.borrow_mut().clear());
     println!("PASS render: an unretired job and a crashed firmware stay fatal");
     compute();
 }
@@ -203,9 +207,9 @@ def build(read):
          'pub fn retain_t8140_job(&self) -> Result<T8140VmJobGuard> {\n'
          '            if CLOSED.with(|c| c.borrow().contains(&self.id)) { Err(ENOENT) } else { Ok(T8140VmJobGuard) } }\n'
          '        pub fn status(&self) -> Option<Status> { Some(Status(self.id)) }'),
-        ('pub fn translate_iova(&self, a: u64) -> Result<u64> { Ok(a) }',
-         'pub fn translate_iova(&self, a: u64) -> Result<u64> {\n'
-         '            if UNMAPPED.with(|u| u.borrow().contains(&(self.id, a))) { Err(EFAULT) } else { Ok(a) } }'),
+        ('fn encode_application(&mut self, _: &AsahiDrmDevice, _: Frame) -> Result { Ok(()) }',
+         'fn encode_application(&mut self, _: &AsahiDrmDevice, _: Frame) -> Result {\n'
+         '        if FAIL_ENCODE.with(|u| u.borrow().contains(&self.job.program.vm.id)) { Err(EFAULT) } else { Ok(()) } }'),
         ('fn regrow_wc_at(&mut self, _: &AsahiDrmDevice, _: &mmu::Vm, _: u64, size: usize) -> Result {',
          'fn regrow_wc_at(&mut self, _: &AsahiDrmDevice, _: &mmu::Vm, _: u64, size: usize) -> Result {\n'
          '        if size > ALLOC_LIMIT { return Err(ENOMEM); }'),
@@ -226,9 +230,10 @@ def build(read):
     end = submit.index('if job.pool_aliases.is_empty()')
     owner = '\n'.join(item(session, s) for s in ('fn outcome<F>(', 'fn decode(', 'fn finish('))
     compute = item(read(COMPUTE), 'pub(crate) fn application_compute_unpublished(', optional=True)
+    sleeping = '&self.sleeping, ' if re.search(r'\bsleeping\s*:\s*&AtomicBool', owner) else ''
     extra = (EXTRA.replace('@@RECOVERY@@', rec).replace('@@SUBMIT@@', submit[start:end])
              .replace('@@OUTCOME_ENUM@@', item(session, 'enum JobOutcome {')).replace('@@OWNER@@', owner)
-             .replace('@@COMPUTE@@', compute))
+             .replace('@@SLEEPING@@', sleeping).replace('@@COMPUTE@@', compute))
     extra += COMPUTE_MAIN if compute else 'fn compute() {}\n'
     return code + extra
 

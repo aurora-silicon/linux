@@ -4,9 +4,9 @@
  * the shared PCIe block the wake brings back, and the port controllers' sleep power state.
  * Included at the end of each board's device tree, after the nodes it refers to.
  *
- * The boot core's power gate (cluster_pwrgate), the internal display's power words (dcp_power)
- * and the DCP DART's PS write-disable bit are in t8142-j813-j815.dtsi (aurora-silicon/linux#1942,
- * #1941).
+ * The boot core's power gate (cluster_pwrgate) is in t8142.dtsi; the internal display's power
+ * words (dcp_power) and the DCP DART's PS write-disable bit are in t8142-j813-j815.dtsi
+ * (aurora-silicon/linux#1942, #1941).
  */
 
 #include <dt-bindings/gpio/gpio.h>
@@ -100,11 +100,12 @@
 			    "mem-clk", "clk-slots",
 			    "amcc-cfg0", "amcc-cfg1", "amcc-cfg2", "amcc-cfg3";
 		/*
-		 * From the J815 ADT's /arm-io/pmgr ap-wake-sources, the same sources
-		 * as T8132's by name: NUB.SPMI0.SW3, ATC0.USBWakeup, SMC.CPUWakeupAP,
-		 * SMC.OutboxNotEmpty, MTP.DOCK.CHANNELS.AP0.IRQ and MTP.OutboxNotEmpty.
+		 * From the J815 ADT's /arm-io/pmgr ap-wake-sources:
+		 * NUB.SPMI0.SW3, ATC0..3.USBWakeup, SMC.CPUWakeupAP,
+		 * SMC.OutboxNotEmpty, MTP.DOCK.CHANNELS.AP0.IRQ and
+		 * MTP.OutboxNotEmpty.
 		 */
-		apple,wake-enable = <152 72 168 190 89 108>;
+		apple,wake-enable = <152 72 74 76 78 168 190 89 108>;
 		/* PMU RTC: peripheral source 2, routed through NUB.SPMI0.SW3 (wake source 152). */
 		apple,spmi-pmu-sources = <0x600 0x4>;
 		/*

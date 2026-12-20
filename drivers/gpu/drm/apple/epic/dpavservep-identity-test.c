@@ -49,8 +49,13 @@ static const struct dpavid_case dpavid_cases[] = {
 	  "DCPDP13Service", 0xffff, 0xffff, true },
 	{ "v2 ep 0x2a: unit != channel", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
 	  "DCPDP13Service", 2, 3, false },
-	{ "v2 ep 0x2a: unit 0", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
-	  "DCPDP13Service", 0, 3, false },
+	/* M4 Pro USB-C display: EPICUnit 0 on a dynamic interface. */
+	{ "v2 ep 0x2a: DP13 unit 0", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
+	  "DCPDP13Service", 0, 3, true },
+	{ "v2 ep 0x2a: DP13 unit 0, other interface", DPAVID_V2, DPAVSERV_ENDPOINT_V2,
+	  DPAVID_NAME, "DCPDP13Service", 0, 1, true },
+	{ "v2 ep 0x2a: DP2HDMI unit 0", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
+	  "AppleDCPDP2HDMI", 0, 3, false },
 	{ "v2 ep 0x2a: channel 0", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
 	  "DCPDP13Service", 0, 0, false },
 	{ "v2 ep 0x2a: channel over u16", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
@@ -68,19 +73,23 @@ static const struct dpavid_case dpavid_cases[] = {
 	  "AppleDCPPS190", 1, 1, false },
 	{ "v2 ep 0x2a: PS190 channel 0", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
 	  "AppleDCPPS190", 0, 0, false },
-	{ "v2 ep 0x28: PS190 unit 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
-	  "AppleDCPPS190", 0, 1, false },
-
 	/*
-	 * AFKV2 on the classic DPAV endpoint: the MCDP29xx/PS186 converters
+	 * AFKV2 on the classic DPAV endpoint: the MCDP29xx/PS186/PS190 converters
 	 * and the generic external DP classes (DCPDP13Service, DCPDP2XService,
-	 * DCPDPService), with EPICUnit 0 and a bounded dynamic interface-id.
-	 * AppleDCPDP2HDMI and other classes stay refused.
+	 * DCPDPService, AppleDCPBaobabExternalDisplay), with EPICUnit 0 and a
+	 * bounded dynamic interface-id. AppleDCPDP2HDMI and other classes stay
+	 * refused.
 	 */
 	{ "v2 ep 0x28: DP13 unit 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
 	  "DCPDP13Service", 0, 7, true },
 	{ "v2 ep 0x28: DP2X unit 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
 	  "DCPDP2XService", 0, 1, true },
+	{ "v2 ep 0x28: Baobab external display unit 0", DPAVID_V2, DPAVSERV_ENDPOINT,
+	  DPAVID_NAME, "AppleDCPBaobabExternalDisplay", 0, 1, true },
+	{ "v2 ep 0x28: Baobab external display unit 1", DPAVID_V2, DPAVSERV_ENDPOINT,
+	  DPAVID_NAME, "AppleDCPBaobabExternalDisplay", 1, 1, false },
+	{ "v2 ep 0x28: Baobab external display channel 0", DPAVID_V2, DPAVSERV_ENDPOINT,
+	  DPAVID_NAME, "AppleDCPBaobabExternalDisplay", 0, 0, false },
 	{ "v2 ep 0x28: DP2X unit 1", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
 	  "DCPDP2XService", 1, 1, false },
 	{ "v2 ep 0x28: DP2X channel 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
@@ -121,6 +130,14 @@ static const struct dpavid_case dpavid_cases[] = {
 	  "DCPDPService", 0, 0, false },
 	{ "v2 ep 0x28: DCPDPService channel over u16", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
 	  "DCPDPService", 0, 0x10000, false },
+	{ "v2 ep 0x28: AppleDCPPS190 unit 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
+	  "AppleDCPPS190", 0, 5, true },
+	{ "v2 ep 0x28: AppleDCPPS190 unit 1", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
+	  "AppleDCPPS190", 1, 5, false },
+	{ "v2 ep 0x28: AppleDCPPS190 channel 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
+	  "AppleDCPPS190", 0, 0, false },
+	{ "v2 ep 0x28: AppleDCPPS190 channel over u16", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
+	  "AppleDCPPS190", 0, 0x10000, false },
 	{ "v2 ep 0x28: unknown class", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
 	  "DCPUnknownService", 0, 7, false },
 
@@ -190,6 +207,7 @@ static const struct dpavid_hdr_case dpavid_hdr_cases[] = {
 	{ "AppleDCPMCDP2900", true },
 	{ "AppleDCPPS186", true },
 	{ "AppleDCPPS190", true },
+	{ "AppleDCPBaobabExternalDisplay", true },
 	{ NULL, false },
 	{ "", false },
 	{ "AppleDCPPS19", false },

@@ -44,8 +44,9 @@
 //!   requests (epoch gate).
 //! - Managers ASC-cached with an uncached spare set allocated with the graph; the first
 //!   recovered render abort swaps to the spare and never rewrites the cached set (the ASC may
-//!   still hold dirty lines of it); later aborts rewrite the spare in place. block_ctl stays
-//!   uncached when growth is on (a live host producer).
+//!   still hold dirty lines of it). Later aborts alternate between that spare and a second
+//!   uncached set, giving the firmware a full recovery cycle before an abandoned set is
+//!   rewritten. block_ctl stays uncached when growth is on (a live host producer).
 //!
 //! The engine uses: [`Firmware::init_render_pools`] (render graph init: `false`; the priming
 //! prefix after an abort: `true` when [`super::recovery::Recovery::reinit`] is set), the VAs
@@ -81,6 +82,10 @@ static_assert!(buffer::MAX_BLOCKS as u64 * buffer::BLOCK_BYTES == client::PB_HEA
 static_assert!(buffer::PAGE_LIST_SIZE as u64 == client::PB_PAGE_LIST_SIZE);
 static_assert!(uma_manager::SEEDS == sizes::FREELIST_SEED);
 static_assert!(uma_pools::POOL_SIZE == sizes::POOL_SIZE);
+// The render managers' pool-table entry count (+0x44) covers their eight 0x40-byte rows.
+static_assert!(
+    uma_manager::UNK_44_VALUE as usize == uma_pools::POOLS * uma_pools::POOL_TABLE_STRIDE / 8
+);
 // The ledger keeps the driver's PB maximum: it is not capped by [`growth::MAX_POSTED`]. The
 // initial posting (`tuning::PB_BLOCKS`) is clamped to MIN_BLOCKS..=PB_MAX_BLOCKS.
 static_assert!(tuning::PB_MAX_BLOCKS <= growth::MAX_POSTED);
@@ -170,6 +175,8 @@ pub(crate) struct PbStats {
     /// Idle re-initializations, and the chunks they freed.
     pub(crate) reclaims: u64,
     pub(crate) freed: u64,
+    /// Growth replies whose DEVCTL 7 completed without error.
+    pub(crate) replies_ok: u64,
 }
 
 /// Render allocator and PB state: the allocators, the PB ledger and the spare set.
@@ -186,6 +193,10 @@ pub(crate) struct Pools {
     spare: Option<AllocatorSet>,
     /// The spare set has not been used yet.
     spare_ready: bool,
+    /// The second uncached set later rebuilds alternate with (only with `manager_cached`).
+    alt: Option<AllocatorSet>,
+    /// True after a recovered render abort until the next rebuild swaps to a fresh set once.
+    pub(crate) rebuild_swap_pending: bool,
     pb_pages: Arc<FwObject>,
     pb_blocks: Arc<FwObject>,
     /// The PB backing chunks, from the heap base (chunk `i` at [`chunk_gva`]`(i)`). Its
@@ -193,6 +204,8 @@ pub(crate) struct Pools {
     chunks: KVec<PbChunk>,
     /// The PB growth ledger since the last (re)initialization.
     pub(crate) ledger: Ledger,
+    /// Initial posting of the live PB generation (including any mesh floor).
+    init_blocks: u32,
     /// C1 names the current initial pages.
     c1_written: bool,
     /// The unanswered-at-the-maximum warning was given since the last initialization.
@@ -356,12 +369,12 @@ impl Pools {
             pb_manager,
         };
         // The uncached spare set for the first rebuild after an abort (manager_cached).
-        let spare = if tuning::MANAGER_CACHED {
+        let uncached = |objects: &mut Objects| -> Result<AllocatorSet> {
             let m0 = small(objects, uma_manager::SIZE, Class::Shared)?;
             let c0 = small(objects, counter::SIZE, Class::Shared)?;
             let m1 = small(objects, uma_manager::SIZE, Class::Shared)?;
             let c1 = small(objects, counter::SIZE, Class::Shared)?;
-            Some(AllocatorSet {
+            Ok(AllocatorSet {
                 uma_manager: [m0, m1],
                 uma_counter: [c0, c1],
                 block_ctl: small(objects, block_ctl::SIZE, Class::Fw)?,
@@ -370,8 +383,11 @@ impl Pools {
                 scene_list: small(objects, buffer::SCENE_LIST_SIZE, Class::Shared)?,
                 pb_manager: small(objects, pb_manager::SIZE, Class::Fw)?,
             })
+        };
+        let (spare, alt) = if tuning::MANAGER_CACHED {
+            (Some(uncached(objects)?), Some(uncached(objects)?))
         } else {
-            None
+            (None, None)
         };
         let pb_pages = alloc(
             objects,
@@ -414,9 +430,12 @@ impl Pools {
             live,
             spare_ready: spare.is_some(),
             spare,
+            alt,
+            rebuild_swap_pending: false,
             pb_pages,
             pb_blocks,
             chunks,
+            init_blocks: ledger.initial,
             ledger,
             c1_written: false,
             exhausted_logged: false,
@@ -441,10 +460,27 @@ impl Pools {
         );
     }
 
+    /// Later rebuilds: swaps the live uncached set with the other one, abandoned at the
+    /// rebuild before, which [`Self::init`] then rewrites. The retained cached set (in
+    /// `spare`) is never touched.
+    fn take_alt(&mut self) {
+        if let Some(alt) = self.alt.as_mut() {
+            core::mem::swap(&mut self.live, alt);
+            dev_info!(
+                self.dev,
+                "render allocators moved to the other uncached set (pb_manager 0x{:x})\n",
+                self.live.pb_manager.va
+            );
+        }
+    }
+
     /// Writes the initial allocator state: UMA pools, freelists and managers; the PB lists,
     /// manager and counters. The firmware owns them once published; rewritten (zeroed first)
     /// only after a recovered render abort, followed by a fresh InitBM.
-    fn init(&mut self) -> Result {
+    fn init(&mut self, initial: u32) -> Result {
+        if initial > self.ledger.backed || initial > self.soft_max() {
+            return Err(EINVAL);
+        }
         for e in 0..2 {
             let uma = &self.uma[e];
             let manager = &self.live.uma_manager[e];
@@ -482,6 +518,8 @@ impl Pools {
         // The backing is kept. In every profile the block list declares its real 4096-record
         // capacity.
         self.ledger.reinit();
+        self.ledger.posted = initial;
+        self.init_blocks = initial;
         self.exhausted_logged = false;
         self.reclaim_pending = false;
         if tuning::PB_GROW {
@@ -499,10 +537,6 @@ impl Pools {
             self.pb_blocks.fill(0, 0, buffer::BLOCK_LIST_SIZE)?;
         }
         let heap = client::PB_HEAP;
-        let initial = self.ledger.initial;
-        if initial > self.ledger.backed {
-            return Err(EINVAL);
-        }
         write_records(
             &self.pb_pages,
             0,
@@ -544,8 +578,16 @@ impl Pools {
             pb_mgr: set.pb_manager.va,
             scene_list: set.scene_list.va,
             mgr_misc: set.misc.va,
-            init_blocks: self.ledger.initial,
+            init_blocks: self.init_blocks,
         }
+    }
+
+    /// Prime one full PB chunk for mesh output within the configured growth limit.
+    /// The normal initial posting and growth reserve already back this chunk.
+    pub(crate) fn mesh_floor(&self) -> u32 {
+        growth::CHUNK_BLOCKS
+            .min(self.soft_max())
+            .max(self.ledger.initial)
     }
 
     /// The firmware's growth maximum in blocks (`g15_pb_max_blocks`), at least the initial size
@@ -579,13 +621,30 @@ impl Pools {
         Ok(gem)
     }
 
+    /// Helpers for recovery's deadline-bounded backing refill.
+    pub(crate) fn back_one_chunk(&mut self) -> Result<ARef<gem::Object>> {
+        self.back_chunk()
+    }
+
+    pub(crate) fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    pub(crate) fn truncate_chunks(&mut self, len: usize) {
+        self.chunks.truncate(len);
+    }
+
+    pub(crate) fn backed_chunks(&self) -> usize {
+        (self.ledger.backed / growth::CHUNK_BLOCKS) as usize
+    }
+
     /// The debugfs line `pb: blocks initial/posted/firmware-max/max backed blocks/chunks
     /// requests grown refused bad waits refills reclaims freed` (new keys are appended).
     pub(crate) fn write_stats(&self, f: &mut impl fmt::Write) -> fmt::Result {
         writeln!(
             f,
             "pb: blocks {}/{}/{}/{} backed {}/{} requests {} grown {} refused {} bad {} waits {} refills {} reclaims {} freed {}",
-            self.ledger.initial,
+            self.init_blocks,
             self.ledger.posted,
             self.soft_max(),
             self.ledger.max,
@@ -799,13 +858,26 @@ impl Firmware {
     }
 
     /// (Re)initializes the render UMA managers, PB lists and PB manager. `rebuild`: the priming
-    /// prefix after a recovered abort: the first one moves to the uncached spare set, later
-    /// ones rewrite it in place.
-    pub(crate) fn init_render_pools(&mut self, rebuild: bool) -> Result {
-        if rebuild && self.pools.spare_ready {
-            self.pools.take_spare();
+    /// prefix after a recovered abort or idle PB reclaim: the first rebuild always moves off the
+    /// ASC-cached set to the uncached spare set; later recovered aborts alternate between it and
+    /// a second uncached set (at most one swap per recovery, so retrying a failed priming prefix
+    /// never swaps back to the firmware-visible set).
+    pub(crate) fn init_render_pools(&mut self, rebuild: bool, mesh_output: bool) -> Result {
+        if rebuild {
+            if self.pools.spare_ready {
+                self.pools.take_spare();
+                self.pools.rebuild_swap_pending = false;
+            } else if self.pools.rebuild_swap_pending {
+                self.pools.take_alt();
+                self.pools.rebuild_swap_pending = false;
+            }
         }
-        self.pools.init()
+        let initial = if mesh_output {
+            self.pools.mesh_floor()
+        } else {
+            self.pools.ledger.initial
+        };
+        self.pools.init(initial)
     }
 
     /// The PB counters of a publication with renders, after the render threshold: the PB
@@ -814,7 +886,7 @@ impl Firmware {
     pub(crate) fn publish_pb(&mut self, draw: u32) -> Result {
         self.pools.live.pb_counter.w32(0, draw)?;
         if !self.pools.c1_written {
-            self.write_c1(&buffer::c1_record(self.pools.ledger.initial))?;
+            self.write_c1(&buffer::c1_record(self.pools.init_blocks))?;
             self.pools.c1_written = true;
         }
         Ok(())
@@ -902,6 +974,11 @@ impl Firmware {
         )
     }
 
+    /// Processes one growth request (called from [`Self::answer_growth`] and recovery drain).
+    pub(crate) fn answer_one_growth_request(&mut self, request: &[u32; 14]) -> Result<bool> {
+        self.answer_request(request)
+    }
+
     /// Processes one growth request: `Ok(false)` when it waits for backing.
     fn answer_request(&mut self, request: &[u32; 14]) -> Result<bool> {
         let ctl = self.init.control.clone().ok_or(ENODEV)?;
@@ -984,6 +1061,9 @@ impl Firmware {
             words: buffer::grow_reply_words(request, n != 0),
         };
         let ret = self.devctl(&reply, true);
+        if ret.is_ok() {
+            self.pools.stats.replies_ok += 1;
+        }
         let ledger = self.pools.ledger;
         let soft = self.pools.soft_max();
         // Every answer past the firmware's maximum is logged with its TA position: a scene

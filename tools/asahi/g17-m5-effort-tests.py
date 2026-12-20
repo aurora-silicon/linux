@@ -81,15 +81,23 @@ def build_harness(mutation=None):
     busy_run_struct = item(power_src, 'struct BusyRun ')
     busy_run_impl = item(power_src, 'impl BusyRun ')
     busy_impl = item(power_src, 'impl BusyRuns')
+    decode_fn = item(power_src, 'pub(super) const fn decode_idle_hold_policy(').replace('pub(super) ', '')
+    eff_hold_fn = item(power_src, 'pub(super) fn effective_idle_hold_ms(').replace('pub(super) ', '')
+    idle_hold_fn = item(mod_src, 'fn idle_hold(')
+    assert 'power::idle_hold_policy()' in idle_hold_fn, idle_hold_fn
 
     parts = '\n'.join([
         effort_struct, effort_impl, direct_idle_struct, direct_idle_impl,
         busy_run_struct, busy_run_impl, busy_struct, busy_impl,
+        decode_fn, eff_hold_fn,
     ]).replace('pub(super) ', '')
 
     return f'''
 const FULL_EFFORT: u32 = 0x10000;
 const IDLE_HOLD_NS: u64 = 16_000_000;
+const FIRMWARE_IDLE_OFF_MS: u32 = 2;
+const IDLE_HOLD_USER_OVERRIDE_BIT: u32 = 1 << 31;
+const IDLE_HOLD_MS_MASK: u32 = !IDLE_HOLD_USER_OVERRIDE_BIT;
 const CLIENT_RUNS: usize = 16;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -99,18 +107,24 @@ enum IdleAction {{ None, Clear, Recheck(u64) }}
 
 struct MockInitData {{
     m5: bool,
+    coarse_base_opp: bool,
     active_effort: u32,
 }}
 
 impl MockInitData {{
+    fn uses_base_for_light_work(&self) -> bool {{
+        !self.m5 && self.coarse_base_opp
+    }}
+
     {sub_fn}
 }}
 
 fn main() {{
-    let m5 = MockInitData {{ m5: true, active_effort: 0 }};
-    let g17p = MockInitData {{ m5: false, active_effort: 0x5555 }};
+    let m5 = MockInitData {{ m5: true, coarse_base_opp: false, active_effort: 0 }};
+    let g17p = MockInitData {{ m5: false, coarse_base_opp: false, active_effort: 0x5555 }};
+    let large_gap = MockInitData {{ m5: false, coarse_base_opp: true, active_effort: 0x5555 }};
 
-    // Direct policy matrix on M5 vs non-M5.
+    // Direct policy matrix on M5 vs non-M5 (and a coarse base OPP).
     assert_eq!(m5.submission_effort(FULL_EFFORT, false, false, false), 0);
     assert_eq!(m5.submission_effort(FULL_EFFORT, false, false, true), FULL_EFFORT);
     assert_eq!(m5.submission_effort(FULL_EFFORT, true, false, false), FULL_EFFORT);
@@ -121,6 +135,12 @@ fn main() {{
     assert_eq!(g17p.submission_effort(FULL_EFFORT, false, false, false), 0x5555);
     assert_eq!(g17p.submission_effort(FULL_EFFORT, false, true, false), FULL_EFFORT);
     assert_eq!(g17p.submission_effort(FULL_EFFORT, false, false, true), FULL_EFFORT);
+
+    assert_eq!(large_gap.submission_effort(FULL_EFFORT, false, false, false), 0);
+    assert_eq!(large_gap.submission_effort(FULL_EFFORT, true, false, false), 0);
+    assert_eq!(large_gap.submission_effort(FULL_EFFORT, false, true, false), FULL_EFFORT);
+    assert_eq!(large_gap.submission_effort(FULL_EFFORT, false, false, true), FULL_EFFORT);
+    assert_eq!(large_gap.submission_effort(0, true, true, true), 0);
 
     // End-to-end pipelined compute loop on M5 without host waiters:
     // 24 MHz clock -> idle_ticks = 2 ms = 48_000 ticks, hold_ticks = 16 ms = 384_000 ticks.
@@ -198,6 +218,19 @@ fn main() {{
         assert_eq!(busy.idle(5_000_000, {idle_args[0]}), IdleAction::None,
                    "idle_check() must keep the effort while work is in flight");
         assert!({hold_args[0]}, "idle_hold() must see the work in flight");
+    }}
+
+    // Atomic idle-hold snapshot: transitioning DT 16 ms -> sysfs 2 ms never tears into (16, true).
+    {{
+        let (dt_ms, dt_ov) = decode_idle_hold_policy(16);
+        assert_eq!((dt_ms, dt_ov), (16, false));
+        assert_eq!(effective_idle_hold_ms(dt_ms, !dt_ov, false, false), FIRMWARE_IDLE_OFF_MS);
+        let (u2_ms, u2_ov) = decode_idle_hold_policy(2 | IDLE_HOLD_USER_OVERRIDE_BIT);
+        assert_eq!((u2_ms, u2_ov), (2, true));
+        assert_eq!(effective_idle_hold_ms(u2_ms, !u2_ov, false, false), FIRMWARE_IDLE_OFF_MS);
+        let (u16_ms, u16_ov) = decode_idle_hold_policy(16 | IDLE_HOLD_USER_OVERRIDE_BIT);
+        assert_eq!((u16_ms, u16_ov), (16, true));
+        assert_eq!(effective_idle_hold_ms(u16_ms, !u16_ov, false, false), 16);
     }}
 
     println!("PASS g17-m5-effort-tests");

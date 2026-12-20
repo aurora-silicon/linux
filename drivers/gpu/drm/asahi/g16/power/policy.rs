@@ -57,6 +57,22 @@ pub(crate) fn cooling_ceiling(top: u32, level: u32) -> u32 {
     }
 }
 
+/// The performance-state ceiling for a CLPC low-power GPU cap reduction `level`
+/// out of `max_level`. Level 0 means no reduction (`top`); `level >= max_level`
+/// reaches `S1`, stepping monotonically down across `top..=1` in between.
+pub(crate) fn clpc_cap_ceiling(top: u32, level: u32, max_level: u32) -> u32 {
+    let top = top.clamp(1, PSTATE_MAX);
+    if level == 0 || max_level == 0 {
+        return top;
+    }
+    if level >= max_level {
+        return 1;
+    }
+    let span = top.saturating_sub(1);
+    let drop = (level.saturating_mul(span).saturating_add(max_level / 2)) / max_level;
+    top.saturating_sub(drop).max(1)
+}
+
 /// Percentage of `window` ns the GPU was busy for.
 pub(crate) fn utilization(busy: u64, window: u64) -> u32 {
     if window == 0 {
@@ -182,6 +198,12 @@ impl ClpcHold {
     /// Whether the CLPC floor is currently being held across an idle gap.
     pub(crate) fn holding(&self) -> bool {
         self.reported == Some(true) && self.idle_since.is_some()
+    }
+
+    /// With no CLPC consumer there is no vote to withdraw. Keep the short
+    /// poll if the cooling device still needs to see the engine go idle.
+    pub(crate) fn needs_drain_poll(&self, has_clpc: bool, load_active: bool) -> bool {
+        self.holding() && (has_clpc || load_active)
     }
 }
 
@@ -422,6 +444,14 @@ impl Governor {
     /// The engine published work; it stays busy until [`Governor::idle`].
     pub(crate) fn busy(&mut self, now: u64) {
         if self.busy_since.is_none() {
+            let idle_window = now.wrapping_sub(self.window_ns);
+            if self.busy_ns == 0 && self.demand == FLOOR && idle_window >= WINDOW_NS {
+                // Close the stale idle window on burst entry so the incoming burst is
+                // measured cleanly over `RAMP_WINDOW_NS` instead of diluted against a
+                // long prior idle interval.
+                self.average = smooth(self.average, 0, idle_window);
+                self.window_ns = now;
+            }
             if let Some(idle_at) = self.idle_since.take() {
                 let gap = now.saturating_sub(idle_at);
                 if gap < BURST_GAP_NS {
@@ -465,6 +495,21 @@ impl Governor {
         let active = self.busy_since.map_or(0, |s| now.saturating_sub(s));
         let util = utilization(self.busy_ns.saturating_add(active), window);
         ramp_demand(self.demand, util, self.top).min(limit) > self.demand
+    }
+
+    /// Live utilization percentage (0..=100) for thermal power accounting.
+    pub(crate) fn current_load_pct(&self, now: u64, busy: bool) -> u32 {
+        if !busy {
+            return self.average.min(100);
+        }
+        let window = now.wrapping_sub(self.window_ns);
+        let active = self.busy_since.map_or(0, |since| now.saturating_sub(since));
+        let live = if window > 0 {
+            utilization(self.busy_ns.saturating_add(active), window)
+        } else {
+            100
+        };
+        self.average.max(live).min(100)
     }
 
     /// Closes the window once it is due and returns the state to publish
@@ -572,6 +617,30 @@ impl ZoneBackstop {
 
     pub(crate) const fn level(&self) -> u32 {
         self.level
+    }
+
+    /// Whether the backstop is still confirming startup/fault recovery or stepping down,
+    /// so the thermal-zone poller should keep its fast cadence even while the GPU is idle.
+    pub(crate) const fn is_unsettled(&self) -> bool {
+        self.hard || self.level > 0
+    }
+
+    /// Process the latest cached poll, including any hard clamp that was
+    /// overwritten while the GPU was idle. Only the latest poll can count
+    /// towards the new confirmation sequence.
+    pub(crate) fn sample_cached(
+        &mut self,
+        now: u64,
+        seq: u64,
+        mc: i64,
+        limits: Option<ZoneLimits>,
+        error: bool,
+        reconfirm: bool,
+    ) -> u32 {
+        if reconfirm {
+            *self = Self::new();
+        }
+        self.sample(now, seq, mc, limits, error)
     }
 
     /// Incorporates one sampled temperature (millidegrees Celsius), poller sequence `seq`,
@@ -952,6 +1021,27 @@ mod tests {
         g.idle(T + RAMP_WINDOW_NS + 1);
         assert_eq!(g.govern(T + RAMP_WINDOW_NS + 2, PSTATE_MAX, false), cap);
         assert_eq!(g.demand, cap);
+    }
+
+    #[test]
+    fn drain_poll_requires_a_vote_or_an_active_cooling_load() {
+        let mut hold = ClpcHold::new();
+        for has_clpc in [false, true] {
+            for load_active in [false, true] {
+                assert!(!hold.needs_drain_poll(has_clpc, load_active));
+                assert_eq!(hold.report(true, T), Some(true));
+                assert!(!hold.needs_drain_poll(has_clpc, load_active));
+                assert_eq!(hold.report(false, T + 1), None);
+                assert_eq!(
+                    hold.needs_drain_poll(has_clpc, load_active),
+                    has_clpc || load_active
+                );
+                // An idle power service before expiry clears the cooling load.
+                assert_eq!(hold.needs_drain_poll(has_clpc, false), has_clpc);
+                assert!(hold.expire(T + 1 + CLPC_IDLE_HOLD_NS));
+                assert!(!hold.needs_drain_poll(has_clpc, false));
+            }
+        }
     }
 
     #[test]
@@ -1372,5 +1462,155 @@ mod tests {
             bs.sample(start + CLPC_BUSY_LONG_NS + CLPC_BUSY_WINDOW_NS, false),
             None
         );
+    }
+
+    #[test]
+    fn clpc_cap_ceiling_steps_monotonically_to_s1() {
+        // No cap or zero max_level preserves top.
+        for top in [8, 9, 10] {
+            assert_eq!(clpc_cap_ceiling(top, 0, 6), top);
+            assert_eq!(clpc_cap_ceiling(top, 3, 0), top);
+            assert_eq!(clpc_cap_ceiling(top, 6, 6), 1);
+            assert_eq!(clpc_cap_ceiling(top, 9, 6), 1);
+
+            let mut prev = top;
+            for level in 1..=6 {
+                let c = clpc_cap_ceiling(top, level, 6);
+                assert!(c >= 1 && c <= prev, "top={top} level={level}: {c} > {prev}");
+                assert!(c < prev, "top={top} level={level} did not step down: {c}");
+                prev = c;
+            }
+            assert_eq!(prev, 1);
+        }
+        // T8122 9-row table (top = S8) spans S8 -> S7 -> S6 -> S4 -> S3 -> S2 -> S1.
+        assert_eq!(
+            (0..=6).map(|l| clpc_cap_ceiling(8, l, 6)).collect::<Vec<_>>(),
+            vec![8, 7, 6, 4, 3, 2, 1]
+        );
+    }
+
+    #[test]
+    fn current_load_pct_tracks_cold_burst_and_idle_decay() {
+        let mut g = started();
+        assert_eq!(g.current_load_pct(T, false), 0);
+        // Cold burst reports high live load immediately before the first 20 ms window closes.
+        g.busy(T);
+        assert_eq!(g.current_load_pct(T + RAMP_WINDOW_NS, true), 100);
+        assert_eq!(g.govern(T + WINDOW_NS, TOP, true), TOP);
+        assert_eq!(g.current_load_pct(T + WINDOW_NS, true), 100);
+        // Idle falls back to the smoothed average and decays to zero.
+        g.idle(T + WINDOW_NS);
+        assert_eq!(g.current_load_pct(T + WINDOW_NS, false), 25);
+        assert_eq!(g.govern(T + 6 * WINDOW_NS, TOP, false), FLOOR);
+        assert_eq!(g.current_load_pct(T + 6 * WINDOW_NS, false), 0);
+    }
+
+    #[test]
+    fn zone_backstop_is_unsettled_until_confirmed_and_released_to_zero() {
+        let limits = ZoneLimits {
+            release_mc: 85_000,
+            hot_mc: 100_000,
+            critical_mc: 110_000,
+        };
+        let mut z = ZoneBackstop::new();
+        assert!(z.is_unsettled());
+        let base = T;
+        for step in 1..=ZONE_CONFIRM_READS as u64 {
+            z.sample(
+                base + step * ZONE_CONFIRM_NS,
+                step,
+                45_000,
+                Some(limits),
+                false,
+            );
+            assert!(z.is_unsettled());
+        }
+        let c = base + (ZONE_CONFIRM_READS as u64) * ZONE_CONFIRM_NS;
+        for step in 1..COOLING_MAX as u64 {
+            z.sample(
+                c + step * ZONE_RELEASE_NS,
+                ZONE_CONFIRM_READS as u64 + step,
+                45_000,
+                Some(limits),
+                false,
+            );
+            assert!(z.is_unsettled());
+        }
+        z.sample(
+            c + (COOLING_MAX as u64) * ZONE_RELEASE_NS,
+            ZONE_CONFIRM_READS as u64 + COOLING_MAX as u64,
+            45_000,
+            Some(limits),
+            false,
+        );
+        assert_eq!(z.level(), 0);
+        assert!(!z.is_unsettled());
+    }
+
+    #[test]
+    fn a_cool_poll_after_an_unseen_fault_restarts_confirmation() {
+        // J516C die trips and nine-row GPU table, including the off row.
+        let limits = Some(ZoneLimits {
+            release_mc: 100_000,
+            hot_mc: 100_000,
+            critical_mc: 110_000,
+        });
+        let mut z = ZoneBackstop::new();
+        let top = top_of(9);
+        let poll = 250_000_000;
+        let cool = 56_819;
+        let mut seq = 0;
+        for _ in 0..ZONE_CONFIRM_READS + COOLING_MAX {
+            seq += 1;
+            z.sample_cached(seq * poll, seq, cool, limits, false, false);
+        }
+        assert_eq!(cooling_ceiling(top, z.level()), 8);
+        seq += 1;
+        z.sample_cached(seq * poll, seq, 100_820, limits, false, false);
+        assert_eq!(cooling_ceiling(top, z.level()), 7);
+        seq += 1;
+        z.sample_cached(seq * poll, seq, cool, limits, false, false);
+        assert_eq!(cooling_ceiling(top, z.level()), 8);
+
+        // The fault and several good polls occurred between GPU reads.
+        seq += 5;
+        z.sample_cached(seq * poll, seq, cool, limits, false, true);
+        assert_eq!(cooling_ceiling(top, z.level()), 1);
+        assert_eq!(z.good_reads, 1);
+        let repeated = seq * poll + ZONE_CONFIRM_NS;
+        z.sample_cached(repeated, seq, cool, limits, false, false);
+        assert_eq!(z.good_reads, 1);
+        for _ in 1..ZONE_CONFIRM_READS {
+            assert!(z.hard);
+            seq += 1;
+            z.sample_cached(seq * poll, seq, cool, limits, false, false);
+        }
+        assert!(!z.hard);
+        assert_eq!(z.level(), COOLING_MAX);
+        for step in 1..=COOLING_MAX {
+            seq += 1;
+            z.sample_cached(seq * poll, seq, cool, limits, false, false);
+            assert_eq!(z.level(), COOLING_MAX - step);
+        }
+    }
+
+    #[test]
+    fn stale_idle_window_resets_on_burst_entry_and_ramps_in_5ms() {
+        let mut g = started();
+        g.top = 8;
+        // Idle for 200 ms after the last window closed at T: without resetting the stale
+        // window on burst entry, 5 ms of busy time would dilute to 2% utilization and stay
+        // stuck at FLOOR until after the stale window closed.
+        let burst_start = T + 200_000_000;
+        let mut t = burst_start;
+        for _ in 0..20 {
+            g.busy(t);
+            g.idle(t + 200_000);
+            t += 250_000;
+        }
+        assert_eq!(t, burst_start + RAMP_WINDOW_NS);
+        g.busy(t);
+        assert!(g.ramp_due(t, 8));
+        assert_eq!(g.govern(t, 8, true), 8);
     }
 }

@@ -5,11 +5,18 @@
  */
 
 #include <kunit/test.h>
+#include <linux/anon_inodes.h>
+#include <linux/file.h>
+#include <linux/fs.h>
 #include <linux/gfp.h>
 #include <linux/highmem.h>
 #include <linux/mm.h>
+#include <linux/mman.h>
 #include <linux/sizes.h>
+#include <linux/uaccess.h>
+#include <linux/vmalloc.h>
 
+#include <drm/drm_gem.h>
 #include <drm/drm_mm.h>
 
 #include "ane.h"
@@ -352,12 +359,405 @@ static void ane_dart_scratch_in_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ane_dart_scratch_in(ane, &b));
 }
 
+static void ane_dart_scratch_slot_bounds_test(struct kunit *test)
+{
+	struct ane_device *ane = kunit_kzalloc(test, sizeof(*ane), GFP_KERNEL);
+	struct drm_mm_node *unmapped, *host;
+	struct drm_mm *mm;
+	int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, ane);
+	ane->shift = 14;
+	mm = &ane->mm;
+
+	/* One page above zero up to 64 pages: page 0 is the NULL guard page. */
+	drm_mm_init(mm, ANE_TEST_PG, 63 * ANE_TEST_PG);
+	unmapped = ane_test_node(test, mm, 5, 3, ANE_MM_BO_UNMAPPED);
+
+	/* Below allocator start (NULL guard page) and straddling bounds. */
+	KUNIT_EXPECT_EQ(test, ane_dart_scratch_slot(ane, 0, ANE_TEST_PG, &host),
+			-ERANGE);
+	KUNIT_EXPECT_NULL(test, host);
+	KUNIT_EXPECT_EQ(test, ane_dart_scratch_slot(ane, ANE_TEST_PG / 2,
+						    ANE_TEST_PG, &host),
+			-ERANGE);
+	KUNIT_EXPECT_NULL(test, host);
+	KUNIT_EXPECT_EQ(test, ane_dart_scratch_slot(ane, 63 * ANE_TEST_PG,
+						    2 * ANE_TEST_PG, &host),
+			-ERANGE);
+	KUNIT_EXPECT_NULL(test, host);
+
+	/* Zero-size and wrapping requests must be rejected. */
+	KUNIT_EXPECT_EQ(test, ane_dart_scratch_slot(ane, 0, 0, &host), -EINVAL);
+	KUNIT_EXPECT_NULL(test, host);
+	KUNIT_EXPECT_EQ(test, ane_dart_scratch_slot(ane, 10 * ANE_TEST_PG,
+						    0, &host), -EINVAL);
+	KUNIT_EXPECT_NULL(test, host);
+	KUNIT_EXPECT_EQ(test, ane_dart_scratch_slot(ane, U64_MAX - ANE_TEST_PG + 1,
+						    ANE_TEST_PG, &host),
+			-EINVAL);
+	KUNIT_EXPECT_NULL(test, host);
+
+	/* Partial overlap with an active scratch page must be rejected. */
+	ane->scratch[0].iova = 5 * ANE_TEST_PG;
+	ane->scratch[0].host = unmapped;
+	ane->scratch_pages = 1;
+	KUNIT_EXPECT_EQ(test, ane_dart_scratch_slot(ane, 5 * ANE_TEST_PG + SZ_4K,
+						    ANE_TEST_PG, &host),
+			-EBUSY);
+	KUNIT_EXPECT_NULL(test, host);
+	KUNIT_EXPECT_EQ(test, ane_dart_scratch_slot(ane, 5 * ANE_TEST_PG - SZ_4K,
+						    ANE_TEST_PG, &host),
+			-EBUSY);
+	KUNIT_EXPECT_NULL(test, host);
+
+	/* Full scratch table and invalid counts must not overrun scratch[]. */
+	for (i = 0; i < ANE_DART_SCRATCH_MAX; i++) {
+		ane->scratch[i].iova = (20 + i) * ANE_TEST_PG;
+		ane->scratch[i].host = NULL;
+	}
+	ane->scratch_pages = ANE_DART_SCRATCH_MAX;
+	KUNIT_EXPECT_EQ(test, ane_dart_scratch_slot(ane, 40 * ANE_TEST_PG,
+						    ANE_TEST_PG, &host),
+			-ENOSPC);
+	KUNIT_EXPECT_NULL(test, host);
+
+	ane->scratch_pages = ANE_DART_SCRATCH_MAX + 2;
+	KUNIT_EXPECT_EQ(test, ane_dart_scratch_slot(ane, 40 * ANE_TEST_PG,
+						    ANE_TEST_PG, &host),
+			-ENOSPC);
+	KUNIT_EXPECT_NULL(test, host);
+
+	ane->scratch_pages = -1;
+	KUNIT_EXPECT_EQ(test, ane_dart_scratch_slot(ane, 40 * ANE_TEST_PG,
+						    ANE_TEST_PG, &host),
+			-ENOSPC);
+	KUNIT_EXPECT_NULL(test, host);
+
+	drm_mm_remove_node(unmapped);
+	drm_mm_takedown(mm);
+}
+
+static void ane_dart_scratch_in_bounds_test(struct kunit *test)
+{
+	struct ane_device *ane = kunit_kzalloc(test, sizeof(*ane), GFP_KERNEL);
+	struct drm_mm_node a = {}, b = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, ane);
+
+	ane->scratch[0].host = &a;
+	ane->scratch[ANE_DART_SCRATCH_MAX - 1].host = &b;
+
+	ane->scratch_pages = -1;
+	KUNIT_EXPECT_FALSE(test, ane_dart_scratch_in(ane, &a));
+
+	ane->scratch_pages = ANE_DART_SCRATCH_MAX;
+	KUNIT_EXPECT_TRUE(test, ane_dart_scratch_in(ane, &b));
+
+	ane->scratch_pages = ANE_DART_SCRATCH_MAX + 4;
+	KUNIT_EXPECT_TRUE(test, ane_dart_scratch_in(ane, &b));
+	KUNIT_EXPECT_FALSE(test, ane_dart_scratch_in(ane, NULL));
+}
+
+static void ane_release_preserved_pages_test(struct kunit *test)
+{
+	struct folio *full, *tail, *single, *mid, *after;
+	struct page **pages;
+	unsigned int i;
+
+	ane_release_preserved_pages(NULL, 4);
+
+	/*
+	 * Mirror drm_gem_get_pages(): kvmalloc (exercise vmalloc backing) plus
+	 * one reference per shmem folio spread across consecutive subpages,
+	 * including a multi-page folio truncated at the end of the BO.
+	 */
+	full = folio_alloc(GFP_KERNEL, 2);
+	tail = folio_alloc(GFP_KERNEL, 2);
+	single = folio_alloc(GFP_KERNEL, 0);
+	pages = vmalloc_array(7, sizeof(*pages));
+	if (!full || !tail || !single || !pages) {
+		if (full)
+			folio_put(full);
+		if (tail)
+			folio_put(tail);
+		if (single)
+			folio_put(single);
+		kvfree(pages);
+		KUNIT_FAIL_AND_ABORT(test, "allocation failed");
+	}
+
+	/*
+	 * Hold extra guard references above the single pages[] reference so a
+	 * regression to one put per slot fails the refcount check cleanly
+	 * instead of freeing the folio before inspection.
+	 */
+	for (i = 0; i < 4; i++) {
+		folio_get(full);
+		folio_get(tail);
+	}
+	for (i = 0; i < 2; i++)
+		folio_get(single);
+
+	for (i = 0; i < 4; i++)
+		pages[i] = folio_page(full, i);
+	pages[4] = folio_page(single, 0);
+	pages[5] = folio_page(tail, 0);
+	pages[6] = folio_page(tail, 1);
+
+	ane_release_preserved_pages(pages, 7);
+
+	KUNIT_EXPECT_EQ(test, folio_ref_count(full), 4);
+	KUNIT_EXPECT_EQ(test, folio_ref_count(single), 2);
+	KUNIT_EXPECT_EQ(test, folio_ref_count(tail), 4);
+
+	for (i = 0; i < 4; i++) {
+		folio_put(full);
+		folio_put(tail);
+	}
+	for (i = 0; i < 2; i++)
+		folio_put(single);
+
+	/*
+	 * Also verify NULL slots and an entry starting mid-folio: the skip
+	 * must account for folio_page_idx() so the next folio is still put.
+	 */
+	mid = folio_alloc(GFP_KERNEL, 2);
+	after = folio_alloc(GFP_KERNEL, 0);
+	pages = vmalloc_array(5, sizeof(*pages));
+	if (!mid || !after || !pages) {
+		if (mid)
+			folio_put(mid);
+		if (after)
+			folio_put(after);
+		kvfree(pages);
+		KUNIT_FAIL_AND_ABORT(test, "allocation failed");
+	}
+
+	for (i = 0; i < 4; i++)
+		folio_get(mid);
+	for (i = 0; i < 2; i++)
+		folio_get(after);
+
+	pages[0] = NULL;
+	pages[1] = folio_page(mid, 1);
+	pages[2] = folio_page(mid, 2);
+	pages[3] = folio_page(mid, 3);
+	pages[4] = folio_page(after, 0);
+
+	ane_release_preserved_pages(pages, 5);
+
+	KUNIT_EXPECT_EQ(test, folio_ref_count(mid), 4);
+	KUNIT_EXPECT_EQ(test, folio_ref_count(after), 2);
+
+	for (i = 0; i < 4; i++)
+		folio_put(mid);
+	for (i = 0; i < 2; i++)
+		folio_put(after);
+}
+
+static int ane_test_gem_mmap_file(struct file *file,
+				  struct vm_area_struct *vma)
+{
+	struct drm_gem_object *gem = file->private_data;
+
+	return drm_gem_mmap_obj(gem, gem->size, vma);
+}
+
+static const struct file_operations ane_test_gem_mmap_fops = {
+	.owner = THIS_MODULE,
+	.mmap = ane_test_gem_mmap_file,
+};
+
+static void ane_gem_mmap_wiring_test(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, ane_drm_fops.mmap == drm_gem_mmap);
+	KUNIT_EXPECT_NOT_NULL(test, ane_gem_object_funcs.mmap);
+	KUNIT_EXPECT_NOT_NULL(test, ane_gem_object_funcs.vm_ops);
+}
+
+/*
+ * A sub-page VMA (vma_pages(vma) == 0, such as a 4 KiB user mapping on a
+ * 16 KiB kernel) fails in ane_gem_mmap() with -ENXIO; drm_gem_mmap_obj()
+ * must drop the VMA reference it acquired before returning the error.
+ */
+static void ane_gem_mmap_subpage_enxio_refcount_test(struct kunit *test)
+{
+	struct page *page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	struct ane_bo *bo = kunit_kzalloc(test, sizeof(*bo), GFP_KERNEL);
+	struct vm_area_struct vma = {
+		.vm_start = PAGE_SIZE,
+		.vm_end = PAGE_SIZE + (PAGE_SIZE / 4),
+		.vm_pgoff = 7,
+	};
+
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	KUNIT_ASSERT_NOT_NULL(test, bo);
+
+	kref_init(&bo->base.refcount);
+	bo->base.funcs = &ane_gem_object_funcs;
+	bo->base.size = PAGE_SIZE;
+	bo->pages = &page;
+	bo->npages = 1;
+
+	KUNIT_ASSERT_EQ(test, vma_pages(&vma), 0UL);
+	KUNIT_EXPECT_EQ(test, drm_gem_mmap_obj(&bo->base, bo->base.size, &vma),
+			-ENXIO);
+	KUNIT_EXPECT_EQ(test, kref_read(&bo->base.refcount), 1U);
+
+	__free_page(page);
+}
+
+/*
+ * Failures inside ane_gem_mmap() (including vm_map_pages() range mismatch,
+ * partial-insert error, and NULL pages) must unwind through
+ * drm_gem_mmap_obj() without leaking the GEM reference or page refs.
+ */
+static void ane_gem_mmap_error_refcount_test(struct kunit *test)
+{
+	struct page *page0 = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	struct ane_bo *bo = kunit_kzalloc(test, sizeof(*bo), GFP_KERNEL);
+	struct page *pages[2];
+	struct file *filp;
+	unsigned long addr;
+
+	KUNIT_ASSERT_NOT_NULL(test, page0);
+	KUNIT_ASSERT_NOT_NULL(test, bo);
+	KUNIT_ASSERT_EQ(test, kunit_attach_mm(), 0);
+
+	kref_init(&bo->base.refcount);
+	bo->base.funcs = &ane_gem_object_funcs;
+
+	filp = anon_inode_getfile("[ane-kunit-mmap]", &ane_test_gem_mmap_fops,
+				  &bo->base, O_RDWR);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(filp));
+
+	/* 1. vm_map_pages() range mismatch: VMA covers 2 pages, BO has 1. */
+	bo->base.size = 2 * PAGE_SIZE;
+	bo->pages = &page0;
+	bo->npages = 1;
+	addr = vm_mmap(filp, 0, 2 * PAGE_SIZE, PROT_READ | PROT_WRITE,
+		       MAP_SHARED, 0);
+	KUNIT_EXPECT_TRUE(test, IS_ERR_VALUE(addr));
+	KUNIT_EXPECT_EQ(test, (long)addr, -ENXIO);
+	KUNIT_EXPECT_EQ(test, kref_read(&bo->base.refcount), 1U);
+	KUNIT_EXPECT_EQ(test, folio_ref_count(page_folio(page0)), 1);
+
+	/*
+	 * 2. Partial vm_map_pages() failure: page 0 inserts cleanly, page 1
+	 * (shared zero page in a writable shared VMA without pfn_mkwrite)
+	 * fails with -EINVAL. Both GEM refcount and page 0 refcount must
+	 * unwind to 1.
+	 */
+	pages[0] = page0;
+	pages[1] = ZERO_PAGE(0);
+	bo->base.size = 2 * PAGE_SIZE;
+	bo->pages = pages;
+	bo->npages = 2;
+	addr = vm_mmap(filp, 0, 2 * PAGE_SIZE, PROT_READ | PROT_WRITE,
+		       MAP_SHARED, 0);
+	KUNIT_EXPECT_TRUE(test, IS_ERR_VALUE(addr));
+	KUNIT_EXPECT_EQ(test, (long)addr, -EINVAL);
+	KUNIT_EXPECT_EQ(test, kref_read(&bo->base.refcount), 1U);
+	KUNIT_EXPECT_EQ(test, folio_ref_count(page_folio(page0)), 1);
+
+	/* 3. Missing page array fails cleanly without leaking the GEM ref. */
+	bo->base.size = PAGE_SIZE;
+	bo->pages = NULL;
+	bo->npages = 1;
+	addr = vm_mmap(filp, 0, PAGE_SIZE, PROT_READ | PROT_WRITE,
+		       MAP_SHARED, 0);
+	KUNIT_EXPECT_TRUE(test, IS_ERR_VALUE(addr));
+	KUNIT_EXPECT_EQ(test, (long)addr, -EINVAL);
+	KUNIT_EXPECT_EQ(test, kref_read(&bo->base.refcount), 1U);
+
+	fput(filp);
+	__free_page(page0);
+}
+
+/*
+ * Normal mmap() through drm_gem_mmap_obj() -> ane_gem_mmap() must preserve
+ * VMA flags (VM_IO | VM_DONTEXPAND | VM_DONTDUMP | VM_MIXEDMAP, no VM_PFNMAP),
+ * page protection, CPU read/write access, and exact GEM refcount balance on
+ * munmap().
+ */
+static void ane_gem_mmap_success_and_munmap_test(struct kunit *test)
+{
+	const vm_flags_t want_flags = VM_IO | VM_DONTEXPAND | VM_DONTDUMP |
+				      VM_MIXEDMAP;
+	struct page *page0 = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	struct ane_bo *bo = kunit_kzalloc(test, sizeof(*bo), GFP_KERNEL);
+	struct vm_area_struct *vma;
+	struct file *filp;
+	pgprot_t cached, wc;
+	unsigned long addr;
+	u32 val = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, page0);
+	KUNIT_ASSERT_NOT_NULL(test, bo);
+	KUNIT_ASSERT_EQ(test, kunit_attach_mm(), 0);
+
+	*(u32 *)page_address(page0) = 0x5a5a5a5aU;
+	kref_init(&bo->base.refcount);
+	bo->base.funcs = &ane_gem_object_funcs;
+	bo->base.size = PAGE_SIZE;
+	bo->pages = &page0;
+	bo->npages = 1;
+
+	filp = anon_inode_getfile("[ane-kunit-mmap]", &ane_test_gem_mmap_fops,
+				  &bo->base, O_RDWR);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(filp));
+
+	addr = vm_mmap(filp, 0, PAGE_SIZE, PROT_READ | PROT_WRITE,
+		       MAP_SHARED, 0);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_VALUE(addr));
+	KUNIT_EXPECT_EQ(test, kref_read(&bo->base.refcount), 2U);
+
+	mmap_read_lock(current->mm);
+	vma = vma_lookup(current->mm, addr);
+	KUNIT_ASSERT_NOT_NULL(test, vma);
+	KUNIT_EXPECT_EQ(test, vma->vm_pgoff, 0UL);
+	KUNIT_EXPECT_PTR_EQ(test, vma->vm_private_data, &bo->base);
+	KUNIT_EXPECT_PTR_EQ(test, vma->vm_ops, ane_gem_object_funcs.vm_ops);
+	KUNIT_EXPECT_EQ(test, vma->vm_flags & want_flags, want_flags);
+	KUNIT_EXPECT_EQ(test, vma->vm_flags & VM_PFNMAP, (vm_flags_t)0);
+	cached = pgprot_decrypted(vma_get_page_prot(vma));
+	wc = pgprot_decrypted(pgprot_writecombine(vma_get_page_prot(vma)));
+	KUNIT_EXPECT_TRUE(test,
+			  pgprot_val(vma->vm_page_prot) == pgprot_val(cached) ||
+			  pgprot_val(vma->vm_page_prot) == pgprot_val(wc));
+	mmap_read_unlock(current->mm);
+
+	KUNIT_EXPECT_EQ(test, copy_from_user(&val, (void __user *)addr,
+					     sizeof(val)), 0UL);
+	KUNIT_EXPECT_EQ(test, val, 0x5a5a5a5aU);
+
+	val = 0xa5c33c5aU;
+	KUNIT_EXPECT_EQ(test, copy_to_user((void __user *)addr, &val,
+					   sizeof(val)), 0UL);
+	KUNIT_EXPECT_EQ(test, *(u32 *)page_address(page0), 0xa5c33c5aU);
+
+	KUNIT_ASSERT_EQ(test, vm_munmap(addr, PAGE_SIZE), 0);
+	KUNIT_EXPECT_EQ(test, kref_read(&bo->base.refcount), 1U);
+	KUNIT_EXPECT_EQ(test, folio_ref_count(page_folio(page0)), 1);
+
+	fput(filp);
+	__free_page(page0);
+}
+
 static struct kunit_case ane_bo_test_cases[] = {
 	KUNIT_CASE(ane_bo_iova_size_test),
 	KUNIT_CASE_PARAM(ane_bo_check_size_test, ane_bo_size_gen_params),
 	KUNIT_CASE(ane_dart_scratch_page_zeroed_test),
 	KUNIT_CASE(ane_dart_scratch_slot_test),
 	KUNIT_CASE(ane_dart_scratch_in_test),
+	KUNIT_CASE(ane_dart_scratch_slot_bounds_test),
+	KUNIT_CASE(ane_dart_scratch_in_bounds_test),
+	KUNIT_CASE(ane_release_preserved_pages_test),
+	KUNIT_CASE(ane_gem_mmap_wiring_test),
+	KUNIT_CASE(ane_gem_mmap_subpage_enxio_refcount_test),
+	KUNIT_CASE(ane_gem_mmap_error_refcount_test),
+	KUNIT_CASE(ane_gem_mmap_success_and_munmap_test),
 	{}
 };
 

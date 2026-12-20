@@ -30,6 +30,9 @@ mod g16;
 mod g18;
 #[cfg(CONFIG_DRM_ASAHI_M5)]
 mod m5;
+#[cfg(any(CONFIG_DRM_ASAHI_G18, CONFIG_DRM_ASAHI_M5))]
+pub(crate) mod sksm;
+mod boot_memory;
 mod gpu;
 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
 mod g14_v27_2;
@@ -47,17 +50,21 @@ mod microseq;
 mod mmu;
 mod object;
 mod pgtable;
+mod pmgr;
 mod queue;
 mod queue_share;
 mod regs;
 mod retain;
+mod rt_scs;
 mod slotalloc;
 mod stats;
 mod stats_busy;
+mod stats_m3;
 mod stats_raw;
 mod sysfs_exports;
 mod timestamp;
 mod usage;
+mod wait_hint;
 mod util;
 mod workqueue;
 
@@ -112,6 +119,8 @@ impl kernel::InPlaceModule for DriverModule {
         // SAFETY: Module init runs once, before either adapter is registered below.
         unsafe { queue_share::init() };
         // SAFETY: Module init runs once, before either adapter is registered below.
+        unsafe { mmu::residency_init() };
+        // SAFETY: Module init runs once, before either adapter is registered below.
         unsafe { g17::exec_share::init() };
         // SAFETY: Module init runs once, before either adapter is registered below.
         unsafe { g17::init() };
@@ -161,7 +170,7 @@ module! {
         },
         compute_preempt: i32 {
             default: -1,
-            description: "Compute preemption (-1: M2 Max or Debug0; 0: off; nonzero: on)",
+            description: "Compute preemption (-1: G14X or Debug0; 0: off; nonzero: on)",
         },
         fault_control: u32 {
             default: 0xb,
@@ -192,7 +201,7 @@ module! {
         },
         compute_timeout_max_ms: u32 {
             default: 30000,
-            description: "G17: longest compute watchdog allowance a queue may set, ms (floor 2000)",
+            description: "G17/G18: longest compute watchdog allowance a queue may set, ms (floor 2000 on G17, 10000 on G18)",
         },
         g15_deadline_ms: u32 {
             default: 5000,
@@ -244,12 +253,12 @@ module! {
             description: "Export AGX firmware stats to sysfs (1 = on, 0 = off)",
         },
         mem_limit_pct: u32 {
-            default: 67,
-            description: "Device-wide GPU memory limit in percent of RAM (0 or >= 100: none)",
+            default: 0,
+            description: "GPU-held memory in percent of RAM past which idle GPU backing is reclaimed first; never refuses (0: half of RAM, >= 100: never)",
         },
         client_mem_limit_pct: u32 {
-            default: 50,
-            description: "Per-client GPU memory limit in percent of RAM (0: the device limit)",
+            default: 0,
+            description: "Per-client GPU memory limit in % of RAM (0: 50, unreclaimable only)",
         },
         oom_attribution: u8 {
             default: 1,
@@ -279,9 +288,13 @@ module! {
             default: 1,
             description: "G16: answer qualified firmware recovery handshakes",
         },
-        g16_stream_gate: u32 {
-            default: 1,
-            description: "G16: validate CDM/VDM stream records",
+        g13_g14_support: i32 {
+            default: -1,
+            description: "M1/M2 (G13/G14) binding (-1=auto: enabled, 0=disabled, 1=enabled)",
+        },
+        g15_plus_support: i32 {
+            default: -1,
+            description: "M3+ (G15-G18) binding (-1=auto: off with DRM_AURORA, 0=off, 1=on)",
         },
     },
 }

@@ -15,9 +15,9 @@
 //! Only a real wake restarts the firmware. A sleep refused after a stop leaves it stopped and
 //! publication closed until the next real sleep, with the domain on.
 //!
-//! G15S snapshots SRAM and withdraws its PMP request in `.prepare`, while the provider can
-//! acknowledge. The quiet commit idles firmware. A canceled registration discards the snapshot
-//! and reasserts the running request. A real wake restores SRAM before RUN.
+//! G15C saves SRAM and withdraws its PMP request in `.prepare` while the provider can
+//! acknowledge. Cancellation discards the snapshot and reasserts the request. A real wake
+//! restores SRAM before RUN. G15S still stops in `.prepare`.
 
 use core::sync::atomic::Ordering;
 
@@ -68,6 +68,10 @@ extern "C" {
         dev: *mut core::ffi::c_void,
         post_suspend: unsafe extern "C" fn(*mut bindings::device),
     ) -> core::ffi::c_int;
+    fn asahi_sleep_pd_suspend_noirq_hold(
+        dev: *mut core::ffi::c_void,
+        hold_firmware: bool,
+    ) -> core::ffi::c_int;
 }
 
 impl Firmware {
@@ -84,8 +88,10 @@ impl Firmware {
     /// The run bit and the RTKit handshake, with the firmware's state as it was left. `held`:
     /// the stop masked the mailbox's receive interrupt, which comes back with the receive path.
     fn sleep_restart(&mut self, held: bool) -> Result {
-        // Start the next render on each pass slot fresh after the firmware restarts.
+        // Start the next render on each pass slot fresh after the firmware restarts, and the
+        // next compute of every UMA manager left bound from a reloaded record.
         self.pools.invalidate();
+        self.slots.restart_compute_uma();
         self.session.rtkit.warm_restart()?;
         if held {
             // SAFETY: The RTKit handle lasts until reboot; the stop masked the interrupt once.
@@ -101,7 +107,27 @@ impl Firmware {
         }
         self.session.regs.set_asc_control(control | ASC_RUN)?;
         regs::mb();
-        self.session.rtkit.boot()
+        self.session.rtkit.boot()?;
+        if self.session.idle_power_off() {
+            match super::channel::devctl_submit(
+                &mut self.session,
+                &mut self.channels,
+                &mut self.events,
+                &self.init,
+                &super::fw::channels::DevCtl::idle_power_off(true),
+                true,
+            ) {
+                Ok(()) | Err(EAGAIN) => {}
+                Err(error) => {
+                    dev_warn!(
+                        self.session.dev.as_ref(),
+                        "G16: post-sleep idle_power_off re-arm failed: {:?}\n",
+                        error
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -172,6 +198,16 @@ impl Shared {
             // SAFETY: See above.
             drop(unsafe { Arc::from_raw(Arc::as_ptr(self)) });
         }
+        // SAFETY: Same contract for the idle UMA shrink delayed work of this Shared.
+        let shrink_cancelled = unsafe {
+            let work = Work::raw_get(DelayedWork::raw_as_work(&self.uma_shrink));
+            let delayed = kernel::container_of!(work, bindings::delayed_work, work);
+            bindings::cancel_delayed_work_sync(delayed)
+        };
+        if shrink_cancelled {
+            // SAFETY: See above.
+            drop(unsafe { Arc::from_raw(Arc::as_ptr(self)) });
+        }
         self.events.drain();
         self.events_unbound.drain();
         // `sleeping` is already set, so draining queued scrubs under `scrub_queue`
@@ -185,6 +221,7 @@ impl Shared {
             drop(item);
         }
         self.scrub_wq.drain();
+        self.grow_wq.drain();
         self.feed.pause();
         self.feed_wq.drain();
         self.feed.release_floor();
@@ -270,9 +307,9 @@ impl Shared {
         quiet: bool,
         sram: Option<SleepSram>,
     ) -> Result {
-        // The commit's G15S stop: the PMP's request goes in `.prepare`. The stop in `.prepare`
-        // withdraws it itself, after the run bit, as macOS does.
-        let early = quiet && stop == SleepStop::Commit;
+        // A prepare-time stop withdraws the request itself after clearing RUN. For a
+        // deferred SRAM stop, withdraw it while the PMP can still acknowledge.
+        let early = stop == SleepStop::Commit && (quiet || sram.is_some());
         if self.sleep_dark_held.load(Ordering::Acquire) {
             // Still parked from a dark wake: firmware is stopped, SRAM is saved and
             // `sleep_ps` holds the awake word. Keep GFX off without overwriting it.
@@ -305,10 +342,6 @@ impl Shared {
                     .sleep_quiet()
                     .and_then(|quiet| if quiet { Ok(()) } else { Err(EBUSY) })
                     .and_then(|_| {
-                        // G15S: the PMP's request goes now, with the work drained, as macOS
-                        // withdraws it at its GPU stop 4.4 s before the commit: at the commit
-                        // the PMP is in its own sleep steps and its acknowledgment doesn't come
-                        // (J516s: the commit's withdrawal failed, PMU +4 0xfe).
                         if self.leave_for_commit(firmware, stop, quiet, sram) {
                             if early {
                                 if let Err(error) = self.set_pmp_request(false) {
@@ -318,6 +351,7 @@ impl Shared {
                                 }
                             }
                             firmware.power.release_clpc_now();
+                            firmware.events.invalidate_statistics();
                             self.active_flights.store(0, Ordering::Release);
                             Ok(())
                         } else {
@@ -374,12 +408,15 @@ impl Shared {
                                 );
                             }
                         }
-                        firmware.sleep_restart(held)
+                        firmware.sleep_restart(held).map(|()| {
+                            firmware.events.invalidate_statistics();
+                        })
                     })
                 }
                 _ => self.raise_domain(),
             }
         };
+        self.sleep_epoch.fetch_add(1, Ordering::AcqRel);
         self.sleeping.store(false, Ordering::Release);
         match result {
             Ok(()) => {
@@ -435,7 +472,7 @@ impl Gpu {
                 self.shared.dev.as_ref(),
                 "sleep refused before the commit: GPU firmware never stopped\n"
             );
-            if self.cfg.sleep_quiet_stop {
+            if self.cfg.sleep_quiet_stop || self.cfg.sleep_sram.is_some() {
                 self.shared.pmp_request(true);
             }
             self.shared.feed.resume();
@@ -481,6 +518,10 @@ impl Gpu {
     }
 }
 
+/// g16 has not opted into hibernation-restore containment; it keeps its
+/// current behaviour via the no-op default.
+impl crate::gpu::HibRestoreContain for Gpu {}
+
 /// # Safety
 ///
 /// `dev` must be a device this driver is bound to, as for a PM core callback.
@@ -514,10 +555,23 @@ unsafe extern "C" fn sleep_complete(dev: *mut bindings::device) {
     }
 }
 
+/// Holds the GPU's attached power domain across `suspend_noirq` whenever firmware stays live
+/// past `suspend_noirq` (always in s2idle, and in firmware-driven sleep while a commit-time stop
+/// is armed).
+unsafe extern "C" fn sleep_suspend_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: Called by the PM core with a bound GPU device.
+    let hold_firmware = unsafe { sleep_gpu(dev) }.is_some_and(|gpu| {
+        gpu.cfg.sleep_stop == SleepStop::Commit
+            && !gpu.shared.sleep_commit.load(Ordering::Acquire).is_null()
+    });
+    // SAFETY: `dev` is a bound GPU device with sleep_pd initialized at probe.
+    unsafe { asahi_sleep_pd_suspend_noirq_hold(dev.cast(), hold_firmware) }
+}
+
 static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
     prepare: Some(sleep_prepare),
     complete: Some(sleep_complete),
-    suspend_noirq: Some(crate::driver::sleep_suspend_noirq),
+    suspend_noirq: Some(sleep_suspend_noirq),
     resume_noirq: Some(crate::driver::sleep_resume_noirq),
     // SAFETY: All-zero is the absence of every other callback.
     ..unsafe { core::mem::zeroed() }

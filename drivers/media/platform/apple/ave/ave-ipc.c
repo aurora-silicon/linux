@@ -90,27 +90,32 @@ static int ave_ring_id(const char *name)
 	return -ENOENT;
 }
 
-static bool ave_rings_overlap(const struct ave_ring *a,
-			      const struct ave_ring *b)
+static bool ave_spans_overlap(u32 off_a, u32 slots_a, u32 off_b, u32 slots_b)
 {
-	return a->slots && b->slots &&
-	       a->offset < b->offset + b->slots * AVE_RING_SLOT_BYTES &&
-	       b->offset < a->offset + a->slots * AVE_RING_SLOT_BYTES;
+	u64 end_a = (u64)off_a + (u64)slots_a * AVE_RING_SLOT_BYTES;
+	u64 end_b = (u64)off_b + (u64)slots_b * AVE_RING_SLOT_BYTES;
+
+	return slots_a && slots_b && off_a < end_b && off_b < end_a;
 }
 
 int ave_ipc_parse_channels(struct ave_dev *ave)
 {
 	const struct ave_fw_transport *t = ave->layout->abi->transport;
-	/* Validated host-to-firmware rings by descriptor; zero slots: none. */
+	/* Validated channel spans by descriptor; zero slots: none. */
 	struct {
 		u32 slots;
 		u32 offset;
-	} h2t[AVE_IPC_MAX_CHANNELS] = {};
+		bool h2t;
+	} chans[AVE_IPC_MAX_CHANNELS] = {};
+	struct ave_ring rings[AVE_RINGS] = {};
 	bool found[AVE_RINGS] = {};
-
-	if (t->descriptors > ARRAY_SIZE(h2t))
-		return -EPROTO;
 	memset(ave->ring, 0, sizeof(ave->ring));
+	if (t->descriptors > ARRAY_SIZE(chans))
+		return -EPROTO;
+	if (ave->ipc.size < AVE_IPC_CHANNEL_OFF ||
+	    ave->channel_bytes > ave->ipc.size - AVE_IPC_CHANNEL_OFF ||
+	    (size_t)t->descriptors * AVE_CHAN_DESC_STRIDE > ave->channel_bytes)
+		return -EPROTO;
 	for (unsigned int i = 0; i < t->descriptors; i++) {
 		/*
 		 * The firmware may write the channel area at any time: take one
@@ -137,13 +142,12 @@ int ave_ipc_parse_channels(struct ave_dev *ave)
 				  &offset) ||
 		    offset < AVE_IPC_CHANNEL_OFF +
 				     t->descriptors * AVE_CHAN_DESC_STRIDE ||
-		    offset + slots * AVE_RING_SLOT_BYTES >
-			    AVE_IPC_CHANNEL_OFF + ave->channel_bytes)
+		    (u64)offset + (u64)slots * AVE_RING_SLOT_BYTES >
+			    (u64)AVE_IPC_CHANNEL_OFF + ave->channel_bytes)
 			return -EPROTO;
-		if (!dir) {
-			h2t[i].slots = slots;
-			h2t[i].offset = offset;
-		}
+		chans[i].slots = slots;
+		chans[i].offset = offset;
+		chans[i].h2t = !dir;
 		id = ave_ring_id((const char *)desc);
 		/* Channels the host has no use for are left alone. */
 		if (id == AVE_RING_SMALLOC && !t->smalloc_bytes)
@@ -163,7 +167,7 @@ int ave_ipc_parse_channels(struct ave_dev *ave)
 			return -EPROTO;
 
 		found[id] = true;
-		r = &ave->ring[id];
+		r = &rings[id];
 		strscpy(r->name, (const char *)desc, sizeof(r->name));
 		/*
 		 * Host-to-firmware rings start empty, firmware-to-host rings
@@ -180,10 +184,13 @@ int ave_ipc_parse_channels(struct ave_dev *ave)
 
 	if (!found[AVE_RING_IO] || !found[AVE_RING_T2H])
 		return -EPROTO;
-	for (unsigned int a = 0; a < AVE_RINGS; a++)
-		for (unsigned int b = a + 1; b < AVE_RINGS; b++)
-			if (ave_rings_overlap(&ave->ring[a], &ave->ring[b]))
+	for (unsigned int a = 0; a < t->descriptors; a++)
+		for (unsigned int b = a + 1; b < t->descriptors; b++)
+			if (ave_spans_overlap(chans[a].offset, chans[a].slots,
+					      chans[b].offset, chans[b].slots))
 				return -EPROTO;
+
+	memcpy(ave->ring, rings, sizeof(rings));
 
 	/*
 	 * Hand every slot of every host-to-firmware ring to the host, the ones
@@ -192,8 +199,10 @@ int ave_ipc_parse_channels(struct ave_dev *ave)
 	 * validated above are used; the descriptors are not read again.
 	 */
 	for (unsigned int i = 0; i < t->descriptors; i++) {
-		for (unsigned int n = 0; n < h2t[i].slots; n++) {
-			__le64 *slot = ave->ipc.cpu + h2t[i].offset +
+		if (!chans[i].h2t)
+			continue;
+		for (unsigned int n = 0; n < chans[i].slots; n++) {
+			__le64 *slot = ave->ipc.cpu + chans[i].offset +
 				       n * AVE_RING_SLOT_BYTES;
 
 			slot[0] = cpu_to_le64(1);
@@ -240,10 +249,12 @@ int ave_ipc_negotiate(struct ave_dev *ave, const u32 hello[4])
 {
 	const struct ave_fw_transport *t = ave->layout->abi->transport;
 	u8 *hs = ave->ipc.cpu + AVE_IPC_HANDSHAKE_OFF;
-	u64 ticks, offset_us;
+	u64 ticks, offset_us, fw_base;
 	u32 reply[4], off;
 	int ret;
 
+	if (ave->ipc.size < AVE_IPC_SHARED_OFF + AVE_IPC_SHARED_BYTES)
+		return -EINVAL;
 	ret = ave_ipc_check_hello(t, hello);
 	if (ret) {
 		dev_err(ave->dev, "unexpected hello {%#x, %#x, %#x, %#x}\n",
@@ -283,10 +294,11 @@ int ave_ipc_negotiate(struct ave_dev *ave, const u32 hello[4])
 		dev_err(ave->dev, "no answer to the IPC window: %d\n", ret);
 		return ret;
 	}
-	ave->ipc_fw_base = (u64)reply[1] << 32 | reply[0];
-	if (!ave->ipc_fw_base || !IS_ALIGNED(ave->ipc_fw_base, SZ_16K) ||
-	    ave->ipc_fw_base > U64_MAX - ave->ipc.size)
+	fw_base = (u64)reply[1] << 32 | reply[0];
+	if (!fw_base || !IS_ALIGNED(fw_base, SZ_16K) ||
+	    fw_base > U64_MAX - ave->ipc.size)
 		return -EPROTO;
+	ave->ipc_fw_base = fw_base;
 
 	memset(ave->ipc.cpu + AVE_IPC_CHANNEL_OFF, 0, ave->channel_bytes);
 	memset(hs, 0, AVE_HS_BYTES);
@@ -360,7 +372,7 @@ static int ave_ring_send(struct ave_dev *ave, struct ave_ring *r, u64 addr, u32 
 static int ave_ring_recv(struct ave_dev *ave, struct ave_ring *r, u64 *addr, u32 *len)
 {
 	__le64 *slot;
-	u64 word;
+	u64 word, raw_len;
 	int next;
 
 	if (r->consumer < 0)
@@ -371,14 +383,27 @@ static int ave_ring_recv(struct ave_dev *ave, struct ave_ring *r, u64 *addr, u32
 	if ((word & 1) != r->mode)
 		return -EAGAIN;
 	dma_rmb();
+	raw_len = le64_to_cpu(READ_ONCE(slot[1]));
+	if (raw_len > U32_MAX)
+		return -EPROTO;
 	*addr = word & ~3ULL;
-	*len = le64_to_cpu(READ_ONCE(slot[1]));
+	*len = raw_len;
 
 	if (r->producer < 0)
 		r->producer = r->consumer;
 	next = (r->consumer + 1) % r->slots;
 	r->consumer = next == r->producer ? -1 : next;
 	return 0;
+}
+
+static size_t ave_smalloc_pool_bytes(const struct ave_dev *ave)
+{
+	const struct ave_fw_transport *t = ave->layout->abi->transport;
+
+	if (t->smalloc_offset >= ave->ipc.size)
+		return 0;
+	return min_t(size_t, t->smalloc_bytes,
+		     ave->ipc.size - t->smalloc_offset);
 }
 
 /*
@@ -393,7 +418,8 @@ static int ave_ring_recv(struct ave_dev *ave, struct ave_ring *r, u64 *addr, u32
 static int ave_smalloc_get(struct ave_dev *ave, u32 bytes, u64 *addr)
 {
 	const struct ave_fw_transport *t = ave->layout->abi->transport;
-	u32 total = min_t(u32, t->smalloc_bytes / AVE_SMALLOC_GRANULE,
+	size_t pool_bytes = ave_smalloc_pool_bytes(ave);
+	u32 total = min_t(u32, pool_bytes / AVE_SMALLOC_GRANULE,
 			  AVE_SMALLOC_UNITS);
 	/* In 64 bits: a request near 4 GiB must not round up to 0 units */
 	u32 units = DIV_ROUND_UP_ULL(bytes, AVE_SMALLOC_GRANULE);
@@ -422,10 +448,11 @@ static int ave_smalloc_get(struct ave_dev *ave, u32 bytes, u64 *addr)
 static int ave_smalloc_put(struct ave_dev *ave, u64 addr)
 {
 	const struct ave_fw_transport *t = ave->layout->abi->transport;
+	size_t pool_bytes = ave_smalloc_pool_bytes(ave);
 	u64 start = ave->ipc_fw_base + t->smalloc_offset;
 	u64 first;
 
-	if (addr < start || addr - start >= t->smalloc_bytes ||
+	if (addr < start || addr - start >= pool_bytes ||
 	    !IS_ALIGNED(addr - start, AVE_SMALLOC_GRANULE))
 		return -EINVAL;
 	first = (addr - start) / AVE_SMALLOC_GRANULE;
@@ -453,9 +480,14 @@ int ave_ipc_serve_smalloc(struct ave_dev *ave)
 
 	if (!r->slots)
 		return 0;
-	while (!(ret = ave_ring_recv(ave, r, &addr, &len))) {
-		u64 block = addr;
+	for (unsigned int n = 0; n < r->slots; n++) {
+		u64 block;
 		u32 bytes = 0;
+
+		ret = ave_ring_recv(ave, r, &addr, &len);
+		if (ret)
+			return ret == -EAGAIN ? served : ret;
+		block = addr;
 
 		if (addr) {
 			ret = ave_smalloc_put(ave, addr);
@@ -480,7 +512,7 @@ int ave_ipc_serve_smalloc(struct ave_dev *ave)
 			return ret;
 		served = 1;
 	}
-	return ret == -EAGAIN ? served : ret;
+	return served;
 }
 
 #define AVE_LOG_LINE_MAX 0x200
@@ -507,7 +539,7 @@ void ave_ipc_drain_log(struct ave_dev *ave)
 		if (word & 1)
 			break;
 		dma_rmb();
-		len = min_t(u32, le64_to_cpu(READ_ONCE(slot[1])),
+		len = min_t(u64, le64_to_cpu(READ_ONCE(slot[1])),
 			    AVE_LOG_LINE_MAX);
 		if (addr && len && !ave_fw_offset(ave, addr, len, &off)) {
 			memcpy(line, ave->ipc.cpu + off, len);
@@ -661,15 +693,20 @@ int ave_ipc_submit(struct ave_dev *ave, unsigned int buf, size_t len,
 	int off;
 	u8 *cmd;
 	const struct ave_fw_abi *abi = ave->layout->abi;
+	bool strict = ave->variant && ave->variant->strict_reply;
+	bool route_check = !abi->transport->boot_config || strict;
 	u32 wire_id;
 	enum ave_opcode op = 0;
-	u64 created;
+	u64 created, expected_client = 0;
+	u32 expected_subtype = 0;
 	int ret;
 
 	if (buf >= AVE_BUF_COUNT)
 		return -EINVAL;
 	off = ave_ipc_buf_offset(ave, buf, &max);
-	if (len > max || off > ave->ipc.size || len > ave->ipc.size - off)
+	if (off < 0 || len < abi->header_bytes || len > max ||
+	    !IS_ALIGNED(len, 4) || off > ave->ipc.size ||
+	    len > ave->ipc.size - off)
 		return -EINVAL;
 	cmd = ave->ipc.cpu + off;
 	wire_id = get_unaligned_le16(cmd);
@@ -686,14 +723,18 @@ int ave_ipc_submit(struct ave_dev *ave, unsigned int buf, size_t len,
 				    op, ave->fw_state);
 		return -EIO;
 	}
-	if (!op || len < abi->header_bytes || len > max ||
-	    !IS_ALIGNED(len, 4) || (ave->unacked & BIT(buf)) ||
+	if (!op || (ave->unacked & BIT(buf)) ||
 	    (reply && op >= ARRAY_SIZE(ave->want)))
 		return -EINVAL;
 
-	if (!abi->transport->boot_config && reply && ave->want[op] &&
-	    op != AVE_OP_COMPLETE)
-		return -EBUSY;
+	if (route_check && reply) {
+		if (op == AVE_OP_COMPLETE) {
+			if (ave_complete_pending_full(&ave->complete_pending))
+				return -EBUSY;
+		} else if (ave->want[op]) {
+			return -EBUSY;
+		}
+	}
 	if (abi->transport->sync_host_clock) {
 		created = div_u64(ktime_get_ns(), NSEC_PER_USEC);
 	} else {
@@ -702,9 +743,14 @@ int ave_ipc_submit(struct ave_dev *ave, unsigned int buf, size_t len,
 			return ret;
 	}
 	ave_stamp_command(abi, cmd, timeout_us, created);
-	if (!abi->transport->boot_config && reply) {
-		ave->expected[op].client = get_unaligned_le32(cmd + 0x10);
-		ave->expected[op].subtype = get_unaligned_le32(cmd + 0x1c);
+	if (route_check && reply) {
+		if (!abi->transport->boot_config) {
+			expected_client = get_unaligned_le32(cmd + 0x10);
+			expected_subtype = get_unaligned_le32(cmd + 0x1c);
+		} else {
+			expected_client = get_unaligned_le64(cmd + 0x10);
+			expected_subtype = get_unaligned_le32(cmd + 0x20);
+		}
 	}
 
 	ret = ave_ring_send(ave, &ave->ring[AVE_RING_IO], ave->ipc_fw_base + off,
@@ -714,19 +760,32 @@ int ave_ipc_submit(struct ave_dev *ave, unsigned int buf, size_t len,
 		return ret;
 	}
 	ave->unacked |= BIT(buf);
-	if (reply)
+	if (reply) {
+		if (route_check) {
+			if (op == AVE_OP_COMPLETE) {
+				ave_complete_pending_push(&ave->complete_pending,
+							  expected_client,
+							  expected_subtype);
+			} else {
+				ave->expected[op].client = expected_client;
+				ave->expected[op].subtype = expected_subtype;
+			}
+		}
 		ave->want[op]++;
+	}
 	return 0;
 }
 
 static int ave_ipc_dispatch(struct ave_dev *ave)
 {
 	const struct ave_fw_abi *abi = ave->layout->abi;
+	bool strict = ave->variant && ave->variant->strict_reply;
+	bool route_check = !abi->transport->boot_config || strict;
 	struct ave_reply reply;
 	int ret = abi->parse_reply(abi, ave->msg, ave->msg_len, &reply);
 
 	if (ret) {
-		if (!abi->transport->boot_config)
+		if (route_check)
 			return ret;
 		dev_warn(ave->dev, "short firmware message (%u bytes)\n",
 			 ave->msg_len);
@@ -737,15 +796,28 @@ static int ave_ipc_dispatch(struct ave_dev *ave)
 	dev_dbg(ave->dev, "message op %u client %llu subtype %#x status %#x len %u\n",
 		reply.op, reply.client, reply.subtype, reply.raw_status, reply.bytes);
 	if (reply.op == AVE_OP_PROCESS) {
-		if (!ave->layout->encode_ready)
+		if (!ave->layout->encode_ready || (strict && reply.status))
 			return -EPROTO;
 		ave_sess_reply(ave, &reply);
 		return 0;
 	}
 	if (reply.op && ave->want[reply.op]) {
-		if (!abi->transport->boot_config &&
-		    (reply.client != ave->expected[reply.op].client ||
-		     reply.subtype != ave->expected[reply.op].subtype)) {
+		bool matched = true;
+
+		if (route_check) {
+			if (reply.op == AVE_OP_COMPLETE) {
+				struct ave_complete_pending *cp =
+					&ave->complete_pending;
+
+				matched = ave_complete_pending_consume(cp,
+								       reply.client,
+								       reply.subtype);
+			} else {
+				matched = reply.client == ave->expected[reply.op].client &&
+					  reply.subtype == ave->expected[reply.op].subtype;
+			}
+		}
+		if (!matched) {
 			dev_err(ave->dev,
 				"reply %#x has wrong route: client %llu subtype %#x\n",
 				abi->reply_id[reply.op], reply.client,
@@ -768,7 +840,7 @@ static int ave_ipc_dispatch(struct ave_dev *ave)
 	dev_warn_ratelimited(ave->dev,
 			     "unexpected firmware message (op %u status %#x)\n",
 			     reply.op, reply.raw_status);
-	return abi->transport->boot_config ? 0 : -EPROTO;
+	return route_check ? -EPROTO : 0;
 }
 
 /*
@@ -872,7 +944,8 @@ static int ave_ipc_poll_once(struct ave_dev *ave)
 		return -EPROTO;
 	/* Messages must not land in the buffers the host writes commands to. */
 	if (off < ave_ipc_command_end(ave) &&
-	    off + len > ave->layout->abi->transport->command_offset) {
+	    (off >= ave->layout->abi->transport->command_offset ||
+	     off + len > ave->layout->abi->transport->command_offset)) {
 		dev_err(ave->dev,
 			"firmware message at %#x overlaps the command area\n",
 			off);

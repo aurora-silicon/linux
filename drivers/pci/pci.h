@@ -1499,5 +1499,6 @@ static inline int pci_msix_write_tph_tag(struct pci_dev *pdev, unsigned int inde
 
 int pci_sysfs_remove_check(struct pci_dev *pdev);
 int pci_sysfs_reset_check(struct pci_dev *pdev);
+int pci_sysfs_rescan_check(struct pci_bus *bus);
 
 #endif /* DRIVERS_PCI_H */

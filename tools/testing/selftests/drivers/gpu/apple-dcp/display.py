@@ -8,17 +8,20 @@ import rate
 
 
 def indicator_dpms(root):
+    '''H17: the scanout snapshot holds the indicator image while it may be on the panel.'''
     source = (root / 'drivers/gpu/drm/apple/iomfb.c').read_text()
     return r'''
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <string.h>
 #define SWAP_SURFACES 4
 #define BIT(i) (1U << (i))
 #define IOMFB_SET_BACKGROUND BIT(31)
 #define lockdep_assert_held(lock) ((void)(lock))
-#define scoped_guard(kind, lock) for (int once = ((void)(lock), 1); once; once = 0)
+#define kfree(p) ((void)(p))
 struct drm_framebuffer { unsigned int refs; };
+struct dcp_indicator_frame { struct drm_framebuffer fb; };
 struct dcp_swap_submit_req_h17p {
     struct {
         unsigned int swap_enabled, swap_completed, bg_color;
@@ -32,12 +35,7 @@ struct iomfb_scanout_h17p {
     struct dcp_swap_submit_req_h17p request;
 };
 struct apple_dcp {
-    struct dcp_camera_indicator {
-        bool has_surf;
-        unsigned int surf;
-        int lock;
-        struct { bool wanted; } state;
-    } camera_ind;
+    struct dcp_camera_indicator { bool has_surf; unsigned int surf; } camera_ind;
     struct { struct dcp_swap_submit_req_h17p h17p; } swap;
     struct { int lock; struct iomfb_scanout_h17p *scanout, *next_scanout; } iomfb;
 };
@@ -46,68 +44,410 @@ static void drm_framebuffer_put(struct drm_framebuffer *fb)
     assert(fb->refs);
     fb->refs--;
 }
-static void iomfb_scanout_release_h17p(struct iomfb_scanout_h17p *scanout)
+static void dcp_indicator_frame_put(struct dcp_indicator_frame *frame)
 {
-    if (scanout)
-        for (unsigned int i = 0; i < SWAP_SURFACES; ++i)
-            if (scanout->fb[i])
-                drm_framebuffer_put(scanout->fb[i]);
+    if (frame)
+        drm_framebuffer_put(&frame->fb);
 }
+static unsigned int uncovered, done;
 static struct drm_framebuffer *confirmed;
+static void dcp_indicator_uncovered(struct apple_dcp *dcp)
+{
+    (void)dcp;
+    uncovered++;
+}
 static void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *fb)
 {
     assert(dcp->camera_ind.has_surf);
+    done++;
     confirmed = fb;
 }
+static bool iomfb_dropped_holds_h17p(struct apple_dcp *dcp, unsigned int slot)
+{
+    (void)dcp;
+    (void)slot;
+    return false;
+}
+static bool iomfb_dropped_add_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout)
+{
+    (void)dcp;
+    (void)scanout;
+    return false;
+}
+static void iomfb_retire_overlays_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout)
+{
+    (void)dcp;
+    (void)scanout;
+}
 ''' + '\n'.join(block(source, name) for name in (
-    'static void iomfb_null_surface_h17p(',
-    'void iomfb_prepare_indicator_h17p(',
-    'static void iomfb_retire_indicator_h17p(',
+    'static void iomfb_scanout_release_h17p(',
+    'bool iomfb_scanout_set_indicator_h17p(',
     'void iomfb_scanout_complete_h17p(',
 )) + r'''
 int main(void)
 {
-    struct drm_framebuffer desktop = { 1 }, dot = { 2 };
-    struct iomfb_scanout_h17p old = { .fb = { [3] = &dot } };
-    struct iomfb_scanout_h17p next = { .fb = { [0] = &desktop, [3] = &dot } };
+    struct drm_framebuffer desktop = { 2 };
+    struct dcp_indicator_frame a = { { 1 } }, b = { { 1 } };
+    struct iomfb_scanout_h17p old = {}, next = { .fb = { [0] = &desktop } };
+    struct iomfb_scanout_h17p next2 = { .fb = { [0] = &desktop } }, next3 = {};
     struct apple_dcp dcp = {
         .camera_ind = { .has_surf = true, .surf = 3 },
         .iomfb = { .scanout = &old, .next_scanout = &next },
-        .swap.h17p = {
-            .swap.swap_enabled = BIT(0),
-            .swap.swap_completed = BIT(0),
-            .surf_null = { false, true, true, true },
-        },
     };
-    iomfb_prepare_indicator_h17p(&dcp);
-    assert(dcp.swap.h17p.swap.swap_enabled == (BIT(0) | BIT(3)));
-    assert(dcp.swap.h17p.swap.swap_completed == dcp.swap.h17p.swap.swap_enabled);
-    assert(old.fb[3] == &dot && dot.refs == 2);
-    confirmed = &dot;
-    iomfb_scanout_complete_h17p(&dcp);
-    assert(dcp.iomfb.scanout == &next && !dcp.iomfb.next_scanout);
-    assert(!next.fb[3] && !dot.refs && !confirmed);
-    assert(next.request.surf_null[3] && !(next.request.swap.swap_enabled & BIT(3)));
-    assert(next.fb[0] == &desktop && desktop.refs == 1);
-    assert(next.request.swap.swap_enabled == BIT(0));
+    bool was_shown = true;
 
-    /* A brightness or wake replay shares the retained scanout, with no next one. */
-    dot.refs = 1;
-    next.fb[3] = &dot;
-    next.request.surf_null[3] = false;
-    next.request.surf_iova[3] = 42;
-    next.request.swap.swap_enabled |= BIT(3);
-    dcp.swap.h17p = next.request;
-    dcp.camera_ind.state.wanted = true;
-    iomfb_prepare_indicator_h17p(&dcp);
-    assert(!dcp.swap.h17p.surf_null[3] && dcp.swap.h17p.surf_iova[3] == 42);
-    dcp.camera_ind.state.wanted = false;
-    iomfb_prepare_indicator_h17p(&dcp);
-    assert(dcp.swap.h17p.surf_null[3] && !dcp.swap.h17p.surf_iova[3]);
-    assert(next.fb[3] == &dot && dot.refs == 1);
-    iomfb_retire_indicator_h17p(&dcp, &next);
-    assert(!next.fb[3] && !dot.refs && !next.request.surf_iova[3]);
-    assert(next.request.surf_null[3] && next.request.swap.swap_enabled == BIT(0));
+    /* The snapshot of the swap takes the image's reference. */
+    assert(iomfb_scanout_set_indicator_h17p(&dcp, &a, &was_shown));
+    assert(!was_shown && next.fb[3] == &a.fb && a.fb.refs == 1);
+    dcp.swap.h17p.swap.swap_enabled = BIT(0) | BIT(3);
+    iomfb_scanout_complete_h17p(&dcp, true);
+    assert(dcp.iomfb.scanout == &next && !dcp.iomfb.next_scanout);
+    assert(done == 1 && confirmed == &a.fb && a.fb.refs == 1);
+    /* A replay (brightness) re-presents the pinned image. */
+    assert(next.request.swap.swap_enabled == (BIT(0) | BIT(3)));
+    assert(!next.request.surf_null[3] && next.request.swap.swap_completed == next.request.swap.swap_enabled);
+
+    /* The next swap without the image: the panel showed one, the slot clears. */
+    dcp.iomfb.next_scanout = &next2;
+    assert(!iomfb_scanout_set_indicator_h17p(&dcp, NULL, &was_shown));
+    assert(was_shown && !next2.fb[3]);
+    dcp.swap.h17p.swap.swap_enabled = BIT(0) | BIT(3);
+    iomfb_scanout_complete_h17p(&dcp, true);
+    assert(done == 2 && !confirmed);
+    /* The image is released once the swap that took it off completed. */
+    assert(!a.fb.refs && desktop.refs == 1);
+    assert(next2.request.surf_null[3] && next2.request.swap.swap_enabled == BIT(0));
+    assert(uncovered == 0);
+
+    /* An unshown completion confirms nothing. */
+    dcp.iomfb.next_scanout = &next3;
+    assert(iomfb_scanout_set_indicator_h17p(&dcp, &b, &was_shown) && !was_shown);
+    iomfb_scanout_complete_h17p(&dcp, false);
+    assert(done == 2 && b.fb.refs == 1 && dcp.iomfb.scanout == &next3);
+
+    /* A later image replaces an earlier one in the same snapshot. */
+    struct dcp_indicator_frame c = { { 1 } }, d = { { 1 } };
+    struct iomfb_scanout_h17p next4 = {};
+    dcp.iomfb.next_scanout = &next4;
+    assert(iomfb_scanout_set_indicator_h17p(&dcp, &c, &was_shown) && was_shown);
+    assert(iomfb_scanout_set_indicator_h17p(&dcp, &d, &was_shown));
+    assert(!c.fb.refs && d.fb.refs == 1 && next4.fb[3] == &d.fb);
+
+    /* No snapshot to hold it: not carried, released, and reported uncovered. */
+    struct dcp_indicator_frame e = { { 1 } };
+    dcp.iomfb.next_scanout = NULL;
+    assert(!iomfb_scanout_set_indicator_h17p(&dcp, &e, &was_shown));
+    assert(!e.fb.refs && uncovered == 1);
+    /* Nothing wanted and nothing to hold it: nothing to report. */
+    assert(!iomfb_scanout_set_indicator_h17p(&dcp, NULL, &was_shown));
+    assert(uncovered == 1);
+
+    /* No indicator slot on this display: the same. */
+    struct dcp_indicator_frame f = { { 1 } };
+    dcp.camera_ind.has_surf = false;
+    dcp.iomfb.next_scanout = &next4;
+    assert(!iomfb_scanout_set_indicator_h17p(&dcp, &f, &was_shown));
+    assert(!was_shown && !f.fb.refs && uncovered == 2 && next4.fb[3] == &d.fb);
+    return 0;
+}
+'''
+
+
+def indicator_non_h17(root, desktop26=True, h17g=False):
+    '''No scanout snapshot (older firmware, H17G): the slot's pending and presented
+    images, and what confirms the core.'''
+    tpl = (root / 'drivers/gpu/drm/apple/iomfb_template.c').read_text()
+    ind_c = (root / 'drivers/gpu/drm/apple/dcp-indicator.c').read_text()
+    ind_h = (root / 'drivers/gpu/drm/apple/dcp-indicator.h').read_text()
+    ind_h = '\n'.join(line for line in ind_h.splitlines()
+                      if not line.startswith('#include'))
+    fw_ver = ('DCP_FW_VERSION(26, 0, 0)' if h17g else
+              'DCP_FW_VERSION_DESKTOP(26, 6, 0)' if desktop26 else 'DCP_FW_VERSION(13, 3, 0)')
+    return f'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#define PROFILE {'DCP_IOMFB_METHODS_H17G' if h17g else 'DCP_IOMFB_METHODS_DEFAULT'}
+typedef uint8_t u8;
+typedef int64_t ktime_t;
+#define KTIME_MIN INT64_MIN
+#define DCP_IND_USERSPACE 1
+#define BIT(i) (1U << (i))
+#define GENMASK(h, l) ((~0U << (l)) & (~0U >> (31 - (h))))
+#define DCP_MAX_PLANES 4
+#define SWAP_SURFACES 4
+#define IOMFB_SET_BACKGROUND BIT(31)
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define DCP_FW_VERSION(x, y, z) (((x) << 16) | ((y) << 8) | (z))
+#define DCP_FW_DESKTOP (1 << 24)
+#define DCP_FW_VERSION_DESKTOP(x, y, z) (DCP_FW_VERSION(x, y, z) | DCP_FW_DESKTOP)
+#define DCP_FW_H17(ver) ((ver) >= DCP_FW_VERSION(26, 0, 0) && !((ver) & DCP_FW_DESKTOP))
+#define DCP_FW_DESKTOP_26(ver) (((ver) & DCP_FW_DESKTOP) && ((ver) & ~DCP_FW_DESKTOP) >= DCP_FW_VERSION(26, 0, 0))
+#define DCP_FW_LAYOUT_14_7(ver) ((ver) >= DCP_FW_VERSION(14, 7, 0) && !DCP_FW_H17(ver))
+#define DCP_FW_VER {fw_ver}
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+''' + ind_h + r'''
+struct drm_crtc { int unused; };
+struct drm_framebuffer_funcs { int unused; };
+struct drm_framebuffer { const struct drm_framebuffer_funcs *funcs; unsigned int refs; };
+static void drm_framebuffer_get(struct drm_framebuffer *fb) { fb->refs++; }
+static void drm_framebuffer_put(struct drm_framebuffer *fb) { assert(fb->refs); fb->refs--; }
+static const struct drm_framebuffer_funcs dcp_indicator_fb_funcs;
+struct dcp_indicator_frame {
+    struct drm_framebuffer fb;
+    struct dcp_ind_presentation shown;
+};
+typedef int spinlock_t;
+#define spin_lock_irqsave(l, f) do { (void)(l); (f) = 0; } while (0)
+#define spin_unlock_irqrestore(l, f) do { (void)(l); (void)(f); } while (0)
+#define trace_dcp_capture_indicator(dcp, generation, mask, present) ((void)0)
+struct capture_privacy_provider { u64 confirmed; unsigned int reports; };
+static void capture_privacy_presented(struct capture_privacy_provider *p, u64 gen)
+{
+    p->confirmed = gen;
+    p->reports++;
+}
+struct dcp_swap_rec {
+    u32 swap_enabled, swap_completed, bg_color;
+    u32 bl_unk, bl_value, bl_update;
+    u8 bl_power;
+};
+struct dcp_swap_submit_req_test {
+    struct dcp_swap_rec swap;
+    bool surf_null[SWAP_SURFACES];
+    bool surf2_null[6];
+    bool unknown_pointer_null;
+    bool unknown_output_null;
+};
+#define DCP_FW_SWAP(d) ((d)->swap_req)
+enum { DCP_IOMFB_METHODS_DEFAULT = 0, DCP_IOMFB_METHODS_H17G = 1 };
+struct apple_dcp {
+    unsigned long iomfb_surfaces[1];
+    struct dcp_camera_indicator {
+        spinlock_t lock;
+        struct dcp_indicator_frame *pending, *presented;
+        u32 pending_id;
+        bool pending_armed, bound;
+        struct capture_privacy_provider cp;
+        bool cp_registered;
+        u32 surf;
+        bool has_surf;
+    } camera_ind;
+    struct { int iomfb_method_profile; } hw;
+    struct { ktime_t last_complete; void *next_scanout; } iomfb;
+    struct { struct drm_crtc base; } *crtc;
+    struct dcp_swap_submit_req_test swap_req;
+    struct {
+        bool pending, accepted;
+        u32 swap_id;
+    } present_state_h17p;
+    bool ext26_early_complete;
+    u32 ext26_early_id;
+    u64 ext26_early_ns;
+    u64 ext26_rx_ns;
+    u32 last_swap_id;
+    bool have_swap_complete;
+    bool crc_enabled;
+    bool ext26;
+    bool peer_consumed;
+    bool desktop_complete;
+    bool lost_swap;
+    int page_flips;
+    int released_fbs;
+    bool crashed, boot_surface_pending, boot_scanout_reserved;
+    struct { void *of_node; } *dev;
+};
+/* H17 presents: never reached on the H17G profile under test. */
+static void dcp_indicator_publish(struct apple_dcp *dcp,
+                                  const struct dcp_indicator_frame *frame)
+{
+    (void)dcp;
+    (void)frame;
+}
+#define dev_warn_ratelimited(d, ...) ((void)(d))
+#define dev_err(d, ...) ((void)(d))
+#define dev_info(d, ...) ((void)(d))
+#define dev_dbg(d, ...) ((void)(d))
+static bool dcp_present_complete_h17p(void *s, u32 id) { (void)s; (void)id; abort(); }
+static bool dcp_present_was_aborted_h17p(void *s, u32 id) { (void)s; (void)id; abort(); }
+static bool dcp_present_was_retired_h17p(void *s, u32 id) { (void)s; (void)id; abort(); }
+static bool iomfb_present_complete_h17p(struct apple_dcp *d, u32 id, bool shown) { (void)d; (void)id; (void)shown; abort(); }
+static bool iomfb_present_brightness_only_h17p(struct apple_dcp *d) { (void)d; abort(); }
+static void apple_mcc_boot_scanout_retired(void *np) { (void)np; abort(); }
+static void iomfb_queue_crc_h17p(struct apple_dcp *d, u32 id) { (void)d; (void)id; abort(); }
+static bool dcp_is_ext26(struct apple_dcp *dcp) { return dcp->ext26; }
+static bool iomfb_ext26_control_complete(struct apple_dcp *dcp, u32 id, bool a) { (void)dcp; (void)id; (void)a; return false; }
+static bool dcp_peer_swap_complete_26_6(struct apple_dcp *dcp, u32 id) { (void)id; return dcp->peer_consumed; }
+static bool dcp_desktop_present_complete(struct apple_dcp *dcp, u32 id) { (void)id; return dcp->desktop_complete; }
+static void dcp_backlight_desktop_finish(struct apple_dcp *dcp, u32 id, bool a, bool b) { (void)dcp; (void)id; (void)a; (void)b; }
+static bool dcp_swap_lost(struct apple_dcp *dcp, u32 id) { (void)id; return dcp->lost_swap; }
+static void dcp_swap_watchdog_complete(struct apple_dcp *dcp) { (void)dcp; }
+static void dcp_release_retained_framebuffers(struct apple_dcp *dcp, u32 id) { (void)id; dcp->released_fbs++; }
+static void dcp_drm_crtc_page_flip_at(struct apple_dcp *dcp, ktime_t now, ktime_t presented)
+{
+    (void)now;
+    assert(presented == KTIME_MIN);
+    dcp->page_flips++;
+}
+static void drm_crtc_add_crc_entry(struct drm_crtc *c, bool h, u32 f, u32 *crc) { (void)c; (void)h; (void)f; (void)crc; }
+static bool dcp_has_panel(struct apple_dcp *dcp) { (void)dcp; return true; }
+static void dcp_swap_set_brightness(struct dcp_swap_rec *s, u32 nits) { s->bl_update = 1; s->bl_value = nits; }
+''' + '\n'.join(block(ind_c, name) for name in (
+    'static struct dcp_indicator_frame *dcp_indicator_frame_of(',
+    'void dcp_indicator_frame_put(',
+    'static struct dcp_indicator_frame *dcp_indicator_frame_get(',
+    'static void dcp_indicator_presented(',
+    'bool dcp_indicator_swap_prepare(',
+    'void dcp_indicator_swap_started(',
+    'void dcp_indicator_swap_complete(',
+    'void dcp_indicator_swap_abort(',
+    'void dcp_indicator_swap_reset(',
+)) + '\n' + '\n'.join(block(tpl, name) for name in (
+    'static bool dcp_indicator_scanout_held(',
+    'static void dcp_report_swap_complete(',
+    'static void dcp_prepare_clear_swap(',
+)) + r'''
+static struct dcp_indicator_frame frame(u64 gen, u32 mask)
+{
+    return (struct dcp_indicator_frame){
+        .fb = { .funcs = &dcp_indicator_fb_funcs, .refs = 1 },
+        .shown = { .gen = gen, .mask = mask },
+    };
+}
+
+int main(void)
+{
+    struct apple_dcp overlay = { .iomfb_surfaces = { BIT(0) | BIT(1) } };
+    dcp_prepare_clear_swap(&overlay, &overlay.swap_req);
+    assert(overlay.swap_req.swap.swap_enabled == (IOMFB_SET_BACKGROUND | 0x7));
+    assert(overlay.swap_req.swap.swap_completed == overlay.swap_req.swap.swap_enabled);
+
+    /* Clear slot 3 without an indicator, ignoring bits beyond the last plane. */
+    overlay.iomfb_surfaces[0] |= BIT(3) | BIT(4);
+    dcp_prepare_clear_swap(&overlay, &overlay.swap_req);
+    assert(overlay.swap_req.swap.swap_enabled == (IOMFB_SET_BACKGROUND | 0xf));
+    assert(overlay.swap_req.swap.swap_completed == overlay.swap_req.swap.swap_enabled);
+    assert(overlay.swap_req.surf_null[3]);
+
+    struct dcp_indicator_frame a = frame(7, 1), b = frame(8, 1), c = frame(9, 1);
+    struct apple_dcp dcp = {
+        .camera_ind = { .has_surf = true, .surf = 3, .cp_registered = true, .bound = true },
+        .desktop_complete = true,
+    };
+    struct dcp_camera_indicator *ci = &dcp.camera_ind;
+    struct dcp_indicator_frame u = frame(6, 1);
+
+    dcp.hw.iomfb_method_profile = PROFILE;
+    assert(!dcp_indicator_scanout_held(&dcp));
+#if DCP_FW_H17(DCP_FW_VER)
+    /* H17G: a completion the firmware did not put on screen confirms nothing. */
+    assert(!dcp_indicator_swap_prepare(&dcp, &u));
+    dcp_indicator_swap_started(&dcp, 100);
+    dcp_report_swap_complete(&dcp, 100, 0, false, KTIME_MIN);
+    assert(!ci->cp.reports && ci->presented == &u && u.fb.refs == 1);
+    assert(dcp_indicator_swap_prepare(&dcp, NULL));
+    dcp_indicator_swap_started(&dcp, 101);
+    dcp_report_swap_complete(&dcp, 101, 0, true, KTIME_MIN);
+    assert(!ci->cp.reports && !ci->presented && !u.fb.refs);
+#else
+    /* Older firmware cannot say whether it was shown: a completion is a present. */
+    assert(!dcp_indicator_swap_prepare(&dcp, &u));
+    dcp_indicator_swap_started(&dcp, 100);
+    dcp_report_swap_complete(&dcp, 100, 0, false, KTIME_MIN);
+    assert(ci->cp.reports == 1 && ci->cp.confirmed == 6);
+    assert(dcp_indicator_swap_prepare(&dcp, NULL));
+    dcp_indicator_swap_started(&dcp, 101);
+    dcp_report_swap_complete(&dcp, 101, 0, false, KTIME_MIN);
+    assert(!ci->presented && !u.fb.refs);
+    ci->cp.reports = 0;
+#endif
+    dcp.page_flips = 0;
+
+    /* A swap without the image confirms nothing. */
+    assert(!dcp_indicator_swap_prepare(&dcp, NULL));
+    dcp_indicator_swap_started(&dcp, 1);
+    dcp_report_swap_complete(&dcp, 1, 0, true, KTIME_MIN);
+    assert(!ci->cp.reports && dcp.page_flips == 1);
+
+    /* The swap carrying the image confirms its generation once it completed. */
+    assert(!dcp_indicator_swap_prepare(&dcp, &a));
+    assert(ci->pending == &a && !ci->cp.reports);
+    dcp_indicator_swap_started(&dcp, 2);
+    dcp_report_swap_complete(&dcp, 2, 0, true, KTIME_MIN);
+    assert(ci->presented == &a && !ci->pending && a.fb.refs == 1);
+    assert(ci->cp.reports == 1 && ci->cp.confirmed == 7 && dcp.page_flips == 2);
+
+    /* A rejected or timed-out swap confirms nothing and keeps what is shown. */
+    assert(!dcp_indicator_swap_prepare(&dcp, &b));
+    dcp_indicator_swap_abort(&dcp);
+    assert(!b.fb.refs && !ci->pending && ci->presented == &a);
+    assert(ci->cp.reports == 1);
+
+    /* The next swap without the image takes the shown one off: it clears the slot. */
+    assert(dcp_indicator_swap_prepare(&dcp, NULL));
+    dcp_indicator_swap_started(&dcp, 3);
+    dcp_report_swap_complete(&dcp, 3, 0, true, KTIME_MIN);
+    assert(!ci->presented && !a.fb.refs && ci->cp.reports == 1);
+    /* Nothing shown, nothing to clear. */
+    assert(!dcp_indicator_swap_prepare(&dcp, NULL));
+
+    /* A frame that carries no indicator (mask 0) never confirms. */
+    struct dcp_indicator_frame none = frame(10, 0);
+    assert(!dcp_indicator_swap_prepare(&dcp, &none));
+    dcp_indicator_swap_started(&dcp, 4);
+    dcp_report_swap_complete(&dcp, 4, 0, true, KTIME_MIN);
+    assert(ci->cp.reports == 1 && ci->presented == &none);
+
+    /* The clear swap (power-off) takes the slot down with the rest. */
+    dcp_prepare_clear_swap(&dcp, &dcp.swap_req);
+    assert(dcp.swap_req.swap.swap_enabled & BIT(3));
+    assert(dcp.swap_req.swap.swap_completed & BIT(3));
+    dcp_indicator_swap_started(&dcp, 5);
+    dcp_report_swap_complete(&dcp, 5, 0, true, KTIME_MIN);
+    assert(!ci->presented && !none.fb.refs);
+
+    /* Reset (sleep, shutdown) drops what is pending and what is shown. */
+    struct dcp_indicator_frame d = frame(11, 1);
+    assert(!dcp_indicator_swap_prepare(&dcp, &c));
+    dcp_indicator_swap_started(&dcp, 6);
+    dcp_report_swap_complete(&dcp, 6, 0, true, KTIME_MIN);
+    assert(ci->cp.confirmed == 9 && ci->cp.reports == 2);
+    assert(!dcp_indicator_swap_prepare(&dcp, &d));
+    dcp_indicator_swap_reset(&dcp);
+    assert(!ci->pending && !ci->presented && !c.fb.refs && !d.fb.refs);
+
+    /* A late completion of an earlier swap promotes nothing and confirms nothing. */
+    struct dcp_indicator_frame f = frame(13, 1);
+    assert(!dcp_indicator_swap_prepare(&dcp, &f));
+    dcp_indicator_swap_started(&dcp, 21);
+    dcp_report_swap_complete(&dcp, 20, 0, true, KTIME_MIN);
+    assert(ci->pending == &f && !ci->presented && ci->cp.reports == 2);
+    /* Prepared but never started (rejected before the firmware took it). */
+    assert(!dcp_indicator_swap_prepare(&dcp, NULL));
+    assert(!f.fb.refs);
+    dcp_report_swap_complete(&dcp, 21, 0, true, KTIME_MIN);
+    assert(!ci->presented && ci->cp.reports == 2);
+    /* An image drawn before an unbind cleared the request is dropped. */
+    struct dcp_indicator_frame g = frame(14, 1);
+    ci->bound = false;
+    assert(!dcp_indicator_swap_prepare(&dcp, &g));
+    assert(!g.fb.refs && !ci->pending);
+    ci->bound = true;
+
+    /* No indicator slot: the image is dropped, nothing confirmed. */
+    struct dcp_indicator_frame e = frame(12, 1);
+    ci->has_surf = false;
+    assert(!dcp_indicator_swap_prepare(&dcp, &e));
+    assert(!e.fb.refs && !ci->pending);
+    dcp_indicator_swap_started(&dcp, 7);
+    dcp_report_swap_complete(&dcp, 7, 0, true, KTIME_MIN);
+    assert(ci->cp.reports == 2);
     return 0;
 }
 '''
@@ -296,14 +636,17 @@ def modes(root):
     checks = []
     blobs = []
 
-    def case(elements, expected, ranges=None, desktop=True):
+    def case(elements, expected, ranges=None, desktop=True, zero=None):
+        # zero: the firmware's zero-placeholder convention, on for desktop 26.6
+        # and 13.5; only desktop 26.6 sends deadlines at every internal timing.
+        zero = desktop if zero is None else zero
         raw = bytearray(struct.pack('<I', 0xd3))
         f['wire'](elements, raw)
         i = len(blobs)
         blobs.append('static const unsigned char b%u[]={%s};' %
                      (i, ','.join(map(str, raw))))
         check = (f'{{ struct dcp_parse_ctx c; unsigned n=99; '
-                 f'assert(!parse(b{i},sizeof(b{i}),&c)); c.zero_vrr_range_fallback={int(desktop)}; c.internal_present_deadline={int(desktop)}; '
+                 f'assert(!parse(b{i},sizeof(b{i}),&c)); c.zero_vrr_range_fallback={int(zero)}; c.internal_present_deadline={int(desktop)}; '
                  'struct dcp_display_mode *m=enumerate_modes(&c,&n,355,230,0,true,false); '
                  f'assert(!IS_ERR(m) && n=={len(expected)});')
         for j, hz in enumerate(expected):
@@ -343,6 +686,11 @@ def modes(root):
         case([m],[120],[(lo or 24<<16,hi or 120<<16) if valid else (0,0)])
     m=copy.deepcopy(supported[0]);m['MinimumVariableRefreshRate']=0;m['MaximumVariableRefreshRate']=0
     case([m],[120],[(0,0)],desktop=False)
+    # Firmware 13.5 uses the placeholders too: its ProMotion timing gets
+    # 24-120 Hz, a 60 Hz panel's timing stays fixed.
+    case([m],[120],[(24<<16,120<<16)],desktop=False,zero=True)
+    m60=copy.deepcopy(supported[1]);m60['MinimumVariableRefreshRate']=0;m60['MaximumVariableRefreshRate']=0
+    case([m60],[60],[(0,0)],desktop=False,zero=True)
     for key in ('MinimumVariableRefreshRate', 'MaximumVariableRefreshRate'):
         m=copy.deepcopy(supported[0]);m[key]=0
         case([m],[120],[(0,0)])
@@ -360,6 +708,265 @@ def modes(root):
         case([m],[])
     m=copy.deepcopy(supported[0]);m['IsVirtual']=True;case([m],[])
     return prefix + parser + '\n'.join(blobs) + '\nint main(void){' + '\n'.join(checks) + 'return 0;}'
+
+
+def panel_corner_radius(root):
+    """Full built-in panel geometry validation (dcp-notch.h): per-corner radii,
+    top-edge notch concave joins, floating pill, safe area insets, and PPI."""
+    notch_h = (root / 'drivers/gpu/drm/apple/dcp-notch.h').read_text()
+    return r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define DCP_NOTCH_HOST 1
+struct drm_display_mode {
+    int clock, hdisplay, hsync_start, hsync_end, htotal;
+    int vdisplay, vsync_start, vsync_end, vtotal;
+    unsigned int flags;
+};
+''' + notch_h.replace('static inline ', 'static inline __attribute__((unused)) ') + r'''
+int main(void)
+{
+    struct dcp_panel_cutout air13 = {
+        .panel_width = 2560, .panel_height = 1664,
+        .x = 1125, .y = 0, .width = 310, .height = 58,
+        .top_radius = 0, .bottom_radius = 20,
+    };
+    struct dcp_panel_cutout mbp16 = {
+        .panel_width = 3456, .panel_height = 2234,
+        .x = 1544, .y = 0, .width = 368, .height = 63,
+        .top_radius = 0, .bottom_radius = 20,
+    };
+    struct dcp_panel_cutout k114 = {
+        .panel_width = 3024, .panel_height = 1986,
+        .x = 1453, .y = 16, .width = 118, .height = 64,
+        .top_radius = 32, .bottom_radius = 32,
+    };
+    struct dcp_panel_cutout none = {};
+
+    /* Valid full-panel geometries: Air 13 notch, Pro 16 notch, K114 pill, Neo, asymmetric. */
+    struct dcp_panel_geometry g_air13 = {
+        .panel_width = 2560, .panel_height = 1664,
+        .corners = { 34, 34, 0, 0, true },
+        .cutout_join_left = 9, .cutout_join_right = 9,
+        .valid = true,
+    };
+    struct dcp_panel_geometry g_mbp16 = {
+        .panel_width = 3456, .panel_height = 2234,
+        .corners = { 39, 39, 0, 0, true },
+        .cutout_join_left = 10, .cutout_join_right = 10,
+        .valid = true,
+    };
+    struct dcp_panel_geometry g_k114 = {
+        .panel_width = 3024, .panel_height = 1986,
+        .corners = { 62, 62, 62, 62, true },
+        .cutout_join_left = 0, .cutout_join_right = 0,
+        .valid = true,
+    };
+    struct dcp_panel_geometry g_neo = {
+        .panel_width = 2408, .panel_height = 1506,
+        .corners = { 34, 34, 0, 0, true },
+        .valid = true,
+    };
+    struct dcp_panel_geometry g_asym = {
+        .panel_width = 2408, .panel_height = 1506,
+        .corners = { 40, 30, 10, 20, true },
+        .valid = true,
+    };
+    struct dcp_panel_geometry g_flat = {
+        .panel_width = 2560, .panel_height = 1600,
+        .corners = { 0, 0, 0, 0, true },
+        .valid = true,
+    };
+    dcp_panel_default_safe_insets(&g_air13, 64);
+    assert(g_air13.safe_top == 64 && g_air13.safe_bottom == 0 &&
+           g_air13.safe_left == 0 && g_air13.safe_right == 0);
+    dcp_panel_default_safe_insets(&g_mbp16, 74);
+    assert(g_mbp16.safe_top == 74 && g_mbp16.safe_bottom == 0);
+    dcp_panel_default_safe_insets(&g_k114, 96);
+    assert(g_k114.safe_top == 96 && g_k114.safe_bottom == 62 &&
+           g_k114.safe_left == 0 && g_k114.safe_right == 0);
+    dcp_panel_default_safe_insets(&g_neo, 0);
+    assert(g_neo.safe_top == 34 && g_neo.safe_bottom == 0 &&
+           g_neo.safe_left == 0 && g_neo.safe_right == 0);
+    dcp_panel_default_safe_insets(&g_asym, 0);
+    assert(g_asym.safe_top == 40 && g_asym.safe_bottom == 20);
+    dcp_panel_default_safe_insets(&g_flat, 0);
+    assert(g_flat.safe_top == 0 && g_flat.safe_bottom == 0);
+
+    assert(dcp_panel_geometry_valid(&g_air13, &air13, 64));
+    assert(dcp_panel_geometry_valid(&g_mbp16, &mbp16, 74));
+    assert(dcp_panel_geometry_valid(&g_k114, &k114, 96));
+    assert(dcp_panel_geometry_valid(&g_neo, &none, 0));
+    assert(dcp_panel_geometry_valid(&g_asym, &none, 0));
+    assert(dcp_panel_geometry_valid(&g_flat, &none, 0));
+
+    /* Standalone corner radius checks without panel dimensions. */
+    assert(dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 34, 34, 0, 0, true }, 0, 0));
+    assert(dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 512, 512, 512, 512, true }, 0, 0));
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 34, 34, 0, 0, false }, 0, 0));
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 513, 0, 0, 0, true }, 0, 0));
+
+    /* Per-corner overlap rejection (overflow-safe). */
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 1729, 1728, 0, 0, true }, 3456, 2234));
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 0, 0, 1729, 1728, true }, 3456, 2234));
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 1118, 0, 0, 1117, true }, 3456, 2234));
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 0, 1118, 1117, 0, true }, 3456, 2234));
+
+    /* Cutout join radius invariants: forbidden on pill / no-cutout, bounded on top-edge notch. */
+    assert(!dcp_panel_cutout_join_valid(1, 0, &k114, &g_k114.corners));
+    assert(!dcp_panel_cutout_join_valid(0, 1, &none, &g_neo.corners));
+    assert(!dcp_panel_cutout_join_valid(44, 10, &mbp16, &g_mbp16.corners));
+    assert(dcp_panel_cutout_join_valid(43, 43, &mbp16, &g_mbp16.corners));
+    assert(!dcp_panel_cutout_join_valid(10, 1506, &mbp16, &g_mbp16.corners));
+
+    /* Safe-area insets invariants: notch clearance and top/bottom rounded corners. */
+    assert(!dcp_panel_safe_insets_valid(63, 0, 0, 0, 2560, 1664, 64, &g_air13.corners));
+    assert(!dcp_panel_safe_insets_valid(1664, 0, 0, 0, 2560, 1664, 64, &g_air13.corners));
+    assert(!dcp_panel_safe_insets_valid(64, 1600, 0, 0, 2560, 1664, 64, &g_air13.corners));
+    assert(!dcp_panel_safe_insets_valid(64, 0, 1280, 1280, 2560, 1664, 64, &g_air13.corners));
+    /* Top rounded corners without notch (Neo): 0 inset clips corners; 34 top or 34 sides clears. */
+    assert(!dcp_panel_safe_insets_valid(0, 0, 0, 0, 2408, 1506, 0, &g_neo.corners));
+    assert(!dcp_panel_safe_insets_valid(33, 0, 0, 0, 2408, 1506, 0, &g_neo.corners));
+    assert(dcp_panel_safe_insets_valid(34, 0, 0, 0, 2408, 1506, 0, &g_neo.corners));
+    assert(dcp_panel_safe_insets_valid(0, 0, 34, 34, 2408, 1506, 0, &g_neo.corners));
+    assert(dcp_panel_safe_insets_valid(10, 0, 10, 10, 2408, 1506, 0, &g_neo.corners));
+    assert(!dcp_panel_safe_insets_valid(9, 0, 9, 9, 2408, 1506, 0, &g_neo.corners));
+    /* Bottom rounded corners (K114): 0 bottom inset clips; 62 bottom or 62 sides clears. */
+    assert(!dcp_panel_safe_insets_valid(96, 0, 0, 0, 3024, 1986, 96, &g_k114.corners));
+    assert(!dcp_panel_safe_insets_valid(96, 61, 0, 0, 3024, 1986, 96, &g_k114.corners));
+    assert(dcp_panel_safe_insets_valid(96, 62, 0, 0, 3024, 1986, 96, &g_k114.corners));
+    assert(dcp_panel_safe_insets_valid(96, 0, 62, 62, 3024, 1986, 96, &g_k114.corners));
+
+    /* Panel-size mismatch with cutout is rejected. */
+    struct dcp_panel_geometry g_bad_size = g_air13;
+    g_bad_size.panel_width = 2562;
+    assert(!dcp_panel_geometry_valid(&g_bad_size, &air13, 64));
+
+    /* PPI derivation across all Mac panel families and overflow guard. */
+    assert(dcp_panel_ppi(3456, 345) == 254);
+    assert(dcp_panel_ppi(3024, 302) == 254);
+    assert(dcp_panel_ppi(2560, 290) == 224);
+    assert(dcp_panel_ppi(2880, 327) == 224);
+    assert(dcp_panel_ppi(2408, 279) == 219);
+    assert(dcp_panel_ppi(2560, 286) == 227);
+    assert(dcp_panel_ppi(4480, 522) == 218);
+    assert(dcp_panel_ppi(2560, 0) == 0);
+    assert(dcp_panel_ppi(0xffffffffU, 1) == 0xffffffffU);
+
+    /* Optional superellipse corner exponent bounds & default. */
+    assert(dcp_panel_effective_corner_exponent(&g_k114) == 2000);
+    assert(dcp_panel_corner_exponent_valid(2000));
+    assert(dcp_panel_corner_exponent_valid(2800));
+    assert(dcp_panel_corner_exponent_valid(10000));
+    assert(!dcp_panel_corner_exponent_valid(1999));
+    assert(!dcp_panel_corner_exponent_valid(10001));
+    struct dcp_panel_geometry g_bad_exp = g_k114;
+    g_bad_exp.corner_exponent = 1500;
+    assert(!dcp_panel_geometry_valid(&g_bad_exp, &k114, 96));
+    g_bad_exp.corner_exponent = 2600;
+    assert(dcp_panel_geometry_valid(&g_bad_exp, &k114, 96));
+    assert(dcp_panel_effective_corner_exponent(&g_bad_exp) == 2600);
+
+    /* Exact minimal horizontal corner clearance across every row y. */
+    assert(dcp_panel_corner_x_inset(0, 0) == 0);
+    assert(dcp_panel_corner_x_inset(62, 0) == 62);
+    assert(dcp_panel_corner_x_inset(62, 62) == 0);
+    assert(dcp_panel_corner_x_inset(62, 96) == 0);
+    const u32 test_radii[] = { 1, 34, 39, 62 };
+    const u32 test_exps[] = { 2, 3, 4, 10 };
+    for (size_t ri = 0; ri < sizeof(test_radii) / sizeof(test_radii[0]); ri++) {
+        u32 r = test_radii[ri];
+        for (u32 y = 0; y <= r + 2; y++) {
+            u32 x = dcp_panel_corner_x_inset(r, y);
+            assert(dcp_panel_corner_clears(y, x, r));
+            if (x > 0)
+                assert(!dcp_panel_corner_clears(y, x - 1, r));
+            if (y < r && x < r) {
+                double ux = (double)(r - x) / (double)r;
+                double uy = (double)(r - y) / (double)r;
+                for (size_t ei = 0; ei < sizeof(test_exps) / sizeof(test_exps[0]); ei++) {
+                    double px = 1.0, py = 1.0;
+                    for (u32 k = 0; k < test_exps[ei]; k++) {
+                        px *= ux;
+                        py *= uy;
+                    }
+                    assert(px + py <= 1.0 + 1e-12);
+                }
+            }
+        }
+    }
+
+    /* Derived top/bottom safe-area insets and top-bar rectangles. */
+    struct dcp_panel_safe_bands b;
+
+    /* K114s full-panel (62x4 corners, 96-px pill band). */
+    dcp_panel_compute_safe_bands(&g_k114, &k114, 96, 0, &b);
+    assert(b.top_left_inset == 62 && b.top_right_inset == 62);
+    assert(b.bottom_left_inset == 62 && b.bottom_right_inset == 62);
+    assert(b.top_left.x == 62 && b.top_left.y == 0 &&
+           b.top_left.width == 1391 && b.top_left.height == 96);
+    assert(b.top_right.x == 1571 && b.top_right.y == 0 &&
+           b.top_right.width == 1391 && b.top_right.height == 96);
+
+    /* K114s notch-hidden (scanout_y = 96): top clear, bottom still 62. */
+    dcp_panel_compute_safe_bands(&g_k114, &k114, 96, 96, &b);
+    assert(b.top_left_inset == 0 && b.top_right_inset == 0);
+    assert(b.bottom_left_inset == 62 && b.bottom_right_inset == 62);
+    assert(b.top_left.width == 0 && b.top_right.width == 0);
+
+    /* J713 Air 13 full-panel (34 top corners, 9-px concave notch joins). */
+    dcp_panel_compute_safe_bands(&g_air13, &air13, 64, 0, &b);
+    assert(b.top_left_inset == 34 && b.top_right_inset == 34);
+    assert(b.bottom_left_inset == 0 && b.bottom_right_inset == 0);
+    assert(b.top_left.x == 34 && b.top_left.y == 0 &&
+           b.top_left.width == 1082 && b.top_left.height == 64);
+    assert(b.top_right.x == 1444 && b.top_right.y == 0 &&
+           b.top_right.width == 1082 && b.top_right.height == 64);
+
+    /* J713 notch-hidden (scanout_y = 64): all zero. */
+    dcp_panel_compute_safe_bands(&g_air13, &air13, 64, 64, &b);
+    assert(b.top_left_inset == 0 && b.top_right_inset == 0 &&
+           b.bottom_left_inset == 0 && b.bottom_right_inset == 0 &&
+           b.top_left.width == 0 && b.top_right.width == 0);
+
+    /* J616s MBP 16 full-panel (39 top corners, 10-px concave notch joins). */
+    dcp_panel_compute_safe_bands(&g_mbp16, &mbp16, 74, 0, &b);
+    assert(b.top_left_inset == 39 && b.top_right_inset == 39);
+    assert(b.top_left.x == 39 && b.top_left.width == 1495 && b.top_left.height == 74);
+    assert(b.top_right.x == 1922 && b.top_right.width == 1495 && b.top_right.height == 74);
+
+    /* Neo J700 (no cutout, 34-px top corners): single continuous top strip. */
+    dcp_panel_compute_safe_bands(&g_neo, &none, 0, 0, &b);
+    assert(b.top_left_inset == 34 && b.top_right_inset == 34);
+    assert(b.bottom_left_inset == 0 && b.bottom_right_inset == 0);
+    assert(b.top_left.x == 34 && b.top_left.y == 0 &&
+           b.top_left.width == 2340 && b.top_left.height == 34);
+    assert(b.top_right.width == 0 && b.top_right.height == 0);
+
+    /* Asymmetric corners + partial scanout_y inside top corners. */
+    dcp_panel_compute_safe_bands(&g_asym, &none, 0, 10, &b);
+    assert(b.top_left_inset == dcp_panel_corner_x_inset(40, 10));
+    assert(b.top_right_inset == dcp_panel_corner_x_inset(30, 10));
+    assert(b.bottom_left_inset == 20 && b.bottom_right_inset == 10);
+    assert(b.top_left.x == b.top_left_inset && b.top_left.y == 10 &&
+           b.top_left.width == 2408 - b.top_left_inset - b.top_right_inset &&
+           b.top_left.height == 30);
+    assert(b.top_right.width == 0);
+
+    /* Sharp rectangular display (M1 Air / iMac): all insets & bands zero. */
+    dcp_panel_compute_safe_bands(&g_flat, &none, 0, 0, &b);
+    assert(b.top_left_inset == 0 && b.top_right_inset == 0 &&
+           b.bottom_left_inset == 0 && b.bottom_right_inset == 0 &&
+           b.top_left.width == 0 && b.top_right.width == 0);
+
+    puts("PASS: full panel geometry validation (per-corner radii, exponent, notch joins, pill, safe bands, PPI)");
+    return 0;
+}
+'''
 
 
 def notch(root):
@@ -412,7 +1019,7 @@ typedef uint32_t u32;
 #define min(a, b) ((a) < (b) ? (a) : (b))
 enum { DCP_FIRMWARE_V_14_7, DCP_FIRMWARE_V_26_6, DCP_FIRMWARE_V_27_0,
        DCP_FIRMWARE_H17P, DCP_FIRMWARE_V_13_5 };
-struct apple_dcp { int fw_compat; u32 notch_rows, notch_panel_rows; bool notch_owned; };
+struct apple_dcp { int fw_compat; u32 notch_rows, notch_panel_rows; bool notch_owned; bool m4; };
 struct drm_crtc { struct apple_dcp *dcp; bool ext; };
 struct drm_file { int unused; };
 struct work_struct { int scheduled; };
@@ -437,6 +1044,7 @@ static struct apple_dcp *platform_get_drvdata(struct apple_dcp *d) { return d; }
 static bool dcp_notch_dynamic(const struct apple_dcp *dcp)
 { return dcp->fw_compat != DCP_FIRMWARE_V_14_7 && dcp->fw_compat != DCP_FIRMWARE_V_26_6; }
 static bool drm_dev_is_unplugged(struct drm_device *d) { return d->unplugged; }
+static bool iomfb_is_m4(const struct apple_dcp *dcp) { return dcp->m4; }
 static int kicks;
 static void schedule_work(struct work_struct *w) { w->scheduled++; kicks++; }
 static int probes;
@@ -509,6 +1117,17 @@ int main(void)
     assert(first_probe(1864) == 1864 && !apple.notch_console_stale);
     apple_drm_master_drop(&apple.drm, &file);
     assert(kicks == 1 && probes == 5);
+
+    /* M4 (26.6.2) internal panels get an ARGB console surface; others keep XRGB. */
+    {
+        struct drm_fb_helper h = { &apple.drm };
+        struct drm_fb_helper_surface_size s = { 2880, 1800, 2880, 1800, 32, 24 };
+
+        assert(!apple_drm_fbdev_probe(&h, &s) && s.surface_depth == 24);
+        panel.fw_compat = DCP_FIRMWARE_V_26_6; panel.m4 = true;
+        s.surface_depth = 24;
+        assert(!apple_drm_fbdev_probe(&h, &s) && s.surface_bpp == 32 && s.surface_depth == 32);
+    }
     puts("PASS: notch console re-probe only after a stale first probe");
     return 0;
 }
@@ -651,6 +1270,25 @@ int main(void) {
     assert(!dcp_refresh_needs_deadline(60U<<16,false,false,true));
     assert(dcp_refresh_needs_deadline(120U<<16,false,true,false));
     assert(dcp_refresh_needs_deadline(48U<<16,true,false,false));
+    /* VRR_ENABLED on a live 24-120 Hz timing moves only the minimum rate:
+     * 0x180000 follows the frames, 0x780000 holds 120 Hz; each once. */
+    struct dcp_vrr_floor floor={0};
+    u32 min=0;
+    assert(!dcp_vrr_floor_next(&floor,true,&min) && !dcp_vrr_floor_next(&floor,false,&min));
+    dcp_vrr_floor_arm(&floor,24U<<16,120U<<16,120U<<16);
+    assert(!dcp_vrr_floor_next(&floor,true,&min) && !min);
+    assert(dcp_vrr_floor_next(&floor,false,&min) && min==0x780000);
+    assert(!dcp_vrr_floor_next(&floor,false,&min));
+    assert(dcp_vrr_floor_next(&floor,true,&min) && min==0x180000);
+    assert(!dcp_vrr_floor_next(&floor,true,&min));
+    /* Fixed refresh never asks for more than the timing's maximum. */
+    dcp_vrr_floor_arm(&floor,48U<<16,(280U<<16)+66,281U<<16);
+    assert(dcp_vrr_floor_next(&floor,false,&min) && min==(280U<<16)+66);
+    dcp_vrr_floor_arm(&floor,24U<<16,0,120U<<16);
+    assert(dcp_vrr_floor_next(&floor,false,&min) && min==120U<<16);
+    /* A mode set that did not arm adaptive sync this way leaves it alone. */
+    floor.on=0;
+    assert(!dcp_vrr_floor_next(&floor,true,&min) && !dcp_vrr_floor_next(&floor,false,&min));
     /* Firmware 27 ProMotion panel: fixed 120 Hz timing reported as 24-120. */
     lo=hi=0;
     assert(dcp_refresh_swap_paced(120U<<16,false,true,&lo,&hi));
@@ -722,7 +1360,10 @@ def watchdog(root):
     internal=(root/'drivers/gpu/drm/apple/dcp-internal.h').read_text()
     helpers='\n'.join(block(internal, marker) for marker in (
         'static inline bool dcp_desktop_swap_watched(',
-        'static inline void dcp_takeover_adopt_proven('))
+        'static inline void dcp_takeover_adopt_proven(',
+        'static inline bool dcp_fw_vrr_live(',
+        'static inline bool dcp_vrr_live(',
+        'static inline bool dcp_vrr_live_armed('))
     definitions='\n'.join(line for line in source.splitlines()
                           if line.startswith('#define DCP_SWAP_WATCHDOG_'))
     return r'''
@@ -731,12 +1372,17 @@ def watchdog(root):
 #include <stdint.h>
 #include <stddef.h>
 typedef uint32_t u32;
+typedef uint64_t u64;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define xchg(p,v) __atomic_exchange_n((p),(v),__ATOMIC_SEQ_CST)
 #define VISIBLE_IF_KUNIT
+#define DCP_FIRMWARE_V_13_5 2
 #define DCP_FIRMWARE_V_26_6_DESKTOP 5
+#define DCP_FIRMWARE_V_27_0 6
 #define dev_warn(...) ((void)0)
+#define dev_info(...) ((void)0)
+#define dev_dbg(...) ((void)0)
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
 #define to_delayed_work(p) container_of(p,struct delayed_work,work)
 #define msecs_to_jiffies(n) (n)
@@ -746,17 +1392,21 @@ static unsigned long jiffies;
 struct work_struct {unsigned unused;};
 struct delayed_work {struct work_struct work;};
 struct apple_dcp {
-    int fw_compat;bool vrr_enabled,typec,panel;
-    struct {u32 present_id;bool present_pending,vrr_failed,takeover_adopted,mode_live;} *desktop;
+    int fw_compat;bool vrr_enabled,vrr_failed,fw27_vrr_live,typec,panel,main_display;
+    struct {u32 present_id;bool present_pending,takeover_adopted,mode_live;} *desktop;
     struct {bool valid;} mode_state;
     struct delayed_work swap_watchdog_wq;
     unsigned long swap_watchdog_deadline;
     unsigned swap_watchdog_retrains;
     void *crtc,*connector,*dev;
+    int hpd_mutex;u64 typec_unplugs;
 };
-static unsigned scheduled,cancelled,vblanks,hotplugs,unarmed,rejected;
+static unsigned scheduled,cancelled,vblanks,hotplugs,unarmed,rejected,ind_aborts;
 static bool allow_retire=true;
-static bool iomfb_retire_dropped_present_h17p(struct apple_dcp *d) {return allow_retire;}
+static void dcp_indicator_swap_abort(struct apple_dcp *d) {(void)d;ind_aborts++;}
+static bool iomfb_retire_dropped_present_h17p(struct apple_dcp *d,u64 *attachment) {*attachment=d->typec_unplugs;return allow_retire;}
+/* The watchdog's retrain runs under hpd_mutex; one thread here. */
+#define guard(kind) (void)
 static void dcp_unarm_retained_framebuffers(struct apple_dcp *d,u32 id)
 {assert(id==d->desktop->present_id);unarmed++;}
 static void dcp_backlight_desktop_finish(struct apple_dcp *d,u32 id,bool reply,bool accepted)
@@ -784,8 +1434,8 @@ int main(void) {
     /* Expiry owns this dropped swap, retains its buffers and triggers reset. */
     state.present_id=43;state.present_pending=true;
     dcp_swap_watchdog(&d.swap_watchdog_wq.work);
-    assert(state.vrr_failed && !d.vrr_enabled && !state.present_pending);
-    assert(!d.mode_state.valid && hotplugs==1 && vblanks==1 && unarmed==1 && rejected==1);
+    assert(d.vrr_failed && !d.vrr_enabled && !state.present_pending);
+    assert(!d.mode_state.valid && hotplugs==1 && vblanks==1 && unarmed==1 && rejected==1 && ind_aborts);
     assert(!dcp_desktop_present_complete(&d,43));
     /* A late completion cannot finish the new fixed-refresh present. */
     state.present_id=44;state.present_pending=true;
@@ -816,6 +1466,21 @@ int main(void) {
     d.fw_compat=1;d.typec=false;d.vrr_enabled=false;state.takeover_adopted=false;
     before=scheduled;dcp_swap_watchdog_arm(&d);assert(scheduled==before);
     d.panel=false;dcp_swap_watchdog_arm(&d);assert(scheduled==before+1);
+    /* The firmware 13.5 panel takes VRR_ENABLED live: its swaps are
+     * watched while adaptive sync is armed, and one that does not complete
+     * restores fixed refresh until the next boot. */
+    d.fw_compat=DCP_FIRMWARE_V_13_5;d.panel=true;d.main_display=true;d.typec=false;
+    d.vrr_enabled=false;d.vrr_failed=false;d.mode_state.valid=true;d.swap_watchdog_retrains=0;
+    before=scheduled;dcp_swap_watchdog_arm(&d);assert(scheduled==before);
+    d.vrr_enabled=true;dcp_swap_watchdog_arm(&d);assert(scheduled==before+1);
+    hp=hotplugs;dcp_swap_watchdog(&d.swap_watchdog_wq.work);
+    assert(d.vrr_failed && !d.vrr_enabled && !d.mode_state.valid && hotplugs==hp+1);
+    before=scheduled;dcp_swap_watchdog_arm(&d);assert(scheduled==before);
+    /* Firmware 12.3 and a pipe that is not the main display stay unwatched. */
+    d.vrr_failed=false;d.vrr_enabled=true;d.fw_compat=1;
+    dcp_swap_watchdog_arm(&d);assert(scheduled==before);
+    d.fw_compat=DCP_FIRMWARE_V_13_5;d.main_display=false;
+    dcp_swap_watchdog_arm(&d);assert(scheduled==before);
     return 0;
 }
 '''
@@ -878,6 +1543,62 @@ int main(void) {
 '''
 
 
+def hdmi_colors(root):
+    """Run mixed valid and partial BT.2020 catalogues through the wire parser."""
+    fixture = rate.parser_fixture(root)
+    color = fixture['color']
+    timing = fixture['timing']
+    sdr = color(1, 1, 8, 0, 10)
+    pq = color(2, 5, 10, 2, 7, encoding=3, dynamic=1)
+    rgb = color(3, 8, 10, 2, 9)
+    malformed = dict(rgb, Depth=13)
+    partial = dict(sdr, ID=4, Depth=12)
+    del partial['Colorimetry']
+
+    def fast(colors, unsafe=(), dsc=()):
+        return dict(timing(10, 3840, 2160, 120, False, 100), ColorModes=colors,
+                    UnsafeColorElementIDs=list(unsafe), DSCRequiredColorElementIDs=list(dsc))
+
+    catalog = [
+        fast([sdr, pq, malformed]),
+        fast([malformed, sdr, pq]),
+        fast([sdr, partial, rgb], unsafe=(1, 3, 4)),
+        fast([sdr, partial, pq], unsafe=(1, 2)),
+        fast([sdr, rgb, pq], dsc=(3,)),
+        fast([sdr, dict(pq, DownstreamFormat={'PixelEncoding': 1})]),
+    ]
+    raw = bytearray(struct.pack('<I', 0xd3))
+    fixture['wire'](catalog, raw)
+    fixture['epoch'] = block(fixture['epoch'], 'struct dcp_metadata_ticket {') + ';\n'
+    parser = ''.join(fixture[k] for k in ('prefix', 'metadata', 'epoch', 'header',
+                                          'edid_header', 'parser'))
+    return parser + 'static const u8 catalog[] = {' + ','.join(map(str, raw)) + r"""};
+int main(void)
+{
+    for (int dsc = 0; dsc <= 1; dsc++) {
+        struct dcp_parse_ctx ctx;
+        unsigned int count;
+        assert(!parse(catalog, sizeof(catalog), &ctx));
+        ctx.pq_dsc = dsc;
+        struct dcp_display_mode *m = enumerate_modes(&ctx, &count, 600, 330, 0, false, false);
+        assert(!IS_ERR(m) && count == 6);
+        assert(drm_mode_vrefresh(&m[0].mode) == 120);
+        for (int i = 0; i < 2; i++) {
+            assert(m[i].nr_colors == 2);
+            assert(m[i].pq.score == 5 && m[i].pq.id == 2);
+        }
+        /* A partial entry cannot raise the wire budget or prove safe SDR. */
+        assert(m[2].sdr_unsafe_max_bpp == 24 && m[2].pq.score < 0);
+        assert(!m[3].sdr_usable && m[3].sdr_unsafe && m[3].pq.score < 0);
+        assert(m[4].pq.id == (dsc ? 3 : 2) && m[4].pq_dsc == dsc);
+        assert(m[5].pq.id == 2 && m[5].pq.format == DCP_COLOR_FORMAT_YCBCR420);
+        free(m);
+    }
+    return 0;
+}
+"""
+
+
 def hdr_metadata(root):
     """HDR10 metadata wire encoding and caching over the AV service (legacy and AFKv2)."""
     apple = root / 'drivers/gpu/drm/apple'
@@ -895,7 +1616,7 @@ def hdr_metadata(root):
         return raw + b'\0' * (-len(raw) % 4)
 
     body = struct.pack('<12H', 35400, 14600, 8500, 39850, 6550, 2300,
-                       15635, 16450, 1000, 50, 1000, 400)
+                       15635, 16450, 4000, 50, 1000, 400)
     obj = struct.pack('<I', 0xd3) + tag(1, 1, 2)
     obj += tag(0, 8, 5) + pad(b'Type\0')
     obj += tag(0, 9, 13) + pad(b'CEA-861:Type1')
@@ -1101,7 +1822,7 @@ int main(void)
         .eotf = 2, .metadata_type = 0,
         .display_primaries = { { 35400, 14600 }, { 8500, 39850 }, { 6550, 2300 } },
         .white_point = { 15635, 16450 },
-        .max_display_mastering_luminance = 1000, .min_display_mastering_luminance = 50,
+        .max_display_mastering_luminance = 4000, .min_display_mastering_luminance = 50,
         .max_cll = 1000, .max_fall = 400 } };
     u8 data[DCP_HDR_DATA_SIZE], msg[DCP_HDR_MSG_SIZE], reply[DCP_HDR_MSG_SIZE] = {0};
 
@@ -1449,6 +2170,41 @@ int main(void)
     assert(dcp_select_color_mode(&pq_only, &req, &out) == -EINVAL);
     req.allow_hdr = true;
     assert(dcp_select_color_mode(&pq_only, &req, &out) == -EINVAL);
+
+    /* Clockless T6050 external engine (no_dsc): default/12-bpc PQ falls through
+     * to uncompressed PQ when cached mode->pq needs DSC, and modeset fallback
+     * never picks a DSC-required PQ or SDR element. */
+    struct dcp_display_mode nodsc_pq = {
+        .color_mode_id = 88, .color_mode_dsc = true, .sdr_usable = true,
+        .sdr_rgb = { .score = 100, .id = 88, .eotf = DCP_EOTF_SDR_GAMMA,
+                     .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB,
+                     .range = DCP_COLOR_YCBCR_RANGE_FULL, .depth = 10 },
+        .sdr_444 = { .score = -1 }, .sdr = { .score = -1 }, .best = { .score = -1 },
+        .pq = { .score = 100, .id = 113, .eotf = DCP_EOTF_ST_2084,
+                .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_BT2020_RGB,
+                .range = DCP_COLOR_YCBCR_RANGE_FULL, .depth = 10 },
+        .pq_dsc = true,
+    };
+    add_entry(&nodsc_pq, 88, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_SRGB, DCP_COLOR_YCBCR_RANGE_FULL, 10, DCP_COLOR_FLAG_DSC);
+    add_entry(&nodsc_pq, 83, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_SRGB, DCP_COLOR_YCBCR_RANGE_FULL, 8, 0);
+    add_entry(&nodsc_pq, 113, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_BT2020_RGB, DCP_COLOR_YCBCR_RANGE_FULL, 10, DCP_COLOR_FLAG_DSC);
+    add_entry(&nodsc_pq, 105, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR422, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 10, 0);
+    req = (struct dcp_color_request){ .eotf = HDMI_EOTF_SMPTE_ST2084,
+        .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB, .max_bpc = 12,
+        .allow_hdr = true, .allow_dsc = true, .no_dsc = true };
+    assert(!dcp_select_color_mode(&nodsc_pq, &req, &out) && out.id == 105);
+    req.max_bpc = 0;
+    assert(!dcp_select_color_mode(&nodsc_pq, &req, &out) && out.id == 105);
+    nodsc_pq.colors[3].flags |= DCP_COLOR_FLAG_DSC;
+    assert(dcp_select_color_mode(&nodsc_pq, &req, &out) == -EINVAL);
+    const struct dcp_color_mode *resolved = NULL;
+    assert(dcp_resolve_modeset_color(&nodsc_pq, &req, true, &out, &resolved) == 0);
+    assert(resolved && resolved->id == 83 && nodsc_pq.color_mode_id == 83);
+    nodsc_pq.color_mode_id = 88;
+    nodsc_pq.colors[1].flags |= DCP_COLOR_FLAG_DSC;
+    assert(dcp_select_color_mode(&nodsc_pq, &req, &out) == -EINVAL);
+    assert(dcp_resolve_modeset_color(&nodsc_pq, &req, true, &out, &resolved) == -EINVAL);
+    assert(resolved == NULL);
 
     puts("PASS: colour mode selection across RGB/YCbCr 444/422/420, 8/10/12 bpc, Full/Limited, wide gamut, PQ/HLG, and -EINVAL rejection");
     return 0;

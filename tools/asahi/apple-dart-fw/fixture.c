@@ -19,6 +19,8 @@ typedef uint8_t u8;typedef uint32_t u32;typedef uint64_t u64;typedef uint64_t ph
 #define GFP_KERNEL 0
 #define MEMREMAP_WB 0
 #define READ_ONCE(x) (x)
+/* Kernel options, all off on the host: KUnit-only hooks drop out. */
+#define IS_ENABLED(option) 0
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define dma_wmb() ((void)0)
 #define IS_ALIGNED(x,a) (((x)&((a)-1))==0)
@@ -30,7 +32,7 @@ typedef uint8_t u8;typedef uint32_t u32;typedef uint64_t u64;typedef uint64_t ph
 #define IS_ERR(x) ((uintptr_t)(x)>=(uintptr_t)-4095)
 #define PTR_ERR(x) ((intptr_t)(x))
 struct apple_dart_stream_map;struct iommu_domain;
-struct apple_dart_hw {int fmt;unsigned tcr_4level,ttbr_count;int(*invalidate_tlb)(struct apple_dart_stream_map*);};
+struct apple_dart_hw {int fmt;unsigned tcr_4level,ttbr_count;bool gen3;int(*invalidate_tlb)(struct apple_dart_stream_map*);};
 #define DART_MAX_TTBR 4
 #define DART_MAX_ROOT_ENTRIES 2048
 #define U64_MAX UINT64_MAX
@@ -63,8 +65,15 @@ struct apple_dart {
 	u64 *locked_ttbr[2][4], *locked_owned[2][4];
 	struct apple_dart_fw_root *locked_fw[2][4];
 	struct apple_dart_fw_tree *locked_fw_tree[2];
+	phys_addr_t locked_phys[2][4];
+	struct io_pgtable_cfg *locked_cfg[2];
 	bool display_dark, display_tlb_stale;
 	DECLARE_BITMAP(display_tcr_four, 64);
+	/* The TCR format a locked root was adopted with (apple_dart_cached_tcr_4level()). */
+	DECLARE_BITMAP(locked_tcr_valid, 64);
+	DECLARE_BITMAP(locked_tcr_four, 64);
+	bool display_tcr_cached, commands_gated, pmp_wake_gated, host_off, display_unpowered;
+	void *regs;
 	int lock, locked_retire_err[2];
 	/* A J713 sleep's, never set here. */
 	void *sleep_record;
@@ -72,6 +81,8 @@ struct apple_dart {
 	/* A J714s display sleep's and its firmware 27 provider's, never set here. */
 	struct device *m5_sleep_owner;
 	bool v27_provider, v27_lost, isp_host;
+	bool retained_mtp_translated;
+	bool retained_mtp_narrowed;
 };
 struct apple_dart_stream_map {struct apple_dart*dart;unsigned long sidmap[1];};
 struct apple_dart_atomic_stream_map {struct apple_dart*dart;unsigned long sidmap[1];};
@@ -82,6 +93,8 @@ struct apple_dart_master_cfg {struct apple_dart_stream_map stream_maps[2];};
 #define DART_T8110_TLB_CMD_OP_FLUSH_SID 1
 static int commands,command_error;static u64 command_start[8],command_end[8];
 static int apple_dart_t8110_hw_tlb_command_range(struct apple_dart_stream_map*m,int op,bool range,u64 lo,u64 hi){assert(op==1&&range&&commands<8);command_start[commands]=lo;command_end[commands++]=hi;return command_error;}
+static int gen3_commands;static u64 gen3_start[8],gen3_end[8];
+static int apple_dart_gen3_hw_tlb_command_range(struct apple_dart_stream_map*m,bool range,u64 lo,u64 hi){(void)m;assert(range&&gen3_commands<8&&lo<(1ULL<<42)&&hi<(1ULL<<42));gen3_start[gen3_commands]=lo;gen3_end[gen3_commands++]=hi;return command_error;}
 struct list_head {int count;};
 struct iommu_resv_region {u64 start,length,dva;int prot,type;struct list_head list;};
 struct device_node {int count;u32 value;};
@@ -124,11 +137,19 @@ static u64 compare(u64*p,u64 old,u64 next){u64 before=*p;if(before==old)*p=next;
 static int pm_gets,pm_puts,errors_logged,pgtable_frees,warnings_logged;
 static int pm_runtime_resume_and_get(struct device*d){pm_gets++;return 0;}
 static void pm_runtime_put(struct device*d){pm_puts++;}
+static int pm_runtime_get_if_active(struct device *d)
+{
+	(void)d;
+	pm_gets++;
+	return 1;
+}
 #define dev_err_ratelimited(d,...) (errors_logged++,fprintf(stderr,__VA_ARGS__))
 #define dev_warn(d,...) (warnings_logged++,fprintf(stderr,__VA_ARGS__))
 static void free_io_pgtable_ops(void*ops){assert(ops);pgtable_frees++;}
 /* No borrowed display roots here; the DCP paths are covered elsewhere. */
 static bool apple_dart_has_borrowed(struct apple_dart*d){return false;}
+/* No hibernation restore is pending in these controls. */
+static bool apple_dart_restore_deferred(struct apple_dart*d){return false;}
 static int apple_dart_dcp_invalidate_tlb_gated(struct apple_dart_stream_map*m){abort();}
 /* No J713 sleep owns these DARTs: releasing their state is always allowed. */
 static void apple_dart_sleep_release_failed(void)
@@ -163,6 +184,8 @@ static void apple_dart_v27_client_remove(struct apple_dart_stream_map *map)
 		abort();
 }
 #define dev_info(d,...) ((void)0)
+static int gen3_invalidates;
+static int gen3_stub_invalidate_tlb(struct apple_dart_stream_map*m){(void)m;gen3_invalidates++;return 0;}
 /* PRODUCTION */
 #define IOMMU_RESV_DIRECT 1
 #define IOMMU_RESV_DIRECT_RELAXABLE 2
@@ -296,6 +319,13 @@ int main(int argc,char**argv){
   else if(!strcmp(c,"reserve-teardown")){assert(head.count==2&&regions[1].start==(1ULL<<40)+(5ULL<<25)&&!retired_table&&!release_on_alloc);}
   else {assert(head.count==1&&regions[0].start==(1ULL<<40)&&regions[0].length==(1ULL<<25)&&regions[0].type==IOMMU_RESV_RESERVED);}
  }
+ else if(!strcmp(c,"invalidate-gen3")){
+  root[0]=0x1401;d.locked_window[0]=1ULL<<40;d.version=0x0300;d.fw_handoff=0;d.fw_mirror=1;hw.gen3=true;
+  u64 base=1ULL<<40,span=1ULL<<25;
+  struct apple_dart_stream_map stream={.dart=&d,.sidmap={1}};
+  assert(apple_dart_fw_invalidate(&stream,base,base+2*span-1)==0);
+  assert(commands==0&&gen3_commands==1&&gen3_start[0]==base+span&&gen3_end[0]==base+2*span-1);
+ }
  else if(!strncmp(c,"invalidate-",11)){
   root[0]=0x1401;d.locked_window[0]=1ULL<<40;
   bool four=!strcmp(c,"invalidate-four");d.tcr=four;u64 span=four?1ULL<<36:1ULL<<25;
@@ -305,6 +335,19 @@ int main(int argc,char**argv){
   if(!strcmp(c,"invalidate-error"))command_error=-ETIMEDOUT;
   assert(apple_dart_fw_invalidate(&stream,base,base+2*span-1)==(command_error?-ETIMEDOUT:0));
   assert(commands==1&&command_start[0]==base+span&&command_end[0]==base+2*span-1);
+ }
+ else if(!strcmp(c,"retire-gen3")){
+  /* Retiring a locked Gen3 fw_mirror root dispatches via Gen3 range TLBI
+   * skipping firmware-owned slots and never writes T8110 TLB_CMD. */
+  struct apple_dart_fw_root*fw2048=calloc(1,sizeof(*fw2048));assert(fw2048);
+  fw2048->entry=calloc(2048,sizeof(u64));fw2048->accepted=calloc(2048,sizeof(u64));fw2048->leaf=calloc(2048,sizeof(u64*));
+  assert(fw2048->entry&&fw2048->accepted&&fw2048->leaf);
+  fw2048->entry[0]=0x1401;fw2048->leaf[0]=firmware_leaf;d.locked_fw[0][0]=fw2048;
+  root[0]=0x1401;root[1]=shadow[1]=0x801;d.locked_window[0]=1ULL<<40;d.version=0x0300;d.fw_handoff=0;d.fw_mirror=1;hw.gen3=true;hw.invalidate_tlb=gen3_stub_invalidate_tlb;
+  struct apple_dart_stream_map stream={.dart=&d,.sidmap={1}};
+  assert(apple_dart_hw_unmap_locked_ttbr(&stream,0)==0);
+  assert(!d.locked_ttbr[0][0]&&root[0]==0x1401&&!root[1]&&!shadow[1]);
+  assert(commands==0&&gen3_invalidates==0&&gen3_commands==1&&gen3_start[0]==(1ULL<<40)+(1ULL<<25)&&gen3_end[0]==(1ULL<<40)+(1ULL<<36)-1);
  }
  else if(!strncmp(c,"retire-",7)){
   /* A TLB timeout while retiring a root keeps the domain's page tables,
@@ -340,13 +383,14 @@ int main(int argc,char**argv){
   assert(d.locked_retire_err[0]==(timeout?-ETIMEDOUT:0));
   assert(pgtable_frees==!timeout&&errors_logged==timeout&&warnings_logged==timeout);
  }
- else if(!strcmp(c,"mirror")){assert(!apple_dart_publish_root(&d,live,owned,ours,&fw,2));assert(live[0]==0x1401&&owned[0]==0);}
- else if(!strcmp(c,"changed-leaf")){assert(!apple_dart_publish_root(&d,live,owned,ours,&fw,2));firmware_leaf[0]=leaf(0xc000);assert(apple_dart_publish_root(&d,live,owned,ours,&fw,2)==-EBUSY);}
- else if(!strcmp(c,"wrong-permission")){firmware_leaf[0]|=4;assert(apple_dart_publish_root(&d,live,owned,ours,&fw,2)==-EBUSY);}
- else if(!strcmp(c,"wrong-physical")){firmware_leaf[0]=leaf(0xc000);assert(apple_dart_publish_root(&d,live,owned,ours,&fw,2)==-EBUSY);}
- else if(!strcmp(c,"malformed-leaf")){firmware_leaf[0]|=BIT_ULL(60);assert(apple_dart_publish_root(&d,live,owned,ours,&fw,2)==-EBUSY);}
- else if(!strcmp(c,"vacant")){ours[0]=0;ours[1]=0x801;assert(!apple_dart_publish_root(&d,live,owned,ours,&fw,2));assert(live[0]==0x1401&&live[1]==0x801&&owned[1]==0x801);}
- else if(!strcmp(c,"changed-owner")){live[0]=0x1801;assert(apple_dart_publish_root(&d,live,owned,ours,&fw,2)==-EBUSY);assert(!owned[0]);}
+ else if(!strcmp(c,"mirror")){assert(!apple_dart_publish_root(&d,live,owned,ours,&fw,2,false));assert(live[0]==0x1401&&owned[0]==0);}
+ else if(!strcmp(c,"changed-leaf")){assert(!apple_dart_publish_root(&d,live,owned,ours,&fw,2,false));firmware_leaf[0]=leaf(0xc000);assert(apple_dart_publish_root(&d,live,owned,ours,&fw,2,false)==-EBUSY);}
+ else if(!strcmp(c,"wrong-permission")){firmware_leaf[0]|=4;assert(apple_dart_publish_root(&d,live,owned,ours,&fw,2,false)==-EBUSY);}
+ else if(!strcmp(c,"wrong-physical")){firmware_leaf[0]=leaf(0xc000);assert(apple_dart_publish_root(&d,live,owned,ours,&fw,2,false)==-EBUSY);}
+ else if(!strcmp(c,"malformed-leaf")){firmware_leaf[0]|=BIT_ULL(60);assert(apple_dart_publish_root(&d,live,owned,ours,&fw,2,false)==-EBUSY);}
+ else if(!strcmp(c,"vacant")){ours[0]=0;ours[1]=0x801;assert(!apple_dart_publish_root(&d,live,owned,ours,&fw,2,false));assert(live[0]==0x1401&&live[1]==0x801&&owned[1]==0x801);}
+ else if(!strcmp(c,"changed-owner")){live[0]=0x1801;assert(apple_dart_publish_root(&d,live,owned,ours,&fw,2,false)==-EBUSY);assert(!owned[0]);}
+ else if(!strcmp(c,"adopt-foreign")){live[0]=0x1801;assert(!apple_dart_publish_root(&d,live,owned,ours,&fw,2,true));assert(live[0]==ours[0]&&owned[0]==ours[0]);}
  else if(!strcmp(c,"retire")){owned[1]=0x801;live[1]=0xc01;apple_dart_retire_root(live,owned,2);assert(live[0]==0x1401&&live[1]==0xc01&&!owned[1]);}
  else if(!strcmp(c,"subtree-free-partial")){
   /* A failed allocation leaves any of the four arrays missing: freeing must not touch them. */

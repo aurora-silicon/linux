@@ -3267,6 +3267,9 @@ static int gup_fast_fallback(unsigned long start, unsigned long nr_pages,
 				       FOLL_PCI_P2PDMA | FOLL_HONOR_NUMA_FAULT)))
 		return -EINVAL;
 
+	if (unlikely(!nr_pages))
+		return 0;
+
 	if (gup_flags & FOLL_PIN)
 		mm_set_has_pinned_flag(current->mm);
 
@@ -3274,8 +3277,8 @@ static int gup_fast_fallback(unsigned long start, unsigned long nr_pages,
 		might_lock_read(&current->mm->mmap_lock);
 
 	start = untagged_addr(start) & PAGE_MASK;
-	len = nr_pages << PAGE_SHIFT;
-	if (check_add_overflow(start, len, &end))
+	if (check_shl_overflow(nr_pages, PAGE_SHIFT, &len) ||
+	    check_add_overflow(start, len, &end))
 		return -EOVERFLOW;
 	if (end > TASK_SIZE_MAX)
 		return -EFAULT;
@@ -3468,6 +3471,15 @@ static int follow_subpage_fragment(struct vm_area_struct *vma, unsigned long add
 	pmd = pmd_offset_mm(mm, pud, addr);
 	if (pmd_none(*pmd))
 		return PTR_ERR_OR_ZERO(no_page_table(vma, flags, addr));
+	/* A prefault needs no fragment reference. Keep a usable block intact. */
+	if (subpage_pmd_mm(mm) && !(flags & (FOLL_GET | FOLL_PIN))) {
+		pmd_t entry = pmdp_get_lockless(pmd);
+
+		if (pmd_trans_huge(entry) && pmd_young(entry) &&
+		    pmd_access_permitted(entry, flags & FOLL_WRITE))
+			return 1;
+	}
+	split_subpage_pmd(vma, pmd, addr);
 	if (pmd_leaf(*pmd) || pmd_bad(*pmd))
 		return -EOPNOTSUPP;
 	ptep = pte_offset_map_lock(mm, pmd, addr, &ptl);

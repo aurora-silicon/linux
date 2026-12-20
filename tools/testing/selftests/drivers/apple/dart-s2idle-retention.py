@@ -61,6 +61,10 @@ typedef unsigned int gfp_t;
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
 static int errors;
 #define dev_err(dev, ...) (errors++)
+#define dev_err_ratelimited(dev, ...) dev_err(dev, __VA_ARGS__)
+static inline int fls64(u64 x) { return x ? 64 - __builtin_clzll(x) : 0; }
+#define DMA_BIT_MASK(n) (((n) == 64) ? ~0ULL : ((1ULL << (n)) - 1))
+#define check_add_overflow(a, b, d) __builtin_add_overflow(a, b, d)
 #define dev_info(dev, ...) ((void)0)
 #define MAX_DARTS_PER_DEVICE 8
 static void __set_bit(unsigned int n, unsigned long *p) { p[n / 64] |= 1UL << (n % 64); }
@@ -78,6 +82,7 @@ struct apple_dart {
     struct apple_dart_dcp *dcp, *frontend[2];
     void *dev;
     unsigned int num_streams;
+    u32 ias;
     u32 save_tcr[DART_MAX_STREAMS], save_ttbr[DART_MAX_STREAMS][DART_MAX_TTBR];
     u32 regs[0x400 / 4];
 };
@@ -86,7 +91,8 @@ static u32 apple_dart_readl(struct apple_dart *d, unsigned int o) { return d->re
 static unsigned long disabled;
 static void apple_dart_hw_disable_dma(struct apple_dart_stream_map *m) { disabled |= m->sidmap[0]; }
 
-struct iommu_domain { int unused; };
+enum { IOMMU_DOMAIN_UNMANAGED, IOMMU_DOMAIN_DMA, IOMMU_DOMAIN_DMA_FQ };
+struct iommu_domain { unsigned int type; struct { u64 aperture_start; } geometry; };
 struct io_pgtable_ops {
     int (*map_pages)(struct io_pgtable_ops *, unsigned long, phys_addr_t, size_t, size_t, int,
                      gfp_t, size_t *);
@@ -96,6 +102,7 @@ struct apple_dart_domain {
     struct io_pgtable_ops *pgtbl_ops;
     struct apple_dart_dcp *dcp;
     struct apple_dart_stream_map stream_maps[1];
+    bool retire_failed;
     u64 dma_offset, mask;
 };
 #define to_dart_domain(d) container_of(d, struct apple_dart_domain, domain)
@@ -220,6 +227,7 @@ def main():
                  'static void apple_dart_managed_quarantine(',
                  'static void apple_dart_quarantine_borrowed(',
                  'static int apple_dart_resume_retained(',
+                 'static int apple_dart_iova_to_dva(',
                  'static int apple_dart_map_pages_unguarded(',
                  'static int apple_dart_map_pages_v27(',
                  'static int apple_dart_map_pages('):

@@ -33,9 +33,9 @@ static int apple_dart_cio_init(struct apple_dart *dart, resource_size_t size, bo
 	return 0;
 }
 
-static void apple_dart_cio_unbind(void *data)
+static void apple_dart_cio_unbind(struct device *owner, void *data)
 {
-	struct apple_dart_cio *s = data;
+	struct apple_dart_cio *s = *(struct apple_dart_cio **)data;
 
 	if (READ_ONCE(s->dart->cio_active))
 		panic("Apple CIO: removing owner with unresolved DMA state");
@@ -43,35 +43,53 @@ static void apple_dart_cio_unbind(void *data)
 	module_put(THIS_MODULE);
 }
 
-int apple_dart_cio_bind(struct device *owner, struct device *provider,
-			struct apple_dart_cio **state)
+bool apple_dart_cio_is_owner(struct device *dev)
 {
-	struct apple_dart *dart;
-	struct apple_dart_cio *s;
-	int ret;
+	return devres_find(dev, apple_dart_cio_unbind, NULL, NULL) != NULL;
+}
+EXPORT_SYMBOL_GPL(apple_dart_cio_is_owner);
 
-	if (!provider || provider->driver != &apple_dart_driver.driver)
-		return -EPROBE_DEFER;
-	dart = dev_get_drvdata(provider);
-	if (!dart || !READ_ONCE(dart->iommu.ready))
-		return -EPROBE_DEFER;
-	s = dart->cio;
+static int apple_dart_cio_claim(struct device *owner, struct apple_dart *dart,
+				struct apple_dart_cio **state)
+{
+	struct apple_dart_cio *s = dart->cio;
+	struct apple_dart_cio **res;
+
 	if (!s || dart->managed_sids || dart->hw->ttbr_count != 1)
 		return -EOPNOTSUPP;
 	if (s->owner)
 		return -EBUSY;
 	if (!try_module_get(THIS_MODULE))
 		return -ENODEV;
-	s->link = device_link_add(owner, provider, DL_FLAG_AUTOREMOVE_CONSUMER);
+	res = devres_alloc(apple_dart_cio_unbind, sizeof(*res), GFP_KERNEL);
+	if (!res) {
+		module_put(THIS_MODULE);
+		return -ENOMEM;
+	}
+	s->link = device_link_add(owner, dart->dev, DL_FLAG_AUTOREMOVE_CONSUMER);
 	if (!s->link) {
+		devres_free(res);
 		module_put(THIS_MODULE);
 		return -EINVAL;
 	}
 	s->owner = owner;
-	ret = devm_add_action_or_reset(owner, apple_dart_cio_unbind, s);
-	if (!ret)
-		*state = s;
-	return ret;
+	*res = s;
+	devres_add(owner, res);
+	*state = s;
+	return 0;
+}
+
+int apple_dart_cio_bind(struct device *owner, struct device *provider,
+			struct apple_dart_cio **state)
+{
+	struct apple_dart *dart;
+
+	if (!provider || provider->driver != &apple_dart_driver.driver)
+		return -EPROBE_DEFER;
+	dart = dev_get_drvdata(provider);
+	if (!dart || !READ_ONCE(dart->iommu.ready))
+		return -EPROBE_DEFER;
+	return apple_dart_cio_claim(owner, dart, state);
 }
 EXPORT_SYMBOL_GPL(apple_dart_cio_bind);
 
@@ -152,11 +170,20 @@ static int apple_dart_cio_prepare_common(struct apple_dart_cio *s)
 	return ret;
 }
 
+/*
+ * For a system sleep its owner powers the DART down for: every deep sleep, and a suspend-to-idle
+ * whose CIO sleep a USB4 router's owner takes (with a PCIe tunnel up behind it).
+ */
 int apple_dart_cio_prepare(struct apple_dart_cio *s)
 {
-	if (!s || !s->owner || pm_suspend_target_state != PM_SUSPEND_MEM)
+	int ret;
+
+	if (!s || !s->owner || pm_suspend_target_state == PM_SUSPEND_ON)
 		return -EINVAL;
-	return apple_dart_cio_prepare_common(s);
+	ret = apple_dart_cio_prepare_common(s);
+	if (!ret)
+		WRITE_ONCE(s->dart->cio_sleep, true);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_dart_cio_prepare);
 
@@ -348,6 +375,21 @@ int apple_dart_cio_on(struct apple_dart_cio *s)
 	 */
 	if (s->dart->full_errors && s->saved.common.version == DART_CIO_VERSION_T6050)
 		apple_dart_t8110_enable_errors(s->dart);
+	/*
+	 * A display DART whose firmware left clock protection off before sleep
+	 * only needed it raised for restore; drop it back before reopening so a
+	 * release failure keeps the DART closed (matching finish()'s contract)
+	 * and later consumer power-downs of the shared PMGR domain do not fault.
+	 */
+	if (!(s->gapf_saved & APPLE_PS_PROT_SLICE_ON)) {
+		ret = apple_dart_cio_gapf(s, false);
+		if (ret) {
+			dev_err(s->dart->dev,
+				"CIO DART slice %u release failed: %d\n",
+				s->slice, ret);
+			return ret;
+		}
+	}
 	/* Updates that came after the restore's flush are flushed; requesters still wait. */
 	ret = apple_dart_cio_reopen(s);
 	if (ret) {
@@ -384,6 +426,7 @@ int apple_dart_cio_finish(struct apple_dart_cio *s)
 		ret = -EIO;
 	}
 	dart->cio_active = false;
+	WRITE_ONCE(dart->cio_sleep, false);
 	spin_unlock_irqrestore(&dart->managed_lock, flags);
 	if (ret)
 		dev_err(dart->dev, "CIO DART not restored: closed until reboot\n");
@@ -393,40 +436,30 @@ int apple_dart_cio_finish(struct apple_dart_cio *s)
 EXPORT_SYMBOL_GPL(apple_dart_cio_finish);
 
 /*
- * T6050 (J714s): the ACIO DART and the PCIe-C DART of a USB4 port go away with the port when
- * its ACIO stops: a cable removed, or a dock given up after a sleep. While bit 4 of a DART's
- * PS_PROT slice is set, the slice guards a power-state register of the DART's power domain.
- * apple_dart_cio_on() sets the bit again after every sleep that saved the DART, as macOS does
- * right after the domain's power-up, but nothing cleared it before apple_cio_stop() dropped the
- * ACIO's domain links: genpd then gated ATC's CIO and PCIe-C domains from the runtime suspend
- * of the ACIO's domain devices, with the guard on, and the CPU that wrote the PMGR took an
- * SError. macOS clears the bit once the DART's streams are disabled and its TLB flushed, then
- * gates the domain; it never gates one with the bit set. Clear it here in that order:
- * apple_dart_remove() has just reset the DART, or its port clock went with its port and its
- * requesters stopped first (its commands are gated). A slice still on is said, since the
- * domain's power-off would fault.
+ * The ACIO DART and the PCIe-C DART of a USB4 port go away with the port when its ACIO stops: a
+ * cable removed, or a dock given up after a sleep. While bit 4 of a DART's PS_PROT slice is set,
+ * the slice guards a power-state register of the DART's power domain. apple_dart_cio_on() sets
+ * the bit again after every sleep that saved the DART, as macOS does right after the domain's
+ * power-up, but nothing cleared it before apple_cio_stop() dropped the ACIO's domain links:
+ * genpd then gated ATC's CIO and PCIe-C domains from the runtime suspend of the ACIO's domain
+ * devices, with the guard on. On a T6050 (J714s) the CPU that wrote the PMGR took an SError; a
+ * T8132 (J713) hung without one. macOS clears the bit once the DART's streams are disabled and
+ * its TLB flushed, then gates the domain; it never gates one with the bit set. Clear it here in
+ * that order: apple_dart_remove() has just reset the DART, or its port clock went with its port
+ * and its requesters stopped first (its commands are gated). A slice still on is said, since the
+ * domain's power-off would not complete.
  */
-static bool apple_dart_cio_atc_port(struct apple_dart *dart)
-{
-	struct device_node *parent = dart->dev->of_node->parent;
-
-	return parent && (of_machine_is_compatible("apple,j714s") ||
-			  of_machine_is_compatible("apple,j716c")) &&
-	       (of_device_is_compatible(parent, "apple,t6050-usb4-acio") ||
-		of_node_name_prefix(parent, "pcie-tunnel-"));
-}
-
 static void apple_dart_cio_release(struct apple_dart *dart)
 {
 	struct apple_dart_cio *s = dart->cio;
 	u32 before = 0, after = 0;
 	int ret;
 
-	if (!s || !apple_dart_cio_atc_port(dart))
+	if (!s)
 		return;
 	ret = regmap_read(s->gapf, APPLE_PS_PROT_SLICE(s->slice), &before);
 	if (ret || !(before & APPLE_PS_PROT_SLICE_ON)) {
-		dev_info(dart->dev, "T6050: removed, PS_PROT slice %u %#x: nothing to clear (%d)\n",
+		dev_info(dart->dev, "CIO DART removed, PS_PROT slice %u %#x: nothing to clear (%d)\n",
 			 s->slice, before, ret);
 		return;
 	}
@@ -434,10 +467,10 @@ static void apple_dart_cio_release(struct apple_dart *dart)
 	regmap_read(s->gapf, APPLE_PS_PROT_SLICE(s->slice), &after);
 	if (ret)
 		dev_err(dart->dev,
-			"T6050: removed with PS_PROT slice %u still on (%#x -> %#x, %d): its domain's power-off will fault\n",
+			"CIO DART removed with PS_PROT slice %u still on (%#x -> %#x, %d): its domain's power-off will not complete\n",
 			s->slice, before, after, ret);
 	else
 		dev_info(dart->dev,
-			 "T6050: removed, PS_PROT slice %u %#x -> %#x before its domain goes off\n",
+			 "CIO DART removed, PS_PROT slice %u %#x -> %#x before its domain goes off\n",
 			 s->slice, before, after);
 }

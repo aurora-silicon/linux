@@ -29,7 +29,8 @@ use kernel::{
 };
 
 use super::channel::Channel;
-use super::engine::{complete, now_ns, rmb, Flight, Lap};
+use super::job::OwnerOf;
+use super::engine::{complete, ewma_update, now_ns, rmb, ticks_ns, Flight, Lap};
 use super::fw::graph::qstate;
 use super::hw::sizes;
 use super::job::{self, Completions, Job};
@@ -443,6 +444,7 @@ impl Firmware {
         };
         if result.is_ok() {
             self.stat_retire(&f);
+            self.recovery.probation = false;
         }
         self.slots.release(&mut f.claims); // after the stats read its timestamp cells
         if f.rebuild {
@@ -452,6 +454,7 @@ impl Firmware {
         if self.engine.flights.is_empty() {
             // Drained: a gap until the next publication.
             self.engine.stats.idle_from_ns = now_ns();
+            self.engine.pmp_floor.report(false);
         }
         // The next prefix starts executing about now.
         self.renew_deadlines();
@@ -479,8 +482,8 @@ impl Firmware {
             s.jobs += 1;
             s.job_cmds += p.count() as u64;
             s.job_max = s.job_max.max(p.count() as u64);
+            complete(done, &job, Ok(()));
         }
-        complete(done, &job, Ok(()));
         // The rest of a compute horizon, after the first job (fence order).
         for j2 in f.group.iter() {
             let p2 = &j2.progress;
@@ -492,9 +495,9 @@ impl Firmware {
                     s.jobs += 1;
                     s.job_cmds += p2.count() as u64;
                     s.job_max = s.job_max.max(p2.count() as u64);
+                    complete(done, j2, Ok(()));
                 }
             }
-            complete(done, j2, Ok(()));
         }
     }
 
@@ -538,7 +541,8 @@ impl Firmware {
     }
 
     /// A retired prefix: publication to retirement (including any wait behind its
-    /// predecessor), event times, internal stage times of its members.
+    /// predecessor), event times, internal stage times of its members; the mean CDM time of its
+    /// computes feeds its queue's mean compute command time (the compute share budget).
     fn stat_retire(&mut self, f: &Flight) {
         let now = now_ns();
         let d = now.wrapping_sub(f.published_ns);
@@ -557,7 +561,8 @@ impl Firmware {
         let scrub = self.slots.scrub.clone();
         let s = &mut self.engine.stats;
 
-        // Add one stage interval read from internal timestamp cells (start, end).
+        // Add one stage interval read from internal timestamp cells (start, end); false if it
+        // was not valid.
         let mut stage = |o: &super::object::FwObject,
                          off: usize,
                          sum: &mut u64,
@@ -565,17 +570,18 @@ impl Firmware {
             let (Ok(start_lo), Ok(start_hi), Ok(end_lo), Ok(end_hi)) =
                 (o.r32(off), o.r32(off + 4), o.r32(off + 8), o.r32(off + 12))
             else {
-                return;
+                return false;
             };
             let start = u64::from(start_hi) << 32 | u64::from(start_lo);
             let end = u64::from(end_hi) << 32 | u64::from(end_lo);
             if start == 0 || end < start {
-                return;
+                return false;
             }
             f.job.queue.usage.add(engine, start, end, 24_000_000);
             *sum += end - start;
             lo = lo.min(start);
             hi = hi.max(end);
+            true
         };
         for k in 0..f.renders as usize {
             let p = &scrub.passes[f.claims.pass[k] as usize];
@@ -587,9 +593,21 @@ impl Firmware {
                 crate::usage::Engine::Fragment,
             );
         }
+        // The computes' CDM ticks, and how many had a valid interval.
+        let (mut cdm, mut cdm_n) = (0u64, 0u64);
         for k in 0..(f.computes as usize).min(f.claims.slot_count as usize) {
             let c = &scrub.compute[f.claims.slot[k] as usize];
-            stage(&c.its, 0, &mut s.cdm_ticks, crate::usage::Engine::Compute);
+            cdm_n += stage(&c.its, 0, &mut cdm, crate::usage::Engine::Compute) as u64;
+        }
+        s.cdm_ticks += cdm;
+        // Mean over the valid intervals only: a missing one says nothing of the command's time.
+        if cdm_n != 0 {
+            let avg = &f.job.queue.avg_compute_ns;
+            let sample = ticks_ns(cdm / cdm_n);
+            avg.store(
+                ewma_update(avg.load(Ordering::Relaxed), sample),
+                Ordering::Relaxed,
+            );
         }
         if hi > lo {
             s.span_ticks += hi - lo;
@@ -633,9 +651,10 @@ impl Firmware {
 
         dev_info!(
             self.graph.dev.as_ref(),
-            "G15: {}: ctx={} prefixes={} n={} target={:#x} user={:#x} fw={:#x} done={} read={} write={} head={} ch={}/{} events={}/{} errors={} busy={} fault={:#x} {}ms\n",
+            "G15: {}: ctx={} owner={} prefixes={} n={} target={:#x} user={:#x} fw={:#x} done={} read={} write={} head={} ch={}/{} events={}/{} errors={} busy={} fault={:#x} {}ms\n",
             what,
             f.map_or(0, |f| f.job.slot()),
+            OwnerOf(f.map(|f| f.job.owner)),
             e.flights.len(),
             e.ordinal,
             e.target,
@@ -688,6 +707,7 @@ impl Firmware {
         let s = &self.engine.stats;
         let slots = &self.slots.stats;
         let (recoveries, hang_kills) = self.recovery_counts();
+        let r = &self.recovery;
         let us = |ns: u64| ns / 1000;
 
         for (e, name) in ["compute", "render", "mixed"].iter().enumerate() {
@@ -716,6 +736,11 @@ impl Firmware {
             f,
             "jobs {} job_cmds {} job_max {} early {} recoveries {} hang_kills {} clustered {}",
             s.jobs, s.job_cmds, s.job_max, s.early, recoveries, hang_kills, s.clustered
+        )?;
+        writeln!(
+            f,
+            "failstops {} halt_timeouts {} resume_timeouts {} drain_timeouts {} collateral {}",
+            r.failstops, r.halt_timeouts, r.resume_timeouts, r.drain_timeouts, r.collateral
         )?;
         writeln!(
             f,
@@ -781,6 +806,13 @@ impl Firmware {
             us(p.poll_ns),
             slots.flushes,
             us(slots.flush_ns)
+        )?;
+        // The compute share budget: prefixes with computes published under it and those it cut
+        // short, horizons it ended, and holds of a job of another VM behind published flights.
+        writeln!(
+            f,
+            "share: flights {} capped {} hz_budget {} hold_vm {}",
+            s.share_flights, s.share_capped, s.hz_stop[4], s.hold[3]
         )
     }
 }

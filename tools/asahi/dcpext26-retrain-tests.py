@@ -8,12 +8,12 @@ import sys
 
 root = Path(__file__).resolve().parents[2]
 s = (root / 'drivers/gpu/drm/apple/iomfb.c').read_text()
-a = s.index('static int dcp_retrain_active_crtc(')
+a = s.index('static int dcp_release_crtc(')
 b = s.index('\nvoid dcp_handle_hotplug_actions', a)
 body = s[a:b]
 if '--negative-control' in sys.argv:
     a = body.index('\t} else if (dcp_is_ext26(dcp) && crtc && crtc->state &&')
-    b = body.index('\t} else if (dcp_t6040_relinks() && crtc && crtc->state &&', a)
+    b = body.index('\t} else if (dcp_ext_relinks(dcp) && crtc && crtc->state &&', a)
     body = body[:a] + body[b:]
 
 pre = r'''
@@ -27,7 +27,9 @@ struct drm_device { int unused; };
 struct drm_modeset_acquire_ctx { int unused; };
 struct drm_crtc_state { bool active; struct mode mode; };
 struct drm_crtc { struct drm_crtc_state *state; };
-struct apple_connector { struct { struct drm_device *dev; struct { struct drm_crtc *crtc; } *state; } base; };
+enum { DRM_LINK_STATUS_GOOD, DRM_LINK_STATUS_BAD };
+struct drm_connector_state { struct drm_crtc *crtc; int link_status; };
+struct apple_connector { struct { struct drm_device *dev; struct drm_connector_state *state; } base; };
 struct apple_dcp { bool native, admitted, external_stopped; struct { bool valid; } mode_state; };
 struct drm_mode_set { struct drm_crtc *crtc; };
 static int resets, toggles, releases, transition;
@@ -46,33 +48,53 @@ static void acquire(void) {
 #define DRM_MODESET_LOCK_ALL_END(dev, ctx, ret) } while (0)
 static bool dcp_is_ext26(struct apple_dcp *d) { return d->native; }
 static bool dcp_has_mode(struct apple_dcp *d, const struct mode *m) { return d->admitted && m->id == 1; }
-static bool dcp_t6040_relinks(void) { return t604x; }
+static bool dcp_ext_relinks(struct apple_dcp *d) { return t604x; }
 static bool dcp_mode_settable(struct apple_dcp *d, const struct mode *m) { return !unlisted; }
+static const struct mode *dcp_crtc_phys_mode(const struct drm_crtc_state *cs) { return &cs->mode; }
 static bool dcp_typec_follows_crtc(struct apple_dcp *d) { return follows; }
 static bool dcp_crtc_lost_route(struct drm_crtc *c, struct apple_connector *p) { return lost; }
 static bool dcp_crtc_can_retrain(struct drm_crtc *c, struct apple_connector *p) { return true; }
 static int drm_atomic_helper_set_config(struct drm_mode_set *s, void *ctx) { releases++; return 0; }
-static int dcp_set_crtc_active(struct drm_crtc *c, void *ctx, bool on) { toggles++; c->state->active = on; return 0; }
-static int drm_atomic_helper_reset_crtc(struct drm_crtc *c, void *ctx) { resets++; return current->admitted ? 0 : -22; }
+static int dcp_set_crtc_active(struct apple_connector *p, struct drm_crtc *c,
+                               struct drm_modeset_acquire_ctx *ctx, bool on) {
+ assert(on ? p && p->base.state->crtc == c : !p);
+ if (on)
+  p->base.state->link_status = DRM_LINK_STATUS_GOOD;
+ toggles++;
+ c->state->active = on;
+ return 0;
+}
+static int dcp_external_commit_relink(struct apple_connector *p, struct drm_crtc *c,
+                                      struct drm_modeset_acquire_ctx *ctx) {
+ resets++;
+ if (!current->admitted)
+  return -EINVAL;
+ p->base.state->link_status = DRM_LINK_STATUS_GOOD;
+ return 0;
+}
 '''
 main = r'''
 int main(void) {
  (void)dcp_is_ext26; (void)dcp_has_mode;
  struct drm_crtc_state cs = {.active=true,.mode.id=1};
  struct drm_crtc crtc = {.state=&cs};
- typeof(((struct apple_connector *)0)->base.state[0]) state = {.crtc=&crtc};
+ struct drm_connector_state state = {.crtc=&crtc,.link_status=DRM_LINK_STATUS_BAD};
  struct apple_connector c = {.base.state=&state};
  struct apple_dcp d = {.native=true,.admitted=true}; current=&d;
  transition=1;
  assert(dcp_retrain_active_crtc(&c,&d,false)==0);
  assert(!resets && !toggles && !releases);
+ assert(state.link_status == DRM_LINK_STATUS_BAD);
  transition=0; d.admitted=true; /* fresh catalogue READY must still retrain */
  assert(!dcp_retrain_active_crtc(&c,&d,false) && resets==1);
+ assert(state.link_status == DRM_LINK_STATUS_BAD);
  d.mode_state.valid=true; /* prior commit already completed the work */
  assert(!dcp_retrain_active_crtc(&c,&d,false) && resets==1);
+ assert(state.link_status == DRM_LINK_STATUS_GOOD);
  d.native=false; d.mode_state.valid=false;
  assert(!dcp_retrain_active_crtc(&c,&d,false) && resets==2);
  assert(!dcp_retrain_active_crtc(&c,&d,true) && toggles==2);
+ assert(state.link_status == DRM_LINK_STATUS_BAD);
  /* A sink just woken that lists only its base modes: no reset until the full list. */
  unlisted=true;
  assert(dcp_retrain_active_crtc(&c,&d,false)==-ENOENT && resets==2 && toggles==2);

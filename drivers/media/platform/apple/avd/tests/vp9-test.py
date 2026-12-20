@@ -28,8 +28,8 @@ spec.loader.exec_module(fixture)
 pre = fixture.PRELUDE
 pre = pre.replace('typedef uint8_t u8;', 'typedef uint8_t u8; typedef uint16_t u16;')
 pre = pre.replace('#define AVD_MAX_INST 512', '#define AVD_MAX_INST 512\n#define AVD_CODEC_HEVC 0')
-pre = pre.replace('struct vb2_buffer { struct { size_t length; } planes[1]; dma_addr_t dma; };',
-                  'struct vb2_buffer { struct { size_t length; } planes[1]; dma_addr_t dma; void *cpu; size_t payload; u64 timestamp; };')
+pre = pre.replace('struct vb2_buffer { struct { size_t length; bool dbuf_mapped; } planes[1]; dma_addr_t dma;\n unsigned int memory; };',
+                  'struct vb2_buffer { struct { size_t length; bool dbuf_mapped; } planes[1]; dma_addr_t dma;\n unsigned int memory; void *cpu; size_t payload; u64 timestamp; };')
 pre = pre.replace('struct avd_comp comp; unsigned int bank;', 'struct avd_comp comp; unsigned int bank; struct { unsigned int width,height,bit_depth; } vp9;')
 pre = pre.replace('struct vb2_v4l2_buffer *dst; } bufs;', 'struct vb2_v4l2_buffer *src,*dst; } bufs;')
 pre = pre.replace('unsigned int fifo_idx, pp_total;', 'unsigned int fifo_idx, pp_total, max_frames; int ctrl_hdl; bool scratch_sized; enum avd_image_fmt scratch_fmt;')
@@ -86,18 +86,6 @@ static void v4l2_ctrl_unlock(struct v4l2_ctrl *ctrl)
  locked_ctrl = NULL;
 }
 
-static void *kmemdup(const void *source, size_t size, int flags)
-{
- void *copy;
-
- (void)flags;
- assert(locked_ctrl);
- copy = malloc(size);
- if (copy)
-  memcpy(copy, source, size);
- return copy;
-}
-
 static struct v4l2_ctrl *v4l2_ctrl_find(void *h,u32 id) {
  (void)h;frame_ctrl.p_cur.p=&params;update_ctrl.p_cur.p=&updates;
  return id==V4L2_CID_STATELESS_VP9_FRAME?&frame_ctrl:&update_ctrl;
@@ -119,6 +107,7 @@ static int avd_init_job(struct avd_ctx *ctx,int codec,size_t segments) {
 }
 static int avd_submit_job(struct avd_ctx *ctx);
 '''
+pre += fixture.ix_grid_fixture(AVD)
 pre = pre.replace('dma_addr_t comp_out, y_out, uv_out;', 'dma_addr_t comp_out, y_out, uv_out, coded_in;')
 
 
@@ -334,6 +323,15 @@ int main(int argc,char **argv) {
  assert_seg_map(&frame, new_seg->addr);
  assert(!(make_flags1(&ctx, &keep) & VP9_SEG_RESET(1)));
  avd_vp9_done(&ctx, &src, &dst[1].base.vb, VB2_BUF_STATE_DONE);
+ /* Kept feature data reaches the hardware only while segmentation is on. */
+ {struct v4l2_vp9_segmentation *seg = &p->b->cur.seg, saved = *seg;
+  seg->feature_enabled[0] = V4L2_VP9_SEGMENT_FEATURE_ENABLED(V4L2_VP9_SEG_LVL_ALT_Q);
+  seg->feature_data[0][V4L2_VP9_SEG_LVL_ALT_Q] = 50;
+  seg->flags = V4L2_VP9_SEGMENTATION_FLAG_ENABLED;
+  assert(seg_features(&ctx, NULL, 0) == (VP9_FEAT_LVL_ALT_Q_EN(1) | VP9_FEAT_LVL_ALT_Q(50)));
+  seg->flags = 0;
+  assert(!seg_features(&ctx, NULL, 0));
+  *seg = saved;}
  params.seg.flags = 0;
  /* The firmware transport still needs the format's size: smaller and larger frames are refused. */
  params.frame_width_minus_1=959;params.frame_height_minus_1=539;
@@ -375,7 +373,7 @@ int main(int argc,char **argv) {
  dev.queued=true;vp_feature=true;fail_alloc_after=13;allocating_ctx=&ctx;
  assert(avd_vp9_start(&ctx)==-ENOMEM);allocating_ctx=NULL;
  assert(!ctx.priv&&!avd_vp9_ready(&ctx)&&ctx.max_frames==1);
- free(program.cpu);free(queue.sram);free(dev.ctrl);free(dev.mbox);puts("PASS: VP9 dependency table, bank ownership, real adaptation, early release and legacy fallback");
+ free(ctx.job.segments);free(program.cpu);free(queue.sram);free(dev.ctrl);free(dev.mbox);puts("PASS: VP9 dependency table, bank ownership, real adaptation, early release and legacy fallback");
 }
 '''
 # Extra pixel-format shape and CPU-reference dimensions in this boundary.
@@ -426,7 +424,7 @@ int main(int argc,char **argv) {
   snprintf(path,sizeof(path),"%s/context-%u.bin",argv[1],i);out=fopen(path,"wb");assert(out);
   assert(fwrite(p->frame_context,1,sizeof(p->frame_context),out)==sizeof(p->frame_context));fclose(out);
  }
- avd_vp9_stop(&ctx);free(program.cpu);
+ avd_vp9_stop(&ctx);free(ctx.job.segments);free(program.cpu);
 }
 '''
     for name, body in (('before',old),('after',vp9)):

@@ -13,10 +13,12 @@
 #include <linux/crc32.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/hex.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
 #include <linux/iopoll.h>
 #include <linux/limits.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -42,40 +44,131 @@ static const u32 ave_known_text_crc[] = {
 	AVE_FW_TEXT_CRC_T6041_25G83, /* encoder firmware 9003.78.0 / M4 Max */
 	AVE_FW_TEXT_CRC_T8132_25G83, /* encoder firmware 9003.78.0 / T8132 */
 	AVE_FW_TEXT_CRC_T6041_26B123, /* encoder firmware macOS 27.2 26B123 / M4 Max */
+	AVE_FW_TEXT_CRC_T6040_26B123, /* encoder firmware macOS 27.2 26B123 / M4 Pro */
 	AVE_FW_TEXT_CRC_T6050_26A428, /* encoder firmware macOS 27.0 26A428 / T6050 */
 	AVE_FW_TEXT_CRC_T6050_26B123, /* encoder firmware 27.2 26B123 / T6050 */
 	AVE_FW_TEXT_CRC_T6050_26C5035, /* encoder firmware macOS 27.3 26C5035r / T6050 */
 	AVE_FW_TEXT_CRC_T6050_26B8125, /* encoder firmware macOS 27.2 26B8125 / T6050 */
 	AVE_FW_TEXT_CRC_T8142_26A428, /* encoder firmware 9013.45.1, macOS 27.0 26A428 / T8142 */
 	AVE_FW_TEXT_CRC_T8122_26B123, /* encoder firmware macOS 27.2 26B123 / T8122 */
+	AVE_FW_TEXT_CRC_T6030_26B123, /* encoder firmware macOS 27.2 26B123 / T6030 */
+	AVE_FW_TEXT_CRC_T6031_26B123, /* encoder firmware 9013.55.1, macOS 27.2 26B123 / T6031 */
 	AVE_FW_TEXT_CRC_T8112_26B123, /* encoder firmware macOS 27.2 26B123 / T8112 */
 	AVE_FW_TEXT_CRC_T8103_26B123, /* encoder firmware 9013.55.1, macOS 27.2 / T8103 */
+	AVE_FW_TEXT_CRC_T6000_26B123, /* encoder firmware macOS 27.2 26B123 / T6000 */
+	AVE_FW_TEXT_CRC_T6001_26B123, /* encoder firmware macOS 27.2 26B123 / T6001 */
 	AVE_FW_TEXT_CRC_T8132_26B123, /* encoder firmware macOS 27.2 26B123 / T8132 */
 	AVE_FW_TEXT_CRC_T8142_26B123, /* encoder firmware 9013.55.1, macOS 27.2 26B123 / T8142 */
+	AVE_FW_TEXT_CRC_T8140_26B123, /* encoder firmware macOS 27.2 26B123 / T8140 */
+	AVE_FW_TEXT_CRC_T8152_26B123, /* encoder firmware macOS 27.2 26B123 / T8152 */
+	AVE_FW_TEXT_CRC_T8152_26B7124, /* encoder firmware macOS 27.2 26B7124 / T8152 J804 */
+	AVE_FW_TEXT_CRC_T8103_22G74, /* encoder firmware 6070.11.1 / T8103 */
 	0x460c7a7c, /* encoder firmware 6070.11.1 / T6000 */
+	AVE_FW_TEXT_CRC_T6001_6070, /* encoder firmware 6070.11.1 / T6001 */
 	0x25bfd039, /* encoder firmware 6070.11.1 / T8112 */
+	AVE_FW_TEXT_CRC_T6020_6070, /* encoder firmware 6070.11.1 / T6020 */
+	AVE_FW_TEXT_CRC_T6021_6070, /* encoder firmware 6070.11.1 / T6021 */
+	AVE_FW_TEXT_CRC_T6022_6070, /* encoder firmware 6070.11.1 / T6022 */
 };
+
+/*
+ * The binding allows exactly one string of 1-8 hex digits per encoder node.
+ * kstrtou32() would also take a sign, a 0x prefix, a newline or extra leading
+ * zeroes, and of_property_read_string() stops at the first NUL.
+ */
+static int ave_fw_parse_node_crc(const struct property *prop, u32 *crc)
+{
+	const char *str = prop->value;
+	int i, digit, len = prop->length;
+	u32 val = 0;
+
+	if (!len || !str)
+		return -ENODATA;
+	if (str[len - 1])
+		return -EILSEQ;
+	if (len - 1 > 8)
+		return -ERANGE;
+	if (len < 2)
+		return -EINVAL;
+
+	for (i = 0; i < len - 1; i++) {
+		digit = hex_to_bin(str[i]);
+		if (digit < 0)
+			return -EINVAL;
+		val = val << 4 | digit;
+	}
+	*crc = val;
+	return 0;
+}
+
+int ave_fw_read_crc(const struct device_node *np,
+		    const struct device_node *chosen,
+		    const char *name, u32 *crc)
+{
+	const struct property *prop = of_find_property(np, name, NULL);
+	const char *str;
+	int ret;
+
+	if (prop)
+		return ave_fw_parse_node_crc(prop, crc);
+
+	if (!chosen)
+		return -ENOENT;
+	ret = of_property_read_string(chosen, name, &str);
+	if (ret)
+		return ret;
+	return kstrtou32(str, 16, crc);
+}
+
+int ave_fw_read_variant_crc(const struct ave_variant *variant,
+			    const struct device_node *np,
+			    const struct device_node *chosen,
+			    const char *name, u32 *crc)
+{
+	return ave_fw_read_crc(np,
+			       variant && variant->require_local_crc ? NULL : chosen,
+			       name, crc);
+}
 
 static int ave_fw_dt_crc(struct ave_dev *ave, const char *name, u32 *crc)
 {
 	struct device_node *chosen;
-	const char *str;
 	int ret;
 
-	ret = of_property_read_string(ave->dev->of_node, name, &str);
-	if (!ret)
-		return kstrtou32(str, 16, crc);
-	if (ret != -EINVAL)
+	ret = ave_fw_read_variant_crc(ave->variant, ave->dev->of_node, NULL,
+				      name, crc);
+	if (ret != -ENOENT || ave->variant->require_local_crc)
 		return ret;
 
 	chosen = of_find_node_by_path("/chosen");
 	if (!chosen)
 		return -ENOENT;
-	ret = of_property_read_string(chosen, name, &str);
+	ret = ave_fw_read_crc(NULL, chosen, name, crc);
 	of_node_put(chosen);
-	if (ret)
-		return ret;
-	return kstrtou32(str, 16, crc);
+	return ret;
+}
+
+/*
+ * The iommu-addresses tuple <&dev iova-hi iova-lo size-hi size-lo> for
+ * @phandle. A reservation shared by several encoders has one tuple each;
+ * none, or two for the same device, is an error.
+ */
+static const __be32 *ave_fw_iommu_tuple(const __be32 *prop, int len,
+					u32 phandle)
+{
+	const unsigned int cells = 5;
+	const __be32 *match = NULL;
+
+	if (!prop || len <= 0 || len % (cells * sizeof(u32)))
+		return NULL;
+	for (unsigned int i = 0; i < len / sizeof(u32); i += cells) {
+		if (be32_to_cpup(prop + i) != phandle)
+			continue;
+		if (match)
+			return NULL;
+		match = prop + i;
+	}
+	return match;
 }
 
 static int ave_fw_segment(struct ave_dev *ave, unsigned int index,
@@ -84,7 +177,7 @@ static int ave_fw_segment(struct ave_dev *ave, unsigned int index,
 	struct device_node *np;
 	struct resource res;
 	const __be32 *prop;
-	int len, ret;
+	int len = 0, ret;
 
 	np = of_parse_phandle(ave->dev->of_node, "memory-region", index);
 	if (!np)
@@ -99,10 +192,13 @@ static int ave_fw_segment(struct ave_dev *ave, unsigned int index,
 	if (ret)
 		goto out;
 
-	/* iommu-addresses = <&ave iova-hi iova-lo size-hi size-lo> */
+	/*
+	 * iommu-addresses = <&ave iova-hi iova-lo size-hi size-lo>, one tuple
+	 * per encoder that shares the reservation.
+	 */
 	prop = of_get_property(np, "iommu-addresses", &len);
-	if (!prop || len != 5 * sizeof(u32) ||
-	    be32_to_cpup(prop) != ave->dev->of_node->phandle) {
+	prop = ave_fw_iommu_tuple(prop, len, ave->dev->of_node->phandle);
+	if (!prop) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -233,21 +329,60 @@ bool ave_fw_needs_data_alias(const struct ave_dev *ave)
 	       (ave->dapf || ave->variant->vcbar_text_phys);
 }
 
+/*
+ * The TEXT CRC with both the 64-bit DATA link cell at @cell_off and the
+ * 32-bit per-boot word at @word_off zeroed.
+ */
+int ave_fw_text_id_boot_crc(const void *text, size_t size, u32 cell_off,
+			    u32 word_off, u32 *crc)
+{
+	static const u8 zero[sizeof(u64)];
+	u32 a_off, a_len, b_off, b_len, c;
+
+	if (word_off < cell_off) {
+		a_off = word_off;
+		a_len = sizeof(u32);
+		b_off = cell_off;
+		b_len = sizeof(u64);
+	} else {
+		a_off = cell_off;
+		a_len = sizeof(u64);
+		b_off = word_off;
+		b_len = sizeof(u32);
+	}
+	if (a_off > size || size - a_off < a_len ||
+	    b_off < a_off + a_len || b_off > size || size - b_off < b_len)
+		return -EINVAL;
+	c = crc32_le(~0U, text, a_off);
+	c = crc32_le(c, zero, a_len);
+	c = crc32_le(c, text + a_off + a_len, b_off - (a_off + a_len));
+	c = crc32_le(c, zero, b_len);
+	c = crc32_le(c, text + b_off + b_len, size - (b_off + b_len));
+	*crc = c ^ ~0U;
+	return 0;
+}
+
 static int ave_fw_text_id(struct ave_dev *ave, const struct ave_fw_build *build,
 			  u32 *crc)
 {
+	u32 boot_word = build && build->text_boot_word ?
+				build->text_boot_word :
+				ave->variant->text_boot_word;
 	void *va;
 	int ret;
 
 	if (!ave->variant->text_link_cell)
-		return build && build->text_boot_word ?
-			       ave_fw_text_boot_id(ave, build->text_boot_word, crc) : 0;
+		return boot_word ? ave_fw_text_boot_id(ave, boot_word, crc) : 0;
 	va = memremap(ave->text.phys, ave->text.size, MEMREMAP_WB);
 	if (!va)
 		return -ENOMEM;
 	ret = ave_fw_text_id_crc(va, ave->text.size,
 				 ave->variant->text_link_cell, ave->data.iova,
 				 crc);
+	if (!ret && boot_word && !ave_fw_known_crc(*crc))
+		ret = ave_fw_text_id_boot_crc(va, ave->text.size,
+					      ave->variant->text_link_cell,
+					      boot_word, crc);
 	/* The cell is in bounds once the identity accepted it. */
 	if (!ret)
 		ave->data_alias = get_unaligned_le64(va + ave->variant->text_link_cell);
@@ -296,6 +431,61 @@ const struct ave_variant *ave_fw_select_build(const struct ave_variant *v,
 }
 
 /*
+ * T6034 inherits the T6031 peripheral nodes (compatible = "apple,t6031-ave")
+ * but runs a distinct firmware build and device ID. Keep T6034 and any
+ * non-T6031 root strictly probe-only.
+ */
+const struct ave_variant *ave_fw_guard_variant(const struct ave_variant *v,
+					       bool is_t6031_compat,
+					       bool is_t6031_machine,
+					       bool is_t6034_machine)
+{
+	if (is_t6031_compat && (is_t6034_machine || !is_t6031_machine))
+		return &ave_m3;
+	return v;
+}
+
+int ave_t6031_engine_index(u64 codec_base)
+{
+	switch (codec_base) {
+	case AVE_T6031_AVE0_CODEC_BASE:
+		return 0;
+	case AVE_T6031_AVE1_CODEC_BASE:
+		return 1;
+	default:
+		return -ENODEV;
+	}
+}
+
+bool ave_t6031_dart_matches_engine(int engine, u64 dart_phys)
+{
+	if (engine == 0)
+		return dart_phys == AVE_T6031_AVE0_DART0_BASE ||
+		       dart_phys == AVE_T6031_AVE0_DART1_BASE;
+	if (engine == 1)
+		return dart_phys == AVE_T6031_AVE1_DART0_BASE ||
+		       dart_phys == AVE_T6031_AVE1_DART1_BASE;
+	return false;
+}
+
+int ave_t6031_check_resources(u64 codec_base, unsigned int n_darts,
+			      const phys_addr_t *dart_phys, bool dart_map_err)
+{
+	int engine = ave_t6031_engine_index(codec_base);
+
+	if (engine < 0)
+		return engine;
+	if (dart_map_err || n_darts != 2)
+		return -EINVAL;
+	if (dart_phys[0] == dart_phys[1])
+		return -EINVAL;
+	for (unsigned int d = 0; d < n_darts; d++)
+		if (!ave_t6031_dart_matches_engine(engine, dart_phys[d]))
+			return -EINVAL;
+	return engine;
+}
+
+/*
  * Find the firmware, check that it is a build we speak to and that DATA is
  * still as the bootloader left it, and keep a copy of DATA for restarts.
  */
@@ -306,6 +496,32 @@ int ave_fw_probe(struct ave_dev *ave)
 	u32 text_crc, data_crc, want, want_crc;
 	bool known;
 	int ret;
+
+	ave->variant = ave_fw_guard_variant(ave->variant,
+					    of_device_is_compatible(dev->of_node,
+								    "apple,t6031-ave"),
+					    of_machine_is_compatible("apple,t6031") &&
+					    !of_machine_is_compatible("apple,t6032") &&
+					    (of_machine_is_compatible("apple,j514c") ||
+					     of_machine_is_compatible("apple,j516c")),
+					    of_machine_is_compatible("apple,t6034"));
+	if (ave->variant == &ave_t6031) {
+		struct platform_device *pdev = to_platform_device(dev);
+		struct resource *codec_res =
+			platform_get_resource_byname(pdev, IORESOURCE_MEM, "codec");
+
+		if (!codec_res)
+			return dev_err_probe(dev, -ENODEV,
+					     "missing T6031 codec resource\n");
+		ret = ave_t6031_check_resources(codec_res->start, ave->n_darts,
+						ave->dart_phys,
+						ave->dart_map_err);
+		if (ret < 0)
+			return dev_err_probe(dev, ret,
+					     "unexpected T6031 engine resources (codec %pa, %u DARTs)\n",
+					     &codec_res->start, ave->n_darts);
+		ave->engine_index = ret;
+	}
 
 	if (of_count_phandle_with_args(dev->of_node, "memory-region", NULL) !=
 	    2)
@@ -503,8 +719,8 @@ int ave_alloc(struct ave_dev *ave, struct ave_buf *b, size_t size,
  */
 int ave_fw_check_boot(struct ave_dev *ave)
 {
-	if (ave->variant->boot_qualified && ave->variant->regs && ave->layout &&
-	    ave->layout == ave_layout_for_crc(ave->text_crc))
+	if (ave->variant->boot_qualified && ave->variant->regs &&
+	    ave->layout && ave->layout == ave_layout_for_crc(ave->text_crc))
 		return 0;
 	return -EOPNOTSUPP;
 }
@@ -513,10 +729,9 @@ int ave_fw_check_build(struct ave_dev *ave)
 {
 	if (!ave_fw_check_boot(ave) && ave->layout->encode_ready)
 		return 0;
-	dev_info(
-		ave->dev,
-		"encoding refused: firmware TEXT %08x DATA %08x has no qualified command payload\n",
-		ave->text_crc, ave->data_crc);
+	dev_info(ave->dev,
+		 "encoding refused: firmware TEXT %08x DATA %08x has no qualified command payload\n",
+		 ave->text_crc, ave->data_crc);
 	return -EOPNOTSUPP;
 }
 
@@ -528,6 +743,7 @@ void ave_fw_release_boot(struct ave_dev *ave)
 				   ave->extra0_map_size, DMA_BIDIRECTIONAL, 0);
 		ave->extra0_mapped = false;
 	}
+	ave_free(ave, &ave->config_shared);
 	ave_free(ave, &ave->heap);
 	ave_free(ave, &ave->log);
 	ave_free(ave, &ave->boot_cfg);
@@ -543,18 +759,31 @@ static int ave_fw_map_extra0(struct ave_dev *ave)
 	struct platform_device *pdev = to_platform_device(ave->dev);
 	struct resource *res;
 
-	if (!ave->variant->extra0_size || ave->extra0_mapped)
+	if (ave->extra0_mapped)
 		return 0;
-	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "extra0");
-	if (!res)
-		res = platform_get_resource(pdev, IORESOURCE_MEM, 3);
-	if (!res || resource_size(res) < ave->variant->extra0_size ||
-	    !IS_ALIGNED(res->start, SZ_16K))
+	if (ave->variant->map_power_control) {
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "power-control");
+	} else {
+		if (!ave->variant->extra0_size)
+			return 0;
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "extra0");
+		if (!res)
+			res = platform_get_resource(pdev, IORESOURCE_MEM, 3);
+	}
+	/*
+	 * The window need not be 16 KiB aligned: check that the resource
+	 * covers the required register span and pass only that span to
+	 * dma_map_resource(), which aligns the IOVA mapping once after
+	 * accounting for res->start's page offset.
+	 */
+	if (!res || res->end < res->start || !resource_size(res) ||
+	    resource_size(res) < ave->variant->extra0_size)
 		return dev_err_probe(
 			ave->dev, -EINVAL,
 			"missing or invalid extra0 register resource\n");
 	/* The platform resource supplies the translated physical address. */
-	ave->extra0_map_size = ALIGN(ave->variant->extra0_size, SZ_16K);
+	ave->extra0_map_size = ave->variant->map_power_control ? resource_size(res) :
+			       ave->variant->extra0_size;
 	ave->extra0_dma = dma_map_resource(ave->dev, res->start,
 					   ave->extra0_map_size,
 					   DMA_BIDIRECTIONAL, 0);
@@ -710,12 +939,16 @@ static int ave_fw_prepare_restart(struct ave_dev *ave)
 		if (readl(ave->coproc + ave->variant->regs->ctrl))
 			return -EBUSY;
 		/*
-		 * The firmware confirmed its Halt through scratch0, the core
-		 * read back stopped, and runtime PM cycled the VENC power
-		 * before the state left HALTED: the sessions it saw can give
-		 * their memory back now. Without this every 6070 session's
-		 * buffers stayed quarantined until the module was removed.
+		 * Halt clears CTRL in software. Runtime resume can take us out
+		 * of HALTED while the DARTs still hold the shared VENC domain
+		 * on. If our boot argument survived, retry the power cycle
+		 * before reaping sessions or touching the mailbox. The first
+		 * boot has no driver-written argument to check.
 		 */
+		if (ave->fw_ever_ran &&
+		    ave_witness_armed(readl(ave->coproc + ave->variant->regs->boot_arg)))
+			return -EAGAIN;
+
 		ave_sess_reap(ave);
 		status = readl(ave->mbox + AVE_MBOX_STATUS);
 		if (status)
@@ -781,34 +1014,176 @@ static int ave_fw_prepare_restart(struct ave_dev *ave)
  * through tables that are not Linux's, turns our IOVAs into physical writes
  * to memory Linux owns. Refuse to start the firmware if any stream does.
  */
-#define AVE_DART_PARAMS4	0x0c
-#define AVE_DART_PROTECT	0x200
-#define AVE_DART_TCR(sid)	(0x1000 + 4 * (sid))
-#define AVE_DART_TTBR(sid)	(0x1400 + 4 * (sid))
-
-int ave_dart_audit(struct ave_dev *ave, const char *when)
+static void ave_dart_read_own(void __iomem *r, u32 own, u32 sids,
+			      u32 *own_tcr, u32 *own_ttbr)
 {
+	if (own < sids) {
+		*own_tcr = readl(r + AVE_DART_TCR(own));
+		*own_ttbr = readl(r + AVE_DART_TTBR(own));
+	} else {
+		*own_tcr = 0;
+		*own_ttbr = 0;
+	}
+}
+
+static const u64 *ave_dart_map_table(phys_addr_t phys, void *ctx)
+{
+	return memremap(phys, SZ_16K, MEMREMAP_WB);
+}
+
+static void ave_dart_unmap_table(const u64 *tbl, void *ctx)
+{
+	memunmap((void *)tbl);
+}
+
+static int ave_dart_check_buf(struct ave_dev *ave, phys_addr_t root_phys,
+			      bool four_level, const struct ave_buf *b)
+{
+	size_t len = ALIGN(b->size, SZ_16K);
+
+	if (!ave->domain || !len)
+		return -EPERM;
+	for (size_t off = 0; off < len; off += SZ_16K) {
+		phys_addr_t pa = iommu_iova_to_phys(ave->domain, b->dma + off);
+
+		if (!pa || ave_dart2_walk_segment(root_phys, four_level,
+						  b->dma + off, pa, SZ_16K,
+						  false, ave_dart_map_table,
+						  ave_dart_unmap_table, NULL))
+			return -EPERM;
+	}
+	return 0;
+}
+
+static int ave_dart_audit_mappings(struct ave_dev *ave, const char *when, bool ipc_pending)
+{
+	unsigned int expected = ave->variant ? ave->variant->expected_darts : 0;
+	u32 ref_ttbr = 0, ref_depth = 0;
+	bool have_ref = false;
 	int ret = 0;
+
+	if (expected && (ave->dart_map_err || ave->n_darts != expected)) {
+		dev_err(ave->dev,
+			"DART audit %s: mapped %u DARTs (err %d), expected %u; refusing to run the firmware\n",
+			when, ave->n_darts, ave->dart_map_err, expected);
+		return -EPERM;
+	}
 
 	for (unsigned int d = 0; d < ave->n_darts; d++) {
 		void __iomem *r = ave->dart_regs[d];
 		u32 own = ave->dart_sid[d];
-		u32 own_ttbr = readl(r + AVE_DART_TTBR(own));
 		u32 sids = min_t(u32, readl(r + AVE_DART_PARAMS4) & 0x1ff, 256);
+		u32 own_tcr, own_ttbr;
 		unsigned int live = 0, bad = 0, len = 0;
 		char line[160];
 
+		ave_dart_read_own(r, own, sids, &own_tcr, &own_ttbr);
+		if (expected) {
+			u32 enabled = readl(r + AVE_DART_ENABLE);
+			bool bank_ok = true;
+
+			if (!ave_dart_bank_ready(sids, own, own_tcr, own_ttbr)) {
+				dev_err(ave->dev,
+					"DART%u %s: owning stream %u not ready (sids %u tcr %#x ttbr %#x)\n",
+					d, when, own, sids, own_tcr, own_ttbr);
+				ret = -EPERM;
+				bank_ok = false;
+			} else if (!ave_dart_mask_in_range(sids, ave->dart_sid_mask[d])) {
+				dev_err(ave->dev,
+					"DART%u %s: attached stream mask %#x outside %u sids\n",
+					d, when, ave->dart_sid_mask[d], sids);
+				ret = -EPERM;
+				bank_ok = false;
+			} else if (!ave_dart_mask_enabled(enabled, ave->dart_sid_mask[d])) {
+				dev_err(ave->dev,
+					"DART%u %s: attached stream mask %#x not enabled (%#x)\n",
+					d, when, ave->dart_sid_mask[d], enabled);
+				ret = -EPERM;
+				bank_ok = false;
+			} else if (!have_ref) {
+				ref_ttbr = own_ttbr;
+				ref_depth = own_tcr & AVE_DART_TCR_FOUR_LEVEL;
+				have_ref = true;
+			} else if (own_ttbr != ref_ttbr ||
+				   (own_tcr & AVE_DART_TCR_FOUR_LEVEL) != ref_depth) {
+				dev_err(ave->dev,
+					"DART%u %s: owning stream %u root/depth %#x/%#x differs from DART0 %#x/%#x\n",
+					d, when, own, own_ttbr,
+					own_tcr & AVE_DART_TCR_FOUR_LEVEL,
+					ref_ttbr, ref_depth);
+				ret = -EPERM;
+				bank_ok = false;
+			}
+			if (bank_ok) {
+				phys_addr_t root_phys =
+					ave_dart_ttbr_phys(own_ttbr);
+				bool four_level =
+					!!(own_tcr & AVE_DART_TCR_FOUR_LEVEL);
+
+				if (!ave->text.size ||
+				    ave_dart2_walk_segment(root_phys, four_level,
+							   ave->text.iova,
+							   ave->text.phys,
+							   ave->text.size, true,
+							   ave_dart_map_table,
+							   ave_dart_unmap_table,
+							   NULL)) {
+					dev_err(ave->dev,
+						"DART%u %s: TEXT mapping is missing, misrouted, or writable\n",
+						d, when);
+					ret = -EPERM;
+				} else if (!ave->data.size ||
+					   ave_dart2_walk_segment(root_phys,
+								  four_level,
+								  ave->data.iova,
+								  ave->data.phys,
+								  ave->data.size,
+								  false,
+								  ave_dart_map_table,
+								  ave_dart_unmap_table,
+								  NULL)) {
+					dev_err(ave->dev,
+						"DART%u %s: DATA mapping is missing, misrouted, or read-only\n",
+						d, when);
+					ret = -EPERM;
+				} else if (!ipc_pending &&
+					   ave_dart_check_buf(ave, root_phys, four_level,
+							      &ave->ipc)) {
+					dev_err(ave->dev,
+						"DART%u %s: IPC buffer is missing, misrouted, or read-only\n",
+						d, when);
+					ret = -EPERM;
+				} else if (ave->boot_cfg.size &&
+					   ave_dart_check_buf(ave, root_phys,
+							      four_level,
+							      &ave->boot_cfg)) {
+					dev_err(ave->dev,
+						"DART%u %s: boot config is missing, misrouted, or read-only\n",
+						d, when);
+					ret = -EPERM;
+				}
+			}
+		}
 		line[0] = 0;
 		for (u32 sid = 0; sid < sids; sid++) {
 			u32 tcr = readl(r + AVE_DART_TCR(sid));
 			u32 ttbr = readl(r + AVE_DART_TTBR(sid));
 			enum ave_dart_stream k = ave_dart_classify(tcr, ttbr, sid == own,
-								   own, own_ttbr);
+								   own, own_tcr, own_ttbr);
 
 			if (k == AVE_DART_STREAM_OFF) {
-				if (sid < 32 && (ave->dart_sid_mask[d] & BIT(sid)))
-					dev_warn(ave->dev, "DART%u %s: attached stream %u is off\n",
-						 d, when, sid);
+				if (sid < 32 && (ave->dart_sid_mask[d] & BIT(sid))) {
+					if (expected) {
+						dev_err(ave->dev,
+							"DART%u %s: attached stream %u is off; refusing to run the firmware\n",
+							d, when, sid);
+						ret = -EPERM;
+					} else {
+						dev_warn(ave->dev,
+							 "DART%u %s: attached stream %u is off\n",
+							 d, when, sid);
+					}
+				}
 				continue;
 			}
 			live++;
@@ -819,10 +1194,12 @@ int ave_dart_audit(struct ave_dev *ave, const char *when)
 						 " %u:%x/%x%s", sid, tcr, ttbr,
 						 k == AVE_DART_STREAM_UNSAFE ? "!" : "");
 		}
-		dev_info(ave->dev,
-			 "DART%u %s: lock %#x, %u streams, %u live, %u unsafe:%s\n",
-			 d, when, readl(r + AVE_DART_PROTECT), sids, live, bad, line);
+		dev_dbg(ave->dev,
+			"DART%u %s: lock %#x, %u streams, %u live, %u unsafe:%s\n",
+			d, when, readl(r + AVE_DART_PROTECT), sids, live, bad, line);
 		if (bad) {
+			dev_err(ave->dev, "DART%u %s: lock %#x, %u streams:%s\n",
+				d, when, readl(r + AVE_DART_PROTECT), sids, line);
 			dev_err(ave->dev,
 				"DART%u has %u streams outside the encoder's domain; refusing to run the firmware\n",
 				d, bad);
@@ -832,6 +1209,23 @@ int ave_dart_audit(struct ave_dev *ave, const char *when)
 	return ret;
 }
 
+static int ave_dart_audit(struct ave_dev *ave, const char *when)
+{
+	return ave_dart_audit_mappings(ave, when, false);
+}
+
+/* Only a read-only inspection can precede IPC allocation in ave_fw_boot(). */
+int ave_dart_audit_debugfs(struct ave_dev *ave)
+{
+	bool ipc_pending = ave->variant->expected_darts && ave->fw_state == AVE_FW_OFF &&
+			   !ave->ipc.size;
+	int ret = ave_dart_audit_mappings(ave, "debugfs", ipc_pending);
+
+	if (ret)
+		return ret;
+	return ipc_pending ? -ENODATA : 0;
+}
+
 #define AVE_DART_PARAMS1	0x00
 #define AVE_DART_PARAMS2	0x04
 #define AVE_DART_PARAMS3	0x08
@@ -839,7 +1233,6 @@ int ave_dart_audit(struct ave_dev *ave, const char *when)
 #define AVE_DART_ERROR_ADDR_LO	0x170
 #define AVE_DART_ERROR_ADDR_HI	0x174
 #define AVE_DART_PROTECT_LOCK	0x208
-#define AVE_DART_ENABLE		0xc00
 
 /*
  * Raw, read-only register dump of the encoder's DARTs for debugfs: base,
@@ -877,9 +1270,10 @@ void ave_dart_dump(struct ave_dev *ave, struct seq_file *m)
 	for (unsigned int d = 0; d < ave->n_darts; d++) {
 		void __iomem *r = ave->dart_regs[d];
 		u32 own = ave->dart_sid[d];
-		u32 own_ttbr = readl(r + AVE_DART_TTBR(own));
 		u32 sids = min_t(u32, readl(r + AVE_DART_PARAMS4) & 0x1ff, 256);
+		u32 own_tcr, own_ttbr;
 
+		ave_dart_read_own(r, own, sids, &own_tcr, &own_ttbr);
 		seq_printf(m, "DART%u base %pa attached sid %u\n", d, &ave->dart_phys[d], own);
 		seq_printf(m, "  params %08x %08x %08x %08x (bypass support %u, %u sids)\n",
 			   readl(r + AVE_DART_PARAMS1), readl(r + AVE_DART_PARAMS2),
@@ -897,7 +1291,7 @@ void ave_dart_dump(struct ave_dev *ave, struct seq_file *m)
 			u32 tcr = readl(r + AVE_DART_TCR(sid));
 			u32 ttbr = readl(r + AVE_DART_TTBR(sid));
 			enum ave_dart_stream k = ave_dart_classify(tcr, ttbr, sid == own,
-								   own, own_ttbr);
+								   own, own_tcr, own_ttbr);
 
 			if (k == AVE_DART_STREAM_OFF && !ttbr)
 				continue;
@@ -925,6 +1319,9 @@ static int ave_fw_boot(struct ave_dev *ave)
 		ret = ave_alloc(ave, &ave->log, AVE_LOG_BYTES, 0);
 	if (!ret)
 		ret = ave_fw_map_extra0(ave);
+	/* Config's shared area is allocated once and kept until release. */
+	if (!ret && ave->variant->config_shared)
+		ret = ave_alloc(ave, &ave->config_shared, SZ_64K, 0);
 	if (ret)
 		return ret;
 
@@ -949,11 +1346,22 @@ static int ave_fw_boot(struct ave_dev *ave)
 	 */
 	if (t->boot_config && !ave_fw_idle(ave)) {
 		dev_err(ave->dev,
-			"coprocessor is not in its reset state (vcbar %#llx ctrl %#x)\n",
+			"coprocessor is not in its reset state (vcbar %#llx ctrl %#x status %#x scratch0 %#x)\n",
 			readq(ave->coproc + ave->variant->regs->vcbar),
-			readl(ave->coproc + ave->variant->regs->ctrl));
+			readl(ave->coproc + ave->variant->regs->ctrl),
+			readl(ave->mbox + AVE_MBOX_STATUS),
+			readl(ave->mbox + AVE_MBOX_SCRATCH(0)));
 		return -EIO;
 	}
+
+	/*
+	 * No AVE DART stream may bypass or translate outside our domain. Check
+	 * before the first mailbox write so a refused start leaves the core in
+	 * the reset state the next attempt requires.
+	 */
+	ret = ave_dart_audit(ave, "before start");
+	if (ret)
+		return ret;
 
 	/* Clear the SVE idle word first: the codec clocks stay gated otherwise. */
 	if (ave->variant->mbox_idle) {
@@ -968,6 +1376,7 @@ static int ave_fw_boot(struct ave_dev *ave)
 	memset(ave->ring, 0, sizeof(ave->ring));
 	ave->unacked = 0;
 	memset(ave->want, 0, sizeof(ave->want));
+	ave_complete_pending_reset(&ave->complete_pending);
 	ave->reply_err = 0;
 	ave->scalar_next = 0;
 
@@ -999,6 +1408,11 @@ static int ave_fw_boot(struct ave_dev *ave)
 		log[0] = cpu_to_le32(AVE_LOG_HDR_USED);
 		log[1] = cpu_to_le32(AVE_LOG_HDR_BYTES);
 		log[2] = cpu_to_le32(AVE_LOG_RING_BYTES);
+		if (ave->fw_log_level) {
+			memset((u8 *)log + 0x0c, ave->fw_log_level, 0x100);
+			put_unaligned_le32(25, (u8 *)log + 0x10c);
+			put_unaligned_le32(20000, (u8 *)log + 0x110);
+		}
 		dma_wmb();
 
 		writel(AVE_BOOT_MAGIC, ave->mbox + AVE_MBOX_SCRATCH(0));
@@ -1031,10 +1445,6 @@ static int ave_fw_boot(struct ave_dev *ave)
 			return -ENODEV;
 		ave->module_pinned = true;
 	}
-	/* No AVE DART stream may bypass or translate outside our domain. */
-	ret = ave_dart_audit(ave, "before start");
-	if (ret)
-		return ret;
 	/* The coprocessor is in reset: drop every cached translation before it runs. */
 	domain = iommu_get_domain_for_dev(ave->dev);
 	if (domain)
@@ -1313,12 +1723,94 @@ int ave_fw_shutdown(struct ave_dev *ave)
 	}
 }
 
+/*
+ * Dump the firmware log ring buffer (128 KiB: 0x200-byte header with
+ * read_idx at +0x154 and write_idx at +0x198, followed by ring data).
+ * Caller holds hw_lock.
+ */
+#define AVE_LOG_READ_IDX_OFF	0x154
+#define AVE_LOG_WRITE_IDX_OFF	0x198
+
+void ave_fw_log_show(struct ave_dev *ave, struct seq_file *m)
+{
+	const u8 *base, *ring;
+	u32 rd, wr, start, len;
+
+	if (!ave->log.cpu) {
+		seq_puts(m, "(log buffer not allocated)\n");
+		return;
+	}
+	dma_rmb();
+	base = ave->log.cpu;
+	rd = get_unaligned_le32(base + AVE_LOG_READ_IDX_OFF);
+	wr = get_unaligned_le32(base + AVE_LOG_WRITE_IDX_OFF);
+	seq_printf(m, "fw_log: rd=%#x wr=%#x hdr={%#x, %#x, %#x}\n", rd, wr,
+		   get_unaligned_le32(base + 0),
+		   get_unaligned_le32(base + 4),
+		   get_unaligned_le32(base + 8));
+	if (!wr)
+		return;
+	ring = base + AVE_LOG_HDR_BYTES;
+	len = min_t(u32, wr, AVE_LOG_RING_BYTES);
+	start = (wr > AVE_LOG_RING_BYTES) ? (wr % AVE_LOG_RING_BYTES) : 0;
+	for (u32 i = 0; i < len; i++) {
+		u8 c = ring[(start + i) % AVE_LOG_RING_BYTES];
+
+		if (c == '\n' || (c >= 0x20 && c < 0x7f))
+			seq_putc(m, c);
+		else if (c == 0)
+			seq_putc(m, '\n');
+	}
+	seq_putc(m, '\n');
+}
+
+static void ave_fw_dump_log(struct ave_dev *ave)
+{
+	const u8 *base, *ring;
+	u32 wr, len, start;
+	char line[160];
+	unsigned int n = 0, lines = 0;
+
+	if (!ave->log.cpu)
+		return;
+	dma_rmb();
+	base = ave->log.cpu;
+	wr = get_unaligned_le32(base + AVE_LOG_WRITE_IDX_OFF);
+	if (!wr)
+		return;
+	dev_warn(ave->dev, "fw_log at fault: rd=%#x wr=%#x\n",
+		 get_unaligned_le32(base + AVE_LOG_READ_IDX_OFF), wr);
+	ring = base + AVE_LOG_HDR_BYTES;
+	len = min_t(u32, wr, 8192U);
+	start = (wr - len) % AVE_LOG_RING_BYTES;
+	for (u32 i = 0; i < len && lines < 64; i++) {
+		u8 c = ring[(start + i) % AVE_LOG_RING_BYTES];
+
+		if (c == '\n' || c == 0) {
+			if (n) {
+				line[n] = '\0';
+				dev_warn(ave->dev, "fw: %s\n", line);
+				n = 0;
+				lines++;
+			}
+		} else if (c >= 0x20 && c < 0x7f && n < sizeof(line) - 1) {
+			line[n++] = c;
+		}
+	}
+	if (n && lines < 64) {
+		line[n] = '\0';
+		dev_warn(ave->dev, "fw: %s\n", line);
+	}
+}
+
 /* Caller holds hw_lock. Wake even idle sessions so none pins a broken boot. */
 void ave_fw_mark_broken(struct ave_dev *ave, int err, const char *what)
 {
 	lockdep_assert_held(&ave->hw_lock);
-	if (ave->fw_state != AVE_FW_BROKEN)
+	if (ave->fw_state != AVE_FW_BROKEN) {
 		dev_err(ave->dev, "firmware failed (%s: %d); scheduling recovery\n", what, err);
+		ave_fw_dump_log(ave);
+	}
 	ave->fw_state = AVE_FW_BROKEN;
 	for (unsigned int i = 0; i < AVE_MAX_SESSIONS; i++)
 		if (ave->sessions[i])

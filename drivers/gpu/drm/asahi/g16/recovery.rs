@@ -18,6 +18,7 @@ use kernel::{
     time::{ClockSource, Monotonic},
 };
 
+use crate::g17::status::VmStatus;
 use logic::{RecoveryAction, Retirement, SnapshotEntry};
 
 use super::job::{Completions, Job};
@@ -77,7 +78,7 @@ pub(crate) struct Recovery {
     pub(crate) hang_kills: u64,
     /// Affected job fences failed even though every normal owner receipt arrived.
     pub(crate) affected_full_receipts: u64,
-    /// Passed aborts whose backing and VM lease remain quarantined until reboot.
+    /// Passed aborts whose private storage was quarantined instead of retired.
     pub(crate) aborted_receipts: u64,
     window_ns: u64,
     window_count: u32,
@@ -434,13 +435,37 @@ impl Firmware {
 
     /// Resolve the snapshot while the firmware is stopped. A missing retained
     /// owner prevents acknowledgement: its failure cannot safely be attributed.
+    ///
+    /// Returns `true` when every guilty VM found by the snapshot or latched fault
+    /// ASID accepted the restart within its per-VM restart budget
+    /// ([`VmStatus::charge_restart`]). Unattributed restarts and VMs over budget
+    /// return `false` so the caller counts them against the device-wide storm window.
     fn mark_recovery(
         &mut self,
         stage: [u32; super::hw::sizes::STAGES],
         event: u32,
         asid: Option<u32>,
-    ) -> Result {
+    ) -> Result<bool> {
         let data = self.init.firmware_data();
+        let mut guilty: [Option<Arc<VmStatus>>; super::hw::sizes::FLIGHTS] =
+            [const { None }; super::hw::sizes::FLIGHTS];
+        let mut guilty_count = 0usize;
+        let mut overflow = false;
+        let mut push_guilty = |status: Arc<VmStatus>| {
+            if guilty[..guilty_count]
+                .iter()
+                .flatten()
+                .any(|known| Arc::ptr_eq(known, &status))
+            {
+                return;
+            }
+            if let Some(slot) = guilty.get_mut(guilty_count) {
+                *slot = Some(status);
+                guilty_count += 1;
+            } else {
+                overflow = true;
+            }
+        };
         for i in 0..data.snapshot_entries {
             let offset = data.snapshot + i * 8;
             let flags = self.firmware_r32(offset)?;
@@ -448,9 +473,33 @@ impl Firmware {
             let Some(entry) = SnapshotEntry::decode(flags, target) else {
                 break;
             };
-            self.recovery_prepare(entry.flags, entry.event, entry.target, stage)?;
+            if let Some(status) =
+                self.recovery_prepare(entry.flags, entry.event, entry.target, stage)?
+            {
+                push_guilty(status);
+            }
         }
-        self.recovery_prepare_suspects(stage, event, asid)
+        self.recovery_prepare_suspects(stage, event, asid, &mut push_guilty)?;
+        // Poison each guilty VM before releasing the firmware from phase 1 so it
+        // publishes nothing new, then charge the restart against its in-flight work.
+        let charged = !overflow
+            && logic::charge_guilty(&guilty[..guilty_count], |slot| {
+                let Some(status) = slot.as_ref() else {
+                    return false;
+                };
+                status.note_recovery_guilty();
+                status.record(EIO);
+                let held = self
+                    .engine
+                    .flights
+                    .iter()
+                    .filter(|f| Arc::ptr_eq(&f.job.vm.status, status))
+                    .fold(0u32, |acc, f| {
+                        acc.saturating_add(f.renders.saturating_add(f.computes).max(1))
+                    });
+                status.charge_restart(held)
+            });
+        Ok(charged)
     }
 
     /// Decodes and logs every non-zero fault bank captured while firmware is halted in phase 1,
@@ -467,7 +516,7 @@ impl Firmware {
             return;
         };
         let mut nonzero = 0usize;
-        for entry in scan.banks() {
+        for entry in scan.entries() {
             if entry.status == 0 {
                 continue;
             }
@@ -497,7 +546,7 @@ impl Firmware {
         if nonzero == 0 {
             dev_warn!(
                 self.dev(),
-                "G16: fault_scan: all {} banks zero (busy={}, saved_bank={}, event={:#x}, flights={})\n",
+                "G16: fault_scan: all {} scanned banks zero (busy={}, saved_bank={}, event={:#x}, flights={})\n",
                 scan.banks().len(),
                 scan.busy,
                 scan.saved_bank,
@@ -579,14 +628,6 @@ impl Firmware {
                         poll_sleep();
                         continue;
                     }
-                    if !logic::admit(
-                        now,
-                        &mut self.recovery.window_ns,
-                        &mut self.recovery.window_count,
-                    ) {
-                        dev_err!(self.dev(), "M4 GPU recovery storm: fail-stop\n");
-                        return Err(EIO);
-                    }
                     generation = current_generation;
                     let event = if have_event {
                         let event = self.events.last_error.ok_or(super::boot::eproto())?;
@@ -605,18 +646,36 @@ impl Firmware {
                     // writes the fault-bank selector so it must not run against active FW).
                     self.pools.invalidate();
                     self.slots.invalidate_scrub();
+                    self.slots.restart_compute_uma();
                     self.events.grow.clear();
                     let stage = self.recovery_snapshot()?;
                     // Powered down, the GPU holds no fault to read.
                     let scan = self.session.fault_scan()?;
                     self.log_recovery_faults(scan.as_ref(), event);
                     let _ = self.drain_auxiliary_rings();
-                    let asid = scan
-                        .as_ref()
-                        .and_then(super::regs::FaultScan::first_latched)
-                        .map(|fault| ((fault.status >> 17) & 0x3f) as u32)
-                        .filter(|asid| *asid >= 1);
-                    self.mark_recovery(stage, event, asid)?;
+                    // A scan has no ordering between latched faults. If the banks
+                    // disagree, use only the independent stage snapshot for guilt.
+                    let asid = scan.as_ref().and_then(|scan| {
+                        let context = |status: u64| ((status >> 17) & 0x3f) as u32;
+                        let first = context(scan.first_latched()?.status);
+                        if scan.entries().any(|entry| {
+                            entry.status & 1 != 0 && context(entry.status) != first
+                        }) {
+                            dev_warn!(self.dev(), "G16: conflicting fault bank contexts\n");
+                            return None;
+                        }
+                        (first != 0).then_some(first)
+                    });
+                    let charged = self.mark_recovery(stage, event, asid)?;
+                    if !logic::admit_restart(
+                        charged,
+                        now,
+                        &mut self.recovery.window_ns,
+                        &mut self.recovery.window_count,
+                    ) {
+                        dev_err!(self.dev(), "M4 GPU recovery storm: fail-stop\n");
+                        return Err(EIO);
+                    }
                     // Snapshot reads and all TPC repairs precede acknowledgement.
                     barrier();
                     self.firmware_w32(self.init.firmware_data().phase, 2)?;

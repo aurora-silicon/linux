@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
-//! Logical queues of one VM share one UAT execution context (G17P).
+//! Logical queues of one VM share one UAT execution context.
 //!
 //! GPU caches are tagged by address and context: queues of one VM in separate contexts see
 //! each other's writes only after a memory-scope write-back at the end of each command, so
@@ -10,8 +10,7 @@
 //! The sharers keep their own scheduler pages, QoS identities and work lists; only the
 //! TTBAT slot (the context id) is common. Work keys are the context id plus the low six bits
 //! of a work-state word, so the sharers draw their work-state indices from one claim map.
-//! The root is released by the last sharer's explicit release; a sharer dropped without one
-//! leaves the root to the last reference, as an unshared context does.
+//! The root is released when the last sharer leaves, whether by explicit release or drop.
 
 use crate::mmu::{ExecutionContext, Vm};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -72,7 +71,9 @@ impl Use {
 impl Drop for Use {
     fn drop(&mut self) {
         if !self.done.swap(true, Ordering::AcqRel) {
-            drop(leave(self.vm, &self.execution));
+            if let Some(last) = leave(self.vm, &self.execution) {
+                last.release();
+            }
         }
     }
 }
@@ -96,7 +97,7 @@ pub(crate) fn join(vm: &Vm) -> Option<(Arc<ExecutionContext>, Use)> {
     let mut shares = SHARES.lock();
     let entry = shares
         .iter_mut()
-        .find(|entry| entry.vm == vm.id() && entry.execution.is_current())?;
+        .find(|entry| entry.execution.vm().same_as(vm) && entry.execution.is_current())?;
     entry.users = entry.users.checked_add(1)?;
     Some((
         entry.execution.clone(),

@@ -15,7 +15,9 @@
 
 use core::sync::atomic::{AtomicPtr, Ordering};
 
+use kernel::error::to_result;
 use kernel::prelude::*;
+use kernel::sync::atomic::{Acquire, Atomic, Release};
 use kernel::sync::Arc;
 use kernel::types::ForeignOwnable;
 
@@ -26,13 +28,30 @@ use crate::SepData;
 /// pointer while registered; `null` otherwise.
 static SEP: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 
+// The restored device tree still describes the enclave from the saved
+// image. Invalidate it before rebind, including for deferred probe retries.
+// An aborted hibernation or an in-place test_resume keeps the same enclave.
+static HANDOFF_INVALIDATED_BY_HIBERNATION: Atomic<bool> = Atomic::new(false);
+
+fn note_hibernation_phase(invalidated: &Atomic<bool>, phase: c_int) {
+    if phase == 2 {
+        invalidated.store(true, Release);
+    }
+}
+
+pub(crate) fn handoff_invalidated() -> bool {
+    HANDOFF_INVALIDATED_BY_HIBERNATION.load(Acquire)
+}
+
 extern "C" {
     fn sep_pm_register(
         dev: *mut c_void,
         event: unsafe extern "C" fn(bool),
+        hib: unsafe extern "C" fn(c_int),
         sleep: unsafe extern "C" fn() -> c_int,
         wake: unsafe extern "C" fn(),
         told: unsafe extern "C" fn() -> bool,
+        shutdown: unsafe extern "C" fn(),
     ) -> c_int;
     fn sep_pm_unregister();
     fn sep_pm_keep_domains(dev: *mut c_void) -> c_int;
@@ -50,6 +69,7 @@ extern "C" {
         mask: u64,
     ) -> c_int;
     fn sep_pm_commit_finish(dev: *mut c_void) -> c_int;
+    fn sep_pm_rebind(dev: *mut c_void) -> c_int;
     pub(crate) static sep_pm_ops: kernel::bindings::dev_pm_ops;
 }
 
@@ -278,6 +298,42 @@ unsafe extern "C" fn pm_told() -> bool {
     with_sep(false, |sep| sep.sleep_gate() == SleepGate::Told)
 }
 
+/// # Safety
+/// Called by `pm_shim.c` from the blocking reboot notifier chain, in process context.
+unsafe extern "C" fn pm_shutdown() {
+    with_sep((), |sep| sep.xars_shutdown_barrier());
+}
+
+/// # Safety
+/// Called by `pm_shim.c` from the PM notifier chain, in process context.
+/// `phase`: 0 entering hibernation, 1 leaving it, 2 leaving it on a resume
+/// from a saved image (the enclave was re-booted by the boot loader).
+unsafe extern "C" fn pm_hibernation(phase: c_int) {
+    note_hibernation_phase(&HANDOFF_INVALIDATED_BY_HIBERNATION, phase);
+    let ptr = SEP.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: as in `pm_event`.
+    let sep = unsafe { <Arc<SepData> as ForeignOwnable>::borrow(ptr) };
+    match phase {
+        0 => sep.hibe_flow_enter(),
+        2 => {
+            sep.hibe_flow_leave();
+            SepData::resume_after_hibernation(sep.into());
+        }
+        _ => sep.hibe_flow_leave(),
+    }
+}
+
+/// Bind the driver to the enclave's device again, from a thread of its own:
+/// the unbind waits for this driver's work, and the caller may be the PM
+/// notifier.
+pub(crate) fn rebind(dev: &kernel::device::Device) -> Result<()> {
+    // SAFETY: `dev` is a live device; the shim takes its own reference.
+    to_result(unsafe { sep_pm_rebind(dev.as_raw().cast()) })
+}
+
 pub(crate) fn register(sep: Arc<SepData>) -> Result<()> {
     let dev: *mut c_void = sep.dev.as_raw().cast();
     let ptr = sep.into_foreign();
@@ -296,9 +352,19 @@ pub(crate) fn register(sep: Arc<SepData>) -> Result<()> {
         return Err(EBUSY);
     }
 
-    // SAFETY: the shim stores the callback and registers a notifier block
-    // that lives for the module's lifetime.
-    let rc = unsafe { sep_pm_register(dev, pm_event, pm_sleep, pm_wake, pm_told) };
+    // SAFETY: the shim stores the callbacks and registers notifier blocks
+    // that live for the module's lifetime.
+    let rc = unsafe {
+        sep_pm_register(
+            dev,
+            pm_event,
+            pm_hibernation,
+            pm_sleep,
+            pm_wake,
+            pm_told,
+            pm_shutdown,
+        )
+    };
     if rc != 0 {
         let raw = SEP.swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !raw.is_null() {
@@ -371,6 +437,19 @@ mod tests {
         }
         fn release_entropy(&self) {
             self.call(RELEASE_ENTROPY);
+        }
+    }
+
+    #[test]
+    fn only_cold_restore_invalidates_handoff_and_it_stays_invalid() {
+        let invalidated = Atomic::new(false);
+        for phase in [0, 1, 0] {
+            note_hibernation_phase(&invalidated, phase);
+            assert!(!invalidated.load(Acquire));
+        }
+        for phase in [2, 0, 1, 2] {
+            note_hibernation_phase(&invalidated, phase);
+            assert!(invalidated.load(Acquire));
         }
     }
 

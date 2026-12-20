@@ -31,6 +31,8 @@ typedef uint64_t dma_addr_t;
 #define IS_ALIGNED(x, a) (!((x) & ((typeof(x))(a) - 1)))
 #define max(x, y) ((x) > (y) ? (x) : (y))
 #define max_t(t, x, y) ((t)(x) > (t)(y) ? (t)(x) : (t)(y))
+#define min_t(t, x, y) ({ t __x = (x), __y = (y); __x < __y ? __x : __y; })
+#define READ_ONCE(x) (x)
 #define GFP_KERNEL 0
 #define DMA_ATTR_NO_KERNEL_MAPPING 1
 static inline void *kcalloc(size_t n, size_t size, int flags)
@@ -79,11 +81,26 @@ static inline void sort(void *p, size_t n, size_t size,
 #define dev_info(...) test_log(__VA_ARGS__)
 #define dev_dbg(...) test_log(__VA_ARGS__)
 #define dev_warn(...) test_log(__VA_ARGS__)
+#define dev_warn_ratelimited(...) test_log(__VA_ARGS__)
 #define dev_warn_once(...) test_log(__VA_ARGS__)
 #define WARN_ON_ONCE(c) ((c) ? (abort(), 1) : 0)
 #define ENOTSUPP 524
 static inline void test_log(void *dev, const char *fmt, ...)
 {
+}
+
+struct apple_ave_dma_faults {
+	u64 count;
+};
+
+static inline u64 apple_ave_dma_fault_count(const struct apple_ave_dma_faults *faults)
+{
+	return faults ? faults->count : 0;
+}
+
+static inline u64 apple_ave_dma_fault_sync(struct apple_ave_dma_faults *faults)
+{
+	return apple_ave_dma_fault_count(faults);
 }
 
 #define atomic_inc(p) (++*(p))
@@ -111,7 +128,6 @@ static inline void put_unaligned_le64(u64 v, void *p)
 		b[i] = v >> (8 * i);
 }
 
-#ifdef TEST_PER_ABI
 static inline u16 get_unaligned_le16(const void *p)
 {
 	const u8 *b = p;
@@ -119,7 +135,6 @@ static inline u16 get_unaligned_le16(const void *p)
 	return (u16)b[0] | (u16)b[1] << 8;
 }
 
-#endif
 static inline u32 get_unaligned_le32(const void *p)
 {
 	const u8 *b = p;
@@ -131,6 +146,11 @@ static inline u64 get_unaligned_le64(const void *p)
 {
 	return get_unaligned_le32(p) |
 	       (u64)get_unaligned_le32((const u8 *)p + 4) << 32;
+}
+
+static inline u64 div_u64(u64 dividend, u32 divisor)
+{
+	return dividend / divisor;
 }
 
 static inline u64 mul_u64_u64_div_u64(u64 a, u64 b, u64 c)

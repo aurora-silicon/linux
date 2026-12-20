@@ -289,6 +289,11 @@
 #include "t600x-pmgr.dtsi"
 #include "t600x-gpio-pins.dtsi"
 
+/* Die 0's four USB4 routers' PCIe tunnels, as on the T6001 (the same addresses and interrupts) */
+&SOC_NODE {
+#include "t600x-pciec.dtsi"
+};
+
 #undef DIE
 #undef DIE_NO
 #undef SOC_NODE
@@ -298,6 +303,11 @@
 #define SOC_NODE die1
 
 #include "t600x-dieX.dtsi"
+
+/* Die 1's USB4 routers' PCIe tunnels (the same local addresses and interrupts as die 0's) */
+&SOC_NODE {
+#include "t600x-pciec.dtsi"
+};
 #include "t600x-nvme.dtsi"
 #include "t600x-pmgr.dtsi"
 

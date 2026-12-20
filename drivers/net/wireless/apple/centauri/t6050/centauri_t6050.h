@@ -66,6 +66,8 @@ struct centauri_t6050 {
 	bool firmware_kept;
 	bool control_sleep_sent;
 	bool keep_alive_pme;
+	bool alpha_irq_wake;
+	atomic_t aspm_enabled;
 	u32 saved_pci_id[2];
 	u32 saved_memswap[2][3];
 	struct centauri_t6050_ipc *ipc;
@@ -92,6 +94,7 @@ void centauri_t6050_fault_report(struct centauri_t6050 *c, const char *why);
 irqreturn_t centauri_t6050_alpha_irq(int irq, void *data);
 int centauri_t6050_wifi_register(struct centauri_t6050 *c);
 void centauri_t6050_wifi_unregister(struct centauri_t6050 *c);
+void centauri_t6050_wifi_leave(struct centauri_t6050 *c);
 bool centauri_t6050_wifi_stalled(struct centauri_t6050 *c);
 void centauri_t6050_wifi_pm_prepare(struct centauri_t6050 *c);
 int centauri_t6050_wifi_pm_error(struct centauri_t6050 *c);
@@ -101,6 +104,7 @@ void centauri_t6050_wifi_mark_failed(struct centauri_t6050 *c);
 void centauri_t6050_wifi_pm_complete(struct centauri_t6050 *c);
 int centauri_t6050_wifi_suspend(struct centauri_t6050 *c);
 int centauri_t6050_wifi_resume(struct centauri_t6050 *c);
+void centauri_t6050_wifi_s2idle_resume(struct centauri_t6050 *c);
 #else
 static inline irqreturn_t centauri_t6050_alpha_irq(int irq, void *data)
 {
@@ -111,6 +115,10 @@ static inline int centauri_t6050_wifi_register(struct centauri_t6050 *c)
 	return 0;
 }
 static inline void centauri_t6050_wifi_unregister(struct centauri_t6050 *c)
+{
+}
+
+static inline void centauri_t6050_wifi_leave(struct centauri_t6050 *c)
 {
 }
 
@@ -154,6 +162,10 @@ static inline int centauri_t6050_wifi_suspend(struct centauri_t6050 *c)
 static inline int centauri_t6050_wifi_resume(struct centauri_t6050 *c)
 {
 	return 0;
+}
+
+static inline void centauri_t6050_wifi_s2idle_resume(struct centauri_t6050 *c)
+{
 }
 #endif
 #endif

@@ -36,10 +36,13 @@ Failure modes this guards against (written before the code):
     both render stages, and their QUEUE_CREATE reservations) are refused, which Mesa reports as
     VK_ERROR_DEVICE_LOST; the render pools a queue creates cannot take a queue that later
     reserves the other stage too; or a compute pool is created for fewer than two dispatches
-    where a window holds two.
-11. A configuration's render SCS admission changes without a hardware row: T8132 (G16G) and
-    T8122 (G15G, measured on the J615) admit render ray-query scratch, T6030 (G15S) does not
-    (refusing it makes every render-stage ray query a lost device in Mesa).
+    where a window holds two. The same on the most cores of every configuration that admits
+    render scratch (the T6030's 20 core slots) and on the J516s's 18: an SCS pool window that
+    cannot hold both render stages of that layout there makes the queue Mesa creates to add the
+    second stage fail with E2BIG (a lost device), as 128-MiB windows did on the J516s.
+11. A configuration's render SCS admission changes without a hardware row: T8132 (G16G),
+    T8122 (G15G, measured on the J615) and T6030 (G15S, measured on the J516s) admit render
+    ray-query scratch (refusing it makes every render-stage ray query a lost device in Mesa).
 """
 from common import kernel_root, output_dir, rustc, flat_bindings
 import hashlib
@@ -83,6 +86,9 @@ engine = (BACKEND / 'engine.rs').read_text()
 admission = '\n'.join(function(command, name) for name in
                       ['check_intersection', 'check_render_ray', 'check_compute_ray'])
 reserve = function((BACKEND / 'queue.rs').read_text(), 'reserve_render_scs')
+file_rs = (BACKEND.parent / 'file.rs').read_text()
+for owner in ('data', 'self'):
+    assert f'queue.reserve_render_scs({owner}.render_scs_layout)?;' in file_rs
 conversion = '\n'.join(function(engine, name) for name in ['compute_rt', 'stage_rt'])
 # The client address map, which bounds SCS pools (SCS_POOL_WINDOW).
 client = block((BACKEND / 'hw.rs').read_text(), 'pub(crate) mod client {')
@@ -90,7 +96,8 @@ long = block(command, 'impl Command {')
 for text in ('admission', 'conversion', 'long'):
     globals()[text] = globals()[text].replace('super::rt::', 'rt::')
 
-# The feature word: the bits params.rs adds, from the real header, plus the shared
+# Inventory of enum bits, independent of the full per-chip feature tests in
+# tools/asahi/g16-sparse-tiles-tests.py. Include the shared
 # VM_STATUS and VM_STATUS_MIRROR of file.rs.
 params = (BACKEND / 'params.rs').read_text()
 statement = params[params.index('params.features |='):]
@@ -112,18 +119,34 @@ assert sorted(names) == sorted(['DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS', 'DR
                                 'DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS', 'DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS',
                                 'DRM_ASAHI_FEATURE_FEW_PRIMITIVES', 'DRM_ASAHI_FEATURE_RENDER_RAY_QUERY',
                                 'DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD']), names
-print(f'feature word {features:#x} (RENDER_RAY_QUERY | BOUNDED_AS_BUILD added to G16G features)')
+print(f'enum inventory {features:#x} (RENDER_RAY_QUERY | BOUNDED_AS_BUILD added to G16G features)')
 
 hw = (BACKEND / 'hw.rs').read_text()
 render_scs = {}
-for chip in ('t8132', 't8122', 't6030'):
+for chip in ('t8132', 't8122', 't6030', 't6031'):
     module = re.search(r'pub\(crate\) mod ' + chip + r' \{(.*?)\n\}', hw, re.S)
     assert module, chip
     flags = re.findall(r'supports_render_scs: (true|false),', module[1])
     assert len(flags) == 1, (chip, flags)
     render_scs[chip] = flags[0] == 'true'
-assert render_scs == {'t8132': True, 't8122': True, 't6030': False}, render_scs
+assert render_scs == {'t8132': True, 't8122': True, 't6030': True, 't6031': False}, render_scs
 print(f'render SCS admission {render_scs}')
+# Their core slots, where both render stages of Mesa's layout have to fit one SCS pool.
+render_scs_cores = {}
+for chip in (chip for chip, admits in render_scs.items() if admits):
+    module = re.search(r'pub\(crate\) mod ' + chip + r' \{(.*?)\n\}', hw, re.S)[1]
+    render_scs_cores[chip] = (int(re.search(r'num_clusters: (\d+),', module)[1])
+                              * int(re.search(r'num_cores_per_cluster: (\d+),', module)[1]))
+assert render_scs_cores == {'t8132': 10, 't8122': 10, 't6030': 20}, render_scs_cores
+# The context-0 work range of lower aliases (object.rs), which no client window may reach.
+lower_work = re.findall(r'^\s+(0x[0-9a-f]+)\.\.(0x[0-9a-f]+),$', (BACKEND / 'object.rs').read_text(), re.M)
+assert len(lower_work) == 1, lower_work
+
+# Compile the actual scratch fields passed to command validation by submit_job.
+submit = function((BACKEND / 'queue.rs').read_text(), 'submit_job')
+context = block(submit, 'command::Context {')
+scratch = '\n'.join(line for line in context.splitlines() if line.strip().startswith(
+    ('wide_render_scs:', 'active_cores:', 'render_scs:')))
 
 harness = r'''
 #![allow(dead_code, non_camel_case_types, non_snake_case, non_upper_case_globals, unused_imports)]
@@ -145,6 +168,7 @@ mod fw {
     #[path = "@BACKEND@/fw/work.rs"] pub mod work;
 }
 #[path = "@BACKEND@/encode.rs"] mod encode;
+#[path = "@BACKEND@/../rt_scs.rs"] mod rt_scs;
 #[path = "@BACKEND@/rt.rs"] mod rt;
 #[path = "@BACKEND@/recovery/logic.rs"] mod logic;
 use encode::{ComputeRt, StageRt};
@@ -161,15 +185,62 @@ impl SpanBatch {
         cover(vm, start, end, read, write)
     }
 }
-struct Context<'a> { vm: &'a mmu::Vm, usc_base: u64, active_cores: u32, render_scs: [u16; 2] }
+struct Context<'a> {
+    vm: &'a mmu::Vm, usc_base: u64, active_cores: u32, render_scs: [u16; 2],
+    wide_render_scs: bool,
+}
 mod queue_test {
     use super::*;
-    struct Config { supports_render_scs: bool }
+    struct Config { num_clusters: u32, supports_render_scs: bool }
+    impl Config { @WIDE@ }
     struct Queue { cfg: Config, accepted: [u64; 2], active_cores: u32, render_scs: [u16; 2] }
     const EBUSY: i32 = -16;
     struct Error;
     impl Error { fn from_errno(code: i32) -> i32 { code } }
     impl Queue { @RESERVE@ }
+
+    #[test]
+    fn t6031_render_scs_capacity() {
+        let masks = [0x3ffu32; 4];
+        let cores = masks.iter().map(|m| m.count_ones()).sum();
+        assert_eq!(cores, 40);
+        let mut q = Queue {
+            cfg: Config { supports_render_scs: false },
+            accepted: [0; 2], active_cores: cores, render_scs: [0; 2],
+        };
+        // Measure the requirement independently of the production window limit.
+        let geometry = rt_scs::PoolGeometry {
+            base_seeds: rt::BASE_SEEDS, seeds_per_row: rt::SEEDS_PER_ROW, max_seeds: u32::MAX,
+        };
+        for ((word, pages), one, both, mib) in [
+            (LAYOUTS[0], 40448, 72704, 288),
+            (LAYOUTS[1], 41984, 75776, 300),
+            (LAYOUTS[2], 48640, 88576, 350),
+        ] {
+            q.cfg.supports_render_scs = false;
+            q.render_scs = [0; 2];
+            assert_eq!(q.reserve_render_scs([0; 2]), Ok(()));
+            for request in [[word, 0], [0, word], [word, word]] {
+                assert_eq!(q.reserve_render_scs(request), Err(-95));
+                assert_eq!(q.render_scs, [0; 2]);
+            }
+            q.cfg.supports_render_scs = true; // Hypothetical queue only.
+            for (request, prior) in [([word, 0], [pages, 0]), ([0, word], [0, pages])] {
+                assert_eq!(q.reserve_render_scs(request), Ok(()));
+                assert_eq!(q.render_scs, prior);
+                assert_eq!(rt::pool_seeds(cores, prior), Ok(one));
+                assert_eq!(q.reserve_render_scs([word, word]), Err(E2BIG));
+                assert_eq!(q.render_scs, prior);
+            }
+            assert_eq!(rt_scs::required_seeds(&geometry, cores, &[pages, pages]), Ok(both));
+            assert_eq!(rt::window_bytes(both), mib << 20);
+            if pages == 989 {
+                assert_eq!(rt::window_bytes(one), 194 << 20);
+            }
+        }
+        assert_eq!(rt_scs::extra_pages(cores, 256), Ok(40 * 265));
+        assert_eq!(rt_scs::extra_pages(cores, 257), Ok(40 * 267));
+    }
 
     #[test]
     fn reserve_scratch() {
@@ -189,6 +260,79 @@ mod queue_test {
         q.accepted = [1, 0];
         assert_eq!(q.reserve_render_scs([0, 0]), Err(EBUSY));
         assert_eq!(q.render_scs, [pages, 0]);
+    }
+
+    impl Queue {
+        fn submit_context<'a>(&self, vm: &'a mmu::Vm) -> Context<'a> {
+            Context {
+                vm,
+                usc_base: 0,
+                @SCRATCH@
+            }
+        }
+    }
+
+    #[test]
+    fn wide_render_selector() {
+        for num_clusters in [4, 2, 1] {
+            let mut cfg = Config { num_clusters, supports_render_scs: false };
+            assert!(!cfg.wide_render_scs(), "{num_clusters}");
+            cfg.supports_render_scs = true;
+            assert_eq!(cfg.wide_render_scs(), num_clusters >= 4, "{num_clusters}");
+        }
+    }
+
+    #[test]
+    fn wide_render_reservation() {
+        let mut q = Queue {
+            cfg: Config { num_clusters: 4, supports_render_scs: false },
+            accepted: [0; 2], active_cores: 40, render_scs: [0; 2],
+        };
+        let word = 0x0130000060010070;
+        assert_eq!(q.reserve_render_scs([word; 2]), Err(-95));
+        q.cfg.supports_render_scs = true;
+        assert_eq!(q.reserve_render_scs([word; 2]), Ok(()));
+        assert_eq!(q.render_scs, [989; 2]);
+        let vm = mmu::Vm { mapped: vec![(POOL, POOL + 0x4000), (0x10010020000, 0x10010020040)] };
+        let none = rt::RayQueryStage::NONE;
+        for ((layout, pages), one, both, mib) in [
+            (LAYOUTS[0], 40448, 72704, 288),
+            (LAYOUTS[1], 41984, 75776, 300),
+            (LAYOUTS[2], 48640, 88576, 350),
+        ] {
+            let s = stage(layout);
+            for (pair, stages, needed) in [
+                ([layout, 0], [s, none], one),
+                ([0, layout], [none, s], one),
+                ([layout; 2], [s; 2], both),
+            ] {
+                q.reserve_render_scs(pair).unwrap();
+                let ctx = q.submit_context(&vm);
+                let result = check_render_ray(&mut SpanBatch, &ctx, &stages).unwrap();
+                assert_eq!(result, rt::ScsSeeds { needed, pool: both });
+                assert_eq!(rt::window_bytes(result.pool), mib << 20);
+                if needed == one {
+                    assert_eq!(check_render_ray(&mut SpanBatch, &ctx, &[s; 2]), Err(EINVAL));
+                }
+            }
+            assert_eq!(q.render_scs, [pages; 2]);
+            assert_eq!(rt::required_seeds(40, &[pages; 2]), Err(E2BIG));
+        }
+
+        // With 128 cliques and zero depth, one driver byte adds one page.
+        let packed = |p: u64| ((p - 89) << 48) | (128 << 24);
+        q.reserve_render_scs([packed(1509); 2]).unwrap();
+        assert_eq!(q.render_scs, [1509; 2]);
+        let geometry = rt::render_geometry(true);
+        assert_eq!(rt_scs::required_seeds(&geometry, 40, &q.render_scs), Ok(130048));
+        assert_eq!(q.reserve_render_scs([packed(1510); 2]), Err(E2BIG));
+        assert_eq!(q.render_scs, [1509; 2]);
+        assert_eq!(rt_scs::pool_seeds(&geometry, 40, [1510, 0]), Ok(69632));
+        assert_eq!(rt_scs::required_seeds(&geometry, u32::MAX, &[u16::MAX; 2]), Err(E2BIG));
+        assert_eq!(rt_scs::required_seeds(&geometry, 0, &[989; 2]), Err(EINVAL));
+        q.cfg.num_clusters = 2;
+        assert!(!q.submit_context(&vm).wide_render_scs);
+        assert_eq!(q.reserve_render_scs([word; 2]), Err(E2BIG));
     }
 }
 pub mod bindings { pub const EOPNOTSUPP: u32 = 95; }
@@ -310,7 +454,7 @@ fn compute_rt_words_land_in_the_25f84_register_slots_only() {
         let small = encode_compute(layout, &compute_rt(&ray(LAYOUTS[2].0), 18432)).unwrap();
         let large = encode_compute(layout, &compute_rt(&ray(LAYOUTS[2].0), rt::MAX_SCS_SEEDS)).unwrap();
         assert_eq!((u32_at(&small, d + 0x1c), u32_at(&small, d + 0x2c), u32_at(&small, d + 0x48)), (0x80000, 18432, 288));
-        assert_eq!((u32_at(&large, d + 0x1c), u32_at(&large, d + 0x2c), u32_at(&large, d + 0x48)), (0x80000, 31744, 496));
+        assert_eq!((u32_at(&large, d + 0x1c), u32_at(&large, d + 0x2c), u32_at(&large, d + 0x48)), (0x80000, 64512, 1008));
         for (i, (a, b)) in small.iter().zip(large.iter()).enumerate() {
             if a != b { assert!([0x24, 0x2c, 0x48].iter().any(|&o| (d + o..d + o + 4).contains(&i)), "byte {i:#x}"); }
         }
@@ -417,6 +561,53 @@ fn render_stage_words_land_in_the_ta_and_fs_register_slots_only() {
 }
 
 #[test]
+fn g15c_table_and_vm_boundaries() {
+    let table = |base, bytes, first, count| rt::IntersectionTables::new(base, bytes, first, count, 0, 0);
+    assert!(table(POOL, 0x4000, 127, 1).is_ok());
+    assert_eq!(table(POOL, 0x4000, 128, 1), Err(EINVAL));
+    for delta in [-1i64, 1] {
+        assert_eq!(table(POOL.wrapping_add_signed(delta), 0x4000, 0, 1), Err(EINVAL));
+        assert_eq!(table(POOL, 0x4000u64.wrapping_add_signed(delta), 0, 1), Err(EINVAL));
+    }
+    for count in [0, 1 << 18] {
+        assert_eq!(table(POOL, 1 << 25, 0, count), Err(EINVAL));
+    }
+    assert!(table(POOL, 1 << 25, 0, (1 << 18) - 1).is_ok());
+    let mut wire = [0u8; 113];
+    wire[..8].copy_from_slice(&LAYOUTS[2].0.to_le_bytes());
+    wire[16..24].copy_from_slice(&POOL.to_le_bytes());
+    wire[24..32].copy_from_slice(&0x4000u64.to_le_bytes());
+    wire[36] = 1;
+    for aux in [0, 7, 8, 32, 33] {
+        wire[8] = aux;
+        assert_eq!(rt::RayQueryStage::parse_pair(&wire[..37]).is_ok(), matches!(aux, 0 | 8 | 32));
+    }
+    wire[8] = 0;
+    assert_eq!(rt::RayQueryStage::parse_pair(&wire[..36]), Err(EINVAL));
+    for index in [12, 112] {
+        wire[index] = 1;
+        assert_eq!(rt::RayQueryStage::parse_pair(&wire), Err(EINVAL));
+        wire[index] = 0;
+    }
+    assert_eq!(rt::RayQueryStage::parse_pair(&wire[..8]), Err(EINVAL));
+    wire[..8].fill(0);
+    assert_eq!(rt::RayQueryStage::parse_pair(&wire), Err(EINVAL));
+    let code = 0x10010020000;
+    let stage = stage(LAYOUTS[2].0);
+    let none = rt::RayQueryStage::NONE;
+    for length in [63, 64] {
+        let vm = mmu::Vm { mapped: vec![(POOL, POOL + 0x4000), (code, code + length)] };
+        let ctx = Context { vm: &vm, usc_base: 0, active_cores: 40, render_scs: [989, 0] };
+        // Admission compares aggregate rounded seeds even when the stages swap.
+        for stages in [[stage, none], [none, stage]] {
+            let result = check_render_ray(&mut SpanBatch, &ctx, &stages);
+            let expected = rt::ScsSeeds { needed: 48640, pool: 48640 };
+            assert_eq!(result, if length == 64 { Ok(expected) } else { Err(ENOENT) });
+        }
+    }
+}
+
+#[test]
 fn scratch_requests_follow_the_gen1_section_model() {
     for (layout, pages) in LAYOUTS {
         let s = rt::ScratchRequest::new(layout).unwrap();
@@ -438,11 +629,11 @@ fn scratch_requests_follow_the_gen1_section_model() {
 #[test]
 fn scs_sizing_is_the_m4_pro_formula_in_whole_rows() {
     // Per core: pages + ceil(pages / 256) + 8.
-    assert_eq!(rt::extra_pages(10, 791), Ok(10 * (791 + 4 + 8)));
-    assert_eq!(rt::extra_pages(10, 256), Ok(10 * (256 + 1 + 8)));
-    assert_eq!(rt::extra_pages(10, 257), Ok(10 * (257 + 2 + 8)));
-    assert_eq!(rt::extra_pages(10, 0), Ok(0));
-    assert_eq!(rt::extra_pages(0, 791), Err(EINVAL));
+    assert_eq!(rt_scs::extra_pages(10, 791), Ok(10 * (791 + 4 + 8)));
+    assert_eq!(rt_scs::extra_pages(10, 256), Ok(10 * (256 + 1 + 8)));
+    assert_eq!(rt_scs::extra_pages(10, 257), Ok(10 * (257 + 2 + 8)));
+    assert_eq!(rt_scs::extra_pages(10, 0), Ok(0));
+    assert_eq!(rt_scs::extra_pages(0, 791), Err(EINVAL));
     assert_eq!(rt::required_seeds(10, &[]), Ok(8192));
     assert_eq!(rt::required_seeds(10, &[0, 0]), Ok(8192));
     // Mesa's three T1 layouts on a 10-core M4: base 8192 + 10 x (pages + pages/256 + 8).
@@ -461,21 +652,22 @@ fn scs_sizing_is_the_m4_pro_formula_in_whole_rows() {
     for seeds in [8704, 16384, 28672, rt::MAX_SCS_SEEDS] {
         assert_eq!((rt::freelist_records(seeds), rt::freelist_bytes(seeds)), (0x80000, 0x400000));
     }
-    // The largest pool: 62 2-MiB rows, whose 124 MiB and 4-MiB freelist fill a 128 MiB window
-    // (63 rows and their freelist would not).
-    assert_eq!(rt::MAX_SCS_SEEDS, 62 * 512);
+    // The largest pool: 126 2-MiB rows, whose 252 MiB and 4-MiB freelist fill a 256 MiB window
+    // (127 rows and their freelist would not).
+    assert_eq!(rt::MAX_SCS_SEEDS, 126 * 512);
     assert!(rt::window_bytes(rt::MAX_SCS_SEEDS) <= hw::client::SCS_POOL_WINDOW);
     assert!(rt::window_bytes(rt::MAX_SCS_SEEDS + 512) > hw::client::SCS_POOL_WINDOW);
-    assert_eq!(rt::required_seeds(10, &[2337]), Ok(31744));
-    assert_eq!(rt::required_seeds(10, &[2338]), Err(E2BIG));
-    assert_eq!(rt::required_seeds(10, &[1164, 1164]), Ok(31744));
-    assert_eq!(rt::required_seeds(10, &[1165, 1165]), Err(E2BIG));
+    assert_eq!(rt::required_seeds(10, &[5602]), Ok(64512));
+    assert_eq!(rt::required_seeds(10, &[5603]), Err(E2BIG));
+    assert_eq!(rt::required_seeds(10, &[2797, 2797]), Ok(64512));
+    assert_eq!(rt::required_seeds(10, &[2798, 2798]), Err(E2BIG));
     // Pools are created for two stages at the larger request, or the request if two do not fit.
     assert_eq!(rt::pool_seeds(10, [791, 0]), Ok(24576));
     assert_eq!(rt::pool_seeds(10, [827, 0]), Ok(25088));
     assert_eq!(rt::pool_seeds(10, [0, 989]), rt::required_seeds(10, &[989, 989]));
-    assert_eq!(rt::pool_seeds(10, [2000, 0]), rt::required_seeds(10, &[2000]));
-    assert_eq!(rt::pool_seeds(10, [2338, 0]), Err(E2BIG));
+    assert_eq!(rt::pool_seeds(10, [2000, 0]), rt::required_seeds(10, &[2000, 2000]));
+    assert_eq!(rt::pool_seeds(10, [4000, 0]), rt::required_seeds(10, &[4000]));
+    assert_eq!(rt::pool_seeds(10, [5603, 0]), Err(E2BIG));
     assert_eq!(rt::pool_seeds(10, [0, 0]), Ok(8192));
     // Extremes: refused, never wrapped (overflow checks are on).
     assert_eq!(rt::required_seeds(u32::MAX, &[u16::MAX, u16::MAX]), Err(E2BIG));
@@ -484,7 +676,7 @@ fn scs_sizing_is_the_m4_pro_formula_in_whole_rows() {
     for cores in 1..=10 { for pages in [89u16, 200, 500, 791, 1000] {
         if let Ok(seeds) = rt::required_seeds(cores, &[pages]) {
             assert_eq!(seeds % rt::SEEDS_PER_ROW, 0);
-            assert!(u64::from(seeds) >= 8192 + rt::extra_pages(cores, pages).unwrap() && seeds <= rt::MAX_SCS_SEEDS);
+            assert!(u64::from(seeds) >= 8192 + rt_scs::extra_pages(cores, pages).unwrap() && seeds <= rt::MAX_SCS_SEEDS);
         }
     }}
 }
@@ -499,9 +691,9 @@ fn ray_and_as_build_admission() {
     // dispatches.
     assert_eq!(check_compute_ray(&mut b, &context, &ray(LAYOUTS[0].0)), Ok(scs(16384, 24576)));
     assert_eq!(check_compute_ray(&mut b, &context, &ray(LAYOUTS[1].0)), Ok(scs(16896, 25088)));
-    // 4 KiB of driver bytes per thread: 3833 pages per core, more than a window holds.
-    let huge = 0x1000_0000_6000_0070;
-    assert_eq!(rt::ScratchRequest::new(huge).unwrap().pages(), 3833);
+    // 8 KiB of driver bytes per thread: 6905 pages per core, more than a window holds.
+    let huge = 0x2000_0000_6000_0070;
+    assert_eq!(rt::ScratchRequest::new(huge).unwrap().pages(), 6905);
     assert_eq!(check_compute_ray(&mut b, &context, &ray(huge)), Err(E2BIG));
     let unmapped = mmu::Vm { mapped: vec![(POOL, POOL + 0x3000), (0x10010020000, 0x10010020040)] };
     let narrow = Context { vm: &unmapped, ..context };
@@ -519,7 +711,7 @@ fn ray_and_as_build_admission() {
     assert_eq!(check_render_ray(&mut b, &Context { render_scs: [0, 0], ..context }, &[none, small]), Err(EINVAL));
     assert_eq!(check_render_ray(&mut b, &Context { render_scs: [89, 89], ..context }, &[small, small]), Ok(scs(10240, 10240)));
     assert_eq!(check_render_ray(&mut b, &context, &[stage(LAYOUTS[1].0), none]), Err(EINVAL));
-    assert_eq!(check_render_ray(&mut b, &Context { render_scs: [3833, 0], ..context }, &[stage(huge), none]), Err(E2BIG));
+    assert_eq!(check_render_ray(&mut b, &Context { render_scs: [6905, 0], ..context }, &[stage(huge), none]), Err(E2BIG));
     assert_eq!(check_render_ray(&mut b, &Context { vm: &unmapped, ..context }, &[stage(LAYOUTS[0].0), none]), Err(ENOENT));
     assert_eq!(check_render_ray(&mut b, &Context { render_scs: [0, 0], ..context }, &[none, none]), Ok(rt::ScsSeeds::NONE));
     // Flags: AS_BUILD alone.
@@ -563,6 +755,36 @@ fn mesa_g16grt_ray_query_commands_are_admitted() {
     // Their pools fit an SCS window, freelist included.
     assert_eq!(rt::freelist_records(28672), 0x80000);
     assert!(rt::window_bytes(28672) <= hw::client::SCS_POOL_WINDOW);
+}
+
+// The same commands on more cores: the J516s (T6030, 18 active cores) with render scratch on,
+// and the core slots of every configuration that admits render scratch. A dEQP-VK process that
+// runs a vertex and then a fragment ray query makes Mesa replace its queue with both stages
+// reserved; with both stages' pages beyond a window that QUEUE_CREATE was E2BIG, which Mesa
+// reports as VK_ERROR_DEVICE_LOST at vkQueueSubmit (the J516s's decision row for linux#4184).
+#[test]
+fn mesa_ray_query_render_stages_fit_on_every_core_count() {
+    let pages = rt::ScratchRequest::new(LAYOUTS[2].0).unwrap().pages();
+    assert_eq!(pages, 989);
+    // J516s: 52 rows for one stage, 87 for both.
+    assert_eq!(rt::required_seeds(18, &[0, pages]), Ok(26624));
+    assert_eq!(rt::required_seeds(18, &[pages, pages]), Ok(44544));
+    for cores in [18, @RENDER_SCS_CORES@] {
+        let both = rt::required_seeds(cores, &[pages, pages]);
+        assert!(both.is_ok(), "QUEUE_CREATE of both stages on {cores} cores");
+        // The pools a queue of one stage creates already hold both, and so do compute pools
+        // (two dispatches).
+        for reservation in [[pages, 0], [0, pages], [pages, pages]] {
+            assert_eq!(rt::pool_seeds(cores, reservation), both, "{cores} cores {reservation:?}");
+        }
+        assert!(rt::window_bytes(both.unwrap()) <= hw::client::SCS_POOL_WINDOW);
+    }
+    // Two compute windows from SCS_POOLS up to the CT window, two render windows after the PB
+    // heap window and below the context-0 work range of lower aliases.
+    assert_eq!(hw::client::scs_compute_pool(2), hw::client::compute_base(2));
+    assert_eq!(hw::client::scs_render_pool(0), hw::client::pb_heap(1));
+    assert_eq!(hw::client::scs_render_pool(2), hw::client::CT);
+    assert!(hw::client::CT + hw::client::CT_SIZE <= @LOWER_WORK@);
 }
 
 #[test]
@@ -620,12 +842,21 @@ with tempfile.TemporaryDirectory(prefix='m4-rust-rt-') as name:
     for part in ['compute.rs', 'render.rs']:
         (staged / 'encode' / part).write_text((BACKEND / 'encode' / part).read_text())
     (staged / 'encode.rs').write_text(encode_source + gates)
-    source = harness
+    # Existing synthetic queues model the standard window, including the 40-core
+    # negative control. Only the explicit T6031 fixture gets the wide map.
+    source = harness.replace('Config { supports_render_scs:',
+                             'Config { num_clusters: 1, supports_render_scs:')
+    source = source.replace('Context { vm: &vm, usc_base:',
+                            'Context { wide_render_scs: false, vm: &vm, usc_base:')
+    source = source.replace('@WIDE@', function(hw, 'wide_render_scs'))
+    source = source.replace('@SCRATCH@', scratch)
     for key, value in {'@FLAT@': str(FLAT), '@ADMISSION@': admission, '@CONVERSION@': conversion,
                        '@RESERVE@': reserve, '@LONG@': long, '@CLIENT@': client}.items():
         source = source.replace(key, value)
     source = source.replace('#[path = "@BACKEND@/encode.rs"]', '#[path = "' + str(staged / 'encode.rs') + '"]')
     source = source.replace('@BACKEND@', str(BACKEND))
+    source = source.replace('@RENDER_SCS_CORES@', ', '.join(map(str, render_scs_cores.values())))
+    source = source.replace('@LOWER_WORK@', lower_work[0][0])
     source += '\n#[test] fn render_gate_is_on() { assert!(encode::render_encoder_gate()); }\n'
     test = directory / 'test.rs'
     test.write_text(source)
@@ -640,8 +871,9 @@ with tempfile.TemporaryDirectory(prefix='m4-rust-rt-') as name:
 (OUT / 'ray-tracing-host.json').write_text(json.dumps({
     'result': 'pass', 'tests': tests, 'feature_word': hex(features),
     'scope': 'Production rt.rs, recovery/logic.rs and TA/FS/compute encoders, with command.rs admission and '
-             'engine.rs conversion copied verbatim; VM spans mocked. No GPU, firmware or Mesa.',
+             'engine.rs conversion, queue.rs reservation and submit scratch fields. VM spans mocked. '
+             'No GPU, firmware or Mesa.',
     'source_sha256': {name: hashlib.sha256((BACKEND / name).read_bytes()).hexdigest() for name in
-                      ['rt.rs', 'recovery/logic.rs', 'command.rs', 'engine.rs', 'params.rs', 'encode.rs', 'hw.rs',
-                       'encode/compute.rs', 'encode/render.rs']},
+                      ['rt.rs', 'recovery/logic.rs', 'command.rs', 'engine.rs', 'queue.rs', 'params.rs',
+                       'encode.rs', 'hw.rs', 'encode/compute.rs', 'encode/render.rs']},
 }, indent=2) + '\n')

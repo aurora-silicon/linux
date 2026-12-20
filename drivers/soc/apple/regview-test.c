@@ -390,6 +390,7 @@ static void regview_test_tables_counts(struct kunit *test)
 		/* ten bus fault and seven queue fault counters */
 		{ "apple,t8112-spmi-sideband", 17, 1 },
 		/* sixteen fault counters of the primary bus */
+		{ "apple,t8103-spmi-monitor", 16, 2 },
 		{ "apple,t6000-spmi-monitor", 16, 2 },
 	};
 	unsigned int i;
@@ -411,14 +412,48 @@ static void regview_test_tables_counts(struct kunit *test)
  */
 static void regview_test_spmi_monitor_no_queue(struct kunit *test)
 {
-	const struct apple_regview_hw *hw =
-		regview_test_hw("apple,t6000-spmi-monitor");
-	unsigned int i;
+	static const char *const compats[] = {
+		"apple,t8103-spmi-monitor",
+		"apple,t6000-spmi-monitor",
+	};
+	unsigned int c, i;
 
-	KUNIT_ASSERT_NOT_NULL(test, hw);
-	for (i = 0; i < hw->nr_ranges; i++)
-		KUNIT_EXPECT_EQ_MSG(test, hw->ranges[i].reg, SPMI_MON_COUNTERS,
-				    "%s", hw->ranges[i].name);
+	for (c = 0; c < ARRAY_SIZE(compats); c++) {
+		const struct apple_regview_hw *hw = regview_test_hw(compats[c]);
+		struct regview_test_ctx *ctx;
+		const char *want;
+
+		KUNIT_ASSERT_NOT_NULL_MSG(test, hw, "%s", compats[c]);
+		for (i = 0; i < hw->nr_ranges; i++)
+			KUNIT_EXPECT_EQ_MSG(test, hw->ranges[i].reg, SPMI_MON_COUNTERS,
+					    "%s %s", compats[c], hw->ranges[i].name);
+		KUNIT_EXPECT_EQ_MSG(test, regview_test_extent(hw, 0), 0ULL,
+				    "%s reg 0", compats[c]);
+		KUNIT_EXPECT_EQ_MSG(test, regview_test_extent(hw, SPMI_MON_COUNTERS),
+				    0x78ULL, "%s reg 1", compats[c]);
+
+		ctx = regview_test_setup(test, hw, 0);
+		regview_test_fill(ctx);
+		regview_test_show(test, ctx);
+		KUNIT_EXPECT_EQ_MSG(test, regview_test_lines(ctx->seq_buf), 16U,
+				    "%s", compats[c]);
+		want = "1+0x0000000 bus-fault-count[0]: 0xa1000000\n";
+		KUNIT_EXPECT_TRUE_MSG(test, regview_test_starts(ctx, want),
+				      "%s", compats[c]);
+		want = "\n1+0x0000010 protocol-fault-count[0]: 0xa1000010\n";
+		KUNIT_EXPECT_TRUE_MSG(test, regview_test_has(ctx, want),
+				      "%s", compats[c]);
+		want = "\n1+0x0000074 queue-fault-count[6]: 0xa1000074\n";
+		KUNIT_EXPECT_TRUE_MSG(test, regview_test_has(ctx, want),
+				      "%s", compats[c]);
+		/* Fault queue (reg 0) and undocumented counter gaps are never read. */
+		KUNIT_EXPECT_NULL_MSG(test, strstr(ctx->seq_buf, "0+0x"),
+				      "%s", compats[c]);
+		KUNIT_EXPECT_NULL_MSG(test, strstr(ctx->seq_buf, "0x000000c"),
+				      "%s", compats[c]);
+		KUNIT_EXPECT_NULL_MSG(test, strstr(ctx->seq_buf, "0x0000028"),
+				      "%s", compats[c]);
+	}
 }
 
 /* The T8112 MCC planes live in reg[1]; reg[0] is never read. */
@@ -580,6 +615,96 @@ static void regview_test_fops_read_only(struct kunit *test)
 	KUNIT_EXPECT_NOT_NULL(test, fops->read);
 }
 
+/* Misaligned register offsets or strides would fault on Device MMIO reads. */
+static void regview_test_check_alignment(struct kunit *test)
+{
+	static const struct apple_regview_range bad_off1[] = {
+		{ 0, 0x1, 1, 0, "off1" },
+	};
+	static const struct apple_regview_range bad_off2[] = {
+		{ 0, 0x2, 1, 0, "off2" },
+	};
+	static const struct apple_regview_range bad_stride2[] = {
+		{ 0, 0x0, 2, 2, "stride2" },
+	};
+	static const struct apple_regview_range bad_stride6[] = {
+		{ 0, 0x0, 2, 6, "stride6" },
+	};
+	static const struct apple_regview_range good[] = {
+		{ 0, 0x4, 2, 8, "aligned" },
+	};
+	struct apple_regview_hw hw = { .nr_ranges = 1, .nr_regs = 1 };
+	struct apple_regview_map map = { .size = 0x100 };
+	struct apple_regview rv = { .hw = &hw, .maps = &map };
+
+	hw.ranges = bad_off1;
+	KUNIT_EXPECT_EQ(test, apple_regview_check(&rv), -EINVAL);
+	hw.ranges = bad_off2;
+	KUNIT_EXPECT_EQ(test, apple_regview_check(&rv), -EINVAL);
+	hw.ranges = bad_stride2;
+	KUNIT_EXPECT_EQ(test, apple_regview_check(&rv), -EINVAL);
+	hw.ranges = bad_stride6;
+	KUNIT_EXPECT_EQ(test, apple_regview_check(&rv), -EINVAL);
+	hw.ranges = good;
+	KUNIT_EXPECT_EQ(test, apple_regview_check(&rv), 0);
+}
+
+/*
+ * Even when a 64-bit aperture exceeds 4 GiB, ranges whose offsets cross the
+ * 32-bit boundary must be rejected so show() cannot wrap u32 offsets.
+ */
+static void regview_test_check_4gib_wrap(struct kunit *test)
+{
+#ifdef CONFIG_PHYS_ADDR_T_64BIT
+	static const struct apple_regview_range cross_end[] = {
+		{ 0, 0xfffffffc, 2, 0, "wrap" },
+	};
+	static const struct apple_regview_range cross_stride[] = {
+		{ 0, 0x10, 3, 0x80000000, "wrap" },
+	};
+	static const struct apple_regview_range at_top[] = {
+		{ 0, 0xfffffffc, 1, 0, "top" },
+	};
+	struct apple_regview_hw hw = { .nr_ranges = 1, .nr_regs = 1 };
+	struct apple_regview_map map = { .size = (resource_size_t)0x100000020ULL };
+	struct apple_regview rv = { .hw = &hw, .maps = &map };
+
+	hw.ranges = cross_end;
+	KUNIT_EXPECT_EQ(test, apple_regview_check(&rv), -EINVAL);
+	hw.ranges = cross_stride;
+	KUNIT_EXPECT_EQ(test, apple_regview_check(&rv), -EINVAL);
+	hw.ranges = at_top;
+	map.size = (resource_size_t)0x100000000ULL;
+	KUNIT_EXPECT_EQ(test, apple_regview_check(&rv), 0);
+#else
+	kunit_skip(test, "requires 64-bit resource_size_t");
+#endif
+}
+
+/* Empty tables and ranges with NULL names must be rejected. */
+static void regview_test_check_null_and_empty(struct kunit *test)
+{
+	static const struct apple_regview_range no_name[] = {
+		{ 0, 0x0, 1, 0, NULL },
+	};
+	static const struct apple_regview_range valid[] = {
+		{ 0, 0x0, 1, 0, "ok" },
+	};
+	struct apple_regview_hw hw = { .ranges = no_name, .nr_ranges = 1, .nr_regs = 1 };
+	struct apple_regview_map map = { .size = 0x100 };
+	struct apple_regview rv = { .hw = &hw, .maps = &map };
+
+	KUNIT_EXPECT_EQ(test, apple_regview_check(&rv), -EINVAL);
+
+	hw.ranges = valid;
+	hw.nr_ranges = 0;
+	KUNIT_EXPECT_EQ(test, apple_regview_check(&rv), -EINVAL);
+
+	hw.nr_ranges = 1;
+	hw.nr_regs = 0;
+	KUNIT_EXPECT_EQ(test, apple_regview_check(&rv), -EINVAL);
+}
+
 static struct kunit_case regview_test_cases[] = {
 	KUNIT_CASE(regview_test_stride_default),
 	KUNIT_CASE(regview_test_check_exact_fit),
@@ -600,6 +725,9 @@ static struct kunit_case regview_test_cases[] = {
 	KUNIT_CASE(regview_test_show_multi_entry),
 	KUNIT_CASE(regview_test_show_never_writes),
 	KUNIT_CASE(regview_test_fops_read_only),
+	KUNIT_CASE(regview_test_check_alignment),
+	KUNIT_CASE(regview_test_check_4gib_wrap),
+	KUNIT_CASE(regview_test_check_null_and_empty),
 	{}
 };
 

@@ -326,3 +326,523 @@ static struct kunit_suite admac_realign_suite = {
 };
 
 kunit_test_suite(admac_realign_suite);
+
+static struct admac_data *admac_test_sram_alloc(struct kunit *test,
+						bool t8152_layout,
+						bool split_channels,
+						u32 tx_size_reg,
+						u32 rx_size_reg)
+{
+	struct admac_data *ad;
+	void *regs;
+
+	ad = kunit_kzalloc(test, sizeof(*ad), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ad);
+	mutex_init(&ad->cache_alloc_lock);
+	ad->t8152_layout = t8152_layout;
+	ad->split_channels = split_channels;
+
+	regs = kunit_kzalloc(test, 0x100, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	ad->base = (void __iomem *)regs;
+	writel_relaxed(tx_size_reg, ad->base + REG_TX_SRAM_SIZE);
+	writel_relaxed(rx_size_reg, ad->base + REG_RX_SRAM_SIZE);
+
+	return ad;
+}
+
+/*
+ * T8152 uses 1 KiB blocks starting at 0x1000, yielding up to 59 blocks in
+ * the 16-bit size field (exceeding a 32-bit allocation bitmask) and places
+ * channel-count metadata in bits 31:24 of REG_{TX,RX}_SRAM_SIZE.
+ */
+static void admac_sram_t8152_over_32_blocks(struct kunit *test)
+{
+	struct admac_data *ad = admac_test_sram_alloc(test, true, false,
+						      0x2000fc00, 0x2000fc00);
+	u32 carveouts[59];
+	u32 extra = 0;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(carveouts); i++) {
+		u32 expected_base = T8152_SRAM_BASE + i * T8152_SRAM_BLOCK;
+		u32 base, size;
+
+		KUNIT_ASSERT_EQ(test,
+				admac_alloc_sram_carveout(ad, DMA_MEM_TO_DEV,
+							  &carveouts[i]), 0);
+		base = FIELD_GET(CHAN_SRAM_CARVEOUT_BASE, carveouts[i]);
+		size = FIELD_GET(CHAN_SRAM_CARVEOUT_SIZE, carveouts[i]);
+		KUNIT_EXPECT_EQ(test, ad->txcache.size, 0xfc00U);
+		KUNIT_EXPECT_EQ(test, base, expected_base);
+		KUNIT_EXPECT_EQ(test, size, T8152_SRAM_BLOCK);
+	}
+
+	KUNIT_EXPECT_EQ(test, admac_alloc_sram_carveout(ad, DMA_MEM_TO_DEV, &extra),
+			-EBUSY);
+
+	/* Free and re-allocate blocks >= 32 without overlap */
+	admac_free_sram_carveout(ad, DMA_MEM_TO_DEV, carveouts[32]);
+	admac_free_sram_carveout(ad, DMA_MEM_TO_DEV, carveouts[58]);
+
+	KUNIT_ASSERT_EQ(test, admac_alloc_sram_carveout(ad, DMA_MEM_TO_DEV, &extra), 0);
+	KUNIT_EXPECT_EQ(test, extra, carveouts[32]);
+
+	KUNIT_ASSERT_EQ(test, admac_alloc_sram_carveout(ad, DMA_MEM_TO_DEV, &extra), 0);
+	KUNIT_EXPECT_EQ(test, extra, carveouts[58]);
+
+	KUNIT_EXPECT_EQ(test, admac_alloc_sram_carveout(ad, DMA_MEM_TO_DEV, &extra),
+			-EBUSY);
+
+	/* RX pool remains independent while TX is full */
+	KUNIT_ASSERT_EQ(test, admac_alloc_sram_carveout(ad, DMA_DEV_TO_MEM, &extra), 0);
+	KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(CHAN_SRAM_CARVEOUT_BASE, extra),
+			T8152_SRAM_BASE);
+}
+
+/*
+ * Legacy SRAM_CARVEOUT base is 16 bits, so usable SRAM cannot exceed 64 KiB
+ * (32 blocks of 2 KiB) even if the size register reports a larger value.
+ */
+static void admac_sram_clamp_over_64k(struct kunit *test)
+{
+	struct admac_data *ad = admac_test_sram_alloc(test, false, false,
+						      0x20000, 0x20000);
+	u32 carveout = 0;
+	unsigned int i;
+
+	for (i = 0; i < 32; i++) {
+		u32 base, size;
+
+		KUNIT_ASSERT_EQ(test,
+				admac_alloc_sram_carveout(ad, DMA_MEM_TO_DEV,
+							  &carveout), 0);
+		base = FIELD_GET(CHAN_SRAM_CARVEOUT_BASE, carveout);
+		size = FIELD_GET(CHAN_SRAM_CARVEOUT_SIZE, carveout);
+		KUNIT_EXPECT_EQ(test, base, i * SRAM_BLOCK);
+		KUNIT_EXPECT_EQ(test, size, SRAM_BLOCK);
+	}
+
+	KUNIT_EXPECT_EQ(test, admac_alloc_sram_carveout(ad, DMA_MEM_TO_DEV, &carveout),
+			-EBUSY);
+}
+
+/*
+ * Freeing an out-of-range, unaligned, trailing-tail, or reserved carveout base
+ * must be rejected without disturbing allocated blocks.
+ */
+static void admac_sram_free_rejects_invalid(struct kunit *test)
+{
+	struct admac_data *ad = admac_test_sram_alloc(test, true, false,
+						      0x2000ffff, 0x2000ffff);
+	struct admac_data *split = admac_test_sram_alloc(test, false, true,
+							 0x00108000, 0x00108000);
+	u32 c0 = 0, c1 = 0, c2 = 0, base;
+
+	KUNIT_ASSERT_EQ(test, admac_alloc_sram_carveout(ad, DMA_MEM_TO_DEV, &c0), 0);
+	KUNIT_ASSERT_EQ(test, admac_alloc_sram_carveout(ad, DMA_MEM_TO_DEV, &c1), 0);
+
+	/* Below T8152_SRAM_BASE */
+	admac_free_sram_carveout(ad, DMA_MEM_TO_DEV,
+				 FIELD_PREP(CHAN_SRAM_CARVEOUT_BASE, 0x0800));
+	/* Unaligned address inside block 0 must not clear block 0 */
+	admac_free_sram_carveout(ad, DMA_MEM_TO_DEV,
+				 FIELD_PREP(CHAN_SRAM_CARVEOUT_BASE,
+					    T8152_SRAM_BASE + 0x200));
+	/* Trailing partial tail (< sram->size 0xffff, but >= nblocks) */
+	admac_free_sram_carveout(ad, DMA_MEM_TO_DEV,
+				 FIELD_PREP(CHAN_SRAM_CARVEOUT_BASE, 0xfc00));
+
+	KUNIT_ASSERT_EQ(test, admac_alloc_sram_carveout(ad, DMA_MEM_TO_DEV, &c2), 0);
+	base = FIELD_GET(CHAN_SRAM_CARVEOUT_BASE, c2);
+	KUNIT_EXPECT_EQ(test, base, T8152_SRAM_BASE + 2 * T8152_SRAM_BLOCK);
+
+	/* split_channels reserves block 0 and masks upper metadata */
+	KUNIT_ASSERT_EQ(test, admac_alloc_sram_carveout(split, DMA_MEM_TO_DEV, &c0), 0);
+	KUNIT_EXPECT_EQ(test, split->txcache.size, 0x8000U);
+	base = FIELD_GET(CHAN_SRAM_CARVEOUT_BASE, c0);
+	KUNIT_EXPECT_EQ(test, base, SRAM_BLOCK);
+
+	admac_free_sram_carveout(split, DMA_MEM_TO_DEV,
+				 FIELD_PREP(CHAN_SRAM_CARVEOUT_BASE, 0));
+	KUNIT_ASSERT_EQ(test, admac_alloc_sram_carveout(split, DMA_MEM_TO_DEV, &c1), 0);
+	base = FIELD_GET(CHAN_SRAM_CARVEOUT_BASE, c1);
+	KUNIT_EXPECT_EQ(test, base, 2 * SRAM_BLOCK);
+}
+
+static struct kunit_case admac_sram_cases[] = {
+	KUNIT_CASE(admac_sram_t8152_over_32_blocks),
+	KUNIT_CASE(admac_sram_clamp_over_64k),
+	KUNIT_CASE(admac_sram_free_rejects_invalid),
+	{}
+};
+
+static struct kunit_suite admac_sram_suite = {
+	.name = "apple-admac-sram",
+	.test_cases = admac_sram_cases,
+};
+
+kunit_test_suite(admac_sram_suite);
+
+static void admac_test_tasklet_cb(struct tasklet_struct *t)
+{
+	struct admac_chan *adchan = from_tasklet(adchan, t, tasklet);
+
+	WRITE_ONCE(adchan->nperiod_acks, READ_ONCE(adchan->nperiod_acks) + 1);
+}
+
+static void admac_test_kill_tasklets_action(void *data)
+{
+	struct admac_data *ad = data;
+
+	admac_kill_tasklets(ad);
+}
+
+/*
+ * admac_kill_tasklets() drains scheduled channel tasklets across all channels
+ * before teardown returns, leaving TASKLET_STATE_SCHED and TASKLET_STATE_RUN
+ * cleared so no callback can run after ad is freed.
+ */
+static void admac_teardown_kills_scheduled_tasklets(struct kunit *test)
+{
+	struct admac_data *ad;
+	int i;
+
+	ad = kunit_kzalloc(test, struct_size(ad, channels, 4), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ad);
+	ad->nchannels = 4;
+
+	for (i = 0; i < ad->nchannels; i++) {
+		ad->channels[i].host = ad;
+		ad->channels[i].no = i;
+		tasklet_setup(&ad->channels[i].tasklet, admac_test_tasklet_cb);
+	}
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, admac_test_kill_tasklets_action, ad),
+			0);
+
+	/* Mix of scheduled (0, 3) and idle (1, 2) channels */
+	tasklet_schedule(&ad->channels[0].tasklet);
+	tasklet_schedule(&ad->channels[3].tasklet);
+	admac_kill_tasklets(ad);
+
+	for (i = 0; i < ad->nchannels; i++) {
+		int expected = (i == 0 || i == 3) ? 1 : 0;
+
+		KUNIT_EXPECT_FALSE(test, test_bit(TASKLET_STATE_SCHED,
+						  &ad->channels[i].tasklet.state));
+		KUNIT_EXPECT_FALSE(test, test_bit(TASKLET_STATE_RUN,
+						  &ad->channels[i].tasklet.state));
+		KUNIT_EXPECT_EQ(test, READ_ONCE(ad->channels[i].nperiod_acks), expected);
+	}
+
+	/* All channels scheduled and drained before teardown returns */
+	for (i = 0; i < ad->nchannels; i++) {
+		WRITE_ONCE(ad->channels[i].nperiod_acks, 0);
+		tasklet_schedule(&ad->channels[i].tasklet);
+	}
+	admac_kill_tasklets(ad);
+
+	for (i = 0; i < ad->nchannels; i++) {
+		KUNIT_EXPECT_FALSE(test, test_bit(TASKLET_STATE_SCHED,
+						  &ad->channels[i].tasklet.state));
+		KUNIT_EXPECT_FALSE(test, test_bit(TASKLET_STATE_RUN,
+						  &ad->channels[i].tasklet.state));
+		KUNIT_EXPECT_EQ(test, READ_ONCE(ad->channels[i].nperiod_acks), 1);
+	}
+
+	/* No callback fires after teardown */
+	cond_resched();
+	for (i = 0; i < ad->nchannels; i++)
+		KUNIT_EXPECT_EQ(test, READ_ONCE(ad->channels[i].nperiod_acks), 1);
+}
+
+static struct kunit_case admac_teardown_cases[] = {
+	KUNIT_CASE(admac_teardown_kills_scheduled_tasklets),
+	{}
+};
+
+static struct kunit_suite admac_teardown_suite = {
+	.name = "apple-admac-teardown",
+	.test_cases = admac_teardown_cases,
+};
+
+kunit_test_suite(admac_teardown_suite);
+
+struct admac_test_desc_rec {
+	dma_addr_t addr;
+	size_t len;
+};
+
+struct admac_test_desc_log {
+	struct admac_test_desc_rec entries[8];
+	unsigned int count;
+};
+
+static struct admac_test_desc_log *admac_test_active_log;
+
+static void admac_test_write_hw_desc_stub(struct admac_data *ad, int channo,
+					  dma_addr_t addr, size_t len)
+{
+	struct admac_test_desc_log *log = admac_test_active_log;
+
+	if (log && log->count < ARRAY_SIZE(log->entries)) {
+		log->entries[log->count].addr = addr;
+		log->entries[log->count].len = len;
+		log->count++;
+	}
+	if (log && log->count >= 4)
+		writel_relaxed(RING_FULL, ad->base + REG_DESC_RING(ad, channo));
+}
+
+static struct admac_data *admac_test_sleep_alloc(struct kunit *test,
+						 struct device *dev)
+{
+	struct admac_data *ad;
+	void *regs;
+	int i;
+
+	ad = kunit_kzalloc(test, struct_size(ad, channels, 2), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ad);
+	ad->nchannels = 2;
+	ad->dev = dev;
+	mutex_init(&ad->cache_alloc_lock);
+
+	regs = kunit_kzalloc(test, REG_CHAN_BASE(ad, 2) + 0x1000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	ad->base = (void __iomem *)regs;
+
+	for (i = 0; i < ad->nchannels; i++) {
+		ad->channels[i].host = ad;
+		ad->channels[i].no = i;
+		spin_lock_init(&ad->channels[i].lock);
+		INIT_LIST_HEAD(&ad->channels[i].submitted);
+		INIT_LIST_HEAD(&ad->channels[i].issued);
+		INIT_LIST_HEAD(&ad->channels[i].to_free);
+	}
+	dev_set_drvdata(dev, ad);
+	return ad;
+}
+
+static void admac_resume_early_marks_lost_with_pm_domain(struct kunit *test)
+{
+	struct dev_pm_domain dummy_pd = {};
+	struct device dev = {};
+	struct admac_data *ad;
+
+	ad = admac_test_sleep_alloc(test, &dev);
+
+	/* Controller without pm_domain (e.g. aop_admac) keeps state on s2idle/thaw. */
+	ad->ctl_programmed = true;
+	ad->channels[0].lost = false;
+	ad->channels[1].lost = false;
+	KUNIT_EXPECT_EQ(test, admac_resume_early(&dev), 0);
+	KUNIT_EXPECT_TRUE(test, ad->ctl_programmed);
+	KUNIT_EXPECT_FALSE(test, ad->channels[0].lost);
+	KUNIT_EXPECT_FALSE(test, ad->channels[1].lost);
+
+	/* Controller with pm_domain (e.g. ps_sio_adma) loses registers at noirq. */
+	dev.pm_domain = &dummy_pd;
+	KUNIT_EXPECT_EQ(test, admac_resume_early(&dev), 0);
+	KUNIT_EXPECT_FALSE(test, ad->ctl_programmed);
+	KUNIT_EXPECT_TRUE(test, ad->channels[0].lost);
+	KUNIT_EXPECT_TRUE(test, ad->channels[1].lost);
+
+#ifdef CONFIG_HIBERNATION
+	ad->ctl_programmed = true;
+	ad->channels[0].lost = false;
+	ad->channels[1].lost = false;
+	dev.pm_domain = NULL;
+	KUNIT_EXPECT_EQ(test, admac_restore_early(&dev), 0);
+	KUNIT_EXPECT_TRUE(test, ad->ctl_programmed);
+	KUNIT_EXPECT_FALSE(test, ad->channels[0].lost);
+
+	dev.pm_domain = &dummy_pd;
+	KUNIT_EXPECT_EQ(test, admac_restore_early(&dev), 0);
+	KUNIT_EXPECT_FALSE(test, ad->ctl_programmed);
+	KUNIT_EXPECT_TRUE(test, ad->channels[0].lost);
+	KUNIT_EXPECT_TRUE(test, ad->channels[1].lost);
+#endif
+}
+
+static void admac_pause_captures_reported_pos(struct kunit *test)
+{
+	struct device dev = {};
+	struct admac_data *ad;
+	struct admac_chan *adchan;
+	struct admac_tx tx;
+
+	ad = admac_test_sleep_alloc(test, &dev);
+	adchan = &ad->channels[0];
+	tx = admac_test_tx(0, 0);
+	tx.buf_addr = 0x10000000;
+	tx.buf_end = tx.buf_addr + tx.buf_len;
+	adchan->current_tx = &tx;
+
+	/* 1 completed report pending + 1024 bytes consumed in period 1. */
+	writel_relaxed(admac_test_ring(0, 1), ad->base + REG_REPORT_RING(ad, 0));
+	writel_relaxed(ADMAC_TEST_PERIOD - 1024, ad->base + REG_RESIDUE(ad, 0));
+
+	KUNIT_EXPECT_EQ(test, admac_pause(&adchan->chan), 0);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ad->base + REG_TX_STOP), BIT(0));
+	KUNIT_EXPECT_EQ(test, tx.reported_pos, ADMAC_TEST_PERIOD + 1024);
+
+	/* Pausing an already-lost channel preserves reported_pos without reading zeros. */
+	writel_relaxed(0, ad->base + REG_REPORT_RING(ad, 0));
+	writel_relaxed(0, ad->base + REG_RESIDUE(ad, 0));
+	adchan->lost = true;
+	KUNIT_EXPECT_EQ(test, admac_pause(&adchan->chan), 0);
+	KUNIT_EXPECT_EQ(test, tx.reported_pos, ADMAC_TEST_PERIOD + 1024);
+}
+
+static void admac_resume_lost_preserves_hw_ptr_playback(struct kunit *test)
+{
+	struct admac_test_desc_log log = {};
+	struct dma_slave_config cfg = {};
+	struct device dev = {};
+	struct admac_data *ad;
+	struct admac_chan *adchan;
+	struct admac_tx tx;
+	struct admac_residue_read r;
+	size_t pos;
+
+	ad = admac_test_sleep_alloc(test, &dev);
+	adchan = &ad->channels[0];
+	adchan->carveout = 0x00400000;
+
+	cfg.direction = DMA_MEM_TO_DEV;
+	cfg.dst_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
+	cfg.dst_port_window_size = 4;
+	KUNIT_ASSERT_EQ(test, admac_device_config(&adchan->chan, &cfg), 0);
+
+	tx = admac_test_tx(0, ADMAC_TEST_PERIOD + 1024);
+	tx.buf_addr = 0x20000000;
+	tx.buf_end = tx.buf_addr + tx.buf_len;
+	adchan->current_tx = &tx;
+	adchan->lost = true;
+	writel_relaxed(0, ad->base + REG_BUS_WIDTH(ad, 0));
+	writel_relaxed(0, ad->base + REG_CHAN_SRAM_CARVEOUT(ad, 0));
+
+	admac_test_active_log = &log;
+	kunit_activate_static_stub(test, admac_write_hw_desc,
+				   admac_test_write_hw_desc_stub);
+
+	KUNIT_ASSERT_EQ(test, admac_resume(&adchan->chan), 0);
+	admac_test_active_log = NULL;
+
+	KUNIT_EXPECT_FALSE(test, adchan->lost);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ad->base + REG_CHAN_SRAM_CARVEOUT(ad, 0)),
+			adchan->carveout);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ad->base + REG_BUS_WIDTH(ad, 0)),
+			BUS_WIDTH_32BIT | BUS_WIDTH_FRAME_4_WORDS);
+	KUNIT_EXPECT_EQ(test, tx.reclaimed_pos, ADMAC_TEST_PERIOD);
+	KUNIT_EXPECT_EQ(test, tx.reported_pos, ADMAC_TEST_PERIOD + 1024);
+
+	KUNIT_ASSERT_EQ(test, log.count, 4);
+	KUNIT_EXPECT_EQ(test, log.entries[0].addr,
+			tx.buf_addr + ADMAC_TEST_PERIOD + 1024);
+	KUNIT_EXPECT_EQ(test, log.entries[0].len, ADMAC_TEST_PERIOD - 1024);
+	KUNIT_EXPECT_EQ(test, log.entries[1].addr,
+			tx.buf_addr + 2 * ADMAC_TEST_PERIOD);
+	KUNIT_EXPECT_EQ(test, log.entries[1].len, ADMAC_TEST_PERIOD);
+
+	/* Immediate residue read after resume must match reported_pos (no hw_ptr step back). */
+	r = admac_test_read(admac_test_ring(0, 0), ADMAC_TEST_PERIOD - 1024);
+	KUNIT_ASSERT_TRUE(test, admac_cyclic_pos(&tx, &r, &pos));
+	KUNIT_EXPECT_EQ(test, pos, ADMAC_TEST_PERIOD + 1024);
+
+	/* 256 bytes later, position advances smoothly. */
+	r = admac_test_read(admac_test_ring(0, 0), ADMAC_TEST_PERIOD - 1280);
+	KUNIT_ASSERT_TRUE(test, admac_cyclic_pos(&tx, &r, &pos));
+	KUNIT_EXPECT_EQ(test, pos, ADMAC_TEST_PERIOD + 1280);
+}
+
+static void admac_resume_lost_realigns_capture_and_wraps(struct kunit *test)
+{
+	struct admac_test_desc_log log = {};
+	struct device dev = {};
+	struct admac_data *ad;
+	struct admac_chan *adchan;
+	struct admac_tx tx;
+
+	ad = admac_test_sleep_alloc(test, &dev);
+	adchan = &ad->channels[1];
+	adchan->realign_bytes = 16;
+
+	admac_test_active_log = &log;
+	kunit_activate_static_stub(test, admac_write_hw_desc,
+				   admac_test_write_hw_desc_stub);
+
+	/* Case 1: unaligned mid-period capture rounds up to frame boundary. */
+	tx = admac_test_tx(0, ADMAC_TEST_PERIOD + 20);
+	tx.buf_addr = 0x30000000;
+	tx.buf_end = tx.buf_addr + tx.buf_len;
+	adchan->current_tx = &tx;
+	adchan->lost = true;
+	KUNIT_ASSERT_EQ(test, admac_resume(&adchan->chan), 0);
+	KUNIT_ASSERT_GE(test, log.count, 2U);
+	KUNIT_EXPECT_EQ(test, tx.reclaimed_pos, ADMAC_TEST_PERIOD);
+	KUNIT_EXPECT_EQ(test, tx.reported_pos, ADMAC_TEST_PERIOD + 32);
+	KUNIT_EXPECT_EQ(test, log.entries[0].addr,
+			tx.buf_addr + ADMAC_TEST_PERIOD + 32);
+	KUNIT_EXPECT_EQ(test, log.entries[0].len, ADMAC_TEST_PERIOD - 32);
+
+	/* Case 2: near end of 2*buf_len wraps cleanly to period 0, offset 0. */
+	memset(&log, 0, sizeof(log));
+	writel_relaxed(0, ad->base + REG_DESC_RING(ad, 1));
+	tx = admac_test_tx(2 * ADMAC_TEST_BUFFER - ADMAC_TEST_PERIOD,
+			   2 * ADMAC_TEST_BUFFER - 12);
+	tx.buf_addr = 0x30000000;
+	tx.buf_end = tx.buf_addr + tx.buf_len;
+	adchan->current_tx = &tx;
+	adchan->lost = true;
+	KUNIT_ASSERT_EQ(test, admac_resume(&adchan->chan), 0);
+	admac_test_active_log = NULL;
+
+	KUNIT_ASSERT_GE(test, log.count, 2U);
+	KUNIT_EXPECT_EQ(test, tx.reclaimed_pos, 0);
+	KUNIT_EXPECT_EQ(test, tx.reported_pos, 0);
+	KUNIT_EXPECT_EQ(test, log.entries[0].addr, tx.buf_addr);
+	KUNIT_EXPECT_EQ(test, log.entries[0].len, ADMAC_TEST_PERIOD);
+}
+
+static void admac_tx_status_while_lost_uses_reported_pos(struct kunit *test)
+{
+	struct dma_tx_state state = {};
+	struct device dev = {};
+	struct admac_data *ad;
+	struct admac_chan *adchan;
+	struct admac_tx tx;
+	dma_cookie_t cookie = 7;
+
+	ad = admac_test_sleep_alloc(test, &dev);
+	adchan = &ad->channels[0];
+	adchan->chan.cookie = cookie;
+	adchan->chan.completed_cookie = cookie - 1;
+
+	tx = admac_test_tx(0, 2 * ADMAC_TEST_PERIOD + 512);
+	tx.tx.cookie = cookie;
+	adchan->current_tx = &tx;
+	adchan->lost = true;
+
+	KUNIT_EXPECT_EQ(test, admac_tx_status(&adchan->chan, cookie, &state),
+			DMA_IN_PROGRESS);
+	KUNIT_EXPECT_EQ(test, state.residue,
+			ADMAC_TEST_BUFFER - (2 * ADMAC_TEST_PERIOD + 512));
+}
+
+static struct kunit_case admac_sleep_cases[] = {
+	KUNIT_CASE(admac_resume_early_marks_lost_with_pm_domain),
+	KUNIT_CASE(admac_pause_captures_reported_pos),
+	KUNIT_CASE(admac_resume_lost_preserves_hw_ptr_playback),
+	KUNIT_CASE(admac_resume_lost_realigns_capture_and_wraps),
+	KUNIT_CASE(admac_tx_status_while_lost_uses_reported_pos),
+	{}
+};
+
+static struct kunit_suite admac_sleep_suite = {
+	.name = "apple-admac-sleep",
+	.test_cases = admac_sleep_cases,
+};
+
+kunit_test_suite(admac_sleep_suite);

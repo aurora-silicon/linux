@@ -109,6 +109,21 @@ struct avd_hevc_ctx {
 	struct avd_hevc_bank *b;
 
 	int submit_num;
+
+	/* Reusable per-context control and tile-map scratch for avd_hevc_run(). */
+	struct {
+		struct v4l2_ctrl_hevc_decode_params decode;
+		struct v4l2_ctrl_hevc_sps sps;
+		struct v4l2_ctrl_hevc_pps pps;
+		struct v4l2_ctrl_hevc_scaling_matrix scaling_matrix;
+		struct v4l2_ctrl_hevc_slice_params *sl;
+		unsigned int sl_cap;
+		u32 *ep;
+		unsigned int ep_cap;
+		u32 *ctb_addr_rs_to_ts;
+		u32 *tile_ids;
+		size_t tile_ctbs_cap;
+	} scratch;
 };
 
 static void stream_refs(struct avd_ctx *ctx, struct avd_hevc_run *run)
@@ -665,7 +680,7 @@ static void stream_slice_mv(struct avd_ctx *ctx, struct avd_hevc_run *run,
 		dma_addr_t mv_color_addr =
 			vb2_dma_contig_plane_dma_addr(&ref->base.vb.vb2_buf,
 						      0) +
-			round_down(ref->base.vb.planes[0].length -
+			round_down(vb2_plane_size(&ref->base.vb.vb2_buf, 0) -
 				   mv_color_size(fmt_width(ctx), fmt_height(ctx)),
 				   AVD_ALIGN);
 		pusha(mv_color_addr, "slc_bd4_sps_tile_addr2_lsb8",
@@ -679,9 +694,7 @@ static void set_slice(struct avd_ctx *ctx, struct avd_hevc_run *run,
 {
 	dma_addr_t slc_addr =
 		run->base.coded_in + offset + sl->data_byte_offset;
-	push(AVD_OP_CODED_DATA | flags | AVD_OP_CODED_DATA_ADDR(slc_addr >> 32),
-	     "cm3_cmd_set_coded_slice");
-	push((u32)(slc_addr & 0xffffffff), "slc_bd8_slice_addr");
+	push_coded_data(ctx, slc_addr, flags);
 	push(size, "slc_bdc_slice_size");
 }
 
@@ -940,16 +953,21 @@ static int stream_slices(struct avd_ctx *ctx, struct avd_hevc_run *run)
 				new_offset = size + sl->data_byte_offset;
 			}
 
-			tile_id = tile_info->tile_ids
-					  [tile_info->ctb_addr_rs_to_ts
-						   [sl->slice_segment_addr]];
-			last_tile_id =
-				first_slice ?
-					-1 :
-					tile_info->tile_ids
-						[tile_info->ctb_addr_rs_to_ts
-							 [run->sl[s - 1]
-								  .slice_segment_addr]];
+			if (tiles_enabled) {
+				tile_id = tile_info->tile_ids
+						  [tile_info->ctb_addr_rs_to_ts
+							   [sl->slice_segment_addr]];
+				last_tile_id =
+					first_slice ?
+						-1 :
+						tile_info->tile_ids
+							[tile_info->ctb_addr_rs_to_ts
+								 [run->sl[s - 1]
+									  .slice_segment_addr]];
+			} else {
+				tile_id = 0;
+				last_tile_id = first_slice ? -1 : 0;
+			}
 
 			slice_flag = 0;
 			if (first_slice || tile_id != last_tile_id ||
@@ -966,7 +984,7 @@ static int stream_slices(struct avd_ctx *ctx, struct avd_hevc_run *run)
 			col = pos % num_cols;
 			/* More tiles than the boundary tables describe */
 			if (tiles_enabled && (slice_flag & NEW_TILE_ID) &&
-			    row + 1 >= ARRAY_SIZE(tile_info->row_bd))
+			    row > pps->num_tile_rows_minus1)
 				return -EINVAL;
 
 			/*
@@ -1042,19 +1060,8 @@ static enum avd_image_fmt
 avd_hevc_sps_image_fmt(const struct v4l2_ctrl_hevc_sps *sps)
 {
 	/* avd_hevc_validate_sps() refuses 4:4:4 and depths other than 8/10. */
-	if (sps->bit_depth_luma_minus8 == 0) {
-		if (sps->chroma_format_idc == 2)
-			return AVD_IMG_FMT_422_8BIT;
-		else
-			return AVD_IMG_FMT_420_8BIT;
-	} else if (sps->bit_depth_luma_minus8 == 2) {
-		if (sps->chroma_format_idc == 2)
-			return AVD_IMG_FMT_422_10BIT;
-		else
-			return AVD_IMG_FMT_420_10BIT;
-	}
-
-	return AVD_IMG_FMT_ANY;
+	return avd_sps_image_fmt(sps->bit_depth_luma_minus8,
+				 sps->chroma_format_idc);
 }
 
 static enum avd_image_fmt avd_hevc_get_image_fmt(struct avd_ctx *ctx,
@@ -1152,10 +1159,12 @@ avd_hevc_check_slices(const struct v4l2_ctrl_hevc_sps *sps,
 		      u32 num_entry_points, u32 payload)
 {
 	bool tiles = pps->flags & V4L2_HEVC_PPS_FLAG_TILES_ENABLED;
+	u32 num_tiles = (u32)(pps->num_tile_columns_minus1 + 1) *
+			(pps->num_tile_rows_minus1 + 1);
 	u32 width, height, ep = 0, s, i, to;
 	s64 offset = 0, seg_offset, size, next;
 
-	if (payload > INT_MAX)
+	if (!num_slices || payload > INT_MAX)
 		return -EINVAL;
 	avd_hevc_pic_in_ctbs(sps, &width, &height);
 
@@ -1182,8 +1191,9 @@ avd_hevc_check_slices(const struct v4l2_ctrl_hevc_sps *sps,
 		}
 
 		to = tiles ? sl->num_entry_point_offsets + 1 : 1;
-		if (tiles && sl->num_entry_point_offsets >
-				     num_entry_points - ep)
+		if (tiles && (sl->num_entry_point_offsets >
+				      num_entry_points - ep ||
+			      sl->num_entry_point_offsets >= num_tiles - ep))
 			return -EINVAL;
 
 		seg_offset = 0;
@@ -1230,14 +1240,11 @@ avd_hevc_validate_sps_fmt(struct avd_ctx *ctx,
 	if (sps->bit_depth_luma_minus8 != 0 && sps->bit_depth_luma_minus8 != 2)
 		/* Only 8 and 10 bit have capture formats */
 		return -EINVAL;
-	if (sps->chroma_format_idc == 2 && sps->bit_depth_luma_minus8 == 2)
-		/* 4:2:2 10 bit would need P210, which is not offered */
-		return -EINVAL;
 	if (sps->chroma_format_idc > 2)
 		/*
 		 * 4:4:4 has no capture format, and its frames are never
 		 * completed: each times out and resets the whole decoder.
-		 * 4:0:0, 4:2:0 and 4:2:2 at 8 bits decode.
+		 * The capture formats cover 4:0:0, 4:2:0 and 4:2:2.
 		 */
 		return -EINVAL;
 
@@ -1259,7 +1266,7 @@ static int avd_hevc_alloc_bufs(struct avd_ctx *ctx, struct avd_hevc_bank *bank)
 	struct avd_dev *avd = ctx->dev;
 	int ret;
 
-	ret = avd_buf_alloc(avd, &bank->bufs.inst, fifo_size());
+	ret = avd_buf_alloc(avd, &bank->bufs.inst, ctx->fifo_size);
 	if (ret)
 		return ret;
 
@@ -1295,6 +1302,10 @@ static void avd_hevc_stop(struct avd_ctx *ctx)
 		avd_buf_free(avd, &bufs->sw_left);
 	}
 
+	kfree(hevc_ctx->scratch.sl);
+	kfree(hevc_ctx->scratch.ep);
+	kfree(hevc_ctx->scratch.ctb_addr_rs_to_ts);
+	kfree(hevc_ctx->scratch.tile_ids);
 	kfree(hevc_ctx);
 	ctx->priv = NULL;
 }
@@ -1359,6 +1370,16 @@ static void avd_hevc_done(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
 	buf->bank = 0;
 }
 
+static int avd_hevc_alloc_work_buf(struct avd_dev *avd, struct avd_buf *buf,
+				   size_t size)
+{
+	if (size && buf->cpu && buf->size >= size) {
+		memset(buf->cpu, 0, size);
+		return 0;
+	}
+	return avd_buf_alloc(avd, buf, size);
+}
+
 static int avd_hevc_alloc_scratch(struct avd_ctx *ctx, struct avd_hevc_run *run)
 {
 	struct avd_hevc_ctx *hevc_ctx = ctx->priv;
@@ -1394,52 +1415,52 @@ static int avd_hevc_alloc_scratch(struct avd_ctx *ctx, struct avd_hevc_run *run)
 				  tile_info->row_height[i] :
 				  max_row;
 
-	ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.ip_above,
-			    ((max_col * max_cu_width) / 4) * bit_depth);
+	ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.ip_above,
+				      ((max_col * max_cu_width) / 4) * bit_depth);
 	if (ret)
 		return ret;
 
-	ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.mv_above_info,
-			    ((max_col * max_cu_width) / 16) * 20);
+	ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.mv_above_info,
+				      ((max_col * max_cu_width) / 16) * 20);
 	if (ret)
 		return ret;
 
-	ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.lf_above,
-			    DIV_ROUND_UP(w, 16) * bit_depth * (10 + 6) +
-				    (cols - 1) * 256);
+	ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.lf_above,
+				      DIV_ROUND_UP(w, 16) * bit_depth * (10 + 6) +
+					      (cols - 1) * 256);
 	if (ret)
 		return ret;
 
-	ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.lf_above_info,
-			    DIV_ROUND_UP(w + 7, 16) * 36 + cols * 128);
+	ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.lf_above_info,
+				      DIV_ROUND_UP(w + 7, 16) * 36 + cols * 128);
 	if (ret)
 		return ret;
 
 	if (pps->flags & V4L2_HEVC_PPS_FLAG_TILES_ENABLED) {
-		ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.lf_left,
-				    ((max_row * max_cu_width) / 4) * 36 +
-					    144 /* why? */);
+		ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.lf_left,
+					      ((max_row * max_cu_width) / 4) * 36 +
+						      144 /* why? */);
 		if (ret)
 			return ret;
-		ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.lf_left_info,
-				    ((max_row * max_cu_width) / 4) * 9);
-		if (ret)
-			return ret;
-
-		ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.az_above,
-				    /* not sure if its cols or rows */
-				    DIV_ROUND_UP(w, 64) * 144 +
-					    (cols - 1) * 128);
+		ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.lf_left_info,
+					      ((max_row * max_cu_width) / 4) * 9);
 		if (ret)
 			return ret;
 
-		ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.sw_left,
-				    ((max_row * max_cu_width) / 4) * 216);
+		ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.az_above,
+					      /* not sure if its cols or rows */
+					      DIV_ROUND_UP(w, 64) * 144 +
+						      (cols - 1) * 128);
+		if (ret)
+			return ret;
+
+		ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.sw_left,
+					      ((max_row * max_cu_width) / 4) * 216);
 		if (ret)
 			return ret;
 	} else {
-		ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.az_above,
-				    DIV_ROUND_UP(w + 7, 16) * 4 * bit_depth);
+		ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.az_above,
+					      DIV_ROUND_UP(w + 7, 16) * 4 * bit_depth);
 		if (ret)
 			return ret;
 	}
@@ -1473,57 +1494,85 @@ static int avd_hevc_compute_tiles(struct avd_ctx *ctx, struct avd_hevc_run *run)
 	if (avd_hevc_check_tiles(sps, pps))
 		return -EINVAL;
 
-	tile_info->ctb_addr_rs_to_ts = kzalloc(
-		sizeof(*tile_info->ctb_addr_rs_to_ts) * pic_in_ctbs_size,
-		GFP_KERNEL);
-	if (!tile_info->ctb_addr_rs_to_ts)
-		return -ENOMEM;
-
-	tile_info->tile_ids = kzalloc(
-		sizeof(*tile_info->tile_ids) * pic_in_ctbs_size, GFP_KERNEL);
-	if (!tile_info->tile_ids)
-		return -ENOMEM;
-
-	if (tiles_enabled) {
-		if (pps->flags & V4L2_HEVC_PPS_FLAG_UNIFORM_SPACING) {
-			compute_tiles_uniform(run, log2_min_cb_size, width,
-					      height, pic_in_ctbs_width,
-					      pic_in_ctbs_height,
-					      tile_info->col_width,
-					      tile_info->row_height);
-		} else {
-			compute_tiles_non_uniform(run, log2_min_cb_size, width,
-						  height, pic_in_ctbs_width,
-						  pic_in_ctbs_height,
-						  tile_info->col_width,
-						  tile_info->row_height);
-		}
-
-		compute_bd(run, tile_info->col_bd, tile_info->row_bd,
-			   tile_info->col_width, tile_info->row_height);
-
-		/*
-		 * 6.5.1 CTB raster and tile scanning conversion process
-		 * (6-7) and (6-9)
-		 *
-		 * we really only need to know if tileidx != last tileidx
-		 * so doing all this is stupid
-		 */
-		compute_rs_to_ts(run, pic_in_ctbs_size, pic_in_ctbs_width,
-				 tile_info->col_bd, tile_info->row_bd,
-				 tile_info->col_width, tile_info->row_height,
-				 tile_info->ctb_addr_rs_to_ts);
-		compute_tile_ids(run, pic_in_ctbs_size, pic_in_ctbs_width,
-				 tile_info->col_bd,
-				 tile_info->row_bd,
-				 tile_info->ctb_addr_rs_to_ts,
-				 tile_info->tile_ids);
-	} else {
-		tile_info->col_width[0] =
-			(width + max_cu_width - 1) / max_cu_width;
-		tile_info->row_height[0] =
-			(height + max_cu_width - 1) / max_cu_width;
+	if (!tiles_enabled) {
+		tile_info->col_width[0] = pic_in_ctbs_width;
+		tile_info->row_height[0] = pic_in_ctbs_height;
+		return 0;
 	}
+
+	if (ctx) {
+		struct avd_hevc_ctx *hevc_ctx = ctx->priv;
+
+		if ((size_t)pic_in_ctbs_size > hevc_ctx->scratch.tile_ctbs_cap) {
+			u32 *rs_to_ts, *tile_ids;
+
+			rs_to_ts = krealloc_array(hevc_ctx->scratch.ctb_addr_rs_to_ts,
+						  pic_in_ctbs_size, sizeof(*rs_to_ts),
+						  GFP_KERNEL);
+			if (!rs_to_ts)
+				return -ENOMEM;
+			hevc_ctx->scratch.ctb_addr_rs_to_ts = rs_to_ts;
+
+			tile_ids = krealloc_array(hevc_ctx->scratch.tile_ids,
+						  pic_in_ctbs_size, sizeof(*tile_ids),
+						  GFP_KERNEL);
+			if (!tile_ids)
+				return -ENOMEM;
+			hevc_ctx->scratch.tile_ids = tile_ids;
+			hevc_ctx->scratch.tile_ctbs_cap = pic_in_ctbs_size;
+		}
+		memset(hevc_ctx->scratch.tile_ids, 0,
+		       sizeof(*tile_info->tile_ids) * pic_in_ctbs_size);
+		tile_info->ctb_addr_rs_to_ts = hevc_ctx->scratch.ctb_addr_rs_to_ts;
+		tile_info->tile_ids = hevc_ctx->scratch.tile_ids;
+	} else {
+		tile_info->ctb_addr_rs_to_ts =
+			kcalloc(pic_in_ctbs_size,
+				sizeof(*tile_info->ctb_addr_rs_to_ts),
+				GFP_KERNEL);
+		if (!tile_info->ctb_addr_rs_to_ts)
+			return -ENOMEM;
+
+		tile_info->tile_ids =
+			kcalloc(pic_in_ctbs_size, sizeof(*tile_info->tile_ids),
+				GFP_KERNEL);
+		if (!tile_info->tile_ids)
+			return -ENOMEM;
+	}
+
+	if (pps->flags & V4L2_HEVC_PPS_FLAG_UNIFORM_SPACING) {
+		compute_tiles_uniform(run, log2_min_cb_size, width,
+				      height, pic_in_ctbs_width,
+				      pic_in_ctbs_height,
+				      tile_info->col_width,
+				      tile_info->row_height);
+	} else {
+		compute_tiles_non_uniform(run, log2_min_cb_size, width,
+					  height, pic_in_ctbs_width,
+					  pic_in_ctbs_height,
+					  tile_info->col_width,
+					  tile_info->row_height);
+	}
+
+	compute_bd(run, tile_info->col_bd, tile_info->row_bd,
+		   tile_info->col_width, tile_info->row_height);
+
+	/*
+	 * 6.5.1 CTB raster and tile scanning conversion process
+	 * (6-7) and (6-9)
+	 *
+	 * we really only need to know if tileidx != last tileidx
+	 * so doing all this is stupid
+	 */
+	compute_rs_to_ts(run, pic_in_ctbs_size, pic_in_ctbs_width,
+			 tile_info->col_bd, tile_info->row_bd,
+			 tile_info->col_width, tile_info->row_height,
+			 tile_info->ctb_addr_rs_to_ts);
+	compute_tile_ids(run, pic_in_ctbs_size, pic_in_ctbs_width,
+			 tile_info->col_bd,
+			 tile_info->row_bd,
+			 tile_info->ctb_addr_rs_to_ts,
+			 tile_info->tile_ids);
 
 	return 0;
 }
@@ -1545,10 +1594,15 @@ int avd_hevc_kunit_compute_tiles(const struct v4l2_ctrl_hevc_sps *sps,
 	run->pps = pps;
 	ret = avd_hevc_compute_tiles(NULL, run);
 	if (!ret) {
+		size_t count;
+
 		avd_hevc_pic_in_ctbs(sps, &width, &height);
-		memcpy(tile_ids, run->tile_info.tile_ids,
-		       min_t(size_t, n, (size_t)width * height) *
-			       sizeof(*tile_ids));
+		count = min_t(size_t, n, (size_t)width * height);
+		if (run->tile_info.tile_ids)
+			memcpy(tile_ids, run->tile_info.tile_ids,
+			       count * sizeof(*tile_ids));
+		else
+			memset(tile_ids, 0, count * sizeof(*tile_ids));
 	}
 	kfree(run->tile_info.ctb_addr_rs_to_ts);
 	kfree(run->tile_info.tile_ids);
@@ -1603,40 +1657,12 @@ static void avd_hevc_normalize_slices(struct avd_hevc_run *run, u32 payload)
 	}
 }
 
-/*
- * A copy of a control's current value. The caller holds the control lock,
- * so the control must have been looked up before (v4l2_ctrl_find() takes
- * that lock too).
- */
-static void *avd_hevc_ctrl_dup(struct v4l2_ctrl *ctrl)
-{
-	if (!ctrl)
-		return NULL;
-	return kmemdup(ctrl->p_cur.p, ctrl->elems * ctrl->elem_size,
-		       GFP_KERNEL);
-}
-
-static void avd_hevc_free_run(struct avd_hevc_run *run)
-{
-	kfree(run->tile_info.ctb_addr_rs_to_ts);
-	kfree(run->tile_info.tile_ids);
-	kfree(run->sl);
-	kfree(run->entry_point_offsets);
-	kfree(run->decode);
-	kfree(run->sps);
-	kfree(run->pps);
-	kfree(run->scaling_matrix);
-}
-
 static int avd_hevc_run_preamble(struct avd_ctx *ctx, struct avd_hevc_run *run)
 {
+	struct avd_hevc_ctx *hevc_ctx = ctx->priv;
 	struct v4l2_ctrl *sl, *ep, *decode, *sps, *pps, *scaling;
 	u32 dst_len, mv_color_len;
-
-	if (!v4l2_ctrl_find(&ctx->ctrl_hdl, V4L2_CID_STATELESS_HEVC_SLICE_PARAMS) ||
-	    !v4l2_ctrl_find(&ctx->ctrl_hdl,
-			    V4L2_CID_STATELESS_HEVC_ENTRY_POINT_OFFSETS))
-		return -EINVAL;
+	int ret = 0;
 
 	/*
 	 * Apply the request's controls before reading them. Until then the
@@ -1651,12 +1677,17 @@ static int avd_hevc_run_preamble(struct avd_ctx *ctx, struct avd_hevc_run *run)
 	sl = v4l2_ctrl_find(&ctx->ctrl_hdl, V4L2_CID_STATELESS_HEVC_SLICE_PARAMS);
 	ep = v4l2_ctrl_find(&ctx->ctrl_hdl,
 			    V4L2_CID_STATELESS_HEVC_ENTRY_POINT_OFFSETS);
+	if (!sl || !ep)
+		return -EINVAL;
 	decode = v4l2_ctrl_find(&ctx->ctrl_hdl,
 				V4L2_CID_STATELESS_HEVC_DECODE_PARAMS);
 	sps = v4l2_ctrl_find(&ctx->ctrl_hdl, V4L2_CID_STATELESS_HEVC_SPS);
 	pps = v4l2_ctrl_find(&ctx->ctrl_hdl, V4L2_CID_STATELESS_HEVC_PPS);
 	scaling = v4l2_ctrl_find(&ctx->ctrl_hdl,
 				 V4L2_CID_STATELESS_HEVC_SCALING_MATRIX);
+
+	if (!decode || !sps || !pps || !scaling)
+		return -ENOMEM;
 
 	/*
 	 * Setting a larger dynamic array on a queued request reallocates the
@@ -1669,22 +1700,58 @@ static int avd_hevc_run_preamble(struct avd_ctx *ctx, struct avd_hevc_run *run)
 	 * while the job is built. The checks below and the builder must see
 	 * the same values, so take copies of those too.
 	 */
-	run->decode = avd_hevc_ctrl_dup(decode);
-	run->sps = avd_hevc_ctrl_dup(sps);
-	run->pps = avd_hevc_ctrl_dup(pps);
-	run->scaling_matrix = avd_hevc_ctrl_dup(scaling);
-	run->num_slices = sl->elems;
-	run->sl = kmemdup(sl->p_cur.p, sl->elems * sl->elem_size, GFP_KERNEL);
-	run->num_entry_point_offsets = ep->elems;
-	run->entry_point_offsets =
-		kmemdup(ep->p_cur.p, ep->elems * ep->elem_size, GFP_KERNEL);
-	v4l2_ctrl_unlock(sl);
-	if (!run->sl || !run->entry_point_offsets || !run->decode ||
-	    !run->sps || !run->pps || !run->scaling_matrix) {
-		avd_hevc_free_run(run);
-		avd_run_postamble(ctx, &run->base);
-		return -ENOMEM;
+	memcpy(&hevc_ctx->scratch.decode, decode->p_cur.p,
+	       sizeof(hevc_ctx->scratch.decode));
+	memcpy(&hevc_ctx->scratch.sps, sps->p_cur.p,
+	       sizeof(hevc_ctx->scratch.sps));
+	memcpy(&hevc_ctx->scratch.pps, pps->p_cur.p,
+	       sizeof(hevc_ctx->scratch.pps));
+	memcpy(&hevc_ctx->scratch.scaling_matrix, scaling->p_cur.p,
+	       sizeof(hevc_ctx->scratch.scaling_matrix));
+	run->decode = &hevc_ctx->scratch.decode;
+	run->sps = &hevc_ctx->scratch.sps;
+	run->pps = &hevc_ctx->scratch.pps;
+	run->scaling_matrix = &hevc_ctx->scratch.scaling_matrix;
+
+	if (sl->elems > hevc_ctx->scratch.sl_cap) {
+		struct v4l2_ctrl_hevc_slice_params *tmp;
+
+		tmp = krealloc_array(hevc_ctx->scratch.sl, sl->elems,
+				     sl->elem_size, GFP_KERNEL);
+		if (!tmp) {
+			ret = -ENOMEM;
+			goto unlock;
+		}
+		hevc_ctx->scratch.sl = tmp;
+		hevc_ctx->scratch.sl_cap = sl->elems;
 	}
+	if (sl->elems)
+		memcpy(hevc_ctx->scratch.sl, sl->p_cur.p,
+		       sl->elems * sl->elem_size);
+	run->num_slices = sl->elems;
+	run->sl = hevc_ctx->scratch.sl;
+
+	if (ep->elems > hevc_ctx->scratch.ep_cap) {
+		u32 *tmp;
+
+		tmp = krealloc_array(hevc_ctx->scratch.ep, ep->elems,
+				     ep->elem_size, GFP_KERNEL);
+		if (!tmp) {
+			ret = -ENOMEM;
+			goto unlock;
+		}
+		hevc_ctx->scratch.ep = tmp;
+		hevc_ctx->scratch.ep_cap = ep->elems;
+	}
+	if (ep->elems)
+		memcpy(hevc_ctx->scratch.ep, ep->p_cur.p,
+		       ep->elems * ep->elem_size);
+	run->num_entry_point_offsets = ep->elems;
+	run->entry_point_offsets = hevc_ctx->scratch.ep;
+unlock:
+	v4l2_ctrl_unlock(sl);
+	if (ret)
+		return ret;
 
 	dst_len = run->base.bufs.dst->vb2_buf.planes[0].length;
 
@@ -1705,13 +1772,20 @@ static int avd_hevc_run(struct avd_ctx *ctx)
 
 	ret = avd_hevc_run_preamble(ctx, &run);
 	if (ret)
-		return ret;
+		goto complete;
 
 	/* Also validate controls applied from a queued request before submission. */
 	ret = avd_hevc_validate_sps(ctx, run.sps);
 	if (!ret)
 		ret = avd_check_run_image_fmt(ctx,
 					      avd_hevc_sps_image_fmt(run.sps));
+	if (!ret)
+		ret = avd_check_ix_grid(ctx, run.sps->pic_width_in_luma_samples,
+					run.sps->pic_height_in_luma_samples);
+	/* Interchange images are 4:2:0; 4:0:0 and 4:2:2 have other planes. */
+	if (!ret && run.sps->chroma_format_idc != 1 &&
+	    avd_fmt_is_interchange(ctx->decoded_fmt.fmt.pix_mp.pixelformat))
+		ret = -EINVAL;
 	if (ret)
 		goto complete;
 
@@ -1755,7 +1829,6 @@ complete:
 	/* The request was applied; complete it on every way out. */
 	avd_run_postamble(ctx, &run.base);
 done:
-	avd_hevc_free_run(&run);
 	return ret;
 }
 

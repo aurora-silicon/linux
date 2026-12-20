@@ -6,9 +6,11 @@
 #include <kunit/device.h>
 #include <kunit/test.h>
 #include <kunit/test-bug.h>
+#include <linux/completion.h>
 #include <linux/module.h>
 #include <linux/property.h>
 #include <linux/reboot.h>
+#include <linux/regmap.h>
 #include <linux/suspend.h>
 #include <linux/usb/typec_mux.h>
 #include <linux/workqueue.h>
@@ -532,7 +534,7 @@ static void cd321x_tbt_sleep_follows_selected_state_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->set_calls, 2);
 }
 
-/* A plain TPS6598x has no struct cd321x around it: its shutdown stops nothing. */
+/* A plain TPS6598x has no struct cd321x around it: its shutdown has no USB4 session to stop. */
 static void cd321x_tbt_shutdown_plain_port_test(struct kunit *test)
 {
 	static const struct tipd_data plain = {
@@ -544,8 +546,160 @@ static void cd321x_tbt_shutdown_plain_port_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, tps);
 	tps->data = &plain;
 	mutex_init(&tps->lock);
-	tipd_shutdown(tps);
+	tipd_shutdown_usb4(tps);
 	KUNIT_EXPECT_EQ(test, ctx->set_calls, 0);
+}
+
+struct tipd_replug_test_ctx {
+	struct tps6598x tps;
+	struct completion started;
+	struct completion release;
+	struct delayed_work releaser;
+	bool finished;
+	bool saw_finished_at_cmd_idle;
+	unsigned int runs;
+	u8 observed_seconds;
+};
+
+static void tipd_replug_test_noop_poll(struct work_struct *work)
+{
+}
+
+static void tipd_replug_test_worker(struct work_struct *work)
+{
+	struct tps6598x *tps = container_of(work, struct tps6598x, replug_work);
+	struct tipd_replug_test_ctx *r = container_of(tps, struct tipd_replug_test_ctx, tps);
+
+	complete(&r->started);
+	wait_for_completion_timeout(&r->release, msecs_to_jiffies(2000));
+	r->observed_seconds = READ_ONCE(tps->replug_seconds);
+	WRITE_ONCE(r->runs, READ_ONCE(r->runs) + 1);
+	WRITE_ONCE(r->finished, true);
+}
+
+static void tipd_replug_test_release_work(struct work_struct *work)
+{
+	struct tipd_replug_test_ctx *r =
+		container_of(work, struct tipd_replug_test_ctx, releaser.work);
+
+	complete(&r->release);
+}
+
+static int tipd_replug_test_reg_read(void *context, const void *reg, size_t reg_size,
+				     void *val, size_t val_size)
+{
+	struct tipd_replug_test_ctx *r = context;
+
+	memset(val, 0, val_size);
+	if (reg_size == 1 && *(const u8 *)reg == 0x08)
+		r->saw_finished_at_cmd_idle = READ_ONCE(r->finished);
+	return 0;
+}
+
+static int tipd_replug_test_reg_write(void *context, const void *data, size_t count)
+{
+	return 0;
+}
+
+static const struct regmap_bus tipd_replug_test_bus = {
+	.read = tipd_replug_test_reg_read,
+	.write = tipd_replug_test_reg_write,
+};
+
+static const struct regmap_config tipd_replug_test_regmap_cfg = {
+	.reg_bits = 8,
+	.val_bits = 8,
+	.max_register = 0x7f,
+};
+
+static void tipd_replug_test_cleanup(void *data)
+{
+	struct tipd_replug_test_ctx *r = data;
+
+	complete_all(&r->release);
+	cancel_delayed_work_sync(&r->releaser);
+	tipd_port_list_del(&r->tps);
+}
+
+/*
+ * tipd_shutdown() must unlink the port from tipd_ports, wait for an in-flight
+ * replug_work before tipd_cmd_wait_idle(), and leave replug_work disabled.
+ */
+static void tipd_shutdown_quiesces_replug_work_test(struct kunit *test)
+{
+	static const struct tipd_data plain = {
+		.tps_struct_size = sizeof(struct tps6598x),
+	};
+	struct tipd_replug_test_ctx *r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
+	struct device *dev;
+
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	dev = kunit_device_register(test, "tipd-shutdown-replug-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	r->tps.dev = dev;
+	r->tps.data = &plain;
+	mutex_init(&r->tps.lock);
+	INIT_DELAYED_WORK(&r->tps.wq_poll, tipd_replug_test_noop_poll);
+	init_completion(&r->started);
+	init_completion(&r->release);
+	INIT_DELAYED_WORK(&r->releaser, tipd_replug_test_release_work);
+
+	r->tps.regmap = devm_regmap_init(dev, &tipd_replug_test_bus, r,
+					 &tipd_replug_test_regmap_cfg);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, r->tps.regmap);
+
+	tipd_port_list_add(&r->tps);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, tipd_replug_test_cleanup, r), 0);
+	INIT_WORK(&r->tps.replug_work, tipd_replug_test_worker);
+
+	KUNIT_ASSERT_EQ(test, tipd_replug_enqueue(&r->tps, 3), 0);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&r->started, msecs_to_jiffies(2000)), 0);
+
+	/* Release the running replug worker shortly after tipd_shutdown() enters. */
+	schedule_delayed_work(&r->releaser, msecs_to_jiffies(30));
+	tipd_shutdown(&r->tps);
+
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(r->finished));
+	KUNIT_EXPECT_TRUE(test, r->saw_finished_at_cmd_idle);
+	KUNIT_EXPECT_TRUE(test, list_empty(&r->tps.port_node));
+	KUNIT_EXPECT_EQ(test, tipd_replug_enqueue(&r->tps, 2), -ENODEV);
+	KUNIT_EXPECT_EQ(test, tipd_replug_request(&r->tps, 2), -ENODEV);
+	KUNIT_EXPECT_FALSE(test, queue_work(system_freezable_wq, &r->tps.replug_work));
+}
+
+/*
+ * While replug_work is executing (work_pending() false, work_busy() non-zero),
+ * a second enqueue must return -EBUSY without clobbering replug_seconds.
+ */
+static void tipd_replug_busy_rejects_concurrent_queue_test(struct kunit *test)
+{
+	struct tipd_replug_test_ctx *r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	mutex_init(&r->tps.lock);
+	init_completion(&r->started);
+	init_completion(&r->release);
+	INIT_DELAYED_WORK(&r->releaser, tipd_replug_test_release_work);
+
+	tipd_port_list_add(&r->tps);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, tipd_replug_test_cleanup, r), 0);
+	INIT_WORK(&r->tps.replug_work, tipd_replug_test_worker);
+
+	KUNIT_ASSERT_EQ(test, tipd_replug_enqueue(&r->tps, 5), 0);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&r->started, msecs_to_jiffies(2000)), 0);
+
+	/* Worker is now running: work_pending() is false, work_busy() is non-zero. */
+	KUNIT_EXPECT_FALSE(test, work_pending(&r->tps.replug_work));
+	KUNIT_EXPECT_NE(test, work_busy(&r->tps.replug_work), 0U);
+	KUNIT_EXPECT_EQ(test, tipd_replug_enqueue(&r->tps, 9), -EBUSY);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(r->tps.replug_seconds), 5);
+
+	complete(&r->release);
+	tipd_port_list_del(&r->tps);
+
+	KUNIT_EXPECT_EQ(test, READ_ONCE(r->observed_seconds), 5);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(r->runs), 1U);
 }
 
 static struct kunit_case cd321x_tbt_cases[] = {
@@ -564,6 +718,8 @@ static struct kunit_case cd321x_tbt_cases[] = {
 	KUNIT_CASE(cd321x_tbt_sleep_router_kept_up_test),
 	KUNIT_CASE(cd321x_tbt_sleep_follows_selected_state_test),
 	KUNIT_CASE(cd321x_tbt_shutdown_plain_port_test),
+	KUNIT_CASE(tipd_shutdown_quiesces_replug_work_test),
+	KUNIT_CASE(tipd_replug_busy_rejects_concurrent_queue_test),
 	{}
 };
 

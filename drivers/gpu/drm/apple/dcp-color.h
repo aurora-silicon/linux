@@ -26,6 +26,11 @@ struct dcp_color_request {
 	bool allow_dsc;
 	bool allow_unsafe_sdr;
 	bool default_rgb;
+	/*
+	 * The engine cannot run a DSC-compressed link (a T6050 external engine
+	 * without firmware clocks): never select a DSC-required color element.
+	 */
+	bool no_dsc;
 };
 
 static inline bool dcp_color_request_is_default(const struct dcp_color_request *req)
@@ -303,8 +308,8 @@ dcp_scan_color_modes(const struct dcp_display_mode *mode,
 
 			if ((e->flags & DCP_COLOR_FLAG_UNSAFE) && !allow_unsafe)
 				continue;
-			if ((e->flags & DCP_COLOR_FLAG_DSC) && hdr &&
-			    (!req->allow_dsc || allow_unsafe))
+			if ((e->flags & DCP_COLOR_FLAG_DSC) &&
+			    (req->no_dsc || (hdr && (!req->allow_dsc || allow_unsafe))))
 				continue;
 			if (allow_unsafe && hdr && mode->sdr_unsafe_max_bpp &&
 			    dcp_color_wire_bpp(fmt, e->depth) > mode->sdr_unsafe_max_bpp)
@@ -331,6 +336,24 @@ dcp_scan_color_modes(const struct dcp_display_mode *mode,
 	return best;
 }
 
+/*
+ * Whether @mode has an SDR color element that runs without DSC and is not
+ * unsafe: what a request with no_dsc and default SDR settings can select.
+ */
+static inline bool dcp_mode_has_dsc_free_sdr(const struct dcp_display_mode *mode)
+{
+	unsigned int i;
+
+	for (i = 0; i < mode->nr_colors; i++) {
+		const struct dcp_color_entry *e = &mode->colors[i];
+
+		if (e->eotf == DCP_EOTF_SDR_GAMMA &&
+		    !(e->flags & (DCP_COLOR_FLAG_DSC | DCP_COLOR_FLAG_UNSAFE)))
+			return true;
+	}
+	return false;
+}
+
 static inline int dcp_select_color_mode(const struct dcp_display_mode *mode,
 					const struct dcp_color_request *req,
 					struct dcp_color_mode *out)
@@ -339,15 +362,45 @@ static inline int dcp_select_color_mode(const struct dcp_display_mode *mode,
 	const struct dcp_color_entry *best;
 
 	if (dcp_color_request_is_default(req)) {
+		/*
+		 * The timing's own pick (or cached PQ pick) can be a
+		 * DSC-required element next to one that runs uncompressed:
+		 * without DSC, the scan below picks among the others.
+		 */
 		if (req->eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR &&
-		    req->colorspace == DRM_MODE_COLORIMETRY_DEFAULT)
+		    req->colorspace == DRM_MODE_COLORIMETRY_DEFAULT &&
+		    !(req->no_dsc && mode->color_mode_dsc))
 			return dcp_default_sdr_color(mode, out);
 		if (req->eotf == HDMI_EOTF_SMPTE_ST2084 &&
 		    (req->colorspace == DRM_MODE_COLORIMETRY_DEFAULT ||
-		     req->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB)) {
+		     req->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB) &&
+		    !(req->no_dsc && mode->pq_dsc)) {
 			if (!req->allow_hdr || mode->pq.score < 0)
 				return -EINVAL;
 			*out = mode->pq;
+			return 0;
+		}
+	}
+
+	/*
+	 * Compositors such as Hyprland always set "max bpc" (8 or 10), which
+	 * makes an otherwise default SDR request non-default and sends it to
+	 * the filtered scan below.  That scan skips UnsafeColorElementIDs, so
+	 * 4K60 behind the DP-to-HDMI 2.0 bridge falls to limited-range YCbCr
+	 * 4:2:0 although the timing's own default element (8-bit full-range
+	 * RGB, which iBoot and macOS drive on the same link) fits the bpc
+	 * limit.  Honour the default element whenever it fits.
+	 */
+	if (!hdr && req->max_bpc &&
+	    req->colorspace == DRM_MODE_COLORIMETRY_DEFAULT &&
+	    req->color_format == DRM_CONNECTOR_COLOR_FORMAT_AUTO &&
+	    req->broadcast_rgb == DRM_HDMI_BROADCAST_RGB_AUTO &&
+	    !(req->no_dsc && mode->color_mode_dsc)) {
+		struct dcp_color_mode def;
+
+		if (!dcp_default_sdr_color(mode, &def) &&
+		    def.eotf == DCP_EOTF_SDR_GAMMA && def.depth <= req->max_bpc) {
+			*out = def;
 			return 0;
 		}
 	}
@@ -378,6 +431,108 @@ static inline int dcp_select_color_mode(const struct dcp_display_mode *mode,
 		return -EINVAL;
 	dcp_color_mode_from_entry(out, best);
 	return 0;
+}
+
+/*
+ * Resolve the color element programmed during iomfb_modeset(). Falls back to
+ * the cached PQ or timing default when the request cannot be matched, while
+ * preserving req->no_dsc so a clockless engine never gets a DSC-required pick.
+ * Returns -EINVAL if req->no_dsc is set, the timing default needs DSC, and no
+ * uncompressed fallback candidate exists.
+ */
+static inline int
+dcp_resolve_modeset_color(struct dcp_display_mode *mode,
+			  const struct dcp_color_request *req,
+			  bool pq_requested,
+			  struct dcp_color_mode *selected,
+			  const struct dcp_color_mode **cmode_out)
+{
+	if (!dcp_select_color_mode(mode, req, selected)) {
+		mode->color_mode_id = selected->id;
+		*cmode_out = selected;
+		return 0;
+	}
+	if (pq_requested && mode->pq.score >= 0 &&
+	    !(req->no_dsc && mode->pq_dsc)) {
+		mode->color_mode_id = mode->pq.id;
+		*cmode_out = &mode->pq;
+		return 0;
+	}
+	if (req->no_dsc && mode->color_mode_dsc) {
+		struct dcp_color_request sdr = {
+			.eotf = HDMI_EOTF_TRADITIONAL_GAMMA_SDR,
+			.colorspace = DRM_MODE_COLORIMETRY_DEFAULT,
+			.color_format = DRM_CONNECTOR_COLOR_FORMAT_AUTO,
+			.broadcast_rgb = DRM_HDMI_BROADCAST_RGB_AUTO,
+			.allow_unsafe_sdr = req->allow_unsafe_sdr,
+			.default_rgb = req->default_rgb,
+			.no_dsc = true,
+		};
+
+		if (!dcp_select_color_mode(mode, &sdr, selected)) {
+			mode->color_mode_id = selected->id;
+			*cmode_out = selected;
+			return 0;
+		}
+		*cmode_out = NULL;
+		return -EINVAL;
+	}
+	if (mode->color_mode_id == mode->sdr_rgb.id)
+		*cmode_out = &mode->sdr_rgb;
+	else if (mode->color_mode_id == mode->sdr_444.id)
+		*cmode_out = &mode->sdr_444;
+	else if (mode->color_mode_id == mode->sdr.id)
+		*cmode_out = &mode->sdr;
+	else if (mode->color_mode_id == mode->best.id)
+		*cmode_out = &mode->best;
+	else
+		*cmode_out = NULL;
+	return 0;
+}
+
+/*
+ * Whether a T6050 external engine without firmware clocks (@unclocked) keeps
+ * off the color elements the firmware lists as DSC required
+ * (dcp_color_request.no_dsc).  On a Type-C output such a mode stays black
+ * (J716s, 2560x1600@240 over USB-C).  The fixed HDMI port, while it is not
+ * lent to a Type-C display, runs them: the K114s drives a Samsung S90F at
+ * 3840x2160@120 with DSC, and the firmware gives that timing no other element.
+ */
+static inline bool dcp_unclocked_refuses_dsc(bool unclocked, bool fixed_hdmi,
+					     bool typec_route)
+{
+	return unclocked && (typec_route || !fixed_hdmi);
+}
+
+/*
+ * Whether a timing is over what the link to the display carries, as the
+ * firmware judges it: every one of its SDR color elements is listed in the
+ * timing's UnsafeColorElementIDs (sdr_link_unsafe).  The firmware lists an
+ * element as unsafe when it does not vouch for the link at that rate: above
+ * the 340 MHz of an EDID's HDMI 1.4 block behind a USB-C to HDMI cable, or
+ * every 4K element of an HDMI TV that was in standby when the link came up.
+ *
+ * The backends that drove the T8140 and T8132 external processors before
+ * firmware 27 did not offer such a timing: the H17P external path drops a
+ * timing without a safe SDR element (a dock's 144 and 180 Hz timings), and
+ * the M4 backend uses no unsafe element and checks each timing against the
+ * link's rate and lanes.  On 27.2 those processors run the firmware-27
+ * backend, which parses their timings as any other and offered every one, so
+ * refuse such a timing on its Type-C outputs (@fw27_typec: DisplayPort alt
+ * mode or a Thunderbolt tunnel).  Two exceptions keep what works today:
+ *
+ *  - the timing the driver made the default (@is_default, its
+ *    DRM_MODE_TYPE_PREFERRED): a Dell S2725QS behind a USB-C to HDMI cable
+ *    gets every 3840x2160@60 element listed unsafe, yet runs it, as on
+ *    macOS (see dcp_external_default());
+ *  - the fixed HDMI port, which is not a Type-C output: behind its on-board
+ *    DP-to-HDMI converter the firmware lists 1080p180 and 1440p144 as unsafe
+ *    above HDMI 1.4's 340 MHz, and they run.
+ */
+static inline bool dcp_mode_beyond_link(const struct dcp_display_mode *mode,
+					bool is_default, bool fw27_typec)
+{
+	return fw27_typec && mode->sdr_link_unsafe && !is_default;
 }
 
 #endif /* __APPLE_DCP_COLOR_H__ */

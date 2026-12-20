@@ -200,12 +200,19 @@
 		iommus = <&sio_dart 1>;
 	};
 
-	pwm0: pwm@235040000 {
-		compatible = "apple,t8103-pwm", "apple,pwm";
+	/*
+	 * The FPWM0 instance, next to the keyboard backlight's FPWM1. No board
+	 * wires it to a consumer; bind it to pwm-apple so ps_fpwm0 completes
+	 * sync_state() and stays runtime-suspended.
+	 */
+	fpwm0: pwm@235040000 {
+		compatible = "apple,t8103-fpwm", "apple,s5l-fpwm";
 		reg = <0x2 0x35040000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 632 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_fpwm0>;
+		clocks = <&clkref>;
+		#pwm-cells = <2>;
 	};
 
 	spi4: spi@235110000 {
@@ -420,7 +427,6 @@
 		interrupts = <AIC_IRQ 515 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_pmp>;
-		status = "disabled";
 	};
 
 	pmp: coprocessor@23bc00000 {
@@ -480,10 +486,8 @@
 		power-domains = <&ps_pmp>, <&ps_pms_sram>;
 		#mbox-cells = <0>;
 		interrupt-names = "send-empty", "send-not-empty", "recv-empty", "recv-not-empty";
-		status = "disabled";
 	};
 
-	/* Keep disabled until qualified on live T8103: apple-spmi clears IRQ masks on probe. */
 	nub_spmi1: spmi@23d0e1300 {
 		compatible = "apple,t8103-spmi", "apple,spmi";
 		reg = <0x2 0x3d0e1300 0x0 0x100>,
@@ -491,11 +495,12 @@
 		      <0x2 0x3d0e0400 0x0 0x78>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 353 IRQ_TYPE_LEVEL_HIGH>;
+		apple,response-vector = <192>;
 		#address-cells = <2>;
 		#size-cells = <0>;
 		interrupt-controller;
 		#interrupt-cells = <2>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	/* Keep disabled: debug UART ownership hazard. */
@@ -521,6 +526,7 @@
 		      <0x2 0x4a828400 0x0 0x78>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 319 IRQ_TYPE_LEVEL_HIGH>;
+		apple,response-vector = <192>;
 		#address-cells = <2>;
 		#size-cells = <0>;
 		interrupt-controller;
@@ -713,6 +719,29 @@
 
 	soc_events: event-log@23b700000 {
 		compatible = "apple,t8103-event-log", "apple,soc-event-log";
+		/* The PMGR clock-mux block's source: its first access after a wake latches it. */
+		apple,wake-latched-sources = <2>;
+		/* ADT /arm-io/event-log-handler event-logs: <line reg offset> */
+		apple,event-logs = <0 0 0x5c0a4>,
+			<0 0 0x6a000>,
+			<1 1 0x5c308>,
+			<1 1 0x30048>,
+			<1 1 0x6c804>,
+			<2 2 0x28000>,
+			<2 2 0x6c004>,
+			<3 3 0x7c000>,
+			<4 4 0x3ff0>,
+			<5 5 0x3ff0>,
+			<6 6 0x3ff0>,
+			<7 7 0x3ff0>,
+			<8 8 0xff0>,
+			<9 9 0xff0>,
+			<10 10 0xff0>,
+			<11 11 0xff0>,
+			<12 12 0xff0>,
+			<13 13 0xff0>,
+			<14 14 0xff0>,
+			<15 15 0x1800>;
 		reg = <0x2 0x3b700000 0x0 0x8c000>,
 		      <0x2 0x3d280000 0x0 0x74000>,
 		      <0x2 0x3b000000 0x0 0x70000>,
@@ -751,16 +780,15 @@
 };
 
 &nub_spmi1 {
-	/* Keep disabled until apple,spmi-nvmem bounds are validated on T8103. */
 	simetra: pmic@f {
 		compatible = "apple,simetra-pmic", "apple,spmi-nvmem";
 		reg = <0xf SPMI_USID>;
-		status = "disabled";
+		read-only;
+		status = "okay";
 	};
 };
 
 &{/soc} {
-	/* Keep disabled: unbacked interrupt-controller referenced by pmic1. */
 	primary_spmi_monitor: spmi-monitor@23d0d8e00 {
 		compatible = "apple,t8103-spmi-monitor", "apple,spmi-monitor";
 		reg = <0x2 0x3d0d8e00 0x0 0x100>,
@@ -771,7 +799,7 @@
 		interrupt-controller;
 		#interrupt-cells = <2>;
 		#address-cells = <0>;
-		status = "disabled";
+		status = "okay";
 	};
 };
 
@@ -783,7 +811,19 @@
 	};
 };
 
+/*
+ * NFC controller (Stockholm): identified once, then kept off. VEN is SMC
+ * GPIO gP0f with output template 0x00800000, from the function-enable
+ * property of /arm-io/aop-spmi1/stockholm-spmi/stockholm across all
+ * T8103 boards, matching T600x and T8112-J413.
+ */
+&smc_gpio {
+	apple,output-templates = <0xf 0x00800000>;
+};
+
 &aop_spmi1 {
+	status = "okay";
+
 	stockholm: nfc@c {
 		compatible = "apple,t8103-stockholm-spmi", "apple,stockholm-spmi";
 		reg = <0xc SPMI_USID>;
@@ -795,23 +835,20 @@
 			     <164 IRQ_TYPE_NONE>,
 			     <165 IRQ_TYPE_NONE>,
 			     <166 IRQ_TYPE_NONE>;
-		status = "disabled";
+		interrupt-names = "event0", "event1", "event2", "error",
+				  "event4", "host-wake", "data-ready";
+		enable-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
+		status = "okay";
 	};
 };
 
 / {
-	/* Keep disabled: no clock driver yet; consumers like scaler0 would defer. */
 	peripheral_clocks: clock-controller {
 		compatible = "apple,t8103-pmgr-clocks", "apple,pmgr-clocks";
 		#clock-cells = <1>;
 		apple,pmgr = <&pmgr>;
-		status = "disabled";
+		status = "okay";
 	};
-};
-
-&pmic1 {
-	interrupt-parent = <&primary_spmi_monitor>;
-	interrupts = <2 IRQ_TYPE_NONE>;
 };
 
 &usb4_0_pcie_tunnel {
@@ -838,4 +875,14 @@
 		interrupts = <AIC_IRQ 852 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&apciec1_dart 15>;
 	};
+};
+
+/*
+ * Standard SPI chip-select setup/hold timing for the disabled Touch ID
+ * sensor node, matching t8103-j293.dts and t8103-j313.dts. mesa stays
+ * disabled on desktop boards without a built-in Touch ID sensor.
+ */
+&mesa {
+	spi-cs-setup-delay-ns = <20>;
+	spi-cs-hold-delay-ns = <20>;
 };

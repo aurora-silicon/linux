@@ -4,90 +4,53 @@
 
 #include "atc-tunnel.h"
 
-static void atc_tunnel_soc_qualification(struct kunit *test)
+static void atc_tunnel_phy_qualification(struct kunit *test)
 {
-	const struct {
-		const char *soc;
-		bool qualified;
-	} cases[] = {
-		{ "apple,t6020", true },
-		{ "apple,t6021", true },
-		{ "apple,t6022", false },
-		{ "apple,t8103", false },
-		{ "apple,t6000", false },
-		{ "apple,t6001", false },
-		{ "apple,t6002", false },
-		{ "apple,t8112", false },
-		{ "apple,t6030", false },
-		{ "apple,t6031", false },
+	static const char t602x[] = "apple,t6020-atcphy\0apple,t8103-atcphy";
+	static const char t8103[] = "apple,t8103-atcphy";
+	static const char root[] = "apple,t6020";
+	struct property compatible = {
+		.name = "compatible", .value = (void *)t602x, .length = sizeof(t602x),
 	};
-	unsigned int i;
+	struct device_node np = { .properties = &compatible };
 
-	for (i = 0; i < ARRAY_SIZE(cases); i++) {
-		struct property compatible = {
-			.name = "compatible", .value = (void *)cases[i].soc,
-			.length = strlen(cases[i].soc) + 1,
-		};
-		struct device_node root = { .properties = &compatible };
-
-		KUNIT_EXPECT_EQ(test, apple_atc_t602x_qualified(&root), cases[i].qualified);
-	}
-	KUNIT_EXPECT_FALSE(test, apple_atc_t602x_qualified(NULL));
-}
-
-static void atc_tunnel_core_qualification(struct kunit *test)
-{
-	const struct {
-		const char *compatible;
-		u64 base;
-		u64 size;
-		bool valid;
-	} cases[] = {
-		{ "apple,t6020-atcphy", 0x703000000ULL, 0x7048, true },
-		{ "apple,t6020-atcphy", 0xb03000000ULL, 0x7048, true },
-		{ "apple,t6020-atcphy", 0xf03000000ULL, 0x7048, true },
-		{ "apple,t6020-atcphy", 0x703000000ULL, 0x7047, false },
-		{ "apple,t6020-atcphy", 0x1303000000ULL, 0x4c000, false },
-		{ "apple,t6020-atcphy", 0x2703000000ULL, 0x4c000, false },
-		{ "apple,t8103-atcphy", 0x703000000ULL, 0x4c000, false },
-	};
-	unsigned int i;
-
-	for (i = 0; i < ARRAY_SIZE(cases); i++) {
-		struct property compatible = {
-			.name = "compatible", .value = (void *)cases[i].compatible,
-			.length = strlen(cases[i].compatible) + 1,
-		};
-		struct device_node np = { .properties = &compatible };
-
-		KUNIT_EXPECT_EQ(test,
-				apple_atc_t602x_core_valid(&np, cases[i].base, cases[i].size),
-				cases[i].valid);
-	}
-	KUNIT_EXPECT_FALSE(test, apple_atc_t602x_core_valid(NULL, 0x703000000ULL, 0x7048));
+	KUNIT_EXPECT_TRUE(test, apple_atc_t602x_phy(&np));
+	compatible.value = (void *)t8103;
+	compatible.length = sizeof(t8103);
+	KUNIT_EXPECT_FALSE(test, apple_atc_t602x_phy(&np));
+	compatible.value = (void *)root;
+	compatible.length = sizeof(root);
+	KUNIT_EXPECT_FALSE(test, apple_atc_t602x_phy(&np));
+	KUNIT_EXPECT_FALSE(test, apple_atc_t602x_phy(NULL));
 }
 
 static void atc_tunnel_wiring_gate(struct kunit *test)
 {
 	const struct {
 		bool own;
-		bool present;
-		bool valid;
+		u64 base;
+		u64 size;
 		int expected;
 	} cases[] = {
-		{ true, true, true, 0 },
-		{ false, true, true, -EOPNOTSUPP },
-		{ false, true, false, -EINVAL },
-		{ true, true, false, -EINVAL },
-		{ false, false, true, -EOPNOTSUPP },
-		{ false, false, false, -EOPNOTSUPP },
+		{ true, 0x703000000ULL, 0x7048, 0 },
+		{ true, 0xb03000000ULL, 0x7048, 0 },
+		{ true, 0xf03000000ULL, 0x7048, 0 },
+		{ true, 0x1303000000ULL, 0x4c000, 0 },
+		{ true, 0x2703000000ULL, 0x4c000, 0 },
+		{ true, 0x2b03000000ULL, 0x4c000, 0 },
+		{ true, 0x703000000ULL, 0x7047, -EINVAL },
+		{ true, 0x2f03000000ULL, 0x4c000, -EINVAL },
+		{ false, 0x703000000ULL, 0x4c000, -EOPNOTSUPP },
+		{ false, 0x1303000000ULL, 0x4c000, -EOPNOTSUPP },
+		{ false, 0x2703000000ULL, 0x4c000, -EOPNOTSUPP },
+		{ false, 0x2b03000000ULL, 0x4c000, -EOPNOTSUPP },
 	};
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(cases); i++)
 		KUNIT_EXPECT_EQ(test,
-				apple_atc_t602x_gate(cases[i].own, cases[i].present,
-						     cases[i].valid),
+				apple_atc_t602x_gate(cases[i].own, cases[i].base,
+						     cases[i].size),
 				cases[i].expected);
 }
 
@@ -151,13 +114,89 @@ static void atc_tunnel_t8132_one_rate(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_dp_tunnel_t8132_rate_ok(0x1e, 0x0a), -EBUSY);
 }
 
+/* Both links fall back from HBR2 to HBR, in either callback order. */
+static void atc_tunnel_t8132_retrain(struct kunit *test)
+{
+	struct apple_atcphy *atc = atcphy_test_alloc_dev(test, false);
+	struct phy *phy = kunit_kzalloc(test, sizeof(*phy), GFP_KERNEL);
+	const unsigned int source[] = { 2, 4 };
+	void __iomem *tx;
+	unsigned int first;
+
+	KUNIT_ASSERT_NOT_NULL(test, phy);
+	phy->ops = &apple_atc_dp_phy_ops;
+	phy_set_drvdata(phy, atc);
+	atcphy_test_fake_regs(test, atc);
+	atc->hw = &atcphy_hw_t8132;
+	atc->mode = APPLE_ATCPHY_MODE_USB4;
+	mutex_init(&atc->lock);
+	tx = atc->regs.core + ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0;
+
+	for (first = 0; first < 2; first++) {
+		unsigned int peer = 1 - first;
+		u32 gates = DPTX_PCLK1_ENABLE | DPTX_PCLK2_ENABLE;
+		u32 old = gates | FIELD_PREP(DPTX_PCLK1_SELECT, 1) |
+			  FIELD_PREP(DPTX_PCLK2_SELECT, 1);
+
+		atc->tunnel_clock_on = true;
+		atc->tunnel_rate = 0x14;
+		atc->tunnel_users = BIT(0) | BIT(1);
+		for (unsigned int i = 0; i < 2; i++) {
+			atc->tunnel_source[i] = source[i];
+			atc->tunnel_dpin_rate[i] = 0x14;
+		}
+		writel(old, tx);
+
+		/* Only the owner can give up a rate, and never on an invalid request. */
+		KUNIT_EXPECT_EQ(test, apple_atc_dp_tunnel_rate_source(phy, source[peer],
+								    first, 0x0a), -ESTALE);
+		KUNIT_EXPECT_EQ(test, apple_atc_dp_tunnel_rate_source(phy, source[first],
+								    first, 0xff), -EINVAL);
+		KUNIT_EXPECT_EQ(test, atc->tunnel_users, 3);
+		KUNIT_EXPECT_EQ(test, readl(tx), old);
+
+		/* One link still runs at HBR2. Leave all its clocks alone. */
+		KUNIT_EXPECT_EQ(test, apple_atc_dp_tunnel_rate_source(phy, source[first],
+								    first, 0x0a), -EBUSY);
+		KUNIT_ASSERT_EQ(test, atc->tunnel_users, BIT(peer));
+		KUNIT_EXPECT_EQ(test, atc->tunnel_dpin_rate[first], 0);
+		KUNIT_EXPECT_EQ(test, atc->tunnel_dpin_rate[peer], 0x14);
+		KUNIT_EXPECT_EQ(test, readl(tx), first ? old & ~DPTX_PCLK2_ENABLE : old);
+
+		/* Another refusal and a stop by the released input are harmless. */
+		KUNIT_EXPECT_EQ(test, apple_atc_dp_tunnel_rate_source(phy, source[first],
+								    first, 0x0a), -EBUSY);
+		KUNIT_EXPECT_EQ(test, apple_atc_dp_tunnel_rate_source(phy, source[first],
+								    first, 0), 0);
+		KUNIT_EXPECT_EQ(test, atc->tunnel_users, BIT(peer));
+		KUNIT_EXPECT_EQ(test, readl(tx), first ? old & ~DPTX_PCLK2_ENABLE : old);
+
+		/* The released stream can also return to the unchanged rate. */
+		KUNIT_ASSERT_EQ(test, apple_atc_dp_tunnel_rate_source(phy, source[first],
+								    first, 0x14), 0);
+		KUNIT_EXPECT_EQ(test, readl(tx), old);
+		KUNIT_EXPECT_EQ(test, atc->tunnel_users, 3);
+		KUNIT_ASSERT_EQ(test, apple_atc_dp_tunnel_rate_source(phy, source[first],
+								    first, 0x0a), -EBUSY);
+
+		/* The peer can now retune and the first stream can join it. */
+		KUNIT_ASSERT_EQ(test, apple_atc_dp_tunnel_rate_source(phy, source[peer],
+								    peer, 0x0a), 0);
+		KUNIT_ASSERT_EQ(test, apple_atc_dp_tunnel_rate_source(phy, source[first],
+								    first, 0x0a), 0);
+		KUNIT_EXPECT_EQ(test, atc->tunnel_users, 3);
+		KUNIT_EXPECT_EQ(test, readl(tx), gates | FIELD_PREP(DPTX_PCLK1_SELECT, 3) |
+					      FIELD_PREP(DPTX_PCLK2_SELECT, 3));
+	}
+}
+
 static struct kunit_case atc_tunnel_cases[] = {
 	KUNIT_CASE(atc_tunnel_t6030_clock_sources),
 	KUNIT_CASE(atc_tunnel_t8132_clock_sources),
 	KUNIT_CASE(atc_tunnel_t8132_one_rate),
+	KUNIT_CASE(atc_tunnel_t8132_retrain),
 	KUNIT_CASE(atc_tunnel_pclk_gates),
-	KUNIT_CASE(atc_tunnel_soc_qualification),
-	KUNIT_CASE(atc_tunnel_core_qualification),
+	KUNIT_CASE(atc_tunnel_phy_qualification),
 	KUNIT_CASE(atc_tunnel_wiring_gate),
 	{},
 };

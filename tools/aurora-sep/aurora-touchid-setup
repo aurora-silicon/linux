@@ -22,8 +22,9 @@ Where the bytes come from, read-only:
       comb { fdrd: IMG4 { IM4P, [0] seal-<CHIP>-<ECID> }, secb: trust bundle }
     The seal must name this Mac's CHIP, ECID and serial number and cover the
     record. The root key is rebuilt the same way from the MSRk record.
-  - Other Macs (M1, M2) keep a comb record in the container, which is
-    installed as carved.
+  - Other Macs (M1, M2) keep an FSCl comb record in the container: read from
+    the Hardware volume's factory cache when present (so fragmented APFS
+    extents stay intact), falling back to carving the container otherwise.
 The enclave alone verifies the signatures; these are provenance and
 structure checks.
 
@@ -64,7 +65,10 @@ import tempfile
 import time
 
 
-DEVICE = Path('/dev/disk/by-partlabel/iBootSystemContainer')
+ISC_PARTITION_NAME = 'iBootSystemContainer'
+ANS_DRIVER = 'nvme-apple'
+SYS_BLOCK = Path('/sys/class/block')
+DEV_ROOT = Path('/dev')
 STATE = Path('/var/lib/aurora-sep')
 RUN = Path('/run/aurora-sep')
 EXTRACTOR = Path('/usr/libexec/aurora/extract-mesa-calibration')
@@ -573,6 +577,8 @@ def live_identity(tree):
         policy = item.with_name('local-policy-manifest')
         if b'apple,sep' not in item.read_bytes().split(b'\0') or not policy.exists():
             continue
+        if not enabled(item.parent, tree):
+            continue
         try:
             properties = manifest(policy.read_bytes()).get(b'MANP', {})
         except Refused:
@@ -674,9 +680,11 @@ def installed_problem(data, serial):
 
 def fscl_record(data):
     """`data` when it is a comb record wrapping an FSCl image, which is
-    installed as carved. Its layout is checked as far as the extractor checks
-    it: comb, fdrd and secb, then IMG4 and the IM4P's FSCl type, version and
-    payload, read in order. The rest is the enclave's to verify."""
+    installed as carved or read from the Hardware volume. Its layout is checked
+    as far as the extractor checks it: comb, fdrd and secb, then IMG4 and the
+    IM4P's FSCl type, version and payload (with a CALB header in its first 64
+    bytes), plus IM4M and FSCl manifest markers after the IM4P. The rest is
+    the enclave's to verify."""
     der = DER(data)
     identifier, _, start, end = der.whole()
     fields = der.children(start, end, 1)
@@ -687,7 +695,8 @@ def fscl_record(data):
     if len(record) != 2 or der.text(record[0]) != b'fdrd' or record[1][1] != 0x04 or \
             in_order(der, fields[2][3], fields[2][4], 1) != [(0x16, b'secb')]:
         raise Refused('not an fdrd record with a secb')
-    inner = DER(data[record[1][3]:record[1][4]])
+    img4_bytes = data[record[1][3]:record[1][4]]
+    inner = DER(img4_bytes)
     identifier, _, start, end = inner.whole()
     first, im4p = in_order(inner, start, end, 2, values=False)
     if identifier != 0x30 or first != (0x16, b'IMG4') or im4p[0] != 0x30:
@@ -695,6 +704,11 @@ def fscl_record(data):
     kinds = in_order(inner, im4p[1], im4p[2], 4)
     if kinds[:2] != [(0x16, b'IM4P'), (0x16, b'FSCl')] or kinds[2][0] != 0x16 or kinds[3][0] != 0x04:
         raise Refused('not an FSCl calibration')
+    if b'CALB' not in kinds[3][1][:64]:
+        raise Refused('FSCl payload lacks its CALB header')
+    remainder = img4_bytes[im4p[2]:end]
+    if b'IM4M' not in remainder or b'FSCl' not in remainder:
+        raise Refused('IMG4 lacks an FSCl manifest')
     return data
 
 
@@ -750,6 +764,16 @@ def enabled(node, tree):
         node = node.parent
 
 
+def sep_present(tree):
+    """Whether the device tree has an enabled Secure Enclave node."""
+    for item in tree.rglob('compatible'):
+        if b'apple,sep' not in item.read_bytes().split(b'\0'):
+            continue
+        if enabled(item.parent, tree):
+            return True
+    return False
+
+
 def sensor_names(tree):
     """[calibration, root key] as the sensor's driver names them, from the
     fingerprint node's firmware-name list; None without an enabled
@@ -791,12 +815,14 @@ def factory(read):
         return {}, str(error)
 
 
-def carve(device, extractor, work=None):
+def carve(fd, extractor, work=None):
     """The calibration record the extractor carves from the container."""
     with tempfile.TemporaryDirectory(prefix='.extract-', dir=work) as tmp:
         output = Path(tmp) / 'calibration.bin'
-        done = subprocess.run([str(extractor), str(device), '--output', str(output)],
-                              capture_output=True, text=True)
+        # Keep the same verified ANS partition as the factory read. The device
+        # name can refer to a different disk by the time the extractor runs.
+        done = subprocess.run([str(extractor), f'/proc/self/fd/{fd}', '--output', str(output)],
+                              pass_fds=(fd,), capture_output=True, text=True)
         if done.returncode:
             reason = (done.stderr.strip().splitlines() or ['no output'])[-1]
             raise Refused(f'the extractor found no calibration ({reason})')
@@ -805,22 +831,39 @@ def carve(device, extractor, work=None):
         return output.read_bytes()
 
 
-def build(read, device, extractor, identity, names, work=None):
+def admit_fscl(records):
+    """The FSCl comb calibration read from the Hardware volume's factory cache."""
+    calibrations = [name for name in records if name.startswith('FSCl-')]
+    if len(calibrations) != 1:
+        raise Refused(f'expected exactly one FSCl record, found {len(calibrations)}')
+    source = records[calibrations[0]]
+    if len(source) > SOURCE_LIMIT:
+        raise Refused('oversized calibration')
+    return fscl_record(source), {
+        'source': calibrations[0],
+        'source_sha384': hashlib.sha384(source).hexdigest(),
+    }
+
+
+def build(fd, extractor, identity, names, work=None):
     """The files this Mac's sensor loads, built from its own factory data."""
     calibration = Wanted('calibration', names[0])
     wanted = [calibration]
-    records, unreadable = factory(read)
+    records, unreadable = factory(lambda offset, length: os.pread(fd, length, offset))
     try:
         if any(name.startswith('FSC2-') for name in records):
             calibration.data, calibration.evidence = admit(records, identity, b'FSC2')
             calibration.source = 'resealed from the factory records'
+        elif any(name.startswith('FSCl-') for name in records):
+            calibration.data, calibration.evidence = admit_fscl(records)
+            calibration.source = 'read from the factory records'
         else:
-            source = carve(device, extractor, work)
+            source = carve(fd, extractor, work)
             try:
                 calibration.data = fscl_record(source)
             except Refused:
                 raise Refused('the factory cache does not hold this calibration ('
-                              + (unreadable or 'no FSC2 record')
+                              + (unreadable or 'no FSC2 or FSCl record')
                               + ') and the container holds no FSCl comb record') from None
             calibration.source = 'carved from the iBoot System Container'
             calibration.evidence = {'source_sha384': hashlib.sha384(source).hexdigest()}
@@ -847,7 +890,7 @@ def self_check(item):
     """Read a built record back the way the checks above read a source."""
     if len(item.data) > RECORD_LIMIT:
         raise Refused('oversized record')
-    if item.source.startswith('carved'):
+    if item.source.startswith(('carved', 'read from')):
         fscl_record(item.data)
     else:
         fdrd, _ = combined(item.data)
@@ -992,7 +1035,7 @@ def boot_id():
         return None
 
 
-def setup(read, device, extractor, tree, firmware, state, run, *, check=False, trigger='user',
+def setup(fd, extractor, tree, firmware, state, run, *, check=False, trigger='user',
           search=None, sep_bio=Path('/dev/sep-bio'), devices=DIAG):
     """Set up (or, with `check`, only report) this Mac's Touch ID files."""
     result = {'tool': 'aurora-touchid-setup', 'version': 1,
@@ -1008,6 +1051,12 @@ def setup(read, device, extractor, tree, firmware, state, run, *, check=False, t
             private_directory(state)
             record(state, result, [])
         return result
+    has_sep = sep_present(tree)
+    result['sep'] = has_sep
+    if not has_sep:
+        result['status'] = 'no-sep'
+        log('this Mac has no enabled SEP node in its device tree; Touch ID is unavailable')
+        return result
     identity = live_identity(tree)
     result['identity_known'] = None not in identity
     lock = None
@@ -1017,7 +1066,7 @@ def setup(read, device, extractor, tree, firmware, state, run, *, check=False, t
         fcntl.flock(lock, fcntl.LOCK_EX)
     try:
         ours = installed_by_us(state) if state.is_dir() else set()
-        wanted = build(read, device, extractor, identity, names, None if check else state)
+        wanted = build(fd, extractor, identity, names, None if check else state)
         for item in wanted:
             target = firmware / item.name
             installed = read_installed(target)
@@ -1097,6 +1146,97 @@ def firmware_dirs():
     return kept, Path(search) if search and Path(search) != kept else None
 
 
+def _parse_uevent(path):
+    props = {}
+    try:
+        text = path.read_text()
+    except OSError:
+        return props
+    for line in text.splitlines():
+        key, sep, value = line.partition('=')
+        if sep:
+            props[key] = value
+    return props
+
+
+def _is_ans_internal(block_device):
+    """True iff the nearest platform-bus ancestor is bound to nvme-apple."""
+    try:
+        cur = block_device.resolve()
+    except OSError:
+        return False
+    while cur.parent != cur:
+        cur = cur.parent
+        subsystem = cur / 'subsystem'
+        if not subsystem.exists():
+            continue
+        try:
+            subsys_name = subsystem.resolve().name
+        except OSError:
+            continue
+        if subsys_name != 'platform':
+            continue
+        driver = cur / 'driver'
+        if not driver.exists():
+            return False
+        try:
+            return driver.resolve().name == ANS_DRIVER
+        except OSError:
+            return False
+    return False
+
+
+def find_internal_isc(sys_block=SYS_BLOCK, dev_root=DEV_ROOT):
+    """Locate iBootSystemContainer below the embedded ANS NVMe controller.
+
+    Mirrors drivers/soc/apple/store_shim.c so a same-label USB or PCIe decoy
+    cannot hijack /dev/disk/by-partlabel/iBootSystemContainer.
+    """
+    sys_block = Path(sys_block)
+    dev_root = Path(dev_root)
+    try:
+        entries = sorted(sys_block.iterdir())
+    except OSError as error:
+        raise ValueError(f'cannot inspect {sys_block}: {error}') from error
+    for entry in entries:
+        props = _parse_uevent(entry / 'uevent')
+        if props.get('DEVTYPE') != 'partition':
+            continue
+        if props.get('PARTNAME') != ISC_PARTITION_NAME:
+            continue
+        if not _is_ans_internal(entry):
+            continue
+        devname = props.get('DEVNAME', entry.name)
+        if devname.startswith('/dev/'):
+            devname = devname[5:]
+        if not devname or '/' in devname or devname in ('.', '..'):
+            continue
+        device = dev_root / devname
+        if not device.exists():
+            continue
+        try:
+            rdev = (int(props['MAJOR']), int(props['MINOR']))
+        except (KeyError, ValueError) as error:
+            raise ValueError(f'no valid device number for {device}') from error
+        return device, rdev
+    raise ValueError(f'no {ISC_PARTITION_NAME} partition found below {ANS_DRIVER}')
+
+
+def open_internal_isc(sys_block=SYS_BLOCK, dev_root=DEV_ROOT):
+    device, rdev = find_internal_isc(sys_block=sys_block, dev_root=dev_root)
+    fd = os.open(device, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISBLK(st.st_mode):
+            raise ValueError(f'{device} is not a block device')
+        if (os.major(st.st_rdev), os.minor(st.st_rdev)) != rdev:
+            raise ValueError(f'{device} changed device number before open')
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog='aurora-touchid-setup',
@@ -1122,12 +1262,10 @@ def main(argv=None):
             log('the enclave refused the installed Touch ID file this boot; rebuilding it once')
     firmware, search = firmware_dirs()
     try:
-        if not stat.S_ISBLK(DEVICE.stat().st_mode):
-            raise ValueError(f'{DEVICE} is not a block device')
-        fd = os.open(DEVICE, os.O_RDONLY | os.O_CLOEXEC)
+        fd = open_internal_isc()
         try:
-            result = setup(lambda offset, length: os.pread(fd, length, offset), DEVICE, EXTRACTOR,
-                           DT, firmware, STATE, RUN, check=args.check, trigger=trigger, search=search)
+            result = setup(fd, EXTRACTOR, DT, firmware, STATE, RUN, check=args.check,
+                           trigger=trigger, search=search)
         finally:
             os.close(fd)
     except (OSError, ValueError) as error:

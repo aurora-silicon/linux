@@ -46,6 +46,17 @@ int apple_dcp_tb_dp_tunnel(struct device_node *connector_np, unsigned int dpin,
  */
 bool apple_dp_tunnel_binding_live(void *binding);
 
+/*
+ * Thunderbolt glue: run @call(@arg) while the tunnel handed to appledrm
+ * with @binding is still requested, under the DP IN adapter's lock, so
+ * that the tunnel's deactivation comes before @call or after it, never
+ * during it. appledrm queues a DCP call for the tunnel's display there.
+ * @call must not wait for DCP: DCP's calls of @set_active take the same
+ * lock. Returns -ESTALE if the tunnel is no longer requested, else what
+ * @call returns. May sleep.
+ */
+int apple_dp_tunnel_binding_call(void *binding, int (*call)(void *arg), void *arg);
+
 /* The sink raised IRQ_HPD on the tunnel's DP IN adapter. */
 #define APPLE_DP_TUNNEL_IRQ_HPD		BIT(0)
 /* The HPD level of the tunnel's DP IN adapter changed to @hpd. */
@@ -107,8 +118,9 @@ static inline int apple_dp_tunnel_t8132_rate_ok(u8 rate, u8 other)
 }
 
 /*
- * T6030 and T8132: keep the source owning the pixel clock across rate changes
- * and stop.
+ * T6030 and T8132: identify the source across rate changes and stop.
+ * On T8132, a rate conflict during link retraining releases the caller's
+ * previous clock and leaves the peer running.
  */
 int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
 				    unsigned int dpin, u8 rate);
@@ -142,8 +154,23 @@ int apple_dp_phy_link_config(struct phy *phy, unsigned int *pclk, bool *uhbr);
 int apple_dpxbar_link_configure(struct mux_control *mux, unsigned int pclk, bool uhbr);
 int apple_dpxbar_link_down(struct mux_control *mux);
 int apple_dpxbar_link_up(struct mux_control *mux);
+
+/*
+ * Display crossbar AUX-only routing (T8142/T6050 layout): temporarily point
+ * an unselected output at an AP AUX source (9 = AUX0, 10 = AUX1) and enable
+ * its route clocks for AUX transfers, then tear them down on release.
+ * Returns -EBUSY if a DCP source is selected on the output, its video link
+ * is active, or AUX is already held; -EINVAL for unsupported selectors;
+ * -ENODEV if the crossbar is unbound; and -EOPNOTSUPP on other layouts.
+ */
+#define APPLE_DPXBAR_SRC_AUX0	9U
+#define APPLE_DPXBAR_SRC_AUX1	10U
+int apple_dpxbar_aux_acquire(struct mux_control *mux, unsigned int aux_src);
+void apple_dpxbar_aux_release(struct mux_control *mux);
 /* The output routes on select and runs its clocks only between link up and down. */
 bool apple_dpxbar_clocks_on_link(struct mux_control *mux);
+/* A never-selected output is already idle (no preselect register write needed). */
+bool apple_dpxbar_idle_unselected(struct mux_control *mux);
 int apple_dpxbar_tunnel_select_source(struct mux_control *mux, int state);
 
 /*

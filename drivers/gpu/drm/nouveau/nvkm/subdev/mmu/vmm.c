@@ -127,7 +127,8 @@ static inline void
 nvkm_vmm_flush(struct nvkm_vmm_iter *it)
 {
 	if (it->flush != NVKM_VMM_LEVELS_MAX) {
-		if (it->vmm->func->flush) {
+		if (it->vmm->func->flush &&
+		    !nvkm_device_is_gone(it->vmm->mmu->subdev.device)) {
 			TRA(it, "flush: %d", it->flush);
 			it->vmm->func->flush(it->vmm, it->flush);
 		}
@@ -1566,7 +1567,7 @@ nvkm_vmm_map_locked(struct nvkm_vmm *vmm, struct nvkm_vma *vma,
 		func = map->page->desc->func->sgl;
 	} else {
 		map->dma += map->offset >> PAGE_SHIFT;
-		map->off  = map->offset & PAGE_MASK;
+		map->off  = map->offset & ~PAGE_MASK;
 		func = map->page->desc->func->dma;
 	}
 

@@ -12,6 +12,7 @@
 #include "t8122.dtsi"
 #include "t8122-usbpd-i2c.dtsi"
 #include "t8122-jxxx.dtsi"
+#include "t8122-j613-qspi.dtsi"
 #include <dt-bindings/leds/common.h>
 
 / {
@@ -21,6 +22,7 @@
 
 	aliases {
 		keyboard = &keyboard;
+		sep = &sep;
 	};
 
 	led-controller {
@@ -37,6 +39,8 @@
 };
 
 &dcp {
+	apple,camera-indicator-surface = <3>;
+
 	panel: panel {
 		compatible = "apple,panel-j504", "apple,panel-mini-led", "apple,panel";
 		/*
@@ -82,6 +86,10 @@
 	status = "okay";
 };
 
+&apcie1_piodma {
+	status = "okay";
+};
+
 /*
  * Provide labels for the USB type C ports.
  */
@@ -91,6 +99,20 @@
 
 &typec1 {
 	label = "USB-C Left-front";
+};
+
+&i2c0 {
+	/*
+	 * MagSafe port. Bus address and interrupt line (shared with hpm0 and
+	 * hpm1) from the board's ADT.
+	 */
+	hpm5: usb-pd@3a {
+		compatible = "apple,cd321x";
+		reg = <0x3a>;
+		interrupt-parent = <&pinctrl_ap>;
+		interrupts = <11 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-names = "irq";
+	};
 };
 
 &fpwm1 {
@@ -158,7 +180,14 @@
 
 &aop_audio {
 	apple,chassis-name = "J504";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 	apple,machine-kind = "MacBook Pro";
+};
+
+/* The sensor is on the logic board, in the base. */
+&aop_accel {
+	label = "accel-base";
 };
 
 &i2c1 {
@@ -246,10 +275,13 @@
 
 / {
 	sound: sound {
-		compatible = "apple,j314-macaudio", "apple,j504-macaudio", "apple,macaudio";
+		compatible = "apple,j504-macaudio", "apple,j314-macaudio", "apple,macaudio";
 		model = "MacBook Pro J504";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speakers";
 			dai-tdm-idle-mode-0 = "zero";
 			dai-tdm-idle-mode-3 = "zero";
@@ -270,6 +302,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -286,6 +319,23 @@
 
 &isp {
 	apple,platform-id = <4>;
+	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
+};
+
+/* Touch ID; its data-ready line (AP GPIO 199) is left out, so it polls. */
+&spi2 {
+	status = "okay";
+};
+
+&mesa {
+	status = "okay";
+	/* Sensor power is an AP GPIO here, not the Airs' nub GPIO 29. */
+	enable-gpios = <&pinctrl_ap 200 GPIO_ACTIVE_HIGH>;
+	spi-cs-setup-delay-ns = <20>;
+	spi-cs-hold-delay-ns = <20>;
+	/* Per-device factory data from this Mac's own iBoot system container. */
+	firmware-name = "apple/mesacal-j504.bin";
 };
 
 #include "hwmon-fan-dual.dtsi"
@@ -298,3 +348,60 @@
 		status = "disabled";
 	};
 };
+
+&mcc {
+	apple,boot-dma-devices = <&pmp>;
+	status = "okay";
+};
+
+&dcp {
+	/*
+	 * Firmware 27.2's display sleep calls, as on the J613 and J615 with the
+	 * same internal DCP ABI (A534, A550, A534, A464, A537).
+	 */
+	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+	apple,sleep-display-power-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa>;
+	apple,sleep-display-stage-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa
+						   0x01 0x00 0x00 0x00>;
+	apple,panel-video-open-delay-us = <10000>;
+	apple,panel-hdcp-open-arg = <3>;
+};
+
+&sleep {
+	/* ADT /arm-io/gpio0 no-restore-gpio-pins */
+	apple,pinctrl-skip-pins = <5 6 37>;
+};
+
+/* As on the Airs: the MTP firmware is handed over running. */
+&mtp {
+	apple,rtkit-keep-running;
+};
+
+/* No NVRAM write entry exists for this board yet: keep it read-only. */
+&nvram_qspi {
+	read-only;
+};
+
+&ane_dart0 {
+	status = "okay";
+};
+
+&ane_dart1 {
+	status = "okay";
+};
+
+&ane_dart2 {
+	status = "okay";
+};
+
+&ane {
+	status = "okay";
+};
+
+/* CPU memory floor, class 0x25 at 4 and 0x21 at 2, as on J613 and J615. */
+&pmp_report {
+	apple,cpu-memory-floor = <0x21 2 0x25 4>;
+};
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"
