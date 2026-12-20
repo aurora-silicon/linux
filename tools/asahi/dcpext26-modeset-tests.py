@@ -71,7 +71,7 @@ struct drm_crtc {int unused;};
 struct drm_crtc_state {bool active,active_changed,color_mgmt_changed;};
 struct drm_atomic_commit {struct drm_crtc_state *state;unsigned failed_routes;};
 struct apple_dcp {void *dev;bool native,main_display,typec_enable_pending;int mode_state,vblank_wq;void *connector;};
-struct apple_crtc {struct apple_dcp *dcp;bool fabric_held;};
+struct apple_crtc {struct apple_dcp *dcp;bool fabric_held;long long vblank_anchor;};
 static struct apple_crtc owner;
 static struct apple_crtc *to_apple_crtc(struct drm_crtc *c){return &owner;}
 static struct apple_dcp *platform_get_drvdata(struct apple_dcp *d){return d;}
@@ -100,6 +100,7 @@ static int dcp_crtc_atomic_modeset(struct drm_crtc *c,struct drm_atomic_commit *
 static void dcp_mode_invalidate(int *m){invalidated++;*m=0;}
 static void schedule_work(int *w){woken++;}
 static void dcp_route_failure_notify(void *c){notified++;}
+static void drm_crtc_vblank_on(struct drm_crtc *c){}
 '''
 checks=r'''
 int main(void){

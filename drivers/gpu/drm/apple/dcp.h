@@ -44,6 +44,16 @@ struct apple_crtc {
 	 */
 	u64 flip_seq;
 	ktime_t flip_seq_time;
+
+	/*
+	 * Phase-locked vblank timer anchored on the last real DCP flip
+	 * timestamp so DRM_IOCTL_WAIT_VBLANK and drm_crtc_next_vblank_start()
+	 * match scanout phase without a hardware vblank interrupt.
+	 */
+	struct hrtimer vblank_timer;
+	spinlock_t vblank_lock; /* protects vblank_interval */
+	ktime_t vblank_anchor;
+	ktime_t vblank_interval;
 };
 
 #define to_apple_crtc(x) container_of(x, struct apple_crtc, base)
@@ -155,6 +165,11 @@ void dcp_fb_unmirror(struct platform_device *pdev, struct drm_gem_dma_object *ob
 void dcp_release_retained_framebuffers(struct apple_dcp *dcp, u32 swap_id);
 void dcp_release_all_retained_framebuffers(struct apple_dcp *dcp);
 bool dcp_is_initialized(struct platform_device *pdev);
+#if IS_ENABLED(CONFIG_KUNIT)
+ktime_t apple_crtc_vblank_phase_time(ktime_t anchor, u64 framedur_ns, ktime_t now);
+int apple_crtc_enable_vblank(struct drm_crtc *crtc);
+void apple_crtc_reset(struct drm_crtc *crtc);
+#endif
 void apple_crtc_vblank(struct apple_crtc *apple);
 void dcp_drm_crtc_vblank(struct apple_crtc *crtc);
 void dcp_drm_crtc_error(struct apple_crtc *crtc,

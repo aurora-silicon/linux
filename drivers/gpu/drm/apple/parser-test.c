@@ -2829,6 +2829,9 @@ static void parser_internal_v27_only_120hz(struct kunit *test)
 							      DRM_MODE_SCALE_ASPECT,
 							      &phys));
 		KUNIT_EXPECT_EQ(test, drm_mode_vrefresh(&phys), 120);
+		KUNIT_EXPECT_EQ(test, phys.crtc_clock, phys.clock);
+		KUNIT_EXPECT_EQ(test, phys.crtc_htotal, phys.htotal);
+		KUNIT_EXPECT_EQ(test, phys.crtc_vtotal, phys.vtotal);
 		KUNIT_EXPECT_EQ(test, phys.hdisplay, catalog[0].mode.hdisplay);
 		KUNIT_EXPECT_EQ(test, phys.vdisplay, catalog[0].mode.vdisplay);
 		KUNIT_EXPECT_TRUE(test, dcp_paced_fastset(dcp, &catalog[1].mode, &phys));

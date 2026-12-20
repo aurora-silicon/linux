@@ -53,6 +53,7 @@
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_simple_kms_helper.h>
 #include <drm/drm_vblank.h>
+#include <drm/drm_vblank_helper.h>
 
 #include "av.h"
 #include "iomfb_m4.h"
@@ -239,6 +240,7 @@ static void t8132_ext_crtc_enable(struct drm_crtc *crtc, struct drm_atomic_commi
 		dev_info(&out->pdev->dev, "%s on: %ux%u@%d Hz, %d kHz\n",
 			 crtc->name, mode->hdisplay, mode->vdisplay, drm_mode_vrefresh(mode),
 			 mode->clock);
+	drm_crtc_vblank_on(crtc);
 }
 
 static void t8132_ext_crtc_disable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
@@ -248,6 +250,7 @@ static void t8132_ext_crtc_disable(struct drm_crtc *crtc, struct drm_atomic_comm
 	struct apple_dcp *owner = t8132_ext_owner(out);
 	int ret = 0;
 
+	drm_crtc_vblank_off(crtc);
 	cancel_delayed_work_sync(&out->flip_work);
 	t8132_ext_send_event(out);
 	if (owner)
@@ -609,6 +612,8 @@ static void t8132_ext_crtc_reset(struct drm_crtc *crtc)
 	}
 	if (state)
 		__drm_atomic_helper_crtc_reset(crtc, &state->base);
+	if (drm_dev_has_vblank(crtc->dev))
+		drm_crtc_vblank_reset(crtc);
 }
 
 static struct drm_crtc_state *t8132_ext_crtc_duplicate(struct drm_crtc *crtc)
@@ -638,6 +643,7 @@ static const struct drm_crtc_funcs t8132_ext_crtc_funcs = {
 	.reset = t8132_ext_crtc_reset,
 	.atomic_duplicate_state = t8132_ext_crtc_duplicate,
 	.atomic_destroy_state = t8132_ext_crtc_destroy_state,
+	DRM_CRTC_VBLANK_TIMER_FUNCS,
 };
 
 static bool t8132_ext_eld_invalidate_locked(struct t8132_ext_out *out)
