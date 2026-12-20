@@ -14169,7 +14169,13 @@ mod tests {
         assert!(!c.can_merge_compute(2, 0x2000, 0x20, 1));
         assert!(!c.can_merge_compute(2, 0x1000, 0x21, 1));
 
-        /* Count cap (6). */
+        /* Count cap (16). */
+        eqs!(CLASSIC_COALESCE_MAX_CMDS => 16);
+        c.pending = Some(PendingClassicTx::Compute {
+            ch: 2, qinfo_va: 0x1000, head: 4, event_id: 0x20, entries: 10,
+            cmds: CLASSIC_COALESCE_MAX_CMDS - 1,
+        });
+        assert!(c.can_merge_compute(2, 0x1000, 0x20, 1));
         c.pending = Some(PendingClassicTx::Compute {
             ch: 2, qinfo_va: 0x1000, head: 4, event_id: 0x20, entries: 10,
             cmds: CLASSIC_COALESCE_MAX_CMDS,

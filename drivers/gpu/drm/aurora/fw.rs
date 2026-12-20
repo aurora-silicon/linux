@@ -3942,8 +3942,8 @@ impl Default for ClassicRenderTxMarks {
     }
 }
 
-pub(crate) const CLASSIC_COALESCE_WINDOW_US: u64 = 18;
-pub(crate) const CLASSIC_COALESCE_MAX_CMDS: u32 = 6;
+pub(crate) const CLASSIC_COALESCE_WINDOW_US: u64 = 28;
+pub(crate) const CLASSIC_COALESCE_MAX_CMDS: u32 = 16;
 pub(crate) const CLASSIC_COALESCE_MAX_ENTRIES: u32 = 240;
 
 #[inline]
@@ -4012,6 +4012,7 @@ impl ClassicTxCoalescer {
         Self { pending: None }
     }
 
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) const fn matches_event(&self, ev: u32) -> bool {
         match self.pending {
             Some(PendingClassicTx::Compute { event_id, .. }) => event_id as u32 == ev,

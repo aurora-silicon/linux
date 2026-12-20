@@ -9387,8 +9387,7 @@ impl Queue {
             && !db.is_pending()
             && crate::fw::classic_ioctl_coalesce_eligible(
                 pending_renders, is_first_r, acq.init_buffer, false,
-                ct_wait.is_some() || ta_comp_bar.is_some() || frag_comp_bar.is_some()
-                    || ta_waited_kick != 0,
+                ct_wait.is_some() || ta_comp_bar.is_some() || frag_comp_bar.is_some(),
                 cross_bar_count != 0 || fw_waits.has_pending(), drained,
                 self.fw.classic_waiter_count(),
             );
