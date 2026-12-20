@@ -4242,10 +4242,14 @@ static void apple_dart_test_iova_to_dva_hw_ias(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, 0x805834000ULL, &dva), 0);
 	KUNIT_EXPECT_EQ(test, dva, 0x05834000ULL);
 
-	/* 42-bit DART, 36-bit table at 1 TiB: matching prefix passes, mismatch fails. */
+	/* J700 DCPEXT reuses its buffer IOVA on 416300000.iommu SID16. */
 	dart->ias = 42;
 	dd.mask = DMA_BIT_MASK(36);
+	dd.domain.geometry.aperture_start = 0;
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, 0x10fffd80000ULL, &dva), -ERANGE);
 	dd.domain.geometry.aperture_start = BIT_ULL(40);
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, 0x10fffd80000ULL, &dva), 0);
+	KUNIT_EXPECT_EQ(test, dva, 0xfffd80000ULL);
 	KUNIT_EXPECT_EQ(test,
 			apple_dart_iova_to_dva(&dd, BIT_ULL(40) + 0x100000ULL, &dva), 0);
 	KUNIT_EXPECT_EQ(test, dva, 0x100000ULL);
@@ -4263,6 +4267,8 @@ static void apple_dart_test_iova_to_dva_hw_ias(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, dd.mask + 1, &dva), -ERANGE);
 
 	dd.domain.type = IOMMU_DOMAIN_DMA_FQ;
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, 0x10fffd80000ULL, &dva), 0);
+	KUNIT_EXPECT_EQ(test, dva, 0xfffd80000ULL);
 	dd.domain.geometry.aperture_start = BIT_ULL(36);
 	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, 0x1ea0000, &dva), 0);
 	KUNIT_EXPECT_EQ(test, dva, 0x1ea0000ULL);
