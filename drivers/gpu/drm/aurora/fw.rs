@@ -3778,11 +3778,79 @@ pub(crate) const STATS_UTIL_MAX_AGE_NS_8MS: u64 = 16_000_000;
 pub(crate) const STATS_UTIL_MAX_AGE_NS_16MS: u64 = 32_000_000;
 const STATS_STATE_CAP: usize = 16;
 
-const PSTATE_UNAVAILABLE: u32 = 0;
+pub(crate) const PSTATE_UNAVAILABLE: u32 = 0;
 pub(crate) const PSTATE_VALID: u32 = 1;
 pub(crate) const PSTATE_STALE: u32 = 2;
 pub(crate) const PSTATE_GATED: u32 = 1 << 10;
 const STATS_NO_CUTOFF: u32 = u32::MAX;
+
+pub(crate) struct FwPstateEpoch {
+    role_interval_end: [u64; 2],
+    latest_ts: u64,
+    has_pstate: bool,
+    view: u32,
+}
+
+impl FwPstateEpoch {
+    pub(crate) const fn new() -> Self {
+        Self {
+            role_interval_end: [0; 2],
+            latest_ts: 0,
+            has_pstate: false,
+            view: PSTATE_UNAVAILABLE << 8,
+        }
+    }
+
+    pub(crate) fn end_epoch(&mut self, gated: bool) -> u32 {
+        self.role_interval_end = [0; 2];
+        self.latest_ts = 0;
+        self.has_pstate = false;
+        let status = (self.view >> 8) & 3;
+        let status = if status == PSTATE_UNAVAILABLE { status } else { PSTATE_STALE };
+        self.view = (self.view & 0xff) | (status << 8) | if gated { PSTATE_GATED } else { 0 };
+        self.view
+    }
+
+    /// Record one SKSM statistics entry (`words[0..4]`) for `role` (0 or 1).
+    /// Orders valid and malformed 0x1b pstate reports by each role's latest 0x19
+    /// interval-end timestamp and fails closed to UNAVAILABLE on equal-timestamp conflicts.
+    pub(crate) fn note_record(
+        &mut self, role: usize, words: [u32; 4], max_pstate: u32,
+    ) -> Option<u32> {
+        if role >= self.role_interval_end.len() { return None; }
+        if words[0] == 0x19 {
+            self.role_interval_end[role] = u64::from(words[1]) | (u64::from(words[2]) << 32);
+            return None;
+        }
+        let report = pstate_report([words[0], words[1], words[3]], max_pstate)?;
+        let ts = self.role_interval_end[role];
+        if !self.has_pstate || ts > self.latest_ts {
+            self.has_pstate = true;
+            self.latest_ts = ts;
+            self.view = match report {
+                Some(state) => (PSTATE_VALID << 8) | state,
+                None => PSTATE_UNAVAILABLE << 8,
+            };
+            return Some(self.view);
+        }
+        if ts == self.latest_ts {
+            let cur_status = (self.view >> 8) & 3;
+            let cur_state = self.view & 0xff;
+            match report {
+                None => {
+                    self.view = PSTATE_UNAVAILABLE << 8;
+                    return Some(self.view);
+                }
+                Some(state) if cur_status == PSTATE_VALID && state != cur_state => {
+                    self.view = PSTATE_UNAVAILABLE << 8;
+                    return Some(self.view);
+                }
+                Some(_) => {}
+            }
+        }
+        None
+    }
+}
 
 pub(crate) const STATS_UNAVAILABLE: u32 = 0;
 pub(crate) const STATS_VALID: u32 = 1;
@@ -3882,6 +3950,7 @@ pub(crate) struct AgxStats {
     util_period_ticks: u64,
     max_age_ns: u64,
     supported: bool,
+    pstate_epoch: FwPstateEpoch,
 }
 
 impl AgxStats {
@@ -3903,6 +3972,7 @@ impl AgxStats {
             util_period_ticks,
             max_age_ns,
             supported,
+            pstate_epoch: FwPstateEpoch::new(),
         }
     }
 
@@ -4084,22 +4154,6 @@ impl FwPstate {
             view: AtomicU32::new(PSTATE_UNAVAILABLE << 8), powered: AtomicBool::new(true),
             cutoff: [const { AtomicU32::new(STATS_NO_CUTOFF) }; 2],
         }
-    }
-
-    fn update(&self, f: impl Fn(u32) -> u32) {
-        let mut v = self.view.load(Ordering::Acquire);
-        while let Err(now) =
-            self.view.compare_exchange_weak(v, f(v), Ordering::AcqRel, Ordering::Acquire) {
-            v = now;
-        }
-    }
-
-    fn end_epoch(&self, gated: bool) {
-        self.update(|v| {
-            let status = (v >> 8) & 3;
-            let status = if status == PSTATE_UNAVAILABLE { status } else { PSTATE_STALE };
-            (v & 0xff) | (status << 8) | if gated { PSTATE_GATED } else { 0 }
-        });
     }
 }
 
@@ -5944,8 +5998,10 @@ impl Firmware {
     fn reset_statistics(&self) {
         for cutoff in &self.pstate.cutoff { cutoff.store(STATS_NO_CUTOFF, Ordering::Relaxed); }
         self.pstate.powered.store(true, Ordering::Relaxed);
-        self.pstate.end_epoch(false);
-        self.agx_stats.lock().invalidate();
+        let mut st = self.agx_stats.lock();
+        let v = st.pstate_epoch.end_epoch(false);
+        self.pstate.view.store(v, Ordering::Release);
+        st.invalidate();
         self.last_report_drain_ns.store(0, Ordering::Relaxed);
     }
 
@@ -6700,9 +6756,17 @@ impl Firmware {
         let powered = pwr & 0xf != 0;
         let prev = self.pstate.powered.swap(powered, Ordering::AcqRel);
         if prev == powered { return; }
-        self.pstate.end_epoch(!powered);
+        {
+            let mut st = self.agx_stats.lock();
+            let v = st.pstate_epoch.end_epoch(!powered);
+            self.pstate.view.store(v, Ordering::Release);
+            if powered {
+                st.invalidate();
+            } else {
+                st.gate();
+            }
+        }
         if powered {
-            self.agx_stats.lock().invalidate();
             for (ptr, cutoff) in self.stats_states().zip(&self.pstate.cutoff) {
                 let st = load_ptr::<FwRingState>(ptr);
                 if st.is_null() { continue; }
@@ -6711,8 +6775,6 @@ impl Firmware {
                     u32::from_le(unsafe { core::ptr::read_volatile(&raw const (*st).producer) });
                 if producer < STATS_RECORDS { cutoff.store(producer, Ordering::Relaxed); }
             }
-        } else {
-            self.agx_stats.lock().gate();
         }
     }
 
@@ -6748,16 +6810,28 @@ impl Firmware {
                     let ts = u64::from(w1) | (u64::from(w2) << 32);
                     self.agx_stats.lock().record_util(ts, w3, w4, w6, now_ns, live);
                 }
+                0x19 if live => {
+                    // SAFETY: words 1 and 2 hold the 64-bit interval-end timestamp.
+                    let [w1, w2] = [1, 2].map(|w| unsafe {
+                        u32::from_le(core::ptr::read_volatile(rec.add(w)))
+                    });
+                    let _ = self.agx_stats.lock().pstate_epoch.note_record(
+                        role,
+                        [tag, w1, w2, 0],
+                        max_pstate,
+                    );
+                }
                 0x1b if live && max_pstate != 0 => {
                     // SAFETY: words 1 and 3 lie inside the 18-word record.
                     let [w1, w3] = [1, 3].map(|w| unsafe {
                         u32::from_le(core::ptr::read_volatile(rec.add(w)))
                     });
-                    match pstate_report([tag, w1, w3], max_pstate) {
-                        Some(Some(state)) => self.pstate.update(|_| (PSTATE_VALID << 8) | state),
-                        Some(None) => self.pstate
-                            .update(|v| (v & !(3 << 8)) | (PSTATE_UNAVAILABLE << 8)),
-                        None => {}
+                    if let Some(v) = self.agx_stats.lock().pstate_epoch.note_record(
+                        role,
+                        [tag, w1, 0, w3],
+                        max_pstate,
+                    ) {
+                        self.pstate.view.store(v, Ordering::Release);
                     }
                 }
                 _ => {}
@@ -6777,8 +6851,10 @@ impl Firmware {
         }
         if !self.sleep_paused.load(Ordering::Acquire) {
             if !self.is_healthy() || self.stopped() {
-                self.pstate.end_epoch(false);
-                self.agx_stats.lock().invalidate();
+                let mut st = self.agx_stats.lock();
+                let v = st.pstate_epoch.end_epoch(false);
+                self.pstate.view.store(v, Ordering::Release);
+                st.invalidate();
             } else {
                 self.observe_stats_power();
                 self.drain_stats_rings_now(now_ns);
@@ -11828,8 +11904,12 @@ impl Firmware {
         const DRAIN_BUDGET_MS: u32 = 3_000;
         const DRAIN_TICK_MS: u32 = 5;
         self.sleep_paused.store(true, Ordering::Release);
-        self.pstate.end_epoch(false);
-        self.agx_stats.lock().invalidate();
+        {
+            let mut st = self.agx_stats.lock();
+            let v = st.pstate_epoch.end_epoch(false);
+            self.pstate.view.store(v, Ordering::Release);
+            st.invalidate();
+        }
         /* Pair with `kick_gate`'s `kick_in_flight.fetch_add(AcqRel)` + `sleep_paused.load`. */
         core::sync::atomic::fence(Ordering::SeqCst);
         let mut waited_ms: u32 = 0;
