@@ -5078,7 +5078,6 @@ impl SksmRenderGraph {
     ) -> Result<KBox<Self>> {
         let is_m5 = spec.is_m5_family();
         let g17p_compact = spec.is_g17p_silicon();
-        let is_v26b123 = spec.is_sksm_v26b123();
         let is_hal400 = spec.is_hal400();
         let has_gtp = spec.has_sksm_gtp_slices();
         let (ta_qid, fs_qid) = fw.alloc_render_qid_pair()?;
@@ -6211,6 +6210,19 @@ struct Deferred {
 // render order across pairs before publishing either set. Move parked
 // fences and producer references with the command, leaving an already
 // consumed prefix alone. No allocations under the queue lock.
+#[inline(never)]
+fn swap_replay_elem<T>(a: &mut T, b: &mut T) {
+    core::mem::swap(a, b);
+}
+
+#[inline(never)]
+fn shift_replay_left_one<T>(slice: &mut [T]) {
+    for i in 1..slice.len() {
+        let (left, right) = slice.split_at_mut(i);
+        swap_replay_elem(&mut left[i - 1], &mut right[0]);
+    }
+}
+
 fn merge_render_replays<C, R>(
     front: &mut [C], saved: &mut [R], tail: &mut [C], pending: &mut [R],
     order: impl Fn(&C) -> u64,
@@ -6220,10 +6232,10 @@ fn merge_render_replays<C, R>(
     for (cmd, state) in front.iter_mut().zip(saved.iter_mut()) {
         let n = tail.partition_point(|c| order(c) < order(cmd));
         if n == 0 { continue; }
-        core::mem::swap(cmd, &mut tail[0]);
-        core::mem::swap(state, &mut pending[0]);
-        tail[..n].rotate_left(1);
-        pending[..n].rotate_left(1);
+        swap_replay_elem(cmd, &mut tail[0]);
+        swap_replay_elem(state, &mut pending[0]);
+        shift_replay_left_one(&mut tail[..n]);
+        shift_replay_left_one(&mut pending[..n]);
     }
 }
 
@@ -9033,15 +9045,17 @@ impl Queue {
             ta_desc_low_va: u64, fs_desc_low_va: u64, target_stamp: u32, ordinal: u64,
             kick_ts: u64, pass_seq: u8, pb_va: u64, scene_va: u64, scene_end_va: u64,
             pm_scratch: u64, pm_metric: u64, kick_record_va: u64, tilemap_va: u64,
-            heapmeta_va: u64, layermeta_va: u64, tpc_va: u64, tpc_size: u64, gtp_va: [u64; 8],
+            heapmeta_va: u64, layermeta_va: u64, tpc_va: u64, tpc_size: u64, gtp_va: &[u64; 8],
             deflake_va: u64, ta_status_va: u64, ta_usage_fw_va: u64, fs_status_va: u64,
             fs_status_fw_va: u64, fs_usage_fw_va: u64, aux_fb_va: u64, ts_va: u64,
             sgx_2104: u32, sgx_210c: u32, num_clusters: u32, fragment_busy: bool,
             fs_aux_control: u64, rend_in_flight: usize, batch_renders: u16,
             render_backlog: usize, wn_word: u32, ta_ids: u64, fs_ids: u64,
-            g17d: bool, j813: bool, is_m5: bool, is_hal400: bool, is_v26b123: bool,
-            mesh_storage: u64, desc_off: usize, rslot: usize,
+            g17d: bool, j813: bool, mesh_storage: u64, desc_off: usize, rslot: usize,
         ) -> (cmd::KickSlots, cmd::KickSlots) {
+            let is_m5 = sr.is_m5;
+            let is_hal400 = sr.is_hal400;
+            let is_v26b123 = sr.is_v26b123;
             let rargs = SksmRenderArgs {
                 pkt: &cmd.render,
                 usc_exec_base: q.usc_exec_base,
@@ -9076,7 +9090,7 @@ impl Queue {
                 layermeta_va,
                 tpc_va,
                 tpc_size,
-                gtp_va,
+                gtp_va: *gtp_va,
                 deflake_va,
                 ta_status_va,
                 ta_usage_fw_va,
@@ -9140,12 +9154,11 @@ impl Queue {
         let (ta_rce, fs_rce) = encode_render_descriptors(
             self, sr, cmd, rend_pair, ta_desc_low_va, fs_desc_low_va, target_stamp, ordinal,
             kick_ts, pass_seq, pb_va, scene_va, scene_end_va, pm_scratch, pm_metric,
-            kick_record_va, tilemap_va, heapmeta_va, layermeta_va, tpc_va, tpc_size, gtp_va,
+            kick_record_va, tilemap_va, heapmeta_va, layermeta_va, tpc_va, tpc_size, &gtp_va,
             deflake_va, ta_status_va, ta_usage_fw_va, fs_status_va, fs_status_fw_va,
             fs_usage_fw_va, aux_fb_va, ts_va, sgx_2104, sgx_210c, num_clusters, fragment_busy,
             if j813 { 0 } else { m5_order.fs_aux_control }, rend_in_flight, batch_renders,
-            render_backlog, wn_word, ta_ids, fs_ids, g17d, j813, is_m5, is_hal400, is_v26b123,
-            mesh_storage, desc_off, rslot,
+            render_backlog, wn_word, ta_ids, fs_ids, g17d, j813, mesh_storage, desc_off, rslot,
         );
         let init_bm_va = sr.records.gpu_va + (rec_off + 0x400) as u64;
         let emit_init_bm = is_v26b123 && !sr.pb_initialized;
@@ -9186,11 +9199,12 @@ impl Queue {
         fn encode_sksm_render_ta_kick(
             sr: &SksmRenderGraph, fw_waits: &mut FwWaits, rend_pair: usize,
             m5_order: &M5SamePairOrder, prior_render: bool, other_fs_kick: Option<(u32, u64)>,
-            hazards: [Option<(u32, u64)>; RENDER_PAIRS_MAX], ta_comp_deps: &[(u32, u64, u64)],
-            is_m5: bool, j813: bool, g17d: bool, prio: u8, kick_ts: u64, prev_ts: u64,
+            hazards: &[Option<(u32, u64)>; RENDER_PAIRS_MAX], ta_comp_deps: &[(u32, u64, u64)],
+            j813: bool, g17d: bool, prio: u8, kick_ts: u64, prev_ts: u64,
             ke_off: usize, ta_desc_fw_va: u64, ta_desc_low_va: u64, qos_slot: u32,
             ta_rce: cmd::KickSlots, ray_scratch: bool,
         ) {
+            let is_m5 = sr.is_m5;
             let mut ta_deps = [(0u32, 0u64, 0u64);
                 1 + RENDER_PAIRS_MAX + COMPUTE_CHANNELS_MAX + FW_WAITS];
             let mut ta_deps_len = 0usize;
@@ -9202,7 +9216,7 @@ impl Queue {
                 ta_deps[ta_deps_len] = (oqid, ots, 2u64);
                 ta_deps_len += 1;
             }
-            for (pair_i, hazard) in hazards.into_iter().enumerate() {
+            for (pair_i, &hazard) in hazards.iter().enumerate() {
                 if let Some((hqid, hts)) = hazard {
                     if !(m5_order.skip_same_pair_hazard_ta && pair_i == rend_pair) {
                         ta_deps[ta_deps_len] = (hqid, hts, 2u64);
@@ -9294,8 +9308,8 @@ impl Queue {
         };
         if is_m5 {
             encode_sksm_render_ta_kick(
-                sr, fw_waits, rend_pair, &m5_order, prior_render, other_fs_kick, hazards,
-                &ta_comp_deps[..ta_comp_n], is_m5, j813, g17d, prio, kick_ts, prev_ts, ke_off,
+                sr, fw_waits, rend_pair, &m5_order, prior_render, other_fs_kick, &hazards,
+                &ta_comp_deps[..ta_comp_n], j813, g17d, prio, kick_ts, prev_ts, ke_off,
                 ta_desc_fw_va, ta_desc_low_va, qos_slot, ta_rce, false,
             );
             encode_sksm_render_fs_kick(
@@ -9316,8 +9330,8 @@ impl Queue {
             sr.append_fs_item(fs_ann_va);
             sr.publish_item_prods(RenderProducers::Fragment);
             encode_sksm_render_ta_kick(
-                sr, fw_waits, rend_pair, &m5_order, prior_render, other_fs_kick, hazards,
-                &ta_comp_deps[..ta_comp_n], is_m5, j813, g17d, prio, kick_ts, prev_ts, ke_off,
+                sr, fw_waits, rend_pair, &m5_order, prior_render, other_fs_kick, &hazards,
+                &ta_comp_deps[..ta_comp_n], j813, g17d, prio, kick_ts, prev_ts, ke_off,
                 ta_desc_fw_va, ta_desc_low_va, qos_slot, ta_rce,
                 cmd.render_ray[0].scratch.enabled(),
             );
@@ -11724,13 +11738,21 @@ impl Queue {
         let mut owners = self.fw.render_sibling_owners().lock();
         if !self.inner.lock().render_sibling_claimed { owners.retain(|o| !core::ptr::eq(o.0, me)); }
     }
+    #[inline(never)]
+    fn alloc_render_retained(depth: usize) -> Result<KVVec<Option<Retained>>> {
+        let mut retained = KVVec::new();
+        retained.resize(depth, None, GFP_KERNEL)?;
+        Ok(retained)
+    }
+
     fn build_render_sibling(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, claim: QuotaClaim,
     ) -> Result<RenderSibling> {
-        let mut retained = KVVec::new();
-        if !self.spec.is_m5_family() {
-            retained.resize(render_depth(false, self.render_pairs), None, GFP_KERNEL)?;
-        }
+        let retained = if !self.spec.is_m5_family() {
+            Self::alloc_render_retained(render_depth(false, self.render_pairs))?
+        } else {
+            KVVec::new()
+        };
         let slot = Arc::pin_init(StampSlot::new(self.qid, self.vm.status_page_ptr()), GFP_KERNEL)?;
         slot.set_usage(self.usage.clone());
         slot.set_allowance(self.render_stamp_slot.allowance_ms());
