@@ -8479,11 +8479,13 @@ impl Queue {
         unsafe {
             let w_dst = core::slice::from_raw_parts_mut(cwork.cpu.add(cw_off), 0x1000);
             let s_dst = core::slice::from_raw_parts_mut(cwork.cpu.add(cs_off), 0x300);
-            cmd::encode_classic_compute(w_dst, Some(s_dst), &p);
+            let _ = pipe.comp_template.encode(
+                cslot, w_dst, s_dst, &p,
+                |off, len| cwork.clean_range_nodsb(cw_off + off, len),
+                |off, len| cwork.clean_range_nodsb(cs_off + off, len),
+            );
         }
         self.vm.mark_binding_published();
-        cwork.clean_range_nodsb(cw_off, 0xc00);
-        cwork.clean_range_nodsb(cs_off, 0x300);
         let c_head_before = pipe.head;
         let mut c_head = c_head_before;
         if let Some((fs_user_stamp_va, fs_target, fs_ev, fs_had_initbm)) = prior_render_bar {
@@ -9031,6 +9033,7 @@ impl Queue {
         if reset_changed {
             pipe.slot_target = [None; CLASSIC_RENDER_SLOTS];
             pipe.tilemaps = ClassicTilemaps::new();
+            pipe.render_template.invalidate_all();
         }
         let ct_wait = if acq.ct_gva != 0 {
             let (offset, owner) = pipe.tilemaps.reserve(
@@ -9106,31 +9109,21 @@ impl Queue {
         // SAFETY: `acq.scene_cpu` is 16 KiB; `rw_off + 0x8000 <= CL_R_WORK_TOTAL_BYTES`.
         unsafe {
             let sc = core::slice::from_raw_parts_mut(acq.scene_cpu, 0x800);
-            cmd::encode_classic_scene(
-                sc, &rrefs, &prefs, self.vm.asid(), target_stamp, acq.init_buffer,
-            );
             let ta_w = core::slice::from_raw_parts_mut(rw.cpu.add(ta_work_off), 0x940);
             let ta_s = core::slice::from_raw_parts_mut(rw.cpu.add(ta_seq_off), 0x300);
             let fs_w = core::slice::from_raw_parts_mut(rw.cpu.add(fs_work_off), 0xca0);
             let fs_s = core::slice::from_raw_parts_mut(rw.cpu.add(fs_seq_off), 0x380);
-            cmd::encode_classic_ta_v26(
-                ta_w, ta_s, is_g15_abi, &rrefs, &prefs, &cmd.render, &geo, cl.as_ref(), self.vm.asid(),
-                target_stamp, &cmd.render_ray[0],
-            );
-            cmd::encode_classic_fs_v26_for(
-                fs_w, fs_s, is_g15_abi, self.spec.classic_fs_uma_ptc(),
-                &rrefs, &prefs, &cmd.render, &geo, self.vm.asid(),
-                target_stamp, &cmd.render_ray[1],
-            );
-            cmd::encode_classic_fs_attachments(
-                fs_s, is_g15_abi, cmd.attachments .ranges .get(..cmd.attachments.count)
-                .unwrap_or(&[]),
+            let atts = cmd.attachments.ranges.get(..cmd.attachments.count).unwrap_or(&[]);
+            let _ = pipe.render_template.encode(
+                rslot, sc, ta_w, ta_s, fs_w, fs_s, is_g15_abi, self.spec.classic_fs_uma_ptc(),
+                &rrefs, &prefs, &cmd.render, &geo, cl.as_ref(), self.vm.asid(), target_stamp,
+                acq.init_buffer, &cmd.render_ray, atts,
+                |off, len| rw.clean_range_nodsb(ta_work_off + off, len),
+                |off, len| rw.clean_range_nodsb(ta_seq_off + off, len),
+                |off, len| rw.clean_range_nodsb(fs_work_off + off, len),
+                |off, len| rw.clean_range_nodsb(fs_seq_off + off, len),
             );
         }
-        rw.clean_range_nodsb(ta_work_off, 0x940);
-        rw.clean_range_nodsb(ta_seq_off, 0x300);
-        rw.clean_range_nodsb(fs_work_off, 0xca0);
-        rw.clean_range_nodsb(fs_seq_off, 0x380);
         self.vm.mark_binding_published();
         let (ta_comp_t, frag_comp_t) = ring::render_compute_targets(cmd);
         let ta_comp_bar = ta_comp_t.and_then(|seq| {

@@ -196,6 +196,7 @@ pub(crate) struct ClassicCompPipe {
     pub(crate) slot_head: [u32; CL_WORK_SLOTS],
     pub(crate) slot_used: u64,
     pub(crate) registered: bool,
+    pub(crate) comp_template: KVBox<crate::template::ClassicComputeTemplate>,
 }
 
 impl ClassicCompPipe {
@@ -203,6 +204,7 @@ impl ClassicCompPipe {
     pub(crate) fn clear_slots(&mut self) {
         self.slot_used = 0;
         self.slot_head = [0; CL_WORK_SLOTS];
+        self.comp_template.invalidate_all();
     }
 
     #[inline]
@@ -245,6 +247,7 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) idle_since: Option<Instant<Monotonic>>,
     pub(crate) scs_mode: bool,
     pub(crate) scs_bound: ScsBinding,
+    pub(crate) render_template: KVBox<crate::template::ClassicRenderTemplate>,
 }
 
 pub(crate) const CLASSIC_RENDER_MAX_PAIRS: usize = 20;
@@ -10733,11 +10736,12 @@ impl Firmware {
         }
         fw_cached.clean_all();
         shim::dsb_sy();
+        let comp_template = crate::template::ClassicComputeTemplate::new()?;
         Ok(KBox::new(
             ClassicCompPipe {
                 qid, event_id, fw_scratch, fw_cached, work_obj, work_gva, head: 0, submitted: 0,
                 stamp_base: 0, last_target: 0, last_rgen: 0, slot_head: [0; CL_WORK_SLOTS],
-                slot_used: 0, registered: false,
+                slot_used: 0, registered: false, comp_template,
             },
             GFP_KERNEL,
         )?)
@@ -10832,6 +10836,7 @@ impl Firmware {
             }
             rgraph_cached.clean_all();
             shim::dsb_sy();
+            let render_template = crate::template::ClassicRenderTemplate::new()?;
             let slot = KBox::<ClassicRenderPipe>::new_uninit(GFP_KERNEL)?;
             Ok(slot.write(ClassicRenderPipe {
                 pair_id, ta_event_id, fs_event_id, rgraph, rgraph_cached, rwork, rwork_gva,
@@ -10842,7 +10847,7 @@ impl Firmware {
                 slot_ta_head: [0; crate::vm::CLASSIC_RENDER_SLOTS],
                 slot_fs_head: [0; crate::vm::CLASSIC_RENDER_SLOTS], registered: false,
                 pool: None, managers: None, idle_since: None, scs_mode: false,
-                scs_bound: ScsBinding::NONE,
+                scs_bound: ScsBinding::NONE, render_template,
             }))
         })();
         if init_res.is_err() {
@@ -10938,6 +10943,7 @@ impl Firmware {
                 if trim && pipe.pool.as_deref_mut().is_some_and(|rp| rp.trim_extra_slots()) {
                     pipe.next_slot = 0;
                     pipe.slot_target[crate::vm::CLASSIC_RENDER_INITIAL_SLOTS..].fill(None);
+                    pipe.render_template.invalidate_from(crate::vm::CLASSIC_RENDER_INITIAL_SLOTS);
                 }
                 if let Some(rp) = pipe.pool.as_deref() {
                     let _ = crate::vm::Vm::scrub_classic_render_pair(rp);

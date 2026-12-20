@@ -39,7 +39,8 @@ impl Variant {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum State { Empty, Pending, Admitted, Rejected }
+#[repr(u8)]
+enum State { Empty = 0, Pending, Admitted, Rejected }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Path { Full, Unmapped, Patched, Verified, Mismatch }
@@ -730,6 +731,621 @@ fn encode_slice(
     }
 }
 
+pub(crate) const CL_COMP_SLOTS: usize = 64;
+pub(crate) const CL_COMP_WORK_BYTES: usize = 0xc00;
+pub(crate) const CL_COMP_SEQ_BYTES: usize = 0x300;
+
+pub(crate) const CL_R_SLOTS: usize = crate::vm::CLASSIC_RENDER_SLOTS;
+pub(crate) const CL_R_SCENE_BYTES: usize = 0x800;
+pub(crate) const CL_R_TA_WORK_BYTES: usize = 0x940;
+pub(crate) const CL_R_TA_SEQ_BYTES: usize = 0x300;
+pub(crate) const CL_R_FS_WORK_BYTES: usize = 0xca0;
+pub(crate) const CL_R_FS_SEQ_BYTES: usize = 0x380;
+
+const CL_MAX_ATT: usize = 16;
+
+fn find_classic_reg<const N: usize>(
+    w: &[u8], base: usize, count_off: usize, want: [u32; N],
+) -> Option<[u16; N]> {
+    let count = u16::from_le_bytes(w.get(count_off..count_off + 2)?.try_into().ok()?) as usize;
+    if base + count * REGISTER_BYTES > w.len() {
+        return None;
+    }
+    let mut found = [None; N];
+    for i in 0..count {
+        let at = base + i * REGISTER_BYTES;
+        let reg = u32::from_le_bytes(w.get(at..at + 4)?.try_into().ok()?);
+        if let Some(j) = (0..N).find(|&j| want[j] == reg && found[j].is_none()) {
+            found[j] = Some(u16::try_from(at + 4).ok()?);
+        }
+    }
+    let mut out = [0u16; N];
+    for (o, f) in out.iter_mut().zip(found) {
+        *o = f?;
+    }
+    Some(out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ClassicCompKey {
+    desc_low_va: u64,
+    desc_fw_va: u64,
+    seq_fw_va: u64,
+    qinfo_fw_va: u64,
+    notifier_fw_va: u64,
+    fw_stamp_va: u64,
+    stats_fw_va: u64,
+    descriptor_fw_va: u64,
+    counter_fw_va: u64,
+    its_fw_va: u64,
+    aux_fw_va: u64,
+    aux_gva: u64,
+    context_store_gva: u64,
+    pool_state_gva: u64,
+    page_list_gva: u64,
+    usc_exec_base: u64,
+    preempt_va: u64,
+    stamp_va: u64,
+    ts_start_va: u64,
+    ts_end_va: u64,
+    context_id: u32,
+    event_slot: u32,
+    uma_slot: u32,
+    is_g15s: bool,
+    classic_ptr: usize,
+    ray: crate::rt::ComputeRay,
+}
+
+impl ClassicCompKey {
+    fn new(p: &cmd::ComputeEncodeParams) -> Option<Self> {
+        let cmd::ComputeEncodeParams {
+            desc_low_va, desc_fw_va, seq_fw_va, qinfo_fw_va, notifier_fw_va, fw_stamp_va,
+            stats_fw_va, descriptor_fw_va, counter_fw_va, its_fw_va, aux_fw_va, aux_gva,
+            context_store_gva, pool_state_gva, page_list_gva, cdm_base_va: _, cdm_end_va: _,
+            sampler_heap_va: _, sampler_count: _, usc_exec_base, preempt_va, stamp_va,
+            ts_start_va, ts_end_va, context_id, stamp_val: _, event_slot, uma_slot,
+            compute_index: _, binding_generation: _, is_g15s, classic, ray,
+        } = *p;
+        if notifier_fw_va == 0 || descriptor_fw_va == 0 || seq_fw_va == 0
+            || fw_stamp_va == 0 || its_fw_va == 0
+        {
+            return None;
+        }
+        Some(Self {
+            desc_low_va, desc_fw_va, seq_fw_va, qinfo_fw_va, notifier_fw_va, fw_stamp_va,
+            stats_fw_va, descriptor_fw_va, counter_fw_va, its_fw_va, aux_fw_va, aux_gva,
+            context_store_gva, pool_state_gva, page_list_gva, usc_exec_base, preempt_va,
+            stamp_va, ts_start_va, ts_end_va, context_id, event_slot, uma_slot, is_g15s,
+            classic_ptr: classic.map_or(0, |c| c as *const _ as usize),
+            ray,
+        })
+    }
+}
+
+/// Per-slot self-verifying template cache for Classic 27.2 compute work + microsequence buffers.
+pub(crate) struct ClassicComputeTemplate {
+    states: [State; CL_COMP_SLOTS],
+    keys: [ClassicCompKey; CL_COMP_SLOTS],
+    cdm_off: [u16; CL_COMP_SLOTS],
+    verify_w: [u8; CL_COMP_WORK_BYTES],
+    verify_s: [u8; CL_COMP_SEQ_BYTES],
+}
+
+impl ClassicComputeTemplate {
+    pub(crate) fn new() -> Result<KVBox<Self>> {
+        let t = KVBox::<Self>::new_uninit(GFP_KERNEL)?;
+        let p = t.as_ptr().cast_mut();
+        // SAFETY: `State::Empty == 0`; all key/offset/verify fields are valid when zeroed.
+        unsafe {
+            core::ptr::write_bytes(p, 0, 1);
+            Ok(t.assume_init())
+        }
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_all(&mut self) {
+        self.states = [State::Empty; CL_COMP_SLOTS];
+    }
+
+    #[inline]
+    fn patch_compute(w: &mut [u8], s: &mut [u8], cdm_off: usize, p: &cmd::ComputeEncodeParams) {
+        let cmd_id = (u64::from(p.compute_index) << 32) | 1;
+        let sampler_n1 = if p.sampler_count == 0 { 0 } else { p.sampler_count.saturating_add(1) };
+        put64(w, cdm_off, p.cdm_base_va);
+        // Zero firmware-written scratch fields inside the already-dirty ranges.
+        put64(w, 0x76c, 0);
+        put64(w, 0x7dc, 0);
+        put64(w, 0x7ec, p.sampler_heap_va);
+        put32(w, 0x7f4, p.sampler_count);
+        put32(w, 0x7f8, sampler_n1);
+        put64(w, 0x7a0, p.cdm_end_va.saturating_sub(4));
+        put32(w, 0x810, p.stamp_val);
+        put64(w, 0x820, cmd_id);
+        put64(w, 0x82c, 0);
+        put64(w, 0x834, p.its_fw_va);
+        put64(w, 0x83c, p.its_fw_va + 8);
+        put64(w, 0x88b, u64::from(p.binding_generation));
+        put64(w, 0x893, 0);
+        put64(w, 0x8a3, 0);
+        put64(w, 0x8b3, 0);
+        put32(w, 0x900 + 0x038, p.compute_index);
+        put32(w, 0x900 + 0x28c, p.stamp_val);
+        put32(s, 0x038, p.compute_index);
+        put32(s, 0x28c, p.stamp_val);
+    }
+
+    #[inline(never)]
+    pub(crate) fn encode(
+        &mut self,
+        slot: usize,
+        w: &mut [u8],
+        s: &mut [u8],
+        p: &cmd::ComputeEncodeParams,
+        mut clean_w: impl FnMut(usize, usize),
+        mut clean_s: impl FnMut(usize, usize),
+    ) -> Path {
+        let Some(key) = (slot < CL_COMP_SLOTS).then(|| ClassicCompKey::new(p)).flatten() else {
+            cmd::encode_classic_compute(w, Some(s), p);
+            clean_w(0, CL_COMP_WORK_BYTES);
+            clean_s(0, CL_COMP_SEQ_BYTES);
+            return Path::Full;
+        };
+        if self.keys[slot] != key || self.states[slot] == State::Empty {
+            cmd::encode_classic_compute(w, Some(s), p);
+            clean_w(0, CL_COMP_WORK_BYTES);
+            clean_s(0, CL_COMP_SEQ_BYTES);
+            if let Some([cdm_off]) = find_classic_reg(w, 0x020, 0x728, [0x1a420]) {
+                self.keys[slot] = key;
+                self.cdm_off[slot] = cdm_off;
+                self.states[slot] = State::Pending;
+            } else {
+                self.states[slot] = State::Rejected;
+            }
+            return Path::Full;
+        }
+        match self.states[slot] {
+            State::Admitted => {
+                let cdm_off = self.cdm_off[slot] as usize;
+                Self::patch_compute(w, s, cdm_off, p);
+                clean_w(cdm_off, 8);
+                clean_w(0x76c, 0x90);
+                clean_w(0x800, 0xbc);
+                clean_w(0x938, 4);
+                clean_w(0xb8c, 4);
+                clean_s(0x038, 4);
+                clean_s(0x28c, 4);
+                Path::Patched
+            }
+            State::Pending => {
+                let cdm_off = self.cdm_off[slot] as usize;
+                Self::patch_compute(w, s, cdm_off, p);
+                cmd::encode_classic_compute(&mut self.verify_w, Some(&mut self.verify_s), p);
+                let ok = w[..CL_COMP_WORK_BYTES] == self.verify_w[..]
+                    && s[..CL_COMP_SEQ_BYTES] == self.verify_s[..];
+                clean_w(0, CL_COMP_WORK_BYTES);
+                clean_s(0, CL_COMP_SEQ_BYTES);
+                if ok {
+                    self.states[slot] = State::Admitted;
+                    Path::Verified
+                } else {
+                    w[..CL_COMP_WORK_BYTES].copy_from_slice(&self.verify_w);
+                    s[..CL_COMP_SEQ_BYTES].copy_from_slice(&self.verify_s);
+                    self.states[slot] = State::Rejected;
+                    Path::Mismatch
+                }
+            }
+            State::Rejected | State::Empty => {
+                cmd::encode_classic_compute(w, Some(s), p);
+                clean_w(0, CL_COMP_WORK_BYTES);
+                clean_s(0, CL_COMP_SEQ_BYTES);
+                Path::Full
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ClassicRenderStaticRefs {
+    ta_notifier: u64,
+    fs_notifier: u64,
+    qinfo: [u64; 2],
+    user_stamp: [u64; 2],
+    fw_stamp: [u64; 2],
+    uma_mgr: u64,
+    uma_aux: [u64; 2],
+    uma_gpu: u64,
+    pb_mgr: u64,
+    pb_init_blocks: u32,
+    parameter_id: u32,
+    activity: [u64; 2],
+    usc_base: u64,
+    event: [u32; 2],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ClassicRenderKey {
+    is_g15s: bool,
+    fs_uma_ptc: u64,
+    asid: u32,
+    rrefs: ClassicRenderStaticRefs,
+    prefs: cmd::ClassicPassRefs,
+    geo: cmd::ClassicGeometry,
+    cl: Option<cmd::ClassicClusterLayout>,
+    ray: [crate::rt::StageRay; 2],
+    surfaces: [u64; 4],
+    controls: [u64; 3],
+    pass: [u32; 10],
+    shape: [u16; 3],
+    utile: [u8; 2],
+    shader_specs: [u64; 4],
+    shader_offs: [u32; 4],
+    att_count: u8,
+    atts: [(u64, u64); CL_MAX_ATT],
+}
+
+impl ClassicRenderKey {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        is_g15s: bool,
+        fs_uma_ptc: u64,
+        asid: u32,
+        r: &cmd::ClassicRenderRefs,
+        prefs: &cmd::ClassicPassRefs,
+        pkt: &uapi::drm_aurora_pkt_render,
+        geo: &cmd::ClassicGeometry,
+        cl: Option<&cmd::ClassicClusterLayout>,
+        ray: &[crate::rt::StageRay; 2],
+        atts_in: &[(u64, u64)],
+    ) -> Self {
+        let cmd::ClassicRenderRefs {
+            ta_notifier, fs_notifier, qinfo, user_stamp, fw_stamp, uma_mgr, uma_aux, uma_gpu,
+            pb_mgr, pb_init_blocks, parameter_id, activity, counter: _, uma_submitted: _,
+            uuid: _, usc_base, event, binding_generation: _,
+        } = *r;
+        let uapi::drm_aurora_pkt_render {
+            ta_prior_render: _, ta_prior_compute: _, frag_prior_render: _, frag_prior_compute: _,
+            vdm_ctrl_stream_base: _, isp_scissor_base: _, isp_dbias_base: _, isp_oclqry_base: _,
+            depth_base, depth_comp_base, stencil_base, stencil_comp_base, zls_ctrl, ppp_ctrl,
+            ppp_multisamplectl, render_flags, width_px, height_px, layers, samples,
+            sample_size_bytes, utile_width_px, utile_height_px, isp_merge_upper_x,
+            isp_merge_upper_y, isp_zls_pixels, depth_stride_bytes, depth_comp_stride_bytes,
+            stencil_stride_bytes, stencil_comp_stride_bytes, depth_clear_value: _,
+            isp_bgobjvals: _, bg, eot, partial_bg, partial_eot, sampler_heap: _,
+            sampler_count: _, pad_sampler: _,
+        } = *pkt;
+        let n = atts_in.len().min(CL_MAX_ATT);
+        let mut atts = [(0u64, 0u64); CL_MAX_ATT];
+        atts[..n].copy_from_slice(&atts_in[..n]);
+        Self {
+            is_g15s,
+            fs_uma_ptc,
+            asid,
+            rrefs: ClassicRenderStaticRefs {
+                ta_notifier, fs_notifier, qinfo, user_stamp, fw_stamp, uma_mgr, uma_aux, uma_gpu,
+                pb_mgr, pb_init_blocks, parameter_id, activity, usc_base, event,
+            },
+            prefs: *prefs,
+            geo: *geo,
+            cl: cl.copied(),
+            ray: *ray,
+            surfaces: [depth_base, depth_comp_base, stencil_base, stencil_comp_base],
+            controls: [zls_ctrl, ppp_ctrl, ppp_multisamplectl],
+            pass: [
+                render_flags, width_px, height_px, isp_merge_upper_x, isp_merge_upper_y,
+                isp_zls_pixels, depth_stride_bytes, depth_comp_stride_bytes, stencil_stride_bytes,
+                stencil_comp_stride_bytes,
+            ],
+            shape: [layers, samples, sample_size_bytes],
+            utile: [utile_width_px, utile_height_px],
+            shader_specs: [bg.rsrc_spec, eot.rsrc_spec, partial_bg.rsrc_spec, partial_eot.rsrc_spec],
+            shader_offs: [bg.usc_offset, eot.usc_offset, partial_bg.usc_offset, partial_eot.usc_offset],
+            att_count: n as u8,
+            atts,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ClassicRenderOffsets {
+    ta_vdm: u16,
+    ta_uuid: [u16; 3],
+    ta_uuid_min: u16,
+    ta_uuid_len: u16,
+    fs_sc: u16,
+    fs_db: u16,
+    fs_dclear: u16,
+    fs_bgobj: u16,
+    fs_oc: u16,
+    fs_dyn_min: u16,
+    fs_dyn_len: u16,
+    fs_uuid: [u16; 3],
+    fs_uuid_min: u16,
+    fs_uuid_len: u16,
+}
+
+impl ClassicRenderOffsets {
+    fn discover(ta_w: &[u8], fs_w: &[u8]) -> Option<Self> {
+        let [ta_vdm, tu0, tu1, tu2] =
+            find_classic_reg(ta_w, 0x40, 0x748, [0x1c880, 0x1ca10, 0x14a1, 0xa349])?;
+        let [fs_sc, fs_db, fs_dclear, fs_bgobj, fs_oc, fu0, fu1, fu2] = find_classic_reg(
+            fs_w,
+            0x80,
+            0x788,
+            [0x15109, 0x15101, 0x15301, 0x15309, 0x15311, 0x160e0, 0x1499, 0xa341],
+        )?;
+        let span3 = |a: [u16; 3]| (a[0].min(a[1]).min(a[2]), a[0].max(a[1]).max(a[2]) + 8);
+        let (ta_uuid_min, ta_uuid_end) = span3([tu0, tu1, tu2]);
+        let (fs_uuid_min, fs_uuid_end) = span3([fu0, fu1, fu2]);
+        let fs_dyn_min = fs_sc.min(fs_db).min(fs_dclear).min(fs_bgobj).min(fs_oc);
+        let fs_dyn_end = fs_sc.max(fs_db).max(fs_dclear).max(fs_bgobj).max(fs_oc) + 8;
+        Some(Self {
+            ta_vdm,
+            ta_uuid: [tu0, tu1, tu2],
+            ta_uuid_min,
+            ta_uuid_len: ta_uuid_end - ta_uuid_min,
+            fs_sc,
+            fs_db,
+            fs_dclear,
+            fs_bgobj,
+            fs_oc,
+            fs_dyn_min,
+            fs_dyn_len: fs_dyn_end - fs_dyn_min,
+            fs_uuid: [fu0, fu1, fu2],
+            fs_uuid_min,
+            fs_uuid_len: fs_uuid_end - fs_uuid_min,
+        })
+    }
+}
+
+/// Per-slot self-verifying template cache for Classic 27.2 render (scene + TA + FS).
+pub(crate) struct ClassicRenderTemplate {
+    states: [State; CL_R_SLOTS],
+    keys: [ClassicRenderKey; CL_R_SLOTS],
+    offs: [ClassicRenderOffsets; CL_R_SLOTS],
+    verify_sc: [u8; CL_R_SCENE_BYTES],
+    verify_ta_w: [u8; CL_R_TA_WORK_BYTES],
+    verify_ta_s: [u8; CL_R_TA_SEQ_BYTES],
+    verify_fs_w: [u8; CL_R_FS_WORK_BYTES],
+    verify_fs_s: [u8; CL_R_FS_SEQ_BYTES],
+}
+
+impl ClassicRenderTemplate {
+    pub(crate) fn new() -> Result<KVBox<Self>> {
+        let t = KVBox::<Self>::new_uninit(GFP_KERNEL)?;
+        let p = t.as_ptr().cast_mut();
+        // SAFETY: `State::Empty == 0`; all key/offset/verify fields are valid when zeroed.
+        unsafe {
+            core::ptr::write_bytes(p, 0, 1);
+            Ok(t.assume_init())
+        }
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_all(&mut self) {
+        self.states = [State::Empty; CL_R_SLOTS];
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_from(&mut self, start: usize) {
+        if start < CL_R_SLOTS {
+            self.states[start..].fill(State::Empty);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn patch_render(
+        sc: &mut [u8],
+        ta_w: &mut [u8],
+        ta_s: &mut [u8],
+        fs_w: &mut [u8],
+        fs_s: &mut [u8],
+        o: &ClassicRenderOffsets,
+        is_g15s: bool,
+        r: &cmd::ClassicRenderRefs,
+        prefs: &cmd::ClassicPassRefs,
+        pkt: &uapi::drm_aurora_pkt_render,
+        target: u32,
+    ) {
+        let uuid64 = u64::from(r.uuid);
+        let bgobjvals = u64::from(cmd::isp_bgobjvals(pkt));
+        let ts_start: usize = if is_g15s { 0x1e4 } else { 0x1ec };
+        let f: usize = if is_g15s { 0x280 } else { 0x288 };
+
+        put32(sc, 0x340 + 0x14, target);
+        put32(sc, 0x340 + 0x24, target);
+        put64(sc, 0x500, r.uma_submitted);
+
+        put64(ta_w, 0x04, r.counter[0]);
+        put64(ta_w, o.ta_vdm as usize, cmd::compact_va(pkt.vdm_ctrl_stream_base) & !3);
+        for &at in &o.ta_uuid {
+            put64(ta_w, at as usize, uuid64);
+        }
+        put32(ta_w, 0x780, target);
+        put64(ta_w, 0x784, 0);
+        put64(ta_w, 0x85c, 0);
+        put32(ta_w, 0x878 + 0x10, target);
+        put32(ta_w, 0x878 + 0x20, r.uuid);
+        put64(ta_w, 0x8a8, 0);
+        put64(ta_w, 0x8c8, prefs.scene + 0x600);
+        put64(ta_w, 0x8d0, prefs.scene + 0x608);
+        put64(ta_w, 0x917, u64::from(r.binding_generation));
+        put64(ta_w, 0x91f, 0);
+        put64(ta_w, 0x92f, 0);
+
+        put32(ta_s, 0x07c, r.uuid);
+        put64(ta_s, 0x190 + 0x28, r.counter[0]);
+        put64(ta_s, 0x1cc + 0x44, uuid64);
+        put64(ta_s, 0x1cc + 0x50 + 0x44, uuid64);
+        put32(ta_s, 0x268 + 0x40, r.uuid);
+        put32(ta_s, 0x268 + 0x50, target);
+
+        put64(fs_w, 0x04, r.counter[1]);
+        put64(fs_w, o.fs_sc as usize, pkt.isp_scissor_base & !3);
+        put64(fs_w, o.fs_db as usize, pkt.isp_dbias_base & !3);
+        put64(fs_w, o.fs_dclear as usize, u64::from(pkt.depth_clear_value));
+        put64(fs_w, o.fs_bgobj as usize, bgobjvals);
+        put64(fs_w, o.fs_oc as usize, pkt.isp_oclqry_base & !15);
+        for &at in &o.fs_uuid {
+            put64(fs_w, at as usize, uuid64);
+        }
+        put64(fs_w, 0x7a0, pkt.isp_dbias_base);
+        put64(fs_w, 0x7b0, pkt.isp_scissor_base);
+        put64(fs_w, 0x7c0, pkt.isp_oclqry_base);
+        put64(fs_w, 0xa28, (bgobjvals << 32) | u64::from(pkt.depth_clear_value));
+        put64(fs_w, 0xa58, 0);
+        put64(fs_w, 0xb70, 0);
+        put64(fs_w, 0xbb0, 0);
+        put32(fs_w, 0xbc0 + 0x10, target);
+        put32(fs_w, 0xbc0 + 0x20, r.uuid);
+        put64(fs_w, 0xbf0, 0);
+        put64(fs_w, 0xc10, prefs.scene + 0x620);
+        put64(fs_w, 0xc18, prefs.scene + 0x628);
+        put64(fs_w, 0xc5f, u64::from(r.binding_generation));
+        put64(fs_w, 0xc67, 0);
+        put64(fs_w, 0xc77, 0);
+
+        put32(fs_s, 0x0a0, r.uuid);
+        put64(fs_s, 0x1b0 + 0x28, r.counter[1]);
+        put64(fs_s, ts_start + 0x44, uuid64);
+        put64(fs_s, ts_start + 0x50 + 0x44, uuid64);
+        put32(fs_s, f + 0x04, r.uuid);
+        put32(fs_s, f + 0x14, target);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub(crate) fn encode(
+        &mut self,
+        slot: usize,
+        sc: &mut [u8],
+        ta_w: &mut [u8],
+        ta_s: &mut [u8],
+        fs_w: &mut [u8],
+        fs_s: &mut [u8],
+        is_g15s: bool,
+        fs_uma_ptc: u64,
+        r: &cmd::ClassicRenderRefs,
+        prefs: &cmd::ClassicPassRefs,
+        pkt: &uapi::drm_aurora_pkt_render,
+        geo: &cmd::ClassicGeometry,
+        cl: Option<&cmd::ClassicClusterLayout>,
+        asid: u32,
+        target: u32,
+        init_buffer: bool,
+        ray: &[crate::rt::StageRay; 2],
+        atts: &[(u64, u64)],
+        mut clean_ta_w: impl FnMut(usize, usize),
+        mut clean_ta_s: impl FnMut(usize, usize),
+        mut clean_fs_w: impl FnMut(usize, usize),
+        mut clean_fs_s: impl FnMut(usize, usize),
+    ) -> Path {
+        let fs_seq_bytes = if is_g15s { 0x340 } else { CL_R_FS_SEQ_BYTES };
+        let full = |sc: &mut [u8], tw: &mut [u8], ts: &mut [u8], fw: &mut [u8], fs: &mut [u8]| {
+            cmd::encode_classic_scene(sc, r, prefs, asid, target, init_buffer);
+            cmd::encode_classic_ta_v26(tw, ts, is_g15s, r, prefs, pkt, geo, cl, asid, target, &ray[0]);
+            cmd::encode_classic_fs_v26_for(
+                fw, fs, is_g15s, fs_uma_ptc, r, prefs, pkt, geo, asid, target, &ray[1],
+            );
+            cmd::encode_classic_fs_attachments(fs, is_g15s, atts);
+        };
+        if slot >= CL_R_SLOTS || init_buffer {
+            full(sc, ta_w, ta_s, fs_w, fs_s);
+            if slot < CL_R_SLOTS {
+                self.states[slot] = State::Empty;
+            }
+            clean_ta_w(0, CL_R_TA_WORK_BYTES);
+            clean_ta_s(0, CL_R_TA_SEQ_BYTES);
+            clean_fs_w(0, CL_R_FS_WORK_BYTES);
+            clean_fs_s(0, fs_seq_bytes);
+            return Path::Full;
+        }
+        let key = ClassicRenderKey::new(is_g15s, fs_uma_ptc, asid, r, prefs, pkt, geo, cl, ray, atts);
+        if self.keys[slot] != key || self.states[slot] == State::Empty {
+            full(sc, ta_w, ta_s, fs_w, fs_s);
+            clean_ta_w(0, CL_R_TA_WORK_BYTES);
+            clean_ta_s(0, CL_R_TA_SEQ_BYTES);
+            clean_fs_w(0, CL_R_FS_WORK_BYTES);
+            clean_fs_s(0, fs_seq_bytes);
+            if let Some(o) = ClassicRenderOffsets::discover(ta_w, fs_w) {
+                self.keys[slot] = key;
+                self.offs[slot] = o;
+                self.states[slot] = State::Pending;
+            } else {
+                self.states[slot] = State::Rejected;
+            }
+            return Path::Full;
+        }
+        match self.states[slot] {
+            State::Admitted => {
+                let o = self.offs[slot];
+                Self::patch_render(sc, ta_w, ta_s, fs_w, fs_s, &o, is_g15s, r, prefs, pkt, target);
+                let ts_start: usize = if is_g15s { 0x1e4 } else { 0x1ec };
+                let f: usize = if is_g15s { 0x280 } else { 0x288 };
+                clean_ta_w(0x04, 8);
+                clean_ta_w(o.ta_vdm as usize, 8);
+                clean_ta_w(o.ta_uuid_min as usize, o.ta_uuid_len as usize);
+                clean_ta_w(0x780, 0x0c);
+                clean_ta_w(0x85c, 0xdc);
+                clean_ta_s(0x07c, 4);
+                clean_ta_s(0x1b8, 8);
+                clean_ta_s(0x210, 0xac);
+                clean_fs_w(0x04, 8);
+                clean_fs_w(o.fs_dyn_min as usize, o.fs_dyn_len as usize);
+                clean_fs_w(o.fs_uuid_min as usize, o.fs_uuid_len as usize);
+                clean_fs_w(0x7a0, 0x28);
+                clean_fs_w(0xa28, 8);
+                clean_fs_w(0xa58, 8);
+                clean_fs_w(0xb70, 8);
+                clean_fs_w(0xbb0, 0x48);
+                clean_fs_w(0xc10, 0x10);
+                clean_fs_w(0xc5f, 0x20);
+                clean_fs_s(0x0a0, 4);
+                clean_fs_s(0x1d8, 8);
+                clean_fs_s(ts_start + 0x44, f + 0x18 - (ts_start + 0x44));
+                Path::Patched
+            }
+            State::Pending => {
+                let o = self.offs[slot];
+                Self::patch_render(sc, ta_w, ta_s, fs_w, fs_s, &o, is_g15s, r, prefs, pkt, target);
+                full(
+                    &mut self.verify_sc, &mut self.verify_ta_w, &mut self.verify_ta_s,
+                    &mut self.verify_fs_w, &mut self.verify_fs_s,
+                );
+                let ok = sc[..CL_R_SCENE_BYTES] == self.verify_sc[..]
+                    && ta_w[..CL_R_TA_WORK_BYTES] == self.verify_ta_w[..]
+                    && ta_s[..CL_R_TA_SEQ_BYTES] == self.verify_ta_s[..]
+                    && fs_w[..CL_R_FS_WORK_BYTES] == self.verify_fs_w[..]
+                    && fs_s[..fs_seq_bytes] == self.verify_fs_s[..fs_seq_bytes];
+                clean_ta_w(0, CL_R_TA_WORK_BYTES);
+                clean_ta_s(0, CL_R_TA_SEQ_BYTES);
+                clean_fs_w(0, CL_R_FS_WORK_BYTES);
+                clean_fs_s(0, fs_seq_bytes);
+                if ok {
+                    self.states[slot] = State::Admitted;
+                    Path::Verified
+                } else {
+                    sc[..CL_R_SCENE_BYTES].copy_from_slice(&self.verify_sc);
+                    ta_w[..CL_R_TA_WORK_BYTES].copy_from_slice(&self.verify_ta_w);
+                    ta_s[..CL_R_TA_SEQ_BYTES].copy_from_slice(&self.verify_ta_s);
+                    fs_w[..CL_R_FS_WORK_BYTES].copy_from_slice(&self.verify_fs_w);
+                    fs_s[..fs_seq_bytes].copy_from_slice(&self.verify_fs_s[..fs_seq_bytes]);
+                    self.states[slot] = State::Rejected;
+                    Path::Mismatch
+                }
+            }
+            State::Rejected | State::Empty => {
+                full(sc, ta_w, ta_s, fs_w, fs_s);
+                clean_ta_w(0, CL_R_TA_WORK_BYTES);
+                clean_ta_s(0, CL_R_TA_SEQ_BYTES);
+                clean_fs_w(0, CL_R_FS_WORK_BYTES);
+                clean_fs_s(0, fs_seq_bytes);
+                Path::Full
+            }
+        }
+    }
+}
+
 #[kernel::macros::kunit_tests(aurora_template)]
 mod tests {
     use super::*;
@@ -1002,5 +1618,284 @@ mod tests {
         check_v25g83_case(4, false)?;
         check_v25g83_case(4, true)?;
         check_v25g83_case(2, false)
+    }
+
+    #[test]
+    fn classic_compute_template_verifies_and_patches() -> Result {
+        use crate::cmd::ComputeEncodeParams;
+        for is_g15s in [false, true] {
+            let mut tpl = ClassicComputeTemplate::new()?;
+            let mut w = KVBox::new([0u8; CL_COMP_WORK_BYTES], GFP_KERNEL)?;
+            let mut s = KVBox::new([0u8; CL_COMP_SEQ_BYTES], GFP_KERNEL)?;
+            let mut ref_w = KVBox::new([0u8; CL_COMP_WORK_BYTES], GFP_KERNEL)?;
+            let mut ref_s = KVBox::new([0u8; CL_COMP_SEQ_BYTES], GFP_KERNEL)?;
+            let base = ComputeEncodeParams {
+                desc_low_va: 0x70_0800_0000,
+                desc_fw_va: 0xffff_fc20_0000_0000,
+                seq_fw_va: 0xffff_fc20_0000_2000,
+                qinfo_fw_va: 0xffff_fc20_0001_0000,
+                notifier_fw_va: 0xffff_fc20_0002_0000,
+                fw_stamp_va: 0xffff_fc20_0003_0000,
+                stats_fw_va: 0xffff_fc20_0004_0000,
+                descriptor_fw_va: 0xffff_fc20_0005_0000,
+                counter_fw_va: 0xffff_fc20_0006_0000,
+                its_fw_va: 0xffff_fc20_0007_0000,
+                aux_fw_va: 0xffff_fc20_0008_0000,
+                aux_gva: 0x70_0900_0000,
+                context_store_gva: 0x70_0a00_0000,
+                pool_state_gva: 0x70_0b00_0000,
+                page_list_gva: 0x70_0c00_0000,
+                cdm_base_va: 0x10_1000_0000,
+                cdm_end_va: 0x10_1000_1000,
+                sampler_heap_va: 0,
+                sampler_count: 0,
+                usc_exec_base: 0x10_2000_0000,
+                preempt_va: 0x70_0d00_0000,
+                stamp_va: 0xffff_fc20_0009_0000,
+                ts_start_va: 0,
+                ts_end_va: 0,
+                context_id: 3,
+                stamp_val: 0x100,
+                event_slot: 15,
+                uma_slot: 1,
+                compute_index: 1,
+                binding_generation: 7,
+                is_g15s,
+                classic: if is_g15s {
+                    Some(&crate::chip::CLASSIC_LAYOUT_G15S)
+                } else {
+                    Some(&crate::chip::CLASSIC_LAYOUT_G16G)
+                },
+                ray: crate::rt::ComputeRay::default(),
+            };
+            let p0 = ComputeEncodeParams { ..base };
+            let (mut cf0, mut cf1) = (0usize, 0usize);
+            let path0 = tpl.encode(
+                0, &mut *w, &mut *s, &p0,
+                |_, n| cf0 += n, |_, n| cf1 += n,
+            );
+            let cleaned_full = cf0 + cf1;
+            assert_eq!(path0, Path::Full);
+            assert_eq!(cleaned_full, CL_COMP_WORK_BYTES + CL_COMP_SEQ_BYTES);
+            cmd::encode_classic_compute(&mut *ref_w, Some(&mut *ref_s), &p0);
+            assert_eq!(w.as_slice(), ref_w.as_slice());
+            assert_eq!(s.as_slice(), ref_s.as_slice());
+
+            // Simulate firmware-mutated scratch/tick fields before reuse.
+            w[0x76c..0x774].fill(0xaa);
+            w[0x7dc..0x7e4].fill(0xbb);
+            w[0x7ec..0x7fc].fill(0xcc);
+            w[0x82c..0x834].fill(0xdd);
+            w[0x893..0x89b].fill(0xee);
+            w[0x8a3..0x8ab].fill(0xee);
+            w[0x8b3..0x8bb].fill(0xee);
+
+            let p1 = ComputeEncodeParams {
+                cdm_base_va: 0x10_1000_2000,
+                cdm_end_va: 0x10_1000_3400,
+                sampler_heap_va: 0x10_3000_0000,
+                sampler_count: 4,
+                stamp_val: 0x200,
+                compute_index: 2,
+                binding_generation: 8,
+                ..base
+            };
+            let path1 = tpl.encode(0, &mut *w, &mut *s, &p1, |_, _| {}, |_, _| {});
+            assert_eq!(path1, Path::Verified);
+            cmd::encode_classic_compute(&mut *ref_w, Some(&mut *ref_s), &p1);
+            assert_eq!(w.as_slice(), ref_w.as_slice());
+            assert_eq!(s.as_slice(), ref_s.as_slice());
+
+            // Third kick on same slot hits Path::Patched and cleans strictly fewer bytes.
+            w[0x7ec..0x7fc].fill(0x55);
+            let p2 = ComputeEncodeParams {
+                cdm_base_va: 0x10_1000_4000,
+                cdm_end_va: 0x10_1000_5800,
+                sampler_heap_va: 0,
+                sampler_count: 0,
+                stamp_val: 0x300,
+                compute_index: 3,
+                binding_generation: 9,
+                ..base
+            };
+            let (mut cp0, mut cp1) = (0usize, 0usize);
+            let path2 = tpl.encode(
+                0, &mut *w, &mut *s, &p2,
+                |_, n| cp0 += n, |_, n| cp1 += n,
+            );
+            let cleaned_patched = cp0 + cp1;
+            assert_eq!(path2, Path::Patched);
+            assert!(cleaned_patched < cleaned_full / 2);
+            cmd::encode_classic_compute(&mut *ref_w, Some(&mut *ref_s), &p2);
+            assert_eq!(w.as_slice(), ref_w.as_slice());
+            assert_eq!(s.as_slice(), ref_s.as_slice());
+
+            // Key change (context_id) forces Path::Full.
+            let p3 = ComputeEncodeParams { context_id: 4, ..p2 };
+            let path3 = tpl.encode(0, &mut *w, &mut *s, &p3, |_, _| {}, |_, _| {});
+            assert_eq!(path3, Path::Full);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn classic_render_template_verifies_and_patches() -> Result {
+        for is_g15s in [false, true] {
+            let mut tpl = ClassicRenderTemplate::new()?;
+            let mut sc = KVBox::new([0u8; CL_R_SCENE_BYTES], GFP_KERNEL)?;
+            let mut ta_w = KVBox::new([0u8; CL_R_TA_WORK_BYTES], GFP_KERNEL)?;
+            let mut ta_s = KVBox::new([0u8; CL_R_TA_SEQ_BYTES], GFP_KERNEL)?;
+            let mut fs_w = KVBox::new([0u8; CL_R_FS_WORK_BYTES], GFP_KERNEL)?;
+            let mut fs_s = KVBox::new([0u8; CL_R_FS_SEQ_BYTES], GFP_KERNEL)?;
+            let mut ref_sc = KVBox::new([0u8; CL_R_SCENE_BYTES], GFP_KERNEL)?;
+            let mut ref_ta_w = KVBox::new([0u8; CL_R_TA_WORK_BYTES], GFP_KERNEL)?;
+            let mut ref_ta_s = KVBox::new([0u8; CL_R_TA_SEQ_BYTES], GFP_KERNEL)?;
+            let mut ref_fs_w = KVBox::new([0u8; CL_R_FS_WORK_BYTES], GFP_KERNEL)?;
+            let mut ref_fs_s = KVBox::new([0u8; CL_R_FS_SEQ_BYTES], GFP_KERNEL)?;
+            let fs_uma_ptc = if is_g15s {
+                crate::chip::CLASSIC_LAYOUT_G15S.fs_uma_ptc
+            } else {
+                crate::chip::CLASSIC_LAYOUT_G16G.fs_uma_ptc
+            };
+            let r0 = cmd::ClassicRenderRefs {
+                ta_notifier: 0xffff_fc20_0010_0000,
+                fs_notifier: 0xffff_fc20_0011_0000,
+                qinfo: [0xffff_fc20_0012_0000, 0xffff_fc20_0013_0000],
+                user_stamp: [0xffff_fc20_0014_0000, 0xffff_fc20_0015_0000],
+                fw_stamp: [0xffff_fc20_0016_0000, 0xffff_fc20_0017_0000],
+                uma_mgr: 0xffff_fc20_0018_0000,
+                uma_aux: [0xffff_fc20_0019_0000, 0xffff_fc20_001a_0000],
+                uma_gpu: 0x70_0400_0000,
+                pb_mgr: 0xffff_fc20_001b_0000,
+                pb_init_blocks: 512,
+                parameter_id: 1,
+                activity: [0xffff_fc20_001c_0000, 0xffff_fc20_001d_0000],
+                counter: [2, 1],
+                uma_submitted: 2,
+                uuid: 100,
+                usc_base: 0x10_2000_0000,
+                event: [0x70, 0x71],
+                binding_generation: 3,
+            };
+            let prefs = cmd::ClassicPassRefs {
+                ta_work: 0xffff_fc20_0020_0000,
+                ta_work_gva: 0x70_0500_0000,
+                fs_work: 0xffff_fc20_0020_4000,
+                fs_work_gva: 0x70_0500_4000,
+                ta_seq: 0xffff_fc20_0020_2000,
+                fs_seq: 0xffff_fc20_0020_6000,
+                scene: 0xffff_fc20_0030_0000,
+                tpc_gva: 0x70_0600_0000,
+                tpc_fw: 0xffff_fc20_0040_0000,
+                tilemap_gva: 0x70_0700_0000,
+                heap_gva: 0x70_0800_0000,
+                scene_user_gva: 0x70_0900_0000,
+                scene_list_gva: 0x70_0a00_0000,
+                scratch_fw: 0xffff_fc20_0050_0000,
+                pre_gva: [0x70_0b00_0000, 0x70_0b01_0000, 0x70_0b02_0000],
+                aux_gva: 0x70_0c00_0000,
+            };
+            let pkt0 = uapi::drm_aurora_pkt_render {
+                vdm_ctrl_stream_base: 0x10_1100_0000,
+                isp_scissor_base: 0x10_1200_0000,
+                isp_dbias_base: 0x10_1300_0000,
+                isp_oclqry_base: 0x10_1400_0000,
+                depth_clear_value: 0x3f80_0000,
+                isp_bgobjvals: 0x3ff,
+                width_px: 1920,
+                height_px: 1080,
+                layers: 1,
+                samples: 1,
+                sample_size_bytes: 16,
+                utile_width_px: 32,
+                utile_height_px: 32,
+                ..uapi::drm_aurora_pkt_render::default()
+            };
+            let geo = cmd::ClassicGeometry::new(&pkt0, prefs.heap_gva, 1, 16);
+            let ray = [crate::rt::StageRay::default(); 2];
+            let atts: &[(u64, u64)] = &[(0x10_5000_0000, 0x10_5001_0000)];
+            let full_ref = |sc: &mut [u8], tw: &mut [u8], ts: &mut [u8], fw: &mut [u8], fs: &mut [u8],
+                            r: &cmd::ClassicRenderRefs, pkt: &uapi::drm_aurora_pkt_render, target: u32| {
+                cmd::encode_classic_scene(sc, r, &prefs, 5, target, false);
+                cmd::encode_classic_ta_v26(tw, ts, is_g15s, r, &prefs, pkt, &geo, None, 5, target, &ray[0]);
+                cmd::encode_classic_fs_v26_for(fw, fs, is_g15s, fs_uma_ptc, r, &prefs, pkt, &geo, 5, target, &ray[1]);
+                cmd::encode_classic_fs_attachments(fs, is_g15s, atts);
+            };
+            let (mut fc0, mut fc1, mut fc2, mut fc3) = (0usize, 0usize, 0usize, 0usize);
+            let p0 = tpl.encode(
+                0, &mut *sc, &mut *ta_w, &mut *ta_s, &mut *fs_w, &mut *fs_s,
+                is_g15s, fs_uma_ptc, &r0, &prefs, &pkt0, &geo, None, 5, 0x100, false, &ray, atts,
+                |_, n| fc0 += n, |_, n| fc1 += n,
+                |_, n| fc2 += n, |_, n| fc3 += n,
+            );
+            let full_clean = fc0 + fc1 + fc2 + fc3;
+            assert_eq!(p0, Path::Full);
+            full_ref(&mut *ref_sc, &mut *ref_ta_w, &mut *ref_ta_s, &mut *ref_fs_w, &mut *ref_fs_s, &r0, &pkt0, 0x100);
+            assert_eq!(sc.as_slice(), ref_sc.as_slice());
+            assert_eq!(ta_w.as_slice(), ref_ta_w.as_slice());
+            assert_eq!(ta_s.as_slice(), ref_ta_s.as_slice());
+            assert_eq!(fs_w.as_slice(), ref_fs_w.as_slice());
+            assert_eq!(fs_s.as_slice(), ref_fs_s.as_slice());
+
+            let r1 = cmd::ClassicRenderRefs { counter: [4, 3], uma_submitted: 4, uuid: 101, binding_generation: 4, ..r0 };
+            let pkt1 = uapi::drm_aurora_pkt_render {
+                vdm_ctrl_stream_base: 0x10_1100_2000,
+                isp_scissor_base: 0x10_1200_1000,
+                isp_dbias_base: 0x10_1300_1000,
+                isp_oclqry_base: 0x10_1400_1000,
+                depth_clear_value: 0,
+                isp_bgobjvals: 0x355,
+                ..pkt0
+            };
+            let p1 = tpl.encode(
+                0, &mut *sc, &mut *ta_w, &mut *ta_s, &mut *fs_w, &mut *fs_s,
+                is_g15s, fs_uma_ptc, &r1, &prefs, &pkt1, &geo, None, 5, 0x200, false, &ray, atts,
+                |_, _| {}, |_, _| {}, |_, _| {}, |_, _| {},
+            );
+            assert_eq!(p1, Path::Verified);
+            full_ref(&mut *ref_sc, &mut *ref_ta_w, &mut *ref_ta_s, &mut *ref_fs_w, &mut *ref_fs_s, &r1, &pkt1, 0x200);
+            assert_eq!(sc.as_slice(), ref_sc.as_slice());
+            assert_eq!(ta_w.as_slice(), ref_ta_w.as_slice());
+            assert_eq!(ta_s.as_slice(), ref_ta_s.as_slice());
+            assert_eq!(fs_w.as_slice(), ref_fs_w.as_slice());
+            assert_eq!(fs_s.as_slice(), ref_fs_s.as_slice());
+
+            let r2 = cmd::ClassicRenderRefs { counter: [6, 5], uma_submitted: 6, uuid: 102, binding_generation: 5, ..r0 };
+            let pkt2 = uapi::drm_aurora_pkt_render {
+                vdm_ctrl_stream_base: 0x10_1100_4000,
+                isp_scissor_base: 0x10_1200_2000,
+                isp_dbias_base: 0x10_1300_2000,
+                isp_oclqry_base: 0x10_1400_2000,
+                depth_clear_value: 0x3f00_0000,
+                isp_bgobjvals: 0x311,
+                ..pkt0
+            };
+            let (mut pc0, mut pc1, mut pc2, mut pc3) = (0usize, 0usize, 0usize, 0usize);
+            let p2 = tpl.encode(
+                0, &mut *sc, &mut *ta_w, &mut *ta_s, &mut *fs_w, &mut *fs_s,
+                is_g15s, fs_uma_ptc, &r2, &prefs, &pkt2, &geo, None, 5, 0x300, false, &ray, atts,
+                |_, n| pc0 += n, |_, n| pc1 += n,
+                |_, n| pc2 += n, |_, n| pc3 += n,
+            );
+            let patched_clean = pc0 + pc1 + pc2 + pc3;
+            assert_eq!(p2, Path::Patched);
+            assert!(patched_clean < full_clean / 2);
+            full_ref(&mut *ref_sc, &mut *ref_ta_w, &mut *ref_ta_s, &mut *ref_fs_w, &mut *ref_fs_s, &r2, &pkt2, 0x300);
+            assert_eq!(sc.as_slice(), ref_sc.as_slice());
+            assert_eq!(ta_w.as_slice(), ref_ta_w.as_slice());
+            assert_eq!(ta_s.as_slice(), ref_ta_s.as_slice());
+            assert_eq!(fs_w.as_slice(), ref_fs_w.as_slice());
+            assert_eq!(fs_s.as_slice(), ref_fs_s.as_slice());
+
+            // Attachment change invalidates template cleanly.
+            let atts2: &[(u64, u64)] = &[(0x10_5002_0000, 0x10_5003_0000)];
+            let p3 = tpl.encode(
+                0, &mut *sc, &mut *ta_w, &mut *ta_s, &mut *fs_w, &mut *fs_s,
+                is_g15s, fs_uma_ptc, &r2, &prefs, &pkt2, &geo, None, 5, 0x400, false, &ray, atts2,
+                |_, _| {}, |_, _| {}, |_, _| {}, |_, _| {},
+            );
+            assert_eq!(p3, Path::Full);
+        }
+        Ok(())
     }
 }
