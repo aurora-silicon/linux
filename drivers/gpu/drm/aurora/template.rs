@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Render command template cache for M5, G17P, and V25G83 (patching per-render fields into WC ring slots).
+//! Render descriptor templates for SKSM and Classic G15.
 
 use kernel::prelude::*;
 use kernel::uapi;
@@ -729,6 +729,191 @@ fn encode_slice(
     }
 }
 
+// Classic work slots are firmware-writable. Cache only the immutable register
+// layout in host memory, never trust an old slot, and rebuild every header,
+// timestamp, stamp, sequence and attachment list for the current submission.
+const CLASSIC_ENTRIES: usize = 16;
+const CLASSIC_BYTES: usize = cmd::G15_TA_BYTES + cmd::G15_FS_BYTES;
+
+pub(crate) struct ClassicArgs<'a> {
+    pub(crate) g15: bool,
+    pub(crate) fs_uma_ptc: u64,
+    pub(crate) r: &'a cmd::ClassicRenderRefs,
+    pub(crate) p: &'a cmd::ClassicPassRefs,
+    pub(crate) pkt: &'a uapi::drm_aurora_pkt_render,
+    pub(crate) geo: &'a cmd::ClassicGeometry,
+    pub(crate) cl: Option<&'a cmd::ClassicClusterLayout>,
+    pub(crate) ctx: u32,
+    pub(crate) target: u32,
+    pub(crate) ray: &'a [crate::rt::StageRay; 2],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ClassicKey {
+    geo: cmd::ClassicGeometry,
+    ctx: u32,
+    generation: u8,
+    clustered: bool,
+    fs_uma_ptc: u64,
+    controls: [u64; 3],
+    surfaces: [u64; 4],
+    pass: [u32; 9],
+}
+
+impl ClassicKey {
+    fn new(a: &ClassicArgs<'_>) -> Self {
+        let ClassicArgs { g15: _, fs_uma_ptc, r, p: _, pkt, geo, cl, ctx, target: _, ray: _ } = *a;
+        let uapi::drm_aurora_pkt_render {
+            ta_prior_render: _, ta_prior_compute: _, frag_prior_render: _, frag_prior_compute: _,
+            vdm_ctrl_stream_base: _, isp_scissor_base: _, isp_dbias_base: _, isp_oclqry_base: _,
+            depth_base, depth_comp_base, stencil_base, stencil_comp_base, zls_ctrl, ppp_ctrl,
+            ppp_multisamplectl, render_flags: _, width_px, height_px, layers: _, samples: _,
+            sample_size_bytes: _, utile_width_px: _, utile_height_px: _, isp_merge_upper_x,
+            isp_merge_upper_y, isp_zls_pixels, depth_stride_bytes, depth_comp_stride_bytes,
+            stencil_stride_bytes, stencil_comp_stride_bytes, depth_clear_value: _,
+            isp_bgobjvals: _, bg: _, eot: _, partial_bg: _, partial_eot: _, sampler_heap: _,
+            sampler_count: _, pad_sampler: _,
+        } = *pkt;
+        Self {
+            geo: cmd::ClassicGeometry { layer_metadata: 0, ..*geo },
+            ctx, generation: r.binding_generation, clustered: cl.is_some(), fs_uma_ptc,
+            controls: [ppp_ctrl, ppp_multisamplectl, zls_ctrl],
+            surfaces: [depth_base, depth_comp_base, stencil_base, stencil_comp_base],
+            pass: [
+                width_px, height_px, isp_merge_upper_x, isp_merge_upper_y, isp_zls_pixels,
+                depth_stride_bytes, depth_comp_stride_bytes, stencil_stride_bytes,
+                stencil_comp_stride_bytes,
+            ],
+        }
+    }
+}
+
+pub(crate) struct ClassicCache {
+    keys: KVVec<Option<(ClassicKey, State)>>,
+    bytes: KVVec<u8>,
+    victim: usize,
+}
+
+impl ClassicCache {
+    pub(crate) fn new() -> Result<Self> {
+        let mut keys = KVVec::new();
+        let mut bytes = KVVec::new();
+        keys.resize(CLASSIC_ENTRIES, None, GFP_KERNEL)?;
+        bytes.resize(CLASSIC_ENTRIES * CLASSIC_BYTES, 0, GFP_KERNEL)?;
+        Ok(Self { keys, bytes, victim: 0 })
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.keys.fill(None);
+        self.victim = 0;
+    }
+}
+
+// These indices address the fixed G15 selector lists. Ray queries insert
+// additional selectors and always use the reference encoder.
+#[inline(never)]
+fn patch_classic(ta: &mut [u8], fs: &mut [u8], a: &ClassicArgs<'_>) {
+    use cmd::compact_va as va;
+    let (p, r, pkt) = (a.p, a.r, a.pkt);
+    let uuid = u64::from(r.uuid);
+    let parameter = u64::from(r.parameter_id);
+    let layer = a.geo.layer_metadata;
+    let mut t = |i: usize, v| crate::abi::put_u64(ta, i * REGISTER_BYTES + 4, v);
+    for i in [1, 2] { t(i, va(p.tilemap_gva)); }
+    t(5, va(p.tpc_gva));
+    for i in [6, 7] { t(i, va(p.heap_gva) | (1 << 63)); }
+    for i in [12, 13] { t(i, va(p.pre_gva[0])); }
+    for i in [14, 15] { t(i, va(p.pre_gva[1])); }
+    t(17, va(p.pre_gva[2]) | (1 << 50));
+    t(19, va(pkt.vdm_ctrl_stream_base) & !3);
+    for i in [25, 26] { t(i, va(layer)); }
+    if let Some(cl) = a.cl {
+        for i in [3, 4] { t(i, va(cl.ct)); }
+        t(21, va(cl.m2));
+        t(22, va(cl.m3));
+        t(23, cl.segment_control);
+        t(24, cl.segment_index);
+        for i in [29, 30] { t(i, va(cl.m4)); }
+        t(31, cl.pb_pages);
+        t(32, va(cl.m1));
+    } else {
+        t(31, 4 * u64::from(r.pb_init_blocks));
+    }
+    for i in [67, 68, 69] { t(i, uuid); }
+    t(70, parameter);
+    for i in [71, 72] { t(i, va(p.scene_list_gva)); }
+    t(73, cmd::classic_scratch_word(p.scene_user_gva));
+
+    let mut f = |i: usize, v| crate::abi::put_u64(fs, i * REGISTER_BYTES + 4, v);
+    f(2, pkt.eot.rsrc_spec);
+    f(3, r.usc_base.wrapping_add(u64::from(pkt.eot.usc_offset & !7)));
+    f(4, pkt.bg.rsrc_spec);
+    f(5, r.usc_base.wrapping_add(u64::from(pkt.bg.usc_offset & !7)));
+    f(17, p.heap_gva & !63);
+    f(18, pkt.isp_scissor_base & !3);
+    f(19, pkt.isp_dbias_base & !3);
+    f(25, u64::from(pkt.depth_clear_value));
+    f(26, u64::from(cmd::isp_bgobjvals(pkt)));
+    f(27, pkt.isp_oclqry_base & !15);
+    f(51, p.tilemap_gva);
+    f(52, layer);
+    for i in [59, 60] { f(i, p.aux_gva); }
+    f(75, parameter);
+    f(76, va(p.scene_list_gva));
+    for i in [79, 80, 81] { f(i, uuid); }
+}
+
+#[inline(never)]
+pub(crate) fn encode_classic(
+    ta: &mut [u8], ts: &mut [u8], fs: &mut [u8], qs: &mut [u8],
+    cache: Option<&mut ClassicCache>, a: &ClassicArgs<'_>,
+) -> Path {
+    let encode = |ta: &mut [u8], ts: &mut [u8], fs: &mut [u8], qs: &mut [u8],
+                  t: Option<&[u8]>, f: Option<&[u8]>| {
+        cmd::encode_classic_ta_v26(
+            ta, ts, a.g15, a.r, a.p, a.pkt, a.geo, a.cl, a.ctx, a.target, &a.ray[0], t,
+        );
+        cmd::encode_classic_fs_v26_for(
+            fs, qs, a.g15, a.fs_uma_ptc, a.r, a.p, a.pkt, a.geo, a.ctx, a.target, &a.ray[1], f,
+        );
+    };
+    let Some(cache) = cache.filter(|_| a.g15 && !a.ray.iter().any(|s| s.enabled())) else {
+        encode(ta, ts, fs, qs, None, None);
+        return Path::Full;
+    };
+    let key = ClassicKey::new(a);
+    let hit = cache.keys.iter().position(|e| e.as_ref().is_some_and(|(k, _)| *k == key));
+    let i = hit.unwrap_or(cache.victim);
+    let state = hit.and_then(|_| cache.keys[i].as_ref().map(|e| e.1)).unwrap_or(State::Empty);
+    let (t, f) = cache.bytes[i * CLASSIC_BYTES..(i + 1) * CLASSIC_BYTES]
+        .split_at_mut(cmd::G15_TA_BYTES);
+    if matches!(state, State::Admitted | State::Pending) {
+        patch_classic(t, f, a);
+        if state == State::Admitted {
+            encode(ta, ts, fs, qs, Some(t), Some(f));
+            return Path::Patched;
+        }
+    }
+    encode(ta, ts, fs, qs, None, None);
+    let reference_ta = &ta[0x40..0x40 + cmd::G15_TA_BYTES];
+    let reference_fs = &fs[0x80..0x80 + cmd::G15_FS_BYTES];
+    match state {
+        State::Empty => {
+            t.copy_from_slice(reference_ta);
+            f.copy_from_slice(reference_fs);
+            cache.keys[i] = Some((key, State::Pending));
+            cache.victim = (i + 1) % CLASSIC_ENTRIES;
+            Path::Full
+        }
+        State::Pending => {
+            let same = t == reference_ta && f == reference_fs;
+            cache.keys[i] = Some((key, if same { State::Admitted } else { State::Rejected }));
+            if same { Path::Verified } else { Path::Mismatch }
+        }
+        State::Rejected | State::Admitted => Path::Full,
+    }
+}
+
 #[kernel::macros::kunit_tests(aurora_template)]
 mod tests {
     use super::*;
@@ -765,6 +950,72 @@ mod tests {
         p.partial_bg.usc_offset = 0x300;
         p.partial_eot.usc_offset = 0x400;
         p
+    }
+
+    #[test]
+    fn classic_programs_match_reference() -> Result {
+        let mut cache = ClassicCache::new()?;
+        let mut work = alloc_buf(0x2000, 0xa5)?;
+        let mut reference = alloc_buf(0x2000, 0x5a)?;
+        let encode = |dst: &mut [u8], c: Option<&mut ClassicCache>, a: &ClassicArgs<'_>| {
+            let (ta, rest) = dst.split_at_mut(0x940);
+            let (ts, rest) = rest.split_at_mut(0x300);
+            let (fs, qs) = rest.split_at_mut(0xca0);
+            encode_classic(ta, ts, fs, qs, c, a)
+        };
+        for clustered in [false, true] {
+            cache.invalidate();
+            for i in 0..8u64 {
+                let b = 0x10_0100_0000 + i * 0x10000;
+                let mut pkt = base_pkt();
+                pkt.vdm_ctrl_stream_base = b;
+                pkt.isp_scissor_base = b + 0x100;
+                pkt.isp_dbias_base = b + 0x200;
+                pkt.isp_oclqry_base = b + 0x300;
+                pkt.depth_clear_value = i as u32;
+                pkt.isp_bgobjvals = i as u32 * 0x100;
+                pkt.bg.rsrc_spec = i;
+                pkt.eot.rsrc_spec = 2 * i;
+                pkt.bg.usc_offset = (i * 8) as u32;
+                pkt.eot.usc_offset = (i * 16) as u32;
+                if i == 3 { pkt.depth_base = b; }
+                let r = cmd::ClassicRenderRefs {
+                    uuid: i as u32, parameter_id: i as u32 + 1, pb_init_blocks: i as u32,
+                    usc_base: b, counter: [i + 1, i], binding_generation: u8::from(i >= 4),
+                    ..Default::default()
+                };
+                let p = cmd::ClassicPassRefs {
+                    ta_work: b, fs_work: b + 0x4000, ta_seq: b + 1, fs_seq: b + 2,
+                    scene: b + 3, tpc_gva: b + 4, tilemap_gva: b + 5, heap_gva: b + 0x400,
+                    pre_gva: [b + 7, b + 8, b + 9], scene_list_gva: b + 10,
+                    scene_user_gva: b | ((i & 1) << 42), aux_gva: b + 12, ..Default::default()
+                };
+                let cl = cmd::ClassicClusterLayout {
+                    ct: b, m1: b + 1, m2: b + 2, m3: b + 3, m4: b + 4,
+                    segment_control: i, segment_index: i + 1, pb_pages: i + 2,
+                    ..Default::default()
+                };
+                let geo = cmd::ClassicGeometry::new(&pkt, p.heap_gva, 2, 15);
+                let a = ClassicArgs {
+                    g15: true, fs_uma_ptc: 123, r: &r, p: &p, pkt: &pkt, geo: &geo,
+                    cl: clustered.then_some(&cl), ctx: 3, target: i as u32 * 256,
+                    ray: &[StageRay::default(); 2],
+                };
+                if i == 5 {
+                    // Poison a selector in the pending generation. Reject it
+                    // and always publish the reference bytes for this key.
+                    cache.bytes[2 * CLASSIC_BYTES] ^= 1;
+                }
+                let expected = match i {
+                    1 => Path::Verified, 2 => Path::Patched, 5 => Path::Mismatch,
+                    _ => Path::Full,
+                };
+                assert_eq!(encode(&mut work, Some(&mut cache), &a), expected);
+                assert_eq!(encode(&mut reference, None, &a), Path::Full);
+                assert!(work[..0x1c20] == reference[..0x1c20]);
+            }
+        }
+        Ok(())
     }
 
     fn base_args<'a>(pkt: &'a uapi::drm_aurora_pkt_render, num_clusters: u32) -> SksmRenderArgs<'a> {
