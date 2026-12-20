@@ -641,6 +641,8 @@ impl AuroraFile {
         {
             args.feat_compat |= u64::from(
                 uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_COMPUTE_RESOURCES,
+            ) | u64::from(
+                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH,
             );
         }
         if reg.fw.compute_ti_spill_launch() {

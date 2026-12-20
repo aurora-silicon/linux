@@ -94,6 +94,7 @@ impl Key {
             ta_kick_ts: _, fs_kick_ts: _, pass_seq: _, stamp_val: _, sgx_2104, sgx_210c,
             num_clusters, fragment_busy: _, fs_aux_control: _, ta_notify: _, work_state_word: _,
             ta_ids: _, fs_ids: _, stages, g17d, j813, g17p_regs, mesh_class, mesh_storage, ray,
+            g18_has_resources: _,
         } = *a;
         let gtp_va = if variant.is_v25g83() {
             [gtp_va[0], gtp_va[1], gtp_va[2], gtp_va[3], 0, 0, 0, 0]
@@ -836,6 +837,7 @@ mod tests {
             mesh_class: 0,
             mesh_storage: 0,
             ray: [StageRay::default(); 2],
+            g18_has_resources: false,
         }
     }
 

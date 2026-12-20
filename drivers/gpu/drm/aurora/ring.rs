@@ -75,6 +75,8 @@ pub(crate) const MAX_RENDER_PROGRAMS_V2: usize =
     (MAX_PKT_BYTES as usize - HDR_SIZE - RENDER_SIZE - SUB_SIZE) / RENDER_PROGRAM_V2_SIZE;
 const G18_COMPUTE_RESOURCES_SIZE: usize =
     core::mem::size_of::<uapi::drm_aurora_g18_compute_resources>();
+const G18_RENDER_RESOURCES_SIZE: usize =
+    core::mem::size_of::<uapi::drm_aurora_g18_render_resources>();
 
 const _: () = {
     /* Every packet fits the smallest ring a queue can have. */
@@ -91,6 +93,7 @@ const _: () = {
     assert!(MAX_RENDER_PROGRAMS_V2 >= 1 && MAX_RENDER_PROGRAMS_V2 <= u16::MAX as usize);
     assert!(ATTACHMENT_SIZE == 24);
     assert!(G18_COMPUTE_RESOURCES_SIZE == 64);
+    assert!(G18_RENDER_RESOURCES_SIZE == 80);
 };
 
 /// What a render or compute packet may ask of the chip (stock `g17/command.rs:850-880` and
@@ -832,6 +835,27 @@ pub(crate) fn decode_packet_into(
                     read_pod(pkt, pay_off).ok_or(EINVAL)?;
                 out.compute_plan =
                     crate::hal400::plan_compute_uapi(&raw, limits.g18_compute_uscs)?;
+                out.has_resources = true;
+            }
+            uapi::drm_aurora_sub_type_DRM_AURORA_SUB_G18_RENDER_RESOURCES => {
+                if limits.g18_compute_uscs == 0
+                    || u32::from(hdr.type_) != uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER
+                {
+                    return Err(EOPNOTSUPP);
+                }
+                if out.has_resources
+                    || sub.count != 1
+                    || pay_len != G18_RENDER_RESOURCES_SIZE
+                {
+                    return Err(EINVAL);
+                }
+                let raw: uapi::drm_aurora_g18_render_resources =
+                    read_pod(pkt, pay_off).ok_or(EINVAL)?;
+                out.render_plan = crate::hal400::plan_render_scratch_uapi(
+                    &raw,
+                    &out.render,
+                    limits.g18_compute_uscs,
+                )?;
                 out.has_resources = true;
             }
             _ => return Err(EINVAL),

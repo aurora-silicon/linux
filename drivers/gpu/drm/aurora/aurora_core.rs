@@ -204,6 +204,7 @@ mod tests {
             fragment_busy: false, fs_aux_control: 3, ta_notify: true, work_state_word: 0x40,
             ta_ids: 0x5_0000_0007, fs_ids: 0x5_0000_0006,
             stages: resources::RENDER_DEFAULT_STAGES, g17d: false, j813: false, g17p_regs: false,
+            g18_has_resources: false,
             mesh_class: resources::MESH_CLASS_NONE, mesh_storage: 0,
             ray: [rt::StageRay::default(); 2],
         }
@@ -11977,6 +11978,7 @@ mod tests {
                 mesh_class: resources::MESH_CLASS_NONE,
                 mesh_storage: 0,
                 ray: [rt::StageRay::default(); 2],
+                g18_has_resources: false,
             };
             let mut tpl = ok!(template::TemplateSlot::new_for(true));
             let ((ta_rce, fs_rce), p0) = template::encode(
@@ -14880,6 +14882,130 @@ mod tests {
         eqs!(
             reg_val(0xa5e1) => Some(plan.resource_control()),
             reg_val(0x10241) => Some(7u64 | (u64::from(plan.g18.sma_units) << 16)),
+        );
+    }
+
+    #[test]
+    fn test_hal400_graphics_scratch() {
+        let rpkt = uapi::drm_aurora_pkt_render {
+            width_px: 256,
+            height_px: 256,
+            layers: 1,
+            samples: 1,
+            utile_width_px: 32,
+            utile_height_px: 32,
+            sample_size_bytes: 8,
+            vdm_ctrl_stream_base: 0x10_1000_0000,
+            isp_scissor_base: 0x10_1000_1000,
+            ..Default::default()
+        };
+        let base_res = uapi::drm_aurora_g18_render_resources {
+            version: 1,
+            flags: 3,
+            vertex_registers_16: 48,
+            vertex_scratch_bytes: 0,
+            vertex_staging_16: 8,
+            fragment_registers_16: 96,
+            fragment_scratch_bytes: 256,
+            fragment_staging_16: 16,
+            tile_registers_16: [16, 16, 0, 0],
+            tile_staging_16: [4, 4, 0, 0],
+            reserved: [0; 4],
+        };
+        let plan = ok!(hal400::plan_render_scratch_uapi(&base_res, &rpkt, 12));
+        checks!(
+            plan.stages[0].resource_flags != 0,
+            plan.stages[1].resource_flags != 0,
+            plan.stages[1].resource_flags != hal400::DEFAULT_RESOURCE_WORD,
+            plan.ideal_bytes <= (hal400::DEFAULT_RENDER_BLOCKS as u64) * (hal400::UMA_BLOCK_BYTES as u64),
+        );
+
+        /* Larger fragment scratch falls back to native minimum within 24 MiB pool. */
+        let heavy = uapi::drm_aurora_g18_render_resources {
+            fragment_registers_16: 128,
+            fragment_scratch_bytes: 1024,
+            ..base_res
+        };
+        let heavy_plan = ok!(hal400::plan_render_scratch_uapi(&heavy, &rpkt, 12));
+        checks!(
+            heavy_plan.stages[1].resource_flags != 0,
+            heavy_plan.ideal_bytes <= (hal400::DEFAULT_RENDER_BLOCKS as u64) * (hal400::UMA_BLOCK_BYTES as u64),
+        );
+
+        /* Envelope outside single-sample, single-layer 32x32 is refused EOPNOTSUPP. */
+        let msaa_pkt = uapi::drm_aurora_pkt_render { samples: 4, ..rpkt };
+        eqs!(hal400::plan_render_scratch_uapi(&base_res, &msaa_pkt, 12).err() => Some(EOPNOTSUPP));
+        let layered_pkt = uapi::drm_aurora_pkt_render { layers: 2, ..rpkt };
+        eqs!(hal400::plan_render_scratch_uapi(&base_res, &layered_pkt, 12).err() => Some(EOPNOTSUPP));
+        let utile16_pkt = uapi::drm_aurora_pkt_render { utile_width_px: 16, ..rpkt };
+        eqs!(hal400::plan_render_scratch_uapi(&base_res, &utile16_pkt, 12).err() => Some(EOPNOTSUPP));
+
+        /* Malformed metadata or zero scratch on both stages is refused EINVAL. */
+        let zero_tile = uapi::drm_aurora_pkt_render { sample_size_bytes: 0, ..rpkt };
+        eqs!(hal400::plan_render_scratch_uapi(&base_res, &zero_tile, 12).err() => Some(EINVAL));
+        for bad in [
+            uapi::drm_aurora_g18_render_resources { version: 2, ..base_res },
+            uapi::drm_aurora_g18_render_resources { flags: 1, ..base_res },
+            uapi::drm_aurora_g18_render_resources { reserved: [1, 0, 0, 0], ..base_res },
+            uapi::drm_aurora_g18_render_resources { fragment_scratch_bytes: 0, ..base_res },
+            uapi::drm_aurora_g18_render_resources { fragment_scratch_bytes: 8, ..base_res },
+            uapi::drm_aurora_g18_render_resources { vertex_registers_16: 0, ..base_res },
+            uapi::drm_aurora_g18_render_resources { tile_staging_16: [0, 0, 4, 0], ..base_res },
+        ] {
+            eqs!(hal400::plan_render_scratch_uapi(&bad, &rpkt, 12).err() => Some(EINVAL));
+        }
+
+        /* Packet decode: accepted on HAL400 render, refused EOPNOTSUPP on M5. */
+        let g18_spec = ok!(chip::lookup_by_id(0x8152));
+        let g18_lim = ring::RenderLimits::for_queue_uscs(g18_spec, 1, 12);
+        let m5_spec = ok!(chip::lookup_by_id(0x8142));
+        let m5_lim = ring::RenderLimits::for_queue_uscs(m5_spec, 1, 10);
+        let hdr_sz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+        let rend_sz = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
+        let sub_sz = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
+        let res_sz = core::mem::size_of::<uapi::drm_aurora_g18_render_resources>();
+        let pkt_sz = hdr_sz + rend_sz + sub_sz + res_sz;
+        let mut pkt = wire_buf(pkt_sz);
+        put_pod(
+            &mut pkt,
+            0,
+            &uapi::drm_aurora_pkt_hdr {
+                type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16,
+                flags: 0,
+                size_bytes: pkt_sz as u32,
+            },
+        );
+        put_pod(&mut pkt, hdr_sz, &rpkt);
+        put_pod(
+            &mut pkt,
+            hdr_sz + rend_sz,
+            &uapi::drm_aurora_sub_hdr {
+                type_: uapi::drm_aurora_sub_type_DRM_AURORA_SUB_G18_RENDER_RESOURCES as u16,
+                count: 1,
+                size_bytes: (sub_sz + res_sz) as u32,
+            },
+        );
+        put_pod(&mut pkt, hdr_sz + rend_sz + sub_sz, &base_res);
+        let dec = ok!(ring::decode_packet(&pkt, &g18_lim, None));
+        checks!(dec.has_resources);
+        eqs!(dec.render_plan => plan);
+        eqs!(ring::decode_packet(&pkt, &m5_lim, None).err() => Some(EOPNOTSUPP));
+
+        /* HAL400 TA/3D encoder programs 0xa5e9 and 0xa5f1 from planned words. */
+        let (mut ta, mut fs) = (kbuf!(0x1000), kbuf!(0x3000));
+        let rargs = cmd::SksmRenderArgs {
+            num_clusters: 2,
+            j813: true,
+            stages: plan.stages,
+            g18_has_resources: true,
+            ..render_args(&rpkt)
+        };
+        let _ = cmd::encode_sksm_render_m5_for(&mut ta, &mut fs, &rargs, true);
+        let ta_regs = descriptor_regs(&ta, 0x60, rd16(&ta, 0x768) as usize);
+        let fs_regs = descriptor_regs(&fs, 0xa0, rd32(&fs, 0x7a8) as usize);
+        checks!(
+            ta_regs.iter().any(|&(r, v)| r == 0xa5e9 && v == plan.stages[0].resource_flags),
+            fs_regs.iter().any(|&(r, v)| r == 0xa5f1 && v == plan.stages[1].resource_flags),
         );
     }
 }

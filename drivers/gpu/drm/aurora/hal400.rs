@@ -419,98 +419,97 @@ impl ComputeDemand {
     }
 }
 
-/// Outlined compute resource descriptor builder so packet decoding stays well
-/// under the kernel stack-frame limit.
-#[inline(never)]
-fn compute_descriptor(d: ComputeDemand) -> Option<[u32; 23]> {
+/// Merge one program's storage demand into the 58-word HAL400 resource accumulator.
+fn merge_resource_demand(words: &mut [u32; 58], item: ComputeDemand) -> Option<()> {
+    if item.scratch_bytes > 0xffff * 4
+        || item.constant_scratch_bytes > 0xffff * 4
+        || item.registers_32 > 128
+        || item.ipr_bytes > 0xffff * 2
+        || item.constant_ipr_bytes > 0xffff * 2
+        || item.threadgroup_bytes > 32768
+        || item.imageblock_bytes > 32768
+        || item.threads > 1024
+    {
+        return None;
+    }
+    let align = |v: u64, a: u64| (v + a - 1) & !(a - 1);
+    let pages = |v: u64| (v + 8191) / 8192;
+    let warps = if item.threads == 0 {
+        32
+    } else {
+        (u64::from(item.threads) + 31) / 32
+    };
+    let mut groups = 96 / if item.threads == 0 { 1 } else { warps };
+    if item.threadgroup_bytes != 0 && COMPUTE_TGMEM_POLICY < 63 {
+        let capacity = 65536 + u64::from(COMPUTE_TGMEM_POLICY) * 4096;
+        groups = groups.min(capacity / align(u64::from(item.threadgroup_bytes), 64));
+    }
+    let ideal_warps = (groups * warps).min(96);
+    let minimum_page_warps = warps.min(8);
+    let ideal_page_warps = (groups * warps).min(8);
+
+    let scratch_warp = align(u64::from(item.scratch_bytes) * 32 + 896, 1024);
+    let register_warp = align(u64::from(item.registers_32) * 128, 1024);
+    let ipr_warp = align(u64::from(item.ipr_bytes) * 32, 1024);
+    let constant_scratch = align(u64::from(item.constant_scratch_bytes) * 32 + 896, 1024);
+    let constant_ipr = align(u64::from(item.constant_ipr_bytes) * 32, 1024);
+    let constant_floor = (constant_scratch + constant_ipr) / 1024 + 16;
+    let warp_kib = (scratch_warp + register_warp + ipr_warp) / 1024;
+    let local_kib = align(u64::from(item.threadgroup_bytes), 1024) / 1024;
+    let image_kib = align(u64::from(item.imageblock_bytes), 1024) / 1024;
+    let scratch_pages = pages(scratch_warp);
+    let register_pages = pages(register_warp);
+    let ipr_pages = pages(ipr_warp);
+    let constant_scratch_pages = pages(constant_scratch);
+    let constant_ipr_pages = pages(constant_ipr);
+    let local_pages = pages(u64::from(item.threadgroup_bytes));
+    let image_pages = pages(u64::from(item.imageblock_bytes));
+
+    words[0x08 / 4] = 3;
+    let mut max_at = |off: usize, val: u64| -> Option<()> {
+        let v = u32::try_from(val).ok()?;
+        words[off / 4] = words[off / 4].max(v);
+        Some(())
+    };
+    max_at(0x44, (warps * warp_kib).max(constant_floor) + local_kib + image_kib)?;
+    max_at(
+        0x84,
+        (ideal_warps * warp_kib).max(constant_floor) + groups * (local_kib + image_kib),
+    )?;
+    max_at(0x0c, (minimum_page_warps * register_pages).max(2))?;
+    max_at(0x10, (minimum_page_warps * scratch_pages).max(constant_scratch_pages))?;
+    max_at(0x14, (minimum_page_warps * ipr_pages).max(constant_ipr_pages))?;
+    max_at(0x18, register_pages.max(2))?;
+    max_at(0x1c, scratch_pages.max(constant_scratch_pages))?;
+    max_at(0x20, ipr_pages.max(constant_ipr_pages))?;
+    max_at(0x24, local_pages)?;
+    max_at(0x28, image_pages)?;
+    max_at(0x30, local_pages)?;
+    max_at(0x34, image_pages)?;
+    max_at(0x4c, (ideal_page_warps * register_pages).max(2))?;
+    max_at(0x50, (ideal_page_warps * scratch_pages).max(constant_scratch_pages))?;
+    max_at(0x54, (ideal_page_warps * ipr_pages).max(constant_ipr_pages))?;
+    max_at(0x58, register_pages.max(2))?;
+    max_at(0x5c, scratch_pages.max(constant_scratch_pages))?;
+    max_at(0x60, ipr_pages.max(constant_ipr_pages))?;
+    max_at(0x64, local_pages * groups.min(6))?;
+    max_at(0x68, image_pages * groups.min(6))?;
+    max_at(0x70, local_pages)?;
+    max_at(0x74, image_pages)?;
+    Some(())
+}
+
+fn new_resource_acc() -> [u32; 58] {
     let mut words = [0u32; 58];
     words[0xc4 / 4] = 4;
     words[0xc8 / 4] = 1;
     words[0xcc / 4] = 128;
+    words
+}
 
-    let mut merge = |item: ComputeDemand| -> Option<()> {
-        if item.scratch_bytes > 0xffff * 4
-            || item.constant_scratch_bytes > 0xffff * 4
-            || item.registers_32 > 128
-            || item.ipr_bytes > 0xffff * 2
-            || item.constant_ipr_bytes > 0xffff * 2
-            || item.threadgroup_bytes > 32768
-            || item.imageblock_bytes > 32768
-            || item.threads > 1024
-        {
-            return None;
-        }
-        let align = |v: u64, a: u64| (v + a - 1) & !(a - 1);
-        let pages = |v: u64| (v + 8191) / 8192;
-        let warps = if item.threads == 0 {
-            32
-        } else {
-            (u64::from(item.threads) + 31) / 32
-        };
-        let mut groups = 96 / if item.threads == 0 { 1 } else { warps };
-        if item.threadgroup_bytes != 0 && COMPUTE_TGMEM_POLICY < 63 {
-            let capacity = 65536 + u64::from(COMPUTE_TGMEM_POLICY) * 4096;
-            groups = groups.min(capacity / align(u64::from(item.threadgroup_bytes), 64));
-        }
-        let ideal_warps = (groups * warps).min(96);
-        let minimum_page_warps = warps.min(8);
-        let ideal_page_warps = (groups * warps).min(8);
-
-        let scratch_warp = align(u64::from(item.scratch_bytes) * 32 + 896, 1024);
-        let register_warp = align(u64::from(item.registers_32) * 128, 1024);
-        let ipr_warp = align(u64::from(item.ipr_bytes) * 32, 1024);
-        let constant_scratch = align(u64::from(item.constant_scratch_bytes) * 32 + 896, 1024);
-        let constant_ipr = align(u64::from(item.constant_ipr_bytes) * 32, 1024);
-        let constant_floor = (constant_scratch + constant_ipr) / 1024 + 16;
-        let warp_kib = (scratch_warp + register_warp + ipr_warp) / 1024;
-        let local_kib = align(u64::from(item.threadgroup_bytes), 1024) / 1024;
-        let image_kib = align(u64::from(item.imageblock_bytes), 1024) / 1024;
-        let scratch_pages = pages(scratch_warp);
-        let register_pages = pages(register_warp);
-        let ipr_pages = pages(ipr_warp);
-        let constant_scratch_pages = pages(constant_scratch);
-        let constant_ipr_pages = pages(constant_ipr);
-        let local_pages = pages(u64::from(item.threadgroup_bytes));
-        let image_pages = pages(u64::from(item.imageblock_bytes));
-
-        words[0x08 / 4] = 3;
-        let mut max_at = |off: usize, val: u64| -> Option<()> {
-            let v = u32::try_from(val).ok()?;
-            words[off / 4] = words[off / 4].max(v);
-            Some(())
-        };
-        max_at(0x44, (warps * warp_kib).max(constant_floor) + local_kib + image_kib)?;
-        max_at(
-            0x84,
-            (ideal_warps * warp_kib).max(constant_floor) + groups * (local_kib + image_kib),
-        )?;
-        max_at(0x0c, (minimum_page_warps * register_pages).max(2))?;
-        max_at(0x10, (minimum_page_warps * scratch_pages).max(constant_scratch_pages))?;
-        max_at(0x14, (minimum_page_warps * ipr_pages).max(constant_ipr_pages))?;
-        max_at(0x18, register_pages.max(2))?;
-        max_at(0x1c, scratch_pages.max(constant_scratch_pages))?;
-        max_at(0x20, ipr_pages.max(constant_ipr_pages))?;
-        max_at(0x24, local_pages)?;
-        max_at(0x28, image_pages)?;
-        max_at(0x30, local_pages)?;
-        max_at(0x34, image_pages)?;
-        max_at(0x4c, (ideal_page_warps * register_pages).max(2))?;
-        max_at(0x50, (ideal_page_warps * scratch_pages).max(constant_scratch_pages))?;
-        max_at(0x54, (ideal_page_warps * ipr_pages).max(constant_ipr_pages))?;
-        max_at(0x58, register_pages.max(2))?;
-        max_at(0x5c, scratch_pages.max(constant_scratch_pages))?;
-        max_at(0x60, ipr_pages.max(constant_ipr_pages))?;
-        max_at(0x64, local_pages * groups.min(6))?;
-        max_at(0x68, image_pages * groups.min(6))?;
-        max_at(0x70, local_pages)?;
-        max_at(0x74, image_pages)?;
-        Some(())
-    };
-
-    merge(d)?;
-    merge(ComputeDemand::default())?;
+fn serialize_descriptor(words: &[u32; 58]) -> [u32; 23] {
     let w = |off: usize| words[off / 4];
-    Some([
+    [
         w(0x44),
         w(0x0c) + w(0x10) + w(0x14) + w(0x24) + w(0x28),
         0,
@@ -534,7 +533,17 @@ fn compute_descriptor(d: ComputeDemand) -> Option<[u32; 23]> {
         w(0xc4),
         0,
         0,
-    ])
+    ]
+}
+
+/// Outlined compute resource descriptor builder so packet decoding stays well
+/// under the kernel stack-frame limit.
+#[inline(never)]
+fn compute_descriptor(d: ComputeDemand) -> Option<[u32; 23]> {
+    let mut words = new_resource_acc();
+    merge_resource_demand(&mut words, d)?;
+    merge_resource_demand(&mut words, ComputeDemand::default())?;
+    Some(serialize_descriptor(&words))
 }
 
 /// Validate a HAL400 compute resource sub-block and derive its pool geometry,
@@ -618,5 +627,220 @@ pub(crate) fn plan_compute_uapi(
             sma_units,
             register_pair: [ideal_regs, header_u32],
         },
+    })
+}
+
+const G18_RENDER_SCRATCH_MAX_TILE_BYTES: u32 = 8192;
+
+#[derive(Clone, Copy)]
+struct GraphicsProgram {
+    registers_16: u32,
+    scratch_bytes: u32,
+    staging_16: u32,
+}
+
+impl GraphicsProgram {
+    fn valid(self) -> bool {
+        (1..=256).contains(&self.registers_16)
+            && (self.scratch_bytes & 15) == 0
+            && self.scratch_bytes <= 0xffff * 4
+            && self.staging_16 <= 0xffff
+    }
+
+    fn components(self) -> Option<[u32; 58]> {
+        let mut words = new_resource_acc();
+        merge_resource_demand(
+            &mut words,
+            ComputeDemand {
+                scratch_bytes: self.scratch_bytes,
+                constant_scratch_bytes: 0,
+                registers_32: (self.registers_16 + 1) / 2,
+                ipr_bytes: self.staging_16 * 2,
+                constant_ipr_bytes: 0,
+                threadgroup_bytes: 0,
+                imageblock_bytes: 0,
+                threads: 32,
+            },
+        )?;
+        Some(words)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RenderStageSizing {
+    resource_word: u64,
+    chunks_per_usc: u32,
+    bytes: u64,
+}
+
+fn size_render_stage(
+    desc: &[u32; 23],
+    minimum: bool,
+    uscs: u32,
+) -> Result<RenderStageSizing> {
+    let d = desc.map(u64::from);
+    let h = &d[8..16];
+    let header = h.iter().sum::<u64>()
+        + d[16]
+        + ((h[1] + 131) >> 7)
+        + ((h[2] + h[3] + 127) >> 7)
+        + ((h[4] + h[5] + 127) >> 7)
+        + ((h[6] + h[2] + h[7] + d[16] + 127) >> 7);
+    let (first, counter) = if minimum {
+        (d[1], d[0] + d[19])
+    } else {
+        (d[5], d[4] + d[1] + d[19])
+    };
+    let uscs64 = u64::from(uscs);
+    let max_chunks = (UMA_MAX_BYTES / 0x1_0000 / uscs64) * 64;
+    let chunks = (counter + header + 3 + 63) & !63;
+    if chunks > max_chunks || first > 0xffff || header > 0xffff {
+        return Err(ENOSPC);
+    }
+    let blk = UMA_BLOCK_BYTES as u64;
+    let bytes = (chunks * uscs64 * 1024 + blk - 1) & !(blk - 1);
+    if bytes == 0 || bytes > UMA_MAX_BYTES {
+        return Err(ENOSPC);
+    }
+    Ok(RenderStageSizing {
+        resource_word: first | (header << 16),
+        chunks_per_usc: u32::try_from(chunks).map_err(|_| ENOSPC)?,
+        bytes,
+    })
+}
+
+/// Outlined HAL400 graphics-scratch descriptor builder for TA and 3D stages.
+#[inline(never)]
+fn render_scratch_descriptors(
+    vertex: GraphicsProgram,
+    fragment: GraphicsProgram,
+    tiles: &[Option<GraphicsProgram>; 4],
+    tile_bytes: u32,
+) -> Option<([u32; 23], [u32; 23])> {
+    let ta = serialize_descriptor(&vertex.components()?);
+    let main = fragment.components()?;
+    let mut acc = main;
+    for prog in tiles.iter().flatten() {
+        let words = prog.components()?;
+        for (a, b) in acc.iter_mut().zip(words.iter()) {
+            *a = (*a).max(*b);
+        }
+    }
+    let kib = (tile_bytes + 1023) / 1024;
+    let pages = (tile_bytes + 8191) / 8192;
+    let mut passed = main;
+    passed[0x44 / 4] = passed[0x44 / 4].checked_add(kib)?;
+    passed[0x84 / 4] = passed[0x84 / 4].checked_add(kib.checked_mul(11)?)?;
+    for (off, val) in [(0x28usize, pages), (0x68, pages * 6), (0x74, pages)] {
+        passed[off / 4] = passed[off / 4].max(val);
+    }
+    for (a, b) in acc.iter_mut().zip(passed.iter()) {
+        *a = (*a).max(*b);
+    }
+    let mut d3 = serialize_descriptor(&acc);
+    for (a, b) in d3[..19].iter_mut().zip(ta[..19].iter()) {
+        *a = (*a).max(*b);
+    }
+    Some((ta, d3))
+}
+
+/// Validate a HAL400 graphics-scratch sub-block and select TA (`0xa5e9`) and
+/// 3D (`0xa5f1`) launch resource words that fit the owned render UMA pool.
+#[inline(never)]
+pub(crate) fn plan_render_scratch_uapi(
+    raw: &uapi::drm_aurora_g18_render_resources,
+    pkt: &uapi::drm_aurora_pkt_render,
+    uscs: u32,
+) -> Result<crate::resources::RenderPlan> {
+    if uscs == 0 || uscs > UMA_MAX_USCS {
+        return Err(EINVAL);
+    }
+    if pkt.samples != 1
+        || pkt.layers != 1
+        || pkt.utile_width_px != 32
+        || pkt.utile_height_px != 32
+    {
+        return Err(EOPNOTSUPP);
+    }
+    let tile_bytes = 32u32 * 32u32 * u32::from(pkt.sample_size_bytes);
+    if raw.version != 1
+        || raw.flags != 3
+        || raw.reserved != [0; 4]
+        || tile_bytes == 0
+        || tile_bytes > G18_RENDER_SCRATCH_MAX_TILE_BYTES
+    {
+        return Err(EINVAL);
+    }
+    let vertex = GraphicsProgram {
+        registers_16: raw.vertex_registers_16,
+        scratch_bytes: raw.vertex_scratch_bytes,
+        staging_16: raw.vertex_staging_16,
+    };
+    let fragment = GraphicsProgram {
+        registers_16: raw.fragment_registers_16,
+        scratch_bytes: raw.fragment_scratch_bytes,
+        staging_16: raw.fragment_staging_16,
+    };
+    if !vertex.valid()
+        || !fragment.valid()
+        || (vertex.scratch_bytes == 0 && fragment.scratch_bytes == 0)
+    {
+        return Err(EINVAL);
+    }
+    let mut tiles = [None; 4];
+    for i in 0..4 {
+        let prog = GraphicsProgram {
+            registers_16: raw.tile_registers_16[i],
+            scratch_bytes: 0,
+            staging_16: raw.tile_staging_16[i],
+        };
+        if prog.registers_16 == 0 {
+            if prog.staging_16 != 0 {
+                return Err(EINVAL);
+            }
+        } else if prog.valid() {
+            tiles[i] = Some(prog);
+        } else {
+            return Err(EINVAL);
+        }
+    }
+    let (ta_desc, d3_desc) =
+        render_scratch_descriptors(vertex, fragment, &tiles, tile_bytes).ok_or(EINVAL)?;
+    let ideal = [
+        size_render_stage(&ta_desc, false, uscs)?,
+        size_render_stage(&d3_desc, false, uscs)?,
+    ];
+    let minimum = [
+        size_render_stage(&ta_desc, true, uscs)?,
+        size_render_stage(&d3_desc, true, uscs)?,
+    ];
+    let owned_bytes = (DEFAULT_RENDER_BLOCKS as u64) * (UMA_BLOCK_BYTES as u64);
+    let owned_chunks = RENDER_CHUNK_COUNTERS[1];
+    let fits = |stages: &[RenderStageSizing; 2]| {
+        stages
+            .iter()
+            .all(|s| s.bytes <= owned_bytes && s.chunks_per_usc <= owned_chunks)
+    };
+    let selected = if fits(&ideal) {
+        ideal
+    } else if fits(&minimum) {
+        minimum
+    } else {
+        return Err(ENOSPC);
+    };
+    Ok(crate::resources::RenderPlan {
+        minimum_bytes: minimum[0].bytes.max(minimum[1].bytes),
+        ideal_bytes: selected[0].bytes.max(selected[1].bytes),
+        stages: [
+            crate::resources::StagePlan {
+                resource_flags: selected[0].resource_word,
+                ptc_max: 0,
+            },
+            crate::resources::StagePlan {
+                resource_flags: selected[1].resource_word,
+                ptc_max: 0,
+            },
+        ],
+        mesh_class: crate::resources::MESH_CLASS_NONE,
     })
 }

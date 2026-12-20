@@ -206,6 +206,15 @@ enum drm_aurora_feat_compat_flags {
 	 * Without this bit, the sub-block is refused with EOPNOTSUPP.
 	 */
 	DRM_AURORA_FEAT_G18_COMPUTE_RESOURCES		= 1ULL << 24,
+	/*
+	 * HAL400: DRM_AURORA_PKT_RENDER packets accept one
+	 * DRM_AURORA_SUB_G18_RENDER_RESOURCES sub-block holding one
+	 * struct drm_aurora_g18_render_resources. The kernel sizes both
+	 * TA and 3D launch resource words from it within the queue's
+	 * owned render pool. Without this bit, the sub-block is refused
+	 * with EOPNOTSUPP.
+	 */
+	DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH		= 1ULL << 25,
 };
 
 enum drm_aurora_sched_tier {
@@ -543,6 +552,7 @@ enum drm_aurora_sub_type {
 	DRM_AURORA_SUB_RAY_QUERY	= 5, /* Ray-query scratch and intersection tables */
 	DRM_AURORA_SUB_SCRATCH_HELPERS	= 6, /* Tier 3 shader spill helpers */
 	DRM_AURORA_SUB_G18_COMPUTE_RESOURCES = 7, /* HAL400 compute dispatch resources */
+	DRM_AURORA_SUB_G18_RENDER_RESOURCES = 8, /* HAL400 render scratch resources */
 };
 
 /*
@@ -907,6 +917,30 @@ struct drm_aurora_g18_compute_resources {
 	__u32 variable_shared_bytes;
 	__u32 local_size[3];
 	__u32 reserved;
+};
+
+/*
+ * DRM_AURORA_SUB_G18_RENDER_RESOURCES payload: one struct
+ * drm_aurora_g18_render_resources (sub-block header count == 1) on a
+ * DRM_AURORA_PKT_RENDER packet of a HAL400 device reporting
+ * DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH. At most one per packet; it
+ * describes that packet only. Version must be 1, flags must be 3
+ * (vertex and fragment stages present), reserved must be zero, and at
+ * least one of vertex or fragment scratch_bytes must be non-zero.
+ * Mirrors struct drm_asahi_g18_render_resources.
+ */
+struct drm_aurora_g18_render_resources {
+	__u32 version;
+	__u32 flags;
+	__u32 vertex_registers_16;
+	__u32 vertex_scratch_bytes;
+	__u32 vertex_staging_16;
+	__u32 fragment_registers_16;
+	__u32 fragment_scratch_bytes;
+	__u32 fragment_staging_16;
+	__u32 tile_registers_16[4];
+	__u32 tile_staging_16[4];
+	__u32 reserved[4];
 };
 
 /* =========================================================================
