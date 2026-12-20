@@ -1077,26 +1077,6 @@ static bool aurora_select_max_cap_mask(const unsigned long *caps,
 }
 
 /*
- * Sets @mask to the possible CPUs of the highest capacity. Returns whether that
- * is a strict, non-empty subset of the possible CPUs: false where every CPU has
- * the same capacity or nothing describes CPU capacities.
- */
-static bool aurora_max_capacity_cpus(struct cpumask *mask)
-{
-	unsigned long max_cap = 0;
-	unsigned int cpu;
-
-	for_each_possible_cpu(cpu)
-		max_cap = max(max_cap, arch_scale_cpu_capacity(cpu));
-	cpumask_clear(mask);
-	for_each_possible_cpu(cpu) {
-		if (arch_scale_cpu_capacity(cpu) == max_cap)
-			cpumask_set_cpu(cpu, mask);
-	}
-	return !cpumask_empty(mask) && !cpumask_equal(mask, cpu_possible_mask);
-}
-
-/*
  * Pick an online CPU of the highest capacity for event/completion work so a
  * submission or IRQ passing through an efficiency core does not pin work there.
  * Returns @cur if it already has maximum capacity (fast path on P-cores and
