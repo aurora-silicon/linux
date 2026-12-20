@@ -343,6 +343,28 @@ impl DecodedCmd {
         self.compute_ray.traces() || self.render_ray.iter().any(rt::StageRay::enabled)
     }
 
+    #[inline(never)]
+    pub(crate) fn new_boxed() -> Result<KBox<Self>> {
+        KBox::new(Self::zeroed(), GFP_KERNEL).map_err(Into::into)
+    }
+
+    #[inline(never)]
+    pub(crate) fn push_into_capacity(dst: &mut KVec<Self>, src: &Self) -> Result {
+        dst.push_within_capacity(src.clone()).map_err(|_| ENOMEM)
+    }
+
+    #[inline(never)]
+    pub(crate) fn push_growing(dst: &mut KVec<Self>, src: &Self) -> Result {
+        dst.reserve(1, GFP_KERNEL)?;
+        dst.push_within_capacity(src.clone()).map_err(|_| ENOMEM)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        // SAFETY: all UAPI structs, `ComputePlan` and the remaining fields are plain-old-data
+        // integers and booleans, for which zero is valid.
+        unsafe { core::ptr::write_bytes(self, 0, 1) }
+    }
+
     pub(crate) fn zeroed() -> Self {
         // SAFETY: all UAPI structs, `ComputePlan` and the remaining fields are plain-old-data
         // integers and booleans, for which zero is valid.
@@ -526,14 +548,16 @@ fn decode_render_resources_v2(
     Ok(RenderPlan { mesh_class, ..plan })
 }
 
-/// Validate and decode a private kernel-copied command packet. `resources` is the queue's
-/// planner when the device implements `DRM_AURORA_FEAT_COMPUTE_RESOURCES` and
+/// Validate and decode a private kernel-copied command packet into `out`. `resources` is the
+/// queue's planner when the device implements `DRM_AURORA_FEAT_COMPUTE_RESOURCES` and
 /// `DRM_AURORA_FEAT_RENDER_RESOURCES`.
-pub(crate) fn decode_packet(
+#[inline(never)]
+pub(crate) fn decode_packet_into(
     pkt: &[u8],
     limits: &RenderLimits,
     resources: Option<&PlanResources<'_>>,
-) -> Result<DecodedCmd> {
+    out: &mut DecodedCmd,
+) -> Result {
     if pkt.len() < HDR_SIZE || (pkt.len() & 7) != 0 {
         return Err(EINVAL);
     }
@@ -543,13 +567,13 @@ pub(crate) fn decode_packet(
         return Err(EINVAL);
     }
 
-    let mut out = DecodedCmd::zeroed();
+    out.clear();
     out.pkt_type = hdr.type_;
     out.flags = hdr.flags;
     let mut off = HDR_SIZE;
 
     match u32::from(hdr.type_) {
-        uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_NOP => return Ok(out),
+        uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_NOP => return Ok(()),
         uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER => {
             const MAX_FB_DIM: u32 = 16384;
             const MAX_FB_LAYERS: u16 = 2048;
@@ -790,6 +814,17 @@ pub(crate) fn decode_packet(
         }
     }
 
+    Ok(())
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn decode_packet(
+    pkt: &[u8],
+    limits: &RenderLimits,
+    resources: Option<&PlanResources<'_>>,
+) -> Result<DecodedCmd> {
+    let mut out = DecodedCmd::zeroed();
+    decode_packet_into(pkt, limits, resources, &mut out)?;
     Ok(out)
 }
 
@@ -858,7 +893,8 @@ pub(crate) fn barrier_bits(cmd: &DecodedCmd) -> u8 {
     (ta | frag) | ta << 2 | frag << 4
 }
 
-pub(crate) fn read_next(
+#[inline(never)]
+pub(crate) fn read_next_into(
     ring_data: RingView,
     ring_mask: u32,
     cons: &mut u32,
@@ -866,7 +902,8 @@ pub(crate) fn read_next(
     pkt_buf: &mut [u8],
     limits: &RenderLimits,
     resources: Option<&PlanResources<'_>>,
-) -> Result<Option<(DecodedCmd, bool)>> {
+    out: &mut DecodedCmd,
+) -> Result<Option<bool>> {
     let ring_size = ring_mask.wrapping_add(1);
     if ring_data.ptr.is_null() || ring_size == 0 || (ring_size as usize) > ring_data.len {
         return Err(EINVAL);
@@ -902,10 +939,28 @@ pub(crate) fn read_next(
     if hdr2.size_bytes != pkt_size {
         return Err(EINVAL);
     }
-    let mut cmd = decode_packet(pkt, limits, resources)?;
+    decode_packet_into(pkt, limits, resources, out)?;
 
     *cons = cons.wrapping_add(pkt_size);
-    cmd.end_cons = *cons;
-    let is_nop = u32::from(cmd.pkt_type) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_NOP;
-    Ok(Some((cmd, is_nop)))
+    out.end_cons = *cons;
+    let is_nop = u32::from(out.pkt_type) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_NOP;
+    Ok(Some(is_nop))
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+#[inline(never)]
+pub(crate) fn read_next(
+    ring_data: RingView,
+    ring_mask: u32,
+    cons: &mut u32,
+    prod: u32,
+    pkt_buf: &mut [u8],
+    limits: &RenderLimits,
+    resources: Option<&PlanResources<'_>>,
+) -> Result<Option<(DecodedCmd, bool)>> {
+    let mut cmd = DecodedCmd::zeroed();
+    match read_next_into(ring_data, ring_mask, cons, prod, pkt_buf, limits, resources, &mut cmd)? {
+        Some(is_nop) => Ok(Some((cmd, is_nop))),
+        None => Ok(None),
+    }
 }

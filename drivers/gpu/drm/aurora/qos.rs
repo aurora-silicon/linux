@@ -4,7 +4,6 @@
 //! the busy intervals of each data master, which follow the commands in flight (stock
 //! `qos::Accounting`, g17/qos.rs).
 
-use core::sync::atomic::{AtomicU64, Ordering};
 use kernel::prelude::*;
 use kernel::sync::{new_spinlock, new_spinlock_irq, SpinLock, SpinLockIrq};
 
@@ -44,6 +43,10 @@ impl QosOwner {
 /// The counts as the host last stored them, and the commands in flight on each queue and data
 /// master. Only the host writes the table, so nothing is read back from it.
 struct QosState {
+    /// CPU address of the write-combined table, zero until InitData is built.
+    table: usize,
+    /// Last owner row written to this table (QoS ID, scheduler VA, share).
+    last_owner: Option<(u8, u64, u32)>,
     queue_submitted: [u32; QUEUES],
     owner_submitted: [u32; QUEUES],
     dm_submitted: [u64; DATA_MASTERS],
@@ -69,8 +72,6 @@ struct QosIds {
 /// IDs. Commands complete from hard-IRQ retirement, so the table's lock is IRQ-safe.
 #[pin_data]
 pub(crate) struct SksmQos {
-    /// The table's CPU address in the write-combined QoS object; 0 until InitData is built.
-    table: AtomicU64,
     #[pin]
     state: SpinLockIrq<QosState>,
     #[pin]
@@ -91,8 +92,9 @@ pub(crate) fn firmware_time(counter: u64, frequency: u64) -> u64 {
 impl SksmQos {
     pub(crate) fn new() -> impl PinInit<Self, Error> {
         try_pin_init!(Self {
-            table: AtomicU64::new(0),
             state <- new_spinlock_irq!(QosState {
+                table: 0,
+                last_owner: None,
                 queue_submitted: [0; QUEUES],
                 owner_submitted: [0; QUEUES],
                 dm_submitted: [0; DATA_MASTERS],
@@ -157,11 +159,9 @@ impl SksmQos {
 
     /// Use the table at `cpu` (the QoS object InitData built).
     pub(crate) fn set_table(&self, cpu: *mut u8) {
-        self.table.store(cpu as usize as u64, Ordering::Release);
-    }
-
-    fn table(&self) -> *mut u8 {
-        self.table.load(Ordering::Acquire) as usize as *mut u8
+        let mut st = self.state.lock();
+        st.table = cpu as usize;
+        st.last_owner = None;
     }
 
     /// Publish one command's owners, in order, before its work is exposed (stock
@@ -182,7 +182,7 @@ impl SksmQos {
             }
         }
         let mut st = self.state.lock();
-        let cpu = self.table();
+        let cpu = st.table as *mut u8;
         if cpu.is_null() {
             return false;
         }
@@ -202,8 +202,14 @@ impl SksmQos {
             let (q, s) = (usize::from(o.qid), usize::from(o.qos));
             t[q * 8] = o.qos;
             t[q * 8 + 1] = class;
-            put_u64(t, 0x800 + s * 8, scheduler_va);
-            put_u32(t, 0xc00 + s * 4, share);
+            // Tiling and fragment share an owner, often across successive renders.
+            // Its scheduler row survives queue retirement until clear_owner().
+            let owner = (o.qos, scheduler_va, share);
+            if st.last_owner != Some(owner) {
+                put_u64(t, 0x800 + s * 8, scheduler_va);
+                put_u32(t, 0xc00 + s * 4, share);
+                st.last_owner = Some(owner);
+            }
             first |= st.in_flight[q] == 0;
         }
         if first {
@@ -248,10 +254,12 @@ impl SksmQos {
             st.released |= 1u128 << s;
             return;
         }
-        Self::clear_owner(self.table(), s);
+        Self::clear_owner(&mut st, s);
     }
 
-    fn clear_owner(cpu: *mut u8, s: usize) {
+    fn clear_owner(st: &mut QosState, s: usize) {
+        st.last_owner = None;
+        let cpu = st.table as *mut u8;
         if cpu.is_null() {
             return;
         }
@@ -268,7 +276,7 @@ impl SksmQos {
     /// Any context.
     pub(crate) fn complete(&self, owners: &[QosOwner]) {
         let mut st = self.state.lock();
-        let cpu = self.table();
+        let cpu = st.table as *mut u8;
         let mut cleared = false;
         for o in owners {
             let (q, d) = (usize::from(o.qid), usize::from(o.dm));
@@ -289,11 +297,93 @@ impl SksmQos {
             st.owner_in_flight[s] = st.owner_in_flight[s].saturating_sub(1);
             if st.owner_in_flight[s] == 0 && st.released & (1u128 << s) != 0 {
                 st.released &= !(1u128 << s);
-                Self::clear_owner(cpu, s);
+                Self::clear_owner(&mut st, s);
             }
         }
         if cleared {
             shim::dsb_sy();
         }
+    }
+}
+
+#[kernel::macros::kunit_tests(aurora_sksm_qos)]
+mod tests {
+    use super::{QosOwner, SksmQos};
+    use kernel::prelude::*;
+    use kernel::sync::Arc;
+
+    #[test]
+    fn reuse_owner_row() -> Result {
+        let mut table = KVec::from_elem(0u64, 0x1000 / 8, GFP_KERNEL)?;
+        let qos = Arc::pin_init(SksmQos::new(), GFP_KERNEL)?;
+        qos.set_table(table.as_mut_ptr().cast());
+        let render = [
+            QosOwner {
+                qid: 7,
+                qos: 2,
+                dm: 1,
+            },
+            QosOwner {
+                qid: 8,
+                qos: 2,
+                dm: 0,
+            },
+        ];
+        let addr = 0x800 / 8 + 2;
+        let share = (0xc00 + 2 * 4) / 8;
+        assert!(qos.publish(&render, 0x4000, 3, 10));
+        assert_eq!(u64::from_le(table[addr]), 0x4000);
+        assert_eq!(u64::from_le(table[share]), 10);
+
+        // Mark the mock row to detect redundant stores. Queue class and counts still change.
+        table[addr] = 0;
+        table[share] = 0;
+        assert!(qos.publish(&render, 0x4000, 4, 10));
+        assert_eq!(table[addr], 0);
+        assert_eq!(table[share], 0);
+        assert_eq!(u64::from_le(table[7]), 0x402);
+        assert_eq!(u64::from_le(table[8]), 0x402);
+        assert_eq!(u64::from_le(table[(0x600 + 2 * 4) / 8]), 4);
+        qos.complete(&render);
+        qos.complete(&render);
+
+        assert!(qos.publish(&render, 0x8000, 4, 10));
+        assert_eq!(u64::from_le(table[addr]), 0x8000);
+        qos.complete(&render);
+        assert!(qos.publish(&render, 0x8000, 4, 20));
+        assert_eq!(u64::from_le(table[share]), 20);
+        qos.forget(2);
+        assert_eq!(u64::from_le(table[addr]), 0x8000);
+        qos.complete(&render);
+        assert_eq!(table[addr], 0);
+        assert_eq!(table[share], 0);
+
+        // Reusing an ID with identical parameters must repopulate a cleared row.
+        assert!(qos.publish(&render, 0x8000, 4, 20));
+        assert_eq!(u64::from_le(table[addr]), 0x8000);
+        qos.complete(&render);
+        qos.forget(2);
+        assert_eq!(table[addr], 0);
+        assert!(qos.publish(&render, 0x8000, 4, 20));
+        assert_eq!(u64::from_le(table[share]), 20);
+        qos.complete(&render);
+
+        // A different owner can use the same scheduler address and share.
+        let compute = [QosOwner {
+            qid: 9,
+            qos: 4,
+            dm: 2,
+        }];
+        assert!(qos.publish(&compute, 0x8000, 4, 20));
+        assert_eq!(u64::from_le(table[0x800 / 8 + 4]), 0x8000);
+        qos.complete(&compute);
+
+        // Reinstall even at the same CPU address.
+        table.fill(0);
+        qos.set_table(table.as_mut_ptr().cast());
+        assert!(qos.publish(&compute, 0x8000, 4, 20));
+        assert_eq!(u64::from_le(table[0x800 / 8 + 4]), 0x8000);
+        qos.complete(&compute);
+        Ok(())
     }
 }
