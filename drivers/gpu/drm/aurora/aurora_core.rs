@@ -529,7 +529,7 @@ mod tests {
         for spec in chip::CHIPS.iter().filter(|s| s.m5.is_none()) {
             let cross = spec.has_flag(chip::CHIP_F_RENDER_CROSS_WAITS) || spec.is_classic_g16();
             let comp = !spec.is_classic_or_tier3() || spec.is_classic_g16();
-            eqs!(compute(spec) => (1, comp, spec.is_classic_g16(), cross));
+            eqs!(compute(spec) => (1, comp, false, cross));
         }
         checks!([(0x0b06_1100, 0x0001_040a), (0x0b04_1100, 0x0002_040a), (0x0a04_1100, 0x0001_040a)]
             .iter().all(|&(id, cnt)| chip::select_t6050(id, cnt).is_none()),
@@ -2383,7 +2383,7 @@ mod tests {
             (0x6031, BASE_COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
             (0x6032, BASE_COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
             (0x6034, BASE_COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
-            (0x8132, COMMON, AS_BUILD | NO_QUERY | VISIBLE), (0x8140, COMMON, AS_BUILD | NO_QUERY),
+            (0x8132, COMMON, AS_BUILD | NO_QUERY), (0x8140, COMMON, AS_BUILD | NO_QUERY),
             (0x6050, COMMON | WRITES | WHOLE, MATRIX | VISIBLE | NO_QUERY | ring::COST_MASK),
         ] {
             let spec = ok!(chip::lookup_by_id(id));

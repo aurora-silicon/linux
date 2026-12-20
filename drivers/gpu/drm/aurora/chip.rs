@@ -1846,7 +1846,7 @@ impl ChipSpec {
     /// Whether cross-queue compute firmware waits require DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
     /// (the M5 boards that take firmware cross-queue waits; g17/runtime/backend.rs:184-186).
     pub(crate) fn compute_visible_completion(&self) -> bool {
-        self.m5.is_some_and(|board| board.firmware_cross_waits) || self.is_classic_g16()
+        self.m5.is_some_and(|board| board.firmware_cross_waits)
     }
 
     /// Whether renders participate in cross-queue firmware waits (both exporting fragment
