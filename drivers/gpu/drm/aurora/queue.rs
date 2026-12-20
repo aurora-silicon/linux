@@ -2209,20 +2209,27 @@ fn g17p_cross_pair_waits(
     let mut w = G17pCrossPair::default();
     if !other_busy { return w; }
     let last = g.last_fs_kick[other_pair];
+    let other_newest_stamp = || -> Option<u64> {
+        g.render_log.newest_live(other_pair, other_retired).map(|m| m.stamp).or_else(|| {
+            let st = if other_pair == 0 {
+                q.render_stamp_slot.current_stamp()
+            } else {
+                g.render_sibling.as_ref()?.slot.current_stamp()
+            };
+            (st > other_retired).then_some(st)
+        })
+    };
     let through = |back: u64| -> Option<((u32, u64), Option<u64>)> {
         match back {
             0 => None,
             b if b >= cmd.rseq => {
-                let newest = g.render_log.newest_live(other_pair, other_retired).map(|m| m.stamp);
-                last.map(|k| (k, newest))
+                last.map(|k| (k, other_newest_stamp()))
             }
             b => match g.render_log.through(cmd.rseq - b, other_pair) {
                 Through::At(m) if m.stamp <= other_retired => None,
                 Through::At(m) => fs_kick_through(last, Through::At(m)).map(|k| (k, Some(m.stamp))),
                 Through::Newest => {
-                    let newest =
-                        g.render_log.newest_live(other_pair, other_retired).map(|m| m.stamp);
-                    last.map(|k| (k, newest))
+                    last.map(|k| (k, other_newest_stamp()))
                 }
                 Through::Nothing => None,
             },
@@ -14471,6 +14478,7 @@ impl Queue {
             let want = match policy {
                 G17pPairPolicy::Eager => true,
                 G17pPairPolicy::One => false,
+                G17pPairPolicy::Gated if !from_kick => false,
                 G17pPairPolicy::Gated if !pairs[0].2 => {
                     bump(&G17P_PAIR_STATS.sibling_light);
                     false
@@ -15538,6 +15546,7 @@ impl Queue {
             let bytes = SksmPoolLayout::g17p_with_blocks(render, 0, blocks).total as u64;
             let obj = match GrownObj::new_g17p_pool(ddev, &self.fw, &self.vm, bytes) {
                 Ok(obj) => obj,
+                Err(e) if e == ENOSPC && render && idx > 0 => return Err(e),
                 Err(e) if e == ENOSPC => {
                     self.fw.note_g17p_pool_pressure();
                     let me = Some(core::ptr::from_ref(self));
@@ -16409,11 +16418,13 @@ impl Queue {
             self.unclaim_g17p_comp_pool();
         }
         let mut drop_g17p_render_claim = false;
-        for reclaimed in rend_reclaimed.into_iter().flatten() {
-            if reclaimed.plan_pool.is_some() && !self.spec.is_m5_family() {
-                drop_g17p_render_claim = true;
+        for (pair, reclaimed) in rend_reclaimed.into_iter().enumerate() {
+            if let Some(reclaimed) = reclaimed {
+                if pair == 0 && reclaimed.plan_pool.is_some() && !self.spec.is_m5_family() {
+                    drop_g17p_render_claim = true;
+                }
+                reclaimed.discard(&self.vm);
             }
-            reclaimed.discard(&self.vm);
         }
         if drop_g17p_render_claim {
             self.unclaim_g17p_render_pool();
@@ -16587,6 +16598,7 @@ impl Queue {
                 // and the list's lock is held.
                 let q = unsafe { &*owners[i].0 };
                 let is_self = core::ptr::eq(q, self);
+                let mut drop_unbuilt = false;
                 let taken = match q.inner.try_lock() {
                     Some(mut g) if q.render_sibling_vacatable(&g, is_self) => {
                         g.render_sibling_claimed = false;
@@ -16598,15 +16610,31 @@ impl Queue {
                         q.sync_has_sibling_stamps(&g);
                         sib.map(|sib| (sib, q.vm.clone(), q.fw.clone()))
                     }
+                    Some(mut g)
+                        if !is_self
+                            && g.render_sibling.is_none()
+                            && g.render_sibling_claimed
+                            && g.closed == Closed::Open
+                            && !g.destroyed
+                            && (q.spec.is_m5_family() || !g.kept_any())
+                            && !q.g17p_claimed(true) =>
+                    {
+                        g.render_sibling_claimed = false;
+                        g.render_sibling_backoff_until = until;
+                        drop_unbuilt = true;
+                        None
+                    }
                     _ => None,
                 };
-                let Some(entry) = taken else {
+                if let Some(entry) = taken {
+                    owners.swap_remove(i);
+                    n += 1;
+                    let _ = vacated.push_within_capacity(entry);
+                } else if drop_unbuilt {
+                    owners.swap_remove(i);
+                } else {
                     i += 1;
-                    continue;
-                };
-                owners.swap_remove(i);
-                n += 1;
-                let _ = vacated.push_within_capacity(entry);
+                }
             }
         }
         for (mut sib, vm, fw) in vacated {
