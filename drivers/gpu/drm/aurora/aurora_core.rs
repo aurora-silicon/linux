@@ -14025,13 +14025,16 @@ mod tests {
         assert!(!fw::classic_compute_share_capped(false, false, false, 20, 16));
         assert!(!fw::classic_compute_share_capped(false, false, true, 60_000, 4));
 
-        /* Recently contended, no peer waiting: time-budgeted cap (~2 ms) lets microsecond light
-         * compute pipeline while capping 10-40 ms and long compute at 1 in-flight (#5417). */
+        /* Recently contended, no peer waiting: time-budgeted cap (~4 ms) lets microsecond and
+         * ~0.7-1.3 ms compute pipeline while capping >=4 ms and long compute at 1 in-flight (#5417). */
         assert!(!fw::classic_compute_share_capped(true, false, false, 20, 1));
         assert!(!fw::classic_compute_share_capped(true, false, false, 20, 63));
         assert!(fw::classic_compute_share_capped(true, false, false, 20, 64));
         assert!(!fw::classic_compute_share_capped(true, false, false, 0, 1));
         assert!(fw::classic_compute_share_capped(true, false, false, 0, 2));
+        assert!(!fw::classic_compute_share_capped(true, false, false, 1_300, 2));
+        assert!(fw::classic_compute_share_capped(true, false, false, 1_300, 3));
+        assert!(fw::classic_compute_share_capped(true, false, false, 4_000, 1));
         assert!(fw::classic_compute_share_capped(true, false, false, 15_000, 1));
         assert!(fw::classic_compute_share_capped(true, false, true, 60_000, 1));
 

@@ -1096,10 +1096,10 @@ pub(crate) const fn classic_share_contended(contended_ns: Option<u64>, now: u64)
 }
 
 /// Contended in-flight compute budget (us): while another VM recently contended for the engine,
-/// keep total estimated in-flight compute per VM within ~2 ms so a compositor returning from a
-/// pause never waits behind stacked 10-40 ms dispatches (#5417), while light microsecond compute
-/// keeps pipelining across depths.
-pub(crate) const CLASSIC_CONTENDED_BUDGET_US: u32 = 2_000;
+/// keep total estimated in-flight compute per VM within ~4 ms (under half a 120 Hz frame) so a
+/// compositor returning from a pause never waits behind stacked 10-40 ms dispatches (#5417),
+/// while ~0.7-1.3 ms compute dispatches keep pipelining across depths.
+pub(crate) const CLASSIC_CONTENDED_BUDGET_US: u32 = 4_000;
 
 /// Whether a Classic compute claim of `vm_id` must wait behind its own in-flight compute so
 /// waiting peer VMs (e.g. a compositor) can enter promptly (#5417):
