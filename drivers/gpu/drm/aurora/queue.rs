@@ -4,7 +4,7 @@
 //! pre-commit refusal, shared-memory ring ingestion, syncobj wait/signal
 //! management, and direct Classic 27.2 / SKSM hardware dispatch.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use kernel::alloc::kvec::{InsertError, PushError};
 use kernel::bindings;
 use kernel::device::{Bound, Device};
@@ -13,7 +13,7 @@ use kernel::drm::gem::{BaseObject, IntoGEMObject};
 use kernel::drm::syncobj::SyncObj;
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
-use kernel::sync::{new_mutex, Arc, Mutex};
+use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, CondVarTimeoutResult, Mutex};
 use kernel::time::{delay::fsleep, Delta, Instant, Monotonic};
 use kernel::uapi;
 
@@ -5690,6 +5690,137 @@ impl QueueInner {
     }
 }
 
+/// Commands a queue may keep pending in its deferred backlog when holding no extra fence
+/// references (drm/asahi #3602 `queue::budget::COMMANDS`).
+pub(crate) const BUDGET_COMMANDS: usize = 2048;
+/// Units charged for one deferred command's own state (`queue::budget::COMMAND_UNITS`).
+pub(crate) const BUDGET_COMMAND_UNITS: usize = 128;
+/// Total per-queue deferred backlog budget in units (`2048 * 128`).
+pub(crate) const BUDGET_UNITS: usize = BUDGET_COMMANDS * BUDGET_COMMAND_UNITS;
+
+/// Per-queue pending command and fence reference budget (drm/asahi #3602 `g17::queue::budget`).
+/// Bounds how much deferred work a client can accumulate behind a stalled job or foreign fence.
+/// Submissions sleep interruptibly while the queue holds its full budget, without holding any
+/// queue, VM, or device lock, and wake as soon as deferred entries drop or the queue closes.
+#[pin_data]
+pub(crate) struct QueueBudget {
+    used: AtomicUsize,
+    limit: usize,
+    closed: AtomicBool,
+    #[pin]
+    wait: Mutex<()>,
+    #[pin]
+    freed: CondVar,
+}
+
+impl QueueBudget {
+    pub(crate) fn new() -> Result<Arc<Self>> {
+        Self::with_limit(BUDGET_UNITS)
+    }
+
+    pub(crate) fn with_limit(limit: usize) -> Result<Arc<Self>> {
+        Arc::pin_init(
+            pin_init!(Self {
+                used: AtomicUsize::new(0),
+                limit,
+                closed: AtomicBool::new(false),
+                wait <- new_mutex!((), "aurora::QueueBudget::wait"),
+                freed <- new_condvar!("aurora::QueueBudget::freed"),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    /// True while the queue has reached its pending budget and has not been closed/destroyed.
+    pub(crate) fn full(&self) -> bool {
+        !self.closed.load(Ordering::Acquire) && self.used.load(Ordering::Acquire) >= self.limit
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+
+    /// Charge `units` until the returned RAII guard drops. Never refused so a submission admitted
+    /// below the limit completes whole.
+    pub(crate) fn charge(self: &Arc<Self>, units: usize) -> BudgetCharge {
+        if units > 0 {
+            self.used.fetch_add(units, Ordering::AcqRel);
+        }
+        BudgetCharge {
+            budget: self.clone(),
+            units,
+        }
+    }
+
+    /// Mark the queue closed/destroyed and wake any submitters sleeping on the budget so they
+    /// observe the terminal queue error and attach error fences to their outputs.
+    pub(crate) fn close(&self) {
+        let _guard = self.wait.lock();
+        self.closed.store(true, Ordering::Release);
+        self.freed.notify_all();
+    }
+
+    /// Sleep interruptibly until the queue has room, closes, or `can_wait()` becomes false
+    /// (e.g. firmware crash or VM fault). Must be called without holding `Queue::inner`,
+    /// `Queue::pending_kick`, VM, or device locks.
+    pub(crate) fn wait_for_room_while(&self, mut can_wait: impl FnMut() -> bool) -> Result {
+        let mut guard = self.wait.lock();
+        while self.full() && can_wait() {
+            match self.freed.wait_interruptible_timeout(
+                &mut guard,
+                kernel::time::msecs_to_jiffies(25),
+            ) {
+                CondVarTimeoutResult::Signal { .. } => return Err(ERESTARTSYS),
+                CondVarTimeoutResult::Woken { .. } | CondVarTimeoutResult::Timeout => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Sleep interruptibly until the queue has room or closes.
+    #[allow(dead_code)]
+    pub(crate) fn wait_for_room(&self) -> Result {
+        self.wait_for_room_while(|| true)
+    }
+}
+
+/// Charge for a single retained deferred backlog entry: at least one command's worth of budget so
+/// empty or padding-only KICKs cannot accumulate unbounded FIFO entries behind a foreign fence.
+pub(crate) const fn deferred_budget_units(cmds: usize, waits: usize, inputs: usize) -> usize {
+    let raw = cmds
+        .saturating_mul(BUDGET_COMMAND_UNITS)
+        .saturating_add(waits)
+        .saturating_add(inputs);
+    if raw < BUDGET_COMMAND_UNITS {
+        BUDGET_COMMAND_UNITS
+    } else {
+        raw
+    }
+}
+
+/// Units of a [`QueueBudget`] held by a deferred backlog entry until it drains or is cancelled.
+pub(crate) struct BudgetCharge {
+    budget: Arc<QueueBudget>,
+    units: usize,
+}
+
+impl Drop for BudgetCharge {
+    fn drop(&mut self) {
+        if self.units == 0 {
+            return;
+        }
+        let budget = &self.budget;
+        let before = budget.used.fetch_sub(self.units, Ordering::AcqRel);
+        /* Only dropping below the limit can admit a waiter; taking `wait` orders notify_all()
+         * after any concurrent waiter's `full()` check. */
+        if before >= budget.limit && before.saturating_sub(self.units) < budget.limit {
+            let _guard = budget.wait.lock();
+            budget.freed.notify_all();
+        }
+    }
+}
+
 #[pin_data(PinnedDrop)]
 pub(crate) struct Queue {
     pub(crate) id: u32,
@@ -5725,6 +5856,8 @@ pub(crate) struct Queue {
     failed: Fence,
     #[pin]
     pending_kick: Mutex<Option<PendingKick>>,
+    /// Bounds pending deferred commands and fence references queued behind stalled work.
+    budget: Arc<QueueBudget>,
     out_fence: core::sync::atomic::AtomicPtr<core::ffi::c_void>,
     g17p_comp_pool_claimed: AtomicU32,
     tvb_idle_work: AtomicU64,
@@ -5847,6 +5980,8 @@ struct Deferred {
     nowait_retries: u8,
     ts_writes: KVec<(u32, KBox<TsDropNode>)>,
     parts: Option<Arc<KickParts>>,
+    /// Per-queue pending command/fence budget units released when this deferred entry drops.
+    _charge: BudgetCharge,
 }
 
 struct Replayed {
@@ -6606,6 +6741,7 @@ impl Queue {
         }
         let (witnessed, names) = fw.asid_pick_state();
         let attach = QueueAttach::new(vm.clone(), witnessed, names)?;
+        let budget = QueueBudget::new()?;
         let total_ring_bo_size = ring_bytes as usize;
         let mut pkt_buf = KVec::with_capacity(ring::MAX_PKT_BYTES as usize, GFP_KERNEL)?;
         pkt_buf.resize(ring::MAX_PKT_BYTES as usize, 0, GFP_KERNEL)?;
@@ -6726,6 +6862,7 @@ impl Queue {
                 render_stamp_slot,
                 failed,
                 pending_kick <- new_mutex!(None),
+                budget,
                 out_fence: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 g17p_comp_pool_claimed: AtomicU32::new(0),
                 tvb_idle_work: AtomicU64::new(0),
@@ -7166,8 +7303,25 @@ impl Queue {
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         file: &kernel::drm::File<AuroraFile>, args: &uapi::drm_aurora_kick,
     ) -> Result {
+        /* Sleep interruptibly before entering GPU residency or publishing anything of a fresh KICK
+         * while the queue holds its full deferred budget (drm/asahi #3602). Resumed partial KICKs
+         * bypass the wait. */
+        let mut pending = loop {
+            let pending = self.pending_kick.lock();
+            let is_resumed = pending.as_ref().is_some_and(|saved| saved.matches(args));
+            if !is_resumed
+                && self.budget.full()
+                && self.fw.is_healthy()
+                && !self.vm.is_faulted()
+            {
+                drop(pending);
+                self.budget
+                    .wait_for_room_while(|| self.fw.is_healthy() && !self.vm.is_faulted())?;
+                continue;
+            }
+            break pending;
+        };
         let _resident = self.vm.enter_gpu(ddev.as_ref().as_ref())?;
-        let mut pending = self.pending_kick.lock();
         let (mut outputs, mut out) = match pending.take() {
             Some(saved) if saved.matches(args) => (
                 saved.outputs, OutFenceLease { queue: self, fence: saved.fence },
@@ -9223,6 +9377,7 @@ impl Queue {
                 let ts_writes = core::mem::take(prepared_ts);
                 let was_idle = g.backlog[0].is_empty();
                 let deferred_fence = out_fence.defer();
+                let units = deferred_budget_units(rem_cmds.len(), waits.len(), 0);
                 let d = Deferred {
                     waits,
                     inputs: KVec::new(),
@@ -9240,6 +9395,7 @@ impl Queue {
                     nowait_retries: 0,
                     ts_writes,
                     parts: None,
+                    _charge: self.budget.charge(units),
                 };
                 let _ = g.backlog[0].push_back(d);
                 if was_idle {
@@ -10503,10 +10659,12 @@ impl Queue {
                     }
                 }
             }
+            let units = deferred_budget_units(p.cmds.len(), w.len(), i.len());
             let d = Deferred {
                 waits: w, inputs: i, gate: p.gate, failed: false, no_query_access, cmds: p.cmds,
                 next: 0, out: Some(fence.clone()), replay: KVec::new(), parked_at: 0, lane: p.lane,
                 seq, after, nowait_retries: 0, ts_writes, parts: shared.clone(),
+                _charge: self.budget.charge(units),
             };
             if let Some(backlog) = g.backlog.get_mut(p.lane) { let _ = backlog.push_back(d); }
         }
@@ -10743,6 +10901,7 @@ impl Queue {
             waits: KVec::new(), inputs: KVec::new(), gate: None, failed: false,
             no_query_access: false, cmds, next: 0, out: None, replay, parked_at: now, lane, seq,
             after: None, nowait_retries: 0, ts_writes: KVec::new(), parts: None,
+            _charge: self.budget.charge(n.saturating_mul(BUDGET_COMMAND_UNITS)),
         };
         let pushed = match g.backlog.get_mut(lane) { Some(b) => b.push_front(d), None => Err(d), };
         if let Err(d) = pushed {
@@ -12503,7 +12662,10 @@ impl Queue {
         fw.quarantine_sksm_render_graph(slot_id, sr);
         true
     }
-    pub(crate) fn destroy(&self) { self.inner.lock().destroyed = true; }
+    pub(crate) fn destroy(&self) {
+        self.inner.lock().destroyed = true;
+        self.budget.close();
+    }
     fn release_held(&self, held: Held) -> Released {
         let Held {
             comp_pipe, sksm_comp, sksm_siblings, sksm_rend, rend_sib, mut qid_claim, mut rend_claim,
@@ -12625,6 +12787,7 @@ impl Queue {
             g.mesh_ticket = [None, None];
             g.take_held()
         };
+        self.budget.close();
         self.cancel_backlog(EIO);
         self.unclaim_g17p_pools();
         let released = self.release_held(held);
@@ -12643,6 +12806,7 @@ impl PinnedDrop for Queue {
     fn drop(self: Pin<&mut Self>) {
         let saved = self.pending_kick.lock().take();
         if let Some(saved) = saved { self.abandon_kick(saved); }
+        self.budget.close();
         self.close_backlog();
         let dwork =
             self.tvb_idle_work.swap(0, Ordering::AcqRel) as usize as *mut shim::DelayedWorkCtx;
