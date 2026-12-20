@@ -135,9 +135,18 @@ pub(crate) const PTE_GPU_FW_SHARED_RW: u64 = PTE_VALID
     | PTE_PXN
     | PTE_UXN
     | PTE_GPU_ACCESS;
-/// Per-ASID FW+GPU RW mapping in user TTB0 (matches `drm/asahi` `PROT_GPU_FW_PRIV_RW`,
-/// required for Tier 3 `tpc_buf` which firmware writes while remaining ASID-scoped via `PTE_NG`).
-pub(crate) const PTE_GPU_FW_USER_RW: u64 = PTE_GPU_FW_SHARED_RW | PTE_NG;
+pub(crate) const PTE_GPU_FW_CACHED_RW: u64 = PTE_VALID
+    | PTE_PAGE
+    | PTE_AP_FW_GPU
+    | PTE_ATTR_CACHED
+    | PTE_AF
+    | PTE_PXN
+    | PTE_UXN
+    | PTE_GPU_ACCESS;
+/// Per-ASID FW+GPU RW cached mapping in user TTB0 (matches `drm/asahi` `PROT_GPU_FW_PRIV_RW`,
+/// required for Tier 3 `tpc_buf` which firmware and the hardware tiler access while remaining
+/// ASID-scoped via `PTE_NG`).
+pub(crate) const PTE_GPU_FW_USER_RW: u64 = PTE_GPU_FW_CACHED_RW | PTE_NG;
 pub(crate) const PTE_GPU_CACHED_RW: u64 = PTE_VALID
     | PTE_PAGE
     | PTE_AP_GPU
@@ -1406,6 +1415,11 @@ pub(crate) struct Uat {
     /// and hard-IRQ `while_gpu_powered()` callers.
     #[pin]
     ppl_ap_lock: SpinLockIrq<()>,
+    /// Shared empty L1 page table used as TTBR1 for Classic (`PplHandoff`) user contexts so
+    /// shader writes with bit 42 set drop as normal soft faults instead of wedging firmware
+    /// (linux#4180, linux#5713).
+    empty_ttb1_cpu: *mut u8,
+    empty_ttb1_dma: u64,
     #[pin]
     asids: SpinLockIrq<AsidState>,
     #[pin]
@@ -1426,6 +1440,32 @@ pub(crate) struct Uat {
 unsafe impl Send for Uat {}
 // SAFETY: Shared access uses fine-grained leaf locks and atomics.
 unsafe impl Sync for Uat {}
+
+/// Unwind guard freeing the zeroed TTBR1 page if `Uat::new` fails before ownership transfers.
+struct EmptyTtb1Guard {
+    dev: *mut bindings::device,
+    cpu: *mut u8,
+    dma: u64,
+}
+
+impl EmptyTtb1Guard {
+    fn new(dev: *mut bindings::device, cpu: *mut u8, dma: u64) -> Self {
+        Self { dev, cpu, dma }
+    }
+
+    fn disarm(&mut self) {
+        self.cpu = core::ptr::null_mut();
+        self.dma = 0;
+    }
+}
+
+impl Drop for EmptyTtb1Guard {
+    fn drop(&mut self) {
+        if !self.cpu.is_null() {
+            shim::dma_free(self.dev, PAGE_SIZE, self.cpu, self.dma);
+        }
+    }
+}
 
 impl Uat {
     #[inline]
@@ -1565,6 +1605,14 @@ impl Uat {
             dma: scratch_page_dma,
             owned: true,
         };
+        let (empty_ttb1_cpu, empty_ttb1_dma) = if !spec.shares_kernel_ttb1() {
+            let (c, d) = shim::pt_alloc(dev).ok_or(ENOMEM)?;
+            shim::clean_range(c, PAGE_SIZE);
+            (c, d)
+        } else {
+            (core::ptr::null_mut(), 0)
+        };
+        let mut empty_ttb1_guard = EmptyTtb1Guard::new(dev, empty_ttb1_cpu, empty_ttb1_dma);
 
         let mut kpt = PgTable::new_with_l1(dev, spec.uat_l1_entries())?;
         let mut klpt = PgTable::new_with_l1(dev, spec.uat_l1_entries())?;
@@ -1726,6 +1774,8 @@ impl Uat {
                 scratch_page_dma,
                 adopted_l2_remap: AtomicU64::new(0),
                 ppl_ap_lock <- new_spinlock_irq!(()),
+                empty_ttb1_cpu,
+                empty_ttb1_dma,
                 asids <- new_spinlock_irq!(AsidState {
                     bitmap,
                     generations: [0; MAX_ASIDS],
@@ -1748,6 +1798,7 @@ impl Uat {
         core::mem::forget(handoff_guard);
         core::mem::forget(zero_guard);
         core::mem::forget(scratch_guard);
+        empty_ttb1_guard.disarm();
         Ok(uat)
     }
 
@@ -2179,12 +2230,13 @@ impl Uat {
             (free, generation)
         };
 
-        let ttb1_val = if self.spec.shares_kernel_ttb1() {
-            let kpt_dma = self.kernel_pt.lock().l1_dma;
-            kpt_dma | PTE_VALID | ((slot as u64) << 48)
+        let shares_kpt = self.spec.shares_kernel_ttb1();
+        let kpt_dma = if shares_kpt {
+            self.kernel_pt.lock().l1_dma
         } else {
             0
         };
+        let ttb1_val = user_ttb1_entry(shares_kpt, kpt_dma, self.empty_ttb1_dma, slot);
 
         let use_ppl = self.spec.uat_mode == UatMode::PplHandoff && self.handoff_from_dt;
         let write_ttbat = || {
@@ -2318,6 +2370,24 @@ impl Uat {
     }
 }
 
+/// Compute the TTBR1 entry for a user ASID `slot`: chips that share the kernel upper root
+/// (`PublishedRoots` SKSM and Tier-3 M1/M2) point at `kpt_dma`; G15/G16 Classic (`PplHandoff`,
+/// non-Tier-3) points at a dedicated empty L1 table so upper-half shader accesses drop as normal
+/// unmapped soft faults instead of failing before level 1 (linux#5713).
+pub(crate) fn user_ttb1_entry(
+    shares_kernel_ttb1: bool,
+    kpt_dma: u64,
+    empty_ttb1_dma: u64,
+    slot: usize,
+) -> u64 {
+    let dma = if shares_kernel_ttb1 { kpt_dma } else { empty_ttb1_dma };
+    if dma == 0 {
+        0
+    } else {
+        dma | PTE_VALID | ((slot as u64) << 48)
+    }
+}
+
 #[pinned_drop]
 impl PinnedDrop for Uat {
     fn drop(self: Pin<&mut Self>) {
@@ -2332,6 +2402,9 @@ impl PinnedDrop for Uat {
             self.scratch_page_dma,
         );
         shim::dma_free(self.dev, PAGE_SIZE, self.zero_page_cpu, self.zero_page_dma);
+        if !self.empty_ttb1_cpu.is_null() {
+            shim::dma_free(self.dev, PAGE_SIZE, self.empty_ttb1_cpu, self.empty_ttb1_dma);
+        }
         if !self.handoff_from_dt {
             shim::dma_free(
                 self.dev,

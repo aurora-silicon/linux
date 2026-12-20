@@ -66,11 +66,13 @@ const C_AUX_GVA: u64 = 0x70_0604_0000;
 const C_CTX_STORE_GVA: u64 = 0x70_0608_0000;
 
 pub(crate) const CLASSIC_RENDER_SLOTS: usize = 48;
-/// Initial pass slots allocated for a new Classic render pool (`4 × 3.28 MiB ≈ 13.1 MiB`).
+/// Initial pass slots allocated for a new Classic render pool.
 /// Deeper render pipelines grow the pool on demand in powers of two up to [`CLASSIC_RENDER_SLOTS`].
 pub(crate) const CLASSIC_RENDER_INITIAL_SLOTS: usize = 4;
 pub(crate) const CLASSIC_TPC_BYTES: usize = 0x0020_0000;
-pub(crate) const CLASSIC_TILEMAP_BYTES: usize = 0x0010_0000;
+/// Each utile needs five tilemap bytes and eight TPC bytes per cluster.
+/// A single cluster can use the full TPC for 512 × 512 utiles.
+pub(crate) const CLASSIC_TILEMAP_BYTES: usize = CLASSIC_TPC_BYTES / 8 * 5;
 const PB_HEAP_BLOCKS: u32 = 512;
 pub(crate) const PB_HEAP_BYTES: usize = (PB_HEAP_BLOCKS as usize) * 0x20000;
 const PB_HEAP_GVA: u64 = 0x70_c000_0000;
@@ -155,7 +157,13 @@ const fn classic_compute_vm_bytes(seeds: u32, preempt_bytes: usize, ctx_bytes: u
     pool_bytes + state_bytes + COMPUTE_LIST_BYTES + preempt_bytes + ctx_bytes
 }
 
-const R_PASS_SPAN_BYTES: u64 = 0x28_0000 + CLASSIC_TILEMAP_BYTES as u64;
+const R_PASS_TPC_OFF: u64 = 0x8_0000;
+const R_PASS_TILEMAP_OFF: u64 = R_PASS_TPC_OFF + CLASSIC_TPC_BYTES as u64;
+const R_PASS_SPAN_BYTES: u64 = R_PASS_TILEMAP_OFF + CLASSIC_TILEMAP_BYTES as u64;
+const _: () = {
+    assert!(CLASSIC_TILEMAP_BYTES % PAGE_SIZE == 0);
+    assert!(R_PASS_SPAN_BYTES <= R_PASS_STRIDE_GVA);
+};
 
 pub(crate) const fn classic_render_client_ranges(
     seeds: u32,
@@ -340,18 +348,22 @@ pub(crate) struct ClassicRenderManagers {
 }
 
 impl ClassicRenderManagers {
-    fn new(fw: &Firmware) -> Result<Self> {
-        Ok(Self {
-            uma_aux_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, true)?,
-            /* Keep uma_desc_fw and pb_mgr_fw uncached: VM handover reseeds them from CPU. */
-            uma_desc_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
-            uma_submitted_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
-            pb_pages_fw: fw.alloc_fw_obj_wc_nosync(0x8000, true)?,
-            pb_blocks_fw: fw.alloc_fw_obj_wb_fw_cached_nosync(0x8000)?,
-            pb_ring_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
-            pb_counter_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
-            pb_mgr_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
-        })
+    #[inline(never)]
+    fn new(fw: &Firmware) -> Result<KBox<Self>> {
+        KBox::try_init(
+            try_init!(Self {
+                uma_aux_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, true)?,
+                /* Keep uma_desc_fw and pb_mgr_fw uncached: VM handover reseeds them from CPU. */
+                uma_desc_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
+                uma_submitted_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
+                pb_pages_fw: fw.alloc_fw_obj_wc_nosync(0x8000, true)?,
+                pb_blocks_fw: fw.alloc_fw_obj_wb_fw_cached_nosync(0x8000)?,
+                pb_ring_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
+                pb_counter_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
+                pb_mgr_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
+            }? Error),
+            GFP_KERNEL,
+        )
     }
 }
 
@@ -361,14 +373,7 @@ pub(crate) struct ClassicRenderPool {
     uma_pool: PinnedPages,
     uma_state: PinnedPages,
     uma_list: PinnedPages,
-    uma_aux_fw: FwObj,
-    uma_desc_fw: FwObj,
-    uma_submitted_fw: FwObj,
-    pb_pages_fw: FwObj,
-    pb_blocks_fw: FwObj,
-    pb_ring_fw: FwObj,
-    pb_counter_fw: FwObj,
-    pb_mgr_fw: FwObj,
+    managers: KBox<ClassicRenderManagers>,
     parameter_id: u32,
     uma_seeds: u32,
     is_g15_abi: bool,
@@ -499,15 +504,9 @@ impl ClassicRenderPool {
     /// 250 MiB) reach the GPU only through the VM that holds the pair, which unmapped them
     /// before the pair was returned; firmware reads a pass slot's scene and TPC only for a render
     /// queued on it, and the pair came back only after its stamp slot was finished.
-    pub(crate) fn trim(pool: KBox<Self>) -> ClassicRenderManagers {
-        let Self {
-            uma_aux_fw, uma_desc_fw, uma_submitted_fw, pb_pages_fw, pb_blocks_fw, pb_ring_fw,
-            pb_counter_fw, pb_mgr_fw, ..
-        } = KBox::into_inner(pool);
-        ClassicRenderManagers {
-            uma_aux_fw, uma_desc_fw, uma_submitted_fw, pb_pages_fw, pb_blocks_fw, pb_ring_fw,
-            pb_counter_fw, pb_mgr_fw,
-        }
+    #[inline(never)]
+    pub(crate) fn trim(pool: KBox<Self>) -> KBox<ClassicRenderManagers> {
+        KBox::into_inner(pool).managers
     }
 
     /// Zeroes any bytes dirtied by a previous clustered render on pass slot `rslot` and records
@@ -1036,6 +1035,94 @@ impl Mappings {
     }
 }
 
+/// Maximum batch size for per-range TLB invalidation before falling back to an ASID flush.
+const MAX_COALESCED_TLBI_RANGES: usize = 16;
+
+/// Sort and merge overlapping or adjacent `(va, size)` ranges into disjoint half-open `[start, end)`
+/// spans in `out`, skipping empty ranges. Returns the number of merged spans written to `out`.
+pub(crate) fn coalesce_va_ranges(
+    ranges: impl IntoIterator<Item = (u64, u64)>,
+    out: &mut [(u64, u64)],
+) -> usize {
+    let mut len = 0usize;
+    for (va, size) in ranges {
+        if size == 0 {
+            continue;
+        }
+        if len == out.len() {
+            break;
+        }
+        let end = va.saturating_add(size);
+        if end <= va {
+            continue;
+        }
+        let mut i = len;
+        while i > 0 && out[i - 1].0 > va {
+            out[i] = out[i - 1];
+            i -= 1;
+        }
+        out[i] = (va, end);
+        len += 1;
+    }
+    if len <= 1 {
+        return len;
+    }
+    let mut w = 0usize;
+    for r in 1..len {
+        let (start, end) = out[r];
+        if start <= out[w].1 {
+            if end > out[w].1 {
+                out[w].1 = end;
+            }
+        } else {
+            w += 1;
+            out[w] = (start, end);
+        }
+    }
+    w + 1
+}
+
+/// Reclaim emptied L3/L2 tables after `apply_batch`. On success, non-`UNMAP` ops always leave
+/// every touched slot populated (`write_user` or `write_const`), so only `UNMAP` ops can leave
+/// empty tables. On error, `prepare*` may have allocated empty tables for any op in the batch.
+fn reclaim_bind_batch_pt(
+    pt: &mut PgTable,
+    ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
+    batch_err: bool,
+) -> bool {
+    let mut reclaimed_l2 = false;
+    for (op, _) in ops {
+        if batch_err || op.op == uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP {
+            reclaimed_l2 |= pt.reclaim_empty(op.va, op.size);
+        }
+    }
+    reclaimed_l2
+}
+
+/// Issue post-batch TLB invalidations for `asid`, coalescing overlapping or adjacent VA ranges
+/// into disjoint spans so multi-op sparse binds issue one range TLBI per contiguous span.
+#[inline(never)]
+fn tlbi_bind_batch(
+    uat: &Uat,
+    asid: u32,
+    ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
+    total_pages: u64,
+    reclaimed_l2: bool,
+) {
+    if asid == 0 {
+        return;
+    }
+    if reclaimed_l2 || ops.len() > MAX_COALESCED_TLBI_RANGES || total_pages > 2048 {
+        uat.tlbi_asid(asid);
+        return;
+    }
+    let mut spans = [(0u64, 0u64); MAX_COALESCED_TLBI_RANGES];
+    let n = coalesce_va_ranges(ops.iter().map(|(op, _)| (op.va, op.size)), &mut spans);
+    for &(start, end) in &spans[..n] {
+        uat.tlbi_range(asid, start, end - start);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct BindBreaks {
     pending: Option<(u64, u64)>,
@@ -1232,6 +1319,21 @@ impl WnLease {
 pub(crate) struct WnTable {
     claimed: u64,
     lease: [Option<WnLease>; SKSM_WN_COUNT],
+    words: [u32; SKSM_WN_COUNT],
+    owners: [u64; SKSM_WN_COUNT],
+}
+
+#[inline]
+fn next_wn_word(word: u32) -> u32 {
+    let next = word.wrapping_add(1);
+    if next < 0x40 { 0x40 } else { next }
+}
+
+/// Number of `next_wn_word` steps from `tail` to `head` (skipping the reserved `0..0x40` band).
+#[inline]
+fn wn_distance(head: u32, tail: u32) -> u32 {
+    let raw = head.wrapping_sub(tail);
+    if head < tail { raw.wrapping_sub(0x40) } else { raw }
 }
 
 impl WnTable {
@@ -1239,27 +1341,62 @@ impl WnTable {
         Self {
             claimed: 0,
             lease: [None; SKSM_WN_COUNT],
+            words: [0; SKSM_WN_COUNT],
+            owners: [0; SKSM_WN_COUNT],
         }
     }
 
-    pub(crate) fn claim(&mut self, wn_next: &mut u32) -> Option<(usize, u32)> {
-        for _ in 0..64 {
-            let word = *wn_next;
-            let next = word.wrapping_add(1);
-            *wn_next = if next < 0x40 { 0x40 } else { next };
-            let idx = (word & 63) as usize;
-            if idx >= SKSM_WN_COUNT {
-                continue;
-            }
-            let bit = 1u64 << idx;
-            if self.claimed & bit != 0 {
-                if !self.lease[idx].is_some_and(|l| l.completed()) {
-                    continue;
-                }
+    /// `Vm::claim_sksm_wn` on this table for context `owner` (linux#6056): keep each context's
+    /// WorkNode allocation within the non-wrapping window `[next .. oldest_live + 64)` so a
+    /// completed node linked behind an older live node on firmware's work list cannot be
+    /// overwritten, and advance `wn_next` only on a successful claim.
+    pub(crate) fn claim_for(&mut self, owner: u64, wn_next: &mut u32) -> Option<(usize, u32)> {
+        let mut live = self.claimed;
+        while live != 0 {
+            let idx = live.trailing_zeros() as usize;
+            live &= live - 1;
+            if idx < SKSM_WN_COUNT && self.lease[idx].is_some_and(|l| l.completed()) {
+                self.claimed &= !(1u64 << idx);
                 self.lease[idx] = None;
             }
-            self.claimed |= bit;
-            return Some((idx, word));
+        }
+
+        let start = *wn_next;
+        let mut oldest: Option<u32> = None;
+        let mut max_dist: u32 = 0;
+        let mut rem = self.claimed;
+        while rem != 0 {
+            let idx = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            if idx < SKSM_WN_COUNT && self.owners[idx] == owner {
+                let w = self.words[idx];
+                let d = wn_distance(start, w);
+                if oldest.is_none() || d > max_dist {
+                    oldest = Some(w);
+                    max_dist = d;
+                }
+            }
+        }
+
+        let mut word = start;
+        for _ in 0..64 {
+            if let Some(old) = oldest {
+                if wn_distance(word, old) >= 64 {
+                    return None;
+                }
+            }
+            let idx = (word & 63) as usize;
+            if idx < SKSM_WN_COUNT {
+                let bit = 1u64 << idx;
+                if self.claimed & bit == 0 {
+                    self.claimed |= bit;
+                    self.words[idx] = word;
+                    self.owners[idx] = owner;
+                    *wn_next = next_wn_word(word);
+                    return Some((idx, word));
+                }
+            }
+            word = next_wn_word(word);
         }
         None
     }
@@ -1350,6 +1487,9 @@ pub(crate) struct Vm {
     classic_render_mapped_pair: AtomicU32,
     #[pin]
     target_window: Mutex<VaArena>,
+    #[pin]
+    tier3_comp_preempt: Mutex<Option<(u64, PinnedPages)>>,
+    tier3_comp_preempt_mapped: AtomicBool,
     #[pin]
     classic_compute_state: Mutex<Option<KBox<VmClassicComputeState>>>,
     classic_compute_mapped: AtomicBool,
@@ -1482,6 +1622,8 @@ impl Vm {
                     target_arena_start(true, spec.is_g17p_silicon()),
                     target_arena_end(true, spec.is_g17p_silicon()),
                 )),
+                tier3_comp_preempt <- new_mutex!(None),
+                tier3_comp_preempt_mapped: AtomicBool::new(false),
                 classic_compute_state <- new_mutex!(None),
                 classic_compute_mapped: AtomicBool::new(false),
                 classic_scs <- new_mutex!(None),
@@ -1878,8 +2020,8 @@ impl Vm {
         drop(claim);
     }
 
-    pub(crate) fn claim_sksm_wn(&self, wn_next: &mut u32) -> Option<(usize, u32)> {
-        self.sksm_wn.lock().claim(wn_next)
+    pub(crate) fn claim_sksm_wn(&self, owner: u64, wn_next: &mut u32) -> Option<(usize, u32)> {
+        self.sksm_wn.lock().claim_for(owner, wn_next)
     }
 
     pub(crate) fn release_sksm_wn(&self, idx: usize) {
@@ -2292,21 +2434,10 @@ impl Vm {
             let res = self.apply_batch(&mut g, ops, pages, &mut dropped, &stage);
             g.pt.trace_clean = false;
             g.mappings.trim();
-            let mut reclaimed_l2 = false;
-            for (op, _) in ops {
-                reclaimed_l2 |= g.pt.reclaim_empty(op.va, op.size);
-            }
+            let reclaimed_l2 = reclaim_bind_batch_pt(&mut g.pt, ops, res.is_err());
             stage(6, 0, None);
             let asid = g.binding.asid();
-            if asid != 0 {
-                if reclaimed_l2 || ops.len() > 16 || total_pages > 2048 {
-                    self.uat.tlbi_asid(asid);
-                } else {
-                    for (op, _) in ops {
-                        self.uat.tlbi_range(asid, op.va, op.size);
-                    }
-                }
-            }
+            tlbi_bind_batch(&self.uat, asid, ops, total_pages, reclaimed_l2);
             stage(7, u64::from(asid), None);
             let freed = g.pt.take_freed_pt();
             (res, g.pt.keep_spare(freed))
@@ -2543,59 +2674,61 @@ impl Vm {
         }
     }
 
+    #[inline(never)]
     fn init_classic_render_allocators(rp: &ClassicRenderPool) -> Result {
+        let mgr = &rp.managers;
         let ranges = classic_render_client_ranges(rp.uma_seeds);
         Self::zero_internal(&rp.uma_state, rp.uma_state.size())?;
         Self::zero_internal(&rp.uma_list, rp.uma_list.size())?;
         Self::seed_uma_pool(&rp.uma_state, &rp.uma_list, ranges[1].0, rp.uma_seeds)?;
-        Self::seed_pb_page_list(&rp.pb_pages_fw);
+        Self::seed_pb_page_list(&mgr.pb_pages_fw);
         // SAFETY: `pb_blocks_fw` is a 0x8000-byte and every other object a 16 KiB coherent DMA
         unsafe {
             Self::encode_classic_uma_manager_sized(
-                core::slice::from_raw_parts_mut(rp.uma_desc_fw.cpu, PAGE_SIZE),
-                rp.uma_desc_fw.gpu_va,
+                core::slice::from_raw_parts_mut(mgr.uma_desc_fw.cpu, PAGE_SIZE),
+                mgr.uma_desc_fw.gpu_va,
                 33 + rp.parameter_id,
                 ranges[2].0,
                 ranges[3].0,
-                rp.uma_submitted_fw.gpu_va,
+                mgr.uma_submitted_fw.gpu_va,
                 rp.uma_seeds,
                 crate::rt::classic::freelist_records(rp.uma_seeds),
             );
-            core::ptr::write_bytes(rp.uma_submitted_fw.cpu, 0, PAGE_SIZE);
-            core::ptr::write_bytes(rp.uma_aux_fw.cpu, 0, PAGE_SIZE);
+            core::ptr::write_bytes(mgr.uma_submitted_fw.cpu, 0, PAGE_SIZE);
+            core::ptr::write_bytes(mgr.uma_aux_fw.cpu, 0, PAGE_SIZE);
             Self::encode_classic_pb_block_list(core::slice::from_raw_parts_mut(
-                rp.pb_blocks_fw.cpu,
+                mgr.pb_blocks_fw.cpu,
                 0x8000,
             ));
-            let rr = core::slice::from_raw_parts_mut(rp.pb_ring_fw.cpu, PAGE_SIZE);
+            let rr = core::slice::from_raw_parts_mut(mgr.pb_ring_fw.cpu, PAGE_SIZE);
             rr.fill(0);
             put_u32(rr, 0, PB_HEAP_BLOCKS);
             put_u32(rr, 4, PB_HEAP_BLOCKS);
-            let cc = core::slice::from_raw_parts_mut(rp.pb_counter_fw.cpu, PAGE_SIZE);
+            let cc = core::slice::from_raw_parts_mut(mgr.pb_counter_fw.cpu, PAGE_SIZE);
             cc.fill(0);
             put_u64(cc, 0, 1);
-            let mm = core::slice::from_raw_parts_mut(rp.pb_mgr_fw.cpu, PAGE_SIZE);
+            let mm = core::slice::from_raw_parts_mut(mgr.pb_mgr_fw.cpu, PAGE_SIZE);
             mm.fill(0);
             crate::cmd::encode_classic_pb_manager(
                 mm,
                 rp.is_g15_abi,
                 rp.parameter_id,
-                rp.pb_pages_fw.gpu_va,
+                mgr.pb_pages_fw.gpu_va,
                 ranges[5].0,
-                rp.pb_blocks_fw.gpu_va,
-                rp.pb_ring_fw.gpu_va,
-                rp.pb_counter_fw.gpu_va,
+                mgr.pb_blocks_fw.gpu_va,
+                mgr.pb_ring_fw.gpu_va,
+                mgr.pb_counter_fw.gpu_va,
                 PB_HEAP_BLOCKS,
             );
         }
         for obj in [
-            &rp.uma_desc_fw,
-            &rp.uma_submitted_fw,
-            &rp.uma_aux_fw,
-            &rp.pb_blocks_fw,
-            &rp.pb_ring_fw,
-            &rp.pb_counter_fw,
-            &rp.pb_mgr_fw,
+            &mgr.uma_desc_fw,
+            &mgr.uma_submitted_fw,
+            &mgr.uma_aux_fw,
+            &mgr.pb_blocks_fw,
+            &mgr.pb_ring_fw,
+            &mgr.pb_counter_fw,
+            &mgr.pb_mgr_fw,
         ] {
             obj.clean_all();
         }
@@ -3144,6 +3277,7 @@ impl Vm {
         .unwrap_or(false)
     }
 
+    #[inline(never)]
     fn lease_classic_pair(
         &self,
         fw: &Arc<Firmware>,
@@ -3156,9 +3290,10 @@ impl Vm {
         };
         let pipe = fw.checkout_classic_render_pipe(self.uid)?;
         let pair_id = pipe.pair_id;
-        let slot = match Arc::pin_init(
-            StampSlot::new_with_base(pair_id, pipe.stamp_base, self.status_page_ptr()),
-            GFP_KERNEL,
+        let slot = match StampSlot::new_arc_with_base(
+            pair_id,
+            pipe.stamp_base,
+            self.status_page_ptr(),
         ) {
             Ok(s) => s,
             Err(e) => {
@@ -3197,6 +3332,7 @@ impl Vm {
         drop(c.kept.take());
     }
 
+    #[inline(never)]
     fn prepare_classic_pair(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, fw: &Arc<Firmware>,
         usage: &Arc<EngineTime>, taken: Option<VmClassicRenderState>, min_slots: usize,
@@ -3352,6 +3488,7 @@ impl Vm {
         }
     }
 
+    #[inline(never)]
     fn map_classic_pair(&self, st: &VmClassicRenderState) -> Result {
         let pair_id = st.pipe.pair_id;
         if self.classic_render_mapped_pair.load(Ordering::Acquire) == pair_id {
@@ -3371,8 +3508,8 @@ impl Vm {
                 rp.uma_pool.pages(),
                 rp.uma_state.pages(),
                 rp.uma_list.pages(),
-                rp.uma_aux_fw.pages.as_slice(),
-                rp.pb_pages_fw.pages.as_slice(),
+                rp.managers.uma_aux_fw.pages.as_slice(),
+                rp.managers.pb_pages_fw.pages.as_slice(),
             ]) {
                 Self::map_within(&mut g.pt, range, range.0, pages)?;
             }
@@ -3604,6 +3741,7 @@ impl Vm {
         Ok(())
     }
 
+    #[inline(never)]
     fn scrub_classic_render_slots(rp: &ClassicRenderPool, full_handover: bool) -> Result {
         let rgen = rp.fw.reset_generation();
         if full_handover {
@@ -3678,18 +3816,21 @@ impl Vm {
                 s.submitted = prev + 2;
                 (prev, s.fw.counter.cpu)
             }
-            None => (rp.uma_submitted.fetch_add(2, Ordering::Relaxed), rp.uma_submitted_fw.cpu),
+            None => (
+                rp.uma_submitted.fetch_add(2, Ordering::Relaxed),
+                rp.managers.uma_submitted_fw.cpu,
+            ),
         };
         let sub = prev + 2;
         let init_buffer = classic_initbm(prev, reset_changed, prev_vm, vm_id) || mode_changed;
         if init_buffer {
             // SAFETY: `pb_ring_fw`/`pb_counter_fw` are 16 KiB coherent DMA buffers.
             unsafe {
-                let rr = core::slice::from_raw_parts_mut(rp.pb_ring_fw.cpu, 0x40);
+                let rr = core::slice::from_raw_parts_mut(rp.managers.pb_ring_fw.cpu, 0x40);
                 rr.fill(0);
                 put_u32(rr, 0, PB_HEAP_BLOCKS);
                 put_u32(rr, 4, PB_HEAP_BLOCKS);
-                let cc = core::slice::from_raw_parts_mut(rp.pb_counter_fw.cpu, 0x40);
+                let cc = core::slice::from_raw_parts_mut(rp.managers.pb_counter_fw.cpu, 0x40);
                 cc.fill(0);
                 put_u64(cc, 0, 1);
             }
@@ -3705,8 +3846,8 @@ impl Vm {
                 CLASSIC_SCS_RENDER_RECORDS_GVA + R_AUX_OFF,
             ),
             None => (
-                rp.uma_desc_fw.gpu_va,
-                rp.uma_aux_fw.gpu_va,
+                rp.managers.uma_desc_fw.gpu_va,
+                rp.managers.uma_aux_fw.gpu_va,
                 classic_render_client_ranges(rp.uma_seeds)[4].0,
             ),
         };
@@ -3718,7 +3859,7 @@ impl Vm {
                 uma_mgr_fw,
                 uma_aux_fw: [aux_fw + 0x100, aux_fw + 0x200],
                 uma_gpu,
-                pb_mgr_fw: rp.pb_mgr_fw.gpu_va,
+                pb_mgr_fw: rp.managers.pb_mgr_fw.gpu_va,
                 pb_init_blocks: PB_HEAP_BLOCKS,
                 parameter_id: rp.parameter_id,
                 uma_submitted: sub,
@@ -3743,6 +3884,85 @@ impl Vm {
         )
     }
 
+    #[inline(never)]
+    fn create_classic_render_pass_slot(
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>, dev: *mut bindings::device,
+        fw: &Arc<Firmware>, is_g15_abi: bool, ct_meta_cap: usize, s: usize,
+    ) -> Result<ClassicRenderPassSlot> {
+        let slot_charge_bytes = (CLASSIC_PASS_SLOT_BYTES + ct_meta_cap) as u64;
+        let charge = ddev.registration_data_with(|reg| {
+            gem::MemReservation::kernel(&reg.ledger, slot_charge_bytes)
+        });
+        let base = R_PASS_BASE_GVA + (s as u64) * R_PASS_STRIDE_GVA;
+        let pre_gva = [base, base + 0x4000, base + 0x8000];
+        let heap_gva = base + 0x10000;
+        let scene_user_gva = base + 0x20000;
+        let aux_gva = base + 0x30000;
+        let scene_list_gva = base + 0x50000;
+        let ct_meta_gva = if ct_meta_cap > 0 { base + 0x60000 } else { 0 };
+        let tpc_gva = base + R_PASS_TPC_OFF;
+        let tilemap_gva = base + R_PASS_TILEMAP_OFF;
+
+        let pre0 = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[0])?;
+        let pre1 = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[1])?;
+        let pre2 = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[2])?;
+        let heap_meta = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[3])?;
+        let aux = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[4])?;
+        let scene_list = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[5])?;
+        let ct_meta = if ct_meta_cap > 0 {
+            Some(PinnedPages::new_mapped(dev, ct_meta_cap)?)
+        } else {
+            None
+        };
+        let tpc = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[6])?;
+        let tilemap = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[7])?;
+
+        let (tpc_fw, tpc_fw_map) = if is_g15_abi {
+            (0, None)
+        } else {
+            let va = fw.map_fw_pages(tpc.range(0, CLASSIC_TPC_BYTES)?, true)?;
+            (
+                va,
+                Some(ClassicTpcFwMapping {
+                    fw: fw.clone(),
+                    gpu_va: va,
+                    size: CLASSIC_TPC_BYTES,
+                }),
+            )
+        };
+        let scene_user_fw = fw.alloc_fw_obj_wc_nosync(0x10000, true)?;
+        let scene_fw = fw.alloc_fw_obj_wc_nosync(0x4000, true)?;
+        scene_user_fw.clean_all();
+        scene_fw.clean_all();
+
+        Ok(ClassicRenderPassSlot {
+            pre0,
+            pre1,
+            pre2,
+            heap_meta,
+            aux,
+            scene_list,
+            ct_meta,
+            _tpc_fw_map: tpc_fw_map,
+            tpc,
+            tilemap,
+            scene_user_fw,
+            scene_fw,
+            tpc_fw,
+            tpc_gva,
+            tilemap_gva,
+            heap_gva,
+            scene_user_gva,
+            scene_list_gva,
+            pre_gva,
+            aux_gva,
+            ct_meta_gva,
+            ct_meta_bytes: ct_meta_cap,
+            _charge: charge,
+        })
+    }
+
+    #[inline(never)]
     fn alloc_classic_render_slots(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
@@ -3753,81 +3973,11 @@ impl Vm {
     ) -> Result<KVec<ClassicRenderPassSlot>> {
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
         let dev = bound_dev.as_raw();
-        let slot_charge_bytes = (CLASSIC_PASS_SLOT_BYTES + ct_meta_cap) as u64;
         let mut slots: KVec<ClassicRenderPassSlot> =
             KVec::with_capacity(to.saturating_sub(from), GFP_KERNEL)?;
         for s in from..to {
-            let charge = ddev.registration_data_with(|reg| {
-                gem::MemReservation::kernel(&reg.ledger, slot_charge_bytes)
-            });
-            let base = R_PASS_BASE_GVA + (s as u64) * R_PASS_STRIDE_GVA;
-            let pre_gva = [base, base + 0x4000, base + 0x8000];
-            let heap_gva = base + 0x10000;
-            let scene_user_gva = base + 0x20000;
-            let aux_gva = base + 0x30000;
-            let scene_list_gva = base + 0x50000;
-            let ct_meta_gva = if ct_meta_cap > 0 { base + 0x60000 } else { 0 };
-            let tpc_gva = base + 0x080000;
-            let tilemap_gva = base + 0x280000;
-
-            let pre0 = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[0])?;
-            let pre1 = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[1])?;
-            let pre2 = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[2])?;
-            let heap_meta = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[3])?;
-            let aux = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[4])?;
-            let scene_list = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[5])?;
-            let ct_meta = if ct_meta_cap > 0 {
-                Some(PinnedPages::new_mapped(dev, ct_meta_cap)?)
-            } else {
-                None
-            };
-            let tpc = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[6])?;
-            let tilemap = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[7])?;
-
-            let (tpc_fw, tpc_fw_map) = if is_g15_abi {
-                (0, None)
-            } else {
-                let va = fw.map_fw_pages(tpc.range(0, CLASSIC_TPC_BYTES)?, true)?;
-                (
-                    va,
-                    Some(ClassicTpcFwMapping {
-                        fw: fw.clone(),
-                        gpu_va: va,
-                        size: CLASSIC_TPC_BYTES,
-                    }),
-                )
-            };
-            let scene_user_fw = fw.alloc_fw_obj_wc_nosync(0x10000, true)?;
-            let scene_fw = fw.alloc_fw_obj_wc_nosync(0x4000, true)?;
-            scene_user_fw.clean_all();
-            scene_fw.clean_all();
-
             slots.push(
-                ClassicRenderPassSlot {
-                    pre0,
-                    pre1,
-                    pre2,
-                    heap_meta,
-                    aux,
-                    scene_list,
-                    ct_meta,
-                    _tpc_fw_map: tpc_fw_map,
-                    tpc,
-                    tilemap,
-                    scene_user_fw,
-                    scene_fw,
-                    tpc_fw,
-                    tpc_gva,
-                    tilemap_gva,
-                    heap_gva,
-                    scene_user_gva,
-                    scene_list_gva,
-                    pre_gva,
-                    aux_gva,
-                    ct_meta_gva,
-                    ct_meta_bytes: ct_meta_cap,
-                    _charge: charge,
-                },
+                Self::create_classic_render_pass_slot(ddev, dev, fw, is_g15_abi, ct_meta_cap, s)?,
                 GFP_KERNEL,
             )?;
         }
@@ -3835,19 +3985,68 @@ impl Vm {
         Ok(slots)
     }
 
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_classic_render_pool_box(
+        dev: *mut bindings::device, fw: &Arc<Firmware>, param_id: u32, uma_seeds: u32,
+        is_g15_abi: bool, ct_meta_cap: usize, slots: KVec<ClassicRenderPassSlot>,
+        charge: gem::MemReservation, managers: &mut Option<KBox<ClassicRenderManagers>>,
+    ) -> Result<KBox<ClassicRenderPool>> {
+        let ranges = classic_render_client_ranges(uma_seeds);
+        let pool_bytes = usize::try_from(ranges[1].1)?;
+        let state_bytes = usize::try_from(ranges[2].1)?;
+        let rgen = fw.reset_generation();
+        let pb_heap = PinnedPages::new(dev, PB_HEAP_BYTES)?;
+        let uma_pool = PinnedPages::new(dev, pool_bytes)?;
+        let uma_state = PinnedPages::new(dev, state_bytes)?;
+        let uma_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
+        let ct = if ct_meta_cap > 0 {
+            Some(PinnedPages::new(dev, CLASSIC_CT_BYTES)?)
+        } else {
+            None
+        };
+        let fresh_managers = if managers.is_none() {
+            Some(ClassicRenderManagers::new(fw)?)
+        } else {
+            None
+        };
+        KBox::try_init(
+            try_init!(ClassicRenderPool {
+                fw: fw.clone(),
+                pb_heap,
+                uma_pool,
+                uma_state,
+                uma_list,
+                managers: managers.take().or(fresh_managers).ok_or(EINVAL)?,
+                parameter_id: param_id,
+                uma_seeds,
+                is_g15_abi,
+                uma_submitted: AtomicU64::new(0),
+                last_reset_gen: AtomicU64::new(rgen),
+                scrubbed_rgen: AtomicU64::new(rgen),
+                last_vm_id: AtomicU32::new(0),
+                owner_vm_uid: AtomicU64::new(0),
+                ct,
+                ct_meta_cap,
+                ct_meta_dirty <- pin_init::init_array_from_fn(|_| AtomicU64::new(0)),
+                slots,
+                _charge: charge,
+            }? Error),
+            GFP_KERNEL,
+        )
+    }
+
+    #[inline(never)]
     fn create_classic_render_pool(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>, fw: &Arc<Firmware>,
         spec: &'static ChipSpec, pair_id: u32, initial_slots: usize,
-        managers: &mut Option<ClassicRenderManagers>,
+        managers: &mut Option<KBox<ClassicRenderManagers>>,
     ) -> Result<KBox<ClassicRenderPool>> {
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
 
         let is_g15_abi = spec.is_classic_g15();
         let param_id = pair_id;
         let uma_seeds = spec.classic_render_seeds();
-        let ranges = classic_render_client_ranges(uma_seeds);
-        let pool_bytes = usize::try_from(ranges[1].1)?;
-        let state_bytes = usize::try_from(ranges[2].1)?;
 
         let (ct_meta_cap, charge) = ddev.registration_data_with(|reg| {
             let cap = if is_g15_abi {
@@ -3866,16 +4065,6 @@ impl Vm {
         });
 
         let dev = bound_dev.as_raw();
-        let pb_heap = PinnedPages::new(dev, PB_HEAP_BYTES)?;
-        let ct = if ct_meta_cap > 0 {
-            Some(PinnedPages::new(dev, CLASSIC_CT_BYTES)?)
-        } else {
-            None
-        };
-        let uma_pool = PinnedPages::new(dev, pool_bytes)?;
-        let uma_state = PinnedPages::new(dev, state_bytes)?;
-        let uma_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
-
         let mut slots: KVec<ClassicRenderPassSlot> =
             KVec::with_capacity(CLASSIC_RENDER_SLOTS, GFP_KERNEL)?;
         let initial = initial_slots.clamp(CLASSIC_RENDER_INITIAL_SLOTS, CLASSIC_RENDER_SLOTS);
@@ -3884,45 +4073,10 @@ impl Vm {
         for sl in init_slots {
             let _ = slots.push_within_capacity(sl);
         }
-
-        let pool = KBox::<ClassicRenderPool>::new_uninit(GFP_KERNEL)?;
-        let ClassicRenderManagers {
-            uma_aux_fw, uma_desc_fw, uma_submitted_fw, pb_pages_fw, pb_blocks_fw, pb_ring_fw,
-            pb_counter_fw, pb_mgr_fw,
-        } = match managers.take() {
-            Some(kept) => kept,
-            None => ClassicRenderManagers::new(fw)?,
-        };
+        let pool = Self::alloc_classic_render_pool_box(
+            dev, fw, param_id, uma_seeds, is_g15_abi, ct_meta_cap, slots, charge, managers,
+        )?;
         fw.sync_and_tlbi_fw();
-
-        let pool = pool.write(ClassicRenderPool {
-            fw: fw.clone(),
-            pb_heap,
-            uma_pool,
-            uma_state,
-            uma_list,
-            uma_aux_fw,
-            uma_desc_fw,
-            uma_submitted_fw,
-            pb_pages_fw,
-            pb_blocks_fw,
-            pb_ring_fw,
-            pb_counter_fw,
-            pb_mgr_fw,
-            parameter_id: param_id,
-            uma_seeds,
-            is_g15_abi,
-            uma_submitted: AtomicU64::new(0),
-            last_reset_gen: AtomicU64::new(fw.reset_generation()),
-            scrubbed_rgen: AtomicU64::new(fw.reset_generation()),
-            last_vm_id: AtomicU32::new(0),
-            owner_vm_uid: AtomicU64::new(0),
-            ct,
-            ct_meta_cap,
-            ct_meta_dirty: [const { AtomicU64::new(0) }; CLASSIC_RENDER_SLOTS],
-            slots,
-            _charge: charge,
-        });
         if let Err(e) = Self::init_classic_render_allocators(&pool) {
             *managers = Some(ClassicRenderPool::trim(pool));
             return Err(e);
@@ -3964,6 +4118,24 @@ impl Vm {
     /// Map non-contiguous DMA pages into this VM's user TTB0 aperture (FW+GPU RW, non-global).
     pub(crate) fn map_internal_fw_user_pages(&self, gva: u64, pages: &[u64]) -> Result {
         self.map_internal_pages_with_prot(gva, pages, PTE_GPU_FW_USER_RW)
+    }
+
+    /// Lazily allocate and map a private per-VM Tier 3 compute preemption buffer
+    /// (covering all `COMP_QUEUES` hardware compute queues) outside the global submit
+    /// lock, eliminating cross-VM compute serialization and preemption-buffer scrubbing.
+    pub(crate) fn ensure_tier3_comp_preempt(&self, gva: u64, size: usize) -> Result {
+        if self.tier3_comp_preempt_mapped.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut slot = self.tier3_comp_preempt.lock();
+        if self.tier3_comp_preempt_mapped.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mem = PinnedPages::new(self.raw_dev, size)?;
+        self.map_internal_cached_pages(gva, mem.pages())?;
+        *slot = Some((gva, mem));
+        self.tier3_comp_preempt_mapped.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// Unmap internal driver VA ranges from this VM with one coalesced ASID TLBI
@@ -4136,6 +4308,7 @@ impl Vm {
 
     /// Resolve backing GEM object byte spans covered by a render's attachment VA intervals so
     /// same-VM aliases mapped at disjoint VAs still order (drm/asahi #5645).
+    #[inline(never)]
     pub(crate) fn attachment_objects(&self, ranges: &[(u64, u64)]) -> ObjectSpans {
         let mut out = ObjectSpans::empty();
         if ranges.is_empty() { return out; }
@@ -4223,6 +4396,11 @@ impl PinnedDrop for Vm {
                 let _ = KBox::into_raw(pipe);
             }
         }
+        let tier3_preempt = self.tier3_comp_preempt.lock().take();
+        if let Some((gva, mem)) = tier3_preempt {
+            self.unmap_internal_ranges(&[(gva, mem.size() as u64)]);
+            drop(mem);
+        }
         let classic_comp = self.classic_compute_state.lock().take();
         if let Some(_comp) = classic_comp {
             self.unmap_internal_ranges(&classic_compute_client_ranges(
@@ -4267,5 +4445,317 @@ impl PinnedDrop for Vm {
         // SAFETY: the ASID no longer points at the page tables and nothing else uses them.
         unsafe { ManuallyDrop::drop(&mut self.inner.lock().pt) };
         self.uat.note_vm_dropped();
+    }
+}
+
+#[kernel::macros::kunit_tests(aurora_vm_bind_batch)]
+mod tests {
+    use super::{
+        coalesce_va_ranges, reclaim_bind_batch_pt, tlbi_bind_batch, MAX_COALESCED_TLBI_RANGES,
+    };
+    use crate::chip::PAGE_SIZE;
+    use crate::uat::{
+        encode_user_pte, PgTable, Uat, CONST_SCRATCH, CONST_ZERO, L1_SHIFT, L2_SHIFT,
+        PTE_ADDR_MASK,
+    };
+    use core::sync::atomic::Ordering;
+    use kernel::prelude::*;
+    use kernel::uapi;
+
+    const PG: u64 = PAGE_SIZE as u64;
+    const VM_RO: u32 = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ;
+    const VM_RW: u32 = VM_RO | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
+
+    fn make_op(op: u32, va: u64, size: u64) -> uapi::drm_aurora_vm_bind_op {
+        uapi::drm_aurora_vm_bind_op {
+            op,
+            prot: VM_RW,
+            va,
+            size,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_coalesce_va_ranges() {
+        let mut out = [(0u64, 0u64); MAX_COALESCED_TLBI_RANGES];
+
+        /* Empty and all-zero-size inputs produce zero spans. */
+        assert_eq!(coalesce_va_ranges([], &mut out), 0);
+        assert_eq!(
+            coalesce_va_ranges([(0x10_0000_0000, 0), (0x20_0000_0000, 0)], &mut out),
+            0
+        );
+
+        /* Single range. */
+        assert_eq!(coalesce_va_ranges([(0x1_0000_0000, 2 * PG)], &mut out), 1);
+        assert_eq!(out[0], (0x1_0000_0000, 0x1_0000_0000 + 2 * PG));
+
+        /* 16 adjacent pages coalesce into 1 span. */
+        let base = 0x10_0000_0000u64;
+        let adj: [(u64, u64); 16] = core::array::from_fn(|i| (base + (i as u64) * PG, PG));
+        assert_eq!(coalesce_va_ranges(adj, &mut out), 1);
+        assert_eq!(out[0], (base, base + 16 * PG));
+
+        /* Unsorted / reverse adjacent ranges coalesce into 1 span. */
+        let rev: [(u64, u64); 16] =
+            core::array::from_fn(|i| (base + ((15 - i) as u64) * PG, PG));
+        assert_eq!(coalesce_va_ranges(rev, &mut out), 1);
+        assert_eq!(out[0], (base, base + 16 * PG));
+
+        /* Overlapping ranges merge into one span. */
+        let ov = [
+            (base + 2 * PG, 3 * PG),
+            (base, 3 * PG),
+            (base + 4 * PG, 2 * PG),
+        ];
+        assert_eq!(coalesce_va_ranges(ov, &mut out), 1);
+        assert_eq!(out[0], (base, base + 6 * PG));
+
+        /* Nested / contained ranges (outer first, shorter-first same start, longer-first same start). */
+        let nested = [
+            (base, 8 * PG),
+            (base + 2 * PG, 2 * PG),
+            (base, 3 * PG),
+            (base, 10 * PG),
+            (base, PG),
+        ];
+        assert_eq!(coalesce_va_ranges(nested, &mut out), 1);
+        assert_eq!(out[0], (base, base + 10 * PG));
+
+        /* Duplicate ranges collapse to 1 span. */
+        let dups = [(base, 4 * PG), (base, 4 * PG), (base, 4 * PG)];
+        assert_eq!(coalesce_va_ranges(dups, &mut out), 1);
+        assert_eq!(out[0], (base, base + 4 * PG));
+
+        /* Disjoint ranges stay separate and sorted; zero-size entries are skipped. */
+        let disjoint = [
+            (base + 10 * PG, PG),
+            (base + 5 * PG, 0),
+            (base, 2 * PG),
+            (base + 4 * PG, PG),
+            (base + 5 * PG, PG),
+        ];
+        assert_eq!(coalesce_va_ranges(disjoint, &mut out), 3);
+        assert_eq!(
+            &out[..3],
+            &[
+                (base, base + 2 * PG),
+                (base + 4 * PG, base + 6 * PG),
+                (base + 10 * PG, base + 11 * PG),
+            ]
+        );
+
+        /* u64::MAX saturating boundary: saturating intervals merge cleanly; (u64::MAX, >0) is skipped. */
+        let sat = [
+            (u64::MAX, PG),
+            (u64::MAX - PG, 2 * PG),
+            (u64::MAX - 2 * PG, PG),
+        ];
+        assert_eq!(coalesce_va_ranges(sat, &mut out), 1);
+        assert_eq!(out[0], (u64::MAX - 2 * PG, u64::MAX));
+        assert_eq!(coalesce_va_ranges([(u64::MAX, PG)], &mut out), 0);
+    }
+
+    #[test]
+    fn test_bind_batch_tlbi_coalescing() -> Result {
+        let spec = crate::chip::lookup_by_id(0x6041).ok_or(ENODEV)?;
+        let uat = Uat::new(core::ptr::null_mut(), spec)?;
+        let base = 0x10_0000_0000u64;
+
+        /* 16 adjacent sparse-bind ops coalesce into a single range TLBI. */
+        let adj_ops: [(uapi::drm_aurora_vm_bind_op, Option<kernel::sync::aref::ARef<crate::gem::AuroraBo>>); 16] =
+            core::array::from_fn(|i| {
+                (
+                    make_op(
+                        uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO,
+                        base + (i as u64) * PG,
+                        PG,
+                    ),
+                    None,
+                )
+            });
+        let before = uat.tlbi_count.load(Ordering::Relaxed);
+        tlbi_bind_batch(&uat, 2, &adj_ops, 16, false);
+        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - before, 1);
+
+        /* Two disjoint runs of 8 adjacent ops issue exactly 2 range TLBIs. */
+        let split_ops: [(uapi::drm_aurora_vm_bind_op, Option<kernel::sync::aref::ARef<crate::gem::AuroraBo>>); 16] =
+            core::array::from_fn(|i| {
+                let va = if i < 8 {
+                    base + (i as u64) * PG
+                } else {
+                    base + 64 * PG + ((i - 8) as u64) * PG
+                };
+                (
+                    make_op(
+                        uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO,
+                        va,
+                        PG,
+                    ),
+                    None,
+                )
+            });
+        let before = uat.tlbi_count.load(Ordering::Relaxed);
+        tlbi_bind_batch(&uat, 2, &split_ops, 16, false);
+        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - before, 2);
+
+        /* Unbound VM (asid == 0) skips TLBI completely. */
+        let before = uat.tlbi_count.load(Ordering::Relaxed);
+        tlbi_bind_batch(&uat, 0, &split_ops, 16, false);
+        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - before, 0);
+
+        /* Reclaimed L2, >2048 pages, or >16 ops each issue one ASID TLBI. */
+        let before = uat.tlbi_count.load(Ordering::Relaxed);
+        tlbi_bind_batch(&uat, 2, &split_ops, 16, true);
+        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - before, 1);
+
+        let before = uat.tlbi_count.load(Ordering::Relaxed);
+        tlbi_bind_batch(&uat, 2, &split_ops, 2049, false);
+        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - before, 1);
+
+        let many_ops: [(uapi::drm_aurora_vm_bind_op, Option<kernel::sync::aref::ARef<crate::gem::AuroraBo>>); 17] =
+            core::array::from_fn(|i| {
+                (
+                    make_op(
+                        uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO,
+                        base + (i as u64) * 2 * PG,
+                        PG,
+                    ),
+                    None,
+                )
+            });
+        let before = uat.tlbi_count.load(Ordering::Relaxed);
+        tlbi_bind_batch(&uat, 2, &many_ops, 17, false);
+        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - before, 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_bind_batch_reclaim_policy() -> Result {
+        const SLOT: u64 = 1 << L2_SHIFT;
+        const L1_SPAN: u64 = 1 << L1_SHIFT;
+        let p = core::ptr::null_mut();
+
+        let mut pt = PgTable::new_user(p)?;
+        let base_pages = pt.pt_pages;
+
+        let va_a = L1_SPAN;
+        let va_b = L1_SPAN + SLOT;
+        let va_c = 2 * L1_SPAN;
+        let va_z = 3 * L1_SPAN;
+        let va_s = 3 * L1_SPAN + SLOT;
+
+        let zero_pte = encode_user_pte(0x4000_0000, VM_RO);
+        let scratch_pte = encode_user_pte(0x4000_4000, VM_RW);
+
+        /* 1. Successful pure-MAP batch (MAP, MAP_SINGLE_PAGE, MAP_ZERO, MAP_SCRATCH): no reclaim. */
+        pt.prepare(va_a, 2 * PG)?;
+        pt.prepare(va_b, PG)?;
+        pt.prepare(va_c, PG)?;
+        pt.prepare_const(va_z, PG, CONST_ZERO, zero_pte)?;
+        pt.prepare_const(va_s, SLOT, CONST_SCRATCH, scratch_pte)?;
+        pt.write_user(va_a, 2 * PG, VM_RW, |i| 0x5000_0000 + (i as u64) * PG);
+        pt.write_user(va_b, PG, VM_RW, |_| 0x5001_0000);
+        pt.write_user(va_c, PG, VM_RW, |_| 0x5002_0000);
+        pt.write_const(va_z, PG, CONST_ZERO);
+        pt.write_const(va_s, SLOT, CONST_SCRATCH);
+
+        let map_ops = [
+            (
+                make_op(uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP, va_a, 2 * PG),
+                None,
+            ),
+            (
+                make_op(
+                    uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE,
+                    va_b,
+                    PG,
+                ),
+                None,
+            ),
+            (
+                make_op(uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP, va_c, PG),
+                None,
+            ),
+            (
+                make_op(
+                    uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO,
+                    va_z,
+                    PG,
+                ),
+                None,
+            ),
+            (
+                make_op(
+                    uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SCRATCH,
+                    va_s,
+                    SLOT,
+                ),
+                None,
+            ),
+        ];
+        assert!(!reclaim_bind_batch_pt(&mut pt, &map_ops, false));
+        assert!(pt.take_freed_pt().is_empty());
+        assert_eq!(pt.lookup(va_a) & PTE_ADDR_MASK, 0x5000_0000);
+        assert_eq!(pt.lookup(va_b) & PTE_ADDR_MASK, 0x5001_0000);
+        assert_eq!(pt.lookup(va_c) & PTE_ADDR_MASK, 0x5002_0000);
+
+        /* 2. Mixed UNMAP + MAP batch: reclaims emptied L3 (va_a) while keeping L2[1] for va_b,
+         *    and reclaims both L3 and L2[2] for va_c. */
+        assert_eq!(pt.clear_range(va_a, 2 * PG), 2);
+        assert_eq!(pt.clear_range(va_b, PG), 1);
+        pt.write_user(va_b, PG, VM_RW, |_| 0x6000_0000);
+        assert_eq!(pt.clear_range(va_c, PG), 1);
+
+        let mixed_ops = [
+            (
+                make_op(uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP, va_a, 2 * PG),
+                None,
+            ),
+            (
+                make_op(uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP, va_b, PG),
+                None,
+            ),
+            (
+                make_op(uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP, va_c, PG),
+                None,
+            ),
+        ];
+        assert!(reclaim_bind_batch_pt(&mut pt, &mixed_ops, false));
+        let freed = pt.take_freed_pt();
+        assert_eq!(freed.len(), 3);
+        assert_eq!(pt.l3_dma_of(va_a), 0);
+        assert_ne!(pt.l2_dma(1), 0);
+        assert_eq!(pt.lookup(va_b) & PTE_ADDR_MASK, 0x6000_0000);
+        assert_eq!(pt.l2_dma(2), 0);
+        PgTable::free_pt_pages(p, freed);
+
+        /* Clean up remaining mappings before rollback check. */
+        assert_eq!(pt.unmap_range(va_b, PG), 1);
+        assert_eq!(pt.unmap_range(va_z, PG), 1);
+        assert_eq!(pt.unmap_range(va_s, SLOT), 2048);
+        PgTable::free_pt_pages(p, pt.take_freed_pt());
+        /* Only L1 + the two shared constant L3 tables remain. */
+        let clean_pages = pt.pt_pages;
+        assert_eq!(clean_pages, base_pages + 2);
+
+        /* 3. Rollback on apply_batch error: prepared tables for MAP-only ops are reclaimed. */
+        let va_err = 4 * L1_SPAN;
+        pt.prepare(va_err, 2 * PG)?;
+        assert_eq!(pt.pt_pages, clean_pages + 2);
+        let err_ops = [(
+            make_op(uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP, va_err, 2 * PG),
+            None,
+        )];
+        assert!(reclaim_bind_batch_pt(&mut pt, &err_ops, true));
+        let freed = pt.take_freed_pt();
+        assert_eq!(freed.len(), 2);
+        assert_eq!(pt.pt_pages, clean_pages);
+        assert_eq!(pt.l2_dma(4), 0);
+        PgTable::free_pt_pages(p, freed);
+
+        Ok(())
     }
 }

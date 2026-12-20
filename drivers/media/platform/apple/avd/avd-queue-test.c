@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 #include <kunit/device.h>
 #include <kunit/test.h>
+#include <linux/completion.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-resv.h>
+#include <linux/kthread.h>
 #include <linux/unaligned.h>
 
 #include "avd.h"
@@ -344,6 +348,303 @@ static void avd_open_reset_clears_compat_ctx(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, avd_test_compat_submits, 0U);
 }
 
+static struct sg_table *avd_test_dmabuf_map(struct dma_buf_attachment *attach,
+					    enum dma_data_direction dir)
+{
+	return ERR_PTR(-EOPNOTSUPP);
+}
+
+static void avd_test_dmabuf_unmap(struct dma_buf_attachment *attach,
+				  struct sg_table *sgt,
+				  enum dma_data_direction dir)
+{
+}
+
+static void avd_test_dmabuf_release(struct dma_buf *dmabuf)
+{
+}
+
+static const struct dma_buf_ops avd_test_dmabuf_ops = {
+	.map_dma_buf = avd_test_dmabuf_map,
+	.unmap_dma_buf = avd_test_dmabuf_unmap,
+	.release = avd_test_dmabuf_release,
+};
+
+static struct dma_buf *avd_test_export_dmabuf(struct kunit *test,
+					      struct dma_resv *resv)
+{
+	DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
+
+	exp_info.ops = &avd_test_dmabuf_ops;
+	exp_info.size = PAGE_SIZE;
+	exp_info.flags = O_CLOEXEC;
+	exp_info.resv = resv;
+	exp_info.priv = test;
+	return dma_buf_export(&exp_info);
+}
+
+static void avd_preparing_state_invariants(struct kunit *test)
+{
+	struct avd_frame *pool;
+	struct avd_ctx *a = (void *)test;
+	struct avd_ctx *b = (void *)&pool;
+
+	pool = kunit_kcalloc(test, AVD_MAX_FRAMES, sizeof(*pool), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pool);
+	pool[1].idx = 1;
+	pool[2].idx = 2;
+
+	KUNIT_ASSERT_EQ(test, avd_slot_reserve(&pool[0], a, 1), 0);
+	KUNIT_ASSERT_EQ(test, avd_slot_reserve(&pool[1], a, 2), 0);
+	KUNIT_ASSERT_EQ(test, avd_slot_reserve(&pool[2], b, 3), 0);
+
+	pool[0].state = AVD_FRAME_PREPARING;
+	pool[0].deadline = 0;
+
+	/* PREPARING blocks same-ctx submit/retire order and runtime suspend. */
+	KUNIT_EXPECT_FALSE(test, avd_slot_submit_first(pool, &pool[1]));
+	KUNIT_EXPECT_TRUE(test, avd_slot_submit_first(pool, &pool[2]));
+	KUNIT_EXPECT_FALSE(test, avd_slot_first(pool, &pool[1]));
+	KUNIT_EXPECT_TRUE(test, avd_slot_first(pool, &pool[2]));
+	KUNIT_EXPECT_FALSE(test, avd_slot_expired(&pool[0], 10));
+	KUNIT_EXPECT_FALSE(test, avd_slot_complete(&pool[0], pool[0].tag, 0));
+	KUNIT_EXPECT_FALSE(test, avd_pm_can_suspend(pool, 0));
+
+	pool[1].state = AVD_FRAME_FREE;
+	pool[2].state = AVD_FRAME_FREE;
+	KUNIT_EXPECT_FALSE(test, avd_pm_can_suspend(pool, 0));
+	pool[0].state = AVD_FRAME_FREE;
+	KUNIT_EXPECT_TRUE(test, avd_pm_can_suspend(pool, 0));
+}
+
+static void avd_dst_fence_multiplane_and_dedup(struct kunit *test)
+{
+	struct device *dev;
+	struct dma_resv shared_resv;
+	struct dma_buf *dbuf0, *dbuf1, *shared0, *shared1;
+	struct dma_buf *collected[VIDEO_MAX_PLANES];
+	struct vb2_v4l2_buffer *dst;
+	struct avd_frame f = {};
+	struct dma_fence *fence;
+	u64 fence_ctx = dma_fence_context_alloc(1);
+	unsigned int n, i;
+
+	dev = kunit_device_register(test, "avd-dst-fence");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dst = kunit_kzalloc(test, sizeof(*dst), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+
+	dma_resv_init(&shared_resv);
+	dbuf0 = avd_test_export_dmabuf(test, NULL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dbuf0);
+	dbuf1 = avd_test_export_dmabuf(test, NULL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dbuf1);
+	shared0 = avd_test_export_dmabuf(test, &shared_resv);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, shared0);
+	shared1 = avd_test_export_dmabuf(test, &shared_resv);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, shared1);
+
+	/* Distinct dmabufs sharing one dma_resv must deduplicate by resv. */
+	f.dst = dst;
+	dst->vb2_buf.num_planes = 2;
+	dst->vb2_buf.planes[0].dbuf = shared0;
+	dst->vb2_buf.planes[1].dbuf = shared1;
+	n = avd_frame_collect_dst_dbufs(&f, collected);
+	KUNIT_ASSERT_EQ(test, n, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, collected[0], shared0);
+
+	fence = avd_create_dst_fence(dev, collected, n, fence_ctx, 1);
+	for (i = 0; i < n; i++)
+		dma_buf_put(collected[i]);
+	KUNIT_ASSERT_NOT_NULL(test, fence);
+	dma_fence_get(fence);
+	f.dst_fence = fence;
+
+	KUNIT_EXPECT_FALSE(test, dma_resv_test_signaled(&shared_resv,
+							DMA_RESV_USAGE_WRITE));
+	avd_frame_signal_dst_fence(&f, -ETIMEDOUT);
+	KUNIT_EXPECT_NULL(test, f.dst_fence);
+	KUNIT_EXPECT_TRUE(test, dma_fence_is_signaled(fence));
+	KUNIT_EXPECT_EQ(test, fence->error, -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, dma_resv_test_signaled(&shared_resv,
+						       DMA_RESV_USAGE_WRITE));
+	dma_fence_put(fence);
+
+	/* Two independent planes receive the same write fence atomically. */
+	dst->vb2_buf.planes[0].dbuf = dbuf0;
+	dst->vb2_buf.planes[1].dbuf = dbuf1;
+	n = avd_frame_collect_dst_dbufs(&f, collected);
+	KUNIT_ASSERT_EQ(test, n, 2U);
+
+	fence = avd_create_dst_fence(dev, collected, n, fence_ctx, 2);
+	for (i = 0; i < n; i++)
+		dma_buf_put(collected[i]);
+	KUNIT_ASSERT_NOT_NULL(test, fence);
+	f.dst_fence = fence;
+
+	KUNIT_EXPECT_FALSE(test, dma_resv_test_signaled(dbuf0->resv,
+							DMA_RESV_USAGE_WRITE));
+	KUNIT_EXPECT_FALSE(test, dma_resv_test_signaled(dbuf1->resv,
+							DMA_RESV_USAGE_WRITE));
+	avd_frame_signal_dst_fence(&f, 0);
+	KUNIT_EXPECT_NULL(test, f.dst_fence);
+	KUNIT_EXPECT_TRUE(test, dma_resv_test_signaled(dbuf0->resv,
+						       DMA_RESV_USAGE_WRITE));
+	KUNIT_EXPECT_TRUE(test, dma_resv_test_signaled(dbuf1->resv,
+						       DMA_RESV_USAGE_WRITE));
+
+	dma_buf_put(shared1);
+	dma_buf_put(shared0);
+	dma_buf_put(dbuf1);
+	dma_buf_put(dbuf0);
+	dma_resv_fini(&shared_resv);
+}
+
+struct avd_test_ww_worker {
+	struct device *dev;
+	struct dma_buf *dbufs[2];
+	u64 fence_ctx;
+	struct completion start;
+	struct completion done;
+	bool failed;
+};
+
+static int avd_test_ww_thread(void *data)
+{
+	struct avd_test_ww_worker *w = data;
+	unsigned int i;
+
+	wait_for_completion(&w->start);
+	for (i = 0; i < 32; i++) {
+		struct avd_frame f = {};
+
+		f.dst_fence = avd_create_dst_fence(w->dev, w->dbufs, 2,
+						   w->fence_ctx, i + 1);
+		if (!f.dst_fence) {
+			w->failed = true;
+			break;
+		}
+		avd_frame_signal_dst_fence(&f, 0);
+	}
+	complete(&w->done);
+	return 0;
+}
+
+struct avd_test_importer_worker {
+	struct dma_buf *dbuf;
+	struct dma_fence *fence;
+	struct completion locked;
+	struct completion done;
+	long wait_ret;
+};
+
+static int avd_test_importer_thread(void *data)
+{
+	struct avd_test_importer_worker *w = data;
+
+	dma_resv_lock(w->dbuf->resv, NULL);
+	complete(&w->locked);
+	w->wait_ret = dma_fence_wait_timeout(w->fence, false,
+					     msecs_to_jiffies(2000));
+	dma_resv_unlock(w->dbuf->resv);
+	complete(&w->done);
+	return 0;
+}
+
+static void avd_dst_fence_ww_contention_and_lock_order(struct kunit *test)
+{
+	struct device *dev;
+	struct dma_buf *dbuf0, *dbuf1;
+	struct avd_test_ww_worker ww;
+	struct avd_test_importer_worker imp;
+	struct mutex queue_mutex; /* models avd->queue_mutex */
+	struct task_struct *t;
+	struct avd_frame f = {};
+	struct dma_buf *order[2];
+	u64 ctx_a = dma_fence_context_alloc(1);
+	u64 ctx_b = dma_fence_context_alloc(1);
+	unsigned int i;
+
+	dev = kunit_device_register(test, "avd-dst-fence-ww");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dbuf0 = avd_test_export_dmabuf(test, NULL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dbuf0);
+	dbuf1 = avd_test_export_dmabuf(test, NULL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dbuf1);
+
+	/* Opposite-order multi-plane locking must resolve -EDEADLK cleanly. */
+	ww.dev = dev;
+	ww.dbufs[0] = dbuf1;
+	ww.dbufs[1] = dbuf0;
+	ww.fence_ctx = ctx_b;
+	ww.failed = false;
+	init_completion(&ww.start);
+	init_completion(&ww.done);
+
+	t = kthread_run(avd_test_ww_thread, &ww, "avd-ww-test");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(t));
+
+	order[0] = dbuf0;
+	order[1] = dbuf1;
+	complete(&ww.start);
+	for (i = 0; i < 32; i++) {
+		struct avd_frame local = {};
+
+		local.dst_fence = avd_create_dst_fence(dev, order, 2,
+						       ctx_a, i + 1);
+		KUNIT_ASSERT_NOT_NULL(test, local.dst_fence);
+		avd_frame_signal_dst_fence(&local, 0);
+	}
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ww.done,
+							  msecs_to_jiffies(5000)),
+			0UL);
+	KUNIT_EXPECT_FALSE(test, ww.failed);
+
+	/*
+	 * Verify lock order under PROVE_LOCKING: an importer may wait on
+	 * dst_fence under dma_resv_lock while avd_retire() signals dst_fence
+	 * under queue_mutex, and the next frame attaches outside queue_mutex.
+	 */
+	mutex_init(&queue_mutex);
+	f.dst_fence = avd_create_dst_fence(dev, &dbuf0, 1, ctx_a, 100);
+	KUNIT_ASSERT_NOT_NULL(test, f.dst_fence);
+
+	imp.dbuf = dbuf0;
+	imp.fence = dma_fence_get(f.dst_fence);
+	imp.wait_ret = 0;
+	init_completion(&imp.locked);
+	init_completion(&imp.done);
+
+	t = kthread_run(avd_test_importer_thread, &imp, "avd-imp-test");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(t));
+
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&imp.locked,
+							  msecs_to_jiffies(2000)),
+			0UL);
+
+	mutex_lock(&queue_mutex);
+	avd_frame_signal_dst_fence(&f, 0);
+	mutex_unlock(&queue_mutex);
+
+	/* Attaching the next frame outside queue_mutex cannot invert locks. */
+	f.dst_fence = avd_create_dst_fence(dev, &dbuf0, 1, ctx_a, 101);
+	KUNIT_ASSERT_NOT_NULL(test, f.dst_fence);
+
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&imp.done,
+							  msecs_to_jiffies(2000)),
+			0UL);
+	KUNIT_EXPECT_GT(test, imp.wait_ret, 0L);
+
+	mutex_lock(&queue_mutex);
+	avd_frame_signal_dst_fence(&f, 0);
+	mutex_unlock(&queue_mutex);
+	dma_fence_put(imp.fence);
+	mutex_destroy(&queue_mutex);
+
+	dma_buf_put(dbuf1);
+	dma_buf_put(dbuf0);
+}
+
 static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_slots_and_tags),
 	KUNIT_CASE(avd_retirement_order),
@@ -355,6 +656,9 @@ static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_open_submit_needs_fifo),
 	KUNIT_CASE(avd_open_drain_clears_compat_ctx),
 	KUNIT_CASE(avd_open_reset_clears_compat_ctx),
+	KUNIT_CASE(avd_preparing_state_invariants),
+	KUNIT_CASE(avd_dst_fence_multiplane_and_dedup),
+	KUNIT_CASE(avd_dst_fence_ww_contention_and_lock_order),
 	{}
 };
 

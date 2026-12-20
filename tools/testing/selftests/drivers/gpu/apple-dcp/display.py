@@ -1664,6 +1664,11 @@ typedef uint64_t u64;
 #define HDMI_EOTF_SMPTE_ST2084 2
 #define EPIC_SUBTYPE_STD_SERVICE 0xc0
 #define READ_ONCE(x) (x)
+#define guard(kind) (void)
+#define DCP_HOTPLUG_VBLANK 1
+#define DCP_HOTPLUG_NOTIFY 2
+#define schedule_work(...) ((void)0)
+#define dcp_queue_hotplug(...) ((void)0)
 #define scoped_guard(kind, lock) for (bool held = true; held; held = false)
 #define lockdep_assert_held(lock) ((void)0)
 #define dev_warn_ratelimited(...) ((void)0)
@@ -1678,18 +1683,20 @@ struct drm_connector_state {
 };
 struct apple_dcp {
     bool output_pq, output_hdr, crashed;
+    void *connector;
     struct {
         struct apple_epic_service *service;
         u64 generation;
-        u8 sent[DCP_HDR_DATA_SIZE];
-        bool sent_valid, infoframe;
+        int lock;
+        u8 sent[DCP_HDR_DATA_SIZE], rejected[DCP_HDR_DATA_SIZE];
+        bool sent_valid, rejected_valid, stop_rejected, infoframe;
     } hdr;
 };
 #define to_apple_crtc(crtc) (crtc)
 #define dcp_hdr_metadata_live(pdev) true
 static const struct drm_connector_state *test_connector;
 static int transport_result;
-static u32 dcp_status;
+static u32 dcp_status, afk_status;
 static size_t reply_length;
 static unsigned int sends, v2_sends, legacy_sends, stop_sends;
 static bool reset_during_send;
@@ -1711,7 +1718,12 @@ static void afk_service_put(struct apple_epic_service *service)
     assert(service->refs == 1);
     service->refs--;
 }
-""" + block(iomfb, 'static void dcp_hdr_reset_locked(') + r"""
+""" + ''.join(block(iomfb, fn) for fn in (
+        'static void dcp_hdr_invalidate_locked(',
+        'void dcp_hdr_metadata_replay(',
+        'static void dcp_hdr_reset_locked(',
+        'void dcp_hdr_metadata_forget(',
+        'void dcp_handle_hotplug_actions(')) + r"""
 static int mock_hdr_command(struct apple_epic_service *service, u8 type,
     const void *msg, size_t msg_len, void *reply, size_t capacity, u32 *retcode, size_t *received)
 {
@@ -1730,7 +1742,7 @@ static int mock_hdr_command(struct apple_epic_service *service, u8 type,
         dcp_hdr_reset_locked(&test_dcp);
     if (transport_result)
         return transport_result;
-    *retcode = 0;
+    *retcode = afk_status;
     *received = reply_length;
     if (selector == DCP_HDR_SELECTOR_SET_STATIC)
         put_unaligned_le32(dcp_status, (u8 *)reply + DCP_HDR_MSG_STATUS);
@@ -1789,11 +1801,13 @@ static void test_metadata_cache(struct hdr_output_metadata hdr)
     dcp_status = 1;
     dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
     dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
-    assert(sends == 5 && test_dcp.hdr.sent_valid && !test_dcp.hdr.infoframe);
+    assert(sends == 5 && !test_dcp.hdr.sent_valid && !test_dcp.hdr.infoframe);
+    assert(test_dcp.hdr.rejected_valid);
     hdr.hdmi_metadata_type1.max_cll--;
     dcp_status = 0;
     dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
     assert(sends == 6 && test_dcp.hdr.infoframe && !service.refs);
+    assert(test_dcp.hdr.sent_valid && !test_dcp.hdr.rejected_valid);
     hdr.hdmi_metadata_type1.max_cll++;
     transport_result = -ETIMEDOUT;
     dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
@@ -1809,8 +1823,80 @@ static void test_metadata_cache(struct hdr_output_metadata hdr)
     dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
     assert(sends == 9 && v2_sends == 1 && test_dcp.hdr.sent_valid && test_dcp.hdr.infoframe);
     reply_length = DCP_HDR_STOP_SIZE;
-    dcp_hdr_infoframe_stop(&test_dcp);
+    dcp_hdr_infoframe_stop(&test_dcp, true);
     assert(stop_sends == 1 && v2_sends == 2 && !test_dcp.hdr.infoframe && !service.refs);
+    assert(!test_dcp.hdr.sent_valid && !test_dcp.hdr.rejected_valid);
+
+    /* Neither a stale rejection nor an explicit clear should suppress a retry. */
+    dcp_status = 1;
+    reply_length = DCP_HDR_MSG_SIZE;
+    reset_during_send = true;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(!test_dcp.hdr.rejected_valid);
+    reset_during_send = false;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 11 && test_dcp.hdr.rejected_valid);
+    conn.hdr_output_metadata = NULL;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(stop_sends == 1 && !test_dcp.hdr.rejected_valid);
+    conn.hdr_output_metadata = &blob;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 12 && test_dcp.hdr.rejected_valid);
+
+    /* A new mode or wake retries the same bytes. A failed update keeps them. */
+    dcp_hdr_metadata_replay(&test_dcp);
+    dcp_status = 0;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 13 && test_dcp.hdr.sent_valid && !test_dcp.hdr.rejected_valid);
+    hdr.hdmi_metadata_type1.max_cll++;
+    afk_status = 1;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 14 && test_dcp.hdr.sent_valid && test_dcp.hdr.rejected_valid);
+    assert(get_unaligned_le16(test_dcp.hdr.sent + 20) == 999);
+    assert(get_unaligned_le16(test_dcp.hdr.rejected + 20) == 1000);
+
+    /* Returning to the applied value ends suppression without sending it. */
+    hdr.hdmi_metadata_type1.max_cll--;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 14 && !test_dcp.hdr.rejected_valid);
+    hdr.hdmi_metadata_type1.max_cll++;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 15 && test_dcp.hdr.rejected_valid);
+    dcp_handle_hotplug_actions(&test_dcp, DCP_HOTPLUG_NOTIFY);
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 16 && test_dcp.hdr.rejected_valid && !test_dcp.hdr.sent_valid);
+
+    /* The original InfoFrame still needs a stop after the rejected replay. */
+    afk_status = 0;
+    reply_length = DCP_HDR_STOP_SIZE;
+    conn.hdr_output_metadata = NULL;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(stop_sends == 2 && !test_dcp.hdr.infoframe && !test_dcp.hdr.rejected_valid);
+    conn.hdr_output_metadata = &blob;
+    reply_length = DCP_HDR_MSG_SIZE;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 17 && test_dcp.hdr.sent_valid);
+
+    /* Refused stops are also suppressed until a modeset or a new request. */
+    reply_length = DCP_HDR_STOP_SIZE;
+    dcp_status = 1;
+    hdr.hdmi_metadata_type1.eotf = HDMI_EOTF_TRADITIONAL_GAMMA_SDR;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(stop_sends == 3 && test_dcp.hdr.infoframe && test_dcp.hdr.stop_rejected);
+    dcp_status = 0;
+    dcp_hdr_infoframe_stop(&test_dcp, true);
+    assert(stop_sends == 4 && !test_dcp.hdr.infoframe && !test_dcp.hdr.stop_rejected);
+
+    hdr.hdmi_metadata_type1.eotf = HDMI_EOTF_SMPTE_ST2084;
+    reply_length = DCP_HDR_MSG_SIZE;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 18 && test_dcp.hdr.infoframe);
+    dcp_handle_hotplug_actions(&test_dcp, DCP_HOTPLUG_VBLANK | DCP_HOTPLUG_NOTIFY);
+    assert(!test_dcp.hdr.sent_valid && !test_dcp.hdr.infoframe && !service.refs);
+    puts("PASS: rejected updates, replay, hotplug and SDR restore");
     puts("PASS: retry transport and short replies, discard stale replies, deduplicate completed commands, AFKv2 0x15/0x14");
 }
 

@@ -10,6 +10,7 @@
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/types.h>
+#include <sound/soc.h>
 
 #include "cs42l42.h"
 
@@ -34,17 +35,24 @@ static int cs42l42_i2c_probe(struct i2c_client *i2c_client)
 	cs42l42->regmap = regmap;
 	cs42l42->irq = i2c_client->irq;
 
-	ret = cs42l42_common_probe(cs42l42, &cs42l42_soc_component, &cs42l42_dai);
+	ret = cs42l42_common_probe_hw(cs42l42);
 	if (ret)
 		return ret;
 
 	ret = cs42l42_init(cs42l42);
-	if (ret) {
-		cs42l42_common_remove(cs42l42);
-		return ret;
-	}
+	if (ret)
+		goto err_remove;
+
+	ret = snd_soc_register_component(dev, &cs42l42_soc_component,
+					 &cs42l42_dai, 1);
+	if (ret < 0)
+		goto err_remove;
 
 	return 0;
+
+err_remove:
+	cs42l42_common_remove(cs42l42);
+	return ret;
 }
 
 static void cs42l42_i2c_remove(struct i2c_client *i2c_client)

@@ -1819,6 +1819,8 @@ static const struct apple_isp_hw apple_isp_hw_t8142 = {
 	.scl1 = true,
 	.lpdp = true,
 	.meta_size = ISP_META_SIZE_T8140,
+	.meta_exposure = true,
+	.fps60 = true,
 
 	.fw_iova_mask = GENMASK_ULL(35, 0),
 	.mbox2_offset = 0x410,

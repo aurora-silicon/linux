@@ -737,7 +737,11 @@ pub(crate) mod t6031 {
         supports_render_scs: false,
         cross_engine_hold: true,
         render_beside_long_compute: true,
-        vm_compute_pipes: super::sizes::MAX_VM_COMPUTE_PIPES,
+        // Multi-cluster G15 26B123 shares T6030's compute pipe scheduler: while one VM has
+        // compute on two pipes at once, a pipe stops completing and the firmware recovers the
+        // GPU about half a second later (linux#5416). Keep each VM on one compute pipe as on
+        // T6030; compute of different VMs still runs side by side on their own pipes.
+        vm_compute_pipes: 1,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
         supports_few_primitives: false,
         max_mesh_workgroups: 0,

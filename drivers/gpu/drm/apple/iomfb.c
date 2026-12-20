@@ -3571,8 +3571,12 @@ static int dcp_retrain_active_crtc(struct apple_connector *connector,
 
 void dcp_handle_hotplug_actions(struct apple_dcp *dcp, unsigned int action)
 {
-	if (action & DCP_HOTPLUG_VBLANK)
+	if (action & DCP_HOTPLUG_VBLANK) {
+		dcp_hdr_metadata_forget(dcp);
 		schedule_work(&dcp->vblank_wq);
+	} else if (action & DCP_HOTPLUG_NOTIFY) {
+		dcp_hdr_metadata_replay(dcp);
+	}
 	if ((action & DCP_HOTPLUG_NOTIFY) && dcp->connector)
 		dcp_queue_hotplug(dcp->connector);
 }
@@ -5854,11 +5858,25 @@ static bool dcp_crtc_bt2020(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	return conn_state && conn_state->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB;
 }
 
-static void dcp_hdr_reset_locked(struct apple_dcp *dcp)
+static void dcp_hdr_invalidate_locked(struct apple_dcp *dcp)
 {
 	lockdep_assert_held(&dcp->hdr.lock);
 	dcp->hdr.generation++;
 	dcp->hdr.sent_valid = false;
+	dcp->hdr.rejected_valid = false;
+	dcp->hdr.stop_rejected = false;
+}
+
+/* A mode change or wake can retain the InfoFrame until an explicit stop. */
+void dcp_hdr_metadata_replay(struct apple_dcp *dcp)
+{
+	guard(spinlock_irqsave)(&dcp->hdr.lock);
+	dcp_hdr_invalidate_locked(dcp);
+}
+
+static void dcp_hdr_reset_locked(struct apple_dcp *dcp)
+{
+	dcp_hdr_invalidate_locked(dcp);
 	dcp->hdr.infoframe = false;
 }
 
@@ -5922,18 +5940,21 @@ static int dcp_hdr_send(struct apple_epic_service *service,
  * mode.  Setting the SDR colour mode alone would leave the sink an HDR
  * InfoFrame for an SDR signal.
  */
-static void dcp_hdr_infoframe_stop(struct apple_dcp *dcp)
+static void dcp_hdr_infoframe_stop(struct apple_dcp *dcp, bool modeset)
 {
 	struct apple_epic_service *service = NULL;
 	u8 msg[DCP_HDR_STOP_SIZE], reply[DCP_HDR_STOP_SIZE] = {};
 	size_t received = 0;
 	u64 generation;
 	u32 retcode = 0;
-	int ret;
+	int transport, ret;
 
 	if (READ_ONCE(dcp->crashed))
 		return;
 	scoped_guard(spinlock_irqsave, &dcp->hdr.lock) {
+		if (!modeset && dcp->hdr.stop_rejected)
+			return;
+		dcp_hdr_invalidate_locked(dcp);
 		generation = dcp->hdr.generation;
 		if (dcp->hdr.infoframe)
 			service = afk_service_get(dcp->hdr.service);
@@ -5942,16 +5963,21 @@ static void dcp_hdr_infoframe_stop(struct apple_dcp *dcp)
 		return;
 
 	dcp_hdr_stop_message(msg);
-	ret = dcp_hdr_send(service, msg, sizeof(msg), reply, sizeof(reply),
-			   &retcode, &received);
-	ret = dcp_hdr_stop_reply(ret, retcode, reply, received);
+	transport = dcp_hdr_send(service, msg, sizeof(msg), reply, sizeof(reply),
+				 &retcode, &received);
+	ret = dcp_hdr_stop_reply(transport, retcode, reply, received);
 	if (ret)
 		dev_warn(dcp->dev, "HDR InfoFrame not stopped: %d\n", ret);
 	else
 		dev_dbg(dcp->dev, "HDR InfoFrame stopped\n");
-	scoped_guard(spinlock_irqsave, &dcp->hdr.lock)
-		if (dcp->hdr.service == service && dcp->hdr.generation == generation)
-			dcp->hdr.infoframe = false;
+	scoped_guard(spinlock_irqsave, &dcp->hdr.lock) {
+		if (dcp->hdr.service == service && dcp->hdr.generation == generation) {
+			if (!ret)
+				dcp->hdr.infoframe = false;
+			else if (!transport && ret == -EIO)
+				dcp->hdr.stop_rejected = true;
+		}
+	}
 	afk_service_put(service);
 }
 
@@ -6882,6 +6908,7 @@ static void dcp_hdr_metadata_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 				  struct drm_atomic_commit *commit)
 {
 	const struct drm_connector_state *conn_state;
+	const struct hdr_output_metadata *hdr;
 	struct apple_epic_service *service;
 	u8 data[DCP_HDR_DATA_SIZE], msg[DCP_HDR_MSG_SIZE];
 	u8 reply[DCP_HDR_MSG_SIZE] = {};
@@ -6895,18 +6922,27 @@ static void dcp_hdr_metadata_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	    !dcp_hdr_metadata_live(to_apple_crtc(crtc)->dcp))
 		return;
 	conn_state = dcp_crtc_connector_state(dcp, crtc, commit);
-	if (!conn_state || !conn_state->hdr_output_metadata ||
-	    conn_state->hdr_output_metadata->length != sizeof(struct hdr_output_metadata))
+	if (!conn_state)
 		return;
-	if (((const struct hdr_output_metadata *)conn_state->hdr_output_metadata->data)
-		    ->hdmi_metadata_type1.eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR ||
-	    dcp_hdr_data(data, conn_state->hdr_output_metadata->data))
+	if (conn_state->hdr_output_metadata &&
+	    conn_state->hdr_output_metadata->length != sizeof(*hdr))
+		return;
+	hdr = conn_state->hdr_output_metadata ? conn_state->hdr_output_metadata->data : NULL;
+	if (!hdr || hdr->hdmi_metadata_type1.eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR) {
+		dcp_hdr_infoframe_stop(dcp, false);
+		return;
+	}
+	if (dcp_hdr_data(data, hdr))
 		return;
 
 	/* Most frames change nothing: compare before pinning the service. */
 	scoped_guard(spinlock_irqsave, &dcp->hdr.lock) {
 		generation = dcp->hdr.generation;
-		same = dcp->hdr.sent_valid && !memcmp(dcp->hdr.sent, data, sizeof(data));
+		dcp->hdr.stop_rejected = false;
+		if (dcp->hdr.rejected_valid && memcmp(dcp->hdr.rejected, data, sizeof(data)))
+			dcp->hdr.rejected_valid = false;
+		same = dcp->hdr.rejected_valid ||
+		       (dcp->hdr.sent_valid && !memcmp(dcp->hdr.sent, data, sizeof(data)));
 		service = same ? NULL : afk_service_get(dcp->hdr.service);
 	}
 	if (!service)
@@ -6924,12 +6960,18 @@ static void dcp_hdr_metadata_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 			get_unaligned_le16(data + 16), get_unaligned_le16(data + 18));
 	scoped_guard(spinlock_irqsave, &dcp->hdr.lock) {
 		if (dcp->hdr.service == service && dcp->hdr.generation == generation) {
-			/* Without a valid reply, the previous block may no longer be active. */
-			dcp->hdr.sent_valid = !transport && ret != -EPROTO;
-			if (dcp->hdr.sent_valid)
+			if (!ret) {
 				memcpy(dcp->hdr.sent, data, sizeof(data));
-			if (!ret)
+				dcp->hdr.sent_valid = true;
 				dcp->hdr.infoframe = true;
+			} else if (!transport && ret == -EIO) {
+				/* A refusal leaves the previous InfoFrame in place. */
+				memcpy(dcp->hdr.rejected, data, sizeof(data));
+				dcp->hdr.rejected_valid = true;
+			} else {
+				/* A lost or short reply leaves the applied bytes unknown. */
+				dcp->hdr.sent_valid = false;
+			}
 		}
 	}
 	afk_service_put(service);
@@ -7696,8 +7738,9 @@ static int dcp_crtc_modeset(struct drm_crtc *crtc,
 	dcp->pq_requested &= dcp_hdr_output_supported(dcp);
 	if (dcp->color_req.eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR ||
 	    !dcp_hdr_output_supported(dcp))
-		dcp_hdr_infoframe_stop(dcp);
-	dcp_hdr_metadata_forget(dcp);
+		dcp_hdr_infoframe_stop(dcp, true);
+	else
+		dcp_hdr_metadata_replay(dcp);
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
 		iomfb_edr_wind_down_v27(dcp);
 	iomfb_v27_idle_cache_invalidate(dcp);

@@ -30,6 +30,7 @@ typedef u64 dma_addr_t;
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define max_t(t, a, b) ((t)max_u64(a, b))
 #define READ_ONCE(x) (x)
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 #define isp_num_capmeta(i) \
 	((i)->hw->capture_meta_size ? ISP_CAPMETA_BUFFERS : 0)
 #define isp_get_current_format(i) (&(i)->fmt)

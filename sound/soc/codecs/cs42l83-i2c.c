@@ -248,18 +248,24 @@ static int cs42l83_i2c_probe(struct i2c_client *i2c_client)
 	component_drv->suspend = cs42l83_component_suspend;
 	component_drv->resume = cs42l83_component_resume;
 
-	ret = cs42l42_common_probe(cs42l83, component_drv, &cs42l42_dai);
+	ret = cs42l42_common_probe_hw(cs42l83);
 	if (ret)
 		return ret;
 
 	ret = cs42l42_init(cs42l83);
-	if (ret) {
-		cs42l42_common_remove(cs42l83);
-		return ret;
-	}
+	if (ret)
+		goto err_remove;
+
+	ret = snd_soc_register_component(dev, component_drv, &cs42l42_dai, 1);
+	if (ret < 0)
+		goto err_remove;
 
 	device_enable_async_suspend(dev);
 	return 0;
+
+err_remove:
+	cs42l42_common_remove(cs42l83);
+	return ret;
 }
 
 static void cs42l83_i2c_remove(struct i2c_client *i2c_client)

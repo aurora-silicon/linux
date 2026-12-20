@@ -3077,6 +3077,11 @@ static void bcm4377_pci_free_irq_vectors(void *data)
 	pci_free_irq_vectors(data);
 }
 
+static void bcm4377_pci_clear_master(void *data)
+{
+	pci_clear_master(data);
+}
+
 static void bcm4377_hci_free_dev(void *data)
 {
 	hci_free_dev(data);
@@ -3481,6 +3486,17 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	ret = devm_request_irq(&pdev->dev, irq, bcm4377_irq, 0, "bcm4377",
 			       bcm4377);
+	if (ret)
+		return ret;
+
+	/*
+	 * Disable PCI bus mastering in devres LIFO teardown before
+	 * devm_free_irq() writes a zero MSI address and before
+	 * bcm4377_pci_free_irq_vectors() clears MSI Enable, so a live
+	 * controller cannot DMA to address 0x0 on remove or probe rollback.
+	 */
+	ret = devm_add_action_or_reset(&pdev->dev, bcm4377_pci_clear_master,
+				       pdev);
 	if (ret)
 		return ret;
 
