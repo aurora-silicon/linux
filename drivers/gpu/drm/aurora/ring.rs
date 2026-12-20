@@ -176,6 +176,15 @@ impl RenderLimits {
         }
     }
 
+    pub(crate) fn for_queue(spec: &crate::chip::ChipSpec, pairs: usize) -> Self {
+        let mut limits = Self::of(spec);
+        if spec.cmd_abi == crate::chip::CmdAbi::SksmHal200 {
+            limits.render_prior = pairs > 1;
+            limits.attachments &= limits.render_prior;
+        }
+        limits
+    }
+
     fn check(&self, r: &uapi::drm_aurora_pkt_render) -> Result {
         let samples_ok = matches!(r.samples, 1 | 2 | 4) || (self.samples8 && r.samples == 8);
         let utile_ok = matches!(
@@ -186,11 +195,17 @@ impl RenderLimits {
             * u64::from(r.utile_width_px)
             * u64::from(r.utile_height_px)
             * u64::from(r.samples);
+        /* G18G (HAL400) admits 128 KiB single-sample utiles and 96 KiB 2x/4x MSAA utiles. */
+        let max_tile_buffer = if r.samples > 1 {
+            self.max_tile_buffer.min(98304)
+        } else {
+            self.max_tile_buffer
+        };
         let scissor_align = if self.classic { 3 } else { 7 };
         if !samples_ok
             || !utile_ok
             || r.layers == 0
-            || tile_buffer > u64::from(self.max_tile_buffer)
+            || tile_buffer > u64::from(max_tile_buffer)
             || r.vdm_ctrl_stream_base == 0
             || r.vdm_ctrl_stream_base & 3 != 0
             || r.isp_scissor_base == 0
@@ -349,12 +364,12 @@ impl DecodedCmd {
     }
 
     #[inline(never)]
-    pub(crate) fn push_into_capacity(dst: &mut KVec<Self>, src: &Self) -> Result {
+    pub(crate) fn push_into_capacity(dst: &mut KVVec<Self>, src: &Self) -> Result {
         dst.push_within_capacity(src.clone()).map_err(|_| ENOMEM)
     }
 
     #[inline(never)]
-    pub(crate) fn push_growing(dst: &mut KVec<Self>, src: &Self) -> Result {
+    pub(crate) fn push_growing(dst: &mut KVVec<Self>, src: &Self) -> Result {
         dst.reserve(1, GFP_KERNEL)?;
         dst.push_within_capacity(src.clone()).map_err(|_| ENOMEM)
     }
