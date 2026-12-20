@@ -10499,11 +10499,12 @@ impl Queue {
             }
         }
 
-        g.ring_renders = renders;
-        g.ring_computes = computes;
-        g.advance_cons(tmp_cons);
-
         if let Err(e) = exec_res {
+            if any_submitted {
+                g.ring_renders = renders;
+                g.ring_computes = computes;
+                g.advance_cons(tmp_cons);
+            }
             g.cmds_scratch = cmds;
             g.cmd_scratch = Some(cmd_scratch);
             drop(g);
@@ -10553,11 +10554,20 @@ impl Queue {
                 }
                 Ok(deferred_fence)
             })();
+            if defer_res.is_ok() || any_submitted {
+                g.ring_renders = renders;
+                g.ring_computes = computes;
+                g.advance_cons(tmp_cons);
+            }
             g.cmds_scratch = cmds;
             g.cmd_scratch = Some(cmd_scratch);
             drop(g);
             return self.kept_outputs(defer_res, any_submitted, outputs, out);
         }
+
+        g.ring_renders = renders;
+        g.ring_computes = computes;
+        g.advance_cons(tmp_cons);
 
         let fence = last_fence
             .or_else(|| Self::tier3_active_fence(&g))

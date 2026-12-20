@@ -25,7 +25,7 @@ use crate::fence::{FwTimes, StampSlot, TsDropNode};
 use crate::fw::{FwObj, FwPool};
 use crate::regs;
 use crate::ring::DecodedCmd;
-use crate::shim::{self, IoRegion};
+use crate::shim::{self, IoRegion, PinnedPages};
 use crate::uat::{
     Uat, PTE_FW_CACHED_RW, PTE_FW_SHARED_RW, PTE_GPU_CACHED_RW, PTE_GPU_FW_CACHED_RW,
     PTE_GPU_FW_SHARED_RW,
@@ -35,8 +35,8 @@ use crate::vm::Vm;
 use crate::v27_2_abi::{self, ComputeCommand, Layout, QueueError};
 use crate::v27_2_buffer::{
     self, PbSlotAllocator, SceneScratchLayout, SlotToken, PB_AUX_FB_BYTES, PB_BLOCK_CTL_BYTES,
-    PB_BLOCK_LIST_BYTES, PB_BLOCK_SIZE, PB_COUNTER_BYTES, PB_KERNEL_BUF_BYTES, PB_PAGE_LIST_BYTES,
-    PB_STATS_BYTES,
+    PB_BLOCK_LIST_BYTES, PB_BLOCK_SIZE, PB_COUNTER_BYTES, PB_KERNEL_BUF_BYTES, PB_MAX_BLOCKS,
+    PB_MAX_BLOCKS_NOMEMLESS, PB_PAGE_LIST_BYTES, PB_STATS_BYTES,
 };
 use crate::v27_2_dt::V27_2DtConfig;
 use crate::v27_2_hw::{self, HwConfigV27_2, TTB1_BASE_39BIT};
@@ -85,6 +85,12 @@ pub(crate) const TIER3_RENDER_CLUSTER_TILEMAPS_VA: u64 = 0x71_0180_0000;
 pub(crate) const TIER3_RENDER_CLUSTER_META_VA: u64 = 0x71_01c0_0000;
 /// Lower TTB0 stride separating each pipelined render pass slot's client buffers (16 MiB).
 pub(crate) const TIER3_RENDER_SLOT_STRIDE: u64 = 0x0100_0000;
+/// On-demand per-VM lower TTB0 VAs for oversized render `tpc_buf` and `tilemap_buf`
+/// (e.g. 16384x16384 framebuffers exceeding the per-slot 1 MiB / 4 MiB fixed buffers).
+pub(crate) const TIER3_RENDER_LARGE_TPC_VA: u64 = 0x71_1000_0000;
+pub(crate) const TIER3_RENDER_LARGE_TILEMAP_VA: u64 = 0x71_2000_0000;
+pub(crate) const RENDER_LARGE_TPC_MAX_BYTES: usize = 0x1000_0000;
+pub(crate) const RENDER_LARGE_TILEMAP_MAX_BYTES: usize = 0x1000_0000;
 const RENDER_SCENE_HEAPMETA_OFF: usize = 0x1_4000;
 const RENDER_SCENE_PREEMPT_OFF: usize = 0x5_0000;
 pub(crate) const RENDER_SCENE_SCRATCH_BYTES: usize = 0x20_0000;
@@ -504,9 +510,10 @@ pub(crate) const TIER3_DB_FS: u8 = 1 << 1;
 pub(crate) const TIER3_DB_TA: u8 = 1 << 2;
 /// Initial and maximum TVB blocks held by one Tier 3 parameter buffer.
 /// 64 blocks (8 MiB) prevents TA/FS pipelining stalls across 4 concurrent 1080p
-/// geometry scenes before overflow stats trigger proactive growth.
+/// geometry scenes before overflow stats trigger proactive growth; maximum matches
+/// `PB_MAX_BLOCKS` (6579 blocks / ~822 MiB, sized by `PB_BLOCK_LIST_BYTES`).
 const INITIAL_TVB_BLOCKS: u32 = 64;
-const MAX_TVB_BLOCKS: u32 = 1024;
+const MAX_TVB_BLOCKS: u32 = PB_MAX_BLOCKS as u32;
 
 /// Outcome of a non-blocking Tier 3 submission attempt.
 pub(crate) enum Tier3Submit {
@@ -977,7 +984,7 @@ struct Tier3RenderState {
     pb_slots: KBox<PbSlotAllocator>,
     pb_token: Option<SlotToken>,
     pb: KBox<Tier3PbBufs>,
-    tvb_blocks: KVec<FwObj>,
+    tvb_blocks: KVec<PinnedPages>,
     cmd_pool: KBox<Tier3RenderCmdPool>,
     cmd_pub_side: [usize; RENDER_CMD_SLOTS],
     cmd_state: [RenderCmdSlotState; RENDER_CMD_SLOTS],
@@ -1006,7 +1013,11 @@ impl Tier3RenderState {
     }
 
     #[inline(never)]
-    fn new(pool: &Arc<FwPool>, layout: &Layout) -> Result<KBox<Self>> {
+    fn new(
+        raw_dev: *mut bindings::device,
+        pool: &Arc<FwPool>,
+        layout: &Layout,
+    ) -> Result<KBox<Self>> {
         let cmd_pte = if layout.commands_read_by_gpu() {
             PTE_GPU_FW_SHARED_RW
         } else {
@@ -1017,7 +1028,7 @@ impl Tier3RenderState {
 
         let mut tvb_blocks = KVec::with_capacity(INITIAL_TVB_BLOCKS as usize, GFP_KERNEL)?;
         for blk_idx in 0..INITIAL_TVB_BLOCKS {
-            let blk = pool.alloc_raw_wc(PB_BLOCK_SIZE, PTE_GPU_FW_SHARED_RW, true)?;
+            let blk = PinnedPages::new(raw_dev, PB_BLOCK_SIZE)?;
             v27_2_buffer::encode_block_descriptor(
                 slice_mut(&pb.block_list),
                 blk_idx as usize,
@@ -1083,7 +1094,7 @@ impl Tier3RenderState {
         for blk_idx in start_idx..self.allocated_blocks {
             let blk = self.tvb_blocks.get(blk_idx as usize).ok_or(EINVAL)?;
             batch.push(
-                (Self::tvb_block_va(blk_idx), &blk.pages, PTE_GPU_CACHED_RW),
+                (Self::tvb_block_va(blk_idx), blk.pages(), PTE_GPU_CACHED_RW),
                 GFP_KERNEL,
             )?;
         }
@@ -1099,14 +1110,19 @@ impl Tier3RenderState {
         Ok(())
     }
 
-    fn grow_blocks(&mut self, pool: &Arc<FwPool>, add: u32, update_published: bool) -> bool {
+    fn grow_blocks(
+        &mut self,
+        raw_dev: *mut bindings::device,
+        add: u32,
+        update_published: bool,
+    ) -> bool {
         let target = self.allocated_blocks.saturating_add(add);
         if target > MAX_TVB_BLOCKS {
             return false;
         }
         let prev = self.allocated_blocks;
         for blk_idx in prev..target {
-            let Ok(blk) = pool.alloc_raw_wc(PB_BLOCK_SIZE, PTE_GPU_FW_SHARED_RW, true) else {
+            let Ok(blk) = PinnedPages::new(raw_dev, PB_BLOCK_SIZE) else {
                 self.tvb_blocks.truncate(prev as usize);
                 return false;
             };
@@ -1139,7 +1155,7 @@ impl Tier3RenderState {
                     };
                     if batch
                         .push(
-                            (Self::tvb_block_va(blk_idx), &blk.pages, PTE_GPU_CACHED_RW),
+                            (Self::tvb_block_va(blk_idx), blk.pages(), PTE_GPU_CACHED_RW),
                             GFP_KERNEL,
                         )
                         .is_err()
@@ -1210,7 +1226,9 @@ struct Tier3BootTables {
 
 impl Tier3SubmitInner {
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn new_boxed(
+        raw_dev: *mut bindings::device,
         compute_queues: [KBox<Tier3DmQueue>; COMP_QUEUES],
         ta_queue: KBox<Tier3DmQueue>,
         fs_queue: KBox<Tier3DmQueue>,
@@ -1221,7 +1239,7 @@ impl Tier3SubmitInner {
     ) -> Result<(KBox<Self>, usize)> {
         let comp_pool = Tier3CompPool::new(pool, layout, preempt1)?;
         let comp_preempt_bytes = comp_pool.preempt_bytes;
-        let render = Tier3RenderState::new(pool, layout)?;
+        let render = Tier3RenderState::new(raw_dev, pool, layout)?;
         let slot = KBox::<Self>::new_uninit(GFP_KERNEL)?;
         Ok((
             slot.write(Self {
@@ -2506,6 +2524,7 @@ impl Tier3Runtime {
         )?;
 
         let (submit_inner, comp_preempt_bytes) = Tier3SubmitInner::new_boxed(
+            raw_dev,
             compute_queues,
             ta_queue,
             fs_queue,
@@ -3023,13 +3042,15 @@ impl Tier3Runtime {
         }
 
         let multi_cluster = self.topo.num_clusters_total > 1 && cluster_cfg.is_some();
+        let need_large_tpc = scratch_layout.tpc_bytes > RENDER_TPC_BYTES;
+        let need_large_tilemap = scratch_layout.tvb_tilemap_bytes > RENDER_TILEMAP_BYTES;
         if scratch_layout.user_buffer_bytes > RENDER_SCENE_HEAPMETA_OFF
             || RENDER_SCENE_HEAPMETA_OFF + scratch_layout.tvb_heapmeta_bytes
                 > RENDER_SCENE_PREEMPT_OFF
             || RENDER_SCENE_PREEMPT_OFF + scratch_layout.preempt_total_bytes
                 > RENDER_SCENE_SCRATCH_BYTES
-            || scratch_layout.tpc_bytes > RENDER_TPC_BYTES
-            || scratch_layout.tvb_tilemap_bytes > RENDER_TILEMAP_BYTES
+            || scratch_layout.tpc_bytes > RENDER_LARGE_TPC_MAX_BYTES
+            || scratch_layout.tvb_tilemap_bytes > RENDER_LARGE_TILEMAP_MAX_BYTES
             || (eff_clusters > 1
                 && (!multi_cluster
                     || scratch_layout.cluster_tilemaps_bytes > RENDER_CLUSTER_TILEMAPS_BYTES
@@ -3061,6 +3082,12 @@ impl Tier3Runtime {
                     && s.fs_queue.retired_cursor() == s.fs_queue.head,
             )
         {
+            return Ok(self
+                .render_slot
+                .latest_pending()
+                .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+        }
+        if (need_large_tpc || need_large_tilemap) && s.render.active_scenes != 0 {
             return Ok(self
                 .render_slot
                 .latest_pending()
@@ -3236,6 +3263,20 @@ impl Tier3Runtime {
         }
 
         s.render.ensure_tvb_mapped(vm)?;
+        if need_large_tpc || need_large_tilemap {
+            vm.ensure_tier3_large_render_scratch(
+                if need_large_tpc {
+                    scratch_layout.tpc_bytes
+                } else {
+                    0
+                },
+                if need_large_tilemap {
+                    scratch_layout.tvb_tilemap_bytes
+                } else {
+                    0
+                },
+            )?;
+        }
         let prev_active_vm = s.render.active_render_vm.is_some();
         if !prev_active_vm {
             s.render.active_render_vm = Some(vm.clone());
@@ -3246,13 +3287,13 @@ impl Tier3Runtime {
         let stats_want = v27_2_buffer::stats_target_blocks(
             max_pages_used,
             s.render.allocated_blocks as usize,
-            MAX_TVB_BLOCKS as usize,
+            PB_MAX_BLOCKS_NOMEMLESS,
         )
         .map_or(0, |w| w as u32);
         let need_blocks = (t_out.min_tvb_blocks as u32).max(stats_want);
         if need_blocks > s.render.allocated_blocks {
             let extra = need_blocks - s.render.allocated_blocks;
-            if s.render.grow_blocks(&self.pool, extra, false) {
+            if s.render.grow_blocks(self.raw_dev, extra, false) {
                 if stats_want > 0 {
                     let _ = v27_2_buffer::init_pb_stats(slice_mut(&s.render.pb.stats));
                     shim::dsb_sy();
@@ -3410,13 +3451,23 @@ impl Tier3Runtime {
             } else {
                 (0, 0)
             };
+            let tilemap_va = if need_large_tilemap {
+                TIER3_RENDER_LARGE_TILEMAP_VA
+            } else {
+                Tier3RenderState::slot_va(TIER3_RENDER_TILEMAP_VA, bidx)
+            };
+            let tpc_va = if need_large_tpc {
+                TIER3_RENDER_LARGE_TPC_VA
+            } else {
+                Tier3RenderState::slot_va(TIER3_RENDER_TPC_VA, bidx)
+            };
             let scene_refs = scratch_layout.build_scene_refs(
                 tok.slot,
                 scratch_base,
                 s.render.pb.stats.gpu_va,
                 s.render.pb.kernel_buf.gpu_va,
-                Tier3RenderState::slot_va(TIER3_RENDER_TILEMAP_VA, bidx),
-                Tier3RenderState::slot_va(TIER3_RENDER_TPC_VA, bidx),
+                tilemap_va,
+                tpc_va,
                 heapmeta_va,
                 preempt_va,
                 cluster_tilemaps_va,
@@ -3769,10 +3820,8 @@ impl Tier3Runtime {
                         }
                         let granted = {
                             let mut s = self.submit.lock();
-                            let add = (MAX_TVB_BLOCKS.saturating_sub(s.render.allocated_blocks))
-                                .min(64)
-                                .max(16);
-                            let ok = s.render.grow_blocks(&self.pool, add, true);
+                            let rem = MAX_TVB_BLOCKS.saturating_sub(s.render.allocated_blocks);
+                            let ok = rem > 0 && s.render.grow_blocks(self.raw_dev, rem.min(64), true);
                             if ok {
                                 let _ = v27_2_buffer::init_pb_stats(slice_mut(&s.render.pb.stats));
                                 shim::dsb_sy();
