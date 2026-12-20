@@ -1036,6 +1036,25 @@ impl job::Backend for Backend {
         }
     }
 
+    fn try_publish_queued_batch(
+        &self,
+        packets: &[&Arc<Packet>],
+        doorbells: &mut Self::InlineDoorbell,
+        drain_started: bool,
+        has_more_after_batch: bool,
+    ) -> Option<job::QueuedBatchOutcome> {
+        let first = packets.first()?;
+        match first.engine() {
+            Engine::Render => self.try_render_queued_batch(
+                packets,
+                doorbells,
+                drain_started,
+                has_more_after_batch,
+            ),
+            Engine::Compute => None,
+        }
+    }
+
     fn use_rt_scheduler(&self) -> bool {
         true
     }

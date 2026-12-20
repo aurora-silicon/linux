@@ -53,6 +53,7 @@ struct centauri {
 	unsigned int recover_active;	/* N1 recovery or debugfs boot step currently running */
 	bool pm_nb_registered;
 	bool pm_sleeping;	/* system sleep or hibernation transition active */
+	bool aspm_sleep_held;	/* ASPM L0s/L1 suppressed across system sleep */
 	bool recover_deferred;	/* pending recovery deferred until PM_POST_* */
 	bool boot_deferred;	/* pending one-shot boot deferred until PM_POST_* */
 	u8 boot_retries;	/* one-shot boot retries after a missing FTAB */

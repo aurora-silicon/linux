@@ -229,9 +229,10 @@ static const char *const edac_test_error_compatibles[] = {
 static const char *const edac_test_event_compatibles[] = {
 	"apple,t6000-event-log", "apple,t6030-event-log",
 	"apple,t6031-event-log", "apple,t6041-event-log",
-	"apple,t8112-event-log", "apple,t8122-event-log",
-	"apple,t8132-event-log", "apple,t8140-event-log",
-	"apple,t8142-event-log", "apple,t8152-event-log",
+	"apple,t8103-event-log", "apple,t8112-event-log",
+	"apple,t8122-event-log", "apple,t8132-event-log",
+	"apple,t8140-event-log", "apple,t8142-event-log",
+	"apple,t8152-event-log",
 };
 
 static const struct apple_soc_edac_hw *edac_test_hw(struct kunit *test,
@@ -625,7 +626,7 @@ static void edac_test_of_match(struct kunit *test)
 				    "%s", id->compatible);
 		n++;
 	}
-	KUNIT_EXPECT_EQ(test, n, 20U);
+	KUNIT_EXPECT_EQ(test, n, 21U);
 }
 
 static bool edac_test_t6041(struct edac_test_ctx *ctx, bool *error,
@@ -900,6 +901,7 @@ static void edac_test_irq_no_status(struct kunit *test)
 		{ "apple,t6000-event-log", 0 },
 		{ "apple,t6030-event-log", 25 },
 		{ "apple,t6031-event-log", 25 },
+		{ "apple,t8103-event-log", 15 },
 		{ "apple,t8122-event-log", 12 },
 		{ "apple,t8132-event-log", 11 },
 		{ "apple,t8140-event-log", 8 },
@@ -1096,6 +1098,34 @@ static void edac_test_set_event_logs(struct edac_test_ctx *ctx,
 	}
 	ctx->irq.event_logs = logs;
 	ctx->irq.nevent_logs = count;
+}
+
+/* T8103 event-log exposes 16 lines and clears source 2 status words cleanly. */
+static void edac_test_t8103_event_log(struct kunit *test)
+{
+	const struct apple_soc_edac_hw *hw =
+		edac_test_hw(test, "apple,t8103-event-log");
+	struct edac_test_ctx *ctx = edac_test_line(test, hw, 2);
+	struct apple_soc_edac_event_log logs[] = {
+		{ .reg = 2, .offset = 0x28000 },
+		{ .reg = 2, .offset = 0x6c004 },
+	};
+
+	KUNIT_EXPECT_TRUE(test, hw->event_log);
+	KUNIT_EXPECT_EQ(test, hw->num_irqs, 16U);
+	edac_test_expect_source(test, hw, 0, "event-log");
+	edac_test_expect_source(test, hw, 15, "event-log");
+
+	edac_test_set_event_logs(ctx, logs, ARRAY_SIZE(logs));
+	ctx->irq.wake_latched = true;
+	ctx->irq.wake_window = true;
+	ctx->irq.armed_jiffies = jiffies;
+	ctx->fake.regs[0] = 0x1;
+	KUNIT_EXPECT_EQ(test, edac_test_fire(test, ctx, 0), 0UL);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 0U);
+	KUNIT_EXPECT_EQ(test, ctx->irq.wake_events, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.regs[0], 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->irq.wake_window);
 }
 
 /* Multiple event-log status words on one line are all read and acknowledged. */
@@ -1882,6 +1912,7 @@ static struct kunit_case apple_soc_edac_test_cases[] = {
 	KUNIT_CASE(edac_test_irq_t8132_ni_error),
 	KUNIT_CASE(edac_test_irq_ni_error),
 	KUNIT_CASE(edac_test_irq_ni_empty_sticky),
+	KUNIT_CASE(edac_test_t8103_event_log),
 	KUNIT_CASE(edac_test_event_log_status_words),
 	KUNIT_CASE(edac_test_event_log_status_none),
 	KUNIT_CASE(edac_test_event_log_status_sticky),
