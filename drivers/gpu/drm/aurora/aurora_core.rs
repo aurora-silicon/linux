@@ -4783,7 +4783,7 @@ mod tests {
         let pipe_a = shim::fence_context_seqno(f_pipe_a.raw()).0;
         let pipe_b = pipe_a.wrapping_add(1);
         ok!(tr.note_compute_for_test(2, f_pipe_a.clone(), false));
-        let local = ok!(tr.compute_local_blocker(2, pipe_b, false, 1));
+        let local = ok!(tr.compute_local_blocker(2, pipe_b, false, 1, now));
         eqs!(ok!(local).raw() => f_pipe_a.raw());
         let (own, n, delay) = tr.forget_waiter_batch(20, now + 13_000, &mut wakes);
         checks!(own.is_none());
@@ -4825,7 +4825,7 @@ mod tests {
         let slot_rt = stamp_slot!(10);
         let (f_non_rt, _) = ok!(slot_rt.push(true));
         ok!(tr.note_compute_for_test(4, f_non_rt.clone(), false));
-        let local_rt = ok!(tr.compute_local_blocker(4, pipe_b, true, 1));
+        let local_rt = ok!(tr.compute_local_blocker(4, pipe_b, true, 1, now));
         eqs!(ok!(local_rt).raw() => f_non_rt.raw());
         let (own, n, delay) = tr.forget_waiter_batch(40, now + 23_000, &mut wakes);
         checks!(own.is_none());
@@ -14159,16 +14159,17 @@ mod tests {
             t0 + fw::CLASSIC_SHARE_WINDOW_NS
         ));
 
-        /* Uncontended: stacking a second compute flight is permitted. */
-        assert!(!fw::classic_compute_share_capped(false, true, false));
-        assert!(!fw::classic_compute_share_capped(false, false, true));
-        assert!(!fw::classic_compute_share_capped(false, true, true));
-
-        /* Contended: 0 in-flight enters; >=1 active or publishing caps compute. */
-        assert!(!fw::classic_compute_share_capped(true, false, false));
-        assert!(fw::classic_compute_share_capped(true, true, false));
-        assert!(fw::classic_compute_share_capped(true, false, true));
-        assert!(fw::classic_compute_share_capped(true, true, true));
+        use fw::classic_compute_share_capped as capped;
+        for depth in 0..=3 {
+            for active in 0..=depth {
+                let publishing = depth - active;
+                assert!(!capped(false, false, active, publishing));
+                assert!(!capped(false, true, active, publishing));
+                assert_eq!(capped(true, false, active, publishing), depth >= 2);
+                assert_eq!(capped(true, true, active, publishing), depth >= 1);
+            }
+        }
+        assert!(capped(true, false, usize::MAX, 1));
 
         /* Equal-priority peer render waiter must not starve behind share-capped compute. */
         use kernel::dma_fence::{Fence, RawDmaFence};
@@ -14178,9 +14179,45 @@ mod tests {
         let comp_kind = fw::ClassicWaitKind::Compute { rt: false };
         let rend_kind = fw::ClassicWaitKind::Render { mesh: false, initbm: false };
 
-        /* VM 2 render waits behind VM 1 compute -> engine becomes contended. */
+        // Leave a retired entry at the front. Swapping it out would put C2 ahead of C1.
+        let slot = stamp_slot!(1);
+        let (old, _) = ok!(slot.push(true));
+        ok!(tr.note_compute_for_test(1, old, false));
+        eqs!(slot.retire_hardirq(1, 1) => 1);
         tr.note_contention(t0);
-        let gate_r = ok!(tr.register_waiter(rend_turn, 2, rend_kind, None, t0));
+        assert!(tr.compute_share_blocker(1, false, t0).is_none());
+        let (c1, _) = ok!(slot.push(true));
+        ok!(tr.note_compute_for_test(1, c1.clone(), false));
+        assert!(tr.compute_share_blocker(1, false, t0).is_none());
+        let (c2, _) = ok!(slot.push(true));
+        ok!(tr.note_compute_for_test(1, c2.clone(), false));
+
+        // C3 can refill the pipeline as soon as C1 retires, until a peer needs a turn.
+        let mut to_wait = None;
+        assert!(!tr.render_blockers(2, false, &mut to_wait));
+        eqs!(ok!(to_wait.as_ref()).raw() => c2.raw());
+        let refill = ok!(tr.compute_share_blocker(1, false, t0));
+        eqs!(ok!(refill).raw() => c1.raw());
+        let gate_r = ok!(tr.register_waiter(rend_turn, 2, rend_kind, to_wait, t0));
+        let peer = tr.compute_yields_to_waiter(comp_turn, 1, false, t0);
+        assert!(peer);
+        let lower = fw::ClassicTurn { prio: 3, ..comp_turn };
+        let higher = fw::ClassicTurn { prio: 1, ..comp_turn };
+        assert!(tr.compute_yields_to_waiter(lower, 1, false, t0));
+        assert!(!tr.compute_yields_to_waiter(higher, 1, false, t0));
+        let drain = ok!(tr.compute_share_blocker(1, peer, t0));
+        eqs!(ok!(drain).raw() => c2.raw());
+        eqs!(slot.retire_hardirq(2, 2) => 1);
+        let mut wakes: [Option<Fence>; 4] = [const { None }; 4];
+        let (own, n, _) = tr.forget_waiter_batch(comp_turn.queue, t0, &mut wakes);
+        assert!(own.is_none());
+        assert_eq!(n, 0);
+        assert!(!shim::fence_is_signaled(gate_r.raw()));
+        assert!(tr.compute_share_blocker(1, false, t0).is_none());
+        let last = ok!(tr.compute_share_blocker(1, peer, t0));
+        eqs!(ok!(last).raw() => c2.raw());
+        eqs!(slot.retire_hardirq(3, 3) => 1);
+        assert!(tr.compute_share_blocker(1, peer, t0).is_none());
 
         /* VM 1 compute re-enters right as its previous compute retires (before VM 2 wakes):
          * must yield immediately rather than reclaiming for CLASSIC_AGE_TURNS turns. */
@@ -14188,7 +14225,6 @@ mod tests {
         let gate_c = ok!(tr.register_waiter(comp_turn, 1, comp_kind, None, t0 + 1_000));
 
         /* take_next_wakes wakes VM 2 render first, keeping VM 1 compute parked. */
-        let mut wakes: [Option<Fence>; 4] = [const { None }; 4];
         let (n, delay) = tr.take_next_wakes(t0 + 1_000, &mut wakes);
         assert_eq!(n, 1);
         assert!(delay.is_some());
@@ -14216,6 +14252,32 @@ mod tests {
         assert!(!tr.compute_yields_to_waiter(comp_turn, 1, false, t0 + 4_000));
         /* Fresh non-waiter render respects VM 1's woken compute grace. */
         assert!(tr.has_woken_conflict(4, rend_kind, t0 + 4_000));
+    }
+
+    #[test]
+    fn test_classic_share_publish_and_rt() {
+        use kernel::dma_fence::RawDmaFence;
+
+        let mut tr = ok!(fw::ClassicEngineTrack::new());
+        let now = 1_000_000u64;
+        tr.note_contention(now);
+        ok!(tr.claim_compute(1, false, false));
+        assert!(tr.compute_share_blocker(1, false, now).is_none());
+        assert!(matches!(tr.compute_share_blocker(1, true, now), Some(None)));
+        ok!(tr.claim_compute(1, false, false));
+        assert!(matches!(tr.compute_share_blocker(1, false, now), Some(None)));
+        assert!(tr.compute_share_blocker(2, false, now).is_none());
+
+        // RT cannot stack even when a claim reuses the same pipe.
+        let slot = stamp_slot!(2);
+        let (rt, _) = ok!(slot.push(true));
+        let pipe = shim::fence_context_seqno(rt.raw()).0;
+        ok!(tr.note_compute_for_test(2, rt.clone(), true));
+        assert!(tr.compute_share_blocker(2, false, now).is_none());
+        let local = ok!(tr.compute_local_blocker(2, pipe, true, 1, now));
+        eqs!(ok!(local).raw() => rt.raw());
+        eqs!(slot.retire_hardirq(1, 1) => 1);
+        assert!(tr.compute_local_blocker(2, pipe, true, 1, now).is_none());
     }
 
     #[test]
