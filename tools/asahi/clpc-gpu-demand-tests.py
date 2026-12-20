@@ -369,6 +369,7 @@ def main():
         'static void apple_clpc_ane_cluster(',
         'static bool apple_clpc_power_limited(',
         'static bool apple_clpc_board_limited(',
+        'static bool apple_clpc_adapter_limited(',
         'static unsigned int apple_clpc_cpu_state(',
         'static unsigned int apple_clpc_busy_since(',
         'static void apple_clpc_cluster_step(',
@@ -459,6 +460,7 @@ struct apple_clpc_cluster {
  unsigned int busy, streak, level;
  unsigned int request[APPLE_CLPC_RAILS];
  unsigned int max_khz;
+ unsigned int adapter_khz;
 };
 // cpufreq QoS stand-ins: one policy, the last requested minimum is recorded.
 #define FREQ_QOS_MIN 1
@@ -516,6 +518,7 @@ struct apple_clpc {
  bool has_all_core;
  unsigned int low_power_khz;
  unsigned int low_power_mw;
+ unsigned int adapter_gpu_cap_mw;
  void *smc_np;
  unsigned int nr_energy_regs;
  atomic_t idle_armed;

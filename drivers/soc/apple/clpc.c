@@ -129,6 +129,27 @@ enum apple_clpc_rail {
 #define APPLE_CLPC_GPU_CAP_MAX_LEVEL \
 	(APPLE_CLPC_GPU_CAP_STEPS - APPLE_CLPC_GPU_CAP_STEPS / APPLE_CLPC_GPU_CAP_MIN_DIV)
 
+/*
+ * Low-battery AC adapter soft-cap policy constants:
+ * When plugged into AC (CHIS != 0) with a valid adapter rating (ACPW) and
+ * battery capacity (BUIC) drops to/below ENGAGE_SOC, regulate total system
+ * power (PSTR) to EFF_PCT of ACPW (accounting for DC-DC/VRM losses) so the
+ * battery stops draining and does not hit the SMC's hardware power brake.
+ * Releases once BUIC recovers to RELEASE_SOC or AC disconnects.
+ */
+#define APPLE_CLPC_ADAPTER_ENGAGE_SOC		25
+#define APPLE_CLPC_ADAPTER_RELEASE_SOC		30
+#define APPLE_CLPC_ADAPTER_EFF_PCT		92
+#define APPLE_CLPC_ADAPTER_IDLE_MS		30000
+#define APPLE_CLPC_ADAPTER_CHECK_MS		2000
+#define APPLE_CLPC_ADAPTER_STEP_MS		1000
+#define APPLE_CLPC_ADAPTER_MIN_MW		5000
+#define APPLE_CLPC_ADAPTER_MAX_MW		500000
+#define APPLE_CLPC_ADAPTER_GPU_STEPS		16
+#define APPLE_CLPC_ADAPTER_GPU_MIN_DIV		8
+#define APPLE_CLPC_ADAPTER_FAST_RELEASE_PCT	50
+#define APPLE_CLPC_ADAPTER_MAX_ERRORS		3
+
 /* Why the last vote was cast, for debugfs */
 #define APPLE_CLPC_REASON_CPU		BIT(0)
 #define APPLE_CLPC_REASON_HOST_GPU	BIT(1)
@@ -234,6 +255,8 @@ struct apple_clpc_cluster {
 	unsigned long all_core_until;
 	bool all_core_held;
 	unsigned int power_khz;
+	/* Low-battery AC adapter soft-cap frequency ceiling (kHz, 0 = none) */
+	unsigned int adapter_khz;
 	/* Optional per-cluster DT ceilings/floor (kHz, 0 = unset), OPP-validated */
 	unsigned int all_core_khz;
 	unsigned int slow_busy_khz;
@@ -256,6 +279,7 @@ struct apple_clpc_vote {
 struct apple_clpc_gpu {
 	struct kref ref;
 	spinlock_t lock;
+	bool has_demand;
 	bool active;
 	u64 updated_ns;
 	u64 sequence;
@@ -412,6 +436,18 @@ struct apple_clpc {
 	unsigned long power_reads, power_updates;
 	int power_mw;
 	int smc_power_mw;
+	unsigned int low_power_gpu_cap_mw;
+	/* Low-battery AC adapter soft-cap state (CHIS/ACPW/BUIC/PSTR) */
+	bool adapter_keys_checked;
+	bool adapter_keys_supported;
+	bool adapter_cap_active;
+	unsigned long adapter_next;
+	u8 adapter_soc;
+	u8 adapter_errors;
+	unsigned int adapter_acpw_mw;
+	unsigned int adapter_target_mw;
+	int adapter_pstr_mw;
+	unsigned int adapter_gpu_cap_mw;
 	/* Optional hardware CPU/cluster energy accumulators (apple,energy-monitor) */
 	void __iomem *energy_regs[APPLE_CLPC_MAX_ENERGY_REGS];
 	unsigned int nr_energy_regs;
@@ -539,14 +575,14 @@ void apple_clpc_gpu_set_power_mw(struct apple_clpc_gpu *gpu, unsigned int power_
 EXPORT_SYMBOL_GPL(apple_clpc_gpu_set_power_mw);
 
 /**
- * apple_clpc_gpu_power_cap() - The GPU power the low-power profile allows
+ * apple_clpc_gpu_power_cap() - The GPU power cap allowed by CLPC
  * @gpu: the GPU input, from apple_clpc_gpu_get()
  *
- * The low-power profile holds a power reading at a target (apple,low-power-mw)
- * with the CPU clusters' ceilings and with this cap, which the GPU driver
- * applies to the GPU's own power budget. The cap starts at the target, goes
- * down first while the GPU is active and the reading is above the target, and
- * goes back up last, after the CPU ceilings, once the reading is low again.
+ * Returns the stricter of the low-power profile cap (apple,low-power-mw) and
+ * the low-battery AC adapter soft-cap (when AC is online at low battery and
+ * total system power exceeds the adapter budget). Both controllers shed GPU
+ * power first while the GPU is active and restore it after the CPU ceilings
+ * once power drops back below target.
  *
  * Return: the cap in mW, or 0 when the GPU is not limited.
  */
@@ -557,14 +593,14 @@ unsigned int apple_clpc_gpu_power_cap(struct apple_clpc_gpu *gpu)
 EXPORT_SYMBOL_GPL(apple_clpc_gpu_power_cap);
 
 /**
- * apple_clpc_gpu_power_cap_level() - Low-power GPU cap reduction level
+ * apple_clpc_gpu_power_cap_level() - CLPC GPU cap reduction level
  * @gpu: the GPU input, from apple_clpc_gpu_get()
  * @max_level: receives the maximum reduction level when non-NULL
  *
  * For GPU drivers that regulate performance by discrete state ceilings rather
- * than a firmware milliwatt budget: returns 0 when the GPU is not reduced
- * (outside the low-power profile or at the initial target), rising up to
- * *@max_level as the low-power loop steps the GPU cap down to its minimum.
+ * than a firmware milliwatt budget: returns 0 when the GPU is not reduced,
+ * rising up to *@max_level as the low-power profile or low-battery AC adapter
+ * loop steps the GPU cap down to its minimum (whichever is stricter).
  *
  * Return: the current reduction level (0..*@max_level).
  */
@@ -576,6 +612,23 @@ unsigned int apple_clpc_gpu_power_cap_level(struct apple_clpc_gpu *gpu,
 	return gpu ? READ_ONCE(gpu->cap_level) : 0;
 }
 EXPORT_SYMBOL_GPL(apple_clpc_gpu_power_cap_level);
+
+/**
+ * apple_clpc_gpu_has_demand() - Whether CLPC uses this handle to drive memory/fabric demand
+ * @gpu: the GPU handle, from apple_clpc_gpu_get() (may be NULL)
+ *
+ * Standalone CLPC providers (without a PMC) can hand out a GPU handle solely
+ * for low-power or low-battery adapter power capping. Callers that fall back
+ * to direct PMGR GPU-busy tracking when CLPC does not drive GPU demand should
+ * check this helper rather than testing @gpu != NULL.
+ *
+ * Return: true if the provider is PMC-backed and consumes GPU demand inputs.
+ */
+bool apple_clpc_gpu_has_demand(const struct apple_clpc_gpu *gpu)
+{
+	return gpu && gpu->has_demand;
+}
+EXPORT_SYMBOL_GPL(apple_clpc_gpu_has_demand);
 
 void apple_clpc_gpu_put(struct apple_clpc_gpu *gpu)
 {
@@ -650,19 +703,27 @@ int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 	if (!of_device_is_available(np))
 		return 0;
 	/*
-	 * A standalone CLPC node ("apple,clpc") only provides an optional
-	 * low-power GPU cap when apple,low-power-gpu-cap and a low-power
-	 * platform profile (populated via apple,low-power-frequency-max-mhz)
-	 * are available and the provider binds. Never turn an unavailable
-	 * standalone profile into a GPU probe dependency.
+	 * A standalone CLPC node ("apple,clpc") only provides an optional GPU
+	 * cap when either:
+	 * - apple,low-power-gpu-cap and a low-power platform profile
+	 *   (populated via apple,low-power-frequency-max-mhz) are available, or
+	 * - apple,smc is present for the low-battery AC adapter cap.
+	 * Never turn an unavailable standalone profile into a GPU probe
+	 * dependency.
 	 */
 	if (standalone) {
 		u32 mhz = 0;
+		bool low_power_cap, adapter_cap;
 
-		if (!IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE) ||
-		    !of_property_read_bool(np, "apple,low-power-gpu-cap") ||
-		    of_property_read_u32(np, "apple,low-power-frequency-max-mhz", &mhz) ||
-		    !mhz)
+		if (!IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE))
+			return 0;
+		low_power_cap =
+			of_property_read_bool(np, "apple,low-power-gpu-cap") &&
+			!of_property_read_u32(np, "apple,low-power-frequency-max-mhz", &mhz) &&
+			mhz;
+		adapter_cap = IS_ENABLED(CONFIG_MFD_MACSMC) &&
+			      of_find_property(np, "apple,smc", NULL);
+		if (!low_power_cap && !adapter_cap)
 			return 0;
 	}
 
@@ -1376,6 +1437,34 @@ static bool apple_clpc_board_limited(const struct apple_clpc *clpc)
 	return false;
 }
 
+static bool apple_clpc_adapter_limited(const struct apple_clpc *clpc)
+{
+	unsigned int i;
+
+	if (clpc->adapter_gpu_cap_mw)
+		return true;
+	for (i = 0; i < clpc->nr_clusters; i++)
+		if (clpc->clusters[i].adapter_khz)
+			return true;
+	return false;
+}
+
+static bool apple_clpc_adapter_poll_enabled(const struct apple_clpc *clpc)
+{
+	return clpc->smc_np &&
+	       (!clpc->adapter_keys_checked || clpc->adapter_keys_supported);
+}
+
+static unsigned int apple_clpc_adapter_interval_ms(const struct apple_clpc *clpc)
+{
+	if (clpc->adapter_cap_active)
+		return APPLE_CLPC_ADAPTER_STEP_MS;
+	if (!clpc->adapter_keys_checked ||
+	    clpc->adapter_soc < APPLE_CLPC_ADAPTER_RELEASE_SOC)
+		return APPLE_CLPC_ADAPTER_CHECK_MS;
+	return APPLE_CLPC_ADAPTER_IDLE_MS;
+}
+
 static void apple_clpc_queue(struct apple_clpc *clpc, bool idle)
 {
 	if (READ_ONCE(clpc->stopped))
@@ -1384,15 +1473,26 @@ static void apple_clpc_queue(struct apple_clpc *clpc, bool idle)
 	if (!clpc->has_pmc) {
 		unsigned long delay;
 
-		cancel_delayed_work(&clpc->idle_work);
-		if (apple_clpc_power_limited(clpc))
+		if (apple_clpc_power_limited(clpc)) {
 			delay = msecs_to_jiffies(APPLE_CLPC_POWER_MS);
-		else if (!cpumask_equal(clpc->covered, cpu_possible_mask))
+		} else if (apple_clpc_adapter_limited(clpc)) {
+			delay = msecs_to_jiffies(APPLE_CLPC_ADAPTER_STEP_MS);
+		} else if (!cpumask_equal(clpc->covered, cpu_possible_mask)) {
 			delay = HZ;
-		else if (atomic_read(&clpc->policy_recreated))
+		} else if (atomic_read(&clpc->policy_recreated)) {
 			delay = msecs_to_jiffies(20);
-		else
+		} else {
+			if (apple_clpc_adapter_poll_enabled(clpc)) {
+				delay = msecs_to_jiffies(apple_clpc_adapter_interval_ms(clpc));
+				cancel_delayed_work(&clpc->work);
+				mod_delayed_work(system_freezable_power_efficient_wq,
+						 &clpc->idle_work, delay);
+			} else {
+				cancel_delayed_work(&clpc->idle_work);
+			}
 			return;
+		}
+		cancel_delayed_work(&clpc->idle_work);
 		mod_delayed_work(system_freezable_power_efficient_wq, &clpc->work, delay);
 		return;
 	}
@@ -1772,6 +1872,126 @@ static bool apple_clpc_smc_key_is_flt(const struct apple_smc_key_info *info)
 	       (info->flags & APPLE_SMC_READABLE);
 }
 
+static bool apple_clpc_smc_key_is_readable(const struct apple_smc_key_info *info,
+					   size_t size)
+{
+	return info->size == size && (info->flags & APPLE_SMC_READABLE);
+}
+
+static bool apple_clpc_smc_transient_err(int ret)
+{
+	return ret == -EBUSY || ret == -EAGAIN || ret == -ETIMEDOUT;
+}
+
+static unsigned int apple_clpc_adapter_target_mw(unsigned int acpw_mw)
+{
+	if (acpw_mw < APPLE_CLPC_ADAPTER_MIN_MW || acpw_mw > APPLE_CLPC_ADAPTER_MAX_MW)
+		return 0;
+	return mult_frac(acpw_mw, APPLE_CLPC_ADAPTER_EFF_PCT, 100U);
+}
+
+/*
+ * Check once whether the SMC exposes the battery and AC adapter telemetry
+ * needed for the low-battery adapter soft-cap: CHIS (AC online), ACPW
+ * (negotiated adapter limit in mW), BUIC (battery capacity %), and PSTR
+ * (total system power in W). Desktops without a battery lack BUIC and
+ * permanently opt out on the first non-transient check; transient SMC errors
+ * leave validation unchecked so the next poll retries.
+ */
+static bool apple_clpc_validate_adapter_keys(struct apple_clpc *clpc)
+{
+	static const struct {
+		smc_key key;
+		size_t size;
+		bool is_flt;
+	} req[] = {
+		{ SMC_KEY(CHIS), sizeof(u32), false },
+		{ SMC_KEY(ACPW), sizeof(u32), false },
+		{ SMC_KEY(BUIC), sizeof(u8), false },
+		{ SMC_KEY(PSTR), sizeof(u32), true },
+	};
+	struct apple_smc *smc;
+	unsigned int i;
+
+	if (!clpc->smc_np)
+		return false;
+	if (clpc->adapter_keys_checked)
+		return clpc->adapter_keys_supported;
+	smc = apple_clpc_smc(clpc);
+	if (!smc)
+		return false;
+
+	for (i = 0; i < ARRAY_SIZE(req); i++) {
+		struct apple_smc_key_info info = {};
+		int ret;
+
+		ret = apple_clpc_smc_key_info(smc, req[i].key, &info);
+		if (ret < 0) {
+			if (apple_clpc_smc_transient_err(ret))
+				return false;
+			WRITE_ONCE(clpc->adapter_keys_checked, true);
+			return false;
+		}
+		if (req[i].is_flt ? !apple_clpc_smc_key_is_flt(&info) :
+				    !apple_clpc_smc_key_is_readable(&info, req[i].size)) {
+			WRITE_ONCE(clpc->adapter_keys_checked, true);
+			return false;
+		}
+	}
+
+	WRITE_ONCE(clpc->adapter_keys_supported, true);
+	WRITE_ONCE(clpc->adapter_keys_checked, true);
+	return true;
+}
+
+static int apple_clpc_read_adapter_state(struct apple_clpc *clpc,
+					 bool *ac_online, u8 *soc,
+					 unsigned int *acpw_mw)
+{
+	struct apple_smc *smc;
+	u32 chis, acpw = 0;
+	u8 buic;
+	int ret;
+
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(apple_clpc_read_adapter_state, clpc,
+				   ac_online, soc, acpw_mw);
+#endif
+	if (!IS_ENABLED(CONFIG_MFD_MACSMC) || !apple_clpc_validate_adapter_keys(clpc))
+		return -ENODEV;
+	smc = apple_clpc_smc(clpc);
+	if (!smc)
+		return -ENODEV;
+	ret = apple_smc_read_u32(smc, SMC_KEY(CHIS), &chis);
+	if (ret)
+		return ret;
+	ret = apple_smc_read_u8(smc, SMC_KEY(BUIC), &buic);
+	if (ret)
+		return ret;
+	if (buic > 100)
+		return -ENODATA;
+	*soc = buic;
+	if (chis && (clpc->adapter_cap_active ||
+		     buic <= APPLE_CLPC_ADAPTER_ENGAGE_SOC)) {
+		ret = apple_smc_read_u32(smc, SMC_KEY(ACPW), &acpw);
+		if (ret)
+			return ret;
+		if (!apple_clpc_adapter_target_mw(acpw))
+			return -ENODATA;
+	}
+	*ac_online = !!chis;
+	*acpw_mw = acpw;
+	return 0;
+}
+
+static int apple_clpc_read_pstr_mw(struct apple_clpc *clpc)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(apple_clpc_read_pstr_mw, clpc);
+#endif
+	return apple_clpc_read_smc_key_mw(clpc, SMC_KEY(PSTR));
+}
+
 /*
  * Verify every configured sustained-power SMC key exists, is readable, and has
  * the 4-byte float ("flt ") type expected by apple_clpc_read_smc_key_mw().
@@ -1948,7 +2168,7 @@ static int apple_clpc_read_energy_mw(struct apple_clpc *clpc)
 	clpc->energy_ns = now_ns;
 	if (cpu_mw < 0)
 		return cpu_mw;
-	if (clpc->gpu)
+	if (clpc->gpu && clpc->gpu_power_cap)
 		gpu_mw = READ_ONCE(clpc->gpu->power_mw);
 	return min_t(u64, (u64)cpu_mw + gpu_mw, INT_MAX);
 }
@@ -1987,6 +2207,78 @@ static unsigned int apple_clpc_gpu_cap_level_of(const struct apple_clpc *clpc,
 	return DIV_ROUND_CLOSEST((target - cap) * APPLE_CLPC_GPU_CAP_MAX_LEVEL, span);
 }
 
+static bool apple_clpc_adapter_should_cap(bool was_active, bool ac_online,
+					  u8 soc, unsigned int acpw_mw)
+{
+	if (!ac_online || !apple_clpc_adapter_target_mw(acpw_mw))
+		return false;
+	return was_active ? soc < APPLE_CLPC_ADAPTER_RELEASE_SOC :
+			    soc <= APPLE_CLPC_ADAPTER_ENGAGE_SOC;
+}
+
+static int apple_clpc_adapter_step_dir(int pstr_mw, unsigned int target_mw)
+{
+	if (pstr_mw < 0 || !target_mw)
+		return 0;
+	if (pstr_mw > (int)target_mw)
+		return -1;
+	if (pstr_mw < (int)mult_frac(target_mw, 9U, 10U))
+		return 1;
+	return 0;
+}
+
+static unsigned int apple_clpc_adapter_gpu_floor_mw(unsigned int target_mw)
+{
+	return max(target_mw / APPLE_CLPC_ADAPTER_GPU_MIN_DIV, 1U);
+}
+
+static unsigned int apple_clpc_adapter_gpu_delta_mw(unsigned int target_mw)
+{
+	return max(target_mw / APPLE_CLPC_ADAPTER_GPU_STEPS, 1U);
+}
+
+static unsigned int apple_clpc_adapter_gpu_level_of(unsigned int target_mw,
+						    unsigned int cap)
+{
+	unsigned int floor, span;
+
+	if (!cap || !target_mw || cap >= target_mw)
+		return 0;
+	floor = apple_clpc_adapter_gpu_floor_mw(target_mw);
+	if (cap <= floor || target_mw <= floor)
+		return APPLE_CLPC_GPU_CAP_MAX_LEVEL;
+	span = target_mw - floor;
+	return DIV_ROUND_CLOSEST((target_mw - cap) * APPLE_CLPC_GPU_CAP_MAX_LEVEL, span);
+}
+
+/*
+ * Publish the stricter of the low-power GPU cap and the low-battery AC adapter
+ * GPU cap to @clpc->gpu so neither controller can clobber the other.
+ */
+static void apple_clpc_publish_gpu_cap(struct apple_clpc *clpc)
+{
+	struct apple_clpc_gpu *gpu = clpc->gpu;
+	unsigned int lp_cap = clpc->low_power_gpu_cap_mw;
+	unsigned int ad_cap = clpc->adapter_gpu_cap_mw;
+	unsigned int cap = 0, level = 0;
+
+	if (!gpu)
+		return;
+	if (lp_cap && ad_cap)
+		cap = min(lp_cap, ad_cap);
+	else
+		cap = lp_cap ?: ad_cap;
+
+	if (lp_cap)
+		level = max(level, apple_clpc_gpu_cap_level_of(clpc, lp_cap));
+	if (ad_cap)
+		level = max(level,
+			    apple_clpc_adapter_gpu_level_of(clpc->adapter_target_mw, ad_cap));
+
+	WRITE_ONCE(gpu->cap_mw, cap);
+	WRITE_ONCE(gpu->cap_level, level);
+}
+
 /*
  * The GPU's share of a new reading's @step (see apple_clpc_gpu_power_cap()):
  * without apple,low-power-gpu-cap or outside the power-limited low-power
@@ -2001,36 +2293,174 @@ static int apple_clpc_gpu_cap_down(struct apple_clpc *clpc, int step)
 	if (!gpu)
 		return step;
 	if (!clpc->gpu_power_cap || !apple_clpc_power_limited(clpc)) {
-		WRITE_ONCE(gpu->cap_mw, 0);
-		WRITE_ONCE(gpu->cap_level, 0);
+		clpc->low_power_gpu_cap_mw = 0;
+		apple_clpc_publish_gpu_cap(clpc);
 		return step;
 	}
-	cap = READ_ONCE(gpu->cap_mw) ?: clpc->low_power_mw;
+	cap = clpc->low_power_gpu_cap_mw ?: clpc->low_power_mw;
 	min_cap = max(clpc->low_power_mw / APPLE_CLPC_GPU_CAP_MIN_DIV, 1U);
 	delta = apple_clpc_gpu_cap_delta(clpc);
 	if (step < 0 && READ_ONCE(gpu->active) && cap > min_cap) {
 		cap = max(cap > delta ? cap - delta : 0, min_cap);
 		step = 0;
 	}
-	WRITE_ONCE(gpu->cap_mw, cap);
-	WRITE_ONCE(gpu->cap_level, apple_clpc_gpu_cap_level_of(clpc, cap));
+	clpc->low_power_gpu_cap_mw = cap;
+	apple_clpc_publish_gpu_cap(clpc);
 	return step;
 }
 
 /* A step up the CPU clusters had no use for goes back to the GPU's cap. */
 static void apple_clpc_gpu_cap_up(struct apple_clpc *clpc)
 {
-	struct apple_clpc_gpu *gpu = clpc->gpu;
-	unsigned int cap, next;
+	unsigned int cap = clpc->low_power_gpu_cap_mw;
 
-	if (!gpu)
+	if (!clpc->gpu)
 		return;
-	cap = READ_ONCE(gpu->cap_mw);
 	if (cap && cap < clpc->low_power_mw) {
-		next = min(cap + apple_clpc_gpu_cap_delta(clpc), clpc->low_power_mw);
-		WRITE_ONCE(gpu->cap_mw, next);
-		WRITE_ONCE(gpu->cap_level, apple_clpc_gpu_cap_level_of(clpc, next));
+		clpc->low_power_gpu_cap_mw = min(cap + apple_clpc_gpu_cap_delta(clpc),
+						 clpc->low_power_mw);
+		apple_clpc_publish_gpu_cap(clpc);
 	}
+}
+
+static void apple_clpc_adapter_release_caps(struct apple_clpc *clpc)
+{
+	unsigned int i;
+
+	WRITE_ONCE(clpc->adapter_gpu_cap_mw, 0);
+	for (i = 0; i < clpc->nr_clusters; i++)
+		WRITE_ONCE(clpc->clusters[i].adapter_khz, 0);
+	apple_clpc_publish_gpu_cap(clpc);
+}
+
+static void apple_clpc_adapter_clear(struct apple_clpc *clpc)
+{
+	WRITE_ONCE(clpc->adapter_cap_active, false);
+	WRITE_ONCE(clpc->adapter_target_mw, 0);
+	WRITE_ONCE(clpc->adapter_pstr_mw, -1);
+	clpc->adapter_errors = 0;
+	apple_clpc_adapter_release_caps(clpc);
+}
+
+/*
+ * GPU's share of a low-battery adapter-power step down: seeds from the GPU's
+ * live power draw (when between @floor and @target_mw) so the first step sheds
+ * watts right away instead of stepping down through unused headroom. When live
+ * GPU draw (or an existing low-power GPU cap) is already at or below @floor,
+ * leave the GPU uncapped and spill the step straight to the CPU clusters.
+ */
+static int apple_clpc_adapter_gpu_down(struct apple_clpc *clpc, int step)
+{
+	struct apple_clpc_gpu *gpu = clpc->gpu;
+	unsigned int target = clpc->adapter_target_mw;
+	unsigned int cap, floor, delta, live_mw;
+
+	if (!gpu || !target)
+		return step;
+	floor = apple_clpc_adapter_gpu_floor_mw(target);
+	delta = apple_clpc_adapter_gpu_delta_mw(target);
+	cap = clpc->adapter_gpu_cap_mw;
+	/* Clamp immediately if the negotiated adapter rating dropped. */
+	if (cap > target)
+		cap = target;
+	if (step < 0 && READ_ONCE(gpu->active)) {
+		if (!cap) {
+			live_mw = READ_ONCE(gpu->power_mw);
+			if (live_mw && live_mw <= floor)
+				return step;
+			if (clpc->low_power_gpu_cap_mw &&
+			    clpc->low_power_gpu_cap_mw <= floor)
+				return step;
+			cap = (live_mw && live_mw < target) ? live_mw : target;
+		}
+		if (clpc->low_power_gpu_cap_mw && clpc->low_power_gpu_cap_mw < cap)
+			cap = max(clpc->low_power_gpu_cap_mw, floor);
+		if (cap > floor) {
+			cap = max(cap > delta ? cap - delta : 0, floor);
+			step = 0;
+		}
+	}
+	WRITE_ONCE(clpc->adapter_gpu_cap_mw, cap);
+	apple_clpc_publish_gpu_cap(clpc);
+	return step;
+}
+
+static void apple_clpc_adapter_gpu_up(struct apple_clpc *clpc)
+{
+	unsigned int target = clpc->adapter_target_mw;
+	unsigned int cap = clpc->adapter_gpu_cap_mw;
+	unsigned int next;
+
+	if (!clpc->gpu || !cap || !target)
+		return;
+	next = cap + apple_clpc_adapter_gpu_delta_mw(target);
+	WRITE_ONCE(clpc->adapter_gpu_cap_mw, next >= target ? 0 : next);
+	apple_clpc_publish_gpu_cap(clpc);
+}
+
+static int apple_clpc_adapter_poll(struct apple_clpc *clpc, unsigned long now,
+				   bool *fresh, bool *cleared)
+{
+	bool ac_online = false;
+	unsigned int acpw_mw = 0, target, fast_mw;
+	int ret, pstr, a_step = 0;
+	u8 soc = 0xff;
+
+	if (!apple_clpc_adapter_poll_enabled(clpc) ||
+	    time_before(now, clpc->adapter_next))
+		return 0;
+
+	ret = apple_clpc_read_adapter_state(clpc, &ac_online, &soc, &acpw_mw);
+	if (soc <= 100)
+		WRITE_ONCE(clpc->adapter_soc, soc);
+	if (ret) {
+		if ((clpc->adapter_cap_active || apple_clpc_adapter_limited(clpc)) &&
+		    ++clpc->adapter_errors >= APPLE_CLPC_ADAPTER_MAX_ERRORS) {
+			apple_clpc_adapter_clear(clpc);
+			*cleared = true;
+		}
+		goto out;
+	}
+
+	WRITE_ONCE(clpc->adapter_acpw_mw, ac_online ? acpw_mw : 0);
+	if (!apple_clpc_adapter_should_cap(clpc->adapter_cap_active,
+					   ac_online, soc, acpw_mw)) {
+		clpc->adapter_errors = 0;
+		if (clpc->adapter_cap_active || apple_clpc_adapter_limited(clpc)) {
+			apple_clpc_adapter_clear(clpc);
+			*cleared = true;
+		}
+		goto out;
+	}
+
+	target = apple_clpc_adapter_target_mw(acpw_mw);
+	pstr = apple_clpc_read_pstr_mw(clpc);
+	WRITE_ONCE(clpc->adapter_cap_active, true);
+	WRITE_ONCE(clpc->adapter_target_mw, target);
+	WRITE_ONCE(clpc->adapter_pstr_mw, pstr);
+	if (pstr < 0) {
+		if (++clpc->adapter_errors >= APPLE_CLPC_ADAPTER_MAX_ERRORS) {
+			apple_clpc_adapter_clear(clpc);
+			*cleared = true;
+		}
+		goto out;
+	}
+
+	clpc->adapter_errors = 0;
+	*fresh = true;
+	fast_mw = mult_frac(target, APPLE_CLPC_ADAPTER_FAST_RELEASE_PCT, 100U);
+	if (apple_clpc_adapter_limited(clpc) && pstr <= (int)fast_mw) {
+		apple_clpc_adapter_release_caps(clpc);
+		*cleared = true;
+		goto out;
+	}
+
+	a_step = apple_clpc_adapter_step_dir(pstr, target);
+	a_step = apple_clpc_adapter_gpu_down(clpc, a_step);
+out:
+	clpc->adapter_next =
+		now + msecs_to_jiffies(apple_clpc_adapter_interval_ms(clpc));
+	return a_step;
 }
 
 /*
@@ -2048,7 +2478,52 @@ struct apple_clpc_policy_snap {
 	unsigned int max_freq;
 	unsigned int down_khz;
 	unsigned int up_khz;
+	unsigned int adapter_down_khz;
+	unsigned int adapter_up_khz;
 };
+
+static int apple_clpc_pick_adapter_step_snap(struct apple_clpc *clpc,
+					     const struct apple_clpc_policy_snap *snap,
+					     int step, unsigned int *out_khz)
+{
+	unsigned int i, cur, khz, pick_khz = 0;
+	int pick = -1;
+
+	if (!step)
+		return -1;
+	for (i = 0; i < clpc->nr_clusters; i++) {
+		struct apple_clpc_cluster *cl = &clpc->clusters[i];
+		unsigned int busy;
+
+		if (!snap[i].valid)
+			continue;
+		if (step > 0 && !cl->adapter_khz)
+			continue;
+		if (step < 0) {
+			busy = clpc->power_wall ? cl->power_busy : cl->busy;
+			if ((clpc->power_wall || clpc->has_pmc) &&
+			    busy < APPLE_CLPC_BUSY_PCT)
+				continue;
+		}
+		cur = cl->adapter_khz ?: snap[i].max_freq;
+		khz = step > 0 ? snap[i].adapter_up_khz : snap[i].adapter_down_khz;
+		if (step > 0 && (khz >= snap[i].max_freq || khz == cur))
+			khz = 0;
+		else if (step < 0 && (khz >= cur || khz <= snap[i].min_freq))
+			continue;
+		if (pick < 0 ||
+		    apple_clpc_steps_first(cur, snap[i].max_freq,
+					   clpc->clusters[pick].adapter_khz ?:
+					   snap[pick].max_freq,
+					   snap[pick].max_freq, step > 0)) {
+			pick = i;
+			pick_khz = khz;
+		}
+	}
+	if (pick >= 0)
+		*out_khz = pick_khz;
+	return pick;
+}
 
 static int apple_clpc_pick_profile_step_snap(struct apple_clpc *clpc,
 					     const struct apple_clpc_policy_snap *snap,
@@ -2337,10 +2812,13 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 	unsigned int all_core[APPLE_CLPC_MAX_CLUSTERS] = {};
 	unsigned int sustained_top[APPLE_CLPC_MAX_CLUSTERS] = {};
 	unsigned int i, cpu, pick_khz = 0, slow = 0;
-	bool fresh = false, have_slow = false, any_sustained = false;
-	int mw, step = 0, s_step = 0, pick;
+	bool fresh = false, adapter_fresh = false, adapter_cleared = false;
+	bool have_slow = false, any_sustained = false;
+	int mw, step = 0, s_step = 0, a_step = 0, pick;
 
-	if ((!clpc->low_power_khz && !clpc->has_all_core) || (!due && !recreated))
+	if ((!clpc->low_power_khz && !clpc->has_all_core &&
+	     !apple_clpc_adapter_poll_enabled(clpc)) ||
+	    (!due && !recreated))
 		return;
 	if (due) {
 		clpc->power_next = now + msecs_to_jiffies(APPLE_CLPC_POWER_MS);
@@ -2367,7 +2845,13 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 			clpc->smc_power_mw = -1;
 		}
 		step = apple_clpc_gpu_cap_down(clpc, step);
+		a_step = apple_clpc_adapter_poll(clpc, now, &adapter_fresh,
+						 &adapter_cleared);
 	}
+	if (!clpc->low_power_khz && !clpc->has_all_core &&
+	    !adapter_fresh && !adapter_cleared && !recreated &&
+	    !apple_clpc_adapter_limited(clpc))
+		return;
 	for (i = 0; i < clpc->nr_clusters; i++) {
 		struct apple_clpc_cluster *cl = &clpc->clusters[i];
 		unsigned int target_khz = clpc->low_power_khz;
@@ -2377,11 +2861,11 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 		if (due) {
 			if (clpc->has_all_core)
 				apple_clpc_sample_all_core_window(clpc, cl, now, low);
-			if (fresh && clpc->power_wall) {
+			if ((fresh || adapter_fresh) && clpc->power_wall) {
 				cl->power_busy = apple_clpc_busy_since(cl, clpc->power_wall,
 								       clpc->power_idle);
-			} else if (!low && clpc->power_wall) {
-				/* The next low-power reading starts a fresh window. */
+			} else if (!low && !clpc->adapter_cap_active && clpc->power_wall) {
+				/* The next power-limited reading starts a fresh window. */
 				cl->power_busy = 0;
 				for_each_cpu(cpu, cl->cpus)
 					clpc->power_wall[cpu] = 0;
@@ -2392,6 +2876,7 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 				cl->max_qos_reset = false;
 				cl->max_khz = 0;
 				cl->power_khz = 0;
+				cl->adapter_khz = 0;
 				cl->all_core_held = false;
 			}
 		}
@@ -2406,6 +2891,8 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 		down_read(&policy->rwsem);
 		active = !policy_is_inactive(policy);
 		if (active) {
+			unsigned int a_cur;
+
 			cl->top_khz = apple_clpc_low_power_top_khz(policy, target_khz);
 			if (!low) {
 				all_core[i] = apple_clpc_all_core_khz(cl);
@@ -2421,6 +2908,9 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 			snap[i].max_freq = policy->cpuinfo.max_freq;
 			snap[i].down_khz = apple_clpc_step_khz(policy, cl->max_khz, false);
 			snap[i].up_khz = apple_clpc_step_khz(policy, cl->max_khz, true);
+			a_cur = cl->adapter_khz ?: policy->cpuinfo.max_freq;
+			snap[i].adapter_down_khz = apple_clpc_step_khz(policy, a_cur, false);
+			snap[i].adapter_up_khz = apple_clpc_step_khz(policy, a_cur, true);
 		}
 		up_read(&policy->rwsem);
 		cpufreq_cpu_put(policy);
@@ -2430,6 +2920,13 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 		clpc->clusters[pick].max_khz = pick_khz;
 	else if (step > 0)
 		apple_clpc_gpu_cap_up(clpc);
+	if (clpc->adapter_cap_active && a_step) {
+		pick = apple_clpc_pick_adapter_step_snap(clpc, snap, a_step, &pick_khz);
+		if (pick >= 0)
+			WRITE_ONCE(clpc->clusters[pick].adapter_khz, pick_khz);
+		else if (a_step > 0)
+			apple_clpc_adapter_gpu_up(clpc);
+	}
 	if (low)
 		clpc->sustained_power_mw = -1;
 	if (!low && clpc->has_all_core) {
@@ -2523,8 +3020,13 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 	scoped_guard(mutex, &clpc->qos_lock) {
 		for (i = 0; i < clpc->nr_clusters; i++) {
 			struct apple_clpc_cluster *cl = &clpc->clusters[i];
+			unsigned int qos_khz;
 
 			if (!snap[i].valid) {
+				bool online = cpumask_intersects(cl->cpus, cpu_online_mask);
+
+				if (!online)
+					WRITE_ONCE(cl->adapter_khz, 0);
 				/*
 				 * An offline cluster still holds its policy QoS
 				 * request; withdraw it when leaving low power so
@@ -2534,16 +3036,21 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 				 * before cpufreq online), keep retrying until
 				 * the policy activates.
 				 */
-				if (!low) {
+				if (!low && !clpc->adapter_cap_active) {
 					cl->max_khz = 0;
 					cl->power_khz = 0;
+					WRITE_ONCE(cl->adapter_khz, 0);
 					cl->all_core_held = false;
 					if (freq_qos_request_active(&cl->max_qos) &&
 					    freq_qos_update_request(&cl->max_qos,
 								    FREQ_QOS_MAX_DEFAULT_VALUE) < 0)
 						clpc->update_errors++;
-				} else if (cpumask_intersects(cl->cpus, cpu_online_mask)) {
+				} else if (online) {
 					atomic_set(&clpc->policy_recreated, 1);
+				} else if (!low && freq_qos_request_active(&cl->max_qos)) {
+					if (freq_qos_update_request(&cl->max_qos,
+								    FREQ_QOS_MAX_DEFAULT_VALUE) < 0)
+						clpc->update_errors++;
 				}
 				continue;
 			}
@@ -2558,8 +3065,11 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 					cpufreq_cpu_put(policy);
 				}
 			}
+			qos_khz = cl->max_khz;
+			if (cl->adapter_khz && (!qos_khz || cl->adapter_khz < qos_khz))
+				qos_khz = cl->adapter_khz;
 			if (freq_qos_request_active(&cl->max_qos) &&
-			    freq_qos_update_request(&cl->max_qos, cl->max_khz ?:
+			    freq_qos_update_request(&cl->max_qos, qos_khz ?:
 						    FREQ_QOS_MAX_DEFAULT_VALUE) < 0)
 				clpc->update_errors++;
 		}
@@ -2779,7 +3289,8 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 			 !clpc->gpu_on && !clpc->gpu_dense_streak &&
 			 !READ_ONCE(clpc->ane_qos_khz) &&
 			 !apple_clpc_board_limited(clpc) &&
-			 !apple_clpc_power_limited(clpc));
+			 !apple_clpc_power_limited(clpc) &&
+			 !apple_clpc_adapter_limited(clpc));
 }
 
 static void apple_clpc_run(struct apple_clpc *clpc)
@@ -2960,6 +3471,31 @@ static int apple_clpc_status_show(struct seq_file *s, void *unused)
 		seq_printf(s, "smc power mode: high power %s, low power %s (%u records sent)\n",
 			   clpc->high_power_sent ? "on" : "off",
 			   clpc->low_power_sent ? "on" : "off", clpc->zetm_seq);
+	if (clpc->smc_np) {
+		if (!READ_ONCE(clpc->adapter_keys_checked)) {
+			seq_puts(s, "adapter cap: unchecked\n");
+		} else if (!READ_ONCE(clpc->adapter_keys_supported)) {
+			seq_puts(s, "adapter cap: unsupported\n");
+		} else if (READ_ONCE(clpc->adapter_cap_active)) {
+			seq_printf(s, "adapter cap: active soc %u%% acpw %u mW target %u mW pstr %d mW gpu cap %u mW",
+				   READ_ONCE(clpc->adapter_soc),
+				   READ_ONCE(clpc->adapter_acpw_mw),
+				   READ_ONCE(clpc->adapter_target_mw),
+				   READ_ONCE(clpc->adapter_pstr_mw),
+				   READ_ONCE(clpc->adapter_gpu_cap_mw));
+			for (i = 0; i < clpc->nr_clusters; i++) {
+				unsigned int khz = READ_ONCE(clpc->clusters[i].adapter_khz);
+
+				if (khz)
+					seq_printf(s, " cpu%u %u",
+						   clpc->clusters[i].policy_cpu, khz);
+			}
+			seq_puts(s, "\n");
+		} else {
+			seq_printf(s, "adapter cap: idle soc %u%%\n",
+				   READ_ONCE(clpc->adapter_soc));
+		}
+	}
 	if (clpc->gpu_pmgr) {
 		seq_printf(s, "gpu: powered %u for %u ms, pmp limited ", clpc->gpu_on,
 			   clpc->gpu_on ? jiffies_to_msecs(jiffies - clpc->gpu_on_since) : 0);
@@ -3134,6 +3670,9 @@ static void apple_clpc_stop(void *data)
 	 * steps the cap again, so drop it rather than leave the last one held.
 	 */
 	if (clpc->gpu) {
+		clpc->low_power_gpu_cap_mw = 0;
+		clpc->adapter_gpu_cap_mw = 0;
+		clpc->adapter_cap_active = false;
 		WRITE_ONCE(clpc->gpu->cap_mw, 0);
 		WRITE_ONCE(clpc->gpu->cap_level, 0);
 	}
@@ -3943,14 +4482,17 @@ static int apple_clpc_probe(struct platform_device *pdev)
 		return ret;
 
 	/*
-	 * Allocate the GPU handle for PMC-backed GPU demand or a standalone
-	 * low-power GPU cap (apple,low-power-gpu-cap).
+	 * Allocate the GPU handle for PMC-backed GPU demand, a standalone
+	 * low-power GPU cap (apple,low-power-gpu-cap), or a low-battery AC
+	 * adapter cap (apple,smc).
 	 */
 	if ((clpc->has_pmc && (clpc->hw->gpu_input || clpc->hw->gpu_dense)) ||
-	    clpc->gpu_power_cap) {
+	    clpc->gpu_power_cap || clpc->smc_np) {
 		clpc->gpu = kzalloc_obj(*clpc->gpu);
 		if (!clpc->gpu)
 			return -ENOMEM;
+		clpc->gpu->has_demand = clpc->has_pmc &&
+					(clpc->hw->gpu_input || clpc->hw->gpu_dense);
 		kref_init(&clpc->gpu->ref);
 		spin_lock_init(&clpc->gpu->lock);
 		ret = devm_add_action_or_reset(dev, apple_clpc_gpu_owner_put, clpc->gpu);
@@ -3963,7 +4505,7 @@ static int apple_clpc_probe(struct platform_device *pdev)
 		if (ret)
 			return ret;
 	}
-	if (clpc->low_power_khz && clpc->low_power_mw) {
+	if ((clpc->low_power_khz && clpc->low_power_mw) || clpc->smc_np) {
 		clpc->power_idle = devm_kcalloc(dev, nr_cpu_ids,
 						sizeof(*clpc->power_idle),
 						GFP_KERNEL);
@@ -4027,7 +4569,9 @@ static int apple_clpc_probe(struct platform_device *pdev)
 
 	clpc->profile = PLATFORM_PROFILE_BALANCED;
 	clpc->power_next = jiffies;
-	if (clpc->low_power_khz || clpc->has_all_core)
+	clpc->adapter_next = jiffies;
+	clpc->adapter_pstr_mw = -1;
+	if (clpc->low_power_khz || clpc->has_all_core || clpc->smc_np)
 		apple_clpc_policy_nb_register(clpc);
 	if (has_profile) {
 		struct device *ppdev;
@@ -4072,9 +4616,11 @@ static int apple_clpc_suspend(struct device *dev)
 static int apple_clpc_resume(struct device *dev)
 {
 	struct apple_clpc *clpc = dev_get_drvdata(dev);
+	bool was_adapter_limited;
 	unsigned int cpu, i;
 
 	mutex_lock(&clpc->sample_lock);
+	was_adapter_limited = apple_clpc_adapter_limited(clpc);
 	if (clpc->wall)
 		for_each_possible_cpu(cpu)
 			clpc->wall[cpu] = 0;
@@ -4097,22 +4643,30 @@ static int apple_clpc_resume(struct device *dev)
 	for (i = 0; i < clpc->nr_clusters; i++) {
 		clpc->clusters[i].max_khz = 0;
 		clpc->clusters[i].power_khz = 0;
+		WRITE_ONCE(clpc->clusters[i].adapter_khz, 0);
 		clpc->clusters[i].all_core_held = false;
 	}
-	if (clpc->gpu && READ_ONCE(clpc->gpu->cap_mw)) {
-		WRITE_ONCE(clpc->gpu->cap_mw, clpc->low_power_mw);
-		WRITE_ONCE(clpc->gpu->cap_level, 0);
-	}
+	WRITE_ONCE(clpc->adapter_cap_active, false);
+	WRITE_ONCE(clpc->adapter_target_mw, 0);
+	WRITE_ONCE(clpc->adapter_pstr_mw, -1);
+	WRITE_ONCE(clpc->adapter_gpu_cap_mw, 0);
+	clpc->adapter_errors = 0;
+	clpc->adapter_next = jiffies;
+	if (clpc->low_power_gpu_cap_mw)
+		clpc->low_power_gpu_cap_mw = clpc->low_power_mw;
+	apple_clpc_publish_gpu_cap(clpc);
 	clpc->power_next = jiffies;
 	clpc->cpg_keepalive_synced = false;
 	apple_clpc_cpg_keepalive_set(clpc, false, true);
 	WRITE_ONCE(clpc->stopped, false);
 	/*
-	 * Clearing max_khz above invalidates the cached low-power ceilings;
-	 * schedule one pass after wake so static ceilings (low_power_mw == 0)
-	 * and idle-timer systems restore max_khz and refresh max_qos.
+	 * Clearing max_khz/adapter_khz above invalidates the cached ceilings;
+	 * schedule one pass after wake so static ceilings (low_power_mw == 0),
+	 * standalone CLPC adapter ceilings, and idle-timer systems refresh
+	 * max_qos promptly.
 	 */
-	if (clpc->low_power_khz && READ_ONCE(clpc->low_power))
+	if ((clpc->low_power_khz && READ_ONCE(clpc->low_power)) ||
+	    was_adapter_limited)
 		atomic_set(&clpc->policy_recreated, 1);
 	/* A board ceiling held into the sleep drops at the first sample. */
 	apple_clpc_queue(clpc, !clpc->has_all_core);

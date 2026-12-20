@@ -2351,6 +2351,390 @@ static void apple_clpc_resume_static_low_power_test(struct kunit *test)
 	free_cpumask_var(clpc->covered);
 }
 
+static bool apple_clpc_adapter_test_drop_buic;
+static bool apple_clpc_adapter_test_bad_pstr;
+static int apple_clpc_adapter_test_key_err;
+
+static int apple_clpc_test_adapter_key_info(struct apple_smc *smc, smc_key key,
+					    struct apple_smc_key_info *info)
+{
+	if (apple_clpc_adapter_test_key_err)
+		return apple_clpc_adapter_test_key_err;
+	memset(info, 0, sizeof(*info));
+	info->flags = APPLE_SMC_READABLE;
+	if (key == SMC_KEY(CHIS) || key == SMC_KEY(ACPW)) {
+		info->size = sizeof(u32);
+		info->type_code = _SMC_KEY("ui32");
+		return 0;
+	}
+	if (key == SMC_KEY(BUIC)) {
+		if (apple_clpc_adapter_test_drop_buic)
+			return -EIO;
+		info->size = sizeof(u8);
+		info->type_code = _SMC_KEY("ui8 ");
+		return 0;
+	}
+	if (key == SMC_KEY(PSTR)) {
+		info->size = sizeof(u32);
+		info->type_code = apple_clpc_adapter_test_bad_pstr ?
+				  _SMC_KEY("ui32") : _SMC_KEY("flt ");
+		return 0;
+	}
+	return -ENOENT;
+}
+
+static void apple_clpc_adapter_key_validation_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct device_node smc_np = {};
+	struct apple_smc *dummy_smc = (struct apple_smc *)0x1234;
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	clpc->smc_np = &smc_np;
+	clpc->smc = dummy_smc;
+	apple_clpc_adapter_test_drop_buic = false;
+	apple_clpc_adapter_test_bad_pstr = false;
+	apple_clpc_adapter_test_key_err = 0;
+	kunit_activate_static_stub(test, apple_clpc_smc_key_info,
+				   apple_clpc_test_adapter_key_info);
+
+	/* Transient SMC errors must not permanently disable validation. */
+	apple_clpc_adapter_test_key_err = -EBUSY;
+	KUNIT_EXPECT_FALSE(test, apple_clpc_validate_adapter_keys(clpc));
+	KUNIT_EXPECT_FALSE(test, clpc->adapter_keys_checked);
+	apple_clpc_adapter_test_key_err = -EAGAIN;
+	KUNIT_EXPECT_FALSE(test, apple_clpc_validate_adapter_keys(clpc));
+	KUNIT_EXPECT_FALSE(test, clpc->adapter_keys_checked);
+	apple_clpc_adapter_test_key_err = -ETIMEDOUT;
+	KUNIT_EXPECT_FALSE(test, apple_clpc_validate_adapter_keys(clpc));
+	KUNIT_EXPECT_FALSE(test, clpc->adapter_keys_checked);
+	apple_clpc_adapter_test_key_err = 0;
+
+	/* Laptop with CHIS, ACPW, BUIC, and flt PSTR enables adapter cap. */
+	KUNIT_EXPECT_TRUE(test, apple_clpc_validate_adapter_keys(clpc));
+	KUNIT_EXPECT_TRUE(test, clpc->adapter_keys_checked);
+	KUNIT_EXPECT_TRUE(test, clpc->adapter_keys_supported);
+
+	/* Desktop without BUIC (-EIO from SMC) disables adapter cap on first check. */
+	clpc->adapter_keys_checked = false;
+	clpc->adapter_keys_supported = false;
+	apple_clpc_adapter_test_drop_buic = true;
+	KUNIT_EXPECT_FALSE(test, apple_clpc_validate_adapter_keys(clpc));
+	KUNIT_EXPECT_TRUE(test, clpc->adapter_keys_checked);
+	KUNIT_EXPECT_FALSE(test, clpc->adapter_keys_supported);
+
+	/* Non-flt PSTR is rejected and latched. */
+	clpc->adapter_keys_checked = false;
+	clpc->adapter_keys_supported = false;
+	apple_clpc_adapter_test_drop_buic = false;
+	apple_clpc_adapter_test_bad_pstr = true;
+	KUNIT_EXPECT_FALSE(test, apple_clpc_validate_adapter_keys(clpc));
+	KUNIT_EXPECT_TRUE(test, clpc->adapter_keys_checked);
+	apple_clpc_adapter_test_bad_pstr = false;
+}
+
+static void apple_clpc_adapter_cap_policy_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_clpc_gpu *gpu = kunit_kzalloc(test, sizeof(*gpu), GFP_KERNEL);
+	struct device_node smc_np = {};
+	struct apple_clpc_policy_snap snap[APPLE_CLPC_MAX_CLUSTERS] = {};
+	unsigned int target_140, target_70, floor_140, delta_140, khz = 0;
+	int step, pick;
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_NOT_NULL(test, gpu);
+	clpc->gpu = gpu;
+	clpc->smc_np = &smc_np;
+	clpc->low_power_khz = 2800000;
+	clpc->low_power_mw = 15000;
+	clpc->gpu_power_cap = true;
+	clpc->has_pmc = true;
+	clpc->nr_clusters = 2;
+
+	/* Target math and bounds: 92% of ACPW, invalid/out-of-range -> 0. */
+	target_140 = apple_clpc_adapter_target_mw(140000);
+	target_70 = apple_clpc_adapter_target_mw(70000);
+	KUNIT_EXPECT_EQ(test, target_140, 128800u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_adapter_target_mw(100000), 92000u);
+	KUNIT_EXPECT_EQ(test, target_70, 64400u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_adapter_target_mw(0), 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_adapter_target_mw(1000), 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_adapter_target_mw(1000000), 0u);
+
+	/* SoC hysteresis: engage <= 25%, stay active 26..29%, release >= 30% or AC off. */
+	KUNIT_EXPECT_FALSE(test, apple_clpc_adapter_should_cap(false, true, 26, 140000));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_adapter_should_cap(false, true, 25, 140000));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_adapter_should_cap(true, true, 29, 140000));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_adapter_should_cap(true, true, 30, 140000));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_adapter_should_cap(true, false, 20, 140000));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_adapter_should_cap(true, true, 20, 0));
+
+	/* Deadband: > target steps down, < 90% steps up, [90%..100%] holds. */
+	KUNIT_EXPECT_EQ(test, apple_clpc_adapter_step_dir(135000, target_140), -1);
+	KUNIT_EXPECT_EQ(test, apple_clpc_adapter_step_dir(125000, target_140), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_adapter_step_dir(110000, target_140), 1);
+
+	/* Light GPU load (<= floor) leaves GPU uncapped and spills straight to CPUs. */
+	clpc->adapter_cap_active = true;
+	clpc->adapter_target_mw = target_140;
+	floor_140 = apple_clpc_adapter_gpu_floor_mw(target_140);
+	delta_140 = apple_clpc_adapter_gpu_delta_mw(target_140);
+	gpu->active = true;
+	gpu->power_mw = 3000;
+	KUNIT_EXPECT_EQ(test, apple_clpc_adapter_gpu_down(clpc, -1), -1);
+	KUNIT_EXPECT_EQ(test, clpc->adapter_gpu_cap_mw, 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(gpu), 0u);
+
+	/* GPU-first shedding seeded from live gpu->power_mw (80 W). */
+	gpu->power_mw = 80000;
+
+	step = apple_clpc_adapter_gpu_down(clpc, -1);
+	KUNIT_EXPECT_EQ(test, step, 0);
+	KUNIT_EXPECT_EQ(test, clpc->adapter_gpu_cap_mw, 80000u - delta_140);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(gpu), 80000u - delta_140);
+	KUNIT_EXPECT_GT(test, apple_clpc_gpu_power_cap_level(gpu, NULL), 0u);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_adapter_limited(clpc));
+
+	/* Walk GPU cap down to floor; next step spills over to busy CPU cluster only. */
+	while (clpc->adapter_gpu_cap_mw > floor_140)
+		KUNIT_EXPECT_EQ(test, apple_clpc_adapter_gpu_down(clpc, -1), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_adapter_gpu_down(clpc, -1), -1);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(gpu, NULL),
+			(unsigned int)APPLE_CLPC_GPU_CAP_MAX_LEVEL);
+
+	/* Cluster 0 idle, Cluster 1 busy -> only Cluster 1 steps down. */
+	snap[0] = (struct apple_clpc_policy_snap){
+		.valid = true, .min_freq = 1000000, .max_freq = 4000000,
+		.adapter_down_khz = 3600000, .adapter_up_khz = 4000000,
+	};
+	snap[1] = (struct apple_clpc_policy_snap){
+		.valid = true, .min_freq = 1000000, .max_freq = 4200000,
+		.adapter_down_khz = 3800000, .adapter_up_khz = 4200000,
+	};
+	clpc->clusters[0].busy = 10;
+	clpc->clusters[1].busy = 90;
+	pick = apple_clpc_pick_adapter_step_snap(clpc, snap, -1, &khz);
+	KUNIT_EXPECT_EQ(test, pick, 1);
+	KUNIT_EXPECT_EQ(test, khz, 3800000u);
+	clpc->clusters[1].adapter_khz = khz;
+
+	/* Recovery: CPU cluster steps back up first, then GPU steps up to clear. */
+	pick = apple_clpc_pick_adapter_step_snap(clpc, snap, 1, &khz);
+	KUNIT_EXPECT_EQ(test, pick, 1);
+	KUNIT_EXPECT_EQ(test, khz, 0u);
+	clpc->clusters[1].adapter_khz = khz;
+	KUNIT_EXPECT_EQ(test, apple_clpc_pick_adapter_step_snap(clpc, snap, 1, &khz), -1);
+
+	while (clpc->adapter_gpu_cap_mw)
+		apple_clpc_adapter_gpu_up(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(gpu), 0u);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_adapter_limited(clpc));
+
+	/* Adapter wattage swap (140 W -> 70 W) clamps existing GPU cap immediately. */
+	clpc->adapter_gpu_cap_mw = 100000;
+	clpc->adapter_target_mw = target_70;
+	KUNIT_EXPECT_EQ(test, apple_clpc_adapter_gpu_down(clpc, 0), 0);
+	KUNIT_EXPECT_EQ(test, clpc->adapter_gpu_cap_mw, target_70);
+
+	/* Coexistence with low-power cap: stricter wins, leaving low-power keeps adapter. */
+	clpc->low_power = true;
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, 0), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(gpu), 15000u);
+	clpc->low_power = false;
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, 0), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(gpu), target_70);
+
+	/* Clear releases everything cleanly. */
+	apple_clpc_adapter_clear(clpc);
+	KUNIT_EXPECT_FALSE(test, clpc->adapter_cap_active);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(gpu), 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(gpu, NULL), 0u);
+}
+
+struct apple_clpc_adapter_stub_state {
+	int state_ret;
+	bool soc_valid_on_err;
+	bool ac_online;
+	u8 soc;
+	unsigned int acpw_mw;
+	int pstr_mw;
+};
+
+static struct apple_clpc_adapter_stub_state apple_clpc_adapter_stub;
+
+static int apple_clpc_test_read_adapter_state(struct apple_clpc *clpc,
+					      bool *ac_online, u8 *soc,
+					      unsigned int *acpw_mw)
+{
+	if (apple_clpc_adapter_stub.state_ret) {
+		if (apple_clpc_adapter_stub.soc_valid_on_err)
+			*soc = apple_clpc_adapter_stub.soc;
+		return apple_clpc_adapter_stub.state_ret;
+	}
+	*ac_online = apple_clpc_adapter_stub.ac_online;
+	*soc = apple_clpc_adapter_stub.soc;
+	*acpw_mw = apple_clpc_adapter_stub.acpw_mw;
+	return 0;
+}
+
+static int apple_clpc_test_read_pstr_mw(struct apple_clpc *clpc)
+{
+	return apple_clpc_adapter_stub.pstr_mw;
+}
+
+static void apple_clpc_adapter_profile_limit_test(struct kunit *test)
+{
+	struct apple_clpc_work_probe *probe = kunit_kzalloc(test, sizeof(*probe), GFP_KERNEL);
+	struct apple_clpc_gpu *gpu = kunit_kzalloc(test, sizeof(*gpu), GFP_KERNEL);
+	struct device_node smc_np = {};
+	struct device dev = {};
+	struct apple_clpc *clpc;
+	unsigned long now;
+
+	KUNIT_ASSERT_NOT_NULL(test, probe);
+	KUNIT_ASSERT_NOT_NULL(test, gpu);
+	clpc = &probe->clpc;
+	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&clpc->covered, GFP_KERNEL));
+	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&clpc->clusters[0].cpus, GFP_KERNEL));
+	cpumask_copy(clpc->covered, cpu_possible_mask);
+	mutex_init(&clpc->sample_lock);
+	mutex_init(&clpc->qos_lock);
+	INIT_DELAYED_WORK(&clpc->work, apple_clpc_test_work_run);
+	INIT_DEFERRABLE_WORK(&clpc->idle_work, apple_clpc_test_idle_work_run);
+	clpc->hw = &apple_clpc_hw_generic;
+	clpc->smc_np = &smc_np;
+	clpc->gpu = gpu;
+	clpc->adapter_keys_checked = true;
+	clpc->adapter_keys_supported = true;
+	clpc->nr_clusters = 1;
+	gpu->active = true;
+	gpu->power_mw = 80000;
+	dev_set_drvdata(&dev, clpc);
+
+	kunit_activate_static_stub(test, apple_clpc_read_adapter_state,
+				   apple_clpc_test_read_adapter_state);
+	kunit_activate_static_stub(test, apple_clpc_read_pstr_mw,
+				   apple_clpc_test_read_pstr_mw);
+
+	/* Healthy battery stays idle and backs off polling to IDLE_MS (30 s). */
+	apple_clpc_adapter_stub = (struct apple_clpc_adapter_stub_state){
+		.ac_online = true, .soc = 80, .acpw_mw = 0, .pstr_mw = 150000,
+	};
+	clpc->power_next = jiffies;
+	clpc->adapter_next = jiffies;
+	now = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_FALSE(test, clpc->adapter_cap_active);
+	KUNIT_EXPECT_EQ(test, clpc->adapter_soc, (u8)80);
+	KUNIT_EXPECT_GE(test, (long)(clpc->adapter_next - now),
+			(long)msecs_to_jiffies(APPLE_CLPC_ADAPTER_IDLE_MS - 100));
+
+	/* Low battery + overload engages cap immediately at 1 s cadence. */
+	apple_clpc_adapter_stub = (struct apple_clpc_adapter_stub_state){
+		.ac_online = true, .soc = 25, .acpw_mw = 140000, .pstr_mw = 145000,
+	};
+	clpc->power_next = jiffies;
+	clpc->adapter_next = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_TRUE(test, clpc->adapter_cap_active);
+	KUNIT_EXPECT_GT(test, clpc->adapter_gpu_cap_mw, 0u);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_adapter_limited(clpc));
+
+	/* Offline cluster drops its adapter ceiling instead of staying stuck limited. */
+	clpc->clusters[0].adapter_khz = 3000000;
+	clpc->power_next = jiffies;
+	clpc->adapter_next = jiffies + HZ;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].adapter_khz, 0u);
+
+	/* Fast release: load drops below 50% of target -> clears caps in 1 tick. */
+	apple_clpc_adapter_stub.pstr_mw = 40000;
+	clpc->clusters[0].adapter_khz = 3000000;
+	clpc->power_next = jiffies;
+	clpc->adapter_next = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_TRUE(test, clpc->adapter_cap_active);
+	KUNIT_EXPECT_EQ(test, clpc->adapter_gpu_cap_mw, 0u);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].adapter_khz, 0u);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_adapter_limited(clpc));
+
+	/* Transient read errors / PD blip hold cap for 2 ticks, clear on 3rd. */
+	apple_clpc_adapter_stub.pstr_mw = 145000;
+	clpc->power_next = jiffies;
+	clpc->adapter_next = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_adapter_limited(clpc));
+
+	apple_clpc_adapter_stub.state_ret = -ENODATA;
+	apple_clpc_adapter_stub.soc_valid_on_err = false;
+	clpc->power_next = jiffies;
+	clpc->adapter_next = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_TRUE(test, clpc->adapter_cap_active);
+	KUNIT_EXPECT_EQ(test, clpc->adapter_errors, (u8)1);
+	KUNIT_EXPECT_EQ(test, clpc->adapter_soc, (u8)25);
+
+	/* Valid BUIC with out-of-range ACPW (-ENODATA) still refreshes adapter_soc. */
+	apple_clpc_adapter_stub.soc_valid_on_err = true;
+	apple_clpc_adapter_stub.soc = 26;
+	clpc->power_next = jiffies;
+	clpc->adapter_next = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_TRUE(test, clpc->adapter_cap_active);
+	KUNIT_EXPECT_EQ(test, clpc->adapter_errors, (u8)2);
+	KUNIT_EXPECT_EQ(test, clpc->adapter_soc, (u8)26);
+
+	apple_clpc_adapter_stub.soc = 30;
+	clpc->power_next = jiffies;
+	clpc->adapter_next = jiffies;
+	now = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_FALSE(test, clpc->adapter_cap_active);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_adapter_limited(clpc));
+	KUNIT_EXPECT_EQ(test, clpc->adapter_soc, (u8)30);
+	KUNIT_EXPECT_GE(test, (long)(clpc->adapter_next - now),
+			(long)msecs_to_jiffies(APPLE_CLPC_ADAPTER_IDLE_MS - 100));
+
+	/* Standalone CLPC (!has_pmc) queues deferrable idle_work when supported
+	 * and leaves gpu->wake unset and apple_clpc_gpu_has_demand() false.
+	 */
+	clpc->has_pmc = false;
+	apple_clpc_gpu_wake_init(clpc);
+	KUNIT_EXPECT_NULL(test, clpc->gpu->wake);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_gpu_has_demand(NULL));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_gpu_has_demand(clpc->gpu));
+	clpc->gpu->has_demand = true;
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_has_demand(clpc->gpu));
+	clpc->gpu->has_demand = false;
+	apple_clpc_queue(clpc, true);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&clpc->idle_work));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->work));
+	cancel_delayed_work_sync(&clpc->idle_work);
+
+	/* Standalone CLPC stops polling once desktop opt-out is latched. */
+	clpc->adapter_keys_supported = false;
+	apple_clpc_queue(clpc, true);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->idle_work));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->work));
+
+	/* Standalone CLPC resume with a held adapter ceiling schedules a refresh pass. */
+	clpc->adapter_keys_supported = true;
+	clpc->clusters[0].adapter_khz = 3000000;
+	clpc->stopped = true;
+	KUNIT_EXPECT_EQ(test, apple_clpc_resume(&dev), 0);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].adapter_khz, 0u);
+	KUNIT_EXPECT_EQ(test, atomic_read(&clpc->policy_recreated), 1);
+	flush_delayed_work(&clpc->work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&probe->work_runs), 1);
+
+	WRITE_ONCE(clpc->stopped, true);
+	cancel_delayed_work_sync(&clpc->work);
+	cancel_delayed_work_sync(&clpc->idle_work);
+	free_cpumask_var(clpc->clusters[0].cpus);
+	free_cpumask_var(clpc->covered);
+}
+
 static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_step_khz_test),
 	KUNIT_CASE(apple_clpc_steps_first_test),
@@ -2371,6 +2755,9 @@ static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_policy_lifecycle_test),
 	KUNIT_CASE(apple_clpc_float_to_mw_test),
 	KUNIT_CASE(apple_clpc_resume_static_low_power_test),
+	KUNIT_CASE(apple_clpc_adapter_key_validation_test),
+	KUNIT_CASE(apple_clpc_adapter_cap_policy_test),
+	KUNIT_CASE(apple_clpc_adapter_profile_limit_test),
 	{}
 };
 
