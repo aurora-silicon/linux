@@ -12406,7 +12406,13 @@ impl Queue {
                 },
             )?;
             if let Built::Returned(sc) = built {
-                self.release_sksm_compute(sc, &self.stamp_slot, &mut None, false);
+                let qid = sc.qid;
+                if self.release_sksm_compute(sc, &self.stamp_slot, &mut None, false) {
+                    let _ = self.qid.compare_exchange(
+                        qid, NO_QID, Ordering::AcqRel, Ordering::Acquire,
+                    );
+                    self.vm.note_quarantine();
+                }
             }
         }
         if renders {
@@ -12449,7 +12455,9 @@ impl Queue {
                 },
             )?;
             if let Built::Returned(sr) = built {
-                self.release_sksm_render(sr, &self.render_stamp_slot, &mut None, false);
+                if self.release_sksm_render(sr, &self.render_stamp_slot, &mut None, false) {
+                    self.vm.note_quarantine();
+                }
             }
         }
         if computes && channels > 1 {
@@ -14238,6 +14246,44 @@ mod render_overlap_tests {
         for _ in 0..3 { assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Retry); }
         assert_eq!(park_retry_step(true, true, &mut n), ParkStep::Park);
         for _ in 0..3 { assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Retry); }
+    }
+    #[test]
+    fn test_g17p_parking_gate() {
+        let mut tier3 = 0usize;
+        let mut classic = 0usize;
+        let mut g17p_hal200 = 0usize;
+        let mut m5_family = 0usize;
+        for spec in crate::chip::CHIPS.iter() {
+            let is_g17p = crate::fw::Firmware::spec_is_g17p(spec);
+            if spec.is_tier3() {
+                assert!(!is_g17p);
+                tier3 += 1;
+            } else if spec.is_classic() {
+                assert!(!is_g17p);
+                classic += 1;
+            } else if spec.is_m5_family() {
+                assert!(!is_g17p);
+                m5_family += 1;
+            } else {
+                assert!(is_g17p);
+                g17p_hal200 += 1;
+            }
+        }
+        assert!(tier3 >= 8);
+        assert!(classic >= 6);
+        assert!(g17p_hal200 >= 3);
+        assert!(m5_family >= 7);
+        assert!(crate::chip::CHIPS.iter().any(|s| {
+            s.is_g17p_silicon() && !crate::fw::Firmware::spec_is_g17p(s)
+        }));
+        assert!(crate::fw::Firmware::spec_is_g17p(crate::chip::lookup_by_id(0x6040).unwrap()));
+        assert!(crate::fw::Firmware::spec_is_g17p(crate::chip::lookup_by_id(0x6041).unwrap()));
+        assert!(crate::fw::Firmware::spec_is_g17p(crate::chip::lookup_by_id(0x8140).unwrap()));
+        assert!(!crate::fw::Firmware::spec_is_g17p(crate::chip::lookup_by_id(0x8103).unwrap()));
+        assert!(!crate::fw::Firmware::spec_is_g17p(crate::chip::lookup_by_id(0x6021).unwrap()));
+        assert!(!crate::fw::Firmware::spec_is_g17p(crate::chip::lookup_by_id(0x8132).unwrap()));
+        assert!(!crate::fw::Firmware::spec_is_g17p(crate::chip::lookup_by_id(0x6050).unwrap()));
+        assert!(!crate::fw::Firmware::spec_is_g17p(crate::chip::lookup_by_id(0x8142).unwrap()));
     }
     #[test]
     fn test_tvb_defer_ignores_eagain_race() {

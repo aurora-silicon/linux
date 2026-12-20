@@ -10345,8 +10345,12 @@ impl Firmware {
         }
     }
 
+    pub(crate) const fn spec_is_g17p(spec: &ChipSpec) -> bool {
+        !spec.is_classic_or_tier3() && !spec.is_m5_family()
+    }
+
     pub(crate) fn is_g17p(&self) -> bool {
-        !self.spec.is_classic() && !self.spec.is_m5_family()
+        Self::spec_is_g17p(self.spec)
     }
 
     pub(crate) fn render_pair_demand(&self, siblings: usize) -> usize {
@@ -10514,7 +10518,7 @@ impl Firmware {
                 }
             }
         }
-        if !self.spec.is_classic() && !self.spec.is_m5_family()
+        if self.is_g17p()
             && !self.shutdown_done.load(Ordering::Acquire) && self.is_healthy() {
             let Some(_gate) = self.try_enter_kick_gate() else { return; };
             if let Some(w) =
