@@ -4979,11 +4979,10 @@ impl Firmware {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn boot(
-        raw_dev: *mut bindings::device, _raw_pdev: *mut bindings::platform_device,
+        raw_dev: *mut bindings::device, profile: &'static AbiProfile,
         spec: &'static ChipSpec, topo: &Topology, opp: &OppTable, uat: Arc<Uat>,
         ledger: Arc<crate::gem::Ledger>, asc: IoRegion, sgx: IoRegion,
     ) -> Result<Arc<Self>> {
-        let profile = abi::select_profile(spec, raw_dev);
         let pool = FwPool::new(raw_dev, spec, uat.clone())?;
         let directory = kernel::debugfs::Dir::new(c"drm-aurora");
         let view = CachedPoolView(pool.clone());

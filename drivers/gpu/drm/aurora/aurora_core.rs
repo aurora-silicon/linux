@@ -11,6 +11,7 @@ mod driver;
 mod fence;
 mod file;
 mod fw;
+mod fw_compat;
 mod hal400;
 mod gem;
 mod initdata;
@@ -5710,7 +5711,7 @@ mod tests {
     #[test]
     fn test_compute_ti_spill_launch_profile() {
         for (id, spill) in [(0x8122, true), (0x6030, true), (0x8132, false), (0x8140, false)] {
-            let p = abi::select_profile(ok!(chip::lookup_by_id(id)), core::ptr::null_mut());
+            let p = abi::select_profile(ok!(chip::lookup_by_id(id)), None);
             eqs!(p.compute_ti_spill_launch => spill);
         }
         checks!(!abi::PROFILE_HAL300_27_0.compute_ti_spill_launch,
@@ -5718,14 +5719,13 @@ mod tests {
             !abi::PROFILE_HAL300_27_3.compute_ti_spill_launch);
     }
     #[test]
-    fn test_sksm_v26b123_refuses_older_firmware() {
-        /* The T6040 and T6041 have only their 27.2 (26B123) profile: 25G83 (26.6.2), 26.5.2, an
-         * unfilled <0 0 0> and anything before 27.2 are refused, 27.2 and later are not. */
-        for id in [0x6040, 0x6041] {
-            let spec = ok!(chip::lookup_by_id(id));
-            let spec = chip::select_sksm_for_fw(spec, [26, 6, 2]);
-            let prof = abi::select_profile(spec, core::ptr::null_mut());
-            checks!(spec.is_sksm_v26b123(), [prof.major, prof.minor, prof.patch] == [27, 2, 0]);
+    fn test_fixed_profiles_refuse_older_firmware() {
+        for spec in &chip::CHIPS {
+            if !(spec.is_classic() || spec.is_sksm_v26b123()) {
+                continue;
+            }
+            let prof = abi::select_profile(spec, None);
+            checks!([prof.major, prof.minor, prof.patch] == [27, 2, 0]);
             for old in [[26, 6, 2], [26, 5, 2], [0, 0, 0], [27, 1, 9], [27, 0, 0]] {
                 checks!(abi::firmware_predates_profile(spec, prof, old));
             }
@@ -5733,15 +5733,31 @@ mod tests {
                 checks!(!abi::firmware_predates_profile(spec, prof, new));
             }
         }
-        /* Specs with a profile for older firmware, or none of this protocol, are not refused:
-         * the J700 on 26.6.2 keeps its HAL200 spec. */
-        let j700 = chip::select_sksm_for_fw(ok!(chip::lookup_by_id(0x8140)), [26, 6, 2]);
-        checks!(!abi::firmware_predates_profile(
-            j700, abi::select_profile(j700, core::ptr::null_mut()), [26, 6, 2]));
-        for spec in chip::CHIPS.iter().filter(|s| !s.is_sksm_v26b123()) {
-            checks!(!abi::firmware_predates_profile(spec, &abi::PROFILE_HAL300_27_2, [0, 0, 0]));
-        }
     }
+
+    #[test]
+    fn test_firmware_ownership() {
+        for base in chip::CHIPS.iter() {
+            for ver in [[26, 6, 2], [27, 0, 0], [27, 1, 9], [27, 2, 0], [27, 3, 0]] {
+                let spec = chip::select_sksm_for_fw(base, ver);
+                let prof = abi::select_profile(spec, Some(ver));
+                let eligible = driver::should_bind_generation(spec.gpu_gen, true, -1, -1)
+                    && !abi::firmware_predates_profile(spec, prof, ver);
+                let expected = match spec.gpu_gen {
+                    13 | 14 => false,
+                    15 | 16 => ver >= [27, 2, 0],
+                    _ => true,
+                };
+                eqs!(eligible => expected);
+            }
+        }
+        let old = [26, 6, 2];
+        let dual = chip::select_sksm_for_fw(ok!(chip::lookup_by_id(0x8140)), old);
+        let prof = abi::select_profile(dual, Some(old));
+        checks!([prof.major, prof.minor, prof.patch] == old,
+            !abi::firmware_predates_profile(dual, prof, old));
+    }
+
     #[test]
     fn test_classic_fragment_attachments() {
         for (id, classic) in [(0x8122, true), (0x8132, true), (0x6030, true), (0x8140, false)] {
@@ -9681,7 +9697,7 @@ mod tests {
     fn test_classic_priv_cluster_layout() {
         use core::ptr::null_mut as nm;
         let spec = ok!(chip::lookup_by_id(0x8132));
-        let (prof, opp) = (abi::select_profile(spec, nm()), chip::OppTable::load(nm(), false, 720));
+        let (prof, opp) = (abi::select_profile(spec, None), chip::OppTable::load(nm(), false, 720));
         let e = initdata::FwBuf::empty;
         let mk = |v: &mut KVVec<u8>, gpu_va| initdata::FwBuf {
             cpu: v.as_mut_ptr(), pages_ptr: core::ptr::null(), nr_pages: 0, gpu_va, size: v.len(),
@@ -9810,7 +9826,7 @@ mod tests {
 
         let build = |spec: &'static chip::ChipSpec| {
             let (prof, opp) =
-                (abi::select_profile(spec, nm()), chip::OppTable::load(nm(), false, 720));
+                (abi::select_profile(spec, None), chip::OppTable::load(nm(), false, 720));
             let e = initdata::FwBuf::empty;
             let mk = |v: &mut KVVec<u8>, gpu_va| initdata::FwBuf {
                 cpu: v.as_mut_ptr(), pages_ptr: core::ptr::null(), nr_pages: 0, gpu_va,
@@ -10420,7 +10436,7 @@ mod tests {
         assert!(!ring::render_ray(spec));
         assert_eq!(spec.classic_compute_seeds(), 32768);
         assert_eq!(spec.classic_compute_ctx_bytes(), 0x80000);
-        let prof = abi::select_profile(spec, core::ptr::null_mut());
+        let prof = abi::select_profile(spec, None);
         assert_eq!(abi::root_version_word(spec, prof), 0x0c8a_836f_0496_04b8);
         assert_eq!(spec.classic_layout().power_alloc_bytes, 0xc000);
 
@@ -10772,7 +10788,7 @@ mod tests {
         assert_eq!(spec.max_mesh_workgroups, 0);
         assert_eq!(spec.classic_compute_seeds(), 32768);
         assert_eq!(spec.classic_compute_ctx_bytes(), 0x80000);
-        let prof = abi::select_profile(spec, core::ptr::null_mut());
+        let prof = abi::select_profile(spec, None);
         assert_eq!(abi::root_version_word(spec, prof), 0x0c8a_836f_0496_04b8);
         let h = ok!(spec.classic_layout().handoff.as_ref());
         assert_eq!(h.property, c"apple,g16-handoff-version");
@@ -10937,7 +10953,7 @@ mod tests {
         assert_eq!(spec.classic_compute_seeds(), 32768);
         assert_eq!(spec.classic_compute_preempt_bytes(), 0x8000);
         assert_eq!(spec.classic_compute_ctx_bytes(), 0x10_0000);
-        let prof = abi::select_profile(spec, core::ptr::null_mut());
+        let prof = abi::select_profile(spec, None);
         assert_eq!(abi::root_version_word(spec, prof), 0x0c8a_836f_0496_04b8);
 
         /* G15D shares the Classic handoff contract even when the segment sizes differ. */
@@ -11396,7 +11412,7 @@ mod tests {
     #[test]
     fn test_t6040_v26b123_protocol_and_layout() {
         let spec = ok!(chip::lookup_by_id(0x6040));
-        let prof = abi::select_profile(spec, core::ptr::null_mut());
+        let prof = abi::select_profile(spec, None);
         checks!(spec.is_sksm_v26b123(), spec.has_sksm_gtp_slices(), !spec.is_m5_family(),
                 !spec.is_classic(), spec.has_flag(chip::CHIP_F_CLEAN_TABLES),
                 spec.has_flag(chip::CHIP_F_PAGE_TLBI),
@@ -12126,7 +12142,7 @@ mod tests {
         let limits = ring::RenderLimits::of(j700);
         assert!(!limits.samples8);
         assert_eq!(limits.max_tile_buffer, 49152);
-        let prof = abi::select_profile(j700, core::ptr::null_mut());
+        let prof = abi::select_profile(j700, None);
         assert_eq!(prof.abi_id, abi::PROFILE_HAL300_27_2.abi_id);
         assert_eq!(abi::root_version_word(j700, prof), abi::ROOT_VER_SKSM_26B123);
         assert!(sleep::supported(j700) && sleep::live_clients_supported(j700));
@@ -12494,7 +12510,7 @@ mod tests {
         };
         assert_eq!(spec39.uat_l1_entries(), 8);
         assert_eq!(spec39.uat_pa_mask(), 0x0000_00ff_ffff_c000);
-        let prof = abi::select_profile(&spec39, core::ptr::null_mut());
+        let prof = abi::select_profile(&spec39, None);
         let mut root_buf = [0u8; 0x100];
         initdata::fill_fw_root(
             &mut root_buf,
@@ -14552,20 +14568,20 @@ mod tests {
 
         /* /chosen/asahi,os-fw-version fallback parsing + HAL300 profile mapping. */
         eqs!(
-            abi::parse_os_fw_version(b"27.2") => Some([27, 2, 0]),
-            abi::parse_os_fw_version(b"27.2\0trailing") => Some([27, 2, 0]),
-            abi::parse_os_fw_version(b"27.0") => Some([27, 0, 0]),
-            abi::parse_os_fw_version(b"27.3.1") => Some([27, 3, 1]),
-            abi::parse_os_fw_version(b"26.6.2\0") => Some([26, 6, 2]),
-            abi::parse_os_fw_version(b"") => None,
-            abi::parse_os_fw_version(b"\0") => None,
-            abi::parse_os_fw_version(b"27") => None,
-            abi::parse_os_fw_version(b"27.") => None,
-            abi::parse_os_fw_version(b".2") => None,
-            abi::parse_os_fw_version(b"27..2") => None,
-            abi::parse_os_fw_version(b"27.2.0.1") => None,
-            abi::parse_os_fw_version(b"27.2a") => None,
-            abi::parse_os_fw_version(b"12345.0") => None,
+            crate::fw_compat::parse_os_fw_version(b"27.2") => Some([27, 2, 0]),
+            crate::fw_compat::parse_os_fw_version(b"27.2\0trailing") => Some([27, 2, 0]),
+            crate::fw_compat::parse_os_fw_version(b"27.0") => Some([27, 0, 0]),
+            crate::fw_compat::parse_os_fw_version(b"27.3.1") => Some([27, 3, 1]),
+            crate::fw_compat::parse_os_fw_version(b"26.6.2\0") => Some([26, 6, 2]),
+            crate::fw_compat::parse_os_fw_version(b"") => None,
+            crate::fw_compat::parse_os_fw_version(b"\0") => None,
+            crate::fw_compat::parse_os_fw_version(b"27") => None,
+            crate::fw_compat::parse_os_fw_version(b"27.") => None,
+            crate::fw_compat::parse_os_fw_version(b".2") => None,
+            crate::fw_compat::parse_os_fw_version(b"27..2") => None,
+            crate::fw_compat::parse_os_fw_version(b"27.2.0.1") => None,
+            crate::fw_compat::parse_os_fw_version(b"27.2a") => None,
+            crate::fw_compat::parse_os_fw_version(b"12345.0") => None,
         );
         eqs!(
             abi::hal300_profile_for_version([27, 0, 0]).abi_id => abi::FwAbiId::V27_0,
