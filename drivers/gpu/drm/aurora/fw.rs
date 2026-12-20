@@ -2798,6 +2798,19 @@ impl ActiveSlotMask {
     }
 
     #[inline]
+    pub(crate) fn clear_if_idle(&self, slot: u32, in_flight: impl Fn() -> usize) -> bool {
+        if in_flight() != 0 {
+            return false;
+        }
+        self.clear(slot);
+        if in_flight() != 0 {
+            self.set(slot);
+            return false;
+        }
+        true
+    }
+
+    #[inline]
     pub(crate) fn is_set(&self, slot: u32) -> bool {
         let idx = slot as usize;
         idx < MAX_QIDS as usize
@@ -2994,7 +3007,9 @@ fw_work_cb! {
     tier3_event_work_cb => |fw| {
         let rt = fw.tier3.lock().clone();
         if let Some(rt) = rt {
-            let more = rt.service_events(|cs, rs| fw.retire_tier3_slots_values(cs, rs));
+            let more = rt.service_events(|cs, rs| {
+                fw.retire_tier3_slots_values(cs, rs, rt.in_flight_mask())
+            });
             if more {
                 queue_work(&fw.tier3_event_work);
             } else if rt.recheck_due() {
@@ -3023,15 +3038,16 @@ unsafe extern "C" fn tier3_recheck_timer_cb(ctx: *mut c_void) -> u64 {
         guard.as_ref().map(|rt| {
             let (cs, c_ep) = rt.completed_compute_stamps();
             let (rs, r_ep) = rt.completed_render_stamp();
+            let in_flight = rt.in_flight_mask();
             let due = rt.recheck_due();
-            (cs, c_ep, rs, r_ep, due)
+            (cs, c_ep, rs, r_ep, in_flight, due)
         })
     };
-    let Some((cs, c_ep, rs, r_ep, due)) = state else {
+    let Some((cs, c_ep, rs, r_ep, in_flight, due)) = state else {
         fw.tier3_recheck_step.store(0, Ordering::Relaxed);
         return 0;
     };
-    let retired = fw.retire_tier3_slots_values(cs, rs);
+    let retired = fw.retire_tier3_slots_values(cs, rs, in_flight);
     let progressed = retired != 0 || c_ep || r_ep;
     if progressed {
         queue_work(&fw.tier3_event_work);
@@ -5975,7 +5991,9 @@ impl Firmware {
         let Some(rt) = rt else {
             return true;
         };
-        rt.drain_vm(vm_uid, |cs, rs| self.retire_tier3_slots_values(cs, rs))
+        rt.drain_vm(vm_uid, |cs, rs| {
+            self.retire_tier3_slots_values(cs, rs, rt.in_flight_mask())
+        })
     }
 
     pub(crate) fn tier3_vm_idle_trylock(&self, vm_uid: u64) -> bool {
@@ -6554,12 +6572,13 @@ impl Firmware {
                     let (saw_notif, needs_work) = rt.drain_event_notifications_hardirq();
                     let (cs, c_ep) = rt.completed_compute_stamps();
                     let (rs, r_ep) = rt.completed_render_stamp();
-                    (saw_notif, needs_work, cs, c_ep, rs, r_ep)
+                    let in_flight = rt.in_flight_mask();
+                    (saw_notif, needs_work, cs, c_ep, rs, r_ep, in_flight)
                 })
             };
             let mut queue_ev = true;
-            if let Some((saw_notif, needs_work, cs, c_ep, rs, r_ep)) = state {
-                let retired = self.retire_tier3_slots_values(cs, rs);
+            if let Some((saw_notif, needs_work, cs, c_ep, rs, r_ep, in_flight)) = state {
+                let retired = self.retire_tier3_slots_values(cs, rs, in_flight);
                 queue_ev = needs_work || saw_notif || c_ep || r_ep || retired != 0;
             }
             if queue_ev {
@@ -6605,10 +6624,7 @@ impl Firmware {
 
     #[inline]
     pub(crate) fn clear_slot_if_idle(&self, ev: u32, slot: &StampSlot) {
-        self.active_slots.clear(ev);
-        if slot.in_flight() != 0 {
-            self.active_slots.set(ev);
-        }
+        let _ = self.active_slots.clear_if_idle(ev, || slot.in_flight());
     }
 
     #[inline]
@@ -7725,16 +7741,19 @@ impl Firmware {
         &self,
         cs: [u64; crate::v27_2_rt::COMP_QUEUES],
         rs: u64,
+        in_flight_mask: u8,
     ) -> u32 {
         let gpu_ts = shim::timer_counter();
         let mut rc = 0u32;
         for qi in 0..crate::v27_2_rt::COMP_QUEUES {
             let ev = crate::v27_2_rt::COMP_EVENT_SLOTS[qi];
-            if self.active_slots.is_set(ev) {
+            if self.active_slots.is_set(ev) || (in_flight_mask & (1u8 << qi)) != 0 {
                 rc = rc.saturating_add(self.retire_tier3_slot_hardirq(ev, cs[qi], gpu_ts));
             }
         }
-        let rr = if self.active_slots.is_set(crate::v27_2_rt::FS_EVENT_SLOT) {
+        let rr = if self.active_slots.is_set(crate::v27_2_rt::FS_EVENT_SLOT)
+            || (in_flight_mask & (1u8 << crate::v27_2_rt::COMP_QUEUES)) != 0
+        {
             self.retire_tier3_slot_hardirq(crate::v27_2_rt::FS_EVENT_SLOT, rs, gpu_ts)
         } else {
             0
@@ -7749,7 +7768,7 @@ impl Firmware {
     fn retire_tier3_slots_hardirq(&self, rt: &crate::v27_2_rt::Tier3Runtime) -> u32 {
         let (cs, _) = rt.completed_compute_stamps();
         let (rs, _) = rt.completed_render_stamp();
-        self.retire_tier3_slots_values(cs, rs)
+        self.retire_tier3_slots_values(cs, rs, rt.in_flight_mask())
     }
 
     fn retire_tier3_slot_hardirq(&self, ev: u32, hw_stamp: u64, gpu_ts: u64) -> u32 {
