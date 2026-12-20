@@ -1307,9 +1307,9 @@ impl ClassicEngineTrack {
     ///   also yields to any waiting or woken same-VM non-long queue (renders or short compute)
     ///   with equal or higher effective priority ahead of `turn.queue`, preventing long compute
     ///   from starving same-VM work after `long_compute_gap_ns` expires.
-    /// - While contended (`is_contended(now)`), short compute also yields to an earlier-queued
-    ///   or woken same-VM short compute waiter so queues sharing the contended budget
-    ///   rotate fairly in arrival order instead of starving a render queue's follow-up compute.
+    /// - While contended, same-VM short queues rotate with short peers and long queues
+    ///   with long peers by effective priority, then arrival order. This lets the pipeline
+    ///   drain for a directed handoff. Short compute still ignores same-VM long waiters.
     pub(crate) fn compute_yields_to_waiter(
         &self,
         turn: ClassicTurn,
@@ -1333,7 +1333,8 @@ impl ClassicEngineTrack {
                 && !matches!(w.kind, ClassicWaitKind::LongCompute { .. });
             let same_vm_contended_comp = contended
                 && w.vm_id == vm_id
-                && matches!(w.kind, ClassicWaitKind::Compute { .. });
+                && (matches!(w.kind, ClassicWaitKind::Compute { .. })
+                    || (is_long && matches!(w.kind, ClassicWaitKind::LongCompute { .. })));
             if w.vm_id == vm_id && !same_vm_long_yield && !same_vm_contended_comp {
                 return false;
             }

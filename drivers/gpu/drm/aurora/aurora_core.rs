@@ -14255,6 +14255,50 @@ mod tests {
     }
 
     #[test]
+    fn test_classic_share_same_vm_long_compute_rotation() {
+        use kernel::dma_fence::{Fence, RawDmaFence};
+
+        let now = 1_000_000u64;
+        let a = fw::ClassicTurn { queue: 1, prio: 2 };
+        let long = fw::ClassicWaitKind::LongCompute { rt: false };
+        for prio in [1, 2] {
+            let b = fw::ClassicTurn { queue: 2, prio };
+            let mut tr = ok!(fw::ClassicEngineTrack::new());
+            tr.set_sep_long_for_test(true);
+            tr.note_contention(now);
+            let slot = stamp_slot!(a.queue);
+            let (c1, _) = ok!(slot.push(true));
+            let (c2, _) = ok!(slot.push(true));
+            ok!(tr.note_compute_for_test(1, c1, false));
+            ok!(tr.note_compute_for_test(1, c2.clone(), false));
+
+            let gate_b = ok!(tr.register_waiter(b, 1, long, None, now));
+            assert!(!tr.compute_yields_to_waiter(a, 1, true, now + fw::CLASSIC_SHARE_WINDOW_NS));
+            let mut wakes: [Option<Fence>; 2] = [None, None];
+            assert_eq!(tr.take_next_wakes(now, &mut wakes).0, 0);
+
+            // C1 frees a slot, but B cannot wake until A drains C2.
+            assert_eq!(slot.retire_hardirq(1, 1), 1);
+            assert_eq!(tr.take_next_wakes(now, &mut wakes).0, 0);
+            let peer = tr.compute_yields_to_waiter(a, 1, true, now);
+            assert!(peer);
+            assert!(!tr.compute_yields_to_waiter(a, 1, false, now));
+            let drain = ok!(tr.compute_share_blocker(1, peer, now));
+            assert_eq!(ok!(drain).raw(), c2.raw());
+
+            // A retries before the wake and must queue behind B even at equal priority.
+            assert_eq!(slot.retire_hardirq(2, 2), 1);
+            assert!(tr.compute_share_blocker(1, true, now).is_none());
+            assert!(tr.compute_yields_to_waiter(a, 1, true, now));
+            let gate_a = ok!(tr.register_waiter(a, 1, long, None, now));
+            assert_eq!(tr.take_next_wakes(now, &mut wakes).0, 1);
+            ok!(wakes[0].as_ref()).signal();
+            assert!(shim::fence_is_signaled(gate_b.raw()));
+            assert!(!shim::fence_is_signaled(gate_a.raw()));
+        }
+    }
+
+    #[test]
     fn test_classic_share_publish_and_rt() {
         use kernel::dma_fence::RawDmaFence;
 
