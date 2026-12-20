@@ -2053,6 +2053,57 @@ impl Drop for RenderPowerHold<'_> {
     fn drop(&mut self) { let _ = self.0.sksm_devctl_power_hold(false); }
 }
 
+#[pin_data]
+struct SksmIdlePower {
+    hold_ms: u32,
+    submissions: AtomicU64,
+    last_activity_ns: AtomicU64,
+    stream_held: AtomicBool,
+    release_pending: AtomicBool,
+    #[pin]
+    ctl: Mutex<power::SksmIdlePowerState>,
+}
+
+#[inline(never)]
+fn new_sksm_idle_power(
+    raw_dev: *mut bindings::device,
+    spec: &'static ChipSpec,
+) -> Result<Arc<SksmIdlePower>> {
+    let dt_ms = if !spec.is_classic_or_tier3() && !raw_dev.is_null() {
+        // SAFETY: `raw_dev` is live during `Firmware::boot`.
+        let dev: &kernel::device::Device = unsafe { kernel::device::Device::from_raw(raw_dev) };
+        match dev.of_node() {
+            Some(node) => node.get_opt_property::<u32>(c"apple,idle-off-delay-ms")?,
+            None => None,
+        }
+    } else {
+        None
+    };
+    let validated_ms = power::sksm_idle_off_delay_ms(dt_ms)?;
+    // M5 firmware manages core gating itself and rejects host keep-powered holds.
+    let hold_ms = if !spec.is_classic_or_tier3() && !spec.is_m5_family() {
+        validated_ms
+    } else {
+        power::SKSM_FW_IDLE_OFF_MS
+    };
+    if hold_ms > power::SKSM_FW_IDLE_OFF_MS && !raw_dev.is_null() {
+        // SAFETY: `raw_dev` is live during `Firmware::boot`.
+        let dev: &kernel::device::Device = unsafe { kernel::device::Device::from_raw(raw_dev) };
+        dev_info!(dev, "Aurora GPU: SKSM idle power-off hold {} ms\n", hold_ms);
+    }
+    Arc::pin_init(
+        pin_init!(SksmIdlePower {
+            hold_ms,
+            submissions: AtomicU64::new(0),
+            last_activity_ns: AtomicU64::new(0),
+            stream_held: AtomicBool::new(false),
+            release_pending: AtomicBool::new(false),
+            ctl <- new_mutex!(power::SksmIdlePowerState::new()),
+        }),
+        GFP_KERNEL,
+    )
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) enum KickGateStep {
     Enter,
@@ -2982,6 +3033,7 @@ fw_work_cb! {
         }
     };
     m5_gating_idle_work_cb => |fw| fw.run_m5_gating_idle();
+    sksm_idle_hold_work_cb => |fw| fw.run_sksm_idle_hold();
     m5_thermal_work_cb => |fw| fw.run_m5_thermal_tick();
     sksm_idle_shrink_work_cb => |fw| fw.run_sksm_idle_shrink();
     sksm_scrub_work_cb => |fw| fw.run_sksm_scrub();
@@ -4598,7 +4650,7 @@ pub(crate) struct Firmware {
     m5_thermal_last_activity_ns: AtomicU64,
     #[pin]
     m5_thermal: Mutex<KBox<M5ThermalState>>,
-    render_release_pending: AtomicBool,
+    sksm_idle_power: Arc<SksmIdlePower>,
     sksm_pb_token: AtomicU64,
     sksm_pblock_cpu: KBox<[AtomicU64; MAX_QIDS as usize]>,
     sksm_queue_va: KBox<[AtomicU64; MAX_QIDS as usize]>,
@@ -4997,6 +5049,7 @@ impl Firmware {
             sgx.read32(0xe01480) & 0xf
         } else { 0 };
         let sksm_qos = Arc::pin_init(SksmQos::new(), GFP_KERNEL)?;
+        let sksm_idle_power = new_sksm_idle_power(raw_dev, spec)?;
         let classic_initbm_live = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
         let (max_non_top_cap, top_cap) = shim::cpu_capacity_bounds();
         let wait_util_min = top_cpu_util_min(max_non_top_cap, top_cap);
@@ -5233,7 +5286,7 @@ impl Firmware {
                 m5_thermal_active: AtomicBool::new(false),
                 m5_thermal_last_activity_ns: AtomicU64::new(0),
                 m5_thermal <- new_mutex!(m5_thermal_init),
-                render_release_pending: AtomicBool::new(false), sksm_pb_token: AtomicU64::new(1),
+                sksm_idle_power, sksm_pb_token: AtomicU64::new(1),
                 sksm_pblock_cpu: sksm_pblock_cpu_init,
                 sksm_queue_va: sksm_queue_va_init,
                 init_store <- new_mutex!(None),
@@ -5342,6 +5395,8 @@ impl Firmware {
             if spec.is_m5_family() {
                 add_dwork(&fw.m5_idle_work, m5_gating_idle_work_cb)?;
                 add_dwork(&fw.m5_thermal_work, m5_thermal_work_cb)?;
+            } else if fw.sksm_idle_power.hold_ms > power::SKSM_FW_IDLE_OFF_MS {
+                add_dwork(&fw.m5_idle_work, sksm_idle_hold_work_cb)?;
             }
             fw.boot_sksm(topo, opp, &fw._asc)?;
         }
@@ -6699,6 +6754,7 @@ impl Firmware {
         if drained {
             self.maybe_clear_pmp_gpu_busy();
             self.sksm_clpc_busy_drained();
+            self.note_sksm_idle_drain();
         }
         if retired != 0 { self.note_m5_busy(); }
         if queue_idle_fl { queue_work(&self.sksm_event_work); }
@@ -7790,6 +7846,7 @@ impl Firmware {
             if self.spec.is_classic() { self.classic_power_drained(); }
             self.maybe_clear_pmp_gpu_busy();
             self.sksm_clpc_busy_drained();
+            self.note_sksm_idle_drain();
         }
         if queue_idle_fl { queue_work(&self.sksm_event_work); }
         self.note_m5_busy();
@@ -8720,6 +8777,7 @@ impl Firmware {
     #[inline]
     pub(crate) fn poke_clpc(&self) {
         self.sksm_clpc_busy_publish();
+        self.note_sksm_idle_publish();
         if self.clpc_raw.load(Ordering::Relaxed) != 0 {
             self.clpc_poking.fetch_add(1, Ordering::SeqCst);
             let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
@@ -8941,14 +8999,194 @@ impl Firmware {
         Err(ETIMEDOUT)
     }
 
+    #[inline]
+    fn note_sksm_idle_publish(&self) {
+        if self.sksm_idle_power.hold_ms <= power::SKSM_FW_IDLE_OFF_MS
+            || !self.is_healthy()
+            || self.shutdown_done.load(Ordering::Acquire)
+        {
+            return;
+        }
+        self.sksm_idle_power.last_activity_ns.store(self.power_now(), Ordering::Relaxed);
+        self.sksm_idle_power.submissions.fetch_add(1, Ordering::Release);
+        if !self.sksm_idle_power.stream_held.load(Ordering::Acquire) {
+            shim::delayed_work_mod(self.m5_idle_work(), 0);
+        }
+    }
+
+    #[inline]
+    fn note_sksm_idle_drain(&self) {
+        if self.sksm_idle_power.hold_ms <= power::SKSM_FW_IDLE_OFF_MS
+            || self.shutdown_done.load(Ordering::Acquire)
+        {
+            return;
+        }
+        self.sksm_idle_power.last_activity_ns.store(self.power_now(), Ordering::Relaxed);
+        if self.sksm_idle_power.stream_held.load(Ordering::Acquire) {
+            shim::delayed_work_arm(self.m5_idle_work(), self.sksm_idle_power.hold_ms);
+        }
+    }
+
+    fn run_sksm_idle_hold(&self) {
+        let hold_ms = self.sksm_idle_power.hold_ms;
+        if hold_ms <= power::SKSM_FW_IDLE_OFF_MS
+            || self.shutdown_done.load(Ordering::Acquire)
+            || self.sksm_parked.load(Ordering::Acquire)
+            || !self.is_healthy()
+        {
+            return;
+        }
+        let mut ctl = self.sksm_idle_power.ctl.lock();
+        if self.shutdown_done.load(Ordering::Acquire)
+            || self.sksm_parked.load(Ordering::Acquire)
+            || !self.is_healthy()
+        {
+            return;
+        }
+        let in_flight = self.any_work_in_flight();
+        let subs = self.sksm_idle_power.submissions.load(Ordering::Acquire);
+        let last_act = self.sksm_idle_power.last_activity_ns.load(Ordering::Relaxed);
+        let now = self.power_now();
+        match ctl.step_stream(now, in_flight, subs, last_act, hold_ms) {
+            power::SksmIdleHoldAction::Assert => {
+                if ctl.is_hw_held() {
+                    ctl.on_stream_asserted(now, in_flight, last_act, false);
+                } else if self.sksm_post_idle_power(false, false).is_ok() {
+                    ctl.on_stream_asserted(now, in_flight, last_act, true);
+                    self.sksm_idle_power.release_pending.store(false, Ordering::Release);
+                } else {
+                    drop(ctl);
+                    if !self.shutdown_done.load(Ordering::Acquire)
+                        && !self.sksm_parked.load(Ordering::Acquire)
+                    {
+                        shim::delayed_work_arm(self.m5_idle_work(), 1);
+                    }
+                    return;
+                }
+                self.sksm_idle_power.stream_held.store(true, Ordering::Release);
+                drop(ctl);
+                if !self.shutdown_done.load(Ordering::Acquire)
+                    && !self.sksm_parked.load(Ordering::Acquire)
+                {
+                    shim::delayed_work_arm(self.m5_idle_work(), hold_ms);
+                }
+            }
+            power::SksmIdleHoldAction::Release => {
+                if self.any_work_in_flight()
+                    || self.sksm_idle_power.submissions.load(Ordering::Acquire) != subs
+                {
+                    drop(ctl);
+                    if !self.shutdown_done.load(Ordering::Acquire)
+                        && !self.sksm_parked.load(Ordering::Acquire)
+                    {
+                        shim::delayed_work_arm(self.m5_idle_work(), hold_ms);
+                    }
+                    return;
+                }
+                self.sksm_idle_power.stream_held.store(false, Ordering::Release);
+                let release_hw = ctl.on_stream_released();
+                let mut retry = false;
+                if release_hw {
+                    match self.sksm_post_idle_power(true, true) {
+                        Ok(_) => {
+                            ctl.on_hw_released();
+                            self.sksm_idle_power.release_pending.store(false, Ordering::Release);
+                        }
+                        Err(_) => {
+                            ctl.on_hw_release_failed();
+                            self.sksm_idle_power.release_pending.store(true, Ordering::Release);
+                            retry = true;
+                        }
+                    }
+                }
+                drop(ctl);
+                if !self.shutdown_done.load(Ordering::Acquire)
+                    && !self.sksm_parked.load(Ordering::Acquire)
+                {
+                    if self.sksm_idle_power.submissions.load(Ordering::Acquire) != subs {
+                        shim::delayed_work_mod(self.m5_idle_work(), 0);
+                    } else if retry {
+                        shim::delayed_work_arm(self.m5_idle_work(), 1);
+                    }
+                }
+            }
+            power::SksmIdleHoldAction::Rearm(rem_ms) => {
+                drop(ctl);
+                if !self.shutdown_done.load(Ordering::Acquire)
+                    && !self.sksm_parked.load(Ordering::Acquire)
+                {
+                    shim::delayed_work_arm(self.m5_idle_work(), rem_ms);
+                }
+            }
+            power::SksmIdleHoldAction::None => {
+                if ctl.should_retry_release() {
+                    if self.sksm_post_idle_power(true, true).is_ok() {
+                        ctl.on_hw_released();
+                        self.sksm_idle_power.release_pending.store(false, Ordering::Release);
+                    } else {
+                        drop(ctl);
+                        if !self.shutdown_done.load(Ordering::Acquire)
+                            && !self.sksm_parked.load(Ordering::Acquire)
+                        {
+                            shim::delayed_work_arm(self.m5_idle_work(), 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn release_sksm_idle_hold(&self) {
+        if self.sksm_idle_power.hold_ms <= power::SKSM_FW_IDLE_OFF_MS {
+            return;
+        }
+        let mut ctl = self.sksm_idle_power.ctl.lock();
+        self.sksm_idle_power.stream_held.store(false, Ordering::Release);
+        let release_hw = ctl.on_stream_released();
+        if !release_hw {
+            return;
+        }
+        if !self.is_healthy() || self.stopped() {
+            ctl.on_hw_released();
+            self.sksm_idle_power.release_pending.store(false, Ordering::Release);
+            return;
+        }
+        let res = self.sksm_post_idle_power(true, true)
+            .and_then(|next| self.sksm_wait_idle_power(next, false));
+        match res {
+            Ok(()) => {
+                ctl.on_hw_released();
+                self.sksm_idle_power.release_pending.store(false, Ordering::Release);
+            }
+            Err(e) => {
+                ctl.on_hw_release_failed();
+                self.sksm_idle_power.release_pending.store(true, Ordering::Release);
+                if let Some(dev) = self.dev() {
+                    dev_warn!(dev, "Could not restore SKSM idle power-off policy: {:?}\n", e);
+                }
+            }
+        }
+    }
+
     pub(crate) fn sksm_devctl_power_hold(&self, hold: bool) -> Result {
+        let mut ctl = self.sksm_idle_power.ctl.lock();
         if !hold {
+            if !ctl.on_render_hold_released() {
+                return Ok(());
+            }
             let res = self.sksm_post_idle_power(true, true)
                 .and_then(|next| self.sksm_wait_idle_power(next, false));
-            self.render_release_pending.store(res.is_err(), Ordering::Release);
-            if let Err(e) = res {
-                if let Some(dev) = self.dev() {
-                    dev_warn!(dev, "Could not restore render idle policy: {:?}\n", e);
+            match res {
+                Ok(()) => {
+                    ctl.on_hw_released();
+                    self.sksm_idle_power.release_pending.store(false, Ordering::Release);
+                }
+                Err(e) => {
+                    ctl.on_hw_release_failed();
+                    self.sksm_idle_power.release_pending.store(true, Ordering::Release);
+                    if let Some(dev) = self.dev() {
+                        dev_warn!(dev, "Could not restore render idle policy: {:?}\n", e);
+                    }
                 }
             }
             return res;
@@ -8968,17 +9206,40 @@ impl Firmware {
             }
             Err(EAGAIN)
         })();
-        if res.is_err() && posted { let _ = self.sksm_devctl_power_hold(false); }
+        if res.is_ok() {
+            ctl.on_render_hold_acquired();
+            self.sksm_idle_power.release_pending.store(false, Ordering::Release);
+        } else if posted && !ctl.has_render_holds() && !ctl.is_stream_held() {
+            let rel = self.sksm_post_idle_power(true, true)
+                .and_then(|next| self.sksm_wait_idle_power(next, false));
+            if rel.is_ok() {
+                ctl.on_hw_released();
+                self.sksm_idle_power.release_pending.store(false, Ordering::Release);
+            } else {
+                ctl.on_hw_release_failed();
+                self.sksm_idle_power.release_pending.store(true, Ordering::Release);
+            }
+        }
         res
     }
 
     pub(crate) fn render_power_release_pending(&self) -> bool {
-        self.render_release_pending.load(Ordering::Acquire)
+        self.sksm_idle_power.release_pending.load(Ordering::Acquire)
     }
 
     pub(crate) fn retry_render_power_release(&self) {
-        if self.render_release_pending.load(Ordering::Acquire) {
-            let _ = self.sksm_devctl_power_hold(false);
+        if !self.sksm_idle_power.release_pending.load(Ordering::Acquire) {
+            return;
+        }
+        let mut ctl = self.sksm_idle_power.ctl.lock();
+        if !ctl.should_retry_release() {
+            return;
+        }
+        let res = self.sksm_post_idle_power(true, true)
+            .and_then(|next| self.sksm_wait_idle_power(next, false));
+        if res.is_ok() {
+            ctl.on_hw_released();
+            self.sksm_idle_power.release_pending.store(false, Ordering::Release);
         }
     }
 
@@ -12181,6 +12442,7 @@ impl Firmware {
             let _tx = self.sksm_tx.lock();
             self.release_m5_gating_hold();
         }
+        self.release_sksm_idle_hold();
         self.stop_m5_thermal();
         let ctx = self.clpc_ctx.lock().clone();
         if let Some(ctx) = ctx {
@@ -12700,6 +12962,8 @@ impl Firmware {
     pub(crate) fn shutdown(&self) {
         if self.shutdown_done.swap(true, Ordering::AcqRel) { return; }
         if !self.raw_dev.is_null() { shim::stage_a_sysfs_unregister(self.raw_dev); }
+        shim::delayed_work_cancel(self.m5_idle_work());
+        self.release_sksm_idle_hold();
         let was_healthy = self.healthy.swap(false, Ordering::AcqRel);
         self.unpause_sleep();
         let pending_commit: *mut c_void = swap_ptr(&self.stage_a_commit);

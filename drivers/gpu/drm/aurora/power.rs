@@ -660,3 +660,174 @@ impl ClpcBusyShare {
         }
     }
 }
+
+/// Native SKSM firmware idle power-off delay (ms); DT values at or below this leave the host
+/// idle-power hold disabled.
+pub(crate) const SKSM_FW_IDLE_OFF_MS: u32 = 2;
+/// Upper bound for DT `apple,idle-off-delay-ms` (matching the existing idle-delay policy).
+pub(crate) const SKSM_IDLE_OFF_MAX_MS: u32 = 1000;
+
+/// Validate an optional DT `apple,idle-off-delay-ms` value for SKSM GPUs.
+/// Missing DT property preserves the native 2 ms firmware delay; out-of-range values fail closed.
+pub(crate) fn sksm_idle_off_delay_ms(dt_ms: Option<u32>) -> kernel::error::Result<u32> {
+    let ms = dt_ms.unwrap_or(SKSM_FW_IDLE_OFF_MS);
+    if !(SKSM_FW_IDLE_OFF_MS..=SKSM_IDLE_OFF_MAX_MS).contains(&ms) {
+        return Err(kernel::error::code::EINVAL);
+    }
+    Ok(ms)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SksmIdleHoldAction {
+    None,
+    /// Assert `DEVCTL_IDLE_POWER_OFF(0)` (keep cores powered) for streaming work.
+    Assert,
+    /// Release streaming hold; post `DEVCTL_IDLE_POWER_OFF(1)` if no render hold remains.
+    Release,
+    /// Recheck after the given delay in milliseconds.
+    Rearm(u32),
+}
+
+/// Serialized coordinator for SKSM `DEVCTL_IDLE_POWER_OFF` transitions across both render-pair
+/// registration (`hold_render_power`) and DT-configured streaming idle holds
+/// (`apple,idle-off-delay-ms`). Keeping both callers in one state machine guarantees neither can
+/// drop the other's keep-powered hold or emit out-of-order `AllowPowerOff` records.
+pub(crate) struct SksmIdlePowerState {
+    render_holds: u32,
+    stream_held: bool,
+    hw_held: bool,
+    release_pending: bool,
+    seen_submissions: u64,
+    idle_since_ns: Option<u64>,
+}
+
+impl SksmIdlePowerState {
+    pub(crate) const fn new() -> Self {
+        Self {
+            render_holds: 0,
+            stream_held: false,
+            hw_held: false,
+            release_pending: false,
+            seen_submissions: 0,
+            idle_since_ns: None,
+        }
+    }
+
+    pub(crate) const fn is_hw_held(&self) -> bool {
+        self.hw_held
+    }
+
+    pub(crate) const fn is_stream_held(&self) -> bool {
+        self.stream_held
+    }
+
+    pub(crate) const fn has_render_holds(&self) -> bool {
+        self.render_holds > 0
+    }
+
+    pub(crate) fn on_render_hold_acquired(&mut self) {
+        self.render_holds = self.render_holds.saturating_add(1);
+        self.hw_held = true;
+        self.release_pending = false;
+    }
+
+    /// Drop one render-registration hold. Returns `true` iff firmware should now be returned to
+    /// `DEVCTL_IDLE_POWER_OFF(1)`.
+    pub(crate) fn on_render_hold_released(&mut self) -> bool {
+        self.render_holds = self.render_holds.saturating_sub(1);
+        self.render_holds == 0 && !self.stream_held && self.hw_held
+    }
+
+    pub(crate) fn on_hw_released(&mut self) {
+        self.hw_held = false;
+        self.release_pending = false;
+    }
+
+    pub(crate) fn on_hw_release_failed(&mut self) {
+        self.hw_held = true;
+        self.release_pending = true;
+    }
+
+    pub(crate) const fn should_retry_release(&self) -> bool {
+        self.release_pending && self.render_holds == 0 && !self.stream_held && self.hw_held
+    }
+
+    /// Step the streaming idle-hold policy at `now_ns` with current `in_flight`, monotonic
+    /// `submissions` counter, and `last_activity_ns` (recorded on submit and drain).
+    pub(crate) fn step_stream(
+        &mut self,
+        now_ns: u64,
+        in_flight: bool,
+        submissions: u64,
+        last_activity_ns: u64,
+        hold_ms: u32,
+    ) -> SksmIdleHoldAction {
+        let enabled = hold_ms > SKSM_FW_IDLE_OFF_MS;
+        let fresh = submissions != self.seen_submissions;
+        self.seen_submissions = submissions;
+        if in_flight {
+            self.idle_since_ns = None;
+        }
+        if !self.stream_held {
+            return if enabled && (in_flight || fresh) {
+                SksmIdleHoldAction::Assert
+            } else {
+                SksmIdleHoldAction::None
+            };
+        }
+        if in_flight {
+            return SksmIdleHoldAction::Rearm(hold_ms);
+        }
+        if !enabled {
+            return SksmIdleHoldAction::Release;
+        }
+        let act = if last_activity_ns == 0 {
+            now_ns.max(1)
+        } else {
+            last_activity_ns.min(now_ns).max(1)
+        };
+        let since = if fresh {
+            self.idle_since_ns = Some(act);
+            act
+        } else {
+            *self.idle_since_ns.get_or_insert(act)
+        };
+        let hold_ns = u64::from(hold_ms) * 1_000_000;
+        let idle = now_ns.saturating_sub(since);
+        if idle >= hold_ns {
+            SksmIdleHoldAction::Release
+        } else {
+            let rem_ms = (hold_ns - idle).div_ceil(1_000_000).clamp(1, u64::from(hold_ms)) as u32;
+            SksmIdleHoldAction::Rearm(rem_ms)
+        }
+    }
+
+    pub(crate) fn on_stream_asserted(
+        &mut self,
+        now_ns: u64,
+        in_flight: bool,
+        last_activity_ns: u64,
+        hw_asserted: bool,
+    ) {
+        self.stream_held = true;
+        self.idle_since_ns = (!in_flight).then(|| {
+            if last_activity_ns == 0 {
+                now_ns.max(1)
+            } else {
+                last_activity_ns.min(now_ns).max(1)
+            }
+        });
+        if hw_asserted {
+            self.hw_held = true;
+            self.release_pending = false;
+        }
+    }
+
+    /// Clear the streaming hold. Returns `true` iff firmware should now be returned to
+    /// `DEVCTL_IDLE_POWER_OFF(1)`.
+    pub(crate) fn on_stream_released(&mut self) -> bool {
+        self.stream_held = false;
+        self.idle_since_ns = None;
+        self.render_holds == 0 && self.hw_held
+    }
+}

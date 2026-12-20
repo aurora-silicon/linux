@@ -15356,4 +15356,77 @@ mod tests {
             fs_regs.iter().any(|&(r, v)| r == 0xa5f1 && v == plan.stages[1].resource_flags),
         );
     }
+
+    #[test]
+    fn test_sksm_idle_power_hold_policy() {
+        use power::{
+            sksm_idle_off_delay_ms, SksmIdleHoldAction as A, SksmIdlePowerState,
+            SKSM_FW_IDLE_OFF_MS, SKSM_IDLE_OFF_MAX_MS,
+        };
+        const MS: u64 = 1_000_000;
+
+        /* DT validation: missing defaults to 2 ms; 2..=1000 valid; outside fails closed. */
+        eqs!(
+            sksm_idle_off_delay_ms(None) => Ok(SKSM_FW_IDLE_OFF_MS),
+            sksm_idle_off_delay_ms(Some(2)) => Ok(2),
+            sksm_idle_off_delay_ms(Some(16)) => Ok(16),
+            sksm_idle_off_delay_ms(Some(SKSM_IDLE_OFF_MAX_MS)) => Ok(SKSM_IDLE_OFF_MAX_MS),
+        );
+        for bad in [0, 1, SKSM_IDLE_OFF_MAX_MS + 1, u32::MAX] {
+            eqs!(sksm_idle_off_delay_ms(Some(bad)).err() => Some(EINVAL));
+        }
+
+        /* At native 2 ms delay, streaming hold stays disabled. */
+        let mut s = SksmIdlePowerState::new();
+        eqs!(s.step_stream(10 * MS, true, 1, 10 * MS, 2) => A::None);
+        checks!(!s.is_stream_held(), !s.is_hw_held());
+
+        /* Streaming hold with DT 16 ms: asserts on first submission, stays held across burst,
+         * rearms until 16 ms after last activity, then releases cleanly. */
+        let mut s = SksmIdlePowerState::new();
+        eqs!(s.step_stream(1 * MS, false, 1, 1 * MS, 16) => A::Assert);
+        s.on_stream_asserted(1 * MS, false, 1 * MS, true);
+        checks!(s.is_stream_held(), s.is_hw_held());
+        /* New submission at 10 ms resets idle clock to 10 ms -> 6 ms left at 20 ms. */
+        eqs!(s.step_stream(20 * MS, false, 2, 10 * MS, 16) => A::Rearm(6));
+        /* Still busy in flight at 26 ms -> never releases, keeps hold timer armed. */
+        eqs!(s.step_stream(26 * MS, true, 2, 20 * MS, 16) => A::Rearm(16));
+        /* Drained at 30 ms -> 10 ms elapsed at 40 ms -> 6 ms left. */
+        eqs!(s.step_stream(40 * MS, false, 2, 30 * MS, 16) => A::Rearm(6));
+        /* At 46 ms (16 ms after 30 ms drain) -> Release. */
+        eqs!(s.step_stream(46 * MS, false, 2, 30 * MS, 16) => A::Release);
+        checks!(s.on_stream_released());
+        s.on_hw_released();
+        checks!(!s.is_stream_held(), !s.is_hw_held());
+
+        /* Render-registration hold and streaming hold share DEVCTL_IDLE_POWER_OFF safely:
+         * neither drops the other's hardware hold. */
+        let mut s = SksmIdlePowerState::new();
+        s.on_render_hold_acquired();
+        checks!(s.has_render_holds(), s.is_hw_held());
+        eqs!(s.step_stream(1 * MS, false, 1, 1 * MS, 16) => A::Assert);
+        s.on_stream_asserted(1 * MS, false, 1 * MS, false);
+        /* Render hold ends while streaming hold is active -> hardware stays held. */
+        checks!(!s.on_render_hold_released(), s.is_hw_held(), s.is_stream_held());
+        /* Streaming hold expires once idle -> now releases hardware. */
+        eqs!(s.step_stream(17 * MS, false, 1, 1 * MS, 16) => A::Release);
+        checks!(s.on_stream_released());
+        /* Simulated release failure records retry until a later release succeeds. */
+        s.on_hw_release_failed();
+        checks!(s.should_retry_release(), s.is_hw_held());
+        s.on_hw_released();
+        checks!(!s.should_retry_release(), !s.is_hw_held());
+
+        /* Conversely, streaming expiry while a render hold is active keeps hardware held until
+         * the render hold drops. */
+        let mut s = SksmIdlePowerState::new();
+        eqs!(s.step_stream(1 * MS, false, 1, 1 * MS, 16) => A::Assert);
+        s.on_stream_asserted(1 * MS, false, 1 * MS, true);
+        s.on_render_hold_acquired();
+        eqs!(s.step_stream(20 * MS, false, 1, 1 * MS, 16) => A::Release);
+        checks!(!s.on_stream_released(), s.is_hw_held(), s.has_render_holds());
+        checks!(s.on_render_hold_released());
+        s.on_hw_released();
+        checks!(!s.is_hw_held(), !s.has_render_holds());
+    }
 }
