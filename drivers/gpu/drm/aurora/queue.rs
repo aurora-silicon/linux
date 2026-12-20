@@ -3398,7 +3398,7 @@ impl SksmComputeGraph {
         self.bulk_scrub.fresh();
         self.bulk_scrub.mapped();
         self.needs_reconfig = true;
-        self.comp_last_pub_ns = fence::now_ns();
+        self.comp_last_pub_ns = shim::coarse_now_ns();
         self.fw.sync_and_tlbi_fw();
         Ok(())
     }
@@ -3466,7 +3466,7 @@ impl SksmComputeGraph {
             self.mapped_asid = vm.asid();
         }
         self.mapped_vm_id = vm.id;
-        self.comp_last_pub_ns = fence::now_ns();
+        self.comp_last_pub_ns = shim::coarse_now_ns();
         Ok(())
     }
     #[allow(clippy::too_many_arguments)]
@@ -3616,7 +3616,7 @@ impl SksmComputeGraph {
             ctx: ContextBinding::new(ctx.clone()), preempt, preempt_gva, usage, usage_gva, operand,
             operand_gva, context_high, fl_ctrl, fl_state, bulk: Some(bulk),
             bulk_scrub: BulkScrub::default(), pool_gva, pool_bytes: pool.total, grown_pool: None,
-            comp_last_pub_ns: fence::now_ns(), grown_pool_last_pub_ns: 0,
+            comp_last_pub_ns: shim::coarse_now_ns(), grown_pool_last_pub_ns: 0,
             fl_slot, fl_gen: 1, pool_used: false, item_prod: 0, desc_slots,
             rec_item_end: [None; SKSM_COMP_REC_SLOTS], desc_item_end: [None; SKSM_COMP_DESC_SLOTS],
             last_target_stamp: None, submitted: 0, wn_since: None, room_since: None,
@@ -3720,7 +3720,7 @@ impl SksmComputeGraph {
             pool.reinstall_g17p(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
             self.fw.sync_and_tlbi_fw();
         }
-        self.grown_pool_last_pub_ns = fence::now_ns();
+        self.grown_pool_last_pub_ns = shim::coarse_now_ns();
         Ok(self.grown_pool.replace(GrownPool { obj, blocks }))
     }
     fn vacate_grown_pool(&mut self) -> Option<GrownPool> {
@@ -4266,7 +4266,7 @@ impl SksmRenderGraph {
         self.aux_fb_dirty = [true; SKSM_RENDER_SLOTS_MAX];
         self.pb_initialized = false;
         self.needs_reconfig = true;
-        self.tvb_last_pub_ns = fence::now_ns();
+        self.tvb_last_pub_ns = shim::coarse_now_ns();
         self.fw.sync_and_tlbi_fw();
         Ok(())
     }
@@ -4329,7 +4329,7 @@ impl SksmRenderGraph {
         }
         let old = self.plan_pool.replace(GrownPool { obj, blocks });
         self.plan_pool_used = false;
-        self.plan_pool_last_pub_ns = fence::now_ns();
+        self.plan_pool_last_pub_ns = shim::coarse_now_ns();
         Ok(old)
     }
     /// Whether this graph holds a wide G17P render pool (`PbLayout::wide_render_pool`, T6041):
@@ -4612,7 +4612,7 @@ impl SksmRenderGraph {
         }
         self.aux_fb_dirty = [true; SKSM_RENDER_SLOTS_MAX];
         self.mapped_vm_id = vm.id;
-        self.tvb_last_pub_ns = fence::now_ns();
+        self.tvb_last_pub_ns = shim::coarse_now_ns();
         Ok(())
     }
     fn set_cluster_affinity(&mut self, affinity: u32) {
@@ -4897,7 +4897,7 @@ impl SksmRenderGraph {
                 metrics_client_gva, pb_scratch_gva, pb_discard_gva, tvb_gva, tvb_blocks,
                 tvb_blk_bytes, tvb_stride,
                 tvb_growth: Arc::pin_init(new_mutex!(tvb::Growth::default()), GFP_KERNEL)?,
-                tvb_published: false, tvb_last_pub_ns: fence::now_ns(), mesh_storage: None,
+                tvb_published: false, tvb_last_pub_ns: shim::coarse_now_ns(), mesh_storage: None,
                 tvb_deferred: None,
                 state_gva,
                 target_rec_gva, target_bytes, tpc_gva,
@@ -5294,7 +5294,7 @@ pub(crate) fn vacate_idle_open_g17p_compute_pools(
         [const { None }; crate::fw::SKSM_COMP_GRAPH_SLOTS];
     let mut vacated_len = 0usize;
     let mut next_wait_ns: Option<u64> = None;
-    let now = fence::now_ns();
+    let now = shim::coarse_now_ns();
     {
         let mut owners = fw.g17p_comp_pool_owners().lock();
         let mut i = 0usize;
@@ -5439,7 +5439,7 @@ pub(crate) fn vacate_open_g17p_render_pools(
     let mut vacated_len = 0usize;
     let mut next_wait_ns: Option<u64> = None;
     let mut wait = |ns: u64| next_wait_ns = Some(next_wait_ns.map_or(ns, |w| w.min(ns)));
-    let now = fence::now_ns();
+    let now = shim::coarse_now_ns();
     {
         let mut owners = fw.g17p_render_pool_owners().lock();
         let mut take = |owners: &mut KVec<SiblingOwner>, i: usize, q: &Queue, g: &mut QueueInner| {
@@ -5728,6 +5728,7 @@ pub(crate) struct Queue {
     out_fence: core::sync::atomic::AtomicPtr<core::ffi::c_void>,
     g17p_comp_pool_claimed: AtomicU32,
     tvb_idle_work: AtomicU64,
+    tvb_idle_armed: AtomicBool,
     tvb_pressure_shrink: AtomicBool,
     #[pin]
     inner: Mutex<QueueInner>,
@@ -6729,6 +6730,7 @@ impl Queue {
                 out_fence: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 g17p_comp_pool_claimed: AtomicU32::new(0),
                 tvb_idle_work: AtomicU64::new(0),
+                tvb_idle_armed: AtomicBool::new(false),
                 tvb_pressure_shrink: AtomicBool::new(false),
                 inner <- new_mutex!(QueueInner {
                     cons_bytes: 0, classic_comp: None, sksm_compute: None, sksm_siblings,
@@ -7618,7 +7620,8 @@ impl Queue {
         let parent_pipelined = parent_ts == 0 || parent_retired;
         sc.submitted = sc.submitted.wrapping_add(1);
         sc.pool_used = true;
-        sc.comp_last_pub_ns = fence::now_ns();
+        let pub_now = shim::coarse_now_ns();
+        sc.comp_last_pub_ns = pub_now;
         self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
         let wn_off = 0x4000 + wn_idx * 0x100;
         let work_node_va = sc.ctx.va() + wn_off as u64;
@@ -7857,7 +7860,7 @@ impl Queue {
         );
         if !m5_host {
             sc.started |= ring;
-            if !is_m5 && sc.grown_pool.is_some() { sc.grown_pool_last_pub_ns = fence::now_ns(); }
+            if !is_m5 && sc.grown_pool.is_some() { sc.grown_pool_last_pub_ns = pub_now; }
             self.fw.published_or_lost(
                 self.fw.ring_sksm_mailbox_doorbell(2, prio), "compute doorbell refused",
             );
@@ -8384,7 +8387,8 @@ impl Queue {
             sr.fl_gen = next_freelist_gen(sr.fl_gen);
         }
         if !sr.tvb_published { sr.publish_tvb(&self.vm); sr.tvb_published = true; }
-        sr.tvb_last_pub_ns = fence::now_ns();
+        let pub_now = shim::coarse_now_ns();
+        sr.tvb_last_pub_ns = pub_now;
         self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
         attach_cmd_timestamps(rend_slot, stamp_val, cmd, has_replay, head, prepared_ts);
         let (wn_held, wn_kicks) = wn_turn.commit(
@@ -8403,7 +8407,7 @@ impl Queue {
         let pass_seq = (kick_ts & 0xff) as u8;
         sr.submitted = sr.submitted.wrapping_add(1);
         sr.plan_pool_used = true;
-        sr.plan_pool_last_pub_ns = fence::now_ns();
+        sr.plan_pool_last_pub_ns = pub_now;
         let wn_off = 0x4000 + wn_idx * 0x100;
         let kick_record_va = sr.ctx.va() + wn_off as u64;
         let desc_off = rslot * SKSM_RENDER_DESC_STRIDE;
@@ -11385,19 +11389,21 @@ impl Queue {
             } else {
                 g.sksm_siblings.get_mut(ch - 1).map(|s| &mut *s.graph)
             };
-            match sc {
+            let r = match sc {
                 Some(sc) if sc.bulk.is_none() => sc.install_open_bulk(&self.vm, &mut pending_bulk),
                 _ => Ok(()),
+            };
+            if pending_bulk.is_none() && r.is_ok() {
+                self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
             }
+            r
         };
         if let Some(unused) = pending_bulk {
             self.vm.unmap_internal_ranges(&lay.bulk_client_ranges());
             drop(unused);
             return res;
         }
-        res?;
-        self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
-        Ok(())
+        res
     }
     fn ensure_sksm_render_bulk_unlocked(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, pair: usize,
@@ -11426,19 +11432,21 @@ impl Queue {
             } else {
                 g.render_sibling.as_mut().map(|s| &mut *s.graph)
             };
-            match sr {
+            let r = match sr {
                 Some(sr) if sr.bulk.is_none() => sr.install_open_bulk(&self.vm, &mut pending_bulk),
                 _ => Ok(()),
+            };
+            if pending_bulk.is_none() && r.is_ok() {
+                self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
             }
+            r
         };
         if let Some(unused) = pending_bulk {
             self.vm.unmap_internal_ranges(&lay.bulk_client_ranges());
             drop(unused);
             return res;
         }
-        res?;
-        self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
-        Ok(())
+        res
     }
     fn presize_new_compute_sibling(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, sc: &mut SksmComputeGraph,
@@ -11997,7 +12005,7 @@ impl Queue {
                 shim::dsb_sy();
             } else { sr.install_tvb_growth(blocks, &added, idle)?; }
             made.commit(&mut guard, added.len());
-            sr.tvb_last_pub_ns = fence::now_ns();
+            sr.tvb_last_pub_ns = shim::coarse_now_ns();
             Ok(())
         });
         let grew = installed.is_ok();
@@ -12005,19 +12013,33 @@ impl Queue {
             sr.tvb_deferred = Some(Instant::<Monotonic>::now());
         }
         drop(guard);
-        drop(g);
         if grew {
             self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
         }
+        drop(g);
         if strict && idle { installed?; }
         Ok(())
     }
+    /// Arm the idle shrink delayed work if not already armed.
+    ///
+    /// External callers must hold `self.inner` across both updating reclaimable state /
+    /// `*_last_pub_ns` and calling this helper; `run_tvb_idle_shrink` clears `tvb_idle_armed`
+    /// before trying `self.pending_kick` and `self.inner`, so the `self.inner` happens-before
+    /// edge guarantees no idle shrink can be missed.
     fn arm_tvb_idle_work(&self, delay_ms: u32) {
+        if self.tvb_idle_armed.load(Ordering::Acquire) {
+            return;
+        }
+        if self.tvb_idle_armed.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let dwork =
             self.tvb_idle_work.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx;
-        if !dwork.is_null() {
-            shim::delayed_work_arm(dwork, delay_ms.max(1));
+        if dwork.is_null() {
+            self.tvb_idle_armed.store(false, Ordering::Release);
+            return;
         }
+        shim::delayed_work_arm(dwork, delay_ms.max(1));
     }
     fn request_tvb_pressure_shrink(&self) {
         self.tvb_pressure_shrink.store(true, Ordering::Release);
@@ -12036,6 +12058,7 @@ impl Queue {
         if self.tvb_idle_work.load(Ordering::Acquire) == 0 {
             return;
         }
+        self.tvb_idle_armed.store(false, Ordering::Release);
         let pressed = self.tvb_pressure_shrink.swap(false, Ordering::AcqRel)
             || self.ledger_pressed();
         // Serialize against `Queue::kick` (`prepare_kick_unlocked`) so open-queue bulk
@@ -12047,7 +12070,7 @@ impl Queue {
             self.arm_tvb_idle_work(TVB_SHRINK_RETRY_MS);
             return;
         };
-        let now = fence::now_ns();
+        let now = shim::coarse_now_ns();
         let mut comp_reclaimed: [Option<ReclaimedComputeBulk>; COMPUTE_CHANNELS_MAX] =
             [const { None }; COMPUTE_CHANNELS_MAX];
         let mut rend_reclaimed: [Option<ReclaimedRenderBulk>; RENDER_PAIRS_MAX] =
