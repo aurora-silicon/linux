@@ -17,12 +17,6 @@ static ktime_t ktime_get(void)
 }
 #define ktime_ms_delta(a, b) ((s64)((a) - (b)))
 #define ktime_us_delta(a, b) ((s64)((a) - (b)))
-/* Only J714s reports its sleep against macOS's; these hooks stay off here. */
-static bool of_machine_is_compatible(const char *compat)
-{
-	assert(!strcmp(compat, "apple,j714s"));
-	return false;
-}
 #define BIT(n) (1UL << (n))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
@@ -957,6 +951,14 @@ int main(void)
 	unsigned int cases = 0;
 
 	setup();
+	assert(!tb_cio_test_on(&tb));
+	nhi.quirks = QUIRK_CIO_SLEEP_TRACE;
+	assert(!tb_cio_test_on(&tb));
+	nhi.quirks = QUIRK_CIO_MACOS_FRAMES;
+	assert(!tb_cio_test_on(&tb));
+	nhi.quirks |= QUIRK_CIO_SLEEP_TRACE;
+	assert(tb_cio_test_on(&tb));
+	nhi.quirks = 0;
 	for (int n = 0; n < 3; n++) {
 		assert(!tb_cio_sleep_prepare(&tb));
 		clients_awake = false;

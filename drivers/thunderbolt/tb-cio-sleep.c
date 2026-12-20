@@ -402,7 +402,7 @@ static const char *tb_cio_test_ltssm(int state)
 static bool tb_cio_test_on(struct tb *tb)
 {
 	return (tb->nhi->quirks & QUIRK_CIO_MACOS_FRAMES) &&
-	       of_machine_is_compatible("apple,j714s");
+	       (tb->nhi->quirks & QUIRK_CIO_SLEEP_TRACE);
 }
 
 static void tb_cio_test_pcie_ltssm(struct tb *tb)

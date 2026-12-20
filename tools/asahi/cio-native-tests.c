@@ -784,6 +784,10 @@ int main(void)
 	unsigned int cases = 0;
 
 	setup();
+	assert(!apple_pcie_tunnel_cio_trace());
+	j714s = true;
+	assert(apple_pcie_tunnel_cio_trace());
+	j714s = false;
 	for (int cycle = 0; cycle < 3; cycle++) {
 		assert(!apple_nhi_cio_prepare(&nhi));
 		assert(!apple_pcie_cio_suspend(&pc));

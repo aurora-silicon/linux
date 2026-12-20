@@ -3247,8 +3247,11 @@ static int apple_nhi_probe(struct platform_device *pdev)
 	 * The control frames of that sleep and wake are in run mxt6: the request and the state
 	 * transfer are what was inferred, and what macOS sends around them is sent here too.
 	 */
-	if (anhi->cio_t6050)
+	if (anhi->cio_t6050) {
 		anhi->nhi.quirks |= QUIRK_CIO_WAKE_GIVES_UP | QUIRK_CIO_MACOS_FRAMES;
+		if (apple_pcie_tunnel_cio_trace())
+			anhi->nhi.quirks |= QUIRK_CIO_SLEEP_TRACE;
+	}
 
 	anhi->nhi.hop_count = readl(anhi->nhi_base + APPLE_CIO_NHI_HOP_COUNT) &
 			      APPLE_CIO_NHI_HOP_COUNT_MASK;
@@ -4035,7 +4038,7 @@ static void apple_cio_test_log_guards(struct apple_cio *acio)
 	char buf[384];
 	int len = 0, i;
 
-	if (!of_machine_is_compatible("apple,j714s"))
+	if (!apple_pcie_tunnel_cio_trace())
 		return;
 	buf[0] = '\0';
 	for (i = 0; i < ARRAY_SIZE(parents); i++) {

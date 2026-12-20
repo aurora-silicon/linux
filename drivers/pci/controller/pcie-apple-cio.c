@@ -209,6 +209,13 @@ static void apple_pcie_cio_t6050_reset(struct apple_pcie *pcie, struct apple_pci
  * functions in D3hot), and the PME register and link status as macOS reads them: the
  * register once at once, then until its send bit clears, then the link once.
  */
+bool apple_pcie_tunnel_cio_trace(void)
+{
+	/* The PCIe, DART and router samples belong to the same sleep trace. */
+	return of_machine_is_compatible("apple,j714s");
+}
+EXPORT_SYMBOL_GPL(apple_pcie_tunnel_cio_trace);
+
 struct apple_pcie_cio_test_buf {
 	char *buf;
 	size_t size, len;
@@ -229,7 +236,7 @@ static void apple_pcie_cio_test_dstates(struct apple_pcie *pcie)
 	char text[384];
 	struct apple_pcie_cio_test_buf b = { .buf = text, .size = sizeof(text) };
 
-	if (!of_machine_is_compatible("apple,j714s"))
+	if (!apple_pcie_tunnel_cio_trace())
 		return;
 	text[0] = '\0';
 	if (bridge && bridge->bus)
@@ -241,7 +248,7 @@ static void apple_pcie_cio_test_dstates(struct apple_pcie *pcie)
 static void apple_pcie_cio_test_pme(struct apple_pcie *pcie, u32 reg, u32 first, u32 last,
 				    s64 us, u32 link, int l2)
 {
-	if (!of_machine_is_compatible("apple,j714s"))
+	if (!apple_pcie_tunnel_cio_trace())
 		return;
 	dev_info(pcie->dev, "TEST sv6t9: PCIe-C PME_Turn_Off through +%#x: %#x read at once, %#x after %lld us (send bit %s); LINKSTS %#x, L2 %s (macOS mxt4, mxt5, mxt6b, five sleeps: +0x8c, 0x1 at once, 0x10 after 1.26 ms, LINKSTS 0x99000241 with L2; sv6t5, sv6t7, sv6t8: +0x88, clear in 2 to 4 us, LINKSTS 0x99000001, no L2)\n",
 		 reg, first, last, us, last & PORT_PME_TURN_OFF_SEND ? "still set" : "clear", link,

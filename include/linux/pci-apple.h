@@ -25,6 +25,7 @@ int apple_pcie_tunnel_check_state(struct device *dev);
 bool apple_pcie_tunnel_link_kept(struct device *dev);
 
 /* NHI prepares/finishes; PCIe device noirq callbacks own the port and DART. */
+bool apple_pcie_tunnel_cio_trace(void);
 int apple_pcie_tunnel_cio_prepare(struct device *dev);
 bool apple_pcie_tunnel_cio_stopped(struct device *dev);
 void apple_pcie_tunnel_cio_lost(struct device *dev);

@@ -786,7 +786,7 @@ struct apple_sleep_soc {
 	unsigned int cpu_clusters;
 	unsigned int cpu_cores_per_cluster;
 	bool (*cpu_valid)(u64 mpidr);
-	const char *machine;
+	bool check_cpu_inventory;
 	u64 boot_mpidr;
 	unsigned int cpu_count;
 	struct apple_sleep_domains ps;
@@ -3152,15 +3152,12 @@ static int apple_sleep_validate_cpu_topology(struct apple_sleep *s)
 	}
 
 	/*
-	 * The node's compatible chose the profile: its machine is where it was measured. A binned
-	 * part of that machine has fewer cores (the 15-core M5 Pro J714s against the 18-core one
-	 * the J714s profile was measured on), so the inventory is the DT's CPU nodes, every one
-	 * of which the boot loader started. The kernel must be able to bring each of them down:
-	 * a possible mask clipped by nr_cpus or NR_CPUS, or a core that never became present
-	 * (its spin-table prepare failed), would leave started cores out of the sleep, so it is
-	 * refused. The loop below checks every core.
+	 * A binned part can have fewer cores than the profile describes. Count the CPU
+	 * nodes in the DT, since the boot loader started each one. Reject a possible
+	 * mask clipped by nr_cpus or NR_CPUS and any core that never became present.
+	 * Otherwise the kernel could leave a running core out of the sleep.
 	 */
-	if (soc->machine) {
+	if (soc->check_cpu_inventory) {
 		struct device_node *cpu_np;
 		unsigned int dt_cpus = 0;
 

@@ -661,12 +661,13 @@ static int dwc3_apple_t6050_sleep(struct dwc3_apple *appledwc, enum apple_t6050_
  * dwc3_apple_restart_resume()): its PHY parks it and holds the core in reset through the
  * sleep, and starts the mode again from cold after it. Nothing removes xHCI before the
  * freezer, so no USB device goes away under a mounted file system, and no driver's teardown
- * runs inside the PM notifier chain. Called without the glue lock, as the T6040 prepare is.
+ * runs inside the PM notifier chain. The combo PHY owns both platform
+ * admission and the live lane checks. Call it without the glue lock, as on T6040.
  */
 static bool dwc3_apple_t6050_prepare(struct dwc3_apple *appledwc)
 {
 	return READ_ONCE(t6050_sleep_keep) && !appledwc->fixed_hub && appledwc->role_sw &&
-	       appledwc->hw->ss_port && of_machine_is_compatible("apple,j714s") &&
+	       appledwc->hw->ss_port &&
 	       !dwc3_apple_t6050_sleep(appledwc, APPLE_T6050_USB_SLEEP_PREPARE);
 }
 

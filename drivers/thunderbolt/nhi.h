@@ -298,6 +298,8 @@ struct tb_nhi_ops {
 #define QUIRK_TMU_HIFI_BI				BIT(15)
 /* Do not send USB4 retimer sideband scans on this domain's links. */
 #define QUIRK_NO_RETIMER_SCAN				BIT(16)
+/* Sample tunnel and router state during the PCIe-C sleep trace. */
+#define QUIRK_CIO_SLEEP_TRACE				BIT(17)
 
 /* Host display policies are independent of which optional hooks are installed. */
 #define TB_HOST_DP_NOTIFY		BIT(0)
