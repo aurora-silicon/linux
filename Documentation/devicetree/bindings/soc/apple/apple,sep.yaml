@@ -20,7 +20,10 @@ description: |
   the session. It MUST omit /chosen/aurora,sep-handoff when live SEP attach
   did not run. An absent node selects normal attach. An invalid descriptor
   cannot be treated as absent because repeating registration may strand the
-  enclave. A cold hibernation restore invalidates the saved tree's session.
+  enclave. After a resume from disk the saved tree's session is gone: the
+  kernel takes over the one in the resuming boot's tree, which a bootloader
+  that supports hibernation leaves at /chosen/aura,hibernate-dt. The
+  addresses and sizes in it must be the same on both boots.
 
   Version 1 of /chosen/aurora,sep-handoff (aurora,sep-handoff.yaml) carries
   version and flags, shmem-pa, shmem-iova and shmem-size, xarm-in-pa,
