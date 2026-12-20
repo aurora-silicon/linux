@@ -16,6 +16,7 @@
 
 //#define DEBUG 2
 
+#include <kunit/static_stub.h>
 #include <linux/atomic.h>
 #include <linux/crc16.h>
 #include <linux/delay.h>
@@ -426,17 +427,24 @@ static void apple_ll_stop(struct hid_device *hdev)
 	/* no-op, devices will be desstroyed on driver destruction */
 }
 
+static u32 spihid_hid_desc_len(const struct spihid_interface *iface)
+{
+	/* Pairs with smp_store_release() in spihid_process_iface_hid_report_desc(). */
+	return smp_load_acquire(&iface->hid_desc_len);
+}
+
 static int apple_ll_open(struct hid_device *hdev)
 {
 	struct spihid_apple *spihid;
 	struct spihid_interface *idev = hdev->driver_data;
 
-	if (idev->hid_desc_len == 0) {
+	if (spihid_hid_desc_len(idev) == 0) {
 		spihid = spihid_get_data(idev);
 		dev_warn(&spihid->spidev->dev,
 			 "HID descriptor missing for dev %u", idev->id);
-	} else
-		idev->ready = true;
+	} else {
+		WRITE_ONCE(idev->ready, true);
+	}
 
 	return 0;
 }
@@ -444,14 +452,16 @@ static int apple_ll_open(struct hid_device *hdev)
 static void apple_ll_close(struct hid_device *hdev)
 {
 	struct spihid_interface *idev = hdev->driver_data;
-	idev->ready = false;
+
+	WRITE_ONCE(idev->ready, false);
 }
 
 static int apple_ll_parse(struct hid_device *hdev)
 {
 	struct spihid_interface *idev = hdev->driver_data;
 
-	return hid_parse_report(hdev, idev->hid_desc, idev->hid_desc_len);
+	return hid_parse_report(hdev, idev->hid_desc,
+				spihid_hid_desc_len(idev));
 }
 
 static int spihid_get_report(struct spihid_apple *spihid,
@@ -645,8 +655,12 @@ static bool spihid_process_input_report(struct spihid_apple *spihid, u32 device,
 	} else if (device < SPIHID_MAX_DEVICES) {
 		struct spihid_interface *iface =
 			spihid_get_iface(spihid, device);
-		if (iface && iface->hid && iface->ready) {
-			hid_input_report(iface->hid, HID_INPUT_REPORT, payload,
+		struct hid_device *hid;
+
+		/* Pairs with smp_store_release() in spihid_register_hid_device(). */
+		hid = iface ? smp_load_acquire(&iface->hid) : NULL;
+		if (hid && READ_ONCE(iface->ready)) {
+			hid_input_report(hid, HID_INPUT_REPORT, payload,
 					 len, 1);
 			return true;
 		}
@@ -795,9 +809,6 @@ static bool spihid_process_iface_info(struct spihid_apple *spihid, u32 num,
 	return true;
 }
 
-static int spihid_register_hid_device(struct spihid_apple *spihid,
-				      struct spihid_interface *idev, u8 device);
-
 static bool spihid_process_iface_hid_report_desc(struct spihid_apple *spihid,
 						 u32 num, u8 *payload,
 						 size_t len)
@@ -809,15 +820,11 @@ static bool spihid_process_iface_hid_report_desc(struct spihid_apple *spihid,
 		return false;
 
 	if (iface->hid_desc_len == 0) {
-		if (len > SPIHID_DESC_MAX)
+		if (!len || len > SPIHID_DESC_MAX)
 			return false;
 		memcpy(iface->hid_desc, payload, len);
-		iface->hid_desc_len = len;
-
-		/* do not register the mngt iface as HID device */
-		if (num > 0)
-			spihid_register_hid_device(spihid, iface, num);
-
+		/* Pairs with smp_load_acquire() in spihid_hid_desc_len(). */
+		smp_store_release(&iface->hid_desc_len, len);
 		wake_up_interruptible(&spihid->wait);
 	}
 	return true;
@@ -1146,6 +1153,9 @@ static int spihid_register_hid_device(struct spihid_apple *spihid,
 	char *suffix;
 	struct hid_device *hid;
 
+	KUNIT_STATIC_STUB_REDIRECT(spihid_register_hid_device, spihid, iface,
+				   device);
+
 	iface->id = device;
 
 	hid = hid_allocate_device();
@@ -1189,7 +1199,8 @@ static int spihid_register_hid_device(struct spihid_apple *spihid,
 		return ret;
 	}
 
-	iface->hid = hid;
+	/* Pairs with smp_load_acquire() in spihid_process_input_report(). */
+	smp_store_release(&iface->hid, hid);
 
 	return 0;
 }
@@ -1200,13 +1211,13 @@ static void spihid_destroy_hid_device(struct spihid_interface *iface)
 		hid_destroy_device(iface->hid);
 		iface->hid = NULL;
 	}
-	iface->ready = false;
+	WRITE_ONCE(iface->ready, false);
 }
 
 /*
  * Quiesce the device before its state goes: refuse new transfers, wait out
- * the threaded IRQ handler, which reads into rx_buf and registers and feeds
- * the HID devices, destroy those, then power the controller off. The IRQ is
+ * the threaded IRQ handler, which reads into rx_buf and feeds the HID
+ * devices, destroy those, then power the controller off. The IRQ is
  * requested before this driver's device-managed state, so devres frees that
  * state first; nothing may still run on it by then.
  */
@@ -1343,10 +1354,31 @@ int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops
 		if (!iface)
 			continue;
 		dev_dbg(dev, "request hid report desc 0x%02x", i);
-		spihid_apple_request(spihid, 0xd0, 0x20, 0x10, i,
-				     SPIHID_DESC_MAX, NULL, 0, NULL);
-		wait_event_interruptible_timeout(
-			spihid->wait, iface->hid_desc_len, SPIHID_DEF_WAIT);
+		err = spihid_apple_request(spihid, 0xd0, 0x20, 0x10, i,
+					   SPIHID_DESC_MAX, NULL, 0, NULL);
+		if (err < 0)
+			goto err_stop;
+		err = wait_event_interruptible_timeout(spihid->wait,
+						       spihid_hid_desc_len(iface),
+						       SPIHID_DEF_WAIT);
+		if (err < 0)
+			goto err_stop;
+	}
+
+	/*
+	 * Register HID devices from probe context after descriptors arrive so
+	 * hid_add_device() (and synchronous GET_REPORT during HID driver open)
+	 * cannot block the IRQF_ONESHOT IRQ thread from receiving replies, and
+	 * iface->hid is published before probe returns.
+	 */
+	for (i = 1; i < spihid->num_devices; i++) {
+		struct spihid_interface *iface = spihid_get_iface(spihid, i);
+
+		if (!iface || !spihid_hid_desc_len(iface))
+			continue;
+		err = spihid_register_hid_device(spihid, iface, i);
+		if (err)
+			goto err_stop;
 	}
 
 	device_enable_async_suspend(dev);

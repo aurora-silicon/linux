@@ -287,6 +287,18 @@ pub(crate) fn select_profile(spec: &ChipSpec, dev: *mut bindings::device) -> &'s
     }
 }
 
+/// Whether `spec` runs only the single-ASC SKSM 26B123 protocol of its profile `prof` and the
+/// booted OS firmware `fw_ver` predates that profile's release. Such a spec has no profile for
+/// older firmware (the T6040 and T6041 have none for 25G83, macOS 26.x): starting the 27.2
+/// protocol against it would talk to firmware with other structures, so probe refuses instead.
+pub(crate) fn firmware_predates_profile(
+    spec: &ChipSpec,
+    prof: &AbiProfile,
+    fw_ver: [u32; 3],
+) -> bool {
+    spec.is_sksm_v26b123() && fw_ver < [prof.major, prof.minor, prof.patch]
+}
+
 /// Generic Stage 2 GPU handoff version DT property (emitted alongside legacy per-SoC names).
 pub(crate) const GPU_HANDOFF_VERSION_PROP: &CStr = c"apple,gpu-handoff-version";
 
@@ -583,14 +595,43 @@ pub(crate) fn put_u16(buf: &mut [u8], off: usize, val: u16) {
     buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
 }
 
+// The arm64 Rust target uses strict alignment. A byte slice alone can turn
+// each register pair into twelve byte stores to write-combined memory.
+// Check the actual destination, since encoders also take subslices. Keep
+// the aligned stores word-sized with volatile. Publication still belongs
+// to the caller.
 #[inline]
 pub(crate) fn put_u32(buf: &mut [u8], off: usize, val: u32) {
-    buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    let dst = &mut buf[off..off + 4];
+    let word = dst.as_mut_ptr().cast::<u32>();
+    if word.is_aligned() {
+        // SAFETY: The checked slice covers one aligned, writable word.
+        unsafe { word.write_volatile(val.to_le()) };
+    } else {
+        dst.copy_from_slice(&val.to_le_bytes());
+    }
 }
 
 #[inline]
 pub(crate) fn put_u64(buf: &mut [u8], off: usize, val: u64) {
-    buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    let dst = &mut buf[off..off + 8];
+    let wide = dst.as_mut_ptr().cast::<u64>();
+    let word = wide.cast::<u32>();
+    if wide.is_aligned() {
+        // SAFETY: The checked slice covers one aligned, writable u64.
+        unsafe { wide.write_volatile(val.to_le()) };
+    } else if word.is_aligned() {
+        // Every other value in a page-aligned 12-byte register array
+        // is only four-byte aligned.
+        //
+        // SAFETY: The checked slice covers two aligned, writable words.
+        unsafe {
+            word.write_volatile((val as u32).to_le());
+            word.add(1).write_volatile(((val >> 32) as u32).to_le());
+        }
+    } else {
+        dst.copy_from_slice(&val.to_le_bytes());
+    }
 }
 
 #[inline]
@@ -598,6 +639,34 @@ pub(crate) fn fill_words(buf: &mut [u8], words: &[(usize, u32, usize)]) {
     for &(off, val, rep) in words {
         for i in 0..rep {
             put_u32(buf, off + i * 4, val);
+        }
+    }
+}
+
+#[kernel::macros::kunit_tests(aurora_abi_stores)]
+mod store_tests {
+    use crate::cmd::RegWriter;
+
+    #[test]
+    fn register_pairs_at_every_alignment() {
+        let pairs = [
+            (0x1234_5678, 0xfedc_ba98_7654_3210),
+            (0x89ab_cdef, 0x0123_4567_89ab_cdef),
+        ];
+        let mut buf = [0xa5u8; 40];
+        for skew in 0..8 {
+            for base in 1..=4 {
+                buf.fill(0xa5);
+                let mut expected = [0xa5u8; 40];
+                let mut writer = RegWriter::new(&mut buf[skew..], base);
+                for (i, (reg, val)) in pairs.into_iter().enumerate() {
+                    writer.push(reg, val);
+                    let off = skew + base + i * 12;
+                    expected[off..off + 4].copy_from_slice(&reg.to_le_bytes());
+                    expected[off + 4..off + 12].copy_from_slice(&val.to_le_bytes());
+                }
+                assert_eq!(buf, expected);
+            }
         }
     }
 }

@@ -2092,7 +2092,18 @@ static struct platform_driver apple_mbox_driver = {
 	.probe = apple_mbox_probe,
 	.remove = apple_mbox_remove,
 };
-module_platform_driver(apple_mbox_driver);
+
+static int __init apple_mbox_driver_init(void)
+{
+	return platform_driver_register(&apple_mbox_driver);
+}
+fs_initcall(apple_mbox_driver_init);
+
+static void __exit apple_mbox_driver_exit(void)
+{
+	platform_driver_unregister(&apple_mbox_driver);
+}
+module_exit(apple_mbox_driver_exit);
 
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("Sven Peter <sven@svenpeter.dev>");

@@ -926,6 +926,7 @@ struct SndSocAopDriver {
     spkr: Option<aop_spkr::SpeakerComponent>,
     /// The low-power microphone, PCM 1 of the card, where the firmware streams it inline.
     lpai: Option<Arc<aop_lpai::LpaiCapture>>,
+    lpai_pcm: *mut bindings::snd_pcm,
     /// The array's data and PCM 0, for system sleep; none on a Mac without mics.
     data: Option<Arc<SndSocAopData>>,
     pcm: *mut bindings::snd_pcm,
@@ -1257,6 +1258,7 @@ impl SndSocAopDriver {
             mic: aop_lid::MicLid::new()?,
             spkr: None,
             lpai,
+            lpai_pcm: ptr::null_mut(),
             data: Some(data.clone()),
             pcm: ptr::null_mut(),
             slept_open: Atomic::new(0),
@@ -1338,7 +1340,7 @@ impl SndSocAopDriver {
 
         // The low-power microphone is device 1 on every Mac.
         if let Some(lpai) = &this.lpai {
-            lpai.new_pcm(this.card, mic::LPMIC_DEVICE)?;
+            this.lpai_pcm = lpai.new_pcm(this.card, mic::LPMIC_DEVICE)?;
         }
 
         // The array's jack: unplugged while a lid is closed.
@@ -1354,40 +1356,51 @@ impl SndSocAopDriver {
 }
 
 impl SndSocAopDriver {
-    /// Quiesces open PDM array streams before AOP stops its AFK endpoints during
-    /// suspend-to-idle: stop the array's streams the ALSA way, so userspace sees
-    /// them suspended and prepares them again afterwards, and take an open array
-    /// from `'pwrd'` to `'pw1 '` as a close does.
+    /// Quiesces open PDM array and low-power microphone streams before AOP stops
+    /// its AFK endpoints during suspend-to-idle: stop the streams the ALSA way,
+    /// so userspace sees them suspended and prepares them again afterwards, take
+    /// an open array from `'pwrd'` to `'pw1 '` as a close does, and idle any
+    /// active LPAI capture and its privacy indicator.
     fn sleep_stop(&self) {
         let Some(data) = &self.data else { return };
-        if self.pcm.is_null() {
-            return;
-        }
-        // SAFETY: PCM 0 lives as long as the card, and the driver core keeps unbind away from
-        // a system sleep.
-        let ret = unsafe { bindings::snd_pcm_suspend_all(self.pcm) };
-        if ret < 0 {
-            dev_err!(data.dev, "unable to suspend the array PCM: {}\n", ret);
-        }
-        // A capture the display has not admitted has no firmware power state.
-        let open = if data.deferred.load(Acquire) {
-            0
-        } else {
-            data.open_streams.load(Relaxed)
-        };
-        self.slept_open.store(open, Relaxed);
-        if open != 0 {
-            let idle = data.set_audio_power(POWER_STATE_IDLE, 1);
-            if idle.is_err() {
-                dev_warn!(data.dev, "array not taken to 'pw1 ' before the sleep\n");
+        if !self.pcm.is_null() {
+            // SAFETY: PCM 0 lives as long as the card, and the driver core keeps unbind away from
+            // a system sleep.
+            let ret = unsafe { bindings::snd_pcm_suspend_all(self.pcm) };
+            if ret < 0 {
+                dev_err!(data.dev, "unable to suspend the array PCM: {}\n", ret);
             }
-            if data.indicator_held.load(Acquire) {
-                // The panel may come back after the array: resume_work runs
-                // the array again once the indicator is confirmed, and first
-                // confirms the stop that failed here.
-                data.stop_unconfirmed.store(idle.is_err(), Release);
-                data.regate.store(true, Release);
+            // A capture the display has not admitted has no firmware power state.
+            let open = if data.deferred.load(Acquire) {
+                0
+            } else {
+                data.open_streams.load(Relaxed)
+            };
+            self.slept_open.store(open, Relaxed);
+            if open != 0 {
+                let idle = data.set_audio_power(POWER_STATE_IDLE, 1);
+                if idle.is_err() {
+                    dev_warn!(data.dev, "array not taken to 'pw1 ' before the sleep\n");
+                }
+                if data.indicator_held.load(Acquire) {
+                    // The panel may come back after the array: resume_work runs
+                    // the array again once the indicator is confirmed, and first
+                    // confirms the stop that failed here.
+                    data.stop_unconfirmed.store(idle.is_err(), Release);
+                    data.regate.store(true, Release);
+                }
             }
+        }
+        if let Some(lpai) = &self.lpai {
+            if !self.lpai_pcm.is_null() {
+                // SAFETY: PCM 1 lives as long as the card, and the driver core keeps unbind away
+                // from a system sleep.
+                let ret = unsafe { bindings::snd_pcm_suspend_all(self.lpai_pcm) };
+                if ret < 0 {
+                    dev_err!(data.dev, "unable to suspend the low-power PCM: {}\n", ret);
+                }
+            }
+            lpai.sleep_stop();
         }
     }
 
@@ -1613,6 +1626,7 @@ impl SndSocAopDriver {
             mic: aop_lid::MicLid::new()?,
             spkr: None,
             lpai: None,
+            lpai_pcm: ptr::null_mut(),
             data: None,
             pcm: ptr::null_mut(),
             slept_open: Atomic::new(0),
