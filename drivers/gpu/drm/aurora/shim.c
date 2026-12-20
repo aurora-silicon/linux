@@ -64,6 +64,8 @@
 
 #ifdef CONFIG_ARM64
 #include <asm/arch_timer.h>
+#include <asm/cache.h>
+#include <asm/cputype.h>
 #endif
 
 #include <linux/soc/apple/pmp.h>
@@ -353,11 +355,20 @@ void aurora_shim_gem_set_ro_mmap(struct drm_gem_object *obj)
 }
 
 #ifdef CONFIG_ARM64
+static inline size_t aurora_dcache_line_size(void)
+{
+	return 4UL << SYS_FIELD_GET(CTR_EL0, DminLine, read_cpuid_cachetype());
+}
+
 static void aurora_shim_flush_inval_range_nodsb(const void *addr, size_t len)
 {
-	uintptr_t p = (uintptr_t)addr & ~63UL, end = (uintptr_t)addr + len;
+	size_t stride = aurora_dcache_line_size();
+	uintptr_t p = (uintptr_t)addr & ~(stride - 1);
+	uintptr_t end = (uintptr_t)addr + len;
 
-	for (; p < end; p += 64)
+	if (!len)
+		return;
+	for (; p < end; p += stride)
 		asm volatile("dc civac, %0" : : "r"(p) : "memory");
 }
 #else
@@ -1530,9 +1541,13 @@ void aurora_shim_gem_vunmap(struct drm_gem_object *obj, void *cookie)
 #ifdef CONFIG_ARM64
 void aurora_shim_clean_range_nodsb(const void *addr, size_t len)
 {
-	uintptr_t p = (uintptr_t)addr & ~63UL, end = (uintptr_t)addr + len;
+	size_t stride = aurora_dcache_line_size();
+	uintptr_t p = (uintptr_t)addr & ~(stride - 1);
+	uintptr_t end = (uintptr_t)addr + len;
 
-	for (; p < end; p += 64)
+	if (!len)
+		return;
+	for (; p < end; p += stride)
 		asm volatile("dc cvac, %0" : : "r"(p) : "memory");
 }
 
