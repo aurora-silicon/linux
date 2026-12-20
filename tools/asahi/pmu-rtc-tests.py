@@ -66,6 +66,7 @@ typedef uint64_t __le64;
 #define le32_to_cpu(x) (x)
 #define le64_to_cpu(x) (x)
 #define cpu_to_le64(x) (x)
+#define IS_ENABLED(x) 0
 #define IS_ERR(x) ((intptr_t)(x) < 0)
 #define PTR_ERR(x) ((int)(intptr_t)(x))
 #define kfree free
@@ -89,7 +90,15 @@ struct regmap {
     unsigned ctrl, counter, compare, mask, event, bit, control_event;
     int ops, fail;
 };
-static int disabled, pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+static int enabled, disabled, synced, irq_depth, wake_irq_cleared;
+static int add_action_error, rtc_register_error;
+static bool rtc_registered;
+static char lifecycle_log[128];
+static size_t lifecycle_log_len;
+static void (*devres_fns[8])(void *);
+static void *devres_args[8];
+static int devres_count;
+static int pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
 static bool firmware_suspend;
 static bool pm_suspend_via_firmware(void) { return firmware_suspend; }
 static inline __attribute__((unused)) s64 sign_extend64(u64 v, int bit) { return (s64)(v << (63 - bit)) >> (63 - bit); }
@@ -98,10 +107,66 @@ static void mutex_lock(struct mutex *m) { (void)m; }
 static void mutex_unlock(struct mutex *m) { (void)m; }
 static void *dev_get_drvdata(struct device *d) { return d->data; }
 static bool device_may_wakeup(struct device *d) { return d->wake; }
+static void lifecycle_append(const char *s) {
+    lifecycle_log_len += (size_t)snprintf(lifecycle_log + lifecycle_log_len,
+                                          sizeof(lifecycle_log) - lifecycle_log_len,
+                                          "%s ", s);
+}
 static void pm_wakeup_dev_event(struct device *d, int n, bool hard) {
     assert(n == 0 && hard); d->wake_events++;
 }
-static void disable_irq_nosync(int irq) { assert(irq == 7); disabled++; }
+static void enable_irq(int irq) {
+    assert(irq == 7); enabled++; irq_depth++; lifecycle_append("irq_en");
+}
+static void disable_irq(int irq) {
+    assert(irq == 7); disabled++; irq_depth--; assert(irq_depth >= 0);
+    lifecycle_append("irq_dis");
+}
+static void disable_irq_nosync(int irq) {
+    assert(irq == 7); disabled++; irq_depth--; assert(irq_depth >= 0);
+    lifecycle_append("irq_dis_nosync");
+}
+static void synchronize_irq(int irq) {
+    assert(irq == 7); synced++; lifecycle_append("irq_sync");
+}
+static void dev_pm_clear_wake_irq(struct device *d) {
+    (void)d; wake_irq_cleared++;
+}
+static int device_init_wakeup(struct device *d, bool enable) {
+    d->wake = enable; return 0;
+}
+static int devm_add_action_or_reset(struct device *d, void (*fn)(void *), void *arg) {
+    (void)d;
+    if (add_action_error) {
+        fn(arg);
+        return add_action_error;
+    }
+    assert(devres_count < 8);
+    devres_fns[devres_count] = fn;
+    devres_args[devres_count] = arg;
+    devres_count++;
+    return 0;
+}
+static void rtc_unregister_action(void *arg) {
+    (void)arg; rtc_registered = false; lifecycle_append("rtc_unreg");
+}
+static int devm_rtc_register_device(struct rtc_device *r) {
+    if (rtc_register_error)
+        return rtc_register_error;
+    assert(devres_count < 8);
+    devres_fns[devres_count] = rtc_unregister_action;
+    devres_args[devres_count] = r;
+    devres_count++;
+    rtc_registered = true;
+    lifecycle_append("rtc_reg");
+    return 0;
+}
+static void devres_unwind(void) {
+    while (devres_count > 0) {
+        devres_count--;
+        devres_fns[devres_count](devres_args[devres_count]);
+    }
+}
 static void rtc_update_irq(struct rtc_device *r, int n, int flags) {
     assert(n == 1 && flags == (RTC_IRQF | RTC_AF)); r->events++;
 }
@@ -198,8 +263,12 @@ static void reset(int v) {
     variant = v; abbey = a; map = layout[v];
     offset = (struct nvmem_cell){0}; clock_model = (struct rtc_device){0};
     rtc = (struct apple_pmu_rtc){.hw = hw[v], .base = hw[v]->base,
-        .map = &map, .offset = &offset, .clock = &clock_model};
-    dev = (struct device){.data = &rtc, .wake = true}; disabled = 0;
+        .map = &map, .offset = &offset, .clock = &clock_model,
+        .interrupt = 7, .irq_enabled = true};
+    dev = (struct device){.data = &rtc, .wake = true};
+    enabled = 0; disabled = 0; synced = 0; irq_depth = 1; wake_irq_cleared = 0;
+    add_action_error = 0; rtc_register_error = 0; rtc_registered = false;
+    devres_count = 0; lifecycle_log_len = 0; lifecycle_log[0] = '\0';
     /* Keep an unrelated writable bit, and each variant's monitor bit. */
     map.bytes[map.ctrl] = a ? 0x81 : 0x80;
     if (v == MAVERICK) map.bytes[map.ctrl] = 0x03;
@@ -700,6 +769,65 @@ int main(void) {
         set_counter(100ULL << 16);
         assert(!apple_pmu_rtc_read_time(&dev, &time) && time.seconds == 1100);
     }
+    /* Devres LIFO order, probe rollback before enable_irq, and single IRQ disable. */
+    {
+        /* 1. Normal activate and LIFO teardown: RTC unregisters before release. */
+        reset(SERA);
+        rtc.irq_enabled = false;
+        irq_depth = 0;
+        map.bytes[map.ctrl] |= APPLE_PMU_RTC_ARM;
+        assert(!apple_pmu_rtc_activate(&dev, &rtc));
+        assert(rtc_registered && rtc.irq_enabled && enabled == 1 && irq_depth == 1);
+        devres_unwind();
+        assert(!strcmp(lifecycle_log, "rtc_reg irq_en rtc_unreg irq_dis "));
+        assert(!rtc_registered && !rtc.irq_enabled && disabled == 1 && synced == 0);
+        assert(irq_depth == 0 && wake_irq_cleared == 1 && !dev.wake);
+        assert(!(map.bytes[map.ctrl] & APPLE_PMU_RTC_ARM));
+
+        /* 2. devm_add_action_or_reset failure: release must not call disable_irq(). */
+        reset(SERA);
+        rtc.irq_enabled = false;
+        irq_depth = 0;
+        add_action_error = -ENOMEM;
+        assert(apple_pmu_rtc_activate(&dev, &rtc) == -ENOMEM);
+        assert(!rtc_registered && !rtc.irq_enabled && enabled == 0 && disabled == 0);
+        assert(synced == 1 && irq_depth == 0 && wake_irq_cleared == 1 && !dev.wake);
+
+        /* 3. devm_rtc_register_device failure: unwind release must not call disable_irq(). */
+        reset(SERA);
+        rtc.irq_enabled = false;
+        irq_depth = 0;
+        rtc_register_error = -ENOMEM;
+        assert(apple_pmu_rtc_activate(&dev, &rtc) == -ENOMEM);
+        devres_unwind();
+        assert(!rtc_registered && !rtc.irq_enabled && enabled == 0 && disabled == 0);
+        assert(synced == 1 && irq_depth == 0 && wake_irq_cleared == 1 && !dev.wake);
+
+        /* 4. SPMI error in IRQ handler then LIFO release: exactly one disable. */
+        reset(SERA);
+        rtc.irq_enabled = false;
+        irq_depth = 0;
+        assert(!apple_pmu_rtc_activate(&dev, &rtc));
+        map.fail = 1;
+        assert(apple_pmu_rtc_interrupt(7, &dev) == IRQ_HANDLED);
+        assert(rtc.io_failed && !rtc.irq_enabled && disabled == 1 && irq_depth == 0);
+        map.fail = 0;
+        devres_unwind();
+        assert(!strcmp(lifecycle_log, "rtc_reg irq_en irq_dis_nosync rtc_unreg irq_sync "));
+        assert(disabled == 1 && synced == 1 && irq_depth == 0 && wake_irq_cleared == 1);
+
+        /* 5. No-IRQ variant: no IRQ ops, RTC still unregisters before release. */
+        reset(SERA);
+        rtc.interrupt = -ENXIO;
+        rtc.irq_enabled = false;
+        irq_depth = 0;
+        map.bytes[map.ctrl] |= APPLE_PMU_RTC_ARM;
+        assert(!apple_pmu_rtc_activate(&dev, &rtc));
+        devres_unwind();
+        assert(!strcmp(lifecycle_log, "rtc_reg rtc_unreg "));
+        assert(enabled == 0 && disabled == 0 && synced == 0 && wake_irq_cleared == 0);
+        assert(!dev.wake && !(map.bytes[map.ctrl] & APPLE_PMU_RTC_ARM));
+    }
     puts("PMU RTC: Baku, Abbey, Stowe, Sera and Maverick arithmetic, W1C transactions, Baku clock setting and fault injection passed");
     return 0;
 }
@@ -716,6 +844,8 @@ def main():
                   source.index('static const struct rtc_class_ops')]
     code += source[source.index('static int apple_pmu_rtc_prepare('):
                    source.index('static const struct dev_pm_ops')]
+    code += source[source.index('static void apple_pmu_rtc_irq_enable('):
+                   source.index('static u16 apple_pmu_rtc_span(')]
     if args.mutation:
         old, new = MUTATIONS[args.mutation]
         assert old in code, f'missing mutation site: {old}'

@@ -198,6 +198,7 @@ struct brcmf_msgbuf {
 	struct brcmf_commonring *commonrings[1];
 	struct brcmf_commonring *flowrings[4];
 	dma_addr_t flowring_dma_handle[4];
+	u16 max_flowrings;
 	void *flow;
 };
 
@@ -409,6 +410,7 @@ static void reset_state(void)
 	wiphy.cfg = &cfg;
 	brcmf_cfg_to_ndev = &ndev[0];
 	msgbuf.drvr = &pub;
+	msgbuf.max_flowrings = 4;
 	msgbuf.commonrings[0] = &ctrl_ring;
 	for (int i = 0; i < 4; i++)
 		msgbuf.flowrings[i] = &flow_rings[i];

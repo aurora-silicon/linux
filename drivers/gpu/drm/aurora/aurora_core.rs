@@ -6812,7 +6812,10 @@ mod tests {
     }
     #[test]
     fn test_m5_state_frequency() {
-        use crate::fw::{pstate_report, state_frequency, PSTATE_GATED, PSTATE_STALE, PSTATE_VALID};
+        use crate::fw::{
+            pstate_report, state_frequency, FwPstateEpoch, PSTATE_GATED, PSTATE_STALE,
+            PSTATE_UNAVAILABLE, PSTATE_VALID,
+        };
         for (w, want) in [
             ([0x1b, 13, 13], Some(Some(13))), ([0x1b, 13, 12], Some(None)),
             ([0x1b, 0, 0], Some(None)), ([0x1b, 14, 14], Some(None)), ([0x19, 13, 13], None),
@@ -6826,6 +6829,63 @@ mod tests {
             (s | 13 | PSTATE_GATED, Some((Some(0), max))),
         ] { eqs!(state_frequency(mhz, raw) => want); }
         eqs!(state_frequency(&[0; 14], v | 13) => None);
+
+        /* Cross-role 0x19 interval-end timestamp ordering (both drain orders): newer valid wins,
+         * newer malformed overrides older valid, older malformed cannot overwrite newer valid,
+         * equal-ts matching valid stays valid, equal-ts conflicts fail closed to UNAVAILABLE. */
+        let ts_rec = |ts: u64| [0x19, ts as u32, (ts >> 32) as u32, 0];
+        let ps_rec = |st: u32, chk: u32| [0x1b, st, 0, chk];
+        let replay = |seq: &[(usize, [u32; 4])]| {
+            let mut ep = FwPstateEpoch::new();
+            let mut last = PSTATE_UNAVAILABLE << 8;
+            for &(role, w) in seq {
+                if let Some(nv) = ep.note_record(role, w, 13) { last = nv; }
+            }
+            (ep, last)
+        };
+        let u = PSTATE_UNAVAILABLE << 8;
+        /* Newer valid (role 0 @ 200, state 10) vs older valid (role 1 @ 100, state 2). */
+        eqs!(
+            replay(&[(0, ts_rec(200)), (0, ps_rec(10, 10)), (1, ts_rec(100)), (1, ps_rec(2, 2))]).1
+                => v | 10,
+            replay(&[(1, ts_rec(100)), (1, ps_rec(2, 2)), (0, ts_rec(200)), (0, ps_rec(10, 10))]).1
+                => v | 10,
+        );
+        /* Newer malformed (@ 200) vs older valid (@ 100) -> UNAVAILABLE in both orders. */
+        eqs!(
+            replay(&[(0, ts_rec(200)), (0, ps_rec(10, 9)), (1, ts_rec(100)), (1, ps_rec(4, 4))]).1
+                => u,
+            replay(&[(1, ts_rec(100)), (1, ps_rec(4, 4)), (0, ts_rec(200)), (0, ps_rec(10, 9))]).1
+                => u,
+        );
+        /* Older malformed (@ 100) vs newer valid (@ 200) -> newer valid wins in both orders. */
+        eqs!(
+            replay(&[(0, ts_rec(200)), (0, ps_rec(7, 7)), (1, ts_rec(100)), (1, ps_rec(7, 6))]).1
+                => v | 7,
+            replay(&[(1, ts_rec(100)), (1, ps_rec(7, 6)), (0, ts_rec(200)), (0, ps_rec(7, 7))]).1
+                => v | 7,
+        );
+        /* Equal-timestamp matching valid -> stays valid; conflicting valid -> UNAVAILABLE. */
+        eqs!(
+            replay(&[(0, ts_rec(300)), (0, ps_rec(5, 5)), (1, ts_rec(300)), (1, ps_rec(5, 5))]).1
+                => v | 5,
+            replay(&[(0, ts_rec(300)), (0, ps_rec(5, 5)), (1, ts_rec(300)), (1, ps_rec(8, 8))]).1
+                => u,
+            replay(&[(1, ts_rec(300)), (1, ps_rec(8, 8)), (0, ts_rec(300)), (0, ps_rec(5, 5))]).1
+                => u,
+            replay(&[(0, ts_rec(300)), (0, ps_rec(5, 5)), (1, ts_rec(300)), (1, ps_rec(5, 4))]).1
+                => u,
+            replay(&[(1, ts_rec(300)), (1, ps_rec(5, 4)), (0, ts_rec(300)), (0, ps_rec(5, 5))]).1
+                => u,
+        );
+        /* Strictly newer valid recovers after conflict; end_epoch resets ts and marks STALE. */
+        let (mut ep, last) = replay(&[
+            (0, ts_rec(300)), (0, ps_rec(5, 5)), (1, ts_rec(300)), (1, ps_rec(8, 8)),
+            (0, ts_rec(301)), (0, ps_rec(9, 9)),
+        ]);
+        eqs!(last => v | 9);
+        eqs!(ep.end_epoch(true) => s | 9 | PSTATE_GATED);
+        eqs!(ep.note_record(1, ps_rec(3, 3), 13) => Some(v | 3));
     }
     #[test]
     fn test_agx_stats_telemetry() {
@@ -9828,6 +9888,25 @@ mod tests {
                 sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_COMMIT_RAISES,
             sleep::policy_flags(chip::select_t8142(true)) =>
                 sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_COMMIT_RAISES,
+        );
+    }
+
+    #[test]
+    fn test_v26b123_status_b_recovery_offsets() {
+        let t6040 = ok!(chip::lookup_by_id(0x6040));
+        let t6041 = ok!(chip::lookup_by_id(0x6041));
+        let neo = ok!(chip::lookup_by_id(0x8140));
+        let m5 = ok!(chip::lookup_by_id(0x6050));
+        eqs!(
+            t6040_v26b123::STATUS_B_RECOVERY_INFO_OFF => 0x4298,
+            t6040_v26b123::STATUS_B_FWCTL_STATE_OFF => 0x4ac0,
+            t6040_v26b123::STATUS_B_FWCTL_RING_OFF => 0x4ac8,
+            t6040_v26b123::STATUS_B_RECOVERY_EPOCH_OFF => 0x4ad0,
+            t6040_v26b123::STATUS_B_RECOVERY_PHASE_OFF => 0x4ae0,
+            fw::sksm_recovery_phase_off(t6040) => t6040_v26b123::STATUS_B_OFF + 0x4ae0,
+            fw::sksm_recovery_phase_off(t6041) => t6040_v26b123::STATUS_B_OFF + 0x4ae0,
+            fw::sksm_recovery_phase_off(neo) => 0x340 + 0x4900,
+            fw::sksm_recovery_phase_off(m5) => 0x340 + 0x4ae0,
         );
     }
 
@@ -13640,6 +13719,79 @@ mod tests {
         let woken_c = ok!(tr.take_next_wake(base + 5_000));
         assert_eq!(woken_c.raw(), gate_c.raw());
         woken_c.signal();
+    }
+
+    #[test]
+    fn test_classic_share_budget_contention() {
+        let t0 = 1_000_000_000u64;
+        assert!(!fw::classic_share_contended(None, t0));
+        assert!(fw::classic_share_contended(Some(t0), t0));
+        assert!(fw::classic_share_contended(
+            Some(t0),
+            t0 + fw::CLASSIC_SHARE_WINDOW_NS - 1
+        ));
+        assert!(!fw::classic_share_contended(
+            Some(t0),
+            t0 + fw::CLASSIC_SHARE_WINDOW_NS
+        ));
+
+        /* Uncontended: stacking a second compute flight is permitted. */
+        assert!(!fw::classic_compute_share_capped(false, true, false));
+        assert!(!fw::classic_compute_share_capped(false, false, true));
+        assert!(!fw::classic_compute_share_capped(false, true, true));
+
+        /* Contended: 0 in-flight enters; >=1 active or publishing caps compute. */
+        assert!(!fw::classic_compute_share_capped(true, false, false));
+        assert!(fw::classic_compute_share_capped(true, true, false));
+        assert!(fw::classic_compute_share_capped(true, false, true));
+        assert!(fw::classic_compute_share_capped(true, true, true));
+
+        /* Equal-priority peer render waiter must not starve behind share-capped compute. */
+        use kernel::dma_fence::{Fence, RawDmaFence};
+        let mut tr = ok!(fw::ClassicEngineTrack::new());
+        let comp_turn = fw::ClassicTurn { queue: 1, prio: 2 };
+        let rend_turn = fw::ClassicTurn { queue: 2, prio: 2 };
+        let comp_kind = fw::ClassicWaitKind::Compute { rt: false };
+        let rend_kind = fw::ClassicWaitKind::Render { mesh: false, initbm: false };
+
+        /* VM 2 render waits behind VM 1 compute -> engine becomes contended. */
+        tr.note_contention(t0);
+        let gate_r = ok!(tr.register_waiter(rend_turn, 2, rend_kind, None, t0));
+
+        /* VM 1 compute re-enters right as its previous compute retires (before VM 2 wakes):
+         * must yield immediately rather than reclaiming for CLASSIC_AGE_TURNS turns. */
+        assert!(tr.compute_yields_to_waiter(comp_turn, 1, t0 + 1_000));
+        let gate_c = ok!(tr.register_waiter(comp_turn, 1, comp_kind, None, t0 + 1_000));
+
+        /* take_next_wakes wakes VM 2 render first, keeping VM 1 compute parked. */
+        let mut wakes: [Option<Fence>; 4] = [const { None }; 4];
+        let (n, delay) = tr.take_next_wakes(t0 + 1_000, &mut wakes);
+        assert_eq!(n, 1);
+        assert!(delay.is_some());
+        if let Some(f) = wakes[0].as_ref() {
+            f.signal();
+        }
+        assert!(shim::fence_is_signaled(gate_r.raw()));
+        assert!(!shim::fence_is_signaled(gate_c.raw()));
+
+        /* While VM 2 holds woken grace, another fresh compute of VM 1 still yields. */
+        assert!(tr.compute_yields_to_waiter(fw::ClassicTurn { queue: 3, prio: 2 }, 1, t0 + 2_000));
+        /* Concurrent non-mesh render does not conflict with woken non-mesh render; compute does. */
+        assert!(!tr.has_woken_conflict(4, rend_kind, t0 + 2_000));
+        assert!(tr.has_woken_conflict(3, comp_kind, t0 + 2_000));
+
+        /* VM 2 claims and retires -> wakes VM 1 compute; now VM 1 holds its own woken turn
+         * and must proceed even if VM 2 registers a new waiter behind it. */
+        let (_, n2, _) = tr.forget_waiter_batch(2, t0 + 3_000, &mut wakes);
+        assert_eq!(n2, 1);
+        if let Some(f) = wakes[0].as_ref() {
+            f.signal();
+        }
+        assert!(shim::fence_is_signaled(gate_c.raw()));
+        let _gate_r2 = ok!(tr.register_waiter(rend_turn, 2, rend_kind, None, t0 + 3_500));
+        assert!(!tr.compute_yields_to_waiter(comp_turn, 1, t0 + 4_000));
+        /* Fresh non-waiter render respects VM 1's woken compute grace. */
+        assert!(tr.has_woken_conflict(4, rend_kind, t0 + 4_000));
     }
 
     #[test]

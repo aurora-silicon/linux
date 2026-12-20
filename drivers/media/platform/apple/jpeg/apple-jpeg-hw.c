@@ -13,6 +13,7 @@
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/overflow.h>
+#include <linux/unaligned.h>
 
 #include <kunit/visibility.h>
 #include <media/v4l2-jpeg.h>
@@ -954,10 +955,8 @@ int apple_jpeg_build_job(const struct apple_jpeg_reg_layout *layout,
 
 	apple_jpeg_quant_tables(job->quality, luma, chroma);
 	for (unsigned int i = 0; i < 16; i++) {
-		aj_put(&l, AJ_QTBL(0) + 4 * i, luma[4 * i] << 24 | luma[4 * i + 1] << 16 |
-		       luma[4 * i + 2] << 8 | luma[4 * i + 3]);
-		aj_put(&l, AJ_QTBL(1) + 4 * i, chroma[4 * i] << 24 | chroma[4 * i + 1] << 16 |
-		       chroma[4 * i + 2] << 8 | chroma[4 * i + 3]);
+		aj_put(&l, AJ_QTBL(0) + 4 * i, get_unaligned_be32(&luma[4 * i]));
+		aj_put(&l, AJ_QTBL(1) + 4 * i, get_unaligned_be32(&chroma[4 * i]));
 	}
 	aj_put(&l, AJ_QTBL_SEL, AJ_QTBL_SEL_LUMA_CHROMA);
 	aj_put(&l, AJ_HUFFMAN_TABLE, AJ_HUFFMAN_BASELINE);
@@ -1252,7 +1251,8 @@ int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
 	u64 addr_mask, input_end, coded_h, luma_bytes, chroma_bytes, luma_next, chroma_end;
 	struct aj_list l = { .w = w, .max = max };
 	const struct aj_dec_mode *m;
-	u32 mcu_w, mcu_h, mcus_w, mcus_h, right, bottom, cwidth, crows;
+	u32 mcu_w, mcu_h, mcus_w, mcus_h, px_mcus_w, right, bottom, cwidth, crows;
+	u32 min_chroma_stride;
 
 	if (!variant || !variant->layout || !job || (!w && max))
 		return -EINVAL;
@@ -1271,13 +1271,17 @@ int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
 	mcu_h = apple_jpeg_mcu_rows(job->coded);
 	mcus_w = DIV_ROUND_UP(width, mcu_w);
 	mcus_h = DIV_ROUND_UP(height, mcu_h);
+	px_mcus_w = DIV_ROUND_UP(width, job->out == AJ_SUBSAMPLING_444 ?
+				 mcu_w : 16);
+	min_chroma_stride = px_mcus_w * m->tile1_w * 8;
 	right = width - (mcus_w - 1) * mcu_w;
 	bottom = height - (mcus_h - 1) * mcu_h;
 	cwidth = job->out == AJ_SUBSAMPLING_444 ? 2 * width : ALIGN(width, 2);
 	crows = job->out == AJ_SUBSAMPLING_420 ? DIV_ROUND_UP(height, 2) : height;
 	coded_h = ALIGN((u64)height, mcu_h);
 
-	if (job->luma_stride < ALIGN(width, 16) || job->chroma_stride < cwidth)
+	if (job->luma_stride < ALIGN(width, 16) ||
+	    job->chroma_stride < min_chroma_stride)
 		return -EINVAL;
 	if ((job->luma | job->chroma | job->input) & 31 || job->input_size < 4)
 		return -EINVAL;
@@ -1328,8 +1332,7 @@ int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
 	aj_put(&l, base + AJ_DEC_BOTTOM_SAMPLES, DIV_ROUND_UP(bottom, mcu_h / 8));
 
 	aj_put(&l, AJ_PX_MCUS_H, mcus_h);
-	aj_put(&l, AJ_PX_MCUS_W, DIV_ROUND_UP(width, job->out == AJ_SUBSAMPLING_444 ?
-						     mcu_w : 16));
+	aj_put(&l, AJ_PX_MCUS_W, px_mcus_w);
 	aj_put(&l, AJ_PX_PLANE0_TILE_H, m->tile0_w);
 	aj_put(&l, AJ_PX_PLANE0_TILE_V, m->tile0_h);
 	aj_put(&l, AJ_PX_PLANE1_TILE_H, m->tile1_w);

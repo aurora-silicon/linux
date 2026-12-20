@@ -2201,6 +2201,106 @@ static void apple_jpeg_output_seek_after_adopt_preserves_drc_restart_test(struct
 	KUNIT_EXPECT_FALSE(test, cap_restart);
 }
 
+static void apple_jpeg_low_quality_quant_job_test(struct kunit *test)
+{
+	static const u32 qualities[] = { 1, 38, 43 };
+	struct apple_jpeg_write *w = kunit_kcalloc(test, APPLE_JPEG_MAX_WRITES, sizeof(*w),
+						   GFP_KERNEL);
+	struct apple_jpeg_job job = apple_jpeg_test_job();
+	u8 luma[64], chroma[64];
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	job.luma = 0x100000;
+	job.chroma = 0x400000;
+	job.input_end = 0x4fffff;
+	job.output = 0x1000000;
+
+	/*
+	 * Quality <= 43 yields quant entries >= 128; packing them into the
+	 * legacy32 AJ_QTBL registers must not trigger signed << 24 shift UB.
+	 */
+	for (unsigned int q = 0; q < ARRAY_SIZE(qualities); q++) {
+		int n;
+
+		job.quality = qualities[q];
+		apple_jpeg_quant_tables(job.quality, luma, chroma);
+		n = apple_jpeg_build_job(apple_jpeg_t6000.layout, &job, w, APPLE_JPEG_MAX_WRITES);
+		KUNIT_ASSERT_GT(test, n, 0);
+
+		for (unsigned int i = 0; i < 16; i++) {
+			u32 exp_y = ((u32)luma[4 * i] << 24) | ((u32)luma[4 * i + 1] << 16) |
+				    ((u32)luma[4 * i + 2] << 8) | luma[4 * i + 3];
+			u32 exp_c = ((u32)chroma[4 * i] << 24) | ((u32)chroma[4 * i + 1] << 16) |
+				    ((u32)chroma[4 * i + 2] << 8) | chroma[4 * i + 3];
+
+			KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_QTBL(0) + 4 * i), exp_y);
+			KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_QTBL(1) + 4 * i), exp_c);
+		}
+	}
+}
+
+static void apple_jpeg_decode_chroma_stride_tile_bound_test(struct kunit *test)
+{
+	static const struct {
+		enum apple_jpeg_subsampling coded;
+		enum apple_jpeg_subsampling out;
+		u32 cwidth;
+		u32 hw_min_stride;
+	} cases[] = {
+		/* width=17: 4:2:0 -> 4:4:4 writes 2*4*8 = 64 B/row (cwidth=34). */
+		{ AJ_SUBSAMPLING_420, AJ_SUBSAMPLING_444, 34, 64 },
+		/* width=17: 4:4:4 -> 4:4:4 writes 3*2*8 = 48 B/row (cwidth=34). */
+		{ AJ_SUBSAMPLING_444, AJ_SUBSAMPLING_444, 34, 48 },
+		/* width=17: 4:2:0 -> 4:2:0 writes 2*2*8 = 32 B/row (cwidth=18). */
+		{ AJ_SUBSAMPLING_420, AJ_SUBSAMPLING_420, 18, 32 },
+		/* width=17: 4:2:2 -> 4:2:2 writes 2*2*8 = 32 B/row (cwidth=18). */
+		{ AJ_SUBSAMPLING_422, AJ_SUBSAMPLING_422, 18, 32 },
+	};
+	static const struct apple_jpeg_variant * const variants[] = {
+		&apple_jpeg_t6000,
+		&apple_jpeg_t6050,
+	};
+	struct apple_jpeg_write *w = kunit_kcalloc(test, APPLE_JPEG_MAX_WRITES, sizeof(*w),
+						   GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+
+	for (unsigned int v = 0; v < ARRAY_SIZE(variants); v++) {
+		for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+			struct apple_jpeg_dec_job job = {
+				.width = 17,
+				.height = 17,
+				.coded = cases[i].coded,
+				.out = cases[i].out,
+				.input = 0x100000,
+				.input_size = 0x1000,
+				.luma = 0x200000,
+				.chroma = 0x210000,
+				.output_end = 0x2fffff,
+				.luma_stride = 32,
+			};
+
+			job.chroma_stride = cases[i].cwidth;
+			KUNIT_EXPECT_EQ(test,
+					apple_jpeg_build_decode(variants[v], &job, w,
+								APPLE_JPEG_MAX_WRITES),
+					-EINVAL);
+
+			job.chroma_stride = cases[i].hw_min_stride - 1;
+			KUNIT_EXPECT_EQ(test,
+					apple_jpeg_build_decode(variants[v], &job, w,
+								APPLE_JPEG_MAX_WRITES),
+					-EINVAL);
+
+			job.chroma_stride = cases[i].hw_min_stride;
+			KUNIT_EXPECT_GT(test,
+					apple_jpeg_build_decode(variants[v], &job, w,
+								APPLE_JPEG_MAX_WRITES),
+					0);
+		}
+	}
+}
+
 static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_hwrev_test),
 	KUNIT_CASE(apple_jpeg_layout_test),
@@ -2235,6 +2335,8 @@ static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_reverse_streamoff_clears_drain_after_drc_test),
 	KUNIT_CASE(apple_jpeg_output_seek_clears_empty_drc_wedge_test),
 	KUNIT_CASE(apple_jpeg_output_seek_after_adopt_preserves_drc_restart_test),
+	KUNIT_CASE(apple_jpeg_low_quality_quant_job_test),
+	KUNIT_CASE(apple_jpeg_decode_chroma_stride_tile_bound_test),
 	{ }
 };
 
