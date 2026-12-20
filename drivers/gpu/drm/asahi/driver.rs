@@ -1209,7 +1209,14 @@ impl AsahiPlatformDriver {
             )
         });
         if !has_25g76 {
-            return Self::probe_g17(pdev, Some(hw::t8142::config()));
+            let cfg = hw::t8142::config(pdev.as_ref()).ok_or_else(|| {
+                dev_err!(
+                    pdev.as_ref(),
+                    "No T8142 GPU configuration matches the operating-points-v2 table\n"
+                );
+                ENODEV
+            })?;
+            return Self::probe_g17(pdev, Some(cfg));
         }
         #[cfg(CONFIG_DRM_ASAHI_M5)]
         {
