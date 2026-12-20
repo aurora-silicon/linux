@@ -1377,7 +1377,11 @@ struct apple_dcp {
 		struct apple_epic_service *service;
 		u64 generation;
 		u8 sent[24];
+		u8 rejected[24];
 		bool sent_valid;
+		bool rejected_valid;
+		bool stop_rejected;
+		/* A previous set may still need a stop even if its bytes are unknown. */
 		bool infoframe;
 	} hdr;
 	/* The selected IOMFB backend programs catalogue colour IDs and PQ surfaces. */

@@ -636,6 +636,15 @@ impl AuroraFile {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RESOURCES);
         }
+        if reg.spec.is_hal400()
+            && crate::hal400::UmaPlan::for_uscs(reg.topo.num_cores_total).is_ok()
+        {
+            args.feat_compat |= u64::from(
+                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_COMPUTE_RESOURCES,
+            ) | u64::from(
+                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH,
+            );
+        }
         if reg.fw.compute_ti_spill_launch() {
             args.feat_compat |= u64::from(
                 uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH,

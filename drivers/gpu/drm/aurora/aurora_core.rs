@@ -176,6 +176,8 @@ mod tests {
             num_clusters: 2, matrix_ops: false,
             resource_control: resources::DEFAULT_RESOURCE_CONTROL,
             resource_policy: resources::DEFAULT_RESOURCE_POLICY,
+            g18_resource_word: 0,
+            g18_sma_units: 0,
             g17d: false, j813: false, g17p_regs: false, ray: rt::ComputeRay::default(),
         }
     }
@@ -202,6 +204,7 @@ mod tests {
             fragment_busy: false, fs_aux_control: 3, ta_notify: true, work_state_word: 0x40,
             ta_ids: 0x5_0000_0007, fs_ids: 0x5_0000_0006,
             stages: resources::RENDER_DEFAULT_STAGES, g17d: false, j813: false, g17p_regs: false,
+            g18_has_resources: false,
             mesh_class: resources::MESH_CLASS_NONE, mesh_storage: 0,
             ray: [rt::StageRay::default(); 2],
         }
@@ -11878,6 +11881,8 @@ mod tests {
                 matrix_ops: false,
                 resource_control: resources::J813_DEFAULT_RESOURCE_CONTROL,
                 resource_policy: resources::G17P_DEFAULT_RESOURCE_POLICY,
+                g18_resource_word: 0,
+                g18_sma_units: 0,
                 channel_index: 0,
                 g17d: false,
                 j813: true,
@@ -11973,6 +11978,7 @@ mod tests {
                 mesh_class: resources::MESH_CLASS_NONE,
                 mesh_storage: 0,
                 ray: [rt::StageRay::default(); 2],
+                g18_has_resources: false,
             };
             let mut tpl = ok!(template::TemplateSlot::new_for(true));
             let ((ta_rce, fs_rce), p0) = template::encode(
@@ -12408,25 +12414,25 @@ mod tests {
 
     #[test]
     fn test_tier3_compute_partial_wakeup_recheck() {
-        let mut g = v27_2_rt::Tier3CursorGate::new(1, 0);
+        let mut g = ok!(v27_2_rt::Tier3CursorGate::new_boxed(1, 0));
         checks!(!g.compute_outstanding());
         // Two commands in one submission: stamps 2 and 3, cursor ordinals 2 and 3.
-        g.push_compute(2, 2);
-        g.push_compute(3, 3);
+        g.push_compute(0, 2, 2);
+        g.push_compute(0, 3, 3);
         checks!(g.compute_outstanding());
         // The only wakeup sees the first command retired and the second stamp absent.
         // Nothing is pending an epilogue, so only the outstanding flight asks for a recheck.
-        eqs!(g.completed_compute(2, 2) => (2, false));
+        eqs!(g.completed_compute_q(0, 2, 2) => (2, false));
         checks!(g.compute_outstanding());
         // The stamp arrives without a notification, then the cursor.
-        eqs!(g.completed_compute(2, 3) => (2, true));
+        eqs!(g.completed_compute_q(0, 2, 3) => (2, true));
         checks!(g.compute_outstanding());
-        eqs!(g.completed_compute(3, 3) => (3, false));
+        eqs!(g.completed_compute_q(0, 3, 3) => (3, false));
         checks!(!g.compute_outstanding());
         // A later batch that retires in one pass leaves nothing to recheck.
-        g.push_compute(4, 4);
-        g.push_compute(5, 5);
-        eqs!(g.completed_compute(5, 5) => (5, false));
+        g.push_compute(0, 4, 4);
+        g.push_compute(0, 5, 5);
+        eqs!(g.completed_compute_q(0, 5, 5) => (5, false));
         checks!(!g.compute_outstanding());
 
         // Pipelined render passes share FS_EVENT_SLOT too: a partial wakeup
@@ -13055,7 +13061,7 @@ mod tests {
          * bits 50 & 63 clear. */
         let mut ranges: [(u64, u64); 1 + 6 * v27_2_rt::RENDER_PASS_SLOTS] =
             [(0, 0); 1 + 6 * v27_2_rt::RENDER_PASS_SLOTS];
-        ranges[0] = (v27_2_rt::TIER3_COMP_PREEMPT_LOWER_BASE, 0x10_0000);
+        ranges[0] = (v27_2_rt::TIER3_COMP_PREEMPT_LOWER_BASE, 0x20_0000);
         for s in 0..v27_2_rt::RENDER_PASS_SLOTS {
             let off = (s as u64) * v27_2_rt::TIER3_RENDER_SLOT_STRIDE;
             ranges[1 + 6 * s] = (v27_2_rt::TIER3_RENDER_SCENE_SCRATCH_VA + off, 0x20_0000);
@@ -13213,14 +13219,18 @@ mod tests {
 
     #[test]
     fn test_tier3_cursor_gate() {
-        let mut g = v27_2_rt::Tier3CursorGate::new(1, 0);
-        // BootJob retired cursor 1; first user compute is stamp 2, ordinal 2.
-        eqs!(g.completed_compute(1, 1) => (1, false));
-        g.push_compute(2, 2);
+        let mut g = ok!(v27_2_rt::Tier3CursorGate::new_boxed(1, 0));
+        // BootJob retired cursor 1 on queue 0; first user compute is stamp 2, ordinal 2.
+        eqs!(g.completed_compute_q(0, 1, 1) => (1, false));
+        g.push_compute(0, 2, 2);
+        // Independent queue 1 starts at stamp 0 and retires independently of queue 0.
+        g.push_compute(1, 1, 1);
+        eqs!(g.completed_compute_q(1, 0, 1) => (0, true));
+        eqs!(g.completed_compute_q(1, 1, 1) => (1, false));
         // fw_stamp advances BEFORE positions[0x00]: do NOT retire yet, flag epilogue pending.
-        eqs!(g.completed_compute(1, 2) => (1, true));
+        eqs!(g.completed_compute_q(0, 1, 2) => (1, true));
         // Once firmware advances positions[0x00] to 2, compute retires cleanly.
-        eqs!(g.completed_compute(2, 2) => (2, false));
+        eqs!(g.completed_compute_q(0, 2, 2) => (2, false));
 
         // Render flight 1: TA pushed 2 (INITBUF + TA), FS pushed 2 (BARRIER + FS).
         g.push_render(1, 2, 2);
@@ -13236,15 +13246,15 @@ mod tests {
 
         // Wrap-around across QUEUE_CAPACITY (0x500): advance to 0x4ff then wrap to 1.
         let cap = v27_2_rt::QUEUE_CAPACITY;
-        eqs!(g.completed_compute(cap - 1, 2) => (2, false));
-        g.push_compute(3, u64::from(cap) + 1);
-        eqs!(g.completed_compute(cap - 1, 3) => (2, true));
-        eqs!(g.completed_compute(0, 3) => (2, true));
-        eqs!(g.completed_compute(1, 3) => (3, false));
+        eqs!(g.completed_compute_q(0, cap - 1, 2) => (2, false));
+        g.push_compute(0, 3, u64::from(cap) + 1);
+        eqs!(g.completed_compute_q(0, cap - 1, 3) => (2, true));
+        eqs!(g.completed_compute_q(0, 0, 3) => (2, true));
+        eqs!(g.completed_compute_q(0, 1, 3) => (3, false));
 
         // Recovery abort clears in-flight rings and preserves monotonic retired stamps.
         g.push_render(3, 4, 6);
-        g.reset_after_abort(1, 4, 6, 3, 3);
+        g.reset_after_abort([1, 1, 0, 0], 4, 6, [3, 1, 0, 0], 3);
         eqs!(g.completed_render(4, 6, 3) => (3, false));
         g.push_render(4, 5, 8);
         eqs!(g.completed_render(4, 6, 4) => (3, true));
@@ -13254,13 +13264,13 @@ mod tests {
     #[test]
     fn test_tier3_stamp_wrap() {
         let wrap = 1u64 << 24;
-        let mut g = v27_2_rt::Tier3CursorGate::new(wrap - 2, wrap - 1);
+        let mut g = ok!(v27_2_rt::Tier3CursorGate::new_boxed(wrap - 2, wrap - 1));
 
         // A single wrapped firmware update covers both sides of the boundary.
-        g.push_compute(wrap - 1, 1);
-        g.push_compute(wrap, 2);
-        eqs!(g.completed_compute(1, 0) => (wrap - 1, true));
-        eqs!(g.completed_compute(2, 0) => (wrap, false));
+        g.push_compute(0, wrap - 1, 1);
+        g.push_compute(0, wrap, 2);
+        eqs!(g.completed_compute_q(0, 1, 0) => (wrap - 1, true));
+        eqs!(g.completed_compute_q(0, 2, 0) => (wrap, false));
 
         // A stale pre-wrap stamp cannot release a new flight, even with both
         // cursors ready. A later stamp still has to wait for the 3D cursor.
@@ -13269,6 +13279,24 @@ mod tests {
         eqs!(g.completed_render(1, 2, wrap - 1) => (wrap - 1, false));
         eqs!(g.completed_render(2, 2, 1) => (wrap, true));
         eqs!(g.completed_render(2, 4, 1) => (wrap + 1, false));
+    }
+
+    #[test]
+    fn test_tier3_comp_queue_selection() {
+        // Sticky queue affinity preserves strict per-queue FIFO ordering while in flight.
+        eqs!(
+            v27_2_rt::tier3_pick_comp_queue(1, Some(2), &[0, 0, 4, 0]) => 2,
+            v27_2_rt::tier3_pick_comp_queue(7, Some(99), &[0, 0, 0, 0]) => v27_2_rt::COMP_QUEUES - 1
+        );
+        // Idle queue 0 is always picked first for single-queue locality.
+        eqs!(v27_2_rt::tier3_pick_comp_queue(5, None, &[0, 0, 0, 0]) => 0);
+        // When queue 0 is busy, concurrent queues spread to the least-loaded queue in 1..4.
+        eqs!(
+            v27_2_rt::tier3_pick_comp_queue(0, None, &[1, 0, 0, 0]) => 1,
+            v27_2_rt::tier3_pick_comp_queue(1, None, &[1, 0, 0, 0]) => 2,
+            v27_2_rt::tier3_pick_comp_queue(2, None, &[1, 0, 0, 0]) => 3,
+            v27_2_rt::tier3_pick_comp_queue(0, None, &[2, 3, 1, 2]) => 2
+        );
     }
 
     #[test]
@@ -13387,6 +13415,11 @@ mod tests {
         assert_ne!(priv_pte, shared_pte);
         eqs!((priv_pte >> 2) & 0x7 => 0);
         eqs!((shared_pte >> 2) & 0x7 => 2);
+        /* Tier 3 GPU+FW cached page_list and ASID-scoped tpc_buf PTEs use attr index 0. */
+        eqs!((uat::PTE_GPU_FW_CACHED_RW >> 2) & 0x7 => 0);
+        eqs!((uat::PTE_GPU_FW_USER_RW >> 2) & 0x7 => 0);
+        eqs!(uat::PTE_GPU_FW_USER_RW & uat::PTE_NG => uat::PTE_NG);
+        eqs!(uat::PTE_GPU_FW_CACHED_RW & uat::PTE_NG => 0);
     }
 
     #[test]
@@ -14719,5 +14752,287 @@ mod tests {
             }
         }
         eqs!(g13_g14 => 8, g15_plus => 16);
+    }
+
+    #[test]
+    fn test_hal400_compute_resources() {
+        let base_res = uapi::drm_aurora_g18_compute_resources {
+            version: 2,
+            flags: 1,
+            registers_16: 128,
+            scratch_bytes: 384,
+            spectpr_scratch_bytes: 384,
+            staging_16: 16,
+            constant_registers_16: 0,
+            constant_scratch_bytes: 0,
+            constant_staging_16: 0,
+            local_bytes: 0,
+            imageblock_stride: 0,
+            variable_shared_bytes: 0,
+            local_size: [64, 1, 1],
+            reserved: 0,
+        };
+        let plan = ok!(hal400::plan_compute_uapi(&base_res, 12));
+        checks!(
+            plan.geometry.blocks >= 24,
+            plan.geometry.blocks % 2 == 0,
+            plan.ideal_bytes == (plan.geometry.blocks as u64) * (hal400::UMA_BLOCK_BYTES as u64),
+            plan.g18.chunk_demand > hal400::COMPUTE_CHUNK_COUNTERS[1],
+            plan.g18.sma_units >= 128 + 4 + 32 + 10,
+            plan.resource_control()
+                == (u64::from(plan.g18.register_pair[0])
+                    | (u64::from(plan.g18.register_pair[1]) << 16)),
+        );
+        let pool_lay = ok!(queue::SksmPoolLayout::g18_with_blocks(
+            false, 0x86_0000_0000, plan.geometry.blocks, 12
+        ));
+        eqs!(ok!(plan.geometry.backing_bytes()) => pool_lay.total);
+
+        /* Version 1 scales shared storage by 4x; version 2 uses raw byte footprints. */
+        let mut sh_v1 = uapi::drm_aurora_g18_compute_resources {
+            version: 1,
+            registers_16: 32,
+            scratch_bytes: 0,
+            spectpr_scratch_bytes: 0,
+            local_bytes: 8192,
+            ..base_res
+        };
+        let p_v1 = ok!(hal400::plan_compute_uapi(&sh_v1, 12));
+        sh_v1.local_bytes = 8193;
+        eqs!(hal400::plan_compute_uapi(&sh_v1, 12).err() => Some(EINVAL));
+        let sh_v2 = uapi::drm_aurora_g18_compute_resources {
+            version: 2,
+            local_bytes: 32768,
+            ..sh_v1
+        };
+        let p_v2 = ok!(hal400::plan_compute_uapi(&sh_v2, 12));
+        eqs!(p_v1 => p_v2);
+
+        /* Unknown local geometry requires local_size == [0; 3]. */
+        let unk_ok = uapi::drm_aurora_g18_compute_resources {
+            flags: 1 | 8,
+            local_size: [0; 3],
+            ..base_res
+        };
+        checks!(hal400::plan_compute_uapi(&unk_ok, 12).is_ok());
+        let unk_bad = uapi::drm_aurora_g18_compute_resources {
+            flags: 1 | 8,
+            local_size: [1, 1, 1],
+            ..base_res
+        };
+        eqs!(hal400::plan_compute_uapi(&unk_bad, 12).err() => Some(EINVAL));
+
+        /* Constant scratch is rejected with EOPNOTSUPP; malformed metadata with EINVAL. */
+        let const_scratch = uapi::drm_aurora_g18_compute_resources {
+            flags: 1 | 2 | 4,
+            constant_registers_16: 16,
+            constant_scratch_bytes: 64,
+            constant_staging_16: 8,
+            ..base_res
+        };
+        eqs!(hal400::plan_compute_uapi(&const_scratch, 12).err() => Some(EOPNOTSUPP));
+        for bad in [
+            uapi::drm_aurora_g18_compute_resources { version: 0, ..base_res },
+            uapi::drm_aurora_g18_compute_resources { version: 3, ..base_res },
+            uapi::drm_aurora_g18_compute_resources { flags: 0, ..base_res },
+            uapi::drm_aurora_g18_compute_resources { flags: 0x11, ..base_res },
+            uapi::drm_aurora_g18_compute_resources { reserved: 1, ..base_res },
+            uapi::drm_aurora_g18_compute_resources { registers_16: 0, ..base_res },
+            uapi::drm_aurora_g18_compute_resources { registers_16: 257, ..base_res },
+            uapi::drm_aurora_g18_compute_resources { imageblock_stride: 16, ..base_res },
+            uapi::drm_aurora_g18_compute_resources { local_size: [32, 32, 2], ..base_res },
+        ] {
+            eqs!(hal400::plan_compute_uapi(&bad, 12).err() => Some(EINVAL));
+        }
+
+        /* Monotonic high-water-mark union expands blocks when combined demand + SMA grows. */
+        let a = hal400::ComputePoolHwm { blocks: 10, chunk_demand: 600, sma_units: 180, header: 7 };
+        let b = hal400::ComputePoolHwm { blocks: 10, chunk_demand: 100, sma_units: 700, header: 7 };
+        checks!(!a.covers(&b), !b.covers(&a));
+        let u = ok!(a.union(b, 12));
+        checks!(u.covers(&a), u.covers(&b), u.blocks >= 16, u.chunk_demand == 600, u.sma_units == 700);
+
+        /* Packet decode: accepted on HAL400 compute, refused EOPNOTSUPP on M5 or render. */
+        let g18_spec = ok!(chip::lookup_by_id(0x8152));
+        let g18_lim = ring::RenderLimits::for_queue_uscs(g18_spec, 1, 12);
+        let m5_spec = ok!(chip::lookup_by_id(0x8142));
+        let m5_lim = ring::RenderLimits::for_queue_uscs(m5_spec, 1, 10);
+        let hdr_sz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+        let comp_sz = core::mem::size_of::<uapi::drm_aurora_pkt_compute>();
+        let sub_sz = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
+        let res_sz = core::mem::size_of::<uapi::drm_aurora_g18_compute_resources>();
+        let pkt_sz = hdr_sz + comp_sz + sub_sz + res_sz;
+        let mut pkt = wire_buf(pkt_sz);
+        let phdr = uapi::drm_aurora_pkt_hdr {
+            type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16,
+            flags: 0,
+            size_bytes: pkt_sz as u32,
+        };
+        let body = uapi::drm_aurora_pkt_compute {
+            cdm_ctrl_stream_base: 0x10_1000_0000,
+            cdm_ctrl_stream_end: 0x10_1000_0100,
+            ..Default::default()
+        };
+        let shdr = uapi::drm_aurora_sub_hdr {
+            type_: uapi::drm_aurora_sub_type_DRM_AURORA_SUB_G18_COMPUTE_RESOURCES as u16,
+            count: 1,
+            size_bytes: (sub_sz + res_sz) as u32,
+        };
+        put_pod(&mut pkt, 0, &phdr);
+        put_pod(&mut pkt, hdr_sz, &body);
+        put_pod(&mut pkt, hdr_sz + comp_sz, &shdr);
+        put_pod(&mut pkt, hdr_sz + comp_sz + sub_sz, &base_res);
+        let dec = ok!(ring::decode_packet(&pkt, &g18_lim, None));
+        checks!(dec.has_resources);
+        eqs!(dec.compute_plan => plan);
+        eqs!(ring::decode_packet(&pkt, &m5_lim, None).err() => Some(EOPNOTSUPP));
+
+        /* HAL400 compute descriptor encodes 0xa5e1 and 0x10241 from planned words. */
+        let mut cd = kbuf!(hal400::COMPUTE_CMD_BYTES);
+        let cargs = cmd::SksmComputeArgs {
+            num_clusters: 2,
+            kick_count: 1,
+            j813: true,
+            free_list_slot: 7,
+            g18_resource_word: plan.resource_control(),
+            g18_sma_units: u64::from(plan.g18.sma_units),
+            ..compute_args()
+        };
+        let _ = cmd::encode_sksm_compute_m5_for(&mut cd, &cargs, true, 6);
+        let n_main = rd16(&cd, 0x748) as usize;
+        let reg_val = |reg: u32| {
+            (0..n_main)
+                .map(|i| 0x40 + i * 12)
+                .find(|&o| rd32(&cd, o) == reg)
+                .map(|o| rd64(&cd, o + 4))
+        };
+        eqs!(
+            reg_val(0xa5e1) => Some(plan.resource_control()),
+            reg_val(0x10241) => Some(7u64 | (u64::from(plan.g18.sma_units) << 16)),
+        );
+    }
+
+    #[test]
+    fn test_hal400_graphics_scratch() {
+        let rpkt = uapi::drm_aurora_pkt_render {
+            width_px: 256,
+            height_px: 256,
+            layers: 1,
+            samples: 1,
+            utile_width_px: 32,
+            utile_height_px: 32,
+            sample_size_bytes: 8,
+            vdm_ctrl_stream_base: 0x10_1000_0000,
+            isp_scissor_base: 0x10_1000_1000,
+            ..Default::default()
+        };
+        let base_res = uapi::drm_aurora_g18_render_resources {
+            version: 1,
+            flags: 3,
+            vertex_registers_16: 48,
+            vertex_scratch_bytes: 0,
+            vertex_staging_16: 8,
+            fragment_registers_16: 96,
+            fragment_scratch_bytes: 256,
+            fragment_staging_16: 16,
+            tile_registers_16: [16, 16, 0, 0],
+            tile_staging_16: [4, 4, 0, 0],
+            reserved: [0; 4],
+        };
+        let plan = ok!(hal400::plan_render_scratch_uapi(&base_res, &rpkt, 12));
+        checks!(
+            plan.stages[0].resource_flags != 0,
+            plan.stages[1].resource_flags != 0,
+            plan.stages[1].resource_flags != hal400::DEFAULT_RESOURCE_WORD,
+            plan.ideal_bytes <= (hal400::DEFAULT_RENDER_BLOCKS as u64) * (hal400::UMA_BLOCK_BYTES as u64),
+        );
+
+        /* Larger fragment scratch falls back to native minimum within 24 MiB pool. */
+        let heavy = uapi::drm_aurora_g18_render_resources {
+            fragment_registers_16: 128,
+            fragment_scratch_bytes: 1024,
+            ..base_res
+        };
+        let heavy_plan = ok!(hal400::plan_render_scratch_uapi(&heavy, &rpkt, 12));
+        checks!(
+            heavy_plan.stages[1].resource_flags != 0,
+            heavy_plan.ideal_bytes <= (hal400::DEFAULT_RENDER_BLOCKS as u64) * (hal400::UMA_BLOCK_BYTES as u64),
+        );
+
+        /* Envelope outside single-sample, single-layer 32x32 is refused EOPNOTSUPP. */
+        let msaa_pkt = uapi::drm_aurora_pkt_render { samples: 4, ..rpkt };
+        eqs!(hal400::plan_render_scratch_uapi(&base_res, &msaa_pkt, 12).err() => Some(EOPNOTSUPP));
+        let layered_pkt = uapi::drm_aurora_pkt_render { layers: 2, ..rpkt };
+        eqs!(hal400::plan_render_scratch_uapi(&base_res, &layered_pkt, 12).err() => Some(EOPNOTSUPP));
+        let utile16_pkt = uapi::drm_aurora_pkt_render { utile_width_px: 16, ..rpkt };
+        eqs!(hal400::plan_render_scratch_uapi(&base_res, &utile16_pkt, 12).err() => Some(EOPNOTSUPP));
+
+        /* Malformed metadata or zero scratch on both stages is refused EINVAL. */
+        let zero_tile = uapi::drm_aurora_pkt_render { sample_size_bytes: 0, ..rpkt };
+        eqs!(hal400::plan_render_scratch_uapi(&base_res, &zero_tile, 12).err() => Some(EINVAL));
+        for bad in [
+            uapi::drm_aurora_g18_render_resources { version: 2, ..base_res },
+            uapi::drm_aurora_g18_render_resources { flags: 1, ..base_res },
+            uapi::drm_aurora_g18_render_resources { reserved: [1, 0, 0, 0], ..base_res },
+            uapi::drm_aurora_g18_render_resources { fragment_scratch_bytes: 0, ..base_res },
+            uapi::drm_aurora_g18_render_resources { fragment_scratch_bytes: 8, ..base_res },
+            uapi::drm_aurora_g18_render_resources { vertex_registers_16: 0, ..base_res },
+            uapi::drm_aurora_g18_render_resources { tile_staging_16: [0, 0, 4, 0], ..base_res },
+        ] {
+            eqs!(hal400::plan_render_scratch_uapi(&bad, &rpkt, 12).err() => Some(EINVAL));
+        }
+
+        /* Packet decode: accepted on HAL400 render, refused EOPNOTSUPP on M5. */
+        let g18_spec = ok!(chip::lookup_by_id(0x8152));
+        let g18_lim = ring::RenderLimits::for_queue_uscs(g18_spec, 1, 12);
+        let m5_spec = ok!(chip::lookup_by_id(0x8142));
+        let m5_lim = ring::RenderLimits::for_queue_uscs(m5_spec, 1, 10);
+        let hdr_sz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+        let rend_sz = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
+        let sub_sz = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
+        let res_sz = core::mem::size_of::<uapi::drm_aurora_g18_render_resources>();
+        let pkt_sz = hdr_sz + rend_sz + sub_sz + res_sz;
+        let mut pkt = wire_buf(pkt_sz);
+        put_pod(
+            &mut pkt,
+            0,
+            &uapi::drm_aurora_pkt_hdr {
+                type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16,
+                flags: 0,
+                size_bytes: pkt_sz as u32,
+            },
+        );
+        put_pod(&mut pkt, hdr_sz, &rpkt);
+        put_pod(
+            &mut pkt,
+            hdr_sz + rend_sz,
+            &uapi::drm_aurora_sub_hdr {
+                type_: uapi::drm_aurora_sub_type_DRM_AURORA_SUB_G18_RENDER_RESOURCES as u16,
+                count: 1,
+                size_bytes: (sub_sz + res_sz) as u32,
+            },
+        );
+        put_pod(&mut pkt, hdr_sz + rend_sz + sub_sz, &base_res);
+        let dec = ok!(ring::decode_packet(&pkt, &g18_lim, None));
+        checks!(dec.has_resources);
+        eqs!(dec.render_plan => plan);
+        eqs!(ring::decode_packet(&pkt, &m5_lim, None).err() => Some(EOPNOTSUPP));
+
+        /* HAL400 TA/3D encoder programs 0xa5e9 and 0xa5f1 from planned words. */
+        let (mut ta, mut fs) = (kbuf!(0x1000), kbuf!(0x3000));
+        let rargs = cmd::SksmRenderArgs {
+            num_clusters: 2,
+            j813: true,
+            stages: plan.stages,
+            g18_has_resources: true,
+            ..render_args(&rpkt)
+        };
+        let _ = cmd::encode_sksm_render_m5_for(&mut ta, &mut fs, &rargs, true);
+        let ta_regs = descriptor_regs(&ta, 0x60, rd16(&ta, 0x768) as usize);
+        let fs_regs = descriptor_regs(&fs, 0xa0, rd32(&fs, 0x7a8) as usize);
+        checks!(
+            ta_regs.iter().any(|&(r, v)| r == 0xa5e9 && v == plan.stages[0].resource_flags),
+            fs_regs.iter().any(|&(r, v)| r == 0xa5f1 && v == plan.stages[1].resource_flags),
+        );
     }
 }

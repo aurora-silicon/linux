@@ -226,6 +226,8 @@ pub(crate) struct SksmComputeArgs {
     pub(crate) matrix_ops: bool,
     pub(crate) resource_control: u64,
     pub(crate) resource_policy: u64,
+    pub(crate) g18_resource_word: u64,
+    pub(crate) g18_sma_units: u64,
     pub(crate) g17d: bool,
     pub(crate) j813: bool,
     pub(crate) g17p_regs: bool,
@@ -491,7 +493,7 @@ pub(crate) fn encode_sksm_compute_m5_for(
     };
     let stack_val = if hal400 { scratch.stack_word() & 0xffff_fff8 } else { scratch.stack_word() };
     let fl_slot_val = if hal400 {
-        i64::from(a.free_list_slot as i32) as u64
+        (i64::from(a.free_list_slot as i32) as u64) | (a.g18_sma_units << 16)
     } else {
         u64::from(a.free_list_slot)
     };
@@ -536,7 +538,12 @@ pub(crate) fn encode_sksm_compute_m5_for(
             0x1a4e8 => pre + preempt_state + 24, 0x1a440 => 0x1_5402_4201,
         );
         if hal400 {
-            rw.push(0xa5e1, crate::hal400::DEFAULT_RESOURCE_WORD);
+            let res_word = if a.g18_resource_word != 0 {
+                a.g18_resource_word
+            } else {
+                crate::hal400::DEFAULT_RESOURCE_WORD
+            };
+            rw.push(0xa5e1, res_word);
             if a.sampler_heap_va != 0 { rw.push(0xa0f1, a.sampler_heap_va & !0xfff); }
         } else {
             regs!(rw;
@@ -2665,6 +2672,7 @@ pub(crate) struct SksmRenderArgs<'a> {
     pub(crate) g17d: bool,
     pub(crate) j813: bool,
     pub(crate) g17p_regs: bool,
+    pub(crate) g18_has_resources: bool,
     pub(crate) mesh_class: u8,
     pub(crate) mesh_storage: u64,
     pub(crate) ray: [crate::rt::StageRay; 2],
@@ -3338,7 +3346,12 @@ fn encode_sksm_render_m5_ta(
             0x10151 => 0, 0x1c199 => 0, 0x1c1a1 => 0, 0x1c1a9 => 0, 0x1c1b1 => 0, 0x1c1b9 => 0,
         );
         if hal400 {
-            rw.push(0xa5e9, crate::hal400::DEFAULT_RESOURCE_WORD);
+            let ta_rw = if a.g18_has_resources {
+                a.stages[0].resource_flags
+            } else {
+                crate::hal400::DEFAULT_RESOURCE_WORD
+            };
+            rw.push(0xa5e9, ta_rw);
         } else {
             regs!(rw;
                 0x0d499 => a.stages[0].resource_flags, 0x0d419 => 0x2_0000_0001,
@@ -3556,7 +3569,9 @@ fn encode_sksm_render_m5_fs(
             0x15049 => 0x10_0000, 0x10051 => isp_sample_ctrl,
         );
         if hal400 {
-            let fs_rw = if samples > 1 {
+            let fs_rw = if a.g18_has_resources {
+                a.stages[1].resource_flags
+            } else if samples > 1 {
                 crate::hal400::MSAA4_FRAGMENT_RESOURCE_WORD
             } else {
                 crate::hal400::DEFAULT_RESOURCE_WORD

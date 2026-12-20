@@ -3807,6 +3807,8 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		}
 	}
 
+	if (!port)
+		dcp_hdr_metadata_replay(dcp);
 	if (dcp->avep)
 		av_service_connect(dcp);
 
@@ -17660,6 +17662,7 @@ static int dcp_platform_resume(struct device *dev)
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 	bool fw_runs = true;
 
+	dcp_hdr_metadata_replay(dcp);
 	if (dcp->sleep_fw_runs)
 		dcp_resume_check_fw_lost(dcp);
 	dcp->sleep_fw_runs = false;
