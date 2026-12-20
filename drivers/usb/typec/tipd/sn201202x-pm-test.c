@@ -312,6 +312,8 @@ static struct sn201202x_test *sn201202x_test_wake_port(struct kunit *test)
 static void sn201202x_wake_armed_failed_wakeup_test(struct kunit *test)
 {
 	struct sn201202x_test *t = sn201202x_test_wake_port(test);
+	/* Without idle sleep the port keeps the bus's runtime PM reference from its probe */
+	int usage = atomic_read(&t->dev->power.usage_count);
 
 	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
 	KUNIT_ASSERT_TRUE(test, sn201202x_test_irq_wake(t));
@@ -320,7 +322,7 @@ static void sn201202x_wake_armed_failed_wakeup_test(struct kunit *test)
 	/* The wake arm is undone and the event interrupt enabled, as after a good resume. */
 	KUNIT_EXPECT_FALSE(test, sn201202x_test_irq_wake(t));
 	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
-	KUNIT_EXPECT_EQ(test, atomic_read(&t->dev->power.usage_count), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&t->dev->power.usage_count), usage);
 }
 
 static void sn201202x_wake_armed_bad_mode_test(struct kunit *test)
