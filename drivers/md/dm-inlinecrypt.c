@@ -8,6 +8,7 @@
 #include <linux/device-mapper.h>
 #include <linux/hex.h>
 #include <linux/module.h>
+#include <linux/overflow.h>
 #include <keys/user-type.h>
 
 #define DM_MSG_PREFIX	"inlinecrypt"
@@ -303,6 +304,20 @@ static int inlinecrypt_ctr_optional(struct dm_target *ti,
 	return 0;
 }
 
+/* Return the required DUN width in bytes, or zero for an invalid range. */
+static unsigned int inlinecrypt_dun_bytes(struct inlinecrypt_ctx *ctx, sector_t len)
+{
+	u64 last_sector;
+
+	/* The last sector can be U64_MAX even when the exclusive end wraps. */
+	if (!len || check_add_overflow(ctx->iv_offset, len - 1, &last_sector))
+		return 0;
+
+	ctx->max_dun = last_sector >> (ctx->sector_bits - SECTOR_SHIFT);
+	/* blk-crypto requires a nonzero width even for a single DUN of 0. */
+	return max(1, DIV_ROUND_UP(fls64(ctx->max_dun), 8));
+}
+
 /*
  * Construct an inlinecrypt mapping:
  * <cipher> [<key>|:<key_size>:<logon>:<key_description>] <iv_offset> <dev_path> <start>
@@ -415,9 +430,12 @@ static int inlinecrypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 		goto bad;
 	}
 
-	ctx->max_dun = (ctx->iv_offset + ti->len - 1) >>
-		       (ctx->sector_bits - SECTOR_SHIFT);
-	dun_bytes = DIV_ROUND_UP(fls64(ctx->max_dun), 8);
+	dun_bytes = inlinecrypt_dun_bytes(ctx, ti->len);
+	if (!dun_bytes) {
+		ti->error = "Invalid IV sector range";
+		err = -EINVAL;
+		goto bad;
+	}
 
 	err = blk_crypto_init_key(&ctx->key, key_bytes, ctx->key_size,
 				  ctx->key_type, cipher->mode_num,
@@ -629,6 +647,10 @@ static struct target_type inlinecrypt_target = {
 };
 
 module_dm(inlinecrypt);
+
+#ifdef CONFIG_DM_INLINECRYPT_KUNIT_TEST
+#include "dm-inlinecrypt-kunit.c"
+#endif
 
 MODULE_AUTHOR("Eric Biggers <ebiggers@google.com>");
 MODULE_AUTHOR("Linlin Zhang <linlin.zhang@oss.qualcomm.com>");
