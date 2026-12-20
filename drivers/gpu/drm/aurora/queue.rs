@@ -1587,6 +1587,11 @@ impl PendingKick {
     }
 }
 
+struct KickState {
+    pending: Option<PendingKick>,
+    pkt_buf: KVec<u8>,
+}
+
 fn retry_kick(e: Error) -> bool { matches!(e, EAGAIN | EINTR | ERESTARTSYS) }
 
 struct StampRollback<'a> {
@@ -3432,7 +3437,7 @@ impl SksmComputeGraph {
         self.bulk_scrub.fresh();
         self.bulk_scrub.mapped();
         self.needs_reconfig = true;
-        self.comp_last_pub_ns = fence::now_ns();
+        self.comp_last_pub_ns = shim::coarse_now_ns();
         self.fw.sync_and_tlbi_fw();
         Ok(())
     }
@@ -3500,7 +3505,7 @@ impl SksmComputeGraph {
             self.mapped_asid = vm.asid();
         }
         self.mapped_vm_id = vm.id;
-        self.comp_last_pub_ns = fence::now_ns();
+        self.comp_last_pub_ns = shim::coarse_now_ns();
         Ok(())
     }
     #[allow(clippy::too_many_arguments)]
@@ -3671,7 +3676,7 @@ impl SksmComputeGraph {
                 bulk_scrub: BulkScrub::default(),
                 pool_gva: lay.pool().gva,
                 pool_bytes: lay.pool().total,
-                grown_pool: None, comp_last_pub_ns: fence::now_ns(), grown_pool_last_pub_ns: 0,
+                grown_pool: None, comp_last_pub_ns: shim::coarse_now_ns(), grown_pool_last_pub_ns: 0,
                 fl_slot, fl_gen: 1, pool_used: false, item_prod: 0, desc_slots: lay.desc_slots(),
                 rec_item_end <- pin_init::init_array_from_fn(|_| None),
                 desc_item_end <- pin_init::init_array_from_fn(|_| None),
@@ -3802,7 +3807,7 @@ impl SksmComputeGraph {
             pool.reinstall_g17p(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
             self.fw.sync_and_tlbi_fw();
         }
-        self.grown_pool_last_pub_ns = fence::now_ns();
+        self.grown_pool_last_pub_ns = shim::coarse_now_ns();
         Ok(self.grown_pool.replace(GrownPool { obj, blocks }))
     }
     fn vacate_grown_pool(&mut self) -> Option<GrownPool> {
@@ -4352,7 +4357,7 @@ impl SksmRenderGraph {
         self.aux_fb_dirty = [true; SKSM_RENDER_SLOTS_MAX];
         self.pb_initialized = false;
         self.needs_reconfig = true;
-        self.tvb_last_pub_ns = fence::now_ns();
+        self.tvb_last_pub_ns = shim::coarse_now_ns();
         self.fw.sync_and_tlbi_fw();
         Ok(())
     }
@@ -4415,7 +4420,7 @@ impl SksmRenderGraph {
         }
         let old = self.plan_pool.replace(GrownPool { obj, blocks });
         self.plan_pool_used = false;
-        self.plan_pool_last_pub_ns = fence::now_ns();
+        self.plan_pool_last_pub_ns = shim::coarse_now_ns();
         Ok(old)
     }
     /// Whether this graph holds a wide G17P render pool (`PbLayout::wide_render_pool`, T6041):
@@ -4698,7 +4703,7 @@ impl SksmRenderGraph {
         }
         self.aux_fb_dirty = [true; SKSM_RENDER_SLOTS_MAX];
         self.mapped_vm_id = vm.id;
-        self.tvb_last_pub_ns = fence::now_ns();
+        self.tvb_last_pub_ns = shim::coarse_now_ns();
         Ok(())
     }
     fn set_cluster_affinity(&mut self, affinity: u32) {
@@ -4983,7 +4988,7 @@ impl SksmRenderGraph {
                 tvb_blocks: lay.tvb_geometry().0,
                 tvb_blk_bytes: lay.tvb_geometry().1,
                 tvb_stride: lay.tvb_geometry().2,
-                tvb_published: false, tvb_last_pub_ns: fence::now_ns(),
+                tvb_published: false, tvb_last_pub_ns: shim::coarse_now_ns(),
                 mesh_storage: None, tvb_deferred: None,
                 state_gva: lay.range(RendObj::State).0,
                 target_rec_gva: lay.range(RendObj::TargetRec).0,
@@ -5433,7 +5438,7 @@ pub(crate) fn vacate_idle_open_g17p_compute_pools(
         KVec::with_capacity(crate::fw::SKSM_COMP_GRAPH_SLOTS, GFP_KERNEL).unwrap_or_default();
     let mut vacated_len = 0usize;
     let mut next_wait_ns: Option<u64> = None;
-    let now = fence::now_ns();
+    let now = shim::coarse_now_ns();
     {
         let mut owners = fw.g17p_comp_pool_owners().lock();
         let mut i = 0usize;
@@ -5577,7 +5582,7 @@ pub(crate) fn vacate_open_g17p_render_pools(
     let mut vacated_len = 0usize;
     let mut next_wait_ns: Option<u64> = None;
     let mut wait = |ns: u64| next_wait_ns = Some(next_wait_ns.map_or(ns, |w| w.min(ns)));
-    let now = fence::now_ns();
+    let now = shim::coarse_now_ns();
     {
         let mut owners = fw.g17p_render_pool_owners().lock();
         let mut take = |owners: &mut KVec<SiblingOwner>, i: usize, q: &Queue, g: &mut QueueInner| {
@@ -5736,7 +5741,6 @@ struct QueueInner {
     destroyed: bool,
     closed: Closed,
     cmds_scratch: KVec<DecodedCmd>,
-    pkt_buf: KVec<u8>,
     cmd_scratch: Option<KBox<DecodedCmd>>,
     retained: [KVVec<Option<Retained>>; 2],
     replay_members: KVec<SetMember>,
@@ -5995,13 +5999,15 @@ pub(crate) struct Queue {
     pub(crate) render_stamp_slot: Arc<StampSlot>,
     failed: Fence,
     #[pin]
-    pending_kick: Mutex<Option<PendingKick>>,
+    pending_kick: Mutex<KickState>,
     /// Bounds pending deferred commands and fence references queued behind stalled work.
     budget: Arc<QueueBudget>,
     out_fence: core::sync::atomic::AtomicPtr<core::ffi::c_void>,
     g17p_comp_pool_claimed: AtomicU32,
     tvb_idle_work: AtomicU64,
+    tvb_idle_armed: AtomicBool,
     tvb_pressure_shrink: AtomicBool,
+    has_sibling_stamps: AtomicBool,
     #[pin]
     inner: Mutex<QueueInner>,
 }
@@ -7008,12 +7014,14 @@ impl Queue {
                 stamp_slot,
                 render_stamp_slot,
                 failed,
-                pending_kick <- new_mutex!(None),
+                pending_kick <- new_mutex!(KickState { pending: None, pkt_buf }),
                 budget,
                 out_fence: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 g17p_comp_pool_claimed: AtomicU32::new(0),
                 tvb_idle_work: AtomicU64::new(0),
+                tvb_idle_armed: AtomicBool::new(false),
                 tvb_pressure_shrink: AtomicBool::new(false),
+                has_sibling_stamps: AtomicBool::new(false),
                 inner <- new_mutex!(QueueInner {
                     cons_bytes: 0, classic_comp: None, sksm_compute: None, sksm_siblings,
                     comp_order: [0; COMPUTE_CHANNELS_MAX],
@@ -7030,8 +7038,7 @@ impl Queue {
                     foreign_ts_writers: ForeignTsWriters::new(), kept_seq: 0,
                     last_sksm_reset_gen: 0, classic_room_since: None, classic_slot_since: None,
                     replay_seen: [0; 2],
-                    destroyed: false, closed: Closed::Open, cmds_scratch, pkt_buf, cmd_scratch,
-                    retained,
+                    destroyed: false, closed: Closed::Open, cmds_scratch, cmd_scratch, retained,
                     replay_members, mesh_ticket: [None, None], backlog, lane_seq: [1; LANES],
                     lane_done: [0; LANES], worker: None, want_tvb_promote: false,
                     ring_vmap_ptr: ring_ptr, progress_vmap_ptr: prog_ptr,
@@ -7454,23 +7461,23 @@ impl Queue {
         /* Sleep interruptibly before entering GPU residency or publishing anything of a fresh KICK
          * while the queue holds its full deferred budget (drm/asahi #3602). Resumed partial KICKs
          * bypass the wait. */
-        let mut pending = loop {
-            let pending = self.pending_kick.lock();
-            let is_resumed = pending.as_ref().is_some_and(|saved| saved.matches(args));
+        let mut kick_state = loop {
+            let kick_state = self.pending_kick.lock();
+            let is_resumed = kick_state.pending.as_ref().is_some_and(|saved| saved.matches(args));
             if !is_resumed
                 && self.budget.full()
                 && self.fw.is_healthy()
                 && !self.vm.is_faulted()
             {
-                drop(pending);
+                drop(kick_state);
                 self.budget
                     .wait_for_room_while(|| self.fw.is_healthy() && !self.vm.is_faulted())?;
                 continue;
             }
-            break pending;
+            break kick_state;
         };
         let _resident = self.vm.enter_gpu(ddev.as_ref().as_ref())?;
-        let (mut outputs, mut out) = match pending.take() {
+        let (mut outputs, mut out) = match kick_state.pending.take() {
             Some(saved) if saved.matches(args) => (
                 saved.outputs, OutFenceLease { queue: self, fence: saved.fence },
             ),
@@ -7481,13 +7488,14 @@ impl Queue {
         };
         let res = AuroraFile::with_kick_syncs(args, |inputs, signals| {
             self.kick_syncs(
-                ddev, file, args.prod_bytes, args.flags, inputs, signals, &mut outputs, &mut out,
+                ddev, file, args.prod_bytes, args.flags, inputs, signals, &mut kick_state.pkt_buf,
+                &mut outputs, &mut out,
             )
         });
         let Err(e) = res else { return res };
         if !outputs.published { return Err(e); }
         if retry_kick(e) {
-            *pending = Some(PendingKick {
+            kick_state.pending = Some(PendingKick {
                 caller: ARef::from(&**kernel::current!()),
                 request: *args,
                 outputs,
@@ -7501,11 +7509,21 @@ impl Queue {
         let mut out = OutFenceLease { queue: self, fence: saved.fence };
         let _ = self.kick_failed(ECANCELED, true, &mut saved.outputs, &mut out);
     }
+    #[inline]
+    fn sync_has_sibling_stamps(&self, g: &QueueInner) {
+        self.has_sibling_stamps.store(
+            !g.sksm_siblings.is_empty() || g.render_sibling.is_some(),
+            Ordering::Release,
+        );
+    }
     /// Non-blocking drain of retired timestamp vmap nodes so idle timestamp BOs
     /// drop their SG/vmap pins before idle VM page reclaim inspects them.
     pub(crate) fn drain_retired_timestamps_trylock(&self) {
         self.stamp_slot.drain_retired_timestamps();
         self.render_stamp_slot.drain_retired_timestamps();
+        if !self.has_sibling_stamps.load(Ordering::Acquire) {
+            return;
+        }
         let mut sib_slots: [Option<Arc<StampSlot>>; COMPUTE_CHANNELS_MAX + 1] =
             [const { None }; COMPUTE_CHANNELS_MAX + 1];
         if let Some(g) = self.inner.try_lock() {
@@ -7532,13 +7550,13 @@ impl Queue {
         &'a self, ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         file: &kernel::drm::File<AuroraFile>, prod_bytes: u32, kick_flags: u64,
         in_syncs: &[uapi::drm_aurora_sync], out_syncs: &[uapi::drm_aurora_sync],
-        outputs: &mut KickOutputs, out: &mut OutFenceLease<'a>,
+        pkt_buf: &mut [u8], outputs: &mut KickOutputs, out: &mut OutFenceLease<'a>,
     ) -> Result {
         if in_syncs.len() > MAX_IN_SYNCS || out_syncs.len() > MAX_OUT_SYNCS { return Err(EINVAL); }
         self.stamp_slot.drain_retired_timestamps();
         self.render_stamp_slot.drain_retired_timestamps();
         if self.spec.is_classic() { self.vm.drain_classic_render_timestamps(); }
-        {
+        if self.has_sibling_stamps.load(Ordering::Acquire) {
             let mut sib_slots: [Option<Arc<StampSlot>>; COMPUTE_CHANNELS_MAX + 1] =
                 [const { None }; COMPUTE_CHANNELS_MAX + 1];
             {
@@ -7622,14 +7640,14 @@ impl Queue {
             if let Err(e) = pushed { return self.kick_failed(e, resumed, outputs, out); }
         }
         let _pool_claim = self.claim_g17p_comp_pool();
-        let prepared = self.mem.charging(|| self.prepare_kick_unlocked(ddev, prod_bytes));
+        let prepared = self.mem.charging(|| self.prepare_kick_unlocked(ddev, prod_bytes, pkt_buf));
         let mut prepared_ts = match prepared {
             Ok(ts) => ts,
             Err(e) => return self.kick_failed(e, resumed, outputs, out),
         };
         self.kick_core(
-            ddev, Some(prod_bytes), no_query_access, &mut fw_waits, waits, inputs, &mut prepared_ts,
-            outputs, out, resumed,
+            ddev, Some(prod_bytes), pkt_buf, no_query_access, &mut fw_waits, waits, inputs,
+            &mut prepared_ts, outputs, out, resumed,
         )?;
         if let Some((util_min, duration_ms)) = self.fw.syncobj_wait_hint() {
             file.set_syncobj_wait_hint(util_min, duration_ms);
@@ -7920,7 +7938,8 @@ impl Queue {
         let parent_pipelined = parent_ts == 0 || parent_retired;
         sc.submitted = sc.submitted.wrapping_add(1);
         sc.pool_used = true;
-        sc.comp_last_pub_ns = fence::now_ns();
+        let pub_now = shim::coarse_now_ns();
+        sc.comp_last_pub_ns = pub_now;
         self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
         let wn_off = 0x4000 + wn_idx * 0x100;
         let work_node_va = sc.ctx.va() + wn_off as u64;
@@ -8159,7 +8178,7 @@ impl Queue {
         );
         if !m5_host {
             sc.started |= ring;
-            if !is_m5 && sc.grown_pool.is_some() { sc.grown_pool_last_pub_ns = fence::now_ns(); }
+            if !is_m5 && sc.grown_pool.is_some() { sc.grown_pool_last_pub_ns = pub_now; }
             self.fw.published_or_lost(
                 self.fw.ring_sksm_mailbox_doorbell(2, prio), "compute doorbell refused",
             );
@@ -8710,7 +8729,8 @@ impl Queue {
             sr.fl_gen = next_freelist_gen(sr.fl_gen);
         }
         if !sr.tvb_published { sr.publish_tvb(&self.vm); sr.tvb_published = true; }
-        sr.tvb_last_pub_ns = fence::now_ns();
+        let pub_now = shim::coarse_now_ns();
+        sr.tvb_last_pub_ns = pub_now;
         self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
         attach_cmd_timestamps(rend_slot, stamp_val, cmd, has_replay, head, prepared_ts);
         let (wn_held, wn_kicks) = wn_turn.commit(
@@ -8729,7 +8749,7 @@ impl Queue {
         let pass_seq = (kick_ts & 0xff) as u8;
         sr.submitted = sr.submitted.wrapping_add(1);
         sr.plan_pool_used = true;
-        sr.plan_pool_last_pub_ns = fence::now_ns();
+        sr.plan_pool_last_pub_ns = pub_now;
         let wn_off = 0x4000 + wn_idx * 0x100;
         let kick_record_va = sr.ctx.va() + wn_off as u64;
         let desc_off = rslot * SKSM_RENDER_DESC_STRIDE;
@@ -9555,10 +9575,11 @@ impl Queue {
     /// `StampSlot`s with non-blocking deferral onto `Queue`'s existing `Backlog` on waits,
     /// cross-engine transitions, VM handovers, or pool backpressure.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn kick_tier3(
-        &self, ring_prod: Option<u32>, mut waits: KVec<Fence>, inputs: KVec<Fence>,
-        prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>, outputs: &mut KickOutputs,
-        out: &mut OutFenceLease<'_>,
+        &self, ring_prod: Option<u32>, pkt_buf: &mut [u8], mut waits: KVec<Fence>,
+        inputs: KVec<Fence>, prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>,
+        outputs: &mut KickOutputs, out: &mut OutFenceLease<'_>,
     ) -> Result<Next> {
         use crate::v27_2_rt::Tier3Submit;
         let _gate = match self.fw.enter_kick_gate() {
@@ -9677,14 +9698,13 @@ impl Queue {
             },
         };
         let mut cmds = core::mem::take(&mut g.cmds_scratch);
-        let mut pkt_buf = core::mem::take(&mut g.pkt_buf);
         let mut tmp_cons = g.cons_bytes;
         let mut renders = g.ring_renders;
         let mut computes = g.ring_computes;
         cmds.clear();
         let decode_res: Result = (|| {
             while let Some(is_nop) = ring::read_next_into(
-                ring_view, ring_mask, &mut tmp_cons, prod_bytes, &mut pkt_buf, &render_limits, None,
+                ring_view, ring_mask, &mut tmp_cons, prod_bytes, pkt_buf, &render_limits, None,
                 &mut cmd_scratch,
             )? {
                 if !is_nop {
@@ -9696,7 +9716,6 @@ impl Queue {
         })();
         if let Err(e) = decode_res {
             g.cmds_scratch = cmds;
-            g.pkt_buf = pkt_buf;
             g.cmd_scratch = Some(cmd_scratch);
             drop(g);
             return self.kick_failed(e, false, outputs, out).map(|()| Next::Done);
@@ -9749,7 +9768,6 @@ impl Queue {
 
         if let Err(e) = exec_res {
             g.cmds_scratch = cmds;
-            g.pkt_buf = pkt_buf;
             g.cmd_scratch = Some(cmd_scratch);
             drop(g);
             return self.kick_failed(e, any_submitted, outputs, out).map(|()| Next::Done);
@@ -9799,7 +9817,6 @@ impl Queue {
                 Ok(deferred_fence)
             })();
             g.cmds_scratch = cmds;
-            g.pkt_buf = pkt_buf;
             g.cmd_scratch = Some(cmd_scratch);
             drop(g);
             return self.kept_outputs(defer_res, any_submitted, outputs, out);
@@ -9809,7 +9826,6 @@ impl Queue {
             .or_else(|| Self::tier3_active_fence(&g))
             .unwrap_or_else(shim::fence_stub);
         g.cmds_scratch = cmds;
-        g.pkt_buf = pkt_buf;
         g.cmd_scratch = Some(cmd_scratch);
         drop(g);
         outputs.attach(fence, Some(&self.progress_timeline))?;
@@ -9819,12 +9835,12 @@ impl Queue {
     #[allow(clippy::too_many_arguments)]
     fn kick_core(
         &self, _ddev: &AuroraDrmDevice<kernel::drm::Registered>, ring_prod: Option<u32>,
-        kick_no_query_access: bool, fw_waits: &mut FwWaits, waits: KVec<Fence>, inputs: KVec<Fence>,
-        prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>, outputs: &mut KickOutputs,
-        out: &mut OutFenceLease<'_>, resumed: bool,
+        pkt_buf: &mut [u8], kick_no_query_access: bool, fw_waits: &mut FwWaits, waits: KVec<Fence>,
+        inputs: KVec<Fence>, prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>,
+        outputs: &mut KickOutputs, out: &mut OutFenceLease<'_>, resumed: bool,
     ) -> Result<Next> {
         if self.spec.is_tier3() {
-            return self.kick_tier3(ring_prod, waits, inputs, prepared_ts, outputs, out);
+            return self.kick_tier3(ring_prod, pkt_buf, waits, inputs, prepared_ts, outputs, out);
         }
         let wait_ms = self.wait_timeout_ms();
         let mut db = KickDoorbells::new(&*self.fw);
@@ -9899,7 +9915,6 @@ impl Queue {
             let cons = g.cons_bytes;
             let saved_renders = g.ring_renders;
             let saved_computes = g.ring_computes;
-            let mut pkt_buf = core::mem::take(&mut g.pkt_buf);
             let mut cmd_scratch = g.cmd_scratch.take().ok_or(ENOMEM)?;
             let why = if !waits.is_empty() {
                 KeepReason::Waits
@@ -9908,7 +9923,7 @@ impl Queue {
             let mut index = 0;
             let kept = self.plan_ring(
                     &mut plan, &mut g, (cons, prod_bytes), (why, &mut index), ring_view, ring_mask,
-                    &render_limits, compute_resources.as_ref(), &mut pkt_buf, &mut cmd_scratch,
+                    &render_limits, compute_resources.as_ref(), pkt_buf, &mut cmd_scratch,
                 ).and_then(|()| {
                     self.keep_parts(
                         &mut g, plan, waits, inputs, prepared_ts, fw_waits, kick_no_query_access,
@@ -9920,7 +9935,6 @@ impl Queue {
                 g.ring_computes = saved_computes;
                 g.advance_cons(cons);
             }
-            g.pkt_buf = pkt_buf;
             g.cmd_scratch = Some(cmd_scratch);
             drop(g);
             return self.kept_outputs(kept, resumed, outputs, out);
@@ -9936,7 +9950,6 @@ impl Queue {
             return Err(ENOMEM);
         };
         let mut cmds = core::mem::take(&mut g.cmds_scratch);
-        let mut pkt_buf = core::mem::take(&mut g.pkt_buf);
         let mut unclaim_sibling = false;
         let mut stamp_nowait_oom = false;
         let mut render_wn: [SharedWn<'_>; RENDER_PAIRS_MAX] =
@@ -9967,15 +9980,17 @@ impl Queue {
             }
             let mut renders = g.ring_renders;
             let mut computes = g.ring_computes;
-            while let Some(is_nop) = ring::read_next_into(
-                ring_view, ring_mask, &mut tmp_cons, prod_bytes, &mut pkt_buf, &render_limits,
-                compute_resources.as_ref(), &mut cmd_scratch,
-            )? {
-                self.plan_fits(&cmd_scratch)?;
-                if !is_nop {
-                    ring::number(&mut cmd_scratch, &mut renders, &mut computes);
-                    DecodedCmd::push_into_capacity(&mut cmds, &cmd_scratch)?;
-                    if cmds.len() == KICK_BATCH { drained = false; break; }
+            if ring_prod.is_some() {
+                while let Some(is_nop) = ring::read_next_into(
+                    ring_view, ring_mask, &mut tmp_cons, prod_bytes, pkt_buf, &render_limits,
+                    compute_resources.as_ref(), &mut cmd_scratch,
+                )? {
+                    self.plan_fits(&cmd_scratch)?;
+                    if !is_nop {
+                        ring::number(&mut cmd_scratch, &mut renders, &mut computes);
+                        DecodedCmd::push_into_capacity(&mut cmds, &cmd_scratch)?;
+                        if cmds.len() == KICK_BATCH { drained = false; break; }
+                    }
                 }
             }
             kick_long |= cmds.iter().any(|c| {
@@ -10679,7 +10694,7 @@ impl Queue {
                 let cons = g.cons_bytes;
                 self.plan_ring(
                     &mut plan, &mut g, (cons, prod_bytes), (KeepReason::Room, &mut kick_index),
-                    ring_view, ring_mask, &render_limits, compute_resources.as_ref(), &mut pkt_buf,
+                    ring_view, ring_mask, &render_limits, compute_resources.as_ref(), pkt_buf,
                     &mut cmd_scratch,
                 )
             }
@@ -10730,7 +10745,6 @@ impl Queue {
         }
         cmds.clear();
         g.cmds_scratch = cmds;
-        g.pkt_buf = pkt_buf;
         g.cmd_scratch = Some(cmd_scratch);
         if let Err(e) = res.as_ref() {
             if ![EAGAIN, EINTR, ERESTARTSYS, ETIMEDOUT].contains(e) {
@@ -11088,8 +11102,8 @@ impl Queue {
             let mut out = OutFenceLease::empty(self);
             let mut no_ts = KVec::new();
             match self.kick_core(
-                &reg, None, false, &mut FwWaits::new(), KVec::new(), KVec::new(), &mut no_ts,
-                &mut outputs, &mut out, false,
+                &reg, None, &mut [], false, &mut FwWaits::new(), KVec::new(), KVec::new(),
+                &mut no_ts, &mut outputs, &mut out, false,
             ) {
                 Ok(Next::Done) => continue,
                 Ok(next) => return next,
@@ -11462,6 +11476,7 @@ impl Queue {
     #[inline(never)]
     fn prepare_kick_unlocked(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, prod_bytes: u32,
+        pkt_buf: &mut [u8],
     ) -> Result<KVec<(u32, KBox<TsDropNode>)>> {
         let (cons_start, ring_vmap_ptr) = {
             let g = self.inner.lock();
@@ -11471,8 +11486,6 @@ impl Queue {
             }
             (g.cons_bytes, g.ring_vmap_ptr)
         };
-        let mut pkt_buf = KVec::with_capacity(ring::MAX_PKT_BYTES as usize, GFP_KERNEL)?;
-        pkt_buf.resize(ring::MAX_PKT_BYTES as usize, 0, GFP_KERNEL)?;
         // SAFETY: the ring BO's vmap covers `self.ring_bytes` bytes of the pinned shmem BO and
         // `self.pending_kick` serializes all `KICK` ioctls (only `KICK` advances `cons_bytes`).
         let ring_view =
@@ -11495,7 +11508,7 @@ impl Queue {
             /* Tier 3 plans nothing ahead: resolve the timestamps of the commands as
              * `kick_tier3` decodes them. */
             while let Some(is_nop) = ring::read_next_into(
-                ring_view, ring_mask, &mut cons, prod_bytes, &mut pkt_buf, &render_limits, None,
+                ring_view, ring_mask, &mut cons, prod_bytes, pkt_buf, &render_limits, None,
                 &mut cmd,
             )? {
                 if is_nop { continue; }
@@ -11529,7 +11542,7 @@ impl Queue {
             dst.push((layout, *pkt), GFP_KERNEL).map_err(Into::into)
         }
         while let Some(is_nop) = ring::read_next_into(
-            ring_view, ring_mask, &mut cons, prod_bytes, &mut pkt_buf, &render_limits,
+            ring_view, ring_mask, &mut cons, prod_bytes, pkt_buf, &render_limits,
             compute_resources.as_ref(), &mut cmd,
         )? {
             self.plan_fits(&cmd)?;
@@ -11802,7 +11815,11 @@ impl Queue {
                         let mut g = self.inner.lock();
                         if g.closed == Closed::Open && !self.vm.is_faulted()
                             && 1 + g.sksm_siblings.len() < channels {
-                            g.sksm_siblings.push_within_capacity(sib).err().map(|e| e.0)
+                            let err = g.sksm_siblings.push_within_capacity(sib).err().map(|e| e.0);
+                            if err.is_none() {
+                                self.sync_has_sibling_stamps(&g);
+                            }
+                            err
                         } else { Some(sib) }
                     } else { Some(sib) };
                     if let Some(sib) = rejected { self.unbuild_compute_sibling(sib); }
@@ -11830,6 +11847,7 @@ impl Queue {
                             if g.closed == Closed::Open && !self.vm.is_faulted()
                                 && g.render_sibling.is_none() && g.render_sibling_claimed {
                                 g.render_sibling = Some(sib);
+                                self.sync_has_sibling_stamps(&g);
                                 None
                             } else { Some(sib) }
                         } else { Some(sib) };
@@ -11899,19 +11917,21 @@ impl Queue {
             } else {
                 g.sksm_siblings.get_mut(ch - 1).map(|s| &mut *s.graph)
             };
-            match sc {
+            let r = match sc {
                 Some(sc) if sc.bulk.is_none() => sc.install_open_bulk(&self.vm, &mut pending_bulk),
                 _ => Ok(()),
+            };
+            if pending_bulk.is_none() && r.is_ok() {
+                self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
             }
+            r
         };
         if let Some(unused) = pending_bulk {
             self.vm.unmap_internal_ranges(&lay.bulk_client_ranges());
             drop(unused);
             return res;
         }
-        res?;
-        self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
-        Ok(())
+        res
     }
     fn ensure_sksm_render_bulk_unlocked(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, pair: usize,
@@ -11940,19 +11960,21 @@ impl Queue {
             } else {
                 g.render_sibling.as_mut().map(|s| &mut *s.graph)
             };
-            match sr {
+            let r = match sr {
                 Some(sr) if sr.bulk.is_none() => sr.install_open_bulk(&self.vm, &mut pending_bulk),
                 _ => Ok(()),
+            };
+            if pending_bulk.is_none() && r.is_ok() {
+                self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
             }
+            r
         };
         if let Some(unused) = pending_bulk {
             self.vm.unmap_internal_ranges(&lay.bulk_client_ranges());
             drop(unused);
             return res;
         }
-        res?;
-        self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
-        Ok(())
+        res
     }
     fn presize_new_compute_sibling(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, sc: &mut SksmComputeGraph,
@@ -12536,7 +12558,7 @@ impl Queue {
                 shim::dsb_sy();
             } else { sr.install_tvb_growth(blocks, &added, idle)?; }
             made.commit(&mut guard, added.len());
-            sr.tvb_last_pub_ns = fence::now_ns();
+            sr.tvb_last_pub_ns = shim::coarse_now_ns();
             Ok(())
         });
         let grew = installed.is_ok();
@@ -12544,19 +12566,33 @@ impl Queue {
             sr.tvb_deferred = Some(Instant::<Monotonic>::now());
         }
         drop(guard);
-        drop(g);
         if grew {
             self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
         }
+        drop(g);
         if strict && idle { installed?; }
         Ok(())
     }
+    /// Arm the idle shrink delayed work if not already armed.
+    ///
+    /// External callers must hold `self.inner` across both updating reclaimable state /
+    /// `*_last_pub_ns` and calling this helper; `run_tvb_idle_shrink` clears `tvb_idle_armed`
+    /// before trying `self.pending_kick` and `self.inner`, so the `self.inner` happens-before
+    /// edge guarantees no idle shrink can be missed.
     fn arm_tvb_idle_work(&self, delay_ms: u32) {
+        if self.tvb_idle_armed.load(Ordering::Acquire) {
+            return;
+        }
+        if self.tvb_idle_armed.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let dwork =
             self.tvb_idle_work.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx;
-        if !dwork.is_null() {
-            shim::delayed_work_arm(dwork, delay_ms.max(1));
+        if dwork.is_null() {
+            self.tvb_idle_armed.store(false, Ordering::Release);
+            return;
         }
+        shim::delayed_work_arm(dwork, delay_ms.max(1));
     }
     fn request_tvb_pressure_shrink(&self) {
         self.tvb_pressure_shrink.store(true, Ordering::Release);
@@ -12576,6 +12612,7 @@ impl Queue {
         if self.tvb_idle_work.load(Ordering::Acquire) == 0 {
             return;
         }
+        self.tvb_idle_armed.store(false, Ordering::Release);
         let pressed = self.tvb_pressure_shrink.swap(false, Ordering::AcqRel)
             || self.ledger_pressed();
         // Serialize against `Queue::kick` (`prepare_kick_unlocked`) so open-queue bulk
@@ -12587,7 +12624,7 @@ impl Queue {
             self.arm_tvb_idle_work(TVB_SHRINK_RETRY_MS);
             return;
         };
-        let now = fence::now_ns();
+        let now = shim::coarse_now_ns();
         let mut comp_reclaimed: [Option<KBox<ReclaimedComputeBulk>>; COMPUTE_CHANNELS_MAX] =
             [const { None }; COMPUTE_CHANNELS_MAX];
         let mut rend_reclaimed: [Option<KBox<ReclaimedRenderBulk>>; RENDER_PAIRS_MAX] =
@@ -12827,7 +12864,9 @@ impl Queue {
                             g.last_fs_kick[1] = None;
                             g.render_order[1] = 0;
                             g.forget_live(1, q.spec.render_pairs());
-                            Some((g.render_sibling.take(), q.vm.clone(), q.fw.clone()))
+                            let sib = g.render_sibling.take();
+                            q.sync_has_sibling_stamps(&g);
+                            Some((sib, q.vm.clone(), q.fw.clone()))
                         }
                         _ => None,
                     };
@@ -13172,7 +13211,9 @@ impl Queue {
             }
             if !g.closed.close(true) { return None; }
             g.mesh_ticket = [None, None];
-            g.take_held()
+            let held = g.take_held();
+            self.sync_has_sibling_stamps(&g);
+            held
         };
         self.budget.close();
         self.cancel_backlog(EIO);
@@ -13191,7 +13232,7 @@ impl Queue {
 #[pinned_drop]
 impl PinnedDrop for Queue {
     fn drop(self: Pin<&mut Self>) {
-        let saved = self.pending_kick.lock().take();
+        let saved = self.pending_kick.lock().pending.take();
         if let Some(saved) = saved { self.abandon_kick(saved); }
         self.budget.close();
         self.close_backlog();
@@ -13207,7 +13248,11 @@ impl PinnedDrop for Queue {
         drop(unsafe { shim::OutFence::from_raw(of) });
         let held = {
             let mut g = self.inner.lock();
-            g.closed.close(false).then(|| g.take_held())
+            g.closed.close(false).then(|| {
+                let held = g.take_held();
+                self.sync_has_sibling_stamps(&g);
+                held
+            })
         };
         let released = held.map(|held| self.release_held(held));
         self.progress_timeline.detach();
