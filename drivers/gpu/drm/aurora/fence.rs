@@ -2000,11 +2000,24 @@ impl StampSlot {
                         };
                         if let Some((start, end)) = pass {
                             on_pass(start, end);
+                        } else if inner.ring[idx].published_ns != 0 {
+                            let started = inner.ring[idx].published_ns;
+                            let end_ns = now_ns();
+                            let freq = u128::from(shim::timer_freq());
+                            if freq != 0 && end_ns > started {
+                                let start_t =
+                                    (u128::from(started) * freq / 1_000_000_000) as u64;
+                                let end_t = (u128::from(end_ns) * freq / 1_000_000_000) as u64;
+                                if start_t != 0 && end_t > start_t {
+                                    on_pass(start_t, end_t);
+                                }
+                            }
                         }
                         if is_compute {
                             let dur_us = match pass {
                                 Some((start, end)) => {
                                     (shim::counter_to_ns(end - start, shim::timer_freq()) / 1000)
+                                        .max(1)
                                         .min(u64::from(u32::MAX)) as u32
                                 }
                                 None => {

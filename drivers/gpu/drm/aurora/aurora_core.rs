@@ -14093,6 +14093,42 @@ mod tests {
     }
 
     #[test]
+    fn test_classic_waiter_ewma_us_respected() {
+        use kernel::dma_fence::{Fence, RawDmaFence};
+        let t0 = 2_000_000_000u64;
+        let slot1 = stamp_slot!(10);
+        let (f1, _) = ok!(slot1.push(true));
+        let (f2, _) = ok!(slot1.push(true));
+        let turn = fw::ClassicTurn { queue: 7, prio: 2 };
+        let kind = fw::ClassicWaitKind::Compute { rt: false };
+        let mut wakes: [Option<Fence>; 4] = [const { None }; 4];
+
+        /* Under contention with 2 active flights, ewma_us=0 caps at 2 (waiter stays blocked). */
+        let mut tr0 = ok!(fw::ClassicEngineTrack::new());
+        tr0.note_contention(t0);
+        ok!(tr0.note_compute_for_test(1, f1.clone(), false));
+        ok!(tr0.note_compute_for_test(1, f2.clone(), false));
+        let g0 = ok!(tr0.register_waiter_ewma(turn, 1, kind, 0, None, t0));
+        let (n0, _) = tr0.take_next_wakes(t0 + 1_000, &mut wakes);
+        assert_eq!(n0, 0);
+        assert!(!shim::fence_is_signaled(g0.raw()));
+
+        /* Same state with ewma_us=1 (sub-us light compute) allows up to 64 flights (waiter wakes). */
+        let mut tr1 = ok!(fw::ClassicEngineTrack::new());
+        tr1.note_contention(t0);
+        ok!(tr1.note_compute_for_test(1, f1, false));
+        ok!(tr1.note_compute_for_test(1, f2, false));
+        let g1 = ok!(tr1.register_waiter_ewma(turn, 1, kind, 1, None, t0));
+        let (n1, _) = tr1.take_next_wakes(t0 + 1_000, &mut wakes);
+        assert_eq!(n1, 1);
+        if let Some(f) = wakes[0].as_ref() {
+            f.signal();
+        }
+        assert!(shim::fence_is_signaled(g1.raw()));
+        eqs!(slot1.retire_hardirq(2, 2) => 2);
+    }
+
+    #[test]
     fn test_classic_multibank_fault_ambiguity() {
         let mk = |asid: u64| 1u64 | (asid << 17);
         assert_eq!(fw::select_unambiguous_fault(&[(0, 0), (0, 0)]), (0, 0, false));

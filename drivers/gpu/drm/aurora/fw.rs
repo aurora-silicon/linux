@@ -1066,6 +1066,7 @@ struct ClassicWaiter {
     prio: u8,
     seq: u64,
     kind: ClassicWaitKind,
+    ewma_us: u32,
     gate: Option<Fence>,
     since: u64,
     since_turn: u64,
@@ -1465,10 +1466,23 @@ impl ClassicEngineTrack {
         fallback: Option<Fence>,
         now: u64,
     ) -> Option<Fence> {
+        self.register_waiter_ewma(turn, vm_id, kind, 0, fallback, now)
+    }
+
+    pub(crate) fn register_waiter_ewma(
+        &mut self,
+        turn: ClassicTurn,
+        vm_id: u32,
+        kind: ClassicWaitKind,
+        ewma_us: u32,
+        fallback: Option<Fence>,
+        now: u64,
+    ) -> Option<Fence> {
         if let Some(w) = self.waiting.iter_mut().find(|w| w.queue == turn.queue) {
             w.vm_id = vm_id;
             w.prio = turn.prio;
             w.kind = kind;
+            w.ewma_us = ewma_us;
             w.since = now;
             if w.gate
                 .as_ref()
@@ -1491,6 +1505,7 @@ impl ClassicEngineTrack {
             prio: turn.prio,
             seq,
             kind,
+            ewma_us,
             gate: Some(gate.clone()),
             since: now,
             since_turn: self.pub_turn,
@@ -1559,7 +1574,7 @@ impl ClassicEngineTrack {
                     self.is_contended(now),
                     contended_blocker,
                     false,
-                    0,
+                    w.ewma_us,
                     own_flights,
                 ) {
                     return true;
@@ -9980,9 +9995,9 @@ impl Firmware {
             tr.prune_waiters(now);
             tr.prune_comp_timing(now_mono);
             let parked = if let Some(f) = tr.initbm_blocker() {
-                Some(tr.register_waiter(turn, vm_id, kind, Some(f), now))
+                Some(tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, Some(f), now))
             } else if tr.drain_holder(turn.queue, now) {
-                Some(tr.register_waiter(turn, vm_id, kind, None, now))
+                Some(tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, None, now))
             } else {
                 let mut to_wait: Option<Fence> = None;
                 other_vms_fences(&mut tr.active_comps, vm_id, &mut to_wait);
@@ -9992,13 +10007,13 @@ impl Firmware {
                 }
                 if let Some(f) = to_wait {
                     tr.note_contention(now);
-                    Some(tr.register_waiter(turn, vm_id, kind, Some(f), now))
+                    Some(tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, Some(f), now))
                 } else if tr.pub_comps.iter().any(|&id| id != vm_id)
                     || tr.pub_renders.iter().any(|&id| id != vm_id)
                     || (is_long && tr.pub_renders.contains(&vm_id))
                 {
                     tr.note_contention(now);
-                    Some(tr.register_waiter(turn, vm_id, kind, None, now))
+                    Some(tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, None, now))
                 } else {
                     None
                 }
@@ -10046,7 +10061,7 @@ impl Firmware {
                 if classic_compute_share_capped(
                     tr.is_contended(now), peer_waiting, is_long, ewma_us, own_flights,
                 ) {
-                    let gate = tr.register_waiter(turn, vm_id, kind, own_comp, now);
+                    let gate = tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, own_comp, now);
                     self.sync_classic_waiter_count(&tr);
                     core::sync::atomic::fence(Ordering::SeqCst);
                     let (n, delay) = tr.take_next_wakes(now, &mut wakes);
@@ -10064,7 +10079,7 @@ impl Firmware {
                 } else if tr.outranked(turn, vm_id)
                     || tr.compute_yields_to_waiter(turn, vm_id, is_long, now)
                 {
-                    let gate = tr.register_waiter(turn, vm_id, kind, None, now);
+                    let gate = tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, None, now);
                     self.sync_classic_waiter_count(&tr);
                     core::sync::atomic::fence(Ordering::SeqCst);
                     let (n, delay) = tr.take_next_wakes(now, &mut wakes);
