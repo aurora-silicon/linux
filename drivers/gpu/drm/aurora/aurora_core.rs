@@ -2140,10 +2140,10 @@ mod tests {
     fn test_classic_tracker_claim_capacity() {
         let mut tr = ok!(fw::ClassicEngineTrack::new());
         for _ in 0..fw::CLASSIC_COMP_MAX_PIPES {
-            ok!(tr.claim_compute(1, true));
+            ok!(tr.claim_compute(1, true, false));
             ok!(tr.claim_render(1, true));
         }
-        eqs!(tr.claim_compute(1, true).err() => Some(ENOMEM),
+        eqs!(tr.claim_compute(1, true, false).err() => Some(ENOMEM),
             tr.claim_render(1, true).err() => Some(ENOMEM));
         tr.release_render(1, true);
         ok!(tr.claim_render(1, true));
@@ -13754,6 +13754,200 @@ mod tests {
     }
 
     #[test]
+    fn test_sg_seek_index_equivalence() {
+        assert_eq!(shim::sg_seek_index_selftest(), 0);
+    }
+
+    #[test]
+    fn test_classic_compute_scratch_slots_and_scs_uma_base() {
+        /* Concurrent same-VM compute pipes get distinct scratch slots; same-pipe FIFO reuses. */
+        eqs!(
+            vm::pick_classic_compute_scratch(&[(0, false), (0, false)], 10) => Some(0),
+            vm::pick_classic_compute_scratch(&[(10, true), (0, false)], 10) => Some(0),
+            vm::pick_classic_compute_scratch(&[(10, true), (0, false)], 12) => Some(1),
+            vm::pick_classic_compute_scratch(&[(10, true), (12, true)], 12) => Some(1),
+            vm::pick_classic_compute_scratch(&[(10, true), (12, true)], 14) => None,
+            vm::pick_classic_compute_scratch(&[(10, true), (12, false)], 14) => Some(1),
+        );
+        let s0 = vm::classic_compute_scratch_ranges(8192, 0x4000, 0x4_0000, 0);
+        let s1 = vm::classic_compute_scratch_ranges(8192, 0x4000, 0x4_0000, 1);
+        checks!(
+            s0[1].0 + s0[1].1 <= s1[0].0,
+            vm::CLASSIC_SCS_UMA_BASE >= 2,
+            vm::CLASSIC_SCS_UMA_BASE + vm::CLASSIC_SCS_UNITS as u32 <= 32,
+        );
+    }
+
+    #[test]
+    fn test_classic_long_compute_gap_deadline_and_priority_yield() {
+        let now = 5_000_000_000u64;
+        /* A compute that retired 2 s ago must not reopen a fresh 50 ms gap at discovery time. */
+        let stale_ret = now - 2_000_000_000;
+        assert!(fw::classic_long_compute_gap_deadline(stale_ret, now) < now);
+        /* A recent retirement keeps the remaining portion of the 50 ms window open. */
+        let recent_ret = now - 10_000_000;
+        assert_eq!(
+            fw::classic_long_compute_gap_deadline(recent_ret, now),
+            recent_ret + fw::CLASSIC_LONG_COMPUTE_GAP_NS
+        );
+        /* Zero fallback uses discovery time when no retirement timestamp was recorded. */
+        assert_eq!(
+            fw::classic_long_compute_gap_deadline(0, now),
+            now + fw::CLASSIC_LONG_COMPUTE_GAP_NS
+        );
+
+        /* High-priority long compute yielding for the gap must not outrank a lower-priority queue. */
+        let mut tr = ok!(fw::ClassicEngineTrack::new());
+        let high = fw::ClassicTurn { queue: 1, prio: 1 };
+        let low = fw::ClassicTurn { queue: 2, prio: 3 };
+        let kind = fw::ClassicWaitKind::LongCompute { rt: false };
+        let _ = tr.register_waiter(low, 20, kind, None, now);
+        let _ = tr.register_waiter(high, 10, kind, None, now);
+        assert!(tr.outranked(low, 20));
+        let _ = tr.forget_waiter(high.queue, now);
+        assert!(!tr.outranked(low, 20));
+    }
+
+    #[test]
+    fn test_classic_long_compute_render_separation() {
+        use fence::note_compute_ewma_us;
+        use fw::{
+            classic_compute_is_long, classic_long_compute_inflight_ns, classic_sends_long_compute,
+            CLASSIC_LONG_COMPUTE_EMA_US, CLASSIC_LONG_COMPUTE_INFLIGHT_NS,
+        };
+        use kernel::dma_fence::RawDmaFence;
+
+        /* EWMA step matches stock 50% decay clamped to [1, 100_000] us. */
+        assert_eq!(note_compute_ewma_us(0, 0), 1);
+        assert_eq!(note_compute_ewma_us(0, 400_000), 100_000);
+        assert_eq!(note_compute_ewma_us(100_000, 10_000), 55_000);
+        assert_eq!(note_compute_ewma_us(55_000, 10_000), 32_500);
+        assert!(classic_sends_long_compute(CLASSIC_LONG_COMPUTE_EMA_US));
+        assert!(!classic_sends_long_compute(CLASSIC_LONG_COMPUTE_EMA_US - 1));
+
+        /* Adaptive in-flight threshold: 2x EWMA clamped to [10 ms, 50 ms]. */
+        assert_eq!(
+            classic_long_compute_inflight_ns(0),
+            CLASSIC_LONG_COMPUTE_INFLIGHT_NS,
+        );
+        assert_eq!(
+            classic_long_compute_inflight_ns(3_000),
+            CLASSIC_LONG_COMPUTE_INFLIGHT_NS,
+        );
+        assert_eq!(classic_long_compute_inflight_ns(15_000), 30_000_000);
+        assert_eq!(classic_long_compute_inflight_ns(25_000), 50_000_000);
+        assert_eq!(classic_long_compute_inflight_ns(80_000), 50_000_000);
+
+        /* Started from max(published, pipe_retired): steady 25 ms dispatches stay non-long up to
+         * 50 ms; unknown history flips at 10 ms; known-long queues count as long immediately. */
+        let base = 1_000_000_000u64;
+        assert!(!classic_compute_is_long(0, base, base + 9_999_999));
+        assert!(classic_compute_is_long(0, base, base + 10_000_000));
+        assert!(!classic_compute_is_long(25_000, base, base + 49_999_999));
+        assert!(classic_compute_is_long(25_000, base, base + 50_000_000));
+        assert!(classic_compute_is_long(50_000, base, base));
+
+        // Cover Classic policies carried over from drm/asahi.
+        for (id, overlap) in [
+            (0x6030, true),
+            (0x6031, true),
+            (0x6034, true),
+            (0x8122, false),
+            (0x8132, false),
+        ] {
+            assert_eq!(ok!(chip::lookup_by_id(id)).render_beside_long_compute, overlap);
+        }
+
+        /* Directed-waiter separation: parked same-VM render stays blocked while same-VM long
+         * compute is active in comp_timing, and parked LongCompute stays blocked while same-VM
+         * render is active. */
+        let mut tr = ok!(fw::ClassicEngineTrack::new());
+        tr.set_sep_long_for_test(true);
+        let slot_c = stamp_slot!(1);
+        let slot_r = stamp_slot!(2);
+        let (f_comp, _) = ok!(slot_c.push(true));
+        let old_pub = fence::now_ns().saturating_sub(CLASSIC_LONG_COMPUTE_INFLIGHT_NS + 5_000_000);
+        ok!(tr.note_compute_for_test(10, f_comp.clone(), false));
+        ok!(tr.note_comp_timing_for_test(10, f_comp.clone(), slot_c.clone(), old_pub));
+        let rend_turn = fw::ClassicTurn { queue: 2, prio: 2 };
+        let gate_r = ok!(tr.register_waiter(
+            rend_turn,
+            10,
+            fw::ClassicWaitKind::Render { mesh: false, initbm: false },
+            None,
+            base,
+        ));
+        assert!(tr.take_next_wake(base + 1_000).is_none());
+        assert_eq!(slot_c.retire_hardirq(1, 1), 1);
+        let woken_r = ok!(tr.take_next_wake(base + 2_000));
+        assert_eq!(woken_r.raw(), gate_r.raw());
+        woken_r.signal();
+        let _ = tr.forget_waiter(rend_turn.queue, base + 2_500);
+
+        let (f_rend, _) = ok!(slot_r.push(false));
+        ok!(tr.note_render_for_test(10, f_rend, false, false));
+        let comp_turn = fw::ClassicTurn { queue: 1, prio: 2 };
+        let gate_c = ok!(tr.register_waiter(
+            comp_turn,
+            10,
+            fw::ClassicWaitKind::LongCompute { rt: false },
+            None,
+            base + 3_000,
+        ));
+        assert!(tr.take_next_wake(base + 4_000).is_none());
+        assert_eq!(slot_r.retire_hardirq(1, 1), 1);
+        let woken_c = ok!(tr.take_next_wake(base + 5_000));
+        assert_eq!(woken_c.raw(), gate_c.raw());
+        woken_c.signal();
+        /* Same-VM LongCompute must yield to a waiting or woken same-VM Render even when
+         * uncontended by other VMs and after long_compute_gap_ns expires. */
+        let mut tr2 = ok!(fw::ClassicEngineTrack::new());
+        tr2.set_sep_long_for_test(true);
+        let q1_rend = fw::ClassicTurn { queue: 11, prio: 2 };
+        let q0_long = fw::ClassicTurn { queue: 10, prio: 2 };
+        let rend_k = fw::ClassicWaitKind::Render { mesh: false, initbm: false };
+        let _g_r = ok!(tr2.register_waiter(q1_rend, 10, rend_k, None, base));
+        checks!(
+            tr2.compute_yields_to_waiter(q0_long, 10, true, base + 1_000),
+            !tr2.compute_yields_to_waiter(q0_long, 10, false, base + 1_000),
+        );
+        let woken_r2 = ok!(tr2.take_next_wake(base + 2_000));
+        woken_r2.signal();
+        checks!(
+            tr2.compute_yields_to_waiter(q0_long, 10, true, base + 2_500),
+            !tr2.compute_yields_to_waiter(fw::ClassicTurn { queue: 12, prio: 2 }, 10, false, base + 2_500),
+        );
+
+        /* Under contention, a share-capped same-VM short compute waiter (such as a render
+         * queue's follow-up compute blit) keeps its waiter slot until the active compute retires,
+         * makes both LongCompute and peer same-VM short compute yield, and never yields to a
+         * waiting same-VM LongCompute. */
+        let mut tr3 = ok!(fw::ClassicEngineTrack::new());
+        tr3.set_sep_long_for_test(true);
+        tr3.note_contention(base);
+        let slot_long = stamp_slot!(95);
+        let (f_long, _) = ok!(slot_long.push(true));
+        ok!(tr3.note_compute_for_test(10, f_long, false));
+        let q1_blit = fw::ClassicTurn { queue: 11, prio: 2 };
+        let q2_short = fw::ClassicTurn { queue: 12, prio: 2 };
+        let comp_k = fw::ClassicWaitKind::Compute { rt: false };
+        let long_k = fw::ClassicWaitKind::LongCompute { rt: false };
+        let g_blit = ok!(tr3.register_waiter(q1_blit, 10, comp_k, None, base + 1_000));
+        let _g_long = ok!(tr3.register_waiter(q0_long, 10, long_k, None, base + 1_500));
+        checks!(tr3.take_next_wake(base + 2_000).is_none());
+        eqs!(slot_long.retire_hardirq(1, 1) => 1);
+        let woken_blit = ok!(tr3.take_next_wake(base + 3_000));
+        assert_eq!(woken_blit.raw(), g_blit.raw());
+        woken_blit.signal();
+        checks!(
+            tr3.compute_yields_to_waiter(q0_long, 10, true, base + 3_500),
+            tr3.compute_yields_to_waiter(q2_short, 10, false, base + 3_500),
+        );
+        let _ = tr3.forget_waiter(q1_blit.queue, base + 4_000);
+        checks!(!tr3.compute_yields_to_waiter(q2_short, 10, false, base + 4_500));
+    }
+
+    #[test]
     fn test_classic_share_budget_contention() {
         let t0 = 1_000_000_000u64;
         assert!(!fw::classic_share_contended(None, t0));
@@ -13792,7 +13986,7 @@ mod tests {
 
         /* VM 1 compute re-enters right as its previous compute retires (before VM 2 wakes):
          * must yield immediately rather than reclaiming for CLASSIC_AGE_TURNS turns. */
-        assert!(tr.compute_yields_to_waiter(comp_turn, 1, t0 + 1_000));
+        assert!(tr.compute_yields_to_waiter(comp_turn, 1, false, t0 + 1_000));
         let gate_c = ok!(tr.register_waiter(comp_turn, 1, comp_kind, None, t0 + 1_000));
 
         /* take_next_wakes wakes VM 2 render first, keeping VM 1 compute parked. */
@@ -13807,7 +14001,7 @@ mod tests {
         assert!(!shim::fence_is_signaled(gate_c.raw()));
 
         /* While VM 2 holds woken grace, another fresh compute of VM 1 still yields. */
-        assert!(tr.compute_yields_to_waiter(fw::ClassicTurn { queue: 3, prio: 2 }, 1, t0 + 2_000));
+        assert!(tr.compute_yields_to_waiter(fw::ClassicTurn { queue: 3, prio: 2 }, 1, false, t0 + 2_000));
         /* Concurrent non-mesh render does not conflict with woken non-mesh render; compute does. */
         assert!(!tr.has_woken_conflict(4, rend_kind, t0 + 2_000));
         assert!(tr.has_woken_conflict(3, comp_kind, t0 + 2_000));
@@ -13821,7 +14015,7 @@ mod tests {
         }
         assert!(shim::fence_is_signaled(gate_c.raw()));
         let _gate_r2 = ok!(tr.register_waiter(rend_turn, 2, rend_kind, None, t0 + 3_500));
-        assert!(!tr.compute_yields_to_waiter(comp_turn, 1, t0 + 4_000));
+        assert!(!tr.compute_yields_to_waiter(comp_turn, 1, false, t0 + 4_000));
         /* Fresh non-waiter render respects VM 1's woken compute grace. */
         assert!(tr.has_woken_conflict(4, rend_kind, t0 + 4_000));
     }

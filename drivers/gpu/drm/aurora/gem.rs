@@ -9,7 +9,7 @@ use kernel::drm::gem::{self, shmem, BaseObject, IntoGEMObject};
 use kernel::mm::{Mm, RssCounter};
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
-use kernel::sync::Arc;
+use kernel::sync::{new_mutex, Arc, Mutex};
 use kernel::uapi;
 
 use crate::chip::PAGE_SIZE;
@@ -623,6 +623,9 @@ pub(crate) struct AuroraGemData {
     reservation: MemReservation,
     /// Whether PRIME may export the object (`export`).
     exportable: bool,
+    /// Lazy O(log n) scatterlist seek index for repeated offset VM_BINDs (linux#5438).
+    #[pin]
+    sg_seek: Mutex<shim::SgSeekCache>,
 }
 
 // SAFETY: Interior state is immutable, atomic, or owned RAII (`MemReservation`/`UserptrPin`).
@@ -659,6 +662,7 @@ impl gem::DriverObject for AuroraGemData {
             size_bytes: size,
             reservation: args.reservation,
             exportable: args.exportable,
+            sg_seek <- new_mutex!(shim::SgSeekCache::new()),
         })
     }
 
@@ -1046,7 +1050,7 @@ pub(crate) fn bo_pages<'a>(
 
     if let Some(ref up) = bo.userptr {
         /* Pinned and mapped for the life of the BO. */
-        let cursor = shim::sg_cursor(up.sgt, start_page, count)?;
+        let cursor = bo.sg_seek.lock().cursor(up.sgt, start_page, count)?;
         return Ok(BoPages {
             cursor,
             count,
@@ -1067,7 +1071,7 @@ pub(crate) fn bo_pages<'a>(
     let raw = core::ptr::from_ref::<kernel::scatterlist::SGTable>(&sgt)
         .cast_mut()
         .cast::<bindings::sg_table>();
-    let cursor = shim::sg_cursor(raw, start_page, count)?;
+    let cursor = bo.sg_seek.lock().cursor(raw, start_page, count)?;
     Ok(BoPages {
         cursor,
         count,

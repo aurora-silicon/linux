@@ -515,6 +515,9 @@ pub(crate) struct ChipSpec {
     /// them and firmware recovers the GPU about half a second later (linux#5416); stock's
     /// `MAX_VM_COMPUTE_PIPES`, 2, on single-cluster Classic GPUs (T8122, T8132). 0 for SKSM.
     pub(crate) vm_compute_pipes: u8,
+    /// Whether a render can overlap a long compute dispatch in the same VM.
+    /// Matches the Classic scheduler policy in drm/asahi/g16/hw.rs.
+    pub(crate) render_beside_long_compute: bool,
     /// Hardware MMU fault banks scanned on Classic fault events (0 on SKSM).
     pub(crate) fault_banks: u8,
     pub(crate) max_power_budget: u32,
@@ -1611,6 +1614,11 @@ pub(crate) fn select_m5_board(spec: &ChipSpec) {
 }
 
 impl ChipSpec {
+    const fn with_render_beside_long_compute(mut self) -> Self {
+        self.render_beside_long_compute = true;
+        self
+    }
+
     pub(crate) const fn with_sleep_prepare(mut self, sram: SleepSram) -> Self {
         self.sleep_stop = SleepStop::Prepare;
         self.sleep_sram = Some(sram);
@@ -2526,6 +2534,7 @@ const fn classic_42(
         max_tile_buffer_bytes: max_tile,
         max_mesh_workgroups: classic.max_mesh_workgroups,
         vm_compute_pipes,
+        render_beside_long_compute: false,
         fault_banks,
         max_power_budget: 0,
         vm_start: VM_START_DEFAULT,
@@ -2598,6 +2607,7 @@ const fn sksm_spec(
         max_tile_buffer_bytes,
         max_mesh_workgroups,
         vm_compute_pipes: 0,
+        render_beside_long_compute: false,
         fault_banks: 0,
         max_power_budget,
         vm_start: VM_START_DEFAULT,
@@ -2667,6 +2677,7 @@ const fn tier3_39(
         max_tile_buffer_bytes: 32768,
         max_mesh_workgroups: 0,
         vm_compute_pipes: 1,
+        render_beside_long_compute: false,
         fault_banks: 0,
         max_power_budget: 0,
         vm_start: VM_START_DEFAULT,
@@ -2744,6 +2755,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         &MMIO_PROFILE_G15X,
         &CLASSIC_LAYOUT_G15S,
     )
+    .with_render_beside_long_compute()
     .with_sleep_prepare(SleepSram {
         offset: 0xd6_0000,
         save_len: 0x2_0000,
@@ -2765,7 +2777,8 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         0x04_0800_0000,
         &MMIO_PROFILE_G15C,
         &CLASSIC_LAYOUT_G15C,
-    ),
+    )
+    .with_render_beside_long_compute(),
     classic_42(
         "Apple G15D (M3 Ultra)",
         0x6032,
@@ -2797,7 +2810,8 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         0x04_0800_0000,
         &MMIO_PROFILE_G15C_6MCC,
         &CLASSIC_LAYOUT_G15C,
-    ),
+    )
+    .with_render_beside_long_compute(),
     classic_42(
         "Apple G16G (M4)",
         0x8132,

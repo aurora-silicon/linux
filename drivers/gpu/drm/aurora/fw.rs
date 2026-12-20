@@ -946,6 +946,7 @@ impl FenceOps for ClassicGateData {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ClassicWaitKind {
     Compute { rt: bool },
+    LongCompute { rt: bool },
     Render { mesh: bool, initbm: bool },
 }
 
@@ -964,8 +965,12 @@ struct ClassicDrain {
 
 pub(crate) struct ClassicEngineTrack {
     active_comps: KVec<(u32, Fence)>,
+    comp_timing: KVec<ClassicCompTiming>,
     active_rt: KVec<(u32, Fence)>,
     pub_rt: KVec<u32>,
+    pub_long_comps: KVec<u32>,
+    long_compute_gap_ns: u64,
+    sep_long: bool,
     active_renders: KVec<(u32, Fence)>,
     active_mesh: KVec<(u32, Fence)>,
     pub_comps: KVec<u32>,
@@ -978,6 +983,72 @@ pub(crate) struct ClassicEngineTrack {
     pub_turn: u64,
     next_waiter_seq: u64,
     gate_ctx: FenceContexts,
+}
+
+/// Per-flight timing record for an active Classic compute command.
+struct ClassicCompTiming {
+    vm_id: u32,
+    fence: Fence,
+    slot: Arc<StampSlot>,
+    published_ns: u64,
+}
+
+/// Classic: queue EWMA threshold (us) above which a queue is treated as sending long compute
+/// (stock `sizes::LONG_COMPUTE_EMA_US`, linux#5575 / linux#5589).
+pub(crate) const CLASSIC_LONG_COMPUTE_EMA_US: u32 = 50_000;
+/// Classic: minimum in-flight execution age (ns) before an unknown-history compute counts as long
+/// (stock `sizes::LONG_COMPUTE_INFLIGHT_NS`).
+pub(crate) const CLASSIC_LONG_COMPUTE_INFLIGHT_NS: u64 = 10_000_000;
+/// Classic: priority gap (ns) after a long compute retires during which other ready work goes
+/// ahead of the next long compute (stock `sizes::LONG_COMPUTE_GAP_NS`).
+pub(crate) const CLASSIC_LONG_COMPUTE_GAP_NS: u64 = 50_000_000;
+
+/// Whether a Classic queue's recent compute EWMA marks it as sending long compute.
+pub(crate) const fn classic_sends_long_compute(ewma_us: u32) -> bool {
+    ewma_us >= CLASSIC_LONG_COMPUTE_EMA_US
+}
+
+/// Adaptive in-flight execution threshold (ns) before a Classic compute counts as long: twice the
+/// queue's recent EWMA, clamped to `[10 ms, 50 ms]` (stock `long_compute_inflight_ns`, linux#5589).
+pub(crate) const fn classic_long_compute_inflight_ns(ewma_us: u32) -> u64 {
+    let twice = (ewma_us as u64).saturating_mul(2000);
+    let max_ns = (CLASSIC_LONG_COMPUTE_EMA_US as u64) * 1000;
+    if twice < CLASSIC_LONG_COMPUTE_INFLIGHT_NS {
+        CLASSIC_LONG_COMPUTE_INFLIGHT_NS
+    } else if twice > max_ns {
+        max_ns
+    } else {
+        twice
+    }
+}
+
+/// Whether an active Classic compute flight counts as long at monotonic time `now`, given its
+/// queue EWMA (`ewma_us`) and execution start (`started_ns = published_ns.max(pipe_retired_ns)`).
+pub(crate) const fn classic_compute_is_long(ewma_us: u32, started_ns: u64, now: u64) -> bool {
+    classic_sends_long_compute(ewma_us)
+        || now.saturating_sub(started_ns) >= classic_long_compute_inflight_ns(ewma_us)
+}
+
+/// Deadline for the post-long-compute fairness gap: anchored at the recorded retirement timestamp
+/// when present so stale completions do not inject a fresh 50 ms window upon later discovery.
+pub(crate) const fn classic_long_compute_gap_deadline(retired_ns: u64, now_mono: u64) -> u64 {
+    let base = if retired_ns != 0 { retired_ns } else { now_mono };
+    base.saturating_add(CLASSIC_LONG_COMPUTE_GAP_NS)
+}
+
+/// The last unsignaled fence of `list` from `vm_id` itself goes to `to_wait`; signaled ones leave.
+fn same_vm_fences(list: &mut KVec<(u32, Fence)>, vm_id: u32, to_wait: &mut Option<Fence>) {
+    let mut i = 0usize;
+    while i < list.len() {
+        if shim::fence_is_signaled(list[i].1.raw()) {
+            let _ = list.swap_remove(i);
+        } else {
+            if list[i].0 == vm_id {
+                *to_wait = Some(list[i].1.clone());
+            }
+            i += 1;
+        }
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -1117,8 +1188,12 @@ impl ClassicEngineTrack {
         const RENDER: usize = CLASSIC_RENDER_MAX_PAIRS + QUEUES;
         Ok(Self {
             active_comps: KVec::with_capacity(COMPUTE, GFP_KERNEL)?,
+            comp_timing: KVec::with_capacity(COMPUTE, GFP_KERNEL)?,
             active_rt: KVec::with_capacity(COMPUTE, GFP_KERNEL)?,
             pub_rt: KVec::with_capacity(QUEUES, GFP_KERNEL)?,
+            pub_long_comps: KVec::with_capacity(QUEUES, GFP_KERNEL)?,
+            long_compute_gap_ns: 0,
+            sep_long: false,
             active_renders: KVec::with_capacity(RENDER, GFP_KERNEL)?,
             active_mesh: KVec::with_capacity(RENDER, GFP_KERNEL)?,
             pub_comps: KVec::with_capacity(QUEUES, GFP_KERNEL)?,
@@ -1147,12 +1222,48 @@ impl ClassicEngineTrack {
 
     fn sweep_active(&mut self) {
         sweep_signaled(&mut self.active_comps);
+        if !self.comp_timing.is_empty() {
+            self.prune_comp_timing(crate::fence::now_ns());
+        }
         sweep_signaled(&mut self.active_rt);
         sweep_signaled(&mut self.active_renders);
         sweep_signaled(&mut self.active_mesh);
         if self.initbm.as_ref().is_some_and(|f| shim::fence_is_signaled(f.raw())) {
             self.initbm = None;
         }
+    }
+
+    /// Prune signaled compute timing records; when a long compute retires on a chip that keeps
+    /// renders apart from long compute, open the `CLASSIC_LONG_COMPUTE_GAP_NS` window.
+    fn prune_comp_timing(&mut self, now_mono: u64) {
+        let mut i = 0usize;
+        while i < self.comp_timing.len() {
+            if shim::fence_is_signaled(self.comp_timing[i].fence.raw()) {
+                let done = self.comp_timing.swap_remove(i);
+                if self.sep_long && classic_sends_long_compute(done.slot.compute_ewma_us()) {
+                    let deadline = classic_long_compute_gap_deadline(
+                        done.slot.retired_at_ns(),
+                        now_mono,
+                    );
+                    self.long_compute_gap_ns = self.long_compute_gap_ns.max(deadline);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn same_vm_long_compute(&self, vm_id: u32, now_mono: u64) -> Option<Fence> {
+        let mut blocker: Option<Fence> = None;
+        for c in self.comp_timing.iter() {
+            if c.vm_id == vm_id && !shim::fence_is_signaled(c.fence.raw()) {
+                let started_ns = c.published_ns.max(c.slot.retired_at_ns());
+                if classic_compute_is_long(c.slot.compute_ewma_us(), started_ns, now_mono) {
+                    blocker = Some(c.fence.clone());
+                }
+            }
+        }
+        blocker
     }
 
     fn prune_drain(&mut self, now: u64) {
@@ -1198,18 +1309,26 @@ impl ClassicEngineTrack {
         })
     }
 
-    /// Whether a Classic compute claim of `vm_id` must yield to another VM's waiting queue:
-    /// - Yields to any other VM's waiter holding active woken grace (`gate.is_none()`) unless
+    /// Whether a Classic compute claim of `vm_id` must yield to a conflicting waiting queue:
+    /// - Yields to any conflicting waiter holding active woken grace (`gate.is_none()`) unless
     ///   `turn.queue` itself was just woken.
     /// - While contended (`is_contended(now)`), yields to any other VM's waiting queue with
     ///   equal or higher effective priority that is ahead of `turn.queue` (or any such waiter
     ///   when `turn.queue` is not yet in `waiting`), so a compute stream released from the
     ///   1-in-flight share cap cannot reclaim the engine ahead of a waiting peer VM for
     ///   `CLASSIC_AGE_TURNS` publications.
+    /// - When `is_long` is true on a chip that separates same-VM renders from long compute,
+    ///   also yields to any waiting or woken same-VM non-long queue (renders or short compute)
+    ///   with equal or higher effective priority ahead of `turn.queue`, preventing long compute
+    ///   from starving same-VM work after `long_compute_gap_ns` expires.
+    /// - While contended (`is_contended(now)`), short compute also yields to an earlier-queued
+    ///   or woken same-VM short compute waiter so queues sharing the 1-in-flight contended cap
+    ///   rotate fairly in arrival order instead of starving a render queue's follow-up compute.
     pub(crate) fn compute_yields_to_waiter(
         &self,
         turn: ClassicTurn,
         vm_id: u32,
+        is_long: bool,
         now: u64,
     ) -> bool {
         let me = self.waiting.iter().find(|w| w.queue == turn.queue);
@@ -1220,13 +1339,22 @@ impl ClassicEngineTrack {
         let my_eff = classic_effective_prio(turn.prio, my_waited);
         let contended = self.is_contended(now);
         self.waiting.iter().any(|w| {
-            if w.vm_id == vm_id {
+            if w.queue == turn.queue {
+                return false;
+            }
+            let same_vm_long_yield = is_long
+                && w.vm_id == vm_id
+                && !matches!(w.kind, ClassicWaitKind::LongCompute { .. });
+            let same_vm_contended_comp = contended
+                && w.vm_id == vm_id
+                && matches!(w.kind, ClassicWaitKind::Compute { .. });
+            if w.vm_id == vm_id && !same_vm_long_yield && !same_vm_contended_comp {
                 return false;
             }
             if w.gate.is_none() && now.saturating_sub(w.since) < CLASSIC_WAITER_GRACE_NS {
                 return true;
             }
-            if !contended {
+            if !contended && !same_vm_long_yield {
                 return false;
             }
             let w_eff =
@@ -1387,6 +1515,43 @@ impl ClassicEngineTrack {
                 {
                     return true;
                 }
+                if classic_compute_share_capped(
+                    self.is_contended(now),
+                    self.active_comps.iter().any(|(id, _)| *id == w.vm_id),
+                    self.pub_comps.contains(&w.vm_id),
+                ) {
+                    return true;
+                }
+                if rt {
+                    self.active_comps.iter().any(|(id, _)| *id == w.vm_id)
+                } else {
+                    self.active_rt.iter().any(|(id, _)| *id == w.vm_id)
+                        || self.pub_rt.contains(&w.vm_id)
+                }
+            }
+            ClassicWaitKind::LongCompute { rt } => {
+                if other_fences(&self.active_comps)
+                    || other_pub(&self.pub_comps)
+                    || !self.active_renders.is_empty()
+                    || !self.pub_renders.is_empty()
+                {
+                    return true;
+                }
+                if classic_compute_share_capped(
+                    self.is_contended(now),
+                    self.active_comps.iter().any(|(id, _)| *id == w.vm_id),
+                    self.pub_comps.contains(&w.vm_id),
+                ) {
+                    return true;
+                }
+                if self.long_compute_gap_ns != 0
+                    && crate::fence::now_ns() < self.long_compute_gap_ns
+                    && self.waiting.iter().any(|o| {
+                        o.queue != w.queue && !matches!(o.kind, ClassicWaitKind::LongCompute { .. })
+                    })
+                {
+                    return true;
+                }
                 if rt {
                     self.active_comps.iter().any(|(id, _)| *id == w.vm_id)
                 } else {
@@ -1403,7 +1568,15 @@ impl ClassicEngineTrack {
                 {
                     return true;
                 }
-                if other_fences(&self.active_comps) || other_pub(&self.pub_comps) {
+                if other_fences(&self.active_comps)
+                    || other_pub(&self.pub_comps)
+                    || (self.sep_long
+                        && (self.pub_long_comps.contains(&w.vm_id)
+                            || (!self.comp_timing.is_empty()
+                                && self
+                                    .same_vm_long_compute(w.vm_id, crate::fence::now_ns())
+                                    .is_some())))
+                {
                     return true;
                 }
                 if mesh {
@@ -1595,7 +1768,23 @@ impl ClassicEngineTrack {
         self.waiting.len()
     }
 
-    fn outranked(&self, turn: ClassicTurn, vm_id: u32) -> bool {
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn set_sep_long_for_test(&mut self, sep_long: bool) {
+        self.sep_long = sep_long;
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn note_comp_timing_for_test(
+        &mut self, vm_id: u32, fence: Fence, slot: Arc<StampSlot>, published_ns: u64,
+    ) -> Result {
+        self.comp_timing.push(
+            ClassicCompTiming { vm_id, fence, slot, published_ns },
+            GFP_KERNEL,
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn outranked(&self, turn: ClassicTurn, vm_id: u32) -> bool {
         let my_waited = self
             .waiting
             .iter()
@@ -1649,11 +1838,21 @@ impl ClassicEngineTrack {
         )
     }
 
-    pub(crate) fn claim_compute(&mut self, vm_id: u32, rt: bool) -> Result {
+    pub(crate) fn claim_compute(&mut self, vm_id: u32, rt: bool, long_compute: bool) -> Result {
+        if self.comp_timing.capacity() - self.comp_timing.len() <= self.pub_comps.len() {
+            return Err(ENOMEM);
+        }
+        if long_compute && self.pub_long_comps.len() == self.pub_long_comps.capacity() {
+            return Err(ENOMEM);
+        }
         Self::claim(
             vm_id, &self.active_comps, &mut self.pub_comps,
             rt.then_some((&self.active_rt, &mut self.pub_rt)),
-        )
+        )?;
+        if long_compute {
+            let _ = self.pub_long_comps.push_within_capacity(vm_id);
+        }
+        Ok(())
     }
 
     pub(crate) fn release_render(&mut self, vm_id: u32, mesh: bool) {
@@ -1767,6 +1966,7 @@ pub(crate) struct ClassicSubmitGuard<'a> {
     is_compute: bool,
     mesh: bool,
     rt: bool,
+    long_compute: bool,
 }
 
 impl Drop for ClassicSubmitGuard<'_> {
@@ -1778,6 +1978,7 @@ impl Drop for ClassicSubmitGuard<'_> {
             if self.is_compute {
                 remove_vm(&mut tr.pub_comps, self.vm_id);
                 if self.rt { remove_vm(&mut tr.pub_rt, self.vm_id); }
+                if self.long_compute { remove_vm(&mut tr.pub_long_comps, self.vm_id); }
             } else { tr.release_render(self.vm_id, self.mesh); }
             tr.take_next_wakes(shim::timer_ns(), &mut wakes)
         };
@@ -9474,11 +9675,18 @@ impl Firmware {
     }
 
     pub(crate) fn classic_begin_compute(
-        &self, vm_id: u32, pipe: u64, turn: ClassicTurn, rt: bool,
+        &self, vm_id: u32, pipe: u64, turn: ClassicTurn, rt: bool, ewma_us: u32,
     ) -> Result<ClassicClaim<'_>> {
         if !self.is_healthy() { return Err(EIO); }
-        let kind = ClassicWaitKind::Compute { rt };
+        let sep_long = !self.spec.render_beside_long_compute;
+        let is_long = sep_long && classic_sends_long_compute(ewma_us);
+        let kind = if is_long {
+            ClassicWaitKind::LongCompute { rt }
+        } else {
+            ClassicWaitKind::Compute { rt }
+        };
         let now = shim::timer_ns();
+        let now_mono = crate::fence::now_ns();
         let mut wakes: [Option<Fence>; CLASSIC_WAKE_BATCH] =
             [const { None }; CLASSIC_WAKE_BATCH];
         let mut wake_n = 0usize;
@@ -9486,7 +9694,9 @@ impl Firmware {
         let mut grace_delay: Option<u64> = None;
         let outcome = {
             let mut tr = self.classic_engine_track.lock();
+            tr.sep_long = sep_long;
             tr.prune_waiters(now);
+            tr.prune_comp_timing(now_mono);
             let parked = if let Some(f) = tr.initbm_blocker() {
                 Some(tr.register_waiter(turn, vm_id, kind, Some(f), now))
             } else if tr.drain_holder(turn.queue, now) {
@@ -9495,11 +9705,15 @@ impl Firmware {
                 let mut to_wait: Option<Fence> = None;
                 other_vms_fences(&mut tr.active_comps, vm_id, &mut to_wait);
                 other_vms_fences(&mut tr.active_renders, vm_id, &mut to_wait);
+                if is_long {
+                    same_vm_fences(&mut tr.active_renders, vm_id, &mut to_wait);
+                }
                 if let Some(f) = to_wait {
                     tr.note_contention(now);
                     Some(tr.register_waiter(turn, vm_id, kind, Some(f), now))
                 } else if tr.pub_comps.iter().any(|&id| id != vm_id)
                     || tr.pub_renders.iter().any(|&id| id != vm_id)
+                    || (is_long && tr.pub_renders.contains(&vm_id))
                 {
                     tr.note_contention(now);
                     Some(tr.register_waiter(turn, vm_id, kind, None, now))
@@ -9510,6 +9724,17 @@ impl Firmware {
             if let Some(gate) = parked {
                 grace_delay = tr.next_grace_delay_ns(now);
                 Ok(ClassicBegin::Blocked(gate))
+            } else if is_long
+                && now_mono < tr.long_compute_gap_ns
+                && tr.waiting.iter().any(|w| {
+                    w.queue != turn.queue && !matches!(w.kind, ClassicWaitKind::LongCompute { .. })
+                })
+            {
+                let (own, n, delay) = tr.forget_waiter_batch(turn.queue, now, &mut wakes);
+                own_gate = own;
+                wake_n = n;
+                grace_delay = delay;
+                Ok(ClassicBegin::Blocked(None))
             } else {
                 /* While another VM recently contended for the engine, keep at most one compute
                  * flight active per VM so waiting compositor frames enter between compute commands
@@ -9523,11 +9748,11 @@ impl Firmware {
                 let own_pub = tr.pub_comps.contains(&vm_id);
                 let limit = if rt { 1 } else { usize::from(self.spec.vm_compute_pipes) };
                 if classic_compute_share_capped(tr.is_contended(now), own_comp.is_some(), own_pub) {
-                    let (own, n, delay) = tr.forget_waiter_batch(turn.queue, now, &mut wakes);
-                    own_gate = own;
+                    let gate = tr.register_waiter(turn, vm_id, kind, own_comp, now);
+                    let (n, delay) = tr.take_next_wakes(now, &mut wakes);
                     wake_n = n;
                     grace_delay = delay;
-                    Ok(ClassicBegin::Blocked(own_comp))
+                    Ok(ClassicBegin::Blocked(gate))
                 } else if let Some(blocker) = tr.compute_local_blocker(vm_id, pipe, rt, limit) {
                     let (own, n, delay) = tr.forget_waiter_batch(turn.queue, now, &mut wakes);
                     own_gate = own;
@@ -9535,7 +9760,7 @@ impl Firmware {
                     grace_delay = delay;
                     Ok(ClassicBegin::Blocked(blocker))
                 } else if tr.outranked(turn, vm_id)
-                    || tr.compute_yields_to_waiter(turn, vm_id, now)
+                    || tr.compute_yields_to_waiter(turn, vm_id, is_long, now)
                 {
                     let gate = tr.register_waiter(turn, vm_id, kind, None, now);
                     let (n, delay) = tr.take_next_wakes(now, &mut wakes);
@@ -9544,7 +9769,7 @@ impl Firmware {
                     Ok(ClassicBegin::Blocked(gate))
                 } else {
                     own_gate = tr.remove_waiter(turn.queue);
-                    let reserve = tr.claim_compute(vm_id, rt);
+                    let reserve = tr.claim_compute(vm_id, rt, is_long);
                     if reserve.is_err() {
                         tr.release_drain(turn.queue);
                         let (n, delay) = tr.take_next_wakes(now, &mut wakes);
@@ -9561,7 +9786,7 @@ impl Firmware {
         match outcome? {
             ClassicBegin::Blocked(f) => Ok(ClassicClaim::Blocked(f)),
             ClassicBegin::Held => Ok(ClassicClaim::Held(ClassicSubmitGuard {
-                fw: self, vm_id, is_compute: true, mesh: false, rt,
+                fw: self, vm_id, is_compute: true, mesh: false, rt, long_compute: is_long,
             })),
         }
     }
@@ -9584,6 +9809,8 @@ impl Firmware {
         if !self.is_healthy() { return Err(EIO); }
         let kind = ClassicWaitKind::Render { mesh, initbm };
         let now = shim::timer_ns();
+        let now_mono = crate::fence::now_ns();
+        let sep_long = !self.spec.render_beside_long_compute;
         let mut wakes: [Option<Fence>; CLASSIC_WAKE_BATCH] =
             [const { None }; CLASSIC_WAKE_BATCH];
         let mut wake_n = 0usize;
@@ -9591,7 +9818,9 @@ impl Firmware {
         let mut grace_delay: Option<u64> = None;
         let outcome = {
             let mut tr = self.classic_engine_track.lock();
+            tr.sep_long = sep_long;
             tr.prune_waiters(now);
+            tr.prune_comp_timing(now_mono);
             let parked = if let Some(f) = tr.initbm_blocker() {
                 Some(tr.register_waiter(turn, vm_id, kind, Some(f), now))
             } else if tr.drain_holder(turn.queue, now) {
@@ -9602,7 +9831,15 @@ impl Firmware {
                     tr.hold_drain(turn, to_wait.clone(), now);
                     Some(tr.register_waiter(turn, vm_id, kind, to_wait, now))
                 } else {
-                    let peer = tr.render_blockers(vm_id, mesh, &mut to_wait);
+                    let mut peer = tr.render_blockers(vm_id, mesh, &mut to_wait);
+                    if sep_long {
+                        if let Some(f) = tr.same_vm_long_compute(vm_id, now_mono) {
+                            to_wait = Some(f);
+                        }
+                        if tr.pub_long_comps.contains(&vm_id) {
+                            peer = true;
+                        }
+                    }
                     if let Some(f) = to_wait {
                         tr.note_contention(now);
                         Some(tr.register_waiter(turn, vm_id, kind, Some(f), now))
@@ -9641,24 +9878,35 @@ impl Firmware {
         match outcome? {
             ClassicBegin::Blocked(f) => Ok(ClassicClaim::Blocked(f)),
             ClassicBegin::Held => Ok(ClassicClaim::Held(ClassicSubmitGuard {
-                fw: self, vm_id, is_compute: false, mesh, rt: false,
+                fw: self, vm_id, is_compute: false, mesh, rt: false, long_compute: false,
             })),
         }
     }
 
-    pub(crate) fn classic_note_compute(&self, vm_id: u32, fence: Fence, rt: bool) {
+    pub(crate) fn classic_note_compute(
+        &self, vm_id: u32, fence: Fence, rt: bool, slot: &Arc<StampSlot>,
+    ) {
+        let now_mono = crate::fence::now_ns();
         let mut tr = self.classic_engine_track.lock();
+        tr.sep_long = !self.spec.render_beside_long_compute;
         let mut i = 0usize;
         while i < tr.active_comps.len() {
             if shim::fence_is_signaled(tr.active_comps[i].1.raw()) {
                 let _ = tr.active_comps.swap_remove(i);
             } else { i += 1; }
         }
+        tr.prune_comp_timing(now_mono);
         if rt {
             tr.active_rt.retain(|(_, f)| !shim::fence_is_signaled(f.raw()));
             let _ = tr.active_rt.push_within_capacity((vm_id, fence.clone()));
         }
         tr.pub_turn = tr.pub_turn.wrapping_add(1);
+        let _ = tr.comp_timing.push_within_capacity(ClassicCompTiming {
+            vm_id,
+            fence: fence.clone(),
+            slot: slot.clone(),
+            published_ns: now_mono,
+        });
         let _ = tr.active_comps.push_within_capacity((vm_id, fence));
     }
 
@@ -12633,9 +12881,14 @@ impl Firmware {
                 &mut tr.active_comps, &mut tr.active_rt,
                 &mut tr.active_renders, &mut tr.active_mesh,
             ] { list.clear(); }
-            for list in [&mut tr.pub_comps, &mut tr.pub_rt, &mut tr.pub_renders, &mut tr.pub_mesh] {
+            tr.comp_timing.clear();
+            for list in [
+                &mut tr.pub_comps, &mut tr.pub_rt, &mut tr.pub_long_comps,
+                &mut tr.pub_renders, &mut tr.pub_mesh,
+            ] {
                 list.clear();
             }
+            tr.long_compute_gap_ns = 0;
         }
         self.classic_wake_all_waiters();
         let _ = core::mem::replace(&mut *self.classic_base_bound.lock(), ScsBinding::NONE);
