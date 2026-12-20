@@ -832,10 +832,12 @@ pub(crate) struct ComputePlan {
     pub(crate) geometry: PoolGeometry,
     pub(crate) resource_flags: u64,
     pub(crate) pressure: u32,
+    pub(crate) g18: crate::hal400::ComputePlanFields,
 }
 
 impl ComputePlan {
-    /// Second resource-control write of the dispatch (`0x0d4a1`).
+    /// Second resource-control write of the dispatch (`0x0d4a1`), or HAL400
+    /// launch register word (`0xa5e1`).
     pub(crate) fn resource_control(&self) -> u64 {
         self.resource_flags
     }
@@ -843,6 +845,17 @@ impl ComputePlan {
     /// First resource-policy write of the dispatch (`0x0a599`).
     pub(crate) fn resource_policy(&self) -> u64 {
         (u64::from(self.pressure) << 32) | RESOURCE_POLICY_LOW
+    }
+
+    /// HAL400 compute pool high-water-mark contribution of this dispatch.
+    #[inline]
+    pub(crate) const fn g18_hwm(&self) -> crate::hal400::ComputePoolHwm {
+        crate::hal400::ComputePoolHwm {
+            blocks: self.geometry.blocks,
+            chunk_demand: self.g18.chunk_demand,
+            sma_units: self.g18.sma_units,
+            header: self.g18.register_pair[1],
+        }
     }
 }
 
@@ -997,6 +1010,7 @@ impl M5Policy {
             geometry: PoolGeometry::g17s(self.board, blocks)?,
             resource_flags: demand.resource_flags()?,
             pressure: (demand.pressure / active_kicks).clamp(96, 512),
+            g18: crate::hal400::ComputePlanFields::default(),
         })
     }
 }

@@ -226,6 +226,8 @@ pub(crate) struct SksmComputeArgs {
     pub(crate) matrix_ops: bool,
     pub(crate) resource_control: u64,
     pub(crate) resource_policy: u64,
+    pub(crate) g18_resource_word: u64,
+    pub(crate) g18_sma_units: u64,
     pub(crate) g17d: bool,
     pub(crate) j813: bool,
     pub(crate) g17p_regs: bool,
@@ -491,7 +493,7 @@ pub(crate) fn encode_sksm_compute_m5_for(
     };
     let stack_val = if hal400 { scratch.stack_word() & 0xffff_fff8 } else { scratch.stack_word() };
     let fl_slot_val = if hal400 {
-        i64::from(a.free_list_slot as i32) as u64
+        (i64::from(a.free_list_slot as i32) as u64) | (a.g18_sma_units << 16)
     } else {
         u64::from(a.free_list_slot)
     };
@@ -536,7 +538,12 @@ pub(crate) fn encode_sksm_compute_m5_for(
             0x1a4e8 => pre + preempt_state + 24, 0x1a440 => 0x1_5402_4201,
         );
         if hal400 {
-            rw.push(0xa5e1, crate::hal400::DEFAULT_RESOURCE_WORD);
+            let res_word = if a.g18_resource_word != 0 {
+                a.g18_resource_word
+            } else {
+                crate::hal400::DEFAULT_RESOURCE_WORD
+            };
+            rw.push(0xa5e1, res_word);
             if a.sampler_heap_va != 0 { rw.push(0xa0f1, a.sampler_heap_va & !0xfff); }
         } else {
             regs!(rw;
