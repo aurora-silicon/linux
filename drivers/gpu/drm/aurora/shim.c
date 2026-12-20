@@ -278,6 +278,7 @@ void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr);
 void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx);
 void aurora_shim_clpc_set_power_mw(struct aurora_clpc_ctx *ctx, u32 power_mw);
 u32 aurora_shim_clpc_power_cap(struct aurora_clpc_ctx *ctx);
+u32 aurora_shim_clpc_profile(const struct aurora_clpc_ctx *ctx);
 int aurora_shim_zone_temp(const char *name, int *temp);
 int aurora_shim_zone_passive(const char *name, int *temp);
 int aurora_shim_fans_request(struct device *dev, unsigned int permille,
@@ -4153,6 +4154,27 @@ u32 aurora_shim_clpc_power_cap(struct aurora_clpc_ctx *ctx)
 	if (!ctx || !ctx->gpu || atomic_read(&ctx->dying))
 		return 0;
 	return apple_clpc_gpu_power_cap(ctx->gpu);
+}
+
+#define AURORA_CLPC_PROFILE_BALANCED	0U
+#define AURORA_CLPC_PROFILE_LOW_POWER	1U
+#define AURORA_CLPC_PROFILE_PERFORMANCE	2U
+
+u32 aurora_shim_clpc_profile(const struct aurora_clpc_ctx *ctx)
+{
+	enum platform_profile_option prof;
+
+	if (!ctx || !ctx->gpu || atomic_read(&ctx->dying))
+		return AURORA_CLPC_PROFILE_BALANCED;
+	prof = apple_clpc_gpu_profile(ctx->gpu);
+	switch (prof) {
+	case PLATFORM_PROFILE_LOW_POWER:
+		return AURORA_CLPC_PROFILE_LOW_POWER;
+	case PLATFORM_PROFILE_PERFORMANCE:
+		return AURORA_CLPC_PROFILE_PERFORMANCE;
+	default:
+		return AURORA_CLPC_PROFILE_BALANCED;
+	}
 }
 
 static struct device *aurora_macsmc_hwmon_lock(void)

@@ -15363,4 +15363,149 @@ mod tests {
             fs_regs.iter().any(|&(r, v)| r == 0xa5f1 && v == plan.stages[1].resource_flags),
         );
     }
+
+    #[test]
+    fn test_m5_thermal_profile_fan_curves() {
+        use fw::{M5FanRequest, M5PowerProfile, M5ThermalState};
+
+        const T: u64 = 1_000_000_000;
+        const TARGET: Option<i32> = Some(100_000);
+        const MAX_MW: u32 = 120_000;
+
+        let apply = |st: &mut M5ThermalState,
+                     profile: M5PowerProfile,
+                     temp: Option<i32>,
+                     clamped: bool,
+                     idle: bool,
+                     now: u64| {
+            let (bud, req) = st.step(
+                TARGET, MAX_MW, MAX_MW, 70_000, clamped, 0, profile, temp, idle, now,
+            );
+            if let Some(r) = req {
+                st.fans_active = r.permille != 0;
+                st.fans_profile = st.fans_active.then_some(profile);
+            }
+            (bud, req)
+        };
+
+        /* M5PowerProfile raw ABI mapping. */
+        eqs!(
+            M5PowerProfile::from_raw(0) => M5PowerProfile::Balanced,
+            M5PowerProfile::from_raw(1) => M5PowerProfile::LowPower,
+            M5PowerProfile::from_raw(2) => M5PowerProfile::Performance,
+            M5PowerProfile::from_raw(99) => M5PowerProfile::Balanced,
+        );
+
+        /* Performance: 84..96 C -> 1..1000 permille (100% right at PI engage), release < 81 C. */
+        let mut st = M5ThermalState::new();
+        eqs!(apply(&mut st, M5PowerProfile::Performance, Some(83_000), false, false, T).1 => None);
+        eqs!(
+            apply(&mut st, M5PowerProfile::Performance, Some(84_000), false, false, 2 * T).1
+                => Some(M5FanRequest { permille: 1, immediate: false }),
+            apply(&mut st, M5PowerProfile::Performance, Some(90_000), false, false, 3 * T).1
+                => Some(M5FanRequest { permille: 500, immediate: false }),
+            apply(&mut st, M5PowerProfile::Performance, Some(96_000), false, false, 4 * T).1
+                => Some(M5FanRequest { permille: 1000, immediate: false }),
+            apply(&mut st, M5PowerProfile::Performance, Some(98_000), false, false, 5 * T).1
+                => Some(M5FanRequest { permille: 1000, immediate: false }),
+            /* Hysteresis deadband [81, 84) keeps fans active; < 81 C releases. */
+            apply(&mut st, M5PowerProfile::Performance, Some(82_000), false, false, 6 * T).1
+                => None,
+            apply(&mut st, M5PowerProfile::Performance, Some(80_000), false, false, 7 * T).1
+                => Some(M5FanRequest { permille: 0, immediate: true }),
+        );
+        checks!(!st.fans_active);
+
+        /* Balanced: 90..100 C -> 1..800 permille, 100..102 C -> 800..1000 permille. */
+        let mut st = M5ThermalState::new();
+        eqs!(
+            apply(&mut st, M5PowerProfile::Balanced, Some(89_000), false, false, T).1 => None,
+            apply(&mut st, M5PowerProfile::Balanced, Some(90_000), false, false, 2 * T).1
+                => Some(M5FanRequest { permille: 1, immediate: false }),
+            apply(&mut st, M5PowerProfile::Balanced, Some(95_000), false, false, 3 * T).1
+                => Some(M5FanRequest { permille: 400, immediate: false }),
+            apply(&mut st, M5PowerProfile::Balanced, Some(100_000), false, false, 4 * T).1
+                => Some(M5FanRequest { permille: 800, immediate: false }),
+            apply(&mut st, M5PowerProfile::Balanced, Some(101_000), false, false, 5 * T).1
+                => Some(M5FanRequest { permille: 900, immediate: false }),
+            apply(&mut st, M5PowerProfile::Balanced, Some(102_000), false, false, 6 * T).1
+                => Some(M5FanRequest { permille: 1000, immediate: false }),
+            apply(&mut st, M5PowerProfile::Balanced, Some(88_000), false, false, 7 * T).1 => None,
+            apply(&mut st, M5PowerProfile::Balanced, Some(86_000), false, false, 8 * T).1
+                => Some(M5FanRequest { permille: 0, immediate: true }),
+        );
+
+        /* LowPower: SMC auto through target (100 C), 102..106 C -> 1..1000, release < 99 C. */
+        let mut st = M5ThermalState::new();
+        eqs!(
+            apply(&mut st, M5PowerProfile::LowPower, Some(100_000), false, false, T).1 => None,
+            apply(&mut st, M5PowerProfile::LowPower, Some(101_000), false, false, 2 * T).1 => None,
+            apply(&mut st, M5PowerProfile::LowPower, Some(102_000), false, false, 3 * T).1
+                => Some(M5FanRequest { permille: 1, immediate: false }),
+            apply(&mut st, M5PowerProfile::LowPower, Some(104_000), false, false, 4 * T).1
+                => Some(M5FanRequest { permille: 500, immediate: false }),
+            apply(&mut st, M5PowerProfile::LowPower, Some(106_000), false, false, 5 * T).1
+                => Some(M5FanRequest { permille: 1000, immediate: false }),
+            apply(&mut st, M5PowerProfile::LowPower, Some(100_000), false, false, 6 * T).1 => None,
+            apply(&mut st, M5PowerProfile::LowPower, Some(98_000), false, false, 7 * T).1
+                => Some(M5FanRequest { permille: 0, immediate: true }),
+        );
+
+        /* Profile switch inside Balanced hysteresis band [87, 90) releases immediately. */
+        let mut st = M5ThermalState::new();
+        eqs!(
+            apply(&mut st, M5PowerProfile::Performance, Some(88_000), false, false, T).1
+                => Some(M5FanRequest { permille: 333, immediate: false }),
+            apply(&mut st, M5PowerProfile::Balanced, Some(88_000), false, false, 2 * T).1
+                => Some(M5FanRequest { permille: 0, immediate: true }),
+        );
+        checks!(!st.fans_active);
+
+        /* Profile switch while active bypasses step deadband (immediate = true), then clears. */
+        let mut st = M5ThermalState::new();
+        eqs!(
+            apply(&mut st, M5PowerProfile::Balanced, Some(94_000), false, false, T).1
+                => Some(M5FanRequest { permille: 320, immediate: false }),
+            apply(&mut st, M5PowerProfile::Performance, Some(94_000), false, false, 2 * T).1
+                => Some(M5FanRequest { permille: 833, immediate: true }),
+            apply(&mut st, M5PowerProfile::Performance, Some(94_000), false, false, 3 * T).1
+                => Some(M5FanRequest { permille: 833, immediate: false }),
+            apply(&mut st, M5PowerProfile::LowPower, Some(94_000), false, false, 4 * T).1
+                => Some(M5FanRequest { permille: 0, immediate: true }),
+        );
+
+        /* Performance preserves converged_mw across idle gaps, even if idle passes Balanced. */
+        let mut st = M5ThermalState::new();
+        let _ = apply(&mut st, M5PowerProfile::Performance, Some(98_000), false, false, T);
+        let learned = st.converged_mw();
+        checks!(learned > 0);
+        let _ = apply(&mut st, M5PowerProfile::Balanced, None, false, true, 2 * T);
+        eqs!(st.converged_mw() => learned);
+        let _ = apply(&mut st, M5PowerProfile::Performance, Some(98_000), false, false, 3 * T);
+        checks!(st.converged_mw() >= learned);
+
+        /* Stepping up from Balanced to Performance clears stale converged_mw. */
+        let mut st = M5ThermalState::new();
+        let _ = apply(&mut st, M5PowerProfile::Balanced, Some(98_000), false, false, T);
+        checks!(st.converged_mw() > 0);
+        let _ = apply(&mut st, M5PowerProfile::Performance, Some(85_000), false, false, 2 * T);
+        eqs!(st.converged_mw() => 0);
+
+        /* Emergency clamp lowers effective target by 1 C, shifting the fan curve with it. */
+        let mut st = M5ThermalState::new();
+        let _ = apply(&mut st, M5PowerProfile::Performance, Some(96_000), false, false, T);
+        let _ = apply(&mut st, M5PowerProfile::Performance, Some(96_000), true, false, 2 * T);
+        /* Effective target is now 99 C, so Performance reaches 100% at 95 C. */
+        eqs!(
+            apply(&mut st, M5PowerProfile::Performance, Some(95_000), false, false, 3 * T).1
+                => Some(M5FanRequest { permille: 1000, immediate: false }),
+        );
+
+        /* Idle immediately releases active fans. */
+        eqs!(
+            apply(&mut st, M5PowerProfile::Performance, Some(95_000), false, true, 4 * T).1
+                => Some(M5FanRequest { permille: 0, immediate: true }),
+        );
+        checks!(!st.fans_active);
+    }
 }

@@ -303,6 +303,7 @@ extern "C" {
     fn aurora_shim_clpc_has_gpu(ctx: *const ClpcCtx) -> bool;
     fn aurora_shim_clpc_power_cap_level(ctx: *const ClpcCtx, max_level: *mut u32) -> u32;
     fn aurora_shim_clpc_power_cap(ctx: *mut ClpcCtx) -> u32;
+    fn aurora_shim_clpc_profile(ctx: *const ClpcCtx) -> u32;
     fn aurora_shim_zone_temp(name: *const c_char, temp: *mut c_int) -> c_int;
     fn aurora_shim_zone_passive(name: *const c_char, temp: *mut c_int) -> c_int;
     fn aurora_shim_fans_request(
@@ -1790,6 +1791,15 @@ pub(crate) fn clpc_power_cap(ctx: *mut ClpcCtx) -> u32 {
     }
     // SAFETY: `ctx` is held alive by the caller's `ClpcGuard`.
     unsafe { aurora_shim_clpc_power_cap(ctx) }
+}
+
+#[inline]
+pub(crate) fn clpc_profile(ctx: *const ClpcCtx) -> u32 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` is held alive by the caller's `ClpcGuard`.
+    unsafe { aurora_shim_clpc_profile(ctx) }
 }
 
 #[inline]
