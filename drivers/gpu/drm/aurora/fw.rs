@@ -3462,10 +3462,60 @@ impl Drop for AutoPmHold<'_> {
     }
 }
 
+pub(crate) struct ClassicRenderTxMarks {
+    enqueued: [[(u64, u64); CLASSIC_RENDER_MAX_PAIRS]; 2],
+}
+
+impl ClassicRenderTxMarks {
+    pub(crate) const fn new() -> Self {
+        Self { enqueued: [[(0, 0); CLASSIC_RENDER_MAX_PAIRS]; 2] }
+    }
+
+    /// Admit a Classic render TX record for `(ch, pair_id)` only when it advances the channel's
+    /// monotonic submission sequence for `qinfo_va` (or opens a new queue). Returns `false` if a
+    /// newer or equal sequence was already enqueued by another queue sharing the same VM render
+    /// pipe, preventing an older `head` from being submitted out of order.
+    pub(crate) fn admit(
+        &mut self, ch: usize, pair_id: usize, qinfo_va: u64, seq: u64, new_queue: bool,
+    ) -> bool {
+        let Some(slot) = self.enqueued.get_mut(ch).and_then(|c| c.get_mut(pair_id)) else {
+            return true;
+        };
+        if !new_queue && slot.0 == qinfo_va && slot.1 >= seq {
+            return false;
+        }
+        *slot = (qinfo_va, seq);
+        true
+    }
+}
+
+impl Default for ClassicRenderTxMarks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 struct ClassicTxState {
     prod: [u32; 12],
     reserved: [u32; 12],
     devctl_prod: u32,
+    render_tx: ClassicRenderTxMarks,
+}
+
+#[inline(never)]
+fn alloc_classic_tx() -> Result<KBox<ClassicTxState>> {
+    KBox::init(
+        init!(ClassicTxState {
+            prod: [0; 12],
+            reserved: [0; 12],
+            devctl_prod: 1,
+            render_tx <- init!(ClassicRenderTxMarks {
+                enqueued <- pin_init::init_array_from_fn(|_| [(0u64, 0u64); CLASSIC_RENDER_MAX_PAIRS]),
+            }),
+        }),
+        GFP_KERNEL,
+    )
+    .map_err(Into::into)
 }
 
 struct SksmTxState {
@@ -4421,7 +4471,7 @@ pub(crate) struct Firmware {
     #[pin]
     sksm_tvb_queue: SpinLockIrq<KBox<TvbGrowQueue>>,
     #[pin]
-    classic_tx: Mutex<ClassicTxState>,
+    classic_tx: Mutex<KBox<ClassicTxState>>,
     classic_draws: AtomicU64,
     classic_computes: AtomicU64,
     classic_initbm_live: Arc<AtomicU32>,
@@ -4781,6 +4831,7 @@ impl Firmware {
             }),
             GFP_KERNEL,
         )?;
+        let classic_tx_init = alloc_classic_tx()?;
         let sksm_tx_init = KBox::init(
             init!(SksmTxState {
                 work_prod: [0; 12],
@@ -5019,9 +5070,7 @@ impl Firmware {
                     render_pool_start, render_pool_end,
                 )),
                 sksm_tvb_queue <- new_spinlock_irq!(sksm_tvb_queue_init),
-                classic_tx <- new_mutex!(ClassicTxState {
-                    prod: [0; 12], reserved: [0; 12], devctl_prod: 1,
-                }),
+                classic_tx <- new_mutex!(classic_tx_init),
                 classic_draws: AtomicU64::new(0), classic_computes: AtomicU64::new(0),
                 classic_initbm_live,
                 sksm_tx <- new_mutex!(sksm_tx_init),
@@ -8020,6 +8069,13 @@ impl Firmware {
     pub(crate) fn enqueue_classic_work(
         &self, room: &mut RingRoom<'_>, qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
     ) -> Result<u32> {
+        self.enqueue_classic_work_ordered(room, qinfo_va, head, event_slot, new_queue, None)
+    }
+
+    pub(crate) fn enqueue_classic_work_ordered(
+        &self, room: &mut RingRoom<'_>, qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
+        render_order: Option<(u32, u64)>,
+    ) -> Result<u32> {
         let ring_hdr: usize = if self.spec.has_classic_ring_header_tx() { 8 } else { 0 };
         let Some(_rtk) = self.acquire_rtk_pri() else { return Err(ENODEV); };
         let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
@@ -8027,6 +8083,11 @@ impl Firmware {
         self.classic_power_service(true);
         let mut tx = self.classic_tx.lock();
         let ch = room.take(&mut tx.reserved);
+        if let Some((pair_id, seq)) = render_order {
+            if !tx.render_tx.admit(ch, pair_id as usize, qinfo_va, seq, new_queue) {
+                return Ok(ch as u32);
+            }
+        }
         let st_off = 0x400 + ch * 0x40;
         let rg_off = 0x31000 + ch * 0x2000;
         let prod = tx.prod[ch] & 0xff;

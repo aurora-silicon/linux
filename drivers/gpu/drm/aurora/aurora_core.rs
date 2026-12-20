@@ -7988,6 +7988,7 @@ mod tests {
         holds_at_unlock: core::cell::Cell<Option<u32>>,
         tx_recs: core::cell::Cell<[Option<(u32, u64, u16, u8, bool)>; 8]>,
         tx_len: core::cell::Cell<usize>,
+        render_marks: core::cell::RefCell<fw::ClassicRenderTxMarks>,
     }
     impl FakeMailbox {
         fn new() -> Self { let s = Self::default(); s.hold_ok.set(true); s }
@@ -8036,9 +8037,17 @@ mod tests {
         }
         fn enqueue_classic(
             &self, room: &mut u32, qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
+            render_order: Option<(u32, u64)>,
         ) -> Result<u32> {
             if self.fail.get() { return Err(EIO); }
             let ch = *room;
+            if let Some((pair_id, seq)) = render_order {
+                if !self.render_marks.borrow_mut().admit(
+                    ch as usize, pair_id as usize, qinfo_va, seq, new_queue,
+                ) {
+                    return Ok(ch);
+                }
+            }
             let n = self.tx_len.get();
             let mut recs = self.tx_recs.get();
             if let Some(slot) = recs.get_mut(n) {
@@ -8502,14 +8511,17 @@ mod tests {
             CLASSIC_RENDER_COALESCE_MAX_RING_ENTRIES as CAP,
         };
         let rc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
-        let mk = |fs_h: u16, ta_h: u16, new_q: bool, ta_e: u32, fs_e: u32| ClassicRenderSubmit {
-            fs_qinfo_va: 0x1000, ta_qinfo_va: 0x2000, fs_head: fs_h, ta_head: ta_h,
-            fs_event_id: 0x71, ta_event_id: 0x70, new_queue: new_q,
-            ta_entries: ta_e, fs_entries: fs_e,
+        let mk = |fs_h: u16, ta_h: u16, new_q: bool, ta_e: u32, fs_e: u32, seq: u64| {
+            ClassicRenderSubmit {
+                fs_qinfo_va: 0x1000, ta_qinfo_va: 0x2000, fs_head: fs_h, ta_head: ta_h,
+                fs_event_id: 0x71, ta_event_id: 0x70, new_queue: new_q,
+                ta_entries: ta_e, fs_entries: fs_e, pair_id: 0, seq,
+            }
         };
 
         // Cold 14-pass chain: pass 0 emits immediately (new_queue=true); passes 1..13 fold
-        // into one FS + one TA TX SubmitRecord (4 TX records total instead of 28).
+        // into one FS + one TA TX SubmitRecord (4 TX records total instead of 28), with pass 13
+        // enqueueing TX records inside the render-pipe lock while still deferring the doorbells.
         let mb_cold = FakeMailbox::new();
         {
             let (mut db, g) = (queue::DoorbellBatch::new(&mb_cold), FakeQueueLock::lock(&mb_cold));
@@ -8519,9 +8531,12 @@ mod tests {
                 fs_h = (fs_h + 2) & 0xff;
                 let next = (pass + 1 < 14).then_some(&rc);
                 let d = defer(pass > 0, false, pass == 0, next, true);
-                db.publish_classic_render(mk(fs_h, ta_h, pass == 0, 2, 2), 1, 0, d, false);
+                let coalesce = d && next.is_some();
+                db.publish_classic_render(
+                    mk(fs_h, ta_h, pass == 0, 2, 2, (pass + 1) as u64), 1, 0, coalesce, d, false,
+                );
             }
-            eqs!(mb_cold.tx_len.get() => 2, mb_cold.rh() => (2, 1));
+            eqs!(mb_cold.tx_len.get() => 4, mb_cold.rh() => (2, 1));
             queue::unlock_then_ring(g, &mut db);
             eqs!(
                 mb_cold.tx_len.get() => 4,
@@ -8533,7 +8548,8 @@ mod tests {
             );
         }
 
-        // Warm 14-pass chain crossing 256-entry ring wraparound: 2 TX records total.
+        // Warm 14-pass chain crossing 256-entry ring wraparound: 2 TX records total, enqueued
+        // on the tail pass while both doorbells remain deferred until unlock.
         let mb_warm = FakeMailbox::new();
         {
             let (mut db, g) = (queue::DoorbellBatch::new(&mb_warm), FakeQueueLock::lock(&mb_warm));
@@ -8543,9 +8559,12 @@ mod tests {
                 fs_h = (fs_h + 2) & 0xff;
                 let next = (pass + 1 < 14).then_some(&rc);
                 let d = defer(true, false, false, next, true);
-                db.publish_classic_render(mk(fs_h, ta_h, false, 3, 2), 1, 0, d, false);
+                let coalesce = d && next.is_some();
+                db.publish_classic_render(
+                    mk(fs_h, ta_h, false, 3, 2, (pass + 1) as u64), 1, 0, coalesce, d, false,
+                );
             }
-            eqs!(mb_warm.tx_len.get() => 0, mb_warm.rh() => (0, 1));
+            eqs!(mb_warm.tx_len.get() => 2, mb_warm.rh() => (0, 1));
             queue::unlock_then_ring(g, &mut db);
             eqs!(
                 mb_warm.tx_len.get() => 2,
@@ -8556,12 +8575,65 @@ mod tests {
         }
 
         // Ring-entry cap (<= 240) and InitBM boundaries force a clean split.
-        let base = mk(10, 10, false, CAP - 2, 10);
+        let base = mk(10, 10, false, CAP - 2, 10, 1);
         checks!(
-            can_coalesce_classic_render(&base, &mk(12, 12, false, 2, 2), false),
-            !can_coalesce_classic_render(&base, &mk(12, 13, false, 3, 2), false),
-            !can_coalesce_classic_render(&base, &mk(12, 12, false, 2, 2), true),
-            !can_coalesce_classic_render(&base, &mk(12, 12, true, 2, 2), false)
+            can_coalesce_classic_render(&base, &mk(12, 12, false, 2, 2, 2), false),
+            !can_coalesce_classic_render(&base, &mk(12, 13, false, 3, 2, 2), false),
+            !can_coalesce_classic_render(&base, &mk(12, 12, false, 2, 2, 2), true),
+            !can_coalesce_classic_render(&base, &mk(12, 12, true, 2, 2, 2), false)
+        );
+
+        // Two queues sharing one Classic VM render pipe: single-command busy kicks enqueue TX
+        // records immediately inside `rp_guard` in strict head order while deferring doorbells;
+        // and if a multi-pass batch parks after pass 5854 while a peer queue flushes pass 5855,
+        // the superseded pass 5854 never emits a backwards TX SubmitRecord.
+        let mb_mq = FakeMailbox::new();
+        {
+            let mut db_a = queue::DoorbellBatch::new(&mb_mq);
+            let mut db_b = queue::DoorbellBatch::new(&mb_mq);
+            // Single-command busy kicks (`coalesce_tx = false, defer_doorbell = true`):
+            // TX records land immediately in monotonic order; doorbells defer past unlock.
+            db_a.publish_classic_render(mk(0xe0, 0xe2, false, 2, 2, 5853), 1, 0, false, true, false);
+            db_b.publish_classic_render(mk(0xe2, 0xe4, false, 2, 2, 5854), 1, 0, false, true, false);
+            eqs!(
+                mb_mq.tx_len.get() => 4,
+                mb_mq.rh() => (0, 2),
+                mb_mq.tx_rec(0) => Some((1, 0x1000, 0xe0, 0x71, false)),
+                mb_mq.tx_rec(1) => Some((0, 0x2000, 0xe2, 0x70, false)),
+                mb_mq.tx_rec(2) => Some((1, 0x1000, 0xe2, 0x71, false)),
+                mb_mq.tx_rec(3) => Some((0, 0x2000, 0xe4, 0x70, false))
+            );
+            db_b.flush();
+            db_a.flush();
+            eqs!(mb_mq.tx_len.get() => 4, mb_mq.rh() => (4, 0));
+
+            // Multi-pass batch race: Queue A coalesces pass 5855 (`coalesce_tx = true`), then
+            // Queue B submits and flushes pass 5856 before Queue A flushes pass 5855.
+            db_a.publish_classic_render(mk(0xe4, 0xe6, false, 2, 2, 5855), 1, 0, true, true, false);
+            db_b.publish_classic_render(mk(0xe6, 0xe8, false, 2, 2, 5856), 1, 0, false, false, false);
+            eqs!(
+                mb_mq.tx_len.get() => 6,
+                mb_mq.tx_rec(4) => Some((1, 0x1000, 0xe6, 0x71, false)),
+                mb_mq.tx_rec(5) => Some((0, 0x2000, 0xe8, 0x70, false))
+            );
+            db_a.flush();
+            // Stale pass 5855 must NOT append a backwards TX record, while doorbells still arm.
+            eqs!(mb_mq.tx_len.get() => 6, mb_mq.rh() => (8, 0));
+        }
+
+        // Direct ClassicRenderTxMarks checks: interleaved FS-ahead/TA-behind and new_queue reset.
+        let mut marks = fw::ClassicRenderTxMarks::new();
+        checks!(
+            marks.admit(1, 0, 0x1000, 1, true),
+            marks.admit(0, 0, 0x2000, 1, true),
+            marks.admit(1, 0, 0x1000, 5855, false),
+            !marks.admit(1, 0, 0x1000, 5854, false),
+            !marks.admit(1, 0, 0x1000, 5855, false),
+            marks.admit(0, 0, 0x2000, 5854, false),
+            marks.admit(0, 0, 0x2000, 5855, false),
+            !marks.admit(0, 0, 0x2000, 5854, false),
+            marks.admit(1, 0, 0x1000, 1, true),
+            marks.admit(0, 0, 0x2000, 1, true)
         );
 
         // comp_log exact comp_bar resolution, retired skip, and aged-out fallback.
