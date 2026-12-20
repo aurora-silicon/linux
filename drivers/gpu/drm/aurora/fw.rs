@@ -1305,18 +1305,26 @@ impl ClassicEngineTrack {
         })
     }
 
-    /// Whether a Classic compute claim of `vm_id` must yield to another VM's waiting queue:
-    /// - Yields to any other VM's waiter holding active woken grace (`gate.is_none()`) unless
+    /// Whether a Classic compute claim of `vm_id` must yield to a conflicting waiting queue:
+    /// - Yields to any conflicting waiter holding active woken grace (`gate.is_none()`) unless
     ///   `turn.queue` itself was just woken.
     /// - While contended (`is_contended(now)`), yields to any other VM's waiting queue with
     ///   equal or higher effective priority that is ahead of `turn.queue` (or any such waiter
     ///   when `turn.queue` is not yet in `waiting`), so a compute stream released from the
     ///   1-in-flight share cap cannot reclaim the engine ahead of a waiting peer VM for
     ///   `CLASSIC_AGE_TURNS` publications.
+    /// - When `is_long` is true on a chip that separates same-VM renders from long compute,
+    ///   also yields to any waiting or woken same-VM non-long queue (renders or short compute)
+    ///   with equal or higher effective priority ahead of `turn.queue`, preventing long compute
+    ///   from starving same-VM work after `long_compute_gap_ns` expires.
+    /// - While contended (`is_contended(now)`), short compute also yields to an earlier-queued
+    ///   or woken same-VM short compute waiter so queues sharing the 1-in-flight contended cap
+    ///   rotate fairly in arrival order instead of starving a render queue's follow-up compute.
     pub(crate) fn compute_yields_to_waiter(
         &self,
         turn: ClassicTurn,
         vm_id: u32,
+        is_long: bool,
         now: u64,
     ) -> bool {
         let me = self.waiting.iter().find(|w| w.queue == turn.queue);
@@ -1327,13 +1335,22 @@ impl ClassicEngineTrack {
         let my_eff = classic_effective_prio(turn.prio, my_waited);
         let contended = self.is_contended(now);
         self.waiting.iter().any(|w| {
-            if w.vm_id == vm_id {
+            if w.queue == turn.queue {
+                return false;
+            }
+            let same_vm_long_yield = is_long
+                && w.vm_id == vm_id
+                && !matches!(w.kind, ClassicWaitKind::LongCompute { .. });
+            let same_vm_contended_comp = contended
+                && w.vm_id == vm_id
+                && matches!(w.kind, ClassicWaitKind::Compute { .. });
+            if w.vm_id == vm_id && !same_vm_long_yield && !same_vm_contended_comp {
                 return false;
             }
             if w.gate.is_none() && now.saturating_sub(w.since) < CLASSIC_WAITER_GRACE_NS {
                 return true;
             }
-            if !contended {
+            if !contended && !same_vm_long_yield {
                 return false;
             }
             let w_eff =
@@ -1494,6 +1511,13 @@ impl ClassicEngineTrack {
                 {
                     return true;
                 }
+                if classic_compute_share_capped(
+                    self.is_contended(now),
+                    self.active_comps.iter().any(|(id, _)| *id == w.vm_id),
+                    self.pub_comps.contains(&w.vm_id),
+                ) {
+                    return true;
+                }
                 if rt {
                     self.active_comps.iter().any(|(id, _)| *id == w.vm_id)
                 } else {
@@ -1507,6 +1531,13 @@ impl ClassicEngineTrack {
                     || !self.active_renders.is_empty()
                     || !self.pub_renders.is_empty()
                 {
+                    return true;
+                }
+                if classic_compute_share_capped(
+                    self.is_contended(now),
+                    self.active_comps.iter().any(|(id, _)| *id == w.vm_id),
+                    self.pub_comps.contains(&w.vm_id),
+                ) {
                     return true;
                 }
                 if self.long_compute_gap_ns != 0
@@ -9570,11 +9601,11 @@ impl Firmware {
                 let own_pub = tr.pub_comps.contains(&vm_id);
                 let limit = if rt { 1 } else { usize::from(self.spec.vm_compute_pipes) };
                 if classic_compute_share_capped(tr.is_contended(now), own_comp.is_some(), own_pub) {
-                    let (own, n, delay) = tr.forget_waiter_batch(turn.queue, now, &mut wakes);
-                    own_gate = own;
+                    let gate = tr.register_waiter(turn, vm_id, kind, own_comp, now);
+                    let (n, delay) = tr.take_next_wakes(now, &mut wakes);
                     wake_n = n;
                     grace_delay = delay;
-                    Ok(ClassicBegin::Blocked(own_comp))
+                    Ok(ClassicBegin::Blocked(gate))
                 } else if let Some(blocker) = tr.compute_local_blocker(vm_id, pipe, rt, limit) {
                     let (own, n, delay) = tr.forget_waiter_batch(turn.queue, now, &mut wakes);
                     own_gate = own;
@@ -9582,7 +9613,7 @@ impl Firmware {
                     grace_delay = delay;
                     Ok(ClassicBegin::Blocked(blocker))
                 } else if tr.outranked(turn, vm_id)
-                    || tr.compute_yields_to_waiter(turn, vm_id, now)
+                    || tr.compute_yields_to_waiter(turn, vm_id, is_long, now)
                 {
                     let gate = tr.register_waiter(turn, vm_id, kind, None, now);
                     let (n, delay) = tr.take_next_wakes(now, &mut wakes);

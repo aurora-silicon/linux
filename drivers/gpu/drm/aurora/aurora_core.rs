@@ -13739,6 +13739,52 @@ mod tests {
         let woken_c = ok!(tr.take_next_wake(base + 5_000));
         assert_eq!(woken_c.raw(), gate_c.raw());
         woken_c.signal();
+        /* Same-VM LongCompute must yield to a waiting or woken same-VM Render even when
+         * uncontended by other VMs and after long_compute_gap_ns expires. */
+        let mut tr2 = ok!(fw::ClassicEngineTrack::new());
+        tr2.set_sep_long_for_test(true);
+        let q1_rend = fw::ClassicTurn { queue: 11, prio: 2 };
+        let q0_long = fw::ClassicTurn { queue: 10, prio: 2 };
+        let rend_k = fw::ClassicWaitKind::Render { mesh: false, initbm: false };
+        let _g_r = ok!(tr2.register_waiter(q1_rend, 10, rend_k, None, base));
+        checks!(
+            tr2.compute_yields_to_waiter(q0_long, 10, true, base + 1_000),
+            !tr2.compute_yields_to_waiter(q0_long, 10, false, base + 1_000),
+        );
+        let woken_r2 = ok!(tr2.take_next_wake(base + 2_000));
+        woken_r2.signal();
+        checks!(
+            tr2.compute_yields_to_waiter(q0_long, 10, true, base + 2_500),
+            !tr2.compute_yields_to_waiter(fw::ClassicTurn { queue: 12, prio: 2 }, 10, false, base + 2_500),
+        );
+
+        /* Under contention, a share-capped same-VM short compute waiter (such as a render
+         * queue's follow-up compute blit) keeps its waiter slot until the active compute retires,
+         * makes both LongCompute and peer same-VM short compute yield, and never yields to a
+         * waiting same-VM LongCompute. */
+        let mut tr3 = ok!(fw::ClassicEngineTrack::new());
+        tr3.set_sep_long_for_test(true);
+        tr3.note_contention(base);
+        let slot_long = stamp_slot!(95);
+        let (f_long, _) = ok!(slot_long.push(true));
+        ok!(tr3.note_compute_for_test(10, f_long, false));
+        let q1_blit = fw::ClassicTurn { queue: 11, prio: 2 };
+        let q2_short = fw::ClassicTurn { queue: 12, prio: 2 };
+        let comp_k = fw::ClassicWaitKind::Compute { rt: false };
+        let long_k = fw::ClassicWaitKind::LongCompute { rt: false };
+        let g_blit = ok!(tr3.register_waiter(q1_blit, 10, comp_k, None, base + 1_000));
+        let _g_long = ok!(tr3.register_waiter(q0_long, 10, long_k, None, base + 1_500));
+        checks!(tr3.take_next_wake(base + 2_000).is_none());
+        eqs!(slot_long.retire_hardirq(1, 1) => 1);
+        let woken_blit = ok!(tr3.take_next_wake(base + 3_000));
+        assert_eq!(woken_blit.raw(), g_blit.raw());
+        woken_blit.signal();
+        checks!(
+            tr3.compute_yields_to_waiter(q0_long, 10, true, base + 3_500),
+            tr3.compute_yields_to_waiter(q2_short, 10, false, base + 3_500),
+        );
+        let _ = tr3.forget_waiter(q1_blit.queue, base + 4_000);
+        checks!(!tr3.compute_yields_to_waiter(q2_short, 10, false, base + 4_500));
     }
 
     #[test]
@@ -13780,7 +13826,7 @@ mod tests {
 
         /* VM 1 compute re-enters right as its previous compute retires (before VM 2 wakes):
          * must yield immediately rather than reclaiming for CLASSIC_AGE_TURNS turns. */
-        assert!(tr.compute_yields_to_waiter(comp_turn, 1, t0 + 1_000));
+        assert!(tr.compute_yields_to_waiter(comp_turn, 1, false, t0 + 1_000));
         let gate_c = ok!(tr.register_waiter(comp_turn, 1, comp_kind, None, t0 + 1_000));
 
         /* take_next_wakes wakes VM 2 render first, keeping VM 1 compute parked. */
@@ -13795,7 +13841,7 @@ mod tests {
         assert!(!shim::fence_is_signaled(gate_c.raw()));
 
         /* While VM 2 holds woken grace, another fresh compute of VM 1 still yields. */
-        assert!(tr.compute_yields_to_waiter(fw::ClassicTurn { queue: 3, prio: 2 }, 1, t0 + 2_000));
+        assert!(tr.compute_yields_to_waiter(fw::ClassicTurn { queue: 3, prio: 2 }, 1, false, t0 + 2_000));
         /* Concurrent non-mesh render does not conflict with woken non-mesh render; compute does. */
         assert!(!tr.has_woken_conflict(4, rend_kind, t0 + 2_000));
         assert!(tr.has_woken_conflict(3, comp_kind, t0 + 2_000));
@@ -13809,7 +13855,7 @@ mod tests {
         }
         assert!(shim::fence_is_signaled(gate_c.raw()));
         let _gate_r2 = ok!(tr.register_waiter(rend_turn, 2, rend_kind, None, t0 + 3_500));
-        assert!(!tr.compute_yields_to_waiter(comp_turn, 1, t0 + 4_000));
+        assert!(!tr.compute_yields_to_waiter(comp_turn, 1, false, t0 + 4_000));
         /* Fresh non-waiter render respects VM 1's woken compute grace. */
         assert!(tr.has_woken_conflict(4, rend_kind, t0 + 4_000));
     }
