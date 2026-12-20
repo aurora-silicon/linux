@@ -53,6 +53,7 @@
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/thermal.h>
+#include <linux/timekeeping.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 #include <drm/drm_gem.h>
@@ -238,6 +239,7 @@ u64 aurora_shim_sys_ram_bytes(void);
 u64 aurora_shim_available_bytes(void);
 u64 aurora_shim_timer_freq(void);
 u64 aurora_shim_timer_counter(void);
+u64 aurora_shim_coarse_now_ns(void);
 int aurora_shim_of_read_u32_array(struct device *dev, const char *prop,
 				  u32 *out, size_t count);
 int aurora_shim_of_read_u32_array_exact(struct device *dev, const char *prop,
@@ -3010,6 +3012,11 @@ u64 aurora_shim_timer_counter(void)
 #else
 	return ktime_get_raw_ns();
 #endif
+}
+
+u64 aurora_shim_coarse_now_ns(void)
+{
+	return ktime_get_coarse_ns();
 }
 
 int aurora_shim_of_read_u32_array(struct device *dev, const char *prop,
