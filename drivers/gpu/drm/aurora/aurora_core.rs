@@ -13534,6 +13534,79 @@ mod tests {
     }
 
     #[test]
+    fn test_classic_share_budget_contention() {
+        let t0 = 1_000_000_000u64;
+        assert!(!fw::classic_share_contended(None, t0));
+        assert!(fw::classic_share_contended(Some(t0), t0));
+        assert!(fw::classic_share_contended(
+            Some(t0),
+            t0 + fw::CLASSIC_SHARE_WINDOW_NS - 1
+        ));
+        assert!(!fw::classic_share_contended(
+            Some(t0),
+            t0 + fw::CLASSIC_SHARE_WINDOW_NS
+        ));
+
+        /* Uncontended: stacking a second compute flight is permitted. */
+        assert!(!fw::classic_compute_share_capped(false, true, false));
+        assert!(!fw::classic_compute_share_capped(false, false, true));
+        assert!(!fw::classic_compute_share_capped(false, true, true));
+
+        /* Contended: 0 in-flight enters; >=1 active or publishing caps compute. */
+        assert!(!fw::classic_compute_share_capped(true, false, false));
+        assert!(fw::classic_compute_share_capped(true, true, false));
+        assert!(fw::classic_compute_share_capped(true, false, true));
+        assert!(fw::classic_compute_share_capped(true, true, true));
+
+        /* Equal-priority peer render waiter must not starve behind share-capped compute. */
+        use kernel::dma_fence::{Fence, RawDmaFence};
+        let mut tr = ok!(fw::ClassicEngineTrack::new());
+        let comp_turn = fw::ClassicTurn { queue: 1, prio: 2 };
+        let rend_turn = fw::ClassicTurn { queue: 2, prio: 2 };
+        let comp_kind = fw::ClassicWaitKind::Compute { rt: false };
+        let rend_kind = fw::ClassicWaitKind::Render { mesh: false, initbm: false };
+
+        /* VM 2 render waits behind VM 1 compute -> engine becomes contended. */
+        tr.note_contention(t0);
+        let gate_r = ok!(tr.register_waiter(rend_turn, 2, rend_kind, None, t0));
+
+        /* VM 1 compute re-enters right as its previous compute retires (before VM 2 wakes):
+         * must yield immediately rather than reclaiming for CLASSIC_AGE_TURNS turns. */
+        assert!(tr.compute_yields_to_waiter(comp_turn, 1, t0 + 1_000));
+        let gate_c = ok!(tr.register_waiter(comp_turn, 1, comp_kind, None, t0 + 1_000));
+
+        /* take_next_wakes wakes VM 2 render first, keeping VM 1 compute parked. */
+        let mut wakes: [Option<Fence>; 4] = [const { None }; 4];
+        let (n, delay) = tr.take_next_wakes(t0 + 1_000, &mut wakes);
+        assert_eq!(n, 1);
+        assert!(delay.is_some());
+        if let Some(f) = wakes[0].as_ref() {
+            f.signal();
+        }
+        assert!(shim::fence_is_signaled(gate_r.raw()));
+        assert!(!shim::fence_is_signaled(gate_c.raw()));
+
+        /* While VM 2 holds woken grace, another fresh compute of VM 1 still yields. */
+        assert!(tr.compute_yields_to_waiter(fw::ClassicTurn { queue: 3, prio: 2 }, 1, t0 + 2_000));
+        /* Concurrent non-mesh render does not conflict with woken non-mesh render; compute does. */
+        assert!(!tr.has_woken_conflict(4, rend_kind, t0 + 2_000));
+        assert!(tr.has_woken_conflict(3, comp_kind, t0 + 2_000));
+
+        /* VM 2 claims and retires -> wakes VM 1 compute; now VM 1 holds its own woken turn
+         * and must proceed even if VM 2 registers a new waiter behind it. */
+        let (_, n2, _) = tr.forget_waiter_batch(2, t0 + 3_000, &mut wakes);
+        assert_eq!(n2, 1);
+        if let Some(f) = wakes[0].as_ref() {
+            f.signal();
+        }
+        assert!(shim::fence_is_signaled(gate_c.raw()));
+        let _gate_r2 = ok!(tr.register_waiter(rend_turn, 2, rend_kind, None, t0 + 3_500));
+        assert!(!tr.compute_yields_to_waiter(comp_turn, 1, t0 + 4_000));
+        /* Fresh non-waiter render respects VM 1's woken compute grace. */
+        assert!(tr.has_woken_conflict(4, rend_kind, t0 + 4_000));
+    }
+
+    #[test]
     fn test_classic_multibank_fault_ambiguity() {
         let mk = |asid: u64| 1u64 | (asid << 17);
         assert_eq!(fw::select_unambiguous_fault(&[(0, 0), (0, 0)]), (0, 0, false));

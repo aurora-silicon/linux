@@ -4,7 +4,6 @@
 //! direct lockless doorbell submission, and hard-IRQ event retirement.
 
 use core::ffi::c_void;
-use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use kernel::bindings;
 use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence};
@@ -971,6 +970,7 @@ pub(crate) struct ClassicEngineTrack {
     waiting: KVec<ClassicWaiter>,
     initbm: Option<Fence>,
     drain_for: Option<ClassicDrain>,
+    contended_ns: Option<u64>,
     pub_turn: u64,
     next_waiter_seq: u64,
     gate_ctx: FenceContexts,
@@ -1004,6 +1004,29 @@ pub(crate) fn classic_effective_prio(prio: u8, waited_turns: u64) -> u8 {
 }
 
 pub(crate) const CLASSIC_WAITER_GRACE_NS: u64 = 20_000_000;
+
+/// Window during which the Classic engine stays contended after another VM waits behind published
+/// work (drm/asahi #5417 `SHARE_WINDOW_NS = 500 ms`, bridging compositor pauses).
+pub(crate) const CLASSIC_SHARE_WINDOW_NS: u64 = 500_000_000;
+
+/// Whether the Classic compute share budget is currently contended at `now`.
+pub(crate) const fn classic_share_contended(contended_ns: Option<u64>, now: u64) -> bool {
+    match contended_ns {
+        Some(at) => now.saturating_sub(at) < CLASSIC_SHARE_WINDOW_NS,
+        None => false,
+    }
+}
+
+/// Whether a Classic compute claim of `vm_id` must wait behind its own in-flight compute while
+/// the engine is contended (`contended == true`): caps to 1 in-flight compute so waiting VMs
+/// (e.g. a compositor) can enter between commands (drm/asahi #5417).
+pub(crate) const fn classic_compute_share_capped(
+    contended: bool,
+    own_active: bool,
+    own_publishing: bool,
+) -> bool {
+    contended && (own_active || own_publishing)
+}
 
 pub(crate) const fn classic_waiter_live(waits: Option<bool>, since: u64, now: u64) -> bool {
     match waits {
@@ -1100,6 +1123,7 @@ impl ClassicEngineTrack {
             waiting: KVec::with_capacity(QUEUES, GFP_KERNEL)?,
             initbm: None,
             drain_for: None,
+            contended_ns: None,
             pub_turn: 0,
             next_waiter_seq: 1,
             gate_ctx: FenceContexts::new(
@@ -1137,6 +1161,77 @@ impl ClassicEngineTrack {
         if !sleeping && !classic_waiter_live(d.waits.as_ref().map(|_| false), d.since, now) {
             self.drain_for = None;
         }
+    }
+
+    pub(crate) fn note_contention(&mut self, now: u64) {
+        self.contended_ns = Some(now);
+    }
+
+    pub(crate) fn is_contended(&self, now: u64) -> bool {
+        classic_share_contended(self.contended_ns, now)
+    }
+
+    /// Whether a fresh/unwoken arrival of `queue`/`kind` conflicts with another queue's active
+    /// woken grace window (`gate.is_none()` within `CLASSIC_WAITER_GRACE_NS`).
+    pub(crate) fn has_woken_conflict(
+        &self,
+        queue: u32,
+        kind: ClassicWaitKind,
+        now: u64,
+    ) -> bool {
+        if self
+            .waiting
+            .iter()
+            .any(|w| w.queue == queue && w.gate.is_none())
+        {
+            return false;
+        }
+        self.waiting.iter().any(|o| {
+            o.queue != queue
+                && o.gate.is_none()
+                && now.saturating_sub(o.since) < CLASSIC_WAITER_GRACE_NS
+                && !(o.kind.concurrent_render() && kind.concurrent_render())
+        })
+    }
+
+    /// Whether a Classic compute claim of `vm_id` must yield to another VM's waiting queue:
+    /// - Yields to any other VM's waiter holding active woken grace (`gate.is_none()`) unless
+    ///   `turn.queue` itself was just woken.
+    /// - While contended (`is_contended(now)`), yields to any other VM's waiting queue with
+    ///   equal or higher effective priority that is ahead of `turn.queue` (or any such waiter
+    ///   when `turn.queue` is not yet in `waiting`), so a compute stream released from the
+    ///   1-in-flight share cap cannot reclaim the engine ahead of a waiting peer VM for
+    ///   `CLASSIC_AGE_TURNS` publications.
+    pub(crate) fn compute_yields_to_waiter(
+        &self,
+        turn: ClassicTurn,
+        vm_id: u32,
+        now: u64,
+    ) -> bool {
+        let me = self.waiting.iter().find(|w| w.queue == turn.queue);
+        if me.is_some_and(|m| m.gate.is_none()) {
+            return false;
+        }
+        let my_waited = me.map_or(0, |m| self.pub_turn.saturating_sub(m.since_turn));
+        let my_eff = classic_effective_prio(turn.prio, my_waited);
+        let contended = self.is_contended(now);
+        self.waiting.iter().any(|w| {
+            if w.vm_id == vm_id {
+                return false;
+            }
+            if w.gate.is_none() && now.saturating_sub(w.since) < CLASSIC_WAITER_GRACE_NS {
+                return true;
+            }
+            if !contended {
+                return false;
+            }
+            let w_eff =
+                classic_effective_prio(w.prio, self.pub_turn.saturating_sub(w.since_turn));
+            if w_eff < my_eff {
+                return true;
+            }
+            w_eff == my_eff && me.is_none_or(|m| w.seq < m.seq)
+        })
     }
 
     pub(crate) fn drain_holder(&mut self, queue: u32, now: u64) -> bool {
@@ -9178,10 +9273,12 @@ impl Firmware {
                 other_vms_fences(&mut tr.active_comps, vm_id, &mut to_wait);
                 other_vms_fences(&mut tr.active_renders, vm_id, &mut to_wait);
                 if let Some(f) = to_wait {
+                    tr.note_contention(now);
                     Some(tr.register_waiter(turn, vm_id, kind, Some(f), now))
                 } else if tr.pub_comps.iter().any(|&id| id != vm_id)
                     || tr.pub_renders.iter().any(|&id| id != vm_id)
                 {
+                    tr.note_contention(now);
                     Some(tr.register_waiter(turn, vm_id, kind, None, now))
                 } else {
                     None
@@ -9191,16 +9288,36 @@ impl Firmware {
                 grace_delay = tr.next_grace_delay_ns(now);
                 Ok(ClassicBegin::Blocked(gate))
             } else {
+                /* While another VM recently contended for the engine, keep at most one compute
+                 * flight active per VM so waiting compositor frames enter between compute commands
+                 * (#5417). */
+                let own_comp = tr
+                    .active_comps
+                    .iter()
+                    .rev()
+                    .find(|(id, f)| *id == vm_id && !shim::fence_is_signaled(f.raw()))
+                    .map(|(_, f)| f.clone());
+                let own_pub = tr.pub_comps.contains(&vm_id);
                 let limit = if rt { 1 } else { usize::from(self.spec.vm_compute_pipes) };
-                if let Some(blocker) = tr.compute_local_blocker(vm_id, pipe, rt, limit) {
+                if classic_compute_share_capped(tr.is_contended(now), own_comp.is_some(), own_pub) {
+                    let (own, n, delay) = tr.forget_waiter_batch(turn.queue, now, &mut wakes);
+                    own_gate = own;
+                    wake_n = n;
+                    grace_delay = delay;
+                    Ok(ClassicBegin::Blocked(own_comp))
+                } else if let Some(blocker) = tr.compute_local_blocker(vm_id, pipe, rt, limit) {
                     let (own, n, delay) = tr.forget_waiter_batch(turn.queue, now, &mut wakes);
                     own_gate = own;
                     wake_n = n;
                     grace_delay = delay;
                     Ok(ClassicBegin::Blocked(blocker))
-                } else if tr.outranked(turn, vm_id) {
+                } else if tr.outranked(turn, vm_id)
+                    || tr.compute_yields_to_waiter(turn, vm_id, now)
+                {
                     let gate = tr.register_waiter(turn, vm_id, kind, None, now);
-                    grace_delay = tr.next_grace_delay_ns(now);
+                    let (n, delay) = tr.take_next_wakes(now, &mut wakes);
+                    wake_n = n;
+                    grace_delay = delay;
                     Ok(ClassicBegin::Blocked(gate))
                 } else {
                     own_gate = tr.remove_waiter(turn.queue);
@@ -9264,10 +9381,16 @@ impl Firmware {
                 } else {
                     let peer = tr.render_blockers(vm_id, mesh, &mut to_wait);
                     if let Some(f) = to_wait {
+                        tr.note_contention(now);
                         Some(tr.register_waiter(turn, vm_id, kind, Some(f), now))
                     } else if peer
-                        || (!tr.is_drain_owner(turn.queue) && tr.outranked(turn, vm_id))
+                        || (!tr.is_drain_owner(turn.queue)
+                            && (tr.outranked(turn, vm_id)
+                                || tr.has_woken_conflict(turn.queue, kind, now)))
                     {
+                        if peer {
+                            tr.note_contention(now);
+                        }
                         Some(tr.register_waiter(turn, vm_id, kind, None, now))
                     } else {
                         None
