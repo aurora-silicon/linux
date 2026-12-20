@@ -176,16 +176,43 @@ mem_type_to_migrate(struct xe_device *xe, u32 mem_type)
 	return tile->migrate;
 }
 
+static bool xe_vram_bar_is_nonposted(struct xe_device *xe)
+{
+	struct pci_dev *pdev = to_pci_dev(xe->drm.dev);
+
+	return IS_DGFX(xe) &&
+	       (pci_resource_flags(pdev, LMEM_BAR) & IORESOURCE_MEM_NONPOSTED);
+}
+
+static bool xe_bo_prefer_smem(struct xe_device *xe, const struct xe_bo *bo,
+			      u32 bo_flags, enum ttm_bo_type type)
+{
+	/*
+	 * Behind a non-posted LMEM BAR, userspace VRAM mappings use
+	 * Device-nGnRnE attributes and CPU faults migrate unpinned
+	 * SYSTEM-capable BOs to XE_PL_TT. Keeping XE_PL_TT as a fallback
+	 * placement causes xe_bo_validate() on the next GPU submission to
+	 * bounce the BO right back to VRAM on every pass. Prefer XE_PL_TT
+	 * for unpinned CPU-accessible or CPU-faulted user BOs while keeping
+	 * VRAM as a fallback so explicit migrations (e.g. display scanout
+	 * pin) still succeed.
+	 */
+	return type != ttm_bo_type_kernel &&
+	       (bo_flags & XE_BO_FLAG_SYSTEM) &&
+	       ((bo_flags & XE_BO_FLAG_NEEDS_CPU_ACCESS) || bo->prefer_smem) &&
+	       !(bo_flags & XE_BO_FLAG_PINNED) &&
+	       xe_vram_bar_is_nonposted(xe);
+}
+
 static void try_add_system(struct xe_device *xe, struct xe_bo *bo,
-			   u32 bo_flags, u32 *c)
+			   u32 bo_flags, bool fallback, u32 *c)
 {
 	if (bo_flags & XE_BO_FLAG_SYSTEM) {
 		xe_assert(xe, *c < ARRAY_SIZE(bo->placements));
 
 		bo->placements[*c] = (struct ttm_place) {
 			.mem_type = XE_PL_TT,
-			.flags = (bo_flags & XE_BO_FLAG_VRAM_MASK) ?
-			TTM_PL_FLAG_FALLBACK : 0,
+			.flags = fallback ? TTM_PL_FLAG_FALLBACK : 0,
 		};
 		*c += 1;
 	}
@@ -291,10 +318,22 @@ static void try_add_stolen(struct xe_device *xe, struct xe_bo *bo,
 static int __xe_bo_placement_for_flags(struct xe_device *xe, struct xe_bo *bo,
 				       u32 bo_flags, enum ttm_bo_type type)
 {
+	bool prefer_smem = xe_bo_prefer_smem(xe, bo, bo_flags, type);
 	u32 c = 0;
 
-	try_add_vram(xe, bo, bo_flags, type, &c);
-	try_add_system(xe, bo, bo_flags, &c);
+	if (prefer_smem) {
+		u32 vram_start;
+
+		try_add_system(xe, bo, bo_flags, false, &c);
+		vram_start = c;
+		try_add_vram(xe, bo, bo_flags, type, &c);
+		for (; vram_start < c; vram_start++)
+			bo->placements[vram_start].flags |= TTM_PL_FLAG_FALLBACK;
+	} else {
+		try_add_vram(xe, bo, bo_flags, type, &c);
+		try_add_system(xe, bo, bo_flags,
+			       !!(bo_flags & XE_BO_FLAG_VRAM_MASK), &c);
+	}
 	try_add_stolen(xe, bo, bo_flags, &c);
 
 	if (!c)
@@ -2088,8 +2127,18 @@ static int xe_bo_fault_migrate(struct xe_bo *bo, struct ttm_operation_ctx *ctx,
 		if (!err)
 			err = ttm_bo_populate(&bo->ttm, ctx);
 	} else if (should_migrate_to_smem(bo)) {
-		xe_assert(xe_bo_device(bo), bo->flags & XE_BO_FLAG_SYSTEM);
+		struct xe_device *xe = xe_bo_device(bo);
+
+		xe_assert(xe, bo->flags & XE_BO_FLAG_SYSTEM);
 		err = xe_bo_migrate(bo, XE_PL_TT, ctx, exec);
+		if (!err && xe_vram_bar_is_nonposted(xe) &&
+		    bo->ttm.type != ttm_bo_type_kernel &&
+		    !bo->prefer_smem &&
+		    !(bo->flags & XE_BO_FLAG_NEEDS_CPU_ACCESS)) {
+			bo->prefer_smem = true;
+			xe_bo_placement_for_flags(xe, bo, bo->flags,
+						  bo->ttm.type);
+		}
 	}
 
 	return err;
@@ -3914,7 +3963,8 @@ void xe_bo_unlock(struct xe_bo *bo)
  */
 bool xe_bo_can_migrate(struct xe_bo *bo, u32 mem_type)
 {
-	unsigned int cur_place;
+	struct xe_device *xe = xe_bo_device(bo);
+	u32 bo_flags, vram_flag;
 
 	if (bo->ttm.type == ttm_bo_type_kernel)
 		return true;
@@ -3922,10 +3972,26 @@ bool xe_bo_can_migrate(struct xe_bo *bo, u32 mem_type)
 	if (bo->ttm.type == ttm_bo_type_sg)
 		return false;
 
-	for (cur_place = 0; cur_place < bo->placement.num_placement;
-	     cur_place++) {
-		if (bo->placements[cur_place].mem_type == mem_type)
-			return true;
+	/*
+	 * Check the immutable region bits in bo->flags rather than scanning
+	 * bo->placements[], which xe_bo_fault_migrate() can reorder under the
+	 * BO reservation lock while lockless callers inspect migrate support.
+	 */
+	bo_flags = READ_ONCE(bo->flags);
+
+	if (mem_type == XE_PL_TT)
+		return bo_flags & XE_BO_FLAG_SYSTEM;
+
+	if (mem_type == XE_PL_STOLEN)
+		return bo_flags & XE_BO_FLAG_STOLEN;
+
+	if (mem_type_is_vram(mem_type)) {
+		for_each_set_bo_vram_flag(vram_flag, bo_flags) {
+			if (bo_vram_flags_to_vram_placement(xe, bo_flags,
+							    vram_flag,
+							    bo->ttm.type) == mem_type)
+				return true;
+		}
 	}
 
 	return false;

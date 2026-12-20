@@ -394,7 +394,10 @@ ASAHI_TESTS = {
     'xe-16k-nonposted-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
                                    'emit-pte-page-size', 'query-min-align-4k',
-                                   'drop-xe-nonposted-io', 'drop-xe-fault-migrate'), out()),
+                                   'drop-xe-nonposted-io', 'drop-xe-fault-migrate',
+                                   'drop-xe-prefer-smem', 'drop-xe-fault-rebalance',
+                                   'mutate-bo-flags-cpu-access',
+                                   'scan-placements-can-migrate'), out()),
     'xe-guc-resubmit-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-pending-ring-head',
                                    'skip-first-job-preamble',
