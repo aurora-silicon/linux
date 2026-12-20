@@ -102,7 +102,84 @@ static void inlinecrypt_conflicting_options_test(struct kunit *test)
 	}
 }
 
+static void inlinecrypt_numeric_options_test(struct kunit *test)
+{
+	struct inlinecrypt_ctx ctx = { .sector_size = SECTOR_SIZE };
+	struct dm_target ti = { .private = &ctx };
+	char *count[2] = { "4294967297", "keytype:raw" };
+	char *size[2] = { "1", "sector_size:4294967808" };
+	u64 v64 = 42;
+	u32 v32 = 42;
+
+	/* Truncation to 32 bits would turn these into 1 and 512. */
+	KUNIT_EXPECT_EQ(test, inlinecrypt_ctr_optional(&ti, ARRAY_SIZE(count), count),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, inlinecrypt_ctr_optional(&ti, ARRAY_SIZE(size), size),
+			-EINVAL);
+	count[0] = "+1";
+	KUNIT_EXPECT_EQ(test, inlinecrypt_ctr_optional(&ti, ARRAY_SIZE(count), count),
+			-EINVAL);
+	count[0] = "1x";
+	KUNIT_EXPECT_EQ(test, inlinecrypt_ctr_optional(&ti, ARRAY_SIZE(count), count),
+			-EINVAL);
+	size[1] = "sector_size:512x";
+	KUNIT_EXPECT_EQ(test, inlinecrypt_ctr_optional(&ti, ARRAY_SIZE(size), size),
+			-EINVAL);
+	size[1] = "sector_size:+512";
+	KUNIT_EXPECT_EQ(test, inlinecrypt_ctr_optional(&ti, ARRAY_SIZE(size), size),
+			-EINVAL);
+	size[0] = "0001";
+	size[1] = "sector_size:000512";
+	KUNIT_EXPECT_EQ(test, inlinecrypt_ctr_optional(&ti, ARRAY_SIZE(size), size), 0);
+	KUNIT_EXPECT_EQ(test, ctx.sector_size, SECTOR_SIZE);
+
+	KUNIT_EXPECT_EQ(test, inlinecrypt_parse_u64("18446744073709551615", &v64), 0);
+	KUNIT_EXPECT_EQ(test, v64, U64_MAX);
+	KUNIT_EXPECT_EQ(test, inlinecrypt_parse_u64("18446744073709551616", &v64),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, v64, U64_MAX);
+	KUNIT_EXPECT_EQ(test, inlinecrypt_parse_u64("0000", &v64), 0);
+	KUNIT_EXPECT_EQ(test, v64, 0);
+	KUNIT_EXPECT_EQ(test, inlinecrypt_parse_u64("7x", &v64), -EINVAL);
+	KUNIT_EXPECT_EQ(test, inlinecrypt_parse_u64("+0", &v64), -EINVAL);
+	KUNIT_EXPECT_EQ(test, inlinecrypt_parse_u64("-1", &v64), -EINVAL);
+	KUNIT_EXPECT_EQ(test, inlinecrypt_parse_u64("0\n", &v64), -EINVAL);
+	KUNIT_EXPECT_EQ(test, inlinecrypt_parse_u64("", &v64), -EINVAL);
+
+	KUNIT_EXPECT_EQ(test, inlinecrypt_parse_u32("4294967295", &v32), 0);
+	KUNIT_EXPECT_EQ(test, v32, U32_MAX);
+	KUNIT_EXPECT_EQ(test, inlinecrypt_parse_u32("4294967296", &v32), -EINVAL);
+	KUNIT_EXPECT_EQ(test, v32, U32_MAX);
+}
+
 #ifdef CONFIG_KEYS
+static void inlinecrypt_key_length_test(struct kunit *test)
+{
+	char overflow[] = ":4294967360:logon:test:key";
+	char int_overflow[] = ":2147483648:logon:test:key";
+	char signed_val[] = ":+64:logon:test:key";
+	char trailing[] = ":64x:logon:test:key";
+	char empty[] = "::logon:test:key";
+	char valid[] = ":064:logon:test:key";
+	char *ref = overflow;
+
+	KUNIT_EXPECT_EQ(test, get_key_size(&ref), -EINVAL);
+	KUNIT_EXPECT_STREQ(test, overflow, ":4294967360:logon:test:key");
+	ref = int_overflow;
+	KUNIT_EXPECT_EQ(test, get_key_size(&ref), -EINVAL);
+	KUNIT_EXPECT_STREQ(test, int_overflow, ":2147483648:logon:test:key");
+	ref = signed_val;
+	KUNIT_EXPECT_EQ(test, get_key_size(&ref), -EINVAL);
+	ref = trailing;
+	KUNIT_EXPECT_EQ(test, get_key_size(&ref), -EINVAL);
+	ref = empty;
+	KUNIT_EXPECT_EQ(test, get_key_size(&ref), -EINVAL);
+	ref = valid;
+	KUNIT_EXPECT_EQ(test, get_key_size(&ref), 64);
+	KUNIT_EXPECT_STREQ(test, ref, ":logon:test:key");
+	KUNIT_EXPECT_STREQ(test, valid, ":064:logon:test:key");
+}
+
 static void inlinecrypt_logon_lifetime_test(struct kunit *test)
 {
 	u8 payload[64], loaded[BLK_CRYPTO_MAX_ANY_KEY_SIZE] = {};
@@ -197,6 +274,14 @@ static void inlinecrypt_failed_load_test(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(hex, 0, sizeof(hex)), NULL);
 	KUNIT_EXPECT_NULL(test, ti.private);
 
+	memset(hex, 'a', sizeof(hex) - 1);
+	args[2] = "18446744073709551616";
+	KUNIT_EXPECT_EQ(test, inlinecrypt_ctr(&ti, ARRAY_SIZE(args), args), -EINVAL);
+	KUNIT_EXPECT_STREQ(test, ti.error, "Invalid iv_offset sector");
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(hex, 0, sizeof(hex)), NULL);
+	KUNIT_EXPECT_NULL(test, ti.private);
+	args[2] = "invalid";
+
 	args[1] = malformed;
 	KUNIT_EXPECT_EQ(test, inlinecrypt_ctr(&ti, ARRAY_SIZE(args), args), -EINVAL);
 	KUNIT_EXPECT_STREQ(test, ti.error, "Malformed key string");
@@ -229,7 +314,9 @@ static struct kunit_case inlinecrypt_test_cases[] = {
 	KUNIT_CASE(inlinecrypt_last_sector_test),
 	KUNIT_CASE(inlinecrypt_feature_count_test),
 	KUNIT_CASE(inlinecrypt_conflicting_options_test),
+	KUNIT_CASE(inlinecrypt_numeric_options_test),
 #ifdef CONFIG_KEYS
+	KUNIT_CASE(inlinecrypt_key_length_test),
 	KUNIT_CASE(inlinecrypt_logon_lifetime_test),
 #endif
 	KUNIT_CASE(inlinecrypt_logon_status_test),
