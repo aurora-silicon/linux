@@ -10,7 +10,7 @@ use crate::abi::{
     FwEventRecord, FwRegmapEntry, FwRingState, FwRoot, FwUatLevel, SksmWorkSlot,
 };
 use crate::chip::{
-    ChipSpec, ClassicLayout, OppTable, Topology, CHIP_F_DUAL_ASC, CHIP_F_IDLE_POWER_OFF, PAGE_MASK,
+    ChipSpec, ClassicLayout, OppTable, Topology, CHIP_F_DUAL_ASC, PAGE_MASK,
     PAGE_SHIFT, PAGE_SIZE,
 };
 use crate::uat::{
@@ -60,7 +60,7 @@ pub(crate) fn populate_mmio_regmap(
     let empty_rw_mask = profile.empty_rw_mask;
     let sgx_base_pa = if sgx_phys != 0 { sgx_phys } else { spec.default_sgx_phys };
 
-    let mut cursor_va = FW_MMIO_APERTURE_42BIT;
+    let mut cursor_va = spec.fw_mmio_aperture_va();
 
     for w in wins {
         let slot = w.slot as usize;
@@ -127,8 +127,8 @@ pub(crate) fn fill_fw_root(
     region_c_va: u64, status_a_va: u64, status_b_va: u64, extra0_va: u64, extra1_va: u64,
     role: u32,
 ) {
-    let l1_entries: u16 = crate::uat::L1_ENTRIES as u16;
-    let pa_mask: u64 = (1u64 << crate::uat::UAT_OAS_BITS) - (PAGE_SIZE as u64);
+    let l1_entries: u16 = spec.uat_l1_entries() as u16;
+    let pa_mask: u64 = spec.uat_pa_mask();
     let root = FwRoot {
         version: abi::root_version_word(spec, prof).to_le(),
         region_a_va: region_a_va.to_le(),
@@ -2144,7 +2144,7 @@ pub(crate) fn populate_classic_bundle(
     let ceiling = (opp.count.saturating_sub(1)).clamp(1, 10);
 
     let sgx_base_pa = if sgx_phys != 0 { sgx_phys } else { spec.default_sgx_phys };
-    let scratch_va = FW_SCRATCH_VA_42BIT;
+    let scratch_va = spec.fw_scratch_va();
     let scratch_ptr = if is_mc_hb { scratch_va + 0x12068 } else { scratch_va };
 
     if let Some(u) = uat {
@@ -2306,7 +2306,7 @@ pub(crate) fn populate_classic_bundle(
     for &(off, val) in GLOB_FIXED {
         put_u32(glob, c27_glob_off(off, is_g15, cl.globals_tail_shift), val);
     }
-    if spec.has_flag(CHIP_F_IDLE_POWER_OFF) {
+    if spec.idle_power_off() {
         put_u32(glob, c27_glob_off(0x09b8, is_g15, cl.globals_tail_shift), 40);
         put_u32(glob, c27_glob_off(0x09bc, is_g15, cl.globals_tail_shift), 2);
     }
