@@ -153,10 +153,15 @@ impl RenderLimits {
                     0
                 };
                 let as_build = if spec.gpu_gen >= 15 { AS_BUILD } else { 0 };
+                let visible = if spec.compute_visible_completion() {
+                    uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
+                } else {
+                    0
+                };
                 let scratch = if spec.is_tier3() { VERTEX_SCRATCH } else { 0 };
                 (
                     BASE_RENDER_FLAGS | mesh | clustering | scratch,
-                    as_build | NO_QUERY_ACCESS,
+                    as_build | NO_QUERY_ACCESS | visible,
                 )
             }
             crate::chip::CmdAbi::SksmHal300 | crate::chip::CmdAbi::SksmHal400 => {

@@ -2383,7 +2383,7 @@ mod tests {
             (0x6031, BASE_COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
             (0x6032, BASE_COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
             (0x6034, BASE_COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
-            (0x8132, COMMON, AS_BUILD | NO_QUERY), (0x8140, COMMON, AS_BUILD | NO_QUERY),
+            (0x8132, COMMON, AS_BUILD | NO_QUERY | VISIBLE), (0x8140, COMMON, AS_BUILD | NO_QUERY),
             (0x6050, COMMON | WRITES | WHOLE, MATRIX | VISIBLE | NO_QUERY | ring::COST_MASK),
         ] {
             let spec = ok!(chip::lookup_by_id(id));
