@@ -69,13 +69,15 @@ struct QosIds {
 }
 
 /// The SKSM QoS table (stock `fw::qos::Qos`, 0xe40 bytes) and its host accounting, and the QoS
-/// IDs. Commands complete from hard-IRQ retirement, so the table's lock is IRQ-safe.
+/// IDs. Commands complete from hard-IRQ retirement, so the table's lock is IRQ-safe. Both inner
+/// tables are heap-allocated in place so `SksmQos::new()` keeps `Firmware::boot` well under the
+/// 2 KiB ARM64 stack-frame budget.
 #[pin_data]
 pub(crate) struct SksmQos {
     #[pin]
-    state: SpinLockIrq<QosState>,
+    state: SpinLockIrq<KBox<QosState>>,
     #[pin]
-    ids: SpinLock<QosIds>,
+    ids: SpinLock<KBox<QosIds>>,
 }
 
 /// `counter` ticks of a `frequency` Hz timer, in firmware's 24 MHz domain (stock
@@ -90,27 +92,43 @@ pub(crate) fn firmware_time(counter: u64, frequency: u64) -> u64 {
 }
 
 impl SksmQos {
-    pub(crate) fn new() -> impl PinInit<Self, Error> {
-        try_pin_init!(Self {
-            state <- new_spinlock_irq!(QosState {
+    #[inline(never)]
+    fn alloc_state() -> Result<KBox<QosState>> {
+        KBox::init(
+            init!(QosState {
                 table: 0,
                 last_owner: None,
-                queue_submitted: [0; QUEUES],
-                owner_submitted: [0; QUEUES],
+                queue_submitted <- pin_init::init_array_from_fn(|_| 0),
+                owner_submitted <- pin_init::init_array_from_fn(|_| 0),
                 dm_submitted: [0; DATA_MASTERS],
                 intervals: 0,
-                in_flight: [0; QUEUES],
+                in_flight <- pin_init::init_array_from_fn(|_| 0),
                 dm_in_flight: [0; DATA_MASTERS],
-                owner_in_flight: [0; QUEUES],
+                owner_in_flight <- pin_init::init_array_from_fn(|_| 0),
                 released: 0,
             }),
-            /* IDs 0 and 1 are reserved (stock `QosIds::with_waiters`). */
-            ids <- new_spinlock!(QosIds {
+            GFP_KERNEL,
+        )
+    }
+
+    #[inline(never)]
+    fn alloc_ids() -> Result<KBox<QosIds>> {
+        /* IDs 0 and 1 are reserved (stock `QosIds::with_waiters`). */
+        KBox::init(
+            init!(QosIds {
                 used: 3,
-                returns: [0; QUEUES],
-                fences: [0; QUEUES],
+                returns <- pin_init::init_array_from_fn(|_| 0),
+                fences <- pin_init::init_array_from_fn(|_| 0),
                 clock: 0,
             }),
+            GFP_KERNEL,
+        )
+    }
+
+    pub(crate) fn new() -> impl PinInit<Self, Error> {
+        try_pin_init!(Self {
+            state <- new_spinlock_irq!(Self::alloc_state()?),
+            ids <- new_spinlock!(Self::alloc_ids()?),
         })
     }
 
@@ -254,7 +272,7 @@ impl SksmQos {
             st.released |= 1u128 << s;
             return;
         }
-        Self::clear_owner(&mut st, s);
+        Self::clear_owner(&mut **st, s);
     }
 
     fn clear_owner(st: &mut QosState, s: usize) {
@@ -297,7 +315,7 @@ impl SksmQos {
             st.owner_in_flight[s] = st.owner_in_flight[s].saturating_sub(1);
             if st.owner_in_flight[s] == 0 && st.released & (1u128 << s) != 0 {
                 st.released &= !(1u128 << s);
-                Self::clear_owner(&mut st, s);
+                Self::clear_owner(&mut **st, s);
             }
         }
         if cleared {
