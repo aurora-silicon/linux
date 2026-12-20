@@ -492,12 +492,12 @@ pub(crate) fn tier3_pick_comp_queue(
     }
     best
 }
-/// Render group / submission channels (group 0: TA=0, FS=1).
-const RENDER_GROUP: usize = 0;
-const TA_SUBMISSION_RING: usize = 0;
-const FS_SUBMISSION_RING: usize = 1;
-const TA_DOORBELL: u64 = V27_2_MSG_TX_DOORBELL;
-const FS_DOORBELL: u64 = V27_2_MSG_TX_DOORBELL | 1;
+/// Render group / submission channels (group 2, matching compute's normal priority).
+pub(crate) const RENDER_GROUP: usize = 2;
+pub(crate) const TA_SUBMISSION_RING: usize = 3 * RENDER_GROUP;
+pub(crate) const FS_SUBMISSION_RING: usize = 3 * RENDER_GROUP + 1;
+pub(crate) const TA_DOORBELL: u64 = V27_2_MSG_TX_DOORBELL | (4 * RENDER_GROUP) as u64;
+pub(crate) const FS_DOORBELL: u64 = V27_2_MSG_TX_DOORBELL | (4 * RENDER_GROUP + 1) as u64;
 /// Coalesced doorbell bits for Tier 3 async batching.
 pub(crate) const TIER3_DB_COMPUTE: u8 = 1 << 0;
 pub(crate) const TIER3_DB_FS: u8 = 1 << 1;

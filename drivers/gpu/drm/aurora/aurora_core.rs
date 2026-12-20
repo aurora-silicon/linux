@@ -13284,6 +13284,21 @@ mod tests {
     }
 
     #[test]
+    fn test_tier3_render_shares_compute_priority_group() {
+        /* Render (TA/FS) and compute must share normal priority group 2 so
+         * sustained render queues do not starve concurrent compute queues. */
+        eqs!(
+            v27_2_rt::RENDER_GROUP => 2,
+            v27_2_rt::TA_SUBMISSION_RING => 6,
+            v27_2_rt::FS_SUBMISSION_RING => 7,
+            v27_2_root::V27_2_CHAN_COMPUTE_PRIO2 => 8,
+            v27_2_rt::TA_DOORBELL => v27_2_root::V27_2_MSG_TX_DOORBELL | 8,
+            v27_2_rt::FS_DOORBELL => v27_2_root::V27_2_MSG_TX_DOORBELL | 9,
+            v27_2_root::V27_2_COMPUTE_KICK_PRIO2 => v27_2_root::V27_2_MSG_TX_DOORBELL | 10
+        );
+    }
+
+    #[test]
     fn test_tier3_fw_stamp_retires_when_user_stamp_lags() {
         use kernel::dma_fence::RawDmaFence;
         let slot = ok!(kernel::sync::Arc::pin_init(
