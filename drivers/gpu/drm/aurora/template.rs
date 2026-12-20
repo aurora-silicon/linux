@@ -852,22 +852,20 @@ impl ClassicComputeTemplate {
         let cmd_id = (u64::from(p.compute_index) << 32) | 1;
         let sampler_n1 = if p.sampler_count == 0 { 0 } else { p.sampler_count.saturating_add(1) };
         put64(w, cdm_off, p.cdm_base_va);
-        // Zero firmware-written scratch fields inside the already-dirty ranges.
-        put64(w, 0x76c, 0);
-        put64(w, 0x7dc, 0);
+        // Zero full firmware-writable spans inside the already-dirty ranges.
+        w[0x76c..0x798].fill(0);
+        w[0x7dc..0x7e8].fill(0);
         put64(w, 0x7ec, p.sampler_heap_va);
         put32(w, 0x7f4, p.sampler_count);
         put32(w, 0x7f8, sampler_n1);
         put64(w, 0x7a0, p.cdm_end_va.saturating_sub(4));
         put32(w, 0x810, p.stamp_val);
         put64(w, 0x820, cmd_id);
-        put64(w, 0x82c, 0);
+        w[0x82c..0x834].fill(0);
         put64(w, 0x834, p.its_fw_va);
         put64(w, 0x83c, p.its_fw_va + 8);
         put64(w, 0x88b, u64::from(p.binding_generation));
-        put64(w, 0x893, 0);
-        put64(w, 0x8a3, 0);
-        put64(w, 0x8b3, 0);
+        w[0x893..0x8c0].fill(0);
         put32(w, 0x900 + 0x038, p.compute_index);
         put32(w, 0x900 + 0x28c, p.stamp_val);
         put32(s, 0x038, p.compute_index);
@@ -909,7 +907,7 @@ impl ClassicComputeTemplate {
                 Self::patch_compute(w, s, cdm_off, p);
                 clean_w(cdm_off, 8);
                 clean_w(0x76c, 0x90);
-                clean_w(0x800, 0xbc);
+                clean_w(0x800, 0xc0);
                 clean_w(0x938, 4);
                 clean_w(0xb8c, 4);
                 clean_s(0x038, 4);
@@ -1152,14 +1150,14 @@ impl ClassicRenderTemplate {
         let ts_start: usize = if is_g15s { 0x1e4 } else { 0x1ec };
         let f: usize = if is_g15s { 0x280 } else { 0x288 };
 
-        put64(sc, 0x4c, 0);
-        put32(sc, 0x54, 0);
-        put64(sc, 0x100, 0);
-        put64(sc, 0x200, 0);
-        put32(sc, 0x340 + 0x14, target);
-        put32(sc, 0x340 + 0x24, target);
+        // Scrub full firmware-writable spans; `sc[0x300..0x340]` is already zero because
+        // `init_buffer` resets the slot to `State::Empty` and runs `encode_full`.
+        sc[0x048..0x300].fill(0);
+        cmd::encode_classic_barrier(
+            &mut sc[0x340..0x380], r.fw_stamp[0], target, r.event[0], target, false,
+        );
         put64(sc, 0x500, r.uma_submitted);
-        sc[0x600..0x630].fill(0);
+        sc[0x600..0x640].fill(0);
 
         put64(ta_w, 0x04, r.counter[0]);
         put64(ta_w, o.ta_vdm as usize, cmd::compact_va(pkt.vdm_ctrl_stream_base) & !3);
@@ -1167,18 +1165,15 @@ impl ClassicRenderTemplate {
             put64(ta_w, at as usize, uuid64);
         }
         put32(ta_w, 0x780, target);
-        put64(ta_w, 0x784, 0);
-        put64(ta_w, 0x83c, 0);
-        put64(ta_w, 0x85c, 0);
+        ta_w[0x784..0x7a8].fill(0);
+        ta_w[0x7b0..0x878].fill(0);
         put32(ta_w, 0x878 + 0x10, target);
         put32(ta_w, 0x878 + 0x20, r.uuid);
-        put64(ta_w, 0x8a8, 0);
-        put64(ta_w, 0x8c0, 0);
+        ta_w[0x8a8..0x8c8].fill(0);
         put64(ta_w, 0x8c8, prefs.scene + 0x600);
         put64(ta_w, 0x8d0, prefs.scene + 0x608);
         put64(ta_w, 0x917, u64::from(r.binding_generation));
-        put64(ta_w, 0x91f, 0);
-        put64(ta_w, 0x92f, 0);
+        ta_w[0x91f..0x940].fill(0);
 
         put32(ta_s, 0x07c, r.uuid);
         put64(ta_s, 0x190 + 0x28, r.counter[0]);
@@ -1200,19 +1195,15 @@ impl ClassicRenderTemplate {
         put64(fs_w, 0x7b0, pkt.isp_scissor_base);
         put64(fs_w, 0x7c0, pkt.isp_oclqry_base);
         put64(fs_w, 0xa28, (bgobjvals << 32) | u64::from(pkt.depth_clear_value));
-        put64(fs_w, 0xa58, 0);
-        put64(fs_w, 0xb70, 0);
-        put64(fs_w, 0xb84, 0);
-        put64(fs_w, 0xbb0, 0);
+        fs_w[0xa58..0xbc0].fill(0);
         put32(fs_w, 0xbc0 + 0x10, target);
         put32(fs_w, 0xbc0 + 0x20, r.uuid);
-        put64(fs_w, 0xbf0, 0);
-        put64(fs_w, 0xc08, 0);
+        fs_w[0xbf0..0xc10].fill(0);
         put64(fs_w, 0xc10, prefs.scene + 0x620);
         put64(fs_w, 0xc18, prefs.scene + 0x628);
         put64(fs_w, 0xc5f, u64::from(r.binding_generation));
-        put64(fs_w, 0xc67, 0);
-        put64(fs_w, 0xc77, 0);
+        fs_w[0xc67..0xc8b].fill(0);
+        fs_w[0xc8c..0xca0].fill(0);
 
         put32(fs_s, 0x0a0, r.uuid);
         put64(fs_s, 0x1b0 + 0x28, r.counter[1]);
@@ -1395,8 +1386,7 @@ impl ClassicRenderTemplate {
                 clean_ta_w(0x04, 8);
                 clean_ta_w(o.ta_vdm as usize, 8);
                 clean_ta_w(o.ta_uuid_min as usize, o.ta_uuid_len as usize);
-                clean_ta_w(0x780, 0x0c);
-                clean_ta_w(0x83c, 0xfc);
+                clean_ta_w(0x780, 0x1c0);
                 clean_ta_s(0x07c, 4);
                 clean_ta_s(0x1b8, 8);
                 clean_ta_s(0x210, 0xac);
@@ -1404,11 +1394,7 @@ impl ClassicRenderTemplate {
                 clean_fs_w(o.fs_dyn_min as usize, o.fs_dyn_len as usize);
                 clean_fs_w(o.fs_uuid_min as usize, o.fs_uuid_len as usize);
                 clean_fs_w(0x7a0, 0x28);
-                clean_fs_w(0xa28, 8);
-                clean_fs_w(0xa58, 8);
-                clean_fs_w(0xb70, 0x20);
-                clean_fs_w(0xbb0, 0x70);
-                clean_fs_w(0xc5f, 0x20);
+                clean_fs_w(0xa28, 0x278);
                 clean_fs_s(0x0a0, 4);
                 clean_fs_s(0x1d8, 8);
                 clean_fs_s(ts_start + 0x44, f + 0x18 - (ts_start + 0x44));
@@ -1811,6 +1797,270 @@ mod tests {
             let p3 = ComputeEncodeParams { context_id: 4, ..p2 };
             let path3 = tpl.encode(0, &mut *w, &mut *s, &p3, |_, _| {}, |_, _| {});
             assert_eq!(path3, Path::Full);
+        }
+        Ok(())
+    }
+
+    fn ranges_cover(ranges: &[(usize, usize)], start: usize, end: usize) -> bool {
+        (start..end).all(|off| ranges.iter().any(|&(a, len)| off >= a && off < a + len))
+    }
+
+    #[test]
+    fn classic_compute_template_scrubs_dirty_fw_spans() -> Result {
+        use crate::cmd::ComputeEncodeParams;
+        const DIRTY_SPANS: [(usize, usize); 4] = [
+            (0x76c, 0x798),
+            (0x7dc, 0x7e8),
+            (0x82c, 0x834),
+            (0x893, 0x8c0),
+        ];
+        for is_g15s in [false, true] {
+            let mut tpl = ClassicComputeTemplate::new()?;
+            let mut w = KVBox::new([0u8; CL_COMP_WORK_BYTES], GFP_KERNEL)?;
+            let mut s = KVBox::new([0u8; CL_COMP_SEQ_BYTES], GFP_KERNEL)?;
+            let mut ref_w = KVBox::new([0u8; CL_COMP_WORK_BYTES], GFP_KERNEL)?;
+            let mut ref_s = KVBox::new([0u8; CL_COMP_SEQ_BYTES], GFP_KERNEL)?;
+            let base = ComputeEncodeParams {
+                desc_low_va: 0x70_0800_0000,
+                desc_fw_va: 0xffff_fc20_0000_0000,
+                seq_fw_va: 0xffff_fc20_0000_2000,
+                qinfo_fw_va: 0xffff_fc20_0001_0000,
+                notifier_fw_va: 0xffff_fc20_0002_0000,
+                fw_stamp_va: 0xffff_fc20_0003_0000,
+                stats_fw_va: 0xffff_fc20_0004_0000,
+                descriptor_fw_va: 0xffff_fc20_0005_0000,
+                counter_fw_va: 0xffff_fc20_0006_0000,
+                its_fw_va: 0xffff_fc20_0007_0000,
+                aux_fw_va: 0xffff_fc20_0008_0000,
+                aux_gva: 0x70_0900_0000,
+                context_store_gva: 0x70_0a00_0000,
+                pool_state_gva: 0x70_0b00_0000,
+                page_list_gva: 0x70_0c00_0000,
+                cdm_base_va: 0x10_1000_0000,
+                cdm_end_va: 0x10_1000_1000,
+                sampler_heap_va: 0,
+                sampler_count: 0,
+                usc_exec_base: 0x10_2000_0000,
+                preempt_va: 0x70_0d00_0000,
+                stamp_va: 0xffff_fc20_0009_0000,
+                ts_start_va: 0,
+                ts_end_va: 0,
+                context_id: 3,
+                stamp_val: 0x100,
+                event_slot: 15,
+                uma_slot: 1,
+                compute_index: 1,
+                binding_generation: 7,
+                is_g15s,
+                classic: if is_g15s {
+                    Some(&crate::chip::CLASSIC_LAYOUT_G15S)
+                } else {
+                    Some(&crate::chip::CLASSIC_LAYOUT_G16G)
+                },
+                ray: crate::rt::ComputeRay::default(),
+            };
+            assert_eq!(tpl.encode(0, &mut *w, &mut *s, &base, |_, _| {}, |_, _| {}), Path::Full);
+            let p1 = ComputeEncodeParams { stamp_val: 0x200, compute_index: 2, ..base };
+            assert_eq!(tpl.encode(0, &mut *w, &mut *s, &p1, |_, _| {}, |_, _| {}), Path::Verified);
+
+            for &(a, b) in &DIRTY_SPANS {
+                w[a..b].fill(0xde);
+            }
+            let p2 = ComputeEncodeParams {
+                cdm_base_va: 0x10_1000_4000,
+                cdm_end_va: 0x10_1000_5800,
+                stamp_val: 0x300,
+                compute_index: 3,
+                binding_generation: 9,
+                ..base
+            };
+            let mut w_cleans = KVec::new();
+            let path = tpl.encode(
+                0, &mut *w, &mut *s, &p2,
+                |off, len| { let _ = w_cleans.push((off, len), GFP_KERNEL); },
+                |_, _| {},
+            );
+            assert_eq!(path, Path::Patched);
+            cmd::encode_classic_compute(&mut *ref_w, Some(&mut *ref_s), &p2);
+            assert_eq!(w.as_slice(), ref_w.as_slice());
+            assert_eq!(s.as_slice(), ref_s.as_slice());
+            for &(a, b) in &DIRTY_SPANS {
+                assert!(ranges_cover(&w_cleans, a, b));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn classic_render_template_scrubs_dirty_fw_spans() -> Result {
+        const SC_DIRTY: [(usize, usize); 3] = [(0x048, 0x300), (0x340, 0x380), (0x600, 0x640)];
+        const TA_DIRTY: [(usize, usize); 4] = [
+            (0x784, 0x7a8),
+            (0x7b0, 0x878),
+            (0x8a8, 0x8c8),
+            (0x91f, 0x940),
+        ];
+        const FS_DIRTY: [(usize, usize); 4] = [
+            (0xa58, 0xbc0),
+            (0xbf0, 0xc10),
+            (0xc67, 0xc8b),
+            (0xc8c, 0xca0),
+        ];
+        for is_g15s in [false, true] {
+            let mut tpl = ClassicRenderTemplate::new()?;
+            let mut sc = KVBox::new([0u8; CL_R_SCENE_BYTES], GFP_KERNEL)?;
+            let mut ta_w = KVBox::new([0u8; CL_R_TA_WORK_BYTES], GFP_KERNEL)?;
+            let mut ta_s = KVBox::new([0u8; CL_R_TA_SEQ_BYTES], GFP_KERNEL)?;
+            let mut fs_w = KVBox::new([0u8; CL_R_FS_WORK_BYTES], GFP_KERNEL)?;
+            let mut fs_s = KVBox::new([0u8; CL_R_FS_SEQ_BYTES], GFP_KERNEL)?;
+            let mut ref_sc = KVBox::new([0u8; CL_R_SCENE_BYTES], GFP_KERNEL)?;
+            let mut ref_ta_w = KVBox::new([0u8; CL_R_TA_WORK_BYTES], GFP_KERNEL)?;
+            let mut ref_ta_s = KVBox::new([0u8; CL_R_TA_SEQ_BYTES], GFP_KERNEL)?;
+            let mut ref_fs_w = KVBox::new([0u8; CL_R_FS_WORK_BYTES], GFP_KERNEL)?;
+            let mut ref_fs_s = KVBox::new([0u8; CL_R_FS_SEQ_BYTES], GFP_KERNEL)?;
+            let fs_uma_ptc = if is_g15s {
+                crate::chip::CLASSIC_LAYOUT_G15S.fs_uma_ptc
+            } else {
+                crate::chip::CLASSIC_LAYOUT_G16G.fs_uma_ptc
+            };
+            let r0 = cmd::ClassicRenderRefs {
+                ta_notifier: 0xffff_fc20_0010_0000,
+                fs_notifier: 0xffff_fc20_0011_0000,
+                qinfo: [0xffff_fc20_0012_0000, 0xffff_fc20_0013_0000],
+                user_stamp: [0xffff_fc20_0014_0000, 0xffff_fc20_0015_0000],
+                fw_stamp: [0xffff_fc20_0016_0000, 0xffff_fc20_0017_0000],
+                uma_mgr: 0xffff_fc20_0018_0000,
+                uma_aux: [0xffff_fc20_0019_0000, 0xffff_fc20_001a_0000],
+                uma_gpu: 0x70_0400_0000,
+                pb_mgr: 0xffff_fc20_001b_0000,
+                pb_init_blocks: 512,
+                parameter_id: 1,
+                activity: [0xffff_fc20_001c_0000, 0xffff_fc20_001d_0000],
+                counter: [2, 1],
+                uma_submitted: 2,
+                uuid: 100,
+                usc_base: 0x10_2000_0000,
+                event: [0x70, 0x71],
+                binding_generation: 3,
+            };
+            let prefs = cmd::ClassicPassRefs {
+                ta_work: 0xffff_fc20_0020_0000,
+                ta_work_gva: 0x70_0500_0000,
+                fs_work: 0xffff_fc20_0020_4000,
+                fs_work_gva: 0x70_0500_4000,
+                ta_seq: 0xffff_fc20_0020_2000,
+                fs_seq: 0xffff_fc20_0020_6000,
+                scene: 0xffff_fc20_0030_0000,
+                tpc_gva: 0x70_0600_0000,
+                tpc_fw: 0xffff_fc20_0040_0000,
+                tilemap_gva: 0x70_0700_0000,
+                heap_gva: 0x70_0800_0000,
+                scene_user_gva: 0x70_0900_0000,
+                scene_list_gva: 0x70_0a00_0000,
+                scratch_fw: 0xffff_fc20_0050_0000,
+                pre_gva: [0x70_0b00_0000, 0x70_0b01_0000, 0x70_0b02_0000],
+                aux_gva: 0x70_0c00_0000,
+            };
+            let pkt0 = uapi::drm_aurora_pkt_render {
+                vdm_ctrl_stream_base: 0x10_1100_0000,
+                isp_scissor_base: 0x10_1200_0000,
+                isp_dbias_base: 0x10_1300_0000,
+                isp_oclqry_base: 0x10_1400_0000,
+                depth_clear_value: 0x3f80_0000,
+                isp_bgobjvals: 0x3ff,
+                width_px: 1920,
+                height_px: 1080,
+                layers: 1,
+                samples: 1,
+                sample_size_bytes: 16,
+                utile_width_px: 32,
+                utile_height_px: 32,
+                ..uapi::drm_aurora_pkt_render::default()
+            };
+            let geo = cmd::ClassicGeometry::new(&pkt0, prefs.heap_gva, 1, 16);
+            let ray = [crate::rt::StageRay::default(); 2];
+            let atts: &[(u64, u64)] = &[(0x10_5000_0000, 0x10_5001_0000)];
+            assert_eq!(
+                tpl.encode(
+                    0, &mut *sc, &mut *ta_w, &mut *ta_s, &mut *fs_w, &mut *fs_s,
+                    is_g15s, fs_uma_ptc, &r0, &prefs, &pkt0, &geo, None, 5, 0x100, false, &ray,
+                    atts, |_, _| {}, |_, _| {}, |_, _| {}, |_, _| {},
+                ),
+                Path::Full
+            );
+            let r1 = cmd::ClassicRenderRefs {
+                counter: [4, 3],
+                uma_submitted: 4,
+                uuid: 101,
+                binding_generation: 4,
+                ..r0
+            };
+            assert_eq!(
+                tpl.encode(
+                    0, &mut *sc, &mut *ta_w, &mut *ta_s, &mut *fs_w, &mut *fs_s,
+                    is_g15s, fs_uma_ptc, &r1, &prefs, &pkt0, &geo, None, 5, 0x200, false, &ray,
+                    atts, |_, _| {}, |_, _| {}, |_, _| {}, |_, _| {},
+                ),
+                Path::Verified
+            );
+
+            for &(a, b) in &SC_DIRTY {
+                sc[a..b].fill(0xa5);
+            }
+            for &(a, b) in &TA_DIRTY {
+                ta_w[a..b].fill(0x5a);
+            }
+            for &(a, b) in &FS_DIRTY {
+                fs_w[a..b].fill(0x3c);
+            }
+            let r2 = cmd::ClassicRenderRefs {
+                counter: [6, 5],
+                uma_submitted: 6,
+                uuid: 102,
+                binding_generation: 5,
+                ..r0
+            };
+            let pkt2 = uapi::drm_aurora_pkt_render {
+                vdm_ctrl_stream_base: 0x10_1100_4000,
+                isp_scissor_base: 0x10_1200_2000,
+                isp_dbias_base: 0x10_1300_2000,
+                isp_oclqry_base: 0x10_1400_2000,
+                depth_clear_value: 0x3f00_0000,
+                isp_bgobjvals: 0x311,
+                ..pkt0
+            };
+            let mut ta_cleans = KVec::new();
+            let mut fs_cleans = KVec::new();
+            let p2 = tpl.encode(
+                0, &mut *sc, &mut *ta_w, &mut *ta_s, &mut *fs_w, &mut *fs_s,
+                is_g15s, fs_uma_ptc, &r2, &prefs, &pkt2, &geo, None, 5, 0x300, false, &ray, atts,
+                |off, len| { let _ = ta_cleans.push((off, len), GFP_KERNEL); },
+                |_, _| {},
+                |off, len| { let _ = fs_cleans.push((off, len), GFP_KERNEL); },
+                |_, _| {},
+            );
+            assert_eq!(p2, Path::Patched);
+            cmd::encode_classic_scene(&mut *ref_sc, &r2, &prefs, 5, 0x300, false);
+            cmd::encode_classic_ta_v26(
+                &mut *ref_ta_w, &mut *ref_ta_s, is_g15s, &r2, &prefs, &pkt2, &geo, None, 5, 0x300,
+                &ray[0],
+            );
+            cmd::encode_classic_fs_v26_for(
+                &mut *ref_fs_w, &mut *ref_fs_s, is_g15s, fs_uma_ptc, &r2, &prefs, &pkt2, &geo, 5,
+                0x300, &ray[1],
+            );
+            cmd::encode_classic_fs_attachments(&mut *ref_fs_s, is_g15s, atts);
+            assert_eq!(sc.as_slice(), ref_sc.as_slice());
+            assert_eq!(ta_w.as_slice(), ref_ta_w.as_slice());
+            assert_eq!(ta_s.as_slice(), ref_ta_s.as_slice());
+            assert_eq!(fs_w.as_slice(), ref_fs_w.as_slice());
+            assert_eq!(fs_s.as_slice(), ref_fs_s.as_slice());
+            for &(a, b) in &TA_DIRTY {
+                assert!(ranges_cover(&ta_cleans, a, b));
+            }
+            for &(a, b) in &FS_DIRTY {
+                assert!(ranges_cover(&fs_cleans, a, b));
+            }
         }
         Ok(())
     }
