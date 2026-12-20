@@ -72,17 +72,13 @@ static inline void chan_read_msg_index(struct apple_isp *isp,
 				       struct isp_channel *chan,
 				       struct isp_message *msg, u32 index)
 {
-	if (isp_is_p010(isp)) {
-		u64 *slot = chan_msg_virt(chan, index);
-		u64 arg0 = READ_ONCE(*slot);
+	u64 *slot = chan_msg_virt(chan, index);
+	u64 arg0 = READ_ONCE(*slot);
 
-		/* Acquire validity before consuming the firmware-owned payload. */
-		dma_rmb();
-		memcpy(msg, slot, sizeof(*msg));
-		msg->arg0 = arg0;
-	} else {
-		memcpy(msg, chan_msg_virt(chan, index), sizeof(*msg));
-	}
+	/* Acquire validity before consuming the firmware-owned payload. */
+	dma_rmb();
+	msg->arg0 = arg0;
+	memcpy(&msg->payload, slot + 1, sizeof(msg->payload));
 }
 
 static inline void chan_read_msg(struct apple_isp *isp,
@@ -102,7 +98,7 @@ static inline void chan_write_msg_index(struct apple_isp *isp,
 	/* Make sure we write arg0 last, since that indicates message validity. */
 
 	dma_wmb();
-	*p0 = msg->arg0;
+	WRITE_ONCE(*p0, msg->arg0);
 	dma_wmb();
 }
 
@@ -189,7 +185,6 @@ static inline bool chan_tx_done(struct apple_isp *isp, struct isp_channel *chan)
 	if (isp_is_p010(isp) && chan->deadline_active &&
 	    time_after_eq(jiffies, chan->deadline))
 		return false;
-	dma_rmb();
 
 	chan_read_msg(isp, chan, &chan->rsp);
 	if (isp_fw_iova(isp, chan->rsp.arg0) ==

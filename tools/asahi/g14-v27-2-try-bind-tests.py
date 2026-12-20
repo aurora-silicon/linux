@@ -5,7 +5,7 @@
 Extracts and compiles the production UAT binding, slot allocator, and G14 27.2
 runtime state-machine paths from:
   - drivers/gpu/drm/asahi/slotalloc.rs (`SlotAllocator::{get,get_inner,try_get,
-    get_inner_impl}`, `Drop for Guard`)
+    rollback_guard,get_inner_impl}`, `Drop for Guard`)
   - drivers/gpu/drm/asahi/mmu.rs (`Uat::{bind,try_bind,bind_inner}`,
     `Drop for VmBind`, `binding_wire_generation`, `application_ttb1`)
   - drivers/gpu/drm/asahi/g14_v27_2.rs (`COMMAND_TIMEOUT_MS`, `STOP_DRAIN_MS`,
@@ -84,6 +84,7 @@ def build_harness(mutation=None):
         extract_item(slot_src, '    pub(crate) fn get('),
         extract_item(slot_src, '    pub(crate) fn get_inner('),
         extract_item(slot_src, '    pub(crate) fn try_get('),
+        extract_item(slot_src, '    fn rollback_guard('),
         extract_item(slot_src, '    fn get_inner_impl('),
     ])
     slot_guard_drop = extract_item(slot_src, 'impl<T: SlotItem> Drop for Guard<T> {')

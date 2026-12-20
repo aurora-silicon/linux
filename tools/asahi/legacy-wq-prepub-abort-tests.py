@@ -7,9 +7,10 @@ paths from:
   - drivers/gpu/drm/asahi/event.rs (`EventValue`)
   - drivers/gpu/drm/asahi/workqueue.rs (`MAX_JOB_SLOTS`, `can_submit_inline`,
     `WorkQueueOrder`, plus exact `Job`/`JobSubmission`/`WorkQueue` transitions)
-  - drivers/gpu/drm/asahi/queue/mod.rs (`TvbShared`, `TvbJob`, `init_was_lost`,
-    `QueueJob::commit`, `record_barrier_wait`, `barrier_dependency_lost`,
-    `abort_subqueues`, and `QueueJob::run` pre-publication failure handling)
+  - drivers/gpu/drm/asahi/queue/mod.rs (`PublishFence`, `TvbShared`, `TvbJob`,
+    `init_was_lost`, `QueueJob::commit`, `QueueJob::uncommit`,
+    `barrier_dependency_lost`, `abort_subqueues`, `complete_publish_gates`,
+    `QueueJob::drop`, and `QueueJob::run` pre-publication failure handling)
   - drivers/gpu/drm/asahi/queue/render.rs (`scene.rebind() || init_slot` return)
 
 Verifies all scenarios for aurora-silicon/linux#2546 and kills each negative
@@ -75,12 +76,14 @@ def build_harness(mutation=None):
     wq_job_submit = extract_item(wq_src, "pub(crate) fn submit(&mut self) -> Result<JobSubmission::ver<'_>> {")
     wq_event_info = extract_item(wq_src, 'pub(crate) fn event_info(&self) -> Option<QueueEventInfo::ver> {')
     q_job_impl = extract_item(queue_src, 'impl QueueJob::ver {')
+    q_job_drop = extract_item(queue_src, 'impl Drop for QueueJob::ver {')
     q_run = extract_item(queue_src, 'fn run(job: &mut Self) -> Result<Option<dma_fence::Fence>> {')
     q_submit = extract_item(queue_src, "fn submit<'drm>(")
     q_commit = extract_item(q_job_impl, 'fn commit(&mut self) -> Result {')
+    q_uncommit = extract_item(q_job_impl, 'fn uncommit(&mut self) {')
     q_abort_subqueues = extract_item(q_job_impl, 'fn abort_subqueues(&mut self) {')
     q_barrier_lost = extract_item(q_job_impl, 'fn barrier_dependency_lost(&self) -> bool {')
-    q_record_wait = extract_item(q_job_impl, 'fn record_barrier_wait(&mut self, queue_idx: usize, event_seq: u64) {')
+    q_complete_gates = extract_item(q_job_impl, 'fn complete_publish_gates(&mut self) {')
     r_submit = extract_item(render_src, 'pub(super) fn submit_render(')
 
     # Extract compiled production items.
@@ -93,6 +96,13 @@ def build_harness(mutation=None):
     wq_can_inline = extract_item(wq_src, '\nfn can_submit_inline(').lstrip('\n')
     wq_order_struct = extract_item(wq_src, 'struct WorkQueueOrder {', attributes=True)
     wq_order_impl = extract_item(wq_src, 'impl WorkQueueOrder {')
+
+    submit_kind_count = extract_line(queue_src, 'const SUBMIT_KIND_COUNT:')
+    publish_frag_ctx = extract_line(queue_src, 'const PUBLISH_FRAG_CTX:')
+    publish_comp_ctx = extract_line(queue_src, 'const PUBLISH_COMP_CTX:')
+    fence_ctx_count = extract_line(queue_src, 'const FENCE_CTX_COUNT:')
+    publish_fence_struct = extract_item(queue_src, 'struct PublishFence {')
+    publish_fence_impl = extract_item(queue_src, 'impl PublishFence {')
 
     tvb_shared = extract_item(queue_src, 'struct TvbShared {')
     tvb_job = extract_item(queue_src, 'struct TvbJob {')
@@ -174,17 +184,90 @@ def build_harness(mutation=None):
         and re.search(r'take\s*\(\s*&mut\s+self\s*\.\s*tvb_init_pending', q_submit) is None
     )
 
+    q_index_zero = extract_item(q_submit, 'if *index == 0 {')
+    q_from_prev = extract_item(q_submit, 'if from_prev {')
     barriers_record_cross_ioctl_only = (
-        re.search(r'if\s+\*index\s*==\s*0\s*\{\s*job\s*\.\s*record_barrier_wait\s*\(', q_submit) is not None
-        and re.search(r'if\s+from_prev\s*\{\s*job\s*\.\s*record_barrier_wait\s*\(', q_submit) is not None
-        and len(re.findall(r'\brecord_barrier_wait\s*\(', q_submit)) == 2
+        re.search(
+            r'prev_frag\s*\.\s*event_seq\s*\(\s*\)\s*==\s*event\s*\.\s*event_seq'
+            r'[\s\S]*?job\s*\.\s*wait_frag_gate\s*=\s*Some\s*\(\s*prev_frag\s*\.\s*clone\s*\(\s*\)\s*\)\s*;'
+            r'[\s\S]*?job\s*\.\s*add_dependency\s*\(\s*Fence\s*::\s*from_fence\s*\(\s*prev_frag\s*\)\s*\)\s*\?',
+            q_index_zero,
+        )
+        is not None
+        and re.search(
+            r'prev_comp\s*\.\s*event_seq\s*\(\s*\)\s*==\s*event\s*\.\s*event_seq'
+            r'[\s\S]*?job\s*\.\s*wait_comp_gate\s*=\s*Some\s*\(\s*prev_comp\s*\.\s*clone\s*\(\s*\)\s*\)\s*;'
+            r'[\s\S]*?job\s*\.\s*add_dependency\s*\(\s*Fence\s*::\s*from_fence\s*\(\s*prev_comp\s*\)\s*\)\s*\?',
+            q_index_zero,
+        )
+        is not None
+        and re.search(
+            r'prev_frag\s*\.\s*event_seq\s*\(\s*\)\s*==\s*event\s*\.\s*event_seq'
+            r'[\s\S]*?job\s*\.\s*wait_frag_gate\s*=\s*Some\s*\(\s*prev_frag\s*\.\s*clone\s*\(\s*\)\s*\)\s*;'
+            r'[\s\S]*?job\s*\.\s*add_dependency\s*\(\s*Fence\s*::\s*from_fence\s*\(\s*prev_frag\s*\)\s*\)\s*\?',
+            q_from_prev,
+        )
+        is not None
+        and len(re.findall(r'\bjob\s*\.\s*wait_frag_gate\s*=', q_submit)) == 2
+        and len(re.findall(r'\bjob\s*\.\s*wait_comp_gate\s*=', q_submit)) == 1
+    )
+
+    m_submit_commit = re.search(r'\bjob\s*\.\s*commit\s*\(\s*\)\s*\?\s*;', q_submit)
+    m_pub_frag = re.search(r'PublishFence\s*::\s*new\s*\(\s*&self\s*\.\s*fence_ctx\s*,\s*true\s*\)', q_submit)
+    m_pub_comp = re.search(r'PublishFence\s*::\s*new\s*\(\s*&self\s*\.\s*fence_ctx\s*,\s*false\s*\)', q_submit)
+    m_job_tvb = re.search(r'\bjob\s*\.\s*tvb\s*=\s*tvb\s*\.\s*clone\s*\(\s*\)\s*;', q_submit)
+    m_submit_arm = re.search(r'\bjob\s*\.\s*arm\s*\(\s*\)\s*;', q_submit)
+    m_run_vtx = re.search(
+        r'\bvtx_sub\s*,\s*\|[^|]+\|\s*\{[\s\S]*?gpu\s*\.\s*run_job\s*\([^)]*\)[\s\S]*?\}',
+        q_run,
+    )
+    m_mark_frag = re.search(
+        r'job\s*\.\s*frag_gate\s*\.\s*as_ref\s*\(\s*\)\s*\{\s*gate\s*\.\s*mark_published\s*\(\s*\)\s*;',
+        q_run,
+    )
+    m_run_comp = re.search(
+        r'\bcomp_sub\s*,\s*\|[^|]+\|\s*\{[\s\S]*?gpu\s*\.\s*run_job\s*\([^)]*\)[\s\S]*?\}',
+        q_run,
+    )
+    m_mark_comp = re.search(
+        r'job\s*\.\s*comp_gate\s*\.\s*as_ref\s*\(\s*\)\s*\{\s*gate\s*\.\s*mark_published\s*\(\s*\)\s*;',
+        q_run,
+    )
+    m_published = re.search(r'\bpublished\s*=\s*true\s*;', q_run)
+    m_drop_abort = re.search(r'\bself\s*\.\s*abort_subqueues\s*\(\s*\)\s*;', q_job_drop)
+    m_drop_tvb = re.search(r'\btvb\s*\.\s*note_run_failed\s*\(\s*\)\s*;', q_job_drop)
+    m_drop_gates = re.search(r'\bself\s*\.\s*complete_publish_gates\s*\(\s*\)\s*;', q_job_drop)
+    publish_gates_lifecycle_sound = (
+        m_submit_commit is not None
+        and m_pub_frag is not None
+        and m_pub_comp is not None
+        and m_job_tvb is not None
+        and m_submit_arm is not None
+        and m_submit_commit.end() < m_pub_frag.start() < m_pub_comp.start() < m_job_tvb.start() < m_submit_arm.start()
+        and len(re.findall(r'\bjob\s*\.\s*tvb\s*=', q_submit)) == 1
+        and len(re.findall(r'\bjob\s*\.\s*uncommit\s*\(\s*\)\s*;', q_submit)) == 2
+        and re.search(r'self\s*\.\s*last_frag_gate\s*=\s*Some\s*\(\s*gate\s*\)\s*;', q_submit) is not None
+        and re.search(r'self\s*\.\s*last_comp_gate\s*=\s*Some\s*\(\s*gate\s*\)\s*;', q_submit) is not None
+        and m_published is not None
+        and m_run_vtx is not None
+        and m_mark_frag is not None
+        and m_run_comp is not None
+        and m_mark_comp is not None
+        and m_published.end() < m_run_vtx.start() < m_mark_frag.start() < m_run_comp.start() < m_mark_comp.start()
+        and re.search(r'run_job\s*\([^)]*\)[^\n]*\?', q_run[m_published.end():]) is None
+        and len(re.findall(r'\bjob\s*\.\s*complete_publish_gates\s*\(\s*\)\s*;', q_run)) >= 4
+        and m_drop_abort is not None
+        and m_drop_tvb is not None
+        and m_drop_gates is not None
+        and m_drop_abort.end() < m_drop_gates.start()
     )
 
     # Host-compiled production method adaptations.
     host_q_commit = q_commit.replace('mod_dev_dbg!(self.dev, "QueueJob {}: Committing\\n", self.id);', '')
-    host_q_record_wait = q_record_wait
+    host_q_uncommit = q_uncommit
     host_q_barrier_lost = q_barrier_lost
     host_q_abort_subqueues = q_abort_subqueues
+    host_q_complete_gates = q_complete_gates
 
     # Apply targeted negative-control mutations directly to the extracted production code.
     mut_old_job_drop = False
@@ -235,6 +318,26 @@ def build_harness(mutation=None):
         mut_late_rebind_latch = True
     elif mutation == 'record-intra-ioctl-barrier':
         mut_record_intra_ioctl_barrier = True
+    elif mutation == 'highwater-barrier-mask':
+        old = '|gate| !gate.is_published()'
+        assert host_q_barrier_lost.count(old) == 2, 'barrier_dependency_lost gate checks changed'
+        host_q_barrier_lost = host_q_barrier_lost.replace(
+            old,
+            '|gate| self.sj_frag.as_ref().is_some_and(|sj| sj.wq.inner.lock().unwrap().order.published_event_seq < gate.event_seq())',
+            1,
+        ).replace(
+            old,
+            '|gate| self.sj_comp.as_ref().is_some_and(|sj| sj.wq.inner.lock().unwrap().order.published_event_seq < gate.event_seq())',
+            1,
+        )
+    elif mutation == 'nonmonotonic-lost-init':
+        old = 'self.shared.lost_init.fetch_max(self.seq, Ordering::AcqRel);'
+        assert old in tvb_job_impl, 'TvbJob::note_run_failed body changed'
+        tvb_job_impl = tvb_job_impl.replace(
+            old,
+            'self.shared.lost_init.store(self.seq, Ordering::Release);',
+            1,
+        )
 
     return f'''
 #![allow(warnings)]
@@ -268,6 +371,75 @@ impl EventValue {{
 {wq_can_inline}
 {wq_order_struct}
 {wq_order_impl}
+
+{submit_kind_count}
+{publish_frag_ctx}
+{publish_comp_ctx}
+{fence_ctx_count}
+
+struct UserFenceInner<T> {{
+    ctx: u32,
+    seqno: u64,
+    signalled: AtomicBool,
+    data: T,
+}}
+
+struct UserFence<T>(Arc<UserFenceInner<T>>);
+
+impl<T> Clone for UserFence<T> {{
+    fn clone(&self) -> Self {{
+        Self(self.0.clone())
+    }}
+}}
+
+impl<T> core::ops::Deref for UserFence<T> {{
+    type Target = T;
+    fn deref(&self) -> &T {{
+        &self.0.data
+    }}
+}}
+
+impl<T> UserFence<T> {{
+    fn signal(&self) {{
+        self.0.signalled.store(true, Ordering::Release);
+    }}
+
+    fn is_signalled(&self) -> bool {{
+        self.0.signalled.load(Ordering::Acquire)
+    }}
+}}
+
+struct FenceContexts {{
+    next_seqno: Mutex<[u64; FENCE_CTX_COUNT as usize]>,
+    fail_next_new_fence: Mutex<Option<Error>>,
+}}
+
+impl FenceContexts {{
+    fn new() -> Self {{
+        Self {{
+            next_seqno: Mutex::new([0; FENCE_CTX_COUNT as usize]),
+            fail_next_new_fence: Mutex::new(None),
+        }}
+    }}
+
+    fn new_fence<T>(&self, ctx: u32, data: T) -> Result<UserFence<T>> {{
+        if let Some(err) = self.fail_next_new_fence.lock().unwrap().take() {{
+            return Err(err);
+        }}
+        let mut seqnos = self.next_seqno.lock().unwrap();
+        seqnos[ctx as usize] += 1;
+        let seqno = seqnos[ctx as usize];
+        Ok(UserFence(Arc::new(UserFenceInner {{
+            ctx,
+            seqno,
+            signalled: AtomicBool::new(false),
+            data,
+        }})))
+    }}
+}}
+
+{publish_fence_struct}
+{publish_fence_impl}
 
 {tvb_shared}
 {tvb_job}
@@ -391,10 +563,6 @@ impl MockWorkQueue {{
             cmd_seq: inner.order.commit_seq,
             event_seq,
         }})
-    }}
-
-    fn has_published(&self, event_seq: u64) -> bool {{
-        self.inner.lock().unwrap().order.has_published(event_seq)
     }}
 
     fn new_job(self: &Arc<Self>) -> MockJob {{
@@ -723,17 +891,21 @@ struct QueueJob {{
     sj_comp: Option<SubQueueJob>,
     inline_result: i32,
     tvb: Option<Arc<TvbJob>>,
-    wait_frag_seq: Option<u64>,
-    wait_comp_seq: Option<u64>,
+    frag_gate: Option<UserFence<PublishFence>>,
+    comp_gate: Option<UserFence<PublishFence>>,
+    wait_frag_gate: Option<UserFence<PublishFence>>,
+    wait_comp_gate: Option<UserFence<PublishFence>>,
+    gate_deps: Vec<UserFence<PublishFence>>,
     fail_start_op: Option<Error>,
     scenes: Vec<MockScene>,
 }}
 
 impl QueueJob {{
     {host_q_commit}
-    {host_q_record_wait}
+    {host_q_uncommit}
     {host_q_barrier_lost}
     {host_q_abort_subqueues}
+    {host_q_complete_gates}
 
     fn can_submit_inline(&self) -> bool {{
         self.sj_vtx.as_ref().map_or(true, |j| j.can_submit_inline())
@@ -745,8 +917,18 @@ impl QueueJob {{
         if self.inline_result != 0 {{
             return if self.inline_result == 1 {{ Ok(()) }} else {{ Err(Error(self.inline_result)) }};
         }}
+        for dep in &self.gate_deps {{
+            assert!(
+                dep.is_signalled(),
+                "QueueJob {{}} ran before PublishFence dependency (ctx={{}}, seqno={{}}) signalled",
+                self.id,
+                dep.0.ctx,
+                dep.0.seqno
+            );
+        }}
         if self.tvb.as_ref().is_some_and(|tvb| tvb.init_lost()) {{
             self.abort_subqueues();
+            self.complete_publish_gates();
             return Err(ECANCELED);
         }}
         if self.barrier_dependency_lost() {{
@@ -754,6 +936,7 @@ impl QueueJob {{
             if let Some(tvb) = self.tvb.as_ref() {{
                 tvb.note_run_failed();
             }}
+            self.complete_publish_gates();
             return Err(ECANCELED);
         }}
 
@@ -792,7 +975,13 @@ impl QueueJob {{
                 }}
                 frag_sub.map(MockJobSubmission::run);
                 vtx_sub.map(MockJobSubmission::run);
+                if let Some(gate) = self.frag_gate.as_ref() {{
+                    gate.mark_published();
+                }}
                 comp_sub.map(MockJobSubmission::run);
+                if let Some(gate) = self.comp_gate.as_ref() {{
+                    gate.mark_published();
+                }}
                 drop(comp_job);
                 drop(vtx_job);
                 drop(frag_job);
@@ -811,7 +1000,13 @@ impl QueueJob {{
                 }}
                 frag_sub.map(MockJobSubmission::run);
                 vtx_sub.map(MockJobSubmission::run);
+                if let Some(gate) = self.frag_gate.as_ref() {{
+                    gate.mark_published();
+                }}
                 comp_sub.map(MockJobSubmission::run);
+                if let Some(gate) = self.comp_gate.as_ref() {{
+                    gate.mark_published();
+                }}
                 drop(comp_job);
                 drop(vtx_job);
                 drop(frag_job);
@@ -825,7 +1020,18 @@ impl QueueJob {{
                 tvb.note_run_failed();
             }}
         }}
+        self.complete_publish_gates();
         ret
+    }}
+}}
+
+impl Drop for QueueJob {{
+    fn drop(&mut self) {{
+        self.abort_subqueues();
+        if let Some(tvb) = self.tvb.as_ref() {{
+            tvb.note_run_failed();
+        }}
+        self.complete_publish_gates();
     }}
 }}
 
@@ -948,6 +1154,9 @@ struct MockQueue {{
     q_frag: Arc<MockWorkQueue>,
     q_comp: Arc<MockWorkQueue>,
     buf: MockBuffer,
+    fence_ctx: FenceContexts,
+    last_frag_gate: Option<UserFence<PublishFence>>,
+    last_comp_gate: Option<UserFence<PublishFence>>,
     tvb_shared: Arc<TvbShared>,
     tvb_seq: u64,
     tvb_init_seq: u64,
@@ -964,6 +1173,9 @@ impl MockQueue {{
             q_comp: MockWorkQueue::new("comp", pool.clone()),
             buf: MockBuffer::new(),
             pool,
+            fence_ctx: FenceContexts::new(),
+            last_frag_gate: None,
+            last_comp_gate: None,
             tvb_shared: Arc::new(TvbShared {{ lost_init: AtomicU64::new(0) }}),
             tvb_seq: 0,
             tvb_init_seq: 0,
@@ -974,6 +1186,86 @@ impl MockQueue {{
 
     fn sim(&self) -> FirmwareSim {{
         FirmwareSim::new(self.pool.clone(), self.q_vtx.clone(), self.q_frag.clone(), self.q_comp.clone())
+    }}
+
+    fn new_empty_job(&mut self, nr_render: usize, nr_compute: usize) -> QueueJob {{
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut gate_deps = Vec::new();
+        if nr_render > 0 {{
+            if let Some(prev_frag) = self.last_frag_gate.as_ref() {{
+                if !prev_frag.is_signalled() {{
+                    gate_deps.push(prev_frag.clone());
+                }}
+            }}
+        }}
+        if nr_compute > 0 {{
+            if let Some(prev_comp) = self.last_comp_gate.as_ref() {{
+                if !prev_comp.is_signalled() {{
+                    gate_deps.push(prev_comp.clone());
+                }}
+            }}
+        }}
+        QueueJob {{
+            id,
+            sj_vtx: Some(SubQueueJob::new(self.q_vtx.clone())),
+            sj_frag: Some(SubQueueJob::new(self.q_frag.clone())),
+            sj_comp: Some(SubQueueJob::new(self.q_comp.clone())),
+            inline_result: 0,
+            tvb: None,
+            frag_gate: None,
+            comp_gate: None,
+            wait_frag_gate: None,
+            wait_comp_gate: None,
+            gate_deps,
+            fail_start_op: None,
+            scenes: Vec::new(),
+        }}
+    }}
+
+    fn attach_barrier_gate(
+        &self,
+        job: &mut QueueJob,
+        queue_idx: usize,
+        event_seq: u64,
+        from_prev: bool,
+    ) {{
+        if from_prev {{
+            match queue_idx {{
+                SQ_RENDER => {{
+                    if let Some(prev_frag) = self.last_frag_gate.as_ref() {{
+                        if prev_frag.event_seq() == event_seq {{
+                            job.wait_frag_gate = Some(prev_frag.clone());
+                            if !prev_frag.is_signalled() {{
+                                job.gate_deps.push(prev_frag.clone());
+                            }}
+                        }}
+                    }}
+                }}
+                SQ_COMPUTE => {{
+                    if let Some(prev_comp) = self.last_comp_gate.as_ref() {{
+                        if prev_comp.event_seq() == event_seq {{
+                            job.wait_comp_gate = Some(prev_comp.clone());
+                            if !prev_comp.is_signalled() {{
+                                job.gate_deps.push(prev_comp.clone());
+                            }}
+                        }}
+                    }}
+                }}
+                _ => {{}}
+            }}
+        }} else if {str(mut_record_intra_ioctl_barrier).lower()} {{
+            // Mutant: erroneously records an intra-ioctl (index > 0) barrier as a
+            // cross-ioctl PublishFence wait pointing at an unpublished gate for
+            // this submission's own event_seq.
+            let gate = PublishFence::new(&self.fence_ctx, queue_idx == SQ_RENDER).unwrap();
+            gate.set_event_seq(event_seq);
+            match queue_idx {{
+                SQ_RENDER => job.wait_frag_gate = Some(gate),
+                SQ_COMPUTE => job.wait_comp_gate = Some(gate),
+                _ => {{}}
+            }}
+        }}
     }}
 
     fn submit_render_step(
@@ -1017,6 +1309,7 @@ impl MockQueue {{
 
     fn submit_ioctl(&mut self, cmds: &[IoctlCmd]) -> Result<QueueJob> {{
         let nr_render = cmds.iter().filter(|c| matches!(c, IoctlCmd::Render {{ .. }})).count();
+        let nr_compute = cmds.iter().filter(|c| matches!(c, IoctlCmd::Compute {{ .. }})).count();
         if nr_render > 0
             && init_was_lost(self.tvb_shared.lost_init.load(Ordering::Acquire), self.tvb_init_seq)
         {{
@@ -1025,21 +1318,7 @@ impl MockQueue {{
 
         let mut events_render = vec![self.q_frag.event_info()];
         let mut events_comp = vec![self.q_comp.event_info()];
-        let id = self.next_id;
-        self.next_id += 1;
-
-        let mut job = QueueJob {{
-            id,
-            sj_vtx: Some(SubQueueJob::new(self.q_vtx.clone())),
-            sj_frag: Some(SubQueueJob::new(self.q_frag.clone())),
-            sj_comp: Some(SubQueueJob::new(self.q_comp.clone())),
-            inline_result: 0,
-            tvb: None,
-            wait_frag_seq: None,
-            wait_comp_seq: None,
-            fail_start_op: None,
-            scenes: Vec::new(),
-        }};
+        let mut job = self.new_empty_job(nr_render, nr_compute);
 
         let mut carried_init = false;
         for &cmd in cmds {{
@@ -1057,9 +1336,7 @@ impl MockQueue {{
                                 false,
                                 false,
                             );
-                            if idx == 0 || {str(mut_record_intra_ioctl_barrier).lower()} {{
-                                job.record_barrier_wait(SQ_COMPUTE, ev.event_seq);
-                            }}
+                            self.attach_barrier_gate(&mut job, SQ_COMPUTE, ev.event_seq, idx == 0);
                         }}
                     }}
                     if let Some(idx) = vdm_barrier {{
@@ -1074,9 +1351,7 @@ impl MockQueue {{
                                 false,
                                 false,
                             );
-                            if idx == 0 || {str(mut_record_intra_ioctl_barrier).lower()} {{
-                                job.record_barrier_wait(SQ_RENDER, ev.event_seq);
-                            }}
+                            self.attach_barrier_gate(&mut job, SQ_RENDER, ev.event_seq, idx == 0);
                         }}
                     }}
 
@@ -1105,9 +1380,7 @@ impl MockQueue {{
                                 false,
                                 false,
                             );
-                            if idx == 0 || {str(mut_record_intra_ioctl_barrier).lower()} {{
-                                job.record_barrier_wait(SQ_RENDER, ev.event_seq);
-                            }}
+                            self.attach_barrier_gate(&mut job, SQ_RENDER, ev.event_seq, idx == 0);
                         }}
                     }}
                     if let Some(idx) = cdm_barrier {{
@@ -1117,9 +1390,7 @@ impl MockQueue {{
                                 false,
                                 false,
                             );
-                            if idx == 0 || {str(mut_record_intra_ioctl_barrier).lower()} {{
-                                job.record_barrier_wait(SQ_COMPUTE, ev.event_seq);
-                            }}
+                            self.attach_barrier_gate(&mut job, SQ_COMPUTE, ev.event_seq, idx == 0);
                         }}
                     }}
                     let c = job.sj_comp.as_mut().unwrap().get();
@@ -1140,7 +1411,6 @@ impl MockQueue {{
                 init_seq: if carried_init {{ seq }} else {{ self.tvb_init_seq }},
                 published: AtomicBool::new(false),
             }});
-            job.tvb = Some(tvb.clone());
             Some(tvb)
         }} else {{
             None
@@ -1162,21 +1432,7 @@ impl MockQueue {{
         }}
         let ev_render = self.q_frag.event_info();
         let ev_comp = self.q_comp.event_info();
-        let id = self.next_id;
-        self.next_id += 1;
-
-        let mut job = QueueJob {{
-            id,
-            sj_vtx: Some(SubQueueJob::new(self.q_vtx.clone())),
-            sj_frag: Some(SubQueueJob::new(self.q_frag.clone())),
-            sj_comp: Some(SubQueueJob::new(self.q_comp.clone())),
-            inline_result: 0,
-            tvb: None,
-            wait_frag_seq: None,
-            wait_comp_seq: None,
-            fail_start_op: None,
-            scenes: Vec::new(),
-        }};
+        let mut job = self.new_empty_job(1, 0);
 
         if cdm_barrier {{
             if let Some(ev) = ev_comp {{
@@ -1185,7 +1441,7 @@ impl MockQueue {{
                     false,
                     false,
                 );
-                job.record_barrier_wait(SQ_COMPUTE, ev.event_seq);
+                self.attach_barrier_gate(&mut job, SQ_COMPUTE, ev.event_seq, true);
             }}
         }}
         if vdm_barrier {{
@@ -1196,7 +1452,7 @@ impl MockQueue {{
                     job.sj_vtx.as_mut().unwrap().get()
                 }};
                 target.add(Some(BarrierCmd {{ wait_slot: ev.slot, wait_value: ev.value }}), false, false);
-                job.record_barrier_wait(SQ_RENDER, ev.event_seq);
+                self.attach_barrier_gate(&mut job, SQ_RENDER, ev.event_seq, true);
             }}
         }}
 
@@ -1230,12 +1486,48 @@ impl MockQueue {{
             init_seq: if carried_init {{ seq }} else {{ self.tvb_init_seq }},
             published: AtomicBool::new(false),
         }});
-        job.tvb = Some(tvb.clone());
         (job, Some(tvb))
     }}
 
     fn finish_commit(&mut self, job: &mut QueueJob, tvb: Option<Arc<TvbJob>>) -> Result {{
         job.commit()?;
+        let new_frag_gate = if let Some(frag_wq_job) = job.sj_frag.as_ref().and_then(|sj| sj.job.as_ref()) {{
+            match PublishFence::new(&self.fence_ctx, true) {{
+                Ok(gate) => {{
+                    gate.set_event_seq(frag_wq_job.event_info().event_seq);
+                    Some(gate)
+                }}
+                Err(err) => {{
+                    job.uncommit();
+                    return Err(err);
+                }}
+            }}
+        }} else {{
+            None
+        }};
+        let new_comp_gate = if let Some(comp_wq_job) = job.sj_comp.as_ref().and_then(|sj| sj.job.as_ref()) {{
+            match PublishFence::new(&self.fence_ctx, false) {{
+                Ok(gate) => {{
+                    gate.set_event_seq(comp_wq_job.event_info().event_seq);
+                    Some(gate)
+                }}
+                Err(err) => {{
+                    job.uncommit();
+                    return Err(err);
+                }}
+            }}
+        }} else {{
+            None
+        }};
+        job.frag_gate = new_frag_gate.clone();
+        job.comp_gate = new_comp_gate.clone();
+        job.tvb = tvb.clone();
+        if let Some(gate) = new_frag_gate {{
+            self.last_frag_gate = Some(gate);
+        }}
+        if let Some(gate) = new_comp_gate {{
+            self.last_comp_gate = Some(gate);
+        }}
         if let Some(tvb) = tvb {{
             self.tvb_seq = tvb.seq;
             if tvb.carries_init() {{
@@ -1261,20 +1553,7 @@ impl MockQueue {{
     fn build_and_commit_compute(&mut self, vdm_barrier: bool, cdm_barrier: bool) -> Result<QueueJob> {{
         let ev_render = self.q_frag.event_info();
         let ev_comp = self.q_comp.event_info();
-        let id = self.next_id;
-        self.next_id += 1;
-        let mut job = QueueJob {{
-            id,
-            sj_vtx: Some(SubQueueJob::new(self.q_vtx.clone())),
-            sj_frag: Some(SubQueueJob::new(self.q_frag.clone())),
-            sj_comp: Some(SubQueueJob::new(self.q_comp.clone())),
-            inline_result: 0,
-            tvb: None,
-            wait_frag_seq: None,
-            wait_comp_seq: None,
-            fail_start_op: None,
-            scenes: Vec::new(),
-        }};
+        let mut job = self.new_empty_job(0, 1);
         if vdm_barrier {{
             if let Some(ev) = ev_render {{
                 job.sj_comp.as_mut().unwrap().get().add(
@@ -1282,7 +1561,7 @@ impl MockQueue {{
                     false,
                     false,
                 );
-                job.record_barrier_wait(SQ_RENDER, ev.event_seq);
+                self.attach_barrier_gate(&mut job, SQ_RENDER, ev.event_seq, true);
             }}
         }}
         if cdm_barrier {{
@@ -1292,13 +1571,13 @@ impl MockQueue {{
                     false,
                     false,
                 );
-                job.record_barrier_wait(SQ_COMPUTE, ev.event_seq);
+                self.attach_barrier_gate(&mut job, SQ_COMPUTE, ev.event_seq, true);
             }}
         }}
         let c = job.sj_comp.as_mut().unwrap().get();
         c.add(None, false, false);
         c.next_seq();
-        job.commit()?;
+        self.finish_commit(&mut job, None)?;
         Ok(job)
     }}
 }}
@@ -1481,24 +1760,13 @@ fn test_toctou_event_info_across_idle_reset() {{
     assert!(q.q_frag.inner.lock().unwrap().event_slot.is_none());
 
     // Thread A continues building J2 with the stale sampled_ev barrier (same slot, same value!).
-    let mut j2 = QueueJob {{
-        id: 99,
-        sj_vtx: Some(SubQueueJob::new(q.q_vtx.clone())),
-        sj_frag: Some(SubQueueJob::new(q.q_frag.clone())),
-        sj_comp: Some(SubQueueJob::new(q.q_comp.clone())),
-        inline_result: 0,
-        tvb: None,
-        wait_frag_seq: None,
-        wait_comp_seq: None,
-        fail_start_op: None,
-        scenes: Vec::new(),
-    }};
+    let mut j2 = q.new_empty_job(1, 0);
     j2.sj_vtx.as_mut().unwrap().get().add(
         Some(BarrierCmd {{ wait_slot: sampled_ev.slot, wait_value: sampled_ev.value }}),
         false,
         false,
     );
-    j2.record_barrier_wait(SQ_RENDER, sampled_ev.event_seq);
+    q.attach_barrier_gate(&mut j2, SQ_RENDER, sampled_ev.event_seq, true);
     let ev_vtx = j2.sj_vtx.as_mut().unwrap().get().event_info();
     j2.sj_frag.as_mut().unwrap().get().add(
         Some(BarrierCmd {{ wait_slot: ev_vtx.slot, wait_value: ev_vtx.value.next() }}),
@@ -1509,7 +1777,7 @@ fn test_toctou_event_info_across_idle_reset() {{
     j2.sj_vtx.as_mut().unwrap().get().add(None, false, true);
     j2.sj_vtx.as_mut().unwrap().get().next_seq();
     j2.sj_frag.as_mut().unwrap().get().next_seq();
-    assert_eq!(j2.commit(), Ok(()));
+    assert_eq!(q.finish_commit(&mut j2, None), Ok(()));
 
     // J2 MUST cancel cleanly instead of self-deadlocking on its own stamp value!
     assert_eq!(j2.run(), Err(ECANCELED));
@@ -1846,7 +2114,7 @@ fn test_multi_command_ioctl_intra_and_cross_barriers() {{
 
     // Case A: Idle queue with intra-ioctl barriers (`index > 0`) across [R0, C0, R1, C1].
     // Intra-ioctl barriers wait on earlier commands of the SAME QueueJob and MUST NOT
-    // be recorded in wait_frag_seq/wait_comp_seq (otherwise J0 would self-cancel with ECANCELED!).
+    // be recorded in wait_frag_gate/wait_comp_gate (otherwise J0 would self-cancel with ECANCELED!).
     let mut j0 = q
         .submit_ioctl(&[
             IoctlCmd::Render {{
@@ -1871,8 +2139,8 @@ fn test_multi_command_ioctl_intra_and_cross_barriers() {{
             }},
         ])
         .unwrap();
-    assert_eq!(j0.wait_frag_seq, None, "idle queue intra-ioctl barriers must not record cross-ioctl frag wait");
-    assert_eq!(j0.wait_comp_seq, None, "idle queue intra-ioctl barriers must not record cross-ioctl comp wait");
+    assert!(j0.wait_frag_gate.is_none(), "idle queue intra-ioctl barriers must not record cross-ioctl frag wait");
+    assert!(j0.wait_comp_gate.is_none(), "idle queue intra-ioctl barriers must not record cross-ioctl comp wait");
     assert_eq!(j0.run(), Ok(()), "multi-command ioctl must not self-cancel on intra-ioctl barriers");
 
     // Case B: While J0 is published and live in flight, J1 uses BOTH cross-ioctl (`index == 0`)
@@ -1904,12 +2172,12 @@ fn test_multi_command_ioctl_intra_and_cross_barriers() {{
         ])
         .unwrap();
     assert_eq!(
-        j1.wait_frag_seq,
+        j1.wait_frag_gate.as_ref().map(|g| g.event_seq()),
         Some(j0_frag_seq),
         "only cross-ioctl index 0 frag barrier may be recorded"
     );
     assert_eq!(
-        j1.wait_comp_seq,
+        j1.wait_comp_gate.as_ref().map(|g| g.event_seq()),
         Some(j0_comp_seq),
         "only cross-ioctl index 0 comp barrier may be recorded"
     );
@@ -1965,6 +2233,123 @@ fn test_multi_command_ioctl_intra_and_cross_barriers() {{
     assert!(q.q_comp.inner.lock().unwrap().event_slot.is_none());
 }}
 
+fn test_cross_entity_exact_producer_abort_not_masked_by_later_publish() {{
+    let mut q = MockQueue::new();
+    let mut sim = q.sim();
+    sim.tvb_slot_initialized = true;
+
+    // R1 commits on the render entity, then C1 commits on the compute entity with
+    // an explicit vdm_barrier=0 on R1, then independent R2 commits on the render entity.
+    let mut r1 = q.build_and_commit_render(false, false, false, false).unwrap();
+    let mut c1 = q.build_and_commit_compute(true, false).unwrap();
+    let mut r2 = q.build_and_commit_render(false, false, false, false).unwrap();
+
+    // R1 fails before publishing and signals its PublishFence with published == false.
+    q.q_frag.inner.lock().unwrap().fail_next_submit = Some(ENOMEM);
+    assert_eq!(r1.run(), Err(ENOMEM));
+
+    // Separate render entity runs R2 BEFORE compute entity runs C1.
+    // R2 publishes and advances q_frag.published_event_seq past R1's event_seq!
+    assert_eq!(r2.run(), Ok(()), "independent R2 must publish after R1 aborted");
+    let r1_seq = c1.wait_frag_gate.as_ref().expect("C1 tracks R1 gate").event_seq();
+    assert!(
+        q.q_frag.inner.lock().unwrap().order.published_event_seq > r1_seq,
+        "R2 must have advanced published_event_seq beyond R1"
+    );
+
+    // C1 MUST STILL cancel with ECANCELED because its exact producer R1 aborted,
+    // even though R2 later advanced published_event_seq >= r1_seq!
+    assert_eq!(
+        c1.run(),
+        Err(ECANCELED),
+        "later independent render R2 must not mask R1's abort for C1"
+    );
+    drop((r1, r2, c1));
+    assert!(sim.drain_and_verify() > 0);
+    assert!(q.q_vtx.inner.lock().unwrap().event_slot.is_none());
+    assert!(q.q_frag.inner.lock().unwrap().event_slot.is_none());
+    assert!(q.q_comp.inner.lock().unwrap().event_slot.is_none());
+}}
+
+fn test_publish_gate_alloc_failure_uncommits_cleanly() {{
+    let mut q = MockQueue::new();
+    let mut sim = q.sim();
+    sim.tvb_slot_initialized = true;
+
+    *q.fence_ctx.fail_next_new_fence.lock().unwrap() = Some(ENOMEM);
+    assert!(matches!(
+        q.build_and_commit_render(false, false, false, false),
+        Err(ENOMEM)
+    ));
+    assert!(q.last_frag_gate.is_none());
+    assert!(q.q_vtx.inner.lock().unwrap().event_slot.is_none());
+    assert!(q.q_frag.inner.lock().unwrap().event_slot.is_none());
+    assert_eq!(q.q_frag.inner.lock().unwrap().order.commit_seq, 0);
+    assert_eq!(q.q_frag.inner.lock().unwrap().order.submit_seq, 0);
+
+    let mut j_ok = q.build_and_commit_render(false, false, false, false).unwrap();
+    assert_eq!(j_ok.run(), Ok(()));
+    drop(j_ok);
+    assert!(sim.drain_and_verify() > 0);
+}}
+
+fn test_killed_job_drop_signals_publish_gate_and_cancels_waiter() {{
+    let mut q = MockQueue::new();
+    let mut sim = q.sim();
+    sim.tvb_slot_initialized = true;
+
+    let r1 = q.build_and_commit_render(false, false, false, false).unwrap();
+    let r1_gate = r1.frag_gate.as_ref().expect("R1 frag gate").clone();
+    let mut c1 = q.build_and_commit_compute(true, false).unwrap();
+    let mut r2 = q.build_and_commit_render(false, false, false, false).unwrap();
+
+    // Simulate drm_sched_entity_kill dropping R1 without ever calling run().
+    assert!(!r1_gate.is_signalled());
+    drop(r1);
+    assert!(r1_gate.is_signalled(), "QueueJob::drop must signal PublishFence");
+    assert!(!r1_gate.is_published(), "killed job must not mark PublishFence published");
+
+    // Both independent R2 and explicit-barrier waiter C1 unblock without hanging:
+    // R2 runs cleanly and C1 cancels with ECANCELED.
+    assert_eq!(r2.run(), Ok(()));
+    assert_eq!(c1.run(), Err(ECANCELED));
+    drop((r2, c1));
+    assert!(sim.drain_and_verify() > 0);
+    assert!(q.q_vtx.inner.lock().unwrap().event_slot.is_none());
+    assert!(q.q_frag.inner.lock().unwrap().event_slot.is_none());
+    assert!(q.q_comp.inner.lock().unwrap().event_slot.is_none());
+}}
+
+fn test_deferred_older_init_drop_does_not_clobber_newer_lost_init() {{
+    let mut q = MockQueue::new();
+    let mut sim = q.sim();
+    assert!(!sim.tvb_slot_initialized);
+
+    // R1 carries TVB init (seq = 1) and fails before publishing, kept alive (deferred drop).
+    let mut r1 = q.build_and_commit_render(false, false, false, true).unwrap();
+    q.q_frag.inner.lock().unwrap().fail_next_submit = Some(ENOMEM);
+    assert_eq!(r1.run(), Err(ENOMEM));
+
+    // R2 sees lost_init == 1, carries fresh TVB init (seq = 2), and R3 relies on R2 (init_seq = 2).
+    let mut r2 = q.build_and_commit_render(false, false, false, false).unwrap();
+    let mut r3 = q.build_and_commit_render(false, false, false, false).unwrap();
+    q.q_frag.inner.lock().unwrap().fail_next_submit = Some(ENOMEM);
+    assert_eq!(r2.run(), Err(ENOMEM));
+
+    // Deferred drop of R1 (e.g. from Render entity free_job_cb) must NOT roll lost_init
+    // backwards from 2 to 1 and let R3 run on an uninitialized TVB slot!
+    drop(r1);
+    assert_eq!(
+        r3.run(),
+        Err(ECANCELED),
+        "R3 relying on lost R2 init must still cancel after deferred R1 drop"
+    );
+    drop((r2, r3));
+    assert_eq!(sim.drain_and_verify(), 0);
+    assert!(q.q_vtx.inner.lock().unwrap().event_slot.is_none());
+    assert!(q.q_frag.inner.lock().unwrap().event_slot.is_none());
+}}
+
 fn main() {{
     assert!({str(job_drop_uses_abort).lower()}, "Job::drop must abort via WorkQueueOrder without tail .sub()");
     assert!({str(sub_drop_uses_abort).lower()}, "JobSubmission::drop must abort without clobbering last_submitted or tail");
@@ -1975,7 +2360,8 @@ fn main() {{
     assert!({str(commit_uncommits_on_err).lower()}, "QueueJob::commit must uncommit earlier subqueues on partial commit failure");
     assert!({str(render_latches_rebind_early).lower()}, "submit_render must latch tvb_init_pending right after new_scene() before fallible steps");
     assert!({str(render_reports_rebind_init).lower()}, "submit_render must report scene.rebind() || init_slot and clear tvb_init_pending only after push()");
-    assert!({str(barriers_record_cross_ioctl_only).lower()}, "Queue::submit must record only cross-ioctl index 0 barriers in wait_*_seq");
+    assert!({str(barriers_record_cross_ioctl_only).lower()}, "Queue::submit must record only cross-ioctl index 0 barriers in wait_*_gate");
+    assert!({str(publish_gates_lifecycle_sound).lower()}, "PublishFence gates must allocate after commit(), mark published after run_job(), and signal on every run()/drop() exit");
 
     test_concurrent_commit_across_prepub_abort();
     test_committed_barrier_waiters_cancel_instead_of_deadlocking();
@@ -1988,6 +2374,10 @@ fn main() {{
     test_rebind_tvb_init_loss_cancels_dependent_render();
     test_rebind_failure_mid_submit_render_preserves_tvb_init_pending();
     test_multi_command_ioctl_intra_and_cross_barriers();
+    test_cross_entity_exact_producer_abort_not_masked_by_later_publish();
+    test_publish_gate_alloc_failure_uncommits_cleanly();
+    test_killed_job_drop_signals_publish_gate_and_cancels_waiter();
+    test_deferred_older_init_drop_does_not_clobber_newer_lost_init();
     test_issue_2546_fault_injection_soak();
     println!("PASS legacy-wq-prepub-abort-tests");
 }}
@@ -2008,6 +2398,8 @@ def main():
             'omit-rebind-tvb-init',
             'late-rebind-latch',
             'record-intra-ioctl-barrier',
+            'highwater-barrier-mask',
+            'nonmonotonic-lost-init',
         ],
     )
     args = ap.parse_args()

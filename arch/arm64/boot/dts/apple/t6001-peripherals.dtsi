@@ -695,6 +695,6 @@
 		compatible = "apple,t6000-pmgr-clocks", "apple,pmgr-clocks";
 		#clock-cells = <1>;
 		apple,pmgr = <&pmgr>;
-		status = "disabled";
+		status = "okay";
 	};
 };

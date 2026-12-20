@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * KUnit tests for ANE engine-busy CPU cluster boost release timing and
- * cpufreq policy leader selection. Included by ane_boost.c when KUnit is
- * reachable.
+ * KUnit tests for ANE engine-busy CPU cluster boost release timing,
+ * cpufreq policy notifier lifetime, and suspend release. Included by
+ * ane_boost.c when KUnit is reachable.
  */
 #include <kunit/test.h>
-#include <linux/cpumask.h>
 #include <linux/delay.h>
+#include <linux/kobject.h>
 
 struct ane_boost_test_state {
 	struct ane_device ane;
@@ -59,6 +59,44 @@ static void ane_boost_test_wait_off(struct ane_boost *b, unsigned int max_ms)
 		msleep(20);
 	}
 	flush_delayed_work(&b->off);
+}
+
+struct ane_boost_fake_policy {
+	struct cpufreq_policy policy;
+	bool *freed;
+};
+
+static void ane_boost_fake_policy_release(struct kobject *kobj)
+{
+	struct cpufreq_policy *policy =
+		container_of(kobj, struct cpufreq_policy, kobj);
+	struct ane_boost_fake_policy *fp =
+		container_of(policy, struct ane_boost_fake_policy, policy);
+
+	if (fp->freed)
+		*fp->freed = true;
+	kfree(fp);
+}
+
+static const struct kobj_type ane_boost_fake_ktype = {
+	.release = ane_boost_fake_policy_release,
+};
+
+static struct cpufreq_policy *
+ane_boost_test_alloc_policy(struct kunit *test, u32 max_freq, bool *freed)
+{
+	struct ane_boost_fake_policy *fp;
+
+	fp = kzalloc_obj(*fp, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fp);
+	fp->freed = freed;
+	if (freed)
+		*freed = false;
+	init_rwsem(&fp->policy.rwsem);
+	freq_constraints_init(&fp->policy.constraints);
+	kobject_init(&fp->policy.kobj, &ane_boost_fake_ktype);
+	fp->policy.cpuinfo.max_freq = max_freq;
+	return &fp->policy;
 }
 
 static void ane_boost_idle_increase_rearms_test(struct kunit *test)
@@ -123,68 +161,188 @@ static void ane_boost_idle_positive_controls_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ane_boost_test_is_on(b));
 }
 
-struct ane_boost_policy_test_state {
-	struct cpufreq_policy policy;
-	bool cpus_alloc;
-	bool related_alloc;
-};
-
-static void ane_boost_policy_test_cleanup(void *data)
+static void ane_boost_policy_remove_while_active_no_uaf_test(struct kunit *test)
 {
-	struct ane_boost_policy_test_state *s = data;
+	struct ane_boost_test_state *s = ane_boost_test_setup(test);
+	struct ane_boost *b = &s->ane.boost;
+	struct cpufreq_policy *policy;
+	bool freed = false;
 
-	if (s->related_alloc)
-		free_cpumask_var(s->policy.related_cpus);
-	if (s->cpus_alloc)
-		free_cpumask_var(s->policy.cpus);
-	kfree(s);
-}
+	WRITE_ONCE(boost_idle_ms, 100);
+	policy = ane_boost_test_alloc_policy(test, 3204000, &freed);
 
-static void ane_boost_policy_leader_test(struct kunit *test)
-{
-	struct ane_boost_policy_test_state *s;
-	int ret;
+	KUNIT_EXPECT_EQ(test, ane_boost_policy_cb(&b->nb, CPUFREQ_CREATE_POLICY,
+						  policy), NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, kref_read(&policy->kobj.kref), 2U);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&policy->constraints,
+						  FREQ_QOS_MIN),
+			FREQ_QOS_MIN_DEFAULT_VALUE);
 
-	s = kzalloc_obj(*s, GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, s);
-	ret = kunit_add_action_or_reset(test, ane_boost_policy_test_cleanup, s);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-
-	s->cpus_alloc = zalloc_cpumask_var(&s->policy.cpus, GFP_KERNEL);
-	KUNIT_ASSERT_TRUE(test, s->cpus_alloc);
-	s->related_alloc = zalloc_cpumask_var(&s->policy.related_cpus, GFP_KERNEL);
-	KUNIT_ASSERT_TRUE(test, s->related_alloc);
-
-	/* Positive control: all cluster CPUs online -> CPU 0 is the sole leader. */
-	cpumask_set_cpu(0, s->policy.related_cpus);
-	cpumask_set_cpu(0, s->policy.cpus);
-	if (nr_cpu_ids >= 2) {
-		cpumask_set_cpu(1, s->policy.related_cpus);
-		cpumask_set_cpu(1, s->policy.cpus);
-	}
-	KUNIT_EXPECT_TRUE(test, ane_boost_policy_leader(0, &s->policy));
-	if (nr_cpu_ids >= 2)
-		KUNIT_EXPECT_FALSE(test, ane_boost_policy_leader(1, &s->policy));
-
-	/* All cluster CPUs offline -> no CPU may be treated as leader. */
-	cpumask_clear(s->policy.cpus);
-	KUNIT_EXPECT_FALSE(test, ane_boost_policy_leader(0, &s->policy));
+	ane_boost_begin(&s->ane);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&policy->constraints,
+						  FREQ_QOS_MIN),
+			3204000);
 
 	/*
-	 * Lowest-numbered CPU offline on an SMP cluster -> the first online CPU
-	 * (CPU 1) must be selected as leader so the cluster is not skipped.
+	 * Policy teardown while boost is active must remove the QoS request
+	 * and release the kobject reference before the policy is freed and
+	 * poisoned under slub_debug=FPZ.
 	 */
-	if (nr_cpu_ids >= 2) {
-		cpumask_set_cpu(1, s->policy.cpus);
-		KUNIT_EXPECT_FALSE(test, ane_boost_policy_leader(0, &s->policy));
-		KUNIT_EXPECT_TRUE(test, ane_boost_policy_leader(1, &s->policy));
+	KUNIT_EXPECT_EQ(test, ane_boost_policy_cb(&b->nb, CPUFREQ_REMOVE_POLICY,
+						  policy), NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&policy->constraints,
+						  FREQ_QOS_MIN),
+			FREQ_QOS_MIN_DEFAULT_VALUE);
+	KUNIT_EXPECT_EQ(test, kref_read(&policy->kobj.kref), 1U);
+
+	kobject_put(&policy->kobj);
+	KUNIT_ASSERT_TRUE(test, freed);
+
+	/* Subsequent off-work, suspend, and exit must not touch freed memory. */
+	ane_boost_end(&s->ane);
+	WRITE_ONCE(boost_idle_ms, 0);
+	flush_delayed_work(&b->off);
+	KUNIT_EXPECT_FALSE(test, ane_boost_test_is_on(b));
+	ane_boost_suspend(&s->ane);
+	ane_boost_exit(&s->ane);
+}
+
+static void ane_boost_policy_dedup_and_hot_add_test(struct kunit *test)
+{
+	struct ane_boost_test_state *s = ane_boost_test_setup(test);
+	struct ane_boost *b = &s->ane.boost;
+	struct cpufreq_policy *pol_a, *pol_b;
+	bool freed_a = false, freed_b = false;
+
+	WRITE_ONCE(boost_idle_ms, 20);
+	pol_a = ane_boost_test_alloc_policy(test, 2064000, &freed_a);
+
+	/* Duplicate CREATE_POLICY notifications must deduplicate by policy. */
+	KUNIT_EXPECT_EQ(test, ane_boost_policy_cb(&b->nb, CPUFREQ_CREATE_POLICY,
+						  pol_a), NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, ane_boost_policy_cb(&b->nb, CPUFREQ_CREATE_POLICY,
+						  pol_a), NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, kref_read(&pol_a->kobj.kref), 2U);
+	KUNIT_EXPECT_EQ(test, ane_boost_policy_cb(&b->nb, CPUFREQ_REMOVE_POLICY,
+						  pol_a), NOTIFY_OK);
+	kobject_put(&pol_a->kobj);
+	KUNIT_EXPECT_TRUE(test, freed_a);
+
+	/* Hot-adding a policy while boost is already active applies max_freq. */
+	pol_a = ane_boost_test_alloc_policy(test, 2064000, &freed_a);
+	pol_b = ane_boost_test_alloc_policy(test, 3204000, &freed_b);
+	ane_boost_begin(&s->ane);
+	KUNIT_EXPECT_EQ(test, ane_boost_policy_cb(&b->nb, CPUFREQ_CREATE_POLICY,
+						  pol_a), NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol_a->constraints,
+						  FREQ_QOS_MIN),
+			2064000);
+	if (b->nslots >= 2) {
+		KUNIT_EXPECT_EQ(test, ane_boost_policy_cb(&b->nb,
+							  CPUFREQ_CREATE_POLICY,
+							  pol_b), NOTIFY_OK);
+		KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol_b->constraints,
+							  FREQ_QOS_MIN),
+				3204000);
 	}
+
+	/* Idle expiry lowers all tracked policies cleanly. */
+	ane_boost_end(&s->ane);
+	ane_boost_test_wait_off(b, 500);
+	KUNIT_EXPECT_FALSE(test, ane_boost_test_is_on(b));
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol_a->constraints,
+						  FREQ_QOS_MIN),
+			FREQ_QOS_MIN_DEFAULT_VALUE);
+	if (b->nslots >= 2) {
+		KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol_b->constraints,
+							  FREQ_QOS_MIN),
+				FREQ_QOS_MIN_DEFAULT_VALUE);
+		KUNIT_EXPECT_EQ(test, ane_boost_policy_cb(&b->nb,
+							  CPUFREQ_REMOVE_POLICY,
+							  pol_b), NOTIFY_OK);
+	}
+	KUNIT_EXPECT_EQ(test, ane_boost_policy_cb(&b->nb, CPUFREQ_REMOVE_POLICY,
+						  pol_a), NOTIFY_OK);
+	kobject_put(&pol_a->kobj);
+	kobject_put(&pol_b->kobj);
+	KUNIT_EXPECT_TRUE(test, freed_a);
+	KUNIT_EXPECT_TRUE(test, freed_b);
+
+	/* CREATE_POLICY during stopping must be ignored. */
+	pol_a = ane_boost_test_alloc_policy(test, 2064000, &freed_a);
+	atomic_set(&b->stopping, 1);
+	KUNIT_EXPECT_EQ(test, ane_boost_policy_cb(&b->nb, CPUFREQ_CREATE_POLICY,
+						  pol_a), NOTIFY_DONE);
+	KUNIT_EXPECT_EQ(test, kref_read(&pol_a->kobj.kref), 1U);
+	kobject_put(&pol_a->kobj);
+	KUNIT_EXPECT_TRUE(test, freed_a);
+}
+
+static void ane_boost_suspend_drops_pending_and_recovery_test(struct kunit *test)
+{
+	struct ane_boost_test_state *s = ane_boost_test_setup(test);
+	struct ane_boost *b = &s->ane.boost;
+	struct cpufreq_policy *policy;
+	bool freed = false;
+
+	WRITE_ONCE(boost_idle_ms, 5000);
+	policy = ane_boost_test_alloc_policy(test, 3204000, &freed);
+	KUNIT_EXPECT_EQ(test, ane_boost_policy_cb(&b->nb, CPUFREQ_CREATE_POLICY,
+						  policy), NOTIFY_OK);
+
+	/* Idle pending boost is dropped immediately by ane_boost_suspend(). */
+	ane_boost_begin(&s->ane);
+	ane_boost_end(&s->ane);
+	KUNIT_ASSERT_TRUE(test, ane_boost_test_is_on(b));
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&b->off));
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&policy->constraints,
+						  FREQ_QOS_MIN),
+			3204000);
+
+	ane_boost_suspend(&s->ane);
+	KUNIT_EXPECT_FALSE(test, ane_boost_test_is_on(b));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&b->off));
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&policy->constraints,
+						  FREQ_QOS_MIN),
+			FREQ_QOS_MIN_DEFAULT_VALUE);
+
+	/* Non-recovery suspend while busy preserves active submit boost. */
+	ane_boost_begin(&s->ane);
+	ane_boost_suspend(&s->ane);
+	KUNIT_EXPECT_TRUE(test, ane_boost_test_is_on(b));
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&policy->constraints,
+						  FREQ_QOS_MIN),
+			3204000);
+
+	/* Recovery suspend clears busy and drops boost before power cycle. */
+	s->ane.recovering = true;
+	ane_boost_suspend(&s->ane);
+	s->ane.recovering = false;
+	KUNIT_EXPECT_FALSE(test, ane_boost_test_is_on(b));
+	KUNIT_EXPECT_FALSE(test, b->busy);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&policy->constraints,
+						  FREQ_QOS_MIN),
+			FREQ_QOS_MIN_DEFAULT_VALUE);
+
+	/* Next submit after suspend/recovery re-applies boost cleanly. */
+	ane_boost_begin(&s->ane);
+	KUNIT_EXPECT_TRUE(test, ane_boost_test_is_on(b));
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&policy->constraints,
+						  FREQ_QOS_MIN),
+			3204000);
+
+	ane_boost_exit(&s->ane);
+	KUNIT_EXPECT_EQ(test, kref_read(&policy->kobj.kref), 1U);
+	kobject_put(&policy->kobj);
+	KUNIT_EXPECT_TRUE(test, freed);
 }
 
 static struct kunit_case ane_boost_test_cases[] = {
 	KUNIT_CASE(ane_boost_idle_increase_rearms_test),
 	KUNIT_CASE(ane_boost_idle_positive_controls_test),
-	KUNIT_CASE(ane_boost_policy_leader_test),
+	KUNIT_CASE(ane_boost_policy_remove_while_active_no_uaf_test),
+	KUNIT_CASE(ane_boost_policy_dedup_and_hot_add_test),
+	KUNIT_CASE(ane_boost_suspend_drops_pending_and_recovery_test),
 	{}
 };
 

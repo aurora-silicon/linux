@@ -667,7 +667,8 @@ int ave_mctf_cmd_process(struct ave_ctx *ctx, unsigned int slot,
 				      l->process_bytes);
 
 	/* Pin both pictures before publishing the command. */
-	s->input_mem = dst ? ave_vb2_get(&src->vb2_buf) : NULL;
+	s->input_mem[0] = dst ? ave_vb2_get(&src->vb2_buf) : NULL;
+	s->input_mem[1] = NULL;
 	s->output_mem = dst ? ave_vb2_get(&dst->vb2_buf) : NULL;
 	s->dma_faults = apple_ave_dma_fault_count(ave->dma_faults);
 	s->dma_faulted = false;
