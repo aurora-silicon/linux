@@ -12706,13 +12706,53 @@ mod tests {
         );
         // Adaptive hrtimer backoff resets on progress, doubles on idle ticks, and stops when idle.
         eqs!(
+            v27_2_rt::TIER3_EPILOGUE_RECHECK_NS => 10_000,
             v27_2_rt::tier3_recheck_next(false, false, 4) => (None, 0),
             v27_2_rt::tier3_recheck_next(false, true, 4) => (None, 0),
-            v27_2_rt::tier3_recheck_next(true, true, 5) => (Some(150_000), 0),
-            v27_2_rt::tier3_recheck_next(true, false, 0) => (Some(300_000), 1),
-            v27_2_rt::tier3_recheck_next(true, false, 1) => (Some(600_000), 2),
-            v27_2_rt::tier3_recheck_next(true, false, 5) => (Some(10_000_000), 6),
-            v27_2_rt::tier3_recheck_next(true, false, 6) => (Some(10_000_000), 6)
+            v27_2_rt::tier3_recheck_next(true, true, 5) => (Some(20_000), 0),
+            v27_2_rt::tier3_recheck_next(true, false, 0) => (Some(40_000), 1),
+            v27_2_rt::tier3_recheck_next(true, false, 1) => (Some(80_000), 2),
+            v27_2_rt::tier3_recheck_next(true, false, 8) => (Some(10_000_000), 9),
+            v27_2_rt::tier3_recheck_next(true, false, 9) => (Some(10_000_000), 9)
+        );
+        // Epilogue fast polls are capped at TIER3_EPILOGUE_MAX_TRIES (~80 us), then transition
+        // to exponential backoff even if another engine reports progress.
+        let ep_max = v27_2_rt::TIER3_EPILOGUE_MAX_TRIES;
+        eqs!(
+            ep_max => 8,
+            v27_2_rt::tier3_recheck_next_epilogue(false, false, true, 3, 5) => (None, 0, 0),
+            v27_2_rt::tier3_recheck_next_epilogue(true, false, false, 0, 5) => (Some(40_000), 1, 0),
+            v27_2_rt::tier3_recheck_next_epilogue(true, true, false, 4, 5) => (Some(20_000), 0, 0),
+            v27_2_rt::tier3_recheck_next_epilogue(true, false, true, 2, 0) => (Some(10_000), 0, 1),
+            v27_2_rt::tier3_recheck_next_epilogue(true, false, true, 0, ep_max - 1) => (Some(10_000), 0, ep_max),
+            v27_2_rt::tier3_recheck_next_epilogue(true, false, true, 0, ep_max) => (Some(40_000), 1, ep_max),
+            v27_2_rt::tier3_recheck_next_epilogue(true, true, true, 1, ep_max) => (Some(80_000), 2, ep_max),
+            v27_2_rt::tier3_recheck_next_epilogue(true, true, true, 9, ep_max) => (Some(10_000_000), 9, ep_max)
+        );
+        // Verify full sequence from 0 consecutive epilogue polls through backoff.
+        let (mut step, mut ep_tries) = (0u8, 0u8);
+        for _ in 0..ep_max {
+            let (ns, ns_step, next_ep) =
+                v27_2_rt::tier3_recheck_next_epilogue(true, false, true, step, ep_tries);
+            eqs!(ns => Some(v27_2_rt::TIER3_EPILOGUE_RECHECK_NS), ns_step => 0);
+            step = ns_step;
+            ep_tries = next_ep;
+        }
+        let (after_ns, after_step, after_ep) =
+            v27_2_rt::tier3_recheck_next_epilogue(true, false, true, step, ep_tries);
+        eqs!(after_ns => Some(40_000), after_step => 1, after_ep => ep_max);
+        // Telemetry drain watermark triggers at threshold across wrap-around without overflowing.
+        let t = v27_2_rt::TIER3_TELEM_DRAIN_THRESHOLD;
+        checks!(
+            !v27_2_rt::telemetry_ring_needs_drain(0, 0, 256, t),
+            !v27_2_rt::telemetry_ring_needs_drain(t - 1, 0, 256, t),
+            v27_2_rt::telemetry_ring_needs_drain(t, 0, 256, t),
+            !v27_2_rt::telemetry_ring_needs_drain(9, 250, 256, t),
+            v27_2_rt::telemetry_ring_needs_drain(10, 250, 256, t),
+            v27_2_rt::telemetry_ring_needs_drain(10, 506, 512, t),
+            !v27_2_rt::telemetry_ring_needs_drain(256, 0, 256, t),
+            !v27_2_rt::telemetry_ring_needs_drain(0, 256, 256, t),
+            !v27_2_rt::telemetry_ring_needs_drain(0, 0, 0, t)
         );
     }
 
@@ -13872,7 +13912,27 @@ mod tests {
             v27_2_rt::RENDER_SCRATCH_MULTI_SLOT_BYTES % pg => 0
         );
         let mut ranges = [(0u64, 0u64); v27_2_rt::RENDER_PASS_SLOTS * 6];
-        let n_single = v27_2_rt::tier3_render_scratch_unmap_ranges(false, &mut ranges);
+        let base_slots = v27_2_rt::RENDER_PASS_SLOTS_BASE;
+        eqs!(base_slots => 4, v27_2_rt::RENDER_PASS_SLOTS => 8);
+
+        let n_single_base =
+            v27_2_rt::tier3_render_scratch_unmap_ranges(false, base_slots, &mut ranges);
+        eqs!(n_single_base => base_slots * 4);
+        let mut single_base_bytes = 0u64;
+        for &(va, sz) in &ranges[..n_single_base] {
+            assert!(va >= v27_2_rt::TIER3_RENDER_SCENE_SCRATCH_VA);
+            single_base_bytes += sz;
+        }
+        eqs!(
+            single_base_bytes =>
+                v27_2_rt::tier3_render_scratch_slots_bytes(false, base_slots) as u64
+        );
+
+        let n_single = v27_2_rt::tier3_render_scratch_unmap_ranges(
+            false,
+            v27_2_rt::RENDER_PASS_SLOTS,
+            &mut ranges,
+        );
         eqs!(n_single => v27_2_rt::RENDER_PASS_SLOTS * 4);
         let mut single_bytes = 0u64;
         for &(va, sz) in &ranges[..n_single] {
@@ -13880,7 +13940,25 @@ mod tests {
             single_bytes += sz;
         }
         eqs!(single_bytes => v27_2_rt::tier3_render_scratch_total_bytes(false) as u64);
-        let n_multi = v27_2_rt::tier3_render_scratch_unmap_ranges(true, &mut ranges);
+
+        let n_multi_base =
+            v27_2_rt::tier3_render_scratch_unmap_ranges(true, base_slots, &mut ranges);
+        eqs!(n_multi_base => base_slots * 6);
+        let mut multi_base_bytes = 0u64;
+        for &(va, sz) in &ranges[..n_multi_base] {
+            assert!(va >= v27_2_rt::TIER3_RENDER_SCENE_SCRATCH_VA);
+            multi_base_bytes += sz;
+        }
+        eqs!(
+            multi_base_bytes =>
+                v27_2_rt::tier3_render_scratch_slots_bytes(true, base_slots) as u64
+        );
+
+        let n_multi = v27_2_rt::tier3_render_scratch_unmap_ranges(
+            true,
+            v27_2_rt::RENDER_PASS_SLOTS,
+            &mut ranges,
+        );
         eqs!(n_multi => v27_2_rt::RENDER_PASS_SLOTS * 6);
         let mut multi_bytes = 0u64;
         for &(va, sz) in &ranges[..n_multi] {
@@ -13888,6 +13966,15 @@ mod tests {
             multi_bytes += sz;
         }
         eqs!(multi_bytes => v27_2_rt::tier3_render_scratch_total_bytes(true) as u64);
+
+        // Out-of-bounds mapped_slots clamps safely to RENDER_PASS_SLOTS.
+        eqs!(
+            v27_2_rt::tier3_render_scratch_unmap_ranges(
+                true,
+                v27_2_rt::RENDER_PASS_SLOTS + 3,
+                &mut ranges,
+            ) => v27_2_rt::RENDER_PASS_SLOTS * 6
+        );
     }
 
     #[test]

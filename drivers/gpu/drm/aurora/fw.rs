@@ -2852,6 +2852,7 @@ impl ActiveSlotMask {
             && (self.words[idx / 64].load(Ordering::Acquire) & (1u64 << (idx % 64))) != 0
     }
 
+    #[cfg(CONFIG_KUNIT = "y")]
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.words.iter().all(|w| w.load(Ordering::Acquire) == 0)
@@ -3042,9 +3043,7 @@ fw_work_cb! {
     tier3_event_work_cb => |fw| {
         let rt = fw.tier3.lock().clone();
         if let Some(rt) = rt {
-            let more = rt.service_events(|cs, rs| {
-                fw.retire_tier3_slots_values(cs, rs, rt.in_flight_mask())
-            });
+            let more = rt.service_events(|cs, rs| fw.retire_tier3_slots_values(cs, rs));
             if more {
                 queue_work(&fw.tier3_event_work);
             } else if rt.recheck_due() {
@@ -3073,23 +3072,31 @@ unsafe extern "C" fn tier3_recheck_timer_cb(ctx: *mut c_void) -> u64 {
         guard.as_ref().map(|rt| {
             let (cs, c_ep) = rt.completed_compute_stamps();
             let (rs, r_ep) = rt.completed_render_stamp();
-            let in_flight = rt.in_flight_mask();
             let due = rt.recheck_due();
-            (cs, c_ep, rs, r_ep, in_flight, due)
+            let needs_work = rt.recovery_phase_open();
+            let telem = rt.telemetry_rings_need_drain();
+            (cs, c_ep, rs, r_ep, due, needs_work, telem)
         })
     };
-    let Some((cs, c_ep, rs, r_ep, in_flight, due)) = state else {
+    let Some((cs, c_ep, rs, r_ep, due, needs_work, telem)) = state else {
         fw.tier3_recheck_step.store(0, Ordering::Relaxed);
         return 0;
     };
-    let retired = fw.retire_tier3_slots_values(cs, rs, in_flight);
-    let progressed = retired != 0 || c_ep || r_ep;
-    if progressed {
+    let retired = fw.retire_tier3_slots_values(cs, rs);
+    if needs_work || telem {
         queue_work(&fw.tier3_event_work);
     }
     let cur_step = fw.tier3_recheck_step.load(Ordering::Relaxed);
-    let (next_ns, next_step) = crate::v27_2_rt::tier3_recheck_next(due, progressed, cur_step);
+    let cur_ep = fw.tier3_epilogue_tries.load(Ordering::Relaxed);
+    let (next_ns, next_step, next_ep) = crate::v27_2_rt::tier3_recheck_next_epilogue(
+        due,
+        retired != 0,
+        c_ep || r_ep,
+        cur_step,
+        cur_ep,
+    );
     fw.tier3_recheck_step.store(next_step, Ordering::Relaxed);
+    fw.tier3_epilogue_tries.store(next_ep, Ordering::Relaxed);
     next_ns.unwrap_or(0)
 }
 
@@ -4624,6 +4631,7 @@ pub(crate) struct Firmware {
     tier3_event_work: AtomicU64,
     tier3_recheck_timer: AtomicU64,
     tier3_recheck_step: AtomicU8,
+    tier3_epilogue_tries: AtomicU8,
     progress_watchdog: AtomicU64,
     wedged_work: AtomicU64,
     kick_in_flight: AtomicU32,
@@ -5277,6 +5285,7 @@ impl Firmware {
                 tier3 <- new_spinlock_irq!(None), tier3_event_work: AtomicU64::new(0),
                 tier3_recheck_timer: AtomicU64::new(0),
                 tier3_recheck_step: AtomicU8::new(0),
+                tier3_epilogue_tries: AtomicU8::new(0),
                 kick_in_flight: AtomicU32::new(0), classic_last_fault_info: AtomicU64::new(0),
                 classic_last_fault_addr: AtomicU64::new(0),
                 classic_fault_read_deferred: AtomicBool::new(false),
@@ -5997,12 +6006,13 @@ impl Firmware {
         decoded: &crate::ring::DecodedCmd,
         ts_node: &mut Option<KBox<crate::fence::TsDropNode>>,
         pending_db: &mut u8,
+        allow_expand: bool,
     ) -> Result<crate::v27_2_rt::Tier3Submit> {
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
         let _ = self.retire_tier3_slots_hardirq(&rt);
         self.note_slot_active(crate::v27_2_rt::FS_EVENT_SLOT);
         self.note_pmp_gpu_busy();
-        let res = rt.submit_render(vm, usc_exec_base, decoded, ts_node, pending_db);
+        let res = rt.submit_render(vm, usc_exec_base, decoded, ts_node, pending_db, allow_expand);
         if matches!(res, Ok(crate::v27_2_rt::Tier3Submit::Submitted(_))) {
             self.note_slot_active(crate::v27_2_rt::FS_EVENT_SLOT);
         } else {
@@ -6017,7 +6027,12 @@ impl Firmware {
             return Ok(());
         }
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
-        rt.ring_doorbells(mask)
+        let res = rt.ring_doorbells(mask);
+        shim::hrtimer_arm(
+            load_ptr(&self.tier3_recheck_timer),
+            crate::v27_2_rt::TIER3_SUBMIT_RECHECK_NS,
+        );
+        res
     }
 
     pub(crate) fn drain_tier3_vm(&self, vm_uid: u64) -> bool {
@@ -6025,9 +6040,7 @@ impl Firmware {
         let Some(rt) = rt else {
             return true;
         };
-        rt.drain_vm(vm_uid, |cs, rs| {
-            self.retire_tier3_slots_values(cs, rs, rt.in_flight_mask())
-        })
+        rt.drain_vm(vm_uid, |cs, rs| self.retire_tier3_slots_values(cs, rs))
     }
 
     pub(crate) fn tier3_vm_idle_trylock(&self, vm_uid: u64) -> bool {
@@ -6600,20 +6613,33 @@ impl Firmware {
         }
         if self.spec.is_tier3() {
             self.tier3_recheck_step.store(0, Ordering::Relaxed);
+            self.tier3_epilogue_tries.store(0, Ordering::Relaxed);
             let state = {
                 let guard = self.tier3.lock();
                 guard.as_ref().map(|rt| {
-                    let (saw_notif, needs_work) = rt.drain_event_notifications_hardirq();
+                    let (_saw_notif, needs_work) = rt.drain_event_notifications_hardirq();
                     let (cs, c_ep) = rt.completed_compute_stamps();
                     let (rs, r_ep) = rt.completed_render_stamp();
-                    let in_flight = rt.in_flight_mask();
-                    (saw_notif, needs_work, cs, c_ep, rs, r_ep, in_flight)
+                    let due = rt.recheck_due();
+                    let telem = rt.telemetry_rings_need_drain();
+                    (needs_work, cs, c_ep, rs, r_ep, due, telem)
                 })
             };
             let mut queue_ev = true;
-            if let Some((saw_notif, needs_work, cs, c_ep, rs, r_ep, in_flight)) = state {
-                let retired = self.retire_tier3_slots_values(cs, rs, in_flight);
-                queue_ev = needs_work || saw_notif || c_ep || r_ep || retired != 0;
+            if let Some((needs_work, cs, c_ep, rs, r_ep, due, telem)) = state {
+                let _ = self.retire_tier3_slots_values(cs, rs);
+                if due && (c_ep || r_ep) {
+                    shim::hrtimer_arm(
+                        load_ptr(&self.tier3_recheck_timer),
+                        crate::v27_2_rt::TIER3_EPILOGUE_RECHECK_NS,
+                    );
+                } else if due {
+                    shim::hrtimer_arm(
+                        load_ptr(&self.tier3_recheck_timer),
+                        crate::v27_2_rt::TIER3_RECHECK_STEPS_NS[0],
+                    );
+                }
+                queue_ev = needs_work || telem;
             }
             if queue_ev {
                 let w = self.tier3_event_work.load(Ordering::Acquire) as usize
@@ -7775,26 +7801,41 @@ impl Firmware {
         &self,
         cs: [u64; crate::v27_2_rt::COMP_QUEUES],
         rs: u64,
-        in_flight_mask: u8,
     ) -> u32 {
         let gpu_ts = shim::timer_counter();
-        let mut rc = 0u32;
-        for qi in 0..crate::v27_2_rt::COMP_QUEUES {
-            let ev = crate::v27_2_rt::COMP_EVENT_SLOTS[qi];
-            if self.active_slots.is_set(ev) || (in_flight_mask & (1u8 << qi)) != 0 {
-                rc = rc.saturating_add(self.retire_tier3_slot_hardirq(ev, cs[qi], gpu_ts));
+        let mut total = 0u32;
+        let slots = self.slots.lock();
+        let now_ns = crate::fence::now_ns();
+        let mut retire_one = |ev: u32, hw_stamp: u64| {
+            if ev >= MAX_QIDS {
+                return;
             }
-        }
-        let rr = if self.active_slots.is_set(crate::v27_2_rt::FS_EVENT_SLOT)
-            || (in_flight_mask & (1u8 << crate::v27_2_rt::COMP_QUEUES)) != 0
-        {
-            self.retire_tier3_slot_hardirq(crate::v27_2_rt::FS_EVENT_SLOT, rs, gpu_ts)
-        } else {
-            0
+            if let Some(ent) = slots[ev as usize].as_ref() {
+                if ent.slot.in_flight() == 0 {
+                    self.clear_slot_if_idle(ev, &ent.slot);
+                    return;
+                }
+                let asid = ent.asid;
+                let retired = ent.slot.retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
+                    self.feed.note(asid, start, end, now_ns);
+                });
+                if ent.slot.in_flight() == 0 {
+                    self.clear_slot_if_idle(ev, &ent.slot);
+                }
+                total = total.saturating_add(retired);
+            }
         };
-        let total = rc.saturating_add(rr);
+        for qi in 0..crate::v27_2_rt::COMP_QUEUES {
+            retire_one(crate::v27_2_rt::COMP_EVENT_SLOTS[qi], cs[qi]);
+        }
+        retire_one(crate::v27_2_rt::FS_EVENT_SLOT, rs);
+        let drained = total != 0 && !self.any_active_in_flight_locked(&slots);
+        drop(slots);
         if total != 0 {
             self.progress.notify();
+            if drained {
+                self.maybe_clear_pmp_gpu_busy();
+            }
         }
         total
     }
@@ -7802,29 +7843,7 @@ impl Firmware {
     fn retire_tier3_slots_hardirq(&self, rt: &crate::v27_2_rt::Tier3Runtime) -> u32 {
         let (cs, _) = rt.completed_compute_stamps();
         let (rs, _) = rt.completed_render_stamp();
-        self.retire_tier3_slots_values(cs, rs, rt.in_flight_mask())
-    }
-
-    fn retire_tier3_slot_hardirq(&self, ev: u32, hw_stamp: u64, gpu_ts: u64) -> u32 {
-        if ev >= MAX_QIDS { return 0; }
-        let slots = self.slots.lock();
-        let retired = slots[ev as usize].as_ref().map_or(0, |ent| {
-            let now_ns = crate::fence::now_ns();
-            let asid = ent.asid;
-            let retired = ent.slot.retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
-                self.feed.note(asid, start, end, now_ns);
-            });
-            if ent.slot.in_flight() == 0 {
-                self.clear_slot_if_idle(ev, &ent.slot);
-            }
-            retired
-        });
-        let drained = retired != 0 && !self.any_active_in_flight_locked(&slots);
-        drop(slots);
-        if drained {
-            self.maybe_clear_pmp_gpu_busy();
-        }
-        retired
+        self.retire_tier3_slots_values(cs, rs)
     }
 
     fn retire_qid_hardirq(&self, ev: u32, gpu_ts: u64) -> u32 {
@@ -11573,8 +11592,8 @@ impl Firmware {
 
     /// Hang-detection watchdog for Tier 3: logs a diagnostic snapshot if an in-flight
     /// compute or render stamp makes no progress past `hang_timeout_ms`, and queues
-    /// `tier3_event_work` if firmware opened recovery phase 1. Strictly diagnostic:
-    /// never retires fences or polls completion.
+    /// `tier3_event_work` if firmware opened recovery phase 1, a recheck is due, or
+    /// telemetry rings need draining. Strictly diagnostic: never retires fences directly.
     fn check_tier3_progress(&self) {
         let rt = self.tier3.lock().clone();
         let Some(rt) = rt else { return; };
@@ -11611,7 +11630,7 @@ impl Firmware {
             if let Some(dev) = self.dev() {
                 rt.log_stall_diagnostics(dev, timeout_ms);
             }
-            if rt.recovery_phase_open() {
+            if rt.recovery_phase_open() || rt.recheck_due() || rt.telemetry_rings_need_drain() {
                 queue_work(&self.tier3_event_work);
             }
             shim::delayed_work_arm(w, timeout_ms);

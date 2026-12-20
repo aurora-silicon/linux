@@ -115,17 +115,24 @@ pub(crate) const fn tier3_render_scratch_slot_bytes(multi_cluster: bool) -> usiz
     }
 }
 
-pub(crate) const fn tier3_render_scratch_total_bytes(multi_cluster: bool) -> usize {
-    tier3_render_scratch_slot_bytes(multi_cluster) * RENDER_PASS_SLOTS
+pub(crate) const fn tier3_render_scratch_slots_bytes(multi_cluster: bool, slots: usize) -> usize {
+    tier3_render_scratch_slot_bytes(multi_cluster) * slots
 }
 
-/// Populate `(gpu_va, size)` ranges to unmap a VM's private Tier 3 render scratch.
+pub(crate) const fn tier3_render_scratch_total_bytes(multi_cluster: bool) -> usize {
+    tier3_render_scratch_slots_bytes(multi_cluster, RENDER_PASS_SLOTS)
+}
+
+/// Populate `(gpu_va, size)` ranges to unmap a VM's private Tier 3 render scratch
+/// covering `0..mapped_slots.min(RENDER_PASS_SLOTS)`.
 pub(crate) fn tier3_render_scratch_unmap_ranges(
     multi_cluster: bool,
+    mapped_slots: usize,
     out: &mut [(u64, u64); RENDER_PASS_SLOTS * 6],
 ) -> usize {
+    let slots = mapped_slots.min(RENDER_PASS_SLOTS);
     let mut n = 0;
-    for slot in 0..RENDER_PASS_SLOTS {
+    for slot in 0..slots {
         let off = (slot as u64) * TIER3_RENDER_SLOT_STRIDE;
         out[n] = (
             TIER3_RENDER_SCENE_SCRATCH_VA + off,
@@ -162,19 +169,54 @@ pub(crate) const QUEUE_CAPACITY: u32 = 0x500;
 /// Bounded synchronous wait (in microseconds) for firmware's post-processing epilogue
 /// to advance `positions[0x00]` (`retired_cursor`) once `fw_stamp` has already advanced.
 const TIER3_EPILOGUE_WAIT_US: i64 = 2000;
+/// Short hardirq hrtimer delay (nanoseconds) while firmware finishes its post-processing
+/// epilogue (`positions[0x00]` advancing after `fw_stamp`).
+pub(crate) const TIER3_EPILOGUE_RECHECK_NS: u64 = 10_000;
+/// Maximum consecutive 10 us epilogue rechecks (~80 us total) before falling back to
+/// exponential backoff, preventing a stopped DM with its stamp ahead of its cursor from
+/// keeping the hardirq timer firing at ~100 kHz.
+pub(crate) const TIER3_EPILOGUE_MAX_TRIES: u8 = 8;
+/// Fallback hardirq hrtimer delay (nanoseconds) armed after every Tier 3 doorbell ring.
+/// On G13G 27.2 firmware at queue depth >= 2, firmware coalesces notifications and can
+/// stop emitting Notification IRQs on the active slot. If a concurrent IRQ or timer
+/// drain retires the prior flight and stops `tier3_recheck_timer` just as new work is
+/// submitted, this fallback ensures the new flights are rechecked within 500 us instead
+/// of stranding until the 5 s stall watchdog fires.
+pub(crate) const TIER3_SUBMIT_RECHECK_NS: u64 = 500_000;
 /// Exponential backoff (nanoseconds) before rechecking a Tier 3 queue that a service
 /// pass left with pipelined flights outstanding after a coalesced notification IRQ.
-/// Starts sub-ms to eliminate multi-ms pipeline stalls on short/medium compute chains
-/// (e.g. `compute.chain d=4`), then backs off rapidly to 10 ms for long-running shaders.
-pub(crate) const TIER3_RECHECK_STEPS_NS: [u64; 7] = [
-    150_000,
-    300_000,
-    600_000,
-    1_200_000,
-    2_400_000,
+/// Starts at 20 us to eliminate 150 us pipeline stalls on short/medium compute and render
+/// chains, then backs off exponentially to 10 ms for long-running shaders.
+pub(crate) const TIER3_RECHECK_STEPS_NS: [u64; 10] = [
+    20_000,
+    40_000,
+    80_000,
+    160_000,
+    320_000,
+    640_000,
+    1_280_000,
+    2_500_000,
     5_000_000,
     10_000_000,
 ];
+/// Unread telemetry record watermark before waking `tier3_event_work` to drain
+/// stats/log/trace rings (well below `V27_2_RING_RECORDS = 256` and
+/// `V27_2_TRACE_RECORDS = 512`).
+pub(crate) const TIER3_TELEM_DRAIN_THRESHOLD: u32 = 16;
+
+/// Returns whether a telemetry ring with `(prod, cons)` and capacity `records`
+/// has accumulated at least `threshold` unread records.
+pub(crate) const fn telemetry_ring_needs_drain(
+    prod: u32,
+    cons: u32,
+    records: u32,
+    threshold: u32,
+) -> bool {
+    if records == 0 || prod >= records || cons >= records {
+        return false;
+    }
+    ((prod + records - cons) % records) >= threshold
+}
 
 /// Computes `(next_delay_ns, next_step)` for the adaptive Tier 3 hrtimer recheck.
 /// Returns `(None, 0)` once no flights remain or the queue is outside its progress window;
@@ -196,6 +238,32 @@ pub(crate) const fn tier3_recheck_next(
     };
     (Some(TIER3_RECHECK_STEPS_NS[next_step as usize]), next_step)
 }
+
+/// Computes `(next_delay_ns, next_step, next_epilogue_tries)` for the adaptive Tier 3
+/// hrtimer recheck. Uses `TIER3_EPILOGUE_RECHECK_NS` while `epilogue_pending` is true
+/// and `epilogue_tries < TIER3_EPILOGUE_MAX_TRIES`, then transitions to exponential
+/// backoff (without resetting on unrelated retirements) so a stopped DM cannot keep
+/// firing the 10 us timer indefinitely.
+pub(crate) const fn tier3_recheck_next_epilogue(
+    recheck_due: bool,
+    made_progress: bool,
+    epilogue_pending: bool,
+    step: u8,
+    epilogue_tries: u8,
+) -> (Option<u64>, u8, u8) {
+    if !recheck_due {
+        return (None, 0, 0);
+    }
+    if epilogue_pending {
+        if epilogue_tries < TIER3_EPILOGUE_MAX_TRIES {
+            return (Some(TIER3_EPILOGUE_RECHECK_NS), 0, epilogue_tries + 1);
+        }
+        let (next_ns, next_step) = tier3_recheck_next(true, false, step);
+        return (next_ns, next_step, epilogue_tries);
+    }
+    let (next_ns, next_step) = tier3_recheck_next(true, made_progress, step);
+    (next_ns, next_step, 0)
+}
 /// Recovery handshake timeout (milliseconds), matching `drm/asahi/g14_v27_2.rs` (`HANDSHAKE_MS`).
 const TIER3_RECOVERY_HANDSHAKE_MS: i64 = 1000;
 /// Bounded wait (milliseconds) for stopped commands to leave DM queues after phase 3 -> 0.
@@ -204,7 +272,7 @@ const TIER3_RECOVERY_DRAIN_MS: i64 = 500;
 const TIER3_MAX_RECOVERY_ROUNDS: u32 = 4;
 /// Power-of-two in-flight tracking ring sizes (> POOL_SLOTS and > RENDER_PASS_SLOTS).
 const COMP_FLIGHT_RING: usize = 64;
-const RENDER_FLIGHT_RING: usize = 8;
+const RENDER_FLIGHT_RING: usize = 16;
 
 /// Monotonic, wrap-safe tracker for a firmware DM queue's `positions[0x00]` retired cursor.
 #[derive(Copy, Clone, Debug)]
@@ -516,6 +584,9 @@ pub(crate) enum Tier3Submit {
     Wait(Fence),
     /// Unacked tracking slots need firmware scan before reuse; caller should retry from `Backlog`.
     Retry,
+    /// Base render scratch slots are all in flight; caller should expand VM scratch outside
+    /// the submit lock and retry immediately.
+    ExpandRenderScratch,
 }
 
 fn rd32_vol(base: *mut u8, off: usize) -> u32 {
@@ -745,8 +816,12 @@ impl Tier3CompPool {
     }
 }
 
-/// Number of rotating heavy render client-scratch slots (4 allows TA/FS pipelining).
-pub(crate) const RENDER_PASS_SLOTS: usize = 4;
+/// Initial lazily-backed render client-scratch slots per VM (keeps baseline pinned memory at
+/// 4 slots until a 5th concurrent scene actually needs expansion).
+pub(crate) const RENDER_PASS_SLOTS_BASE: usize = 4;
+/// Maximum number of rotating heavy render client-scratch slots reserved in VA space
+/// (8 allows deeper TA/FS pipelining when expanded lazily from `RENDER_PASS_SLOTS_BASE`).
+pub(crate) const RENDER_PASS_SLOTS: usize = 8;
 /// Number of double-buffered firmware command/tracking slots for Tier 3 render.
 ///
 /// Decoupled from [`RENDER_PASS_SLOTS`] because firmware unlinks a retired slot's
@@ -1726,6 +1801,7 @@ impl Tier3Runtime {
                 !comp_busy && !rend_busy
             };
             if done {
+                self.drain_retired_ts();
                 return true;
             }
             if !self.healthy.load(Ordering::Acquire)
@@ -1856,10 +1932,16 @@ impl Tier3Runtime {
         let Some(s) = self.submit.try_lock() else {
             return false;
         };
-        let comp_slot_busy = s
-            .comp_slot_vm
-            .iter()
-            .any(|v| v.as_ref().is_some_and(|vm| vm.uid() == vm_uid));
+        let mut comp_retired = [0u64; COMP_QUEUES];
+        for qi in 0..COMP_QUEUES {
+            comp_retired[qi] = self.comp_slots[qi].retired_lockless();
+        }
+        let comp_slot_busy = s.comp_slot_vm.iter().enumerate().any(|(slot, v)| {
+            let stamp = s.comp_slot_stamp[slot];
+            let qi = s.comp_slot_qi[slot] as usize;
+            v.as_ref().is_some_and(|vm| vm.uid() == vm_uid)
+                && (stamp == 0 || comp_retired[qi] < stamp)
+        });
         if comp_slot_busy
             || (0..COMP_QUEUES).any(|qi| {
                 s.last_comp_vm_uid[qi] == vm_uid
@@ -1868,13 +1950,21 @@ impl Tier3Runtime {
         {
             return false;
         }
+        let render_retired = self.render_slot.retired_lockless();
+        let any_rend_in_flight = s.render.slot_state.iter().any(|st| {
+            matches!(st, RenderSlotState::InFlight { fs_stamp, .. } if render_retired < *fs_stamp)
+        });
         let rend_slot_busy = s.render.slot_state.iter().any(|st| {
-            matches!(st, RenderSlotState::InFlight { _vm, .. } if _vm.uid() == vm_uid)
-        }) || s
-            .render
-            .active_render_vm
-            .as_ref()
-            .is_some_and(|vm| vm.uid() == vm_uid);
+            matches!(
+                st,
+                RenderSlotState::InFlight { _vm, fs_stamp }
+                    if _vm.uid() == vm_uid && render_retired < *fs_stamp
+            )
+        }) || (any_rend_in_flight
+            && s.render
+                .active_render_vm
+                .as_ref()
+                .is_some_and(|vm| vm.uid() == vm_uid));
         let rend_drained = s.ta_queue.retired_cursor() == s.ta_queue.head
             && s.fs_queue.retired_cursor() == s.fs_queue.head;
         !tier3_vm_busy(rend_slot_busy, s.render.last_vm_uid, vm_uid, rend_drained)
@@ -2769,7 +2859,6 @@ impl Tier3Runtime {
                 .or_else(|| self.comp_slots.iter().find_map(|sl| sl.oldest_pending()));
             return Ok(wait_f.map_or(Tier3Submit::Retry, Tier3Submit::Wait));
         }
-
         const TIER3_RECORDS_LATE_TIMEOUT_MS: i64 = 5000;
         let busy_mask = s.comp_pool.state.busy_mask();
         let unacked_mask = s.comp_pool.state.unacked_mask();
@@ -2972,6 +3061,7 @@ impl Tier3Runtime {
         decoded: &DecodedCmd,
         ts_node: &mut Option<KBox<TsDropNode>>,
         pending_db: &mut u8,
+        allow_expand: bool,
     ) -> Result<Tier3Submit> {
         if !self.healthy.load(Ordering::Acquire) {
             return Err(ENODEV);
@@ -3067,16 +3157,22 @@ impl Tier3Runtime {
                 .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
         }
 
-        let start = s.render.next_buf;
+        let mapped = vm
+            .tier3_render_mapped_slots()
+            .clamp(RENDER_PASS_SLOTS_BASE, RENDER_PASS_SLOTS);
+        let start = s.render.next_buf % mapped;
         let mut bidx = None;
-        for i in 0..RENDER_PASS_SLOTS {
-            let idx = (start + i) % RENDER_PASS_SLOTS;
+        for i in 0..mapped {
+            let idx = (start + i) % mapped;
             if matches!(s.render.slot_state[idx], RenderSlotState::Free) {
                 bidx = Some(idx);
                 break;
             }
         }
         let Some(bidx) = bidx else {
+            if allow_expand && mapped < RENDER_PASS_SLOTS {
+                return Ok(Tier3Submit::ExpandRenderScratch);
+            }
             return Ok(self
                 .render_slot
                 .oldest_pending()
@@ -3710,7 +3806,7 @@ impl Tier3Runtime {
         };
         s.render.active_scenes += 1;
         s.render.last_fs_stamp = Some(fs_stamp);
-        s.render.next_buf = (bidx + 1) % RENDER_PASS_SLOTS;
+        s.render.next_buf = (bidx + 1) % mapped;
         *pending_db |= TIER3_DB_FS | TIER3_DB_TA;
         Ok(Tier3Submit::Submitted(fence))
     }
@@ -4157,6 +4253,29 @@ impl Tier3Runtime {
             self.abort_in_flight(EIO);
             self.recovery_gen.fetch_add(1, Ordering::AcqRel);
         }
+    }
+
+    /// Hardirq-safe check for whether any telemetry ring (stats, log, or trace)
+    /// has accumulated at least `TIER3_TELEM_DRAIN_THRESHOLD` unread records.
+    pub(crate) fn telemetry_rings_need_drain(&self) -> bool {
+        shim::dsb_ld();
+        let needs = |chan_idx: usize, base: usize, records: u32| {
+            let st = &self.channels[2 * chan_idx];
+            let prod = rd32_vol(st.cpu, base + 0x20);
+            let cons = rd32_vol(st.cpu, base);
+            telemetry_ring_needs_drain(prod, cons, records, TIER3_TELEM_DRAIN_THRESHOLD)
+        };
+        if needs(V27_2_CHAN_STATS, 0, V27_2_RING_RECORDS)
+            || needs(V27_2_CHAN_TRACE, 0, V27_2_TRACE_RECORDS)
+        {
+            return true;
+        }
+        for thread in 0..V27_2_LOG_THREADS {
+            if needs(V27_2_CHAN_LOG, thread * 0x30, V27_2_RING_RECORDS) {
+                return true;
+            }
+        }
+        false
     }
 
     fn drain_telemetry_rings(&self) {

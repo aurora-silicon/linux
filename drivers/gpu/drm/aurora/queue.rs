@@ -10242,23 +10242,45 @@ impl Queue {
         self.pick_render_pair(g, join, spread, from_ring, unclaim_sibling).unwrap_or(0)
     }
 
-    fn tier3_active_fence(g: &QueueInner) -> Option<Fence> {
+    fn tier3_active_fences(g: &QueueInner) -> ([Option<Fence>; 2], usize) {
+        let mut out: [Option<Fence>; 2] = [None, None];
+        let mut n = 0;
         for slot in [&g.tier3_render_fence, &g.tier3_comp_fence] {
             if let Some(f) = slot.as_ref().filter(|f| !shim::fence_is_signaled(f.raw())) {
-                return Some(f.clone());
+                out[n] = Some(f.clone());
+                n += 1;
             }
         }
-        None
+        (out, n)
     }
 
-    fn resolve_tier3_deferred(d: Deferred, leaf: Option<Fence>, err: Option<Error>) {
+    fn resolve_tier3_deferred_many(
+        d: Deferred,
+        active: &[Option<Fence>],
+        err: Option<Error>,
+    ) {
         let _ts = d.ts_writes;
         let Some(out) = d.out else { return; };
         let mut leaves = [core::ptr::null_mut(); OUT_LEAVES];
-        if let Some(f) = leaf.as_ref() {
-            leaves[0] = f.raw();
+        let mut n = 0;
+        for f in active.iter().flatten() {
+            if n >= OUT_LEAVES {
+                break;
+            }
+            leaves[n] = f.raw();
+            n += 1;
         }
-        shim::out_resolve(&out, &leaves, err);
+        shim::out_resolve(&out, &leaves[..n], err);
+    }
+
+    fn tier3_compute_waits_prior_render(cmd: &DecodedCmd) -> bool {
+        u32::from(cmd.pkt_type) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE
+            && cmd.compute.prior_render != 0
+    }
+
+    fn tier3_render_waits_prior_compute(cmd: &DecodedCmd) -> bool {
+        u32::from(cmd.pkt_type) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER
+            && (cmd.render.ta_prior_compute != 0 || cmd.render.frag_prior_compute != 0)
     }
 
     fn tier3_render_waits_prior_render(cmd: &DecodedCmd) -> bool {
@@ -10280,14 +10302,19 @@ impl Queue {
         if !is_compute && !is_render {
             return Ok(Tier3Submit::Submitted(shim::fence_stub()));
         }
-        /* Keep strict per-queue FIFO ordering across compute <-> render transitions. */
-        let other = if is_compute {
-            &g.tier3_render_fence
-        } else {
-            &g.tier3_comp_fence
-        };
-        if let Some(f) = other.as_ref().filter(|f| !shim::fence_is_signaled(f.raw())) {
-            return Ok(Tier3Submit::Wait(f.clone()));
+        /* Honor explicit cross-engine dependencies (prior_render / prior_compute).
+         * Serialized userspace sets 1; independent commands set 0 and may overlap. */
+        let wait_other = (is_compute && Self::tier3_compute_waits_prior_render(cmd))
+            || (is_render && Self::tier3_render_waits_prior_compute(cmd));
+        if wait_other {
+            let other = if is_compute {
+                &g.tier3_render_fence
+            } else {
+                &g.tier3_comp_fence
+            };
+            if let Some(f) = other.as_ref().filter(|f| !shim::fence_is_signaled(f.raw())) {
+                return Ok(Tier3Submit::Wait(f.clone()));
+            }
         }
         /* Tier3Runtime pipelines TA immediately ahead of prior FS without an
          * FS->TA firmware barrier. When a render's vertex/tiling half depends
@@ -10327,13 +10354,31 @@ impl Queue {
             }
             r
         } else {
-            self.fw.submit_tier3_render(
-                &self.vm,
-                self.usc_exec_base,
-                cmd,
-                &mut ts_node,
-                pending_db,
-            )
+            let mut allow_expand = true;
+            loop {
+                let r = self.fw.submit_tier3_render(
+                    &self.vm,
+                    self.usc_exec_base,
+                    cmd,
+                    &mut ts_node,
+                    pending_db,
+                    allow_expand,
+                );
+                if matches!(r, Ok(Tier3Submit::ExpandRenderScratch)) {
+                    match self.vm.expand_tier3_render_scratch() {
+                        Ok(()) => {
+                            allow_expand = false;
+                            continue;
+                        }
+                        Err(e) if e == ENOMEM => {
+                            allow_expand = false;
+                            continue;
+                        }
+                        Err(e) => break Err(e),
+                    }
+                }
+                break r;
+            }
         };
         if let Some(ts) = ts_node {
             if matches!(res, Ok(Tier3Submit::Wait(_) | Tier3Submit::Retry)) {
@@ -10387,7 +10432,7 @@ impl Queue {
                     EIO
                 };
                 drop(g);
-                Self::resolve_tier3_deferred(d, None, Some(err));
+                Self::resolve_tier3_deferred_many(d, &[], Some(err));
                 return Ok(Next::Done);
             }
             if let Some(w) = d.pending_wait() {
@@ -10396,7 +10441,7 @@ impl Queue {
             }
             if d.failed {
                 drop(g);
-                Self::resolve_tier3_deferred(d, None, Some(ECANCELED));
+                Self::resolve_tier3_deferred_many(d, &[], Some(ECANCELED));
                 return Ok(Next::Done);
             }
             if d.next < d.cmds.len() {
@@ -10421,7 +10466,7 @@ impl Queue {
                         g.backlog[0].put_back(d);
                         return Ok(Next::Wait(wf));
                     }
-                    Ok(Tier3Submit::Retry) => {
+                    Ok(Tier3Submit::Retry | Tier3Submit::ExpandRenderScratch) => {
                         let _ = self.fw.ring_tier3_doorbells(pending_db);
                         if pending_db != 0 {
                             self.fw.arm_progress_watchdog();
@@ -10435,7 +10480,7 @@ impl Queue {
                             self.fw.arm_progress_watchdog();
                         }
                         drop(g);
-                        Self::resolve_tier3_deferred(d, None, Some(e));
+                        Self::resolve_tier3_deferred_many(d, &[], Some(e));
                         return Ok(Next::Done);
                     }
                 }
@@ -10444,9 +10489,15 @@ impl Queue {
             if pending_db != 0 {
                 self.fw.arm_progress_watchdog();
             }
-            let leaf = last_fence.or_else(|| Self::tier3_active_fence(&g));
+            let (mut active, mut n) = Self::tier3_active_fences(&g);
+            if n == 0 {
+                if let Some(f) = last_fence {
+                    active[0] = Some(f);
+                    n = 1;
+                }
+            }
             drop(g);
-            Self::resolve_tier3_deferred(d, leaf, db_res.err());
+            Self::resolve_tier3_deferred_many(d, &active[..n], db_res.err());
             return Ok(Next::Done);
         };
 
@@ -10509,6 +10560,27 @@ impl Queue {
         if !waits.is_empty() || !inputs.is_empty() || !g.backlog[0].is_empty() {
             defer_from = Some((0, None));
         } else if !cmds.is_empty() {
+            let has_render = cmds.iter().any(|c| {
+                u32::from(c.pkt_type) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER
+            }) || g
+                .tier3_render_fence
+                .as_ref()
+                .is_some_and(|f| !shim::fence_is_signaled(f.raw()));
+            let has_compute = cmds.iter().any(|c| {
+                u32::from(c.pkt_type) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE
+            }) || g
+                .tier3_comp_fence
+                .as_ref()
+                .is_some_and(|f| !shim::fence_is_signaled(f.raw()));
+            if has_render && has_compute && out.fence.is_none() {
+                out.fence = shim::OutFence::new();
+                if out.fence.is_none() {
+                    g.cmds_scratch = cmds;
+                    g.cmd_scratch = Some(cmd_scratch);
+                    drop(g);
+                    return self.kick_failed(ENOMEM, false, outputs, out).map(|()| Next::Done);
+                }
+            }
             self.fw.poke_clpc();
             self.vm.mark_binding_published();
             for (ci, cmd) in cmds.iter().enumerate() {
@@ -10521,7 +10593,7 @@ impl Queue {
                         defer_from = Some((ci, Some(wf)));
                         break;
                     }
-                    Ok(Tier3Submit::Retry) => {
+                    Ok(Tier3Submit::Retry | Tier3Submit::ExpandRenderScratch) => {
                         defer_from = Some((ci, None));
                         break;
                     }
@@ -10601,12 +10673,30 @@ impl Queue {
             return self.kept_outputs(defer_res, any_submitted, outputs, out);
         }
 
-        let fence = last_fence
-            .or_else(|| Self::tier3_active_fence(&g))
-            .unwrap_or_else(shim::fence_stub);
+        let (mut active, mut n) = Self::tier3_active_fences(&g);
+        if n == 0 {
+            if let Some(f) = last_fence {
+                active[0] = Some(f);
+                n = 1;
+            }
+        }
         g.cmds_scratch = cmds;
         g.cmd_scratch = Some(cmd_scratch);
         drop(g);
+        let fence = match n {
+            0 => shim::fence_stub(),
+            1 => active[0].take().unwrap_or_else(shim::fence_stub),
+            _ => {
+                let Some(of) = out.fence.take() else {
+                    return self.kick_failed(EIO, any_submitted, outputs, out).map(|()| Next::Done);
+                };
+                let leaves = [
+                    active[0].as_ref().map_or(core::ptr::null_mut(), |f| f.raw()),
+                    active[1].as_ref().map_or(core::ptr::null_mut(), |f| f.raw()),
+                ];
+                of.arm(&leaves[..n], None)
+            }
+        };
         outputs.attach(fence, Some(&self.progress_timeline))?;
         Ok(Next::Done)
     }
@@ -14971,6 +15061,29 @@ mod kick_output_tests {
         .unwrap();
         assert!(pool_keep(true, g18_covered).is_none());
         sksm_slot.abort_all(ECANCELED);
+    }
+    #[test]
+    fn test_tier3_cross_engine_prior_gating() {
+        let mut comp = DecodedCmd::zeroed();
+        comp.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+        assert!(!Queue::tier3_compute_waits_prior_render(&comp));
+        assert!(!Queue::tier3_render_waits_prior_compute(&comp));
+        comp.compute.prior_render = 1;
+        assert!(Queue::tier3_compute_waits_prior_render(&comp));
+        comp.compute.prior_render = 3;
+        assert!(Queue::tier3_compute_waits_prior_render(&comp));
+
+        let mut rend = DecodedCmd::zeroed();
+        rend.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+        assert!(!Queue::tier3_render_waits_prior_compute(&rend));
+        assert!(!Queue::tier3_compute_waits_prior_render(&rend));
+        rend.render.ta_prior_compute = 1;
+        assert!(Queue::tier3_render_waits_prior_compute(&rend));
+        rend.render.ta_prior_compute = 0;
+        rend.render.frag_prior_compute = 2;
+        assert!(Queue::tier3_render_waits_prior_compute(&rend));
+        rend.render.ta_prior_compute = 1;
+        assert!(Queue::tier3_render_waits_prior_compute(&rend));
     }
 }
 

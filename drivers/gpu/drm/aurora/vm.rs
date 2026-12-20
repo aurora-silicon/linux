@@ -1490,6 +1490,8 @@ unsafe impl Send for WnTable {}
 
 struct VmTier3RenderScratch {
     mem: PinnedPages,
+    ext_mem: Option<PinnedPages>,
+    mapped_slots: usize,
     multi_cluster: bool,
 }
 
@@ -1577,6 +1579,7 @@ pub(crate) struct Vm {
     #[pin]
     tier3_render_scratch: Mutex<Option<VmTier3RenderScratch>>,
     tier3_render_epoch: AtomicU64,
+    tier3_render_mapped_slots: AtomicU8,
     #[pin]
     classic_scs: Mutex<Option<KBox<VmClassicScs>>>,
     classic_scs_seeds: AtomicU32,
@@ -1712,6 +1715,7 @@ impl Vm {
                 classic_compute_mapped: AtomicBool::new(false),
                 tier3_render_scratch <- new_mutex!(None),
                 tier3_render_epoch: AtomicU64::new(u64::MAX),
+                tier3_render_mapped_slots: AtomicU8::new(0),
                 classic_scs <- new_mutex!(None),
                 classic_scs_seeds: AtomicU32::new(0),
                 classic_scs_render <- new_mutex!(None),
@@ -4295,41 +4299,20 @@ impl Vm {
         res
     }
 
-    /// Lazily allocate and map private per-VM Tier 3 render scratch buffers
-    /// (`scene_scratch`, `tpc_buf`, `tilemap_buf`, `aux_fb`, plus multi-cluster buffers)
-    /// across all `RENDER_PASS_SLOTS` slots so cross-VM switches require zero WC scrubbing.
-    /// When `recovery_epoch` advances after a GPU recovery, zeroes the VM's scratch outside
-    /// the device submit lock before reuse.
-    pub(crate) fn ensure_tier3_render_scratch(
+    fn map_tier3_render_scratch_slots(
         &self,
+        mem: &PinnedPages,
+        slot_start: usize,
+        slot_count: usize,
         multi_cluster: bool,
-        epoch: &AtomicU64,
-    ) -> Result<u64> {
-        let recovery_epoch = epoch.load(Ordering::Acquire);
-        if self.tier3_render_epoch.load(Ordering::Acquire) == recovery_epoch {
-            return Ok(recovery_epoch);
-        }
-        let mut slot = self.tier3_render_scratch.lock();
-        // Another queue may already be using this VM's scratch after recovery.
-        // Never scrub it on behalf of a generation sampled before the lock.
-        let recovery_epoch = epoch.load(Ordering::Acquire);
-        if self.tier3_render_epoch.load(Ordering::Acquire) == recovery_epoch {
-            return Ok(recovery_epoch);
-        }
-        if let Some(ref sc) = *slot {
-            sc.mem.zero(0, sc.mem.size())?;
-            self.tier3_render_epoch
-                .store(recovery_epoch, Ordering::Release);
-            return Ok(recovery_epoch);
-        }
+    ) -> Result {
         use crate::v27_2_rt as t3;
         let slot_bytes = t3::tier3_render_scratch_slot_bytes(multi_cluster);
-        let total_bytes = t3::tier3_render_scratch_total_bytes(multi_cluster);
-        let mem = PinnedPages::new(self.raw_dev, total_bytes)?;
-        let entries = t3::RENDER_PASS_SLOTS * if multi_cluster { 6 } else { 4 };
+        let entries = slot_count * if multi_cluster { 6 } else { 4 };
         let mut batch: KVec<(u64, &[u64], u64)> = KVec::with_capacity(entries, GFP_KERNEL)?;
-        for s in 0..t3::RENDER_PASS_SLOTS {
-            let base = s * slot_bytes;
+        for i in 0..slot_count {
+            let s = slot_start + i;
+            let base = i * slot_bytes;
             let va_off = (s as u64) * t3::TIER3_RENDER_SLOT_STRIDE;
             batch.push(
                 (
@@ -4395,15 +4378,93 @@ impl Vm {
                 )?;
             }
         }
-        self.map_internal_batch(&batch)?;
-        drop(batch);
-        *slot = Some(VmTier3RenderScratch { mem, multi_cluster });
+        self.map_internal_batch(&batch)
+    }
+
+    #[inline]
+    pub(crate) fn tier3_render_mapped_slots(&self) -> usize {
+        self.tier3_render_mapped_slots.load(Ordering::Acquire) as usize
+    }
+
+    /// Lazily allocate and map private per-VM Tier 3 render scratch buffers
+    /// (`scene_scratch`, `tpc_buf`, `tilemap_buf`, `aux_fb`, plus multi-cluster buffers).
+    /// Initially backs only `RENDER_PASS_SLOTS_BASE` (4) slots so idle or shallow VMs do
+    /// not pin all 8 slots upfront; slots `4..8` are expanded on demand by
+    /// `expand_tier3_render_scratch`.
+    /// When `recovery_epoch` advances after a GPU recovery, zeroes the VM's scratch outside
+    /// the device submit lock before reuse.
+    pub(crate) fn ensure_tier3_render_scratch(
+        &self,
+        multi_cluster: bool,
+        epoch: &AtomicU64,
+    ) -> Result<u64> {
+        let recovery_epoch = epoch.load(Ordering::Acquire);
+        if self.tier3_render_epoch.load(Ordering::Acquire) == recovery_epoch {
+            return Ok(recovery_epoch);
+        }
+        let mut slot = self.tier3_render_scratch.lock();
+        // Another queue may already be using this VM's scratch after recovery.
+        // Never scrub it on behalf of a generation sampled before the lock.
+        let recovery_epoch = epoch.load(Ordering::Acquire);
+        if self.tier3_render_epoch.load(Ordering::Acquire) == recovery_epoch {
+            return Ok(recovery_epoch);
+        }
+        if let Some(ref sc) = *slot {
+            sc.mem.zero(0, sc.mem.size())?;
+            if let Some(ref ext) = sc.ext_mem {
+                ext.zero(0, ext.size())?;
+            }
+            self.tier3_render_epoch
+                .store(recovery_epoch, Ordering::Release);
+            return Ok(recovery_epoch);
+        }
+        use crate::v27_2_rt as t3;
+        let base_slots = t3::RENDER_PASS_SLOTS_BASE;
+        let base_bytes = t3::tier3_render_scratch_slots_bytes(multi_cluster, base_slots);
+        let mem = PinnedPages::new(self.raw_dev, base_bytes)?;
+        self.map_tier3_render_scratch_slots(&mem, 0, base_slots, multi_cluster)?;
+        *slot = Some(VmTier3RenderScratch {
+            mem,
+            ext_mem: None,
+            mapped_slots: base_slots,
+            multi_cluster,
+        });
+        self.tier3_render_mapped_slots
+            .store(base_slots as u8, Ordering::Release);
         self.tier3_render_epoch
             .store(recovery_epoch, Ordering::Release);
         Ok(recovery_epoch)
     }
 
-    /// Zero all pipelined `tpc_buf` slots for this VM before answering a Tier 3
+    /// Lazily allocate and map the upper render scratch slots
+    /// (`RENDER_PASS_SLOTS_BASE..RENDER_PASS_SLOTS`) for an already-live VM when a
+    /// concurrent burst exceeds the initial 4 slots.
+    pub(crate) fn expand_tier3_render_scratch(&self) -> Result {
+        use crate::v27_2_rt as t3;
+        let mut slot = self.tier3_render_scratch.lock();
+        let Some(ref mut sc) = *slot else {
+            return Err(EINVAL);
+        };
+        if sc.ext_mem.is_some() {
+            return Ok(());
+        }
+        let ext_slots = t3::RENDER_PASS_SLOTS - t3::RENDER_PASS_SLOTS_BASE;
+        let ext_bytes = t3::tier3_render_scratch_slots_bytes(sc.multi_cluster, ext_slots);
+        let ext = PinnedPages::new(self.raw_dev, ext_bytes)?;
+        self.map_tier3_render_scratch_slots(
+            &ext,
+            t3::RENDER_PASS_SLOTS_BASE,
+            ext_slots,
+            sc.multi_cluster,
+        )?;
+        sc.ext_mem = Some(ext);
+        sc.mapped_slots = t3::RENDER_PASS_SLOTS;
+        self.tier3_render_mapped_slots
+            .store(t3::RENDER_PASS_SLOTS as u8, Ordering::Release);
+        Ok(())
+    }
+
+    /// Zero all mapped pipelined `tpc_buf` slots for this VM before answering a Tier 3
     /// recovery round that reports a stopped tiler.
     pub(crate) fn zero_tier3_render_tpc(&self) -> Result {
         use crate::v27_2_rt as t3;
@@ -4412,9 +4473,17 @@ impl Vm {
             return Ok(());
         };
         let slot_bytes = t3::tier3_render_scratch_slot_bytes(sc.multi_cluster);
-        for s in 0..t3::RENDER_PASS_SLOTS {
+        for s in 0..t3::RENDER_PASS_SLOTS_BASE {
             sc.mem
                 .zero(s * slot_bytes + t3::RENDER_SCRATCH_TPC_OFF, t3::RENDER_TPC_BYTES)?;
+        }
+        if let Some(ref ext) = sc.ext_mem {
+            for i in 0..(t3::RENDER_PASS_SLOTS - t3::RENDER_PASS_SLOTS_BASE) {
+                ext.zero(
+                    i * slot_bytes + t3::RENDER_SCRATCH_TPC_OFF,
+                    t3::RENDER_TPC_BYTES,
+                )?;
+            }
         }
         Ok(())
     }
@@ -4743,6 +4812,7 @@ impl PinnedDrop for Vm {
             let mut ranges = [(0u64, 0u64); crate::v27_2_rt::RENDER_PASS_SLOTS * 6];
             let n = crate::v27_2_rt::tier3_render_scratch_unmap_ranges(
                 sc.multi_cluster,
+                sc.mapped_slots,
                 &mut ranges,
             );
             self.unmap_internal_ranges(&ranges[..n]);
