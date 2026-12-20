@@ -1213,6 +1213,11 @@ impl ClassicEngineTrack {
         })
     }
 
+    #[inline(never)]
+    fn new_boxed() -> Result<KBox<Self>> {
+        Ok(KBox::new(Self::new()?, GFP_KERNEL)?)
+    }
+
     fn alloc_gate(gate_ctx: &FenceContexts) -> Option<Fence> {
         gate_ctx
             .new_fence_with_flags(0, ClassicGateData, GFP_NOWAIT)
@@ -4734,6 +4739,12 @@ impl Drop for RtkGuard<'_> {
     fn drop(&mut self) { self.fw.rtk_users.fetch_sub(1, Ordering::Release); }
 }
 
+// Keep per-queue accounting initialization out of the firmware boot frame.
+#[inline(never)]
+fn new_sksm_qos() -> Result<Arc<SksmQos>> {
+    Arc::pin_init(SksmQos::new(), GFP_KERNEL)
+}
+
 #[inline(never)]
 fn new_owned_init_data(profile: &'static AbiProfile) -> Result<KBox<OwnedInitData>> {
     KBox::init(
@@ -4977,7 +4988,7 @@ impl Firmware {
         let directory = kernel::debugfs::Dir::new(c"drm-aurora");
         let view = CachedPoolView(pool.clone());
         let progress = shim::Progress::new()?;
-        let classic_engine_track = ClassicEngineTrack::new()?;
+        let classic_engine_track_init = ClassicEngineTrack::new_boxed()?;
         let mbox_pri = if !spec.is_classic_or_tier3() {
             shim::mbox_get(raw_dev, 0)
         } else { core::ptr::null_mut() };
@@ -4996,7 +5007,7 @@ impl Firmware {
         let sgx_210c_val = if !spec.is_tier3() && !sgx.base.is_null() && sgx.size > 0xe01484 {
             sgx.read32(0xe01480) & 0xf
         } else { 0 };
-        let sksm_qos = Arc::pin_init(SksmQos::new(), GFP_KERNEL)?;
+        let sksm_qos = new_sksm_qos()?;
         let classic_initbm_live = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
         let (max_non_top_cap, top_cap) = shim::cpu_capacity_bounds();
         let wait_util_min = top_cpu_util_min(max_non_top_cap, top_cap);
@@ -5017,7 +5028,6 @@ impl Firmware {
             }),
             GFP_KERNEL,
         )?;
-        let classic_engine_track_init = KBox::new(classic_engine_track, GFP_KERNEL)?;
         let classic_scs_bound_init = KBox::init(
             pin_init::init_array_from_fn(|_| ScsBinding::NONE),
             GFP_KERNEL,
@@ -5182,7 +5192,8 @@ impl Firmware {
                 clpc_set_lock <- new_mutex!(()),
                 clpc_raw: AtomicU64::new(0), clpc_poking: AtomicU32::new(0),
                 pmp_floor_busy <- new_spinlock_irq!(false),
-                feed: FeedDetector::new_gated(crate::fence::COMMAND_TIMESTAMP_HZ),
+                // Avoid staging the per-ASID arrays on the stack before pinning.
+                feed: const { FeedDetector::new_gated(crate::fence::COMMAND_TIMESTAMP_HZ) },
                 feed_qos: AtomicU64::new(0), feed_work: AtomicU64::new(0),
                 rx_util_applied: AtomicI32::new(-1),
                 wait_util_min, backlog_util_min,
