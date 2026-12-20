@@ -527,7 +527,7 @@ mod tests {
             checks!(core::ptr::eq(ok!(s.m5), board), var != 'D' || ok!(s.m5).g17d_forms);
         }
         for spec in chip::CHIPS.iter().filter(|s| s.m5.is_none()) {
-            let cross = spec.has_flag(chip::CHIP_F_RENDER_CROSS_WAITS) || spec.is_classic_g16();
+            let cross = spec.has_flag(chip::CHIP_F_RENDER_CROSS_WAITS);
             let comp = !spec.is_classic_or_tier3() || spec.is_classic_g16();
             eqs!(compute(spec) => (1, comp, false, cross));
         }
@@ -14213,7 +14213,13 @@ mod tests {
     fn test_classic_cross_queue_pin_and_adoption() {
         use kernel::dma_fence::RawDmaFence;
         use kernel::sync::Arc;
-        let pin = ok!(fw::ClassicPipePin::new(0x21, 0x70_0001_0000, false));
+        let g16g = ok!(chip::lookup_by_id(0x8132));
+        checks!(
+            g16g.firmware_cross_waits(),
+            !g16g.firmware_render_cross_waits(),
+            !g16g.compute_visible_completion(),
+        );
+        let pin = ok!(fw::ClassicPipePin::new(0x21, 0x70_0001_0000));
         eqs!(pin.pin_count() => 0);
         pin.vm_id.store(42, core::sync::atomic::Ordering::Release);
         pin.rgen.store(7, core::sync::atomic::Ordering::Release);

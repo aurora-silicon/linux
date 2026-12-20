@@ -8535,7 +8535,7 @@ impl Queue {
         for slot in cross_pins.iter_mut() {
             let Some((pin, src, prod_fence)) = slot.take() else { continue; };
             let bar_off = cb_off + (usize::from(prior_render_bar.is_some()) + cross_bar_count) * 0x40;
-            let hold = is_g15_abi || pin.had_initbm() || self.fw.classic_initbm_in_flight();
+            let hold = is_g15_abi || self.fw.classic_initbm_in_flight();
             // SAFETY: `bar_off + 0x40 <= CL_WORK_TOTAL_BYTES` and `CL_RING_OFF` is a 256-entry ring.
             unsafe {
                 push_classic_barrier(
@@ -8547,7 +8547,7 @@ impl Queue {
             self.stamp_slot.set_classic_pin(stamp_val, pin);
             cross_bar_count += 1;
         }
-        if cross_bar_count != 0 {
+        if cross_bar_count != 0 || fw_waits.has_pending() {
             fw_waits.mark_classic_taken(true, 0);
         }
         pipe.pin.vm_id.store(self.vm.id, Ordering::Release);
@@ -9057,7 +9057,6 @@ impl Queue {
         cmds: &[DecodedCmd], ci: usize, stamp_prep: &mut StampPrep, room: &mut Option<RingRoom<'a>>,
         room2: &mut Option<RingRoom<'a>>, classic_render: Option<(ClassicRenderGuard<'_>, u64)>,
         classic_guard: Option<crate::fw::ClassicSubmitGuard<'a>>,
-        cross_pins: &mut [Option<(crate::fw::ClassicPipePinGuard, FwSource, Fence)>; 2],
         render_scs: crate::rt::classic::Seeds, is_g15_abi: bool, drained: bool, long: bool,
         has_replay: bool, manager_freed: &mut Option<Arc<crate::vm::ClassicScsFw>>,
     ) -> Result<Fence> {
@@ -9297,31 +9296,6 @@ impl Queue {
                 ta_waited_kick = kick;
             }
         }
-        let mut cross_bar_count = 0usize;
-        for slot in cross_pins.iter_mut() {
-            let Some((pin, src, prod_fence)) = slot.take() else { continue; };
-            let bar_off = ta_bar_off + 0xc0 + cross_bar_count * 0x40;
-            let hold = is_g15_abi || pin.had_initbm() || acq.init_buffer || initbm_live;
-            // SAFETY: `bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
-            unsafe {
-                push_classic_barrier(
-                    rw, bar_off, rgc, CL_R_TA_RING_OFF, &mut ta_head,
-                    pin.user_stamp_va(), src.ts as u32, pin.event_id(), target_stamp, hold,
-                );
-            }
-            st.stamp_slot.set_producer(stamp_val, &prod_fence);
-            st.stamp_slot.set_classic_pin(stamp_val, pin);
-            cross_bar_count += 1;
-        }
-        if cross_bar_count != 0 {
-            fw_waits.mark_classic_taken(false, 0);
-        }
-        pipe.pin.vm_id.store(self.vm.id, Ordering::Release);
-        pipe.pin.rgen.store(prepared_rgen, Ordering::Release);
-        pipe.pin.had_initbm.store(
-            acq.init_buffer || st.stamp_slot.has_initbm_pending(),
-            Ordering::Release,
-        );
         // SAFETY: `CL_R_TA_RING_OFF` lies in `rgc`; threshold & qstate lie inside `rg`.
         unsafe {
             push_classic_ring(rgc, CL_R_TA_RING_OFF, &mut ta_head, prefs.ta_work);
@@ -9388,7 +9362,7 @@ impl Queue {
             && crate::fw::classic_ioctl_coalesce_eligible(
                 pending_renders, is_first_r, acq.init_buffer, false,
                 ct_wait.is_some() || ta_comp_bar.is_some() || frag_comp_bar.is_some(),
-                cross_bar_count != 0 || fw_waits.has_pending(), drained,
+                fw_waits.has_pending(), drained,
                 self.fw.classic_waiter_count(),
             );
         if let (Some(mut fs_room), Some(mut ta_room)) = (room.take(), room2.take()) {
@@ -9423,19 +9397,6 @@ impl Queue {
             *manager_freed = pipe.scs_bound.bind(page, &fence);
         }
         if !self.fw.is_healthy() { st.stamp_slot.abort_all(EIO); }
-        if self.spec.firmware_render_cross_waits() {
-            fence::export_source(
-                &fence,
-                FwSource {
-                    qid: pipe.fs_event_id,
-                    ts: u64::from(target_stamp),
-                    render: true,
-                    vm: self.vm.id,
-                    gen: prepared_rgen,
-                    has_host_ts: st.stamp_slot.host_timestamps_pending(),
-                },
-            );
-        }
         drop(rp_guard);
         if let Some(guard) = classic_guard {
             guard.finish_render(fence.clone(), acq.init_buffer);
@@ -11657,17 +11618,21 @@ impl Queue {
                     let mut classic_cross_pins: [Option<(
                         crate::fw::ClassicPipePinGuard, FwSource, Fence,
                     )>; 2] = [const { None }; 2];
-                    if self.spec.is_classic_g16() && fw_waits.has_pending() {
+                    if self.spec.is_classic_g16() && is_compute && can_fw_wait
+                        && fw_waits.has_pending()
+                    {
                         let mut srcs: [Option<(FwSource, Fence)>; 2] = [const { None }; 2];
-                        let own_ev = if is_compute {
-                            g.classic_comp.as_ref().map(|cp| cp.event_id)
-                        } else { None };
+                        let own_ev = g.classic_comp.as_ref().map(|cp| cp.event_id);
                         let n = fw_waits.peek_classic_sources(
-                            is_compute, channel, own_ev, &mut srcs,
+                            true, channel, own_ev, &mut srcs,
                         );
                         let mut unpinnable = None;
                         for (i, entry) in srcs[..n].iter_mut().enumerate() {
                             let Some((src, f)) = entry.take() else { continue; };
+                            if src.render {
+                                unpinnable = Some(f);
+                                break;
+                            }
                             if shim::fence_is_signaled(f.raw()) {
                                 if shim::fence_error(f.raw()) < 0 {
                                     unpinnable = Some(f);
@@ -11676,7 +11641,7 @@ impl Queue {
                                 continue;
                             }
                             if let Some(pin) = self.fw.pin_classic_producer(
-                                src.qid, self.vm.id, prep_rgen, src.render,
+                                src.qid, self.vm.id, prep_rgen,
                             ) {
                                 classic_cross_pins[i] = Some((pin, src, f));
                             } else {
@@ -11710,7 +11675,7 @@ impl Queue {
                         self.submit_classic_render(
                             &mut g, &mut db, &mut head, prepared_ts, fw_waits, cmd, &cmds, ci,
                             &mut stamp_prep, &mut room, &mut room2, classic_render.take(),
-                            classic_guard.take(), &mut classic_cross_pins, render_scs, is_g15_abi,
+                            classic_guard.take(), render_scs, is_g15_abi,
                             drained, long, has_replay, &mut _manager_freed,
                         )?
                     } else {

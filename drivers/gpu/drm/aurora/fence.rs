@@ -1843,18 +1843,6 @@ impl StampSlot {
         drop(pin);
     }
 
-    pub(crate) fn has_initbm_pending(&self) -> bool {
-        let g = self.inner.lock();
-        let mut i = g.tail;
-        while i != g.head {
-            if g.ring[i & STAMP_RING_MASK].initbm {
-                return true;
-            }
-            i = i.wrapping_add(1);
-        }
-        false
-    }
-
     pub(crate) fn set_producer(&self, stamp: u64, producer: &Fence) {
         let mut g = self.inner.lock();
         let mut i = g.tail;
