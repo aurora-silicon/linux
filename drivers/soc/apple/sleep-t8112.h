@@ -186,6 +186,9 @@ static struct {
 	u32 tvm_saved[ARRAY_SIZE(t8112_tvm)];
 	u32 auto_saved[ARRAY_SIZE(t8112_auto_off)];
 	u32 dcs_saved;
+	/* P cluster word as the wake raised it, and after its up-done latch was cleared */
+	u32 p_cluster_up;
+	u32 p_cluster_cleared;
 	u32 dcs_down_val;
 	u32 dcs_wake;
 	u32 dcs_up_val;
@@ -879,7 +882,27 @@ static void t8112_sleep_wake(struct apple_sleep *s)
 	s->cluster_e_ret = readl_poll_timeout_atomic(s->cluster + T8112_CLUSTER_E, val,
 						     !(val & T8103_CLUSTER_BUSY), 1,
 						     CLUSTER_TIMEOUT_US);
+	/*
+	 * The P cluster's up sequence latches CLUSTER_UP_DONE, and nothing else
+	 * clears it: a cold boot leaves the word at CLUSTER_ON (0xf), every wake
+	 * left 0x2f. With it latched, a PMGR power switch raised while every P
+	 * core sits in CPU PD stalls until a P core runs again: ane_base took
+	 * 0.1-10 ms instead of 40-60 us, past its 5 ms budget (linux#4532).
+	 * Wait for the up sequence, then clear the latch by writing it, as the
+	 * AVE complex's is cleared.
+	 */
 	writel(CLUSTER_ON, s->cluster + T8112_CLUSTER_P);
+	s->cluster_p_ret = readl_poll_timeout_atomic(s->cluster + T8112_CLUSTER_P, val,
+						     val & CLUSTER_UP_DONE, 1,
+						     CLUSTER_TIMEOUT_US);
+	t8112.p_cluster_up = val;
+	if (!s->cluster_p_ret) {
+		writel(CLUSTER_ON | CLUSTER_UP_DONE, s->cluster + T8112_CLUSTER_P);
+		s->cluster_p_ret = readl_poll_timeout_atomic(s->cluster + T8112_CLUSTER_P, val,
+							     !(val & CLUSTER_UP_DONE), 1,
+							     CLUSTER_TIMEOUT_US);
+	}
+	t8112.p_cluster_cleared = readl(s->cluster + T8112_CLUSTER_P);
 
 	writel(PWRGATE_ON, s->pwrgate + s->soc->pwrgate_wake[0]);
 	writel(PWRGATE_ON, s->pwrgate + s->soc->pwrgate_wake[1]);
@@ -1141,12 +1164,13 @@ static void t8112_sleep_finish(struct apple_sleep *s)
 		 t8112.wake_entry[0], t8112.wake_entry[1], t8112.wake_entry[2],
 		 t8112.wake_entry[3], t8112.wake_entry[4], t8112.wake_entry[5],
 		 t8112.wake_entry[6], t8112.wake_entry[7]);
-	dev_info(s->dev, "T8112: spmi vec=%#x->%#x wake=%#x ack=%#x->%#x dcs=%#x->%#x(%s)->%#x->%#x(%s) agx=%u gfx_err=%d\n",
+	dev_info(s->dev, "T8112: spmi vec=%#x->%#x wake=%#x ack=%#x->%#x dcs=%#x->%#x(%s)->%#x->%#x(%s) agx=%u gfx_err=%d p=%#x->%#x\n",
 		 t8112.spmi_vec_saved, t8112.spmi_vec_commit, t8112.spmi_vec_wake,
 		 t8112.spmi_ack_commit, t8112.spmi_ack_wake,
 		 t8112.dcs_saved, t8112.dcs_down_val, t8112.dcs_down_ok ? "ok" : "stuck",
 		 t8112.dcs_wake, t8112.dcs_up_val, t8112.dcs_up_ok ? "ok" : "stuck",
-		 t8112.agx_saved_valid, t8112.gfx_wake_err);
+		 t8112.agx_saved_valid, t8112.gfx_wake_err,
+		 t8112.p_cluster_up, t8112.p_cluster_cleared);
 	if (t8112.slc_off_bad) {
 		dev_warn(s->dev, "SLC write-back timed out on planes %#x\n",
 			 t8112.slc_off_bad);
