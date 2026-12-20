@@ -9985,9 +9985,9 @@ mod tests {
                 sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_FABRIC_BRIDGE,
             sleep::policy_flags(ok!(chip::lookup_by_id(0x6050))) =>
                 sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_COMMIT_RAISES,
-            sleep::policy_flags(chip::select_t8142(false)) =>
+            sleep::policy_flags(ok!(chip::select_t8142_for_opp_count(13))) =>
                 sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_COMMIT_RAISES,
-            sleep::policy_flags(chip::select_t8142(true)) =>
+            sleep::policy_flags(ok!(chip::select_t8142_for_opp_count(14))) =>
                 sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_COMMIT_RAISES,
         );
     }
@@ -10303,8 +10303,8 @@ mod tests {
             eqs!(sleep::live_clients_supported(s) => sleep::supported(s));
         }
         checks!(sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6050))),
-                sleep::live_clients_supported(chip::select_t8142(false)),
-                sleep::live_clients_supported(chip::select_t8142(true)));
+                sleep::live_clients_supported(ok!(chip::select_t8142_for_opp_count(13))),
+                sleep::live_clients_supported(ok!(chip::select_t8142_for_opp_count(14))));
         let live = Q { open_files: 6, live_vms: 2, healthy: true, ..Default::default() };
         checks!(!live.is_quiescent(), live.is_quiescent_live());
         let mut ctl = Ctl::new();
@@ -14105,7 +14105,11 @@ mod tests {
 
     #[test]
     fn test_t8142_g17g_j813_j704() {
-        let (j813, j704) = (chip::select_t8142(false), chip::select_t8142(true));
+        let j813 = ok!(chip::select_t8142_for_opp_count(13));
+        let j704 = ok!(chip::select_t8142_for_opp_count(14));
+        for unsupported in [0, 1, 12, 15, 16] {
+            assert!(chip::select_t8142_for_opp_count(unsupported).is_none());
+        }
         let by_id = ok!(chip::lookup_by_id(0x8142));
         checks!(
             core::ptr::eq(by_id, j813),
@@ -14392,8 +14396,8 @@ mod tests {
 
     #[test]
     fn test_sksm_gating_tables_and_tally() {
-        let j813 = chip::select_t8142(false);
-        let j704 = chip::select_t8142(true);
+        let j813 = ok!(chip::select_t8142_for_opp_count(13));
+        let j704 = ok!(chip::select_t8142_for_opp_count(14));
         let t6050_pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
         let t6050_max = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
         let t6050_ultra = ok!(chip::select_t6050(0x0b06_1100, 0x0002_040a));
@@ -14582,7 +14586,10 @@ mod tests {
     #[test]
     fn test_idle_fl_slot_state_machine() {
         use fw::{IdleFlClaim, IdleFlEntry, IdleFlSlot, IdleFlTable};
-        let (j813, j704) = (chip::select_t8142(false), chip::select_t8142(true));
+        let (j813, j704) = (
+            ok!(chip::select_t8142_for_opp_count(13)),
+            ok!(chip::select_t8142_for_opp_count(14)),
+        );
         checks!(
             fw::sksm_idle_render_freelist_release(j813),
             fw::sksm_idle_render_freelist_release(j704),

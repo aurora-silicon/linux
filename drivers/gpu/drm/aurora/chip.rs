@@ -3085,7 +3085,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         &AON_PTD_J813,
         Some(&M5_J813),
     ),
-    /* M5 (T8142, G17G, MacBook Pro 14-inch J704) selected when root is `apple,j704`. */
+    /* M5 (T8142, G17G, 13-state profile) selected when `operating-points-v2` has 14 entries. */
     sksm_spec(
         "Apple G17G (M5, J704)",
         0x8142,
@@ -3189,14 +3189,16 @@ pub(crate) fn select_sksm_for_fw(spec: &'static ChipSpec, fw_ver: [u32; 3]) -> &
     spec
 }
 
-/// The T8142 spec for this Mac's board: J704 when the root DT node matches `apple,j704`,
-/// J813 (also run by J815) otherwise (stock `hw/t8142.rs:142` `config`).
-pub(crate) fn select_t8142(is_j704: bool) -> &'static ChipSpec {
-    if is_j704 {
-        &CHIPS[T8142_J704_IDX]
-    } else {
-        &CHIPS[T8142_J813_IDX]
-    }
+/// Select the T8142 GPU spec whose M5 profile matches `opp_count` entries in the GPU node's
+/// `operating-points-v2` table (including the off state: 13 for the 12-state fanless profile,
+/// 14 for the 13-state higher-current profile). Unsupported tables return `None` so probe fails
+/// closed.
+pub(crate) fn select_t8142_for_opp_count(opp_count: usize) -> Option<&'static ChipSpec> {
+    [&CHIPS[T8142_J813_IDX], &CHIPS[T8142_J704_IDX]]
+        .into_iter()
+        .find(|c| {
+            c.m5.is_some_and(|b| b.perf_state_count as usize + 1 == opp_count)
+        })
 }
 
 /// The T6050 spec whose board the SGX ID registers name (stock `hw/t6050.rs:439` `config`:

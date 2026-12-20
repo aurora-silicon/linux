@@ -258,7 +258,6 @@ extern "C" {
         out: *mut u64,
         count: usize,
     ) -> c_int;
-    fn aurora_shim_of_machine_is_compatible(compat: *const c_char) -> bool;
     fn aurora_shim_of_read_chosen_string(
         prop: *const c_char,
         out: *mut u8,
@@ -1556,12 +1555,6 @@ pub(crate) fn of_read_u64_array_exact(
     unsafe {
         aurora_shim_of_read_u64_array_exact(dev, prop.as_char_ptr(), out.as_mut_ptr(), out.len())
     }
-}
-
-#[inline]
-pub(crate) fn of_machine_is_compatible(compat: &CStr) -> bool {
-    // SAFETY: `compat` is a valid NUL-terminated C string.
-    unsafe { aurora_shim_of_machine_is_compatible(compat.as_char_ptr()) }
 }
 
 #[inline]
