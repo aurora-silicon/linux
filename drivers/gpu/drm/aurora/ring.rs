@@ -195,11 +195,17 @@ impl RenderLimits {
             * u64::from(r.utile_width_px)
             * u64::from(r.utile_height_px)
             * u64::from(r.samples);
+        /* G18G (HAL400) admits 128 KiB single-sample utiles and 96 KiB 2x/4x MSAA utiles. */
+        let max_tile_buffer = if r.samples > 1 {
+            self.max_tile_buffer.min(98304)
+        } else {
+            self.max_tile_buffer
+        };
         let scissor_align = if self.classic { 3 } else { 7 };
         if !samples_ok
             || !utile_ok
             || r.layers == 0
-            || tile_buffer > u64::from(self.max_tile_buffer)
+            || tile_buffer > u64::from(max_tile_buffer)
             || r.vdm_ctrl_stream_base == 0
             || r.vdm_ctrl_stream_base & 3 != 0
             || r.isp_scissor_base == 0

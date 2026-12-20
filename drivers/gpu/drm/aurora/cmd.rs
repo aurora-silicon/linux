@@ -3459,7 +3459,10 @@ fn encode_sksm_render_m5_fs(
     } else if samples <= 1 {
         0
     } else if hal400 {
-        u64::from(samples) << 16
+        /* G18G MSAA samples occupy ceil(sample_size_bytes / 32) 32-byte partitions
+         * (1 for 8/16 B samples, 2 for 48 B MRT samples). */
+        let partitions = u64::from(p.sample_size_bytes).max(1).div_ceil(32);
+        (u64::from(samples) * partitions) << 16
     } else {
         let sb = (u32::from(p.sample_size_bytes).max(8) + 7) & !7;
         let groups = sb.div_ceil(32);
@@ -3543,7 +3546,7 @@ fn encode_sksm_render_m5_fs(
             0x15049 => 0x10_0000, 0x10051 => isp_sample_ctrl,
         );
         if hal400 {
-            let fs_rw = if samples >= 4 {
+            let fs_rw = if samples > 1 {
                 crate::hal400::MSAA4_FRAGMENT_RESOURCE_WORD
             } else {
                 crate::hal400::DEFAULT_RESOURCE_WORD
