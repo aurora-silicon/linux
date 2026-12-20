@@ -326,6 +326,16 @@ config DM_INLINECRYPT
 	  take advantage of inline encryption hardware such as that commonly
 	  built into UFS host controllers.
 
+config DM_INLINECRYPT_KUNIT_TEST
+	bool "KUnit tests for dm-inlinecrypt" if !KUNIT_ALL_TESTS
+	depends on DM_INLINECRYPT && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Test data unit number ranges for inline encryption mappings.
+	  Check single-unit mappings, changes in the required IV width
+	  and overflow at the last representable 512-byte sector.
+	  No block device or encryption hardware is required.
+
 config DM_SNAPSHOT
        tristate "Snapshot target"
        depends on BLK_DEV_DM
