@@ -985,7 +985,9 @@ struct ClassicRenderKey {
 
 impl ClassicRenderKey {
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    #[inline(never)]
+    fn write_into(
+        &mut self,
         is_g15s: bool,
         fs_uma_ptc: u64,
         asid: u32,
@@ -996,7 +998,7 @@ impl ClassicRenderKey {
         cl: Option<&cmd::ClassicClusterLayout>,
         ray: &[crate::rt::StageRay; 2],
         atts_in: &[(u64, u64)],
-    ) -> Self {
+    ) {
         let cmd::ClassicRenderRefs {
             ta_notifier, fs_notifier, qinfo, user_stamp, fw_stamp, uma_mgr, uma_aux, uma_gpu,
             pb_mgr, pb_init_blocks, parameter_id, activity, counter: _, uma_submitted: _,
@@ -1013,35 +1015,32 @@ impl ClassicRenderKey {
             isp_bgobjvals: _, bg, eot, partial_bg, partial_eot, sampler_heap: _,
             sampler_count: _, pad_sampler: _,
         } = *pkt;
+        self.is_g15s = is_g15s;
+        self.fs_uma_ptc = fs_uma_ptc;
+        self.asid = asid;
+        self.rrefs = ClassicRenderStaticRefs {
+            ta_notifier, fs_notifier, qinfo, user_stamp, fw_stamp, uma_mgr, uma_aux, uma_gpu,
+            pb_mgr, pb_init_blocks, parameter_id, activity, usc_base, event,
+        };
+        self.prefs = *prefs;
+        self.geo = *geo;
+        self.cl = cl.copied();
+        self.ray = *ray;
+        self.surfaces = [depth_base, depth_comp_base, stencil_base, stencil_comp_base];
+        self.controls = [zls_ctrl, ppp_ctrl, ppp_multisamplectl];
+        self.pass = [
+            render_flags, width_px, height_px, isp_merge_upper_x, isp_merge_upper_y,
+            isp_zls_pixels, depth_stride_bytes, depth_comp_stride_bytes, stencil_stride_bytes,
+            stencil_comp_stride_bytes,
+        ];
+        self.shape = [layers, samples, sample_size_bytes];
+        self.utile = [utile_width_px, utile_height_px];
+        self.shader_specs = [bg.rsrc_spec, eot.rsrc_spec, partial_bg.rsrc_spec, partial_eot.rsrc_spec];
+        self.shader_offs = [bg.usc_offset, eot.usc_offset, partial_bg.usc_offset, partial_eot.usc_offset];
         let n = atts_in.len().min(CL_MAX_ATT);
-        let mut atts = [(0u64, 0u64); CL_MAX_ATT];
-        atts[..n].copy_from_slice(&atts_in[..n]);
-        Self {
-            is_g15s,
-            fs_uma_ptc,
-            asid,
-            rrefs: ClassicRenderStaticRefs {
-                ta_notifier, fs_notifier, qinfo, user_stamp, fw_stamp, uma_mgr, uma_aux, uma_gpu,
-                pb_mgr, pb_init_blocks, parameter_id, activity, usc_base, event,
-            },
-            prefs: *prefs,
-            geo: *geo,
-            cl: cl.copied(),
-            ray: *ray,
-            surfaces: [depth_base, depth_comp_base, stencil_base, stencil_comp_base],
-            controls: [zls_ctrl, ppp_ctrl, ppp_multisamplectl],
-            pass: [
-                render_flags, width_px, height_px, isp_merge_upper_x, isp_merge_upper_y,
-                isp_zls_pixels, depth_stride_bytes, depth_comp_stride_bytes, stencil_stride_bytes,
-                stencil_comp_stride_bytes,
-            ],
-            shape: [layers, samples, sample_size_bytes],
-            utile: [utile_width_px, utile_height_px],
-            shader_specs: [bg.rsrc_spec, eot.rsrc_spec, partial_bg.rsrc_spec, partial_eot.rsrc_spec],
-            shader_offs: [bg.usc_offset, eot.usc_offset, partial_bg.usc_offset, partial_eot.usc_offset],
-            att_count: n as u8,
-            atts,
-        }
+        self.att_count = n as u8;
+        self.atts[..n].copy_from_slice(&atts_in[..n]);
+        self.atts[n..].fill((0, 0));
     }
 }
 
@@ -1101,6 +1100,7 @@ impl ClassicRenderOffsets {
 pub(crate) struct ClassicRenderTemplate {
     states: [State; CL_R_SLOTS],
     keys: [ClassicRenderKey; CL_R_SLOTS],
+    scratch_key: ClassicRenderKey,
     offs: [ClassicRenderOffsets; CL_R_SLOTS],
     verify_sc: [u8; CL_R_SCENE_BYTES],
     verify_ta_w: [u8; CL_R_TA_WORK_BYTES],
@@ -1224,6 +1224,140 @@ impl ClassicRenderTemplate {
 
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
+    fn encode_full(
+        sc: &mut [u8],
+        ta_w: &mut [u8],
+        ta_s: &mut [u8],
+        fs_w: &mut [u8],
+        fs_s: &mut [u8],
+        is_g15s: bool,
+        fs_uma_ptc: u64,
+        r: &cmd::ClassicRenderRefs,
+        prefs: &cmd::ClassicPassRefs,
+        pkt: &uapi::drm_aurora_pkt_render,
+        geo: &cmd::ClassicGeometry,
+        cl: Option<&cmd::ClassicClusterLayout>,
+        asid: u32,
+        target: u32,
+        init_buffer: bool,
+        ray: &[crate::rt::StageRay; 2],
+        atts: &[(u64, u64)],
+    ) {
+        cmd::encode_classic_scene(sc, r, prefs, asid, target, init_buffer);
+        cmd::encode_classic_ta_v26(ta_w, ta_s, is_g15s, r, prefs, pkt, geo, cl, asid, target, &ray[0]);
+        cmd::encode_classic_fs_v26_for(
+            fs_w, fs_s, is_g15s, fs_uma_ptc, r, prefs, pkt, geo, asid, target, &ray[1],
+        );
+        cmd::encode_classic_fs_attachments(fs_s, is_g15s, atts);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn encode_cold(
+        &mut self,
+        slot: usize,
+        sc: &mut [u8],
+        ta_w: &mut [u8],
+        ta_s: &mut [u8],
+        fs_w: &mut [u8],
+        fs_s: &mut [u8],
+        fs_seq_bytes: usize,
+        is_g15s: bool,
+        fs_uma_ptc: u64,
+        r: &cmd::ClassicRenderRefs,
+        prefs: &cmd::ClassicPassRefs,
+        pkt: &uapi::drm_aurora_pkt_render,
+        geo: &cmd::ClassicGeometry,
+        cl: Option<&cmd::ClassicClusterLayout>,
+        asid: u32,
+        target: u32,
+        init_buffer: bool,
+        ray: &[crate::rt::StageRay; 2],
+        atts: &[(u64, u64)],
+        clean_ta_w: &mut dyn FnMut(usize, usize),
+        clean_ta_s: &mut dyn FnMut(usize, usize),
+        clean_fs_w: &mut dyn FnMut(usize, usize),
+        clean_fs_s: &mut dyn FnMut(usize, usize),
+    ) -> Path {
+        if slot >= CL_R_SLOTS || init_buffer {
+            Self::encode_full(
+                sc, ta_w, ta_s, fs_w, fs_s, is_g15s, fs_uma_ptc, r, prefs, pkt, geo, cl, asid,
+                target, init_buffer, ray, atts,
+            );
+            if slot < CL_R_SLOTS {
+                self.states[slot] = State::Empty;
+            }
+            clean_ta_w(0, CL_R_TA_WORK_BYTES);
+            clean_ta_s(0, CL_R_TA_SEQ_BYTES);
+            clean_fs_w(0, CL_R_FS_WORK_BYTES);
+            clean_fs_s(0, fs_seq_bytes);
+            return Path::Full;
+        }
+        if self.keys[slot] != self.scratch_key || self.states[slot] == State::Empty {
+            Self::encode_full(
+                sc, ta_w, ta_s, fs_w, fs_s, is_g15s, fs_uma_ptc, r, prefs, pkt, geo, cl, asid,
+                target, init_buffer, ray, atts,
+            );
+            clean_ta_w(0, CL_R_TA_WORK_BYTES);
+            clean_ta_s(0, CL_R_TA_SEQ_BYTES);
+            clean_fs_w(0, CL_R_FS_WORK_BYTES);
+            clean_fs_s(0, fs_seq_bytes);
+            if let Some(o) = ClassicRenderOffsets::discover(ta_w, fs_w) {
+                self.keys[slot] = self.scratch_key;
+                self.offs[slot] = o;
+                self.states[slot] = State::Pending;
+            } else {
+                self.states[slot] = State::Rejected;
+            }
+            return Path::Full;
+        }
+        match self.states[slot] {
+            State::Pending => {
+                let o = self.offs[slot];
+                Self::patch_render(sc, ta_w, ta_s, fs_w, fs_s, &o, is_g15s, r, prefs, pkt, target);
+                Self::encode_full(
+                    &mut self.verify_sc, &mut self.verify_ta_w, &mut self.verify_ta_s,
+                    &mut self.verify_fs_w, &mut self.verify_fs_s, is_g15s, fs_uma_ptc, r, prefs,
+                    pkt, geo, cl, asid, target, init_buffer, ray, atts,
+                );
+                let ok = sc[..CL_R_SCENE_BYTES] == self.verify_sc[..]
+                    && ta_w[..CL_R_TA_WORK_BYTES] == self.verify_ta_w[..]
+                    && ta_s[..CL_R_TA_SEQ_BYTES] == self.verify_ta_s[..]
+                    && fs_w[..CL_R_FS_WORK_BYTES] == self.verify_fs_w[..]
+                    && fs_s[..fs_seq_bytes] == self.verify_fs_s[..fs_seq_bytes];
+                clean_ta_w(0, CL_R_TA_WORK_BYTES);
+                clean_ta_s(0, CL_R_TA_SEQ_BYTES);
+                clean_fs_w(0, CL_R_FS_WORK_BYTES);
+                clean_fs_s(0, fs_seq_bytes);
+                if ok {
+                    self.states[slot] = State::Admitted;
+                    Path::Verified
+                } else {
+                    sc[..CL_R_SCENE_BYTES].copy_from_slice(&self.verify_sc);
+                    ta_w[..CL_R_TA_WORK_BYTES].copy_from_slice(&self.verify_ta_w);
+                    ta_s[..CL_R_TA_SEQ_BYTES].copy_from_slice(&self.verify_ta_s);
+                    fs_w[..CL_R_FS_WORK_BYTES].copy_from_slice(&self.verify_fs_w);
+                    fs_s[..fs_seq_bytes].copy_from_slice(&self.verify_fs_s[..fs_seq_bytes]);
+                    self.states[slot] = State::Rejected;
+                    Path::Mismatch
+                }
+            }
+            State::Rejected | State::Empty | State::Admitted => {
+                Self::encode_full(
+                    sc, ta_w, ta_s, fs_w, fs_s, is_g15s, fs_uma_ptc, r, prefs, pkt, geo, cl, asid,
+                    target, init_buffer, ray, atts,
+                );
+                clean_ta_w(0, CL_R_TA_WORK_BYTES);
+                clean_ta_s(0, CL_R_TA_SEQ_BYTES);
+                clean_fs_w(0, CL_R_FS_WORK_BYTES);
+                clean_fs_s(0, fs_seq_bytes);
+                Path::Full
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     pub(crate) fn encode(
         &mut self,
         slot: usize,
@@ -1250,43 +1384,10 @@ impl ClassicRenderTemplate {
         mut clean_fs_s: impl FnMut(usize, usize),
     ) -> Path {
         let fs_seq_bytes = if is_g15s { 0x340 } else { CL_R_FS_SEQ_BYTES };
-        let full = |sc: &mut [u8], tw: &mut [u8], ts: &mut [u8], fw: &mut [u8], fs: &mut [u8]| {
-            cmd::encode_classic_scene(sc, r, prefs, asid, target, init_buffer);
-            cmd::encode_classic_ta_v26(tw, ts, is_g15s, r, prefs, pkt, geo, cl, asid, target, &ray[0]);
-            cmd::encode_classic_fs_v26_for(
-                fw, fs, is_g15s, fs_uma_ptc, r, prefs, pkt, geo, asid, target, &ray[1],
-            );
-            cmd::encode_classic_fs_attachments(fs, is_g15s, atts);
-        };
-        if slot >= CL_R_SLOTS || init_buffer {
-            full(sc, ta_w, ta_s, fs_w, fs_s);
-            if slot < CL_R_SLOTS {
-                self.states[slot] = State::Empty;
-            }
-            clean_ta_w(0, CL_R_TA_WORK_BYTES);
-            clean_ta_s(0, CL_R_TA_SEQ_BYTES);
-            clean_fs_w(0, CL_R_FS_WORK_BYTES);
-            clean_fs_s(0, fs_seq_bytes);
-            return Path::Full;
-        }
-        let key = ClassicRenderKey::new(is_g15s, fs_uma_ptc, asid, r, prefs, pkt, geo, cl, ray, atts);
-        if self.keys[slot] != key || self.states[slot] == State::Empty {
-            full(sc, ta_w, ta_s, fs_w, fs_s);
-            clean_ta_w(0, CL_R_TA_WORK_BYTES);
-            clean_ta_s(0, CL_R_TA_SEQ_BYTES);
-            clean_fs_w(0, CL_R_FS_WORK_BYTES);
-            clean_fs_s(0, fs_seq_bytes);
-            if let Some(o) = ClassicRenderOffsets::discover(ta_w, fs_w) {
-                self.keys[slot] = key;
-                self.offs[slot] = o;
-                self.states[slot] = State::Pending;
-            } else {
-                self.states[slot] = State::Rejected;
-            }
-            return Path::Full;
-        }
-        match self.states[slot] {
-            State::Admitted => {
+        if slot < CL_R_SLOTS && !init_buffer {
+            self.scratch_key
+                .write_into(is_g15s, fs_uma_ptc, asid, r, prefs, pkt, geo, cl, ray, atts);
+            if self.states[slot] == State::Admitted && self.keys[slot] == self.scratch_key {
                 let o = self.offs[slot];
                 Self::patch_render(sc, ta_w, ta_s, fs_w, fs_s, &o, is_g15s, r, prefs, pkt, target);
                 let ts_start: usize = if is_g15s { 0x1e4 } else { 0x1ec };
@@ -1311,46 +1412,14 @@ impl ClassicRenderTemplate {
                 clean_fs_s(0x0a0, 4);
                 clean_fs_s(0x1d8, 8);
                 clean_fs_s(ts_start + 0x44, f + 0x18 - (ts_start + 0x44));
-                Path::Patched
-            }
-            State::Pending => {
-                let o = self.offs[slot];
-                Self::patch_render(sc, ta_w, ta_s, fs_w, fs_s, &o, is_g15s, r, prefs, pkt, target);
-                full(
-                    &mut self.verify_sc, &mut self.verify_ta_w, &mut self.verify_ta_s,
-                    &mut self.verify_fs_w, &mut self.verify_fs_s,
-                );
-                let ok = sc[..CL_R_SCENE_BYTES] == self.verify_sc[..]
-                    && ta_w[..CL_R_TA_WORK_BYTES] == self.verify_ta_w[..]
-                    && ta_s[..CL_R_TA_SEQ_BYTES] == self.verify_ta_s[..]
-                    && fs_w[..CL_R_FS_WORK_BYTES] == self.verify_fs_w[..]
-                    && fs_s[..fs_seq_bytes] == self.verify_fs_s[..fs_seq_bytes];
-                clean_ta_w(0, CL_R_TA_WORK_BYTES);
-                clean_ta_s(0, CL_R_TA_SEQ_BYTES);
-                clean_fs_w(0, CL_R_FS_WORK_BYTES);
-                clean_fs_s(0, fs_seq_bytes);
-                if ok {
-                    self.states[slot] = State::Admitted;
-                    Path::Verified
-                } else {
-                    sc[..CL_R_SCENE_BYTES].copy_from_slice(&self.verify_sc);
-                    ta_w[..CL_R_TA_WORK_BYTES].copy_from_slice(&self.verify_ta_w);
-                    ta_s[..CL_R_TA_SEQ_BYTES].copy_from_slice(&self.verify_ta_s);
-                    fs_w[..CL_R_FS_WORK_BYTES].copy_from_slice(&self.verify_fs_w);
-                    fs_s[..fs_seq_bytes].copy_from_slice(&self.verify_fs_s[..fs_seq_bytes]);
-                    self.states[slot] = State::Rejected;
-                    Path::Mismatch
-                }
-            }
-            State::Rejected | State::Empty => {
-                full(sc, ta_w, ta_s, fs_w, fs_s);
-                clean_ta_w(0, CL_R_TA_WORK_BYTES);
-                clean_ta_s(0, CL_R_TA_SEQ_BYTES);
-                clean_fs_w(0, CL_R_FS_WORK_BYTES);
-                clean_fs_s(0, fs_seq_bytes);
-                Path::Full
+                return Path::Patched;
             }
         }
+        self.encode_cold(
+            slot, sc, ta_w, ta_s, fs_w, fs_s, fs_seq_bytes, is_g15s, fs_uma_ptc, r, prefs, pkt, geo,
+            cl, asid, target, init_buffer, ray, atts, &mut clean_ta_w, &mut clean_ta_s,
+            &mut clean_fs_w, &mut clean_fs_s,
+        )
     }
 }
 
