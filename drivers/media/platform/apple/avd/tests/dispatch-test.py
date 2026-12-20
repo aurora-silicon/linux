@@ -19,6 +19,7 @@ from host_source import function
 
 PRELUDE = r'''
 #include <assert.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -26,6 +27,7 @@ PRELUDE = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <unistd.h>
 #include <linux/types.h>
 #include <linux/errno.h>
 #include <media/videobuf2-v4l2.h>
@@ -33,6 +35,8 @@ PRELUDE = r'''
 #define AVD_QUEUE_H_
 #define AVD_MAX_FRAMES 16
 #define AVD_MAX_REFS 16
+#define VIDEO_MAX_PLANES 8
+#define DMA_RESV_USAGE_WRITE 0
 #define VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF 1
 #define V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF 1
 #define AVD_FRAME_TIMEOUT 2000
@@ -48,29 +52,171 @@ PRELUDE = r'''
 #define system_dfl_wq NULL
 #define time_before(a,b) ((long)((a)-(b))<0)
 #define time_after(a,b) time_before(b,a)
-#define WRITE_ONCE(a,b) ((a)=(b))
-#define READ_ONCE(v) (v)
+#define WRITE_ONCE(a,b) __atomic_store_n(&(a), (b), __ATOMIC_RELEASE)
+#define READ_ONCE(v) __atomic_load_n(&(v), __ATOMIC_ACQUIRE)
 #define max(a,b) ((a)>(b)?(a):(b))
 static bool warn_on(bool v) { assert(!v);return v; }
 #define WARN_ON(v) warn_on(!!(v))
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
-#define spin_lock_irqsave(l,f) do { (void)(l); (f)=0; } while(0)
-#define spin_unlock_irqrestore(l,f) do { (void)(l); (void)(f); } while(0)
-#define mutex_lock(l) ((void)(l))
-#define mutex_unlock(l) ((void)(l))
+static __thread int tls_queue_mutex_depth;
+static inline void fake_spin_lock(pthread_mutex_t *l) { assert(!pthread_mutex_lock(l)); }
+static inline void fake_spin_unlock(pthread_mutex_t *l) { assert(!pthread_mutex_unlock(l)); }
+static inline void fake_mutex_lock(pthread_mutex_t *l) { assert(!pthread_mutex_lock(l)); tls_queue_mutex_depth++; }
+static inline void fake_mutex_unlock(pthread_mutex_t *l) { assert(tls_queue_mutex_depth > 0); tls_queue_mutex_depth--; assert(!pthread_mutex_unlock(l)); }
+#define spin_lock_irqsave(l,f) do { fake_spin_lock(l); (f)=0; } while(0)
+#define spin_unlock_irqrestore(l,f) do { fake_spin_unlock(l); (void)(f); } while(0)
+#define mutex_lock(l) fake_mutex_lock(l)
+#define mutex_unlock(l) fake_mutex_unlock(l)
 #define dev_err(d,...) ((void)(d))
 #define dev_warn(d,...) ((void)(d))
+#define dev_warn_once(d,...) ((void)(d))
 static unsigned long jiffies=1;
 static void msleep(unsigned int ms) { assert(ms==20);jiffies+=ms; }
+struct device { int unused; };
 struct work_struct { int unused; };
+struct dma_fence;
+struct dma_fence_ops {
+ const char *(*get_driver_name)(struct dma_fence *fence);
+ const char *(*get_timeline_name)(struct dma_fence *fence);
+};
+struct dma_fence {
+ int refcount;
+ int error;
+ bool signaled;
+ u64 context;
+ u64 seqno;
+ pthread_mutex_t lock;
+ pthread_cond_t cond;
+};
+struct dma_resv {
+ pthread_mutex_t lock;
+ bool locked;
+ unsigned int fences_added;
+ bool fail_reserve;
+ int force_deadlk_once;
+ struct dma_fence *last_fence;
+};
+struct dma_buf {
+ struct dma_resv *resv;
+ int refcount;
+};
+struct ww_class { int unused; };
+struct ww_acquire_ctx { bool active; bool done; unsigned int acquired; };
+static struct ww_class reservation_ww_class;
+static unsigned int live_fences, signalling_calls;
+static void (*on_resv_lock_hook)(void);
+static void *kzalloc(size_t n, int flags) { (void)flags; return calloc(1, n); }
+static void get_dma_buf(struct dma_buf *dbuf) { assert(dbuf && dbuf->refcount > 0); __atomic_add_fetch(&dbuf->refcount, 1, __ATOMIC_SEQ_CST); }
+static void dma_buf_put(struct dma_buf *dbuf) { assert(dbuf && __atomic_sub_fetch(&dbuf->refcount, 1, __ATOMIC_SEQ_CST) >= 1); }
+static void dma_fence_init64(struct dma_fence *f, const struct dma_fence_ops *ops, void *lock, u64 ctx, u64 seqno)
+{
+ (void)ops; (void)lock;
+ f->refcount = 1; f->error = 0; f->signaled = false; f->context = ctx; f->seqno = seqno;
+ pthread_mutex_init(&f->lock, NULL); pthread_cond_init(&f->cond, NULL);
+ __atomic_add_fetch(&live_fences, 1, __ATOMIC_SEQ_CST);
+}
+static struct dma_fence *dma_fence_get(struct dma_fence *f)
+{
+ assert(f && __atomic_add_fetch(&f->refcount, 1, __ATOMIC_SEQ_CST) > 1);
+ return f;
+}
+static void dma_fence_put(struct dma_fence *f)
+{
+ if (!f) return;
+ int left = __atomic_sub_fetch(&f->refcount, 1, __ATOMIC_SEQ_CST);
+ assert(left >= 0);
+ if (!left) {
+  pthread_cond_destroy(&f->cond);
+  pthread_mutex_destroy(&f->lock);
+  __atomic_sub_fetch(&live_fences, 1, __ATOMIC_SEQ_CST);
+  free(f);
+ }
+}
+static void dma_fence_set_error(struct dma_fence *f, int err) { assert(f && !f->signaled); f->error = err; }
+static bool dma_fence_begin_signalling(void) { __atomic_add_fetch(&signalling_calls, 1, __ATOMIC_SEQ_CST); return false; }
+static void dma_fence_end_signalling(bool cookie) { assert(!cookie); }
+static void dma_fence_signal(struct dma_fence *f)
+{
+ pthread_mutex_lock(&f->lock);
+ f->signaled = true;
+ pthread_cond_broadcast(&f->cond);
+ pthread_mutex_unlock(&f->lock);
+}
+static void dma_fence_wait_host(struct dma_fence *f)
+{
+ pthread_mutex_lock(&f->lock);
+ while (!f->signaled)
+  pthread_cond_wait(&f->cond, &f->lock);
+ pthread_mutex_unlock(&f->lock);
+}
+static void ww_acquire_init(struct ww_acquire_ctx *ctx, struct ww_class *cls)
+{
+ (void)cls; assert(!tls_queue_mutex_depth);
+ ctx->active = true; ctx->done = false; ctx->acquired = 0;
+}
+static void ww_acquire_done(struct ww_acquire_ctx *ctx) { assert(ctx->active && !ctx->done); ctx->done = true; }
+static void ww_acquire_fini(struct ww_acquire_ctx *ctx) { assert(ctx->active); ctx->active = false; }
+static int dma_resv_lock(struct dma_resv *resv, struct ww_acquire_ctx *ctx)
+{
+ assert(!tls_queue_mutex_depth);
+ if (on_resv_lock_hook) {
+  void (*hook)(void) = on_resv_lock_hook;
+  on_resv_lock_hook = NULL;
+  hook();
+ }
+ if (ctx && resv->force_deadlk_once && ctx->acquired > 0) {
+  resv->force_deadlk_once = 0;
+  return -EDEADLK;
+ }
+ assert(!pthread_mutex_lock(&resv->lock));
+ assert(!resv->locked);
+ resv->locked = true;
+ if (ctx) ctx->acquired++;
+ return 0;
+}
+static void dma_resv_lock_slow(struct dma_resv *resv, struct ww_acquire_ctx *ctx)
+{
+ assert(!tls_queue_mutex_depth && ctx && ctx->active && !ctx->done);
+ assert(!pthread_mutex_lock(&resv->lock));
+ assert(!resv->locked);
+ resv->locked = true;
+ ctx->acquired++;
+}
+static void dma_resv_unlock(struct dma_resv *resv)
+{
+ assert(resv->locked);
+ resv->locked = false;
+ assert(!pthread_mutex_unlock(&resv->lock));
+}
+static int dma_resv_reserve_fences(struct dma_resv *resv, unsigned int num)
+{
+ assert(resv->locked && num == 1);
+ return resv->fail_reserve ? -ENOMEM : 0;
+}
+static void dma_resv_add_fence(struct dma_resv *resv, struct dma_fence *fence, int usage)
+{
+ (void)usage; assert(resv->locked);
+ resv->fences_added++;
+ if (resv->last_fence)
+  dma_fence_put(resv->last_fence);
+ resv->last_fence = dma_fence_get(fence);
+}
+struct vb2_plane { struct dma_buf *dbuf; };
+struct vb2_buffer {
+ struct { void *req; } req_obj;
+ bool h264_intra;
+ unsigned int num_planes;
+ struct vb2_plane planes[VIDEO_MAX_PLANES];
+};
 struct vb2_v4l2_buffer { unsigned int flags; bool is_held; int done; enum vb2_buffer_state result;
- struct { struct { void *req; } req_obj; bool h264_intra; } vb2_buf;
+ struct vb2_buffer vb2_buf;
 };
 #define vb2_to_avd_decoded_buf(b) (b)
 #define V4L2_PIX_FMT_H264_SLICE 1
 struct avd_ctx;
 struct avd_dev;
 struct avd_buf { void *cpu; size_t size; };
+static const struct dma_fence_ops avd_fence_ops = {};
 '''
 
 BOUNDARY = r'''
@@ -81,7 +227,7 @@ struct fake_m2m {
  void *priv;
 };
 #define v4l2_m2m_ctx fake_m2m
-struct v4l2_m2m_dev { struct fake_m2m *curr_ctx; int job_spinlock; };
+struct v4l2_m2m_dev { struct fake_m2m *curr_ctx; pthread_mutex_t job_spinlock; };
 static struct v4l2_m2m_dev core;
 struct avd_codec_frame_ops {
  int (*prepare)(struct avd_ctx *,struct avd_frame *);
@@ -99,6 +245,7 @@ struct avd_ctx {
  const struct format *coded_fmt_desc; struct work_struct submit_work;
  bool draining,broken; unsigned int hw_errors,max_frames; enum avd_frame_dep next_dep;
  bool session_started; u64 session_generation;
+ u64 fence_context, fence_seqno;
  u32 width,height;
  int ctrl_hdl;
  struct avd_ctx *queue_node;
@@ -116,7 +263,7 @@ struct avd_dev {
  unsigned int inflight; u64 frame_seq; bool compat_held,compat_pp_kicked,stopping,faulted;
  unsigned long rest_until,last_recover,storm_start; unsigned int storm_count;
  struct { const void *perf_ops; } pm;
- struct work_struct queue_work; int queue_lock,queue_mutex; void *dev,*m2m_dev;
+ struct work_struct queue_work; pthread_mutex_t queue_lock,queue_mutex; struct device *dev; void *m2m_dev;
 };
 #define list_for_each_entry(item, head, link) \
  for ((item) = *(head); (item); (item) = (item)->link)
@@ -167,8 +314,6 @@ static void pm_runtime_mark_last_busy(void *d) { (void)d; }
 static void pm_runtime_put_autosuspend(void *d) { (void)d; assert(pm_refs);pm_refs--; }
 static void avd_pm_queue_changed(struct avd_dev *d) { (void)d; }
 static void avd_frame_put_refs(struct avd_frame *f) { (void)f; }
-static void avd_frame_attach_dst_fence(struct avd_dev *d, struct avd_frame *f) { (void)d; (void)f; }
-static void avd_frame_signal_dst_fence(struct avd_frame *f, int status) { (void)f; (void)status; }
 static bool avd_dst_reuse_waits(struct avd_ctx *c, struct vb2_v4l2_buffer *b) { (void)c; (void)b; return false; }
 static unsigned int perf_starts,perf_idles;
 static const void *last_perf_stream;
@@ -263,6 +408,234 @@ static void check_held_reset(void)
  assert(fresh_dst.done==1&&fresh_dst.result==VB2_BUF_STATE_DONE);
  assert(!running&&!d.inflight&&!pm_refs&&finishes==completed_before+3);
  puts("PASS: firmware reset preserves accepted HOLD slice through capture cleanup and restart");
+}
+
+static struct avd_dev *hook_dev;
+static struct avd_ctx *hook_ctx;
+static int hook_mode;
+
+static void preparing_race_hook(void)
+{
+ struct avd_frame *f = &hook_dev->frames[0];
+ assert(f->state == AVD_FRAME_PREPARING);
+ if (hook_mode == 1) {
+  mutex_lock(&hook_dev->queue_mutex);
+  avd_reset_queue(hook_dev, -ETIMEDOUT);
+  avd_retire(hook_dev);
+  assert(f->state == AVD_FRAME_PREPARING && f->status == -ETIMEDOUT);
+  mutex_unlock(&hook_dev->queue_mutex);
+ } else if (hook_mode == 2) {
+  mutex_lock(&hook_dev->queue_mutex);
+  WRITE_ONCE(hook_ctx->draining, true);
+  avd_retire(hook_dev);
+  assert(f->state == AVD_FRAME_PREPARING);
+  mutex_unlock(&hook_dev->queue_mutex);
+ } else if (hook_mode == 3) {
+  mutex_lock(&hook_dev->queue_mutex);
+  WRITE_ONCE(hook_dev->stopping, true);
+  avd_reset_queue(hook_dev, -ESHUTDOWN);
+  avd_retire(hook_dev);
+  assert(f->state == AVD_FRAME_PREPARING && f->status == -ESHUTDOWN);
+  mutex_unlock(&hook_dev->queue_mutex);
+ }
+}
+
+static void check_dst_fence_atomic_and_races(void)
+{
+ static const struct avd_backend_ops backend = { .submit = transport_submit };
+ static const struct avd_coded_fmt_ops ops = { .run = codec_run };
+ static const struct format fmt = { .ops = &ops };
+ struct device dev = {};
+ struct dma_resv r0 = {}, r1 = {}, r_shared = {};
+ struct dma_buf b0 = { .resv = &r0, .refcount = 1 };
+ struct dma_buf b1 = { .resv = &r1, .refcount = 1 };
+ struct dma_buf bs0 = { .resv = &r_shared, .refcount = 1 };
+ struct dma_buf bs1 = { .resv = &r_shared, .refcount = 1 };
+ struct dma_buf *collected[VIDEO_MAX_PLANES];
+ struct vb2_v4l2_buffer dst = {};
+ struct avd_frame frame = { .dst = &dst };
+ unsigned int sig_before = signalling_calls;
+
+ /* Deduplication by dma_resv pointer prevents ww_mutex -EALREADY. */
+ dst.vb2_buf.num_planes = 2;
+ dst.vb2_buf.planes[0].dbuf = &bs0;
+ dst.vb2_buf.planes[1].dbuf = &bs1;
+ assert(avd_frame_collect_dst_dbufs(&frame, collected) == 1);
+ assert(collected[0] == &bs0 && bs0.refcount == 2 && bs1.refcount == 1);
+ dma_buf_put(collected[0]);
+ assert(bs0.refcount == 1);
+
+ /* Reserve failure on plane 1 publishes zero fences on either plane. */
+ dst.vb2_buf.planes[0].dbuf = &b0;
+ dst.vb2_buf.planes[1].dbuf = &b1;
+ assert(avd_frame_collect_dst_dbufs(&frame, collected) == 2);
+ r1.fail_reserve = true;
+ assert(!avd_create_dst_fence(&dev, collected, 2, 1, 1));
+ assert(!r0.fences_added && !r1.fences_added && !r0.locked && !r1.locked && !live_fences);
+ r1.fail_reserve = false;
+
+ /* -EDEADLK on plane 1 unwinds plane 0, slow-locks plane 1, and publishes atomically. */
+ r1.force_deadlk_once = 1;
+ frame.dst_fence = avd_create_dst_fence(&dev, collected, 2, 1, 2);
+ assert(frame.dst_fence && r0.fences_added == 1 && r1.fences_added == 1);
+ assert(!r0.locked && !r1.locked && r0.last_fence == frame.dst_fence && r1.last_fence == frame.dst_fence);
+ avd_frame_signal_dst_fence(&frame, -EIO);
+ assert(!frame.dst_fence && r0.last_fence->signaled && r0.last_fence->error == -EIO);
+ assert(signalling_calls > sig_before);
+ dma_fence_put(r0.last_fence); r0.last_fence = NULL;
+ dma_fence_put(r1.last_fence); r1.last_fence = NULL;
+ assert(!live_fences);
+ dma_buf_put(collected[0]);
+ dma_buf_put(collected[1]);
+ assert(b0.refcount == 1 && b1.refcount == 1);
+
+ /* Concurrent reset, drain, and stop during AVD_FRAME_PREPARING cancel cleanly. */
+ for (int mode = 1; mode <= 3; mode++) {
+  struct avd_dev d = { .dev = &dev, .m2m_dev = &core, .backend = &backend };
+  struct fake_m2m m = {};
+  struct avd_ctx c = { .dev = &d, .fh.m2m_ctx = &m, .coded_fmt_desc = &fmt, .fence_context = 7 };
+  struct avd_buf prog = {};
+  struct vb2_v4l2_buffer s = {}, p_dst = {};
+  unsigned int sent_before = send_count;
+
+  d.frames[0].idx = 0; d.frames[0].prog = &prog;
+  d.contexts = &c; m.ctx = &c; m.priv = &c;
+  p_dst.vb2_buf.num_planes = 1;
+  p_dst.vb2_buf.planes[0].dbuf = &b0;
+  m.src = &s; m.dst = &p_dst;
+  capacity = 2; wake_error = 0; prepare_result = 0; send_result = 0;
+  hook_dev = &d; hook_ctx = &c; hook_mode = mode;
+  on_resv_lock_hook = preparing_race_hook;
+
+  submit(&c);
+  assert(!on_resv_lock_hook);
+  assert(send_count == sent_before && !running);
+  if (mode == 3) {
+   assert(!d.inflight && !pm_refs && s.done == 1 && p_dst.done == 1);
+  } else {
+   assert(d.inflight == 1 && d.frames[0].state == AVD_FRAME_DONE && d.frames[0].dst_fence);
+   avd_retire(&d);
+   assert(!d.inflight && !pm_refs && s.done == 1 && p_dst.done == 1);
+  }
+  assert(s.result == VB2_BUF_STATE_ERROR && p_dst.result == VB2_BUF_STATE_ERROR);
+  assert(r0.last_fence && r0.last_fence->signaled);
+  if (mode == 1) assert(r0.last_fence->error == -ETIMEDOUT);
+  else if (mode == 2) assert(r0.last_fence->error == -ECANCELED);
+  else assert(r0.last_fence->error == -ESHUTDOWN);
+  dma_fence_put(r0.last_fence); r0.last_fence = NULL;
+  assert(!live_fences && b0.refcount == 1);
+ }
+ puts("PASS: dst_fence ww_ctx unwind, atomic reserve-before-publish, and PREPARING cancel races");
+}
+
+struct abba_ctx {
+ struct avd_dev *d;
+ struct avd_ctx *c;
+ struct dma_resv *resv;
+ struct dma_fence *wait_fence;
+ pthread_mutex_t sync_lock;
+ pthread_cond_t sync_cond;
+ bool importer_locked;
+};
+
+static void *abba_importer_thread(void *arg)
+{
+ struct abba_ctx *a = arg;
+
+ assert(!dma_resv_lock(a->resv, NULL));
+ pthread_mutex_lock(&a->sync_lock);
+ a->importer_locked = true;
+ pthread_cond_broadcast(&a->sync_cond);
+ pthread_mutex_unlock(&a->sync_lock);
+
+ dma_fence_wait_host(a->wait_fence);
+ dma_resv_unlock(a->resv);
+ return NULL;
+}
+
+static void *abba_submit_thread(void *arg)
+{
+ struct abba_ctx *a = arg;
+
+ avd_queue_submit_work(&a->c->submit_work);
+ return NULL;
+}
+
+static void check_dst_fence_abba_threads(void)
+{
+ static const struct avd_backend_ops backend = { .submit = transport_submit };
+ static const struct avd_coded_fmt_ops ops = { .run = codec_run };
+ static const struct format fmt = { .ops = &ops };
+ struct device dev = {};
+ struct avd_dev d = { .dev = &dev, .m2m_dev = &core, .backend = &backend };
+ struct avd_buf programs[2] = {};
+ struct fake_m2m m[2] = {};
+ struct avd_ctx c[2] = {};
+ struct vb2_v4l2_buffer s[2] = {}, dst[2] = {};
+ struct dma_resv resv = {};
+ struct dma_buf dbuf = { .resv = &resv, .refcount = 1 };
+ struct abba_ctx abba = {
+  .d = &d, .c = &c[1], .resv = &resv,
+  .sync_lock = PTHREAD_MUTEX_INITIALIZER,
+  .sync_cond = PTHREAD_COND_INITIALIZER,
+ };
+ pthread_t t_imp, t_sub;
+
+ for (unsigned int i = 0; i < 2; i++) {
+  d.frames[i].idx = i; d.frames[i].prog = &programs[i];
+  c[i].dev = &d; c[i].fh.m2m_ctx = &m[i]; c[i].coded_fmt_desc = &fmt;
+  c[i].fence_context = i + 10;
+  m[i].ctx = &c[i]; m[i].priv = &c[i];
+  dst[i].vb2_buf.num_planes = 1;
+  dst[i].vb2_buf.planes[0].dbuf = &dbuf;
+ }
+ capacity = 2; prepare_result = 0; send_result = 0;
+
+ /* Frame 0 attaches fence0 and stays in flight. */
+ m[0].src = &s[0]; m[0].dst = &dst[0];
+ submit(&c[0]);
+ assert(d.frames[0].state == AVD_FRAME_SUBMITTED && d.frames[0].dst_fence);
+ abba.wait_fence = dma_fence_get(d.frames[0].dst_fence);
+
+ /* Importer holds dma_resv_lock while waiting for Frame 0's dst_fence. */
+ assert(!pthread_create(&t_imp, NULL, abba_importer_thread, &abba));
+ pthread_mutex_lock(&abba.sync_lock);
+ while (!abba.importer_locked)
+  pthread_cond_wait(&abba.sync_cond, &abba.sync_lock);
+ pthread_mutex_unlock(&abba.sync_lock);
+
+ /* Frame 1 submits concurrently on the same dma_buf; must drop queue_mutex. */
+ m[1].src = &s[1]; m[1].dst = &dst[1];
+ assert(!running);
+ running = &c[1];
+ core.curr_ctx = &m[1];
+ assert(!pthread_create(&t_sub, NULL, abba_submit_thread, &abba));
+
+ /* Wait until submit_work enters AVD_FRAME_PREPARING outside queue_mutex. */
+ while (READ_ONCE(d.frames[1].state) != AVD_FRAME_PREPARING)
+  usleep(100);
+
+ /* Retire Frame 0 under queue_mutex: unblocks importer without AB-BA deadlock. */
+ mutex_lock(&d.queue_mutex);
+ d.frames[0].state = AVD_FRAME_DONE;
+ avd_retire(&d);
+ mutex_unlock(&d.queue_mutex);
+
+ assert(!pthread_join(t_imp, NULL));
+ assert(!pthread_join(t_sub, NULL));
+ assert(!running && d.frames[1].state == AVD_FRAME_SUBMITTED && d.frames[1].dst_fence);
+ assert(abba.wait_fence->signaled);
+ dma_fence_put(abba.wait_fence);
+
+ /* Retire Frame 1 and verify zero leaked fences or dma_buf refs. */
+ mutex_lock(&d.queue_mutex);
+ d.frames[1].state = AVD_FRAME_DONE;
+ avd_retire(&d);
+ mutex_unlock(&d.queue_mutex);
+ assert(resv.last_fence && resv.last_fence->signaled);
+ dma_fence_put(resv.last_fence); resv.last_fence = NULL;
+ assert(!live_fences && dbuf.refcount == 1 && !d.inflight && !pm_refs);
+ puts("PASS: 2-thread dma_resv_lock -> dma_fence_wait vs submit_work has no AB-BA deadlock");
 }
 
 int main(void) {
@@ -472,6 +845,8 @@ int main(void) {
   assert(req_completes==reqs_before+2&&last_req==&req_wake_native&&last_req_hdl==&c[1].ctrl_hdl);
  }
  check_held_reset();
+ check_dst_fence_atomic_and_races();
+ check_dst_fence_abba_threads();
  puts("PASS: production dispatch/retire: rest/wake, final/held slices, two contexts, capacity retry, prepare/PM/abort errors, exactly-once job_finish");
 }
 '''
@@ -596,6 +971,11 @@ def main():
                     function(CORE.read_text(), 'v4l2_m2m_buf_done_and_job_finish') +
                     function(legacy, 'avd_job_finish_no_pm') + function(legacy, 'avd_job_finish') +
                     function(legacy, 'avd_m2m_queue_cleanup') +
+                    function(source, 'avd_frame_collect_dst_dbufs') +
+                    function(source, 'avd_unlock_dst_resvs') +
+                    function(source, 'avd_lock_dst_resvs') +
+                    function(source, 'avd_create_dst_fence') +
+                    function(source, 'avd_frame_signal_dst_fence') +
                     function(source, 'avd_reset_queue') +
                     function(source, 'avd_send_frame') +
                     function(source, 'avd_retire') +
@@ -606,7 +986,7 @@ def main():
                     function(source, 'avd_queue_ready') + VP_MAIN + MAIN.replace(' puts("PASS: production dispatch', ' check_vp_events();\n puts("PASS: production dispatch'))
     exe = out / 'dispatch-test'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-g', '-I' + str(HERE / 'include'),
+                    '-pthread', '-fsanitize=address,undefined', '-g', '-I' + str(HERE / 'include'),
                     '-I' + str(ROOT), str(code), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 
