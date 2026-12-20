@@ -42,6 +42,36 @@ static void inlinecrypt_last_sector_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, inlinecrypt_dun_bytes(&ctx, 16), 0);
 }
 
+static void inlinecrypt_feature_count_test(struct kunit *test)
+{
+	struct inlinecrypt_ctx ctx = {
+		.key_type = BLK_CRYPTO_KEY_TYPE_RAW,
+		.sector_size = SECTOR_SIZE,
+	};
+	struct dm_target ti = { .private = &ctx };
+	char *args[5] = { "3", "allow_discards", "sector_size:4096",
+			  "iv_large_sectors", "keytype:hw-wrapped" };
+	char *empty[2] = { "0", "keytype:hw-wrapped" };
+
+	KUNIT_ASSERT_EQ(test, inlinecrypt_ctr_optional(&ti, 1, empty), 0);
+	KUNIT_EXPECT_EQ(test, inlinecrypt_ctr_optional(&ti, ARRAY_SIZE(empty), empty),
+			-EINVAL);
+
+	/* The last feature must not be silently dropped. */
+	KUNIT_EXPECT_EQ(test, inlinecrypt_ctr_optional(&ti, ARRAY_SIZE(args), args),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, ti.num_discard_bios, 0);
+	KUNIT_EXPECT_EQ(test, ctx.sector_size, SECTOR_SIZE);
+
+	args[0] = "4";
+	KUNIT_EXPECT_EQ(test, inlinecrypt_ctr_optional(&ti, ARRAY_SIZE(args) - 1, args),
+			-EINVAL);
+	KUNIT_ASSERT_EQ(test, inlinecrypt_ctr_optional(&ti, ARRAY_SIZE(args), args), 0);
+	KUNIT_EXPECT_EQ(test, ctx.key_type, BLK_CRYPTO_KEY_TYPE_HW_WRAPPED);
+	KUNIT_EXPECT_EQ(test, ctx.sector_size, 4096);
+	KUNIT_EXPECT_EQ(test, ti.num_discard_bios, 1);
+}
+
 #ifdef CONFIG_KEYS
 static void inlinecrypt_logon_lifetime_test(struct kunit *test)
 {
@@ -114,6 +144,7 @@ static struct kunit_case inlinecrypt_test_cases[] = {
 	KUNIT_CASE(inlinecrypt_single_unit_test),
 	KUNIT_CASE(inlinecrypt_dun_width_test),
 	KUNIT_CASE(inlinecrypt_last_sector_test),
+	KUNIT_CASE(inlinecrypt_feature_count_test),
 #ifdef CONFIG_KEYS
 	KUNIT_CASE(inlinecrypt_logon_lifetime_test),
 #endif
