@@ -178,8 +178,8 @@ extern const struct apple_jpeg_variant apple_jpeg_t8152;
 enum apple_jpeg_subsampling {
 	AJ_SUBSAMPLING_420,	/* NV12 */
 	AJ_SUBSAMPLING_422,	/* NV16 */
-	AJ_SUBSAMPLING_444,	/* NV24, T6050 job layout only */
-	AJ_SUBSAMPLING_GREY,	/* GREY, T6050 job layout only */
+	AJ_SUBSAMPLING_444,	/* NV24 */
+	AJ_SUBSAMPLING_GREY,	/* GREY */
 };
 
 bool apple_jpeg_has_subsampling(const struct apple_jpeg_reg_layout *layout,
@@ -416,6 +416,16 @@ void aj_kunit_run_watchdog(struct apple_jpeg *jpeg);
 void aj_kunit_get_watchdog_state(struct apple_jpeg *jpeg,
 				 struct apple_jpeg_ctx **active,
 				 bool *watchdog_pending);
+struct vb2_queue;
+struct apple_jpeg_ctx *aj_kunit_alloc_dec_ctx(struct apple_jpeg *jpeg);
+void aj_kunit_free_dec_ctx(struct apple_jpeg_ctx *ctx);
+void aj_kunit_bind_dec_m2m(struct apple_jpeg_ctx *ctx,
+			   struct v4l2_m2m_ctx *m2m_ctx);
+void aj_kunit_set_dec_state(struct apple_jpeg_ctx *ctx, bool stalled,
+			    bool cap_restart, bool change_last);
+void aj_kunit_stop_streaming(struct vb2_queue *q);
+void aj_kunit_get_dec_state(struct apple_jpeg_ctx *ctx, bool *stalled,
+			    bool *cap_restart, bool *change_last);
 #endif
 
 #endif /* APPLE_JPEG_HW_H */

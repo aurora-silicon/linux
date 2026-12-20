@@ -265,11 +265,15 @@ static void check_cached_stats(void)
 	assert(sinfo.signal == -61);
 }
 
-static void usleep_range(unsigned long a, unsigned long b)
+#define wait_event_timeout(queue, condition, timeout) do { \
+	if (!(condition)) \
+		wait_for_event(timeout); \
+} while (0)
+static void wait_for_event(unsigned long timeout)
 {
-	(void)a; (void)b;
+	assert(timeout > 0 && timeout <= SCAN_ACTIVE_MIN_MS);
 	sleep_calls++;
-	jiffies += sleep_step_ms ? sleep_step_ms : 250;
+	jiffies += sleep_step_ms ? sleep_step_ms : timeout;
 	/* Must not hold wifi->lock across scan wait sleeps. */
 	assert(!g_wifi->lock);
 	if (sleep_checks_station && !station_ran_in_sleep) {
@@ -426,6 +430,18 @@ int main(void)
 	assert(scan_profile27(&wifi) == 0);
 	mutex_unlock(&wifi.lock);
 	assert(sleep_calls == 1 && stop_commands == 0 && wifi.scans_done == 1);
+
+	/* A completion or abort racing the unlock must skip the timeout. */
+	reset_wifi();
+	mutex_lock(&wifi.lock);
+	wifi.scans_done = 1;
+	scan_wait_event(&wifi, 0, jiffies + 100, false);
+	wifi.scan_abort = true;
+	scan_wait_event(&wifi, 1, jiffies + 100, false);
+	assert(!sleep_calls);
+	scan_wait_event(&wifi, 1, jiffies + 3, true);
+	assert(sleep_calls == 1 && jiffies == 2003);
+	mutex_unlock(&wifi.lock);
 
 	/* 9. Alpha stage != 2 during scan reports recovery outside PM without poisoning command_failed. */
 	reset_wifi();
@@ -880,6 +896,7 @@ def main():
         extract_fn(wifi_src, name)
         for name in (
             "scan_transport_stopped",
+            "scan_wait_event",
             "scan_stop_chunk",
             "scan_profile27",
             "stats_query", "stats_session", "stats_refresh_due",
@@ -914,8 +931,8 @@ def main():
         wifi_controls = [
             (
                 "scan-holds-lock-in-sleep",
-                "\t\t\tmutex_unlock(&wifi->lock);\n\t\t\tusleep_range(1000, 2000);\n\t\t\tmutex_lock(&wifi->lock);",
-                "\t\t\tusleep_range(1000, 2000);",
+                "\tmutex_unlock(&wifi->lock);\n\twait_event_timeout(",
+                "\twait_event_timeout(",
                 "!g_wifi->lock",
             ),
             (

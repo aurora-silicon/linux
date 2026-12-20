@@ -804,6 +804,24 @@ static void dcp_ext_idle_s2r_disp_dart_gate(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_capable(dcp));
 }
 
+static void dcp_ext_idle_audio_domains(struct kunit *test)
+{
+	struct device_node *root __free(device_node) = NULL;
+	struct device_node *dma __free(device_node) = NULL;
+
+	KUNIT_ASSERT_EQ(test, of_overlay_apply_kunit(test, dcp_audio_idle_test), 0);
+	root = of_find_node_by_path("/dcp-audio-idle-test");
+	KUNIT_ASSERT_NOT_NULL(test, root);
+	dma = of_get_child_by_name(root, "sio");
+	KUNIT_ASSERT_NOT_NULL(test, dma);
+	KUNIT_EXPECT_TRUE(test, dcp_audio_dma_on_sio(dma));
+
+	for_each_child_of_node_scoped(root, child) {
+		if (child != dma && of_property_present(child, "compatible"))
+			KUNIT_EXPECT_FALSE_MSG(test, dcp_audio_dma_on_sio(child), "%pOF", child);
+	}
+}
+
 /*
  * Open DP audio DMA users keep an idle-capable external DCP eligible-blocked
  * and re-arm idle power-off once released, while non-DCP test devices no-op.
@@ -2147,6 +2165,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_typec_routes_available_children),
 	KUNIT_CASE(dcp_h17p_external_refusal_disables_routes),
 	KUNIT_CASE(dcp_ext_idle_s2r_disp_dart_gate),
+	KUNIT_CASE(dcp_ext_idle_audio_domains),
 	KUNIT_CASE(dcp_ext_idle_audio_dma_pin),
 	KUNIT_CASE(dcp_v27_ext_wake_transport_errors),
 	KUNIT_CASE(dcp_ext_idle_failed_suspend),

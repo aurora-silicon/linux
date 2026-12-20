@@ -704,6 +704,32 @@ void brcmf_cfg80211_awdl_stop(struct brcmf_cfg80211_info *cfg)
 	wiphy_unlock(cfg->wiphy);
 }
 
+/*
+ * The join watchdog holds up the primary interface, which brcmf_detach()
+ * removes before it detaches cfg80211; a timer that fires from then on has no
+ * interface to give the join up on. brcmf_detach() stops it before its
+ * interface loop, and brcmf_cfg80211_detach() once more, after
+ * wiphy_unregister(), for every path: until then a connect can arm it again.
+ */
+void brcmf_cfg80211_join_watchdog_stop(struct brcmf_cfg80211_info *cfg)
+{
+	wiphy_lock(cfg->wiphy);
+	wiphy_delayed_work_cancel(cfg->wiphy, &cfg->join_watchdog);
+	wiphy_unlock(cfg->wiphy);
+}
+
+/*
+ * Stop escan timeout handling permanently before interfaces or private buffers
+ * are torn down. timer_shutdown_sync() prevents any racing scan path from
+ * re-arming escan_timeout before wiphy_unregister() completes.
+ */
+void brcmf_cfg80211_escan_stop(struct brcmf_cfg80211_info *cfg)
+{
+	timer_shutdown_sync(&cfg->escan_timeout);
+	cancel_work_sync(&cfg->escan_timeout_work);
+	cfg->escan_info.ifp = NULL;
+}
+
 static void brcmf_awdl_timeout(struct wiphy *wiphy, struct wiphy_work *work)
 {
 	struct brcmf_cfg80211_info *cfg =
@@ -1185,22 +1211,28 @@ s32 brcmf_notify_escan_complete(struct brcmf_cfg80211_info *cfg,
 
 	timer_delete_sync(&cfg->escan_timeout);
 
-	if (fw_abort) {
-		u32 len;
-		void *data = drvr->scan_param_handler.get_struct_for_request(cfg, &len, NULL);
-		if (!data){
-			bphy_err(drvr, "Scan abort failed to prepare abort struct\n");
-			return 0;
-		}
-		/* Do a scan abort to stop the driver's scan engine */
-		brcmf_dbg(SCAN, "ABORT scan in firmware\n");
-		err = brcmf_fil_cmd_data_set(ifp, BRCMF_C_SCAN, data, len);
-		kfree(data);
-		if (err)
-			bphy_err(drvr, "Scan abort failed\n");
-	}
+	if (ifp) {
+		if (fw_abort) {
+			u32 len;
+			void *data;
 
-	brcmf_scan_config_mpc(ifp, 1);
+			data = drvr->scan_param_handler.get_struct_for_request(cfg, &len,
+								       NULL);
+
+			if (!data) {
+				bphy_err(drvr, "Scan abort failed to prepare abort struct\n");
+				return 0;
+			}
+			/* Do a scan abort to stop the driver's scan engine */
+			brcmf_dbg(SCAN, "ABORT scan in firmware\n");
+			err = brcmf_fil_cmd_data_set(ifp, BRCMF_C_SCAN, data, len);
+			kfree(data);
+			if (err)
+				bphy_err(drvr, "Scan abort failed\n");
+		}
+
+		brcmf_scan_config_mpc(ifp, 1);
+	}
 
 	/*
 	 * e-scan can be initiated internally
@@ -1284,12 +1316,18 @@ int brcmf_cfg80211_del_iface(struct wiphy *wiphy, struct wireless_dev *wdev)
 		return -EBUSY;
 
 	if (ndev) {
-		if (test_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status) &&
-		    cfg->escan_info.ifp == netdev_priv(ndev))
-			brcmf_notify_escan_complete(cfg, netdev_priv(ndev), true,
-						    !READ_ONCE(cfg->scan_busy_deferred));
+		struct brcmf_if *ifp = netdev_priv(ndev);
 
-		brcmf_fil_iovar_int_set(netdev_priv(ndev), "mpc", 1);
+		if (cfg->escan_info.ifp == ifp) {
+			if (test_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status))
+				brcmf_notify_escan_complete(cfg, ifp, true,
+							    !READ_ONCE(cfg->scan_busy_deferred));
+			timer_delete_sync(&cfg->escan_timeout);
+			cancel_work_sync(&cfg->escan_timeout_work);
+			cfg->escan_info.ifp = NULL;
+		}
+
+		brcmf_fil_iovar_int_set(ifp, "mpc", 1);
 	}
 
 	switch (wdev->iftype) {
@@ -1313,6 +1351,9 @@ int brcmf_cfg80211_del_iface(struct wiphy *wiphy, struct wireless_dev *wdev)
 	}
 	return -EOPNOTSUPP;
 }
+
+static bool brcmf_wedge_join_not_taken(struct brcmf_cfg80211_info *cfg,
+				       struct brcmf_cfg80211_vif *vif);
 
 static s32
 brcmf_cfg80211_change_iface(struct wiphy *wiphy, struct net_device *ndev,
@@ -1405,6 +1446,11 @@ brcmf_cfg80211_change_iface(struct wiphy *wiphy, struct net_device *ndev,
 			  "Adhoc" : "Infra");
 	}
 	ndev->ieee80211_ptr->iftype = type;
+	/*
+	 * The join the watchdog waits for belongs to the type it was started
+	 * for: a join in the new type must not be reported as that one.
+	 */
+	brcmf_wedge_join_not_taken(cfg, vif);
 
 	brcmf_cfg80211_update_proto_addr_mode(&vif->wdev);
 
@@ -1506,14 +1552,22 @@ static void brcmf_wedge_join_started_now(struct brcmf_cfg80211_info *cfg,
 	spin_unlock_bh(&cfg->wedge_lock);
 }
 
-static void brcmf_wedge_join_not_taken(struct brcmf_cfg80211_info *cfg,
+/*
+ * The join is over without the firmware's answer: nothing waits for it any
+ * more, so the watchdog is not to give it up. Returns whether the watchdog
+ * still had one to give up.
+ */
+static bool brcmf_wedge_join_not_taken(struct brcmf_cfg80211_info *cfg,
 				       struct brcmf_cfg80211_vif *vif)
 {
+	bool pending = false;
+
 	if (!brcmf_wedge_timed_vif(cfg, vif))
-		return;
+		return false;
 	spin_lock_bh(&cfg->wedge_lock);
-	brcmf_wedge_join_aborted(&cfg->wedge);
+	pending = brcmf_wedge_join_aborted(&cfg->wedge);
 	spin_unlock_bh(&cfg->wedge_lock);
+	return pending;
 }
 
 /*
@@ -1911,6 +1965,8 @@ static bool brcmf_link_down(struct brcmf_cfg80211_vif *vif, u16 reason,
 					      locally_generated, GFP_KERNEL);
 	}
 	clear_bit(BRCMF_VIF_STATUS_CONNECTING, &vif->sme_state);
+	/* A join still waiting for its answer has none coming: end it here. */
+	brcmf_wedge_join_not_taken(cfg, vif);
 	clear_bit(BRCMF_VIF_STATUS_EAP_SUCCESS, &vif->sme_state);
 	clear_bit(BRCMF_VIF_STATUS_ASSOC_SUCCESS, &vif->sme_state);
 	clear_bit(BRCMF_SCAN_STATUS_SUPPRESS, &cfg->scan_status);
@@ -2993,6 +3049,9 @@ done:
 	if (err) {
 		clear_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
 		brcmf_wedge_join_not_taken(cfg, ifp->vif);
+	} else if (brcmf_wedge_timed_vif(cfg, ifp->vif)) {
+		wiphy_delayed_work_queue(wiphy, &cfg->join_watchdog,
+					 msecs_to_jiffies(BRCMF_WEDGE_JOIN_ANSWER_MS));
 	}
 	brcmf_dbg(TRACE, "Exit\n");
 	return err;
@@ -3015,6 +3074,8 @@ brcmf_cfg80211_disconnect(struct wiphy *wiphy, struct net_device *ndev,
 
 	clear_bit(BRCMF_VIF_STATUS_CONNECTED, &ifp->vif->sme_state);
 	clear_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
+	/* Userspace gave the join up: the watchdog must not report it. */
+	brcmf_wedge_join_not_taken(cfg, ifp->vif);
 	clear_bit(BRCMF_VIF_STATUS_EAP_SUCCESS, &ifp->vif->sme_state);
 	clear_bit(BRCMF_VIF_STATUS_ASSOC_SUCCESS, &ifp->vif->sme_state);
 	brcmf_net_setcarrier(ifp, false);
@@ -4275,6 +4336,8 @@ static s32 brcmf_inform_bss(struct brcmf_cfg80211_info *cfg)
 	size_t remaining;
 
 	bss_list = (struct brcmf_scan_results *)cfg->escan_info.escan_buf;
+	if (!bss_list)
+		return -EINVAL;
 	if (bss_list->count != 0 &&
 	    !brcmf_bss_info_version_supported(bss_list->version)) {
 		bphy_err(drvr, "BSS info version %d unsupported\n",
@@ -4440,13 +4503,17 @@ void brcmf_abort_scanning(struct brcmf_cfg80211_info *cfg)
 static void brcmf_cfg80211_escan_timeout_worker(struct work_struct *work)
 {
 	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_if *ifp;
 	bool deferred;
 
 	cfg = container_of(work, struct brcmf_cfg80211_info, escan_timeout_work);
+	ifp = cfg->escan_info.ifp;
+	if (!ifp)
+		return;
 	deferred = READ_ONCE(cfg->scan_busy_deferred);
 	if (!deferred)
 		brcmf_inform_bss(cfg);
-	brcmf_notify_escan_complete(cfg, cfg->escan_info.ifp, true, !deferred);
+	brcmf_notify_escan_complete(cfg, ifp, true, !deferred);
 }
 
 static void brcmf_escan_timeout(struct timer_list *t)
@@ -8241,6 +8308,38 @@ done:
 	return false;
 }
 
+/*
+ * Whether a roam reported on @vif is to be ignored, because the join it would
+ * answer or the link it would move was given up.
+ *
+ * A roam is the answer to the join the supplicant started when one is
+ * waiting: claim it before the blocking BRCMF_C_GET_BSS_INFO in
+ * brcmf_bss_roaming_done(), so that the join watchdog cannot give the join up
+ * and take the link down under this event. A roam the firmware made on its
+ * own answers no join and is only reported, unless the watchdog is giving a
+ * reassociation up: it ends the join for cfg->wedge when it reports it failed
+ * and clears BRCMF_VIF_STATUS_CONNECTED only after that, from a context this
+ * event thread does not wait for, so a roam landing in between would
+ * otherwise be reported after the disconnect and leave CONNECTED set over a
+ * link that is gone. join_giving_up covers that window, and the CONNECTED
+ * test what comes after it.
+ */
+static bool brcmf_roam_given_up(struct brcmf_cfg80211_info *cfg,
+				struct brcmf_cfg80211_vif *vif)
+{
+	bool given_up;
+
+	if (brcmf_wedge_join_not_taken(cfg, vif))
+		return !test_and_clear_bit(BRCMF_VIF_STATUS_CONNECTING,
+					   &vif->sme_state);
+
+	spin_lock_bh(&cfg->wedge_lock);
+	given_up = (cfg->join_giving_up && brcmf_wedge_timed_vif(cfg, vif)) ||
+		   !test_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state);
+	spin_unlock_bh(&cfg->wedge_lock);
+	return given_up;
+}
+
 static s32
 brcmf_bss_roaming_done(struct brcmf_cfg80211_info *cfg,
 		       struct net_device *ndev,
@@ -8260,6 +8359,11 @@ brcmf_bss_roaming_done(struct brcmf_cfg80211_info *cfg,
 	u8 *buf;
 
 	brcmf_dbg(TRACE, "Enter\n");
+
+	if (brcmf_roam_given_up(cfg, ifp->vif)) {
+		brcmf_dbg(CONN, "roam after the join was given up, ignoring\n");
+		return -EALREADY;
+	}
 
 	brcmf_get_assoc_ies(cfg, ifp);
 	memcpy(profile->bssid, e->addr, ETH_ALEN);
@@ -8357,12 +8461,18 @@ brcmf_bss_connect_done(struct brcmf_cfg80211_info *cfg,
 	struct brcmf_cfg80211_connect_info *conn_info = cfg_to_conn(cfg);
 	struct cfg80211_connect_resp_params conn_params;
 	enum brcmf_wedge_kind wedge = BRCMF_WEDGE_NONE;
+	bool reported;
 	bool authorized;
 
 	brcmf_dbg(TRACE, "Enter\n");
 
-	if (test_and_clear_bit(BRCMF_VIF_STATUS_CONNECTING,
-			       &ifp->vif->sme_state)) {
+	/*
+	 * Taking CONNECTING is what claims the join: whoever wins reports it,
+	 * and a caller that changes its mind on the answer must check this.
+	 */
+	reported = test_and_clear_bit(BRCMF_VIF_STATUS_CONNECTING,
+				      &ifp->vif->sme_state);
+	if (reported) {
 		memset(&conn_params, 0, sizeof(conn_params));
 		if (completed) {
 			brcmf_get_assoc_ies(cfg, ifp);
@@ -8418,7 +8528,136 @@ brcmf_bss_connect_done(struct brcmf_cfg80211_info *cfg,
 	}
 	brcmf_wedge_recover(cfg, wedge);
 	brcmf_dbg(TRACE, "Exit\n");
-	return 0;
+	return reported ? 0 : -EALREADY;
+}
+
+/*
+ * The firmware took a join on the primary interface and has reported nothing
+ * for BRCMF_WEDGE_JOIN_ANSWER_MS. On BCM4387 this is a roam that replaces a
+ * live association and then sits for minutes, with iwd waiting on a connect
+ * result that never comes. Give the join up as a link loss would be handled
+ * (brcmf_notify_connect_status()): report it failed, drop whatever the
+ * firmware half made, and leave userspace to start over.
+ *
+ * This runs under the wiphy mutex. Userspace answers the failure with a new
+ * connect at once, and without the mutex that connect could set up its join
+ * between the report and the teardown below, which would then tear it down.
+ * A connect that arrives while the join is still pending cancels it itself
+ * (brcmf_cancel_pending_join()), so this leaves that join alone. The
+ * firmware's own answer arrives on the event thread, which does not hold
+ * this mutex, so the join is claimed with BRCMF_VIF_STATUS_CONNECTING when
+ * it is reported and a join the firmware answered first is left to it.
+ */
+static void brcmf_join_watchdog_worker(struct wiphy *wiphy,
+				       struct wiphy_work *work)
+{
+	struct brcmf_cfg80211_info *cfg =
+		container_of(work, struct brcmf_cfg80211_info,
+			     join_watchdog.work);
+	struct brcmf_if *ifp;
+	struct net_device *ndev;
+	struct brcmf_cfg80211_vif *vif;
+	struct brcmf_event_msg e = {};
+	unsigned long left;
+	bool unanswered;
+	bool connected;
+
+	/*
+	 * brcmf_detach() stops this work before the interfaces go away, and a
+	 * run already under way finishes before that stop returns (the stop
+	 * takes the wiphy mutex this runs under), so the primary interface is
+	 * still there. The check stays for a detach that brings cfg80211 down
+	 * on its own.
+	 */
+	ifp = brcmf_get_ifp(cfg->pub, 0);
+	if (!ifp || !ifp->ndev || !ifp->vif)
+		return;
+	ndev = ifp->ndev;
+	vif = ifp->vif;
+
+	/*
+	 * Only a station join becomes a cfg80211 connect result, and
+	 * __cfg80211_connect_result() warns on any other interface type. The
+	 * CONNECTING below can belong to an ADHOC join when the interface
+	 * changed type after the join that armed this timer.
+	 */
+	if (vif->wdev.iftype != NL80211_IFTYPE_STATION &&
+	    vif->wdev.iftype != NL80211_IFTYPE_P2P_CLIENT)
+		return;
+
+	/*
+	 * brcmf_cancel_pending_join() has taken this join over: it reports it
+	 * failed or resets the station, and keeps its events off the next
+	 * connect until it does.
+	 */
+	if (brcmf_join_canceling(vif))
+		return;
+
+	spin_lock_bh(&cfg->wedge_lock);
+	unanswered = brcmf_wedge_join_unanswered(&cfg->wedge, jiffies, &left);
+	spin_unlock_bh(&cfg->wedge_lock);
+	if (left) {
+		/* A newer join restarted the clock. */
+		wiphy_delayed_work_queue(wiphy, &cfg->join_watchdog, left);
+		return;
+	}
+	if (!unanswered ||
+	    !test_bit(BRCMF_VIF_STATUS_CONNECTING, &vif->sme_state))
+		return;
+
+	connected = test_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state);
+	e.event_code = BRCMF_E_SET_SSID;
+	e.status = BRCMF_E_STATUS_TIMEOUT;
+	memcpy(e.addr, vif->profile.bssid, ETH_ALEN);
+	/*
+	 * Claim the join and report it failed in one step. The firmware's own
+	 * answer comes from the event thread, which does not hold this mutex,
+	 * so a link-up landing between the test above and here would be
+	 * reported as a success and then torn down below.
+	 *
+	 * Reporting it ends the join for cfg->wedge, and a reassociation is
+	 * still CONNECTED until brcmf_link_down(): join_giving_up tells
+	 * brcmf_roam_given_up() that a roam in between moves no link.
+	 */
+	spin_lock_bh(&cfg->wedge_lock);
+	cfg->join_giving_up = true;
+	spin_unlock_bh(&cfg->wedge_lock);
+	if (brcmf_bss_connect_done(cfg, ndev, &e, false))
+		goto out;
+	wiphy_err(cfg->wiphy,
+		  "join to %pM%s got no answer from the firmware in %d ms, giving it up\n",
+		  vif->profile.bssid, connected ? " (a reassociation)" : "",
+		  BRCMF_WEDGE_JOIN_ANSWER_MS);
+	if (!brcmf_link_down(vif, WLAN_REASON_UNSPECIFIED, true) &&
+	    cfg->pub->bus_if->state == BRCMF_BUS_UP)
+		brcmf_fil_cmd_data_set(ifp, BRCMF_C_DISASSOC, NULL, 0);
+	brcmf_init_prof(&vif->profile);
+	if (connected)
+		brcmf_net_setcarrier(ifp, false);
+out:
+	spin_lock_bh(&cfg->wedge_lock);
+	cfg->join_giving_up = false;
+	spin_unlock_bh(&cfg->wedge_lock);
+}
+
+/*
+ * What the firmware reports while a join replaces a live association: the
+ * events that should end such a join are not known for BCM4387, and one that
+ * goes unanswered (brcmf_join_watchdog_worker()) is otherwise silent.
+ */
+static void brcmf_log_reassoc_event(struct brcmf_cfg80211_info *cfg,
+				    struct brcmf_if *ifp,
+				    const struct brcmf_event_msg *e)
+{
+	struct brcmf_cfg80211_vif *vif = ifp->vif;
+
+	if (!test_bit(BRCMF_VIF_STATUS_CONNECTING, &vif->sme_state) ||
+	    !test_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state))
+		return;
+	wiphy_info(cfg->wiphy,
+		   "reassociating to %pM: firmware event %s (%u), status %u, reason %u, flags %#x, from %pM\n",
+		   vif->profile.bssid, brcmf_fweh_event_name(e->event_code),
+		   e->event_code, e->status, e->reason, e->flags, e->addr);
 }
 
 static s32
@@ -8499,6 +8738,9 @@ brcmf_notify_connect_status(struct brcmf_if *ifp,
 		return 0;
 	}
 
+	if (!brcmf_is_apmode(ifp->vif))
+		brcmf_log_reassoc_event(cfg, ifp, e);
+
 	if (brcmf_is_apmode(ifp->vif)) {
 		err = brcmf_notify_connect_status_ap(cfg, ndev, e, data);
 	} else if (brcmf_is_linkup(ifp->vif, e)) {
@@ -8512,9 +8754,15 @@ brcmf_notify_connect_status(struct brcmf_if *ifp,
 				  &ifp->vif->sme_state);
 			set_bit(BRCMF_VIF_STATUS_CONNECTED,
 				&ifp->vif->sme_state);
-		} else
-			brcmf_bss_connect_done(cfg, ndev, e, true);
-		brcmf_net_setcarrier(ifp, true);
+			brcmf_net_setcarrier(ifp, true);
+		} else if (!brcmf_bss_connect_done(cfg, ndev, e, true)) {
+			/*
+			 * The watchdog already gave this join up and reported
+			 * it failed: the link is not up for userspace, so the
+			 * carrier must not claim it is.
+			 */
+			brcmf_net_setcarrier(ifp, true);
+		}
 	} else if (brcmf_is_linkdown(ifp->vif, e)) {
 		brcmf_dbg(CONN, "Linkdown\n");
 		complete(&ifp->vif->link_down);
@@ -8562,12 +8810,13 @@ brcmf_notify_roaming_status(struct brcmf_if *ifp,
 	if (brcmf_join_canceling(ifp->vif))
 		return 0;
 
+	brcmf_log_reassoc_event(cfg, ifp, e);
 	if (event == BRCMF_E_ROAM && status == BRCMF_E_STATUS_SUCCESS) {
 		if (test_bit(BRCMF_VIF_STATUS_CONNECTED,
 			     &ifp->vif->sme_state)) {
 			brcmf_bss_roaming_done(cfg, ifp->ndev, e);
-		} else {
-			brcmf_bss_connect_done(cfg, ifp->ndev, e, true);
+		} else if (!brcmf_bss_connect_done(cfg, ifp->ndev, e, true)) {
+			/* Not when the watchdog already reported it failed. */
 			brcmf_net_setcarrier(ifp, true);
 		}
 	}
@@ -8795,6 +9044,7 @@ static s32 wl_init_priv(struct brcmf_cfg80211_info *cfg)
 		return err;
 	spin_lock_init(&cfg->wedge_lock);
 	brcmf_wedge_init(&cfg->wedge);
+	wiphy_delayed_work_init(&cfg->join_watchdog, brcmf_join_watchdog_worker);
 	brcmf_register_event_handlers(cfg);
 	mutex_init(&cfg->usr_sync);
 	brcmf_init_escan(cfg);
@@ -8808,6 +9058,7 @@ static void wl_deinit_priv(struct brcmf_cfg80211_info *cfg)
 {
 	cfg->dongle_up = false;	/* dongle down */
 	brcmf_abort_scanning(cfg);
+	brcmf_cfg80211_escan_stop(cfg);
 	brcmf_deinit_priv_mem(cfg);
 	brcmf_clear_assoc_ies(cfg);
 }
@@ -10091,6 +10342,7 @@ static s32 __brcmf_cfg80211_down(struct brcmf_if *ifp)
 	clear_bit(BRCMF_VIF_STATUS_READY, &ifp->vif->sme_state);
 	ifp->vif->join_reset = false;
 	brcmf_set_join_canceling(ifp->vif, false);
+	brcmf_wedge_join_not_taken(cfg, ifp->vif);
 
 	return 0;
 }
@@ -10802,9 +11054,79 @@ void brcmf_cfg80211_detach(struct brcmf_cfg80211_info *cfg)
 	brcmf_pno_detach(cfg);
 	brcmf_btcoex_detach(cfg);
 	wiphy_unregister(cfg->wiphy);
+	/*
+	 * Not before: wiphy_unregister() is what stops a connect from arming
+	 * the timer again, and it leaves a pending one armed.
+	 */
+	brcmf_cfg80211_join_watchdog_stop(cfg);
 	cancel_delayed_work_sync(&cfg->ps_nap.work);
 	wl_deinit_priv(cfg);
-	cancel_work_sync(&cfg->escan_timeout_work);
 	brcmf_free_wiphy(cfg->wiphy);
 	kfree(cfg);
 }
+
+#if defined(CONFIG_KUNIT) && defined(CONFIG_BRCMFMAC_KUNIT_TEST)
+#include <kunit/test.h>
+
+static void brcmf_escan_stop_shuts_down_timer_and_work(struct kunit *test)
+{
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_if *ifp;
+
+	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	ifp = kunit_kzalloc(test, sizeof(*ifp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_ASSERT_NOT_NULL(test, ifp);
+
+	timer_setup(&cfg->escan_timeout, brcmf_escan_timeout, 0);
+	INIT_WORK(&cfg->escan_timeout_work, brcmf_cfg80211_escan_timeout_worker);
+	cfg->escan_info.ifp = ifp;
+	mod_timer(&cfg->escan_timeout, jiffies + HZ * 60);
+	KUNIT_ASSERT_TRUE(test, timer_pending(&cfg->escan_timeout));
+
+	brcmf_cfg80211_escan_stop(cfg);
+	KUNIT_EXPECT_FALSE(test, timer_pending(&cfg->escan_timeout));
+	KUNIT_EXPECT_NULL(test, cfg->escan_info.ifp);
+
+	/* A shut-down timer must not be re-armable during detach. */
+	mod_timer(&cfg->escan_timeout, jiffies + HZ * 60);
+	KUNIT_EXPECT_FALSE(test, timer_pending(&cfg->escan_timeout));
+}
+
+static void brcmf_wl_deinit_priv_stops_escan_before_free(struct kunit *test)
+{
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_if *ifp;
+
+	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	ifp = kunit_kzalloc(test, sizeof(*ifp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_ASSERT_NOT_NULL(test, ifp);
+
+	cfg->escan_info.escan_buf = kzalloc(BRCMF_ESCAN_BUF_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cfg->escan_info.escan_buf);
+	timer_setup(&cfg->escan_timeout, brcmf_escan_timeout, 0);
+	INIT_WORK(&cfg->escan_timeout_work, brcmf_cfg80211_escan_timeout_worker);
+	cfg->escan_info.ifp = ifp;
+	mod_timer(&cfg->escan_timeout, jiffies + HZ * 60);
+
+	wl_deinit_priv(cfg);
+	KUNIT_EXPECT_FALSE(test, timer_pending(&cfg->escan_timeout));
+	KUNIT_EXPECT_NULL(test, cfg->escan_info.ifp);
+	KUNIT_EXPECT_NULL(test, cfg->escan_info.escan_buf);
+	KUNIT_EXPECT_EQ(test, brcmf_inform_bss(cfg), -EINVAL);
+}
+
+static struct kunit_case brcmf_escan_teardown_cases[] = {
+	KUNIT_CASE(brcmf_escan_stop_shuts_down_timer_and_work),
+	KUNIT_CASE(brcmf_wl_deinit_priv_stops_escan_before_free),
+	{}
+};
+
+static struct kunit_suite brcmf_escan_teardown_suite = {
+	.name = "brcmfmac-escan-teardown",
+	.test_cases = brcmf_escan_teardown_cases,
+};
+
+kunit_test_suite(brcmf_escan_teardown_suite);
+#endif
