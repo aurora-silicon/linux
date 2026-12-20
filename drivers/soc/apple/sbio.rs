@@ -196,6 +196,63 @@ fn lockout_record_locked(raw: &[u8; LOCKOUT_RECORD_LEN]) -> bool {
         && u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) == LOCKOUT_LOCKED
 }
 
+/// How a cold restore that left matching unavailable is reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColdRestoreReport {
+    /// Nothing was ever enrolled: no saved master or user catacomb, an empty
+    /// host identity index and no identity listed by the enclave. Matching
+    /// starts after the first enrolment; this is not a failure.
+    NothingEnrolled,
+    /// Something was enrolled (or cannot be ruled out) but did not restore.
+    Unavailable,
+}
+
+/// Every enrolment saves the master catacomb (shared and per-account bag
+/// paths alike) and the shared path also the user catacomb and an index
+/// entry, so all three absent with no identity listed means none was made.
+/// An unreadable catacomb counts as present (`*_absent` is false then).
+fn cold_restore_report(
+    identities: Option<usize>,
+    master_absent: bool,
+    user_absent: bool,
+    indexed: usize,
+) -> ColdRestoreReport {
+    let none_listed = !matches!(identities, Some(n) if n > 0);
+    if none_listed && master_absent && user_absent && indexed == 0 {
+        ColdRestoreReport::NothingEnrolled
+    } else {
+        ColdRestoreReport::Unavailable
+    }
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_cold_restore_report)]
+mod cold_restore_report_tests {
+    use super::*;
+    use ColdRestoreReport::{NothingEnrolled, Unavailable};
+
+    #[test]
+    fn fresh_install_is_not_a_failure() {
+        // Fresh install: nothing saved, nothing indexed, the enclave lists
+        // none (or the list is not available yet).
+        assert_eq!(cold_restore_report(Some(0), true, true, 0), NothingEnrolled);
+        assert_eq!(cold_restore_report(None, true, true, 0), NothingEnrolled);
+    }
+
+    #[test]
+    fn saved_or_listed_enrolment_keeps_the_error() {
+        // A saved master or user catacomb, or an indexed print, means an
+        // enrolment exists that did not restore.
+        assert_eq!(cold_restore_report(Some(0), false, true, 0), Unavailable);
+        assert_eq!(cold_restore_report(Some(0), true, false, 0), Unavailable);
+        assert_eq!(cold_restore_report(Some(0), true, true, 1), Unavailable);
+        // The enclave lists an identity although nothing is saved.
+        assert_eq!(cold_restore_report(Some(2), true, true, 0), Unavailable);
+        // Unreadable catacombs are not "absent".
+        assert_eq!(cold_restore_report(None, false, false, 0), Unavailable);
+    }
+}
+
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[::kernel::macros::kunit_tests(apple_sep_touchid_lockout)]
 mod lockout_tests {
@@ -2041,6 +2098,12 @@ impl SepData {
             }
             None => Ok(None),
         }
+    }
+
+    /// True only when the catacomb is provably not saved anywhere (neither its
+    /// own file nor the host store); a read error is not "absent".
+    fn stored_catacomb_absent(&self, kind: u8, what: &CStr) -> bool {
+        matches!(self.read_stored(kind, what), Ok(None))
     }
 
     fn save_all_components(&self, user: crate::sbio::UserId) -> bool {
@@ -6966,10 +7029,22 @@ impl SepData {
             self.device_view_synced.store(false, Relaxed);
         }
         if !candidate {
-            dev_err_ratelimited!(
-                self.dev,
-                "matching unavailable this boot: cold-match preparation, SCRD credential, Catacomb restore, or identity proof did not complete; template state is unproven\n"
+            let report = cold_restore_report(
+                identities,
+                self.stored_catacomb_absent(PRIVATE_TYPE_CATACOMB_MASTER, c"master catacomb"),
+                self.stored_catacomb_absent(PRIVATE_TYPE_CATACOMB_USER, c"user catacomb"),
+                self.bio_index.lock().total(),
             );
+            match report {
+                ColdRestoreReport::NothingEnrolled => dev_info_ratelimited!(
+                    self.dev,
+                    "no fingerprints enrolled yet; Touch ID matching starts after the first enrolment\n"
+                ),
+                ColdRestoreReport::Unavailable => dev_err_ratelimited!(
+                    self.dev,
+                    "matching unavailable this boot: cold-match preparation, SCRD credential, Catacomb restore, or identity proof did not complete; template state is unproven\n"
+                ),
+            }
             return;
         }
         dev_dbg!(self.dev, "sbio: cold restore candidate ready; waiting for device-view proof\n");
