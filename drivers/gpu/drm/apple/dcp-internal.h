@@ -970,6 +970,8 @@ struct apple_dcp {
 	struct platform_device *piodma;
 	bool piodma_created;
 	struct iommu_domain *iommu_dom;
+	/* Orders the piodma IOMMU's PM callbacks before this DCP's. */
+	struct device_link *piodma_iommu_link;
 	/*
 	 * J615 dcpext: a child device on the display DART stream the external
 	 * pipe scans framebuffers through. Framebuffers are mirrored into its

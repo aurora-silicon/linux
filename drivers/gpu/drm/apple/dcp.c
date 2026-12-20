@@ -8257,6 +8257,10 @@ static void dcp_release_piodma_iommu_dev(struct apple_dcp *dcp)
 	if (dcp->fbdma)
 		of_platform_device_destroy(&dcp->fbdma->dev, NULL);
 	dcp->fbdma = NULL;
+	if (dcp->piodma_iommu_link) {
+		device_link_del(dcp->piodma_iommu_link);
+		dcp->piodma_iommu_link = NULL;
+	}
 	if (dcp->piodma) {
 		if (dcp->piodma_created)
 			of_platform_device_destroy(&dcp->piodma->dev, NULL);
@@ -8484,6 +8488,30 @@ void dcp_release_all_retained_framebuffers(struct apple_dcp *dcp)
 	}
 }
 
+/*
+ * The DCP unmaps piodma buffers through the piodma child's IOMMU in its own PM
+ * callbacks (the hibernation restore drops the old firmware's mappings), but
+ * only the child is that IOMMU's consumer: without a link of its own, the PM
+ * core may resume the DCP before the IOMMU, whose registers then are not
+ * restored yet and the unmap's TLB flush never completes.
+ */
+static void dcp_link_piodma_iommu(struct apple_dcp *dcp)
+{
+	struct iommu_fwspec *fwspec = dev_iommu_fwspec_get(&dcp->piodma->dev);
+	struct device *iommu;
+
+	if (!fwspec || !fwspec->iommu_fwnode)
+		return;
+	iommu = bus_find_device_by_fwnode(&platform_bus_type, fwspec->iommu_fwnode);
+	if (!iommu)
+		return;
+	dcp->piodma_iommu_link = device_link_add(dcp->dev, iommu, DL_FLAG_STATELESS);
+	if (!dcp->piodma_iommu_link)
+		dev_warn(dcp->dev, "no PM ordering link to the piodma IOMMU %s\n",
+			 dev_name(iommu));
+	put_device(iommu);
+}
+
 static int dcp_create_piodma_iommu_dev(struct apple_dcp *dcp)
 {
 	int ret;
@@ -8520,6 +8548,7 @@ static int dcp_create_piodma_iommu_dev(struct apple_dcp *dcp)
 		dcp->iommu_dom = NULL;
 		goto err_destroy_pdev;
 	}
+	dcp_link_piodma_iommu(dcp);
 
 	return 0;
 err_destroy_pdev:
