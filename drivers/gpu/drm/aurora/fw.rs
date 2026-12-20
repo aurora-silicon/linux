@@ -234,6 +234,7 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) stamp_base: u64,
     pub(crate) last_target: u32,
     pub(crate) tilemaps: crate::queue::ClassicTilemaps,
+    pub(crate) footprints: KVVec<crate::queue::Footprint>,
     pub(crate) last_rgen: u64,
     pub(crate) slot_target: [Option<u32>; crate::vm::CLASSIC_RENDER_SLOTS],
     pub(crate) slot_ta_head: [u32; crate::vm::CLASSIC_RENDER_SLOTS],
@@ -1795,6 +1796,18 @@ pub(crate) struct RingRoom<'a> {
 }
 
 impl RingRoom<'_> {
+    // Transfer the reservation, keeping it charged until publication or drop.
+    pub(crate) fn join_compute(&mut self, next: &mut Self) -> bool {
+        if self.ring != SubmitRing::Classic(2) || next.ring != self.ring
+            || !core::ptr::eq(self.fw, next.fw) || next.n != 1
+        {
+            return false;
+        }
+        self.n += 1;
+        next.n = 0;
+        true
+    }
+
     fn take(&mut self, reserved: &mut [u32; 12]) -> usize {
         let ch = match self.ring { SubmitRing::Classic(ch) | SubmitRing::Sksm(ch) => ch, };
         if self.n > 0 {
@@ -7974,43 +7987,43 @@ impl Firmware {
     }
 
     pub(crate) fn enqueue_classic_work(
-        &self, room: &mut RingRoom<'_>, qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
+        &self, room: &mut RingRoom<'_>, qinfo_va: u64, heads: &[u16], event_slot: u8, new_queue: bool,
     ) -> Result<u32> {
+        let SubmitRing::Classic(ch) = room.ring else { return Err(EINVAL); };
+        if heads.is_empty() || heads.len() > room.n as usize
+            || (heads.len() > 1 && (ch != 2 || new_queue))
+        {
+            return Err(EINVAL);
+        }
         let ring_hdr: usize = if self.spec.has_classic_ring_header_tx() { 8 } else { 0 };
         let Some(_rtk) = self.acquire_rtk_pri() else { return Err(ENODEV); };
         let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
         if priv_cpu.is_null() { return Err(ENODEV); }
         self.classic_power_service(true);
         let mut tx = self.classic_tx.lock();
-        let ch = room.take(&mut tx.reserved);
         let st_off = 0x400 + ch * 0x40;
         let rg_off = 0x31000 + ch * 0x2000;
-        let prod = tx.prod[ch] & 0xff;
-        let rec_off = rg_off + ring_hdr + (prod as usize) * 0x18;
-        // SAFETY: offsets are inside `priv_cluster` (`CLASSIC_PRIV_CLUSTER_SIZE` bytes).
-        unsafe {
-            let p = priv_cpu.add(rec_off);
-            let slice = core::slice::from_raw_parts_mut(p, 0x18);
-            slice.fill(0);
+        let mut prod = tx.prod[ch] & 0xff;
+        for head in heads {
+            room.take(&mut tx.reserved);
+            let rec_off = rg_off + ring_hdr + prod as usize * 0x18;
+            // SAFETY: the channel reservation covers each 24-byte slot in priv_cluster.
+            let slice = unsafe { core::slice::from_raw_parts_mut(priv_cpu.add(rec_off), 0x18) };
             put_u64(slice, 0x00, shim::timer_counter());
             put_u64(slice, 0x08, qinfo_va);
             put_u32(slice, 0x10, ch as u32);
             slice[0x14..0x16].copy_from_slice(&head.to_le_bytes());
             slice[0x16] = event_slot;
             slice[0x17] = u8::from(new_queue);
-            shim::dsb_sy();
-            let next_prod = (prod + 1) & 0xff;
-            tx.prod[ch] = next_prod;
-            if ring_hdr != 0 {
-                let wp = priv_cpu.add(rg_off).cast::<u32>();
-                core::ptr::write_volatile(wp, next_prod.to_le());
-            } else {
-                let wp = priv_cpu.add(st_off + 0x20).cast::<u32>();
-                core::ptr::write_volatile(wp, next_prod.to_le());
-            }
-            shim::dsb_sy();
+            prod = (prod + 1) & 0xff;
         }
-        drop(tx);
+        // Publish the contiguous run once, including when it wraps at slot 255.
+        let wp = if ring_hdr != 0 { rg_off } else { st_off + 0x20 };
+        shim::dsb_sy();
+        tx.prod[ch] = prod;
+        // SAFETY: both channel producer locations are aligned words in priv_cluster.
+        unsafe { core::ptr::write_volatile(priv_cpu.add(wp).cast::<u32>(), prod.to_le()) };
+        shim::dsb_sy();
         Ok(ch as u32)
     }
 
@@ -8023,7 +8036,7 @@ impl Firmware {
     pub(crate) fn submit_classic_work(
         &self, room: &mut RingRoom<'_>, qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
     ) -> Result {
-        let ch = self.enqueue_classic_work(room, qinfo_va, head, event_slot, new_queue)?;
+        let ch = self.enqueue_classic_work(room, qinfo_va, &[head], event_slot, new_queue)?;
         self.ring_classic_doorbell(ch)
     }
 
@@ -10306,12 +10319,18 @@ impl Firmware {
             }
             rgraph_cached.clean_all();
             shim::dsb_sy();
+            let mut footprints = KVVec::new();
+            if is_g15_abi {
+                footprints.resize(
+                    crate::vm::CLASSIC_RENDER_SLOTS, crate::queue::Footprint::empty(), GFP_KERNEL,
+                )?;
+            }
             let slot = KBox::<ClassicRenderPipe>::new_uninit(GFP_KERNEL)?;
             Ok(slot.write(ClassicRenderPipe {
                 pair_id, ta_event_id, fs_event_id, rgraph, rgraph_cached, rwork, rwork_gva,
                 ta_head: 0,
                 fs_head: 0, submitted: 0, next_slot: 0, stamp_base: 0, last_target: 0,
-                tilemaps: crate::queue::ClassicTilemaps::new(), last_rgen: 0,
+                tilemaps: crate::queue::ClassicTilemaps::new(), footprints, last_rgen: 0,
                 slot_target: [None; crate::vm::CLASSIC_RENDER_SLOTS],
                 slot_ta_head: [0; crate::vm::CLASSIC_RENDER_SLOTS],
                 slot_fs_head: [0; crate::vm::CLASSIC_RENDER_SLOTS], registered: false,

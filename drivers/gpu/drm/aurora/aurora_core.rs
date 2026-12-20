@@ -1833,6 +1833,10 @@ mod tests {
             frag_prior_render: 1, frag_prior_compute: 3, ..good };
         checks!(dr(&older, &m5).is_ok(), dr(&prior, &m5).is_ok());
         eqs!(dr(&older, &single).err() => Some(EINVAL));
+        let g15s = ring::RenderLimits::for_queue(ok!(chip::lookup_by_id(0x6030)), 1);
+        let g16g = ring::RenderLimits::for_queue(ok!(chip::lookup_by_id(0x8132)), 1);
+        checks!(g15s.render_prior, dr(&older, &g15s).is_ok());
+        eqs!(dr(&older, &g16g).err() => Some(EINVAL));
         for bad in [
             Pkt { ta_prior_render: 1 << 32, ..good }, Pkt { ta_prior_compute: 1 << 32, ..good },
             Pkt { frag_prior_render: u64::MAX, ..good },
@@ -7987,6 +7991,7 @@ mod tests {
         holds_at_unlock: core::cell::Cell<Option<u32>>,
         tx_recs: core::cell::Cell<[Option<(u32, u64, u16, u8, bool)>; 8]>,
         tx_len: core::cell::Cell<usize>,
+        tx_publishes: core::cell::Cell<usize>,
     }
     impl FakeMailbox {
         fn new() -> Self { let s = Self::default(); s.hold_ok.set(true); s }
@@ -8033,18 +8038,24 @@ mod tests {
             self.refused.set(Some((key, error)));
             self.refused_len.set(self.refused_len.get() + 1);
         }
+        fn join_compute(&self, room: &mut u32, next: &mut u32) -> bool {
+            *room == 2 && *next == 2
+        }
         fn enqueue_classic(
-            &self, room: &mut u32, qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
+            &self, room: &mut u32, qinfo_va: u64, heads: &[u16], event_slot: u8, new_queue: bool,
         ) -> Result<u32> {
             if self.fail.get() { return Err(EIO); }
             let ch = *room;
             let n = self.tx_len.get();
             let mut recs = self.tx_recs.get();
-            if let Some(slot) = recs.get_mut(n) {
-                *slot = Some((ch, qinfo_va, head, event_slot, new_queue));
+            for (i, &head) in heads.iter().enumerate() {
+                if let Some(slot) = recs.get_mut(n + i) {
+                    *slot = Some((ch, qinfo_va, head, event_slot, new_queue));
+                }
             }
             self.tx_recs.set(recs);
-            self.tx_len.set(n + 1);
+            self.tx_publishes.set(self.tx_publishes.get() + 1);
+            self.tx_len.set(n + heads.len());
             Ok(ch)
         }
         fn ring_classic(&self, ch: u32) -> Result {
@@ -8491,6 +8502,25 @@ mod tests {
             );
             queue::unlock_then_ring(g, &mut db);
         }
+    }
+
+    #[test]
+    fn test_classic_compute_batch() {
+        let mb = FakeMailbox::new();
+        let mut db = queue::DoorbellBatch::new(&mb);
+        for head in [254, 255, 0] { db.publish_compute(2, 7, head, 8, false, true); }
+        eqs!(mb.tx_len.get() => 0, mb.rh() => (0, 1));
+        db.publish_compute(2, 7, 1, 8, false, false);
+        eqs!(mb.tx_len.get() => 4, mb.tx_publishes.get() => 1, mb.rh() => (1, 0));
+        for (i, head) in [254, 255, 0, 1].into_iter().enumerate() {
+            eqs!(mb.tx_rec(i) => Some((2, 7, head, 8, false)));
+        }
+        db.publish_compute(2, 7, 2, 8, false, true);
+        db.publish_compute(2, 9, 3, 8, true, false);
+        eqs!(mb.tx_publishes.get() => 3, mb.rh() => (3, 0));
+        mb.hold_ok.set(false);
+        db.publish_compute(2, 9, 4, 8, false, true);
+        eqs!(mb.tx_publishes.get() => 4, mb.rh() => (4, 0));
     }
 
     #[test]

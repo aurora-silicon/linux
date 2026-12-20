@@ -176,7 +176,7 @@ impl RenderLimits {
             compute_flags,
             attachments: spec.has_flag(crate::chip::CHIP_F_RENDER_ATTACHMENTS),
             compute_attachments: spec.has_flag(crate::chip::CHIP_F_COMPUTE_MCACHE),
-            render_prior: spec.render_pairs() > 1,
+            render_prior: spec.is_classic_g15() || spec.render_pairs() > 1,
             ray: rt_tier(spec),
             render_ray: render_ray(spec),
             g18_compute_uscs: if spec.is_hal400() {
