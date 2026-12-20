@@ -4741,7 +4741,8 @@ int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 		goto free_sgt;
 
 	ret = dma_map_sgtable(dev, sgt,
-			      readonly ? DMA_TO_DEVICE : DMA_BIDIRECTIONAL, 0);
+			      readonly ? DMA_TO_DEVICE : DMA_BIDIRECTIONAL,
+			      DMA_ATTR_SKIP_CPU_SYNC);
 	if (ret)
 		goto free_table;
 
@@ -4778,7 +4779,7 @@ void aurora_shim_userptr_unpin(struct device *dev, struct page **pages,
 			dma_unmap_sgtable(dev, sgt,
 					  readonly ? DMA_TO_DEVICE
 						   : DMA_BIDIRECTIONAL,
-					  0);
+					  DMA_ATTR_SKIP_CPU_SYNC);
 		sg_free_table(sgt);
 		kfree(sgt);
 	}
