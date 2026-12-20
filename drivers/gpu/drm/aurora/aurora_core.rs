@@ -13998,6 +13998,252 @@ mod tests {
     }
 
     #[test]
+    fn test_tier3_hw_barriers_layout_and_waits() {
+        let base = v27_2_rt::TIER3_EXT_BARRIER_BASE;
+        let max_n = v27_2_rt::TIER3_MAX_EXT_BARRIERS;
+        let rec_sz = v27_2_render::OWN_BARRIER_SIZE;
+        eqs!(base => 0xd80, max_n => 5, rec_sz => 0x40);
+        checks!(
+            base >= v27_2_abi::COMPUTE_G14G.command_buffer_bytes(),
+            base >= v27_2_abi::COMPUTE_G14X.command_buffer_bytes(),
+            base >= v27_2_abi::RENDER_G14G.vertex.bytes,
+            base >= v27_2_abi::RENDER_G14G.fragment.bytes,
+            base >= v27_2_abi::RENDER_G14X.vertex.bytes,
+            base >= v27_2_abi::RENDER_G14X.fragment.bytes,
+            base + max_n * rec_sz <= v27_2_render::INITBUF_AT,
+            v27_2_render::INITBUF_AT + 0x40 <= v27_2_render::OWN_BARRIER_AT,
+            v27_2_render::OWN_BARRIER_AT + rec_sz <= v27_2_render::FS_BARRIER_AT,
+            v27_2_render::FS_BARRIER_AT + rec_sz <= v27_2_abi::COMMAND_STRIDE,
+            // Max FS queue push count: up to max_n external barriers + optional FS_BARRIER_AT
+            // + OWN_BARRIER_AT + fs_cmd_va.
+            (max_n + 3) as u32 <= v27_2_rt::QUEUE_CAPACITY
+        );
+
+        let mut short = [0u8; v27_2_render::OWN_BARRIER_SIZE - 1];
+        checks!(v27_2_render::encode_barrier(&mut short, 0x1000, 0x200, 3, 0x400).is_err());
+
+        let mut rec = [0u8; v27_2_render::OWN_BARRIER_SIZE];
+        let stamp_va = 0xffff_fc00_1234_5600u64;
+        checks!(v27_2_render::encode_barrier(&mut rec, stamp_va, 0x500, 4, 0x900).is_ok());
+        let rd32 = |off: usize| u32::from_le_bytes([rec[off], rec[off + 1], rec[off + 2], rec[off + 3]]);
+        let rd64 = |off: usize| {
+            u64::from_le_bytes([
+                rec[off], rec[off + 1], rec[off + 2], rec[off + 3],
+                rec[off + 4], rec[off + 5], rec[off + 6], rec[off + 7],
+            ])
+        };
+        eqs!(
+            rd32(0x00) => 4,
+            rd64(0x04) => stamp_va,
+            rd64(0x0c) => stamp_va,
+            rd32(0x14) => 0x500,
+            rd32(0x20) => 4,
+            rd32(0x24) => 0x900
+        );
+        checks!(rec[0x18..0x20].iter().all(|&b| b == 0));
+        checks!(rec[0x28..0x40].iter().all(|&b| b == 0));
+
+        let gen = v27_2_rt::TIER3_SOURCE_GEN_TAG | 7;
+        let mk = |qid: u32, ts: u64, render: bool, vm: u32, g: u64, has_host_ts: bool| {
+            fence::FwSource { qid, ts, render, vm, gen: g, has_host_ts }
+        };
+        let mut waits = v27_2_rt::Tier3HwWaits::new(gen);
+        checks!(waits.is_empty());
+        // Reject wrong vm, wrong gen, untagged gen, internal TA slot, render mismatch, ts == 0,
+        // and FS_EVENT_SLOT when allow_render_wait is false.
+        checks!(
+            !waits.merge_source(mk(0, 2, false, 99, gen, false), 42, false, true),
+            !waits.merge_source(mk(0, 2, false, 42, gen + 1, false), 42, false, true),
+            !waits.merge_source(mk(0, 2, false, 42, 7, false), 42, false, true),
+            !waits.merge_source(mk(v27_2_rt::TA_EVENT_SLOT, 2, false, 42, gen, false), 42, false, true),
+            !waits.merge_source(mk(v27_2_rt::FS_EVENT_SLOT, 2, false, 42, gen, false), 42, false, true),
+            !waits.merge_source(mk(v27_2_rt::FS_EVENT_SLOT, 2, true, 42, gen, false), 42, false, false),
+            !waits.merge_source(mk(0, 2, true, 42, gen, false), 42, false, true),
+            !waits.merge_source(mk(0, 0, false, 42, gen, false), 42, false, true),
+            !waits.merge_source(mk(0, 2, false, 42, gen, true), 42, false, true)
+        );
+        checks!(waits.is_empty());
+        // allow_render_wait = false still admits COMP_EVENT_SLOTS while rejecting FS_EVENT_SLOT.
+        let mut comp_only = v27_2_rt::Tier3HwWaits::new(gen);
+        checks!(
+            comp_only.merge_source(mk(v27_2_rt::COMP_EVENT_SLOTS[0], 2, false, 42, gen, false), 42, false, false),
+            comp_only.merge_source(mk(v27_2_rt::COMP_EVENT_SLOTS[1], 3, false, 42, gen, false), 42, false, false),
+            !comp_only.merge_source(mk(v27_2_rt::FS_EVENT_SLOT, 4, true, 42, gen, false), 42, false, false)
+        );
+        eqs!(comp_only.len() => 2);
+        // Allow host_ts producer when consumer declares no_query_access.
+        checks!(waits.merge_source(mk(0, 3, false, 42, gen, true), 42, true, true));
+        // Deduplicate same slot keeping max stamp.
+        checks!(
+            waits.merge_source(mk(0, 2, false, 42, gen, false), 42, false, false),
+            waits.merge_source(mk(0, 9, false, 42, gen, false), 42, false, false)
+        );
+        eqs!(waits.len() => 1, waits.as_slice()[0].stamp => 9);
+        // Fill the remaining 4 public Tier 3 slots (comp 1..3 + render FS) with allow_render_wait = true.
+        checks!(
+            waits.merge_source(mk(v27_2_rt::COMP_EVENT_SLOTS[1], 4, false, 42, gen, false), 42, false, true),
+            waits.merge_source(mk(v27_2_rt::COMP_EVENT_SLOTS[2], 5, false, 42, gen, false), 42, false, true),
+            waits.merge_source(mk(v27_2_rt::COMP_EVENT_SLOTS[3], 6, false, 42, gen, false), 42, false, true),
+            waits.merge_source(mk(v27_2_rt::FS_EVENT_SLOT, 7, true, 42, gen, false), 42, false, true)
+        );
+        eqs!(waits.len() => 5);
+        // Duplicate on full set still merges cleanly.
+        checks!(waits.merge_source(mk(v27_2_rt::FS_EVENT_SLOT, 11, true, 42, gen, false), 42, false, true));
+        eqs!(waits.as_slice()[4].stamp => 11);
+
+        // filter_tier3_hw_waits skips self slot and already-retired stamps.
+        let (kept, n_kept) = v27_2_rt::filter_tier3_hw_waits(
+            waits.as_slice(),
+            v27_2_rt::COMP_EVENT_SLOTS[0],
+            |ev, st| ev == v27_2_rt::COMP_EVENT_SLOTS[1] && st <= 4,
+        );
+        eqs!(n_kept => 3);
+        eqs!(
+            kept[0] => v27_2_rt::Tier3HwWait { event_slot: v27_2_rt::COMP_EVENT_SLOTS[2], stamp: 5 },
+            kept[1] => v27_2_rt::Tier3HwWait { event_slot: v27_2_rt::COMP_EVENT_SLOTS[3], stamp: 6 },
+            kept[2] => v27_2_rt::Tier3HwWait { event_slot: v27_2_rt::FS_EVENT_SLOT, stamp: 11 }
+        );
+
+        // push_commands ordinal tracking with multiple prepended barriers and ring wrap-around.
+        let cap = v27_2_rt::QUEUE_CAPACITY;
+        let (h1, ord1) = ok!(v27_2_rt::tier3_push_advance(cap, 10, 0, 100, 4));
+        eqs!(h1 => 14, ord1 => 104);
+        let (h2, ord2) = ok!(v27_2_rt::tier3_push_advance(cap, cap - 2, 10, 500, 5));
+        eqs!(h2 => 3, ord2 => 505);
+        eqs!(v27_2_rt::tier3_push_advance(cap, 5, 6, 505, 1) => Err(EBUSY));
+        eqs!(ok!(v27_2_rt::tier3_push_advance(cap, 5, 6, 505, 0)) => (5, 505));
+
+        // Aborted stamp detection (`retired < stamp <= settled_unfinished`) vs normal retirement.
+        use kernel::dma_fence::{Fence, RawDmaFence};
+        let slot_a = ok!(KBox::pin_init(
+            fence::StampSlot::new_with_base(v27_2_rt::COMP_EVENT_SLOTS[0], 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let slot_b = ok!(KBox::pin_init(
+            fence::StampSlot::new_with_base(v27_2_rt::COMP_EVENT_SLOTS[1], 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let (fa1, st_a1) = ok!(slot_a.push(true));
+        let (fa2, st_a2) = ok!(slot_a.push(true));
+        checks!(
+            !v27_2_rt::tier3_stamp_aborted(&slot_a, st_a1),
+            !v27_2_rt::tier3_stamp_aborted(&slot_a, st_a2)
+        );
+        // Retire st_a1 normally, then abort st_a2: only st_a2 is reported aborted.
+        slot_a.retire_hardirq(st_a1, 0);
+        slot_a.abort_all(EIO);
+        checks!(
+            !v27_2_rt::tier3_stamp_aborted(&slot_a, st_a1),
+            v27_2_rt::tier3_stamp_aborted(&slot_a, st_a2),
+            shim::fence_is_signaled(fa1.raw()),
+            shim::fence_is_signaled(fa2.raw()),
+            shim::fence_error(fa2.raw()) < 0
+        );
+        // A fresh post-abort stamp on slot_a is not treated as aborted.
+        let (fa3, st_a3) = ok!(slot_a.push(true));
+        fence::export_source(
+            &fa3,
+            fence::FwSource {
+                qid: v27_2_rt::COMP_EVENT_SLOTS[0],
+                ts: st_a3,
+                render: false,
+                vm: 42,
+                gen: gen + 1,
+                has_host_ts: false,
+            },
+        );
+        checks!(!v27_2_rt::tier3_stamp_aborted(&slot_a, st_a3));
+
+        // Cross-queue OutFence composition: consumer fence on slot_b must stay unsignaled
+        // until adopted external producer fence on slot_a finishes its cursor-gated retire,
+        // while same-slot waits deduplicate to a single fence.
+        let (fb1, st_b1) = ok!(slot_b.push(true));
+        fence::export_source(
+            &fb1,
+            fence::FwSource {
+                qid: v27_2_rt::COMP_EVENT_SLOTS[1],
+                ts: st_b1,
+                render: false,
+                vm: 42,
+                gen: gen + 1,
+                has_host_ts: false,
+            },
+        );
+        let mut adopted = v27_2_rt::Tier3HwWaits::new(gen + 1);
+        let mut ext_fences: [Option<Fence>; v27_2_rt::TIER3_MAX_EXT_BARRIERS] =
+            [const { None }; v27_2_rt::TIER3_MAX_EXT_BARRIERS];
+        checks!(adopted.adopt_fence_with_fences(&fa3, 42, false, true, Some(&mut ext_fences)));
+        eqs!(adopted.len() => 1);
+        checks!(ext_fences[0].is_some());
+
+        let (merged, n_merged) =
+            queue::Queue::tier3_merge_out_fences(&[&Some(fb1.clone())], &ext_fences, None);
+        eqs!(n_merged => 2);
+        checks!(merged[0].is_some(), merged[1].is_some());
+        if let (Some(m0), Some(m1)) = (&merged[0], &merged[1]) {
+            let out_b = ok!(shim::OutFence::new()).arm(&[m0.raw(), m1.raw()], None);
+            // Consumer finishes before producer: transitive OutFence must remain unsignaled.
+            slot_b.retire_hardirq(st_b1, 0);
+            checks!(
+                shim::fence_is_signaled(fb1.raw()),
+                !shim::fence_is_signaled(out_b.raw())
+            );
+            // Same-slot later stamp deduplicates away the earlier stamp even when
+            // dma_fence seqnos are inverted relative to stamp order (prepare before lock).
+            let mut prep_lo = ok!(slot_a.prepare_with_flags(true, GFP_KERNEL));
+            let mut prep_hi = ok!(slot_a.prepare_with_flags(true, GFP_KERNEL));
+            let (fa_early, st_early) =
+                ok!(slot_a.push_full(&mut prep_hi, None, fence::FwTimes::None));
+            fence::export_source(
+                &fa_early,
+                fence::FwSource {
+                    qid: v27_2_rt::COMP_EVENT_SLOTS[0],
+                    ts: st_early,
+                    render: false,
+                    vm: 42,
+                    gen: gen + 1,
+                    has_host_ts: false,
+                },
+            );
+            let (fa_late, st_late) =
+                ok!(slot_a.push_full(&mut prep_lo, None, fence::FwTimes::None));
+            fence::export_source(
+                &fa_late,
+                fence::FwSource {
+                    qid: v27_2_rt::COMP_EVENT_SLOTS[0],
+                    ts: st_late,
+                    render: false,
+                    vm: 42,
+                    gen: gen + 1,
+                    has_host_ts: false,
+                },
+            );
+            checks!(st_late > st_early);
+            let (same_merged, n_same) = queue::Queue::tier3_merge_out_fences(
+                &[&Some(fa_early.clone())],
+                &[Some(fa_late.clone())],
+                None,
+            );
+            eqs!(n_same => 1);
+            checks!(same_merged[0].is_some());
+            // Retiring only st_early must leave the merged fence (st_late) unsignaled.
+            slot_a.retire_hardirq(st_early, 0);
+            checks!(
+                shim::fence_is_signaled(fa_early.raw()),
+                shim::fence_is_signaled(fa3.raw()),
+                shim::fence_is_signaled(out_b.raw()),
+                !shim::fence_is_signaled(same_merged[0].as_ref().map_or(core::ptr::null_mut(), |f| f.raw()))
+            );
+            // Retiring st_late signals the merged fence cleanly.
+            slot_a.retire_hardirq(st_late, 0);
+            checks!(
+                shim::fence_is_signaled(fa_late.raw()),
+                shim::fence_is_signaled(same_merged[0].as_ref().map_or(core::ptr::null_mut(), |f| f.raw()))
+            );
+        }
+    }
+
+    #[test]
     fn test_g17p_render_pool_give_back() {
         use queue::{g17p_render_pool_pressure_pick, g17p_wide_render_pools};
         /* Only the four-cluster 26B123 part places wide render pools in the shared window. */

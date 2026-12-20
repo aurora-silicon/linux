@@ -5970,6 +5970,10 @@ impl Firmware {
         Ok(())
     }
 
+    pub(crate) fn tier3_source_gen(&self) -> Option<u64> {
+        self.tier3.lock().as_ref().map(|rt| rt.source_gen())
+    }
+
     pub(crate) fn submit_tier3_compute(
         &self,
         queue_id: u32,
@@ -5979,6 +5983,7 @@ impl Firmware {
         decoded: &crate::ring::DecodedCmd,
         ts_node: &mut Option<KBox<crate::fence::TsDropNode>>,
         pending_db: &mut u8,
+        hw_waits: &crate::v27_2_rt::Tier3HwWaits,
     ) -> Result<crate::v27_2_rt::Tier3Submit> {
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
         let _ = self.retire_tier3_slots_hardirq(&rt);
@@ -5988,7 +5993,7 @@ impl Firmware {
          * IRQ can neither miss active_slots nor race ahead of the busy edge. */
         self.note_slot_active(ev);
         self.note_pmp_gpu_busy();
-        let res = rt.submit_compute(qi, vm, usc_exec_base, decoded, ts_node, pending_db);
+        let res = rt.submit_compute(qi, vm, usc_exec_base, decoded, ts_node, pending_db, hw_waits);
         if matches!(res, Ok(crate::v27_2_rt::Tier3Submit::Submitted(_))) {
             *sticky_qi = Some(qi);
             self.note_slot_active(ev);
@@ -6007,12 +6012,23 @@ impl Firmware {
         ts_node: &mut Option<KBox<crate::fence::TsDropNode>>,
         pending_db: &mut u8,
         allow_expand: bool,
+        ta_waits: &crate::v27_2_rt::Tier3HwWaits,
+        fs_waits: &crate::v27_2_rt::Tier3HwWaits,
     ) -> Result<crate::v27_2_rt::Tier3Submit> {
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
         let _ = self.retire_tier3_slots_hardirq(&rt);
         self.note_slot_active(crate::v27_2_rt::FS_EVENT_SLOT);
         self.note_pmp_gpu_busy();
-        let res = rt.submit_render(vm, usc_exec_base, decoded, ts_node, pending_db, allow_expand);
+        let res = rt.submit_render(
+            vm,
+            usc_exec_base,
+            decoded,
+            ts_node,
+            pending_db,
+            allow_expand,
+            ta_waits,
+            fs_waits,
+        );
         if matches!(res, Ok(crate::v27_2_rt::Tier3Submit::Submitted(_))) {
             self.note_slot_active(crate::v27_2_rt::FS_EVENT_SLOT);
         } else {

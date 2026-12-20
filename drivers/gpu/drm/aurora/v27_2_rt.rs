@@ -12,7 +12,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use kernel::bindings;
-use kernel::dma_fence::Fence;
+use kernel::dma_fence::{Fence, RawDmaFence};
 use kernel::error::to_result;
 use kernel::prelude::*;
 use kernel::sync::{new_mutex, new_spinlock_irq, Arc, Mutex, SpinLockIrq};
@@ -21,7 +21,7 @@ use kernel::uapi;
 
 use crate::abi::{put_u16, put_u32, put_u64};
 use crate::chip::{ChipSpec, Topology, PAGE_SIZE};
-use crate::fence::{FwTimes, StampSlot, TsDropNode};
+use crate::fence::{self, FwSource, FwTimes, StampSlot, TsDropNode};
 use crate::fw::{FwObj, FwPool};
 use crate::regs;
 use crate::ring::DecodedCmd;
@@ -526,8 +526,240 @@ pub(crate) fn reset_tier3_tracking(tracking: &mut [u8], cursor: &mut [u8]) {
 pub(crate) const COMP_QUEUES: usize = 4;
 pub(crate) const COMP_EVENT_SLOTS: [u32; COMP_QUEUES] = [0, 3, 4, 5];
 pub(crate) const COMPUTE_EVENT_SLOT: u32 = COMP_EVENT_SLOTS[0];
-const TA_EVENT_SLOT: u32 = 1;
+pub(crate) const TA_EVENT_SLOT: u32 = 1;
 pub(crate) const FS_EVENT_SLOT: u32 = 2;
+
+/// Offset inside each 0x1000-byte Tier 3 command slot reserved for external
+/// hardware opcode-4 barrier records (strictly above `command_buffer_bytes()`
+/// = 0xc00 and `RENDER_G14X.fragment.bytes` = 0xca0, and strictly below
+/// `INITBUF_AT` = 0xf00 and `OWN_BARRIER_AT` = 0xf40).
+pub(crate) const TIER3_EXT_BARRIER_BASE: usize = 0xd80;
+/// Maximum deduplicated external barrier records per Tier 3 command.
+/// Matches the 5 public Tier 3 event slots (`COMP_EVENT_SLOTS[0..4]` + `FS_EVENT_SLOT`).
+pub(crate) const TIER3_MAX_EXT_BARRIERS: usize = 5;
+/// High bit mixed into Tier 3 `FwSource::gen` so fences from another backend
+/// can never match Tier 3's `recovery_gen`.
+pub(crate) const TIER3_SOURCE_GEN_TAG: u64 = 1u64 << 63;
+
+const _: () = {
+    assert!(TIER3_EXT_BARRIER_BASE >= 0xc00);
+    assert!(TIER3_EXT_BARRIER_BASE >= 0xca0);
+    assert!(
+        TIER3_EXT_BARRIER_BASE + TIER3_MAX_EXT_BARRIERS * v27_2_render::OWN_BARRIER_SIZE
+            <= v27_2_render::INITBUF_AT
+    );
+    assert!(v27_2_render::INITBUF_AT + 0x40 <= v27_2_render::OWN_BARRIER_AT);
+    assert!(
+        v27_2_render::OWN_BARRIER_AT + v27_2_render::OWN_BARRIER_SIZE
+            <= v27_2_render::FS_BARRIER_AT
+    );
+    assert!(
+        v27_2_render::FS_BARRIER_AT + v27_2_render::OWN_BARRIER_SIZE
+            <= v27_2_abi::COMMAND_STRIDE
+    );
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Tier3HwWait {
+    pub(crate) event_slot: u32,
+    pub(crate) stamp: u64,
+}
+
+#[inline]
+pub(crate) const fn is_tier3_event_slot(event_slot: u32) -> bool {
+    event_slot == COMP_EVENT_SLOTS[0]
+        || event_slot == COMP_EVENT_SLOTS[1]
+        || event_slot == COMP_EVENT_SLOTS[2]
+        || event_slot == COMP_EVENT_SLOTS[3]
+        || event_slot == FS_EVENT_SLOT
+}
+
+#[inline]
+pub(crate) const fn is_valid_tier3_source(
+    src: FwSource,
+    vm_id: u32,
+    gen: u64,
+    no_query_access: bool,
+    allow_render_wait: bool,
+) -> bool {
+    src.vm == vm_id
+        && src.gen == gen
+        && is_tier3_event_slot(src.qid)
+        && (src.render == (src.qid == FS_EVENT_SLOT))
+        && (allow_render_wait || !src.render)
+        && (!src.has_host_ts || no_query_access)
+        && src.ts != 0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Tier3HwWaits {
+    entries: [Tier3HwWait; TIER3_MAX_EXT_BARRIERS],
+    len: usize,
+    gen: u64,
+}
+
+impl Tier3HwWaits {
+    pub(crate) const fn new(gen: u64) -> Self {
+        Self {
+            entries: [Tier3HwWait { event_slot: 0, stamp: 0 }; TIER3_MAX_EXT_BARRIERS],
+            len: 0,
+            gen,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) const fn gen(&self) -> u64 {
+        self.gen
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[Tier3HwWait] {
+        &self.entries[..self.len]
+    }
+
+    pub(crate) fn merge_source(
+        &mut self,
+        src: FwSource,
+        vm_id: u32,
+        no_query_access: bool,
+        allow_render_wait: bool,
+    ) -> bool {
+        if !is_valid_tier3_source(src, vm_id, self.gen, no_query_access, allow_render_wait) {
+            return false;
+        }
+        self.merge_entry(Tier3HwWait { event_slot: src.qid, stamp: src.ts }).is_some()
+    }
+
+    fn merge_entry(&mut self, wait: Tier3HwWait) -> Option<(usize, bool)> {
+        for (i, e) in self.entries[..self.len].iter_mut().enumerate() {
+            if e.event_slot == wait.event_slot {
+                if wait.stamp > e.stamp {
+                    e.stamp = wait.stamp;
+                    return Some((i, true));
+                }
+                return Some((i, false));
+            }
+        }
+        if self.len >= TIER3_MAX_EXT_BARRIERS {
+            return None;
+        }
+        let idx = self.len;
+        self.entries[idx] = wait;
+        self.len += 1;
+        Some((idx, true))
+    }
+
+    pub(crate) fn adopt_fence_with_fences(
+        &mut self,
+        f: &Fence,
+        vm_id: u32,
+        no_query_access: bool,
+        allow_render_wait: bool,
+        mut out_fences: Option<&mut [Option<Fence>; TIER3_MAX_EXT_BARRIERS]>,
+    ) -> bool {
+        let mut leaves: [Option<Fence>; 8] = [const { None }; 8];
+        let Some(n) = shim::fence_leaves(f, &mut leaves) else {
+            return false;
+        };
+        for leaf in leaves[..n].iter().flatten() {
+            // SAFETY: `leaf` holds a live fence reference returned by `fence_leaves`.
+            let Some(src) = (unsafe { fence::fw_source(leaf.raw()) }) else {
+                return false;
+            };
+            if !is_valid_tier3_source(src, vm_id, self.gen, no_query_access, allow_render_wait) {
+                return false;
+            }
+            let Some((idx, updated)) =
+                self.merge_entry(Tier3HwWait { event_slot: src.qid, stamp: src.ts })
+            else {
+                return false;
+            };
+            if updated {
+                if let Some(fences) = out_fences.as_deref_mut() {
+                    fences[idx] = Some(leaf.clone());
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn adopt_fence(
+        &mut self,
+        f: &Fence,
+        vm_id: u32,
+        no_query_access: bool,
+        allow_render_wait: bool,
+    ) -> bool {
+        self.adopt_fence_with_fences(f, vm_id, no_query_access, allow_render_wait, None)
+    }
+}
+
+/// Returns `true` when `stamp` on `slot` was aborted without retiring
+/// (`retired_mirror < stamp <= settled_unfinished`).
+#[inline]
+pub(crate) fn tier3_stamp_aborted(slot: &StampSlot, stamp: u64) -> bool {
+    stamp != 0 && slot.retired_lockless() < stamp && slot.settled_unfinished(stamp)
+}
+
+/// Filters `waits` against `self_event_slot` (same hardware queue is already
+/// FIFO) and stamps already retired in `comp_slots`/`render_slot`, deduplicating
+/// by slot and keeping the max stamp. Note: `fs_queue` self-slot ordering uses
+/// `#7150`'s `FS_BARRIER_AT` (`fs_waits` only carries compute fences) and
+/// `ta_queue` does not wait on `FS_EVENT_SLOT` via opcode-4.
+pub(crate) fn filter_tier3_hw_waits(
+    waits: &[Tier3HwWait],
+    self_event_slot: u32,
+    mut is_retired: impl FnMut(u32, u64) -> bool,
+) -> ([Tier3HwWait; TIER3_MAX_EXT_BARRIERS], usize) {
+    let mut out = [Tier3HwWait { event_slot: 0, stamp: 0 }; TIER3_MAX_EXT_BARRIERS];
+    let mut n = 0usize;
+    for &w in waits {
+        if w.event_slot == self_event_slot || w.stamp == 0 || !is_tier3_event_slot(w.event_slot) {
+            continue;
+        }
+        if is_retired(w.event_slot, w.stamp) {
+            continue;
+        }
+        if let Some(existing) = out[..n].iter_mut().find(|e| e.event_slot == w.event_slot) {
+            if w.stamp > existing.stamp {
+                existing.stamp = w.stamp;
+            }
+        } else if n < TIER3_MAX_EXT_BARRIERS {
+            out[n] = w;
+            n += 1;
+        }
+    }
+    (out, n)
+}
+
+/// Advances a DM queue ring cursor by `count` command pointers and returns
+/// `(next_head, last_ordinal)` where `last_ordinal` identifies the final command.
+pub(crate) fn tier3_push_advance(
+    capacity: u32,
+    head: u32,
+    retired: u32,
+    published: u64,
+    count: u32,
+) -> Result<(u32, u64)> {
+    if count == 0 {
+        return Ok((head, published));
+    }
+    let next = v27_2_abi::queue_head(capacity, head, retired, count).map_err(|e| match e {
+        QueueError::Full => EBUSY,
+        QueueError::Geometry => EIO,
+    })?;
+    Ok((next, published.wrapping_add(u64::from(count))))
+}
 
 /// Selects a Tier 3 hardware compute DM queue (`0..COMP_QUEUES`) for `queue_id`.
 /// Preserves sticky affinity while a userspace queue has an in-flight compute fence,
@@ -745,12 +977,8 @@ impl Tier3DmQueue {
             return Ok((self.head, self.published));
         }
         let retired = self.retired_cursor();
-        let next = v27_2_abi::queue_head(QUEUE_CAPACITY, self.head, retired, count).map_err(|e| {
-            match e {
-                QueueError::Full => EBUSY,
-                QueueError::Geometry => EIO,
-            }
-        })?;
+        let (next, last_ord) =
+            tier3_push_advance(QUEUE_CAPACITY, self.head, retired, self.published, count)?;
         let mut idx = self.head;
         for &cmd_va in cmd_vas {
             wr64_vol(self.pointers.cpu, (idx as usize) * 8, cmd_va);
@@ -758,10 +986,10 @@ impl Tier3DmQueue {
         }
         shim::dsb_sy();
         self.head = next;
-        self.published = self.published.wrapping_add(u64::from(count));
+        self.published = last_ord;
         wr32_vol(self.positions.cpu, 0x40, next);
         shim::dsb_sy();
-        Ok((next, self.published))
+        Ok((next, last_ord))
     }
 }
 
@@ -1514,22 +1742,6 @@ impl Tier3Runtime {
         let _ = gate.completed_compute_q(0, raw_pos, fw);
     }
 
-    /// Bitmask of Tier 3 stamp slots that currently have unretired fences: bits
-    /// `0..COMP_QUEUES` cover compute queues and bit `COMP_QUEUES` covers render.
-    #[inline]
-    pub(crate) fn in_flight_mask(&self) -> u8 {
-        let mut mask = 0u8;
-        for (qi, slot) in self.comp_slots.iter().enumerate() {
-            if slot.in_flight() != 0 {
-                mask |= 1u8 << qi;
-            }
-        }
-        if self.render_slot.in_flight() != 0 {
-            mask |= 1u8 << COMP_QUEUES;
-        }
-        mask
-    }
-
     /// True when the last service pass left compute or render outstanding and that queue
     /// is still inside its progress window: the caller arms one delayed service pass.
     pub(crate) fn recheck_due(&self) -> bool {
@@ -1979,6 +2191,9 @@ impl Tier3Runtime {
 
     fn abort_in_flight(&self, err: Error) {
         self.retire_slots_if_ready();
+        // Invalidate pre-recovery FwSource generations before aborting slots so
+        // concurrent submitters cannot adopt a soon-to-be-aborted stamp.
+        self.recovery_gen.fetch_add(1, Ordering::AcqRel);
         for slot in self.comp_slots.iter() {
             slot.abort_all(err);
         }
@@ -2035,6 +2250,7 @@ impl Tier3Runtime {
             );
             drop(gate);
             self.render_recovery_epoch.fetch_add(1, Ordering::AcqRel);
+            self.recovery_gen.fetch_add(1, Ordering::AcqRel);
         }
         self.drain_retired_ts();
     }
@@ -2819,6 +3035,51 @@ impl Tier3Runtime {
         Ok((slot, stamp_val, trk_cpu, cur_cpu))
     }
 
+    #[inline]
+    pub(crate) fn source_gen(&self) -> u64 {
+        TIER3_SOURCE_GEN_TAG | u64::from(self.recovery_gen.load(Ordering::Acquire))
+    }
+
+    fn fw_stamp_va_for_slot(s: &Tier3SubmitInner, event_slot: u32) -> Option<u64> {
+        if event_slot == FS_EVENT_SLOT {
+            return Some(s.fs_queue.fw_stamp.gpu_va);
+        }
+        for qi in 0..COMP_QUEUES {
+            if s.compute_queues[qi].event_slot == event_slot {
+                return Some(s.compute_queues[qi].fw_stamp.gpu_va);
+            }
+        }
+        None
+    }
+
+    fn is_wait_retired(&self, event_slot: u32, stamp: u64) -> bool {
+        if event_slot == FS_EVENT_SLOT {
+            return self.render_slot.retired_lockless() >= stamp;
+        }
+        for qi in 0..COMP_QUEUES {
+            if COMP_EVENT_SLOTS[qi] == event_slot {
+                return self.comp_slots[qi].retired_lockless() >= stamp;
+            }
+        }
+        false
+    }
+
+    fn is_wait_aborted(&self, event_slot: u32, stamp: u64) -> bool {
+        if event_slot == FS_EVENT_SLOT {
+            return tier3_stamp_aborted(&self.render_slot, stamp);
+        }
+        for qi in 0..COMP_QUEUES {
+            if COMP_EVENT_SLOTS[qi] == event_slot {
+                return tier3_stamp_aborted(&self.comp_slots[qi], stamp);
+            }
+        }
+        false
+    }
+
+    fn any_wait_aborted(&self, waits: &Tier3HwWaits) -> bool {
+        waits.as_slice().iter().any(|w| self.is_wait_aborted(w.event_slot, w.stamp))
+    }
+
     /// Submit one decoded UAPI compute command asynchronously on Tier 3 firmware 27.2.
     /// Signals the returned `Fence` via `comp_slots[qi]` from the firmware event IRQ.
     pub(crate) fn submit_compute(
@@ -2829,6 +3090,7 @@ impl Tier3Runtime {
         decoded: &DecodedCmd,
         ts_node: &mut Option<KBox<TsDropNode>>,
         pending_db: &mut u8,
+        hw_waits: &Tier3HwWaits,
     ) -> Result<Tier3Submit> {
         if !self.healthy.load(Ordering::Acquire) {
             return Err(ENODEV);
@@ -2846,12 +3108,23 @@ impl Tier3Runtime {
         let mut s = self.submit.lock();
         self.reap_retired_locked(&mut s);
 
+        let cur_gen = self.source_gen();
+        if !hw_waits.is_empty() && (hw_waits.gen() != cur_gen || self.any_wait_aborted(hw_waits)) {
+            return Ok(Tier3Submit::Retry);
+        }
+        let (filtered_waits, n_waits) = filter_tier3_hw_waits(
+            hw_waits.as_slice(),
+            s.compute_queues[qi].event_slot,
+            |ev, st| self.is_wait_retired(ev, st),
+        );
+        let need_cmds = (n_waits + 1) as u32;
+
         let bit = 1u8 << qi;
         let need_tx = (s.comp_tx_pending_mask | bit).count_ones() as usize;
         let total_comp_in_flight: usize = self.comp_slots.iter().map(|sl| sl.in_flight()).sum();
         if (((s.comp_tx_pending_mask & bit) == 0)
             && self.tx_ring_free(V27_2_CHAN_COMPUTE_PRIO2) < need_tx)
-            || !s.compute_queues[qi].can_push(1)
+            || !s.compute_queues[qi].can_push(need_cmds)
             || total_comp_in_flight >= v27_2_abi::POOL_SLOTS - 1
         {
             let wait_f = self.comp_slots[qi]
@@ -3030,9 +3303,38 @@ impl Tier3Runtime {
             s.comp_pool.state.cancel(slot);
             return Err(EINVAL);
         }
+        let mut ptrs = [0u64; TIER3_MAX_EXT_BARRIERS + 1];
+        for (i, w) in filtered_waits[..n_waits].iter().enumerate() {
+            let Some(wait_fw_stamp) = Self::fw_stamp_va_for_slot(&s, w.event_slot) else {
+                self.comp_slots[qi].rollback(stamp_val, EINVAL);
+                s.comp_pool.state.cancel(slot);
+                return Err(EINVAL);
+            };
+            let bar_off =
+                off.command + TIER3_EXT_BARRIER_BASE + i * v27_2_render::OWN_BARRIER_SIZE;
+            let bar_sl = &mut slice_mut(&s.comp_pool.commands)
+                [bar_off..bar_off + v27_2_render::OWN_BARRIER_SIZE];
+            bar_sl.fill(0);
+            if v27_2_render::encode_barrier(
+                bar_sl,
+                wait_fw_stamp,
+                (w.stamp as u32) << 8,
+                w.event_slot,
+                wire_stamp,
+            )
+            .is_err()
+            {
+                self.comp_slots[qi].rollback(stamp_val, EINVAL);
+                s.comp_pool.state.cancel(slot);
+                return Err(EINVAL);
+            }
+            ptrs[i] = cmd_va
+                + (TIER3_EXT_BARRIER_BASE + i * v27_2_render::OWN_BARRIER_SIZE) as u64;
+        }
+        ptrs[n_waits] = cmd_va;
         shim::dsb_sy();
 
-        let (_head, comp_ord) = match s.compute_queues[qi].push_command(cmd_va) {
+        let (_head, comp_ord) = match s.compute_queues[qi].push_commands(&ptrs[..n_waits + 1]) {
             Ok(h) => h,
             Err(e) => {
                 self.comp_slots[qi].rollback(stamp_val, e);
@@ -3040,6 +3342,17 @@ impl Tier3Runtime {
                 return Err(e);
             }
         };
+        fence::export_source(
+            &fence,
+            FwSource {
+                qid: s.compute_queues[qi].event_slot,
+                ts: stamp_val,
+                render: false,
+                vm: vm.id,
+                gen: cur_gen,
+                has_host_ts: self.comp_slots[qi].host_timestamps_pending(),
+            },
+        );
         self.cursor_gate.lock().push_compute(qi, stamp_val, comp_ord);
         s.comp_pool.state.publish(slot);
         s.comp_slot_stamp[slot] = stamp_val;
@@ -3049,6 +3362,380 @@ impl Tier3Runtime {
         s.comp_tx_pending_mask |= bit;
         *pending_db |= TIER3_DB_COMPUTE;
         Ok(Tier3Submit::Submitted(fence))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn encode_render_records(
+        &self,
+        s: &mut Tier3SubmitInner,
+        decoded: &DecodedCmd,
+        off: &RenderCmdOffsets,
+        bidx: usize,
+        vm_asid: u32,
+        usc_exec_base: u64,
+        family: GpuFamily,
+        eff_clusters: u32,
+        mapped_flags: u32,
+        t_out: &v27_2_tiling::TilingLayout,
+        scratch_layout: &SceneScratchLayout,
+        pb_op: Option<v27_2_render::BufferOp>,
+        pb_slot: u32,
+        prev_fs_stamp: Option<u32>,
+        need_fs_barrier: bool,
+        ta_stamp: u32,
+        fs_stamp: u32,
+        filtered_ta_waits: &[Tier3HwWait],
+        filtered_fs_waits: &[Tier3HwWait],
+        ta_ptrs: &mut [u64; TIER3_MAX_EXT_BARRIERS + 2],
+        fs_ptrs: &mut [u64; TIER3_MAX_EXT_BARRIERS + 3],
+    ) -> Result<(usize, usize)> {
+        let r = &decoded.render;
+        let ta_cmd_va = s.render.cmd_pool.commands.gpu_va + off.ta_cmd as u64;
+        let ta_stream_va = s.render.cmd_pool.streams.gpu_va + off.ta_stream as u64;
+        let ta_trk_va = s.render.cmd_pool.tracking.gpu_va + off.ta_tracking as u64;
+        let ta_ts_va = s.render.cmd_pool.stamps.gpu_va + off.ta_stamps as u64;
+        let fs_cmd_va = s.render.cmd_pool.commands.gpu_va + off.fs_cmd as u64;
+        let fs_stream_va = s.render.cmd_pool.streams.gpu_va + off.fs_stream as u64;
+        let fs_trk_va = s.render.cmd_pool.tracking.gpu_va + off.fs_tracking as u64;
+        let fs_ts_va = s.render.cmd_pool.stamps.gpu_va + off.fs_stamps as u64;
+        let scene27_va = s.render.cmd_pool.scenes.gpu_va + off.scene as u64;
+        let info_va = s.render.pb.pb_info.gpu_va;
+        let control_word_va = if !self.layout.render.scene_control_words.is_empty() {
+            Some(s.render.cmd_pool.control_words.gpu_va + off.control_word as u64)
+        } else {
+            None
+        };
+
+        let ta_cmd_bytes = self.layout.render.vertex.bytes;
+        let fs_cmd_bytes = self.layout.render.fragment.bytes;
+        {
+            let cmds = slice_mut(&s.render.cmd_pool.commands);
+            cmds[off.ta_cmd..off.ta_cmd + ta_cmd_bytes].fill(0);
+            if pb_op.is_some() {
+                cmds[off.ta_cmd + v27_2_render::INITBUF_AT
+                    ..off.ta_cmd + v27_2_render::INITBUF_AT + 0x40]
+                    .fill(0);
+            }
+            cmds[off.fs_cmd..off.fs_cmd + fs_cmd_bytes].fill(0);
+            cmds[off.fs_cmd + v27_2_render::OWN_BARRIER_AT
+                ..off.fs_cmd + v27_2_render::OWN_BARRIER_AT + v27_2_render::OWN_BARRIER_SIZE]
+                .fill(0);
+            if need_fs_barrier {
+                cmds[off.fs_cmd + v27_2_render::FS_BARRIER_AT
+                    ..off.fs_cmd + v27_2_render::FS_BARRIER_AT + v27_2_render::OWN_BARRIER_SIZE]
+                    .fill(0);
+            }
+        }
+        {
+            let streams = slice_mut(&s.render.cmd_pool.streams);
+            streams[off.ta_stream..off.ta_stream + v27_2_abi::VERTEX_STREAM_BYTES].fill(0);
+            streams[off.fs_stream..off.fs_stream + v27_2_abi::FRAGMENT_STREAM_BYTES].fill(0);
+        }
+        reset_tier3_tracking(
+            &mut slice_mut(&s.render.cmd_pool.tracking)
+                [off.ta_tracking..off.ta_tracking + v27_2_abi::TRACKING_STRIDE],
+            &mut slice_mut(&s.render.cmd_pool.cursors)
+                [off.ta_cursor..off.ta_cursor + v27_2_abi::CURSOR_STRIDE],
+        );
+        reset_tier3_tracking(
+            &mut slice_mut(&s.render.cmd_pool.tracking)
+                [off.fs_tracking..off.fs_tracking + v27_2_abi::TRACKING_STRIDE],
+            &mut slice_mut(&s.render.cmd_pool.cursors)
+                [off.fs_cursor..off.fs_cursor + v27_2_abi::CURSOR_STRIDE],
+        );
+        let scene_sl =
+            &mut slice_mut(&s.render.cmd_pool.scenes)[off.scene..off.scene + RENDER_SCENE_STRIDE];
+        scene_sl[..self.layout.render.scene_bytes].fill(0);
+        if control_word_va.is_some() {
+            slice_mut(&s.render.cmd_pool.control_words)
+                [off.control_word..off.control_word + 0x40]
+                .fill(0);
+        }
+
+        let scratch_base = Tier3RenderState::slot_va(TIER3_RENDER_SCENE_SCRATCH_VA, bidx);
+        let heapmeta_va = scratch_base + RENDER_SCENE_HEAPMETA_OFF as u64;
+        let preempt_va = scratch_base + RENDER_SCENE_PREEMPT_OFF as u64;
+        let (cluster_tilemaps_va, cluster_meta_va) = if eff_clusters > 1 {
+            (
+                Tier3RenderState::slot_va(TIER3_RENDER_CLUSTER_TILEMAPS_VA, bidx),
+                Tier3RenderState::slot_va(TIER3_RENDER_CLUSTER_META_VA, bidx),
+            )
+        } else {
+            (0, 0)
+        };
+        let scene_refs = scratch_layout.build_scene_refs(
+            pb_slot,
+            scratch_base,
+            s.render.pb.stats.gpu_va,
+            s.render.pb.kernel_buf.gpu_va,
+            Tier3RenderState::slot_va(TIER3_RENDER_TILEMAP_VA, bidx),
+            Tier3RenderState::slot_va(TIER3_RENDER_TPC_VA, bidx),
+            heapmeta_va,
+            preempt_va,
+            cluster_tilemaps_va,
+            cluster_meta_va,
+        );
+        v27_2_render::encode_scene27(
+            scene_sl,
+            &self.layout.render,
+            scene_refs.user_buffer,
+            scene_refs.statistics,
+            control_word_va,
+        )
+        .map_err(|_| EINVAL)?;
+
+        let ta_qinfo = RenderQueueInfo {
+            queue: s.ta_queue.queue.gpu_va,
+            stamp: s.ta_queue.user_stamp.gpu_va,
+            fw_stamp: s.ta_queue.fw_stamp.gpu_va,
+            slot: s.ta_queue.event_slot,
+        };
+        let fs_qinfo = RenderQueueInfo {
+            queue: s.fs_queue.queue.gpu_va,
+            stamp: s.fs_queue.user_stamp.gpu_va,
+            fw_stamp: s.fs_queue.fw_stamp.gpu_va,
+            slot: s.fs_queue.event_slot,
+        };
+
+        let ta_seq = s.sequence;
+        let fs_seq = ta_seq.wrapping_add(1);
+        s.sequence = ta_seq.wrapping_add(2);
+        let ta_common = Common {
+            cmd_va: ta_cmd_va,
+            stream_va: ta_stream_va,
+            tracking: ta_trk_va,
+            timestamps: ta_ts_va,
+            context: vm_asid,
+            sequence: ta_seq,
+            stamp_value: ta_stamp,
+        };
+        let fs_common = Common {
+            cmd_va: fs_cmd_va,
+            stream_va: fs_stream_va,
+            tracking: fs_trk_va,
+            timestamps: fs_ts_va,
+            context: vm_asid,
+            sequence: fs_seq,
+            stamp_value: fs_stamp,
+        };
+
+        let core_masks = [
+            self.topo.core_mask_wide as u32,
+            (self.topo.core_mask_wide >> 32) as u32,
+        ];
+        let tiling_control = self.soc.tiling_control | if eff_clusters == 1 { 1 } else { 0 };
+        let prep_r = RenderPrep {
+            scene: scene_refs,
+            tile: t_out.tile,
+            scene27_va,
+            control_word_va,
+            info_va,
+            aux_fb_va: Tier3RenderState::slot_va(TIER3_RENDER_AUX_FB_VA, bidx),
+            usc_base: usc_exec_base,
+            family,
+            layout: &self.layout.render,
+            tiling_control,
+            core_masks,
+        };
+
+        let stencil_clear = if (r.isp_bgobjvals & 0xffff_ff00) == 0 {
+            0x300 | (r.isp_bgobjvals & 0xff)
+        } else {
+            r.isp_bgobjvals
+        };
+        let params = RenderParams {
+            width: r.width_px as u16,
+            height: r.height_px as u16,
+            layers: r.layers,
+            samples: r.samples as u8,
+            sample_size: r.sample_size_bytes as u8,
+            utile_width: u16::from(r.utile_width_px),
+            utile_height: u16::from(r.utile_height_px),
+            flags: mapped_flags,
+            vdm_base: r.vdm_ctrl_stream_base,
+            multisample_control: r.ppp_multisamplectl,
+            scissor_base: r.isp_scissor_base,
+            depth_bias_base: r.isp_dbias_base,
+            occlusion_query_base: r.isp_oclqry_base,
+            zls_control: r.zls_ctrl,
+            depth_dimensions: r.isp_zls_pixels,
+            depth_clear: r.depth_clear_value,
+            stencil_clear,
+            merge_upper_x: r.isp_merge_upper_x,
+            merge_upper_y: r.isp_merge_upper_y,
+            sampler_heap: r.sampler_heap,
+            sampler_count: r.sampler_count as u16,
+            vertex_helper: decoded.helpers[0],
+            fragment_helper: decoded.helpers[1],
+            background: UscStage {
+                resource_spec: r.bg.rsrc_spec,
+                usc: r.bg.usc_offset,
+            },
+            end_of_tile: UscStage {
+                resource_spec: r.eot.rsrc_spec,
+                usc: r.eot.usc_offset,
+            },
+            partial_background: UscStage {
+                resource_spec: r.partial_bg.rsrc_spec,
+                usc: r.partial_bg.usc_offset,
+            },
+            partial_end_of_tile: UscStage {
+                resource_spec: r.partial_eot.rsrc_spec,
+                usc: r.partial_eot.usc_offset,
+            },
+            depth: ZlsBuffer {
+                base: r.depth_base,
+                stride: r.depth_stride_bytes,
+                compression_base: r.depth_comp_base,
+                compression_stride: r.depth_comp_stride_bytes,
+            },
+            stencil: ZlsBuffer {
+                base: r.stencil_base,
+                stride: r.stencil_stride_bytes,
+                compression_base: r.stencil_comp_base,
+                compression_stride: r.stencil_comp_stride_bytes,
+            },
+        };
+
+        let mut att = Attachments::default();
+        let natt = decoded.attachments.count.min(16);
+        let mut att_idx = 0usize;
+        for i in 0..natt {
+            let (raw_start, raw_end) = decoded.attachments.ranges[i];
+            if raw_end > raw_start {
+                let start = raw_start & !127;
+                let end = raw_end.checked_add(127).ok_or(EINVAL)? & !127;
+                let lines = u32::try_from((end - start) >> 7).map_err(|_| EINVAL)?;
+                let base = att_idx * 16;
+                put_u64(&mut att.bytes, base, start);
+                put_u32(&mut att.bytes, base + 8, lines);
+                put_u16(&mut att.bytes, base + 12, 0x0018);
+                put_u16(&mut att.bytes, base + 14, 0x0001);
+                att_idx += 1;
+            }
+        }
+        att.count = att_idx as u8;
+
+        let mut ta_wait_vas = [0u64; TIER3_MAX_EXT_BARRIERS];
+        for (i, w) in filtered_ta_waits.iter().enumerate() {
+            ta_wait_vas[i] = Self::fw_stamp_va_for_slot(s, w.event_slot).ok_or(EINVAL)?;
+        }
+        let mut fs_wait_vas = [0u64; TIER3_MAX_EXT_BARRIERS];
+        for (i, w) in filtered_fs_waits.iter().enumerate() {
+            fs_wait_vas[i] = Self::fw_stamp_va_for_slot(s, w.event_slot).ok_or(EINVAL)?;
+        }
+
+        let (ta_cmd_sl, fs_cmd_sl) = slice_mut(&s.render.cmd_pool.commands)
+            [off.ta_cmd..off.fs_cmd + v27_2_abi::COMMAND_STRIDE]
+            .split_at_mut(v27_2_abi::COMMAND_STRIDE);
+        let (ta_stream_sl, fs_stream_sl) = slice_mut(&s.render.cmd_pool.streams)
+            [off.ta_stream..off.fs_stream + v27_2_abi::STREAM_STRIDE]
+            .split_at_mut(v27_2_abi::STREAM_STRIDE);
+
+        if let Some(op) = pb_op {
+            v27_2_render::encode_buffer_op(
+                &mut ta_cmd_sl[v27_2_render::INITBUF_AT..],
+                &ta_common,
+                pb_slot,
+                info_va,
+                op,
+            )
+            .map_err(|_| EINVAL)?;
+        }
+
+        let mut ta_len = 0usize;
+        for (i, w) in filtered_ta_waits.iter().enumerate() {
+            let bar_off = TIER3_EXT_BARRIER_BASE + i * v27_2_render::OWN_BARRIER_SIZE;
+            let bar_sl = &mut ta_cmd_sl[bar_off..bar_off + v27_2_render::OWN_BARRIER_SIZE];
+            bar_sl.fill(0);
+            v27_2_render::encode_barrier(
+                bar_sl,
+                ta_wait_vas[i],
+                (w.stamp as u32) << 8,
+                w.event_slot,
+                ta_stamp,
+            )
+            .map_err(|_| EINVAL)?;
+            ta_ptrs[ta_len] = ta_cmd_va + bar_off as u64;
+            ta_len += 1;
+        }
+        if pb_op.is_some() {
+            ta_ptrs[ta_len] = ta_cmd_va + v27_2_render::INITBUF_AT as u64;
+            ta_len += 1;
+        }
+        ta_ptrs[ta_len] = ta_cmd_va;
+        ta_len += 1;
+
+        let mut fs_len = 0usize;
+        for (i, w) in filtered_fs_waits.iter().enumerate() {
+            let bar_off = TIER3_EXT_BARRIER_BASE + i * v27_2_render::OWN_BARRIER_SIZE;
+            let bar_sl = &mut fs_cmd_sl[bar_off..bar_off + v27_2_render::OWN_BARRIER_SIZE];
+            bar_sl.fill(0);
+            v27_2_render::encode_barrier(
+                bar_sl,
+                fs_wait_vas[i],
+                (w.stamp as u32) << 8,
+                w.event_slot,
+                fs_stamp,
+            )
+            .map_err(|_| EINVAL)?;
+            fs_ptrs[fs_len] = fs_cmd_va + bar_off as u64;
+            fs_len += 1;
+        }
+        if need_fs_barrier {
+            fs_ptrs[fs_len] = fs_cmd_va + v27_2_render::FS_BARRIER_AT as u64;
+            fs_len += 1;
+        }
+        fs_ptrs[fs_len] = fs_cmd_va + v27_2_render::OWN_BARRIER_AT as u64;
+        fs_len += 1;
+        fs_ptrs[fs_len] = fs_cmd_va;
+        fs_len += 1;
+
+        v27_2_render::encode_vertex(
+            ta_cmd_sl,
+            ta_stream_sl,
+            &ta_common,
+            &ta_qinfo,
+            self.tiler_state_va,
+            &params,
+            &prep_r,
+            fs_stamp,
+            fs_qinfo.slot,
+            [0; 2],
+            &v27_2_render::EMPTY_ATTACHMENTS,
+        )
+        .map_err(|_| EINVAL)?;
+        if let Some(prev_fs) = prev_fs_stamp.filter(|_| need_fs_barrier) {
+            v27_2_render::encode_own_barrier(
+                &mut fs_cmd_sl[v27_2_render::FS_BARRIER_AT..],
+                &fs_qinfo,
+                prev_fs,
+                fs_stamp,
+            )
+            .map_err(|_| EINVAL)?;
+        }
+        v27_2_render::encode_own_barrier(
+            &mut fs_cmd_sl[v27_2_render::OWN_BARRIER_AT..],
+            &ta_qinfo,
+            ta_stamp,
+            fs_stamp,
+        )
+        .map_err(|_| EINVAL)?;
+        v27_2_render::encode_fragment(
+            fs_cmd_sl,
+            fs_stream_sl,
+            &fs_common,
+            &fs_qinfo,
+            self.frag_state_va,
+            &params,
+            &prep_r,
+            [0; 2],
+            &att,
+        )
+        .map_err(|_| EINVAL)?;
+
+        Ok((ta_len, fs_len))
     }
 
     /// Submit one decoded UAPI render command (TA + 3D pair) asynchronously on Tier 3 27.2.
@@ -3062,6 +3749,8 @@ impl Tier3Runtime {
         ts_node: &mut Option<KBox<TsDropNode>>,
         pending_db: &mut u8,
         allow_expand: bool,
+        ta_waits: &Tier3HwWaits,
+        fs_waits: &Tier3HwWaits,
     ) -> Result<Tier3Submit> {
         if !self.healthy.load(Ordering::Acquire) {
             return Err(ENODEV);
@@ -3317,12 +4006,30 @@ impl Tier3Runtime {
             s.render.active_scenes,
             prev_fs_stamp,
         );
-        let fs_cmds_needed = if need_fs_barrier { 3 } else { 2 };
+        let cur_gen = self.source_gen();
+        if (!ta_waits.is_empty() && (ta_waits.gen() != cur_gen || self.any_wait_aborted(ta_waits)))
+            || (!fs_waits.is_empty()
+                && (fs_waits.gen() != cur_gen || self.any_wait_aborted(fs_waits)))
+        {
+            return Ok(Tier3Submit::Retry);
+        }
+        let (filtered_ta_waits, n_ta_waits) = filter_tier3_hw_waits(
+            ta_waits.as_slice(),
+            s.ta_queue.event_slot,
+            |ev, st| self.is_wait_retired(ev, st),
+        );
+        let (filtered_fs_waits, n_fs_waits) = filter_tier3_hw_waits(
+            fs_waits.as_slice(),
+            s.fs_queue.event_slot,
+            |ev, st| self.is_wait_retired(ev, st),
+        );
+        let ta_need_cmds = (n_ta_waits + 2) as u32;
+        let fs_cmds_needed = (n_fs_waits + 2 + usize::from(need_fs_barrier)) as u32;
 
         if !self.tx_ring_has_space(FS_SUBMISSION_RING)
             || !s.fs_queue.can_push(fs_cmds_needed)
             || !self.tx_ring_has_space(TA_SUBMISSION_RING)
-            || !s.ta_queue.can_push(2)
+            || !s.ta_queue.can_push(ta_need_cmds)
             || self.render_slot.in_flight() >= RENDER_PASS_SLOTS
         {
             return Ok(self
@@ -3431,296 +4138,31 @@ impl Tier3Runtime {
             }
 
             let ta_stamp = s.ta_queue.next_stamp();
-            let ta_cmd_va = s.render.cmd_pool.commands.gpu_va + off.ta_cmd as u64;
-            let ta_stream_va = s.render.cmd_pool.streams.gpu_va + off.ta_stream as u64;
-            let ta_trk_va = s.render.cmd_pool.tracking.gpu_va + off.ta_tracking as u64;
-            let ta_ts_va = s.render.cmd_pool.stamps.gpu_va + off.ta_stamps as u64;
-            let fs_cmd_va = s.render.cmd_pool.commands.gpu_va + off.fs_cmd as u64;
-            let fs_stream_va = s.render.cmd_pool.streams.gpu_va + off.fs_stream as u64;
-            let fs_trk_va = s.render.cmd_pool.tracking.gpu_va + off.fs_tracking as u64;
-            let fs_ts_va = s.render.cmd_pool.stamps.gpu_va + off.fs_stamps as u64;
-            let scene27_va = s.render.cmd_pool.scenes.gpu_va + off.scene as u64;
-            let info_va = s.render.pb.pb_info.gpu_va;
-            let control_word_va = if !self.layout.render.scene_control_words.is_empty() {
-                Some(s.render.cmd_pool.control_words.gpu_va + off.control_word as u64)
-            } else {
-                None
-            };
-
-            let ta_cmd_bytes = self.layout.render.vertex.bytes;
-            let fs_cmd_bytes = self.layout.render.fragment.bytes;
-            {
-                let cmds = slice_mut(&s.render.cmd_pool.commands);
-                cmds[off.ta_cmd..off.ta_cmd + ta_cmd_bytes].fill(0);
-                if pb_op.is_some() {
-                    cmds[off.ta_cmd + v27_2_render::INITBUF_AT
-                        ..off.ta_cmd + v27_2_render::INITBUF_AT + 0x40]
-                        .fill(0);
-                }
-                cmds[off.fs_cmd..off.fs_cmd + fs_cmd_bytes].fill(0);
-                cmds[off.fs_cmd + v27_2_render::OWN_BARRIER_AT
-                    ..off.fs_cmd + v27_2_render::OWN_BARRIER_AT + v27_2_render::OWN_BARRIER_SIZE]
-                    .fill(0);
-                if need_fs_barrier {
-                    cmds[off.fs_cmd + v27_2_render::FS_BARRIER_AT
-                        ..off.fs_cmd
-                            + v27_2_render::FS_BARRIER_AT
-                            + v27_2_render::OWN_BARRIER_SIZE]
-                        .fill(0);
-                }
-            }
-            {
-                let streams = slice_mut(&s.render.cmd_pool.streams);
-                streams[off.ta_stream..off.ta_stream + v27_2_abi::VERTEX_STREAM_BYTES].fill(0);
-                streams[off.fs_stream..off.fs_stream + v27_2_abi::FRAGMENT_STREAM_BYTES].fill(0);
-            }
-            reset_tier3_tracking(
-                &mut slice_mut(&s.render.cmd_pool.tracking)
-                    [off.ta_tracking..off.ta_tracking + v27_2_abi::TRACKING_STRIDE],
-                &mut slice_mut(&s.render.cmd_pool.cursors)
-                    [off.ta_cursor..off.ta_cursor + v27_2_abi::CURSOR_STRIDE],
-            );
-            reset_tier3_tracking(
-                &mut slice_mut(&s.render.cmd_pool.tracking)
-                    [off.fs_tracking..off.fs_tracking + v27_2_abi::TRACKING_STRIDE],
-                &mut slice_mut(&s.render.cmd_pool.cursors)
-                    [off.fs_cursor..off.fs_cursor + v27_2_abi::CURSOR_STRIDE],
-            );
-            let scene_sl = &mut slice_mut(&s.render.cmd_pool.scenes)
-                [off.scene..off.scene + RENDER_SCENE_STRIDE];
-            scene_sl[..self.layout.render.scene_bytes].fill(0);
-            if control_word_va.is_some() {
-                slice_mut(&s.render.cmd_pool.control_words)
-                    [off.control_word..off.control_word + 0x40]
-                    .fill(0);
-            }
-
-            let scratch_base = Tier3RenderState::slot_va(TIER3_RENDER_SCENE_SCRATCH_VA, bidx);
-            let heapmeta_va = scratch_base + RENDER_SCENE_HEAPMETA_OFF as u64;
-            let preempt_va = scratch_base + RENDER_SCENE_PREEMPT_OFF as u64;
-            let (cluster_tilemaps_va, cluster_meta_va) = if eff_clusters > 1 {
-                (
-                    Tier3RenderState::slot_va(TIER3_RENDER_CLUSTER_TILEMAPS_VA, bidx),
-                    Tier3RenderState::slot_va(TIER3_RENDER_CLUSTER_META_VA, bidx),
-                )
-            } else {
-                (0, 0)
-            };
-            let scene_refs = scratch_layout.build_scene_refs(
-                tok.slot,
-                scratch_base,
-                s.render.pb.stats.gpu_va,
-                s.render.pb.kernel_buf.gpu_va,
-                Tier3RenderState::slot_va(TIER3_RENDER_TILEMAP_VA, bidx),
-                Tier3RenderState::slot_va(TIER3_RENDER_TPC_VA, bidx),
-                heapmeta_va,
-                preempt_va,
-                cluster_tilemaps_va,
-                cluster_meta_va,
-            );
-            v27_2_render::encode_scene27(
-                scene_sl,
-                &self.layout.render,
-                scene_refs.user_buffer,
-                scene_refs.statistics,
-                control_word_va,
-            )
-            .map_err(|_| EINVAL)?;
-
-            let ta_qinfo = RenderQueueInfo {
-                queue: s.ta_queue.queue.gpu_va,
-                stamp: s.ta_queue.user_stamp.gpu_va,
-                fw_stamp: s.ta_queue.fw_stamp.gpu_va,
-                slot: s.ta_queue.event_slot,
-            };
-            let fs_qinfo = RenderQueueInfo {
-                queue: s.fs_queue.queue.gpu_va,
-                stamp: s.fs_queue.user_stamp.gpu_va,
-                fw_stamp: s.fs_queue.fw_stamp.gpu_va,
-                slot: s.fs_queue.event_slot,
-            };
-
-            let ta_seq = s.sequence;
-            let fs_seq = ta_seq.wrapping_add(1);
-            s.sequence = ta_seq.wrapping_add(2);
-            let ta_common = Common {
-                cmd_va: ta_cmd_va,
-                stream_va: ta_stream_va,
-                tracking: ta_trk_va,
-                timestamps: ta_ts_va,
-                context: vm_asid,
-                sequence: ta_seq,
-                stamp_value: ta_stamp,
-            };
-            let fs_common = Common {
-                cmd_va: fs_cmd_va,
-                stream_va: fs_stream_va,
-                tracking: fs_trk_va,
-                timestamps: fs_ts_va,
-                context: vm_asid,
-                sequence: fs_seq,
-                stamp_value: fs_stamp,
-            };
-
-            let core_masks = [
-                self.topo.core_mask_wide as u32,
-                (self.topo.core_mask_wide >> 32) as u32,
-            ];
-            let tiling_control =
-                self.soc.tiling_control | if eff_clusters == 1 { 1 } else { 0 };
-            let prep_r = RenderPrep {
-                scene: scene_refs,
-                tile: t_out.tile,
-                scene27_va,
-                control_word_va,
-                info_va,
-                aux_fb_va: Tier3RenderState::slot_va(TIER3_RENDER_AUX_FB_VA, bidx),
-                usc_base: usc_exec_base,
+            let mut ta_ptrs = [0u64; TIER3_MAX_EXT_BARRIERS + 2];
+            let mut fs_ptrs = [0u64; TIER3_MAX_EXT_BARRIERS + 3];
+            let (ta_len, fs_len) = self.encode_render_records(
+                &mut s,
+                decoded,
+                &off,
+                bidx,
+                vm_asid,
+                usc_exec_base,
                 family,
-                layout: &self.layout.render,
-                tiling_control,
-                core_masks,
-            };
-
-            let stencil_clear = if (r.isp_bgobjvals & 0xffff_ff00) == 0 {
-                0x300 | (r.isp_bgobjvals & 0xff)
-            } else {
-                r.isp_bgobjvals
-            };
-            let params = RenderParams {
-                width: r.width_px as u16,
-                height: r.height_px as u16,
-                layers: r.layers,
-                samples: r.samples as u8,
-                sample_size: r.sample_size_bytes as u8,
-                utile_width: u16::from(r.utile_width_px),
-                utile_height: u16::from(r.utile_height_px),
-                flags: mapped_flags,
-                vdm_base: r.vdm_ctrl_stream_base,
-                multisample_control: r.ppp_multisamplectl,
-                scissor_base: r.isp_scissor_base,
-                depth_bias_base: r.isp_dbias_base,
-                occlusion_query_base: r.isp_oclqry_base,
-                zls_control: r.zls_ctrl,
-                depth_dimensions: r.isp_zls_pixels,
-                depth_clear: r.depth_clear_value,
-                stencil_clear,
-                merge_upper_x: r.isp_merge_upper_x,
-                merge_upper_y: r.isp_merge_upper_y,
-                sampler_heap: r.sampler_heap,
-                sampler_count: r.sampler_count as u16,
-                vertex_helper: decoded.helpers[0],
-                fragment_helper: decoded.helpers[1],
-                background: UscStage {
-                    resource_spec: r.bg.rsrc_spec,
-                    usc: r.bg.usc_offset,
-                },
-                end_of_tile: UscStage {
-                    resource_spec: r.eot.rsrc_spec,
-                    usc: r.eot.usc_offset,
-                },
-                partial_background: UscStage {
-                    resource_spec: r.partial_bg.rsrc_spec,
-                    usc: r.partial_bg.usc_offset,
-                },
-                partial_end_of_tile: UscStage {
-                    resource_spec: r.partial_eot.rsrc_spec,
-                    usc: r.partial_eot.usc_offset,
-                },
-                depth: ZlsBuffer {
-                    base: r.depth_base,
-                    stride: r.depth_stride_bytes,
-                    compression_base: r.depth_comp_base,
-                    compression_stride: r.depth_comp_stride_bytes,
-                },
-                stencil: ZlsBuffer {
-                    base: r.stencil_base,
-                    stride: r.stencil_stride_bytes,
-                    compression_base: r.stencil_comp_base,
-                    compression_stride: r.stencil_comp_stride_bytes,
-                },
-            };
-
-            let mut att = Attachments::default();
-            let natt = decoded.attachments.count.min(16);
-            let mut att_idx = 0usize;
-            for i in 0..natt {
-                let (raw_start, raw_end) = decoded.attachments.ranges[i];
-                if raw_end > raw_start {
-                    let start = raw_start & !127;
-                    let end = raw_end.checked_add(127).ok_or(EINVAL)? & !127;
-                    let lines = u32::try_from((end - start) >> 7).map_err(|_| EINVAL)?;
-                    let base = att_idx * 16;
-                    put_u64(&mut att.bytes, base, start);
-                    put_u32(&mut att.bytes, base + 8, lines);
-                    put_u16(&mut att.bytes, base + 12, 0x0018);
-                    put_u16(&mut att.bytes, base + 14, 0x0001);
-                    att_idx += 1;
-                }
-            }
-            att.count = att_idx as u8;
-
-            let (ta_cmd_sl, fs_cmd_sl) = slice_mut(&s.render.cmd_pool.commands)
-                [off.ta_cmd..off.fs_cmd + v27_2_abi::COMMAND_STRIDE]
-                .split_at_mut(v27_2_abi::COMMAND_STRIDE);
-            let (ta_stream_sl, fs_stream_sl) = slice_mut(&s.render.cmd_pool.streams)
-                [off.ta_stream..off.fs_stream + v27_2_abi::STREAM_STRIDE]
-                .split_at_mut(v27_2_abi::STREAM_STRIDE);
-
-            if let Some(op) = pb_op {
-                v27_2_render::encode_buffer_op(
-                    &mut ta_cmd_sl[v27_2_render::INITBUF_AT..],
-                    &ta_common,
-                    tok.slot,
-                    info_va,
-                    op,
-                )
-                .map_err(|_| EINVAL)?;
-            }
-
-            let empty_att = Attachments::default();
-            v27_2_render::encode_vertex(
-                ta_cmd_sl,
-                ta_stream_sl,
-                &ta_common,
-                &ta_qinfo,
-                self.tiler_state_va,
-                &params,
-                &prep_r,
-                fs_stamp,
-                fs_qinfo.slot,
-                [0; 2],
-                &empty_att,
-            )
-            .map_err(|_| EINVAL)?;
-            if let Some(prev_fs) = prev_fs_stamp.filter(|_| need_fs_barrier) {
-                v27_2_render::encode_own_barrier(
-                    &mut fs_cmd_sl[v27_2_render::FS_BARRIER_AT..],
-                    &fs_qinfo,
-                    prev_fs,
-                    fs_stamp,
-                )
-                .map_err(|_| EINVAL)?;
-            }
-            v27_2_render::encode_own_barrier(
-                &mut fs_cmd_sl[v27_2_render::OWN_BARRIER_AT..],
-                &ta_qinfo,
+                eff_clusters,
+                mapped_flags,
+                &t_out,
+                &scratch_layout,
+                pb_op,
+                tok.slot,
+                prev_fs_stamp,
+                need_fs_barrier,
                 ta_stamp,
                 fs_stamp,
-            )
-            .map_err(|_| EINVAL)?;
-            v27_2_render::encode_fragment(
-                fs_cmd_sl,
-                fs_stream_sl,
-                &fs_common,
-                &fs_qinfo,
-                self.frag_state_va,
-                &params,
-                &prep_r,
-                [0; 2],
-                &att,
-            )
-            .map_err(|_| EINVAL)?;
+                &filtered_ta_waits[..n_ta_waits],
+                &filtered_fs_waits[..n_fs_waits],
+                &mut ta_ptrs,
+                &mut fs_ptrs,
+            )?;
             shim::dsb_sy();
 
             /* Publish parameter counter before ringing doorbells. */
@@ -3729,27 +4171,9 @@ impl Tier3Runtime {
             shim::dsb_sy();
 
             let ta_first = !s.ta_queue.announced;
-            let (ta_head, ta_ord) = if pb_op.is_some() {
-                s.ta_queue.push_commands(&[
-                    ta_cmd_va + v27_2_render::INITBUF_AT as u64,
-                    ta_cmd_va,
-                ])?
-            } else {
-                s.ta_queue.push_command(ta_cmd_va)?
-            };
+            let (ta_head, ta_ord) = s.ta_queue.push_commands(&ta_ptrs[..ta_len])?;
             let fs_first = !s.fs_queue.announced;
-            let (fs_head, fs_ord) = if need_fs_barrier {
-                s.fs_queue.push_commands(&[
-                    fs_cmd_va + v27_2_render::FS_BARRIER_AT as u64,
-                    fs_cmd_va + v27_2_render::OWN_BARRIER_AT as u64,
-                    fs_cmd_va,
-                ])?
-            } else {
-                s.fs_queue.push_commands(&[
-                    fs_cmd_va + v27_2_render::OWN_BARRIER_AT as u64,
-                    fs_cmd_va,
-                ])?
-            };
+            let (fs_head, fs_ord) = s.fs_queue.push_commands(&fs_ptrs[..fs_len])?;
             self.cursor_gate
                 .lock()
                 .push_render(fs_stamp_val, ta_ord, fs_ord);
@@ -3782,6 +4206,17 @@ impl Tier3Runtime {
                 s.render.pb_initialized = true;
                 s.render.published_blocks = s.render.allocated_blocks;
             }
+            fence::export_source(
+                &fence,
+                FwSource {
+                    qid: s.fs_queue.event_slot,
+                    ts: fs_stamp_val,
+                    render: true,
+                    vm: vm.id,
+                    gen: cur_gen,
+                    has_host_ts: self.render_slot.host_timestamps_pending(),
+                },
+            );
             Ok(())
         })();
 
@@ -3969,6 +4404,7 @@ impl Tier3Runtime {
                         } else if pipe_type <= 1 {
                             let _ = self.render_slot.mark_entry_failed(stamp_val, err);
                         }
+                        self.recovery_gen.fetch_add(1, Ordering::AcqRel);
                         if queue_va != 0 {
                             let reply = v27_2_abi::encode_recover_channel(
                                 pipe_type,
@@ -4161,7 +4597,6 @@ impl Tier3Runtime {
                 }
                 self.healthy.store(false, Ordering::Release);
                 self.abort_in_flight(EIO);
-                self.recovery_gen.fetch_add(1, Ordering::AcqRel);
                 return;
             }
             let generation = self.read_recovery_gen();
@@ -4212,7 +4647,6 @@ impl Tier3Runtime {
                     }
                     self.healthy.store(false, Ordering::Release);
                     self.abort_in_flight(EIO);
-                    self.recovery_gen.fetch_add(1, Ordering::AcqRel);
                     return;
                 }
                 fsleep(Delta::from_millis(1));
@@ -4251,7 +4685,6 @@ impl Tier3Runtime {
         }
         if answered_any {
             self.abort_in_flight(EIO);
-            self.recovery_gen.fetch_add(1, Ordering::AcqRel);
         }
     }
 
