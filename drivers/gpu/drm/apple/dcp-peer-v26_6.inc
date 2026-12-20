@@ -201,6 +201,33 @@ void dcp_peer_bound_26_6(struct apple_dcp *dcp)
 	dcp->peer_unbinding = false;
 }
 
+void dcp_peer_drop(struct apple_dcp *dcp)
+{
+	guard(mutex)(&dcp_peer_lock);
+	if (dcp->peer_reserved) {
+		struct apple_dcp *peer = dcp->peer_reserved;
+
+		peer->peer_owner = NULL;
+		memset(&peer->peer_tiling, 0,
+		       sizeof(peer->peer_tiling));
+		dcp->peer_reserved = NULL;
+		dcp->peer_active = false;
+		memset(&dcp->peer_tiling, 0, sizeof(dcp->peer_tiling));
+		dcp_fabric_pmp_idle(peer);
+	}
+	if (dcp->peer_owner) {
+		struct apple_dcp *owner = dcp->peer_owner;
+
+		memset(&owner->peer_tiling, 0,
+		       sizeof(owner->peer_tiling));
+		memset(&dcp->peer_tiling, 0, sizeof(dcp->peer_tiling));
+		owner->peer_reserved = NULL;
+		owner->peer_active = false;
+		dcp->peer_owner = NULL;
+		dcp_fabric_pmp_idle(owner);
+	}
+}
+
 static void dcp_peer_forget(struct apple_dcp *dcp)
 {
 	guard(mutex)(&dcp_peer_lock);

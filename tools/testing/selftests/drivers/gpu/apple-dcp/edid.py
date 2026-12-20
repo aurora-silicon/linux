@@ -108,7 +108,7 @@ struct apple_dcp {
     bool dptx_tunnel;
     void *dev;int fw_compat;struct apple_dcp_afkep *dcpavservep,*dptxep;struct apple_connector *connector;
     void *desktop;
-    bool external_physically_absent,hpd_mutex,quiescing,typec_cable_connected;u64 typec_generation;unsigned int nr_modes;
+    bool external_physically_absent,hpd_mutex,quiescing,crashed,typec_cable_connected;u64 typec_generation;unsigned int nr_modes;
     struct { int iomfb_method_profile,firmware_compat; bool fw_14_7_endpoints,afk_announced_names,afk_name_fallback; unsigned int num_dptx_ports; unsigned char dptx_endpoint; } hw; bool ext_dead,external_native;
     struct { bool lock,enabled;u64 epoch;int enable_completion;struct apple_epic_service *service,*opened;
              u64 opened_epoch,close_gen,terminated_epoch,close_epoch;bool opening,late_notify;struct work_struct close_wq; } dcpavserv;
@@ -1571,6 +1571,8 @@ struct dcpavserv {
     struct delayed_work edid_retry_wq;
     u64 edid_retry_epoch;
     unsigned int edid_retries;
+    u64 edid_failure_epoch;
+    unsigned int edid_failures;
 };
 struct dcp_announce { bool stopped; };
 struct dcp_desktop { bool ext_pipe_off; };
