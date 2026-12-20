@@ -1478,6 +1478,21 @@ mod tests {
                 assert!(fixed_profile_enabled(enabled, 1, version));
             }
         }
+
+        let zero = [0u8; 12];
+        let v27_2 = [0, 0, 0, 27, 0, 0, 0, 2, 0, 0, 0, 0];
+        for (gpu, aurora, asahi, expected, fallback) in [
+            (Some(&zero[..]), Some(&b"27.2\0"[..]), None, Some([27, 2, 0]), false),
+            (Some(&zero[..]), None, Some(&b"26.6.2\0"[..]), Some([26, 6, 2]), true),
+            (Some(&zero[..]), None, None, None, false),
+            (Some(&zero[..]), Some(&b"0.0.0\0"[..]), Some(&b"0.0\0"[..]), None, false),
+            (Some(&zero[..]), Some(&b"0.0.0\0"[..]), Some(&b"27.2\0"[..]), Some([27, 2, 0]), false),
+            (Some(&v27_2[..]), Some(&b"26.6.2\0"[..]), None, Some([27, 2, 0]), false),
+        ] {
+            let resolved = crate::fw_compat::resolve_os_fw_version(gpu, aurora, asahi);
+            assert_eq!(resolved, expected);
+            assert_eq!(fixed_profile_enabled(true, -1, resolved), fallback);
+        }
     }
 
     #[test]

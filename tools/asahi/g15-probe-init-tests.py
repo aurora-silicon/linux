@@ -384,6 +384,40 @@ fn main() {
     assert!(ACTIVATED.get());
     assert_eq!(PROBES.get(), 1);
     unsafe { drop(Box::from_raw(PDEV.base.data.get().cast::<Driver<'_>>())); }
+    // Unfilled <0 0 0> GPU placeholders fall through to /chosen, then keep drm/aurora.
+    let zero = [0u8; 12];
+    let ver = driver::fw_compat::resolve_os_fw_version(Some(&zero), Some(b"27.2\0"), None);
+    assert_eq!(ver, Some([27, 2, 0]));
+    reset(false, true, 0);
+    G15_PLUS_PARAM.set(-1);
+    VERSION.set(ver);
+    assert_eq!(callback::<Driver<'static>>(&PDEV, Some(&cfg)), Err(ENODEV));
+
+    let ver = driver::fw_compat::resolve_os_fw_version(Some(&zero), None, Some(b"26.6.2\0"));
+    assert_eq!(ver, Some([26, 6, 2]));
+    reset(false, true, 0);
+    G15_PLUS_PARAM.set(-1);
+    VERSION.set(ver);
+    PDEV.base.data.set(core::ptr::null_mut());
+    assert_eq!(callback::<Driver<'static>>(&PDEV, Some(&cfg)), Ok(0));
+    assert_eq!(PROBES.get(), 1);
+    unsafe { drop(Box::from_raw(PDEV.base.data.get().cast::<Driver<'_>>())); }
+
+    let ver = driver::fw_compat::resolve_os_fw_version(Some(&zero), None, None);
+    assert_eq!(ver, None);
+    reset(false, true, 0);
+    G15_PLUS_PARAM.set(-1);
+    VERSION.set(ver);
+    assert_eq!(callback::<Driver<'static>>(&PDEV, Some(&cfg)), Err(ENODEV));
+
+    assert_eq!(
+        driver::fw_compat::resolve_os_fw_version(Some(&zero), Some(b"0.0.0\0"), Some(b"0.0\0")),
+        None,
+    );
+    assert_eq!(
+        driver::fw_compat::resolve_os_fw_version(Some(&zero), Some(b"0.0.0\0"), Some(b"27.2\0")),
+        Some([27, 2, 0]),
+    );
 }
 '''
 
@@ -433,7 +467,13 @@ def main():
     policy = (ROOT / "drivers/gpu/drm/asahi/driver.rs").read_text()
     compat = (ROOT / "drivers/gpu/drm/aurora/fw_compat.rs").read_text()
     minimum = next(line for line in compat.splitlines() if "const FIXED_PROFILE_MIN:" in line)
-    binding = ("mod fw_compat { " + minimum + " }\n"
+    compat_fns = "\n".join([
+        minimum,
+        item(compat, "pub(crate) fn parse_os_fw_version("),
+        item(compat, "fn gpu_version("),
+        item(compat, "pub(crate) fn resolve_os_fw_version("),
+    ])
+    binding = ("pub(crate) mod fw_compat {\n" + compat_fns + "\n}\n"
                + item(policy, "pub(crate) const fn should_bind_generation(") + "\n"
                + item(policy, "fn fixed_profile_enabled(")).replace("crate::fw_compat::", "fw_compat::")
     probe = item(sources[PROBE_PATH], "    fn probe<'bound>(")

@@ -5759,6 +5759,60 @@ mod tests {
     }
 
     #[test]
+    fn test_fw_version_placeholder_fallback() {
+        let zero = [0u8; 12];
+        let v27_2 = [0, 0, 0, 27, 0, 0, 0, 2, 0, 0, 0, 0];
+        let v26_6_2 = [0, 0, 0, 26, 0, 0, 0, 6, 0, 0, 0, 2];
+
+        /* Unfilled <0 0 0> GPU placeholders fall through to /chosen, then None. */
+        eqs!(
+            crate::fw_compat::resolve_os_fw_version(Some(&zero), Some(b"27.2\0"), None)
+                => Some([27, 2, 0]),
+            crate::fw_compat::resolve_os_fw_version(Some(&zero), None, Some(b"27.2\0"))
+                => Some([27, 2, 0]),
+            crate::fw_compat::resolve_os_fw_version(Some(&zero), Some(b"26.6.2\0"), None)
+                => Some([26, 6, 2]),
+            crate::fw_compat::resolve_os_fw_version(Some(&zero), None, Some(b"26.6.2\0"))
+                => Some([26, 6, 2]),
+            crate::fw_compat::resolve_os_fw_version(Some(&zero), None, None)
+                => None,
+            crate::fw_compat::resolve_os_fw_version(
+                Some(&zero), Some(b"0.0.0\0"), Some(b"27.2\0")
+            ) => Some([27, 2, 0]),
+            crate::fw_compat::resolve_os_fw_version(
+                Some(&zero), Some(b"0.0.0\0"), Some(b"0.0\0")
+            ) => None,
+            /* Non-zero GPU property keeps precedence over /chosen. */
+            crate::fw_compat::resolve_os_fw_version(Some(&v27_2), Some(b"26.6.2\0"), None)
+                => Some([27, 2, 0]),
+            crate::fw_compat::resolve_os_fw_version(Some(&v26_6_2), Some(b"27.2\0"), None)
+                => Some([26, 6, 2]),
+        );
+
+        /* Verify Classic M3/M4 ownership for placeholder DT cases. */
+        for id in [0x8122, 0x6030, 0x6032, 0x8132] {
+            let spec = ok!(chip::lookup_by_id(id));
+            let prof = abi::select_profile(spec, None);
+
+            let ver_27_2 = crate::fw_compat::resolve_os_fw_version(
+                Some(&zero), Some(b"27.2\0"), None,
+            );
+            eqs!(ver_27_2 => Some([27, 2, 0]));
+            checks!(!ver_27_2.is_some_and(|v| abi::firmware_predates_profile(spec, prof, v)));
+
+            let ver_26_6 = crate::fw_compat::resolve_os_fw_version(
+                Some(&zero), None, Some(b"26.6.2\0"),
+            );
+            eqs!(ver_26_6 => Some([26, 6, 2]));
+            checks!(ver_26_6.is_some_and(|v| abi::firmware_predates_profile(spec, prof, v)));
+
+            let ver_none = crate::fw_compat::resolve_os_fw_version(Some(&zero), None, None);
+            eqs!(ver_none => None);
+            checks!(!ver_none.is_some_and(|v| abi::firmware_predates_profile(spec, prof, v)));
+        }
+    }
+
+    #[test]
     fn test_classic_fragment_attachments() {
         for (id, classic) in [(0x8122, true), (0x8132, true), (0x6030, true), (0x8140, false)] {
             eqs!(ring::RenderLimits::of(ok!(chip::lookup_by_id(id))).attachments => classic);
@@ -14582,6 +14636,8 @@ mod tests {
             crate::fw_compat::parse_os_fw_version(b"27.2.0.1") => None,
             crate::fw_compat::parse_os_fw_version(b"27.2a") => None,
             crate::fw_compat::parse_os_fw_version(b"12345.0") => None,
+            crate::fw_compat::parse_os_fw_version(b"0.0") => None,
+            crate::fw_compat::parse_os_fw_version(b"0.0.0\0") => None,
         );
         eqs!(
             abi::hal300_profile_for_version([27, 0, 0]).abi_id => abi::FwAbiId::V27_0,

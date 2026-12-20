@@ -9,6 +9,7 @@ pub(crate) const FIXED_PROFILE_MIN: [u32; 3] = [27, 2, 0];
 
 /// Parses a dotted ASCII OS firmware version string (`"major.minor"` or `"major.minor.patch"`,
 /// optionally NUL-terminated) from `/chosen` into `[major, minor, patch]`.
+/// All-zero versions (`"0.0"` / `"0.0.0"`) are treated as unfilled placeholders.
 pub(crate) fn parse_os_fw_version(raw: &[u8]) -> Option<[u32; 3]> {
     let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
     let text = &raw[..end];
@@ -28,33 +29,48 @@ pub(crate) fn parse_os_fw_version(raw: &[u8]) -> Option<[u32; 3]> {
         ver[count] = val;
         count += 1;
     }
-    (count >= 2).then_some(ver)
+    (count >= 2 && ver != [0, 0, 0]).then_some(ver)
 }
 
 /// Decode the first three big-endian cells, like of_property_read_u32_array().
+/// An all-zero triple is an unfilled DTS placeholder, not a booted version.
 fn gpu_version(raw: &[u8]) -> Option<[u32; 3]> {
     let mut cells = raw.chunks_exact(4);
     let mut next = || Some(u32::from_be_bytes(cells.next()?.try_into().ok()?));
-    Some([next()?, next()?, next()?])
+    let ver = [next()?, next()?, next()?];
+    (ver != [0, 0, 0]).then_some(ver)
+}
+
+/// Resolve the booted firmware version from raw GPU `apple,firmware-version` cells
+/// and `/chosen/{aurora,asahi},os-fw-version` strings. All-zero placeholders are
+/// treated as absent so resolution falls through to `/chosen` and then `None`.
+pub(crate) fn resolve_os_fw_version(
+    gpu: Option<&[u8]>,
+    chosen_aurora: Option<&[u8]>,
+    chosen_asahi: Option<&[u8]>,
+) -> Option<[u32; 3]> {
+    gpu.and_then(gpu_version)
+        .or_else(|| chosen_aurora.and_then(parse_os_fw_version))
+        .or_else(|| chosen_asahi.and_then(parse_os_fw_version))
 }
 
 /// Prefer the GPU's booted firmware over the OS release in /chosen. Borrow
 /// both properties so allocation pressure cannot change the selected driver.
 pub(crate) fn read_os_fw_version(dev: &Device) -> Option<[u32; 3]> {
-    if let Some(node) = dev.of_node() {
-        if let Ok(prop) = node.get_property::<of::Property<'_>>(c"apple,firmware-version") {
-            if let Some(ver) = gpu_version(prop.value()) {
-                return Some(ver);
-            }
-        }
-    }
-    let chosen = of::chosen()?;
-    for name in [c"aurora,os-fw-version", c"asahi,os-fw-version"] {
-        if let Ok(prop) = chosen.get_property::<of::Property<'_>>(name) {
-            if let Some(ver) = parse_os_fw_version(prop.value()) {
-                return Some(ver);
-            }
-        }
-    }
-    None
+    let gpu_node = dev.of_node();
+    let gpu = gpu_node
+        .as_ref()
+        .and_then(|node| node.get_property::<of::Property<'_>>(c"apple,firmware-version").ok());
+    let chosen = of::chosen();
+    let aurora = chosen
+        .as_ref()
+        .and_then(|node| node.get_property::<of::Property<'_>>(c"aurora,os-fw-version").ok());
+    let asahi = chosen
+        .as_ref()
+        .and_then(|node| node.get_property::<of::Property<'_>>(c"asahi,os-fw-version").ok());
+    resolve_os_fw_version(
+        gpu.as_ref().map(|prop| prop.value()),
+        aurora.as_ref().map(|prop| prop.value()),
+        asahi.as_ref().map(|prop| prop.value()),
+    )
 }
