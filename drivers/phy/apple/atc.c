@@ -9084,7 +9084,7 @@ static int atcphy_probe_sleep_power(struct apple_atcphy *atcphy)
 		return ret;
 	for (i = 0; i < n; i += 2)
 		if (atcphy->bridge_gate[i] % 4 ||
-		    atcphy->bridge_gate[i] + 4 > resource_size(atcphy->res.axi2af))
+		    (u64)atcphy->bridge_gate[i] + 4 > resource_size(atcphy->res.axi2af))
 			return dev_err_probe(dev, -EINVAL, "apple,axi2af-gate: bad offset %#x\n",
 					     atcphy->bridge_gate[i]);
 	atcphy->bridge_count = n / 2;
