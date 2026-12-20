@@ -73,11 +73,6 @@ static bool of_property_present(const struct device_node *n, const char *name)
 	return find_property(n, name) != NULL;
 }
 
-static bool of_machine_is_compatible(const char *machine)
-{
-	return !strcmp(machine, "apple,j713");
-}
-
 static int of_property_read_string(const struct device_node *n,
 				   const char *name, const char **s)
 {
@@ -215,6 +210,69 @@ static int of_changeset_add_prop_bool(struct of_changeset *cs,
 {
 	return queue_prop(cs, n, name, NULL, 0);
 }
+
+static bool of_device_is_available(struct device_node *n)
+{
+	const char *s;
+
+	return of_property_read_string(n, "status", &s) || !strcmp(s, "okay") ||
+	       !strcmp(s, "ok");
+}
+
+#define for_each_compatible_node_scoped(node, type, compat)            \
+	for (struct device_node *node __attribute__((cleanup(node_cleanup))) = \
+		     find_compatible(NULL, compat);                        \
+	     node; node = find_compatible(node, compat))
+
+struct of_phandle_iterator {
+	struct device_node *node;
+	const fdt32_t *list;
+	int remaining;
+};
+
+static int next_provider(struct of_phandle_iterator *it, const char *cells)
+{
+	of_node_put(it->node);
+	it->node = NULL;
+	if (!it->remaining)
+		return -ENOENT;
+
+	uint32_t handle = fdt32_to_cpu(*it->list++);
+
+	it->remaining--;
+	if (!handle)
+		return 0;
+	int off = fdt_node_offset_by_phandle(live.blob, handle);
+	const fdt32_t *args = off < 0 ? NULL : fdt_getprop(live.blob, off, cells, NULL);
+
+	if (!args || fdt32_to_cpu(*args) > (unsigned int)it->remaining)
+		return -EINVAL;
+	it->list += fdt32_to_cpu(*args);
+	it->remaining -= fdt32_to_cpu(*args);
+	for (unsigned int i = 0; i < live.count; i++) {
+		if (live.nodes[i]->offset == off) {
+			it->node = node_get(live.nodes[i]);
+			return 0;
+		}
+	}
+	return -EINVAL;
+}
+
+static void init_providers(struct of_phandle_iterator *it, struct device_node *n,
+			   const char *name)
+{
+	struct property *prop = find_property(n, name);
+
+	*it = (struct of_phandle_iterator) { 0 };
+	if (prop) {
+		it->list = (const fdt32_t *)prop->value;
+		it->remaining = prop->length / sizeof(fdt32_t);
+	}
+}
+
+#define of_for_each_phandle(it, err, np, name, cells, count) \
+	for (assert((count) == -1), init_providers(it, np, name); \
+	     ((err) = next_provider(it, cells)) == 0;)
 
 /* PRODUCTION_CODE */
 static void set_property(struct device_node *n, const char *name, const void *v,
@@ -371,14 +429,6 @@ static uint64_t state_hash(void)
 	return h;
 }
 
-static bool available(struct device_node *n)
-{
-	const char *s;
-
-	return of_property_read_string(n, "status", &s) || !strcmp(s, "okay") ||
-	       !strcmp(s, "ok");
-}
-
 static unsigned int validate_policy(const char *name, unsigned int staged)
 {
 	unsigned int mismatches = 0, domains = 0, enabled = 0, owned = 0;
@@ -414,7 +464,7 @@ static unsigned int validate_policy(const char *name, unsigned int staged)
 		if (of_property_present(n, "apple,inherited-on") != want_inherited)
 			mismatches++;
 		domains++;
-		enabled += available(n);
+		enabled += of_device_is_available(n);
 		owned += of_property_present(n, "apple,firmware-owned");
 	}
 	CHECK(domains == 145);
@@ -445,13 +495,13 @@ static unsigned int run_case(const char *name, const char *live_path,
 #ifdef CORRECTED
 	if (native)
 		CHECK(staged == 0);
-	CHECK(available(by_path(
+	CHECK(of_device_is_available(by_path(
 		"/soc/power-management@380700000/power-controller@538")));
-	CHECK(available(by_path(
+	CHECK(of_device_is_available(by_path(
 		"/soc/power-management@380700000/power-controller@548")));
-	CHECK(available(by_path(
+	CHECK(of_device_is_available(by_path(
 		"/soc/power-management@380700000/power-controller@120")));
-	CHECK(available(by_path(
+	CHECK(of_device_is_available(by_path(
 		"/soc/power-management@388280000/power-controller@90")));
 #else
 	(void)native;
@@ -462,6 +512,60 @@ static unsigned int run_case(const char *name, const char *live_path,
 }
 
 #ifdef CORRECTED
+static void run_acio(const char *path, bool legacy, bool explicit_status)
+{
+	struct of_changeset cs = { 0 };
+	unsigned int changed = 0;
+	struct device_node *routers[2], *domains[2][4];
+	unsigned int n = 0;
+
+	/* Mutate a known complete tree even when a captured loader DTB was supplied. */
+	live.blob = read_file(path);
+	if (!explicit_status) {
+		const char *compat = "apple,t8132-pmgr-pwrstate";
+		int off = -1;
+
+		while ((off = fdt_node_offset_by_compatible(live.blob, off, compat)) >= 0)
+			CHECK(!fdt_nop_property(live.blob, off, "status"));
+	}
+	parse_node(0, NULL);
+
+	for_each_compatible_node_scoped(router, NULL, "apple,t8132-usb4-acio") {
+		struct of_phandle_iterator it;
+		unsigned int i = 0;
+		int err;
+
+		CHECK(n < ARRAY_SIZE(routers));
+		routers[n] = router;
+		of_for_each_phandle(&it, err, router, "power-domains", "#power-domain-cells", -1) {
+			CHECK(it.node && i < ARRAY_SIZE(domains[n]));
+			domains[n][i++] = it.node;
+		}
+		CHECK(i == ARRAY_SIZE(domains[n]));
+		n++;
+	}
+	CHECK(n == ARRAY_SIZE(routers));
+
+	/* One offline router, one missing PCIe link, one explicit disable. */
+	set_property(routers[0], "status", "disabled", sizeof("disabled"));
+	set_property(domains[0][0], "status", "okay", sizeof("okay"));
+	find_property(routers[1], "power-domains")->length -= sizeof(fdt32_t);
+	set_property(domains[1][1], "status", "disabled", sizeof("disabled"));
+	CHECK(t8132_pmgr_policy(&cs, &changed, legacy) == 0);
+	apply(&cs);
+	CHECK(of_device_is_available(domains[0][0]) == !legacy);
+	for (unsigned int i = 1; i < ARRAY_SIZE(domains[0]); i++)
+		CHECK(of_device_is_available(domains[0][i]) == (!legacy && explicit_status));
+	CHECK(of_device_is_available(domains[1][0]));
+	CHECK(!of_device_is_available(domains[1][1]));
+	CHECK(of_device_is_available(domains[1][2]));
+	CHECK(of_device_is_available(domains[1][3]) == (!legacy && explicit_status));
+	discard(&cs);
+	free_fixture();
+	printf("%s (%s status): disabled router, missing link and explicit disable passed\n",
+	       legacy ? "legacy" : "native", explicit_status ? "explicit" : "missing");
+}
+
 static void run_errors(const char *legacy)
 {
 	unsigned int total;
@@ -522,8 +626,8 @@ static void run_errors(const char *legacy)
 	set_property(unknown, "compatible", compat, sizeof(compat));
 	CHECK(t8132_pmgr_policy(&cs, &changed, true) == 0);
 	apply(&cs);
-	CHECK(!available(unknown));
-	CHECK(available(by_path(
+	CHECK(!of_device_is_available(unknown));
+	CHECK(of_device_is_available(by_path(
 		"/soc/power-management@380700000/power-controller@538")));
 	CHECK(t8132_fdt_node_offset(policy, NULL) == -FDT_ERR_BADPATH);
 	struct device_node orphan = { .full_name =
@@ -548,6 +652,9 @@ int main(int argc, char **argv)
 	failures += run_case("legacy", argv[2], false);
 	failures += run_case("native", argv[3], true);
 #ifdef CORRECTED
+	run_acio(argv[3], true, false);
+	run_acio(argv[3], false, false);
+	run_acio(argv[3], false, true);
 	run_errors(argv[2]);
 #endif
 	free(policy);
