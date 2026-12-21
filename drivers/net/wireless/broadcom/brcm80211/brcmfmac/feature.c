@@ -339,7 +339,6 @@ int brcmf_feat_attach(struct brcmf_pub *drvr)
 	struct brcmf_if *ifp = brcmf_get_ifp(drvr, 0);
 	struct brcmf_join_version_le join_ver = {};
 	struct brcmf_scan_version_le scan_ver = {};
-	struct brcmf_pno_param_v3_le pno_params = {};
 	struct brcmf_pno_macaddr_le pfn_mac = {};
 	struct brcmf_gscan_config gscan_cfg;
 	u32 wowl_cap = 0;
@@ -450,16 +449,10 @@ int brcmf_feat_attach(struct brcmf_pub *drvr)
 			 err);
 		return err;
 	}
-	/* See what version of PFN scan is supported*/
-	err = brcmf_fil_iovar_data_get(ifp, "pno_set", &pno_params,
-				       sizeof(pno_params));
-	if (!err) {
-		err = brcmf_pno_setup_for_version(
-			drvr, le16_to_cpu(pno_params.version));
-	} else {
-		/* Default to version 2, supported by all chips we support. */
-		err = brcmf_pno_setup_for_version(drvr, 2);
-	}
+	/* The firmware can't be asked for its PFN version. Start with 2;
+	 * brcmf_pno_config() moves to 3 if the firmware refuses it.
+	 */
+	err = brcmf_pno_setup_for_version(drvr, 2);
 	if (err) {
 		bphy_err(drvr, "Error setting up escan structure handler: %d\n",
 			 err);

@@ -4900,7 +4900,13 @@ static s32 brcmf_notify_sched_scan_results(struct brcmf_if *ifp,
 		goto free_req;
 
 out_err:
-	cfg80211_sched_scan_stopped(wiphy, 0);
+	/* cfg80211 frees the request without calling back: drop ours first */
+	scoped_guard(wiphy, wiphy) {
+		u64 reqid = brcmf_pno_find_reqid_by_bucket(cfg->pno, 0);
+
+		brcmf_pno_stop_sched_scan(ifp, reqid);
+		cfg80211_sched_scan_stopped_locked(wiphy, reqid);
+	}
 free_req:
 	kfree(request);
 	return err;

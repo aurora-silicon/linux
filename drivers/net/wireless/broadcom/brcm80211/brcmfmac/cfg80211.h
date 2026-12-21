@@ -536,14 +536,14 @@ struct brcmf_tlv {
 	u8 data[];
 };
 
-static inline enum nl80211_band fwil_band_to_nl80211(u16 band)
+static inline enum nl80211_band chspec_band_to_nl80211(u16 band)
 {
 	switch (band) {
-	case WLC_BAND_2G:
+	case WL_CHANSPEC_BAND_2G:
 		return NL80211_BAND_2GHZ;
-	case WLC_BAND_5G:
+	case WL_CHANSPEC_BAND_5G:
 		return NL80211_BAND_5GHZ;
-	case WLC_BAND_6G:
+	case WL_CHANSPEC_BAND_6G:
 		return NL80211_BAND_6GHZ;
 	default:
 		WARN_ON(1);
