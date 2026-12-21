@@ -18386,6 +18386,55 @@ static void dcp_hib_quiesce_ext(struct apple_dcp *dcp)
 		(con && READ_ONCE(con->connected)) ? "kept (DPMS off)" : "none");
 }
 
+/*
+ * A laptop's USB-C display processor on firmware 27 (dcp_hib_can_restart_ext27()),
+ * after dcp_hib_quiesce(): the restart's dcp_start() brings up new iBoot, DPTX
+ * controller and DPTX port endpoints, and the new firmware announces its port
+ * services on them. The old endpoints stop here, and the DPTX ports drop their
+ * old services: dptx_service_bind() refuses a port that still has one, which
+ * left every later Type-C connect on the dead session (timeouts, no display).
+ * The DCPAV endpoint, which dcp_start() also starts again, stops and drops its
+ * service too: dcpavserv_prepare() refuses a new one while the old is enabled.
+ * The Type-C work keeps running, as for the idle power-down: the new session
+ * reconnects a cable that is still plugged in when its port is announced
+ * (dptxport_init()).
+ */
+static void dcp_hib_quiesce_ext27(struct apple_dcp *dcp)
+{
+	struct platform_device *pdev = to_platform_device(dcp->dev);
+	struct apple_connector *con = READ_ONCE(dcp->connector);
+	int i;
+
+	if (con && READ_ONCE(con->connected) && READ_ONCE(con->dcp) == pdev &&
+	    !(dcp_is_typec_output(dcp) && READ_ONCE(dcp->typec_crtc_off)))
+		disconnected_hpd_event(con);
+
+	afk_quiesce(dcp->dptxep);
+	afk_quiesce(dcp->dptx_controller_ep);
+	afk_quiesce(dcp->ibootep);
+	if (dcp->dcpavservep) {
+		afk_quiesce(dcp->dcpavservep);
+		dpavservep_detach(dcp);
+	}
+
+	scoped_guard(mutex, &dcp->hpd_mutex) {
+		for (i = 0; i < ARRAY_SIZE(dcp->dptxport); i++) {
+			struct dptx_port *port = &dcp->dptxport[i];
+
+			/* Pairs with dptx_service_available(): no reader uses the old service. */
+			smp_store_release(&port->enabled, false);
+			WRITE_ONCE(port->connected, false);
+			WRITE_ONCE(port->closed, false);
+			WRITE_ONCE(port->tile_hint, false);
+			port->service = NULL;
+			reinit_completion(&port->enable_completion);
+			reinit_completion(&port->linkcfg_completion);
+		}
+		WRITE_ONCE(dcp->typec_poweron_hpd, false);
+	}
+	reinit_completion(&dcp->typec_iomfb_hpd_ready);
+}
+
 /* Commits that started before the locks were taken finish first. */
 static void dcp_hib_wait_commits(struct drm_crtc *crtc)
 {
@@ -19145,6 +19194,8 @@ static int dcp_hib_drop_session(struct apple_dcp *dcp, bool release_dma)
 			dcp->hib_ext_idle_pending = true;
 			atomic_inc(&dcp_hib_ext_idle);
 		}
+	} else if (dcp_hib_can_restart_ext27(dcp)) {
+		dcp_hib_quiesce_ext27(dcp);
 	}
 	if (release_dma)
 		dcp_hib_release_dma(dcp);
