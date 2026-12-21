@@ -34,7 +34,10 @@
 
 use kernel::{
     prelude::*,
-    sync::{atomic::Relaxed, Arc},
+    sync::{
+        atomic::{Acquire, Relaxed},
+        Arc,
+    },
 };
 
 use crate::stac_lifecycle::{Action, Event, Nonce, State, NONCE_LEN};
@@ -1153,8 +1156,16 @@ impl SepData {
                         *self.stac_present_uid.lock() = Some(id.0);
                     }
                     if self.sbio_ready.load(Relaxed) {
-                        let need_proof = !self.device_view_synced.load(Relaxed)
-                            && self.cold_restore_candidate.load(Relaxed);
+                        // Also with nothing to restore once activation has
+                        // finished (its authorization can bring Touch ID up
+                        // before this keyboard is ready), so the proof moves
+                        // the restore state off unknown without running
+                        // mid-activation before `cold_restore_candidate` is set.
+                        let need_proof = need_device_view_proof(
+                            self.device_view_synced.load(Relaxed),
+                            self.cold_restore_candidate.load(Relaxed),
+                            self.touchid_started.load(Acquire),
+                        );
                         let synced = if need_proof {
                             let proved = self.complete_device_view_proof();
                             if proved {
@@ -1247,6 +1258,21 @@ impl SepData {
             Err(_) => Query::NoReply,
         }
     }
+}
+
+/// Whether `Action::BiometricReady(id, true)` runs the one-shot device-view
+/// proof instead of `sync_device_view`.
+///
+/// During `activate_touchid()`, `sbio_ready` becomes true before the keybag
+/// is recovered and the Catacomb restore runs. Running the proof then would
+/// latch `device_view_synced` before `cold_restore_candidate` is decided.
+/// Wait until either a restore candidate exists or activation has finished.
+fn need_device_view_proof(
+    device_view_synced: bool,
+    cold_restore_candidate: bool,
+    touchid_started: bool,
+) -> bool {
+    !device_view_synced && (cold_restore_candidate || touchid_started)
 }
 
 fn reply_err_str(r: &Result<crate::stac::Reply>) -> &'static str {
@@ -1558,5 +1584,23 @@ mod tests {
         })));
         assert!(a.as_slice().all(|a| a == Action::NeedsPairing(ID)));
         assert!(!lc.ready());
+    }
+
+    #[test]
+    fn device_view_proof_waits_for_restore_candidate_or_activation() {
+        // Activation in progress, no restore candidate yet: no proof.
+        assert!(!need_device_view_proof(false, false, false));
+        // Cold restore candidate ready (pre-series behaviour): run proof.
+        assert!(need_device_view_proof(false, true, false));
+        // Activation finished with nothing to restore: run proof.
+        assert!(need_device_view_proof(false, false, true));
+        // Activation finished with a candidate: run proof.
+        assert!(need_device_view_proof(false, true, true));
+        // Already synced: never run proof again.
+        for candidate in [false, true] {
+            for started in [false, true] {
+                assert!(!need_device_view_proof(true, candidate, started));
+            }
+        }
     }
 }
