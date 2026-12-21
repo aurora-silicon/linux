@@ -1528,6 +1528,16 @@ pub(crate) const fn counter_to_ns(counter: u64, freq: u64) -> u64 {
     (counter / freq) * NSEC_PER_SEC + (counter % freq) * NSEC_PER_SEC / freq
 }
 
+pub(crate) const fn ns_to_counter(ns: u64, freq: u64) -> u64 {
+    const NSEC_PER_SEC: u64 = 1_000_000_000;
+    if freq == 0 {
+        return 0;
+    }
+    (ns / NSEC_PER_SEC)
+        .saturating_mul(freq)
+        .saturating_add((ns % NSEC_PER_SEC).saturating_mul(freq) / NSEC_PER_SEC)
+}
+
 #[inline]
 pub(crate) fn of_read_u32_array(dev: *mut bindings::device, prop: &CStr, out: &mut [u32]) -> i32 {
     // SAFETY: `dev` is valid or null; `out` slice provides valid writable buffer.

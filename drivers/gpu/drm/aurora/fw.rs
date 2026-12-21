@@ -90,6 +90,15 @@ unsafe fn rtkit_send_raw(rtk: *mut bindings::apple_rtkit, ep: u8, msg: u64) -> c
 /// # Safety
 /// `rtk` is a live `apple_rtkit` instance.
 #[inline(always)]
+unsafe fn rtkit_send_raw_atomic(
+    rtk: *mut bindings::apple_rtkit, ep: u8, msg: u64,
+) -> core::ffi::c_int {
+    // SAFETY: caller guarantees `rtk` is live.
+    unsafe { bindings::apple_rtkit_send_message(rtk, ep, msg, core::ptr::null_mut(), true) }
+}
+/// # Safety
+/// `rtk` is a live `apple_rtkit` instance.
+#[inline(always)]
 unsafe fn rtkit_send(rtk: *mut bindings::apple_rtkit, ep: u8, msg: u64) -> Result {
     // SAFETY: caller guarantees `rtk` is live.
     to_result(unsafe { rtkit_send_raw(rtk, ep, msg) })
@@ -124,8 +133,8 @@ pub(crate) const CL_WORK_BASE_GVA: u64 = 0x70_0010_0000;
 pub(crate) const CL_WORK_SLOTS: usize = 64;
 pub(crate) const CL_WORK_SLOT_STRIDE: usize = 0x4000;
 pub(crate) const CL_WORK_TOTAL_BYTES: usize = CL_WORK_SLOTS * CL_WORK_SLOT_STRIDE;
-/// Maximum ring entries a single Classic compute submit can append (1 optional barrier + 1 work).
-pub(crate) const CLASSIC_MAX_COMP_RING_ENTRIES: u32 = 2;
+/// Maximum ring entries a single Classic compute submit can append (up to 2 barriers + 1 work).
+pub(crate) const CLASSIC_MAX_COMP_RING_ENTRIES: u32 = 3;
 
 /* Classic render pipe: uncached WC status/TA-notifier page vs ASC-cached (0x443) graph. */
 pub(crate) const CL_R_GRAPH_BYTES: usize = 0x4000;
@@ -181,6 +190,56 @@ pub(crate) const fn classic_comp_ring_ready(
     }
 }
 
+/// Lifetime pin for a Classic compute pipe whose `fw_scratch` stamp VA and `event_id`
+/// are referenced by an in-flight cross-queue firmware barrier.
+pub(crate) struct ClassicPipePin {
+    pub(crate) pins: AtomicU32,
+    pub(crate) vm_id: AtomicU32,
+    pub(crate) event_id: u32,
+    pub(crate) user_stamp_va: u64,
+    pub(crate) rgen: AtomicU64,
+}
+
+impl ClassicPipePin {
+    pub(crate) fn new(event_id: u32, user_stamp_va: u64) -> Result<Arc<Self>> {
+        Ok(Arc::new(
+            Self {
+                pins: AtomicU32::new(0),
+                vm_id: AtomicU32::new(0),
+                event_id,
+                user_stamp_va,
+                rgen: AtomicU64::new(0),
+            },
+            GFP_KERNEL,
+        )?)
+    }
+
+    #[inline]
+    pub(crate) fn pin_count(&self) -> u32 {
+        self.pins.load(Ordering::Acquire)
+    }
+}
+
+pub(crate) struct ClassicPipePinGuard(pub(crate) Arc<ClassicPipePin>);
+
+impl ClassicPipePinGuard {
+    #[inline]
+    pub(crate) fn user_stamp_va(&self) -> u64 {
+        self.0.user_stamp_va
+    }
+
+    #[inline]
+    pub(crate) fn event_id(&self) -> u32 {
+        self.0.event_id
+    }
+}
+
+impl Drop for ClassicPipePinGuard {
+    fn drop(&mut self) {
+        self.0.pins.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub(crate) struct ClassicCompPipe {
     pub(crate) qid: u32,
     pub(crate) event_id: u32,
@@ -196,6 +255,8 @@ pub(crate) struct ClassicCompPipe {
     pub(crate) slot_head: [u32; CL_WORK_SLOTS],
     pub(crate) slot_used: u64,
     pub(crate) registered: bool,
+    pub(crate) pin: Arc<ClassicPipePin>,
+    pub(crate) comp_template: KVBox<crate::template::ClassicComputeTemplate>,
 }
 
 impl ClassicCompPipe {
@@ -203,6 +264,7 @@ impl ClassicCompPipe {
     pub(crate) fn clear_slots(&mut self) {
         self.slot_used = 0;
         self.slot_head = [0; CL_WORK_SLOTS];
+        self.comp_template.invalidate_all();
     }
 
     #[inline]
@@ -245,6 +307,7 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) idle_since: Option<Instant<Monotonic>>,
     pub(crate) scs_mode: bool,
     pub(crate) scs_bound: ScsBinding,
+    pub(crate) render_template: KVBox<crate::template::ClassicRenderTemplate>,
 }
 
 pub(crate) const CLASSIC_RENDER_MAX_PAIRS: usize = 20;
@@ -1061,6 +1124,7 @@ struct ClassicWaiter {
     prio: u8,
     seq: u64,
     kind: ClassicWaitKind,
+    ewma_us: u32,
     gate: Option<Fence>,
     since: u64,
     since_turn: u64,
@@ -1090,21 +1154,45 @@ pub(crate) const fn classic_share_contended(contended_ns: Option<u64>, now: u64)
     }
 }
 
-/// Keep one successor queued to cover the CPU wakeup after a compute retires.
-/// Once a peer is owed a turn, drain both flights before admitting more work.
-pub(crate) const CLASSIC_SHARE_COMPUTE_DEPTH: usize = 2;
+/// Contended in-flight compute budget (us): while another VM recently contended for the engine,
+/// keep total estimated in-flight compute per VM within ~4 ms (under half a 120 Hz frame) so a
+/// compositor returning from a pause never waits behind stacked 10-40 ms dispatches (#5417),
+/// while ~0.7-1.3 ms compute dispatches keep pipelining across depths.
+pub(crate) const CLASSIC_CONTENDED_BUDGET_US: u32 = 4_000;
 
+/// Whether a Classic compute claim of `vm_id` must wait behind its own in-flight compute so
+/// waiting peer VMs (e.g. a compositor) can enter promptly (#5417):
+/// - Always caps to 1 in-flight when another VM currently has a live waiter (`peer_waiting`).
+/// - Under recent contention (`contended`), caps long compute (`is_long`) or dispatches with
+///   `ewma_us >= CLASSIC_CONTENDED_BUDGET_US` to 1 in-flight, unknown history (`ewma_us == 0`)
+///   to 2 in-flight, and shorter light compute to `CLASSIC_CONTENDED_BUDGET_US / ewma_us`
+///   (clamped to `1..=64`).
 pub(crate) const fn classic_compute_share_capped(
     contended: bool,
     peer_waiting: bool,
-    own_active: usize,
-    own_publishing: usize,
+    is_long: bool,
+    ewma_us: u32,
+    own_flights: usize,
 ) -> bool {
+    if own_flights == 0 {
+        return false;
+    }
+    if peer_waiting {
+        return true;
+    }
     if !contended {
         return false;
     }
-    let limit = if peer_waiting { 1 } else { CLASSIC_SHARE_COMPUTE_DEPTH };
-    own_active.saturating_add(own_publishing) >= limit
+    if is_long || ewma_us >= CLASSIC_CONTENDED_BUDGET_US {
+        return true;
+    }
+    let cap = if ewma_us == 0 {
+        2usize
+    } else {
+        let n = (CLASSIC_CONTENDED_BUDGET_US / ewma_us) as usize;
+        if n < 1 { 1 } else if n > 64 { 64 } else { n }
+    };
+    own_flights >= cap
 }
 
 pub(crate) const fn classic_waiter_live(waits: Option<bool>, since: u64, now: u64) -> bool {
@@ -1433,10 +1521,23 @@ impl ClassicEngineTrack {
         fallback: Option<Fence>,
         now: u64,
     ) -> Option<Fence> {
+        self.register_waiter_ewma(turn, vm_id, kind, 0, fallback, now)
+    }
+
+    pub(crate) fn register_waiter_ewma(
+        &mut self,
+        turn: ClassicTurn,
+        vm_id: u32,
+        kind: ClassicWaitKind,
+        ewma_us: u32,
+        fallback: Option<Fence>,
+        now: u64,
+    ) -> Option<Fence> {
         if let Some(w) = self.waiting.iter_mut().find(|w| w.queue == turn.queue) {
             w.vm_id = vm_id;
             w.prio = turn.prio;
             w.kind = kind;
+            w.ewma_us = ewma_us;
             w.since = now;
             if w.gate
                 .as_ref()
@@ -1459,6 +1560,7 @@ impl ClassicEngineTrack {
             prio: turn.prio,
             seq,
             kind,
+            ewma_us,
             gate: Some(gate.clone()),
             since: now,
             since_turn: self.pub_turn,
@@ -1484,11 +1586,22 @@ impl ClassicEngineTrack {
         own
     }
 
-    // A queue parked on a directed gate is itself waiting for a turn. Keep the
-    // drain rule for handoff between queues. Other VMs have already been excluded.
-    fn compute_waiter_blocked(&self, now: u64) -> bool {
+    fn compute_waiter_blocked(
+        &self,
+        vm_id: u32,
+        peer_waiting: bool,
+        is_long: bool,
+        ewma_us: u32,
+        now: u64,
+    ) -> bool {
+        let own_active = self.active_comps.iter().filter(|(id, _)| *id == vm_id).count();
+        let own_pub = self.pub_comps.iter().filter(|&&id| id == vm_id).count();
         classic_compute_share_capped(
-            self.is_contended(now), true, self.active_comps.len(), self.pub_comps.len(),
+            self.is_contended(now),
+            peer_waiting,
+            is_long,
+            ewma_us,
+            own_active.saturating_add(own_pub),
         )
     }
 
@@ -1524,7 +1637,12 @@ impl ClassicEngineTrack {
                 {
                     return true;
                 }
-                if self.compute_waiter_blocked(now) {
+                let contended_blocker = self.waiting.iter().any(|o| {
+                    o.vm_id != w.vm_id
+                        || (o.queue != w.queue
+                            && matches!(o.kind, ClassicWaitKind::LongCompute { .. }))
+                });
+                if self.compute_waiter_blocked(w.vm_id, contended_blocker, false, w.ewma_us, now) {
                     return true;
                 }
                 if rt {
@@ -1542,7 +1660,14 @@ impl ClassicEngineTrack {
                 {
                     return true;
                 }
-                if self.compute_waiter_blocked(now) {
+                let peer_waiting = self.waiting.iter().any(|o| o.vm_id != w.vm_id);
+                if self.compute_waiter_blocked(
+                    w.vm_id,
+                    peer_waiting,
+                    true,
+                    CLASSIC_CONTENDED_BUDGET_US,
+                    now,
+                ) {
                     return true;
                 }
                 if self.long_compute_gap_ns != 0
@@ -1726,13 +1851,18 @@ impl ClassicEngineTrack {
     /// A publishing claim counts against the budget even before it has a fence.
     /// Wait for the first free slot to refill the pipeline, or drain for a peer.
     pub(crate) fn compute_share_blocker(
-        &self, vm_id: u32, peer_waiting: bool, now: u64,
+        &self,
+        vm_id: u32,
+        peer_waiting: bool,
+        is_long: bool,
+        ewma_us: u32,
+        now: u64,
     ) -> Option<Option<Fence>> {
         let contended = self.is_contended(now);
-        if !contended {
+        if !contended && !peer_waiting {
             return None;
         }
-        let mut own_active = 0;
+        let mut own_active = 0usize;
         let mut oldest_own_comp = None;
         let mut newest_own_comp = None;
         for (id, f) in &self.active_comps {
@@ -1743,7 +1873,8 @@ impl ClassicEngineTrack {
             }
         }
         let own_pub = self.pub_comps.iter().filter(|&&id| id == vm_id).count();
-        if !classic_compute_share_capped(contended, peer_waiting, own_active, own_pub) {
+        let own_flights = own_active.saturating_add(own_pub);
+        if !classic_compute_share_capped(contended, peer_waiting, is_long, ewma_us, own_flights) {
             return None;
         }
         let wait_fence = if peer_waiting { newest_own_comp } else { oldest_own_comp };
@@ -1900,6 +2031,32 @@ impl ClassicEngineTrack {
         if mesh { remove_vm(&mut self.pub_mesh, vm_id); }
     }
 
+    pub(crate) fn note_compute_locked(
+        &mut self,
+        sep_long: bool,
+        vm_id: u32,
+        fence: Fence,
+        rt: bool,
+        slot: &Arc<StampSlot>,
+        now_mono: u64,
+    ) {
+        self.sep_long = sep_long;
+        sweep_signaled(&mut self.active_comps);
+        self.prune_comp_timing(now_mono);
+        if rt {
+            sweep_signaled(&mut self.active_rt);
+            let _ = self.active_rt.push_within_capacity((vm_id, fence.clone()));
+        }
+        self.pub_turn = self.pub_turn.wrapping_add(1);
+        let _ = self.comp_timing.push_within_capacity(ClassicCompTiming {
+            vm_id,
+            fence: fence.clone(),
+            slot: slot.clone(),
+            published_ns: now_mono,
+        });
+        let _ = self.active_comps.push_within_capacity((vm_id, fence));
+    }
+
     pub(crate) fn note_render(&mut self, vm_id: u32, fence: &Fence, mesh: bool, initbm: bool) {
         self.pub_turn = self.pub_turn.wrapping_add(1);
         note_newest(&mut self.active_renders, vm_id, fence);
@@ -1951,6 +2108,14 @@ pub(crate) struct ScsBinding {
 
 impl ScsBinding {
     pub(crate) const NONE: Self = Self { bound: None, replaced: None };
+
+    pub(crate) fn bound_ptr(&self) -> u64 {
+        self.bound.as_ref().map_or(0, |b| Arc::as_ptr(b) as usize as u64)
+    }
+
+    pub(crate) fn has_replaced(&self) -> bool {
+        self.replaced.is_some()
+    }
 
     pub(crate) fn bind(
         &mut self, page: &Arc<crate::vm::ClassicScsFw>, fence: &Fence,
@@ -2007,20 +2172,83 @@ pub(crate) struct ClassicSubmitGuard<'a> {
     mesh: bool,
     rt: bool,
     long_compute: bool,
+    released: bool,
 }
 
-impl Drop for ClassicSubmitGuard<'_> {
-    fn drop(&mut self) {
+impl ClassicSubmitGuard<'_> {
+    fn release_locked(&self, tr: &mut ClassicEngineTrack) {
+        if self.is_compute {
+            remove_vm(&mut tr.pub_comps, self.vm_id);
+            if self.rt { remove_vm(&mut tr.pub_rt, self.vm_id); }
+            if self.long_compute { remove_vm(&mut tr.pub_long_comps, self.vm_id); }
+        } else {
+            tr.release_render(self.vm_id, self.mesh);
+        }
+    }
+
+    fn wake_locked(
+        &self,
+        tr: &mut ClassicEngineTrack,
+        wakes: &mut [Option<Fence>; CLASSIC_WAKE_BATCH],
+    ) -> (usize, Option<u64>) {
+        if tr.waiting.is_empty() {
+            return (0, None);
+        }
+        let res = tr.take_next_wakes(shim::timer_ns(), wakes);
+        self.fw.sync_classic_waiter_count(tr);
+        res
+    }
+
+    pub(crate) fn finish_compute(mut self, fence: Fence, slot: &Arc<StampSlot>) {
+        debug_assert!(self.is_compute);
+        self.released = true;
+        let now_mono = crate::fence::now_ns();
         let mut wakes: [Option<Fence>; CLASSIC_WAKE_BATCH] =
             [const { None }; CLASSIC_WAKE_BATCH];
         let (wake_n, grace_delay) = {
             let mut tr = self.fw.classic_engine_track.lock();
-            if self.is_compute {
-                remove_vm(&mut tr.pub_comps, self.vm_id);
-                if self.rt { remove_vm(&mut tr.pub_rt, self.vm_id); }
-                if self.long_compute { remove_vm(&mut tr.pub_long_comps, self.vm_id); }
-            } else { tr.release_render(self.vm_id, self.mesh); }
-            tr.take_next_wakes(shim::timer_ns(), &mut wakes)
+            tr.note_compute_locked(
+                !self.fw.spec.render_beside_long_compute,
+                self.vm_id,
+                fence,
+                self.rt,
+                slot,
+                now_mono,
+            );
+            self.release_locked(&mut tr);
+            self.wake_locked(&mut tr, &mut wakes)
+        };
+        for f in wakes[..wake_n].iter().flatten() { f.signal(); }
+        self.fw.arm_classic_waiter_grace(grace_delay);
+    }
+
+    pub(crate) fn finish_render(mut self, fence: Fence, initbm: bool) {
+        debug_assert!(!self.is_compute);
+        self.released = true;
+        let mut wakes: [Option<Fence>; CLASSIC_WAKE_BATCH] =
+            [const { None }; CLASSIC_WAKE_BATCH];
+        let (wake_n, grace_delay) = {
+            let mut tr = self.fw.classic_engine_track.lock();
+            tr.note_render(self.vm_id, &fence, self.mesh, initbm);
+            self.release_locked(&mut tr);
+            self.wake_locked(&mut tr, &mut wakes)
+        };
+        for f in wakes[..wake_n].iter().flatten() { f.signal(); }
+        self.fw.arm_classic_waiter_grace(grace_delay);
+    }
+}
+
+impl Drop for ClassicSubmitGuard<'_> {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let mut wakes: [Option<Fence>; CLASSIC_WAKE_BATCH] =
+            [const { None }; CLASSIC_WAKE_BATCH];
+        let (wake_n, grace_delay) = {
+            let mut tr = self.fw.classic_engine_track.lock();
+            self.release_locked(&mut tr);
+            self.wake_locked(&mut tr, &mut wakes)
         };
         for f in wakes[..wake_n].iter().flatten() { f.signal(); }
         self.fw.arm_classic_waiter_grace(grace_delay);
@@ -2082,6 +2310,8 @@ struct ClassicCooling {
     zone_backstop: power::ZoneBackstop,
     last_cooling_ns: Option<u64>,
     cached_cooling_level: u32,
+    cached_cap_level: u32,
+    cached_cap_max: u32,
 }
 
 // SAFETY: `cooling` is only accessed under `Firmware::classic_cooling` and cleared before teardown.
@@ -3062,6 +3292,16 @@ fw_work_cb! {
     };
 }
 
+unsafe extern "C" fn classic_coalesce_timer_cb(ctx: *mut c_void) -> u64 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` is a live `Firmware` pointer until `hrtimer_disable`/`hrtimer_destroy`.
+    let fw = unsafe { &*(ctx as *const Firmware) };
+    fw.flush_classic_tx_coalesced_ctx(true);
+    0
+}
+
 unsafe extern "C" fn tier3_recheck_timer_cb(ctx: *mut c_void) -> u64 {
     if ctx.is_null() {
         return 0;
@@ -3856,10 +4096,163 @@ impl Default for ClassicRenderTxMarks {
     }
 }
 
+pub(crate) const CLASSIC_COALESCE_WINDOW_US: u64 = 28;
+pub(crate) const CLASSIC_COALESCE_MAX_CMDS: u32 = 16;
+pub(crate) const CLASSIC_COALESCE_MAX_ENTRIES: u32 = 240;
+
+#[inline]
+pub(crate) const fn classic_ioctl_coalesce_eligible(
+    in_flight: usize,
+    is_first: bool,
+    init_buffer: bool,
+    rt: bool,
+    has_prior_barrier: bool,
+    has_cross_wait: bool,
+    drained: bool,
+    waiter_count: u32,
+) -> bool {
+    in_flight >= 2
+        && !is_first
+        && !init_buffer
+        && !rt
+        && !has_prior_barrier
+        && !has_cross_wait
+        && !drained
+        && waiter_count == 0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingClassicTx {
+    Compute {
+        ch: usize,
+        qinfo_va: u64,
+        head: u16,
+        event_id: u8,
+        entries: u32,
+        cmds: u32,
+    },
+    Render {
+        fs_ch: usize,
+        ta_ch: usize,
+        fs_qinfo_va: u64,
+        fs_head: u16,
+        fs_event_id: u8,
+        ta_qinfo_va: u64,
+        ta_head: u16,
+        ta_event_id: u8,
+        ta_entries: u32,
+        fs_entries: u32,
+        pair_id: u32,
+        seq: u64,
+        fs_dirty: bool,
+        ta_dirty: bool,
+        cmds: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClassicTxCoalesceOutcome {
+    Enqueued(u32),
+    EnqueuedPair(u32, u32),
+    Deferred,
+}
+
+pub(crate) struct ClassicTxCoalescer {
+    pub(crate) pending: Option<PendingClassicTx>,
+}
+
+impl ClassicTxCoalescer {
+    pub(crate) const fn new() -> Self {
+        Self { pending: None }
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) const fn matches_event(&self, ev: u32) -> bool {
+        match self.pending {
+            Some(PendingClassicTx::Compute { event_id, .. }) => event_id as u32 == ev,
+            Some(PendingClassicTx::Render { fs_event_id, ta_event_id, .. }) => {
+                fs_event_id as u32 == ev || ta_event_id as u32 == ev
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) const fn should_drain_ahead(&self, ev: u32, left: usize) -> bool {
+        match self.pending {
+            Some(PendingClassicTx::Compute { event_id, cmds, .. }) => {
+                event_id as u32 == ev && left <= (cmds as usize).saturating_add(1)
+            }
+            Some(PendingClassicTx::Render { fs_event_id, ta_event_id, cmds, .. }) => {
+                (fs_event_id as u32 == ev || ta_event_id as u32 == ev)
+                    && left <= (cmds as usize).saturating_add(1)
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) const fn can_merge_compute(
+        &self, ch: usize, qinfo_va: u64, event_id: u8, entries: u32,
+    ) -> bool {
+        matches!(
+            self.pending,
+            Some(PendingClassicTx::Compute {
+                ch: pch, qinfo_va: pq, event_id: pev, entries: pe, cmds, ..
+            }) if pch == ch && pq == qinfo_va && pev == event_id
+                && cmds < CLASSIC_COALESCE_MAX_CMDS
+                && pe.saturating_add(entries) <= CLASSIC_COALESCE_MAX_ENTRIES
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) const fn can_merge_render(
+        &self,
+        fs_ch: usize,
+        ta_ch: usize,
+        fs_qinfo_va: u64,
+        ta_qinfo_va: u64,
+        fs_event_id: u8,
+        ta_event_id: u8,
+        pair_id: u32,
+        ta_entries: u32,
+        fs_entries: u32,
+    ) -> bool {
+        matches!(
+            self.pending,
+            Some(PendingClassicTx::Render {
+                fs_ch: pfc, ta_ch: ptc, fs_qinfo_va: pfq, ta_qinfo_va: ptq,
+                fs_event_id: pfe, ta_event_id: pte, pair_id: pp,
+                ta_entries: ptae, fs_entries: pfse, cmds, ..
+            }) if pfc == fs_ch && ptc == ta_ch && pfq == fs_qinfo_va && ptq == ta_qinfo_va
+                && pfe == fs_event_id && pte == ta_event_id && pp == pair_id
+                && cmds < CLASSIC_COALESCE_MAX_CMDS
+                && ptae.saturating_add(ta_entries) <= CLASSIC_COALESCE_MAX_ENTRIES
+                && pfse.saturating_add(fs_entries) <= CLASSIC_COALESCE_MAX_ENTRIES
+        )
+    }
+
+    pub(crate) fn discard_unreserve(&mut self, reserved: &mut [u32; 12]) {
+        if let Some(p) = self.pending.take() {
+            Self::unreserve_item(p, reserved);
+        }
+    }
+
+    fn unreserve_item(p: PendingClassicTx, reserved: &mut [u32; 12]) {
+        match p {
+            PendingClassicTx::Compute { ch, .. } => {
+                reserved[ch] = reserved[ch].saturating_sub(1);
+            }
+            PendingClassicTx::Render { fs_ch, ta_ch, .. } => {
+                reserved[fs_ch] = reserved[fs_ch].saturating_sub(1);
+                reserved[ta_ch] = reserved[ta_ch].saturating_sub(1);
+            }
+        }
+    }
+}
+
 struct ClassicTxState {
     prod: [u32; 12],
     reserved: [u32; 12],
-    devctl_prod: u32,
+    coalesce: ClassicTxCoalescer,
     render_tx: ClassicRenderTxMarks,
 }
 
@@ -3869,7 +4262,7 @@ fn alloc_classic_tx() -> Result<KBox<ClassicTxState>> {
         init!(ClassicTxState {
             prod: [0; 12],
             reserved: [0; 12],
-            devctl_prod: 1,
+            coalesce: ClassicTxCoalescer::new(),
             render_tx <- init!(ClassicRenderTxMarks {
                 enqueued <- pin_init::init_array_from_fn(|_| [(0u64, 0u64); CLASSIC_RENDER_MAX_PAIRS]),
             }),
@@ -4728,6 +5121,8 @@ pub(crate) struct Firmware {
     tier3: SpinLockIrq<Option<Arc<crate::v27_2_rt::Tier3Runtime>>>,
     tier3_event_work: AtomicU64,
     tier3_recheck_timer: AtomicU64,
+    classic_coalesce_timer: AtomicU64,
+    classic_coalesce_err: AtomicI32,
     tier3_recheck_step: AtomicU8,
     progress_watchdog: AtomicU64,
     wedged_work: AtomicU64,
@@ -4772,8 +5167,12 @@ pub(crate) struct Firmware {
     classic_boot_graph: Mutex<Option<FwObj>>,
     #[pin]
     classic_base_bound: Mutex<ScsBinding>,
+    classic_base_bound_ptr: AtomicU64,
+    classic_base_has_replaced: AtomicBool,
     #[pin]
     classic_comp_pipes: Mutex<KBox<[Option<KBox<ClassicCompPipe>>; CLASSIC_COMP_MAX_PIPES]>>,
+    #[pin]
+    classic_producers: SpinLockIrq<KBox<[Option<Arc<ClassicPipePin>>; MAX_QIDS as usize]>>,
     #[pin]
     classic_render_pipes: Mutex<KBox<ClassicRenderPipePool>>,
     #[pin]
@@ -4784,6 +5183,7 @@ pub(crate) struct Firmware {
     classic_quarantine_waiting: QuarantineWaiting,
     #[pin]
     classic_engine_track: SpinLockIrq<KBox<ClassicEngineTrack>>,
+    classic_waiter_count: AtomicU32,
     #[pin]
     classic_scs_bound: Mutex<KBox<[ScsBinding; crate::vm::CLASSIC_SCS_UNITS]>>,
     progress: shim::Progress,
@@ -4833,7 +5233,9 @@ pub(crate) struct Firmware {
     #[pin]
     sksm_tvb_queue: SpinLockIrq<KBox<TvbGrowQueue>>,
     #[pin]
-    classic_tx: Mutex<KBox<ClassicTxState>>,
+    classic_tx: SpinLockIrq<KBox<ClassicTxState>>,
+    #[pin]
+    classic_devctl_prod: Mutex<u32>,
     classic_draws: AtomicU64,
     classic_computes: AtomicU64,
     classic_initbm_live: Arc<AtomicU32>,
@@ -4950,6 +5352,36 @@ fn new_owned_init_data(profile: &'static AbiProfile) -> Result<KBox<OwnedInitDat
 /// Both G17P firmware protocols use the fabric bridge on shutdown.
 pub(crate) const fn shutdown_writes_g17_gating(spec: &ChipSpec) -> bool {
     !spec.is_classic_or_tier3() && spec.has_flag(CHIP_F_FABRIC_BRIDGE)
+}
+
+#[inline]
+pub(crate) fn pin_classic_producer_in(
+    table: &[Option<Arc<ClassicPipePin>>],
+    event_id: u32,
+    vm_id: u32,
+    rgen: u64,
+) -> Option<ClassicPipePinGuard> {
+    let idx = event_id as usize;
+    if vm_id == 0 || idx >= table.len() {
+        return None;
+    }
+    let pin = table[idx].as_ref()?;
+    if pin.event_id != event_id
+        || pin.vm_id.load(Ordering::Acquire) != vm_id
+        || pin.rgen.load(Ordering::Acquire) != rgen
+    {
+        return None;
+    }
+    pin.pins.fetch_add(1, Ordering::AcqRel);
+    Some(ClassicPipePinGuard(Arc::clone(pin)))
+}
+
+#[inline]
+pub(crate) fn clear_classic_producer_vm(
+    _table: &[Option<Arc<ClassicPipePin>>],
+    pin: &ClassicPipePin,
+) {
+    pin.vm_id.store(0, Ordering::Release);
 }
 
 impl Firmware {
@@ -5176,6 +5608,8 @@ impl Firmware {
             KBox::init(pin_init::init_array_from_fn(|_| AtomicU64::new(0)), GFP_KERNEL)?;
         let classic_comp_pipes_init =
             KBox::init(pin_init::init_array_from_fn(|_| None), GFP_KERNEL)?;
+        let classic_producers_init =
+            KBox::init(pin_init::init_array_from_fn(|_| None), GFP_KERNEL)?;
         let classic_render_pipes_init = KBox::init(
             init!(ClassicRenderPipePool {
                 in_use: 0,
@@ -5376,6 +5810,8 @@ impl Firmware {
                     zone_backstop: power::ZoneBackstop::new(),
                     last_cooling_ns: None,
                     cached_cooling_level: 0,
+                    cached_cap_level: 0,
+                    cached_cap_max: 0,
                 }),
                 classic_power_work: AtomicU64::new(0), classic_scrub_work: AtomicU64::new(0),
                 classic_waiter_work: AtomicU64::new(0),
@@ -5383,6 +5819,8 @@ impl Firmware {
                 power_epoch: Instant::now(), classic_recovery_active: AtomicBool::new(false),
                 tier3 <- new_spinlock_irq!(None), tier3_event_work: AtomicU64::new(0),
                 tier3_recheck_timer: AtomicU64::new(0),
+                classic_coalesce_timer: AtomicU64::new(0),
+                classic_coalesce_err: AtomicI32::new(0),
                 tier3_recheck_step: AtomicU8::new(0),
                 kick_in_flight: AtomicU32::new(0), classic_last_fault_info: AtomicU64::new(0),
                 classic_last_fault_addr: AtomicU64::new(0),
@@ -5407,12 +5845,16 @@ impl Firmware {
                 init_store <- new_mutex!(None),
                 classic_boot_graph <- new_mutex!(None),
                 classic_base_bound <- new_mutex!(ScsBinding::NONE),
+                classic_base_bound_ptr: AtomicU64::new(0),
+                classic_base_has_replaced: AtomicBool::new(false),
                 classic_comp_pipes <- new_mutex!(classic_comp_pipes_init),
+                classic_producers <- new_spinlock_irq!(classic_producers_init),
                 classic_render_pipes <- new_mutex!(classic_render_pipes_init),
                 quarantined_classic_comp <- new_mutex!(quarantined_classic_comp_init),
                 quarantined_classic_render <- new_mutex!(quarantined_classic_render_init),
                 classic_quarantine_waiting: QuarantineWaiting::new(),
                 classic_engine_track <- new_spinlock_irq!(classic_engine_track_init),
+                classic_waiter_count: AtomicU32::new(0),
                 classic_scs_bound <- new_mutex!(classic_scs_bound_init),
                 progress,
                 mesh_admission <- new_mutex!(Admission::new()),
@@ -5439,7 +5881,8 @@ impl Firmware {
                     render_pool_start, render_pool_end,
                 )),
                 sksm_tvb_queue <- new_spinlock_irq!(sksm_tvb_queue_init),
-                classic_tx <- new_mutex!(classic_tx_init),
+                classic_tx <- new_spinlock_irq!(classic_tx_init),
+                classic_devctl_prod <- new_mutex!(1u32),
                 classic_draws: AtomicU64::new(0), classic_computes: AtomicU64::new(0),
                 classic_initbm_live,
                 sksm_tx <- new_mutex!(sksm_tx_init),
@@ -5498,6 +5941,10 @@ impl Firmware {
             add_work(&fw.classic_reclaim_work, classic_reclaim_work_cb)?;
             add_dwork(&fw.classic_scrub_work, classic_scrub_work_cb)?;
             add_dwork(&fw.classic_waiter_work, classic_waiter_work_cb)?;
+            put_ptr(
+                &fw.classic_coalesce_timer,
+                shim::hrtimer_alloc(classic_coalesce_timer_cb, ctx).cast(),
+            )?;
             fw.boot_classic(topo, opp, &fw._asc)?;
         } else {
             let rtw = shim::rt_worker_alloc();
@@ -6335,9 +6782,9 @@ impl Firmware {
     ) -> Result {
         if devctl_ring.is_null() || ctrl_state.is_null() { return Ok(()); }
         let target = {
-            let mut tx = self.classic_tx.lock();
-            let slot = (tx.devctl_prod & 0xff) as usize;
-            let next = tx.devctl_prod.wrapping_add(1);
+            let mut devctl_prod = self.classic_devctl_prod.lock();
+            let slot = (*devctl_prod & 0xff) as usize;
+            let next = devctl_prod.wrapping_add(1);
             // SAFETY: `slot < 256` inside 256-slot devctl ring.
             unsafe {
                 let rec = devctl_ring.add(slot);
@@ -6348,7 +6795,7 @@ impl Firmware {
             }
             // Nothing is posted without the generation: the record stays behind the producer.
             self.classic_set_generation(next)?;
-            tx.devctl_prod = next;
+            *devctl_prod = next;
             // SAFETY: `ctrl_state` is the live devctl ring state.
             unsafe {
                 core::ptr::write_volatile(&raw mut (*ctrl_state).producer, next.to_le());
@@ -7937,17 +8384,18 @@ impl Firmware {
     fn retire_qid_hardirq(&self, ev: u32, gpu_ts: u64) -> u32 {
         if ev >= MAX_QIDS { return 0; }
         let slots = self.slots.lock();
-        let retired = slots[ev as usize].as_ref().map_or(0, |ent| {
+        let (retired, slot_in_flight) = slots[ev as usize].as_ref().map_or((0, usize::MAX), |ent| {
             let hw_stamp = Self::completion_stamp(ent);
             let now_ns = crate::fence::now_ns();
             let asid = ent.asid;
             let retired = ent.slot.retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
                     self.feed.note(asid, start, end, now_ns);
                 });
-            if ent.slot.in_flight() == 0 {
+            let left = ent.slot.in_flight();
+            if left == 0 {
                 self.clear_slot_if_idle(ev, &ent.slot);
             }
-            retired
+            (retired, left)
         });
         let drained = (self.spec.is_classic_or_tier3() || retired != 0)
             && !self.any_active_in_flight_locked(&slots);
@@ -7955,6 +8403,7 @@ impl Firmware {
             retired != 0 && is_sksm_render_qid(ev) && self.maybe_queue_idle_fl_locked(&slots);
         drop(slots);
         if self.spec.is_classic() && retired != 0 {
+            self.flush_classic_tx_if_event(ev, slot_in_flight);
             self.classic_wake_next_waiter();
         }
         if drained {
@@ -8048,8 +8497,10 @@ impl Firmware {
         let (has_cooling, cooling_level, cooling_due_ns, idle_poll_ns) = if c.cooling.is_null() {
             (false, 0u32, None, None)
         } else {
-            if power::read_due(c.last_cooling_ns, cooling_now) || (publishing && !was_busy) {
-                let s = shim::cooling_sample(c.cooling, cooling_now, !was_busy && !publishing);
+            // Keep synchronous cooling_sample() off the hot submit path: rely on the periodic
+            // delayed worker while preserving fail-closed cached_cooling_level clamping.
+            if !publishing && (power::read_due(c.last_cooling_ns, cooling_now) || !was_busy) {
+                let s = shim::cooling_sample(c.cooling, cooling_now, !was_busy);
                 let level = if shim::cooling_has_pmp(c.cooling) {
                     power::effective_pmp_cooling_level(s.governor, s.power, s.backstop)
                 } else {
@@ -8081,16 +8532,24 @@ impl Firmware {
                 poll_ns,
             )
         };
-        let (cap_level, cap_max) = {
+        let (cap_level, cap_max) = if publishing {
+            (c.cached_cap_level, c.cached_cap_max)
+        } else {
             let guard = {
                 let slot = self.clpc_ctx.lock();
                 slot.as_ref().cloned()
             };
-            match guard {
+            let caps = match guard {
                 Some(clpc) => shim::clpc_power_cap_level(clpc.raw().cast_const()),
                 None => (0, 0),
-            }
+            };
+            c.cached_cap_level = caps.0;
+            c.cached_cap_max = caps.1;
+            caps
         };
+        let cooling_due_ns = cooling_due_ns.or_else(|| {
+            (self.clpc_raw.load(Ordering::Relaxed) != 0).then_some(power::SAMPLE_NS)
+        });
         let (next, steady, clpc_action) = {
             let mut p = self.classic_power.lock();
             if !p.ready { return; }
@@ -8144,7 +8603,7 @@ impl Firmware {
         self.apply_classic_clpc_busy(clpc_action);
         if let Some(ns) = next {
             let delay_ms = ns.div_ceil(1_000_000).min(u64::from(u32::MAX)) as u32;
-            if has_cooling {
+            if has_cooling && !publishing {
                 shim::delayed_work_mod(self.classic_power_work(), delay_ms);
             } else {
                 shim::delayed_work_arm(self.classic_power_work(), delay_ms);
@@ -8454,25 +8913,17 @@ impl Firmware {
         self.enqueue_classic_work_ordered(room, qinfo_va, head, event_slot, new_queue, None)
     }
 
-    pub(crate) fn enqueue_classic_work_ordered(
-        &self, room: &mut RingRoom<'_>, qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
-        render_order: Option<(u32, u64)>,
-    ) -> Result<u32> {
-        let ring_hdr: usize = if self.spec.has_classic_ring_header_tx() { 8 } else { 0 };
-        let Some(_rtk) = self.acquire_rtk_pri() else { return Err(ENODEV); };
-        let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
-        if priv_cpu.is_null() { return Err(ENODEV); }
-        self.classic_power_service(true);
-        let mut tx = self.classic_tx.lock();
-        let ch = room.take(&mut tx.reserved);
-        if let Some((pair_id, seq)) = render_order {
-            if !tx.render_tx.admit(ch, pair_id as usize, qinfo_va, seq, new_queue) {
-                return Ok(ch as u32);
-            }
-        }
-        let st_off = 0x400 + ch * 0x40;
+    /// Write a Classic 24-byte TX SubmitRecord without advancing the producer index.
+    ///
+    /// # Safety
+    /// Caller guarantees `priv_cpu` covers `CLASSIC_PRIV_CLUSTER_SIZE`, `ch < 3`, and
+    /// `prod < 256`.
+    #[inline]
+    unsafe fn write_classic_tx_rec(
+        priv_cpu: *mut u8, ring_hdr: usize, ch: usize, prod: u32,
+        qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
+    ) {
         let rg_off = 0x31000 + ch * 0x2000;
-        let prod = tx.prod[ch] & 0xff;
         let rec_off = rg_off + ring_hdr + (prod as usize) * 0x18;
         // SAFETY: offsets are inside `priv_cluster` (`CLASSIC_PRIV_CLUSTER_SIZE` bytes).
         unsafe {
@@ -8485,20 +8936,497 @@ impl Firmware {
             slice[0x14..0x16].copy_from_slice(&head.to_le_bytes());
             slice[0x16] = event_slot;
             slice[0x17] = u8::from(new_queue);
-            shim::dsb_sy();
-            let next_prod = (prod + 1) & 0xff;
-            tx.prod[ch] = next_prod;
-            if ring_hdr != 0 {
-                let wp = priv_cpu.add(rg_off).cast::<u32>();
-                core::ptr::write_volatile(wp, next_prod.to_le());
-            } else {
-                let wp = priv_cpu.add(st_off + 0x20).cast::<u32>();
-                core::ptr::write_volatile(wp, next_prod.to_le());
-            }
-            shim::dsb_sy();
         }
-        drop(tx);
-        Ok(ch as u32)
+    }
+
+    /// Advance a Classic TX ring producer index.
+    ///
+    /// # Safety
+    /// Caller guarantees `priv_cpu` covers `CLASSIC_PRIV_CLUSTER_SIZE` and `ch < 3`.
+    #[inline]
+    unsafe fn write_classic_tx_prod(
+        priv_cpu: *mut u8, ring_hdr: usize, ch: usize, next_prod: u32,
+    ) {
+        let st_off = 0x400 + ch * 0x40;
+        let rg_off = 0x31000 + ch * 0x2000;
+        // SAFETY: offsets are inside `priv_cluster` (`CLASSIC_PRIV_CLUSTER_SIZE` bytes).
+        unsafe {
+            let wp = if ring_hdr != 0 {
+                priv_cpu.add(rg_off).cast::<u32>()
+            } else {
+                priv_cpu.add(st_off + 0x20).cast::<u32>()
+            };
+            core::ptr::write_volatile(wp, next_prod.to_le());
+        }
+    }
+
+    /// Write and publish any pending coalesced Classic TX record under `classic_tx` lock.
+    /// Returns the bitmask of channels whose doorbells must be rung after dropping `tx`.
+    fn flush_pending_tx_locked(&self, tx: &mut ClassicTxState, priv_cpu: *mut u8, ring_hdr: usize) -> u32 {
+        let Some(pending) = tx.coalesce.pending.take() else {
+            return 0;
+        };
+        ClassicTxCoalescer::unreserve_item(pending, &mut tx.reserved);
+        if priv_cpu.is_null() || !self.is_healthy() {
+            return 0;
+        }
+        match pending {
+            PendingClassicTx::Compute { ch, qinfo_va, head, event_id, .. } => {
+                let prod = tx.prod[ch] & 0xff;
+                let next_prod = (prod + 1) & 0xff;
+                // SAFETY: offsets are inside `priv_cluster` (`CLASSIC_PRIV_CLUSTER_SIZE` bytes).
+                unsafe {
+                    Self::write_classic_tx_rec(
+                        priv_cpu, ring_hdr, ch, prod, qinfo_va, head, event_id, false,
+                    );
+                    shim::dsb_sy();
+                    tx.prod[ch] = next_prod;
+                    Self::write_classic_tx_prod(priv_cpu, ring_hdr, ch, next_prod);
+                    shim::dsb_sy();
+                }
+                1u32 << ch
+            }
+            PendingClassicTx::Render {
+                fs_ch, ta_ch, fs_qinfo_va, fs_head, fs_event_id,
+                ta_qinfo_va, ta_head, ta_event_id, fs_dirty, ta_dirty, ..
+            } => {
+                if !fs_dirty && !ta_dirty {
+                    return 0;
+                }
+                let fs_prod = tx.prod[fs_ch] & 0xff;
+                let ta_prod = tx.prod[ta_ch] & 0xff;
+                let mut mask = 0u32;
+                // SAFETY: offsets are inside `priv_cluster` (`CLASSIC_PRIV_CLUSTER_SIZE` bytes).
+                unsafe {
+                    if fs_dirty {
+                        Self::write_classic_tx_rec(
+                            priv_cpu, ring_hdr, fs_ch, fs_prod, fs_qinfo_va, fs_head, fs_event_id,
+                            false,
+                        );
+                    }
+                    if ta_dirty {
+                        Self::write_classic_tx_rec(
+                            priv_cpu, ring_hdr, ta_ch, ta_prod, ta_qinfo_va, ta_head, ta_event_id,
+                            false,
+                        );
+                    }
+                    shim::dsb_sy();
+                    if fs_dirty {
+                        let next_fs = (fs_prod + 1) & 0xff;
+                        tx.prod[fs_ch] = next_fs;
+                        Self::write_classic_tx_prod(priv_cpu, ring_hdr, fs_ch, next_fs);
+                        mask |= 1u32 << fs_ch;
+                    }
+                    if fs_dirty && ta_dirty {
+                        shim::dsb_st();
+                    }
+                    if ta_dirty {
+                        let next_ta = (ta_prod + 1) & 0xff;
+                        tx.prod[ta_ch] = next_ta;
+                        Self::write_classic_tx_prod(priv_cpu, ring_hdr, ta_ch, next_ta);
+                        mask |= 1u32 << ta_ch;
+                    }
+                    shim::dsb_sy();
+                }
+                mask
+            }
+        }
+    }
+
+    fn discard_classic_tx_coalesced(&self) {
+        let mut tx = self.classic_tx.lock();
+        let tx = &mut **tx;
+        tx.coalesce.discard_unreserve(&mut tx.reserved);
+    }
+
+    fn ring_classic_tx_mask_atomic(&self, mask: u32, atomic_ctx: bool) -> Result {
+        if mask == 0 {
+            return Ok(());
+        }
+        let Some(rtk) = self.acquire_rtk_pri() else {
+            return Err(ENODEV);
+        };
+        // Ring FS (1) before TA (0) so FS barriers are armed before TA starts, then Compute (2).
+        for ch in [1u32, 0u32, 2u32] {
+            if (mask & (1u32 << ch)) != 0 {
+                let db_msg = CLASSIC_DOORBELL_PREFIX | u64::from(ch);
+                if let Err(e) = self.send_traced_doorbell_atomic(rtk.ptr, db_msg, ch, 0) {
+                    if atomic_ctx {
+                        let _ = self.classic_coalesce_err.compare_exchange(
+                            0, e.to_errno(), Ordering::AcqRel, Ordering::Acquire,
+                        );
+                        queue_work(&self.wedged_work);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn take_classic_coalesce_err(&self) -> Result {
+        let err = self.classic_coalesce_err.swap(0, Ordering::AcqRel);
+        if err != 0 { Err(Error::from_errno(err)) } else { Ok(()) }
+    }
+
+    fn flush_classic_tx_coalesced_ctx(&self, atomic_ctx: bool) {
+        let ring_hdr: usize = if self.spec.has_classic_ring_header_tx() { 8 } else { 0 };
+        let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
+        let mask = {
+            let mut tx = self.classic_tx.lock();
+            self.flush_pending_tx_locked(&mut tx, priv_cpu, ring_hdr)
+        };
+        let res = self.ring_classic_tx_mask_atomic(mask, atomic_ctx);
+        if !atomic_ctx && res.is_err() && self.is_healthy() {
+            self.published_or_lost(res, "coalesced classic doorbell refused");
+        }
+    }
+
+    pub(crate) fn flush_classic_tx_coalesced(&self) {
+        self.flush_classic_tx_coalesced_ctx(false);
+    }
+
+    fn flush_classic_tx_if_event(&self, ev: u32, left: usize) {
+        let ring_hdr: usize = if self.spec.has_classic_ring_header_tx() { 8 } else { 0 };
+        let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
+        let mask = {
+            let mut tx = self.classic_tx.lock();
+            if !tx.coalesce.should_drain_ahead(ev, left) {
+                return;
+            }
+            self.flush_pending_tx_locked(&mut tx, priv_cpu, ring_hdr)
+        };
+        let _ = self.ring_classic_tx_mask_atomic(mask, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn enqueue_classic_compute_coalesce(
+        &self, room: &mut RingRoom<'_>, qinfo_va: u64, head: u16, event_slot: u8, entries: u32,
+    ) -> Result<ClassicTxCoalesceOutcome> {
+        self.take_classic_coalesce_err()?;
+        let ring_hdr: usize = if self.spec.has_classic_ring_header_tx() { 8 } else { 0 };
+        let timer = load_ptr::<shim::HrtimerCtx>(&self.classic_coalesce_timer);
+        if timer.is_null() {
+            return self.enqueue_classic_work_ordered(room, qinfo_va, head, event_slot, false, None)
+                .map(ClassicTxCoalesceOutcome::Enqueued);
+        }
+        let Some(_rtk) = self.acquire_rtk_pri() else { return Err(ENODEV); };
+        let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
+        if priv_cpu.is_null() { return Err(ENODEV); }
+        self.classic_power_service(true);
+        let mut flush_mask = 0u32;
+        let mut need_arm = false;
+        let outcome = {
+            let mut tx = self.classic_tx.lock();
+            let ch = room.take(&mut tx.reserved);
+            if tx.coalesce.can_merge_compute(ch, qinfo_va, event_slot, entries) {
+                if let Some(PendingClassicTx::Compute {
+                    head: ph, entries: pe, cmds, ..
+                }) = tx.coalesce.pending.as_mut()
+                {
+                    *ph = head;
+                    *pe = pe.saturating_add(entries);
+                    *cmds += 1;
+                    if *cmds >= CLASSIC_COALESCE_MAX_CMDS
+                        || self.classic_waiter_count.load(Ordering::Acquire) != 0
+                    {
+                        flush_mask = self.flush_pending_tx_locked(&mut tx, priv_cpu, ring_hdr);
+                        ClassicTxCoalesceOutcome::Enqueued(ch as u32)
+                    } else {
+                        ClassicTxCoalesceOutcome::Deferred
+                    }
+                } else {
+                    ClassicTxCoalesceOutcome::Enqueued(ch as u32)
+                }
+            } else {
+                flush_mask = self.flush_pending_tx_locked(&mut tx, priv_cpu, ring_hdr);
+                if self.is_healthy()
+                    && self.classic_waiter_count.load(Ordering::Acquire) == 0
+                    && entries <= CLASSIC_COALESCE_MAX_ENTRIES
+                {
+                    tx.reserved[ch] = tx.reserved[ch].saturating_add(1);
+                    tx.coalesce.pending = Some(PendingClassicTx::Compute {
+                        ch, qinfo_va, head, event_id: event_slot, entries, cmds: 1,
+                    });
+                    core::sync::atomic::fence(Ordering::SeqCst);
+                    if self.classic_waiter_count.load(Ordering::Acquire) != 0 {
+                        flush_mask |= self.flush_pending_tx_locked(&mut tx, priv_cpu, ring_hdr);
+                        ClassicTxCoalesceOutcome::Enqueued(ch as u32)
+                    } else {
+                        need_arm = true;
+                        ClassicTxCoalesceOutcome::Deferred
+                    }
+                } else {
+                    let prod = tx.prod[ch] & 0xff;
+                    let next_prod = (prod + 1) & 0xff;
+                    // SAFETY: offsets are inside `priv_cluster` (`CLASSIC_PRIV_CLUSTER_SIZE`).
+                    unsafe {
+                        Self::write_classic_tx_rec(
+                            priv_cpu, ring_hdr, ch, prod, qinfo_va, head, event_slot, false,
+                        );
+                        shim::dsb_sy();
+                        tx.prod[ch] = next_prod;
+                        Self::write_classic_tx_prod(priv_cpu, ring_hdr, ch, next_prod);
+                        shim::dsb_sy();
+                    }
+                    ClassicTxCoalesceOutcome::Enqueued(ch as u32)
+                }
+            }
+        };
+        if flush_mask != 0 {
+            let clear_bit = match outcome {
+                ClassicTxCoalesceOutcome::Enqueued(ch) => 1u32 << ch,
+                _ => 0,
+            };
+            self.ring_classic_tx_mask_atomic(flush_mask & !clear_bit, false)?;
+        }
+        if need_arm && !shim::hrtimer_arm(timer, CLASSIC_COALESCE_WINDOW_US * 1_000) {
+            self.flush_classic_tx_coalesced();
+        }
+        Ok(outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn enqueue_classic_render_coalesce(
+        &self, fs_room: &mut RingRoom<'_>, ta_room: &mut RingRoom<'_>,
+        fs_qinfo_va: u64, fs_head: u16, fs_event_slot: u8,
+        ta_qinfo_va: u64, ta_head: u16, ta_event_slot: u8,
+        pair_id: u32, seq: u64, ta_entries: u32, fs_entries: u32,
+    ) -> Result<ClassicTxCoalesceOutcome> {
+        self.take_classic_coalesce_err()?;
+        let ring_hdr: usize = if self.spec.has_classic_ring_header_tx() { 8 } else { 0 };
+        let timer = load_ptr::<shim::HrtimerCtx>(&self.classic_coalesce_timer);
+        if timer.is_null() {
+            return self.enqueue_classic_render_pair(
+                fs_room, ta_room, fs_qinfo_va, fs_head, fs_event_slot,
+                ta_qinfo_va, ta_head, ta_event_slot, false, pair_id, seq,
+            ).map(|(f, t)| ClassicTxCoalesceOutcome::EnqueuedPair(f, t));
+        }
+        let Some(_rtk) = self.acquire_rtk_pri() else { return Err(ENODEV); };
+        let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
+        if priv_cpu.is_null() { return Err(ENODEV); }
+        self.classic_power_service(true);
+        let mut flush_mask = 0u32;
+        let mut need_arm = false;
+        let outcome = {
+            let mut tx = self.classic_tx.lock();
+            let fs_ch = fs_room.take(&mut tx.reserved);
+            let ta_ch = ta_room.take(&mut tx.reserved);
+            let fs_ok = tx.render_tx.admit(fs_ch, pair_id as usize, fs_qinfo_va, seq, false);
+            let ta_ok = tx.render_tx.admit(ta_ch, pair_id as usize, ta_qinfo_va, seq, false);
+            if !fs_ok && !ta_ok {
+                flush_mask = self.flush_pending_tx_locked(&mut tx, priv_cpu, ring_hdr);
+                ClassicTxCoalesceOutcome::EnqueuedPair(fs_ch as u32, ta_ch as u32)
+            } else if tx.coalesce.can_merge_render(
+                fs_ch, ta_ch, fs_qinfo_va, ta_qinfo_va, fs_event_slot, ta_event_slot,
+                pair_id, ta_entries, fs_entries,
+            ) {
+                if let Some(PendingClassicTx::Render {
+                    fs_head: pfh, ta_head: pth, seq: pseq,
+                    ta_entries: ptae, fs_entries: pfse,
+                    fs_dirty, ta_dirty, cmds, ..
+                }) = tx.coalesce.pending.as_mut()
+                {
+                    *pfh = fs_head;
+                    *pth = ta_head;
+                    *pseq = seq;
+                    *ptae = ptae.saturating_add(ta_entries);
+                    *pfse = pfse.saturating_add(fs_entries);
+                    *fs_dirty |= fs_ok;
+                    *ta_dirty |= ta_ok;
+                    *cmds += 1;
+                    if *cmds >= CLASSIC_COALESCE_MAX_CMDS
+                        || self.classic_waiter_count.load(Ordering::Acquire) != 0
+                    {
+                        flush_mask = self.flush_pending_tx_locked(&mut tx, priv_cpu, ring_hdr);
+                        ClassicTxCoalesceOutcome::EnqueuedPair(fs_ch as u32, ta_ch as u32)
+                    } else {
+                        ClassicTxCoalesceOutcome::Deferred
+                    }
+                } else {
+                    ClassicTxCoalesceOutcome::EnqueuedPair(fs_ch as u32, ta_ch as u32)
+                }
+            } else {
+                flush_mask = self.flush_pending_tx_locked(&mut tx, priv_cpu, ring_hdr);
+                if self.is_healthy()
+                    && self.classic_waiter_count.load(Ordering::Acquire) == 0
+                    && ta_entries <= CLASSIC_COALESCE_MAX_ENTRIES
+                    && fs_entries <= CLASSIC_COALESCE_MAX_ENTRIES
+                {
+                    tx.reserved[fs_ch] = tx.reserved[fs_ch].saturating_add(1);
+                    tx.reserved[ta_ch] = tx.reserved[ta_ch].saturating_add(1);
+                    tx.coalesce.pending = Some(PendingClassicTx::Render {
+                        fs_ch, ta_ch, fs_qinfo_va, fs_head, fs_event_id: fs_event_slot,
+                        ta_qinfo_va, ta_head, ta_event_id: ta_event_slot,
+                        ta_entries, fs_entries, pair_id, seq,
+                        fs_dirty: fs_ok, ta_dirty: ta_ok, cmds: 1,
+                    });
+                    core::sync::atomic::fence(Ordering::SeqCst);
+                    if self.classic_waiter_count.load(Ordering::Acquire) != 0 {
+                        flush_mask |= self.flush_pending_tx_locked(&mut tx, priv_cpu, ring_hdr);
+                        ClassicTxCoalesceOutcome::EnqueuedPair(fs_ch as u32, ta_ch as u32)
+                    } else {
+                        need_arm = true;
+                        ClassicTxCoalesceOutcome::Deferred
+                    }
+                } else {
+                    let fs_prod = tx.prod[fs_ch] & 0xff;
+                    let ta_prod = tx.prod[ta_ch] & 0xff;
+                    // SAFETY: offsets are inside `priv_cluster` (`CLASSIC_PRIV_CLUSTER_SIZE`).
+                    unsafe {
+                        if fs_ok {
+                            Self::write_classic_tx_rec(
+                                priv_cpu, ring_hdr, fs_ch, fs_prod, fs_qinfo_va, fs_head,
+                                fs_event_slot, false,
+                            );
+                        }
+                        if ta_ok {
+                            Self::write_classic_tx_rec(
+                                priv_cpu, ring_hdr, ta_ch, ta_prod, ta_qinfo_va, ta_head,
+                                ta_event_slot, false,
+                            );
+                        }
+                        shim::dsb_sy();
+                        if fs_ok {
+                            let next_fs = (fs_prod + 1) & 0xff;
+                            tx.prod[fs_ch] = next_fs;
+                            Self::write_classic_tx_prod(priv_cpu, ring_hdr, fs_ch, next_fs);
+                        }
+                        if fs_ok && ta_ok {
+                            shim::dsb_st();
+                        }
+                        if ta_ok {
+                            let next_ta = (ta_prod + 1) & 0xff;
+                            tx.prod[ta_ch] = next_ta;
+                            Self::write_classic_tx_prod(priv_cpu, ring_hdr, ta_ch, next_ta);
+                        }
+                        shim::dsb_sy();
+                    }
+                    ClassicTxCoalesceOutcome::EnqueuedPair(fs_ch as u32, ta_ch as u32)
+                }
+            }
+        };
+        if flush_mask != 0 {
+            let clear_mask = match outcome {
+                ClassicTxCoalesceOutcome::EnqueuedPair(f, t) => (1u32 << f) | (1u32 << t),
+                _ => 0,
+            };
+            self.ring_classic_tx_mask_atomic(flush_mask & !clear_mask, false)?;
+        }
+        if need_arm && !shim::hrtimer_arm(timer, CLASSIC_COALESCE_WINDOW_US * 1_000) {
+            self.flush_classic_tx_coalesced();
+        }
+        Ok(outcome)
+    }
+
+    pub(crate) fn enqueue_classic_work_ordered(
+        &self, room: &mut RingRoom<'_>, qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
+        render_order: Option<(u32, u64)>,
+    ) -> Result<u32> {
+        self.take_classic_coalesce_err()?;
+        let ring_hdr: usize = if self.spec.has_classic_ring_header_tx() { 8 } else { 0 };
+        let Some(_rtk) = self.acquire_rtk_pri() else { return Err(ENODEV); };
+        let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
+        if priv_cpu.is_null() { return Err(ENODEV); }
+        self.classic_power_service(true);
+        let (ch, flush_mask) = {
+            let mut tx = self.classic_tx.lock();
+            let flush_mask = self.flush_pending_tx_locked(&mut tx, priv_cpu, ring_hdr);
+            let ch = room.take(&mut tx.reserved);
+            if let Some((pair_id, seq)) = render_order {
+                if !tx.render_tx.admit(ch, pair_id as usize, qinfo_va, seq, new_queue) {
+                    drop(tx);
+                    self.ring_classic_tx_mask_atomic(flush_mask, false)?;
+                    return Ok(ch as u32);
+                }
+            }
+            let prod = tx.prod[ch] & 0xff;
+            let next_prod = (prod + 1) & 0xff;
+            // SAFETY: offsets are inside `priv_cluster` (`CLASSIC_PRIV_CLUSTER_SIZE` bytes).
+            unsafe {
+                Self::write_classic_tx_rec(
+                    priv_cpu, ring_hdr, ch, prod, qinfo_va, head, event_slot, new_queue,
+                );
+                // Full-system barrier orders prior QSTATE writes and the TX SubmitRecord before prod.
+                shim::dsb_sy();
+                tx.prod[ch] = next_prod;
+                Self::write_classic_tx_prod(priv_cpu, ring_hdr, ch, next_prod);
+                shim::dsb_sy();
+            }
+            (ch as u32, flush_mask)
+        };
+        let extra = flush_mask & !(1u32 << ch);
+        self.ring_classic_tx_mask_atomic(extra, false)?;
+        Ok(ch)
+    }
+
+    /// Enqueue a Classic render FS+TA pair under one RTKit guard, one power-service check, and
+    /// one `classic_tx` lock while preserving strict FS-before-TA ordering and monotonic TX
+    /// SubmitRecords.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn enqueue_classic_render_pair(
+        &self, fs_room: &mut RingRoom<'_>, ta_room: &mut RingRoom<'_>,
+        fs_qinfo_va: u64, fs_head: u16, fs_event_slot: u8,
+        ta_qinfo_va: u64, ta_head: u16, ta_event_slot: u8,
+        new_queue: bool, pair_id: u32, seq: u64,
+    ) -> Result<(u32, u32)> {
+        self.take_classic_coalesce_err()?;
+        let ring_hdr: usize = if self.spec.has_classic_ring_header_tx() { 8 } else { 0 };
+        let Some(_rtk) = self.acquire_rtk_pri() else { return Err(ENODEV); };
+        let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
+        if priv_cpu.is_null() { return Err(ENODEV); }
+        self.classic_power_service(true);
+        let (fs_ch, ta_ch, flush_mask) = {
+            let mut tx = self.classic_tx.lock();
+            let flush_mask = self.flush_pending_tx_locked(&mut tx, priv_cpu, ring_hdr);
+            let fs_ch = fs_room.take(&mut tx.reserved);
+            let ta_ch = ta_room.take(&mut tx.reserved);
+            let fs_ok = tx.render_tx.admit(fs_ch, pair_id as usize, fs_qinfo_va, seq, new_queue);
+            let ta_ok = tx.render_tx.admit(ta_ch, pair_id as usize, ta_qinfo_va, seq, new_queue);
+            if !fs_ok && !ta_ok {
+                drop(tx);
+                self.ring_classic_tx_mask_atomic(flush_mask, false)?;
+                return Ok((fs_ch as u32, ta_ch as u32));
+            }
+            let fs_prod = tx.prod[fs_ch] & 0xff;
+            let ta_prod = tx.prod[ta_ch] & 0xff;
+            // SAFETY: offsets are inside `priv_cluster` (`CLASSIC_PRIV_CLUSTER_SIZE` bytes).
+            unsafe {
+                if fs_ok {
+                    Self::write_classic_tx_rec(
+                        priv_cpu, ring_hdr, fs_ch, fs_prod, fs_qinfo_va, fs_head, fs_event_slot,
+                        new_queue,
+                    );
+                }
+                if ta_ok {
+                    Self::write_classic_tx_rec(
+                        priv_cpu, ring_hdr, ta_ch, ta_prod, ta_qinfo_va, ta_head, ta_event_slot,
+                        new_queue,
+                    );
+                }
+                // Full-system barrier orders prior QSTATE stores and both SubmitRecords before prod.
+                shim::dsb_sy();
+                if fs_ok {
+                    let next_fs = (fs_prod + 1) & 0xff;
+                    tx.prod[fs_ch] = next_fs;
+                    Self::write_classic_tx_prod(priv_cpu, ring_hdr, fs_ch, next_fs);
+                }
+                if fs_ok && ta_ok {
+                    // Pure WC store-to-store ordering keeps FS visible strictly before TA.
+                    shim::dsb_st();
+                }
+                if ta_ok {
+                    let next_ta = (ta_prod + 1) & 0xff;
+                    tx.prod[ta_ch] = next_ta;
+                    Self::write_classic_tx_prod(priv_cpu, ring_hdr, ta_ch, next_ta);
+                }
+                shim::dsb_sy();
+            }
+            (fs_ch as u32, ta_ch as u32, flush_mask)
+        };
+        let extra = flush_mask & !((1u32 << fs_ch) | (1u32 << ta_ch));
+        self.ring_classic_tx_mask_atomic(extra, false)?;
+        Ok((fs_ch, ta_ch))
     }
 
     pub(crate) fn ring_classic_doorbell(&self, ch: u32) -> Result {
@@ -8520,6 +9448,16 @@ impl Firmware {
         shim::trace_doorbell(0, dm, prio, 0);
         // SAFETY: `rtk` is kept live by caller's `RtkGuard`.
         let rc = unsafe { rtkit_send_raw(rtk, regs::EP_DOORBELL, msg) };
+        shim::trace_doorbell(1, dm, prio, rc);
+        to_result(rc)
+    }
+
+    fn send_traced_doorbell_atomic(
+        &self, rtk: *mut bindings::apple_rtkit, msg: u64, dm: u32, prio: u8,
+    ) -> Result {
+        shim::trace_doorbell(0, dm, prio, 0);
+        // SAFETY: `rtk` is kept live by caller's `RtkGuard`.
+        let rc = unsafe { rtkit_send_raw_atomic(rtk, regs::EP_DOORBELL, msg) };
         shim::trace_doorbell(1, dm, prio, rc);
         to_result(rc)
     }
@@ -9784,6 +10722,7 @@ impl Firmware {
         }
     }
 
+    #[inline(never)]
     pub(crate) fn admit_mesh(
         &self, vm_id: u32, exclusive: bool, ticket: &mut Option<Ticket>, wait_ms: u32,
         from_kick: bool,
@@ -9832,14 +10771,33 @@ impl Firmware {
         }
     }
 
+    #[inline]
+    pub(crate) fn classic_waiter_count(&self) -> u32 {
+        self.classic_waiter_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn sync_classic_waiter_count(&self, tr: &ClassicEngineTrack) {
+        let n = tr.waiting.iter().filter(|w| w.gate.is_some()).count() as u32;
+        if self.classic_waiter_count.load(Ordering::Relaxed) != n {
+            self.classic_waiter_count.store(n, Ordering::SeqCst);
+        }
+    }
+
     fn classic_wake_next_waiter(&self) {
         if !self.spec.is_classic() { return; }
+        // Pair with the SeqCst fence after waiter registration in classic_begin_* so an
+        // empty fast-path skip can never miss a sleeping waiter after retiring a stamp.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if self.classic_waiter_count.load(Ordering::Acquire) == 0 { return; }
         let mut wakes: [Option<Fence>; CLASSIC_WAKE_BATCH] =
             [const { None }; CLASSIC_WAKE_BATCH];
-        let (wake_n, grace_delay) = self
-            .classic_engine_track
-            .lock()
-            .take_next_wakes(shim::timer_ns(), &mut wakes);
+        let (wake_n, grace_delay) = {
+            let mut tr = self.classic_engine_track.lock();
+            let res = tr.take_next_wakes(shim::timer_ns(), &mut wakes);
+            self.sync_classic_waiter_count(&tr);
+            res
+        };
         for f in wakes[..wake_n].iter().flatten() { f.signal(); }
         self.arm_classic_waiter_grace(grace_delay);
     }
@@ -9849,7 +10807,12 @@ impl Firmware {
         loop {
             let mut batch: [Option<Fence>; CLASSIC_WAKE_BATCH] =
                 [const { None }; CLASSIC_WAKE_BATCH];
-            let n = self.classic_engine_track.lock().drain_all_gates(&mut batch);
+            let n = {
+                let mut tr = self.classic_engine_track.lock();
+                let n = tr.drain_all_gates(&mut batch);
+                self.sync_classic_waiter_count(&tr);
+                n
+            };
             for f in batch[..n].iter().flatten() {
                 f.signal();
             }
@@ -9857,6 +10820,7 @@ impl Firmware {
         }
     }
 
+    #[inline(never)]
     pub(crate) fn classic_begin_compute(
         &self, vm_id: u32, pipe: u64, turn: ClassicTurn, rt: bool, ewma_us: u32,
     ) -> Result<ClassicClaim<'_>> {
@@ -9881,9 +10845,9 @@ impl Firmware {
             tr.prune_waiters(now);
             tr.prune_comp_timing(now_mono);
             let parked = if let Some(f) = tr.initbm_blocker() {
-                Some(tr.register_waiter(turn, vm_id, kind, Some(f), now))
+                Some(tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, Some(f), now))
             } else if tr.drain_holder(turn.queue, now) {
-                Some(tr.register_waiter(turn, vm_id, kind, None, now))
+                Some(tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, None, now))
             } else {
                 let mut to_wait: Option<Fence> = None;
                 other_vms_fences(&mut tr.active_comps, vm_id, &mut to_wait);
@@ -9893,19 +10857,29 @@ impl Firmware {
                 }
                 if let Some(f) = to_wait {
                     tr.note_contention(now);
-                    Some(tr.register_waiter(turn, vm_id, kind, Some(f), now))
+                    Some(tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, Some(f), now))
                 } else if tr.pub_comps.iter().any(|&id| id != vm_id)
                     || tr.pub_renders.iter().any(|&id| id != vm_id)
                     || (is_long && tr.pub_renders.contains(&vm_id))
                 {
                     tr.note_contention(now);
-                    Some(tr.register_waiter(turn, vm_id, kind, None, now))
+                    Some(tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, None, now))
                 } else {
                     None
                 }
             };
             if let Some(gate) = parked {
-                grace_delay = tr.next_grace_delay_ns(now);
+                self.sync_classic_waiter_count(&tr);
+                core::sync::atomic::fence(Ordering::SeqCst);
+                tr.sweep_active();
+                if tr.waiting.iter().any(|w| w.gate.is_some() && !tr.waiter_blocked(w, now)) {
+                    let (n, delay) = tr.take_next_wakes(now, &mut wakes);
+                    wake_n = n;
+                    grace_delay = delay;
+                    self.sync_classic_waiter_count(&tr);
+                } else {
+                    grace_delay = tr.next_grace_delay_ns(now);
+                }
                 Ok(ClassicBegin::Blocked(gate))
             } else if is_long
                 && now_mono < tr.long_compute_gap_ns
@@ -9914,6 +10888,7 @@ impl Firmware {
                 })
             {
                 let (own, n, delay) = tr.forget_waiter_batch(turn.queue, now, &mut wakes);
+                self.sync_classic_waiter_count(&tr);
                 own_gate = own;
                 wake_n = n;
                 grace_delay = delay;
@@ -9921,7 +10896,8 @@ impl Firmware {
             } else {
                 let peer_waiting = tr.compute_yields_to_waiter(turn, vm_id, is_long, now);
                 let limit = if rt { 1 } else { usize::from(self.spec.vm_compute_pipes) };
-                let blocker = tr.compute_share_blocker(vm_id, peer_waiting, now)
+                let blocker = tr
+                    .compute_share_blocker(vm_id, peer_waiting, is_long, ewma_us, now)
                     .or_else(|| tr.compute_local_blocker(vm_id, pipe, rt, limit, now));
                 if let Some(wait_fence) = blocker {
                     // Keep a different queue's place in the same-VM rotation. A stream
@@ -9932,21 +10908,28 @@ impl Firmware {
                             shim::fence_context_seqno(f.raw()).0 != pipe
                         })
                     {
-                        let gate = tr.register_waiter(turn, vm_id, kind, wait_fence, now);
+                        let gate = tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, wait_fence, now);
+                        self.sync_classic_waiter_count(&tr);
+                        core::sync::atomic::fence(Ordering::SeqCst);
                         let (n, delay) = tr.take_next_wakes(now, &mut wakes);
+                        self.sync_classic_waiter_count(&tr);
                         wake_n = n;
                         grace_delay = delay;
                         Ok(ClassicBegin::Blocked(gate))
                     } else {
                         let (own, n, delay) = tr.forget_waiter_batch(turn.queue, now, &mut wakes);
+                        self.sync_classic_waiter_count(&tr);
                         own_gate = own;
                         wake_n = n;
                         grace_delay = delay;
                         Ok(ClassicBegin::Blocked(wait_fence))
                     }
                 } else if tr.outranked(turn, vm_id) || peer_waiting {
-                    let gate = tr.register_waiter(turn, vm_id, kind, None, now);
+                    let gate = tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, None, now);
+                    self.sync_classic_waiter_count(&tr);
+                    core::sync::atomic::fence(Ordering::SeqCst);
                     let (n, delay) = tr.take_next_wakes(now, &mut wakes);
+                    self.sync_classic_waiter_count(&tr);
                     wake_n = n;
                     grace_delay = delay;
                     Ok(ClassicBegin::Blocked(gate))
@@ -9959,17 +10942,27 @@ impl Firmware {
                         wake_n = n;
                         grace_delay = delay;
                     }
+                    self.sync_classic_waiter_count(&tr);
                     reserve.map(|()| ClassicBegin::Held)
                 }
             }
         };
         if let Some(f) = own_gate { f.signal(); }
         for f in wakes[..wake_n].iter().flatten() { f.signal(); }
+        if self.classic_waiter_count.load(Ordering::Acquire) != 0 {
+            self.flush_classic_tx_coalesced();
+        }
         self.arm_classic_waiter_grace(grace_delay);
         match outcome? {
             ClassicBegin::Blocked(f) => Ok(ClassicClaim::Blocked(f)),
             ClassicBegin::Held => Ok(ClassicClaim::Held(ClassicSubmitGuard {
-                fw: self, vm_id, is_compute: true, mesh: false, rt, long_compute: is_long,
+                fw: self,
+                vm_id,
+                is_compute: true,
+                mesh: false,
+                rt,
+                long_compute: is_long,
+                released: false,
             })),
         }
     }
@@ -9977,15 +10970,18 @@ impl Firmware {
     pub(crate) fn classic_forget_waiter(&self, queue: u32) {
         let mut wakes: [Option<Fence>; CLASSIC_WAKE_BATCH] =
             [const { None }; CLASSIC_WAKE_BATCH];
-        let (own, wake_n, grace_delay) = self
-            .classic_engine_track
-            .lock()
-            .forget_waiter_batch(queue, shim::timer_ns(), &mut wakes);
+        let (own, wake_n, grace_delay) = {
+            let mut tr = self.classic_engine_track.lock();
+            let res = tr.forget_waiter_batch(queue, shim::timer_ns(), &mut wakes);
+            self.sync_classic_waiter_count(&tr);
+            res
+        };
         if let Some(f) = own { f.signal(); }
         for f in wakes[..wake_n].iter().flatten() { f.signal(); }
         self.arm_classic_waiter_grace(grace_delay);
     }
 
+    #[inline(never)]
     pub(crate) fn classic_begin_render(
         &self, vm_id: u32, mesh: bool, initbm: bool, turn: ClassicTurn,
     ) -> Result<ClassicClaim<'_>> {
@@ -10041,7 +11037,17 @@ impl Firmware {
                 }
             };
             if let Some(gate) = parked {
-                grace_delay = tr.next_grace_delay_ns(now);
+                self.sync_classic_waiter_count(&tr);
+                core::sync::atomic::fence(Ordering::SeqCst);
+                tr.sweep_active();
+                if tr.waiting.iter().any(|w| w.gate.is_some() && !tr.waiter_blocked(w, now)) {
+                    let (n, delay) = tr.take_next_wakes(now, &mut wakes);
+                    wake_n = n;
+                    grace_delay = delay;
+                    self.sync_classic_waiter_count(&tr);
+                } else {
+                    grace_delay = tr.next_grace_delay_ns(now);
+                }
                 Ok(ClassicBegin::Blocked(gate))
             } else {
                 own_gate = tr.remove_waiter(turn.queue);
@@ -10052,54 +11058,51 @@ impl Firmware {
                     wake_n = n;
                     grace_delay = delay;
                 }
+                self.sync_classic_waiter_count(&tr);
                 claimed.map(|()| ClassicBegin::Held)
             }
         };
         if let Some(f) = own_gate { f.signal(); }
         for f in wakes[..wake_n].iter().flatten() { f.signal(); }
+        if self.classic_waiter_count.load(Ordering::Acquire) != 0 {
+            self.flush_classic_tx_coalesced();
+        }
         self.arm_classic_waiter_grace(grace_delay);
         match outcome? {
             ClassicBegin::Blocked(f) => Ok(ClassicClaim::Blocked(f)),
             ClassicBegin::Held => Ok(ClassicClaim::Held(ClassicSubmitGuard {
-                fw: self, vm_id, is_compute: false, mesh, rt: false, long_compute: false,
+                fw: self,
+                vm_id,
+                is_compute: false,
+                mesh,
+                rt: false,
+                long_compute: false,
+                released: false,
             })),
         }
     }
 
-    pub(crate) fn classic_note_compute(
-        &self, vm_id: u32, fence: Fence, rt: bool, slot: &Arc<StampSlot>,
-    ) {
-        let now_mono = crate::fence::now_ns();
-        let mut tr = self.classic_engine_track.lock();
-        tr.sep_long = !self.spec.render_beside_long_compute;
-        sweep_signaled(&mut tr.active_comps);
-        tr.prune_comp_timing(now_mono);
-        if rt {
-            sweep_signaled(&mut tr.active_rt);
-            let _ = tr.active_rt.push_within_capacity((vm_id, fence.clone()));
-        }
-        tr.pub_turn = tr.pub_turn.wrapping_add(1);
-        let _ = tr.comp_timing.push_within_capacity(ClassicCompTiming {
-            vm_id,
-            fence: fence.clone(),
-            slot: slot.clone(),
-            published_ns: now_mono,
-        });
-        let _ = tr.active_comps.push_within_capacity((vm_id, fence));
-    }
 
     pub(crate) fn classic_base_bind(
         &self, page: &Arc<crate::vm::ClassicScsFw>, fence: &Fence,
-    ) -> Option<Arc<crate::vm::ClassicScsFw>> { self.classic_base_bound.lock().bind(page, fence) }
+    ) -> Option<Arc<crate::vm::ClassicScsFw>> {
+        let ptr = Arc::as_ptr(page) as usize as u64;
+        if self.classic_base_bound_ptr.load(Ordering::Acquire) == ptr
+            && !self.classic_base_has_replaced.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let mut guard = self.classic_base_bound.lock();
+        let freed = guard.bind(page, fence);
+        self.classic_base_bound_ptr.store(guard.bound_ptr(), Ordering::Release);
+        self.classic_base_has_replaced.store(guard.has_replaced(), Ordering::Release);
+        freed
+    }
 
     pub(crate) fn classic_scs_bind(
         &self, k: usize, page: &Arc<crate::vm::ClassicScsFw>, fence: &Fence,
     ) -> Option<Arc<crate::vm::ClassicScsFw>> {
         self.classic_scs_bound.lock().get_mut(k)?.bind(page, fence)
-    }
-
-    pub(crate) fn classic_note_render(&self, vm_id: u32, fence: Fence, mesh: bool, initbm: bool) {
-        self.classic_engine_track.lock().note_render(vm_id, &fence, mesh, initbm);
     }
 
     pub(crate) fn register_sksm_queue(&self, qid: u32, queue_va: u64, pblock_cpu: usize) {
@@ -10394,6 +11397,9 @@ impl Firmware {
                 if recovered {
                     if !is_classic && !is_m5 { self.log_g17p_recovery_table(priv_cpu, fw_gen); }
                     write_phase(0);
+                    if is_classic {
+                        self.classic_coalesce_err.store(0, Ordering::Release);
+                    }
                     let r = self.reset_gen.fetch_add(1, Ordering::AcqRel) + 1;
                     if let Some(dev) = self.dev() {
                         dev_warn!(
@@ -10697,9 +11703,47 @@ impl Firmware {
         Blame::Collateral(asid)
     }
 
+    pub(crate) fn register_classic_producer(&self, pin: &Arc<ClassicPipePin>) {
+        let idx = pin.event_id as usize;
+        if idx < MAX_QIDS as usize {
+            self.classic_producers.lock()[idx] = Some(Arc::clone(pin));
+        }
+    }
+
+    pub(crate) fn pin_classic_producer(
+        &self, event_id: u32, vm_id: u32, rgen: u64,
+    ) -> Option<ClassicPipePinGuard> {
+        let idx = event_id as usize;
+        if vm_id == 0 || idx >= MAX_QIDS as usize {
+            return None;
+        }
+        let table = self.classic_producers.lock();
+        pin_classic_producer_in(&table[..], event_id, vm_id, rgen)
+    }
+
     pub(crate) fn checkout_classic_comp_pipe(&self, qid: u32) -> Result<KBox<ClassicCompPipe>> {
         if (qid as usize) >= CLASSIC_COMP_MAX_PIPES { return Err(EINVAL); }
-        if let Some(pipe) = self.classic_comp_pipes.lock()[qid as usize].take() { return Ok(pipe); }
+        let mut waited = 0u32;
+        let existing = loop {
+            let pinned = {
+                let mut pipes = self.classic_comp_pipes.lock();
+                if pipes[qid as usize].as_ref().is_some_and(|p| p.pin.pin_count() > 0) {
+                    true
+                } else {
+                    break pipes[qid as usize].take();
+                }
+            };
+            if pinned {
+                if waited >= 250 || !self.is_healthy() {
+                    return Err(EBUSY);
+                }
+                waited += 1;
+                fsleep(Delta::from_millis(2));
+            }
+        };
+        if let Some(pipe) = existing {
+            return Ok(pipe);
+        }
         let is_g15_abi = self.spec.is_classic_g15();
         let event_id = 15 + qid;
         let work_gva = CL_WORK_BASE_GVA + u64::from(qid) * (CL_WORK_TOTAL_BYTES as u64);
@@ -10738,17 +11782,26 @@ impl Firmware {
         }
         fw_cached.clean_all();
         shim::dsb_sy();
+        let comp_template = crate::template::ClassicComputeTemplate::new()?;
+        let pin = ClassicPipePin::new(event_id, base + CL_USER_STAMP_OFF as u64)?;
+        self.register_classic_producer(&pin);
         Ok(KBox::new(
             ClassicCompPipe {
                 qid, event_id, fw_scratch, fw_cached, work_obj, work_gva, head: 0, submitted: 0,
                 stamp_base: 0, last_target: 0, last_rgen: 0, slot_head: [0; CL_WORK_SLOTS],
-                slot_used: 0, registered: false,
+                slot_used: 0, registered: false, pin, comp_template,
             },
             GFP_KERNEL,
         )?)
     }
 
     pub(crate) fn return_classic_comp_pipe(&self, mut pipe: KBox<ClassicCompPipe>) {
+        // Clear vm_id under the leaf producer-table lock before recycling so active
+        // consumers cannot re-pin and pin_classic_producer cannot race 0 -> 1.
+        {
+            let table = self.classic_producers.lock();
+            clear_classic_producer_vm(&table[..], &pipe.pin);
+        }
         pipe.clear_slots();
         let qid = pipe.qid as usize;
         if qid < CLASSIC_COMP_MAX_PIPES { self.classic_comp_pipes.lock()[qid] = Some(pipe); }
@@ -10837,6 +11890,7 @@ impl Firmware {
             }
             rgraph_cached.clean_all();
             shim::dsb_sy();
+            let render_template = crate::template::ClassicRenderTemplate::new()?;
             let slot = KBox::<ClassicRenderPipe>::new_uninit(GFP_KERNEL)?;
             Ok(slot.write(ClassicRenderPipe {
                 pair_id, ta_event_id, fs_event_id, rgraph, rgraph_cached, rwork, rwork_gva,
@@ -10847,7 +11901,7 @@ impl Firmware {
                 slot_ta_head: [0; crate::vm::CLASSIC_RENDER_SLOTS],
                 slot_fs_head: [0; crate::vm::CLASSIC_RENDER_SLOTS], registered: false,
                 pool: None, managers: None, idle_since: None, scs_mode: false,
-                scs_bound: ScsBinding::NONE,
+                scs_bound: ScsBinding::NONE, render_template,
             }))
         })();
         if init_res.is_err() {
@@ -10938,14 +11992,17 @@ impl Firmware {
                 if let Some(rp) = pipe.pool.take() {
                     pipe.managers = Some(crate::vm::ClassicRenderPool::trim(rp));
                     pipe.next_slot = 0;
+                    pipe.render_template.invalidate_all();
                 }
             } else if pipe.pool.is_some() {
                 if trim && pipe.pool.as_deref_mut().is_some_and(|rp| rp.trim_extra_slots()) {
                     pipe.next_slot = 0;
                     pipe.slot_target[crate::vm::CLASSIC_RENDER_INITIAL_SLOTS..].fill(None);
+                    pipe.render_template.invalidate_from(crate::vm::CLASSIC_RENDER_INITIAL_SLOTS);
                 }
                 if let Some(rp) = pipe.pool.as_deref() {
                     let _ = crate::vm::Vm::scrub_classic_render_pair(rp);
+                    pipe.render_template.invalidate_all();
                 }
             }
             let id = pipe.pair_id as usize;
@@ -12031,6 +13088,7 @@ impl Firmware {
             dev_err!(dev, "{}\n", why);
         }
         if self.spec.is_classic() {
+            self.discard_classic_tx_coalesced();
             self.floor_classic_power(err);
         } else if self.spec.is_m5_family() { shim::delayed_work_mod(self.m5_thermal_work(), 0); }
         self.fail_all_slots(err, true);
@@ -12073,6 +13131,14 @@ impl Firmware {
     }
 
     fn report_wedged(&self) {
+        let coalesce_err = self.classic_coalesce_err.load(Ordering::Acquire);
+        if coalesce_err != 0 && self.is_healthy() {
+            self.fail_stop_with(
+                Error::from_errno(coalesce_err),
+                "coalesced classic doorbell refused",
+            );
+            return;
+        }
         let Some(ddev) = self.wedge_target.lock().clone() else { return };
         if let Err(e) = ddev.report_wedged() {
             if let Some(dev) = self.dev() {
@@ -12557,6 +13623,14 @@ impl Firmware {
     fn stage_a_pause_workers(&self) {
         shim::delayed_work_cancel(load_ptr(&self.progress_watchdog));
         shim::hrtimer_cancel(load_ptr(&self.tier3_recheck_timer));
+        shim::hrtimer_cancel(load_ptr(&self.classic_coalesce_timer));
+        if self.spec.is_classic() {
+            if self.is_healthy() {
+                self.flush_classic_tx_coalesced();
+            } else {
+                self.discard_classic_tx_coalesced();
+            }
+        }
         shim::delayed_work_cancel(self.classic_power_work());
         shim::delayed_work_cancel(self.classic_scrub_work());
         shim::delayed_work_cancel(self.classic_waiter_work());
@@ -12808,7 +13882,12 @@ impl Firmware {
         if !self.stage_a_supported() || !self.is_healthy() || self.stopped() { return Err(ENODEV); }
         let guard = self.acquire_rtk_pri().ok_or(ENODEV)?;
         let rtk = guard.ptr;
-        *self.classic_base_bound.lock() = ScsBinding::NONE;
+        {
+            let mut guard = self.classic_base_bound.lock();
+            *guard = ScsBinding::NONE;
+            self.classic_base_bound_ptr.store(0, Ordering::Release);
+            self.classic_base_has_replaced.store(false, Ordering::Release);
+        }
         **self.classic_scs_bound.lock() =
             [const { ScsBinding::NONE }; crate::vm::CLASSIC_SCS_UNITS];
         let saved_ps = self.stage_a_saved_ps.load(Ordering::Acquire);
@@ -12870,6 +13949,7 @@ impl Firmware {
                 }
             }
         }
+        self.classic_coalesce_err.store(0, Ordering::Release);
         self.reset_gen.fetch_add(1, Ordering::AcqRel);
         self.stage_a_resume_workers();
         Ok(())
@@ -12899,6 +13979,8 @@ impl Firmware {
         shim::work_disable(tier3_work);
         shim::feed_qos_destroy(feed_qos);
         shim::hrtimer_disable(load_ptr(&self.tier3_recheck_timer));
+        shim::hrtimer_disable(load_ptr(&self.classic_coalesce_timer));
+        self.discard_classic_tx_coalesced();
         for dw in [
             &self.sksm_shrink_work, &self.sksm_scrub_work,
             &self.channel_ack_work, &self.progress_watchdog,
@@ -13042,6 +14124,7 @@ impl Firmware {
         }
         self.classic_quarantine_waiting.clear();
         for slot in self.classic_comp_pipes.lock().iter_mut() { let _ = slot.take(); }
+        for slot in self.classic_producers.lock().iter_mut() { let _ = slot.take(); }
         {
             let mut rp = self.classic_render_pipes.lock();
             for slot in rp.pipes.iter_mut() { let _ = slot.take(); }
@@ -13069,7 +14152,12 @@ impl Firmware {
             tr.long_compute_gap_ns = 0;
         }
         self.classic_wake_all_waiters();
-        let _ = core::mem::replace(&mut *self.classic_base_bound.lock(), ScsBinding::NONE);
+        {
+            let mut guard = self.classic_base_bound.lock();
+            let _ = core::mem::replace(&mut *guard, ScsBinding::NONE);
+            self.classic_base_bound_ptr.store(0, Ordering::Release);
+            self.classic_base_has_replaced.store(false, Ordering::Release);
+        }
         let _ = core::mem::replace(
             &mut **self.classic_scs_bound.lock(),
             [const { ScsBinding::NONE }; crate::vm::CLASSIC_SCS_UNITS],
@@ -13088,6 +14176,7 @@ impl PinnedDrop for Firmware {
     fn drop(self: Pin<&mut Self>) {
         self.shutdown();
         shim::hrtimer_destroy(swap_ptr(&self.tier3_recheck_timer));
+        shim::hrtimer_destroy(swap_ptr(&self.classic_coalesce_timer));
         for dw in [
             &self.sksm_shrink_work, &self.sksm_scrub_work, &self.channel_ack_work,
             &self.progress_watchdog,

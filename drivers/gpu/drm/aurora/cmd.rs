@@ -1212,7 +1212,7 @@ pub(crate) fn isp_bgobjvals(pkt: &uapi::drm_aurora_pkt_render) -> u32 {
     }
 }
 
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ClassicRenderRefs {
     pub(crate) ta_notifier: u64,
     pub(crate) fs_notifier: u64,
@@ -1234,7 +1234,7 @@ pub(crate) struct ClassicRenderRefs {
     pub(crate) binding_generation: u8,
 }
 
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ClassicPassRefs {
     pub(crate) ta_work: u64,
     pub(crate) ta_work_gva: u64,
@@ -1254,7 +1254,7 @@ pub(crate) struct ClassicPassRefs {
     pub(crate) aux_gva: u64,
 }
 
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ClassicGeometry {
     pub(crate) pixels: u32,
     pub(crate) screen: u32,

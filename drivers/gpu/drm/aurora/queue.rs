@@ -184,6 +184,27 @@ impl FwWaits {
         self.has_host_ts = any_host_ts;
         settled
     }
+    pub(crate) fn peek_classic_sources(
+        &self, compute: bool, channel: usize, own_qid: Option<u32>,
+        out: &mut [Option<(FwSource, Fence)>; 2],
+    ) -> usize {
+        if !self.adopted { return 0; }
+        if self.taken[usize::from(!compute)] & (1 << channel) != 0 { return 0; }
+        let mut n = 0;
+        for (src, f) in self.srcs.iter().zip(self.fences.iter()) {
+            let (Some(s), Some(fence)) = (*src, f.as_ref()) else { continue; };
+            if compute && own_qid.is_some_and(|q| !s.render && s.qid == q) { continue; }
+            if n >= out.len() { break; }
+            out[n] = Some((s, fence.clone()));
+            n += 1;
+        }
+        n
+    }
+    pub(crate) fn mark_classic_taken(&mut self, compute: bool, channel: usize) {
+        if self.adopted {
+            self.taken[usize::from(!compute)] |= 1 << channel;
+        }
+    }
     pub(crate) fn take(
         &mut self, compute: bool, channel: usize, deps: &mut [(u32, u64, u64)],
     ) -> usize { self.take_for_qid(compute, channel, None, deps) }
@@ -1107,6 +1128,33 @@ pub(crate) fn unlock_then_ring<G, P: DoorbellPort>(g: G, db: &mut DoorbellBatch<
 }
 
 pub(crate) const CLASSIC_RENDER_COALESCE_MAX_RING_ENTRIES: u32 = 240;
+pub(crate) const CLASSIC_COMPUTE_COALESCE_MAX_RING_ENTRIES: u32 = 240;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClassicComputeSubmit {
+    pub(crate) qinfo_va: u64,
+    pub(crate) head: u16,
+    pub(crate) event_id: u8,
+    pub(crate) new_queue: bool,
+    pub(crate) entries: u32,
+}
+
+#[inline]
+pub(crate) const fn can_coalesce_classic_compute(
+    existing: &ClassicComputeSubmit, next: &ClassicComputeSubmit,
+) -> bool {
+    !next.new_queue
+        && !existing.new_queue
+        && existing.qinfo_va == next.qinfo_va
+        && existing.event_id == next.event_id
+        && existing.entries.saturating_add(next.entries)
+            <= CLASSIC_COMPUTE_COALESCE_MAX_RING_ENTRIES
+}
+
+struct PendingClassicCompute<R> {
+    rec: ClassicComputeSubmit,
+    room: R,
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClassicRenderSubmit {
@@ -1157,6 +1205,18 @@ pub(crate) trait DoorbellPort {
         &self, room: &mut Self::Room, qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
         render_order: Option<(u32, u64)>,
     ) -> Result<u32>;
+    fn enqueue_classic_render_pair(
+        &self, fs_room: &mut Self::Room, ta_room: &mut Self::Room, rec: &ClassicRenderSubmit,
+    ) -> Result<(u32, u32)> {
+        let order = Some((rec.pair_id, rec.seq));
+        let fs_ch = self.enqueue_classic(
+            fs_room, rec.fs_qinfo_va, rec.fs_head, rec.fs_event_id, rec.new_queue, order,
+        )?;
+        let ta_ch = self.enqueue_classic(
+            ta_room, rec.ta_qinfo_va, rec.ta_head, rec.ta_event_id, rec.new_queue, order,
+        )?;
+        Ok((fs_ch, ta_ch))
+    }
     fn ring_classic(&self, ch: u32) -> Result;
     fn refused_classic(&self, ch: u32, error: Error);
 }
@@ -1165,14 +1225,22 @@ pub(crate) struct DoorbellBatch<P: DoorbellPort> {
     port: P,
     state: DeferredDoorbell<P::Hold>,
     classic_render_pending: Option<PendingClassicRender<P::Room>>,
+    classic_compute_pending: Option<PendingClassicCompute<P::Room>>,
 }
 
 impl<P: DoorbellPort> DoorbellBatch<P> {
     pub(crate) fn new(port: P) -> Self {
-        Self { port, state: DeferredDoorbell::new(), classic_render_pending: None }
+        Self {
+            port,
+            state: DeferredDoorbell::new(),
+            classic_render_pending: None,
+            classic_compute_pending: None,
+        }
     }
     pub(crate) fn is_pending(&self) -> bool {
-        self.state.is_pending() || self.classic_render_pending.is_some()
+        self.state.is_pending()
+            || self.classic_render_pending.is_some()
+            || self.classic_compute_pending.is_some()
     }
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn prepare_fence<T>(
@@ -1186,20 +1254,12 @@ impl<P: DoorbellPort> DoorbellBatch<P> {
     fn enqueue_pending_classic_render(&mut self, defer_doorbell: bool) {
         let Some(mut p) = self.classic_render_pending.take() else { return; };
         let port = &self.port;
-        let order = Some((p.rec.pair_id, p.rec.seq));
-        match port.enqueue_classic(
-            &mut p.fs_room, p.rec.fs_qinfo_va, p.rec.fs_head, p.rec.fs_event_id, p.rec.new_queue,
-            order,
-        ) {
-            Ok(ch) => self.state.mark_classic_pending(ch),
+        match port.enqueue_classic_render_pair(&mut p.fs_room, &mut p.ta_room, &p.rec) {
+            Ok((fs_ch, ta_ch)) => {
+                self.state.mark_classic_pending(fs_ch);
+                self.state.mark_classic_pending(ta_ch);
+            }
             Err(e) => port.refused_classic(1, e),
-        }
-        match port.enqueue_classic(
-            &mut p.ta_room, p.rec.ta_qinfo_va, p.rec.ta_head, p.rec.ta_event_id, p.rec.new_queue,
-            order,
-        ) {
-            Ok(ch) => self.state.mark_classic_pending(ch),
-            Err(e) => port.refused_classic(0, e),
         }
         drop(p.fs_room);
         drop(p.ta_room);
@@ -1215,8 +1275,33 @@ impl<P: DoorbellPort> DoorbellBatch<P> {
             port.refused_classic(ch, error);
         }
     }
+    fn enqueue_pending_classic_compute(&mut self, defer_doorbell: bool) {
+        let Some(mut p) = self.classic_compute_pending.take() else { return; };
+        let port = &self.port;
+        match port.enqueue_classic(
+            &mut p.room, p.rec.qinfo_va, p.rec.head, p.rec.event_id, p.rec.new_queue, None,
+        ) {
+            Ok(ch) => self.state.mark_classic_pending(ch),
+            Err(e) => port.refused_classic(2, e),
+        }
+        drop(p.room);
+        if defer_doorbell && self.state.has_classic_hold() {
+            return;
+        }
+        let mut classic_rang = None;
+        let classic_rung = self.state.flush_classic(|ch| {
+            classic_rang = Some(ch);
+            port.ring_classic(ch)
+        });
+        if let (Err(error), Some(ch)) = (classic_rung, classic_rang) {
+            port.refused_classic(ch, error);
+        }
+    }
     fn flush_classic_render(&mut self) {
         self.enqueue_pending_classic_render(false);
+    }
+    fn flush_classic_compute(&mut self) {
+        self.enqueue_pending_classic_compute(false);
     }
     pub(crate) fn flush(&mut self) {
         let port = &self.port;
@@ -1227,6 +1312,7 @@ impl<P: DoorbellPort> DoorbellBatch<P> {
         });
         if let (Err(error), Some(key)) = (rung, rang) { port.refused(key, error); }
         self.flush_classic_render();
+        self.flush_classic_compute();
         let port = &self.port;
         let mut classic_rang = None;
         let classic_rung = self.state.flush_classic(|ch| {
@@ -1248,7 +1334,10 @@ impl<P: DoorbellPort> DoorbellBatch<P> {
         if let Err(error) = rung { port.refused(rang, error); }
     }
     pub(crate) fn publish_classic(&mut self, ch: u32, defer: bool) {
-        if self.classic_render_pending.is_some() || self.state.classic_cross_engine(ch) {
+        if self.classic_render_pending.is_some()
+            || self.classic_compute_pending.is_some()
+            || self.state.classic_cross_engine(ch)
+        {
             self.flush();
         }
         let port = &self.port;
@@ -1261,11 +1350,46 @@ impl<P: DoorbellPort> DoorbellBatch<P> {
         });
         if let Err(error) = rung { port.refused_classic(rang, error); }
     }
+    pub(crate) fn publish_classic_compute(
+        &mut self, rec: ClassicComputeSubmit, mut room: P::Room,
+        coalesce_tx: bool, defer_doorbell: bool,
+    ) {
+        if self.classic_render_pending.is_some() || self.state.classic_cross_engine(2) {
+            self.flush();
+        }
+        if let Some(p) = self.classic_compute_pending.as_mut() {
+            if can_coalesce_classic_compute(&p.rec, &rec) {
+                p.rec.head = rec.head;
+                p.rec.entries = p.rec.entries.saturating_add(rec.entries);
+                drop(room);
+                if !coalesce_tx {
+                    self.enqueue_pending_classic_compute(defer_doorbell);
+                }
+                return;
+            }
+            self.flush_classic_compute();
+        }
+        if coalesce_tx && !rec.new_queue {
+            let hold = if !self.state.has_classic_hold() { self.port.hold() } else { None };
+            if self.state.has_classic_hold() || hold.is_some() {
+                self.state.hold_classic(hold);
+                self.classic_compute_pending = Some(PendingClassicCompute { rec, room });
+                return;
+            }
+        }
+        let ring_defer = defer_doorbell && !rec.new_queue;
+        match self.port.enqueue_classic(
+            &mut room, rec.qinfo_va, rec.head, rec.event_id, rec.new_queue, None,
+        ) {
+            Ok(ch) => self.publish_classic(ch, ring_defer),
+            Err(e) => self.port.refused_classic(2, e),
+        }
+    }
     pub(crate) fn publish_classic_render(
         &mut self, rec: ClassicRenderSubmit, mut fs_room: P::Room, mut ta_room: P::Room,
         coalesce_tx: bool, defer_doorbell: bool, init_buffer: bool,
     ) {
-        if self.state.classic_cross_engine(1) {
+        if self.classic_compute_pending.is_some() || self.state.classic_cross_engine(1) {
             self.flush();
         }
         if let Some(p) = self.classic_render_pending.as_mut() {
@@ -1294,20 +1418,15 @@ impl<P: DoorbellPort> DoorbellBatch<P> {
             }
         }
         let ring_defer = defer_doorbell && !init_buffer && !rec.new_queue;
-        let order = Some((rec.pair_id, rec.seq));
-        // Emit FS before TA inside `rp_guard` so TX heads stay monotonic and FS barriers
-        // are armed before TA starts; only the RTKit doorbell may be deferred past unlock.
-        match self.port.enqueue_classic(
-            &mut fs_room, rec.fs_qinfo_va, rec.fs_head, rec.fs_event_id, rec.new_queue, order,
-        ) {
-            Ok(ch) => self.publish_classic(ch, ring_defer),
+        // Emit FS before TA under one `classic_tx` lock inside `rp_guard` so TX heads stay
+        // monotonic and FS barriers are armed before TA starts; only the RTKit doorbell may be
+        // deferred past unlock.
+        match self.port.enqueue_classic_render_pair(&mut fs_room, &mut ta_room, &rec) {
+            Ok((fs_ch, ta_ch)) => {
+                self.publish_classic(fs_ch, ring_defer);
+                self.publish_classic(ta_ch, ring_defer);
+            }
             Err(e) => self.port.refused_classic(1, e),
-        }
-        match self.port.enqueue_classic(
-            &mut ta_room, rec.ta_qinfo_va, rec.ta_head, rec.ta_event_id, rec.new_queue, order,
-        ) {
-            Ok(ch) => self.publish_classic(ch, ring_defer),
-            Err(e) => self.port.refused_classic(0, e),
         }
     }
 }
@@ -1333,6 +1452,16 @@ impl<'a> DoorbellPort for &'a Firmware {
         render_order: Option<(u32, u64)>,
     ) -> Result<u32> {
         self.enqueue_classic_work_ordered(room, qinfo_va, head, event_slot, new_queue, render_order)
+    }
+    fn enqueue_classic_render_pair(
+        &self, fs_room: &mut RingRoom<'a>, ta_room: &mut RingRoom<'a>, rec: &ClassicRenderSubmit,
+    ) -> Result<(u32, u32)> {
+        Firmware::enqueue_classic_render_pair(
+            self, fs_room, ta_room,
+            rec.fs_qinfo_va, rec.fs_head, rec.fs_event_id,
+            rec.ta_qinfo_va, rec.ta_head, rec.ta_event_id,
+            rec.new_queue, rec.pair_id, rec.seq,
+        )
     }
     fn ring_classic(&self, ch: u32) -> Result { self.ring_classic_doorbell(ch) }
     fn refused_classic(&self, ch: u32, error: Error) {
@@ -1395,6 +1524,11 @@ pub(crate) enum PoolWait<F> {
     Grow,
     KeepForWorker,
     Retire(F),
+}
+
+#[cfg(CONFIG_KUNIT)]
+pub(crate) const fn needs_sksm_pool_retire(is_classic: bool, covers: bool) -> bool {
+    !is_classic && !covers
 }
 
 pub(crate) fn pool_wait<F>(from_kick: bool, retire: Option<F>) -> PoolWait<F> {
@@ -7456,6 +7590,11 @@ fn attach_cmd_timestamps(
     }
 }
 
+enum ClassicComputeOutcome {
+    Submitted(Fence),
+    Blocked(Fence),
+}
+
 impl Queue {
     /// The compute QID this queue holds, [`NO_QID`] while it holds none.
     pub(crate) fn qid(&self) -> u32 { self.qid.load(Ordering::Acquire) }
@@ -7935,6 +8074,7 @@ impl Queue {
             }
         }
     }
+    #[inline(never)]
     fn install_m5_compute(
         &self, sc: &mut SksmComputeGraph, slot: &StampSlot, rgen: u64, wait_ms: u32,
         from_kick: bool, db: &mut KickDoorbells<'_>,
@@ -7989,6 +8129,7 @@ impl Queue {
             sc.m5_install_end = Some((sc.item_prod, rgen, shim::timer_ns()));
         }
     }
+    #[inline(never)]
     fn install_m5_render(
         &self, sr: &mut SksmRenderGraph, slot: &StampSlot, rgen: u64, wait_ms: u32, from_kick: bool,
         db: &mut KickDoorbells<'_>,
@@ -8378,16 +8519,59 @@ impl Queue {
         })
     }
     #[inline(never)]
+    fn resolve_classic_cross_pins(
+        &self, g: &QueueInner, fw_waits: &FwWaits, channel: usize, prep_rgen: u64,
+        out: &mut [Option<(crate::fw::ClassicPipePinGuard, FwSource, Fence)>; 2],
+    ) -> Option<Fence> {
+        let mut srcs: [Option<(FwSource, Fence)>; 2] = [const { None }; 2];
+        let own_ev = g.classic_comp.as_ref().map(|cp| cp.event_id);
+        let n = fw_waits.peek_classic_sources(true, channel, own_ev, &mut srcs);
+        for (i, entry) in srcs[..n].iter_mut().enumerate() {
+            let Some((src, f)) = entry.take() else { continue; };
+            if src.render {
+                return Some(f);
+            }
+            if shim::fence_is_signaled(f.raw()) {
+                if shim::fence_error(f.raw()) < 0 {
+                    return Some(f);
+                }
+                continue;
+            }
+            if let Some(pin) = self.fw.pin_classic_producer(src.qid, self.vm.id, prep_rgen) {
+                out[i] = Some((pin, src, f));
+            } else {
+                return Some(f);
+            }
+        }
+        None
+    }
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn submit_classic_compute(
-        &self, g: &mut QueueInner, db: &mut KickDoorbells<'_>, head: &mut Option<KBox<Deferred>>,
-        prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>, cmd: &DecodedCmd, cmds: &[DecodedCmd],
-        ci: usize, stamp_prep: &mut StampPrep, room: &mut Option<RingRoom<'_>>,
-        scs: crate::rt::classic::Seeds, classic_rt: bool,
-        prior_render_bar: Option<(u64, u32, u32, bool)>, is_g15_abi: bool, drained: bool,
-        long: bool, has_replay: bool, manager_freed: &mut Option<Arc<crate::vm::ClassicScsFw>>,
-    ) -> Result<Fence> {
-        let comp_in_flight = self.stamp_slot.in_flight() > 0;
+    fn submit_classic_compute<'a>(
+        &'a self, g: &mut QueueInner, db: &mut KickDoorbells<'a>, head: &mut Option<KBox<Deferred>>,
+        prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>, fw_waits: &mut FwWaits, cmd: &DecodedCmd,
+        cmds: &[DecodedCmd], ci: usize, stamp_prep: &mut StampPrep, room: &mut Option<RingRoom<'a>>,
+        scs: crate::rt::classic::Seeds, classic_guard: Option<crate::fw::ClassicSubmitGuard<'a>>,
+        prior_render_bar: Option<(u64, u32, u32, bool)>, channel: usize, can_fw_wait: bool,
+        prep_rgen: u64, is_g15_abi: bool, drained: bool, long: bool, classic_rt: bool,
+        has_replay: bool, manager_freed: &mut Option<Arc<crate::vm::ClassicScsFw>>,
+    ) -> Result<ClassicComputeOutcome> {
+        let mut cross_pins: [Option<(crate::fw::ClassicPipePinGuard, FwSource, Fence)>; 2] =
+            [const { None }; 2];
+        if self.spec.firmware_cross_waits() && can_fw_wait && fw_waits.has_pending() {
+            if let Some(blocker) = self.resolve_classic_cross_pins(
+                g, fw_waits, channel, prep_rgen, &mut cross_pins,
+            ) {
+                drop(cross_pins);
+                return Ok(ClassicComputeOutcome::Blocked(blocker));
+            }
+        }
+        let max_cross = 2usize.saturating_sub(usize::from(prior_render_bar.is_some()));
+        if cross_pins.iter().filter(|s| s.is_some()).count() > max_cross {
+            return Err(EAGAIN);
+        }
+        let comp_in_flight_n = self.stamp_slot.in_flight();
+        let comp_in_flight = comp_in_flight_n > 0;
         let fw_times = g.classic_comp.as_ref().map_or(FwTimes::None, |pipe| {
             if cmd.compute.sampler_heap != 0 || cmd.compute.sampler_count != 0 {
                 return FwTimes::None;
@@ -8399,7 +8583,7 @@ impl Queue {
         let (fence, stamp_val) = self.stamp_slot.push_full(stamp_prep, None, fw_times)?;
         let rollback = StampRollback::new(&self.fw, self.event_id, &self.stamp_slot, stamp_val);
         let pipe: &mut ClassicCompPipe = &mut **g.classic_comp.as_mut().ok_or(ENODEV)?;
-        let cl_room = room.as_mut().ok_or(ENODEV)?;
+        if room.is_none() { return Err(ENODEV); }
         let cur_rgen = self.fw.reset_generation();
         let (pool, unit, manager) = if scs.needed != 0 {
             let (refs, _seeds, k, page) = self.vm.commit_classic_scs()?;
@@ -8453,12 +8637,15 @@ impl Queue {
         unsafe {
             let w_dst = core::slice::from_raw_parts_mut(cwork.cpu.add(cw_off), 0x1000);
             let s_dst = core::slice::from_raw_parts_mut(cwork.cpu.add(cs_off), 0x300);
-            cmd::encode_classic_compute(w_dst, Some(s_dst), &p);
+            let _ = pipe.comp_template.encode(
+                cslot, w_dst, s_dst, &p,
+                |off, len| cwork.clean_range_nodsb(cw_off + off, len),
+                |off, len| cwork.clean_range_nodsb(cs_off + off, len),
+            );
         }
         self.vm.mark_binding_published();
-        cwork.clean_range_nodsb(cw_off, 0xc00);
-        cwork.clean_range_nodsb(cs_off, 0x300);
-        let mut c_head = pipe.head;
+        let c_head_before = pipe.head;
+        let mut c_head = c_head_before;
         if let Some((fs_user_stamp_va, fs_target, fs_ev, fs_had_initbm)) = prior_render_bar {
             let initbm = is_g15_abi || fs_had_initbm || self.fw.classic_initbm_in_flight();
             // SAFETY: `cb_off + 0x40 <= CL_WORK_TOTAL_BYTES` and `CL_RING_OFF` is a 256-entry ring.
@@ -8469,6 +8656,28 @@ impl Queue {
                 );
             }
         }
+        let mut cross_bar_count = 0usize;
+        for slot in cross_pins.iter_mut() {
+            let Some((pin, src, prod_fence)) = slot.take() else { continue; };
+            let bar_off = cb_off + (usize::from(prior_render_bar.is_some()) + cross_bar_count) * 0x40;
+            let hold = is_g15_abi || self.fw.classic_initbm_in_flight();
+            // SAFETY: `bar_off + 0x40 <= CL_WORK_TOTAL_BYTES` and `CL_RING_OFF` is a 256-entry ring.
+            unsafe {
+                push_classic_barrier(
+                    cwork, bar_off, cached, CL_RING_OFF, &mut c_head,
+                    pin.user_stamp_va(), src.ts as u32, pin.event_id(), target_stamp, hold,
+                );
+            }
+            self.stamp_slot.set_producer(stamp_val, &prod_fence);
+            self.stamp_slot.set_classic_pin(stamp_val, pin);
+            cross_bar_count += 1;
+        }
+        if cross_bar_count != 0 || fw_waits.has_pending() {
+            fw_waits.mark_classic_taken(true, 0);
+        }
+        // Store rgen before vm_id (Release) so consumers loading vm_id (Acquire) see matching rgen.
+        pipe.pin.rgen.store(cur_rgen, Ordering::Relaxed);
+        pipe.pin.vm_id.store(self.vm.id, Ordering::Release);
         // SAFETY: ring lies inside `fw_cached`, threshold and qstate inside `fw_scratch`.
         unsafe {
             push_classic_ring(cached, CL_RING_OFF, &mut c_head, work_fw_va);
@@ -8482,31 +8691,79 @@ impl Queue {
             core::ptr::write_volatile(
                 scratch.cpu.add(CL_QSTATE_OFF + 0x40).cast::<u32>(), c_head.to_le(),
             );
-            shim::dsb_sy();
         }
         let next_head = c_head;
+        let entries = c_head.wrapping_sub(c_head_before) & 0xff;
         let defer = may_defer_classic_doorbell(
             comp_in_flight, true, is_first, cmds.get(ci + 1), drained,
         );
-        match self.fw.enqueue_classic_work(
-            cl_room, qinfo_va, next_head as u16, self.event_id as u8, is_first,
-        ) {
-            Ok(ch) => db.publish_classic(ch, defer),
-            Err(e) => self.fw.published_or_lost(Err(e), "compute doorbell refused"),
+        let coalesce_tx = defer && cmds.get(ci + 1).is_some();
+        let rec = ClassicComputeSubmit {
+            qinfo_va,
+            head: next_head as u16,
+            event_id: self.event_id as u8,
+            new_queue: is_first,
+            entries,
+        };
+        let ioctl_coalesce = !coalesce_tx
+            && cmds.get(ci + 1).is_none()
+            && !db.is_pending()
+            && crate::fw::classic_ioctl_coalesce_eligible(
+                comp_in_flight_n, is_first, false, classic_rt,
+                prior_render_bar.is_some(), cross_bar_count != 0 || fw_waits.has_pending(),
+                drained, self.fw.classic_waiter_count(),
+            );
+        if let Some(mut c_room) = room.take() {
+            if ioctl_coalesce {
+                match self.fw.enqueue_classic_compute_coalesce(
+                    &mut c_room, rec.qinfo_va, rec.head, rec.event_id, rec.entries,
+                ) {
+                    Ok(crate::fw::ClassicTxCoalesceOutcome::Deferred) => {}
+                    Ok(crate::fw::ClassicTxCoalesceOutcome::Enqueued(ch)) => {
+                        db.publish_classic(ch, false);
+                    }
+                    Ok(crate::fw::ClassicTxCoalesceOutcome::EnqueuedPair(..)) => {}
+                    Err(e) => self.fw.published_or_lost(Err(e), "compute doorbell refused"),
+                }
+            } else {
+                db.publish_classic_compute(rec, c_room, coalesce_tx, defer);
+            }
         }
+        let comp_event_id = pipe.event_id;
         pipe.registered = true;
-        self.fw.classic_note_compute(self.vm.id, fence.clone(), classic_rt, &self.stamp_slot);
         *manager_freed = match unit {
             Some(k) => self.fw.classic_scs_bind(k, &manager, &fence),
             None => self.fw.classic_base_bind(&manager, &fence),
         };
+        if let Some(guard) = classic_guard {
+            guard.finish_compute(fence.clone(), &self.stamp_slot);
+        }
         g.published_compute(
             cmd,
             ComputeMark { seq: cmd.cseq, kick: stamp_val, stamp: u64::from(target_stamp), ch: 0 },
         );
+        if self.spec.firmware_cross_waits() && fw_waits.has_host_ts() {
+            g.foreign_ts_writers.record(fw_waits);
+        }
+        let visible = cmd.compute.compute_flags
+            & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION != 0;
+        let visible_ok = !self.spec.compute_visible_completion() || visible;
+        if self.spec.firmware_cross_waits() && visible_ok && cur_rgen == prep_rgen {
+            fence::export_source(
+                &fence,
+                FwSource {
+                    qid: comp_event_id,
+                    ts: u64::from(target_stamp),
+                    render: false,
+                    vm: self.vm.id,
+                    gen: cur_rgen,
+                    has_host_ts: self.stamp_slot.host_timestamps_pending(),
+                },
+            );
+        }
         if cmd.has_timestamps { g.pending_comp_ts = true; }
         g.last_was_compute = true;
-        Ok(fence)
+        Ok(ClassicComputeOutcome::Submitted(fence))
     }
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -8922,9 +9179,10 @@ impl Queue {
     #[allow(clippy::too_many_arguments)]
     fn submit_classic_render<'a>(
         &'a self, g: &mut QueueInner, db: &mut KickDoorbells<'a>, head: &mut Option<KBox<Deferred>>,
-        prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>, cmd: &DecodedCmd, cmds: &[DecodedCmd],
-        ci: usize, stamp_prep: &mut StampPrep, room: &mut Option<RingRoom<'a>>,
+        prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>, fw_waits: &mut FwWaits, cmd: &DecodedCmd,
+        cmds: &[DecodedCmd], ci: usize, stamp_prep: &mut StampPrep, room: &mut Option<RingRoom<'a>>,
         room2: &mut Option<RingRoom<'a>>, classic_render: Option<(ClassicRenderGuard<'_>, u64)>,
+        classic_guard: Option<crate::fw::ClassicSubmitGuard<'a>>,
         render_scs: crate::rt::classic::Seeds, is_g15_abi: bool, drained: bool, long: bool,
         has_replay: bool, manager_freed: &mut Option<Arc<crate::vm::ClassicScsFw>>,
     ) -> Result<Fence> {
@@ -8950,20 +9208,26 @@ impl Queue {
         let rollback = StampRollback::new(&self.fw, st.pipe.fs_event_id, &st.stamp_slot, stamp_val);
         let want_scs = render_scs.needed != 0;
         let mode_changed = st.pipe.scs_mode != want_scs;
-        let mut scs_guard = self.vm.lock_classic_scs_render();
-        let scs_alloc = if want_scs { Some(&mut **(*scs_guard).as_mut().ok_or(ENODEV)?) } else {
+        let mut scs_guard = if want_scs {
+            Some(self.vm.lock_classic_scs_render())
+        } else {
             None
+        };
+        let scs_alloc = match scs_guard.as_mut() {
+            Some(g) => Some(g.as_deref_mut().ok_or(ENODEV)?),
+            None => None,
         };
         let scs_page = scs_alloc.as_deref().map(Vm::classic_scs_render_page);
         let (acq, reset_changed) = Vm::classic_render_acquire(
             st.pipe.pool.as_deref().ok_or(ENODEV)?, self.vm.id, rslot, prepared_rgen, mode_changed,
-            scs_alloc,
+            pending_renders == 0, scs_alloc,
         );
         drop(scs_guard);
         st.pipe.scs_mode = want_scs;
         st.stamp_slot.set_ray(stamp_val, long, false);
         rollback.commit();
         attach_cmd_timestamps(&st.stamp_slot, stamp_val, cmd, has_replay, head, prepared_ts);
+        if cmd.has_timestamps { self.vm.note_classic_render_ts(); }
         st.last_render_had_initbm = acq.init_buffer;
         if acq.init_buffer { st.stamp_slot.note_initbm(stamp_val, self.fw.classic_initbm_live()); }
         let initbm_live = self.fw.classic_initbm_in_flight();
@@ -8993,6 +9257,7 @@ impl Queue {
         if reset_changed {
             pipe.slot_target = [None; CLASSIC_RENDER_SLOTS];
             pipe.tilemaps = ClassicTilemaps::new();
+            pipe.render_template.invalidate_all();
         }
         let ct_wait = if acq.ct_gva != 0 {
             let (offset, owner) = pipe.tilemaps.reserve(
@@ -9068,31 +9333,21 @@ impl Queue {
         // SAFETY: `acq.scene_cpu` is 16 KiB; `rw_off + 0x8000 <= CL_R_WORK_TOTAL_BYTES`.
         unsafe {
             let sc = core::slice::from_raw_parts_mut(acq.scene_cpu, 0x800);
-            cmd::encode_classic_scene(
-                sc, &rrefs, &prefs, self.vm.asid(), target_stamp, acq.init_buffer,
-            );
             let ta_w = core::slice::from_raw_parts_mut(rw.cpu.add(ta_work_off), 0x940);
             let ta_s = core::slice::from_raw_parts_mut(rw.cpu.add(ta_seq_off), 0x300);
             let fs_w = core::slice::from_raw_parts_mut(rw.cpu.add(fs_work_off), 0xca0);
             let fs_s = core::slice::from_raw_parts_mut(rw.cpu.add(fs_seq_off), 0x380);
-            cmd::encode_classic_ta_v26(
-                ta_w, ta_s, is_g15_abi, &rrefs, &prefs, &cmd.render, &geo, cl.as_ref(), self.vm.asid(),
-                target_stamp, &cmd.render_ray[0],
-            );
-            cmd::encode_classic_fs_v26_for(
-                fs_w, fs_s, is_g15_abi, self.spec.classic_fs_uma_ptc(),
-                &rrefs, &prefs, &cmd.render, &geo, self.vm.asid(),
-                target_stamp, &cmd.render_ray[1],
-            );
-            cmd::encode_classic_fs_attachments(
-                fs_s, is_g15_abi, cmd.attachments .ranges .get(..cmd.attachments.count)
-                .unwrap_or(&[]),
+            let atts = cmd.attachments.ranges.get(..cmd.attachments.count).unwrap_or(&[]);
+            let _ = pipe.render_template.encode(
+                rslot, sc, ta_w, ta_s, fs_w, fs_s, is_g15_abi, self.spec.classic_fs_uma_ptc(),
+                &rrefs, &prefs, &cmd.render, &geo, cl.as_ref(), self.vm.asid(), target_stamp,
+                acq.init_buffer, &cmd.render_ray, atts,
+                |off, len| rw.clean_range_nodsb(ta_work_off + off, len),
+                |off, len| rw.clean_range_nodsb(ta_seq_off + off, len),
+                |off, len| rw.clean_range_nodsb(fs_work_off + off, len),
+                |off, len| rw.clean_range_nodsb(fs_seq_off + off, len),
             );
         }
-        rw.clean_range_nodsb(ta_work_off, 0x940);
-        rw.clean_range_nodsb(ta_seq_off, 0x300);
-        rw.clean_range_nodsb(fs_work_off, 0xca0);
-        rw.clean_range_nodsb(fs_seq_off, 0x380);
         self.vm.mark_binding_published();
         let (ta_comp_t, frag_comp_t) = ring::render_compute_targets(cmd);
         let ta_comp_bar = ta_comp_t.and_then(|seq| {
@@ -9181,7 +9436,6 @@ impl Queue {
             core::ptr::write_volatile(
                 rg.cpu.add(CL_R_TA_QSTATE_OFF + 0x40).cast::<u32>(), ta_head.to_le(),
             );
-            shim::dsb_sy();
         }
         let fs_head_before = pipe.fs_head;
         let mut fs_head = fs_head_before;
@@ -9205,7 +9459,6 @@ impl Queue {
             core::ptr::write_volatile(
                 rg.cpu.add(CL_R_FS_QSTATE_OFF + 0x40).cast::<u32>(), fs_head.to_le(),
             );
-            shim::dsb_sy();
         }
         let ta_entries = ta_head.wrapping_sub(ta_head_before) & 0xff;
         let fs_entries = fs_head.wrapping_sub(fs_head_before) & 0xff;
@@ -9229,10 +9482,38 @@ impl Queue {
             pair_id: pipe.pair_id,
             seq: pipe.submitted,
         };
-        if let (Some(fs_room), Some(ta_room)) = (room.take(), room2.take()) {
-            db.publish_classic_render(
-                rec, fs_room, ta_room, coalesce_tx, defer_doorbell, acq.init_buffer,
+        let ioctl_coalesce = !coalesce_tx
+            && cmds.get(ci + 1).is_none()
+            && !db.is_pending()
+            && crate::fw::classic_ioctl_coalesce_eligible(
+                pending_renders, is_first_r, acq.init_buffer, false,
+                ct_wait.is_some() || ta_comp_bar.is_some() || frag_comp_bar.is_some(),
+                fw_waits.has_pending(), drained,
+                self.fw.classic_waiter_count(),
             );
+        if let (Some(mut fs_room), Some(mut ta_room)) = (room.take(), room2.take()) {
+            if ioctl_coalesce {
+                match self.fw.enqueue_classic_render_coalesce(
+                    &mut fs_room, &mut ta_room,
+                    rec.fs_qinfo_va, rec.fs_head, rec.fs_event_id,
+                    rec.ta_qinfo_va, rec.ta_head, rec.ta_event_id,
+                    rec.pair_id, rec.seq, rec.ta_entries, rec.fs_entries,
+                ) {
+                    Ok(crate::fw::ClassicTxCoalesceOutcome::Deferred) => {}
+                    Ok(crate::fw::ClassicTxCoalesceOutcome::EnqueuedPair(fs_ch, ta_ch)) => {
+                        db.publish_classic(fs_ch, false);
+                        db.publish_classic(ta_ch, false);
+                    }
+                    Ok(crate::fw::ClassicTxCoalesceOutcome::Enqueued(ch)) => {
+                        db.publish_classic(ch, false);
+                    }
+                    Err(e) => self.fw.published_or_lost(Err(e), "render doorbell refused"),
+                }
+            } else {
+                db.publish_classic_render(
+                    rec, fs_room, ta_room, coalesce_tx, defer_doorbell, acq.init_buffer,
+                );
+            }
         }
         pipe.slot_target[rslot] = Some(target_stamp);
         pipe.slot_ta_head[rslot] = ta_head;
@@ -9243,10 +9524,9 @@ impl Queue {
         }
         if !self.fw.is_healthy() { st.stamp_slot.abort_all(EIO); }
         drop(rp_guard);
-        self.fw.classic_note_render(
-            self.vm.id, fence.clone(), cmd.render.render_flags
-            & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT != 0, acq.init_buffer,
-        );
+        if let Some(guard) = classic_guard {
+            guard.finish_render(fence.clone(), acq.init_buffer);
+        }
         if cmd.has_timestamps { g.pending_render_ts = true; }
         g.last_was_compute = false;
         Ok(fence)
@@ -10625,6 +10905,13 @@ impl Queue {
         Ok(Next::Done)
     }
     #[inline(never)]
+    fn check_classic_render_target(&self, render: &uapi::drm_aurora_pkt_render) -> Result {
+        let probe_geo = ClassicGeometry::new(render, 0, self.num_clusters, self.spec.gpu_gen);
+        check_classic_target(&probe_geo, |bytes| {
+            self.fw.warn_render_target(E2BIG, render, bytes);
+        })
+    }
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn kick_core(
         &self, plan: &mut KeepPlan, ring_prod: Option<u32>, pkt_buf: &mut [u8],
@@ -10868,12 +11155,7 @@ impl Queue {
                                 if have < scs.needed { return Err(E2BIG); }
                             } else if !self.vm.classic_compute_ready() { return Err(ENOMEM); }
                         } else {
-                            let probe_geo = ClassicGeometry::new(
-                                &cmd.render, 0, self.num_clusters, self.spec.gpu_gen,
-                            );
-                            check_classic_target(&probe_geo, |bytes| {
-                                self.fw.warn_render_target(E2BIG, &cmd.render, bytes);
-                            })?;
+                            self.check_classic_render_target(&cmd.render)?;
                             if render_scs.needed != 0 {
                                 let have = self.vm.classic_scs_render_seeds();
                                 if have == 0 { return Err(ENOMEM); }
@@ -10995,7 +11277,9 @@ impl Queue {
                             }
                         }
                     }
-                    let pool_retire = if is_compute {
+                    let pool_retire = if self.spec.is_classic() {
+                        None
+                    } else if is_compute {
                         compute_pool_retire(
                             self.spec,
                             || self.compute_pool_need(cmd),
@@ -11004,13 +11288,13 @@ impl Queue {
                             },
                             || comp_slot.latest_pending(),
                         )?
-                    } else if !is_compute && self.spec.is_m5_family() {
+                    } else if self.spec.is_m5_family() {
                         let need = self.m5_render_need(cmd)?;
                         let sr = g.render_graph(rend_pair)?;
                         (!sr.plan_pool_holds(&need)).then(|| {
                             sr.plan_pool_used.then(|| rend_slot.latest_pending()).flatten()
                         })
-                    } else if !is_compute && self.g17p_render_need()? != 0 {
+                    } else if self.g17p_render_need()? != 0 {
                         let need = self.g17p_render_need()?;
                         let sr = g.render_graph(rend_pair)?;
                         (sr.g17p_pool_blocks() < need).then(|| {
@@ -11060,11 +11344,22 @@ impl Queue {
                         let settled =
                             can_fw_wait && fw_waits.settled(is_compute, channel, prep_rgen);
                         let g17p_own_qid = (!self.spec.is_m5_family() && is_compute)
-                            .then(|| g.sksm_compute.as_ref().map(|sc| sc.qid)).flatten();
-                        let paired = !self.spec.is_m5_family() && g.render_live.is_some();
+                            .then(|| {
+                                if self.spec.is_classic() {
+                                    g.classic_comp.as_ref().map(|cp| cp.event_id)
+                                } else {
+                                    g.sksm_compute.as_ref().map(|sc| sc.qid)
+                                }
+                            }).flatten();
+                        let paired = !self.spec.is_m5_family() && !self.spec.is_classic()
+                            && g.render_live.is_some();
                         let local_render = !self.spec.is_m5_family() && is_compute
                             && ring::render_target(cmd).is_some();
-                        let primary = local_render && self.render_busy(&g, 0);
+                        let primary = if self.spec.is_classic() {
+                            local_render
+                        } else {
+                            local_render && self.render_busy(&g, 0)
+                        };
                         let sibling = local_render && paired && self.render_busy(&g, 1);
                         let representable = if self.spec.is_m5_family() { true } else {
                             let foreign = fw_waits.live_foreign_count(g17p_own_qid);
@@ -11363,7 +11658,7 @@ impl Queue {
                             || cmd.compute_ray.traces() || cmd.compute.compute_flags
                                 & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_AS_BUILD != 0);
                     let mut _manager_freed: Option<Arc<crate::vm::ClassicScsFw>> = None;
-                    let _classic_guard = if self.spec.is_classic() {
+                    let mut classic_guard = if self.spec.is_classic() {
                         let turn = crate::fw::ClassicTurn {
                             queue: self.id,
                             prio: self.policy.prio,
@@ -11455,11 +11750,20 @@ impl Queue {
                     let has_replay = replay.is_some();
                     let fence = if is_compute {
                         if self.spec.is_classic() {
-                            self.submit_classic_compute(
-                                &mut g, &mut db, &mut head, prepared_ts, cmd, &cmds, ci,
-                                &mut stamp_prep, &mut room, scs, classic_rt, prior_render_bar,
-                                is_g15_abi, drained, long, has_replay, &mut _manager_freed,
-                            )?
+                            match self.submit_classic_compute(
+                                &mut g, &mut db, &mut head, prepared_ts, fw_waits, cmd, &cmds, ci,
+                                &mut stamp_prep, &mut room, scs, classic_guard.take(),
+                                prior_render_bar, channel, can_fw_wait, prep_rgen, is_g15_abi,
+                                drained, long, classic_rt, has_replay, &mut _manager_freed,
+                            )? {
+                                ClassicComputeOutcome::Submitted(f) => f,
+                                ClassicComputeOutcome::Blocked(blocker) => {
+                                    blocked = Some((
+                                        ci, tmp_cons, Some(blocker), KeepReason::FwSettle,
+                                    ));
+                                    continue 'cmds;
+                                }
+                            }
                         } else {
                             self.submit_sksm_compute(
                                 &mut g, &mut db, &mut head, prepared_ts, fw_waits, cmd, &cmds, ci,
@@ -11469,9 +11773,10 @@ impl Queue {
                         }
                     } else if self.spec.is_classic() {
                         self.submit_classic_render(
-                            &mut g, &mut db, &mut head, prepared_ts, cmd, &cmds, ci,
+                            &mut g, &mut db, &mut head, prepared_ts, fw_waits, cmd, &cmds, ci,
                             &mut stamp_prep, &mut room, &mut room2, classic_render.take(),
-                            render_scs, is_g15_abi, drained, long, has_replay, &mut _manager_freed,
+                            classic_guard.take(), render_scs, is_g15_abi,
+                            drained, long, has_replay, &mut _manager_freed,
                         )?
                     } else {
                         self.submit_sksm_render(
@@ -12368,14 +12673,33 @@ impl Queue {
         pool_claim: &mut [Option<G17pCompPoolClaim<'_>>; 2],
         pkt_buf: &mut [u8], plan: &mut KeepPlan,
     ) -> Result<KVec<(u32, KBox<TsDropNode>)>> {
-        let (cons_start, ring_vmap_ptr) = {
-            let g = self.inner.lock();
+        let (cons_start, ring_vmap_ptr, taken_cmd) = {
+            let mut g = self.inner.lock();
             if g.destroyed || g.closed != Closed::Open
                 || self.vm.is_faulted() || prod_bytes.wrapping_sub(g.cons_bytes) > self.ring_bytes {
                 return Ok(KVec::new());
             }
-            (g.cons_bytes, g.ring_vmap_ptr)
+            (g.cons_bytes, g.ring_vmap_ptr, g.cmd_scratch.take())
         };
+        struct CmdScratchGuard<'a> {
+            inner: &'a Mutex<QueueInner>,
+            cmd: Option<KBox<DecodedCmd>>,
+        }
+        impl Drop for CmdScratchGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(cmd) = self.cmd.take() {
+                    self.inner.lock().cmd_scratch = Some(cmd);
+                }
+            }
+        }
+        let mut cmd_guard = CmdScratchGuard {
+            inner: &self.inner,
+            cmd: Some(match taken_cmd {
+                Some(b) => b,
+                None => DecodedCmd::new_boxed()?,
+            }),
+        };
+        let Some(cmd) = cmd_guard.cmd.as_mut() else { return Err(ENOMEM); };
         // SAFETY: the ring BO's vmap covers `self.ring_bytes` bytes of the pinned shmem BO and
         // `self.pending_kick` serializes all `KICK` ioctls (only `KICK` advances `cons_bytes`).
         let ring_view =
@@ -12395,16 +12719,15 @@ impl Queue {
         let compute_pkt = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
         let mut cons = cons_start;
         let mut prepared_ts: KVec<(u32, KBox<TsDropNode>)> = KVec::new();
-        let mut cmd = DecodedCmd::new_boxed()?;
         if self.spec.is_tier3() {
             /* Tier 3 plans nothing ahead: resolve the timestamps of the commands as
              * `kick_tier3` decodes them. */
             while let Some(is_nop) = ring::read_next_into(
                 ring_view, ring_mask, &mut cons, prod_bytes, pkt_buf, &render_limits, None,
-                &mut cmd,
+                cmd,
             )? {
                 if is_nop { continue; }
-                if let Some(writes) = self.resolve_timestamps(&cmd, cmd.pkt_type == compute_pkt)? {
+                if let Some(writes) = self.resolve_timestamps(cmd, cmd.pkt_type == compute_pkt)? {
                     prepared_ts.push((cmd.end_cons, writes), GFP_KERNEL)?;
                 }
             }
@@ -12436,14 +12759,14 @@ impl Queue {
         }
         while let Some(is_nop) = ring::read_next_into(
             ring_view, ring_mask, &mut cons, prod_bytes, pkt_buf, &render_limits,
-            compute_resources.as_ref(), &mut cmd,
+            compute_resources.as_ref(), cmd,
         )? {
-            self.plan_fits(&cmd)?;
+            self.plan_fits(cmd)?;
             if is_nop { continue; }
             cmd_count += 1;
             let is_compute = cmd.pkt_type == compute_pkt;
             if cmd.has_timestamps {
-                if let Some(writes) = self.resolve_timestamps(&cmd, is_compute)? {
+                if let Some(writes) = self.resolve_timestamps(cmd, is_compute)? {
                     prepared_ts.push((cmd.end_cons, writes), GFP_KERNEL)?;
                 }
             }
@@ -12470,12 +12793,12 @@ impl Queue {
                         });
                     }
                 } else if is_m5 {
-                    let need = self.compute_pool_need(&cmd)?;
+                    let need = self.compute_pool_need(cmd)?;
                     if need > 0
                         && max_m5_comp.is_none_or(|g| cmd.compute_plan.geometry.blocks > g.blocks) {
                         max_m5_comp = Some(cmd.compute_plan.geometry);
                     }
-                } else { max_g17p_comp = max_g17p_comp.max(self.compute_pool_need(&cmd)?); }
+                } else { max_g17p_comp = max_g17p_comp.max(self.compute_pool_need(cmd)?); }
             } else {
                 renders = true;
                 render_count += 1;
@@ -12486,7 +12809,7 @@ impl Queue {
                     )?;
                     render_scs = render_scs.fold(s);
                 } else {
-                    let layout = self.sksm_target_layout(&cmd);
+                    let layout = self.sksm_target_layout(cmd);
                     let covered = render_targets.iter().any(|(l, _)| {
                         l.tpc >= layout.tpc && l.record >= layout.record
                             && l.tilemap >= layout.tilemap && l.segment >= layout.segment
@@ -12497,7 +12820,7 @@ impl Queue {
                             && m5_tvb_should_latch(0, cmd.render.width_px, cmd.render.height_px) {
                             large_m5_render = true;
                         }
-                        let need = self.m5_render_need(&cmd)?;
+                        let need = self.m5_render_need(cmd)?;
                         if max_m5_rend.is_none_or(|g| need.blocks > g.blocks) {
                             max_m5_rend = Some(need);
                         }

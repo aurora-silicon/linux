@@ -74,8 +74,38 @@ pub(crate) const CLASSIC_TPC_BYTES: usize = 0x0020_0000;
 /// A single cluster can use the full TPC for 512 × 512 utiles.
 pub(crate) const CLASSIC_TILEMAP_BYTES: usize = CLASSIC_TPC_BYTES / 8 * 5;
 const PB_HEAP_BLOCKS: u32 = 512;
-pub(crate) const PB_HEAP_BYTES: usize = (PB_HEAP_BLOCKS as usize) * 0x20000;
+pub(crate) const PB_HEAP_TIER1_BLOCKS: u32 = 1024;
+pub(crate) const PB_HEAP_MAX_BLOCKS: u32 = 2048;
+pub(crate) const PB_HEAP_BLOCK_BYTES: usize = 0x20000;
+pub(crate) const PB_HEAP_BYTES: usize = (PB_HEAP_BLOCKS as usize) * PB_HEAP_BLOCK_BYTES;
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) const PB_HEAP_MAX_BYTES: usize = (PB_HEAP_MAX_BLOCKS as usize) * PB_HEAP_BLOCK_BYTES;
+pub(crate) const PB_HEAP_EXT_RANGES: [(u64, u64); 2] = [
+    (PB_HEAP_GVA + PB_HEAP_BYTES as u64, (PB_HEAP_TIER1_BLOCKS - PB_HEAP_BLOCKS) as u64 * PB_HEAP_BLOCK_BYTES as u64),
+    (PB_HEAP_GVA + (PB_HEAP_TIER1_BLOCKS as u64) * PB_HEAP_BLOCK_BYTES as u64, (PB_HEAP_MAX_BLOCKS - PB_HEAP_TIER1_BLOCKS) as u64 * PB_HEAP_BLOCK_BYTES as u64),
+];
+pub(crate) const PB_HEAP_TIER_BLOCKS: [u32; 3] = [PB_HEAP_BLOCKS, PB_HEAP_TIER1_BLOCKS, PB_HEAP_MAX_BLOCKS];
 const PB_HEAP_GVA: u64 = 0x70_c000_0000;
+
+#[inline]
+pub(crate) const fn classic_pb_target_tier(in_flight: usize, slots: usize) -> usize {
+    if in_flight >= 3 || slots >= 8 {
+        2
+    } else {
+        0
+    }
+}
+
+#[inline]
+pub(crate) const fn classic_pb_tier_eligible(
+    want_tier: usize, cur_blocks: u32, ext_bytes: u64, avail_bytes: u64, ledger_fits: bool,
+) -> bool {
+    want_tier > 0
+        && want_tier < PB_HEAP_TIER_BLOCKS.len()
+        && PB_HEAP_TIER_BLOCKS[want_tier] > cur_blocks
+        && ledger_fits
+        && avail_bytes >= ext_bytes.saturating_mul(4)
+}
 /// Shared per-pool 64-segment clustered tilemap buffer for multi-cluster Classic G15 GPUs
 /// (`0x70_8000_0000..0x70_8100_0000`, between SCS compute pools and SCS compute records).
 const CLASSIC_CT_GVA: u64 = 0x70_8000_0000;
@@ -436,6 +466,13 @@ impl ClassicRenderManagers {
 pub(crate) struct ClassicRenderPool {
     fw: Arc<Firmware>,
     pb_heap: PinnedPages,
+    pb_heap_ext: [Option<PinnedPages>; 2],
+    pb_ext_charges: [Option<gem::MemReservation>; 2],
+    pb_mgr_ext: [Option<FwObj>; 2],
+    pb_blocks_ext: [Option<FwObj>; 2],
+    active_pb_mgr_va: AtomicU64,
+    pb_mapped_blocks: AtomicU32,
+    pb_active_blocks: AtomicU32,
     uma_pool: PinnedPages,
     uma_state: PinnedPages,
     uma_list: PinnedPages,
@@ -552,6 +589,22 @@ impl ClassicRenderPool {
 
     pub(crate) fn slot_count(&self) -> usize {
         self.slots.len()
+    }
+
+    fn pb_mgr_ext_for_blocks(&self, blocks: u32) -> Option<&FwObj> {
+        match blocks {
+            PB_HEAP_TIER1_BLOCKS => self.pb_mgr_ext[0].as_ref(),
+            PB_HEAP_MAX_BLOCKS => self.pb_mgr_ext[1].as_ref(),
+            _ => None,
+        }
+    }
+
+    fn pb_blocks_ext_for_blocks(&self, blocks: u32) -> Option<&FwObj> {
+        match blocks {
+            PB_HEAP_TIER1_BLOCKS => self.pb_blocks_ext[0].as_ref(),
+            PB_HEAP_MAX_BLOCKS => self.pb_blocks_ext[1].as_ref(),
+            _ => None,
+        }
     }
 
     /// Releases pass slots grown beyond [`CLASSIC_RENDER_INITIAL_SLOTS`] once a pair is idle and
@@ -1568,6 +1621,7 @@ pub(crate) struct Vm {
     #[pin]
     ts_vmaps: Mutex<KVec<Arc<crate::fence::TsVmap>>>,
     classic_render_mapped_pair: AtomicU32,
+    has_classic_render_ts: AtomicBool,
     #[pin]
     target_window: Mutex<VaArena>,
     #[pin]
@@ -1704,6 +1758,7 @@ impl Vm {
                 sksm_wn <- new_spinlock!(WnTable::new()),
                 ts_vmaps <- new_mutex!(KVec::new()),
                 classic_render_mapped_pair: AtomicU32::new(u32::MAX),
+                has_classic_render_ts: AtomicBool::new(false),
                 target_window <- new_mutex!(VaArena::new(
                     target_arena_start(true, spec.is_g17p_silicon()),
                     target_arena_end(true, spec.is_g17p_silicon()),
@@ -2764,12 +2819,35 @@ impl Vm {
         );
     }
 
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn encode_classic_pb_block_list(bb: &mut [u8]) {
+        Self::encode_classic_pb_block_list_range(bb, 0, PB_HEAP_BLOCKS);
+    }
+
+    pub(crate) fn encode_classic_pb_block_list_range(bb: &mut [u8], start: u32, end: u32) {
         let pb_compact = PB_HEAP_GVA - 0x10_0000_0000;
-        bb.fill(0);
-        for b in 0..PB_HEAP_BLOCKS {
-            let rec = (pb_compact + u64::from(b) * 0x20000) / 0x8000;
+        if start == 0 {
+            bb.fill(0);
+        }
+        let max_blocks = (bb.len() / 8) as u32;
+        let stop = end.min(max_blocks);
+        for b in start..stop {
+            let rec = (pb_compact + u64::from(b) * (PB_HEAP_BLOCK_BYTES as u64)) / 0x8000;
             put_u64(bb, (b as usize) * 8, rec);
+        }
+    }
+
+    pub(crate) fn encode_classic_pb_page_list_range(pp: &mut [u8], start_block: u32, end_block: u32) {
+        let pb_compact = PB_HEAP_GVA - 0x10_0000_0000;
+        if start_block == 0 {
+            pp.fill(0);
+        }
+        let max_pages = (pp.len() / 4) as u32;
+        let start = start_block.saturating_mul(4);
+        let stop = end_block.saturating_mul(4).min(max_pages);
+        for i in start..stop {
+            let rec = ((pb_compact + u64::from(i) * 0x8000) / 0x8000) as u32;
+            put_u32(pp, (i as usize) * 4, rec);
         }
     }
 
@@ -2777,11 +2855,14 @@ impl Vm {
     fn init_classic_render_allocators(rp: &ClassicRenderPool) -> Result {
         let mgr = &rp.managers;
         let ranges = classic_render_client_ranges(rp.uma_seeds);
+        let active_blocks = rp.pb_active_blocks.load(Ordering::Acquire).max(PB_HEAP_BLOCKS);
+        let pb_mgr = rp.pb_mgr_ext_for_blocks(active_blocks).unwrap_or(&mgr.pb_mgr_fw);
+        let pb_blocks = rp.pb_blocks_ext_for_blocks(active_blocks).unwrap_or(&mgr.pb_blocks_fw);
         Self::zero_internal(&rp.uma_state, rp.uma_state.size())?;
         Self::zero_internal(&rp.uma_list, rp.uma_list.size())?;
         Self::seed_uma_pool(&rp.uma_state, &rp.uma_list, ranges[1].0, rp.uma_seeds)?;
-        Self::seed_pb_page_list(&mgr.pb_pages_fw);
-        // SAFETY: `pb_blocks_fw` is a 0x8000-byte and every other object a 16 KiB coherent DMA
+        Self::seed_pb_page_list_for(&mgr.pb_pages_fw, active_blocks);
+        // SAFETY: `pb_blocks` is a 0x8000-byte and every other object a 16 KiB coherent DMA
         unsafe {
             Self::encode_classic_uma_manager_sized(
                 core::slice::from_raw_parts_mut(mgr.uma_desc_fw.cpu, PAGE_SIZE),
@@ -2795,18 +2876,19 @@ impl Vm {
             );
             core::ptr::write_bytes(mgr.uma_submitted_fw.cpu, 0, PAGE_SIZE);
             core::ptr::write_bytes(mgr.uma_aux_fw.cpu, 0, PAGE_SIZE);
-            Self::encode_classic_pb_block_list(core::slice::from_raw_parts_mut(
-                mgr.pb_blocks_fw.cpu,
-                0x8000,
-            ));
+            Self::encode_classic_pb_block_list_range(
+                core::slice::from_raw_parts_mut(pb_blocks.cpu, 0x8000),
+                0,
+                active_blocks,
+            );
             let rr = core::slice::from_raw_parts_mut(mgr.pb_ring_fw.cpu, PAGE_SIZE);
             rr.fill(0);
-            put_u32(rr, 0, PB_HEAP_BLOCKS);
-            put_u32(rr, 4, PB_HEAP_BLOCKS);
+            put_u32(rr, 0, active_blocks);
+            put_u32(rr, 4, active_blocks);
             let cc = core::slice::from_raw_parts_mut(mgr.pb_counter_fw.cpu, PAGE_SIZE);
             cc.fill(0);
             put_u64(cc, 0, 1);
-            let mm = core::slice::from_raw_parts_mut(mgr.pb_mgr_fw.cpu, PAGE_SIZE);
+            let mm = core::slice::from_raw_parts_mut(pb_mgr.cpu, PAGE_SIZE);
             mm.fill(0);
             crate::cmd::encode_classic_pb_manager(
                 mm,
@@ -2814,23 +2896,24 @@ impl Vm {
                 rp.parameter_id,
                 mgr.pb_pages_fw.gpu_va,
                 ranges[5].0,
-                mgr.pb_blocks_fw.gpu_va,
+                pb_blocks.gpu_va,
                 mgr.pb_ring_fw.gpu_va,
                 mgr.pb_counter_fw.gpu_va,
-                PB_HEAP_BLOCKS,
+                active_blocks,
             );
         }
         for obj in [
             &mgr.uma_desc_fw,
             &mgr.uma_submitted_fw,
             &mgr.uma_aux_fw,
-            &mgr.pb_blocks_fw,
+            pb_blocks,
             &mgr.pb_ring_fw,
             &mgr.pb_counter_fw,
-            &mgr.pb_mgr_fw,
+            pb_mgr,
         ] {
             obj.clean_all();
         }
+        rp.active_pb_mgr_va.store(pb_mgr.gpu_va, Ordering::Release);
         rp.uma_submitted.store(0, Ordering::Release);
         rp.last_vm_id.store(0, Ordering::Release);
         shim::dsb_sy();
@@ -2846,15 +2929,10 @@ impl Vm {
         }
     }
 
-    fn seed_pb_page_list(pb_pages_fw: &FwObj) {
-        let pb_compact = PB_HEAP_GVA - 0x10_0000_0000;
+    fn seed_pb_page_list_for(pb_pages_fw: &FwObj, blocks: u32) {
         // SAFETY: `pb_pages_fw.cpu` is a 0x8000-byte coherent DMA object.
         let pp = unsafe { core::slice::from_raw_parts_mut(pb_pages_fw.cpu, 0x8000) };
-        pp.fill(0);
-        for i in 0..(PB_HEAP_BLOCKS * 4) {
-            let rec = ((pb_compact + u64::from(i) * 0x8000) / 0x8000) as u32;
-            put_u32(pp, (i as usize) * 4, rec);
-        }
+        Self::encode_classic_pb_page_list_range(pp, 0, blocks);
         pb_pages_fw.clean_all();
     }
 
@@ -3530,12 +3608,16 @@ impl Vm {
             match Self::create_classic_render_pool(
                 ddev, fw, self.spec, pair_id, initial, &mut st.pipe.managers,
             ) {
-                Ok(pool) => st.pipe.pool = Some(pool),
+                Ok(pool) => {
+                    st.pipe.pool = Some(pool);
+                    st.pipe.render_template.invalidate_all();
+                }
                 Err(e) => return (Some(st), Err(e)),
             }
         }
         if self.classic_render_mapped_pair.load(Ordering::Acquire) != st.pipe.pair_id {
             let idle_since = st.pipe.idle_since;
+            let mut scrubbed = false;
             if let Some(rp) = st.pipe.pool.as_deref_mut() {
                 let owner = rp.owner();
                 if owner != 0 && owner != self.uid {
@@ -3545,6 +3627,7 @@ impl Vm {
                         return (Some(st), Err(e));
                     }
                     rp.owner_vm_uid.store(self.uid, Ordering::Release);
+                    scrubbed = true;
                 }
                 let target = classic_render_target_slots(rp.slots.len(), min_slots);
                 if target > rp.slots.len() {
@@ -3557,13 +3640,21 @@ impl Vm {
                     }
                 }
             }
+            if scrubbed {
+                st.pipe.render_template.invalidate_all();
+            }
         }
+        let mut rec_scrubbed = false;
         if let Some(rp) = st.pipe.pool.as_deref() {
             if rp.recovery_scrub_pending() {
                 if let Err(e) = Self::scrub_classic_render_slots(rp, false) {
                     return (Some(st), Err(e));
                 }
+                rec_scrubbed = true;
             }
+        }
+        if rec_scrubbed {
+            st.pipe.render_template.invalidate_all();
         }
         let mapped = self.map_classic_pair(&st);
         (Some(st), mapped)
@@ -3600,7 +3691,7 @@ impl Vm {
         fw: &Arc<Firmware>,
         min_slots: usize,
     ) {
-        let (old_len, target, is_g15_abi, ct_meta_cap, uma_seeds) = {
+        let (old_len, target, in_flight, pb_mapped, is_g15_abi, ct_meta_cap, uma_seeds) = {
             let guard = self.classic_render_pipe.lock();
             let Some(st) = guard.as_ref() else { return };
             if self.classic_render_mapped_pair.load(Ordering::Acquire) != st.pipe.pair_id {
@@ -3608,55 +3699,176 @@ impl Vm {
             }
             let Some(rp) = st.pipe.pool.as_deref() else { return };
             let old_len = rp.slots.len();
-            let demand = st.stamp_slot.in_flight().saturating_add(min_slots);
+            let in_flight = st.stamp_slot.in_flight();
+            // Grow one step ahead when renders are already pipelining so the next kick avoids
+            // spinning on the last occupied pass slot before slot 0 retires.
+            let demand = in_flight.saturating_add(min_slots).saturating_add(usize::from(in_flight > 0));
             let target = classic_render_target_slots(old_len, demand);
-            if target <= old_len {
+            let pb_mapped = rp.pb_mapped_blocks.load(Ordering::Acquire);
+            (old_len, target, in_flight, pb_mapped, rp.is_g15_abi, rp.ct_meta_cap, rp.uma_seeds)
+        };
+        if target > old_len {
+            let ranges = classic_render_client_ranges(uma_seeds);
+            if let Ok(new_slots) = Self::alloc_classic_render_slots(
+                ddev, fw, is_g15_abi, ct_meta_cap, old_len, target,
+            ) {
+                let map_res: Result<u32> = (|| {
+                    let mut g = self.inner.lock();
+                    for (sl, &span) in new_slots
+                        .iter()
+                        .zip(ranges[6 + old_len..6 + target].iter())
+                    {
+                        Self::map_classic_slot(&mut g.pt, sl, span)?;
+                    }
+                    Ok(g.binding.asid())
+                })();
+                match map_res {
+                    Ok(asid) => {
+                        self.tlbi_bound(asid);
+                        let mut guard = self.classic_render_pipe.lock();
+                        if let Some(st) = (*guard).as_mut() {
+                            if let Some(rp) = st.pipe.pool.as_deref_mut() {
+                                if rp.slots.len() == old_len {
+                                    for sl in new_slots {
+                                        let _ = rp.slots.push_within_capacity(sl);
+                                    }
+                                    let cur = st.pipe.next_slot % old_len;
+                                    if !Self::classic_pass_slot_retired(&st.pipe, cur) {
+                                        st.pipe.next_slot = old_len;
+                                    }
+                                } else {
+                                    drop(guard);
+                                    self.unmap_internal_ranges(&ranges[6 + old_len..6 + target]);
+                                }
+                            } else {
+                                drop(guard);
+                                self.unmap_internal_ranges(&ranges[6 + old_len..6 + target]);
+                            }
+                        } else {
+                            drop(guard);
+                            self.unmap_internal_ranges(&ranges[6 + old_len..6 + target]);
+                        }
+                    }
+                    Err(_) => {
+                        self.unmap_internal_ranges(&ranges[6 + old_len..6 + target]);
+                    }
+                }
+            }
+        }
+        if !is_g15_abi {
+            let eff_slots = target.max(old_len);
+            let want_tier = classic_pb_target_tier(in_flight, eff_slots);
+            self.grow_classic_pb_heap_mapped(ddev, fw, want_tier, pb_mapped);
+        }
+    }
+
+    fn grow_classic_pb_heap_mapped(
+        &self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        fw: &Arc<Firmware>,
+        want_tier: usize,
+        cur_mapped: u32,
+    ) {
+        if want_tier == 0 || want_tier >= PB_HEAP_TIER_BLOCKS.len() {
+            return;
+        }
+        let target_blocks = PB_HEAP_TIER_BLOCKS[want_tier];
+        if target_blocks <= cur_mapped {
+            return;
+        }
+        let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
+        let dev = bound_dev.as_raw();
+        for ext_idx in 0..want_tier {
+            let end_block = PB_HEAP_TIER_BLOCKS[ext_idx + 1];
+            let range = PB_HEAP_EXT_RANGES[ext_idx];
+            let already = {
+                let guard = self.classic_render_pipe.lock();
+                guard.as_ref().and_then(|st| st.pipe.pool.as_deref())
+                    .is_some_and(|rp| rp.pb_heap_ext[ext_idx].is_some())
+            };
+            if already {
+                continue;
+            }
+            let avail = crate::shim::available_bytes();
+            let (fits, charge) = ddev.registration_data_with(|reg| {
+                let fits = reg.ledger.fits(range.1, crate::shim::available_bytes);
+                if !classic_pb_tier_eligible(ext_idx + 1, cur_mapped, range.1, avail, fits) {
+                    return (false, None);
+                }
+                (true, Some(gem::MemReservation::kernel(&reg.ledger, range.1)))
+            });
+            if !fits {
                 return;
             }
-            (old_len, target, rp.is_g15_abi, rp.ct_meta_cap, rp.uma_seeds)
-        };
-        let ranges = classic_render_client_ranges(uma_seeds);
-        let Ok(new_slots) = Self::alloc_classic_render_slots(
-            ddev, fw, is_g15_abi, ct_meta_cap, old_len, target,
-        ) else {
-            return;
-        };
-        let map_res: Result<u32> = (|| {
-            let mut g = self.inner.lock();
-            for (sl, &span) in new_slots
-                .iter()
-                .zip(ranges[6 + old_len..6 + target].iter())
-            {
-                Self::map_classic_slot(&mut g.pt, sl, span)?;
+            let Some(charge) = charge else { return; };
+            let Ok(ext_bytes) = usize::try_from(range.1) else { return; };
+            let Ok(pages) = PinnedPages::new(dev, ext_bytes) else { return; };
+            // Allocate a brand-new PB manager page and ASC-cached block list per growth tier
+            // so ASC firmware never sees a mutated non-coherent D-cache line at a reused VA.
+            let Ok(fresh_mgr) = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false) else { return; };
+            let Ok(fresh_blocks) = fw.alloc_fw_obj_wb_fw_cached_nosync(0x8000) else {
+                drop(fresh_mgr);
+                return;
+            };
+            // SAFETY: `fresh_blocks` is an exclusively owned 0x8000-byte DMA object,
+            // not yet visible to firmware; seed it once so it is never mutated after exposure.
+            unsafe {
+                let bb = core::slice::from_raw_parts_mut(fresh_blocks.cpu, 0x8000);
+                Self::encode_classic_pb_block_list_range(bb, 0, end_block);
             }
-            Ok(g.binding.asid())
-        })();
-        match map_res {
-            Ok(asid) => self.tlbi_bound(asid),
-            Err(_) => {
-                self.unmap_internal_ranges(&ranges[6 + old_len..6 + target]);
+            fresh_blocks.clean_all();
+            fw.sync_and_tlbi_fw();
+            let mut guard = self.classic_render_pipe.lock();
+            let Some(st) = (*guard).as_mut() else {
+                drop(guard);
+                drop(fresh_blocks);
+                drop(fresh_mgr);
+                drop(charge);
+                drop(pages);
+                return;
+            };
+            let Some(rp) = st.pipe.pool.as_deref_mut() else {
+                drop(guard);
+                drop(fresh_blocks);
+                drop(fresh_mgr);
+                drop(charge);
+                drop(pages);
+                return;
+            };
+            if rp.pb_heap_ext[ext_idx].is_some() {
+                drop(guard);
+                drop(fresh_blocks);
+                drop(fresh_mgr);
+                drop(charge);
+                drop(pages);
                 return;
             }
-        }
-        let mut guard = self.classic_render_pipe.lock();
-        let Some(st) = (*guard).as_mut() else {
-            self.unmap_internal_ranges(&ranges[6 + old_len..6 + target]);
-            return;
-        };
-        let Some(rp) = st.pipe.pool.as_deref_mut() else {
-            self.unmap_internal_ranges(&ranges[6 + old_len..6 + target]);
-            return;
-        };
-        if rp.slots.len() != old_len {
-            self.unmap_internal_ranges(&ranges[6 + old_len..6 + target]);
-            return;
-        }
-        for sl in new_slots {
-            let _ = rp.slots.push_within_capacity(sl);
-        }
-        let cur = st.pipe.next_slot % old_len;
-        if !Self::classic_pass_slot_retired(&st.pipe, cur) {
-            st.pipe.next_slot = old_len;
+            let map_res: Result<u32> = (|| {
+                let mut g = self.inner.lock();
+                Self::map_within(&mut g.pt, range, range.0, pages.pages())?;
+                Ok(g.binding.asid())
+            })();
+            match map_res {
+                Ok(asid) => self.tlbi_bound(asid),
+                Err(_) => {
+                    self.unmap_internal_ranges(&[range]);
+                    drop(guard);
+                    drop(fresh_blocks);
+                    drop(fresh_mgr);
+                    drop(charge);
+                    drop(pages);
+                    return;
+                }
+            }
+            // Do not mutate `pb_blocks_fw`, `pb_pages_fw`, `pb_ring_fw`, `pb_counter_fw`,
+            // or `pb_mgr_fw` while renders are in flight; `classic_render_acquire()` reseeds
+            // the uncached tables and swaps to `fresh_mgr` / `fresh_blocks` on the next idle
+            // InitBM.
+            rp.pb_heap_ext[ext_idx] = Some(pages);
+            rp.pb_ext_charges[ext_idx] = Some(charge);
+            rp.pb_mgr_ext[ext_idx] = Some(fresh_mgr);
+            rp.pb_blocks_ext[ext_idx] = Some(fresh_blocks);
+            rp.pb_mapped_blocks.store(end_block, Ordering::Release);
         }
     }
 
@@ -3684,6 +3896,11 @@ impl Vm {
                 rp.managers.pb_pages_fw.pages.as_slice(),
             ]) {
                 Self::map_within(&mut g.pt, range, range.0, pages)?;
+            }
+            for (ext, &range) in rp.pb_heap_ext.iter().zip(PB_HEAP_EXT_RANGES.iter()) {
+                if let Some(pages) = ext.as_ref() {
+                    Self::map_within(&mut g.pt, range, range.0, pages.pages())?;
+                }
             }
             for (sl, &span) in rp
                 .slots
@@ -3774,7 +3991,7 @@ impl Vm {
                 *slot_since = None;
                 return Err(EIO);
             }
-            let guard = self.classic_render_pipe.lock();
+            let mut guard = self.classic_render_pipe.lock();
             if self.classic_render_preparing.load(Ordering::Acquire) {
                 drop(guard);
                 if !flushed {
@@ -3798,7 +4015,13 @@ impl Vm {
                 && (!Self::classic_pass_slot_retired(&st.pipe, rslot)
                     || (st.pipe.registered && !Self::classic_ring_has_room(&st.pipe)));
             if !busy {
+                let need_scrub = rp.recovery_scrub_pending();
                 let prepared_rgen = Self::classic_render_prepare(rp)?;
+                if need_scrub {
+                    if let Some(st_mut) = (*guard).as_mut() {
+                        st_mut.pipe.render_template.invalidate_all();
+                    }
+                }
                 *slot_since = None;
                 return Ok(ClassicRenderLock::Locked(guard, prepared_rgen));
             }
@@ -3848,14 +4071,30 @@ impl Vm {
         (id != u32::MAX).then_some(id)
     }
 
+    #[inline]
+    pub(crate) fn note_classic_render_ts(&self) {
+        self.has_classic_render_ts.store(true, Ordering::Release);
+    }
+
     pub(crate) fn drain_classic_render_timestamps(&self) {
+        if !self.has_classic_render_ts.load(Ordering::Acquire) {
+            return;
+        }
+        if !self.has_classic_render_ts.swap(false, Ordering::AcqRel) {
+            return;
+        }
         let slot = self.classic_render_pipe.lock().as_ref().map(|st| st.stamp_slot.clone());
         if let Some(slot) = slot {
-            slot.drain_retired_timestamps();
+            if slot.drain_retired_timestamps_pending() {
+                self.has_classic_render_ts.store(true, Ordering::Release);
+            }
         }
     }
 
     pub(crate) fn drain_classic_render_timestamps_trylock(&self) {
+        if !self.has_classic_render_ts.load(Ordering::Acquire) {
+            return;
+        }
         let slot = self
             .classic_render_pipe
             .try_lock()
@@ -3918,6 +4157,13 @@ impl Vm {
         let rgen = rp.fw.reset_generation();
         if full_handover {
             Self::zero_internal(&rp.pb_heap, PB_HEAP_BYTES)?;
+            for (ext, &range) in rp.pb_heap_ext.iter().zip(PB_HEAP_EXT_RANGES.iter()) {
+                if let Some(pages) = ext.as_ref() {
+                    if let Ok(len) = usize::try_from(range.1) {
+                        Self::zero_internal(pages, len)?;
+                    }
+                }
+            }
             Self::zero_internal(&rp.uma_pool, rp.uma_pool.size())?;
             Self::init_classic_render_allocators(rp)?;
             for sl in rp.slots.iter() {
@@ -3966,18 +4212,21 @@ impl Vm {
         rp: &ClassicRenderPool, vm_id: u32, prepared_rgen: u64, mode_changed: bool,
         scs_submitted: Option<u64>,
     ) -> bool {
+        let pb_grow = rp.pb_mapped_blocks.load(Ordering::Acquire)
+            > rp.pb_active_blocks.load(Ordering::Acquire);
         classic_initbm(
             scs_submitted.unwrap_or_else(|| rp.uma_submitted.load(Ordering::Relaxed)),
             rp.last_reset_gen.load(Ordering::Acquire) != prepared_rgen,
             rp.last_vm_id.load(Ordering::Acquire),
             vm_id,
         ) || mode_changed
+            || pb_grow
     }
 
     #[inline]
     pub(crate) fn classic_render_acquire(
         rp: &ClassicRenderPool, vm_id: u32, rslot: usize, prepared_rgen: u64, mode_changed: bool,
-        mut scs: Option<&mut ClassicScsRender>,
+        idle: bool, mut scs: Option<&mut ClassicScsRender>,
     ) -> (ClassicRenderAcquire, bool) {
         let reset_changed =
             rp.last_reset_gen.swap(prepared_rgen, Ordering::AcqRel) != prepared_rgen;
@@ -3994,17 +4243,69 @@ impl Vm {
             ),
         };
         let sub = prev + 2;
-        let init_buffer = classic_initbm(prev, reset_changed, prev_vm, vm_id) || mode_changed;
+        let mapped_blocks = rp.pb_mapped_blocks.load(Ordering::Acquire).max(PB_HEAP_BLOCKS);
+        let mut active_blocks = rp.pb_active_blocks.load(Ordering::Acquire).max(PB_HEAP_BLOCKS);
+        let (fresh_pb_mgr, fresh_pb_blocks) = if mapped_blocks > active_blocks {
+            (
+                rp.pb_mgr_ext_for_blocks(mapped_blocks),
+                rp.pb_blocks_ext_for_blocks(mapped_blocks),
+            )
+        } else {
+            (None, None)
+        };
+        let pb_grow = idle
+            && mapped_blocks > active_blocks
+            && fresh_pb_mgr.is_some()
+            && fresh_pb_blocks.is_some();
+        let init_buffer = classic_initbm(prev, reset_changed, prev_vm, vm_id)
+            || mode_changed
+            || pb_grow;
         if init_buffer {
-            // SAFETY: `pb_ring_fw`/`pb_counter_fw` are 16 KiB coherent DMA buffers.
+            if pb_grow {
+                active_blocks = mapped_blocks;
+            }
+            let ranges = classic_render_client_ranges(rp.uma_seeds);
+            // SAFETY: `pb_pages_fw` is a 0x8000-byte and `pb_ring_fw`/`pb_counter_fw`/
+            // `fresh_mgr` are 16 KiB coherent DMA buffers.
             unsafe {
-                let rr = core::slice::from_raw_parts_mut(rp.managers.pb_ring_fw.cpu, 0x40);
+                if pb_grow {
+                    let pp = core::slice::from_raw_parts_mut(rp.managers.pb_pages_fw.cpu, 0x8000);
+                    Self::encode_classic_pb_page_list_range(pp, 0, active_blocks);
+                }
+                let meta_len = if pb_grow { PAGE_SIZE } else { 0x40 };
+                let rr = core::slice::from_raw_parts_mut(rp.managers.pb_ring_fw.cpu, meta_len);
                 rr.fill(0);
-                put_u32(rr, 0, PB_HEAP_BLOCKS);
-                put_u32(rr, 4, PB_HEAP_BLOCKS);
-                let cc = core::slice::from_raw_parts_mut(rp.managers.pb_counter_fw.cpu, 0x40);
+                put_u32(rr, 0, active_blocks);
+                put_u32(rr, 4, active_blocks);
+                let cc = core::slice::from_raw_parts_mut(rp.managers.pb_counter_fw.cpu, meta_len);
                 cc.fill(0);
                 put_u64(cc, 0, 1);
+                if let Some((fresh_mgr, fresh_blocks)) =
+                    fresh_pb_mgr.zip(fresh_pb_blocks).filter(|_| pb_grow)
+                {
+                    let mm = core::slice::from_raw_parts_mut(fresh_mgr.cpu, PAGE_SIZE);
+                    mm.fill(0);
+                    crate::cmd::encode_classic_pb_manager(
+                        mm,
+                        rp.is_g15_abi,
+                        rp.parameter_id,
+                        rp.managers.pb_pages_fw.gpu_va,
+                        ranges[5].0,
+                        fresh_blocks.gpu_va,
+                        rp.managers.pb_ring_fw.gpu_va,
+                        rp.managers.pb_counter_fw.gpu_va,
+                        active_blocks,
+                    );
+                }
+            }
+            if let Some(fresh_mgr) = fresh_pb_mgr.filter(|_| pb_grow) {
+                rp.managers.pb_pages_fw.clean_all();
+                rp.managers.pb_ring_fw.clean_all();
+                rp.managers.pb_counter_fw.clean_all();
+                fresh_mgr.clean_all();
+                shim::dsb_sy();
+                rp.active_pb_mgr_va.store(fresh_mgr.gpu_va, Ordering::Release);
+                rp.pb_active_blocks.store(active_blocks, Ordering::Release);
             }
         }
         // SAFETY: `counter` is the 8-byte counter of a manager page, serialized by
@@ -4031,8 +4332,8 @@ impl Vm {
                 uma_mgr_fw,
                 uma_aux_fw: [aux_fw + 0x100, aux_fw + 0x200],
                 uma_gpu,
-                pb_mgr_fw: rp.managers.pb_mgr_fw.gpu_va,
-                pb_init_blocks: PB_HEAP_BLOCKS,
+                pb_mgr_fw: rp.active_pb_mgr_va.load(Ordering::Acquire),
+                pb_init_blocks: active_blocks,
                 parameter_id: rp.parameter_id,
                 uma_submitted: sub,
                 init_buffer,
@@ -4182,14 +4483,23 @@ impl Vm {
         } else {
             None
         };
+        let managers = managers.take().or(fresh_managers).ok_or(EINVAL)?;
+        let initial_pb_mgr_va = managers.pb_mgr_fw.gpu_va;
         KBox::try_init(
             try_init!(ClassicRenderPool {
                 fw: fw.clone(),
                 pb_heap,
+                pb_heap_ext: [None, None],
+                pb_ext_charges: [None, None],
+                pb_mgr_ext: [None, None],
+                pb_blocks_ext: [None, None],
+                active_pb_mgr_va: AtomicU64::new(initial_pb_mgr_va),
+                pb_mapped_blocks: AtomicU32::new(PB_HEAP_BLOCKS),
+                pb_active_blocks: AtomicU32::new(PB_HEAP_BLOCKS),
                 uma_pool,
                 uma_state,
                 uma_list,
-                managers: managers.take().or(fresh_managers).ok_or(EINVAL)?,
+                managers,
                 parameter_id: param_id,
                 uma_seeds,
                 is_g15_abi,
@@ -4634,6 +4944,7 @@ impl Vm {
         self.unmap_internal_ranges(&classic_render_client_ranges(
             self.spec.classic_render_seeds(),
         ));
+        self.unmap_internal_ranges(&PB_HEAP_EXT_RANGES);
         if self.spec.is_classic_g15() {
             self.unmap_internal_ranges(&[CLASSIC_CT_RANGE]);
         }
