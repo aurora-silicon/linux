@@ -3725,7 +3725,228 @@ static void fabric_hdmi_hpd_retrain_test(struct kunit *test)
 			   dcp_hdmi_hpd_retrain_needed(true, true, true, false, true, true));
 }
 
+static void fabric_hdmi_takes_back_test(struct kunit *test)
+{
+	/* The J773g's hybrid: an HDMI display that arrives takes it back. */
+	KUNIT_EXPECT_TRUE(test, dcp_fabric_hdmi_takes_back(true, false, false, false));
+	/* Elsewhere the HDMI display waits, as before. */
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_hdmi_takes_back(false, false, false, false));
+	/* A Type-C display first by policy (typec_hybrid_first) keeps it. */
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_hdmi_takes_back(true, true, false, false));
+	/* The pairing order, or the reclaim of CRTC-following routes, places it. */
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_hdmi_takes_back(true, false, true, false));
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_hdmi_takes_back(true, false, false, true));
+}
+
+static void fabric_hdmi_link_retry_test(struct kunit *test)
+{
+	/* 1, 2 and 4 seconds apart: past a converter that is still booting. */
+	KUNIT_EXPECT_EQ(test, dcp_fabric_hdmi_link_retry_ms(1), 1000);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_hdmi_link_retry_ms(2), 2000);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_hdmi_link_retry_ms(DCP_HDMI_LINK_RETRIES), 4000);
+	/* None left: the hybrid is given up until the next plug. */
+	KUNIT_EXPECT_EQ(test, dcp_fabric_hdmi_link_retry_ms(DCP_HDMI_LINK_RETRIES + 1), 0);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_hdmi_link_retry_ms(UINT_MAX), 0);
+	/* Not counted yet. */
+	KUNIT_EXPECT_EQ(test, dcp_fabric_hdmi_link_retry_ms(0), 0);
+}
+
+static void fabric_parked_request_test(struct kunit *test)
+{
+	/* Nothing waits on the DP IN: every request is handled as before. */
+	KUNIT_EXPECT_EQ(test, dcp_fabric_parked_request(0, 7, true), DCP_FABRIC_PARKED_NONE);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_parked_request(0, 7, false), DCP_FABRIC_PARKED_NONE);
+	/* The waiting stream's own detach ends it. */
+	KUNIT_EXPECT_EQ(test, dcp_fabric_parked_request(7, 7, false),
+			DCP_FABRIC_PARKED_ENDED);
+	/* A new tunnel, or another detach: the provider moved on, forget the binding. */
+	KUNIT_EXPECT_EQ(test, dcp_fabric_parked_request(7, 8, true), DCP_FABRIC_PARKED_DROP);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_parked_request(7, 8, false), DCP_FABRIC_PARKED_DROP);
+	/* The same tunnel asked for again comes with a binding of its own. */
+	KUNIT_EXPECT_EQ(test, dcp_fabric_parked_request(7, 7, true), DCP_FABRIC_PARKED_DROP);
+}
+
+enum take_back_effect {
+	TBX_WAIT,
+	TBX_RELEASE,
+	TBX_PLACE,
+};
+
+struct take_back_fake {
+	struct kunit *test;
+	enum take_back_effect trace[8];
+	unsigned int count, lookups, wait_ms;
+	/* lent before the debounce, and after it */
+	bool lent[2];
+	int hpd, release_error;
+};
+
+static void take_back_trace(struct take_back_fake *f, enum take_back_effect effect)
+{
+	KUNIT_ASSERT_LT(f->test, f->count, (unsigned int)ARRAY_SIZE(f->trace));
+	f->trace[f->count++] = effect;
+}
+
+static bool take_back_fake_lent(void *ctx)
+{
+	struct take_back_fake *f = ctx;
+
+	return f->lent[min(f->lookups++, 1U)];
+}
+
+static void take_back_fake_wait(void *ctx, unsigned int ms)
+{
+	struct take_back_fake *f = ctx;
+
+	f->wait_ms += ms;
+	take_back_trace(f, TBX_WAIT);
+}
+
+static int take_back_fake_hpd(void *ctx)
+{
+	return ((struct take_back_fake *)ctx)->hpd;
+}
+
+static int take_back_fake_release(void *ctx)
+{
+	struct take_back_fake *f = ctx;
+
+	take_back_trace(f, TBX_RELEASE);
+	return f->release_error;
+}
+
+static void take_back_fake_place(void *ctx)
+{
+	take_back_trace(ctx, TBX_PLACE);
+}
+
+static const struct dcp_fabric_take_back_ops take_back_fake_ops = {
+	.lent = take_back_fake_lent,
+	.wait = take_back_fake_wait,
+	.read_hpd = take_back_fake_hpd,
+	.release = take_back_fake_release,
+	.place = take_back_fake_place,
+};
+
+static void take_back_init(struct take_back_fake *f, struct kunit *test, bool before,
+			   bool after, int hpd)
+{
+	memset(f, 0, sizeof(*f));
+	f->test = test;
+	f->lent[0] = before;
+	f->lent[1] = after;
+	f->hpd = hpd;
+}
+
+static void fabric_take_back_test(struct kunit *test)
+{
+	struct take_back_fake f;
+
+	/* Lent through the debounce, HPD held: release, then place the Type-C display. */
+	take_back_init(&f, test, true, true, 1);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_run_take_back(&take_back_fake_ops, &f), 0);
+	KUNIT_ASSERT_EQ(test, f.count, 3U);
+	KUNIT_EXPECT_EQ(test, f.trace[0], TBX_WAIT);
+	KUNIT_EXPECT_EQ(test, f.trace[1], TBX_RELEASE);
+	KUNIT_EXPECT_EQ(test, f.trace[2], TBX_PLACE);
+	KUNIT_EXPECT_EQ(test, f.wait_ms, (unsigned int)DCP_HDMI_HPD_DEBOUNCE_MS);
+	/* The lock was let go of for the wait: the hybrid is looked up again. */
+	KUNIT_EXPECT_EQ(test, f.lookups, 2U);
+
+	/* Not lent, or not by this policy: nothing, not even the wait. */
+	take_back_init(&f, test, false, true, 1);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_run_take_back(&take_back_fake_ops, &f), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, f.count, 0U);
+
+	/* HPD fell during the debounce, or cannot be read: the Type-C display stays. */
+	take_back_init(&f, test, true, true, 0);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_run_take_back(&take_back_fake_ops, &f), -EAGAIN);
+	KUNIT_ASSERT_EQ(test, f.count, 1U);
+	KUNIT_EXPECT_EQ(test, f.trace[0], TBX_WAIT);
+	take_back_init(&f, test, true, true, -EIO);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_run_take_back(&take_back_fake_ops, &f), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, f.count, 1U);
+
+	/* The hybrid was let go of during the wait (its tunnel went): nothing to take. */
+	take_back_init(&f, test, true, false, 1);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_run_take_back(&take_back_fake_ops, &f), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, f.count, 1U);
+
+	/* A refused release: the Type-C display keeps the hybrid, nothing is placed. */
+	take_back_init(&f, test, true, true, 1);
+	f.release_error = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, dcp_fabric_run_take_back(&take_back_fake_ops, &f), -ETIMEDOUT);
+	KUNIT_ASSERT_EQ(test, f.count, 2U);
+	KUNIT_EXPECT_EQ(test, f.trace[1], TBX_RELEASE);
+}
+
+/* A stream lets go of its pipeline, as dcp_tb_release_locked() does. */
+static void fabric_tunnel_release(struct fabric_fixture *f, unsigned int p,
+				  unsigned int dpin)
+{
+	struct dcp_fabric_route *route = f->port[p].owner[dpin];
+
+	route->pipeline->owned = false;
+	route->pipeline->tunnel_held = false;
+	route->tunnel = false;
+	f->port[p].owner[dpin] = NULL;
+}
+
+/*
+ * The J773g with three displays on two pipelines: a dock's two Thunderbolt
+ * streams hold both, the hybrid (pipeline 0, last for Type-C) the second
+ * one's. An HDMI display arrives and takes the hybrid back. The stream
+ * that held it finds no free pipeline and waits; it takes the hybrid again
+ * once the HDMI display is gone. When the other pipeline is free, the
+ * stream goes there at once.
+ */
+static void fabric_hdmi_take_back_j773g_test(struct kunit *test)
+{
+	struct fabric_fixture f;
+
+	fabric_init(&f, false);
+	KUNIT_ASSERT_EQ(test, fabric_tunnel(&f, 0, 0), 0);
+	KUNIT_EXPECT_PTR_EQ(test, f.port[0].owner[0]->pipeline, &f.pipeline[1]);
+	KUNIT_ASSERT_EQ(test, fabric_tunnel(&f, 0, 1), 0);
+	KUNIT_EXPECT_PTR_EQ(test, f.port[0].owner[1]->pipeline, &f.pipeline[0]);
+
+	/* The HDMI display arrives: the second stream lets go of the hybrid. */
+	KUNIT_ASSERT_TRUE(test, dcp_fabric_hdmi_takes_back(true, false,
+							    f.policy.dual_stream, false));
+	fabric_tunnel_release(&f, 0, 1);
+	f.pipeline[0].fixed_busy = dcp_fabric_fixed_busy(false, false, true, false);
+	KUNIT_EXPECT_EQ(test, fabric_tunnel(&f, 0, 1), -EBUSY);
+	KUNIT_EXPECT_NULL(test, f.port[0].owner[1]);
+
+	/* The HDMI display is gone: the waiting stream takes the hybrid again. */
+	f.pipeline[0].fixed_busy = dcp_fabric_fixed_busy(false, false, false, false);
+	KUNIT_ASSERT_EQ(test, fabric_tunnel(&f, 0, 1), 0);
+	KUNIT_EXPECT_PTR_EQ(test, f.port[0].owner[1]->pipeline, &f.pipeline[0]);
+
+	/* The first stream's display left; HDMI again: the second stream moves. */
+	fabric_tunnel_release(&f, 0, 0);
+	fabric_tunnel_release(&f, 0, 1);
+	f.pipeline[0].fixed_busy = dcp_fabric_fixed_busy(false, false, false, true);
+	KUNIT_ASSERT_EQ(test, fabric_tunnel(&f, 0, 1), 0);
+	KUNIT_EXPECT_PTR_EQ(test, f.port[0].owner[1]->pipeline, &f.pipeline[1]);
+
+	/*
+	 * The HDMI display's link does not come up: it holds the hybrid only
+	 * through its retries (dcp_fabric_hdmi_link_result()), then a stream
+	 * that waits takes it, and HDMI does not take it back until replugged.
+	 */
+	KUNIT_EXPECT_EQ(test, fabric_tunnel(&f, 0, 0), -EBUSY);
+	f.pipeline[0].fixed_busy = false;
+	KUNIT_ASSERT_EQ(test, fabric_tunnel(&f, 0, 0), 0);
+	KUNIT_EXPECT_PTR_EQ(test, f.port[0].owner[0]->pipeline, &f.pipeline[0]);
+}
+
 static struct kunit_case fabric_tests[] = {
+	KUNIT_CASE(fabric_hdmi_takes_back_test),
+	KUNIT_CASE(fabric_hdmi_link_retry_test),
+	KUNIT_CASE(fabric_parked_request_test),
+	KUNIT_CASE(fabric_take_back_test),
+	KUNIT_CASE(fabric_hdmi_take_back_j773g_test),
 	KUNIT_CASE(fabric_t8132_clock_refused_test),
 	KUNIT_CASE(fabric_t6050_merged_limit_test),
 	KUNIT_CASE(relink_unplug_test),

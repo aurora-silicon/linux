@@ -195,6 +195,25 @@ int dcp_fabric_tunnel_request(const struct dcp_fabric_port *ports,
 enum dcp_fabric_capacity_action dcp_fabric_capacity_action(bool keep_order);
 bool dcp_fabric_fixed_busy(bool typec_only, bool independent, bool connected,
 			   bool hpd);
+bool dcp_fabric_hdmi_takes_back(bool hdmi_first, bool hybrid_first, bool ordered,
+				bool follows);
+/* Retries of an HDMI link that did not come up (dcp_fabric_hdmi_link_retry_ms()) */
+#define DCP_HDMI_LINK_RETRIES		3
+#define DCP_HDMI_LINK_RETRY_MS		1000
+unsigned int dcp_fabric_hdmi_link_retry_ms(unsigned int n);
+
+/* A request for a DP IN whose stream waits for a pipeline (dcp_fabric_parked_request()) */
+enum dcp_fabric_parked_action {
+	/* nothing waits on the DP IN */
+	DCP_FABRIC_PARKED_NONE,
+	/* the waiting stream's own detach: it is gone */
+	DCP_FABRIC_PARKED_ENDED,
+	/* any other request: the waiting stream is forgotten */
+	DCP_FABRIC_PARKED_DROP,
+};
+
+enum dcp_fabric_parked_action dcp_fabric_parked_request(u64 parked, u64 generation,
+							bool active);
 bool dcp_fabric_available(const struct dcp_fabric_pipeline *pipeline,
 			  const struct dcp_fabric_policy *policy);
 u64 dcp_fabric_presence_edge(struct dcp_fabric_presence *presence,
