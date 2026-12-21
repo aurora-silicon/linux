@@ -224,6 +224,14 @@ asmlinkage void ce_aes_xts_encrypt(u8 out[], u8 const in[], u32 const rk1[],
 asmlinkage void ce_aes_xts_decrypt(u8 out[], u8 const in[], u32 const rk1[],
 				   int rounds, int bytes, u32 const rk2[],
 				   u8 iv[], int first);
+asmlinkage void ce_aes_xts_encrypt_pretw(u8 out[], u8 const in[],
+					 u32 const rk1[], int rounds,
+					 int sector_bytes, u8 const tweaks[],
+					 int n_sectors);
+asmlinkage void ce_aes_xts_decrypt_pretw(u8 out[], u8 const in[],
+					 u32 const rk1[], int rounds,
+					 int sector_bytes, u8 const tweaks[],
+					 int n_sectors);
 asmlinkage void ce_aes_essiv_cbc_encrypt(u8 out[], u8 const in[],
 					 u32 const rk1[], int rounds,
 					 int blocks, u8 iv[], u32 const rk2[]);
@@ -397,5 +405,27 @@ void aescfb_encrypt(const struct aes_enckey *key, u8 *dst, const u8 *src,
 		    int len, const u8 iv[AES_BLOCK_SIZE]);
 void aescfb_decrypt(const struct aes_enckey *key, u8 *dst, const u8 *src,
 		    int len, const u8 iv[AES_BLOCK_SIZE]);
+
+#if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+struct crypto_skcipher;
+struct arm64_xts_seg {
+	u8 *dst;
+	const u8 *src;
+	unsigned int len;
+};
+
+typedef void (*arm64_ce_aes_xts_plain64_segs_fn)(struct crypto_skcipher *tfm,
+						 const struct arm64_xts_seg *segs,
+						 unsigned int nr_segs,
+						 unsigned int sector_size,
+						 u64 iv_sector, u64 iv_step,
+						 bool encrypt);
+void arm64_ce_aes_xts_plain64_crypt_segs(struct crypto_skcipher *tfm,
+					 const struct arm64_xts_seg *segs,
+					 unsigned int nr_segs,
+					 unsigned int sector_size,
+					 u64 iv_sector, u64 iv_step,
+					 bool encrypt);
+#endif
 
 #endif
