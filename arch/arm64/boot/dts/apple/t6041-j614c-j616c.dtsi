@@ -2316,10 +2316,6 @@
 #include "hwmon-laptop.dtsi"
 
 &smc_hwmon {
-	apple,fan-guard-keys = "TCMz", "Tg05", "Tg1V", "Tg2Q", "Tg3q";
-	apple,fan-guard-millicelsius = <100000>;
-	apple,fan-guard-hysteresis-millicelsius = <10000>;
-
 	apple,thermal-pressure-key = "mTPL";
 
 	fan-f0ac {

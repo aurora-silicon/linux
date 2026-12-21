@@ -108,7 +108,6 @@
 };
 
 #include "hwmon-fan-dual.dtsi"
-#include "t8122-fan-control.dtsi"
 
 &mcc {
 	apple,boot-dma-devices = <&pmp>;
