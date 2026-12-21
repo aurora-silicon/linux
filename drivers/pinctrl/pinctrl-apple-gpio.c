@@ -518,11 +518,9 @@ static int apple_gpio_register(struct apple_gpio_pinctrl *pctl)
 		gpio_irq_chip_set_chip(girq, &apple_gpio_irqchip);
 		girq->parent_handler = apple_gpio_irq_handler;
 
-		girq->parents = devm_kcalloc(pctl->dev, girq->num_parents,
-					     sizeof(*girq->parents),
-					     GFP_KERNEL);
-		irq_data = devm_kcalloc(pctl->dev, girq->num_parents,
-					sizeof(*irq_data), GFP_KERNEL);
+		girq->parents = devm_kzalloc_objs(pctl->dev, *girq->parents,
+						  girq->num_parents);
+		irq_data = devm_kzalloc_objs(pctl->dev, *irq_data, girq->num_parents);
 		if (!girq->parents || !irq_data)
 			return -ENOMEM;
 
@@ -577,8 +575,7 @@ static int apple_gpio_pinctrl_probe(struct platform_device *pdev)
 	if (irq_group_base > 6 || nirqs > 7 - irq_group_base)
 		return dev_err_probe(&pdev->dev, -EINVAL, "Invalid host IRQ groups\n");
 
-	pctl = devm_kzalloc(&pdev->dev, struct_size(pctl, irqgrps, nirqs),
-			    GFP_KERNEL);
+	pctl = devm_kzalloc_flex(&pdev->dev, *pctl, irqgrps, nirqs);
 	if (!pctl)
 		return -ENOMEM;
 	pctl->dev = &pdev->dev;
@@ -595,12 +592,9 @@ static int apple_gpio_pinctrl_probe(struct platform_device *pdev)
 					    resource_size(resource)))
 		return dev_err_probe(&pdev->dev, -EINVAL, "Invalid GPIO register aperture\n");
 
-	pins = devm_kmalloc_array(&pdev->dev, npins, sizeof(pins[0]),
-				  GFP_KERNEL);
-	pin_names = devm_kmalloc_array(&pdev->dev, npins, sizeof(pin_names[0]),
-				       GFP_KERNEL);
-	pin_nums = devm_kmalloc_array(&pdev->dev, npins, sizeof(pin_nums[0]),
-				      GFP_KERNEL);
+	pins = devm_kmalloc_objs(&pdev->dev, pins[0], npins);
+	pin_names = devm_kmalloc_objs(&pdev->dev, pin_names[0], npins);
+	pin_nums = devm_kmalloc_objs(&pdev->dev, pin_nums[0], npins);
 	if (!pins || !pin_names || !pin_nums)
 		return -ENOMEM;
 

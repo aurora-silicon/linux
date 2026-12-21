@@ -1699,6 +1699,10 @@ static int magicmouse_event(struct hid_device *hdev, struct hid_field *field,
 		struct hid_usage *usage, __s32 value)
 {
 	struct magicmouse_sc *msc = hid_get_drvdata(hdev);
+
+	if (!msc || !msc->input)
+		return 0;
+
 	if ((msc->input->id.product == USB_DEVICE_ID_APPLE_MAGICMOUSE2 ||
 	     msc->input->id.product == USB_DEVICE_ID_APPLE_MAGICMOUSE2_USBC) &&
 	    field->report->id == MOUSE2_REPORT_ID) {
@@ -3304,7 +3308,12 @@ static int magicmouse_init_haptics(struct magicmouse_sc *msc, struct hid_device 
 	return 0;
 }
 
-static void magicmouse_teardown_haptics(struct magicmouse_sc *msc)
+/*
+ * Stop everything of ours that queues work on the haptics workqueue. To be
+ * called before hid_hw_stop(): unregistering the input device destroys its
+ * force feedback device, and apple_taptic_destroy() the workqueue with it.
+ */
+static void magicmouse_quiesce_haptics(struct magicmouse_sc *msc)
 {
 	if (!msc->haptics)
 		return;
@@ -3316,11 +3325,18 @@ static void magicmouse_teardown_haptics(struct magicmouse_sc *msc)
 	magicmouse_cancel_clicks(msc);
 	cancel_work_sync(&msc->haptic_deep_work);
 	cancel_work_sync(&msc->haptic_deep_release_work);
+}
+
+static void magicmouse_teardown_haptics(struct magicmouse_sc *msc)
+{
+	if (!msc->haptics)
+		return;
+
+	magicmouse_quiesce_haptics(msc);
 
 	/*
-	 * Tear the force feedback device down while msc is still valid: an
-	 * open evdev fd would otherwise run it from input_dev_release() after
-	 * devres has freed the driver state.
+	 * Unregistering the input device has destroyed its force feedback
+	 * device. This covers an input device that was never registered.
 	 */
 	if (msc->haptics->input_dev) {
 		input_ff_destroy(msc->haptics->input_dev);
@@ -3341,6 +3357,10 @@ static int magicmouse_init_haptics(struct magicmouse_sc *msc,
 				   struct hid_device *hdev)
 {
 	return 0;
+}
+
+static void magicmouse_quiesce_haptics(struct magicmouse_sc *msc)
+{
 }
 
 static void magicmouse_teardown_haptics(struct magicmouse_sc *msc)
@@ -3386,7 +3406,7 @@ static int magicmouse_probe(struct hid_device *hdev,
 	    hdev->type != HID_TYPE_SPI_MOUSE)
 		return -ENODEV;
 
-	msc = devm_kzalloc(&hdev->dev, sizeof(*msc), GFP_KERNEL);
+	msc = devm_kzalloc_obj(&hdev->dev, *msc);
 	if (msc == NULL) {
 		hid_err(hdev, "can't alloc magicmouse descriptor\n");
 		return -ENOMEM;
@@ -3577,6 +3597,7 @@ err_stop_hw:
 	    is_usb_magictrackpad2(id->vendor, id->product))
 		timer_delete_sync(&msc->battery_timer);
 
+	magicmouse_quiesce_haptics(msc);
 	hid_hw_stop(hdev);
 	magicmouse_teardown_haptics(msc);
 
@@ -3592,6 +3613,7 @@ static void magicmouse_remove(struct hid_device *hdev)
 		if (is_usb_magicmouse2(hdev->vendor, hdev->product) ||
 		    is_usb_magictrackpad2(hdev->vendor, hdev->product))
 			timer_delete_sync(&msc->battery_timer);
+		magicmouse_quiesce_haptics(msc);
 	}
 
 	hid_hw_stop(hdev);

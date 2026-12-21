@@ -28,6 +28,7 @@
 #include <drm/drm_managed.h>
 #include <drm/drm_modeset_helper.h>
 #include <drm/drm_modeset_lock.h>
+#include <drm/drm_panic_helper.h>
 #include <drm/drm_plane.h>
 
 #include <kunit/visibility.h>
@@ -2296,23 +2297,17 @@ static const struct drm_plane_helper_funcs apple_plane_helper_funcs = {
 	.atomic_update	= apple_plane_atomic_update,
 };
 
-// Duplicate drm_atomic_helper_plane_reset but allocate struct apple_plane_state
-static void apple_plane_reset(struct drm_plane *plane)
+/* drm_atomic_helper_plane_create_state() for struct apple_plane_state */
+static struct drm_plane_state *apple_plane_create_state(struct drm_plane *plane)
 {
-	struct apple_plane_state *state = to_apple_plane_state(plane->state);
-	if (state) {
-		apple_plane_cleanup_fb(plane, &state->base);
-		apple_cursor_release_commit(state);
-		apple_plane_drop_shadow(state);
-		apple_cursor_set_producer(state, NULL, NULL);
-		__drm_atomic_helper_plane_destroy_state(&state->base);
-	}
+	struct apple_plane_state *state = kzalloc_obj(*state);
 
-	kfree(state);
-	plane->state = NULL;
-	state = kzalloc(sizeof(*state), GFP_KERNEL);
-	if (state)
-		__drm_atomic_helper_plane_reset(plane, &state->base);
+	if (!state)
+		return ERR_PTR(-ENOMEM);
+
+	__drm_atomic_helper_plane_state_init(&state->base, plane);
+
+	return &state->base;
 }
 
 static struct drm_plane_state *
@@ -2362,19 +2357,21 @@ static void apple_plane_destroy_state(struct drm_plane *plane,
 static const struct drm_plane_funcs apple_plane_funcs = {
 	.update_plane		= drm_atomic_helper_update_plane,
 	.disable_plane		= drm_atomic_helper_disable_plane,
-	.reset			= apple_plane_reset,
+	.atomic_create_state	= apple_plane_create_state,
 	.atomic_duplicate_state = apple_plane_duplicate_state,
 	.atomic_destroy_state	= apple_plane_destroy_state,
 	.format_mod_supported = apple_plane_format_mod_supported,
+	DRM_PANIC_PLANE_FUNCS,
 };
 
 static const struct drm_plane_funcs apple_plane_funcs_eg = {
 	.update_plane		= drm_atomic_helper_update_plane,
 	.disable_plane		= drm_atomic_helper_disable_plane,
-	.reset			= apple_plane_reset,
+	.atomic_create_state	= apple_plane_create_state,
 	.atomic_duplicate_state = apple_plane_duplicate_state,
 	.atomic_destroy_state	= apple_plane_destroy_state,
 	.format_mod_supported = apple_plane_format_mod_supported_eg,
+	DRM_PANIC_PLANE_FUNCS,
 };
 
 /*

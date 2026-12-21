@@ -44,7 +44,6 @@
 #include <linux/cpu.h>
 #include <linux/cpumask.h>
 #include <linux/completion.h>
-#include <linux/cpuidle.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -3547,7 +3546,7 @@ static void __noreturn t8142_el1_wfi(void)
 {
 	write_sysreg_s(INIT_SCTLR_EL1_MMU_OFF, SYS_SCTLR_EL12);
 	isb();
-	write_sysreg(HCR_RW | HCR_E2H, hcr_el2);
+	write_sysreg(HCR_EL2_RW | HCR_EL2_E2H, hcr_el2);
 	write_sysreg(PSR_MODE_EL1h | PSR_D_BIT | PSR_A_BIT | PSR_I_BIT | PSR_F_BIT, spsr_el2);
 	write_sysreg(__pa_symbol(t8142_el1_wfi_stub), elr_el2);
 	/* The EL1 loop acks nothing: no fast IPI may be left pending to end its WFI. */
@@ -8141,17 +8140,11 @@ static int apple_sleep_enter_saved(unsigned long unused)
 	struct apple_sleep *s = apple_sleep;
 	int ret;
 
-	/*
-	 * cpu_suspend() calls its finisher with RCU not watching. Up to the commit this one
-	 * takes locks, logs and looks at work items: RCU watches until then.
-	 */
-	ct_cpuidle_exit();
 	ret = s->soc->ops->cpu_prepare(s->mbox->boot_mpidr);
 	if (!ret)
 		ret = apple_sleep_enter_prepare(s);
 	if (!ret)
 		pm_set_resume_via_firmware();
-	ct_cpuidle_enter();
 	if (ret)
 		return ret;
 	/* cpu_suspend has already saved boot context. Commit never returns. */
@@ -8569,7 +8562,7 @@ static int apple_sleep_begin(suspend_state_t state)
 	/* The last sleep's cut is its port controller's to take, by its .complete. */
 	WRITE_ONCE(sleep_debug_link_cut, false);
 	apple_sleep_reset_wake_state();
-	/* The PM core also calls .begin for s2idle when no s2idle ops are installed. */
+	/* apple_sleep_s2idle_begin() needs no more than that. */
 	if (state != PM_SUSPEND_MEM)
 		return 0;
 	/* Before the PM core takes the other CPUs down: the wake's burst starts only these. */
@@ -9630,10 +9623,18 @@ static void apple_sleep_s2idle_restore_early(void)
 	s->s2idle_active = false;
 }
 
+/* The PM core calls only the s2idle ops for s2idle, not the suspend ops' .begin and .end. */
+static int apple_sleep_s2idle_begin(void)
+{
+	return apple_sleep_begin(PM_SUSPEND_TO_IDLE);
+}
+
 static void apple_sleep_s2idle_end(void)
 {
 	struct apple_sleep *s = READ_ONCE(apple_sleep);
 
+	/* It was for this sleep: the next one doesn't inherit it. */
+	WRITE_ONCE(sleep_deep_requested, false);
 	if (!s)
 		return;
 	WRITE_ONCE(s->s2idle_ans_armed, false);
@@ -9643,7 +9644,14 @@ static void apple_sleep_s2idle_end(void)
 	s->s2idle_ans_dev = NULL;
 }
 
+/* For a SoC that lowers nothing itself in s2idle */
+static const struct platform_s2idle_ops apple_sleep_s2idle_state_ops = {
+	.begin = apple_sleep_s2idle_begin,
+	.end = apple_sleep_s2idle_end,
+};
+
 static const struct platform_s2idle_ops apple_sleep_s2idle_ops = {
+	.begin = apple_sleep_s2idle_begin,
 	.prepare_late = apple_sleep_s2idle_prepare_late,
 	.restore_early = apple_sleep_s2idle_restore_early,
 	.end = apple_sleep_s2idle_end,
@@ -11121,6 +11129,8 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	    s->soc->s2idle_ps_extra.count || s->soc->s2idle_aon_off.count ||
 	    s->apcie_phy_tunable)
 		s2idle_set_ops(&apple_sleep_s2idle_ops);
+	else
+		s2idle_set_ops(&apple_sleep_s2idle_state_ops);
 	/* A binned part sleeps as the full one does: probe checked each of its cores. */
 	if (s->fewer_cpus)
 		dev_info(dev, "%u of the profile's %u CPUs (a binned part)\n",

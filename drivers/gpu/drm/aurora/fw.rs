@@ -312,9 +312,8 @@ pub(crate) struct ClassicRenderPipe {
 
 pub(crate) const CLASSIC_RENDER_MAX_PAIRS: usize = 20;
 
-/// How long a scrubbed render pair stays cached with its pool (about 250 MiB) before the scrub
-/// work frees the pool. The lowest such pair keeps it, as [`IdlePool::shrink_step`] keeps a
-/// graph, so a new client usually needn't wait for one to be built.
+/// The lowest returned pair or unheld graph gets a longer reuse window than the others.
+pub(crate) const WARM_POOL_IDLE: Delta = Delta::from_millis(30_000);
 pub(crate) const CLASSIC_RENDER_TRIM_IDLE: Delta = Delta::from_millis(5000);
 
 pub(crate) const CLASSIC_COMP_MAX_PIPES: usize = 32;
@@ -661,26 +660,30 @@ impl<G: PooledGraph, const N: usize> IdlePool<G, N> {
     }
 
     pub(crate) fn shrink_step(&mut self, now: Instant<Monotonic>, held: u64) -> ShrinkStep {
-        let unheld = self.warm() & !held;
-        let mut rest = unheld & unheld.wrapping_sub(1);
+        let mut rest = self.warm() & !held;
+        let warm = rest.trailing_zeros() as usize;
         let mut next: Option<Delta> = None;
         while rest != 0 {
             let i = rest.trailing_zeros() as usize;
             rest &= rest - 1;
             let Some(e) = self.slots.get_mut(i).and_then(Option::as_mut) else { continue; };
-            let left = SKSM_GRAPH_IDLE_SHRINK - (now - e.since);
-            if left.is_negative() || left.is_zero() {
-                if e.graph.firmware_done() {
-                    e.graph.shrink();
-                    return ShrinkStep::Shrunk(i);
-                }
-            } else { next = Some(next.map_or(left, |n| n.min(left))); }
+            let delay = if i == warm { WARM_POOL_IDLE } else { SKSM_GRAPH_IDLE_SHRINK };
+            let left = delay - (now - e.since);
+            let retry = if left > Delta::ZERO {
+                left
+            } else if !e.graph.firmware_done() {
+                SKSM_GRAPH_IDLE_SHRINK
+            } else {
+                e.graph.shrink();
+                return ShrinkStep::Shrunk(i);
+            };
+            next = Some(next.map_or(retry, |n| n.min(retry)));
         }
         ShrinkStep::Wait(next)
     }
 
     /// Shrinks every unheld warm graph whose firmware work has finished,
-    /// including the last warm graph normally retained by [`Self::shrink_step`].
+    /// without waiting for the normal idle deadlines.
     pub(crate) fn shrink_all_warm(&mut self, held: u64) -> usize {
         let mut rest = self.warm() & !held;
         let mut shrunk = 0usize;
@@ -842,26 +845,23 @@ pub(crate) enum CachedPairStep {
 /// What the scrub work does next with the cached render pairs. `pairs[i]` is the owner of
 /// cached pair `i`'s pool (0 once scrubbed) and how long the pair has been idle, or `None` if it
 /// is leased, has no pool or was never built. A pair a VM rendered on is scrubbed
-/// `CLASSIC_REINIT_IDLE` after it came back; a scrubbed one but the lowest loses its pool
-/// `CLASSIC_RENDER_TRIM_IDLE` after it came back, if `trim` allows it then, else it is tried
-/// again that much later.
+/// `CLASSIC_REINIT_IDLE` after it came back. The lowest scrubbed pair gets `WARM_POOL_IDLE`
+/// from return, the rest `CLASSIC_RENDER_TRIM_IDLE`. Pressure bypasses both idle deadlines.
 pub(crate) fn cached_pair_step_ex(
     pairs: &[Option<(u64, Delta)>], trim: bool, keep_warm: bool,
 ) -> CachedPairStep {
     let mut next: Option<Delta> = None;
     let mut due = None;
-    let mut warm_kept = !keep_warm;
+    let mut delay = WARM_POOL_IDLE;
     for (id, pair) in pairs.iter().enumerate() {
         let Some((owner, idle)) = *pair else { continue; };
         let left = if owner != 0 {
             let left = crate::vm::CLASSIC_REINIT_IDLE - idle;
             if left <= Delta::ZERO { return CachedPairStep::Scrub(id); }
             left
-        } else if !warm_kept {
-            warm_kept = true;
-            continue;
         } else {
-            let left = if keep_warm { CLASSIC_RENDER_TRIM_IDLE - idle } else { Delta::ZERO };
+            let left = if keep_warm { delay - idle } else { Delta::ZERO };
+            delay = CLASSIC_RENDER_TRIM_IDLE;
             if left > Delta::ZERO {
                 left
             } else if !trim {
@@ -11511,6 +11511,15 @@ impl Firmware {
             self.reclaim_quarantined_classic();
             self.classic_wake_all_waiters();
         }
+        if self.is_healthy() && !self.shutdown_done.load(Ordering::Acquire)
+            && !self.sleep_paused.load(Ordering::Acquire)
+        {
+            if self.spec.is_classic() {
+                shim::delayed_work_arm(self.classic_scrub_work(), 1);
+            } else if !self.spec.is_tier3() {
+                self.arm_sksm_idle_shrink(Delta::from_millis(1));
+            }
+        }
     }
 
     fn retire_all_slots_locked(slots: &[Option<SlotEntry>]) {
@@ -11977,9 +11986,6 @@ impl Firmware {
         self.quarantined_classic_render.lock().iter().any(Option::is_some)
     }
 
-    /// Scrubs the cached render pairs VMs rendered on and frees the pools of the idle ones
-    /// ([`cached_pair_step`]). None is freed while a render pair is quarantined after a hang. The
-    /// kick gate keeps GPU recovery and system sleep out meanwhile.
     /// Ask the idle pool work item to drop even the last warm cached graph or
     /// Classic render pool immediately under memory pressure. Lockless and safe
     /// to call from reclaim paths.
@@ -12000,6 +12006,9 @@ impl Firmware {
         }
     }
 
+    /// Scrubs the cached render pairs VMs rendered on and frees the pools of the idle ones
+    /// ([`cached_pair_step`]). None is freed while a render pair is quarantined after a hang. The
+    /// kick gate keeps GPU recovery and system sleep out meanwhile.
     fn run_classic_scrub(&self) {
         let mut pressed = false;
         let next = loop {
@@ -12049,7 +12058,7 @@ impl Firmware {
             pool.in_use &= !(1u32 << id);
         };
         if let Some(delay) = next {
-            let ms = delay.as_millis_ceil().clamp(1, i64::from(u32::MAX)) as u32;
+            let ms = delay.min(CLASSIC_RENDER_TRIM_IDLE).as_millis_ceil() as u32;
             shim::delayed_work_arm(self.classic_scrub_work(), ms);
         }
     }
@@ -12066,8 +12075,10 @@ impl Firmware {
             let i = idx as usize;
             if i < SKSM_COMP_GRAPH_SLOTS {
                 let dirty = g.scrub_pending();
+                let warm = g.warm();
                 g.ctx.note_retained();
                 self.sksm_comp_graphs.lock().put(i, g, Instant::now());
+                if warm { self.arm_sksm_idle_shrink(SKSM_GRAPH_IDLE_SHRINK); }
                 if dirty { self.arm_sksm_scrub(); }
             }
         }
@@ -12326,6 +12337,7 @@ impl Firmware {
         let id = slot_id as usize;
         if id < SKSM_RENDER_GRAPH_SLOTS {
             let dirty = g.as_ref().is_some_and(|graph| graph.scrub_pending());
+            let warm = g.as_ref().is_some_and(|graph| graph.warm());
             let mut pool = self.sksm_render_graphs.lock();
             if let Some(graph) = g {
                 graph.ctx.note_retained();
@@ -12333,6 +12345,7 @@ impl Firmware {
             }
             pool.in_use &= !(1u32 << id);
             drop(pool);
+            if warm { self.arm_sksm_idle_shrink(SKSM_GRAPH_IDLE_SHRINK); }
             if dirty { self.arm_sksm_scrub(); }
         }
     }
@@ -12412,7 +12425,6 @@ impl Firmware {
             let held = self.sksm_comp_qids_held();
             if pressed {
                 pool.shrink_all_warm(held);
-                break None;
             }
             match pool.shrink_step(Instant::now(), held) {
                 ShrinkStep::Shrunk(_) => {}
@@ -12427,7 +12439,6 @@ impl Firmware {
             let held = u64::from(pool.in_use);
             if pressed {
                 pool.graphs.shrink_all_warm(held);
-                break;
             }
             match pool.graphs.shrink_step(Instant::now(), held) {
                 ShrinkStep::Shrunk(_) => {}
@@ -12437,6 +12448,7 @@ impl Firmware {
                 }
             }
         }
+        next = next.map(|delay| delay.min(SKSM_GRAPH_IDLE_SHRINK));
         if self.is_g17p()
             && !self.shutdown_done.load(Ordering::Acquire) && self.is_healthy() {
             let Some(_gate) = self.try_enter_kick_gate() else { return; };

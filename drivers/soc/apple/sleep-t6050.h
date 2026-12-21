@@ -935,7 +935,7 @@ static int t6050_sleep_cpu_prepare(u64 mpidr)
 
 	/* Only for a kernel running at EL2 with VHE */
 	if (!is_kernel_in_hyp_mode() ||
-	    (read_sysreg(hcr_el2) & (HCR_E2H | HCR_TGE)) != (HCR_E2H | HCR_TGE))
+	    (read_sysreg(hcr_el2) & (HCR_EL2_E2H | HCR_EL2_TGE)) != (HCR_EL2_E2H | HCR_EL2_TGE))
 		return -EOPNOTSUPP;
 	if (!c->changed) {
 		c->saved = read_sysreg_s(M5_C1_6);

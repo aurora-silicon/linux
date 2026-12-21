@@ -89,7 +89,7 @@ mod tests {
                 Some(v) => v,
                 None => {
                     let has_value = false;
-                    kernel::kunit_assert!("aurora_gpu", c"aurora_core.rs", 0, has_value);
+                    kernel::kunit_assert!("aurora_gpu", has_value);
                     return Default::default();
                 }
             }
@@ -99,21 +99,21 @@ mod tests {
     #[allow(unused)]
     macro_rules! check_words {
         ($rd:ident, $b:expr; $($o:expr => $v:expr),+ $(,)?) => {
-            $(kernel::kunit_assert_eq!("aurora_gpu", c"aurora_core.rs", 0, $rd($b, $o), $v);)+
+            $(kernel::kunit_assert_eq!("aurora_gpu", $rd($b, $o), $v);)+
         };
     }
 
     #[allow(unused)]
     macro_rules! eqs {
         ($($lhs:expr => $rhs:expr),+ $(,)?) => {
-            $(kernel::kunit_assert_eq!("aurora_gpu", c"aurora_core.rs", 0, ($lhs), ($rhs));)+
+            $(kernel::kunit_assert_eq!("aurora_gpu", ($lhs), ($rhs));)+
         };
     }
 
     #[allow(unused)]
     macro_rules! checks {
         ($($cond:expr),+ $(,)?) => {
-            $(kernel::kunit_assert!("aurora_gpu", c"aurora_core.rs", 0, $cond);)+
+            $(kernel::kunit_assert!("aurora_gpu", $cond);)+
         };
     }
 
@@ -5067,8 +5067,8 @@ mod tests {
         let dirty = |idle: Delta| Some((7u64, idle));
         eqs!(TRIM => ms(5000), step(&[], true) => Wait(None),
             step(&[None, None], true) => Wait(None),
-            step(&[clean(60_000)], true) => Wait(None),
-            step(&[None, clean(60_000)], true) => Wait(None),
+            step(&[clean(60_000)], true) => Trim(0),
+            step(&[None, clean(60_000)], true) => Trim(1),
             step(&[clean(0), clean(4000)], true) => Wait(Some(ms(1000))),
             step(&[clean(0), clean(5000)], true) => Trim(1),
             step(&[clean(9000), None, clean(6000), clean(7000)], true) => Trim(2),
@@ -5079,6 +5079,23 @@ mod tests {
             step(&[dirty(TRIM), clean(9000)], true) => Scrub(0),
             step(&[clean(0), clean(9000), dirty(REINIT)], true) => Scrub(2),
             step(&[dirty(REINIT - ms(1)), clean(0), clean(4999)], true) => Wait(Some(ms(1))));
+    }
+
+    #[test] fn test_classic_warm_pair_release() {
+        use fw::{cached_pair_step as step, CachedPairStep::*, PairLease};
+        use kernel::time::Delta;
+        let ms = Delta::from_millis;
+        let clean = |idle| Some((0u64, ms(idle)));
+        eqs!(fw::WARM_POOL_IDLE => ms(30_000),
+            step(&[clean(29_999), clean(200)], true) => Wait(Some(ms(1))),
+            fw::classic_pair_pick(&[PairLease::Taken, PairLease::Owned(0)], 42) => Some((1, false)),
+            step(&[None, None], true) => Wait(None),
+            step(&[None, Some((42, vm::CLASSIC_REINIT_IDLE))], true) => Scrub(1),
+            step(&[None, clean(50)], true) => Wait(Some(ms(29_950))),
+            step(&[None, clean(29_999)], true) => Wait(Some(ms(1))),
+            step(&[None, clean(30_000)], false) => Wait(Some(fw::CLASSIC_RENDER_TRIM_IDLE)),
+            step(&[None, clean(30_000)], true) => Trim(1),
+            step(&[None, None], true) => Wait(None));
     }
 
     #[test] fn test_classic_reclaim_shared_render_pair() {
@@ -6586,26 +6603,61 @@ mod tests {
             pool.shrink_step(t5, 0) => Shrunk(6), pool.shrink_step(t5, 0) => Wait(Some(ms(4000))),
             pool.warm() => (1 << 1) | (1 << 7), pool.occupied() => 0b1101_0110,
             pool.shrink_step(t0 + ms(9000), 0) => Shrunk(7),
-            pool.shrink_step(t0 + ms(600_000), 0) => Wait(None),
+            pool.shrink_step(t0 + ms(29_999), 0) => Wait(Some(ms(1))),
             pool.warm() => 1 << 1, pool.occupied() => 0b1101_0110,
             fw::render_checkout_slot(0, pool.warm() as u32, pool.occupied() as u32) => Some(1),
-            bulks.load(Relaxed) => 4, kept.load(Relaxed) => 0);
+            bulks.load(Relaxed) => 4, kept.load(Relaxed) => 0,
+            pool.shrink_step(t0 + ms(30_000), 0) => Shrunk(1),
+            pool.shrink_step(t0 + ms(30_000), 0) => Wait(None),
+            pool.warm() => 0, pool.occupied() => 0b1101_0110,
+            bulks.load(Relaxed) => 5, kept.load(Relaxed) => 0);
         let mut out = ok!(pool.take(6)); checks!(out.bulk.is_none());
         out.bulk = Some(TestBulk(&bulks)); pool.put(6, out, t0 + ms(600_000));
-        eqs!(pool.shrink_step(t0 + ms(600_001), 0) => Wait(Some(ms(4999))));
+        eqs!(pool.shrink_step(t0 + ms(600_001), 0) => Wait(Some(ms(29_999))));
         pool.clear(); eqs!(bulks.load(Relaxed) => 6, kept.load(Relaxed) => 5);
         let mut pool = fw::IdlePool::<TestGraph<'_>, 8>::new();
         for i in [0, 1, 2] { pool.put(i, ok!(g(true)), t0); }
         let (out, t10) = (pool.take(1), t0 + ms(10_000)); checks!(out.is_some());
-        eqs!(pool.shrink_step(t10, 1 << 0) => Wait(None), pool.warm() => (1 << 0) | (1 << 2),
-            pool.shrink_step(t10, 0) => Shrunk(2), pool.shrink_step(t10, 0) => Wait(None));
+        eqs!(pool.shrink_step(t10, 1 << 0) => Wait(Some(ms(20_000))),
+            pool.warm() => (1 << 0) | (1 << 2), pool.shrink_step(t10, 0) => Shrunk(2),
+            pool.shrink_step(t10, 0) => Wait(Some(ms(20_000))));
         if let Some(out) = out { pool.put(1, out, t10); }
         eqs!(pool.shrink_step(t0 + ms(12_000), 0) => Wait(Some(ms(3000))),
             pool.shrink_step(t0 + ms(15_000), 0) => Shrunk(1),
             pool.warm() => 1 << 0, pool.occupied() => 0b0111);
         pool.put(3, ok!(g(false)), t0);
-        eqs!(pool.shrink_step(t10, 0) => Wait(None), pool.warm() => (1 << 0) | (1 << 3));
+        eqs!(pool.shrink_step(t0 + ms(15_000), 0) => Wait(Some(ms(5000))),
+            pool.warm() => (1 << 0) | (1 << 3));
         pool.clear(); eqs!(bulks.load(Relaxed) => 10, kept.load(Relaxed) => 9);
+    }
+
+    #[test]
+    fn test_sksm_warm_graph_reuse() {
+        use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        use fw::ShrinkStep::{Shrunk, Wait};
+        use kernel::time::{Delta, Instant, Monotonic};
+        let (ms, start) = (Delta::from_millis, Instant::<Monotonic>::now());
+        let (kept, bulks) = (AtomicU32::new(0), AtomicU32::new(0));
+        let mut pool = fw::IdlePool::<TestGraph<'_>, 4>::new();
+        pool.put(2, ok!(TestGraph::new([0; 64], &kept, &bulks, true)), start);
+        for round in 0..3 {
+            let checkout = start + ms(round * 30_000 + 29_999);
+            eqs!(pool.shrink_step(checkout, 0) => Wait(Some(ms(1))));
+            let graph = ok!(pool.take(2));
+            checks!(graph.bulk.is_some());
+            eqs!(pool.shrink_step(checkout + ms(1), 0) => Wait(None), bulks.load(Relaxed) => 0);
+            pool.put(2, graph, checkout + ms(1));
+        }
+        let expiry = start + ms(120_000);
+        eqs!(pool.shrink_step(expiry - ms(1), 0) => Wait(Some(ms(1))),
+            pool.shrink_step(expiry, 1 << 2) => Wait(None), bulks.load(Relaxed) => 0,
+            pool.shrink_step(expiry, 0) => Shrunk(2), bulks.load(Relaxed) => 1,
+            pool.occupied() => 1 << 2, kept.load(Relaxed) => 0);
+        pool.put(1, ok!(TestGraph::new([0; 64], &kept, &bulks, false)), expiry);
+        let due = expiry + ms(30_000);
+        eqs!(pool.shrink_step(due, 0) => Wait(Some(fw::SKSM_GRAPH_IDLE_SHRINK)),
+            pool.shrink_step(due + ms(5000), 0) => Wait(Some(fw::SKSM_GRAPH_IDLE_SHRINK)),
+            pool.warm() => 1 << 1, bulks.load(Relaxed) => 1);
     }
 
     #[test]
@@ -6630,7 +6682,7 @@ mod tests {
         let pairs = [Some((0u64, ms(10))), Some((42u64, ms(100)))];
         eqs!(
             fw::cached_pair_step_ex(&pairs, true, true) => Scrub(1),
-            fw::cached_pair_step_ex(&[Some((0u64, ms(10)))], true, true) => Wait(None),
+            fw::cached_pair_step_ex(&[Some((0u64, ms(10)))], true, true) => Wait(Some(ms(29_990))),
             fw::cached_pair_step_ex(&[Some((0u64, ms(10)))], true, false) => Trim(0),
             fw::cached_pair_step_ex(&[Some((0u64, ms(10)))], false, false)
                 => Wait(Some(fw::CLASSIC_RENDER_TRIM_IDLE))
@@ -6699,7 +6751,7 @@ mod tests {
         }
         let (t5, t10) = (t0 + ms(5000), t0 + ms(10_000));
         eqs!(pool.shrink_step(t5, 0) => Shrunk(1), pool.shrink_step(t5, 0) => Shrunk(2),
-            pool.shrink_step(t5, 0) => Wait(None),
+            pool.shrink_step(t5, 0) => Wait(Some(ms(25_000))),
             bulks.load(Relaxed) => 2, kept.load(Relaxed) => 0);
         for (i, &addr) in addrs.iter().enumerate() {
             let mut g = ok!(pool.take(i));
@@ -11774,7 +11826,7 @@ mod tests {
         let b2 = ok!(queue::QueueBudget::with_limit(1));
         let c2 = b2.charge(1);
         assert!(b2.full());
-        ok!(kernel::workqueue::system().try_spawn(GFP_KERNEL, move || {
+        ok!(kernel::workqueue::system_percpu().try_spawn(GFP_KERNEL, move || {
             kernel::time::delay::fsleep(kernel::time::Delta::from_millis(20));
             drop(c2);
         }));
@@ -11788,7 +11840,7 @@ mod tests {
         let _held = b3.charge(1);
         assert!(b3.full());
         let b3_wake = b3.clone();
-        ok!(kernel::workqueue::system().try_spawn(GFP_KERNEL, move || {
+        ok!(kernel::workqueue::system_percpu().try_spawn(GFP_KERNEL, move || {
             kernel::time::delay::fsleep(kernel::time::Delta::from_millis(20));
             b3_wake.close();
         }));

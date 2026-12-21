@@ -55,6 +55,7 @@
 #include "dcp-hdcp-drv.h"
 #include "dcp-edr.h"
 #include "dcp-internal.h"
+#include "epic/dpavserv-edid.h"
 #include "iomfb.h"
 #include "iomfb_internal.h"
 #include "iomfb_m4.h"
@@ -5204,17 +5205,18 @@ int dcp_get_modes(struct drm_connector *connector)
 			 */
 			if (PTR_ERR(edid) == -ENODEV) {
 				dev_dbg(dcp->dev, "no EDID source\n");
-			} else if (PTR_ERR(edid) == -ENODATA &&
+			} else if (dpavserv_edid_retryable(PTR_ERR(edid)) &&
 				   dcpavserv_edid_retry(dcp, service_epoch)) {
 				/*
 				 * After resume the firmware publishes the AV service
 				 * before its link to the sink is back, and answers a
-				 * read then without data; probe again once it has read
-				 * the sink.
+				 * read then without data, or with part of it when AUX
+				 * transfers failed; probe again once it has read the
+				 * sink.
 				 */
 				dev_dbg(dcp->dev, "sink EDID not read yet, probing again\n");
 			} else {
-				if (PTR_ERR(edid) == -ENODATA)
+				if (dpavserv_edid_retryable(PTR_ERR(edid)))
 					missing_edid_exhausted = true;
 				dev_warn(dcp->dev, "copy_edid failed: %pe\n", edid);
 			}
