@@ -16443,10 +16443,16 @@ impl Queue {
     /// Gives idle second render graphs back while the open queues want more graphs than there are,
     /// at most `max` of them.
     fn reclaim_render_siblings(&self, max: usize) {
+        if !self.fw.is_healthy() {
+            return;
+        }
+        /* Releasing render graphs issues firmware requests: never while it sleeps. */
+        let Some(_gate) = self.fw.try_enter_kick_gate() else { return; };
         type Reclaimed = (RenderSibling, Arc<Vm>, Arc<Firmware>);
         let mut reclaimed: KVec<Reclaimed> =
             KVec::with_capacity(crate::fw::SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL).unwrap_or_default();
         let mut overflow: Option<Reclaimed> = None;
+        let until = shim::timer_ns().saturating_add(RENDER_SIBLING_BACKOFF_NS);
         {
             let mut owners = self.fw.render_sibling_owners().lock();
             'outer: for bound in [false, true] {
@@ -16459,29 +16465,46 @@ impl Queue {
                     let q = unsafe { &*owners[i].0 };
                     let taken = match q.inner.try_lock() {
                         Some(mut g)
-                            if g.render_sibling.is_some() == bound && !q.render_busy(&g, 1)
+                            if bound
+                                && q.render_sibling_vacatable(&g, q.spec.is_m5_family())
                                 && !g.render_sibling.as_ref().is_some_and(|sib| {
                                     render_sibling_pinned(
                                         sib.graph.bulk.is_some(), q.g17p_claimed(true),
                                     )
-                                })
-                                && (q.spec.is_m5_family() || !g.kept_any()) => {
-                            // The firmware may still have to read an install item of a graph that
-                            // has no work yet.
-                            if g.render_sibling.as_ref().is_some_and(|s| !s.graph.items_consumed())
-                            {
-                                i += 1;
-                                continue;
-                            }
+                                }) =>
+                        {
                             // Kept stamps stay in flight until take_set. It queues
                             // the replay under this same lock before releasing it.
                             g.render_sibling_claimed = false;
+                            if !q.spec.is_m5_family() {
+                                g.render_sibling_backoff_until = until;
+                            }
                             if g.forget_sibling(q.render_pairs) && !q.spec.is_m5_family() {
                                 bump(&G17P_PAIR_STATS.sibling_unused);
                             }
                             let sib = g.take_render_sibling();
                             q.sync_has_sibling_stamps(&g);
                             Some((sib, q.vm.clone(), q.fw.clone()))
+                        }
+                        Some(mut g)
+                            if !bound
+                                && g.render_sibling.is_none()
+                                && g.render_sibling_claimed
+                                && g.closed == Closed::Open
+                                && !g.destroyed
+                                && !q.render_busy(&g, 1)
+                                && (q.spec.is_m5_family() || !g.kept_any())
+                                && !q.g17p_claimed(true) =>
+                        {
+                            g.render_sibling_claimed = false;
+                            if !q.spec.is_m5_family() {
+                                g.render_sibling_backoff_until = until;
+                            }
+                            if g.forget_sibling(q.render_pairs) && !q.spec.is_m5_family() {
+                                bump(&G17P_PAIR_STATS.sibling_unused);
+                            }
+                            q.sync_has_sibling_stamps(&g);
+                            Some((None, q.vm.clone(), q.fw.clone()))
                         }
                         _ => None,
                     };
@@ -16536,7 +16559,9 @@ impl Queue {
             return false;
         }
         g.render_sibling.as_ref().is_some_and(|sib| {
-            sib.graph.is_drained()
+            // The firmware may still have to read an install item before any work runs.
+            sib.graph.items_consumed()
+                && sib.graph.is_drained()
                 && !sib.graph.ctx.killed()
                 && !self.fw.channel_ack_pending(&sib.graph.qids(), true)
                 && !sib.slot.traversal_running()
@@ -16581,6 +16606,9 @@ impl Queue {
     /// of every queue (this one too) whose second pair has no render in flight, and back off
     /// their claims ([`RENDER_SIBLING_BACKOFF_NS`]). How many were given back.
     fn vacate_idle_render_siblings(&self) -> usize {
+        if !self.fw.is_healthy() {
+            return 0;
+        }
         /* Releasing render graphs issues firmware requests: never while it sleeps. */
         let Some(_gate) = self.fw.try_enter_kick_gate() else { return 0; };
         type Vacated = (RenderSibling, Arc<Vm>, Arc<Firmware>);
@@ -16959,6 +16987,7 @@ impl Queue {
              * either publishes before this takes everything or finds the queue closed. */
             if self.g17p_claimed(false) || self.g17p_claimed(true) { return Some(Next::Later); }
             if !g.closed.close(true) { return None; }
+            g.render_sibling_claimed = false;
             g.mesh_ticket = [None, None];
             let held = g.take_held();
             self.sync_has_sibling_stamps(&g);
@@ -16966,6 +16995,7 @@ impl Queue {
         };
         self.budget.close();
         self.cancel_backlog(EIO);
+        self.unclaim_render_sibling();
         self.unclaim_g17p_pools();
         let released = self.release_held(held);
         let quarantined = released.quarantined_vm;
