@@ -1836,6 +1836,22 @@ impl ChipSpec {
         }
     }
 
+    /// Whether the GPU exposes the M5 Region C host power budget and shared power-policy
+    /// primary limiter for the host thermal governor (real M5/G18G silicon, excluding G17P
+    /// silicon running the common 26B123 graph).
+    #[inline]
+    pub(crate) const fn has_m5_thermal_governor(&self) -> bool {
+        self.is_m5_family() && !self.is_g17p_silicon()
+    }
+
+    /// Whether the M5 shared power-policy block carries the GPU power draw word at
+    /// `M5_POLICY_GPU_POWER` (`0xad4`, multi-cluster M5 Pro/Max/Ultra only; single-cluster
+    /// common26 policy layouts omit it).
+    #[inline]
+    pub(crate) const fn has_m5_policy_gpu_power(&self) -> bool {
+        self.has_m5_thermal_governor() && !self.is_j813_forms()
+    }
+
     /// Whether the GPU uses the J813 / Common 26B123 mailbox-only SKSM wire forms.
     #[inline]
     pub(crate) const fn is_j813_forms(&self) -> bool {
