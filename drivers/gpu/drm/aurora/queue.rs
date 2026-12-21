@@ -6552,12 +6552,28 @@ impl Drop for BudgetCharge {
     }
 }
 
+struct Tier3QueueLease(Arc<Firmware>);
+
+impl Tier3QueueLease {
+    fn acquire(fw: Arc<Firmware>) -> Result<Self> {
+        fw.try_take_tier3_queue()?;
+        Ok(Self(fw))
+    }
+}
+
+impl Drop for Tier3QueueLease {
+    fn drop(&mut self) {
+        self.0.release_tier3_queue();
+    }
+}
+
 #[pin_data(PinnedDrop)]
 pub(crate) struct Queue {
     pub(crate) id: u32,
-    /// The compute QID this queue holds, [`NO_QID`] while it holds none: a G17P queue opened
-    /// when every QID was taken gets one at its first compute, and an idle queue's goes back
-    /// when another client needs one ([`park_idle_queue`]).
+    /// The compute QID this queue holds, [`NO_QID`] while it holds none: Tier 3 queues share
+    /// the firmware's fixed rings and never allocate a hardware QID; a G17P queue opened when
+    /// every QID was taken gets one at its first compute, and an idle queue's goes back when
+    /// another client needs one ([`park_idle_queue`]).
     qid: AtomicU32,
     event_id: u32,
     pub(crate) usc_exec_base: u64,
@@ -6578,6 +6594,7 @@ pub(crate) struct Queue {
     render_pairs: usize,
     compute_policy: Option<M5Policy>,
     fw: Arc<Firmware>,
+    _tier3_lease: Option<Tier3QueueLease>,
     dev: ARef<AuroraDrmDevice>,
     ring_bo: ARef<AuroraBo>,
     progress_bo: ARef<AuroraBo>,
@@ -7710,12 +7727,21 @@ impl Queue {
         let comp_log = ComputeLog::new()?;
         /* A G17P queue opened while every compute QID is taken gets one at its first compute
          * (`Queue::compute_qid`), so the device takes more open queues than QIDs. */
+        let tier3_lease = if spec.is_tier3() {
+            Some(Tier3QueueLease::acquire(fw.clone())?)
+        } else {
+            None
+        };
         let parkable = fw.is_g17p();
         if parkable && fw.sksm_queue_count() >= crate::fw::SKSM_QUEUE_LIMIT { return Err(ENOSPC); }
-        let qid = match fw.alloc_qid() {
-            Ok(qid) => qid,
-            Err(e) if e == ENOSPC && parkable => NO_QID,
-            Err(e) => return Err(e),
+        let qid = if spec.is_tier3() {
+            NO_QID
+        } else {
+            match fw.alloc_qid() {
+                Ok(qid) => qid,
+                Err(e) if e == ENOSPC && parkable => NO_QID,
+                Err(e) => return Err(e),
+            }
         };
         let (event_id, mut classic_comp, user_stamp_cpu, stamp_base) = if spec.is_classic() {
             let pipe = match fw.checkout_classic_comp_pipe(qid) {
@@ -7784,6 +7810,7 @@ impl Queue {
                 num_cores: num_cores.max(1),
                 compute_policy: if spec.is_m5_family() { compute_policy } else { None },
                 fw,
+                _tier3_lease: tier3_lease,
                 dev: ARef::from(&**ddev),
                 ring_bo,
                 progress_bo,

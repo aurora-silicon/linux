@@ -6821,6 +6821,42 @@ mod tests {
             !Q::Queue.kept(), !Q::SksmRenderGraph.kept());
     }
     #[test]
+    fn test_tier3_queue_pool_and_lease() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use file::QuotaKind as Q;
+
+        let t6000 = ok!(chip::lookup_by_id(0x6000));
+        let t8112 = ok!(chip::lookup_by_id(0x8112));
+        let t8132 = ok!(chip::lookup_by_id(0x8132));
+        let t8142 = ok!(chip::lookup_by_id(0x8142));
+        eqs!(
+            t6000.queue_pool() => chip::TIER3_QUEUE_LIMIT,
+            t8112.queue_pool() => chip::TIER3_QUEUE_LIMIT,
+            t8132.queue_pool() => chip::MAX_QUEUE_POOL,
+            t8142.queue_pool() => chip::MAX_QUEUE_POOL
+        );
+        checks!(chip::TIER3_QUEUE_LIMIT > chip::MAX_QUEUE_POOL);
+
+        let quota = ok!(file::FileQuota::new(t6000));
+        eqs!(quota.pool(Q::Queue) => chip::TIER3_QUEUE_LIMIT);
+        let mut claims = KVec::new();
+        for _ in 0..(chip::MAX_QUEUE_POOL + 16) {
+            ok!(claims.push(ok!(quota.claim(Q::Queue)), GFP_KERNEL));
+        }
+        eqs!(quota.held(Q::Queue) => chip::MAX_QUEUE_POOL + 16);
+        drop(claims);
+
+        let count = AtomicU32::new(0);
+        for _ in 0..4 {
+            assert!(fw::tier3_queue_try_inc(&count, 4).is_ok());
+        }
+        eqs!(fw::tier3_queue_try_inc(&count, 4).err() => Some(ENOSPC),
+            count.load(Ordering::Acquire) => 4);
+        count.fetch_sub(1, Ordering::AcqRel);
+        assert!(fw::tier3_queue_try_inc(&count, 4).is_ok());
+        eqs!(count.load(Ordering::Acquire) => 4);
+    }
+    #[test]
     fn test_killed_sched_page_parked_per_context() {
         use crate::fw::{FwObj, KilledSchedPages, SKSM_COMP_QID_BASE};
         let page = |va: u64| { let mut p = FwObj::empty(); p.gpu_va = va; p };

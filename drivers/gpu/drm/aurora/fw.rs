@@ -393,6 +393,19 @@ pub(crate) const SKSM_RENDER_GRAPH_SLOTS: usize = SKSM_COMP_GRAPH_SLOTS;
 /// client needs one, so more clients than slots can stay open.
 pub(crate) const SKSM_QUEUE_LIMIT: usize = 3 * SKSM_COMP_GRAPH_SLOTS;
 
+pub(crate) fn tier3_queue_try_inc(count: &AtomicU32, limit: u32) -> Result {
+    let mut cur = count.load(Ordering::Acquire);
+    loop {
+        if cur >= limit {
+            return Err(ENOSPC);
+        }
+        match count.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Ok(()),
+            Err(next) => cur = next,
+        }
+    }
+}
+
 const SKSM_LOW_RENDER_PAIRS: u32 = SKSM_COMP_QID_BASE / 2;
 
 pub(crate) const fn sksm_render_pair_qids(pair: u32) -> (u32, u32) {
@@ -5467,6 +5480,7 @@ pub(crate) struct Firmware {
     classic_coalesce_err: AtomicI32,
     tier3_recheck_step: AtomicU8,
     tier3_epilogue_tries: AtomicU8,
+    tier3_open_queues: AtomicU32,
     progress_watchdog: AtomicU64,
     wedged_work: AtomicU64,
     kick_in_flight: AtomicU32,
@@ -6176,6 +6190,7 @@ impl Firmware {
                 classic_coalesce_err: AtomicI32::new(0),
                 tier3_recheck_step: AtomicU8::new(0),
                 tier3_epilogue_tries: AtomicU8::new(0),
+                tier3_open_queues: AtomicU32::new(0),
                 kick_in_flight: AtomicU32::new(0), classic_last_fault_info: AtomicU64::new(0),
                 classic_last_fault_addr: AtomicU64::new(0),
                 classic_fault_read_deferred: AtomicBool::new(false),
@@ -6884,6 +6899,14 @@ impl Firmware {
         );
         *self.tier3.lock() = Some(rt);
         Ok(())
+    }
+
+    pub(crate) fn try_take_tier3_queue(&self) -> Result {
+        tier3_queue_try_inc(&self.tier3_open_queues, crate::chip::TIER3_QUEUE_LIMIT)
+    }
+
+    pub(crate) fn release_tier3_queue(&self) {
+        self.tier3_open_queues.fetch_sub(1, Ordering::AcqRel);
     }
 
     pub(crate) fn tier3_source_gen(&self) -> Option<u64> {

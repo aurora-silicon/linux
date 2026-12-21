@@ -19,7 +19,7 @@ use kernel::sync::{new_mutex, Arc, Mutex};
 use kernel::uaccess::UserSlice;
 use kernel::uapi;
 
-use crate::chip::{ChipSpec, MAX_QUEUE_POOL, PAGE_SIZE};
+use crate::chip::{ChipSpec, PAGE_SIZE};
 use crate::driver::{AuroraDrmDevice, AuroraDrmDriver, AuroraRegData};
 use crate::fence::{EngineTime, ENGINE_COMPUTE, ENGINE_RENDER, ENGINE_TILING};
 use crate::fw::Firmware;
@@ -123,7 +123,7 @@ impl FileQuota {
             pin_init!(Self {
                 pools: [
                     spec.user_asid_count() as u32,
-                    MAX_QUEUE_POOL,
+                    spec.queue_pool(),
                     crate::fw::SKSM_RENDER_GRAPH_SLOTS as u32,
                     crate::fw::CLASSIC_RENDER_MAX_PAIRS as u32,
                     MAX_DEVICE_VMS,
