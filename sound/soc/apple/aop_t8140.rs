@@ -49,6 +49,7 @@ use core::{
 };
 
 use crate::aop_mic as mic;
+use crate::aop_spkr::{dmaengine_hw, PCM_PERIOD_BYTES_MIN};
 use kernel::{
     bindings,
     c_str,
@@ -145,11 +146,6 @@ const AUDIO_RET_BUSY: u32 = 0xe00002d5;
 const SPKR_POWER_STATE_PW0: u32 = from_fourcc(b"pw0 ");
 const SPKR_POWER_STATE_PWRD: u32 = from_fourcc(b"pwrd");
 
-/// Leaf power-up attempts with the fabric raised (see `PowerDomain::get`): a
-/// fallback, since the low-power microphone's first report already proves
-/// the fabric up.  Any retry is logged with the attempts it took.
-const PD_GET_RAISED_ATTEMPTS: u32 = 60;
-const PD_GET_RETRY_MS: i64 = 10;
 /// The fabric comes up some tens to hundreds of milliseconds after the
 /// low-power microphone is asked to run (45–200 ms measured at boot); its
 /// first report proves the stream, and so the fabric, is up. Wait for it
@@ -366,40 +362,32 @@ impl PowerDomain {
         Ok(ptr::NonNull::new(pd).map(|dev| PowerDomain { dev, name }))
     }
 
-    /// Takes a runtime-PM reference and waits for the domain to be on.
+    /// Takes a runtime-PM reference on the domain.
     ///
-    /// The firmware brings the audio fabric back asynchronously after the
-    /// service's `pw0 ` request, so the first leaf request under it can miss
-    /// the PMGR driver's poll window with the parent still coming up. A
-    /// failed resume leaves the virtual domain device in the runtime-PM error
-    /// state, where every later request fails with EINVAL; clear that state
-    /// and retry a bounded number of times before giving up.  Returns the
-    /// attempts the domain took.
-    fn get(&self, attempts: u32) -> Result<u32> {
-        let mut rc = 0;
-        for attempt in 0..attempts {
-            // SAFETY: the domain device stays attached for the lifetime of `self`.
-            rc = unsafe { bindings::pm_runtime_get_sync(self.dev.as_ptr()) };
-            if rc >= 0 {
-                return Ok(attempt + 1);
-            }
-            // SAFETY: as above; a failed resume still took the usage count.
-            unsafe { bindings::pm_runtime_put_noidle(self.dev.as_ptr()) };
-            // SAFETY: as above; the device is suspended from runtime PM's point
-            // of view once the failed resume has been undone. Clearing the
-            // error state also lets a later open try again after a final
-            // failure here.
-            unsafe {
-                bindings::__pm_runtime_set_status(
-                    self.dev.as_ptr(),
-                    bindings::rpm_status_RPM_SUSPENDED as u32,
-                )
-            };
-            if Error::from_errno(rc) != ETIMEDOUT || attempt + 1 == attempts {
-                break;
-            }
-            kernel::time::delay::fsleep(kernel::time::Delta::from_millis(PD_GET_RETRY_MS));
+    /// A single request: on the always-on fabric it succeeds at once; when it
+    /// times out, [`SndSocT8140AopData::power_up_raising`] retries it inside
+    /// [`SndSocT8140AopData::with_fabric_raised`], after the low-power
+    /// microphone's first report has proven the fabric up. A failed resume leaves the virtual domain
+    /// device in the runtime-PM error state, where every later request fails
+    /// with EINVAL; balance the usage count and clear that state so a later
+    /// open can try again.
+    fn get(&self) -> Result<()> {
+        // SAFETY: the domain device stays attached for the lifetime of `self`.
+        let rc = unsafe { bindings::pm_runtime_get_sync(self.dev.as_ptr()) };
+        if rc >= 0 {
+            return Ok(());
         }
+        // SAFETY: as above; a failed resume still took the usage count.
+        unsafe { bindings::pm_runtime_put_noidle(self.dev.as_ptr()) };
+        // SAFETY: as above; the device is suspended from runtime PM's point
+        // of view once the failed resume has been undone. Clearing the error
+        // state lets a later open try again after a failure here.
+        unsafe {
+            bindings::__pm_runtime_set_status(
+                self.dev.as_ptr(),
+                bindings::rpm_status_RPM_SUSPENDED as u32,
+            )
+        };
         Err(Error::from_errno(rc))
     }
 
@@ -511,6 +499,9 @@ struct SndSocT8140AopData {
     pd_tx0: Option<PowerDomain>,
     pd_leap_mca: Option<PowerDomain>,
     pd_rx0: Option<PowerDomain>,
+    /// The speaker back-end holds the speaker leaves (from its startup to
+    /// its shutdown), see [`SndSocT8140AopData::spkr_leaves_up`].
+    spkr_be_up: AtomicFlag,
     /// A speaker stream has been triggered and not yet stopped.
     spkr_want_run: AtomicFlag,
     /// A microphone-array stream has been triggered and not yet stopped.
@@ -573,6 +564,23 @@ impl WorkItem<HPAI_START_WORK> for SndSocT8140AopData {
         if let Err(e) = this.hpai_go() {
             dev_err!(this.dev, "hpai: start failed: {:?}\n", e);
         }
+    }
+}
+
+/// Try powering serializer leaves directly before raising the fabric via `lpai`.
+///
+/// The T8140 audio fabric parents (`audio_a`, `audio_fr`, `audio_p`,
+/// `audio_leap_a`, `audio_leap_c`) are marked `apple,always-on` in DT and
+/// restored on sleep wake by `apple-pmgr-pwrstate`, so ordinary opens find the
+/// fabric already up. Fall back to the `lpai` raise only when a leaf times out.
+fn power_up_with_fallback(
+    direct: impl FnOnce() -> Result<()>,
+    raised: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    match direct() {
+        Ok(()) => Ok(()),
+        Err(e) if e == ETIMEDOUT => raised(),
+        Err(e) => Err(e),
     }
 }
 
@@ -830,27 +838,20 @@ impl SndSocT8140AopData {
     /// Runtime-power serializer leaves, parents first.  A leaf that fails to
     /// power up fails the stream; recovering a domain from that state is the
     /// power-domain driver's business, not a consumer's.
-    fn power_up(&self, name: &str, pds: &[&Option<PowerDomain>], attempts: u32) -> Result<()> {
+    fn power_up_leaves(
+        &self,
+        name: &str,
+        pds: &[&Option<PowerDomain>],
+        log_timeout: bool,
+    ) -> Result<()> {
         for (i, slot) in pds.iter().enumerate() {
             let Some(pd) = slot else {
                 dev_err!(self.dev, "{}: power domain not attached\n", name);
                 self.power_down(&pds[..i]);
                 return Err(ENODEV);
             };
-            match pd.get(attempts) {
-                Ok(1) => {}
-                Ok(n) => {
-                    // The fabric was not up after the low-power
-                    // microphone's report: the retry hid a slow fabric.
-                    dev_warn!(
-                        self.dev,
-                        "{}: power domain {} up after {} attempts\n",
-                        name,
-                        pd.name,
-                        n
-                    );
-                }
-                Err(e) => {
+            if let Err(e) = pd.get() {
+                if log_timeout || e != ETIMEDOUT {
                     dev_err!(
                         self.dev,
                         "{}: power domain {} did not power up: {:?}\n",
@@ -858,12 +859,16 @@ impl SndSocT8140AopData {
                         pd.name,
                         e
                     );
-                    self.power_down(&pds[..i]);
-                    return Err(e);
                 }
+                self.power_down(&pds[..i]);
+                return Err(e);
             }
         }
         Ok(())
+    }
+
+    fn power_up(&self, name: &str, pds: &[&Option<PowerDomain>]) -> Result<()> {
+        self.power_up_leaves(name, pds, true)
     }
 
     /// Release leaves powered by [`Self::power_up`], children first.
@@ -889,15 +894,20 @@ impl SndSocT8140AopData {
         Ok(())
     }
 
-    /// [`Self::power_up`] with the fabric raised first.
+    /// [`Self::power_up`], falling back to raising the fabric through `lpai`
+    /// only if a leaf times out.
     ///
-    /// The fabric may be gated at any open (a low-power capture is enough,
-    /// and a service left in `pw0 ` after its stream does not keep it up),
-    /// and a blind leaf request against it fails noisily in the PMGR
-    /// driver, so always go through the raised path; with the fabric up it
-    /// costs one brief low-power microphone run.
+    /// The audio fabric parents (`audio_a`, `audio_fr`, `audio_p`,
+    /// `audio_leap_a`, `audio_leap_c`) are marked `apple,always-on` in DT and
+    /// restored on sleep wake by `apple-pmgr-pwrstate`, so ordinary opens find
+    /// the fabric already up and direct leaf power-up succeeds immediately
+    /// without blocking ~70 ms on `lpai`'s first report. Keeping the `lpai`
+    /// raise on `ETIMEDOUT` preserves recovery if the fabric is ever gated.
     fn power_up_raising(&self, name: &str, pds: &[&Option<PowerDomain>]) -> Result<()> {
-        self.with_fabric_raised(|| self.power_up(name, pds, PD_GET_RAISED_ATTEMPTS))
+        power_up_with_fallback(
+            || self.power_up_leaves(name, pds, false),
+            || self.with_fabric_raised(|| self.power_up(name, pds)),
+        )
     }
 
     /// Raise the audio fabric the firmware gated. A service's `pw0 ` request
@@ -1086,7 +1096,26 @@ impl SndSocT8140AopData {
     }
 
     fn spkr_startup(&self) -> Result<()> {
-        self.service_startup(&self.spkr, &self.spkr_domains())
+        self.service_startup(&self.spkr, &self.spkr_domains())?;
+        self.spkr_be_up.store(true, Relaxed);
+        Ok(())
+    }
+
+    /// Powers the speaker leaves for the front-end.
+    ///
+    /// DPCM starts the back-end before it opens the front-end, both under
+    /// the card's PCM mutex.  While the back-end holds the leaves they are
+    /// up, and so is the fabric under them: prepare and trigger use them
+    /// without a raise.  So the front-end's references need no raise of
+    /// their own; raising again cost a second low-power microphone report
+    /// (about 70 ms) on every speaker open.  Without a started back-end,
+    /// raise as before.
+    fn spkr_leaves_up(&self) -> Result<()> {
+        if self.spkr_be_up.load(Relaxed) {
+            self.power_up(self.spkr.name, &self.spkr_domains())
+        } else {
+            self.power_up_raising(self.spkr.name, &self.spkr_domains())
+        }
     }
 
     /// A PCM underrun stops the DMA without closing the back-end, so the
@@ -1168,6 +1197,7 @@ impl SndSocT8140AopData {
     /// Speaker back-end shutdown: mute, then the service; the amplifier is
     /// already off (codec trigger STOP) and a queued start was flushed.
     fn spkr_shutdown(&self) {
+        self.spkr_be_up.store(false, Relaxed);
         self.flush_spkr_start();
         if self.spkr.running.load(Relaxed) {
             if let Err(e) = self.spkr_set_mute(true) {
@@ -1653,31 +1683,6 @@ unsafe extern "C" fn pcm_free_private(pcm: *mut bindings::snd_pcm) {
     }
 }
 
-/// The dmaengine PCMs' common description: mmap-able, interleaved, a 1 MiB
-/// buffer in periods from 256 bytes to the ADMAC's segment size.  Rates,
-/// channels and formats are left to the caller (or, for a DPCM front-end,
-/// to the DAI streams: ASoC fills in what is still zero here).
-fn dmaengine_hw() -> bindings::snd_pcm_hardware {
-    bindings::snd_pcm_hardware {
-        info: bindings::SNDRV_PCM_INFO_MMAP
-            | bindings::SNDRV_PCM_INFO_MMAP_VALID
-            | bindings::SNDRV_PCM_INFO_INTERLEAVED,
-        formats: 0,
-        subformats: 0,
-        rates: 0,
-        rate_min: 0,
-        rate_max: 0,
-        channels_min: 0,
-        channels_max: 0,
-        buffer_bytes_max: PCM_BUFFER_MAX,
-        period_bytes_min: PCM_PERIOD_BYTES_MIN,
-        period_bytes_max: PCM_PERIOD_BYTES_MAX,
-        periods_min: 2,
-        periods_max: (PCM_BUFFER_MAX / PCM_PERIOD_BYTES_MIN) as u32,
-        fifo_size: 16,
-    }
-}
-
 /// Set up a dmaengine-backed substream on `chan`: a managed buffer on the
 /// DMA device (once per substream), `hw` refined by the channel's
 /// capabilities and its formats narrowed to `formats`, then the dmaengine
@@ -1733,11 +1738,6 @@ fn pcm_open_dmaengine(
     }
 }
 
-/// Buffer limits of the dmaengine PCMs.  A period is bounded by the ADMAC's
-/// segment size (the channel's capabilities refine it further).
-const PCM_BUFFER_MAX: usize = 1024 * 1024;
-const PCM_PERIOD_BYTES_MIN: usize = 256;
-const PCM_PERIOD_BYTES_MAX: usize = 0x10000;
 /// A copy-time gain change must not sit behind a long queue of converted
 /// speaker samples: at 48 kHz stereo S32 this bounds the queued audio to
 /// 16384 frames (341 ms), while still allowing the largest PipeWire quantum.
@@ -1989,7 +1989,7 @@ unsafe extern "C" fn asoc_pcm_open(
     };
     let leap = fe == FE_SPKR;
     if leap {
-        if let Err(e) = data.power_up_raising(data.spkr.name, &data.spkr_domains()) {
+        if let Err(e) = data.spkr_leaves_up() {
             return e.to_errno();
         }
     }
@@ -2908,7 +2908,7 @@ impl SndSocT8140AopDriver {
         // SAFETY: the descriptor, the DAI table and the controls are heap
         // allocations owned by `this.asoc`, which outlives the component.
         let ret = unsafe {
-            bindings::snd_soc_register_component_d(
+            bindings::snd_soc_register_component(
                 data.dev.as_raw(),
                 &this.asoc.component,
                 this.asoc.dais.get().cast(),
@@ -3143,6 +3143,7 @@ impl SndSocT8140AopDriver {
                 pd_tx0,
                 pd_leap_mca,
                 pd_rx0,
+                spkr_be_up: AtomicFlag::new(false),
                 spkr_want_run: AtomicFlag::new(false),
                 hpai_want_run: AtomicFlag::new(false),
                 lpai_gate: CaptureGate::new("lpai", apple_aop_lpai_indicator_set),
@@ -3181,6 +3182,31 @@ impl SndSocT8140AopDriver {
 #[kunit_tests(snd_soc_t8140_aop_audio_speaker)]
 mod tests {
     use super::*;
+
+    /// The dmaengine PCMs advertise mmap-able interleaved access, a 1 MiB buffer and
+    /// 256-byte to 64 KiB periods; rates, channels and formats stay zero for the caller.
+    #[test]
+    fn the_dmaengine_pcm_limits_are_unchanged() {
+        let hw = dmaengine_hw();
+        assert_eq!(
+            hw.info,
+            bindings::SNDRV_PCM_INFO_MMAP
+                | bindings::SNDRV_PCM_INFO_MMAP_VALID
+                | bindings::SNDRV_PCM_INFO_INTERLEAVED
+        );
+        assert_eq!(hw.formats, 0);
+        assert_eq!(hw.subformats, 0);
+        assert_eq!(hw.rates, 0);
+        assert_eq!((hw.rate_min, hw.rate_max), (0, 0));
+        assert_eq!((hw.channels_min, hw.channels_max), (0, 0));
+        assert_eq!(hw.buffer_bytes_max, 1024 * 1024);
+        assert_eq!(hw.period_bytes_min, 256);
+        assert_eq!(hw.period_bytes_max, 0x10000);
+        assert_eq!(hw.periods_min, 2);
+        assert_eq!(hw.periods_max, 4096);
+        assert_eq!(hw.fifo_size, 16);
+        assert_eq!(PCM_PERIOD_BYTES_MIN, 256);
+    }
 
     /// macaudio's safe level for the J700 while nothing owns the speakers:
     /// MAX98360A_DB(safe_vol = -20).
@@ -3395,5 +3421,60 @@ mod parser_tests {
         ));
         assert!(!producer_cursor_matches(8, u64::MAX, RING_BYTES));
         assert!(!producer_cursor_matches(8, 7, RING_BYTES));
+    }
+
+    #[test]
+    fn direct_power_up_skips_fabric_raise() {
+        let mut raised = false;
+        let res = power_up_with_fallback(
+            || Ok(()),
+            || {
+                raised = true;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert!(!raised);
+    }
+
+    #[test]
+    fn timed_out_power_up_falls_back_to_fabric_raise() {
+        let mut raised = false;
+        let res = power_up_with_fallback(
+            || Err(ETIMEDOUT),
+            || {
+                raised = true;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert!(raised);
+
+        let mut raised_err = false;
+        let res = power_up_with_fallback(
+            || Err(ETIMEDOUT),
+            || {
+                raised_err = true;
+                Err(EIO)
+            },
+        );
+        assert_eq!(res, Err(EIO));
+        assert!(raised_err);
+    }
+
+    #[test]
+    fn non_timeout_power_up_error_does_not_raise_fabric() {
+        for err in [ENODEV, EINVAL, EIO] {
+            let mut raised = false;
+            let res = power_up_with_fallback(
+                || Err(err),
+                || {
+                    raised = true;
+                    Ok(())
+                },
+            );
+            assert_eq!(res, Err(err));
+            assert!(!raised);
+        }
     }
 }

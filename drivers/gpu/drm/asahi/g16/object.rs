@@ -54,10 +54,13 @@ pub(crate) enum Class {
     /// teardown, so its owner is never dropped. A kernel GPU task lower alias stays uncached, as
     /// macOS maps its work items for the GPU; host stores to such an object are cleaned to the
     /// point of coherency for it ([`FwObject::write`]). Host readback of any firmware- or
-    /// GPU-written field inside a `FwCoherent` record (such as 26B123 compute `work_ticks`) must
-    /// call [`FwObject::sync_for_cpu`] first to clean+invalidate the CPU lines to PoC; because
-    /// prior host stores were already cleaned to PoC before publication and no host store occurs
-    /// while in flight, clean+invalidate never overwrites firmware/GPU writes.
+    /// GPU-written field inside a `FwCoherent` record (such as the compute `fw_stamp`) must call
+    /// [`FwObject::sync_for_cpu`] first to clean+invalidate the CPU lines to PoC; because prior
+    /// host stores were already cleaned to PoC before publication and no host store occurs while
+    /// in flight, clean+invalidate never overwrites firmware/GPU writes. It does not reach the
+    /// ASC's own cache: a field the firmware stored can stay there, invisible to the host, until
+    /// the ASC evicts the line, so nothing the host must see promptly may live only here (26B123
+    /// compute ticks, #5487).
     FwCoherent,
     /// Firmware device mapping.
     #[allow(dead_code)]
@@ -185,7 +188,8 @@ impl FwObject {
 
     /// Invalidates CPU cache lines covering `len` bytes at `offset` when this object uses a
     /// cacheable host mapping (`Class::FwCoherent`), ensuring subsequent CPU reads observe
-    /// firmware- or GPU-written words (e.g. 26B123 compute `work_ticks`) after publication.
+    /// firmware- or GPU-written words that reached memory (e.g. the compute `fw_stamp`) after
+    /// publication. Words still held in the ASC's cache stay invisible (`Class::FwCoherent`).
     pub(crate) fn sync_for_cpu(&self, offset: usize, len: usize) -> Result {
         let p = self.ptr(offset, len)?;
         if self.cached_cpu {
@@ -366,6 +370,7 @@ pub(crate) struct Request {
 
 /// Private allocation coordinates. Only normal non-cacheable objects may be reclaimed.
 struct Private {
+    wide_render_scs: bool,
     vm: Option<mmu::Vm>,
     firmware: core::ops::Range<u64>,
     pending: Option<core::ops::Range<u64>>,
@@ -400,15 +405,26 @@ pub(crate) struct Factory {
     compute_cmds: Arc<super::resources::ComputeCmds>,
     render_uma_pool: Arc<super::resources::RenderUmaPool>,
     pb_record_pool: Arc<super::resources::PbRecordPool>,
+    compute_layout: &'static super::fw::work::compute::Layout,
+    pub(crate) supports_render_scs: bool,
+    pub(crate) wide_render_scs: bool,
+    pub(crate) render_seeds: u32,
+    pub(crate) cluster_meta_size: usize,
 }
 
 impl Factory {
+    /// The compute work layout of the running firmware's ABI.
+    pub(crate) fn compute_layout(&self) -> &'static super::fw::work::compute::Layout {
+        self.compute_layout
+    }
+
     pub(crate) fn objects(&self, vm: &mmu::Vm) -> Objects {
         Objects {
             dev: self.dev.clone(),
             uat: self.uat.clone(),
             window: self.window.clone(),
             private: Some(Private {
+                wide_render_scs: self.wide_render_scs,
                 vm: Some(vm.clone()),
                 firmware: self.firmware.clone(),
                 pending: None,
@@ -441,6 +457,7 @@ impl Factory {
             uat: self.uat.clone(),
             window: self.window.clone(),
             private: Some(Private {
+                wide_render_scs: self.wide_render_scs,
                 vm: None,
                 firmware: self.firmware.clone(),
                 pending: None,
@@ -469,6 +486,7 @@ impl Factory {
             uat: self.uat.clone(),
             window: self.window.clone(),
             private: Some(Private {
+                wide_render_scs: self.wide_render_scs,
                 vm: None,
                 firmware: self.firmware.clone(),
                 pending: None,
@@ -603,12 +621,18 @@ impl Objects {
     }
 
     /// Freeze the session allocation boundary before making any private arenas.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn private_factory(
         &mut self,
         render_cmds: Arc<super::resources::RenderCmds>,
         compute_cmds: Arc<super::resources::ComputeCmds>,
         render_uma_pool: Arc<super::resources::RenderUmaPool>,
         pb_record_pool: Arc<super::resources::PbRecordPool>,
+        compute_layout: &'static super::fw::work::compute::Layout,
+        supports_render_scs: bool,
+        wide_render_scs: bool,
+        render_seeds: u32,
+        cluster_meta_size: usize,
     ) -> Factory {
         self.sealed = true;
         Factory {
@@ -621,6 +645,11 @@ impl Objects {
             compute_cmds,
             render_uma_pool,
             pb_record_pool,
+            compute_layout,
+            supports_render_scs,
+            wide_render_scs,
+            render_seeds,
+            cluster_meta_size,
         }
     }
 
@@ -634,6 +663,7 @@ impl Objects {
 
     #[allow(dead_code)]
     pub(crate) fn alloc_dynamic_client(&mut self, size: usize) -> Result<Arc<FwObject>> {
+        let wide = self.private.as_ref().ok_or(EINVAL)?.wide_render_scs;
         self.alloc_private_in(
             Request {
                 size,
@@ -644,7 +674,7 @@ impl Objects {
                 lower: None,
                 cpu: true,
             },
-            Some(hw::client::DYNAMIC),
+            Some(hw::client::dynamic(wide)),
         )
     }
 
@@ -666,15 +696,12 @@ impl Objects {
             .checked_add(bytes as u64)
             .and_then(|end| end.checked_add(hw::PAGE))
             .ok_or(EOVERFLOW)?;
-        if gva < hw::client::DYNAMIC.start || end > hw::client::DYNAMIC.end {
+        let private = self.private.as_ref().ok_or(EINVAL)?;
+        let dynamic = hw::client::dynamic(private.wide_render_scs);
+        if gva < dynamic.start || end > dynamic.end {
             return Err(EINVAL);
         }
-        let vm = self
-            .private
-            .as_ref()
-            .and_then(|private| private.vm.as_ref())
-            .ok_or(EINVAL)?
-            .clone();
+        let vm = private.vm.as_ref().ok_or(EINVAL)?.clone();
         self.mappings.reserve(1, GFP_KERNEL)?;
         let mapping = vm.map_at(
             gva,
@@ -996,7 +1023,7 @@ impl Objects {
         let sgt = gem::held_sg_table(&backing.gem, bound)?;
         for range in sgt.iter() {
             let pa = range.dma_address();
-            let len = range.dma_len();
+            let len = u64::from(range.dma_len());
             // EPERM for a page the UAT cannot name.
             if pa == 0
                 || (pa | len) & (hw::PAGE - 1) != 0

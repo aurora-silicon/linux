@@ -103,6 +103,12 @@ struct apple_rtkit {
 	u8 polled_ep;
 	u64 polled_mask, polled_want;
 	bool polled_matched;
+	/*
+	 * Echoes owed while polling with the send FIFO full, oldest first, and the
+	 * error that lost one. Filled by the receive callback, drained by the wait.
+	 */
+	DECLARE_KFIFO(polled_echoes, struct apple_mbox_msg, 32);
+	int polled_echo_err;
 	/* Device interrupts are off: poll the mailbox while waiting. */
 	bool poll_waits;
 	/* The firmware is restarting with its buffers and rings still in place. */
@@ -160,6 +166,8 @@ struct apple_rtkit {
 	/* Session inherited from the bootloader: INIT geometry never observed. */
 	bool syslog_inherited;
 	bool crashlog_inherited;
+	/* Retained crashlog buffer awaiting the restarted firmware's request. */
+	bool crashlog_retained;
 	/* The crash log buffer is the firmware's own, mapped here when it crashed. */
 	bool crashlog_placed;
 

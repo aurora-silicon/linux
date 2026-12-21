@@ -137,6 +137,13 @@ where
     pub(crate) fn peek(&mut self, index: usize) -> Option<U> {
         self.get_or_peek(index, true)
     }
+
+    /// Resets host and shared ring cursors to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.rptr = Default::default();
+        self.ring.state.with(|raw, _inner| T::reset(raw));
+        mem::sync();
+    }
 }
 
 /// A transmit (driver->FW) channel.
@@ -236,6 +243,13 @@ where
             Err(ETIMEDOUT)
         })
     }
+
+    /// Resets host and shared ring cursors to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.wptr = 0;
+        self.ring.state.with(|raw, _inner| T::reset(raw));
+        mem::sync();
+    }
 }
 
 /// Device Control channel for global device management commands.
@@ -275,6 +289,11 @@ impl DeviceControlChannel::ver {
     pub(crate) fn wait_for(&mut self, wptr: u32) -> Result {
         self.ch.wait_for(wptr, Self::COMMAND_TIMEOUT_MS)
     }
+
+    /// Resets channel pointers to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.ch.reset();
+    }
 }
 
 /// Pipe channel to submit WorkQueue execution requests.
@@ -306,6 +325,11 @@ impl PipeChannel::ver {
     pub(crate) fn send(&mut self, msg: &PipeMsg::ver) {
         cls_dev_dbg!(PipeCh, self.dev, "Pipe: {:?}\n", msg);
         self.ch.put(msg);
+    }
+
+    /// Resets channel pointers to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.ch.reset();
     }
 }
 
@@ -341,6 +365,11 @@ impl FwCtlChannel {
     pub(crate) fn wait_for(&mut self, wptr: u32) -> Result {
         self.ch.wait_for(wptr, Self::COMMAND_TIMEOUT_MS)
     }
+
+    /// Resets channel pointers to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.ch.reset();
+    }
 }
 
 /// Event channel, used to notify the driver of command completions, GPU faults and errors, and
@@ -375,6 +404,11 @@ impl EventChannel::ver {
     /// Registers the managing `Gpu` instance that will handle events on this channel.
     pub(crate) fn set_manager(&mut self, gpu: Arc<dyn gpu::GpuManager>) {
         self.gpu = Some(gpu);
+    }
+
+    /// Clears the managing `Gpu` reference, breaking the strong `Arc` cycle on teardown.
+    pub(crate) fn clear_manager(&mut self) {
+        self.gpu = None;
     }
 
     /// Returns the raw `ChannelRing` structure to pass to firmware.
@@ -484,6 +518,11 @@ impl EventChannel::ver {
             }
         }
     }
+
+    /// Resets channel pointers to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.ch.reset();
+    }
 }
 
 /// Firmware Log channel. This one is pretty special, since it has 6 sub-channels (for different log
@@ -578,6 +617,11 @@ impl FwLogChannel {
             }
         }
     }
+
+    /// Resets channel pointers to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.ch.reset();
+    }
 }
 
 pub(crate) struct KTraceChannel {
@@ -609,6 +653,11 @@ impl KTraceChannel {
         while let Some(msg) = self.ch.get(0) {
             cls_dev_dbg!(KTraceCh, self.dev, "KTrace: {:?}\n", msg);
         }
+    }
+
+    /// Resets channel pointers to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.ch.reset();
     }
 }
 
@@ -655,6 +704,11 @@ impl StatsChannel::ver {
     /// Registers the manager that owns firmware objects retired by power events.
     pub(crate) fn set_manager(&mut self, gpu: Arc<dyn gpu::GpuManager>) {
         self.gpu = Some(gpu);
+    }
+
+    /// Clears the managing `Gpu` reference, breaking the strong `Arc` cycle on teardown.
+    pub(crate) fn clear_manager(&mut self) {
+        self.gpu = None;
     }
 
     /// Returns the raw `ChannelRing` structure to pass to firmware.
@@ -840,6 +894,11 @@ impl StatsChannel::ver {
             // The remaining tags are not decoded by the driver.
             _ => {}
         }
+    }
+
+    /// Resets channel pointers to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.ch.reset();
     }
 }
 

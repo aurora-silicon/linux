@@ -8,9 +8,14 @@
 #include <kunit/device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/anon_inodes.h>
+#include <linux/bitfield.h>
+#include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/jiffies.h>
 #include <linux/mutex.h>
 #include <linux/pm_runtime.h>
+#include <linux/scatterlist.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
@@ -454,6 +459,83 @@ static void apr_test_apri_t6050(struct kunit *test)
 	/* A control row past its window. */
 	put_unaligned_le32(0x4000, data + pos - 12);
 	KUNIT_EXPECT_EQ(test, apr_parse_init(&apri_t6050, data, pos, init), -EINVAL);
+}
+
+/* Fill a three-block container with distinct rows; returns its size. */
+static size_t apri_test_fill(u8 *data, u32 soc, const u32 *counts)
+{
+	size_t pos = 16;
+	u32 block, entry;
+
+	memcpy(data, "APRI", 4);
+	put_unaligned_le32(1, data + 4);
+	put_unaligned_le32(soc, data + 8);
+	put_unaligned_le32(APRI_T6041_BLOCKS, data + 12);
+	for (block = 0; block < APRI_T6041_BLOCKS; block++) {
+		put_unaligned_le32(block + 1, data + pos);
+		put_unaligned_le32(counts[block], data + pos + 4);
+		pos += 8;
+		for (entry = 0; entry < counts[block]; entry++, pos += 12) {
+			put_unaligned_le32(entry * 4, data + pos);
+			put_unaligned_le32(0xffffffff, data + pos + 4);
+			put_unaligned_le32(entry, data + pos + 8);
+		}
+	}
+	return pos;
+}
+
+/*
+ * The containers of the engines outside the SCODEC block: an empty system
+ * block, then core and wrapper rows (T6031/T6032: 65 and 35; T6041: 80 and
+ * 47). Each is accepted only by its own layout.
+ */
+static void apr_test_apri_standalone(struct kunit *test)
+{
+	static const u32 t6031[APRI_T6041_BLOCKS] = {
+		0, APRI_T6031_CORE_COUNT, APRI_T6031_STANDALONE_WRAPPER_COUNT,
+	};
+	static const u32 t6041[APRI_T6041_BLOCKS] = {
+		0, APRI_CORE_COUNT, APRI_T6041_STANDALONE_WRAPPER_COUNT,
+	};
+	struct apr_init_data *init = kunit_kzalloc(test, sizeof(*init), GFP_KERNEL);
+	u8 *data = kunit_kzalloc(test, APRI_T6041_STANDALONE_FIRMWARE_SIZE,
+				 GFP_KERNEL);
+	u32 block;
+	size_t pos;
+
+	KUNIT_ASSERT_NOT_NULL(test, init);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+
+	pos = apri_test_fill(data, 0x6031, t6031);
+	KUNIT_ASSERT_EQ(test, pos, (size_t)APRI_T6031_STANDALONE_FIRMWARE_SIZE);
+	KUNIT_EXPECT_EQ(test, apr_parse_init(&apri_t6031_standalone, data, pos,
+					     init), 0);
+	for (block = 0; block < APRI_T6041_BLOCKS; block++)
+		KUNIT_EXPECT_EQ(test, init->blocks[block].count, t6031[block]);
+	KUNIT_EXPECT_EQ(test, apr_parse_init(&apri_t6031, data, pos, init), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apr_parse_init(&apri_t6041_standalone, data, pos,
+					     init), -EINVAL);
+	/* A wrapper row past its window. */
+	put_unaligned_le32(0x1000000, data + pos - 12);
+	KUNIT_EXPECT_EQ(test, apr_parse_init(&apri_t6031_standalone, data, pos,
+					     init), -EINVAL);
+
+	pos = apri_test_fill(data, 0x6041, t6041);
+	KUNIT_ASSERT_EQ(test, pos, (size_t)APRI_T6041_STANDALONE_FIRMWARE_SIZE);
+	KUNIT_EXPECT_EQ(test, apr_parse_init(&apri_t6041_standalone, data, pos,
+					     init), 0);
+	for (block = 0; block < APRI_T6041_BLOCKS; block++)
+		KUNIT_EXPECT_EQ(test, init->blocks[block].count, t6041[block]);
+	KUNIT_EXPECT_EQ(test, apr_parse_init(&apri_t6041, data, pos, init), -EINVAL);
+	/* The SoC field must match. */
+	put_unaligned_le32(0x6040, data + 8);
+	KUNIT_EXPECT_EQ(test, apr_parse_init(&apri_t6041_standalone, data, pos,
+					     init), -EINVAL);
+	put_unaligned_le32(0x6041, data + 8);
+	/* A system row where the layout has none. */
+	put_unaligned_le32(1, data + 16 + 4);
+	KUNIT_EXPECT_EQ(test, apr_parse_init(&apri_t6041_standalone, data, pos,
+					     init), -EINVAL);
 }
 
 /* A T6031 container (M3 Max and M3 Ultra): T6041's blocks with 52, 65 and 57 rows. */
@@ -1833,28 +1915,90 @@ static void apr_test_encoder_cmd_start_resumes_after_drain(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, s->run_count, 1U);
 }
 
-struct apr_test_mmio_counts {
+struct apr_test_hw_state {
 	unsigned int reads;
 	unsigned int writes;
+	unsigned int reset_calls;
+	int reset_ret;
+	unsigned int bounce_frees;
+	unsigned int completions;
+	int completion_errs[APR_MAX_INFLIGHT];
+	u32 irq_status;
+	u32 ring_tail;
+	u32 st1;
+	int force_suspend_ret;
 };
 
 static u32 apr_test_stub_read(struct apr_dev *apr, u32 reg)
 {
 	struct kunit *test = kunit_get_current_test();
-	struct apr_test_mmio_counts *counts = test ? test->priv : NULL;
+	struct apr_test_hw_state *st = test ? test->priv : NULL;
 
-	if (counts)
-		counts->reads++;
-	return 0;
+	if (!st)
+		return 0;
+	st->reads++;
+	switch (reg) {
+	case APR_REG_IRQ_STATUS:
+		return st->irq_status;
+	case APR_REG_RING_TAIL:
+		return st->ring_tail;
+	case APR_REG_ST1:
+		return st->st1;
+	default:
+		return 0;
+	}
 }
 
 static void apr_test_stub_write(struct apr_dev *apr, u32 reg, u32 val)
 {
 	struct kunit *test = kunit_get_current_test();
-	struct apr_test_mmio_counts *counts = test ? test->priv : NULL;
+	struct apr_test_hw_state *st = test ? test->priv : NULL;
 
-	if (counts)
-		counts->writes++;
+	if (!st)
+		return;
+	st->writes++;
+	if (reg == APR_REG_IRQ_STATUS)
+		st->irq_status &= ~val;
+}
+
+static int apr_test_stub_reset(struct apr_dev *apr)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apr_test_hw_state *st = test ? test->priv : NULL;
+
+	if (!st)
+		return -ENODEV;
+	st->reset_calls++;
+	return st->reset_ret;
+}
+
+static void apr_test_stub_bounce_free(struct apr_dev *apr, struct apr_bounce *b)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apr_test_hw_state *st = test ? test->priv : NULL;
+
+	if (st && *(void **)b)
+		st->bounce_frees++;
+}
+
+static void apr_test_stub_complete(struct apr_dev *apr, struct apr_job *job)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apr_test_hw_state *st = test ? test->priv : NULL;
+
+	if (!st)
+		return;
+	if (st->completions < ARRAY_SIZE(st->completion_errs))
+		st->completion_errs[st->completions] = apr_kunit_job_err(job);
+	st->completions++;
+}
+
+static int apr_test_stub_force_suspend(struct device *dev)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apr_test_hw_state *st = test ? test->priv : NULL;
+
+	return st ? st->force_suspend_ret : 0;
 }
 
 static void apr_test_free_dev_action(void *data)
@@ -1874,16 +2018,17 @@ static void apr_test_pm_disable_action(void *data)
 
 static void apr_test_watchdog_unpowered_no_mmio(struct kunit *test)
 {
-	struct apr_test_mmio_counts *counts;
+	struct apr_test_hw_state *st;
 	struct device *dev;
 	struct apr_dev *apr;
 	bool hung = true, broken = true, resetting = true;
+	bool quarantined = true;
 	int ret;
 
-	counts = kunit_kzalloc(test, sizeof(*counts), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, counts);
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
 
-	dev = kunit_device_register(test, "apr-watchdog-test");
+	dev = kunit_device_register(test, "apr-watchdog-unpowered");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 
 	apr = apr_kunit_alloc_dev(dev, NULL);
@@ -1891,7 +2036,7 @@ static void apr_test_watchdog_unpowered_no_mmio(struct kunit *test)
 	ret = kunit_add_action_or_reset(test, apr_test_free_dev_action, apr);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 
-	test->priv = counts;
+	test->priv = st;
 	kunit_activate_static_stub(test, apr_read, apr_test_stub_read);
 	kunit_activate_static_stub(test, apr_write, apr_test_stub_write);
 
@@ -1902,18 +2047,21 @@ static void apr_test_watchdog_unpowered_no_mmio(struct kunit *test)
 	apr_kunit_set_watchdog_state(apr, false, true, false);
 	apr_kunit_run_watchdog(apr);
 	apr_kunit_get_watchdog_state(apr, &hung, &broken, &resetting, NULL);
+	apr_kunit_get_quarantine_state(apr, &quarantined, NULL, NULL, NULL,
+				       NULL, NULL, NULL, 0);
 
-	KUNIT_EXPECT_EQ(test, counts->reads, 0U);
-	KUNIT_EXPECT_EQ(test, counts->writes, 0U);
+	KUNIT_EXPECT_EQ(test, st->reads, 0U);
+	KUNIT_EXPECT_EQ(test, st->writes, 0U);
 	KUNIT_EXPECT_FALSE(test, hung);
 	KUNIT_EXPECT_FALSE(test, broken);
 	KUNIT_EXPECT_FALSE(test, resetting);
+	KUNIT_EXPECT_FALSE(test, quarantined);
 
 	/*
 	 * Case 2: runtime PM is enabled and the device is RPM_SUSPENDED while
 	 * ring_ready is still set (race against runtime suspend).
 	 */
-	*counts = (struct apr_test_mmio_counts){};
+	*st = (struct apr_test_hw_state){};
 	pm_runtime_enable(dev);
 	ret = kunit_add_action_or_reset(test, apr_test_pm_disable_action, dev);
 	KUNIT_ASSERT_EQ(test, ret, 0);
@@ -1921,37 +2069,436 @@ static void apr_test_watchdog_unpowered_no_mmio(struct kunit *test)
 	apr_kunit_set_watchdog_state(apr, true, true, false);
 	apr_kunit_run_watchdog(apr);
 	apr_kunit_get_watchdog_state(apr, &hung, &broken, &resetting, NULL);
+	apr_kunit_get_quarantine_state(apr, &quarantined, NULL, NULL, NULL,
+				       NULL, NULL, NULL, 0);
 
-	KUNIT_EXPECT_EQ(test, counts->reads, 0U);
-	KUNIT_EXPECT_EQ(test, counts->writes, 0U);
+	KUNIT_EXPECT_EQ(test, st->reads, 0U);
+	KUNIT_EXPECT_EQ(test, st->writes, 0U);
 	KUNIT_EXPECT_FALSE(test, hung);
 	KUNIT_EXPECT_FALSE(test, broken);
 	KUNIT_EXPECT_FALSE(test, resetting);
+	KUNIT_EXPECT_FALSE(test, quarantined);
 
 	/*
 	 * Case 3: idle watchdog (!njobs && !hung) must exit under hw_lock
 	 * without touching MMIO or waking/bumping runtime PM.
 	 */
-	*counts = (struct apr_test_mmio_counts){};
+	*st = (struct apr_test_hw_state){};
 	apr_kunit_set_watchdog_state(apr, false, false, false);
 	apr_kunit_run_watchdog(apr);
 	apr_kunit_get_watchdog_state(apr, &hung, &broken, &resetting, NULL);
 
-	KUNIT_EXPECT_EQ(test, counts->reads, 0U);
-	KUNIT_EXPECT_EQ(test, counts->writes, 0U);
+	KUNIT_EXPECT_EQ(test, st->reads, 0U);
+	KUNIT_EXPECT_EQ(test, st->writes, 0U);
 	KUNIT_EXPECT_FALSE(test, hung);
 	KUNIT_EXPECT_FALSE(test, broken);
 	KUNIT_EXPECT_FALSE(test, resetting);
 	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), 0);
 }
 
-static void apr_test_suspend_cancels_watchdog(struct kunit *test)
+static void apr_test_watchdog_acked_retires_normally(struct kunit *test)
 {
+	struct apr_test_hw_state *st;
+	struct apr_vb2_mem *dst0, *dst1;
+	struct sg_table fake_sgt0 = {}, fake_sgt1 = {};
+	struct device *dev;
+	struct apr_dev *apr;
+	bool broken = true, quarantined = true, slot0_bounce = false;
+	unsigned int njobs = 0, nquarantined = 1;
+	int outstanding = 0, inflight = 0, ret;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+
+	dev = kunit_device_register(test, "apr-watchdog-acked");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	apr = apr_kunit_alloc_dev(dev, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, apr);
+	ret = kunit_add_action_or_reset(test, apr_test_free_dev_action, apr);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	dst0 = apr_kunit_alloc_mem(true, true);
+	dst1 = apr_kunit_alloc_mem(false, false);
+	KUNIT_ASSERT_NOT_NULL(test, dst0);
+	KUNIT_ASSERT_NOT_NULL(test, dst1);
+
+	test->priv = st;
+	kunit_activate_static_stub(test, apr_read, apr_test_stub_read);
+	kunit_activate_static_stub(test, apr_write, apr_test_stub_write);
+	kunit_activate_static_stub(test, apr_hw_reset, apr_test_stub_reset);
+	kunit_activate_static_stub(test, apr_bounce_free,
+				   apr_test_stub_bounce_free);
+	kunit_activate_static_stub(test, apr_complete, apr_test_stub_complete);
+
+	apr_kunit_set_watchdog_state(apr, true, false, false);
+	apr_kunit_set_ring_ptrs(apr, 2 * APR_DECODE_DESC_BYTES, 0, 3,
+				jiffies - 10 * HZ);
+	apr_kunit_queue_job(apr, true, 1, APR_DECODE_DESC_BYTES, NULL, dst0,
+			    &fake_sgt0);
+	apr_kunit_queue_job(apr, true, 2, 2 * APR_DECODE_DESC_BYTES, NULL, dst1,
+			    &fake_sgt1);
+
+	/* Hardware acknowledged job 1 (ST1 done_id=1); job 2 is still running. */
+	st->irq_status = APR_IRQ_DONE;
+	st->ring_tail = APR_DECODE_DESC_BYTES;
+	st->st1 = FIELD_PREP(APR_ST1_DONE_ID, 1);
+
+	apr_kunit_run_watchdog(apr);
+	apr_kunit_get_watchdog_state(apr, NULL, &broken, NULL, NULL);
+	apr_kunit_get_quarantine_state(apr, &quarantined, &nquarantined, &njobs,
+				       &outstanding, &inflight, &slot0_bounce,
+				       NULL, 0);
+
+	KUNIT_EXPECT_EQ(test, st->reset_calls, 0U);
+	KUNIT_EXPECT_EQ(test, st->completions, 1U);
+	KUNIT_EXPECT_EQ(test, st->completion_errs[0], 0);
+	KUNIT_EXPECT_EQ(test, njobs, 1U);
+	KUNIT_EXPECT_EQ(test, outstanding, 1);
+	KUNIT_EXPECT_EQ(test, inflight, 1);
+	KUNIT_EXPECT_FALSE(test, broken);
+	KUNIT_EXPECT_FALSE(test, quarantined);
+	KUNIT_EXPECT_EQ(test, nquarantined, 0U);
+	KUNIT_EXPECT_TRUE(test, slot0_bounce);
+	/* Job 0 dropped its DMA ref; job 1 still holds its ref. */
+	KUNIT_EXPECT_EQ(test, apr_kunit_mem_refs(dst0), 1U);
+	KUNIT_EXPECT_EQ(test, apr_kunit_mem_refs(dst1), 2U);
+
+	/* Clean up remaining synthetic job 1 via successful reset. */
+	st->irq_status = 0;
+	st->reset_ret = 0;
+	apr_kunit_set_ring_ptrs(apr, 2 * APR_DECODE_DESC_BYTES,
+				APR_DECODE_DESC_BYTES, 3, jiffies - 10 * HZ);
+	apr_kunit_run_watchdog(apr);
+	KUNIT_EXPECT_EQ(test, st->completions, 2U);
+	KUNIT_EXPECT_EQ(test, st->completion_errs[1], -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, st->reset_calls, 1U);
+	KUNIT_EXPECT_EQ(test, st->bounce_frees, 1U);
+	KUNIT_EXPECT_EQ(test, apr_kunit_mem_refs(dst1), 1U);
+
+	apr_kunit_vb2_release_mem(dst0);
+	apr_kunit_vb2_release_mem(dst1);
+}
+
+static void apr_test_watchdog_reset_ok_retires_uncertain(struct kunit *test)
+{
+	struct apr_test_hw_state *st;
+	struct apr_vb2_mem *enc_src, *enc_dst, *dec_dst;
+	struct sg_table fake_sgt = {};
+	struct device *dev;
+	struct apr_dev *apr;
+	bool broken = true, quarantined = true, slot1_bounce = true;
+	unsigned int njobs = 9, nquarantined = 9;
+	int outstanding = 9, inflight = 9, ret;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+
+	dev = kunit_device_register(test, "apr-watchdog-reset-ok");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	apr = apr_kunit_alloc_dev(dev, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, apr);
+	ret = kunit_add_action_or_reset(test, apr_test_free_dev_action, apr);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	enc_src = apr_kunit_alloc_mem(false, false);
+	enc_dst = apr_kunit_alloc_mem(true, true);
+	dec_dst = apr_kunit_alloc_mem(false, false);
+	KUNIT_ASSERT_NOT_NULL(test, enc_src);
+	KUNIT_ASSERT_NOT_NULL(test, enc_dst);
+	KUNIT_ASSERT_NOT_NULL(test, dec_dst);
+
+	test->priv = st;
+	kunit_activate_static_stub(test, apr_read, apr_test_stub_read);
+	kunit_activate_static_stub(test, apr_write, apr_test_stub_write);
+	kunit_activate_static_stub(test, apr_hw_reset, apr_test_stub_reset);
+	kunit_activate_static_stub(test, apr_bounce_free,
+				   apr_test_stub_bounce_free);
+	kunit_activate_static_stub(test, apr_complete, apr_test_stub_complete);
+
+	apr_kunit_set_watchdog_state(apr, true, false, false);
+	apr_kunit_set_ring_ptrs(apr, APR_ENCODE_DESC_BYTES + APR_DECODE_DESC_BYTES,
+				0, 2, jiffies - 10 * HZ);
+	apr_kunit_queue_job(apr, false, 0, APR_ENCODE_DESC_BYTES, enc_src,
+			    enc_dst, NULL);
+	apr_kunit_queue_job(apr, true, 1,
+			    APR_ENCODE_DESC_BYTES + APR_DECODE_DESC_BYTES, NULL,
+			    dec_dst, &fake_sgt);
+
+	st->reset_ret = 0;
+	apr_kunit_run_watchdog(apr);
+	apr_kunit_get_watchdog_state(apr, NULL, &broken, NULL, NULL);
+	apr_kunit_get_quarantine_state(apr, &quarantined, &nquarantined, &njobs,
+				       &outstanding, &inflight, &slot1_bounce,
+				       NULL, 1);
+
+	KUNIT_EXPECT_EQ(test, st->reset_calls, 1U);
+	KUNIT_EXPECT_EQ(test, st->completions, 2U);
+	KUNIT_EXPECT_EQ(test, st->completion_errs[0], -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, st->completion_errs[1], -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, st->bounce_frees, 1U);
+	KUNIT_EXPECT_FALSE(test, broken);
+	KUNIT_EXPECT_FALSE(test, quarantined);
+	KUNIT_EXPECT_EQ(test, nquarantined, 0U);
+	KUNIT_EXPECT_EQ(test, njobs, 0U);
+	KUNIT_EXPECT_EQ(test, outstanding, 0);
+	KUNIT_EXPECT_EQ(test, inflight, 0);
+	KUNIT_EXPECT_FALSE(test, slot1_bounce);
+	KUNIT_EXPECT_EQ(test, apr_kunit_mem_refs(enc_src), 1U);
+	KUNIT_EXPECT_EQ(test, apr_kunit_mem_refs(enc_dst), 1U);
+	KUNIT_EXPECT_EQ(test, apr_kunit_mem_refs(dec_dst), 1U);
+
+	apr_kunit_vb2_release_mem(enc_src);
+	apr_kunit_vb2_release_mem(enc_dst);
+	apr_kunit_vb2_release_mem(dec_dst);
+}
+
+static void apr_test_watchdog_failed_reset_quarantines_dma(struct kunit *test)
+{
+	struct apr_test_hw_state *st;
+	struct apr_vb2_mem *enc_src, *enc_dst, *dec_dst;
+	struct sg_table fake_sgt = {};
+	struct v4l2_m2m_dev *m2m_dev;
+	struct device *dev;
+	struct apr_dev *apr;
+	bool broken = false, resetting = true, quarantined = false;
+	bool slot1_bounce = true, q1_bounce = false;
+	unsigned int njobs = 9, nquarantined = 0;
+	int outstanding = 9, inflight = 9, ret;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+
+	dev = kunit_device_register(test, "apr-watchdog-failed-reset");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	m2m_dev = v4l2_m2m_init(&apr_test_m2m_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m2m_dev));
+	ret = kunit_add_action_or_reset(test, apr_test_release_m2m_action,
+					m2m_dev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	apr = apr_kunit_alloc_dev(dev, m2m_dev);
+	KUNIT_ASSERT_NOT_NULL(test, apr);
+	ret = kunit_add_action_or_reset(test, apr_test_free_dev_action, apr);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	enc_src = apr_kunit_alloc_mem(false, false);
+	enc_dst = apr_kunit_alloc_mem(true, true);
+	dec_dst = apr_kunit_alloc_mem(false, false);
+	KUNIT_ASSERT_NOT_NULL(test, enc_src);
+	KUNIT_ASSERT_NOT_NULL(test, enc_dst);
+	KUNIT_ASSERT_NOT_NULL(test, dec_dst);
+
+	test->priv = st;
+	/* Absent reset_control fails closed with -ENODEV. */
+	KUNIT_EXPECT_EQ(test, apr_hw_reset(apr), -ENODEV);
+	kunit_activate_static_stub(test, apr_read, apr_test_stub_read);
+	kunit_activate_static_stub(test, apr_write, apr_test_stub_write);
+	kunit_activate_static_stub(test, apr_hw_reset, apr_test_stub_reset);
+	kunit_activate_static_stub(test, apr_bounce_free,
+				   apr_test_stub_bounce_free);
+	kunit_activate_static_stub(test, apr_complete, apr_test_stub_complete);
+
+	apr_kunit_set_watchdog_state(apr, true, false, false);
+	apr_kunit_set_ring_ptrs(apr, APR_ENCODE_DESC_BYTES + APR_DECODE_DESC_BYTES,
+				0, 2, jiffies - 10 * HZ);
+	apr_kunit_queue_job(apr, false, 0, APR_ENCODE_DESC_BYTES, enc_src,
+			    enc_dst, NULL);
+	apr_kunit_queue_job(apr, true, 1,
+			    APR_ENCODE_DESC_BYTES + APR_DECODE_DESC_BYTES, NULL,
+			    dec_dst, &fake_sgt);
+
+	st->reset_ret = -ETIMEDOUT;
+	apr_kunit_run_watchdog(apr);
+	apr_kunit_get_watchdog_state(apr, NULL, &broken, &resetting, NULL);
+	apr_kunit_get_quarantine_state(apr, &quarantined, &nquarantined, &njobs,
+				       &outstanding, &inflight, &slot1_bounce,
+				       &q1_bounce, 1);
+
+	KUNIT_EXPECT_EQ(test, st->reset_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, broken);
+	KUNIT_EXPECT_FALSE(test, resetting);
+	KUNIT_EXPECT_TRUE(test, quarantined);
+	KUNIT_EXPECT_EQ(test, nquarantined, 2U);
+	/* With no open file, each uncertain job is given back once. */
+	KUNIT_EXPECT_EQ(test, st->completions, 2U);
+	KUNIT_EXPECT_EQ(test, st->completion_errs[0], -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, st->completion_errs[1], -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, njobs, 0U);
+	KUNIT_EXPECT_EQ(test, outstanding, 0);
+	KUNIT_EXPECT_EQ(test, inflight, 0);
+	/* Decode bounce moved to quarantine and was NOT freed. */
+	KUNIT_EXPECT_EQ(test, st->bounce_frees, 0U);
+	KUNIT_EXPECT_FALSE(test, slot1_bounce);
+	KUNIT_EXPECT_TRUE(test, q1_bounce);
+	/* vb2 dropping buffers/dmabuf still leaves quarantined backing pinned. */
+	KUNIT_EXPECT_EQ(test, apr_kunit_mem_refs(enc_src), 2U);
+	KUNIT_EXPECT_EQ(test, apr_kunit_mem_refs(enc_dst), 2U);
+	KUNIT_EXPECT_EQ(test, apr_kunit_mem_refs(dec_dst), 2U);
+	apr_kunit_vb2_release_mem(enc_src);
+	apr_kunit_vb2_release_mem(enc_dst);
+	apr_kunit_vb2_release_mem(dec_dst);
+	KUNIT_EXPECT_EQ(test, apr_kunit_mem_refs(enc_src), 1U);
+	KUNIT_EXPECT_EQ(test, apr_kunit_mem_refs(enc_dst), 1U);
+	KUNIT_EXPECT_TRUE(test, apr_kunit_mem_mapped(enc_dst));
+	KUNIT_EXPECT_EQ(test, apr_kunit_mem_refs(dec_dst), 1U);
+	/* Runtime suspend and system suspend refuse power-off while quarantined. */
+	KUNIT_EXPECT_EQ(test, apr_runtime_suspend(dev), -EBUSY);
+	KUNIT_EXPECT_EQ(test, apr_suspend(dev), -EBUSY);
+}
+
+static const struct file_operations apr_test_fops = {
+	.owner = THIS_MODULE,
+};
+
+/* An open file's uncertain job stays queued; a closing file's goes back. */
+static void apr_test_watchdog_failed_reset_parks_open_jobs(struct kunit *test)
+{
+	struct apr_vb2_mem *enc_src, *enc_dst, *dec_dst;
+	struct apr_test_hw_state *st;
+	struct v4l2_m2m_dev *m2m_dev;
+	struct device *dev;
+	struct apr_dev *apr;
+	struct file *file;
+	bool quarantined = false;
+	unsigned int nquarantined = 0;
+	int outstanding = 9, inflight = 9, ret;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	dev = kunit_device_register(test, "apr-watchdog-park");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	m2m_dev = v4l2_m2m_init(&apr_test_m2m_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m2m_dev));
+	ret = kunit_add_action_or_reset(test, apr_test_release_m2m_action,
+					m2m_dev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	apr = apr_kunit_alloc_dev(dev, m2m_dev);
+	KUNIT_ASSERT_NOT_NULL(test, apr);
+	ret = kunit_add_action_or_reset(test, apr_test_free_dev_action, apr);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	enc_src = apr_kunit_alloc_mem(false, false);
+	enc_dst = apr_kunit_alloc_mem(false, false);
+	dec_dst = apr_kunit_alloc_mem(false, false);
+	KUNIT_ASSERT_NOT_NULL(test, enc_src);
+	KUNIT_ASSERT_NOT_NULL(test, enc_dst);
+	KUNIT_ASSERT_NOT_NULL(test, dec_dst);
+	file = anon_inode_getfile("apr-test", &apr_test_fops, NULL, O_RDWR);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, file);
+	apr_kunit_set_ctx_file(apr, false, file);
+
+	test->priv = st;
+	kunit_activate_static_stub(test, apr_read, apr_test_stub_read);
+	kunit_activate_static_stub(test, apr_write, apr_test_stub_write);
+	kunit_activate_static_stub(test, apr_hw_reset, apr_test_stub_reset);
+	kunit_activate_static_stub(test, apr_bounce_free,
+				   apr_test_stub_bounce_free);
+	kunit_activate_static_stub(test, apr_complete, apr_test_stub_complete);
+
+	apr_kunit_set_watchdog_state(apr, true, false, false);
+	apr_kunit_set_ring_ptrs(apr, APR_ENCODE_DESC_BYTES + APR_DECODE_DESC_BYTES,
+				0, 2, jiffies - 10 * HZ);
+	apr_kunit_queue_job(apr, false, 0, APR_ENCODE_DESC_BYTES, enc_src,
+			    enc_dst, NULL);
+	apr_kunit_queue_job(apr, true, 1,
+			    APR_ENCODE_DESC_BYTES + APR_DECODE_DESC_BYTES, NULL,
+			    dec_dst, NULL);
+	st->reset_ret = -ETIMEDOUT;
+	apr_kunit_run_watchdog(apr);
+	apr_kunit_get_quarantine_state(apr, &quarantined, &nquarantined, NULL,
+				       &outstanding, &inflight, NULL, NULL, 0);
+
+	KUNIT_EXPECT_TRUE(test, quarantined);
+	KUNIT_EXPECT_EQ(test, nquarantined, 2U);
+	/* Only the decoder, whose file is closing, gets its buffers back. */
+	KUNIT_EXPECT_EQ(test, st->completions, 1U);
+	KUNIT_EXPECT_EQ(test, st->completion_errs[0], -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, apr_kunit_parked(apr, false), 1U);
+	KUNIT_EXPECT_EQ(test, apr_kunit_parked(apr, true), 0U);
+	/* Waiters for the ring do not wait for the parked job. */
+	KUNIT_EXPECT_EQ(test, outstanding, 0);
+	KUNIT_EXPECT_EQ(test, inflight, 0);
+	KUNIT_EXPECT_EQ(test, file_count(file), 2UL);
+	/* STREAMOFF would hand the parked buffers to userspace. */
+	KUNIT_EXPECT_EQ(test, apr_streamoff(file, NULL,
+					    V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE),
+			-EBUSY);
+	fput(file);	/* Last close: the parked job keeps the queues. */
+	KUNIT_EXPECT_EQ(test, file_count(file), 1UL);
+	KUNIT_EXPECT_EQ(test, apr_kunit_mem_refs(enc_src), 2U);
+	KUNIT_EXPECT_EQ(test, apr_kunit_mem_refs(enc_dst), 2U);
+	apr_kunit_vb2_release_mem(enc_src);
+	apr_kunit_vb2_release_mem(enc_dst);
+	apr_kunit_vb2_release_mem(dec_dst);
+}
+
+/*
+ * Unbind with a job in the ring and the reset not yet tried: it returns only
+ * once the watchdog has resolved the job, here by quarantine, so devm then
+ * keeps the ring and statistics. No stub: the watchdog runs on a workqueue.
+ */
+static void apr_test_unbind_drains_ring(struct kunit *test)
+{
+	struct v4l2_m2m_dev *m2m_dev;
+	struct apr_vb2_mem *enc_dst;
+	struct device *dev;
+	struct apr_dev *apr;
+	struct file *file;
+	bool quarantined = false, pending = true;
+	unsigned int njobs = 9;
+	int outstanding = 9, ret;
+
+	dev = kunit_device_register(test, "apr-unbind");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	m2m_dev = v4l2_m2m_init(&apr_test_m2m_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m2m_dev));
+	ret = kunit_add_action_or_reset(test, apr_test_release_m2m_action,
+					m2m_dev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	apr = apr_kunit_alloc_dev(dev, m2m_dev);
+	KUNIT_ASSERT_NOT_NULL(test, apr);
+	ret = kunit_add_action_or_reset(test, apr_test_free_dev_action, apr);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	enc_dst = apr_kunit_alloc_mem(false, false);
+	KUNIT_ASSERT_NOT_NULL(test, enc_dst);
+	file = anon_inode_getfile("apr-test", &apr_test_fops, NULL, O_RDWR);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, file);
+	apr_kunit_set_ctx_file(apr, false, file);
+
+	/* Engine registers not reachable: the watchdog touches no MMIO. */
+	apr_kunit_set_watchdog_state(apr, false, false, false);
+	apr_kunit_set_ring_ptrs(apr, APR_ENCODE_DESC_BYTES, 0, 1,
+				jiffies - 10 * HZ);
+	apr_kunit_queue_job(apr, false, 0, APR_ENCODE_DESC_BYTES, NULL,
+			    enc_dst, NULL);
+	apr_unbind(apr);
+	apr_kunit_get_quarantine_state(apr, &quarantined, NULL, &njobs,
+				       &outstanding, NULL, NULL, NULL, 0);
+	apr_kunit_get_watchdog_state(apr, NULL, NULL, NULL, &pending);
+
+	KUNIT_EXPECT_EQ(test, njobs, 0U);
+	KUNIT_EXPECT_EQ(test, outstanding, 0);
+	KUNIT_EXPECT_TRUE(test, quarantined);
+	KUNIT_EXPECT_EQ(test, apr_kunit_parked(apr, false), 1U);
+	KUNIT_EXPECT_FALSE(test, pending);
+	KUNIT_EXPECT_EQ(test, apr_kunit_mem_refs(enc_dst), 2U);
+	fput(file);
+	apr_kunit_vb2_release_mem(enc_dst);
+}
+
+static void apr_test_suspend_cancels_watchdog_and_unwinds(struct kunit *test)
+{
+	struct apr_test_hw_state *st;
 	struct v4l2_m2m_dev *m2m_dev;
 	struct device *dev;
 	struct apr_dev *apr;
 	bool pending = true;
 	int ret;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
 
 	dev = kunit_device_register(test, "apr-suspend-test");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
@@ -1967,6 +2514,10 @@ static void apr_test_suspend_cancels_watchdog(struct kunit *test)
 	ret = kunit_add_action_or_reset(test, apr_test_free_dev_action, apr);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 
+	test->priv = st;
+	kunit_activate_static_stub(test, apr_force_suspend,
+				   apr_test_stub_force_suspend);
+
 	/*
 	 * Simulate a hung ring with zero outstanding jobs and a queued
 	 * watchdog when system suspend runs.
@@ -1975,9 +2526,15 @@ static void apr_test_suspend_cancels_watchdog(struct kunit *test)
 	apr_kunit_get_watchdog_state(apr, NULL, NULL, NULL, &pending);
 	KUNIT_ASSERT_TRUE(test, pending);
 
+	st->force_suspend_ret = 0;
 	KUNIT_EXPECT_EQ(test, apr_suspend(dev), 0);
 	apr_kunit_get_watchdog_state(apr, NULL, NULL, NULL, &pending);
 	KUNIT_EXPECT_FALSE(test, pending);
+	v4l2_m2m_resume(m2m_dev);
+
+	/* On force-suspend error, apr_suspend() unwinds v4l2_m2m_suspend(). */
+	st->force_suspend_ret = -EBUSY;
+	KUNIT_EXPECT_EQ(test, apr_suspend(dev), -EBUSY);
 }
 
 static struct kunit_case apr_test_cases[] = {
@@ -1995,6 +2552,7 @@ static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_apri_valid),
 	KUNIT_CASE(apr_test_apri_t6050),
 	KUNIT_CASE(apr_test_apri_t6031),
+	KUNIT_CASE(apr_test_apri_standalone),
 	KUNIT_CASE(apr_test_apri_t8132),
 	KUNIT_CASE(apr_test_apri_t8142),
 	KUNIT_CASE(apr_test_apri_t8152),
@@ -2029,7 +2587,12 @@ static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_ring_advance_wrap_and_bounds),
 	KUNIT_CASE(apr_test_encoder_cmd_start_resumes_after_drain),
 	KUNIT_CASE(apr_test_watchdog_unpowered_no_mmio),
-	KUNIT_CASE(apr_test_suspend_cancels_watchdog),
+	KUNIT_CASE(apr_test_watchdog_acked_retires_normally),
+	KUNIT_CASE(apr_test_watchdog_reset_ok_retires_uncertain),
+	KUNIT_CASE(apr_test_watchdog_failed_reset_quarantines_dma),
+	KUNIT_CASE(apr_test_watchdog_failed_reset_parks_open_jobs),
+	KUNIT_CASE(apr_test_unbind_drains_ring),
+	KUNIT_CASE(apr_test_suspend_cancels_watchdog_and_unwinds),
 	{}
 };
 

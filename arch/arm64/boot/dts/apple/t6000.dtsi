@@ -79,16 +79,6 @@
 	apple,bandwidth-class-bytes-per-second = /bits/ 64 <200000000000>;
 };
 
-/*
- * The external DCPs' firmware runs through s2idle and a sleep given up, and the DCP puts
- * itself on the wakeup path for it. With APPLE_USE_PMP this entry is dcpext1's power domain:
- * keep it, and the dispext1 power states under it, on then. dispext0's and disp0's entries
- * have that from apple,always-on.
- */
-&pmp_report_dispext1 {
-	apple,sleep-wakeup-path;
-};
-
 #ifdef APPLE_USE_PMP
 /*
  * The video encoder, AVD, the JPEG codecs, the scaler and the ProRes codec
@@ -222,4 +212,18 @@
 
 &jpeg1 {
 	status = "okay";
+};
+
+/*
+ * CLKREQ# lines for port00 (Wi-Fi/Bluetooth) and port01 (SDXC card reader) are
+ * wired through pcie_pins on both T6000 MacBook Pro boards (J314s and J316s).
+ * Advertising supports-clkreq enables PCIe L1 PM Substates (L1.1/L1.2) and
+ * Clock PM under the default ASPM policy.
+ */
+&port00 {
+	supports-clkreq;
+};
+
+&port01 {
+	supports-clkreq;
 };

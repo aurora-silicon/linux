@@ -3,8 +3,8 @@
  * Apple Silicon JPEG encoder and decoder, V4L2 memory-to-memory.
  *
  * The encoder takes full-range YUV in one buffer (NV12 for 4:2:0, NV16 for
- * 4:2:2; NV24 for 4:4:4 and GREY where the engine's job layout has them)
- * and produces baseline JPEG with the standard Huffman tables. The decoder,
+ * 4:2:2, NV24 for 4:4:4 and GREY for greyscale) and produces baseline JPEG
+ * with the standard Huffman tables. The decoder,
  * a second video device on the same engine, takes baseline JPEG and
  * produces NV12, NV16 or NV24. One job runs at a time; the engine is reset
  * before each job and the completion interrupt ends it. Register layout:
@@ -13,6 +13,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/file.h>
 #include <linux/iommu.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
@@ -22,6 +23,7 @@
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/pmgr-pwrstate.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 
@@ -58,8 +60,15 @@ struct apple_jpeg {
 	struct v4l2_m2m_dev *m2m_dev;
 	int irq;
 
+	struct mutex recovery_lock;	/* one reset or power-off attempt at a time */
+	wait_queue_head_t idle_wait;
 	spinlock_t hw_lock;	/* protects the fields below */
 	struct apple_jpeg_ctx *active;
+	struct file *job_file;	/* keeps the queues alive until DMA stops */
+	struct apple_jpeg_ctx *cancelling;
+	bool suspending;
+	/* Buffers stay owned until reset or physical power-off is confirmed. */
+	struct apple_jpeg_ctx *timed_out;
 	bool broken;
 	u32 status, int_status, bytes;
 	unsigned long deadline;	/* when the active job times out, in jiffies */
@@ -76,6 +85,7 @@ struct apple_jpeg_dec_buf {
 
 struct apple_jpeg_ctx {
 	struct v4l2_fh fh;
+	struct file *file;
 	struct apple_jpeg *jpeg;
 	bool dec;			/* a decoder context */
 	struct v4l2_ctrl_handler hdl;
@@ -134,11 +144,12 @@ EXPORT_SYMBOL_IF_KUNIT(aj_read);
  * Reset handshake. Registers outside the control block (the IRQ mask and
  * the 0x1000 block) may only be touched once MODE has opened them.
  */
-static int aj_reset(struct apple_jpeg *jpeg)
+VISIBLE_IF_KUNIT int aj_reset(struct apple_jpeg *jpeg)
 {
 	int n, ret;
 	u32 v;
 
+	KUNIT_STATIC_STUB_REDIRECT(aj_reset, jpeg);
 	aj_write(jpeg, AJ_MODE, AJ_MODE_RESET);
 	aj_write(jpeg, AJ_MODE, AJ_MODE_SETUP);
 	aj_write(jpeg, AJ_MAIN_RUN, 0);
@@ -167,6 +178,7 @@ static int aj_reset(struct apple_jpeg *jpeg)
 		aj_write(jpeg, jpeg->writes[i].offset, jpeg->writes[i].value);
 	return 0;
 }
+EXPORT_SYMBOL_IF_KUNIT(aj_reset);
 
 static const struct v4l2_event aj_eos = { .type = V4L2_EVENT_EOS };
 
@@ -211,6 +223,7 @@ static irqreturn_t aj_irq(int irq, void *data)
 {
 	struct apple_jpeg *jpeg = data;
 	struct apple_jpeg_ctx *ctx;
+	struct file *file;
 	int err = 0;
 
 	spin_lock(&jpeg->hw_lock);
@@ -235,8 +248,11 @@ static irqreturn_t aj_irq(int irq, void *data)
 	aj_write(jpeg, AJ_IRQ_MASK, 0);
 	aj_read(jpeg, AJ_BITSTREAM_CORRUPTION);
 	jpeg->bytes = aj_read(jpeg, AJ_COMPRESSED_BYTES);
+	file = jpeg->job_file;
+	jpeg->job_file = NULL;
 	jpeg->active = NULL;
 	spin_unlock(&jpeg->hw_lock);
+	wake_up(&jpeg->idle_wait);
 
 	if (!(jpeg->status & AJ_STATUS_DONE) || (jpeg->status & AJ_STATUS_ERRORS) ||
 	    !(jpeg->int_status & jpeg->variant->int_done_mask)) {
@@ -246,43 +262,85 @@ static irqreturn_t aj_irq(int irq, void *data)
 	}
 	cancel_delayed_work(&jpeg->watchdog);
 	aj_finish(jpeg, ctx, err);
+	fput(file);
 	return IRQ_HANDLED;
+}
+
+/* A suspended RPM consumer can still share a powered core domain. */
+VISIBLE_IF_KUNIT int aj_verify_power_off(struct apple_jpeg *jpeg)
+{
+	struct device *core = jpeg->dev;
+	int index;
+
+	KUNIT_STATIC_STUB_REDIRECT(aj_verify_power_off, jpeg);
+	if (jpeg->pd_list) {
+		index = of_property_match_string(core->of_node, "power-domain-names", "core");
+		if (index < 0 || index >= jpeg->pd_list->num_pds)
+			return -ENODEV;
+		core = jpeg->pd_list->pd_devs[index];
+	}
+	return apple_pmgr_ps_verify_state(core, false);
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_verify_power_off);
+
+static int aj_recover(struct apple_jpeg *jpeg, struct apple_jpeg_ctx *only,
+		      bool watchdog)
+{
+	struct apple_jpeg_ctx *ctx;
+	struct file *file;
+	unsigned long flags;
+	int pm_ret, ret = -EBUSY;
+
+	guard(mutex)(&jpeg->recovery_lock);
+	spin_lock_irqsave(&jpeg->hw_lock, flags);
+	ctx = jpeg->active ?: jpeg->timed_out;
+	if (!ctx || (only && ctx != only) ||
+	    (watchdog && (!jpeg->active || time_before(jiffies, jpeg->deadline)))) {
+		spin_unlock_irqrestore(&jpeg->hw_lock, flags);
+		return 0;
+	}
+	jpeg->active = NULL;
+	jpeg->timed_out = ctx;
+	/* Pin the power domain under hw_lock before touching engine registers. */
+	pm_ret = pm_runtime_get_if_active(jpeg->dev);
+	if (pm_ret > 0) {
+		aj_write(jpeg, AJ_MAIN_RUN, 0);
+		aj_write(jpeg, AJ_IRQ_MASK, 0);
+		ret = aj_reset(jpeg);
+	}
+	spin_unlock_irqrestore(&jpeg->hw_lock, flags);
+	if (pm_ret > 0)
+		pm_runtime_put_noidle(jpeg->dev);
+	wake_up(&jpeg->idle_wait);
+	if (watchdog)
+		dev_err(jpeg->dev, "job timed out\n");
+
+	if (ret) {
+		/* Drop the job pin for synchronous RPM, then restore its ownership. */
+		pm_runtime_put_sync_suspend(jpeg->dev);
+		pm_runtime_get_noresume(jpeg->dev);
+		if (aj_verify_power_off(jpeg)) {
+			dev_err_ratelimited(jpeg->dev, "DMA still owned after failed quiesce\n");
+			return -EBUSY;
+		}
+	}
+
+	spin_lock_irqsave(&jpeg->hw_lock, flags);
+	file = jpeg->job_file;
+	jpeg->job_file = NULL;
+	jpeg->timed_out = NULL;
+	spin_unlock_irqrestore(&jpeg->hw_lock, flags);
+	aj_finish(jpeg, ctx, -ETIMEDOUT);
+	if (file)
+		fput(file);
+	return 0;
 }
 
 static void aj_watchdog(struct work_struct *work)
 {
 	struct apple_jpeg *jpeg = container_of(work, struct apple_jpeg, watchdog.work);
-	struct apple_jpeg_ctx *ctx;
-	unsigned long flags;
-	int pm_ret = 0;
 
-	spin_lock_irqsave(&jpeg->hw_lock, flags);
-	ctx = jpeg->active;
-	/* An expiry from an earlier job that was already running: not this job's. */
-	if (ctx && time_before(jiffies, jpeg->deadline))
-		ctx = NULL;
-	else
-		jpeg->active = NULL;
-	if (ctx) {
-		/*
-		 * Pin the power domain under hw_lock before touching engine
-		 * registers; pm_ret == 0 means runtime PM is suspending or
-		 * suspended, so MMIO must be skipped.
-		 */
-		pm_ret = pm_runtime_get_if_active(jpeg->dev);
-		if (pm_ret != 0) {
-			aj_write(jpeg, AJ_MAIN_RUN, 0);
-			aj_write(jpeg, AJ_IRQ_MASK, 0);
-		}
-		/* The reset before the next job decides whether the engine recovered. */
-	}
-	spin_unlock_irqrestore(&jpeg->hw_lock, flags);
-	if (pm_ret > 0)
-		pm_runtime_put_autosuspend(jpeg->dev);
-	if (ctx) {
-		dev_err(jpeg->dev, "job timed out\n");
-		aj_finish(jpeg, ctx, -ETIMEDOUT);
-	}
+	aj_recover(jpeg, NULL, true);
 }
 
 /* The raw formats, in apple_jpeg_subsampling order. */
@@ -305,9 +363,23 @@ static void aj_start(struct apple_jpeg *jpeg, struct apple_jpeg_ctx *ctx, int n,
 		     unsigned long flags)
 	__releases(&jpeg->hw_lock)
 {
+	if (jpeg->suspending || jpeg->cancelling == ctx) {
+		spin_unlock_irqrestore(&jpeg->hw_lock, flags);
+		/* No DMA started. Leave the buffers queued for pause or cancellation. */
+		pm_runtime_put_autosuspend(jpeg->dev);
+		v4l2_m2m_job_finish(jpeg->m2m_dev, ctx->fh.m2m_ctx);
+		return;
+	}
 	if (n < 0) {
 		spin_unlock_irqrestore(&jpeg->hw_lock, flags);
 		aj_finish(jpeg, ctx, n);
+		return;
+	}
+	/* Release may already be cancelling this m2m job. */
+	jpeg->job_file = get_file_active(&ctx->file);
+	if (!jpeg->job_file) {
+		spin_unlock_irqrestore(&jpeg->hw_lock, flags);
+		aj_finish(jpeg, ctx, -ECANCELED);
 		return;
 	}
 	jpeg->active = ctx;
@@ -737,6 +809,34 @@ static int aj_subscribe_event(struct v4l2_fh *fh, const struct v4l2_event_subscr
 	return v4l2_ctrl_subscribe_event(fh, sub);
 }
 
+/*
+ * Let this context's running job end on its own interrupt, as suspend and
+ * unbind do and as the mem2mem core expects: resetting the engine under it
+ * abandons the DMA it has in flight, and the DART then times out
+ * invalidating the buffers vb2 unmaps next. Only a job that outlives its
+ * deadline is recovered here.
+ */
+VISIBLE_IF_KUNIT int aj_streamoff(struct file *file, void *priv, enum v4l2_buf_type type)
+{
+	struct apple_jpeg_ctx *ctx = aj_file_to_ctx(file);
+	struct apple_jpeg *jpeg = ctx->jpeg;
+	long left;
+	int ret;
+
+	scoped_guard(spinlock_irq, &jpeg->hw_lock) {
+		jpeg->cancelling = ctx;
+		left = (long)(jpeg->deadline - jiffies);
+	}
+	wait_event_timeout(jpeg->idle_wait, READ_ONCE(jpeg->active) != ctx, max(left, 0L));
+	ret = aj_recover(jpeg, ctx, false);
+	if (!ret)
+		ret = v4l2_m2m_ioctl_streamoff(file, priv, type);
+	scoped_guard(spinlock_irq, &jpeg->hw_lock)
+		jpeg->cancelling = NULL;
+	return ret;
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_streamoff);
+
 static const struct v4l2_ioctl_ops aj_ioctl_ops = {
 	.vidioc_querycap = aj_querycap,
 	.vidioc_enum_fmt_vid_out = aj_enum_fmt_out,
@@ -757,7 +857,7 @@ static const struct v4l2_ioctl_ops aj_ioctl_ops = {
 	.vidioc_create_bufs = v4l2_m2m_ioctl_create_bufs,
 	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
 	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
-	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
+	.vidioc_streamoff = aj_streamoff,
 
 	.vidioc_try_encoder_cmd = v4l2_m2m_ioctl_try_encoder_cmd,
 	.vidioc_encoder_cmd = aj_encoder_cmd,
@@ -1056,7 +1156,7 @@ static const struct v4l2_ioctl_ops aj_dec_ioctl_ops = {
 	.vidioc_create_bufs = v4l2_m2m_ioctl_create_bufs,
 	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
 	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
-	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
+	.vidioc_streamoff = aj_streamoff,
 
 	.vidioc_try_decoder_cmd = v4l2_m2m_ioctl_try_decoder_cmd,
 	.vidioc_decoder_cmd = aj_decoder_cmd,
@@ -1185,17 +1285,21 @@ static int aj_start_streaming(struct vb2_queue *q, unsigned int count)
 static void aj_stop_streaming(struct vb2_queue *q)
 {
 	struct apple_jpeg_ctx *ctx = vb2_get_drv_priv(q);
+	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
 	struct vb2_v4l2_buffer *vbuf;
+	unsigned long flags;
+	bool emit_eos = false;
 
 	for (;;) {
-		vbuf = V4L2_TYPE_IS_OUTPUT(q->type) ? v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx) :
-						      v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+		vbuf = V4L2_TYPE_IS_OUTPUT(q->type) ? v4l2_m2m_src_buf_remove(m2m) :
+						      v4l2_m2m_dst_buf_remove(m2m);
 		if (!vbuf)
 			break;
 		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
 	}
-	if (ctx->dec && ctx->cap_restart && !V4L2_TYPE_IS_OUTPUT(q->type)) {
-		struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
+	spin_lock_irqsave(&ctx->drain_lock, flags);
+	if (ctx->dec && ctx->cap_restart && !V4L2_TYPE_IS_OUTPUT(q->type) &&
+	    vb2_is_streaming(v4l2_m2m_get_src_vq(m2m))) {
 		struct vb2_v4l2_buffer *last = m2m->last_src_buf;
 		bool draining = m2m->is_draining, next_last = m2m->next_buf_last;
 
@@ -1208,17 +1312,31 @@ static void aj_stop_streaming(struct vb2_queue *q)
 		m2m->is_draining = draining;
 		m2m->last_src_buf = last;
 		m2m->next_buf_last = next_last;
+	} else if (V4L2_TYPE_IS_OUTPUT(q->type) &&
+		   !vb2_is_streaming(v4l2_m2m_get_dst_vq(m2m))) {
+		/*
+		 * Both queues are now stopped: drop any preserved drain state so
+		 * reusing the fd does not emit a spurious EOS on the next stream.
+		 */
+		v4l2_m2m_clear_state(m2m);
+		m2m->last_src_buf = NULL;
 	} else {
-		v4l2_m2m_update_stop_streaming_state(ctx->fh.m2m_ctx, q);
+		v4l2_m2m_update_stop_streaming_state(m2m, q);
 	}
 	/* A seek drops the JPEG that stalled; a CAPTURE restart ends the change. */
 	if (V4L2_TYPE_IS_OUTPUT(q->type)) {
+		if (ctx->stalled && ctx->change_last) {
+			ctx->change_last = false;
+			ctx->cap_restart = false;
+		}
 		ctx->stalled = false;
+		emit_eos = v4l2_m2m_has_stopped(m2m);
 	} else {
 		ctx->change_last = false;
 		ctx->cap_restart = false;
 	}
-	if (V4L2_TYPE_IS_OUTPUT(q->type) && v4l2_m2m_has_stopped(ctx->fh.m2m_ctx))
+	spin_unlock_irqrestore(&ctx->drain_lock, flags);
+	if (emit_eos)
 		v4l2_event_queue_fh(&ctx->fh, &aj_eos);
 }
 
@@ -1274,6 +1392,7 @@ static int aj_open(struct file *file)
 		return -ENOMEM;
 	ctx->jpeg = jpeg;
 	ctx->dec = video_devdata(file) == &jpeg->dec_vdev;
+	ctx->file = file;
 	spin_lock_init(&ctx->drain_lock);
 	ctx->src.width = 1920;
 	ctx->src.height = 1080;
@@ -1368,6 +1487,17 @@ VISIBLE_IF_KUNIT int aj_suspend(struct device *dev)
 	struct apple_jpeg *jpeg = dev_get_drvdata(dev);
 	int ret;
 
+	scoped_guard(spinlock_irq, &jpeg->hw_lock)
+		jpeg->suspending = true;
+	wait_event_timeout(jpeg->idle_wait, !READ_ONCE(jpeg->active),
+			   msecs_to_jiffies(AJ_JOB_TIMEOUT_MS));
+	ret = aj_recover(jpeg, NULL, false);
+	if (ret) {
+		scoped_guard(spinlock_irq, &jpeg->hw_lock)
+			jpeg->suspending = false;
+		return ret;
+	}
+
 	v4l2_m2m_suspend(jpeg->m2m_dev);
 	/*
 	 * aj_irq() cancels the watchdog asynchronously, so flush any queued
@@ -1375,8 +1505,12 @@ VISIBLE_IF_KUNIT int aj_suspend(struct device *dev)
 	 */
 	cancel_delayed_work_sync(&jpeg->watchdog);
 	ret = aj_force_suspend(dev);
-	if (ret)
-		v4l2_m2m_resume(jpeg->m2m_dev);
+	if (!ret)
+		return 0;
+
+	scoped_guard(spinlock_irq, &jpeg->hw_lock)
+		jpeg->suspending = false;
+	v4l2_m2m_resume(jpeg->m2m_dev);
 	return ret;
 }
 EXPORT_SYMBOL_IF_KUNIT(aj_suspend);
@@ -1388,6 +1522,8 @@ static int aj_resume(struct device *dev)
 
 	if (ret)
 		return ret;
+	scoped_guard(spinlock_irq, &jpeg->hw_lock)
+		jpeg->suspending = false;
 	v4l2_m2m_resume(jpeg->m2m_dev);
 	return 0;
 }
@@ -1397,15 +1533,57 @@ static const struct dev_pm_ops aj_pm_ops = {
 	SYSTEM_SLEEP_PM_OPS(aj_suspend, aj_resume)
 };
 
-static void aj_cleanup(void *data)
+/* The last reference: unbind's, or an open file's on a video node. */
+VISIBLE_IF_KUNIT void aj_free(struct v4l2_device *v4l2_dev)
+{
+	struct apple_jpeg *jpeg = container_of(v4l2_dev, struct apple_jpeg, v4l2_dev);
+
+	KUNIT_STATIC_STUB_REDIRECT(aj_free, v4l2_dev);
+	if (jpeg->m2m_dev)
+		v4l2_m2m_release(jpeg->m2m_dev);
+	kfree(jpeg);
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_free);
+
+VISIBLE_IF_KUNIT void aj_cleanup(void *data)
 {
 	struct apple_jpeg *jpeg = data;
 
 	cancel_delayed_work_sync(&jpeg->watchdog);
-	if (jpeg->m2m_dev)
-		v4l2_m2m_release(jpeg->m2m_dev);
 	v4l2_device_unregister(&jpeg->v4l2_dev);
+	v4l2_device_put(&jpeg->v4l2_dev);
 }
+EXPORT_SYMBOL_IF_KUNIT(aj_cleanup);
+
+/*
+ * Stop new jobs and end the running one before devm frees the IRQ, the
+ * registers and the power domains. A job whose DMA is still in doubt keeps
+ * its file, and through it its buffers and this state, for good.
+ */
+VISIBLE_IF_KUNIT int aj_unbind(struct apple_jpeg *jpeg)
+{
+	long left;
+	int ret;
+
+	video_unregister_device(&jpeg->dec_vdev);
+	video_unregister_device(&jpeg->vdev);
+	/* Ioctls check registration under the lock, so this fences them. */
+	mutex_lock(&jpeg->lock);
+	mutex_unlock(&jpeg->lock);
+	scoped_guard(spinlock_irq, &jpeg->hw_lock) {
+		jpeg->suspending = true;
+		left = (long)(jpeg->deadline - jiffies);
+	}
+	wait_event_timeout(jpeg->idle_wait, !READ_ONCE(jpeg->active), max(left, 0L));
+	ret = aj_recover(jpeg, NULL, false);
+	if (ret)
+		dev_err(jpeg->dev, "unbound with DMA in doubt, keeping its buffers\n");
+	else
+		v4l2_m2m_suspend(jpeg->m2m_dev);
+	cancel_delayed_work_sync(&jpeg->watchdog);
+	return ret;
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_unbind);
 
 /* Identify the engine: MODE must open the identity register first. */
 static int aj_identify(struct apple_jpeg *jpeg)
@@ -1432,19 +1610,34 @@ static int aj_probe(struct platform_device *pdev)
 	struct resource *res;
 	int ret;
 
-	jpeg = devm_kzalloc(dev, sizeof(*jpeg), GFP_KERNEL);
+	/* Open files can outlive unbind; aj_free() releases this. */
+	jpeg = kzalloc_obj(*jpeg);
 	if (!jpeg)
 		return -ENOMEM;
 	jpeg->dev = dev;
+	mutex_init(&jpeg->lock);
+	mutex_init(&jpeg->recovery_lock);
+	init_waitqueue_head(&jpeg->idle_wait);
+	spin_lock_init(&jpeg->hw_lock);
+	spin_lock_init(&jpeg->dec_vdev.fh_lock);
+	INIT_LIST_HEAD(&jpeg->dec_vdev.fh_list);
+	INIT_DELAYED_WORK(&jpeg->watchdog, aj_watchdog);
+	platform_set_drvdata(pdev, jpeg);
+	ret = v4l2_device_register(dev, &jpeg->v4l2_dev);
+	if (ret) {
+		kfree(jpeg);
+		return ret;
+	}
+	jpeg->v4l2_dev.release = aj_free;
+	ret = devm_add_action_or_reset(dev, aj_cleanup, jpeg);
+	if (ret)
+		return ret;
+
 	jpeg->variant = of_device_get_match_data(dev);
 	if (!jpeg->variant || !jpeg->variant->hwrev)
 		return dev_err_probe(dev, -ENODEV, "engine layout not supported\n");
 	if (!jpeg->variant->layout->reset_complete)
 		return dev_err_probe(dev, -EOPNOTSUPP, "engine reset image incomplete\n");
-	mutex_init(&jpeg->lock);
-	spin_lock_init(&jpeg->hw_lock);
-	INIT_DELAYED_WORK(&jpeg->watchdog, aj_watchdog);
-	platform_set_drvdata(pdev, jpeg);
 
 	if (!device_iommu_mapped(dev))
 		return dev_err_probe(dev, -ENODEV, "no IOMMU\n");
@@ -1522,12 +1715,6 @@ static int aj_probe(struct platform_device *pdev)
 	if (jpeg->irq < 0)
 		return jpeg->irq;
 
-	ret = v4l2_device_register(dev, &jpeg->v4l2_dev);
-	if (ret)
-		return ret;
-	ret = devm_add_action_or_reset(dev, aj_cleanup, jpeg);
-	if (ret)
-		return ret;
 	jpeg->m2m_dev = v4l2_m2m_init(&aj_m2m_ops);
 	if (IS_ERR(jpeg->m2m_dev)) {
 		ret = PTR_ERR(jpeg->m2m_dev);
@@ -1538,7 +1725,7 @@ static int aj_probe(struct platform_device *pdev)
 	/*
 	 * Request the IRQ after aj_cleanup() and v4l2_m2m_init() so devm LIFO
 	 * teardown frees and synchronizes the handler before the watchdog is
-	 * cancelled and m2m_dev is released.
+	 * cancelled and the last reference can release m2m_dev.
 	 */
 	ret = devm_request_irq(dev, jpeg->irq, aj_irq, 0, dev_name(dev), jpeg);
 	if (ret)
@@ -1558,8 +1745,10 @@ static int aj_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	if (!apple_jpeg_can_decode(jpeg->variant, AJ_SUBSAMPLING_420, AJ_SUBSAMPLING_420))
+	if (!apple_jpeg_can_decode(jpeg->variant, AJ_SUBSAMPLING_420, AJ_SUBSAMPLING_420)) {
+		device_enable_async_suspend(&pdev->dev);
 		return 0;
+	}
 	vdev = &jpeg->dec_vdev;
 	strscpy(vdev->name, AJ_NAME "-dec", sizeof(vdev->name));
 	vdev->fops = &aj_fops;
@@ -1572,16 +1761,15 @@ static int aj_probe(struct platform_device *pdev)
 	video_set_drvdata(vdev, jpeg);
 	ret = video_register_device(vdev, VFL_TYPE_VIDEO, APPLE_M2M_VIDEO_NR);
 	if (ret)
-		video_unregister_device(&jpeg->vdev);
+		aj_unbind(jpeg);
+	else
+		device_enable_async_suspend(&pdev->dev);
 	return ret;
 }
 
 static void aj_remove(struct platform_device *pdev)
 {
-	struct apple_jpeg *jpeg = platform_get_drvdata(pdev);
-
-	video_unregister_device(&jpeg->dec_vdev);
-	video_unregister_device(&jpeg->vdev);
+	aj_unbind(platform_get_drvdata(pdev));
 }
 
 #if IS_ENABLED(CONFIG_KUNIT)
@@ -1595,12 +1783,47 @@ struct apple_jpeg *aj_kunit_alloc_dev(struct device *dev,
 		return NULL;
 	jpeg->dev = dev;
 	jpeg->m2m_dev = m2m_dev;
+	mutex_init(&jpeg->lock);
+	mutex_init(&jpeg->recovery_lock);
+	init_waitqueue_head(&jpeg->idle_wait);
 	spin_lock_init(&jpeg->hw_lock);
+	spin_lock_init(&jpeg->dec_vdev.fh_lock);
+	INIT_LIST_HEAD(&jpeg->dec_vdev.fh_list);
 	INIT_DELAYED_WORK(&jpeg->watchdog, aj_watchdog);
 	dev_set_drvdata(dev, jpeg);
 	return jpeg;
 }
 EXPORT_SYMBOL_IF_KUNIT(aj_kunit_alloc_dev);
+
+struct apple_jpeg_ctx *aj_kunit_start_job(struct apple_jpeg *jpeg, struct file *file,
+					  struct v4l2_m2m_ctx *m2m_ctx)
+{
+	struct apple_jpeg_ctx *ctx = devm_kzalloc(jpeg->dev, sizeof(*ctx), GFP_KERNEL);
+
+	if (!ctx)
+		return NULL;
+	ctx->jpeg = jpeg;
+	ctx->file = file;
+	ctx->fh.m2m_ctx = m2m_ctx;
+	file->private_data = &ctx->fh;
+	jpeg->job_file = get_file(file);
+	aj_kunit_set_watchdog_state(jpeg, ctx, jiffies - 1, false);
+	return ctx;
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_start_job);
+
+void aj_kunit_set_variant(struct apple_jpeg *jpeg,
+			  const struct apple_jpeg_variant *variant)
+{
+	jpeg->variant = variant;
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_set_variant);
+
+irqreturn_t aj_kunit_irq(struct apple_jpeg *jpeg)
+{
+	return aj_irq(0, jpeg);
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_irq);
 
 void aj_kunit_free_dev(struct apple_jpeg *jpeg)
 {
@@ -1610,6 +1833,12 @@ void aj_kunit_free_dev(struct apple_jpeg *jpeg)
 	kfree(jpeg);
 }
 EXPORT_SYMBOL_IF_KUNIT(aj_kunit_free_dev);
+
+struct v4l2_device *aj_kunit_v4l2_dev(struct apple_jpeg *jpeg)
+{
+	return &jpeg->v4l2_dev;
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_v4l2_dev);
 
 void aj_kunit_set_watchdog_state(struct apple_jpeg *jpeg,
 				 struct apple_jpeg_ctx *active,
@@ -1629,6 +1858,7 @@ EXPORT_SYMBOL_IF_KUNIT(aj_kunit_set_watchdog_state);
 
 void aj_kunit_run_watchdog(struct apple_jpeg *jpeg)
 {
+	cancel_delayed_work_sync(&jpeg->watchdog);
 	aj_watchdog(&jpeg->watchdog.work);
 }
 EXPORT_SYMBOL_IF_KUNIT(aj_kunit_run_watchdog);
@@ -1647,6 +1877,71 @@ void aj_kunit_get_watchdog_state(struct apple_jpeg *jpeg,
 		*watchdog_pending = delayed_work_pending(&jpeg->watchdog);
 }
 EXPORT_SYMBOL_IF_KUNIT(aj_kunit_get_watchdog_state);
+
+struct apple_jpeg_ctx *aj_kunit_alloc_dec_ctx(struct apple_jpeg *jpeg)
+{
+	struct apple_jpeg_ctx *ctx = kzalloc_obj(*ctx, GFP_KERNEL);
+
+	if (!ctx)
+		return NULL;
+	ctx->jpeg = jpeg;
+	ctx->dec = true;
+	spin_lock_init(&ctx->drain_lock);
+	v4l2_fh_init(&ctx->fh, &jpeg->dec_vdev);
+	return ctx;
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_alloc_dec_ctx);
+
+void aj_kunit_free_dec_ctx(struct apple_jpeg_ctx *ctx)
+{
+	v4l2_fh_exit(&ctx->fh);
+	kfree(ctx);
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_free_dec_ctx);
+
+void aj_kunit_bind_dec_m2m(struct apple_jpeg_ctx *ctx,
+			   struct v4l2_m2m_ctx *m2m_ctx)
+{
+	ctx->fh.m2m_ctx = m2m_ctx;
+	v4l2_m2m_get_src_vq(m2m_ctx)->drv_priv = ctx;
+	v4l2_m2m_get_dst_vq(m2m_ctx)->drv_priv = ctx;
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_bind_dec_m2m);
+
+void aj_kunit_set_dec_state(struct apple_jpeg_ctx *ctx, bool stalled,
+			    bool cap_restart, bool change_last)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctx->drain_lock, flags);
+	ctx->stalled = stalled;
+	ctx->cap_restart = cap_restart;
+	ctx->change_last = change_last;
+	spin_unlock_irqrestore(&ctx->drain_lock, flags);
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_set_dec_state);
+
+void aj_kunit_stop_streaming(struct vb2_queue *q)
+{
+	aj_stop_streaming(q);
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_stop_streaming);
+
+void aj_kunit_get_dec_state(struct apple_jpeg_ctx *ctx, bool *stalled,
+			    bool *cap_restart, bool *change_last)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctx->drain_lock, flags);
+	if (stalled)
+		*stalled = ctx->stalled;
+	if (cap_restart)
+		*cap_restart = ctx->cap_restart;
+	if (change_last)
+		*change_last = ctx->change_last;
+	spin_unlock_irqrestore(&ctx->drain_lock, flags);
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_get_dec_state);
 #endif
 
 static const struct of_device_id aj_of_match[] = {

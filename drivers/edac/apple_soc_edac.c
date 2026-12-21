@@ -153,6 +153,20 @@ static const struct apple_soc_edac_range t8132_error_ranges[] = {
 	{ 29, 1, "ni9" },
 };
 
+/* From the ADT's niN-metadata and macOS's T8132 NI decoder tables */
+static const struct apple_soc_edac_ni t8132_ni[] = {
+	{ 20,  9, 0x0e00, 0x1ffdfff },	/* ni0 */
+	{ 21, 10, 0x0e00, 0x1ffdfff },	/* ni1 */
+	{ 22, 11, 0x1700, 0x1ffdfff },	/* ni2 */
+	{ 23, 12, 0x1700, 0x1ffdfff },	/* ni3 */
+	{ 24, 13, 0x1400, 0x1ffdfff },	/* ni4 */
+	{ 25, 14, 0x0d00, 0x1ffdfff },	/* ni5 */
+	{ 26, 15, 0x1700, 0x1ffdfff },	/* ni6 */
+	{ 27, 16, 0x0d00, 0x1ffdfff },	/* ni7 */
+	{ 28, 17, 0x4158, 0x1 },	/* ni8 */
+	{ 29, 18, 0x4084, 0x1 },	/* ni9 */
+};
+
 static const struct apple_soc_edac_range t8140_error_ranges[] = {
 	{ 4, 1, "pmgr" },
 	{ 5, 9, "sep" },
@@ -164,6 +178,50 @@ static const struct apple_soc_edac_range t8140_error_ranges[] = {
 	{ 23, 1, "ni5" },
 	{ 24, 1, "nsi" },
 	{ 25, 1, "pio" },
+};
+
+/*
+ * T8142: three SEP lines (0-2), one PMGR line (3), four AMCC lines (4-7),
+ * eight DCS lines (8-15), ten NI lines (16-25: six SoC NIs, two AFI MCC NIs,
+ * one AFC MCC NI and one GFX NI), and trailing NSI/CLLT/PIO lines (26-30).
+ * AMCC, DCS and the trailing blocks stay unclaimed, matching the T6041,
+ * T8132 and T8152 policy.
+ */
+static const struct apple_soc_edac_range t8142_error_ranges[] = {
+	{ 0, 3, "sep" },
+	{ 3, 1, "pmgr" },
+	{ 16, 1, "ni0" },
+	{ 17, 1, "ni1" },
+	{ 18, 1, "ni2" },
+	{ 19, 1, "ni3" },
+	{ 20, 1, "ni4" },
+	{ 21, 1, "ni5" },
+	{ 22, 1, "ni6" },
+	{ 23, 1, "ni7" },
+	{ 24, 1, "ni8" },
+	{ 25, 1, "ni9" },
+};
+
+/*
+ * T8152: three SEP lines (0-2), two PMGR lines (3-4), four AMCC lines (5-8),
+ * eight DCS lines (9-16), ten NI lines (17-26: six SoC NIs, two AFI MCC NIs,
+ * one AFC MCC NI and one GFX NI), and trailing NSI/CLLT/PIO/PSD/GPCE/IPCE/
+ * MBX-buserr/AXI2AF lines (27-95). AMCC, DCS and the trailing blocks stay
+ * unclaimed, matching the T6041 and T8132 policy.
+ */
+static const struct apple_soc_edac_range t8152_error_ranges[] = {
+	{ 0, 3, "sep" },
+	{ 3, 2, "pmgr" },
+	{ 17, 1, "ni0" },
+	{ 18, 1, "ni1" },
+	{ 19, 1, "ni2" },
+	{ 20, 1, "ni3" },
+	{ 21, 1, "ni4" },
+	{ 22, 1, "ni5" },
+	{ 23, 1, "ni6" },
+	{ 24, 1, "ni7" },
+	{ 25, 1, "ni8" },
+	{ 26, 1, "ni9" },
 };
 
 /* From the ADT's niN-metadata and macOS's NI decoder tables */
@@ -216,6 +274,8 @@ static const struct apple_soc_edac_hw t8122_error_hw = {
 static const struct apple_soc_edac_hw t8132_error_hw = {
 	.ranges = t8132_error_ranges,
 	.nranges = ARRAY_SIZE(t8132_error_ranges),
+	.ni = t8132_ni,
+	.nni = ARRAY_SIZE(t8132_ni),
 	.num_irqs = 34,
 };
 
@@ -225,6 +285,18 @@ static const struct apple_soc_edac_hw t8140_error_hw = {
 	.ni = t8140_ni,
 	.nni = ARRAY_SIZE(t8140_ni),
 	.num_irqs = 26,
+};
+
+static const struct apple_soc_edac_hw t8142_error_hw = {
+	.ranges = t8142_error_ranges,
+	.nranges = ARRAY_SIZE(t8142_error_ranges),
+	.num_irqs = 31,
+};
+
+static const struct apple_soc_edac_hw t8152_error_hw = {
+	.ranges = t8152_error_ranges,
+	.nranges = ARRAY_SIZE(t8152_error_ranges),
+	.num_irqs = 96,
 };
 
 static const struct apple_soc_edac_hw t6000_event_hw = {
@@ -242,6 +314,11 @@ static const struct apple_soc_edac_hw t6031_event_hw = {
 	.event_log = true,
 };
 
+static const struct apple_soc_edac_hw t8103_event_hw = {
+	.num_irqs = 16,
+	.event_log = true,
+};
+
 static const struct apple_soc_edac_hw t8112_event_hw = {
 	.num_irqs = 16,
 	.event_log = true,
@@ -254,6 +331,16 @@ static const struct apple_soc_edac_hw t8122_event_hw = {
 
 static const struct apple_soc_edac_hw t8132_event_hw = {
 	.num_irqs = 12,
+	.event_log = true,
+};
+
+static const struct apple_soc_edac_hw t8142_event_hw = {
+	.num_irqs = 13,
+	.event_log = true,
+};
+
+static const struct apple_soc_edac_hw t8152_event_hw = {
+	.num_irqs = 9,
 	.event_log = true,
 };
 
@@ -408,24 +495,26 @@ apple_soc_edac_event_log_status(struct apple_soc_edac_irq *irq_data,
 	for (i = 0; i < irq_data->nevent_logs; i++) {
 		const struct apple_soc_edac_event_log *log =
 			&irq_data->event_logs[i];
-		void __iomem *reg = log->base + log->offset;
-		u32 status, left;
+		void __iomem *block = log->base + log->offset;
+		void __iomem *reg = block + APPLE_SOC_EDAC_EVENT_LOG_STATUS;
+		u32 status, info, left;
 
 		status = apple_soc_edac_read(reg);
 		if (!status)
 			continue;
+		info = apple_soc_edac_read(block + APPLE_SOC_EDAC_EVENT_LOG_INFO);
 		apple_soc_edac_write(reg, status);
 		left = apple_soc_edac_read(reg);
 		if (expected)
 			dev_dbg(edac->dev,
-				"%s source %u: status %#x at reg %u +%#x, %#x after the acknowledge\n",
+				"%s source %u: status %#x (info %#x) at reg %u +%#x, %#x after the acknowledge\n",
 				irq_data->source, irq_data->index,
-				status, log->reg, log->offset, left);
+				status, info, log->reg, log->offset, left);
 		else
 			dev_err_ratelimited(edac->dev,
-					    "%s source %u: status %#x at reg %u +%#x, %#x after the acknowledge\n",
+					    "%s source %u: status %#x (info %#x) at reg %u +%#x, %#x after the acknowledge\n",
 					    irq_data->source, irq_data->index,
-					    status, log->reg, log->offset, left);
+					    status, info, log->reg, log->offset, left);
 		found = true;
 		if (left)
 			*cleared = false;
@@ -709,7 +798,8 @@ static int apple_soc_edac_parse_event_logs(struct platform_device *pdev,
 			goto out;
 		}
 		res_size = resource_size(res);
-		if (res_size < sizeof(u32) || offset > res_size - sizeof(u32)) {
+		if (res_size < APPLE_SOC_EDAC_EVENT_LOG_SIZE ||
+		    offset > res_size - APPLE_SOC_EDAC_EVENT_LOG_SIZE) {
 			ret = dev_err_probe(&pdev->dev, -EINVAL,
 					    "apple,event-logs entry %u: offset %#x past reg %u size %pa\n",
 					    i, offset, reg_idx, &res_size);
@@ -933,6 +1023,7 @@ static int apple_soc_edac_probe(struct platform_device *pdev)
 			apple_soc_edac_irq_enable(&edac->irqs[i]);
 	}
 
+	device_enable_async_suspend(&pdev->dev);
 	dev_info(&pdev->dev, "monitoring %u error sources\n", requested);
 
 	return 0;
@@ -985,14 +1076,19 @@ VISIBLE_IF_KUNIT const struct of_device_id apple_soc_edac_of_match[] = {
 	{ .compatible = "apple,t8122-error-handler", .data = &t8122_error_hw },
 	{ .compatible = "apple,t8132-error-handler", .data = &t8132_error_hw },
 	{ .compatible = "apple,t8140-error-handler", .data = &t8140_error_hw },
+	{ .compatible = "apple,t8142-error-handler", .data = &t8142_error_hw },
+	{ .compatible = "apple,t8152-error-handler", .data = &t8152_error_hw },
 	{ .compatible = "apple,t6000-event-log", .data = &t6000_event_hw },
 	{ .compatible = "apple,t6030-event-log", .data = &t6030_event_hw },
 	{ .compatible = "apple,t6031-event-log", .data = &t6031_event_hw },
 	{ .compatible = "apple,t6041-event-log", .data = &t6041_event_hw },
+	{ .compatible = "apple,t8103-event-log", .data = &t8103_event_hw },
 	{ .compatible = "apple,t8112-event-log", .data = &t8112_event_hw },
 	{ .compatible = "apple,t8122-event-log", .data = &t8122_event_hw },
 	{ .compatible = "apple,t8132-event-log", .data = &t8132_event_hw },
 	{ .compatible = "apple,t8140-event-log", .data = &t8140_event_hw },
+	{ .compatible = "apple,t8142-event-log", .data = &t8142_event_hw },
+	{ .compatible = "apple,t8152-event-log", .data = &t8152_event_hw },
 	{ }
 };
 EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_of_match);

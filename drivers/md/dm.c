@@ -32,6 +32,7 @@
 #include <linux/part_stat.h>
 #include <linux/blk-crypto.h>
 #include <linux/blk-crypto-profile.h>
+#include <linux/blk-bdev-poll.h>
 
 #define DM_MSG_PREFIX "core"
 
@@ -265,6 +266,64 @@ static void (*_exits[])(void) = {
 	dm_interface_exit,
 	dm_statistics_exit,
 };
+
+static const struct block_device_operations dm_blk_dops;
+
+static struct block_device *dm_table_single_bdev(struct dm_table *map)
+{
+	struct list_head *devs;
+	struct dm_dev_internal *dd;
+
+	if (!map || map->num_targets != 1)
+		return NULL;
+	devs = dm_table_get_devices(map);
+	if (!list_is_singular(devs))
+		return NULL;
+	dd = list_first_entry(devs, struct dm_dev_internal, list);
+	return dd->bdev;
+}
+
+static bool dm_can_poll_bdev(struct block_device *bdev)
+{
+	struct mapped_device *md;
+	struct dm_table *map;
+	struct block_device *single;
+	int srcu_idx;
+	bool can_poll = false;
+
+	if (bdev->bd_disk->fops != &dm_blk_dops)
+		return false;
+	md = bdev->bd_disk->private_data;
+	if (!md)
+		return false;
+	map = dm_get_live_table(md, &srcu_idx);
+	single = dm_table_single_bdev(map);
+	if (single)
+		can_poll = blk_bdev_can_poll_direct(single);
+	dm_put_live_table(md, srcu_idx);
+	return can_poll;
+}
+
+static void dm_poll_bdev_wait(struct block_device *bdev,
+			      struct task_struct *const *waiter,
+			      ktime_t deadline)
+{
+	struct mapped_device *md;
+	struct dm_table *map;
+	struct block_device *single;
+	int srcu_idx;
+
+	if (bdev->bd_disk->fops != &dm_blk_dops)
+		return;
+	md = bdev->bd_disk->private_data;
+	if (!md)
+		return;
+	map = dm_get_live_table(md, &srcu_idx);
+	single = dm_table_single_bdev(map);
+	if (single)
+		blk_bdev_poll_wait(single, waiter, deadline);
+	dm_put_live_table(md, srcu_idx);
+}
 
 static int __init dm_init(void)
 {
@@ -628,12 +687,12 @@ static struct bio *alloc_tio(struct clone_info *ci, struct dm_target *ti,
 		if (!clone)
 			return NULL;
 
-		/* REQ_DM_POLL_LIST shouldn't be inherited */
-		clone->bi_opf &= ~REQ_DM_POLL_LIST;
-
 		tio = clone_to_tio(clone);
 		tio->flags = 0; /* also clears DM_TIO_INSIDE_DM_IO */
 	}
+
+	/* REQ_DM_POLL_LIST shouldn't be inherited */
+	clone->bi_opf &= ~REQ_DM_POLL_LIST;
 
 	tio->magic = DM_TIO_MAGIC;
 	tio->io = ci->io;
@@ -983,7 +1042,7 @@ static void __dm_io_complete(struct dm_io *io, bool first_stage)
 	if (requeued)
 		return;
 
-	if (unlikely(requeue_flush_with_data)) {
+	if (unlikely(requeue_flush_with_data) && !io_error) {
 		/*
 		 * Preflush done for flush with data, reissue
 		 * without REQ_PREFLUSH.
@@ -991,7 +1050,7 @@ static void __dm_io_complete(struct dm_io *io, bool first_stage)
 		bio->bi_opf &= ~REQ_PREFLUSH;
 		queue_io(md, bio);
 	} else {
-		/* done with normal IO or empty flush */
+		/* done with normal IO, empty flush or failed preflush */
 		if (io_error)
 			bio->bi_status = io_error;
 		bio_endio(bio);
@@ -1350,7 +1409,7 @@ void dm_accept_partial_bio(struct bio *bio, unsigned int n_sectors)
 	 * for accounting but it is being reduced so update accordingly.
 	 */
 	dm_io_set_flag(io, DM_IO_WAS_SPLIT);
-	io->sectors = n_sectors;
+	io->sectors = *tio->len_ptr;
 	io->sector_offset = bio_sectors(io->orig_bio);
 }
 EXPORT_SYMBOL_GPL(dm_accept_partial_bio);
@@ -1588,7 +1647,7 @@ static void __send_empty_flush(struct clone_info *ci)
 			 */
 			clone = alloc_tio(ci, NULL, 0, &len, GFP_NOIO);
 			atomic_add(1, &ci->io->io_count);
-			bio_set_dev(clone, dd->dm_dev->bdev);
+			bio_set_dev(clone, dd->bdev);
 			clone->bi_end_io = clone_endio;
 			dm_submit_bio_remap(clone, NULL);
 		}
@@ -1929,8 +1988,13 @@ static blk_status_t __send_zone_reset_all(struct clone_info *ci)
 			break;
 	}
 
-	/* Release the reference that alloc_io() took for submission. */
-	atomic_sub(1, &ci->io->io_count);
+	/*
+	 * Release the reference that alloc_io() took for submission. On error,
+	 * that reference was not consumed: dm_split_and_process_bio() releases
+	 * it on the error path, so do not release it here a second time.
+	 */
+	if (sts == BLK_STS_OK)
+		atomic_dec(&ci->io->io_count);
 
 	return sts;
 }
@@ -2606,13 +2670,17 @@ int dm_setup_md_queue(struct mapped_device *md, struct dm_table *t)
 
 	WARN_ON_ONCE(type == DM_TYPE_NONE);
 
+	/* A failed setup may have left the queue initialized or the disk dead. */
+	if (md->tag_set || test_bit(GD_DEAD, &md->disk->state))
+		return -ENODEV;
+
 	if (type == DM_TYPE_REQUEST_BASED) {
-		md->disk->fops = &dm_rq_blk_dops;
 		r = dm_mq_init_request_queue(md, t);
 		if (r) {
 			DMERR("Cannot initialize queue for request-based dm mapped device");
 			return r;
 		}
+		md->disk->fops = &dm_rq_blk_dops;
 	}
 
 	r = dm_calculate_queue_limits(t, &limits);
@@ -3803,6 +3871,8 @@ static const struct pr_ops dm_pr_ops = {
 static const struct block_device_operations dm_blk_dops = {
 	.submit_bio = dm_submit_bio,
 	.poll_bio = dm_poll_bio,
+	.can_poll_direct = dm_can_poll_bdev,
+	.poll_bdev_wait = dm_poll_bdev_wait,
 	.open = dm_blk_open,
 	.release = dm_blk_close,
 	.ioctl = dm_blk_ioctl,

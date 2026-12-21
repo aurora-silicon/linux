@@ -18,6 +18,7 @@
  * mirrors (V4L2_CID_ROTATE, _HFLIP, _VFLIP: the mirrors apply to the
  * rotated picture).
  */
+#include <kunit/static_stub.h>
 #include <kunit/visibility.h>
 #include <linux/crc32.h>
 #include <linux/delay.h>
@@ -73,6 +74,8 @@
  * @msr20: the engine has the MSR20-generation control block
  * @fw_fronted: hardware-version 23 and later: jobs go through firmware queues
  *	(see asc_v23_probe())
+ * @postoffice_mbox: fw_fronted: firmware mailbox is a PostOffice block at
+ *	reg[5] + MSR26_MBOX (MSR26 / T8152) rather than the MSR23 A2I/I2A block
  * @fw_name: fw_fronted: the core's image, uploaded only when the SRAM holds none
  * @powerup: fw_fronted: the register writes that prepare the engine before its
  *	core starts
@@ -84,6 +87,7 @@ struct apple_scaler_variant {
 	bool msr10;
 	bool msr20;
 	bool fw_fronted;
+	bool postoffice_mbox;
 	const char *fw_name;
 	const struct msr23_wr *powerup;
 	unsigned int num_powerup;
@@ -99,6 +103,7 @@ struct apple_scaler {
 	resource_size_t regs_size;
 	const struct apple_scaler_variant *variant;
 	struct dev_pm_domain_list *pd_list;
+	struct device *perf_dev;
 	struct reset_control *rst;
 	struct device *dart;
 	struct mutex lock;	/* serialises ioctls and queue state */
@@ -130,6 +135,7 @@ struct apple_scaler_ctx {
 	u32 sequence;
 
 	/* MSR23 geometry: the source region read, the destination region written. */
+	spinlock_t sel_lock;
 	struct v4l2_rect crop, compose;
 	struct v4l2_ctrl_handler hdl;
 	struct v4l2_ctrl *rotate_ctrl;
@@ -192,10 +198,13 @@ static int asc_hw_init(struct apple_scaler *asc)
  * it afterwards; otherwise the reset wipes the live TTBRs behind apple-dart's
  * back and the next autosuspend saves zeros until reboot.
  */
-static int asc_reset_engine(struct apple_scaler *asc)
+VISIBLE_IF_KUNIT int asc_reset_engine(struct apple_scaler *asc)
 {
-	int ret = asc_hw_init(asc);
+	int ret;
 	int rst_ret, dart_ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(asc_reset_engine, asc);
+	ret = asc_hw_init(asc);
 
 	if (!ret || !asc->rst || !asc->dart)
 		return ret;
@@ -221,14 +230,19 @@ static int asc_reset_engine(struct apple_scaler *asc)
 
 	return asc_hw_init(asc);
 }
+EXPORT_SYMBOL_IF_KUNIT(asc_reset_engine);
 
-static void asc_complete(struct apple_scaler *asc, struct apple_scaler_ctx *ctx, int err,
-			 bool powered_off)
+VISIBLE_IF_KUNIT void asc_complete(struct apple_scaler *asc, struct apple_scaler_ctx *ctx, int err,
+				   bool powered_off)
 {
-	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
-	enum vb2_buffer_state state = err ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE;
+	struct v4l2_m2m_ctx *m2m;
+	enum vb2_buffer_state state;
 	struct vb2_v4l2_buffer *src, *dst;
 	unsigned int i;
+
+	KUNIT_STATIC_STUB_REDIRECT(asc_complete, asc, ctx, err, powered_off);
+	m2m = ctx->fh.m2m_ctx;
+	state = err ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE;
 
 	src = v4l2_m2m_src_buf_remove(m2m);
 	dst = v4l2_m2m_dst_buf_remove(m2m);
@@ -245,6 +259,21 @@ static void asc_complete(struct apple_scaler *asc, struct apple_scaler_ctx *ctx,
 		pm_runtime_put_autosuspend(asc->dev);
 	v4l2_m2m_job_finish(asc->m2m_dev, m2m);
 }
+EXPORT_SYMBOL_IF_KUNIT(asc_complete);
+
+VISIBLE_IF_KUNIT void asc_disable_irq(struct apple_scaler *asc)
+{
+	KUNIT_STATIC_STUB_REDIRECT(asc_disable_irq, asc);
+	disable_irq(asc->irq);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_disable_irq);
+
+VISIBLE_IF_KUNIT void asc_enable_irq(struct apple_scaler *asc)
+{
+	KUNIT_STATIC_STUB_REDIRECT(asc_enable_irq, asc);
+	enable_irq(asc->irq);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_enable_irq);
 
 static void asc_finish(struct apple_scaler *asc, struct apple_scaler_ctx *ctx, int err)
 {
@@ -254,22 +283,20 @@ static void asc_finish(struct apple_scaler *asc, struct apple_scaler_ctx *ctx, i
 /*
  * A failed or timed-out job can leave the engine running on the job's
  * buffers, and its error leaves the interrupt line asserted until the
- * engine is reset. Mask the interrupt and reset the engine, and hand the
- * buffers back only once it is idle with no status left. If no reset stops
- * it, power it off first. Called with the interrupt line disabled.
+ * engine is reset. Mask the interrupt and reset the engine so it is idle
+ * with no status left; if no reset stops it, power it off. Called with the
+ * interrupt line disabled. Returns true if the engine was powered off.
  */
-static void asc_abort(struct apple_scaler *asc, struct apple_scaler_ctx *ctx, int err)
+static bool asc_abort(struct apple_scaler *asc)
 {
-	bool powered_off = false;
-
 	asc_write(asc, ASC_IRQ_ENABLE, 0);
 	if (asc_reset_engine(asc)) {
 		dev_err(asc->dev, "engine does not stop after a failed job, powering it off\n");
 		asc->need_init = true;
-		powered_off = true;
 		pm_runtime_put_sync_suspend(asc->dev);
+		return true;
 	}
-	asc_complete(asc, ctx, err, powered_off);
+	return false;
 }
 
 /*
@@ -311,9 +338,16 @@ static irqreturn_t asc_irq(int irq, void *data)
 	spin_unlock_irqrestore(&asc->hw_lock, flags);
 	pm_runtime_put_noidle(asc->dev);
 
-	cancel_delayed_work(&asc->watchdog);
+	/*
+	 * Deadlock-free with asc_watchdog()'s disable_irq(): we only reach
+	 * here after claiming asc->active under hw_lock and before
+	 * v4l2_m2m_job_finish() can start the next job, so any concurrent
+	 * asc_watchdog() sees asc->active == NULL and returns without
+	 * calling disable_irq().
+	 */
+	cancel_delayed_work_sync(&asc->watchdog);
 	if (err)
-		asc_abort(asc, ctx, err);
+		asc_complete(asc, ctx, err, asc_abort(asc));
 	else
 		asc_finish(asc, ctx, 0);
 	return IRQ_HANDLED;
@@ -324,6 +358,7 @@ static void asc_watchdog(struct work_struct *work)
 	struct apple_scaler *asc = container_of(work, struct apple_scaler, watchdog.work);
 	struct apple_scaler_ctx *ctx;
 	unsigned long flags;
+	bool powered_off;
 
 	spin_lock_irqsave(&asc->hw_lock, flags);
 	ctx = asc->active;
@@ -335,10 +370,21 @@ static void asc_watchdog(struct work_struct *work)
 		return;
 	dev_err(asc->dev, "job timed out (running %#x)\n", asc_read(asc, ASC_IS_RUNNING));
 	/* Let an interrupt handler already running finish before the reset. */
-	disable_irq(asc->irq);
-	asc_abort(asc, ctx, -ETIMEDOUT);
-	enable_irq(asc->irq);
+	asc_disable_irq(asc);
+	powered_off = asc_abort(asc);
+	asc_enable_irq(asc);
+	asc_complete(asc, ctx, -ETIMEDOUT, powered_off);
 }
+
+VISIBLE_IF_KUNIT void asc_submit_regs(struct apple_scaler *asc, int n)
+{
+	KUNIT_STATIC_STUB_REDIRECT(asc_submit_regs, asc, n);
+	/* Buffers must be visible to the engine before START, the last write. */
+	dma_wmb();
+	for (int i = 0; i < n; i++)
+		writel(asc->writes[i].val, asc->regs + asc->writes[i].off);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_submit_regs);
 
 static void asc_image(struct asc_image *img, const struct v4l2_pix_format_mplane *pix,
 		      struct vb2_buffer *vb)
@@ -444,12 +490,14 @@ static void asc_device_run(void *priv)
 		}
 	}
 	asc->active = ctx;
-	/* Buffers must be visible to the engine before START, the last write. */
-	dma_wmb();
-	for (int i = 0; i < n; i++)
-		writel(asc->writes[i].val, asc->regs + asc->writes[i].off);
+	/*
+	 * Arm the watchdog before START under hw_lock so a fast completion
+	 * cannot cancel before arming and leave an orphaned timer behind.
+	 */
+	mod_delayed_work(system_percpu_wq, &asc->watchdog,
+			 msecs_to_jiffies(ASC_JOB_TIMEOUT_MS));
+	asc_submit_regs(asc, n);
 	spin_unlock_irqrestore(&asc->hw_lock, flags);
-	schedule_delayed_work(&asc->watchdog, msecs_to_jiffies(ASC_JOB_TIMEOUT_MS));
 }
 
 static const struct v4l2_m2m_ops asc_m2m_ops = {
@@ -499,11 +547,12 @@ static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplan
 	u32 w = pix->width, h = pix->height;
 	struct v4l2_pix_format_mplane in = *pix;
 
-	if (!asc_fmt_ok(asc, f) && asc->variant->fw_fronted)
-		f = asc_find_format(default_fourcc == V4L2_PIX_FMT_ARGB32 ?
-				    V4L2_PIX_FMT_ABGR32 : V4L2_PIX_FMT_NV12);
-	else if (!asc_fmt_ok(asc, f))
-		f = asc_find_format(default_fourcc);
+	if (!asc_fmt_ok(asc, f)) {
+		if (asc->variant->fw_fronted && default_fourcc != V4L2_PIX_FMT_ABGR32)
+			f = asc_find_format(V4L2_PIX_FMT_NV12);
+		else
+			f = asc_find_format(default_fourcc);
+	}
 	if (asc->variant->fw_fronted) {
 		/* the builder's range: even sizes, 64 to 4096 */
 		w = clamp_t(u32, ALIGN(w, 2), MSR23_MIN_SIZE, MSR23_MAX_WIDTH);
@@ -695,7 +744,7 @@ static int asc_try_fmt_pair(const struct apple_scaler_ctx *ctx,
 		dst->width = ctx->dst_width_req ?: src->width;
 		dst->height = ctx->dst_height_req ?: src->height;
 	}
-	return asc_fill(ctx->asc, dst, src, V4L2_PIX_FMT_ARGB32);
+	return asc_fill(ctx->asc, dst, src, V4L2_PIX_FMT_ABGR32);
 }
 
 static int asc_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
@@ -709,7 +758,7 @@ static int asc_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct apple_scaler_ctx *ctx = asc_file_to_ctx(file);
 
-	return asc_fill(ctx->asc, &f->fmt.pix_mp, &ctx->src, V4L2_PIX_FMT_ARGB32);
+	return asc_fill(ctx->asc, &f->fmt.pix_mp, &ctx->src, V4L2_PIX_FMT_ABGR32);
 }
 
 static int asc_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
@@ -725,8 +774,10 @@ static int asc_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	if (ret)
 		return ret;
 
+	spin_lock(&ctx->sel_lock);
 	asc_fit_rect(&ctx->crop, ctx->src.width, ctx->src.height, &f->fmt.pix_mp);
 	asc_fit_rect(&ctx->compose, ctx->dst.width, ctx->dst.height, &dst);
+	spin_unlock(&ctx->sel_lock);
 	ctx->src = f->fmt.pix_mp;
 	ctx->dst = dst;
 	return 0;
@@ -740,27 +791,34 @@ static int asc_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 
 	if (vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
 		return -EBUSY;
-	ret = asc_fill(ctx->asc, &f->fmt.pix_mp, &ctx->src, V4L2_PIX_FMT_ARGB32);
+	ret = asc_fill(ctx->asc, &f->fmt.pix_mp, &ctx->src, V4L2_PIX_FMT_ABGR32);
 	if (ret)
 		return ret;
 	ctx->dst_ycbcr_req = req.ycbcr_enc;
 	ctx->dst_quant_req = req.quantization;
 	ctx->dst_width_req = req.width;
 	ctx->dst_height_req = req.height;
+	spin_lock(&ctx->sel_lock);
 	asc_fit_rect(&ctx->compose, ctx->dst.width, ctx->dst.height, &f->fmt.pix_mp);
+	spin_unlock(&ctx->sel_lock);
 	ctx->dst = f->fmt.pix_mp;
 	return 0;
 }
+
+static int msr23_job_of_sel(struct apple_scaler_ctx *ctx, struct msr23_job *job,
+			    const struct v4l2_rect *crop,
+			    const struct v4l2_rect *compose);
 
 /*
  * MSR23: crop on the OUTPUT queue is the part of the source read, compose on
  * the CAPTURE queue the part of the destination written. The engine leaves
  * the rest of the CAPTURE buffer as it is, so COMPOSE_PADDED is the compose
  * rectangle. Rectangles are even and at least 64 pixels, like the formats.
+ * Both may be updated between jobs while streaming; candidate rectangles are
+ * validated against the active formats and controls before taking effect.
  */
-static int asc_g_selection(struct file *file, void *priv, struct v4l2_selection *s)
+static int asc_g_selection_ctx(struct apple_scaler_ctx *ctx, struct v4l2_selection *s)
 {
-	struct apple_scaler_ctx *ctx = asc_file_to_ctx(file);
 	bool out = s->type == V4L2_BUF_TYPE_VIDEO_OUTPUT;
 
 	if (!out && s->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
@@ -769,7 +827,9 @@ static int asc_g_selection(struct file *file, void *priv, struct v4l2_selection 
 	case V4L2_SEL_TGT_CROP:
 		if (!out)
 			return -EINVAL;
+		spin_lock(&ctx->sel_lock);
 		s->r = ctx->crop;
+		spin_unlock(&ctx->sel_lock);
 		return 0;
 	case V4L2_SEL_TGT_CROP_DEFAULT:
 	case V4L2_SEL_TGT_CROP_BOUNDS:
@@ -781,7 +841,9 @@ static int asc_g_selection(struct file *file, void *priv, struct v4l2_selection 
 	case V4L2_SEL_TGT_COMPOSE_PADDED:
 		if (out)
 			return -EINVAL;
+		spin_lock(&ctx->sel_lock);
 		s->r = ctx->compose;
+		spin_unlock(&ctx->sel_lock);
 		return 0;
 	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
 	case V4L2_SEL_TGT_COMPOSE_BOUNDS:
@@ -793,20 +855,21 @@ static int asc_g_selection(struct file *file, void *priv, struct v4l2_selection 
 	return -EINVAL;
 }
 
-static int asc_s_selection(struct file *file, void *priv, struct v4l2_selection *s)
+static int asc_g_selection(struct file *file, void *priv, struct v4l2_selection *s)
 {
-	struct apple_scaler_ctx *ctx = asc_file_to_ctx(file);
+	return asc_g_selection_ctx(asc_file_to_ctx(file), s);
+}
+
+static int asc_s_selection_ctx(struct apple_scaler_ctx *ctx, struct v4l2_selection *s)
+{
 	bool out = s->type == V4L2_BUF_TYPE_VIDEO_OUTPUT;
 	const struct v4l2_pix_format_mplane *pix = out ? &ctx->src : &ctx->dst;
 	struct v4l2_rect r;
-	bool le;
+	bool le, streaming;
 
 	if (out ? s->target != V4L2_SEL_TGT_CROP :
 		  (s->type != V4L2_BUF_TYPE_VIDEO_CAPTURE || s->target != V4L2_SEL_TGT_COMPOSE))
 		return -EINVAL;
-	if (vb2_is_streaming(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)) ||
-	    vb2_is_streaming(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
-		return -EBUSY;
 	/* even: round outwards, or inwards when only V4L2_SEL_FLAG_LE is set */
 	le = (s->flags & (V4L2_SEL_FLAG_LE | V4L2_SEL_FLAG_GE)) == V4L2_SEL_FLAG_LE;
 	r.width = clamp_t(u32, le ? ALIGN_DOWN(s->r.width, 2) : ALIGN(s->r.width, 2),
@@ -815,12 +878,29 @@ static int asc_s_selection(struct file *file, void *priv, struct v4l2_selection 
 			   MSR23_MIN_SIZE, pix->height);
 	r.left = clamp_t(s32, le ? ALIGN(s->r.left, 2) : s->r.left & ~1, 0, pix->width - r.width);
 	r.top = clamp_t(s32, le ? ALIGN(s->r.top, 2) : s->r.top & ~1, 0, pix->height - r.height);
+	streaming = vb2_is_streaming(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)) ||
+		    vb2_is_streaming(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx));
+	if (streaming) {
+		struct msr23_job job;
+		int ret;
+
+		ret = msr23_job_of_sel(ctx, &job, out ? &r : NULL, out ? NULL : &r);
+		if (ret)
+			return ret;
+	}
+	spin_lock(&ctx->sel_lock);
 	if (out)
 		ctx->crop = r;
 	else
 		ctx->compose = r;
+	spin_unlock(&ctx->sel_lock);
 	s->r = r;
 	return 0;
+}
+
+static int asc_s_selection(struct file *file, void *priv, struct v4l2_selection *s)
+{
+	return asc_s_selection_ctx(asc_file_to_ctx(file), s);
 }
 
 static const struct v4l2_ioctl_ops asc_ioctl_ops = {
@@ -878,22 +958,44 @@ static int asc_queue_setup(struct vb2_queue *q, unsigned int *nbufs, unsigned in
 	return 0;
 }
 
-static int asc_buf_prepare(struct vb2_buffer *vb)
+/*
+ * The job builders program every plane at its base address, so OUTPUT data
+ * must start there (data_offset 0) and cover the whole plane image. All
+ * planes are checked before any payload is set: a refused buffer keeps the
+ * bytesused values it was queued with.
+ */
+VISIBLE_IF_KUNIT int asc_prepare_planes(const struct v4l2_pix_format_mplane *pix,
+					struct vb2_buffer *vb)
 {
-	struct v4l2_pix_format_mplane *pix = asc_q_fmt(vb2_get_drv_priv(vb->vb2_queue), vb->type);
+	bool output = V4L2_TYPE_IS_OUTPUT(vb->type);
 	unsigned int i;
 
 	for (i = 0; i < pix->num_planes; i++) {
-		if (vb2_plane_size(vb, i) < pix->plane_fmt[i].sizeimage)
+		const struct vb2_plane *p = &vb->planes[i];
+		u32 size = pix->plane_fmt[i].sizeimage;
+
+		if (vb2_plane_size(vb, i) < size)
 			return -EINVAL;
 		if (vb2_dma_contig_plane_dma_addr(vb, i) & (ASC_STRIDE_ALIGN - 1))
 			return -EINVAL;
-		if (V4L2_TYPE_IS_OUTPUT(vb->type))
-			vb2_set_plane_payload(vb, i, pix->plane_fmt[i].sizeimage);
-		else
+		if (output && p->data_offset)
+			return -EINVAL;
+		if (output && p->bytesused && (p->bytesused < size || p->bytesused > p->length))
+			return -EINVAL;
+	}
+	for (i = 0; i < pix->num_planes; i++) {
+		if (!output)
 			vb2_set_plane_payload(vb, i, 0);
+		else if (!vb->planes[i].bytesused)
+			vb2_set_plane_payload(vb, i, pix->plane_fmt[i].sizeimage);
 	}
 	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_prepare_planes);
+
+static int asc_buf_prepare(struct vb2_buffer *vb)
+{
+	return asc_prepare_planes(asc_q_fmt(vb2_get_drv_priv(vb->vb2_queue), vb->type), vb);
 }
 
 static void asc_buf_queue(struct vb2_buffer *vb)
@@ -917,7 +1019,7 @@ static void asc_return_bufs(struct vb2_queue *q, enum vb2_buffer_state state)
 	}
 }
 
-static int msr23_job_of(const struct apple_scaler_ctx *ctx, struct msr23_job *job);
+static int msr23_job_of(struct apple_scaler_ctx *ctx, struct msr23_job *job);
 
 static void asc_grab_ctrls(struct apple_scaler_ctx *ctx, bool grab)
 {
@@ -991,15 +1093,18 @@ static int asc_init_queue(struct apple_scaler_ctx *ctx, struct vb2_queue *q, u32
 	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	q->lock = &ctx->asc->lock;
 	q->dev = ctx->asc->dev;
+	/* vb2 would replace a zero OUTPUT payload with the plane length */
+	q->allow_zero_bytesused = V4L2_TYPE_IS_OUTPUT(type);
 	return vb2_queue_init(q);
 }
 
-static int asc_queue_init(void *priv, struct vb2_queue *src, struct vb2_queue *dst)
+VISIBLE_IF_KUNIT int asc_queue_init(void *priv, struct vb2_queue *src, struct vb2_queue *dst)
 {
 	int ret = asc_init_queue(priv, src, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
 
 	return ret ?: asc_init_queue(priv, dst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
 }
+EXPORT_SYMBOL_IF_KUNIT(asc_queue_init);
 
 /* ---- controls --------------------------------------------------------- */
 
@@ -1059,14 +1164,15 @@ static int asc_open(struct file *file)
 	if (!ctx)
 		return -ENOMEM;
 	ctx->asc = asc;
+	spin_lock_init(&ctx->sel_lock);
 	ctx->src.width = 1920;
 	ctx->src.height = 1080;
 	ctx->src.pixelformat = V4L2_PIX_FMT_NV12M;
 	asc_fill(ctx->asc, &ctx->src, NULL, V4L2_PIX_FMT_NV12M);
 	ctx->dst.width = 1920;
 	ctx->dst.height = 1080;
-	ctx->dst.pixelformat = V4L2_PIX_FMT_ARGB32;
-	asc_fill(ctx->asc, &ctx->dst, &ctx->src, V4L2_PIX_FMT_ARGB32);
+	ctx->dst.pixelformat = V4L2_PIX_FMT_ABGR32;
+	asc_fill(ctx->asc, &ctx->dst, &ctx->src, V4L2_PIX_FMT_ABGR32);
 	ctx->crop = asc_full_rect(&ctx->src);
 	ctx->compose = asc_full_rect(&ctx->dst);
 	v4l2_fh_init(&ctx->fh, video_devdata(file));
@@ -1117,45 +1223,76 @@ static const struct v4l2_file_operations asc_fops = {
 
 /* ---- power management and probe --------------------------------------- */
 
-static int asc_runtime_suspend(struct device *dev)
-{
-	return 0;
-}
+static void msr23_runtime_suspend(struct msr23 *m);
+static void msr23_runtime_resume(struct msr23 *m);
 
-static int asc_runtime_resume(struct device *dev)
+VISIBLE_IF_KUNIT int asc_runtime_suspend(struct device *dev)
 {
 	struct apple_scaler *asc = dev_get_drvdata(dev);
+
+	if (asc->variant->fw_fronted && asc->msr)
+		msr23_runtime_suspend(asc->msr);
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_runtime_suspend);
+
+VISIBLE_IF_KUNIT int asc_runtime_resume(struct device *dev)
+{
+	struct apple_scaler *asc = dev_get_drvdata(dev);
+
+	if (asc->variant->fw_fronted) {
+		if (asc->msr)
+			msr23_runtime_resume(asc->msr);
+		return 0;
+	}
 
 	/* The engine loses its state when powered down. */
 	asc->need_init = true;
 	return 0;
 }
+EXPORT_SYMBOL_IF_KUNIT(asc_runtime_resume);
 
-static int asc_suspend(struct device *dev)
+static void msr23_flush_work(struct msr23 *m);
+
+VISIBLE_IF_KUNIT int asc_force_suspend(struct device *dev)
 {
-	struct apple_scaler *asc = dev_get_drvdata(dev);
-
-	/* MSR23: the core loses its state; asc_resume() restarts it. */
-	if (asc->m2m_dev)
-		v4l2_m2m_suspend(asc->m2m_dev);
+	KUNIT_STATIC_STUB_REDIRECT(asc_force_suspend, dev);
 	return pm_runtime_force_suspend(dev);
 }
+EXPORT_SYMBOL_IF_KUNIT(asc_force_suspend);
 
-static void msr23_restart(struct msr23 *m);
+VISIBLE_IF_KUNIT int asc_suspend(struct device *dev)
+{
+	struct apple_scaler *asc = dev_get_drvdata(dev);
+	int ret;
 
-static int asc_resume(struct device *dev)
+	/* MSR23: the core loses its state; asc_runtime_resume() restarts it. */
+	if (asc->m2m_dev)
+		v4l2_m2m_suspend(asc->m2m_dev);
+	cancel_delayed_work_sync(&asc->watchdog);
+	if (asc->msr)
+		msr23_flush_work(asc->msr);
+	if (asc->perf_dev)
+		pm_runtime_suspend(asc->perf_dev);
+	ret = asc_force_suspend(dev);
+	if (ret && asc->m2m_dev)
+		v4l2_m2m_resume(asc->m2m_dev);
+	return ret;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_suspend);
+
+VISIBLE_IF_KUNIT int asc_resume(struct device *dev)
 {
 	struct apple_scaler *asc = dev_get_drvdata(dev);
 	int ret = pm_runtime_force_resume(dev);
 
 	if (ret)
 		return ret;
-	if (asc->variant->fw_fronted && asc->msr)
-		msr23_restart(asc->msr);
 	if (asc->m2m_dev)
 		v4l2_m2m_resume(asc->m2m_dev);
 	return 0;
 }
+EXPORT_SYMBOL_IF_KUNIT(asc_resume);
 
 static const struct dev_pm_ops asc_pm_ops = {
 	RUNTIME_PM_OPS(asc_runtime_suspend, asc_runtime_resume, NULL)
@@ -1222,6 +1359,22 @@ static int asc_identify(struct apple_scaler *asc)
 #define MSR23_A2I_SEND		0x108800
 #define MSR23_I2A_RECV		0x108830
 #define MSR23_MBOX_EMPTY	BIT(17)
+#define MSR26_MBOX		0x158000	/* reg[5]: MSR-side PostOffice block (T8152) */
+#define MSR26_MBOX_STATUS	(MSR26_MBOX + 0x20)
+#define MSR26_MBOX_CTRL0	(MSR26_MBOX + 0x30)
+#define MSR26_MBOX_CTRL1	(MSR26_MBOX + 0x34)
+#define MSR26_MBOX_ENABLE	(MSR26_MBOX + 0x58)
+#define MSR26_MBOX_SEND		(MSR26_MBOX + 0x90)
+/*
+ * T8152 SoC PostOffice mailbox #10 with alias: reg[11] + 2 * 10 * 0x80.
+ * Same counted-FIFO layout as apple_mbox_t8152_smc_hw (+0x00..+0x0c RX,
+ * +0x20 status with RX occupancy in bits [3:0]).
+ */
+#define MSR26_SOC_PO_OFF	0xa00
+#define MSR26_SOC_PO_SIZE	0x80
+#define MSR26_SOC_PO_RECV	0x00
+#define MSR26_SOC_PO_STATUS	0x20
+#define MSR26_SOC_PO_RX_CNT	GENMASK(3, 0)
 #define MSR23_FW_STATE		0x78		/* reg[0] */
 #define MSR23_MAGIC_LIVE	0x4556494c
 #define MSR23_MAGIC_STAR	0x52415453
@@ -1233,6 +1386,7 @@ struct msr23_wr {
 	u32 off;
 	u32 val;
 	u16 settle_us;	/* wait this long after the write */
+	u32 mask;	/* non-zero: read-modify-write (clear mask, set val & mask) */
 };
 
 /*
@@ -1281,6 +1435,47 @@ static const struct msr23_wr msr23_t8142_powerup[] = {
 };
 
 /*
+ * T8152 (MSR26): engine reset followed by PIODMA (reg[1]) and MSR (reg[0])
+ * RMW tunables before starting the pre-loaded Cortex-M core. AXI2AF (reg[3])
+ * is omitted because EL1 writes to that fabric aperture hang the bus on T8152.
+ */
+static const struct msr23_wr msr26_t8152_powerup[] = {
+	{0, 0x00004, 0x00000001}, {0, 0x00004, 0x00000000, 1000}, {0, 0x00050, 0x00000000},
+	{0, 0x00048, 0x00000000}, {0, 0x00050, 0x00000003},
+	/* PIODMA (reg[1]) */
+	{1, 0x00000, 0x00000000, 0, 0x00000002}, {1, 0x00010, 0x00000002, 0, 0x1ff8000f},
+	{1, 0x00014, 0x00000002, 0, 0x1ff8000f}, {1, 0x00018, 0x00000003, 0, 0x1ff8000f},
+	{1, 0x0001c, 0x00000000, 0, 0x0000000f}, {1, 0x00020, 0x00000000, 0, 0x0000000f},
+	/* MSR (reg[0]) */
+	{0, 0x00028, 0x0101005f, 0, 0xffff00ff}, {0, 0x0002c, 0x0000005e, 0, 0x000000ff},
+	{0, 0x00030, 0x0000015c, 0, 0x00000fff}, {0, 0x0003c, 0x00000000, 0, 0xffffffff},
+	{0, 0x00040, 0x00000000, 0, 0xffffffff}, {0, 0x0004c, 0x00ffffff, 0, 0x00ffffff},
+	{0, 0x00050, 0x00000003, 0, 0x00000003}, {0, 0x00054, 0x00000003, 0, 0x00000003},
+	{0, 0x10308, 0x0000000c, 0, 0x0000003f}, {0, 0x1030c, 0x00000006, 0, 0x0000003f},
+	{0, 0x10310, 0x00000004, 0, 0x0000000f}, {0, 0x10314, 0x00000002, 0, 0x0000000f},
+	{0, 0x10318, 0x00000001, 0, 0x0000000f},
+	{0, 0x10708, 0x00010012, 0, 0x01ff01ff}, {0, 0x1070c, 0x0002001c, 0, 0x01ff01ff},
+	{0, 0x10710, 0x00040030, 0, 0x01ff01ff}, {0, 0x10714, 0x00080042, 0, 0x01ff01ff},
+	{0, 0x10724, 0x00000040, 0, 0x000007ff}, {0, 0x10738, 0x00000040, 0, 0x000007ff},
+	{0, 0x1074c, 0x00000040, 0, 0x000007ff}, {0, 0x10760, 0x00000040, 0, 0x000007ff},
+	{0, 0x10764, 0x00000028, 0, 0x000007ff}, {0, 0x10774, 0x0000004c, 0, 0x000007ff},
+	{0, 0x10778, 0x0000003c, 0, 0x000007ff}, {0, 0x10788, 0x00000040, 0, 0x000007ff},
+	{0, 0x1078c, 0x0000000c, 0, 0x000007ff}, {0, 0x1079c, 0x00000010, 0, 0x000007ff},
+	{0, 0x107a0, 0x0000000c, 0, 0x000007ff}, {0, 0x107b0, 0x00000040, 0, 0x000007ff},
+	{0, 0x107c4, 0x00000040, 0, 0x000007ff}, {0, 0x107d8, 0x0000006c, 0, 0x000007ff},
+	{0, 0x107dc, 0x00000054, 0, 0x000007ff}, {0, 0x107ec, 0x000000d8, 0, 0x000007ff},
+	{0, 0x107f0, 0x000000a4, 0, 0x000007ff}, {0, 0x10800, 0x000000b0, 0, 0x000007ff},
+	{0, 0x10804, 0x00000088, 0, 0x000007ff}, {0, 0x10814, 0x00000040, 0, 0x000007ff},
+	{0, 0x10828, 0x00000040, 0, 0x000007ff}, {0, 0x1083c, 0x000000ac, 0, 0x000007ff},
+	{0, 0x10840, 0x00000084, 0, 0x000007ff}, {0, 0x10850, 0x00000040, 0, 0x000007ff},
+	{0, 0x10854, 0x00000024, 0, 0x000007ff}, {0, 0x10864, 0x00000040, 0, 0x000007ff},
+	{0, 0x10878, 0x00000040, 0, 0x000007ff}, {0, 0x1087c, 0x00000014, 0, 0x000007ff},
+	{0, 0x1088c, 0x00000034, 0, 0x000007ff}, {0, 0x10890, 0x00000028, 0, 0x000007ff},
+	{0, 0x108a0, 0x0000001c, 0, 0x000007ff}, {0, 0x108a4, 0x00000014, 0, 0x000007ff},
+	{0, 0x108b4, 0x00000040, 0, 0x000007ff}, {0, 0x108c8, 0x00000040, 0, 0x000007ff},
+};
+
+/*
  * Jobs.
  * Everything the firmware reads is DMA memory addressed by its offset in the
  * DART window that starts at 1 << 40:
@@ -1313,18 +1508,30 @@ static const struct msr23_wr msr23_t8142_powerup[] = {
 #define MSR23_Q_STS_WRITE	0x30008
 #define MSR23_Q_SUB_DONE	0x30040
 #define MSR23_JOB_TIMEOUT_US	1000000
+#define MSR23_AUTOSUSPEND_MS	1000
 
 struct msr23 {
 	struct device *dev;
 	struct apple_scaler *asc;
 	void __iomem *w[10];
+	void __iomem *po;	/* MSR26: SoC PostOffice mailbox #10 (reg[11] + 0xa00) */
 	void __iomem *dart;	/* read only: the window registers and the error word */
 	resource_size_t w5_phys;
 	/* shared pages, in the order of S3's messages (ids 0x10, 0x01, 0x02, 0x23) */
 	void *page[4];
 	dma_addr_t page_iova[4];
+	/* reusable per-job register image and high-water-mark NC spill buffer */
+	u32 *img;
+	dma_addr_t img_iova;
+	void *spill;
+	dma_addr_t spill_iova;
+	size_t spill_len;
+	/* saved copy when S1 uploaded from disk (re-uploaded on cold resume if SRAM clears) */
+	u8 *fw_data;
+	size_t fw_size;
 	bool window;		/* IOVAs are inside the 1 << 40 window */
-	bool started;		/* S3 saw LIVE/STAR */
+	bool probed;		/* probe bring-up finished; runtime resume restarts the core */
+	bool started;		/* core is powered up and S3 saw LIVE/STAR */
 	u64 ring_wptr, sts_rptr;
 	u32 seq;
 	struct work_struct work;
@@ -1388,37 +1595,45 @@ static int msr23_s0(struct msr23 *m, const struct firmware *fw)
 		!fw ? "no file to compare" :
 		same ? "SRAM == file (pre-loaded by iBoot)" :
 		valid ? "SRAM holds a different image" : "SRAM empty");
-	dev_dbg(m->dev,
-		"MSR23 S0: state +0x78 %#x status %#x magic %#x log wptr %#x mbox a2i %#x i2a %#x/%#x %#x/%#x (before the start: 0, -, -, -, 0x20001 x4)\n",
-		readl(w0 + MSR23_FW_STATE), readl(w5 + MSR23_STATUS), readl(w5 + MSR23_DRAM_MAGIC),
-		readl(w5 + MSR23_LOG_WPTR), readl(w5 + MSR23_A2I_CTRL), readl(w5 + MSR23_I2A_CTRL),
-		readl(w5 + 0x124110), readl(w5 + 0x124114), readl(w5 + 0x100058));
+	if (m->asc->variant->postoffice_mbox)
+		dev_dbg(m->dev,
+			"MSR26 S0: state +0x78 %#x status %#x magic %#x log wptr %#x po_status %#x +0x100058 %#x\n",
+			readl(w0 + MSR23_FW_STATE), readl(w5 + MSR23_STATUS),
+			readl(w5 + MSR23_DRAM_MAGIC), readl(w5 + MSR23_LOG_WPTR),
+			readl(w5 + MSR26_MBOX_STATUS), readl(w5 + 0x100058));
+	else
+		dev_dbg(m->dev,
+			"MSR23 S0: state +0x78 %#x status %#x magic %#x log wptr %#x mbox a2i %#x i2a %#x/%#x %#x/%#x (before the start: 0, -, -, -, 0x20001 x4)\n",
+			readl(w0 + MSR23_FW_STATE), readl(w5 + MSR23_STATUS),
+			readl(w5 + MSR23_DRAM_MAGIC), readl(w5 + MSR23_LOG_WPTR),
+			readl(w5 + MSR23_A2I_CTRL), readl(w5 + MSR23_I2A_CTRL),
+			readl(w5 + 0x124110), readl(w5 + 0x124114), readl(w5 + 0x100058));
 	return valid && (same || !fw);
 }
 
 /* S1: write __TEXT into the SRAM and read it back. */
-static int msr23_s1(struct msr23 *m, const struct firmware *fw)
+static int msr23_s1_buf(struct msr23 *m, const u8 *data, size_t size)
 {
 	void *buf;
 	int ret = 0;
 
-	if (fw->size < 2 * sizeof(u32) || fw->size > MSR23_SRAM_TEXT_MAX ||
-	    !msr23_text_valid((const u32 *)fw->data)) {
+	if (size < 2 * sizeof(u32) || size > MSR23_SRAM_TEXT_MAX ||
+	    !msr23_text_valid((const u32 *)data)) {
 		dev_err(m->dev, "MSR23 S1: %s is not an MSR __TEXT image (%zu bytes)\n",
-			m->asc->variant->fw_name, fw->size);
+			m->asc->variant->fw_name, size);
 		return -EINVAL;
 	}
-	memcpy_toio(m->w[5], fw->data, fw->size);
+	memcpy_toio(m->w[5], data, size);
 	/* the ring record before the write pointer that hands it over */
 	wmb();
-	buf = kvmalloc(fw->size, GFP_KERNEL);
+	buf = kvmalloc(size, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
-	memcpy_fromio(buf, m->w[5], fw->size);
-	if (memcmp(buf, fw->data, fw->size)) {
+	memcpy_fromio(buf, m->w[5], size);
+	if (memcmp(buf, data, size)) {
 		size_t i;
 
-		for (i = 0; i < fw->size && ((u8 *)buf)[i] == fw->data[i]; i++)
+		for (i = 0; i < size && ((u8 *)buf)[i] == data[i]; i++)
 			;
 		dev_err(m->dev,
 			"MSR23 S1: upload FAILED: readback differs from %#zx (the SRAM is not AP-writable this way)\n",
@@ -1426,7 +1641,7 @@ static int msr23_s1(struct msr23 *m, const struct firmware *fw)
 		ret = -EIO;
 	} else {
 		dev_dbg(m->dev, "MSR23 S1: uploaded %#zx bytes of %s to SRAM, readback ok\n",
-			fw->size, m->asc->variant->fw_name);
+			size, m->asc->variant->fw_name);
 	}
 	kvfree(buf);
 	return ret;
@@ -1459,6 +1674,19 @@ static int msr23_recv(struct msr23 *m, u32 msg[4], unsigned int timeout_us)
 	u32 ctl;
 	int ret;
 
+	if (m->asc->variant->postoffice_mbox) {
+		ret = readl_poll_timeout(m->po + MSR26_SOC_PO_STATUS, ctl,
+					 (ctl & MSR26_SOC_PO_RX_CNT) != 0,
+					 100, timeout_us);
+		if (ret)
+			return ret;
+		msg[0] = readl(m->po + MSR26_SOC_PO_RECV + 0x0);
+		msg[1] = readl(m->po + MSR26_SOC_PO_RECV + 0x4);
+		msg[2] = readl(m->po + MSR26_SOC_PO_RECV + 0x8);
+		msg[3] = readl(m->po + MSR26_SOC_PO_RECV + 0xc);
+		return 0;
+	}
+
 	ret = readl_poll_timeout(m->w[5] + MSR23_I2A_CTRL, ctl, !(ctl & MSR23_MBOX_EMPTY), 100,
 				 timeout_us);
 	if (ret)
@@ -1472,8 +1700,20 @@ static int msr23_recv(struct msr23 *m, u32 msg[4], unsigned int timeout_us)
 
 static int msr23_send(struct msr23 *m, u64 msg0, u64 msg1)
 {
-	u32 ctl = readl(m->w[5] + MSR23_A2I_CTRL);
+	u32 ctl;
 
+	if (m->asc->variant->postoffice_mbox) {
+		ctl = readl(m->w[5] + MSR26_MBOX_STATUS);
+		writel(lower_32_bits(msg0), m->w[5] + MSR26_MBOX_SEND + 0x0);
+		writel(upper_32_bits(msg0), m->w[5] + MSR26_MBOX_SEND + 0x4);
+		writel(lower_32_bits(msg1), m->w[5] + MSR26_MBOX_SEND + 0x8);
+		writel(upper_32_bits(msg1), m->w[5] + MSR26_MBOX_SEND + 0xc);
+		dev_dbg(m->dev, "MSR26 S3: sent %#018llx %#llx (status before %#x after %#x)\n",
+			msg0, msg1, ctl, readl(m->w[5] + MSR26_MBOX_STATUS));
+		return 0;
+	}
+
+	ctl = readl(m->w[5] + MSR23_A2I_CTRL);
 	writel(lower_32_bits(msg0), m->w[5] + MSR23_A2I_SEND + 0x0);
 	writel(upper_32_bits(msg0), m->w[5] + MSR23_A2I_SEND + 0x4);
 	writel(lower_32_bits(msg1), m->w[5] + MSR23_A2I_SEND + 0x8);
@@ -1496,14 +1736,36 @@ static int msr23_s2(struct msr23 *m)
 	for (i = 0; i < var->num_powerup; i++) {
 		const struct msr23_wr *wr = &var->powerup[i];
 
-		writel(wr->val, m->w[wr->win] + wr->off);
+		if (wr->mask) {
+			u32 cur = readl(m->w[wr->win] + wr->off);
+
+			writel((cur & ~wr->mask) | (wr->val & wr->mask),
+			       m->w[wr->win] + wr->off);
+		} else {
+			writel(wr->val, m->w[wr->win] + wr->off);
+		}
 		if (wr->settle_us)
 			usleep_range(wr->settle_us, 2 * wr->settle_us);
 	}
 
-	for (i = 0; i < ARRAY_SIZE(mbox); i++) {
-		v = readl(w5 + mbox[i]);
-		writel(v & ~1U, w5 + mbox[i]);
+	if (var->postoffice_mbox) {
+		writel(0x111, w5 + MSR26_MBOX_CTRL1);
+		(void)readl(w5 + MSR26_MBOX_CTRL1);
+		writel(0x101, w5 + MSR26_MBOX_CTRL0);
+		writel(1, w5 + MSR26_MBOX_ENABLE);
+		/* Drain any stale replies left in the SoC PostOffice RX FIFO. */
+		for (i = 0; i < 16 && (readl(m->po + MSR26_SOC_PO_STATUS) & MSR26_SOC_PO_RX_CNT);
+		     i++) {
+			(void)readl(m->po + MSR26_SOC_PO_RECV + 0x0);
+			(void)readl(m->po + MSR26_SOC_PO_RECV + 0x4);
+			(void)readl(m->po + MSR26_SOC_PO_RECV + 0x8);
+			(void)readl(m->po + MSR26_SOC_PO_RECV + 0xc);
+		}
+	} else {
+		for (i = 0; i < ARRAY_SIZE(mbox); i++) {
+			v = readl(w5 + mbox[i]);
+			writel(v & ~1U, w5 + mbox[i]);
+		}
 	}
 	v = readl(w0 + MSR23_FW_STATE);
 	writel(0xe, w5 + MSR23_CPU_START);
@@ -1521,8 +1783,9 @@ static int msr23_s2(struct msr23 *m)
 	}
 	ret = msr23_recv(m, msg, 100000);
 	if (ret)
-		dev_warn(m->dev, "MSR23 S2: no hello in the mailbox (i2a %#x)\n",
-			 readl(w5 + MSR23_I2A_CTRL));
+		dev_warn(m->dev, "MSR23 S2: no hello in the mailbox (status %#x)\n",
+			 var->postoffice_mbox ? readl(m->po + MSR26_SOC_PO_STATUS) :
+						readl(w5 + MSR23_I2A_CTRL));
 	else
 		dev_dbg(m->dev,
 			"MSR23 S2: hello %08x %08x %08x %08x (want 00000100 0 0 00100100)\n",
@@ -1614,6 +1877,7 @@ static void msr23_cancel_work(void *data)
 	struct msr23 *m = data;
 
 	cancel_work_sync(&m->work);
+	m->asc->msr = NULL;
 }
 
 /*
@@ -1686,7 +1950,9 @@ static bool msr23_full(const struct v4l2_pix_format_mplane *f)
  * conversion the engine would do through R'G'B', which the builder does not
  * cover.
  */
-static int msr23_job_of(const struct apple_scaler_ctx *ctx, struct msr23_job *job)
+static int msr23_job_of_sel(struct apple_scaler_ctx *ctx, struct msr23_job *job,
+			    const struct v4l2_rect *crop,
+			    const struct v4l2_rect *compose)
 {
 	const struct v4l2_pix_format_mplane *s = &ctx->src, *d = &ctx->dst;
 	const struct asc_format *sf = asc_find_format(s->pixelformat);
@@ -1702,12 +1968,19 @@ static int msr23_job_of(const struct apple_scaler_ctx *ctx, struct msr23_job *jo
 	msr23_pic(&job->dst, d);
 	job->enc = msr23_enc(y);
 	job->full = msr23_full(y);
-	job->crop = ctx->crop;
-	job->compose = ctx->compose;
+	spin_lock(&ctx->sel_lock);
+	job->crop = crop ? *crop : ctx->crop;
+	job->compose = compose ? *compose : ctx->compose;
+	spin_unlock(&ctx->sel_lock);
 	job->rotate = ctx->rotate;
 	job->hflip = ctx->hflip;
 	job->vflip = ctx->vflip;
 	return msr23_check(job);
+}
+
+static int msr23_job_of(struct apple_scaler_ctx *ctx, struct msr23_job *job)
+{
+	return msr23_job_of_sel(ctx, job, NULL, NULL);
 }
 
 static dma_addr_t msr23_plane(const struct v4l2_pix_format_mplane *pix, struct vb2_buffer *vb,
@@ -1736,9 +2009,24 @@ static u64 msr23_advance(u64 ptr, u32 n, u32 size)
 	return (ptr & BIT_ULL(31)) | idx;
 }
 
+static void msr23_free_job_bufs(void *data)
+{
+	struct msr23 *m = data;
+
+	if (m->spill) {
+		dma_free_coherent(m->dev, m->spill_len, m->spill, m->spill_iova);
+		m->spill = NULL;
+		m->spill_len = 0;
+	}
+	if (m->img) {
+		dma_free_coherent(m->dev, MSR23_IMG_LEN, m->img, m->img_iova);
+		m->img = NULL;
+	}
+}
+
 /* One job, synchronous: build it at our IOVAs, submit, wait for its status entry. */
-static int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx, struct vb2_buffer *src,
-		     struct vb2_buffer *dst)
+VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
+			       struct vb2_buffer *src, struct vb2_buffer *dst)
 {
 	void __iomem *w4 = m->w[4], *w5 = m->w[5];
 	u32 *ring = m->page[2], *img, st[MSR23_STS_ENTRY], rec[4 + 2 * MSR23_NBLOCKS];
@@ -1746,11 +2034,12 @@ static int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx, struct vb2_b
 	struct msr23_job job;
 	struct msr23_built out;
 	dma_addr_t img_iova, spill_iova;
-	void *spill = NULL;
-	size_t spill_len = 0;
+	size_t spill_len;
 	u32 k, seq, err0, idx, nwords;
 	u64 wptr, sts;
 	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(msr23_run, m, ctx, src, dst);
 
 	snprintf(id, sizeof(id), "%.4s %ux%u -> %.4s %ux%u", (char *)&ctx->src.pixelformat,
 		 ctx->src.width, ctx->src.height, (char *)&ctx->dst.pixelformat, ctx->dst.width,
@@ -1760,24 +2049,50 @@ static int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx, struct vb2_b
 		dev_warn_ratelimited(m->dev, "MSR23 job %s: not supported\n", id);
 		return ret;
 	}
-	/* zeroed: the builder writes only the words a job sets */
-	img = dma_alloc_coherent(m->dev, MSR23_IMG_LEN, &img_iova, GFP_KERNEL);
-	if (!img)
-		return -ENOMEM;
+	/* Reuse the coherent register image across jobs; zeroed so only set words remain. */
+	if (!m->img) {
+		m->img = dma_alloc_coherent(m->dev, MSR23_IMG_LEN, &m->img_iova, GFP_KERNEL);
+		if (!m->img)
+			return -ENOMEM;
+		if (!msr23_in_window(m->img_iova, MSR23_IMG_LEN)) {
+			dma_free_coherent(m->dev, MSR23_IMG_LEN, m->img, m->img_iova);
+			m->img = NULL;
+			dev_err_ratelimited(m->dev,
+					    "MSR23 job: image buffer is outside the 1 << 40 window\n");
+			return -ERANGE;
+		}
+	} else {
+		memset(m->img, 0, MSR23_IMG_LEN);
+	}
+	img = m->img;
+	img_iova = m->img_iova;
 	ret = msr23_build(&job, img, &out);
 	if (ret)
-		goto out;
+		return ret;
 	spill_len = (size_t)(out.nc0 + out.nc1) * MSR23_NC_PAGE;
-	spill = dma_alloc_coherent(m->dev, spill_len, &spill_iova, GFP_KERNEL);
-	ret = -ENOMEM;
-	if (!spill)
-		goto out;
-	ret = -ERANGE;
-	if (!msr23_in_window(img_iova, MSR23_IMG_LEN) ||
-	    !msr23_in_window(spill_iova, spill_len) ||
-	    !msr23_vb_in_window(src) || !msr23_vb_in_window(dst)) {
+	if (!m->spill || m->spill_len < spill_len) {
+		dma_addr_t new_iova;
+		void *new_spill;
+
+		new_spill = dma_alloc_coherent(m->dev, spill_len, &new_iova, GFP_KERNEL);
+		if (!new_spill)
+			return -ENOMEM;
+		if (!msr23_in_window(new_iova, spill_len)) {
+			dma_free_coherent(m->dev, spill_len, new_spill, new_iova);
+			dev_err_ratelimited(m->dev,
+					    "MSR23 job: spill buffer is outside the 1 << 40 window\n");
+			return -ERANGE;
+		}
+		if (m->spill)
+			dma_free_coherent(m->dev, m->spill_len, m->spill, m->spill_iova);
+		m->spill = new_spill;
+		m->spill_iova = new_iova;
+		m->spill_len = spill_len;
+	}
+	spill_iova = m->spill_iova;
+	if (!msr23_vb_in_window(src) || !msr23_vb_in_window(dst)) {
 		dev_err_ratelimited(m->dev, "MSR23 job: a buffer is outside the 1 << 40 window\n");
-		goto out;
+		return -ERANGE;
 	}
 
 	/* NC0 at the start of the spill buffer, NC1 after it */
@@ -1859,11 +2174,12 @@ static int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx, struct vb2_b
 		 * it until a resume restarts it.
 		 */
 		m->started = false;
-		img = NULL;
-		spill = NULL;
+		m->img = NULL;
+		m->spill = NULL;
+		m->spill_len = 0;
 		dev_err(m->dev,
 			"MSR23: job timed out; core out of service, job buffers kept (leaked) until reboot\n");
-		goto out;
+		return ret;
 	}
 	for (k = 0; k < MSR23_STS_ENTRY; k++)
 		st[k] = readl(w5 + MSR23_STS_BASE +
@@ -1872,8 +2188,9 @@ static int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx, struct vb2_b
 	writeq(m->sts_rptr, w4 + MSR23_Q_STS_READ);
 	if (m->dart && readl(m->dart + 0x100) != err0) {
 		dev_err(m->dev, "MSR23 job %s: DART error %#x\n", id, readl(m->dart + 0x100));
-		ret = -EIO;
-	} else if ((st[1] & 0xffffff00) != (seq << 8)) {
+		return -EIO;
+	}
+	if ((st[1] & 0xffffff00) != (seq << 8)) {
 		/*
 		 * The firmware is out of step: after a job it aborted, every later
 		 * status entry was the previous one or zeros and the outputs were
@@ -1886,10 +2203,12 @@ static int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx, struct vb2_b
 			id, st[0], st[1], st[2], st[3], seq);
 		msr23_log_tail(m, "job");
 		m->started = false;
-		img = NULL;
-		spill = NULL;
-		ret = -EIO;
-	} else if (st[0] != MSR23_STS_OK0 || st[2] != MSR23_STS_OK2) {
+		m->img = NULL;
+		m->spill = NULL;
+		m->spill_len = 0;
+		return -EIO;
+	}
+	if (st[0] != MSR23_STS_OK0 || st[2] != MSR23_STS_OK2) {
 		/*
 		 * Every completed job ends 00140007 <seq> 00000200. A job the
 		 * engine aborted ended 0015000f <seq> 00001201, and the firmware
@@ -1900,51 +2219,95 @@ static int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx, struct vb2_b
 			id, seq, st[0], st[1], st[2], st[3]);
 		msr23_log_tail(m, "job");
 		m->started = false;
-		ret = -EIO;
-	} else {
-		dev_dbg(m->dev, "MSR23 job %s seq %u done (NC %u + %u pages)\n", id, seq,
-			out.nc0, out.nc1);
+		return -EIO;
 	}
-out:
-	if (spill)
-		dma_free_coherent(m->dev, spill_len, spill, spill_iova);
-	if (img)
-		dma_free_coherent(m->dev, MSR23_IMG_LEN, img, img_iova);
-	return ret;
+	dev_dbg(m->dev, "MSR23 job %s seq %u done (NC %u + %u pages)\n", id, seq,
+		out.nc0, out.nc1);
+	return 0;
 }
+EXPORT_SYMBOL_IF_KUNIT(msr23_run);
 
 static void msr23_work(struct work_struct *work)
 {
 	struct msr23 *m = container_of(work, struct msr23, work);
 	struct apple_scaler_ctx *ctx = m->ctx;
 	struct vb2_v4l2_buffer *src, *dst;
+	bool powered_off = true, perf_held = false;
 	int ret;
 
 	src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
-	if (!m->started)
+	if (!src || !dst) {
+		ret = -EINVAL;
+		goto finish;
+	}
+
+	ret = pm_runtime_resume_and_get(m->dev);
+	if (ret < 0)
+		goto finish;
+	powered_off = false;
+
+	if (!m->started) {
 		ret = -EIO;	/* the core did not come back (resume): fail, never touch it */
-	else
-		ret = src && dst ? msr23_run(m, ctx, &src->vb2_buf, &dst->vb2_buf) : -EINVAL;
+		goto put_suspend;
+	}
+
+	if (m->asc->perf_dev &&
+	    pm_runtime_resume_and_get(m->asc->perf_dev) >= 0)
+		perf_held = true;
+	ret = msr23_run(m, ctx, &src->vb2_buf, &dst->vb2_buf);
+	if (perf_held) {
+		pm_runtime_mark_last_busy(m->asc->perf_dev);
+		pm_runtime_put_autosuspend(m->asc->perf_dev);
+	}
+	if (!m->started) {
+put_suspend:
+		/*
+		 * Core is out of service (restart failed or job aborted/timed out):
+		 * power off synchronously before handing buffers back.
+		 */
+		pm_runtime_put_sync_suspend(m->dev);
+		powered_off = true;
+	} else {
+		pm_runtime_mark_last_busy(m->dev);
+	}
+
+finish:
 	m->ctx = NULL;
-	asc_finish(m->asc, ctx, ret);
+	asc_complete(m->asc, ctx, ret, powered_off);
 }
 
-/* After system sleep: start the core again from what the SRAM holds (never an upload here). */
-static void msr23_restart(struct msr23 *m)
+static void msr23_flush_work(struct msr23 *m)
+{
+	flush_work(&m->work);
+}
+
+/*
+ * After power-off (runtime suspend or system sleep): start the core again from
+ * what the SRAM holds, re-uploading a cached disk image only if the core is
+ * cold and SRAM lost its copy.
+ */
+VISIBLE_IF_KUNIT void msr23_restart(struct msr23 *m)
 {
 	u32 vec[2];
 
+	KUNIT_STATIC_STUB_REDIRECT(msr23_restart, m);
 	memcpy_fromio(vec, m->w[5], sizeof(vec));
 	if (!msr23_text_valid(vec)) {
-		dev_warn(m->dev,
-			 "MSR23: resumed with no image in the SRAM (SP %#x): the core stays down\n",
-			 vec[0]);
-		m->started = false;
-		return;
+		u32 state = readl(m->w[0] + MSR23_FW_STATE);
+		u32 magic = readl(m->w[5] + MSR23_DRAM_MAGIC);
+
+		if (!m->fw_data || state || magic ||
+		    msr23_s1_buf(m, m->fw_data, m->fw_size)) {
+			dev_warn_ratelimited(m->dev,
+					     "MSR23: resumed with no image in the SRAM (SP %#x): the core stays down\n",
+					     vec[0]);
+			m->started = false;
+			return;
+		}
 	}
 	if (msr23_s2(m) || msr23_s3(m)) {
-		dev_warn(m->dev, "MSR23: restart after resume failed\n");
+		dev_warn_ratelimited(m->dev, "MSR23: restart after resume failed\n");
 		m->started = false;
 		return;
 	}
@@ -1954,20 +2317,31 @@ static void msr23_restart(struct msr23 *m)
 	dev_dbg(m->dev, "MSR23: restarted after resume (submit %#llx, status %#llx)\n",
 		m->ring_wptr, m->sts_rptr);
 }
+EXPORT_SYMBOL_IF_KUNIT(msr23_restart);
+
+static void msr23_runtime_suspend(struct msr23 *m)
+{
+	m->started = false;
+}
+
+static void msr23_runtime_resume(struct msr23 *m)
+{
+	if (m->probed)
+		msr23_restart(m);
+}
 
 static void msr23_device_run(struct apple_scaler *asc, struct apple_scaler_ctx *ctx)
 {
-	/* asc_finish() drops one runtime-PM reference per job. */
-	pm_runtime_get_noresume(asc->dev);
 	asc->msr->ctx = ctx;
 	queue_work(system_dfl_wq, &asc->msr->work);
 }
 
-static void msr23_put(void *data)
+static void asc_rpm_dont_use_autosuspend(void *data)
 {
-	pm_runtime_put_sync_suspend(data);
+	pm_runtime_dont_use_autosuspend(data);
 }
 
+static int asc_init_m2m(struct apple_scaler *asc);
 static int asc_register_video(struct apple_scaler *asc);
 
 static int asc_v23_probe(struct apple_scaler *asc, struct platform_device *pdev)
@@ -1985,10 +2359,15 @@ static int asc_v23_probe(struct apple_scaler *asc, struct platform_device *pdev)
 	m->asc = asc;
 	asc->msr = m;
 	INIT_WORK(&m->work, msr23_work);
+	/* LIFO devm order: cancel work first, then free cached job DMA buffers. */
+	ret = devm_add_action_or_reset(dev, msr23_free_job_bufs, m);
+	if (ret)
+		return ret;
 	ret = devm_add_action_or_reset(dev, msr23_cancel_work, m);
 	if (ret)
 		return ret;
-	for (i = 0; i < ARRAY_SIZE(m->w); i++) {
+	/* On MSR26 (T8152), reg[8] is PMGR; map reg[0..7] and only mailbox #10 of reg[11]. */
+	for (i = 0; i < (asc->variant->postoffice_mbox ? 8 : ARRAY_SIZE(m->w)); i++) {
 		struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, i);
 
 		if (!res)
@@ -1999,6 +2378,15 @@ static int asc_v23_probe(struct apple_scaler *asc, struct platform_device *pdev)
 			return -ENOMEM;
 		if (i == 5)
 			m->w5_phys = res->start;
+	}
+	if (asc->variant->postoffice_mbox) {
+		struct resource *po_res = platform_get_resource(pdev, IORESOURCE_MEM, 11);
+
+		if (!po_res || resource_size(po_res) < MSR26_SOC_PO_OFF + MSR26_SOC_PO_SIZE)
+			return dev_err_probe(dev, -EINVAL, "MSR26: no PostOffice reg[11]\n");
+		m->po = devm_ioremap(dev, po_res->start + MSR26_SOC_PO_OFF, MSR26_SOC_PO_SIZE);
+		if (!m->po)
+			return -ENOMEM;
 	}
 	{
 		struct device_node *dn = of_parse_phandle(dev->of_node, "iommus", 0);
@@ -2017,7 +2405,14 @@ static int asc_v23_probe(struct apple_scaler *asc, struct platform_device *pdev)
 	ret = dma_set_mask_and_coherent(dev, MSR23_WIN + MSR23_WIN_SPAN - 1);
 	if (ret)
 		return ret;
+	pm_runtime_set_autosuspend_delay(dev, MSR23_AUTOSUSPEND_MS);
+	pm_runtime_use_autosuspend(dev);
 	ret = devm_pm_runtime_enable(dev);
+	if (ret) {
+		pm_runtime_dont_use_autosuspend(dev);
+		return ret;
+	}
+	ret = devm_add_action_or_reset(dev, asc_rpm_dont_use_autosuspend, dev);
 	if (ret)
 		return ret;
 	ret = pm_runtime_resume_and_get(dev);
@@ -2057,9 +2452,15 @@ static int asc_v23_probe(struct apple_scaler *asc, struct platform_device *pdev)
 			ret = -ENOENT;
 			goto out_put;
 		}
-		ret = msr23_s1(m, fw);
+		ret = msr23_s1_buf(m, fw->data, fw->size);
 		if (ret)
 			goto out_put;
+		m->fw_data = devm_kmemdup(dev, fw->data, fw->size, GFP_KERNEL);
+		if (!m->fw_data) {
+			ret = -ENOMEM;
+			goto out_put;
+		}
+		m->fw_size = fw->size;
 	}
 
 start:
@@ -2070,14 +2471,11 @@ start:
 	if (ret)
 		dev_warn(dev, "MSR23: init incomplete (%d)\n", ret);
 	release_firmware(fw);
-	/* Keep the runtime-PM reference while bound (SRAM and core stay up); drop it on unbind. */
-	ret = devm_add_action_or_reset(dev, msr23_put, dev);
-	if (ret)
-		return ret;
 	if (!m->started || !m->window) {
 		dev_warn(dev,
 			 "MSR23: firmware core up but not ready (started %d, window %d): no job path\n",
 			 m->started, m->window);
+		pm_runtime_put_sync_suspend(dev);
 		return 0;
 	}
 	m->ring_wptr = readq(m->w[4] + MSR23_Q_SUBMIT);
@@ -2086,6 +2484,16 @@ start:
 		"MSR23 queues: submit %#llx (firmware took %#llx), status read %#llx (firmware wrote %#llx)\n",
 		m->ring_wptr, readq(m->w[4] + MSR23_Q_SUB_DONE), m->sts_rptr,
 		readq(m->w[4] + MSR23_Q_STS_WRITE));
+	/*
+	 * Drop probe's runtime-PM reference so the scaler and ASE core power
+	 * domains gate off at idle; asc_runtime_resume() restarts the core on
+	 * demand for the next job.
+	 */
+	m->probed = true;
+	pm_runtime_put_sync_suspend(dev);
+	ret = asc_init_m2m(asc);
+	if (ret)
+		return ret;
 	ret = asc_register_video(asc);
 	if (ret)
 		return ret;
@@ -2098,43 +2506,73 @@ out_put:
 	return ret;
 }
 
-static void asc_cleanup(void *data)
+/* The last reference: unbind's, or an open file's on the video node. */
+VISIBLE_IF_KUNIT void asc_free(struct v4l2_device *v4l2_dev)
+{
+	struct apple_scaler *asc = container_of(v4l2_dev, struct apple_scaler, v4l2_dev);
+
+	KUNIT_STATIC_STUB_REDIRECT(asc_free, v4l2_dev);
+	if (asc->m2m_dev)
+		v4l2_m2m_release(asc->m2m_dev);
+	kfree(asc);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_free);
+
+VISIBLE_IF_KUNIT void asc_cleanup(void *data)
 {
 	struct apple_scaler *asc = data;
 
 	cancel_delayed_work_sync(&asc->watchdog);
-	/*
-	 * devres unwinds in reverse: this runs before msr23_put() powers the
-	 * core down and before msr23_cancel_work(). A job still queued or
-	 * running would touch the m2m device and the registers after them.
-	 */
-	if (asc->msr)
-		cancel_work_sync(&asc->msr->work);
-	if (asc->m2m_dev)
-		v4l2_m2m_release(asc->m2m_dev);
 	v4l2_device_unregister(&asc->v4l2_dev);
+	v4l2_device_put(&asc->v4l2_dev);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_cleanup);
+
+/*
+ * Stop new opens and ioctls, drain any live job, cancel pending work, and
+ * mask the direct-MMIO IRQ before devres teardown frees the IRQ, MMIO
+ * windows, and power domains. Any file still open keeps asc and m2m_dev
+ * alive via v4l2_dev until its final release.
+ */
+VISIBLE_IF_KUNIT void asc_unbind(struct apple_scaler *asc)
+{
+	video_unregister_device(&asc->vdev);
+	/* Ioctls and asc_release() take asc->lock; fence them and drain any live job. */
+	mutex_lock(&asc->lock);
+	if (asc->m2m_dev)
+		v4l2_m2m_suspend(asc->m2m_dev);
+	mutex_unlock(&asc->lock);
+	cancel_delayed_work_sync(&asc->watchdog);
+	if (asc->msr) {
+		cancel_work_sync(&asc->msr->work);
+		pm_runtime_dont_use_autosuspend(asc->dev);
+		pm_runtime_suspend(asc->dev);
+	}
+	if (!asc->variant->fw_fronted && asc->irq > 0) {
+		asc_disable_irq(asc);
+		asc->irq = 0;
+	}
+	if (asc->perf_dev)
+		pm_runtime_suspend(asc->perf_dev);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_unbind);
+
+static int asc_init_m2m(struct apple_scaler *asc)
+{
+	asc->m2m_dev = v4l2_m2m_init(&asc_m2m_ops);
+	if (IS_ERR(asc->m2m_dev)) {
+		int ret = PTR_ERR(asc->m2m_dev);
+
+		asc->m2m_dev = NULL;
+		return ret;
+	}
+	return 0;
 }
 
 static int asc_register_video(struct apple_scaler *asc)
 {
-	struct device *dev = asc->dev;
-	struct video_device *vdev;
-	int ret;
+	struct video_device *vdev = &asc->vdev;
 
-	ret = v4l2_device_register(dev, &asc->v4l2_dev);
-	if (ret)
-		return ret;
-	ret = devm_add_action_or_reset(dev, asc_cleanup, asc);
-	if (ret)
-		return ret;
-	asc->m2m_dev = v4l2_m2m_init(&asc_m2m_ops);
-	if (IS_ERR(asc->m2m_dev)) {
-		ret = PTR_ERR(asc->m2m_dev);
-		asc->m2m_dev = NULL;
-		return ret;
-	}
-
-	vdev = &asc->vdev;
 	strscpy(vdev->name, ASC_NAME, sizeof(vdev->name));
 	vdev->fops = &asc_fops;
 	vdev->ioctl_ops = &asc_ioctl_ops;
@@ -2157,35 +2595,70 @@ static void asc_put_device(void *dev)
 	put_device(dev);
 }
 
-static int asc_probe(struct platform_device *pdev)
+static void asc_detach_perf(void *data)
 {
-	struct device *dev = &pdev->dev;
-	struct apple_scaler *asc;
-	struct resource *res;
-	int ret;
+	struct apple_scaler *asc = data;
+	struct device *perf_dev = asc->perf_dev;
 
-	asc = devm_kzalloc(dev, sizeof(*asc), GFP_KERNEL);
-	if (!asc)
-		return -ENOMEM;
-	asc->dev = dev;
-	asc->variant = of_device_get_match_data(dev);
-	if (!asc->variant)
-		return -ENODEV;
-	mutex_init(&asc->lock);
-	spin_lock_init(&asc->hw_lock);
-	INIT_DELAYED_WORK(&asc->watchdog, asc_watchdog);
-	asc->need_init = true;
-	platform_set_drvdata(pdev, asc);
+	if (!perf_dev)
+		return;
+	asc->perf_dev = NULL;
+	pm_runtime_dont_use_autosuspend(perf_dev);
+	pm_runtime_suspend(perf_dev);
+	dev_pm_domain_detach(perf_dev, false);
+}
 
-	if (!device_iommu_mapped(dev))
-		return dev_err_probe(dev, -ENODEV, "no IOMMU\n");
+static int asc_attach_power_domains(struct apple_scaler *asc)
+{
+	struct device *dev = asc->dev;
+	int num_pds, perf_idx, ret;
 
 	/*
 	 * MSR-V and the ASE core domain below it; link both so they are on
-	 * exactly while the engine is runtime-active.
+	 * exactly while the engine is runtime-active. When a firmware-fronted
+	 * scaler also declares an optional "perf" domain (PMP performance
+	 * floor), attach only the functional domains to dev and manage "perf"
+	 * separately per job so idle does not pin the SoC rail high.
 	 */
-	if (of_count_phandle_with_args(dev->of_node, "power-domains",
-				       "#power-domain-cells") > 1) {
+	num_pds = of_count_phandle_with_args(dev->of_node, "power-domains",
+					     "#power-domain-cells");
+	if (num_pds <= 1) {
+		if (!dev->pm_domain)
+			return dev_err_probe(dev, -ENODEV, "requires a power domain\n");
+		return 0;
+	}
+
+	perf_idx = asc->variant->fw_fronted ?
+		of_property_match_string(dev->of_node, "power-domain-names", "perf") : -1;
+	if (perf_idx >= 0) {
+		static const char *const func_pd_names[] = { "msr", "ase" };
+		static const struct dev_pm_domain_attach_data func_pd_data = {
+			.pd_names = func_pd_names,
+			.num_pd_names = ARRAY_SIZE(func_pd_names),
+			.pd_flags = PD_FLAG_DEV_LINK_ON,
+		};
+		struct device *perf_dev;
+
+		ret = devm_pm_domain_attach_list(dev, &func_pd_data, &asc->pd_list);
+		if (ret < 0)
+			return dev_err_probe(dev, ret,
+					     "failed to attach functional power domains\n");
+		perf_dev = dev_pm_domain_attach_by_id(dev, perf_idx);
+		if (IS_ERR(perf_dev))
+			return dev_err_probe(dev, PTR_ERR(perf_dev),
+					     "failed to attach perf power domain\n");
+		if (perf_dev) {
+			pm_runtime_set_autosuspend_delay(perf_dev, 100);
+			pm_runtime_use_autosuspend(perf_dev);
+			asc->perf_dev = perf_dev;
+			ret = devm_add_action_or_reset(dev, asc_detach_perf, asc);
+			if (ret)
+				return ret;
+		}
+		return 0;
+	}
+
+	{
 		static const struct dev_pm_domain_attach_data pd_data = {
 			.pd_flags = PD_FLAG_DEV_LINK_ON,
 		};
@@ -2193,9 +2666,47 @@ static int asc_probe(struct platform_device *pdev)
 		ret = devm_pm_domain_attach_list(dev, &pd_data, &asc->pd_list);
 		if (ret < 0)
 			return dev_err_probe(dev, ret, "failed to attach power domains\n");
-	} else if (!dev->pm_domain) {
-		return dev_err_probe(dev, -ENODEV, "requires a power domain\n");
 	}
+	return 0;
+}
+
+static int asc_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct apple_scaler *asc;
+	struct resource *res;
+	int ret;
+
+	/* Open files can outlive unbind; asc_free() releases this. */
+	asc = kzalloc_obj(*asc);
+	if (!asc)
+		return -ENOMEM;
+	asc->dev = dev;
+	mutex_init(&asc->lock);
+	spin_lock_init(&asc->hw_lock);
+	INIT_DELAYED_WORK(&asc->watchdog, asc_watchdog);
+	asc->need_init = true;
+	platform_set_drvdata(pdev, asc);
+	ret = v4l2_device_register(dev, &asc->v4l2_dev);
+	if (ret) {
+		kfree(asc);
+		return ret;
+	}
+	asc->v4l2_dev.release = asc_free;
+	ret = devm_add_action_or_reset(dev, asc_cleanup, asc);
+	if (ret)
+		return ret;
+
+	asc->variant = of_device_get_match_data(dev);
+	if (!asc->variant)
+		return -ENODEV;
+
+	if (!device_iommu_mapped(dev))
+		return dev_err_probe(dev, -ENODEV, "no IOMMU\n");
+
+	ret = asc_attach_power_domains(asc);
+	if (ret)
+		return ret;
 
 	if (!platform_get_resource(pdev, IORESOURCE_MEM, asc->variant->num_reg - 1))
 		return dev_err_probe(dev, -EINVAL, "expected %u register ranges\n",
@@ -2252,20 +2763,225 @@ static int asc_probe(struct platform_device *pdev)
 	asc->irq = platform_get_irq(pdev, 0);
 	if (asc->irq < 0)
 		return asc->irq;
+
+	ret = asc_init_m2m(asc);
+	if (ret)
+		return ret;
+
+	/*
+	 * Request the IRQ after asc_cleanup() and v4l2_m2m_init() so devm LIFO
+	 * teardown frees and synchronizes the handler before the watchdog is
+	 * cancelled and the last reference can release m2m_dev.
+	 */
 	ret = devm_request_threaded_irq(dev, asc->irq, NULL, asc_irq, IRQF_ONESHOT,
 					dev_name(dev), asc);
 	if (ret)
 		return ret;
 
-	return asc_register_video(asc);
+	ret = asc_register_video(asc);
+	if (!ret)
+		device_enable_async_suspend(dev);
+	return ret;
 }
 
 static void asc_remove(struct platform_device *pdev)
 {
-	struct apple_scaler *asc = platform_get_drvdata(pdev);
-
-	video_unregister_device(&asc->vdev);
+	asc_unbind(platform_get_drvdata(pdev));
 }
+
+#if IS_ENABLED(CONFIG_KUNIT)
+static const struct apple_scaler_variant asc_kunit_mmio_variant = {
+	.hw_version = 12,
+	.num_reg = 3,
+};
+
+static const struct apple_scaler_variant asc_kunit_fw_variant = {
+	.hw_version = 23,
+	.num_reg = 10,
+	.msr20 = true,
+	.fw_fronted = true,
+};
+
+struct apple_scaler *asc_kunit_alloc_dev(struct device *dev,
+					 struct v4l2_m2m_dev *m2m_dev,
+					 bool fw_fronted, void __iomem *regs,
+					 resource_size_t regs_size)
+{
+	struct apple_scaler *asc;
+
+	asc = kzalloc_obj(*asc);
+	if (!asc)
+		return NULL;
+	asc->dev = dev;
+	asc->variant = fw_fronted ? &asc_kunit_fw_variant : &asc_kunit_mmio_variant;
+	asc->m2m_dev = m2m_dev;
+	asc->regs = regs;
+	asc->regs_size = regs_size;
+	asc->irq = fw_fronted ? 0 : 42;
+	mutex_init(&asc->lock);
+	spin_lock_init(&asc->hw_lock);
+	INIT_DELAYED_WORK(&asc->watchdog, asc_watchdog);
+	dev_set_drvdata(dev, asc);
+	return asc;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_alloc_dev);
+
+void asc_kunit_free_dev(struct apple_scaler *asc)
+{
+	cancel_delayed_work_sync(&asc->watchdog);
+	if (asc->msr)
+		cancel_work_sync(&asc->msr->work);
+	if (asc->dev)
+		dev_set_drvdata(asc->dev, NULL);
+	kfree(asc);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_free_dev);
+
+struct v4l2_device *asc_kunit_v4l2_dev(struct apple_scaler *asc)
+{
+	return &asc->v4l2_dev;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_v4l2_dev);
+
+struct mutex *asc_kunit_lock(struct apple_scaler *asc)
+{
+	return &asc->lock;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_lock);
+
+struct work_struct *asc_kunit_attach_msr23(struct apple_scaler *asc)
+{
+	struct msr23 *m;
+
+	m = devm_kzalloc(asc->dev, sizeof(*m), GFP_KERNEL);
+	if (!m)
+		return NULL;
+	m->dev = asc->dev;
+	m->asc = asc;
+	INIT_WORK(&m->work, msr23_work);
+	asc->msr = m;
+	return &m->work;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_attach_msr23);
+
+struct apple_scaler_ctx *asc_kunit_alloc_ctx(struct apple_scaler *asc,
+					     struct v4l2_m2m_ctx *m2m_ctx)
+{
+	struct apple_scaler_ctx *ctx;
+
+	ctx = devm_kzalloc(asc->dev, sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return NULL;
+	ctx->asc = asc;
+	spin_lock_init(&ctx->sel_lock);
+	ctx->fh.m2m_ctx = m2m_ctx;
+	ctx->src.width = 640;
+	ctx->src.height = 480;
+	ctx->src.pixelformat = V4L2_PIX_FMT_ABGR32;
+	asc_fill(asc, &ctx->src, NULL, V4L2_PIX_FMT_ABGR32);
+	ctx->dst.width = 640;
+	ctx->dst.height = 480;
+	ctx->dst.pixelformat = V4L2_PIX_FMT_ABGR32;
+	asc_fill(asc, &ctx->dst, &ctx->src, V4L2_PIX_FMT_ABGR32);
+	ctx->crop = asc_full_rect(&ctx->src);
+	ctx->compose = asc_full_rect(&ctx->dst);
+	return ctx;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_alloc_ctx);
+
+int asc_kunit_g_selection(struct apple_scaler_ctx *ctx, struct v4l2_selection *s)
+{
+	return asc_g_selection_ctx(ctx, s);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_g_selection);
+
+int asc_kunit_s_selection(struct apple_scaler_ctx *ctx, struct v4l2_selection *s)
+{
+	return asc_s_selection_ctx(ctx, s);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_s_selection);
+
+struct v4l2_pix_format_mplane *asc_kunit_q_fmt(struct apple_scaler_ctx *ctx, u32 type)
+{
+	return asc_q_fmt(ctx, type);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_q_fmt);
+
+void asc_kunit_set_active(struct apple_scaler *asc, struct apple_scaler_ctx *ctx)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&asc->hw_lock, flags);
+	asc->active = ctx;
+	spin_unlock_irqrestore(&asc->hw_lock, flags);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_set_active);
+
+struct apple_scaler_ctx *asc_kunit_get_active(struct apple_scaler *asc)
+{
+	struct apple_scaler_ctx *ctx;
+	unsigned long flags;
+
+	spin_lock_irqsave(&asc->hw_lock, flags);
+	ctx = asc->active;
+	spin_unlock_irqrestore(&asc->hw_lock, flags);
+	return ctx;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_get_active);
+
+struct apple_scaler_ctx *asc_kunit_active_unlocked(struct apple_scaler *asc)
+{
+	return READ_ONCE(asc->active);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_active_unlocked);
+
+struct delayed_work *asc_kunit_watchdog(struct apple_scaler *asc)
+{
+	return &asc->watchdog;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_watchdog);
+
+void asc_kunit_device_run(struct apple_scaler_ctx *ctx)
+{
+	asc_device_run(ctx);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_device_run);
+
+irqreturn_t asc_kunit_irq(struct apple_scaler *asc)
+{
+	return asc_irq(asc->irq, asc);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_irq);
+
+void asc_kunit_run_watchdog(struct apple_scaler *asc)
+{
+	cancel_delayed_work_sync(&asc->watchdog);
+	asc_watchdog(&asc->watchdog.work);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_run_watchdog);
+
+void asc_kunit_msr23_set_state(struct apple_scaler *asc, bool probed, bool started)
+{
+	if (!asc->msr)
+		return;
+	asc->msr->probed = probed;
+	asc->msr->started = started;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_msr23_set_state);
+
+bool asc_kunit_msr23_started(struct apple_scaler *asc)
+{
+	return asc->msr && asc->msr->started;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_msr23_started);
+
+void asc_kunit_msr23_run_work(struct apple_scaler *asc, struct apple_scaler_ctx *ctx)
+{
+	asc->msr->ctx = ctx;
+	msr23_work(&asc->msr->work);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_msr23_run_work);
+#endif
 
 /* M1: one engine with no PIODMA-side register range and 32-bit DMA address slots. */
 static const struct apple_scaler_variant apple_scaler_t8103 = {
@@ -2347,6 +3063,21 @@ static const struct apple_scaler_variant apple_scaler_t6050 = {
 	.num_powerup = ARRAY_SIZE(msr23_t8142_powerup),
 };
 
+/*
+ * M6 (T8152): MSR hardware-version 26, firmware-fronted with a PostOffice
+ * mailbox at reg[5] + 0x158000 and MSR26 AXI2AF/PIODMA/MSR RMW tunables.
+ */
+static const struct apple_scaler_variant apple_scaler_t8152 = {
+	.hw_version = 26,
+	.num_reg = 12,
+	.msr20 = true,
+	.fw_fronted = true,
+	.postoffice_mbox = true,
+	.fw_name = "apple/msr-t8152.bin",
+	.powerup = msr26_t8152_powerup,
+	.num_powerup = ARRAY_SIZE(msr26_t8152_powerup),
+};
+
 static const struct of_device_id asc_of_match[] = {
 	{ .compatible = "apple,t8103-scaler", .data = &apple_scaler_t8103 },
 	{ .compatible = "apple,t6000-scaler", .data = &apple_scaler_t6000 },
@@ -2363,6 +3094,7 @@ static const struct of_device_id asc_of_match[] = {
 	{ .compatible = "apple,t8140-scaler", .data = &apple_scaler_t8140 },
 	{ .compatible = "apple,t8142-scaler", .data = &apple_scaler_t8142 },
 	{ .compatible = "apple,t6050-scaler", .data = &apple_scaler_t6050 },
+	{ .compatible = "apple,t8152-scaler", .data = &apple_scaler_t8152 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, asc_of_match);

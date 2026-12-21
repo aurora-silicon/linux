@@ -94,7 +94,8 @@ def main():
     if args.suite in ['buffers', 'returns', 'queue']:
         inputs = {'isp-v4l2.c': (DRIVER / 'isp-v4l2.c').read_text()}
         bodies = {n: function(inputs['isp-v4l2.c'], n) for n in
-                  ['isp_submit_buffers', 'apple_isp_start_streaming']}
+                  ['isp_submit_buffers', 'apple_isp_start_streaming',
+                   'apple_isp_stop_streaming_hw', 'apple_isp_stop_streaming']}
         bodies['apple_isp_stop_capture'] = function(
             (DRIVER / 'isp-cam.c').read_text(), 'apple_isp_stop_capture')
         if args.control == 'rollback':
@@ -104,10 +105,11 @@ def main():
             bodies['isp_submit_buffers'] = function(old, 'isp_submit_buffers')
     if args.suite == 'returns':
         bodies = {n: function(inputs['isp-v4l2.c'], n) for n in
-                  ['isp_returned_surface', 'ipc_bt_handle', 'isp_submit_buffers',
-                   'apple_isp_start_streaming', 'apple_isp_stop_streaming',
-                   'isp_vb2_release_buffers', 'apple_isp_video_suspend',
-                   'apple_isp_video_resume']
+                  ['apple_isp_stream_broken', 'isp_returned_surface',
+                   'ipc_bt_handle', 'isp_submit_buffers',
+                   'apple_isp_start_streaming', 'apple_isp_stop_streaming_hw',
+                   'apple_isp_stop_streaming', 'isp_vb2_release_buffers',
+                   'apple_isp_video_suspend', 'apple_isp_video_resume']
                   }
         bodies['apple_isp_stop_capture'] = function(
             (DRIVER / 'isp-cam.c').read_text(), 'apple_isp_stop_capture')
@@ -130,8 +132,9 @@ def main():
             bodies['ipc_bt_handle'] = body
     if args.suite == 'queue':
         bodies = {n: function(inputs['isp-v4l2.c'], n) for n in
-                  ['isp_submit_buffers', 'isp_vb2_release_buffers',
-                   'isp_vb2_buf_queue', 'apple_isp_stop_streaming', 'isp_vb2_stop_streaming',
+                  ['apple_isp_stream_broken', 'isp_submit_buffers', 'isp_vb2_release_buffers',
+                   'apple_isp_stop_streaming_hw', 'apple_isp_stop_streaming',
+                   'isp_vb2_buf_queue', 'isp_vb2_stop_streaming',
                    'apple_isp_start_streaming', 'apple_isp_video_error']}
         if args.control == 'queue-error':
             bodies['isp_vb2_buf_queue'] = bodies['isp_vb2_buf_queue'].replace(
@@ -146,6 +149,12 @@ def main():
         if args.control == 'drain':
             bodies['ipc_chan_handle'] = bodies['ipc_chan_handle'].replace(
                 'for (u32 i = 0; i < chan->num; i++)', 'while (1)')
+    if args.suite in ['buffers', 'returns', 'queue']:
+        helpers = ['isp_rendered_in_flight', 'isp_alloc_discard', 'isp_free_discard', 'isp_alloc_meta_surfaces']
+        bodies = {**{n: function(inputs['isp-v4l2.c'], n) for n in helpers}, **bodies}
+    if 'isp_append_meta(' in bodies.get('isp_submit_buffers', ''):
+        bodies = {'isp_append_meta': function(
+            (DRIVER / 'isp-v4l2.c').read_text(), 'isp_append_meta'), **bodies}
     if 'apple_isp_indicator_end(isp);' in bodies.get('apple_isp_stop_capture', ''):
         end_indicator = function((DRIVER / 'isp-cam.c').read_text(), 'apple_isp_indicator_end')
         bodies = {'apple_isp_indicator_end': end_indicator, **bodies}

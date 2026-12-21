@@ -139,6 +139,7 @@ static struct dcp_audio *dcpaud_link_setup(struct kunit *test, struct platform_d
 	dcpaud->dev = &(*pdev)->dev;
 	dcpaud->dcp_dev = &(*pdev)->dev;
 	dcpaud->native_link = true;
+	mutex_init(&dcpaud->data_lock);
 	mutex_init(&dcpaud->link_lock);
 	dcpaud_link_current = t;
 	t->link_live = true;
@@ -433,6 +434,8 @@ static void dcpaud_close_keeps_held_silence(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, sub);
 	KUNIT_ASSERT_NOT_NULL(test, runtime);
 	KUNIT_ASSERT_NOT_NULL(test, pcm);
+	mutex_init(&audio->runtime_lock);
+	audio->runtime_live = true;
 	pcm->private_data = audio;
 	pcm->nonatomic = true;
 	sub->pcm = pcm;
@@ -578,8 +581,11 @@ static void dcpaud_hold_link_needs_power(struct kunit *test)
 static void dcpaud_link_test_pcm(struct kunit *test, struct dcp_audio *audio,
 				 struct snd_pcm_substream *sub)
 {
+	struct snd_card *card = kunit_kzalloc(test, sizeof(*card), GFP_KERNEL);
 	struct snd_pcm_group *group = &sub->self_group;
 
+	KUNIT_ASSERT_NOT_NULL(test, card);
+	device_initialize(&card->card_dev);
 	spin_lock_init(&group->lock);
 	mutex_init(&group->mutex);
 	INIT_LIST_HEAD(&group->substreams);
@@ -588,6 +594,7 @@ static void dcpaud_link_test_pcm(struct kunit *test, struct dcp_audio *audio,
 	sub->ops = &dcp_native_playback_ops;
 	mutex_init(&sub->pcm->open_mutex);
 	sub->pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream = sub;
+	audio->card = card;
 	audio->substream = sub;
 }
 
@@ -686,6 +693,26 @@ static void dcpaud_sleep_ends_cleared_dma(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, audio->idle_set);
 	KUNIT_EXPECT_FALSE(test, audio->link_prepared);
 	KUNIT_EXPECT_EQ(test, atomic_read(&audio->dev->power.usage_count), 0);
+	KUNIT_EXPECT_EQ(test, kref_read(&audio->card->card_dev.kobj.kref), 1U);
+}
+
+/*
+ * Once dcpaud->card is cleared under data_lock, dcpaud_sleep_quiesce() must
+ * not dereference dcpaud->substream even if a stale pointer remained.
+ */
+static void dcpaud_sleep_skips_when_card_gone(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
+	struct snd_pcm_substream *sub = dcpaud_link_test_running(test, audio);
+
+	audio->card = NULL;
+	dcpaud_sleep_quiesce(audio);
+
+	KUNIT_EXPECT_STREQ(test, dcpaud_link_current->sequence, "");
+	KUNIT_EXPECT_EQ(test, (int)sub->runtime->state, (int)SNDRV_PCM_STATE_RUNNING);
+	KUNIT_EXPECT_TRUE(test, audio->link_prepared);
+	pm_runtime_put_noidle(audio->dev);
 }
 
 /* The monitor's ELD, as drm builds it from an EDID with a name: 'QG270 S3' */
@@ -869,6 +896,7 @@ static struct kunit_case dcpaud_link_cases[] = {
 	KUNIT_CASE(dcpaud_sleep_suspends_running_stream),
 	KUNIT_CASE(dcpaud_sleep_releases_held_link),
 	KUNIT_CASE(dcpaud_sleep_ends_cleared_dma),
+	KUNIT_CASE(dcpaud_sleep_skips_when_card_gone),
 	KUNIT_CASE(dcpaud_eld_refresh_takes_monitor_name),
 	KUNIT_CASE(dcpaud_eld_refresh_needs_connection),
 	KUNIT_CASE(dcpaud_eld_refresh_keeps_name_without_edid),

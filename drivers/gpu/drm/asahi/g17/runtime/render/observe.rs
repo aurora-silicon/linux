@@ -164,7 +164,11 @@ impl crate::g17::Firmware {
         masks: [u64; 2],
         deferred: &mut DeferredBatch,
     ) -> Result {
-        let _ = self.queues.retain_render_completions(masks);
+        let matched = self.queues.retain_render_completions(masks);
+        if matched != [0; 2] {
+            let missed = self.queues.render_missed_event_mask();
+            self.primary.state.shared.note_render_missed_events(missed);
+        }
         // Returned preparers can have deferred a VM failure or timeout.
         // Only this full worker collector runs their final observations.
         let mut mask = self.queues.render.populated_in(1, self.queues.render.entries.len());
@@ -268,6 +272,10 @@ impl crate::g17::Firmware {
                 .ok_or(EIO)?
                 .observe_front();
             let missed = self.queues.render.take_missed_event(slot as u8);
+            self.primary
+                .state
+                .shared
+                .clear_render_missed_event(slot as u8);
             if missed || self.render_grow_pending() {
                 self.primary.state.shared.queue_event_records();
             }
@@ -371,7 +379,9 @@ impl crate::g17::Shared {
                 .observe_front();
             // Publishers waiting for render capacity recheck once this hold ends.
             self.note_changed();
-            if firmware.render_grow_pending() || firmware.queues.render.take_missed_event(slot as u8) {
+            let missed = firmware.queues.render.take_missed_event(slot as u8);
+            self.clear_render_missed_event(slot as u8);
+            if firmware.render_grow_pending() || missed {
                 // Observation and the growth check run on every pass.
                 self.queue_event_records();
             }

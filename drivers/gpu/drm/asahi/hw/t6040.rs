@@ -57,7 +57,8 @@ const BASE: Config = Config {
     perf: Some(&PERF),
     opps: OPPS,
     // The no-map tables are needed until the boot loader adds the UAT ranges to /memory. The
-    // rest is the policy the M4 Pro has run with; none of it was tested otherwise.
+    // rest is the policy the M4 Pro has run with; none of it was tested otherwise, except the
+    // shared pool window split.
     uat_quirks: UatQuirks {
         reserved_tables: true,
         clean_tables: true,
@@ -66,7 +67,7 @@ const BASE: Config = Config {
         handoff_slot: 0xffff_ffff,
         handoff_unk2: 0,
         native_gpu_permissions: true,
-        narrow_pool_window: true,
+        narrow_pool_window: false,
     },
     region_c: Some(&REGION_C),
     chip: None,
@@ -86,6 +87,8 @@ const BASE: Config = Config {
     // 128-invocation workgroups peaked at 124-204.
     max_mesh_workgroups: 256,
     firmware: fw::variant::Firmware::Identified(&[BUILD_25G83]),
+    feed_policy: &crate::g17::feed::Policy::DEFAULT,
+    firmware_render_barriers: false,
     // Measured on the 20-core M4 Pro; the alternative below remains experimental.
     core_layout: CoreLayout {
         cores: Some((2, 20)),
@@ -302,6 +305,21 @@ const BUILD_26B123: fw::variant::Build = fw::variant::Build {
     os_version: [27, 2, 0],
     name: "macOS 27.2 (26B123, iBoot mBoot-20457.41.3)",
     images: &[
+        // Build b000 of armfw_g16s.im4p in 26B123 (26B131 carries the same image) with every
+        // range iBoot fills zeroed, so one digest covers every T6040 board. The per-board entry
+        // below stays until a T6040 board boots with only this entry admitted and matches it.
+        crate::fwid::FirmwareBuild {
+            name: "Apple GFX 26B123 for T6040 (build b000, iBoot-filled ranges zeroed)",
+            text_size: 0x64000,
+            data_size: 0xcc000,
+            entropy: &[[0x5d88c, 0x5d96f]],
+            boot_filled: super::t604x::BOOT_FILLED_26B123,
+            text_sha256: [
+                0x7b, 0x99, 0x6e, 0xe7, 0x65, 0x38, 0x2c, 0x13, 0xb3, 0x6c, 0x5d, 0xc8, 0xc3, 0xa5,
+                0xb1, 0x4e, 0x63, 0x59, 0x5d, 0x1f, 0xd3, 0x24, 0x79, 0xa4, 0x61, 0xa4, 0xa9, 0x68,
+                0x22, 0x6d, 0x83, 0x4b,
+            ],
+        },
         // 20-core J616s: the same digest on two boots of its 26B123 stub under system
         // firmware 27.2.
         crate::fwid::FirmwareBuild {

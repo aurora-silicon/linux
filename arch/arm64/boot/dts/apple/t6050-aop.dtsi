@@ -49,8 +49,15 @@
 
 &aop_audio {
 	apple,machine-kind = "MacBook Pro";
-	/* The array reaches userspace only after the panel shows its indicator. */
+	/* The microphones reach userspace only after the panel shows their indicator. */
 	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
+	/*
+	 * The low-power microphone's ring (ADT lp-mic-io-buffer-device): exclave stream 9
+	 * (mapper-admac-base-s) of dart-aop, bound to the firmware over the setup port.
+	 */
+	iommus = <&aop_dart 9>;
+	apple,dma-range = <0x100 0x40000000 0x0 0xffff0000>;
 	/* hpai: leap-s RX0 is Linux channel 1 of the proxy ADMAC (2N for TX N, 2N+1 for RX N) */
 	dmas = <&admac_base_ns 4>, <&admac_base_ns 5>,
 	       <&admac_base_ns 0>, <&admac_base_ns 1>,

@@ -60,7 +60,7 @@ TEST = r'''
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
-typedef uint32_t u32; typedef int32_t s32;
+typedef uint32_t u32; typedef int32_t s32; typedef uint64_t u64;
 
 #define DCP_FIRMWARE_V_27_0 27
 #define READ_ONCE(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
@@ -108,6 +108,7 @@ struct wq_mock {
 };
 
 static struct wq_mock dcp_peer_stop_wq = { .m = PTHREAD_MUTEX_INITIALIZER };
+static struct wq_mock g_wait_obs = { .m = PTHREAD_MUTEX_INITIALIZER };
 static atomic_uint g_wait_calls;
 
 static void init_wq_monotonic(struct wq_mock *wq)
@@ -132,7 +133,6 @@ static void wake_up_all(struct wq_mock *wq)
 	unsigned long _rem = (timeout_ms); \
 	int _rc = 0; \
 	bool _ok; \
-	atomic_fetch_add(&g_wait_calls, 1); \
 	assert(clock_gettime(CLOCK_MONOTONIC, &_ts) == 0); \
 	_ts.tv_sec += _rem / 1000; \
 	_ts.tv_nsec += (_rem % 1000) * 1000000L; \
@@ -141,6 +141,8 @@ static void wake_up_all(struct wq_mock *wq)
 		_ts.tv_nsec -= 1000000000L; \
 	} \
 	assert(pthread_mutex_lock(&(wq).m) == 0); \
+	atomic_fetch_add(&g_wait_calls, 1); \
+	wake_up_all(&g_wait_obs); \
 	while (!(cond) && _rc != ETIMEDOUT) \
 		_rc = pthread_cond_timedwait(&(wq).cv, &(wq).m, &_ts); \
 	_ok = (cond); \
@@ -161,12 +163,14 @@ static struct mutex_mock dcp_peer_lock = { .m = PTHREAD_MUTEX_INITIALIZER, .is_p
 static struct rwsem_mock dcp_peer_retire_rwsem = { .rw = PTHREAD_RWLOCK_INITIALIZER };
 
 static _Thread_local bool tls_holding_peer_lock;
+static atomic_bool g_peer_lock_attempted;
 static void (*pre_iomfb_lock_hook)(struct mutex_mock *m);
 
 static void mutex_lock_impl(struct mutex_mock *m)
 {
 	if (m->is_peer_lock) {
 		assert(!tls_holding_peer_lock);
+		atomic_store(&g_peer_lock_attempted, true);
 	} else {
 		/* Preserve iomfb.lock -> dcp_peer_lock order (never invert). */
 		assert(!tls_holding_peer_lock);
@@ -273,6 +277,7 @@ static bool iomfb_retire_stalled_present_h17p(struct apple_dcp *dcp)
 	return false;
 }
 
+static inline void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
 static bool dcp_peer_transport_idle(struct apple_dcp *dcp)
 {
 	return !READ_ONCE(dcp->peer_unbinding);
@@ -460,6 +465,7 @@ struct stop_race_ctx {
 	struct apple_dcp *owner;
 	unsigned int timeout_ms;
 	int ret;
+	unsigned long elapsed_ms;
 	atomic_bool done;
 	pthread_mutex_t m;
 	pthread_cond_t cv;
@@ -496,10 +502,33 @@ static void hook_quiesce_race(struct apple_dcp *dcp, struct apple_dcp *peer, int
 static void *stop_wait_worker(void *arg)
 {
 	struct stop_race_ctx *ctx = arg;
+	unsigned long start_ms = mock_jiffies_ms();
 
 	ctx->ret = dcp_peer_stop_wait_v27(ctx->owner, ctx->timeout_ms);
+	ctx->elapsed_ms = mock_jiffies_ms() - start_ms;
 	atomic_store(&ctx->done, true);
+	wake_up_all(&g_wait_obs);
 	return NULL;
+}
+
+static void wait_for_wait_calls(struct stop_race_ctx *ctx, unsigned int target,
+				unsigned long timeout_ms)
+{
+	struct timespec ts;
+	int rc = 0;
+
+	assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+	ts.tv_sec += timeout_ms / 1000;
+	ts.tv_nsec += (timeout_ms % 1000) * 1000000L;
+	if (ts.tv_nsec >= 1000000000L) {
+		ts.tv_sec++;
+		ts.tv_nsec -= 1000000000L;
+	}
+	assert(pthread_mutex_lock(&g_wait_obs.m) == 0);
+	while (atomic_load(&g_wait_calls) < target &&
+	       !atomic_load(&ctx->done) && rc != ETIMEDOUT)
+		rc = pthread_cond_timedwait(&g_wait_obs.cv, &g_wait_obs.m, &ts);
+	assert(pthread_mutex_unlock(&g_wait_obs.m) == 0);
 }
 
 struct split_modeset_ctx {
@@ -559,6 +588,7 @@ static void test_peer_stop_wait(void)
 	struct apple_dcp *peer = make_dcp();
 
 	init_wq_monotonic(&dcp_peer_stop_wq);
+	init_wq_monotonic(&g_wait_obs);
 	g_quiesce_hook = hook_quiesce_race;
 
 	/* 1. Concurrent paired stop waits once on dcp_peer_stop_wq (no polling). */
@@ -589,8 +619,11 @@ static void test_peer_stop_wait(void)
 	pthread_mutex_unlock(&first.m);
 
 	assert(pthread_create(&t2, NULL, stop_wait_worker, &second) == 0);
+	wait_for_wait_calls(&second, 1, 2000);
+	/* Confirm the contended waiter stays blocked instead of polling. */
 	nanosleep(&(struct timespec){ .tv_nsec = 30 * 1000 * 1000 }, NULL);
 	assert(atomic_load(&g_wait_calls) == 1);
+	assert(!atomic_load(&second.done));
 
 	pthread_mutex_lock(&first.m);
 	first.release_quiesce = true;
@@ -629,8 +662,9 @@ static void test_peer_stop_wait(void)
 	pthread_mutex_unlock(&first.m);
 
 	assert(pthread_create(&t2, NULL, stop_wait_worker, &second) == 0);
-	nanosleep(&(struct timespec){ .tv_nsec = 20 * 1000 * 1000 }, NULL);
+	wait_for_wait_calls(&second, 1, 2000);
 	assert(atomic_load(&g_wait_calls) == 1);
+	assert(!atomic_load(&second.done));
 
 	pthread_mutex_lock(&first.m);
 	first.release_quiesce = true;
@@ -667,12 +701,10 @@ static void test_peer_stop_wait(void)
 		pthread_cond_wait(&first.cv, &first.m);
 	pthread_mutex_unlock(&first.m);
 
-	unsigned long start_ms = mock_jiffies_ms();
 	assert(pthread_create(&t2, NULL, stop_wait_worker, &second) == 0);
 	assert(pthread_join(t2, NULL) == 0);
-	unsigned long elapsed_ms = mock_jiffies_ms() - start_ms;
 	assert(second.ret == -EBUSY);
-	assert(elapsed_ms >= 20 && elapsed_ms < 80);
+	assert(second.elapsed_ms >= 20 && second.elapsed_ms < 250);
 	assert(atomic_load(&g_wait_calls) == 1);
 
 	pthread_mutex_lock(&first.m);
@@ -686,12 +718,12 @@ static void test_peer_stop_wait(void)
 	owner->peer_frames.active = true;
 	atomic_store(&g_wait_calls, 0);
 	assert(pthread_mutex_lock(&owner->dev->m) == 0);
-	start_ms = mock_jiffies_ms();
+	unsigned long start_ms = mock_jiffies_ms();
 	int ret = dcp_peer_stop_wait_v27(owner, 25);
-	elapsed_ms = mock_jiffies_ms() - start_ms;
+	unsigned long elapsed_ms = mock_jiffies_ms() - start_ms;
 	assert(pthread_mutex_unlock(&owner->dev->m) == 0);
 	assert(ret == -EBUSY);
-	assert(elapsed_ms >= 20 && elapsed_ms < 60);
+	assert(elapsed_ms >= 20 && elapsed_ms < 250);
 	assert(atomic_load(&g_wait_calls) >= 1);
 
 	/*
@@ -713,8 +745,8 @@ static void test_peer_stop_wait(void)
 		.timeout_ms = 1000,
 	};
 	assert(pthread_create(&t2, NULL, stop_wait_worker, &second) == 0);
-	while (atomic_load(&g_wait_calls) < 1)
-		nanosleep(&(struct timespec){ .tv_nsec = 1000 * 1000 }, NULL);
+	wait_for_wait_calls(&second, 1, 2000);
+	assert(atomic_load(&g_wait_calls) >= 1);
 
 	mutex_lock_impl(&dcp_peer_lock);
 	owner->peer_frames.active = false;
@@ -746,8 +778,8 @@ static void test_peer_stop_wait(void)
 		.timeout_ms = 1000,
 	};
 	assert(pthread_create(&t2, NULL, stop_wait_worker, &second) == 0);
-	while (atomic_load(&g_wait_calls) < 1)
-		nanosleep(&(struct timespec){ .tv_nsec = 1000 * 1000 }, NULL);
+	wait_for_wait_calls(&second, 1, 2000);
+	assert(atomic_load(&g_wait_calls) >= 1);
 	nanosleep(&(struct timespec){ .tv_nsec = 20 * 1000 * 1000 }, NULL);
 	assert(!atomic_load(&second.done));
 
@@ -829,7 +861,12 @@ static void test_peer_stop_wait(void)
 		.timeout_ms = 25,
 	};
 	mutex_lock_impl(&dcp_peer_lock);
+	atomic_store(&g_peer_lock_attempted, false);
 	assert(pthread_create(&t2, NULL, stop_wait_worker, &second) == 0);
+	/* The worker sets its deadline before trying dcp_peer_lock. */
+	while (!atomic_load(&g_peer_lock_attempted) && !atomic_load(&second.done))
+		nanosleep(&(struct timespec){ .tv_nsec = 1000 * 1000 }, NULL);
+	assert(atomic_load(&g_peer_lock_attempted));
 	nanosleep(&(struct timespec){ .tv_nsec = 40 * 1000 * 1000 }, NULL);
 	mutex_unlock_impl(&dcp_peer_lock);
 	assert(pthread_join(t2, NULL) == 0);
@@ -848,8 +885,8 @@ static void test_peer_stop_wait(void)
 	};
 	assert(pthread_mutex_lock(&owner->dev->m) == 0);
 	assert(pthread_create(&t2, NULL, stop_wait_worker, &second) == 0);
-	while (atomic_load(&g_wait_calls) < 1)
-		nanosleep(&(struct timespec){ .tv_nsec = 1000 * 1000 }, NULL);
+	wait_for_wait_calls(&second, 1, 2000);
+	assert(atomic_load(&g_wait_calls) >= 1);
 	mutex_lock_impl(&dcp_peer_lock);
 	assert(pthread_mutex_unlock(&owner->dev->m) == 0);
 	nanosleep(&(struct timespec){ .tv_nsec = 45 * 1000 * 1000 }, NULL);

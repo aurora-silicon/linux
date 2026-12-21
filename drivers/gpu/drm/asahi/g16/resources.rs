@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 // Copyright (C) 2026 Eryk Wieliczko
 
-//! Lazy per-VM command backing. Allocation runs only in SUBMIT, before accepting a fence.
+//! Lazy per-VM command backing. Allocation runs only in SUBMIT, before accepting a fence, but for
+//! [`Cache::add_late_pb`] and [`Cache::grow_ext`].
 //! The completion path reads prepared references and never takes the construction mutex.
 //! Normal-NC maps are reclaimed only after all physical-slot leases have been displaced.
 
 use super::{
     command::Command,
     object::{Factory, FwObject, Objects},
-    pools::{PbEpoch, PoolSet},
+    pools::{idle_ext, PbEpoch, PoolSet},
     slots::{ComputeSlot, PassCmds, PassSlot, Placement, UnitCmds},
     vm::VmState,
     Shared,
@@ -223,7 +224,8 @@ impl ComputeCmds {
 const SPARE_EPOCHS: usize = 64;
 const _: () = assert!(SPARE_EPOCHS <= super::budget::LIMIT as usize);
 
-/// Per-VM shared compute UMA manager: submission counter, freelist and 32 MiB backing pool.
+/// Per-VM shared compute UMA manager: submission counter, freelist and backing pool of the
+/// chip's [`super::hw::Config::compute_seeds`] (32 MiB, 128 MiB on the T6031).
 ///
 /// All non-SCS compute units (`0..COMPUTE_UNITS`) of a VM use one manager in one hardware UMA
 /// slot (`COMPUTE_UMA_SLOT + uma_slot_idx`), matching macOS 26B123, so the firmware keeps the
@@ -278,16 +280,17 @@ impl SharedComputeUma {
         live: &Arc<super::vm::LiveToken>,
         uma_slot_idx: usize,
         pool_va_idx: usize,
+        seeds: u32,
     ) -> Result<Arc<Self>> {
         if uma_slot_idx >= super::hw::sizes::COMPUTE_UMA_SLOTS
-            || pool_va_idx >= super::hw::sizes::COMPUTE_UMA_WINDOWS
+            || pool_va_idx >= super::hw::sizes::compute_uma_windows(seeds)
         {
             return Err(EIO);
         }
-        let placement = Placement::Base;
+        let placement = Placement::shared_compute(seeds);
+        placement.check()?;
         let sh = super::object::Class::Shared;
         let va_idx = pool_va_idx as u64;
-        let state = placement.state(va_idx);
         let seeds = placement.seeds();
         let uma_slot = super::hw::engine::COMPUTE_UMA_SLOT + uma_slot_idx as u32;
         let records = factory.compute_uma_records(uma_slot_idx)?;
@@ -316,7 +319,7 @@ impl SharedComputeUma {
             &mut objects,
             0x4000,
             sh,
-            super::graph::Client::nc(state + super::hw::client::COMPUTE_LIST_OFF),
+            super::graph::Client::nc(placement.list(va_idx)),
             0,
             false,
         )?;
@@ -580,6 +583,7 @@ const PB_INITBM_OFF: usize = super::hw::sizes::PB_SLOTS * PB_MANAGER_STRIDE;
 const PB_CACHED_SIZE: usize = PB_INITBM_OFF + 0x100;
 const PB_PAGES_GPU_STRIDE: u64 = super::fw::buffer::PAGE_LIST_SIZE as u64 + super::hw::PAGE;
 const _: () = assert!(PB_MANAGER_STRIDE >= super::fw::buffer::pb_manager::SIZE);
+const _: () = assert!(super::hw::client::SCENE_LIST + super::fw::buffer::SCENE_LIST_SIZE as u64 <= super::hw::client::CT_META);
 const _: () = assert!(PB_MANAGER_STRIDE % 128 == 0);
 const _: () = assert!(PB_CACHED_SIZE <= super::hw::PAGE as usize);
 
@@ -749,12 +753,13 @@ impl PbRecordPool {
                     .next_pages_slot
                     .checked_mul(PB_PAGES_GPU_STRIDE)
                     .ok_or(ENOMEM)?;
-                let gva = super::hw::client::DYNAMIC
+                let dynamic = super::hw::client::dynamic(factory.wide_render_scs);
+                let gva = dynamic
                     .start
                     .checked_add(offset)
                     .ok_or(ENOMEM)?;
                 let end = gva.checked_add(PB_PAGES_GPU_STRIDE).ok_or(ENOMEM)?;
-                if end > super::hw::client::DYNAMIC.end {
+                if end > dynamic.end {
                     return Err(ENOMEM);
                 }
                 gva
@@ -1093,7 +1098,7 @@ impl ComputeArena {
         let cmds = factory.compute_cmds(hw_slot)?;
         let mut objects = factory.objects(vm);
         let unit = if shared_uma {
-            ComputeSlot::new_shared_in(&mut objects, local as u64, &cmds)?
+            ComputeSlot::new_shared_in(&mut objects, factory, local as u64, &cmds)?
         } else {
             ComputeSlot::new_in(
                 &mut objects,
@@ -1225,6 +1230,9 @@ pub(crate) const EXT_RENDER_TIERS: [(usize, usize); 4] = [
     (18, 32),
     (32, super::hw::sizes::RENDER_SLOTS),
 ];
+/// How many of [`EXT_RENDER_TIERS`] an idle VM keeps: without them, the frames it renders while a
+/// worker backs the rest again ([`Cache::grow_ext`]) barely overlap.
+const IDLE_RENDER_TIERS: usize = 1;
 const _: () = assert!(EXT_RENDER_TIERS[0].0 == BASE_RENDER_SLOTS);
 const _: () = assert!(EXT_RENDER_TIERS[0].1 == EXT_RENDER_TIERS[1].0);
 const _: () = assert!(EXT_RENDER_TIERS[1].1 == EXT_RENDER_TIERS[2].0);
@@ -1292,6 +1300,8 @@ pub(crate) struct PrepareHints<'a> {
     pub(crate) next_pb_slot: &'a AtomicU32,
     /// Live open VMs owning a `RenderArena`, used for multi-VM pass-slot headroom.
     pub(crate) active_render_vms: &'a Arc<AtomicU32>,
+    /// Pages of a new shared compute UMA pool ([`super::hw::Config::compute_seeds`]).
+    pub(crate) compute_seeds: u32,
 }
 
 /// Live-VM occupancy lease on one hardware compute UMA slot (`0..COMPUTE_UMA_SLOTS`).
@@ -1350,13 +1360,15 @@ fn pick_compute_uma_slot(
 }
 
 /// Selects `SCS_COMPUTE_UNITS` distinct hardware compute ledger indices for a VM's SCS compute
-/// set, skipping permanently quarantined units in `quarantined_mask`. Scans from `0` up so
-/// pipe-0-exclusive units (`0..PIPE1_COMPUTE_START`) are preferred before falling back to
-/// `PIPE1_COMPUTE_START..max_units`.
+/// set, skipping held or permanently quarantined compute units and compute UMA slots. Scans from
+/// `0` up so pipe-0-exclusive units (`0..PIPE1_COMPUTE_START`) are preferred before falling back
+/// to `PIPE1_COMPUTE_START..limit`.
 fn pick_scs_compute_slots(
-    quarantined_mask: u64,
+    quarantined_compute_mask: u64,
+    quarantined_compute_uma_mask: u32,
     max_units: usize,
 ) -> [usize; super::hw::sizes::SCS_COMPUTE_UNITS] {
+    let blocked = quarantined_compute_mask | u64::from(quarantined_compute_uma_mask);
     let limit = max_units
         .min(super::hw::sizes::COMPUTE_UNITS)
         .min(super::hw::sizes::COMPUTE_UMA_SLOTS)
@@ -1364,7 +1376,7 @@ fn pick_scs_compute_slots(
     let mut out = [0usize; super::hw::sizes::SCS_COMPUTE_UNITS];
     let mut found = 0usize;
     for k in 0..limit {
-        if (quarantined_mask & (1u64 << k)) == 0 {
+        if (blocked & (1u64 << k)) == 0 {
             out[found] = k;
             found += 1;
             if found == out.len() {
@@ -1682,6 +1694,7 @@ pub(crate) struct ScsPools {
 
 pub(crate) struct RenderInner {
     pub(crate) passes: KVec<PassSlot>,
+    pub(crate) ct: Option<Arc<super::object::FwObject>>,
     pub(crate) pools: PoolSet,
     /// Device-wide physical PB/UMA allocator slots `[home, alt]` bound to `pools.unit(0..2)`.
     pub(crate) base_pb_slots: [usize; BASE_PB_SLOTS],
@@ -1693,6 +1706,7 @@ pub(crate) struct RenderInner {
     pub(crate) tilemap_last: [AtomicU64; BASE_RENDER_SLOTS],
     pub(crate) tilemap_clean: [AtomicU64; BASE_RENDER_SLOTS],
     pub(crate) heap_dirty: [AtomicU64; BASE_RENDER_SLOTS],
+    pub(crate) ct_meta_dirty: [AtomicU64; BASE_RENDER_SLOTS],
     _objects: Objects,
     _bind: mmu::VmBind,
     _live: Arc<super::vm::LiveToken>,
@@ -1705,6 +1719,7 @@ pub(crate) struct PassDirty<'a> {
     pub(crate) tilemap_last: &'a AtomicU64,
     pub(crate) tilemap_clean: &'a AtomicU64,
     pub(crate) heap: &'a AtomicU64,
+    pub(crate) ct_meta: &'a AtomicU64,
 }
 impl RenderArena {
     fn new(
@@ -1718,13 +1733,29 @@ impl RenderArena {
         let mut passes = KVec::with_capacity(BASE_RENDER_SLOTS, GFP_KERNEL)?;
         for k in 0..BASE_RENDER_SLOTS {
             let cmds = factory.pass_cmds(k)?;
-            passes.push(PassSlot::new(&mut objects, k as u64, 1, &cmds)?, GFP_KERNEL)?;
+            passes.push(
+                PassSlot::new(&mut objects, k as u64, 1, &cmds, factory.cluster_meta_size)?,
+                GFP_KERNEL,
+            )?;
         }
+        let ct = if factory.cluster_meta_size > 0 {
+            Some(super::graph::alloc(
+                &mut objects,
+                super::hw::client::CT_SIZE as usize,
+                super::object::Class::Shared,
+                super::graph::Client::nc(super::hw::client::CT),
+                0,
+                false,
+            )?)
+        } else {
+            None
+        };
         let pools = PoolSet::new_with_slots_shrinkable(&mut objects, factory, vm, base_pb_slots)?;
         objects.finish_private()?;
         Ok(Arc::new(
             Self(crate::cleanup::Deferred::new(RenderInner {
                 passes,
+                ct,
                 pools,
                 base_pb_slots,
                 scs: SetOnce::new(),
@@ -1733,6 +1764,7 @@ impl RenderArena {
                 tilemap_last: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
                 tilemap_clean: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
                 heap_dirty: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
+                ct_meta_dirty: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
                 _objects: objects,
                 _bind: bind.clone(),
                 _live: live.clone(),
@@ -1745,6 +1777,9 @@ impl RenderArena {
     /// cannot grow (E2BIG). Called under the VM cache's construction mutex, before any job uses
     /// them.
     fn ensure_scs(&self, factory: &Factory, vm: &mmu::Vm, seeds: super::rt::ScsSeeds) -> Result {
+        if !factory.supports_render_scs {
+            return Err(EINVAL);
+        }
         if let Some(scs) = self.scs.as_ref() {
             return if scs.pools.seeds() >= seeds.needed {
                 Ok(())
@@ -1842,6 +1877,7 @@ pub(crate) struct RenderExtInner {
     pub(crate) tilemap_last: KVec<AtomicU64>,
     pub(crate) tilemap_clean: KVec<AtomicU64>,
     pub(crate) heap_dirty: KVec<AtomicU64>,
+    pub(crate) ct_meta_dirty: KVec<AtomicU64>,
     _objects: Objects,
     _bind: mmu::VmBind,
     _live: Arc<super::vm::LiveToken>,
@@ -1862,14 +1898,19 @@ impl RenderExtArena {
         let mut tilemap_last = KVec::with_capacity(count, GFP_KERNEL)?;
         let mut tilemap_clean = KVec::with_capacity(count, GFP_KERNEL)?;
         let mut heap_dirty = KVec::with_capacity(count, GFP_KERNEL)?;
+        let mut ct_meta_dirty = KVec::with_capacity(count, GFP_KERNEL)?;
         for k in slots.clone() {
             let cmds = factory.pass_cmds(k)?;
-            passes.push(PassSlot::new(&mut objects, k as u64, 1, &cmds)?, GFP_KERNEL)?;
+            passes.push(
+                PassSlot::new(&mut objects, k as u64, 1, &cmds, factory.cluster_meta_size)?,
+                GFP_KERNEL,
+            )?;
             tpc_dirty.push(AtomicU64::new(0), GFP_KERNEL)?;
             tilemap_dirty.push(AtomicU64::new(0), GFP_KERNEL)?;
             tilemap_last.push(AtomicU64::new(0), GFP_KERNEL)?;
             tilemap_clean.push(AtomicU64::new(0), GFP_KERNEL)?;
             heap_dirty.push(AtomicU64::new(0), GFP_KERNEL)?;
+            ct_meta_dirty.push(AtomicU64::new(0), GFP_KERNEL)?;
         }
         objects.finish_private()?;
         Ok(Arc::new(
@@ -1881,6 +1922,7 @@ impl RenderExtArena {
                 tilemap_last,
                 tilemap_clean,
                 heap_dirty,
+                ct_meta_dirty,
                 _objects: objects,
                 _bind: bind.clone(),
                 _live: live.clone(),
@@ -2015,6 +2057,7 @@ impl PassOwnerArena {
                     tilemap_last: arena.tilemap_last.get(k)?,
                     tilemap_clean: arena.tilemap_clean.get(k)?,
                     heap: arena.heap_dirty.get(k)?,
+                    ct_meta: arena.ct_meta_dirty.get(k)?,
                 },
             )),
             Self::Ext(arena) => {
@@ -2027,6 +2070,7 @@ impl PassOwnerArena {
                         tilemap_last: arena.tilemap_last.get(idx)?,
                         tilemap_clean: arena.tilemap_clean.get(idx)?,
                         heap: arena.heap_dirty.get(idx)?,
+                        ct_meta: arena.ct_meta_dirty.get(idx)?,
                     },
                 ))
             }
@@ -2052,6 +2096,17 @@ struct Ready {
     render_ext: [Option<Arc<RenderExtArena>>; EXT_RENDER_TIERS.len()],
     /// Demand-grown contiguous PB heap extension tiers (`PB_HEAP_EXT_TIERS`).
     pb_heap_ext: [Option<Arc<PbHeapExtArena>>; PB_HEAP_EXT_TIERS.len()],
+    /// How many of the tiers in `render_ext` and `pb_heap_ext` new renders may use. An idle VM
+    /// stops using all of them; those that can't be released yet stay here until they can or
+    /// until the VM needs them again.
+    render_tiers: usize,
+    heap_tiers: usize,
+    /// Hold the pass slots and the PB heap at the base ones for the first renders after an idle
+    /// time.
+    slot_hold: idle_ext::SlotHold,
+    heap_hold: idle_ext::HeapHold,
+    /// How a VM that gave tiers back gets them again ([`Cache::grow_ext`]).
+    grow: idle_ext::Grow,
     /// Single-VM render pass slot target (excluding multi-VM Tier 1 expansion), gating
     /// `PB_HEAP_EXT_TIERS` so concurrent light-render VMs do not allocate 256 MiB PB heaps.
     single_vm_render_slots: usize,
@@ -2066,6 +2121,26 @@ struct Ready {
     /// Last render submission and the back-to-back run it continues.
     last_render_ns: u64,
     render_burst: u32,
+}
+impl Ready {
+    fn base_heap_blocks(&self) -> u32 {
+        self.render.as_ref().map_or(0, |base| base.pools.heap_blocks())
+    }
+    /// The backed tiers of pass slots and of the PB heap.
+    fn backed_tiers(&self) -> [usize; 2] {
+        let base = self.base_heap_blocks();
+        let heap = self.pb_heap_ext.iter().zip(&PB_HEAP_EXT_TIERS);
+        [
+            self.render_ext.iter().take_while(|t| t.is_some()).count(),
+            heap.take_while(|(t, &(_, end))| t.is_some() || base >= end)
+                .count(),
+        ]
+    }
+}
+/// A tier of demand-grown render memory that [`Cache::grow_ext`] built.
+enum GrownTier {
+    Slots(Arc<RenderExtArena>),
+    Heap(Arc<PbHeapExtArena>),
 }
 impl Drop for Ready {
     fn drop(&mut self) {
@@ -2210,6 +2285,9 @@ pub(crate) struct Cache {
     /// [`LATE_PB_IDLE`], [`LATE_PB_ADDING`] (a recovery slot for an accepted render is being
     /// added off the device lock) or [`LATE_PB_FAILED`] (none could be added).
     late_pb: AtomicU8,
+    /// [`Self::grow_ext`] ended.
+    #[pin]
+    grow_ended: CondVar,
     /// Render passes across prepared jobs on this VM that have not yet retired and dropped.
     active_render_passes: AtomicU32,
     /// `Cache::prepare` render calls that have exited `ready` and not yet incremented
@@ -2259,6 +2337,7 @@ impl Cache {
             closed: AtomicBool::new(false),
             pb_ext <- new_spinlock!([const { None }; EXT_PB_SLOTS], "g16::pb_ext"),
             late_pb: AtomicU8::new(LATE_PB_IDLE),
+            grow_ended <- new_condvar!(),
             active_render_passes: AtomicU32::new(0),
             preparing_renders: AtomicU32::new(0),
             render_idle_since_ns: AtomicU64::new(0),
@@ -2375,7 +2454,8 @@ impl Cache {
     }
 
     /// Shrinks this VM's full (`8192`-page / 32 MiB) base render UMA pools to `2048` pages (8 MiB)
-    /// once it has been render-idle for `shrink_ms`, where firmware can't reach the descriptor.
+    /// once it has been render-idle for `shrink_ms`, where firmware can't reach the descriptor,
+    /// and releases its demand-grown render memory ([`Self::release_idle_ext`]).
     /// Returns the milliseconds left of that time if the VM is still counting it down. A pool
     /// that can't shrink yet is tried again `shrink_ms` after later GPU work (`run_poll()`).
     ///
@@ -2383,17 +2463,21 @@ impl Cache {
     #[inline(never)]
     pub(crate) fn shrink_idle_uma(
         &self,
-        vm: &VmState,
+        vm: &Arc<VmState>,
         shared: &Shared,
         now: u64,
         shrink_ms: u32,
     ) -> Option<u32> {
-        let ready = self.ready.lock();
+        let mut ready = self.ready.lock();
         if vm.status.get() != 0 || vm.vm.is_closed() || self.closed.load(Ordering::Acquire) {
             return None;
         }
-        let arena = ready.render.as_ref()?;
-        if !arena.uma_can_shrink() {
+        let arena = ready.render.clone()?;
+        let has_ext = ready.render_ext[IDLE_RENDER_TIERS..]
+            .iter()
+            .any(Option::is_some)
+            || ready.pb_heap_ext.iter().any(Option::is_some);
+        if !has_ext && !ready.grow.running() && !arena.uma_can_shrink() {
             return None;
         }
         let renders_unpublished = self.renders_unpublished();
@@ -2411,13 +2495,78 @@ impl Cache {
                 super::pools::uma_shrink::remaining_idle_ms(since, now, shrink_ms).max(50),
             );
         }
+        ready.grow.cancel();
         arena.shrink_uma(
             shared,
             &self.active_render_passes,
             &self.preparing_renders,
             renders_unpublished,
         );
+        if has_ext {
+            self.release_idle_ext(&mut ready, vm, shared, arena.pools.heap_blocks());
+        }
         None
+    }
+
+    /// Stops this idle VM's next renders from using its demand-grown pass slot tiers (beyond the
+    /// first [`IDLE_RENDER_TIERS`]) and PB heap,
+    /// and releases what the hardware is done with: pass slot tiers, highest first, once another
+    /// render displaced each of their slots, and the PB heap beyond `base_blocks` once
+    /// [`super::pools::Pools::release_idle_heap`] allows. What the VM needs again
+    /// [`Self::prepare`] takes back, or has allocated anew ([`Self::grow_ext`]).
+    ///
+    /// The caller holds `Cache::ready` and saw no render prepared, accepted or in flight, so none
+    /// can start before this returns.
+    #[inline(never)]
+    fn release_idle_ext(
+        &self,
+        ready: &mut Ready,
+        vm: &Arc<VmState>,
+        shared: &Shared,
+        base_blocks: u32,
+    ) {
+        let heap_grown = ready.pb_heap_ext.iter().any(Option::is_some);
+        let backed = ready.render_ext.each_ref().map(Option::is_some);
+        let Some((keep_tiers, heap_free)) = shared.with_unharmed_firmware(|fw| {
+            let mut keep = EXT_RENDER_TIERS.len();
+            while keep > IDLE_RENDER_TIERS {
+                let (start, end) = EXT_RENDER_TIERS[keep - 1];
+                if backed[keep - 1] && !fw.slots.release_idle_passes(vm.id, start..end) {
+                    break;
+                }
+                keep -= 1;
+            }
+            let heap_free = heap_grown && fw.pools.release_idle_heap(vm, base_blocks);
+            (keep, heap_free)
+        }) else {
+            return;
+        };
+        ready.render_tiers = ready.render_tiers.min(IDLE_RENDER_TIERS);
+        ready.heap_tiers = 0;
+        ready.single_vm_render_slots = 0;
+        ready.has_multipass_demand = false;
+        ready.render_burst = 0;
+        ready.grow.gave_back();
+        ready.slot_hold.start();
+        if heap_grown {
+            ready.heap_hold.start();
+        }
+        let mut released = 0;
+        for tier in ready.render_ext[keep_tiers..].iter_mut() {
+            if let Some(tier) = tier.take() {
+                released += render_ext_tier_bytes(tier.passes.len()).0;
+            }
+        }
+        if heap_free {
+            for tier in ready.pb_heap_ext.iter_mut() {
+                if let Some(tier) = tier.take() {
+                    released += pb_heap_ext_tier_bytes(tier.blocks).0;
+                }
+            }
+        }
+        super::pools::UMA_SHRINK
+            .ext_released
+            .fetch_add(released, Ordering::Relaxed);
     }
 
     /// Whether accepted renders still hold standby reservations, that is, are not yet
@@ -2538,6 +2687,130 @@ impl Cache {
         self.shared.wake_publish();
     }
 
+    /// Whether VM `vm` may be given more memory off its submits.
+    fn may_grow(&self, vm: &VmState) -> bool {
+        vm.status.get() == 0
+            && !vm.vm.is_closed()
+            && !self.closed.load(Ordering::Acquire)
+            && !self.shared.crashed.load(Ordering::Acquire)
+            && !self.shared.sleeping.load(Ordering::Acquire)
+    }
+
+    /// Whether `vm` may have a best-effort extension of `(mem_bytes, fw_va_bytes)`.
+    fn ext_admitted(&self, vm: &VmState, (mem_bytes, fw_va_bytes): (u64, u64)) -> bool {
+        optional_ext_admitted(
+            crate::memacct::LEDGER
+                .unreclaimable_headroom(vm.vm.memory_client().map(core::ops::Deref::deref)),
+            self.factory.fw_va_remaining(),
+            mem_bytes,
+            fw_va_bytes,
+        )
+    }
+
+    /// Starts [`Self::grow_ext`] for a VM that wants back what it released. `false` if that is
+    /// not possible now.
+    fn start_grow_ext(self: &Arc<Self>, vm: &Arc<VmState>) -> bool {
+        if !self.may_grow(vm) {
+            return false;
+        }
+        let (owner, vm) = (self.clone(), vm.clone());
+        self.shared
+            .grow_wq
+            .try_spawn(GFP_KERNEL, move || owner.grow_ext(&vm))
+            .is_ok()
+    }
+
+    /// Gives a VM that released demand-grown tiers while idle the ones it wants again. Runs in a
+    /// worker, one per VM, as building one takes several milliseconds: `ready` is not held
+    /// meanwhile, and the VM's renders use what it has. A tier no longer wanted once it is built
+    /// (the VM closed, failed or went idle again) is dropped, and unmapped before the VM goes.
+    fn grow_ext(&self, vm: &VmState) {
+        let mut added = false;
+        loop {
+            let (tier, base_blocks) = {
+                let mut ready = self.ready.lock();
+                let next = ready.grow.next(ready.backed_tiers());
+                let Some(next) = next.filter(|_| self.may_grow(vm)) else {
+                    ready.grow.stopped();
+                    break;
+                };
+                (next, ready.base_heap_blocks())
+            };
+            let built = self.build_ext(vm, tier, base_blocks);
+            let mut ready = self.ready.lock();
+            if !self.may_grow(vm) || ready.grow.next(ready.backed_tiers()) != Some(tier) {
+                drop(ready);
+                continue;
+            }
+            let bytes = match built {
+                Some(GrownTier::Slots(arena)) => {
+                    let bytes = render_ext_tier_bytes(arena.passes.len()).0;
+                    ready.render_ext[tier.1] = Some(arena);
+                    bytes
+                }
+                Some(GrownTier::Heap(arena)) => {
+                    let bytes = pb_heap_ext_tier_bytes(arena.blocks).0;
+                    ready.pb_heap_ext[tier.1] = Some(arena);
+                    bytes
+                }
+                None => {
+                    ready.grow.refused(super::engine::now_ns());
+                    continue;
+                }
+            };
+            drop(ready);
+            added = true;
+            super::pools::UMA_SHRINK
+                .ext_regrown
+                .fetch_add(bytes, Ordering::Relaxed);
+        }
+        self.grow_ended.notify_all();
+        if added {
+            // The VM may have rendered for the last time meanwhile.
+            self.shared
+                .arm_uma_shrink(super::pools::uma_shrink::IDLE_SHRINK_MS);
+        }
+    }
+
+    /// Allocates and maps `tier` of `vm`, a kind and an index ([`idle_ext::Grow::next`]), charged
+    /// to the VM's client as in its submits. `None` if it can't be had.
+    fn build_ext(&self, vm: &VmState, tier: (usize, usize), base_blocks: u32) -> Option<GrownTier> {
+        let build = || match tier {
+            (idle_ext::SLOTS, idx) => {
+                let (start, end) = EXT_RENDER_TIERS[idx];
+                if !self.ext_admitted(vm, render_ext_tier_bytes(end - start)) {
+                    return None;
+                }
+                let slots = start..end;
+                RenderExtArena::new(&self.factory, &self.bind, &vm.vm, &self.live, slots)
+                    .ok()
+                    .map(GrownTier::Slots)
+            }
+            (_, idx) => {
+                let (start, end) = PB_HEAP_EXT_TIERS[idx];
+                let start = start.max(base_blocks);
+                let blocks = end - start;
+                if !self.ext_admitted(vm, pb_heap_ext_tier_bytes(blocks)) {
+                    return None;
+                }
+                PbHeapExtArena::new(
+                    &self.factory,
+                    &self.bind,
+                    &vm.vm,
+                    &self.live,
+                    start,
+                    blocks,
+                )
+                .ok()
+                .map(GrownTier::Heap)
+            }
+        };
+        match vm.vm.memory_client() {
+            Some(client) => client.charging(build),
+            None => build(),
+        }
+    }
+
     pub(crate) fn prepare(
         self: &Arc<Self>,
         vm: &Arc<VmState>,
@@ -2579,6 +2852,16 @@ impl Cache {
             // Never held by publication, completion, recovery or standby waits, so close() and
             // SUBMITs never block. A held render waits for it (add_late_pb): no GPU wait under it.
             let mut ready = self.ready.lock();
+            // After a hang the VM may need the tier being built to render at all: end that, and
+            // build the tier here.
+            while render
+                && ready.grow.running()
+                && quarantine_required_render_slots(hints.quarantined_render_mask)
+                    > BASE_RENDER_SLOTS
+            {
+                ready.grow.cancel();
+                self.grow_ended.wait(&mut ready);
+            }
             if vm.status.get() != 0 || vm.vm.is_closed() || self.closed.load(Ordering::Acquire) {
                 return Err(EIO);
             }
@@ -2588,7 +2871,7 @@ impl Cache {
                 });
                 if needs_uma {
                     let pool_va_idx = ready.compute_uma_va_idx;
-                    if pool_va_idx >= super::hw::sizes::COMPUTE_UMA_WINDOWS {
+                    if pool_va_idx >= super::hw::sizes::compute_uma_windows(hints.compute_seeds) {
                         return Err(EIO);
                     }
                     let start =
@@ -2605,6 +2888,7 @@ impl Cache {
                         &self.live,
                         slot_idx,
                         pool_va_idx,
+                        hints.compute_seeds,
                     )?;
                     let occ = ComputeUmaOccupancy::acquire(hints.compute_uma_slot_users, slot_idx);
                     ready.compute_uma_va_idx = pool_va_idx + 1;
@@ -2628,6 +2912,7 @@ impl Cache {
                     None => {
                         let hw_slots = pick_scs_compute_slots(
                             hints.quarantined_compute_mask,
+                            hints.quarantined_compute_uma_mask,
                             super::params::compute_units(),
                         );
                         ready.compute_scs = Some(ComputeUnitSet::new_scs(
@@ -2705,12 +2990,20 @@ impl Cache {
                 {
                     ready.has_multipass_demand = true;
                 }
+                let idle = super::pools::uma_shrink::idle_long(
+                    self.render_idle_since_ns.load(Ordering::Acquire),
+                    super::engine::now_ns(),
+                    super::pools::uma_shrink::IDLE_SHRINK_MS,
+                );
+                ready.slot_hold.note_renders(render_count, idle);
+                ready.heap_hold.note_renders(render_count, idle);
                 let quarantine_min_slots =
                     quarantine_required_render_slots(hints.quarantined_render_mask);
                 let current_slots = BASE_RENDER_SLOTS
                     + ready
                         .render_ext
                         .iter()
+                        .take(ready.render_tiers)
                         .take_while(|tier| tier.is_some())
                         .flatten()
                         .map(|tier| tier.passes.len())
@@ -2735,19 +3028,19 @@ impl Cache {
                         if start >= target {
                             break;
                         }
+                        let required_for_quarantine = start < quarantine_min_slots;
+                        if state.slot_hold.active() && !required_for_quarantine {
+                            break;
+                        }
                         if state.render_ext[idx].is_none() {
-                            let required_for_quarantine = start < quarantine_min_slots;
-                            let (mem_bytes, fw_va_bytes) = render_ext_tier_bytes(end - start);
-                            let admitted = required_for_quarantine
-                                || optional_ext_admitted(
-                                    crate::memacct::LEDGER.unreclaimable_headroom(
-                                        vm.vm.memory_client().map(core::ops::Deref::deref),
-                                    ),
-                                    self.factory.fw_va_remaining(),
-                                    mem_bytes,
-                                    fw_va_bytes,
-                                );
-                            if !admitted {
+                            if state.grow.background() && !required_for_quarantine {
+                                let tiers = EXT_RENDER_TIERS.iter().filter(|t| t.0 < target);
+                                state.grow.want(idle_ext::SLOTS, tiers.count());
+                                break;
+                            }
+                            if !required_for_quarantine
+                                && !self.ext_admitted(vm, render_ext_tier_bytes(end - start))
+                            {
                                 break;
                             }
                             // Best effort: stop on allocation failure, keeping lower tiers.
@@ -2763,6 +3056,7 @@ impl Cache {
                                 break;
                             }
                         }
+                        state.render_tiers = state.render_tiers.max(idx + 1);
                     }
                 }
                 if let Some(base) = ready.render.as_ref() {
@@ -2772,6 +3066,7 @@ impl Cache {
                     for (idx, &(start, end)) in PB_HEAP_EXT_TIERS.iter().enumerate() {
                         if !pb_heap_ext_eligible(single_slots, idx, active_vms, has_multipass)
                             || ready.render_ext[idx].is_none()
+                            || ready.heap_hold.active()
                         {
                             break;
                         }
@@ -2779,17 +3074,13 @@ impl Cache {
                             continue;
                         }
                         if ready.pb_heap_ext[idx].is_none() {
+                            if ready.grow.background() {
+                                ready.grow.want(idle_ext::HEAP, idx + 1);
+                                break;
+                            }
                             let chunk_start = start.max(base_blocks);
                             let chunk_blocks = end - chunk_start;
-                            let (mem_bytes, fw_va_bytes) = pb_heap_ext_tier_bytes(chunk_blocks);
-                            if !optional_ext_admitted(
-                                crate::memacct::LEDGER.unreclaimable_headroom(
-                                    vm.vm.memory_client().map(core::ops::Deref::deref),
-                                ),
-                                self.factory.fw_va_remaining(),
-                                mem_bytes,
-                                fw_va_bytes,
-                            ) {
+                            if !self.ext_admitted(vm, pb_heap_ext_tier_bytes(chunk_blocks)) {
                                 break;
                             }
                             // Best effort: stop on failure so the backed PB VA stays contiguous.
@@ -2806,7 +3097,13 @@ impl Cache {
                                 break;
                             }
                         }
+                        ready.heap_tiers = ready.heap_tiers.max(idx + 1);
                     }
+                }
+                let backed = ready.backed_tiers();
+                if ready.grow.start(backed, super::engine::now_ns()) && !self.start_grow_ext(vm) {
+                    ready.grow.refused(super::engine::now_ns());
+                    ready.grow.stopped();
                 }
                 // Not only for heavy renders: once published the pool can't grow, and this job may
                 // be the last chance before that. SCS renders use their own allocators.
@@ -2818,12 +3115,20 @@ impl Cache {
                 _render_prep = Some(RenderPrepGuard::enter(self));
             }
             let render_ext = if render {
-                core::array::from_fn(|idx| ready.render_ext[idx].clone())
+                core::array::from_fn(|idx| {
+                    ready.render_ext[idx]
+                        .clone()
+                        .filter(|_| idx < ready.render_tiers)
+                })
             } else {
                 [const { None }; EXT_RENDER_TIERS.len()]
             };
             let pb_heap_ext = if render {
-                core::array::from_fn(|idx| ready.pb_heap_ext[idx].clone())
+                core::array::from_fn(|idx| {
+                    ready.pb_heap_ext[idx]
+                        .clone()
+                        .filter(|_| idx < ready.heap_tiers)
+                })
             } else {
                 [const { None }; PB_HEAP_EXT_TIERS.len()]
             };
@@ -3319,6 +3624,7 @@ impl Prepared {
                 tilemap_last: &base.tilemap_last[k],
                 tilemap_clean: &base.tilemap_clean[k],
                 heap: &base.heap_dirty[k],
+                ct_meta: &base.ct_meta_dirty[k],
             })
         } else {
             let (tier, idx) = self.render_ext_for(k).ok_or(EINVAL)?;
@@ -3328,15 +3634,28 @@ impl Prepared {
                 tilemap_last: &tier.tilemap_last[idx],
                 tilemap_clean: &tier.tilemap_clean[idx],
                 heap: &tier.heap_dirty[idx],
+                ct_meta: &tier.ct_meta_dirty[idx],
             })
         }
     }
+    /// The VM's shared 64-segment clustered tilemap buffer, if vertex clustering is supported.
+    pub(crate) fn render_ct(&self) -> Option<&super::object::FwObject> {
+        self.render.as_ref()?.ct.as_deref()
+    }
     /// Updates dirty high-water marks and last-used spans for pass slot `k` (base or extension).
-    pub(crate) fn set_pass_dirty(&self, k: usize, tpc: u64, tilemap: u64, heap: u64) -> Result {
+    pub(crate) fn set_pass_dirty(
+        &self,
+        k: usize,
+        tpc: u64,
+        tilemap: u64,
+        heap: u64,
+        ct_meta: u64,
+    ) -> Result {
         let pass = self.render_pass(k)?;
         if tpc > pass.tpc.size as u64
             || tilemap > pass.tilemap.size as u64
             || heap > pass.heap.size as u64
+            || (ct_meta != 0 && pass.ct_meta.as_deref().is_none_or(|m| ct_meta > m.size as u64))
         {
             return Err(E2BIG);
         }
@@ -3346,6 +3665,7 @@ impl Prepared {
         dirty.tilemap_last.store(tilemap, Ordering::Relaxed);
         dirty.tilemap_clean.store(0, Ordering::Relaxed);
         dirty.heap.fetch_max(heap, Ordering::Relaxed);
+        dirty.ct_meta.fetch_max(ct_meta, Ordering::Relaxed);
         Ok(())
     }
     /// The arena owning render pass slot `k`.

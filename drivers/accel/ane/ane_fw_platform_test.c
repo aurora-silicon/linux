@@ -62,6 +62,35 @@ static void ane_preload_physical_order_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ane_fw_preload_ranges_valid(&platform, phys, size, dva));
 }
 
+static void ane_preload_layout_matches_test(struct kunit *test)
+{
+	static const struct ane_fw_platform alt = {
+		.preload_dva = { SZ_1M, SZ_1M + SZ_32K },
+		.preload_size = { SZ_32K, SZ_64K },
+	};
+	static const struct ane_fw_platform primary = {
+		.preload_dva = { SZ_2M, SZ_2M + SZ_16K },
+		.preload_size = { SZ_16K, SZ_32K },
+		.next_build = &alt,
+	};
+	u64 phys[] = { SZ_4M, SZ_8M };
+	u64 unmatched_size[] = { SZ_16K, SZ_64K };
+
+	KUNIT_EXPECT_TRUE(test, ane_fw_preload_layout_matches(&primary, phys,
+							      primary.preload_size,
+							      primary.preload_dva));
+	KUNIT_EXPECT_TRUE(test, ane_fw_preload_layout_matches(&primary, phys,
+							      alt.preload_size,
+							      alt.preload_dva));
+	/* A stub layout not listed in the platform chain must not match. */
+	KUNIT_EXPECT_FALSE(test, ane_fw_preload_layout_matches(&primary, phys,
+							       unmatched_size,
+							       alt.preload_dva));
+	KUNIT_EXPECT_FALSE(test, ane_fw_preload_layout_matches(NULL, phys,
+							       primary.preload_size,
+							       primary.preload_dva));
+}
+
 /*
  * H16 and H17 devices (any firmware platform) take the backend's sleep path,
  * never the rtclient one; only the H13/H14 rtclient (no platform) does.
@@ -150,8 +179,45 @@ static void ane_t6030_platform_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, p->peer_doorbell_value, 0x1U);
 	KUNIT_EXPECT_EQ(test, p->peer_spill_dsid, 0xeU);
 	KUNIT_EXPECT_TRUE(test, p->sleep_cold);
+	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 2U);
+	KUNIT_EXPECT_PTR_EQ(test, p->h16_profiles[0].preload, &ane_h16_preload_26b123_t6030);
+	KUNIT_EXPECT_STREQ(test, p->h16_profiles[1].identity, "H15 T6030 27.2 26B123 J516s");
+	KUNIT_EXPECT_TRUE(test, p->require_cold_boot);
+	KUNIT_EXPECT_TRUE(test, ane_fw_preload_ranges_valid(p, phys,
+							    p->preload_size,
+							    p->preload_dva));
+	KUNIT_EXPECT_EQ(test, ane_fw_platform_preflight(pdev, p), -ENODEV);
+	platform_device_put(pdev);
+}
+
+/* M3 Max (T6031) H15: six windows, 0x500 PMGR words, five DAPF records, cold sleep. */
+static void ane_t6031_platform_test(struct kunit *test)
+{
+	const struct ane_fw_platform *p = &ane_t6031_platform;
+	struct platform_device *pdev = platform_device_alloc("ane-t6031", -1);
+	u64 phys[] = { 0x100000000, 0x200000000 };
+
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_EXPECT_EQ(test, p->soc, 0x6031U);
+	KUNIT_EXPECT_EQ(test, p->chip_family, 15U);
+	KUNIT_EXPECT_EQ(test, p->ane_type, 0xe0U);
+	KUNIT_EXPECT_EQ(test, p->hwx_subtype, 6U);
+	KUNIT_EXPECT_EQ(test, p->reg_count, 6U);
+	KUNIT_EXPECT_EQ(test, p->reg_sizes[1], 0x10000U);
+	KUNIT_EXPECT_STREQ(test, p->reg_names[4], "aux-3");
+	KUNIT_EXPECT_STREQ(test, p->reg_names[5], "aux-4");
+	KUNIT_EXPECT_NULL(test, p->pwgate_window);
+	KUNIT_EXPECT_FALSE(test, p->has_xl);
+	KUNIT_EXPECT_EQ(test, p->dapf_dart, 0U);
+	KUNIT_EXPECT_EQ(test, p->dapf_offset, 0x4000U);
+	KUNIT_EXPECT_EQ(test, p->dapf_count, 5);
+	KUNIT_EXPECT_EQ(test, p->power_count, 5U);
+	KUNIT_EXPECT_EQ(test, p->power_words[0], 0x520U);
+	KUNIT_EXPECT_EQ(test, p->power_words[1], 0x5a8U);
+	KUNIT_EXPECT_EQ(test, p->power_words[4], 0x5c0U);
+	KUNIT_EXPECT_TRUE(test, p->sleep_cold);
 	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 1U);
-	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity, "H15 T6030 27.2 26B123 J516s");
+	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity, "H15 T6031 27.2 26B123");
 	KUNIT_EXPECT_TRUE(test, p->require_cold_boot);
 	KUNIT_EXPECT_TRUE(test, ane_fw_preload_ranges_valid(p, phys,
 							    p->preload_size,
@@ -207,8 +273,9 @@ static void ane_t8112_platform_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ane_fw_preload_ranges_valid(p, phys,
 							     ane_t8122_platform.preload_size,
 							     ane_t8122_platform.preload_dva));
-	KUNIT_EXPECT_FALSE(test, ane_fw_preload_handoff(NULL));
-	KUNIT_EXPECT_FALSE(test, ane_fw_preload_handoff(pdev->dev.of_node));
+	KUNIT_EXPECT_FALSE(test, ane_fw_preload_handoff(NULL, p));
+	KUNIT_EXPECT_FALSE(test, ane_fw_preload_handoff(pdev->dev.of_node, p));
+	KUNIT_EXPECT_FALSE(test, ane_fw_preload_handoff(pdev->dev.of_node, NULL));
 	KUNIT_EXPECT_EQ(test, ane_fw_platform_preflight(pdev, p), -EINVAL);
 	platform_device_put(pdev);
 }
@@ -274,12 +341,19 @@ static void ane_t8132_builds_test(struct kunit *test)
 static void ane_t6050_builds_test(struct kunit *test)
 {
 	const struct ane_fw_platform *b27_0 = &ane_t6050_platform, *b27_2 = b27_0->next_build;
-	const struct ane_fw_platform *builds[] = { b27_0, b27_2 };
+	const struct ane_fw_platform *b27_3;
+	const struct ane_fw_platform *builds[3];
 	u64 phys[] = { 0x100000000, 0x200000000 };
 	unsigned int i, j;
 
 	KUNIT_ASSERT_NOT_NULL(test, b27_2);
-	KUNIT_EXPECT_NULL(test, b27_2->next_build);
+	b27_3 = b27_2->next_build;
+	KUNIT_ASSERT_NOT_NULL(test, b27_3);
+	KUNIT_EXPECT_NULL(test, b27_3->next_build);
+	KUNIT_EXPECT_NOT_NULL(test, b27_3->text_pin);
+	builds[0] = b27_0;
+	builds[1] = b27_2;
+	builds[2] = b27_3;
 	KUNIT_EXPECT_NOT_NULL(test, b27_0->text_pin);
 	/* 26B8125 (the K boards) shares 26B123's layout, with its own code pin */
 	KUNIT_ASSERT_NOT_NULL(test, b27_2->text_code_pin_alt);
@@ -290,18 +364,65 @@ static void ane_t6050_builds_test(struct kunit *test)
 
 		KUNIT_EXPECT_EQ(test, b->soc, 0x6050U);
 		KUNIT_EXPECT_EQ(test, b->irq_role, ANE_FW_IRQ_CHANNELS);
-		KUNIT_EXPECT_NOT_NULL(test, b->text_code_pin);
+		KUNIT_EXPECT_TRUE(test, b->text_pin || b->text_code_pin);
 		KUNIT_EXPECT_NOT_NULL(test, b->build_name);
-		KUNIT_EXPECT_LT(test, (u64)b->text_env[0].offset + b->text_env[0].size,
-				(u64)b->text_env[1].offset + 1);
-		KUNIT_EXPECT_LE(test, (u64)b->text_env[1].offset + b->text_env[1].size,
-				b->preload_size[0]);
+		if (b->text_code_pin) {
+			KUNIT_EXPECT_LT(test, (u64)b->text_env[0].offset + b->text_env[0].size,
+					(u64)b->text_env[1].offset + 1);
+			KUNIT_EXPECT_LE(test, (u64)b->text_env[1].offset + b->text_env[1].size,
+					b->preload_size[0]);
+		}
 		for (j = 0; j < ARRAY_SIZE(builds); j++)
 			KUNIT_EXPECT_EQ(test, ane_fw_preload_ranges_valid(builds[j], phys,
 									  b->preload_size,
 									  b->preload_dva),
 					i == j);
 	}
+}
+
+/*
+ * T8140: the 26.6.2 and 27.2 builds each admit their own preload layout and
+ * not the other's and share the engine description; 26.6.2 keeps its loaded
+ * TEXT pin, 27.2 has a code pin over two ordered TEXT sections.
+ */
+static void ane_t8140_builds_test(struct kunit *test)
+{
+	const struct ane_fw_platform *b26 = &ane_h17_platform, *b27 = b26->next_build;
+	const struct ane_fw_platform *builds[] = { b26, b27 };
+	u64 phys[] = { 0x100000000, 0x200000000 };
+	unsigned int i, j;
+
+	KUNIT_ASSERT_NOT_NULL(test, b27);
+	KUNIT_EXPECT_NULL(test, b27->next_build);
+	KUNIT_EXPECT_NOT_NULL(test, b26->text_pin);
+	KUNIT_EXPECT_NULL(test, b26->text_code_pin);
+	KUNIT_EXPECT_NULL(test, b27->text_pin);
+	KUNIT_ASSERT_NOT_NULL(test, b27->text_code_pin);
+	KUNIT_EXPECT_EQ(test, b27->preload_size[0], 0xbc000ULL);
+	KUNIT_EXPECT_EQ(test, b27->preload_size[1], 0x2b0000ULL);
+	KUNIT_EXPECT_EQ(test, b27->preload_dva[1], 0x100000bc000ULL);
+	KUNIT_EXPECT_LE(test, (u64)b27->text_env[0].offset + b27->text_env[0].size,
+			(u64)b27->text_env[1].offset);
+	KUNIT_EXPECT_LE(test, (u64)b27->text_env[1].offset + b27->text_env[1].size,
+			b27->preload_size[0]);
+	for (i = 0; i < ARRAY_SIZE(builds); i++) {
+		const struct ane_fw_platform *b = builds[i];
+
+		KUNIT_EXPECT_EQ(test, b->soc, 0x8140U);
+		KUNIT_EXPECT_EQ(test, b->ane_type, 0x200U);
+		KUNIT_EXPECT_EQ(test, b->owner, ANE_FW_OWNER_EXCLAVE);
+		KUNIT_EXPECT_EQ(test, b->irq_role, ANE_FW_IRQ_CHANNELS);
+		KUNIT_EXPECT_EQ(test, b->dart_revision, 0x203);
+		KUNIT_EXPECT_EQ(test, b->bridge_op_count, 0U);
+		KUNIT_EXPECT_NOT_NULL(test, b->build_name);
+		for (j = 0; j < ARRAY_SIZE(builds); j++)
+			KUNIT_EXPECT_EQ(test, ane_fw_preload_ranges_valid(builds[j], phys,
+									  b->preload_size,
+									  b->preload_dva),
+					i == j);
+	}
+	/* Without a hand-off in DT the SoC's own data stays selected. */
+	KUNIT_EXPECT_PTR_EQ(test, ane_fw_platform_build(NULL, b26), b26);
 }
 
 /*
@@ -400,6 +521,12 @@ static void ane_t8152_platform_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, p->next_build->next_build);
 	KUNIT_EXPECT_NOT_NULL(test, p->next_build->text_code_pin);
 	KUNIT_EXPECT_NULL(test, p->next_build->text_pin);
+	/* 26B7124 (J804, J833ct) shares 26B123's layout, with its own code pin */
+	KUNIT_ASSERT_NOT_NULL(test, p->next_build->text_code_pin_alt);
+	KUNIT_EXPECT_NE(test, memcmp(p->next_build->text_code_pin,
+				     p->next_build->text_code_pin_alt,
+				     SHA256_DIGEST_SIZE), 0);
+	KUNIT_EXPECT_NULL(test, p->text_code_pin_alt);
 	KUNIT_EXPECT_LT(test, (u64)p->next_build->text_env[0].offset +
 			p->next_build->text_env[0].size,
 			(u64)p->next_build->text_env[1].offset + 1);
@@ -419,10 +546,12 @@ static struct kunit_case ane_fw_platform_cases[] = {
 #if IS_BUILTIN(CONFIG_DRM_ACCEL_ANE) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_FW_KUNIT_TEST)
 	KUNIT_CASE(ane_t8122_platform_test),
 	KUNIT_CASE(ane_t6030_platform_test),
+	KUNIT_CASE(ane_t6031_platform_test),
 	KUNIT_CASE(ane_t8112_platform_test),
 	KUNIT_CASE(ane_t8132_platform_test),
 	KUNIT_CASE(ane_t8132_builds_test),
 	KUNIT_CASE(ane_t6050_builds_test),
+	KUNIT_CASE(ane_t8140_builds_test),
 	KUNIT_CASE(ane_t8142_bridge_ops_test),
 	KUNIT_CASE(ane_t8152_platform_test),
 #endif
@@ -430,6 +559,7 @@ static struct kunit_case ane_fw_platform_cases[] = {
 	KUNIT_CASE(ane_platform_sleep_path_test),
 	KUNIT_CASE(ane_preload_ranges_test),
 	KUNIT_CASE(ane_preload_physical_order_test),
+	KUNIT_CASE(ane_preload_layout_matches_test),
 	{}
 };
 

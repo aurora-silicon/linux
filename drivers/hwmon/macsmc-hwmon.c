@@ -27,6 +27,7 @@
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/hwmon.h>
+#include <linux/jiffies.h>
 #include <linux/math64.h>
 #include <linux/mfd/macsmc.h>
 #include <linux/module.h>
@@ -36,6 +37,7 @@
 #include <linux/pm.h>
 #include <linux/seq_file.h>
 #include <linux/soc/apple/cpufreq-thermal.h>
+#include <linux/soc/apple/pmp-telemetry.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/thermal.h>
@@ -94,9 +96,22 @@ struct macsmc_hwmon_sensor {
 	bool die_warned;
 	/* Watched while a fan is in manual mode (apple,fan-guard-keys). */
 	bool guard;
+	/* Latched once this guard sensor has produced a valid in-range reading. */
+	bool guard_seen;
+	/* One-shot log guard while a never-valid guard sensor is skipped. */
+	bool guard_warned;
 	/* Readings below no_data_below are powered-down placeholders, not temperatures. */
 	bool has_no_data_below;
 	s32 no_data_below;
+};
+
+/* The binding limits apple,soc-die-keys to 32 entries. */
+#define MACSMC_MAX_DIE_KEYS	32
+
+struct macsmc_hwmon_die_group {
+	char label[MAX_LABEL_LENGTH];
+	unsigned int count;
+	struct macsmc_hwmon_sensor *members[MACSMC_MAX_DIE_KEYS];
 };
 
 struct macsmc_hwmon_fan {
@@ -107,15 +122,25 @@ struct macsmc_hwmon_fan {
 	struct macsmc_hwmon_sensor mode;
 	char label[MAX_LABEL_LENGTH];
 	u32 attrs;
+	/* Keep ownership until AUTO or a verified global release succeeds. */
 	bool manual;
+	/* The request ended, but the hardware mode is uncertain. */
+	bool release_pending;
 	/* The device tree allows a manual speed from userspace. */
 	bool manual_control;
 	/* Manual for a kernel thermal policy (macsmc_hwmon_fans_request()). */
 	bool kernel;
+	/* Both GPU request APIs address the same policy, with different masks. */
+	unsigned int gpu_permille;
+	/* SMC target/speed floor captured before taking manual control. */
+	long smc_floor;
 	/* A userspace target lapses here unless it is written again. */
 	unsigned long lease_until;
 	/* Held at its maximum by the fan guard until it is cool again. */
 	bool guard_held;
+	/* Direct manual request has not shown manual mode yet; watch looks until then. */
+	bool late;
+	unsigned long late_until;
 };
 
 struct macsmc_hwmon_sensors {
@@ -127,15 +152,22 @@ struct macsmc_hwmon_sensors {
 /* Fan mode key values */
 #define MACSMC_FAN_MODE_AUTO	0
 #define MACSMC_FAN_MODE_MANUAL	1
-/* The firmware's own fan policy; it refuses a manual mode request. */
+/* The firmware's own fan policy; with an unlock key it refuses manual mode. */
 #define MACSMC_FAN_MODE_SYSTEM	3
 
 /* How long the firmware gets to leave or re-enter its system mode */
 #define MACSMC_FAN_MODE_TIMEOUT_MS	10000
+/* How long an individual fan gets to leave manual mode after AUTO */
+#define MACSMC_FAN_AUTO_SETTLE_MS	3000
+/* How long it gets to leave system mode after a manual request without an unlock */
+#define MACSMC_FAN_MANUAL_SETTLE_MS	3000
+/* How long the watch looks for such a request that took effect after that */
+#define MACSMC_FAN_LATE_MS		60000
 #define MACSMC_FAN_MODE_POLL_MS		100
 
 #define MACSMC_DIE_MIN_MC		-40000
 #define MACSMC_DIE_MAX_MC		150000
+#define MACSMC_DIE_CACHE_MS		200
 
 struct macsmc_hwmon_fans {
 	struct hwmon_channel_info channel_info;
@@ -148,8 +180,9 @@ struct macsmc_hwmon_fans {
 	 * OS only while this key is 1. Zero if the SMC has no such key.
 	 */
 	smc_key unlock_key;
+	bool unlock_readable;
 	bool unlocked;
-	/* Fans in manual mode */
+	/* Owned fans, including pending releases. */
 	u32 manual;
 	/* Suspended, shut down or going away: every fan stays with the SMC. */
 	bool stopped;
@@ -162,7 +195,12 @@ struct macsmc_hwmon_fans {
 	u32 guard_hyst;
 	/* The guard tripped: the fans it may set run at their maximum until it is cool. */
 	bool guard_hot;
-	/* Ends userspace targets that lapse or that outlast a safe temperature. */
+	/* Thermal demand is independent of GPU activity and userspace leases. */
+	unsigned long cooling_state;
+	/* Filtered temperature for active fan cooling (smooths brief rise spikes). */
+	bool temp_valid;
+	int temp_mc;
+	/* Apply thermal requests, enforce the guard and expire leases. */
 	struct delayed_work watch;
 };
 
@@ -174,14 +212,21 @@ struct macsmc_hwmon {
 	/* Chip + sensor types + NULL */
 	const struct hwmon_channel_info *channel_infos[1 + NUM_SENSOR_TYPES + 1];
 	struct macsmc_hwmon_sensors temp;
+	/* Reporting channels follow all physical temperature channels. */
+	struct macsmc_hwmon_die_group *groups;
+	unsigned int group_count;
 	struct macsmc_hwmon_sensors volt;
 	struct macsmc_hwmon_sensors curr;
 	struct macsmc_hwmon_sensors power;
 	struct macsmc_hwmon_fans fan;
 	struct macsmc_hwmon_sensor pressure;
 	bool register_thermal_zones;
-	/* Serialises SoC die sampling and per-sensor die_seen/die_warned state. */
+	/* Serialises SoC die sampling, its TTL cache, and die_seen/die_warned state. */
 	struct mutex die_lock;
+	/* Cached hottest SoC die temperature (mC) and timestamp (MACSMC_DIE_CACHE_MS). */
+	int die_cache_temp;
+	unsigned long die_cache_jiffies;
+	bool die_cache_valid;
 	/* SoC die temperature keys listed, and the ones present. */
 	u32 die_listed;
 	u32 die_count;
@@ -192,6 +237,14 @@ struct macsmc_hwmon {
 	int die_passive_mc;
 	int die_hot_mc;
 	bool die_limits_valid;
+	/*
+	 * The device tree die zone's latest reading, and the reading its
+	 * previous trend was taken from (die_lock).
+	 */
+	int die_sample;
+	bool die_sample_valid;
+	int die_trend_ref;
+	bool die_trend_ref_valid;
 	/* CPU clusters (policy->cpu) whose higher states these zones own */
 	struct delayed_work cpu_owner_work;
 	cpumask_t cpu_owned;
@@ -247,7 +300,12 @@ static int macsmc_hwmon_read_label(struct device *dev,
 
 	switch (type) {
 	case hwmon_temp:
-		*str = hwmon->temp.sensors[channel].label;
+		if (channel >= hwmon->temp.count + hwmon->group_count)
+			return -EOPNOTSUPP;
+		if (channel >= hwmon->temp.count)
+			*str = hwmon->groups[channel - hwmon->temp.count].label;
+		else
+			*str = hwmon->temp.sensors[channel].label;
 		break;
 	case hwmon_in:
 		*str = hwmon->volt.sensors[channel].label;
@@ -454,19 +512,44 @@ static int macsmc_hwmon_read_fan(struct macsmc_hwmon *hwmon, u32 attr, int chan,
 static int macsmc_hwmon_fan_read_mode(struct macsmc_hwmon *hwmon,
 				      struct macsmc_hwmon_fan *fan, u8 *mode)
 {
-	return apple_smc_read_u8(hwmon->smc, fan->mode.macsmc_key, mode);
+	int ret = apple_smc_read_u8(hwmon->smc, fan->mode.macsmc_key, mode);
+
+	if (!ret && *mode == MACSMC_FAN_MODE_MANUAL)
+		fan->late = false;
+	return ret;
 }
 
-/*
- * Hand the fans back to the firmware once no fan is manual: clear the unlock
- * key and wait for every fan to return to system mode. Called with the fan
- * lock held.
- */
+static void macsmc_hwmon_fan_released(struct macsmc_hwmon *hwmon,
+				      struct macsmc_hwmon_fan *fan)
+{
+	fan->manual = false;
+	fan->release_pending = false;
+	fan->kernel = false;
+	fan->guard_held = false;
+	fan->smc_floor = 0;
+	hwmon->fan.manual--;
+}
+
+/* A pending release retains ownership without needing the unlock. */
+static bool macsmc_hwmon_fans_active(struct macsmc_hwmon *hwmon)
+{
+	u32 i;
+
+	for (i = 0; i < hwmon->fan.count; i++) {
+		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
+
+		if (fan->manual && !fan->release_pending)
+			return true;
+	}
+	return false;
+}
+
+/* Clear the unlock and verify firmware ownership before forgetting failed AUTO. */
 static int macsmc_hwmon_fans_relock(struct macsmc_hwmon *hwmon)
 {
 	unsigned long timeout;
 	u32 i;
-	u8 mode;
+	u8 val;
 	int ret;
 
 	ret = apple_smc_write_u8(hwmon->smc, hwmon->fan.unlock_key, 0);
@@ -476,49 +559,131 @@ static int macsmc_hwmon_fans_relock(struct macsmc_hwmon *hwmon)
 	}
 
 	timeout = jiffies + msecs_to_jiffies(MACSMC_FAN_MODE_TIMEOUT_MS);
-	for (i = 0; i < hwmon->fan.count; i++) {
-		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
-
-		if (!fan->mode.macsmc_key)
-			continue;
+	if (hwmon->fan.unlock_readable) {
 		for (;;) {
-			ret = macsmc_hwmon_fan_read_mode(hwmon, fan, &mode);
+			ret = apple_smc_read_u8(hwmon->smc, hwmon->fan.unlock_key, &val);
 			if (ret)
 				return ret;
-			if (mode == MACSMC_FAN_MODE_SYSTEM)
+			if (!val)
 				break;
 			if (time_after(jiffies, timeout)) {
-				dev_warn(hwmon->dev, "%s stays in mode %u after release\n",
-					 fan->label, mode);
+				dev_warn(hwmon->dev, "fan unlock stays %u after release\n",
+					 val);
 				return -ETIMEDOUT;
 			}
 			msleep(MACSMC_FAN_MODE_POLL_MS);
 		}
 	}
 
+	for (i = 0; i < hwmon->fan.count; i++) {
+		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
+
+		if (!fan->mode.macsmc_key ||
+		    !(fan->mode.info.flags & APPLE_SMC_READABLE))
+			continue;
+		for (;;) {
+			ret = macsmc_hwmon_fan_read_mode(hwmon, fan, &val);
+			if (ret)
+				return ret;
+			if (val == MACSMC_FAN_MODE_SYSTEM ||
+			    val == MACSMC_FAN_MODE_AUTO)
+				break;
+			if (time_after(jiffies, timeout)) {
+				dev_warn(hwmon->dev, "%s stays in mode %u after release\n",
+					 fan->label, val);
+				return -ETIMEDOUT;
+			}
+			msleep(MACSMC_FAN_MODE_POLL_MS);
+		}
+	}
+
+	for (i = 0; i < hwmon->fan.count; i++)
+		if (hwmon->fan.fans[i].release_pending)
+			macsmc_hwmon_fan_released(hwmon, &hwmon->fan.fans[i]);
 	hwmon->fan.unlocked = false;
 	return 0;
+}
+
+/* A failed first request may have no lease to arm the watch. */
+static void macsmc_hwmon_fans_retry(struct macsmc_hwmon *hwmon)
+{
+	if (!hwmon->fan.stopped)
+		schedule_delayed_work(&hwmon->fan.watch, msecs_to_jiffies(MACSMC_FAN_WATCH_MS));
+}
+
+static void macsmc_hwmon_fan_pending(struct macsmc_hwmon_fan *fan)
+{
+	fan->release_pending = true;
+	fan->kernel = false;
+	fan->guard_held = false;
 }
 
 static int macsmc_hwmon_fan_set_auto(struct macsmc_hwmon *hwmon,
 				     struct macsmc_hwmon_fan *fan)
 {
+	bool no_relock = !hwmon->fan.unlock_key &&
+			 (fan->mode.info.flags & APPLE_SMC_READABLE);
+	unsigned long timeout;
+	int refused;
+	u8 mode;
 	int ret;
 
-	if (!fan->manual)
+	if (!fan->manual) {
+		if (!fan->late)
+			return 0;
+		ret = macsmc_hwmon_fan_read_mode(hwmon, fan, &mode);
+		if (!ret && mode != MACSMC_FAN_MODE_MANUAL)
+			return 0;
+		/* The manual request took effect after all, or may have. */
+		fan->manual = true;
+		hwmon->fan.manual++;
+	}
+
+	/* No relock verifies this fan's mode later: do it below. */
+	if (no_relock)
+		macsmc_hwmon_fan_pending(fan);
+
+	/*
+	 * Firmware can return a manual fan to SYSTEM on its own. Writing AUTO
+	 * while in SYSTEM is refused with -EIO; recognize firmware ownership
+	 * and drop ours so relock can still run. When mode reads AUTO, still
+	 * write AUTO in case a just-written MANUAL transition has not latched
+	 * in readback yet.
+	 */
+	if ((fan->mode.info.flags & APPLE_SMC_READABLE) &&
+	    !macsmc_hwmon_fan_read_mode(hwmon, fan, &mode) &&
+	    mode == MACSMC_FAN_MODE_SYSTEM) {
+		macsmc_hwmon_fan_released(hwmon, fan);
 		return 0;
+	}
 
 	ret = macsmc_hwmon_write_key(hwmon->smc, &fan->mode, MACSMC_FAN_MODE_AUTO);
-	/*
-	 * At shutdown or suspend the final unlock-key relock hands all
-	 * fans back, even if one fan refuses its individual AUTO write.
-	 */
-	if (ret < 0 && !(hwmon->fan.stopped && hwmon->fan.unlocked))
+	/* A lost reply means neither manual mode nor a guard hold is certain. */
+	if (ret == -ETIMEDOUT)
+		macsmc_hwmon_fan_pending(fan);
+	/* Firmware already back in system mode may refuse AUTO: look at the mode. */
+	if (ret < 0 && (ret == -ETIMEDOUT || !no_relock))
 		return ret;
-	fan->manual = false;
-	fan->kernel = false;
-	fan->guard_held = false;
-	hwmon->fan.manual--;
+	refused = min(ret, 0);
+
+	/* A sibling may still need the unlock. Verify this fan separately. */
+	if (fan->release_pending && (fan->mode.info.flags & APPLE_SMC_READABLE)) {
+		fan->guard_held = false;
+		timeout = jiffies + msecs_to_jiffies(MACSMC_FAN_AUTO_SETTLE_MS);
+		for (;;) {
+			ret = macsmc_hwmon_fan_read_mode(hwmon, fan, &mode);
+			if (ret)
+				return ret;
+			if (mode == MACSMC_FAN_MODE_AUTO || mode == MACSMC_FAN_MODE_SYSTEM)
+				break;
+			if (refused)
+				return refused;
+			if (time_after(jiffies, timeout))
+				return -EBUSY;
+			msleep(MACSMC_FAN_MODE_POLL_MS);
+		}
+	}
+	macsmc_hwmon_fan_released(hwmon, fan);
 	return 0;
 }
 
@@ -526,96 +691,175 @@ static int macsmc_hwmon_fan_set_auto(struct macsmc_hwmon *hwmon,
 static int macsmc_hwmon_fan_auto(struct macsmc_hwmon *hwmon,
 				 struct macsmc_hwmon_fan *fan)
 {
-	int ret = macsmc_hwmon_fan_set_auto(hwmon, fan);
+	int ret;
 
+	if (fan->manual)
+		macsmc_hwmon_fan_pending(fan);
+	ret = macsmc_hwmon_fan_set_auto(hwmon, fan);
+	if (!ret && hwmon->fan.unlocked && !hwmon->fan.manual)
+		ret = macsmc_hwmon_fans_relock(hwmon);
 	if (ret)
-		return ret;
+		macsmc_hwmon_fans_retry(hwmon);
+	return ret;
+}
 
-	if (hwmon->fan.unlocked && !hwmon->fan.manual)
-		return macsmc_hwmon_fans_relock(hwmon);
+/*
+ * Read the SMC target before taking manual control so kernel cooling never
+ * slows a fan below what the SMC requested (e.g. for charging, PSU, SSD or
+ * case thermals).
+ */
+static long macsmc_hwmon_fan_read_floor(struct macsmc_hwmon *hwmon,
+					struct macsmc_hwmon_fan *fan)
+{
+	long smc_set = 0;
 
+	if ((fan->attrs & HWMON_F_TARGET) &&
+	    !macsmc_hwmon_read_key(hwmon->smc, &fan->set, 1, &smc_set) &&
+	    smc_set > 0)
+		return smc_set;
 	return 0;
 }
 
 /*
- * Put a fan in manual mode. Firmware in system mode refuses that until the
- * unlock key is set; it then leaves system mode and accepts the request.
+ * Ask a fan in system mode for manual mode on an SMC without an unlock key. The
+ * mode can follow the accepted request with a delay, so manual mode counts only
+ * once it is read back. On any error the fan is ours and the caller must undo
+ * the request; the watch keeps looking for a late effect.
  * Called with the fan lock held.
  */
-static int macsmc_hwmon_fan_manual(struct macsmc_hwmon *hwmon,
-				   struct macsmc_hwmon_fan *fan)
+static int macsmc_hwmon_fan_manual_direct(struct macsmc_hwmon *hwmon,
+					  struct macsmc_hwmon_fan *fan)
 {
+	long smc_floor = macsmc_hwmon_fan_read_floor(hwmon, fan);
 	unsigned long timeout;
 	u8 mode;
 	int ret;
 
-	if (fan->manual)
-		return 0;
+	/* -EIO is a refusal or a mismatched reply to a request that applied. */
+	ret = macsmc_hwmon_write_key(hwmon->smc, &fan->mode, MACSMC_FAN_MODE_MANUAL);
+	fan->manual = true;
+	fan->smc_floor = smc_floor;
+	hwmon->fan.manual++;
+	fan->late = true;
+
+	timeout = jiffies + msecs_to_jiffies(MACSMC_FAN_MANUAL_SETTLE_MS);
+	while (ret >= 0) {
+		ret = macsmc_hwmon_fan_read_mode(hwmon, fan, &mode);
+		if (ret)
+			break;
+		if (mode == MACSMC_FAN_MODE_MANUAL)
+			return 0;
+		if (time_after(jiffies, timeout))
+			ret = -ETIMEDOUT;
+		else
+			msleep(MACSMC_FAN_MODE_POLL_MS);
+	}
+
+	fan->late_until = jiffies + msecs_to_jiffies(MACSMC_FAN_LATE_MS);
+	macsmc_hwmon_fans_retry(hwmon);
+	return ret;
+}
+
+/*
+ * Put a fan in manual mode. Firmware with an unlock key refuses that in system
+ * mode until the key is set; it then leaves system mode and accepts the request.
+ * Firmware without one is asked directly, if @direct allows it.
+ * Called with the fan lock held.
+ */
+static int macsmc_hwmon_fan_manual(struct macsmc_hwmon *hwmon,
+				   struct macsmc_hwmon_fan *fan, bool direct)
+{
+	unsigned long timeout;
+	long smc_floor = 0;
+	u8 mode;
+	int ret;
+
+	/* An unconfirmed release may already have ended manual mode. */
+	if (fan->release_pending) {
+		ret = macsmc_hwmon_fan_set_auto(hwmon, fan);
+		if (ret)
+			return ret;
+	}
 
 	/* Older firmware may expose a write-only mode key. */
-	if (!(fan->mode.info.flags & APPLE_SMC_READABLE))
+	if (!(fan->mode.info.flags & APPLE_SMC_READABLE)) {
+		if (fan->manual)
+			return 0;
 		goto set_manual;
+	}
 
-	/* Do not send a mode write the firmware is known to refuse. */
+	/*
+	 * Verify the live mode even when fan->manual is set: firmware can
+	 * reclaim a fan to AUTO or SYSTEM on its own, and writing F*Tg while
+	 * not in MANUAL is silently ignored by the SMC.
+	 */
 	ret = macsmc_hwmon_fan_read_mode(hwmon, fan, &mode);
 	if (ret)
 		return ret;
 
+	if (fan->manual) {
+		if (mode == MACSMC_FAN_MODE_MANUAL)
+			return 0;
+		macsmc_hwmon_fan_released(hwmon, fan);
+	}
+
 	if (mode == MACSMC_FAN_MODE_SYSTEM) {
 		if (!hwmon->fan.unlock_key)
-			return -EOPNOTSUPP;
+			return direct && fan->manual_control ?
+			       macsmc_hwmon_fan_manual_direct(hwmon, fan) : -EOPNOTSUPP;
+
+		smc_floor = macsmc_hwmon_fan_read_floor(hwmon, fan);
 
 		/*
-		 * Re-unlock when no fan is manual so a prior relock that wrote
-		 * 0 but failed readback does not wait on a locked SMC.
+		 * Always assert the unlock key when the fan reads SYSTEM:
+		 * firmware may have relocked on its own, or a prior relock
+		 * may have written 0 and failed readback, even if unlocked
+		 * or another fan's cached manual flag is still set.
 		 */
-		if (!hwmon->fan.unlocked || !hwmon->fan.manual) {
-			ret = apple_smc_write_u8(hwmon->smc, hwmon->fan.unlock_key, 1);
-			if (ret < 0) {
-				/* The key may have been set anyway; clear it. */
+		ret = apple_smc_write_u8(hwmon->smc, hwmon->fan.unlock_key, 1);
+		if (ret < 0) {
+			/* A posted unlock still needs a verified release. */
+			if (ret == -ETIMEDOUT)
+				hwmon->fan.unlocked = true;
+			else if (!macsmc_hwmon_fans_active(hwmon))
 				apple_smc_write_u8(hwmon->smc, hwmon->fan.unlock_key, 0);
-				return ret;
-			}
-			hwmon->fan.unlocked = true;
+			return ret;
 		}
+		hwmon->fan.unlocked = true;
 
 		timeout = jiffies + msecs_to_jiffies(MACSMC_FAN_MODE_TIMEOUT_MS);
 		for (;;) {
 			ret = macsmc_hwmon_fan_read_mode(hwmon, fan, &mode);
 			if (ret)
-				goto relock;
+				return ret;
 			if (mode != MACSMC_FAN_MODE_SYSTEM) {
 				/* Leaving system mode need not mean writes are ready. */
 				ret = macsmc_hwmon_write_key(hwmon->smc, &fan->mode,
 							     MACSMC_FAN_MODE_MANUAL);
-				if (ret >= 0)
-					goto manual;
 				if (ret != -EIO && ret != -EBUSY)
-					goto relock;
+					goto mode_result;
 			}
 			if (time_after(jiffies, timeout)) {
 				if (mode == MACSMC_FAN_MODE_SYSTEM)
 					ret = -ETIMEDOUT;
-				goto relock;
+				return ret;
 			}
 			msleep(MACSMC_FAN_MODE_POLL_MS);
 		}
 	}
 
 set_manual:
+	smc_floor = macsmc_hwmon_fan_read_floor(hwmon, fan);
 	ret = macsmc_hwmon_write_key(hwmon->smc, &fan->mode, MACSMC_FAN_MODE_MANUAL);
-	if (ret < 0)
-		goto relock;
 
-manual:
+mode_result:
+	/* A timed-out mode write may have applied. The caller must undo it. */
+	if (ret < 0 && ret != -ETIMEDOUT)
+		return ret;
 	fan->manual = true;
+	fan->smc_floor = smc_floor;
 	hwmon->fan.manual++;
-	return 0;
-
-relock:
-	if (hwmon->fan.unlocked && !hwmon->fan.manual)
-		macsmc_hwmon_fans_relock(hwmon);
-	return ret;
+	return ret < 0 ? ret : 0;
 }
 
 /*
@@ -660,6 +904,8 @@ static long macsmc_hwmon_guard_release(const struct macsmc_hwmon *hwmon)
  */
 static int macsmc_hwmon_guard_hottest(struct macsmc_hwmon *hwmon, long *hottest)
 {
+	bool found = false;
+	int first_err = 0;
 	long value;
 	u32 i;
 	int ret;
@@ -674,16 +920,36 @@ static int macsmc_hwmon_guard_hottest(struct macsmc_hwmon *hwmon, long *hottest)
 		if (!sensor->guard)
 			continue;
 		ret = macsmc_hwmon_read_key(hwmon->smc, sensor, 1000, &value);
-		if (ret)
-			return ret;
-		/* A powered-down sensor reads a placeholder, not a temperature. */
-		if (sensor->has_no_data_below && value < sensor->no_data_below)
+		if (!ret) {
+			/* A powered-down sensor reads a placeholder, not a temperature. */
+			if (sensor->has_no_data_below && value < sensor->no_data_below)
+				continue;
+			if (value < MACSMC_DIE_MIN_MC || value > MACSMC_DIE_MAX_MC)
+				ret = -ERANGE;
+		}
+		if (ret) {
+			if (sensor->guard_seen)
+				return ret;
+			if (!first_err)
+				first_err = ret;
+			if (hwmon->dev && !sensor->guard_warned) {
+				sensor->guard_warned = true;
+				dev_info(hwmon->dev,
+					 "fan guard key %c%c%c%c unavailable (%d); skipping until valid\n",
+					 sensor->macsmc_key >> 24,
+					 (sensor->macsmc_key >> 16) & 0xff,
+					 (sensor->macsmc_key >> 8) & 0xff,
+					 sensor->macsmc_key & 0xff, ret);
+			}
 			continue;
-		if (value < -40000 || value > 150000)
-			return -ERANGE;
+		}
+		sensor->guard_seen = true;
+		found = true;
 		*hottest = max(*hottest, value);
 	}
-	return *hottest == LONG_MIN ? -ENODATA : 0;
+	if (!found)
+		return first_err ? first_err : -ENODATA;
+	return 0;
 }
 
 /*
@@ -716,14 +982,18 @@ static bool macsmc_hwmon_fan_guarded(const struct macsmc_hwmon_fan *fan)
 static int macsmc_hwmon_fan_guard_max(struct macsmc_hwmon *hwmon,
 				      struct macsmc_hwmon_fan *fan)
 {
+	u8 mode = MACSMC_FAN_MODE_AUTO;
 	long max;
 	int ret;
 
 	ret = macsmc_hwmon_read_key(hwmon->smc, &fan->max, 1, &max);
 	if (!ret && max <= 0)
 		ret = -EIO;
-	if (!ret)
-		ret = macsmc_hwmon_fan_manual(hwmon, fan);
+	/* A pending fan may still accept its maximum even if AUTO fails. */
+	if (!ret && fan->release_pending && (fan->mode.info.flags & APPLE_SMC_READABLE))
+		ret = macsmc_hwmon_fan_read_mode(hwmon, fan, &mode);
+	if (!ret && mode != MACSMC_FAN_MODE_MANUAL)
+		ret = macsmc_hwmon_fan_manual(hwmon, fan, true);
 	if (ret)
 		return ret;
 	/* The guard takes the fan from userspace or a kernel policy. */
@@ -769,7 +1039,71 @@ static void macsmc_hwmon_fans_guard_hold(struct macsmc_hwmon *hwmon, int why)
 	schedule_delayed_work(&hwmon->fan.watch, msecs_to_jiffies(MACSMC_FAN_WATCH_MS));
 }
 
-/* Cool again: every fan the guard holds goes back to the SMC. Called with the fan lock held. */
+static bool macsmc_hwmon_fan_controllable(const struct macsmc_hwmon_fan *fan)
+{
+	return fan->mode.macsmc_key &&
+	       (fan->attrs & (HWMON_F_TARGET | HWMON_F_MIN | HWMON_F_MAX)) ==
+	       (HWMON_F_TARGET | HWMON_F_MIN | HWMON_F_MAX);
+}
+
+#define MACSMC_FAN_STATES	10
+
+static unsigned int macsmc_hwmon_fan_demand(struct macsmc_hwmon *hwmon,
+					    struct macsmc_hwmon_fan *fan)
+{
+	unsigned int thermal = fan->manual_control ?
+		hwmon->fan.cooling_state * (1000 / MACSMC_FAN_STATES) : 0;
+
+	return max(thermal, fan->gpu_permille);
+}
+
+/* Called under fan.lock, only after resolving leases and guard ownership. */
+static int macsmc_hwmon_fan_apply(struct macsmc_hwmon *hwmon,
+				   struct macsmc_hwmon_fan *fan, unsigned int step)
+{
+	unsigned int demand = macsmc_hwmon_fan_demand(hwmon, fan);
+	long min, max, now, target;
+	int ret;
+
+	if (!demand)
+		return macsmc_hwmon_fan_set_auto(hwmon, fan);
+
+	ret = macsmc_hwmon_read_key(hwmon->smc, &fan->min, 1, &min);
+	if (!ret)
+		ret = macsmc_hwmon_read_key(hwmon->smc, &fan->max, 1, &max);
+	if (!ret && (min <= 0 || max < min))
+		ret = -EIO;
+	if (ret)
+		return ret;
+
+	/* Verify live mode before suppressing a write after firmware reclaim. */
+	ret = macsmc_hwmon_fan_manual(hwmon, fan, hwmon->fan.cooling_state != 0);
+	if (!ret) {
+		long floor = clamp(fan->smc_floor, 0L, max);
+
+		target = clamp(max_t(long, min + (max - min) * demand / 1000, floor),
+			       min, max);
+		if (fan->kernel &&
+		    !macsmc_hwmon_read_key(hwmon->smc, &fan->set, 1, &now) &&
+		    (now == target ||
+		     (abs(now - target) < (long)step &&
+		      now >= max_t(long, min + (max - min) * hwmon->fan.cooling_state /
+					 MACSMC_FAN_STATES, floor))))
+			return target;
+		fan->kernel = true;
+		fan->guard_held = false;
+		ret = macsmc_hwmon_write_key(hwmon->smc, &fan->set, target);
+	}
+	if (ret < 0) {
+		dev_warn_ratelimited(hwmon->dev, "%s: kernel fan request refused (%d)\n",
+				     fan->label, ret);
+		macsmc_hwmon_fan_auto(hwmon, fan);
+		return ret;
+	}
+	return target;
+}
+
+/* Resume outstanding cooling directly, without cycling the global unlock. */
 static void macsmc_hwmon_fans_guard_release(struct macsmc_hwmon *hwmon, long hottest)
 {
 	bool held = false;
@@ -778,35 +1112,36 @@ static void macsmc_hwmon_fans_guard_release(struct macsmc_hwmon *hwmon, long hot
 	for (i = 0; i < hwmon->fan.count; i++) {
 		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
 
-		if (!fan->guard_held)
+		if (!fan->guard_held && !fan->release_pending)
 			continue;
-		/* A failed hand-back keeps the fan ours (c50540c8ef05): retry on the next tick. */
-		if (macsmc_hwmon_fan_auto(hwmon, fan)) {
+		if (macsmc_hwmon_fan_apply(hwmon, fan, 0) < 0) {
 			dev_warn_ratelimited(hwmon->dev, "%s: cannot hand back to the SMC, retrying\n",
 					     fan->label);
 			held = true;
 		}
 	}
+	if (hwmon->fan.unlocked && !macsmc_hwmon_fans_active(hwmon))
+		held = macsmc_hwmon_fans_relock(hwmon) != 0;
 	if (held) {
 		schedule_delayed_work(&hwmon->fan.watch, msecs_to_jiffies(MACSMC_FAN_WATCH_MS));
 		return;
 	}
 	hwmon->fan.guard_hot = false;
-	dev_info(hwmon->dev, "fan guard: %ld mC, the fans are back with the SMC\n", hottest);
+	dev_info(hwmon->dev, "fan guard released at %ld mC\n", hottest);
+	if (hwmon->fan.manual || hwmon->fan.cooling_state)
+		macsmc_hwmon_fans_retry(hwmon);
 }
 
 /*
- * While a userspace target holds a fan, check every few seconds that the lease
- * has not lapsed and the guard temperatures are below the limit. A lapsed
- * lease hands the fan back to the SMC; a guard temperature at the limit (or
- * one that cannot be read) puts every fan at its maximum until the hottest is
- * the hysteresis below the limit, and only then hands them back.
+ * Run potentially slow mode changes outside thermal core locks. Keep watching
+ * even at a steady state: the governor only signals changes, and the SMC may
+ * reclaim a fan or a previously accepted target may need retrying.
  */
 static void macsmc_hwmon_fans_watch(struct work_struct *work)
 {
 	struct macsmc_hwmon *hwmon = container_of(to_delayed_work(work),
 						  struct macsmc_hwmon, fan.watch);
-	bool user = false;
+	bool retry = false;
 	long hottest;
 	int unsafe;
 	u32 i;
@@ -815,6 +1150,17 @@ static void macsmc_hwmon_fans_watch(struct work_struct *work)
 
 	if (hwmon->fan.stopped)
 		return;
+
+	/* A manual request that takes effect late must not leave a fan behind. */
+	for (i = 0; i < hwmon->fan.count; i++) {
+		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
+
+		if (fan->manual || !fan->late || time_after(jiffies, fan->late_until))
+			continue;
+		/* If this fails, the fan is ours again and retried like any other. */
+		macsmc_hwmon_fan_set_auto(hwmon, fan);
+		macsmc_hwmon_fans_retry(hwmon);
+	}
 
 	if (hwmon->fan.guard_hot) {
 		unsafe = macsmc_hwmon_guard_hottest(hwmon, &hottest);
@@ -826,40 +1172,38 @@ static void macsmc_hwmon_fans_watch(struct work_struct *work)
 		return;
 	}
 
-	for (i = 0; i < hwmon->fan.count; i++)
-		if (hwmon->fan.fans[i].manual && !hwmon->fan.fans[i].kernel)
-			user = true;
-	if (!user)
-		return;
-
-	unsafe = macsmc_hwmon_fan_guard(hwmon);
-	if (unsafe) {
-		macsmc_hwmon_fans_guard_hold(hwmon, unsafe);
-		return;
+	if (hwmon->fan.manual || hwmon->fan.cooling_state) {
+		unsafe = macsmc_hwmon_fan_guard(hwmon);
+		if (unsafe) {
+			if (unsafe == -EAGAIN || hwmon->fan.manual)
+				macsmc_hwmon_fans_guard_hold(hwmon, unsafe);
+			else
+				macsmc_hwmon_fans_retry(hwmon);
+			return;
+		}
 	}
 
-	user = false;
 	for (i = 0; i < hwmon->fan.count; i++) {
 		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
 
-		if (!fan->manual || fan->kernel)
+		if (fan->manual && !fan->kernel && !fan->release_pending &&
+		    !time_after(jiffies, fan->lease_until)) {
+			retry = true;
 			continue;
-		if (time_after(jiffies, fan->lease_until)) {
-			/* A failed hand-back keeps the fan ours: retry on the next tick. */
-			if (macsmc_hwmon_fan_auto(hwmon, fan)) {
-				dev_warn_ratelimited(hwmon->dev, "%s: cannot hand back to the SMC, retrying\n",
-						     fan->label);
-				user = true;
-			} else {
-				dev_info(hwmon->dev, "%s back to the SMC: target lease ended\n",
-					 fan->label);
-			}
-		} else {
-			user = true;
 		}
+		if (!fan->manual && !macsmc_hwmon_fan_demand(hwmon, fan))
+			continue;
+		if (macsmc_hwmon_fan_apply(hwmon, fan, 0) < 0)
+			retry = true;
 	}
-	if (user)
-		schedule_delayed_work(&hwmon->fan.watch, msecs_to_jiffies(MACSMC_FAN_WATCH_MS));
+
+	/* Retry a global release even after all individual writes succeeded. */
+	if (hwmon->fan.unlocked && !macsmc_hwmon_fans_active(hwmon) &&
+	    macsmc_hwmon_fans_relock(hwmon))
+		retry = true;
+	if (retry || hwmon->fan.cooling_state ||
+	    (hwmon->fan.guard_listed && hwmon->fan.manual))
+		macsmc_hwmon_fans_retry(hwmon);
 }
 
 static int macsmc_hwmon_set_fan(struct macsmc_hwmon *hwmon, int channel, long val)
@@ -878,7 +1222,7 @@ static int macsmc_hwmon_set_fan(struct macsmc_hwmon *hwmon, int channel, long va
 	/* While the guard holds the fans at their maximum, only it hands them back. */
 	if (hwmon->fan.guard_hot)
 		return -EAGAIN;
-	if (!val)
+	if (!val && !macsmc_hwmon_fan_demand(hwmon, fan))
 		return macsmc_hwmon_fan_auto(hwmon, fan);
 	if (hwmon->fan.stopped)
 		return -EBUSY;
@@ -896,6 +1240,14 @@ static int macsmc_hwmon_set_fan(struct macsmc_hwmon *hwmon, int channel, long va
 	if (ret)
 		return ret;
 
+	if (!val) {
+		fan->lease_until = jiffies - 1;
+		ret = macsmc_hwmon_fan_apply(hwmon, fan, 0);
+		if (ret < 0)
+			macsmc_hwmon_fans_retry(hwmon);
+		return min(ret, 0);
+	}
+
 	/* The SMC does no sanity checks on requested fan speeds. */
 	ret = macsmc_hwmon_read_key(hwmon->smc, &fan->min, 1, &min);
 	if (!ret)
@@ -903,7 +1255,7 @@ static int macsmc_hwmon_set_fan(struct macsmc_hwmon *hwmon, int channel, long va
 	if (!ret && (min <= 0 || max < min))
 		ret = -EIO;
 	if (!ret)
-		ret = macsmc_hwmon_fan_manual(hwmon, fan);
+		ret = macsmc_hwmon_fan_manual(hwmon, fan, true);
 	if (!ret) {
 		/* Userspace takes the fan over from a kernel policy. */
 		fan->kernel = false;
@@ -918,13 +1270,6 @@ static int macsmc_hwmon_set_fan(struct macsmc_hwmon *hwmon, int channel, long va
 	macsmc_hwmon_fan_auto(hwmon, fan);
 
 	return ret;
-}
-
-static bool macsmc_hwmon_fan_controllable(const struct macsmc_hwmon_fan *fan)
-{
-	return fan->mode.macsmc_key &&
-	       (fan->attrs & (HWMON_F_TARGET | HWMON_F_MIN | HWMON_F_MAX)) ==
-	       (HWMON_F_TARGET | HWMON_F_MIN | HWMON_F_MAX);
 }
 
 static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille,
@@ -946,64 +1291,41 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
 
 	for (i = 0; i < hwmon->fan.count; i++) {
 		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
-		long min, max, now, target;
 		int err;
 
 		if (!macsmc_hwmon_fan_controllable(fan))
 			continue;
 		if (manual_only && !fan->manual_control)
 			continue;
-		if (fan->manual && !fan->kernel)
+
+		if (!permille)
+			fan->gpu_permille = 0;
+		if (hwmon->fan.guard_hot || (fan->manual && !fan->kernel))
 			continue;
 
-		if (!permille) {
-			err = macsmc_hwmon_fan_set_auto(hwmon, fan);
-			if (err && !ret)
-				ret = err;
-			continue;
-		}
-
-		err = macsmc_hwmon_read_key(hwmon->smc, &fan->min, 1, &min);
-		if (!err)
-			err = macsmc_hwmon_read_key(hwmon->smc, &fan->max, 1, &max);
-		if (!err && (min <= 0 || max < min))
-			err = -EIO;
-		if (err) {
-			dev_warn_ratelimited(hwmon->dev, "%s: no fan range for a kernel request (%d)\n",
-					     fan->label, err);
+		fan->gpu_permille = permille;
+		err = macsmc_hwmon_fan_apply(hwmon, fan, min_step_rpm);
+		if (err < 0) {
+			fan->gpu_permille = 0;
+			if (!permille && err == -EBUSY)
+				macsmc_hwmon_fan_pending(fan);
+			if (fan->release_pending || hwmon->fan.cooling_state)
+				macsmc_hwmon_fans_retry(hwmon);
 			if (!ret)
 				ret = err;
-			continue;
-		}
-		target = min + (max - min) * permille / 1000;
-		if (first < 0)
-			first = target;
-
-		if (fan->kernel &&
-		    !macsmc_hwmon_read_key(hwmon->smc, &fan->set, 1, &now) &&
-		    abs(now - target) < (long)min_step_rpm)
-			continue;
-
-		err = macsmc_hwmon_fan_manual(hwmon, fan);
-		if (!err) {
-			fan->kernel = true;
-			err = macsmc_hwmon_write_key(hwmon->smc, &fan->set, target);
-			if (err > 0)
-				err = 0;
-		}
-		if (err) {
-			/* -EOPNOTSUPP: the fan is in system mode and this SMC has no unlock key. */
-			dev_warn_ratelimited(hwmon->dev, "%s: kernel fan request refused (%d)\n",
-					     fan->label, err);
-			macsmc_hwmon_fan_auto(hwmon, fan);
-			if (!ret)
-				ret = err;
+		} else if (first < 0) {
+			first = err;
 		}
 	}
+
+	if (hwmon->fan.guard_listed && hwmon->fan.manual)
+		macsmc_hwmon_fans_retry(hwmon);
 
 	if (!permille && hwmon->fan.unlocked && !hwmon->fan.manual) {
 		int err = macsmc_hwmon_fans_relock(hwmon);
 
+		if (err)
+			macsmc_hwmon_fans_retry(hwmon);
 		if (err && !ret)
 			ret = err;
 	}
@@ -1220,27 +1542,74 @@ static int macsmc_hwmon_write_fan(struct device *dev, u32 attr, int channel,
 }
 
 /* Hand every manual fan back to the firmware. */
-static void macsmc_hwmon_fans_restore(struct macsmc_hwmon *hwmon)
+static int macsmc_hwmon_fans_restore(struct macsmc_hwmon *hwmon)
 {
+	int ret = 0;
 	u32 i;
 
 	guard(mutex)(&hwmon->fan.lock);
-	for (i = 0; i < hwmon->fan.count; i++)
-		macsmc_hwmon_fan_set_auto(hwmon, &hwmon->fan.fans[i]);
+	for (i = 0; i < hwmon->fan.count; i++) {
+		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
+		int err = macsmc_hwmon_fan_set_auto(hwmon, fan);
+
+		if (!err)
+			continue;
+		macsmc_hwmon_fan_pending(fan);
+		if (!ret)
+			ret = err;
+	}
 	hwmon->fan.guard_hot = false;
-	if (hwmon->fan.unlocked && !hwmon->fan.manual)
-		macsmc_hwmon_fans_relock(hwmon);
+	if (hwmon->fan.unlocked)
+		return macsmc_hwmon_fans_relock(hwmon);
+
+	return ret;
+}
+
+static int macsmc_hwmon_fans_stop(struct macsmc_hwmon *hwmon)
+{
+	scoped_guard(mutex, &hwmon->fan.lock) {
+		hwmon->fan.stopped = true;
+		hwmon->fan.cooling_state = 0;
+		for (u32 i = 0; i < hwmon->fan.count; i++)
+			hwmon->fan.fans[i].gpu_permille = 0;
+	}
+	/* Not under the lock: the watch takes it. Stopped keeps it from rearming. */
+	cancel_delayed_work_sync(&hwmon->fan.watch);
+	return macsmc_hwmon_fans_restore(hwmon);
 }
 
 static void macsmc_hwmon_fans_restore_action(void *data)
 {
-	struct macsmc_hwmon *hwmon = data;
+	macsmc_hwmon_fans_stop(data);
+}
 
-	scoped_guard(mutex, &hwmon->fan.lock)
-		hwmon->fan.stopped = true;
-	/* Not under the lock: the watch takes it. Stopped keeps it from rearming. */
-	cancel_delayed_work_sync(&hwmon->fan.watch);
-	macsmc_hwmon_fans_restore(hwmon);
+/*
+ * A partial maximum can hide the hottest member. Require every sample,
+ * including on the first read, without changing the thermal zone's history.
+ */
+static int macsmc_hwmon_read_group(struct apple_smc *smc,
+				   const struct macsmc_hwmon_die_group *group, long *val)
+{
+	long hottest = LONG_MIN;
+	unsigned int i;
+
+	for (i = 0; i < group->count; i++) {
+		struct macsmc_hwmon_sensor *sensor = group->members[i];
+		long value;
+		int ret;
+
+		ret = macsmc_hwmon_read_key(smc, sensor, 1000, &value);
+		if (ret)
+			return ret;
+		if (sensor->has_no_data_below && value < sensor->no_data_below)
+			return -ENODATA;
+		if (value < MACSMC_DIE_MIN_MC || value > MACSMC_DIE_MAX_MC)
+			return -ERANGE;
+		hottest = max(hottest, value);
+	}
+
+	*val = hottest;
+	return 0;
 }
 
 static int macsmc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
@@ -1251,7 +1620,15 @@ static int macsmc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 
 	switch (type) {
 	case hwmon_temp: {
-		struct macsmc_hwmon_sensor *sensor = &hwmon->temp.sensors[channel];
+		struct macsmc_hwmon_sensor *sensor;
+
+		if (channel >= hwmon->temp.count) {
+			channel -= hwmon->temp.count;
+			if (channel >= hwmon->group_count || attr != hwmon_temp_input)
+				return -EOPNOTSUPP;
+			return macsmc_hwmon_read_group(hwmon->smc, &hwmon->groups[channel], val);
+		}
+		sensor = &hwmon->temp.sensors[channel];
 
 		if (attr == hwmon_temp_crit) {
 			/* The guard limit, on the guard channels only (see is_visible). */
@@ -1335,6 +1712,10 @@ static umode_t macsmc_hwmon_is_visible(const void *data,
 		sensor = &hwmon->power.sensors[channel];
 		break;
 	case hwmon_temp:
+		if (channel >= hwmon->temp.count + hwmon->group_count)
+			return 0;
+		if (channel >= hwmon->temp.count)
+			return attr == hwmon_temp_input || attr == hwmon_temp_label ? 0444 : 0;
 		sensor = &hwmon->temp.sensors[channel];
 		break;
 	case hwmon_fan:
@@ -1536,6 +1917,30 @@ static void macsmc_hwmon_add_temp_channel(struct macsmc_hwmon_sensors *temp,
 		sensor->attrs |= HWMON_T_LABEL;
 }
 
+static void macsmc_hwmon_label_discovered_temperatures(struct macsmc_hwmon *hwmon)
+{
+	struct device_node *np = hwmon->dev->of_node;
+	struct macsmc_hwmon_sensor *sensor;
+	const struct property *prop;
+	const char *entry, *label;
+
+	if (of_property_count_strings(np, "apple,temperature-labels") <= 0)
+		return;
+
+	of_property_for_each_string(np, "apple,temperature-labels", prop, entry) {
+		label = strchr(entry, ':');
+		if (!label || label - entry != 4)
+			continue;
+		label++;
+		if (!*label || strlen(label) >= MAX_LABEL_LENGTH)
+			continue;
+
+		sensor = macsmc_hwmon_find_temp(hwmon, _SMC_KEY(entry));
+		if (sensor)
+			strscpy(sensor->label, label, sizeof(sensor->label));
+	}
+}
+
 /* Discover reporting-only temperatures without a board-specific key table. */
 static int macsmc_hwmon_discover_temperatures(struct macsmc_hwmon *hwmon)
 {
@@ -1543,7 +1948,7 @@ static int macsmc_hwmon_discover_temperatures(struct macsmc_hwmon *hwmon)
 	struct macsmc_hwmon_sensor *sensor;
 	struct apple_smc_key_info info;
 	smc_key key, previous = 0;
-	u32 i;
+	u32 i, lo, hi;
 	int ret;
 
 	if (!of_property_read_bool(hwmon->dev->of_node, "apple,discover-temperatures"))
@@ -1565,16 +1970,43 @@ static int macsmc_hwmon_discover_temperatures(struct macsmc_hwmon *hwmon)
 	if (!hwmon->temp.sensors)
 		return -ENOMEM;
 
-	for (i = 0; i < smc->key_count; i++) {
+	/*
+	 * SMC key tables are strictly sorted by FourCC; binary-search for the
+	 * first key with leading byte >= 'T' instead of reading every earlier
+	 * key synchronously over the SMC mailbox.
+	 */
+	lo = 0;
+	hi = smc->key_count;
+	while (lo < hi) {
+		u32 mid = lo + (hi - lo) / 2;
+
+		ret = apple_smc_get_key_by_index(smc, mid, &key);
+		if (ret < 0)
+			return ret;
+		if ((key >> 24) < 'T')
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+
+	if (lo > 0) {
+		ret = apple_smc_get_key_by_index(smc, lo - 1, &previous);
+		if (ret < 0)
+			return ret;
+		if ((previous >> 24) >= 'T')
+			return -EINVAL;
+	}
+
+	for (i = lo; i < smc->key_count; i++) {
 		ret = apple_smc_get_key_by_index(smc, i, &key);
 		if (ret < 0)
 			return ret;
 		/* SMC key tables are strictly ordered; reject duplicates as well. */
-		if (i && key <= previous)
+		if ((i > lo || lo > 0) && key <= previous)
 			return -EINVAL;
 		previous = key;
 		if ((key >> 24) < 'T')
-			continue;
+			return -EINVAL;
 		if ((key >> 24) > 'T')
 			break;
 
@@ -1600,6 +2032,8 @@ static int macsmc_hwmon_discover_temperatures(struct macsmc_hwmon *hwmon)
 			hwmon->die_count++;
 		}
 	}
+
+	macsmc_hwmon_label_discovered_temperatures(hwmon);
 
 	return 0;
 }
@@ -1773,8 +2207,9 @@ static int macsmc_hwmon_populate_sensors(struct macsmc_hwmon *hwmon,
 	}
 
 	if (n_current) {
-		hwmon->curr.sensors = devm_kcalloc(hwmon->dev, n_current,
-						   sizeof(struct macsmc_hwmon_sensor), GFP_KERNEL);
+		hwmon->curr.sensors = devm_kzalloc_objs(hwmon->dev,
+							struct macsmc_hwmon_sensor,
+							n_current);
 		if (!hwmon->curr.sensors)
 			return -ENOMEM;
 
@@ -1796,8 +2231,9 @@ static int macsmc_hwmon_populate_sensors(struct macsmc_hwmon *hwmon,
 	}
 
 	if (n_fan) {
-		hwmon->fan.fans = devm_kcalloc(hwmon->dev, n_fan,
-					       sizeof(struct macsmc_hwmon_fan), GFP_KERNEL);
+		hwmon->fan.fans = devm_kzalloc_objs(hwmon->dev,
+						    struct macsmc_hwmon_fan,
+						    n_fan);
 		if (!hwmon->fan.fans)
 			return -ENOMEM;
 
@@ -1815,8 +2251,9 @@ static int macsmc_hwmon_populate_sensors(struct macsmc_hwmon *hwmon,
 	}
 
 	if (n_power) {
-		hwmon->power.sensors = devm_kcalloc(hwmon->dev, n_power,
-						    sizeof(struct macsmc_hwmon_sensor), GFP_KERNEL);
+		hwmon->power.sensors = devm_kzalloc_objs(hwmon->dev,
+							 struct macsmc_hwmon_sensor,
+							 n_power);
 		if (!hwmon->power.sensors)
 			return -ENOMEM;
 
@@ -1843,8 +2280,9 @@ static int macsmc_hwmon_populate_sensors(struct macsmc_hwmon *hwmon,
 		n_die_keys = 0;
 
 	if (n_temperature) {
-		hwmon->temp.sensors = devm_kcalloc(hwmon->dev, n_temperature,
-						   sizeof(struct macsmc_hwmon_sensor), GFP_KERNEL);
+		hwmon->temp.sensors = devm_kzalloc_objs(hwmon->dev,
+							struct macsmc_hwmon_sensor,
+							n_temperature);
 		if (!hwmon->temp.sensors)
 			return -ENOMEM;
 
@@ -1902,8 +2340,9 @@ static int macsmc_hwmon_populate_sensors(struct macsmc_hwmon *hwmon,
 	}
 
 	if (n_voltage) {
-		hwmon->volt.sensors = devm_kcalloc(hwmon->dev, n_voltage,
-						   sizeof(struct macsmc_hwmon_sensor), GFP_KERNEL);
+		hwmon->volt.sensors = devm_kzalloc_objs(hwmon->dev,
+							struct macsmc_hwmon_sensor,
+							n_voltage);
 		if (!hwmon->volt.sensors)
 			return -ENOMEM;
 
@@ -1943,8 +2382,9 @@ static void macsmc_hwmon_populate_fan_configs(u32 *configs, const struct macsmc_
 /*
  * The SoC die temperature zone: the hottest of the SoC die temperature
  * sensors, for in-kernel users that limit SoC power by temperature (they look
- * the zone up by name). It is not polled; each read queries every SoC die
- * sensor. Its trips come from the DT: the hotspot fan-assistance active trip
+ * the zone up by name). It is not polled; a read queries every SoC die
+ * sensor and caches a valid result for MACSMC_DIE_CACHE_MS to absorb short
+ * polling bursts. Its trips come from the DT: the hotspot fan-assistance active trip
  * and the SoC die passive and hot limits, each only when configured. Once a
  * sensor has produced a valid reading in -40..150 degrees Celsius, any later
  * read error or out-of-range value fails the zone read so users never act on a
@@ -1956,12 +2396,7 @@ static void macsmc_hwmon_populate_fan_configs(u32 *configs, const struct macsmc_
  */
 #if IS_ENABLED(CONFIG_THERMAL)
 #define MACSMC_SOC_DIE_ZONE	"macsmc_soc_die"
-/*
- * The thermal sensor ID of the SoC die zone for a device tree thermal zone, on
- * a node that discovers its temperatures and is a thermal sensor provider. It
- * must stay above every temperature channel index the hwmon core registers;
- * discovered channels are not bounded at build time, so probe checks it.
- */
+/* Discovery reserves this DT sensor ID for the aggregate die temperature. */
 #define MACSMC_SOC_DIE_SENSOR_ID	1000
 
 static int macsmc_hwmon_die_hottest(struct macsmc_hwmon *hwmon, int *temp)
@@ -1973,6 +2408,14 @@ static int macsmc_hwmon_die_hottest(struct macsmc_hwmon *hwmon, int *temp)
 	int ret;
 
 	guard(mutex)(&hwmon->die_lock);
+
+	if (hwmon->die_cache_valid &&
+	    time_before(jiffies,
+			hwmon->die_cache_jiffies + msecs_to_jiffies(MACSMC_DIE_CACHE_MS))) {
+		*temp = hwmon->die_cache_temp;
+		return 0;
+	}
+	hwmon->die_cache_valid = false;
 
 	for (i = 0; i < hwmon->temp.count; i++) {
 		struct macsmc_hwmon_sensor *sensor = &hwmon->temp.sensors[i];
@@ -2011,6 +2454,9 @@ static int macsmc_hwmon_die_hottest(struct macsmc_hwmon *hwmon, int *temp)
 	if (!found)
 		return first_err ?: -ENODATA;
 
+	hwmon->die_cache_temp = hottest;
+	hwmon->die_cache_jiffies = jiffies;
+	hwmon->die_cache_valid = true;
 	*temp = hottest;
 	return 0;
 }
@@ -2024,9 +2470,240 @@ static const struct thermal_zone_device_ops macsmc_hwmon_die_ops = {
 	.get_temp = macsmc_hwmon_die_get_temp,
 };
 
+/*
+ * The SMC refreshes the die keys about once a second, and each refresh moves
+ * the hottest key by a few tenths of a degree either way. One cooling state
+ * moves the die by several degrees, a second or two after it is set. Compared
+ * reading to reading, step_wise added and removed states at random around the
+ * trip; judged against the trip alone, it kept stepping until the die swung
+ * far past the trip both ways, and released every state at once whenever a
+ * swing reached the trip less its hysteresis. So judge each new reading
+ * against the trip, and step only while it still moves the wrong way:
+ *
+ *  - more than MACSMC_DIE_TREND_URGENT_MC above the trip the trend is raising
+ *    whatever the direction, and step_wise adds one state per poll;
+ *  - more than MACSMC_DIE_TREND_ABOVE_MC above the trip and still rising, it
+ *    is raising, and step_wise adds one state;
+ *  - more than MACSMC_DIE_TREND_BELOW_MC below the trip and still falling, it
+ *    is dropping, and step_wise removes one state, or releases the instances
+ *    once the zone is under the trip less its hysteresis;
+ *  - otherwise, including a poll without a new reading, it is stable and the
+ *    cooling states hold.
+ *
+ * The reading is the one the core took for this update: the zone lock spans
+ * the core's get_temp and the governor's get_trend calls, and only get_trend
+ * moves the reference, so reads of the zone from user space do not change the
+ * trend.
+ */
+#define MACSMC_DIE_TREND_URGENT_MC	5000
+#define MACSMC_DIE_TREND_ABOVE_MC	1000
+#define MACSMC_DIE_TREND_BELOW_MC	3000
+
+static enum thermal_trend macsmc_hwmon_die_trend_rule(int temp, int ref, bool ref_valid,
+						      int trip)
+{
+	s64 t = temp, r = ref;
+
+	if (t > (s64)trip + MACSMC_DIE_TREND_URGENT_MC)
+		return THERMAL_TREND_RAISING;
+	if (!ref_valid || t == r)
+		return THERMAL_TREND_STABLE;
+	if (t > (s64)trip + MACSMC_DIE_TREND_ABOVE_MC)
+		return t > r ? THERMAL_TREND_RAISING : THERMAL_TREND_STABLE;
+	if (t < (s64)trip - MACSMC_DIE_TREND_BELOW_MC)
+		return t < r ? THERMAL_TREND_DROPPING : THERMAL_TREND_STABLE;
+	return THERMAL_TREND_STABLE;
+}
+
+static int macsmc_hwmon_die_of_get_temp(struct thermal_zone_device *tz, int *temp)
+{
+	struct macsmc_hwmon *hwmon = thermal_zone_device_priv(tz);
+	int ret;
+
+	ret = macsmc_hwmon_die_hottest(hwmon, temp);
+
+	guard(mutex)(&hwmon->die_lock);
+	hwmon->die_sample_valid = !ret;
+	if (!ret)
+		hwmon->die_sample = *temp;
+	return ret;
+}
+
+static int macsmc_hwmon_die_get_trend(struct thermal_zone_device *tz,
+				      const struct thermal_trip *trip,
+				      enum thermal_trend *trend)
+{
+	struct macsmc_hwmon *hwmon = thermal_zone_device_priv(tz);
+
+	guard(mutex)(&hwmon->die_lock);
+	if (!hwmon->die_sample_valid)
+		return -ENODATA;
+
+	*trend = macsmc_hwmon_die_trend_rule(hwmon->die_sample, hwmon->die_trend_ref,
+					     hwmon->die_trend_ref_valid, trip->temperature);
+	hwmon->die_trend_ref = hwmon->die_sample;
+	hwmon->die_trend_ref_valid = true;
+	return 0;
+}
+
+static const struct thermal_zone_device_ops macsmc_hwmon_die_of_ops = {
+	.get_temp = macsmc_hwmon_die_of_get_temp,
+	.get_trend = macsmc_hwmon_die_get_trend,
+};
+
 static void macsmc_hwmon_die_unregister(void *data)
 {
 	thermal_zone_device_unregister(data);
+}
+
+/*
+ * Keep fan trips separate from macsmc_soc_die. GPU backstops interpret its
+ * lowest active trip as a power limit. The OF die zone has its own CPU maps
+ * and may not exist. Neither should depend on the fan governor or vice versa.
+ */
+static int macsmc_fan_get_temp(struct thermal_zone_device *tz, int *temp)
+{
+	struct macsmc_hwmon *hwmon = thermal_zone_device_priv(tz);
+	long hottest;
+	int ret;
+
+	if (hwmon->die_count) {
+		ret = macsmc_hwmon_die_hottest(hwmon, temp);
+	} else {
+		/* Older boards describe individual CPU/GPU zones and guard keys. */
+		guard(mutex)(&hwmon->fan.lock);
+		ret = macsmc_hwmon_guard_hottest(hwmon, &hottest);
+		if (!ret)
+			*temp = hottest;
+	}
+	if (ret)
+		return ret;
+
+	/* Some SMCs report placeholders for the GPU while Linux drives it. */
+	if (IS_REACHABLE(CONFIG_APPLE_PMP)) {
+		struct device_node *pmp __free(device_node) =
+			of_parse_phandle(hwmon->dev->of_node, "apple,pmp", 0);
+
+		if (pmp && !apple_pmp_telemetry_get_hotspot(pmp, &hottest))
+			*temp = max_t(long, *temp, hottest);
+	}
+
+	/*
+	 * Smooth rising readings below 95 C so brief spikes (e.g. app launches)
+	 * do not ramp fans abruptly, while sustained loads converge and >= 95 C
+	 * responds immediately.
+	 */
+	guard(mutex)(&hwmon->fan.lock);
+	if (!hwmon->fan.temp_valid || *temp >= 95000 ||
+	    *temp <= hwmon->fan.temp_mc || *temp - hwmon->fan.temp_mc <= 500)
+		hwmon->fan.temp_mc = *temp;
+	else
+		hwmon->fan.temp_mc += (*temp - hwmon->fan.temp_mc) / 3;
+	hwmon->fan.temp_valid = true;
+	*temp = hwmon->fan.temp_mc;
+	return 0;
+}
+
+static int macsmc_fan_max_state(struct thermal_cooling_device *cdev, unsigned long *state)
+{
+	*state = MACSMC_FAN_STATES;
+	return 0;
+}
+
+static int macsmc_fan_get_state(struct thermal_cooling_device *cdev, unsigned long *state)
+{
+	struct macsmc_hwmon *hwmon = cdev->devdata;
+
+	guard(mutex)(&hwmon->fan.lock);
+	*state = hwmon->fan.cooling_state;
+	return 0;
+}
+
+static int macsmc_fan_set_state(struct thermal_cooling_device *cdev, unsigned long state)
+{
+	struct macsmc_hwmon *hwmon = cdev->devdata;
+
+	if (state > MACSMC_FAN_STATES)
+		return -EINVAL;
+
+	guard(mutex)(&hwmon->fan.lock);
+	if (hwmon->fan.stopped)
+		return -EBUSY;
+	if (hwmon->fan.cooling_state != state) {
+		hwmon->fan.cooling_state = state;
+		mod_delayed_work(system_dfl_wq, &hwmon->fan.watch, 0);
+	}
+	return 0;
+}
+
+static const struct thermal_cooling_device_ops macsmc_fan_ops = {
+	.get_max_state = macsmc_fan_max_state,
+	.get_cur_state = macsmc_fan_get_state,
+	.set_cur_state = macsmc_fan_set_state,
+};
+
+static bool macsmc_fan_should_bind(struct thermal_zone_device *tz,
+				   const struct thermal_trip *trip,
+				   struct thermal_cooling_device *cdev,
+				   struct cooling_spec *spec)
+{
+	if (cdev->ops != &macsmc_fan_ops || cdev->devdata != thermal_zone_device_priv(tz))
+		return false;
+
+	/* One fixed state per trip. The core takes the highest reached state. */
+	spec->lower = spec->upper = THERMAL_TRIP_PRIV_TO_INT(trip->priv);
+	return true;
+}
+
+static const struct thermal_zone_device_ops macsmc_fan_zone_ops = {
+	.get_temp = macsmc_fan_get_temp,
+	.should_bind = macsmc_fan_should_bind,
+};
+
+static struct thermal_zone_device *macsmc_fan_register(struct macsmc_hwmon *hwmon)
+{
+	static const struct thermal_zone_params params = {
+		.governor_name = "step_wise",
+		.no_hwmon = true,
+	};
+	struct thermal_trip trips[MACSMC_FAN_STATES];
+	struct thermal_cooling_device *cdev;
+	struct thermal_zone_device *tz;
+	unsigned int i;
+	int ret;
+
+	if (!hwmon->fan.guard_count || !hwmon->fan.guard_limit || !hwmon->fan.guard_hyst)
+		return NULL;
+	for (i = 0; i < hwmon->fan.count; i++)
+		if (hwmon->fan.fans[i].manual_control &&
+		    macsmc_hwmon_fan_controllable(&hwmon->fan.fans[i]))
+			break;
+	if (i == hwmon->fan.count)
+		return NULL;
+
+	cdev = devm_thermal_cooling_device_register(hwmon->dev, "macsmc-fans",
+						    hwmon, &macsmc_fan_ops);
+	if (IS_ERR(cdev))
+		return ERR_CAST(cdev);
+
+	/* 10% of the RPM range at 65 C, full speed at 92 C. Release below 59 C. */
+	for (i = 0; i < ARRAY_SIZE(trips); i++)
+		trips[i] = (struct thermal_trip) {
+			.type = THERMAL_TRIP_ACTIVE,
+			.temperature = 65000 + 3000 * i,
+			.hysteresis = i ? 3000 : 6000,
+			.priv = THERMAL_INT_TO_TRIP_PRIV(i + 1),
+		};
+
+	tz = thermal_zone_device_register_with_trips("macsmc_fans", trips,
+						     ARRAY_SIZE(trips), hwmon,
+						     &macsmc_fan_zone_ops, &params, 0, 3000);
+	if (IS_ERR(tz))
+		return tz;
+	ret = devm_add_action_or_reset(hwmon->dev, macsmc_hwmon_die_unregister, tz);
+	if (!ret)
+		ret = thermal_zone_device_enable(tz);
+	return ret ? ERR_PTR(ret) : tz;
 }
 
 static int macsmc_hwmon_die_register(struct macsmc_hwmon *hwmon)
@@ -2060,12 +2737,15 @@ static int macsmc_hwmon_die_register(struct macsmc_hwmon *hwmon)
 	 * is registered either way: the GPU drivers' governors look it up by its name.
 	 */
 	if (of_property_present(hwmon->dev->of_node, "#thermal-sensor-cells") &&
-	    hwmon->temp.count >= MACSMC_SOC_DIE_SENSOR_ID) {
+	    hwmon->register_thermal_zones && hwmon->temp.count > MACSMC_SOC_DIE_SENSOR_ID) {
 		dev_warn(hwmon->dev, "%u temperature channels reach the SoC die sensor ID %u\n",
 			 hwmon->temp.count, MACSMC_SOC_DIE_SENSOR_ID);
 	} else if (of_property_present(hwmon->dev->of_node, "#thermal-sensor-cells")) {
-		tz = devm_thermal_of_zone_register(hwmon->dev, MACSMC_SOC_DIE_SENSOR_ID, hwmon,
-						   &macsmc_hwmon_die_ops);
+		/* A cpufreq cooling device can expose states without a power model. */
+		tz = devm_thermal_of_zone_register_with_governor(hwmon->dev,
+								 MACSMC_SOC_DIE_SENSOR_ID, hwmon,
+								 &macsmc_hwmon_die_of_ops,
+								 "step_wise");
 		if (!IS_ERR(tz))
 			dev_info(hwmon->dev, "SoC die zone %s (device tree): hottest of%s (%u of %u keys)\n",
 				 thermal_zone_device_type(tz), keys, hwmon->die_count,
@@ -2121,6 +2801,11 @@ static int macsmc_hwmon_die_register(struct macsmc_hwmon *hwmon)
 	return devm_add_action_or_reset(hwmon->dev, macsmc_hwmon_die_unregister, tz);
 }
 #else
+static struct thermal_zone_device *macsmc_fan_register(struct macsmc_hwmon *hwmon)
+{
+	return NULL;
+}
+
 static int macsmc_hwmon_die_register(struct macsmc_hwmon *hwmon)
 {
 	return 0;
@@ -2315,11 +3000,14 @@ static int macsmc_hwmon_cpu_owner_init(struct macsmc_hwmon *hwmon)
 #endif
 
 /*
- * debugfs "keys": every key the SMC reports, with its type, size and flags, and the value of the
- * readable 32-bit float keys whose names start with 'T' (temperatures, in millidegrees Celsius)
- * or 'P' (power, in milliwatts). Which keys a machine has differs even between machines with
- * the same SoC, so this list is how sensors for the device tree are found. Only key metadata is
- * queried and only those float keys are read; nothing is written.
+ * debugfs "keys": every key the SMC reports, with its type, size and flags, and the value of
+ * each readable plain data key: 32-bit floats times 1000 (millidegrees Celsius for 'T' keys,
+ * milliwatts for 'P', millivolts for 'V', milliamps for 'I') and integers of up to 32 bits in
+ * the byte order the SMC returns them. #KEY, which is big-endian, prints the key count; a few
+ * keys that some firmware returns big-endian, such as B0RM, print byte-swapped there. Which
+ * keys a machine has differs even between machines with the same SoC, so this list is how
+ * sensors for the device tree are found. Keys flagged as functions are never read, because
+ * reading one can run an action in the SMC; nothing is written.
  */
 static void macsmc_hwmon_seq_fourcc(struct seq_file *m, u32 code)
 {
@@ -2332,17 +3020,89 @@ static void macsmc_hwmon_seq_fourcc(struct seq_file *m, u32 code)
 	}
 }
 
+static void macsmc_hwmon_seq_value(struct seq_file *m, struct apple_smc *smc, smc_key key,
+				   const struct apple_smc_key_info *info)
+{
+	long value;
+	int ret;
+
+	if (!(info->flags & APPLE_SMC_READABLE) || (info->flags & APPLE_SMC_FUNCTION))
+		return;
+
+	/* The key count is big-endian, unlike the other integer keys. */
+	if (key == SMC_KEY(#KEY)) {
+		seq_printf(m, " %u", smc->key_count);
+		return;
+	}
+
+	switch (info->type_code) {
+	case __SMC_KEY('f', 'l', 't', ' '):
+		if (info->size != sizeof(u32))
+			return;
+		ret = macsmc_hwmon_read_f32_scaled(smc, key, &value, 1000);
+		break;
+	case __SMC_KEY('s', 'i', '8', ' '): {
+		s8 v = 0;
+
+		ret = apple_smc_read_s8(smc, key, &v);
+		value = v;
+		break;
+	}
+	case __SMC_KEY('s', 'i', '1', '6'): {
+		s16 v = 0;
+
+		ret = apple_smc_read_s16(smc, key, &v);
+		value = v;
+		break;
+	}
+	case __SMC_KEY('s', 'i', '3', '2'): {
+		s32 v = 0;
+
+		ret = apple_smc_read_s32(smc, key, &v);
+		value = v;
+		break;
+	}
+	case __SMC_KEY('u', 'i', '8', ' '): {
+		u8 v = 0;
+
+		ret = apple_smc_read_u8(smc, key, &v);
+		value = v;
+		break;
+	}
+	case __SMC_KEY('u', 'i', '1', '6'): {
+		u16 v = 0;
+
+		ret = apple_smc_read_u16(smc, key, &v);
+		value = v;
+		break;
+	}
+	case __SMC_KEY('u', 'i', '3', '2'): {
+		u32 v = 0;
+
+		ret = apple_smc_read_u32(smc, key, &v);
+		value = v;
+		break;
+	}
+	default:
+		return;
+	}
+
+	if (ret < 0)
+		seq_printf(m, " read error %d", ret);
+	else
+		seq_printf(m, " %ld", value);
+}
+
 static int macsmc_hwmon_keys_show(struct seq_file *m, void *unused)
 {
 	struct macsmc_hwmon *hwmon = m->private;
 	struct apple_smc *smc = hwmon->smc;
 	struct apple_smc_key_info info;
 	smc_key key;
-	long value;
 	u32 i;
 	int ret;
 
-	seq_printf(m, "# %u keys: index key type size flags [value: T* in mC, P* in mW]\n",
+	seq_printf(m, "# %u keys: index key type size flags [value: flt x1000, integers as is]\n",
 		   smc->key_count);
 	for (i = 0; i < smc->key_count; i++) {
 		if (fatal_signal_pending(current))
@@ -2362,15 +3122,7 @@ static int macsmc_hwmon_keys_show(struct seq_file *m, void *unused)
 		seq_putc(m, ' ');
 		macsmc_hwmon_seq_fourcc(m, info.type_code);
 		seq_printf(m, " %3u %02x", info.size, info.flags);
-		if (info.type_code == __SMC_KEY('f', 'l', 't', ' ') && info.size == sizeof(u32) &&
-		    (info.flags & APPLE_SMC_READABLE) &&
-		    ((key >> 24) == 'T' || (key >> 24) == 'P')) {
-			ret = macsmc_hwmon_read_f32_scaled(smc, key, &value, 1000);
-			if (ret < 0)
-				seq_printf(m, " read error %d", ret);
-			else
-				seq_printf(m, " %ld", value);
-		}
+		macsmc_hwmon_seq_value(m, smc, key, &info);
 		seq_putc(m, '\n');
 	}
 
@@ -2399,6 +3151,93 @@ static const struct hwmon_channel_info *const macsmc_chip_channel_info =
 static const struct hwmon_channel_info *const macsmc_chip_channel_info_no_tz =
 	HWMON_CHANNEL_INFO(chip, 0);
 
+/* Resolve explicit keys, never the order or spelling of the channel labels. */
+static bool macsmc_hwmon_init_group(struct macsmc_hwmon *hwmon, const char *label,
+				    const char * const *keys, unsigned int count)
+{
+	struct macsmc_hwmon_die_group *group = &hwmon->groups[hwmon->group_count];
+	unsigned int i, j;
+
+	if (!count || count > ARRAY_SIZE(group->members) || !*label || isspace(*label) ||
+	    strlen(label) + sizeof(" max") > sizeof(group->label))
+		return false;
+	for (i = 0; label[i]; i++)
+		if (!isprint(label[i]))
+			return false;
+	snprintf(group->label, sizeof(group->label), "%s max", label);
+	for (i = 0; i < hwmon->group_count; i++)
+		if (!strcmp(group->label, hwmon->groups[i].label))
+			return false;
+
+	for (i = 0; i < count; i++) {
+		struct macsmc_hwmon_sensor *sensor;
+
+		if (strlen(keys[i]) != 4)
+			return false;
+		for (j = 0; j < 4; j++)
+			if (!isalnum(keys[i][j]))
+				return false;
+		/* A temperature child can also expose this key outside the die zone. */
+		for (j = 0; j < hwmon->temp.count; j++) {
+			sensor = &hwmon->temp.sensors[j];
+			if (sensor->die && sensor->macsmc_key == _SMC_KEY(keys[i]))
+				break;
+		}
+		if (j == hwmon->temp.count || !(sensor->info.flags & APPLE_SMC_READABLE) ||
+		    (sensor->info.flags & APPLE_SMC_FUNCTION) ||
+		    sensor->info.type_code != __SMC_KEY('f', 'l', 't', ' ') ||
+		    sensor->info.size != sizeof(u32))
+			return false;
+		for (j = 0; j < i; j++)
+			if (group->members[j] == sensor)
+				return false;
+		group->members[i] = sensor;
+	}
+
+	group->count = count;
+	hwmon->group_count++;
+	return true;
+}
+
+static void macsmc_hwmon_parse_groups(struct macsmc_hwmon *hwmon)
+{
+	struct device_node *np = hwmon->dev->of_node;
+	const char *keys[MACSMC_MAX_DIE_KEYS], *label;
+	unsigned int groups = 0;
+	int count;
+
+	for_each_child_of_node_with_prefix(np, child, "die-group-")
+		groups++;
+	if (!groups || !hwmon->die_count)
+		return;
+#if IS_ENABLED(CONFIG_THERMAL)
+	if (of_property_present(np, "#thermal-sensor-cells") &&
+	    hwmon->temp.count + groups > MACSMC_SOC_DIE_SENSOR_ID) {
+		dev_warn(hwmon->dev, "Die groups would overlap the SoC die sensor ID\n");
+		return;
+	}
+#endif
+
+	hwmon->groups = devm_kcalloc(hwmon->dev, groups, sizeof(*hwmon->groups), GFP_KERNEL);
+	if (!hwmon->groups)
+		return;
+
+	for_each_child_of_node_with_prefix(np, child, "die-group-") {
+		if (hwmon->group_count >= groups)
+			break;
+		if (!of_device_is_available(child))
+			continue;
+		count = of_property_count_strings(child, "apple,sensor-keys");
+		if (count <= 0 || count > ARRAY_SIZE(keys) ||
+		    of_property_read_string_array(child, "apple,sensor-keys",
+						  keys, count) != count ||
+		    of_property_count_strings(child, "label") != 1 ||
+		    of_property_read_string(child, "label", &label) ||
+		    !macsmc_hwmon_init_group(hwmon, label, keys, count))
+			dev_warn(hwmon->dev, "Skipping invalid or incomplete %pOFn\n", child);
+	}
+}
+
 static int macsmc_hwmon_create_infos(struct macsmc_hwmon *hwmon)
 {
 	struct hwmon_channel_info *channel_info;
@@ -2411,8 +3250,8 @@ static int macsmc_hwmon_create_infos(struct macsmc_hwmon *hwmon)
 	if (hwmon->curr.count) {
 		channel_info = &hwmon->curr.channel_info;
 		channel_info->type = hwmon_curr;
-		channel_info->config = devm_kcalloc(hwmon->dev, hwmon->curr.count + 1,
-						    sizeof(u32), GFP_KERNEL);
+		channel_info->config = devm_kzalloc_objs(hwmon->dev, u32,
+							 hwmon->curr.count + 1);
 		if (!channel_info->config)
 			return -ENOMEM;
 
@@ -2423,8 +3262,8 @@ static int macsmc_hwmon_create_infos(struct macsmc_hwmon *hwmon)
 	if (hwmon->fan.count) {
 		channel_info = &hwmon->fan.channel_info;
 		channel_info->type = hwmon_fan;
-		channel_info->config = devm_kcalloc(hwmon->dev, hwmon->fan.count + 1,
-						    sizeof(u32), GFP_KERNEL);
+		channel_info->config = devm_kzalloc_objs(hwmon->dev, u32,
+							 hwmon->fan.count + 1);
 		if (!channel_info->config)
 			return -ENOMEM;
 
@@ -2435,8 +3274,8 @@ static int macsmc_hwmon_create_infos(struct macsmc_hwmon *hwmon)
 	if (hwmon->power.count) {
 		channel_info = &hwmon->power.channel_info;
 		channel_info->type = hwmon_power;
-		channel_info->config = devm_kcalloc(hwmon->dev, hwmon->power.count + 1,
-						    sizeof(u32), GFP_KERNEL);
+		channel_info->config = devm_kzalloc_objs(hwmon->dev, u32,
+							 hwmon->power.count + 1);
 		if (!channel_info->config)
 			return -ENOMEM;
 
@@ -2445,22 +3284,29 @@ static int macsmc_hwmon_create_infos(struct macsmc_hwmon *hwmon)
 	}
 
 	if (hwmon->temp.count) {
-		channel_info = &hwmon->temp.channel_info;
-		channel_info->type = hwmon_temp;
-		channel_info->config = devm_kcalloc(hwmon->dev, hwmon->temp.count + 1,
-						    sizeof(u32), GFP_KERNEL);
-		if (!channel_info->config)
+		unsigned int count = hwmon->temp.count + hwmon->group_count;
+		unsigned int j;
+		u32 *configs;
+
+		configs = devm_kzalloc_objs(hwmon->dev, u32, count + 1);
+		if (!configs)
 			return -ENOMEM;
 
-		macsmc_hwmon_populate_configs((u32 *)channel_info->config, &hwmon->temp);
+		macsmc_hwmon_populate_configs(configs, &hwmon->temp);
+		for (j = hwmon->temp.count; j < count; j++)
+			configs[j] = HWMON_T_INPUT | HWMON_T_LABEL;
+
+		channel_info = &hwmon->temp.channel_info;
+		channel_info->type = hwmon_temp;
+		channel_info->config = configs;
 		hwmon->channel_infos[i++] = channel_info;
 	}
 
 	if (hwmon->volt.count) {
 		channel_info = &hwmon->volt.channel_info;
 		channel_info->type = hwmon_in;
-		channel_info->config = devm_kcalloc(hwmon->dev, hwmon->volt.count + 1,
-						    sizeof(u32), GFP_KERNEL);
+		channel_info->config = devm_kzalloc_objs(hwmon->dev, u32,
+							 hwmon->volt.count + 1);
 		if (!channel_info->config)
 			return -ENOMEM;
 
@@ -2503,6 +3349,27 @@ static u32 macsmc_hwmon_fan_fault_mask(struct apple_smc *smc)
 	return le32_to_cpu(mask);
 }
 
+/* No worker may outlive teardown. Give a posted write time to finish. */
+static void macsmc_hwmon_fans_teardown(void *data)
+{
+	struct macsmc_hwmon *hwmon = data;
+	unsigned int delay;
+	int ret = 0;
+
+	macsmc_hwmon_fans_restore_action(hwmon);
+	scoped_guard(mutex, &hwmon->fan.lock) {
+		if (!hwmon->fan.manual && !hwmon->fan.unlocked)
+			return;
+	}
+	for (delay = 100; delay <= 800; delay *= 2) {
+		msleep(delay);
+		ret = macsmc_hwmon_fans_restore(hwmon);
+		if (!ret)
+			return;
+	}
+	dev_err(hwmon->dev, "Fan release unconfirmed at teardown (%d)\n", ret);
+}
+
 static int macsmc_hwmon_probe(struct platform_device *pdev)
 {
 	struct apple_smc *smc = dev_get_drvdata(pdev->dev.parent);
@@ -2517,14 +3384,14 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	if (!pdev->dev.of_node)
 		return -ENODEV;
 
-	hwmon = devm_kzalloc(&pdev->dev, sizeof(*hwmon),
-			     GFP_KERNEL);
+	hwmon = devm_kzalloc_obj(&pdev->dev, *hwmon);
 	if (!hwmon)
 		return -ENOMEM;
 
 	hwmon->dev = &pdev->dev;
 	hwmon->smc = smc;
-	hwmon->register_thermal_zones = true;
+	hwmon->register_thermal_zones = !of_property_read_bool(pdev->dev.of_node,
+							       "apple,discover-temperatures");
 	platform_set_drvdata(pdev, hwmon);
 
 	ret = devm_mutex_init(&pdev->dev, &hwmon->fan.lock);
@@ -2554,10 +3421,15 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	    macsmc_hwmon_parse_fan_assist(hwmon->dev->of_node, &hwmon->fan_assist))
 		hwmon->fan_assist_valid = true;
 
-	if (hwmon->die_count &&
-	    macsmc_hwmon_parse_die_limits(hwmon->dev->of_node, &hwmon->die_passive_mc,
-					  &hwmon->die_hot_mc))
-		hwmon->die_limits_valid = true;
+	if (hwmon->die_count) {
+		if (macsmc_hwmon_parse_die_limits(hwmon->dev->of_node,
+						  &hwmon->die_passive_mc,
+						  &hwmon->die_hot_mc))
+			hwmon->die_limits_valid = true;
+		else
+			dev_warn_once(hwmon->dev,
+				      "DT missing apple,soc-die-{passive,hot}-millicelsius; macsmc_soc_die has no thermal trips\n");
+	}
 
 	if (!hwmon->curr.count && !hwmon->fan.count &&
 	    !hwmon->power.count && !hwmon->temp.count &&
@@ -2571,6 +3443,7 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	if (hwmon->fan.count)
 		macsmc_hwmon_parse_guard_keys(hwmon);
 
+	macsmc_hwmon_parse_groups(hwmon);
 	ret = macsmc_hwmon_create_infos(hwmon);
 	if (ret)
 		return ret;
@@ -2584,12 +3457,14 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 
 		if (!apple_smc_get_key_info(smc, SMC_KEY(Ftst), &info) &&
 		    info.type_code == __SMC_KEY('u', 'i', '8', ' ') &&
-		    (info.flags & APPLE_SMC_WRITABLE))
+		    (info.flags & APPLE_SMC_WRITABLE)) {
 			hwmon->fan.unlock_key = SMC_KEY(Ftst);
+			hwmon->fan.unlock_readable = !!(info.flags & APPLE_SMC_READABLE);
+		}
 
 		/* Runs after the hwmon device is gone, so no write races it. */
 		ret = devm_add_action_or_reset(&pdev->dev,
-					       macsmc_hwmon_fans_restore_action, hwmon);
+					       macsmc_hwmon_fans_teardown, hwmon);
 		if (ret)
 			return ret;
 	}
@@ -2612,9 +3487,15 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	ret = PTR_ERR_OR_ZERO(macsmc_fan_register(hwmon));
+	if (ret)
+		return dev_err_probe(hwmon->dev, ret, "Registering active fan cooling failed\n");
+
 	ret = macsmc_hwmon_cpu_owner_init(hwmon);
 	if (ret)
 		return ret;
+
+	device_enable_async_suspend(hwmon->dev);
 
 	dev_dbg(hwmon->dev, "Registered SMC hwmon device. Sensors:\n");
 	dev_dbg(hwmon->dev,
@@ -2637,13 +3518,23 @@ static void macsmc_hwmon_shutdown(struct platform_device *pdev)
 	struct macsmc_hwmon *hwmon = platform_get_drvdata(pdev);
 
 	if (hwmon)
-		macsmc_hwmon_fans_restore_action(hwmon);
+		macsmc_hwmon_fans_teardown(hwmon);
 }
 
 static int macsmc_hwmon_suspend(struct device *dev)
 {
-	macsmc_hwmon_fans_restore_action(dev_get_drvdata(dev));
-	return 0;
+	struct macsmc_hwmon *hwmon = dev_get_drvdata(dev);
+	int ret;
+
+	ret = macsmc_hwmon_fans_stop(hwmon);
+	if (!ret)
+		return 0;
+
+	/* PM will not resume the device that vetoed suspend. */
+	guard(mutex)(&hwmon->fan.lock);
+	hwmon->fan.stopped = false;
+	schedule_delayed_work(&hwmon->fan.watch, msecs_to_jiffies(MACSMC_FAN_WATCH_MS));
+	return ret;
 }
 
 /* Manual requests end at suspend; resume never writes fan keys. */
@@ -2651,8 +3542,12 @@ static int macsmc_hwmon_resume(struct device *dev)
 {
 	struct macsmc_hwmon *hwmon = dev_get_drvdata(dev);
 
+	scoped_guard(mutex, &hwmon->die_lock)
+		hwmon->die_cache_valid = false;
+
 	guard(mutex)(&hwmon->fan.lock);
 	hwmon->fan.stopped = false;
+	hwmon->fan.temp_valid = false;
 	return 0;
 }
 
@@ -2665,6 +3560,7 @@ static struct platform_driver macsmc_hwmon_driver = {
 	.driver = {
 		.name = "macsmc-hwmon",
 		.of_match_table = macsmc_hwmon_of_table,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 		.pm = pm_sleep_ptr(&macsmc_hwmon_pm_ops),
 	},
 };

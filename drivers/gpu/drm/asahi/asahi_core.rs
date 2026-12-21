@@ -10,6 +10,8 @@ mod channel;
 mod cleanup;
 mod debug;
 mod driver;
+#[path = "../aurora/fw_compat.rs"]
+mod fw_compat;
 mod event;
 mod file;
 mod float;
@@ -30,6 +32,8 @@ mod g16;
 mod g18;
 #[cfg(CONFIG_DRM_ASAHI_M5)]
 mod m5;
+#[cfg(any(CONFIG_DRM_ASAHI_G18, CONFIG_DRM_ASAHI_M5))]
+pub(crate) mod sksm;
 mod boot_memory;
 mod gpu;
 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
@@ -48,10 +52,12 @@ mod microseq;
 mod mmu;
 mod object;
 mod pgtable;
+mod pmgr;
 mod queue;
 mod queue_share;
 mod regs;
 mod retain;
+mod rt_scs;
 mod slotalloc;
 mod stats;
 mod stats_busy;
@@ -112,8 +118,6 @@ impl kernel::InPlaceModule for DriverModule {
     fn init(module: &'static kernel::ThisModule) -> impl PinInit<Self, Error> {
         // SAFETY: Module init runs once, before either adapter is registered below.
         unsafe { binding::init() };
-        // SAFETY: Module init runs once, before either adapter is registered below.
-        unsafe { boot_memory::init() };
         // SAFETY: Module init runs once, before either adapter is registered below.
         unsafe { queue_share::init() };
         // SAFETY: Module init runs once, before either adapter is registered below.
@@ -199,7 +203,7 @@ module! {
         },
         compute_timeout_max_ms: u32 {
             default: 30000,
-            description: "G17: longest compute watchdog allowance a queue may set, ms (floor 2000)",
+            description: "G17/G18: longest compute watchdog allowance a queue may set, ms (floor 2000 on G17, 10000 on G18)",
         },
         g15_deadline_ms: u32 {
             default: 5000,
@@ -285,6 +289,14 @@ module! {
         g16_recovery: u32 {
             default: 1,
             description: "G16: answer qualified firmware recovery handshakes",
+        },
+        g13_g14_support: i32 {
+            default: -1,
+            description: "M1/M2 (G13/G14) binding (-1=auto: enabled, 0=disabled, 1=enabled)",
+        },
+        g15_plus_support: i32 {
+            default: -1,
+            description: "M3+ binding (-1=auto: yield to compatible DRM_AURORA, 0=off, 1=on)",
         },
     },
 }

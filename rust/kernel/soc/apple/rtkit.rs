@@ -31,6 +31,8 @@ use core::ptr;
 use macros::vtable;
 
 register! {
+    base: Region<0x4000>;
+
     /// ASC CPU control register
     pub ASC_CPU_CONTROL(u32) @ 0x44 {
         /// CPU run bit.
@@ -66,6 +68,9 @@ pub trait Operations {
     /// acknowledged by sending the request back unchanged, and the crashlog endpoint is started
     /// before the endpoint map is acknowledged.
     const COPROC_PLACES_BUFFERS: bool = false;
+
+    /// Host allocations use device VAs sign-extended from the buffer reply field.
+    const SIGNED_IOVA: bool = false;
 
     /// Whether [`Operations::recv_message_early`] is safe in raw hard-IRQ context
     /// (no allocations, no sleeping locks, no non-raw spinlocks).
@@ -223,6 +228,10 @@ impl<T: Operations> RtKit<T> {
     const VTABLE: bindings::apple_rtkit_ops = bindings::apple_rtkit_ops {
         flags: (if T::COPROC_PLACES_BUFFERS {
             bindings::APPLE_RTKIT_COPROC_PLACES_BUFFERS
+        } else {
+            0
+        }) | (if T::SIGNED_IOVA {
+            bindings::APPLE_RTKIT_SIGNED_IOVA
         } else {
             0
         }) | (if T::RECV_MESSAGE_EARLY_RAW {

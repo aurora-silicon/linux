@@ -1,27 +1,36 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * Software camera indicator: a kernel-owned swap layer on the internal panel.
+ * Capture indicator: a kernel-owned swap surface on the internal panel.
  *
- * Firmware capture waits for the matching DCP present. Userspace has no
- * plane, property or ioctl for this layer. The gate is kernel-enforced and
- * protects against userspace with a trusted kernel.
+ * The capture privacy core (drivers/misc/capture_privacy.c) decides which
+ * captures run; this display is its provider. The indicator is not a DRM
+ * plane. The driver draws it into an immutable buffer of its own and every
+ * swap of the CRTC fills a reserved swap slot with it, whatever the
+ * compositor commits, so no userspace commit can drop, move or cover it.
+ * A completed swap that carried an image reports that image's request to
+ * the core, which admits a capture only then.
+ *
+ * The gate protects against userspace with a trusted kernel. It is not the
+ * hardware-composited secure layer some Apple devices have.
  */
 #include <linux/jiffies.h>
+#include <linux/kobject.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/sysfs.h>
 #include <linux/workqueue.h>
 #include <linux/soc/apple/display.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
-#include <drm/drm_atomic_uapi.h>
-#include <drm/drm_blend.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_modeset_lock.h>
+
+#include <kunit/static_stub.h>
 
 #include "dcp.h"
 #include "dcp-internal.h"
@@ -30,35 +39,80 @@
 #include "plane.h"
 #include "trace.h"
 
-#define IND_PRESENT_TIMEOUT	msecs_to_jiffies(1000)
-#define IND_FADE_INTERVAL	msecs_to_jiffies(24)
+/*
+ * The swap's surface id for the indicator slot. Planes use their DRM object
+ * id, which the DRM core allocates from 1 upwards: this one is far above any.
+ */
+#define DCP_INDICATOR_SURFACE_ID	0xfffe
 
-static void dcp_indicator_watch(struct work_struct *work);
-static void dcp_indicator_fade(struct work_struct *work);
-static void dcp_indicator_resume(struct work_struct *work);
-static void dcp_indicator_retry(struct work_struct *work);
+static_assert(DCP_IND_STYLE_AUTO == CAPTURE_PRIVACY_STYLE_AUTO);
+static_assert(DCP_IND_STYLE_OUTLINE == CAPTURE_PRIVACY_STYLE_OUTLINE);
+static_assert(DCP_IND_STYLE_DOT == CAPTURE_PRIVACY_STYLE_DOT);
+static_assert(DCP_PRIVACY_CAMERA == CAPTURE_PRIVACY_CAMERA);
+static_assert(DCP_PRIVACY_HQ_MIC == CAPTURE_PRIVACY_MIC);
+static_assert(DCP_PRIVACY_RAW_MIC == CAPTURE_PRIVACY_MIC_RAW);
+static_assert(DCP_IND_MASK_CAMERA == CAPTURE_PRIVACY_CAMERA);
+static_assert(DCP_IND_MASK_MIC == (CAPTURE_PRIVACY_MIC | CAPTURE_PRIVACY_MIC_RAW));
+static_assert(DCP_PRIVACY_MIN_DOT_PT == CAPTURE_PRIVACY_MIN_DOT_PT);
+static_assert(DCP_PRIVACY_MAX_DOT_PT == CAPTURE_PRIVACY_MAX_DOT_PT);
+static_assert(DCP_PRIVACY_MIN_SPRITE_DIM == CAPTURE_PRIVACY_MIN_SPRITE_DIM);
+static_assert(DCP_PRIVACY_MAX_SPRITE_WIDTH == CAPTURE_PRIVACY_MAX_SPRITE_WIDTH);
+static_assert(DCP_PRIVACY_MAX_SPRITE_HEIGHT == CAPTURE_PRIVACY_MAX_SPRITE_HEIGHT);
+
+static void dcp_indicator_kick(struct work_struct *work);
+static void dcp_indicator_notify(struct work_struct *work);
+static enum dcp_ind_panel dcp_indicator_panel(const struct apple_dcp *dcp);
+
+/* Its funcs mark the kernel's own images; no userspace framebuffer has them. */
+static const struct drm_framebuffer_funcs dcp_indicator_fb_funcs = {
+	.destroy = drm_gem_fb_destroy,
+};
+
+static struct dcp_indicator_frame *dcp_indicator_frame_of(struct drm_framebuffer *fb)
+{
+	if (!fb || fb->funcs != &dcp_indicator_fb_funcs)
+		return NULL;
+	return container_of(fb, struct dcp_indicator_frame, fb);
+}
+
+void dcp_indicator_frame_put(struct dcp_indicator_frame *frame)
+{
+	if (frame)
+		drm_framebuffer_put(&frame->fb);
+}
+
+static struct dcp_indicator_frame *dcp_indicator_frame_get(struct dcp_indicator_frame *frame)
+{
+	if (frame)
+		drm_framebuffer_get(&frame->fb);
+	return frame;
+}
+
+/*
+ * Called right after every allocation of a DCP (the pipe, iBoot and failsafe
+ * probes; the M4 backend hangs off one of those), before any probe path can
+ * return early: the CRTC hooks and unbind take this state on every DCP.
+ */
+void dcp_indicator_init(struct apple_dcp *dcp)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+
+	spin_lock_init(&ci->lock);
+	mutex_init(&ci->build);
+	mutex_init(&ci->notify_lock);
+	INIT_WORK(&ci->kick, dcp_indicator_kick);
+	INIT_WORK(&ci->notify, dcp_indicator_notify);
+}
 
 int dcp_indicator_probe(struct apple_dcp *dcp)
 {
 	struct dcp_camera_indicator *ci = &dcp->camera_ind;
-	u32 surf;
 	unsigned long top_surf = find_last_bit(dcp->iomfb_surfaces, SWAP_SURFACES);
-
-	spin_lock_init(&ci->lock);
-	mutex_init(&ci->ctl);
-	init_waitqueue_head(&ci->presented);
-	INIT_DELAYED_WORK(&ci->watch, dcp_indicator_watch);
-	INIT_DELAYED_WORK(&ci->fade, dcp_indicator_fade);
-	INIT_WORK(&ci->resume, dcp_indicator_resume);
-	INIT_WORK(&ci->retry, dcp_indicator_retry);
+	u32 surf;
 
 	if (of_property_read_u32(dcp->dev->of_node, "apple,camera-indicator-surface", &surf))
 		return 0;
-	/* The swap_done hook that confirms the indicator is on the non-H17G presents only. */
-	if (dcp_camera_indicator_unsupported(&dcp->hw)) {
-		dev_warn(dcp->dev, "no camera indicator: this DCP profile has no swap_done hook\n");
-		return 0;
-	}
+	ci->described = true;
 	/* find_last_bit is the bitmap size when no userspace slot is enabled. */
 	if (surf >= SWAP_SURFACES || (top_surf != SWAP_SURFACES && surf <= top_surf))
 		return dev_err_probe(dcp->dev, -EINVAL,
@@ -69,106 +123,439 @@ int dcp_indicator_probe(struct apple_dcp *dcp)
 	return 0;
 }
 
+/* Drop every image this display holds. The H17 scanout snapshots hold their own. */
+static void dcp_indicator_drop_frames(struct dcp_camera_indicator *ci)
+{
+	struct dcp_indicator_frame *cur, *pending, *presented;
+	unsigned long flags;
+
+	spin_lock_irqsave(&ci->lock, flags);
+	cur = ci->cur;
+	pending = ci->pending;
+	presented = ci->presented;
+	ci->cur = ci->pending = ci->presented = NULL;
+	spin_unlock_irqrestore(&ci->lock, flags);
+	dcp_indicator_frame_put(cur);
+	dcp_indicator_frame_put(pending);
+	dcp_indicator_frame_put(presented);
+}
+
+static void dcp_indicator_publish(struct apple_dcp *dcp,
+				  const struct dcp_indicator_frame *frame)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	struct dcp_ind_visible vis = {};
+	unsigned long flags;
+
+	if (frame)
+		vis = dcp_ind_visible_from_frame_ex(frame->shown.mask, frame->used_dot,
+						    frame->used_custom,
+						    dcp_indicator_panel(dcp),
+						    frame->geometry.scanout_y,
+						    frame->vis.x, frame->vis.y,
+						    frame->vis.w, frame->vis.h);
+	spin_lock_irqsave(&ci->lock, flags);
+	if (ci->bound && !dcp_ind_visible_equal(ci->visible, vis)) {
+		ci->visible = vis;
+		schedule_work(&ci->notify);
+	}
+	spin_unlock_irqrestore(&ci->lock, flags);
+}
+
+static void dcp_indicator_notify(struct work_struct *work)
+{
+	struct dcp_camera_indicator *ci = container_of(work, struct dcp_camera_indicator, notify);
+	struct dcp_ind_visible vis;
+	char env_buf[96];
+	char *envp[2] = { env_buf, NULL };
+	unsigned long flags;
+
+	spin_lock_irqsave(&ci->lock, flags);
+	vis = ci->visible;
+	spin_unlock_irqrestore(&ci->lock, flags);
+
+	snprintf(env_buf, sizeof(env_buf), "CAPTURE_INDICATOR=%s %u %u %u %u %s",
+		 dcp_ind_visible_state_name(vis.state),
+		 vis.x, vis.y, vis.width, vis.height,
+		 dcp_ind_visible_style_name(vis.style));
+
+	guard(mutex)(&ci->notify_lock);
+	if (!ci->kdev)
+		return;
+	sysfs_notify(&ci->kdev->kobj, NULL, "capture_indicator");
+	kobject_uevent_env(&ci->kdev->kobj, KOBJ_CHANGE, envp);
+}
+
+void dcp_indicator_connector_register(struct apple_dcp *dcp, struct device *kdev)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+
+	guard(mutex)(&ci->notify_lock);
+	ci->kdev = kdev;
+}
+
+void dcp_indicator_connector_unregister(struct apple_dcp *dcp)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+
+	scoped_guard(mutex, &ci->notify_lock)
+		ci->kdev = NULL;
+	cancel_work_sync(&ci->notify);
+}
+
+ssize_t dcp_indicator_sysfs_show(struct apple_dcp *dcp, char *buf)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	struct dcp_ind_visible vis;
+	unsigned long flags;
+
+	spin_lock_irqsave(&ci->lock, flags);
+	vis = ci->visible;
+	spin_unlock_irqrestore(&ci->lock, flags);
+
+	return sysfs_emit(buf, "%s %u %u %u %u %s\n",
+			  dcp_ind_visible_state_name(vis.state),
+			  vis.x, vis.y, vis.width, vis.height,
+			  dcp_ind_visible_style_name(vis.style));
+}
+
+static void dcp_indicator_notify_ready(struct capture_privacy_provider *cp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_indicator_notify_ready, cp);
+
+	capture_privacy_output_ready(cp);
+}
+
+static void dcp_indicator_notify_lost(struct capture_privacy_provider *cp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_indicator_notify_lost, cp);
+
+	capture_privacy_output_lost(cp);
+}
+
 /*
  * From the DCP's component unbind, while the DCP and the drm_device are both
- * alive: a drmm action would run after the DCP's memory is gone. surf and
- * has_surf come from the device tree, so the next bind builds the plane again.
- * A request that is still wanted is kept: the first present after the next
- * bind asks for the indicator again.
+ * alive. The provider goes first, so the core asks nothing of a display that
+ * is going away; captures it admitted are handled by the core's panel-off
+ * policy, and the next bind registers again and re-arms them.
  */
 void dcp_indicator_release(struct apple_dcp *dcp)
 {
 	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	struct capture_privacy_theme *old_theme;
 	unsigned long flags;
+	bool unregister;
 
-	if (!ci->has_surf)
-		return;
-	scoped_guard(mutex, &ci->ctl) {
-		spin_lock_irqsave(&ci->lock, flags);
-		ci->plane = NULL;
-		dcp_ind_slot_reset(&ci->slot);
-		dcp_ind_suspend(&ci->state);
-		spin_unlock_irqrestore(&ci->lock, flags);
-	}
-	/* No work can be queued once the plane has been cleared under lock. */
-	cancel_delayed_work_sync(&ci->watch);
-	cancel_delayed_work_sync(&ci->fade);
-	cancel_work_sync(&ci->retry);
-	cancel_work_sync(&ci->resume);
-}
-
-/* Its funcs name the kernel's own framebuffer; userspace cannot create one with them. */
-const struct drm_framebuffer_funcs dcp_indicator_fb_funcs = {
-	.destroy = drm_gem_fb_destroy,
-	.create_handle = drm_gem_fb_create_handle,
-};
-
-void dcp_indicator_attach_plane(struct apple_dcp *dcp, struct drm_plane *plane)
-{
-	struct dcp_camera_indicator *ci = &dcp->camera_ind;
-	unsigned long flags;
-
-	to_apple_plane(plane)->indicator = true;
-	guard(mutex)(&ci->ctl);
 	spin_lock_irqsave(&ci->lock, flags);
-	ci->plane = plane;
+	unregister = ci->cp_registered;
+	ci->cp_registered = false;
 	spin_unlock_irqrestore(&ci->lock, flags);
+	if (unregister)
+		capture_privacy_provider_unregister(&ci->cp);
+	spin_lock_irqsave(&ci->lock, flags);
+	WRITE_ONCE(ci->bound, false);
+	ci->lit = false;
+	ci->want = (struct dcp_ind_presentation){};
+	old_theme = ci->want_theme;
+	ci->want_theme = NULL;
+	ci->visible = (struct dcp_ind_visible){};
+	spin_unlock_irqrestore(&ci->lock, flags);
+	capture_privacy_theme_put(old_theme);
+	cancel_work_sync(&ci->kick);
+	cancel_work_sync(&ci->notify);
+	dcp_indicator_drop_frames(ci);
 }
 
-struct dcp_indicator_frame {
-	/* drm_gem_fb_destroy() frees this allocation through fb. */
-	struct drm_framebuffer fb;
-	struct dcp_ind_presentation presentation;
-	u16 mode_width, mode_height;
-	u16 scanout_y;
-	u16 x, y;
-	unsigned int level;
-	bool premultiplied;
+static enum dcp_ind_panel dcp_indicator_panel(const struct apple_dcp *dcp)
+{
+	const struct dcp_panel_cutout *dt = &dcp->cutout;
+
+	if (!dt->width)
+		return DCP_IND_PANEL_BASIC;
+	return dt->y ? DCP_IND_PANEL_PILL : DCP_IND_PANEL_NOTCH;
+}
+
+/* The geometry a swap of @cs scans out. */
+static struct dcp_ind_geometry dcp_indicator_geometry(const struct apple_dcp *dcp,
+						      const struct drm_crtc_state *cs)
+{
+	const struct drm_display_mode *phys = dcp_crtc_phys_mode(cs);
+	u32 panel_rows = READ_ONCE(dcp->notch_panel_rows);
+	u32 scanout_y = dcp->notch_height;
+
+	if (!scanout_y)
+		scanout_y = dcp_notch_offset(phys, panel_rows ?: dcp->cutout.panel_height,
+					     dcp->notch_rows);
+	return (struct dcp_ind_geometry){
+		.mode_width = phys->hdisplay,
+		.mode_height = phys->vdisplay,
+		.scanout_y = scanout_y,
+		/* The H17P swap surface has no is_premultiplied flag. */
+		.premultiplied = dcp->fw_compat != DCP_FIRMWARE_H17P,
+	};
+}
+
+static const struct capture_privacy_sprite *
+dcp_indicator_theme_sprite(const struct capture_privacy_theme *theme, u32 mask)
+{
+	bool cam = !!(mask & CAPTURE_PRIVACY_CAMERA);
+	bool hq = !!(mask & CAPTURE_PRIVACY_MIC);
+	bool raw = !!(mask & CAPTURE_PRIVACY_MIC_RAW);
+
+	if (!theme || !mask)
+		return NULL;
+	if (cam && (hq || raw))
+		return theme->sprites[CAPTURE_PRIVACY_SLOT_BOTH];
+	if (cam)
+		return theme->sprites[CAPTURE_PRIVACY_SLOT_CAMERA];
+	if (raw && !hq)
+		return theme->sprites[CAPTURE_PRIVACY_SLOT_MIC_RAW] ?:
+		       theme->sprites[CAPTURE_PRIVACY_SLOT_MIC];
+	return theme->sprites[CAPTURE_PRIVACY_SLOT_MIC];
+}
+
+static struct dcp_privacy_palette
+dcp_indicator_theme_palette(const struct capture_privacy_theme *theme)
+{
+	struct dcp_privacy_palette pal = dcp_privacy_default_palette();
+
+	if (theme) {
+		if (theme->camera_rgb)
+			pal.camera = theme->camera_rgb;
+		if (theme->mic_rgb)
+			pal.hq_mic = theme->mic_rgb;
+		if (theme->mic_raw_rgb)
+			pal.raw_mic = theme->mic_raw_rgb;
+	}
+	return pal;
+}
+
+static void dcp_indicator_bounds_meta(const struct apple_dcp *dcp,
+				      struct dcp_ind_geometry geo,
+				      struct dcp_privacy_rect *aperture,
+				      const struct dcp_privacy_rect **cutout_out,
+				      int *join_left, int *join_right,
+				      struct dcp_privacy_corners *corners)
+{
+	const struct dcp_panel_cutout *dt = &dcp->cutout;
+	const struct dcp_panel_geometry *pg = &dcp->panel_geom;
+
+	*cutout_out = NULL;
+	*join_left = 0;
+	*join_right = 0;
+	*corners = (struct dcp_privacy_corners){};
+
+	if (dt->width && dt->panel_width == geo.mode_width &&
+	    dt->panel_height == geo.mode_height + geo.scanout_y) {
+		*aperture = (struct dcp_privacy_rect){
+			.x = dt->x, .y = dt->y,
+			.width = dt->width, .height = dt->height,
+			.top_radius = dt->top_radius, .bottom_radius = dt->bottom_radius,
+		};
+		*cutout_out = aperture;
+	}
+	if (pg->valid && pg->panel_width == geo.mode_width &&
+	    pg->panel_height == geo.mode_height + geo.scanout_y) {
+		*join_left = pg->cutout_join_left;
+		*join_right = pg->cutout_join_right;
+		if (pg->corners.valid) {
+			*corners = (struct dcp_privacy_corners){
+				.top_left = pg->corners.top_left,
+				.top_right = pg->corners.top_right,
+				.bottom_right = pg->corners.bottom_right,
+				.bottom_left = pg->corners.bottom_left,
+				.valid = true,
+			};
+		}
+	}
+}
+
+struct dcp_ind_render_plan {
+	const struct capture_privacy_sprite *sprite;
+	struct dcp_privacy_palette pal;
+	struct dcp_privacy_layout outline;
+	struct dcp_privacy_dot dot;
+	struct dcp_privacy_sprite_place sp;
+	bool use_custom;
+	bool use_dot;
+	int left, top, width, height;
 };
 
-static struct drm_framebuffer *
-dcp_indicator_create_frame(struct drm_device *drm, const struct dcp_privacy_layout *g,
-			   const struct drm_display_mode *phys, u16 scanout_y,
-			   bool premultiplied, struct dcp_ind_presentation presentation,
-			   unsigned int level)
+static bool dcp_indicator_plan_theme(const struct apple_dcp *dcp,
+				     struct dcp_ind_presentation shown,
+				     struct dcp_ind_geometry geo,
+				     const struct capture_privacy_theme *theme,
+				     struct dcp_ind_render_plan *plan)
 {
+	struct dcp_privacy_rect aperture;
+	const struct dcp_privacy_rect *cutout;
+	struct dcp_privacy_corners corners;
+	const struct capture_privacy_sprite *sprite;
+	int join_left, join_right, scale;
+	bool abs_place;
+
+	if (!theme)
+		return false;
+
+	*plan = (struct dcp_ind_render_plan){};
+	dcp_indicator_bounds_meta(dcp, geo, &aperture, &cutout,
+				  &join_left, &join_right, &corners);
+	scale = dcp_privacy_dot_scale(geo.mode_width, dcp->panel.width_mm);
+	abs_place = theme->placement == CAPTURE_PRIVACY_PLACE_ABS;
+
+	sprite = dcp_indicator_theme_sprite(theme, shown.mask);
+	if (sprite) {
+		if (!dcp_privacy_sprite_layout(geo.mode_width, geo.mode_height,
+					       geo.scanout_y, dcp->notch_rows,
+					       scale, cutout, join_left, join_right,
+					       &corners, sprite->width, sprite->height,
+					       sprite->vis_x, sprite->vis_y,
+					       sprite->vis_w, sprite->vis_h,
+					       abs_place, theme->pos_x, theme->pos_y,
+					       shown.dx_pt, shown.dy_pt, &plan->sp))
+			return false;
+		plan->sprite = sprite;
+		plan->use_custom = true;
+		plan->left = plan->sp.surf_x;
+		plan->top = plan->sp.surf_y;
+		plan->width = plan->sp.surf_w;
+		plan->height = plan->sp.surf_h;
+		return true;
+	}
+
+	plan->pal = dcp_indicator_theme_palette(theme);
+	if (shown.shape == DCP_IND_SHAPE_DOT ||
+	    (abs_place && shown.shape != DCP_IND_SHAPE_OUTLINE)) {
+		if (!dcp_privacy_custom_dot_layout(geo.mode_width, geo.mode_height,
+						   geo.scanout_y, dcp->notch_rows,
+						   scale, cutout,
+						   join_left, join_right, &corners,
+						   theme->dot_size_pt, abs_place,
+						   theme->pos_x, theme->pos_y,
+						   shown.dx_pt, shown.dy_pt,
+						   &plan->dot))
+			return false;
+		plan->use_dot = true;
+		plan->left = plan->dot.x;
+		plan->top = plan->dot.y;
+		plan->width = plan->dot.width;
+		plan->height = plan->dot.height;
+		return true;
+	}
+
+	if (!dcp_privacy_layout(geo.mode_width, geo.mode_height, geo.scanout_y,
+				dcp->notch_rows, cutout, &plan->outline))
+		return false;
+	plan->left = plan->outline.x;
+	plan->top = plan->outline.y;
+	plan->width = plan->outline.width;
+	plan->height = plan->outline.height;
+	return true;
+}
+
+static bool dcp_indicator_plan_default(const struct apple_dcp *dcp,
+				       struct dcp_ind_presentation shown,
+				       struct dcp_ind_geometry geo,
+				       struct dcp_ind_render_plan *plan)
+{
+	struct dcp_privacy_rect aperture;
+	const struct dcp_privacy_rect *cutout;
+	struct dcp_privacy_corners corners;
+	int join_left, join_right, scale;
+
+	*plan = (struct dcp_ind_render_plan){
+		.pal = dcp_privacy_default_palette(),
+	};
+	dcp_indicator_bounds_meta(dcp, geo, &aperture, &cutout,
+				  &join_left, &join_right, &corners);
+	scale = dcp_privacy_dot_scale(geo.mode_width, dcp->panel.width_mm);
+
+	if (shown.shape == DCP_IND_SHAPE_DOT &&
+	    dcp_privacy_dot_layout(geo.mode_width, geo.mode_height,
+				   geo.scanout_y ? 0 : dcp->notch_rows,
+				   scale, geo.scanout_y ? NULL : cutout,
+				   shown.dx_pt, shown.dy_pt, &plan->dot)) {
+		plan->use_dot = true;
+		plan->left = plan->dot.x;
+		plan->top = plan->dot.y;
+		plan->width = plan->dot.width;
+		plan->height = plan->dot.height;
+		return true;
+	}
+
+	if (!dcp_privacy_layout(geo.mode_width, geo.mode_height, geo.scanout_y,
+				dcp->notch_rows, cutout, &plan->outline))
+		return false;
+	plan->left = plan->outline.x;
+	plan->top = plan->outline.y;
+	plan->width = plan->outline.width;
+	plan->height = plan->outline.height;
+	return true;
+}
+
+/*
+ * Draw @shown for @geo according to @plan into a new immutable image and
+ * describe it for DCP. The caller resolves @plan and validates colour
+ * visibility beforehand so draw() never switches palettes internally.
+ */
+static struct dcp_indicator_frame *
+dcp_indicator_draw(struct apple_dcp *dcp, struct dcp_ind_presentation shown,
+		   struct dcp_ind_geometry geo,
+		   const struct dcp_ind_render_plan *plan)
+{
+	struct drm_device *drm;
 	struct drm_mode_fb_cmd2 cmd = {
-		.width = g->width,
-		.height = g->height,
 		.pixel_format = DRM_FORMAT_ARGB8888,
-		.pitches[0] = ALIGN(g->width * sizeof(u32), 64),
+		.width = plan->width,
+		.height = plan->height,
 	};
 	struct drm_gem_dma_object *obj;
 	struct dcp_indicator_frame *frame;
-	unsigned int x, y, stride = cmd.pitches[0] / sizeof(u32);
-	unsigned int intensity = DIV_ROUND_CLOSEST(level * 255, DCP_IND_FADE_LEVELS);
+	unsigned int x, y, stride;
 	u32 *px;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_indicator_draw, dcp, shown, geo, plan);
+
+	drm = dcp->crtc->base.dev;
+	cmd.pitches[0] = ALIGN(plan->width * sizeof(u32), 64);
+	stride = cmd.pitches[0] / sizeof(u32);
 	obj = drm_gem_dma_create(drm, PAGE_ALIGN(cmd.pitches[0] * cmd.height));
 	if (IS_ERR(obj))
-		return ERR_CAST(obj);
-
+		return NULL;
 	frame = kzalloc_obj(*frame);
 	if (!frame) {
 		drm_gem_object_put(&obj->base);
-		return ERR_PTR(-ENOMEM);
+		return NULL;
 	}
-	frame->mode_width = phys->hdisplay;
-	frame->mode_height = phys->vdisplay;
-	frame->scanout_y = scanout_y;
-	frame->presentation = presentation;
-	frame->x = g->x;
-	frame->y = g->y;
-	frame->level = level;
-	frame->premultiplied = premultiplied;
+	frame->shown = shown;
+	frame->geometry = geo;
 
+	/* Static: drawn once at full brightness, never faded. */
 	px = obj->vaddr;
-	for (y = 0; y < cmd.height; y++)
-		for (x = 0; x < cmd.width; x++)
-			px[y * stride + x] =
-				dcp_privacy_pixel(g, presentation.mask, x, y, intensity,
-						  premultiplied);
+	if (plan->use_custom) {
+		const struct capture_privacy_sprite *sprite = plan->sprite;
+
+		memset(px, 0, (size_t)cmd.pitches[0] * cmd.height);
+		for (y = 0; y < sprite->height; y++) {
+			for (x = 0; x < sprite->width; x++) {
+				u32 argb = sprite->pixels[y * sprite->width + x];
+
+				px[(plan->sp.off_y + y) * stride + plan->sp.off_x + x] =
+					dcp_privacy_sprite_pixel(argb, geo.premultiplied);
+			}
+		}
+	} else {
+		for (y = 0; y < cmd.height; y++)
+			for (x = 0; x < cmd.width; x++)
+				px[y * stride + x] = plan->use_dot ?
+					dcp_privacy_dot_pixel_palette(&plan->dot, shown.mask,
+								      x, y, geo.premultiplied,
+								      plan->pal) :
+					dcp_privacy_pixel_palette(&plan->outline, shown.mask,
+								  x, y, 255, geo.premultiplied,
+								  plan->pal);
+	}
 
 	drm_helper_mode_fill_fb_struct(drm, &frame->fb,
 				       drm_get_format_info(drm, cmd.pixel_format, cmd.modifier[0]),
@@ -178,152 +565,421 @@ dcp_indicator_create_frame(struct drm_device *drm, const struct dcp_privacy_layo
 	if (ret) {
 		drm_gem_object_put(&obj->base);
 		kfree(frame);
-		return ERR_PTR(ret);
+		return NULL;
 	}
+	/* Not in the framebuffer IDR: no userspace handle can name it. */
 	drm_framebuffer_unregister_private(&frame->fb);
-	return &frame->fb;
+
+	ret = apple_surface_describe(&frame->fb, geo.premultiplied, DRM_COLOR_YCBCR_BT709,
+				     DRM_COLOR_YCBCR_FULL_RANGE, DCP_INDICATOR_SURFACE_ID,
+				     dcp_surface_element_geometry(dcp), &frame->surf,
+				     &frame->iova);
+	if (ret) {
+		drm_framebuffer_put(&frame->fb);
+		return NULL;
+	}
+	frame->src = (struct dcp_rect){ .w = plan->width, .h = plan->height };
+	frame->dst = (struct dcp_rect){
+		.x = plan->left, .y = plan->top, .w = plan->width, .h = plan->height,
+	};
+	if (plan->use_custom) {
+		frame->vis = (struct dcp_rect){
+			.x = plan->sp.vis_x, .y = plan->sp.vis_y,
+			.w = plan->sp.vis_w, .h = plan->sp.vis_h,
+		};
+	} else if (plan->use_dot) {
+		int vis_x, vis_y, vis_w, vis_h;
+
+		dcp_privacy_dot_bounds(&plan->dot, &vis_x, &vis_y, &vis_w, &vis_h);
+		frame->vis = (struct dcp_rect){
+			.x = vis_x, .y = vis_y, .w = vis_w, .h = vis_h,
+		};
+	} else {
+		frame->vis = frame->dst;
+	}
+	frame->used_dot = plan->use_dot;
+	frame->used_custom = plan->use_custom;
+	return frame;
 }
 
 /*
- * Allocate a distinct immutable framebuffer for a new geometry. The old
- * plane state and the in-flight swap keep their references. This can also
- * run in a compositor atomic check, with the plane lock already held, so
- * no indicator ctl lock may be taken here.
+ * The CRTC's colour matrix and gamma table apply after blending, to the
+ * indicator's slot as to every other: a DRM master could black it out and
+ * still have its presents confirmed. Such a swap carries no image and the
+ * core is told the panel is uncovered.
  */
-int dcp_indicator_check_plane(struct apple_dcp *dcp, struct drm_plane_state *ps,
-			      const struct drm_crtc_state *cs, bool start)
+static bool dcp_indicator_colour_visible(const struct drm_crtc_state *cs, u32 mask)
 {
-	const struct drm_display_mode *phys = dcp_crtc_phys_mode(cs);
-	const struct dcp_panel_cutout *dt = &dcp->cutout;
-	struct dcp_camera_indicator *ci = &dcp->camera_ind;
-	struct dcp_ind_presentation request;
-	struct dcp_privacy_rect aperture, *cutout = NULL;
-	struct dcp_privacy_layout g;
-	struct drm_framebuffer *fb = ps->fb;
-	struct dcp_indicator_frame *frame = NULL;
-	unsigned int level;
-	u32 rows = dcp->notch_rows;
-	u32 panel_rows = READ_ONCE(dcp->notch_panel_rows);
-	u32 scanout_y;
-	bool premultiplied = ps->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI;
+	const struct drm_color_ctm *ctm;
+	const struct drm_color_lut *lut;
 
-	ps->visible = false;
-	if (!cs->active || (!fb && !start))
-		return 0;
-	scoped_guard(spinlock_irqsave, &ci->lock) {
-		request = ci->state.request;
-		level = ci->state.level;
-	}
-	if (!request.mask)
-		return 0;
+	KUNIT_STATIC_STUB_REDIRECT(dcp_indicator_colour_visible, cs, mask);
 
-	scanout_y = dcp->notch_height;
-	if (!scanout_y)
-		scanout_y = dcp_notch_offset(phys, panel_rows ?: dt->panel_height, rows);
+	ctm = cs->ctm ? cs->ctm->data : NULL;
+	lut = cs->gamma_lut ? cs->gamma_lut->data : NULL;
 
-	if (dt->width && dt->panel_width == phys->hdisplay &&
-	    dt->panel_height == phys->vdisplay + scanout_y) {
-		aperture = (struct dcp_privacy_rect){
-			.x = dt->x, .y = dt->y,
-			.width = dt->width, .height = dt->height,
-			.top_radius = dt->top_radius, .bottom_radius = dt->bottom_radius,
-		};
-		cutout = &aperture;
-	}
-	if (fb) {
-		if (fb->funcs != &dcp_indicator_fb_funcs)
-			return -EINVAL;
-		frame = container_of(fb, struct dcp_indicator_frame, fb);
-	}
-	if (frame && frame->mode_width == phys->hdisplay && frame->mode_height == phys->vdisplay &&
-	    frame->scanout_y == scanout_y && frame->premultiplied == premultiplied &&
-	    frame->level == level && dcp_ind_same_presentation(frame->presentation, request))
-		goto place;
-	if (!dcp_privacy_layout(phys->hdisplay, phys->vdisplay, scanout_y, rows, cutout, &g))
-		return start ? -ERANGE : 0;
-
-	fb = dcp_indicator_create_frame(ps->plane->dev, &g, phys, scanout_y,
-					premultiplied, request, level);
-	if (IS_ERR(fb))
-		return start ? PTR_ERR(fb) : 0;
-
-	drm_atomic_set_fb_for_plane(ps, fb);
-	drm_framebuffer_put(fb);
-	frame = container_of(fb, struct dcp_indicator_frame, fb);
-place:
-	ps->src_x = 0;
-	ps->src_y = 0;
-	ps->src_w = fb->width << 16;
-	ps->src_h = fb->height << 16;
-	ps->crtc_x = frame->x;
-	ps->crtc_y = frame->y;
-	ps->crtc_w = fb->width;
-	ps->crtc_h = fb->height;
-	drm_rect_init(&ps->src, 0, 0, ps->src_w, ps->src_h);
-	drm_rect_init(&ps->dst, frame->x, frame->y, fb->width, fb->height);
-	ps->visible = true;
-	return 0;
+	static_assert(sizeof(struct drm_color_lut) == 4 * sizeof(u16));
+	return dcp_privacy_mask_survives(mask, ctm ? ctm->matrix : NULL,
+					 lut ? &lut->red : NULL,
+					 lut ? drm_color_lut_size(cs->gamma_lut) : 0, 4);
 }
 
-/* The atomic state the kernel itself commits: the camera outline, or nothing. */
-static int dcp_indicator_commit(struct apple_dcp *dcp, bool on, bool wait)
+static bool dcp_indicator_theme_colour_visible(const struct drm_crtc_state *cs, u32 mask,
+					       const struct capture_privacy_theme *theme)
+{
+	const struct drm_color_ctm *ctm;
+	const struct drm_color_lut *lut;
+	const u64 *mat;
+	const u16 *lut_data;
+	unsigned int lut_len;
+	const struct capture_privacy_sprite *sprite;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_indicator_theme_colour_visible, cs, mask, theme);
+
+	ctm = cs->ctm ? cs->ctm->data : NULL;
+	lut = cs->gamma_lut ? cs->gamma_lut->data : NULL;
+	mat = ctm ? ctm->matrix : NULL;
+	lut_data = lut ? &lut->red : NULL;
+	lut_len = lut ? drm_color_lut_size(cs->gamma_lut) : 0;
+
+	sprite = dcp_indicator_theme_sprite(theme, mask);
+	if (sprite)
+		return dcp_privacy_sprite_survives(sprite->pixels, sprite->width,
+						   sprite->height,
+						   CAPTURE_PRIVACY_MIN_ALPHA,
+						   sprite->has_internal_contrast,
+						   mat, lut_data, lut_len, 4);
+	return dcp_privacy_palette_mask_survives(mask, dcp_indicator_theme_palette(theme),
+						 mat, lut_data, lut_len, 4);
+}
+
+/*
+ * The image the swap of @cs must carry, with a reference for the swap; NULL
+ * when nothing is wanted. Called from the swap builder for every swap of the
+ * CRTC. A request or geometry the current image does not match is drawn here,
+ * so the first swap after a modeset or a new request already carries it.
+ */
+struct dcp_indicator_frame *dcp_indicator_swap_frame(struct apple_dcp *dcp,
+						     const struct drm_crtc_state *cs)
 {
 	struct dcp_camera_indicator *ci = &dcp->camera_ind;
-	struct drm_crtc *crtc;
+	struct dcp_indicator_frame *frame = NULL, *old = NULL;
+	struct capture_privacy_theme *theme;
+	struct dcp_ind_presentation want;
+	struct dcp_ind_render_plan plan;
+	struct dcp_ind_geometry geo;
+	bool use_theme = false, fell_back_geom = false, fell_back_colour = false;
+	unsigned long flags;
+
+	if (!ci->has_surf || !cs->active)
+		return NULL;
+	geo = dcp_indicator_geometry(dcp, cs);
+
+	spin_lock_irqsave(&ci->lock, flags);
+	want = ci->want;
+	theme = capture_privacy_theme_get(ci->want_theme);
+	spin_unlock_irqrestore(&ci->lock, flags);
+	if (!want.mask) {
+		capture_privacy_theme_put(theme);
+		return NULL;
+	}
+
+	/*
+	 * Resolve whether @theme fits @geo and survives @cs's colour stages
+	 * before cache lookup so @geo.force_default matches the palette that
+	 * will be drawn and every swap validates the selected palette.
+	 */
+	if (theme) {
+		if (!dcp_indicator_plan_theme(dcp, want, geo, theme, &plan)) {
+			geo.force_default = true;
+			fell_back_geom = true;
+		} else if (!dcp_indicator_theme_colour_visible(cs, want.mask, theme)) {
+			geo.force_default = true;
+			fell_back_colour = true;
+		} else {
+			use_theme = true;
+		}
+	}
+
+	if (!use_theme && !dcp_indicator_colour_visible(cs, want.mask)) {
+		dev_warn_ratelimited(dcp->dev,
+				     "capture indicator: hidden by the CRTC colour matrix or gamma\n");
+		dcp_indicator_uncovered(dcp);
+		capture_privacy_theme_put(theme);
+		return NULL;
+	}
+
+	spin_lock_irqsave(&ci->lock, flags);
+	if (ci->bound && ci->cur &&
+	    dcp_ind_image_current(ci->cur->shown, want) &&
+	    dcp_ind_same_geometry(ci->cur->geometry, geo))
+		frame = dcp_indicator_frame_get(ci->cur);
+	spin_unlock_irqrestore(&ci->lock, flags);
+	if (frame) {
+		capture_privacy_theme_put(theme);
+		return frame;
+	}
+
+	if (fell_back_geom)
+		dev_info_ratelimited(dcp->dev,
+				     "capture indicator: custom theme does not fit %ux%u, falling back to built-in default\n",
+				     geo.mode_width, geo.mode_height);
+	else if (fell_back_colour)
+		dev_info_ratelimited(dcp->dev,
+				     "capture indicator: custom theme hidden by CRTC colour stages, falling back to built-in default\n");
+
+	scoped_guard(mutex, &ci->build) {
+		if (use_theme) {
+			frame = dcp_indicator_draw(dcp, want, geo, &plan);
+			if (!frame) {
+				if (dcp_indicator_colour_visible(cs, want.mask)) {
+					geo.force_default = true;
+					if (dcp_indicator_plan_default(dcp, want, geo, &plan))
+						frame = dcp_indicator_draw(dcp, want, geo, &plan);
+				} else {
+					dev_warn_ratelimited(dcp->dev,
+							     "capture indicator: hidden by the CRTC colour matrix or gamma\n");
+				}
+			}
+		} else if (dcp_indicator_plan_default(dcp, want, geo, &plan)) {
+			frame = dcp_indicator_draw(dcp, want, geo, &plan);
+		}
+	}
+	capture_privacy_theme_put(theme);
+	if (!frame) {
+		dev_warn_ratelimited(dcp->dev, "capture indicator: no image for %ux%u\n",
+				     geo.mode_width, geo.mode_height);
+		dcp_indicator_uncovered(dcp);
+		return NULL;
+	}
+	spin_lock_irqsave(&ci->lock, flags);
+	/* A newer request meanwhile: this swap still carries what it drew. */
+	if (ci->bound && dcp_ind_image_current(frame->shown, ci->want)) {
+		old = ci->cur;
+		ci->cur = dcp_indicator_frame_get(frame);
+	}
+	spin_unlock_irqrestore(&ci->lock, flags);
+	dcp_indicator_frame_put(old);
+	trace_dcp_capture_indicator(dcp, want.gen, want.mask, false);
+	return frame;
+}
+
+/*
+ * This swap of a lit panel goes out without the image the core asked for: a
+ * broken invariant, which the core counts and, in strict mode, revokes on.
+ */
+void dcp_indicator_uncovered(struct apple_dcp *dcp)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	unsigned long flags;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_indicator_uncovered, dcp);
+
+	spin_lock_irqsave(&ci->lock, flags);
+	if (ci->cp_registered)
+		capture_privacy_uncovered(&ci->cp);
+	spin_unlock_irqrestore(&ci->lock, flags);
+}
+
+/* A completed present that carried @frame (or no image): tell the core. */
+static void dcp_indicator_presented(struct apple_dcp *dcp, struct dcp_indicator_frame *frame)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	unsigned long flags;
+	u64 gen;
+
+	if (!frame)
+		return;
+	gen = dcp_ind_confirms(frame->shown);
+	if (!gen)
+		return;
+	trace_dcp_capture_indicator(dcp, gen, frame->shown.mask, true);
+	spin_lock_irqsave(&ci->lock, flags);
+	if (ci->cp_registered)
+		capture_privacy_presented(&ci->cp, gen);
+	spin_unlock_irqrestore(&ci->lock, flags);
+}
+
+/*
+ * Swaps without an H17P scanout snapshot (older firmware, H17G): the swap
+ * about to be submitted carries @frame (the reference moves to the slot).
+ * Returns true when the swap must enable the slot as a null surface to take
+ * the old image off the panel.
+ */
+bool dcp_indicator_swap_prepare(struct apple_dcp *dcp, struct dcp_indicator_frame *frame)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	struct dcp_indicator_frame *old, *stale = NULL;
+	unsigned long flags;
+	bool clears;
+
+	if (!ci->has_surf) {
+		dcp_indicator_frame_put(frame);
+		return false;
+	}
+	spin_lock_irqsave(&ci->lock, flags);
+	/* Drawn before an unbind cleared the request: it must not outlive it. */
+	if (!ci->bound) {
+		stale = frame;
+		frame = NULL;
+	}
+	clears = dcp_ind_slot_clears(frame, ci->presented);
+	old = ci->pending;
+	ci->pending = frame;
+	ci->pending_armed = false;
+	spin_unlock_irqrestore(&ci->lock, flags);
+	dcp_indicator_frame_put(old);
+	dcp_indicator_frame_put(stale);
+	return clears;
+}
+
+/*
+ * The firmware started the prepared swap as @swap_id. Only that swap's
+ * completion promotes its image: a late completion of an earlier, aborted
+ * swap must not confirm what this one carries.
+ */
+void dcp_indicator_swap_started(struct apple_dcp *dcp, u32 swap_id)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	unsigned long flags;
+
+	if (!ci->has_surf)
+		return;
+	spin_lock_irqsave(&ci->lock, flags);
+	ci->pending_id = swap_id;
+	ci->pending_armed = true;
+	spin_unlock_irqrestore(&ci->lock, flags);
+}
+
+/*
+ * Swap @swap_id completed; if it is the prepared one, its image (or none) is
+ * now the panel's. @displayed: the firmware reported it on screen (H17G), or
+ * cannot say (older firmware, whose completions are presents). Only a
+ * displayed present confirms.
+ */
+void dcp_indicator_swap_complete(struct apple_dcp *dcp, u32 swap_id, bool displayed)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	struct dcp_indicator_frame *old, *shown;
+	unsigned long flags;
+
+	if (!ci->has_surf)
+		return;
+	spin_lock_irqsave(&ci->lock, flags);
+	if (!ci->pending_armed || ci->pending_id != swap_id) {
+		spin_unlock_irqrestore(&ci->lock, flags);
+		return;
+	}
+	ci->pending_armed = false;
+	old = ci->presented;
+	ci->presented = ci->pending;
+	ci->pending = NULL;
+	shown = dcp_indicator_frame_get(ci->presented);
+	spin_unlock_irqrestore(&ci->lock, flags);
+	if (displayed) {
+		dcp_indicator_publish(dcp, shown);
+		dcp_indicator_presented(dcp, shown);
+	}
+	dcp_indicator_frame_put(shown);
+	dcp_indicator_frame_put(old);
+}
+
+/* No snapshot: a rejected or timed-out swap leaves the panel as it was. */
+void dcp_indicator_swap_abort(struct apple_dcp *dcp)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	struct dcp_indicator_frame *old;
+	unsigned long flags;
+
+	if (!ci->has_surf)
+		return;
+	spin_lock_irqsave(&ci->lock, flags);
+	old = ci->pending;
+	ci->pending = NULL;
+	ci->pending_armed = false;
+	spin_unlock_irqrestore(&ci->lock, flags);
+	dcp_indicator_frame_put(old);
+}
+
+/* No snapshot: power-off, sleep, shutdown: nothing is on the panel any more. */
+void dcp_indicator_swap_reset(struct apple_dcp *dcp)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	struct dcp_indicator_frame *pending, *presented;
+	unsigned long flags;
+
+	if (!ci->has_surf)
+		return;
+	spin_lock_irqsave(&ci->lock, flags);
+	pending = ci->pending;
+	presented = ci->presented;
+	ci->pending = ci->presented = NULL;
+	ci->pending_armed = false;
+	spin_unlock_irqrestore(&ci->lock, flags);
+	dcp_indicator_frame_put(pending);
+	dcp_indicator_frame_put(presented);
+	dcp_indicator_publish(dcp, NULL);
+}
+
+/* H17: a completed present whose scanout snapshot holds @slot_fb in the indicator slot. */
+void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *slot_fb)
+{
+	struct dcp_indicator_frame *frame;
+
+	if (!dcp->camera_ind.has_surf)
+		return;
+	frame = dcp_indicator_frame_of(slot_fb);
+	dcp_indicator_publish(dcp, frame);
+	dcp_indicator_presented(dcp, frame);
+}
+
+/*
+ * Present the CRTC again so that its next swap carries what is wanted now.
+ * A commit of the CRTC and its planes, unchanged: the swap builder adds the
+ * indicator. Runs without any indicator lock held across the commit.
+ */
+static void dcp_indicator_kick(struct work_struct *work)
+{
+	struct dcp_camera_indicator *ci = container_of(work, struct dcp_camera_indicator, kick);
+	struct apple_dcp *dcp = container_of(ci, struct apple_dcp, camera_ind);
 	struct drm_modeset_acquire_ctx ctx;
 	struct drm_atomic_commit *state;
-	struct drm_plane_state *ps;
 	struct drm_crtc_state *cs;
+	struct drm_crtc *crtc;
 	int ret;
 
-	if (!dcp->crtc || !ci->plane)
-		return -ENODEV;
+	if (!READ_ONCE(ci->bound) || !dcp->crtc)
+		return;
 	crtc = &dcp->crtc->base;
-
 	state = drm_atomic_commit_alloc(crtc->dev);
 	if (!state)
-		return -ENOMEM;
+		return;
 	drm_modeset_acquire_init(&ctx, 0);
 	state->acquire_ctx = &ctx;
 retry:
+	/*
+	 * A capture can open before the DRM device's first reset gives the CRTC
+	 * its state. Nothing is on the panel yet: not ready.
+	 */
+	ret = drm_modeset_lock(&crtc->mutex, &ctx);
+	if (ret)
+		goto out;
+	if (!crtc->state)
+		goto out;
 	cs = drm_atomic_get_crtc_state(state, crtc);
 	if (IS_ERR(cs)) {
 		ret = PTR_ERR(cs);
 		goto out;
 	}
-	ps = drm_atomic_get_plane_state(state, ci->plane);
-	if (IS_ERR(ps)) {
-		ret = PTR_ERR(ps);
+	/* Dark: the CRTC lighting again re-arms through the core. */
+	ret = 0;
+	if (!cs->active)
 		goto out;
-	}
-	/*
-	 * A swap that carries only the indicator plane has no primary surface, and the H17P
-	 * firmware path drops it (backlight prepare -ENODATA), so an off commit never
-	 * reached the panel. Re-present the CRTC's other planes with every indicator swap.
-	 */
+	/* A swap with no primary surface is dropped on H17P: present every plane again. */
 	ret = drm_atomic_add_affected_planes(state, crtc);
 	if (ret)
 		goto out;
-	if (on) {
-		if (!cs->active) {
-			ret = -ENODEV;
-			goto out;
-		}
-		ret = drm_atomic_set_crtc_for_plane(ps, crtc);
-		if (ret)
-			goto out;
-		ret = dcp_indicator_check_plane(dcp, ps, cs, true);
-		if (ret)
-			goto out;
-	} else {
-		ret = drm_atomic_set_crtc_for_plane(ps, NULL);
-		if (ret)
-			goto out;
-		drm_atomic_set_fb_for_plane(ps, NULL);
-	}
-	WRITE_ONCE(to_apple_plane(ci->plane)->indicator_commit, state);
-	ret = wait ? drm_atomic_commit(state) : drm_atomic_nonblocking_commit(state);
-	WRITE_ONCE(to_apple_plane(ci->plane)->indicator_commit, NULL);
+	ret = drm_atomic_commit(state);
 out:
 	if (ret == -EDEADLK) {
 		drm_atomic_commit_clear(state);
@@ -331,277 +987,229 @@ out:
 		if (!ret)
 			goto retry;
 	}
+	if (ret)
+		dev_warn(dcp->dev, "capture indicator present failed: %d\n", ret);
 	drm_atomic_commit_put(state);
 	drm_modeset_drop_locks(&ctx);
 	drm_modeset_acquire_fini(&ctx);
-	return ret;
 }
 
-static void dcp_indicator_end(struct apple_dcp *dcp)
+/* ---- capture privacy provider ---- */
+
+static struct apple_dcp *dcp_from_cp(struct capture_privacy_provider *p)
 {
-	struct dcp_camera_indicator *ci = &dcp->camera_ind;
-	unsigned long flags;
-
-	spin_lock_irqsave(&ci->lock, flags);
-	dcp_ind_end(&ci->state);
-	spin_unlock_irqrestore(&ci->lock, flags);
-}
-
-static int dcp_indicator_do_commit(void *ctx, bool on, bool wait)
-{
-	return dcp_indicator_commit(ctx, on, wait);
-}
-
-static void dcp_indicator_queue_retry(void *ctx)
-{
-	struct apple_dcp *dcp = ctx;
-
-	schedule_work(&dcp->camera_ind.retry);
-}
-
-static const struct dcp_ind_ops dcp_indicator_ops = {
-	.commit = dcp_indicator_do_commit,
-	.queue_retry = dcp_indicator_queue_retry,
-};
-
-/* ctl held. A pending flip defers removal to the blocking work item. */
-static void dcp_indicator_off(struct apple_dcp *dcp)
-{
-	int ret = dcp_ind_apply(&dcp->camera_ind.state, false, &dcp_indicator_ops, dcp);
-
-	if (ret)
-		dev_warn(dcp->dev, "camera indicator off commit failed: %d\n", ret);
-}
-
-static void dcp_indicator_fade(struct work_struct *work)
-{
-	struct dcp_camera_indicator *ci =
-		container_of(work, struct dcp_camera_indicator, fade.work);
-	struct apple_dcp *dcp = container_of(ci, struct apple_dcp, camera_ind);
-	bool on, more, fading_out;
-	int ret;
-
-	guard(mutex)(&ci->ctl);
-	if (!ci->plane)
-		return;
-	scoped_guard(spinlock_irqsave, &ci->lock) {
-		fading_out = ci->state.fade == DCP_IND_FADE_OUT;
-		if (!dcp_ind_advance_fade(&ci->state))
-			return;
-		on = ci->state.request.mask;
-		more = ci->state.fade != DCP_IND_FADE_NONE;
-	}
-
-	/* Wait for this step before scheduling another swap. */
-	ret = dcp_indicator_commit(dcp, on, true);
-	if (ret) {
-		scoped_guard(spinlock_irqsave, &ci->lock) {
-			if (fading_out) {
-				dcp_ind_end(&ci->state);
-			} else if (ret == -ENODEV) {
-				dcp_ind_suspend(&ci->state);
-			} else {
-				/* Keep the active colour and let a later swap use full light. */
-				ci->state.level = DCP_IND_FADE_LEVELS;
-				ci->state.fade = DCP_IND_FADE_NONE;
-			}
-		}
-		if (fading_out && ret != -ENODEV)
-			dcp_indicator_off(dcp);
-		return;
-	}
-	if (more)
-		queue_delayed_work(system_percpu_wq, &ci->fade, IND_FADE_INTERVAL);
-}
-
-static void dcp_indicator_retry(struct work_struct *work)
-{
-	struct dcp_camera_indicator *ci =
-		container_of(work, struct dcp_camera_indicator, retry);
-	struct apple_dcp *dcp = container_of(ci, struct apple_dcp, camera_ind);
-	int ret;
-
-	guard(mutex)(&ci->ctl);
-	ret = dcp_ind_retry(&ci->state, ci->plane, &dcp_indicator_ops, dcp);
-	if (ret) {
-		dev_warn(dcp->dev, "camera indicator commit failed: %d\n", ret);
-		dcp_indicator_end(dcp);
-	}
+	return container_of(p, struct apple_dcp, camera_ind.cp);
 }
 
 /*
- * One second after a request, an indicator that no present has carried to the
- * panel is withdrawn. The capture gate shares this deadline.
+ * The core asks for @kinds as its request @gen, in @style. Every swap from
+ * here on carries it; the kick makes sure one comes soon. A style change
+ * keeps @kinds and @gen: the next swap carries the new image in place of the
+ * old one, so no frame is without an indicator. Returns -ENODEV while the
+ * panel is off; the request is kept and drawn in the first frame when it
+ * lights.
  */
-static void dcp_indicator_watch(struct work_struct *work)
+static int dcp_cp_show(struct capture_privacy_provider *p, u32 kinds, u64 gen,
+		       const struct capture_privacy_look *look)
 {
-	struct dcp_camera_indicator *ci =
-		container_of(work, struct dcp_camera_indicator, watch.work);
-	struct apple_dcp *dcp = container_of(ci, struct apple_dcp, camera_ind);
+	enum capture_privacy_style style = look->style;
+	struct apple_dcp *dcp = dcp_from_cp(p);
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	struct capture_privacy_theme *new_theme, *old_theme;
 	unsigned long flags;
-	bool pending;
+	bool lit, bound;
 
-	guard(mutex)(&ci->ctl);
-	/* Armed for an earlier request that was stopped and asked for again: the newer watch decides. */
-	if (time_before(jiffies, ci->deadline))
-		return;
+	new_theme = kinds ? capture_privacy_theme_get(look->theme) : NULL;
 	spin_lock_irqsave(&ci->lock, flags);
-	pending = ci->state.state == DCP_IND_PENDING;
+	bound = ci->bound;
+	if (!bound) {
+		spin_unlock_irqrestore(&ci->lock, flags);
+		capture_privacy_theme_put(new_theme);
+		return kinds ? -ENODEV : 0;
+	}
+	ci->style = style;
+	old_theme = ci->want_theme;
+	ci->want_theme = new_theme;
+	ci->want = (struct dcp_ind_presentation){
+		.gen = kinds ? gen : 0,
+		.theme_seq = new_theme ? new_theme->seq : 0,
+		.mask = kinds,
+		.shape = dcp_ind_shape(style, dcp_indicator_panel(dcp)),
+		.dx_pt = look->dx_pt,
+		.dy_pt = look->dy_pt,
+	};
+	lit = ci->lit;
+	if (lit)
+		schedule_work(&ci->kick);
 	spin_unlock_irqrestore(&ci->lock, flags);
-	/* A failed mix transition must leave the running streams' layer alone. */
-	if (!pending || ci->active_mask)
-		return;
-
-	dev_warn(dcp->dev, "camera indicator not presented within %u ms, withdrawn\n",
-		 jiffies_to_msecs(IND_PRESENT_TIMEOUT));
-	dcp_indicator_end(dcp);
-	dcp_indicator_off(dcp);
+	capture_privacy_theme_put(old_theme);
+	if (!kinds)
+		return 0;
+	return ci->has_surf && lit ? 0 : -ENODEV;
 }
 
-/* ctl held. Commits the indicator and arms the watch that withdraws it if no present carries it. */
-static int dcp_indicator_request(struct apple_dcp *dcp, unsigned int mask)
+static bool dcp_cp_active_geometry(struct apple_dcp *dcp,
+				   struct dcp_ind_geometry *geo)
 {
-	struct dcp_camera_indicator *ci = &dcp->camera_ind;
-	unsigned long flags;
-	int ret;
+	struct drm_crtc *crtc = dcp->crtc ? &dcp->crtc->base : NULL;
+	bool found = false;
 
-	spin_lock_irqsave(&ci->lock, flags);
-	ret = dcp_ind_begin(&ci->state, mask);
-	if (!ret)
-		trace_dcp_capture_indicator(dcp, ci->state.request.generation, mask, false);
-	spin_unlock_irqrestore(&ci->lock, flags);
-	if (ret)
-		return ret;
-
-	/* A refused commit changed nothing on the plane, so there is no indicator to take off. */
-	ret = dcp_ind_apply(&ci->state, true, &dcp_indicator_ops, dcp);
-	if (ret) {
-		dcp_indicator_end(dcp);
-		return ret;
+	*geo = (struct dcp_ind_geometry){};
+	if (crtc && READ_ONCE(dcp->camera_ind.bound)) {
+		drm_modeset_lock(&crtc->mutex, NULL);
+		if (crtc->state && crtc->state->active) {
+			*geo = dcp_indicator_geometry(dcp, crtc->state);
+			found = true;
+		}
+		drm_modeset_unlock(&crtc->mutex);
 	}
-	/* A panel that was not ready kept the request: the display resuming asks again. */
-	spin_lock_irqsave(&ci->lock, flags);
-	ret = dcp_ind_wants_resume(&ci->state);
-	spin_unlock_irqrestore(&ci->lock, flags);
-	if (ret) {
-		dev_dbg(dcp->dev, "camera indicator kept: the panel is not ready\n");
+	if (!found && dcp->panel_geom.valid &&
+	    dcp->panel_geom.panel_width && dcp->panel_geom.panel_height) {
+		geo->mode_width = dcp->panel_geom.panel_width;
+		geo->mode_height = dcp->panel_geom.panel_height;
+		geo->scanout_y = 0;
+		geo->premultiplied = dcp->fw_compat != DCP_FIRMWARE_H17P;
+		found = true;
+	}
+	return found;
+}
+
+static int dcp_cp_validate_look(struct capture_privacy_provider *p,
+				const struct capture_privacy_look *look)
+{
+	struct apple_dcp *dcp = dcp_from_cp(p);
+	const struct capture_privacy_theme *theme = look ? look->theme : NULL;
+	struct drm_crtc *crtc = dcp->crtc ? &dcp->crtc->base : NULL;
+	struct dcp_ind_geometry geo;
+	struct dcp_privacy_rect aperture;
+	const struct dcp_privacy_rect *cutout;
+	struct dcp_privacy_corners corners;
+	struct dcp_privacy_dot dot;
+	int join_left, join_right, scale;
+	bool abs_place;
+	unsigned int i, loaded = 0;
+
+	if (!theme)
 		return 0;
+
+	/* Verify active CRTC colour stages do not hide the proposed theme/sprites. */
+	if (crtc && READ_ONCE(dcp->camera_ind.bound)) {
+		bool colour_ok = true;
+
+		drm_modeset_lock(&crtc->mutex, NULL);
+		if (crtc->state && crtc->state->active) {
+			const struct drm_crtc_state *cs = crtc->state;
+			const struct drm_color_ctm *ctm = cs->ctm ? cs->ctm->data : NULL;
+			const struct drm_color_lut *lut =
+				cs->gamma_lut ? cs->gamma_lut->data : NULL;
+			const u64 *mat = ctm ? ctm->matrix : NULL;
+			const u16 *lut_data = lut ? &lut->red : NULL;
+			unsigned int lut_len = lut ? drm_color_lut_size(cs->gamma_lut) : 0;
+
+			for (i = 0; i < CAPTURE_PRIVACY_SLOT_MAX && colour_ok; i++) {
+				const struct capture_privacy_sprite *s = theme->sprites[i];
+
+				if (s && !dcp_privacy_sprite_survives(s->pixels, s->width,
+								      s->height,
+								      CAPTURE_PRIVACY_MIN_ALPHA,
+								      s->has_internal_contrast,
+								      mat, lut_data, lut_len, 4))
+					colour_ok = false;
+			}
+			if (colour_ok) {
+				u32 pal_mask = 0;
+
+				if (!theme->sprites[CAPTURE_PRIVACY_SLOT_CAMERA] ||
+				    theme->camera_rgb)
+					pal_mask |= CAPTURE_PRIVACY_CAMERA;
+				if (!theme->sprites[CAPTURE_PRIVACY_SLOT_MIC] ||
+				    theme->mic_rgb)
+					pal_mask |= CAPTURE_PRIVACY_MIC;
+				if ((!theme->sprites[CAPTURE_PRIVACY_SLOT_MIC_RAW] &&
+				     !theme->sprites[CAPTURE_PRIVACY_SLOT_MIC]) ||
+				    theme->mic_raw_rgb)
+					pal_mask |= CAPTURE_PRIVACY_MIC_RAW;
+				if (pal_mask) {
+					struct dcp_privacy_palette pal =
+						dcp_indicator_theme_palette(theme);
+
+					if (!dcp_privacy_palette_mask_survives(pal_mask, pal, mat,
+									       lut_data, lut_len,
+									       4))
+						colour_ok = false;
+				}
+			}
+		}
+		drm_modeset_unlock(&crtc->mutex);
+		if (!colour_ok)
+			return -EINVAL;
 	}
-	ci->deadline = jiffies + IND_PRESENT_TIMEOUT;
-	mod_delayed_work(system_percpu_wq, &ci->watch, IND_PRESENT_TIMEOUT);
+
+	if (!dcp_cp_active_geometry(dcp, &geo))
+		return 0;
+
+	dcp_indicator_bounds_meta(dcp, geo, &aperture, &cutout,
+				  &join_left, &join_right, &corners);
+	scale = dcp_privacy_dot_scale(geo.mode_width, dcp->panel.width_mm);
+	abs_place = theme->placement == CAPTURE_PRIVACY_PLACE_ABS;
+
+	for (i = 0; i < CAPTURE_PRIVACY_SLOT_MAX; i++) {
+		const struct capture_privacy_sprite *s = theme->sprites[i];
+
+		if (!s)
+			continue;
+		loaded++;
+		if (!dcp_privacy_sprite_layout(geo.mode_width, geo.mode_height,
+					       geo.scanout_y, dcp->notch_rows,
+					       scale, cutout, join_left, join_right,
+					       &corners, s->width, s->height,
+					       s->vis_x, s->vis_y, s->vis_w, s->vis_h,
+					       abs_place, theme->pos_x, theme->pos_y,
+					       look->dx_pt, look->dy_pt, NULL))
+			return abs_place ? -ERANGE : -EINVAL;
+	}
+
+	if ((abs_place && loaded < CAPTURE_PRIVACY_SLOT_MAX) || theme->dot_size_pt) {
+		if (!dcp_privacy_custom_dot_layout(geo.mode_width, geo.mode_height,
+						   geo.scanout_y, dcp->notch_rows,
+						   scale, cutout, join_left, join_right,
+						   &corners, theme->dot_size_pt,
+						   abs_place, theme->pos_x, theme->pos_y,
+						   look->dx_pt, look->dy_pt, &dot))
+			return abs_place ? -ERANGE : -EINVAL;
+	}
+
 	return 0;
 }
 
-/*
- * The display resumed and the resume commit is done: the plane came back dark,
- * so the indicator is OFF now and a request that still stands is asked for again.
- * A lit plane is a set(true) that landed after the resume commit; it is left
- * alone (see dcp_ind_display_resumed).
- * ctl and the plane lock are taken in the order dcp_indicator_commit takes them,
- * so a request cannot land between reading the plane and resetting the state.
- */
-void dcp_indicator_display_resumed(struct apple_dcp *dcp)
+static void dcp_cp_get_geometry(struct capture_privacy_provider *p,
+				u32 *width, u32 *height, u32 *scale)
 {
-	struct dcp_camera_indicator *ci;
-	unsigned long flags;
-	bool dark;
+	struct apple_dcp *dcp = dcp_from_cp(p);
+	struct dcp_ind_geometry geo;
 
-	/* A CRTC whose DCP is not bound has no drvdata. */
-	if (!dcp)
-		return;
-	ci = &dcp->camera_ind;
-	if (!ci->has_surf)
-		return;
-	guard(mutex)(&ci->ctl);
-	if (!ci->plane)
-		return;
-	drm_modeset_lock(&ci->plane->mutex, NULL);
-	dark = !ci->plane->state || !ci->plane->state->visible;
-	drm_modeset_unlock(&ci->plane->mutex);
-	spin_lock_irqsave(&ci->lock, flags);
-	dcp_ind_display_resumed(&ci->state, dark);
-	if (ci->plane && dcp_ind_wants_resume(&ci->state))
-		schedule_work(&ci->resume);
-	spin_unlock_irqrestore(&ci->lock, flags);
-}
-
-/* After a DRM rebind: the camera still streams, so the indicator is asked for again. */
-static void dcp_indicator_resume(struct work_struct *work)
-{
-	struct dcp_camera_indicator *ci =
-		container_of(work, struct dcp_camera_indicator, resume);
-	struct apple_dcp *dcp = container_of(ci, struct apple_dcp, camera_ind);
-	unsigned long flags;
-	unsigned int mask = 0;
-	int ret;
-
-	guard(mutex)(&ci->ctl);
-	spin_lock_irqsave(&ci->lock, flags);
-	if (ci->plane && dcp_ind_wants_resume(&ci->state))
-		mask = ci->state.request.mask;
-	spin_unlock_irqrestore(&ci->lock, flags);
-	if (!mask)
-		return;
-	ret = dcp_indicator_request(dcp, mask);
-	if (ret)
-		dev_warn(dcp->dev, "camera indicator not restored after a display rebind: %d\n", ret);
-}
-
-/* ctl held. On stop, a pending flip defers removal to the work item. */
-static void dcp_indicator_stop(struct apple_dcp *dcp)
-{
-	struct dcp_camera_indicator *ci = &dcp->camera_ind;
-	bool fading;
-
-	cancel_delayed_work(&ci->watch);
-	scoped_guard(spinlock_irqsave, &ci->lock)
-		fading = dcp_ind_stop(&ci->state);
-	if (fading && ci->plane)
-		queue_delayed_work(system_percpu_wq, &ci->fade, IND_FADE_INTERVAL);
-	else if (ci->plane)
-		dcp_indicator_off(dcp);
-}
-
-static bool dcp_indicator_presented(struct dcp_camera_indicator *ci,
-				    struct dcp_ind_presentation request)
-{
-	guard(spinlock_irqsave)(&ci->lock);
-	return dcp_ind_confirmed(&ci->state, request);
-}
-
-/* ctl held. On a failed admission or a release, keep all surviving owners. */
-static void dcp_indicator_restore_active(struct apple_dcp *dcp)
-{
-	struct dcp_camera_indicator *ci = &dcp->camera_ind;
-	int ret;
-
-	if (!ci->active_mask) {
-		dcp_indicator_stop(dcp);
+	if (!dcp_cp_active_geometry(dcp, &geo)) {
+		*width = 0;
+		*height = 0;
+		*scale = 0;
 		return;
 	}
-	if (ci->plane) {
-		ret = dcp_indicator_request(dcp, ci->active_mask);
-		if (!ret || ret == -EBUSY)
-			return;
-		dev_warn(dcp->dev, "capture indicator mix restore failed: %d\n", ret);
-	}
-
-	/* Keep the demand across display unbind or modeset failure. */
-	guard(spinlock_irqsave)(&ci->lock);
-	dcp_ind_suspend(&ci->state);
-	ci->state.request.mask = ci->active_mask;
+	*width = geo.mode_width;
+	*height = geo.mode_height;
+	*scale = dcp_privacy_dot_scale(geo.mode_width, dcp->panel.width_mm);
 }
 
-/*
- * Whether a CRTC of this DRM device other than @own is enabled. Takes each
- * CRTC lock in turn, after ctl as dcp_indicator_commit() does.
- */
-static bool dcp_other_display_lit(struct drm_device *drm, struct drm_crtc *own)
+/* Whether a CRTC of this DRM device other than this display's is enabled. */
+static bool dcp_cp_other_output_lit(struct capture_privacy_provider *p)
 {
+	struct apple_dcp *dcp = dcp_from_cp(p);
+	struct drm_crtc *own = dcp->crtc ? &dcp->crtc->base : NULL;
 	struct drm_crtc *crtc;
 	bool lit = false;
 
-	drm_for_each_crtc(crtc, drm) {
+	if (!own || !READ_ONCE(dcp->camera_ind.bound))
+		return false;
+	drm_for_each_crtc(crtc, own->dev) {
 		if (crtc == own)
 			continue;
 		drm_modeset_lock(&crtc->mutex, NULL);
@@ -613,268 +1221,768 @@ static bool dcp_other_display_lit(struct drm_device *drm, struct drm_crtc *own)
 	return lit;
 }
 
-static unsigned int dcp_capture_bit(enum apple_dcp_capture_kind kind)
+static const struct capture_privacy_provider_ops dcp_cp_ops = {
+	.show = dcp_cp_show,
+	.other_output_lit = dcp_cp_other_output_lit,
+	.validate_look = dcp_cp_validate_look,
+	.get_geometry = dcp_cp_get_geometry,
+};
+
+/*
+ * Whether this DCP's swaps go through the shared swap builder
+ * (iomfb_template.c), the only one that fills the indicator's slot. The M4
+ * backend and the native 14.7 and 26.6 backends build their own swaps.
+ */
+static bool dcp_indicator_backend_fills(const struct apple_dcp *dcp)
 {
-	switch (kind) {
-	case APPLE_DCP_CAPTURE_CAMERA:
-		return DCP_PRIVACY_CAMERA;
-	case APPLE_DCP_CAPTURE_HQ_MIC:
-		return DCP_PRIVACY_HQ_MIC;
-	case APPLE_DCP_CAPTURE_LP_MIC:
-		return DCP_PRIVACY_RAW_MIC;
-	default:
-		return 0;
-	}
+	return !iomfb_is_m4(dcp) && dcp->fw_compat != DCP_FIRMWARE_V_14_7 &&
+	       dcp->fw_compat != DCP_FIRMWARE_V_26_6;
 }
 
 /*
- * ctl held, the internal panel is off and refused the indicator. Admit the
- * capture like one that started before the blank when another display is
- * lit: its demand is kept, and the panel draws the indicator in its first
- * frame when it lights again. Checked under ctl, so a release, a new
- * admission or an indicator commit cannot interleave.
+ * From the DRM bind, once the CRTC exists. Every profile of the shared swap
+ * builder reports its presents (H17P from the scanout snapshot, H17G and
+ * older firmware from the swap completion). A display whose backend never
+ * fills the slot still registers when the DT wires capture devices to it, and
+ * says that it can draw no indicator: strict mode lets its microphones run
+ * uncovered and refuses a gated camera. One that fills the slot but could not
+ * reserve the surface is refused as unconfirmable.
  */
-static int dcp_capture_admit_panel_off(struct apple_dcp *dcp, unsigned int bit)
+void dcp_indicator_bind(struct apple_dcp *dcp)
 {
 	struct dcp_camera_indicator *ci = &dcp->camera_ind;
-	struct drm_crtc *own = dcp->crtc ? &dcp->crtc->base : NULL;
+	unsigned long flags;
 	int ret;
 
-	if (!dcp_ind_desktop_admits(true, dcp_other_display_lit(ci->plane->dev, own)))
-		return -ENODEV;
-	ci->active_mask |= bit;
-	dcp_indicator_restore_active(dcp);
-	scoped_guard(spinlock_irqsave, &ci->lock)
-		ret = ci->state.state == DCP_IND_OFF ? 0 : -EAGAIN;
+	if (!ci->described)
+		return;
+	/* Every allocation of a DCP must call dcp_indicator_init(). */
+	if (WARN(!ci->kick.func, "%s: capture indicator not initialised\n", dev_name(dcp->dev)))
+		return;
+	/* Without the CRTC every capture this display serves would be refused. */
+	if (WARN(!dcp->crtc, "%s: capture indicator bound before its CRTC\n", dev_name(dcp->dev)))
+		return;
+	spin_lock_irqsave(&ci->lock, flags);
+	if (ci->cp_registered || ci->bound) {
+		spin_unlock_irqrestore(&ci->lock, flags);
+		return;
+	}
+	WRITE_ONCE(ci->bound, true);
+	spin_unlock_irqrestore(&ci->lock, flags);
+	ci->cp.panel = of_fwnode_handle(dcp->dev->of_node);
+	ci->cp.ops = &dcp_cp_ops;
+	if (!dcp_indicator_backend_fills(dcp))
+		ci->cp.caps = CAPTURE_PRIVACY_CAP_NO_INDICATOR;
+	else
+		ci->cp.caps = ci->has_surf ? CAPTURE_PRIVACY_CAP_CONFIRM : 0;
+	ret = capture_privacy_provider_register(&ci->cp);
 	if (ret) {
-		/* The panel lit meanwhile: admission needs its present. */
-		ci->active_mask &= ~bit;
-		dcp_indicator_restore_active(dcp);
-		return ret;
+		spin_lock_irqsave(&ci->lock, flags);
+		WRITE_ONCE(ci->bound, false);
+		spin_unlock_irqrestore(&ci->lock, flags);
+		dev_warn(dcp->dev, "capture privacy provider not registered: %d\n", ret);
+		return;
 	}
-	dev_dbg(dcp->dev, "capture %#x admitted with the internal panel off\n", bit);
-	return APPLE_DCP_CAPTURE_PANEL_OFF;
+	spin_lock_irqsave(&ci->lock, flags);
+	ci->cp_registered = true;
+	if (ci->lit)
+		dcp_indicator_notify_ready(&ci->cp);
+	spin_unlock_irqrestore(&ci->lock, flags);
 }
 
-static int dcp_capture_set(struct device *dev, enum apple_dcp_capture_kind kind, bool on,
-			   bool desktop_ok)
+/* CRTC enable/disable: every relight re-arms the running captures in the core. */
+void dcp_indicator_crtc_lit(struct apple_dcp *dcp, bool lit)
 {
-	struct dcp_ind_presentation request;
 	struct dcp_camera_indicator *ci;
+	unsigned long flags;
+
+	if (!dcp)
+		return;
+	ci = &dcp->camera_ind;
+	spin_lock_irqsave(&ci->lock, flags);
+	ci->lit = lit;
+	if (ci->cp_registered) {
+		if (lit)
+			dcp_indicator_notify_ready(&ci->cp);
+		else
+			dcp_indicator_notify_lost(&ci->cp);
+	}
+	spin_unlock_irqrestore(&ci->lock, flags);
+	if (!lit)
+		dcp_indicator_publish(dcp, NULL);
+}
+
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+static atomic_t dcp_ind_test_notify_runs;
+static atomic_t dcp_ind_test_kick_runs;
+
+static void dcp_ind_test_notify_work(struct work_struct *work)
+{
+	atomic_inc(&dcp_ind_test_notify_runs);
+}
+
+static void dcp_ind_test_kick_work(struct work_struct *work)
+{
+	atomic_inc(&dcp_ind_test_kick_runs);
+}
+
+static void dcp_indicator_release_blocks_late_work_test(struct kunit *test)
+{
 	struct apple_dcp *dcp;
-	unsigned int bit = dcp_capture_bit(kind);
-	unsigned long deadline, now;
-	long waited;
+	struct dcp_camera_indicator *ci;
+	struct dcp_indicator_frame *frame;
+	struct capture_privacy_look look = {
+		.style = CAPTURE_PRIVACY_STYLE_AUTO,
+	};
 	int ret;
 
-	if (!bit)
-		return -EINVAL;
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	frame = kunit_kzalloc(test, sizeof(*frame), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, frame);
 
-	/* Serialize all capture owners and keep the DCP bound during admission. */
-	guard(device)(dev);
-	/* An unbound DCP has no camera indicator provider. */
-	if (on && kind == APPLE_DCP_CAPTURE_CAMERA && !dev->driver)
-		return -EOPNOTSUPP;
-	dcp = dev_get_drvdata(dev);
-	if (!dcp || !dev->driver)
-		return on ? -ENODEV : 0;
+	dcp_indicator_init(dcp);
 	ci = &dcp->camera_ind;
-	if (!ci->has_surf) {
-		/* H17G has no completion hook for camera indication yet. */
-		if (on && kind == APPLE_DCP_CAPTURE_CAMERA &&
-		    dcp_camera_indicator_unsupported(&dcp->hw))
-			return -EOPNOTSUPP;
-		return on ? -ENODEV : 0;
-	}
+	INIT_WORK(&ci->notify, dcp_ind_test_notify_work);
+	INIT_WORK(&ci->kick, dcp_ind_test_kick_work);
 
-	scoped_guard(mutex, &ci->ctl) {
-		if (!on) {
-			if (ci->active_mask & bit) {
-				ci->active_mask &= ~bit;
-				dcp_indicator_restore_active(dcp);
-			}
-			return 0;
-		}
-		if (!ci->plane)
-			return -ENODEV;
-		if (ci->active_mask & bit)
-			return -EBUSY;
+	atomic_set(&dcp_ind_test_notify_runs, 0);
+	atomic_set(&dcp_ind_test_kick_runs, 0);
 
-		ret = dcp_indicator_request(dcp, ci->active_mask | bit);
-		if (ret && ret != -EBUSY) {
-			dcp_indicator_restore_active(dcp);
-			/* Only an unsupported provider may allow camera capture. */
-			if (kind == APPLE_DCP_CAPTURE_CAMERA && ret == -EOPNOTSUPP)
-				return -EIO;
-			return ret;
-		}
-		scoped_guard(spinlock_irqsave, &ci->lock) {
-			request = ci->state.request;
-			ret = ci->state.state == DCP_IND_OFF ? -ENODEV : 0;
-		}
-		if (ret) {
-			/* The internal panel is off. */
-			dcp_indicator_restore_active(dcp);
-			if (!desktop_ok)
-				return ret;
-			return dcp_capture_admit_panel_off(dcp, bit);
-		}
-		deadline = ci->deadline;
-	}
+	frame->fb.funcs = &dcp_indicator_fb_funcs;
+	frame->shown.mask = DCP_IND_MASK_CAMERA;
+	frame->used_dot = true;
+	frame->vis = (struct dcp_rect){ .x = 16, .y = 8, .w = 8, .h = 8 };
 
-	/* Swap completion and a deferred commit must be able to take their locks. */
-	now = jiffies;
-	waited = wait_event_killable_timeout(ci->presented, dcp_indicator_presented(ci, request),
-					     time_after(deadline, now) ? deadline - now : 0);
+	/* Bound control: H17P swap completion publishes state and queues notify. */
+	ci->has_surf = true;
+	ci->bound = true;
+	ci->lit = true;
+	dcp_indicator_swap_done(dcp, &frame->fb);
+	flush_work(&ci->notify);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_notify_runs), 1);
+	KUNIT_EXPECT_EQ(test, ci->visible.state, DCP_IND_STATE_CAMERA);
 
-	guard(mutex)(&ci->ctl);
-	if (waited > 0) {
-		guard(spinlock_irqsave)(&ci->lock);
-		if (dcp_ind_capture_admit(&ci->state, request, bit, &ci->active_mask))
-			return 0;
-	}
-	ret = waited < 0 ? waited : -ETIMEDOUT;
-	dcp_indicator_restore_active(dcp);
-	dev_warn_ratelimited(dev, "capture indicator refused source %d: %d\n", kind, ret);
-	return ret;
+	/* Unbind clears visible state and drains pending work. */
+	dcp_indicator_release(dcp);
+	atomic_set(&dcp_ind_test_notify_runs, 0);
+	atomic_set(&dcp_ind_test_kick_runs, 0);
+	KUNIT_EXPECT_FALSE(test, ci->bound);
+	KUNIT_EXPECT_EQ(test, ci->visible.state, DCP_IND_STATE_OFF);
+
+	/* Late H17P present completion after release must not publish or queue notify. */
+	dcp_indicator_swap_done(dcp, &frame->fb);
+	KUNIT_EXPECT_FALSE(test, work_pending(&ci->notify));
+	flush_work(&ci->notify);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_notify_runs), 0);
+	KUNIT_EXPECT_EQ(test, ci->visible.state, DCP_IND_STATE_OFF);
+
+	/* Late direct publish (non-H17P path) after release must also stay quiet. */
+	dcp_indicator_publish(dcp, frame);
+	KUNIT_EXPECT_FALSE(test, work_pending(&ci->notify));
+	flush_work(&ci->notify);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_notify_runs), 0);
+	KUNIT_EXPECT_EQ(test, ci->visible.state, DCP_IND_STATE_OFF);
+
+	/* Late dcp_cp_show() after release must not queue kick. */
+	ret = dcp_cp_show(&ci->cp, DCP_IND_MASK_CAMERA, 1, &look);
+	KUNIT_EXPECT_EQ(test, ret, -ENODEV);
+	KUNIT_EXPECT_FALSE(test, work_pending(&ci->kick));
+	flush_work(&ci->kick);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_kick_runs), 0);
 }
 
-/*
- * Old contract: @on admits only once the internal panel confirmed the
- * indicator (0) and refuses with -ENODEV while that panel is off.
- */
-int apple_dcp_capture_indicator_set(struct device *dev, enum apple_dcp_capture_kind kind,
-				   bool on)
+static void dcp_indicator_v3_validate_and_release_test(struct kunit *test)
 {
-	return dcp_capture_set(dev, kind, on, false);
-}
-EXPORT_SYMBOL_GPL(apple_dcp_capture_indicator_set);
-
-/*
- * Admit a new capture; stop it with apple_dcp_capture_indicator_set(..., false).
- * Returns 0 once the internal panel confirmed the indicator. While the
- * internal panel is off and another display is lit, returns
- * APPLE_DCP_CAPTURE_PANEL_OFF: admitted and held, the user works on that
- * display where the desktop shows its own indicator, and the internal panel
- * carries the kernel's in its first frame when it lights again. With no
- * display lit, nobody could see any indicator: -ENODEV. Other refusals as for
- * apple_dcp_capture_indicator_set().
- */
-int apple_dcp_capture_start(struct device *dev, enum apple_dcp_capture_kind kind)
-{
-	return dcp_capture_set(dev, kind, true, true);
-}
-EXPORT_SYMBOL_GPL(apple_dcp_capture_start);
-
-/* Current coverage of a running capture, independent of its held demand. */
-bool apple_dcp_capture_indicator_visible(struct device *dev, enum apple_dcp_capture_kind kind)
-{
-	struct dcp_camera_indicator *ci;
 	struct apple_dcp *dcp;
-	unsigned int bit = dcp_capture_bit(kind);
+	struct dcp_camera_indicator *ci;
+	struct capture_privacy_theme *theme;
+	struct capture_privacy_look look = {
+		.style = CAPTURE_PRIVACY_STYLE_DOT,
+	};
 
-	if (!dev || !bit)
-		return false;
-	guard(device)(dev);
-	dcp = dev_get_drvdata(dev);
-	if (!dev->driver || !dcp || !dcp->camera_ind.has_surf)
-		return false;
-
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp_indicator_init(dcp);
 	ci = &dcp->camera_ind;
-	guard(mutex)(&ci->ctl);
-	guard(spinlock_irqsave)(&ci->lock);
-	return dcp_ind_capture_visible(&ci->state, ci->active_mask, bit);
-}
-EXPORT_SYMBOL_GPL(apple_dcp_capture_indicator_visible);
+	INIT_WORK(&ci->notify, dcp_ind_test_notify_work);
+	INIT_WORK(&ci->kick, dcp_ind_test_kick_work);
 
-static struct dcp_ind_presentation dcp_indicator_frame_presentation(struct drm_framebuffer *fb)
+	/* Simulated 14" notched panel with rounded corners (3024x1964, 2x). */
+	dcp->panel.width_mm = 302;
+	dcp->notch_rows = 74;
+	dcp->cutout = (struct dcp_panel_cutout){
+		.panel_width = 3024, .panel_height = 1964,
+		.x = 1312, .y = 0, .width = 400, .height = 74,
+		.bottom_radius = 20,
+	};
+	dcp->panel_geom = (struct dcp_panel_geometry){
+		.panel_width = 3024, .panel_height = 1964,
+		.corners = { .top_left = 32, .top_right = 32,
+			     .bottom_right = 32, .bottom_left = 32,
+			     .valid = true },
+		.valid = true,
+	};
+
+	theme = kzalloc_obj(*theme);
+	KUNIT_ASSERT_NOT_NULL(test, theme);
+	kref_init(&theme->ref);
+	theme->seq = 42;
+	theme->style = CAPTURE_PRIVACY_THEME_STYLE_DOT;
+	theme->placement = CAPTURE_PRIVACY_PLACE_ABS;
+	theme->pos_x = 100;
+	theme->pos_y = 100;
+	look.theme = theme;
+
+	/* Valid on-screen placement clears cutout and rounded corners. */
+	KUNIT_EXPECT_EQ(test, dcp_cp_validate_look(&ci->cp, &look), 0);
+
+	/* Inside notch cutout: rejected. */
+	theme->pos_x = 1400;
+	theme->pos_y = 20;
+	KUNIT_EXPECT_EQ(test, dcp_cp_validate_look(&ci->cp, &look), -ERANGE);
+
+	/* Hidden behind top-left rounded corner mask: rejected. */
+	theme->pos_x = 0;
+	theme->pos_y = 0;
+	KUNIT_EXPECT_EQ(test, dcp_cp_validate_look(&ci->cp, &look), -ERANGE);
+
+	/* Clipped past right/bottom scanout edge: rejected. */
+	theme->pos_x = 3020;
+	theme->pos_y = 500;
+	KUNIT_EXPECT_EQ(test, dcp_cp_validate_look(&ci->cp, &look), -ERANGE);
+
+	/* Retained theme ref is updated on show() and dropped cleanly on release(). */
+	theme->pos_x = 200;
+	theme->pos_y = 200;
+	ci->has_surf = true;
+	ci->bound = true;
+	ci->lit = true;
+	KUNIT_EXPECT_EQ(test, dcp_cp_show(&ci->cp, DCP_IND_MASK_CAMERA, 1, &look), 0);
+	KUNIT_EXPECT_EQ(test, ci->want.theme_seq, 42ULL);
+	KUNIT_EXPECT_PTR_EQ(test, ci->want_theme, theme);
+	KUNIT_EXPECT_EQ(test, kref_read(&theme->ref), 2U);
+
+	dcp_indicator_release(dcp);
+	KUNIT_EXPECT_NULL(test, ci->want_theme);
+	KUNIT_EXPECT_EQ(test, kref_read(&theme->ref), 1U);
+	capture_privacy_theme_put(theme);
+}
+
+struct dcp_ind_swap_test_ctx {
+	bool theme_visible;
+	bool default_visible;
+	bool fail_theme_draw;
+	unsigned int theme_vis_calls;
+	unsigned int default_vis_calls;
+	unsigned int draw_calls;
+	unsigned int default_draw_calls;
+	unsigned int uncovered_calls;
+};
+
+static void dcp_ind_test_frame_free(struct kref *kref)
 {
-	if (!fb || fb->funcs != &dcp_indicator_fb_funcs)
-		return (struct dcp_ind_presentation){};
-	return container_of(fb, struct dcp_indicator_frame, fb)->presentation;
+	struct dcp_indicator_frame *frame =
+		container_of(kref, struct dcp_indicator_frame, fb.base.refcount);
+
+	kfree(frame);
 }
 
-static void dcp_indicator_swap_done_locked(struct apple_dcp *dcp,
-					   struct dcp_ind_presentation shown)
+static bool dcp_ind_test_colour_visible_stub(const struct drm_crtc_state *cs, u32 mask)
 {
-	struct dcp_camera_indicator *ci = &dcp->camera_ind;
-	bool pending = ci->state.state == DCP_IND_PENDING;
+	struct kunit *test = kunit_get_current_test();
+	struct dcp_ind_swap_test_ctx *ctx = test->priv;
 
-	if (!ci->plane)
-		return;
-	dcp_ind_present_done(&ci->state, shown);
-	if (pending && ci->state.state == DCP_IND_LIT) {
-		trace_dcp_capture_indicator(dcp, shown.generation, shown.mask, true);
-		wake_up_all(&ci->presented);
-		if (ci->state.fade == DCP_IND_FADE_IN)
-			queue_delayed_work(system_percpu_wq, &ci->fade, IND_FADE_INTERVAL);
-	}
-	/* Release clears the plane under this lock before cancelling queued work. */
-	if (dcp_ind_wants_resume(&ci->state))
-		schedule_work(&ci->resume);
+	ctx->default_vis_calls++;
+	return ctx->default_visible;
 }
 
-/* A completed present: the first one that carried the indicator confirms it. */
-void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *slot_fb)
+static bool dcp_ind_test_theme_colour_visible_stub(const struct drm_crtc_state *cs, u32 mask,
+						   const struct capture_privacy_theme *theme)
 {
-	struct dcp_camera_indicator *ci = &dcp->camera_ind;
-	unsigned long flags;
+	struct kunit *test = kunit_get_current_test();
+	struct dcp_ind_swap_test_ctx *ctx = test->priv;
 
-	if (!ci->has_surf)
-		return;
-	spin_lock_irqsave(&ci->lock, flags);
-	dcp_indicator_swap_done_locked(dcp, dcp_indicator_frame_presentation(slot_fb));
-	spin_unlock_irqrestore(&ci->lock, flags);
+	ctx->theme_vis_calls++;
+	return ctx->theme_visible;
 }
 
-bool dcp_indicator_swap_prepare(struct apple_dcp *dcp, bool touched,
-				struct drm_framebuffer *slot_fb)
+static struct dcp_indicator_frame *
+dcp_ind_test_draw_stub(struct apple_dcp *dcp, struct dcp_ind_presentation shown,
+		       struct dcp_ind_geometry geo,
+		       const struct dcp_ind_render_plan *plan)
 {
-	struct dcp_camera_indicator *ci = &dcp->camera_ind;
-	unsigned long flags;
-	bool force_clear;
+	struct kunit *test = kunit_get_current_test();
+	struct dcp_ind_swap_test_ctx *ctx = test->priv;
+	struct dcp_indicator_frame *frame;
 
-	if (!ci->has_surf)
-		return false;
-	spin_lock_irqsave(&ci->lock, flags);
-	force_clear = dcp_ind_slot_prepare(&ci->slot, &ci->state, touched,
-					   dcp_indicator_frame_presentation(slot_fb));
-	spin_unlock_irqrestore(&ci->lock, flags);
-	return force_clear;
+	ctx->draw_calls++;
+	if (geo.force_default)
+		ctx->default_draw_calls++;
+	else if (ctx->fail_theme_draw)
+		return NULL;
+
+	frame = kzalloc_obj(*frame);
+	if (!frame)
+		return NULL;
+	kref_init(&frame->fb.base.refcount);
+	frame->fb.base.free_cb = dcp_ind_test_frame_free;
+	frame->fb.funcs = &dcp_indicator_fb_funcs;
+	frame->shown = shown;
+	frame->geometry = geo;
+	frame->used_dot = plan->use_dot;
+	frame->used_custom = plan->use_custom;
+	return frame;
 }
 
-void dcp_indicator_swap_complete(struct apple_dcp *dcp)
+static void dcp_ind_test_uncovered_stub(struct apple_dcp *dcp)
 {
-	struct dcp_camera_indicator *ci = &dcp->camera_ind;
-	unsigned long flags;
+	struct kunit *test = kunit_get_current_test();
+	struct dcp_ind_swap_test_ctx *ctx = test->priv;
 
-	if (!ci->has_surf)
-		return;
-	spin_lock_irqsave(&ci->lock, flags);
-	dcp_indicator_swap_done_locked(dcp, dcp_ind_slot_complete(&ci->slot));
-	spin_unlock_irqrestore(&ci->lock, flags);
+	ctx->uncovered_calls++;
 }
 
-void dcp_indicator_swap_abort(struct apple_dcp *dcp)
+static void dcp_indicator_v3_fallback_colour_check_test(struct kunit *test)
 {
-	struct dcp_camera_indicator *ci = &dcp->camera_ind;
-	unsigned long flags;
+	struct dcp_ind_swap_test_ctx ctx = {
+		.theme_visible = true,
+		.default_visible = false,
+	};
+	struct apple_dcp *dcp;
+	struct dcp_camera_indicator *ci;
+	struct capture_privacy_theme *theme;
+	struct capture_privacy_sprite *sprite;
+	struct capture_privacy_look look = {
+		.style = CAPTURE_PRIVACY_STYLE_DOT,
+	};
+	struct drm_crtc_state cs = {
+		.active = true,
+	};
+	struct dcp_indicator_frame *frame;
 
-	if (!ci->has_surf)
-		return;
-	spin_lock_irqsave(&ci->lock, flags);
-	dcp_ind_slot_abort(&ci->slot);
-	spin_unlock_irqrestore(&ci->lock, flags);
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, dcp_indicator_colour_visible,
+				   dcp_ind_test_colour_visible_stub);
+	kunit_activate_static_stub(test, dcp_indicator_theme_colour_visible,
+				   dcp_ind_test_theme_colour_visible_stub);
+	kunit_activate_static_stub(test, dcp_indicator_draw, dcp_ind_test_draw_stub);
+	kunit_activate_static_stub(test, dcp_indicator_uncovered, dcp_ind_test_uncovered_stub);
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->dev = kunit_device_register(test, "dcp-ind-fallback");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(dcp->dev));
+	dcp->panel.width_mm = 286;
+	dcp_indicator_init(dcp);
+	ci = &dcp->camera_ind;
+	INIT_WORK(&ci->notify, dcp_ind_test_notify_work);
+	INIT_WORK(&ci->kick, dcp_ind_test_kick_work);
+
+	theme = kzalloc_obj(*theme);
+	KUNIT_ASSERT_NOT_NULL(test, theme);
+	kref_init(&theme->ref);
+	theme->seq = 7;
+	theme->style = CAPTURE_PRIVACY_THEME_STYLE_DOT;
+	theme->placement = CAPTURE_PRIVACY_PLACE_ABS;
+	theme->pos_x = 2400;
+	theme->pos_y = 1500;
+	theme->dot_size_pt = 10;
+	theme->camera_rgb = 0x38bdf8;
+	look.theme = theme;
+
+	ci->has_surf = true;
+	ci->bound = true;
+	ci->lit = true;
+	KUNIT_ASSERT_EQ(test, dcp_cp_show(&ci->cp, DCP_IND_MASK_CAMERA, 1, &look), 0);
+
+	/* Previously valid placement at 2560x1600 draws themed frame while theme is visible. */
+	cs.mode.hdisplay = 2560;
+	cs.mode.vdisplay = 1600;
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	KUNIT_EXPECT_FALSE(test, frame->geometry.force_default);
+	KUNIT_EXPECT_TRUE(test, frame->used_dot);
+	KUNIT_EXPECT_EQ(test, ctx.draw_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered_calls, 0U);
+	dcp_indicator_frame_put(frame);
+
+	/*
+	 * Geometry shrinks so (2400, 1500) no longer fits; theme stays visible
+	 * while the built-in default palette is hidden. Must return no frame
+	 * and report uncovered, including on a repeat swap.
+	 */
+	cs.mode.hdisplay = 1920;
+	cs.mode.vdisplay = 1200;
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_EXPECT_NULL(test, frame);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.draw_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.default_vis_calls, 1U);
+
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_EXPECT_NULL(test, frame);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.draw_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.default_vis_calls, 2U);
+
+	/*
+	 * Once the default palette becomes visible, fallback draws and caches
+	 * with force_default=true; hiding the default again must not reuse the
+	 * cached fallback frame even though theme_visible is still true.
+	 */
+	ctx.default_visible = true;
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	KUNIT_EXPECT_TRUE(test, frame->geometry.force_default);
+	KUNIT_EXPECT_EQ(test, ctx.draw_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.default_draw_calls, 1U);
+	dcp_indicator_frame_put(frame);
+
+	/* Repeat swap while default stays visible reuses the cached default frame. */
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	KUNIT_EXPECT_TRUE(test, frame->geometry.force_default);
+	KUNIT_EXPECT_EQ(test, ctx.draw_calls, 2U);
+	dcp_indicator_frame_put(frame);
+
+	/* Hide default again: repeat swaps must reject cached frame and report uncovered. */
+	ctx.default_visible = false;
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_EXPECT_NULL(test, frame);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered_calls, 3U);
+
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_EXPECT_NULL(test, frame);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered_calls, 4U);
+
+	/* Same check when a custom sprite placement no longer fits after geometry change. */
+	sprite = kvzalloc(struct_size(sprite, pixels, 16 * 16), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sprite);
+	sprite->pixel_count = 16 * 16;
+	kref_init(&sprite->ref);
+	sprite->width = 16;
+	sprite->height = 16;
+	sprite->vis_w = 16;
+	sprite->vis_h = 16;
+	theme->sprites[CAPTURE_PRIVACY_SLOT_CAMERA] = sprite;
+
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_EXPECT_NULL(test, frame);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered_calls, 5U);
+
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_EXPECT_NULL(test, frame);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered_calls, 6U);
+
+	dcp_indicator_release(dcp);
+	capture_privacy_theme_put(theme);
 }
 
-void dcp_indicator_swap_reset(struct apple_dcp *dcp)
+static void dcp_indicator_v3_retry_colour_check_test(struct kunit *test)
 {
-	struct dcp_camera_indicator *ci = &dcp->camera_ind;
-	unsigned long flags;
+	struct dcp_ind_swap_test_ctx ctx = {
+		.theme_visible = true,
+		.default_visible = false,
+		.fail_theme_draw = true,
+	};
+	struct apple_dcp *dcp;
+	struct dcp_camera_indicator *ci;
+	struct capture_privacy_theme *theme;
+	struct capture_privacy_look look = {
+		.style = CAPTURE_PRIVACY_STYLE_DOT,
+	};
+	struct drm_crtc_state cs = {
+		.active = true,
+		.mode = { .hdisplay = 2560, .vdisplay = 1600 },
+	};
+	struct dcp_indicator_frame *frame;
 
-	if (!ci->has_surf)
-		return;
-	spin_lock_irqsave(&ci->lock, flags);
-	dcp_ind_slot_reset(&ci->slot);
-	spin_unlock_irqrestore(&ci->lock, flags);
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, dcp_indicator_colour_visible,
+				   dcp_ind_test_colour_visible_stub);
+	kunit_activate_static_stub(test, dcp_indicator_theme_colour_visible,
+				   dcp_ind_test_theme_colour_visible_stub);
+	kunit_activate_static_stub(test, dcp_indicator_draw, dcp_ind_test_draw_stub);
+	kunit_activate_static_stub(test, dcp_indicator_uncovered, dcp_ind_test_uncovered_stub);
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->dev = kunit_device_register(test, "dcp-ind-retry");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(dcp->dev));
+	dcp->panel.width_mm = 286;
+	dcp_indicator_init(dcp);
+	ci = &dcp->camera_ind;
+	INIT_WORK(&ci->notify, dcp_ind_test_notify_work);
+	INIT_WORK(&ci->kick, dcp_ind_test_kick_work);
+
+	theme = kzalloc_obj(*theme);
+	KUNIT_ASSERT_NOT_NULL(test, theme);
+	kref_init(&theme->ref);
+	theme->seq = 8;
+	theme->style = CAPTURE_PRIVACY_THEME_STYLE_DOT;
+	theme->placement = CAPTURE_PRIVACY_PLACE_ABS;
+	theme->pos_x = 2400;
+	theme->pos_y = 1500;
+	theme->dot_size_pt = 10;
+	theme->camera_rgb = 0x38bdf8;
+	look.theme = theme;
+
+	ci->has_surf = true;
+	ci->bound = true;
+	ci->lit = true;
+	KUNIT_ASSERT_EQ(test, dcp_cp_show(&ci->cp, DCP_IND_MASK_CAMERA, 1, &look), 0);
+
+	/* Theme draw fails and default palette is hidden: no retry draw, report uncovered. */
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_EXPECT_NULL(test, frame);
+	KUNIT_EXPECT_EQ(test, ctx.default_vis_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.default_draw_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered_calls, 1U);
+
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_EXPECT_NULL(test, frame);
+	KUNIT_EXPECT_EQ(test, ctx.default_vis_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.default_draw_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered_calls, 2U);
+
+	/* When default is visible, retry draws with force_default=true. */
+	ctx.default_visible = true;
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	KUNIT_EXPECT_TRUE(test, frame->geometry.force_default);
+	KUNIT_EXPECT_EQ(test, ctx.default_draw_calls, 1U);
+	dcp_indicator_frame_put(frame);
+
+	/* Hiding default again must not reuse the cached retry frame. */
+	ctx.default_visible = false;
+	frame = dcp_indicator_swap_frame(dcp, &cs);
+	KUNIT_EXPECT_NULL(test, frame);
+	KUNIT_EXPECT_EQ(test, ctx.default_draw_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered_calls, 3U);
+
+	dcp_indicator_release(dcp);
+	capture_privacy_theme_put(theme);
 }
+
+struct dcp_ind_bind_test_ctx {
+	unsigned int ready_calls;
+	unsigned int lost_calls;
+};
+
+static void dcp_ind_test_clear_of_node(void *data)
+{
+	struct device *dev = data;
+
+	dev->of_node = NULL;
+}
+
+static int dcp_ind_test_dummy_show(struct capture_privacy_provider *p, u32 kinds, u64 gen,
+				   const struct capture_privacy_look *look)
+{
+	return 0;
+}
+
+static const struct capture_privacy_provider_ops dcp_ind_test_dummy_ops = {
+	.show = dcp_ind_test_dummy_show,
+};
+
+static void dcp_ind_test_notify_ready_stub(struct capture_privacy_provider *cp)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dcp_ind_bind_test_ctx *ctx = test->priv;
+	struct dcp_camera_indicator *ci = container_of(cp, struct dcp_camera_indicator, cp);
+
+	lockdep_assert_held(&ci->lock);
+	ctx->ready_calls++;
+	capture_privacy_output_ready(cp);
+}
+
+static void dcp_ind_test_notify_lost_stub(struct capture_privacy_provider *cp)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dcp_ind_bind_test_ctx *ctx = test->priv;
+	struct dcp_camera_indicator *ci = container_of(cp, struct dcp_camera_indicator, cp);
+
+	lockdep_assert_held(&ci->lock);
+	ctx->lost_calls++;
+	capture_privacy_output_lost(cp);
+}
+
+static void dcp_indicator_bind_failure_rolls_back_bound_test(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+	struct dcp_camera_indicator *ci;
+	struct apple_crtc *crtc;
+	struct device_node *np;
+	struct capture_privacy_provider blocker = {
+		.ops = &dcp_ind_test_dummy_ops,
+		.caps = CAPTURE_PRIVACY_CAP_CONFIRM,
+	};
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	crtc = kunit_kzalloc(test, sizeof(*crtc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, crtc);
+	np = kunit_kzalloc(test, sizeof(*np), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	of_node_init(np);
+	np->full_name = "dcp-ind-bind-fail-test";
+
+	dcp->dev = kunit_device_register(test, "dcp-ind-bind-fail");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(dcp->dev));
+	dcp->crtc = crtc;
+	dcp_indicator_init(dcp);
+	ci = &dcp->camera_ind;
+	INIT_WORK(&ci->notify, dcp_ind_test_notify_work);
+	INIT_WORK(&ci->kick, dcp_ind_test_kick_work);
+	ci->described = true;
+	ci->has_surf = true;
+
+	/* Missing of_node causes register() to fail (-EINVAL): bound must roll back. */
+	dcp_indicator_bind(dcp);
+	KUNIT_EXPECT_FALSE(test, ci->bound);
+	KUNIT_EXPECT_FALSE(test, ci->cp_registered);
+
+	/* Competing provider on the same fwnode causes -EBUSY: bound must roll back. */
+	dcp->dev->of_node = np;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dcp_ind_test_clear_of_node,
+							dcp->dev), 0);
+	blocker.panel = of_fwnode_handle(np);
+	KUNIT_ASSERT_EQ(test, capture_privacy_provider_register(&blocker), 0);
+
+	dcp_indicator_bind(dcp);
+	KUNIT_EXPECT_FALSE(test, ci->bound);
+	KUNIT_EXPECT_FALSE(test, ci->cp_registered);
+
+	/* Once the competing provider detaches, a retry binds cleanly. */
+	capture_privacy_provider_unregister(&blocker);
+	dcp_indicator_bind(dcp);
+	KUNIT_EXPECT_TRUE(test, ci->bound);
+	KUNIT_EXPECT_TRUE(test, ci->cp_registered);
+	KUNIT_EXPECT_NOT_NULL(test, ci->cp.priv);
+
+	dcp_indicator_release(dcp);
+	KUNIT_EXPECT_FALSE(test, ci->bound);
+	KUNIT_EXPECT_FALSE(test, ci->cp_registered);
+	KUNIT_EXPECT_NULL(test, ci->cp.priv);
+}
+
+static void dcp_indicator_bind_replays_lit_and_serializes_events_test(struct kunit *test)
+{
+	struct dcp_ind_bind_test_ctx ctx = {};
+	struct apple_dcp *dcp;
+	struct dcp_camera_indicator *ci;
+	struct apple_crtc *crtc;
+	struct device_node *np;
+	struct dcp_indicator_frame *frame;
+	struct capture_privacy_theme *theme;
+	struct capture_privacy_look look = {
+		.style = CAPTURE_PRIVACY_STYLE_AUTO,
+	};
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, dcp_indicator_notify_ready,
+				   dcp_ind_test_notify_ready_stub);
+	kunit_activate_static_stub(test, dcp_indicator_notify_lost,
+				   dcp_ind_test_notify_lost_stub);
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	crtc = kunit_kzalloc(test, sizeof(*crtc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, crtc);
+	np = kunit_kzalloc(test, sizeof(*np), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	of_node_init(np);
+	np->full_name = "dcp-ind-bind-lit-test";
+	frame = kunit_kzalloc(test, sizeof(*frame), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	frame->fb.funcs = &dcp_indicator_fb_funcs;
+	frame->shown.mask = DCP_IND_MASK_CAMERA;
+	frame->shown.gen = 1;
+
+	dcp->dev = kunit_device_register(test, "dcp-ind-bind-lit");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(dcp->dev));
+	dcp->dev->of_node = np;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dcp_ind_test_clear_of_node,
+							dcp->dev), 0);
+	dcp->crtc = crtc;
+	dcp_indicator_init(dcp);
+	ci = &dcp->camera_ind;
+	INIT_WORK(&ci->notify, dcp_ind_test_notify_work);
+	INIT_WORK(&ci->kick, dcp_ind_test_kick_work);
+	ci->described = true;
+	ci->has_surf = true;
+
+	/* CRTC lights before bind: bind must replay output_ready under ci->lock. */
+	dcp_indicator_crtc_lit(dcp, true);
+	KUNIT_EXPECT_TRUE(test, ci->lit);
+	KUNIT_EXPECT_EQ(test, ctx.ready_calls, 0U);
+
+	dcp_indicator_bind(dcp);
+	KUNIT_EXPECT_TRUE(test, ci->bound);
+	KUNIT_EXPECT_TRUE(test, ci->cp_registered);
+	KUNIT_EXPECT_EQ(test, ctx.ready_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.lost_calls, 0U);
+
+	/* Exercise live provider callbacks and core notifications under PROVE_LOCKING. */
+	theme = kzalloc_obj(*theme);
+	KUNIT_ASSERT_NOT_NULL(test, theme);
+	kref_init(&theme->ref);
+	theme->seq = 9;
+	look.theme = theme;
+	KUNIT_EXPECT_EQ(test, dcp_cp_show(&ci->cp, DCP_IND_MASK_CAMERA, 1, &look), 0);
+	KUNIT_EXPECT_EQ(test, kref_read(&theme->ref), 2U);
+	dcp_indicator_swap_done(dcp, &frame->fb);
+	dcp_indicator_uncovered(dcp);
+
+	dcp_indicator_crtc_lit(dcp, false);
+	KUNIT_EXPECT_EQ(test, ctx.lost_calls, 1U);
+	dcp_indicator_crtc_lit(dcp, true);
+	KUNIT_EXPECT_EQ(test, ctx.ready_calls, 2U);
+
+	/* Release clears cp_registered before unregister and drops retained theme ref. */
+	dcp_indicator_release(dcp);
+	KUNIT_EXPECT_FALSE(test, ci->bound);
+	KUNIT_EXPECT_FALSE(test, ci->cp_registered);
+	KUNIT_EXPECT_FALSE(test, ci->lit);
+	KUNIT_EXPECT_EQ(test, kref_read(&theme->ref), 1U);
+
+	/* Late show after release must not retain theme ref; late lit/dark must stay quiet. */
+	KUNIT_EXPECT_EQ(test, dcp_cp_show(&ci->cp, DCP_IND_MASK_CAMERA, 2, &look), -ENODEV);
+	KUNIT_EXPECT_EQ(test, kref_read(&theme->ref), 1U);
+	dcp_indicator_crtc_lit(dcp, true);
+	dcp_indicator_crtc_lit(dcp, false);
+	KUNIT_EXPECT_EQ(test, ctx.ready_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.lost_calls, 1U);
+
+	/* Re-binding while CRTC is dark must not replay output_ready. */
+	dcp_indicator_bind(dcp);
+	KUNIT_EXPECT_TRUE(test, ci->bound);
+	KUNIT_EXPECT_TRUE(test, ci->cp_registered);
+	KUNIT_EXPECT_EQ(test, ctx.ready_calls, 2U);
+
+	dcp_indicator_release(dcp);
+	capture_privacy_theme_put(theme);
+}
+
+static struct kunit_case dcp_indicator_release_test_cases[] = {
+	KUNIT_CASE(dcp_indicator_release_blocks_late_work_test),
+	KUNIT_CASE(dcp_indicator_v3_validate_and_release_test),
+	KUNIT_CASE(dcp_indicator_v3_fallback_colour_check_test),
+	KUNIT_CASE(dcp_indicator_v3_retry_colour_check_test),
+	KUNIT_CASE(dcp_indicator_bind_failure_rolls_back_bound_test),
+	KUNIT_CASE(dcp_indicator_bind_replays_lit_and_serializes_events_test),
+	{}
+};
+
+static struct kunit_suite dcp_indicator_release_test_suite = {
+	.name = "apple-dcp-indicator-release",
+	.test_cases = dcp_indicator_release_test_cases,
+};
+
+kunit_test_suite(dcp_indicator_release_test_suite);
+#endif

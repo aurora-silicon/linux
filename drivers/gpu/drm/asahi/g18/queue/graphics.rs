@@ -217,11 +217,11 @@ impl DataView {
     fn new(dev: &AsahiDrmDevice) -> Result<Self> {
         let resource = dev.as_ref().as_ref().of_node().ok_or(EINVAL)?
             .reserved_mem_region_to_resource_byname(c_str!("gfx-data"))?;
-        if resource.size() != DATA_SIZE as u64 || resource.start() < 0x100_0000_0000
-            || resource.start() & 0x3fff != 0
-            || resource.start().checked_add(resource.size()).ok_or(EOVERFLOW)? > 0x104_0000_0000 {
-            return Err(EINVAL);
-        }
+        mmu::validate_t8152_reserved_region(
+            resource.start(),
+            resource.size().into_raw(),
+            DATA_SIZE as u64,
+        )?;
         let ctr: u64;
         // SAFETY: architectural read-only cache geometry register.
         unsafe { core::arch::asm!("mrs {ctr}, ctr_el0", ctr = out(reg) ctr,
@@ -289,9 +289,9 @@ fn put64(out: &mut [u8], offset: usize, value: u64) {
 #[cfg(not(test))]
 impl G18GraphicsQueues {
     /// Allocate both entry rings (dual-mapped, same pages proven) and the
-    /// graph; initialize channel/pointer states (AGXChannel::resetChannelState
-    /// 0xfffffe0008bdd178), the shared job list and the shared control
-    /// (AGXCommandQueueReclaimableState::init 0xfffffe0008bf9014). Nothing is
+    /// graph; initialize channel/pointer states (AGXChannel::resetChannelState),
+    /// the shared job list and the shared control
+    /// (AGXCommandQueueReclaimableState::init). Nothing is
     /// published: all inner producers stay 0.
     pub(crate) fn new(dev: &AsahiDrmDevice, uat: &mmu::Uat, a: G18GraphicsQueueAddresses) -> Result<Self> {
         if !uat.is_t8152_geometry() { return Err(ENODEV); }
@@ -612,7 +612,7 @@ impl G18GraphicsQueues {
 // ---- Parameter-buffer kernel owner -------------------------------------------
 //
 // The PM object graph below keeps the layout native AGXParameterManagement
-// init (0xfffffe0008c5eee4) builds and that M5 proved on hardware
+// init builds and that M5 proved on hardware
 // (m5_graphics_job.rs PM_BLOCKS/PM_SHARED/PM_COUNTER/SCENES): a per-block page
 // base table (state +0x44 = PM +0xc0, u32 at 8-byte stride = PM +0x90), a
 // shared header (state +0x4c = PM +0xc8; scene records link to its +0x40 =

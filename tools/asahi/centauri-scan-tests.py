@@ -265,11 +265,15 @@ static void check_cached_stats(void)
 	assert(sinfo.signal == -61);
 }
 
-static void usleep_range(unsigned long a, unsigned long b)
+#define wait_event_timeout(queue, condition, timeout) do { \
+	if (!(condition)) \
+		wait_for_event(timeout); \
+} while (0)
+static void wait_for_event(unsigned long timeout)
 {
-	(void)a; (void)b;
+	assert(timeout > 0 && timeout <= SCAN_ACTIVE_MIN_MS);
 	sleep_calls++;
-	jiffies += sleep_step_ms ? sleep_step_ms : 250;
+	jiffies += sleep_step_ms ? sleep_step_ms : timeout;
 	/* Must not hold wifi->lock across scan wait sleeps. */
 	assert(!g_wifi->lock);
 	if (sleep_checks_station && !station_ran_in_sleep) {
@@ -426,6 +430,18 @@ int main(void)
 	assert(scan_profile27(&wifi) == 0);
 	mutex_unlock(&wifi.lock);
 	assert(sleep_calls == 1 && stop_commands == 0 && wifi.scans_done == 1);
+
+	/* A completion or abort racing the unlock must skip the timeout. */
+	reset_wifi();
+	mutex_lock(&wifi.lock);
+	wifi.scans_done = 1;
+	scan_wait_event(&wifi, 0, jiffies + 100, false);
+	wifi.scan_abort = true;
+	scan_wait_event(&wifi, 1, jiffies + 100, false);
+	assert(!sleep_calls);
+	scan_wait_event(&wifi, 1, jiffies + 3, true);
+	assert(sleep_calls == 1 && jiffies == 2003);
+	mutex_unlock(&wifi.lock);
 
 	/* 9. Alpha stage != 2 during scan reports recovery outside PM without poisoning command_failed. */
 	reset_wifi();
@@ -715,7 +731,8 @@ struct cen_bt {
 	u16 tx_head, rx_head, rx_post;
 	u16 le_rx_head, le_rx_post;
 	struct cen_aux_state aux[ARRAY_SIZE(cen_aux_specs)];
-	bool running, transport_paused;
+	bool running, transport_paused, quiescing, faulted;
+	int fault_work;
 	bool connection_command_supported, connection_status_pending;
 	u16 sync_pending_wire, sync_pending_orig;
 };
@@ -733,12 +750,16 @@ static u32 get_unaligned_le32(const void *p) { u32 v; memcpy(&v, p, 4); return v
 static void put_unaligned_le16(u16 v, void *p) { memcpy(p, &v, 2); }
 static bool skb_queue_empty(const struct sk_buff_head *q) { return q->len == 0; }
 static void schedule_work(struct work_struct *w) { (void)w; reschedules++; }
+static int system_freezable_wq;
+#define HZ 100
+static bool queue_delayed_work(int wq, int *w, unsigned long d) { (void)wq; (void)w; (void)d; return true; }
 static u16 cen_tail(struct cen_bt *bt, u16 ring) { (void)bt; return mock_tail[ring]; }
 static int cen_aux_drain(struct cen_bt *bt, bool repost) { (void)bt; (void)repost; return 0; }
 static int cen_receive_acl(struct cen_bt *bt, const u8 *d, u32 l) { (void)bt; (void)d; (void)l; return 0; }
 static void cen_le_rx_buffer(struct cen_bt *bt, u16 slot) { (void)bt; (void)slot; }
 static void cen_rx_buffer(struct cen_bt *bt, u16 slot) { (void)bt; (void)slot; }
 static void cen_fixup_scan_response(u8 *e, size_t l) { (void)e; (void)l; }
+static void cen_fixup_le_states(u8 *e, size_t l) { (void)e; (void)l; }
 static void cen_hrb_track_add(struct cen_bt *bt, u16 h, const u8 a[6]) { (void)bt; (void)h; (void)a; }
 static void cen_hrb_track_del(struct cen_bt *bt, u16 h) { (void)bt; (void)h; }
 static u8 cen_hrb_normalize_link_type(u8 ev_code, u8 link_type)
@@ -879,6 +900,7 @@ def main():
         extract_fn(wifi_src, name)
         for name in (
             "scan_transport_stopped",
+            "scan_wait_event",
             "scan_stop_chunk",
             "scan_profile27",
             "stats_query", "stats_session", "stats_refresh_due",
@@ -913,8 +935,8 @@ def main():
         wifi_controls = [
             (
                 "scan-holds-lock-in-sleep",
-                "\t\t\tmutex_unlock(&wifi->lock);\n\t\t\tusleep_range(1000, 2000);\n\t\t\tmutex_lock(&wifi->lock);",
-                "\t\t\tusleep_range(1000, 2000);",
+                "\tmutex_unlock(&wifi->lock);\n\twait_event_timeout(",
+                "\twait_event_timeout(",
                 "!g_wifi->lock",
             ),
             (

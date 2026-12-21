@@ -87,7 +87,10 @@ static void macaudio_pmt_pm_cleanup(void *data)
 {
 	struct macaudio_snd_data *ma = data;
 
+	cancel_work_sync(&ma->lock_update_work);
 	cancel_delayed_work_sync(&ma->lock_timeout_work);
+	cancel_work_sync(&ma->sw_gain_stop_work);
+	cancel_work_sync(&ma->lock_fail_work);
 	macaudio_pm_volumes_drop(ma);
 	macaudio_spk_fini(ma);
 }
@@ -160,6 +163,8 @@ static void macaudio_pmt_pm_card(struct kunit *test, struct macaudio_pmt_pm *t)
 	INIT_LIST_HEAD(&card->ctl_files);
 	init_rwsem(&card->controls_rwsem);
 	rwlock_init(&card->controls_rwlock);
+	init_waitqueue_head(&card->power_sleep);
+	snd_refcount_init(&card->power_ref);
 	ma->card.snd_card = card;
 	ma->card.dev = dev;
 	snd_soc_card_set_drvdata(&ma->card, ma);
@@ -168,7 +173,10 @@ static void macaudio_pmt_pm_card(struct kunit *test, struct macaudio_pmt_pm *t)
 	ma->has_safety = true;
 	INIT_LIST_HEAD(&ma->card.rtd_list);
 	mutex_init(&ma->volume_lock_mutex);
+	INIT_WORK(&ma->lock_update_work, macaudio_vlimit_update_work);
 	INIT_DELAYED_WORK(&ma->lock_timeout_work, macaudio_vlimit_timeout_work);
+	INIT_WORK(&ma->sw_gain_stop_work, macaudio_sw_gain_stop_work);
+	INIT_WORK(&ma->lock_fail_work, macaudio_lock_fail_work);
 	/* The volume lock is the interface, as at every bind */
 	mutex_init(&ma->spk_mutex);
 	/* As after an administrator's write of "Speaker Volume Unlock" */
@@ -752,9 +760,120 @@ static void macaudio_pm_volumes_restore_respects_platform_max(struct kunit *test
 	KUNIT_EXPECT_EQ(test, macaudio_pmt_vol(t.vols[1])->value, macaudio_pmt_vols[1]);
 }
 
+static void macaudio_pm_volumes_clipped_on_restore_prepare(struct kunit *test)
+{
+	struct macaudio_pmt_pm t;
+
+	macaudio_pmt_pm_card(test, &t);
+	macaudio_pmt_take(test, &t);
+	KUNIT_EXPECT_EQ(test, macaudio_pmt_ping(test, &t), 0);
+	KUNIT_EXPECT_TRUE(test, t.ma->speaker_volume_unlocked);
+	macaudio_pmt_expect_vols(test, &t, false);
+
+	macaudio_pmt_notify(&t, PM_RESTORE_PREPARE);
+	KUNIT_EXPECT_FALSE(test, t.ma->speaker_volume_unlocked);
+	macaudio_pmt_expect_vols(test, &t, true);
+	KUNIT_EXPECT_EQ(test, macaudio_pmt_ping(test, &t), 0);
+	KUNIT_EXPECT_FALSE(test, t.ma->speaker_volume_unlocked);
+
+	macaudio_pmt_notify(&t, PM_POST_RESTORE);
+	KUNIT_EXPECT_FALSE(test, t.ma->speaker_volume_unlocked);
+	macaudio_pmt_expect_vols(test, &t, true);
+
+	KUNIT_EXPECT_EQ(test, macaudio_pmt_ping(test, &t), 0);
+	KUNIT_EXPECT_TRUE(test, t.ma->speaker_volume_unlocked);
+	macaudio_pmt_expect_vols(test, &t, false);
+	KUNIT_EXPECT_NULL(test, t.ma->pm_volumes);
+}
+
+struct macaudio_pmt_power_wait {
+	struct macaudio_pmt_pm *t;
+	struct completion done;
+	bool restore;
+	bool restored;
+};
+
+static int macaudio_pmt_power_wait_fn(void *data)
+{
+	struct macaudio_pmt_power_wait *w = data;
+
+	if (!w->restore) {
+		macaudio_pmt_notify(w->t, PM_SUSPEND_PREPARE);
+	} else {
+		down_read(&w->t->ma->card.snd_card->controls_rwsem);
+		mutex_lock(&w->t->ma->volume_lock_mutex);
+		macaudio_vlimit_unlock(w->t->ma, true);
+		w->restored = macaudio_pm_volumes_restore(w->t->ma);
+		w->t->ma->speaker_volume_unlocked = true;
+		mutex_unlock(&w->t->ma->volume_lock_mutex);
+		up_read(&w->t->ma->card.snd_card->controls_rwsem);
+	}
+	complete(&w->done);
+	return 0;
+}
+
+/*
+ * Saving and restoring speaker volumes across sleep wait for SNDRV_CTL_POWER_D0
+ * instead of touching codec controls while ASoC's deferred resume is in D2.
+ */
+static void macaudio_pm_volumes_wait_for_d0(struct kunit *test)
+{
+	struct macaudio_pmt_power_wait w;
+	struct macaudio_pmt_pm t;
+	struct snd_card *card;
+	struct task_struct *task;
+
+	macaudio_pmt_pm_card(test, &t);
+	card = t.ma->card.snd_card;
+	macaudio_pmt_take(test, &t);
+	KUNIT_EXPECT_EQ(test, macaudio_pmt_ping(test, &t), 0);
+	macaudio_pmt_vol(t.vols[0])->puts = 0;
+
+	snd_power_change_state(card, SNDRV_CTL_POWER_D2);
+	w.t = &t;
+	w.restore = false;
+	w.restored = false;
+	init_completion(&w.done);
+	task = kthread_run(macaudio_pmt_power_wait_fn, &w, "macaudio-pmt-save");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	msleep(20);
+	KUNIT_EXPECT_FALSE(test, completion_done(&w.done));
+	KUNIT_EXPECT_EQ(test, macaudio_pmt_vol(t.vols[0])->puts, 0U);
+	KUNIT_EXPECT_NULL(test, t.ma->pm_volumes);
+
+	snd_power_change_state(card, SNDRV_CTL_POWER_D0);
+	KUNIT_ASSERT_GT(test, wait_for_completion_timeout(&w.done, HZ), 0UL);
+	KUNIT_EXPECT_FALSE(test, t.ma->speaker_volume_unlocked);
+	KUNIT_EXPECT_NOT_NULL(test, t.ma->pm_volumes);
+	macaudio_pmt_expect_vols(test, &t, true);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t.ma->speaker_lock_failed));
+	KUNIT_EXPECT_EQ(test, atomic_read(&card->power_ref.count), 0);
+
+	macaudio_pmt_notify(&t, PM_POST_SUSPEND);
+	macaudio_pmt_vol(t.vols[0])->puts = 0;
+
+	snd_power_change_state(card, SNDRV_CTL_POWER_D2);
+	w.restore = true;
+	w.restored = false;
+	reinit_completion(&w.done);
+	task = kthread_run(macaudio_pmt_power_wait_fn, &w, "macaudio-pmt-rest");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	msleep(20);
+	KUNIT_EXPECT_FALSE(test, completion_done(&w.done));
+	KUNIT_EXPECT_EQ(test, macaudio_pmt_vol(t.vols[0])->puts, 0U);
+
+	snd_power_change_state(card, SNDRV_CTL_POWER_D0);
+	KUNIT_ASSERT_GT(test, wait_for_completion_timeout(&w.done, HZ), 0UL);
+	KUNIT_EXPECT_TRUE(test, w.restored);
+	macaudio_pmt_expect_vols(test, &t, false);
+	KUNIT_EXPECT_NULL(test, t.ma->pm_volumes);
+	KUNIT_EXPECT_EQ(test, atomic_read(&card->power_ref.count), 0);
+}
+
 static struct kunit_case macaudio_pm_volumes_cases[] = {
 	KUNIT_CASE(macaudio_pm_volumes_ignore_user_elements),
 	KUNIT_CASE(macaudio_pm_volumes_restored_after_sleep),
+	KUNIT_CASE(macaudio_pm_volumes_clipped_on_restore_prepare),
 	KUNIT_CASE(macaudio_pm_volumes_second_sleep_before_ping),
 	KUNIT_CASE(macaudio_pm_volumes_new_owner),
 	KUNIT_CASE(macaudio_pm_volumes_taken_again),
@@ -766,6 +885,7 @@ static struct kunit_case macaudio_pm_volumes_cases[] = {
 	KUNIT_CASE(macaudio_pm_volumes_restore_read_fails),
 	KUNIT_CASE(macaudio_pm_volumes_restore_put_fails),
 	KUNIT_CASE(macaudio_pm_volumes_restore_respects_platform_max),
+	KUNIT_CASE(macaudio_pm_volumes_wait_for_d0),
 	{}
 };
 

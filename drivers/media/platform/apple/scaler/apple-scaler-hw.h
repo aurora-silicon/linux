@@ -190,9 +190,66 @@ s16 asc_filter_coef(const struct asc_filter *f, unsigned int taps, unsigned int 
 		    unsigned int slot);
 
 #if IS_ENABLED(CONFIG_KUNIT)
+#include <linux/irqreturn.h>
+
+struct apple_scaler;
+struct apple_scaler_ctx;
+struct delayed_work;
+struct device;
+struct msr23;
+struct mutex;
+struct v4l2_device;
+struct v4l2_m2m_ctx;
+struct v4l2_m2m_dev;
+struct vb2_buffer;
+struct vb2_queue;
+struct work_struct;
+
 int asc_fill_fmt_kunit(struct v4l2_pix_format_mplane *pix,
 		       const struct v4l2_pix_format_mplane *ref,
 		       u32 default_fourcc, bool fw_fronted);
+int asc_prepare_planes(const struct v4l2_pix_format_mplane *pix, struct vb2_buffer *vb);
+int asc_queue_init(void *priv, struct vb2_queue *src, struct vb2_queue *dst);
+int asc_reset_engine(struct apple_scaler *asc);
+void asc_complete(struct apple_scaler *asc, struct apple_scaler_ctx *ctx, int err,
+		  bool powered_off);
+void asc_disable_irq(struct apple_scaler *asc);
+void asc_enable_irq(struct apple_scaler *asc);
+void asc_submit_regs(struct apple_scaler *asc, int n);
+void asc_free(struct v4l2_device *v4l2_dev);
+void asc_cleanup(void *data);
+void asc_unbind(struct apple_scaler *asc);
+int asc_runtime_suspend(struct device *dev);
+int asc_runtime_resume(struct device *dev);
+int asc_force_suspend(struct device *dev);
+int asc_suspend(struct device *dev);
+int asc_resume(struct device *dev);
+int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
+	      struct vb2_buffer *src, struct vb2_buffer *dst);
+void msr23_restart(struct msr23 *m);
+struct apple_scaler *asc_kunit_alloc_dev(struct device *dev,
+					 struct v4l2_m2m_dev *m2m_dev,
+					 bool fw_fronted, void __iomem *regs,
+					 resource_size_t regs_size);
+void asc_kunit_free_dev(struct apple_scaler *asc);
+struct v4l2_device *asc_kunit_v4l2_dev(struct apple_scaler *asc);
+struct mutex *asc_kunit_lock(struct apple_scaler *asc);
+struct work_struct *asc_kunit_attach_msr23(struct apple_scaler *asc);
+struct apple_scaler_ctx *asc_kunit_alloc_ctx(struct apple_scaler *asc,
+					     struct v4l2_m2m_ctx *m2m_ctx);
+int asc_kunit_g_selection(struct apple_scaler_ctx *ctx, struct v4l2_selection *s);
+int asc_kunit_s_selection(struct apple_scaler_ctx *ctx, struct v4l2_selection *s);
+struct v4l2_pix_format_mplane *asc_kunit_q_fmt(struct apple_scaler_ctx *ctx, u32 type);
+void asc_kunit_set_active(struct apple_scaler *asc, struct apple_scaler_ctx *ctx);
+struct apple_scaler_ctx *asc_kunit_get_active(struct apple_scaler *asc);
+struct apple_scaler_ctx *asc_kunit_active_unlocked(struct apple_scaler *asc);
+struct delayed_work *asc_kunit_watchdog(struct apple_scaler *asc);
+void asc_kunit_device_run(struct apple_scaler_ctx *ctx);
+irqreturn_t asc_kunit_irq(struct apple_scaler *asc);
+void asc_kunit_run_watchdog(struct apple_scaler *asc);
+void asc_kunit_msr23_set_state(struct apple_scaler *asc, bool probed, bool started);
+bool asc_kunit_msr23_started(struct apple_scaler *asc);
+void asc_kunit_msr23_run_work(struct apple_scaler *asc, struct apple_scaler_ctx *ctx);
 #endif
 
 #endif /* APPLE_SCALER_HW_H */

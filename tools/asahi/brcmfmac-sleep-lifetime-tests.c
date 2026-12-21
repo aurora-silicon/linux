@@ -25,11 +25,16 @@ struct device {
 	struct device_driver *driver;
 	void *data;
 };
+
+struct work_struct {
+	int dummy;
+};
+
 struct brcmf_pciedev_info {
 	bool setup_complete, sleep_reset_blocked, mbdata_completed, reset_wanted;
 	bool wowl_irq, wowl_enabled, fwseed, d3_suspended, irq_allocated, wowl_deep;
-	bool s2idle_l1_suppressed;
 	int state, mbdata_resp_wait;
+	struct work_struct l1_hold_work;
 	struct pci_dev *pdev;
 };
 struct brcmf_pciedev {
@@ -151,7 +156,7 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 #define BRCMFMAC_PCIE_STATE_DOWN 0
 #define BRCMF_H2D_HOST_D3_INFORM 0
 #define BRCMF_PCIE_MBDATA_TIMEOUT 100
-#define PCIE_LINK_STATE_L1 0
+#define BRCMF_PCIE_L1_HOLD_S2IDLE 1
 #define brcmf_dbg(...) ((void)0)
 #define brcmf_err(...) ((void)0)
 #define brcmf_info(...) ((void)0)
@@ -160,6 +165,17 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 static bool pm_dark_wake(void)
 {
 	return dark_wake;
+}
+
+enum apple_sleep_radio_wake {
+	APPLE_SLEEP_RADIO_WAKE_WIFI,
+	APPLE_SLEEP_RADIO_WAKE_BT,
+};
+
+static void apple_sleep_radio_wake_set(enum apple_sleep_radio_wake radio, bool armed)
+{
+	(void)radio;
+	(void)armed;
 }
 
 static int brcmf_pcie_reprobe(struct device *dev)
@@ -172,10 +188,23 @@ static int brcmf_pcie_reprobe(struct device *dev)
 	return 0;
 }
 
-static void pcie_aspm_sleep_restore(struct pci_dev *pdev, int state)
+static void cancel_work_sync(struct work_struct *w)
 {
-	(void)pdev;
-	(void)state;
+	(void)w;
+}
+
+static void brcmf_pcie_l1_hold_sync(struct brcmf_pciedev_info *devinfo)
+{
+	(void)devinfo;
+}
+
+static int brcmf_pcie_l1_hold_update(struct brcmf_pciedev_info *devinfo,
+				     unsigned int mask, bool hold)
+{
+	(void)devinfo;
+	(void)mask;
+	(void)hold;
+	return 0;
 }
 /* The asynchronous setup publication is supplied before the callback starts. */
 #define smp_load_acquire(p) (*(p))
@@ -308,6 +337,15 @@ static int suspend_endpoint(void)
 	return ret;
 }
 
+/* A successful hot resume clears the IRQ fence before PM completion. */
+static void resume_endpoint(void)
+{
+	struct brcmf_bus *bus = endpoint.data;
+
+	assert(bus->bus_priv.pcie->devinfo->d3_suspended);
+	bus->bus_priv.pcie->devinfo->d3_suspended = false;
+}
+
 static void host_complete(void)
 {
 	/* Match apple_radio_finish: end ownership before invoking endpoint hooks. */
@@ -416,6 +454,7 @@ int main(void)
 	/* Completed setup admits D3; completion releases the block exactly once. */
 	fresh(true);
 	assert(!suspend_endpoint());
+	resume_endpoint();
 	host_complete();
 	host_complete();
 	assert(allows == 1 && !schedules);
@@ -424,10 +463,21 @@ int main(void)
 	/* A firmware death during the sleep gets its dropped reset back once. */
 	fresh(true);
 	assert(!suspend_endpoint());
+	resume_endpoint();
 	((struct brcmf_bus *)endpoint.data)->bus_priv.pcie->devinfo->reset_wanted = true;
 	host_complete();
 	host_complete();
 	assert(allows == 1 && schedules == 1);
+	remove_thread(NULL);
+
+	/* Neither the owner nor the notifier can replay a reset after loss. */
+	fresh(true);
+	assert(!suspend_endpoint());
+	((struct brcmf_bus *)endpoint.data)->bus_priv.pcie->devinfo->reset_wanted = true;
+	host_complete();
+	assert(!brcmf_pcie_pm_post_suspend_cb(&endpoint, NULL));
+	assert(!allows && !schedules && !reprobes);
+	assert(((struct brcmf_bus *)endpoint.data)->removing);
 	remove_thread(NULL);
 
 	/* Other hosts cancel reset work without registering a radio-sleep finish callback. */
@@ -459,6 +509,7 @@ int main(void)
 	fresh(true);
 	owned = false;
 	assert(!suspend_endpoint() && cancels == 1 && !allows);
+	resume_endpoint();
 	dark_wake = true;
 	device_lock(&endpoint);
 	brcmf_pcie_pm_complete(&endpoint);

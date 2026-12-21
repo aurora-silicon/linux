@@ -366,8 +366,10 @@ static void ave_mctf_deliver(struct ave_ctx *ctx)
 		sess->done_count--;
 		atomic_dec(&ctx->ready);
 		s->done = false;
-		ave_vb2_put(s->input_mem);
-		s->input_mem = NULL;
+		for (unsigned int i = 0; i < ARRAY_SIZE(s->input_mem); i++) {
+			ave_vb2_put(s->input_mem[i]);
+			s->input_mem[i] = NULL;
+		}
 		ave_vb2_put(s->output_mem);
 		s->output_mem = NULL;
 		v4l2_m2m_buf_done(s->src, state);
@@ -589,8 +591,11 @@ int ave_mctf_register(struct ave_dev *ave)
 	if (ave_mctf_check_build(ave))
 		return 0;
 	ave->mctf_m2m = v4l2_m2m_init(&ave_mctf_m2m_ops);
-	if (IS_ERR(ave->mctf_m2m))
-		return PTR_ERR(ave->mctf_m2m);
+	if (IS_ERR(ave->mctf_m2m)) {
+		ret = PTR_ERR(ave->mctf_m2m);
+		ave->mctf_m2m = NULL;
+		return ret;
+	}
 
 	strscpy(vdev->name, "apple-ave-mctf", sizeof(vdev->name));
 	vdev->fops = &ave_mctf_fops;
@@ -605,6 +610,7 @@ int ave_mctf_register(struct ave_dev *ave)
 	ret = video_register_device(vdev, VFL_TYPE_VIDEO, APPLE_M2M_VIDEO_NR);
 	if (ret) {
 		v4l2_m2m_release(ave->mctf_m2m);
+		ave->mctf_m2m = NULL;
 		return ret;
 	}
 	ave->mctf_registered = true;
@@ -612,12 +618,19 @@ int ave_mctf_register(struct ave_dev *ave)
 	return 0;
 }
 
-void ave_mctf_unregister(struct ave_dev *ave)
+void ave_mctf_unregister_vdev(struct ave_dev *ave)
 {
 	if (!ave->mctf_registered)
 		return;
 	video_unregister_device(&ave->mctf_vdev);
+}
+
+void ave_mctf_release_m2m(struct ave_dev *ave)
+{
+	if (!ave->mctf_registered)
+		return;
 	v4l2_m2m_release(ave->mctf_m2m);
+	ave->mctf_m2m = NULL;
 	ave->mctf_registered = false;
 }
 

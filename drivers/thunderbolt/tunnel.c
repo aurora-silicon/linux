@@ -15,6 +15,7 @@
 #include <linux/of.h>
 #include <linux/string.h>
 #include <linux/string_helpers.h>
+#include <linux/stringify.h>
 
 #include "tunnel.h"
 #include "tb.h"
@@ -95,7 +96,7 @@ static int dprx_timeout = TB_DPRX_TIMEOUT;
 module_param(dprx_timeout, int, 0444);
 MODULE_PARM_DESC(dprx_timeout,
 		 "DPRX capability read timeout in ms, -1 waits forever (default: "
-		 __MODULE_STRING(TB_DPRX_TIMEOUT) ")");
+		 __stringify(TB_DPRX_TIMEOUT) ")");
 
 static unsigned int dma_credits;
 module_param(dma_credits, uint, 0444);
@@ -333,19 +334,6 @@ void tb_tunnel_event(struct tb *tb, enum tb_tunnel_event event,
 	kfree(envp[0]);
 }
 
-static inline void tb_tunnel_set_active(struct tb_tunnel *tunnel, bool active)
-{
-	if (active) {
-		tunnel->state = TB_TUNNEL_ACTIVE;
-		tb_tunnel_event(tunnel->tb, TB_TUNNEL_ACTIVATED, tunnel->type,
-				tunnel->src_port, tunnel->dst_port);
-	} else {
-		tunnel->state = TB_TUNNEL_INACTIVE;
-		tb_tunnel_event(tunnel->tb, TB_TUNNEL_DEACTIVATED, tunnel->type,
-				tunnel->src_port, tunnel->dst_port);
-	}
-}
-
 static inline void tb_tunnel_changed(struct tb_tunnel *tunnel)
 {
 	tb_tunnel_event(tunnel->tb, TB_TUNNEL_CHANGED, tunnel->type,
@@ -473,8 +461,9 @@ static int tb_pci_activate(struct tb_tunnel *tunnel, bool activate)
 	int res;
 
 	/*
-	 * Let the host drop its view of the tunnel before the paths go, while
-	 * what is behind it can still be reached.
+	 * Tell the host that the tunnel is going, before the paths go. A
+	 * deauthorization has let it drop what is behind the tunnel before
+	 * taking tb->lock (pci_tunnel_disapprove_begin).
 	 */
 	if (!activate) {
 		res = tb_pci_tunnel_deactivate_host(tunnel);

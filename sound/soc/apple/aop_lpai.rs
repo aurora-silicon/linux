@@ -27,12 +27,23 @@
 //! report after a start only sets the position, so audio from before the start
 //! is never copied.
 //!
+//! T6050 firmware takes the ring the T8140 way: its I/O buffer device belongs
+//! to the secure side, which Linux replaces by binding the ring over the AOP's
+//! setup port ([`AOP::source_ring`]), on the audio node's DART stream.  The
+//! properties and reports are T6041's.
+//!
 //! Samples the driver cannot deliver in order (a producer that lapped the
 //! consumer, stepped back, or skipped ahead) are a capture overrun: the
 //! stream stops with an xrun, as for any capture device that lost data, and
 //! the application's prepare restarts it at the producer.
 //!
 //! Copyright (C) 2026 The Aurora Silicon Contributors
+//!
+//! Built into snd-soc-t8152-aop-audio as well (`--cfg aop_lpai_shared`), for
+//! T6050; its KUnit suite runs from snd-soc-aop.
+
+// The inline and T6041 constructors are snd-soc-aop's alone.
+#![cfg_attr(aop_lpai_shared, allow(dead_code))]
 
 use core::{ffi::c_void, mem, ptr, slice};
 
@@ -47,18 +58,25 @@ use kernel::{
     sync::{
         aref::ARef,
         atomic::{Acquire, Atomic, AtomicFlag, Relaxed, Release},
+        new_spinlock_irq,
         Arc,
         ArcBorrow,
         Mutex,
-        SpinLock, //
+        SpinLock,
+        SpinLockIrq, //
     },
     types::ForeignOwnable,
     workqueue::{self, impl_has_work, new_work, Work, WorkItem},
 };
 
+// The display indicator gate and PCM owner of the module this is built into.
 unsafe extern "C" {
-    fn apple_aop_lpai_indicator_set(dev: *mut c_void, on: bool) -> i32;
-    fn apple_aop_lpai_pcm_owner(dev: *mut c_void, pcm: *mut c_void) -> i32;
+    #[cfg_attr(not(aop_lpai_shared), link_name = "apple_aop_lpai_indicator_set")]
+    #[cfg_attr(aop_lpai_shared, link_name = "apple_t8152_lpai_indicator_set")]
+    fn lpai_indicator_set(dev: *mut c_void, on: bool) -> i32;
+    #[cfg_attr(not(aop_lpai_shared), link_name = "apple_aop_lpai_pcm_owner")]
+    #[cfg_attr(aop_lpai_shared, link_name = "apple_t8152_lpai_pcm_owner")]
+    fn lpai_pcm_owner(dev: *mut c_void, pcm: *mut c_void) -> i32;
 }
 
 const EPIC_SUBTYPE_WRAPPED_CALL: u16 = 0x20;
@@ -85,6 +103,15 @@ const PROP_STREAM_FORMAT: u32 = 302;
 const PROP_IO_BUFFER: u32 = 300;
 /// T6041: `lpai` property 301, the stream format (as the inline firmware's 302).
 const PROP_RING_FORMAT: u32 = 301;
+/// `lpai` property 300 of the ring firmware: the supported, enabled and
+/// history channel masks.
+// The T6050 constructor's (snd-soc-t8152-aop-audio).
+#[cfg_attr(not(aop_lpai_shared), allow(dead_code))]
+const PROP_CHANNEL_CONTROL: u32 = 300;
+/// Three microphones: ADT /product/audio supportedChannels, enabledChannels
+/// and historyChannels are all 7 on J616s and K114s.
+#[cfg_attr(not(aop_lpai_shared), allow(dead_code))]
+const CHANNEL_MASK: u32 = 7;
 /// T6041: `lpai` property 302, the ring geometry: clock domain, a reserved
 /// word, the ring's frames and the frames per producer report.
 const PROP_RING_GEOMETRY: u32 = 302;
@@ -201,6 +228,25 @@ impl AudioAttachDevice {
             ..Self::default()
         }
     }
+}
+
+/// `lpai` property 300 ([`PROP_CHANNEL_CONTROL`]).
+#[cfg_attr(not(aop_lpai_shared), allow(dead_code))]
+#[repr(C, packed(4))]
+#[derive(Clone, Copy, Default)]
+struct ChannelControl {
+    supported: u32,
+    enabled: u32,
+    history: u32,
+}
+
+/// What a ring firmware describes of its ring, see [`LpaiCapture::ring_layout`].
+struct RingLayout {
+    format: StreamFormat,
+    frames: u64,
+    quantum: u64,
+    ring_bytes: usize,
+    report_bytes: usize,
 }
 
 /// T6041 `adpx` property 300: the ring's first IOVA and its length.
@@ -567,6 +613,66 @@ enum Source {
     Ring { ring: Arc<SourceRing>, ring_bytes: usize, report_bytes: usize },
 }
 
+/// Firmware power and display-indicator state of a low-power microphone capture.
+///
+/// Transitions are serialized by [`LpaiCapture::power`]; `stop_pending` is also
+/// set under [`LpaiCapture::stop_enabled`] from ALSA's `trigger` callback.
+struct CapturePowerState {
+    /// The PCM holds `runn`.
+    powered: AtomicFlag,
+    indicator_held: AtomicFlag,
+    stop_pending: AtomicFlag,
+}
+
+impl CapturePowerState {
+    fn new() -> Self {
+        Self {
+            powered: AtomicFlag::new(false),
+            indicator_held: AtomicFlag::new(false),
+            stop_pending: AtomicFlag::new(false),
+        }
+    }
+
+    // Caller holds power. A refused idle keeps ownership and blocks restarts.
+    fn stop_gated(
+        &self,
+        drain_reports: impl FnOnce(),
+        set_idle: impl FnOnce() -> Result<()>,
+        release_indicator: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if !self.indicator_held.load(Relaxed) {
+            self.stop_pending.store(false, Release);
+            return Ok(());
+        }
+        self.powered.store(false, Release);
+        drain_reports();
+        set_idle()?;
+        release_indicator()?;
+        self.indicator_held.store(false, Release);
+        self.stop_pending.store(false, Release);
+        Ok(())
+    }
+
+    // Caller holds power. Stops both gated captures (whether running or only
+    // prepared) and ungated powered captures before sleep, close, or detach.
+    fn stop_active(
+        &self,
+        drain_reports: impl FnOnce(),
+        set_idle: impl FnOnce() -> Result<()>,
+        release_indicator: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if self.indicator_held.load(Relaxed) {
+            return self.stop_gated(drain_reports, set_idle, release_indicator);
+        }
+        self.stop_pending.store(false, Release);
+        if self.powered.xchg(false, Release) {
+            drain_reports();
+            set_idle()?;
+        }
+        Ok(())
+    }
+}
+
 /// The low-power microphone capture of one AOP audio device.
 #[pin_data]
 pub(crate) struct LpaiCapture {
@@ -582,15 +688,14 @@ pub(crate) struct LpaiCapture {
     /// The power request's device field: `lpai` on the inline firmware, 0 on T6041.
     power_dev_id: u32,
     sequence: Atomic<u32>,
-    /// The PCM holds `runn`.
-    powered: AtomicFlag,
-    indicator_held: AtomicFlag,
-    stop_pending: AtomicFlag,
+    capture: CapturePowerState,
     #[pin]
     stop_work: Work<Self>,
     /// Closes work submission before detach flushes it.
+    /// Taken under ALSA's IRQ-disabled stream lock in `pcm_trigger()`, so it
+    /// must be IRQ-safe against process-context callers (`detach`, `prepare`).
     #[pin]
-    stop_enabled: SpinLock<bool>,
+    stop_enabled: SpinLockIrq<bool>,
     /// The stream is triggered (set and cleared under the ALSA stream lock,
     /// read by the report path).
     running: AtomicFlag,
@@ -614,7 +719,7 @@ impl WorkItem for LpaiCapture {
 
     fn run(this: Arc<Self>) {
         let _power = this.power.lock();
-        if this.stop_pending.load(Acquire) {
+        if this.capture.stop_pending.load(Acquire) {
             if let Err(err) = this.stop_gated_capture() {
                 dev_err!(this.dev, "lpai: indicator held after stop failed: {:?}\n", err);
             }
@@ -688,38 +793,19 @@ impl LpaiCapture {
             .map(Some)
     }
 
-    /// T6041: binds the host ring and registers the producer listener.  `lpai`
-    /// is already attached with its channel masks set.  The ring is allocated
-    /// on `bus`, the audio node, whose DART stream is the I/O buffer device's;
-    /// a node without one yields `Ok(None)`.
-    ///
-    /// The geometry is read before the binding so the ring has exactly the
-    /// size the firmware describes (frames times frame bytes); a ring beyond
-    /// [`ring_geometry`]'s limits is refused before anything is allocated.
-    pub(crate) fn new_ring(
-        bus: &device::Device<device::Bound>,
+    /// Reads a ring firmware's ring geometry (302) and stream format (301).
+    /// The geometry is read before the ring is bound so the ring has exactly
+    /// the size the firmware describes (frames times frame bytes); a ring
+    /// beyond [`ring_geometry`]'s limits is refused before anything is
+    /// allocated.  A format or report size the PCM cannot carry yields
+    /// `Ok(None)`.
+    fn ring_layout(
         dev: &ARef<device::Device>,
         adata: &Arc<dyn AOP>,
-        service: EPICService,
-        has_iommu: bool,
-    ) -> Result<Option<Arc<Self>>> {
-        if !has_iommu {
-            return Ok(None);
-        }
-        let attach = AudioAttachDevice::new(AUDIO_DEV_IO_BUFFER);
-        // SAFETY: the request is a plain packed firmware record.
-        let bytes = unsafe {
-            slice::from_raw_parts(ptr::from_ref(&attach).cast::<u8>(), mem::size_of_val(&attach))
-        };
-        match adata.epic_call(&service, EPIC_SUBTYPE_WRAPPED_CALL, bytes)? {
-            0 | AUDIO_RET_BUSY => {}
-            ret => {
-                dev_err!(dev, "unable to attach the lpai I/O buffer: {:#x}\n", ret);
-                return Err(EIO);
-            }
-        }
-        let geo = Self::get_prop(adata, &service, dev, PROP_RING_GEOMETRY, 24)?;
-        let prop = Self::get_prop(adata, &service, dev, PROP_RING_FORMAT, 16)?;
+        service: &EPICService,
+    ) -> Result<Option<RingLayout>> {
+        let geo = Self::get_prop(adata, service, dev, PROP_RING_GEOMETRY, 24)?;
+        let prop = Self::get_prop(adata, service, dev, PROP_RING_FORMAT, 16)?;
         let Some(format) = StreamFormat::parse_ring(&prop) else {
             dev_warn!(
                 dev,
@@ -746,6 +832,41 @@ impl LpaiCapture {
             );
             return Ok(None);
         }
+        Ok(Some(RingLayout { format, frames, quantum, ring_bytes, report_bytes }))
+    }
+
+    /// T6041: binds the host ring and registers the producer listener.  `lpai`
+    /// is already attached with its channel masks set.  The ring is allocated
+    /// on `bus`, the audio node, whose DART stream is the I/O buffer device's;
+    /// a node without one yields `Ok(None)`.  The ring is sized by
+    /// [`Self::ring_layout`].
+    pub(crate) fn new_ring(
+        bus: &device::Device<device::Bound>,
+        dev: &ARef<device::Device>,
+        adata: &Arc<dyn AOP>,
+        service: EPICService,
+        has_iommu: bool,
+    ) -> Result<Option<Arc<Self>>> {
+        if !has_iommu {
+            return Ok(None);
+        }
+        let attach = AudioAttachDevice::new(AUDIO_DEV_IO_BUFFER);
+        // SAFETY: the request is a plain packed firmware record.
+        let bytes = unsafe {
+            slice::from_raw_parts(ptr::from_ref(&attach).cast::<u8>(), mem::size_of_val(&attach))
+        };
+        match adata.epic_call(&service, EPIC_SUBTYPE_WRAPPED_CALL, bytes)? {
+            0 | AUDIO_RET_BUSY => {}
+            ret => {
+                dev_err!(dev, "unable to attach the lpai I/O buffer: {:#x}\n", ret);
+                return Err(EIO);
+            }
+        }
+        let Some(RingLayout { format, frames, quantum, ring_bytes, report_bytes }) =
+            Self::ring_layout(dev, adata, &service)?
+        else {
+            return Ok(None);
+        };
         let ring = adata.bound_ring(bus, ring_bytes, &mut |iova, len| {
             let req = AudioSetDeviceProp::new(
                 AUDIO_DEV_IO_BUFFER,
@@ -767,6 +888,80 @@ impl LpaiCapture {
         dev_dbg!(
             dev,
             "lpai: {} Hz, {} channels, ring {} frames, {} per report\n",
+            format.rate,
+            format.channels,
+            frames,
+            quantum
+        );
+        Self::register(
+            dev,
+            adata,
+            service,
+            format,
+            Source::Ring { ring, ring_bytes, report_bytes },
+            EPIC_SUBTYPE_PROPERTY_CHANGE,
+            0,
+        )
+        .map(Some)
+    }
+
+    /// T6050: attaches `lpai`, sets its channel masks, binds the host ring over
+    /// the AOP's setup port ([`AOP::source_ring`], once per AOP lifetime) and
+    /// registers the producer listener.  The ring is allocated on `bus`, the
+    /// audio node, whose DART stream the firmware produces into.  Fails with
+    /// `ENODEV` on firmware without a setup port or whose setup port does not
+    /// announce the source endpoint.
+    #[cfg_attr(not(aop_lpai_shared), allow(dead_code))]
+    pub(crate) fn new_setup_ring(
+        bus: &device::Device<device::Bound>,
+        dev: &ARef<device::Device>,
+        adata: &Arc<dyn AOP>,
+        service: EPICService,
+    ) -> Result<Option<Arc<Self>>> {
+        let attach = AudioAttachDevice::new(AUDIO_DEV_LPAI);
+        // SAFETY: the request is a plain packed firmware record.
+        let bytes = unsafe {
+            slice::from_raw_parts(ptr::from_ref(&attach).cast::<u8>(), mem::size_of_val(&attach))
+        };
+        match adata.epic_call(&service, EPIC_SUBTYPE_WRAPPED_CALL, bytes)? {
+            0 | AUDIO_RET_BUSY => {}
+            ret => {
+                dev_err!(dev, "unable to attach lpai: {:#x}\n", ret);
+                return Err(EIO);
+            }
+        }
+        let masks = AudioSetDeviceProp::new(
+            AUDIO_DEV_LPAI,
+            PROP_CHANNEL_CONTROL,
+            ChannelControl {
+                supported: CHANNEL_MASK,
+                enabled: CHANNEL_MASK,
+                history: CHANNEL_MASK,
+            },
+        );
+        // SAFETY: the request is a plain packed firmware record.
+        let bytes = unsafe {
+            slice::from_raw_parts(ptr::from_ref(&masks).cast::<u8>(), mem::size_of_val(&masks))
+        };
+        match adata.epic_call(&service, EPIC_SUBTYPE_WRAPPED_CALL, bytes)? {
+            0 => {}
+            ret => {
+                dev_err!(dev, "lpai channel masks refused: {:#x}\n", ret);
+                return Err(EIO);
+            }
+        }
+        let Some(RingLayout { format, frames, quantum, ring_bytes, report_bytes }) =
+            Self::ring_layout(dev, adata, &service)?
+        else {
+            return Ok(None);
+        };
+        let ring = adata.source_ring(bus, ring_bytes).map_err(|e| {
+            // An endpoint the setup port did not announce: not this firmware's ring.
+            if e == ENXIO { ENODEV } else { e }
+        })?;
+        dev_dbg!(
+            dev,
+            "lpai: {} Hz, {} channels, setup-port ring {} frames, {} per report\n",
             format.rate,
             format.channels,
             frames,
@@ -811,11 +1006,9 @@ impl LpaiCapture {
                 subtype,
                 power_dev_id,
                 sequence: Atomic::new(0),
-                powered: AtomicFlag::new(false),
-                indicator_held: AtomicFlag::new(false),
-                stop_pending: AtomicFlag::new(false),
+                capture: CapturePowerState::new(),
                 stop_work <- new_work!("LpaiCapture::stop_work"),
-                stop_enabled <- new_spinlock!(true),
+                stop_enabled <- new_spinlock_irq!(true),
                 running: AtomicFlag::new(false),
                 hw_ptr_frames: Atomic::new(0),
                 warnings: [const { AtomicFlag::new(false) }; WARN_COUNT],
@@ -844,29 +1037,38 @@ impl LpaiCapture {
         // SAFETY: self owns the work item. New submissions are disabled.
         unsafe { bindings::flush_work(Work::raw_get(&self.stop_work)) };
         let _power = self.power.lock();
-        if let Err(err) = self.stop_gated_capture() {
-            dev_err!(self.dev, "lpai: indicator held after detach stop failed: {:?}\n", err);
+        if let Err(err) = self.stop_capture() {
+            dev_err!(self.dev, "lpai: stop after detach failed: {:?}\n", err);
         }
+    }
+
+    fn release_indicator(&self) -> Result<()> {
+        // SAFETY: self owns the device reference, and power serializes the lease.
+        let ret = unsafe { lpai_indicator_set(self.dev.as_raw().cast(), false) };
+        if ret < 0 {
+            return Err(Error::from_errno(ret));
+        }
+        Ok(())
     }
 
     // Caller holds power. A refused idle keeps ownership and blocks restarts.
     fn stop_gated_capture(&self) -> Result<()> {
-        if !self.indicator_held.load(Relaxed) {
-            self.stop_pending.store(false, Release);
-            return Ok(());
-        }
-        self.powered.store(false, Release);
-        // A final reader of the old running flag may still be copying a report.
-        drop(self.stream.lock());
-        self.set_power(POWER_STATE_IDLE)?;
-        // SAFETY: self owns the device reference, and power serializes the lease.
-        let ret = unsafe { apple_aop_lpai_indicator_set(self.dev.as_raw().cast(), false) };
-        if ret < 0 {
-            return Err(Error::from_errno(ret));
-        }
-        self.indicator_held.store(false, Release);
-        self.stop_pending.store(false, Release);
-        Ok(())
+        self.capture.stop_gated(
+            // A final reader of the old running flag may still be copying a report.
+            || drop(self.stream.lock()),
+            || self.set_power(POWER_STATE_IDLE),
+            || self.release_indicator(),
+        )
+    }
+
+    // Caller holds power. Stops both gated and ungated active captures.
+    fn stop_capture(&self) -> Result<()> {
+        self.capture.stop_active(
+            // A final reader of the old running flag may still be copying a report.
+            || drop(self.stream.lock()),
+            || self.set_power(POWER_STATE_IDLE),
+            || self.release_indicator(),
+        )
     }
 
     fn set_power(&self, state: u32) -> Result<()> {
@@ -901,8 +1103,27 @@ impl LpaiCapture {
         !self.warnings[class].xchg(true, Relaxed)
     }
 
-    /// Creates the capture PCM `device` of `card` for this microphone.
-    pub(crate) fn new_pcm(self: &Arc<Self>, card: *mut bindings::snd_card, device: i32) -> Result {
+    /// A system sleep, once the PCM is suspended: waits for any stop its
+    /// suspend queued and stops any remaining prepared or ungated capture, so
+    /// the firmware has idled the microphone and the indicator is released
+    /// before the sleep.
+    pub(crate) fn sleep_stop(&self) {
+        self.running.store(false, Relaxed);
+        // SAFETY: self owns the work item, which holds a reference while queued.
+        unsafe { bindings::flush_work(Work::raw_get(&self.stop_work)) };
+        let _power = self.power.lock();
+        if let Err(err) = self.stop_capture() {
+            dev_err!(self.dev, "lpai: stop before sleep failed: {:?}\n", err);
+        }
+    }
+
+    /// Creates the capture PCM `device` of `card` for this microphone and
+    /// returns it; it lives as long as the card.
+    pub(crate) fn new_pcm(
+        self: &Arc<Self>,
+        card: *mut bindings::snd_card,
+        device: i32,
+    ) -> Result<*mut bindings::snd_pcm> {
         let mut pcm = ptr::null_mut();
         // SAFETY: `card` is a live, unregistered card; `pcm` receives the new PCM.
         let ret = unsafe {
@@ -913,7 +1134,7 @@ impl LpaiCapture {
             return Err(Error::from_errno(ret));
         }
         // SAFETY: `card` is not registered yet and `pcm` is live.
-        let ret = unsafe { apple_aop_lpai_pcm_owner(self.dev.as_raw().cast(), pcm.cast()) };
+        let ret = unsafe { lpai_pcm_owner(self.dev.as_raw().cast(), pcm.cast()) };
         if ret < 0 {
             dev_warn!(self.dev, "lpai: indicator ownership not advertised: {}\n", ret);
         }
@@ -940,7 +1161,8 @@ impl LpaiCapture {
             );
         }
         // SAFETY: `card` is live and not registered yet.
-        unsafe { mic::add_component(card, device, self.format.channels, self.format.rate) }
+        unsafe { mic::add_component(card, device, self.format.channels, self.format.rate)? };
+        Ok(pcm)
     }
 
     fn hw(&self) -> bindings::snd_pcm_hardware {
@@ -1160,15 +1382,7 @@ unsafe extern "C" fn pcm_close(substream: *mut bindings::snd_pcm_substream) -> i
     data.running.store(false, Relaxed);
     data.stream.lock().substream = ptr::null_mut();
     let _power = data.power.lock();
-    if data.indicator_held.load(Relaxed) {
-        return data.stop_gated_capture().map_or_else(|err| err.to_errno(), |()| 0);
-    }
-    if data.powered.xchg(false, Relaxed) {
-        if let Err(e) = data.set_power(POWER_STATE_IDLE) {
-            return e.to_errno();
-        }
-    }
-    0
+    data.stop_capture().map_or_else(|err| err.to_errno(), |()| 0)
 }
 
 unsafe extern "C" fn pcm_prepare(substream: *mut bindings::snd_pcm_substream) -> i32 {
@@ -1190,13 +1404,13 @@ unsafe extern "C" fn pcm_prepare(substream: *mut bindings::snd_pcm_substream) ->
     if !*data.stop_enabled.lock() {
         return ENODEV.to_errno();
     }
-    if data.stop_pending.load(Acquire) || !data.powered.load(Acquire) {
+    if data.capture.stop_pending.load(Acquire) || !data.capture.powered.load(Acquire) {
         if let Err(err) = data.stop_gated_capture() {
             return err.to_errno();
         }
 
         // SAFETY: the PCM holds the live device and this is a sleepable ALSA op.
-        let gate = unsafe { apple_aop_lpai_indicator_set(data.dev.as_raw().cast(), true) };
+        let gate = unsafe { lpai_indicator_set(data.dev.as_raw().cast(), true) };
         if gate < 0 {
             // The stream stays set up, so a client that prepares it while the
             // panel is off keeps the device: trigger START refuses it (EPERM)
@@ -1204,7 +1418,7 @@ unsafe extern "C" fn pcm_prepare(substream: *mut bindings::snd_pcm_substream) ->
             dev_warn!(data.dev, "lpai: capture refused by display indicator: {}\n", gate);
             return 0;
         }
-        data.indicator_held.store(gate == 0, Release);
+        data.capture.indicator_held.store(gate == 0, Release);
 
         if let Err(err) = data.set_power(POWER_STATE_RUN) {
             if gate == 0 {
@@ -1214,7 +1428,7 @@ unsafe extern "C" fn pcm_prepare(substream: *mut bindings::snd_pcm_substream) ->
             }
             return err.to_errno();
         }
-        data.powered.store(true, Release);
+        data.capture.powered.store(true, Release);
     }
     0
 }
@@ -1226,7 +1440,10 @@ unsafe extern "C" fn pcm_trigger(substream: *mut bindings::snd_pcm_substream, cm
     match cmd as u32 {
         bindings::SNDRV_PCM_TRIGGER_START | bindings::SNDRV_PCM_TRIGGER_RESUME => {
             let enabled = data.stop_enabled.lock();
-            if !*enabled || data.stop_pending.load(Acquire) || !data.powered.load(Acquire) {
+            if !*enabled
+                || data.capture.stop_pending.load(Acquire)
+                || !data.capture.powered.load(Acquire)
+            {
                 return EPERM.to_errno();
             }
             data.running.store(true, Relaxed);
@@ -1235,8 +1452,8 @@ unsafe extern "C" fn pcm_trigger(substream: *mut bindings::snd_pcm_substream, cm
         bindings::SNDRV_PCM_TRIGGER_STOP | bindings::SNDRV_PCM_TRIGGER_SUSPEND => {
             data.running.store(false, Relaxed);
             let enabled = data.stop_enabled.lock();
-            if *enabled && data.indicator_held.load(Acquire) {
-                data.stop_pending.store(true, Release);
+            if *enabled && data.capture.indicator_held.load(Acquire) {
+                data.capture.stop_pending.store(true, Release);
                 let _ = workqueue::system_dfl().enqueue::<_, 0>(Arc::from(data));
             }
             0
@@ -1292,6 +1509,7 @@ static PCM_OPS: bindings::snd_pcm_ops = bindings::snd_pcm_ops {
     ack: None,
 };
 
+#[cfg(not(aop_lpai_shared))]
 #[kunit_tests(snd_soc_apple_aop_lpai)]
 mod tests {
     use super::*;
@@ -1523,5 +1741,129 @@ mod tests {
         assert_eq!(aop_counter_ticks(24_000_000, 24_000_000), Ok(24_000_000));
         assert_eq!(aop_counter_ticks(1_000_000_000, 1_000_000_000), Ok(24_000_000));
         assert!(aop_counter_ticks(1, 0).is_err());
+    }
+
+    #[test]
+    fn sleep_stop_idles_prepared_gated_capture_and_releases_indicator() {
+        let st = CapturePowerState::new();
+        // Simulate a stream in SNDRV_PCM_STATE_PREPARED: indicator held and
+        // firmware powered, without TRIGGER_SUSPEND setting stop_pending.
+        st.indicator_held.store(true, Release);
+        st.powered.store(true, Release);
+
+        let seq = Atomic::new(0u32);
+        let mut drain_ord = 0;
+        let mut idle_ord = 0;
+        let mut ind_ord = 0;
+        let res = st.stop_active(
+            || drain_ord = seq.fetch_add(1, Relaxed) + 1,
+            || {
+                idle_ord = seq.fetch_add(1, Relaxed) + 1;
+                Ok(())
+            },
+            || {
+                ind_ord = seq.fetch_add(1, Relaxed) + 1;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!((drain_ord, idle_ord, ind_ord), (1, 2, 3));
+        assert!(!st.powered.load(Acquire));
+        assert!(!st.indicator_held.load(Acquire));
+        assert!(!st.stop_pending.load(Acquire));
+
+        // Second stop is a no-op once already stopped.
+        let calls = Atomic::new(0u32);
+        let res = st.stop_active(
+            || {
+                calls.fetch_add(1, Relaxed);
+            },
+            || {
+                calls.fetch_add(1, Relaxed);
+                Ok(())
+            },
+            || {
+                calls.fetch_add(1, Relaxed);
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(calls.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn sleep_stop_idles_ungated_capture_without_touching_indicator() {
+        let st = CapturePowerState::new();
+        st.powered.store(true, Release);
+
+        let mut drained = false;
+        let mut idled = false;
+        let mut indicator_called = false;
+        let res = st.stop_active(
+            || drained = true,
+            || {
+                idled = true;
+                Ok(())
+            },
+            || {
+                indicator_called = true;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert!(drained);
+        assert!(idled);
+        assert!(!indicator_called);
+        assert!(!st.powered.load(Acquire));
+        assert!(!st.indicator_held.load(Acquire));
+        assert!(!st.stop_pending.load(Acquire));
+    }
+
+    #[test]
+    fn sleep_stop_keeps_indicator_when_idle_or_release_fails() {
+        let st = CapturePowerState::new();
+        st.indicator_held.store(true, Release);
+        st.powered.store(true, Release);
+
+        let mut released = false;
+        let res = st.stop_active(
+            || {},
+            || Err(EIO),
+            || {
+                released = true;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Err(EIO));
+        assert!(!released);
+        // Powered is cleared to block restarts while indicator remains held.
+        assert!(!st.powered.load(Acquire));
+        assert!(st.indicator_held.load(Acquire));
+
+        // Retry where firmware idles cleanly but indicator release fails.
+        let res = st.stop_active(|| {}, || Ok(()), || Err(ETIMEDOUT));
+        assert_eq!(res, Err(ETIMEDOUT));
+        assert!(st.indicator_held.load(Acquire));
+
+        // Subsequent retry releases indicator and clears ownership.
+        let res = st.stop_active(|| {}, || Ok(()), || Ok(()));
+        assert_eq!(res, Ok(()));
+        assert!(!st.indicator_held.load(Acquire));
+        assert!(!st.stop_pending.load(Acquire));
+    }
+
+    #[test]
+    fn stop_enabled_spinlock_irq_nests_under_disabled_irqs() {
+        let lock = KBox::pin_init(new_spinlock_irq!(true), GFP_KERNEL).unwrap();
+        // Process-context acquisition (as in detach / pcm_prepare).
+        assert!(*lock.lock());
+        // Acquisition with IRQs already disabled (as in ALSA pcm_trigger).
+        let _irq = kernel::interrupt::local_interrupt_disable();
+        {
+            let mut guard = lock.lock();
+            assert!(*guard);
+            *guard = false;
+        }
+        assert!(!*lock.lock());
     }
 }

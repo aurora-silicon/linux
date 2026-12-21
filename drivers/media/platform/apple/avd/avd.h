@@ -144,6 +144,15 @@ struct avd_comp {
 	u32 offsets[4];
 };
 
+struct avd_av1_cdfs;
+
+struct avd_buf {
+	void *cpu;
+	dma_addr_t addr;
+	size_t size;
+	struct avd_dma_release *release;
+};
+
 struct avd_decoded_buffer {
 	/* Must be the first field in this struct. */
 	struct v4l2_m2m_buffer base;
@@ -152,6 +161,9 @@ struct avd_decoded_buffer {
 	/* Pending CPU fill, retained with the buffer until dequeue. */
 	size_t grey_chroma_offset;
 	bool grey_chroma_10bit;
+	/* Driver-owned AV1 reference state kept off the CAPTURE buffer tail. */
+	struct avd_av1_cdfs *av1_cdfs;
+	struct avd_buf av1_seg;
 	/* Codec scratch bank + 1 of the picture decoded into this buffer */
 	u8 bank;
 	/* Frames in flight that read this buffer, under avd_ctx.ref_lock */
@@ -366,18 +378,13 @@ struct avd_job {
 	enum avd_codec codec;
 	/* index of the segment being written */
 	size_t num;
-	/* segments allocated */
+	/* active segments limit for the current job; 0 when idle */
 	size_t max;
+	/* allocated capacity of segments */
+	size_t cap;
 	/* an instruction did not fit; the job must not be submitted */
 	bool overflow;
 	struct avd_segment *segments;
-};
-
-struct avd_buf {
-	void *cpu;
-	dma_addr_t addr;
-	size_t size;
-	struct avd_dma_release *release;
 };
 
 struct avd_ctx {
@@ -428,6 +435,10 @@ struct avd_ctx {
 	wait_queue_head_t ref_wait;
 	/* Published CAPTURE pictures, under ref_lock */
 	struct list_head refs;
+
+	/* Per-stream DMA-BUF write fence timeline, serialized by queue_mutex. */
+	u64 fence_context;
+	u64 fence_seqno;
 };
 
 int avd_init_job(struct avd_ctx *ctx, enum avd_codec codec, size_t segments);
@@ -480,8 +491,26 @@ int avd_av1_check_tile_info(struct device *dev,
 			    const struct v4l2_ctrl_av1_sequence *seq,
 			    const struct v4l2_ctrl_av1_frame *frame);
 int avd_av1_kunit_preamble_addrs(u32 dst_len, dma_addr_t y_out,
-				 dma_addr_t *color, dma_addr_t *probs_out,
-				 dma_addr_t *seg);
+				 dma_addr_t *color);
+struct avd_av1_kunit_state_result {
+	bool dst_cap_untouched;
+	bool probs_out_off_capture;
+	bool updated_cdf_survived;
+	bool preserved_cdf_survived;
+	bool error_preserved_cdf;
+	bool seg_off_capture;
+	bool hw_seg_copied;
+	bool cpu_seg_survived;
+	bool prev_seg_uses_driver_buf;
+	bool disabled_seg_zeroed;
+	bool null_vaddr_ok;
+};
+
+int avd_av1_kunit_noncoherent_state(unsigned int nbanks,
+				    struct avd_av1_kunit_state_result *res);
+int avd_av1_kunit_multibank_overlap(bool *cdf_inherited, bool *seg_isolated,
+				    bool *retired_cdf_survived,
+				    bool *dst_cap_untouched);
 int avd_h264_validate_sps_fmt(struct avd_ctx *ctx,
 			      const struct v4l2_ctrl_h264_sps *sps);
 int avd_h264_validate_sps(struct avd_ctx *ctx,
@@ -492,6 +521,18 @@ int avd_h264_validate_sps_ctrl(struct avd_ctx *ctx,
 int avd_hevc_validate_sps_fmt(struct avd_ctx *ctx,
 			      const struct v4l2_ctrl_hevc_sps *sps);
 size_t avd_h264_start_slices(const struct v4l2_ctrl_h264_sps *sps);
+struct avd_h264_kunit_bank_result {
+	bool pick_clears_old_dst;
+	bool done_preserves_live_bank;
+	bool done_clears_idle_stale;
+	bool done_retires_owner;
+	bool abort_checks_owner;
+	bool run_frame_clears_held_dst;
+	bool stop_clears_cap_banks;
+};
+
+int avd_h264_kunit_bank_ownership(struct device *dev,
+				  struct avd_h264_kunit_bank_result *res);
 int avd_try_capture_fmt(struct file *file, void *priv, struct v4l2_format *f);
 int avd_s_capture_fmt(struct file *file, void *priv, struct v4l2_format *f);
 int avd_vp9_check_tiling(const struct v4l2_ctrl_vp9_frame *frame);
@@ -499,6 +540,7 @@ int avd_vp9_next_tile(const u8 *data, u32 payload, bool last, u32 *offset,
 		      u32 *size);
 bool avd_vp9_frame_fits(const struct v4l2_ctrl_vp9_frame *frame, u32 width,
 			u32 height);
+u32 avd_vp9_seg_map_size(u32 width, u32 height);
 int avd_vp9_kunit_update_inter_probs(u8 tx16[2][2], bool *dangling_ptrs);
 int avd_vp9_kunit_error_done_preserves_last(bool *last_preserved,
 					    bool *seg_reset_preserved,
@@ -595,5 +637,21 @@ void t8112_configure_stream(struct avd_dev *avd, dma_addr_t addr, u8 fifo_idx,
 			  u32 vp_slot);
 void t8122_configure_stream (struct avd_dev *avd, dma_addr_t addr, u8 fifo_idx,
 			  u32 vp_slot);
+
+static inline enum avd_image_fmt
+avd_sps_image_fmt(u8 bit_depth_luma_minus8, u8 chroma_format_idc)
+{
+	if (bit_depth_luma_minus8 == 0) {
+		if (chroma_format_idc == 2)
+			return AVD_IMG_FMT_422_8BIT;
+		return AVD_IMG_FMT_420_8BIT;
+	} else if (bit_depth_luma_minus8 == 2) {
+		if (chroma_format_idc == 2)
+			return AVD_IMG_FMT_422_10BIT;
+		return AVD_IMG_FMT_420_10BIT;
+	}
+
+	return AVD_IMG_FMT_ANY;
+}
 
 #endif /* AVD_H_ */
