@@ -5055,6 +5055,7 @@ int dcp_get_modes(struct drm_connector *connector)
 	u32 low, high;
 	bool physical_edid;
 	bool pending_180hz = false, published_180hz = false;
+	bool missing_edid_exhausted = false;
 	enum dcp_notch_policy effective;
 	bool full_fits;
 	u64 edid_generation = 0;
@@ -5201,19 +5202,22 @@ int dcp_get_modes(struct drm_connector *connector)
 			 * for an external display while its link is down;
 			 * do not report that on every mode probe.
 			 */
-			if (PTR_ERR(edid) == -ENODEV)
+			if (PTR_ERR(edid) == -ENODEV) {
 				dev_dbg(dcp->dev, "no EDID source\n");
-			/*
-			 * After resume the firmware publishes the AV service
-			 * before its link to the sink is back, and answers a
-			 * read then without data; probe again once it has read
-			 * the sink.
-			 */
-			else if (PTR_ERR(edid) == -ENODATA &&
-				 dcpavserv_edid_retry(dcp, service_epoch))
+			} else if (PTR_ERR(edid) == -ENODATA &&
+				   dcpavserv_edid_retry(dcp, service_epoch)) {
+				/*
+				 * After resume the firmware publishes the AV service
+				 * before its link to the sink is back, and answers a
+				 * read then without data; probe again once it has read
+				 * the sink.
+				 */
 				dev_dbg(dcp->dev, "sink EDID not read yet, probing again\n");
-			else
+			} else {
+				if (PTR_ERR(edid) == -ENODATA)
+					missing_edid_exhausted = true;
 				dev_warn(dcp->dev, "copy_edid failed: %pe\n", edid);
+			}
 		} else {
 			dcpavserv_edid_retry_reset(dcp);
 			drm_edid_free(apple_connector->drm_edid);
@@ -5385,6 +5389,10 @@ modes_done:
 		dcp_180hz_retry(dcp);
 	if (apple_connector->drm_edid)
 		dcp_retry_placeholder_edid(dcp, apple_connector->drm_edid);
+	else if (missing_edid_exhausted &&
+		 (!dcp_has_panel(dcp) ||
+		  (dcp->clamshell && apple_connector != dcp->fixed_connector)))
+		dcp_retry_missing_edid(dcp);
 
 	/* EDID updates clear display_info even for panels without an EDID. */
 	if (published && dcp_has_panel(dcp))
