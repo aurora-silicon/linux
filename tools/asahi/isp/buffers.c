@@ -376,6 +376,7 @@ static int apple_isp_privacy_set(struct apple_isp *isp, bool on)
 static void apple_isp_stop_capture(struct apple_isp *isp);
 
 /* These fixtures exercise the non-P010/J613 path. P010 has kernel KUnit coverage. */
+#define ISP_FW_OFF 1
 #define ISP_FW_DEAD 3
 /* The zero-initialized fixtures run the firmware (#1445's stop checks for it). */
 #define ISP_FW_RUNNING 0

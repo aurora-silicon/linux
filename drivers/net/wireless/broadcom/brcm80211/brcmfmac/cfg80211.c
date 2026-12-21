@@ -2447,6 +2447,9 @@ brcmf_set_key_mgmt(struct net_device *ndev, struct cfg80211_connect_params *sme)
 	profile->use_fwsup = BRCMF_PROFILE_FWSUP_NONE;
 	profile->is_ft = false;
 	profile->is_okc = false;
+	eth_zero_addr(profile->link_bssid);
+	profile->link_keyed = false;
+	profile->roam_unkeyed = false;
 
 	if (!sme->crypto.n_akm_suites)
 		return 0;
@@ -8092,6 +8095,48 @@ void brcmf_cfg80211_free_vif(struct net_device *ndev)
 		brcmf_free_vif(vif);
 }
 
+static bool brcmf_fwsup_runs_psk(const struct brcmf_cfg80211_profile *profile)
+{
+	return profile->use_fwsup == BRCMF_PROFILE_FWSUP_PSK ||
+	       profile->use_fwsup == BRCMF_PROFILE_FWSUP_SAE;
+}
+
+/*
+ * When the firmware runs the PSK handshake, it also runs it for a roam it
+ * makes on its own, and userspace waits to hear that the port is authorized.
+ * The firmware reports the link to the new BSS, the end of the handshake and
+ * the roam as separate events. The one for the handshake names no BSS, so take
+ * that from the link. The last two may come in either order; their functions
+ * return true for the one that completes the pair.
+ */
+static void brcmf_fwsup_link_up(struct brcmf_cfg80211_profile *profile,
+				const u8 *bssid)
+{
+	ether_addr_copy(profile->link_bssid, bssid);
+	profile->link_keyed = false;
+}
+
+static bool brcmf_fwsup_roam_reported(struct brcmf_cfg80211_profile *profile)
+{
+	/* Fast transition makes the keys while it reassociates. */
+	bool keyed = profile->is_ft ||
+		     (profile->link_keyed &&
+		      ether_addr_equal(profile->link_bssid, profile->bssid));
+
+	profile->roam_unkeyed = !keyed;
+	return keyed;
+}
+
+static bool brcmf_fwsup_roam_keyed(struct brcmf_cfg80211_profile *profile)
+{
+	/* Without a roam the current BSS renewed its keys. */
+	bool roamed = profile->roam_unkeyed;
+
+	profile->link_keyed = true;
+	profile->roam_unkeyed = false;
+	return roamed;
+}
+
 static bool brcmf_is_linkup(struct brcmf_cfg80211_vif *vif,
 			    const struct brcmf_event_msg *e)
 {
@@ -8584,6 +8629,8 @@ done:
 	    (brcmf_has_pmkid(roam_info.req_ie, roam_info.req_ie_len) ||
 	     profile->is_ft || profile->is_okc))
 		authorized = true;
+	else if (brcmf_fwsup_runs_psk(profile))
+		authorized = brcmf_fwsup_roam_reported(profile);
 
 	cfg80211_roamed(ndev, &roam_info, GFP_KERNEL);
 	if (authorized) {
@@ -8930,8 +8977,20 @@ brcmf_notify_connect_status(struct brcmf_if *ifp,
 	if (!brcmf_is_apmode(ifp->vif))
 		brcmf_log_reassoc_event(cfg, ifp, e);
 
+	if (e->event_code == BRCMF_E_LINK && (e->flags & BRCMF_EVENT_MSG_LINK))
+		brcmf_fwsup_link_up(profile, e->addr);
+
 	if (brcmf_is_apmode(ifp->vif)) {
 		err = brcmf_notify_connect_status_ap(cfg, ndev, e, data);
+	} else if (e->event_code == BRCMF_E_PSK_SUP &&
+		   e->status == BRCMF_E_STATUS_FWSUP_COMPLETED &&
+		   brcmf_fwsup_runs_psk(profile) &&
+		   test_bit(BRCMF_VIF_STATUS_CONNECTED, &ifp->vif->sme_state) &&
+		   !test_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state)) {
+		/* No join to complete: the firmware roamed or renewed its keys. */
+		if (brcmf_fwsup_roam_keyed(profile))
+			cfg80211_port_authorized(ndev, profile->bssid, NULL, 0,
+						 GFP_KERNEL);
 	} else if (brcmf_is_linkup(ifp->vif, e)) {
 		brcmf_dbg(CONN, "Linkup\n");
 		if (brcmf_is_ibssmode(ifp->vif)) {
@@ -11592,6 +11651,50 @@ static struct kunit_suite brcmf_escan_teardown_suite = {
 	.test_cases = brcmf_escan_teardown_cases,
 };
 
+static void brcmf_fwsup_roam_authorize_test(struct kunit *test)
+{
+	static const u8 ap1[ETH_ALEN] = { 2, 0, 0, 0, 0, 1 };
+	static const u8 ap2[ETH_ALEN] = { 2, 0, 0, 0, 0, 2 };
+	struct brcmf_cfg80211_profile p = {};
+
+	/* Joined to ap1, which renews its keys: nothing to authorize. */
+	brcmf_fwsup_link_up(&p, ap1);
+	ether_addr_copy(p.bssid, ap1);
+	KUNIT_EXPECT_FALSE(test, brcmf_fwsup_roam_keyed(&p));
+
+	/* Link, handshake, roam: the order BCM4387 reports. */
+	brcmf_fwsup_link_up(&p, ap2);
+	KUNIT_EXPECT_FALSE(test, brcmf_fwsup_roam_keyed(&p));
+	ether_addr_copy(p.bssid, ap2);
+	KUNIT_EXPECT_TRUE(test, brcmf_fwsup_roam_reported(&p));
+	KUNIT_EXPECT_FALSE(test, brcmf_fwsup_roam_keyed(&p));
+
+	/* Link, roam, handshake: only the handshake completes it. */
+	brcmf_fwsup_link_up(&p, ap1);
+	ether_addr_copy(p.bssid, ap1);
+	KUNIT_EXPECT_FALSE(test, brcmf_fwsup_roam_reported(&p));
+	KUNIT_EXPECT_TRUE(test, brcmf_fwsup_roam_keyed(&p));
+
+	/* The keys of ap1 do not count for a roam to ap2. */
+	ether_addr_copy(p.bssid, ap2);
+	KUNIT_EXPECT_FALSE(test, brcmf_fwsup_roam_reported(&p));
+
+	/* Fast transition has no separate handshake. */
+	p.is_ft = true;
+	ether_addr_copy(p.bssid, ap1);
+	KUNIT_EXPECT_TRUE(test, brcmf_fwsup_roam_reported(&p));
+}
+
+static struct kunit_case brcmf_fwsup_roam_cases[] = {
+	KUNIT_CASE(brcmf_fwsup_roam_authorize_test),
+	{}
+};
+
+static struct kunit_suite brcmf_fwsup_roam_suite = {
+	.name = "brcmfmac-fwsup-roam",
+	.test_cases = brcmf_fwsup_roam_cases,
+};
+
 static struct kunit_case brcmf_ie_parse_cases[] = {
 	KUNIT_CASE(brcmf_rsn_mfp_pmkid_overflow_test),
 	KUNIT_CASE(brcmf_parse_vndr_ies_bounds_test),
@@ -11605,5 +11708,6 @@ static struct kunit_suite brcmf_ie_parse_suite = {
 	.test_cases = brcmf_ie_parse_cases,
 };
 
-kunit_test_suites(&brcmf_escan_teardown_suite, &brcmf_ie_parse_suite);
+kunit_test_suites(&brcmf_escan_teardown_suite, &brcmf_ie_parse_suite,
+		  &brcmf_fwsup_roam_suite);
 #endif

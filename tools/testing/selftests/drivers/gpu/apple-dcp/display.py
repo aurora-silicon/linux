@@ -2119,6 +2119,106 @@ int main(void)
     /* Explicit PQ 4:2:2 on MSI 1440p60 picks plain 4:2:2 (105) over DP tunnel (107) */
     req.color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR422; req.colorspace = DRM_MODE_COLORIMETRY_BT2020_YCC;
     assert(!dcp_select_color_mode(&msi, &req, &out) && out.id == 105);
+    /* MSI 1440p60 PQ 4:2:2 (105) is admitted as PQ fallback at max_bpc=10, rejected at max_bpc=8 */
+    req = (struct dcp_color_request){ .eotf = HDMI_EOTF_SMPTE_ST2084, .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB,
+        .max_bpc = 10, .allow_hdr = true };
+    assert(!dcp_select_color_mode(&msi, &req, &out) && out.id == 105 && out.depth == 12);
+    req.max_bpc = 8;
+    assert(dcp_select_color_mode(&msi, &req, &out) == -EINVAL);
+    /* DP-tunnel-only 12-bit 4:2:2 (107) stays strictly capped at max_bpc=10; 10-bit RGB PQ still wins on acer */
+    msi.colors[0].flags = DCP_COLOR_FLAG_DSC;
+    req.max_bpc = 10;
+    assert(dcp_select_color_mode(&msi, &req, &out) == -EINVAL);
+    msi.colors[0].flags = 0;
+    req = (struct dcp_color_request){ .eotf = HDMI_EOTF_SMPTE_ST2084, .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB,
+        .max_bpc = 10, .allow_hdr = true };
+    assert(!dcp_select_color_mode(&acer, &req, &out) && out.id == 113 && out.depth == 10);
+    /* HDMI 2.0 310 MHz sink (LG 2560x1440@75 on J416s PS190): safe PQ is 12-bit YCBCR422 (85) + YCBCR422_DP (86) */
+    struct dcp_display_mode lg1440p75 = { .sdr_rgb = acer.sdr_rgb, .color_mode_id = 74,
+        .pq = { .score = 10, .id = 85, .eotf = DCP_EOTF_ST_2084,
+        .format = DCP_COLOR_FORMAT_YCBCR422, .colorimetry = DCP_COLORIMETRY_BT2020_YCC,
+        .range = DCP_COLOR_YCBCR_RANGE_LIMITED, .depth = 12 } };
+    add_entry(&lg1440p75, 74, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_SRGB, DCP_COLOR_YCBCR_RANGE_FULL, 8, 0);
+    add_entry(&lg1440p75, 85, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR422, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    add_entry(&lg1440p75, 86, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR422_DP, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    add_entry(&lg1440p75, 115, DCP_EOTF_BT_2100, DCP_COLOR_FORMAT_YCBCR422, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    add_entry(&lg1440p75, 116, DCP_EOTF_HDR_GAMMA, DCP_COLOR_FORMAT_YCBCR422_HDMI, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    add_entry(&lg1440p75, 119, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR422_HDMI, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 16, 0);
+    req = (struct dcp_color_request){ .eotf = HDMI_EOTF_SMPTE_ST2084, .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB,
+        .max_bpc = 10, .allow_hdr = true };
+    assert(!dcp_select_color_mode(&lg1440p75, &req, &out) && out.id == 85 && out.format == DCP_COLOR_FORMAT_YCBCR422 && out.depth == 12);
+    /* YCBCR422_HDMI (format 7) is also admitted by the PQ fallback */
+    lg1440p75.colors[1].format = DCP_COLOR_FORMAT_YCBCR422_HDMI;
+    assert(!dcp_select_color_mode(&lg1440p75, &req, &out) && out.id == 85 && out.format == DCP_COLOR_FORMAT_YCBCR422_HDMI && out.depth == 12);
+    lg1440p75.colors[1].format = DCP_COLOR_FORMAT_YCBCR422;
+    req.max_bpc = 11;
+    assert(!dcp_select_color_mode(&lg1440p75, &req, &out) && out.id == 85 && out.depth == 12);
+    req.max_bpc = 10;
+    /* Explicit BT2020_YCC + YCbCr 4:2:2 at max_bpc=10 succeeds for YCBCR422 PQ */
+    req = (struct dcp_color_request){ .eotf = HDMI_EOTF_SMPTE_ST2084, .colorspace = DRM_MODE_COLORIMETRY_BT2020_YCC,
+        .color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR422, .max_bpc = 10, .allow_hdr = true };
+    assert(!dcp_select_color_mode(&lg1440p75, &req, &out) && out.id == 85 && out.depth == 12);
+    /* HLG and HDR_GAMMA stay strictly capped at max_bpc=10 */
+    req.color_format = DRM_CONNECTOR_COLOR_FORMAT_AUTO; req.colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB;
+    req.eotf = HDMI_EOTF_BT_2100_HLG;
+    assert(dcp_select_color_mode(&lg1440p75, &req, &out) == -EINVAL);
+    req.eotf = HDMI_EOTF_TRADITIONAL_GAMMA_HDR;
+    assert(dcp_select_color_mode(&lg1440p75, &req, &out) == -EINVAL);
+    /* Below 10 bpc, even YCBCR422 12-bit PQ is rejected */
+    req.eotf = HDMI_EOTF_SMPTE_ST2084;
+    req.max_bpc = 8;
+    assert(dcp_select_color_mode(&lg1440p75, &req, &out) == -EINVAL);
+    req.max_bpc = 6;
+    assert(dcp_select_color_mode(&lg1440p75, &req, &out) == -EINVAL);
+    /* DSC-flagged 12-bit YCBCR422 stays rejected when allow_dsc=false (YCBCR422_DP 86 and 16-bit 119 also rejected) */
+    lg1440p75.colors[1].flags = DCP_COLOR_FLAG_DSC;
+    req.max_bpc = 10;
+    assert(dcp_select_color_mode(&lg1440p75, &req, &out) == -EINVAL);
+    lg1440p75.colors[1].flags = 0;
+    /* Safe 12-bit 4:2:2 fallback (pass 0) beats unsafe <= max_bpc PQ (pass 1) */
+    struct dcp_display_mode lg_safe_over_unsafe = lg1440p75;
+    lg_safe_over_unsafe.sdr_usable = false; lg_safe_over_unsafe.sdr_unsafe = true;
+    add_entry(&lg_safe_over_unsafe, 120, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_BT2020_RGB, DCP_COLOR_YCBCR_RANGE_FULL, 10, DCP_COLOR_FLAG_UNSAFE);
+    req.allow_unsafe_sdr = true;
+    assert(!dcp_select_color_mode(&lg_safe_over_unsafe, &req, &out) && out.id == 85 && out.depth == 12);
+    req.allow_unsafe_sdr = false;
+    /* Fallback never overrides a compliant 10-bit 4:2:0 or 10-bit 4:2:2 entry */
+    struct dcp_display_mode lg_with_10b = lg1440p75;
+    add_entry(&lg_with_10b, 88, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR420, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 10, 0);
+    assert(!dcp_select_color_mode(&lg_with_10b, &req, &out) && out.id == 88 && out.depth == 10);
+    add_entry(&lg_with_10b, 89, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR422, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 10, 0);
+    req.color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR422; req.colorspace = DRM_MODE_COLORIMETRY_BT2020_YCC;
+    assert(!dcp_select_color_mode(&lg_with_10b, &req, &out) && out.id == 89 && out.depth == 10);
+    /* Unsafe-only timing respects sdr_unsafe_max_bpp on the 4:2:2 PQ fallback */
+    struct dcp_display_mode lg_unsafe = { .sdr_rgb = acer.sdr_rgb, .color_mode_id = 74,
+        .sdr_usable = false, .sdr_unsafe = true, .sdr_unsafe_max_bpp = 24,
+        .pq = { .score = 10, .id = 85, .eotf = DCP_EOTF_ST_2084,
+        .format = DCP_COLOR_FORMAT_YCBCR422, .colorimetry = DCP_COLORIMETRY_BT2020_YCC,
+        .range = DCP_COLOR_YCBCR_RANGE_LIMITED, .depth = 12 } };
+    add_entry(&lg_unsafe, 74, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_SRGB, DCP_COLOR_YCBCR_RANGE_FULL, 8, DCP_COLOR_FLAG_UNSAFE);
+    add_entry(&lg_unsafe, 85, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR422, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, DCP_COLOR_FLAG_UNSAFE);
+    req = (struct dcp_color_request){ .eotf = HDMI_EOTF_SMPTE_ST2084, .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB,
+        .max_bpc = 10, .allow_hdr = true, .allow_unsafe_sdr = true };
+    assert(!dcp_select_color_mode(&lg_unsafe, &req, &out) && out.id == 85 && out.depth == 12);
+    lg_unsafe.sdr_unsafe_max_bpp = 20;
+    assert(dcp_select_color_mode(&lg_unsafe, &req, &out) == -EINVAL);
+    /* SDR regression: 8-bit DOWNSTREAM_420 must outrank 12-bit 4:2:2 (native/DP/HDMI) under max_bpc=8 and 10 */
+    struct dcp_display_mode sdr_cap = { .color_mode_id = 201,
+        .sdr_rgb = { .score = -1 }, .sdr_444 = { .score = -1 }, .best = { .score = -1 },
+        .sdr = { .score = 1, .id = 201, .eotf = DCP_EOTF_SDR_GAMMA,
+        .format = DCP_COLOR_FORMAT_YCBCR420, .colorimetry = DCP_COLORIMETRY_BT709,
+        .range = DCP_COLOR_YCBCR_RANGE_LIMITED, .depth = 8 } };
+    add_entry(&sdr_cap, 201, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_YCBCR444, DCP_COLORIMETRY_BT709, DCP_COLOR_YCBCR_RANGE_LIMITED, 8, DCP_COLOR_FLAG_DOWNSTREAM_420);
+    add_entry(&sdr_cap, 202, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_YCBCR422_DP, DCP_COLORIMETRY_BT709, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    add_entry(&sdr_cap, 203, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_YCBCR422_HDMI, DCP_COLORIMETRY_BT709, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    add_entry(&sdr_cap, 204, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_YCBCR422, DCP_COLORIMETRY_BT709, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    for (u8 bpc = 8; bpc <= 10; bpc += 2) {
+        req = (struct dcp_color_request){ .eotf = HDMI_EOTF_TRADITIONAL_GAMMA_SDR,
+            .colorspace = DRM_MODE_COLORIMETRY_DEFAULT, .max_bpc = bpc };
+        assert(!dcp_select_color_mode(&sdr_cap, &req, &out) && out.id == 201 && out.depth == 8);
+        req.color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR422;
+        assert(dcp_select_color_mode(&sdr_cap, &req, &out) == -EINVAL);
+    }
 
     /* Unsafe-only >340 MHz HDMI 2.0 timing (e.g. 1080p180 / 1440p144): SDR already uses unsafe
      * elements (sdr_usable=false, sdr_unsafe=true), so non-DSC unsafe PQ within sdr_unsafe_max_bpp

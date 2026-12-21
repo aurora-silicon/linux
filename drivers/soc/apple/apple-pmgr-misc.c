@@ -1035,10 +1035,44 @@ static int apple_pmgr_apply_targets(struct apple_pmgr_misc *misc,
 	if (misc->pmp_owned)
 		return 0;
 
-	fab_raising = (misc->fabric_now == U32_MAX && target_fab == active_fab) ||
-		      (misc->fabric_now != U32_MAX && target_fab > misc->fabric_now);
-	fab_lowering = (misc->fabric_now == U32_MAX && target_fab < active_fab) ||
-		       (misc->fabric_now != U32_MAX && target_fab < misc->fabric_now);
+	if (misc->fabric_now == U32_MAX) {
+		if (!misc->devices[DEV_FABRIC].base) {
+			fab_raising = false;
+			fab_lowering = false;
+		} else {
+			u32 val = readl_relaxed(misc->devices[DEV_FABRIC].base +
+						APPLE_CLKGEN_PSTATE);
+			u32 actual = FIELD_GET(APPLE_CLKGEN_PSTATE_ACTUAL, val);
+			u32 desired = FIELD_GET(APPLE_CLKGEN_PSTATE_DESIRED, val);
+			u32 fab_min = min(actual, desired);
+			u32 fab_max = max(actual, desired);
+
+			/*
+			 * Inspect both actual and desired when fabric_now is
+			 * unknown: promote before DCS if targeting active or
+			 * raising above fab_min, demote after DCS if either
+			 * field is still above target_fab, and skip writes
+			 * when hardware is already confirmed at target_fab.
+			 */
+			if (target_fab == active_fab || target_fab > fab_min) {
+				fab_raising = true;
+				fab_lowering = false;
+			} else if (target_fab < fab_min || fab_max > target_fab) {
+				fab_raising = false;
+				fab_lowering = true;
+			} else if (apple_pmgr_rail_confirmed(misc, val, target_fab)) {
+				misc->fabric_now = target_fab;
+				fab_raising = false;
+				fab_lowering = false;
+			} else {
+				fab_raising = true;
+				fab_lowering = false;
+			}
+		}
+	} else {
+		fab_raising = target_fab > misc->fabric_now;
+		fab_lowering = target_fab < misc->fabric_now;
+	}
 	dcs_raising = has_dcs &&
 		      ((misc->dcs_now == U32_MAX && target_dcs == active_dcs) ||
 		       (misc->dcs_now != U32_MAX && target_dcs > misc->dcs_now));
@@ -2028,16 +2062,31 @@ static int apple_pmgr_misc_suspend_noirq_target(struct apple_pmgr_misc *misc,
 		}
 		return 0;
 	}
-	for (i = 0; i < DEV_MAX; i++) {
+	/* Demote DISP, then DCS, then fabric. */
+	for (i = DEV_MAX - 1; i >= 0; i--) {
 		int ret = apple_pmgr_sys_dev_set_pstate(misc, i, false);
 
 		if (ret) {
-			/* PM core skips resume_noirq on the failing device; roll back now. */
-			for (int j = i; j >= 0; j--) {
-				int r = apple_pmgr_sys_dev_set_pstate(misc, j, true);
+			bool fabric_ok = true;
+
+			/*
+			 * PM core skips resume_noirq on the failing device; roll
+			 * back in promotion order (fabric, then DCS, then DISP).
+			 * Never raise DCS/DISP if fabric is not confirmed active.
+			 */
+			for (int j = 0; j < DEV_MAX; j++) {
+				int r = 0;
+
+				if (j >= i && fabric_ok)
+					r = apple_pmgr_sys_dev_set_pstate(misc, j, true);
 
 				*apple_pmgr_rail_now(misc, j) =
 					r ? U32_MAX : apple_pmgr_verify_active(misc, j);
+
+				if (j == DEV_FABRIC &&
+				    (r || misc->fabric_now !=
+				     misc->devices[DEV_FABRIC].active_state))
+					fabric_ok = false;
 			}
 			return ret;
 		}

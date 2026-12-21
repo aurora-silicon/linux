@@ -229,6 +229,14 @@ impl Gen2Scratch {
         let levels = (self.layout >> 16) & 0xff;
         u64::from(self.driver_end) | ((levels + u64::from(levels > 1)) << 24)
     }
+
+    /// Instance level count from the packed layout (`layout[23:16]`), zero when disabled.
+    pub(crate) fn levels(self) -> u32 {
+        if !self.enabled() {
+            return 0;
+        }
+        ((self.layout >> 16) & 0xff) as u32
+    }
 }
 
 /// Intersection tables: a 16 KiB aligned pool of 128-byte entries below 2^48 and a default

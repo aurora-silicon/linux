@@ -142,6 +142,11 @@ static int apple_qspi_transfer_op(struct spi_mem*m,const struct spi_mem_op*o){
  case 0x35:assert(jedec[0]!=0xc2);*(u8*)o->data.buf.in=sr[1];break;
  case 0x15:*(u8*)o->data.buf.in=sr[2];break;
  case 0x03:
+ case 0x3b:
+ case 0xbb:
+ case 0x6b:
+ case 0xeb:
+  assert(o->data.dir==SPI_MEM_DATA_IN);
   assert(o->addr.val+o->data.nbytes<=sizeof(flash));
   memcpy(o->data.buf.in,flash+o->addr.val,o->data.nbytes);
   if(corrupt_readback&&programmed)((u8*)o->data.buf.in)[0]^=1;
@@ -213,6 +218,15 @@ int main(void){
  q.nvram_window=true;
  u8 rdbuf[4];struct spi_mem_op t8140_read=SPI_MEM_OP(SPI_MEM_OP_CMD(0x03,1),SPI_MEM_OP_ADDR(3,0x10,1),SPI_MEM_OP_NO_DUMMY,SPI_MEM_OP_DATA_IN(4,rdbuf,1));
  assert(!apple_qspi_mem_exec_op(&mem,&t8140_read) && wire_count==1);
+ struct spi_mem_op t8140_qio=SPI_MEM_OP(SPI_MEM_OP_CMD(0xeb,1),SPI_MEM_OP_ADDR(3,0x10,4),SPI_MEM_OP_DUMMY(3,4),SPI_MEM_OP_DATA_IN(4,rdbuf,4));
+ wire_count=0;assert(!apple_qspi_mem_exec_op(&mem,&t8140_qio) && wire_count==1 && sent(0xeb));
+ /* Multi-IO read SoCs still enforce the Macronix 35h EQIO guard and read allowlist. */
+ memcpy(jedec,(u8[]){0xc2,0x2b,0x27},3);
+ struct spi_mem_op t8140_35=SPI_MEM_OP(SPI_MEM_OP_CMD(0x35,1),SPI_MEM_OP_NO_ADDR,SPI_MEM_OP_NO_DUMMY,SPI_MEM_OP_DATA_IN(1,rdbuf,1));
+ wire_count=0;assert(apple_qspi_mem_exec_op(&mem,&t8140_35)==-EOPNOTSUPP && sent(0x9f) && !sent(0x35));
+ struct spi_mem_op bad_in=SPI_MEM_OP(SPI_MEM_OP_CMD(0xc7,1),SPI_MEM_OP_NO_ADDR,SPI_MEM_OP_NO_DUMMY,SPI_MEM_OP_DATA_IN(1,rdbuf,1));
+ wire_count=0;assert(apple_qspi_mem_exec_op(&mem,&bad_in)==-EACCES && !wire_count);
+ memcpy(jedec,(u8[]){0xef,0x65,0x17},3);
  wire_count=0;assert(apple_qspi_mem_exec_op(&mem,&wren)==-EACCES && !wire_count);
  memcpy(jedec,(u8[]){0xef,0x65,0x15},3);window(0x24000,0x1f4000);
  struct spi_mem_op window_program=program(0x24000,256,data);
@@ -560,6 +574,8 @@ def main():
             ('mx-bp3', '!(sr & 0x3c & ~bp_ok)', '!(sr & 0x1c & ~bp_ok)'),
             ('mx-eqio', 'opcode = macronix;', 'opcode = winbond;'),
             ('mx-eqio-read', '!ret && id[0] == APPLE_QSPI_MFR_MACRONIX', '0'),
+            ('multi-io-policy', 'if (!qspi->nvram_policy)',
+             'if (!qspi->nvram_policy || (qspi->nvram_window && op->data.dir == SPI_MEM_DATA_IN && op->data.nbytes))'),
             ('gd-dispatch', 'return apple_qspi_gd_status_allows_write(sr1, sr2, bp_ok);',
              'return apple_qspi_status_allows_write(sr1, sr2, sr3, bp_ok);'),
             ('gd-bp34', '!(sr1 & 0x7c & ~bp_ok)', '!(sr1 & 0x1c & ~bp_ok)'),

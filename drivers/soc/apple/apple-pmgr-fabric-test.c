@@ -544,16 +544,35 @@ static void pf_match_data_test(struct kunit *test)
 }
 
 static u32 pf_step_log[16];
+static void __iomem *pf_step_reg_log[16];
 static unsigned int pf_step_cnt;
 static bool pf_step_inject_busy;
 static bool pf_step_inject_bad_desired;
+static void __iomem *pf_step_fail_once_reg;
+static u32 pf_step_fail_once_state;
+static bool pf_step_fail_stick_busy;
 
 static u32 pf_fake_perf_step(void __iomem *reg, u32 state)
 {
 	u32 val = readl_relaxed(reg);
 
-	if (pf_step_cnt < ARRAY_SIZE(pf_step_log))
+	if (pf_step_cnt < ARRAY_SIZE(pf_step_log)) {
+		pf_step_reg_log[pf_step_cnt] = reg;
 		pf_step_log[pf_step_cnt++] = state;
+	}
+	if (pf_step_fail_once_reg == reg && pf_step_fail_once_state == state) {
+		pf_step_fail_once_reg = NULL;
+		val |= APPLE_CLKGEN_PSTATE_BUSY;
+		if (pf_step_fail_stick_busy) {
+			pf_step_fail_stick_busy = false;
+			writel_relaxed(val, reg);
+		}
+		/*
+		 * Report a step timeout; leave the rail settled unless the
+		 * caller asked for hardware to stay BUSY through rollback.
+		 */
+		return val;
+	}
 	FIELD_MODIFY(APPLE_CLKGEN_PSTATE_DESIRED, &val,
 		     pf_step_inject_bad_desired ? (state ^ 1U) : state);
 	if (pf_step_inject_busy) {
@@ -573,6 +592,9 @@ static void pf_setup_t8103(struct kunit *test, struct pf_test *f, bool tiered)
 	pf_step_cnt = 0;
 	pf_step_inject_busy = false;
 	pf_step_inject_bad_desired = false;
+	pf_step_fail_once_reg = NULL;
+	pf_step_fail_once_state = 0;
+	pf_step_fail_stick_busy = false;
 	kunit_activate_static_stub(test, apple_pmgr_perf_step, pf_fake_perf_step);
 
 	misc->single_step = true;
@@ -2070,6 +2092,190 @@ static void pf_pmp_single_step_lowered_restores_via_step_to_test(struct kunit *t
 	pf_step_inject_busy = false;
 }
 
+static void pf_suspend_noirq_order_and_rollback_test(struct kunit *test)
+{
+	struct pf_test *f = test->priv;
+	struct apple_pmgr_misc *misc = &f->misc;
+	void *disp_mem;
+	void __iomem *disp;
+
+	pf_setup_t8103(test, f, true);
+	misc->dcs_valid_states = BIT(4) | BIT(5) | BIT(6);
+	disp_mem = kunit_kzalloc(test, sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, disp_mem);
+	disp = (__force void __iomem *)disp_mem;
+	misc->devices[DEV_DISP].base = disp;
+	misc->devices[DEV_DISP].active_state = 3;
+	misc->devices[DEV_DISP].suspend_state = 1;
+	misc->disp_now = 3;
+	writel(0x00000333, disp);
+
+	/* s2idle suspend must demote DISP, then DCS, then fabric. */
+	pf_step_cnt = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_suspend_noirq_target(misc, PM_SUSPEND_TO_IDLE), 0);
+	KUNIT_ASSERT_EQ(test, pf_step_cnt, 7U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[0], (__force void *)disp);
+	KUNIT_EXPECT_EQ(test, pf_step_log[0], 2U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[1], (__force void *)disp);
+	KUNIT_EXPECT_EQ(test, pf_step_log[1], 1U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[2], (__force void *)f->dcs);
+	KUNIT_EXPECT_EQ(test, pf_step_log[2], 5U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[3], (__force void *)f->dcs);
+	KUNIT_EXPECT_EQ(test, pf_step_log[3], 4U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[4], (__force void *)f->fabric);
+	KUNIT_EXPECT_EQ(test, pf_step_log[4], 3U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[5], (__force void *)f->fabric);
+	KUNIT_EXPECT_EQ(test, pf_step_log[5], 2U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[6], (__force void *)f->fabric);
+	KUNIT_EXPECT_EQ(test, pf_step_log[6], 1U);
+
+	/* Restore to active, then fail fabric at step 2; rollback must promote fabric first. */
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_resume_noirq_target(misc, PM_SUSPEND_TO_IDLE), 0);
+	pf_step_cnt = 0;
+	pf_step_fail_once_reg = f->fabric;
+	pf_step_fail_once_state = 2;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_misc_suspend_noirq_target(misc, PM_SUSPEND_TO_IDLE),
+			-ETIMEDOUT);
+	/*
+	 * Forward steps before failure: disp(2,1), dcs(5,4), fabric(3,2-fail).
+	 * Rollback must restore in promotion order: fabric(4), dcs(5,6), disp(2,3).
+	 */
+	KUNIT_ASSERT_EQ(test, pf_step_cnt, 11U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[6], (__force void *)f->fabric);
+	KUNIT_EXPECT_EQ(test, pf_step_log[6], 4U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[7], (__force void *)f->dcs);
+	KUNIT_EXPECT_EQ(test, pf_step_log[7], 5U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[8], (__force void *)f->dcs);
+	KUNIT_EXPECT_EQ(test, pf_step_log[8], 6U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[9], (__force void *)disp);
+	KUNIT_EXPECT_EQ(test, pf_step_log[9], 2U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[10], (__force void *)disp);
+	KUNIT_EXPECT_EQ(test, pf_step_log[10], 3U);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, 4U);
+	KUNIT_EXPECT_EQ(test, misc->dcs_now, 6U);
+	KUNIT_EXPECT_EQ(test, misc->disp_now, 3U);
+
+	/*
+	 * If fabric stays stuck BUSY so fabric rollback fails, DCS and DISP
+	 * must not be raised over the unconfirmed fabric; all rails record
+	 * U32_MAX so .complete()/.prepare() can recover safely.
+	 */
+	pf_step_cnt = 0;
+	pf_step_fail_once_reg = f->fabric;
+	pf_step_fail_once_state = 2;
+	pf_step_fail_stick_busy = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_misc_suspend_noirq_target(misc, PM_SUSPEND_TO_IDLE),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, pf_step_cnt, 6U);
+	KUNIT_EXPECT_EQ(test, readl(f->dcs), 0x00000644U);
+	KUNIT_EXPECT_EQ(test, readl(disp), 0x00000311U);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, U32_MAX);
+	KUNIT_EXPECT_EQ(test, misc->dcs_now, U32_MAX);
+	KUNIT_EXPECT_EQ(test, misc->disp_now, U32_MAX);
+}
+
+static void pf_apply_targets_unknown_fabric_order_test(struct kunit *test)
+{
+	struct pf_test *f = test->priv;
+	struct apple_pmgr_misc *misc = &f->misc;
+
+	pf_setup_t8103(test, f, true);
+	misc->dcs_valid_states = BIT(4) | BIT(5) | BIT(6);
+
+	/*
+	 * Unknown fabric_now sitting at p-state 1 with a non-active LIGHT target (2)
+	 * while DCS raises 4->6: must promote fabric (1->2) before raising DCS (4->5->6).
+	 */
+	writel(0x00000411, f->fabric);
+	writel(0x00000644, f->dcs);
+	misc->fabric_now = U32_MAX;
+	misc->dcs_now = 4;
+	pf_step_cnt = 0;
+	scoped_guard(mutex, &misc->lock)
+		KUNIT_ASSERT_EQ(test, apple_pmgr_apply_targets(misc, 2, 6), 0);
+	KUNIT_ASSERT_EQ(test, pf_step_cnt, 3U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[0], (__force void *)f->fabric);
+	KUNIT_EXPECT_EQ(test, pf_step_log[0], 2U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[1], (__force void *)f->dcs);
+	KUNIT_EXPECT_EQ(test, pf_step_log[1], 5U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[2], (__force void *)f->dcs);
+	KUNIT_EXPECT_EQ(test, pf_step_log[2], 6U);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, 2U);
+	KUNIT_EXPECT_EQ(test, misc->dcs_now, 6U);
+
+	/* Both rails unknown at low states, moving up to (2, 5): fabric first, then DCS. */
+	writel(0x00000411, f->fabric);
+	writel(0x00000644, f->dcs);
+	misc->fabric_now = U32_MAX;
+	misc->dcs_now = U32_MAX;
+	pf_step_cnt = 0;
+	scoped_guard(mutex, &misc->lock)
+		KUNIT_ASSERT_EQ(test, apple_pmgr_apply_targets(misc, 2, 5), 0);
+	KUNIT_ASSERT_EQ(test, pf_step_cnt, 2U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[0], (__force void *)f->fabric);
+	KUNIT_EXPECT_EQ(test, pf_step_log[0], 2U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[1], (__force void *)f->dcs);
+	KUNIT_EXPECT_EQ(test, pf_step_log[1], 5U);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, 2U);
+	KUNIT_EXPECT_EQ(test, misc->dcs_now, 5U);
+
+	/* Control: unknown fabric at active (4) lowering to (1, 4) demotes DCS first. */
+	writel(0x00000444, f->fabric);
+	writel(0x00000666, f->dcs);
+	misc->fabric_now = U32_MAX;
+	misc->dcs_now = 6;
+	pf_step_cnt = 0;
+	scoped_guard(mutex, &misc->lock)
+		KUNIT_ASSERT_EQ(test, apple_pmgr_apply_targets(misc, 1, 4), 0);
+	KUNIT_ASSERT_EQ(test, pf_step_cnt, 5U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[0], (__force void *)f->dcs);
+	KUNIT_EXPECT_EQ(test, pf_step_log[0], 5U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[1], (__force void *)f->dcs);
+	KUNIT_EXPECT_EQ(test, pf_step_log[1], 4U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[2], (__force void *)f->fabric);
+	KUNIT_EXPECT_EQ(test, pf_step_log[2], 3U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[3], (__force void *)f->fabric);
+	KUNIT_EXPECT_EQ(test, pf_step_log[3], 2U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[4], (__force void *)f->fabric);
+	KUNIT_EXPECT_EQ(test, pf_step_log[4], 1U);
+
+	/*
+	 * Mid-step fabric (actual 4, desired 2 -> fab_min == target_fab < fab_max)
+	 * targeting (2, 4) from dcs_now 6: must demote DCS (6->5->4) before
+	 * attempting to write fabric 2.
+	 */
+	writel(0x00000442, f->fabric);
+	writel(0x00000666, f->dcs);
+	misc->fabric_now = U32_MAX;
+	misc->dcs_now = 6;
+	pf_step_cnt = 0;
+	scoped_guard(mutex, &misc->lock)
+		KUNIT_EXPECT_EQ(test, apple_pmgr_apply_targets(misc, 2, 4), -EBUSY);
+	KUNIT_ASSERT_EQ(test, pf_step_cnt, 2U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[0], (__force void *)f->dcs);
+	KUNIT_EXPECT_EQ(test, pf_step_log[0], 5U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[1], (__force void *)f->dcs);
+	KUNIT_EXPECT_EQ(test, pf_step_log[1], 4U);
+	KUNIT_EXPECT_EQ(test, misc->dcs_now, 4U);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, U32_MAX);
+
+	/* Already settled at target_fab (actual == desired == 2, !BUSY): no fabric write. */
+	writel(0x00000422, f->fabric);
+	writel(0x00000666, f->dcs);
+	misc->fabric_now = U32_MAX;
+	misc->dcs_now = 6;
+	pf_step_cnt = 0;
+	scoped_guard(mutex, &misc->lock)
+		KUNIT_ASSERT_EQ(test, apple_pmgr_apply_targets(misc, 2, 4), 0);
+	KUNIT_ASSERT_EQ(test, pf_step_cnt, 2U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[0], (__force void *)f->dcs);
+	KUNIT_EXPECT_EQ(test, pf_step_log[0], 5U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[1], (__force void *)f->dcs);
+	KUNIT_EXPECT_EQ(test, pf_step_log[1], 4U);
+	KUNIT_EXPECT_EQ(test, misc->dcs_now, 4U);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, 2U);
+}
+
 static struct kunit_case apple_pmgr_fabric_test_cases[] = {
 	KUNIT_CASE(pf_suspend_resume_test),
 	KUNIT_CASE(pf_suspend_absent_control_test),
@@ -2077,6 +2283,8 @@ static struct kunit_case apple_pmgr_fabric_test_cases[] = {
 	KUNIT_CASE(pf_pmp_resume_new_choice_test),
 	KUNIT_CASE(pf_pmp_single_step_same_suspend_no_overwrite_test),
 	KUNIT_CASE(pf_pmp_single_step_lowered_restores_via_step_to_test),
+	KUNIT_CASE(pf_suspend_noirq_order_and_rollback_test),
+	KUNIT_CASE(pf_apply_targets_unknown_fabric_order_test),
 	KUNIT_CASE(pf_raise_test),
 	KUNIT_CASE(pf_raise_timeout_test),
 	KUNIT_CASE(pf_raise_skip_test),

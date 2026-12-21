@@ -704,13 +704,6 @@ static int macsmc_hwmon_fan_auto(struct macsmc_hwmon *hwmon,
 }
 
 /*
- * Ask a fan in system mode for manual mode on an SMC without an unlock key. The
- * mode can follow the accepted request with a delay, so manual mode counts only
- * once it is read back. On any error the fan is ours and the caller must undo
- * the request; the watch keeps looking for a late effect.
- * Called with the fan lock held.
- */
-/*
  * Read the SMC target before taking manual control so kernel cooling never
  * slows a fan below what the SMC requested (e.g. for charging, PSU, SSD or
  * case thermals).
@@ -727,6 +720,13 @@ static long macsmc_hwmon_fan_read_floor(struct macsmc_hwmon *hwmon,
 	return 0;
 }
 
+/*
+ * Ask a fan in system mode for manual mode on an SMC without an unlock key. The
+ * mode can follow the accepted request with a delay, so manual mode counts only
+ * once it is read back. On any error the fan is ours and the caller must undo
+ * the request; the watch keeps looking for a late effect.
+ * Called with the fan lock held.
+ */
 static int macsmc_hwmon_fan_manual_direct(struct macsmc_hwmon *hwmon,
 					  struct macsmc_hwmon_fan *fan)
 {
@@ -996,7 +996,8 @@ static int macsmc_hwmon_fan_guard_max(struct macsmc_hwmon *hwmon,
 		ret = macsmc_hwmon_fan_manual(hwmon, fan, true);
 	if (ret)
 		return ret;
-	/* The guard takes the fan from userspace or a kernel policy. */
+	/* The guard takes the fan from userspace, a pending release, or a kernel policy. */
+	fan->release_pending = false;
 	fan->kernel = false;
 	fan->guard_held = true;
 	ret = macsmc_hwmon_write_key(hwmon->smc, &fan->set, max);
@@ -1286,6 +1287,8 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
 
 	guard(mutex)(&hwmon->fan.lock);
 
+	if (hwmon->fan.guard_hot)
+		return permille ? -ENODEV : 0;
 	if (permille && hwmon->fan.stopped)
 		return -EBUSY;
 
@@ -2631,7 +2634,7 @@ static int macsmc_fan_set_state(struct thermal_cooling_device *cdev, unsigned lo
 		return -EBUSY;
 	if (hwmon->fan.cooling_state != state) {
 		hwmon->fan.cooling_state = state;
-		mod_delayed_work(system_wq, &hwmon->fan.watch, 0);
+		mod_delayed_work(system_dfl_wq, &hwmon->fan.watch, 0);
 	}
 	return 0;
 }
