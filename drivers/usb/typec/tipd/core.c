@@ -5583,6 +5583,7 @@ static const struct tipd_data tipd_sn201202x_data = {
 		     SN201202X_INT_LDCM_UPDATE,
 	.tps_struct_size = sizeof(struct sn201202x),
 	.apple_pd_contract = true,
+	.no_mode_control = true,
 	.remove = cd321x_remove,
 	.register_port = cd321x_register_port,
 	.unregister_port = cd321x_unregister_port,
