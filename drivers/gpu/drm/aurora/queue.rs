@@ -1906,12 +1906,13 @@ impl SksmComputeLayout {
         }
     }
     pub(crate) fn new_for_spec(
-        is_m5: bool, is_v26b123: bool, is_hal400: bool, clusters: u32, uscs: u32, qid: u32,
+        is_m5: bool, is_v26b123: bool, is_hal400: bool, clusters: u32, uscs: u32, dir_lanes: u32,
+        qid: u32,
     ) -> Result<Self> {
         let (ctrl_base, user_base, pool_base) = Self::bases(is_m5, is_v26b123, clusters, qid);
         let pool = if is_hal400 {
             SksmPoolLayout::g18_with_blocks(
-                false, pool_base, hal400::DEFAULT_COMPUTE_BLOCKS, uscs,
+                false, pool_base, hal400::DEFAULT_COMPUTE_BLOCKS, uscs, dir_lanes,
             )?
         } else {
             SksmPoolLayout::new(is_m5, false, pool_base)
@@ -2448,9 +2449,9 @@ impl SksmPoolLayout {
         }
     }
     pub(crate) fn g18_with_blocks(
-        is_render: bool, gva: u64, blocks: usize, uscs: u32,
+        is_render: bool, gva: u64, blocks: usize, uscs: u32, dir_lanes: u32,
     ) -> Result<Self> {
-        let plan = hal400::UmaPlan::for_uscs(uscs)?;
+        let plan = hal400::UmaPlan::for_topology(uscs, dir_lanes)?;
         let blk_bytes = hal400::UMA_BLOCK_BYTES;
         if blocks == 0 || blocks > plan.block_count as usize {
             return Err(EINVAL);
@@ -2478,9 +2479,10 @@ impl SksmPoolLayout {
     }
     fn for_spec(
         spec: &crate::chip::ChipSpec, is_render: bool, gva: u64, blocks: usize, uscs: u32,
+        dir_lanes: u32,
     ) -> Result<Self> {
         if spec.is_hal400() {
-            Self::g18_with_blocks(is_render, gva, blocks, uscs)
+            Self::g18_with_blocks(is_render, gva, blocks, uscs, dir_lanes)
         } else {
             Ok(Self::m5_with_blocks(crate::chip::m5_board(), is_render, gva, blocks))
         }
@@ -3856,7 +3858,7 @@ impl SksmComputeGraph {
             (reg.topo.num_clusters_total, reg.topo.num_cores_total)
         });
         let lay = SksmComputeLayout::new_for_spec(
-            is_m5, is_v26b123, is_hal400, clusters, uscs, qid,
+            is_m5, is_v26b123, is_hal400, clusters, uscs, fw.g18_dir_lanes(), qid,
         )?;
         let pool = lay.pool();
         let fl_slot = qid + 1;
@@ -7817,7 +7819,9 @@ impl Queue {
     }
     fn m5_render_need(&self, cmd: &DecodedCmd) -> Result<PoolGeometry> {
         if self.spec.is_hal400() {
-            return PoolGeometry::g18(hal400::DEFAULT_RENDER_BLOCKS, self.num_cores);
+            return PoolGeometry::g18(
+                hal400::DEFAULT_RENDER_BLOCKS, self.num_cores, self.fw.g18_dir_lanes(),
+            );
         }
         let plan = if cmd.has_resources { cmd.render_plan } else {
             self.compute_policy.as_ref()
@@ -10689,8 +10693,9 @@ impl Queue {
         let ring_view =
             unsafe { ring::RingView::from_raw(g.ring_vmap_ptr, self.ring_bytes as usize) };
         let ring_mask = self.ring_bytes - 1;
-        let render_limits =
-            ring::RenderLimits::for_queue_uscs(self.spec, self.render_pairs, self.num_cores);
+        let render_limits = ring::RenderLimits::for_queue_uscs(
+            self.spec, self.render_pairs, self.num_cores, self.fw.g18_dir_lanes(),
+        );
         let compute_resources = self.compute_policy.as_ref().map(|policy| ring::PlanResources {
                 policy,
                 priority: self.policy.prio,
@@ -12376,8 +12381,9 @@ impl Queue {
         let ring_view =
             unsafe { ring::RingView::from_raw(ring_vmap_ptr, self.ring_bytes as usize) };
         let ring_mask = self.ring_bytes - 1;
-        let render_limits =
-            ring::RenderLimits::for_queue_uscs(self.spec, self.render_pairs, self.num_cores);
+        let render_limits = ring::RenderLimits::for_queue_uscs(
+            self.spec, self.render_pairs, self.num_cores, self.fw.g18_dir_lanes(),
+        );
         let compute_resources = self.compute_policy.as_ref().map(|policy| ring::PlanResources {
                 policy,
                 priority: self.policy.prio,
@@ -12921,16 +12927,19 @@ impl Queue {
         hwm: hal400::ComputePoolHwm,
     ) -> Result {
         let mut pending = if sc.pool_blocks() < hwm.blocks {
-            let geom = PoolGeometry::g18(hwm.blocks, self.num_cores)?;
+            let dir_lanes = self.fw.g18_dir_lanes();
+            let geom = PoolGeometry::g18(hwm.blocks, self.num_cores, dir_lanes)?;
             let bytes = geom.backing_bytes()? as u64;
-            if SksmPoolLayout::g18_with_blocks(false, 0, hwm.blocks, self.num_cores)?.total as u64
+            if SksmPoolLayout::g18_with_blocks(
+                false, 0, hwm.blocks, self.num_cores, dir_lanes,
+            )?.total as u64
                 != bytes
             {
                 return Err(EINVAL);
             }
             let obj = GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes)?;
             let pool = match SksmPoolLayout::g18_with_blocks(
-                false, obj.gva, hwm.blocks, self.num_cores,
+                false, obj.gva, hwm.blocks, self.num_cores, dir_lanes,
             ) {
                 Ok(p) => p,
                 Err(e) => {
@@ -12952,6 +12961,7 @@ impl Queue {
                 None,
                 SksmPoolLayout::g18_with_blocks(
                     false, sc.current_pool_gva(), sc.pool_blocks(), self.num_cores,
+                    self.fw.g18_dir_lanes(),
                 )?
                 .with_g18_compute_plan(hwm.chunk_demand),
             ),
@@ -12993,11 +13003,12 @@ impl Queue {
             }
         };
         let (target_hwm, need_alloc, cur_gva, cur_blocks) = target;
+        let dir_lanes = self.fw.g18_dir_lanes();
         let (mut pending_obj, pool) = if need_alloc {
-            let geom = PoolGeometry::g18(target_hwm.blocks, self.num_cores)?;
+            let geom = PoolGeometry::g18(target_hwm.blocks, self.num_cores, dir_lanes)?;
             let bytes = geom.backing_bytes()? as u64;
             if SksmPoolLayout::g18_with_blocks(
-                false, 0, target_hwm.blocks, self.num_cores,
+                false, 0, target_hwm.blocks, self.num_cores, dir_lanes,
             )?.total as u64
                 != bytes
             {
@@ -13005,7 +13016,7 @@ impl Queue {
             }
             let obj = GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes)?;
             let pool = match SksmPoolLayout::g18_with_blocks(
-                false, obj.gva, target_hwm.blocks, self.num_cores,
+                false, obj.gva, target_hwm.blocks, self.num_cores, dir_lanes,
             ) {
                 Ok(p) => p.with_g18_compute_plan(target_hwm.chunk_demand),
                 Err(e) => {
@@ -13020,7 +13031,7 @@ impl Queue {
             (Some(obj), pool)
         } else {
             let pool = SksmPoolLayout::g18_with_blocks(
-                false, cur_gva, cur_blocks, self.num_cores,
+                false, cur_gva, cur_blocks, self.num_cores, dir_lanes,
             )?
             .with_g18_compute_plan(target_hwm.chunk_demand);
             (None, pool)
@@ -13044,6 +13055,7 @@ impl Queue {
                         } else {
                             match SksmPoolLayout::g18_with_blocks(
                                 false, sc.current_pool_gva(), sc.pool_blocks(), self.num_cores,
+                                dir_lanes,
                             ) {
                                 Ok(p) => p.with_g18_compute_plan(target_hwm.chunk_demand),
                                 Err(e) => break Err(e),
@@ -13088,14 +13100,17 @@ impl Queue {
     ) -> Result {
         if sc.pool_blocks() >= geom.blocks { return Ok(()); }
         let bytes = geom.backing_bytes()?;
-        if SksmPoolLayout::for_spec(self.spec, false, 0, geom.blocks, self.num_cores)?.total
+        let dir_lanes = self.fw.g18_dir_lanes();
+        if SksmPoolLayout::for_spec(
+            self.spec, false, 0, geom.blocks, self.num_cores, dir_lanes,
+        )?.total
             != bytes
         {
             return Err(EINVAL);
         }
         let obj = GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes as u64)?;
         let pool = match SksmPoolLayout::for_spec(
-            self.spec, false, obj.gva, geom.blocks, self.num_cores,
+            self.spec, false, obj.gva, geom.blocks, self.num_cores, dir_lanes,
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -13146,7 +13161,10 @@ impl Queue {
             if !sr.plan_pool_holds(&geom) {
                 m5_render_pool_fits(&geom)?;
                 let bytes = geom.backing_bytes()? as u64;
-                if SksmPoolLayout::for_spec(self.spec, true, 0, geom.blocks, self.num_cores)?.total
+                let dir_lanes = self.fw.g18_dir_lanes();
+                if SksmPoolLayout::for_spec(
+                    self.spec, true, 0, geom.blocks, self.num_cores, dir_lanes,
+                )?.total
                     as u64
                     != bytes
                 {
@@ -13154,7 +13172,7 @@ impl Queue {
                 }
                 let obj = GrownObj::new_render_pool(ddev, &self.fw, &self.vm, bytes)?;
                 let pool = match SksmPoolLayout::for_spec(
-                    self.spec, true, obj.gva, geom.blocks, self.num_cores,
+                    self.spec, true, obj.gva, geom.blocks, self.num_cores, dir_lanes,
                 ) {
                     Ok(p) => p,
                     Err(e) => {
@@ -13213,7 +13231,10 @@ impl Queue {
         let (obj, pool) = if let Some(geom) = m5_geom {
             if render { m5_render_pool_fits(&geom)?; }
             let bytes = geom.backing_bytes()? as u64;
-            if SksmPoolLayout::for_spec(self.spec, render, 0, geom.blocks, self.num_cores)?.total
+            let dir_lanes = self.fw.g18_dir_lanes();
+            if SksmPoolLayout::for_spec(
+                self.spec, render, 0, geom.blocks, self.num_cores, dir_lanes,
+            )?.total
                 as u64
                 != bytes
             {
@@ -13223,7 +13244,7 @@ impl Queue {
                 GrownObj::new_render_pool(ddev, &self.fw, &self.vm, bytes)?
             } else { GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes)? };
             let pool = match SksmPoolLayout::for_spec(
-                self.spec, render, obj.gva, geom.blocks, self.num_cores,
+                self.spec, render, obj.gva, geom.blocks, self.num_cores, dir_lanes,
             ) {
                 Ok(p) => p,
                 Err(e) => {
@@ -14956,7 +14977,7 @@ mod kick_output_tests {
         let mut res_cmd = DecodedCmd::zeroed();
         res_cmd.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
         res_cmd.has_resources = true;
-        res_cmd.compute_plan = hal400::plan_compute_uapi(&raw_res, 12).unwrap();
+        res_cmd.compute_plan = hal400::plan_compute_uapi(&raw_res, 12, 22).unwrap();
         let hwm = res_cmd.compute_plan.g18_hwm();
         let (f_g18, _) = sksm_slot.push(false).unwrap();
 

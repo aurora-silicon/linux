@@ -129,8 +129,9 @@ pub(crate) struct RenderLimits {
     /// Render packets take `DRM_AURORA_SUB_RAY_QUERY` (`DRM_AURORA_FEAT_RENDER_RAY_QUERY`).
     pub(crate) render_ray: bool,
     /// HAL400 compute packets take `DRM_AURORA_SUB_G18_COMPUTE_RESOURCES` sized for this
-    /// live shader-core count; 0 on non-HAL400 chips.
+    /// live shader-core count and SMA directory lane span; 0 on non-HAL400 chips.
     pub(crate) g18_compute_uscs: u32,
+    pub(crate) g18_compute_dir_lanes: u32,
 }
 
 impl RenderLimits {
@@ -187,6 +188,11 @@ impl RenderLimits {
             } else {
                 0
             },
+            g18_compute_dir_lanes: if spec.is_hal400() {
+                spec.m5.map_or(0, |b| b.gpu_cores)
+            } else {
+                0
+            },
         }
     }
 
@@ -203,10 +209,12 @@ impl RenderLimits {
         spec: &crate::chip::ChipSpec,
         pairs: usize,
         uscs: u32,
+        dir_lanes: u32,
     ) -> Self {
         let mut limits = Self::for_queue(spec, pairs);
         if spec.is_hal400() {
             limits.g18_compute_uscs = uscs;
+            limits.g18_compute_dir_lanes = dir_lanes;
         }
         limits
     }
@@ -308,6 +316,7 @@ impl RenderLimits {
         ray: rt::Tier::None,
         render_ray: false,
         g18_compute_uscs: 0,
+        g18_compute_dir_lanes: 0,
     };
 }
 
@@ -843,8 +852,11 @@ pub(crate) fn decode_packet_into(
                 }
                 let raw: uapi::drm_aurora_g18_compute_resources =
                     read_pod(pkt, pay_off).ok_or(EINVAL)?;
-                out.compute_plan =
-                    crate::hal400::plan_compute_uapi(&raw, limits.g18_compute_uscs)?;
+                out.compute_plan = crate::hal400::plan_compute_uapi(
+                    &raw,
+                    limits.g18_compute_uscs,
+                    limits.g18_compute_dir_lanes,
+                )?;
                 out.has_resources = true;
             }
             uapi::drm_aurora_sub_type_DRM_AURORA_SUB_G18_RENDER_RESOURCES => {

@@ -37,6 +37,7 @@ pub(crate) const ADDRESS_WINDOWS: [u64; 3] = [0xffff_0000_0000, 0x70_0000_0000, 
 
 const UMA_BLOCK_LIST_BYTES: usize = 0x4000;
 const UMA_MAX_USCS: u32 = 128;
+const UMA_MAX_DIR_LANES: u32 = 256;
 const COMPUTE_TGMEM_POLICY: u32 = 12;
 
 macro_rules! wr {
@@ -105,9 +106,11 @@ pub(crate) struct UmaPlan {
 
 impl UmaPlan {
     /// Derive the 16 KiB-aligned sparse UMA directory and 1 MiB-aligned table span
-    /// for `uscs` live shader cores. Returns `EINVAL` if `uscs` is unsupported.
-    pub(crate) fn for_uscs(uscs: u32) -> Result<Self> {
-        if uscs == 0 || uscs > UMA_MAX_USCS {
+    /// for `uscs` live shader cores spanning `dir_lanes` SMA directory lanes
+    /// (covering sparse 16-bit cluster lanes in the hardware SMA enable mask).
+    /// Returns `EINVAL` if `uscs` or `dir_lanes` is unsupported.
+    pub(crate) fn for_topology(uscs: u32, dir_lanes: u32) -> Result<Self> {
+        if uscs == 0 || uscs > UMA_MAX_USCS || dir_lanes < uscs || dir_lanes > UMA_MAX_DIR_LANES {
             return Err(EINVAL);
         }
         let page = PAGE_SIZE as u64;
@@ -115,7 +118,7 @@ impl UmaPlan {
         let per_usc_units = units_64k.div_ceil(uscs);
         let raw_stride = u64::from(per_usc_units.checked_mul(512).ok_or(EINVAL)?);
         let dir_stride = (raw_stride.checked_add(page - 1).ok_or(EINVAL)?) & !(page - 1);
-        let dir_bytes = dir_stride.checked_mul(u64::from(uscs)).ok_or(EINVAL)?;
+        let dir_bytes = dir_stride.checked_mul(u64::from(dir_lanes)).ok_or(EINVAL)?;
         let dir_resv = dir_bytes.checked_add(page).ok_or(EINVAL)?;
         let block_list_off = usize::try_from(dir_resv).map_err(|_| EINVAL)?;
         let raw_table = block_list_off.checked_add(UMA_BLOCK_LIST_BYTES).ok_or(EINVAL)?;
@@ -129,7 +132,7 @@ impl UmaPlan {
             dir_bytes,
             dir_resv,
             dir_gpu_off: page - 0x400,
-            init_pages: uscs + 1,
+            init_pages: dir_lanes + 1,
             block_list_off,
             table_bytes,
         })
@@ -171,6 +174,18 @@ pub(crate) fn sma_masks_from_topology(
         words[idx / 4] |= lane << ((idx % 4) * 16);
     }
     words
+}
+
+/// Number of UMA directory lanes required to cover every active bit position in
+/// the four 64-bit HAL400 SMA enable words (`highest_set_bit + 1`, or `0` if empty).
+pub(crate) fn sma_dir_lanes(sma: [u64; 4]) -> u32 {
+    for word_idx in (0..4).rev() {
+        let w = sma[word_idx];
+        if w != 0 {
+            return (word_idx as u32) * 64 + (64 - w.leading_zeros());
+        }
+    }
+    0
 }
 
 #[inline]
@@ -552,8 +567,9 @@ fn compute_descriptor(d: ComputeDemand) -> Option<[u32; 23]> {
 pub(crate) fn plan_compute_uapi(
     raw: &uapi::drm_aurora_g18_compute_resources,
     uscs: u32,
+    dir_lanes: u32,
 ) -> Result<crate::resources::ComputePlan> {
-    if uscs == 0 || uscs > UMA_MAX_USCS {
+    if uscs == 0 || uscs > UMA_MAX_USCS || dir_lanes < uscs || dir_lanes > UMA_MAX_DIR_LANES {
         return Err(EINVAL);
     }
     let demand = ComputeDemand::from_uapi(raw).ok_or(EINVAL)?;
@@ -613,7 +629,7 @@ pub(crate) fn plan_compute_uapi(
         return Err(EOPNOTSUPP);
     }
     let blocks = usize::try_from(ideal_bytes / (UMA_BLOCK_BYTES as u64)).map_err(|_| ENOSPC)?;
-    let geometry = crate::resources::PoolGeometry::g18(blocks, uscs)?;
+    let geometry = crate::resources::PoolGeometry::g18(blocks, uscs, dir_lanes)?;
     let header_u32 = header as u32;
     let sma_units = u32::try_from(reserved).map_err(|_| ENOSPC)?;
     Ok(crate::resources::ComputePlan {

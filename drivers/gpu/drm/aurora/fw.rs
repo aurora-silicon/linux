@@ -4589,6 +4589,7 @@ pub(crate) struct Firmware {
     sgx_2104: AtomicU32,
     sgx_210c: AtomicU32,
     g18_sma_masks: [u64; 4],
+    g18_dir_lanes: u32,
     g18_cores_per_cluster: u32,
     sksm_compute_active: AtomicBool,
     m5_gating_held: AtomicBool,
@@ -5192,6 +5193,7 @@ impl Firmware {
         let g18_sma_masks = crate::hal400::sma_masks_from_topology(
             &topo.core_masks, topo.num_clusters_total, topo.num_cores_per_cluster,
         );
+        let g18_dir_lanes = crate::hal400::sma_dir_lanes(g18_sma_masks);
         let g18_cores_per_cluster = topo.num_cores_per_cluster;
         let (m5_pool_start, m5_pool_end, render_pool_start, render_pool_end) =
             if spec.is_m5_family() {
@@ -5250,6 +5252,7 @@ impl Firmware {
                 backlog_pool, sgx_2104: AtomicU32::new(sgx_2104_val),
                 sgx_210c: AtomicU32::new(sgx_210c_val),
                 g18_sma_masks,
+                g18_dir_lanes,
                 g18_cores_per_cluster,
                 sksm_compute_active: AtomicBool::new(false),
                 m5_gating_held: AtomicBool::new(false), shmem_ready: AtomicI32::new(0),
@@ -8462,6 +8465,8 @@ impl Firmware {
 
     #[inline]
     pub(crate) fn g18_sma_masks(&self) -> [u64; 4] { self.g18_sma_masks }
+    #[inline]
+    pub(crate) fn g18_dir_lanes(&self) -> u32 { self.g18_dir_lanes }
     #[inline]
     pub(crate) fn g18_cores_per_cluster(&self) -> u32 { self.g18_cores_per_cluster }
 
