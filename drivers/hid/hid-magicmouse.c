@@ -3308,7 +3308,12 @@ static int magicmouse_init_haptics(struct magicmouse_sc *msc, struct hid_device 
 	return 0;
 }
 
-static void magicmouse_teardown_haptics(struct magicmouse_sc *msc)
+/*
+ * Stop everything of ours that queues work on the haptics workqueue. To be
+ * called before hid_hw_stop(): unregistering the input device destroys its
+ * force feedback device, and apple_taptic_destroy() the workqueue with it.
+ */
+static void magicmouse_quiesce_haptics(struct magicmouse_sc *msc)
 {
 	if (!msc->haptics)
 		return;
@@ -3320,11 +3325,18 @@ static void magicmouse_teardown_haptics(struct magicmouse_sc *msc)
 	magicmouse_cancel_clicks(msc);
 	cancel_work_sync(&msc->haptic_deep_work);
 	cancel_work_sync(&msc->haptic_deep_release_work);
+}
+
+static void magicmouse_teardown_haptics(struct magicmouse_sc *msc)
+{
+	if (!msc->haptics)
+		return;
+
+	magicmouse_quiesce_haptics(msc);
 
 	/*
-	 * Tear the force feedback device down while msc is still valid: an
-	 * open evdev fd would otherwise run it from input_dev_release() after
-	 * devres has freed the driver state.
+	 * Unregistering the input device has destroyed its force feedback
+	 * device. This covers an input device that was never registered.
 	 */
 	if (msc->haptics->input_dev) {
 		input_ff_destroy(msc->haptics->input_dev);
@@ -3345,6 +3357,10 @@ static int magicmouse_init_haptics(struct magicmouse_sc *msc,
 				   struct hid_device *hdev)
 {
 	return 0;
+}
+
+static void magicmouse_quiesce_haptics(struct magicmouse_sc *msc)
+{
 }
 
 static void magicmouse_teardown_haptics(struct magicmouse_sc *msc)
@@ -3581,6 +3597,7 @@ err_stop_hw:
 	    is_usb_magictrackpad2(id->vendor, id->product))
 		timer_delete_sync(&msc->battery_timer);
 
+	magicmouse_quiesce_haptics(msc);
 	hid_hw_stop(hdev);
 	magicmouse_teardown_haptics(msc);
 
@@ -3596,6 +3613,7 @@ static void magicmouse_remove(struct hid_device *hdev)
 		if (is_usb_magicmouse2(hdev->vendor, hdev->product) ||
 		    is_usb_magictrackpad2(hdev->vendor, hdev->product))
 			timer_delete_sync(&msc->battery_timer);
+		magicmouse_quiesce_haptics(msc);
 	}
 
 	hid_hw_stop(hdev);
