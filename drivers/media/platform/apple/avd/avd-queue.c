@@ -1035,11 +1035,14 @@ void avd_queue_cleanup(struct avd_dev *avd)
 	if (avd_has_preparing(avd))
 		wait_event_timeout(avd->pm.idle_wait, !avd_has_preparing(avd),
 				   AVD_FRAME_TIMEOUT + msecs_to_jiffies(1000));
+	mutex_lock(&avd->queue_mutex);
+	avd_retire(avd);
 	for (i = 0; i < AVD_MAX_FRAMES; i++) {
 		avd_buf_free(avd, avd->frames[i].prog);
 		if (avd->frame_fp[i])
 			avd_buf_free(avd, avd->frame_fp[i]);
 	}
+	mutex_unlock(&avd->queue_mutex);
 }
 
 MODULE_IMPORT_NS("DMA_BUF");

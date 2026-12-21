@@ -2,6 +2,7 @@
 #include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/completion.h>
+#include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-resv.h>
 #include <linux/kthread.h>
@@ -645,6 +646,183 @@ static void avd_dst_fence_ww_contention_and_lock_order(struct kunit *test)
 	dma_buf_put(dbuf0);
 }
 
+struct avd_test_retire_worker {
+	struct avd_dev *avd;
+	struct completion done;
+	void *prog_cpu_during_retire;
+	bool timed_out;
+};
+
+static int avd_test_retire_thread(void *data)
+{
+	struct avd_test_retire_worker *w = data;
+	struct avd_dev *avd = w->avd;
+	unsigned long deadline = jiffies + msecs_to_jiffies(2000);
+	unsigned long flags;
+
+	while (!READ_ONCE(avd->stopping)) {
+		if (time_after(jiffies, deadline)) {
+			w->timed_out = true;
+			complete(&w->done);
+			return 0;
+		}
+		usleep_range(2000, 5000);
+	}
+
+	/*
+	 * Model avd_queue_submit_work() returning from avd_create_dst_fence():
+	 * acquire queue_mutex, transition PREPARING -> DONE, then run
+	 * avd_retire() while holding queue_mutex before marking the slot FREE.
+	 */
+	mutex_lock(&avd->queue_mutex);
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	avd->frames[0].state = AVD_FRAME_DONE;
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
+	avd_pm_queue_changed(avd);
+
+	msleep(50);
+	w->prog_cpu_during_retire = READ_ONCE(avd->frames[0].prog->cpu);
+
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	avd->frames[0].state = AVD_FRAME_FREE;
+	avd->inflight = 0;
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
+	avd_pm_queue_changed(avd);
+	mutex_unlock(&avd->queue_mutex);
+	complete(&w->done);
+	return 0;
+}
+
+static void avd_cleanup_serializes_retiring_frame(struct kunit *test)
+{
+	static const struct avd_backend_ops backend = { .name = "test" };
+	struct avd_dev *avd;
+	struct avd_test_retire_worker w;
+	struct task_struct *t;
+	bool returned_early;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+
+	avd->dev = kunit_device_register(test, "avd-cleanup-retire");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, avd->dev);
+	avd_pm_init(avd, &backend, NULL);
+	KUNIT_ASSERT_EQ(test, avd_queue_init(avd), 0);
+
+	avd->faulted = true;
+	avd->inflight = 1;
+	avd->frames[0].state = AVD_FRAME_PREPARING;
+	avd->frames[0].prog->cpu = (void *)0x1234;
+
+	w.avd = avd;
+	w.prog_cpu_during_retire = NULL;
+	w.timed_out = false;
+	init_completion(&w.done);
+
+	t = kthread_run(avd_test_retire_thread, &w, "avd-retire-test");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(t));
+
+	avd_queue_cleanup(avd);
+	returned_early = !completion_done(&w.done);
+
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&w.done,
+							  msecs_to_jiffies(3000)),
+			0UL);
+	KUNIT_EXPECT_FALSE(test, w.timed_out);
+	KUNIT_EXPECT_FALSE(test, returned_early);
+	KUNIT_EXPECT_PTR_EQ(test, w.prog_cpu_during_retire, (void *)0x1234);
+	KUNIT_EXPECT_NULL(test, avd->frames[0].prog->cpu);
+}
+
+static unsigned int avd_test_apple_pack_calls;
+
+static int avd_test_apple_pack_cmd(struct avd_ctx *ctx, struct avd_frame *f)
+{
+	avd_test_apple_pack_calls++;
+	return -EAGAIN;
+}
+
+static void avd_apple_submit_validates_fp(struct kunit *test)
+{
+	static const struct avd_codec_frame_ops frame_ops = {
+		.pack_cmd = avd_test_apple_pack_cmd,
+	};
+	static const struct avd_coded_fmt_desc desc = {
+		.frame_ops = &frame_ops,
+	};
+	struct avd_dev *avd;
+	struct avd_ctx *ctx;
+	struct avd_frame *f;
+	struct avd_buf *fp;
+	u32 *words;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	fp = kunit_kzalloc(test, sizeof(*fp), GFP_KERNEL);
+	words = kunit_kcalloc(test, 2, sizeof(*words), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, fp);
+	KUNIT_ASSERT_NOT_NULL(test, words);
+
+	ctx->dev = avd;
+	ctx->coded_fmt_desc = &desc;
+	f->ctx = ctx;
+	fp->cpu = words;
+	fp->size = 4;
+	f->fp = fp;
+	avd_test_apple_pack_calls = 0;
+
+	/* Undersized fp buffer must be rejected before reading selector at +4. */
+	KUNIT_ASSERT_EQ(test, avd_apple_backend.submit(avd, f), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, avd_test_apple_pack_calls, 0U);
+
+	/* NULL fp pointer must be rejected without dereferencing f->fp->cpu. */
+	f->fp = NULL;
+	KUNIT_EXPECT_EQ(test, avd_apple_backend.submit(avd, f), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, avd_test_apple_pack_calls, 0U);
+}
+
+static void avd_apple_complete_reply_skips_null_ctx(struct kunit *test)
+{
+	struct avd_dev *avd;
+	struct avd_ctx *ctx;
+	struct avd_apple_reply reply = {
+		.client = 5,
+		.frame = 0x42,
+		.status = -EIO,
+	};
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	spin_lock_init(&avd->queue_lock);
+	ctx->client_id = 5;
+
+	/* Slot 0 models a torn/retired slot with NULL ctx; slot 1 matches reply. */
+	avd->frames[0].idx = 0;
+	avd->frames[0].state = AVD_FRAME_SUBMITTED;
+	avd->frames[0].frame_num = 0x42;
+	avd->frames[0].ctx = NULL;
+
+	avd->frames[1].idx = 1;
+	KUNIT_ASSERT_EQ(test, avd_slot_reserve(&avd->frames[1], ctx, 1), 0);
+	avd->frames[1].state = AVD_FRAME_SUBMITTED;
+	avd->frames[1].frame_num = 0x42;
+
+	KUNIT_EXPECT_TRUE(test, avd_apple_complete_reply(avd, &reply));
+	KUNIT_EXPECT_EQ(test, avd->frames[0].state, AVD_FRAME_SUBMITTED);
+	KUNIT_EXPECT_EQ(test, avd->frames[1].state, AVD_FRAME_DONE);
+	KUNIT_EXPECT_EQ(test, avd->frames[1].status, -EIO);
+
+	/* Duplicate or unmatched replies must not report completion. */
+	KUNIT_EXPECT_FALSE(test, avd_apple_complete_reply(avd, &reply));
+}
+
 static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_slots_and_tags),
 	KUNIT_CASE(avd_retirement_order),
@@ -659,6 +837,9 @@ static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_preparing_state_invariants),
 	KUNIT_CASE(avd_dst_fence_multiplane_and_dedup),
 	KUNIT_CASE(avd_dst_fence_ww_contention_and_lock_order),
+	KUNIT_CASE(avd_cleanup_serializes_retiring_frame),
+	KUNIT_CASE(avd_apple_submit_validates_fp),
+	KUNIT_CASE(avd_apple_complete_reply_skips_null_ctx),
 	{}
 };
 
