@@ -410,8 +410,13 @@ static void pf_idle_blockers_test(struct kunit *test)
 			KUNIT_EXPECT_EQ_MSG(test, readl(f->fabric), PF_DEFAULT, "blocker %u", b);
 			KUNIT_EXPECT_EQ_MSG(test, misc->fabric_now, 7U, "blocker %u", b);
 		}
-		KUNIT_EXPECT_TRUE_MSG(test, delayed_work_pending(&misc->idle_work),
-				      "blocker %u", b);
+		if (b == PF_PMP || b == PF_NO_VOTERS) {
+			KUNIT_EXPECT_FALSE_MSG(test, delayed_work_pending(&misc->idle_work),
+					       "blocker %u", b);
+		} else {
+			KUNIT_EXPECT_TRUE_MSG(test, delayed_work_pending(&misc->idle_work),
+					      "blocker %u", b);
+		}
 		KUNIT_EXPECT_FALSE_MSG(test, delayed_work_pending(&misc->idle_work_prompt),
 				       "blocker %u", b);
 		cancel_delayed_work_sync(&misc->idle_work);
@@ -2276,6 +2281,70 @@ static void pf_apply_targets_unknown_fabric_order_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, misc->fabric_now, 2U);
 }
 
+/*
+ * Permanent probe-time disables (pmp_owned, or !voters_ok once all rails are
+ * confirmed active) must not run perpetual idle polling loops on either
+ * tiered or non-tiered SoCs, including across resume (complete). If a rail
+ * raise fails under !voters_ok, polling must still retry until confirmed.
+ */
+static void pf_permanent_disabled_no_noop_poll_test(struct kunit *test)
+{
+	struct pf_test *f = test->priv;
+	struct apple_pmgr_misc *misc = &f->misc;
+
+	/* 1. Tiered mode with PMP ownership and a DT DCS floor: zero polling. */
+	pf_setup_t8103(test, f, true);
+	misc->pmp_owned = true;
+	misc->idle_dcs_pstate = 3;
+	apple_pmgr_idle_eval(misc);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work_prompt));
+	apple_pmgr_misc_complete(misc->dev);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work_prompt));
+
+	/* 2. Tiered mode with missing voters: stops once rails are confirmed active. */
+	misc->pmp_owned = false;
+	misc->voters_ok = false;
+	WRITE_ONCE(idle_fabric_pstate, 1);
+	apple_pmgr_idle_eval(misc);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work_prompt));
+	apple_pmgr_misc_complete(misc->dev);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work_prompt));
+
+	/* Unconfirmed rail under !voters_ok must still retry until active. */
+	misc->fabric_now = U32_MAX;
+	pf_step_inject_busy = true;
+	writel(0x00000411, f->fabric);
+	apple_pmgr_idle_eval(misc);
+	pf_step_inject_busy = false;
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, U32_MAX);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&misc->idle_work));
+	cancel_delayed_work_sync(&misc->idle_work);
+
+	/* Once the retry succeeds, polling stops cleanly. */
+	writel(0x00000411, f->fabric);
+	apple_pmgr_idle_eval(misc);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, 4U);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work_prompt));
+
+	/* 3. Non-tiered mode with PMP ownership + DT DCS floor: zero polling. */
+	misc->tiered_scaling = false;
+	misc->pmp_owned = true;
+	misc->voters_ok = true;
+	WRITE_ONCE(idle_fabric_pstate, 0);
+	misc->idle_dcs_pstate = 3;
+	apple_pmgr_idle_eval(misc);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work_prompt));
+	apple_pmgr_misc_complete(misc->dev);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work_prompt));
+}
+
 static struct kunit_case apple_pmgr_fabric_test_cases[] = {
 	KUNIT_CASE(pf_suspend_resume_test),
 	KUNIT_CASE(pf_suspend_absent_control_test),
@@ -2312,6 +2381,7 @@ static struct kunit_case apple_pmgr_fabric_test_cases[] = {
 	KUNIT_CASE(pf_dt_voters_duplicate_test),
 	KUNIT_CASE(pf_dt_pmp_unbound_test),
 	KUNIT_CASE(pf_gpu_sleep_dpm_order_test),
+	KUNIT_CASE(pf_permanent_disabled_no_noop_poll_test),
 	{}
 };
 
