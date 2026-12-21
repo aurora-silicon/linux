@@ -187,7 +187,8 @@ static void sep_ta_report(void *ctx, struct apple_ta_device *ta, u8 id,
 	}
 	if (id == TA_BIO_REPORT_FINGER) {
 		spin_lock_irqsave(&sep_ta_bio.lock, flags);
-		if (sep_ta_bio.armed || sep_ta_bio.touch == TA_WAIT_UP) {
+		if ((sep_ta_bio.armed && !sep_ta_bio.img_ready) ||
+		    sep_ta_bio.touch == TA_WAIT_UP) {
 			sep_ta_bio.touch = ta_touch_event(sep_ta_bio.touch, id, len);
 			if (sep_ta_bio.touch == TA_UP)
 				wake_up_all(&sep_ta_bio.wq);

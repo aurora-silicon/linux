@@ -85,11 +85,99 @@ static void ta_other_reports_change_nothing(struct kunit *test)
 	}
 }
 
+static void ta_report_finger(struct apple_ta_device *ta)
+{
+	static const u8 finger[9];
+
+	sep_ta_report(NULL, ta, TA_BIO_REPORT_FINGER, finger, sizeof(finger),
+		      ktime_get());
+}
+
 static void ta_report_image(struct apple_ta_device *ta, const u8 *img,
 			    ktime_t first)
 {
 	sep_ta_report(NULL, ta, TA_BIO_REPORT_IMAGE, img, TA_BIO_IMAGE_BODY_LEN,
 		      first);
+}
+
+/*
+ * A touch that starts after the image is ready (before take_image clears
+ * armed) must not poison a finished lift, while closing lift edges arriving
+ * while img_ready is still set must continue to reach TA_UP.
+ */
+static void ta_report_ignores_new_touch_after_finished_capture(struct kunit *test)
+{
+	struct apple_ta_device *old_ta;
+	u8 dummy_ta = 0;
+	struct apple_ta_device *fake_ta = (struct apple_ta_device *)&dummy_ta;
+	u8 *img_in, *img_buf, *img_out, *old_buf;
+	unsigned long flags;
+
+	img_in = kunit_kzalloc(test, TA_BIO_IMAGE_BODY_LEN, GFP_KERNEL);
+	img_buf = kunit_kzalloc(test, TA_BIO_IMAGE_BODY_LEN, GFP_KERNEL);
+	img_out = kunit_kzalloc(test, TA_BIO_IMAGE_BODY_LEN, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, img_in);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, img_buf);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, img_out);
+
+	old_ta = READ_ONCE(sep_ta.ta);
+	WRITE_ONCE(sep_ta.ta, fake_ta);
+	spin_lock_irqsave(&sep_ta_bio.lock, flags);
+	old_buf = sep_ta_bio.img_buf;
+	sep_ta_bio.img_buf = img_buf;
+	sep_ta_bio_clear_locked();
+	sep_ta_bio.detached = false;
+	sep_ta_bio.armed = true;
+	spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
+
+	/* Quick lift before image, then a second touch before take_image(). */
+	ta_report_finger(fake_ta);
+	ta_report_finger(fake_ta);
+	ta_report_image(fake_ta, img_in, ktime_get());
+	KUNIT_EXPECT_TRUE(test, sep_ta_bio_has_image());
+	KUNIT_EXPECT_TRUE(test, sep_ta_lift_done());
+	ta_report_finger(fake_ta);
+	KUNIT_EXPECT_FALSE(test, sep_ta_bio_lift_failed());
+	KUNIT_EXPECT_TRUE(test, sep_ta_lift_done());
+
+	/* Normal placement: closing lift while img_ready is set still completes,
+	 * and a further finger report afterwards does not poison TA_UP.
+	 */
+	spin_lock_irqsave(&sep_ta_bio.lock, flags);
+	sep_ta_bio_clear_locked();
+	sep_ta_bio.armed = true;
+	spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
+
+	ta_report_finger(fake_ta);
+	ta_report_image(fake_ta, img_in, ktime_get());
+	KUNIT_EXPECT_TRUE(test, sep_ta_bio_has_image());
+	KUNIT_EXPECT_FALSE(test, sep_ta_lift_done());
+	ta_report_finger(fake_ta);
+	KUNIT_EXPECT_TRUE(test, sep_ta_lift_done());
+	ta_report_finger(fake_ta);
+	KUNIT_EXPECT_FALSE(test, sep_ta_bio_lift_failed());
+	KUNIT_EXPECT_TRUE(test, sep_ta_lift_done());
+
+	/* Resting finger: lift arrives after take_image() cleared armed/img_ready. */
+	spin_lock_irqsave(&sep_ta_bio.lock, flags);
+	sep_ta_bio_clear_locked();
+	sep_ta_bio.armed = true;
+	spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
+
+	ta_report_image(fake_ta, img_in, ktime_get());
+	KUNIT_EXPECT_EQ(test, sep_ta_bio_take_image(img_out, TA_BIO_IMAGE_BODY_LEN),
+			(ssize_t)TA_BIO_IMAGE_BODY_LEN);
+	KUNIT_EXPECT_FALSE(test, sep_ta_lift_done());
+	ta_report_finger(fake_ta);
+	KUNIT_EXPECT_TRUE(test, sep_ta_lift_done());
+	ta_report_finger(fake_ta);
+	KUNIT_EXPECT_FALSE(test, sep_ta_bio_lift_failed());
+
+	spin_lock_irqsave(&sep_ta_bio.lock, flags);
+	sep_ta_bio_clear_locked();
+	sep_ta_bio.img_buf = old_buf;
+	spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
+	WRITE_ONCE(sep_ta.ta, old_ta);
 }
 
 /*
@@ -146,6 +234,7 @@ static struct kunit_case ta_touch_cases[] = {
 	KUNIT_CASE(ta_resting_finger_still_needs_its_lift),
 	KUNIT_CASE(ta_extra_reports_fail_the_capture),
 	KUNIT_CASE(ta_other_reports_change_nothing),
+	KUNIT_CASE(ta_report_ignores_new_touch_after_finished_capture),
 	KUNIT_CASE(ta_report_drops_an_image_that_began_before_the_arm),
 	{}
 };
