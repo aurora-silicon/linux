@@ -169,6 +169,11 @@ enum apple_clpc_rail {
  *	the first. A cluster in the upper half asks on its first busy sample.
  * @map: state of each rail for a busy cluster below 25, 50, 75 and 100
  *	percent of its maximum frequency
+ * @e_cluster_max_capacity: opt-in upper bound on DT capacity-dmips-mhz for
+ *	true efficiency clusters on this SoC to use the gentler low-capacity
+ *	DCS/fabric table and keep the full @sustain streak; 0 disables the
+ *	low-capacity table (leaving M-core and symmetric clusters on @map and
+ *	apple,cpu-busy-floor)
  * @gpu_demand: streaming GPU work requests @gpu
  * @gpu: state of each rail for streaming GPU work
  * @gpu_max: optional per-rail ceiling for DT GPU busy-share ladders when
@@ -220,6 +225,7 @@ struct apple_clpc_hw {
 	unsigned int rail[APPLE_CLPC_RAILS];
 	unsigned int sustain;
 	u8 map[APPLE_CLPC_RAILS][APPLE_CLPC_LEVELS];
+	u32 e_cluster_max_capacity;
 	bool gpu_demand;
 	u8 gpu[APPLE_CLPC_RAILS];
 	u8 gpu_max[APPLE_CLPC_RAILS];
@@ -1207,6 +1213,14 @@ static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
 				    struct apple_clpc_cluster *cl,
 				    unsigned int busy, unsigned int level)
 {
+	static const u8 low_cap_map[APPLE_CLPC_RAILS][APPLE_CLPC_LEVELS] = {
+		[APPLE_CLPC_DCS] = { 1, 2, 3, 3 },
+		[APPLE_CLPC_SOC] = { 0, 0, 1, 1 },
+	};
+	bool low_cap = clpc->hw->e_cluster_max_capacity &&
+		       cl->capacity_dmips && clpc->max_capacity_dmips &&
+		       cl->capacity_dmips < clpc->max_capacity_dmips &&
+		       cl->capacity_dmips <= clpc->hw->e_cluster_max_capacity;
 	unsigned int q, rail, sustain = clpc->hw->sustain;
 
 	cl->busy = busy;
@@ -1214,20 +1228,31 @@ static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
 	q = min_t(unsigned int, level / (100 / APPLE_CLPC_LEVELS),
 		  APPLE_CLPC_LEVELS - 1);
 	/*
-	 * cpufreq takes a cluster to the upper half of its range for a burst,
+	 * cpufreq takes a P-cluster to the upper half of its range for a burst,
 	 * not for background wakeups: such a cluster asks on its first busy
-	 * sample. Lower clocks, and the low-power profile, keep the streak.
+	 * sample. Lower clocks, low-capacity E-clusters, and the low-power
+	 * profile keep the sustain streak.
 	 */
-	if (q >= APPLE_CLPC_LEVELS / 2 && !READ_ONCE(clpc->low_power))
-		sustain = min(sustain, 1U);
+	if (q >= APPLE_CLPC_LEVELS / 2 && !READ_ONCE(clpc->low_power)) {
+		if (!low_cap)
+			sustain = min(sustain, 1U);
+	}
 	if (busy < APPLE_CLPC_BUSY_PCT)
 		cl->streak = 0;
 	else if (cl->streak < clpc->hw->sustain)
 		cl->streak++;
-	for (rail = 0; rail < APPLE_CLPC_RAILS; rail++)
-		cl->request[rail] = busy >= APPLE_CLPC_BUSY_PCT &&
-				    cl->streak >= sustain ?
-				    apple_clpc_cpu_state(clpc, rail, q) : 0;
+	for (rail = 0; rail < APPLE_CLPC_RAILS; rail++) {
+		unsigned int state;
+
+		if (busy < APPLE_CLPC_BUSY_PCT || cl->streak < sustain) {
+			cl->request[rail] = 0;
+			continue;
+		}
+		state = low_cap ? min_t(unsigned int, low_cap_map[rail][q],
+					clpc->hw->map[rail][q]) :
+				  apple_clpc_cpu_state(clpc, rail, q);
+		cl->request[rail] = state;
+	}
 }
 
 static void apple_clpc_sample_cluster(struct apple_clpc *clpc,
@@ -4752,6 +4777,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t8132 = {
 		[APPLE_CLPC_DCS] = { 1, 2, 4, 5 },
 		[APPLE_CLPC_SOC] = { 0, 0, 1, 3 },
 	},
+	.e_cluster_max_capacity = 760,
 	.sustain = 3,
 	.gpu_demand = false,
 	.gpu_input = true,
@@ -4806,6 +4832,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t8140 = {
 		[APPLE_CLPC_DCS] = { 1, 2, 3, 4 },
 		[APPLE_CLPC_SOC] = { 0, 0, 0, 0 },
 	},
+	.e_cluster_max_capacity = 720,
 	.sustain = 3,
 	.gpu_demand = true,
 	.gpu = { [APPLE_CLPC_DCS] = 4, [APPLE_CLPC_SOC] = 3 },
@@ -4846,6 +4873,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t6040 = {
 		[APPLE_CLPC_DCS] = { 1, 2, 5, 5 },
 		[APPLE_CLPC_SOC] = { 0, 1, 2, 2 },
 	},
+	.e_cluster_max_capacity = 700,
 	.sustain = 3,
 	.gpu_demand = false,
 	.gpu_input = true,
@@ -4898,6 +4926,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t6041 = {
 		[APPLE_CLPC_DCS] = { 1, 2, 4, 5 },
 		[APPLE_CLPC_SOC] = { 0, 1, 2, 3 },
 	},
+	.e_cluster_max_capacity = 700,
 	.sustain = 3,
 	.gpu_demand = false,
 	.gpu_input = true,
@@ -4931,6 +4960,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t8142 = {
 		[APPLE_CLPC_DCS] = { 1, 3, 6, 7 },
 		[APPLE_CLPC_SOC] = { 0, 1, 3, 4 },
 	},
+	.e_cluster_max_capacity = 700,
 	.sustain = 3,
 	.gpu_input = true,
 	.idle_on_time = true,
