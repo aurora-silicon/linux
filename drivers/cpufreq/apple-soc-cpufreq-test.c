@@ -1504,6 +1504,124 @@ static void cft_test_fast_die_init_invalid(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cft_qos_max(ctx), FREQ_QOS_MAX_DEFAULT_VALUE);
 }
 
+struct cft_wq_blocker {
+	struct work_struct work;
+	struct completion started;
+	struct completion release;
+};
+
+static void cft_wq_blocker_fn(struct work_struct *work)
+{
+	struct cft_wq_blocker *b = container_of(work, struct cft_wq_blocker, work);
+
+	complete(&b->started);
+	wait_for_completion(&b->release);
+}
+
+/*
+ * Suspend must cancel the non-deferrable fast-die hrtimer and keep it from
+ * re-arming during s2idle/deep sleep, reset fd->limit if a pending QoS update
+ * was cancelled so resume resyncs fd->req, roll back if suspend fails, and
+ * resume polling cleanly once the policy wakes or comes back online.
+ */
+static void cft_test_fast_die_suspend_resume(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_fast_die_setup(test, &soc_t8140_info);
+	struct device_node *np = cft_cluster_node(test, NULL, 0);
+	struct workqueue_struct *wq;
+	struct cft_wq_blocker blocker;
+	struct apple_fast_die *fd;
+
+	ctx->policy->suspend_freq = 0;
+	KUNIT_ASSERT_EQ(test, apple_fast_die_init(ctx->policy, np), 0);
+	fd = ctx->priv->fast_die;
+	KUNIT_ASSERT_NOT_NULL(test, fd);
+
+	spin_lock_bh(&fd->lock);
+	KUNIT_EXPECT_TRUE(test, fd->polling);
+	KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(&fd->poll));
+	spin_unlock_bh(&fd->lock);
+
+	/* Successful suspend cancels the timer and blocks re-arming. */
+	KUNIT_ASSERT_EQ(test, apple_soc_cpufreq_suspend(ctx->policy), 0);
+	spin_lock_bh(&fd->lock);
+	KUNIT_EXPECT_FALSE(test, fd->polling);
+	KUNIT_EXPECT_FALSE(test, hrtimer_is_queued(&fd->poll));
+	apple_fast_die_arm(fd);
+	KUNIT_EXPECT_FALSE(test, fd->polling);
+	KUNIT_EXPECT_FALSE(test, hrtimer_is_queued(&fd->poll));
+	spin_unlock_bh(&fd->lock);
+
+	/* Resume re-arms fast-die polling while limit < max. */
+	KUNIT_ASSERT_EQ(test, apple_soc_cpufreq_resume(ctx->policy), 0);
+	spin_lock_bh(&fd->lock);
+	KUNIT_EXPECT_TRUE(test, fd->polling);
+	KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(&fd->poll));
+	spin_unlock_bh(&fd->lock);
+
+	/*
+	 * Cancelling a pending fd->work during suspend must reset fd->limit
+	 * to 0 so resume re-arms polling (even with per_cpu && old limit == max)
+	 * and the next sample resyncs fd->req.
+	 */
+	wq = alloc_ordered_workqueue("cft-fast-die-suspend", 0);
+	KUNIT_ASSERT_NOT_NULL(test, wq);
+	init_completion(&blocker.started);
+	init_completion(&blocker.release);
+	INIT_WORK(&blocker.work, cft_wq_blocker_fn);
+	queue_work(wq, &blocker.work);
+	wait_for_completion(&blocker.started);
+
+	KUNIT_ASSERT_GE(test, freq_qos_update_request(&fd->req, 1200000), 0);
+	KUNIT_EXPECT_EQ(test, cft_qos_max(ctx), 1200000);
+	spin_lock_bh(&fd->lock);
+	fd->per_cpu = true;
+	WRITE_ONCE(fd->limit, fd->max);
+	KUNIT_ASSERT_TRUE(test, queue_work(wq, &fd->work));
+	spin_unlock_bh(&fd->lock);
+
+	KUNIT_ASSERT_EQ(test, apple_soc_cpufreq_suspend(ctx->policy), 0);
+	complete(&blocker.release);
+	destroy_workqueue(wq);
+
+	spin_lock_bh(&fd->lock);
+	KUNIT_EXPECT_EQ(test, fd->limit, 0U);
+	spin_unlock_bh(&fd->lock);
+	KUNIT_EXPECT_EQ(test, cft_qos_max(ctx), 1200000);
+
+	KUNIT_ASSERT_EQ(test, apple_soc_cpufreq_resume(ctx->policy), 0);
+	spin_lock_bh(&fd->lock);
+	KUNIT_EXPECT_TRUE(test, fd->polling);
+	KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(&fd->poll));
+	apple_fast_die_sample(fd);
+	spin_unlock_bh(&fd->lock);
+	flush_work(&fd->work);
+	spin_lock_bh(&fd->lock);
+	KUNIT_EXPECT_EQ(test, fd->limit, fd->fallback);
+	spin_unlock_bh(&fd->lock);
+	KUNIT_EXPECT_EQ(test, cft_qos_max(ctx), fd->fallback);
+
+	/* Online clears suspended if a cluster was offline across cpufreq_resume(). */
+	KUNIT_ASSERT_EQ(test, apple_soc_cpufreq_suspend(ctx->policy), 0);
+	KUNIT_ASSERT_EQ(test, apple_soc_cpufreq_online(ctx->policy), 0);
+	spin_lock_bh(&fd->lock);
+	KUNIT_EXPECT_FALSE(test, fd->suspended);
+	KUNIT_EXPECT_TRUE(test, fd->polling);
+	KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(&fd->poll));
+	spin_unlock_bh(&fd->lock);
+
+	/* Failed suspend must restore fast-die polling instead of leaving it paused. */
+	cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 4);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_suspend(ctx->policy), -EIO);
+	spin_lock_bh(&fd->lock);
+	KUNIT_EXPECT_TRUE(test, fd->polling);
+	KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(&fd->poll));
+	spin_unlock_bh(&fd->lock);
+
+	apple_fast_die_exit(ctx->priv);
+	KUNIT_EXPECT_NULL(test, ctx->priv->fast_die);
+}
+
 /*
  * A deferred pending request and a lifted thermal cap must both respect a
  * newer policy->max, and losing fast-switch ownership must drop any pending
@@ -3151,6 +3269,7 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_fast_die_init_required),
 	KUNIT_CASE(cft_test_fast_die_init_described),
 	KUNIT_CASE(cft_test_fast_die_init_invalid),
+	KUNIT_CASE(cft_test_fast_die_suspend_resume),
 	KUNIT_CASE(cft_test_exit_opp_cpus),
 	{}
 };
