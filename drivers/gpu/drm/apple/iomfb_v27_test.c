@@ -2866,6 +2866,72 @@ static void v27_prc_restart_and_dpms_guard_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_v27_prc_poweron_update(dcp, &prop_id, &val));
 }
 
+/*
+ * A firmware 27 pipe only advertises a cursor plane when an 8-bit XRGB/XBGR
+ * primary cannot have its X byte blended as alpha by the second surface:
+ * either the primary offers alpha-only formats or the DCP sends the verified
+ * opaque-X property.
+ */
+static void v27_cursor_plane_opaque_x_test(struct kunit *test)
+{
+	DECLARE_BITMAP(surfaces, DCP_MAX_PLANES);
+	struct apple_dcp *dcp;
+	struct device *dev;
+
+	dev = drm_kunit_helper_alloc_device(test);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	bitmap_zero(surfaces, DCP_MAX_PLANES);
+	set_bit(0, surfaces);
+	set_bit(1, surfaces);
+
+	/* Verified 27.2 panel with alpha-only match data (T8142/T6041): allowed. */
+	dcp = v27_opaque_x_dcp(test, "27.2.0", DCP_IOMFB_METHODS_DEFAULT);
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
+	KUNIT_EXPECT_TRUE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 1));
+
+	/* Verified 27.2 panel offering XRGB with opaque-X (T6050): allowed. */
+	dcp->xrgb_alpha_only = false;
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
+	KUNIT_EXPECT_TRUE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 1));
+
+	/* Unverified 27.0 panel with alpha-only primary: allowed (no XRGB offered). */
+	dcp = v27_opaque_x_dcp(test, "27.0.0", DCP_IOMFB_METHODS_DEFAULT);
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
+	KUNIT_EXPECT_TRUE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 1));
+
+	/* Unverified 27.0 panel offering XRGB (T6050 on unverified build): withheld. */
+	dcp->xrgb_alpha_only = false;
+	KUNIT_EXPECT_FALSE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 1));
+
+	/* 27.2 panel offering XRGB without opaque-X (T8132/T6030): withheld. */
+	dcp = v27_opaque_x_dcp(test, "27.2.0", DCP_IOMFB_METHODS_DEFAULT);
+	dcp->xrgb_alpha_only = false;
+	dcp->xrgb_x_alpha = false;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
+	KUNIT_EXPECT_FALSE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 1));
+
+	/* 27.2 external pipe offering XRGB without opaque-X (J604/J815 ext): withheld. */
+	dcp->panel_identity = NULL;
+	KUNIT_EXPECT_FALSE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 1));
+
+	/* 27.2 external pipe with alpha-only primary (T6041 ext): allowed. */
+	dcp->xrgb_alpha_only = true;
+	KUNIT_EXPECT_TRUE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 1));
+
+	/* Existing DT layout and indicator ordering guards still hold. */
+	dcp = v27_opaque_x_dcp(test, "27.2.0", DCP_IOMFB_METHODS_DEFAULT);
+	dcp->iomfb_surfaces_synth = true;
+	KUNIT_EXPECT_FALSE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 1));
+	dcp->iomfb_surfaces_synth = false;
+	dcp->camera_ind.has_surf = true;
+	dcp->camera_ind.surf = 1;
+	KUNIT_EXPECT_FALSE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 1));
+	dcp->camera_ind.surf = 2;
+	KUNIT_EXPECT_TRUE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 1));
+	clear_bit(1, surfaces);
+	KUNIT_EXPECT_FALSE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 0));
+}
+
 static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_complete_table_admits_test),
 	KUNIT_CASE(v27_unusable_table_refuses_test),
@@ -2911,6 +2977,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_idle_cache_disable_prc_gating_test),
 	KUNIT_CASE(v27_prc_cal_parse_test),
 	KUNIT_CASE(v27_prc_restart_and_dpms_guard_test),
+	KUNIT_CASE(v27_cursor_plane_opaque_x_test),
 	{}
 };
 
