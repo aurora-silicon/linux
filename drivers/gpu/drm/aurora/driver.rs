@@ -473,26 +473,46 @@ impl platform::Driver for AuroraPlatformDriver {
             if unsafe { bindings::pm_hibernate_resume_pending() } {
                 return Err(EPROBE_DEFER);
             }
+            let dev = pdev.as_ref();
+            let raw_dev = dev.as_raw();
+            #[inline(never)]
+            fn select_t8142_spec(dev: &kernel::device::Device) -> Result<&'static chip::ChipSpec> {
+                let opp_count = dev
+                    .of_node()
+                    .and_then(|n| n.parse_phandle(c"operating-points-v2", 0))
+                    .map(|tbl| tbl.children().count());
+                opp_count
+                    .and_then(chip::select_t8142_for_opp_count)
+                    .ok_or_else(|| {
+                        dev_err!(
+                            dev,
+                            "Aurora GPU: no T8142 configuration matches operating-points-v2 table ({:?} entries)\n",
+                            opp_count,
+                        );
+                        ENODEV
+                    })
+            }
             let spec = if chip_id == 0x8142 {
-                chip::select_t8142(crate::shim::of_machine_is_compatible(c"apple,j704"))
+                select_t8142_spec(dev)?
             } else {
                 base_spec
             };
-            let dev = pdev.as_ref();
-            let raw_dev = dev.as_raw();
             #[inline(never)]
             fn select_and_validate_fw(
                 dev: &kernel::device::Device,
                 raw_dev: *mut bindings::device,
                 mut spec: &'static chip::ChipSpec,
-            ) -> Result<&'static chip::ChipSpec> {
-                if let Some(fw_ver) = crate::abi::read_os_fw_version(raw_dev) {
-                    spec = chip::select_sksm_for_fw(spec, fw_ver);
-                    let prof = crate::abi::select_profile(spec, raw_dev);
+            ) -> Result<(&'static chip::ChipSpec, &'static crate::abi::AbiProfile)> {
+                let version = crate::fw_compat::read_os_fw_version(dev);
+                if let Some(ver) = version {
+                    spec = chip::select_sksm_for_fw(spec, ver);
+                }
+                let prof = crate::abi::select_profile(spec, version);
+                if let Some(fw_ver) = version {
                     if crate::abi::firmware_predates_profile(spec, prof, fw_ver) {
-                        dev_err!(
+                        dev_info!(
                             dev,
-                            "Aurora GPU: {} runs only {}.{}.{} (26B123) GPU firmware, but macOS {}.{}.{} firmware is booted; not starting the GPU\n",
+                            "Aurora GPU: {} needs firmware >= {}.{}.{}, booted {}.{}.{}\n",
                             spec.name,
                             prof.major,
                             prof.minor,
@@ -505,9 +525,9 @@ impl platform::Driver for AuroraPlatformDriver {
                     }
                 }
                 crate::abi::validate_device_handoff(spec, raw_dev)?;
-                Ok(spec)
+                Ok((spec, prof))
             }
-            let spec = select_and_validate_fw(dev, raw_dev, spec)?;
+            let (spec, profile) = select_and_validate_fw(dev, raw_dev, spec)?;
             // SAFETY: `pdev` embeds `struct device` at `bindings::platform_device::dev`.
             let raw_pdev =
                 unsafe { kernel::container_of!(raw_dev, bindings::platform_device, dev) };
@@ -763,14 +783,10 @@ impl platform::Driver for AuroraPlatformDriver {
             /* Stage 4: RTKit firmware boot. The firmware reads the ledger's pressure for the kills it
              * holds (`fw::sksm_kill_now`). */
             dev_dbg!(dev, "Aurora GPU probe [4/5]: starting RTKit firmware\n");
-            let mut limits = crate::gem::Ledger::new(topo.memory_limit, topo.client_memory_limit);
-            if spec.private_heap() {
-                limits = limits.with_private_heap(topo.total_system_ram);
-            }
-            let ledger = Arc::new(limits, GFP_KERNEL)?;
+            let ledger = Arc::new(topo.memory_ledger(spec), GFP_KERNEL)?;
             let fw = Firmware::boot(
                 raw_dev,
-                raw_pdev,
+                profile,
                 spec,
                 &topo,
                 &opp,

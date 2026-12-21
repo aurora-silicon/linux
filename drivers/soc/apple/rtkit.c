@@ -1792,6 +1792,7 @@ static void apple_rtkit_set_rx_locked(struct apple_rtkit *rtk,
 	if (!rx) {
 		mbox->rx_deferred_valid = false;
 		mbox->rx_flooded = false;
+		mbox->rx_flood_streak = 0;
 	}
 	raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, hw_flags);
 }

@@ -9,7 +9,7 @@ use kernel::drm::gem::{self, shmem, BaseObject, IntoGEMObject};
 use kernel::mm::{Mm, RssCounter};
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
-use kernel::sync::Arc;
+use kernel::sync::{new_mutex, Arc, Mutex};
 use kernel::uapi;
 
 use crate::chip::PAGE_SIZE;
@@ -623,6 +623,12 @@ pub(crate) struct AuroraGemData {
     reservation: MemReservation,
     /// Whether PRIME may export the object (`export`).
     exportable: bool,
+    /// Lazy O(log n) scatterlist seek index for repeated offset VM_BINDs (linux#5438).
+    #[pin]
+    sg_seek: Mutex<shim::SgSeekCache>,
+    /// Bumped before every release or purge of the shmem SG table, so `sg_seek` never reuses an
+    /// index over a freed table whose address and entry count a rebuild happened to reuse.
+    sg_backing_gen: AtomicU64,
 }
 
 // SAFETY: Interior state is immutable, atomic, or owned RAII (`MemReservation`/`UserptrPin`).
@@ -659,6 +665,8 @@ impl gem::DriverObject for AuroraGemData {
             size_bytes: size,
             reservation: args.reservation,
             exportable: args.exportable,
+            sg_seek <- new_mutex!(shim::SgSeekCache::new()),
+            sg_backing_gen: AtomicU64::new(0),
         })
     }
 
@@ -807,6 +815,7 @@ pub(crate) unsafe fn purge_advised(
         return Err(PurgeOutcome::Busy);
     }
     displace();
+    bo.sg_backing_gen.fetch_add(1, Ordering::Release);
     // SAFETY: Reservation lock is held, all GPU aliases were invalidated by `displace`,
     // and the owning VM lock excludes new bindings or restores.
     let res = unsafe { bo.purge_locked() };
@@ -856,6 +865,8 @@ pub(crate) unsafe fn release_idle(bo: &AuroraBo) -> u64 {
         return 0;
     }
     let bytes = bo.reservation.resident.load(Ordering::Relaxed);
+    /* Before the table can be freed: a bind that leases the rebuilt table sees the new value. */
+    bo.sg_backing_gen.fetch_add(1, Ordering::Release);
     // SAFETY: The VM holds off device access as required above, and we hold the reservation.
     let released = bytes != 0 && unsafe { bo.release_idle_pages_locked() }.is_ok();
     // SAFETY: Acquired above.
@@ -1046,7 +1057,7 @@ pub(crate) fn bo_pages<'a>(
 
     if let Some(ref up) = bo.userptr {
         /* Pinned and mapped for the life of the BO. */
-        let cursor = shim::sg_cursor(up.sgt, start_page, count)?;
+        let cursor = bo.sg_seek.lock().cursor(up.sgt, 0, start_page, count)?;
         return Ok(BoPages {
             cursor,
             count,
@@ -1067,7 +1078,9 @@ pub(crate) fn bo_pages<'a>(
     let raw = core::ptr::from_ref::<kernel::scatterlist::SGTable>(&sgt)
         .cast_mut()
         .cast::<bindings::sg_table>();
-    let cursor = shim::sg_cursor(raw, start_page, count)?;
+    /* Read under the lease, which excludes release: a later release bumps it first. */
+    let backing_gen = bo.sg_backing_gen.load(Ordering::Acquire);
+    let cursor = bo.sg_seek.lock().cursor(raw, backing_gen, start_page, count)?;
     Ok(BoPages {
         cursor,
         count,

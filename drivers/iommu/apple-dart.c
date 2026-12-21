@@ -947,13 +947,6 @@ struct apple_dart_domain {
 	 * (apple_dart_retire_check()).
 	 */
 	bool retire_failed;
-	/*
-	 * The table is exactly as wide as the walk of a locked three-level
-	 * stream on a wider DART. The hardware does not translate the IOVA
-	 * bits above @mask, so the DMA window and the boot loader's reserved
-	 * regions may differ in them (apple_dart_iova_to_dva()).
-	 */
-	bool high_bits_ignored;
 	u64 mask;
 	dma_addr_t dma_offset;
 	struct mutex init_lock;
@@ -1004,7 +997,7 @@ static const struct iommu_ops apple_dart_iommu_ops;
 static bool apple_dart_fault_pending(struct apple_dart *dart);
 static bool apple_dart_is_locked(struct apple_dart *dart);
 
-/* The machine's first compatible string, for log lines that name the board. */
+/* The first root compatible identifies the board, before any SoC fallbacks. */
 static const char *apple_dart_board(void)
 {
 	struct device_node *root = of_find_node_by_path("/");
@@ -3680,16 +3673,8 @@ static int apple_dart_iova_to_dva(const struct apple_dart_domain *dart_domain,
 
 	if (check_add_overflow(iova, (u64)dart_domain->dma_offset, &addr))
 		return -ERANGE;
-	/*
-	 * A table narrower than the hardware walk must not alias an IOVA from
-	 * outside the DMA window. Where the walk itself stops at the table
-	 * width the window is only an alias of the table, and the boot loader
-	 * describes its reserved regions by the low bits alone (the T602x
-	 * display DARTs: window at 1 TiB, regions below 64 GiB).
-	 */
-	if (!dart_domain->high_bits_ignored &&
-	    (dart_domain->domain.type == IOMMU_DOMAIN_DMA ||
-	     dart_domain->domain.type == IOMMU_DOMAIN_DMA_FQ)) {
+	if (dart_domain->domain.type == IOMMU_DOMAIN_DMA ||
+	    dart_domain->domain.type == IOMMU_DOMAIN_DMA_FQ) {
 		/*
 		 * Validate only upper bits that the DART hardware translates
 		 * (within dart->ias) yet a narrowed page table omits. Bits
@@ -3703,9 +3688,11 @@ static int apple_dart_iova_to_dva(const struct apple_dart_domain *dart_domain,
 		window = ((u64)dart_domain->domain.geometry.aperture_start +
 			  (u64)dart_domain->dma_offset) & check_mask;
 		/*
-		 * DCP firmware can supply table-relative IOVAs even when
-		 * the DMA allocator uses a high window. With no DMA offset,
-		 * those addresses fit the table without dropping any bits.
+		 * Firmware and boot-loader reserved regions can supply
+		 * table-relative IOVAs even when the DMA allocator uses a high
+		 * window (such as J700 DCP and T602x display DARTs). With no
+		 * DMA offset, those addresses fit the table without dropping
+		 * any bits.
 		 */
 		if ((addr & check_mask) != window &&
 		    (dart_domain->dma_offset || addr > dart_domain->mask))
@@ -4227,7 +4214,6 @@ static int __apple_dart_finalize_domain(struct apple_dart_domain *dart_domain,
 	dma_addr_t dma_min = cfg->dma_min;
 	dma_addr_t dma_max = cfg->dma_max;
 	u64 translated_max;
-	bool high_bits_ignored = false;
 	u32 ias;
 	int ret = 0;
 	int i, j;
@@ -4347,7 +4333,6 @@ static int __apple_dart_finalize_domain(struct apple_dart_domain *dart_domain,
 			} else if (ias > 36) {
 				dev_dbg(dart->dev, "Limited to ias=36 due to lock\n");
 				pgtbl_cfg.ias = 36;
-				high_bits_ignored = true;
 				if (dma_min == 0 && dma_max == DMA_BIT_MASK(dart->ias)) {
 					dma_max = DMA_BIT_MASK(pgtbl_cfg.ias);
 				} else if ((dma_min ^ dma_max) & ~DMA_BIT_MASK(36)) {
@@ -4368,7 +4353,6 @@ static int __apple_dart_finalize_domain(struct apple_dart_domain *dart_domain,
 	}
 
 	dart_domain->mask = DMA_BIT_MASK(pgtbl_cfg.ias);
-	dart_domain->high_bits_ignored = high_bits_ignored;
 	dart_domain->domain.pgsize_bitmap = pgtbl_cfg.pgsize_bitmap;
 	dart_domain->domain.geometry.aperture_start = dma_min;
 	dart_domain->domain.geometry.aperture_end = dma_max;
@@ -5069,6 +5053,40 @@ static int apple_dart_validate_dma_window(struct device *dev,
 }
 
 /*
+ * DCP maps its allocations at the same IOVA on its PIODMA child. Older
+ * trees describe the high window on the DCP DART alone. For a locked
+ * display DART with no window, inherit one complete, aligned 36-bit
+ * table from the parent. Keep this local to the PIODMA stream.
+ */
+static bool apple_dart_piodma_window(struct device_node *np, const struct apple_dart *dart,
+				     const struct of_phandle_args *stream, u64 *window)
+{
+	struct device_node *dcp __free(device_node) = NULL;
+	struct of_phandle_args args;
+	int ret;
+
+	if (!dart->locked || dart->dma_offset || stream->args_count != 1 ||
+	    dart->dma_min || dart->dma_max != DMA_BIT_MASK(dart->ias) ||
+	    !of_node_name_eq(np, "piodma") ||
+	    of_property_present(stream->np, "apple,dma-range"))
+		return false;
+
+	dcp = of_get_parent(np);
+	/* Some DCPs have only a SoC-specific compatible. */
+	if (!of_node_name_eq(dcp, "dcp") || of_property_present(dcp, "apple,dma-range") ||
+	    of_count_phandle_with_args(dcp, "iommus", "#iommu-cells") != 1 ||
+	    of_parse_phandle_with_args(dcp, "iommus", "#iommu-cells", 0, &args))
+		return false;
+
+	ret = of_property_read_u64_array(args.np, "apple,dma-range", window, 2);
+	of_node_put(args.np);
+
+	return !ret && args.args_count == 1 && window[0] &&
+	       window[0] <= dart->dma_max && window[1] == SZ_64G &&
+	       IS_ALIGNED(window[0], window[1]);
+}
+
+/*
  * Work out the DMA window of one "iommus" specifier. One cell is the stream
  * ID alone and keeps the window of the DART node. Five cells add the 64-bit
  * start and length of the window that the device uses. A consumer's
@@ -5104,12 +5122,14 @@ static int apple_dart_parse_dma_window(struct device *dev,
 	}
 
 	/* Narrow to the consumer aperture before intersecting its DART windows. */
-	if (!of_property_present(dev->of_node, "apple,dma-range"))
+	if (of_property_present(dev->of_node, "apple,dma-range")) {
+		ret = of_property_read_u64_array(dev->of_node, "apple,dma-range",
+						 window, ARRAY_SIZE(window));
+		if (ret)
+			return ret;
+	} else if (!apple_dart_piodma_window(dev->of_node, dart, args, window)) {
 		return 0;
-	ret = of_property_read_u64_array(dev->of_node, "apple,dma-range",
-					window, ARRAY_SIZE(window));
-	if (ret)
-		return ret;
+	}
 	ret = apple_dart_validate_dma_window(dev, dart, window[0], window[1],
 					     &consumer_max);
 	if (ret)

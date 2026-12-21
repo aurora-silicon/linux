@@ -384,4 +384,8 @@ struct dcp_timing_id {
 int dcp_parse_timing_ids(const void *blob, size_t len, struct dcp_timing_id *out,
 			 unsigned int max);
 
+#ifdef CONFIG_DRM_APPLE_PARSER_KUNIT_TEST
+void *dcp_parser_alloc_string(size_t size);
+#endif
+
 #endif

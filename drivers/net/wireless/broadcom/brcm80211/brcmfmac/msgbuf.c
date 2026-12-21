@@ -1896,11 +1896,17 @@ brcmf_msgbuf_process_flow_ring_delete_response(struct brcmf_msgbuf *msgbuf,
 	if (!brcmf_msgbuf_get_flowid(msgbuf, flow_ring_id, &flowid))
 		return;
 
-	if (status)
+	if (status) {
+		/*
+		 * The firmware kept the ring, so it may still read it: drop
+		 * only the host side and leave its DMA buffer allocated.
+		 */
 		bphy_err(drvr, "Flowring deletion failed, code %d\n", status);
-	else
-		brcmf_dbg(MSGBUF, "Flowring %d Delete response status %d\n",
-			  flowid, status);
+		brcmf_msgbuf_flowring_delete(msgbuf, flowid);
+		return;
+	}
+	brcmf_dbg(MSGBUF, "Flowring %d Delete response status %d\n", flowid,
+		  status);
 
 	brcmf_msgbuf_remove_flowring(msgbuf, flowid);
 }
@@ -2757,7 +2763,7 @@ static void brcmf_msgbuf_delete_flowring_skips_uninit_and_unalloc_test(struct ku
 	brcmf_flowring_detach(flow);
 }
 
-static void brcmf_msgbuf_delete_resp_error_reclaims_dma_test(struct kunit *test)
+static void brcmf_msgbuf_delete_resp_error_keeps_dma_test(struct kunit *test)
 {
 	struct brcmf_msgbuf_flowring_kunit_env *env =
 		brcmf_msgbuf_flowring_kunit_setup(test, 2);
@@ -2784,6 +2790,15 @@ static void brcmf_msgbuf_delete_resp_error_reclaims_dma_test(struct kunit *test)
 
 	brcmf_msgbuf_process_flow_ring_delete_response(msgbuf, &resp);
 
+	/* The firmware refused the delete: the host ring goes, the DMA stays. */
+	KUNIT_EXPECT_NULL(test, flow->rings[0]);
+	KUNIT_EXPECT_PTR_EQ(test, msgbuf->flowrings[0]->buf_addr, buf);
+	KUNIT_EXPECT_EQ(test, msgbuf->flowring_dma_handle[0], handle);
+
+	/* A successful delete then reclaims it. */
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_create(flow, mac0, 0, 0), 0U);
+	resp.compl_hdr.status = 0;
+	brcmf_msgbuf_process_flow_ring_delete_response(msgbuf, &resp);
 	KUNIT_EXPECT_NULL(test, flow->rings[0]);
 	KUNIT_EXPECT_NULL(test, msgbuf->flowrings[0]->buf_addr);
 	KUNIT_EXPECT_EQ(test, msgbuf->flowring_dma_handle[0], (dma_addr_t)0);
@@ -2817,7 +2832,7 @@ static struct kunit_case brcmf_msgbuf_detach_cases[] = {
 	KUNIT_CASE(brcmf_flowring_create_full_returns_invalid_id_test),
 	KUNIT_CASE(brcmf_msgbuf_remove_flowring_idempotent_and_null_safe_test),
 	KUNIT_CASE(brcmf_msgbuf_delete_flowring_skips_uninit_and_unalloc_test),
-	KUNIT_CASE(brcmf_msgbuf_delete_resp_error_reclaims_dma_test),
+	KUNIT_CASE(brcmf_msgbuf_delete_resp_error_keeps_dma_test),
 	KUNIT_CASE(brcmf_msgbuf_txflow_skips_uninit_and_null_buf_test),
 	{}
 };
