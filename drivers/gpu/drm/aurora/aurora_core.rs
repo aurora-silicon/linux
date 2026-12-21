@@ -17079,6 +17079,24 @@ mod tests {
     }
 
     #[test]
+    fn test_debugfs_power_offsets_and_buffer_helpers() {
+        eqs!(
+            fw::m5_status_cfg_target_offsets(true) => [0x128, 0x12c, 0x144],
+            fw::m5_status_cfg_target_offsets(false) => [0x150, 0x154, 0x16c],
+            fw::debugfs_used_len(&[]) => 0,
+            fw::debugfs_used_len(&[0, 0, 0, 0]) => 0,
+            fw::debugfs_used_len(&[0xaa, 0, 0, 0]) => 1,
+            fw::debugfs_used_len(&[0, 0x12, 0, 0x34, 0, 0]) => 4,
+            fw::debugfs_used_len(&[1, 2, 3]) => 3,
+        );
+        let mut bufs = fw::DebugfsBuffers::empty();
+        checks!(!bufs.online);
+        bufs.online = true;
+        bufs.clear();
+        checks!(!bufs.online);
+    }
+
+    #[test]
     fn test_hal400_compute_pool_scrub_rebuilds_uma_block_list() {
         for (uscs, dir_lanes, qid, want_list_off) in [
             (12u32, 22u32, 34u32, 0x1d9_4000usize),
