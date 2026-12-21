@@ -193,6 +193,13 @@ void aurora_shim_out_resolve(struct dma_fence *fence,
 struct dma_fence *aurora_shim_out_arm(void *prealloc,
 				      struct dma_fence *const *in, u32 count,
 				      int error);
+struct dma_fence *aurora_shim_out_arm_exported(void *prealloc,
+					       struct dma_fence *const *in,
+					       u32 count, int error,
+					       bool compute_only);
+void aurora_shim_out_mark_exported(struct dma_fence *fence, bool compute_only);
+void aurora_shim_out_waiters(u32 *waiters_out, u64 *waits_out);
+void aurora_shim_out_compute_waiters(u32 *waiters_out, u64 *waits_out);
 void aurora_shim_out_keep(struct dma_fence *fence, u32 vm, u64 backlog,
 			  u64 seq);
 struct dma_fence *aurora_shim_out_published(struct dma_fence *fence, u32 vm);
@@ -204,7 +211,8 @@ void aurora_shim_timeline_arm(void *timeline, void *node,
 			      struct dma_fence *fence, u64 point);
 void aurora_shim_timeline_arm_syncobj(void *timeline, void *node,
 				      struct drm_syncobj *syncobj,
-				      struct dma_fence *fence, u64 point);
+				      struct dma_fence *chain_fence,
+				      struct dma_fence *cb_fence, u64 point);
 void *aurora_shim_backlog_pool_alloc(void);
 void aurora_shim_backlog_pool_destroy(void *pool_ptr);
 void *aurora_shim_backlog_alloc_pooled(void *pool_ptr, void (*fn)(void *),
@@ -280,8 +288,9 @@ int aurora_shim_clpc_get(struct device *dev, struct aurora_clpc_ctx **out);
 bool aurora_shim_clpc_has_gpu(const struct aurora_clpc_ctx *ctx);
 u32 aurora_shim_clpc_power_cap_level(const struct aurora_clpc_ctx *ctx,
 				     u32 *max_level);
-void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr);
-void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx);
+void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr,
+				 bool demand_effort);
+void aurora_shim_clpc_poke_effort(struct aurora_clpc_ctx *ctx, u32 effort);
 void aurora_shim_clpc_set_power_mw(struct aurora_clpc_ctx *ctx, u32 power_mw);
 u32 aurora_shim_clpc_power_cap(struct aurora_clpc_ctx *ctx);
 u32 aurora_shim_clpc_profile(const struct aurora_clpc_ctx *ctx);
@@ -1664,11 +1673,23 @@ struct aurora_out {
 	struct llist_node ready;
 	bool kept;
 	bool resolved;
+	bool exported;
+	bool compute_only;
+	bool waited;
+	bool compute_waited;
 	u32 published_vm;
 	u64 backlog;
 	u64 backlog_seq;
 	struct dma_fence published;
 };
+
+static atomic_t aurora_out_waiters = ATOMIC_INIT(0);
+static atomic64_t aurora_out_waits = ATOMIC64_INIT(0);
+static atomic_t aurora_out_compute_waiters = ATOMIC_INIT(0);
+static atomic64_t aurora_out_compute_waits = ATOMIC64_INIT(0);
+static DEFINE_PER_CPU(int, aurora_out_chaining);
+
+static void aurora_clpc_boost_for_waiter(void);
 
 static const struct dma_fence_ops aurora_out_ops;
 /* The ready list of the completion pass running on this CPU, if any. */
@@ -1698,17 +1719,49 @@ static bool aurora_out_signaled(struct dma_fence *fence)
 	return true;
 }
 
+static void aurora_out_unwait_locked(struct aurora_out *out)
+{
+	if (out->waited) {
+		out->waited = false;
+		atomic_dec(&aurora_out_waiters);
+	}
+	if (out->compute_waited) {
+		out->compute_waited = false;
+		atomic_dec(&aurora_out_compute_waiters);
+	}
+}
+
 static bool aurora_out_enable_signaling(struct dma_fence *fence)
 {
+	struct aurora_out *out = container_of(fence, struct aurora_out, base);
+
 	/* The children's callbacks went in with the fence. */
-	return !aurora_out_signaled(fence);
+	if (aurora_out_signaled(fence))
+		return false;
+	if (out->exported && !__this_cpu_read(aurora_out_chaining) &&
+	    !out->waited) {
+		out->waited = true;
+		atomic_inc(&aurora_out_waiters);
+		atomic64_inc(&aurora_out_waits);
+		if (out->compute_only) {
+			out->compute_waited = true;
+			atomic_inc(&aurora_out_compute_waiters);
+			atomic64_inc(&aurora_out_compute_waits);
+		}
+		aurora_clpc_boost_for_waiter();
+	}
+	return true;
 }
 
 static void aurora_out_release(struct dma_fence *fence)
 {
 	struct aurora_out *out = container_of(fence, struct aurora_out, base);
-
+	unsigned long flags;
 	unsigned int i;
+
+	spin_lock_irqsave(&out->lock, flags);
+	aurora_out_unwait_locked(out);
+	spin_unlock_irqrestore(&out->lock, flags);
 
 	for (i = 0; i < ARRAY_SIZE(out->children); i++)
 		dma_fence_put(out->children[i]);
@@ -1745,8 +1798,13 @@ static const struct dma_fence_ops aurora_out_published_ops = {
 /* Signal @out, whose children all ended, and put the reference completing it held. */
 static void aurora_out_complete(struct aurora_out *out)
 {
+	unsigned long flags;
+
 	cmpxchg(&out->base.error, AURORA_OUT_NO_ERROR, 0);
 	dma_fence_signal(&out->base);
+	spin_lock_irqsave(&out->lock, flags);
+	aurora_out_unwait_locked(out);
+	spin_unlock_irqrestore(&out->lock, flags);
 	dma_fence_put(&out->base);
 }
 
@@ -1809,6 +1867,10 @@ struct dma_fence *aurora_shim_out_init(void *prealloc, int error)
 	out->base.error = error ?: AURORA_OUT_NO_ERROR;
 	out->kept = false;
 	out->resolved = false;
+	out->exported = false;
+	out->compute_only = false;
+	out->waited = false;
+	out->compute_waited = false;
 	out->backlog = 0;
 	out->backlog_seq = 0;
 	/* The guard keeps it pending until it is resolved. */
@@ -1876,6 +1938,8 @@ void aurora_shim_out_resolve(struct dma_fence *fence,
 		dma_fence_put(&out->published);
 	}
 	atomic_add(n, &out->pending);
+	preempt_disable();
+	this_cpu_inc(aurora_out_chaining);
 	for (i = 0; i < n; i++) {
 		out->cbs[i].out = out;
 		dma_fence_get(&out->base);
@@ -1885,6 +1949,8 @@ void aurora_shim_out_resolve(struct dma_fence *fence,
 			dma_fence_put(&out->base);
 		}
 	}
+	this_cpu_dec(aurora_out_chaining);
+	preempt_enable();
 	if (atomic_dec_and_test(&out->pending)) {
 		/* Every child had ended: nothing else completes it. */
 		dma_fence_get(&out->base);
@@ -1900,6 +1966,50 @@ struct dma_fence *aurora_shim_out_arm(void *prealloc,
 
 	aurora_shim_out_resolve(fence, in, count, 0);
 	return fence;
+}
+
+struct dma_fence *aurora_shim_out_arm_exported(void *prealloc,
+					       struct dma_fence *const *in,
+					       u32 count, int error,
+					       bool compute_only)
+{
+	struct dma_fence *fence = aurora_shim_out_init(prealloc, error);
+	struct aurora_out *out = container_of(fence, struct aurora_out, base);
+
+	out->exported = true;
+	out->compute_only = compute_only;
+	aurora_shim_out_resolve(fence, in, count, 0);
+	return fence;
+}
+
+void aurora_shim_out_mark_exported(struct dma_fence *fence, bool compute_only)
+{
+	struct aurora_out *out;
+	unsigned long flags;
+
+	if (!fence || rcu_access_pointer(fence->ops) != &aurora_out_ops)
+		return;
+	out = container_of(fence, struct aurora_out, base);
+	spin_lock_irqsave(&out->lock, flags);
+	out->exported = true;
+	out->compute_only = compute_only;
+	spin_unlock_irqrestore(&out->lock, flags);
+}
+
+void aurora_shim_out_waiters(u32 *waiters_out, u64 *waits_out)
+{
+	if (waiters_out)
+		*waiters_out = (u32)max(0, atomic_read_acquire(&aurora_out_waiters));
+	if (waits_out)
+		*waits_out = (u64)atomic64_read_acquire(&aurora_out_waits);
+}
+
+void aurora_shim_out_compute_waiters(u32 *waiters_out, u64 *waits_out)
+{
+	if (waiters_out)
+		*waiters_out = (u32)max(0, atomic_read_acquire(&aurora_out_compute_waiters));
+	if (waits_out)
+		*waits_out = (u64)atomic64_read_acquire(&aurora_out_compute_waits);
 }
 
 struct aurora_timeline {
@@ -2074,10 +2184,18 @@ static void aurora_timeline_arm_inner(struct aurora_timeline *tl,
 	dma_fence_put(old_chain);
 	dma_fence_put(drop_prev);
 
-	if (arm_prev &&
-	    dma_fence_add_callback(arm_prev, &node->prev_cb,
-				   aurora_timeline_prev_cb))
-		aurora_timeline_part_done(node);
+	if (arm_prev) {
+		bool done;
+
+		preempt_disable();
+		this_cpu_inc(aurora_out_chaining);
+		done = dma_fence_add_callback(arm_prev, &node->prev_cb,
+					      aurora_timeline_prev_cb) != 0;
+		this_cpu_dec(aurora_out_chaining);
+		preempt_enable();
+		if (done)
+			aurora_timeline_part_done(node);
+	}
 
 	if (dma_fence_add_callback(fence, &node->cb, aurora_timeline_cb))
 		aurora_timeline_part_done(node);
@@ -2091,7 +2209,8 @@ void aurora_shim_timeline_arm(void *p, void *prealloc,
 
 void aurora_shim_timeline_arm_syncobj(void *p, void *prealloc,
 				      struct drm_syncobj *syncobj,
-				      struct dma_fence *fence, u64 point)
+				      struct dma_fence *chain_fence,
+				      struct dma_fence *cb_fence, u64 point)
 {
 	struct dma_fence *chain_ref = NULL;
 	struct dma_fence *prev = NULL;
@@ -2101,14 +2220,14 @@ void aurora_shim_timeline_arm_syncobj(void *p, void *prealloc,
 		struct dma_fence *found = head;
 		struct dma_fence_chain *c = to_dma_fence_chain(found);
 
-		if (c && c->base.seqno == point && c->fence == fence) {
+		if (c && c->base.seqno == point && c->fence == chain_fence) {
 			chain_ref = found;
 		} else {
 			if (dma_fence_chain_find_seqno(&found, point) == 0 &&
 			    found) {
 				c = to_dma_fence_chain(found);
 				if (c && c->base.seqno == point &&
-				    c->fence == fence)
+				    c->fence == chain_fence)
 					chain_ref = found;
 				else
 					prev = found;
@@ -2124,7 +2243,7 @@ void aurora_shim_timeline_arm_syncobj(void *p, void *prealloc,
 		}
 	}
 
-	aurora_timeline_arm_inner(p, prealloc, fence, prev, chain_ref, point);
+	aurora_timeline_arm_inner(p, prealloc, cb_fence, prev, chain_ref, point);
 }
 
 /* A fence the backlog's function runs after (aurora_shim_backlog_arm). */
@@ -3981,8 +4100,20 @@ struct aurora_clpc_ctx {
 	atomic_t dying;
 	bool pmgr_tracked;
 	bool pmgr_busy;
+	bool demand_effort;
+	u32 effort;
 	unsigned long last_poke_jiffies;
 };
+
+/*
+ * Active demand-effort M5 context for immediate host-waiter lift from
+ * aurora_out_enable_signaling().
+ * Lock order: ctx->lock -> aurora_m5_effort_lock -> ctx->state_lock;
+ *             dma_fence->lock -> aurora_m5_effort_lock -> ctx->state_lock.
+ */
+static DEFINE_SPINLOCK(aurora_m5_effort_lock);
+static struct aurora_clpc_ctx *aurora_m5_effort_ctx;
+static atomic_t aurora_m5_below_full = ATOMIC_INIT(0);
 
 static inline void aurora_clpc_write_effort(void *ptr, u32 val)
 {
@@ -3994,6 +4125,39 @@ static inline void aurora_clpc_write_effort(void *ptr, u32 val)
 	WRITE_ONCE(p[0], val);
 	aurora_shim_clean_range(p, 64);
 	aurora_shim_dsb_sy();
+}
+
+static inline void aurora_m5_sync_below_full(const struct aurora_clpc_ctx *ctx)
+{
+	bool below = ctx->demand_effort && ctx->effort_ptr &&
+		     !atomic_read(&ctx->dying) && atomic_read(&ctx->active) &&
+		     ctx->effort < 0x10000;
+
+	if (ctx->demand_effort)
+		atomic_set(&aurora_m5_below_full, below ? 1 : 0);
+}
+
+static void aurora_clpc_boost_for_waiter(void)
+{
+	struct aurora_clpc_ctx *ctx;
+	unsigned long flags;
+
+	if (likely(!atomic_read(&aurora_m5_below_full)))
+		return;
+	spin_lock_irqsave(&aurora_m5_effort_lock, flags);
+	ctx = aurora_m5_effort_ctx;
+	if (ctx) {
+		spin_lock(&ctx->state_lock);
+		if (!atomic_read(&ctx->dying) && atomic_read(&ctx->active) &&
+		    ctx->demand_effort && ctx->effort_ptr &&
+		    ctx->effort < 0x10000) {
+			ctx->effort = 0x10000;
+			aurora_clpc_write_effort(ctx->effort_ptr, 0x10000);
+			atomic_set(&aurora_m5_below_full, 0);
+		}
+		spin_unlock(&ctx->state_lock);
+	}
+	spin_unlock_irqrestore(&aurora_m5_effort_lock, flags);
 }
 
 static void aurora_clpc_wake_fn(struct work_struct *work)
@@ -4035,7 +4199,9 @@ void aurora_shim_clpc_quiesce(struct aurora_clpc_ctx *ctx)
 	mutex_lock(&ctx->lock);
 	spin_lock_irqsave(&ctx->state_lock, flags);
 	atomic_set(&ctx->active, 0);
+	ctx->effort = 0;
 	aurora_clpc_write_effort(ctx->effort_ptr, 0);
+	aurora_m5_sync_below_full(ctx);
 	put_pmgr = ctx->pmgr_busy;
 	WRITE_ONCE(ctx->pmgr_busy, false);
 	spin_unlock_irqrestore(&ctx->state_lock, flags);
@@ -4080,8 +4246,11 @@ static void aurora_clpc_idle_fn(struct work_struct *work)
 	atomic_set(&ctx->active, 0);
 	smp_mb();
 	if (atomic64_read(&ctx->poke_seq) != seq || READ_ONCE(ctx->last_poke_jiffies) != last) {
+		u32 eff = ctx->demand_effort ? ctx->effort : 0x10000;
+
 		atomic_set(&ctx->active, 1);
-		aurora_clpc_write_effort(ctx->effort_ptr, 0x10000);
+		aurora_clpc_write_effort(ctx->effort_ptr, eff);
+		aurora_m5_sync_below_full(ctx);
 		spin_unlock_irqrestore(&ctx->state_lock, flags);
 		mutex_unlock(&ctx->lock);
 		if (ctx->gpu)
@@ -4090,7 +4259,9 @@ static void aurora_clpc_idle_fn(struct work_struct *work)
 		return;
 	}
 
+	ctx->effort = 0;
 	aurora_clpc_write_effort(ctx->effort_ptr, 0);
+	aurora_m5_sync_below_full(ctx);
 	put_pmgr = ctx->pmgr_busy;
 	WRITE_ONCE(ctx->pmgr_busy, false);
 	spin_unlock_irqrestore(&ctx->state_lock, flags);
@@ -4157,22 +4328,36 @@ u32 aurora_shim_clpc_power_cap_level(const struct aurora_clpc_ctx *ctx,
 	return lvl;
 }
 
-void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr)
+void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr,
+				 bool demand_effort)
 {
 	unsigned long flags;
 
 	if (!ctx)
 		return;
 	mutex_lock(&ctx->lock);
-	spin_lock_irqsave(&ctx->state_lock, flags);
+	spin_lock_irqsave(&aurora_m5_effort_lock, flags);
+	spin_lock(&ctx->state_lock);
 	ctx->effort_ptr = effort_ptr;
-	if (effort_ptr && atomic_read(&ctx->active) && !atomic_read(&ctx->dying))
-		aurora_clpc_write_effort(effort_ptr, 0x10000);
-	spin_unlock_irqrestore(&ctx->state_lock, flags);
+	ctx->demand_effort = demand_effort;
+	if (effort_ptr && demand_effort && !atomic_read(&ctx->dying)) {
+		aurora_m5_effort_ctx = ctx;
+	} else if (aurora_m5_effort_ctx == ctx) {
+		aurora_m5_effort_ctx = NULL;
+		atomic_set(&aurora_m5_below_full, 0);
+	}
+	if (effort_ptr && atomic_read(&ctx->active) && !atomic_read(&ctx->dying)) {
+		u32 eff = demand_effort ? ctx->effort : 0x10000;
+
+		aurora_clpc_write_effort(effort_ptr, eff);
+	}
+	aurora_m5_sync_below_full(ctx);
+	spin_unlock(&ctx->state_lock);
+	spin_unlock_irqrestore(&aurora_m5_effort_lock, flags);
 	mutex_unlock(&ctx->lock);
 }
 
-void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx)
+void aurora_shim_clpc_poke_effort(struct aurora_clpc_ctx *ctx, u32 effort)
 {
 	unsigned long flags;
 	bool need_wake = false;
@@ -4185,12 +4370,21 @@ void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx)
 	WRITE_ONCE(ctx->last_poke_jiffies, jiffies);
 	/* Pair with the idle worker's barrier after clearing active. */
 	smp_mb();
-	if (unlikely(!atomic_read(&ctx->active))) {
+	if (unlikely(!atomic_read(&ctx->active) ||
+		     READ_ONCE(ctx->effort) != effort)) {
 		spin_lock_irqsave(&ctx->state_lock, flags);
-		if (!atomic_read(&ctx->dying) && !atomic_read(&ctx->active)) {
-			atomic_set(&ctx->active, 1);
-			aurora_clpc_write_effort(ctx->effort_ptr, 0x10000);
-			need_wake = true;
+		if (!atomic_read(&ctx->dying)) {
+			bool was_active = atomic_read(&ctx->active) != 0;
+
+			if (!was_active) {
+				atomic_set(&ctx->active, 1);
+				need_wake = true;
+			}
+			if (!was_active || ctx->effort != effort) {
+				ctx->effort = effort;
+				aurora_clpc_write_effort(ctx->effort_ptr, effort);
+			}
+			aurora_m5_sync_below_full(ctx);
 		}
 		spin_unlock_irqrestore(&ctx->state_lock, flags);
 		if (need_wake) {
@@ -4374,10 +4568,17 @@ void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx)
 
 	if (!ctx)
 		return;
-	spin_lock_irqsave(&ctx->state_lock, flags);
+	spin_lock_irqsave(&aurora_m5_effort_lock, flags);
+	spin_lock(&ctx->state_lock);
 	atomic_set(&ctx->dying, 1);
 	atomic_set(&ctx->active, 0);
-	spin_unlock_irqrestore(&ctx->state_lock, flags);
+	ctx->effort = 0;
+	if (aurora_m5_effort_ctx == ctx) {
+		aurora_m5_effort_ctx = NULL;
+		atomic_set(&aurora_m5_below_full, 0);
+	}
+	spin_unlock(&ctx->state_lock);
+	spin_unlock_irqrestore(&aurora_m5_effort_lock, flags);
 	/* Disable idle_work BEFORE wake_work because idle_work can re-queue wake_work. */
 	disable_delayed_work_sync(&ctx->idle_work);
 	disable_work_sync(&ctx->wake_work);

@@ -2132,11 +2132,11 @@ mod tests {
         let tl = ok!(unsafe { shim::ProgressTimeline::new(&raw mut page.completed_timeline) });
         let stub = shim::fence_stub();
         so.add_point(ok!(FenceChain::new()), &stub, 2);
-        tl.arm_syncobj(ok!(shim::TimelineNode::new()), &so, &stub, 2);
+        tl.arm_syncobj(ok!(shim::TimelineNode::new()), &so, &stub, &stub, 2);
         let c2 = ok!(so.fence_get());
         checks!(!shim::fence_is_signaled(c2.raw())); eqs!(page.completed_timeline => 0);
         so.add_point(ok!(FenceChain::new()), &f3, 3);
-        tl.arm_syncobj(ok!(shim::TimelineNode::new()), &so, &f3, 3);
+        tl.arm_syncobj(ok!(shim::TimelineNode::new()), &so, &f3, &f3, 3);
         eqs!(page.completed_timeline => 0, slot.retire_hardirq(s1, 1) => 1);
         ok!(shim::fence_wait(c1.raw(), 1000)); ok!(shim::fence_wait(c2.raw(), 1000));
         eqs!(page.completed_timeline => 2, slot.retire_hardirq(s3, 1) => 1,
@@ -12017,6 +12017,125 @@ mod tests {
         assert_eq!(
             zb.sample(now + power::ZONE_CONFIRM_NS, seq + 1, 105_000, Some(limits), false),
             power::COOLING_MAX
+        );
+    }
+
+    #[test]
+    fn test_m5_demand_effort() {
+        use power::{m5_submission_effort, M5Effort, EFFORT_IDLE_HOLD_NS, FULL_EFFORT};
+
+        let mut e = M5Effort::new();
+        let t0 = 1_000_000_000u64;
+
+        // Light paced compositing: no waiters, not GPU-bound -> 0 on M5, FULL_EFFORT on non-M5.
+        assert!(!e.note_bound(false));
+        assert!(!e.note_waiters(t0, (0, 0)));
+        assert!(!e.note_compute_waiters(t0, (0, 0)));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+        assert_eq!(m5_submission_effort(false, &e), FULL_EFFORT);
+
+        // Active host waiter lifts M5 effort to FULL_EFFORT and holds for EFFORT_IDLE_HOLD_NS.
+        assert!(e.note_waiters(t0 + 1_000_000, (1, 1)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(!e.note_waiters(t0 + 1_000_000 + EFFORT_IDLE_HOLD_NS - 1, (0, 1)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(e.note_waiters(t0 + 1_000_000 + EFFORT_IDLE_HOLD_NS, (0, 1)));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+
+        // A wait that began and completed between polls still lifts via seen_waits delta.
+        let t1 = t0 + 50_000_000;
+        assert!(e.note_waiters(t1, (0, 2)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(e.note_waiters(t1 + EFFORT_IDLE_HOLD_NS, (0, 2)));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+
+        // Pure-compute waiter lifts M5 effort independently and decays after 16 ms.
+        let t2 = t1 + 50_000_000;
+        assert!(e.note_compute_waiters(t2, (1, 1)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(!e.note_compute_waiters(t2 + EFFORT_IDLE_HOLD_NS - 1, (0, 1)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(e.note_compute_waiters(t2 + EFFORT_IDLE_HOLD_NS, (0, 1)));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+
+        // Sustained GPU-bound loop lifts without host waiters and drops once unbound.
+        assert!(e.note_bound(true));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(e.note_bound(false));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+
+        // Reset clears latched state (suspend / quiesce).
+        assert!(e.note_bound(true));
+        assert!(e.note_waiters(t2 + 100_000_000, (1, 3)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        e.reset();
+        assert_eq!(m5_submission_effort(true, &e), 0);
+    }
+
+    #[test]
+    fn test_m5_exported_out_fence_waiter_tracking() {
+        use kernel::dma_fence::RawDmaFence;
+        let slot = stamp_slot!(24, 0);
+        let (w0, c0) = shim::out_waiters();
+        let (cw0, cc0) = shim::out_compute_waiters();
+
+        // 1) Exported render fence: host wait increments out_waiters, not out_compute_waiters.
+        let (f_rend, s_rend) = ok!(slot.push(false));
+        let out_rend = ok!(shim::OutFence::new()).arm_exported(&[f_rend.raw()], None, false);
+        eqs!(shim::out_waiters() => (w0, c0), shim::out_compute_waiters() => (cw0, cc0));
+        // SAFETY: `out_rend` is a live `dma_fence` reference owned by this test.
+        unsafe { kernel::bindings::dma_fence_enable_signaling(out_rend.raw()) };
+        eqs!(
+            shim::out_waiters() => (w0 + 1, c0 + 1),
+            shim::out_compute_waiters() => (cw0, cc0)
+        );
+        eqs!(slot.retire_hardirq(s_rend, 1) => 1);
+        ok!(shim::fence_wait(out_rend.raw(), 1000));
+        eqs!(
+            shim::out_waiters() => (w0, c0 + 1),
+            shim::out_compute_waiters() => (cw0, cc0)
+        );
+
+        // 2) Exported pure-compute fence: host wait increments both waiter pairs.
+        let (f_comp, s_comp) = ok!(slot.push(true));
+        let out_comp = ok!(shim::OutFence::new()).arm_exported(&[f_comp.raw()], None, true);
+        // SAFETY: `out_comp` is a live `dma_fence` reference owned by this test.
+        unsafe { kernel::bindings::dma_fence_enable_signaling(out_comp.raw()) };
+        eqs!(
+            shim::out_waiters() => (w0 + 1, c0 + 2),
+            shim::out_compute_waiters() => (cw0 + 1, cc0 + 1)
+        );
+        eqs!(slot.retire_hardirq(s_comp, 1) => 1);
+        ok!(shim::fence_wait(out_comp.raw(), 1000));
+        eqs!(
+            shim::out_waiters() => (w0, c0 + 2),
+            shim::out_compute_waiters() => (cw0, cc0 + 1)
+        );
+
+        // 3) Internal scope chaining over an exported fence does NOT count as a host waiter.
+        let (f_prev, s_prev) = ok!(slot.push(true));
+        let (f_next, s_next) = ok!(slot.push(true));
+        let out_prev = ok!(shim::OutFence::new()).arm_exported(&[f_prev.raw()], None, true);
+        let out_chained = ok!(shim::OutFence::new()).arm_exported(
+            &[out_prev.raw(), f_next.raw()], None, true,
+        );
+        eqs!(
+            shim::out_waiters() => (w0, c0 + 2),
+            shim::out_compute_waiters() => (cw0, cc0 + 1)
+        );
+        // Waiting on the chained fence itself DOES count.
+        // SAFETY: `out_chained` is a live `dma_fence` reference owned by this test.
+        unsafe { kernel::bindings::dma_fence_enable_signaling(out_chained.raw()) };
+        eqs!(
+            shim::out_waiters() => (w0 + 1, c0 + 3),
+            shim::out_compute_waiters() => (cw0 + 1, cc0 + 2)
+        );
+        eqs!(slot.retire_hardirq(s_next, 1) => 2);
+        ok!(shim::fence_wait(out_chained.raw(), 1000));
+        let _ = s_prev;
+        eqs!(
+            shim::out_waiters() => (w0, c0 + 3),
+            shim::out_compute_waiters() => (cw0, cc0 + 2)
         );
     }
 
