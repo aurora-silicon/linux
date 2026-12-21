@@ -305,7 +305,7 @@ jobs:
             echo "- URL: \`https://github.com/$GH_REPO/releases/download/$tag/$file\`"
             echo "- SHA-256: \`$sum\`"
           } | tee notes.md >> "$GITHUB_STEP_SUMMARY"
-          # A draft until the file is complete, so a pin never sees half of it.
-          gh release create "$tag" "dist/$file" --target "$SHA" --draft --prerelease --latest=false \
+          # gh keeps a release with files a draft until they are uploaded, and
+          # removes the draft when an upload fails.
+          gh release create "$tag" "dist/$file" --target "$SHA" --prerelease --latest=false \
             --title "Distribution kernel $krel" --notes-file notes.md
-          gh release edit "$tag" --draft=false --prerelease --latest=false
