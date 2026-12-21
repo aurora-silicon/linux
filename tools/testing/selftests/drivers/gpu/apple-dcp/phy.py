@@ -207,7 +207,7 @@ static void __attribute__((unused)) atcphy_lanes_down_t8152(struct apple_atcphy 
     parts.append(dp)
     parts.append(atc_restore_helpers(atc))
     parts.append(atc_common_state_helpers(atc))
-    for name in ('atcphy_configure_lanes', 'j700_aux_enable', 'j700_aux_disable',
+    for name in ('atcphy_configure_lanes', 'j700_aux_hw_on', 'j700_aux_disable', 'j700_aux_enable',
                  'atcphy_enable_dp_aux', 'atcphy_disable_dp_aux', 'atcphy_power_off',
                  'atcphy_power_on', *ATC_POST_TUNABLE, 'atcphy_configure', 'atcphy_set_orientation',
                  'atcphy_restore_after_pd_off', 'atcphy_sw_set', 'atcphy_mux_set',
@@ -2545,7 +2545,7 @@ static int atcphy_configure_pipehandler(struct apple_atcphy *p, bool host)
         parts.append(function(atc, name))
     parts.append(dp)
     # The fixture hw below is the T8140 profile: only its post-tunable callback.
-    for name in ('atcphy_configure_lanes', 'j700_aux_enable', 'j700_aux_disable',
+    for name in ('atcphy_configure_lanes', 'j700_aux_hw_on', 'j700_aux_disable', 'j700_aux_enable',
                  'atcphy_enable_dp_aux', 'atcphy_disable_dp_aux', 'atcphy_power_off',
                  'atcphy_power_on', 'atcphy_wake_common_t8122',
                  'atcphy_configure_post_tunable_all_modes', 'atcphy_configure', 'atcphy_mux_set'):
@@ -2605,6 +2605,8 @@ static struct atcphy_hw hw = {
 static void initial(struct apple_atcphy *p, bool fixed, bool swapped)
 {
     memset(registers, 0, sizeof(registers));
+    /* AUX off, so its power-up has no power-down first: aux() covers that. */
+    registers[J700_AUX_ANALOG_CONTROL / 4] = J700_AUX_ANALOG_OFF;
     registers[AUS_COMMON_DIG_RCAL1 / 4] = AUS_COMMON_DIG_RCAL1_ALL_CODES_DONE;
     *p = (struct apple_atcphy) {
         .t8103_usb3_workaround = hw.gen == ATCPHY_GENERATION_T8103,
@@ -2745,8 +2747,10 @@ def aux(root):
     source = root / 'drivers/phy/apple/atc.c'
     text = source.read_text()
     parts = [line for line in text.splitlines() if line.startswith(('#define J700_AUX_', '#define J700_PMA_'))]
-    for name in ('j700_field_update', 'j700_pma_idle', 'j700_aux_enable', 'j700_aux_disable'):
-        start = text.index('static int ' + name + '(')
+    for name in ('core_read32', 'j700_field_update', 'j700_pma_idle', 'j700_aux_hw_on',
+                 'j700_aux_disable', 'j700_aux_enable'):
+        kind = {'core_read32': 'static inline u32 ', 'j700_aux_hw_on': 'static bool '}
+        start = text.index(kind.get(name, 'static int ') + name + '(')
         begin = text.index('{', start)
         depth = 1
         end = begin + 1
@@ -2763,6 +2767,8 @@ def aux(root):
 #include <stdio.h>
 #include <string.h>
 typedef uint32_t u32;
+#define readl(address) (*(u32 *)(address))
+#define dev_info(...) ((void)0)
 #define BIT(n) (1U << (n))
 struct apple_atcphy {
     /* T8132-only paths are covered by drivers/apple/atc-t8132-usb3.py. */
@@ -2839,6 +2845,19 @@ int main(void)
         writes = 0;
         reject = fault;
         assert(j700_aux_disable(&phy) == -110 && phy.aux_power_requested);
+    }
+    /* On without a request: powered down first, and owned through every failed phase. */
+    for (unsigned int fault = 0; fault <= 8; fault++) {
+        initial(&phy);
+        registers[J700_AUX_SUPPLY_CONTROL / 4] = 0x8000010f;
+        registers[J700_AUX_ANALOG_CONTROL / 4] = 0x40000000;
+        assert(j700_aux_disable(&phy) == 0 && writes == 0);
+        reject = fault;
+        assert(j700_aux_enable(&phy) == (fault ? -110 : 0) && phy.aux_power_requested);
+        assert(writes == (fault ? fault : 8));
+        reject = 0;
+        writes = 0;
+        assert(j700_aux_disable(&phy) == 0 && !phy.aux_power_requested && writes == 4);
     }
     initial(&phy);
     assert(j700_pma_idle(&phy, 2) == -EINVAL && writes == 0);

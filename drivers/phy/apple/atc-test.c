@@ -3356,8 +3356,8 @@ static void atcphy_test_t8103_bist_reentry_and_usb3_dp_recovery(struct kunit *te
 	KUNIT_EXPECT_FALSE(test, atcphy->pipe_dirty);
 }
 
-/* AUX the boot loader or the previous kernel left powered is cycled, not adopted */
-static void atcphy_test_j700_inherited_aux_cycled(struct kunit *test)
+/* AUX that is on without a request is cycled at the first enable, not adopted */
+static void atcphy_test_j700_unrequested_aux_cycled(struct kunit *test)
 {
 	struct apple_atcphy *atcphy = atcphy_test_alloc_dev(test, false);
 	void *core = kunit_kzalloc(test, J700_AUX_SUPPLY_CONTROL + 4, GFP_KERNEL);
@@ -3374,21 +3374,13 @@ static void atcphy_test_j700_inherited_aux_cycled(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, j700_aux_disable(atcphy), 0);
 	KUNIT_EXPECT_EQ(test, readl(atcphy->regs.core + J700_AUX_SUPPLY_CONTROL), clamp);
 
-	/* Inherited on, software state off: the probe-time disable powers it down */
+	/* On without our request: a disable must not touch it, its domain may be off */
 	writel(0, atcphy->regs.core + J700_AUX_ANALOG_CONTROL);
-	writel(J700_AUX_CLAMP_SELECT | J700_AUX_SUPPLY_OVERRIDES | BIT(0) | BIT(2),
-	       atcphy->regs.core + J700_AUX_SUPPLY_CONTROL);
 	KUNIT_EXPECT_TRUE(test, j700_aux_hw_on(atcphy));
 	KUNIT_EXPECT_EQ(test, j700_aux_disable(atcphy), 0);
-	KUNIT_EXPECT_FALSE(test, j700_aux_hw_on(atcphy));
-	KUNIT_EXPECT_EQ(test, readl(atcphy->regs.core + J700_AUX_ANALOG_CONTROL),
-			J700_AUX_ANALOG_OFF);
-	KUNIT_EXPECT_EQ(test, readl(atcphy->regs.core + J700_AUX_SUPPLY_CONTROL) &
-			(clamp | J700_AUX_SUPPLY_OVERRIDES), clamp);
-	KUNIT_EXPECT_FALSE(test, atcphy->aux_power_requested);
+	KUNIT_EXPECT_TRUE(test, j700_aux_hw_on(atcphy));
 
-	/* Inherited on at the first enable: cycled, then powered up as requested */
-	writel(0, atcphy->regs.core + J700_AUX_ANALOG_CONTROL);
+	/* The first enable powers it down, then up as requested */
 	KUNIT_EXPECT_EQ(test, j700_aux_enable(atcphy), 0);
 	KUNIT_EXPECT_TRUE(test, atcphy->aux_power_requested);
 	KUNIT_EXPECT_EQ(test, readl(atcphy->regs.core + J700_AUX_ANALOG_CONTROL), 0U);
@@ -3407,7 +3399,7 @@ static struct kunit_case atcphy_t8103_dp_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8103_dp_stop_guards),
 	KUNIT_CASE(atcphy_test_dpphy_submode),
 	KUNIT_CASE(atcphy_test_t8103_bist_reentry_and_usb3_dp_recovery),
-	KUNIT_CASE(atcphy_test_j700_inherited_aux_cycled),
+	KUNIT_CASE(atcphy_test_j700_unrequested_aux_cycled),
 	{}
 };
 
