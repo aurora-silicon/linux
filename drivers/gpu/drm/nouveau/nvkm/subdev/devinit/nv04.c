@@ -38,7 +38,7 @@ nv04_devinit_meminit(struct nvkm_devinit *init)
 	struct nvkm_subdev *subdev = &init->subdev;
 	struct nvkm_device *device = subdev->device;
 	u32 patt = 0xdeadbeef;
-	struct io_mapping *fb;
+	struct nvkm_fbmem *fb;
 	int i;
 
 	/* Map the framebuffer aperture */
