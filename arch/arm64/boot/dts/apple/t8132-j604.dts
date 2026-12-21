@@ -516,6 +516,25 @@
 #include "t8132-j604-hwmon-rails.dtsi"
 
 /*
+ * Userspace may set the fan speed; without a target the SMC drives the fan.
+ * A manual fan is outside the SMC's thermal loop, so guard the M4 CPU die keys
+ * (those of macsmc_soc_die) at the ADT's fast-die-ctrl-ts-avg-temp limit, as
+ * on the J773g.
+ */
+&smc_hwmon {
+	apple,fan-guard-keys = "Te05", "Te09", "Te0H", "Te0S",
+			       "Tp01", "Tp05", "Tp09", "Tp0D", "Tp0V",
+			       "Tp0Y", "Tp0b", "Tp0e", "Tp1B", "Tp1F",
+			       "Tp1R";
+	apple,fan-guard-millicelsius = <100000>;
+	apple,fan-guard-hysteresis-millicelsius = <10000>;
+
+	fan-f0ac {
+		apple,fan-manual-control;
+	};
+};
+
+/*
  * The PMGR domains of the USB-C ports this board wires beyond ATC0/ATC1, as
  * the M4 firmware path's policy enables ATC0/ATC1's.
  */
