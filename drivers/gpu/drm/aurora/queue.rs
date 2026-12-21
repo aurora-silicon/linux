@@ -3015,6 +3015,9 @@ impl WnWords {
     pub(crate) const fn new() -> Self {
         Self { next: core::sync::atomic::AtomicU32::new(0x40) }
     }
+    pub(crate) fn reset(&self) {
+        self.next.store(0x40, Ordering::Relaxed);
+    }
     pub(crate) fn claim_with(
         &self, claim: impl FnOnce(u64, &mut u32) -> Option<(usize, u32)>,
     ) -> Option<(usize, u32)> {
@@ -3074,6 +3077,7 @@ impl CtxReturnMark {
     const STRICT: u64 = u64::MAX - 1;
     const RETAINED: u64 = u64::MAX;
     pub(crate) fn new() -> Self { Self(AtomicU64::new(Self::UNSEEN)) }
+    pub(crate) fn reset(&self) { self.0.store(Self::UNSEEN, Ordering::Release); }
     pub(crate) fn expose(&self) {
         let _ = self.0.compare_exchange(
             Self::UNSEEN, Self::STRICT, Ordering::AcqRel, Ordering::Acquire,
@@ -3199,6 +3203,25 @@ impl SksmContext {
     pub(crate) fn poison(&self) { self.poisoned.store(true, Ordering::Release); }
     fn poisoned(&self) -> bool { self.poisoned.load(Ordering::Acquire) }
     fn killed(&self) -> bool { self.kill_cookie.load(Ordering::Acquire) != 0 }
+    /// Re-seed this context page after a cold hibernation restart so the freshly booted firmware
+    /// sees a clean scheduler state at the same GPU VA. Caller holds `self.kill_lock`.
+    fn reset_for_cold_hib_locked(&self) {
+        // SAFETY: `self.page` is 48 KiB of WriteCombined DMA memory and no pre-hibernation graph
+        // or firmware command still references it.
+        unsafe {
+            core::ptr::write_bytes(self.page.cpu, 0, self.page.size);
+            seed_sksm_ctx_state_wc(self.page.cpu, self.page.gpu_va);
+        }
+        self.fw.sync_and_tlbi_fw();
+        self.qids[0].store(0, Ordering::Relaxed);
+        self.qids[1].store(0, Ordering::Relaxed);
+        self.published.store(false, Ordering::Release);
+        self.released.store(false, Ordering::Release);
+        self.kill_cookie.store(0, Ordering::Release);
+        self.poisoned.store(false, Ordering::Release);
+        self.wn_words.reset();
+        self.mark.reset();
+    }
 }
 
 #[pinned_drop]
@@ -6602,6 +6625,7 @@ pub(crate) struct Queue {
     tvb_idle_armed: AtomicBool,
     tvb_pressure_shrink: AtomicBool,
     has_sibling_stamps: AtomicBool,
+    cold_hib_epoch: AtomicU64,
     #[pin]
     inner: Mutex<QueueInner>,
 }
@@ -7756,6 +7780,7 @@ impl Queue {
             }
         };
         let fw_for_err = fw.clone();
+        let cold_hib_epoch = fw.cold_hib_epoch();
         let q = match Arc::pin_init(
             pin_init!(Self {
                 id,
@@ -7799,6 +7824,7 @@ impl Queue {
                 tvb_idle_armed: AtomicBool::new(false),
                 tvb_pressure_shrink: AtomicBool::new(false),
                 has_sibling_stamps: AtomicBool::new(false),
+                cold_hib_epoch: AtomicU64::new(cold_hib_epoch),
                 inner <- new_mutex!(QueueInner {
                     cons_bytes: 0, classic_comp: None, sksm_compute: None, sksm_siblings,
                     comp_order: [0; COMPUTE_CHANNELS_MAX],
@@ -12241,6 +12267,13 @@ impl Queue {
             }
         };
         if let Some(next) = self.settle_restart() { return next; }
+        if !self.spec.is_classic_or_tier3() {
+            self.reset_stale_cold_hib_graphs();
+            if self.ensure_backlog_sksm_graphs(&reg).is_err() {
+                self.cancel_backlog(EIO);
+                return Next::Idle;
+            }
+        }
         let _pool_claim = self.claim_g17p_submit();
         loop {
             let mut outputs = KickOutputs::default();
@@ -12883,6 +12916,9 @@ impl Queue {
                 }
             }
             return Ok(prepared_ts);
+        }
+        if !classic {
+            self.reset_stale_cold_hib_graphs();
         }
         #[inline(never)]
         fn update_bl_target(
@@ -14474,6 +14510,143 @@ impl Queue {
         }
     }
     fn sksm_ctx(&self) -> Result<&Arc<SksmContext>> { self.sksm_ctx.as_ref().ok_or(ENODEV) }
+    /// Discard pre-hibernation SKSM graphs and re-seed `SksmContext` once after a cold in-place
+    /// hibernation restart. Runs without sending any firmware commands: the restarted firmware has
+    /// no state for pre-hibernation graphs, so next submit builds fresh graphs on the same queue
+    /// and VM while preserving monotonic stamp slots.
+    fn reset_stale_cold_hib_graphs(&self) {
+        let cur = self.fw.cold_hib_epoch();
+        if self.cold_hib_epoch.load(Ordering::Acquire) == cur {
+            return;
+        }
+        let Some(ctx) = self.sksm_ctx.as_ref() else {
+            self.cold_hib_epoch.store(cur, Ordering::Release);
+            return;
+        };
+        let _reset_guard = ctx.kill_lock.lock();
+        let cur = self.fw.cold_hib_epoch();
+        if self.cold_hib_epoch.load(Ordering::Acquire) == cur {
+            return;
+        }
+        let (comp, siblings, rend, rend_sib, rend_claim) = {
+            let mut g = self.inner.lock();
+            let comp = g.sksm_compute.take();
+            let siblings = core::mem::take(&mut g.sksm_siblings);
+            let rend = g.sksm_render.take();
+            let rend_sib = g.take_render_sibling();
+            let rend_claim = g.sksm_render_claim.take();
+            g.last_comp_kick = [None; COMPUTE_CHANNELS_MAX];
+            g.last_fs_kick = [None; RENDER_PAIRS_MAX];
+            if let Some(live) = g.render_live.as_mut() {
+                live.fill(None);
+            }
+            g.render_live_seq = 0;
+            g.want_tvb_promote = false;
+            self.sync_has_sibling_stamps(&g);
+            (comp, siblings, rend, rend_sib, rend_claim)
+        };
+        if let Some(mut sc) = comp {
+            self.vm.release_sksm_wns_of(&self.stamp_slot);
+            sc.unbind_vm(&self.vm);
+            drop(sc);
+        }
+        for mut sib in siblings {
+            let qid = sib.graph.qid;
+            self.vm.release_sksm_wns_of(&sib.slot);
+            sib.graph.unbind_vm(&self.vm);
+            drop(sib.graph);
+            sib.slot.drain_retired_timestamps();
+            self.fw.free_qid(qid);
+            drop(sib.claim);
+        }
+        if let Some(mut sr) = rend {
+            let slot_id = sr.slot_id;
+            self.vm.release_sksm_wns_of(&self.render_stamp_slot);
+            sr.unbind_vm(&self.vm);
+            drop(sr);
+            self.fw.return_sksm_render_graph(slot_id, None);
+        }
+        if let Some(mut sib) = rend_sib {
+            let slot_id = sib.graph.slot_id;
+            self.vm.release_sksm_wns_of(&sib.slot);
+            sib.graph.unbind_vm(&self.vm);
+            drop(sib.graph);
+            sib.slot.drain_retired_timestamps();
+            self.fw.return_sksm_render_graph(slot_id, None);
+            drop(sib.claim);
+        }
+        drop(rend_claim);
+        ctx.reset_for_cold_hib_locked();
+        self.cold_hib_epoch.store(cur, Ordering::Release);
+    }
+    /// Rebuild base compute/render graphs when deferred backlog work wakes after a cold
+    /// hibernation restart cleared pre-hibernation graphs.
+    fn ensure_backlog_sksm_graphs(
+        &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+    ) -> Result {
+        let compute_pkt = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+        let (need_comp, need_rend) = {
+            let g = self.inner.lock();
+            if !g.kept_any() || g.closed != Closed::Open || self.vm.is_faulted() {
+                return Ok(());
+            }
+            let mut has_comp = false;
+            let mut has_rend = false;
+            for d in g.backlog.iter().flat_map(Fifo::iter) {
+                for cmd in d.cmds.iter().skip(d.next) {
+                    if cmd.pkt_type == compute_pkt {
+                        has_comp = true;
+                    } else {
+                        has_rend = true;
+                    }
+                }
+            }
+            (has_comp && g.sksm_compute.is_none(), has_rend && g.sksm_render.is_none())
+        };
+        if need_comp {
+            let qid = self.compute_qid()?;
+            let sc = SksmComputeGraph::checkout_or_create(
+                ddev, &self.fw, &self.vm, self.spec, qid, &self.policy, self.owner_pid,
+                self.sksm_ctx()?, &self.stamp_slot,
+            )?;
+            let extra = {
+                let mut g = self.inner.lock();
+                if g.closed == Closed::Open && !self.vm.is_faulted() && g.sksm_compute.is_none() {
+                    g.sksm_compute = Some(sc);
+                    None
+                } else { Some(sc) }
+            };
+            if let Some(sc) = extra {
+                let _ = self.release_sksm_compute(sc, &self.stamp_slot, &mut None, false);
+            }
+            self.ensure_sksm_compute_bulk_unlocked(ddev, 0)?;
+        }
+        if need_rend {
+            let claim = self.quota.claim(QuotaKind::SksmRenderGraph)?;
+            {
+                let mut g = self.inner.lock();
+                if g.sksm_render.is_none() && g.sksm_render_claim.is_none() {
+                    g.sksm_render_claim = Some(claim);
+                }
+            }
+            let sr = SksmRenderGraph::checkout_or_create(
+                ddev, self.fw.clone(), &self.vm, self.spec, &self.policy,
+                self.owner_pid, self.sksm_ctx()?, &self.render_stamp_slot, 0,
+            )?;
+            let extra = {
+                let mut g = self.inner.lock();
+                if g.closed == Closed::Open && !self.vm.is_faulted() && g.sksm_render.is_none() {
+                    g.sksm_render = Some(sr);
+                    None
+                } else { Some(sr) }
+            };
+            if let Some(sr) = extra {
+                let _ = self.release_sksm_render(sr, &self.render_stamp_slot, &mut None, false);
+            }
+            self.ensure_sksm_render_bulk_unlocked(ddev, 0)?;
+        }
+        Ok(())
+    }
     fn release_context(
         &self, used: bool, failed: bool, drained: impl Fn() -> bool,
         acks_pending: impl Fn(&Firmware) -> bool,
@@ -14800,6 +14973,9 @@ impl PinnedDrop for Queue {
         let of = self.out_fence.swap(core::ptr::null_mut(), Ordering::AcqRel);
         // SAFETY: `out_fence` holds only `OutFence::into_raw` pointers, owned by the slot.
         drop(unsafe { shim::OutFence::from_raw(of) });
+        if !self.spec.is_classic_or_tier3() {
+            self.reset_stale_cold_hib_graphs();
+        }
         let (held, stray) = {
             let mut g = self.inner.lock();
             if g.closed.close(false) {

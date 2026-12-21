@@ -3998,6 +3998,7 @@ struct OwnedInitData {
     _objs: KVec<FwObj>,
     _v26: Option<KBox<V26Buffers>>,
     bundle_idx: Option<usize>,
+    compute_sched_idx: Option<usize>,
     comp_ring0_idx: Option<usize>,
     comp_ring1_idx: Option<usize>,
     data: InitData,
@@ -5014,6 +5015,8 @@ pub(crate) struct Firmware {
     raw_dev: *mut bindings::device,
     spec: &'static ChipSpec,
     profile: &'static AbiProfile,
+    topo: Topology,
+    opp: KBox<OppTable>,
     uat: Arc<Uat>,
     ledger: Arc<crate::gem::Ledger>,
     #[pin]
@@ -5274,6 +5277,7 @@ pub(crate) struct Firmware {
     sleep_paused: AtomicBool,
     s2idle_paused: AtomicBool,
     sleep_epoch: AtomicU64,
+    cold_hib_epoch: AtomicU64,
     hib_state: AtomicU8,
     /// A resume from disk power-cycled the GPU: the boot that resumed the image staged its
     /// firmware anew and left the ASC CPUs halted, so teardown must not touch the hardware.
@@ -5317,6 +5321,7 @@ fn new_owned_init_data(profile: &'static AbiProfile) -> Result<KBox<OwnedInitDat
             _objs: KVec::new(),
             _v26: None,
             bundle_idx: None,
+            compute_sched_idx: None,
             comp_ring0_idx: None,
             comp_ring1_idx: None,
             data: InitData {
@@ -5575,7 +5580,7 @@ impl Firmware {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn boot(
         raw_dev: *mut bindings::device, profile: &'static AbiProfile,
-        spec: &'static ChipSpec, topo: &Topology, opp: &OppTable, uat: Arc<Uat>,
+        spec: &'static ChipSpec, topo: Topology, opp: KBox<OppTable>, uat: Arc<Uat>,
         ledger: Arc<crate::gem::Ledger>, asc: IoRegion, sgx: IoRegion,
     ) -> Result<Arc<Self>> {
         let pool = FwPool::new(raw_dev, spec, uat.clone())?;
@@ -5756,7 +5761,7 @@ impl Firmware {
             };
         let fw = Arc::pin_init(
             pin_init!(Self {
-                raw_dev, spec, profile, uat, ledger,
+                raw_dev, spec, profile, topo, opp, uat, ledger,
                 _cached_pool <- directory.read_only_file(c"cached_pool", view),
                 pool, _sgx: sgx, _asc: asc, sgx_phys, sgx_base, sgx_size, asc_base, asc_size,
                 mbox_pri, mbox_sec, rtk_pri: AtomicU64::new(0), rtk_sec: AtomicU64::new(0),
@@ -5914,6 +5919,7 @@ impl Firmware {
                 stage_a_commit: AtomicU64::new(0), stage_a_saved_ps: AtomicU32::new(0),
                 sleep_paused: AtomicBool::new(false), s2idle_paused: AtomicBool::new(false),
                 sleep_epoch: AtomicU64::new(0),
+                cold_hib_epoch: AtomicU64::new(0),
                 hib_state: AtomicU8::new(crate::sleep::HibState::Running as u8),
                 hib_lost: AtomicBool::new(false),
                 last_j813_fragment: AtomicU64::new(0),
@@ -5945,7 +5951,7 @@ impl Firmware {
                 &fw.tier3_recheck_timer,
                 shim::hrtimer_alloc(tier3_recheck_timer_cb, ctx).cast(),
             )?;
-            fw.boot_tier3(topo, &fw._asc, &fw._sgx)?;
+            fw.boot_tier3(&fw.topo, &fw._asc, &fw._sgx)?;
         } else if spec.is_classic() {
             add_work(&fw.classic_reclaim_work, classic_reclaim_work_cb)?;
             add_dwork(&fw.classic_scrub_work, classic_scrub_work_cb)?;
@@ -5954,7 +5960,7 @@ impl Firmware {
                 &fw.classic_coalesce_timer,
                 shim::hrtimer_alloc(classic_coalesce_timer_cb, ctx).cast(),
             )?;
-            fw.boot_classic(topo, opp, &fw._asc)?;
+            fw.boot_classic(&fw.topo, &fw.opp, &fw._asc)?;
         } else {
             let rtw = shim::rt_worker_alloc();
             put_ptr(&fw.sksm_rt_worker, rtw.cast())?;
@@ -5967,7 +5973,7 @@ impl Firmware {
                 add_dwork(&fw.m5_idle_work, m5_gating_idle_work_cb)?;
                 add_dwork(&fw.m5_thermal_work, m5_thermal_work_cb)?;
             }
-            fw.boot_sksm(topo, opp, &fw._asc)?;
+            fw.boot_sksm(&fw.topo, &fw.opp, &fw._asc)?;
         }
         if fw.crashed.load(Ordering::Acquire) != 0 {
             fw.shutdown();
@@ -6311,8 +6317,10 @@ impl Firmware {
             put_u64(cs, 0x30, 0x0000_0000_ff00_0000);
         }
         let compute_sched_gpu_va = compute_sched.gpu_va;
-        mark_clean(owned._objs.len());
+        let compute_sched_idx = owned._objs.len();
+        mark_clean(compute_sched_idx);
         owned._objs.push(compute_sched, GFP_KERNEL)?;
+        owned.compute_sched_idx = Some(compute_sched_idx);
         let desc = || { self.pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true) };
         owned.data.pb_desc = push_buf(&mut owned._objs, desc()?)?;
         let pp_obj = if self.spec.is_hal400() {
@@ -13086,6 +13094,8 @@ impl Firmware {
 
     pub(crate) fn sleep_epoch(&self) -> u64 { self.sleep_epoch.load(Ordering::Acquire) }
 
+    pub(crate) fn cold_hib_epoch(&self) -> u64 { self.cold_hib_epoch.load(Ordering::Acquire) }
+
     #[inline]
     pub(crate) fn last_j813_fragment(&self) -> u64 {
         self.last_j813_fragment.load(Ordering::Acquire)
@@ -13674,6 +13684,239 @@ impl Firmware {
         }
     }
 
+    fn hib_cold_inplace_supported(&self) -> bool {
+        !self.spec.is_classic_or_tier3()
+            && self.spec.uat_mode == UatMode::PublishedRoots
+            && sksm_j813_defer_eps(self.spec)
+            && !self.spec.is_hal400()
+            && !self.spec.is_sksm_v26b123()
+            && !self.raw_dev.is_null()
+            && self.rtk_pri.load(Ordering::Acquire) != 0
+    }
+
+    #[inline(never)]
+    fn reinit_sksm_initdata(
+        &self,
+    ) -> Result<(u64, u64, *mut FwRingState, *mut FwRingState)> {
+        let mut store = self.init_store.lock();
+        let owned = (*store).as_deref_mut().ok_or(ENODEV)?;
+        for obj in owned._objs.iter() {
+            if !obj.cpu.is_null() && obj.size != 0 {
+                // SAFETY: `obj.cpu` covers `obj.size` bytes of coherent DMA memory while
+                // firmware is halted during cold hibernation restart.
+                unsafe { core::ptr::write_bytes(obj.cpu, 0, obj.size) };
+            }
+        }
+        if let Some(cs) = owned.compute_sched_idx.and_then(|i| owned._objs.get(i)) {
+            if !cs.cpu.is_null() && cs.size >= 0x40 {
+                // SAFETY: `cs.cpu` is a 16 KiB coherent DMA page.
+                unsafe {
+                    let s = core::slice::from_raw_parts_mut(cs.cpu, 0x40);
+                    put_u64(s, 0x00, 0x0000_0100_0000_ffff);
+                    put_u64(s, 0x20, 0x0002_0000_0000_0000);
+                    put_u64(s, 0x30, 0x0000_0000_ff00_0000);
+                }
+            }
+        }
+        initdata::populate_mmio_regmap(
+            self.spec, self.sgx_phys, Some(&self.uat),
+            // SAFETY: firmware is halted and `init_store` is exclusively locked.
+            unsafe { owned.data.bundle.as_mut_slice() },
+        );
+        initdata::populate_sksm_bundle(
+            self.spec, &self.topo, Some(&self.uat), &self.opp, &mut owned.data,
+        );
+        for obj in owned._objs.iter() {
+            obj.clean_all();
+        }
+        shim::dsb_sy();
+
+        let (root_va, log_va, pri_ctrl, sec_ctrl) = (
+            owned.data.root.gpu_va,
+            owned.data.log_buf.gpu_va,
+            owned.data.pri_ctrl_state,
+            owned.data.sec_ctrl_state,
+        );
+        self.publish_init_ptrs(&owned.data);
+        let publish_stats = |ev: *mut FwRingState, tr: &AtomicU64, st: &AtomicU64| {
+            let s = ev.cast::<u8>();
+            let at = |off| if s.is_null() { 0 } else { s.wrapping_add(off) as usize as u64 };
+            tr.store(at(0x200), Ordering::Release);
+            st.store(at(0x240), Ordering::Release);
+        };
+        publish_stats(owned.data.event_state, &self.trace_state_ptr, &self.stats_state_ptr);
+        publish_stats(
+            owned.data.sec_event_state, &self.sec_trace_state_ptr, &self.sec_stats_state_ptr,
+        );
+        {
+            let mut scan = self.comp_scan.lock();
+            scan.next = 0;
+            scan.seen.fill(0);
+            scan.unfinished = [None; COMP_UNFINISHED];
+            scan.resynced_at = 0;
+        }
+        {
+            let mut tx = self.sksm_tx.lock();
+            tx.work_prod = [0; 12];
+            tx.work_reserved = [0; 12];
+            tx.work_states = owned.data.work_states;
+            tx.work_rings = owned.data.work_rings;
+            tx.devctl_prod = u32::from(!self.spec.is_sksm_v26b123());
+            tx.devctl_posted = u64::from(!self.spec.is_sksm_v26b123());
+            tx.control_released = 0;
+        }
+        self.sksm_qos.reset_for_cold_hib();
+        self.sksm_qos.set_table(owned.data.qos.cpu);
+        for ts in self.qid_ts.iter() { ts.store(0, Ordering::Release); }
+        self.sksm_pb_token.store(1, Ordering::Release);
+        self.render_release_pending.store(false, Ordering::Release);
+        self.m5_hist_seq.store(0, Ordering::Release);
+        self.m5_hist_gen.store(0, Ordering::Release);
+        self.m5_hist_period.store(0, Ordering::Release);
+        self.m5_hist_count.store(0, Ordering::Release);
+        self.clear_idle_fl_slots();
+        for slot in self.sksm_pblock_cpu.iter() { slot.store(0, Ordering::Release); }
+        for slot in self.sksm_queue_va.iter() { slot.store(0, Ordering::Release); }
+        self.sksm_comp_graphs.lock().clear();
+        self.sksm_render_graphs.lock().graphs.clear();
+        self.killed_sched_pages.lock().pages.clear();
+        drop(core::mem::take(&mut *self.held_kills.lock()));
+        {
+            let mut acks = self.channel_acks.lock();
+            acks.head = 0;
+            acks.tail = 0;
+            acks.overflow.fill(0);
+            acks.consumed_at = 0;
+        }
+        {
+            let mut cookies = self.killed_cookies.lock();
+            cookies.ring.fill(0);
+            cookies.head = 0;
+        }
+        {
+            let mut tvb = self.sksm_tvb_queue.lock();
+            tvb.head = 0;
+            tvb.tail = 0;
+            tvb.blocked = false;
+        }
+        self.last_j813_fragment.store(0, Ordering::Release);
+        self.sksm_compute_active.store(false, Ordering::Release);
+        self.m5_gating_held.store(false, Ordering::Release);
+        self.init_acked.store(false, Ordering::Release);
+        self.power_on_done.store(false, Ordering::Release);
+        self.pool.reset_cached_released();
+        self.reset_statistics();
+        Ok((root_va, log_va, pri_ctrl, sec_ctrl))
+    }
+
+    #[inline(never)]
+    fn hib_cold_restore_sksm(&self) -> Result {
+        if !self.hib_cold_inplace_supported() || !self.is_healthy() || self.stopped() {
+            return Err(ENODEV);
+        }
+        let t0 = shim::timer_ns();
+        let dual_asc = self.spec.has_flag(CHIP_F_DUAL_ASC);
+        let await_ack = self.spec.has_flag(CHIP_F_SKSM_AWAIT_ACK);
+        let rtk_pri = self.acquire_rtk_pri().ok_or(ENODEV)?;
+        let pri = rtk_pri.ptr;
+        let sec = if dual_asc {
+            let p = load_ptr::<bindings::apple_rtkit>(&self.rtk_sec);
+            if p.is_null() { return Err(ENODEV); }
+            Some(p)
+        } else { None };
+
+        /* Drop stale started marks from the pre-image boot (hardware is halted after power-off)
+         * and reset RTKit sessions while keeping their retained host/placed buffers. */
+        shim::mbox_forget_cpu(self.mbox_sec);
+        shim::mbox_forget_cpu(self.mbox_pri);
+        if let Some(s) = sec {
+            to_result(shim::rtkit_reinit_cold(s))?;
+        }
+        to_result(shim::rtkit_reinit_cold(pri))?;
+
+        self.uat.cold_restore_prepare()?;
+        self.sksm_preboot_hw_setup()?;
+        if let Some(s) = sec {
+            Self::start_sksm_asc(s, self.mbox_sec, None, false, false)?;
+        }
+        Self::start_sksm_asc(pri, self.mbox_pri, Some(&self._asc), false, false)?;
+        if sksm_gating_clear_stage(self.spec) == SksmGatingClear::PostAsc
+            && !self.sgx_base.is_null()
+            && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64 {
+            self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0x6, 0, false);
+            shim::dsb_sy();
+        }
+
+        let (roots, fw_l2, links) = self.uat.cold_restore_reattach()?;
+        let (root_va, log_va, pri_ctrl, sec_ctrl) = self.reinit_sksm_initdata()?;
+        self.uat.sync_and_mirror();
+        self.sksm_postboot_hw_setup();
+
+        if let Some(s) = sec {
+            // SAFETY: `s` is live and `log_va` is a mapped 64 KiB FW buffer.
+            unsafe {
+                rtkit_send(s, regs::EP_CRASHLOG, regs::rtkit_msg_log_buffer(log_va, 0x8000))
+            }?;
+        }
+        // SAFETY: `pri` is live and `log_va + 0x8000` is mapped.
+        unsafe {
+            rtkit_send(
+                pri, regs::EP_CRASHLOG, regs::rtkit_msg_log_buffer(log_va + 0x8000, 0x8000),
+            )
+        }?;
+        if let Some(s) = sec {
+            Self::start_sksm_eps(s)?;
+            self.send_sksm_initdata(s, root_va + 0x8000, await_ack)?;
+            // SAFETY: `s` is live during cold restore.
+            let _ = unsafe {
+                rtkit_send_raw(s, regs::EP_DOORBELL, regs::RTKIT_MSG_POWER_ON_DONE)
+            };
+        }
+        Self::start_sksm_eps(pri)?;
+        self.send_sksm_initdata(pri, root_va, await_ack)?;
+        // SAFETY: `pri` is live during cold restore.
+        let _ = unsafe {
+            rtkit_send_raw(pri, regs::EP_DOORBELL, regs::RTKIT_MSG_POWER_ON_DONE)
+        };
+        for rtk in [Some(pri), sec].into_iter().flatten() {
+            // SAFETY: both RTKit instances are live during cold restore.
+            let _ = unsafe {
+                rtkit_send_raw(rtk, regs::EP_DOORBELL, regs::RTKIT_MSG_POWER_ON_DONE)
+            };
+        }
+        let retired_at = |ctrl: *mut FwRingState, target: u32| {
+            if ctrl.is_null() { return true; }
+            shim::flush_inval_range(ctrl.cast::<u8>(), core::mem::size_of::<FwRingState>());
+            // SAFETY: both controllers point into live coherent ring state.
+            unsafe {
+                u32::from_le(core::ptr::read_volatile(&raw const (*ctrl).consumer)) == target
+                    && u32::from_le(core::ptr::read_volatile(&raw const (*ctrl).completion))
+                        == target
+            }
+        };
+        self.poll_boot(100, 1000, || {
+            retired_at(pri_ctrl, 1) && (!dual_asc || retired_at(sec_ctrl, 1))
+        })?;
+        let user_ttbats = self.uat.cold_restore_user_ttbat()?;
+        self.cold_hib_epoch.fetch_add(1, Ordering::AcqRel);
+        self.sleep_epoch.fetch_add(1, Ordering::AcqRel);
+        self.hib_state.store(crate::sleep::HibState::Running as u8, Ordering::Release);
+        self.unpause_sleep();
+        self.stage_a_resume_workers();
+        #[cfg(CONFIG_APPLE_PMP_REPORT)]
+        self.request_pmp_agx();
+        let elapsed_us = shim::timer_ns().saturating_sub(t0) / 1000;
+        if let Some(dev) = self.dev() {
+            dev_info!(
+                dev,
+                "hibernation cold restore: SKSM restarted in place (epoch={}, roots={:#x} {:#x} {:#x}, fw_l2={:#x}, {} links, {} user ASIDs, {} us)\n",
+                self.cold_hib_epoch.load(Ordering::Acquire),
+                roots[0], roots[1], roots[2], fw_l2, links, user_ttbats, elapsed_us,
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn hib_freeze(&self) -> Result {
         let cur = crate::sleep::HibState::from_u8(self.hib_state.load(Ordering::Acquire));
         let healthy = self.is_healthy() && !self.stopped();
@@ -13682,6 +13925,13 @@ impl Firmware {
             crate::sleep::HibFreezeAction::Quiesce => {
                 self.stage_c_drain()?;
                 self.stage_a_pause_workers();
+                if self.hib_cold_inplace_supported() {
+                    if let Err(e) = self.uat.snapshot_hib() {
+                        self.stage_a_resume_workers();
+                        self.unpause_sleep();
+                        return Err(e);
+                    }
+                }
                 self.hib_state.store(crate::sleep::HibState::Frozen as u8, Ordering::Release);
                 Ok(())
             }
@@ -13699,6 +13949,7 @@ impl Firmware {
             crate::sleep::hib_thaw_action(cur, self.is_healthy()),
             crate::sleep::HibRestoreAction::ThawInPlace
         ) {
+            self.uat.clear_hib_snapshot();
             self.hib_state.store(crate::sleep::HibState::Running as u8, Ordering::Release);
             self.stage_a_resume_workers();
             self.unpause_sleep();
@@ -13707,20 +13958,36 @@ impl Firmware {
 
     pub(crate) fn hib_restore_noirq(&self, restored_cold: i32) {
         let cur = crate::sleep::HibState::from_u8(self.hib_state.load(Ordering::Acquire));
-        if matches!(
-            crate::sleep::hib_restore_action(cur, restored_cold, self.is_healthy()),
-            crate::sleep::HibRestoreAction::ContainCold
+        match crate::sleep::hib_restore_action_for(
+            cur, restored_cold, self.is_healthy(), self.hib_cold_inplace_supported(),
         ) {
-            self.hib_state.store(crate::sleep::HibState::Contained as u8, Ordering::Release);
-            self.sleep_paused.store(true, Ordering::Release);
-            self.crashed.store(1, Ordering::Release);
+            crate::sleep::HibRestoreAction::ColdRestoreInPlace => {
+                self.hib_state.store(crate::sleep::HibState::ColdPending as u8, Ordering::Release);
+                self.sleep_paused.store(true, Ordering::Release);
+            }
+            crate::sleep::HibRestoreAction::ContainCold => {
+                self.hib_state.store(crate::sleep::HibState::Contained as u8, Ordering::Release);
+                self.sleep_paused.store(true, Ordering::Release);
+                self.crashed.store(1, Ordering::Release);
+            }
+            crate::sleep::HibRestoreAction::ThawInPlace | crate::sleep::HibRestoreAction::Noop => {}
         }
     }
 
     pub(crate) fn hib_restore(&self, restored_cold: i32) {
         let cur = crate::sleep::HibState::from_u8(self.hib_state.load(Ordering::Acquire));
-        match crate::sleep::hib_restore_action(cur, restored_cold, self.is_healthy()) {
+        match crate::sleep::hib_restore_action_for(
+            cur, restored_cold, self.is_healthy(), self.hib_cold_inplace_supported(),
+        ) {
+            crate::sleep::HibRestoreAction::ColdRestoreInPlace => {
+                /* Defer the actual SKSM cold boot to .complete once all suppliers (pmgr,
+                 * apple-mbox, apple-pmp, apple-clpc, apple-dcp) have restored, while userspace
+                 * tasks are still frozen. */
+                self.hib_state.store(crate::sleep::HibState::ColdPending as u8, Ordering::Release);
+                self.sleep_paused.store(true, Ordering::Release);
+            }
             crate::sleep::HibRestoreAction::ContainCold => {
+                self.uat.clear_hib_snapshot();
                 self.hib_state.store(crate::sleep::HibState::Contained as u8, Ordering::Release);
                 self.crashed.store(1, Ordering::Release);
                 /* > 0: the boot that resumed the image started from power-off and staged a fresh
@@ -13823,6 +14090,29 @@ impl Firmware {
     }
 
     pub(crate) fn stage_a_complete(&self) {
+        if matches!(
+            crate::sleep::HibState::from_u8(self.hib_state.load(Ordering::Acquire)),
+            crate::sleep::HibState::ColdPending
+        ) {
+            if let Err(e) = self.hib_cold_restore_sksm() {
+                if let Some(dev) = self.dev() {
+                    dev_err!(
+                        dev,
+                        "hibernation cold restore: in-place SKSM restart failed ({:?}); containing until reboot\n",
+                        e,
+                    );
+                }
+                self.uat.clear_hib_snapshot();
+                self.hib_state.store(crate::sleep::HibState::Contained as u8, Ordering::Release);
+                self.crashed.store(1, Ordering::Release);
+                self.fail_stop_with(
+                    ENODEV,
+                    "hibernation cold restore: in-place SKSM restart failed; contained until reboot",
+                );
+                self.unpause_sleep();
+            }
+            return;
+        }
         let commit: *mut c_void = swap_ptr(&self.stage_a_commit);
         let auto_live = self.stage_a.lock().is_auto_live();
         let mut saved_ps = self.stage_a_saved_ps.load(Ordering::Acquire);

@@ -239,6 +239,7 @@ int aurora_shim_mbox_check_lifecycle(struct device *dev, int idx);
 int aurora_shim_mbox_start_cpu(struct apple_mbox *mbox);
 bool aurora_shim_mbox_stop_cpu(struct apple_mbox *mbox);
 void aurora_shim_mbox_forget_cpu(struct apple_mbox *mbox);
+int aurora_shim_rtkit_reinit_cold(struct apple_rtkit *rtk);
 int aurora_shim_hib_reprobe(struct device *dev);
 int aurora_shim_psd_set(struct device *dev, const char *name, u32 target);
 int aurora_shim_rtkit_boot_with_log(struct apple_rtkit *rtk, u64 log_msg,
@@ -2936,6 +2937,13 @@ int aurora_shim_mbox_start_cpu(struct apple_mbox *mbox) { return 0; }
 bool aurora_shim_mbox_stop_cpu(struct apple_mbox *mbox) { return false; }
 void aurora_shim_mbox_forget_cpu(struct apple_mbox *mbox) {}
 #endif
+
+int aurora_shim_rtkit_reinit_cold(struct apple_rtkit *rtk)
+{
+	if (!rtk)
+		return -ENODEV;
+	return apple_rtkit_reinit_cold_retaining_buffers(rtk);
+}
 
 int aurora_shim_hib_reprobe(struct device *dev)
 {
