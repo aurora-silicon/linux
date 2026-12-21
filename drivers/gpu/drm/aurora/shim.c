@@ -50,6 +50,7 @@
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
 #include <linux/soc/apple/clpc.h>
+#include <linux/soc/apple/display.h>
 #include <linux/soc/apple/mailbox.h>
 #include <linux/soc/apple/pmgr-misc.h>
 #include <linux/soc/apple/pmgr-pwrstate.h>
@@ -241,6 +242,7 @@ int aurora_shim_psd_set(struct device *dev, const char *name, u32 target);
 int aurora_shim_rtkit_boot_with_log(struct apple_rtkit *rtk, u64 log_msg,
 				    const atomic_t *shmem_ready,
 				    const atomic_t *crashed);
+int aurora_shim_display_prepare(struct device *dev, const char *compat);
 u64 aurora_shim_sys_ram_bytes(void);
 u64 aurora_shim_available_bytes(void);
 u64 aurora_shim_timer_freq(void);
@@ -3112,6 +3114,24 @@ int aurora_shim_of_read_u32_array(struct device *dev, const char *prop,
 	if (!dev || !dev->of_node)
 		return -ENODEV;
 	return of_property_read_u32_array(dev->of_node, prop, out, count);
+}
+
+/* As in the G16 backend, only a native display handed over this boot
+ * must be published before we power the GPU. Otherwise keep the boot fb.
+ */
+int aurora_shim_display_prepare(struct device *dev, const char *compat)
+{
+#if IS_ENABLED(CONFIG_DRM_APPLE)
+	struct device_node *np = of_find_compatible_node(NULL, NULL, compat);
+	int ret = 0;
+
+	if (np && of_device_is_available(np))
+		ret = apple_drm_link_device(dev, np);
+	of_node_put(np);
+	return ret;
+#else
+	return 0;
+#endif
 }
 
 int aurora_shim_of_read_u32_array_exact(struct device *dev, const char *prop,
