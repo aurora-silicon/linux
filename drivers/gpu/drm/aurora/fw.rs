@@ -13727,7 +13727,12 @@ impl Firmware {
                  * firmware (the probe deferred while the resume was pending, so it is halted).
                  * Probe again once tasks thaw, as at boot. Unknown (-ENODATA) stays contained. */
                 let reprobe = restored_cold > 0 && !self.raw_dev.is_null();
-                if reprobe { self.hib_lost.store(true, Ordering::Release); }
+                if reprobe {
+                    self.hib_lost.store(true, Ordering::Release);
+                    /* Hand shared DT tables to the next probe while tasks are still frozen,
+                     * before thaw can drop pre-hibernation FDs/VMs or trigger reprobe. */
+                    self.uat.detach();
+                }
                 self.fail_stop_with(
                     ENODEV,
                     if reprobe {

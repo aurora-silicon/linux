@@ -1636,6 +1636,12 @@ impl Uat {
     /// ASIDs of this instance are leaked from here on: its firmware is stopped or gone.
     pub(crate) fn detach(&self) {
         self.detached.store(true, Ordering::Release);
+        /* Every shared-table writer re-checks `is_detached()` under one of these locks;
+         * acquiring and releasing each in turn drains in-flight writers before returning. */
+        drop(self.kernel_pt.lock());
+        drop(self.kernel_lower_pt.lock());
+        drop(self.ppl_ap_lock.lock());
+        drop(self.asids.lock());
     }
 
     #[inline]
@@ -1970,19 +1976,19 @@ impl Uat {
         size: u64,
         attrs: u64,
     ) -> Result {
+        let mut kpt = self.kernel_pt.lock();
         if self.is_detached() {
             return Err(ENODEV);
         }
-        self.kernel_pt
-            .lock()
-            .map_fw_range(va_rel, phys, size, attrs)
+        kpt.map_fw_range(va_rel, phys, size, attrs)
     }
 
     pub(crate) fn map_kernel_fw_pages(&self, va_rel: u64, pages: &[u64], attrs: u64) -> Result {
+        let mut kpt = self.kernel_pt.lock();
         if self.is_detached() {
             return Err(ENODEV);
         }
-        self.kernel_pt.lock().map_fw_pages(va_rel, pages, attrs)
+        kpt.map_fw_pages(va_rel, pages, attrs)
     }
 
     pub(crate) fn map_kernel_fw_pages_with(
@@ -1991,20 +1997,19 @@ impl Uat {
         pages: &[u64],
         attr_for: impl FnMut(usize) -> u64,
     ) -> Result {
+        let mut kpt = self.kernel_pt.lock();
         if self.is_detached() {
             return Err(ENODEV);
         }
-        self.kernel_pt
-            .lock()
-            .map_fw_pages_with(va_rel, pages, attr_for)
+        kpt.map_fw_pages_with(va_rel, pages, attr_for)
     }
 
     pub(crate) fn unmap_kernel_fw_range(&self, va_rel: u64, size: u64) {
-        if self.is_detached() {
-            return;
-        }
         let freed = {
             let mut kpt = self.kernel_pt.lock();
+            if self.is_detached() {
+                return;
+            }
             let _ = kpt.unmap_range(va_rel, size);
             shim::dsb_sy();
             kpt.take_freed_pt()
@@ -2020,19 +2025,19 @@ impl Uat {
     }
 
     pub(crate) fn map_lower_fw_range(&self, va: u64, phys: u64, size: u64, attrs: u64) -> Result {
+        let mut klpt = self.kernel_lower_pt.lock();
         if self.is_detached() {
             return Err(ENODEV);
         }
-        self.kernel_lower_pt
-            .lock()
-            .map_fw_range(va, phys, size, attrs)
+        klpt.map_fw_range(va, phys, size, attrs)
     }
 
     pub(crate) fn map_lower_fw_pages(&self, va: u64, pages: &[u64], attrs: u64) -> Result {
+        let mut klpt = self.kernel_lower_pt.lock();
         if self.is_detached() {
             return Err(ENODEV);
         }
-        self.kernel_lower_pt.lock().map_fw_pages(va, pages, attrs)
+        klpt.map_fw_pages(va, pages, attrs)
     }
 
     pub(crate) fn unmap_lower_fw_range(&self, va: u64, size: u64) {
@@ -2042,11 +2047,11 @@ impl Uat {
     /// Unmap several lower-table ranges under one lock and one TLBI, freeing emptied tables
     /// only after the invalidation.
     pub(crate) fn unmap_lower_fw_ranges(&self, ranges: &[(u64, u64)]) {
-        if self.is_detached() {
-            return;
-        }
         let freed = {
             let mut klpt = self.kernel_lower_pt.lock();
+            if self.is_detached() {
+                return;
+            }
             for &(va, size) in ranges {
                 if va != 0 && size != 0 {
                     let _ = klpt.unmap_range(va, size);
@@ -2079,10 +2084,10 @@ impl Uat {
     /// mutual exclusion (`ppl_lock_locked`..`ppl_unlock_locked`). Serializes concurrent AP task
     /// callers (`alloc_asid`/`free_asid`) and hard-IRQ callers (`while_gpu_powered`).
     fn with_ppl_lock<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        let _irq = self.ppl_ap_lock.lock();
         if self.is_detached() {
             return None;
         }
-        let _irq = self.ppl_ap_lock.lock();
         if !self.ppl_lock_locked() {
             return None;
         }
@@ -2188,6 +2193,9 @@ impl Uat {
     pub(crate) fn pre_run_ppl_bootstrap(&self) {
         let kpt = self.kernel_pt.lock();
         let klpt = self.kernel_lower_pt.lock();
+        if self.is_detached() {
+            return;
+        }
         kpt.clean_all();
         klpt.clean_all();
 
@@ -2292,6 +2300,9 @@ impl Uat {
     /// PublishedRoots post-wake adoption of firmware's L1[2] L2 table + dual-ASC mirror.
     pub(crate) fn post_wake_adopt_published_roots(&self) -> Result<([u64; 3], u64)> {
         let mut kpt = self.kernel_pt.lock();
+        if self.is_detached() {
+            return Err(ENODEV);
+        }
         if !self.pagetables_cpu.is_null() && self.pagetables_wb {
             shim::flush_inval_range(self.pagetables_cpu, self.pagetables_size as usize);
         } else if kpt.l1_is_wb {
@@ -2365,15 +2376,15 @@ impl Uat {
     }
 
     pub(crate) fn sync_and_mirror(&self) {
-        if self.is_detached() {
-            return;
-        }
         /* Every write to the kernel and lower tables cleaned its own entries as it was made
          * (`PgTable` writers: `write_leaves`, `clear_range`, `reclaim_empty`, `get_l3`,
          * `prealloc_l2`, `adopt_l2`, a new table in `alloc_pt_page`), as stock cleans only the
          * slices `map_segments` wrote (pgtable.rs:1269-1271): no table page is cleaned whole here.
          * The barrier in the clean below and in the invalidation orders those cleans first. */
         let kpt = self.kernel_pt.lock();
+        if self.is_detached() {
+            return;
+        }
 
         if !self.secondary_l1_cpu.is_null() && !kpt.l1_cpu.is_null() {
             for i in 2..kpt.l1_count {
@@ -2403,11 +2414,11 @@ impl Uat {
         names: u64,
         owner: u64,
     ) -> Result<(u32, u8, u8)> {
-        if self.is_detached() {
-            return Err(ENODEV);
-        }
         let (slot, generation) = {
             let mut g = self.asids.lock();
+            if self.is_detached() {
+                return Err(ENODEV);
+            }
             let Some((free, _)) = pick_asid(!g.bitmap, &g.returns, &g.fences, names, witnessed)
             else {
                 return Err(ENOSPC);
@@ -2446,9 +2457,15 @@ impl Uat {
         if use_ppl {
             if self.with_ppl_lock(write_ttbat).is_none() {
                 self.asids.lock().bitmap &= !(1u64 << slot);
-                return Err(ETIMEDOUT);
+                return Err(if self.is_detached() { ENODEV } else { ETIMEDOUT });
             }
         } else {
+            let _irq = self.ppl_ap_lock.lock();
+            if self.is_detached() {
+                drop(_irq);
+                self.asids.lock().bitmap &= !(1u64 << slot);
+                return Err(ENODEV);
+            }
             write_ttbat();
         }
         self.tlbi_asid(slot as u32);
@@ -2502,15 +2519,16 @@ impl Uat {
                 shim::dsb_sy();
             }
         };
-        if self.is_detached() {
-            /* The next probe owns the TTBAT: leave its slot alone. */
-        } else if use_ppl {
-            if self.with_ppl_lock(clear_ttbat).is_none() {
+        if use_ppl {
+            if self.with_ppl_lock(clear_ttbat).is_none() && !self.is_detached() {
                 /* Do not modify TTBAT or recycle this ASID without the firmware handoff lock. */
                 return false;
             }
         } else {
-            clear_ttbat();
+            let _irq = self.ppl_ap_lock.lock();
+            if !self.is_detached() {
+                clear_ttbat();
+            }
         }
         {
             let mut g = self.asids.lock();
