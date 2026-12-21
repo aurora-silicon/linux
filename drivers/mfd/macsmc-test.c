@@ -2,6 +2,10 @@
 /* Included by macsmc.c; the command and SRAM transports are stubbed. */
 #include <kunit/device.h>
 #include <kunit/test.h>
+#include <linux/atomic.h>
+#include <linux/completion.h>
+#include <linux/kthread.h>
+#include <linux/sched/task.h>
 
 struct macsmc_test_context {
 	struct apple_smc smc;
@@ -10,6 +14,9 @@ struct macsmc_test_context {
 	int result;
 	unsigned int calls;
 	bool require_sram_lock;
+	bool require_polled;
+	atomic_t polled_missing;
+	unsigned int last_polled_count;
 	/* What the sleep tests saw, in order: keys read, values written, notices. */
 	u32 seen[8];
 	unsigned int seen_count;
@@ -29,6 +36,9 @@ static int macsmc_test_command(struct apple_smc *smc, u64 cmd, u64 arg,
 	struct macsmc_test_context *ctx = container_of(smc, struct macsmc_test_context, smc);
 
 	KUNIT_EXPECT_TRUE(kunit_get_current_test(), mutex_is_locked(&smc->mutex));
+	ctx->last_polled_count = smc->polled_count;
+	if (ctx->require_polled && !smc->polled_count)
+		atomic_inc(&ctx->polled_missing);
 	ctx->calls++;
 	if (cmd == SMC_MSG_WRITE_KEY) {
 		ctx->last_write_key = arg;
@@ -1089,9 +1099,110 @@ static void macsmc_sleep_pmvc_refused_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, get_unaligned((u32 *)ctx->shmem), SMC_PMVC_AWAKE);
 }
 
+struct macsmc_noirq_worker_ctx {
+	struct kunit *test;
+	struct apple_smc *smc;
+	struct completion ready;
+	struct completion go;
+	struct completion done;
+	int err;
+};
+
+static int macsmc_noirq_worker_fn(void *data)
+{
+	struct macsmc_noirq_worker_ctx *w = data;
+	u8 val = 1;
+	int i;
+
+	current->kunit_test = w->test;
+	complete(&w->ready);
+	wait_for_completion(&w->go);
+	for (i = 0; i < 64; i++) {
+		int ret = apple_smc_write_noirq(w->smc, SMC_KEY(TEST), &val, sizeof(val));
+
+		if (ret < 0 && !w->err)
+			w->err = ret;
+	}
+	current->kunit_test = NULL;
+	complete(&w->done);
+	return 0;
+}
+
+static void macsmc_write_noirq_polled_refcount_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct macsmc_noirq_worker_ctx workers[2];
+	struct task_struct *tasks[2];
+	u8 val = 1;
+	int i;
+
+	ctx->result = sizeof(val);
+	ctx->require_polled = true;
+	atomic_set(&ctx->polled_missing, 0);
+
+	/*
+	 * Simulate two overlapping noirq writers: caller B enables polled mode
+	 * before caller A finishes and disables it. Caller B's subsequent write
+	 * must still execute in polled mode.
+	 */
+	apple_smc_set_polled(&ctx->smc, true);
+	KUNIT_EXPECT_EQ(test, ctx->smc.polled_count, 1U);
+
+	KUNIT_EXPECT_EQ(test,
+			apple_smc_write_noirq(&ctx->smc, SMC_KEY(TEST), &val, sizeof(val)),
+			(int)sizeof(val));
+	KUNIT_EXPECT_EQ(test, ctx->last_polled_count, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->smc.polled_count, 1U);
+
+	KUNIT_EXPECT_EQ(test,
+			apple_smc_write(&ctx->smc, SMC_KEY(TEST), &val, sizeof(val)),
+			(int)sizeof(val));
+	KUNIT_EXPECT_EQ(test, ctx->last_polled_count, 1U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->polled_missing), 0);
+
+	apple_smc_set_polled(&ctx->smc, false);
+	KUNIT_EXPECT_EQ(test, ctx->smc.polled_count, 0U);
+
+	/* Exercise concurrent apple_smc_write_noirq() callers across threads. */
+	for (i = 0; i < ARRAY_SIZE(workers); i++) {
+		workers[i].test = test;
+		workers[i].smc = &ctx->smc;
+		workers[i].err = 0;
+		init_completion(&workers[i].ready);
+		init_completion(&workers[i].go);
+		init_completion(&workers[i].done);
+		tasks[i] = kthread_create(macsmc_noirq_worker_fn, &workers[i],
+					  "macsmc-noirq-%d", i);
+		KUNIT_ASSERT_FALSE(test, IS_ERR(tasks[i]));
+		get_task_struct(tasks[i]);
+		wake_up_process(tasks[i]);
+		KUNIT_ASSERT_NE(test,
+				wait_for_completion_timeout(&workers[i].ready,
+							    msecs_to_jiffies(1000)),
+				0UL);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(workers); i++)
+		complete(&workers[i].go);
+
+	for (i = 0; i < ARRAY_SIZE(workers); i++) {
+		KUNIT_EXPECT_NE(test,
+				wait_for_completion_timeout(&workers[i].done,
+							    msecs_to_jiffies(5000)),
+				0UL);
+		kthread_stop(tasks[i]);
+		put_task_struct(tasks[i]);
+		KUNIT_EXPECT_EQ(test, workers[i].err, 0);
+	}
+
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->polled_missing), 0);
+	KUNIT_EXPECT_EQ(test, ctx->smc.polled_count, 0U);
+}
+
 static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_radio_wake_relay_test),
 	KUNIT_CASE(macsmc_key_info_lock_test),
+	KUNIT_CASE(macsmc_write_noirq_polled_refcount_test),
 	KUNIT_CASE(macsmc_key_index_test),
 	KUNIT_CASE(macsmc_key_error_test),
 	KUNIT_CASE(macsmc_short_value_test),
