@@ -135,6 +135,7 @@ struct apple_scaler_ctx {
 	u32 sequence;
 
 	/* MSR23 geometry: the source region read, the destination region written. */
+	spinlock_t sel_lock;
 	struct v4l2_rect crop, compose;
 	struct v4l2_ctrl_handler hdl;
 	struct v4l2_ctrl *rotate_ctrl;
@@ -773,8 +774,10 @@ static int asc_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	if (ret)
 		return ret;
 
+	spin_lock(&ctx->sel_lock);
 	asc_fit_rect(&ctx->crop, ctx->src.width, ctx->src.height, &f->fmt.pix_mp);
 	asc_fit_rect(&ctx->compose, ctx->dst.width, ctx->dst.height, &dst);
+	spin_unlock(&ctx->sel_lock);
 	ctx->src = f->fmt.pix_mp;
 	ctx->dst = dst;
 	return 0;
@@ -795,20 +798,27 @@ static int asc_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 	ctx->dst_quant_req = req.quantization;
 	ctx->dst_width_req = req.width;
 	ctx->dst_height_req = req.height;
+	spin_lock(&ctx->sel_lock);
 	asc_fit_rect(&ctx->compose, ctx->dst.width, ctx->dst.height, &f->fmt.pix_mp);
+	spin_unlock(&ctx->sel_lock);
 	ctx->dst = f->fmt.pix_mp;
 	return 0;
 }
+
+static int msr23_job_of_sel(struct apple_scaler_ctx *ctx, struct msr23_job *job,
+			    const struct v4l2_rect *crop,
+			    const struct v4l2_rect *compose);
 
 /*
  * MSR23: crop on the OUTPUT queue is the part of the source read, compose on
  * the CAPTURE queue the part of the destination written. The engine leaves
  * the rest of the CAPTURE buffer as it is, so COMPOSE_PADDED is the compose
  * rectangle. Rectangles are even and at least 64 pixels, like the formats.
+ * Both may be updated between jobs while streaming; candidate rectangles are
+ * validated against the active formats and controls before taking effect.
  */
-static int asc_g_selection(struct file *file, void *priv, struct v4l2_selection *s)
+static int asc_g_selection_ctx(struct apple_scaler_ctx *ctx, struct v4l2_selection *s)
 {
-	struct apple_scaler_ctx *ctx = asc_file_to_ctx(file);
 	bool out = s->type == V4L2_BUF_TYPE_VIDEO_OUTPUT;
 
 	if (!out && s->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
@@ -817,7 +827,9 @@ static int asc_g_selection(struct file *file, void *priv, struct v4l2_selection 
 	case V4L2_SEL_TGT_CROP:
 		if (!out)
 			return -EINVAL;
+		spin_lock(&ctx->sel_lock);
 		s->r = ctx->crop;
+		spin_unlock(&ctx->sel_lock);
 		return 0;
 	case V4L2_SEL_TGT_CROP_DEFAULT:
 	case V4L2_SEL_TGT_CROP_BOUNDS:
@@ -829,7 +841,9 @@ static int asc_g_selection(struct file *file, void *priv, struct v4l2_selection 
 	case V4L2_SEL_TGT_COMPOSE_PADDED:
 		if (out)
 			return -EINVAL;
+		spin_lock(&ctx->sel_lock);
 		s->r = ctx->compose;
+		spin_unlock(&ctx->sel_lock);
 		return 0;
 	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
 	case V4L2_SEL_TGT_COMPOSE_BOUNDS:
@@ -841,20 +855,21 @@ static int asc_g_selection(struct file *file, void *priv, struct v4l2_selection 
 	return -EINVAL;
 }
 
-static int asc_s_selection(struct file *file, void *priv, struct v4l2_selection *s)
+static int asc_g_selection(struct file *file, void *priv, struct v4l2_selection *s)
 {
-	struct apple_scaler_ctx *ctx = asc_file_to_ctx(file);
+	return asc_g_selection_ctx(asc_file_to_ctx(file), s);
+}
+
+static int asc_s_selection_ctx(struct apple_scaler_ctx *ctx, struct v4l2_selection *s)
+{
 	bool out = s->type == V4L2_BUF_TYPE_VIDEO_OUTPUT;
 	const struct v4l2_pix_format_mplane *pix = out ? &ctx->src : &ctx->dst;
 	struct v4l2_rect r;
-	bool le;
+	bool le, streaming;
 
 	if (out ? s->target != V4L2_SEL_TGT_CROP :
 		  (s->type != V4L2_BUF_TYPE_VIDEO_CAPTURE || s->target != V4L2_SEL_TGT_COMPOSE))
 		return -EINVAL;
-	if (vb2_is_streaming(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)) ||
-	    vb2_is_streaming(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
-		return -EBUSY;
 	/* even: round outwards, or inwards when only V4L2_SEL_FLAG_LE is set */
 	le = (s->flags & (V4L2_SEL_FLAG_LE | V4L2_SEL_FLAG_GE)) == V4L2_SEL_FLAG_LE;
 	r.width = clamp_t(u32, le ? ALIGN_DOWN(s->r.width, 2) : ALIGN(s->r.width, 2),
@@ -863,12 +878,29 @@ static int asc_s_selection(struct file *file, void *priv, struct v4l2_selection 
 			   MSR23_MIN_SIZE, pix->height);
 	r.left = clamp_t(s32, le ? ALIGN(s->r.left, 2) : s->r.left & ~1, 0, pix->width - r.width);
 	r.top = clamp_t(s32, le ? ALIGN(s->r.top, 2) : s->r.top & ~1, 0, pix->height - r.height);
+	streaming = vb2_is_streaming(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)) ||
+		    vb2_is_streaming(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx));
+	if (streaming) {
+		struct msr23_job job;
+		int ret;
+
+		ret = msr23_job_of_sel(ctx, &job, out ? &r : NULL, out ? NULL : &r);
+		if (ret)
+			return ret;
+	}
+	spin_lock(&ctx->sel_lock);
 	if (out)
 		ctx->crop = r;
 	else
 		ctx->compose = r;
+	spin_unlock(&ctx->sel_lock);
 	s->r = r;
 	return 0;
+}
+
+static int asc_s_selection(struct file *file, void *priv, struct v4l2_selection *s)
+{
+	return asc_s_selection_ctx(asc_file_to_ctx(file), s);
 }
 
 static const struct v4l2_ioctl_ops asc_ioctl_ops = {
@@ -987,7 +1019,7 @@ static void asc_return_bufs(struct vb2_queue *q, enum vb2_buffer_state state)
 	}
 }
 
-static int msr23_job_of(const struct apple_scaler_ctx *ctx, struct msr23_job *job);
+static int msr23_job_of(struct apple_scaler_ctx *ctx, struct msr23_job *job);
 
 static void asc_grab_ctrls(struct apple_scaler_ctx *ctx, bool grab)
 {
@@ -1132,6 +1164,7 @@ static int asc_open(struct file *file)
 	if (!ctx)
 		return -ENOMEM;
 	ctx->asc = asc;
+	spin_lock_init(&ctx->sel_lock);
 	ctx->src.width = 1920;
 	ctx->src.height = 1080;
 	ctx->src.pixelformat = V4L2_PIX_FMT_NV12M;
@@ -1911,7 +1944,9 @@ static bool msr23_full(const struct v4l2_pix_format_mplane *f)
  * conversion the engine would do through R'G'B', which the builder does not
  * cover.
  */
-static int msr23_job_of(const struct apple_scaler_ctx *ctx, struct msr23_job *job)
+static int msr23_job_of_sel(struct apple_scaler_ctx *ctx, struct msr23_job *job,
+			    const struct v4l2_rect *crop,
+			    const struct v4l2_rect *compose)
 {
 	const struct v4l2_pix_format_mplane *s = &ctx->src, *d = &ctx->dst;
 	const struct asc_format *sf = asc_find_format(s->pixelformat);
@@ -1927,12 +1962,19 @@ static int msr23_job_of(const struct apple_scaler_ctx *ctx, struct msr23_job *jo
 	msr23_pic(&job->dst, d);
 	job->enc = msr23_enc(y);
 	job->full = msr23_full(y);
-	job->crop = ctx->crop;
-	job->compose = ctx->compose;
+	spin_lock(&ctx->sel_lock);
+	job->crop = crop ? *crop : ctx->crop;
+	job->compose = compose ? *compose : ctx->compose;
+	spin_unlock(&ctx->sel_lock);
 	job->rotate = ctx->rotate;
 	job->hflip = ctx->hflip;
 	job->vflip = ctx->vflip;
 	return msr23_check(job);
+}
+
+static int msr23_job_of(struct apple_scaler_ctx *ctx, struct msr23_job *job)
+{
+	return msr23_job_of_sel(ctx, job, NULL, NULL);
 }
 
 static dma_addr_t msr23_plane(const struct v4l2_pix_format_mplane *pix, struct vb2_buffer *vb,
@@ -2783,6 +2825,7 @@ struct apple_scaler_ctx *asc_kunit_alloc_ctx(struct apple_scaler *asc,
 	if (!ctx)
 		return NULL;
 	ctx->asc = asc;
+	spin_lock_init(&ctx->sel_lock);
 	ctx->fh.m2m_ctx = m2m_ctx;
 	ctx->src.width = 640;
 	ctx->src.height = 480;
@@ -2792,9 +2835,23 @@ struct apple_scaler_ctx *asc_kunit_alloc_ctx(struct apple_scaler *asc,
 	ctx->dst.height = 480;
 	ctx->dst.pixelformat = V4L2_PIX_FMT_ABGR32;
 	asc_fill(asc, &ctx->dst, &ctx->src, V4L2_PIX_FMT_ABGR32);
+	ctx->crop = asc_full_rect(&ctx->src);
+	ctx->compose = asc_full_rect(&ctx->dst);
 	return ctx;
 }
 EXPORT_SYMBOL_IF_KUNIT(asc_kunit_alloc_ctx);
+
+int asc_kunit_g_selection(struct apple_scaler_ctx *ctx, struct v4l2_selection *s)
+{
+	return asc_g_selection_ctx(ctx, s);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_g_selection);
+
+int asc_kunit_s_selection(struct apple_scaler_ctx *ctx, struct v4l2_selection *s)
+{
+	return asc_s_selection_ctx(ctx, s);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_s_selection);
 
 struct v4l2_pix_format_mplane *asc_kunit_q_fmt(struct apple_scaler_ctx *ctx, u32 type)
 {
