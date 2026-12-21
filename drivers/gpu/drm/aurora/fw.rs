@@ -8536,7 +8536,7 @@ impl Firmware {
 
     #[inline]
     fn note_m5_thermal_activity(&self) {
-        if !self.spec.is_m5_family() || self.spec.is_j813_forms() || !self.is_healthy() { return; }
+        if !self.spec.has_m5_thermal_governor() || !self.is_healthy() { return; }
         self.m5_thermal_active.store(true, Ordering::Relaxed);
         if !self.m5_thermal_armed.swap(true, Ordering::AcqRel) {
             shim::delayed_work_arm(self.m5_thermal_work(), M5_THERMAL_PERIOD_MS);
@@ -8818,7 +8818,7 @@ impl Firmware {
     }
 
     fn run_m5_thermal_tick(&self) {
-        if !self.spec.is_m5_family() || self.spec.is_j813_forms() { return; }
+        if !self.spec.has_m5_thermal_governor() { return; }
         if !self.is_healthy() {
             self.m5_thermal_armed.store(false, Ordering::Release);
             self.release_m5_thermal_outputs();
@@ -8837,15 +8837,20 @@ impl Firmware {
         let last = self.m5_thermal_last_activity_ns.load(Ordering::Relaxed);
         let idle = last == 0 || now_ns.saturating_sub(last) >= M5_THERMAL_IDLE_NS;
         // SAFETY: `pol` is 0x4000 bytes (`0x88 + 4`) and coherent WB `bundle` is 0x34000 bytes
-        // (`0x5380 + 0xad4 + 4 <= 0x34000`).
+        // (`0x5380 + 0xad4 + 4 <= 0x34000`). Invalidate the Region C cache line before sampling.
         let (live_budget, power_mw, clamped) = unsafe {
+            shim::flush_inval_range(pol.add(M5_REGION_C_POWER_BUDGET & !63), 64);
             let live_budget = u32::from_le(core::ptr::read_volatile(
                 pol.add(M5_REGION_C_POWER_BUDGET).cast::<u32>(),
             ));
             let base = bundle.add(M5_BUNDLE_POLICY_OFF);
-            let power_mw = u32::from_le(core::ptr::read_volatile(
-                base.add(M5_POLICY_GPU_POWER).cast::<u32>(),
-            ));
+            let power_mw = if self.spec.has_m5_policy_gpu_power() {
+                u32::from_le(core::ptr::read_volatile(
+                    base.add(M5_POLICY_GPU_POWER).cast::<u32>(),
+                ))
+            } else {
+                0
+            };
             let mask = u32::from_le(core::ptr::read_volatile(
                 base.add(M5_POLICY_LIMITER_MASK).cast::<u32>(),
             ));
@@ -8907,7 +8912,7 @@ impl Firmware {
     }
 
     fn stop_m5_thermal(&self) {
-        if !self.spec.is_m5_family() || self.spec.is_j813_forms() { return; }
+        if !self.spec.has_m5_thermal_governor() { return; }
         shim::delayed_work_cancel(self.m5_thermal_work());
         self.m5_thermal_active.store(false, Ordering::Release);
         self.m5_thermal_armed.store(false, Ordering::Release);
