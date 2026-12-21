@@ -36,9 +36,27 @@ properties:
   vcc-supply:
     description: Power supply for the sensor
 
+  read-only:
+    type: boolean
+    description:
+      The sensor is configured by another owner. The operating system only
+      reads the temperature register and never writes the configuration or
+      limit registers, including across system sleep.
+
 required:
   - compatible
   - reg
+
+allOf:
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              const: ti,tmp103
+    then:
+      properties:
+        read-only: false
 
 additionalProperties: false
 
@@ -58,5 +76,16 @@ examples:
             label = "somelabel";
             vcc-supply = <&supply>;
             #thermal-sensor-cells = <1>;
+        };
+    };
+  - |
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        temperature-sensor@70 {
+            compatible = "ti,tmp103";
+            reg = <0x70>;
+            read-only;
         };
     };
