@@ -521,7 +521,7 @@ mod tests {
             let be = flags.to_be_bytes();
             let h = SepHandoff::parse(|k| {
                 if k == c"csr-slot-flags" {
-                    Ok(&be)
+                    Ok(&be[..])
                 } else {
                     fixture(k)
                 }
@@ -609,7 +609,7 @@ mod tests {
         assert!(MblHeader::parse(&padded, &h).is_err());
         let mut ro = SepHandoff::parse(|k| {
             if k == c"csr-slot-flags" {
-                Ok(&[0; 4])
+                Ok(&[0u8; 4][..])
             } else {
                 fixture(k)
             }
