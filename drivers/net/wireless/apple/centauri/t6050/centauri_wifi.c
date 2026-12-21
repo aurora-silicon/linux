@@ -10,6 +10,7 @@
 #include <linux/rtnetlink.h>
 #include <linux/seq_file.h>
 #include <linux/unaligned.h>
+#include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <net/cfg80211.h>
 #include <net/regulatory.h>
@@ -111,6 +112,7 @@ struct centauri_t6050_wifi {
 	struct wireless_dev wdev;
 	struct net_device *netdev;
 	struct work_struct scan_work;
+	wait_queue_head_t scan_wait;
 	struct work_struct connect_work;
 	struct work_struct link_work;
 	bool irq_ready;
@@ -1227,8 +1229,9 @@ static void drain(struct centauri_t6050_wifi *wifi)
 				if (command == 0x80000030)
 					wifi->channels_seen++;
 				if (command == 0x80000005) {
-					wifi->scans_done++;
 					wifi->scan_status = status;
+					WRITE_ONCE(wifi->scans_done, wifi->scans_done + 1);
+					wake_up(&wifi->scan_wait);
 				}
 				if (command == 0x80000000 && wifi->connecting) {
 					wifi->connect_event = true;
@@ -1879,6 +1882,31 @@ static bool scan_transport_stopped(struct centauri_t6050_wifi *wifi)
 	return false;
 }
 
+/*
+ * The IRQ-driven link worker drains scan events while we drop the mutex.
+ * Check the rings ourselves at least once per minimum channel dwell in
+ * case an interrupt was missed. A stop still needs its completion even
+ * when the original scan has already been aborted.
+ */
+static void scan_wait_event(struct centauri_t6050_wifi *wifi, u32 done,
+			    unsigned long deadline, bool stopping_scan)
+{
+	unsigned long now = jiffies;
+	unsigned long dwell = msecs_to_jiffies(SCAN_ACTIVE_MIN_MS);
+
+	lockdep_assert_held(&wifi->lock);
+	if (!time_before(now, deadline))
+		return;
+
+	mutex_unlock(&wifi->lock);
+	wait_event_timeout(wifi->scan_wait,
+			   READ_ONCE(wifi->scans_done) != done ||
+			   READ_ONCE(wifi->stopping) ||
+			   (!stopping_scan && READ_ONCE(wifi->scan_abort)),
+			   min(dwell, deadline - now));
+	mutex_lock(&wifi->lock);
+}
+
 static int scan_stop_chunk(struct centauri_t6050_wifi *wifi, u32 done)
 {
 	unsigned long deadline;
@@ -1901,9 +1929,7 @@ static int scan_stop_chunk(struct centauri_t6050_wifi *wifi, u32 done)
 		drain(wifi);
 		if (wifi->scans_done != done)
 			return 0;
-		mutex_unlock(&wifi->lock);
-		usleep_range(1000, 2000);
-		mutex_lock(&wifi->lock);
+		scan_wait_event(wifi, done, deadline, true);
 	} while (time_before(jiffies, deadline));
 	if (scan_transport_stopped(wifi))
 		return -EIO;
@@ -2009,9 +2035,7 @@ static int scan_profile27(struct centauri_t6050_wifi *wifi)
 				ret = scan_stop_chunk(wifi, done);
 				return ret == -EIO ? -EIO : -ECANCELED;
 			}
-			mutex_unlock(&wifi->lock);
-			usleep_range(1000, 2000);
-			mutex_lock(&wifi->lock);
+			scan_wait_event(wifi, done, deadline, false);
 		} while (time_before(jiffies, deadline));
 		if (wifi->scans_done == done) {
 			if (scan_transport_stopped(wifi))
@@ -2087,13 +2111,19 @@ static int wifi_scan(struct wiphy *wiphy, struct cfg80211_scan_request *request)
 	return ret;
 }
 
+static void scan_request_abort(struct centauri_t6050_wifi *wifi)
+{
+	WRITE_ONCE(wifi->scan_abort, true);
+	wake_up(&wifi->scan_wait);
+}
+
 static void wifi_abort_scan(struct wiphy *wiphy, struct wireless_dev *wdev)
 {
 	struct centauri_t6050_wifi *wifi =
 		*(struct centauri_t6050_wifi **)wiphy_priv(wiphy);
 
 	if (wdev == &wifi->wdev)
-		WRITE_ONCE(wifi->scan_abort, true);
+		scan_request_abort(wifi);
 }
 
 static void cancel_scan(struct centauri_t6050_wifi *wifi)
@@ -2101,7 +2131,7 @@ static void cancel_scan(struct centauri_t6050_wifi *wifi)
 	struct cfg80211_scan_info info = { .aborted = true };
 	struct cfg80211_scan_request *request;
 
-	WRITE_ONCE(wifi->scan_abort, true);
+	scan_request_abort(wifi);
 	cancel_work_sync(&wifi->scan_work);
 	mutex_lock(&wifi->lock);
 	request = wifi->scan_request;
@@ -3386,7 +3416,7 @@ void centauri_t6050_wifi_leave(struct centauri_t6050 *c)
 		return;
 	}
 	WRITE_ONCE(wifi->connect_abort, true);
-	WRITE_ONCE(wifi->scan_abort, true);
+	scan_request_abort(wifi);
 	wiphy_lock(wifi->wiphy);
 	mutex_lock(&wifi->lock);
 	/*
@@ -3643,7 +3673,8 @@ static int alpha_resume_locked(struct centauri_t6050_wifi *wifi)
 {
 	int ret;
 
-	ASSERT_RTNL();
+	/* channels_apply() below; the regulatory notifier runs under it too. */
+	lockdep_assert_wiphy(wifi->wiphy);
 	lockdep_assert_held(&wifi->lock);
 	if (wifi->transport_sleep_sent) {
 		ret = alpha_transport_state(wifi, false);
@@ -3844,7 +3875,6 @@ static int alpha_suspend(struct centauri_t6050 *c,
 	cancel_delayed_work_sync(&wifi->ps_work);
 	atomic_set(&wifi->ps_pending, 0);
 
-	/* Match the regulatory notifier's lock order for suspend unwind. */
 	rtnl_lock();
 	/*
 	 * The interrupts are quiet, so nothing schedules rx_napi any more:
@@ -3854,6 +3884,8 @@ static int alpha_suspend(struct centauri_t6050 *c,
 	 */
 	if (READ_ONCE(wifi->rx_napi_on))
 		napi_synchronize(&wifi->rx_napi);
+	/* Match the regulatory notifier's lock order for suspend unwind. */
+	wiphy_lock(wifi->wiphy);
 	mutex_lock(&wifi->lock);
 	ret = alpha_transport_state(wifi, true);
 	if (!ret) {
@@ -3862,6 +3894,7 @@ static int alpha_suspend(struct centauri_t6050 *c,
 		wifi->ps_tx.last_unicast = 0;
 		wifi->transport_sleep_sent = true;
 		mutex_unlock(&wifi->lock);
+		wiphy_unlock(wifi->wiphy);
 		rtnl_unlock();
 		return 0;
 	}
@@ -3872,6 +3905,7 @@ static int alpha_suspend(struct centauri_t6050 *c,
 		wifi->command_failed = true;
 	}
 	mutex_unlock(&wifi->lock);
+	wiphy_unlock(wifi->wiphy);
 	rtnl_unlock();
 	return ret;
 
@@ -3906,9 +3940,11 @@ int centauri_t6050_wifi_resume(struct centauri_t6050 *c)
 	if (!wifi)
 		return 0;
 	rtnl_lock();
+	wiphy_lock(wifi->wiphy);
 	mutex_lock(&wifi->lock);
 	ret = alpha_resume_locked(wifi);
 	mutex_unlock(&wifi->lock);
+	wiphy_unlock(wifi->wiphy);
 	rtnl_unlock();
 	if (!ret)
 		ps_restart(wifi);
@@ -5234,6 +5270,7 @@ int centauri_t6050_wifi_register(struct centauri_t6050 *c)
 	spin_lock_init(&wifi->data_rx_lock);
 	spin_lock_init(&wifi->data_tx_lock);
 	skb_queue_head_init(&wifi->data_tx_queue);
+	init_waitqueue_head(&wifi->scan_wait);
 	INIT_WORK(&wifi->scan_work, scan_worker);
 	INIT_WORK(&wifi->connect_work, connect_worker);
 	INIT_WORK(&wifi->link_work, link_worker);
@@ -5328,9 +5365,9 @@ int centauri_t6050_wifi_register(struct centauri_t6050 *c)
 			    &wifi->system_caps_blob);
 	debugfs_create_file("data_stats", 0400, wifi->wiphy->debugfsdir, wifi,
 			    &data_stats_fops);
-	rtnl_lock();
+	wiphy_lock(wifi->wiphy);
 	channels_apply(wifi);
-	rtnl_unlock();
+	wiphy_unlock(wifi->wiphy);
 	wifi->wdev.wiphy = wifi->wiphy;
 	wifi->wdev.iftype = NL80211_IFTYPE_STATION;
 	wifi->wdev.netdev = wifi->netdev;
@@ -5375,7 +5412,7 @@ void centauri_t6050_wifi_unregister(struct centauri_t6050 *c)
 		return;
 	WRITE_ONCE(wifi->stopping, true);
 	WRITE_ONCE(wifi->connect_abort, true);
-	WRITE_ONCE(wifi->scan_abort, true);
+	scan_request_abort(wifi);
 	smp_store_release(&c->wifi, NULL);
 
 	for (unsigned int i = 0; i < c->alpha_irqs.count; i++)

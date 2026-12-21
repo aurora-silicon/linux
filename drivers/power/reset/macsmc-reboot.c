@@ -379,7 +379,7 @@ static int macsmc_reboot_probe_with_ops(struct platform_device *pdev,
 	if (!pdev->dev.of_node)
 		return -ENODEV;
 
-	reboot = devm_kzalloc(&pdev->dev, sizeof(*reboot), GFP_KERNEL);
+	reboot = devm_kzalloc_obj(&pdev->dev, *reboot);
 	if (!reboot)
 		return -ENOMEM;
 
@@ -396,8 +396,8 @@ static int macsmc_reboot_probe_with_ops(struct platform_device *pdev,
 		if (IS_ERR(cell)) {
 			if (PTR_ERR(cell) == -EPROBE_DEFER)
 				return -EPROBE_DEFER;
-			dev_warn(&pdev->dev, "Missing NVMEM cell %s (%ld)\n",
-				 nvmem_names[i], PTR_ERR(cell));
+			dev_warn(&pdev->dev, "Missing NVMEM cell %s (%pe)\n",
+				 nvmem_names[i], cell);
 			/* Non fatal, we'll deal with it */
 			cell = NULL;
 		}

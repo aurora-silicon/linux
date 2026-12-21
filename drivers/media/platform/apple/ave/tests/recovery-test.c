@@ -74,6 +74,34 @@ static void owners(void)
 	ave.ipc_fw_base = 0x1234;
 }
 
+#ifdef TEST_AVE_MPLANE
+#define test_cmd_process(c, slot, src, y, br, key, last) \
+	ave_cmd_process(c, slot, src, y, 0, br, key, last)
+static void test_slot_put_input(struct ave_slot *s)
+{
+	for (unsigned int i = 0; i < ARRAY_SIZE(s->input_mem); i++) {
+		ave_vb2_put(s->input_mem[i]);
+		s->input_mem[i] = NULL;
+	}
+}
+static bool test_slot_has_input(const struct ave_slot *s)
+{
+	return s->input_mem[0] != NULL;
+}
+#else
+#define test_cmd_process(c, slot, src, y, br, key, last) \
+	ave_cmd_process(c, slot, src, y, br, key, last)
+static void test_slot_put_input(struct ave_slot *s)
+{
+	ave_vb2_put(s->input_mem);
+	s->input_mem = NULL;
+}
+static bool test_slot_has_input(const struct ave_slot *s)
+{
+	return s->input_mem != NULL;
+}
+#endif
+
 static void buffer_failure(void)
 {
 	struct vb2_v4l2_buffer input[2][3] = {}, output[2][2] = {};
@@ -84,6 +112,7 @@ static void buffer_failure(void)
 	for (unsigned int i = 0; i < 2; i++) {
 		struct vb2_buffer *vb = &input[i][0].vb2_buf;
 
+		vb->num_planes = 1;
 		vb->planes[0].mem_priv = i ?
 			ave_vb2_memops.attach_dmabuf(vb, &dev, &imported, SZ_16K) :
 			ave_vb2_memops.alloc(vb, &dev, SZ_16K);
@@ -93,8 +122,8 @@ static void buffer_failure(void)
 		submit_ctx = &ctx[i];
 		submit_slot = 0;
 		mutex_lock(&ave.hw_lock);
-		assert(!ave_cmd_process(&ctx[i], 0, &input[i][0], 0, 0, false,
-					false));
+		assert(!test_cmd_process(&ctx[i], 0, &input[i][0], 0, 0, false,
+					 false));
 		mutex_unlock(&ave.hw_lock);
 		ctx[i].sess->slot[0].src = &input[i][0];
 		/* One idle owner and one with a firmware-owned frame. */
@@ -399,14 +428,15 @@ static void failed_submission(void)
 	owners();
 	mem = ave_vb2_memops.alloc(&input.vb2_buf, &dev, SZ_16K);
 	assert(!IS_ERR(mem));
+	input.vb2_buf.num_planes = 1;
 	input.vb2_buf.planes[0].mem_priv = mem;
 	submit_ctx = &ctx[0];
 	submit_slot = 0;
 	submit_result = -EIO;
 	mutex_lock(&ave.hw_lock);
-	assert(ave_cmd_process(&ctx[0], 0, &input, 0, 0, false, false) == -EIO);
+	assert(test_cmd_process(&ctx[0], 0, &input, 0, 0, false, false) == -EIO);
 	mutex_unlock(&ave.hw_lock);
-	assert(!ctx[0].sess->slot[0].src && ctx[0].sess->slot[0].input_mem);
+	assert(!ctx[0].sess->slot[0].src && test_slot_has_input(&ctx[0].sess->slot[0]));
 	ave_vb2_memops.put(mem); /* The caller returns this failed submission. */
 	ave_poll_work(&ctx[0].poll_work.work);
 	ave_poll_work(&ctx[1].poll_work.work);
@@ -1412,6 +1442,8 @@ static void t6031_reply_freshness(void)
 	mem0 = ave_vb2_memops.alloc(&src0.vb2_buf, &dev, SZ_16K);
 	mem1 = ave_vb2_memops.alloc(&src1.vb2_buf, &dev, SZ_16K);
 	assert(!IS_ERR(mem0) && !IS_ERR(mem1));
+	src0.vb2_buf.num_planes = 1;
+	src1.vb2_buf.num_planes = 1;
 	src0.vb2_buf.planes[0].mem_priv = mem0;
 	src1.vb2_buf.planes[0].mem_priv = mem1;
 
@@ -1419,7 +1451,7 @@ static void t6031_reply_freshness(void)
 	submit_ctx = &ctx[0];
 	submit_slot = 0;
 	mutex_lock(&ave.hw_lock);
-	assert(!ave_cmd_process(&ctx[0], 0, &src0, 0, 0, false, false));
+	assert(!test_cmd_process(&ctx[0], 0, &src0, 0, 0, false, false));
 	mutex_unlock(&ave.hw_lock);
 	assert(completes == 0 && settles == 0);
 	assert(ctx[0].sess->slot[0].issue_gen == 1);
@@ -1449,13 +1481,12 @@ static void t6031_reply_freshness(void)
 	ctx[0].sess->slot[0].done = false;
 	ctx[0].sess->done_count = 0;
 	ctx[0].ready = 0;
-	ave_vb2_put(ctx[0].sess->slot[0].input_mem);
-	ctx[0].sess->slot[0].input_mem = NULL;
+	test_slot_put_input(&ctx[0].sess->slot[0]);
 
 	/* Slot reuse fails closed if Complete or settle barrier fails. */
 	complete_result = -ETIMEDOUT;
 	mutex_lock(&ave.hw_lock);
-	assert(ave_cmd_process(&ctx[0], 0, &src1, 0, 0, false, false) == -ETIMEDOUT);
+	assert(test_cmd_process(&ctx[0], 0, &src1, 0, 0, false, false) == -ETIMEDOUT);
 	mutex_unlock(&ave.hw_lock);
 	assert(completes == 1 && settles == 0);
 	assert(ctx[0].sess->slot[0].issue_gen == 1 && ctx[0].sess->slot[0].drained_gen == 0);
@@ -1464,7 +1495,7 @@ static void t6031_reply_freshness(void)
 	complete_result = 0;
 	settle_result = -EIO;
 	mutex_lock(&ave.hw_lock);
-	assert(ave_cmd_process(&ctx[0], 0, &src1, 0, 0, false, false) == -EIO);
+	assert(test_cmd_process(&ctx[0], 0, &src1, 0, 0, false, false) == -EIO);
 	mutex_unlock(&ave.hw_lock);
 	assert(completes == 2 && settles == 1);
 	assert(ctx[0].sess->slot[0].issue_gen == 1 && ctx[0].sess->slot[0].drained_gen == 0);
@@ -1473,7 +1504,7 @@ static void t6031_reply_freshness(void)
 	/* Healthy barrier drains prior gen, reissues slot 0, and allows retirement. */
 	settle_result = 0;
 	mutex_lock(&ave.hw_lock);
-	assert(!ave_cmd_process(&ctx[0], 0, &src1, 0, 0, false, false));
+	assert(!test_cmd_process(&ctx[0], 0, &src1, 0, 0, false, false));
 	mutex_unlock(&ave.hw_lock);
 	assert(completes == 3 && settles == 2);
 	assert(ctx[0].sess->slot[0].drained_gen == 1);
@@ -1485,8 +1516,7 @@ static void t6031_reply_freshness(void)
 	assert(!ave_ipc_dispatch(&ave));
 	assert(!ctx[0].sess->slot[0].busy && ctx[0].sess->slot[0].done);
 	assert(!ctx[0].sess->busy && ctx[0].sess->done_count == 1 && ctx[0].ready == 1);
-	ave_vb2_put(ctx[0].sess->slot[0].input_mem);
-	ctx[0].sess->slot[0].input_mem = NULL;
+	test_slot_put_input(&ctx[0].sess->slot[0]);
 
 	/* Synthetic un-drained reuse (issue_gen=2, drained_gen=0) cannot retire. */
 	ctx[0].sess->slot[1].busy = true;

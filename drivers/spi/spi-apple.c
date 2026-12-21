@@ -19,6 +19,8 @@
 #include <linux/spinlock.h>
 #include <linux/unaligned.h>
 
+#include <kunit/static_stub.h>
+
 #define APPLE_SPI_CTRL			0x000
 #define APPLE_SPI_CTRL_RUN		BIT(0)
 #define APPLE_SPI_CTRL_TX_RESET		BIT(2)
@@ -184,6 +186,37 @@ static inline void reg_mask(struct apple_spi *spi, int offset, u32 clear, u32 se
 	reg_write(spi, offset, val);
 }
 
+/*
+ * Flush posted writel_relaxed() writes to the controller before returning to
+ * the level-triggered AIC EOI or synchronizing against in-flight interrupts.
+ */
+static void apple_spi_irq_flush(struct apple_spi *spi)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_spi_irq_flush, spi);
+
+	(void)readl(spi->regs + APPLE_SPI_IE_FIFO);
+}
+
+static void apple_spi_sync_irq(struct apple_spi *spi)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_spi_sync_irq, spi);
+
+	synchronize_irq(spi->irq);
+}
+
+static void apple_spi_quiesce_irq(struct apple_spi *spi)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&spi->lock, flags);
+	spi->active = false;
+	reg_write(spi, APPLE_SPI_IE_XFER, 0);
+	reg_write(spi, APPLE_SPI_IE_FIFO, 0);
+	apple_spi_irq_flush(spi);
+	spin_unlock_irqrestore(&spi->lock, flags);
+	apple_spi_sync_irq(spi);
+}
+
 static void apple_spi_init(struct apple_spi *spi)
 {
 	/* Set CS high (inactive) and disable override and auto-CS */
@@ -206,6 +239,7 @@ static void apple_spi_init(struct apple_spi *spi)
 	reg_write(spi, APPLE_SPI_IE_XFER, 0);
 	reg_write(spi, APPLE_SPI_IF_FIFO, ~0U);
 	reg_write(spi, APPLE_SPI_IF_XFER, ~0U);
+	apple_spi_irq_flush(spi);
 
 	/* Disable delays */
 	reg_write(spi, APPLE_SPI_DELAY_PRE, 0);
@@ -556,6 +590,7 @@ static void apple_spi_service(struct apple_spi *spi)
 static irqreturn_t apple_spi_irq(int irq, void *dev_id)
 {
 	struct apple_spi *spi = dev_id;
+	bool done = false;
 	u32 fifo, xfer;
 
 	spin_lock(&spi->lock);
@@ -568,10 +603,12 @@ static irqreturn_t apple_spi_irq(int irq, void *dev_id)
 
 	/* Keep the working thread-driven handshake for transmit-only uploads. */
 	if (spi->active && spi->threaded_tx) {
+		spi->active = false;
 		reg_write(spi, APPLE_SPI_IE_XFER, 0);
 		reg_write(spi, APPLE_SPI_IE_FIFO, 0);
-		complete(&spi->done);
+		apple_spi_irq_flush(spi);
 		spin_unlock(&spi->lock);
+		complete(&spi->done);
 		return IRQ_HANDLED;
 	}
 
@@ -588,10 +625,14 @@ static irqreturn_t apple_spi_irq(int irq, void *dev_id)
 		reg_write(spi, APPLE_SPI_IE_FIFO, 0);
 		if (spi->active) {
 			spi->active = false;
-			complete(&spi->done);
+			done = true;
 		}
 	}
+	apple_spi_irq_flush(spi);
 	spin_unlock(&spi->lock);
+
+	if (done)
+		complete(&spi->done);
 
 	return IRQ_HANDLED;
 }
@@ -681,12 +722,7 @@ static int apple_spi_transfer_one(struct spi_controller *ctlr, struct spi_device
 							 msecs_to_jiffies(APPLE_SPI_TIMEOUT_MS)))
 				ret = -ETIMEDOUT;
 
-			spin_lock_irqsave(&spi->lock, flags);
-			spi->active = false;
-			reg_write(spi, APPLE_SPI_IE_XFER, 0);
-			reg_write(spi, APPLE_SPI_IE_FIFO, 0);
-			spin_unlock_irqrestore(&spi->lock, flags);
-			synchronize_irq(spi->irq);
+			apple_spi_quiesce_irq(spi);
 			if (ret)
 				break;
 			apple_spi_service(spi);
@@ -704,15 +740,10 @@ static int apple_spi_transfer_one(struct spi_controller *ctlr, struct spi_device
 		reg_write(spi, APPLE_SPI_IE_FIFO, apple_spi_fifo_flags(spi));
 		spin_unlock_irqrestore(&spi->lock, flags);
 
-		if (!wait_for_completion_timeout(&spi->done, msecs_to_jiffies(ms))) {
-			spin_lock_irqsave(&spi->lock, flags);
-			spi->active = false;
-			reg_write(spi, APPLE_SPI_IE_XFER, 0);
-			reg_write(spi, APPLE_SPI_IE_FIFO, 0);
-			spin_unlock_irqrestore(&spi->lock, flags);
-			synchronize_irq(spi->irq);
+		if (!wait_for_completion_timeout(&spi->done, msecs_to_jiffies(ms)))
 			ret = -ETIMEDOUT;
-		}
+
+		apple_spi_quiesce_irq(spi);
 	}
 	if (ret) {
 		dev_err(&ctlr->dev, "transfer timed out (remaining %d tx, %d rx)\n",

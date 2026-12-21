@@ -980,8 +980,6 @@ struct atcphy_cio_sleep {
  * @usb2_repeater: Optional external eUSB2 to USB 2.0 repeater
  * @phy_provider: PHY provider instance
  * @rcdev: Reset controller device
- * @sw: Type-C switch instance
- * @mux: Type-C mux instance
  * @lock: Mutex for synchronizing register access across PHY, Type-C switch/mux and reset controller
  */
 struct apple_atcphy {
@@ -9611,7 +9609,7 @@ static int atcphy_probe(struct platform_device *pdev)
 	bool followed;
 	int ret;
 
-	atcphy = devm_kzalloc(&pdev->dev, sizeof(*atcphy), GFP_KERNEL);
+	atcphy = devm_kzalloc_obj(&pdev->dev, *atcphy);
 	if (!atcphy)
 		return -ENOMEM;
 
@@ -10427,6 +10425,15 @@ static struct apple_atcphy *atcphy_from_cio_phy(struct phy *phy)
 	return atcphy->hw->gen == ATCPHY_GENERATION_T8132 ? atcphy : NULL;
 }
 
+/* The PHY needs its CIO calibration to restore the lanes after power loss. */
+bool apple_atcphy_cio_sleep_supported(struct phy *phy)
+{
+	struct apple_atcphy *atcphy = atcphy_from_cio_phy(phy);
+
+	return atcphy && atcphy->cio_tunables;
+}
+EXPORT_SYMBOL_GPL(apple_atcphy_cio_sleep_supported);
+
 /*
  * Set by the router's owner at PM_SUSPEND_PREPARE, ahead of the USB controller's notifier, and
  * cleared at PM_POST_SUSPEND: the suspend-to-idle being entered takes the router's CIO sleep, as
@@ -10963,6 +10970,7 @@ static const struct atcphy_hw atcphy_hw_t8142 = {
 	.park_dummy_phy = true,
 	.restore_after_pd_off = true,
 	.sleep_drops_common = true,
+	.idle_power_off = true,
 	.clear_boot_hold = true,
 };
 

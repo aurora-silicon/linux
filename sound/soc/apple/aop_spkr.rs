@@ -1995,7 +1995,7 @@ impl Registration {
         // SAFETY: the descriptor and the DAI table are heap allocations owned by `ctx`, which
         // `Self` keeps until after unregistration.
         let ret = unsafe {
-            bindings::snd_soc_register_component_d(
+            bindings::snd_soc_register_component(
                 aop.dev.as_raw(),
                 &ctx.component,
                 Opaque::cast_into(ctx.dais.as_ptr()),
@@ -2036,11 +2036,8 @@ fn to_kvec<const N: usize>(
 const BE_PCM_BASE: i32 = 16;
 
 fn component_driver(name: &'static CStr) -> bindings::snd_soc_component_driver {
-    bindings::snd_soc_component_driver {
+    let mut driver = bindings::snd_soc_component_driver {
         name: name.as_char_ptr(),
-        // A front-end's PCM device is its link number, so a front-end that macaudio leaves
-        // unbound (one that only completes the fixed routes) does not renumber the others.
-        use_dai_pcm_id: true,
         be_pcm_base: BE_PCM_BASE,
         open: Some(pcm_open),
         close: Some(pcm_close),
@@ -2050,7 +2047,11 @@ fn component_driver(name: &'static CStr) -> bindings::snd_soc_component_driver {
         sync_stop: Some(pcm_sync_stop),
         pointer: Some(pcm_pointer),
         ..Default::default()
-    }
+    };
+    // A front-end's PCM device is its link number, so a front-end that macaudio leaves
+    // unbound (one that only completes the fixed routes) does not renumber the others.
+    driver.set_use_dai_pcm_id(1);
+    driver
 }
 
 /// System sleep for the speaker service (see `Service::suspend`).

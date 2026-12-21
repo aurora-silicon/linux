@@ -345,7 +345,10 @@ impl Init { fn stamp(&self, qid: u8) -> Result<&AtomicU32> { self.stamps.get(usi
 struct Memory;
 impl Memory { fn recovery_state(init: &Init) -> Result<u32> { Ok(init.recovery_state.load(Ordering::Relaxed)) } }
 struct SharedStub { event_records: AtomicUsize }
-impl SharedStub { fn queue_event_records(&self) { self.event_records.fetch_add(1, Ordering::Relaxed); } }
+impl SharedStub {
+    fn queue_event_records(&self) { self.event_records.fetch_add(1, Ordering::Relaxed); }
+    fn clear_render_missed_event(&self, _slot: u8) {}
+}
 struct StateStub { shared: SharedStub }
 struct Primary { state: StateStub }
 pub struct Firmware { recovery: Recovery, queues: Registry, init: Init, primary: Primary, grow: bool, settled: Vec<usize> }

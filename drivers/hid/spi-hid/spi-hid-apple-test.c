@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Fault injection for the Apple SPI HID command/response path. */
 #include <kunit/device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 
 static const u8 spihid_test_dimensions[] = {
@@ -16,7 +17,19 @@ struct spihid_test {
 	const u8 *bad_status_bytes;
 	unsigned int corrupt_replies;
 	int spi_error;
+	unsigned int spi_error_at_write;
 	bool stale_first;
+	bool answer_probe;
+	int drop_iface_info;
+	int drop_report_desc;
+	bool in_irq;
+	unsigned int reg_calls;
+	u8 reg_devices[SPIHID_MAX_DEVICES];
+	int reg_fail_device;
+	int reg_fail_err;
+	bool reg_saw_irq_context;
+	bool reg_tp_get_report;
+	int reg_tp_get_report_ret;
 };
 
 static void spihid_test_reply(struct spihid_test *ctx, u8 device, u8 id, u8 report, bool corrupt)
@@ -44,6 +57,114 @@ static void spihid_test_reply(struct spihid_test *ctx, u8 device, u8 id, u8 repo
 	spihid_process_read(spihid);
 }
 
+static void spihid_test_send_response(struct spihid_test *ctx, u8 device,
+				      u8 unk0, u8 unk1, u8 unk2, u8 id,
+				      const u8 *payload, size_t len)
+{
+	struct spihid_apple *spihid = ctx->spihid;
+	struct spihid_transfer_packet *pkt = (void *)spihid->rx_buf;
+	struct spihid_msg_hdr *hdr = (void *)pkt->data;
+
+	memset(pkt, 0, sizeof(*pkt));
+	pkt->flags = SPIHID_WRITE_PACKET;
+	pkt->device = device;
+	pkt->length = cpu_to_le16(sizeof(*hdr) + len + sizeof(__le16));
+	hdr->unknown0 = unk0;
+	hdr->unknown1 = unk1;
+	hdr->unknown2 = unk2;
+	hdr->id = id;
+	hdr->length = cpu_to_le16(len);
+	memcpy(pkt->data + sizeof(*hdr), payload, len);
+	put_unaligned_le16(crc16(0, pkt->data, sizeof(*hdr) + len),
+			   pkt->data + sizeof(*hdr) + len);
+	pkt->crc16 = cpu_to_le16(crc16(0, (u8 *)pkt,
+				       offsetof(struct spihid_transfer_packet, crc16)));
+	ctx->in_irq = true;
+	spihid_process_read(spihid);
+	ctx->in_irq = false;
+}
+
+static void spihid_test_answer_probe_req(struct spihid_test *ctx,
+					 const struct spihid_msg_hdr *hdr)
+{
+	static const u8 report_desc[16] = {
+		0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01,
+		0xa1, 0x00, 0x05, 0x09, 0x19, 0x01, 0xc0, 0xc0,
+	};
+
+	switch (hdr->unknown1) {
+	case 0x01: {
+		static const char vendor[] = "Apple Inc.";
+		static const char product[] = "Apple Internal Keyboard / Trackpad";
+		static const char serial[] = "TEST0001";
+		struct spihid_device_info *info;
+		u8 payload[128] = {};
+		u16 off = sizeof(*info);
+
+		info = (struct spihid_device_info *)payload;
+		info->num_devices = cpu_to_le16(4);
+		info->vendor_id = cpu_to_le16(0x05ac);
+		info->product_id = cpu_to_le16(0x0281);
+		info->version_number = cpu_to_le16(0x0100);
+		info->vendor_str[0] = cpu_to_le16(off);
+		info->vendor_str[1] = cpu_to_le16(strlen(vendor));
+		memcpy(payload + off, vendor, strlen(vendor));
+		off += strlen(vendor);
+		info->product_str[0] = cpu_to_le16(off);
+		info->product_str[1] = cpu_to_le16(strlen(product));
+		memcpy(payload + off, product, strlen(product));
+		off += strlen(product);
+		info->serial_str[0] = cpu_to_le16(off);
+		info->serial_str[1] = cpu_to_le16(strlen(serial));
+		memcpy(payload + off, serial, strlen(serial));
+		off += strlen(serial);
+		spihid_test_send_response(ctx, SPIHID_DEVICE_ID_MNGT, 0x20,
+					  0x01, SPIHID_DEVICE_ID_INFO, hdr->id,
+					  payload, off);
+		break;
+	}
+	case 0x02: {
+		static const char * const names[SPIHID_MAX_DEVICES] = {
+			"Mngt", "Keyboard", "Trackpad", "Actuator"
+		};
+		struct spihid_iface_info *info;
+		u8 payload[64] = {};
+		u16 off = sizeof(*info);
+		const char *name;
+		size_t nlen;
+
+		if (hdr->unknown2 >= SPIHID_MAX_DEVICES ||
+		    (ctx->drop_iface_info >= 0 &&
+		     hdr->unknown2 == (u8)ctx->drop_iface_info))
+			break;
+		name = names[hdr->unknown2];
+		nlen = strlen(name);
+		info = (struct spihid_iface_info *)payload;
+		info->interface_num = hdr->unknown2;
+		info->max_input_report_len = cpu_to_le16(64);
+		info->max_output_report_len = cpu_to_le16(64);
+		info->max_control_report_len = cpu_to_le16(64);
+		info->name_offset = cpu_to_le16(off);
+		info->name_length = cpu_to_le16(nlen);
+		memcpy(payload + off, name, nlen);
+		spihid_test_send_response(ctx, SPIHID_DEVICE_ID_MNGT, 0x20,
+					  0x02, hdr->unknown2, hdr->id,
+					  payload, off + nlen);
+		break;
+	}
+	case 0x10:
+		if (ctx->drop_report_desc >= 0 &&
+		    hdr->unknown2 == (u8)ctx->drop_report_desc)
+			break;
+		spihid_test_send_response(ctx, SPIHID_DEVICE_ID_MNGT, 0x20,
+					  0x10, hdr->unknown2, hdr->id,
+					  report_desc, sizeof(report_desc));
+		break;
+	default:
+		break;
+	}
+}
+
 static int spihid_test_transfer(struct spi_controller *ctlr,
 				struct spi_message *msg)
 {
@@ -53,7 +174,8 @@ static int spihid_test_transfer(struct spi_controller *ctlr,
 	struct spihid_msg_hdr *hdr = (void *)pkt->data;
 
 	ctx->writes++;
-	if (ctx->spi_error) {
+	if (ctx->spi_error &&
+	    (!ctx->spi_error_at_write || ctx->writes == ctx->spi_error_at_write)) {
 		msg->status = ctx->spi_error;
 		spi_finalize_current_message(ctlr);
 		return 0;
@@ -66,7 +188,14 @@ static int spihid_test_transfer(struct spi_controller *ctlr,
 	} else {
 		memcpy(spihid->status_buf, spi_hid_apple_status_ok,
 		       sizeof(spi_hid_apple_status_ok));
-		if (hdr->unknown0 == 0x32) {
+		if (hdr->unknown0 == 0x20 && ctx->answer_probe) {
+			spihid_test_answer_probe_req(ctx, hdr);
+		} else if (hdr->unknown0 == 0x32 && !ctx->in_irq) {
+			/*
+			 * Mirror IRQF_ONESHOT: a GET_REPORT sent while the
+			 * threaded IRQ handler is still blocked cannot receive
+			 * its reply packet until the handler returns.
+			 */
 			if (ctx->stale_first) {
 				spihid_test_reply(ctx, SPIHID_DEVICE_ID_KBD,
 						  hdr->id, hdr->unknown1, false);
@@ -118,6 +247,8 @@ static int spihid_test_init(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, spihid);
 	ctx->spihid = spihid;
 	ctx->test = test;
+	ctx->drop_iface_info = -1;
+	ctx->drop_report_desc = -1;
 	test->priv = ctx;
 
 	parent = kunit_device_register(test, "spihid-test");
@@ -872,6 +1003,418 @@ static void spihid_test_booted_short_packet(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, woken);
 }
 
+static int spihid_test_register_hid_stub(struct spihid_apple *spihid,
+					 struct spihid_interface *iface,
+					 u8 device)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct spihid_test *ctx = test->priv;
+	struct hid_device *hid;
+
+	if (ctx->in_irq)
+		ctx->reg_saw_irq_context = true;
+	if (ctx->reg_calls < ARRAY_SIZE(ctx->reg_devices))
+		ctx->reg_devices[ctx->reg_calls] = device;
+	ctx->reg_calls++;
+
+	iface->id = device;
+	if (ctx->reg_fail_device == device)
+		return ctx->reg_fail_err;
+
+	if (ctx->reg_tp_get_report && device == SPIHID_DEVICE_ID_TP) {
+		u8 buf[32] = {};
+
+		/*
+		 * Mimic hid-magicmouse -> mousedev_connect() -> magicmouse_open()
+		 * issuing GET_REPORT 0xd9 synchronously inside hid_add_device().
+		 */
+		ctx->reg_tp_get_report_ret = spihid_get_report(spihid, iface,
+							       0xd9, buf,
+							       sizeof(buf));
+		if (ctx->reg_tp_get_report_ret == sizeof(spihid_test_dimensions))
+			KUNIT_EXPECT_MEMEQ(test, buf, spihid_test_dimensions,
+					   sizeof(spihid_test_dimensions));
+	}
+
+	hid = hid_allocate_device();
+	if (IS_ERR(hid))
+		return PTR_ERR(hid);
+	/* Pairs with smp_load_acquire() in spihid_process_input_report(). */
+	smp_store_release(&iface->hid, hid);
+	return 0;
+}
+
+/*
+ * Descriptor arrival in IRQ context only stores the descriptor and wakes
+ * probe; it must not synchronously register the HID device.
+ */
+static void spihid_test_report_desc_defers_hid_registration(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	static const u8 desc[8] = { 0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0xc0, 0x00 };
+	bool woken = false;
+	wait_queue_entry_t wq_entry = {
+		.private = &woken,
+		.func = spihid_test_wake_cb,
+	};
+
+	spihid->tp.hid_desc = kunit_kzalloc(test, SPIHID_DESC_MAX, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, spihid->tp.hid_desc);
+	kunit_activate_static_stub(test, spihid_register_hid_device,
+				   spihid_test_register_hid_stub);
+	add_wait_queue(&spihid->wait, &wq_entry);
+
+	ctx->in_irq = true;
+	KUNIT_EXPECT_TRUE(test,
+			  spihid_process_iface_hid_report_desc(spihid,
+							       SPIHID_DEVICE_ID_TP,
+							       (u8 *)desc,
+							       sizeof(desc)));
+	ctx->in_irq = false;
+
+	remove_wait_queue(&spihid->wait, &wq_entry);
+	KUNIT_EXPECT_TRUE(test, woken);
+	KUNIT_EXPECT_EQ(test, spihid_hid_desc_len(&spihid->tp), sizeof(desc));
+	KUNIT_EXPECT_MEMEQ(test, spihid->tp.hid_desc, desc, sizeof(desc));
+	KUNIT_EXPECT_EQ(test, ctx->reg_calls, 0U);
+	KUNIT_EXPECT_NULL(test, spihid->tp.hid);
+}
+
+/*
+ * Probe registers HID devices after the descriptor loop, outside IRQ context,
+ * so synchronous GET_REPORT 0xd9 during trackpad driver open completes without
+ * IRQF_ONESHOT self-deadlock and all iface->hid pointers are visible on return.
+ */
+static void spihid_test_probe_registers_hid_outside_irq(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *orig = ctx->spihid;
+	struct spi_device *spi = orig->spidev;
+	struct spihid_test_ops *t = spihid_test_ops_init(test, spi);
+	struct spihid_apple *probed;
+	void *group;
+	int ret;
+
+	t->boot = true;
+	ctx->answer_probe = true;
+	ctx->reg_tp_get_report = true;
+	kunit_activate_static_stub(test, spihid_register_hid_device,
+				   spihid_test_register_hid_stub);
+
+	group = devres_open_group(&spi->dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+
+	ret = spihid_apple_core_probe(spi, &t->ops);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	probed = spi_get_drvdata(spi);
+	KUNIT_EXPECT_FALSE(test, ctx->reg_saw_irq_context);
+	KUNIT_EXPECT_EQ(test, ctx->reg_calls, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->reg_devices[0], SPIHID_DEVICE_ID_KBD);
+	KUNIT_EXPECT_EQ(test, ctx->reg_devices[1], SPIHID_DEVICE_ID_TP);
+	KUNIT_EXPECT_EQ(test, ctx->reg_devices[2], SPIHID_DEVICE_ID_AUX);
+	KUNIT_EXPECT_EQ(test, ctx->reg_tp_get_report_ret,
+			(int)sizeof(spihid_test_dimensions));
+	KUNIT_EXPECT_NOT_NULL(test, probed->kbd.hid);
+	KUNIT_EXPECT_NOT_NULL(test, probed->tp.hid);
+	KUNIT_EXPECT_NOT_NULL(test, probed->aux.hid);
+
+	spihid_apple_core_remove(spi);
+	KUNIT_EXPECT_NULL(test, probed->kbd.hid);
+	KUNIT_EXPECT_NULL(test, probed->tp.hid);
+	KUNIT_EXPECT_NULL(test, probed->aux.hid);
+
+	ctx->spihid = orig;
+	spi_set_drvdata(spi, orig);
+	devres_release_group(&spi->dev, group);
+}
+
+/*
+ * A HID registration error during probe rolls back previously registered HID
+ * devices, disables the IRQ, and powers the controller off.
+ */
+static void spihid_test_probe_hid_register_rollback(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *orig = ctx->spihid;
+	struct spi_device *spi = orig->spidev;
+	struct spihid_test_ops *t = spihid_test_ops_init(test, spi);
+	struct spihid_apple *probed;
+	void *group;
+	int ret;
+
+	t->boot = true;
+	ctx->answer_probe = true;
+	ctx->reg_fail_device = SPIHID_DEVICE_ID_TP;
+	ctx->reg_fail_err = -ENOMEM;
+	kunit_activate_static_stub(test, spihid_register_hid_device,
+				   spihid_test_register_hid_stub);
+
+	group = devres_open_group(&spi->dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+
+	ret = spihid_apple_core_probe(spi, &t->ops);
+	probed = spi_get_drvdata(spi);
+
+	KUNIT_EXPECT_EQ(test, ret, -ENOMEM);
+	KUNIT_EXPECT_EQ(test, ctx->reg_calls, 2U);
+	KUNIT_EXPECT_STREQ(test, t->log, "on irq-on irq-off off ");
+	KUNIT_EXPECT_EQ(test, t->irq_enabled, 0);
+	KUNIT_EXPECT_TRUE(test, t->hid_at_irq_off);
+	KUNIT_EXPECT_EQ(test, t->power_at_irq_off, SPIHID_PWR_OFF);
+	KUNIT_EXPECT_NULL(test, probed->kbd.hid);
+	KUNIT_EXPECT_NULL(test, probed->tp.hid);
+	KUNIT_EXPECT_NULL(test, probed->aux.hid);
+
+	ctx->spihid = orig;
+	spi_set_drvdata(spi, orig);
+	devres_release_group(&spi->dev, group);
+}
+
+/*
+ * An SPI error or timeout while requesting interface information must fail
+ * probe cleanly rather than continuing with unpopulated interfaces.
+ */
+static void spihid_test_probe_iface_info_error(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+
+	ctx->answer_probe = true;
+	ctx->spi_error = -EIO;
+	ctx->spi_error_at_write = 3; /* device info (1), iface 0 (2), iface 1 (3) */
+	spihid_test_probe_fails(test, true, -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->writes, 3U);
+}
+
+static void spihid_test_probe_iface_info_timeout(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+
+	ctx->answer_probe = true;
+	ctx->drop_iface_info = SPIHID_DEVICE_ID_TP;
+	spihid_test_probe_fails(test, true, -ETIMEDOUT);
+}
+
+/*
+ * A timeout while waiting for an interface's HID report descriptor must fail
+ * probe rather than silently skipping that HID device.
+ */
+static void spihid_test_probe_report_desc_timeout(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+
+	ctx->answer_probe = true;
+	ctx->drop_report_desc = SPIHID_DEVICE_ID_AUX;
+	spihid_test_probe_fails(test, true, -ETIMEDOUT);
+}
+
+/*
+ * Dropping an oversized fragment must discard any partial reassembly state so
+ * a stray continuation fragment cannot stitch onto abandoned data.
+ */
+static void spihid_test_oversized_clears_partial_report(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+
+	/* Start a valid partial report at offset 0. */
+	spihid_test_fragment(spihid, 0, 64);
+	KUNIT_ASSERT_GT(test, spihid->report.offset, 0U);
+	KUNIT_ASSERT_GT(test, spihid->report.length, 0U);
+
+	/* Deliver an oversized fragment: partial state must be cleared. */
+	spihid_test_fragment(spihid, spihid->report.offset,
+			     SPIHID_MAX_INPUT_REPORT_SIZE);
+	KUNIT_EXPECT_EQ(test, spihid->report.offset, 0U);
+	KUNIT_EXPECT_EQ(test, spihid->report.length, 0U);
+	KUNIT_EXPECT_EQ(test, spihid->report.device, 0U);
+	KUNIT_EXPECT_EQ(test, spihid->report.flags, 0U);
+}
+
+/*
+ * Starting a fresh offset-0 fragmented report while an earlier report is
+ * incomplete must replace the stale state and reassemble the new report.
+ */
+static void spihid_test_new_report_replaces_incomplete(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	struct spihid_transfer_packet *pkt = (void *)spihid->rx_buf;
+	struct spihid_msg_hdr *hdr;
+	u8 msg[sizeof(*hdr) + sizeof(spihid_test_dimensions) + sizeof(__le16)];
+	size_t msg_len = sizeof(msg);
+	size_t first = 10;
+
+	/* Seed an incomplete report for another device/flags. */
+	spihid_test_fragment(spihid, 0, 128);
+	KUNIT_ASSERT_GT(test, spihid->report.offset, 0U);
+
+	/* Build a valid GET_REPORT response split into two fragments. */
+	memset(msg, 0, sizeof(msg));
+	hdr = (struct spihid_msg_hdr *)msg;
+	hdr->unknown0 = 0x32;
+	hdr->unknown1 = 0xd9;
+	hdr->id = 0x42;
+	hdr->length = cpu_to_le16(sizeof(spihid_test_dimensions));
+	memcpy(msg + sizeof(*hdr), spihid_test_dimensions,
+	       sizeof(spihid_test_dimensions));
+	put_unaligned_le16(crc16(0, msg, msg_len - sizeof(__le16)),
+			   msg + msg_len - sizeof(__le16));
+
+	spihid->tp.reply_pending = true;
+	spihid->tp.reply_id = 0x42;
+	spihid->tp.reply_report = 0xd9;
+	spihid->tp.reply_len = 0;
+
+	/* Fragment 1 (offset 0) interrupts the incomplete report. */
+	memset(pkt, 0, sizeof(*pkt));
+	pkt->flags = SPIHID_WRITE_PACKET;
+	pkt->device = SPIHID_DEVICE_ID_TP;
+	pkt->offset = cpu_to_le16(0);
+	pkt->length = cpu_to_le16(first);
+	pkt->remain = cpu_to_le16(msg_len - first);
+	memcpy(pkt->data, msg, first);
+	pkt->crc16 = cpu_to_le16(crc16(0, (u8 *)pkt,
+				       offsetof(struct spihid_transfer_packet,
+						crc16)));
+	spihid_process_read(spihid);
+	KUNIT_EXPECT_EQ(test, spihid->report.offset, first);
+	KUNIT_EXPECT_EQ(test, spihid->report.length, msg_len);
+
+	/* Fragment 2 completes the replacement report. */
+	memset(pkt, 0, sizeof(*pkt));
+	pkt->flags = SPIHID_WRITE_PACKET;
+	pkt->device = SPIHID_DEVICE_ID_TP;
+	pkt->offset = cpu_to_le16(first);
+	pkt->length = cpu_to_le16(msg_len - first);
+	pkt->remain = cpu_to_le16(0);
+	memcpy(pkt->data, msg + first, msg_len - first);
+	pkt->crc16 = cpu_to_le16(crc16(0, (u8 *)pkt,
+				       offsetof(struct spihid_transfer_packet,
+						crc16)));
+	spihid_process_read(spihid);
+	KUNIT_EXPECT_EQ(test, spihid->report.offset, 0U);
+	KUNIT_EXPECT_EQ(test, spihid->report.length, 0U);
+	KUNIT_EXPECT_EQ(test, spihid->tp.reply_len,
+			(int)sizeof(spihid_test_dimensions));
+	KUNIT_EXPECT_MEMEQ(test, spihid->tp.reply_buf, spihid_test_dimensions,
+			   sizeof(spihid_test_dimensions));
+}
+
+#ifdef CONFIG_PM_SLEEP
+struct spihid_test_pm_log {
+	char log[96];
+	size_t len;
+	struct hid_device *fail_suspend;
+	int fail_err;
+};
+
+static struct spihid_test_pm_log *spihid_test_pm_active;
+
+static void spihid_test_pm_append(const char *op, struct hid_device *hdev)
+{
+	struct spihid_test_pm_log *pl = spihid_test_pm_active;
+	const char *name = hdev->driver_data;
+
+	pl->len += scnprintf(pl->log + pl->len, sizeof(pl->log) - pl->len,
+			     "%s:%s ", op, name);
+}
+
+static int spihid_test_hid_suspend(struct hid_device *hdev, pm_message_t msg)
+{
+	struct spihid_test_pm_log *pl = spihid_test_pm_active;
+
+	spihid_test_pm_append("susp", hdev);
+	if (pl->fail_suspend == hdev)
+		return pl->fail_err;
+	return 0;
+}
+
+static int spihid_test_hid_resume(struct hid_device *hdev)
+{
+	spihid_test_pm_append("res", hdev);
+	return 0;
+}
+
+static int spihid_test_hid_reset_resume(struct hid_device *hdev)
+{
+	spihid_test_pm_append("rres", hdev);
+	return 0;
+}
+
+static struct hid_driver spihid_test_pm_hid_drv = {
+	.name = "spihid-test-pm",
+	.suspend = spihid_test_hid_suspend,
+	.resume = spihid_test_hid_resume,
+	.reset_resume = spihid_test_hid_reset_resume,
+};
+
+/*
+ * System suspend and resume must include aux.hid (Force Touch actuator) in
+ * addition to tp.hid and kbd.hid, and roll back already-suspended children in
+ * reverse order if aux.hid fails to suspend.
+ */
+static void spihid_test_aux_hid_suspend_resume(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	struct spi_device *spi = spihid->spidev;
+	struct spihid_test_ops *t = spihid_test_ops_init(test, spi);
+	struct spihid_test_pm_log *pl;
+	struct hid_device *tp, *kbd, *aux;
+
+	pl = kunit_kzalloc(test, sizeof(*pl), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pl);
+	tp = kunit_kzalloc(test, sizeof(*tp), GFP_KERNEL);
+	kbd = kunit_kzalloc(test, sizeof(*kbd), GFP_KERNEL);
+	aux = kunit_kzalloc(test, sizeof(*aux), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tp);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, kbd);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, aux);
+
+	tp->driver = &spihid_test_pm_hid_drv;
+	tp->driver_data = "tp";
+	kbd->driver = &spihid_test_pm_hid_drv;
+	kbd->driver_data = "kbd";
+	aux->driver = &spihid_test_pm_hid_drv;
+	aux->driver_data = "aux";
+
+	spihid->ops = &t->ops;
+	spi_set_drvdata(spi, spihid);
+	spihid->tp.hid = tp;
+	spihid->kbd.hid = kbd;
+	spihid->aux.hid = aux;
+	spihid->irq_enabled = true;
+	t->irq_enabled = 1;
+	t->boot = true;
+	spihid_test_pm_active = pl;
+
+	/* Normal suspend and resume include aux.hid. */
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.suspend(&spi->dev), 0);
+	KUNIT_EXPECT_STREQ(test, pl->log, "susp:tp susp:kbd susp:aux ");
+	pl->len = 0;
+	pl->log[0] = '\0';
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.resume(&spi->dev), 0);
+	KUNIT_EXPECT_STREQ(test, pl->log, "rres:tp rres:kbd rres:aux ");
+
+	/* Suspend failure on aux.hid resumes kbd then tp and keeps IRQ on. */
+	pl->len = 0;
+	pl->log[0] = '\0';
+	pl->fail_suspend = aux;
+	pl->fail_err = -EBUSY;
+	KUNIT_EXPECT_EQ(test, spihid_apple_core_pm.suspend(&spi->dev), -EBUSY);
+	KUNIT_EXPECT_STREQ(test, pl->log,
+			   "susp:tp susp:kbd susp:aux res:kbd res:tp ");
+	KUNIT_EXPECT_TRUE(test, spihid->irq_enabled);
+	KUNIT_EXPECT_EQ(test, t->irq_enabled, 1);
+
+	spihid->tp.hid = NULL;
+	spihid->kbd.hid = NULL;
+	spihid->aux.hid = NULL;
+}
+#endif
+
 static struct kunit_case spihid_test_cases[] = {
 	KUNIT_CASE(spihid_test_bad_status),
 	KUNIT_CASE(spihid_test_later_get_bad_status),
@@ -898,6 +1441,17 @@ static struct kunit_case spihid_test_cases[] = {
 	KUNIT_CASE(spihid_test_short_continuation),
 	KUNIT_CASE(spihid_test_tiny_reassembled_rejected),
 	KUNIT_CASE(spihid_test_booted_short_packet),
+	KUNIT_CASE(spihid_test_report_desc_defers_hid_registration),
+	KUNIT_CASE(spihid_test_probe_registers_hid_outside_irq),
+	KUNIT_CASE(spihid_test_probe_hid_register_rollback),
+	KUNIT_CASE(spihid_test_probe_iface_info_error),
+	KUNIT_CASE(spihid_test_probe_iface_info_timeout),
+	KUNIT_CASE(spihid_test_probe_report_desc_timeout),
+	KUNIT_CASE(spihid_test_oversized_clears_partial_report),
+	KUNIT_CASE(spihid_test_new_report_replaces_incomplete),
+#ifdef CONFIG_PM_SLEEP
+	KUNIT_CASE(spihid_test_aux_hid_suspend_resume),
+#endif
 	{}
 };
 

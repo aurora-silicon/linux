@@ -496,7 +496,7 @@ struct AFKEndpoint {
     index: u8,
     /// The AFK handshake was started; only such endpoints are shut down.
     started: bool,
-    iomem: Option<Coherent<[u8]>>,
+    iomem: Option<Coherent<'static, [u8]>>,
     txbuf: Option<AFKRingBuffer>,
     rxbuf: Option<AFKRingBuffer>,
     seq: u16,
@@ -697,8 +697,10 @@ impl AFKEndpoint {
         // is dropped by `AopData::remove()`, which runs from unbind or from a
         // failed probe while the device is still bound, and no callback runs
         // once that drop has returned. So the device is bound for as long as
-        // this callback runs.
-        let bound_dev = unsafe { dev.as_bound() };
+        // this callback runs. `AopData::remove()` then drops or leaks the
+        // buffer before the device unbinds, so `'static` does not outlive it.
+        let bound_dev: &'static device::Device<Bound> =
+            unsafe { &*core::ptr::from_ref(dev.as_bound()) };
         let iomem = Coherent::<u8>::zeroed_slice(bound_dev, size, GFP_KERNEL)?;
         let iova = iomem.dma_address();
         // Own the buffer before its address leaves the host: should the
@@ -1198,7 +1200,7 @@ struct SetupEndpoint {
 struct SetupState {
     /// `None` until the port is opened and again once it is closed.
     mbox: Option<mailbox::Mailbox<SetupPortCallback>>,
-    arena: Option<Coherent<[u8]>>,
+    arena: Option<Coherent<'static, [u8]>>,
     /// The next unassigned page of the arena.
     next_page: usize,
     endpoints: [Option<SetupEndpoint>; SETUP_MAX_ENDPOINTS],
@@ -2903,6 +2905,11 @@ impl AOP for AopData {
             }
             return Ok(binding.ring.clone());
         }
+        // SAFETY: `dev` is a service device of this AOP, bound during the call.
+        // Its driver drops its reference when it unbinds, and `remove()` drops
+        // or leaks this one before it unregisters the device, so the ring is
+        // not freed after `dev` unbound.
+        let dev: &'static device::Device<Bound> = unsafe { &*core::ptr::from_ref(dev) };
         let buf = Coherent::<u8>::zeroed_slice(dev, size, GFP_KERNEL)?;
         let ring = Arc::new(SourceRing::new(buf), GFP_KERNEL)?;
         let iova = ring.iova;
@@ -2958,14 +2965,16 @@ impl AOP for AopData {
         let res = self.wait_call(ep_idx, svc, subtype, call)?;
         Ok((res.retcode, res.extra_data.ok_or(EIO)?))
     }
-    fn shared_buffer(&self, contents: &[u8]) -> Result<Coherent<[u8]>> {
+    unsafe fn shared_buffer(&self, contents: &[u8]) -> Result<Coherent<'static, [u8]>> {
         if self.transport_closing.load(Acquire) {
             return Err(ENODEV);
         }
         // SAFETY: The callers are the drivers of this device's service
         // children, while they are bound. `remove()` unregisters the children
-        // before this device unbinds, so it is bound during the call.
-        let bound = unsafe { self.dev.as_bound() };
+        // before this device unbinds, so it is bound during the call, and the
+        // caller drops the buffer before that.
+        let bound: &'static device::Device<Bound> =
+            unsafe { &*core::ptr::from_ref(self.dev.as_bound()) };
         Coherent::<u8>::from_slice(bound, contents, GFP_KERNEL)
     }
     fn has_epic_commands(&self) -> bool {
@@ -3110,7 +3119,8 @@ impl AopData {
         // SAFETY: Getting the mailbox added a device link from this device to
         // the provider, so the provider stays bound for as long as this device
         // is, and the arena is freed by `remove()` while this device is bound.
-        let bound = unsafe { mbox_dev.as_bound() };
+        let bound: &'static device::Device<Bound> =
+            unsafe { &*core::ptr::from_ref(mbox_dev.as_bound()) };
         let arena =
             Coherent::<u8>::zeroed_slice(bound, SETUP_ARENA_PAGES * SETUP_PAGE, GFP_KERNEL)?;
         let mut st = this.setup.lock();

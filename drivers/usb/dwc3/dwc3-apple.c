@@ -24,7 +24,6 @@
 #include <linux/reset.h>
 #include <linux/sched.h>
 #include <linux/soc/apple/sleep.h>
-#include <linux/soc/apple/t8132.h>
 #include <linux/soc/apple/tunable.h>
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
@@ -868,8 +867,7 @@ static const struct dwc3_glue_ops dwc3_apple_glue_ops = {
 static bool dwc3_apple_host_before_core_init(struct dwc3_apple *appledwc,
 					     enum dwc3_apple_state state)
 {
-	return state == DWC3_APPLE_HOST && apple_t8132_usb_host_first() &&
-		appledwc->hw->host_first;
+	return state == DWC3_APPLE_HOST && appledwc->hw->host_first;
 }
 
 static int dwc3_apple_core_probe(struct dwc3_apple *appledwc, enum dwc3_apple_state state)
@@ -1133,7 +1131,7 @@ static int dwc3_apple_core_start(struct dwc3_apple *appledwc, enum dwc3_apple_st
 	 * Now that the core is initialized and already went through dwc3_core_soft_reset we can
 	 * configure some unknown Apple-specific settings and then bring up xhci or gadget mode.
 	 */
-	/* Native J713 host reset uses the same CIO setup before xHCI starts. */
+	/* Controllers that select the host role early need CIO setup only for host mode. */
 	if (!appledwc->hw->host_first || dwc3_apple_host_before_core_init(appledwc, state))
 		dwc3_apple_setup_cio(appledwc);
 	dwc3_apple_apply_tunables(appledwc);
@@ -2890,7 +2888,7 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 	struct dwc3_apple *appledwc;
 	int ret;
 
-	appledwc = devm_kzalloc(&pdev->dev, sizeof(*appledwc), GFP_KERNEL);
+	appledwc = devm_kzalloc_obj(&pdev->dev, *appledwc);
 	if (!appledwc)
 		return -ENOMEM;
 
