@@ -2218,8 +2218,8 @@ pub(crate) fn populate_classic_bundle(
     wr!(bundle;
         q rt + 0x1c0 => pva + 0x00040, q rt + 0x1c8 => pva + 0x05000,
         q rt + 0x1d0 => pva + 0x00180, q rt + 0x1d8 => pva + 0x4c000,
-        q rt + 0x1e0 => pva + 0x000c0, q rt + 0x1e8 => pva + 0x0a000,
-        q rt + 0x1f0 => pva + 0x00100, q rt + 0x1f8 => pva + 0xf4000,
+        q rt + 0x1e0 => pva + 0x00100, q rt + 0x1e8 => pva + 0xf4000,
+        q rt + 0x1f0 => pva + 0x000c0, q rt + 0x1f8 => pva + 0x0a000,
         q rt + 0x200 => pva + 0x78000,
     );
 

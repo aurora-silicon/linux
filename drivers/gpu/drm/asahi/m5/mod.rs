@@ -63,16 +63,51 @@ pub(crate) use drm::M5DrmGpu as Gpu;
 /// checked both loaded TEXT images against the exact 25G76 build.
 const FIRMWARE_PROFILE: &[u8] = b"M5-RTKit-3255.160.4.release\0";
 
+// Same contiguous GFX/GFX1 TEXT spans and entropy records checked by
+// Aura's t8142_gpu_firmware_known(). An older OS alone cannot identify them.
+const GFX_TEXT: usize = 0x4c000;
+const TEXT_SIZE: usize = GFX_TEXT + 0x48000;
+
+fn matches_25g76(text: &[u8]) -> bool {
+    if text.len() != TEXT_SIZE {
+        return false;
+    }
+    let (gfx, gfx1) = text.split_at(GFX_TEXT);
+    let build = &FIRMWARE_PROFILE[3..FIRMWARE_PROFILE.len() - 1]; // strip "M5-" and NUL
+    [(gfx, 0x45d09, 0x45dec), (gfx1, 0x45841, 0x45924)]
+        .iter()
+        .all(|&(image, gkts, ecap)| {
+            crate::fwid::record_at(image, gkts, *b"GKTS")
+                && crate::fwid::record_at(image, ecap, *b"ECAP")
+                && image.windows(build.len()).any(|w| w == build)
+        })
+}
+
+fn known_firmware(pdev: &platform::Device<Core<'_>>) -> Result<bool> {
+    if let Some(chosen) = of::chosen() {
+        if let Some(profile) =
+            chosen.get_opt_property::<of::Property<'_>>(c"aurora,m5-gpu-firmware-profile")?
+        {
+            return Ok(profile.value() == FIRMWARE_PROFILE);
+        }
+    }
+    let node = pdev.as_ref().of_node().ok_or(ENODEV)?;
+    let text = node.reserved_mem_region_to_resource_byname(c"fw-text")?;
+    if text.size().into_raw() != TEXT_SIZE as u64 {
+        return Ok(false);
+    }
+    let end = text.start().checked_add(text.size().into_raw()).ok_or(EINVAL)?;
+    Ok(matches_25g76(&crate::fwid::copy_stable(text.start()..end)?))
+}
+
 /// Starts both firmware instances and returns the GPU, ready for DRM registration.
 pub(crate) fn probe(
     pdev: &platform::Device<Core<'_>>,
     dev: &AsahiDrmDevice,
     res: regs::G17Resources,
 ) -> Result<Arc<Gpu>> {
-    let chosen = of::chosen().ok_or(ENODEV)?;
-    let profile: KVec<u8> = chosen.get_property(c"aurora,m5-gpu-firmware-profile")?;
-    if profile.as_slice() != FIRMWARE_PROFILE {
-        dev_err!(pdev.as_ref(), "M5: GPU firmware profile not published or not 25G76\n");
+    if !known_firmware(pdev)? {
+        dev_err!(pdev.as_ref(), "M5: GPU firmware not identified as 25G76\n");
         return Err(ENODEV);
     }
     let id = res.get_g17_id()?;

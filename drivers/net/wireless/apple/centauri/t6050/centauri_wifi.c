@@ -3673,7 +3673,8 @@ static int alpha_resume_locked(struct centauri_t6050_wifi *wifi)
 {
 	int ret;
 
-	ASSERT_RTNL();
+	/* channels_apply() below; the regulatory notifier runs under it too. */
+	lockdep_assert_wiphy(wifi->wiphy);
 	lockdep_assert_held(&wifi->lock);
 	if (wifi->transport_sleep_sent) {
 		ret = alpha_transport_state(wifi, false);
@@ -3874,7 +3875,6 @@ static int alpha_suspend(struct centauri_t6050 *c,
 	cancel_delayed_work_sync(&wifi->ps_work);
 	atomic_set(&wifi->ps_pending, 0);
 
-	/* Match the regulatory notifier's lock order for suspend unwind. */
 	rtnl_lock();
 	/*
 	 * The interrupts are quiet, so nothing schedules rx_napi any more:
@@ -3884,6 +3884,8 @@ static int alpha_suspend(struct centauri_t6050 *c,
 	 */
 	if (READ_ONCE(wifi->rx_napi_on))
 		napi_synchronize(&wifi->rx_napi);
+	/* Match the regulatory notifier's lock order for suspend unwind. */
+	wiphy_lock(wifi->wiphy);
 	mutex_lock(&wifi->lock);
 	ret = alpha_transport_state(wifi, true);
 	if (!ret) {
@@ -3892,6 +3894,7 @@ static int alpha_suspend(struct centauri_t6050 *c,
 		wifi->ps_tx.last_unicast = 0;
 		wifi->transport_sleep_sent = true;
 		mutex_unlock(&wifi->lock);
+		wiphy_unlock(wifi->wiphy);
 		rtnl_unlock();
 		return 0;
 	}
@@ -3902,6 +3905,7 @@ static int alpha_suspend(struct centauri_t6050 *c,
 		wifi->command_failed = true;
 	}
 	mutex_unlock(&wifi->lock);
+	wiphy_unlock(wifi->wiphy);
 	rtnl_unlock();
 	return ret;
 
@@ -3936,9 +3940,11 @@ int centauri_t6050_wifi_resume(struct centauri_t6050 *c)
 	if (!wifi)
 		return 0;
 	rtnl_lock();
+	wiphy_lock(wifi->wiphy);
 	mutex_lock(&wifi->lock);
 	ret = alpha_resume_locked(wifi);
 	mutex_unlock(&wifi->lock);
+	wiphy_unlock(wifi->wiphy);
 	rtnl_unlock();
 	if (!ret)
 		ps_restart(wifi);
@@ -5359,9 +5365,9 @@ int centauri_t6050_wifi_register(struct centauri_t6050 *c)
 			    &wifi->system_caps_blob);
 	debugfs_create_file("data_stats", 0400, wifi->wiphy->debugfsdir, wifi,
 			    &data_stats_fops);
-	rtnl_lock();
+	wiphy_lock(wifi->wiphy);
 	channels_apply(wifi);
-	rtnl_unlock();
+	wiphy_unlock(wifi->wiphy);
 	wifi->wdev.wiphy = wifi->wiphy;
 	wifi->wdev.iftype = NL80211_IFTYPE_STATION;
 	wifi->wdev.netdev = wifi->netdev;

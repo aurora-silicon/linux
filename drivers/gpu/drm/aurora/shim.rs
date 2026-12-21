@@ -5,6 +5,7 @@
 use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 use kernel::bindings;
 use kernel::error::{from_err_ptr, to_result, Result};
+use kernel::mm::{Mm, RssCounter};
 use kernel::prelude::*;
 
 macro_rules! opaque_types {
@@ -257,7 +258,6 @@ extern "C" {
         out: *mut u64,
         count: usize,
     ) -> c_int;
-    fn aurora_shim_of_machine_is_compatible(compat: *const c_char) -> bool;
     fn aurora_shim_of_read_chosen_string(
         prop: *const c_char,
         out: *mut u8,
@@ -303,6 +303,7 @@ extern "C" {
     fn aurora_shim_clpc_has_gpu(ctx: *const ClpcCtx) -> bool;
     fn aurora_shim_clpc_power_cap_level(ctx: *const ClpcCtx, max_level: *mut u32) -> u32;
     fn aurora_shim_clpc_power_cap(ctx: *mut ClpcCtx) -> u32;
+    fn aurora_shim_clpc_profile(ctx: *const ClpcCtx) -> u32;
     fn aurora_shim_zone_temp(name: *const c_char, temp: *mut c_int) -> c_int;
     fn aurora_shim_zone_passive(name: *const c_char, temp: *mut c_int) -> c_int;
     fn aurora_shim_fans_request(
@@ -329,18 +330,26 @@ extern "C" {
     fn aurora_shim_userptr_pin(
         dev: *mut bindings::device, userptr: u64, size: u64, readonly: bool,
         pages_out: *mut *mut *mut bindings::page, nr_pages_out: *mut c_ulong,
-        sgt_out: *mut *mut bindings::sg_table, mm_out: *mut *mut bindings::mm_struct,
+        file_pages_out: *mut c_ulong, sgt_out: *mut *mut bindings::sg_table,
+        mm_out: *mut *mut bindings::mm_struct, frags_out: *mut *mut c_void,
     ) -> c_int;
     fn aurora_shim_userptr_unpin(
         dev: *mut bindings::device, pages: *mut *mut bindings::page, nr_pages: c_ulong,
-        sgt: *mut bindings::sg_table, readonly: bool, mm: *mut bindings::mm_struct,
+        file_pages: c_ulong, sgt: *mut bindings::sg_table, readonly: bool,
+        mm: *mut bindings::mm_struct, frags: *mut c_void,
     );
-    fn aurora_shim_sg_cursor_init(
-        c: *mut SgCursor, sgt: *mut bindings::sg_table, start: usize, count: usize,
+    #[cfg(CONFIG_KUNIT = "y")]
+    fn aurora_shim_userptr_headroom_selftest() -> c_int;
+    fn aurora_shim_sg_cursor_init_indexed(
+        c: *mut SgCursor, cache: *mut SgSeekCache, sgt: *mut bindings::sg_table,
+        backing_gen: u64, start: usize, count: usize,
     ) -> c_int;
+    fn aurora_shim_sg_seek_cache_free(cache: *mut SgSeekCache);
     fn aurora_shim_sg_cursor_fill(c: *mut SgCursor, out: *mut u64, n: usize);
     #[cfg(CONFIG_KUNIT = "y")]
     fn aurora_shim_sg_cursor_selftest() -> c_int;
+    #[cfg(CONFIG_KUNIT = "y")]
+    fn aurora_shim_sg_seek_index_selftest() -> c_int;
     fn aurora_shim_warn_render_target(
         dev: *mut bindings::device, err: c_int, width: u32, height: u32, layers: u32,
         samples: u32, utile_w: u32, utile_h: u32, tilemap: u64, record: u64, tpc: u64, need: u64,
@@ -379,8 +388,6 @@ shim_pass!(
     fn rt_worker_alloc => aurora_shim_rt_worker_alloc() -> *mut RtWorkerCtx;
     fn work_flush => aurora_shim_work_flush(work_ctx: *mut WorkCtx);
     fn work_enable => aurora_shim_work_enable(work_ctx: *mut WorkCtx);
-    fn dsb_sy => aurora_shim_dsb_sy();
-    fn dsb_ld => aurora_shim_dsb_ld();
     fn fence_is_signaled => aurora_shim_fence_is_signaled(
         fence: *mut bindings::dma_fence,
     ) -> bool;
@@ -428,6 +435,63 @@ shim_pass!(
         dev: *mut bindings::device,
     );
 );
+
+#[cfg(not(target_arch = "aarch64"))]
+extern "C" {
+    fn aurora_shim_dsb_sy();
+    fn aurora_shim_dsb_ld();
+}
+
+/// Full-system data synchronization barrier (`dsb sy` on aarch64; C shim `smp_mb()` fallback).
+/// Always full-system (never `ish`) because ASC/AGX observe Normal-NC/WC rings outside ISH.
+#[inline(always)]
+pub(crate) fn dsb_sy() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: architectural full-system barrier; default asm options act as a compiler memory
+    // barrier (matching `asm volatile("dsb sy" ::: "memory")`).
+    unsafe {
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    // SAFETY: C shim full memory barrier fallback on non-aarch64 hosts.
+    unsafe {
+        aurora_shim_dsb_sy();
+    }
+}
+
+/// Full-system store synchronization barrier (`dsb st` on aarch64; C shim `smp_mb()` fallback).
+/// Always full-system (never `ishst`) because ASC/AGX observe Normal-NC/WC rings outside ISH.
+#[inline(always)]
+pub(crate) fn dsb_st() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: architectural full-system store barrier; default asm options act as a compiler
+    // memory barrier.
+    unsafe {
+        core::arch::asm!("dsb st", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    // SAFETY: C shim full memory barrier fallback on non-aarch64 hosts.
+    unsafe {
+        aurora_shim_dsb_sy();
+    }
+}
+
+/// Full-system load synchronization barrier (`dsb ld` on aarch64; C shim `smp_rmb()` fallback).
+#[inline(always)]
+pub(crate) fn dsb_ld() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: architectural full-system load barrier; default asm options act as a compiler
+    // memory barrier.
+    unsafe {
+        core::arch::asm!("dsb ld", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    // SAFETY: C shim read memory barrier fallback on non-aarch64 hosts.
+    unsafe {
+        aurora_shim_dsb_ld();
+    }
+}
+
 shim_result!(
     fn mbox_check_lifecycle => aurora_shim_mbox_check_lifecycle(
         dev: *mut bindings::device, idx: i32,
@@ -435,6 +499,9 @@ shim_result!(
     fn mbox_start_cpu => aurora_shim_mbox_start_cpu(mbox: *mut AppleMbox): c_int;
     fn vma_allow => aurora_shim_vma_allow(
         obj: *mut bindings::drm_gem_object, file: *mut bindings::drm_file,
+    ): c_int;
+    fn display_prepare => aurora_shim_display_prepare(
+        dev: *mut bindings::device, compat: *const c_char,
     ): c_int;
     fn sleep_pd_init => aurora_shim_sleep_pd_init(dev: *mut bindings::device): i32;
     fn g16_tvm_enable => aurora_shim_g16_tvm_enable(dev: *mut bindings::device): i32;
@@ -1464,6 +1531,16 @@ pub(crate) const fn counter_to_ns(counter: u64, freq: u64) -> u64 {
     (counter / freq) * NSEC_PER_SEC + (counter % freq) * NSEC_PER_SEC / freq
 }
 
+pub(crate) const fn ns_to_counter(ns: u64, freq: u64) -> u64 {
+    const NSEC_PER_SEC: u64 = 1_000_000_000;
+    if freq == 0 {
+        return 0;
+    }
+    (ns / NSEC_PER_SEC)
+        .saturating_mul(freq)
+        .saturating_add((ns % NSEC_PER_SEC).saturating_mul(freq) / NSEC_PER_SEC)
+}
+
 #[inline]
 pub(crate) fn of_read_u32_array(dev: *mut bindings::device, prop: &CStr, out: &mut [u32]) -> i32 {
     // SAFETY: `dev` is valid or null; `out` slice provides valid writable buffer.
@@ -1492,12 +1569,6 @@ pub(crate) fn of_read_u64_array_exact(
     unsafe {
         aurora_shim_of_read_u64_array_exact(dev, prop.as_char_ptr(), out.as_mut_ptr(), out.len())
     }
-}
-
-#[inline]
-pub(crate) fn of_machine_is_compatible(compat: &CStr) -> bool {
-    // SAFETY: `compat` is a valid NUL-terminated C string.
-    unsafe { aurora_shim_of_machine_is_compatible(compat.as_char_ptr()) }
 }
 
 #[inline]
@@ -1736,6 +1807,15 @@ pub(crate) fn clpc_power_cap(ctx: *mut ClpcCtx) -> u32 {
 }
 
 #[inline]
+pub(crate) fn clpc_profile(ctx: *const ClpcCtx) -> u32 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` is held alive by the caller's `ClpcGuard`.
+    unsafe { aurora_shim_clpc_profile(ctx) }
+}
+
+#[inline]
 pub(crate) fn clpc_power_cap_level(ctx: *const ClpcCtx) -> (u32, u32) {
     let mut max_level = 0u32;
     // SAFETY: `ctx` is null or a live `ClpcCtx`; `aurora_shim_clpc_power_cap_level` is lockless.
@@ -1866,13 +1946,26 @@ pub(crate) fn cpu_capacity_bounds() -> (u32, u32) {
     (max_non_top, top)
 }
 
+/// The pages of a `GEM_USERPTR` object, pinned long-term in the creating process and DMA-mapped.
+///
+/// The pages count in the process's `pinned_vm` and, for the OOM killer, in its `MM_SHMEMPAGES`
+/// for as long as they are pinned: long-term pinned file pages cannot be evicted even when no CPU
+/// page table maps them (never faulted in, or unmapped by reclaim), and pinned anonymous pages
+/// outlive their VMA, so without this a process holding gigabytes of them scores only its mapped
+/// RSS in `oom_badness()` and the OOM killer picks the compositor instead. Pages the process also
+/// maps count twice while mapped, on purpose: the pinner must be the one the OOM killer picks.
 pub(crate) struct UserptrPin {
     pub(crate) dev: *mut bindings::device,
     pub(crate) pages: *mut *mut bindings::page,
     pub(crate) nr_pages: c_ulong,
+    /// Pages among `pages` accounted with `si_mem_account_pinned_file_pages()`.
+    file_pages: c_ulong,
     pub(crate) sgt: *mut bindings::sg_table,
     pub(crate) readonly: bool,
+    /// The creating process's mm, held by `mmgrab()` until the pages are uncharged and unpinned.
     mm: *mut bindings::mm_struct,
+    /// Opaque `CONFIG_MM_SUBPAGE` fragment pin handle, or null for native-page pins.
+    frags: *mut c_void,
 }
 
 impl UserptrPin {
@@ -1881,8 +1974,10 @@ impl UserptrPin {
     ) -> Result<Self> {
         let mut pages = core::ptr::null_mut();
         let mut nr_pages = 0;
+        let mut file_pages = 0;
         let mut sgt = core::ptr::null_mut();
         let mut mm = core::ptr::null_mut();
+        let mut frags = core::ptr::null_mut();
         // SAFETY: `dev` is valid and output pointers are valid locals.
         to_result(unsafe {
             aurora_shim_userptr_pin(
@@ -1892,32 +1987,53 @@ impl UserptrPin {
                 readonly,
                 &mut pages,
                 &mut nr_pages,
+                &mut file_pages,
                 &mut sgt,
                 &mut mm,
+                &mut frags,
             )
         })?;
-        Ok(Self {
+        let this = Self {
             dev,
             pages,
             nr_pages,
+            file_pages,
             sgt,
             readonly,
             mm,
-        })
+            frags,
+        };
+        this.charge_rss(true);
+        Ok(this)
+    }
+
+    /// Adds the pinned pages to the owning mm's `MM_SHMEMPAGES` (`held`) or takes them off again.
+    fn charge_rss(&self, held: bool) {
+        // `nr_pages` is at most `INT_MAX` (`aurora_shim_userptr_pin`).
+        let pages = self.nr_pages as isize;
+        // SAFETY: `mm` was returned by `aurora_shim_userptr_pin` with an `mmgrab()` reference,
+        // dropped only by `aurora_shim_userptr_unpin`, which keeps it and its counters alive.
+        let mm = unsafe { Mm::from_raw(self.mm) };
+        mm.add_rss_counter(RssCounter::Shmem, if held { pages } else { -pages });
     }
 }
 
 impl Drop for UserptrPin {
     fn drop(&mut self) {
+        // Uncharged before the unpin drops the `mmgrab()` reference: `__mmdrop()` reports a
+        // counter left non-zero.
+        self.charge_rss(false);
         // SAFETY: fields were populated by `aurora_shim_userptr_pin`.
         unsafe {
             aurora_shim_userptr_unpin(
                 self.dev,
                 self.pages,
                 self.nr_pages,
+                self.file_pages,
                 self.sgt,
                 self.readonly,
                 self.mm,
+                self.frags,
             );
         }
     }
@@ -1931,25 +2047,87 @@ pub(crate) struct SgCursor {
     off: u64,
 }
 
-pub(crate) fn sg_cursor(
+/// Lazy O(log n) cumulative segment-end seek cache for a BO's sg_table (shim.c
+/// `struct aurora_sg_seek_cache`, linux#5438).
+#[repr(C)]
+pub(crate) struct SgSeekCache {
     sgt: *mut bindings::sg_table,
-    start: usize,
-    count: usize,
-) -> Result<SgCursor> {
-    let mut c = SgCursor {
-        sg: core::ptr::null_mut(),
-        left: 0,
-        off: 0,
-    };
-    // SAFETY: `sgt` is null or a DMA-mapped sg_table; `c` is writable.
-    to_result(unsafe { aurora_shim_sg_cursor_init(&mut c, sgt, start, count) })?;
-    Ok(c)
+    sgs: *mut *mut bindings::scatterlist,
+    ends: *mut u64,
+    nents: c_uint,
+    indexed: c_uint,
+    prefix_bytes: u64,
+    total_bytes: u64,
+    nonzero_seeks: u8,
+    backing_gen: u64,
+}
+
+// SAFETY: Access is serialized by the owning BO's mutex; raw pointers are only dereferenced
+// against a live `sg_table` lease or freed on `Drop`.
+unsafe impl Send for SgSeekCache {}
+
+impl SgSeekCache {
+    pub(crate) const fn new() -> Self {
+        Self {
+            sgt: core::ptr::null_mut(),
+            sgs: core::ptr::null_mut(),
+            ends: core::ptr::null_mut(),
+            nents: 0,
+            indexed: 0,
+            prefix_bytes: 0,
+            total_bytes: 0,
+            nonzero_seeks: 0,
+            backing_gen: 0,
+        }
+    }
+
+    /// A cursor at page `start` of `sgt`. `backing_gen` names the owner's backing: an index
+    /// built for another generation is dropped, even when a rebuilt table reuses the address.
+    pub(crate) fn cursor(
+        &mut self,
+        sgt: *mut bindings::sg_table,
+        backing_gen: u64,
+        start: usize,
+        count: usize,
+    ) -> Result<SgCursor> {
+        let mut c = SgCursor {
+            sg: core::ptr::null_mut(),
+            left: 0,
+            off: 0,
+        };
+        // SAFETY: `self` is exclusively locked, `sgt` is valid for this lease, and `c` is writable.
+        to_result(unsafe {
+            aurora_shim_sg_cursor_init_indexed(&mut c, self, sgt, backing_gen, start, count)
+        })?;
+        Ok(c)
+    }
+}
+
+impl Drop for SgSeekCache {
+    fn drop(&mut self) {
+        // SAFETY: `self` is being dropped exclusively; frees any kvcalloc'd seek arrays.
+        unsafe { aurora_shim_sg_seek_cache_free(self) };
+    }
 }
 
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) fn sg_cursor_selftest() -> i32 {
     // SAFETY: No arguments; the C side builds and frees its own table.
     unsafe { aurora_shim_sg_cursor_selftest() }
+}
+
+/// KUnit: lazy O(log n) SG seek index equivalence and bounds check (shim.c).
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn sg_seek_index_selftest() -> i32 {
+    // SAFETY: No arguments; the C side builds, tests, and frees its own table and cache.
+    unsafe { aurora_shim_sg_seek_index_selftest() }
+}
+
+/// Runs the `GEM_USERPTR` headroom policy cases: 0, or the number of the first that fails.
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn userptr_headroom_selftest() -> i32 {
+    // SAFETY: No arguments; the C side only evaluates pure functions on constants.
+    unsafe { aurora_shim_userptr_headroom_selftest() }
 }
 
 pub(crate) fn sg_fill(c: &mut SgCursor, out: &mut [u64]) {

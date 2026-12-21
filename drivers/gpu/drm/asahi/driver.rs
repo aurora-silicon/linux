@@ -21,7 +21,8 @@ use kernel::{
     sync::{
         aref::ARef,
         Arc, //
-    }, //
+    },
+    types::ScopeGuard, //
 };
 
 use crate::{
@@ -48,7 +49,7 @@ pub(crate) struct AsahiPlatformDriver;
 pub(crate) struct AsahiPlatformDriverData<'bound> {
     binding: crate::binding::Owner,
     _device: ARef<AsahiDrmDevice>,
-    _reg: drm::Registration<'bound, AsahiDrmDriver>,
+    _reg: Pin<KBox<drm::Registration<'bound, AsahiDrmDriver>>>,
     /// The G17 GPU, whose coprocessors must be stopped when the driver is unbound.
     g17: Option<Arc<g17::Gpu>>,
     legacy: Option<Arc<dyn gpu::Gpu>>,
@@ -169,6 +170,16 @@ impl ProbeConfig {
     const fn is_g15_plus(&self) -> bool {
         !matches!(self, Self::Legacy(_))
     }
+
+    // The G17 backend also serves single-ASC G16 GPUs. Its name alone
+    // cannot distinguish those fixed layouts from multi-release G17.
+    fn needs_fixed_profile(&self) -> bool {
+        match self {
+            Self::M3(_) => true,
+            Self::G17(cfg) => cfg.secondary_root_offset.is_none(),
+            _ => false,
+        }
+    }
 }
 
 /// Whether `drm/asahi` should bind a GPU in the given generation tier.
@@ -176,10 +187,10 @@ impl ProbeConfig {
 /// - `param == 0`: explicitly disabled.
 /// - `param > 0`: explicitly enabled.
 /// - `param < 0` (auto, default): M1/M2 (`!is_g15_plus`) always binds; M3+ (`is_g15_plus`)
-///   yields to `drm/aurora` when `CONFIG_DRM_AURORA` is enabled, and binds in standalone kernels.
+///   yields when `drm/aurora` is available for the booted firmware.
 pub(crate) const fn should_bind_generation(
     is_g15_plus: bool,
-    aurora_enabled: bool,
+    aurora_available: bool,
     g13_g14_param: i32,
     g15_plus_param: i32,
 ) -> bool {
@@ -189,11 +200,38 @@ pub(crate) const fn should_bind_generation(
         } else if g15_plus_param > 0 {
             true
         } else {
-            !aurora_enabled
+            !aurora_available
         }
     } else {
         g13_g14_param != 0
     }
+}
+
+/// Classic and single-ASC SKSM have no older profile in drm/aurora.
+/// An absent version preserves the previous generation-based default.
+fn fixed_profile_enabled(aurora_enabled: bool, param: i32, version: Option<[u32; 3]>) -> bool {
+    let too_old = version.is_some_and(|ver| ver < crate::fw_compat::FIXED_PROFILE_MIN);
+    should_bind_generation(true, aurora_enabled && !too_old, -1, param)
+}
+
+// A Classic v1 marker (or an older markerless G15 handoff) never
+// describes Aurora's three-segment layout, even on a newer OS.
+fn classic_profile_enabled(
+    aurora_enabled: bool,
+    param: i32,
+    version: Option<[u32; 3]>,
+    handoff: Option<u32>,
+) -> bool {
+    fixed_profile_enabled(aurora_enabled && handoff == Some(2), param, version)
+}
+
+pub(crate) fn g15_g16_enabled(dev: &kernel::device::Device, marker: &core::ffi::CStr) -> bool {
+    classic_profile_enabled(
+        cfg!(CONFIG_DRM_AURORA),
+        module_parameters::g15_plus_support.value(),
+        crate::fw_compat::read_os_fw_version(dev),
+        crate::fw_compat::classic_handoff_version(dev, marker),
+    )
 }
 
 fn g13_g14_enabled() -> bool {
@@ -759,6 +797,7 @@ impl platform::Driver for AsahiPlatformDriver {
         }
         if let Some(gpu) = this.legacy.as_ref() {
             gpu.sleep_unpause();
+            gpu.shutdown(this.asc.as_ref());
         }
         if let Some(tracking) = this.legacy_pmgr.as_ref() {
             tracking.stop();
@@ -772,7 +811,24 @@ impl platform::Driver for AsahiPlatformDriver {
         info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         let info = info.ok_or(ENODEV)?;
-        let allowed = if info.is_g15_plus() {
+        let legacy_m5 = matches!(info, ProbeConfig::M5)
+            && crate::fw_compat::needs_m5_backend(pdev.as_ref());
+        let allowed = if legacy_m5 {
+            should_bind_generation(true, false, -1, module_parameters::g15_plus_support.value())
+        } else if let ProbeConfig::M3(chip) = info {
+            let marker = match chip {
+                crate::m3::Chip::T8122 => c"apple,m3-handoff-version",
+                _ => c"apple,g16-handoff-version",
+            };
+            g15_g16_enabled(pdev.as_ref(), marker)
+        } else if info.needs_fixed_profile() {
+            // Single-ASC SKSM uses its own handoff markers.
+            fixed_profile_enabled(
+                cfg!(CONFIG_DRM_AURORA),
+                module_parameters::g15_plus_support.value(),
+                crate::fw_compat::read_os_fw_version(pdev.as_ref()),
+            )
+        } else if info.is_g15_plus() {
             g15_plus_enabled()
         } else {
             g13_g14_enabled()
@@ -817,7 +873,10 @@ impl platform::Driver for AsahiPlatformDriver {
                 return AsahiPlatformDriver::probe_t8122(pdev);
             }
             ProbeConfig::M3(chip) => return Err(crate::m3::refuse_probe(pdev, *chip)),
-            ProbeConfig::M5 => return AsahiPlatformDriver::probe_m5(pdev),
+            ProbeConfig::M5 if legacy_m5 => return AsahiPlatformDriver::probe_m5(pdev),
+            ProbeConfig::M5 => {
+                return AsahiPlatformDriver::probe_g17(pdev, Some(hw::t8142::config()))
+            }
         };
 
         let fwnode = pdev.as_ref().fwnode().ok_or(EIO)?;
@@ -858,9 +917,24 @@ impl platform::Driver for AsahiPlatformDriver {
         // Initialize misc MMIO
         resources.init_mmio()?;
 
+        // Refuse to restart a legacy G13/G14 ASC over bootloader-loaded
+        // firmware DRAM that already ran a session on this boot: after
+        // `Gpu::shutdown()` idles RTKit and unmaps its buffers, Linux cannot
+        // reload a pristine firmware image without a reboot.
+        if let Err(err) = crate::mmu::Uat::check_legacy_handoff_clean(pdev.as_ref()) {
+            if err == EBUSY {
+                dev_err!(
+                    pdev.as_ref(),
+                    "Legacy GPU firmware session already ran on this boot; reboot required\n"
+                );
+            }
+            return Err(err);
+        }
+
         // Start the coprocessor CPU, so UAT can initialize the handoff
         let asc = regs::AscControl::new(pdev)?;
         asc.start_cpu();
+        let asc_guard = ScopeGuard::new_with_data(asc, |asc| asc.stop_cpu());
 
         let drm = drm::UnregisteredDevice::<AsahiDrmDriver>::new(pdev, Ok(()))?;
         // SAFETY: Every adapter calls close_binding in unbind before devres;
@@ -884,6 +958,10 @@ impl platform::Driver for AsahiPlatformDriver {
                 gpu::GpuManagerG14XV13_5::new(&drm, &resources, cfg)? as Arc<dyn gpu::Gpu>
             }
         };
+        let asc = asc_guard.dismiss();
+        let gpu_guard = ScopeGuard::new_with_data((gpu.clone(), asc), |(gpu, asc)| {
+            gpu.shutdown(Some(&asc));
+        });
         gpu.init()?;
         let legacy_pmgr = crate::pmgr::GpuTracking::start();
 
@@ -894,7 +972,8 @@ impl platform::Driver for AsahiPlatformDriver {
 
         // SAFETY: `reg` is stored in `AsahiPlatformDriverData` and dropped when the driver is
         // unbound; it is never forgotten.
-        let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0)? };
+        let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data) };
+        let reg = KBox::pin_init(reg, GFP_KERNEL)?;
 
         // The DRM core created this card's debugfs directory when the device was registered;
         // publish the raw firmware statistics in it. drm_dev_unregister() removes the file, and
@@ -913,6 +992,7 @@ impl platform::Driver for AsahiPlatformDriver {
             stats.is_some() && module_parameters::stats_export.value() != 0,
         )?;
 
+        let (_gpu_ref, asc) = gpu_guard.dismiss();
         let driver = AsahiPlatformDriverData {
             binding,
             _device: reg.device().into(),
@@ -949,7 +1029,8 @@ impl AsahiPlatformDriver {
         let data = try_pin_init!(AsahiDrmRegistrationData { gpu, resources });
         // SAFETY: The registration is stored in the platform data and unregistered when it is
         // dropped, after the backend has stopped the firmware.
-        let reg = match unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0) } {
+        let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data) };
+        let reg = match KBox::pin_init(reg, GFP_KERNEL) {
             Ok(reg) => reg,
             Err(error) => {
                 backend.stop();
@@ -1001,7 +1082,8 @@ impl AsahiPlatformDriver {
         });
         // SAFETY: The registration is stored and unregistered by platform data destruction.
         // G15 retains its firmware-visible state independently until reboot, even on error.
-        let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0)? };
+        let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data) };
+        let reg = KBox::pin_init(reg, GFP_KERNEL)?;
         let raw_dev = pdev.as_ref().as_raw();
         let snapshot = stats.as_ref().map_or(core::ptr::null(), Arc::as_ptr);
         let raw_stats = crate::sysfs_exports::register_qualified(
@@ -1046,7 +1128,8 @@ impl AsahiPlatformDriver {
         let data = try_pin_init!(AsahiDrmRegistrationData { gpu, resources });
         // SAFETY: The registration is stored and unregistered by platform data destruction,
         // which drops the runtime with it.
-        let reg = match unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0) } {
+        let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data) };
+        let reg = match KBox::pin_init(reg, GFP_KERNEL) {
             Ok(reg) => reg,
             Err(error) => {
                 backend.stop();
@@ -1117,7 +1200,8 @@ impl AsahiPlatformDriver {
         });
         // SAFETY: `reg` is stored in `AsahiPlatformDriverData` and dropped when the driver is
         // unbound; it is never forgotten.
-        let reg = match unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0) } {
+        let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data) };
+        let reg = match KBox::pin_init(reg, GFP_KERNEL) {
             Ok(reg) => reg,
             Err(error) => {
                 dev_err!(pdev.as_ref(), "G17 DRM registration failed: {:?}\n", error);
@@ -1178,17 +1262,6 @@ impl AsahiPlatformDriver {
     fn probe_m5<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,
     ) -> Result<AsahiPlatformDriverData<'bound>> {
-        // Without aura's 25G76 profile (the macOS 27.0/27.2 stubs' 26A428/26B123 firmware),
-        // take the M5 graph's G17 path (J813/J704).
-        let has_25g76 = of::chosen().is_some_and(|chosen| {
-            matches!(
-                chosen.get_opt_property::<KVec<u8>>(c"aurora,m5-gpu-firmware-profile"),
-                Ok(Some(_))
-            )
-        });
-        if !has_25g76 {
-            return Self::probe_g17(pdev, Some(hw::t8142::config()));
-        }
         #[cfg(CONFIG_DRM_ASAHI_M5)]
         {
             // SAFETY: The M5 UAT has 42 output bits.
@@ -1206,7 +1279,8 @@ impl AsahiPlatformDriver {
             });
             // SAFETY: The registration is stored and unregistered by platform data destruction.
             // The M5 firmware session retains its firmware-visible state until reboot.
-            let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0)? };
+            let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data) };
+            let reg = KBox::pin_init(reg, GFP_KERNEL)?;
             Ok(AsahiPlatformDriverData {
                 binding,
                 _device: reg.device().into(),
@@ -1255,7 +1329,8 @@ impl AsahiPlatformDriver {
             resources,
         });
         // SAFETY: registration is stored in bound platform data and never forgotten.
-        let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0)? };
+        let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data) };
+        let reg = KBox::pin_init(reg, GFP_KERNEL)?;
         let stats = gpu::Gpu::stats_snapshot(&*gpu);
         let raw_dev = pdev.as_ref().as_raw();
         let snapshot = stats.as_ref().map_or(core::ptr::null(), Arc::as_ptr);
@@ -1312,7 +1387,8 @@ impl AsahiPlatformDriver {
         let data = try_pin_init!(AsahiDrmRegistrationData { gpu, resources });
         // SAFETY: `reg` is stored in `AsahiPlatformDriverData` and dropped when the driver is
         // unbound; it is never forgotten.
-        let reg = match unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0) } {
+        let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data) };
+        let reg = match KBox::pin_init(reg, GFP_KERNEL) {
             Ok(reg) => reg,
             Err(error) => {
                 started.runtime.shutdown();
@@ -1387,6 +1463,7 @@ impl Drop for AsahiPlatformDriverData<'_> {
         }
         if let Some(gpu) = self.legacy.as_ref() {
             gpu.sleep_unpause();
+            gpu.shutdown(self.asc.as_ref());
         }
         if let Some(tracking) = self.legacy_pmgr.as_ref() {
             tracking.stop();
@@ -1401,6 +1478,49 @@ impl Drop for AsahiPlatformDriverData<'_> {
 #[kunit_tests(asahi_driver_policy)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coexistence_firmware_policy() {
+        assert!(ProbeConfig::M3(crate::m3::Chip::T8122).needs_fixed_profile());
+        assert!(ProbeConfig::G17(&hw::t6040::CONFIG).needs_fixed_profile());
+        assert!(ProbeConfig::G17(&hw::t6041::CONFIG).needs_fixed_profile());
+        assert!(!ProbeConfig::G17(&hw::t8140::CONFIG).needs_fixed_profile());
+        assert!(!ProbeConfig::G17M5.needs_fixed_profile());
+        assert!(!ProbeConfig::M5.needs_fixed_profile());
+        assert!(!ProbeConfig::Legacy(&hw::t8112::HWCONFIG).needs_fixed_profile());
+
+        for (version, fallback) in [
+            (Some([0, 0, 0]), true),
+            (Some([26, 6, 2]), true),
+            (Some([27, 1, 9]), true),
+            (Some([27, 2, 0]), false),
+            (Some([27, 2, 1]), false),
+            (Some([28, 0, 0]), false),
+            (None, false),
+        ] {
+            assert_eq!(fixed_profile_enabled(true, -1, version), fallback);
+            assert!(fixed_profile_enabled(false, -1, version));
+            for enabled in [true, false] {
+                assert!(!fixed_profile_enabled(enabled, 0, version));
+                assert!(fixed_profile_enabled(enabled, 1, version));
+            }
+        }
+
+        let zero = [0u8; 12];
+        let v27_2 = [0, 0, 0, 27, 0, 0, 0, 2, 0, 0, 0, 0];
+        for (gpu, aurora, asahi, expected, fallback) in [
+            (Some(&zero[..]), Some(&b"27.2\0"[..]), None, Some([27, 2, 0]), false),
+            (Some(&zero[..]), None, Some(&b"26.6.2\0"[..]), Some([26, 6, 2]), true),
+            (Some(&zero[..]), None, None, None, false),
+            (Some(&zero[..]), Some(&b"0.0.0\0"[..]), Some(&b"0.0\0"[..]), None, false),
+            (Some(&zero[..]), Some(&b"0.0.0\0"[..]), Some(&b"27.2\0"[..]), Some([27, 2, 0]), false),
+            (Some(&v27_2[..]), Some(&b"26.6.2\0"[..]), None, Some([27, 2, 0]), false),
+        ] {
+            let resolved = crate::fw_compat::resolve_os_fw_version(gpu, aurora, asahi);
+            assert_eq!(resolved, expected);
+            assert_eq!(fixed_profile_enabled(true, -1, resolved), fallback);
+        }
+    }
 
     #[test]
     fn coexistence_default_binding_policy() {

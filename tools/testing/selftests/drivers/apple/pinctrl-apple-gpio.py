@@ -167,6 +167,7 @@ static __attribute__((unused)) void *devm_kcalloc(struct device *dev, size_t n, 
 	}
 	return p;
 }
+#define devm_kzalloc_objs(dev, obj, n) devm_kcalloc(dev, n, sizeof(obj), 0)
 
 static __attribute__((unused)) void *kmalloc_array(size_t n, size_t size, int gfp)
 {

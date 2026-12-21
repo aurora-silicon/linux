@@ -10,6 +10,8 @@ mod channel;
 mod cleanup;
 mod debug;
 mod driver;
+#[path = "../aurora/fw_compat.rs"]
+mod fw_compat;
 mod event;
 mod file;
 mod float;
@@ -294,7 +296,7 @@ module! {
         },
         g15_plus_support: i32 {
             default: -1,
-            description: "M3+ (G15-G18) binding (-1=auto: off with DRM_AURORA, 0=off, 1=on)",
+            description: "M3+ binding (-1=auto: yield to compatible DRM_AURORA, 0=off, 1=on)",
         },
     },
 }

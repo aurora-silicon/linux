@@ -499,20 +499,32 @@ static int ave_encoder_cmd(struct file *file, void *priv, struct v4l2_encoder_cm
 	    !vb2_is_streaming(v4l2_m2m_get_dst_vq(m2m)))
 		return 0;
 
+	/*
+	 * ave_encode_one() takes the next OUTPUT buffer and checks it against
+	 * drain_src under hw_lock: pick the drain point under it too, or the
+	 * job can take the last buffer between the two and the drain never
+	 * ends.
+	 */
+	mutex_lock(&ctx->ave->hw_lock);
 	if (ec->cmd == V4L2_ENC_CMD_STOP) {
-		if (ctx->draining || ctx->stopped)
+		if (ctx->draining || ctx->stopped) {
+			mutex_unlock(&ctx->ave->hw_lock);
 			return 0;
+		}
 		ctx->drain_src = v4l2_m2m_last_src_buf(m2m);
 		ctx->draining = true;
 		if (!ctx->drain_src)
 			WRITE_ONCE(ctx->flush_pending, true);
 	} else {
-		if (ctx->draining && !ctx->stopped)
+		if (ctx->draining && !ctx->stopped) {
+			mutex_unlock(&ctx->ave->hw_lock);
 			return -EBUSY;
+		}
 		ctx->draining = false;
 		ctx->stopped = false;
 		vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(m2m));
 	}
+	mutex_unlock(&ctx->ave->hw_lock);
 	v4l2_m2m_try_schedule(m2m);
 	return 0;
 }
@@ -1518,9 +1530,11 @@ static void ave_run_work(struct work_struct *work)
 		ave_job_fail(ctx, ret);
 	} else if (eos) {
 		ave_session_free(ctx);
+		mutex_lock(&ave->hw_lock);
 		ctx->draining = false;
 		WRITE_ONCE(ctx->flush_pending, false);
 		ctx->stopped = true;
+		mutex_unlock(&ave->hw_lock);
 		v4l2_event_queue_fh(&ctx->fh, &ave_eos_event);
 	} else if (poll) {
 		mod_delayed_work(ave->wq, &ctx->poll_work, msecs_to_jiffies(AVE_WATCH_MS));
@@ -1644,7 +1658,10 @@ static int ave_open(struct file *file)
 	return 0;
 
 err_ctrls:
+	v4l2_fh_exit(&ctx->fh);
 	v4l2_ctrl_handler_free(&ctx->hdl);
+	kfree(ctx);
+	return ret;
 err_fh:
 	v4l2_fh_exit(&ctx->fh);
 	kfree(ctx);
@@ -1661,9 +1678,9 @@ static int ave_release(struct file *file)
 	mutex_unlock(&ave->vdev_lock);
 	cancel_delayed_work_sync(&ctx->poll_work);
 	cancel_work_sync(&ctx->run_work);
-	v4l2_ctrl_handler_free(&ctx->hdl);
 	v4l2_fh_del(&ctx->fh, file);
 	v4l2_fh_exit(&ctx->fh);
+	v4l2_ctrl_handler_free(&ctx->hdl);
 	kfree(ctx);
 	return 0;
 }
@@ -1872,9 +1889,67 @@ static void ave_v4l2_teardown_drains_wq_before_m2m_release_test(struct kunit *te
 	KUNIT_EXPECT_FALSE(test, ave->mctf_registered);
 }
 
+static void ave_release_ctrl_event_test_cleanup(void *data)
+{
+	v4l2_m2m_release(data);
+}
+
+static void ave_release_unsubscribes_ctrl_events_before_ctrl_free_test(struct kunit *test)
+{
+	struct ave_dev *ave;
+	struct ave_ctx *ctx;
+	struct file file = {};
+	struct v4l2_event_subscription sub = {
+		.type = V4L2_EVENT_CTRL,
+		.id = V4L2_CID_MPEG_VIDEO_BITRATE,
+	};
+	int ret;
+
+	ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	mutex_init(&ave->vdev_lock);
+	spin_lock_init(&ave->vdev.fh_lock);
+	INIT_LIST_HEAD(&ave->vdev.fh_list);
+	v4l2_prio_init(&ave->v4l2_dev.prio);
+	ave->vdev.prio = &ave->v4l2_dev.prio;
+	ave->layout = &ave_layout_9003_78_0;
+	ave->m2m_dev = v4l2_m2m_init(&ave_m2m_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ave->m2m_dev));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, ave_release_ctrl_event_test_cleanup,
+						  ave->m2m_dev),
+			0);
+
+	ctx = kzalloc_obj(*ctx);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->ave = ave;
+	spin_lock_init(&ctx->queue_lock);
+	INIT_WORK(&ctx->run_work, ave_run_work);
+	INIT_DELAYED_WORK(&ctx->poll_work, ave_poll_work);
+	ave_reset_fmts(ctx);
+
+	v4l2_fh_init(&ctx->fh, &ave->vdev);
+	ret = ave_init_ctrls(ctx);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(ave->m2m_dev, ctx, ave_queue_init);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ctx->fh.m2m_ctx));
+	v4l2_fh_add(&ctx->fh, &file);
+
+	ret = v4l2_ctrl_subscribe_event(&ctx->fh, &sub);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	ret = ave_release(&file);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_PTR_EQ(test, file.private_data, NULL);
+#ifdef CONFIG_DEBUG_MUTEXES
+	KUNIT_EXPECT_NE(test, debug_locks, 0);
+#endif
+}
+
 static struct kunit_case ave_v4l2_teardown_test_cases[] = {
 	KUNIT_CASE(ave_session_end_quiesces_poll_work_test),
 	KUNIT_CASE(ave_v4l2_teardown_drains_wq_before_m2m_release_test),
+	KUNIT_CASE(ave_release_unsubscribes_ctrl_events_before_ctrl_free_test),
 	{}
 };
 

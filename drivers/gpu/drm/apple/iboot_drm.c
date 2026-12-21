@@ -1287,7 +1287,7 @@ static const struct drm_crtc_helper_funcs iboot_crtc_helper = {
 };
 
 static const struct drm_crtc_funcs iboot_crtc_funcs = {
-	.reset = drm_atomic_helper_crtc_reset,
+	.atomic_create_state = drm_atomic_helper_crtc_create_state,
 	.destroy = drm_crtc_cleanup,
 	.set_config = drm_atomic_helper_set_config,
 	.page_flip = drm_atomic_helper_page_flip,
@@ -2039,6 +2039,8 @@ static void iboot_test_hdcp_atomic_check(struct kunit *test)
 
 	/* 2. Changing HDCP Content Type while active drops ENABLED -> DESIRED. */
 	drm_atomic_commit_clear(state);
+	/* A state with a CRTC holds a reference, dropped with the state. */
+	drm_connector_get(&ib->connector);
 	ib->connector.state->crtc = &ib->crtc;
 	ib->connector.state->content_protection = DRM_MODE_CONTENT_PROTECTION_ENABLED;
 	ib->connector.state->hdcp_content_type = DRM_MODE_HDCP_CONTENT_TYPE0;

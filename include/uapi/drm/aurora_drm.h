@@ -198,6 +198,30 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_SCRATCH_HELPERS			= 1ULL << 22,
 	/* DRM_IOCTL_AURORA_GEM_MADVISE accepts WILLNEED/DONTNEED on private BOs. */
 	DRM_AURORA_FEAT_GEM_MADVISE			= 1ULL << 23,
+	/*
+	 * HAL400: DRM_AURORA_PKT_COMPUTE packets accept one
+	 * DRM_AURORA_SUB_G18_COMPUTE_RESOURCES sub-block holding one
+	 * struct drm_aurora_g18_compute_resources. The kernel sizes the
+	 * compute private-memory pool and dispatch resource words from it.
+	 * Without this bit, the sub-block is refused with EOPNOTSUPP.
+	 */
+	DRM_AURORA_FEAT_G18_COMPUTE_RESOURCES		= 1ULL << 24,
+	/*
+	 * HAL400: DRM_AURORA_PKT_RENDER packets accept one
+	 * DRM_AURORA_SUB_G18_RENDER_RESOURCES sub-block holding one
+	 * struct drm_aurora_g18_render_resources. The kernel sizes both
+	 * TA and 3D launch resource words from it within the queue's
+	 * owned render pool. Without this bit, the sub-block is refused
+	 * with EOPNOTSUPP.
+	 */
+	DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH		= 1ULL << 25,
+	/*
+	 * HAL400: DRM_AURORA_PKT_COMPUTE packets carrying both
+	 * DRM_AURORA_SUB_G18_COMPUTE_RESOURCES and Gen2 ray-query SCS storage
+	 * are planned and encoded natively on HAL400 compute queues. Without
+	 * this bit, such packets are refused with EINVAL.
+	 */
+	DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY		= 1ULL << 26,
 };
 
 enum drm_aurora_sched_tier {
@@ -534,6 +558,8 @@ enum drm_aurora_sub_type {
 	DRM_AURORA_SUB_ATTACHMENTS	= 4, /* Ranges a render's tile stores may write */
 	DRM_AURORA_SUB_RAY_QUERY	= 5, /* Ray-query scratch and intersection tables */
 	DRM_AURORA_SUB_SCRATCH_HELPERS	= 6, /* Tier 3 shader spill helpers */
+	DRM_AURORA_SUB_G18_COMPUTE_RESOURCES = 7, /* HAL400 compute dispatch resources */
+	DRM_AURORA_SUB_G18_RENDER_RESOURCES = 8, /* HAL400 render scratch resources */
 };
 
 /*
@@ -867,6 +893,61 @@ struct drm_aurora_ray_query {
 	__u32 intersection_count;	/* Entries, less than 2^18 */
 	__u64 intersection_default_program;
 	__u64 intersection_default_control;
+};
+
+/*
+ * DRM_AURORA_SUB_G18_COMPUTE_RESOURCES payload: one struct
+ * drm_aurora_g18_compute_resources (sub-block header count == 1) on a
+ * DRM_AURORA_PKT_COMPUTE packet of a HAL400 device reporting
+ * DRM_AURORA_FEAT_G18_COMPUTE_RESOURCES. At most one per packet; it
+ * describes that packet only. Version 1 scales local_bytes +
+ * variable_shared_bytes by 4 for legacy shaders using byte offsets in
+ * element-index fields; version 2 uses actual byte footprints.
+ *
+ * Flags: bit 0 main staging known, bit 1 constant program present,
+ * bit 2 constant staging known, bit 3 local geometry unknown
+ * (local_size must then be zero). All other flag bits and reserved
+ * must be zero. Mirrors struct drm_asahi_g18_compute_resources.
+ */
+struct drm_aurora_g18_compute_resources {
+	__u32 version;
+	__u32 flags;
+	__u32 registers_16;
+	__u32 scratch_bytes;
+	__u32 spectpr_scratch_bytes;
+	__u32 staging_16;
+	__u32 constant_registers_16;
+	__u32 constant_scratch_bytes;
+	__u32 constant_staging_16;
+	__u32 local_bytes;
+	__u32 imageblock_stride;
+	__u32 variable_shared_bytes;
+	__u32 local_size[3];
+	__u32 reserved;
+};
+
+/*
+ * DRM_AURORA_SUB_G18_RENDER_RESOURCES payload: one struct
+ * drm_aurora_g18_render_resources (sub-block header count == 1) on a
+ * DRM_AURORA_PKT_RENDER packet of a HAL400 device reporting
+ * DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH. At most one per packet; it
+ * describes that packet only. Version must be 1, flags must be 3
+ * (vertex and fragment stages present), reserved must be zero, and at
+ * least one of vertex or fragment scratch_bytes must be non-zero.
+ * Mirrors struct drm_asahi_g18_render_resources.
+ */
+struct drm_aurora_g18_render_resources {
+	__u32 version;
+	__u32 flags;
+	__u32 vertex_registers_16;
+	__u32 vertex_scratch_bytes;
+	__u32 vertex_staging_16;
+	__u32 fragment_registers_16;
+	__u32 fragment_scratch_bytes;
+	__u32 fragment_staging_16;
+	__u32 tile_registers_16[4];
+	__u32 tile_staging_16[4];
+	__u32 reserved[4];
 };
 
 /* =========================================================================

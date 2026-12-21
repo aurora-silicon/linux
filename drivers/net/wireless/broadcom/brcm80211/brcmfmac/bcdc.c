@@ -115,6 +115,9 @@ brcmf_proto_bcdc_msg(struct brcmf_pub *drvr, int ifidx, uint cmd, void *buf,
 
 	brcmf_dbg(BCDC, "Enter\n");
 
+	if (len > sizeof(bcdc->buf))
+		return -EMSGSIZE;
+
 	memset(msg, 0, sizeof(struct brcmf_proto_bcdc_dcmd));
 
 	msg->cmd = cpu_to_le32(cmd);
@@ -140,9 +143,12 @@ brcmf_proto_bcdc_msg(struct brcmf_pub *drvr, int ifidx, uint cmd, void *buf,
 static int brcmf_proto_bcdc_cmplt(struct brcmf_pub *drvr, u32 id, u32 len)
 {
 	int ret;
+	unsigned int retries = 0;
 	struct brcmf_bcdc *bcdc = (struct brcmf_bcdc *)drvr->proto->pd;
 
 	brcmf_dbg(BCDC, "Enter\n");
+	if (len > sizeof(bcdc->buf))
+		return -EMSGSIZE;
 	len += sizeof(struct brcmf_proto_bcdc_dcmd);
 	do {
 		ret = brcmf_bus_rxctl(drvr->bus_if, (unsigned char *)&bcdc->msg,
@@ -151,7 +157,8 @@ static int brcmf_proto_bcdc_cmplt(struct brcmf_pub *drvr, u32 id, u32 len)
 			break;
 		if (ret < sizeof(bcdc->msg))
 			return -EBADMSG;
-	} while (BCDC_DCMD_ID(le32_to_cpu(bcdc->msg.flags)) != id);
+	} while (BCDC_DCMD_ID(le32_to_cpu(bcdc->msg.flags)) != id &&
+		 ++retries <= RETRIES);
 
 	return ret;
 }
@@ -165,16 +172,15 @@ brcmf_proto_bcdc_query_dcmd_len(struct brcmf_pub *drvr, int ifidx, uint cmd,
 	struct brcmf_proto_bcdc_dcmd *msg = &bcdc->msg;
 	void *info;
 	int ret = 0, retries = 0;
-	u32 id, flags;
+	u32 id, flags, payload_len;
 
 	brcmf_dbg(BCDC, "Enter, cmd %d len %d\n", cmd, len);
 
 	*fwerr = 0;
-	if (ret_len) {
+	if (ret_len)
 		*ret_len = 0;
-		if (len > sizeof(bcdc->buf))
-			return -EMSGSIZE;
-	}
+	if (len > sizeof(bcdc->buf))
+		return -EMSGSIZE;
 	ret = brcmf_proto_bcdc_msg(drvr, ifidx, cmd, buf, len, false);
 	if (ret < 0) {
 		bphy_err(drvr, "brcmf_proto_bcdc_msg failed w/status %d\n",
@@ -188,13 +194,9 @@ retry:
 	if (ret < 0)
 		goto done;
 
-	if (ret_len) {
-		if (ret < sizeof(*msg)) {
-			ret = -EBADMSG;
-			goto done;
-		}
-		/* rxctl includes the DCMD header; only its payload is data. */
-		*ret_len = min_t(u32, len, ret - sizeof(*msg));
+	if (ret < sizeof(*msg)) {
+		ret = -EBADMSG;
+		goto done;
 	}
 	flags = le32_to_cpu(msg->flags);
 	id = (flags & BCDC_DCMD_ID_MASK) >> BCDC_DCMD_ID_SHIFT;
@@ -209,17 +211,17 @@ retry:
 		goto done;
 	}
 
+	/* rxctl includes the DCMD header; only its payload is data. */
+	payload_len = min_t(u32, len, ret - sizeof(*msg));
+	if (ret_len)
+		*ret_len = payload_len;
+
 	/* Check info buffer */
 	info = (void *)&bcdc->buf[0];
 
 	/* Copy info buffer */
-	if (buf) {
-		if (ret_len)
-			len = *ret_len;
-		else if (ret < (int)len)
-			len = ret;
-		memcpy(buf, info, len);
-	}
+	if (buf)
+		memcpy(buf, info, payload_len);
 
 	ret = 0;
 
@@ -250,6 +252,8 @@ brcmf_proto_bcdc_set_dcmd(struct brcmf_pub *drvr, int ifidx, uint cmd,
 	brcmf_dbg(BCDC, "Enter, cmd %d len %d\n", cmd, len);
 
 	*fwerr = 0;
+	if (len > sizeof(bcdc->buf))
+		return -EMSGSIZE;
 	ret = brcmf_proto_bcdc_msg(drvr, ifidx, cmd, buf, len, true);
 	if (ret < 0)
 		goto done;
@@ -309,6 +313,7 @@ brcmf_proto_bcdc_hdrpull(struct brcmf_pub *drvr, bool do_fws,
 {
 	struct brcmf_proto_bcdc_header *h;
 	struct brcmf_if *tmp_if;
+	unsigned int data_offset;
 
 	brcmf_dbg(BCDC, "Enter\n");
 
@@ -342,11 +347,17 @@ brcmf_proto_bcdc_hdrpull(struct brcmf_pub *drvr, bool do_fws,
 
 	pktbuf->priority = h->priority & BCDC_PRIORITY_MASK;
 
+	data_offset = (unsigned int)h->data_offset << 2;
 	skb_pull(pktbuf, BCDC_HEADER_LEN);
+	if (data_offset > pktbuf->len) {
+		brcmf_dbg(INFO, "rx data_offset exceeds skb len (%u > %u)\n",
+			  data_offset, pktbuf->len);
+		return -EBADE;
+	}
 	if (do_fws)
-		brcmf_fws_hdrpull(tmp_if, h->data_offset << 2, pktbuf);
+		brcmf_fws_hdrpull(tmp_if, data_offset, pktbuf);
 	else
-		skb_pull(pktbuf, h->data_offset << 2);
+		skb_pull(pktbuf, data_offset);
 
 	if (pktbuf->len == 0)
 		return -ENODATA;
@@ -515,3 +526,331 @@ void brcmf_proto_bcdc_detach(struct brcmf_pub *drvr)
 	brcmf_fws_detach(bcdc->fws);
 	kfree(bcdc);
 }
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && \
+	!defined(MODULE)
+#include <kunit/test.h>
+#include <linux/limits.h>
+#include <linux/skbuff.h>
+#include <net/cfg80211.h>
+
+struct brcmf_bcdc_test_ctx {
+	struct brcmf_pub drvr;
+	struct wiphy wiphy;
+	struct brcmf_bus bus_if;
+	struct brcmf_proto proto;
+	struct brcmf_if ifp;
+	struct brcmf_bcdc bcdc;
+	unsigned int txctl_calls;
+	unsigned int rxctl_calls;
+	unsigned int mismatch_replies;
+	unsigned int rxctl_abort_after;
+	u8 reply_payload[64];
+	unsigned int reply_payload_len;
+	bool rxctl_short_hdr;
+};
+
+static struct brcmf_bcdc_test_ctx *brcmf_bcdc_test_cur;
+
+static int brcmf_bcdc_test_txctl(struct device *dev, unsigned char *msg,
+				 uint len)
+{
+	struct brcmf_bcdc_test_ctx *ctx = brcmf_bcdc_test_cur;
+
+	if (!ctx)
+		return -ENODEV;
+	ctx->txctl_calls++;
+	return 0;
+}
+
+static int brcmf_bcdc_test_rxctl(struct device *dev, unsigned char *msg,
+				 uint len)
+{
+	struct brcmf_bcdc_test_ctx *ctx = brcmf_bcdc_test_cur;
+	struct brcmf_proto_bcdc_dcmd *dcmd = (struct brcmf_proto_bcdc_dcmd *)msg;
+	u32 reply_id;
+	unsigned int copy_len;
+
+	if (!ctx)
+		return -ENODEV;
+	ctx->rxctl_calls++;
+	if (ctx->rxctl_abort_after && ctx->rxctl_calls > ctx->rxctl_abort_after)
+		return -EIO;
+	if (ctx->rxctl_short_hdr)
+		return sizeof(*dcmd) - 1;
+
+	reply_id = ctx->bcdc.reqid;
+	if (ctx->mismatch_replies) {
+		ctx->mismatch_replies--;
+		reply_id = (u16)(ctx->bcdc.reqid - 1);
+	}
+
+	memset(dcmd, 0, sizeof(*dcmd));
+	dcmd->flags = cpu_to_le32(reply_id << BCDC_DCMD_ID_SHIFT);
+	if (reply_id != ctx->bcdc.reqid) {
+		copy_len = min_t(unsigned int, sizeof(ctx->reply_payload),
+				 len > sizeof(*dcmd) ? len - sizeof(*dcmd) : 0);
+		if (copy_len)
+			memset(msg + sizeof(*dcmd), 0xaa, copy_len);
+		return sizeof(*dcmd) + copy_len;
+	}
+	copy_len = min_t(unsigned int, ctx->reply_payload_len,
+			 len > sizeof(*dcmd) ? len - sizeof(*dcmd) : 0);
+	if (copy_len)
+		memcpy(msg + sizeof(*dcmd), ctx->reply_payload, copy_len);
+
+	return sizeof(*dcmd) + copy_len;
+}
+
+static const struct brcmf_bus_ops brcmf_bcdc_test_bus_ops = {
+	.txctl = brcmf_bcdc_test_txctl,
+	.rxctl = brcmf_bcdc_test_rxctl,
+};
+
+static void brcmf_bcdc_test_teardown(void *data)
+{
+	struct brcmf_bcdc_test_ctx *ctx = data;
+
+	if (brcmf_bcdc_test_cur == ctx)
+		brcmf_bcdc_test_cur = NULL;
+}
+
+static struct brcmf_bcdc_test_ctx *brcmf_bcdc_test_setup(struct kunit *test)
+{
+	struct brcmf_bcdc_test_ctx *ctx;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  brcmf_bcdc_test_teardown,
+						  ctx),
+			0);
+
+	ctx->bus_if.ops = &brcmf_bcdc_test_bus_ops;
+	ctx->bus_if.drvr = &ctx->drvr;
+	ctx->proto.pd = &ctx->bcdc;
+	ctx->drvr.bus_if = &ctx->bus_if;
+	ctx->drvr.proto = &ctx->proto;
+	ctx->drvr.wiphy = &ctx->wiphy;
+	memset(ctx->drvr.if2bss, -1, sizeof(ctx->drvr.if2bss));
+	ctx->drvr.if2bss[0] = 0;
+	ctx->drvr.iflist[0] = &ctx->ifp;
+	ctx->ifp.drvr = &ctx->drvr;
+	ctx->ifp.ifidx = 0;
+	ctx->bcdc.reqid = 10;
+
+	brcmf_bcdc_test_cur = ctx;
+	return ctx;
+}
+
+static void brcmf_bcdc_test_dcmd_oversize_rejected(struct kunit *test)
+{
+	struct brcmf_bcdc_test_ctx *ctx = brcmf_bcdc_test_setup(test);
+	struct brcmf_fws_info *const sentinel =
+		(struct brcmf_fws_info *)(uintptr_t)0x12345678UL;
+	const uint oversize = sizeof(ctx->bcdc.buf) + sizeof(ctx->bcdc.fws);
+	u8 *src;
+	u32 ret_len = 99;
+	int fwerr = -1;
+
+	src = kunit_kzalloc(test, oversize, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, src);
+	memset(src, 0x5a, oversize);
+
+	ctx->bcdc.fws = sentinel;
+
+	/* query_dcmd (ret_len == NULL) must reject len > sizeof(bcdc->buf). */
+	KUNIT_EXPECT_EQ(test,
+			brcmf_proto_bcdc_query_dcmd(&ctx->drvr, 0, 1, src,
+						    oversize, &fwerr),
+			-EMSGSIZE);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->bcdc.fws, sentinel);
+	KUNIT_EXPECT_EQ(test, ctx->txctl_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->rxctl_calls, 0U);
+
+	/* Restore sentinel before checking set_dcmd independently. */
+	ctx->bcdc.fws = sentinel;
+	ctx->txctl_calls = 0;
+	ctx->rxctl_calls = 0;
+
+	KUNIT_EXPECT_EQ(test,
+			brcmf_proto_bcdc_set_dcmd(&ctx->drvr, 0, 1, src,
+						  oversize, &fwerr),
+			-EMSGSIZE);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->bcdc.fws, sentinel);
+	KUNIT_EXPECT_EQ(test, ctx->txctl_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->rxctl_calls, 0U);
+
+	/* query_dcmd_len and wrapping UINT_MAX lengths must also fail safely. */
+	KUNIT_EXPECT_EQ(test,
+			brcmf_proto_bcdc_query_dcmd_len(&ctx->drvr, 0, 1, src,
+							oversize, &fwerr,
+							&ret_len),
+			-EMSGSIZE);
+	KUNIT_EXPECT_EQ(test, ret_len, 0U);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_proto_bcdc_set_dcmd(&ctx->drvr, 0, 1, NULL,
+						  UINT_MAX - 4, &fwerr),
+			-EMSGSIZE);
+	KUNIT_EXPECT_EQ(test, ctx->txctl_calls, 0U);
+}
+
+static void brcmf_bcdc_test_query_short_reply_no_overcopy(struct kunit *test)
+{
+	struct brcmf_bcdc_test_ctx *ctx = brcmf_bcdc_test_setup(test);
+	static const u8 expected[4] = { 0x11, 0x22, 0x33, 0x44 };
+	u8 out[64];
+	int fwerr = -1;
+	unsigned int i;
+
+	/*
+	 * A stale prior reply (reqid - 1) leaves 0xaa bytes in bcdc->buf,
+	 * followed by the real 4-byte reply (rxctl == sizeof(dcmd) + 4 == 20).
+	 * query_dcmd must copy only the 4 payload bytes, not 16 stale bytes
+	 * from bcdc->buf[4..19].
+	 */
+	ctx->mismatch_replies = 1;
+	memcpy(ctx->reply_payload, expected, sizeof(expected));
+	ctx->reply_payload_len = sizeof(expected);
+	memset(out, 0xcc, sizeof(out));
+	KUNIT_ASSERT_EQ(test,
+			brcmf_proto_bcdc_query_dcmd(&ctx->drvr, 0, 1, out,
+						    sizeof(out), &fwerr),
+			0);
+	KUNIT_EXPECT_MEMEQ(test, out, expected, sizeof(expected));
+	for (i = sizeof(expected); i < sizeof(out); i++)
+		KUNIT_EXPECT_EQ(test, out[i], (u8)0xcc);
+
+	/* A header-only reply (0 payload bytes) must copy 0 bytes. */
+	ctx->mismatch_replies = 1;
+	ctx->reply_payload_len = 0;
+	memset(out, 0xdd, sizeof(out));
+	KUNIT_ASSERT_EQ(test,
+			brcmf_proto_bcdc_query_dcmd(&ctx->drvr, 0, 1, out, 16,
+						    &fwerr),
+			0);
+	for (i = 0; i < 16; i++)
+		KUNIT_EXPECT_EQ(test, out[i], (u8)0xdd);
+}
+
+static void brcmf_bcdc_test_hdrpull_data_offset_bounds(struct kunit *test)
+{
+	struct brcmf_bcdc_test_ctx *ctx = brcmf_bcdc_test_setup(test);
+	struct brcmf_proto_bcdc_header *hdr;
+	struct brcmf_if *out_ifp;
+	struct sk_buff *skb;
+
+	/* data_offset << 2 (40) > remaining skb len (12) must fail with -EBADE. */
+	skb = alloc_skb(64, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	hdr = skb_put_zero(skb, BCDC_HEADER_LEN + 12);
+	hdr->flags = BCDC_PROTO_VER << BCDC_FLAG_VER_SHIFT;
+	hdr->data_offset = 10;
+	out_ifp = NULL;
+	KUNIT_EXPECT_EQ(test,
+			brcmf_proto_bcdc_hdrpull(&ctx->drvr, false, skb,
+						 &out_ifp),
+			-EBADE);
+	KUNIT_EXPECT_NULL(test, out_ifp);
+	kfree_skb(skb);
+
+	/* Same invalid offset with do_fws == true must also return -EBADE. */
+	skb = alloc_skb(64, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	hdr = skb_put_zero(skb, BCDC_HEADER_LEN + 12);
+	hdr->flags = BCDC_PROTO_VER << BCDC_FLAG_VER_SHIFT;
+	hdr->data_offset = 10;
+	out_ifp = NULL;
+	KUNIT_EXPECT_EQ(test,
+			brcmf_proto_bcdc_hdrpull(&ctx->drvr, true, skb,
+						 &out_ifp),
+			-EBADE);
+	KUNIT_EXPECT_NULL(test, out_ifp);
+	kfree_skb(skb);
+
+	/* Exact signal-only packet (data_offset << 2 == remaining) -> -ENODATA. */
+	skb = alloc_skb(64, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	hdr = skb_put_zero(skb, BCDC_HEADER_LEN + 12);
+	hdr->flags = BCDC_PROTO_VER << BCDC_FLAG_VER_SHIFT;
+	hdr->data_offset = 3;
+	KUNIT_EXPECT_EQ(test,
+			brcmf_proto_bcdc_hdrpull(&ctx->drvr, false, skb,
+						 &out_ifp),
+			-ENODATA);
+	kfree_skb(skb);
+
+	/* Valid packet with 8 bytes of offset and 4 bytes of payload succeeds. */
+	skb = alloc_skb(64, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	hdr = skb_put_zero(skb, BCDC_HEADER_LEN + 12);
+	hdr->flags = BCDC_PROTO_VER << BCDC_FLAG_VER_SHIFT;
+	hdr->data_offset = 2;
+	out_ifp = NULL;
+	KUNIT_EXPECT_EQ(test,
+			brcmf_proto_bcdc_hdrpull(&ctx->drvr, false, skb,
+						 &out_ifp),
+			0);
+	KUNIT_EXPECT_PTR_EQ(test, out_ifp, &ctx->ifp);
+	KUNIT_EXPECT_EQ(test, skb->len, 4U);
+	kfree_skb(skb);
+}
+
+static void brcmf_bcdc_test_cmplt_bounded_id_mismatch(struct kunit *test)
+{
+	struct brcmf_bcdc_test_ctx *ctx = brcmf_bcdc_test_setup(test);
+	u8 buf[8] = {};
+	u32 ret_len = 77;
+	int fwerr = -1;
+
+	/* Persistent mismatched request IDs must terminate with -EINVAL. */
+	ctx->mismatch_replies = 100;
+	ctx->rxctl_abort_after = 16;
+	KUNIT_EXPECT_EQ(test,
+			brcmf_proto_bcdc_set_dcmd(&ctx->drvr, 0, 1, buf,
+						  sizeof(buf), &fwerr),
+			-EINVAL);
+	KUNIT_EXPECT_LE(test, ctx->rxctl_calls, (unsigned int)(RETRIES + 1));
+
+	/* query_dcmd_len must leave *ret_len == 0 on persistent ID mismatch. */
+	ctx->rxctl_calls = 0;
+	ctx->mismatch_replies = 100;
+	ctx->reply_payload_len = 4;
+	KUNIT_EXPECT_EQ(test,
+			brcmf_proto_bcdc_query_dcmd_len(&ctx->drvr, 0, 1, buf,
+							sizeof(buf), &fwerr,
+							&ret_len),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, ret_len, 0U);
+	KUNIT_EXPECT_LE(test, ctx->rxctl_calls,
+			(unsigned int)(RETRIES * (RETRIES + 1)));
+
+	/* A single stale reply followed by the matching ID still succeeds. */
+	ctx->rxctl_calls = 0;
+	ctx->mismatch_replies = 1;
+	ctx->reply_payload_len = 4;
+	KUNIT_EXPECT_EQ(test,
+			brcmf_proto_bcdc_query_dcmd_len(&ctx->drvr, 0, 1, buf,
+							sizeof(buf), &fwerr,
+							&ret_len),
+			0);
+	KUNIT_EXPECT_EQ(test, ret_len, 4U);
+	KUNIT_EXPECT_EQ(test, ctx->rxctl_calls, 2U);
+}
+
+static struct kunit_case brcmf_bcdc_test_cases[] = {
+	KUNIT_CASE(brcmf_bcdc_test_dcmd_oversize_rejected),
+	KUNIT_CASE(brcmf_bcdc_test_query_short_reply_no_overcopy),
+	KUNIT_CASE(brcmf_bcdc_test_hdrpull_data_offset_bounds),
+	KUNIT_CASE(brcmf_bcdc_test_cmplt_bounded_id_mismatch),
+	{}
+};
+
+static struct kunit_suite brcmf_bcdc_test_suite = {
+	.name = "brcmfmac-bcdc",
+	.test_cases = brcmf_bcdc_test_cases,
+};
+
+kunit_test_suite(brcmf_bcdc_test_suite);
+#endif
