@@ -948,6 +948,67 @@ static void isp_test_suspend_skips_restart_on_broken_stream(struct kunit *test)
  * Even if privacy revocation or an IPC/queue error arrives after suspend
  * marks ISP_STATE_SLEEPING, resume must retire buffers and stay stopped.
  */
+/*
+ * Stopping the camera for system sleep halts non-resident (or fw_restart)
+ * firmware cleanly, which sets ipc_error = -ESHUTDOWN and leaves fw_state at
+ * ISP_FW_OFF. Resume must restart such a stream, while still refusing to
+ * restart if firmware is ISP_FW_DEAD or if a real IPC error occurred.
+ */
+static void isp_test_resume_restarts_after_clean_shutdown(struct kunit *test)
+{
+	struct isp_test_stream_ops_state st = {};
+
+	test->priv = &st;
+	kunit_activate_static_stub(test, apple_isp_start_streaming,
+				   isp_test_stub_start_streaming);
+
+	/* Clean shutdown (-ESHUTDOWN + ISP_FW_OFF) restarts streaming. */
+	{
+		struct apple_isp *isp = isp_test_alloc(test);
+		struct isp_buffer *buf;
+
+		isp_test_init_mock_vbq(isp, &isp->vbq);
+		isp->active_vbq = &isp->vbq;
+		buf = isp_test_init_active_buf(test, isp, &isp->vbq);
+		list_add_tail(&buf->link, &isp->bufs_pending);
+		set_bit(ISP_STATE_SLEEPING, &isp->state);
+		isp->fw_state = ISP_FW_OFF;
+		WRITE_ONCE(isp->ipc_error, -ESHUTDOWN);
+		st.start_calls = 0;
+
+		KUNIT_ASSERT_EQ(test, apple_isp_video_resume(isp), 0);
+		KUNIT_EXPECT_EQ(test, st.start_calls, 1U);
+		KUNIT_EXPECT_FALSE(test, test_bit(ISP_STATE_SLEEPING, &isp->state));
+		KUNIT_EXPECT_TRUE(test, test_bit(ISP_STATE_STREAMING, &isp->state));
+		KUNIT_EXPECT_FALSE(test, isp->vbq.error);
+		KUNIT_EXPECT_EQ(test, buf->vb.vb2_buf.state, VB2_BUF_STATE_ACTIVE);
+	}
+
+	/* Dead non-restartable firmware (-ESHUTDOWN + ISP_FW_DEAD) stays stopped. */
+	{
+		struct apple_isp *isp = isp_test_alloc(test);
+		struct isp_buffer *buf;
+
+		isp_test_init_mock_vbq(isp, &isp->vbq);
+		isp->active_vbq = &isp->vbq;
+		buf = isp_test_init_active_buf(test, isp, &isp->vbq);
+		list_add_tail(&buf->link, &isp->bufs_pending);
+		set_bit(ISP_STATE_SLEEPING, &isp->state);
+		isp->fw_state = ISP_FW_DEAD;
+		WRITE_ONCE(isp->ipc_error, -ESHUTDOWN);
+		st.start_calls = 0;
+
+		KUNIT_ASSERT_EQ(test, apple_isp_video_resume(isp), 0);
+		KUNIT_EXPECT_EQ(test, st.start_calls, 0U);
+		KUNIT_EXPECT_FALSE(test, test_bit(ISP_STATE_SLEEPING, &isp->state));
+		KUNIT_EXPECT_FALSE(test, test_bit(ISP_STATE_STREAMING, &isp->state));
+		KUNIT_EXPECT_TRUE(test, list_empty(&isp->bufs_pending));
+		KUNIT_EXPECT_EQ(test, buf->vb.vb2_buf.state, VB2_BUF_STATE_ERROR);
+		KUNIT_EXPECT_EQ(test, atomic_read(&isp->vbq.owned_by_drv_count), 0);
+		KUNIT_EXPECT_TRUE(test, isp->vbq.error);
+	}
+}
+
 static void isp_test_resume_skips_restart_if_broken_during_sleep(struct kunit *test)
 {
 	struct isp_test_stream_ops_state st = {};
@@ -1376,6 +1437,7 @@ static struct kunit_case isp_v4l2_test_cases[] = {
 	KUNIT_CASE(isp_test_suspend_handles_returned_buffers),
 	KUNIT_CASE(isp_test_free_discard_drains_recycle),
 	KUNIT_CASE(isp_test_suspend_skips_restart_on_broken_stream),
+	KUNIT_CASE(isp_test_resume_restarts_after_clean_shutdown),
 	KUNIT_CASE(isp_test_resume_skips_restart_if_broken_during_sleep),
 	KUNIT_CASE(isp_test_buf_queue_ipc_failed_stops_streaming),
 	KUNIT_CASE(isp_test_card_name),

@@ -44,6 +44,26 @@ static bool apple_isp_stream_broken(struct apple_isp *isp)
 	       q->error;
 }
 
+/*
+ * A clean firmware halt for system sleep records -ESHUTDOWN so any receive
+ * thread exits while leaving fw_state at ISP_FW_OFF; apple_isp_firmware_boot()
+ * clears ipc_error on restart. Real IPC errors or a dead firmware still prevent
+ * restarting the stream.
+ */
+static bool apple_isp_resume_broken(struct apple_isp *isp)
+{
+	struct vb2_queue *q = isp->active_vbq ?: &isp->vbq;
+	int ipc_error = READ_ONCE(isp->ipc_error);
+
+	if (ipc_error == -ESHUTDOWN && isp->fw_state == ISP_FW_OFF)
+		ipc_error = 0;
+
+	return READ_ONCE(isp->privacy_revoked) ||
+	       ipc_error ||
+	       isp->ipc_failed ||
+	       q->error;
+}
+
 /* Capture rates offered to userspace, in frames per second */
 static const unsigned int isp_frame_rates[] = { 30, 25, 24, 20, 15 };
 
@@ -961,7 +981,7 @@ int apple_isp_video_resume(struct apple_isp *isp)
 	mutex_lock(&isp->video_lock);
 
 	if (test_and_clear_bit(ISP_STATE_SLEEPING, &isp->state)) {
-		if (apple_isp_stream_broken(isp)) {
+		if (apple_isp_resume_broken(isp)) {
 			isp_vb2_release_buffers(isp, VB2_BUF_STATE_ERROR);
 			vb2_queue_error(isp->active_vbq ?: &isp->vbq);
 		} else {
