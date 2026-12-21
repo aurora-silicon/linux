@@ -182,5 +182,6 @@
 };
 
 #include "hwmon-mini.dtsi"
+#include "t8103-fan-control.dtsi"
 
 #include "t8103-j274-control.dtsi"

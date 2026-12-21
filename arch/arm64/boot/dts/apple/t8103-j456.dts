@@ -168,5 +168,12 @@
 
 /* Two fans on the 4-port model, from the product spec, not an ADT. */
 #include "hwmon-fan-dual.dtsi"
+#include "t8103-fan-control.dtsi"
+
+&smc_hwmon {
+	fan-f1ac {
+		apple,fan-manual-control;
+	};
+};
 
 #include "t8103-j45x-control.dtsi"

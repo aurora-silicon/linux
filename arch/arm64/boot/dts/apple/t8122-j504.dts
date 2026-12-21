@@ -339,6 +339,7 @@
 };
 
 #include "hwmon-fan-dual.dtsi"
+#include "t8122-fan-control.dtsi"
 #include "hwmon-laptop.dtsi"
 
 &i2c3 {

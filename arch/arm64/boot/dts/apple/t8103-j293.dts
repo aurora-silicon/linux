@@ -338,6 +338,7 @@
 
 #include "hwmon-laptop.dtsi"
 #include "hwmon-fan.dtsi"
+#include "t8103-fan-control.dtsi"
 #include "isp-imx248.dtsi"
 
 &isp {
