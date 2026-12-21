@@ -478,6 +478,49 @@ pub(crate) const fn classic_next_check(
     }
 }
 
+/// How `classic_power_service` should schedule `classic_power_work`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ClassicPowerSchedule {
+    None,
+    ArmMs(u32),
+    ModMs(u32),
+}
+
+/// Decide how `classic_power_service` schedules `classic_power_work` and whether it must force a
+/// fresh thermal sample on the next worker run.
+///
+/// The first submission after idle (`publishing && !was_busy`) leaves synchronous cooling and CLPC
+/// reads off the submit path. When either is attached and a sample is already due (`>= SAMPLE_NS`
+/// since the last read), it brings any already-queued delayed work forward immediately via
+/// `ModMs(0)` (e.g. an unsettled 250 ms `ZoneBackstop` poll). When a sample ran `< SAMPLE_NS` ago,
+/// rapid submit-wait-repeat loops stay on `ArmMs` unless a longer idle poll (`> SAMPLE_NS`) is
+/// queued, preventing per-submit worker wakeups and mutex contention.
+pub(crate) fn classic_power_schedule(
+    publishing: bool,
+    was_busy: bool,
+    has_cooling: bool,
+    has_clpc: bool,
+    sample_due: bool,
+    long_poll_queued: bool,
+    next_ns: Option<u64>,
+) -> (ClassicPowerSchedule, bool) {
+    if publishing && !was_busy && (has_cooling || has_clpc) && sample_due {
+        return (ClassicPowerSchedule::ModMs(0), has_cooling);
+    }
+    let Some(ns) = next_ns else {
+        return (ClassicPowerSchedule::None, false);
+    };
+    let delay_ms = ns.div_ceil(1_000_000).min(u64::from(u32::MAX)) as u32;
+    let sched = if ((has_cooling || has_clpc) && !publishing)
+        || (publishing && !was_busy && long_poll_queued)
+    {
+        ClassicPowerSchedule::ModMs(delay_ms)
+    } else {
+        ClassicPowerSchedule::ArmMs(delay_ms)
+    };
+    (sched, false)
+}
+
 /// Per-window Classic GPU busy-share tracker (0..=1000 permille) driving CLPC's
 /// GPU memory/fabric ladder on publication, periodic service, drain, and fail-stop.
 pub(crate) struct ClpcBusyShare {

@@ -2309,9 +2309,31 @@ struct ClassicCooling {
     cooling: *mut shim::CoolingCtx,
     zone_backstop: power::ZoneBackstop,
     last_cooling_ns: Option<u64>,
+    last_cap_ns: Option<u64>,
     cached_cooling_level: u32,
     cached_cap_level: u32,
     cached_cap_max: u32,
+    force_sample: bool,
+    long_poll_queued: bool,
+}
+
+/// Classic TX doorbell ring order: FS (1) before TA (0) so FS barriers are armed before TA
+/// starts, then Compute (2).
+pub(crate) const CLASSIC_TX_RING_ORDER: [u32; 3] = [1, 0, 2];
+
+/// Mask of channels in `mask` at and after `failed_ch` in [`CLASSIC_TX_RING_ORDER`].
+pub(crate) fn classic_tx_remaining_mask(mask: u32, failed_ch: u32) -> u32 {
+    let mut rem = 0u32;
+    let mut keep = false;
+    for ch in CLASSIC_TX_RING_ORDER {
+        if ch == failed_ch {
+            keep = true;
+        }
+        if keep {
+            rem |= mask & (1u32 << ch);
+        }
+    }
+    rem
 }
 
 // SAFETY: `cooling` is only accessed under `Firmware::classic_cooling` and cleared before teardown.
@@ -3248,6 +3270,7 @@ fw_work_cb! {
     classic_reclaim_work_cb => |fw| {
         if !fw.is_classic_recovering() { fw.reclaim_quarantined_classic(); }
     };
+    classic_doorbell_work_cb => |fw| fw.run_classic_doorbell_retry();
     event_pass_work_cb => |fw| if fw.is_healthy() { fw.drain_events_hardirq(); };
     sksm_event_work_cb => |fw| {
         fw.post_channel_error_acks();
@@ -5129,6 +5152,11 @@ pub(crate) struct Firmware {
     tier3_event_work: AtomicU64,
     tier3_recheck_timer: AtomicU64,
     classic_coalesce_timer: AtomicU64,
+    classic_doorbell_work: AtomicU64,
+    classic_doorbell_retry_mask: AtomicU32,
+    classic_doorbell_retry_active: AtomicBool,
+    #[pin]
+    classic_doorbell_lock: Mutex<()>,
     classic_coalesce_err: AtomicI32,
     tier3_recheck_step: AtomicU8,
     tier3_epilogue_tries: AtomicU8,
@@ -5817,9 +5845,12 @@ impl Firmware {
                     cooling: core::ptr::null_mut(),
                     zone_backstop: power::ZoneBackstop::new(),
                     last_cooling_ns: None,
+                    last_cap_ns: None,
                     cached_cooling_level: 0,
                     cached_cap_level: 0,
                     cached_cap_max: 0,
+                    force_sample: false,
+                    long_poll_queued: false,
                 }),
                 classic_power_work: AtomicU64::new(0), classic_scrub_work: AtomicU64::new(0),
                 classic_waiter_work: AtomicU64::new(0),
@@ -5828,6 +5859,10 @@ impl Firmware {
                 tier3 <- new_spinlock_irq!(None), tier3_event_work: AtomicU64::new(0),
                 tier3_recheck_timer: AtomicU64::new(0),
                 classic_coalesce_timer: AtomicU64::new(0),
+                classic_doorbell_work: AtomicU64::new(0),
+                classic_doorbell_retry_mask: AtomicU32::new(0),
+                classic_doorbell_retry_active: AtomicBool::new(false),
+                classic_doorbell_lock <- new_mutex!(()),
                 classic_coalesce_err: AtomicI32::new(0),
                 tier3_recheck_step: AtomicU8::new(0),
                 tier3_epilogue_tries: AtomicU8::new(0),
@@ -5948,6 +5983,7 @@ impl Firmware {
             fw.boot_tier3(topo, &fw._asc, &fw._sgx)?;
         } else if spec.is_classic() {
             add_work(&fw.classic_reclaim_work, classic_reclaim_work_cb)?;
+            add_work(&fw.classic_doorbell_work, classic_doorbell_work_cb)?;
             add_dwork(&fw.classic_scrub_work, classic_scrub_work_cb)?;
             add_dwork(&fw.classic_waiter_work, classic_waiter_work_cb)?;
             put_ptr(
@@ -8489,6 +8525,8 @@ impl Firmware {
             let mut c = self.classic_cooling.lock();
             c.cooling = cooling;
             c.last_cooling_ns = None;
+            c.force_sample = false;
+            c.long_poll_queued = false;
             if !cooling.is_null() {
                 c.zone_backstop = power::ZoneBackstop::new();
                 c.cached_cooling_level = power::COOLING_MAX;
@@ -8531,13 +8569,16 @@ impl Firmware {
             (p.ready, p.gov.is_busy())
         };
         if !ready { return; }
+        let force_sample = !publishing && core::mem::take(&mut c.force_sample);
         let cooling_now = crate::fence::now_ns();
         let (has_cooling, cooling_level, cooling_due_ns, idle_poll_ns) = if c.cooling.is_null() {
             (false, 0u32, None, None)
         } else {
             // Keep synchronous cooling_sample() off the hot submit path: rely on the periodic
             // delayed worker while preserving fail-closed cached_cooling_level clamping.
-            if !publishing && (power::read_due(c.last_cooling_ns, cooling_now) || !was_busy) {
+            if !publishing
+                && (force_sample || power::read_due(c.last_cooling_ns, cooling_now) || !was_busy)
+            {
                 let s = shim::cooling_sample(c.cooling, cooling_now, !was_busy);
                 let level = if shim::cooling_has_pmp(c.cooling) {
                     power::effective_pmp_cooling_level(s.governor, s.power, s.backstop)
@@ -8583,12 +8624,12 @@ impl Firmware {
             };
             c.cached_cap_level = caps.0;
             c.cached_cap_max = caps.1;
+            c.last_cap_ns = Some(cooling_now);
             caps
         };
-        let cooling_due_ns = cooling_due_ns.or_else(|| {
-            (self.clpc_raw.load(Ordering::Relaxed) != 0).then_some(power::SAMPLE_NS)
-        });
-        let (next, steady, clpc_action) = {
+        let has_clpc = self.clpc_raw.load(Ordering::Relaxed) != 0;
+        let cooling_due_ns = cooling_due_ns.or_else(|| has_clpc.then_some(power::SAMPLE_NS));
+        let (next, steady, clpc_action, was_busy_before) = {
             let mut p = self.classic_power.lock();
             if !p.ready { return; }
             let busy = p.gov.is_busy();
@@ -8636,15 +8677,34 @@ impl Firmware {
                         }
                     })
             };
-            (next, steady, clpc_action)
+            (next, steady, clpc_action, busy)
         };
         self.apply_classic_clpc_busy(clpc_action);
-        if let Some(ns) = next {
-            let delay_ms = ns.div_ceil(1_000_000).min(u64::from(u32::MAX)) as u32;
-            if has_cooling && !publishing {
-                shim::delayed_work_mod(self.classic_power_work(), delay_ms);
-            } else {
+        let sample_due = (has_cooling && power::read_due(c.last_cooling_ns, cooling_now))
+            || (has_clpc && power::read_due(c.last_cap_ns, cooling_now));
+        let (sched, set_force_sample) = power::classic_power_schedule(
+            publishing, was_busy_before, has_cooling, has_clpc, sample_due, c.long_poll_queued,
+            next,
+        );
+        if set_force_sample {
+            c.force_sample = true;
+        }
+        if !publishing {
+            c.long_poll_queued = false;
+        }
+        match sched {
+            power::ClassicPowerSchedule::None => {
+                c.long_poll_queued = false;
+            }
+            power::ClassicPowerSchedule::ArmMs(delay_ms) => {
+                if u64::from(delay_ms) * 1_000_000 > power::SAMPLE_NS {
+                    c.long_poll_queued = true;
+                }
                 shim::delayed_work_arm(self.classic_power_work(), delay_ms);
+            }
+            power::ClassicPowerSchedule::ModMs(delay_ms) => {
+                c.long_poll_queued = u64::from(delay_ms) * 1_000_000 > power::SAMPLE_NS;
+                shim::delayed_work_mod(self.classic_power_work(), delay_ms);
             }
         }
         self.classic_power_steady.store(steady, Ordering::Release);
@@ -9075,9 +9135,10 @@ impl Firmware {
         let mut tx = self.classic_tx.lock();
         let tx = &mut **tx;
         tx.coalesce.discard_unreserve(&mut tx.reserved);
+        self.classic_doorbell_retry_mask.store(0, Ordering::Release);
     }
 
-    fn ring_classic_tx_mask_atomic(&self, mask: u32, atomic_ctx: bool) -> Result {
+    fn ring_classic_tx_mask_sleeping(&self, mask: u32) -> Result {
         if mask == 0 {
             return Ok(());
         }
@@ -9085,15 +9146,93 @@ impl Firmware {
             return Err(ENODEV);
         };
         // Ring FS (1) before TA (0) so FS barriers are armed before TA starts, then Compute (2).
-        for ch in [1u32, 0u32, 2u32] {
+        for ch in CLASSIC_TX_RING_ORDER {
             if (mask & (1u32 << ch)) != 0 {
                 let db_msg = CLASSIC_DOORBELL_PREFIX | u64::from(ch);
-                if let Err(e) = self.send_traced_doorbell_atomic(rtk.ptr, db_msg, ch, 0) {
-                    if atomic_ctx {
+                self.send_traced_doorbell(rtk.ptr, db_msg, ch, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn run_classic_doorbell_retry(&self) {
+        self.classic_doorbell_retry_active.store(true, Ordering::Release);
+        loop {
+            if !self.is_healthy() {
+                self.classic_doorbell_retry_mask.store(0, Ordering::Release);
+                self.classic_doorbell_retry_active.store(false, Ordering::Release);
+                return;
+            }
+            let res = {
+                let _guard = self.classic_doorbell_lock.lock();
+                let mask = self.classic_doorbell_retry_mask.swap(0, Ordering::AcqRel);
+                if mask == 0 {
+                    self.classic_doorbell_retry_active.store(false, Ordering::Release);
+                    None
+                } else {
+                    Some(self.ring_classic_tx_mask_sleeping(mask))
+                }
+            };
+            match res {
+                None => {
+                    if self.classic_doorbell_retry_mask.load(Ordering::Acquire) != 0
+                        && self.is_healthy()
+                    {
+                        self.classic_doorbell_retry_active.store(true, Ordering::Release);
+                        continue;
+                    }
+                    return;
+                }
+                Some(Ok(())) => {}
+                Some(Err(e)) => {
+                    self.classic_doorbell_retry_active.store(false, Ordering::Release);
+                    if self.is_healthy() {
                         let _ = self.classic_coalesce_err.compare_exchange(
                             0, e.to_errno(), Ordering::AcqRel, Ordering::Acquire,
                         );
-                        queue_work(&self.wedged_work);
+                        self.fail_stop_with(e, "coalesced classic doorbell refused");
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn ring_classic_tx_mask(&self, mask: u32, atomic_ctx: bool) -> Result {
+        if !atomic_ctx {
+            if self.classic_doorbell_retry_mask.load(Ordering::Acquire) != 0
+                || self.classic_doorbell_retry_active.load(Ordering::Acquire)
+            {
+                let _guard = self.classic_doorbell_lock.lock();
+                let pending = self.classic_doorbell_retry_mask.swap(0, Ordering::AcqRel);
+                return self.ring_classic_tx_mask_sleeping(mask | pending);
+            }
+            return self.ring_classic_tx_mask_sleeping(mask);
+        }
+        if mask == 0 {
+            return Ok(());
+        }
+        if self.classic_doorbell_retry_mask.load(Ordering::Acquire) != 0
+            || self.classic_doorbell_retry_active.load(Ordering::Acquire)
+        {
+            if self.is_healthy() {
+                self.classic_doorbell_retry_mask.fetch_or(mask, Ordering::AcqRel);
+                queue_work(&self.classic_doorbell_work);
+            }
+            return Ok(());
+        }
+        let Some(rtk) = self.acquire_rtk_pri() else {
+            return Err(ENODEV);
+        };
+        // Ring FS (1) before TA (0) so FS barriers are armed before TA starts, then Compute (2).
+        for ch in CLASSIC_TX_RING_ORDER {
+            if (mask & (1u32 << ch)) != 0 {
+                let db_msg = CLASSIC_DOORBELL_PREFIX | u64::from(ch);
+                if let Err(e) = self.send_traced_doorbell_atomic(rtk.ptr, db_msg, ch, 0) {
+                    if self.is_healthy() {
+                        let rem = classic_tx_remaining_mask(mask, ch);
+                        self.classic_doorbell_retry_mask.fetch_or(rem, Ordering::AcqRel);
+                        queue_work(&self.classic_doorbell_work);
                     }
                     return Err(e);
                 }
@@ -9114,7 +9253,7 @@ impl Firmware {
             let mut tx = self.classic_tx.lock();
             self.flush_pending_tx_locked(&mut tx, priv_cpu, ring_hdr)
         };
-        let res = self.ring_classic_tx_mask_atomic(mask, atomic_ctx);
+        let res = self.ring_classic_tx_mask(mask, atomic_ctx);
         if !atomic_ctx && res.is_err() && self.is_healthy() {
             self.published_or_lost(res, "coalesced classic doorbell refused");
         }
@@ -9134,7 +9273,7 @@ impl Firmware {
             }
             self.flush_pending_tx_locked(&mut tx, priv_cpu, ring_hdr)
         };
-        let _ = self.ring_classic_tx_mask_atomic(mask, true);
+        let _ = self.ring_classic_tx_mask(mask, true);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9216,7 +9355,7 @@ impl Firmware {
                 ClassicTxCoalesceOutcome::Enqueued(ch) => 1u32 << ch,
                 _ => 0,
             };
-            self.ring_classic_tx_mask_atomic(flush_mask & !clear_bit, false)?;
+            self.ring_classic_tx_mask(flush_mask & !clear_bit, false)?;
         }
         if need_arm && !shim::hrtimer_arm(timer, CLASSIC_COALESCE_WINDOW_US * 1_000) {
             self.flush_classic_tx_coalesced();
@@ -9349,7 +9488,7 @@ impl Firmware {
                 ClassicTxCoalesceOutcome::EnqueuedPair(f, t) => (1u32 << f) | (1u32 << t),
                 _ => 0,
             };
-            self.ring_classic_tx_mask_atomic(flush_mask & !clear_mask, false)?;
+            self.ring_classic_tx_mask(flush_mask & !clear_mask, false)?;
         }
         if need_arm && !shim::hrtimer_arm(timer, CLASSIC_COALESCE_WINDOW_US * 1_000) {
             self.flush_classic_tx_coalesced();
@@ -9374,7 +9513,7 @@ impl Firmware {
             if let Some((pair_id, seq)) = render_order {
                 if !tx.render_tx.admit(ch, pair_id as usize, qinfo_va, seq, new_queue) {
                     drop(tx);
-                    self.ring_classic_tx_mask_atomic(flush_mask, false)?;
+                    self.ring_classic_tx_mask(flush_mask, false)?;
                     return Ok(ch as u32);
                 }
             }
@@ -9394,7 +9533,7 @@ impl Firmware {
             (ch as u32, flush_mask)
         };
         let extra = flush_mask & !(1u32 << ch);
-        self.ring_classic_tx_mask_atomic(extra, false)?;
+        self.ring_classic_tx_mask(extra, false)?;
         Ok(ch)
     }
 
@@ -9423,7 +9562,7 @@ impl Firmware {
             let ta_ok = tx.render_tx.admit(ta_ch, pair_id as usize, ta_qinfo_va, seq, new_queue);
             if !fs_ok && !ta_ok {
                 drop(tx);
-                self.ring_classic_tx_mask_atomic(flush_mask, false)?;
+                self.ring_classic_tx_mask(flush_mask, false)?;
                 return Ok((fs_ch as u32, ta_ch as u32));
             }
             let fs_prod = tx.prod[fs_ch] & 0xff;
@@ -9463,11 +9602,16 @@ impl Firmware {
             (fs_ch as u32, ta_ch as u32, flush_mask)
         };
         let extra = flush_mask & !((1u32 << fs_ch) | (1u32 << ta_ch));
-        self.ring_classic_tx_mask_atomic(extra, false)?;
+        self.ring_classic_tx_mask(extra, false)?;
         Ok((fs_ch, ta_ch))
     }
 
     pub(crate) fn ring_classic_doorbell(&self, ch: u32) -> Result {
+        if self.classic_doorbell_retry_mask.load(Ordering::Acquire) != 0
+            || self.classic_doorbell_retry_active.load(Ordering::Acquire)
+        {
+            return self.ring_classic_tx_mask(1u32 << ch, false);
+        }
         let Some(rtk) = self.acquire_rtk_pri() else { return Err(ENODEV); };
         let db_msg = CLASSIC_DOORBELL_PREFIX | u64::from(ch);
         self.send_traced_doorbell(rtk.ptr, db_msg, ch, 0)
@@ -11436,6 +11580,7 @@ impl Firmware {
                     if !is_classic && !is_m5 { self.log_g17p_recovery_table(priv_cpu, fw_gen); }
                     write_phase(0);
                     if is_classic {
+                        self.classic_doorbell_retry_mask.store(0, Ordering::Release);
                         self.classic_coalesce_err.store(0, Ordering::Release);
                     }
                     let r = self.reset_gen.fetch_add(1, Ordering::AcqRel) + 1;
@@ -13181,14 +13326,6 @@ impl Firmware {
     }
 
     fn report_wedged(&self) {
-        let coalesce_err = self.classic_coalesce_err.load(Ordering::Acquire);
-        if coalesce_err != 0 && self.is_healthy() {
-            self.fail_stop_with(
-                Error::from_errno(coalesce_err),
-                "coalesced classic doorbell refused",
-            );
-            return;
-        }
         let Some(ddev) = self.wedge_target.lock().clone() else { return };
         if let Err(e) = ddev.report_wedged() {
             if let Some(dev) = self.dev() {
@@ -13490,6 +13627,7 @@ impl Firmware {
             return;
         }
         if self.spec.is_classic() {
+            shim::work_enable(load_ptr(&self.classic_doorbell_work));
             shim::work_enable(load_ptr(&self.feed_work));
             self.classic_power_service(false);
             shim::delayed_work_arm(self.classic_scrub_work(), 1);
@@ -13680,6 +13818,8 @@ impl Firmware {
             } else {
                 self.discard_classic_tx_coalesced();
             }
+            shim::work_disable(load_ptr(&self.classic_doorbell_work));
+            self.classic_doorbell_retry_mask.store(0, Ordering::Release);
         }
         shim::delayed_work_cancel(self.classic_power_work());
         shim::delayed_work_cancel(self.classic_scrub_work());
@@ -13999,6 +14139,7 @@ impl Firmware {
                 }
             }
         }
+        self.classic_doorbell_retry_mask.store(0, Ordering::Release);
         self.classic_coalesce_err.store(0, Ordering::Release);
         self.reset_gen.fetch_add(1, Ordering::AcqRel);
         self.stage_a_resume_workers();
@@ -14031,6 +14172,8 @@ impl Firmware {
         shim::hrtimer_disable(load_ptr(&self.tier3_recheck_timer));
         shim::hrtimer_disable(load_ptr(&self.classic_coalesce_timer));
         self.discard_classic_tx_coalesced();
+        let classic_doorbell_work: *mut shim::WorkCtx = swap_ptr(&self.classic_doorbell_work);
+        shim::work_disable(classic_doorbell_work);
         for dw in [
             &self.sksm_shrink_work, &self.sksm_scrub_work,
             &self.channel_ack_work, &self.progress_watchdog,
@@ -14215,6 +14358,7 @@ impl Firmware {
         for w in works { shim::work_destroy(w); }
         shim::rt_worker_destroy(swap_ptr(&self.sksm_rt_worker));
         shim::work_destroy(feed_work);
+        shim::work_destroy(classic_doorbell_work);
         shim::work_destroy(tier3_work);
         shim::work_destroy(ww);
         self.sksm_bundle_cpu.store(0, Ordering::Release);
