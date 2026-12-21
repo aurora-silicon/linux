@@ -7678,10 +7678,11 @@ impl Queue {
             }
             replay_members.reserve(fence::STAMP_RING_SIZE, GFP_KERNEL)?;
         }
-        let ring_bo = gem::create_internal_bo(ddev, total_ring_bo_size, false)?;
+        let ledger = ddev.registration_data_with(|reg| reg.ledger.clone());
+        let ring_bo = gem::create_internal_bo(ddev, total_ring_bo_size, false, &ledger, mem)?;
         let ring_mmap_offset = ring_bo.create_mmap_offset()?;
         let ring_vmap = ring_bo.owned_vmap::<0>()?;
-        let progress_bo = gem::create_internal_bo(ddev, PAGE_SIZE, true)?;
+        let progress_bo = gem::create_internal_bo(ddev, PAGE_SIZE, true, &ledger, mem)?;
         let progress_mmap_offset = progress_bo.create_mmap_offset()?;
         let progress_vmap = progress_bo.owned_vmap::<PAGE_SIZE>()?;
         let ring_ptr = ring_vmap.addr.cast::<u8>();

@@ -4497,6 +4497,39 @@ mod tests {
         drop(a1); eqs!(ledger.totals() => (0, 0), (a.unreclaimable(), a.bytes()) => (0, (0, 0)));
     }
 
+    #[test]
+    fn test_internal_bo_reservation_enforces_client_limit() {
+        use kernel::sync::Arc;
+        let pg = chip::PAGE_SIZE as u64;
+        let ring = chip::MAX_RING_BYTES as u64;
+        let per_queue = ring + pg;
+        let ledger = ok!(Arc::new(
+            gem::Ledger::new(4 * per_queue, 2 * per_queue),
+            GFP_KERNEL,
+        ));
+        let file = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
+        let (r1_sz, r1) = ok!(gem::internal_bo_reservation(chip::MAX_RING_BYTES as usize, &ledger, &file));
+        let (p1_sz, p1) = ok!(gem::internal_bo_reservation(chip::PAGE_SIZE, &ledger, &file));
+        let (_r2_sz, r2) = ok!(gem::internal_bo_reservation(chip::MAX_RING_BYTES as usize, &ledger, &file));
+        let (_p2_sz, p2) = ok!(gem::internal_bo_reservation(chip::PAGE_SIZE, &ledger, &file));
+        eqs!(
+            (r1_sz as u64, p1_sz as u64) => (ring, pg),
+            (file.unreclaimable(), ledger.totals()) => (2 * per_queue, (2 * per_queue, 0))
+        );
+        /* A third max-size queue ring exceeds the process client_limit. */
+        eqs!(
+            gem::internal_bo_reservation(chip::MAX_RING_BYTES as usize, &ledger, &file).err()
+                => Some(ENOMEM),
+            gem::internal_bo_reservation(0, &ledger, &file).err() => Some(EINVAL),
+            file.unreclaimable() => 2 * per_queue
+        );
+        drop((r1, p1));
+        eqs!((file.unreclaimable(), ledger.totals()) => (per_queue, (per_queue, 0)));
+        let (_r3_sz, r3) = ok!(gem::internal_bo_reservation(chip::MAX_RING_BYTES as usize, &ledger, &file));
+        drop((r2, p2, r3));
+        eqs!((file.unreclaimable(), ledger.totals()) => (0, (0, 0)));
+    }
+
     #[test] fn test_classic_priority_order() {
         use fw::{classic_outranked as out, classic_waiter_live as live,
             CLASSIC_WAITER_GRACE_NS as G};
@@ -12861,11 +12894,11 @@ mod tests {
             v27_2_rt::tier3_recheck_next(true, false, 8) => (Some(10_000_000), 9),
             v27_2_rt::tier3_recheck_next(true, false, 9) => (Some(10_000_000), 9)
         );
-        // Epilogue fast polls are capped at TIER3_EPILOGUE_MAX_TRIES (~80 us), then transition
+        // Epilogue fast polls are capped at TIER3_EPILOGUE_MAX_TRIES (~240 us), then transition
         // to exponential backoff even if another engine reports progress.
         let ep_max = v27_2_rt::TIER3_EPILOGUE_MAX_TRIES;
         eqs!(
-            ep_max => 8,
+            ep_max => 24,
             v27_2_rt::tier3_recheck_next_epilogue(false, false, true, 3, 5) => (None, 0, 0),
             v27_2_rt::tier3_recheck_next_epilogue(true, false, false, 0, 5) => (Some(40_000), 1, 0),
             v27_2_rt::tier3_recheck_next_epilogue(true, true, false, 4, 5) => (Some(20_000), 0, 0),
@@ -16385,6 +16418,62 @@ mod tests {
         );
         check_words!(rd64, &cd; 0xfac => cargs.free_list_control_va, 0x1006 => 0x00ff_0000);
         eqs!(cd[0xfb4] => 1, rd64(&cd, 0xfb5) => 0);
+
+        /* HAL400 compute ray-query SCS encoding + UMA pool planning. */
+        let rq_layout = 0x0080_0000_4001_00e8u64;
+        let rq_scratch = ok!(rt::Gen2Scratch::new(rq_layout));
+        eqs!(rt::Gen2Scratch::NONE.levels() => 0, rq_scratch.levels() => 1);
+        let rq_tables = ok!(rt::Tables::new(&uapi::drm_aurora_ray_query {
+            intersection_pool: 0x10_0000_0000,
+            intersection_pool_bytes: 0x4000,
+            intersection_first: 1,
+            intersection_count: 127,
+            intersection_default_program: 0x10_0001_0040,
+            intersection_default_control: 0x0000_0160_0000_0000,
+            ..Default::default()
+        }));
+        let mut cd_rt = kbuf!(hal400::COMPUTE_CMD_BYTES);
+        let cargs_rt = cmd::SksmComputeArgs {
+            ray: rt::ComputeRay { tables: rq_tables, gen2: rq_scratch, auxiliary: 12, ..Default::default() },
+            ..cargs
+        };
+        let ckpt_rt = cmd::encode_sksm_compute_m5_for(&mut cd_rt, &cargs_rt, true, 6);
+        let n_rt = rd16(&cd_rt, 0x748) as usize;
+        eqs!(
+            ckpt_rt => 38,
+            rd16(&cd_rt, 0x018) => 38,
+            rd16(&cd_rt, 0x01a) => 40,
+            reg_val(&cd_rt, 0x40, n_rt, 0x81e9) => Some(1),
+            reg_val(&cd_rt, 0x40, n_rt, 0x81e1) => Some(1),
+            reg_val(&cd_rt, 0x40, n_rt, 0x101d1)
+                => Some((rq_scratch.size_word() & 0xffff_ffff_c00f_ffff) | (12u64 << 20)),
+            reg_val(&cd_rt, 0x40, n_rt, 0x1a0d9) => Some(rq_scratch.stack_word() & 0xffff_fff8),
+            reg_val(&cd_rt, 0x40, n_rt, 0x1a109) => Some(2),
+            reg_val(&cd_rt, 0x40, n_rt, 0x107a1) => Some(rq_scratch.window_word()),
+        );
+        check_words!(rd64, &cd_rt; 0x1006 => rq_scratch.window_word());
+
+        let base_res = uapi::drm_aurora_g18_compute_resources {
+            version: 2, flags: 1, registers_16: 64, local_size: [32, 1, 1],
+            ..Default::default()
+        };
+        let mut rt_plan = ok!(hal400::plan_compute_uapi(&base_res, 12, 22));
+        let base_blocks = rt_plan.geometry.blocks;
+        ok!(hal400::add_compute_scs_to_plan(&mut rt_plan, 0, 0, 12, 22));
+        eqs!(rt_plan.geometry.blocks => base_blocks);
+        ok!(hal400::add_compute_scs_to_plan(&mut rt_plan, rq_scratch.pages(), 12, 12, 22));
+        checks!(
+            rt_plan.geometry.blocks > base_blocks,
+            rt_plan.minimum_bytes >= u64::from(rq_scratch.pages()) * 4096 * 12,
+            hal400::add_compute_scs_to_plan(&mut rt_plan, rq_scratch.pages(), 0x400, 12, 22).is_err(),
+            hal400::add_compute_scs_to_plan(&mut rt_plan, rq_scratch.pages(), 12, 0, 22).is_err(),
+        );
+        let mut scs_3840 = ok!(hal400::plan_compute_uapi(&base_res, 12, 22));
+        ok!(hal400::add_compute_scs_to_plan(&mut scs_3840, 3840, 12, 12, 22));
+        let mut scs_3841 = ok!(hal400::plan_compute_uapi(&base_res, 12, 22));
+        eqs!(
+            hal400::add_compute_scs_to_plan(&mut scs_3841, 3841, 12, 12, 22).err() => Some(EINVAL),
+        );
         let mut ke = [0u8; 0x200];
         cmd::encode_sksm_kick_entry_g18(
             &mut ke, 11, 2, 2, 1, &[], 0xffff_fc20_0010_0000, 0x80_0404_0000,
@@ -16990,6 +17079,24 @@ mod tests {
     }
 
     #[test]
+    fn test_debugfs_power_offsets_and_buffer_helpers() {
+        eqs!(
+            fw::m5_status_cfg_target_offsets(true) => [0x128, 0x12c, 0x144],
+            fw::m5_status_cfg_target_offsets(false) => [0x150, 0x154, 0x16c],
+            fw::debugfs_used_len(&[]) => 0,
+            fw::debugfs_used_len(&[0, 0, 0, 0]) => 0,
+            fw::debugfs_used_len(&[0xaa, 0, 0, 0]) => 1,
+            fw::debugfs_used_len(&[0, 0x12, 0, 0x34, 0, 0]) => 4,
+            fw::debugfs_used_len(&[1, 2, 3]) => 3,
+        );
+        let mut bufs = fw::DebugfsBuffers::empty();
+        checks!(!bufs.online);
+        bufs.online = true;
+        bufs.clear();
+        checks!(!bufs.online);
+    }
+
+    #[test]
     fn test_hal400_compute_pool_scrub_rebuilds_uma_block_list() {
         for (uscs, dir_lanes, qid, want_list_off) in [
             (12u32, 22u32, 34u32, 0x1d9_4000usize),
@@ -17096,5 +17203,67 @@ mod tests {
                 eqs!(rd_u64(off) => m5_pool.table_qword(off / 8));
             }
         }
+    }
+
+    #[test]
+    fn test_classic_power_schedule_first_busy_after_idle() {
+        // First submit after idle with a due sample brings forward an unsettled 250 ms backstop
+        // timer immediately via ModMs(0) and sets force_sample off the submit path.
+        eqs!(
+            power::classic_power_schedule(
+                true, false, true, false, true, true, Some(power::ZONE_POLL_FAST_NS),
+            ) => (power::ClassicPowerSchedule::ModMs(0), true),
+            // First submit after idle with only CLPC attached and a due sample refreshes at 0 ms.
+            power::classic_power_schedule(
+                true, false, false, true, true, false, Some(power::SAMPLE_NS),
+            ) => (power::ClassicPowerSchedule::ModMs(0), false),
+            // Rapid submit-wait-repeat (< SAMPLE_NS since last sample, no long idle poll queued)
+            // stays on ArmMs so small depth-1 jobs never wake the worker on every submit.
+            power::classic_power_schedule(
+                true, false, true, true, false, false, Some(power::SAMPLE_NS),
+            ) => (power::ClassicPowerSchedule::ArmMs(5), false),
+            // If an idle worker sampled < SAMPLE_NS ago and armed a 250 ms backstop poll, the
+            // first submit still brings that long poll forward to the next sample deadline.
+            power::classic_power_schedule(
+                true, false, true, false, false, true, Some(4_000_000),
+            ) => (power::ClassicPowerSchedule::ModMs(4), false),
+            // Subsequent submits while already busy keep ArmMs.
+            power::classic_power_schedule(
+                true, true, true, true, true, false, Some(power::SAMPLE_NS),
+            ) => (power::ClassicPowerSchedule::ArmMs(5), false),
+            // Worker reschedules with ModMs when cooling or CLPC is attached.
+            power::classic_power_schedule(
+                false, true, true, false, false, false, Some(power::SAMPLE_NS),
+            ) => (power::ClassicPowerSchedule::ModMs(5), false),
+            power::classic_power_schedule(
+                false, true, false, true, false, false, Some(power::SAMPLE_NS),
+            ) => (power::ClassicPowerSchedule::ModMs(5), false),
+            // First submit after idle with neither cooling nor CLPC brings forward a long decay
+            // timer without churning when no long poll is queued.
+            power::classic_power_schedule(
+                true, false, false, false, false, true, Some(power::RAMP_WINDOW_NS),
+            ) => (power::ClassicPowerSchedule::ModMs(5), false),
+            // Idle worker with no next deadline schedules nothing.
+            power::classic_power_schedule(
+                false, false, false, false, false, false, None,
+            ) => (power::ClassicPowerSchedule::None, false)
+        );
+    }
+
+    #[test]
+    fn test_classic_tx_remaining_mask_order() {
+        let all = (1u32 << 1) | (1u32 << 0) | (1u32 << 2);
+        let render = (1u32 << 1) | (1u32 << 0);
+        eqs!(
+            // Failure on FS (1) keeps FS, TA, and Compute in strict [1, 0, 2] retry order.
+            fw::classic_tx_remaining_mask(all, 1) => all,
+            // Failure on TA (0) assumes FS already rang and retries TA + Compute.
+            fw::classic_tx_remaining_mask(all, 0) => (1u32 << 0) | (1u32 << 2),
+            // Failure on Compute (2) retries only Compute.
+            fw::classic_tx_remaining_mask(all, 2) => 1u32 << 2,
+            // Render pair failing at FS retries both FS and TA; failing at TA retries only TA.
+            fw::classic_tx_remaining_mask(render, 1) => render,
+            fw::classic_tx_remaining_mask(render, 0) => 1u32 << 0
+        );
     }
 }

@@ -907,7 +907,17 @@ pub(crate) fn decode_packet_into(
             res.policy
                 .plan(&demand, res.priority, ray.gen2.pages(), ray.auxiliary)?;
     } else if out.compute_ray.gen2.enabled() {
-        return Err(EINVAL);
+        if limits.g18_compute_uscs != 0 && out.has_resources {
+            crate::hal400::add_compute_scs_to_plan(
+                &mut out.compute_plan,
+                out.compute_ray.gen2.pages(),
+                out.compute_ray.auxiliary,
+                limits.g18_compute_uscs,
+                limits.g18_compute_dir_lanes,
+            )?;
+        } else {
+            return Err(EINVAL);
+        }
     }
 
     if u32::from(hdr.type_) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER && !out.has_resources

@@ -2454,12 +2454,16 @@ static void brcmf_msgbuf_detach_stops_queued_txflow_before_free_test(struct kuni
 	struct brcmf_msgbuf_kunit_blocker blocker;
 	struct brcmf_msgbuf_work_item *item;
 	struct brcmf_proto proto = {};
-	struct brcmf_pub drvr = { .proto = &proto };
+	struct brcmf_pub *drvr;
 	struct brcmf_msgbuf *msgbuf;
+
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	drvr->proto = &proto;
 
 	msgbuf = kzalloc_obj(*msgbuf, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, msgbuf);
-	msgbuf->drvr = &drvr;
+	msgbuf->drvr = drvr;
 	msgbuf->max_flowrings = 8;
 	msgbuf->flow_map = kzalloc_objs(unsigned long,
 					BITS_TO_LONGS(msgbuf->max_flowrings),
@@ -2479,6 +2483,13 @@ static void brcmf_msgbuf_detach_stops_queued_txflow_before_free_test(struct kuni
 
 	item = kzalloc_obj(*item, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, item);
+	/*
+	 * flowring_work runs via schedule_work() without a blocker, so it may start
+	 * before detach() sets tx_suspended. An out-of-range flowid keeps
+	 * brcmf_msgbuf_flowring_create_worker() from dereferencing the test's
+	 * NULL flowrings/flow pointers if it wins the race.
+	 */
+	item->flowid = msgbuf->max_flowrings;
 	list_add_tail(&item->queue, &msgbuf->work_queue);
 	set_bit(0, msgbuf->flow_map);
 	proto.pd = msgbuf;
@@ -2498,10 +2509,15 @@ static void brcmf_msgbuf_detach_stops_queued_txflow_before_free_test(struct kuni
 						    msecs_to_jiffies(1000)),
 			0UL);
 
+	/*
+	 * There are no flowrings here, so neither worker may touch them if it
+	 * runs before brcmf_proto_msgbuf_detach() sets this itself.
+	 */
+	WRITE_ONCE(msgbuf->tx_suspended, true);
 	queue_work(msgbuf->txflow_wq, &msgbuf->txflow_work);
 	schedule_work(&msgbuf->flowring_work);
 
-	brcmf_proto_msgbuf_detach(&drvr);
+	brcmf_proto_msgbuf_detach(drvr);
 
 	KUNIT_EXPECT_NULL(test, proto.pd);
 }
