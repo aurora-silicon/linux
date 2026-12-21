@@ -160,7 +160,7 @@ void iomfb_serialize_present_h17p(struct dcp_present_h17p *wire,
 }
 
 /* Integer commanded nits are exact binary64 values; no kernel FP is needed. */
-static u64 iomfb_nits_binary64_h17p(u32 nits)
+u64 iomfb_nits_binary64_h17p(u32 nits)
 {
 	u64 value = 0;
 	unsigned int exponent;
@@ -1331,6 +1331,8 @@ int iomfb_h17p_deliver_swap_complete(struct apple_dcp *dcp, u32 swap_id)
 	if (!resp)
 		return -ENOMEM;
 	resp->swap_id = swap_id;
+	/* Displayed */
+	resp->unkbool = true;
 	cb_handlers[590](dcp, 590, NULL, resp);
 	kfree(resp);
 	return 0;

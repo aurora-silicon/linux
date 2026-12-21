@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def function(source, name):
-    match = re.search(r'^(?:static )?(?:int|void|bool) ' + name +
+    match = re.search(r'^(?:static )?(?:inline )?(?:int|void|bool) ' + name +
                       r'\([^;]+?\{.*?\n\}', source, re.M | re.S)
     assert match, name
     return match.group()
@@ -25,7 +25,8 @@ def main():
     args = parser.parse_args()
     paths = ['drivers/thunderbolt/path-sleep.c', 'drivers/thunderbolt/tunnel.c',
              'drivers/thunderbolt/tb-cio-sleep.c', 'drivers/thunderbolt/tb_regs.h',
-             'drivers/thunderbolt/nhi.h']
+             'drivers/thunderbolt/nhi.h', 'drivers/thunderbolt/tb.c',
+             'drivers/thunderbolt/tunnel.h']
     src = {p: (ROOT / p).read_text() for p in paths}
     regs = re.search(r'struct tb_regs_hop \{.*?\} __packed;', src[paths[3]], re.S).group()
     # The host's sleep-in-place quirks, as the NHI driver sets them.
@@ -33,9 +34,17 @@ def main():
     methods = '\n'.join(function(src[paths[1]], n) for n in
                         ('tb_tunnel_sleep_prepare', 'tb_tunnel_sleep',
                          'tb_tunnel_wake', 'tb_tunnel_sleep_complete'))
+    set_active = function(src[paths[6]], 'tb_tunnel_set_active')
+    tb_methods = '\n'.join(function(src[paths[5]], n) for n in
+                           ('tb_retire_invalid_tunnels_sw',
+                            'tb_free_unplugged_children_sw',
+                            'tb_free_unplugged_xdomains_sw',
+                            'tb_cio_abort_cleanup',
+                            'tb_complete'))
     unit = Path(__file__).with_suffix('.c').read_text()
     for key, value in [('REGS', regs), ('QUIRKS', quirks), ('PATH', src[paths[0]]),
-                       ('TUNNEL', methods), ('CM', src[paths[2]])]:
+                       ('TUNNEL_SET_ACTIVE', set_active), ('TUNNEL', methods),
+                       ('CM', src[paths[2]]), ('TB', tb_methods)]:
         unit = unit.replace('/* ACTUAL_' + key + ' */', value)
     mutations = {
         'lose-partial-path': ('path->sleep_valid = true;', 'path->sleep_valid = false;'),
@@ -87,6 +96,59 @@ def main():
                                 '\t\tif (port->xdomain == xd)\n\t\t\tport->xdomain = NULL;\n'),
         'unconfigure-iterated-port': ('tb_port_unconfigure_xdomain(holder);',
                                       'tb_port_unconfigure_xdomain(port);'),
+        'abort-keeps-ctl-stopped': ('if (tcm->cio_ctl_stopped) {\n\t\tif (!tb->nhi->going_away)\n\t\t\ttb_ctl_start(tb->ctl);\n\t\ttcm->cio_ctl_stopped = false;\n\t}\n\ttb_switch_for_each_port',
+                                    'if (false) {\n\t\tif (!tb->nhi->going_away)\n\t\t\ttb_ctl_start(tb->ctl);\n\t\ttcm->cio_ctl_stopped = false;\n\t}\n\ttb_switch_for_each_port'),
+        'abort-starts-ctl-going-away': ('if (!tb->nhi->going_away)\n\t\t\ttb_ctl_start(tb->ctl);',
+                                        'tb_ctl_start(tb->ctl);'),
+        'abort-keeps-child-plugged': ('if (tb_port_is_null(port) && tb_port_has_remote(port))\n\t\t\ttb_cio_mark_unplugged(port->remote->sw);',
+                                      '(void)port;'),
+        'abort-keeps-changed': ('tcm->cio_router.valid = false;\n\ttcm->cio_host_slept = false;\n\ttcm->cio_changed = false;',
+                                'tcm->cio_router.valid = false;\n\ttcm->cio_host_slept = false;'),
+        'abort-skip-wake-aborted-flag': ('WRITE_ONCE(tcm->cio_wake_aborted, true);', ''),
+        'abort-restores-dp-at-complete': ('if (tcm->cio_wake_aborted) {', 'if (false) {'),
+        'prepare-keeps-wake-aborted': ('WRITE_ONCE(tcm->cio_wake_aborted, false);', ''),
+        'abort-unplugs-twice': (
+            'if (tb_port_is_null(port) && tb_port_has_remote(port))\n'
+            '\t\t\ttb_cio_mark_unplugged(port->remote->sw);',
+            'if (tb_port_is_null(port) && tb_port_has_remote(port))\n'
+            '\t\t\ttb_sw_set_unplugged(port->remote->sw);'),
+        'abort-mark-skips-recurse': (
+            '\t\tif (tb_port_has_remote(port))\n\t\t\ttb_cio_mark_unplugged(port->remote->sw);\n',
+            '\t\tif (false)\n\t\t\ttb_cio_mark_unplugged(port->remote->sw);\n'),
+        'retire-gone-unplugs-twice': (
+            '\t\t\ttb_cio_mark_unplugged(peer);\n',
+            '\t\t\ttb_sw_set_unplugged(peer);\n'),
+        'abort-keeps-bw-pending': (
+            '\t\ttcm->cio_dp_released = false;\n'
+            '\t\ttcm->cio_bw_pending = 0;\n',
+            '\t\ttcm->cio_dp_released = false;\n'),
+        'complete-aborted-runs-hw-cleanup': (
+            '\t\t\tif (aborted) {\n\t\t\t\ttb_cio_abort_cleanup(tb);\n',
+            '\t\t\tif (false) {\n\t\t\t\ttb_cio_abort_cleanup(tb);\n'),
+        'complete-aborted-rescans': (
+            '\t\tif (!aborted) {\n\t\t\tscoped_guard',
+            '\t\tif (true) {\n\t\t\tscoped_guard'),
+        'complete-aborted-runs-dp-relink': (
+            '\tif (aborted)\n\t\treturn;\n',
+            ''),
+        'retire-sw-skip-pci-host': (
+            '\t\t\ttb_pci_tunnel_deactivate_host(tunnel);\n',
+            '\t\t\t(void)tunnel;\n'),
+        'retire-sw-skip-usb3-host': (
+            '\t\t\ttb_usb3_tunnel_deactivate_host(tunnel);\n',
+            '\t\t\t(void)tunnel;\n'),
+        'retire-sw-skip-dp-cancel': (
+            '\t\t\ttb_dp_tunnel_cancel_dprx(tunnel);\n',
+            '\t\t\t(void)tunnel;\n'),
+        'retire-sw-skip-dp-notify': (
+            '\t\t\ttb_dp_tunnel_notify(tunnel, false);\n',
+            '\t\t\t(void)tunnel;\n'),
+        'retire-sw-skip-dp-host': (
+            '\t\t\ttb_dp_tunnel_deactivate_host(tunnel);\n',
+            '\t\t\t(void)tunnel;\n'),
+        'retire-sw-skip-uevent': (
+            '\t\ttb_tunnel_set_active(tunnel, false);\n',
+            '\t\ttunnel->state = TB_TUNNEL_INACTIVE;\n'),
     }
     variants = {'real': unit}
     for name, (old, new) in mutations.items():

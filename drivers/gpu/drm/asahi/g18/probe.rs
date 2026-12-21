@@ -96,6 +96,13 @@ impl platform::Driver for Driver {
         pdev: &'bound platform::Device<Core<'_>>,
         info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
+        if !crate::driver::g15_plus_enabled() {
+            dev_dbg!(
+                pdev.as_ref(),
+                "G18: skipping probe by generation policy\n"
+            );
+            return Err(ENODEV);
+        }
         let soc = *info.ok_or(ENODEV)?;
         // The memory limits the parameter buffer's growth is admitted
         // against (memacct), as the other generations' probe sets them.

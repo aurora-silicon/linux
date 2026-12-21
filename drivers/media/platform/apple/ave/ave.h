@@ -568,7 +568,8 @@ struct ave_params {
 	enum ave_codec codec;
 	u32 width, height; /* visible picture */
 	u32 cw, ch; /* coded size, multiples of 16 */
-	u32 stride; /* NV12 or P010 line stride in bytes, both planes */
+	u32 stride; /* Y plane line stride in bytes (and UV for 1-plane) */
+	u32 uv_stride; /* UV plane line stride in bytes (0 means @stride) */
 	u32 sample_bytes; /* 1 for NV12, 2 for P010 */
 	u32 mbs; /* 16x16 macroblocks */
 	u32 fps_num, fps_den; /* frames per second = num / den */
@@ -611,7 +612,7 @@ struct ave_slot {
 	struct ave_buf bounce; /* input copied to the encoder's stride */
 	struct vb2_v4l2_buffer *src;
 	struct vb2_v4l2_buffer *dst; /* MCTF: the firmware writes the frame here */
-	struct ave_vb2_mem *input_mem; /* independent firmware mapping reference */
+	struct ave_vb2_mem *input_mem[2]; /* independent firmware mapping references */
 	struct ave_vb2_mem *output_mem; /* the same, for an MCTF CAPTURE buffer */
 	u8 mctf_input; /* MCTF: the input surface this frame used */
 	bool mctf_direct; /* MCTF: the engine wrote the CAPTURE buffer itself */
@@ -884,6 +885,9 @@ void ave_write_surface(const struct ave_fw_layout *fw, u8 *cmd,
 		       const struct ave_surface_layout *l, unsigned int index,
 		       dma_addr_t addr, u32 size);
 int ave_build_start(struct ave_ctx *ctx, u8 *cmd, size_t len);
+int ave_build_process_planes(struct ave_ctx *ctx, u8 *cmd, size_t len,
+			     unsigned int slot, dma_addr_t y, dma_addr_t uv,
+			     u32 bitrate, bool force_key, bool last);
 int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
 		      unsigned int slot, dma_addr_t input, u32 bitrate,
 		      bool force_key, bool last);
@@ -896,14 +900,16 @@ int ave_cmd_halt(struct ave_dev *ave);
 int ave_cmd_open(struct ave_ctx *ctx);
 int ave_cmd_start(struct ave_ctx *ctx);
 int ave_cmd_process(struct ave_ctx *ctx, unsigned int slot,
-		    struct vb2_v4l2_buffer *src, dma_addr_t input, u32 bitrate,
-		    bool force_key, bool last);
+		    struct vb2_v4l2_buffer *src, dma_addr_t y, dma_addr_t uv,
+		    u32 bitrate, bool force_key, bool last);
 int ave_cmd_complete(struct ave_ctx *ctx, unsigned int count);
 int ave_cmd_flush(struct ave_ctx *ctx);
 int ave_cmd_close(struct ave_ctx *ctx);
 
 /* ave-vb2.c */
 extern const struct vb2_mem_ops ave_vb2_memops;
+struct ave_vb2_mem *ave_vb2_get_plane(struct vb2_buffer *vb,
+				      unsigned int plane);
 struct ave_vb2_mem *ave_vb2_get(struct vb2_buffer *vb);
 void ave_vb2_put(void *buf_priv);
 
@@ -919,7 +925,7 @@ void ave_sess_reap(struct ave_dev *ave);
 int ave_sess_free_slot(struct ave_session *sess);
 void ave_sess_reply(struct ave_dev *ave, const struct ave_reply *reply);
 int ave_sess_input(struct ave_ctx *ctx, unsigned int slot,
-		   struct vb2_v4l2_buffer *src, dma_addr_t *input);
+		   struct vb2_v4l2_buffer *src, dma_addr_t *y, dma_addr_t *uv);
 int ave_sess_output(struct ave_ctx *ctx, unsigned int slot,
 		    struct vb2_v4l2_buffer *dst, bool *keyframe);
 void ave_sess_prepare_slot(struct ave_session *sess, unsigned int slot);
@@ -952,6 +958,7 @@ int ave_session_index(struct ave_dev *ave, struct ave_ctx *ctx);
 int ave_session_reopen(struct ave_ctx *ctx);
 void ave_job_fail(struct ave_ctx *ctx, int err);
 void ave_v4l2_mark_empty_last(struct vb2_v4l2_buffer *dst, u32 sequence);
+int ave_release(struct file *file);
 
 /* ave-mctf.c, ave-mctf-v4l2.c */
 bool ave_mctf_has_stream(const struct ave_dev *ave, u32 stream);

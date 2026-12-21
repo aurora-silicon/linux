@@ -3503,6 +3503,118 @@ static void asc_test_prepare_vb2_padded(struct kunit *test)
 	}
 }
 
+static void asc_test_msr23_live_selection(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "apple-scaler-sel");
+	struct asc_test_m2m_priv *priv;
+	struct apple_scaler *asc;
+	struct v4l2_m2m_dev *m2m;
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct apple_scaler_ctx *ctx;
+	struct v4l2_pix_format_mplane *src, *dst;
+	struct vb2_queue *src_vq;
+	struct v4l2_selection s;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	m2m = v4l2_m2m_init(&asc_test_noop_m2m_ops);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, m2m);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_action, m2m), 0);
+
+	priv = kunit_kzalloc(test, sizeof(*priv), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, priv);
+	priv->dev = dev;
+	mutex_init(&priv->lock);
+	m2m_ctx = v4l2_m2m_ctx_init(m2m, priv, asc_test_queue_init);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, m2m_ctx);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_ctx_action,
+							m2m_ctx), 0);
+
+	asc = asc_kunit_alloc_dev(dev, m2m, true, NULL, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, asc);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_dev_action, asc), 0);
+
+	ctx = asc_kunit_alloc_ctx(asc, m2m_ctx);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx);
+
+	src = asc_kunit_q_fmt(ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+	dst = asc_kunit_q_fmt(ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+	src->width = 1920;
+	src->height = 1080;
+	src->pixelformat = V4L2_PIX_FMT_NV12;
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(src, NULL, V4L2_PIX_FMT_NV12, true), 0);
+	dst->width = 1920;
+	dst->height = 1080;
+	dst->pixelformat = V4L2_PIX_FMT_NV12;
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(dst, src, V4L2_PIX_FMT_NV12, true), 0);
+
+	/* Reset crop and compose to full 1080p before streaming. */
+	s = (struct v4l2_selection){
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
+		.target = V4L2_SEL_TGT_CROP,
+		.r = { 0, 0, 1920, 1080 },
+	};
+	KUNIT_ASSERT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
+	s = (struct v4l2_selection){
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+		.target = V4L2_SEL_TGT_COMPOSE,
+		.r = { 0, 0, 1920, 1080 },
+	};
+	KUNIT_ASSERT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
+
+	/* Mark OUTPUT queue streaming: live crop updates must work. */
+	src_vq = v4l2_m2m_get_src_vq(m2m_ctx);
+	src_vq->streaming = 1;
+
+	/* 1.5x zoom crop (1280x720) with odd input rounded to even. */
+	s = (struct v4l2_selection){
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
+		.target = V4L2_SEL_TGT_CROP,
+		.r = { 321, 181, 1279, 719 },
+	};
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
+	KUNIT_EXPECT_EQ(test, s.r.left, 320);
+	KUNIT_EXPECT_EQ(test, s.r.top, 180);
+	KUNIT_EXPECT_EQ(test, s.r.width, 1280U);
+	KUNIT_EXPECT_EQ(test, s.r.height, 720U);
+
+	/* 4x zoom crop (480x270) is at the MSR23 ratio limit and succeeds. */
+	s = (struct v4l2_selection){
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
+		.target = V4L2_SEL_TGT_CROP,
+		.r = { 720, 404, 480, 270 },
+	};
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
+
+	/* >4x zoom crop (400x224) is rejected and keeps the previous 480x270 crop. */
+	s = (struct v4l2_selection){
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
+		.target = V4L2_SEL_TGT_CROP,
+		.r = { 760, 428, 400, 224 },
+	};
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), -EINVAL);
+
+	s = (struct v4l2_selection){
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
+		.target = V4L2_SEL_TGT_CROP,
+	};
+	KUNIT_EXPECT_EQ(test, asc_kunit_g_selection(ctx, &s), 0);
+	KUNIT_EXPECT_EQ(test, s.r.left, 720);
+	KUNIT_EXPECT_EQ(test, s.r.top, 404);
+	KUNIT_EXPECT_EQ(test, s.r.width, 480U);
+	KUNIT_EXPECT_EQ(test, s.r.height, 270U);
+
+	/* Partial compose on lossless AL8V output is rejected while streaming. */
+	dst->pixelformat = V4L2_PIX_FMT_APPLE_L8V0;
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(dst, src, V4L2_PIX_FMT_APPLE_L8V0, true), 0);
+	s = (struct v4l2_selection){
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+		.target = V4L2_SEL_TGT_COMPOSE,
+		.r = { 64, 64, 1280, 720 },
+	};
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), -EINVAL);
+	src_vq->streaming = 0;
+}
+
 static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE_PARAM(asc_test_csc, asc_csc_gen_params),
 	KUNIT_CASE(asc_test_csc_rejects),
@@ -3542,6 +3654,7 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE_PARAM(asc_test_prepare_output_rejects, asc_prep_gen_params),
 	KUNIT_CASE_PARAM(asc_test_prepare_capture, asc_prep_gen_params),
 	KUNIT_CASE_PARAM(asc_test_prepare_vb2_padded, asc_prep_gen_params),
+	KUNIT_CASE(asc_test_msr23_live_selection),
 	{}
 };
 

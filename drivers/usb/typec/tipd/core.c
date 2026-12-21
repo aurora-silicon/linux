@@ -2338,25 +2338,29 @@ static int cd321x_prepare(struct tps6598x *tps)
 	cancel_delayed_work_sync(&cd321x->rearm_work);
 
 	/* As macOS does a second or so before the commit, measured on the same controller. */
-	if ((pm_suspend_via_firmware() || pm_suspend_target_state == PM_SUSPEND_TO_IDLE) &&
-	    device_property_read_bool(tps->dev, "apple,sleep-ssps")) {
-		ktime_t start = ktime_get();
+	if (pm_suspend_via_firmware() || pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		if (!device_property_read_bool(tps->dev, "apple,sleep-ssps")) {
+			dev_warn_once(tps->dev,
+				      "DT missing apple,sleep-ssps; skipping PD S3 power-state switch\n");
+		} else {
+			ktime_t start = ktime_get();
 
-		guard(mutex)(&tps->lock);
-		ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S3);
-		if (!ret)
-			cd321x->ssps_s3_sent = true;
-		/* Without the rules: the lines and their levels as they were */
-		if (!tipd_sleep_ssps_rules(tps) && ret)
-			dev_warn(tps->dev, "didn't take system power state S3: %d\n", ret);
-		else if (!tipd_sleep_ssps_rules(tps))
-			dev_dbg(tps->dev, "system power state S3\n");
-		else if (ret)
-			dev_warn(tps->dev, "didn't take system power state S3: %d after %lld ms: sleep refused\n",
-				 ret, ktime_ms_delta(ktime_get(), start));
-		else
-			dev_info(tps->dev, "system power state S3 in %lld ms\n",
-				 ktime_ms_delta(ktime_get(), start));
+			guard(mutex)(&tps->lock);
+			ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S3);
+			if (!ret)
+				cd321x->ssps_s3_sent = true;
+			/* Without the rules: the lines and their levels as they were */
+			if (!tipd_sleep_ssps_rules(tps) && ret)
+				dev_warn(tps->dev, "didn't take system power state S3: %d\n", ret);
+			else if (!tipd_sleep_ssps_rules(tps))
+				dev_dbg(tps->dev, "system power state S3\n");
+			else if (ret)
+				dev_warn(tps->dev, "didn't take system power state S3: %d after %lld ms: sleep refused\n",
+					 ret, ktime_ms_delta(ktime_get(), start));
+			else
+				dev_info(tps->dev, "system power state S3 in %lld ms\n",
+					 ktime_ms_delta(ktime_get(), start));
+		}
 	}
 	/*
 	 * A port controller that did not take S3 refuses the sleep. The one sleep entered after
@@ -2559,6 +2563,21 @@ static void cd321x_complete(struct tps6598x *tps)
 			dev_info(tps->dev, "system power state S0 in %lld ms\n",
 				 ktime_ms_delta(ktime_get(), start));
 		if (ret)
+			cd321x->pm.setup_pending = true;
+	}
+	/*
+	 * A port controller can come back from deep sleep or cold resume with
+	 * INT_MASK1 cleared while still answering SSPS S0. With INT_MASK1 zero
+	 * no plug or reset interrupt can ever fire, so check the mask on full
+	 * wakes and schedule setup recovery whenever it differs or cannot be
+	 * read.
+	 */
+	if (cd321x->pm.phase == CD321X_PM_PREPARED && tps->regmap &&
+	    !cd321x->pm.setup_pending && !pm_dark_wake()) {
+		u64 mask;
+
+		if (tps6598x_read64(tps, TPS_REG_INT_MASK1, &mask) ||
+		    mask != cd321x_irq_mask(tps))
 			cd321x->pm.setup_pending = true;
 	}
 	cd321x->ssps_s3_sent = false;
@@ -3245,6 +3264,7 @@ tps6598x_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode)
 	typec_cap.ops = &tps6598x_ops;
 	typec_cap.fwnode = fwnode;
 	typec_cap.contaminant_detection = !!tps->contaminant_ops;
+	typec_cap.no_mode_control = tps->data->no_mode_control;
 
 	switch (TPS_SYSCONF_PORTINFO(conf)) {
 	case TPS_PORTINFO_SINK_ACCESSORY:
@@ -4433,7 +4453,7 @@ static DEFINE_MUTEX(tipd_ports_lock);
 
 static void tipd_replug_work(struct work_struct *work);
 
-static void tipd_port_list_add(struct tps6598x *tps)
+VISIBLE_IF_KUNIT void tipd_port_list_add(struct tps6598x *tps)
 {
 	INIT_LIST_HEAD(&tps->port_node);
 	INIT_WORK(&tps->replug_work, tipd_replug_work);
@@ -4441,16 +4461,18 @@ static void tipd_port_list_add(struct tps6598x *tps)
 	list_add_tail(&tps->port_node, &tipd_ports);
 	mutex_unlock(&tipd_ports_lock);
 }
+EXPORT_SYMBOL_IF_KUNIT(tipd_port_list_add);
 
-static void tipd_port_list_del(struct tps6598x *tps)
+VISIBLE_IF_KUNIT void tipd_port_list_del(struct tps6598x *tps)
 {
 	if (!tps->port_node.next)
 		return;
 	mutex_lock(&tipd_ports_lock);
 	list_del_init(&tps->port_node);
 	mutex_unlock(&tipd_ports_lock);
-	cancel_work_sync(&tps->replug_work);
+	disable_work_sync(&tps->replug_work);
 }
+EXPORT_SYMBOL_IF_KUNIT(tipd_port_list_del);
 
 /* A port with a connector (MagSafe's controller has none) and a known LOCK key. */
 bool tipd_replug_supported(struct tps6598x *tps)
@@ -4475,7 +4497,7 @@ static void tipd_replug_work(struct work_struct *work)
 {
 	struct tps6598x *tps = container_of(work, struct tps6598x, replug_work);
 	static const u8 locked[4];
-	u8 seconds = tps->replug_seconds, result = 0;
+	u8 seconds = READ_ONCE(tps->replug_seconds), result = 0;
 	unsigned long timeout;
 	int ret, lock_ret, mode = -1;
 	unsigned int tries;
@@ -4526,16 +4548,33 @@ static void tipd_replug_work(struct work_struct *work)
 			 seconds, tries);
 }
 
+/* Context: tipd_ports_lock held. */
+static int tipd_replug_enqueue_locked(struct tps6598x *tps, u8 seconds)
+{
+	lockdep_assert_held(&tipd_ports_lock);
+	if (!tps->port_node.next || list_empty(&tps->port_node))
+		return -ENODEV;
+	if (work_busy(&tps->replug_work))
+		return -EBUSY;
+	WRITE_ONCE(tps->replug_seconds, seconds);
+	return queue_work(system_freezable_wq, &tps->replug_work) ? 0 : -EBUSY;
+}
+
+VISIBLE_IF_KUNIT int tipd_replug_enqueue(struct tps6598x *tps, u8 seconds)
+{
+	guard(mutex)(&tipd_ports_lock);
+	return tipd_replug_enqueue_locked(tps, seconds);
+}
+EXPORT_SYMBOL_IF_KUNIT(tipd_replug_enqueue);
+
 /* Context: tipd_ports_lock held, @tps on tipd_ports. */
 static int tipd_replug_queue(struct tps6598x *tps, u8 seconds)
 {
 	int ret;
 
-	lockdep_assert_held(&tipd_ports_lock);
-	if (work_pending(&tps->replug_work))
+	ret = tipd_replug_enqueue_locked(tps, seconds);
+	if (ret == -EBUSY)
 		return -EBUSY;
-	tps->replug_seconds = seconds;
-	ret = queue_work(system_freezable_wq, &tps->replug_work) ? 0 : -EBUSY;
 	dev_info(tps->dev, "port replug for its partner requested (%u s disconnected): %d\n",
 		 seconds, ret);
 	return ret;
@@ -4616,11 +4655,9 @@ static void cd321x_replug_kept_attach(struct tps6598x *tps)
 			return;
 	}
 
-	guard(mutex)(&tipd_ports_lock);
-	if (!tps->port_node.next || list_empty(&tps->port_node) || work_pending(&tps->replug_work))
+	ret = tipd_replug_enqueue(tps, CD321X_KEPT_ATTACH_REPLUG_S);
+	if (ret)
 		return;
-	tps->replug_seconds = CD321X_KEPT_ATTACH_REPLUG_S;
-	ret = queue_work(system_freezable_wq, &tps->replug_work) ? 0 : -EBUSY;
 	dev_info(tps->dev, "no partner, but the controller kept an earlier attach (%#04x): replugging the port: %d\n",
 		 state[CD321X_ATTACH_STATE_BYTE], ret);
 }
@@ -4640,6 +4677,7 @@ int tipd_replug_request(struct tps6598x *tps, u8 seconds)
 		return -EOPNOTSUPP;
 	return tipd_replug_queue(tps, seconds);
 }
+EXPORT_SYMBOL_IF_KUNIT(tipd_replug_request);
 
 /* How long a restarted controller may take to run, after its first second (CD321X_RESET_MS). */
 #define CD321X_RESET_UP_MS	2000
@@ -5349,6 +5387,13 @@ void tipd_shutdown(struct tps6598x *tps)
 	u32 busy;
 	int ret;
 
+	/*
+	 * Take the port off tipd_ports and quiesce/disable replug_work while
+	 * the interrupt is still active, so an in-flight replug finishes its
+	 * relock and nothing can queue another one during or after shutdown.
+	 */
+	tipd_port_list_del(tps);
+
 	/* While the interrupt and the workers still run: the stop sends commands. */
 	tipd_shutdown_usb4(tps);
 	if (tps->irq)
@@ -5473,6 +5518,7 @@ static const struct tipd_data tipd_cd321x_data = {
 		     APPLE_CD_REG_INT_PLUG_EVENT,
 	.tps_struct_size = sizeof(struct cd321x),
 	.apple_pd_contract = true,
+	.no_mode_control = true,
 	.remove = cd321x_remove,
 	.register_port = cd321x_register_port,
 	.unregister_port = cd321x_unregister_port,
@@ -5556,6 +5602,7 @@ static const struct tipd_data tipd_sn201202x_data = {
 		     SN201202X_INT_LDCM_UPDATE,
 	.tps_struct_size = sizeof(struct sn201202x),
 	.apple_pd_contract = true,
+	.no_mode_control = true,
 	.remove = cd321x_remove,
 	.register_port = cd321x_register_port,
 	.unregister_port = cd321x_unregister_port,

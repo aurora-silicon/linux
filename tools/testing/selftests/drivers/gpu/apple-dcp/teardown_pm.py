@@ -12,7 +12,7 @@ def unit_for(source):
  unit=pm.ownership(source)
  unit=unit.replace('int main(void)','int __attribute__((unused)) ownership_main(void)',1)
  unit=unit.replace('struct device_driver { const char *name; };', 'struct device;\nstruct device_driver { const char *name; void (*remove)(struct device *); void *dev_groups; };')
- unit=unit.replace('struct device { int refs;', 'struct bus_type { bool need_parent_lock; void (*remove)(struct device *); void (*dma_cleanup)(struct device *); };\nstruct device_private { int knode_driver; };\nstruct device { struct bus_type *bus; struct device_private *p; int kobj; int refs;')
+ unit=unit.replace('struct device { int refs;', 'struct bus_type { void (*remove)(struct device *); void (*dma_cleanup)(struct device *); };\nstruct device_private { int knode_driver; };\nstruct device_type { bool need_parent_lock; };\nstruct device { const struct device_type *type; struct bus_type *bus; struct device_private *p; int kobj; int refs;')
  unit=unit.replace('static struct device host_device;', 'static struct platform_device host_platform_device;\n#define host_device host_platform_device.dev')
  unit=unit.replace('static bool controller_locked, host_locked;', 'static _Atomic bool controller_locked, host_locked;')
  pre=r'''

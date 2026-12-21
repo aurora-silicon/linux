@@ -277,6 +277,150 @@ static void apple_pcie_t8103_s2r_noirq_match_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t8103->max_rid2sid, fallback->max_rid2sid);
 }
 
+static void apple_pcie_t8112_s2r_noirq_match_test(struct kunit *test)
+{
+	const struct of_device_id *id;
+	const struct hw_info *t8103 = NULL, *t8112 = NULL, *fallback = NULL;
+	int t8112_idx = -1, fallback_idx = -1, i = 0;
+
+	for (id = apple_pcie_of_match; id->compatible[0]; id++, i++) {
+		if (!strcmp(id->compatible, "apple,t8103-pcie")) {
+			t8103 = id->data;
+		} else if (!strcmp(id->compatible, "apple,t8112-pcie")) {
+			t8112 = id->data;
+			t8112_idx = i;
+		} else if (!strcmp(id->compatible, "apple,pcie")) {
+			fallback = id->data;
+			fallback_idx = i;
+		}
+	}
+
+	KUNIT_ASSERT_NOT_NULL(test, t8103);
+	KUNIT_ASSERT_NOT_NULL(test, t8112);
+	KUNIT_ASSERT_NOT_NULL(test, fallback);
+	KUNIT_EXPECT_LT(test, t8112_idx, fallback_idx);
+	KUNIT_EXPECT_PTR_EQ(test, t8112, t8103);
+	KUNIT_EXPECT_TRUE(test, t8112->s2r_noirq);
+	KUNIT_EXPECT_FALSE(test, fallback->s2r_noirq);
+	KUNIT_EXPECT_EQ(test, t8112->phy_lane_ctl, fallback->phy_lane_ctl);
+	KUNIT_EXPECT_EQ(test, t8112->port_msiaddr, fallback->port_msiaddr);
+	KUNIT_EXPECT_EQ(test, t8112->port_refclk, fallback->port_refclk);
+	KUNIT_EXPECT_EQ(test, t8112->port_perst, fallback->port_perst);
+	KUNIT_EXPECT_EQ(test, t8112->port_pme_turn_off, fallback->port_pme_turn_off);
+	KUNIT_EXPECT_EQ(test, t8112->port_rid2sid, fallback->port_rid2sid);
+	KUNIT_EXPECT_EQ(test, t8112->max_rid2sid, fallback->max_rid2sid);
+}
+
+static void apple_pcie_t8103_pciec_s2idle_hold_test(struct kunit *test)
+{
+	const struct of_device_id *id;
+	const struct hw_info *t8103_pciec = NULL;
+
+	for (id = apple_pcie_of_match; id->compatible[0]; id++) {
+		if (!strcmp(id->compatible, "apple,t8103-pciec")) {
+			t8103_pciec = id->data;
+			break;
+		}
+	}
+
+	KUNIT_ASSERT_NOT_NULL(test, t8103_pciec);
+	KUNIT_EXPECT_TRUE(test, t8103_pciec->tunneled);
+	KUNIT_EXPECT_FALSE(test, t8103_pciec->tunnel_intr2axi);
+	KUNIT_EXPECT_TRUE(test, t8103_pciec->s2idle_hold_domain);
+}
+
+static void apple_pcie_hib_l1ss_locking_test(struct kunit *test)
+{
+	struct pci_host_bridge *bridge;
+	struct apple_pcie *pcie;
+	struct apple_pcie_port *port;
+	struct pci_bus *root_bus;
+	struct pci_dev *parent, *child;
+	struct apple_pcie_hib_l1ss *saved, *link_saved;
+	struct apple_pcie_l1ss_restore_ctx ctx = {};
+	struct hw_info hw = { .host_resumes_dart = true };
+
+	bridge = kunit_kzalloc(test, sizeof(*bridge) + sizeof(*pcie), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bridge);
+	pcie = pci_host_bridge_priv(bridge);
+	INIT_LIST_HEAD(&pcie->ports);
+	INIT_LIST_HEAD(&pcie->hib_l1ss);
+	INIT_LIST_HEAD(&pcie->hib_l1ss_pending);
+	INIT_LIST_HEAD(&pcie->hib_l1ss_rpm);
+	mutex_init(&pcie->hib_l1ss_lock);
+	INIT_WORK(&pcie->hib_l1ss_work, apple_pcie_test_noop_work);
+	pcie->hw = &hw;
+
+	root_bus = kunit_kzalloc(test, sizeof(*root_bus), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, root_bus);
+	parent = kunit_kzalloc(test, sizeof(*parent), GFP_KERNEL);
+	child = kunit_kzalloc(test, sizeof(*child), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, parent);
+	KUNIT_ASSERT_NOT_NULL(test, child);
+	device_initialize(&parent->dev);
+	device_initialize(&child->dev);
+	parent->bus = root_bus;
+	parent->devfn = PCI_DEVFN(2, 0);
+	parent->current_state = PCI_D3cold;
+	child->current_state = PCI_D3cold;
+
+	port = kunit_kzalloc(test, sizeof(*port), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	port->idx = 2;
+	port->hib_retrained = true;
+	list_add_tail(&port->entry, &pcie->ports);
+
+	/*
+	 * apple_pcie_hib_links_no_l1_2() clears L1.2 bits on retrained root
+	 * port snapshots while holding hib_l1ss_lock.
+	 */
+	link_saved = kzalloc_obj(*link_saved);
+	KUNIT_ASSERT_NOT_NULL(test, link_saved);
+	link_saved->pcie = pcie;
+	link_saved->parent = pci_dev_get(parent);
+	link_saved->child = pci_dev_get(child);
+	link_saved->pl_ctl1 = PCI_L1SS_CTL1_L1SS_MASK;
+	link_saved->cl_ctl1 = PCI_L1SS_CTL1_L1SS_MASK;
+	list_add_tail(&link_saved->entry, &pcie->hib_l1ss);
+
+	apple_pcie_hib_links_no_l1_2(pcie);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&pcie->hib_l1ss_lock));
+	KUNIT_EXPECT_EQ(test, link_saved->pl_ctl1 & PCI_L1SS_CTL1_L1_2_MASK, 0U);
+	KUNIT_EXPECT_EQ(test, link_saved->cl_ctl1 & PCI_L1SS_CTL1_L1_2_MASK, 0U);
+	KUNIT_EXPECT_EQ(test, link_saved->pl_ctl1,
+			(u32)(PCI_L1SS_CTL1_PCIPM_L1_1 | PCI_L1SS_CTL1_ASPM_L1_1));
+	KUNIT_EXPECT_EQ(test, link_saved->cl_ctl1,
+			(u32)(PCI_L1SS_CTL1_PCIPM_L1_1 | PCI_L1SS_CTL1_ASPM_L1_1));
+	KUNIT_EXPECT_TRUE(test, port->l1_2_off);
+	KUNIT_EXPECT_FALSE(test, port->hib_retrained);
+
+	/*
+	 * apple_pcie_hib_retain_failed() publishes @saved onto hib_l1ss_pending
+	 * and never dereferences @saved after releasing hib_l1ss_lock.
+	 */
+	saved = kzalloc_obj(*saved);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	saved->pcie = pcie;
+	saved->parent = pci_dev_get(parent);
+	saved->child = pci_dev_get(child);
+	ctx.saved = saved;
+	ctx.rollback = true;
+
+	apple_pcie_hib_retain_failed(pcie, saved, &ctx, -EAGAIN);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&pcie->hib_l1ss_lock));
+	KUNIT_EXPECT_TRUE(test, ctx.keep_pending);
+	KUNIT_EXPECT_TRUE(test, saved->timing_pending);
+	KUNIT_EXPECT_TRUE(test, saved->rollback_pending);
+	KUNIT_EXPECT_EQ(test, atomic_read(&pcie->hib_l1ss_pending_cnt), 1);
+
+	/* Clean up both records via BUS_NOTIFY_DEL_DEVICE; refs drop back to 1. */
+	apple_pcie_hib_l1ss_pci_notify(&pcie->hib_l1ss_pci_nb,
+				       BUS_NOTIFY_DEL_DEVICE, &child->dev);
+	KUNIT_EXPECT_TRUE(test, list_empty(&pcie->hib_l1ss));
+	KUNIT_EXPECT_TRUE(test, list_empty(&pcie->hib_l1ss_pending));
+	KUNIT_EXPECT_EQ(test, atomic_read(&pcie->hib_l1ss_pending_cnt), 0);
+}
+
 static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_remove_quiesces_neo_sleep_test),
 	KUNIT_CASE(apple_pcie_remove_quiesces_t6050_sleep_test),
@@ -286,6 +430,9 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_is_t6050_n1_control_test),
 	KUNIT_CASE(apple_pcie_pme_turn_off_offset_test),
 	KUNIT_CASE(apple_pcie_t8103_s2r_noirq_match_test),
+	KUNIT_CASE(apple_pcie_t8112_s2r_noirq_match_test),
+	KUNIT_CASE(apple_pcie_t8103_pciec_s2idle_hold_test),
+	KUNIT_CASE(apple_pcie_hib_l1ss_locking_test),
 	{}
 };
 

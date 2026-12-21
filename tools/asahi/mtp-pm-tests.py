@@ -178,7 +178,7 @@ struct dchid_iface { struct hid_device *hid; const char *name; void *wq;
     struct work_struct restart_work; struct completion ready; bool off_for_sleep;
     bool own_lines_fw; unsigned power_offs; int power_off_error; };
 struct device;
-struct dockchannel_hid { struct dchid_iface *ifaces[MAX_INTERFACES]; bool suspended, host_asleep;
+struct dockchannel_hid { struct dchid_iface *ifaces[MAX_INTERFACES]; bool suspended, host_asleep, use_rx_ring, ring_resync, ring_resynced;
     struct device *dev; };
 /* The selection itself (own reset line, host-loaded firmware, ready) is covered
  * by KUnit dchid_restart_after_sleep_selection_test; here it is one flag. */

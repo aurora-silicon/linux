@@ -1,0 +1,311 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# The distribution kernel, built once per commit. Fedora, Arch/Omarchy, Debian,
+# Ubuntu and NixOS package the result instead of compiling it again
+# (Documentation/arch/arm64/aurora-dist-kernel.rst).
+#
+# Before moving a distribution's kernel pin, build the commit:
+#   gh workflow run kernel-dist.yml -R aurora-silicon/linux -f commit=<sha on main>
+# and pin the URL and SHA-256 that the run's summary prints.
+#
+# A commit is published once, as the prerelease dist-<release>. The release is
+# <version>-aurora<N>: N counts the published builds of that version. Later runs
+# for the same commit stop at the plan job, because a second build has another
+# signing key and would not match the pins. The build signs the modules with a
+# key it deletes, boots the kernel under QEMU, loads every module, and attests
+# the payload. Pull requests that touch this machinery build <version>-aurora0
+# without publishing.
+
+name: kernel-dist
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Commit on main to build (empty = head of main)
+        type: string
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/kernel-dist.yml'
+      - '.github/kernel-dist/**'
+      - 'arch/arm64/configs/aurora_dist_defconfig'
+      - 'arch/arm64/configs/aurora-dist.config'
+
+permissions:
+  contents: read
+
+concurrency:
+  # One dispatch at a time, so that two commits never get the same number.
+  group: kernel-dist-${{ github.event.pull_request.number || 'publish' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Keep in step with kernel-release.yml; the build job fails when they differ.
+# LLVM 22 on purpose: the kernel configuration records compiler flags, and
+# clang 23 records -fms-anonymous-structs, which the clang 22 of Ubuntu and
+# Fedora 44 rejects when DKMS builds a module.
+env:
+  LLVM_VERSION: '22.1.6'
+  LLVM_SHA256: 'b67817634e8e1c2632dfc056af14d61b94f8e6502f4e557560eea227aa22ce37'
+  RUST_VERSION: '1.97.1'
+  BINDGEN_VERSION: '0.73.2'
+  PAHOLE_VERSION: 'v1.31'
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      build: ${{ steps.plan.outputs.build }}
+      publish: ${{ steps.plan.outputs.publish }}
+      revision: ${{ steps.plan.outputs.revision }}
+    steps:
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          SHA: ${{ inputs.commit || github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          [[ $SHA =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit must be a full 40-character SHA"; exit 1; }
+          build=true publish=false revision=0
+          if [[ $EVENT == workflow_dispatch && $REF == refs/heads/main ]]; then
+            # GitHub also serves commits of forks under this repository's name.
+            status=$(gh api "repos/$GH_REPO/compare/main...$SHA" -q .status)
+            [[ $status == behind || $status == identical ]] || { echo "::error::$SHA is not on main ($status)"; exit 1; }
+            publish=true
+            # The release job creates the tag on the commit it built.
+            tags=$(gh api "repos/$GH_REPO/git/matching-refs/tags/dist-" --paginate -q '.[] | .object.sha + " " + .ref')
+            if done=$(grep "^$SHA " <<<"$tags"); then
+              echo "::notice::$SHA is already published: ${done#* refs/tags/}"
+              build=false publish=false
+            fi
+            version=$(gh api "repos/$GH_REPO/contents/Makefile?ref=$SHA" -H 'Accept: application/vnd.github.raw' |
+              awk -F' *= *' '/^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION) *=/ && !($1 in v) { v[$1] = $2 }
+                END { print v["VERSION"] "." v["PATCHLEVEL"] "." v["SUBLEVEL"] v["EXTRAVERSION"] }')
+            [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::unexpected version $version"; exit 1; }
+            last=$(sed -n "s|^.* refs/tags/dist-${version//./\\.}-aurora\([0-9]\{1,\}\)$|\1|p" <<<"$tags" | sort -n | tail -1)
+            revision=$(( ${last:-0} + 1 ))
+          fi
+          printf 'sha=%s\nbuild=%s\npublish=%s\nrevision=%s\n' "$SHA" "$build" "$publish" "$revision" | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: >-
+      ${{ vars.AURORA_UBICLOUD_ARM64 == 'on' &&
+          github.repository == 'aurora-silicon/linux' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository) &&
+          'ubicloud-standard-30-arm' ||
+          github.repository == 'aurora-silicon/linux' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository) &&
+          'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check the toolchain pins match kernel-release.yml
+        run: |
+          set -euo pipefail
+          for v in LLVM_VERSION LLVM_SHA256 RUST_VERSION BINDGEN_VERSION PAHOLE_VERSION; do
+            want=$(sed -n "s/^  $v: '\(.*\)'$/\1/p" .github/workflows/kernel-release.yml)
+            [ "$want" = "${!v}" ] || { echo "::error::$v is ${!v} here but '$want' in kernel-release.yml"; exit 1; }
+          done
+
+      - name: Free disk space
+        if: runner.environment == 'github-hosted'
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
+            bc bison flex libelf-dev libssl-dev libdw-dev zlib1g-dev cmake \
+            ccache cpio kmod rsync zstd xz-utils python3 file binutils
+
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install "$RUST_VERSION" --profile minimal -c rust-src
+          rustup default "$RUST_VERSION"
+
+      # The same key as kernel-release.yml, so the two share one toolchain.
+      - name: Restore toolchain cache
+        id: tc-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/tc
+          key: tc-${{ runner.arch }}-llvm${{ env.LLVM_VERSION }}-bindgen${{ env.BINDGEN_VERSION }}-pahole${{ env.PAHOLE_VERSION }}-1
+
+      - name: Install LLVM, bindgen and pahole
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          tc="$HOME/tc"
+          scratch="$(mktemp -d "$RUNNER_TEMP/kernel-toolchain.XXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          mkdir -p "$tc/llvm"
+          curl -fsSL --retry 3 -o "$scratch/llvm.tar.xz" \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/LLVM-$LLVM_VERSION-Linux-ARM64.tar.xz"
+          printf '%s  %s\n' "$LLVM_SHA256" "$scratch/llvm.tar.xz" | sha256sum -c -
+          tar -xJf "$scratch/llvm.tar.xz" -C "$tc/llvm" --strip-components=1 --wildcards \
+            '*/bin/clang' '*/bin/clang++' '*/bin/clang-[0-9]*' '*/bin/ld.lld' '*/bin/lld' \
+            '*/bin/llvm-'{ar,config,link,nm,objcopy,objdump,readelf,readobj,strip} \
+            '*/lib/libclang.so*' '*/lib/clang/*'
+          rm "$scratch/llvm.tar.xz"
+          git clone -q --depth 1 -b "$PAHOLE_VERSION" --recurse-submodules --shallow-submodules \
+            https://git.kernel.org/pub/scm/devel/pahole/pahole.git "$scratch/pahole"
+          cmake -S "$scratch/pahole" -B "$scratch/pahole/build" -DCMAKE_INSTALL_PREFIX="$tc/pahole" \
+            -D__LIB=lib -DCMAKE_BUILD_TYPE=Release
+          make -C "$scratch/pahole/build" -j"$(nproc)" install
+          LIBCLANG_PATH="$tc/llvm/lib" cargo install --locked --root "$tc/bindgen" \
+            bindgen-cli --version "$BINDGEN_VERSION"
+
+      - name: Restore kernel compiler objects
+        id: objects
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/kernel-ccache
+          key: kernel-dist-${{ env.LLVM_SHA256 }}-${{ needs.plan.outputs.sha }}
+          restore-keys: kernel-dist-${{ env.LLVM_SHA256 }}-
+
+      - name: Fetch apfs
+        run: |
+          set -euo pipefail
+          read -r commit sha256 < <(python3 -c 'import json; p = json.load(open(".github/kernel-dist/apfs.json")); print(p["commit"], p["sha256"])')
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/apfs.tar.gz" "https://codeload.github.com/aurora-silicon/apfs/tar.gz/$commit"
+          printf '%s  %s\n' "$sha256" "$RUNNER_TEMP/apfs.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/apfs"
+          tar -xzf "$RUNNER_TEMP/apfs.tar.gz" -C "$RUNNER_TEMP/apfs" --strip-components=1
+
+      - name: Build
+        env:
+          AURORA_REVISION: ${{ needs.plan.outputs.revision }}
+          # apfs asks for the moving stable toolchain; keep it on the kernel's.
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_VERSION }}
+          CCACHE_DIR: ${{ runner.temp }}/kernel-ccache
+          CCACHE_MAXSIZE: 3G
+          CCACHE_COMPILERCHECK: content
+          CCACHE_NOHASHDIR: 'true'
+          CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime,random_seed
+        run: |
+          set -euo pipefail
+          tc="$HOME/tc"
+          export PATH="$tc/llvm/bin:$tc/pahole/bin:$tc/bindgen/bin:$PATH"
+          export LD_LIBRARY_PATH="$tc/pahole/lib:$tc/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export LIBCLANG_PATH="$tc/llvm/lib"
+          ccache_bin="$RUNNER_TEMP/ccache-bin"
+          mkdir -p "$ccache_bin"
+          for tool in clang clang++; do
+            printf '#!/bin/sh\nexec ccache "%s/llvm/bin/%s" "$@"\n' "$tc" "$tool" > "$ccache_bin/$tool"
+            chmod +x "$ccache_bin/$tool"
+          done
+          export KBUILD_CC="$ccache_bin/clang" KBUILD_HOSTCC="$ccache_bin/clang" KBUILD_HOSTCXX="$ccache_bin/clang++"
+          ccache --zero-stats
+          .github/kernel-dist/build.sh "$RUNNER_TEMP/out" "$RUNNER_TEMP/dist" "$RUNNER_TEMP/apfs"
+          ccache --show-stats
+          df -h /
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel-dist-${{ needs.plan.outputs.sha }}
+          path: ${{ runner.temp }}/dist/
+          retention-days: 7
+          compression-level: 0
+
+      - name: Save kernel compiler objects from main
+        if: needs.plan.outputs.publish == 'true' && steps.objects.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/kernel-ccache
+          key: ${{ steps.objects.outputs.cache-primary-key }}
+
+  smoke:
+    needs: [plan, build]
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@v4
+        with:
+          name: kernel-dist-${{ needs.plan.outputs.sha }}
+          path: dist
+      - name: Boot under QEMU and load every module
+        env:
+          SMOKE_SHARDS: 2
+        run: |
+          set -euo pipefail
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 qemu-system-arm busybox-static zstd cpio
+          gzip -dc dist/Image.gz > Image
+          .github/scripts/kernel-smoke-qemu.sh Image dist/modules.tar.zst /bin/busybox smoke
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-dist-smoke-${{ needs.plan.outputs.sha }}
+          path: |
+            smoke/console.log
+            smoke/smoke-summary.json
+            smoke/smoke-results.tsv
+          retention-days: 14
+
+  publish:
+    needs: [plan, build, smoke]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: kernel-dist-${{ needs.plan.outputs.sha }}
+          path: dist
+      - name: Attest the payload
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/kernel-dist-*.tar.xz
+      - name: Publish the payload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          set -euo pipefail
+          krel=$(cat dist/kernel.release)
+          file=kernel-dist-$krel.tar.xz
+          tag=dist-$krel
+          sum=$(sha256sum "dist/$file" | cut -d' ' -f1)
+          {
+            echo "Kernel \`$krel\` for the Aurora distributions, built once from \`$SHA\`."
+            echo
+            echo "This is an input for distribution packages. To install a kernel, use your distribution's package."
+            echo
+            echo "- URL: \`https://github.com/$GH_REPO/releases/download/$tag/$file\`"
+            echo "- SHA-256: \`$sum\`"
+          } | tee notes.md >> "$GITHUB_STEP_SUMMARY"
+          # gh keeps a release with files a draft until they are uploaded, and
+          # removes the draft when an upload fails.
+          gh release create "$tag" "dist/$file" --target "$SHA" --prerelease --latest=false \
+            --title "Distribution kernel $krel" --notes-file notes.md

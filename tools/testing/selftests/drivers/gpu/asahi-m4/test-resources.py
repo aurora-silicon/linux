@@ -193,9 +193,17 @@ pub mod g16 {
                 Arc::new(Self(crate::cleanup::Deferred::new(objects)?), 0)
             }
         }
-        pub struct Factory { pub wide_render_scs: bool }
+        pub struct Factory {
+            pub supports_render_scs: bool,
+            pub wide_render_scs: bool,
+            pub render_seeds: u32,
+        }
         #[allow(non_upper_case_globals)]
-        pub const Factory: Factory = Factory { wide_render_scs: false };
+        pub const Factory: Factory = Factory {
+            supports_render_scs: true,
+            wide_render_scs: false,
+            render_seeds: super::hw::sizes::BASE_RENDER_SEEDS,
+        };
         std::thread_local!{
             pub static RENDER_UMA_POOL: std::cell::RefCell<Option<Arc<super::resources::RenderUmaPool>>> = const { std::cell::RefCell::new(None) };
             pub static PB_RECORD_POOL: std::cell::RefCell<Option<Arc<super::resources::PbRecordPool>>> = const { std::cell::RefCell::new(None) };
@@ -7136,6 +7144,9 @@ assert 'pub(crate) struct ComputeCmds {' in resources_source, 'resources.rs must
 assert 'let cmds = factory.compute_cmds(hw_slot)?;' in resources_source, 'ComputeArena::new must fetch hardware-slot UnitCmds'
 for chip, seeds in [('t8132', 'BASE'), ('t6030', 'BASE'), ('t6031', 'T6031'), ('t8122', 'BASE')]:
     assert f'compute_seeds: super::sizes::{seeds}_COMPUTE_SEEDS,' in module(hw, chip), f'{chip} shared compute UMA pool'
+    assert f'render_seeds: super::sizes::{seeds}_RENDER_SEEDS,' in module(hw, chip), f'{chip} base render UMA pool'
+assert 'default_vertex_clustering: 0,' in module(hw, 't6031'), 't6031 must retain #6733 default-off stopgap until qualified'
+assert 'if !factory.supports_render_scs {' in item(resources_source, 'fn ensure_scs('), 'ensure_scs must refuse GPUs without render SCS'
 assert 'pub(crate) struct SharedComputeUma(' in resources_source, 'resources.rs must share one compute UMA descriptor/pool per VM'
 assert 'ComputeArena::new(factory, bind, vm, live, k, k, placement, shared_uma)?' in resources_source, 'ComputeUnitSet::new must allocate one ComputeArena per unit'
 assert 'for (local, &hw_slot) in hw_slots.iter().enumerate()' in resources_source, 'ComputeUnitSet::new_scs must bind UnitCmds by hw_slot'
@@ -7395,7 +7406,9 @@ limits = '\n'.join(line for line in hw.splitlines() if match(
     r'pub\(crate\) const (USER_RANGE|UPPER|HOST|HOST_SIZE):', line))
 backend = (production / 'mod.rs').read_text()
 assert backend.count('check_scs_kernel_range(self.cfg.wide_render_scs(), &kernel_range)?;') == 2
+assert 'cfg.supports_render_scs,' in item(backend, 'fn start_backend(')
 assert 'cfg.wide_render_scs(),' in item(backend, 'fn start_backend(')
+assert 'cfg.render_seeds,' in item(backend, 'fn start_backend(')
 assert 'Some(hw::client::dynamic(wide))' in item(object_source, 'pub(crate) fn alloc_dynamic_client(')
 source += f'''
 mod scs_inputs {{
@@ -7494,6 +7507,7 @@ mod render_scs {
     fn compute(map: &mut Vec<Span>, wide: bool) {
         let factory = Factory {
             wide_render_scs: wide,
+            ..Factory
         };
         assert_eq!(z::COMPUTE_UNITS, 64);
         assert_eq!((z::SCS_COMPUTE_UNITS, z::CT_BUFS), (2, 0));
@@ -7569,6 +7583,7 @@ mod render_scs {
         assert!(!valid(range.clone(), &mut lists));
         let factory = Factory {
             wide_render_scs: wide,
+            ..Factory
         };
         let records = PbRecordPool::new().unwrap();
         let (first, _) = records.take(&factory).unwrap();
@@ -7583,6 +7598,7 @@ mod render_scs {
     fn render(map: &mut Vec<Span>, wide: bool) {
         let factory = Factory {
             wide_render_scs: wide,
+            ..Factory
         };
         let mut base = Objects::new();
         let pools = PoolSet::new(&mut base, &factory).unwrap();
@@ -7731,7 +7747,7 @@ mod render_scs {
 
     #[test]
     fn queue_replacement() {
-        let factory = Factory { wide_render_scs: true };
+        let factory = Factory { wide_render_scs: true, ..Factory };
         let vm = mmu::Vm::new();
         let mut base = factory.objects(&vm);
         let arena = Arena {
@@ -7778,6 +7794,7 @@ mod render_scs {
 
         let factory = Factory {
             wide_render_scs: true,
+            ..Factory
         };
         let mut base = Objects::new();
         let pools = PoolSet::new_with_slots(&mut base, &factory, [5, 9]).unwrap();
@@ -7846,6 +7863,180 @@ mod render_scs {
         assert!(!pair.retired(0).unwrap());
         pair.note_retired(0, a.uma_submitted, 1).unwrap();
         assert!(pair.retired(0).unwrap());
+    }
+
+    #[test]
+    fn t6031_base_render_uma_128m_layout_both_slots_and_no_shrink() {
+        let factory = Factory {
+            supports_render_scs: false,
+            wide_render_scs: false,
+            render_seeds: z::T6031_RENDER_SEEDS,
+        };
+        let vm = mmu::Vm::new();
+        let mut o = factory.objects(&vm);
+        let pools = PoolSet::new_with_slots_shrinkable(&mut o, &factory, &vm, [3, 7]).unwrap();
+        assert_eq!(pools.seeds(), z::T6031_RENDER_SEEDS);
+
+        // Verify both base allocators occupy the exact standard render SCS windows and
+        // scs_render_records without colliding with PB_HEAP, CT, or recovery ext slots 2..5.
+        let at = |gva| o.objects.iter().find(|x| x.gva == Some(gva)).unwrap();
+        for (i, (pool_start, hw_slot)) in [(0x70d0000000u64, 3u32), (0x70e0000000u64, 7u32)]
+            .into_iter()
+            .enumerate()
+        {
+            let freelist = pool_start + (128 << 20);
+            let list = c::scs_render_records(i as u64) + c::RENDER_LIST_OFF;
+            let aux = c::scs_render_records(i as u64) + c::RENDER_DESCRIPTOR_OFF;
+            assert_eq!(at(pool_start).size, 128 << 20);
+            assert_eq!(at(freelist).size, 4 << 20);
+            assert_eq!(at(list).size, PAGE as usize);
+            assert_eq!(at(aux).size, PAGE as usize);
+            assert!(freelist + (4 << 20) <= c::CT);
+
+            let unit = pools.unit(i).unwrap();
+            assert_eq!(unit.id(), hw_slot);
+            assert!(!unit.uma_can_shrink());
+            assert!(!unit.uma_is_shrunk());
+            let lease = unit.uma_lease();
+            let d = &lease.descriptor;
+            assert_eq!(d.r64(0x14).unwrap(), freelist);
+            assert_eq!(d.r32(0x1c).unwrap(), rt::SCS_FREELIST_RECORDS);
+            assert_eq!(d.r32(0x24).unwrap(), z::T6031_RENDER_SEEDS);
+            assert_eq!(d.r32(0x2c).unwrap(), z::T6031_RENDER_SEEDS);
+            assert_eq!(d.r64(0x30).unwrap(), list);
+            assert_eq!(d.r32(0x48).unwrap(), 512);
+
+            for row in 0..64 {
+                let addr = pool_start + ((row as u64) << 21);
+                assert_eq!(at(list).r64(row * 64).unwrap(), addr | (1 << 61));
+            }
+            assert_eq!(at(list).r64(64 * 64).unwrap(), 0);
+            assert_eq!(at(freelist).r64(0).unwrap(), pool_start);
+            assert_eq!(
+                at(freelist).r64((z::T6031_RENDER_SEEDS as usize - 1) * 8).unwrap(),
+                freelist - 4096
+            );
+            assert_eq!(
+                at(freelist).r64(z::T6031_RENDER_SEEDS as usize * 8).unwrap(),
+                0
+            );
+        }
+
+        // Verify extensions 2..5 stay untouched in Placement::Base without any VA collision.
+        for k in z::BASE_PB_SLOTS..z::MAX_VM_PB_SLOTS {
+            Allocator::new(&mut o, &factory, k as u64, pools.heap(), Placement::Base).unwrap();
+        }
+        let mut all_spans = objects(&o);
+        all_spans.push(c::CT..c::CT + c::CT_SIZE);
+        assert!(valid(c::CLIENT_APERTURE, &mut all_spans));
+
+        // Exercise both base slots independently through prepare -> publish -> retire.
+        let r0 = pools.prepare(0, 1).unwrap();
+        let r1 = pools.prepare(1, 2).unwrap();
+        assert_eq!([r0.parameter_id, r1.parameter_id], [3, 7]);
+        assert_ne!(r0.uma_mgr, r1.uma_mgr);
+        pools.publish_batch(0, r0.uma_submitted, 1).unwrap();
+        pools.publish_batch(1, r1.uma_submitted, 1).unwrap();
+        pools.note_retired(0, r0.uma_submitted, 1).unwrap();
+        pools.note_retired(1, r1.uma_submitted, 1).unwrap();
+        assert!(pools.retired(0).unwrap() && pools.retired(1).unwrap());
+
+        // Defense-in-depth: ensure_scs must reject any SCS request when !supports_render_scs.
+        let arena = Arena {
+            pools,
+            scs: SetOnce::new(),
+        };
+        let seeds = rt::ScsSeeds {
+            needed: z::T6031_RENDER_SEEDS,
+            pool: z::T6031_RENDER_SEEDS,
+        };
+        assert_eq!(arena.ensure_scs(&factory, &vm, seeds), Err(EINVAL));
+        assert!(arena.scs.as_ref().is_none());
+
+        // Stock 8192-seed GPUs keep shrinkable Placement::Base unchanged.
+        let mut stock_o = Factory.objects(&vm);
+        let stock = PoolSet::new_with_slots_shrinkable(&mut stock_o, &Factory, &vm, [0, 1]).unwrap();
+        assert_eq!(stock.seeds(), z::BASE_RENDER_SEEDS);
+        assert!(stock.unit(0).unwrap().uma_can_shrink());
+        assert!(stock.unit(1).unwrap().uma_can_shrink());
+    }
+
+    #[test]
+    fn t6031_base_render_uma_oom_rollback_and_invalid_caps() {
+        use crate::g16::object::FAIL_FW_ALLOC;
+
+        let vm = mmu::Vm::new();
+        // Invalid capability / seed combinations must fail cleanly with zero objects allocated.
+        for bad in [
+            Factory {
+                supports_render_scs: true,
+                wide_render_scs: false,
+                render_seeds: z::T6031_RENDER_SEEDS,
+            },
+            Factory {
+                supports_render_scs: false,
+                wide_render_scs: true,
+                render_seeds: z::T6031_RENDER_SEEDS,
+            },
+            Factory {
+                supports_render_scs: false,
+                wide_render_scs: false,
+                render_seeds: 0,
+            },
+            Factory {
+                supports_render_scs: false,
+                wide_render_scs: false,
+                render_seeds: 4096,
+            },
+            Factory {
+                supports_render_scs: false,
+                wide_render_scs: false,
+                render_seeds: z::T6031_RENDER_SEEDS + 1,
+            },
+            Factory {
+                supports_render_scs: false,
+                wide_render_scs: false,
+                render_seeds: rt::MAX_SCS_SEEDS + 512,
+            },
+        ] {
+            let mut o = bad.objects(&vm);
+            assert_eq!(
+                PoolSet::new_with_slots_shrinkable(&mut o, &bad, &vm, [0, 1]).err(),
+                Some(EINVAL)
+            );
+            assert!(o.objects.is_empty());
+        }
+
+        // Warm descriptor leases, then fail every allocation step (heap + 4 objects x 2 units):
+        // must fail cleanly with ENOMEM, return leases to the pool, and never fall back to 8192.
+        let t6031 = Factory {
+            supports_render_scs: false,
+            wide_render_scs: false,
+            render_seeds: z::T6031_RENDER_SEEDS,
+        };
+        let mut warm = t6031.objects(&vm);
+        let warmed = PoolSet::new_with_slots_shrinkable(&mut warm, &t6031, &vm, [2, 6]).unwrap();
+        let desc0 = warmed.unit(0).unwrap().uma_lease().descriptor.va;
+        let desc1 = warmed.unit(1).unwrap().uma_lease().descriptor.va;
+        drop(warmed);
+        drop(warm);
+        for n in 1..=9 {
+            let mut partial = t6031.objects(&vm);
+            FAIL_FW_ALLOC.with(|f| f.set(n));
+            assert_eq!(
+                PoolSet::new_with_slots_shrinkable(&mut partial, &t6031, &vm, [2, 6]).err(),
+                Some(ENOMEM)
+            );
+        }
+        // Subsequent allocation succeeds at full 32768 seeds and reuses the returned leases.
+        let mut ok_o = t6031.objects(&vm);
+        let recovered = PoolSet::new_with_slots_shrinkable(&mut ok_o, &t6031, &vm, [2, 6]).unwrap();
+        assert_eq!(recovered.seeds(), z::T6031_RENDER_SEEDS);
+        let got = [
+            recovered.unit(0).unwrap().uma_lease().descriptor.va,
+            recovered.unit(1).unwrap().uma_lease().descriptor.va,
+        ];
+        assert!(got.contains(&desc0) && got.contains(&desc1));
     }
 }
 '''

@@ -219,6 +219,20 @@ ssize_t dcp_indicator_sysfs_show(struct apple_dcp *dcp, char *buf)
 			  dcp_ind_visible_style_name(vis.style));
 }
 
+static void dcp_indicator_notify_ready(struct capture_privacy_provider *cp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_indicator_notify_ready, cp);
+
+	capture_privacy_output_ready(cp);
+}
+
+static void dcp_indicator_notify_lost(struct capture_privacy_provider *cp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_indicator_notify_lost, cp);
+
+	capture_privacy_output_lost(cp);
+}
+
 /*
  * From the DCP's component unbind, while the DCP and the drm_device are both
  * alive. The provider goes first, so the core asks nothing of a display that
@@ -230,13 +244,16 @@ void dcp_indicator_release(struct apple_dcp *dcp)
 	struct dcp_camera_indicator *ci = &dcp->camera_ind;
 	struct capture_privacy_theme *old_theme;
 	unsigned long flags;
+	bool unregister;
 
-	if (ci->cp_registered) {
-		capture_privacy_provider_unregister(&ci->cp);
-		ci->cp_registered = false;
-	}
 	spin_lock_irqsave(&ci->lock, flags);
-	ci->bound = false;
+	unregister = ci->cp_registered;
+	ci->cp_registered = false;
+	spin_unlock_irqrestore(&ci->lock, flags);
+	if (unregister)
+		capture_privacy_provider_unregister(&ci->cp);
+	spin_lock_irqsave(&ci->lock, flags);
+	WRITE_ONCE(ci->bound, false);
 	ci->lit = false;
 	ci->want = (struct dcp_ind_presentation){};
 	old_theme = ci->want_theme;
@@ -754,17 +771,21 @@ struct dcp_indicator_frame *dcp_indicator_swap_frame(struct apple_dcp *dcp,
 void dcp_indicator_uncovered(struct apple_dcp *dcp)
 {
 	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	unsigned long flags;
 
 	KUNIT_STATIC_STUB_REDIRECT(dcp_indicator_uncovered, dcp);
 
+	spin_lock_irqsave(&ci->lock, flags);
 	if (ci->cp_registered)
 		capture_privacy_uncovered(&ci->cp);
+	spin_unlock_irqrestore(&ci->lock, flags);
 }
 
 /* A completed present that carried @frame (or no image): tell the core. */
 static void dcp_indicator_presented(struct apple_dcp *dcp, struct dcp_indicator_frame *frame)
 {
 	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	unsigned long flags;
 	u64 gen;
 
 	if (!frame)
@@ -773,8 +794,10 @@ static void dcp_indicator_presented(struct apple_dcp *dcp, struct dcp_indicator_
 	if (!gen)
 		return;
 	trace_dcp_capture_indicator(dcp, gen, frame->shown.mask, true);
+	spin_lock_irqsave(&ci->lock, flags);
 	if (ci->cp_registered)
 		capture_privacy_presented(&ci->cp, gen);
+	spin_unlock_irqrestore(&ci->lock, flags);
 }
 
 /*
@@ -998,6 +1021,12 @@ static int dcp_cp_show(struct capture_privacy_provider *p, u32 kinds, u64 gen,
 
 	new_theme = kinds ? capture_privacy_theme_get(look->theme) : NULL;
 	spin_lock_irqsave(&ci->lock, flags);
+	bound = ci->bound;
+	if (!bound) {
+		spin_unlock_irqrestore(&ci->lock, flags);
+		capture_privacy_theme_put(new_theme);
+		return kinds ? -ENODEV : 0;
+	}
 	ci->style = style;
 	old_theme = ci->want_theme;
 	ci->want_theme = new_theme;
@@ -1010,14 +1039,13 @@ static int dcp_cp_show(struct capture_privacy_provider *p, u32 kinds, u64 gen,
 		.dy_pt = look->dy_pt,
 	};
 	lit = ci->lit;
-	bound = ci->bound;
-	if (bound && lit)
+	if (lit)
 		schedule_work(&ci->kick);
 	spin_unlock_irqrestore(&ci->lock, flags);
 	capture_privacy_theme_put(old_theme);
 	if (!kinds)
 		return 0;
-	return ci->has_surf && bound && lit ? 0 : -ENODEV;
+	return ci->has_surf && lit ? 0 : -ENODEV;
 }
 
 static bool dcp_cp_active_geometry(struct apple_dcp *dcp,
@@ -1226,7 +1254,7 @@ void dcp_indicator_bind(struct apple_dcp *dcp)
 	unsigned long flags;
 	int ret;
 
-	if (!ci->described || ci->cp_registered)
+	if (!ci->described)
 		return;
 	/* Every allocation of a DCP must call dcp_indicator_init(). */
 	if (WARN(!ci->kick.func, "%s: capture indicator not initialised\n", dev_name(dcp->dev)))
@@ -1235,7 +1263,11 @@ void dcp_indicator_bind(struct apple_dcp *dcp)
 	if (WARN(!dcp->crtc, "%s: capture indicator bound before its CRTC\n", dev_name(dcp->dev)))
 		return;
 	spin_lock_irqsave(&ci->lock, flags);
-	ci->bound = true;
+	if (ci->cp_registered || ci->bound) {
+		spin_unlock_irqrestore(&ci->lock, flags);
+		return;
+	}
+	WRITE_ONCE(ci->bound, true);
 	spin_unlock_irqrestore(&ci->lock, flags);
 	ci->cp.panel = of_fwnode_handle(dcp->dev->of_node);
 	ci->cp.ops = &dcp_cp_ops;
@@ -1245,10 +1277,17 @@ void dcp_indicator_bind(struct apple_dcp *dcp)
 		ci->cp.caps = ci->has_surf ? CAPTURE_PRIVACY_CAP_CONFIRM : 0;
 	ret = capture_privacy_provider_register(&ci->cp);
 	if (ret) {
+		spin_lock_irqsave(&ci->lock, flags);
+		WRITE_ONCE(ci->bound, false);
+		spin_unlock_irqrestore(&ci->lock, flags);
 		dev_warn(dcp->dev, "capture privacy provider not registered: %d\n", ret);
 		return;
 	}
+	spin_lock_irqsave(&ci->lock, flags);
 	ci->cp_registered = true;
+	if (ci->lit)
+		dcp_indicator_notify_ready(&ci->cp);
+	spin_unlock_irqrestore(&ci->lock, flags);
 }
 
 /* CRTC enable/disable: every relight re-arms the running captures in the core. */
@@ -1262,15 +1301,15 @@ void dcp_indicator_crtc_lit(struct apple_dcp *dcp, bool lit)
 	ci = &dcp->camera_ind;
 	spin_lock_irqsave(&ci->lock, flags);
 	ci->lit = lit;
-	spin_unlock_irqrestore(&ci->lock, flags);
-	if (!ci->cp_registered)
-		return;
-	if (lit) {
-		capture_privacy_output_ready(&ci->cp);
-	} else {
-		dcp_indicator_publish(dcp, NULL);
-		capture_privacy_output_lost(&ci->cp);
+	if (ci->cp_registered) {
+		if (lit)
+			dcp_indicator_notify_ready(&ci->cp);
+		else
+			dcp_indicator_notify_lost(&ci->cp);
 	}
+	spin_unlock_irqrestore(&ci->lock, flags);
+	if (!lit)
+		dcp_indicator_publish(dcp, NULL);
 }
 
 #if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
@@ -1729,11 +1768,214 @@ static void dcp_indicator_v3_retry_colour_check_test(struct kunit *test)
 	capture_privacy_theme_put(theme);
 }
 
+struct dcp_ind_bind_test_ctx {
+	unsigned int ready_calls;
+	unsigned int lost_calls;
+};
+
+static void dcp_ind_test_clear_of_node(void *data)
+{
+	struct device *dev = data;
+
+	dev->of_node = NULL;
+}
+
+static int dcp_ind_test_dummy_show(struct capture_privacy_provider *p, u32 kinds, u64 gen,
+				   const struct capture_privacy_look *look)
+{
+	return 0;
+}
+
+static const struct capture_privacy_provider_ops dcp_ind_test_dummy_ops = {
+	.show = dcp_ind_test_dummy_show,
+};
+
+static void dcp_ind_test_notify_ready_stub(struct capture_privacy_provider *cp)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dcp_ind_bind_test_ctx *ctx = test->priv;
+	struct dcp_camera_indicator *ci = container_of(cp, struct dcp_camera_indicator, cp);
+
+	lockdep_assert_held(&ci->lock);
+	ctx->ready_calls++;
+	capture_privacy_output_ready(cp);
+}
+
+static void dcp_ind_test_notify_lost_stub(struct capture_privacy_provider *cp)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dcp_ind_bind_test_ctx *ctx = test->priv;
+	struct dcp_camera_indicator *ci = container_of(cp, struct dcp_camera_indicator, cp);
+
+	lockdep_assert_held(&ci->lock);
+	ctx->lost_calls++;
+	capture_privacy_output_lost(cp);
+}
+
+static void dcp_indicator_bind_failure_rolls_back_bound_test(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+	struct dcp_camera_indicator *ci;
+	struct apple_crtc *crtc;
+	struct device_node *np;
+	struct capture_privacy_provider blocker = {
+		.ops = &dcp_ind_test_dummy_ops,
+		.caps = CAPTURE_PRIVACY_CAP_CONFIRM,
+	};
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	crtc = kunit_kzalloc(test, sizeof(*crtc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, crtc);
+	np = kunit_kzalloc(test, sizeof(*np), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	of_node_init(np);
+	np->full_name = "dcp-ind-bind-fail-test";
+
+	dcp->dev = kunit_device_register(test, "dcp-ind-bind-fail");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(dcp->dev));
+	dcp->crtc = crtc;
+	dcp_indicator_init(dcp);
+	ci = &dcp->camera_ind;
+	INIT_WORK(&ci->notify, dcp_ind_test_notify_work);
+	INIT_WORK(&ci->kick, dcp_ind_test_kick_work);
+	ci->described = true;
+	ci->has_surf = true;
+
+	/* Missing of_node causes register() to fail (-EINVAL): bound must roll back. */
+	dcp_indicator_bind(dcp);
+	KUNIT_EXPECT_FALSE(test, ci->bound);
+	KUNIT_EXPECT_FALSE(test, ci->cp_registered);
+
+	/* Competing provider on the same fwnode causes -EBUSY: bound must roll back. */
+	dcp->dev->of_node = np;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dcp_ind_test_clear_of_node,
+							dcp->dev), 0);
+	blocker.panel = of_fwnode_handle(np);
+	KUNIT_ASSERT_EQ(test, capture_privacy_provider_register(&blocker), 0);
+
+	dcp_indicator_bind(dcp);
+	KUNIT_EXPECT_FALSE(test, ci->bound);
+	KUNIT_EXPECT_FALSE(test, ci->cp_registered);
+
+	/* Once the competing provider detaches, a retry binds cleanly. */
+	capture_privacy_provider_unregister(&blocker);
+	dcp_indicator_bind(dcp);
+	KUNIT_EXPECT_TRUE(test, ci->bound);
+	KUNIT_EXPECT_TRUE(test, ci->cp_registered);
+	KUNIT_EXPECT_NOT_NULL(test, ci->cp.priv);
+
+	dcp_indicator_release(dcp);
+	KUNIT_EXPECT_FALSE(test, ci->bound);
+	KUNIT_EXPECT_FALSE(test, ci->cp_registered);
+	KUNIT_EXPECT_NULL(test, ci->cp.priv);
+}
+
+static void dcp_indicator_bind_replays_lit_and_serializes_events_test(struct kunit *test)
+{
+	struct dcp_ind_bind_test_ctx ctx = {};
+	struct apple_dcp *dcp;
+	struct dcp_camera_indicator *ci;
+	struct apple_crtc *crtc;
+	struct device_node *np;
+	struct dcp_indicator_frame *frame;
+	struct capture_privacy_theme *theme;
+	struct capture_privacy_look look = {
+		.style = CAPTURE_PRIVACY_STYLE_AUTO,
+	};
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, dcp_indicator_notify_ready,
+				   dcp_ind_test_notify_ready_stub);
+	kunit_activate_static_stub(test, dcp_indicator_notify_lost,
+				   dcp_ind_test_notify_lost_stub);
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	crtc = kunit_kzalloc(test, sizeof(*crtc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, crtc);
+	np = kunit_kzalloc(test, sizeof(*np), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	of_node_init(np);
+	np->full_name = "dcp-ind-bind-lit-test";
+	frame = kunit_kzalloc(test, sizeof(*frame), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	frame->fb.funcs = &dcp_indicator_fb_funcs;
+	frame->shown.mask = DCP_IND_MASK_CAMERA;
+	frame->shown.gen = 1;
+
+	dcp->dev = kunit_device_register(test, "dcp-ind-bind-lit");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(dcp->dev));
+	dcp->dev->of_node = np;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dcp_ind_test_clear_of_node,
+							dcp->dev), 0);
+	dcp->crtc = crtc;
+	dcp_indicator_init(dcp);
+	ci = &dcp->camera_ind;
+	INIT_WORK(&ci->notify, dcp_ind_test_notify_work);
+	INIT_WORK(&ci->kick, dcp_ind_test_kick_work);
+	ci->described = true;
+	ci->has_surf = true;
+
+	/* CRTC lights before bind: bind must replay output_ready under ci->lock. */
+	dcp_indicator_crtc_lit(dcp, true);
+	KUNIT_EXPECT_TRUE(test, ci->lit);
+	KUNIT_EXPECT_EQ(test, ctx.ready_calls, 0U);
+
+	dcp_indicator_bind(dcp);
+	KUNIT_EXPECT_TRUE(test, ci->bound);
+	KUNIT_EXPECT_TRUE(test, ci->cp_registered);
+	KUNIT_EXPECT_EQ(test, ctx.ready_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.lost_calls, 0U);
+
+	/* Exercise live provider callbacks and core notifications under PROVE_LOCKING. */
+	theme = kzalloc_obj(*theme);
+	KUNIT_ASSERT_NOT_NULL(test, theme);
+	kref_init(&theme->ref);
+	theme->seq = 9;
+	look.theme = theme;
+	KUNIT_EXPECT_EQ(test, dcp_cp_show(&ci->cp, DCP_IND_MASK_CAMERA, 1, &look), 0);
+	KUNIT_EXPECT_EQ(test, kref_read(&theme->ref), 2U);
+	dcp_indicator_swap_done(dcp, &frame->fb);
+	dcp_indicator_uncovered(dcp);
+
+	dcp_indicator_crtc_lit(dcp, false);
+	KUNIT_EXPECT_EQ(test, ctx.lost_calls, 1U);
+	dcp_indicator_crtc_lit(dcp, true);
+	KUNIT_EXPECT_EQ(test, ctx.ready_calls, 2U);
+
+	/* Release clears cp_registered before unregister and drops retained theme ref. */
+	dcp_indicator_release(dcp);
+	KUNIT_EXPECT_FALSE(test, ci->bound);
+	KUNIT_EXPECT_FALSE(test, ci->cp_registered);
+	KUNIT_EXPECT_FALSE(test, ci->lit);
+	KUNIT_EXPECT_EQ(test, kref_read(&theme->ref), 1U);
+
+	/* Late show after release must not retain theme ref; late lit/dark must stay quiet. */
+	KUNIT_EXPECT_EQ(test, dcp_cp_show(&ci->cp, DCP_IND_MASK_CAMERA, 2, &look), -ENODEV);
+	KUNIT_EXPECT_EQ(test, kref_read(&theme->ref), 1U);
+	dcp_indicator_crtc_lit(dcp, true);
+	dcp_indicator_crtc_lit(dcp, false);
+	KUNIT_EXPECT_EQ(test, ctx.ready_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.lost_calls, 1U);
+
+	/* Re-binding while CRTC is dark must not replay output_ready. */
+	dcp_indicator_bind(dcp);
+	KUNIT_EXPECT_TRUE(test, ci->bound);
+	KUNIT_EXPECT_TRUE(test, ci->cp_registered);
+	KUNIT_EXPECT_EQ(test, ctx.ready_calls, 2U);
+
+	dcp_indicator_release(dcp);
+	capture_privacy_theme_put(theme);
+}
+
 static struct kunit_case dcp_indicator_release_test_cases[] = {
 	KUNIT_CASE(dcp_indicator_release_blocks_late_work_test),
 	KUNIT_CASE(dcp_indicator_v3_validate_and_release_test),
 	KUNIT_CASE(dcp_indicator_v3_fallback_colour_check_test),
 	KUNIT_CASE(dcp_indicator_v3_retry_colour_check_test),
+	KUNIT_CASE(dcp_indicator_bind_failure_rolls_back_bound_test),
+	KUNIT_CASE(dcp_indicator_bind_replays_lit_and_serializes_events_test),
 	{}
 };
 
