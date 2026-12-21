@@ -29,6 +29,7 @@
 #include <drm/drm_modeset_helper.h>
 #include <drm/drm_modeset_lock.h>
 #include <drm/drm_plane.h>
+#include <drm/drm_print.h>
 
 #include <kunit/visibility.h>
 #include <linux/align.h>
@@ -493,6 +494,104 @@ static int apple_plane_check_scaled(struct apple_dcp *target,
 	return 0;
 }
 
+/*
+ * Whether DCP may blend a cursor over a primary that scans out @format.
+ *
+ * Firmware 27 blends the fourth byte of an 8-bit XRGB or XBGR primary as
+ * alpha once a second surface is up, and AGX stores B8G8R8X8 with X = R
+ * (dcp_set_xrgb_alpha()): with the cursor shown, low-red pixels of the
+ * desktop turn black (linux#7089, T8132 on firmware 27.2; a single-surface
+ * swap is not affected). A DCP that sends the verified opaque-X property
+ * (@opaque_x, iomfb_v27_opaque_x_offers_xrgb()) takes X as opaque, and a
+ * primary with real alpha, or 10-bit XRGB, blends as it should; otherwise
+ * refuse the cursor there so the compositor draws it itself.
+ */
+VISIBLE_IF_KUNIT bool apple_cursor_primary_format_ok(u32 format, bool opaque_x)
+{
+	if (opaque_x)
+		return true;
+	return format != DRM_FORMAT_XRGB8888 && format != DRM_FORMAT_XBGR8888;
+}
+
+/*
+ * @plane's state in @commit, or its current state, with its lock held: a
+ * check that only reads another plane's state does not add that plane to
+ * the commit, so a cursor move does not swap the primary again.
+ */
+static struct drm_plane_state *apple_plane_state_peek(struct drm_atomic_commit *commit,
+						      struct drm_plane *plane)
+{
+	struct drm_plane_state *state = drm_atomic_get_new_plane_state(commit, plane);
+	int ret;
+
+	if (state)
+		return state;
+	ret = drm_modeset_lock(&plane->mutex, commit->acquire_ctx);
+	if (ret)
+		return ERR_PTR(ret);
+	return plane->state;
+}
+
+/* The cursor plane that can show on @crtc, if it has one. */
+static struct drm_plane *apple_crtc_cursor_plane(struct drm_crtc *crtc)
+{
+	struct drm_plane *plane;
+
+	drm_for_each_plane(plane, crtc->dev)
+		if (plane->type == DRM_PLANE_TYPE_CURSOR &&
+		    (plane->possible_crtcs & drm_crtc_mask(crtc)))
+			return plane;
+	return NULL;
+}
+
+/*
+ * A cursor shown on @crtc in @commit, over a primary whose X byte the
+ * firmware would blend as alpha (apple_cursor_primary_format_ok()).
+ */
+static int apple_cursor_check_primary(struct drm_atomic_commit *commit,
+				      struct drm_crtc *crtc,
+				      struct drm_plane_state *cursor,
+				      struct drm_plane_state *primary)
+{
+	struct platform_device *pdev = to_apple_crtc(crtc)->dcp;
+	struct apple_dcp *dcp = pdev ? platform_get_drvdata(pdev) : NULL;
+
+	if (!dcp || !cursor || cursor->crtc != crtc || !cursor->fb ||
+	    !cursor->visible || !primary || primary->crtc != crtc || !primary->fb)
+		return 0;
+	if (apple_cursor_primary_format_ok(primary->fb->format->format,
+					   iomfb_v27_opaque_x_offers_xrgb(dcp)))
+		return 0;
+	drm_dbg_atomic(commit->dev,
+		       "[CRTC:%d] no cursor over a %p4cc primary: X blends as alpha\n",
+		       crtc->base.id, &primary->fb->format->format);
+	return -EINVAL;
+}
+
+/*
+ * A primary switched to XRGB under a cursor still shown, which a commit
+ * without the cursor in it does: refused as the cursor's check would.
+ */
+static int apple_primary_check_cursor(struct drm_atomic_commit *commit,
+				      struct drm_plane *plane,
+				      struct drm_plane_state *state,
+				      struct apple_dcp *target)
+{
+	struct drm_plane_state *cs;
+	struct drm_plane *cursor;
+
+	if (plane->type != DRM_PLANE_TYPE_PRIMARY || !target ||
+	    !target->cursor_has_surf)
+		return 0;
+	cursor = apple_crtc_cursor_plane(state->crtc);
+	if (!cursor || drm_atomic_get_new_plane_state(commit, cursor))
+		return 0;
+	cs = apple_plane_state_peek(commit, cursor);
+	if (IS_ERR(cs))
+		return PTR_ERR(cs);
+	return apple_cursor_check_primary(commit, state->crtc, cs, state);
+}
+
 static int apple_plane_atomic_check(struct drm_plane *plane,
 				    struct drm_atomic_commit *commit)
 {
@@ -567,6 +666,10 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 
 	if (!new_plane_state->visible)
 		return 0;
+
+	ret = apple_primary_check_cursor(commit, plane, new_plane_state, target);
+	if (ret)
+		return ret;
 
 	if (scaled)
 		return apple_plane_check_scaled(target, new_plane_state,
@@ -2234,6 +2337,16 @@ static int apple_cursor_atomic_check(struct drm_plane *plane,
 
 	if (!state->visible)
 		return 0;
+	if (state->crtc->primary) {
+		struct drm_plane_state *ps = apple_plane_state_peek(commit,
+								    state->crtc->primary);
+
+		if (IS_ERR(ps))
+			return PTR_ERR(ps);
+		ret = apple_cursor_check_primary(commit, state->crtc, state, ps);
+		if (ret)
+			return ret;
+	}
 	/* Nothing on screen that DCP can take: too small an output. */
 	mode = &crtc_state->mode;
 	if (!apple_cursor_rects(state, mode, 0, false, &fits, &src, &dst)) {
