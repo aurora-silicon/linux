@@ -29,6 +29,8 @@ on:
       - 'drivers/cpufreq/apple-soc-cpufreq*'
       - 'drivers/edac/apple_soc_edac*'
       - 'drivers/gpio/gpio-macsmc*'
+      - 'drivers/hwmon/apple-aon-ptd*'
+      - 'drivers/hwmon/macsmc-hwmon*'
       - 'drivers/nfc/apple-stockholm*'
       - 'drivers/perf/apple_m1_cpu_pmu*'
       - 'drivers/phy/apple/**'
@@ -47,7 +49,21 @@ on:
       - 'drivers/power/**'
       - 'drivers/soc/apple/**'
       - 'drivers/thunderbolt/**'
+      - 'drivers/usb/typec/tipd/**'
       - 'fs/splice.c'
+      - 'arch/arm64/kernel/cpuinfo*'
+      - 'arch/arm64/kernel/process.c'
+      - 'arch/arm64/kernel/tpidrro*'
+      - 'drivers/bus/simple-pm-bus.c'
+      - 'drivers/md/dm-inlinecrypt*'
+      - 'drivers/mmc/host/sdhci-uhs2*'
+      - 'drivers/pci/pci-sysfs*'
+      - 'drivers/thermal/**'
+      - 'drivers/usb/core/**'
+      - 'drivers/usb/host/xhci*'
+      - 'drivers/usb/typec/*mux*'
+      - 'kernel/kexec*'
+      - 'kernel/power/**'
       - 'include/**'
       - 'kernel/sys.c'
       - 'mm/**'
@@ -65,6 +81,7 @@ on:
       - 'tools/testing/kunit/**'
       - 'scripts/ci/apple-kunit.py'
       - 'scripts/ci/apple-apt-update.sh'
+      - 'scripts/ci/check-rust-frame-size.py'
       - '.github/workflows/apple-build-kunit.yml'
   # Same paths as pull_request, so an unrelated merge does not start the jobs.
   push:
@@ -85,6 +102,8 @@ on:
       - 'drivers/cpufreq/apple-soc-cpufreq*'
       - 'drivers/edac/apple_soc_edac*'
       - 'drivers/gpio/gpio-macsmc*'
+      - 'drivers/hwmon/apple-aon-ptd*'
+      - 'drivers/hwmon/macsmc-hwmon*'
       - 'drivers/nfc/apple-stockholm*'
       - 'drivers/perf/apple_m1_cpu_pmu*'
       - 'drivers/phy/apple/**'
@@ -103,7 +122,21 @@ on:
       - 'drivers/power/**'
       - 'drivers/soc/apple/**'
       - 'drivers/thunderbolt/**'
+      - 'drivers/usb/typec/tipd/**'
       - 'fs/splice.c'
+      - 'arch/arm64/kernel/cpuinfo*'
+      - 'arch/arm64/kernel/process.c'
+      - 'arch/arm64/kernel/tpidrro*'
+      - 'drivers/bus/simple-pm-bus.c'
+      - 'drivers/md/dm-inlinecrypt*'
+      - 'drivers/mmc/host/sdhci-uhs2*'
+      - 'drivers/pci/pci-sysfs*'
+      - 'drivers/thermal/**'
+      - 'drivers/usb/core/**'
+      - 'drivers/usb/host/xhci*'
+      - 'drivers/usb/typec/*mux*'
+      - 'kernel/kexec*'
+      - 'kernel/power/**'
       - 'include/**'
       - 'kernel/sys.c'
       - 'mm/**'
@@ -121,6 +154,7 @@ on:
       - 'tools/testing/kunit/**'
       - 'scripts/ci/apple-kunit.py'
       - 'scripts/ci/apple-apt-update.sh'
+      - 'scripts/ci/check-rust-frame-size.py'
       - '.github/workflows/apple-build-kunit.yml'
   workflow_dispatch:
     inputs:
@@ -180,7 +214,8 @@ jobs:
                      APPLE_SEP=m APPLE_SIO=m MT7932_FULLMAC=m SND_SOC_APPLE_MACAUDIO=m \
                      APPLE_PMGR_PWRSTATE=y KSM=y MM_SUBPAGE=y APPLE_CENTAURI_T6050_WIFI=y \
                      HID_APPLE=m HID_MAGICMOUSE=m HID_APPLE_MTP_HAPTIC=m HID_APPLE_MTP_KIWI=m \
-                     HID_DOCKCHANNEL=m TOUCHSCREEN_APPLE_Z2=m INPUT_MACSMC_INPUT=m; do
+                     HID_DOCKCHANNEL=m TOUCHSCREEN_APPLE_Z2=m INPUT_MACSMC_INPUT=m \
+                     SENSORS_MACSMC_HWMON=m SENSORS_APPLE_AON_PTD=m TYPEC_TPS6598X=m; do
             grep -qx "CONFIG_$opt" .config || { echo "::error::CONFIG_$opt is not set"; exit 1; }
           done
       - name: Compile the Apple drivers
@@ -195,6 +230,7 @@ jobs:
             drivers/hid/dockchannel-hid/ \
             drivers/hid/hid-apple.o drivers/hid/hid-apple-mtp-haptic.o \
             drivers/hid/hid-apple-mtp-kiwi.o drivers/hid/hid-magicmouse.o \
+            drivers/hwmon/macsmc-hwmon.o drivers/hwmon/apple-aon-ptd-hwmon.o \
             drivers/input/misc/macsmc-input.o drivers/input/touchscreen/apple_z2.o \
             drivers/iommu/ \
             drivers/media/platform/apple/ \
@@ -208,8 +244,14 @@ jobs:
             drivers/power/ \
             drivers/soc/apple/ \
             drivers/thunderbolt/ \
+            drivers/usb/typec/tipd/ \
             sound/soc/apple/ \
             fs/splice.o kernel/sys.o mm/ksm.o mm/madvise.o mm/vma_exec.o
+      - name: Compile drm/aurora and check Rust stack frames
+        run: |
+          grep -qx "CONFIG_DRM_AURORA=m" .config || { echo "::error::CONFIG_DRM_AURORA=m is not set"; exit 1; }
+          make -j"$(nproc)" LLVM=1 ARCH=arm64 drivers/gpu/drm/aurora/drm_aurora.o
+          python3 -I scripts/ci/check-rust-frame-size.py --max-bytes 2048 drivers/gpu/drm/aurora/drm_aurora.o
 
   plan:
     # The merge train looks for this name: keep it.

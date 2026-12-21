@@ -7,6 +7,11 @@ __rust_helper bool rust_helper_pm_suspend_via_firmware(void)
 	return pm_suspend_via_firmware();
 }
 
+__rust_helper bool rust_helper_pm_suspend_in_progress(void)
+{
+	return pm_suspend_in_progress();
+}
+
 __rust_helper bool rust_helper_pm_resume_via_firmware(void)
 {
 	return pm_resume_via_firmware();

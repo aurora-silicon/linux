@@ -49,6 +49,7 @@ use core::{
 };
 
 use crate::aop_mic as mic;
+use crate::aop_spkr::{dmaengine_hw, PCM_PERIOD_BYTES_MIN};
 use kernel::{
     bindings,
     c_str,
@@ -1682,31 +1683,6 @@ unsafe extern "C" fn pcm_free_private(pcm: *mut bindings::snd_pcm) {
     }
 }
 
-/// The dmaengine PCMs' common description: mmap-able, interleaved, a 1 MiB
-/// buffer in periods from 256 bytes to the ADMAC's segment size.  Rates,
-/// channels and formats are left to the caller (or, for a DPCM front-end,
-/// to the DAI streams: ASoC fills in what is still zero here).
-fn dmaengine_hw() -> bindings::snd_pcm_hardware {
-    bindings::snd_pcm_hardware {
-        info: bindings::SNDRV_PCM_INFO_MMAP
-            | bindings::SNDRV_PCM_INFO_MMAP_VALID
-            | bindings::SNDRV_PCM_INFO_INTERLEAVED,
-        formats: 0,
-        subformats: 0,
-        rates: 0,
-        rate_min: 0,
-        rate_max: 0,
-        channels_min: 0,
-        channels_max: 0,
-        buffer_bytes_max: PCM_BUFFER_MAX,
-        period_bytes_min: PCM_PERIOD_BYTES_MIN,
-        period_bytes_max: PCM_PERIOD_BYTES_MAX,
-        periods_min: 2,
-        periods_max: (PCM_BUFFER_MAX / PCM_PERIOD_BYTES_MIN) as u32,
-        fifo_size: 16,
-    }
-}
-
 /// Set up a dmaengine-backed substream on `chan`: a managed buffer on the
 /// DMA device (once per substream), `hw` refined by the channel's
 /// capabilities and its formats narrowed to `formats`, then the dmaengine
@@ -1762,11 +1738,6 @@ fn pcm_open_dmaengine(
     }
 }
 
-/// Buffer limits of the dmaengine PCMs.  A period is bounded by the ADMAC's
-/// segment size (the channel's capabilities refine it further).
-const PCM_BUFFER_MAX: usize = 1024 * 1024;
-const PCM_PERIOD_BYTES_MIN: usize = 256;
-const PCM_PERIOD_BYTES_MAX: usize = 0x10000;
 /// A copy-time gain change must not sit behind a long queue of converted
 /// speaker samples: at 48 kHz stereo S32 this bounds the queued audio to
 /// 16384 frames (341 ms), while still allowing the largest PipeWire quantum.
@@ -2937,7 +2908,7 @@ impl SndSocT8140AopDriver {
         // SAFETY: the descriptor, the DAI table and the controls are heap
         // allocations owned by `this.asoc`, which outlives the component.
         let ret = unsafe {
-            bindings::snd_soc_register_component_d(
+            bindings::snd_soc_register_component(
                 data.dev.as_raw(),
                 &this.asoc.component,
                 this.asoc.dais.get().cast(),
@@ -3211,6 +3182,31 @@ impl SndSocT8140AopDriver {
 #[kunit_tests(snd_soc_t8140_aop_audio_speaker)]
 mod tests {
     use super::*;
+
+    /// The dmaengine PCMs advertise mmap-able interleaved access, a 1 MiB buffer and
+    /// 256-byte to 64 KiB periods; rates, channels and formats stay zero for the caller.
+    #[test]
+    fn the_dmaengine_pcm_limits_are_unchanged() {
+        let hw = dmaengine_hw();
+        assert_eq!(
+            hw.info,
+            bindings::SNDRV_PCM_INFO_MMAP
+                | bindings::SNDRV_PCM_INFO_MMAP_VALID
+                | bindings::SNDRV_PCM_INFO_INTERLEAVED
+        );
+        assert_eq!(hw.formats, 0);
+        assert_eq!(hw.subformats, 0);
+        assert_eq!(hw.rates, 0);
+        assert_eq!((hw.rate_min, hw.rate_max), (0, 0));
+        assert_eq!((hw.channels_min, hw.channels_max), (0, 0));
+        assert_eq!(hw.buffer_bytes_max, 1024 * 1024);
+        assert_eq!(hw.period_bytes_min, 256);
+        assert_eq!(hw.period_bytes_max, 0x10000);
+        assert_eq!(hw.periods_min, 2);
+        assert_eq!(hw.periods_max, 4096);
+        assert_eq!(hw.fifo_size, 16);
+        assert_eq!(PCM_PERIOD_BYTES_MIN, 256);
+    }
 
     /// macaudio's safe level for the J700 while nothing owns the speakers:
     /// MAX98360A_DB(safe_vol = -20).

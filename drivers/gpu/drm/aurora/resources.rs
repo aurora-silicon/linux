@@ -599,6 +599,19 @@ impl RenderDemand {
             | (u64::from(multisample) << 32))
     }
 
+    /// Both stages start with the same topology and an empty program. Each
+    /// merge validates and rounds one program before taking component-wise
+    /// maxima, so the pool can take those maxima once across the two stages.
+    /// Pressure is only used for the individual stage controls.
+    fn render_requirements(mut self, fragment: &Self) -> Result<Requirements> {
+        self.minimum_pages = self.minimum_pages.max(fragment.minimum_pages);
+        self.ideal_pages = self.ideal_pages.max(fragment.ideal_pages);
+        for (out, value) in self.counts.iter_mut().zip(fragment.counts) {
+            *out = (*out).max(value);
+        }
+        self.requirements()
+    }
+
     fn requirements(&self) -> Result<Requirements> {
         if !self.included {
             return Err(EINVAL);
@@ -779,6 +792,28 @@ impl PoolGeometry {
         })
     }
 
+    /// HAL400 (G18G) UMA block-pool geometry: 1 MiB blocks behind a 1 MiB-aligned
+    /// sparse directory and 16 KiB block-list table span.
+    pub(crate) fn g18(blocks: usize, uscs: u32, dir_lanes: u32) -> Result<Self> {
+        let plan = crate::hal400::UmaPlan::for_topology(uscs, dir_lanes)?;
+        let block_bytes = crate::hal400::UMA_BLOCK_BYTES;
+        if blocks == 0 || blocks > plan.block_count as usize {
+            return Err(EINVAL);
+        }
+        let pages = blocks
+            .checked_mul(block_bytes / 0x1000)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(EINVAL)?;
+        Ok(Self {
+            blocks,
+            block_bytes,
+            directory_entries: plan.block_count,
+            pages,
+            directory_bytes: plan.block_list_off,
+            freelist_bytes: plan.table_bytes.checked_sub(plan.block_list_off).ok_or(EINVAL)?,
+        })
+    }
+
     /// Bytes of one backing holding the directory, the block list and every block.
     pub(crate) fn backing_bytes(&self) -> Result<usize> {
         self.blocks
@@ -797,10 +832,12 @@ pub(crate) struct ComputePlan {
     pub(crate) geometry: PoolGeometry,
     pub(crate) resource_flags: u64,
     pub(crate) pressure: u32,
+    pub(crate) g18: crate::hal400::ComputePlanFields,
 }
 
 impl ComputePlan {
-    /// Second resource-control write of the dispatch (`0x0d4a1`).
+    /// Second resource-control write of the dispatch (`0x0d4a1`), or HAL400
+    /// launch register word (`0xa5e1`).
     pub(crate) fn resource_control(&self) -> u64 {
         self.resource_flags
     }
@@ -808,6 +845,17 @@ impl ComputePlan {
     /// First resource-policy write of the dispatch (`0x0a599`).
     pub(crate) fn resource_policy(&self) -> u64 {
         (u64::from(self.pressure) << 32) | RESOURCE_POLICY_LOW
+    }
+
+    /// HAL400 compute pool high-water-mark contribution of this dispatch.
+    #[inline]
+    pub(crate) const fn g18_hwm(&self) -> crate::hal400::ComputePoolHwm {
+        crate::hal400::ComputePoolHwm {
+            blocks: self.geometry.blocks,
+            chunk_demand: self.g18.chunk_demand,
+            sma_units: self.g18.sma_units,
+            header: self.g18.register_pair[1],
+        }
     }
 }
 
@@ -817,9 +865,7 @@ pub(crate) struct M5Policy {
     board: &'static M5Board,
     demand: RenderDemand,
     budgets: [Budget; 2],
-    /// A render's demand before its programs: one empty vertex and fragment program, as a
-    /// whole and per stage (stock `render_demand`, `render_stages`).
-    render_demand: RenderDemand,
+    /// Initial demand of the empty vertex and fragment programs.
     render_stages: [RenderDemand; 2],
     render_budgets: [Budget; 2],
 }
@@ -840,9 +886,6 @@ impl M5Policy {
         let mut render_stages = [demand; 2];
         render_stages[0].include_vertex(FragmentStorage::default())?;
         render_stages[1].include_fragment(empty, no_tile)?;
-        let mut render_demand = demand;
-        render_demand.include_vertex(FragmentStorage::default())?;
-        render_demand.include_fragment(empty, no_tile)?;
         Ok(Self {
             board,
             demand,
@@ -850,7 +893,6 @@ impl M5Policy {
                 Budget::new(board, core_masks, CONTEXT_FLOOR, 3)?,
                 Budget::new(board, core_masks, CONTEXT_FLOOR, 2)?,
             ],
-            render_demand,
             render_stages,
             render_budgets: [
                 Budget::new(board, core_masks, CONTEXT_FLOOR, RENDER_ACTIVE_KICKS[0])?,
@@ -873,23 +915,14 @@ impl M5Policy {
             1..=3 => (&self.render_budgets[1], RENDER_ACTIVE_KICKS[1]),
             _ => return Err(EINVAL),
         };
-        let mut demand = self.render_demand;
-        let mut stages = self.render_stages;
+        let [mut tiling, mut fragment] = self.render_stages;
         for program in programs {
             match program? {
-                RenderProgram::Vertex(storage) => {
-                    demand.include_vertex(storage)?;
-                    stages[0].include_vertex(storage)?;
-                }
+                RenderProgram::Vertex(storage) => tiling.include_vertex(storage)?,
                 RenderProgram::Fragment(storage, tile) => {
-                    let (fragment, tile) = (storage.parameters()?, tile.parameters()?);
-                    demand.include_fragment(fragment, tile)?;
-                    stages[1].include_fragment(fragment, tile)?;
+                    fragment.include_fragment(storage.parameters()?, tile.parameters()?)?;
                 }
-                RenderProgram::Mesh(storage) => {
-                    demand.include_mesh(storage)?;
-                    stages[0].include_mesh(storage)?;
-                }
+                RenderProgram::Mesh(storage) => tiling.include_mesh(storage)?,
             }
         }
         let stage = |d: &RenderDemand| -> Result<StagePlan> {
@@ -898,11 +931,12 @@ impl M5Policy {
                 ptc_max: (d.pressure / active_kicks).clamp(96, 512),
             })
         };
-        let (minimum_bytes, ideal_bytes) = budget.sizes(demand.requirements()?)?;
+        let stages = [stage(&tiling)?, stage(&fragment)?];
+        let (minimum_bytes, ideal_bytes) = budget.sizes(tiling.render_requirements(&fragment)?)?;
         Ok(RenderPlan {
             minimum_bytes,
             ideal_bytes,
-            stages: [stage(&stages[0])?, stage(&stages[1])?],
+            stages,
             mesh_class: MESH_CLASS_NONE,
         })
     }
@@ -915,11 +949,6 @@ impl M5Policy {
         pkt: &uapi::drm_aurora_pkt_render,
         priority: u8,
     ) -> Result<RenderPlan> {
-        let (budget, active_kicks) = match priority {
-            0 => (&self.render_budgets[0], RENDER_ACTIVE_KICKS[0]),
-            1..=3 => (&self.render_budgets[1], RENDER_ACTIVE_KICKS[1]),
-            _ => return Err(EINVAL),
-        };
         let uw = if pkt.utile_width_px == 16 { 16u32 } else { 32u32 };
         let uh = if pkt.utile_height_px == 16 { 16u32 } else { 32u32 };
         let sample_bytes = uw
@@ -936,26 +965,9 @@ impl M5Policy {
                 8 => sample_bytes.checked_mul(4).ok_or(EINVAL)?,
                 _ => 0,
             },
-        }
-        .parameters()?;
-        let empty = FragmentStorage::default().parameters()?;
-        let mut demand = self.render_demand;
-        let mut stages = self.render_stages;
-        demand.include_fragment(empty, tile)?;
-        stages[1].include_fragment(empty, tile)?;
-        let stage = |d: &RenderDemand| -> Result<StagePlan> {
-            Ok(StagePlan {
-                resource_flags: d.resource_flags()?,
-                ptc_max: (d.pressure / active_kicks).clamp(96, 512),
-            })
         };
-        let (minimum_bytes, ideal_bytes) = budget.sizes(demand.requirements()?)?;
-        Ok(RenderPlan {
-            minimum_bytes,
-            ideal_bytes,
-            stages: [stage(&stages[0])?, stage(&stages[1])?],
-            mesh_class: MESH_CLASS_NONE,
-        })
+        let program = RenderProgram::Fragment(FragmentStorage::default(), tile);
+        self.plan_render(core::iter::once(Ok(program)), priority)
     }
 
     /// The board whose pool geometry and policy this planner implements.
@@ -998,6 +1010,74 @@ impl M5Policy {
             geometry: PoolGeometry::g17s(self.board, blocks)?,
             resource_flags: demand.resource_flags()?,
             pressure: (demand.pressure / active_kicks).clamp(96, 512),
+            g18: crate::hal400::ComputePlanFields::default(),
         })
+    }
+}
+
+#[kernel::macros::kunit_tests(aurora_render_resources)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_pool_uses_maxima_from_both_stages() -> Result {
+        let policy = M5Policy::new(&crate::chip::M5_J700_26B123, &[0x1f], 6)?;
+        let vertex = RenderProgram::Vertex(FragmentStorage {
+            primary_bytes: 4096,
+            ..Default::default()
+        });
+        let fragment = RenderProgram::Fragment(
+            FragmentStorage {
+                secondary_bytes: 2048,
+                ..Default::default()
+            },
+            TileStorage {
+                imageblock_bytes: 24576,
+                multisample_bytes: 16384,
+                ..Default::default()
+            },
+        );
+
+        // Fragment sets the minimum, vertex the ideal. Both contribute to
+        // the reservation: either stage alone rounds to 11 MiB at priority 2.
+        for (priority, minimum, ideal) in [(0, 9u64, 77u64), (2, 12, 79)] {
+            let plan = policy.plan_render([Ok(vertex), Ok(fragment)].into_iter(), priority)?;
+            assert_eq!(plan.minimum_bytes, minimum << 20);
+            assert_eq!(plan.ideal_bytes, ideal << 20);
+            assert_eq!(plan.stages[0].resource_flags, 0xd4b);
+            assert_eq!(plan.stages[1].resource_flags, 0x1_0104_054b);
+            let reversed = [Ok(fragment), Ok(vertex), Ok(fragment)];
+            assert_eq!(policy.plan_render(reversed.into_iter(), priority)?, plan);
+        }
+        // A later program must still fit the secondary storage field.
+        let oversized = RenderProgram::Vertex(FragmentStorage {
+            secondary_bytes: 32768,
+            ..Default::default()
+        });
+        let invalid = [Ok(vertex), Ok(fragment), Ok(oversized)];
+        assert_eq!(policy.plan_render(invalid.into_iter(), 2), Err(EINVAL));
+        Ok(())
+    }
+
+    #[test]
+    fn render_pass_floor_matches_explicit_tile_storage() -> Result {
+        let policy = M5Policy::new(&crate::chip::M5_J700_26B123, &[0x1f], 6)?;
+        let pkt = uapi::drm_aurora_pkt_render {
+            utile_width_px: 16,
+            utile_height_px: 32,
+            sample_size_bytes: 8,
+            samples: 4,
+            ..Default::default()
+        };
+        let tile = TileStorage {
+            imageblock_bytes: 16384,
+            multisample_bytes: 4096,
+            ..Default::default()
+        };
+        let explicit = RenderProgram::Fragment(FragmentStorage::default(), tile);
+        let plan = policy.plan_render(core::iter::once(Ok(explicit)), 1)?;
+        assert_eq!(policy.plan_render_pass_floor(&pkt, 1)?, plan);
+        assert_eq!(policy.plan_render_pass_floor(&pkt, 4), Err(EINVAL));
+        Ok(())
     }
 }

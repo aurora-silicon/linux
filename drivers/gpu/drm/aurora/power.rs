@@ -8,9 +8,19 @@
 /// Highest selector any Classic table can have: S10 on the eleven-row J773g table (stock
 /// policy.rs:11).
 pub(crate) const PSTATE_MAX: u32 = 10;
+/// Maximum thermal cooling state (0..=8; full cooling clamps to S1).
+pub(crate) const COOLING_MAX: u32 = 8;
+/// Minimum spacing between thermal/CLPC telemetry samples (5 ms, policy.rs:15).
+pub(crate) const SAMPLE_NS: u64 = 5_000_000;
 /// Utilization window (the slow decay cadence) and the fast upward ramp window (policy.rs:15-21).
 pub(crate) const WINDOW_NS: u64 = 20_000_000;
 pub(crate) const RAMP_WINDOW_NS: u64 = 5_000_000;
+/// Startup/fault confirmation cadence across 10 distinct sensor polls and gradual release interval.
+pub(crate) const ZONE_CONFIRM_NS: u64 = 20_000_000;
+pub(crate) const ZONE_CONFIRM_READS: u32 = 10;
+pub(crate) const ZONE_RELEASE_NS: u64 = 200_000_000;
+/// Fast poll interval while confirming startup or stepping down thermal protection (250 ms).
+pub(crate) const ZONE_POLL_FAST_NS: u64 = 250_000_000;
 /// Lowest governed state, S2 (policy.rs:32).
 pub(crate) const FLOOR: u32 = 2;
 /// Submissions closer than this count as one burst; four in a row count their gaps as busy
@@ -21,6 +31,215 @@ const BURST_STREAK_ON: u32 = 4;
 /// The board's top state, from its table's row count (row 0 is off) (policy.rs:46).
 pub(crate) fn top_of(rows: u32) -> u32 {
     rows.saturating_sub(1).clamp(FLOOR, PSTATE_MAX)
+}
+
+/// Whether a new telemetry sample is due (independent of completion polling cadence).
+pub(crate) fn read_due(last: Option<u64>, now: u64) -> bool {
+    last.is_none_or(|last| now.wrapping_sub(last) >= SAMPLE_NS)
+}
+
+/// Remaining nanoseconds until the next thermal telemetry sample is due, floored at 1 ms so a
+/// busy GPU with thermal cooling attached polls at most every `SAMPLE_NS` even during a single
+/// long dispatch without starving rapid submissions.
+pub(crate) fn next_cooling_sample_ns(last: Option<u64>, now: u64) -> u64 {
+    let rem = last.map_or(SAMPLE_NS, |prev| {
+        SAMPLE_NS.saturating_sub(now.wrapping_sub(prev))
+    });
+    rem.clamp(1_000_000, SAMPLE_NS)
+}
+
+/// Effective PMP cooling level combining the thermal-framework governor state, PMP GPU
+/// power-budget state (which fails closed to `COOLING_MAX` on telemetry loss or lease expiry),
+/// and the hotspot backstop level (matches `drm/asahi` `g16/power.rs:497`).
+pub(crate) const fn effective_pmp_cooling_level(governor: u32, power: u32, backstop: u32) -> u32 {
+    let a = if governor > power { governor } else { power };
+    if a > backstop {
+        a
+    } else {
+        backstop
+    }
+}
+
+/// Performance-state ceiling for thermal cooling `level` (0..=COOLING_MAX) under `top`:
+/// one state per level below `top`, clamping to S1 at full cooling (`COOLING_MAX`).
+pub(crate) fn cooling_ceiling(top: u32, level: u32) -> u32 {
+    if level >= COOLING_MAX {
+        1
+    } else {
+        top.saturating_sub(level).max(1)
+    }
+}
+
+/// Performance-state ceiling for a CLPC low-power GPU cap reduction `level` out of `max_level`:
+/// 0 means no reduction (`top`); `level >= max_level` reaches S1, stepping monotonically down.
+pub(crate) fn clpc_cap_ceiling(top: u32, level: u32, max_level: u32) -> u32 {
+    let top = top.clamp(1, PSTATE_MAX);
+    if level == 0 || max_level == 0 {
+        return top;
+    }
+    if level >= max_level {
+        return 1;
+    }
+    let span = top.saturating_sub(1);
+    let drop = (level.saturating_mul(span).saturating_add(max_level / 2)) / max_level;
+    top.saturating_sub(drop).max(1)
+}
+
+/// Machine-supplied thermal-zone trip limits (millidegrees Celsius).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct ZoneLimits {
+    pub(crate) release_mc: i64,
+    pub(crate) hot_mc: i64,
+    pub(crate) critical_mc: i64,
+}
+
+impl ZoneLimits {
+    pub(crate) const fn is_valid(&self) -> bool {
+        self.release_mc > 0 && self.release_mc <= self.hot_mc && self.critical_mc > self.hot_mc
+    }
+}
+
+/// Cooling level for a measured die temperature against machine-supplied trip limits.
+pub(crate) fn zone_heat_level(mc: i64, limits: ZoneLimits) -> u32 {
+    if !limits.is_valid() {
+        return COOLING_MAX;
+    }
+    if mc < limits.hot_mc {
+        0
+    } else if mc >= limits.critical_mc {
+        COOLING_MAX
+    } else {
+        let span = limits.critical_mc - limits.hot_mc;
+        let delta = mc - limits.hot_mc;
+        let steps = (COOLING_MAX - 1) as i64;
+        (((delta * steps) / span) as u32 + 1).min(COOLING_MAX)
+    }
+}
+
+/// Fail-closed thermal backstop driven by kernel SoC die thermal zones when no `apple,pmp`
+/// telemetry provider is present (drm/asahi #3873, #5529, #5866).
+pub(crate) struct ZoneBackstop {
+    level: u32,
+    hard: bool,
+    good_reads: u32,
+    last_seq: u64,
+    good_ns: u64,
+    release_ns: u64,
+}
+
+impl ZoneBackstop {
+    pub(crate) const fn new() -> Self {
+        Self {
+            level: COOLING_MAX,
+            hard: true,
+            good_reads: 0,
+            last_seq: 0,
+            good_ns: 0,
+            release_ns: 0,
+        }
+    }
+
+    pub(crate) const fn is_unsettled(&self) -> bool {
+        self.hard || self.level > 0
+    }
+
+    /// Process the latest cached poll, latching any hard fault/trip that occurred while idle.
+    pub(crate) fn sample_cached(
+        &mut self,
+        now: u64,
+        seq: u64,
+        mc: i64,
+        limits: Option<ZoneLimits>,
+        error: bool,
+        reconfirm: bool,
+    ) -> u32 {
+        if reconfirm {
+            *self = Self::new();
+        }
+        self.sample(now, seq, mc, limits, error)
+    }
+
+    pub(crate) fn sample(
+        &mut self,
+        now: u64,
+        seq: u64,
+        mc: i64,
+        limits: Option<ZoneLimits>,
+        error: bool,
+    ) -> u32 {
+        let Some(limits) = limits.filter(ZoneLimits::is_valid) else {
+            self.level = COOLING_MAX;
+            self.hard = true;
+            self.good_reads = 0;
+            if seq != 0 {
+                self.last_seq = seq;
+            }
+            self.good_ns = now;
+            self.release_ns = now;
+            return self.level;
+        };
+
+        if error || seq == 0 || mc <= 0 || mc >= limits.critical_mc {
+            self.level = COOLING_MAX;
+            self.hard = true;
+            self.good_reads = 0;
+            if seq != 0 {
+                self.last_seq = seq;
+            }
+            self.good_ns = now;
+            self.release_ns = now;
+            return self.level;
+        }
+
+        let fresh = seq != self.last_seq;
+        if self.hard {
+            if mc < limits.hot_mc {
+                let due = self.good_reads == 0 || now.wrapping_sub(self.good_ns) >= ZONE_CONFIRM_NS;
+                if fresh && due {
+                    self.last_seq = seq;
+                    self.good_ns = now;
+                    self.good_reads = self.good_reads.saturating_add(1).min(ZONE_CONFIRM_READS);
+                }
+                if self.good_reads >= ZONE_CONFIRM_READS {
+                    self.hard = false;
+                }
+            } else {
+                self.last_seq = seq;
+                self.good_reads = 0;
+                self.good_ns = now;
+            }
+            self.release_ns = now;
+            if self.hard {
+                return self.level;
+            }
+        }
+
+        if fresh {
+            self.last_seq = seq;
+        }
+        let target = zone_heat_level(mc, limits);
+        if target > self.level {
+            self.level = target;
+            self.release_ns = now;
+        } else if fresh
+            && mc < limits.release_mc
+            && now.wrapping_sub(self.release_ns) >= ZONE_RELEASE_NS
+        {
+            self.level = self.level.saturating_sub(1);
+            self.release_ns = now;
+        } else if mc >= limits.release_mc {
+            self.release_ns = now;
+        }
+        self.level
+    }
+
+    pub(crate) fn observe(&mut self, now: u64, governor: u32) {
+        let clamped = governor.min(COOLING_MAX);
+        if clamped > self.level {
+            self.level = clamped;
+            self.release_ns = now;
+        }
+    }
 }
 
 /// Percentage of `window` ns the GPU was busy for (policy.rs:77).
@@ -116,6 +335,14 @@ impl Governor {
     /// The engine published work; it stays busy until [`Governor::idle`].
     pub(crate) fn busy(&mut self, now: u64) {
         if self.busy_since.is_none() {
+            let idle_window = now.wrapping_sub(self.window_ns);
+            if self.busy_ns == 0 && self.demand == FLOOR && idle_window >= WINDOW_NS {
+                /* Close a stale empty idle window on burst entry so the incoming burst is
+                 * measured cleanly over `RAMP_WINDOW_NS` instead of diluted against a long
+                 * prior idle interval (drm/asahi 591257613d43). */
+                self.average = smooth(self.average, 0, idle_window);
+                self.window_ns = now;
+            }
             if let Some(idle_at) = self.idle_since.take() {
                 let gap = now.saturating_sub(idle_at);
                 if gap < BURST_GAP_NS {
@@ -249,6 +476,49 @@ pub(crate) const fn classic_next_check(
         (None, Some(b)) => Some(b),
         (None, None) => None,
     }
+}
+
+/// How `classic_power_service` should schedule `classic_power_work`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ClassicPowerSchedule {
+    None,
+    ArmMs(u32),
+    ModMs(u32),
+}
+
+/// Decide how `classic_power_service` schedules `classic_power_work` and whether it must force a
+/// fresh thermal sample on the next worker run.
+///
+/// The first submission after idle (`publishing && !was_busy`) leaves synchronous cooling and CLPC
+/// reads off the submit path. When either is attached and a sample is already due (`>= SAMPLE_NS`
+/// since the last read), it brings any already-queued delayed work forward immediately via
+/// `ModMs(0)` (e.g. an unsettled 250 ms `ZoneBackstop` poll). When a sample ran `< SAMPLE_NS` ago,
+/// rapid submit-wait-repeat loops stay on `ArmMs` unless a longer idle poll (`> SAMPLE_NS`) is
+/// queued, preventing per-submit worker wakeups and mutex contention.
+pub(crate) fn classic_power_schedule(
+    publishing: bool,
+    was_busy: bool,
+    has_cooling: bool,
+    has_clpc: bool,
+    sample_due: bool,
+    long_poll_queued: bool,
+    next_ns: Option<u64>,
+) -> (ClassicPowerSchedule, bool) {
+    if publishing && !was_busy && (has_cooling || has_clpc) && sample_due {
+        return (ClassicPowerSchedule::ModMs(0), has_cooling);
+    }
+    let Some(ns) = next_ns else {
+        return (ClassicPowerSchedule::None, false);
+    };
+    let delay_ms = ns.div_ceil(1_000_000).min(u64::from(u32::MAX)) as u32;
+    let sched = if ((has_cooling || has_clpc) && !publishing)
+        || (publishing && !was_busy && long_poll_queued)
+    {
+        ClassicPowerSchedule::ModMs(delay_ms)
+    } else {
+        ClassicPowerSchedule::ArmMs(delay_ms)
+    };
+    (sched, false)
 }
 
 /// Per-window Classic GPU busy-share tracker (0..=1000 permille) driving CLPC's

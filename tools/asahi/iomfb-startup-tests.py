@@ -7,7 +7,9 @@ root = Path(__file__).resolve().parents[2]
 s = (root/'drivers/gpu/drm/apple/iomfb.c').read_text()
 a = s.index('int iomfb_start_rtkit(')
 b = s.index('\nvoid iomfb_shutdown(', a)
-body = s[a:b]
+c = s.index('void iomfb_free_shmem(', b)
+d_end = s.index('\n}', c) + 2
+body = s[c:d_end] + '\n\n' + s[a:b]
 pre = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -30,8 +32,8 @@ typedef uint64_t dma_addr_t;
 enum { DCP_HIB_NONE, DCP_HIB_RESTARTING };
 struct apple_dcp { int fw_compat; struct {int iomfb_method_profile;} hw;
  struct {int lock; bool active, scanout, stopped;} iomfb;
- void *rtk, *shmem, *dev; bool ext; int hib_phase; dma_addr_t shmem_iova; };
-static int alloc_calls, iomfb_calls, fail_ep, dma_allocs, cleans;
+ void *rtk, *shmem, *dev; bool ext, retain_dma; int hib_phase; dma_addr_t shmem_iova; };
+static int alloc_calls, iomfb_calls, fail_ep, dma_allocs, dma_frees, cleans;
 /* Firmware 27 lists the endpoints it uses; whether that list has the allocator. */
 static bool alloc_advertised;
 static bool apple_rtkit_has_endpoint(void *r, int ep) {return ep!=REMOTE_ALLOC_ENDPOINT || alloc_advertised;}
@@ -48,6 +50,7 @@ static int apple_rtkit_start_ep(void *r, int ep) {
 }
 static char arena[DCP_SHMEM_SIZE];
 static void *dma_alloc_coherent(void *d,int n,dma_addr_t *a,int flags) {*a=0x1000; dma_allocs++; return arena;}
+static void dma_free_coherent(void *d,int n,void *p,dma_addr_t a) {assert(n==DCP_SHMEM_SIZE && p==arena && a==0x1000); dma_frees++;}
 static void iomfb_hib_clean_shmem(struct apple_dcp *d) {cleans++;}
 static int dcpep_set_shmem(dma_addr_t a) {return 0;}
 static void dcp_send_message(struct apple_dcp *d,int ep,int m) {}
@@ -67,8 +70,13 @@ int main(void) {
   if(ext) { fail_ep=REMOTE_ALLOC_ENDPOINT;assert(!iomfb_start_rtkit(&d)); }
   if(alloc) { fail_ep=REMOTE_ALLOC_ENDPOINT;assert(iomfb_start_rtkit(&d)==-EINVAL); }
   /* A firmware restarted after a resume from disk gets the restored arena back, cleared. */
-  fail_ep=-1;dma_allocs=cleans=0;arena[0]=1;d.hib_phase=DCP_HIB_RESTARTING;d.shmem=arena;d.shmem_iova=0x1000;
-  assert(!iomfb_start_rtkit(&d));assert(!dma_allocs && cleans==1 && !arena[0] && d.shmem==arena);
+  fail_ep=-1;dma_allocs=dma_frees=cleans=0;arena[0]=1;d.hib_phase=DCP_HIB_RESTARTING;d.shmem=arena;d.shmem_iova=0x1000;
+  assert(!iomfb_start_rtkit(&d));assert(!dma_allocs && !dma_frees && cleans==1 && !arena[0] && d.shmem==arena);
+  /* Non-hibernation reinitialization frees the previous arena unless retain_dma is set. */
+  d.hib_phase=DCP_HIB_NONE;d.retain_dma=false;dma_allocs=dma_frees=0;
+  assert(!iomfb_start_rtkit(&d));assert(dma_frees==1 && dma_allocs==1 && d.shmem==arena);
+  d.retain_dma=true;dma_allocs=dma_frees=0;
+  assert(!iomfb_start_rtkit(&d));assert(dma_frees==0 && dma_allocs==1 && d.shmem==arena);
  }
  return 0;
 }

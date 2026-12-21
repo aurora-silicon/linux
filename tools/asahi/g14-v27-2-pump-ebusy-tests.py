@@ -1057,6 +1057,8 @@ impl DelayedWork {{
 
 mod g14_v27_2_abi {{
 {clpc_ceiling_fn}
+    {extract_item(abi, 'pub(crate) enum PoolAdmission', attributes=True)}
+    {extract_item(abi, 'pub(crate) const fn pool_admission(')}
     {extract_item(abi, 'pub(crate) enum TimeoutAction', attributes=True)}
     {extract_item(abi, 'pub(crate) const fn command_timeout_action(')}
     pub fn guard_releasable(live: bool, kept: bool) -> bool {{
@@ -2146,7 +2148,49 @@ fn test_clpc_cap_holds_the_performance_ceiling() {{
     }}
 }}
 
+fn test_last_free_pool_slot_waits_for_the_rest_to_settle() {{
+    // linux#7122: every slot but one is still linked by the firmware and another slot is
+    // running. Taking the last free slot now could leave all 48 linked for good; the pump
+    // waits until the running slot has retired, without failing the device.
+    reset_clock();
+    let rt = Runtime::new();
+    let last = POOL_SLOTS - 1;
+    let running = 0;
+    {{
+        let mut g = rt.state.lock();
+        let s = g.as_mut().unwrap();
+        s.pool.registered_mask = ((1u64 << POOL_SLOTS) - 1) & !(1u64 << last) & !(1u64 << running);
+        s.busy = 1u64 << running;
+    }}
+    let pkt = Packet::compute(mmu::Vm::new(3), 1);
+    assert_eq!(rt.submit(pkt.clone()), Ok(()));
+    {{
+        let g = rt.state.lock();
+        let s = g.as_ref().unwrap();
+        assert!(s.inflight.is_empty(), "the last free slot must not be taken while slot 0 runs");
+        assert_eq!(s.pool.encode_calls, 0);
+    }}
+    // Longer than the unlink wait: running work is bounded by its own timeout, not this one.
+    advance_ms(COMMAND_TIMEOUT_MS + 1);
+    rt.service();
+    assert!(rt.healthy(), "waiting for running work must not fail the device");
+    assert!(rt.state.lock().as_ref().unwrap().inflight.is_empty());
+
+    // The running slot retires (cursor advanced): every other slot has settled.
+    rt.state.lock().as_mut().unwrap().busy = 0;
+    advance_ms(RESOURCE_RETRY_MS as i64);
+    rt.service();
+    {{
+        let g = rt.state.lock();
+        let s = g.as_ref().unwrap();
+        assert_eq!(s.inflight.len(), 1);
+        assert!(s.inflight[0].slot == last || s.inflight[0].slot == running);
+    }}
+    assert!(rt.healthy());
+}}
+
 fn main() {{
+    test_last_free_pool_slot_waits_for_the_rest_to_settle();
     test_clpc_cap_holds_the_performance_ceiling();
     test_render_transient_ebusy_precheck_retries_without_prepare_churn();
     test_render_transient_ebusy_after_prepare_unwinds_cleanly();
@@ -2167,7 +2211,7 @@ fn main() {{
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 20 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 21 cases passed");
 }}
 '''
 

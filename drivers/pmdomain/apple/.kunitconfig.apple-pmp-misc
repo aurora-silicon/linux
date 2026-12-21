@@ -1,0 +1,11 @@
+# ./tools/testing/kunit/kunit.py run --arch=arm64 --kunitconfig=drivers/pmdomain/apple/.kunitconfig.apple-pmp-misc
+CONFIG_KUNIT=y
+CONFIG_ARCH_APPLE=y
+CONFIG_OF=y
+CONFIG_PM=y
+CONFIG_PM_GENERIC_DOMAINS=y
+CONFIG_APPLE_PMC=y
+CONFIG_APPLE_PMC_KUNIT_TEST=y
+CONFIG_APPLE_PMP_FLOOR_KUNIT_TEST=y
+CONFIG_APPLE_PMP_ANE_KUNIT_TEST=y
+CONFIG_APPLE_PMP_DRAM_KUNIT_TEST=y
