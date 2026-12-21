@@ -61,7 +61,9 @@ int valid_phys_addr_range(phys_addr_t addr, size_t size)
  */
 int valid_mmap_phys_addr_range(unsigned long pfn, size_t size)
 {
-	if (((pfn << PAGE_SHIFT) + size) & ~PHYS_MASK)
+	const phys_addr_t limit = PHYS_MASK + 1;
+
+	if (size > limit || pfn > (limit - size) >> PAGE_SHIFT)
 		return 0;
 
 	if (!IS_ENABLED(CONFIG_STRICT_DEVMEM) &&

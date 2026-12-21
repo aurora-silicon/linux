@@ -16,7 +16,6 @@ on:
     paths:
       - 'arch/arm64/configs/**'
       - 'drivers/accel/ane/**'
-      - 'drivers/dma/apple-sio*'
       - 'drivers/gpu/drm/apple/**'
       - 'drivers/gpu/drm/asahi/**'
       - 'drivers/gpu/drm/aurora/**'
@@ -43,6 +42,7 @@ on:
       - 'drivers/media/platform/apple/**'
       - 'drivers/mfd/**'
       - 'drivers/net/wireless/apple/**'
+      - 'drivers/net/wireless/broadcom/brcm80211/**'
       - 'drivers/nvme/host/**'
       - 'drivers/nvmem/**'
       - 'drivers/pci/controller/**'
@@ -50,7 +50,47 @@ on:
       - 'drivers/soc/apple/**'
       - 'drivers/thunderbolt/**'
       - 'drivers/usb/typec/tipd/**'
+      - 'drivers/bluetooth/hci_bcm4377*'
+      - 'drivers/bluetooth/mt7932_bt_pcie*'
+      - 'drivers/clk/apple/**'
+      - 'drivers/clk/clk-apple-nco*'
+      - 'drivers/crypto/apple-aes*'
+      - 'drivers/dma/apple-*'
+      - 'drivers/gpu/drm/tiny/appletbdrm*'
+      - 'drivers/i2c/busses/i2c-dp855*'
+      - 'drivers/i2c/busses/i2c-pasemi*'
+      - 'drivers/irqchip/irq-apple-aic*'
+      - 'drivers/misc/capture_privacy*'
+      - 'drivers/mux/apple-display-crossbar*'
+      - 'drivers/net/wireless/broadcom/brcm80211/brcmfmac/**'
+      - 'drivers/net/wireless/mediatek/mt7932-s2idle*'
+      - 'drivers/nfc/.kunitconfig'
+      - 'drivers/perf/apple_mcc_pmu*'
+      - 'drivers/pwm/pwm-apple*'
+      - 'drivers/spi/spi-apple*'
+      - 'drivers/spmi/spmi-apple*'
+      - 'drivers/usb/dwc3/dwc3-apple*'
+      - 'drivers/usb/dwc3/dwc3-host-test.c'
+      - 'drivers/usb/dwc3/host.c'
+      - 'net/bluetooth/.kunitconfig'
+      - 'net/bluetooth/hci_sync*'
+      - 'sound/soc/codecs/cs42l42*'
+      - 'sound/soc/codecs/cs42l84*'
+      - 'sound/soc/codecs/tas27*'
       - 'fs/splice.c'
+      - 'arch/arm64/kernel/cpuinfo*'
+      - 'arch/arm64/kernel/process.c'
+      - 'arch/arm64/kernel/tpidrro*'
+      - 'drivers/bus/simple-pm-bus.c'
+      - 'drivers/md/dm-inlinecrypt*'
+      - 'drivers/mmc/host/sdhci-uhs2*'
+      - 'drivers/pci/pci-sysfs*'
+      - 'drivers/thermal/**'
+      - 'drivers/usb/core/**'
+      - 'drivers/usb/host/xhci*'
+      - 'drivers/usb/typec/*mux*'
+      - 'kernel/kexec*'
+      - 'kernel/power/**'
       - 'include/**'
       - 'kernel/sys.c'
       - 'mm/**'
@@ -70,7 +110,8 @@ on:
       - 'scripts/ci/apple-apt-update.sh'
       - 'scripts/ci/check-rust-frame-size.py'
       - '.github/workflows/apple-build-kunit.yml'
-  # Same paths as pull_request, so an unrelated merge does not start the jobs.
+  # A push runs every suite, so it starts for the shared paths only. Drivers
+  # that a single suite covers are listed under pull_request alone.
   push:
     branches: [main, integration/aurora]
     paths:
@@ -103,6 +144,7 @@ on:
       - 'drivers/media/platform/apple/**'
       - 'drivers/mfd/**'
       - 'drivers/net/wireless/apple/**'
+      - 'drivers/net/wireless/broadcom/brcm80211/**'
       - 'drivers/nvme/host/**'
       - 'drivers/nvmem/**'
       - 'drivers/pci/controller/**'
@@ -111,6 +153,19 @@ on:
       - 'drivers/thunderbolt/**'
       - 'drivers/usb/typec/tipd/**'
       - 'fs/splice.c'
+      - 'arch/arm64/kernel/cpuinfo*'
+      - 'arch/arm64/kernel/process.c'
+      - 'arch/arm64/kernel/tpidrro*'
+      - 'drivers/bus/simple-pm-bus.c'
+      - 'drivers/md/dm-inlinecrypt*'
+      - 'drivers/mmc/host/sdhci-uhs2*'
+      - 'drivers/pci/pci-sysfs*'
+      - 'drivers/thermal/**'
+      - 'drivers/usb/core/**'
+      - 'drivers/usb/host/xhci*'
+      - 'drivers/usb/typec/*mux*'
+      - 'kernel/kexec*'
+      - 'kernel/power/**'
       - 'include/**'
       - 'kernel/sys.c'
       - 'mm/**'
@@ -189,7 +244,8 @@ jobs:
                      APPLE_PMGR_PWRSTATE=y KSM=y MM_SUBPAGE=y APPLE_CENTAURI_T6050_WIFI=y \
                      HID_APPLE=m HID_MAGICMOUSE=m HID_APPLE_MTP_HAPTIC=m HID_APPLE_MTP_KIWI=m \
                      HID_DOCKCHANNEL=m TOUCHSCREEN_APPLE_Z2=m INPUT_MACSMC_INPUT=m \
-                     SENSORS_MACSMC_HWMON=m SENSORS_APPLE_AON_PTD=m TYPEC_TPS6598X=m; do
+                     SENSORS_MACSMC_HWMON=m SENSORS_APPLE_AON_PTD=m TYPEC_TPS6598X=m \
+                     BRCMFMAC=m; do
             grep -qx "CONFIG_$opt" .config || { echo "::error::CONFIG_$opt is not set"; exit 1; }
           done
       - name: Compile the Apple drivers
@@ -210,6 +266,7 @@ jobs:
             drivers/media/platform/apple/ \
             drivers/mfd/ \
             drivers/net/wireless/apple/ \
+            drivers/net/wireless/broadcom/brcm80211/ \
             drivers/net/wireless/mediatek/mt7932/ \
             drivers/nvme/host/ \
             drivers/nvmem/ \

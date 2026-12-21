@@ -1023,7 +1023,7 @@ impl Objects {
         let sgt = gem::held_sg_table(&backing.gem, bound)?;
         for range in sgt.iter() {
             let pa = range.dma_address();
-            let len = range.dma_len();
+            let len = u64::from(range.dma_len());
             // EPERM for a page the UAT cannot name.
             if pa == 0
                 || (pa | len) & (hw::PAGE - 1) != 0

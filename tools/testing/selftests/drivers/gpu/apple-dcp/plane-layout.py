@@ -149,6 +149,8 @@ struct drm_plane_funcs { bool (*format_mod_supported)(struct drm_plane *,u32,u64
 struct drm_plane { int type; struct { u32 id; } base;struct drm_plane_state *state;u32 *format_types;unsigned int format_count;u64 *modifiers;unsigned int modifier_count;const struct drm_plane_funcs *funcs; };
 struct drm_atomic_commit { struct { void *dev; } *dev; };
 '''
+    if 'struct apple_plane_layout {' in plane_header:
+        prefix += block(plane_header, 'struct apple_plane_layout {') + ';\n'
     prefix += block(plane_header, 'struct apple_plane_state {') + ';\n'
     prefix += block(plane_header, 'struct apple_plane {') + ';\n'
     # Older drivers made the capture indicator a plane of its own.
@@ -245,8 +247,9 @@ static int drm_atomic_helper_check_plane_state(struct drm_plane_state *s,struct 
     prototype = dma_header[dma_header.index('struct drm_gem_dma_object *drm_fb_dma_get_gem_obj('):].split(';', 1)[0]
     prefix += prototype + ' { return (void *)fb->obj[plane]; }\n'
     prefix += block(plane_core, 'bool drm_plane_has_format(') + '\n'
-    if 'struct apple_plane_layout {' in plane:
-        prefix += block(plane, 'struct apple_plane_layout {') + ';\n'
+    if 'struct apple_plane_layout {' in plane or 'struct apple_plane_layout {' in plane_header:
+        if 'struct apple_plane_layout {' in plane:
+            prefix += block(plane, 'struct apple_plane_layout {') + ';\n'
         prefix += '#define HAS_MOD_CALLBACK 1\n'
         # Helpers that older revisions lack are taken when present, in
         # source order, so --ref can still build a baseline.
@@ -304,9 +307,6 @@ static bool apple_commit_underscan(struct apple_dcp *dcp, void *crtc, struct drm
         prefix += block(plane, 'static int apple_plane_check_scaled(') + '\n'
     else:
         prefix += '#define HAS_HW_SCALING 0\n'
-    if 'apple_primary_check_cursor(' in plane:
-        # The cursor-over-XRGB refusal has its own KUnit case (apple-dcp-v27).
-        prefix += 'static int apple_primary_check_cursor(struct drm_atomic_commit *c, struct drm_plane *p, struct drm_plane_state *s, struct apple_dcp *t) { (void)c; (void)p; (void)s; (void)t; return 0; }\n'
     for name in ('static int apple_plane_atomic_check(',
                  'static struct dcp_rect drm_to_dcp_rect(',
                  'static struct dcp_rect drm_to_dcp_rect_fp(',
@@ -315,6 +315,8 @@ static bool apple_commit_underscan(struct apple_dcp *dcp, void *crtc, struct drm
                  'static enum dcp_colorspace get_colorspace('):
         prefix += block(plane, name) + '\n'
     # Planes and the kernel's indicator surface share the surface description.
+    if 'static void apple_surface_describe_layout(' in plane:
+        prefix += block(plane, 'static void apple_surface_describe_layout(') + '\n'
     if 'int apple_surface_describe(' in plane:
         prefix += block(plane, 'int apple_surface_describe(') + '\n'
     if 'apple_plane_scanout_fb(' in plane:

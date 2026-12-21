@@ -397,6 +397,17 @@ static void pasemi_irq_handler_spurious_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, pasemi_irq_handler(0, &ctx->smbus), IRQ_NONE);
 }
 
+/*
+ * The race worker completes the transfer from its own thread. On a busy host
+ * that can take longer than the driver's timeout.
+ */
+#define PASEMI_TEST_RACE_TIMEOUT_MS	10000
+
+static unsigned long pasemi_test_race_timeout(void)
+{
+	return msecs_to_jiffies(PASEMI_TEST_RACE_TIMEOUT_MS);
+}
+
 struct pasemi_irq_race_worker {
 	struct pasemi_smbus *smbus;
 	struct task_struct *task;
@@ -408,7 +419,7 @@ struct pasemi_irq_race_worker {
 static int pasemi_irq_race_fn(void *data)
 {
 	struct pasemi_irq_race_worker *w = data;
-	unsigned long deadline = jiffies + msecs_to_jiffies(500);
+	unsigned long deadline = jiffies + pasemi_test_race_timeout();
 	bool armed = false;
 
 	complete(&w->started);
@@ -481,10 +492,13 @@ static void pasemi_irq_concurrent_spurious_waitready_test(struct kunit *test)
 	wake_up_process(w->task);
 	KUNIT_ASSERT_NE(test,
 			wait_for_completion_timeout(&w->started,
-						    msecs_to_jiffies(500)),
+						    pasemi_test_race_timeout()),
 			0UL);
 
+	kunit_activate_static_stub(test, pasemi_irq_timeout,
+				   pasemi_test_race_timeout);
 	KUNIT_EXPECT_EQ(test, pasemi_i2c_xfer(&ctx->smbus.adapter, &msg, 1), 1);
+	kunit_deactivate_static_stub(test, pasemi_irq_timeout);
 	kunit_release_action(test, pasemi_irq_race_cleanup, w);
 	KUNIT_EXPECT_EQ(test, w->spurious_ret, IRQ_NONE);
 	KUNIT_EXPECT_EQ(test, w->real_ret, IRQ_HANDLED);
@@ -881,11 +895,14 @@ static void pasemi_irq_timeout_sync_and_late_isolation_test(struct kunit *test)
 	wake_up_process(w->task);
 	KUNIT_ASSERT_NE(test,
 			wait_for_completion_timeout(&w->started,
-						    msecs_to_jiffies(500)),
+						    pasemi_test_race_timeout()),
 			0UL);
 
 	iowrite32(SMSTA_MTE, ctx->smbus.ioaddr + REG_SMSTA);
+	kunit_activate_static_stub(test, pasemi_irq_timeout,
+				   pasemi_test_race_timeout);
 	KUNIT_EXPECT_EQ(test, pasemi_i2c_xfer(&ctx->smbus.adapter, &msg, 1), 1);
+	kunit_deactivate_static_stub(test, pasemi_irq_timeout);
 	kunit_release_action(test, pasemi_irq_race_cleanup, w);
 	KUNIT_EXPECT_EQ(test, w->spurious_ret, IRQ_NONE);
 	KUNIT_EXPECT_EQ(test, w->real_ret, IRQ_HANDLED);

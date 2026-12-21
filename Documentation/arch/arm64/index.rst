@@ -14,6 +14,7 @@ ARM64 Architecture
     apple-sprr
     arm-acpi
     arm-cca
+    aurora-dist-kernel
     asymmetric-32bit
     booting
     cpu-feature-registers

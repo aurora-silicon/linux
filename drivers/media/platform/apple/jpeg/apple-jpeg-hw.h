@@ -11,6 +11,7 @@
 
 #include <linux/align.h>
 #include <linux/bits.h>
+#include <linux/irqreturn.h>
 #include <linux/limits.h>
 #include <linux/math.h>
 #include <linux/minmax.h>
@@ -409,6 +410,9 @@ struct v4l2_device *aj_kunit_v4l2_dev(struct apple_jpeg *jpeg);
 struct apple_jpeg *aj_kunit_alloc_dev(struct device *dev,
 				      struct v4l2_m2m_dev *m2m_dev);
 void aj_kunit_free_dev(struct apple_jpeg *jpeg);
+void aj_kunit_set_variant(struct apple_jpeg *jpeg,
+			  const struct apple_jpeg_variant *variant);
+irqreturn_t aj_kunit_irq(struct apple_jpeg *jpeg);
 void aj_kunit_set_watchdog_state(struct apple_jpeg *jpeg,
 				 struct apple_jpeg_ctx *active,
 				 unsigned long deadline, bool arm_watchdog);
@@ -426,6 +430,7 @@ void aj_kunit_set_dec_state(struct apple_jpeg_ctx *ctx, bool stalled,
 void aj_kunit_stop_streaming(struct vb2_queue *q);
 void aj_kunit_get_dec_state(struct apple_jpeg_ctx *ctx, bool *stalled,
 			    bool *cap_restart, bool *change_last);
+int aj_kunit_release_with_ctrl_event(struct apple_jpeg *jpeg);
 #endif
 
 #endif /* APPLE_JPEG_HW_H */

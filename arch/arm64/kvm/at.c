@@ -91,11 +91,18 @@ static enum trans_regime compute_translation_regime(struct kvm_vcpu *vcpu, u32 o
 static u64 effective_tcr2(struct kvm_vcpu *vcpu, enum trans_regime regime)
 {
 	if (regime == TR_EL10) {
+		u64 val;
+
 		if (vcpu_has_nv(vcpu) &&
 		    !(__vcpu_sys_reg(vcpu, HCRX_EL2) & HCRX_EL2_TCR2En))
 			return 0;
 
-		return vcpu_read_sys_reg(vcpu, TCR2_EL1);
+		val = vcpu_read_sys_reg(vcpu, TCR2_EL1);
+		if (!kvm_has_s1pie(vcpu->kvm))
+			val &= ~TCR2_EL1_PIE;
+		if (!kvm_has_s1poe(vcpu->kvm))
+			val &= ~(TCR2_EL1_POE | TCR2_EL1_E0POE);
+		return val;
 	}
 
 	return vcpu_read_sys_reg(vcpu, TCR2_EL2);
@@ -229,7 +236,7 @@ static int setup_s1_walk(struct kvm_vcpu *vcpu, struct s1_walk_info *wi,
 
 	if (vcpu_has_nv(vcpu)) {
 		hcr = __vcpu_sys_reg(vcpu, HCR_EL2);
-		wi->s2 = wi->regime == TR_EL10 && (hcr & (HCR_VM | HCR_DC));
+		wi->s2 = wi->regime == TR_EL10 && (hcr & (HCR_EL2_VM | HCR_EL2_DC));
 	} else {
 		WARN_ON_ONCE(wi->regime != TR_EL10);
 		wi->s2 = false;
@@ -305,7 +312,7 @@ static int setup_s1_walk(struct kvm_vcpu *vcpu, struct s1_walk_info *wi,
 		 * is EL1&0, then it means that either {E2H,TGE} == {1,0} or
 		 * {0,x}, and we only need to test for TGE == 1.
 		 */
-		if (hcr & (HCR_DC | HCR_TGE)) {
+		if (hcr & (HCR_EL2_DC | HCR_EL2_TGE)) {
 			wr->level = S1_MMU_DISABLED;
 			break;
 		}
@@ -422,8 +429,8 @@ addrsz:
 	return -EFAULT;
 
 transfault:
-	/* Translation Fault on start level */
-	fail_s1_walk(wr, ESR_ELx_FSC_FAULT_L(wi->sl), false);
+	/* Translation Fault on level 0 */
+	fail_s1_walk(wr, ESR_ELx_FSC_FAULT_L(0), false);
 	return -EFAULT;
 }
 
@@ -831,7 +838,7 @@ static u64 compute_par_s12(struct kvm_vcpu *vcpu, u64 s1_par,
 	s1_parattr = FIELD_GET(SYS_PAR_EL1_ATTR, s1_par);
 	s2_memattr = FIELD_GET(GENMASK(5, 2), tr->desc);
 
-	if (__vcpu_sys_reg(vcpu, HCR_EL2) & HCR_FWB) {
+	if (__vcpu_sys_reg(vcpu, HCR_EL2) & HCR_EL2_FWB) {
 		if (!kvm_has_feat(vcpu->kvm, ID_AA64PFR2_EL1, MTEPERM, IMP))
 			s2_memattr &= ~BIT(3);
 
@@ -885,7 +892,7 @@ static u64 compute_par_s12(struct kvm_vcpu *vcpu, u64 s1_par,
 		}
 	}
 
-	if ((__vcpu_sys_reg(vcpu, HCR_EL2) & HCR_CD) &&
+	if ((__vcpu_sys_reg(vcpu, HCR_EL2) & HCR_EL2_CD) &&
 	    !MEMATTR_IS_DEVICE(final_attr))
 		final_attr = MEMATTR(NC, NC);
 
@@ -917,7 +924,7 @@ static u64 compute_par_s1(struct kvm_vcpu *vcpu, struct s1_walk_info *wi,
 		par |= wr->pa & SYS_PAR_EL1_PA;
 
 		if (wi->regime == TR_EL10 && vcpu_has_nv(vcpu) &&
-		    (__vcpu_sys_reg(vcpu, HCR_EL2) & HCR_DC)) {
+		    (__vcpu_sys_reg(vcpu, HCR_EL2) & HCR_EL2_DC)) {
 			par |= FIELD_PREP(SYS_PAR_EL1_ATTR,
 					  MEMATTR(WbRaWa, WbRaWa));
 			par |= FIELD_PREP(SYS_PAR_EL1_SH, ATTR_NSH);
@@ -1346,6 +1353,23 @@ compute_par:
 }
 
 /*
+ * Load the guest's TCR2_EL2 and return the original TCR2 so we can restore
+ * it after running the AT command.
+ */
+static u64 load_guest_tcr2(struct kvm_vcpu *vcpu)
+{
+	u64 orig = read_sysreg_el1(SYS_TCR2);
+
+	/*
+	 * TCR2 features are not always exposed to the guests.  If they
+	 * aren't exposed then the bits are RES0.
+	 */
+	write_sysreg_el1(vcpu_read_sys_reg(vcpu, TCR2_EL2), SYS_TCR2);
+
+	return orig;
+}
+
+/*
  * Return the PAR_EL1 value as the result of a valid translation.
  *
  * If the translation is unsuccessful, the value may only contain
@@ -1366,7 +1390,7 @@ static int __kvm_at_s1e01_fast(struct kvm_vcpu *vcpu, u32 op, u64 vaddr,
 	};
 	struct mmu_config config;
 	struct kvm_s2_mmu *mmu;
-	bool mmu_cs;
+	bool mmu_cs, tcr2_cs;
 	u64 par = SYS_PAR_EL1_F;
 	int ret;
 
@@ -1387,8 +1411,17 @@ static int __kvm_at_s1e01_fast(struct kvm_vcpu *vcpu, u32 op, u64 vaddr,
 	 */
 	mmu_cs = (vcpu_has_nv(vcpu) &&
 		  !(vcpu_el2_e2h_is_set(vcpu) && vcpu_el2_tge_is_set(vcpu)));
-	if (!mmu_cs)
+	if (!mmu_cs) {
+		tcr2_cs = vcpu_has_nv(vcpu) && cpus_have_final_cap(ARM64_HAS_TCR2);
+		if (tcr2_cs)
+			config.tcr2 = load_guest_tcr2(vcpu);
+		if (vcpu_has_nv(vcpu) && kvm_has_s1poe(vcpu->kvm)) {
+			req.switch_por_el0 = true;
+			req.por_el0 = vcpu_read_sys_reg(vcpu, POR_EL0);
+		}
+
 		goto skip_mmu_switch;
+	}
 
 	/*
 	 * Obtaining the S2 MMU for a L2 is horribly racy, and we may not
@@ -1396,7 +1429,8 @@ static int __kvm_at_s1e01_fast(struct kvm_vcpu *vcpu, u32 op, u64 vaddr,
 	 * happens, admit defeat immediately and use the SW (slow) path.
 	 */
 	mmu = lookup_s2_mmu(vcpu);
-	if (!mmu) {
+	if (!mmu || mmu->pending_unmap ||
+	    *this_cpu_ptr(mmu->last_vcpu_ran) != vcpu->vcpu_idx) {
 		*par_out = par;
 		return 0;
 	}
@@ -1407,8 +1441,9 @@ static int __kvm_at_s1e01_fast(struct kvm_vcpu *vcpu, u32 op, u64 vaddr,
 	write_sysreg_el1(vcpu_read_sys_reg(vcpu, TTBR1_EL1),	SYS_TTBR1);
 	write_sysreg_el1(vcpu_read_sys_reg(vcpu, TCR_EL1),	SYS_TCR);
 	write_sysreg_el1(vcpu_read_sys_reg(vcpu, MAIR_EL1),	SYS_MAIR);
+	if (cpus_have_final_cap(ARM64_HAS_TCR2))
+		write_sysreg_el1(effective_tcr2(vcpu, TR_EL10), SYS_TCR2);
 	if (kvm_has_tcr2(vcpu->kvm)) {
-		write_sysreg_el1(vcpu_read_sys_reg(vcpu, TCR2_EL1), SYS_TCR2);
 		if (kvm_has_s1pie(vcpu->kvm)) {
 			write_sysreg_el1(vcpu_read_sys_reg(vcpu, PIR_EL1), SYS_PIR);
 			write_sysreg_el1(vcpu_read_sys_reg(vcpu, PIRE0_EL1), SYS_PIRE0);
@@ -1420,6 +1455,7 @@ static int __kvm_at_s1e01_fast(struct kvm_vcpu *vcpu, u32 op, u64 vaddr,
 		}
 	}
 	write_sysreg_el1(vcpu_read_sys_reg(vcpu, SCTLR_EL1),	SYS_SCTLR);
+	kvm_arm_vmid_update(&mmu->vmid);
 	req.switch_s2 = true;
 	req.vtcr = mmu->vtcr;
 	req.vttbr = kvm_get_vttbr(mmu);
@@ -1428,8 +1464,15 @@ skip_mmu_switch:
 	/* Temporarily switch back to guest context */
 	ret = kvm_hyp_mon_at_exec(&req, &par);
 
-	if (mmu_cs)
+	if (mmu_cs) {
+		kvm_arm_vmid_update(&vcpu->arch.hw_mmu->vmid);
+		if (!ret)
+			ret = __load_stage2(vcpu->arch.hw_mmu);
 		__mmu_config_restore(&config);
+	} else {
+		if (tcr2_cs)
+			write_sysreg_el1(config.tcr2, SYS_TCR2);
+	}
 
 	*par_out = par;
 	return ret;
@@ -1496,14 +1539,17 @@ int __kvm_at_s1e2(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
 			.vaddr		= vaddr,
 			.restore_isb	= true,
 		};
-		u64 val, hcr;
+		u64 val, hcr, orig_tcr2;
 
 		val = hcr = read_sysreg(hcr_el2);
-		val &= ~HCR_TGE;
-		val |= HCR_VM;
+		val &= ~HCR_EL2_TGE;
+		val |= HCR_EL2_VM;
 
 		if (!vcpu_el2_e2h_is_set(vcpu))
-			val |= HCR_NV | HCR_NV1;
+			val |= HCR_EL2_NV | HCR_EL2_NV1;
+
+		if (cpus_have_final_cap(ARM64_HAS_TCR2))
+			orig_tcr2 = load_guest_tcr2(vcpu);
 
 		req.hcr = val;
 		req.restore_hcr = hcr;
@@ -1526,6 +1572,9 @@ int __kvm_at_s1e2(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
 			par = SYS_PAR_EL1_F;
 			break;
 		}
+
+		if (cpus_have_final_cap(ARM64_HAS_TCR2))
+			write_sysreg_el1(orig_tcr2, SYS_TCR2);
 	}
 
 	if (unlikely(ret < 0)) {
@@ -1587,7 +1636,7 @@ int __kvm_at_s12(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
 	 * early. Same thing if {VM,DC}=={0,0}.
 	 */
 	if (compute_translation_regime(vcpu, op) == TR_EL20 ||
-	    !(vcpu_read_sys_reg(vcpu, HCR_EL2) & (HCR_VM | HCR_DC)))
+	    !(vcpu_read_sys_reg(vcpu, HCR_EL2) & (HCR_EL2_VM | HCR_EL2_DC)))
 		return 0;
 
 	/* Do the stage-2 translation */

@@ -329,6 +329,8 @@ jobs:
       part_9: ${{ steps.receipt.outputs.part_9 }}
       part_10: ${{ steps.receipt.outputs.part_10 }}
       part_11: ${{ steps.receipt.outputs.part_11 }}
+    # Stay on GitHub's machines: the emulated guests run 2-3x slower on
+    # Namespace's arm64, which makes timing-sensitive KUnit suites fail or hang.
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 180
     steps:

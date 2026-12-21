@@ -911,12 +911,26 @@ pub(crate) fn create_user_bo(
     )
 }
 
+/// Align `size` and reserve client/device unreclaimable memory for a driver-internal
+/// shmem BO (queue ring, progress page, VM status page) owned by `file_mem`.
+pub(crate) fn internal_bo_reservation(
+    size: usize,
+    ledger: &Arc<Ledger>,
+    file_mem: &Arc<FileMem>,
+) -> Result<(usize, MemReservation)> {
+    let aligned = align_bo_size(size)?;
+    let reservation = MemReservation::user(ledger, aligned as u64, file_mem)?;
+    Ok((aligned, reservation))
+}
+
 pub(crate) fn create_internal_bo(
     ddev: &AuroraDrmDevice,
     size: usize,
     readonly_mmap: bool,
+    ledger: &Arc<Ledger>,
+    file_mem: &Arc<FileMem>,
 ) -> Result<ARef<AuroraBo>> {
-    let aligned = align_bo_size(size)?;
+    let (aligned, reservation) = internal_bo_reservation(size, ledger, file_mem)?;
     let bo = AuroraBo::new(
         ddev,
         aligned,
@@ -929,7 +943,7 @@ pub(crate) fn create_internal_bo(
             owner_vm_id: 0,
             readonly_mmap,
             userptr: None,
-            reservation: MemReservation::none(),
+            reservation,
             exportable: false,
         },
     )?;

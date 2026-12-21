@@ -99,6 +99,14 @@ static void pasemi_sync_irq(struct pasemi_smbus *smbus)
 		synchronize_irq(smbus->irq);
 }
 
+static unsigned long pasemi_irq_timeout(void)
+{
+#if IS_ENABLED(CONFIG_I2C_PASEMI_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(pasemi_irq_timeout);
+#endif
+	return msecs_to_jiffies(PASEMI_TRANSFER_TIMEOUT_MS);
+}
+
 static void pasemi_reset(struct pasemi_smbus *smbus)
 {
 	u32 val = (CTL_MTR | CTL_MRR | CTL_UJM | (smbus->clk_div & CTL_CLK_M));
@@ -249,7 +257,7 @@ static int pasemi_smb_waitready(struct pasemi_smbus *smbus)
 	int err;
 
 	if (smbus->use_irq) {
-		unsigned long timeout = msecs_to_jiffies(PASEMI_TRANSFER_TIMEOUT_MS);
+		unsigned long timeout = pasemi_irq_timeout();
 		unsigned long time_left;
 		unsigned long flags;
 
