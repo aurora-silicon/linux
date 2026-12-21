@@ -472,6 +472,42 @@ fn paired_waits_fit(local: usize, foreign: usize, own: bool) -> bool {
     local + foreign + usize::from(own) <= 2
 }
 
+#[allow(clippy::too_many_arguments)]
+fn collect_non_m5_render_producers(
+    comp_slot: &StampSlot,
+    other_slot: Option<&StampSlot>,
+    fw_waits: &FwWaits,
+    rend_slot: &StampSlot,
+    paired_hal200: bool,
+    stamp_val: u64,
+    producer: Option<Fence>,
+    other_stamp: Option<u64>,
+) -> [Option<Fence>; 2] {
+    if let Some(p) = producer.as_ref() {
+        comp_slot.note_firmware_consumer(p);
+        rend_slot.set_producer(stamp_val, p);
+    }
+    let mut saved = [producer, None];
+    if paired_hal200 {
+        if let (Some(slot), Some(stamp)) = (other_slot, other_stamp) {
+            if let Some(p) = slot.pending_fence(stamp) {
+                slot.note_firmware_consumer(&p);
+                rend_slot.set_producer(stamp_val, &p);
+                saved[1] = Some(p);
+            }
+        }
+    }
+    if let Some(p) = fw_waits.first_foreign_fence(None) {
+        rend_slot.set_producer(stamp_val, &p);
+        if !saved.iter().flatten().any(|s| s.raw() == p.raw()) {
+            if let Some(dst) = saved.iter_mut().find(|slot| slot.is_none()) {
+                *dst = Some(p);
+            }
+        }
+    }
+    saved
+}
+
 pub(crate) const fn prepare_on_worker(ready: bool, from_kick: bool) -> bool { !ready && from_kick }
 pub(crate) fn g17p_render_power_waits(
     registered: Option<u8>, prio: u8, release_pending: bool,
@@ -10403,28 +10439,15 @@ impl Queue {
             paired_hal200: bool, stamp_val: u64, producer: Option<Fence>,
             other_stamp: Option<u64>,
         ) {
-            if let Some(p) = producer.as_ref() {
-                q.stamp_slot.note_firmware_consumer(p);
-                rend_slot.set_producer(stamp_val, p);
-            }
-            let mut saved = [producer, None];
-            if paired_hal200 {
-                let other = if other_pair == 0 { Some(&*q.render_stamp_slot) } else {
+            let other = paired_hal200.then(|| {
+                if other_pair == 0 { Some(&*q.render_stamp_slot) } else {
                     g.render_sibling.as_ref().map(|s| &*s.slot)
-                };
-                if let (Some(slot), Some(stamp)) = (other, other_stamp) {
-                    if let Some(p) = slot.pending_fence(stamp) {
-                        slot.note_firmware_consumer(&p);
-                        rend_slot.set_producer(stamp_val, &p);
-                        saved[1] = Some(p);
-                    }
                 }
-                if let Some(p) = fw_waits.first_foreign_fence(None) {
-                    rend_slot.set_producer(stamp_val, &p);
-                    let index = usize::from(saved[0].is_some());
-                    saved[index] = Some(p);
-                }
-            }
+            }).flatten();
+            let saved = collect_non_m5_render_producers(
+                &q.stamp_slot, other, fw_waits, rend_slot, paired_hal200, stamp_val, producer,
+                other_stamp,
+            );
             g.retain(render_engine(rend_pair), stamp_val, cmd, saved);
         }
         if !is_m5 {
@@ -15556,6 +15579,101 @@ mod render_overlap_tests {
         assert!(should_defer_tvb(&Ok(()), 10, 20));
         assert!(should_defer_tvb(&Err(ENOMEM), 20, 20));
         assert!(should_defer_tvb(&Err(ENOSPC), 20, 20));
+    }
+    #[test]
+    fn test_non_m5_render_retains_foreign_fence() {
+        let mk_slot = |qid| {
+            Arc::pin_init(StampSlot::new(qid, core::ptr::null_mut()), GFP_KERNEL).unwrap()
+        };
+        let export = |f: &Fence, qid: u32, ts: u64, render: bool| {
+            fence::export_source(
+                f,
+                FwSource { qid, ts, render, vm: 7, gen: 1, has_host_ts: false },
+            );
+        };
+
+        /*
+         * Single-pair HAL200 (paired_hal200 == false, e.g. T6041 with one render pair):
+         * both a local compute producer and a foreign cross-queue FwWaits producer must be
+         * stored in Retained.producers and attached to rend_slot.set_producer().
+         */
+        let comp_slot = mk_slot(32);
+        let foreign_slot = mk_slot(33);
+        let rend_slot = mk_slot(1);
+        let (local_comp, s_comp) = comp_slot.push(true).unwrap();
+        let (foreign, _s_for) = foreign_slot.push(true).unwrap();
+        export(&foreign, 33, 5, false);
+        let mut fw_waits = FwWaits::new();
+        assert!(fw_waits.adopt(&foreign, 7, false));
+        assert!(g17p_fw_wait_representable(fw_waits.live_foreign_count(None), false));
+
+        let (rend_f, s_rend) = rend_slot.push(false).unwrap();
+        let saved = collect_non_m5_render_producers(
+            &comp_slot, None, &fw_waits, &rend_slot, false, s_rend,
+            Some(local_comp.clone()), None,
+        );
+        let retained = Retained { stamp: s_rend, cmd: DecodedCmd::zeroed(), producers: saved };
+        assert_eq!(retained.producers[0].as_ref().map(|f| f.raw()), Some(local_comp.raw()));
+        assert_eq!(retained.producers[1].as_ref().map(|f| f.raw()), Some(foreign.raw()));
+
+        /* Fault on the foreign producer must cancel the render even when local compute passes. */
+        assert_eq!(comp_slot.retire_hardirq(s_comp, 1), 1);
+        foreign_slot.abort_all(EIO);
+        assert_eq!(rend_slot.retire_hardirq(s_rend, 2), 1);
+        assert_eq!(shim::fence_error(rend_f.raw()), ECANCELED.to_errno());
+
+        /* Single-pair with no local compute producer stores the foreign fence in slot 0. */
+        let foreign_slot2 = mk_slot(34);
+        let (foreign2, _) = foreign_slot2.push(true).unwrap();
+        export(&foreign2, 34, 6, false);
+        let mut fw_waits2 = FwWaits::new();
+        assert!(fw_waits2.adopt(&foreign2, 7, false));
+        let (rend_f2, s_rend2) = rend_slot.push(false).unwrap();
+        let saved2 = collect_non_m5_render_producers(
+            &comp_slot, None, &fw_waits2, &rend_slot, false, s_rend2, None, None,
+        );
+        assert_eq!(saved2[0].as_ref().map(|f| f.raw()), Some(foreign2.raw()));
+        assert!(saved2[1].is_none());
+        foreign_slot2.abort_all(EIO);
+        assert_eq!(rend_slot.retire_hardirq(s_rend2, 3), 1);
+        assert_eq!(shim::fence_error(rend_f2.raw()), ECANCELED.to_errno());
+
+        /*
+         * Paired HAL200 (paired_hal200 == true) with sibling render producer in saved[1]
+         * and no local compute producer places the foreign fence in saved[0], and when both
+         * slots are already occupied it neither overflows nor clobbers saved[1].
+         */
+        let other_slot = mk_slot(3);
+        let foreign_slot3 = mk_slot(35);
+        let (other_f, s_other) = other_slot.push(false).unwrap();
+        let (foreign3, _) = foreign_slot3.push(true).unwrap();
+        export(&foreign3, 35, 7, false);
+        let mut fw_waits3 = FwWaits::new();
+        assert!(fw_waits3.adopt(&foreign3, 7, false));
+        let (rend_f3, s_rend3) = rend_slot.push(false).unwrap();
+        let saved3 = collect_non_m5_render_producers(
+            &comp_slot, Some(&other_slot), &fw_waits3, &rend_slot, true, s_rend3,
+            None, Some(s_other),
+        );
+        assert_eq!(saved3[0].as_ref().map(|f| f.raw()), Some(foreign3.raw()));
+        assert_eq!(saved3[1].as_ref().map(|f| f.raw()), Some(other_f.raw()));
+
+        let (local_comp2, _) = comp_slot.push(true).unwrap();
+        let (rend_f4, s_rend4) = rend_slot.push(false).unwrap();
+        let saved4 = collect_non_m5_render_producers(
+            &comp_slot, Some(&other_slot), &fw_waits3, &rend_slot, true, s_rend4,
+            Some(local_comp2.clone()), Some(s_other),
+        );
+        assert_eq!(saved4[0].as_ref().map(|f| f.raw()), Some(local_comp2.raw()));
+        assert_eq!(saved4[1].as_ref().map(|f| f.raw()), Some(other_f.raw()));
+
+        foreign_slot3.abort_all(EIO);
+        assert_eq!(rend_slot.retire_hardirq(s_rend3, 4), 1);
+        assert_eq!(shim::fence_error(rend_f3.raw()), ECANCELED.to_errno());
+        assert_eq!(rend_slot.retire_hardirq(s_rend4, 5), 1);
+        assert_eq!(shim::fence_error(rend_f4.raw()), 0);
+        other_slot.abort_all(ECANCELED);
+        comp_slot.abort_all(ECANCELED);
     }
 }
 
