@@ -3633,7 +3633,10 @@ static int apr_open(struct file *file)
 err_m2m:
 	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
 err_ctrls:
+	v4l2_fh_exit(&ctx->fh);
 	v4l2_ctrl_handler_free(&ctx->hdl);
+	kfree(ctx);
+	return ret;
 err_fh:
 	v4l2_fh_exit(&ctx->fh);
 	kfree(ctx);
@@ -3648,9 +3651,9 @@ static int apr_release(struct file *file)
 	mutex_lock(&apr->vdev_lock);
 	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
 	mutex_unlock(&apr->vdev_lock);
-	v4l2_ctrl_handler_free(&ctx->hdl);
 	v4l2_fh_del(&ctx->fh, file);
 	v4l2_fh_exit(&ctx->fh);
+	v4l2_ctrl_handler_free(&ctx->hdl);
 	kfree(ctx);
 	return 0;
 }
@@ -4337,6 +4340,55 @@ unsigned int apr_kunit_parked(struct apr_dev *apr, bool decode)
 	return n;
 }
 EXPORT_SYMBOL_IF_KUNIT(apr_kunit_parked);
+
+int apr_kunit_release_with_ctrl_event(struct apr_dev *apr)
+{
+	struct apr_ctx *ctx;
+	struct file file = {};
+	struct v4l2_event_subscription sub = {
+		.type = V4L2_EVENT_CTRL,
+		.id = V4L2_CID_MPEG_VIDEO_PRORES_PROFILE,
+	};
+	int ret;
+
+	spin_lock_init(&apr->enc_vdev.fh_lock);
+	INIT_LIST_HEAD(&apr->enc_vdev.fh_list);
+	v4l2_prio_init(&apr->v4l2_dev.prio);
+	apr->enc_vdev.prio = &apr->v4l2_dev.prio;
+
+	ctx = kzalloc_obj(*ctx, GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+	ctx->apr = apr;
+	ctx->file = &file;
+	apr_reset_fmts(ctx);
+	v4l2_fh_init(&ctx->fh, &apr->enc_vdev);
+
+	ret = apr_init_ctrls(ctx);
+	if (ret) {
+		v4l2_fh_exit(&ctx->fh);
+		kfree(ctx);
+		return ret;
+	}
+	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(apr->m2m_dev, ctx, apr_queue_init);
+	if (IS_ERR(ctx->fh.m2m_ctx)) {
+		ret = PTR_ERR(ctx->fh.m2m_ctx);
+		v4l2_fh_exit(&ctx->fh);
+		v4l2_ctrl_handler_free(&ctx->hdl);
+		kfree(ctx);
+		return ret;
+	}
+	v4l2_fh_add(&ctx->fh, &file);
+
+	ret = apr_subscribe_event(&ctx->fh, &sub);
+	if (ret) {
+		apr_release(&file);
+		return ret;
+	}
+
+	return apr_release(&file);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_kunit_release_with_ctrl_event);
 #endif
 
 static const struct of_device_id apr_of_match[] = {

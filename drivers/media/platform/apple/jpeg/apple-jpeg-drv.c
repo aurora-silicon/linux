@@ -1426,8 +1426,8 @@ static int aj_open(struct file *file)
 	return 0;
 
 err_ctrls:
-	v4l2_ctrl_handler_free(&ctx->hdl);
 	v4l2_fh_exit(&ctx->fh);
+	v4l2_ctrl_handler_free(&ctx->hdl);
 	kfree(ctx);
 	return ret;
 }
@@ -1440,9 +1440,9 @@ static int aj_release(struct file *file)
 	mutex_lock(&jpeg->lock);
 	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
 	mutex_unlock(&jpeg->lock);
-	v4l2_ctrl_handler_free(&ctx->hdl);
 	v4l2_fh_del(&ctx->fh, file);
 	v4l2_fh_exit(&ctx->fh);
+	v4l2_ctrl_handler_free(&ctx->hdl);
 	kfree(ctx);
 	return 0;
 }
@@ -1942,6 +1942,62 @@ void aj_kunit_get_dec_state(struct apple_jpeg_ctx *ctx, bool *stalled,
 	spin_unlock_irqrestore(&ctx->drain_lock, flags);
 }
 EXPORT_SYMBOL_IF_KUNIT(aj_kunit_get_dec_state);
+
+int aj_kunit_release_with_ctrl_event(struct apple_jpeg *jpeg)
+{
+	struct apple_jpeg_ctx *ctx;
+	struct file file = {};
+	struct v4l2_event_subscription sub = {
+		.type = V4L2_EVENT_CTRL,
+		.id = V4L2_CID_JPEG_COMPRESSION_QUALITY,
+	};
+	int ret;
+
+	spin_lock_init(&jpeg->vdev.fh_lock);
+	INIT_LIST_HEAD(&jpeg->vdev.fh_list);
+	v4l2_prio_init(&jpeg->v4l2_dev.prio);
+	jpeg->vdev.prio = &jpeg->v4l2_dev.prio;
+
+	ctx = kzalloc_obj(*ctx, GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+	ctx->jpeg = jpeg;
+	ctx->file = &file;
+	spin_lock_init(&ctx->drain_lock);
+	v4l2_fh_init(&ctx->fh, &jpeg->vdev);
+
+	v4l2_ctrl_handler_init(&ctx->hdl, 2);
+	ctx->quality = v4l2_ctrl_new_std(&ctx->hdl, &aj_ctrl_ops,
+					 V4L2_CID_JPEG_COMPRESSION_QUALITY, 1, 100, 1, 75);
+	ctx->restart = v4l2_ctrl_new_std(&ctx->hdl, &aj_ctrl_ops,
+					 V4L2_CID_JPEG_RESTART_INTERVAL, 0, U16_MAX, 1, 0);
+	if (ctx->hdl.error) {
+		ret = ctx->hdl.error;
+		v4l2_fh_exit(&ctx->fh);
+		v4l2_ctrl_handler_free(&ctx->hdl);
+		kfree(ctx);
+		return ret;
+	}
+	ctx->fh.ctrl_handler = &ctx->hdl;
+	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(jpeg->m2m_dev, ctx, aj_queue_init);
+	if (IS_ERR(ctx->fh.m2m_ctx)) {
+		ret = PTR_ERR(ctx->fh.m2m_ctx);
+		v4l2_fh_exit(&ctx->fh);
+		v4l2_ctrl_handler_free(&ctx->hdl);
+		kfree(ctx);
+		return ret;
+	}
+	v4l2_fh_add(&ctx->fh, &file);
+
+	ret = aj_subscribe_event(&ctx->fh, &sub);
+	if (ret) {
+		aj_release(&file);
+		return ret;
+	}
+
+	return aj_release(&file);
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_release_with_ctrl_event);
 #endif
 
 static const struct of_device_id aj_of_match[] = {

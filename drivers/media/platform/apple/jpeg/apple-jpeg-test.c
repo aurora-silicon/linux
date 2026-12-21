@@ -2420,6 +2420,45 @@ static void apple_jpeg_decode_chroma_stride_tile_bound_test(struct kunit *test)
 	}
 }
 
+static void apple_jpeg_release_ctrl_event_cleanup(void *data)
+{
+	v4l2_m2m_release(data);
+}
+
+static void apple_jpeg_release_ctrl_event_dummy_run(void *priv)
+{
+}
+
+static void apple_jpeg_release_unsubscribes_ctrl_events_before_ctrl_free_test(struct kunit *test)
+{
+	static const struct v4l2_m2m_ops dummy_ops = {
+		.device_run = apple_jpeg_release_ctrl_event_dummy_run,
+	};
+	struct device *dev = kunit_device_register(test, "apple-jpeg-rel-test");
+	struct v4l2_m2m_dev *m2m_dev;
+	struct apple_jpeg *jpeg;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	m2m_dev = v4l2_m2m_init(&dummy_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m2m_dev));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_jpeg_release_ctrl_event_cleanup,
+						  m2m_dev),
+			0);
+
+	jpeg = aj_kunit_alloc_dev(dev, m2m_dev);
+	KUNIT_ASSERT_NOT_NULL(test, jpeg);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, (void (*)(void *))aj_kunit_free_dev, jpeg),
+			0);
+	aj_kunit_set_variant(jpeg, &apple_jpeg_t6000);
+
+	KUNIT_EXPECT_EQ(test, aj_kunit_release_with_ctrl_event(jpeg), 0);
+#ifdef CONFIG_DEBUG_MUTEXES
+	KUNIT_EXPECT_NE(test, debug_locks, 0);
+#endif
+}
+
 static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_hwrev_test),
 	KUNIT_CASE(apple_jpeg_layout_test),
@@ -2457,6 +2496,7 @@ static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_output_seek_after_adopt_preserves_drc_restart_test),
 	KUNIT_CASE(apple_jpeg_low_quality_quant_job_test),
 	KUNIT_CASE(apple_jpeg_decode_chroma_stride_tile_bound_test),
+	KUNIT_CASE(apple_jpeg_release_unsubscribes_ctrl_events_before_ctrl_free_test),
 	{ }
 };
 
