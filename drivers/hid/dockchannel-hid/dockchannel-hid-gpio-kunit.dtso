@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/gpio/gpio.h>
+
+&{/} {
+	dchid-gpio-kunit {
+		dchid_kunit_gpio: gpio {
+			gpio-controller;
+			#gpio-cells = <2>;
+		};
+
+		enabled {
+			kiwi {
+				apple,reset-gpios = <&dchid_kunit_gpio 1 GPIO_ACTIVE_LOW>;
+				apple,power-gpios = <&dchid_kunit_gpio 2 GPIO_ACTIVE_HIGH>;
+			};
+		};
+
+		disabled {
+			kiwi {
+				status = "disabled";
+				apple,reset-gpios = <&dchid_kunit_gpio 1 GPIO_ACTIVE_LOW>;
+			};
+		};
+	};
+};

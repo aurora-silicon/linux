@@ -37,4 +37,15 @@ config HID_DOCKCHANNEL_PARSER_KUNIT_TEST
 	  oversized lengths, interface indices and acknowledgment identity.
 	  The tests run without a DockChannel or HID device.
 
+config HID_DOCKCHANNEL_GPIO_KUNIT_TEST
+	bool "KUnit tests for the DockChannel HID GPIO check" if !KUNIT_ALL_TESTS
+	depends on HID_DOCKCHANNEL=y && KUNIT=y && GPIOLIB && OF_OVERLAY
+	default KUNIT_ALL_TESTS
+	help
+	  Build tests of the probe-time check that the GPIO controllers of the
+	  interface nodes are ready. They apply a small device tree overlay and
+	  need no Apple hardware.
+
+	  If unsure, say N.
+
 endmenu

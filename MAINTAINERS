@@ -2221,6 +2221,7 @@ F:	arch/arm64/boot/dts/apple/t8140*
 F:	arch/arm64/configs/j700*.config
 F:	arch/arm64/include/asm/apple-idle.h
 F:	arch/arm64/kernel/idle-apple.S
+F:	drivers/hid/dockchannel-hid/dockchannel-hid-gpio*
 F:	drivers/hid/dockchannel-hid/dockchannel-hid-parser-test.c
 F:	drivers/hid/dockchannel-hid/dockchannel-hid-protocol*
 F:	drivers/hid/dockchannel-hid/dockchannel-hid.kunitconfig

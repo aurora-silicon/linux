@@ -2535,6 +2535,45 @@ static void dchid_teardown(struct dockchannel_hid *dchid)
 	}
 }
 
+/*
+ * Make sure the GPIOs of all enabled interfaces are available, in case we need
+ * to defer. This is necessary because MTP will request them by name later, and
+ * by then it's too late to defer the probe.
+ */
+static int dchid_check_child_gpios(struct device_node *np)
+{
+	struct device_node *child;
+	struct property *prop;
+
+	for_each_available_child_of_node(np, child) {
+		for_each_property_of_node(child, prop) {
+			size_t len = strlen(prop->name);
+			char con_id[MAX_GPIO_NAME];
+			struct gpio_desc *gpio;
+
+			if (len <= 12 || len - 6 >= sizeof(con_id) ||
+			    strncmp("apple,", prop->name, 6) ||
+			    strcmp("-gpios", prop->name + len - 6))
+				continue;
+
+			/* gpiolib appends the "-gpios" suffix itself. */
+			snprintf(con_id, sizeof(con_id), "%.*s", (int)(len - 6), prop->name);
+			gpio = fwnode_gpiod_get_index(&child->fwnode, con_id, 0, GPIOD_ASIS,
+						      prop->name);
+			if (IS_ERR_OR_NULL(gpio)) {
+				if (PTR_ERR(gpio) == -EPROBE_DEFER) {
+					of_node_put(child);
+					return -EPROBE_DEFER;
+				}
+			} else {
+				gpiod_put(gpio);
+			}
+		}
+	}
+
+	return 0;
+}
+
 static int dockchannel_hid_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2542,7 +2581,6 @@ static int dockchannel_hid_probe(struct platform_device *pdev)
 	struct device_node *child, *helper;
 	struct fwnode_handle *stm;
 	struct platform_device *helper_pdev;
-	struct property *prop;
 	int ret;
 
 	bool use_scm = of_device_is_compatible(dev->of_node, "apple,t8152-mtp-hid");
@@ -2592,33 +2630,9 @@ static int dockchannel_hid_probe(struct platform_device *pdev)
 		dchid->id_ready = true;
 	}
 
-	/*
-	 * First make sure all the GPIOs are available, in cased we need to defer.
-	 * This is necessary because MTP will request them by name later, and by then
-	 * it's too late to defer the probe.
-	 */
-
-	for_each_child_of_node(dev->of_node, child) {
-		for_each_property_of_node(child, prop) {
-			size_t len = strlen(prop->name);
-			struct gpio_desc *gpio;
-
-			if (len < 12 || strncmp("apple,", prop->name, 6) ||
-			    strcmp("-gpios", prop->name + len - 6))
-				continue;
-
-			gpio = fwnode_gpiod_get_index(&child->fwnode, prop->name, 0, GPIOD_ASIS,
-						      prop->name);
-			if (IS_ERR_OR_NULL(gpio)) {
-				if (PTR_ERR(gpio) == -EPROBE_DEFER) {
-					of_node_put(child);
-					return -EPROBE_DEFER;
-				}
-			} else {
-				gpiod_put(gpio);
-			}
-		}
-	}
+	ret = dchid_check_child_gpios(dev->of_node);
+	if (ret)
+		return ret;
 
 	/*
 	 * With power method 2 the host drives the multi-touch AFE reset line
@@ -2999,4 +3013,8 @@ MODULE_LICENSE("Dual MIT/GPL");
 
 #if IS_ENABLED(CONFIG_HID_DOCKCHANNEL_PARSER_KUNIT_TEST)
 #include "dockchannel-hid-parser-test.c"
+#endif
+
+#if IS_ENABLED(CONFIG_HID_DOCKCHANNEL_GPIO_KUNIT_TEST)
+#include "dockchannel-hid-gpio-test.c"
 #endif
