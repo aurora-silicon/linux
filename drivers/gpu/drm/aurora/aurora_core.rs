@@ -15319,42 +15319,70 @@ mod tests {
         checks!(g18.has_sksm_gtp_slices());
         eqs!(queue::sksm_render_doorbell_dm(true, !g18.is_hal400()) => 2);
 
-        /* HAL400 UMA plan: valid 12-USC geometry + strict EINVAL on unsupported USC counts. */
-        let plan = ok!(hal400::UmaPlan::for_uscs(12));
+        /* HAL400 UMA plan: sparse multi-cluster SMA lanes + single-cluster + strict EINVAL. */
+        let sma = hal400::sma_masks_from_topology(&[0x3f, 0x3f], 2, 6);
+        let sma_5 = hal400::sma_masks_from_topology(&[0x1f, 0x1f], 2, 5);
+        let sma_4x10 = hal400::sma_masks_from_topology(&[0x3ff; 4], 4, 10);
         eqs!(
-            plan.dir_stride => 0x15_8000,
-            plan.dir_bytes => 0x102_0000,
-            plan.dir_resv => 0x102_4000,
-            plan.dir_gpu_off => 0x3c00,
-            plan.init_pages => 13,
-            plan.block_count => 2048,
-            plan.block_list_off => 0x102_4000,
-            plan.table_bytes => 0x110_0000,
-            plan.page_offset(0) => Some(0),
-            plan.page_offset(12) => Some(0x102_0000),
-            plan.page_offset(13) => None,
-        );
-        checks!(
-            hal400::UmaPlan::for_uscs(0).is_err(),
-            hal400::UmaPlan::for_uscs(129).is_err(),
-            queue::SksmPoolLayout::g18_with_blocks(true, 0x82_0000_0000, 24, 0).is_err(),
-            queue::SksmPoolLayout::g18_with_blocks(true, 0x82_0000_0000, 24, 129).is_err(),
-            queue::SksmPoolLayout::g18_with_blocks(true, 0x82_0000_0000, 0, 12).is_err(),
-            resources::PoolGeometry::g18(24, 0).is_err(),
-            resources::PoolGeometry::g18(0, 12).is_err(),
-            queue::SksmComputeLayout::new_for_spec(true, false, true, 2, 0, 0).is_err(),
+            hal400::sma_dir_lanes(sma) => 22,
+            hal400::sma_dir_lanes(sma_5) => 21,
+            hal400::sma_dir_lanes(sma_4x10) => 58,
+            hal400::sma_dir_lanes([0x3ff, 0, 0, 0]) => 10,
+            hal400::sma_dir_lanes([0; 4]) => 0,
         );
 
-        let g18_geom = ok!(resources::PoolGeometry::g18(hal400::DEFAULT_RENDER_BLOCKS, 12));
+        let plan = ok!(hal400::UmaPlan::for_topology(12, 22));
+        eqs!(
+            plan.dir_stride => 0x15_8000,
+            plan.dir_bytes => 0x1d9_0000,
+            plan.dir_resv => 0x1d9_4000,
+            plan.dir_gpu_off => 0x3c00,
+            plan.init_pages => 23,
+            plan.block_count => 2048,
+            plan.block_list_off => 0x1d9_4000,
+            plan.table_bytes => 0x1e0_0000,
+            plan.page_offset(0) => Some(0),
+            plan.page_offset(21) => Some(21 * 0x15_8000),
+            plan.page_offset(22) => Some(0x1d9_0000),
+            plan.page_offset(23) => None,
+        );
+        /* Cluster-1 SMA lanes (bits 16..21) must stay strictly below block_list_off. */
+        checks!(
+            plan.dir_gpu_off + 21 * plan.dir_stride + plan.dir_stride
+                <= plan.block_list_off as u64,
+        );
+        let single_plan = ok!(hal400::UmaPlan::for_topology(12, 12));
+        eqs!(
+            single_plan.dir_bytes => 0x102_0000,
+            single_plan.dir_resv => 0x102_4000,
+            single_plan.init_pages => 13,
+            single_plan.table_bytes => 0x110_0000,
+        );
+        checks!(
+            hal400::UmaPlan::for_topology(0, 0).is_err(),
+            hal400::UmaPlan::for_topology(129, 129).is_err(),
+            hal400::UmaPlan::for_topology(12, 11).is_err(),
+            hal400::UmaPlan::for_topology(12, 257).is_err(),
+            queue::SksmPoolLayout::g18_with_blocks(true, 0x82_0000_0000, 24, 0, 0).is_err(),
+            queue::SksmPoolLayout::g18_with_blocks(true, 0x82_0000_0000, 24, 129, 129).is_err(),
+            queue::SksmPoolLayout::g18_with_blocks(true, 0x82_0000_0000, 24, 12, 11).is_err(),
+            queue::SksmPoolLayout::g18_with_blocks(true, 0x82_0000_0000, 0, 12, 22).is_err(),
+            resources::PoolGeometry::g18(24, 0, 0).is_err(),
+            resources::PoolGeometry::g18(24, 12, 11).is_err(),
+            resources::PoolGeometry::g18(0, 12, 22).is_err(),
+            queue::SksmComputeLayout::new_for_spec(true, false, true, 2, 0, 0, 0).is_err(),
+            queue::SksmComputeLayout::new_for_spec(true, false, true, 2, 12, 11, 0).is_err(),
+        );
+
+        let g18_geom = ok!(resources::PoolGeometry::g18(hal400::DEFAULT_RENDER_BLOCKS, 12, 22));
         let g18_pool = ok!(queue::SksmPoolLayout::g18_with_blocks(
-            true, 0x82_0000_0000, hal400::DEFAULT_RENDER_BLOCKS, 12,
+            true, 0x82_0000_0000, hal400::DEFAULT_RENDER_BLOCKS, 12, 22,
         ));
         eqs!(ok!(g18_geom.backing_bytes()) => g18_pool.total);
 
-        let sma = hal400::sma_masks_from_topology(&[0x3f, 0x3f], 2, 6);
         eqs!(
             sma => [0x003f_003f, 0, 0, 0],
-            hal400::sma_masks_from_topology(&[0x1f, 0x1f], 2, 5) => [0x001f_001f, 0, 0, 0],
+            sma_5 => [0x001f_001f, 0, 0, 0],
             hal400::encode_uma_block_slot(0x82_0110_0000, 0) => Some(0x8_2011),
             hal400::encode_uma_block_slot(0x82_0110_4000, 0) => None,
             hal400::encode_uma_block_slot(0, 0) => None,
@@ -15631,7 +15659,7 @@ mod tests {
             local_size: [64, 1, 1],
             reserved: 0,
         };
-        let plan = ok!(hal400::plan_compute_uapi(&base_res, 12));
+        let plan = ok!(hal400::plan_compute_uapi(&base_res, 12, 22));
         checks!(
             plan.geometry.blocks >= 24,
             plan.geometry.blocks % 2 == 0,
@@ -15643,7 +15671,7 @@ mod tests {
                     | (u64::from(plan.g18.register_pair[1]) << 16)),
         );
         let pool_lay = ok!(queue::SksmPoolLayout::g18_with_blocks(
-            false, 0x86_0000_0000, plan.geometry.blocks, 12
+            false, 0x86_0000_0000, plan.geometry.blocks, 12, 22
         ));
         eqs!(ok!(plan.geometry.backing_bytes()) => pool_lay.total);
 
@@ -15656,15 +15684,15 @@ mod tests {
             local_bytes: 8192,
             ..base_res
         };
-        let p_v1 = ok!(hal400::plan_compute_uapi(&sh_v1, 12));
+        let p_v1 = ok!(hal400::plan_compute_uapi(&sh_v1, 12, 22));
         sh_v1.local_bytes = 8193;
-        eqs!(hal400::plan_compute_uapi(&sh_v1, 12).err() => Some(EINVAL));
+        eqs!(hal400::plan_compute_uapi(&sh_v1, 12, 22).err() => Some(EINVAL));
         let sh_v2 = uapi::drm_aurora_g18_compute_resources {
             version: 2,
             local_bytes: 32768,
             ..sh_v1
         };
-        let p_v2 = ok!(hal400::plan_compute_uapi(&sh_v2, 12));
+        let p_v2 = ok!(hal400::plan_compute_uapi(&sh_v2, 12, 22));
         eqs!(p_v1 => p_v2);
 
         /* Unknown local geometry requires local_size == [0; 3]. */
@@ -15673,13 +15701,13 @@ mod tests {
             local_size: [0; 3],
             ..base_res
         };
-        checks!(hal400::plan_compute_uapi(&unk_ok, 12).is_ok());
+        checks!(hal400::plan_compute_uapi(&unk_ok, 12, 22).is_ok());
         let unk_bad = uapi::drm_aurora_g18_compute_resources {
             flags: 1 | 8,
             local_size: [1, 1, 1],
             ..base_res
         };
-        eqs!(hal400::plan_compute_uapi(&unk_bad, 12).err() => Some(EINVAL));
+        eqs!(hal400::plan_compute_uapi(&unk_bad, 12, 22).err() => Some(EINVAL));
 
         /* Constant scratch is rejected with EOPNOTSUPP; malformed metadata with EINVAL. */
         let const_scratch = uapi::drm_aurora_g18_compute_resources {
@@ -15689,7 +15717,7 @@ mod tests {
             constant_staging_16: 8,
             ..base_res
         };
-        eqs!(hal400::plan_compute_uapi(&const_scratch, 12).err() => Some(EOPNOTSUPP));
+        eqs!(hal400::plan_compute_uapi(&const_scratch, 12, 22).err() => Some(EOPNOTSUPP));
         for bad in [
             uapi::drm_aurora_g18_compute_resources { version: 0, ..base_res },
             uapi::drm_aurora_g18_compute_resources { version: 3, ..base_res },
@@ -15701,7 +15729,7 @@ mod tests {
             uapi::drm_aurora_g18_compute_resources { imageblock_stride: 16, ..base_res },
             uapi::drm_aurora_g18_compute_resources { local_size: [32, 32, 2], ..base_res },
         ] {
-            eqs!(hal400::plan_compute_uapi(&bad, 12).err() => Some(EINVAL));
+            eqs!(hal400::plan_compute_uapi(&bad, 12, 22).err() => Some(EINVAL));
         }
 
         /* Monotonic high-water-mark union expands blocks when combined demand + SMA grows. */
@@ -15713,9 +15741,9 @@ mod tests {
 
         /* Packet decode: accepted on HAL400 compute, refused EOPNOTSUPP on M5 or render. */
         let g18_spec = ok!(chip::lookup_by_id(0x8152));
-        let g18_lim = ring::RenderLimits::for_queue_uscs(g18_spec, 1, 12);
+        let g18_lim = ring::RenderLimits::for_queue_uscs(g18_spec, 1, 12, 22);
         let m5_spec = ok!(chip::lookup_by_id(0x8142));
-        let m5_lim = ring::RenderLimits::for_queue_uscs(m5_spec, 1, 10);
+        let m5_lim = ring::RenderLimits::for_queue_uscs(m5_spec, 1, 10, 10);
         let hdr_sz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
         let comp_sz = core::mem::size_of::<uapi::drm_aurora_pkt_compute>();
         let sub_sz = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
@@ -15843,9 +15871,9 @@ mod tests {
 
         /* Packet decode: accepted on HAL400 render, refused EOPNOTSUPP on M5. */
         let g18_spec = ok!(chip::lookup_by_id(0x8152));
-        let g18_lim = ring::RenderLimits::for_queue_uscs(g18_spec, 1, 12);
+        let g18_lim = ring::RenderLimits::for_queue_uscs(g18_spec, 1, 12, 22);
         let m5_spec = ok!(chip::lookup_by_id(0x8142));
-        let m5_lim = ring::RenderLimits::for_queue_uscs(m5_spec, 1, 10);
+        let m5_lim = ring::RenderLimits::for_queue_uscs(m5_spec, 1, 10, 10);
         let hdr_sz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
         let rend_sz = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
         let sub_sz = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
@@ -15897,10 +15925,16 @@ mod tests {
 
     #[test]
     fn test_hal400_compute_pool_scrub_rebuilds_uma_block_list() {
-        for (uscs, qid, want_list_off) in [(12u32, 34u32, 0x102_4000usize), (20, 35, 0x104_4000)] {
-            let plan = ok!(hal400::UmaPlan::for_uscs(uscs));
+        for (uscs, dir_lanes, qid, want_list_off) in [
+            (12u32, 22u32, 34u32, 0x1d9_4000usize),
+            (20, 26, 35, 0x152_4000),
+            (12, 12, 34, 0x102_4000),
+        ] {
+            let plan = ok!(hal400::UmaPlan::for_topology(uscs, dir_lanes));
             eqs!(plan.block_list_off => want_list_off);
-            let lay = ok!(queue::SksmComputeLayout::new_for_spec(true, false, true, 2, uscs, qid));
+            let lay = ok!(queue::SksmComputeLayout::new_for_spec(
+                true, false, true, 2, uscs, dir_lanes, qid,
+            ));
             let pool = lay.pool();
             let (pool_gva, pool_bytes) = lay.range(queue::CompObj::Pool);
             eqs!(
@@ -15974,7 +16008,7 @@ mod tests {
         }
 
         /* Non-HAL400 M5 compute layout still rebuilds its M5 tables via the same scrub path. */
-        let m5_lay = ok!(queue::SksmComputeLayout::new_for_spec(true, false, false, 2, 20, 34));
+        let m5_lay = ok!(queue::SksmComputeLayout::new_for_spec(true, false, false, 2, 20, 20, 34));
         let m5_pool = m5_lay.pool();
         let m5_mem = ok!(kernel::sync::Arc::new(
             ok!(shim::PinnedPages::new_mapped(core::ptr::null_mut(), m5_pool.total)),

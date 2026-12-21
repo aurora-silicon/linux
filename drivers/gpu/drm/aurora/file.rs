@@ -637,7 +637,11 @@ impl AuroraFile {
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RESOURCES);
         }
         if reg.spec.is_hal400()
-            && crate::hal400::UmaPlan::for_uscs(reg.topo.num_cores_total).is_ok()
+            && crate::hal400::UmaPlan::for_topology(
+                reg.topo.num_cores_total,
+                reg.fw.g18_dir_lanes(),
+            )
+            .is_ok()
         {
             args.feat_compat |= u64::from(
                 uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_COMPUTE_RESOURCES,
