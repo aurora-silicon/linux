@@ -701,6 +701,46 @@ static int isp_alloc_discard(struct apple_isp *isp)
 	return 0;
 }
 
+static int isp_alloc_meta_surfaces(struct apple_isp *isp)
+{
+	struct isp_surf *meta[ISP_MAX_BUFFERS];
+	struct isp_surf *capmeta[ISP_CAPMETA_BUFFERS] = {};
+	unsigned int num_meta = 0, num_capmeta = 0;
+	unsigned long flags;
+	u32 size;
+
+	lockdep_assert_held(&isp->video_lock);
+	if (isp->meta_surfs[0])
+		return 0;
+
+	size = isp_has_p010(isp) ? 0x8000 : isp->hw->meta_size;
+	for (; num_meta < ARRAY_SIZE(meta); num_meta++) {
+		meta[num_meta] = isp_alloc_surface_vmap(isp, size);
+		if (!meta[num_meta])
+			goto err_free;
+	}
+
+	/* Only the firmware reads and writes these, so they need no vmap. */
+	for (; num_capmeta < isp_num_capmeta(isp); num_capmeta++) {
+		capmeta[num_capmeta] = isp_alloc_surface(isp, isp->hw->capture_meta_size);
+		if (!capmeta[num_capmeta])
+			goto err_free;
+	}
+
+	spin_lock_irqsave(&isp->buf_lock, flags);
+	memcpy(isp->meta_surfs, meta, sizeof(meta));
+	memcpy(isp->capmeta_surfs, capmeta, sizeof(capmeta));
+	spin_unlock_irqrestore(&isp->buf_lock, flags);
+	return 0;
+
+err_free:
+	while (num_capmeta)
+		isp_free_surface(isp, capmeta[--num_capmeta]);
+	while (num_meta)
+		isp_free_surface(isp, meta[--num_meta]);
+	return -ENOMEM;
+}
+
 static int apple_isp_start_streaming(struct apple_isp *isp)
 {
 	unsigned long flags;
@@ -716,12 +756,15 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 	if (err)
 		return err;
 
+	err = isp_alloc_meta_surfaces(isp);
+	if (err)
+		goto unadmit;
+
 	err = apple_isp_start_camera(isp);
 	if (err) {
 		dev_err(isp->dev, "failed to start camera: %d\n", err);
 		isp_ane_stream_failed(isp);
-		apple_isp_capture_unadmit(isp);
-		return err;
+		goto unadmit;
 	}
 
 	err = isp_alloc_discard(isp);
@@ -782,6 +825,7 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 stop_camera:
 	apple_isp_stop_camera(isp);
 	isp_free_discard(isp);
+unadmit:
 	apple_isp_capture_unadmit(isp);
 	return err;
 }
@@ -1675,28 +1719,6 @@ int apple_isp_setup_video(struct apple_isp *isp)
 	INIT_WORK(&isp->refill_work, isp_refill_work);
 	isp->frame_rate = ISP_FRAME_RATE_DEFAULT;
 
-	for (int i = 0; i < ARRAY_SIZE(isp->meta_surfs); i++) {
-		isp->meta_surfs[i] =
-			isp_alloc_surface_vmap(isp, isp_has_p010(isp) ? 0x8000 :
-						   isp->hw->meta_size);
-		if (!isp->meta_surfs[i]) {
-			isp_err(isp, "failed to alloc meta surface\n");
-			err = -ENOMEM;
-			goto surf_cleanup;
-		}
-	}
-
-	/* Only the firmware reads and writes these, so they need no vmap. */
-	for (int i = 0; i < isp_num_capmeta(isp); i++) {
-		isp->capmeta_surfs[i] =
-			isp_alloc_surface(isp, isp->hw->capture_meta_size);
-		if (!isp->capmeta_surfs[i]) {
-			isp_err(isp, "failed to alloc capture meta surface\n");
-			err = -ENOMEM;
-			goto surf_cleanup;
-		}
-	}
-
 	isp->mdev.dev = isp->dev;
 	strscpy(isp->mdev.model, APPLE_ISP_DEVICE_NAME,
 		sizeof(isp->mdev.model));
@@ -1849,8 +1871,6 @@ ctrl_free:
 	media_device_unregister(&isp->mdev);
 media_cleanup:
 	media_device_cleanup(&isp->mdev);
-surf_cleanup:
-	isp_free_meta_surfaces(isp);
 
 	return err;
 }
