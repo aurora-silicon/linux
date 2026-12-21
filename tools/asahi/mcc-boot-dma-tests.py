@@ -273,7 +273,8 @@ static void device_initial_probe(struct device *d) { }
 static void put_device(struct device *d) { }
 struct work_struct { int unused; };
 #define DECLARE_WORK(n, f) struct work_struct n
-static void schedule_work(struct work_struct *w) { }
+static int scheduled;
+static void schedule_work(struct work_struct *w) { scheduled++; }
 struct notifier_block { int (*notifier_call)(struct notifier_block *, unsigned long, void *); };
 #define NOTIFY_DONE 0
 #define NOTIFY_OK 1
@@ -337,6 +338,17 @@ int main(void)
 	enable();
 	apple_mcc_boot_dma_unregister(&c);
 	assert(detach(&dcp) == 0 && detach(&mcc) == 0);
+	/* Deferred consumer wakes once boot scanout retires (e.g. headless DCP). */
+	assert(apple_mcc_boot_scanout_reserve(&dcp) == 0);
+	assert(apple_mcc_boot_scanout_ready(&dev, &dcp) == -EPROBE_DEFER);
+	assert(scheduled == 0 && !list_empty(&waiting_consumers));
+	apple_mcc_boot_scanout_retired(&dcp);
+	assert(scheduled == 1 && list_empty(&waiting_consumers) && !list_empty(&retry_consumers));
+	assert(apple_mcc_boot_scanout_ready(&dev, &dcp) == 0);
+	apple_mcc_retry(&retry_work);
+	assert(list_empty(&retry_consumers));
+	/* Clean up the scanout record before remaining detach checks. */
+	assert(detach(&dcp) == 0);
 	assert(dcp.refs == 0 && mcc.refs == 0);
 	return 0;
 }
@@ -452,6 +464,23 @@ int main(void)
 	probe();
 	m.retained = apple_mcc_t8122_hw.retained;
 	m.s2idle_slc_off = apple_mcc_t8122_hw.s2idle_slc_off;
+	suspend_via_fw = false;
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	assert(apple_mcc_suspend_noirq(&pdev) == 0 && alloc_on && m.enabled && !m.sleep_disabled && !m.s2idle_disabled);
+	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && m.enabled);
+	suspend_via_fw = true;
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	assert(apple_mcc_suspend_noirq(&pdev) == 0 && !alloc_on && m.sleep_disabled && !m.s2idle_disabled);
+	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && m.enabled);
+	assert(!locked);
+
+	/* T6031 keeps SLC on across s2idle, and flushes/re-enables across deep sleep. */
+	probe();
+	m.retained = apple_mcc_t6031_hw.retained;
+	m.amcc_planes = apple_mcc_t6031_hw.amcc_planes;
+	m.slc_status_on = apple_mcc_t6031_hw.slc_status_on;
+	m.s2idle_slc_off = apple_mcc_t6031_hw.s2idle_slc_off;
+	assert(m.retained && m.amcc_planes == 4 && m.slc_status_on == 0x18c0 && !m.s2idle_slc_off);
 	suspend_via_fw = false;
 	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
 	assert(apple_mcc_suspend_noirq(&pdev) == 0 && alloc_on && m.enabled && !m.sleep_disabled && !m.s2idle_disabled);

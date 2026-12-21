@@ -17,6 +17,10 @@
 #include "zoned.h"
 #include "file-item.h"
 #include "raid-stripe-tree.h"
+#ifdef CONFIG_BTRFS_FS_RUN_SANITY_TESTS
+#include "disk-io.h"
+#include "tests/btrfs-tests.h"
+#endif
 
 /*
  * Split large single-stripe verified reads into 112 KiB chunks with up to a
@@ -38,15 +42,9 @@ struct btrfs_failed_bio {
 	atomic_t repair_count;
 };
 
-/* Is this a data path I/O that needs storage layer checksum and repair? */
-static inline bool is_data_bbio(const struct btrfs_bio *bbio)
-{
-	return bbio->inode && is_data_inode(bbio->inode);
-}
-
 static bool bbio_has_ordered_extent(const struct btrfs_bio *bbio)
 {
-	return is_data_bbio(bbio) && btrfs_op(&bbio->bio) == BTRFS_MAP_WRITE;
+	return is_data_inode(bbio->inode) && btrfs_op(&bbio->bio) == BTRFS_MAP_WRITE;
 }
 
 /*
@@ -154,7 +152,7 @@ void btrfs_bio_end_io(struct btrfs_bio *bbio, blk_status_t status)
 		 */
 		bbio->bio.bi_status = READ_ONCE(bbio->status);
 
-		if (bio_op(&bbio->bio) == REQ_OP_READ && is_data_bbio(bbio) &&
+		if (bio_op(&bbio->bio) == REQ_OP_READ && is_data_inode(bbio->inode) &&
 		    bbio->csum_owner == bbio && bbio->csum &&
 		    bbio->csum != bbio->csum_inline) {
 			kvfree(bbio->csum);
@@ -248,30 +246,13 @@ static void btrfs_end_repair_bio(struct btrfs_bio *repair_bbio,
 	struct btrfs_failed_bio *fbio = repair_bbio->private;
 	struct btrfs_inode *inode = repair_bbio->inode;
 	struct btrfs_fs_info *fs_info = inode->root->fs_info;
-	/*
-	 * We can not move forward the saved_iter, as it will be later
-	 * utilized by repair_bbio again.
-	 */
-	struct bvec_iter saved_iter = repair_bbio->saved_iter;
-	const u32 step = min(fs_info->sectorsize, PAGE_SIZE);
-	const u64 logical = repair_bbio->saved_iter.bi_sector << SECTOR_SHIFT;
-	const u32 nr_steps = repair_bbio->saved_iter.bi_size / step;
 	int mirror = repair_bbio->mirror_num;
-	phys_addr_t paddrs[BTRFS_MAX_BLOCKSIZE / PAGE_SIZE];
-	phys_addr_t paddr;
-	unsigned int slot = 0;
 
-	/* Repair bbio should be eaxctly one block sized. */
+	/* Repair bbio should be exactly one block sized. */
 	ASSERT(repair_bbio->saved_iter.bi_size == fs_info->sectorsize);
 
-	btrfs_bio_for_each_block(paddr, &repair_bbio->bio, &saved_iter, step) {
-		ASSERT(slot < nr_steps);
-		paddrs[slot] = paddr;
-		slot++;
-	}
-
 	if (repair_bbio->bio.bi_status ||
-	    !btrfs_data_csum_ok(repair_bbio, dev, 0, paddrs)) {
+	    !btrfs_bio_data_csum_ok(repair_bbio, &repair_bbio->saved_iter, dev)) {
 		bio_reset(&repair_bbio->bio, NULL, REQ_OP_READ);
 		repair_bbio->bio.bi_iter = repair_bbio->saved_iter;
 
@@ -288,9 +269,8 @@ static void btrfs_end_repair_bio(struct btrfs_bio *repair_bbio,
 
 	do {
 		mirror = prev_repair_mirror(fbio, mirror);
-		btrfs_repair_io_failure(fs_info, btrfs_ino(inode),
-				  repair_bbio->file_offset, fs_info->sectorsize,
-				  logical, paddrs, step, mirror);
+		btrfs_repair_bbio_failure(repair_bbio, &repair_bbio->saved_iter,
+					  fs_info->sectorsize, mirror);
 	} while (mirror != fbio->bbio->mirror_num);
 
 done:
@@ -306,25 +286,21 @@ done:
  * read succeeded to restore the redundancy.
  */
 static struct btrfs_failed_bio *repair_one_sector(struct btrfs_bio *failed_bbio,
-						  u32 bio_offset,
-						  phys_addr_t paddrs[],
+						  const struct bvec_iter *orig_iter,
 						  struct btrfs_failed_bio *fbio)
 {
 	struct btrfs_inode *inode = failed_bbio->inode;
 	struct btrfs_fs_info *fs_info = inode->root->fs_info;
-	const u32 sectorsize = fs_info->sectorsize;
-	const u32 step = min(fs_info->sectorsize, PAGE_SIZE);
-	const u32 nr_steps = sectorsize / step;
-	/*
-	 * For bs > ps cases, the saved_iter can be partially moved forward.
-	 * In that case we should round it down to the block boundary.
-	 */
-	const u64 logical = round_down(failed_bbio->saved_iter.bi_sector << SECTOR_SHIFT,
-				       sectorsize);
 	struct btrfs_bio *repair_bbio;
 	struct bio *repair_bio;
+	struct bvec_iter iter = *orig_iter;
+	const u32 sectorsize = fs_info->sectorsize;
+	const u32 bio_offset = ((iter.bi_sector - failed_bbio->saved_iter.bi_sector) <<
+				SECTOR_SHIFT);
+	const u64 logical = (iter.bi_sector << SECTOR_SHIFT);
 	int num_copies;
 	int mirror;
+	u32 cur = 0;
 
 	btrfs_debug(fs_info, "repair read error: read error at %llu",
 		    failed_bbio->file_offset + bio_offset);
@@ -345,17 +321,21 @@ static struct btrfs_failed_bio *repair_one_sector(struct btrfs_bio *failed_bbio,
 
 	atomic_inc(&fbio->repair_count);
 
-	repair_bio = bio_alloc_bioset(NULL, nr_steps, REQ_OP_READ, GFP_NOFS,
-				      &btrfs_repair_bioset);
+	repair_bio = bio_alloc_bioset(NULL, max(1, sectorsize >> PAGE_SHIFT),
+				      REQ_OP_READ, GFP_NOFS, &btrfs_repair_bioset);
 	repair_bio->bi_iter.bi_sector = logical >> SECTOR_SHIFT;
-	for (int i = 0; i < nr_steps; i++) {
+	while (cur < sectorsize) {
+		struct page *page = bio_iter_page(&failed_bbio->bio, iter);
+		const u32 pg_off = bio_iter_offset(&failed_bbio->bio, iter);
+		const u32 cur_len = min(bio_iter_len(&failed_bbio->bio, iter),
+					sectorsize - cur);
 		int ret;
 
-		ASSERT(offset_in_page(paddrs[i]) + step <= PAGE_SIZE);
+		ret = bio_add_page(repair_bio, page, cur_len, pg_off);
+		ASSERT(ret == cur_len);
 
-		ret = bio_add_page(repair_bio, phys_to_page(paddrs[i]), step,
-				   offset_in_page(paddrs[i]));
-		ASSERT(ret == step);
+		bio_advance_iter_single(&failed_bbio->bio, &iter, cur_len);
+		cur += cur_len;
 	}
 
 	repair_bbio = btrfs_bio(repair_bio);
@@ -373,17 +353,15 @@ static void btrfs_check_read_bio(struct btrfs_bio *bbio, struct btrfs_device *de
 	struct btrfs_inode *inode = bbio->inode;
 	struct btrfs_fs_info *fs_info = inode->root->fs_info;
 	const u32 sectorsize = fs_info->sectorsize;
-	const u32 step = min(sectorsize, PAGE_SIZE);
-	const u32 nr_steps = sectorsize / step;
-	struct bvec_iter *iter = &bbio->saved_iter;
+	struct bvec_iter iter;
 	blk_status_t status = bbio->bio.bi_status;
 	struct btrfs_failed_bio *fbio = NULL;
-	phys_addr_t paddrs[BTRFS_MAX_BLOCKSIZE / PAGE_SIZE];
-	phys_addr_t paddr;
-	u32 offset = 0;
 
 	/* Read-repair requires the inode field to be set by the submitter. */
 	ASSERT(inode);
+
+	/* The original bbio should be sectorsize aligned. */
+	ASSERT(IS_ALIGNED(bbio->saved_iter.bi_size, sectorsize));
 
 	/*
 	 * Hand off repair bios to the repair code as there is no upper level
@@ -409,16 +387,10 @@ static void btrfs_check_read_bio(struct btrfs_bio *bbio, struct btrfs_device *de
 		}
 	}
 
-	btrfs_bio_for_each_block(paddr, &bbio->bio, iter, step) {
-		paddrs[(offset / step) % nr_steps] = paddr;
-		offset += step;
-
-		if (IS_ALIGNED(offset, sectorsize)) {
-			if (status ||
-			    !btrfs_data_csum_ok(bbio, dev, offset - sectorsize, paddrs))
-				fbio = repair_one_sector(bbio, offset - sectorsize,
-							 paddrs, fbio);
-		}
+	for (iter = bbio->saved_iter; iter.bi_size;
+	     bio_advance_iter(&bbio->bio, &iter, sectorsize)) {
+		if (status || !btrfs_bio_data_csum_ok(bbio, &iter, dev))
+			fbio = repair_one_sector(bbio, &iter, fbio);
 	}
 	if (!bbio->csum_owner && bbio->csum && bbio->csum != bbio->csum_inline)
 		kvfree(bbio->csum);
@@ -466,7 +438,7 @@ static void simple_end_io_work(struct work_struct *work)
 
 	if (bio_op(bio) == REQ_OP_READ) {
 		/* Metadata reads are checked and repaired by the submitter. */
-		if (is_data_bbio(bbio))
+		if (is_data_inode(bbio->inode))
 			return btrfs_check_read_bio(bbio, bbio->bio.bi_private);
 		return btrfs_bio_end_io(bbio, bbio->bio.bi_status);
 	}
@@ -480,12 +452,7 @@ static bool btrfs_try_inline_read_endio(struct btrfs_bio *bbio)
 	struct btrfs_inode *inode = bbio->inode;
 	struct btrfs_fs_info *fs_info = inode->root->fs_info;
 	const u32 sectorsize = fs_info->sectorsize;
-	const u32 step = min(sectorsize, PAGE_SIZE);
-	const u32 nr_steps = sectorsize / step;
 	struct bvec_iter iter = bbio->saved_iter;
-	phys_addr_t paddrs[BTRFS_MAX_BLOCKSIZE / PAGE_SIZE];
-	phys_addr_t paddr;
-	u32 offset = 0;
 	const u8 *csum_base = bbio->csum;
 
 	if (bbio->bio.bi_pool == &btrfs_repair_bioset ||
@@ -502,13 +469,21 @@ static bool btrfs_try_inline_read_endio(struct btrfs_bio *bbio)
 	}
 
 	if (csum_base) {
+		const u32 saved_size = bbio->saved_iter.bi_size;
+		u32 expected_sectors;
+		u32 checked_sectors = 0;
+
+		if (unlikely(!saved_size || !IS_ALIGNED(saved_size, sectorsize)))
+			return false;
+		expected_sectors = saved_size >> fs_info->sectorsize_bits;
+
 		if (!IS_ENABLED(CONFIG_HIGHMEM) &&
 		    fs_info->csum_type == BTRFS_CSUM_TYPE_CRC32 &&
 		    sectorsize <= PAGE_SIZE) {
 			const u8 *expected = csum_base;
 			struct bio_vec bvec;
 
-			bio_for_each_bvec(bvec, &bbio->bio, iter) {
+			__bio_for_each_bvec(bvec, &bbio->bio, iter, bbio->saved_iter) {
 				const u8 *addr = page_address(bvec.bv_page) +
 						 bvec.bv_offset;
 				u32 len = bvec.bv_len;
@@ -524,27 +499,26 @@ static bool btrfs_try_inline_read_endio(struct btrfs_bio *bbio)
 						return false;
 					expected += 4;
 					off += sectorsize;
+					checked_sectors++;
 				}
 			}
 		} else {
-			btrfs_bio_for_each_block(paddr, &bbio->bio, &iter, step) {
-				paddrs[(offset / step) % nr_steps] = paddr;
-				offset += step;
+			for (; iter.bi_size;
+			     bio_advance_iter(&bbio->bio, &iter, sectorsize)) {
+				u8 csum[BTRFS_CSUM_SIZE];
+				const u8 *expected = csum_base +
+					checked_sectors * fs_info->csum_size;
 
-				if (IS_ALIGNED(offset, sectorsize)) {
-					u8 csum[BTRFS_CSUM_SIZE];
-					u32 idx = (offset - sectorsize) >>
-						  fs_info->sectorsize_bits;
-					const u8 *expected = csum_base +
-						idx * fs_info->csum_size;
-
-					btrfs_calculate_block_csum_pages(fs_info, paddrs, csum);
-					if (unlikely(memcmp(csum, expected,
-							    fs_info->csum_size)))
-						return false;
-				}
+				btrfs_csum_one_bio_block(fs_info, &bbio->bio,
+							 &iter, csum);
+				if (unlikely(memcmp(csum, expected,
+						    fs_info->csum_size)))
+					return false;
+				checked_sectors++;
 			}
 		}
+		if (unlikely(checked_sectors != expected_sectors))
+			return false;
 		if (!bbio->csum_owner && bbio->csum && bbio->csum != bbio->csum_inline)
 			kvfree(bbio->csum);
 	}
@@ -564,7 +538,7 @@ static void btrfs_simple_end_io(struct bio *bio)
 	if (bio->bi_status)
 		btrfs_log_dev_io_error(bio, dev);
 
-	if (bio_op(bio) == REQ_OP_READ && is_data_bbio(bbio) &&
+	if (bio_op(bio) == REQ_OP_READ && is_data_inode(bbio->inode) &&
 	    bbio->csum_owner) {
 		struct btrfs_bio *owner = bbio->csum_owner;
 
@@ -582,7 +556,7 @@ static void btrfs_simple_end_io(struct bio *bio)
 		}
 	}
 
-	if (!bio->bi_status && is_data_bbio(bbio)) {
+	if (!bio->bi_status && is_data_inode(bbio->inode)) {
 		/*
 		 * Inline verification requires sleepable task context because
 		 * btrfs_dio_end_io() may allocate extent states and kvfree()
@@ -618,7 +592,7 @@ static void btrfs_raid56_end_io(struct bio *bio)
 
 	btrfs_bio_counter_dec(bioc->fs_info);
 	bbio->mirror_num = bioc->mirror_num;
-	if (bio_op(bio) == REQ_OP_READ && is_data_bbio(bbio))
+	if (bio_op(bio) == REQ_OP_READ && is_data_inode(bbio->inode))
 		btrfs_check_read_bio(bbio, NULL);
 	else
 		btrfs_bio_end_io(bbio, bbio->bio.bi_status);
@@ -980,7 +954,7 @@ static bool btrfs_read_needs_verify(const struct btrfs_bio *bbio)
 {
 	const struct btrfs_inode *inode = bbio->inode;
 
-	return bio_op(&bbio->bio) == REQ_OP_READ && is_data_bbio(bbio) &&
+	return bio_op(&bbio->bio) == REQ_OP_READ && is_data_inode(bbio->inode) &&
 	       !(bbio->bio.bi_opf & REQ_RAHEAD) &&
 	       !bbio->is_scrub && !(inode->flags & BTRFS_INODE_NODATASUM) &&
 	       !test_bit(BTRFS_FS_STATE_NO_DATA_CSUMS,
@@ -1050,7 +1024,7 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 		split->sync_direct_read = bbio->sync_direct_read;
 		split->saved_iter = split->bio.bi_iter;
 		split->bio.bi_opf |= REQ_NOMERGE;
-		btrfs_bio_counter_inc_blocked(fs_info);
+		btrfs_bio_counter_inc_split(fs_info);
 		btrfs_submit_bio(&split->bio, NULL, smap, mirror_num);
 		smap->physical += part_bytes;
 		csum_off += slice_csum;
@@ -1113,7 +1087,7 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 	 * our bio to the physical disk location, so we need to save the
 	 * original bytenr so we know what we're checksumming.
 	 */
-	if (bio_op(bio) == REQ_OP_WRITE && is_data_bbio(bbio))
+	if (bio_op(bio) == REQ_OP_WRITE && is_data_inode(bbio->inode))
 		bbio->orig_logical = logical;
 
 	bbio->can_use_append = btrfs_use_zone_append(bbio);
@@ -1162,7 +1136,7 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 	 * Save the iter for the end_io handler and preload the checksums for
 	 * data reads.
 	 */
-	if (bio_op(bio) == REQ_OP_READ && is_data_bbio(bbio)) {
+	if (bio_op(bio) == REQ_OP_READ && is_data_inode(bbio->inode)) {
 		bbio->saved_iter = bio->bi_iter;
 		ret = btrfs_lookup_bio_sums(bbio);
 		status = errno_to_blk_status(ret);
@@ -1171,7 +1145,7 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 	}
 
 	if (btrfs_op(bio) == BTRFS_MAP_WRITE) {
-		if (is_data_bbio(bbio) && bioc && bioc->use_rst) {
+		if (is_data_inode(bbio->inode) && bioc && bioc->use_rst) {
 			/*
 			 * No locking for the list update, as we only add to
 			 * the list in the I/O submission path, and list
@@ -1279,21 +1253,23 @@ void btrfs_submit_bbio(struct btrfs_bio *bbio, int mirror_num)
  * The I/O is issued synchronously to block the repair read completion from
  * freeing the bio.
  *
- * @ino:	Offending inode number
- * @fileoff:	File offset inside the inode
+ * @bbio:	Original bbio where the repair is needed
+ * @orig_iter:	Points to where the repair starts
  * @length:	Length of the repair write
- * @logical:	Logical address of the range
- * @paddrs:	Physical address array of the content
- * @step:	Length of for each paddrs
  * @mirror_num: Mirror number to write to. Must not be zero
  */
-int btrfs_repair_io_failure(struct btrfs_fs_info *fs_info, u64 ino, u64 fileoff,
-			    u32 length, u64 logical, const phys_addr_t paddrs[],
-			    unsigned int step, int mirror_num)
+int btrfs_repair_bbio_failure(struct btrfs_bio *bbio, const struct bvec_iter *orig_iter,
+			      u32 length, int mirror_num)
 {
-	const u32 nr_steps = DIV_ROUND_UP_POW2(length, step);
+	struct btrfs_inode *inode = bbio->inode;
+	struct btrfs_fs_info *fs_info = inode->root->fs_info;
 	struct btrfs_io_stripe smap = { 0 };
-	struct bio *bio = NULL;
+	struct bvec_iter iter = *orig_iter;
+	struct bio *repair_bio = NULL;
+	const u64 logical = iter.bi_sector << SECTOR_SHIFT;
+	const u64 fileoff = bbio->file_offset +
+			    ((iter.bi_sector - bbio->saved_iter.bi_sector) << SECTOR_SHIFT);
+	u32 cur = 0;
 	int ret = 0;
 
 	BUG_ON(!mirror_num);
@@ -1304,8 +1280,9 @@ int btrfs_repair_io_failure(struct btrfs_fs_info *fs_info, u64 ino, u64 fileoff,
 	ASSERT(IS_ALIGNED(fileoff, fs_info->sectorsize));
 	/* Either it's a single data or metadata block. */
 	ASSERT(length <= BTRFS_MAX_BLOCKSIZE);
-	ASSERT(step <= length);
-	ASSERT(is_power_of_2(step));
+
+	/* Our current iter should not be before the original bbio saved_iter. */
+	ASSERT(iter.bi_sector >= bbio->saved_iter.bi_sector);
 
 	/*
 	 * The fs either mounted RO or hit critical errors, no need
@@ -1333,15 +1310,22 @@ int btrfs_repair_io_failure(struct btrfs_fs_info *fs_info, u64 ino, u64 fileoff,
 		goto out_counter_dec;
 	}
 
-	bio = bio_alloc(smap.dev->bdev, nr_steps, REQ_OP_WRITE | REQ_SYNC, GFP_NOFS);
-	bio->bi_iter.bi_sector = smap.physical >> SECTOR_SHIFT;
-	for (int i = 0; i < nr_steps; i++) {
-		ret = bio_add_page(bio, phys_to_page(paddrs[i]), step, offset_in_page(paddrs[i]));
-		/* We should have allocated enough slots to contain all the different pages. */
-		ASSERT(ret == step);
+	repair_bio = bio_alloc(smap.dev->bdev, max(1, length >> PAGE_SHIFT),
+			       REQ_OP_WRITE | REQ_SYNC, GFP_NOFS);
+	repair_bio->bi_iter.bi_sector = smap.physical >> SECTOR_SHIFT;
+	while (cur < length) {
+		struct page *page = bio_iter_page(&bbio->bio, iter);
+		const u32 pg_off = bio_iter_offset(&bbio->bio, iter);
+		const u32 cur_len = min(bio_iter_len(&bbio->bio, iter), length - cur);
+
+		ret = bio_add_page(repair_bio, page, cur_len, pg_off);
+		ASSERT(ret == cur_len);
+		bio_advance_iter_single(&bbio->bio, &iter, cur_len);
+		cur += cur_len;
 	}
-	ret = submit_bio_wait(bio);
-	bio_put(bio);
+
+	ret = submit_bio_wait(repair_bio);
+	bio_put(repair_bio);
 	if (ret) {
 		/* try to remap that extent elsewhere? */
 		btrfs_dev_stat_inc_and_print(smap.dev, BTRFS_DEV_STAT_WRITE_ERRS);
@@ -1349,8 +1333,9 @@ int btrfs_repair_io_failure(struct btrfs_fs_info *fs_info, u64 ino, u64 fileoff,
 	}
 
 	btrfs_info_rl(fs_info,
-		"read error corrected: ino %llu off %llu (dev %s sector %llu)",
-			     ino, fileoff, btrfs_dev_name(smap.dev),
+		"read error corrected: root %llu ino %llu off %llu (dev %s sector %llu)",
+			     btrfs_root_id(inode->root), btrfs_ino(inode), fileoff,
+			     btrfs_dev_name(smap.dev),
 			     smap.physical >> SECTOR_SHIFT);
 	ret = 0;
 
@@ -1424,3 +1409,198 @@ void __cold btrfs_bioset_exit(void)
 	bioset_exit(&btrfs_clone_bioset);
 	bioset_exit(&btrfs_bioset);
 }
+
+#ifdef CONFIG_BTRFS_FS_RUN_SANITY_TESTS
+struct test_inline_read_ctx {
+	int called;
+	blk_status_t status;
+};
+
+static void test_inline_read_end_io(struct btrfs_bio *bbio)
+{
+	struct test_inline_read_ctx *ctx = bbio->private;
+
+	ctx->called++;
+	ctx->status = bbio->bio.bi_status;
+}
+
+static int test_inline_read_endio_sectorsize(u32 sectorsize)
+{
+	struct btrfs_fs_info *fs_info = NULL;
+	struct btrfs_root *root = NULL;
+	struct inode *inode = NULL;
+	struct page *pages[2] = { NULL, NULL };
+	struct btrfs_bio *bbio = NULL;
+	struct test_inline_read_ctx ctx;
+	u8 *buf0, *buf1;
+	u32 nr_sectors = (2 * PAGE_SIZE) >> ilog2(sectorsize);
+	u32 i;
+	int ret = -ENOMEM;
+
+	fs_info = btrfs_alloc_dummy_fs_info(PAGE_SIZE, sectorsize);
+	if (!fs_info) {
+		test_std_err(TEST_ALLOC_FS_INFO);
+		goto out;
+	}
+	root = btrfs_alloc_dummy_root(fs_info);
+	if (IS_ERR(root)) {
+		test_std_err(TEST_ALLOC_ROOT);
+		root = NULL;
+		goto out;
+	}
+	inode = btrfs_new_test_inode();
+	if (!inode) {
+		test_std_err(TEST_ALLOC_INODE);
+		goto out;
+	}
+	BTRFS_I(inode)->root = root;
+
+	pages[0] = alloc_page(GFP_KERNEL);
+	pages[1] = alloc_page(GFP_KERNEL);
+	if (!pages[0] || !pages[1])
+		goto out;
+
+	buf0 = page_address(pages[0]);
+	buf1 = page_address(pages[1]);
+	memset(buf0, 0x5a, PAGE_SIZE);
+	memset(buf1, 0xa5, PAGE_SIZE);
+
+	bbio = btrfs_bio_alloc(2, REQ_OP_READ, BTRFS_I(inode), 0,
+			       test_inline_read_end_io, &ctx);
+	if (bio_add_page(&bbio->bio, pages[0], PAGE_SIZE, 0) != PAGE_SIZE ||
+	    bio_add_page(&bbio->bio, pages[1], PAGE_SIZE, 0) != PAGE_SIZE) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	bbio->csum = bbio->csum_inline;
+	for (i = 0; i < nr_sectors; i++) {
+		u32 off = i * sectorsize;
+		const u8 *src = (off < PAGE_SIZE) ? buf0 + off :
+						    buf1 + (off - PAGE_SIZE);
+		u32 csum = ~crc32c(~(u32)0, src, sectorsize);
+
+		put_unaligned_le32(csum, bbio->csum + i * 4);
+	}
+
+	/*
+	 * Simulate blk_update_request() advancing bi_iter to bi_size == 0
+	 * before bio_endio() runs in task context.
+	 */
+	bbio->saved_iter = bbio->bio.bi_iter;
+	bio_advance(&bbio->bio, 2 * PAGE_SIZE);
+	if (bbio->bio.bi_iter.bi_size != 0) {
+		test_err("expected advanced bio bi_size == 0");
+		ret = -EINVAL;
+		goto out;
+	}
+
+	/* Case 1: corrupt last sector must fail closed even with advanced bio. */
+	buf1[PAGE_SIZE - 1] ^= 0xff;
+	ctx.called = 0;
+	ctx.status = BLK_STS_IOERR;
+	atomic_set(&bbio->pending_ios, 1);
+	WRITE_ONCE(bbio->status, BLK_STS_OK);
+	bbio->bio.bi_status = BLK_STS_OK;
+	if (btrfs_try_inline_read_endio(bbio) || ctx.called != 0) {
+		test_err("corrupt advanced bio accepted inline (sectorsize=%u)",
+			 sectorsize);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	/* Case 2: valid data with advanced bio must verify and complete inline. */
+	buf1[PAGE_SIZE - 1] ^= 0xff;
+	ctx.called = 0;
+	ctx.status = BLK_STS_IOERR;
+	atomic_set(&bbio->pending_ios, 1);
+	WRITE_ONCE(bbio->status, BLK_STS_OK);
+	bbio->bio.bi_status = BLK_STS_OK;
+	if (!btrfs_try_inline_read_endio(bbio) || ctx.called != 1 ||
+	    ctx.status != BLK_STS_OK) {
+		test_err("valid advanced bio rejected inline (sectorsize=%u)",
+			 sectorsize);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	/*
+	 * Case 3: split-style non-zero saved_iter offset (second page only)
+	 * with fully advanced bio.bi_iter must check only the saved_iter slice.
+	 */
+	bio_advance_iter(&bbio->bio, &bbio->saved_iter, PAGE_SIZE);
+	{
+		size_t half_csum = (PAGE_SIZE >> ilog2(sectorsize)) * 4;
+
+		memmove(bbio->csum_inline, bbio->csum_inline + half_csum,
+			half_csum);
+		bbio->csum = bbio->csum_inline;
+	}
+	buf0[0] ^= 0xff; /* Outside saved_iter; must not fail */
+	buf1[0] ^= 0xff; /* Inside saved_iter; must fail */
+	ctx.called = 0;
+	atomic_set(&bbio->pending_ios, 1);
+	WRITE_ONCE(bbio->status, BLK_STS_OK);
+	bbio->bio.bi_status = BLK_STS_OK;
+	if (btrfs_try_inline_read_endio(bbio) || ctx.called != 0) {
+		test_err("corrupt sliced saved_iter accepted inline (sectorsize=%u)",
+			 sectorsize);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	buf1[0] ^= 0xff;
+	ctx.called = 0;
+	ctx.status = BLK_STS_IOERR;
+	atomic_set(&bbio->pending_ios, 1);
+	WRITE_ONCE(bbio->status, BLK_STS_OK);
+	bbio->bio.bi_status = BLK_STS_OK;
+	if (!btrfs_try_inline_read_endio(bbio) || ctx.called != 1 ||
+	    ctx.status != BLK_STS_OK) {
+		test_err("valid sliced saved_iter rejected inline (sectorsize=%u)",
+			 sectorsize);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	/* Case 4: empty saved_iter with checksums must fail closed. */
+	bbio->saved_iter.bi_size = 0;
+	ctx.called = 0;
+	atomic_set(&bbio->pending_ios, 1);
+	WRITE_ONCE(bbio->status, BLK_STS_OK);
+	bbio->bio.bi_status = BLK_STS_OK;
+	if (btrfs_try_inline_read_endio(bbio) || ctx.called != 0) {
+		test_err("empty saved_iter accepted inline (sectorsize=%u)",
+			 sectorsize);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	ret = 0;
+out:
+	if (bbio)
+		bio_put(&bbio->bio);
+	if (pages[1])
+		__free_page(pages[1]);
+	if (pages[0])
+		__free_page(pages[0]);
+	iput(inode);
+	btrfs_free_dummy_root(root);
+	btrfs_free_dummy_fs_info(fs_info);
+	return ret;
+}
+
+int btrfs_test_inline_read_endio(void)
+{
+	int ret;
+
+	test_msg("running inline read endio tests");
+	ret = test_inline_read_endio_sectorsize(PAGE_SIZE);
+	if (ret)
+		return ret;
+	if (PAGE_SIZE > SZ_4K &&
+	    ((2 * PAGE_SIZE) >> ilog2(SZ_4K)) * 4 <= BTRFS_BIO_INLINE_CSUM_SIZE)
+		ret = test_inline_read_endio_sectorsize(SZ_4K);
+	return ret;
+}
+#endif

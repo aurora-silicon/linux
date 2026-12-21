@@ -72,10 +72,11 @@
 		 * The rear Apple logo, ADT /arm-io/pwm1/bklb-backlight: default-hz 25000.
 		 * Keep whatever state the boot loader left it in. The ADT's brightness
 		 * mapping (nits-to-pwm-percentage, calibrated per device through syscfg
-		 * CGBl) is policy for user space, and its use-enable-pulse is not
-		 * handled yet. As on macOS, it is lit only while the built-in panel is:
-		 * appledrm's "apple-panel" trigger turns it off with the panel (lid
-		 * closed, DPMS off) and back on at the level it was bound with.
+		 * CGBl) is policy for user space; its use-enable-pulse is
+		 * apple,enable-pulse on &fpwm1. As on macOS, it is lit only while the
+		 * built-in panel is: appledrm's "apple-panel" trigger turns it off
+		 * with the panel (lid closed, DPMS off) and back on at the level it
+		 * was bound with.
 		 */
 		led-1 {
 			pwms = <&fpwm1 0 40000>;
@@ -302,7 +303,7 @@
  *
  * The four boards' ADTs carry the same SMC node; all four are dual-fan
  * MacBook Pros like J714s and J716s. The T6050 SMC spells the fan mode keys
- * F0md/F1md and drives the fans itself (no apple,fan-manual-control). The
+ * F0md/F1md. The
  * keys are read on K116s; on K114c, K114s and K116c they are assumed the same.
  */
 #include "hwmon-common.dtsi"
@@ -311,15 +312,17 @@
 
 &smc_hwmon {
 	status = "okay";
-	/delete-node/ temperature-TH0x;
-	/delete-node/ temperature-TB0T;
-	/delete-node/ temperature-TCHP;
-	/delete-node/ temperature-TW0P;
-	fan-F0Ac {
+	/delete-node/ temperature-th0x;
+	/delete-node/ temperature-tb0t;
+	/delete-node/ temperature-tchp;
+	/delete-node/ temperature-tw0p;
+	fan-f0ac {
 		apple,fan-mode = "F0md";
+		apple,fan-manual-control;
 	};
-	fan-F1Ac {
+	fan-f1ac {
 		apple,fan-mode = "F1md";
+		apple,fan-manual-control;
 	};
 };
 
@@ -337,6 +340,8 @@
 };
 
 &fpwm1 {
+	/* The logo's LED driver stays dark if started at a low duty (linux#5932). */
+	apple,enable-pulse;
 	status = "okay";
 };
 
@@ -456,7 +461,8 @@
  * The boot NOR's NVRAM partition, the same in the live K114s, K116s and J716c ADTs and the
  * K114c and K116c 27.2 DeviceTrees: /arm-io/qspi/spinor/anvram, 0x700000, 0xc0000 bytes, 12
  * banks of 64 KiB. Only this partition is described, so the rest of the NOR has no device
- * node. Single-wire, as on the J775D: spi-nor then sends no quad-enable status write at probe.
+ * node. Dual-IO 1-1-2 reads (0x3B), as on T8132 and T8140: spi-nor sends no quad-enable status
+ * write at probe.
  *
  * The partition is writable, as on the J616s, J713 and J700, so asahi-bless and aurora-bless
  * can set the next boot. spi-apple-qspi still starts read-only and, once root
@@ -469,7 +475,7 @@
 		compatible = "jedec,spi-nor";
 		reg = <0>;
 		spi-max-frequency = <25000000>;
-		spi-rx-bus-width = <1>;
+		spi-rx-bus-width = <2>;
 		spi-tx-bus-width = <1>;
 
 		partitions {

@@ -485,6 +485,8 @@ static void macaudio_vlt_setup_amp_card(struct kunit *test, struct macaudio_pmt_
 	INIT_LIST_HEAD(&card->ctl_files);
 	init_rwsem(&card->controls_rwsem);
 	rwlock_init(&card->controls_rwlock);
+	init_waitqueue_head(&card->power_sleep);
+	snd_refcount_init(&card->power_ref);
 	ma->card.snd_card = card;
 	ma->card.dev = dev;
 	snd_soc_card_set_drvdata(&ma->card, ma);
@@ -605,6 +607,193 @@ static void macaudio_vlimit_slk_unlock_after_card_remove(struct kunit *test)
 	}
 }
 
+static atomic_t macaudio_vlt_spk_stop_runs;
+static struct completion macaudio_vlt_spk_stop_started;
+static atomic_t macaudio_vlt_spk_stop_done;
+
+static void macaudio_vlt_slow_spk_stop_work(struct kthread_work *work)
+{
+	complete(&macaudio_vlt_spk_stop_started);
+	msleep(20);
+	atomic_inc(&macaudio_vlt_spk_stop_runs);
+	atomic_set(&macaudio_vlt_spk_stop_done, 1);
+}
+
+static void macaudio_vlt_count_spk_stop_work(struct kthread_work *work)
+{
+	atomic_inc(&macaudio_vlt_spk_stop_runs);
+}
+
+static void macaudio_vlt_link_exit_cleanup(void *ctx)
+{
+	struct macaudio_snd_data *ma = ctx;
+
+	unregister_pm_notifier(&ma->pm_nb);
+	hrtimer_cancel(&ma->spk_lease_timer);
+	cancel_work_sync(&ma->lock_fail_work);
+	cancel_work_sync(&ma->sw_gain_stop_work);
+	if (ma->spk_stop_worker)
+		kthread_cancel_work_sync(&ma->spk_stop_work);
+	macaudio_vlt_probe = NULL;
+}
+
+/*
+ * ASoC frees PCM runtimes between link exit callbacks and card->remove().
+ * The first link exit callback (BE or FE) must unregister the PM notifier,
+ * mark spk_dead, cancel the lease timer, finish all works synchronously,
+ * and prevent any later queueing before runtimes are freed.
+ */
+static void macaudio_vlimit_link_exit_quiesces_before_runtime_free(struct kunit *test)
+{
+	static const bool use_fe[] = { false, true };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(use_fe); i++) {
+		struct macaudio_vlt_remove_probe *probe;
+		struct macaudio_pmt_pm t;
+		struct macaudio_link_props lp = {};
+		struct snd_soc_dai_link link = { .id = 0 };
+		struct snd_soc_pcm_runtime *rtd;
+		bool lock_fail_started, sw_gain_started, spk_stop_started;
+
+		probe = kunit_kzalloc(test, sizeof(*probe), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, probe);
+		rtd = kunit_kzalloc(test, sizeof(*rtd), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, rtd);
+
+		init_completion(&probe->lock_fail_started);
+		init_completion(&probe->sw_gain_started);
+		init_completion(&macaudio_vlt_spk_stop_started);
+		atomic_set(&probe->lock_fail_done, 0);
+		atomic_set(&probe->sw_gain_done, 0);
+		atomic_set(&probe->sw_gain_runs, 0);
+		atomic_set(&macaudio_vlt_spk_stop_runs, 0);
+		atomic_set(&macaudio_vlt_spk_stop_done, 0);
+		macaudio_vlt_probe = probe;
+
+		macaudio_pmt_pm_card(test, &t);
+		macaudio_pmt_take(test, &t);
+		KUNIT_EXPECT_EQ(test, macaudio_pmt_ping(test, &t), 0);
+		KUNIT_ASSERT_EQ(test, register_pm_notifier(&t.ma->pm_nb), 0);
+		KUNIT_ASSERT_EQ(test,
+				kunit_add_action_or_reset(test,
+							  macaudio_vlt_link_exit_cleanup,
+							  t.ma),
+				0);
+
+		WRITE_ONCE(t.ma->spk_granted, true);
+		WRITE_ONCE(t.ma->spk_lease_end, ktime_add_ms(ktime_get(), 60000));
+		hrtimer_start(&t.ma->spk_lease_timer, ms_to_ktime(60000),
+			      HRTIMER_MODE_REL_HARD);
+
+		INIT_WORK(&t.ma->lock_fail_work, macaudio_vlt_slow_lock_fail_work);
+		INIT_WORK(&t.ma->sw_gain_stop_work, macaudio_vlt_slow_sw_gain_work);
+		kthread_init_work(&t.ma->spk_stop_work, macaudio_vlt_slow_spk_stop_work);
+		schedule_work(&t.ma->lock_fail_work);
+		schedule_work(&t.ma->sw_gain_stop_work);
+		kthread_queue_work(t.ma->spk_stop_worker, &t.ma->spk_stop_work);
+		lock_fail_started =
+			wait_for_completion_timeout(&probe->lock_fail_started, HZ) != 0;
+		sw_gain_started =
+			wait_for_completion_timeout(&probe->sw_gain_started, HZ) != 0;
+		spk_stop_started =
+			wait_for_completion_timeout(&macaudio_vlt_spk_stop_started, HZ) != 0;
+		KUNIT_EXPECT_TRUE(test, lock_fail_started);
+		KUNIT_EXPECT_TRUE(test, sw_gain_started);
+		KUNIT_EXPECT_TRUE(test, spk_stop_started);
+
+		t.ma->link_props = &lp;
+		rtd->card = &t.ma->card;
+		rtd->dai_link = &link;
+		if (use_fe[i])
+			macaudio_fe_exit(rtd);
+		else
+			macaudio_be_exit(rtd);
+		t.ma->link_props = NULL;
+
+		KUNIT_EXPECT_TRUE(test, t.ma->spk_dead);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(t.ma->spk_granted));
+		KUNIT_EXPECT_EQ(test, unregister_pm_notifier(&t.ma->pm_nb), -ENOENT);
+		KUNIT_EXPECT_FALSE(test, hrtimer_active(&t.ma->spk_lease_timer));
+		if (lock_fail_started)
+			KUNIT_EXPECT_EQ(test, atomic_read(&probe->lock_fail_done), 1);
+		if (sw_gain_started)
+			KUNIT_EXPECT_EQ(test, atomic_read(&probe->sw_gain_done), 1);
+		if (spk_stop_started)
+			KUNIT_EXPECT_EQ(test, atomic_read(&macaudio_vlt_spk_stop_done), 1);
+		KUNIT_EXPECT_FALSE(test, work_busy(&t.ma->lock_fail_work));
+		KUNIT_EXPECT_FALSE(test, work_busy(&t.ma->sw_gain_stop_work));
+
+		/* Queueing sites must do nothing once spk_dead is set. */
+		kthread_init_work(&t.ma->spk_stop_work, macaudio_vlt_count_spk_stop_work);
+		atomic_set(&macaudio_vlt_spk_stop_runs, 0);
+		macaudio_spk_close_gate(t.ma, "after link exit");
+		KUNIT_EXPECT_EQ(test, macaudio_spk_lease_timer(&t.ma->spk_lease_timer),
+				HRTIMER_NORESTART);
+		KUNIT_EXPECT_EQ(test, macaudio_pm_notify(&t.ma->pm_nb, PM_SUSPEND_PREPARE, NULL),
+				NOTIFY_DONE);
+		kthread_flush_worker(t.ma->spk_stop_worker);
+		KUNIT_EXPECT_EQ(test, atomic_read(&macaudio_vlt_spk_stop_runs), 0);
+
+		/* Later card->remove() remains clean and idempotent. */
+		KUNIT_EXPECT_EQ(test, macaudio_card_remove(&t.ma->card), 0);
+		kunit_release_action(test, macaudio_vlt_link_exit_cleanup, t.ma);
+	}
+}
+
+struct macaudio_vlt_unlock_wait {
+	struct snd_kcontrol *slk;
+	struct completion done;
+};
+
+static int macaudio_vlt_unlock_wait_fn(void *data)
+{
+	struct macaudio_vlt_unlock_wait *u = data;
+	struct snd_soc_card *card = snd_kcontrol_chip(u->slk);
+
+	down_write(&card->snd_card->controls_rwsem);
+	macaudio_slk_unlock(u->slk);
+	up_write(&card->snd_card->controls_rwsem);
+	complete(&u->done);
+	return 0;
+}
+
+/*
+ * A non-ioctl unlock (daemon closing its control file during deferred resume)
+ * waits for SNDRV_CTL_POWER_D0 before clipping amp volumes.
+ */
+static void macaudio_vlimit_slk_unlock_waits_for_d0(struct kunit *test)
+{
+	struct macaudio_vlt_unlock_wait u;
+	struct macaudio_pmt_pm t;
+	struct snd_card *card;
+	struct task_struct *task;
+
+	macaudio_pmt_pm_card(test, &t);
+	card = t.ma->card.snd_card;
+	macaudio_pmt_take(test, &t);
+	KUNIT_EXPECT_EQ(test, macaudio_pmt_ping(test, &t), 0);
+	KUNIT_EXPECT_TRUE(test, t.ma->speaker_volume_unlocked);
+	macaudio_pmt_vol(t.vols[0])->puts = 0;
+
+	snd_power_change_state(card, SNDRV_CTL_POWER_D2);
+	u.slk = t.slk;
+	init_completion(&u.done);
+	task = kthread_run(macaudio_vlt_unlock_wait_fn, &u, "macaudio-slk-unl");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	msleep(20);
+	KUNIT_EXPECT_FALSE(test, completion_done(&u.done));
+	KUNIT_EXPECT_EQ(test, macaudio_pmt_vol(t.vols[0])->puts, 0U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t.ma->speaker_lock_failed));
+
+	snd_power_change_state(card, SNDRV_CTL_POWER_D0);
+	KUNIT_ASSERT_GT(test, wait_for_completion_timeout(&u.done, HZ), 0UL);
+	KUNIT_EXPECT_FALSE(test, t.ma->speaker_volume_unlocked);
+	macaudio_pmt_expect_vols(test, &t, true);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t.ma->speaker_lock_failed));
+	KUNIT_EXPECT_EQ(test, atomic_read(&card->power_ref.count), 0);
+}
+
 static struct kunit_case macaudio_vlimit_cases[] = {
 	KUNIT_CASE(macaudio_vlimit_needs_the_selection),
 	KUNIT_CASE(macaudio_vlimit_deselected_owner_is_refused),
@@ -620,6 +809,8 @@ static struct kunit_case macaudio_vlimit_cases[] = {
 	KUNIT_CASE(macaudio_vlimit_bes_active_bits),
 	KUNIT_CASE(macaudio_vlimit_card_remove_cancels_stop_works),
 	KUNIT_CASE(macaudio_vlimit_slk_unlock_after_card_remove),
+	KUNIT_CASE(macaudio_vlimit_link_exit_quiesces_before_runtime_free),
+	KUNIT_CASE(macaudio_vlimit_slk_unlock_waits_for_d0),
 	{}
 };
 

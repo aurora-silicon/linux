@@ -5,6 +5,7 @@
  *
  * Copyright The Asahi Linux Contributors
  */
+#include <kunit/static_stub.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -43,6 +44,8 @@
 #define MAX_PKT_SIZE (8 + 0xfffc + 4)
 #define DCHID_RING_SIZE SZ_2M
 #define DCHID_RING_HEADER_SIZE 8
+/* Post-restore short wakes / header timeouts tolerated before stopping RX. */
+#define DCHID_RESTORE_RX_RETRIES 16
 
 #define DCHID_CHANNEL_NOTIFY 0x00
 #define DCHID_CHANNEL_CMD 0x11
@@ -260,11 +263,19 @@ struct dockchannel_hid {
 	dma_addr_t ring_dma;
 	u32 ring_read;
 	/*
-	 * Set by a restore from disk: until a ring frame has been read, the
-	 * firmware may carry on from the ring position of the boot kernel's
-	 * session instead of the image's.
+	 * Set across firmware-driven sleep or a restore from disk: until a
+	 * ring frame has been read after resume, the firmware may have
+	 * advanced past a dropped write while the DART passed through
+	 * committed sleep, or carried on from the boot kernel's ring position.
 	 */
 	bool ring_resync;
+	bool ring_resynced;
+	/*
+	 * Armed across hibernation freeze/restore: until a valid packet header
+	 * is read (or the retry budget expires), tolerate short receive wakes
+	 * and header read timeouts caused by stale FIFO threshold state.
+	 */
+	unsigned int rx_resync;
 	bool id_ready;
 	struct dchid_stm_id device_id;
 	char serial[64];
@@ -2041,6 +2052,12 @@ static int dchid_drain_ring_buf(struct dockchannel_hid *dchid, void *ring,
 		dchid_ring_copy_buf(ring, ring_size, dchid->pkt_buf, consumer, size);
 		dchid_dispatch(dchid, (void *)dchid->pkt_buf,
 			       dchid->pkt_buf + sizeof(struct dchid_hdr), false);
+		/*
+		 * Poison the consumed header length before handing the slot
+		 * back to the producer so a later skipped write over a wrapped
+		 * ring cannot alias a stale header.
+		 */
+		((u8 *)ring + DCHID_RING_HEADER_SIZE)[consumer] = 0;
 		consumer += size;
 		if (consumer >= capacity)
 			consumer -= capacity;
@@ -2048,32 +2065,42 @@ static int dchid_drain_ring_buf(struct dockchannel_hid *dchid, void *ring,
 		/* All frame reads must complete before the producer can reuse it. */
 		mb();
 		WRITE_ONCE(indices[1], consumer);
-		WRITE_ONCE(dchid->ring_resync, false);
+		if (!READ_ONCE(dchid->suspended))
+			WRITE_ONCE(dchid->ring_resync, false);
 		cond_resched();
 	}
 	return 0;
 }
 
 /*
- * The boot kernel of a resume from disk hands the running firmware to the
- * image, but the ring indices in memory are the image's, while the firmware
- * goes on writing from where the boot kernel's session left off. The first
- * ring that does not add up after a restore is therefore skipped: everything
- * up to the producer the firmware published last is dropped, and receiving
- * goes on from there.
+ * After a firmware-driven sleep (where the narrowed MTP DART passes through
+ * committed sleep while DRAM is down) or a restore from disk, the firmware may
+ * have advanced its receive ring producer past a dropped write or from the
+ * boot kernel's position. The first ring state that does not add up after wake
+ * is therefore skipped: everything up to the producer the firmware published
+ * last is dropped, and receiving goes on from there.
  */
 static bool dchid_ring_resync(struct dockchannel_hid *dchid)
 {
 	const u32 capacity = dchid->ring_size - DCHID_RING_HEADER_SIZE;
 	u32 *indices = dchid->ring;
-	u32 producer = READ_ONCE(indices[0]);
+	u32 producer, consumer;
+	u8 hdr[sizeof(struct dchid_hdr)] = {};
 
-	if (!READ_ONCE(dchid->ring_resync) || producer >= capacity ||
-	    !IS_ALIGNED(producer, 4))
+	if (!dchid->ring || !READ_ONCE(dchid->ring_resync))
 		return false;
-	dev_dbg(dchid->dev, "receive ring resynchronised after a restore (consumer %#x read %#x producer %#x)\n",
-		READ_ONCE(indices[1]), dchid->ring_read, producer);
+	producer = READ_ONCE(indices[0]);
+	consumer = READ_ONCE(indices[1]);
+	if (producer >= capacity || !IS_ALIGNED(producer, 4))
+		return false;
+	if (dchid->ring_read < capacity)
+		dchid_ring_copy_buf(dchid->ring, dchid->ring_size, hdr,
+				    dchid->ring_read, sizeof(hdr));
+	dev_info(dchid->dev,
+		 "receive ring resynchronised (consumer %#x read %#x producer %#x hdr %*ph)\n",
+		 consumer, dchid->ring_read, producer, (int)sizeof(hdr), hdr);
 	WRITE_ONCE(dchid->ring_resync, false);
+	WRITE_ONCE(dchid->ring_resynced, true);
 	dchid->ring_read = producer;
 	/* As in dchid_drain_ring(): order the reads before handing space back. */
 	mb();
@@ -2295,32 +2322,53 @@ err_stop:
 	return ret;
 }
 
+static int dchid_dc_recv(struct dockchannel *dc, void *buf, size_t count)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dchid_dc_recv, dc, buf, count);
+	return dockchannel_recv(dc, buf, count);
+}
+
+static int dchid_dc_await(struct dockchannel *dc,
+			  void (*cb)(void *cookie, size_t avail),
+			  void *cookie, size_t count)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dchid_dc_await, dc, cb, cookie, count);
+	return dockchannel_await(dc, cb, cookie, count);
+}
+
 static void dchid_handle_packet(void *cookie, size_t avail)
 {
 	struct dockchannel_hid *dchid = cookie;
+	unsigned int resync;
 	struct dchid_hdr hdr;
 	int ret;
 
 	if (READ_ONCE(dchid->stopping))
 		return;
 
-	if (pm_hibernate_is_restored() && avail < sizeof(hdr)) {
+	resync = READ_ONCE(dchid->rx_resync);
+	if (resync && avail < sizeof(hdr)) {
+		WRITE_ONCE(dchid->rx_resync, resync - 1);
 		dev_dbg(dchid->dev, "short receive wake (%zu bytes) after restore; re-arming\n",
 			avail);
 		goto done;
 	}
 
-	if (dockchannel_recv(dchid->dc, &hdr, sizeof(hdr)) != sizeof(hdr)) {
+	if (dchid_dc_recv(dchid->dc, &hdr, sizeof(hdr)) != sizeof(hdr)) {
 		dev_err(dchid->dev, "Read failed (header)\n");
-		if (pm_hibernate_is_restored())
+		if (resync) {
+			WRITE_ONCE(dchid->rx_resync, resync - 1);
 			goto done;
+		}
 		return;
 	}
 	if (hdr.hdr_len != sizeof(hdr)) {
 		dev_err(dchid->dev, "Bad header length %d\n", hdr.hdr_len);
 		goto done;
 	}
-	if (dockchannel_recv(dchid->dc, dchid->pkt_buf, hdr.length + 4) != hdr.length + 4) {
+	if (resync)
+		WRITE_ONCE(dchid->rx_resync, 0);
+	if (dchid_dc_recv(dchid->dc, dchid->pkt_buf, hdr.length + 4) != hdr.length + 4) {
 		dev_err(dchid->dev, "Read failed (body)\n");
 		goto done;
 	}
@@ -2335,8 +2383,8 @@ static void dchid_handle_packet(void *cookie, size_t avail)
 
 done:
 	if (!READ_ONCE(dchid->stopping))
-		dockchannel_await(dchid->dc, dchid_handle_packet, dchid,
-				  sizeof(struct dchid_hdr));
+		dchid_dc_await(dchid->dc, dchid_handle_packet, dchid,
+			       sizeof(struct dchid_hdr));
 }
 
 /* AFE power through SMC key gp1c, for boards whose device tree links the SMC. */
@@ -2632,6 +2680,7 @@ static int dockchannel_hid_probe(struct platform_device *pdev)
 
 	dev_dbg(dchid->dev, "Initialized, awaiting packets\n");
 	platform_set_drvdata(pdev, dchid);
+	device_enable_async_suspend(dev);
 	dockchannel_await(dchid->dc, dchid_handle_packet, dchid, sizeof(struct dchid_hdr));
 
 	return 0;
@@ -2701,6 +2750,7 @@ static int dockchannel_hid_suspend(struct device *dev)
 			dev_warn(dev, "host state not set: %d\n", ret);
 		dchid->host_asleep = !ret;
 	}
+	WRITE_ONCE(dchid->ring_resynced, false);
 	WRITE_ONCE(dchid->suspended, true);
 	return 0;
 
@@ -2723,8 +2773,12 @@ static int dockchannel_hid_resume(struct device *dev)
 	if (dchid->host_asleep) {
 		dchid->host_asleep = false;
 		ret = dchid_host_state(dchid, HOST_STATE_AWAKE);
+		if (ret == -ETIMEDOUT && READ_ONCE(dchid->ring_resynced))
+			ret = dchid_host_state(dchid, HOST_STATE_AWAKE);
 		if (ret)
 			dev_warn(dev, "host state not restored: %d\n", ret);
+		else if (dchid->use_rx_ring)
+			WRITE_ONCE(dchid->ring_resync, false);
 		ret = 0;
 	}
 
@@ -2753,13 +2807,70 @@ static int dockchannel_hid_restore(struct device *dev)
 	return dockchannel_hid_resume(dev);
 }
 
+/*
+ * Arm rx_resync at freeze_noirq so a hibernation image wakes with it already
+ * set before dockchannel_restore_noirq() unmasks the receive IRQ, and keep it
+ * armed on restore_noirq. Clear it on thaw_noirq (hibernating kernel or
+ * aborted freeze) and resume_noirq (non-hibernation sleep).
+ */
+static int dockchannel_hid_arm_rx_resync(struct device *dev)
+{
+	struct dockchannel_hid *dchid = dev_get_drvdata(dev);
+
+	if (!dchid->use_scm_mailbox)
+		WRITE_ONCE(dchid->rx_resync, DCHID_RESTORE_RX_RETRIES);
+	return 0;
+}
+
+/*
+ * Arm ring_resync before committed firmware sleep: while a narrowed live MTP
+ * DART passes through committed sleep with DRAM down, a wake event can advance
+ * the firmware's ring producer without landing at ring_read. Because the
+ * receive IRQ is IRQF_NO_SUSPEND, it can fire before .resume_noirq runs.
+ */
+static int dockchannel_hid_suspend_noirq(struct device *dev)
+{
+	struct dockchannel_hid *dchid = dev_get_drvdata(dev);
+
+	if (dchid->use_rx_ring && pm_suspend_via_firmware())
+		WRITE_ONCE(dchid->ring_resync, true);
+	return 0;
+}
+
+static int dockchannel_hid_resume_noirq(struct device *dev)
+{
+	struct dockchannel_hid *dchid = dev_get_drvdata(dev);
+
+	WRITE_ONCE(dchid->rx_resync, 0);
+	if (dchid->use_rx_ring) {
+		if (!pm_resume_via_firmware())
+			WRITE_ONCE(dchid->ring_resync, false);
+		else if (!READ_ONCE(dchid->ring_resynced))
+			WRITE_ONCE(dchid->ring_resync, true);
+	}
+	return 0;
+}
+
+static int dockchannel_hid_clear_rx_resync(struct device *dev)
+{
+	struct dockchannel_hid *dchid = dev_get_drvdata(dev);
+
+	WRITE_ONCE(dchid->rx_resync, 0);
+	return 0;
+}
+
 static const struct dev_pm_ops dockchannel_hid_pm_ops = {
 	.suspend = pm_sleep_ptr(dockchannel_hid_suspend),
+	.suspend_noirq = pm_sleep_ptr(dockchannel_hid_suspend_noirq),
 	.resume = pm_sleep_ptr(dockchannel_hid_resume),
+	.resume_noirq = pm_sleep_ptr(dockchannel_hid_resume_noirq),
 	.freeze = pm_sleep_ptr(dockchannel_hid_suspend),
+	.freeze_noirq = pm_sleep_ptr(dockchannel_hid_arm_rx_resync),
 	.thaw = pm_sleep_ptr(dockchannel_hid_resume),
+	.thaw_noirq = pm_sleep_ptr(dockchannel_hid_clear_rx_resync),
 	.poweroff = pm_sleep_ptr(dockchannel_hid_suspend),
 	.restore = pm_sleep_ptr(dockchannel_hid_restore),
+	.restore_noirq = pm_sleep_ptr(dockchannel_hid_arm_rx_resync),
 };
 
 static const struct of_device_id dockchannel_hid_of_match[] = {

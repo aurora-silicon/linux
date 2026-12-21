@@ -638,6 +638,17 @@ impl BusyShare {
         self.below_top
     }
 
+    /// Forgets the window at a confirmed idle whose last share counted quarantined work that
+    /// no retirement ends: the caller reports 0 permille. The inactive mark stays, so a later
+    /// [`Self::resume`] still resets as for any idle gap, and a long command or busy run lifts
+    /// the share again at once.
+    pub(super) fn clear_to_idle(&mut self) {
+        let inactive_since = self.inactive_since;
+        self.clear_active();
+        self.inactive_since = inactive_since;
+        self.below_top = true;
+    }
+
     /// Immediately lifts the reported share to 1000 permille when a sustained busy run
     /// ([`BusyRuns::bound`]) begins while below the top CLPC column, and re-baselines the
     /// measurement window at `now_ns` so short back-to-back commands are neither trapped

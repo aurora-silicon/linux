@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Included by apple.c: KUnit tests for requests whose NVMMU TCB the
- * hardware did not invalidate.
+ * Included by apple.c: KUnit tests for Apple NVMe request handling.
  */
 #include <linux/completion.h>
 #include <kunit/device.h>
@@ -235,7 +234,7 @@ static enum rq_end_io_ret apple_nvme_test_end_io(struct request *req,
 	if (req->q == ctx->admin_q)
 		ctx->admin_ended |= BIT(req->tag);
 	else
-		ctx->ended |= BIT(req->tag);
+		set_bit(req->tag, &ctx->ended);
 	complete(&ctx->end_io);
 	return RQ_END_IO_FREE;
 }
@@ -563,6 +562,8 @@ static void apple_nvme_test_poll_lockless_peek(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_nvme_poll(&hctx, &iob), 1);
 	apple_nvme_finish_completions(&iob, &(struct rq_list){});
 	KUNIT_EXPECT_TRUE(test, anv->polled_cqes);
+	/* A single queue shared by several CPUs defers end_io to a softirq. */
+	blk_mq_tagset_wait_completed_request(&anv->tagset);
 	KUNIT_EXPECT_EQ(test, ctx->ended, BIT(req->tag));
 	KUNIT_EXPECT_EQ(test, apple_nvme_cq_head(READ_ONCE(ioq->cq_state)), 1U);
 	KUNIT_EXPECT_EQ(test, apple_nvme_cq_phase(READ_ONCE(ioq->cq_state)), 1U);
@@ -583,6 +584,7 @@ static void apple_nvme_test_poll_lockless_peek(struct kunit *test)
 		KUNIT_ASSERT_TRUE(test, apple_nvme_cqe_pending(ioq));
 		KUNIT_ASSERT_EQ(test, apple_nvme_poll(&hctx, &iob), 1);
 		apple_nvme_finish_completions(&iob, &(struct rq_list){});
+		blk_mq_tagset_wait_completed_request(&anv->tagset);
 		KUNIT_ASSERT_EQ(test, ctx->ended, BIT(req->tag));
 		KUNIT_ASSERT_TRUE(test, anv->polled_cqes);
 	}
@@ -598,6 +600,7 @@ struct apple_nvme_late_cqe_test_state {
 	struct apple_nvme_late_cqe_ops ops;
 	ktime_t now;
 	bool lock_seen_held;
+	bool lock_state_unknown;
 	unsigned int post_iter;
 	struct apple_nvme_queue *post_q;
 	struct request *post_req;
@@ -633,7 +636,11 @@ static void apple_nvme_test_late_delay(struct apple_nvme *anv)
 	unsigned int iter = st->ops.wait_iters;
 
 	if (IS_ENABLED(CONFIG_LOCKDEP)) {
-		if (lockdep_is_held(&anv->lock))
+		int held = lockdep_is_held(&anv->lock);
+
+		if (held < 0)
+			st->lock_state_unknown = true;
+		else if (held)
 			st->lock_seen_held = true;
 	} else if (spin_trylock(&anv->lock)) {
 		spin_unlock(&anv->lock);
@@ -762,6 +769,7 @@ static void apple_nvme_test_irq_polled_inflight_waits_late_cqe(struct kunit *tes
 	apple_nvme_test_account_irq(anv, &anv->ioq, earlier_req);
 	apple_nvme_test_post(&anv->ioq, earlier_req);
 	KUNIT_ASSERT_TRUE(test, apple_nvme_handle_cq(&anv->ioq, false));
+	blk_mq_tagset_wait_completed_request(&anv->tagset);
 	KUNIT_ASSERT_EQ(test, ctx->ended, BIT(earlier_req->tag));
 	KUNIT_ASSERT_TRUE(test, READ_ONCE(anv->polled_cqes));
 	KUNIT_ASSERT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
@@ -784,11 +792,13 @@ static void apple_nvme_test_irq_polled_inflight_waits_late_cqe(struct kunit *tes
 	anv->late_cqe_ops = &st.ops;
 
 	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_HANDLED);
+	blk_mq_tagset_wait_completed_request(&anv->admin_tagset);
 	KUNIT_EXPECT_EQ(test, ctx->admin_ended, BIT(admin_req->tag));
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(anv->polled_cqes));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
 	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, 8U);
 	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_state_unknown);
 	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
 
 	/*
@@ -814,6 +824,7 @@ static void apple_nvme_test_irq_polled_inflight_waits_late_cqe(struct kunit *tes
 	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 1U);
 	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, APPLE_NVME_LATE_CQE_US);
 	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_state_unknown);
 	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
 	KUNIT_EXPECT_EQ(test, st.timer_armed, 1U);
 	KUNIT_EXPECT_EQ(test, ktime_to_us(st.timer_delay),
@@ -822,6 +833,7 @@ static void apple_nvme_test_irq_polled_inflight_waits_late_cqe(struct kunit *tes
 	/* Complete the remaining admin request cleanly before teardown. */
 	apple_nvme_test_post(&anv->adminq, admin_req);
 	KUNIT_EXPECT_TRUE(test, apple_nvme_handle_cq(&anv->adminq, false));
+	blk_mq_tagset_wait_completed_request(&anv->admin_tagset);
 	KUNIT_EXPECT_EQ(test, ctx->admin_ended, BIT(admin_req->tag));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
 
@@ -857,10 +869,12 @@ static void apple_nvme_test_late_cqe_lockless_wait(struct kunit *test)
 	anv->late_cqe_ops = &st.ops;
 
 	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_HANDLED);
+	blk_mq_tagset_wait_completed_request(&anv->tagset);
 	KUNIT_EXPECT_EQ(test, ctx->ended, BIT(req->tag));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
 	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, 7U);
 	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_state_unknown);
 	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
 
 	/* Poller claims CQE on iteration 5 with irq_inflight == 0. */
@@ -875,6 +889,7 @@ static void apple_nvme_test_late_cqe_lockless_wait(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(anv->polled_cqes));
 	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, 5U);
 	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_state_unknown);
 	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
 
 	/* Queues disabled on iteration 4 abort wait immediately. */
@@ -888,6 +903,7 @@ static void apple_nvme_test_late_cqe_lockless_wait(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_NONE);
 	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, 4U);
 	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_state_unknown);
 	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
 	apple_nvme_enable_queue(&anv->ioq);
 
@@ -902,6 +918,7 @@ static void apple_nvme_test_late_cqe_lockless_wait(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_NONE);
 	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, 3U);
 	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_state_unknown);
 	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
 	WRITE_ONCE(anv->m5.phase, APPLE_M5_ANS_LIVE);
 
@@ -936,6 +953,7 @@ static void apple_nvme_test_late_cqe_empty_and_relock_race(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_NONE);
 	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, APPLE_NVME_LATE_CQE_US);
 	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_state_unknown);
 	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
 
 	/* CQE landing after timeout expiry but before relock is not missed. */
@@ -950,10 +968,12 @@ static void apple_nvme_test_late_cqe_empty_and_relock_race(struct kunit *test)
 	anv->late_cqe_ops = &st.ops;
 
 	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_HANDLED);
+	blk_mq_tagset_wait_completed_request(&anv->tagset);
 	KUNIT_EXPECT_EQ(test, ctx->ended, BIT(req->tag));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
 	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, APPLE_NVME_LATE_CQE_US);
 	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_state_unknown);
 	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
 
 	/*
@@ -983,11 +1003,13 @@ static void apple_nvme_test_late_cqe_empty_and_relock_race(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_HANDLED);
 	apple_nvme_finish_completions(&steal_iob, &(struct rq_list){});
+	blk_mq_tagset_wait_completed_request(&anv->tagset);
 	KUNIT_EXPECT_EQ(test, ctx->ended,
 			BIT(polled_req->tag) | BIT(irq_req->tag));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
 	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, 10U);
 	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 2U);
+	KUNIT_EXPECT_FALSE(test, st.lock_state_unknown);
 	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
 
 	anv->late_cqe_ops = NULL;
@@ -1047,7 +1069,370 @@ static void apple_nvme_test_irq_polled_io_defers_to_timer(struct kunit *test)
 	WRITE_ONCE(anv->quarantined, true);
 }
 
+static void apple_nvme_test_shutdown_timeout(struct kunit *test)
+{
+	struct apple_nvme *anv = apple_nvme_test_anv(test, &apple_nvme_t6050_hw);
+	enum system_states off = SYSTEM_POWER_OFF;
+	ktime_t now = ms_to_ktime(1000);
+
+	anv->ctrl.shutdown_timeout = 5;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, now), 0U);
+	anv->removing = true;
+	anv->final_shutdown_start = now;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, false, off, now), 0U);
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, SYSTEM_RESTART, now), 5000U);
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, SYSTEM_HALT, now), 5000U);
+
+	/* CAP.TO of 5 half-seconds costs three whole seconds in core. */
+	anv->ctrl.cap = 5ULL << 24;
+	now = ktime_add_ms(now, 500);
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, now), 16500U);
+	KUNIT_EXPECT_EQ(test, anv->ctrl.shutdown_timeout, 5U);
+	anv->ctrl.shutdown_timeout = 0;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, now), 0U);
+	anv->ctrl.shutdown_timeout = 2;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, now), 2000U);
+	anv->ctrl.shutdown_timeout = 7;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, now), 7000U);
+	anv->ctrl.shutdown_timeout = 40;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, now), 16500U);
+	now = ktime_add_ms(now, 16500);
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, now), 0U);
+	anv->ctrl.cap = 255ULL << 24;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, now), 0U);
+
+	anv->hw = &apple_nvme_t8152_hw;
+	anv->ctrl.shutdown_timeout = 5;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, now), 5000U);
+	anv->final_shutdown_start = 0;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, now), 5000U);
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, false, off, now), 0U);
+}
+
+struct apple_nvme_test_shn {
+	unsigned int checks;
+	unsigned int crash_at;
+	u32 status;
+};
+
+/* Leave the first poll pending, then deliver the firmware response. */
+static bool apple_nvme_test_shn_crashed(struct apple_nvme *anv)
+{
+	struct apple_nvme_test_shn *shn = kunit_get_current_test()->priv;
+
+	if (++shn->checks == 3 && shn->status)
+		apple_nvme_test_set_reg(anv, NVME_REG_CSTS, shn->status);
+	return shn->checks == shn->crash_at;
+}
+
+static struct apple_nvme *apple_nvme_test_shn_init(struct kunit *test,
+						   struct apple_nvme_test_shn *shn)
+{
+	struct apple_nvme *anv = apple_nvme_test_anv(test, &apple_nvme_t6050_hw);
+
+	test->priv = shn;
+	kunit_activate_static_stub(test, apple_nvme_shn_crashed, apple_nvme_test_shn_crashed);
+	anv->ctrl.ops = &nvme_ctrl_ops;
+	anv->mmio_nvme = anv->mmio_nvmmu;
+	apple_nvme_test_set_reg(anv, NVME_REG_CC, NVME_CC_ENABLE);
+	apple_nvme_test_set_reg(anv, NVME_REG_CSTS, NVME_CSTS_RDY);
+	return anv;
+}
+
+static void apple_nvme_test_shn_skip(struct kunit *test)
+{
+	static const struct {
+		u32 cc, csts;
+	} cases[] = {
+		{ 0, NVME_CSTS_RDY },
+		{ NVME_CC_ENABLE, 0 },
+		{ NVME_CC_ENABLE, NVME_CSTS_RDY | NVME_CSTS_CFS },
+		{ NVME_CC_ENABLE, NVME_CSTS_RDY | NVME_CSTS_SHST_OCCUR },
+		{ NVME_CC_ENABLE | NVME_CC_SHN_NORMAL, NVME_CSTS_RDY },
+	};
+	struct apple_nvme_test_shn shn = { .crash_at = 1 };
+	struct apple_nvme *anv = apple_nvme_test_shn_init(test, &shn);
+	unsigned int i;
+
+	KUNIT_EXPECT_EQ(test, apple_nvme_send_shn(anv, 0), 0);
+	KUNIT_EXPECT_EQ(test, shn.checks, 0U);
+	KUNIT_EXPECT_EQ(test, apple_nvme_send_shn(anv, 10), 0);
+	KUNIT_EXPECT_EQ(test, apple_nvme_test_reg(anv, NVME_REG_CC), NVME_CC_ENABLE);
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		apple_nvme_test_set_reg(anv, NVME_REG_CC, cases[i].cc);
+		apple_nvme_test_set_reg(anv, NVME_REG_CSTS, cases[i].csts);
+		KUNIT_EXPECT_EQ(test, apple_nvme_send_shn(anv, 10), 0);
+		KUNIT_EXPECT_EQ(test, apple_nvme_test_reg(anv, NVME_REG_CC), cases[i].cc);
+	}
+	KUNIT_EXPECT_EQ(test, shn.checks, ARRAY_SIZE(cases) + 1);
+}
+
+static void apple_nvme_test_shn_poll(struct kunit *test)
+{
+	static const struct {
+		u32 status;
+		unsigned int crash_at;
+		int result;
+	} cases[] = {
+		{ NVME_CSTS_SHST_CMPLT, 0, 0 },
+		{ NVME_CSTS_CFS | NVME_CSTS_SHST_CMPLT, 0, -EIO },
+		{ NVME_CSTS_RDY, 3, -EIO },
+		{ NVME_CSTS_RDY, 0, -ETIMEDOUT },
+	};
+	struct apple_nvme_test_shn shn;
+	struct apple_nvme *anv = apple_nvme_test_shn_init(test, &shn);
+	u32 cc = NVME_CC_ENABLE | NVME_CC_IOSQES;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		shn.checks = 0;
+		shn.crash_at = cases[i].crash_at;
+		shn.status = cases[i].status;
+		apple_nvme_test_set_reg(anv, NVME_REG_CC, cc);
+		apple_nvme_test_set_reg(anv, NVME_REG_CSTS, NVME_CSTS_RDY);
+		KUNIT_EXPECT_EQ(test, apple_nvme_send_shn(anv, 100), cases[i].result);
+		if (cases[i].result != -ETIMEDOUT)
+			KUNIT_EXPECT_EQ(test, shn.checks, 3U);
+		KUNIT_EXPECT_EQ(test, anv->ctrl.ctrl_config, cc | NVME_CC_SHN_NORMAL);
+		KUNIT_EXPECT_EQ(test, apple_nvme_test_reg(anv, NVME_REG_CC),
+				cc | NVME_CC_SHN_NORMAL);
+
+		/* Even a failed notification must allow the normal CC.EN clear. */
+		apple_nvme_test_set_reg(anv, NVME_REG_CSTS, 0);
+		KUNIT_EXPECT_EQ(test, nvme_disable_ctrl(&anv->ctrl, false), 0);
+		KUNIT_EXPECT_EQ(test, apple_nvme_test_reg(anv, NVME_REG_CC), NVME_CC_IOSQES);
+	}
+}
+
+struct apple_nvme_test_pd {
+	struct dev_pm_domain domain;
+	unsigned int detach_calls;
+	bool last_power_off;
+};
+
+static void apple_nvme_test_pd_detach(struct device *dev, bool power_off)
+{
+	struct apple_nvme_test_pd *pd =
+		container_of(dev->pm_domain, struct apple_nvme_test_pd, domain);
+
+	pd->detach_calls++;
+	pd->last_power_off = power_off;
+}
+
+static void apple_nvme_test_clear_pm_domain(void *data)
+{
+	struct device *dev = data;
+
+	dev->pm_domain = NULL;
+}
+
+/*
+ * apple_nvme_detach_genpd() must tolerate NULL array pointers (e.g., partial
+ * allocation failure), skip ERR_PTR slots, clear detached pointers and
+ * pd_count so repeated calls are idempotent, and leave retained controllers
+ * alone.
+ */
+static void apple_nvme_test_detach_genpd_null_and_idempotent(struct kunit *test)
+{
+	struct apple_nvme *anv = apple_nvme_test_anv(test, &apple_nvme_t8103_hw);
+	struct device *consumer, *pd0;
+	struct device *pd_devs[2] = { };
+	struct device_link *pd_links[2] = { };
+	struct apple_nvme_test_pd test_pd = {
+		.domain.detach = apple_nvme_test_pd_detach,
+	};
+
+	/* Both arrays NULL with pd_count > 1 must not dereference NULL. */
+	anv->pd_count = 2;
+	anv->pd_dev = NULL;
+	anv->pd_link = NULL;
+	apple_nvme_detach_genpd(anv);
+	KUNIT_EXPECT_EQ(test, anv->pd_count, 0);
+
+	/* pd_link NULL with ERR_PTR slot in pd_dev must scrub slots safely. */
+	pd_devs[0] = ERR_PTR(-EPROBE_DEFER);
+	pd_devs[1] = NULL;
+	anv->pd_count = 2;
+	anv->pd_dev = pd_devs;
+	anv->pd_link = NULL;
+	apple_nvme_detach_genpd(anv);
+	KUNIT_EXPECT_PTR_EQ(test, pd_devs[0], NULL);
+	KUNIT_EXPECT_PTR_EQ(test, pd_devs[1], NULL);
+	KUNIT_EXPECT_EQ(test, anv->pd_count, 0);
+
+	/* Real device link + pm_domain detach must run once across double detach. */
+	consumer = kunit_device_register(test, "nvme-genpd-consumer");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, consumer);
+	pd0 = kunit_device_register(test, "nvme-genpd-pd0");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pd0);
+
+	pd0->pm_domain = &test_pd.domain;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  apple_nvme_test_clear_pm_domain,
+						  pd0),
+			0);
+
+	pd_devs[0] = pd0;
+	pd_devs[1] = ERR_PTR(-EPROBE_DEFER);
+	pd_links[0] = device_link_add(consumer, pd0, DL_FLAG_STATELESS);
+	KUNIT_ASSERT_NOT_NULL(test, pd_links[0]);
+	pd_links[1] = NULL;
+
+	anv->pd_count = 2;
+	anv->pd_dev = pd_devs;
+	anv->pd_link = pd_links;
+
+	/* Retained/quarantined controllers keep their domains attached. */
+	WRITE_ONCE(anv->quarantined, true);
+	apple_nvme_detach_genpd(anv);
+	KUNIT_EXPECT_EQ(test, test_pd.detach_calls, 0U);
+	KUNIT_EXPECT_EQ(test, anv->pd_count, 2);
+	KUNIT_EXPECT_NOT_NULL(test, pd_links[0]);
+
+	/* Unretained detach cleans once and nulls slots; second call is a no-op. */
+	WRITE_ONCE(anv->quarantined, false);
+	apple_nvme_detach_genpd(anv);
+	KUNIT_EXPECT_EQ(test, test_pd.detach_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, test_pd.last_power_off);
+	KUNIT_EXPECT_PTR_EQ(test, pd_links[0], NULL);
+	KUNIT_EXPECT_PTR_EQ(test, pd_devs[0], NULL);
+	KUNIT_EXPECT_PTR_EQ(test, pd_devs[1], NULL);
+	KUNIT_EXPECT_EQ(test, anv->pd_count, 0);
+
+	apple_nvme_detach_genpd(anv);
+	KUNIT_EXPECT_EQ(test, test_pd.detach_calls, 1U);
+}
+
+/*
+ * apple_nvme_remove_dead_ctrl_work() must release the driver while still
+ * holding the nvme_ctrl reference that keeps anv and anv->dev alive. Putting
+ * the controller first frees anv when devres has already dropped its kref,
+ * turning device_release_driver(anv->dev) into a slab UAF.
+ */
+static void apple_nvme_test_remove_dead_ctrl_work_order(struct kunit *test)
+{
+	struct device *dev;
+	struct apple_nvme *anv;
+	unsigned int refs_before;
+	int ret;
+
+	dev = kunit_device_register(test, "nvme-dead-ctrl");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	refs_before = kref_read(&dev->kobj.kref);
+
+	anv = kzalloc_obj(*anv);
+	KUNIT_ASSERT_NOT_NULL(test, anv);
+	anv->dev = get_device(dev);
+	kref_init(&anv->ref);
+	INIT_WORK(&anv->remove_work, apple_nvme_remove_dead_ctrl_work);
+
+	ret = nvme_init_ctrl(&anv->ctrl, anv->dev, &nvme_ctrl_ops, 0);
+	if (ret) {
+		kref_put(&anv->ref, apple_nvme_release);
+		KUNIT_FAIL(test, "nvme_init_ctrl failed: %d", ret);
+		return;
+	}
+
+	KUNIT_ASSERT_TRUE(test, queue_work(nvme_wq, &anv->remove_work));
+	flush_workqueue(nvme_wq);
+
+	/*
+	 * anv->ref was 1 (simulating post-devres teardown), so nvme_put_ctrl()
+	 * at the end of remove_work must have freed anv and dropped its device
+	 * reference without triggering a UAF in device_release_driver().
+	 */
+	KUNIT_EXPECT_EQ(test, kref_read(&dev->kobj.kref), refs_before);
+}
+
+static void apple_nvme_test_inline_crypto_key_size(struct kunit *test)
+{
+	static const unsigned int sizes[] = {
+		32, 63, 64, 65, BLK_CRYPTO_MAX_HW_WRAPPED_KEY_SIZE,
+	};
+	u8 opaque[BLK_CRYPTO_MAX_HW_WRAPPED_KEY_SIZE] = {};
+	struct blk_crypto_key key;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(sizes); i++) {
+		KUNIT_ASSERT_EQ(test, blk_crypto_init_key(&key, opaque, sizes[i],
+				BLK_CRYPTO_KEY_TYPE_HW_WRAPPED,
+				BLK_ENCRYPTION_MODE_AES_256_XTS, 8, 4096,
+				BLK_CRYPTO_CFG_ALLOW_HW), 0);
+		kunit_warning_suppress(test) {
+			KUNIT_EXPECT_EQ_MSG(test, apple_nvme_crypto_key_supported(&key),
+					    sizes[i] == 64, "size %u", sizes[i]);
+			KUNIT_EXPECT_SUPPRESSED_WARNING_COUNT(test, 0);
+		}
+	}
+}
+
+/* Synthetic bytes only. No controller, SEP or live request is involved. */
+static void apple_nvme_test_inline_crypto_tcb(struct kunit *test)
+{
+	struct apple_nvme *anv = apple_nvme_test_anv(test, &apple_nvme_t8103_hw);
+	struct apple_nvme_queue *q = &anv->ioq;
+	struct apple_nvmmu_tcb tcb = {};
+	struct nvme_command sqe = {};
+	struct blk_crypto_key key;
+	struct bio_crypt_ctx ctx = {
+		.bc_key = &key,
+		.bc_dun = { 0x0102030405060708ULL },
+	};
+	const u8 iv[] = { 8, 7, 6, 5, 4, 3, 2, 1 };
+	struct apple_nvme_iod *iod;
+	struct request *req;
+	u8 opaque[64], expected[64] = {};
+	int i;
+
+	for (i = 0; i < sizeof(opaque); i++)
+		opaque[i] = i + 1;
+	KUNIT_ASSERT_EQ(test, blk_crypto_init_key(&key, opaque, sizeof(opaque),
+			BLK_CRYPTO_KEY_TYPE_HW_WRAPPED,
+			BLK_ENCRYPTION_MODE_AES_256_XTS, 8, 4096,
+			BLK_CRYPTO_CFG_ALLOW_HW), 0);
+
+	req = kunit_kzalloc(test, sizeof(*req) + sizeof(*iod), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	iod = blk_mq_rq_to_pdu(req);
+	iod->q = q;
+	q->tcbs = &tcb;
+	q->sqes = &sqe;
+	req->crypt_ctx = &ctx;
+	iod->cmd.common.opcode = nvme_cmd_write;
+	iod->cmd.common.dptr.prp1 = cpu_to_le64(4096);
+	memset(tcb._aes_unk, 0xff, sizeof(tcb._aes_unk));
+	apple_nvme_fill_tcb(q, req);
+	KUNIT_EXPECT_TRUE(test, iod->tcb_aes);
+	KUNIT_EXPECT_EQ(test, tcb.dma_flags,
+			APPLE_ANS_TCB_AES | APPLE_ANS_TCB_DMA_TO_DEVICE);
+	KUNIT_EXPECT_MEMEQ(test, tcb.aes_iv, iv, sizeof(iv));
+	memcpy(expected, opaque, 4);
+	memcpy(expected + 16, opaque + 16, 48);
+	KUNIT_EXPECT_MEMEQ(test, tcb._aes_unk, expected, sizeof(expected));
+
+	apple_nvme_unmap_rq(req);
+	KUNIT_EXPECT_FALSE(test, iod->tcb_aes);
+	KUNIT_EXPECT_EQ(test, tcb.dma_flags, APPLE_ANS_TCB_DMA_TO_DEVICE);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(tcb.aes_iv, 0, sizeof(tcb.aes_iv)), NULL);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(tcb._aes_unk, 0, sizeof(tcb._aes_unk)), NULL);
+
+	/* Reuse the tag for a plain read. */
+	req->crypt_ctx = NULL;
+	iod->cmd.common.opcode = nvme_cmd_read;
+	apple_nvme_fill_tcb(q, req);
+	KUNIT_EXPECT_FALSE(test, iod->tcb_aes);
+	KUNIT_EXPECT_EQ(test, tcb.dma_flags, APPLE_ANS_TCB_DMA_FROM_DEVICE);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(tcb.aes_iv, 0, sizeof(tcb.aes_iv)), NULL);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(tcb._aes_unk, 0, sizeof(tcb._aes_unk)), NULL);
+}
+
 static struct kunit_case apple_nvme_test_cases[] = {
+	KUNIT_CASE(apple_nvme_test_shutdown_timeout),
+	KUNIT_CASE(apple_nvme_test_shn_skip),
+	KUNIT_CASE(apple_nvme_test_shn_poll),
+	KUNIT_CASE(apple_nvme_test_inline_crypto_key_size),
+	KUNIT_CASE(apple_nvme_test_inline_crypto_tcb),
 	KUNIT_CASE(apple_nvme_test_inval_status),
 	KUNIT_CASE(apple_nvme_test_inval_fault_injection),
 	KUNIT_CASE(apple_nvme_test_stale_held_until_stop),
@@ -1061,6 +1446,8 @@ static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_irq_polled_io_defers_to_timer),
 	KUNIT_CASE(apple_nvme_test_late_cqe_lockless_wait),
 	KUNIT_CASE(apple_nvme_test_late_cqe_empty_and_relock_race),
+	KUNIT_CASE(apple_nvme_test_detach_genpd_null_and_idempotent),
+	KUNIT_CASE(apple_nvme_test_remove_dead_ctrl_work_order),
 	{}
 };
 

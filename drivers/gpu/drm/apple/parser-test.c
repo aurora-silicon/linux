@@ -3,6 +3,7 @@
 #include <linux/slab.h>
 #include <linux/platform_device.h>
 #include <drm/drm_kunit_helpers.h>
+#include <drm/drm_managed.h>
 #include <drm/drm_edid.h>
 #include <drm/drm_property.h>
 #include <drm/drm_atomic_state_helper.h>
@@ -326,6 +327,66 @@ static void color_no_dsc_picks_uncompressed(struct kunit *test)
 }
 
 /*
+ * 3840x2160@60 behind the DP-to-HDMI 2.0 bridge: the timing's own pick is
+ * 8-bit full-range RGB, listed in UnsafeColorElementIDs, next to a safe
+ * limited-range YCbCr 4:2:0 element. A compositor's max_bpc cap alone must
+ * not move a default SDR request off the timing's own pick.
+ */
+static void color_max_bpc_keeps_default_sdr(struct kunit *test)
+{
+	struct dcp_display_mode mode = {
+		.color_mode_id = 80,
+		.sdr_rgb = { .id = 80, .score = 1, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+			     .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB,
+			     .range = DCP_COLOR_YCBCR_RANGE_FULL },
+		.sdr_444 = { .score = -1 }, .sdr = { .score = -1 }, .best = { .score = -1 },
+		.pq = { .score = -1 },
+		.nr_colors = 2,
+		.colors = {
+			{ .id = 80, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+			  .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB,
+			  .range = DCP_COLOR_YCBCR_RANGE_FULL,
+			  .flags = DCP_COLOR_FLAG_UNSAFE },
+			{ .id = 103, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+			  .format = DCP_COLOR_FORMAT_YCBCR420,
+			  .colorimetry = DCP_COLORIMETRY_BT709,
+			  .range = DCP_COLOR_YCBCR_RANGE_LIMITED },
+		},
+	};
+	struct dcp_color_request req = {
+		.eotf = HDMI_EOTF_TRADITIONAL_GAMMA_SDR,
+		.colorspace = DRM_MODE_COLORIMETRY_DEFAULT,
+		.color_format = DRM_CONNECTOR_COLOR_FORMAT_AUTO,
+		.broadcast_rgb = DRM_HDMI_BROADCAST_RGB_AUTO,
+	};
+	struct dcp_color_mode out;
+
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 80);
+
+	/* Hyprland's 8 bpc and a 10 bpc cap keep the timing's own RGB pick. */
+	req.max_bpc = 8;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 80);
+	KUNIT_EXPECT_EQ(test, out.format, DCP_COLOR_FORMAT_RGB);
+	req.max_bpc = 10;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 80);
+
+	/* An explicit format still goes through the filtered scan. */
+	req.max_bpc = 8;
+	req.color_format = DRM_CONNECTOR_COLOR_FORMAT_RGB444;
+	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(&mode, &req, &out), -EINVAL);
+
+	/* A default deeper than the cap falls back to the scan. */
+	req.color_format = DRM_CONNECTOR_COLOR_FORMAT_AUTO;
+	mode.sdr_rgb.depth = 10;
+	mode.colors[0].depth = 10;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 103);
+}
+
+/*
  * colors[] keeps the best DCP_MAX_COLOR_ENTRIES elements only. A DSC-required
  * default element below 64 higher-scored uncompressed SDR elements is not in
  * it, and a clockless engine must still not be given it.
@@ -452,6 +513,254 @@ static void color_no_dsc_picks_uncompressed_pq(struct kunit *test)
 	req.allow_hdr = true;
 	mode.colors[1].flags = DCP_COLOR_FLAG_DSC;
 	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(&mode, &req, &out), -EINVAL);
+}
+
+/*
+ * HDMI 1.4b/2.0 transports YCbCr 4:2:2 only in a fixed 12-bit container
+ * (24 wire bpp, no 10-bit wire signalling), so DCP firmware exposes HDMI
+ * YCbCr 4:2:2 PQ elements (YCBCR422 on PS190/MCDP29xx DP-to-HDMI bridges,
+ * or YCBCR422_HDMI) only at depth 12.  Fall back to those formats only when
+ * the strict max_bpc scan finds no match for PQ with max_bpc >= 10, keeping
+ * every compliant entry (including 10-bit 4:2:0 and 10-bit 4:2:2), SDR, HLG,
+ * YCBCR422_DP, and max_bpc < 10 strictly capped by max_bpc.
+ */
+static void color_ycbcr422_12bpc_admitted_at_max_bpc_10(struct kunit *test)
+{
+	struct dcp_display_mode *mode = kunit_kzalloc(test, sizeof(*mode), GFP_KERNEL);
+	struct dcp_display_mode *compliant_wins = kunit_kzalloc(test, sizeof(*compliant_wins), GFP_KERNEL);
+	struct dcp_display_mode *sdr_mode = kunit_kzalloc(test, sizeof(*sdr_mode), GFP_KERNEL);
+	struct dcp_color_request req = {
+		.eotf = HDMI_EOTF_SMPTE_ST2084,
+		.colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB,
+		.color_format = DRM_CONNECTOR_COLOR_FORMAT_AUTO,
+		.broadcast_rgb = DRM_HDMI_BROADCAST_RGB_AUTO,
+		.max_bpc = 10,
+		.allow_hdr = true,
+	};
+	struct dcp_color_mode out;
+
+	KUNIT_ASSERT_NOT_NULL(test, mode);
+	KUNIT_ASSERT_NOT_NULL(test, compliant_wins);
+	KUNIT_ASSERT_NOT_NULL(test, sdr_mode);
+
+	mode->color_mode_id = 74;
+	mode->sdr_rgb = (struct dcp_color_mode){
+		.id = 74, .score = 1, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+		.format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB,
+	};
+	mode->sdr_444.score = -1;
+	mode->sdr.score = -1;
+	mode->best.score = -1;
+	mode->pq = (struct dcp_color_mode){
+		.id = 85, .score = 10, .depth = 12, .eotf = DCP_EOTF_ST_2084,
+		.format = DCP_COLOR_FORMAT_YCBCR422,
+		.colorimetry = DCP_COLORIMETRY_BT2020_YCC,
+		.range = DCP_COLOR_YCBCR_RANGE_LIMITED,
+	};
+	mode->nr_colors = 7;
+	mode->colors[0] = (struct dcp_color_entry){
+		.id = 74, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+		.format = DCP_COLOR_FORMAT_RGB,
+		.colorimetry = DCP_COLORIMETRY_SRGB,
+		.range = DCP_COLOR_YCBCR_RANGE_FULL,
+	};
+	mode->colors[1] = (struct dcp_color_entry){
+		.id = 85, .depth = 12, .eotf = DCP_EOTF_ST_2084,
+		.format = DCP_COLOR_FORMAT_YCBCR422,
+		.colorimetry = DCP_COLORIMETRY_BT2020_YCC,
+		.range = DCP_COLOR_YCBCR_RANGE_LIMITED,
+	};
+	mode->colors[2] = (struct dcp_color_entry){
+		.id = 86, .depth = 12, .eotf = DCP_EOTF_BT_2100,
+		.format = DCP_COLOR_FORMAT_YCBCR422,
+		.colorimetry = DCP_COLORIMETRY_BT2020_YCC,
+		.range = DCP_COLOR_YCBCR_RANGE_LIMITED,
+	};
+	mode->colors[3] = (struct dcp_color_entry){
+		.id = 87, .depth = 12, .eotf = DCP_EOTF_HDR_GAMMA,
+		.format = DCP_COLOR_FORMAT_YCBCR422_HDMI,
+		.colorimetry = DCP_COLORIMETRY_BT2020_YCC,
+		.range = DCP_COLOR_YCBCR_RANGE_LIMITED,
+	};
+	mode->colors[4] = (struct dcp_color_entry){
+		.id = 117, .depth = 12, .eotf = DCP_EOTF_ST_2084,
+		.format = DCP_COLOR_FORMAT_RGB,
+		.colorimetry = DCP_COLORIMETRY_BT2020_RGB,
+		.range = DCP_COLOR_YCBCR_RANGE_FULL,
+	};
+	mode->colors[5] = (struct dcp_color_entry){
+		.id = 118, .depth = 12, .eotf = DCP_EOTF_ST_2084,
+		.format = DCP_COLOR_FORMAT_YCBCR422_DP,
+		.colorimetry = DCP_COLORIMETRY_BT2020_YCC,
+		.range = DCP_COLOR_YCBCR_RANGE_LIMITED,
+	};
+	mode->colors[6] = (struct dcp_color_entry){
+		.id = 119, .depth = 16, .eotf = DCP_EOTF_ST_2084,
+		.format = DCP_COLOR_FORMAT_YCBCR422_HDMI,
+		.colorimetry = DCP_COLORIMETRY_BT2020_YCC,
+		.range = DCP_COLOR_YCBCR_RANGE_LIMITED,
+	};
+
+	*compliant_wins = *mode;
+
+	sdr_mode->color_mode_id = 201;
+	sdr_mode->sdr_rgb.score = -1;
+	sdr_mode->sdr_444.score = -1;
+	sdr_mode->sdr = (struct dcp_color_mode){
+		.id = 201, .score = 1, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+		.format = DCP_COLOR_FORMAT_YCBCR420,
+		.colorimetry = DCP_COLORIMETRY_BT709,
+		.range = DCP_COLOR_YCBCR_RANGE_LIMITED,
+	};
+	sdr_mode->best.score = -1;
+	sdr_mode->nr_colors = 4;
+	sdr_mode->colors[0] = (struct dcp_color_entry){
+		.id = 201, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+		.format = DCP_COLOR_FORMAT_YCBCR444,
+		.colorimetry = DCP_COLORIMETRY_BT709,
+		.range = DCP_COLOR_YCBCR_RANGE_LIMITED,
+		.flags = DCP_COLOR_FLAG_DOWNSTREAM_420,
+	};
+	sdr_mode->colors[1] = (struct dcp_color_entry){
+		.id = 202, .depth = 12, .eotf = DCP_EOTF_SDR_GAMMA,
+		.format = DCP_COLOR_FORMAT_YCBCR422_DP,
+		.colorimetry = DCP_COLORIMETRY_BT709,
+		.range = DCP_COLOR_YCBCR_RANGE_LIMITED,
+	};
+	sdr_mode->colors[2] = (struct dcp_color_entry){
+		.id = 203, .depth = 12, .eotf = DCP_EOTF_SDR_GAMMA,
+		.format = DCP_COLOR_FORMAT_YCBCR422_HDMI,
+		.colorimetry = DCP_COLORIMETRY_BT709,
+		.range = DCP_COLOR_YCBCR_RANGE_LIMITED,
+	};
+	sdr_mode->colors[3] = (struct dcp_color_entry){
+		.id = 204, .depth = 12, .eotf = DCP_EOTF_SDR_GAMMA,
+		.format = DCP_COLOR_FORMAT_YCBCR422,
+		.colorimetry = DCP_COLORIMETRY_BT709,
+		.range = DCP_COLOR_YCBCR_RANGE_LIMITED,
+	};
+
+	/*
+	 * max_bpc=10 and 11 fall back to 12-bit YCBCR422 / YCBCR422_HDMI PQ
+	 * when no compliant entry exists, keeping 12-bit RGB, 12-bit
+	 * YCBCR422_DP, and 16-bit 4:2:2 capped.
+	 */
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 85);
+	KUNIT_EXPECT_EQ(test, out.format, DCP_COLOR_FORMAT_YCBCR422);
+	KUNIT_EXPECT_EQ(test, out.depth, 12);
+
+	/* YCBCR422_HDMI (format 7) is also admitted by the PQ fallback. */
+	mode->colors[1].format = DCP_COLOR_FORMAT_YCBCR422_HDMI;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 85);
+	KUNIT_EXPECT_EQ(test, out.format, DCP_COLOR_FORMAT_YCBCR422_HDMI);
+	KUNIT_EXPECT_EQ(test, out.depth, 12);
+	mode->colors[1].format = DCP_COLOR_FORMAT_YCBCR422;
+
+	req.max_bpc = 11;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 85);
+	req.max_bpc = 10;
+
+	/* Explicit BT2020_YCC + YCBCR422 at max_bpc=10 also reaches the fallback. */
+	req.colorspace = DRM_MODE_COLORIMETRY_BT2020_YCC;
+	req.color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR422;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 85);
+
+	/* Explicit RGB stays capped at max_bpc=10 (12-bit RGB 117 rejected). */
+	req.colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB;
+	req.color_format = DRM_CONNECTOR_COLOR_FORMAT_RGB444;
+	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(mode, &req, &out), -EINVAL);
+
+	/* HLG and HDR_GAMMA stay strictly capped at max_bpc=10. */
+	req.color_format = DRM_CONNECTOR_COLOR_FORMAT_AUTO;
+	req.eotf = HDMI_EOTF_BT_2100_HLG;
+	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(mode, &req, &out), -EINVAL);
+	req.eotf = HDMI_EOTF_TRADITIONAL_GAMMA_HDR;
+	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(mode, &req, &out), -EINVAL);
+
+	/* max_bpc < 10 strictly rejects 12-bit YCBCR422 even for PQ. */
+	req.eotf = HDMI_EOTF_SMPTE_ST2084;
+	req.max_bpc = 8;
+	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(mode, &req, &out), -EINVAL);
+	req.max_bpc = 6;
+	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(mode, &req, &out), -EINVAL);
+
+	/* DSC-flagged 12-bit YCBCR422 is rejected; 12-bit YCBCR422_DP (118) and 16-bit (119) stay rejected. */
+	mode->colors[1].flags = DCP_COLOR_FLAG_DSC;
+	req.max_bpc = 10;
+	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(mode, &req, &out), -EINVAL);
+	mode->colors[1].flags = 0;
+
+	/* Safe 12-bit 4:2:2 fallback (pass 0) beats unsafe <= max_bpc PQ (pass 1). */
+	mode->sdr_usable = false;
+	mode->sdr_unsafe = true;
+	mode->colors[mode->nr_colors++] = (struct dcp_color_entry){
+		.id = 120, .depth = 10, .eotf = DCP_EOTF_ST_2084,
+		.format = DCP_COLOR_FORMAT_RGB,
+		.colorimetry = DCP_COLORIMETRY_BT2020_RGB,
+		.range = DCP_COLOR_YCBCR_RANGE_FULL,
+		.flags = DCP_COLOR_FLAG_UNSAFE,
+	};
+	req.allow_unsafe_sdr = true;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 85);
+	mode->nr_colors--;
+	mode->sdr_unsafe = false;
+	req.allow_unsafe_sdr = false;
+
+	/* Compliant 10-bit 4:2:0 PQ beats the 12-bit 4:2:2 fallback under AUTO. */
+	compliant_wins->colors[compliant_wins->nr_colors++] = (struct dcp_color_entry){
+		.id = 88, .depth = 10, .eotf = DCP_EOTF_ST_2084,
+		.format = DCP_COLOR_FORMAT_YCBCR420,
+		.colorimetry = DCP_COLORIMETRY_BT2020_YCC,
+		.range = DCP_COLOR_YCBCR_RANGE_LIMITED,
+	};
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(compliant_wins, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 88);
+	KUNIT_EXPECT_EQ(test, out.depth, 10);
+
+	/* Explicit YCBCR422 picks a compliant 10-bit 4:2:2 entry over 12-bit. */
+	compliant_wins->colors[compliant_wins->nr_colors++] = (struct dcp_color_entry){
+		.id = 89, .depth = 10, .eotf = DCP_EOTF_ST_2084,
+		.format = DCP_COLOR_FORMAT_YCBCR422,
+		.colorimetry = DCP_COLORIMETRY_BT2020_YCC,
+		.range = DCP_COLOR_YCBCR_RANGE_LIMITED,
+	};
+	req.colorspace = DRM_MODE_COLORIMETRY_BT2020_YCC;
+	req.color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR422;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(compliant_wins, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 89);
+	KUNIT_EXPECT_EQ(test, out.depth, 10);
+
+	/* max_bpc=12 explicit YCBCR422 keeps the existing scan path (YCBCR422 85 outranks DP 118; DP 118 outranks HDMI). */
+	req.max_bpc = 12;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 85);
+	mode->colors[1].format = DCP_COLOR_FORMAT_YCBCR422_HDMI;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 118);
+	mode->colors[1].format = DCP_COLOR_FORMAT_YCBCR422;
+
+	/* SDR preserves the strict component cap at max_bpc=8 and max_bpc=10. */
+	for (u8 bpc = 8; bpc <= 10; bpc += 2) {
+		struct dcp_color_request sdr_req = {
+			.eotf = HDMI_EOTF_TRADITIONAL_GAMMA_SDR,
+			.colorspace = DRM_MODE_COLORIMETRY_DEFAULT,
+			.color_format = DRM_CONNECTOR_COLOR_FORMAT_AUTO,
+			.broadcast_rgb = DRM_HDMI_BROADCAST_RGB_AUTO,
+			.max_bpc = bpc,
+		};
+
+		KUNIT_ASSERT_EQ(test, dcp_select_color_mode(sdr_mode, &sdr_req, &out), 0);
+		KUNIT_EXPECT_EQ(test, out.id, 201);
+		KUNIT_EXPECT_EQ(test, out.depth, 8);
+
+		sdr_req.color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR422;
+		KUNIT_EXPECT_EQ(test, dcp_select_color_mode(sdr_mode, &sdr_req, &out), -EINVAL);
+	}
 }
 
 /*
@@ -1912,6 +2221,54 @@ static void parser_panel_color_target(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, raw->gamma, 0xff);
 }
 
+/* parse_display_attributes()'s backlight range in whole nits. */
+static void parser_display_backlight(struct kunit *test)
+{
+	struct parser_blob *blob = kunit_kzalloc(test, sizeof(*blob), GFP_KERNEL);
+	struct dcp_display_backlight bl;
+	struct dcp_parse_ctx ctx;
+	int width_mm, height_mm;
+	bool control;
+	u32 min, max;
+
+	/* A Studio Display: 4 to 600 nits, as the M4 outputs read it. */
+	KUNIT_ASSERT_NOT_NULL(test, blob);
+	put_unaligned_le32(0xd3, blob->data);
+	blob->size = 4;
+	blob_tag(blob, 1, 4);
+	blob_int(blob, "MaxHorizontalImageSize", 60);
+	blob_bool(blob, "SupportsBacklightControl", true);
+	blob_int(blob, "BacklightLuminanceMin", 0x40000);
+	blob_int(blob, "BacklightLuminanceMax", 0x2580000);
+	KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
+	KUNIT_ASSERT_EQ(test, parse_display_attributes(&ctx, &width_mm, &height_mm, &control,
+						       &min, &max), 0);
+	bl = dcp_display_backlight_nits(control, min, max);
+	KUNIT_EXPECT_EQ(test, bl.min_nits, 4U);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 600U);
+	/* Rounded inwards, without overflow at the top of the range. */
+	bl = dcp_display_backlight_nits(true, 0x8000, 0x2588000);
+	KUNIT_EXPECT_EQ(test, bl.min_nits, 1U);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 600U);
+	bl = dcp_display_backlight_nits(true, U32_MAX - 1, U32_MAX);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 0U);
+	bl = dcp_display_backlight_nits(true, 0x10000, U32_MAX);
+	KUNIT_EXPECT_EQ(test, bl.min_nits, 1U);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 0xffffU);
+	/* No backlight without control of it, or without a range. */
+	bl = dcp_display_backlight_nits(false, 0x40000, 0x2580000);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 0U);
+	bl = dcp_display_backlight_nits(true, 0, 0);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 0U);
+	bl = dcp_display_backlight_nits(true, 0, 0x2580000);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 0U);
+	bl = dcp_display_backlight_nits(true, 0x2580000, 0x40000);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 0U);
+	/* Nor without a whole nit between its ends. */
+	bl = dcp_display_backlight_nits(true, 0x48000, 0x4c000);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 0U);
+}
+
 /* A timing without a sync polarity, as M4 firmware gives, still describes the panel. */
 static void parser_panel_timing_polarity(struct kunit *test)
 {
@@ -2412,17 +2769,19 @@ static void parser_panel_j604_m4_edid(struct kunit *test)
 	const u8 *bytes, *cta;
 	struct device *dev = drm_kunit_helper_alloc_device(test);
 	struct drm_device *drm;
-	struct drm_connector *connector = kunit_kzalloc(test, sizeof(*connector), GFP_KERNEL);
+	struct drm_connector *connector;
 	u8 sum = 0;
 	unsigned int i;
 	int ret;
 
 	KUNIT_ASSERT_NOT_NULL(test, adt);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
-	KUNIT_ASSERT_NOT_NULL(test, connector);
 	drm = __drm_kunit_helper_alloc_drm_device(test, dev, sizeof(*drm), 0,
 						  DRIVER_MODESET | DRIVER_ATOMIC);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drm);
+	/* Keep the connector alive through its DRM-managed teardown. */
+	connector = drmm_kzalloc(drm, sizeof(*connector), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, connector);
 	ret = drmm_connector_init(drm, connector, &parser_route_connector_funcs,
 				  DRM_MODE_CONNECTOR_eDP, NULL);
 	KUNIT_ASSERT_EQ(test, ret, 0);
@@ -3283,6 +3642,177 @@ static void parser_unsafe_preferred_usable_wins(struct kunit *test)
 	}
 }
 
+/* As iomfb.c asks it: the default is the mode marked DRM_MODE_TYPE_PREFERRED. */
+static bool parser_beyond_link(const struct dcp_display_mode *mode,
+			       bool fw27_typec)
+{
+	return dcp_mode_beyond_link(mode, mode->mode.type & DRM_MODE_TYPE_PREFERRED,
+				    fw27_typec);
+}
+
+/*
+ * A timing whose SDR elements are all unsafe is over the link: a firmware-27
+ * Type-C output does not offer it, unless it is the default.  On the Dell
+ * S2725QS catalog that leaves 3840x2160@60 (the default, though unsafe) and
+ * drops 2560x1440@120.  A timing with one safe element, or one that only
+ * needs DSC, is not over the link; nor is anything on another output.
+ */
+static void parser_unsafe_beyond_link(struct kunit *test)
+{
+	struct parser_unsafe_timing timings[] = {
+		{ 72, 16349, 1920, 2200, 88, 44, 1080, 1125, 4, 5, 120, true, false },
+		{ 50, 16598, 3840, 4400, 176, 88, 2160, 2250, 8, 10, 60, true, true },
+		{ 48, 15379, 3840, 4400, 176, 88, 2160, 2250, 8, 10, 30, false, false },
+		{ 77, 6442, 2560, 2720, 48, 32, 1440, 1525, 3, 5, 120, false, true },
+		/* Unsafe and DSC required: still only unsafe elements. */
+		{ 78, 6441, 2560, 2720, 48, 32, 1440, 1525, 3, 5, 144, false, true, true },
+		/* Only DSC required: the firmware can compress it. */
+		{ 86, 6440, 3840, 4400, 176, 88, 2160, 2250, 8, 10, 120, false, false, true },
+		/* One unsafe element and one safe one. */
+		{ 79, 6439, 2560, 2720, 48, 32, 1440, 1525, 3, 5, 100, false, true,
+		  false, true },
+	};
+	static const bool over[] = { false, true, false, true, true, false, false };
+	struct parser_blob *blob = kunit_kzalloc(test, sizeof(*blob), GFP_KERNEL);
+	const struct dcp_display_mode *def;
+	struct dcp_display_mode *modes;
+	unsigned int count, i;
+
+	static_assert(ARRAY_SIZE(over) == ARRAY_SIZE(timings));
+	KUNIT_ASSERT_NOT_NULL(test, blob);
+	modes = parser_unsafe_modes(test, blob, timings, ARRAY_SIZE(timings),
+				    false, &count);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
+	KUNIT_ASSERT_EQ(test, count, (unsigned int)ARRAY_SIZE(timings));
+	def = parser_default_mode(modes, count);
+	KUNIT_ASSERT_NOT_NULL(test, def);
+	KUNIT_EXPECT_EQ(test, def->timing_mode_id, 50);
+	for (i = 0; i < count; i++) {
+		bool flagged = timings[i].unsafe && !timings[i].second;
+
+		KUNIT_EXPECT_EQ(test, modes[i].timing_mode_id, timings[i].id);
+		KUNIT_EXPECT_EQ(test, modes[i].sdr_link_unsafe, flagged);
+		KUNIT_EXPECT_EQ(test, parser_beyond_link(&modes[i], true),
+				over[i] && &modes[i] != def);
+		KUNIT_EXPECT_FALSE(test, parser_beyond_link(&modes[i], false));
+	}
+	/* The default keeps its timing: the unsafe 60 Hz one stays on offer. */
+	KUNIT_EXPECT_FALSE(test, parser_beyond_link(def, true));
+	kfree(modes);
+
+	/* Not preferred, 3840x2160@60 is no longer the default, and is dropped. */
+	timings[1].preferred = false;
+	modes = parser_unsafe_modes(test, blob, timings, ARRAY_SIZE(timings),
+				    false, &count);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
+	KUNIT_ASSERT_EQ(test, count, (unsigned int)ARRAY_SIZE(timings));
+	def = parser_default_mode(modes, count);
+	KUNIT_ASSERT_NOT_NULL(test, def);
+	KUNIT_EXPECT_EQ(test, def->timing_mode_id, 72);
+	KUNIT_EXPECT_TRUE(test, parser_beyond_link(&modes[1], true));
+	KUNIT_EXPECT_FALSE(test, parser_beyond_link(&modes[0], true));
+	kfree(modes);
+
+	/* The external SDR path drops unsafe-only timings itself and flags none. */
+	modes = parser_unsafe_modes(test, blob, timings, ARRAY_SIZE(timings),
+				    true, &count);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
+	for (i = 0; i < count; i++)
+		KUNIT_EXPECT_FALSE(test, modes[i].sdr_link_unsafe);
+	kfree(modes);
+}
+
+/*
+ * On a DSC-capable external pipe (ctx.dsc_default), a safe DSC-required
+ * native timing such as 3840x2160@120 Hz beats 3840x2160@60 Hz as the default
+ * mode.  Unsafe DSC timings stay excluded, and pipes without ctx.dsc_default
+ * (such as clockless T6050 external engines) keep 60 Hz.
+ */
+static void parser_dsc_default_prefers_higher_refresh(struct kunit *test)
+{
+	struct parser_unsafe_timing timings[] = {
+		{ 61, 16598, 3840, 4400, 176, 88, 2160, 2250, 8, 10, 60, true, false, false },
+		{ 86, 16599, 3840, 4400, 176, 88, 2160, 2250, 8, 10, 120, false, false, true },
+	};
+	struct parser_blob *blob = kunit_kzalloc(test, sizeof(*blob), GFP_KERNEL);
+	struct dcp_parse_ctx ctx;
+	const struct dcp_display_mode *def;
+	struct dcp_display_mode *modes;
+	unsigned int count, i;
+
+	KUNIT_ASSERT_NOT_NULL(test, blob);
+
+	/* Safe DSC 120 Hz wins when ctx.dsc_default is enabled. */
+	put_unaligned_le32(0xd3, blob->data);
+	blob->size = 4;
+	blob_tag(blob, 2, ARRAY_SIZE(timings));
+	for (i = 0; i < ARRAY_SIZE(timings); i++)
+		blob_unsafe_timing(blob, &timings[i]);
+	KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
+	ctx.dcp = &parser_dcp;
+	ctx.dsc_default = true;
+	modes = enumerate_modes(&ctx, &count, 600, 340, 0, false, false);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
+	KUNIT_ASSERT_EQ(test, count, 2U);
+	KUNIT_EXPECT_FALSE(test, modes[1].sdr_usable);
+	KUNIT_EXPECT_TRUE(test, modes[1].sdr_dsc_safe);
+	def = parser_default_mode(modes, count);
+	KUNIT_ASSERT_NOT_NULL(test, def);
+	KUNIT_EXPECT_EQ(test, def->timing_mode_id, 86);
+	kfree(modes);
+
+	/* Clockless engine (ctx.dsc_default = false) stays on uncompressed 60 Hz. */
+	KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
+	ctx.dcp = &parser_dcp;
+	ctx.dsc_default = false;
+	modes = enumerate_modes(&ctx, &count, 600, 340, 0, false, false);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
+	def = parser_default_mode(modes, count);
+	KUNIT_ASSERT_NOT_NULL(test, def);
+	KUNIT_EXPECT_EQ(test, def->timing_mode_id, 61);
+	kfree(modes);
+
+	/* Unsafe DSC 120 Hz never wins even with ctx.dsc_default = true. */
+	timings[1].unsafe = true;
+	put_unaligned_le32(0xd3, blob->data);
+	blob->size = 4;
+	blob_tag(blob, 2, ARRAY_SIZE(timings));
+	for (i = 0; i < ARRAY_SIZE(timings); i++)
+		blob_unsafe_timing(blob, &timings[i]);
+	KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
+	ctx.dcp = &parser_dcp;
+	ctx.dsc_default = true;
+	modes = enumerate_modes(&ctx, &count, 600, 340, 0, false, false);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
+	KUNIT_EXPECT_FALSE(test, modes[1].sdr_dsc_safe);
+	KUNIT_EXPECT_FALSE(test, modes[1].sdr_unsafe);
+	def = parser_default_mode(modes, count);
+	KUNIT_ASSERT_NOT_NULL(test, def);
+	KUNIT_EXPECT_EQ(test, def->timing_mode_id, 61);
+	kfree(modes);
+}
+
+static void parser_scaling_mode_mask(struct kunit *test)
+{
+	u32 edp_mask = dcp_scaling_mode_mask(DRM_MODE_CONNECTOR_eDP);
+	u32 dp_mask = dcp_scaling_mode_mask(DRM_MODE_CONNECTOR_DisplayPort);
+	u32 hdmi_mask = dcp_scaling_mode_mask(DRM_MODE_CONNECTOR_HDMIA);
+	const u32 scaled = BIT(DRM_MODE_SCALE_FULLSCREEN) |
+			   BIT(DRM_MODE_SCALE_CENTER) |
+			   BIT(DRM_MODE_SCALE_ASPECT);
+
+	/* Internal eDP omits None so compositors keep hardware scaling for HiDPI modes. */
+	KUNIT_EXPECT_EQ(test, edp_mask, scaled);
+	KUNIT_EXPECT_EQ(test, edp_mask & BIT(DRM_MODE_SCALE_NONE), 0U);
+	KUNIT_EXPECT_NE(test, edp_mask & BIT(dcp_default_scaling_mode(DRM_MODE_CONNECTOR_eDP)), 0U);
+
+	/* External DP/HDMI outputs keep None as supported and default. */
+	KUNIT_EXPECT_EQ(test, dp_mask, scaled | BIT(DRM_MODE_SCALE_NONE));
+	KUNIT_EXPECT_EQ(test, hdmi_mask, scaled | BIT(DRM_MODE_SCALE_NONE));
+	KUNIT_EXPECT_NE(test, dp_mask & BIT(dcp_default_scaling_mode(DRM_MODE_CONNECTOR_DisplayPort)), 0U);
+	KUNIT_EXPECT_NE(test, hdmi_mask & BIT(dcp_default_scaling_mode(DRM_MODE_CONNECTOR_HDMIA)), 0U);
+}
+
 static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_internal_v27_only_120hz),
 	KUNIT_CASE(parser_panel_of_dimensions),
@@ -3297,14 +3827,17 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_panel_identity_stable),
 	KUNIT_CASE(parser_panel_identity),
 	KUNIT_CASE(parser_panel_color_target),
+	KUNIT_CASE(parser_display_backlight),
 	KUNIT_CASE(parser_panel_timing_polarity),
 	KUNIT_CASE(parser_edid_color_space),
 	KUNIT_CASE(parser_panel_adt_color_target),
 	KUNIT_CASE(parser_tiled_size_keeps_dsc_modes),
 	KUNIT_CASE(color_unclocked_dsc_refusal_port),
 	KUNIT_CASE(color_no_dsc_picks_uncompressed),
+	KUNIT_CASE(color_max_bpc_keeps_default_sdr),
 	KUNIT_CASE(color_no_dsc_survives_full_cache),
 	KUNIT_CASE(color_no_dsc_picks_uncompressed_pq),
+	KUNIT_CASE(color_ycbcr422_12bpc_admitted_at_max_bpc_10),
 	KUNIT_CASE(color_modeset_fallback_respects_no_dsc),
 	KUNIT_CASE(parser_score_presence),
 	KUNIT_CASE(parser_legacy_ties),
@@ -3341,7 +3874,10 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_unsafe_preferred_dsc),
 	KUNIT_CASE(parser_unsafe_external_sdr),
 	KUNIT_CASE(parser_unsafe_preferred_usable_wins),
+	KUNIT_CASE(parser_unsafe_beyond_link),
+	KUNIT_CASE(parser_dsc_default_prefers_higher_refresh),
 	KUNIT_CASE(parser_resolve_phys_mode_policy),
+	KUNIT_CASE(parser_scaling_mode_mask),
 	{}
 };
 

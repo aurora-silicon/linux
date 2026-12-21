@@ -271,8 +271,77 @@ static void isp_test_message_payload_copy(struct kunit *test)
 	KUNIT_EXPECT_MEMEQ(test, &copied, &response, sizeof(response));
 }
 
+static void isp_test_nv12_message_read_write_roundtrip(struct kunit *test)
+{
+	struct isp_sm_test *t = isp_sm_test_alloc(test);
+	struct isp_message *slots;
+	struct isp_message req = {
+		.arg0 = 0x5000000, .arg1 = 0x11, .arg2 = 0x22, .arg3 = 0x33,
+		.arg4 = 0x44, .arg5 = 0x55, .arg6 = 0x66, .arg7 = 0x77,
+	};
+	struct isp_message read_back = {};
+
+	isp_get_current_format(t->isp)->pixelformat = V4L2_PIX_FMT_NV12;
+	KUNIT_ASSERT_FALSE(test, isp_is_p010(t->isp));
+
+	t->chan->num = 4;
+	slots = kunit_kcalloc(test, t->chan->num, sizeof(*slots), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, slots);
+	t->chan->virt = slots;
+
+	chan_write_msg_index(t->isp, t->chan, &req, 2);
+	KUNIT_EXPECT_MEMEQ(test, &slots[2], &req, sizeof(req));
+
+	chan_read_msg_index(t->isp, t->chan, &read_back, 2);
+	KUNIT_EXPECT_MEMEQ(test, &read_back, &req, sizeof(req));
+}
+
+static void isp_test_nv12_tx_done_and_ring_wrap(struct kunit *test)
+{
+	struct isp_sm_test *t = isp_sm_test_alloc(test);
+	struct isp_channel *chan = t->chan;
+	struct isp_message *slots;
+
+	isp_get_current_format(t->isp)->pixelformat = V4L2_PIX_FMT_NV12;
+	KUNIT_ASSERT_FALSE(test, isp_is_p010(t->isp));
+
+	chan->num = 4;
+	slots = kunit_kcalloc(test, chan->num, sizeof(*slots), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, slots);
+	chan->virt = slots;
+
+	for (unsigned int i = 0; i < 12; i++) {
+		unsigned int cursor = chan->cursor;
+
+		chan->req = (struct isp_message){
+			.arg0 = 0x5000000 + i * 0x100,
+			.arg1 = 0x10 + i,
+			.arg2 = 0x20 + i,
+			.arg7 = 0x70 + i,
+		};
+		chan_write_msg(t->isp, chan, &chan->req);
+		KUNIT_ASSERT_FALSE(test, chan_tx_done(t->isp, chan));
+		KUNIT_ASSERT_EQ(test, chan->cursor, cursor);
+
+		/* Firmware writes payload before setting the ACK validity bit. */
+		slots[cursor].arg1 = 0xa0 + i;
+		slots[cursor].arg7 = 0xf0 + i;
+		slots[cursor].arg0 = chan->req.arg0 | ISP_IPC_FLAG_ACK;
+
+		KUNIT_ASSERT_TRUE(test, chan_tx_done(t->isp, chan));
+		KUNIT_EXPECT_EQ(test, chan->rsp.arg0,
+				chan->req.arg0 | ISP_IPC_FLAG_ACK);
+		KUNIT_EXPECT_EQ(test, chan->rsp.arg1, 0xa0 + i);
+		KUNIT_EXPECT_EQ(test, chan->rsp.arg7, 0xf0 + i);
+		KUNIT_ASSERT_EQ(test, chan->cursor, (cursor + 1) % chan->num);
+	}
+	KUNIT_EXPECT_EQ(test, chan->cursor, 0);
+}
+
 static struct kunit_case isp_ipc_test_cases[] = {
 	KUNIT_CASE(isp_test_message_payload_copy),
+	KUNIT_CASE(isp_test_nv12_message_read_write_roundtrip),
+	KUNIT_CASE(isp_test_nv12_tx_done_and_ring_wrap),
 	KUNIT_CASE(isp_test_late_ack_keeps_cursor),
 	KUNIT_CASE(isp_test_timeout_late_answer),
 	KUNIT_CASE(isp_test_timeout_no_answer),

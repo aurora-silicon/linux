@@ -249,8 +249,8 @@ struct ane_h16_process {
 	struct list_head owner_node;
 	struct ane_h16_hwx_snapshot original;
 	struct ane_h16_request_key key;
-	struct ane_h16_resource resources[ANE_H16_SURFACES];
-	struct ane_legacy_buffer mappings[ANE_H16_SURFACES];
+	struct ane_h16_resource resources[ANE_H16_LEGACY_SURFACES];
+	struct ane_legacy_buffer mappings[ANE_H16_LEGACY_SURFACES];
 	u32 resource_count;
 };
 
@@ -309,6 +309,7 @@ struct ane_rtclient {
 	u64 channel_table_offset;
 	struct ane_h16_pending_table pending;
 	struct ane_h16_pending *waiting;
+	u64 call_cookie; /* current legacy CALL, under ane_t6021_fw_lock */
 	struct list_head h16_processes;
 	struct ane_legacy_buffer *legacy_buffers;
 	u32 legacy_allocated;	/* high-water mark of the table */
@@ -1124,11 +1125,6 @@ static void ane_t6021_trace_free(void)
 	vfree(ane_t6021_trace);
 }
 
-/* The CALL cookie (CALL +0x20); the firmware returns it in the call's
- * IO_T2H events.
- */
-#define ANE_CALL_COOKIE		0xADD0
-
 /* IO_T2H event of a PROCEDURE_CALL, 0x28 bytes: u32 sequence, u32 0x300,
  * u64 cookie, u32 program id, u32 process id, u32 0, u32 state. The
  * firmware posts two per call: state 0 about 0.2-0.5 ms after the ack
@@ -1235,9 +1231,9 @@ static bool ane_rtclient_drain_t2h(struct ane_rtclient *ane,
 			const u8 *ev = ane_rtclient_fw_cpu(ane, hdr,
 							   ANE_T2H_CALL_STATE_OFF + 4);
 
-			if (ev &&
+			if (ev && ane->call_cookie &&
 			    get_unaligned_le64(ev + ANE_T2H_CALL_COOKIE_OFF) ==
-			    ANE_CALL_COOKIE) {
+			    ane->call_cookie) {
 				u32 state = get_unaligned_le32(ev +
 							       ANE_T2H_CALL_STATE_OFF);
 
@@ -2061,8 +2057,8 @@ static int ane_rtclient_h16_call(struct ane_rtclient *ane, struct drm_file *file
 {
 	struct ane_t6021_fd *fd = file->driver_priv;
 	struct ane_h16_process *process = NULL, *p;
-	struct ane_h16_execute_buffer buffers[ANE_H16_SURFACES];
-	struct ane_t6021_bo *bos[ANE_H16_SURFACES] = {};
+	struct ane_h16_execute_buffer buffers[ANE_H16_LEGACY_SURFACES];
+	struct ane_t6021_bo *bos[ANE_H16_LEGACY_SURFACES] = {};
 	struct drm_ane_exec_io *ios;
 	struct ane_h16_pending request = {};
 	struct ane_h16_execute call = {};
@@ -2070,7 +2066,7 @@ static int ane_rtclient_h16_call(struct ane_rtclient *ane, struct drm_file *file
 	int ret = -EOPNOTSUPP;
 
 	if (!fd || user->pad || user->priority != 5 || user->count < 2 ||
-	    user->count > ANE_H16_SURFACES || user->timeout_ms > 30000)
+	    user->count > ANE_H16_LEGACY_SURFACES || user->timeout_ms > 30000)
 		return -EINVAL;
 	ios = memdup_user(u64_to_user_ptr(user->io_ptr),
 			  array_size(user->count, sizeof(*ios)));
@@ -2274,7 +2270,15 @@ static int ane_rtclient_procedure_call(struct ane_rtclient *ane,
 		*(__le32 *)(cmd + 0x0c) = cpu_to_le32(program->fw_proc_id);
 		*(__le64 *)(cmd + 0x10) = cpu_to_le64(0);
 		*(__le32 *)(cmd + 0x18) = cpu_to_le32(user->priority);
-		*(__le64 *)(cmd + 0x20) = cpu_to_le64(ANE_CALL_COOKIE);
+		/*
+		 * The firmware echoes the CALL cookie in its progress and finish
+		 * events. A late finish for the preceding program must not
+		 * release this program's output buffers to the reader.
+		 */
+		ane->call_cookie++;
+		if (!ane->call_cookie)
+			ane->call_cookie++;
+		*(__le64 *)(cmd + 0x20) = cpu_to_le64(ane->call_cookie);
 		*(__le32 *)(cmd + 0x28) = cpu_to_le32(user->count);
 		for (i = 0; i < user->count; i++) {
 			struct ane_t6021_bo *bo = NULL, *b;
@@ -2495,18 +2499,21 @@ static int ane_t6021_mmap(struct file *filp, struct vm_area_struct *vma)
 	struct ane_t6021_fd *fd = file->driver_priv;
 	struct drm_device *drm = file->minor->dev;
 	struct ane_t6021_bo *bo = NULL, *b;
-	size_t size = vma->vm_end - vma->vm_start;
+	size_t size;
 	u32 handle;
 	int ret;
 
 	if (!fd)
 		return -ENODEV;
+	if (vma->vm_end <= vma->vm_start)
+		return -EINVAL;
+	size = vma->vm_end - vma->vm_start;
 	/* vm_pgoff is the BO_INIT offset in pages: handle << PAGE_SHIFT
 	 * >> PAGE_SHIFT == handle.
 	 */
-	handle = (u32)vma->vm_pgoff;
-	if (!handle)
+	if (!vma->vm_pgoff || vma->vm_pgoff > U32_MAX)
 		return -EINVAL;
+	handle = (u32)vma->vm_pgoff;
 	mutex_lock(&ane_t6021_bo_lock);
 	list_for_each_entry(b, &fd->bos, node) {
 		if (b->handle == handle && b->owner == fd) {
@@ -2586,7 +2593,8 @@ static int ane_t6021_get_caps_ioctl(struct drm_device *drm, void *data,
 		return -EINVAL;
 
 	*args = (struct drm_ane_get_caps) {
-		.size = sizeof(*args),
+		/* The ABI 3 limits after the first 32 bytes stay zero. */
+		.size = offsetof(struct drm_ane_get_caps, h16_max_surfaces),
 		.abi_version = DRM_ANE_ABI_V2,
 		.chip_family = DRM_ANE_CHIP_H14,
 		.section_size = sizeof(struct drm_ane_section),
@@ -2686,7 +2694,7 @@ static int ane_t6021_fw_memory_show(struct seq_file *m, void *v)
 static int ane_t6021_perf_mode_set(const char *val,
 				   const struct kernel_param *kp)
 {
-	struct ane_rtclient *ane = READ_ONCE(ane_t6021_perf_ane);
+	struct ane_rtclient *ane;
 	struct ane_legacy_buffer *command;
 	bool on;
 	int ret;
@@ -2694,11 +2702,18 @@ static int ane_t6021_perf_mode_set(const char *val,
 	ret = kstrtobool(val, &on);
 	if (ret)
 		return ret;
-	if (!on || fw_perf_mode)
-		return on ? 0 : -EINVAL;
-	if (!ane)
-		return -ENODEV;
+	if (!on)
+		return -EINVAL;
 	mutex_lock(&ane_t6021_fw_lock);
+	if (fw_perf_mode) {
+		mutex_unlock(&ane_t6021_fw_lock);
+		return 0;
+	}
+	ane = ane_t6021_perf_ane;
+	if (!ane) {
+		mutex_unlock(&ane_t6021_fw_lock);
+		return -ENODEV;
+	}
 	if (ane_rtclient_admit(ane)) {
 		mutex_unlock(&ane_t6021_fw_lock);
 		return -EHOSTDOWN;
@@ -3951,7 +3966,7 @@ ane_rtclient_platform(struct device_node *np, const struct ane_t602x_soc *soc)
 		return NULL;
 	if (soc->platform)
 		return soc->platform;
-	if (soc->handoff_platform && ane_fw_preload_handoff(np))
+	if (soc->handoff_platform && ane_fw_preload_handoff(np, soc->handoff_platform))
 		return soc->handoff_platform;
 	return NULL;
 }
@@ -4467,7 +4482,9 @@ static int ane_rtclient_probe_inner(struct platform_device *pdev,
 			ret = drmret;
 			goto err_pm_or_hold;
 		}
+		mutex_lock(&ane_t6021_fw_lock);
 		WRITE_ONCE(ane_t6021_perf_ane, ane);
+		mutex_unlock(&ane_t6021_fw_lock);
 		dev_info(dev,
 			 "loaded ane_t6021 (DRM major %d minor %d; ABI 2; legacy_only=%u chman_ok=%u booted=%u; state %s; BO cap %u MiB)\n",
 			 DRM_ANE_ABI_V2, 0,
@@ -4490,6 +4507,27 @@ err_pm_or_hold:
 	return ret;
 }
 
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && \
+	!defined(MODULE)
+static void (*ane_t6021_test_iounmap_hook)(void __iomem *addr);
+#endif
+
+static void ane_t6021_unmap_engine(struct ane_rtclient *ane)
+{
+	if (!ane || ane->held || !ane->engine)
+		return;
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && \
+	!defined(MODULE)
+	if (ane_t6021_test_iounmap_hook)
+		ane_t6021_test_iounmap_hook(ane->engine);
+	else
+		iounmap(ane->engine);
+#else
+	iounmap(ane->engine);
+#endif
+	ane->engine = NULL;
+}
+
 static int ane_rtclient_probe(struct platform_device *pdev)
 {
 	const struct ane_t602x_soc *soc = of_device_get_match_data(&pdev->dev);
@@ -4500,8 +4538,12 @@ static int ane_rtclient_probe(struct platform_device *pdev)
 	if (!soc)
 		return -ENODEV;
 	/* Later generations, and a handed-over preload, cannot enter H14 boot paths. */
-	if (platform)
-		return ane_fw_platform_probe(pdev, platform);
+	if (platform) {
+		ret = ane_fw_platform_probe(pdev, platform);
+		if (!ret)
+			device_enable_async_suspend(&pdev->dev);
+		return ret;
+	}
 
 	mutex_lock(&ane_rtclient_probe_guard_lock);
 	if (ane_rtclient_probe_failed_dirty || ane_rtclient_active) {
@@ -4512,8 +4554,10 @@ static int ane_rtclient_probe(struct platform_device *pdev)
 	}
 
 	ret = ane_rtclient_probe_inner(pdev, &hardware_touched);
-	if (!ret)
+	if (!ret) {
 		ane_rtclient_active = platform_get_drvdata(pdev);
+		device_enable_async_suspend(&pdev->dev);
+	}
 	if (ret) {
 		struct ane_rtclient *ane = platform_get_drvdata(pdev);
 
@@ -4524,6 +4568,7 @@ static int ane_rtclient_probe(struct platform_device *pdev)
 			dev_err(&pdev->dev,
 				"probe failed after hardware access; reboot required before retry\n");
 		}
+		ane_t6021_unmap_engine(ane);
 		if (!ane || !ane->held)
 			ane_rtclient_detach_genpd(&pdev->dev);
 	}
@@ -4543,15 +4588,22 @@ static void ane_rtclient_remove(struct platform_device *pdev)
 	if (!ane)
 		return;
 
-	if (READ_ONCE(ane_t6021_perf_ane) == ane)
+	mutex_lock(&ane_t6021_fw_lock);
+	if (ane_t6021_perf_ane == ane) {
 		WRITE_ONCE(ane_t6021_perf_ane, NULL);
+		fw_perf_mode = false;
+	}
+	mutex_unlock(&ane_t6021_fw_lock);
 
 	cancel_delayed_work_sync(&ane->poll_work);
 	cancel_work_sync(&ane->sleep_work);
 
-	if (ane->held)
+	if (ane->held) {
 		dev_warn(&pdev->dev,
 			 "remove HELD: no teardown — reboot reclaims\n");
+	} else {
+		ane_t6021_unmap_engine(ane);
+	}
 }
 
 static const struct ane_t602x_soc ane_t8122_soc = {
@@ -4695,6 +4747,8 @@ static struct platform_driver ane_rtclient_driver = {
 	.remove = ane_rtclient_remove,
 };
 
+static bool ane_rtclient_registered;
+
 static int __init ane_rtclient_init(void)
 {
 	const struct of_device_id *match;
@@ -4720,7 +4774,7 @@ static int __init ane_rtclient_init(void)
 		of_node_put(np);
 		if (!pdev) {
 			pr_info("ane: H16 ANE: firmware transport unvalidated; keeping disabled\n");
-			return -EOPNOTSUPP;
+			return 0;
 		}
 		if (ane_fw_platform_staged(platform)) {
 			ret = ane_fw_staged_init(pdev, platform);
@@ -4731,31 +4785,388 @@ static int __init ane_rtclient_init(void)
 			ret = ane_fw_platform_preflight(pdev, platform);
 		}
 		put_device(&pdev->dev);
-		if (ret)
-			return ret;
+		if (ret) {
+			/*
+			 * Skip platform_driver_register() so the core never
+			 * configures DMA or powers genpd for a refused ANE,
+			 * while keeping ane_t6021 loaded so peer consumers
+			 * (apple-isp) can resolve apple_ane_* and run without
+			 * MLVNR.
+			 */
+			return 0;
+		}
 		ane_rtclient_driver.driver_managed_dma = true;
 		break;
 	}
 
 	WRITE_ONCE(ane_rtclient_probe_failed_dirty, false);
 	ret = platform_driver_register(&ane_rtclient_driver);
-
-	if (ret)
+	if (ret) {
+		ane_fw_staged_exit();
 		ane_t6021_trace_free();
-	else
+	} else {
+		ane_rtclient_registered = true;
 		ane_fw_staged_start();
+	}
 	return ret;
 }
 module_init(ane_rtclient_init);
 
 static void __exit ane_rtclient_exit(void)
 {
-	if (ane_fw_staged_exit())
-		return;
-	platform_driver_unregister(&ane_rtclient_driver);
+	if (ane_rtclient_registered) {
+		platform_driver_unregister(&ane_rtclient_driver);
+		ane_rtclient_registered = false;
+	}
+	ane_fw_staged_exit();
 	ane_t6021_trace_free();
 }
 module_exit(ane_rtclient_exit);
 
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_DESCRIPTION("Apple Neural Engine firmware driver with H16/H17 preflight");
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && \
+	!defined(MODULE)
+#include <kunit/test.h>
+#include <linux/completion.h>
+#include <linux/kthread.h>
+#include <linux/limits.h>
+#include <linux/mm.h>
+
+struct ane_t6021_rtclient_test_state {
+	struct ane_rtclient *saved_perf_ane;
+	bool saved_fw_perf_mode;
+	int saved_quarantined;
+};
+
+static void ane_t6021_rtclient_test_restore(void *data)
+{
+	struct ane_t6021_rtclient_test_state *st = data;
+
+	mutex_lock(&ane_t6021_fw_lock);
+	WRITE_ONCE(ane_t6021_perf_ane, st->saved_perf_ane);
+	fw_perf_mode = st->saved_fw_perf_mode;
+	atomic_set(&ane_t6021_quarantined, st->saved_quarantined);
+	mutex_unlock(&ane_t6021_fw_lock);
+}
+
+static void ane_t6021_rtclient_test_save_globals(struct kunit *test)
+{
+	struct ane_t6021_rtclient_test_state *st;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+
+	mutex_lock(&ane_t6021_fw_lock);
+	st->saved_perf_ane = READ_ONCE(ane_t6021_perf_ane);
+	st->saved_fw_perf_mode = fw_perf_mode;
+	st->saved_quarantined = atomic_read(&ane_t6021_quarantined);
+	mutex_unlock(&ane_t6021_fw_lock);
+
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  ane_t6021_rtclient_test_restore,
+						  st),
+			0);
+}
+
+static void ane_t6021_test_noop_work(struct work_struct *work)
+{
+}
+
+struct ane_t6021_perf_race_ctx {
+	struct completion started;
+	struct completion done;
+	int ret;
+};
+
+static int ane_t6021_perf_set_thread(void *data)
+{
+	struct ane_t6021_perf_race_ctx *ctx = data;
+
+	complete(&ctx->started);
+	ctx->ret = ane_t6021_perf_mode_set("1", NULL);
+	complete(&ctx->done);
+	return 0;
+}
+
+static void ane_t6021_perf_mode_rereads_under_lock_test(struct kunit *test)
+{
+	struct ane_t6021_perf_race_ctx ctx = {
+		.started = COMPLETION_INITIALIZER_ONSTACK(ctx.started),
+		.done = COMPLETION_INITIALIZER_ONSTACK(ctx.done),
+	};
+	struct ane_rtclient *ane;
+	struct task_struct *t;
+
+	ane_t6021_rtclient_test_save_globals(test);
+
+	ane = kunit_kzalloc(test, sizeof(*ane), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ane);
+	ane->sleep_pm.state = ANE_T6021_PM_FAILED;
+
+	mutex_lock(&ane_t6021_fw_lock);
+	WRITE_ONCE(ane_t6021_perf_ane, ane);
+	fw_perf_mode = false;
+	atomic_set(&ane_t6021_quarantined, 0);
+
+	t = kthread_run(ane_t6021_perf_set_thread, &ctx, "ane-perf-race");
+	if (IS_ERR(t)) {
+		WRITE_ONCE(ane_t6021_perf_ane, NULL);
+		mutex_unlock(&ane_t6021_fw_lock);
+		KUNIT_FAIL(test, "kthread_run failed: %pe", t);
+		return;
+	}
+	if (!wait_for_completion_timeout(&ctx.started, HZ)) {
+		WRITE_ONCE(ane_t6021_perf_ane, NULL);
+		mutex_unlock(&ane_t6021_fw_lock);
+		wait_for_completion(&ctx.done);
+		KUNIT_FAIL(test, "perf setter thread did not start");
+		return;
+	}
+	/* Let the setter reach mutex_lock(&ane_t6021_fw_lock). */
+	msleep(20);
+
+	/*
+	 * Simulate concurrent device removal clearing ane_t6021_perf_ane while
+	 * holding ane_t6021_fw_lock. Once unlocked, ane_t6021_perf_mode_set()
+	 * must observe NULL and return -ENODEV instead of dereferencing the
+	 * stale ane pointer (which would return -EHOSTDOWN via admit()).
+	 */
+	WRITE_ONCE(ane_t6021_perf_ane, NULL);
+	mutex_unlock(&ane_t6021_fw_lock);
+
+	if (!wait_for_completion_timeout(&ctx.done, 2 * HZ)) {
+		wait_for_completion(&ctx.done);
+		KUNIT_FAIL(test, "perf setter thread timed out");
+		return;
+	}
+	KUNIT_EXPECT_EQ(test, ctx.ret, -ENODEV);
+}
+
+struct ane_t6021_remove_race_ctx {
+	struct platform_device *pdev;
+	struct completion started;
+	struct completion done;
+};
+
+static int ane_t6021_remove_thread(void *data)
+{
+	struct ane_t6021_remove_race_ctx *ctx = data;
+
+	complete(&ctx->started);
+	ane_rtclient_remove(ctx->pdev);
+	complete_all(&ctx->done);
+	return 0;
+}
+
+static void ane_t6021_remove_serializes_perf_test(struct kunit *test)
+{
+	struct ane_t6021_remove_race_ctx ctx = {
+		.started = COMPLETION_INITIALIZER_ONSTACK(ctx.started),
+		.done = COMPLETION_INITIALIZER_ONSTACK(ctx.done),
+	};
+	struct platform_device *pdev;
+	struct ane_rtclient *ane;
+	struct task_struct *t;
+
+	ane_t6021_rtclient_test_save_globals(test);
+
+	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	ane = kunit_kzalloc(test, sizeof(*ane), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_ASSERT_NOT_NULL(test, ane);
+
+	INIT_DELAYED_WORK(&ane->poll_work, ane_t6021_test_noop_work);
+	INIT_WORK(&ane->sleep_work, ane_t6021_test_noop_work);
+	pdev->dev.driver = &ane_rtclient_driver.driver;
+	platform_set_drvdata(pdev, ane);
+	ctx.pdev = pdev;
+
+	mutex_lock(&ane_t6021_fw_lock);
+	WRITE_ONCE(ane_t6021_perf_ane, ane);
+	fw_perf_mode = true;
+
+	t = kthread_run(ane_t6021_remove_thread, &ctx, "ane-remove-race");
+	if (IS_ERR(t)) {
+		mutex_unlock(&ane_t6021_fw_lock);
+		KUNIT_FAIL(test, "kthread_run failed: %pe", t);
+		return;
+	}
+	if (!wait_for_completion_timeout(&ctx.started, HZ)) {
+		mutex_unlock(&ane_t6021_fw_lock);
+		wait_for_completion(&ctx.done);
+		KUNIT_FAIL(test, "remove thread did not start");
+		return;
+	}
+
+	/*
+	 * remove() must wait on ane_t6021_fw_lock while a perf_mode command is
+	 * in flight, so devres cannot free ane underneath the lock holder.
+	 */
+	KUNIT_EXPECT_EQ(test,
+			wait_for_completion_timeout(&ctx.done,
+						    msecs_to_jiffies(50)),
+			0UL);
+
+	mutex_unlock(&ane_t6021_fw_lock);
+
+	if (!wait_for_completion_timeout(&ctx.done, 2 * HZ)) {
+		wait_for_completion(&ctx.done);
+		KUNIT_FAIL(test, "remove thread timed out");
+		return;
+	}
+	KUNIT_EXPECT_NULL(test, READ_ONCE(ane_t6021_perf_ane));
+	KUNIT_EXPECT_FALSE(test, fw_perf_mode);
+}
+
+static void __iomem *ane_t6021_test_last_unmapped;
+static unsigned int ane_t6021_test_unmap_count;
+
+static void ane_t6021_test_record_iounmap(void __iomem *addr)
+{
+	ane_t6021_test_last_unmapped = addr;
+	ane_t6021_test_unmap_count++;
+}
+
+static void ane_t6021_test_clear_iounmap_hook(void *data)
+{
+	ane_t6021_test_iounmap_hook = NULL;
+	ane_t6021_test_last_unmapped = NULL;
+	ane_t6021_test_unmap_count = 0;
+}
+
+static void ane_t6021_remove_unmaps_nonheld_engine_test(struct kunit *test)
+{
+	void __iomem *const sentinel = (void __iomem *)0xdeadbeefUL;
+	struct platform_device *pdev;
+	struct ane_rtclient *ane;
+
+	ane_t6021_rtclient_test_save_globals(test);
+
+	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	ane = kunit_kzalloc(test, sizeof(*ane), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_ASSERT_NOT_NULL(test, ane);
+
+	INIT_DELAYED_WORK(&ane->poll_work, ane_t6021_test_noop_work);
+	INIT_WORK(&ane->sleep_work, ane_t6021_test_noop_work);
+	pdev->dev.driver = &ane_rtclient_driver.driver;
+	platform_set_drvdata(pdev, ane);
+
+	ane_t6021_test_last_unmapped = NULL;
+	ane_t6021_test_unmap_count = 0;
+	ane_t6021_test_iounmap_hook = ane_t6021_test_record_iounmap;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  ane_t6021_test_clear_iounmap_hook,
+						  NULL),
+			0);
+
+	/* Non-held remove must unmap and clear ane->engine. */
+	ane->held = false;
+	ane->engine = sentinel;
+	ane_rtclient_remove(pdev);
+	KUNIT_EXPECT_NULL(test, ane->engine);
+	KUNIT_EXPECT_EQ(test, ane_t6021_test_unmap_count, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, ane_t6021_test_last_unmapped, sentinel);
+
+	/* Non-held probe unwind helper must also unmap and clear ane->engine. */
+	ane->held = false;
+	ane->engine = sentinel;
+	ane_t6021_unmap_engine(ane);
+	KUNIT_EXPECT_NULL(test, ane->engine);
+	KUNIT_EXPECT_EQ(test, ane_t6021_test_unmap_count, 2U);
+
+	/* HELD remove must preserve ane->engine without calling iounmap. */
+	ane->held = true;
+	ane->engine = sentinel;
+	ane_rtclient_remove(pdev);
+	KUNIT_EXPECT_PTR_EQ(test, ane->engine, sentinel);
+	KUNIT_EXPECT_EQ(test, ane_t6021_test_unmap_count, 2U);
+}
+
+struct ane_t6021_mmap_test_ctx {
+	struct file filp;
+	struct drm_file dfile;
+	struct drm_minor minor;
+	struct drm_device drm;
+	struct ane_t6021_fd fd;
+	struct ane_t6021_bo bo;
+	struct vm_area_struct vma;
+};
+
+static void ane_t6021_mmap_bounds_test(struct kunit *test)
+{
+	struct ane_t6021_mmap_test_ctx *ctx;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	INIT_LIST_HEAD(&ctx->fd.bos);
+	ctx->dfile.driver_priv = &ctx->fd;
+	ctx->dfile.minor = &ctx->minor;
+	ctx->minor.dev = &ctx->drm;
+	ctx->filp.private_data = &ctx->dfile;
+
+	ctx->bo.handle = 1;
+	ctx->bo.owner = &ctx->fd;
+	ctx->bo.size = PAGE_SIZE;
+	kref_init(&ctx->bo.refcount);
+	kref_get(&ctx->bo.refcount);
+	list_add_tail(&ctx->bo.node, &ctx->fd.bos);
+
+	/*
+	 * Upper bits in vm_pgoff must be rejected with -EINVAL rather than
+	 * silently truncated to u32 handle 1 (which would hit BO lookup and
+	 * return -ENOENT on an oversized VMA or alias handle 1 on a matching
+	 * VMA).
+	 */
+	ctx->vma.vm_start = 0x10000;
+	ctx->vma.vm_end = 0x10000 + 2 * PAGE_SIZE;
+	ctx->vma.vm_pgoff = (1UL << 32) | 1UL;
+	KUNIT_EXPECT_EQ(test, ane_t6021_mmap(&ctx->filp, &ctx->vma), -EINVAL);
+
+	ctx->vma.vm_end = 0x10000 + PAGE_SIZE;
+	ctx->vma.vm_pgoff = (1UL << 32) | 99UL;
+	KUNIT_EXPECT_EQ(test, ane_t6021_mmap(&ctx->filp, &ctx->vma), -EINVAL);
+
+	ctx->vma.vm_pgoff = 1UL << 32;
+	KUNIT_EXPECT_EQ(test, ane_t6021_mmap(&ctx->filp, &ctx->vma), -EINVAL);
+
+	/* Zero-length and inverted VMAs must be rejected with -EINVAL. */
+	ctx->vma.vm_start = 0x10000;
+	ctx->vma.vm_end = 0x10000;
+	ctx->vma.vm_pgoff = 99UL;
+	KUNIT_EXPECT_EQ(test, ane_t6021_mmap(&ctx->filp, &ctx->vma), -EINVAL);
+
+	ctx->vma.vm_start = 0x20000;
+	ctx->vma.vm_end = 0x10000;
+	ctx->vma.vm_pgoff = 99UL;
+	KUNIT_EXPECT_EQ(test, ane_t6021_mmap(&ctx->filp, &ctx->vma), -EINVAL);
+
+	/* Valid in-range but non-existent handle still returns -ENOENT. */
+	ctx->vma.vm_start = 0x10000;
+	ctx->vma.vm_end = 0x10000 + PAGE_SIZE;
+	ctx->vma.vm_pgoff = 99UL;
+	KUNIT_EXPECT_EQ(test, ane_t6021_mmap(&ctx->filp, &ctx->vma), -ENOENT);
+
+	KUNIT_EXPECT_EQ(test, kref_read(&ctx->bo.refcount), 2U);
+}
+
+static struct kunit_case ane_t6021_rtclient_test_cases[] = {
+	KUNIT_CASE(ane_t6021_perf_mode_rereads_under_lock_test),
+	KUNIT_CASE(ane_t6021_remove_serializes_perf_test),
+	KUNIT_CASE(ane_t6021_remove_unmaps_nonheld_engine_test),
+	KUNIT_CASE(ane_t6021_mmap_bounds_test),
+	{}
+};
+
+static struct kunit_suite ane_t6021_rtclient_test_suite = {
+	.name = "ane-t6021-rtclient",
+	.test_cases = ane_t6021_rtclient_test_cases,
+};
+
+kunit_test_suite(ane_t6021_rtclient_test_suite);
+#endif

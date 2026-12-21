@@ -12,6 +12,7 @@
 
 #include "core.h"
 #include "fwil_types.h"
+#include "join_wedge.h"
 #include "p2p.h"
 
 #define	DOT11_MGMT_HDR_LEN		24	/* d11 management header len */
@@ -165,6 +166,10 @@ enum brcmf_mgmt_tx_status {
  * @bssid: bssid of joined/joining ibss.
  * @sec: security information.
  * @key: key information
+ * @is_okc: OKC is used for current connection.
+ * @link_bssid: BSS of the last link-up event.
+ * @link_keyed: the firmware finished the handshake with @link_bssid.
+ * @roam_unkeyed: the firmware roamed to @bssid, its handshake is not done yet.
  */
 struct brcmf_cfg80211_profile {
 	u8 bssid[ETH_ALEN];
@@ -174,6 +179,9 @@ struct brcmf_cfg80211_profile {
 	u16 use_fwauth;
 	bool is_ft;
 	bool is_okc;
+	u8 link_bssid[ETH_ALEN];
+	bool link_keyed;
+	bool roam_unkeyed;
 };
 
 /**
@@ -482,6 +490,24 @@ struct brcmf_cfg80211_info {
 	/* Protected by vif_event.vif_event_lock. */
 	bool awdl_pending;
 	bool awdl_attaching;
+	/* Protected by wedge_lock. */
+	struct brcmf_join_wedge wedge;
+	spinlock_t wedge_lock; /* Protects @wedge and @join_giving_up. */
+	/*
+	 * The join watchdog is giving a join up: set before it reports the
+	 * join failed and cleared once the link is down.
+	 */
+	bool join_giving_up;
+	/*
+	 * scan_request was refused as busy while idle and is waiting for
+	 * escan_timeout to report it aborted; the firmware has no scan to abort.
+	 */
+	bool scan_busy_deferred;
+	/*
+	 * Gives up a join on the primary interface the firmware never answers.
+	 * Runs under the wiphy mutex, like the connect op that arms it.
+	 */
+	struct wiphy_delayed_work join_watchdog;
 	struct brcmf_cfg80211_vif *awdl_vif;
 	struct brcmf_if *awdl_failed_ifp;
 	struct wiphy_delayed_work awdl_timeout;
@@ -601,6 +627,8 @@ void brcmf_cfg80211_arm_vif_event(struct brcmf_cfg80211_info *cfg,
 				  struct brcmf_cfg80211_vif *vif);
 bool brcmf_cfg80211_vif_event_armed(struct brcmf_cfg80211_info *cfg);
 void brcmf_cfg80211_awdl_stop(struct brcmf_cfg80211_info *cfg);
+void brcmf_cfg80211_join_watchdog_stop(struct brcmf_cfg80211_info *cfg);
+void brcmf_cfg80211_escan_stop(struct brcmf_cfg80211_info *cfg);
 int brcmf_awdl_add_vif(struct wiphy *wiphy, const char *name);
 void brcmf_cfg80211_awdl_attach_pending(struct brcmf_if *ifp);
 int brcmf_awdl_del_vif(struct wiphy *wiphy, struct wireless_dev *wdev);

@@ -8,12 +8,20 @@
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/regmap.h>
 #include <linux/rtc.h>
 #include <linux/slab.h>
 #include <linux/suspend.h>
 #include <linux/unaligned.h>
+#if IS_ENABLED(CONFIG_RTC_DRV_APPLE_PMU_KUNIT_TEST)
+#include <kunit/device.h>
+#include <kunit/static_stub.h>
+#include <kunit/test.h>
+#include <linux/completion.h>
+#include <linux/workqueue.h>
+#endif
 
 #define APPLE_PMU_RTC_ARM		BIT(6)
 #define APPLE_PMU_RTC_ALARM		BIT(0)
@@ -21,12 +29,16 @@
 /* The suspend-to-idle limit, where the alarm is all that wakes the system. */
 #define APPLE_PMU_RTC_MAX_DELAY	3600
 /*
- * Firmware leaves unscheduled comparators near the end of 32-bit time.
- * Cap validation to APPLE_PMU_RTC_MAX_DELAY inside this top window on
- * PMUs with a wider max_delay so probe disarms boot sentinels and
- * set_alarm()/alarm_enable() enforce the exact same reserved range.
+ * Firmware leaves unscheduled comparators near the end of 32-bit time, either
+ * at the top of the 32-bit raw comparator or near 2^32 - 1 day in wall-clock
+ * seconds (early 2106, e.g. 0xfffeae80 = 2^32 - 86400 on Baku/J700). Cap
+ * validation to APPLE_PMU_RTC_MAX_DELAY inside either window on PMUs with a
+ * wider max_delay so probe disarms boot sentinels and set_alarm() and
+ * alarm_enable() enforce the exact same reserved ranges.
  */
 #define APPLE_PMU_RTC_SENTINEL_MIN	(U32_MAX - APPLE_PMU_RTC_MAX_DELAY)
+#define APPLE_PMU_RTC_WALL_SENTINEL_MIN	((s64)U32_MAX - 86400 - APPLE_PMU_RTC_MAX_DELAY)
+#define APPLE_PMU_RTC_WALL_SENTINEL_MAX	((s64)U32_MAX + APPLE_PMU_RTC_MAX_DELAY)
 
 /*
  * Register offsets within the PMIC's SPMI RTC block, plus the historical
@@ -76,9 +88,25 @@ static const struct apple_pmu_rtc_hw apple_pmu_rtc_abbey = {
 };
 
 /*
- * M2 (t8112, Stowe at 0xf800) and compatible blocks at a DT-specified base
- * such as M1 (t8103, Sera at 0xd000): Baku's layout with the offset in
- * 1/32768 s.
+ * M1 (t8103, Sera at 0xd000): Baku's layout with the offset in 1/32768 s
+ * and firmware-driven deep sleep wakes via the PMU RTC.
+ */
+static const struct apple_pmu_rtc_hw apple_pmu_rtc_sera = {
+	.base = 0xd000,
+	.control = 0x00,
+	.counter = 0x02,
+	.compare = 0x08,
+	.mask = 0x0e,
+	.event = 0x0c,
+	.event_bit = BIT(0),
+	.monitor_bit = BIT(0),
+	/* As far as the comparator reaches: firmware-driven deep sleep wakes use it. */
+	.max_delay = U32_MAX,
+};
+
+/*
+ * M2 (t8112, Stowe at 0xf800) and M3 (t8122): Baku's layout with the offset
+ * in 1/32768 s.
  */
 static const struct apple_pmu_rtc_hw apple_pmu_rtc_stowe = {
 	.base = 0xf800,
@@ -115,6 +143,7 @@ struct apple_pmu_rtc {
 	/* Serialize comparator updates and interrupt acknowledgment. */
 	struct mutex transaction;
 	int interrupt;
+	bool irq_enabled;
 	bool io_failed;
 };
 
@@ -281,19 +310,37 @@ static int apple_pmu_rtc_validate_alarm(struct apple_pmu_rtc *rtc, u64 comparato
 					const s64 *epoch)
 {
 	u64 counter, delta;
-	s64 off = 0, now, alarm_sec;
+	s64 off = 0, now, alarm_sec = 0;
 	u32 max_delay = rtc->hw->max_delay;
+	bool have_off = false;
 	int error;
 
-	if (comparator >= APPLE_PMU_RTC_SENTINEL_MIN &&
-	    max_delay > APPLE_PMU_RTC_MAX_DELAY)
-		max_delay = APPLE_PMU_RTC_MAX_DELAY;
 	error = apple_pmu_rtc_counter(rtc, &counter);
 	if (error)
 		return error;
 	if (comparator <= (counter >> APPLE_PMU_RTC_HZ_SHIFT))
 		return -ETIME;
 	delta = comparator - (counter >> APPLE_PMU_RTC_HZ_SHIFT);
+	if (delta <= max_delay && delta <= (u32)APPLE_PMU_RTC_MAX_DELAY)
+		return 0;
+	if (max_delay > APPLE_PMU_RTC_MAX_DELAY) {
+		if (comparator >= APPLE_PMU_RTC_SENTINEL_MIN) {
+			max_delay = APPLE_PMU_RTC_MAX_DELAY;
+		} else {
+			if (epoch) {
+				off = *epoch;
+			} else {
+				error = apple_pmu_rtc_offset(rtc, &off);
+				if (error)
+					return error;
+			}
+			have_off = true;
+			alarm_sec = (s64)comparator + (off >> APPLE_PMU_RTC_HZ_SHIFT);
+			if (alarm_sec >= APPLE_PMU_RTC_WALL_SENTINEL_MIN &&
+			    alarm_sec <= APPLE_PMU_RTC_WALL_SENTINEL_MAX)
+				max_delay = APPLE_PMU_RTC_MAX_DELAY;
+		}
+	}
 	if (delta <= max_delay)
 		return 0;
 	/*
@@ -304,15 +351,17 @@ static int apple_pmu_rtc_validate_alarm(struct apple_pmu_rtc *rtc, u64 comparato
 	 */
 	if (rtc->hw->offset_in_seconds || delta > (u64)max_delay + 1)
 		return -ERANGE;
-	if (epoch) {
-		off = *epoch;
-	} else {
-		error = apple_pmu_rtc_offset(rtc, &off);
-		if (error)
-			return error;
+	if (!have_off) {
+		if (epoch) {
+			off = *epoch;
+		} else {
+			error = apple_pmu_rtc_offset(rtc, &off);
+			if (error)
+				return error;
+		}
+		alarm_sec = (s64)comparator + (off >> APPLE_PMU_RTC_HZ_SHIFT);
 	}
 	now = ((s64)counter + off) >> APPLE_PMU_RTC_HZ_SHIFT;
-	alarm_sec = (s64)comparator + (off >> APPLE_PMU_RTC_HZ_SHIFT);
 	if (alarm_sec - now > max_delay)
 		return -ERANGE;
 	return 0;
@@ -405,6 +454,14 @@ static int apple_pmu_rtc_alarm_enable(struct device *dev, unsigned int enable)
 	return error ?: apple_pmu_rtc_start_alarm(rtc);
 }
 
+static void apple_pmu_rtc_irq_disable_nosync(int irq)
+{
+#if IS_ENABLED(CONFIG_RTC_DRV_APPLE_PMU_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_pmu_rtc_irq_disable_nosync, irq);
+#endif
+	disable_irq_nosync(irq);
+}
+
 static irqreturn_t apple_pmu_rtc_interrupt(int irq, void *context)
 {
 	struct device *dev = context;
@@ -418,7 +475,10 @@ static irqreturn_t apple_pmu_rtc_interrupt(int irq, void *context)
 		error = apple_pmu_rtc_stop_alarm(rtc);
 	if (error) {
 		rtc->io_failed = true;
-		disable_irq_nosync(irq);
+		if (rtc->irq_enabled) {
+			rtc->irq_enabled = false;
+			apple_pmu_rtc_irq_disable_nosync(irq);
+		}
 	}
 	mutex_unlock(&rtc->transaction);
 	if (error) {
@@ -503,13 +563,55 @@ static const struct dev_pm_ops apple_pmu_rtc_pm = {
 	.prepare = apple_pmu_rtc_prepare,
 };
 
+static void apple_pmu_rtc_irq_enable(int irq)
+{
+#if IS_ENABLED(CONFIG_RTC_DRV_APPLE_PMU_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_pmu_rtc_irq_enable, irq);
+#endif
+	enable_irq(irq);
+}
+
+static void apple_pmu_rtc_irq_disable(int irq)
+{
+#if IS_ENABLED(CONFIG_RTC_DRV_APPLE_PMU_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_pmu_rtc_irq_disable, irq);
+#endif
+	disable_irq(irq);
+}
+
+static void apple_pmu_rtc_irq_sync(int irq)
+{
+#if IS_ENABLED(CONFIG_RTC_DRV_APPLE_PMU_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_pmu_rtc_irq_sync, irq);
+#endif
+	synchronize_irq(irq);
+}
+
+static int apple_pmu_rtc_register_device(struct rtc_device *rtc)
+{
+#if IS_ENABLED(CONFIG_RTC_DRV_APPLE_PMU_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_pmu_rtc_register_device, rtc);
+#endif
+	return devm_rtc_register_device(rtc);
+}
+
 static void apple_pmu_rtc_release(void *context)
 {
 	struct device *dev = context;
 	struct apple_pmu_rtc *rtc = dev_get_drvdata(dev);
 
 	if (rtc->interrupt > 0) {
-		disable_irq(rtc->interrupt);
+		bool was_enabled;
+
+		mutex_lock(&rtc->transaction);
+		was_enabled = rtc->irq_enabled;
+		rtc->irq_enabled = false;
+		mutex_unlock(&rtc->transaction);
+
+		if (was_enabled)
+			apple_pmu_rtc_irq_disable(rtc->interrupt);
+		else
+			apple_pmu_rtc_irq_sync(rtc->interrupt);
 		dev_pm_clear_wake_irq(dev);
 	}
 	mutex_lock(&rtc->transaction);
@@ -517,6 +619,25 @@ static void apple_pmu_rtc_release(void *context)
 		dev_err(dev, "cannot disable RTC alarm on removal\n");
 	mutex_unlock(&rtc->transaction);
 	device_init_wakeup(dev, false);
+}
+
+static int apple_pmu_rtc_activate(struct device *dev, struct apple_pmu_rtc *rtc)
+{
+	int error;
+
+	error = devm_add_action_or_reset(dev, apple_pmu_rtc_release, dev);
+	if (error)
+		return error;
+	error = apple_pmu_rtc_register_device(rtc->clock);
+	if (error)
+		return error;
+	if (rtc->interrupt > 0) {
+		mutex_lock(&rtc->transaction);
+		rtc->irq_enabled = true;
+		mutex_unlock(&rtc->transaction);
+		apple_pmu_rtc_irq_enable(rtc->interrupt);
+	}
+	return 0;
 }
 
 static u16 apple_pmu_rtc_span(const struct apple_pmu_rtc_hw *hw)
@@ -615,14 +736,10 @@ static int apple_pmu_rtc_probe(struct platform_device *pdev)
 	error = apple_pmu_rtc_init_alarm(rtc);
 	if (error)
 		goto disable_wakeup;
-	error = devm_rtc_register_device(rtc->clock);
-	if (error)
-		goto disable_wakeup;
-	error = devm_add_action_or_reset(dev, apple_pmu_rtc_release, dev);
+	error = apple_pmu_rtc_activate(dev, rtc);
 	if (error)
 		return error;
-	if (rtc->interrupt > 0)
-		enable_irq(rtc->interrupt);
+	device_enable_async_suspend(dev);
 	return 0;
 
 disable_wakeup:
@@ -634,6 +751,7 @@ disable_wakeup:
 static const struct of_device_id apple_pmu_rtc_match[] = {
 	{ .compatible = "apple,j700-pmu-rtc", .data = &apple_pmu_rtc_baku },
 	{ .compatible = "apple,t6041-pmu-rtc", .data = &apple_pmu_rtc_abbey },
+	{ .compatible = "apple,t8103-pmu-rtc", .data = &apple_pmu_rtc_sera },
 	{ .compatible = "apple,t8112-pmu-rtc", .data = &apple_pmu_rtc_stowe },
 	{ .compatible = "apple,t6000-pmu-rtc", .data = &apple_pmu_rtc_maverick },
 	{ }
@@ -653,3 +771,351 @@ module_platform_driver(apple_pmu_rtc_driver);
 MODULE_AUTHOR("Eryk Wieliczko <github@wieliczko.ninja>");
 MODULE_DESCRIPTION("Apple PMU RTC alarm with retained-power s2idle");
 MODULE_LICENSE("GPL");
+
+#if IS_ENABLED(CONFIG_RTC_DRV_APPLE_PMU_KUNIT_TEST)
+struct apple_pmu_rtc_test_ctx {
+	struct kunit *test;
+	struct device *dev;
+	struct apple_pmu_rtc *rtc;
+	u8 regs[0x100];
+	int reg_error;
+	int reg_dev_error;
+	int irq_depth;
+	int enable_calls;
+	int disable_calls;
+	int disable_nosync_calls;
+	int sync_calls;
+	bool rtc_registered;
+	char log[128];
+	size_t log_len;
+	struct work_struct irq_work;
+	bool race_irq_on_disable;
+};
+
+static struct apple_pmu_rtc_test_ctx *apple_pmu_rtc_test_active;
+
+static void apple_pmu_rtc_test_log(struct apple_pmu_rtc_test_ctx *ctx,
+				   const char *what)
+{
+	ctx->log_len += scnprintf(ctx->log + ctx->log_len,
+				  sizeof(ctx->log) - ctx->log_len,
+				  "%s ", what);
+}
+
+static int apple_pmu_rtc_test_reg_read(void *context, unsigned int reg,
+				       unsigned int *val)
+{
+	struct apple_pmu_rtc_test_ctx *ctx = context;
+	unsigned int off = reg - ctx->rtc->base;
+
+	if (ctx->reg_error)
+		return ctx->reg_error;
+	if (off >= sizeof(ctx->regs))
+		return -EINVAL;
+	*val = ctx->regs[off];
+	return 0;
+}
+
+static int apple_pmu_rtc_test_reg_write(void *context, unsigned int reg,
+					unsigned int val)
+{
+	struct apple_pmu_rtc_test_ctx *ctx = context;
+	unsigned int off = reg - ctx->rtc->base;
+
+	if (ctx->reg_error)
+		return ctx->reg_error;
+	if (off >= sizeof(ctx->regs))
+		return -EINVAL;
+	ctx->regs[off] = val;
+	return 0;
+}
+
+static const struct regmap_config apple_pmu_rtc_test_regmap_cfg = {
+	.reg_bits = 16,
+	.val_bits = 8,
+	.reg_read = apple_pmu_rtc_test_reg_read,
+	.reg_write = apple_pmu_rtc_test_reg_write,
+	.disable_locking = true,
+};
+
+static void apple_pmu_rtc_test_irq_work(struct work_struct *work)
+{
+	struct apple_pmu_rtc_test_ctx *ctx =
+		container_of(work, struct apple_pmu_rtc_test_ctx, irq_work);
+
+	apple_pmu_rtc_interrupt(ctx->rtc->interrupt, ctx->dev);
+}
+
+static void apple_pmu_rtc_test_stub_enable(int irq)
+{
+	struct apple_pmu_rtc_test_ctx *ctx = apple_pmu_rtc_test_active;
+
+	ctx->enable_calls++;
+	ctx->irq_depth++;
+	apple_pmu_rtc_test_log(ctx, "irq_en");
+}
+
+static void apple_pmu_rtc_test_stub_disable(int irq)
+{
+	struct apple_pmu_rtc_test_ctx *ctx = apple_pmu_rtc_test_active;
+
+	ctx->disable_calls++;
+	ctx->irq_depth--;
+	apple_pmu_rtc_test_log(ctx, "irq_dis");
+	if (ctx->race_irq_on_disable) {
+		ctx->race_irq_on_disable = false;
+		/*
+		 * Simulate an in-flight IRQ thread hitting an SPMI error while
+		 * disable_irq() waits for it. If release() held rtc->transaction
+		 * across disable_irq(), this would deadlock.
+		 */
+		schedule_work(&ctx->irq_work);
+		flush_work(&ctx->irq_work);
+	}
+}
+
+static void apple_pmu_rtc_test_stub_disable_nosync(int irq)
+{
+	struct apple_pmu_rtc_test_ctx *ctx = apple_pmu_rtc_test_active;
+
+	ctx->disable_nosync_calls++;
+	ctx->irq_depth--;
+	apple_pmu_rtc_test_log(ctx, "irq_dis_nosync");
+}
+
+static void apple_pmu_rtc_test_stub_sync(int irq)
+{
+	struct apple_pmu_rtc_test_ctx *ctx = apple_pmu_rtc_test_active;
+
+	ctx->sync_calls++;
+	apple_pmu_rtc_test_log(ctx, "irq_sync");
+}
+
+static void apple_pmu_rtc_test_unreg_rtc(void *data)
+{
+	struct apple_pmu_rtc_test_ctx *ctx = data;
+
+	ctx->rtc_registered = false;
+	apple_pmu_rtc_test_log(ctx, "rtc_unreg");
+}
+
+static int apple_pmu_rtc_test_stub_reg_dev(struct rtc_device *rtc)
+{
+	struct apple_pmu_rtc_test_ctx *ctx = apple_pmu_rtc_test_active;
+	int ret;
+
+	if (ctx->reg_dev_error)
+		return ctx->reg_dev_error;
+	ret = devm_add_action_or_reset(ctx->dev, apple_pmu_rtc_test_unreg_rtc, ctx);
+	if (ret)
+		return ret;
+	ctx->rtc_registered = true;
+	apple_pmu_rtc_test_log(ctx, "rtc_reg");
+	return 0;
+}
+
+static void apple_pmu_rtc_test_free_irq(void *data)
+{
+	struct apple_pmu_rtc_test_ctx *ctx = data;
+
+	apple_pmu_rtc_test_log(ctx, "free_irq");
+}
+
+static struct apple_pmu_rtc_test_ctx *apple_pmu_rtc_test_setup(struct kunit *test,
+							       int irq)
+{
+	struct apple_pmu_rtc_test_ctx *ctx;
+	struct device *dev;
+	struct apple_pmu_rtc *rtc;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx);
+	ctx->test = test;
+
+	dev = kunit_device_register(test, "apple-pmu-rtc-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	ctx->dev = dev;
+
+	rtc = kunit_kzalloc(test, sizeof(*rtc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, rtc);
+	rtc->hw = &apple_pmu_rtc_sera;
+	rtc->base = apple_pmu_rtc_sera.base;
+	rtc->interrupt = irq;
+	mutex_init(&rtc->transaction);
+	ctx->rtc = rtc;
+
+	rtc->map = devm_regmap_init(dev, NULL, ctx, &apple_pmu_rtc_test_regmap_cfg);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, rtc->map);
+
+	/* Start with alarm armed so removal must disarm it. */
+	ctx->regs[rtc->hw->control] = APPLE_PMU_RTC_ARM;
+	ctx->regs[rtc->hw->mask] = 0;
+
+	dev_set_drvdata(dev, rtc);
+	KUNIT_ASSERT_EQ(test, device_init_wakeup(dev, true), 0);
+
+	apple_pmu_rtc_test_active = ctx;
+	kunit_activate_static_stub(test, apple_pmu_rtc_irq_enable,
+				   apple_pmu_rtc_test_stub_enable);
+	kunit_activate_static_stub(test, apple_pmu_rtc_irq_disable,
+				   apple_pmu_rtc_test_stub_disable);
+	kunit_activate_static_stub(test, apple_pmu_rtc_irq_disable_nosync,
+				   apple_pmu_rtc_test_stub_disable_nosync);
+	kunit_activate_static_stub(test, apple_pmu_rtc_irq_sync,
+				   apple_pmu_rtc_test_stub_sync);
+	kunit_activate_static_stub(test, apple_pmu_rtc_register_device,
+				   apple_pmu_rtc_test_stub_reg_dev);
+	return ctx;
+}
+
+static void apple_pmu_rtc_test_lifo_teardown(struct kunit *test)
+{
+	struct apple_pmu_rtc_test_ctx *ctx = apple_pmu_rtc_test_setup(test, 7);
+	void *group;
+
+	group = devres_open_group(ctx->dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+
+	KUNIT_ASSERT_EQ(test, devm_add_action_or_reset(ctx->dev,
+						       apple_pmu_rtc_test_free_irq,
+						       ctx), 0);
+	KUNIT_ASSERT_EQ(test, apple_pmu_rtc_activate(ctx->dev, ctx->rtc), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->rtc_registered);
+	KUNIT_EXPECT_TRUE(test, ctx->rtc->irq_enabled);
+	KUNIT_EXPECT_EQ(test, ctx->irq_depth, 1);
+	KUNIT_EXPECT_EQ(test, ctx->enable_calls, 1);
+
+	devres_release_group(ctx->dev, group);
+
+	KUNIT_EXPECT_STREQ(test, ctx->log,
+			   "rtc_reg irq_en rtc_unreg irq_dis free_irq ");
+	KUNIT_EXPECT_FALSE(test, ctx->rtc_registered);
+	KUNIT_EXPECT_FALSE(test, ctx->rtc->irq_enabled);
+	KUNIT_EXPECT_EQ(test, ctx->irq_depth, 0);
+	KUNIT_EXPECT_EQ(test, ctx->disable_calls, 1);
+	KUNIT_EXPECT_EQ(test, ctx->sync_calls, 0);
+	KUNIT_EXPECT_EQ(test, ctx->regs[ctx->rtc->hw->control] & APPLE_PMU_RTC_ARM, 0U);
+	KUNIT_EXPECT_FALSE(test, device_may_wakeup(ctx->dev));
+}
+
+static void apple_pmu_rtc_test_register_fail_no_disable(struct kunit *test)
+{
+	struct apple_pmu_rtc_test_ctx *ctx = apple_pmu_rtc_test_setup(test, 7);
+	void *group;
+
+	ctx->reg_dev_error = -ENOMEM;
+	group = devres_open_group(ctx->dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+
+	KUNIT_ASSERT_EQ(test, devm_add_action_or_reset(ctx->dev,
+						       apple_pmu_rtc_test_free_irq,
+						       ctx), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_activate(ctx->dev, ctx->rtc), -ENOMEM);
+	KUNIT_EXPECT_EQ(test, ctx->enable_calls, 0);
+	KUNIT_EXPECT_FALSE(test, ctx->rtc->irq_enabled);
+
+	devres_release_group(ctx->dev, group);
+
+	KUNIT_EXPECT_STREQ(test, ctx->log, "irq_sync free_irq ");
+	KUNIT_EXPECT_EQ(test, ctx->disable_calls, 0);
+	KUNIT_EXPECT_EQ(test, ctx->disable_nosync_calls, 0);
+	KUNIT_EXPECT_EQ(test, ctx->sync_calls, 1);
+	KUNIT_EXPECT_EQ(test, ctx->irq_depth, 0);
+	KUNIT_EXPECT_EQ(test, ctx->regs[ctx->rtc->hw->control] & APPLE_PMU_RTC_ARM, 0U);
+	KUNIT_EXPECT_FALSE(test, device_may_wakeup(ctx->dev));
+}
+
+static void apple_pmu_rtc_test_spmi_error_then_release(struct kunit *test)
+{
+	struct apple_pmu_rtc_test_ctx *ctx = apple_pmu_rtc_test_setup(test, 7);
+	void *group;
+
+	group = devres_open_group(ctx->dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+
+	KUNIT_ASSERT_EQ(test, devm_add_action_or_reset(ctx->dev,
+						       apple_pmu_rtc_test_free_irq,
+						       ctx), 0);
+	KUNIT_ASSERT_EQ(test, apple_pmu_rtc_activate(ctx->dev, ctx->rtc), 0);
+
+	ctx->reg_error = -EIO;
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_interrupt(7, ctx->dev), IRQ_HANDLED);
+	KUNIT_EXPECT_TRUE(test, ctx->rtc->io_failed);
+	KUNIT_EXPECT_FALSE(test, ctx->rtc->irq_enabled);
+	KUNIT_EXPECT_EQ(test, ctx->disable_nosync_calls, 1);
+	KUNIT_EXPECT_EQ(test, ctx->irq_depth, 0);
+
+	ctx->reg_error = 0;
+	devres_release_group(ctx->dev, group);
+
+	KUNIT_EXPECT_STREQ(test, ctx->log,
+			   "rtc_reg irq_en irq_dis_nosync rtc_unreg irq_sync free_irq ");
+	KUNIT_EXPECT_EQ(test, ctx->disable_calls, 0);
+	KUNIT_EXPECT_EQ(test, ctx->disable_nosync_calls, 1);
+	KUNIT_EXPECT_EQ(test, ctx->sync_calls, 1);
+	KUNIT_EXPECT_EQ(test, ctx->irq_depth, 0);
+}
+
+static void apple_pmu_rtc_test_release_irq_race(struct kunit *test)
+{
+	struct apple_pmu_rtc_test_ctx *ctx = apple_pmu_rtc_test_setup(test, 7);
+	void *group;
+
+	INIT_WORK(&ctx->irq_work, apple_pmu_rtc_test_irq_work);
+	group = devres_open_group(ctx->dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+
+	KUNIT_ASSERT_EQ(test, devm_add_action_or_reset(ctx->dev,
+						       apple_pmu_rtc_test_free_irq,
+						       ctx), 0);
+	KUNIT_ASSERT_EQ(test, apple_pmu_rtc_activate(ctx->dev, ctx->rtc), 0);
+
+	ctx->reg_error = -EIO;
+	ctx->race_irq_on_disable = true;
+	devres_release_group(ctx->dev, group);
+
+	KUNIT_EXPECT_TRUE(test, ctx->rtc->io_failed);
+	KUNIT_EXPECT_FALSE(test, ctx->rtc->irq_enabled);
+	KUNIT_EXPECT_EQ(test, ctx->disable_calls, 1);
+	KUNIT_EXPECT_EQ(test, ctx->disable_nosync_calls, 0);
+	KUNIT_EXPECT_EQ(test, ctx->irq_depth, 0);
+	KUNIT_EXPECT_STREQ(test, ctx->log,
+			   "rtc_reg irq_en rtc_unreg irq_dis free_irq ");
+}
+
+static void apple_pmu_rtc_test_no_irq_lifecycle(struct kunit *test)
+{
+	struct apple_pmu_rtc_test_ctx *ctx = apple_pmu_rtc_test_setup(test, -ENXIO);
+	void *group;
+
+	group = devres_open_group(ctx->dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+
+	KUNIT_ASSERT_EQ(test, apple_pmu_rtc_activate(ctx->dev, ctx->rtc), 0);
+	devres_release_group(ctx->dev, group);
+
+	KUNIT_EXPECT_STREQ(test, ctx->log, "rtc_reg rtc_unreg ");
+	KUNIT_EXPECT_EQ(test, ctx->enable_calls, 0);
+	KUNIT_EXPECT_EQ(test, ctx->disable_calls, 0);
+	KUNIT_EXPECT_EQ(test, ctx->disable_nosync_calls, 0);
+	KUNIT_EXPECT_EQ(test, ctx->sync_calls, 0);
+	KUNIT_EXPECT_EQ(test, ctx->regs[ctx->rtc->hw->control] & APPLE_PMU_RTC_ARM, 0U);
+	KUNIT_EXPECT_FALSE(test, device_may_wakeup(ctx->dev));
+}
+
+static struct kunit_case apple_pmu_rtc_test_cases[] = {
+	KUNIT_CASE(apple_pmu_rtc_test_lifo_teardown),
+	KUNIT_CASE(apple_pmu_rtc_test_register_fail_no_disable),
+	KUNIT_CASE(apple_pmu_rtc_test_spmi_error_then_release),
+	KUNIT_CASE(apple_pmu_rtc_test_release_irq_race),
+	KUNIT_CASE(apple_pmu_rtc_test_no_irq_lifecycle),
+	{}
+};
+
+static struct kunit_suite apple_pmu_rtc_test_suite = {
+	.name = "apple-pmu-rtc-lifecycle",
+	.test_cases = apple_pmu_rtc_test_cases,
+};
+
+kunit_test_suite(apple_pmu_rtc_test_suite);
+#endif

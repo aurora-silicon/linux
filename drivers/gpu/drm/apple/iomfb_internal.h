@@ -126,6 +126,7 @@ u8 dcp_crtc_eotf(struct apple_dcp *dcp, struct drm_crtc *crtc,
 int dcp_crtc_check_hdr(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		       struct drm_atomic_commit *commit);
 void dcp_hdr_metadata_forget(struct apple_dcp *dcp);
+void dcp_hdr_metadata_replay(struct apple_dcp *dcp);
 void dcp_hdr_service_bind(struct apple_epic_service *service);
 void dcp_hdr_service_unbind(struct apple_epic_service *service);
 int iomfb_ext26_blank(struct apple_dcp *dcp);
@@ -135,3 +136,14 @@ bool iomfb_ext26_control_complete(struct apple_dcp *dcp, u32 id, bool aborted);
 int dcp_push_nested(struct apple_dcp *dcp, enum dcp_context_id origin,
 		    const struct dcp_method_entry *call, u32 in_len, u32 out_len,
 		    void *data, dcp_callback_t cb, void *cookie);
+bool iomfb_release_mem_desc_slot(struct apple_dcp *dcp, u32 id, bool warn_piodma);
+struct dcp_get_uint_prop_resp
+dcpep_cb_get_uint_prop(struct apple_dcp *dcp, struct dcp_get_uint_prop_req *req);
+u8 iomfbep_cb_sr_set_property_int(struct apple_dcp *dcp,
+				  struct iomfb_sr_set_property_int_req *req);
+u64 dcpep_cb_get_frequency(struct apple_dcp *dcp);
+struct dcp_allocate_bandwidth_resp
+dcpep_cb_allocate_bandwidth(struct apple_dcp *dcp,
+			    struct dcp_allocate_bandwidth_req *req);
+struct dcp_rt_bandwidth dcpep_cb_rt_bandwidth(struct apple_dcp *dcp);
+u64 dcpep_cb_get_time(struct apple_dcp *dcp);

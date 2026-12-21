@@ -440,6 +440,7 @@ struct ptp_clock *ptp_clock_register(struct ptp_clock_info *info,
 
 	/* Initialize a new device of our class in our clock structure. */
 	device_initialize(&ptp->dev);
+	device_enable_async_suspend(&ptp->dev);
 	ptp->dev.devt = ptp->devid;
 	ptp->dev.class = &ptp_class;
 	ptp->dev.parent = parent;
@@ -508,6 +509,11 @@ static int unregister_vclock(struct device *dev, void *data)
 
 int ptp_clock_unregister(struct ptp_clock *ptp)
 {
+	/*
+	 * Stop and drain virtual-clock creation and deletion before walking the
+	 * children. Do not hold n_vclocks_mux while waiting for sysfs callbacks.
+	 */
+	ptp_vclock_remove_sysfs(ptp);
 	if (ptp_vclock_in_use(ptp)) {
 		device_for_each_child(&ptp->dev, NULL, unregister_vclock);
 	}
