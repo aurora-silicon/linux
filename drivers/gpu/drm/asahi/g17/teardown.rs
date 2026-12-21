@@ -373,6 +373,38 @@ impl Pending {
             .filter_map(move |entry| entry.kill_wait.map(|(since, _)| now.saturating_sub(since)))
     }
 
+    /// One line per pending release for the capacity view: its phase, how long it has been in
+    /// that phase (since the close, or since its release was published), whether the open client
+    /// still holds the context, and the state of its render-only kill. A bare count cannot tell a
+    /// release that turns over from one that never completes.
+    pub(crate) fn write_entries(&self, f: &mut kernel::fmt::Formatter<'_>, now: u64) -> kernel::fmt::Result {
+        for entry in self.entries.iter() {
+            let (phase, target) = match entry.phase {
+                Phase::Deferred => ("deferred", 0),
+                Phase::Draining => ("draining", 0),
+                Phase::Released(target) => ("released", target),
+            };
+            let kill = match entry.render_kill {
+                None => "none",
+                Some(kill) if kill.acknowledged => "acknowledged",
+                Some(kill) if kill.announced => "announced",
+                Some(_) => "published",
+            };
+            writeln!(
+                f,
+                "scheduler_release context={} phase={} age_ms={} target={} held_by_open_client={} announce_pending={} render_kill={}",
+                entry.context.id(),
+                phase,
+                now.saturating_sub(entry.armed) / 1_000_000,
+                target,
+                u8::from(entry.context.held_by_open_client()),
+                u8::from(entry.announce_pending),
+                kill
+            )?;
+        }
+        Ok(())
+    }
+
     /// Poll for a bounded window at close and again at actual release publication.
     /// Failed announcements remain retryable on later service even after polling
     /// expires. Time passage never substitutes for a firmware-consumption witness.

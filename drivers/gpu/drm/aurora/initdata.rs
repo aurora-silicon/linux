@@ -10,7 +10,7 @@ use crate::abi::{
     FwEventRecord, FwRegmapEntry, FwRingState, FwRoot, FwUatLevel, SksmWorkSlot,
 };
 use crate::chip::{
-    ChipSpec, ClassicLayout, OppTable, Topology, CHIP_F_DUAL_ASC, CHIP_F_IDLE_POWER_OFF, PAGE_MASK,
+    ChipSpec, ClassicLayout, OppTable, Topology, CHIP_F_DUAL_ASC, PAGE_MASK,
     PAGE_SHIFT, PAGE_SIZE,
 };
 use crate::uat::{
@@ -1096,8 +1096,8 @@ fn populate_m5_hwdata(
         put_u32(hw, m5_hw_reloc_for(0x25b4 + i * 4, insert), u32::MAX);
     }
 
-    let rows = opp.m5_rows.map(|r| r.states);
-    let aux_rows = opp.m5_rows.and_then(|r| r.aux);
+    let rows = opp.m5_rows.as_deref().map(|r| &r.states);
+    let aux_rows = opp.m5_rows.as_deref().and_then(|r| r.aux.as_ref());
     let has_aux = aux_rows.is_some() || opp.aux_count >= 2;
     let n_states: u32 = if board.perf_states.is_some() {
         board.perf_state_count
@@ -2306,7 +2306,7 @@ pub(crate) fn populate_classic_bundle(
     for &(off, val) in GLOB_FIXED {
         put_u32(glob, c27_glob_off(off, is_g15, cl.globals_tail_shift), val);
     }
-    if spec.has_flag(CHIP_F_IDLE_POWER_OFF) {
+    if spec.idle_power_off() {
         put_u32(glob, c27_glob_off(0x09b8, is_g15, cl.globals_tail_shift), 40);
         put_u32(glob, c27_glob_off(0x09bc, is_g15, cl.globals_tail_shift), 2);
     }

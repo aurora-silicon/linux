@@ -302,19 +302,18 @@ static void mt_policy_disable(struct mt7932 *m, const struct mt7932_policy *poli
 {
 	unsigned int i;
 
-	rtnl_lock();
-	/* cfg80211 recomputes the channel flags for a new country under RTNL
-	 * and only then calls the notifier, which starts a new generation.
+	wiphy_lock(m->wiphy);
+	/* cfg80211 recomputes the channel flags for a new country and calls
+	 * the notifier, which starts a new generation, under this lock.
 	 * Once that has happened this package belongs to an older request,
 	 * and applying it would disable channels on top of the new country's
 	 * flags until the next regulatory change. The newer generation runs
 	 * its own pass.
 	 */
 	if (generation != READ_ONCE(m->reg_generation)) {
-		rtnl_unlock();
+		wiphy_unlock(m->wiphy);
 		return;
 	}
-	wiphy_lock(m->wiphy);
 	for (i = 0; i < MT7932_CHANNELS; i++) {
 		struct ieee80211_channel *channel = mt_channel(m, i);
 		bool forbidden = !mt7932_policy_permits(policy, channel->band, channel->hw_value);
@@ -322,6 +321,8 @@ static void mt_policy_disable(struct mt7932 *m, const struct mt7932_policy *poli
 		if (!forbidden && channel->band == NL80211_BAND_6GHZ) {
 			const struct ieee80211_reg_rule *rule;
 
+			/* The rule may be in cfg80211's own domain. */
+			guard(rcu)();
 			rule = freq_reg_info(m->wiphy, MHZ_TO_KHZ(channel->center_freq));
 			if (!IS_ERR(rule) && !(rule->flags & NL80211_RRF_NO_IR))
 				channel->flags &= ~IEEE80211_CHAN_NO_IR;
@@ -332,7 +333,6 @@ static void mt_policy_disable(struct mt7932 *m, const struct mt7932_policy *poli
 			channel->flags |= IEEE80211_CHAN_DISABLED;
 	}
 	wiphy_unlock(m->wiphy);
-	rtnl_unlock();
 }
 
 /* Retry only a completed file lookup that failed before any policy SET.
@@ -662,7 +662,7 @@ static void mt_regulatory_notify(struct wiphy *wiphy, struct regulatory_request 
 	unsigned long irqflags;
 	unsigned int i, count = 0;
 
-	/* cfg80211 calls after updating channels under RTNL in this kernel.
+	/* cfg80211 calls after updating channels, under the wiphy mutex.
 	 * Copy, never retain the transient request or take command_mutex here.
 	 */
 	if (!request)

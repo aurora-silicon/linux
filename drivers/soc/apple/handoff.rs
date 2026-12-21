@@ -12,6 +12,8 @@ const HANDOFF_SHMEM_LIVE: u32 = 1;
 const HANDOFF_XARM_OOL_LIVE: u32 = 2;
 const HANDOFF_SKS_OOL_LIVE: u32 = 4;
 const HANDOFF_CSR_LOCKED: u32 = 8;
+const HANDOFF_V1_ALL_LIVE: u32 =
+    HANDOFF_SHMEM_LIVE | HANDOFF_XARM_OOL_LIVE | HANDOFF_SKS_OOL_LIVE | HANDOFF_CSR_LOCKED;
 const CSR_RATCHET: u32 = 2;
 const CSR_RATCHET_LOCKED: u32 = 4;
 const CSR_LOCKED_FLAGS: u32 = CSR_RATCHET | CSR_RATCHET_LOCKED;
@@ -128,17 +130,15 @@ impl SepHandoff {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.flags & !0xf != 0
+        if self.flags != HANDOFF_V1_ALL_LIVE
             || self.csr_slot_uuid != SLOT_UUID
-            || !self.csr_locked()
             || !matches!(self.csr_slot_flags, 0 | CSR_LOCKED_FLAGS)
             || !valid_range(self.mbl_pa, self.mbl_size)
             || !(HEADER + ENTRY..=PAGE as usize).contains(&self.mbl_size)
-            || !self.shmem_live()
-            || (self.flags & HANDOFF_XARM_OOL_LIVE != 0
-                && (!self.endpoints.contains(&proto::EP_XARM) || self.xarm[0].size < OOL_SIZE_XARM))
-            || (self.flags & HANDOFF_SKS_OOL_LIVE != 0
-                && (!self.endpoints.contains(&proto::EP_SKS) || self.sks[0].size < SKS_ALLOC))
+            || !self.endpoints.contains(&proto::EP_XARM)
+            || self.xarm[0].size < OOL_SIZE_XARM
+            || !self.endpoints.contains(&proto::EP_SKS)
+            || self.sks[0].size < SKS_ALLOC
         {
             return Err(EINVAL);
         }
@@ -173,10 +173,6 @@ impl SepHandoff {
             let fields = proto::decode(&msg);
             receive(msg, fields);
         }
-    }
-
-    fn shmem_live(&self) -> bool {
-        self.flags & HANDOFF_SHMEM_LIVE != 0
     }
 
     pub(crate) fn csr_locked(&self) -> bool {
@@ -453,7 +449,7 @@ mod tests {
     #[test]
     fn parse_big_endian_descriptor() -> Result {
         let h = SepHandoff::parse(fixture)?;
-        assert!(h.shmem_live() && h.csr_locked());
+        assert!(h.flags == HANDOFF_V1_ALL_LIVE && h.csr_locked());
         assert_eq!(h.sks_seq, 258);
         assert_eq!(h.shmem.pa, 0x8_0001_0000);
         assert_eq!(h.sks[1].iova, 0x80000);
@@ -467,9 +463,12 @@ mod tests {
             SepHandoff::parse(|k| if k == name { Ok(value) } else { fixture(k) }).is_err()
         };
         assert!(bad(c"version", &[0, 0, 0, 2]));
-        assert!(bad(c"flags", &[0, 0, 0, 31]));
-        assert!(bad(c"flags", &[0, 0, 0, 14]));
-        assert!(bad(c"flags", &[0, 0, 0, 8]));
+        for flags in 0..HANDOFF_V1_ALL_LIVE {
+            assert!(bad(c"flags", &flags.to_be_bytes()));
+        }
+        for flags in [16u32, 31, u32::MAX] {
+            assert!(bad(c"flags", &flags.to_be_bytes()));
+        }
         assert!(bad(c"mbl-size", &215u32.to_be_bytes()));
         assert!(bad(c"mbl-size", &0x4001u32.to_be_bytes()));
         assert!(bad(c"shmem-pa", &[0; 4]));
@@ -483,7 +482,6 @@ mod tests {
         assert!(bad(c"mbl-pa", &[0, 0, 0, 8, 0, 9, 0, 1]));
         assert!(bad(c"csr-slot-uuid", &[0; 16]));
         assert!(bad(c"csr-digest", &[0; 47]));
-        assert!(bad(c"flags", &[0, 0, 0, 7]));
         for flags in [1u32, 2, 4, 7, 0x0e, 0x10006, u32::MAX] {
             assert!(bad(c"csr-slot-flags", &flags.to_be_bytes()));
         }

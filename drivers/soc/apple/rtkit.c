@@ -1532,26 +1532,28 @@ static void apple_rtkit_oslog_rx(struct apple_rtkit *rtk, u64 msg)
 
 /* Registry-v2 firmware requests one 8 KiB auxiliary buffer at endpoint 7.
  * Identical requests reuse the session buffer; changed geometry is refused.
- * On the J714s the same endpoint also carries a CoreAnalytics event with every
- * field zero, some minutes after the PMP has started; it is acknowledged with
- * an event acknowledgement whose fields are zero too, as the CoreAnalytics
- * endpoint of other coprocessors acknowledges an event
- * (apple_rtkit_coreanalytics_rx()). Any other message is refused as before.
+ * On the J714s the same endpoint also carries CoreAnalytics events, from some
+ * minutes after the PMP has started: type 2 in bits 55:54, an event ID in bits
+ * 47:32 that counts up from 1, and a payload in the low bits. Each is
+ * acknowledged with its event ID, as the CoreAnalytics endpoint of the T6041
+ * and T8142 PMPs acknowledges an event (apple_rtkit_coreanalytics_rx()). Any
+ * other message is refused as before.
  */
 static void apple_rtkit_pmp_aux_rx(struct apple_rtkit *rtk, u64 msg)
 {
 	if (rtk->pmp_ca_event_ack &&
-	    msg == FIELD_PREP(APPLE_RTKIT_CA_TYPE, APPLE_RTKIT_CA_EVENT)) {
+	    FIELD_GET(APPLE_RTKIT_CA_TYPE, msg) == APPLE_RTKIT_CA_EVENT) {
+		u64 reply = FIELD_PREP(APPLE_RTKIT_CA_TYPE, APPLE_RTKIT_CA_EVENT_ACK) |
+			    (msg & APPLE_RTKIT_CA_EVENT_ID);
 		int ret = apple_rtkit_send_message(rtk, APPLE_RTKIT_EP_PMP_AUX,
-						   FIELD_PREP(APPLE_RTKIT_CA_TYPE,
-							      APPLE_RTKIT_CA_EVENT_ACK),
-						   NULL, false);
+						   reply, NULL, false);
 
 		if (ret)
-			dev_err(rtk->dev, "RTKit: CoreAnalytics event on endpoint 7 not acknowledged: %d\n",
-				ret);
+			dev_err_ratelimited(rtk->dev, "RTKit: CoreAnalytics event %016llx on endpoint 7 not acknowledged: %d\n",
+					    msg, ret);
 		else
-			dev_dbg(rtk->dev, "RTKit: CoreAnalytics event on endpoint 7 acknowledged\n");
+			dev_dbg(rtk->dev, "RTKit: CoreAnalytics event %016llx on endpoint 7 acknowledged\n",
+				msg);
 		return;
 	}
 	if (!rtk->pmp_registry_v2 ||
@@ -1790,6 +1792,7 @@ static void apple_rtkit_set_rx_locked(struct apple_rtkit *rtk,
 	if (!rx) {
 		mbox->rx_deferred_valid = false;
 		mbox->rx_flooded = false;
+		mbox->rx_flood_streak = 0;
 	}
 	raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, hw_flags);
 }
@@ -2233,8 +2236,7 @@ void apple_rtkit_hold_rx(struct apple_rtkit *rtk)
 {
 	apple_mbox_hold_rx(rtk->mbox);
 	apple_rtkit_private(rtk)->rx_held = true;
-	if (rtk->sync_syslog_ack)
-		flush_work(&rtk->sync_ack_work);
+	flush_work(&rtk->sync_ack_work);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_hold_rx);
 
@@ -2322,7 +2324,8 @@ int apple_rtkit_readopt(struct apple_rtkit *rtk)
 
 	apple_mbox_hold_rx(rtk->mbox);
 	/* Acknowledgments still queued belong to the instance that is gone. */
-	cancel_work_sync(&rtk->sync_ack_work);
+	if (cancel_work_sync(&rtk->sync_ack_work))
+		apple_rtkit_saved_job_done(rtk);
 	flush_workqueue(rtk->wq);
 	kfifo_reset(&rtk->sync_ack_fifo);
 

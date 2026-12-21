@@ -34,12 +34,12 @@
 #include <drm/drm_blend.h>
 #include <drm/drm_client_event.h>
 #include <drm/clients/drm_client_setup.h>
+#include <drm/clients/drm_fbdev_helper.h>
 #include <drm/drm_color_mgmt.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_dumb_buffers.h>
-#include <drm/drm_fb_helper.h>
 #include <drm/drm_fbdev_dma.h>
 #include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_file.h>
@@ -827,7 +827,7 @@ static const struct drm_crtc_funcs apple_crtc_funcs = {
 	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
 	.destroy		= apple_crtc_cleanup,
 	.page_flip		= drm_atomic_helper_page_flip,
-	.reset			= drm_atomic_helper_crtc_reset,
+	.atomic_create_state	= drm_atomic_helper_crtc_create_state,
 	.set_config             = drm_atomic_helper_set_config,
 	.set_crc_source		= apple_crtc_set_crc_source,
 	.verify_crc_source	= apple_crtc_verify_crc_source,
@@ -2979,8 +2979,10 @@ static int apple_probe_per_dcp(struct device *dev,
 		return -ENOMEM;
 	ret = drm_crtc_init_with_planes(drm, &crtc->base, planes[0], NULL,
 					&apple_crtc_funcs, NULL);
-	if (ret)
+	if (ret) {
+		kfree(crtc);
 		return ret;
+	}
 
 	drm_crtc_helper_add(&crtc->base, &apple_crtc_helper_funcs);
 	/*
@@ -3393,6 +3395,18 @@ static bool apple_dcp_usable(struct device_node *np)
 		*/
 	       (!of_device_is_compatible(np, "apple,t8132-dcpext") ||
 		apple_t8132_dcpext_v27_2(np));
+}
+
+/*
+ * Is the DCP at @np a pipeline of this DRM device?  It is when
+ * add_dcp_components() matches it as a component.  A Type-C display that can
+ * take one waits for the device's registration, see dcp_typec_awaits_drm();
+ * one whose pipelines never join (an adopted T8132 dcpext, the manual T6030
+ * external session) is routed at once.
+ */
+bool apple_dcp_joins_drm(struct device_node *np)
+{
+	return of_match_node(apple_dcp_id_tbl, np) && apple_dcp_usable(np);
 }
 
 static void apple_drm_quiesce_connectors(struct drm_device *drm)
@@ -4366,10 +4380,13 @@ MODULE_LICENSE("Dual MIT/GPL");
  * probe timeout (an encrypted root's passphrase prompt) gives up its routes.
  * The same holds for the routes' PHYs: on T6050 they are the combo PHYs of
  * atc-t6050-dp, which appledrm does not otherwise depend on.
+ * On T8152, iBoot DCPs wait for their connected apple,dpaudio ADMAC and its
+ * isochronous DART to runtime-suspend before powering the display off; while
+ * apple-admac is unbound, its runtime-PM device link holds the DART active.
  * DCP also asks for the battery temperature once while it starts (see
  * dcp_pmu_temperature()), so have the SMC battery registered by then.
  */
-MODULE_SOFTDEP("pre: mux-apple-display-crossbar atc-t6050-dp macsmc-power");
+MODULE_SOFTDEP("pre: mux-apple-display-crossbar atc-t6050-dp macsmc-power apple-admac");
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
 void apple_test_connector_reset(struct drm_connector *connector)

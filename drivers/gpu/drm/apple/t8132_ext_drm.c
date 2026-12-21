@@ -51,7 +51,6 @@
 #include <drm/drm_plane.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
-#include <drm/drm_simple_kms_helper.h>
 #include <drm/drm_vblank.h>
 
 #include "av.h"
@@ -195,7 +194,7 @@ static const struct drm_plane_funcs t8132_ext_plane_funcs = {
 	.update_plane = drm_atomic_helper_update_plane,
 	.disable_plane = drm_atomic_helper_disable_plane,
 	.destroy = drm_plane_cleanup,
-	.reset = drm_atomic_helper_plane_reset,
+	.atomic_create_state = drm_atomic_helper_plane_create_state,
 	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
 };
@@ -598,17 +597,16 @@ static void t8132_ext_crtc_destroy(struct drm_crtc *crtc)
 	kfree(out);
 }
 
-static void t8132_ext_crtc_reset(struct drm_crtc *crtc)
+static struct drm_crtc_state *t8132_ext_crtc_create_state(struct drm_crtc *crtc)
 {
 	struct t8132_ext_crtc_state *state = kzalloc_obj(*state);
 
-	if (crtc->state) {
-		__drm_atomic_helper_crtc_destroy_state(crtc->state);
-		kfree(to_t8132_ext_crtc_state(crtc->state));
-		crtc->state = NULL;
-	}
-	if (state)
-		__drm_atomic_helper_crtc_reset(crtc, &state->base);
+	if (!state)
+		return ERR_PTR(-ENOMEM);
+
+	__drm_atomic_helper_crtc_state_init(&state->base, crtc);
+
+	return &state->base;
 }
 
 static struct drm_crtc_state *t8132_ext_crtc_duplicate(struct drm_crtc *crtc)
@@ -635,7 +633,7 @@ static const struct drm_crtc_funcs t8132_ext_crtc_funcs = {
 	.set_config = drm_atomic_helper_set_config,
 	.page_flip = drm_atomic_helper_page_flip,
 	.destroy = t8132_ext_crtc_destroy,
-	.reset = t8132_ext_crtc_reset,
+	.atomic_create_state = t8132_ext_crtc_create_state,
 	.atomic_duplicate_state = t8132_ext_crtc_duplicate,
 	.atomic_destroy_state = t8132_ext_crtc_destroy_state,
 };
@@ -954,6 +952,10 @@ static const struct drm_connector_funcs t8132_ext_connector_funcs = {
 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
 	.late_register = t8132_ext_late_register,
 	.early_unregister = t8132_ext_early_unregister,
+};
+
+static const struct drm_encoder_funcs t8132_ext_encoder_funcs = {
+	.destroy = drm_encoder_cleanup,
 };
 
 static const struct drm_connector_helper_funcs t8132_ext_connector_helpers = {
@@ -1429,7 +1431,8 @@ static int t8132_ext_out_init(struct drm_device *drm, struct platform_device *pd
 	if (ret)
 		goto err_plane;
 	drm_crtc_helper_add(&out->crtc, &t8132_ext_crtc_helpers);
-	ret = drm_simple_encoder_init(drm, &out->encoder, DRM_MODE_ENCODER_TMDS);
+	ret = drm_encoder_init(drm, &out->encoder, &t8132_ext_encoder_funcs,
+			       DRM_MODE_ENCODER_TMDS, NULL);
 	if (ret)
 		goto err_crtc;
 	out->encoder.possible_crtcs = drm_crtc_mask(&out->crtc);

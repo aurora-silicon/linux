@@ -118,6 +118,7 @@ static struct apple_isp *isp_test_capture_alloc(struct kunit *test)
 	int err;
 
 	KUNIT_ASSERT_NOT_NULL(test, isp);
+	spin_lock_init(&isp->buf_lock);
 	isp->dev = kunit_device_register(test, "apple-isp-camera-test");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, isp->dev);
 	isp->hw = &hw;
@@ -1817,6 +1818,7 @@ static void isp_test_mlvnr_config_switch(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, active.crop_size.x, 1520);
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, false), 0);
 	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 0);
+	KUNIT_EXPECT_FALSE(test, isp->mlvnr_enabled);
 	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 0);
 
 	/* With ANE endpoint up, switch config 8 -> 7 and scale crop 2x. */
@@ -1832,6 +1834,7 @@ static void isp_test_mlvnr_config_switch(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, true), 0);
 	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 1);
+	KUNIT_EXPECT_TRUE(test, isp->mlvnr_enabled);
 	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.mode, 2);
 	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.enter_gain, 0);
 	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.exit_gain, 0);
@@ -1854,6 +1857,7 @@ static void isp_test_mlvnr_config_switch(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, active.index, 8);
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, false), 0);
 	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 2);
+	KUNIT_EXPECT_FALSE(test, isp->mlvnr_enabled);
 	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 3);
 	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_DEFAULT_SHARPNESS);
 	isp->ane_failed = false;
@@ -1864,6 +1868,7 @@ static void isp_test_mlvnr_config_switch(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, active.index, 8);
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, false), 0);
 	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 3);
+	KUNIT_EXPECT_FALSE(test, isp->mlvnr_enabled);
 	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.mode, 0);
 	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 4);
 	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_DEFAULT_SHARPNESS);

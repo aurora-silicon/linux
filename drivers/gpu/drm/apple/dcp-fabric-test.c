@@ -12,6 +12,25 @@
 #include "dcp-fabric-session.h"
 #include "dcp-relink.h"
 
+static void fabric_dptx_phy_test(struct kunit *test)
+{
+	struct phy *fixed = kunit_kzalloc(test, 1, GFP_KERNEL);
+	struct phy *route = kunit_kzalloc(test, 1, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, fixed);
+	KUNIT_ASSERT_NOT_NULL(test, route);
+
+	/* HDMI, lend the pipe to a rear port, then take it back. */
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_dptx_phy(fixed, fixed, false), fixed);
+	KUNIT_EXPECT_NULL(test, dcp_fabric_dptx_phy(route, fixed, false));
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_dptx_phy(fixed, fixed, false), fixed);
+
+	/* A mux-driven fixed PHY, a Type-C-only pipe and no link. */
+	KUNIT_EXPECT_NULL(test, dcp_fabric_dptx_phy(fixed, fixed, true));
+	KUNIT_EXPECT_NULL(test, dcp_fabric_dptx_phy(route, NULL, false));
+	KUNIT_EXPECT_NULL(test, dcp_fabric_dptx_phy(NULL, NULL, false));
+}
+
 struct fabric_fixture {
 	struct dcp_fabric_pipeline pipeline[2];
 	struct dcp_fabric_route route[3][2];
@@ -3739,6 +3758,7 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(fabric_reconnect_session_test),
 	KUNIT_CASE(fabric_binding_drain_test),
 	KUNIT_CASE(fabric_rebind_presence_test),
+	KUNIT_CASE(fabric_dptx_phy_test),
 	KUNIT_CASE(fabric_nonhybrid_hdmi_resume_test),
 	KUNIT_CASE(fabric_resume_no_connect_test),
 	KUNIT_CASE(fabric_connector_flow_core_test),
