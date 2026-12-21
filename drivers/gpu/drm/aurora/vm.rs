@@ -1491,6 +1491,8 @@ unsafe impl Send for WnTable {}
 struct VmTier3RenderScratch {
     mem: PinnedPages,
     multi_cluster: bool,
+    large_tpc: Option<PinnedPages>,
+    large_tilemap: Option<PinnedPages>,
 }
 
 /// Submitters take a counted lease before examining a queue. The high bit
@@ -4318,6 +4320,12 @@ impl Vm {
         }
         if let Some(ref sc) = *slot {
             sc.mem.zero(0, sc.mem.size())?;
+            if let Some(ref p) = sc.large_tpc {
+                p.zero(0, p.size())?;
+            }
+            if let Some(ref p) = sc.large_tilemap {
+                p.zero(0, p.size())?;
+            }
             self.tier3_render_epoch
                 .store(recovery_epoch, Ordering::Release);
             return Ok(recovery_epoch);
@@ -4397,10 +4405,119 @@ impl Vm {
         }
         self.map_internal_batch(&batch)?;
         drop(batch);
-        *slot = Some(VmTier3RenderScratch { mem, multi_cluster });
+        *slot = Some(VmTier3RenderScratch {
+            mem,
+            multi_cluster,
+            large_tpc: None,
+            large_tilemap: None,
+        });
         self.tier3_render_epoch
             .store(recovery_epoch, Ordering::Release);
         Ok(recovery_epoch)
+    }
+
+    /// Lazily allocate or grow on-demand oversized Tier 3 render scratch buffers
+    /// (`TIER3_RENDER_LARGE_TPC_VA` / `TIER3_RENDER_LARGE_TILEMAP_VA`) when a render exceeds
+    /// the per-slot 1 MiB TPC or 4 MiB tilemap size. Callers must ensure no Tier 3 render is
+    /// in flight on this VM before growing or remapping either range.
+    pub(crate) fn ensure_tier3_large_render_scratch(
+        &self,
+        need_tpc: usize,
+        need_tilemap: usize,
+    ) -> Result {
+        use crate::v27_2_rt as t3;
+        let want_tpc = need_tpc.checked_next_multiple_of(PAGE_SIZE).ok_or(ENOMEM)?;
+        let want_tilemap = need_tilemap
+            .checked_next_multiple_of(PAGE_SIZE)
+            .ok_or(ENOMEM)?;
+        if want_tpc > t3::RENDER_LARGE_TPC_MAX_BYTES
+            || want_tilemap > t3::RENDER_LARGE_TILEMAP_MAX_BYTES
+        {
+            return Err(ENOMEM);
+        }
+        let mut slot = self.tier3_render_scratch.lock();
+        let sc = (*slot).as_mut().ok_or(ENODEV)?;
+        let grow_tpc = want_tpc > 0
+            && sc
+                .large_tpc
+                .as_ref()
+                .is_none_or(|p| p.size() < want_tpc);
+        let grow_tilemap = want_tilemap > 0
+            && sc
+                .large_tilemap
+                .as_ref()
+                .is_none_or(|p| p.size() < want_tilemap);
+        if !grow_tpc && !grow_tilemap {
+            return Ok(());
+        }
+        let new_tpc = if grow_tpc {
+            Some(PinnedPages::new(self.raw_dev, want_tpc)?)
+        } else {
+            None
+        };
+        let new_tilemap = if grow_tilemap {
+            Some(PinnedPages::new(self.raw_dev, want_tilemap)?)
+        } else {
+            None
+        };
+
+        let mut batch: KVec<(u64, &[u64], u64)> = KVec::with_capacity(2, GFP_KERNEL)?;
+        let mut unmap = [(0u64, 0u64); 2];
+        let mut un = 0usize;
+        let old_tpc = if grow_tpc { sc.large_tpc.take() } else { None };
+        if let Some(ref old) = old_tpc {
+            unmap[un] = (t3::TIER3_RENDER_LARGE_TPC_VA, old.size() as u64);
+            un += 1;
+        }
+        let old_tilemap = if grow_tilemap {
+            sc.large_tilemap.take()
+        } else {
+            None
+        };
+        if let Some(ref old) = old_tilemap {
+            unmap[un] = (t3::TIER3_RENDER_LARGE_TILEMAP_VA, old.size() as u64);
+            un += 1;
+        }
+        if un > 0 {
+            self.unmap_internal_ranges(&unmap[..un]);
+        }
+        drop(old_tpc);
+        drop(old_tilemap);
+
+        let mut new_ranges = [(0u64, 0u64); 2];
+        let mut nr = 0usize;
+        if let Some(ref p) = new_tpc {
+            batch.push(
+                (t3::TIER3_RENDER_LARGE_TPC_VA, p.pages(), PTE_GPU_FW_USER_RW),
+                GFP_KERNEL,
+            )?;
+            new_ranges[nr] = (t3::TIER3_RENDER_LARGE_TPC_VA, p.size() as u64);
+            nr += 1;
+        }
+        if let Some(ref p) = new_tilemap {
+            batch.push(
+                (
+                    t3::TIER3_RENDER_LARGE_TILEMAP_VA,
+                    p.pages(),
+                    PTE_GPU_SHARED_RW,
+                ),
+                GFP_KERNEL,
+            )?;
+            new_ranges[nr] = (t3::TIER3_RENDER_LARGE_TILEMAP_VA, p.size() as u64);
+            nr += 1;
+        }
+        if let Err(e) = self.map_internal_batch(&batch) {
+            self.unmap_internal_ranges(&new_ranges[..nr]);
+            return Err(e);
+        }
+        drop(batch);
+        if let Some(p) = new_tpc {
+            sc.large_tpc = Some(p);
+        }
+        if let Some(p) = new_tilemap {
+            sc.large_tilemap = Some(p);
+        }
+        Ok(())
     }
 
     /// Zero all pipelined `tpc_buf` slots for this VM before answering a Tier 3
@@ -4415,6 +4532,9 @@ impl Vm {
         for s in 0..t3::RENDER_PASS_SLOTS {
             sc.mem
                 .zero(s * slot_bytes + t3::RENDER_SCRATCH_TPC_OFF, t3::RENDER_TPC_BYTES)?;
+        }
+        if let Some(ref p) = sc.large_tpc {
+            p.zero(0, p.size())?;
         }
         Ok(())
     }
@@ -4746,6 +4866,22 @@ impl PinnedDrop for Vm {
                 &mut ranges,
             );
             self.unmap_internal_ranges(&ranges[..n]);
+            let mut large = [(0u64, 0u64); 2];
+            let mut nl = 0usize;
+            if let Some(ref p) = sc.large_tpc {
+                large[nl] = (crate::v27_2_rt::TIER3_RENDER_LARGE_TPC_VA, p.size() as u64);
+                nl += 1;
+            }
+            if let Some(ref p) = sc.large_tilemap {
+                large[nl] = (
+                    crate::v27_2_rt::TIER3_RENDER_LARGE_TILEMAP_VA,
+                    p.size() as u64,
+                );
+                nl += 1;
+            }
+            if nl > 0 {
+                self.unmap_internal_ranges(&large[..nl]);
+            }
         }
         let classic_scs = self.classic_scs.lock().take();
         if let Some(scs) = classic_scs {

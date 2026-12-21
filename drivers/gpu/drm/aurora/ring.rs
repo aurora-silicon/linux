@@ -266,13 +266,23 @@ impl RenderLimits {
         Ok(())
     }
 
-    /// A compute stream is a non-empty, 4-byte aligned range, as stock checks it.
+    /// A compute stream is a 4-byte aligned range, as stock checks it.
+    ///
+    /// Classic G15/G16 and SKSM encoders pass `end - 4` to firmware and require `end > base`.
+    /// Tier 3 (`scratch_va.is_some()`) passes `cdm_ctrl_stream_end` directly without subtracting
+    /// 4 (matching `drm/asahi/queue/compute.rs`), so a 0-dispatch AGX1/AGX2 stream whose
+    /// `CDM_STREAM_TERMINATE` sits at `base` validly has `end == base`.
     fn check_compute(&self, c: &uapi::drm_aurora_pkt_compute) -> Result {
         let (base, end) = (c.cdm_ctrl_stream_base, c.cdm_ctrl_stream_end);
+        let empty_bad = if self.scratch_va.is_some() {
+            end < base
+        } else {
+            end <= base
+        };
         if base == 0
             || base & 3 != 0
             || end & 3 != 0
-            || end <= base
+            || empty_bad
             || (self.classic && end - base > 1 << 31)
         {
             return Err(EINVAL);

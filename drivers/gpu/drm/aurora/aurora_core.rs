@@ -1923,14 +1923,21 @@ mod tests {
         let sksm = ring::RenderLimits::KUNIT;
         let classic = ring::RenderLimits {
             classic: true, compute_flags: sksm.compute_flags & !ring::COST_MASK, ..sksm };
+        let tier3 = ring::RenderLimits {
+            scratch_va: Some((0x10_0000_0000, 0x70_0000_0000)), ..classic };
         for lim in [&sksm, &classic] {
             checks!(dc(base, base + 4, lim).is_ok());
             for (b, e) in [(0, 0x100), (base | 2, base + 0x100), (base, base + 0x102),
                 (base, base), (base + 0x100, base)] { eqs!(dc(b, e, lim).err() => Some(EINVAL)); }
         }
+        checks!(dc(base, base, &tier3).is_ok(), dc(base, base + 4, &tier3).is_ok());
+        for (b, e) in [(0, 0), (0, 0x100), (base | 2, base | 2), (base, base + 2),
+            (base + 4, base)] { eqs!(dc(b, e, &tier3).err() => Some(EINVAL)); }
         let huge = base + (1 << 31) + 4;
-        checks!(dc(base, huge, &sksm).is_ok(), dc(base, huge - 4, &classic).is_ok());
-        eqs!(dc(base, huge, &classic).err() => Some(EINVAL));
+        checks!(dc(base, huge, &sksm).is_ok(), dc(base, huge - 4, &classic).is_ok(),
+            dc(base, huge - 4, &tier3).is_ok());
+        eqs!(dc(base, huge, &classic).err() => Some(EINVAL),
+            dc(base, huge, &tier3).err() => Some(EINVAL));
         for f in [ring::COST_AUTO, ring::COST_LIGHT, ring::COST_HEAVY] {
             checks!(df(0, u64::from(u32::MAX), f, &sksm).is_ok());
             eqs!(df(0, 1 << 32, f, &sksm).err() => Some(EINVAL),
@@ -13302,11 +13309,15 @@ mod tests {
 
     #[test]
     fn test_tier3_lower_ttb0_and_isolation() {
-        /* Compute preempt and all pipelined render slot client buffers must sit in lower
-         * 39-bit TTB0 L1[7] above VM_END_39BIT, non-overlapping, and with hardware flag
-         * bits 50 & 63 clear. */
-        let mut ranges: [(u64, u64); 1 + 6 * v27_2_rt::RENDER_PASS_SLOTS] =
-            [(0, 0); 1 + 6 * v27_2_rt::RENDER_PASS_SLOTS];
+        /* Compute preempt, pipelined render slot client buffers, and on-demand large render
+         * buffers must sit in lower 39-bit TTB0 L1[7] above the full TVB block range
+         * (`PB_MAX_BLOCKS * PB_BLOCK_SIZE`), non-overlapping, and with hardware flag bits
+         * 50 & 63 clear. */
+        let tvb_max_end = v27_2_rt::TIER3_TVB_LOWER_BASE
+            + (v27_2_buffer::PB_MAX_BLOCKS as u64) * (v27_2_buffer::PB_BLOCK_SIZE as u64);
+        assert!(tvb_max_end <= v27_2_rt::TIER3_COMP_PREEMPT_LOWER_BASE);
+        let mut ranges: [(u64, u64); 3 + 6 * v27_2_rt::RENDER_PASS_SLOTS] =
+            [(0, 0); 3 + 6 * v27_2_rt::RENDER_PASS_SLOTS];
         ranges[0] = (v27_2_rt::TIER3_COMP_PREEMPT_LOWER_BASE, 0x20_0000);
         for s in 0..v27_2_rt::RENDER_PASS_SLOTS {
             let off = (s as u64) * v27_2_rt::TIER3_RENDER_SLOT_STRIDE;
@@ -13317,8 +13328,16 @@ mod tests {
             ranges[1 + 6 * s + 4] = (v27_2_rt::TIER3_RENDER_CLUSTER_TILEMAPS_VA + off, 0x40_0000);
             ranges[1 + 6 * s + 5] = (v27_2_rt::TIER3_RENDER_CLUSTER_META_VA + off, 0x4_0000);
         }
+        ranges[1 + 6 * v27_2_rt::RENDER_PASS_SLOTS] = (
+            v27_2_rt::TIER3_RENDER_LARGE_TPC_VA,
+            v27_2_rt::RENDER_LARGE_TPC_MAX_BYTES as u64,
+        );
+        ranges[2 + 6 * v27_2_rt::RENDER_PASS_SLOTS] = (
+            v27_2_rt::TIER3_RENDER_LARGE_TILEMAP_VA,
+            v27_2_rt::RENDER_LARGE_TILEMAP_MAX_BYTES as u64,
+        );
         for &(base, size) in &ranges {
-            assert!(base >= v27_2_rt::TIER3_TVB_LOWER_BASE + 0x400_0000);
+            assert!(base >= tvb_max_end);
             assert!(base + size < 0x80_0000_0000);
             assert_eq!(base & (1u64 << 63), 0);
             assert_eq!(base & (1u64 << 50), 0);
@@ -13330,6 +13349,37 @@ mod tests {
                         || ranges[j].0 + ranges[j].1 <= ranges[i].0
                 );
             }
+        }
+        /* Maximum-dimension 16384x16384 renders (both 32x32 1x and 16x16 4x MSAA utiles)
+         * exceed fixed per-slot TPC (1 MiB) and old 1024-block TVB cap, and must fit inside
+         * the on-demand large render scratch and `PB_MAX_BLOCKS` limits. */
+        for (uw, uh) in [(32u16, 32u16), (16u16, 16u16)] {
+            let tin = v27_2_tiling::TilingInput {
+                flags: v27_2_tiling::RENDER_FLAG_PROCESS_EMPTY_TILES,
+                width: 16384,
+                height: 16384,
+                layers: 1,
+                utile_width: uw,
+                utile_height: uh,
+                ppp_ctrl: 0,
+                vertex_helper_cfg: 0,
+            };
+            let tout = ok!(v27_2_tiling::compute_tiling_params(
+                &tin,
+                1,
+                v27_2_render::GpuFamily::G14,
+            ));
+            let layout = ok!(v27_2_buffer::SceneScratchLayout::compute(
+                &tout,
+                1,
+                [0x540, 0x280, 0x20],
+                None,
+            ));
+            assert!(layout.tpc_bytes > v27_2_rt::RENDER_TPC_BYTES);
+            assert!(layout.tpc_bytes <= v27_2_rt::RENDER_LARGE_TPC_MAX_BYTES);
+            assert!(layout.tvb_tilemap_bytes <= v27_2_rt::RENDER_LARGE_TILEMAP_MAX_BYTES);
+            assert!(tout.min_tvb_blocks > 1024);
+            assert!(tout.min_tvb_blocks <= v27_2_buffer::PB_MAX_BLOCKS);
         }
 
         /* Tier 3 async StampSlot retirement: compute starts at base 1 (after BootJob),
