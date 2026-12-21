@@ -1370,6 +1370,7 @@ typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
 """
+    unit += "#include <stdbool.h>\n"
     for name in ('u32 afkv2_get32', 'u64 afkv2_get64', 'void afkv2_put32', 'void afkv2_put64'):
         unit += block(codec, 'static inline ' + name + '(') + '\n'
     unit += '\n'.join(line for line in edid.splitlines() if not line.startswith('#include'))
@@ -1399,27 +1400,47 @@ int main(void)
     assert(!dpavserv_edid_size(reply, sizeof(reply), &size) && size == 384);
     for (size_t i = 0; i < sizeof(reply); i++)
         assert(dpavserv_edid_size(reply, i, &size) == -EIO);
+    /* A corrupt block. */
     base[261] ^= 1;
-    assert(dpavserv_edid_size(reply, sizeof(reply), &size) == -EIO);
+    assert(dpavserv_edid_size(reply, sizeof(reply), &size) == -EBADMSG);
     base[261] ^= 1;
+    /* Fewer extension blocks than the base block announces. */
     base[126] = 3;
     checksum(base);
+    assert(dpavserv_edid_size(reply, sizeof(reply), &size) == -EBADMSG);
+    base[126] = 2;
+    checksum(base);
+    assert(!dpavserv_edid_size(reply, sizeof(reply), &size) && size == 384);
+    for (u64 used = 1; used < EDID_LEADING_DATA_SIZE + 384; used++) {
+        afkv2_put64(reply + 32, used);
+        assert(dpavserv_edid_size(reply, sizeof(reply), &size) == -EBADMSG);
+    }
+    /* More than the reply carries: malformed, not a partial EDID. */
+    afkv2_put64(reply + 32, EDID_LEADING_DATA_SIZE + 385);
     assert(dpavserv_edid_size(reply, sizeof(reply), &size) == -EIO);
+
+    assert(dpavserv_edid_retryable(-ENODATA) && dpavserv_edid_retryable(-EBADMSG));
+    assert(!dpavserv_edid_retryable(-EIO) && !dpavserv_edid_retryable(-ENODEV));
+    assert(!dpavserv_edid_retryable(-ESTALE) && !dpavserv_edid_retryable(-EPROTO));
+    assert(!dpavserv_edid_retryable(0));
     return 0;
 }
 """
 
 
 def missing_edid_hpd_retry(root):
-    """Bounded Type-C HPD drop/reassert when copy_edid exhausts -ENODATA retries."""
+    """Bounded Type-C HPD drop/reassert when copy_edid exhausts its no-data and partial-read retries."""
     base = root / 'drivers/gpu/drm/apple'
     dcp_c = (base / 'dcp.c').read_text()
     av_c = (base / 'epic/dpavservep.c').read_text()
     av_h = (base / 'epic/dpavservep.h').read_text()
     iomfb_c = (base / 'iomfb.c').read_text()
 
-    # Verify iomfb.c wires exhausted -ENODATA only on missing EDID and non-panel paths.
-    assert 'if (PTR_ERR(edid) == -ENODATA)\n\t\t\t\t\tmissing_edid_exhausted = true;' in iomfb_c
+    # Verify iomfb.c wires exhausted no-data and partial reads only on missing EDID and non-panel paths.
+    assert ('} else if (dpavserv_edid_retryable(PTR_ERR(edid)) &&\n'
+            '\t\t\t\t   dcpavserv_edid_retry(dcp, service_epoch)) {') in iomfb_c
+    assert ('if (dpavserv_edid_retryable(PTR_ERR(edid)))\n'
+            '\t\t\t\t\tmissing_edid_exhausted = true;') in iomfb_c
     assert 'else if (missing_edid_exhausted &&' in iomfb_c
     assert 'dcp_retry_missing_edid(dcp);' in iomfb_c
 
