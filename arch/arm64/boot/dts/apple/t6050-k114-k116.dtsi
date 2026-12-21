@@ -72,10 +72,11 @@
 		 * The rear Apple logo, ADT /arm-io/pwm1/bklb-backlight: default-hz 25000.
 		 * Keep whatever state the boot loader left it in. The ADT's brightness
 		 * mapping (nits-to-pwm-percentage, calibrated per device through syscfg
-		 * CGBl) is policy for user space, and its use-enable-pulse is not
-		 * handled yet. As on macOS, it is lit only while the built-in panel is:
-		 * appledrm's "apple-panel" trigger turns it off with the panel (lid
-		 * closed, DPMS off) and back on at the level it was bound with.
+		 * CGBl) is policy for user space; its use-enable-pulse is
+		 * apple,enable-pulse on &fpwm1. As on macOS, it is lit only while the
+		 * built-in panel is: appledrm's "apple-panel" trigger turns it off
+		 * with the panel (lid closed, DPMS off) and back on at the level it
+		 * was bound with.
 		 */
 		led-1 {
 			pwms = <&fpwm1 0 40000>;
@@ -339,6 +340,8 @@
 };
 
 &fpwm1 {
+	/* The logo's LED driver stays dark if started at a low duty (linux#5932). */
+	apple,enable-pulse;
 	status = "okay";
 };
 
