@@ -301,6 +301,7 @@ struct OolPair {
     inbound: handoff::Buffer,
     outbound: handoff::Buffer,
     registered: bool,
+    dma_exposed: bool,
 }
 
 fn sks_declared_sizes() -> (usize, usize) {
@@ -1956,6 +1957,7 @@ impl SepData {
             let pair: &mut Option<OolPair> = &mut guard;
             if let Some(b) = pair.as_mut() {
                 b.registered = false;
+                b.dma_exposed = false;
             }
         }
         {
@@ -2736,6 +2738,7 @@ impl SepData {
             inbound: handoff::Buffer::Allocated(inbound),
             outbound: handoff::Buffer::Allocated(outbound),
             registered: false,
+            dma_exposed: false,
         })
     }
 
@@ -2784,29 +2787,36 @@ impl SepData {
         // until the deadline. Every holder keeps it for a bounded copy or a
         // field update, never across a mailbox exchange, so in practice this
         // waits for at most one such holder.
-        let guard = match deadline_ms {
+        let mut guard = match deadline_ms {
             None => slot.lock(),
             Some(d) => lock_until(slot, d, OOL_LOCK_POLL_MS).ok_or(ETIMEDOUT)?,
         };
+        if self.shutting_down.load(Acquire) {
+            return Err(ENODEV);
+        }
         if guard.as_ref().is_some_and(|b| b.registered) {
             return Ok(());
         }
 
-        let (endpoint, allocated, declared_in, declared_out, in_iova, out_iova) = {
-            let b = guard.as_ref().ok_or(EINVAL)?;
+        let (endpoint, declared_in, declared_out, in_iova, out_iova) = {
+            let pair: &mut Option<OolPair> = &mut guard;
+            let b = pair.as_mut().ok_or(EINVAL)?;
+            if b.declared_in > b.allocated || b.declared_out > b.allocated {
+                return Err(EINVAL);
+            }
+            // Mark before dropping the slot lock and sending any IOVA: if
+            // remove() takes the slot before registration finishes, the
+            // enclave may already hold these addresses so teardown must keep
+            // the pages reserved.
+            b.dma_exposed = true;
             (
                 b.endpoint,
-                b.allocated,
                 b.declared_in,
                 b.declared_out,
                 b.inbound.dma_address(),
                 b.outbound.dma_address(),
             )
         };
-
-        if declared_in > allocated || declared_out > allocated {
-            return Err(EINVAL);
-        }
 
         // drop the buffer lock before blocking control requests; the drain path takes it
         drop(guard);
@@ -4174,7 +4184,7 @@ impl SepData {
         // an open /dev/sep-pnon left behind is reset, its owner context
         // deleted.
         self.pnon_unbind();
-        self.shutting_down.store(true, Relaxed);
+        self.shutting_down.store(true, Release);
         {
             let _guard = self.endpoints.lock();
             self.trusted_ready.notify_all();
@@ -4246,7 +4256,9 @@ impl SepData {
         for slot in self.ool_slots() {
             if let Some(buffers) = slot.lock().take() {
                 // Firmware pages stay reserved without retaining CPU mappings.
-                if buffers.registered && matches!(buffers.inbound, handoff::Buffer::Allocated(_)) {
+                if (buffers.registered || buffers.dma_exposed)
+                    && matches!(buffers.inbound, handoff::Buffer::Allocated(_))
+                {
                     core::mem::forget(buffers);
                 }
             }

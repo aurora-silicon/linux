@@ -225,6 +225,7 @@ impl SepHandoff {
             inbound: Buffer::inherit(dev, regions[0])?,
             outbound: Buffer::inherit(dev, regions[1])?,
             registered: true,
+            dma_exposed: true,
         }))
     }
 }
