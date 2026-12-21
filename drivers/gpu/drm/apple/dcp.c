@@ -4874,6 +4874,8 @@ static bool dcp_edid_is_placeholder(const struct drm_edid *drm_edid)
 	return false;
 }
 
+#define DCP_MISSING_EDID_HPD_RETRIES	2
+
 void dcp_retry_placeholder_edid(struct apple_dcp *dcp,
 				const struct drm_edid *drm_edid)
 {
@@ -4886,6 +4888,26 @@ void dcp_retry_placeholder_edid(struct apple_dcp *dcp,
 
 	dcp->placeholder_retried = true;
 	dcp->placeholder_generation = dcp->typec_generation;
+	schedule_delayed_work(&dcp->placeholder_edid_wq, msecs_to_jiffies(300));
+}
+
+void dcp_retry_missing_edid(struct apple_dcp *dcp)
+{
+	guard(mutex)(&dcp->hpd_mutex);
+	if (!dcp_is_typec_output(dcp) || !dcp->typec_cable_connected ||
+	    !dcp->dptxport[0].connected ||
+	    !dptx_service_available(&dcp->dptxport[0]))
+		return;
+	if (dcp->missing_edid_retries >= DCP_MISSING_EDID_HPD_RETRIES)
+		return;
+	if (READ_ONCE(dcp->typec_hpd_held) ||
+	    work_busy(&dcp->placeholder_edid_wq.work))
+		return;
+
+	dcp->missing_edid_retries++;
+	dcp->placeholder_generation = dcp->typec_generation;
+	dev_info(dcp->dev, "missing EDID: pulsing HPD (%u/%u)\n",
+		 dcp->missing_edid_retries, DCP_MISSING_EDID_HPD_RETRIES);
 	schedule_delayed_work(&dcp->placeholder_edid_wq, msecs_to_jiffies(300));
 }
 
@@ -4907,14 +4929,13 @@ static void dcp_placeholder_edid_work(struct work_struct *work)
 
 	/*
 	 * Some adapters answer the first connection with a 1024x768
-	 * placeholder and publish the panel EDID only after HPD drops
-	 * and returns. One pulse; a second placeholder is left alone.
+	 * placeholder, and some Type-C sinks fail initial AUX EDID reads
+	 * (-ENODATA) until HPD drops and returns so DCP re-probes the link.
 	 */
 	WRITE_ONCE(dcp->typec_hpd_held, true);
 	ret = dptxport_set_hpd(service, false);
 	if (ret) {
-		dev_info(dcp->dev, "placeholder EDID: HPD drop failed: %d\n",
-			 ret);
+		dev_info(dcp->dev, "EDID retry: HPD drop failed: %d\n", ret);
 		goto out_unlock;
 	}
 	mutex_unlock(&dcp->hpd_mutex);
@@ -4923,13 +4944,17 @@ static void dcp_placeholder_edid_work(struct work_struct *work)
 
 	mutex_lock(&dcp->hpd_mutex);
 	if (!dcp->typec_cable_connected || !dcp->dptxport[0].connected ||
-	    generation != dcp->typec_generation)
+	    !dptx_service_available(&dcp->dptxport[0]) || generation != dcp->typec_generation)
 		goto out_unlock;
+	service = dcp->dptxport[0].service;
 
 	ret = dptxport_set_hpd(service, true);
-	if (ret)
-		dev_info(dcp->dev, "placeholder EDID: HPD assert failed: %d\n",
-			 ret);
+	if (ret) {
+		dev_info(dcp->dev, "EDID retry: HPD assert failed: %d\n", ret);
+	} else {
+		scoped_guard(mutex, &dcp->dcpavserv.lock)
+			dcpavserv_edid_retry_reset(dcp);
+	}
 out_unlock:
 	WRITE_ONCE(dcp->typec_hpd_held, false);
 	mutex_unlock(&dcp->hpd_mutex);
@@ -5114,6 +5139,7 @@ static void dcp_typec_attach_locked(struct apple_dcp *dcp)
 	dcp_firmware_metadata_connection(dcp, dcp->typec_generation, true);
 	dcp->typec_reconnect_recovery = false;
 	dcp->placeholder_retried = false;
+	dcp->missing_edid_retries = 0;
 	cancel_delayed_work(&dcp->typec_reconnect_wq);
 	/* A newly attached display gets its own retries. */
 	if (dcp->external_native) {
@@ -5651,6 +5677,7 @@ static int __dcp_dptx_connect_oob(struct apple_dcp *dcp, u32 port, const u64 *dr
 				dcp_announce_end(&dcp->announce);
 			}
 			dcp->placeholder_retried = false;
+			dcp->missing_edid_retries = 0;
 		}
 		return dcp_external_link_locked(dcp);
 	}

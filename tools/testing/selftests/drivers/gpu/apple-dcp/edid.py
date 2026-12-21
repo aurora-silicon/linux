@@ -1408,3 +1408,344 @@ int main(void)
     return 0;
 }
 """
+
+
+def missing_edid_hpd_retry(root):
+    """Bounded Type-C HPD drop/reassert when copy_edid exhausts -ENODATA retries."""
+    base = root / 'drivers/gpu/drm/apple'
+    dcp_c = (base / 'dcp.c').read_text()
+    av_c = (base / 'epic/dpavservep.c').read_text()
+    av_h = (base / 'epic/dpavservep.h').read_text()
+    iomfb_c = (base / 'iomfb.c').read_text()
+
+    # Verify iomfb.c wires exhausted -ENODATA only on missing EDID and non-panel paths.
+    assert 'if (PTR_ERR(edid) == -ENODATA)\n\t\t\t\t\tmissing_edid_exhausted = true;' in iomfb_c
+    assert 'else if (missing_edid_exhausted &&' in iomfb_c
+    assert 'dcp_retry_missing_edid(dcp);' in iomfb_c
+
+    defines = [line for line in av_h.splitlines()
+               if line.startswith('#define DCPAVSERV_EDID_RETR')]
+    defines += [line for line in dcp_c.splitlines()
+                if line.startswith('#define DCP_MISSING_EDID_HPD_RETRIES')]
+    production = '\n'.join(defines + [
+        block(av_c, 'bool dcpavserv_edid_retry('),
+        block(av_c, 'void dcpavserv_edid_retry_reset('),
+        block(dcp_c, 'void dcp_retry_missing_edid('),
+        block(dcp_c, 'static void dcp_placeholder_edid_work('),
+        block(dcp_c, 'static void dcp_typec_attach_locked('),
+    ])
+
+    prefix = r"""
+#undef NDEBUG
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define dev_info(...) ((void)0)
+#define msecs_to_jiffies(ms) (ms)
+
+struct mutex { bool locked; };
+static void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked = true; }
+static void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = false; }
+#define lockdep_assert_held(m) assert((m)->locked)
+static void scoped_mutex_unlock(struct mutex **m) { if (*m) mutex_unlock(*m); }
+#define guard(kind) struct mutex *__guard_##__LINE__ __attribute__((cleanup(scoped_mutex_unlock))) = _guard_lock
+static struct mutex *_guard_lock(struct mutex *m) { mutex_lock(m); return m; }
+struct __sg_lock { struct mutex *m; bool done; };
+static void scoped_sg_unlock(struct __sg_lock *s) { if (s->m) mutex_unlock(s->m); }
+#define scoped_guard(kind, l) \
+    for (struct __sg_lock __sg __attribute__((cleanup(scoped_sg_unlock))) = { _guard_lock(l), false }; \
+         !__sg.done; __sg.done = true)
+
+struct work_struct { bool pending; bool running; };
+struct delayed_work { struct work_struct work; unsigned long delay; };
+#define to_delayed_work(w) container_of(w, struct delayed_work, work)
+static bool work_busy(struct work_struct *w) { return w->pending || w->running; }
+static int system_freezable_wq;
+static unsigned int passive_queued, hpd_work_queued;
+static bool mod_delayed_work(int wq, struct delayed_work *dw, unsigned long delay)
+{
+    (void)wq;
+    dw->work.pending = true;
+    dw->delay = delay;
+    passive_queued++;
+    return true;
+}
+static bool schedule_delayed_work(struct delayed_work *dw, unsigned long delay)
+{
+    if (dw->work.pending)
+        return false;
+    dw->work.pending = true;
+    dw->delay = delay;
+    hpd_work_queued++;
+    return true;
+}
+static bool cancel_delayed_work(struct delayed_work *dw)
+{
+    bool was = dw->work.pending;
+    dw->work.pending = false;
+    return was;
+}
+
+typedef struct { int v; } atomic_t;
+static void atomic_set(atomic_t *a, int v) { a->v = v; }
+
+struct apple_epic_service { int id; };
+struct dcp_dptxport {
+    bool connected;
+    bool available;
+    struct apple_epic_service *service;
+};
+struct dcpavserv {
+    struct mutex lock;
+    struct delayed_work edid_retry_wq;
+    u64 edid_retry_epoch;
+    unsigned int edid_retries;
+};
+struct apple_dcp {
+    void *dev;
+    struct mutex hpd_mutex;
+    struct dcpavserv dcpavserv;
+    struct dcp_dptxport dptxport[1];
+    struct delayed_work placeholder_edid_wq;
+    struct delayed_work typec_reconnect_wq;
+    struct delayed_work external_retry_wq;
+    bool is_typec;
+    bool has_panel;
+    bool clamshell;
+    void *fixed_connector;
+    bool typec_cable_connected;
+    bool typec_unplug_pending;
+    bool typec_reconnect_recovery;
+    bool typec_hpd_held;
+    bool placeholder_retried;
+    u8 missing_edid_retries;
+    u64 typec_generation;
+    u64 placeholder_generation;
+    bool external_native;
+    atomic_t external_retries;
+};
+
+static bool dcp_is_typec_output(struct apple_dcp *dcp) { return dcp->is_typec; }
+static bool dcp_has_panel(struct apple_dcp *dcp) { return dcp->has_panel; }
+static bool dptx_service_available(struct dcp_dptxport *p) { return p->available && p->service; }
+static void dcp_firmware_metadata_connection(struct apple_dcp *dcp, u64 gen, bool conn)
+{ (void)dcp; (void)gen; (void)conn; }
+
+static unsigned int hpd_drops, hpd_asserts;
+static int drop_ret, assert_ret;
+static void (*during_sleep)(struct apple_dcp *dcp);
+static struct apple_dcp *active_dcp;
+
+static int dptxport_set_hpd(struct apple_epic_service *svc, bool state)
+{
+    assert(svc != NULL);
+    assert(active_dcp->hpd_mutex.locked);
+    assert(!active_dcp->dcpavserv.lock.locked);
+    assert(active_dcp->typec_hpd_held);
+    if (!state) {
+        hpd_drops++;
+        return drop_ret;
+    }
+    hpd_asserts++;
+    return assert_ret;
+}
+
+static void msleep(unsigned int ms)
+{
+    assert(ms == 1000);
+    assert(!active_dcp->hpd_mutex.locked);
+    assert(active_dcp->typec_hpd_held);
+    if (during_sleep)
+        during_sleep(active_dcp);
+}
+"""
+
+    suffix = r"""
+static void run_hpd_work(struct apple_dcp *dcp)
+{
+    assert(dcp->placeholder_edid_wq.work.pending);
+    dcp->placeholder_edid_wq.work.pending = false;
+    dcp->placeholder_edid_wq.work.running = true;
+    dcp_placeholder_edid_work(&dcp->placeholder_edid_wq.work);
+    dcp->placeholder_edid_wq.work.running = false;
+    assert(!dcp->hpd_mutex.locked && !dcp->dcpavserv.lock.locked);
+    assert(!dcp->typec_hpd_held);
+}
+
+/* Mirrors iomfb.c dcp_get_modes() -ENODATA retry & dispatch gating. */
+static void simulate_enodata_probe(struct apple_dcp *dcp, u64 epoch,
+                                   void *connector, bool has_edid)
+{
+    bool exhausted = false;
+
+    if (!has_edid) {
+        mutex_lock(&dcp->dcpavserv.lock);
+        if (!dcpavserv_edid_retry(dcp, epoch))
+            exhausted = true;
+        mutex_unlock(&dcp->dcpavserv.lock);
+    }
+    if (!has_edid && exhausted &&
+        (!dcp_has_panel(dcp) || (dcp->clamshell && connector != dcp->fixed_connector)))
+        dcp_retry_missing_edid(dcp);
+}
+
+static void sleep_unplug(struct apple_dcp *dcp)
+{
+    mutex_lock(&dcp->hpd_mutex);
+    dcp->typec_cable_connected = false;
+    mutex_unlock(&dcp->hpd_mutex);
+}
+
+static void sleep_gen_bump(struct apple_dcp *dcp)
+{
+    mutex_lock(&dcp->hpd_mutex);
+    dcp->typec_generation++;
+    mutex_unlock(&dcp->hpd_mutex);
+}
+
+static void sleep_service_lost(struct apple_dcp *dcp)
+{
+    mutex_lock(&dcp->hpd_mutex);
+    dcp->dptxport[0].available = false;
+    dcp->dptxport[0].service = NULL;
+    mutex_unlock(&dcp->hpd_mutex);
+}
+
+static void init_dcp(struct apple_dcp *dcp, struct apple_epic_service *svc)
+{
+    memset(dcp, 0, sizeof(*dcp));
+    dcp->is_typec = true;
+    dcp->typec_cable_connected = true;
+    dcp->typec_generation = 1;
+    dcp->dptxport[0].connected = true;
+    dcp->dptxport[0].available = true;
+    dcp->dptxport[0].service = svc;
+    active_dcp = dcp;
+    passive_queued = hpd_work_queued = hpd_drops = hpd_asserts = 0;
+    drop_ret = assert_ret = 0;
+    during_sleep = NULL;
+}
+
+int main(void)
+{
+    struct apple_epic_service svc = { .id = 1 };
+    struct apple_dcp dcp;
+    int panel_con = 0, typec_con = 0;
+
+    /* (a) Passive retries run first; HPD pulse triggers only after exhaustion. */
+    init_dcp(&dcp, &svc);
+    for (unsigned int i = 0; i < DCPAVSERV_EDID_RETRIES; i++) {
+        simulate_enodata_probe(&dcp, 1, &typec_con, false);
+        assert(passive_queued == i + 1);
+        assert(hpd_work_queued == 0 && dcp.missing_edid_retries == 0);
+    }
+    /* Next -ENODATA exhausts passive retries and schedules pulse 1/2. */
+    simulate_enodata_probe(&dcp, 1, &typec_con, false);
+    assert(hpd_work_queued == 1 && dcp.missing_edid_retries == 1);
+    assert(dcp.placeholder_generation == dcp.typec_generation);
+    assert(dcp.placeholder_edid_wq.delay == 300);
+
+    /* Duplicate probe while work is pending must not consume attempt 2/2. */
+    dcp_retry_missing_edid(&dcp);
+    assert(hpd_work_queued == 1 && dcp.missing_edid_retries == 1);
+
+    /* Work pulses HPD low -> 1000 ms -> high and resets passive retries. */
+    run_hpd_work(&dcp);
+    assert(hpd_drops == 1 && hpd_asserts == 1);
+    assert(dcp.dcpavserv.edid_retries == 0);
+
+    /* (b) Bounded per typec_generation: attempt 2/2 runs, attempt 3 never does. */
+    for (unsigned int i = 0; i < DCPAVSERV_EDID_RETRIES; i++)
+        simulate_enodata_probe(&dcp, 1, &typec_con, false);
+    assert(hpd_work_queued == 1);
+    simulate_enodata_probe(&dcp, 1, &typec_con, false);
+    assert(hpd_work_queued == 2 && dcp.missing_edid_retries == 2);
+    run_hpd_work(&dcp);
+    assert(hpd_drops == 2 && hpd_asserts == 2);
+
+    /* Further exhausted -ENODATA on same generation must not loop. */
+    for (unsigned int i = 0; i < DCPAVSERV_EDID_RETRIES + 3; i++)
+        simulate_enodata_probe(&dcp, 1, &typec_con, false);
+    assert(hpd_work_queued == 2 && dcp.missing_edid_retries == 2);
+    assert(!dcp.placeholder_edid_wq.work.pending);
+
+    /* New attach bumps generation and resets bounded retry counter. */
+    mutex_lock(&dcp.hpd_mutex);
+    dcp_typec_attach_locked(&dcp);
+    mutex_unlock(&dcp.hpd_mutex);
+    assert(dcp.typec_generation == 2 && dcp.missing_edid_retries == 0);
+    dcp_retry_missing_edid(&dcp);
+    assert(hpd_work_queued == 3 && dcp.missing_edid_retries == 1);
+    assert(dcp.placeholder_generation == 2);
+
+    /* (c) Generation change before work starts bails before HPD drop. */
+    dcp.typec_generation = 3;
+    run_hpd_work(&dcp);
+    assert(hpd_drops == 2 && hpd_asserts == 2);
+
+    /* Unplug during 1s HPD-low sleep skips HPD reassert and clears typec_hpd_held. */
+    init_dcp(&dcp, &svc);
+    dcp_retry_missing_edid(&dcp);
+    during_sleep = sleep_unplug;
+    run_hpd_work(&dcp);
+    assert(hpd_drops == 1 && hpd_asserts == 0 && !dcp.typec_hpd_held);
+
+    /* Generation change during 1s sleep skips HPD reassert cleanly. */
+    init_dcp(&dcp, &svc);
+    dcp_retry_missing_edid(&dcp);
+    during_sleep = sleep_gen_bump;
+    run_hpd_work(&dcp);
+    assert(hpd_drops == 1 && hpd_asserts == 0 && !dcp.typec_hpd_held);
+
+    /* Service detachment during 1s sleep skips HPD reassert cleanly. */
+    init_dcp(&dcp, &svc);
+    dcp_retry_missing_edid(&dcp);
+    during_sleep = sleep_service_lost;
+    run_hpd_work(&dcp);
+    assert(hpd_drops == 1 && hpd_asserts == 0 && !dcp.typec_hpd_held);
+
+    /* (d) Non-Type-C, disconnected, internal panel, and non-empty EDID unaffected. */
+    init_dcp(&dcp, &svc);
+    dcp.is_typec = false;
+    dcp_retry_missing_edid(&dcp);
+    assert(hpd_work_queued == 0 && dcp.missing_edid_retries == 0);
+
+    init_dcp(&dcp, &svc);
+    dcp.typec_cable_connected = false;
+    dcp_retry_missing_edid(&dcp);
+    assert(hpd_work_queued == 0 && dcp.missing_edid_retries == 0);
+
+    init_dcp(&dcp, &svc);
+    dcp.has_panel = true;
+    dcp.fixed_connector = &panel_con;
+    for (unsigned int i = 0; i < DCPAVSERV_EDID_RETRIES + 2; i++)
+        simulate_enodata_probe(&dcp, 1, &panel_con, false);
+    assert(hpd_work_queued == 0 && dcp.missing_edid_retries == 0);
+
+    /* Clamshell external Type-C connector on a panel pipe still gets bounded retry. */
+    dcp.clamshell = true;
+    simulate_enodata_probe(&dcp, 1, &typec_con, false);
+    assert(hpd_work_queued == 1 && dcp.missing_edid_retries == 1);
+
+    /* Non-empty EDID never triggers missing-EDID HPD pulse. */
+    init_dcp(&dcp, &svc);
+    for (unsigned int i = 0; i < DCPAVSERV_EDID_RETRIES + 2; i++)
+        simulate_enodata_probe(&dcp, 1, &typec_con, true);
+    assert(hpd_work_queued == 0 && dcp.missing_edid_retries == 0);
+
+    puts("PASS: missing-EDID HPD retry triggers after passive exhaustion, stays bounded per generation, bails on unplug/gen/service change, and skips panel/non-Type-C/present-EDID paths");
+    return 0;
+}
+"""
+    return prefix + production + suffix

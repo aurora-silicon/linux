@@ -1019,6 +1019,7 @@ static bool drm_mode_match(const struct drm_display_mode *a,const struct drm_dis
 }
 static void drm_connector_set_vrr_capable_property(struct drm_connector *c,bool capable) { (void)c; (void)capable; }
 static void dcp_retry_placeholder_edid(struct apple_dcp *d,const struct drm_edid *e) { (void)d; (void)e; }
+static void dcp_retry_missing_edid(struct apple_dcp *d) { (void)d; }
 static unsigned pending_probes;
 void dcp_180hz_retry(struct apple_dcp *d) { (void)d;pending_probes++; }
 static void dcp_firmware_metadata_begin(struct apple_dcp *d) {
