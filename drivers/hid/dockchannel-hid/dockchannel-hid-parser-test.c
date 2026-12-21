@@ -15,6 +15,9 @@ static int dchid_parser_test_init(struct kunit *test)
 	dchid->dev = kunit_device_register(test, "dchid-parser");
 	if (IS_ERR(dchid->dev))
 		return PTR_ERR(dchid->dev);
+	mutex_init(&dchid->cmd_mutex);
+	mutex_init(&dchid->tx_mutex);
+	init_waitqueue_head(&dchid->rebuild_wait);
 	iface->dchid = dchid;
 	iface->name = "test";
 	iface->out_report = 0x10;
@@ -728,6 +731,25 @@ static void dchid_handle_packet_restore_resync_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dchid_rx_stub.await_calls, 0U);
 }
 
+static void dchid_open_rejects_rebuilding_iface_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct hid_device stale_hdev = { .driver_data = iface };
+	struct hid_device other_hdev = { .driver_data = iface };
+
+	iface->hid = &stale_hdev;
+	iface->rebuild = true;
+	KUNIT_EXPECT_EQ(test, dchid_open(&stale_hdev), -ENODEV);
+
+	iface->rebuild = false;
+	KUNIT_EXPECT_EQ(test, dchid_open(&other_hdev), -ENODEV);
+
+	init_completion(&iface->ready);
+	complete_all(&iface->ready);
+	KUNIT_EXPECT_EQ(test, dchid_open(&stale_hdev), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(iface->open));
+}
+
 static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_unaligned_checksum_test),
 	KUNIT_CASE(dchid_short_ack_test),
@@ -751,6 +773,7 @@ static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_report_ts_short_packet_test),
 	KUNIT_CASE(dchid_scm_ring_write_wrap_test),
 	KUNIT_CASE(dchid_handle_packet_restore_resync_test),
+	KUNIT_CASE(dchid_open_rejects_rebuilding_iface_test),
 	{}
 };
 

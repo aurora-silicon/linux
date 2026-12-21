@@ -161,7 +161,7 @@ struct hid_device { struct magicmouse_sc *data; int id, type, bus; };
 /* The mode read-back after a resume: counted, not run. */
 static void magicmouse_haptic_verify_later(struct magicmouse_sc *msc) { msc->haptic_verifies++; }
 static struct hid_device *input_get_drvdata(struct input_dev *d) { return d->data; }
-struct dchid_iface { struct hid_device *hid; };
+struct dchid_iface { struct hid_device *hid; bool rebuild; };
 struct dockchannel_hid { struct dchid_iface *ifaces[MAX_INTERFACES]; bool suspended, host_asleep; };
 struct device { struct dockchannel_hid *data; };
 static struct dockchannel_hid *transport;
@@ -325,6 +325,12 @@ int main(void) {
     switch_error=0;
     assert(!magicmouse_reset_resume(&h0) && !m.haptic_suspended && hap.mode == HID_HAPTIC_MODE_HOST);
     ASSERT_PALM_RESET();
+    /* Interfaces queued for a cold-restore rebuild are not resumed before replacement. */
+    i4.rebuild = true;
+    unsigned r4_before = resumes[4], r8_before = resumes[8];
+    assert(!dockchannel_hid_suspend(&d) && !dockchannel_hid_resume(&d));
+    assert(resumes[4] == r4_before && resumes[8] == r8_before + 1);
+    i4.rebuild = false;
     assert(!magicmouse_suspend(&h4,PMSG_SUSPEND) && !magicmouse_resume(&h4));
 #ifdef CHECK_DOUBLE_CLICK
     /* First press executing, first release stuck behind it. */

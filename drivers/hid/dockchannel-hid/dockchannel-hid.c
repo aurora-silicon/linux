@@ -6,7 +6,9 @@
  * Copyright The Asahi Linux Contributors
  */
 #include <kunit/static_stub.h>
+#include <linux/atomic.h>
 #include <linux/bitfield.h>
+#include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
@@ -28,6 +30,7 @@
 #include <linux/string.h>
 #include <linux/suspend.h>
 #include <linux/unaligned.h>
+#include <linux/wait.h>
 #include <linux/of.h>
 #include "../hid-ids.h"
 #include "dockchannel-hid-protocol.h"
@@ -221,11 +224,10 @@ struct dchid_iface {
 	unsigned int gpios_requested;	/* entries of gpios[] already looked up */
 	bool gpio_announced;
 
-	struct mutex out_mutex;
 	/*
 	 * Protects the pending command (out_flags, out_report, retcode,
 	 * resp_buf, resp_size, tx_seq) against the receive path, which
-	 * completes it without out_mutex.
+	 * completes it without cmd_mutex.
 	 */
 	spinlock_t resp_lock;
 	u32 out_flags;
@@ -296,6 +298,15 @@ struct dockchannel_hid {
 
 	/* Workqueue to asynchronously create HID devices */
 	struct workqueue_struct *new_iface_wq;
+	/* Cold-restore interface rebuilds queued and not yet finished. */
+	atomic_t rebuild_pending;
+	wait_queue_head_t rebuild_wait;
+
+	/*
+	 * Serializes MTP commands across all interfaces and across multi-step
+	 * firmware upload / power-method-2 reset transitions.
+	 */
+	struct mutex cmd_mutex;
 
 	/* Held while one frame is written to the shared TX FIFO */
 	struct mutex tx_mutex;
@@ -429,7 +440,6 @@ dchid_get_interface(struct dockchannel_hid *dchid, int index, const char *name)
 	iface->out_report = -1;
 	init_completion(&iface->out_complete);
 	init_completion(&iface->ready);
-	mutex_init(&iface->out_mutex);
 	mutex_init(&iface->rebuild_lock);
 	spin_lock_init(&iface->resp_lock);
 	INIT_WORK(&iface->create_work, dchid_create_interface_work);
@@ -660,16 +670,16 @@ static void dchid_retire_cmd(struct dchid_iface *iface)
 	spin_unlock(&iface->resp_lock);
 }
 
-static int dchid_cmd_retcode(struct dchid_iface *iface, u32 type, u32 req,
-			     void *data, size_t size, void *resp_buf,
-			     size_t resp_size, u32 *retcode_out)
+static int dchid_cmd_retcode_locked(struct dchid_iface *iface, u32 type, u32 req,
+				    void *data, size_t size, void *resp_buf,
+				    size_t resp_size, u32 *retcode_out)
 {
 	unsigned int timeout_ms;
 	int ret;
 	int report_id = *(u8 *)data;
 	u32 fw_retcode = 0;
 
-	mutex_lock(&iface->out_mutex);
+	lockdep_assert_held(&iface->dchid->cmd_mutex);
 
 	spin_lock(&iface->resp_lock);
 	WARN_ON(iface->out_report != -1);
@@ -709,10 +719,18 @@ done:
 	 * acknowledgment that arrives from now on no longer matches it.
 	 */
 	dchid_retire_cmd(iface);
-	mutex_unlock(&iface->out_mutex);
 	if (retcode_out)
 		*retcode_out = fw_retcode;
 	return ret;
+}
+
+static int dchid_cmd_retcode(struct dchid_iface *iface, u32 type, u32 req,
+			     void *data, size_t size, void *resp_buf,
+			     size_t resp_size, u32 *retcode_out)
+{
+	guard(mutex)(&iface->dchid->cmd_mutex);
+	return dchid_cmd_retcode_locked(iface, type, req, data, size, resp_buf,
+					resp_size, retcode_out);
 }
 
 static int dchid_cmd(struct dchid_iface *iface, u32 type, u32 req,
@@ -722,12 +740,24 @@ static int dchid_cmd(struct dchid_iface *iface, u32 type, u32 req,
 				 resp_size, NULL);
 }
 
+static int dchid_comm_cmd_retcode_locked(struct dockchannel_hid *dchid, void *cmd,
+					 size_t size, u32 *retcode_out)
+{
+	return dchid_cmd_retcode_locked(dchid->comm, HID_FEATURE_REPORT,
+					REQ_SET_REPORT, cmd, size, NULL, 0,
+					retcode_out);
+}
+
+static int dchid_comm_cmd_locked(struct dockchannel_hid *dchid, void *cmd, size_t size)
+{
+	return dchid_comm_cmd_retcode_locked(dchid, cmd, size, NULL);
+}
+
 static int dchid_comm_cmd_retcode(struct dockchannel_hid *dchid, void *cmd,
 				  size_t size, u32 *retcode_out)
 {
-	return dchid_cmd_retcode(dchid->comm, HID_FEATURE_REPORT,
-				 REQ_SET_REPORT, cmd, size, NULL, 0,
-				 retcode_out);
+	guard(mutex)(&dchid->cmd_mutex);
+	return dchid_comm_cmd_retcode_locked(dchid, cmd, size, retcode_out);
 }
 
 static int dchid_comm_cmd(struct dockchannel_hid *dchid, void *cmd, size_t size)
@@ -768,11 +798,12 @@ static int dchid_reset_interface_retcode(struct dchid_iface *iface, int state,
 
 	/*
 	 * T8132 boot capture: state 0 then 2, each with byte 4 equal to 0
-	 * then 1. This is only the observed provisioning sequence, not a
-	 * contract for suspend, wake, or arbitrary interface power changes.
+	 * then 1. Hold cmd_mutex across WillChange -> host SMC -> HasChanged so
+	 * no other interface command interleaves mid-transition.
 	 */
+	guard(mutex)(&iface->dchid->cmd_mutex);
 	dchid_pm2_command(iface->index, state, false, msg2);
-	ret = dchid_comm_cmd(iface->dchid, msg2, sizeof(msg2));
+	ret = dchid_comm_cmd_locked(iface->dchid, msg2, sizeof(msg2));
 	if (ret < 0)
 		return ret;
 
@@ -798,8 +829,8 @@ static int dchid_reset_interface_retcode(struct dchid_iface *iface, int state,
 	}
 #endif
 	dchid_pm2_command(iface->index, state, true, msg2);
-	return dchid_comm_cmd_retcode(iface->dchid, msg2, sizeof(msg2),
-				      retcode_out);
+	return dchid_comm_cmd_retcode_locked(iface->dchid, msg2, sizeof(msg2),
+					     retcode_out);
 }
 
 static int dchid_reset_interface(struct dchid_iface *iface, int state)
@@ -893,16 +924,19 @@ static void dchid_enter_pm2_fallback(struct dchid_iface *iface)
  * Power method 2: announce the transition, drive the interface's reset line
  * to the new state and confirm the transition. The reset is asserted for a
  * power-off and held for 50 ms, and released for a power-on before the
- * transition is confirmed.
+ * transition is confirmed. Callers hold cmd_mutex so no other interface
+ * command enters MTP between WillChange and HasChanged.
  */
-static int dchid_pm2_set_power(struct dchid_iface *iface, u8 state)
+static int dchid_pm2_set_power_locked(struct dchid_iface *iface, u8 state)
 {
 	struct dockchannel_hid *dchid = iface->dchid;
 	u8 msg[DCHID_PM2_CMD_SIZE];
 	int ret;
 
+	lockdep_assert_held(&dchid->cmd_mutex);
+
 	dchid_pm2_command(iface->index, state, false, msg);
-	ret = dchid_comm_cmd(dchid, msg, sizeof(msg));
+	ret = dchid_comm_cmd_locked(dchid, msg, sizeof(msg));
 	if (ret < 0)
 		return ret;
 
@@ -929,10 +963,10 @@ static int dchid_pm2_set_power(struct dchid_iface *iface, u8 state)
 	}
 
 	dchid_pm2_command(iface->index, state, true, msg);
-	return dchid_comm_cmd(dchid, msg, sizeof(msg));
+	return dchid_comm_cmd_locked(dchid, msg, sizeof(msg));
 }
 
-static int dchid_send_firmware(struct dchid_iface *iface, void *firmware, size_t size)
+static int dchid_send_firmware_locked(struct dchid_iface *iface, void *firmware, size_t size)
 {
 	struct {
 		u8 cmd;
@@ -949,8 +983,11 @@ static int dchid_send_firmware(struct dchid_iface *iface, void *firmware, size_t
 		.size = size,
 	};
 	dma_addr_t addr;
-	void *buf = dmam_alloc_coherent(iface->dchid->dev, size, &addr, GFP_KERNEL);
+	void *buf;
 
+	lockdep_assert_held(&iface->dchid->cmd_mutex);
+
+	buf = dmam_alloc_coherent(iface->dchid->dev, size, &addr, GFP_KERNEL);
 	if (IS_ERR_OR_NULL(buf))
 		return buf ? PTR_ERR(buf) : -ENOMEM;
 
@@ -958,7 +995,13 @@ static int dchid_send_firmware(struct dchid_iface *iface, void *firmware, size_t
 	memcpy(buf, firmware, size);
 	wmb();
 
-	return dchid_comm_cmd(iface->dchid, &msg, sizeof(msg));
+	return dchid_comm_cmd_locked(iface->dchid, &msg, sizeof(msg));
+}
+
+static int dchid_send_firmware(struct dchid_iface *iface, void *firmware, size_t size)
+{
+	guard(mutex)(&iface->dchid->cmd_mutex);
+	return dchid_send_firmware_locked(iface, firmware, size);
 }
 
 static int dchid_get_firmware(struct dchid_iface *iface, void **firmware, size_t *size)
@@ -1125,62 +1168,77 @@ static int dchid_start_interface(struct dchid_iface *iface)
 
 	/* Only multi-touch and kiwi have firmware */
 	if (fw && size) {
-		/*
-		 * The kiwi chip needs a full power cycle with a reset pulse
-		 * before its firmware goes out (its reset line is active low
-		 * in the device tree).
-		 */
-		if (own_lines) {
-			WRITE_ONCE(iface->dchid->slow_fw_loading, true);
-			ret = dchid_set_own_lines(iface, DCHID_POWER_STATE_OFF);
-			if (ret < 0)
-				goto err;
-			fsleep(50 * USEC_PER_MSEC);
-			ret = dchid_set_own_lines(iface, DCHID_POWER_STATE_ON);
-			if (ret < 0)
-				goto err;
-			fsleep(50 * USEC_PER_MSEC);
-		}
+		if (iface->power_method == DCHID_POWER_METHOD_2) {
+			/*
+			 * Hold cmd_mutex across reset assertion, firmware upload,
+			 * and the WillChange/HasChanged power transitions so no
+			 * command for another interface reaches MTP mid-transition.
+			 */
+			guard(mutex)(&iface->dchid->cmd_mutex);
 
-		/* Send firmware to the device */
-		dev_dbg(iface->dchid->dev, "Sending firmware for %s\n", iface->name);
-		/* Retained MTP must see AFE reset throughout firmware upload. */
-		if (iface->dchid->inherited_mtp &&
-		    !own_lines &&
-		    iface->power_method == DCHID_POWER_METHOD_2) {
-			if (iface->firmware_managed_reset) {
-				ret = -EINVAL;
+			/*
+			 * The kiwi chip needs a full power cycle with a reset pulse
+			 * before its firmware goes out (its reset line is active low
+			 * in the device tree).
+			 */
+			if (own_lines) {
+				WRITE_ONCE(iface->dchid->slow_fw_loading, true);
+				ret = dchid_set_own_lines(iface, DCHID_POWER_STATE_OFF);
+				if (ret < 0)
+					goto err;
+				fsleep(50 * USEC_PER_MSEC);
+				ret = dchid_set_own_lines(iface, DCHID_POWER_STATE_ON);
+				if (ret < 0)
+					goto err;
+				fsleep(50 * USEC_PER_MSEC);
+			}
+
+			/* Send firmware to the device */
+			dev_dbg(iface->dchid->dev, "Sending firmware for %s\n", iface->name);
+			/* Retained MTP must see AFE reset throughout firmware upload. */
+			if (iface->dchid->inherited_mtp && !own_lines) {
+				if (iface->firmware_managed_reset) {
+					ret = -EINVAL;
+					goto err;
+				}
+				ret = gpiod_direction_output(iface->dchid->afe_reset, 1);
+				if (ret < 0)
+					goto err;
+				fsleep(50 * USEC_PER_MSEC);
+			}
+			ret = dchid_send_firmware_locked(iface, fw, size);
+			if (ret < 0) {
+				dev_err(iface->dchid->dev, "Failed to send %s firmware\n",
+					iface->name);
 				goto err;
 			}
-			ret = gpiod_direction_output(iface->dchid->afe_reset, 1);
-			if (ret < 0)
-				goto err;
-			fsleep(50 * USEC_PER_MSEC);
-		}
-		ret = dchid_send_firmware(iface, fw, size);
-		if (ret < 0) {
-			dev_err(iface->dchid->dev, "Failed to send %s firmware\n", iface->name);
-			goto err;
-		}
 
-		/* After loading firmware, multi-touch needs a reset */
-		dev_dbg(iface->dchid->dev, "Resetting %s\n", iface->name);
-		if (iface->power_method == DCHID_POWER_METHOD_2) {
+			/* After loading firmware, multi-touch needs a reset */
+			dev_dbg(iface->dchid->dev, "Resetting %s\n", iface->name);
 			/*
 			 * The retained session is already off while reset is asserted;
 			 * kiwi always power-cycles its own lines.
 			 */
 			if (!iface->dchid->inherited_mtp || own_lines) {
-				ret = dchid_pm2_set_power(iface, DCHID_POWER_STATE_OFF);
+				ret = dchid_pm2_set_power_locked(iface, DCHID_POWER_STATE_OFF);
 				if (ret < 0)
 					goto err;
 			}
-			ret = dchid_pm2_set_power(iface, DCHID_POWER_STATE_ON);
+			ret = dchid_pm2_set_power_locked(iface, DCHID_POWER_STATE_ON);
 			if (ret < 0)
 				goto err;
 		} else {
 			u32 fw_retcode = 0;
 
+			dev_dbg(iface->dchid->dev, "Sending firmware for %s\n", iface->name);
+			ret = dchid_send_firmware(iface, fw, size);
+			if (ret < 0) {
+				dev_err(iface->dchid->dev, "Failed to send %s firmware\n",
+					iface->name);
+				goto err;
+			}
+
+			dev_dbg(iface->dchid->dev, "Resetting %s\n", iface->name);
 			ret = dchid_reset_interface_retcode(iface,
 							    DCHID_POWER_STATE_OFF,
 							    &fw_retcode);
@@ -1192,12 +1250,13 @@ static int dchid_start_interface(struct dchid_iface *iface)
 					 "%s: power method 1 rejected (0x%x); retrying with power method 2\n",
 					 iface->name, fw_retcode);
 				dchid_enter_pm2_fallback(iface);
+				guard(mutex)(&iface->dchid->cmd_mutex);
 				if (iface->dchid->inherited_mtp) {
 					ret = gpiod_direction_output(iface->reset, 1);
 					if (ret < 0)
 						goto err;
 					fsleep(50 * USEC_PER_MSEC);
-					ret = dchid_send_firmware(iface, fw, size);
+					ret = dchid_send_firmware_locked(iface, fw, size);
 					if (ret < 0) {
 						dev_err(iface->dchid->dev,
 							"Failed to resend %s firmware\n",
@@ -1205,12 +1264,12 @@ static int dchid_start_interface(struct dchid_iface *iface)
 						goto err;
 					}
 				} else {
-					ret = dchid_pm2_set_power(iface,
-								  DCHID_POWER_STATE_OFF);
+					ret = dchid_pm2_set_power_locked(iface,
+									 DCHID_POWER_STATE_OFF);
 					if (ret < 0)
 						goto err;
 				}
-				ret = dchid_pm2_set_power(iface, DCHID_POWER_STATE_ON);
+				ret = dchid_pm2_set_power_locked(iface, DCHID_POWER_STATE_ON);
 				if (ret < 0)
 					goto err;
 			} else if (ret >= 0 || !iface->dchid->afe_smc || iface->index != 1) {
@@ -1268,13 +1327,30 @@ static int dchid_wait_ready(struct dchid_iface *iface, unsigned int timeout_ms)
 static int dchid_open(struct hid_device *hdev)
 {
 	struct dchid_iface *iface = hdev->driver_data;
+	struct dockchannel_hid *dchid = iface->dchid;
 	unsigned int timeout_ms;
 	int ret;
 
-	if (READ_ONCE(iface->dchid->stopping))
+	if (READ_ONCE(dchid->stopping))
 		return -ESHUTDOWN;
+	if (READ_ONCE(iface->hid) != hdev || READ_ONCE(iface->rebuild))
+		return -ENODEV;
 
 	if (!completion_done(&iface->ready)) {
+		/*
+		 * After a cold hibernation restore, let all announced interfaces
+		 * finish replacing their stale HID devices and enabling on MTP
+		 * before uploading firmware and toggling AFE reset.
+		 */
+		wait_event_timeout(dchid->rebuild_wait,
+				   !atomic_read(&dchid->rebuild_pending) ||
+				   READ_ONCE(dchid->stopping),
+				   msecs_to_jiffies(START_TIMEOUT_MS));
+		if (READ_ONCE(dchid->stopping))
+			return -ESHUTDOWN;
+		if (READ_ONCE(iface->hid) != hdev || READ_ONCE(iface->rebuild))
+			return -ENODEV;
+
 		ret = dchid_start_interface(iface);
 		if (ret < 0)
 			return ret;
@@ -1388,8 +1464,14 @@ static int dchid_drop_stale_interface(struct dchid_iface *iface)
 	iface->starting = false;
 	iface->deferred = false;
 	reinit_completion(&iface->ready);
-	iface->rebuild = false;
+	WRITE_ONCE(iface->rebuild, false);
 	return ret;
+}
+
+static void dchid_finish_rebuild(struct dockchannel_hid *dchid)
+{
+	if (atomic_dec_and_test(&dchid->rebuild_pending))
+		wake_up_all(&dchid->rebuild_wait);
 }
 
 static void dchid_create_interface_work(struct work_struct *ws)
@@ -1397,17 +1479,19 @@ static void dchid_create_interface_work(struct work_struct *ws)
 	struct dchid_iface *iface = container_of(ws, struct dchid_iface, create_work);
 	struct dockchannel_hid *dchid = iface->dchid;
 	struct hid_device *hid;
+	bool rebuilt = false;
 	int ret;
 
 	if (READ_ONCE(dchid->stopping))
 		return;
 
 	if (iface->hid) {
-		if (!iface->rebuild) {
+		if (!READ_ONCE(iface->rebuild)) {
 			dev_warn(dchid->dev, "Interface %s already created!\n",
 				 iface->name);
 			return;
 		}
+		rebuilt = true;
 		ret = dchid_drop_stale_interface(iface);
 		if (ret) {
 			/* No descriptor to register a device with: wait for the next announcement. */
@@ -1489,11 +1573,15 @@ static void dchid_create_interface_work(struct work_struct *ws)
 		dev_warn(dchid->dev, "Failed to register HID device %s: %d\n", iface->name, ret);
 		goto failed;
 	}
+	if (rebuilt)
+		dchid_finish_rebuild(dchid);
 	return;
 
 failed:
 	/* Allow a later init to replace the descriptor only after cleanup. */
 	smp_store_release(&iface->creating, false);
+	if (rebuilt)
+		dchid_finish_rebuild(dchid);
 }
 
 static int dchid_create_interface(struct dchid_iface *iface)
@@ -1702,7 +1790,8 @@ static void dchid_handle_init(struct dockchannel_hid *dchid, void *data, size_t 
 		if (READ_ONCE(iface->hid) && !iface->rebuild && pm_hibernate_restored_cold()) {
 			dev_info(dchid->dev, "%s announced again by the MTP firmware after the resume from disk: rebuilding it\n",
 				 iface->name);
-			iface->rebuild = true;
+			WRITE_ONCE(iface->rebuild, true);
+			atomic_inc(&dchid->rebuild_pending);
 			iface->gpio_count = 0;
 			iface->gpios_requested = 0;
 			iface->gpio_announced = false;
@@ -2547,6 +2636,7 @@ static void dchid_teardown(struct dockchannel_hid *dchid)
 	 * in-flight receive callback finishes before consumer queues go away.
 	 */
 	WRITE_ONCE(dchid->stopping, true);
+	wake_up_all(&dchid->rebuild_wait);
 	if (dchid->dc)
 		dockchannel_await(dchid->dc, NULL, NULL, 0);
 	dchid_scm_stop(dchid);
@@ -2593,7 +2683,9 @@ static int dockchannel_hid_probe(struct platform_device *pdev)
 
 	dchid->dev = dev;
 	dchid->use_scm_mailbox = use_scm;
+	mutex_init(&dchid->cmd_mutex);
 	mutex_init(&dchid->tx_mutex);
+	init_waitqueue_head(&dchid->rebuild_wait);
 	stm = device_get_named_child_node(dev, "stm");
 	dchid->id_ready = !stm || !fwnode_device_is_available(stm);
 	fwnode_handle_put(stm);
@@ -2883,7 +2975,7 @@ static int dockchannel_hid_resume(struct device *dev)
 		struct dchid_iface *iface = dchid->ifaces[i];
 		int err;
 
-		if (!iface || !iface->hid)
+		if (!iface || !iface->hid || READ_ONCE(iface->rebuild))
 			continue;
 		err = hid_driver_resume(iface->hid);
 		if (!ret)
