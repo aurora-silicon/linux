@@ -242,15 +242,14 @@ static int dcp_handoff_dptx_connect_stub(struct apple_dcp *dcp, u32 port)
 }
 
 static struct apple_dcp *
-dcp_handoff_scanout_dcp(struct kunit *test, struct dcp_handoff_scanout_ctx *ctx)
+dcp_handoff_scanout_dcp(struct kunit *test, struct device *dev,
+			struct dcp_handoff_scanout_ctx *ctx)
 {
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
 	struct apple_epic_service *svc = kunit_kzalloc(test, sizeof(*svc), GFP_KERNEL);
-	struct device *dev = kunit_device_register(test, "dcp-handoff-scanout");
 
 	KUNIT_ASSERT_NOT_NULL(test, dcp);
 	KUNIT_ASSERT_NOT_NULL(test, svc);
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 	svc->enabled = true;
 	dcp->dev = dev;
 	dcp->boot_surface_pending = true;
@@ -271,9 +270,11 @@ dcp_handoff_scanout_dcp(struct kunit *test, struct dcp_handoff_scanout_ctx *ctx)
  */
 static void dcp_handoff_headless_fixed_hdmi_retire(struct kunit *test)
 {
+	struct device *dev = kunit_device_register(test, "dcp-handoff-hdmi");
 	struct dcp_handoff_scanout_ctx ctx;
 	struct apple_dcp *dcp;
 
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 	kunit_activate_static_stub(test, dcp_notify_boot_scanout_retired,
 				   dcp_handoff_notify_retired_stub);
 	kunit_activate_static_stub(test, dcp_release_adopted_dptx,
@@ -286,7 +287,7 @@ static void dcp_handoff_headless_fixed_hdmi_retire(struct kunit *test)
 				   dcp_handoff_dptx_connect_stub);
 
 	/* 1. Headless adopted fixed-HDMI boot (nr_modes == 0, HPD low): retires. */
-	dcp = dcp_handoff_scanout_dcp(test, &ctx);
+	dcp = dcp_handoff_scanout_dcp(test, dev, &ctx);
 	dcp->rtkit_adopted = true;
 	dcp->adopted_dptx_release_pending = true;
 	atomic_set(&dcp->boot_scanout_state, DCP_BOOT_SCANOUT_ADOPTED_UNRELEASED);
@@ -303,7 +304,7 @@ static void dcp_handoff_headless_fixed_hdmi_retire(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 1U);
 
 	/* 2. Headless unadopted fixed-HDMI boot (no live RTKit, HPD low): retires. */
-	dcp = dcp_handoff_scanout_dcp(test, &ctx);
+	dcp = dcp_handoff_scanout_dcp(test, dev, &ctx);
 	dcp_boot_scanout_startup(dcp, false, false);
 	KUNIT_EXPECT_EQ(test, dcp_enable_dp2hdmi_hpd(dcp), 0);
 	KUNIT_EXPECT_EQ(test, ctx.release_calls, 0U);
@@ -311,7 +312,7 @@ static void dcp_handoff_headless_fixed_hdmi_retire(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 1U);
 
 	/* 3. Monitor lit by loader, unplugged before probe: unplug arrives after check. */
-	dcp = dcp_handoff_scanout_dcp(test, &ctx);
+	dcp = dcp_handoff_scanout_dcp(test, dev, &ctx);
 	dcp->rtkit_adopted = true;
 	dcp->adopted_dptx_release_pending = true;
 	atomic_set(&dcp->boot_scanout_state, DCP_BOOT_SCANOUT_ADOPTED_UNRELEASED);
@@ -325,7 +326,7 @@ static void dcp_handoff_headless_fixed_hdmi_retire(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 1U);
 
 	/* 4. Unplugged before probe: unplug arrives before reconnect check. */
-	dcp = dcp_handoff_scanout_dcp(test, &ctx);
+	dcp = dcp_handoff_scanout_dcp(test, dev, &ctx);
 	dcp->rtkit_adopted = true;
 	dcp->adopted_dptx_release_pending = true;
 	atomic_set(&dcp->boot_scanout_state, DCP_BOOT_SCANOUT_ADOPTED_UNRELEASED);
@@ -338,7 +339,7 @@ static void dcp_handoff_headless_fixed_hdmi_retire(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 1U);
 
 	/* 5. Connected HDMI boot (HPD high): release unplug must NOT retire early. */
-	dcp = dcp_handoff_scanout_dcp(test, &ctx);
+	dcp = dcp_handoff_scanout_dcp(test, dev, &ctx);
 	ctx.hpd_level = 1;
 	dcp->rtkit_adopted = true;
 	dcp->adopted_dptx_release_pending = true;
@@ -351,7 +352,7 @@ static void dcp_handoff_headless_fixed_hdmi_retire(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 0U);
 
 	/* 6. Failed adopted DPTX release: fail closed even with HPD low and unplug. */
-	dcp = dcp_handoff_scanout_dcp(test, &ctx);
+	dcp = dcp_handoff_scanout_dcp(test, dev, &ctx);
 	ctx.release_ret = -ETIMEDOUT;
 	dcp->rtkit_adopted = true;
 	dcp->adopted_dptx_release_pending = true;
@@ -363,7 +364,7 @@ static void dcp_handoff_headless_fixed_hdmi_retire(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 0U);
 
 	/* 7. Unreadable HPD GPIO (< 0): fail closed. */
-	dcp = dcp_handoff_scanout_dcp(test, &ctx);
+	dcp = dcp_handoff_scanout_dcp(test, dev, &ctx);
 	ctx.hpd_level = -EIO;
 	dcp_boot_scanout_startup(dcp, false, false);
 	KUNIT_EXPECT_EQ(test, dcp_enable_dp2hdmi_hpd(dcp), 0);
@@ -371,7 +372,7 @@ static void dcp_handoff_headless_fixed_hdmi_retire(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 0U);
 
 	/* 8. Active mode or hotplug-connect before unplug cancels unplugged retirement. */
-	dcp = dcp_handoff_scanout_dcp(test, &ctx);
+	dcp = dcp_handoff_scanout_dcp(test, dev, &ctx);
 	dcp_boot_scanout_startup(dcp, false, true);
 	KUNIT_EXPECT_EQ(test, dcp_enable_dp2hdmi_hpd(dcp), 0);
 	dcp_boot_scanout_fw_hotplug(dcp, true);
@@ -379,7 +380,7 @@ static void dcp_handoff_headless_fixed_hdmi_retire(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->boot_surface_pending));
 	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 0U);
 
-	dcp = dcp_handoff_scanout_dcp(test, &ctx);
+	dcp = dcp_handoff_scanout_dcp(test, dev, &ctx);
 	dcp->mode_state.valid = true;
 	dcp_boot_scanout_startup(dcp, false, false);
 	KUNIT_EXPECT_EQ(test, dcp_enable_dp2hdmi_hpd(dcp), 0);
@@ -393,17 +394,19 @@ static void dcp_handoff_headless_fixed_hdmi_retire(struct kunit *test)
  */
 static void dcp_handoff_headless_typec_and_panel_retire(struct kunit *test)
 {
+	struct device *dev = kunit_device_register(test, "dcp-handoff-typec");
 	struct dcp_handoff_scanout_ctx ctx;
 	struct apple_dcp_typec_route route = {};
 	struct apple_dcp *dcp;
 
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 	kunit_activate_static_stub(test, dcp_notify_boot_scanout_retired,
 				   dcp_handoff_notify_retired_stub);
 	kunit_activate_static_stub(test, dcp_dptx_connect,
 				   dcp_handoff_dptx_connect_stub);
 
 	/* Type-C unplugged: unplug callback before res_is_main_display() is preserved. */
-	dcp = dcp_handoff_scanout_dcp(test, &ctx);
+	dcp = dcp_handoff_scanout_dcp(test, dev, &ctx);
 	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
 	dcp->hdmi_hpd = NULL;
 	dcp_boot_scanout_fw_hotplug(dcp, false);
@@ -413,7 +416,7 @@ static void dcp_handoff_headless_typec_and_panel_retire(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 1U);
 
 	/* Type-C with cable connected: must stay pending. */
-	dcp = dcp_handoff_scanout_dcp(test, &ctx);
+	dcp = dcp_handoff_scanout_dcp(test, dev, &ctx);
 	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
 	dcp->hdmi_hpd = NULL;
 	dcp->typec_cable_connected = true;
@@ -424,7 +427,7 @@ static void dcp_handoff_headless_typec_and_panel_retire(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 0U);
 
 	/* Hybrid with active Type-C route: must stay pending even if HDMI HPD is low. */
-	dcp = dcp_handoff_scanout_dcp(test, &ctx);
+	dcp = dcp_handoff_scanout_dcp(test, dev, &ctx);
 	dcp->active_typec_route = &route;
 	dcp_boot_scanout_startup(dcp, false, false);
 	dcp_boot_scanout_note_unplugged(dcp);
@@ -432,7 +435,7 @@ static void dcp_handoff_headless_typec_and_panel_retire(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 0U);
 
 	/* Internal main display with absent panel (0 modes): retires at startup. */
-	dcp = dcp_handoff_scanout_dcp(test, &ctx);
+	dcp = dcp_handoff_scanout_dcp(test, dev, &ctx);
 	dcp->hdmi_hpd = NULL;
 	dcp->main_display = true;
 	dcp_boot_scanout_startup(dcp, true, false);
@@ -440,7 +443,7 @@ static void dcp_handoff_headless_typec_and_panel_retire(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 1U);
 
 	/* Internal main display with modes: stays pending for displayed KMS swap. */
-	dcp = dcp_handoff_scanout_dcp(test, &ctx);
+	dcp = dcp_handoff_scanout_dcp(test, dev, &ctx);
 	dcp->hdmi_hpd = NULL;
 	dcp->main_display = true;
 	dcp->panel.width_mm = 300;
@@ -449,7 +452,7 @@ static void dcp_handoff_headless_typec_and_panel_retire(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 0U);
 
 	/* Unreserved record clears boot_surface_pending without notifying MCC. */
-	dcp = dcp_handoff_scanout_dcp(test, &ctx);
+	dcp = dcp_handoff_scanout_dcp(test, dev, &ctx);
 	dcp->hdmi_hpd = NULL;
 	dcp->boot_scanout_reserved = false;
 	dcp_boot_scanout_startup(dcp, true, false);
