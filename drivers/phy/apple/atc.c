@@ -2707,10 +2707,36 @@ static int atcphy_configure_lanes(struct apple_atcphy *atcphy, enum atcphy_mode 
 #define J700_AUX_CLAMP_SELECT BIT(8)
 #define J700_AUX_CLAMP_ENABLE BIT(9)
 
+/* The supply overrides that j700_aux_enable() sets and j700_aux_disable() clears again. */
+#define J700_AUX_SUPPLY_OVERRIDES (BIT(1) | BIT(3))
+
+/*
+ * Whether the AUX block reads as powered. After an AP reboot with a DisplayPort partner
+ * attached, the boot loader or the previous kernel can leave it up: this driver then never
+ * requested it (aux_power_requested is false), and a power-up over it only rewrites fields
+ * that are already set, so the AUX supply is never cycled. The sink's AUX replies then come
+ * back marginal (DEVICE_NOT_RESPONDING, short EDID reads) until a fresh attach powers it down.
+ */
+static bool j700_aux_hw_on(struct apple_atcphy *atcphy)
+{
+	return !(core_read32(atcphy, J700_AUX_ANALOG_CONTROL) & J700_AUX_ANALOG_OFF) ||
+	       (core_read32(atcphy, J700_AUX_SUPPLY_CONTROL) & J700_AUX_SUPPLY_OVERRIDES);
+}
+
+static int j700_aux_disable(struct apple_atcphy *atcphy);
+
 static int j700_aux_enable(struct apple_atcphy *atcphy)
 {
 	u32 clamp = J700_AUX_CLAMP_SELECT | J700_AUX_CLAMP_ENABLE;
 	int ret;
+
+	/* Power down what an earlier owner left up, so that this power-up starts from off. */
+	if (!atcphy->aux_power_requested && j700_aux_hw_on(atcphy)) {
+		ret = j700_aux_disable(atcphy);
+		if (ret)
+			return ret;
+		usleep_range(1000, 2000);
+	}
 
 	/* Even an incomplete power-up must be unwound before the domain is stopped. */
 	atcphy->aux_power_requested = true;
@@ -2733,8 +2759,12 @@ static int j700_aux_disable(struct apple_atcphy *atcphy)
 	u32 clamp = J700_AUX_CLAMP_SELECT | J700_AUX_CLAMP_ENABLE;
 	int ret;
 
-	if (!atcphy->aux_power_requested)
-		return 0;
+	/* Also one the boot loader or the previous kernel left up, see j700_aux_hw_on(). */
+	if (!atcphy->aux_power_requested) {
+		if (!j700_aux_hw_on(atcphy))
+			return 0;
+		dev_info(atcphy->dev, "DP AUX left powered: powering it down\n");
+	}
 	ret = j700_field_update(atcphy, J700_AUX_ANALOG_CONTROL,
 				J700_AUX_ANALOG_OFF, J700_AUX_ANALOG_OFF);
 	if (ret)
