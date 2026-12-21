@@ -6,6 +6,9 @@ static unsigned int hci_resumes;
 static int hci_resume_sync(struct hci_dev *h)
 {
 	hci_resumes++;
+	h->suspended = false;
+	h->suspend_state = BT_SUSPEND_NONE;
+	h->flags &= ~(1U << HCI_PSCAN);
 	resume_sync_saw_unquiesce_pending = active->unquiesce_pending;
 	if (resume_sync_clears_unquiesce)
 		active->unquiesce_pending = false;
@@ -535,6 +538,60 @@ int main(int argc,char **argv) {
 		assert(reset_count == 2 && !b.resume_blocked && !b.resume_guarded);
 		recover(&b);
 		assert(reset_count == 2 && rebind_count == 1);
+		break;
+	case 72:
+		/*
+		 * In s2idle with power/wakeup enabled and zero wake-allowed peers:
+		 * - Chips without s2idle_d3hot_open_rings (e.g. BCM4378) keep D0
+		 *   when powered on, and enter D3hot with PME disabled when powered off.
+		 * - Chips with s2idle_d3hot_open_rings (BCM4388) quiesce to D3hot
+		 *   with PME disabled even when powered on, and keep D0 when a wake
+		 *   scan (BR/EDR page scan or LE passive scan) is armed.
+		 */
+		fixture_wakeup = true;
+		fixture_wake_peer = false;
+		hw.s2idle_d3hot_open_rings = 0;
+		assert(!bcm4377_suspend(&dev));
+		assert(wake_irq_calls == 1 && b.wake_armed && !b.quiesced);
+		assert(pci.current_state == PCI_D0 && pci_d3hot_calls == 0);
+		assert(!bcm4377_resume(&dev));
+		assert(!b.wake_armed);
+
+		/* Powered-off Bluetooth quiesces with PME disabled and D3hot on all chips. */
+		h.flags &= ~HCI_UP;
+		pci_pme_enabled = true;
+		assert(!bcm4377_suspend(&dev));
+		assert(wake_irq_calls == 1 && !b.wake_armed && b.quiesced);
+		assert(pci.state_saved && pci_wake_disable_calls == 1 && !pci_pme_enabled);
+		assert(pci_d3hot_calls == 1 && pci.current_state == PCI_D3hot);
+		pci.current_state = PCI_D0;
+		pci.state_saved = false;
+		assert(!bcm4377_resume(&dev));
+		assert(!b.quiesced);
+
+		/*
+		 * BCM4388 (s2idle_d3hot_open_rings=1) powered on without wake
+		 * peers enters D3hot.
+		 */
+		h.flags |= HCI_UP;
+		hw.s2idle_d3hot_open_rings = 1;
+		pci_pme_enabled = true;
+		assert(!bcm4377_suspend(&dev));
+		assert(wake_irq_calls == 1 && !b.wake_armed && b.quiesced);
+		assert(pci.state_saved && pci_wake_disable_calls == 2 && !pci_pme_enabled);
+		assert(pci_d3hot_calls == 2 && pci.current_state == PCI_D3hot);
+		pci.current_state = PCI_D0;
+		pci.state_saved = false;
+		assert(!bcm4377_resume(&dev));
+		assert(!b.quiesced);
+
+		/* LE passive scan armed on BCM4388: keep D0 and arm wake IRQ. */
+		h.flags |= HCI_UP | HCI_LE_SCAN;
+		assert(!bcm4377_suspend(&dev));
+		assert(wake_irq_calls == 2 && b.wake_armed && !b.quiesced);
+		assert(pci.current_state == PCI_D0 && pci_d3hot_calls == 2);
+		assert(!bcm4377_resume(&dev));
+		assert(!b.wake_armed);
 		break;
  default:abort();
  }
