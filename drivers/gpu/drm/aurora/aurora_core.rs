@@ -529,7 +529,7 @@ mod tests {
         }
         for spec in chip::CHIPS.iter().filter(|s| s.m5.is_none()) {
             let cross = spec.has_flag(chip::CHIP_F_RENDER_CROSS_WAITS);
-            let comp = !spec.is_classic_or_tier3() || spec.is_classic_g16();
+            let comp = !spec.is_classic_or_tier3() || spec.is_classic();
             eqs!(compute(spec) => (1, comp, false, cross));
         }
         checks!([(0x0b06_1100, 0x0001_040a), (0x0b04_1100, 0x0002_040a), (0x0a04_1100, 0x0001_040a)]
@@ -14998,12 +14998,14 @@ mod tests {
     fn test_classic_cross_queue_pin_and_adoption() {
         use kernel::dma_fence::RawDmaFence;
         use kernel::sync::Arc;
-        let g16g = ok!(chip::lookup_by_id(0x8132));
-        checks!(
-            g16g.firmware_cross_waits(),
-            !g16g.firmware_render_cross_waits(),
-            !g16g.compute_visible_completion(),
-        );
+        for chip_id in [0x8122u32, 0x6030, 0x6031, 0x8132] {
+            let spec = ok!(chip::lookup_by_id(chip_id));
+            checks!(
+                spec.firmware_cross_waits(),
+                !spec.firmware_render_cross_waits(),
+                !spec.compute_visible_completion(),
+            );
+        }
         let pin = ok!(fw::ClassicPipePin::new(0x21, 0x70_0001_0000));
         eqs!(pin.pin_count() => 0);
         pin.rgen.store(7, core::sync::atomic::Ordering::Relaxed);

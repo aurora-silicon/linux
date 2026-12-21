@@ -1864,12 +1864,12 @@ impl ChipSpec {
     }
 
     /// Whether a compute kick waits in firmware for other queues' kicks of its VM (`FwWaits`):
-    /// Classic G16G, G17P HAL200 (compute-to-compute, without M5's visible-completion requirement),
-    /// and the M5 boards that do so in stock (`M5Board::firmware_cross_waits`;
+    /// Classic 27.2 (G15/G16), G17P HAL200 (compute-to-compute, without M5's visible-completion
+    /// requirement), and the M5 boards that do so in stock (`M5Board::firmware_cross_waits`;
     /// g17/runtime/backend.rs:181-186).
     pub(crate) fn firmware_cross_waits(&self) -> bool {
         if self.is_classic_or_tier3() {
-            return self.is_classic_g16();
+            return self.is_classic();
         }
         self.m5.is_none_or(|board| board.firmware_cross_waits)
     }
