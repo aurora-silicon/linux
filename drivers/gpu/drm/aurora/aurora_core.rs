@@ -4497,6 +4497,39 @@ mod tests {
         drop(a1); eqs!(ledger.totals() => (0, 0), (a.unreclaimable(), a.bytes()) => (0, (0, 0)));
     }
 
+    #[test]
+    fn test_internal_bo_reservation_enforces_client_limit() {
+        use kernel::sync::Arc;
+        let pg = chip::PAGE_SIZE as u64;
+        let ring = chip::MAX_RING_BYTES as u64;
+        let per_queue = ring + pg;
+        let ledger = ok!(Arc::new(
+            gem::Ledger::new(4 * per_queue, 2 * per_queue),
+            GFP_KERNEL,
+        ));
+        let file = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
+        let (r1_sz, r1) = ok!(gem::internal_bo_reservation(chip::MAX_RING_BYTES as usize, &ledger, &file));
+        let (p1_sz, p1) = ok!(gem::internal_bo_reservation(chip::PAGE_SIZE, &ledger, &file));
+        let (_r2_sz, r2) = ok!(gem::internal_bo_reservation(chip::MAX_RING_BYTES as usize, &ledger, &file));
+        let (_p2_sz, p2) = ok!(gem::internal_bo_reservation(chip::PAGE_SIZE, &ledger, &file));
+        eqs!(
+            (r1_sz as u64, p1_sz as u64) => (ring, pg),
+            (file.unreclaimable(), ledger.totals()) => (2 * per_queue, (2 * per_queue, 0))
+        );
+        /* A third max-size queue ring exceeds the process client_limit. */
+        eqs!(
+            gem::internal_bo_reservation(chip::MAX_RING_BYTES as usize, &ledger, &file).err()
+                => Some(ENOMEM),
+            gem::internal_bo_reservation(0, &ledger, &file).err() => Some(EINVAL),
+            file.unreclaimable() => 2 * per_queue
+        );
+        drop((r1, p1));
+        eqs!((file.unreclaimable(), ledger.totals()) => (per_queue, (per_queue, 0)));
+        let (_r3_sz, r3) = ok!(gem::internal_bo_reservation(chip::MAX_RING_BYTES as usize, &ledger, &file));
+        drop((r2, p2, r3));
+        eqs!((file.unreclaimable(), ledger.totals()) => (0, (0, 0)));
+    }
+
     #[test] fn test_classic_priority_order() {
         use fw::{classic_outranked as out, classic_waiter_live as live,
             CLASSIC_WAITER_GRACE_NS as G};

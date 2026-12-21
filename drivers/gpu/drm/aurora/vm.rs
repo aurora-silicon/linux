@@ -1698,10 +1698,11 @@ impl Vm {
             (req_kstart, req_kend)
         };
 
+        /* Scratch page + root L1 page table; `status_bo` carries its own reservation. */
         let reservation =
-            gem::MemReservation::user_pinned(ledger, (3 * PAGE_SIZE) as u64, file_mem)?;
+            gem::MemReservation::user_pinned(ledger, (2 * PAGE_SIZE) as u64, file_mem)?;
 
-        let status_bo = gem::create_internal_bo(ddev, PAGE_SIZE, true)?;
+        let status_bo = gem::create_internal_bo(ddev, PAGE_SIZE, true, ledger, file_mem)?;
         let status_mmap_offset = status_bo.create_mmap_offset()?;
         let status_vmap = status_bo.owned_vmap::<PAGE_SIZE>()?;
 
