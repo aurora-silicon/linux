@@ -534,6 +534,13 @@ const CHANNEL_ACK_IDLE_POLL_MS: u32 = 1000;
 
 const CHANNEL_ACK_IDLE_LIMIT_S: u64 = 600;
 
+pub(super) fn encode_channel_error_ack(r: &mut [u8], ack: ChannelAck) {
+    put_u32(r, 0x00, abi::DEVCTL_CHANNEL_ERROR_ACK);
+    put_u32(r, 0x04, ack.engine);
+    put_u64(r, 0x08, ack.queue_va);
+    put_u64(r, 0x10, u64::from(ack.stamp));
+}
+
 pub(super) struct SksmRenderGraphPool {
     pub(super) in_use: u32,
     pub(super) graphs: IdlePool<KBox<crate::queue::SksmRenderGraph>, SKSM_RENDER_GRAPH_SLOTS>,
@@ -567,12 +574,7 @@ impl Firmware {
                     None => break,
                 }
             };
-            let posted = self.sksm_devctl_post_waiting(true, |r| {
-                put_u32(r, 0x00, abi::DEVCTL_CHANNEL_ERROR_ACK);
-                put_u32(r, 0x04, ack.engine);
-                put_u64(r, 0x08, ack.queue_va);
-                put_u64(r, 0x10, u64::from(ack.stamp));
-            });
+            let posted = self.sksm_devctl_post_waiting(true, |r| encode_channel_error_ack(r, ack));
             let first_refusal = {
                 let mut q = self.channel_acks.lock();
                 match posted {
