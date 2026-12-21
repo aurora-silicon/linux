@@ -3386,6 +3386,11 @@ impl SepData {
         if !self.scrd_ready() {
             return None;
         }
+        // Only for a request that waits for the power button: the attempt
+        // made while pairing reads the button once and has never waited.
+        if wait_ms > 0 && !self.activate_for_authorization() {
+            return None;
+        }
         let user = crate::sbio::UserId::new(SBIO_PROBE_USER_ID)?;
         let du = crate::sks::DesignateUser::new(SBIO_PROBE_USER_ID)?;
         let special = du.special_handle();

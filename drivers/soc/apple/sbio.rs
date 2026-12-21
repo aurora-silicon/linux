@@ -142,6 +142,14 @@ fn wait_keyboard_lift(
     }
 }
 
+/// Whether a keyboard authorization has to bring Touch ID up first: only on
+/// a Mac without its own sensor, once `/dev/sep-bio` is held back waiting for
+/// a keyboard or published. Publishing the node does not activate anything;
+/// its first open does, and a second keyboard can be authorized before that.
+fn authorization_activates(own_sensor: bool, published: bool, waiting_for_accessory: bool) -> bool {
+    !own_sensor && (published || waiting_for_accessory)
+}
+
 /// How a wait for a keyboard expected back after a sleep ended.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum AccessoryReturn {
@@ -771,6 +779,23 @@ mod admission_tests {
             // Inert guards keep this test independent of physical devices.
             let guard = source.keyboard_guard(TaIdleGuard(false));
             assert_eq!(guard.is_some(), matches!(source, CaptureSource::Accessory(_)));
+        }
+    }
+
+    #[test]
+    fn an_authorization_brings_touch_id_up_only_without_an_own_sensor() {
+        // A Mac without its own sensor holds the node back for its keyboard.
+        assert!(authorization_activates(false, false, true));
+        // Another keyboard can be authorized while the node is there and
+        // nothing has opened it yet.
+        assert!(authorization_activates(false, true, false));
+        // Before the key store phase finished there is no node to open.
+        assert!(!authorization_activates(false, false, false));
+        // A Mac with its own sensor is left alone.
+        for published in [false, true] {
+            for waiting in [false, true] {
+                assert!(!authorization_activates(true, published, waiting));
+            }
         }
     }
 
@@ -2699,6 +2724,9 @@ impl SepData {
         }
 
         self.register_ool(&self.ool_sbio)?;
+        if self.shutting_down.load(Acquire) {
+            return Err(ENODEV);
+        }
 
         self.sbio_ready.store(true, Relaxed);
         let init_word = if self.profile.nonce_session {
@@ -3183,8 +3211,11 @@ impl SepData {
     }
 
     fn activate_touchid(&self) -> Result<()> {
-        if self.touchid_started.load(Relaxed) {
+        if self.touchid_started.load(Acquire) {
             return Ok(());
+        }
+        if self.shutting_down.load(Acquire) {
+            return Err(ENODEV);
         }
         if self.touchid_failed.load(Relaxed) {
             return Err(EIO);
@@ -3204,7 +3235,13 @@ impl SepData {
                 e
             );
         })?;
-        *self.host_store.lock() = Some(store);
+        {
+            let mut guard = self.host_store.lock();
+            if self.shutting_down.load(Acquire) {
+                return Err(ENODEV);
+            }
+            *guard = Some(store);
+        }
         *self.bio_index.lock() = index;
 
         if !dt::no_biometric_sensor() {
@@ -3272,6 +3309,9 @@ impl SepData {
             EIO
         })?;
         diag::keybag(diag::Keybag::Present);
+        if self.shutting_down.load(Acquire) {
+            return Err(ENODEV);
+        }
         // If this boot just provisioned the identity keybag, continue the
         // bounded setup window until the first activation finishes (on a
         // normal boot this is a no-op and policy_window() below governs).
@@ -3292,7 +3332,10 @@ impl SepData {
         self.probe_owner_export();
         self.refresh_match_credential();
         self.restore_lockout_record();
-        self.touchid_started.store(true, Relaxed);
+        if self.shutting_down.load(Acquire) {
+            return Err(ENODEV);
+        }
+        self.touchid_started.store(true, Release);
         diag::touchid(true);
         Ok(())
     }
@@ -3330,6 +3373,43 @@ impl SepData {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Brings Touch ID up the way the first open of `/dev/sep-bio` does, for
+    /// a keyboard authorization on a Mac without its own sensor. Until a
+    /// keyboard is authorized the node is not published there, so nothing may
+    /// have designated the identity keybag yet, and the key store answered
+    /// `verify_secret` with status -1 before the power button was read (seen
+    /// on a J700 and a J475d). Nothing to do once Touch ID is up, on a Mac
+    /// with its own sensor, or before the key store phase has reached that
+    /// point: the authorization then proceeds as it did. Returns false when
+    /// Touch ID could not be brought up.
+    pub(crate) fn activate_for_authorization(&self) -> bool {
+        if self.touchid_started.load(Acquire) {
+            return true;
+        }
+        if !authorization_activates(
+            !dt::no_biometric_sensor(),
+            self.bio_dev.lock().is_some(),
+            self.bio_waiting_for_accessory.load(Acquire),
+        ) {
+            return true;
+        }
+        match self
+            .wait_until_awake()
+            .and_then(|()| self.bio_lease())
+            .and_then(|_lease| self.prepare_bio_open())
+        {
+            Ok(()) => true,
+            Err(e) => {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "stac: Touch ID did not come up for the keyboard authorization ({:?})\n",
+                    e
+                );
+                false
+            }
+        }
     }
 
     // The attach-time bring-up can fail after the Catacomb restore (the
