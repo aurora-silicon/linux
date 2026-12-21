@@ -22,6 +22,7 @@
 #define GL2_PT_ABI_V1_12		0x0001000CU
 #define GL2_PT_ABI_V1_13		0x0001000DU
 #define GL2_PT_ABI_V1_14		0x0001000EU
+#define GL2_PT_ABI_V1_18		0x00010012U
 #define GL2_PT_ABI_FULL_MIN_VERSION	GL2_PT_ABI_V1_13
 #define GL2_PT_MAX_CPUS			32U
 #define GL2_PT_MAX_BATCH		32U
@@ -122,6 +123,10 @@
 #define GL2_PT_OP_NVMMU_RESET_CTRL	0x0147ULL
 #define GL2_PT_OP_SET_GUEST_VBAR	0x0150ULL
 #define GL2_PT_OP_PRE_ADOPT_WRITE	0x0151ULL
+#define GL2_PT_OP_HIBERNATE_BEGIN	0x0152ULL
+#define GL2_PT_OP_HIBERNATE_HASH	0x0153ULL
+#define GL2_PT_OP_HIBERNATE_FINALIZE	0x0154ULL
+#define GL2_PT_OP_HIBERNATE_RESTORE	0x0155ULL
 
 /* Feature flags returned in x1 by GL2_PT_OP_VERSION */
 #define GL2_PT_FEAT_L2_BLOCKS		BIT_ULL(0)
@@ -154,6 +159,7 @@
 #define GL2_PT_FEAT_DMA_NVMMU		BIT_ULL(27)
 #define GL2_PT_FEAT_DMA_GPU_UAT		BIT_ULL(28)
 #define GL2_PT_FEAT_PRE_ADOPT_WRITE	BIT_ULL(29)
+#define GL2_PT_FEAT_HIBERNATE		BIT_ULL(30)
 
 /* Capability selectors for GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		0ULL
@@ -190,6 +196,18 @@
 #define GL2_PT_CAP_DMA_LEAF_RO_SIZE	31ULL
 #define GL2_PT_CAP_MAX_DMA_NVMMU	32ULL
 #define GL2_PT_CAP_MAX_DMA_UAT		33ULL
+#define GL2_PT_CAP_HW_ROOT_FLAGS	34ULL
+#define GL2_PT_CAP_HIB_SNAP_MAX_PAGES	35ULL
+
+/* GL2-mediated authenticated S4 hibernation (ABI v1.18) */
+#define GL2_PT_HIB_MAGIC		0x474c3248U /* "GL2H" */
+#define GL2_PT_HIB_VERSION		1U
+#define GL2_PT_HIB_MAX_SNAP_PAGES	128U
+#define GL2_PT_HIB_MAX_HASH_BATCH	2048U
+#define GL2_PT_HIB_MAX_PBE_PAGES	704U
+#define GL2_PT_HIB_MAX_RANGE_PAGES	64U
+#define GL2_PT_HIB_PBES_PER_PAGE	(GL2_FTPM_PAGE_SIZE / sizeof(struct gl2_pt_hib_pbe))
+#define GL2_PT_HIB_RANGES_PER_PAGE	(GL2_FTPM_PAGE_SIZE / sizeof(struct gl2_pt_hib_range))
 
 /* Physical frame types & RETYPE flags for DMA tables */
 #define GL2_PT_FRAME_DART_PT		7ULL
@@ -634,6 +652,72 @@ struct gl2_pt_dma_leaf_view {
 static_assert(sizeof(struct gl2_pt_dma_leaf_entry) == 16);
 static_assert(sizeof(struct gl2_pt_dma_leaf_view) == GL2_PT_DMA_LEAF_RO_SIZE);
 
+struct gl2_pt_hib_begin_req {
+	u32 snap_page_count;
+	u32 reserved;
+	u64 snap_pages[GL2_PT_HIB_MAX_SNAP_PAGES];
+};
+
+static_assert(sizeof(struct gl2_pt_hib_begin_req) == 1032);
+
+struct gl2_pt_hib_hash_entry {
+	u64 orig_pa;
+	u64 data_pa;
+};
+
+static_assert(sizeof(struct gl2_pt_hib_hash_entry) == 16);
+
+struct gl2_pt_hib_header {
+	u32 magic;
+	u32 version;
+	u64 target_ttbr1;
+	u64 reenter_va;
+	u64 reserved_ttbr0;
+	u64 monitor_va_base;
+	u64 carveout_pa;
+	u64 ram_base;
+	u64 ram_size;
+	u64 boot_layout;
+	u64 page_count;
+	u64 snap_bytes;
+	u64 ft_runs;
+	u32 snap_page_count;
+	u32 flags;
+	u64 snap_pages[GL2_PT_HIB_MAX_SNAP_PAGES];
+	u8 pages_sha[32];
+	u8 snap_sha[32];
+	u8 nonce[16];
+	u8 tag[32];
+};
+
+static_assert(sizeof(struct gl2_pt_hib_header) == 1240);
+
+struct gl2_pt_hib_pbe {
+	u64 dst_pa;
+	u64 src_pa;
+};
+
+static_assert(sizeof(struct gl2_pt_hib_pbe) == 16);
+
+struct gl2_pt_hib_range {
+	u64 start_pa;
+	u64 nr_pages;
+};
+
+static_assert(sizeof(struct gl2_pt_hib_range) == 16);
+
+struct gl2_pt_hib_restore_req {
+	struct gl2_pt_hib_header hdr;
+	u64 pbe_pages_pa;
+	u32 pbe_page_count;
+	u32 pbe_count;
+	u64 range_pages_pa;
+	u32 range_page_count;
+	u32 range_count;
+};
+
+static_assert(sizeof(struct gl2_pt_hib_restore_req) == 1272);
+
 struct apple_gl2_ptmon_kstats {
 	u64 op_counts[GL2_PT_DIAG_OP_SLOTS];
 	u64 op_errors[GL2_PT_DIAG_OP_SLOTS];
@@ -838,6 +922,8 @@ struct apple_gl2_ret apple_gl2_ptmon_call(u64 op, u64 a0, u64 a1,
 u32 apple_gl2_ptmon_mode(void);
 u32 apple_gl2_ptmon_abi_version(void);
 u64 apple_gl2_ptmon_features(void);
+u64 apple_gl2_ptmon_hw_root_flags(void);
+u64 apple_gl2_ptmon_hib_snap_max_pages(void);
 u64 apple_gl2_ptmon_mon_asid(void);
 u64 apple_gl2_ptmon_tcr_mutable_mask(void);
 u64 apple_gl2_ptmon_tcr_set_only_mask(void);

@@ -9,6 +9,7 @@
 #include <linux/types.h>
 #include <asm/sysreg.h>
 
+struct pbe;
 struct task_struct;
 
 /**
@@ -71,6 +72,16 @@ struct task_struct;
  * invariants are incompatible with autonomous hardware clears of PTE AP[2].
  */
 #define ARM64_VMSA_CAP_NO_HW_DBM	BIT(5)
+
+/**
+ * ARM64_VMSA_CAP_MEDIATED_HIBERNATE - Backend mediates authenticated S4 hibernation
+ *
+ * When declared alongside ARM64_VMSA_CAP_NO_TTBR1_REPLACE, the backend
+ * authenticates and snapshots the image during swsusp_save() and performs
+ * the atomic TTBR1_EL1 replacement and restore sequence on resume without
+ * exposing raw EL2 TTBR1 writes to the kernel.
+ */
+#define ARM64_VMSA_CAP_MEDIATED_HIBERNATE BIT(6)
 
 #ifdef CONFIG_ARM64_VMSA_OPS
 
@@ -180,6 +191,23 @@ struct arm64_vmsa_ops {
 				   const struct arm64_vmsa_cpu_init *init);
 	int (*cpu_suspend_enter)(unsigned long flags);
 	void (*cpu_suspend_exit)(void);
+	int (*hibernate_snapshot_begin)(void);
+	int (*hibernate_snapshot_hash_page)(unsigned long orig_pfn,
+					    unsigned long data_pfn);
+	int (*hibernate_snapshot_hash_end)(void);
+	int (*hibernate_snapshot_finalize)(void *hdr_buf, size_t max_len,
+					   u32 *len_out,
+					   phys_addr_t target_ttbr1,
+					   u64 reenter_va,
+					   phys_addr_t reserved_ttbr0,
+					   u64 boot_layout);
+	int (*hibernate_image_ranges_begin)(void);
+	int (*hibernate_image_range)(unsigned long start_pfn,
+				     unsigned long nr_pages);
+	int (*hibernate_cpu_disable)(int sleep_cpu);
+	int (*hibernate_restore)(const void *hdr_buf, u32 hdr_len,
+				 struct pbe *pblist);
+	void (*hibernate_restored)(void);
 };
 
 DECLARE_STATIC_KEY_FALSE(arm64_vmsa_ops_active);
@@ -195,6 +223,23 @@ void arm64_vmsa_cpu_boot_timeout(unsigned int cpu);
 int arm64_vmsa_prepare_cpu_suspend(unsigned int cpu);
 int arm64_vmsa_cpu_suspend_enter(unsigned long flags);
 void arm64_vmsa_cpu_suspend_exit(void);
+int arm64_vmsa_hibernate_snapshot_begin(void);
+int arm64_vmsa_hibernate_snapshot_hash_page(unsigned long orig_pfn,
+					    unsigned long data_pfn);
+int arm64_vmsa_hibernate_snapshot_hash_end(void);
+int arm64_vmsa_hibernate_snapshot_finalize(void *hdr_buf, size_t max_len,
+					   u32 *len_out,
+					   phys_addr_t target_ttbr1,
+					   u64 reenter_va,
+					   phys_addr_t reserved_ttbr0,
+					   u64 boot_layout);
+int arm64_vmsa_hibernate_image_ranges_begin(void);
+int arm64_vmsa_hibernate_image_range(unsigned long start_pfn,
+				     unsigned long nr_pages);
+int arm64_vmsa_hibernate_cpu_disable(int sleep_cpu);
+int arm64_vmsa_hibernate_restore(const void *hdr_buf, u32 hdr_len,
+				 struct pbe *pblist);
+void arm64_vmsa_hibernate_restored(void);
 void arm64_asid_sync_reserved(void);
 
 asmlinkage void secondary_entry_vmsa_ready(struct task_struct *idle,
@@ -424,6 +469,58 @@ static __always_inline int arm64_vmsa_cpu_suspend_enter(unsigned long flags)
 }
 
 static __always_inline void arm64_vmsa_cpu_suspend_exit(void)
+{
+}
+
+static __always_inline int arm64_vmsa_hibernate_snapshot_begin(void)
+{
+	return 0;
+}
+
+static __always_inline int arm64_vmsa_hibernate_snapshot_hash_page(
+		unsigned long orig_pfn, unsigned long data_pfn)
+{
+	return 0;
+}
+
+static __always_inline int arm64_vmsa_hibernate_snapshot_hash_end(void)
+{
+	return 0;
+}
+
+static __always_inline int arm64_vmsa_hibernate_snapshot_finalize(
+		void *hdr_buf, size_t max_len, u32 *len_out,
+		phys_addr_t target_ttbr1, u64 reenter_va,
+		phys_addr_t reserved_ttbr0, u64 boot_layout)
+{
+	if (len_out)
+		*len_out = 0;
+	return 0;
+}
+
+static __always_inline int arm64_vmsa_hibernate_image_ranges_begin(void)
+{
+	return 0;
+}
+
+static __always_inline int arm64_vmsa_hibernate_image_range(
+		unsigned long start_pfn, unsigned long nr_pages)
+{
+	return 0;
+}
+
+static __always_inline int arm64_vmsa_hibernate_cpu_disable(int sleep_cpu)
+{
+	return 0;
+}
+
+static __always_inline int arm64_vmsa_hibernate_restore(
+		const void *hdr_buf, u32 hdr_len, struct pbe *pblist)
+{
+	return -EOPNOTSUPP;
+}
+
+static __always_inline void arm64_vmsa_hibernate_restored(void)
 {
 }
 

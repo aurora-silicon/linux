@@ -32,15 +32,29 @@ extern void __init hibernate_image_size_init(void);
 /* Maximum size of architecture specific data in a hibernation header */
 #define MAX_ARCH_HEADER_SIZE	(sizeof(struct new_utsname) + 4)
 
+/* Extended per-architecture area in the unused tail of the swsusp_info page */
+#define ARCH_HIB_EXT_OFF	ALIGN(offsetofend(struct swsusp_info, size), 64)
+#define ARCH_HIB_EXT_SIZE	(PAGE_SIZE - ARCH_HIB_EXT_OFF)
+
 static inline int init_header_complete(struct swsusp_info *info)
 {
-	return arch_hibernation_header_save(info, MAX_ARCH_HEADER_SIZE);
+	int ret;
+
+	ret = arch_hibernation_header_save(info, MAX_ARCH_HEADER_SIZE);
+	if (ret)
+		return ret;
+	return arch_hibernation_header_ext_save((u8 *)info + ARCH_HIB_EXT_OFF,
+						ARCH_HIB_EXT_SIZE);
 }
 
 static inline const char *check_image_kernel(struct swsusp_info *info)
 {
-	return arch_hibernation_header_restore(info) ?
-			"architecture specific data" : NULL;
+	if (arch_hibernation_header_restore(info))
+		return "architecture specific data";
+	if (arch_hibernation_header_ext_restore((const u8 *)info + ARCH_HIB_EXT_OFF,
+						ARCH_HIB_EXT_SIZE))
+		return "extended architecture data";
+	return NULL;
 }
 #endif /* CONFIG_ARCH_HIBERNATION_HEADER */
 

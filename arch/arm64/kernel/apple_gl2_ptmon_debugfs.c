@@ -243,6 +243,9 @@ static int ptmon_info_show(struct seq_file *m, void *v)
 	seq_printf(m, "abi_version: %u.%u (%#08x)\n",
 		   ver >> 16, ver & 0xffff, ver);
 	seq_printf(m, "features: %#llx\n", apple_gl2_ptmon_features());
+	seq_printf(m, "hw_root_flags: %#llx\n", apple_gl2_ptmon_hw_root_flags());
+	seq_printf(m, "hib_snap_max_pages: %llu\n",
+		   apple_gl2_ptmon_hib_snap_max_pages());
 	seq_printf(m, "mon_asid: %#llx\n", apple_gl2_ptmon_mon_asid());
 	seq_printf(m, "tcr_mutable_mask: %#llx\n",
 		   apple_gl2_ptmon_tcr_mutable_mask());

@@ -15,6 +15,7 @@
 
 #define pr_fmt(fmt) "apple_gl2_ptmon: " fmt
 
+#include <clocksource/arm_arch_timer.h>
 #include <linux/apple_gl2_dma.h>
 #include <linux/apple_gl2_ftpm.h>
 #include <linux/atomic.h>
@@ -31,6 +32,7 @@
 #include <linux/kprobes.h>
 #include <linux/kstrtox.h>
 #include <linux/ktime.h>
+#include <linux/mm.h>
 #include <linux/mmu_context.h>
 #include <linux/mutex.h>
 #include <linux/notifier.h>
@@ -44,6 +46,7 @@
 #include <linux/smp.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/suspend.h>
 #include <linux/syscalls.h>
 #include <linux/text-patching.h>
 #include <linux/workqueue.h>
@@ -70,6 +73,8 @@ static u32 ptmon_mode __ro_after_init;
 static u64 ptmon_features __ro_after_init;
 static u64 ptmon_mon_asid __ro_after_init;
 static u64 ptmon_max_cpus __ro_after_init;
+static u64 ptmon_hw_root_flags __ro_after_init;
+static u64 ptmon_hib_snap_max_pages __ro_after_init;
 static u64 ptmon_tcr_mutable_mask __ro_after_init;
 static u64 ptmon_tcr_set_only_mask __ro_after_init;
 static u64 ptmon_tcr_clr_only_mask __ro_after_init;
@@ -399,6 +404,7 @@ static struct cpumask ptmon_cpus_parked;
 static struct cpumask ptmon_cpus_held;
 static struct cpumask ptmon_cpus_unpark;
 static struct cpumask ptmon_cpus_off;
+static struct cpumask ptmon_cpus_off_entering;
 static struct cpumask ptmon_cpus_early;
 static int ptmon_hold_error[GL2_PT_MAX_CPUS];
 static u32 ptmon_hold_generation, ptmon_held_generation[GL2_PT_MAX_CPUS];
@@ -406,6 +412,21 @@ static bool ptmon_hold_requested;
 static bool ptmon_stop_requested;
 static bool ptmon_stop_released;
 #define PTMON_WAIT_US	100000
+
+static inline u64 ptmon_us_to_ticks(u32 us)
+{
+	u64 freq = arch_timer_get_cntfrq();
+
+	return freq ? DIV_ROUND_UP_ULL((u64)us * freq, USEC_PER_SEC) : us;
+}
+
+static inline void ptmon_wait_event(void)
+{
+	if (arch_timer_evtstrm_available())
+		wfe();
+	else
+		udelay(1);
+}
 #endif
 
 static int ptmon_cpu_suspend_enter(unsigned long flags);
@@ -499,6 +520,14 @@ const char *apple_gl2_ptmon_op_name(u32 slot)
 		return "SET_GUEST_VBAR";
 	case GL2_PT_OP_PRE_ADOPT_WRITE:
 		return "PRE_ADOPT_WRITE";
+	case GL2_PT_OP_HIBERNATE_BEGIN:
+		return "HIBERNATE_BEGIN";
+	case GL2_PT_OP_HIBERNATE_HASH:
+		return "HIBERNATE_HASH";
+	case GL2_PT_OP_HIBERNATE_FINALIZE:
+		return "HIBERNATE_FINALIZE";
+	case GL2_PT_OP_HIBERNATE_RESTORE:
+		return "HIBERNATE_RESTORE";
 	default:
 		return NULL;
 	}
@@ -745,6 +774,16 @@ u64 apple_gl2_ptmon_features(void)
 u64 apple_gl2_ptmon_mon_asid(void)
 {
 	return ptmon_mon_asid;
+}
+
+u64 apple_gl2_ptmon_hw_root_flags(void)
+{
+	return ptmon_hw_root_flags;
+}
+
+u64 apple_gl2_ptmon_hib_snap_max_pages(void)
+{
+	return ptmon_hib_snap_max_pages;
 }
 
 u64 apple_gl2_ptmon_tcr_mutable_mask(void)
@@ -1789,7 +1828,8 @@ static bool ptmon_all_held(bool report)
 
 int apple_gl2_ptmon_hold_parked(void)
 {
-	int us, ret;
+	u64 t0, deadline;
+	int ret;
 	unsigned int cpu;
 
 	if (!READ_ONCE(ptmon_power_ops))
@@ -1806,10 +1846,12 @@ int apple_gl2_ptmon_hold_parked(void)
 	dsb(ish);
 	sev();
 
-	for (us = 0; us < PTMON_WAIT_US; us++) {
-		if (ptmon_all_held(false))
-			goto held;
-		udelay(1);
+	t0 = arch_timer_read_counter();
+	deadline = ptmon_us_to_ticks(PTMON_WAIT_US);
+	while (!ptmon_all_held(false)) {
+		if (arch_timer_read_counter() - t0 >= deadline)
+			break;
+		ptmon_wait_event();
 	}
 
 	if (ptmon_all_held(true))
@@ -1834,18 +1876,20 @@ EXPORT_SYMBOL_GPL(apple_gl2_ptmon_hold_parked);
 
 int apple_gl2_ptmon_stop_parked(void)
 {
-	int us;
+	u64 t0, deadline;
 
 	WRITE_ONCE(ptmon_stop_requested, true);
 	dsb(ish);
 	sev();
 
-	for (us = 0; us < PTMON_WAIT_US; us++) {
-		if (cpumask_empty(&ptmon_cpus_parked))
-			return 0;
-		udelay(1);
+	t0 = arch_timer_read_counter();
+	deadline = ptmon_us_to_ticks(PTMON_WAIT_US);
+	while (!cpumask_empty(&ptmon_cpus_parked)) {
+		if (arch_timer_read_counter() - t0 >= deadline)
+			return -ETIMEDOUT;
+		ptmon_wait_event();
 	}
-	return -ETIMEDOUT;
+	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_gl2_ptmon_stop_parked);
 
@@ -1871,6 +1915,7 @@ void apple_gl2_ptmon_stop_finished(void)
 	WRITE_ONCE(ptmon_stop_requested, false);
 	WRITE_ONCE(ptmon_stop_released, false);
 	cpumask_clear(&ptmon_cpus_early);
+	cpumask_clear(&ptmon_cpus_off_entering);
 	cpumask_or(&ptmon_cpus_off, &ptmon_cpus_off, &ptmon_cpus_parked);
 	cpumask_clear(&ptmon_cpus_parked);
 	cpumask_clear(&ptmon_cpus_held);
@@ -1901,7 +1946,8 @@ static bool ptmon_cluster_idle(unsigned int cpu)
 static int ptmon_cluster_request(const struct cpumask *cpus, int request, int reply)
 {
 	unsigned int cpu;
-	int us, ret = 0;
+	u64 t0, deadline;
+	int ret = 0;
 
 	for_each_cpu(cpu, cpus) {
 		/* Publish the power ops before a parked CPU handles its first hold. */
@@ -1910,7 +1956,9 @@ static int ptmon_cluster_request(const struct cpumask *cpus, int request, int re
 	dsb(ish);
 	sev();
 
-	for (us = 0; us < PTMON_WAIT_US; us++) {
+	t0 = arch_timer_read_counter();
+	deadline = ptmon_us_to_ticks(PTMON_WAIT_US);
+	for (;;) {
 		for_each_cpu(cpu, cpus) {
 			/* Acquire the target's mask updates before reporting STOPPED. */
 			int phase = smp_load_acquire(&ptmon_cluster_phase[cpu]);
@@ -1920,9 +1968,10 @@ static int ptmon_cluster_request(const struct cpumask *cpus, int request, int re
 		}
 		if (cpu >= nr_cpu_ids)
 			return ret;
-		udelay(1);
+		if (arch_timer_read_counter() - t0 >= deadline)
+			return -ETIMEDOUT;
+		ptmon_wait_event();
 	}
-	return -ETIMEDOUT;
 }
 
 /* Called on the parked CPU. Only a successful PREPARE_SLEEP permits STOP. */
@@ -1933,8 +1982,13 @@ static void ptmon_cluster_hold(unsigned int cpu, u64 mpidr)
 	int ret;
 
 	ret = ops->cpu_hold ? ops->cpu_hold(mpidr) : 0;
-	if (!ptmon_cluster_ack_hold(phase, ret))
+	if (!ptmon_cluster_ack_hold(phase, ret)) {
+		dsb(ish);
+		sev();
 		goto restore;
+	}
+	dsb(ish);
+	sev();
 
 	while (READ_ONCE(*phase) == PTMON_HELD)
 		wfe();
@@ -1951,22 +2005,28 @@ static void ptmon_cluster_hold(unsigned int cpu, u64 mpidr)
 	}
 
 	if (ptmon_cluster_finish_stop(phase, ret)) {
+		dsb(ish);
+		sev();
 		while (READ_ONCE(*phase) == PTMON_STOPPED)
 			wfe();
+		cpumask_set_cpu(cpu, &ptmon_cpus_off_entering);
+		dsb(ish);
+		sev();
 		ops->cpu_off(mpidr);
+	} else {
+		dsb(ish);
+		sev();
 	}
 restore:
 	if (ops->cpu_restore)
 		ops->cpu_restore(mpidr);
 }
 
-int apple_gl2_ptmon_power_off_cpus(const struct cpumask *cpus)
+static int ptmon_power_off_cpus_locked(const struct cpumask *cpus)
 {
 	const struct spin_table_power_ops *ops = READ_ONCE(ptmon_power_ops);
 	unsigned int cpu;
 	int ret;
-
-	lockdep_assert_cpus_held();
 
 	if (!ops || !ops->cpu_stop || !ops->cpu_off || !ops->cpu_on ||
 	    !apple_gl2_ptmon_active() || ptmon_abi_version < GL2_PT_ABI_V1_10)
@@ -1998,6 +2058,12 @@ int apple_gl2_ptmon_power_off_cpus(const struct cpumask *cpus)
 	sev();
 	return ret;
 }
+
+int apple_gl2_ptmon_power_off_cpus(const struct cpumask *cpus)
+{
+	lockdep_assert_cpus_held();
+	return ptmon_power_off_cpus_locked(cpus);
+}
 EXPORT_SYMBOL_GPL(apple_gl2_ptmon_power_off_cpus);
 
 static void ptmon_cpu_hold(unsigned int cpu, u64 mpidr)
@@ -2015,6 +2081,8 @@ static void ptmon_cpu_hold(unsigned int cpu, u64 mpidr)
 			generation = requested;
 			smp_store_release(&ptmon_held_generation[cpu], generation);
 			cpumask_set_cpu(cpu, &ptmon_cpus_held);
+			dsb(ish);
+			sev();
 		}
 		if (READ_ONCE(ptmon_stop_requested)) {
 			if (ops && ops->cpu_stop)
@@ -2024,6 +2092,8 @@ static void ptmon_cpu_hold(unsigned int cpu, u64 mpidr)
 			cpumask_set_cpu(cpu, &ptmon_cpus_off);
 			cpumask_clear_cpu(cpu, &ptmon_cpus_held);
 			cpumask_clear_cpu(cpu, &ptmon_cpus_parked);
+			dsb(ish);
+			sev();
 
 			while (!READ_ONCE(ptmon_stop_released) &&
 			       !cpumask_test_cpu(cpu, &ptmon_cpus_early))
@@ -2065,6 +2135,8 @@ static void ptmon_cpu_ops_die(unsigned int cpu)
 	 */
 	cpu_set_reserved_ttbr0();
 	cpumask_set_cpu(cpu, &ptmon_cpus_parked);
+	dsb(ish);
+	sev();
 
 	while (!cpumask_test_cpu(cpu, &ptmon_cpus_unpark)) {
 		/* Pairs with the request publishing the power ops. */
@@ -2094,12 +2166,14 @@ static void ptmon_cpu_ops_die(unsigned int cpu)
 
 static int ptmon_cpu_ops_kill(unsigned int cpu)
 {
-	int us;
+	u64 t0, deadline;
 
 	if (cpu >= GL2_PT_MAX_CPUS)
 		return -ERANGE;
 
-	for (us = 0; us < PTMON_WAIT_US; us += 10) {
+	t0 = arch_timer_read_counter();
+	deadline = ptmon_us_to_ticks(PTMON_WAIT_US);
+	for (;;) {
 		if (cpumask_test_cpu(cpu, &ptmon_cpus_parked)) {
 			const struct spin_table_power_ops *ops = READ_ONCE(ptmon_power_ops);
 
@@ -2107,9 +2181,10 @@ static int ptmon_cpu_ops_kill(unsigned int cpu)
 				ops->cpu_killed(cpu_logical_map(cpu));
 			return 0;
 		}
-		udelay(10);
+		if (arch_timer_read_counter() - t0 >= deadline)
+			return -ETIMEDOUT;
+		ptmon_wait_event();
 	}
-	return -ETIMEDOUT;
 }
 #else
 int apple_gl2_ptmon_set_power_ops(const struct spin_table_power_ops *ops)
@@ -2143,6 +2218,503 @@ int apple_gl2_ptmon_power_off_cpus(const struct cpumask *cpus)
 }
 EXPORT_SYMBOL_GPL(apple_gl2_ptmon_power_off_cpus);
 #endif /* CONFIG_HOTPLUG_CPU */
+
+#ifdef CONFIG_HIBERNATION
+static_assert(GL2_PT_HIB_PBES_PER_PAGE == 1024U);
+static_assert(GL2_PT_HIB_RANGES_PER_PAGE == 1024U);
+static_assert(sizeof(struct gl2_pt_hib_restore_req) <= 2048U);
+static_assert(2048U + GL2_PT_HIB_MAX_PBE_PAGES * sizeof(u64) <= 8192U);
+static_assert(8192U + GL2_PT_HIB_MAX_RANGE_PAGES * sizeof(u64) <= PAGE_SIZE);
+
+#define PTMON_HIB_HASH_BATCH_CAP \
+	((u32)min_t(size_t, PAGE_SIZE / sizeof(struct gl2_pt_hib_hash_entry), \
+		    GL2_PT_HIB_MAX_HASH_BATCH))
+
+static struct page *ptmon_hib_snap_pages[GL2_PT_HIB_MAX_SNAP_PAGES];
+static u32 ptmon_hib_snap_count;
+static struct gl2_pt_hib_begin_req *ptmon_hib_begin_req;
+static struct gl2_pt_hib_hash_entry *ptmon_hib_hash_batch;
+static struct gl2_pt_hib_header *ptmon_hib_hdr_buf;
+static u32 ptmon_hib_hash_cnt;
+static u64 ptmon_hib_total_hashed;
+static u64 ptmon_hib_hash_start_ticks;
+
+static struct gl2_pt_hib_range *ptmon_hib_range_va[GL2_PT_HIB_MAX_RANGE_PAGES];
+static u32 ptmon_hib_range_page_cnt;
+static u32 ptmon_hib_range_cnt;
+static struct gl2_pt_hib_pbe *ptmon_hib_pbe_va[GL2_PT_HIB_MAX_PBE_PAGES];
+
+static void ptmon_hib_free_save_bufs(void)
+{
+	u32 i;
+
+	for (i = 0; i < ptmon_hib_snap_count; i++) {
+		if (ptmon_hib_snap_pages[i]) {
+			__free_page(ptmon_hib_snap_pages[i]);
+			ptmon_hib_snap_pages[i] = NULL;
+		}
+	}
+	ptmon_hib_snap_count = 0;
+
+	if (ptmon_hib_begin_req) {
+		free_page((unsigned long)ptmon_hib_begin_req);
+		ptmon_hib_begin_req = NULL;
+	}
+	if (ptmon_hib_hash_batch) {
+		free_page((unsigned long)ptmon_hib_hash_batch);
+		ptmon_hib_hash_batch = NULL;
+	}
+	if (ptmon_hib_hdr_buf) {
+		free_page((unsigned long)ptmon_hib_hdr_buf);
+		ptmon_hib_hdr_buf = NULL;
+	}
+}
+
+static int ptmon_hib_alloc_save_bufs(void)
+{
+	u32 want, i;
+
+	ptmon_hib_free_save_bufs();
+
+	want = ptmon_hib_snap_max_pages ?
+	       (u32)min_t(u64, ptmon_hib_snap_max_pages, GL2_PT_HIB_MAX_SNAP_PAGES) :
+	       GL2_PT_HIB_MAX_SNAP_PAGES;
+	if (!want)
+		return -EINVAL;
+
+	ptmon_hib_begin_req = (struct gl2_pt_hib_begin_req *)get_zeroed_page(GFP_KERNEL);
+	ptmon_hib_hash_batch = (struct gl2_pt_hib_hash_entry *)get_zeroed_page(GFP_KERNEL);
+	ptmon_hib_hdr_buf = (struct gl2_pt_hib_header *)get_zeroed_page(GFP_KERNEL);
+	if (!ptmon_hib_begin_req || !ptmon_hib_hash_batch || !ptmon_hib_hdr_buf) {
+		ptmon_hib_free_save_bufs();
+		return -ENOMEM;
+	}
+
+	for (i = 0; i < want; i++) {
+		ptmon_hib_snap_pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		if (!ptmon_hib_snap_pages[i]) {
+			ptmon_hib_snap_count = i;
+			ptmon_hib_free_save_bufs();
+			return -ENOMEM;
+		}
+	}
+	ptmon_hib_snap_count = want;
+	return 0;
+}
+
+static int ptmon_hib_pm_notify(struct notifier_block *nb, unsigned long action,
+			       void *unused)
+{
+	switch (action) {
+	case PM_HIBERNATION_PREPARE:
+		if (ptmon_hib_alloc_save_bufs()) {
+			pr_err("hibernate: failed to pre-allocate monitor snapshot buffers\n");
+			return notifier_from_errno(-ENOMEM);
+		}
+		return NOTIFY_OK;
+	case PM_POST_HIBERNATION:
+		ptmon_hib_free_save_bufs();
+		return NOTIFY_OK;
+	default:
+		return NOTIFY_DONE;
+	}
+}
+
+static struct notifier_block ptmon_hib_pm_nb = {
+	.notifier_call = ptmon_hib_pm_notify,
+};
+
+static int ptmon_hib_flush_hash_batch(void)
+{
+	struct apple_gl2_ret ret;
+
+	if (!ptmon_hib_hash_cnt)
+		return 0;
+
+	dsb(ishst);
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_HIBERNATE_HASH,
+				   virt_to_phys(ptmon_hib_hash_batch),
+				   ptmon_hib_hash_cnt, 0, 0, 0);
+	ptmon_hib_hash_cnt = 0;
+	if (ret.rc < 0) {
+		pr_err("hibernate: HIBERNATE_HASH failed (%lld)\n", ret.rc);
+		return (int)ret.rc;
+	}
+	ptmon_hib_total_hashed = ret.val;
+	return 0;
+}
+
+static int ptmon_hibernate_snapshot_begin(void)
+{
+	struct mm_struct *mm = current->active_mm;
+	struct apple_gl2_ret ret;
+	u32 i;
+
+	if (!ptmon_hib_snap_count || !ptmon_hib_begin_req ||
+	    !ptmon_hib_hash_batch || !ptmon_hib_hdr_buf) {
+		pr_err("hibernate: pre-allocated snapshot buffers unavailable\n");
+		return -ENOMEM;
+	}
+
+	/*
+	 * Detach CPU 0 to reserved_pg_dir with native 16 KiB TG0 before
+	 * snapshotting monitor state so no user root stays pinned in the
+	 * saved frame table across resume.
+	 */
+	cpu_set_mm_tg0(&init_mm);
+	cpu_set_reserved_ttbr0();
+
+	ptmon_hib_hash_cnt = 0;
+	ptmon_hib_total_hashed = 0;
+	memset(ptmon_hib_begin_req, 0, sizeof(*ptmon_hib_begin_req));
+	ptmon_hib_begin_req->snap_page_count = ptmon_hib_snap_count;
+	for (i = 0; i < ptmon_hib_snap_count; i++)
+		ptmon_hib_begin_req->snap_pages[i] =
+			page_to_phys(ptmon_hib_snap_pages[i]);
+	dsb(ishst);
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_HIBERNATE_BEGIN,
+				   virt_to_phys(ptmon_hib_begin_req),
+				   0, 0, 0, 0);
+
+	if (mm && mm != &init_mm && !system_uses_ttbr0_pan()) {
+		cpu_set_mm_tg0(mm);
+		cpu_switch_mm(mm->pgd, mm);
+	}
+
+	if (ret.rc < 0) {
+		pr_err("hibernate: HIBERNATE_BEGIN failed (%lld)\n", ret.rc);
+		return (int)ret.rc;
+	}
+
+	pr_info("hibernate: HIBERNATE_BEGIN snapshot=%llu bytes (%u pages)\n",
+		ret.val, ptmon_hib_snap_count);
+	ptmon_hib_hash_start_ticks = arch_timer_read_counter();
+	return 0;
+}
+
+static int ptmon_hibernate_snapshot_hash_page(unsigned long orig_pfn,
+					      unsigned long data_pfn)
+{
+	if (!ptmon_hib_hash_batch)
+		return -ENOMEM;
+
+	ptmon_hib_hash_batch[ptmon_hib_hash_cnt].orig_pa = PFN_PHYS(orig_pfn);
+	ptmon_hib_hash_batch[ptmon_hib_hash_cnt].data_pa =
+		data_pfn ? PFN_PHYS(data_pfn) : 0ULL;
+	ptmon_hib_hash_cnt++;
+
+	if (ptmon_hib_hash_cnt == PTMON_HIB_HASH_BATCH_CAP)
+		return ptmon_hib_flush_hash_batch();
+	return 0;
+}
+
+static int ptmon_hibernate_snapshot_hash_end(void)
+{
+	int ret = ptmon_hib_flush_hash_batch();
+
+	if (!ret && ptmon_hib_total_hashed) {
+		u64 dt = arch_timer_read_counter() - ptmon_hib_hash_start_ticks;
+		u64 freq = arch_timer_get_cntfrq();
+		u64 ms = freq ? div64_u64(dt * 1000ULL, freq) : 0;
+		u64 bytes = ptmon_hib_total_hashed << PAGE_SHIFT;
+		u64 mibs = (ms > 0) ? div64_u64((bytes >> 20) * 1000ULL, ms) : 0;
+
+		pr_info("hibernate: HIBERNATE_HASH done: %llu pages (%llu MiB) in %llu ms (%llu MiB/s)\n",
+			ptmon_hib_total_hashed, bytes >> 20, ms, mibs);
+	}
+	return ret;
+}
+
+struct ptmon_hib_finalize_ctx {
+	phys_addr_t hdr_pa;
+	s64 rc;
+};
+
+static void ptmon_hib_finalize_cpu0(void *info)
+{
+	struct ptmon_hib_finalize_ctx *ctx = info;
+	struct apple_gl2_ret ret;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_HIBERNATE_FINALIZE,
+				   ctx->hdr_pa, 0, 0, 0, 0);
+	ctx->rc = ret.rc;
+}
+
+static int ptmon_hibernate_snapshot_finalize(void *hdr_buf, size_t max_len,
+					     u32 *len_out,
+					     phys_addr_t target_ttbr1,
+					     u64 reenter_va,
+					     phys_addr_t reserved_ttbr0,
+					     u64 boot_layout)
+{
+	struct ptmon_hib_finalize_ctx ctx;
+	int smp_ret;
+
+	if (!hdr_buf || !len_out || max_len < sizeof(*ptmon_hib_hdr_buf))
+		return -EOVERFLOW;
+	if (!ptmon_hib_hdr_buf)
+		return -ENOMEM;
+
+	memset(ptmon_hib_hdr_buf, 0, sizeof(*ptmon_hib_hdr_buf));
+	ptmon_hib_hdr_buf->target_ttbr1 = (u64)target_ttbr1;
+	ptmon_hib_hdr_buf->reenter_va = reenter_va;
+	ptmon_hib_hdr_buf->reserved_ttbr0 = (u64)reserved_ttbr0;
+	ptmon_hib_hdr_buf->boot_layout = boot_layout;
+	dsb(ishst);
+
+	ctx.hdr_pa = virt_to_phys(ptmon_hib_hdr_buf);
+	ctx.rc = -EIO;
+	smp_ret = smp_call_function_single(0, ptmon_hib_finalize_cpu0, &ctx, 1);
+	if (smp_ret) {
+		pr_err("hibernate: failed to dispatch HIBERNATE_FINALIZE on CPU 0 (%d)\n",
+		       smp_ret);
+		return smp_ret;
+	}
+	if (ctx.rc < 0) {
+		pr_err("hibernate: HIBERNATE_FINALIZE failed (%lld)\n", ctx.rc);
+		return (int)ctx.rc;
+	}
+
+	memcpy(hdr_buf, ptmon_hib_hdr_buf, sizeof(*ptmon_hib_hdr_buf));
+	*len_out = sizeof(*ptmon_hib_hdr_buf);
+	pr_info("hibernate: HIBERNATE_FINALIZE ok (pages=%llu snap=%llu bytes)\n",
+		ptmon_hib_hdr_buf->page_count, ptmon_hib_hdr_buf->snap_bytes);
+	return 0;
+}
+
+static int ptmon_hibernate_image_ranges_begin(void)
+{
+	ptmon_hib_range_page_cnt = 0;
+	ptmon_hib_range_cnt = 0;
+	return 0;
+}
+
+static int ptmon_hibernate_image_range(unsigned long start_pfn,
+				       unsigned long nr_pages)
+{
+	u32 pg = ptmon_hib_range_cnt >> 10;
+	u32 slot = ptmon_hib_range_cnt & 1023U;
+
+	if (pg >= GL2_PT_HIB_MAX_RANGE_PAGES) {
+		pr_err("hibernate: image range table full (%u runs)\n",
+		       ptmon_hib_range_cnt);
+		return -E2BIG;
+	}
+
+	if (pg >= ptmon_hib_range_page_cnt) {
+		struct gl2_pt_hib_range *p =
+			(struct gl2_pt_hib_range *)get_safe_page(GFP_ATOMIC);
+
+		if (!p)
+			return -ENOMEM;
+		ptmon_hib_range_va[ptmon_hib_range_page_cnt++] = p;
+	}
+
+	ptmon_hib_range_va[pg][slot].start_pa = PFN_PHYS(start_pfn);
+	ptmon_hib_range_va[pg][slot].nr_pages = nr_pages;
+	ptmon_hib_range_cnt++;
+	return 0;
+}
+
+static int ptmon_hibernate_cpu_disable(int sleep_cpu)
+{
+#ifdef CONFIG_HOTPLUG_CPU
+	struct cpumask parked;
+	u64 t0, deadline;
+	int ret;
+
+	if (sleep_cpu != 0) {
+		pr_err("hibernate: mediated restore requires CPU 0 (got CPU %d)\n",
+		       sleep_cpu);
+		return -EOPNOTSUPP;
+	}
+
+	cpumask_copy(&parked, &ptmon_cpus_parked);
+	if (cpumask_empty(&parked))
+		return 0;
+
+	cpumask_clear(&ptmon_cpus_off_entering);
+	/* Order clear before releasing secondaries to set their ack bit. */
+	smp_wmb();
+
+	ret = ptmon_power_off_cpus_locked(&parked);
+	if (ret) {
+		pr_err("hibernate: failed to power off parked CPUs (%d)\n", ret);
+		return ret;
+	}
+
+	/*
+	 * Wait for every released secondary core to signal entry into
+	 * ops->cpu_off() via SEV/WFE, then allow a brief WFI settle window
+	 * before HIBERNATE_RESTORE overwrites RAM.
+	 */
+	t0 = arch_timer_read_counter();
+	deadline = ptmon_us_to_ticks(PTMON_WAIT_US);
+	while (!cpumask_subset(&parked, &ptmon_cpus_off_entering)) {
+		if (arch_timer_read_counter() - t0 >= deadline) {
+			pr_err("hibernate: CPUs %*pbl did not ack power-off (acked %*pbl)\n",
+			       cpumask_pr_args(&parked),
+			       cpumask_pr_args(&ptmon_cpus_off_entering));
+			return -ETIMEDOUT;
+		}
+		ptmon_wait_event();
+	}
+	udelay(200);
+	return 0;
+#else
+	return sleep_cpu == 0 ? 0 : -EOPNOTSUPP;
+#endif
+}
+
+static inline struct gl2_pt_hib_pbe *ptmon_hib_pbe_at(u32 idx)
+{
+	return &ptmon_hib_pbe_va[idx >> 10][idx & 1023U];
+}
+
+static void ptmon_hib_pbe_sift(u32 root, u32 end)
+{
+	struct gl2_pt_hib_pbe tmp = *ptmon_hib_pbe_at(root);
+
+	while (true) {
+		u32 child = (root << 1) + 1U;
+		struct gl2_pt_hib_pbe *cp;
+
+		if (child >= end)
+			break;
+		if (child + 1U < end &&
+		    ptmon_hib_pbe_at(child)->dst_pa <
+		    ptmon_hib_pbe_at(child + 1U)->dst_pa)
+			child++;
+		cp = ptmon_hib_pbe_at(child);
+		if (tmp.dst_pa >= cp->dst_pa)
+			break;
+		*ptmon_hib_pbe_at(root) = *cp;
+		root = child;
+	}
+	*ptmon_hib_pbe_at(root) = tmp;
+}
+
+static void ptmon_hib_sort_pbes(u32 count)
+{
+	u32 i;
+
+	if (count < 2U)
+		return;
+	for (i = count >> 1; i > 0U; i--)
+		ptmon_hib_pbe_sift(i - 1U, count);
+	for (i = count - 1U; i > 0U; i--) {
+		struct gl2_pt_hib_pbe *a = ptmon_hib_pbe_at(0);
+		struct gl2_pt_hib_pbe *b = ptmon_hib_pbe_at(i);
+		struct gl2_pt_hib_pbe t = *a;
+
+		*a = *b;
+		*b = t;
+		ptmon_hib_pbe_sift(0, i);
+	}
+}
+
+static int ptmon_hibernate_restore(const void *hdr_buf, u32 hdr_len,
+				   struct pbe *pblist)
+{
+	u8 *req_page;
+	struct gl2_pt_hib_restore_req *req;
+	u64 *pbe_pa_list, *range_pa_list;
+	struct pbe *pbe;
+	struct apple_gl2_ret ret;
+	u32 pbe_count = 0, pbe_page_count, i;
+
+	if (!hdr_buf || hdr_len != sizeof(struct gl2_pt_hib_header))
+		return -EINVAL;
+	if (!ptmon_hib_range_cnt || !ptmon_hib_range_page_cnt)
+		return -EINVAL;
+
+	for (pbe = pblist; pbe; pbe = pbe->next) {
+		pbe_count++;
+		if (pbe_count > GL2_PT_HIB_MAX_PBE_PAGES * GL2_PT_HIB_PBES_PER_PAGE) {
+			pr_err("hibernate: PBE count exceeds limit (%u)\n", pbe_count);
+			return -E2BIG;
+		}
+	}
+
+	pbe_page_count = DIV_ROUND_UP(pbe_count, GL2_PT_HIB_PBES_PER_PAGE);
+	req_page = (u8 *)get_safe_page(GFP_ATOMIC);
+	if (!req_page)
+		return -ENOMEM;
+
+	req = (struct gl2_pt_hib_restore_req *)req_page;
+	pbe_pa_list = (u64 *)(req_page + 2048U);
+	range_pa_list = (u64 *)(req_page + 8192U);
+
+	for (i = 0; i < pbe_page_count; i++) {
+		ptmon_hib_pbe_va[i] =
+			(struct gl2_pt_hib_pbe *)get_safe_page(GFP_ATOMIC);
+		if (!ptmon_hib_pbe_va[i])
+			return -ENOMEM;
+		pbe_pa_list[i] = virt_to_phys(ptmon_hib_pbe_va[i]);
+	}
+
+	i = 0;
+	for (pbe = pblist; pbe; pbe = pbe->next) {
+		struct gl2_pt_hib_pbe *dst = ptmon_hib_pbe_at(i++);
+
+		dst->dst_pa = virt_to_phys(pbe->orig_address);
+		dst->src_pa = virt_to_phys(pbe->address);
+	}
+	ptmon_hib_sort_pbes(pbe_count);
+
+	for (i = 0; i < ptmon_hib_range_page_cnt; i++)
+		range_pa_list[i] = virt_to_phys(ptmon_hib_range_va[i]);
+
+	memcpy(&req->hdr, hdr_buf, sizeof(req->hdr));
+	req->pbe_pages_pa = pbe_page_count ? virt_to_phys(pbe_pa_list) : 0ULL;
+	req->pbe_page_count = pbe_page_count;
+	req->pbe_count = pbe_count;
+	req->range_pages_pa = virt_to_phys(range_pa_list);
+	req->range_page_count = ptmon_hib_range_page_cnt;
+	req->range_count = ptmon_hib_range_cnt;
+	dsb(ishst);
+
+	pr_info("hibernate: HIBERNATE_RESTORE ranges=%u (%u pg) pbes=%u (%u pg)\n",
+		ptmon_hib_range_cnt, ptmon_hib_range_page_cnt,
+		pbe_count, pbe_page_count);
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_HIBERNATE_RESTORE,
+				   virt_to_phys(req), 0, 0, 0, 0);
+	pr_err("hibernate: HIBERNATE_RESTORE refused (%lld)\n", ret.rc);
+	return ret.rc < 0 ? (int)ret.rc : -EIO;
+}
+
+static void ptmon_hibernate_restored(void)
+{
+#ifdef CONFIG_HOTPLUG_CPU
+	unsigned int i;
+
+	WRITE_ONCE(ptmon_hold_requested, false);
+	WRITE_ONCE(ptmon_stop_requested, false);
+	WRITE_ONCE(ptmon_stop_released, false);
+	cpumask_clear(&ptmon_cpus_early);
+	cpumask_clear(&ptmon_cpus_off_entering);
+	cpumask_or(&ptmon_cpus_off, &ptmon_cpus_off, &ptmon_cpus_parked);
+	cpumask_clear(&ptmon_cpus_parked);
+	cpumask_clear(&ptmon_cpus_held);
+	cpumask_clear(&ptmon_cpus_unpark);
+	for (i = 0; i < GL2_PT_MAX_CPUS; i++)
+		WRITE_ONCE(ptmon_cluster_phase[i], PTMON_IDLE);
+#endif
+	ptmon_record_cpu_vmsa(read_sysreg(ttbr0_el1), read_sysreg(tcr_el1));
+}
+
+static int __init apple_gl2_ptmon_hib_init(void)
+{
+	if (!apple_gl2_ptmon_active() ||
+	    !arm64_vmsa_has_cap(ARM64_VMSA_CAP_MEDIATED_HIBERNATE))
+		return 0;
+
+	return register_pm_notifier(&ptmon_hib_pm_nb);
+}
+late_initcall(apple_gl2_ptmon_hib_init);
+#endif /* CONFIG_HIBERNATION */
 
 static int ptmon_cpu_ops_init(unsigned int cpu)
 {
@@ -3024,10 +3596,42 @@ static int __init apple_gl2_ptmon_early_init(void)
 		if (!(ptmon_tcr_set_only_mask & TCR_HD))
 			apple_gl2_vmsa_ops.caps |= ARM64_VMSA_CAP_NO_HW_DBM;
 	}
+	if (ptmon_abi_version >= GL2_PT_ABI_V1_18) {
+		ptmon_get_cap(GL2_PT_CAP_HW_ROOT_FLAGS, &ptmon_hw_root_flags);
+		ptmon_get_cap(GL2_PT_CAP_HIB_SNAP_MAX_PAGES,
+			      &ptmon_hib_snap_max_pages);
+	}
+	if (IS_ENABLED(CONFIG_HIBERNATION) &&
+	    ptmon_mode == GL2_PT_MODE_FULL &&
+	    (ptmon_features & GL2_PT_FEAT_HIBERNATE)) {
+		apple_gl2_vmsa_ops.caps |= ARM64_VMSA_CAP_MEDIATED_HIBERNATE;
+#ifdef CONFIG_HIBERNATION
+		apple_gl2_vmsa_ops.hibernate_snapshot_begin =
+			ptmon_hibernate_snapshot_begin;
+		apple_gl2_vmsa_ops.hibernate_snapshot_hash_page =
+			ptmon_hibernate_snapshot_hash_page;
+		apple_gl2_vmsa_ops.hibernate_snapshot_hash_end =
+			ptmon_hibernate_snapshot_hash_end;
+		apple_gl2_vmsa_ops.hibernate_snapshot_finalize =
+			ptmon_hibernate_snapshot_finalize;
+		apple_gl2_vmsa_ops.hibernate_image_ranges_begin =
+			ptmon_hibernate_image_ranges_begin;
+		apple_gl2_vmsa_ops.hibernate_image_range =
+			ptmon_hibernate_image_range;
+		apple_gl2_vmsa_ops.hibernate_cpu_disable =
+			ptmon_hibernate_cpu_disable;
+		apple_gl2_vmsa_ops.hibernate_restore =
+			ptmon_hibernate_restore;
+		apple_gl2_vmsa_ops.hibernate_restored =
+			ptmon_hibernate_restored;
+#endif
+	}
 	apple_gl2_vmsa_ops.reserved_asid = (u16)ptmon_mon_asid;
 	ptmon_trace.reached = APPLE_GL2_PTMON_STAGE_CAPS;
-	pr_info("step GET_CAPS: rc=0 mode=%u mon_asid=%#llx max_cpus=%llu\n",
-		ptmon_mode, ptmon_mon_asid, ptmon_max_cpus);
+	pr_info("step GET_CAPS: rc=0 mode=%u mon_asid=%#llx max_cpus=%llu hw_root=%#llx hib=%d\n",
+		ptmon_mode, ptmon_mon_asid, ptmon_max_cpus,
+		ptmon_hw_root_flags,
+		!!(apple_gl2_vmsa_ops.caps & ARM64_VMSA_CAP_MEDIATED_HIBERNATE));
 
 	if ((ptmon_features & GL2_PT_FEAT_DIAG) &&
 	    !ptmon_get_cap(GL2_PT_CAP_DIAG_RO_OFF, &diag_off) &&
