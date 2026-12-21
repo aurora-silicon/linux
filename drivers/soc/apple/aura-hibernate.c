@@ -79,7 +79,7 @@ static unsigned int aura_nosave_count;
 static bool aura_hibernate_blocked(void)
 {
 	return of_machine_is_compatible("apple,arm-platform") &&
-		(!aura_layout_fixed || aura_sep_handoff);
+		(!aura_layout_fixed || (aura_sep_handoff && !aura_boot_dt));
 }
 
 static int aura_hibernate_pm_notify(struct notifier_block *nb, unsigned long action,
@@ -726,16 +726,13 @@ static int __init aura_hibernate_init(void)
 		return 0;
 
 	/*
-	 * A restored image cannot adopt the new boot's live SEP session.
-	 * Rebinding from the saved tree would register a second time. Keep
-	 * both image creation and restore closed even with a fixed layout.
+	 * A restored image must read the resuming boot's live SEP session from
+	 * aura's fixed device tree slot instead of the saved tree. Refuse
+	 * hibernation if a live SEP handoff is present without that slot.
 	 */
 	child = of_find_node_by_path("/chosen/aurora,sep-handoff");
 	aura_sep_handoff = !!child;
 	of_node_put(child);
-	hibernation_set_platform_check(aura_hibernate_blocked, aura_sep_handoff ?
-			"the boot loader has already registered the SEP session" :
-			"coprocessor firmware state is not restored from an image");
 	arm64_hibernate_set_platform(&aura_hibernate_platform);
 
 	/* Only a boot loader that keeps the layout fixed publishes it. */
@@ -743,7 +740,7 @@ static int __init aura_hibernate_init(void)
 	if (!chosen ||
 	    of_property_read_u64_array(chosen, "aura,hibernate-layout", layout, 2)) {
 		of_node_put(chosen);
-		return 0;
+		goto out_register;
 	}
 	/*
 	 * The device tree slot. Trusted where this kernel's tree is, or, when a later stage (U-Boot
@@ -802,7 +799,7 @@ static int __init aura_hibernate_init(void)
 
 	if (aura_nosave_count > AURA_NOSAVE_MAX) {
 		aura_nosave_count = 0;
-		return 0;
+		goto out_register;
 	}
 	aura_layout[0] = layout[0];
 	aura_layout[1] = layout[1];
@@ -812,6 +809,11 @@ static int __init aura_hibernate_init(void)
 	pr_info("fixed boot layout [%#llx, %#llx), %u reserved ranges kept out of the image%s\n",
 		layout[0], layout[1], count,
 		aura_boot_dt ? ", device tree at a fixed address" : "");
+out_register:
+	hibernation_set_platform_check(aura_hibernate_blocked,
+			(aura_layout_fixed && aura_sep_handoff && !aura_boot_dt) ?
+			"SEP handoff requires a fixed boot device tree slot" :
+			"coprocessor firmware state is not restored from an image");
 	return 0;
 }
 late_initcall(aura_hibernate_init);
