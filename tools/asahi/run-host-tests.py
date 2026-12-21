@@ -650,6 +650,7 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-alpha-floor', 'drop-contrast-check', 'drop-size-floor',
                                    'drop-bounds-check', 'drop-sprite-ctm-check'), out()),
     'aop-bootargs-tests.py': [([], PASS)],
+    'aop-voicetrigger-tests.py': [([], PASS)],
     # 24dc422773c9 registers another child device for each repeated service announcement.
     'aop-service-tests.py': [([], PASS),
                              (['--old-ref', '24dc422773c9beb9e99ee9e1ab713e9d6abb1e7b'], PASS)]
