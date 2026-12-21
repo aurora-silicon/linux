@@ -1668,7 +1668,15 @@ err_fh:
 	return ret;
 }
 
-static int ave_release(struct file *file)
+/*
+ * Both video nodes (encoder and MCTF) close through here: release the m2m
+ * context under vdev_lock (work handlers take hw_lock and must not take
+ * vdev_lock, since v4l2_m2m_ctx_release() waits on running jobs and stops
+ * streaming under vdev_lock), then drain any residual run_work tail after
+ * v4l2_m2m_job_finish() or any poll_work left active when queues were not
+ * streaming.
+ */
+int ave_release(struct file *file)
 {
 	struct ave_ctx *ctx = ave_file_to_ctx(file);
 	struct ave_dev *ave = ctx->ave;
@@ -1959,6 +1967,188 @@ static struct kunit_suite ave_v4l2_teardown_test_suite = {
 };
 
 kunit_test_suite(ave_v4l2_teardown_test_suite);
+
+/*
+ * ave_release() is the release callback of both the encoder and the MCTF
+ * node. Run it on contexts opened the way ave_open() opens them.
+ */
+struct ave_release_test {
+	struct ave_dev ave;
+	struct video_device vdev;
+	struct v4l2_prio_state prio;
+	struct workqueue_struct *wq;
+	struct completion started;
+	bool work_ran;
+};
+
+static void ave_release_test_cleanup(void *data)
+{
+	struct ave_release_test *t = data;
+
+	destroy_workqueue(t->wq);
+	v4l2_m2m_release(t->ave.m2m_dev);
+}
+
+static int ave_release_test_init(struct kunit *test)
+{
+	struct ave_release_test *t;
+
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	if (!t)
+		return -ENOMEM;
+	test->priv = t;
+	t->ave.layout = &ave_layout_9003_78_0;
+	mutex_init(&t->ave.vdev_lock);
+	mutex_init(&t->ave.hw_lock);
+	v4l2_prio_init(&t->prio);
+	t->vdev.prio = &t->prio;
+	INIT_LIST_HEAD(&t->vdev.fh_list);
+	spin_lock_init(&t->vdev.fh_lock);
+	init_completion(&t->started);
+	t->wq = alloc_ordered_workqueue("ave-kunit-release", 0);
+	if (!t->wq)
+		return -ENOMEM;
+	t->ave.m2m_dev = v4l2_m2m_init(&ave_m2m_ops);
+	if (IS_ERR(t->ave.m2m_dev)) {
+		destroy_workqueue(t->wq);
+		return PTR_ERR(t->ave.m2m_dev);
+	}
+	return kunit_add_action_or_reset(test, ave_release_test_cleanup, t);
+}
+
+/* Residual run_work tail taking hw_lock (never vdev_lock). */
+static void ave_release_test_work(struct work_struct *work)
+{
+	struct ave_ctx *ctx = container_of(work, struct ave_ctx, run_work);
+	struct ave_release_test *t = container_of(ctx->ave, struct ave_release_test, ave);
+
+	complete(&t->started);
+	msleep(20);
+	mutex_lock(&t->ave.hw_lock);
+	t->work_ran = true;
+	mutex_unlock(&t->ave.hw_lock);
+}
+
+static struct ave_ctx *ave_release_test_open(struct kunit *test, struct file *file)
+{
+	struct ave_release_test *t = test->priv;
+	struct ave_ctx *ctx;
+
+	ctx = kzalloc_obj(*ctx);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->ave = &t->ave;
+	spin_lock_init(&ctx->queue_lock);
+	INIT_WORK(&ctx->run_work, ave_release_test_work);
+	INIT_DELAYED_WORK(&ctx->poll_work, ave_poll_work);
+	ave_reset_fmts(ctx);
+	v4l2_fh_init(&ctx->fh, &t->vdev);
+	KUNIT_ASSERT_EQ(test, ave_init_ctrls(ctx), 0);
+	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(t->ave.m2m_dev, ctx, ave_queue_init);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ctx->fh.m2m_ctx));
+	v4l2_fh_add(&ctx->fh, file);
+	return ctx;
+}
+
+static unsigned int ave_release_test_open_count(struct ave_release_test *t)
+{
+	return atomic_read(&t->prio.prios[V4L2_PRIORITY_DEFAULT]);
+}
+
+static void ave_release_test_reqbufs(struct kunit *test, struct file *file,
+				     struct ave_ctx *ctx, enum v4l2_buf_type type)
+{
+	struct ave_release_test *t = test->priv;
+	struct v4l2_requestbuffers req = {
+		.type = type,
+		.memory = V4L2_MEMORY_DMABUF,
+		.count = 2,
+	};
+	int ret;
+
+	scoped_guard(mutex, &t->ave.vdev_lock)
+		ret = v4l2_m2m_ioctl_reqbufs(file, &ctx->fh, &req);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+}
+
+static void ave_release_closes_idle_and_allocated_test(struct kunit *test)
+{
+	struct ave_release_test *t = test->priv;
+	struct file file = {};
+	struct ave_ctx *ctx;
+
+	/* Closed before any buffer exists. */
+	ave_release_test_open(test, &file);
+	KUNIT_EXPECT_EQ(test, ave_release_test_open_count(t), 1U);
+	KUNIT_EXPECT_EQ(test, ave_release(&file), 0);
+	KUNIT_EXPECT_NULL(test, file.private_data);
+	KUNIT_EXPECT_TRUE(test, list_empty(&t->vdev.fh_list));
+	KUNIT_EXPECT_EQ(test, ave_release_test_open_count(t), 0U);
+
+	/* Closed with buffers allocated on both queues. */
+	ctx = ave_release_test_open(test, &file);
+	ave_release_test_reqbufs(test, &file, ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+	ave_release_test_reqbufs(test, &file, ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+	KUNIT_EXPECT_EQ(test, ave_release(&file), 0);
+	KUNIT_EXPECT_NULL(test, file.private_data);
+	KUNIT_EXPECT_TRUE(test, list_empty(&t->vdev.fh_list));
+	KUNIT_EXPECT_EQ(test, ave_release_test_open_count(t), 0U);
+}
+
+static void ave_release_closes_one_of_two_test(struct kunit *test)
+{
+	struct ave_release_test *t = test->priv;
+	struct file first = {}, second = {};
+	struct ave_ctx *ctx;
+
+	ave_release_test_open(test, &first);
+	ctx = ave_release_test_open(test, &second);
+	KUNIT_EXPECT_EQ(test, ave_release_test_open_count(t), 2U);
+
+	KUNIT_EXPECT_EQ(test, ave_release(&first), 0);
+	KUNIT_EXPECT_EQ(test, ave_release_test_open_count(t), 1U);
+	KUNIT_EXPECT_PTR_EQ(test, t->vdev.fh_list.next, &ctx->fh.list);
+	KUNIT_EXPECT_PTR_EQ(test, second.private_data, &ctx->fh);
+
+	KUNIT_EXPECT_EQ(test, ave_release(&second), 0);
+	KUNIT_EXPECT_EQ(test, ave_release_test_open_count(t), 0U);
+	KUNIT_EXPECT_TRUE(test, list_empty(&t->vdev.fh_list));
+}
+
+static void ave_release_waits_for_late_work_outside_lock_test(struct kunit *test)
+{
+	struct ave_release_test *t = test->priv;
+	struct file file = {};
+	struct ave_ctx *ctx;
+
+	/*
+	 * Residual run_work (which takes hw_lock, never vdev_lock) is still
+	 * finishing when the file closes. Release must drop vdev_lock before
+	 * draining run_work and must not free the context before it finishes.
+	 */
+	ctx = ave_release_test_open(test, &file);
+	queue_work(t->wq, &ctx->run_work);
+	KUNIT_ASSERT_GT(test, wait_for_completion_timeout(&t->started, HZ), 0UL);
+	KUNIT_EXPECT_EQ(test, ave_release(&file), 0);
+	KUNIT_EXPECT_TRUE(test, t->work_ran);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&t->ave.vdev_lock));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&t->ave.hw_lock));
+	KUNIT_EXPECT_EQ(test, ave_release_test_open_count(t), 0U);
+}
+
+static struct kunit_case ave_release_test_cases[] = {
+	KUNIT_CASE(ave_release_closes_idle_and_allocated_test),
+	KUNIT_CASE(ave_release_closes_one_of_two_test),
+	KUNIT_CASE(ave_release_waits_for_late_work_outside_lock_test),
+	{}
+};
+
+static struct kunit_suite ave_release_test_suite = {
+	.name = "apple-ave-release",
+	.init = ave_release_test_init,
+	.test_cases = ave_release_test_cases,
+};
+
+kunit_test_suite(ave_release_test_suite);
 
 struct ave_fmt_test {
 	struct ave_dev ave;

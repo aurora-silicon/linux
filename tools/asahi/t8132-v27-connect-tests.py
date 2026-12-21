@@ -489,6 +489,7 @@ static inline int dcp_fabric_pmp_assert(struct apple_dcp *d, const char *why) { 
 static inline void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
 static inline void dcp_fabric_pmp_stop(struct apple_dcp *d, const char *why) { (void)d; (void)why; }
 static inline void dcp_fabric_pmp_start(struct apple_dcp *d) { (void)d; }
+static inline void dcp_boot_scanout_clear_unplugged(struct apple_dcp *d) { (void)d; }
 
 /* The DPTX calls, in order, and the firmware behind them. */
 static char rpcs[64][24];

@@ -118,6 +118,8 @@ struct iomfb_atomic_input {
 	u64 iova[SWAP_SURFACES];
 	/* The primary plane is in the commit, on the CRTC and visible with a framebuffer */
 	bool primary_shown;
+	/* Only the primary plane is attached to the CRTC (no overlays or cursor) */
+	bool primary_only;
 	/* Of the new CRTC state, and the mode the output scans out (dcp_crtc_phys_mode()) */
 	struct drm_display_mode mode;
 	struct drm_display_mode phys_mode;
@@ -983,12 +985,15 @@ struct apple_dcp {
 	 * domain at the display subsystem's addresses. fb_mirrors holds the
 	 * mapped length of every mirrored GEM object, indexed by the object's
 	 * address, until the object is freed; fb_mirror_lock protects it and
-	 * fb_dom.
+	 * fb_dom. fb_mirror_rcu allows dcp_fb_mirror() to check cached entries
+	 * under RCU while enabled; dcp_fb_unmirror_all() clears it before
+	 * synchronize_rcu() and keeps fb_dom set until fb_mirrors is destroyed.
 	 */
 	struct platform_device *fbdma;
 	struct iommu_domain *fb_dom;
 	struct xarray fb_mirrors;
 	struct mutex fb_mirror_lock;
+	bool fb_mirror_rcu;
 	/* which of the nine cumulative A031 notify-client states to send next */
 	unsigned int a031_step;
 	struct apple_rtkit *rtk;
@@ -1735,6 +1740,12 @@ struct apple_dcp {
 	bool surfaces_cleared;
 	bool boot_surface_pending;
 	bool boot_scanout_reserved;
+	/*
+	 * Boot scanout retirement state (DCP_BOOT_SCANOUT_* bitmask): tracks
+	 * adopted DPTX release, firmware connection state, and startup
+	 * unplugged detection without needing lock initialization.
+	 */
+	atomic_t boot_scanout_state;
 
 	/* enable CRC calculation */
 	bool crc_enabled;
@@ -2304,6 +2315,16 @@ static inline bool dcp_fail_stop(const struct apple_dcp *dcp)
 	       iomfb_is_m4(dcp);
 }
 
+#define DCP_BOOT_SCANOUT_ADOPTED_UNRELEASED	BIT(0)
+#define DCP_BOOT_SCANOUT_FW_HPD_SEEN		BIT(1)
+#define DCP_BOOT_SCANOUT_FW_CONNECTED		BIT(2)
+#define DCP_BOOT_SCANOUT_UNPLUGGED		BIT(3)
+
+bool dcp_retire_boot_scanout(struct apple_dcp *dcp);
+void dcp_boot_scanout_startup(struct apple_dcp *dcp, bool main_display,
+			      bool has_modes);
+void dcp_boot_scanout_fw_hotplug(struct apple_dcp *dcp, bool connected);
+
 bool dcp_firmware_metadata_enabled(struct apple_dcp *dcp);
 void dcp_firmware_metadata_connection(struct apple_dcp *dcp, u64 generation, bool connected);
 void dcp_firmware_metadata_hotplug(struct apple_dcp *dcp, bool connected);
@@ -2347,6 +2368,9 @@ bool iomfb_present_has_surface_h17p(const struct dcp_swap_submit_req_h17p *reque
 bool iomfb_apply_backlight_h17p(struct apple_dcp *dcp,
 				const struct dcp_swap_submit_req_h17p *request,
 				struct dcp_present_h17p *wire);
+bool iomfb_apply_backlight_v27(struct apple_dcp *dcp,
+			       const struct dcp_swap_submit_req_h17p *request,
+			       u8 *brightness_update, u64 *brightness_nits);
 void iomfb_apply_opaque_x_h17p(struct apple_dcp *dcp, dcp_callback_t callback,
 			       void *cookie);
 void iomfb_opaque_x_reset_h17p(struct apple_dcp *dcp);
@@ -2442,6 +2466,8 @@ int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp);
 bool apple_dcp_cursor_plane(struct device *dev, struct apple_dcp *dcp,
 			    const unsigned long *iomfb_surfaces,
 			    unsigned long top_surf);
+void iomfb_queue_timeout(struct work_struct *work);
+void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret);
 #endif
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)

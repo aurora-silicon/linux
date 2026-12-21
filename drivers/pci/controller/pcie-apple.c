@@ -10575,6 +10575,16 @@ static void apple_pcie_hib_retain_failed(struct apple_pcie *pcie,
 {
 	bool requeue_d0 = false;
 
+	/*
+	 * Log before publishing @saved onto hib_l1ss_pending; once hib_l1ss_lock
+	 * is released, a concurrent removal notifier or teardown can free @saved.
+	 */
+	if (!(ret == -EAGAIN &&
+	      (READ_ONCE(saved->parent->current_state) == PCI_D3cold ||
+	       READ_ONCE(saved->child->current_state) == PCI_D3cold)))
+		pci_warn(saved->child,
+			 "failed to restore PCIe L1SS after sleep: %d\n", ret);
+
 	mutex_lock(&pcie->hib_l1ss_lock);
 	if (!READ_ONCE(pcie->hib_l1ss_closing)) {
 		saved->timing_pending = true;
@@ -10594,11 +10604,6 @@ static void apple_pcie_hib_retain_failed(struct apple_pcie *pcie,
 	mutex_unlock(&pcie->hib_l1ss_lock);
 	if (requeue_d0)
 		queue_work(system_freezable_wq, &pcie->hib_l1ss_work);
-	if (!(ret == -EAGAIN &&
-	      (READ_ONCE(saved->parent->current_state) == PCI_D3cold ||
-	       READ_ONCE(saved->child->current_state) == PCI_D3cold)))
-		pci_warn(saved->child,
-			 "failed to restore PCIe L1SS after sleep: %d\n", ret);
 }
 
 static void apple_pcie_hib_restore_l1ss_locked(struct apple_pcie *pcie,
@@ -11740,6 +11745,7 @@ static void apple_pcie_hib_links_no_l1_2(struct apple_pcie *pcie)
 	if (any && bridge->bus)
 		pci_walk_bus(bridge->bus, apple_pcie_hib_no_l1_2, pcie);
 	/* .complete restores CTL1 from these pre-suspend snapshots. */
+	mutex_lock(&pcie->hib_l1ss_lock);
 	list_for_each_entry(saved, &pcie->hib_l1ss, entry) {
 		if (!pci_is_root_bus(saved->parent->bus))
 			continue;
@@ -11749,6 +11755,7 @@ static void apple_pcie_hib_links_no_l1_2(struct apple_pcie *pcie)
 		saved->pl_ctl1 &= ~PCI_L1SS_CTL1_L1_2_MASK;
 		saved->cl_ctl1 &= ~PCI_L1SS_CTL1_L1_2_MASK;
 	}
+	mutex_unlock(&pcie->hib_l1ss_lock);
 	list_for_each_entry(port, &pcie->ports, entry) {
 		if (port->hib_retrained)
 			port->l1_2_off = true;

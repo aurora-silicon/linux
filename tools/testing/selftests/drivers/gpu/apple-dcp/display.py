@@ -280,6 +280,15 @@ static bool dcp_present_was_retired_h17p(void *s, u32 id) { (void)s; (void)id; a
 static bool iomfb_present_complete_h17p(struct apple_dcp *d, u32 id, bool shown) { (void)d; (void)id; (void)shown; abort(); }
 static bool iomfb_present_brightness_only_h17p(struct apple_dcp *d) { (void)d; abort(); }
 static void apple_mcc_boot_scanout_retired(void *np) { (void)np; abort(); }
+static bool dcp_retire_boot_scanout(struct apple_dcp *d)
+{
+    if (!d->boot_surface_pending)
+        return false;
+    d->boot_surface_pending = false;
+    if (d->boot_scanout_reserved)
+        apple_mcc_boot_scanout_retired(d->dev->of_node);
+    return true;
+}
 static void iomfb_queue_crc_h17p(struct apple_dcp *d, u32 id) { (void)d; (void)id; abort(); }
 static bool dcp_is_ext26(struct apple_dcp *dcp) { return dcp->ext26; }
 static bool iomfb_ext26_control_complete(struct apple_dcp *dcp, u32 id, bool a) { (void)dcp; (void)id; (void)a; return false; }
