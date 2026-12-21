@@ -168,12 +168,10 @@ impl<T: DriverObject> Object<T> {
         vmap: Some(bindings::drm_gem_shmem_object_vmap),
         vunmap: Some(bindings::drm_gem_shmem_object_vunmap),
         mmap: Some(bindings::drm_gem_shmem_object_mmap),
-        status: None,
-        rss: None,
         #[allow(unused_unsafe, reason = "Safe since Rust 1.82.0")]
         // SAFETY: `drm_gem_shmem_vm_ops` is a valid, static const on the C side.
         vm_ops: unsafe { &raw const bindings::drm_gem_shmem_vm_ops },
-        evict: None,
+        ..pin_init::zeroed()
     };
 
     /// `drm_gem_object_funcs` vtable for objects over driver-supplied pages.
@@ -198,6 +196,7 @@ impl<T: DriverObject> Object<T> {
         rss: None,
         vm_ops: ptr::null(),
         evict: None,
+        ..pin_init::zeroed()
     };
 
     /// Return a raw pointer to the embedded drm_gem_shmem_object.
@@ -1090,9 +1089,9 @@ impl ExternalDma {
             )
         })?;
         let dir = if writable {
-            bindings::dma_data_direction_DMA_BIDIRECTIONAL
+            bindings::dma_data_direction::DMA_BIDIRECTIONAL
         } else {
-            bindings::dma_data_direction_DMA_TO_DEVICE
+            bindings::dma_data_direction::DMA_TO_DEVICE
         };
         // SAFETY: The table was built above; `dev` is bound.
         let mapped = to_result(unsafe {
@@ -1979,7 +1978,7 @@ mod tests {
                 GFP_KERNEL.as_raw(),
             )
         })?;
-        let dir = bindings::dma_data_direction_DMA_TO_DEVICE;
+        let dir = bindings::dma_data_direction::DMA_TO_DEVICE;
         // SAFETY: The table was built above; `dev` is bound.
         let mapped =
             to_result(unsafe { bindings::dma_map_sgtable(dev.as_raw(), sgt.get(), dir, 0) });

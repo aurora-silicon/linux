@@ -6351,6 +6351,7 @@ impl Registry {
                  self.compute.iter().flatten().count(),
                  u8::from(self.compute_qid_fits()))?;
         writeln!(f, "scheduler_teardown pending={}", self.teardown.len())?;
+        self.teardown.write_entries(f, now)?;
         for queue in self.compute.iter().flatten().filter_map(|entry| entry.queue.as_deref()) {
             queue.write_capacity(f)?;
         }

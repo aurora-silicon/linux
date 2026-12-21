@@ -390,6 +390,16 @@ static inline u64 dcp_m4_nits_binary64(u32 nits)
 #define DCP_M4_EXT_MAX_HEIGHT	2880U
 
 /*
+ * Whether the host can scan out an external output of this size: no larger
+ * than its surfaces and windows hold (above). Modes over it are not offered.
+ */
+static inline bool dcp_m4_ext_size_ok(u32 width, u32 height)
+{
+	return width && height && width <= DCP_M4_EXT_MAX_WIDTH &&
+	       height <= DCP_M4_EXT_MAX_HEIGHT;
+}
+
+/*
  * External outputs: any qualified size up to 5120x2880, same surface layout.
  * The frame must already be described at its wire DVA in an owned mapping.
  */
@@ -554,6 +564,19 @@ static inline void dcp_m4_swap_set_intent(void *output, u32 intent, u32 surface_
 
 	put_unaligned_le32(intent, data + dcp_m4_abi->swap_intent);
 	put_unaligned_le32(surface_id, data + 0x9c);
+}
+
+/*
+ * Set the backlight level of an encoded external swap, in the field the panel's
+ * swaps carry theirs. Not through the encoder, which bounds it by the panel's
+ * range.
+ */
+static inline void dcp_m4_swap_set_nits(void *output, u32 nits)
+{
+	u8 *data = output;
+
+	data[0x354] = 1;
+	put_unaligned_le64(dcp_m4_nits_binary64(nits), data + dcp_m4_abi->swap_nits);
 }
 
 /*

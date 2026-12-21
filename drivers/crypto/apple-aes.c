@@ -18,6 +18,7 @@
 #include <crypto/internal/engine.h>
 #include <crypto/internal/skcipher.h>
 #include <linux/bitfield.h>
+#include <linux/build_bug.h>
 #include <linux/completion.h>
 #include <linux/debugfs.h>
 #include <linux/dma-mapping.h>
@@ -33,6 +34,7 @@
 #include <linux/property.h>
 #include <linux/scatterlist.h>
 #include <linux/seq_file.h>
+#include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/unaligned.h>
 
@@ -103,6 +105,13 @@
 #define AES_PRIORITY		150
 #define AES_AUTOSUSPEND_MS	50
 
+#define APPLE_SIO_AES_NUM_ALGS	3
+
+struct apple_sio_aes_alg {
+	struct skcipher_engine_alg eng;
+	bool *destroyed;
+};
+
 struct apple_sio_aes_data {
 	u32 revision;
 	/* DMA address width the upper address word can carry. */
@@ -114,6 +123,7 @@ struct apple_sio_aes {
 	void __iomem *base;
 	int irq;
 	struct crypto_engine *engine;
+	struct apple_sio_aes_alg *algs[APPLE_SIO_AES_NUM_ALGS];
 	struct completion done;
 	u32 irq_status;
 	bool running;
@@ -514,7 +524,7 @@ static int apple_sio_aes_init_tfm(struct crypto_skcipher *tfm)
 		.op.do_one_request = apple_sio_aes_do_one,		\
 	}
 
-static struct skcipher_engine_alg apple_sio_aes_algs[] = {
+static const struct skcipher_engine_alg apple_sio_aes_algs[] = {
 	APPLE_SIO_AES_ALG("ecb(aes)", "ecb-aes-apple-sio", AES_BLOCK_SIZE, 0,
 			  apple_sio_aes_ecb_encrypt, apple_sio_aes_ecb_decrypt),
 	APPLE_SIO_AES_ALG("cbc(aes)", "cbc-aes-apple-sio", AES_BLOCK_SIZE,
@@ -523,6 +533,75 @@ static struct skcipher_engine_alg apple_sio_aes_algs[] = {
 	APPLE_SIO_AES_ALG("ctr(aes)", "ctr-aes-apple-sio", 1, AES_BLOCK_SIZE,
 			  apple_sio_aes_ctr_crypt, apple_sio_aes_ctr_crypt),
 };
+
+static_assert(ARRAY_SIZE(apple_sio_aes_algs) == APPLE_SIO_AES_NUM_ALGS);
+
+static void apple_sio_aes_alg_destroy(struct crypto_alg *alg)
+{
+	struct skcipher_alg *sk = container_of(alg, struct skcipher_alg, base);
+	struct skcipher_engine_alg *eng =
+		container_of(sk, struct skcipher_engine_alg, base);
+	struct apple_sio_aes_alg *inst =
+		container_of(eng, struct apple_sio_aes_alg, eng);
+
+	if (inst->destroyed)
+		*inst->destroyed = true;
+	kfree(inst);
+}
+
+static void apple_sio_aes_unregister_algs(struct apple_sio_aes *aes)
+{
+	int i;
+
+	for (i = ARRAY_SIZE(aes->algs) - 1; i >= 0; i--) {
+		if (!aes->algs[i])
+			continue;
+		crypto_engine_unregister_skcipher(&aes->algs[i]->eng);
+		aes->algs[i] = NULL;
+	}
+}
+
+static int apple_sio_aes_register_algs(struct apple_sio_aes *aes)
+{
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(apple_sio_aes_algs); i++) {
+		struct apple_sio_aes_alg *inst;
+		bool destroyed = false;
+
+		inst = kzalloc_obj(*inst);
+		if (!inst) {
+			ret = -ENOMEM;
+			goto err_unregister;
+		}
+
+		inst->eng = apple_sio_aes_algs[i];
+		inst->eng.base.base.cra_destroy = apple_sio_aes_alg_destroy;
+		inst->destroyed = &destroyed;
+
+		ret = crypto_engine_register_skcipher(&inst->eng);
+		if (ret) {
+			/*
+			 * crypto_register_alg() calls crypto_alg_put() (and
+			 * thus cra_destroy) on failures after crypto_check_alg(),
+			 * but returns early on validation errors before that.
+			 */
+			if (!destroyed)
+				kfree(inst);
+			goto err_unregister;
+		}
+
+		inst->destroyed = NULL;
+		aes->algs[i] = inst;
+	}
+
+	return 0;
+
+err_unregister:
+	apple_sio_aes_unregister_algs(aes);
+	return ret;
+}
 
 static int apple_sio_aes_stats_show(struct seq_file *s, void *unused)
 {
@@ -645,8 +724,7 @@ static int apple_sio_aes_probe(struct platform_device *pdev)
 	spin_lock_irqsave(&apple_sio_aes_dev_lock, flags);
 	apple_sio_aes_dev = aes;
 	spin_unlock_irqrestore(&apple_sio_aes_dev_lock, flags);
-	ret = crypto_engine_register_skciphers(apple_sio_aes_algs,
-					       ARRAY_SIZE(apple_sio_aes_algs));
+	ret = apple_sio_aes_register_algs(aes);
 	if (ret) {
 		spin_lock_irqsave(&apple_sio_aes_dev_lock, flags);
 		apple_sio_aes_dev = NULL;
@@ -661,6 +739,7 @@ static int apple_sio_aes_probe(struct platform_device *pdev)
 	aes->debugfs = debugfs_create_dir(dev_name(dev), NULL);
 	debugfs_create_file("stats", 0400, aes->debugfs, aes, &apple_sio_aes_stats_fops);
 
+	device_enable_async_suspend(dev);
 	dev_info(dev, "AES engine rev %u ready (readiness %#010x, %u-bit DMA, ECB/CBC/CTR, priority %d)\n",
 		 aes->data->revision, aes->readiness, aes->data->dma_bits,
 		 AES_PRIORITY);
@@ -678,8 +757,7 @@ static void apple_sio_aes_remove(struct platform_device *pdev)
 
 	debugfs_remove_recursive(aes->debugfs);
 	mutex_lock(&apple_sio_aes_lock);
-	crypto_engine_unregister_skciphers(apple_sio_aes_algs,
-					   ARRAY_SIZE(apple_sio_aes_algs));
+	apple_sio_aes_unregister_algs(aes);
 	spin_lock_irqsave(&apple_sio_aes_dev_lock, flags);
 	apple_sio_aes_dev = NULL;
 	spin_unlock_irqrestore(&apple_sio_aes_dev_lock, flags);

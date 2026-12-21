@@ -1,0 +1,68 @@
+What:		/dev/capture-privacy
+Date:		December 2026
+Contact:	linux-kernel@vger.kernel.org
+Description:
+		Character device (miscdevice, default mode 0644) providing the
+		capture privacy indicator v3 theming and custom sprite upload
+		UAPI (include/uapi/linux/capture_privacy.h).
+
+		The kernel remains the sole owner of the indicator swap surface
+		(never exposed as a DRM plane) and enforces all visibility and
+		placement invariants regardless of caller privilege:
+
+		- Read ioctls (CAPTURE_PRIVACY_IOC_GET_CAPS,
+		  CAPTURE_PRIVACY_IOC_GET_THEME) are permitted on any open fd.
+		- Mutating ioctls (CAPTURE_PRIVACY_IOC_SET_THEME,
+		  CAPTURE_PRIVACY_IOC_SET_SPRITE,
+		  CAPTURE_PRIVACY_IOC_RESET_THEME) require an fd opened with
+		  write access (FMODE_WRITE) and remain usable at all
+		  capture_privacy.mode values (including mode 2 locked) because
+		  every accepted update is strictly validated and applied in
+		  place without removing or lowering the indicator.
+
+		Supported ioctls (magic 0xBB):
+
+		CAPTURE_PRIVACY_IOC_GET_CAPS
+			Returns kernel-enforced limits (dot size bounds, sprite
+			dimension/pixel caps, minimum alpha, minimum opaque
+			pixel count and coverage, luminance/chroma bounds) plus
+			the active display's native scanout width, height, and
+			pixel density scale when bound.
+
+		CAPTURE_PRIVACY_IOC_GET_THEME
+			Returns the currently active theme parameters and
+			populated sprite slot bitmask.
+
+		CAPTURE_PRIVACY_IOC_SET_THEME
+			Atomically validates and applies style override,
+			placement (default or arbitrary active-scanout native
+			pixel coordinates), dot size (6..32 pt), and per-source
+			RGB colours (camera, main mic, low-power mic). Rejects
+			out-of-bounds, cutout-overlapping, corner-clipped,
+			undersized, or low-contrast/dark/white/grey colours
+			with -EINVAL/-ERANGE while leaving the previous valid
+			configuration active.
+
+		CAPTURE_PRIVACY_IOC_SET_SPRITE
+			Uploads a straight-alpha ARGB8888 sprite (12..256 x
+			12..128, <= 16384 pixels) for slot camera (0), mic (1),
+			mic_raw (2), or both (3), or clears a slot when
+			width=height=stride=format=pixels=0. Rejects sprites
+			failing alpha (>= 204), visible bounding box (>= 12 px
+			and display scale floor), opaque pixel count (>= 64),
+			coverage (>= 20% of tight visible bounds), contrast
+			(two-tone high internal contrast or >= 50% vivid
+			mid-luminance chromatic pixels), active scanout/cutout/
+			rounded-corner clearance, or active CRTC CTM/gamma LUT
+			survival checks.
+
+		CAPTURE_PRIVACY_IOC_RESET_THEME
+			Clears all custom parameters and uploaded sprites,
+			reverting immediately to the built-in default indicator.
+
+		Fail-safe fallback: if a later modeset, resolution change,
+		notch crop, or CRTC colour transform makes an active custom
+		theme or sprite violate any visibility or geometry invariant,
+		the display provider falls back automatically to the built-in
+		default indicator (and revokes capture if even the built-in
+		indicator cannot survive the CRTC colour stages).

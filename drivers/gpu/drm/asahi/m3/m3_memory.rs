@@ -4,7 +4,7 @@ use kernel::prelude::*;
 use crate::{driver, gem, mmu, pgtable::prot};
 
 enum Backing {
-    Coherent(kernel::dma::Coherent<[u8]>),
+    Coherent(kernel::dma::Coherent<'static, [u8]>),
     Paged(gem::ObjectRef),
 }
 
@@ -65,8 +65,11 @@ impl Buffer {
         // page allocator. The graphs outgrow that area, so a CMA miss is the
         // normal case here and is not reported; only a failed fallback is.
         // SAFETY: M3 runtime owns the bound platform device for the entire
-        // diagnostic; all mappings retire before normal DMA allocation Drop.
-        let object=kernel::dma::Coherent::zeroed_slice_with_attrs(unsafe {dev.as_ref().as_ref().as_bound()},allocated,GFP_KERNEL,
+        // diagnostic; all mappings retire before normal DMA allocation Drop, and every
+        // allocation is dropped before the device unbinds, so `'static` never outlives it.
+        let bound: &'static kernel::device::Device<kernel::device::Bound> =
+            unsafe {&*core::ptr::from_ref(dev.as_ref().as_ref().as_bound())};
+        let object=kernel::dma::Coherent::zeroed_slice_with_attrs(bound,allocated,GFP_KERNEL,
             kernel::dma::attrs::DMA_ATTR_NO_WARN).inspect_err(|_| dev_err!(dev.as_ref(),"M3: cannot allocate {} KiB of GPU memory\n",allocated/1024))?;
         let pa:usize=object.dma_address().try_into()?;
         let mapping=if let Some(a)=address {fw.map_io_m3(a&!0x3fff,pa,allocated,protection)?}

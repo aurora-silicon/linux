@@ -2298,7 +2298,7 @@ static irqreturn_t apr_irq(int irq, void *data)
 		cancel_delayed_work(&apr->watchdog);
 	spin_unlock(&apr->hw_lock);
 	if (hung)
-		mod_delayed_work(system_wq, &apr->watchdog, 0);
+		mod_delayed_work(system_percpu_wq, &apr->watchdog, 0);
 	apr_retire(apr, done, n);
 	if (held)
 		v4l2_m2m_job_finish(apr->m2m_dev, held->fh.m2m_ctx);
@@ -3571,11 +3571,42 @@ static int apr_init_ctrls(struct apr_ctx *ctx)
 	return 0;
 }
 
+static int apr_alloc_dma(struct apr_dev *apr)
+{
+	dma_addr_t ring_dma, stats_dma;
+	void *ring, *stats;
+
+	lockdep_assert_held(&apr->vdev_lock);
+	if (apr->ring)
+		return 0;
+
+	ring = dma_alloc_coherent(apr->dev, apr->variant->ring_bytes, &ring_dma,
+				  GFP_KERNEL);
+	if (!ring)
+		return -ENOMEM;
+
+	stats = dma_alloc_coherent(apr->dev, apr->stats_size, &stats_dma, GFP_KERNEL);
+	if (!stats) {
+		dma_free_coherent(apr->dev, apr->variant->ring_bytes, ring, ring_dma);
+		return -ENOMEM;
+	}
+
+	apr->ring = ring;
+	apr->ring_dma = ring_dma;
+	apr->stats = stats;
+	apr->stats_dma = stats_dma;
+	return 0;
+}
+
 static int apr_open(struct file *file)
 {
 	struct apr_dev *apr = video_drvdata(file);
 	struct apr_ctx *ctx;
 	int ret;
+
+	guard(mutex)(&apr->vdev_lock);
+	if (!video_is_registered(video_devdata(file)))
+		return -ENODEV;
 
 	ctx = kzalloc_obj(*ctx);
 	if (!ctx)
@@ -3593,9 +3624,14 @@ static int apr_open(struct file *file)
 		ret = PTR_ERR(ctx->fh.m2m_ctx);
 		goto err_ctrls;
 	}
+	ret = apr_alloc_dma(apr);
+	if (ret)
+		goto err_m2m;
 	v4l2_fh_add(&ctx->fh, file);
 	return 0;
 
+err_m2m:
+	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
 err_ctrls:
 	v4l2_ctrl_handler_free(&ctx->hdl);
 err_fh:
@@ -3773,11 +3809,11 @@ VISIBLE_IF_KUNIT void apr_unbind(struct apr_dev *apr)
 {
 	video_unregister_device(&apr->dec_vdev);
 	video_unregister_device(&apr->enc_vdev);
-	/* Ioctls check registration under the lock, so this fences them. */
+	/* Open and ioctls check registration under the lock, so this fences them. */
 	mutex_lock(&apr->vdev_lock);
 	mutex_unlock(&apr->vdev_lock);
 	v4l2_m2m_suspend(apr->m2m_dev);
-	mod_delayed_work(system_wq, &apr->watchdog, 0);
+	mod_delayed_work(system_percpu_wq, &apr->watchdog, 0);
 	wait_event(apr->idle_wq, !atomic_read(&apr->outstanding));
 	/* A hung ring with no job left still gets its reset. */
 	flush_delayed_work(&apr->watchdog);
@@ -3943,15 +3979,7 @@ static int apr_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, apr_dma_cleanup, apr);
 	if (ret)
 		return ret;
-	apr->ring = dma_alloc_coherent(dev, apr->variant->ring_bytes,
-				       &apr->ring_dma, GFP_KERNEL);
-	if (!apr->ring)
-		return -ENOMEM;
 	apr->stats_size = APR_STATS_BYTES;
-	apr->stats = dma_alloc_coherent(dev, apr->stats_size, &apr->stats_dma,
-					GFP_KERNEL);
-	if (!apr->stats)
-		return -ENOMEM;
 
 	for (i = 0; i < apr->variant->num_irqs; i++) {
 		apr->irq[i] = platform_get_irq_optional(pdev, i);
@@ -4036,6 +4064,8 @@ static int apr_probe(struct platform_device *pdev)
 	ret = video_register_device(vdev, VFL_TYPE_VIDEO, APPLE_M2M_VIDEO_NR);
 	if (ret)
 		apr_unbind(apr);
+	else
+		device_enable_async_suspend(&pdev->dev);
 	return ret;
 }
 
@@ -4123,7 +4153,7 @@ void apr_kunit_set_watchdog_state(struct apr_dev *apr, bool ring_ready,
 	apr->job_first = 0;
 	spin_unlock_irqrestore(&apr->hw_lock, flags);
 	if (arm_watchdog)
-		mod_delayed_work(system_wq, &apr->watchdog,
+		mod_delayed_work(system_percpu_wq, &apr->watchdog,
 				 msecs_to_jiffies(60000));
 }
 EXPORT_SYMBOL_IF_KUNIT(apr_kunit_set_watchdog_state);
