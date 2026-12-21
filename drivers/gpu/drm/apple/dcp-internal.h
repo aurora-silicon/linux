@@ -160,6 +160,7 @@ void dcp_swap_watchdog_complete(struct apple_dcp *dcp);
 bool dcp_swap_lost(struct apple_dcp *dcp, u32 swap_id);
 void dcp_retry_placeholder_edid(struct apple_dcp *dcp,
 				const struct drm_edid *drm_edid);
+void dcp_retry_missing_edid(struct apple_dcp *dcp);
 bool dcp_typec_relink(struct apple_dcp *dcp);
 bool dcp_typec_sink_relink(struct apple_dcp *dcp);
 void dcp_typec_fw_hotplug(struct apple_dcp *dcp, bool connected);
@@ -1328,6 +1329,8 @@ struct apple_dcp {
 	unsigned int tunnel_power_cycles;
 	/* One HPD pulse after a placeholder EDID, per Type-C connection. */
 	bool placeholder_retried;
+	/* Bounded HPD pulses after copy_edid exhausts -ENODATA retries, per physical connection. */
+	u8 missing_edid_retries;
 	u64 typec_generation;	/* hpd_mutex: identifies the current connection */
 	/* hpd_mutex: Type-C display sessions released; see dcp_poweroff() */
 	u64 typec_unplugs;
@@ -2869,12 +2872,12 @@ static inline u32 dcp_scaling_mode_mask(int connector_type)
 
 /*
  * Template-driven IOMFB backends submit arbitrary hardware-scaled src/dst
- * rectangles on the swap path. Strict 1:1 backends (M4, ext26, v14_7, v26_6,
- * iBoot) stay unscaled.
+ * rectangles on the swap path. The H17P external method profile, M4, ext26,
+ * v14_7, v26_6 and iBoot require 1:1 scanout.
  */
 static inline bool dcp_scaling_supported(const struct apple_dcp *dcp)
 {
-	if (!dcp || dcp_is_ext26(dcp))
+	if (!dcp || dcp_is_ext26(dcp) || dcp_is_external_h17p(dcp))
 		return false;
 	switch (dcp->fw_compat) {
 	case DCP_FIRMWARE_V_12_3:

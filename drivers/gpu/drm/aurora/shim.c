@@ -65,6 +65,9 @@
 
 #ifdef CONFIG_ARM64
 #include <asm/arch_timer.h>
+#include <asm/cache.h>
+#include <asm/cpufeature.h>
+#include <asm/cputype.h>
 #endif
 
 #include <linux/soc/apple/pmp.h>
@@ -279,6 +282,7 @@ void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr);
 void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx);
 void aurora_shim_clpc_set_power_mw(struct aurora_clpc_ctx *ctx, u32 power_mw);
 u32 aurora_shim_clpc_power_cap(struct aurora_clpc_ctx *ctx);
+u32 aurora_shim_clpc_profile(const struct aurora_clpc_ctx *ctx);
 int aurora_shim_zone_temp(const char *name, int *temp);
 int aurora_shim_zone_passive(const char *name, int *temp);
 int aurora_shim_fans_request(struct device *dev, unsigned int permille,
@@ -356,11 +360,30 @@ void aurora_shim_gem_set_ro_mmap(struct drm_gem_object *obj)
 }
 
 #ifdef CONFIG_ARM64
+static size_t aurora_dcache_stride_cached;
+
+static inline size_t aurora_dcache_line_size(void)
+{
+	size_t stride = READ_ONCE(aurora_dcache_stride_cached);
+
+	if (unlikely(!stride)) {
+		u64 ctr = read_sanitised_ftr_reg(SYS_CTR_EL0);
+
+		stride = 4UL << SYS_FIELD_GET(CTR_EL0, DminLine, ctr);
+		WRITE_ONCE(aurora_dcache_stride_cached, stride);
+	}
+	return stride;
+}
+
 static void aurora_shim_flush_inval_range_nodsb(const void *addr, size_t len)
 {
-	uintptr_t p = (uintptr_t)addr & ~63UL, end = (uintptr_t)addr + len;
+	size_t stride = aurora_dcache_line_size();
+	uintptr_t p = (uintptr_t)addr & ~(stride - 1);
+	uintptr_t end = (uintptr_t)addr + len;
 
-	for (; p < end; p += 64)
+	if (!len)
+		return;
+	for (; p < end; p += stride)
 		asm volatile("dc civac, %0" : : "r"(p) : "memory");
 }
 #else
@@ -1377,6 +1400,7 @@ struct aurora_hrtimer_ctx {
 	u64 (*fn)(void *);
 	void *ctx;
 	u64 rearm_ns;
+	bool in_cb;
 	bool disabled;
 };
 
@@ -1391,6 +1415,8 @@ static enum hrtimer_restart aurora_hrtimer_trampoline(struct hrtimer *t)
 	spin_lock_irqsave(&item->lock, flags);
 	disabled = item->disabled;
 	item->rearm_ns = 0;
+	if (!disabled)
+		item->in_cb = true;
 	spin_unlock_irqrestore(&item->lock, flags);
 	if (disabled)
 		return HRTIMER_NORESTART;
@@ -1398,6 +1424,7 @@ static enum hrtimer_restart aurora_hrtimer_trampoline(struct hrtimer *t)
 	next_ns = item->fn(item->ctx);
 
 	spin_lock_irqsave(&item->lock, flags);
+	item->in_cb = false;
 	if (item->disabled) {
 		item->rearm_ns = 0;
 		spin_unlock_irqrestore(&item->lock, flags);
@@ -1411,7 +1438,20 @@ static enum hrtimer_restart aurora_hrtimer_trampoline(struct hrtimer *t)
 		spin_unlock_irqrestore(&item->lock, flags);
 		return HRTIMER_NORESTART;
 	}
-	hrtimer_forward_now(t, ns_to_ktime(next_ns));
+	{
+		ktime_t rel = ns_to_ktime(next_ns);
+
+		/* A concurrent aurora_shim_hrtimer_arm() before trampoline entry
+		 * locked item->lock may have already queued this timer.
+		 */
+		if (hrtimer_is_queued(t)) {
+			if (ktime_compare(hrtimer_expires_remaining(t), rel) > 0)
+				hrtimer_start(t, rel, HRTIMER_MODE_REL_HARD);
+			spin_unlock_irqrestore(&item->lock, flags);
+			return HRTIMER_NORESTART;
+		}
+		hrtimer_forward_now(t, rel);
+	}
 	spin_unlock_irqrestore(&item->lock, flags);
 	return HRTIMER_RESTART;
 }
@@ -1443,17 +1483,46 @@ bool aurora_shim_hrtimer_arm(void *timer_ctx, u64 delay_ns)
 		return false;
 	spin_lock_irqsave(&item->lock, flags);
 	if (!item->disabled) {
+		ktime_t rel = ns_to_ktime(delay_ns);
+
 		if (!hrtimer_active(&item->timer)) {
 			item->rearm_ns = 0;
-			hrtimer_start(&item->timer, ns_to_ktime(delay_ns),
-				      HRTIMER_MODE_REL_HARD);
-		} else {
-			/* Timer is queued or callback is running: latch rearm_ns so a
-			 * concurrent callback returning NORESTART re-arms instead of
-			 * dropping the request.
+			hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL_HARD);
+		} else if (hrtimer_is_queued(&item->timer)) {
+			if (ktime_compare(hrtimer_expires_remaining(&item->timer), rel) > 0) {
+				if (hrtimer_try_to_cancel(&item->timer) >= 0) {
+					item->rearm_ns = 0;
+					hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL_HARD);
+				} else if (item->in_cb) {
+					/* Callback started racing with cancel: latch rearm_ns. */
+					item->rearm_ns = item->rearm_ns ?
+						min(item->rearm_ns, delay_ns) : delay_ns;
+				} else {
+					/* Callback is entering or exiting outside item->lock:
+					 * start directly so a NORESTART return cannot drop us.
+					 */
+					item->rearm_ns = 0;
+					hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL_HARD);
+				}
+			}
+			/* Else: already queued to fire within <= rel, strictly after the
+			 * caller's state publication; leave it untouched without latching
+			 * an unnecessary extra rearm_ns.
+			 */
+		} else if (item->in_cb) {
+			/* Callback is currently running and may have already snapshotted
+			 * before the caller published new work: latch rearm_ns so returning
+			 * NORESTART re-arms instead of dropping the request.
 			 */
 			item->rearm_ns = item->rearm_ns ?
 				min(item->rearm_ns, delay_ns) : delay_ns;
+		} else {
+			/* Timer is active but outside item->in_cb (either entering before
+			 * locking or returning NORESTART/RESTART after unlocking):
+			 * rearm_ns may already have been consumed, so start directly.
+			 */
+			item->rearm_ns = 0;
+			hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL_HARD);
 		}
 		armed = true;
 	}
@@ -1533,9 +1602,13 @@ void aurora_shim_gem_vunmap(struct drm_gem_object *obj, void *cookie)
 #ifdef CONFIG_ARM64
 void aurora_shim_clean_range_nodsb(const void *addr, size_t len)
 {
-	uintptr_t p = (uintptr_t)addr & ~63UL, end = (uintptr_t)addr + len;
+	size_t stride = aurora_dcache_line_size();
+	uintptr_t p = (uintptr_t)addr & ~(stride - 1);
+	uintptr_t end = (uintptr_t)addr + len;
 
-	for (; p < end; p += 64)
+	if (!len)
+		return;
+	for (; p < end; p += stride)
 		asm volatile("dc cvac, %0" : : "r"(p) : "memory");
 }
 
@@ -4156,6 +4229,27 @@ u32 aurora_shim_clpc_power_cap(struct aurora_clpc_ctx *ctx)
 	if (!ctx || !ctx->gpu || atomic_read(&ctx->dying))
 		return 0;
 	return apple_clpc_gpu_power_cap(ctx->gpu);
+}
+
+#define AURORA_CLPC_PROFILE_BALANCED	0U
+#define AURORA_CLPC_PROFILE_LOW_POWER	1U
+#define AURORA_CLPC_PROFILE_PERFORMANCE	2U
+
+u32 aurora_shim_clpc_profile(const struct aurora_clpc_ctx *ctx)
+{
+	enum platform_profile_option prof;
+
+	if (!ctx || !ctx->gpu || atomic_read(&ctx->dying))
+		return AURORA_CLPC_PROFILE_BALANCED;
+	prof = apple_clpc_gpu_profile(ctx->gpu);
+	switch (prof) {
+	case PLATFORM_PROFILE_LOW_POWER:
+		return AURORA_CLPC_PROFILE_LOW_POWER;
+	case PLATFORM_PROFILE_PERFORMANCE:
+		return AURORA_CLPC_PROFILE_PERFORMANCE;
+	default:
+		return AURORA_CLPC_PROFILE_BALANCED;
+	}
 }
 
 static struct device *aurora_macsmc_hwmon_lock(void)

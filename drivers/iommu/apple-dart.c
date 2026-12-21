@@ -997,7 +997,7 @@ static const struct iommu_ops apple_dart_iommu_ops;
 static bool apple_dart_fault_pending(struct apple_dart *dart);
 static bool apple_dart_is_locked(struct apple_dart *dart);
 
-/* The machine's first compatible string, for log lines that name the board. */
+/* The first root compatible identifies the board, before any SoC fallbacks. */
 static const char *apple_dart_board(void)
 {
 	struct device_node *root = of_find_node_by_path("/");

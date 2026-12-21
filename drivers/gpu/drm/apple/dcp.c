@@ -1172,7 +1172,7 @@ static int dcp_desktop_shmem_setup(struct apple_dcp *dcp,
 
 VISIBLE_IF_KUNIT void disconnected_hpd_event(struct apple_connector *con);
 
-bool dcp_is_external_h17p(struct apple_dcp *dcp)
+bool dcp_is_external_h17p(const struct apple_dcp *dcp)
 {
 	return dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL;
 }
@@ -4756,6 +4756,7 @@ static int dcp_external_disconnect(struct apple_dcp *dcp, bool physical)
 		scoped_guard(mutex, &dcp->hpd_mutex) {
 			WRITE_ONCE(dcp->typec_cable_connected, false);
 			dcp->typec_generation++;
+			dcp->missing_edid_retries = 0;
 			dcp_firmware_metadata_connection(dcp, dcp->typec_generation, false);
 			dcp_announce_end(&dcp->announce);
 		}
@@ -4874,6 +4875,8 @@ static bool dcp_edid_is_placeholder(const struct drm_edid *drm_edid)
 	return false;
 }
 
+#define DCP_MISSING_EDID_HPD_RETRIES	2
+
 void dcp_retry_placeholder_edid(struct apple_dcp *dcp,
 				const struct drm_edid *drm_edid)
 {
@@ -4886,6 +4889,26 @@ void dcp_retry_placeholder_edid(struct apple_dcp *dcp,
 
 	dcp->placeholder_retried = true;
 	dcp->placeholder_generation = dcp->typec_generation;
+	schedule_delayed_work(&dcp->placeholder_edid_wq, msecs_to_jiffies(300));
+}
+
+void dcp_retry_missing_edid(struct apple_dcp *dcp)
+{
+	guard(mutex)(&dcp->hpd_mutex);
+	if (!dcp_is_typec_output(dcp) || !dcp->typec_cable_connected ||
+	    !dcp->dptxport[0].connected ||
+	    !dptx_service_available(&dcp->dptxport[0]))
+		return;
+	if (dcp->missing_edid_retries >= DCP_MISSING_EDID_HPD_RETRIES)
+		return;
+	if (READ_ONCE(dcp->typec_hpd_held) ||
+	    work_busy(&dcp->placeholder_edid_wq.work))
+		return;
+
+	dcp->missing_edid_retries++;
+	dcp->placeholder_generation = dcp->typec_generation;
+	dev_info(dcp->dev, "missing EDID: pulsing HPD (%u/%u)\n",
+		 dcp->missing_edid_retries, DCP_MISSING_EDID_HPD_RETRIES);
 	schedule_delayed_work(&dcp->placeholder_edid_wq, msecs_to_jiffies(300));
 }
 
@@ -4907,14 +4930,13 @@ static void dcp_placeholder_edid_work(struct work_struct *work)
 
 	/*
 	 * Some adapters answer the first connection with a 1024x768
-	 * placeholder and publish the panel EDID only after HPD drops
-	 * and returns. One pulse; a second placeholder is left alone.
+	 * placeholder, and some Type-C sinks fail initial AUX EDID reads
+	 * (-ENODATA) until HPD drops and returns so DCP re-probes the link.
 	 */
 	WRITE_ONCE(dcp->typec_hpd_held, true);
 	ret = dptxport_set_hpd(service, false);
 	if (ret) {
-		dev_info(dcp->dev, "placeholder EDID: HPD drop failed: %d\n",
-			 ret);
+		dev_info(dcp->dev, "EDID retry: HPD drop failed: %d\n", ret);
 		goto out_unlock;
 	}
 	mutex_unlock(&dcp->hpd_mutex);
@@ -4923,13 +4945,17 @@ static void dcp_placeholder_edid_work(struct work_struct *work)
 
 	mutex_lock(&dcp->hpd_mutex);
 	if (!dcp->typec_cable_connected || !dcp->dptxport[0].connected ||
-	    generation != dcp->typec_generation)
+	    !dptx_service_available(&dcp->dptxport[0]) || generation != dcp->typec_generation)
 		goto out_unlock;
+	service = dcp->dptxport[0].service;
 
 	ret = dptxport_set_hpd(service, true);
-	if (ret)
-		dev_info(dcp->dev, "placeholder EDID: HPD assert failed: %d\n",
-			 ret);
+	if (ret) {
+		dev_info(dcp->dev, "EDID retry: HPD assert failed: %d\n", ret);
+	} else {
+		scoped_guard(mutex, &dcp->dcpavserv.lock)
+			dcpavserv_edid_retry_reset(dcp);
+	}
 out_unlock:
 	WRITE_ONCE(dcp->typec_hpd_held, false);
 	mutex_unlock(&dcp->hpd_mutex);
@@ -5647,6 +5673,7 @@ static int __dcp_dptx_connect_oob(struct apple_dcp *dcp, u32 port, const u64 *dr
 			WRITE_ONCE(dcp->typec_cable_connected, true);
 			if (new_cable) {
 				dcp->typec_generation++;
+				dcp->missing_edid_retries = 0;
 				dcp_firmware_metadata_connection(dcp, dcp->typec_generation, true);
 				dcp_announce_end(&dcp->announce);
 			}
@@ -5793,6 +5820,8 @@ static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplug
 		scoped_guard(mutex, &dcp->hpd_mutex) {
 			WRITE_ONCE(dcp->typec_cable_connected, false);
 			dcp->typec_generation++;
+			if (unplugged)
+				dcp->missing_edid_retries = 0;
 			dcp_firmware_metadata_connection(dcp, dcp->typec_generation, false);
 			/* Presents begun before this are the going display's. */
 			WRITE_ONCE(dcp->typec_unplugs, dcp->typec_unplugs + 1);
@@ -9241,8 +9270,10 @@ VISIBLE_IF_KUNIT void dcp_disable_typec_work(struct apple_dcp *dcp, bool release
 {
 	scoped_guard(mutex, &dcp->hpd_mutex) {
 		dcp->typec_work_enabled = false;
-		if (release_cable)
+		if (release_cable) {
 			WRITE_ONCE(dcp->typec_cable_connected, false);
+			dcp->missing_edid_retries = 0;
+		}
 		dcp->typec_generation++;
 		/*
 		 * Sink-metadata processors (desktop 26.x / T6050 27.x) only

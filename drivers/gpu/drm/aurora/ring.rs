@@ -129,8 +129,9 @@ pub(crate) struct RenderLimits {
     /// Render packets take `DRM_AURORA_SUB_RAY_QUERY` (`DRM_AURORA_FEAT_RENDER_RAY_QUERY`).
     pub(crate) render_ray: bool,
     /// HAL400 compute packets take `DRM_AURORA_SUB_G18_COMPUTE_RESOURCES` sized for this
-    /// live shader-core count; 0 on non-HAL400 chips.
+    /// live shader-core count and SMA directory lane span; 0 on non-HAL400 chips.
     pub(crate) g18_compute_uscs: u32,
+    pub(crate) g18_compute_dir_lanes: u32,
 }
 
 impl RenderLimits {
@@ -153,10 +154,15 @@ impl RenderLimits {
                     0
                 };
                 let as_build = if spec.gpu_gen >= 15 { AS_BUILD } else { 0 };
+                let visible = if spec.compute_visible_completion() {
+                    uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
+                } else {
+                    0
+                };
                 let scratch = if spec.is_tier3() { VERTEX_SCRATCH } else { 0 };
                 (
                     BASE_RENDER_FLAGS | mesh | clustering | scratch,
-                    as_build | NO_QUERY_ACCESS,
+                    as_build | NO_QUERY_ACCESS | visible,
                 )
             }
             crate::chip::CmdAbi::SksmHal300 | crate::chip::CmdAbi::SksmHal400 => {
@@ -187,6 +193,11 @@ impl RenderLimits {
             } else {
                 0
             },
+            g18_compute_dir_lanes: if spec.is_hal400() {
+                spec.m5.map_or(0, |b| b.gpu_cores)
+            } else {
+                0
+            },
         }
     }
 
@@ -203,10 +214,12 @@ impl RenderLimits {
         spec: &crate::chip::ChipSpec,
         pairs: usize,
         uscs: u32,
+        dir_lanes: u32,
     ) -> Self {
         let mut limits = Self::for_queue(spec, pairs);
         if spec.is_hal400() {
             limits.g18_compute_uscs = uscs;
+            limits.g18_compute_dir_lanes = dir_lanes;
         }
         limits
     }
@@ -266,13 +279,23 @@ impl RenderLimits {
         Ok(())
     }
 
-    /// A compute stream is a non-empty, 4-byte aligned range, as stock checks it.
+    /// A compute stream is a 4-byte aligned range, as stock checks it.
+    ///
+    /// Classic G15/G16 and SKSM encoders pass `end - 4` to firmware and require `end > base`.
+    /// Tier 3 (`scratch_va.is_some()`) passes `cdm_ctrl_stream_end` directly without subtracting
+    /// 4 (matching `drm/asahi/queue/compute.rs`), so a 0-dispatch AGX1/AGX2 stream whose
+    /// `CDM_STREAM_TERMINATE` sits at `base` validly has `end == base`.
     fn check_compute(&self, c: &uapi::drm_aurora_pkt_compute) -> Result {
         let (base, end) = (c.cdm_ctrl_stream_base, c.cdm_ctrl_stream_end);
+        let empty_bad = if self.scratch_va.is_some() {
+            end < base
+        } else {
+            end <= base
+        };
         if base == 0
             || base & 3 != 0
             || end & 3 != 0
-            || end <= base
+            || empty_bad
             || (self.classic && end - base > 1 << 31)
         {
             return Err(EINVAL);
@@ -298,6 +321,7 @@ impl RenderLimits {
         ray: rt::Tier::None,
         render_ray: false,
         g18_compute_uscs: 0,
+        g18_compute_dir_lanes: 0,
     };
 }
 
@@ -833,8 +857,11 @@ pub(crate) fn decode_packet_into(
                 }
                 let raw: uapi::drm_aurora_g18_compute_resources =
                     read_pod(pkt, pay_off).ok_or(EINVAL)?;
-                out.compute_plan =
-                    crate::hal400::plan_compute_uapi(&raw, limits.g18_compute_uscs)?;
+                out.compute_plan = crate::hal400::plan_compute_uapi(
+                    &raw,
+                    limits.g18_compute_uscs,
+                    limits.g18_compute_dir_lanes,
+                )?;
                 out.has_resources = true;
             }
             uapi::drm_aurora_sub_type_DRM_AURORA_SUB_G18_RENDER_RESOURCES => {

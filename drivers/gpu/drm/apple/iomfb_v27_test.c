@@ -1793,6 +1793,26 @@ static void v27_opaque_x_primary_formats_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fmts[0], (u32)DRM_FORMAT_XRGB8888);
 }
 
+/*
+ * linux#7089: a cursor shown over an 8-bit XRGB/XBGR primary makes the
+ * firmware blend the primary's X byte (= R on AGX) as alpha. Refused unless
+ * the verified opaque-X property makes X opaque; formats with real alpha
+ * and 10-bit XRGB keep the cursor.
+ */
+static void v27_cursor_over_x_primary_test(struct kunit *test)
+{
+	KUNIT_EXPECT_FALSE(test, apple_cursor_primary_format_ok(DRM_FORMAT_XRGB8888, false));
+	KUNIT_EXPECT_FALSE(test, apple_cursor_primary_format_ok(DRM_FORMAT_XBGR8888, false));
+	KUNIT_EXPECT_TRUE(test, apple_cursor_primary_format_ok(DRM_FORMAT_XRGB8888, true));
+	KUNIT_EXPECT_TRUE(test, apple_cursor_primary_format_ok(DRM_FORMAT_XBGR8888, true));
+	KUNIT_EXPECT_TRUE(test, apple_cursor_primary_format_ok(DRM_FORMAT_ARGB8888, false));
+	KUNIT_EXPECT_TRUE(test, apple_cursor_primary_format_ok(DRM_FORMAT_ABGR8888, false));
+	KUNIT_EXPECT_TRUE(test, apple_cursor_primary_format_ok(DRM_FORMAT_XRGB2101010, false));
+	KUNIT_EXPECT_TRUE(test, apple_cursor_primary_format_ok(DRM_FORMAT_ARGB2101010, false));
+	KUNIT_EXPECT_TRUE(test, apple_cursor_primary_format_ok(DRM_FORMAT_ABGR16161616F, false));
+	KUNIT_EXPECT_TRUE(test, apple_cursor_primary_format_ok(DRM_FORMAT_NV12, false));
+}
+
 /* D003 bandwidth replies: a scratch slot at 0x40 in a 0x100-byte window */
 #define V27_BW_SCRATCH 0x2a0040ULL
 #define V27_BW_OFFSET 0x40
@@ -2876,6 +2896,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_opaque_x_id_gate_test),
 	KUNIT_CASE(v27_opaque_x_refusal_not_fatal_test),
 	KUNIT_CASE(v27_opaque_x_primary_formats_test),
+	KUNIT_CASE(v27_cursor_over_x_primary_test),
 	KUNIT_CASE(v27_opaque_x_verified_test),
 	KUNIT_CASE(v27_opaque_x_queue_path_test),
 	KUNIT_CASE(v27_opaque_x_queue_send_failure_test),

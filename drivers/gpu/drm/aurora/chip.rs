@@ -1432,8 +1432,10 @@ static J873_POLICY_WORDS: &[(usize, u32)] = &[
 ];
 
 /// J873 G18G Common26 Region-C overrides: idle policy 0 (managed via DevCtl), ADT tunables,
-/// and detailed TA/CL progress sampler (0x232 at +0x9ac).
-static J873_REGION_C_WORDS: [(usize, u32); 8] = [
+/// detailed TA/CL progress sampler (0x232 at +0x9ac), and raised compute progress limit
+/// (1000 at +0x9a4, ~3.0 s vs default 250 / ~758 ms) so legitimate long compute dispatches
+/// complete while real hangs still trip the host 2 s watchdog and firmware mode-2 recovery.
+static J873_REGION_C_WORDS: [(usize, u32); 9] = [
     (0x0030, 0),
     (0x0088, 0x8f16),
     (0x008c, 1300),
@@ -1441,6 +1443,7 @@ static J873_REGION_C_WORDS: [(usize, u32); 8] = [
     (0x009c, 1300),
     (0x07c8, 1500),
     (0x07e4, 0x3f4c_cccd),
+    (0x09a4, 1000),
     (0x09ac, 0x0232),
 ];
 
@@ -1853,20 +1856,20 @@ impl ChipSpec {
     }
 
     /// Whether renders participate in cross-queue firmware waits (both exporting fragment
-    /// sources and adopting cross-queue waits in TA KickEntry; M5 boards only,
-    /// g17/runtime/backend.rs:187-203).
+    /// sources and adopting cross-queue waits in TA KickEntry; M5 boards and chips with
+    /// `CHIP_F_RENDER_CROSS_WAITS`, g17/runtime/backend.rs:187-203).
     pub(crate) fn firmware_render_cross_waits(&self) -> bool {
         self.m5.is_some_and(|board| board.firmware_cross_waits)
             || self.has_flag(CHIP_F_RENDER_CROSS_WAITS)
     }
 
     /// Whether a compute kick waits in firmware for other queues' kicks of its VM (`FwWaits`):
-    /// G17P HAL200 (compute-to-compute, without M5's visible-completion requirement) and the
-    /// M5 boards that do so in stock (`M5Board::firmware_cross_waits`;
+    /// Classic 27.2 (G15/G16), G17P HAL200 (compute-to-compute, without M5's visible-completion
+    /// requirement), and the M5 boards that do so in stock (`M5Board::firmware_cross_waits`;
     /// g17/runtime/backend.rs:181-186).
     pub(crate) fn firmware_cross_waits(&self) -> bool {
         if self.is_classic_or_tier3() {
-            return false;
+            return self.is_classic();
         }
         self.m5.is_none_or(|board| board.firmware_cross_waits)
     }

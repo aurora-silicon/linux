@@ -303,6 +303,7 @@ extern "C" {
     fn aurora_shim_clpc_has_gpu(ctx: *const ClpcCtx) -> bool;
     fn aurora_shim_clpc_power_cap_level(ctx: *const ClpcCtx, max_level: *mut u32) -> u32;
     fn aurora_shim_clpc_power_cap(ctx: *mut ClpcCtx) -> u32;
+    fn aurora_shim_clpc_profile(ctx: *const ClpcCtx) -> u32;
     fn aurora_shim_zone_temp(name: *const c_char, temp: *mut c_int) -> c_int;
     fn aurora_shim_zone_passive(name: *const c_char, temp: *mut c_int) -> c_int;
     fn aurora_shim_fans_request(
@@ -1527,6 +1528,16 @@ pub(crate) const fn counter_to_ns(counter: u64, freq: u64) -> u64 {
     (counter / freq) * NSEC_PER_SEC + (counter % freq) * NSEC_PER_SEC / freq
 }
 
+pub(crate) const fn ns_to_counter(ns: u64, freq: u64) -> u64 {
+    const NSEC_PER_SEC: u64 = 1_000_000_000;
+    if freq == 0 {
+        return 0;
+    }
+    (ns / NSEC_PER_SEC)
+        .saturating_mul(freq)
+        .saturating_add((ns % NSEC_PER_SEC).saturating_mul(freq) / NSEC_PER_SEC)
+}
+
 #[inline]
 pub(crate) fn of_read_u32_array(dev: *mut bindings::device, prop: &CStr, out: &mut [u32]) -> i32 {
     // SAFETY: `dev` is valid or null; `out` slice provides valid writable buffer.
@@ -1790,6 +1801,15 @@ pub(crate) fn clpc_power_cap(ctx: *mut ClpcCtx) -> u32 {
     }
     // SAFETY: `ctx` is held alive by the caller's `ClpcGuard`.
     unsafe { aurora_shim_clpc_power_cap(ctx) }
+}
+
+#[inline]
+pub(crate) fn clpc_profile(ctx: *const ClpcCtx) -> u32 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` is held alive by the caller's `ClpcGuard`.
+    unsafe { aurora_shim_clpc_profile(ctx) }
 }
 
 #[inline]

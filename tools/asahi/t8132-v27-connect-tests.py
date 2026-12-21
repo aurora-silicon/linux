@@ -437,6 +437,7 @@ struct apple_dcp {
 	     typec_follow_retiring, typec_work_enabled, crashed, t8132_release_late,
 	     external_link_ready, external_error, placeholder_retried, main_display, rtkit_adopted,
 	     ext_idle_paused;
+	unsigned char missing_edid_retries;
 	bool desktop_external, ext272_pipe_off;
 	struct dcp_ext272 *ext272;
 	struct apple_dcp_typec_route *active_typec_route;

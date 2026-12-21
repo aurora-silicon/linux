@@ -794,8 +794,8 @@ impl PoolGeometry {
 
     /// HAL400 (G18G) UMA block-pool geometry: 1 MiB blocks behind a 1 MiB-aligned
     /// sparse directory and 16 KiB block-list table span.
-    pub(crate) fn g18(blocks: usize, uscs: u32) -> Result<Self> {
-        let plan = crate::hal400::UmaPlan::for_uscs(uscs)?;
+    pub(crate) fn g18(blocks: usize, uscs: u32, dir_lanes: u32) -> Result<Self> {
+        let plan = crate::hal400::UmaPlan::for_topology(uscs, dir_lanes)?;
         let block_bytes = crate::hal400::UMA_BLOCK_BYTES;
         if blocks == 0 || blocks > plan.block_count as usize {
             return Err(EINVAL);
