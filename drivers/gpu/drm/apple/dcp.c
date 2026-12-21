@@ -3438,6 +3438,11 @@ static int dcp_assert_hpd_before_link_wait(struct apple_dcp *dcp, u32 port,
  * revoked session returns -ESTALE without touching the new one's state.
  * @cold_converter says that the HDMI converter was just powered up.
  */
+static void dcp_boot_scanout_clear_unplugged(struct apple_dcp *dcp)
+{
+	atomic_andnot(DCP_BOOT_SCANOUT_UNPLUGGED, &dcp->boot_scanout_state);
+}
+
 static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
 				const struct dcp_fabric_session *session, bool cable,
 				bool recovery, bool cold_converter, bool *released_low)
@@ -3653,6 +3658,7 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	 */
 	dcp->dptxport[port].connected = true;
 	dcp->dptxport[port].release_timed_out = false;
+	dcp_boot_scanout_clear_unplugged(dcp);
 	if (ret) {
 		dev_err(dcp->dev,
 			"dcp_dptx_connect: failed to request display: %d\n",
@@ -4428,6 +4434,7 @@ static int dcp_desktop_dptx_connect(struct apple_dcp *dcp, u32 port)
 	}
 	dptx->connected = true;
 	dptx->release_timed_out = false;
+	dcp_boot_scanout_clear_unplugged(dcp);
 
 	/*
 	 * The firmware does not take HPD from the DP2HDMI converter on its
@@ -4592,6 +4599,7 @@ int dcp_dptx_connect_report(struct apple_dcp *dcp, u32 port, bool *released_low)
 
 int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_dptx_connect, dcp, port);
 	return dcp_dptx_connect_report(dcp, port, NULL);
 }
 
@@ -6693,6 +6701,122 @@ static void dcp_v27_dptx_layout(struct apple_dcp *dcp)
 		 DPTX_CONTROLLER_ENDPOINT, DPTX_ENDPOINT);
 }
 
+static void dcp_notify_boot_scanout_retired(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_notify_boot_scanout_retired, dcp);
+	apple_mcc_boot_scanout_retired(dcp->dev->of_node);
+}
+
+bool dcp_retire_boot_scanout(struct apple_dcp *dcp)
+{
+	if (!xchg(&dcp->boot_surface_pending, false))
+		return false;
+	if (dcp->boot_scanout_reserved)
+		dcp_notify_boot_scanout_retired(dcp);
+	return true;
+}
+
+static bool dcp_boot_scanout_unplugged_ready(const struct apple_dcp *dcp,
+					     int state)
+{
+	return READ_ONCE(dcp->boot_surface_pending) &&
+	       (state & DCP_BOOT_SCANOUT_UNPLUGGED) &&
+	       !(state & DCP_BOOT_SCANOUT_ADOPTED_UNRELEASED) &&
+	       !(state & DCP_BOOT_SCANOUT_FW_CONNECTED) &&
+	       !READ_ONCE(dcp->mode_state.valid);
+}
+
+void dcp_boot_scanout_startup(struct apple_dcp *dcp, bool main_display,
+			      bool has_modes)
+{
+	int old = atomic_read(&dcp->boot_scanout_state);
+	int next;
+
+	do {
+		next = old;
+
+		if (!(old & DCP_BOOT_SCANOUT_FW_HPD_SEEN)) {
+			if (has_modes)
+				next |= DCP_BOOT_SCANOUT_FW_CONNECTED;
+			else
+				next &= ~DCP_BOOT_SCANOUT_FW_CONNECTED;
+		}
+		if (next == old)
+			break;
+	} while (!atomic_try_cmpxchg(&dcp->boot_scanout_state, &old, next));
+
+	/*
+	 * An internal main display that finished start-up with no modes
+	 * (disconnected or absent panel) has no active pipe and will never
+	 * receive a KMS swap.
+	 */
+	if (main_display && !dcp->external && !dcp->phy && !dcp->hdmi_hpd &&
+	    !has_modes && dcp_retire_boot_scanout(dcp))
+		dev_dbg(dcp->dev,
+			"boot scanout retired (internal display absent)\n");
+}
+
+static void dcp_boot_scanout_note_unplugged(struct apple_dcp *dcp)
+{
+	int state;
+
+	if (dcp->main_display || dcp_has_panel(dcp) ||
+	    READ_ONCE(dcp->active_typec_route) ||
+	    READ_ONCE(dcp->typec_cable_connected))
+		return;
+
+	state = atomic_fetch_or(DCP_BOOT_SCANOUT_UNPLUGGED,
+				&dcp->boot_scanout_state) |
+		DCP_BOOT_SCANOUT_UNPLUGGED;
+	if (!dcp_boot_scanout_unplugged_ready(dcp, state))
+		return;
+	atomic_andnot(DCP_BOOT_SCANOUT_UNPLUGGED, &dcp->boot_scanout_state);
+	if (dcp_retire_boot_scanout(dcp))
+		dev_dbg(dcp->dev,
+			"boot scanout retired (no display connected)\n");
+}
+
+void dcp_boot_scanout_fw_hotplug(struct apple_dcp *dcp, bool connected)
+{
+	int old = atomic_read(&dcp->boot_scanout_state);
+	int next;
+
+	do {
+		next = old | DCP_BOOT_SCANOUT_FW_HPD_SEEN;
+		if (connected) {
+			next |= DCP_BOOT_SCANOUT_FW_CONNECTED;
+			next &= ~DCP_BOOT_SCANOUT_UNPLUGGED;
+		} else {
+			next &= ~DCP_BOOT_SCANOUT_FW_CONNECTED;
+		}
+	} while (!atomic_try_cmpxchg(&dcp->boot_scanout_state, &old, next));
+
+	if (connected || dcp->main_display || dcp_has_panel(dcp))
+		return;
+	if (!dcp_boot_scanout_unplugged_ready(dcp, next))
+		return;
+	atomic_andnot(DCP_BOOT_SCANOUT_UNPLUGGED, &dcp->boot_scanout_state);
+	if (dcp_retire_boot_scanout(dcp))
+		dev_dbg(dcp->dev, "boot scanout retired (display unplugged)\n");
+}
+
+static void dcp_boot_scanout_adopted_released(struct apple_dcp *dcp)
+{
+	int state;
+
+	state = atomic_fetch_andnot(DCP_BOOT_SCANOUT_ADOPTED_UNRELEASED,
+				    &dcp->boot_scanout_state) &
+		~DCP_BOOT_SCANOUT_ADOPTED_UNRELEASED;
+	if (dcp->main_display || dcp_has_panel(dcp))
+		return;
+	if (!dcp_boot_scanout_unplugged_ready(dcp, state))
+		return;
+	atomic_andnot(DCP_BOOT_SCANOUT_UNPLUGGED, &dcp->boot_scanout_state);
+	if (dcp_retire_boot_scanout(dcp))
+		dev_dbg(dcp->dev,
+			"boot scanout retired (adopted display released)\n");
+}
+
 /*
  * A boot stage that handed this DCP over running (dcp-live-v1) left the port's
  * display up on a link it trained. Release it, so that the next connect trains
@@ -6700,15 +6824,17 @@ static void dcp_v27_dptx_layout(struct apple_dcp *dcp)
  * default modes and no EDID. Its HPD goes low as well; dcp_dptx_connect()
  * raises it again, so that the firmware sees the display plugged.
  */
-static void dcp_release_adopted_dptx(struct apple_dcp *dcp)
+static int dcp_release_adopted_dptx(struct apple_dcp *dcp)
 {
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_release_adopted_dptx, dcp);
 	ret = dptxport_set_hpd(dcp->dptxport[0].service, false);
 	if (!ret)
 		ret = dptxport_release_display(dcp->dptxport[0].service);
 	if (ret)
 		dev_warn(dcp->dev, "adopted DPTX display not released: %d\n", ret);
+	return ret;
 }
 
 /*
@@ -7129,6 +7255,7 @@ int dcp_start(struct platform_device *pdev)
 	dcp_v27_dptx_layout(dcp);
 	/* Read once: a route binding while IOMFB starts must not skip both releases. */
 	WRITE_ONCE(dcp->adopted_dptx_release_pending, false);
+	atomic_set(&dcp->boot_scanout_state, 0);
 	release_after_iomfb = dcp_adopted_release_after_iomfb(dcp);
 
 	/* Make the H17P allocator available before external service discovery. */
@@ -7159,6 +7286,9 @@ int dcp_start(struct platform_device *pdev)
 	if ((dcp->phy || dcp_is_ext26(dcp) || (dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 			  dcp->hw.num_dptx_ports)) &&
 	    dcp->fw_compat >= DCP_FIRMWARE_V_13_5) {
+		if (dcp->rtkit_adopted)
+			atomic_or(DCP_BOOT_SCANOUT_ADOPTED_UNRELEASED,
+				  &dcp->boot_scanout_state);
 		ret = ibootep_init(dcp);
 		if (ret)
 			dev_warn(dcp->dev, "Failed to start IBOOT endpoint: %d\n",
@@ -7215,8 +7345,9 @@ int dcp_start(struct platform_device *pdev)
 	}
 
 	if (dcp->rtkit_adopted && release_after_iomfb &&
-	    dptx_service_available(&dcp->dptxport[0]))
-		dcp_release_adopted_dptx(dcp);
+	    dptx_service_available(&dcp->dptxport[0]) &&
+	    !dcp_release_adopted_dptx(dcp))
+		dcp_boot_scanout_adopted_released(dcp);
 
 	/* On the board they have run on; elsewhere these endpoints are not started, as before. */
 	if (dcp->v27_j714s && !dcp->external && dcp_has_panel(dcp)) {
@@ -7389,6 +7520,12 @@ static const struct dcp_fabric_resume_ops dcp_resume_ops = {
 	.sample = dcp_resume_sample,
 };
 
+static int dcp_fixed_hdmi_hpd_level(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_fixed_hdmi_hpd_level, dcp);
+	return gpiod_get_value_cansleep(dcp->hdmi_hpd);
+}
+
 /*
  * Sample fixed-HDMI HPD and reconnect DPTX port 0 (or power off / report
  * unplug when no sink is present). Shared by initial bring-up and deep sleep
@@ -7396,7 +7533,7 @@ static const struct dcp_fabric_resume_ops dcp_resume_ops = {
  */
 static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplugged)
 {
-	bool connected;
+	int hpd;
 	int ret;
 
 	if (dcp_is_typec_output(dcp) || !dcp->hdmi_hpd ||
@@ -7404,18 +7541,26 @@ static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplug
 		return;
 
 	/* Check HPD before enabling the edge-triggered IRQ. */
-	connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
-	dev_info(dcp->dev, "%s: DP2HDMI HPD connected:%d\n", __func__, connected);
+	hpd = dcp_fixed_hdmi_hpd_level(dcp);
+	if (hpd < 0) {
+		dev_warn(dcp->dev, "%s: failed to read DP2HDMI HPD: %d\n",
+			 __func__, hpd);
+		return;
+	}
+	dev_info(dcp->dev, "%s: DP2HDMI HPD connected:%d\n", __func__, hpd > 0);
 
-	if (connected && !READ_ONCE(dcp->hdmi_yielded)) {
+	if (hpd > 0 && !READ_ONCE(dcp->hdmi_yielded)) {
+		dcp_boot_scanout_clear_unplugged(dcp);
 		ret = dcp_dptx_connect(dcp, 0);
 		if (ret)
 			dev_warn(dcp->dev, "HDMI DPTX connect failed: %d\n", ret);
-	} else if (!connected) {
-		if (poweroff_unplugged)
+	} else if (!hpd) {
+		if (poweroff_unplugged) {
 			_dcp_poweroff(dcp, false);
-		else if (dcp->connector)
+			dcp_boot_scanout_note_unplugged(dcp);
+		} else if (dcp->connector) {
 			disconnected_hpd_event(dcp->connector);
+		}
 	}
 }
 
@@ -7484,12 +7629,15 @@ static void dcp_hdmi_off_hold_stop(struct apple_dcp *dcp)
 static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 {
 	if (xchg(&dcp->adopted_dptx_release_pending, false) &&
-	    dptx_service_available(&dcp->dptxport[0]))
-		dcp_release_adopted_dptx(dcp);
+	    dptx_service_available(&dcp->dptxport[0]) &&
+	    !dcp_release_adopted_dptx(dcp))
+		dcp_boot_scanout_adopted_released(dcp);
 
 	if (dcp_is_typec_output(dcp)) {
 		if (READ_ONCE(dcp->typec_cable_connected))
 			dcp_dptx_connect(dcp, 0);
+		else
+			dcp_boot_scanout_note_unplugged(dcp);
 	} else {
 		dcp_fixed_hdmi_reconnect(dcp, true);
 	}
@@ -7739,6 +7887,9 @@ int dcp_poweron(struct platform_device *pdev)
 	if (dcp_t6041_dpms_capable(dcp) && dcp_dpms_power_on(dcp))
 		return 0;
 
+	if (READ_ONCE(dcp->crashed))
+		return -EIO;
+
 	if (dcp_is_typec_output(dcp)) {
 		/* This CRTC now owns the current Type-C display session. */
 		dcp_typec_claim(dcp);
@@ -7803,6 +7954,9 @@ int dcp_poweron(struct platform_device *pdev)
 			dcp_dptx_connect(dcp, 0);
 		}
 	}
+
+	if (READ_ONCE(dcp->crashed))
+		return -EIO;
 
 	_dcp_poweron(dcp);
 	if (dcp->avep)
@@ -8259,19 +8413,30 @@ static void dcp_work_backlight_fallback(struct work_struct *work)
 /* Drop every framebuffer mirror before the fbdma domain goes away. */
 static void dcp_fb_unmirror_all(struct apple_dcp *dcp)
 {
+	struct iommu_domain *dom;
 	unsigned long index;
 	void *entry;
 
 	guard(mutex)(&dcp->fb_mirror_lock);
-	if (dcp->fb_dom) {
+	/* Stop new lockless readers before waiting for existing ones. */
+	WRITE_ONCE(dcp->fb_mirror_rcu, false);
+	dom = dcp->fb_dom;
+	if (dom) {
+		/* Wait for lockless RCU readers in dcp_fb_mirror() before unmapping. */
+		synchronize_rcu();
 		xa_for_each(&dcp->fb_mirrors, index, entry) {
 			/* An object stays in fb_mirrors only while it is alive. */
 			struct drm_gem_dma_object *obj = (void *)index;
 
-			iommu_unmap(dcp->fb_dom, obj->dma_addr, xa_to_value(entry));
+			iommu_unmap(dom, obj->dma_addr, xa_to_value(entry));
 		}
 	}
 	xa_destroy(&dcp->fb_mirrors);
+	/*
+	 * Keep fb_dom set until the XArray is destroyed so concurrent
+	 * dcp_fb_unmirror() calls block on fb_mirror_lock instead of returning
+	 * early while fb_mirrors still holds raw object pointers.
+	 */
 	WRITE_ONCE(dcp->fb_dom, NULL);
 }
 
@@ -8333,8 +8498,10 @@ static int dcp_create_fbdma_dev(struct apple_dcp *dcp)
 		dcp->fbdma = NULL;
 		return dev_err_probe(dcp->dev, ret, "fbdma: no IOMMU domain\n");
 	}
-	scoped_guard(mutex, &dcp->fb_mirror_lock)
+	scoped_guard(mutex, &dcp->fb_mirror_lock) {
 		WRITE_ONCE(dcp->fb_dom, dom);
+		WRITE_ONCE(dcp->fb_mirror_rcu, true);
+	}
 	dev_info(dcp->dev, "fbdma: framebuffers mirrored through %pOF\n", node);
 	return 0;
 }
@@ -8393,9 +8560,42 @@ int dcp_fb_mirror(struct apple_dcp *dcp, struct drm_framebuffer *fb)
 {
 	struct iommu_domain *src;
 	unsigned int i;
+	bool all_mirrored = true;
 
 	if (!READ_ONCE(dcp->fb_dom))
 		return 0;
+
+	/*
+	 * Fast path: check cached mirrors locklessly under RCU. Each entry in
+	 * fb_mirrors is a tagged size value published only after iommu_map()
+	 * completes, and @fb pins its GEM objects against dcp_fb_unmirror().
+	 * dcp_fb_unmirror_all() clears fb_mirror_rcu and runs synchronize_rcu()
+	 * before unmapping or destroying the XArray, while fb_dom stays set
+	 * until xa_destroy() has finished.
+	 */
+	if (READ_ONCE(dcp->fb_mirror_rcu)) {
+		rcu_read_lock();
+		if (READ_ONCE(dcp->fb_mirror_rcu)) {
+			for (i = 0; i < fb->format->num_planes; i++) {
+				struct drm_gem_dma_object *obj = drm_fb_dma_get_gem_obj(fb, i);
+
+				if (!obj) {
+					rcu_read_unlock();
+					return -EINVAL;
+				}
+				if (!xa_load(&dcp->fb_mirrors, (unsigned long)obj)) {
+					all_mirrored = false;
+					break;
+				}
+			}
+			rcu_read_unlock();
+			if (all_mirrored)
+				return 0;
+		} else {
+			rcu_read_unlock();
+		}
+	}
+
 	src = iommu_get_domain_for_dev(drm_dev_dma_dev(fb->dev));
 	guard(mutex)(&dcp->fb_mirror_lock);
 	if (!dcp->fb_dom || IS_ERR_OR_NULL(src))
@@ -8439,8 +8639,10 @@ void dcp_fb_unmirror(struct platform_device *pdev, struct drm_gem_dma_object *ob
 	if (!dcp || !READ_ONCE(dcp->fb_dom))
 		return;
 	guard(mutex)(&dcp->fb_mirror_lock);
+	if (!dcp->fb_dom)
+		return;
 	entry = xa_erase(&dcp->fb_mirrors, (unsigned long)obj);
-	if (entry && dcp->fb_dom)
+	if (entry)
 		iommu_unmap(dcp->fb_dom, obj->dma_addr, xa_to_value(entry));
 }
 EXPORT_SYMBOL_GPL(dcp_fb_unmirror);
@@ -15228,9 +15430,10 @@ static int dcp_s2r_refused_domains_off(struct apple_dcp *dcp)
 	return ret ?: dcp_s2r_domains_off(dcp);
 }
 
-static void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret)
+VISIBLE_IF_KUNIT void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret)
 {
 	bool ext = dcp_s2r_ext_capable(dcp);
+	bool was_crashed = READ_ONCE(dcp->crashed);
 
 	dcp_s2r_put_darts(dcp);
 	/* An attached display's crossbar output; its link reconnects from the Type-C work. */
@@ -15246,6 +15449,15 @@ static void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret)
 	WRITE_ONCE(dcp->crashed, false);
 	WRITE_ONCE(dcp->s2r_fw_down, false);
 	iomfb_pause_presentation(dcp, false);
+	if (was_crashed) {
+		struct apple_connector *con = READ_ONCE(dcp->connector);
+
+		if (con) {
+			if (dcp->main_display)
+				WRITE_ONCE(con->connected, true);
+			dcp_queue_hotplug(con);
+		}
+	}
 	if (ext && !READ_ONCE(dcp->typec_work_enabled))
 		dcp_enable_typec_work(dcp);
 	if (ext && !dcp_is_typec_output(dcp) && dcp->hdmi_hpd &&
@@ -19539,6 +19751,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8112 = {
 	.num_dptx_ports = 2,
 	.s2r = true,
 	.s2r_no_secure_port = true,
+	.hib_restart_13_5 = true,
 	.map_reg_dart = true,
 	.s2r_disp_dart_with_dcp = true,
 	.s2r_layout = &dcp_s2r_t8112,
@@ -19548,6 +19761,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8112_dcpext = {
 	.num_dptx_ports = 2,
 	.s2r_ext = true,
 	.s2r_no_secure_port = true,
+	.hib_restart_13_5 = true,
 	.map_reg_dart = true,
 	.s2r_disp_dart_with_dcp = true,
 	.s2r_layout = &dcp_s2r_t8112_ext,
@@ -19621,6 +19835,8 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27 = {
 	.s2r_ext = true,
 	.s2r_no_secure_port = true,
 	.s2r_layout = &dcp_s2r_t8140_ext,
+	/* "External display only supports linear formats" */
+	.linear_scanout_only = true,
 	.ext_failsafe = true,
 };
 
@@ -20038,13 +20254,15 @@ static bool dcp_t6041_ext_idle_supported(struct apple_dcp *dcp)
 	struct apple_dcp *host = READ_ONCE(dcp_t6041_host);
 	struct dcp_t6041_chain *chain;
 
-	if (!host || host->t6041_power.relink_ext || !dcp->hw.external_processor ||
-	    dcp->hw.no_ext_idle || !dcp_desktop_external(dcp) ||
-	    dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !dcp->v27_methods ||
-	    !dcp->v27_methods[dcpep_unnamed_500].tag[0])
+	if (!host || !dcp->hw.external_processor || dcp->hw.no_ext_idle ||
+	    !dcp_desktop_external(dcp) || dcp->fw_compat != DCP_FIRMWARE_V_27_0 ||
+	    !dcp->v27_methods || !dcp->v27_methods[dcpep_unnamed_500].tag[0])
 		return false;
 
-	/* Only an independent chain named by its DT phandle can idle alone. */
+	/*
+	 * Only an independent chain can idle alone: on T6041 the one named by its
+	 * DT phandle, on T6040 the one its endpoint maps to (dcp_ext_chain()).
+	 */
 	chain = dcp_ext_chain(host, dcp);
 	return chain && !chain->fabric;
 }

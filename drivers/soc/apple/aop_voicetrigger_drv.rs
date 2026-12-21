@@ -162,7 +162,7 @@ const SUBTYPE_GET_PROPERTY: u16 = 0xa;
 const PROP_STATE: u32 = 1;
 const STATE_CONFIGURED: u32 = from_fourcc(b"cnfg");
 const STATE_RUNNING: u32 = from_fourcc(b"runn");
-/// The state before the first configure; listed for the log.
+/// The state before the first configure.
 const STATE_READY: u32 = from_fourcc(b"redy");
 
 /// EPIC command: hands the engine a model ([`ConfigureArgs`]).
@@ -484,8 +484,12 @@ impl VoiceTrigger {
 
     fn state(&self) -> Result<u32> {
         let (retcode, reply) = self.call(SUBTYPE_GET_PROPERTY, &[0, PROP_STATE], 4)?;
-        if retcode != 0 || reply.len() < 4 {
+        if retcode != 0 {
             dev_err!(self.dev, "state not read: retcode {:#x}\n", retcode);
+            return Err(EIO);
+        }
+        if reply.len() < 4 {
+            dev_err!(self.dev, "short state reply: {} bytes\n", reply.len());
             return Err(EIO);
         }
         Ok(le_u32(&reply, 0))
@@ -1062,10 +1066,8 @@ impl platform::Driver for VtDriver {
                 }),
                 GFP_KERNEL,
             )?;
-            match vt.state() {
-                Ok(state) => dev_info!(dev, "engine state {:#010x}\n", state),
-                Err(e) => dev_warn!(dev, "engine state not read: {:?}\n", e),
-            }
+            // Some firmware rejects PROP_STATE at probe (J715, 27.2). Registration
+            // needs no engine state. Read it in prepare_configure() on a model write.
             let mut res = VtResources {
                 vt,
                 listener_added: false,

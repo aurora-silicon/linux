@@ -231,12 +231,29 @@ static int ane_t6021_pmu_map(struct ane_t6021 *ane, struct iommu_domain *dom)
 	int prot = IOMMU_READ | IOMMU_WRITE;
 	int ret;
 
+	if (ane->fw_alias_extn < 0 ||
+	    ane->fw_alias_extn >= ANE_FW_ALIAS_MAX_WIN)
+		return -ENOSPC;
+	if (iommu_iova_to_phys(dom, soc->pmu_pa)) {
+		dev_err(ane->dev,
+			"pmu: DART %#llx already mapped — refusing\n",
+			soc->pmu_pa);
+		return -EEXIST;
+	}
 	if (dev_is_dma_coherent(ane->dev))
 		prot |= IOMMU_CACHE;
 	ret = iommu_map(dom, soc->pmu_pa, soc->pmu_pa, ANE_T6021_FW_ALIAS_PAGE,
 			prot, GFP_KERNEL);
-	if (!ret && iommu_iova_to_phys(dom, soc->pmu_pa) != soc->pmu_pa)
+	if (!ret && iommu_iova_to_phys(dom, soc->pmu_pa) != soc->pmu_pa) {
+		iommu_unmap(dom, soc->pmu_pa, ANE_T6021_FW_ALIAS_PAGE);
 		ret = -EIO;
+	}
+	if (!ret) {
+		ane->fw_alias_ext_iova[ane->fw_alias_extn] = soc->pmu_pa;
+		ane->fw_alias_ext_len[ane->fw_alias_extn] =
+			ANE_T6021_FW_ALIAS_PAGE;
+		ane->fw_alias_extn++;
+	}
 	dev_dbg(ane->dev, "pmu: DART map %#llx (IOVA == PA, %#x bytes): %d\n",
 		soc->pmu_pa, ANE_T6021_FW_ALIAS_PAGE, ret);
 	return ret;
@@ -449,6 +466,8 @@ err_unmap_mapped:
 			if (ane->fw_alias_ext_len[w])
 				iommu_unmap(dom, ane->fw_alias_ext_iova[w],
 					    ane->fw_alias_ext_len[w]);
+		memset(ane->fw_alias_ext_iova, 0,
+		       sizeof(ane->fw_alias_ext_iova));
 		memset(ane->fw_alias_ext_len, 0, sizeof(ane->fw_alias_ext_len));
 		ane->fw_alias_extn = 0;
 		return ret;
@@ -779,10 +798,16 @@ void ane_t6021_fwload_remove(struct ane_t6021 *ane)
 		 */
 		if (dom)
 			for (i = 0; i < ane->fw_alias_extn; i++)
-				iommu_unmap(dom, ane->fw_alias_ext_iova[i],
-					    ane->fw_alias_ext_len[i]);
+				if (ane->fw_alias_ext_len[i])
+					iommu_unmap(dom,
+						    ane->fw_alias_ext_iova[i],
+						    ane->fw_alias_ext_len[i]);
+		memset(ane->fw_alias_ext_iova, 0,
+		       sizeof(ane->fw_alias_ext_iova));
+		memset(ane->fw_alias_ext_len, 0, sizeof(ane->fw_alias_ext_len));
 		ane->fw_alias_extn = 0;
 	}
+	ane->fw_alias_iova = 0;
 	release_firmware(ane->fw_image);
 	ane->fw_image = NULL;
 	if (!ane->fw_buf)
@@ -791,3 +816,389 @@ void ane_t6021_fwload_remove(struct ane_t6021 *ane)
 	ane->fw_buf = NULL;
 	ane->fw_size = 0;
 }
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && \
+	!defined(MODULE)
+#include <kunit/test.h>
+#include <linux/limits.h>
+#include <linux/module.h>
+
+#define ANE_FWLOAD_TEST_MAX_MAPS	8
+#define ANE_FWLOAD_TEST_DEV_NAME	"ane-t6021-fwload-test"
+
+struct ane_fwload_test_map {
+	bool used;
+	u64 iova;
+	phys_addr_t pa;
+	size_t size;
+};
+
+struct ane_fwload_test_dom {
+	struct iommu_domain domain;
+	struct ane_fwload_test_map maps[ANE_FWLOAD_TEST_MAX_MAPS];
+	unsigned int map_calls;
+	unsigned int unmap_calls;
+	bool corrupt_pa;
+};
+
+struct ane_fwload_test_fixture {
+	struct platform_device *pdev;
+	struct device_driver drv;
+	struct device_node np;
+	struct property compat_prop;
+	struct iommu_device iommu_dev;
+	bool iommu_sysfs_added;
+	bool iommu_registered;
+	struct ane_fwload_test_dom *dom;
+	struct ane_t6021 ane;
+};
+
+static const struct of_device_id ane_fwload_test_of_match[] = {
+	{ .compatible = "apple,t6021-ane", .data = &ane_t6021_soc },
+	{ }
+};
+
+static struct ane_fwload_test_fixture *ane_fwload_test_active;
+
+static struct ane_fwload_test_dom *
+to_ane_fwload_test_dom(struct iommu_domain *domain)
+{
+	return container_of(domain, struct ane_fwload_test_dom, domain);
+}
+
+static int ane_fwload_test_attach_dev(struct iommu_domain *domain,
+				      struct device *dev,
+				      struct iommu_domain *old)
+{
+	return 0;
+}
+
+static void ane_fwload_test_domain_free(struct iommu_domain *domain)
+{
+	kfree(to_ane_fwload_test_dom(domain));
+}
+
+static int ane_fwload_test_map_pages(struct iommu_domain *domain,
+				     unsigned long iova, phys_addr_t paddr,
+				     size_t pgsize, size_t pgcount, int prot,
+				     gfp_t gfp, size_t *mapped)
+{
+	struct ane_fwload_test_dom *d = to_ane_fwload_test_dom(domain);
+	size_t size = pgsize * pgcount;
+	int i, free_slot = -1;
+
+	d->map_calls++;
+	for (i = 0; i < ANE_FWLOAD_TEST_MAX_MAPS; i++) {
+		if (d->maps[i].used) {
+			if (d->maps[i].iova < iova + size &&
+			    iova < d->maps[i].iova + d->maps[i].size)
+				return -EEXIST;
+		} else if (free_slot < 0) {
+			free_slot = i;
+		}
+	}
+	if (free_slot < 0)
+		return -ENOMEM;
+
+	d->maps[free_slot].used = true;
+	d->maps[free_slot].iova = iova;
+	d->maps[free_slot].pa = d->corrupt_pa ? paddr + SZ_16K : paddr;
+	d->maps[free_slot].size = size;
+	*mapped = size;
+	return 0;
+}
+
+static size_t ane_fwload_test_unmap_pages(struct iommu_domain *domain,
+					  unsigned long iova, size_t pgsize,
+					  size_t pgcount,
+					  struct iommu_iotlb_gather *gather)
+{
+	struct ane_fwload_test_dom *d = to_ane_fwload_test_dom(domain);
+	size_t size = pgsize * pgcount;
+	int i;
+
+	d->unmap_calls++;
+	for (i = 0; i < ANE_FWLOAD_TEST_MAX_MAPS; i++) {
+		if (d->maps[i].used && d->maps[i].iova == iova &&
+		    d->maps[i].size == size) {
+			d->maps[i].used = false;
+			return size;
+		}
+	}
+	return 0;
+}
+
+static phys_addr_t ane_fwload_test_iova_to_phys(struct iommu_domain *domain,
+						dma_addr_t iova)
+{
+	struct ane_fwload_test_dom *d = to_ane_fwload_test_dom(domain);
+	int i;
+
+	for (i = 0; i < ANE_FWLOAD_TEST_MAX_MAPS; i++) {
+		if (d->maps[i].used && iova >= d->maps[i].iova &&
+		    iova < d->maps[i].iova + d->maps[i].size)
+			return d->maps[i].pa + (iova - d->maps[i].iova);
+	}
+	return 0;
+}
+
+static const struct iommu_domain_ops ane_fwload_test_dom_ops = {
+	.attach_dev	= ane_fwload_test_attach_dev,
+	.free		= ane_fwload_test_domain_free,
+	.map_pages	= ane_fwload_test_map_pages,
+	.unmap_pages	= ane_fwload_test_unmap_pages,
+	.iova_to_phys	= ane_fwload_test_iova_to_phys,
+};
+
+static struct iommu_device *ane_fwload_test_probe_device(struct device *dev)
+{
+	if (!ane_fwload_test_active ||
+	    strcmp(dev_name(dev), ANE_FWLOAD_TEST_DEV_NAME ".0"))
+		return ERR_PTR(-ENODEV);
+
+	return &ane_fwload_test_active->iommu_dev;
+}
+
+static struct iommu_domain *
+ane_fwload_test_domain_alloc_paging(struct device *dev)
+{
+	struct ane_fwload_test_dom *d;
+
+	d = kzalloc_obj(*d);
+	if (!d)
+		return ERR_PTR(-ENOMEM);
+
+	d->domain.pgsize_bitmap = PAGE_SIZE | ANE_T6021_FW_ALIAS_PAGE;
+	d->domain.geometry.aperture_end = U64_MAX;
+	d->domain.geometry.force_aperture = true;
+	return &d->domain;
+}
+
+static const struct iommu_ops ane_fwload_test_iommu_ops = {
+	.owner			= THIS_MODULE,
+	.probe_device		= ane_fwload_test_probe_device,
+	.device_group		= generic_device_group,
+	.domain_alloc_paging	= ane_fwload_test_domain_alloc_paging,
+	.default_domain_ops	= &ane_fwload_test_dom_ops,
+};
+
+static void ane_fwload_test_teardown(void *data)
+{
+	struct ane_fwload_test_fixture *fix = data;
+
+	if (!IS_ERR_OR_NULL(fix->pdev)) {
+		fix->pdev->dev.of_node = NULL;
+		fix->pdev->dev.driver = NULL;
+		platform_device_unregister(fix->pdev);
+	}
+	if (fix->iommu_registered)
+		iommu_device_unregister(&fix->iommu_dev);
+	if (fix->iommu_sysfs_added)
+		iommu_device_sysfs_remove(&fix->iommu_dev);
+	if (ane_fwload_test_active == fix)
+		ane_fwload_test_active = NULL;
+}
+
+static struct ane_fwload_test_fixture *
+ane_fwload_test_setup(struct kunit *test)
+{
+	static const char compat[] = "apple,t6021-ane";
+	struct ane_fwload_test_fixture *fix;
+	struct iommu_domain *dom;
+
+	fix = kunit_kzalloc(test, sizeof(*fix), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fix);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  ane_fwload_test_teardown,
+						  fix),
+			0);
+
+	ane_fwload_test_active = fix;
+	KUNIT_ASSERT_EQ(test,
+			iommu_device_sysfs_add(&fix->iommu_dev, NULL, NULL,
+					       "ane-fwload-test-iommu"),
+			0);
+	fix->iommu_sysfs_added = true;
+	KUNIT_ASSERT_EQ(test,
+			iommu_device_register(&fix->iommu_dev,
+					      &ane_fwload_test_iommu_ops, NULL),
+			0);
+	fix->iommu_registered = true;
+
+	fix->pdev = platform_device_register_simple(ANE_FWLOAD_TEST_DEV_NAME,
+						    0, NULL, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, fix->pdev);
+
+	dom = iommu_get_domain_for_dev(&fix->pdev->dev);
+	KUNIT_ASSERT_NOT_NULL(test, dom);
+	fix->dom = to_ane_fwload_test_dom(dom);
+
+	fix->compat_prop.name = "compatible";
+	fix->compat_prop.value = (void *)compat;
+	fix->compat_prop.length = sizeof(compat);
+	fix->np.full_name = ANE_FWLOAD_TEST_DEV_NAME;
+	fix->np.properties = &fix->compat_prop;
+
+	fix->drv.of_match_table = ane_fwload_test_of_match;
+
+	fix->pdev->dev.of_node = &fix->np;
+	fix->pdev->dev.driver = &fix->drv;
+	fix->ane.dev = &fix->pdev->dev;
+	return fix;
+}
+
+static void ane_t6021_pmu_unmap_rebind_test(struct kunit *test)
+{
+	struct ane_fwload_test_fixture *fix = ane_fwload_test_setup(test);
+	const u64 entry = 0x10000000000ULL;
+	const size_t fw_len = SZ_16K;
+	int cycle;
+
+	for (cycle = 0; cycle < 2; cycle++) {
+		KUNIT_ASSERT_EQ(test,
+				iommu_map(&fix->dom->domain, entry,
+					  0x800000000ULL, fw_len,
+					  IOMMU_READ | IOMMU_WRITE, GFP_KERNEL),
+				0);
+		fix->ane.fw_alias_iova = entry;
+		fix->ane.fw_size = fw_len;
+		fix->ane.fw_alias_ext_iova[0] = entry;
+		fix->ane.fw_alias_ext_len[0] = fw_len;
+		fix->ane.fw_alias_extn = 1;
+
+		KUNIT_EXPECT_EQ(test,
+				ane_t6021_pmu_map(&fix->ane, &fix->dom->domain),
+				0);
+		KUNIT_EXPECT_EQ(test,
+				iommu_iova_to_phys(&fix->dom->domain,
+						   ane_t6021_soc.pmu_pa),
+				(phys_addr_t)ane_t6021_soc.pmu_pa);
+
+		ane_t6021_fwload_remove(&fix->ane);
+
+		KUNIT_EXPECT_EQ(test,
+				iommu_iova_to_phys(&fix->dom->domain, entry),
+				(phys_addr_t)0);
+		KUNIT_EXPECT_EQ(test,
+				iommu_iova_to_phys(&fix->dom->domain,
+						   ane_t6021_soc.pmu_pa),
+				(phys_addr_t)0);
+		KUNIT_EXPECT_EQ(test, fix->ane.fw_alias_iova, 0ULL);
+		KUNIT_EXPECT_EQ(test, fix->ane.fw_alias_extn, 0);
+	}
+}
+
+static void ane_t6021_pmu_roundtrip_rollback_test(struct kunit *test)
+{
+	struct ane_fwload_test_fixture *fix = ane_fwload_test_setup(test);
+
+	fix->dom->corrupt_pa = true;
+
+	KUNIT_EXPECT_EQ(test,
+			ane_t6021_pmu_map(&fix->ane, &fix->dom->domain), -EIO);
+	KUNIT_EXPECT_EQ(test,
+			iommu_iova_to_phys(&fix->dom->domain,
+					   ane_t6021_soc.pmu_pa),
+			(phys_addr_t)0);
+	KUNIT_EXPECT_EQ(test, fix->dom->unmap_calls, 1U);
+	KUNIT_EXPECT_EQ(test, fix->ane.fw_alias_extn, 0);
+}
+
+static void ane_t6021_pmu_foreign_collision_test(struct kunit *test)
+{
+	struct ane_fwload_test_fixture *fix = ane_fwload_test_setup(test);
+	const phys_addr_t foreign_pa = 0x900000000ULL;
+
+	KUNIT_ASSERT_EQ(test,
+			iommu_map(&fix->dom->domain, ane_t6021_soc.pmu_pa,
+				  foreign_pa, ANE_T6021_FW_ALIAS_PAGE,
+				  IOMMU_READ | IOMMU_WRITE, GFP_KERNEL),
+			0);
+	fix->dom->map_calls = 0;
+
+	KUNIT_EXPECT_EQ(test,
+			ane_t6021_pmu_map(&fix->ane, &fix->dom->domain),
+			-EEXIST);
+	KUNIT_EXPECT_EQ(test, fix->dom->map_calls, 0U);
+	KUNIT_EXPECT_EQ(test,
+			iommu_iova_to_phys(&fix->dom->domain,
+					   ane_t6021_soc.pmu_pa),
+			foreign_pa);
+
+	ane_t6021_fwload_remove(&fix->ane);
+	KUNIT_EXPECT_EQ(test,
+			iommu_iova_to_phys(&fix->dom->domain,
+					   ane_t6021_soc.pmu_pa),
+			foreign_pa);
+}
+
+static void ane_t6021_fw_alias_iova_ok_test(struct kunit *test)
+{
+	struct ane_fwload_test_fixture *fix = ane_fwload_test_setup(test);
+	const u64 entry = 0x10000000000ULL;
+	const u64 seg1 = 0x10000800000ULL;
+
+	fix->ane.fw_alias_iova = entry;
+	fix->ane.fw_size = 0x500000;
+	fix->ane.fw_alias_ext_iova[0] = entry;
+	fix->ane.fw_alias_ext_len[0] = 0xc4000;
+	fix->ane.fw_alias_ext_iova[1] = seg1;
+	fix->ane.fw_alias_ext_len[1] = 0x40000;
+	fix->ane.fw_alias_extn = 2;
+
+	KUNIT_ASSERT_EQ(test,
+			ane_t6021_pmu_map(&fix->ane, &fix->dom->domain), 0);
+
+	/* Overlapping the mapped PMU page must be refused. */
+	KUNIT_EXPECT_FALSE(test,
+			   ane_t6021_fw_alias_iova_ok(&fix->ane,
+						      ane_t6021_soc.pmu_pa,
+						      ANE_T6021_FW_ALIAS_PAGE));
+	/* Overlapping a disjoint reserved extent past fw_size must be refused. */
+	KUNIT_EXPECT_FALSE(test,
+			   ane_t6021_fw_alias_iova_ok(&fix->ane, seg1, SZ_16K));
+	/* 64-bit unsigned wraparound must be refused. */
+	KUNIT_EXPECT_FALSE(test,
+			   ane_t6021_fw_alias_iova_ok(&fix->ane,
+						      U64_MAX - SZ_16K + 1,
+						      SZ_32K));
+	/* Exact non-wrapping top page and adjacent ranges are allowed. */
+	KUNIT_EXPECT_TRUE(test,
+			  ane_t6021_fw_alias_iova_ok(&fix->ane,
+						     U64_MAX - SZ_16K + 1,
+						     SZ_16K));
+	KUNIT_EXPECT_TRUE(test,
+			  ane_t6021_fw_alias_iova_ok(&fix->ane,
+						     entry - SZ_16K, SZ_16K));
+	KUNIT_EXPECT_TRUE(test,
+			  ane_t6021_fw_alias_iova_ok(&fix->ane,
+						     ane_t6021_soc.pmu_pa +
+						     ANE_T6021_FW_ALIAS_PAGE,
+						     SZ_16K));
+
+	/* After teardown, the previous alias range must be clear again. */
+	ane_t6021_fwload_remove(&fix->ane);
+	KUNIT_EXPECT_TRUE(test,
+			  ane_t6021_fw_alias_iova_ok(&fix->ane, entry, SZ_16K));
+	KUNIT_EXPECT_TRUE(test,
+			  ane_t6021_fw_alias_iova_ok(&fix->ane,
+						     ane_t6021_soc.pmu_pa,
+						     ANE_T6021_FW_ALIAS_PAGE));
+}
+
+static struct kunit_case ane_t6021_fwload_test_cases[] = {
+	KUNIT_CASE(ane_t6021_pmu_unmap_rebind_test),
+	KUNIT_CASE(ane_t6021_pmu_roundtrip_rollback_test),
+	KUNIT_CASE(ane_t6021_pmu_foreign_collision_test),
+	KUNIT_CASE(ane_t6021_fw_alias_iova_ok_test),
+	{}
+};
+
+static struct kunit_suite ane_t6021_fwload_test_suite = {
+	.name = "ane-t6021-fwload",
+	.test_cases = ane_t6021_fwload_test_cases,
+};
+
+kunit_test_suite(ane_t6021_fwload_test_suite);
+#endif

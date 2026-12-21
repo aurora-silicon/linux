@@ -593,26 +593,26 @@ static void test_wait_for_lmem_ready(void)
 
 	g_wait_ret = 0;
 	reset_events();
-	assert(wait_for_lmem_ready(&xe) == 0);
+	assert(xe_device_wait_for_lmem_ready(&xe) == 0);
 	assert(n_events == 1);
 	assert(events[0].kind == EV_MMIO_WAIT && events[0].a == GU_CNTL && events[0].b == LMEM_INIT);
 
 	g_wait_ret = -ETIMEDOUT;
 	reset_events();
-	assert(wait_for_lmem_ready(&xe) == -ETIMEDOUT);
+	assert(xe_device_wait_for_lmem_ready(&xe) == -ETIMEDOUT);
 	assert(n_events == 1);
 
 	/* iGPU and VF skip LMEM wait */
 	g_wait_ret = -ETIMEDOUT;
 	xe.info.is_dgfx = false;
 	reset_events();
-	assert(wait_for_lmem_ready(&xe) == 0);
+	assert(xe_device_wait_for_lmem_ready(&xe) == 0);
 	assert(n_events == 0);
 
 	xe.info.is_dgfx = true;
 	xe.info.is_vf = true;
 	reset_events();
-	assert(wait_for_lmem_ready(&xe) == 0);
+	assert(xe_device_wait_for_lmem_ready(&xe) == 0);
 	assert(n_events == 0);
 	g_wait_ret = 0;
 }

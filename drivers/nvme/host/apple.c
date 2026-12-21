@@ -29,6 +29,7 @@
 #include <linux/ioport.h>
 #include <linux/iopoll.h>
 #include <linux/jiffies.h>
+#include <linux/kernel.h>
 #include <linux/kref.h>
 #include <linux/ktime.h>
 #include <linux/mempool.h>
@@ -49,6 +50,8 @@
 #include <linux/suspend.h>
 #include <linux/reset.h>
 #include <linux/time64.h>
+
+#include <kunit/static_stub.h>
 
 #include "nvme.h"
 #include "apple-m5-policy.h"
@@ -284,6 +287,7 @@ struct apple_nvme_hw {
 	bool secure_reg_layout;
 	/* Also send the NVMe shutdown notification (CC.SHN) on removal. */
 	bool shutdown_notify;
+	unsigned int poweroff_budget_ms;
 	/* A reset with the controller enabled wedges ANS: disable it at a panic. */
 	bool panic_quiesce;
 	u32 max_queue_depth;
@@ -323,7 +327,7 @@ struct apple_nvme {
 	bool abort_reset;
 	bool recover_to_live;
 	bool suspended;
-	bool final_shutdown;
+	ktime_t final_shutdown_start;
 	/* This suspend is firmware-driven: ANS will lose power at its end. */
 	bool sleep_stop;
 	bool s2idle_power_off;
@@ -2232,9 +2236,97 @@ static void apple_nvme_quarantine_legacy(struct apple_nvme *anv)
 	apple_nvme_quarantine(anv, -EIO);
 }
 
+/* The effective timeout cannot distinguish an explicit 5 s from core's default. */
+#define APPLE_NVME_CORE_SHUTDOWN_DEFAULT_SECS	5
+
+static unsigned int apple_nvme_shn_timeout_ms(struct apple_nvme *anv, bool shutdown,
+					      enum system_states state, ktime_t now)
+{
+	ktime_t start = READ_ONCE(anv->final_shutdown_start);
+	unsigned int timeout = anv->ctrl.shutdown_timeout;
+	s64 left = anv->hw->poweroff_budget_ms;
+
+	if (!shutdown || !timeout)
+		return 0;
+	if (!start && !(anv->hw->shutdown_notify && READ_ONCE(anv->removing)))
+		return 0;
+	if (!start || state != SYSTEM_POWER_OFF || !left)
+		return timeout * MSEC_PER_SEC;
+
+	/*
+	 * Only suspend owns a WD2 deadline. Charge time spent draining and
+	 * reserve the same whole seconds as nvme_disable_ctrl() for CC.EN.
+	 */
+	left -= ktime_ms_delta(now, start);
+	left -= DIV_ROUND_UP(NVME_CAP_TIMEOUT(anv->ctrl.cap), 2) * MSEC_PER_SEC;
+	if (left <= 0)
+		return 0;
+
+	if (timeout == APPLE_NVME_CORE_SHUTDOWN_DEFAULT_SECS)
+		return left;
+	return min_t(s64, left, timeout * MSEC_PER_SEC);
+}
+
+static bool apple_nvme_shn_crashed(struct apple_nvme *anv)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_nvme_shn_crashed, anv);
+
+	return apple_rtkit_is_crashed(anv->rtk);
+}
+
+static int apple_nvme_shn_status(struct apple_nvme *anv)
+{
+	struct nvme_ctrl *ctrl = &anv->ctrl;
+	u32 csts;
+	int ret;
+
+	if (apple_nvme_shn_crashed(anv))
+		return -EIO;
+	ret = ctrl->ops->reg_read32(ctrl, NVME_REG_CSTS, &csts);
+	if (ret)
+		return ret;
+	if (csts & NVME_CSTS_CFS)
+		return -EIO;
+	if ((csts & NVME_CSTS_SHST_MASK) == NVME_CSTS_SHST_CMPLT)
+		return 0;
+	return fatal_signal_pending(current) ? -EINTR : -EAGAIN;
+}
+
+static int apple_nvme_send_shn(struct apple_nvme *anv, unsigned int timeout_ms)
+{
+	struct nvme_ctrl *ctrl = &anv->ctrl;
+	ktime_t start;
+	s64 elapsed_ms;
+	u32 cc, csts;
+	int ret, status;
+
+	if (!timeout_ms || apple_nvme_shn_crashed(anv))
+		return 0;
+	ret = ctrl->ops->reg_read32(ctrl, NVME_REG_CC, &cc);
+	if (ret || !(cc & NVME_CC_ENABLE) || (cc & NVME_CC_SHN_MASK))
+		return ret;
+	ret = ctrl->ops->reg_read32(ctrl, NVME_REG_CSTS, &csts);
+	if (ret || !(csts & NVME_CSTS_RDY) || (csts & (NVME_CSTS_CFS | NVME_CSTS_SHST_MASK)))
+		return ret;
+
+	start = ktime_get();
+	ctrl->ctrl_config = cc | NVME_CC_SHN_NORMAL;
+	ret = ctrl->ops->reg_write32(ctrl, NVME_REG_CC, ctrl->ctrl_config);
+	if (ret)
+		return ret;
+
+	ret = read_poll_timeout(apple_nvme_shn_status, status, status != -EAGAIN,
+				USEC_PER_MSEC, timeout_ms * USEC_PER_MSEC, false, anv);
+	elapsed_ms = ktime_ms_delta(ktime_get(), start);
+	if (!ret && !status && elapsed_ms >= MSEC_PER_SEC)
+		dev_info(anv->dev, "shutdown notification took %lld ms\n", elapsed_ms);
+	return ret ?: status;
+}
+
 static int apple_nvme_disable_locked(struct apple_nvme *anv, bool shutdown)
 {
 	enum nvme_ctrl_state state;
+	unsigned int timeout_ms;
 	unsigned long flags;
 	int ret;
 
@@ -2268,13 +2360,10 @@ static int apple_nvme_disable_locked(struct apple_nvme *anv, bool shutdown)
 	 * removal sends it too. A failed SHN changes nothing: the CC.EN clear
 	 * below still runs.
 	 */
-	if ((READ_ONCE(anv->final_shutdown) ||
-	     (shutdown && anv->hw->shutdown_notify && READ_ONCE(anv->removing))) &&
-	    !apple_rtkit_is_crashed(anv->rtk)) {
-		ret = nvme_disable_ctrl(&anv->ctrl, true);
-		if (ret)
-			dev_warn(anv->dev, "shutdown notification failed: %d\n", ret);
-	}
+	timeout_ms = apple_nvme_shn_timeout_ms(anv, shutdown, system_state, ktime_get());
+	ret = apple_nvme_send_shn(anv, timeout_ms);
+	if (ret)
+		dev_warn(anv->dev, "shutdown notification failed: %d\n", ret);
 	ret = nvme_disable_ctrl(&anv->ctrl, false);
 	if (ret) {
 		apple_nvme_quarantine(anv, ret);
@@ -4049,7 +4138,7 @@ static void apple_nvme_shutdown(struct platform_device *pdev)
 		apple_nvme_m5_fail_locked(anv, -ESHUTDOWN);
 		return;
 	}
-	WRITE_ONCE(anv->final_shutdown, true);
+	WRITE_ONCE(anv->final_shutdown_start, ktime_get());
 	apple_nvme_set_reset_ready(anv, false);
 	flush_delayed_work(&anv->flush_dwork);
 	if (apple_nvme_disable(anv, true))
@@ -4230,6 +4319,8 @@ static int apple_nvme_resume(struct device *dev)
 			apple_sleep_coproc_set_ready(dev, false);
 		if (anv->s2idle_power_off) {
 			apple_sleep_s2idle_arm_ans(dev, false);
+			if (anv->sart)
+				apple_sart_discard_early(anv->sart);
 			anv->s2idle_power_off = false;
 		}
 		anv->sleep_idled = false;
@@ -4734,6 +4825,8 @@ static const struct apple_nvme_hw apple_nvme_t6040_hw = {
  */
 static const struct apple_nvme_hw apple_nvme_t6050_hw = {
 	.m5_sleep = &apple_nvme_t6050_sleep_policy,
+	/* Leave 10 s of the default 30 s WD2 interval for platform poweroff. */
+	.poweroff_budget_ms = 20000,
 	.has_lsq_nvmmu = true,
 	.has_separate_nvmmu = true,
 	.needs_ioq_registers = true,

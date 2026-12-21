@@ -345,6 +345,39 @@ impl ForeignTsWriters {
             }
         }
     }
+    pub(crate) fn can_record_fences(&mut self, fences: &[Option<Fence>]) -> bool {
+        self.prune();
+        let mut ctxs = [0u64; FOREIGN_TS_MAX];
+        let mut n = 0usize;
+        for f in self.fences.iter().flatten() {
+            let (ctx, _) = shim::fence_context_seqno(f.raw());
+            ctxs[n] = ctx;
+            n += 1;
+        }
+        for f in fences.iter().flatten() {
+            // SAFETY: `f` is a live `Fence` held in `fences`.
+            if !unsafe { fence::fw_source(f.raw()) }.is_some_and(|s| s.has_host_ts)
+                || shim::fence_is_signaled(f.raw())
+            {
+                continue;
+            }
+            let (ctx, _) = shim::fence_context_seqno(f.raw());
+            if ctxs[..n].contains(&ctx) { continue; }
+            if n >= FOREIGN_TS_MAX { return false; }
+            ctxs[n] = ctx;
+            n += 1;
+        }
+        true
+    }
+    pub(crate) fn record_fences(&mut self, fences: &[Option<Fence>]) {
+        self.prune();
+        for f in fences.iter().flatten() {
+            // SAFETY: `f` is a live `Fence` held in `fences`.
+            if unsafe { fence::fw_source(f.raw()) }.is_some_and(|s| s.has_host_ts) {
+                self.insert(f);
+            }
+        }
+    }
     pub(crate) fn first_pending(&mut self) -> Option<Fence> {
         self.prune();
         self.fences.iter().flatten().next().cloned()
@@ -437,6 +470,42 @@ pub(crate) const fn g17p_fw_wait_representable(
 // dependency on both render rings, leaving no slot for a third fence.
 fn paired_waits_fit(local: usize, foreign: usize, own: bool) -> bool {
     local + foreign + usize::from(own) <= 2
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_non_m5_render_producers(
+    comp_slot: &StampSlot,
+    other_slot: Option<&StampSlot>,
+    fw_waits: &FwWaits,
+    rend_slot: &StampSlot,
+    paired_hal200: bool,
+    stamp_val: u64,
+    producer: Option<Fence>,
+    other_stamp: Option<u64>,
+) -> [Option<Fence>; 2] {
+    if let Some(p) = producer.as_ref() {
+        comp_slot.note_firmware_consumer(p);
+        rend_slot.set_producer(stamp_val, p);
+    }
+    let mut saved = [producer, None];
+    if paired_hal200 {
+        if let (Some(slot), Some(stamp)) = (other_slot, other_stamp) {
+            if let Some(p) = slot.pending_fence(stamp) {
+                slot.note_firmware_consumer(&p);
+                rend_slot.set_producer(stamp_val, &p);
+                saved[1] = Some(p);
+            }
+        }
+    }
+    if let Some(p) = fw_waits.first_foreign_fence(None) {
+        rend_slot.set_producer(stamp_val, &p);
+        if !saved.iter().flatten().any(|s| s.raw() == p.raw()) {
+            if let Some(dst) = saved.iter_mut().find(|slot| slot.is_none()) {
+                *dst = Some(p);
+            }
+        }
+    }
+    saved
 }
 
 pub(crate) const fn prepare_on_worker(ready: bool, from_kick: bool) -> bool { !ready && from_kick }
@@ -3509,6 +3578,30 @@ pub(crate) fn ts_barrier(prior: bool, writers: &[Option<Fence>]) -> TsBarrier {
     }
 }
 
+pub(crate) fn tier3_compute_ts_barrier(
+    compute_flags: u32,
+    prior_render: u64,
+    prior_compute: u64,
+    render_ts_fence: &mut Option<Fence>,
+    comp_ts_fence: &mut Option<Fence>,
+    foreign_ts_writers: &mut ForeignTsWriters,
+) -> Option<Fence> {
+    if !compute_needs_ts_barrier(true, compute_flags) {
+        return None;
+    }
+    match ts_barrier(prior_render != 0, core::slice::from_ref(render_ts_fence)) {
+        TsBarrier::Clear => *render_ts_fence = None,
+        TsBarrier::Pass => {}
+        TsBarrier::Wait(rf) => return Some(rf),
+    }
+    match ts_barrier(prior_compute != 0, core::slice::from_ref(comp_ts_fence)) {
+        TsBarrier::Clear => *comp_ts_fence = None,
+        TsBarrier::Pass => {}
+        TsBarrier::Wait(cf) => return Some(cf),
+    }
+    foreign_ts_writers.first_pending()
+}
+
 enum WnClaimed<'a> {
     Claimed(WnClaim<'a>),
     Busy(Option<Fence>),
@@ -6327,6 +6420,8 @@ struct QueueInner {
     tier3_comp_fence: Option<Fence>,
     tier3_comp_qi: Option<usize>,
     tier3_render_fence: Option<Fence>,
+    tier3_comp_ts_fence: Option<Fence>,
+    tier3_render_ts_fence: Option<Fence>,
     last_comp_kick: [Option<(u32, u64)>; COMPUTE_CHANNELS_MAX],
     last_fs_kick: [Option<(u32, u64)>; RENDER_PAIRS_MAX],
     render_live: Option<KVVec<Option<LiveRender>>>,
@@ -6583,12 +6678,28 @@ impl Drop for BudgetCharge {
     }
 }
 
+struct Tier3QueueLease(Arc<Firmware>);
+
+impl Tier3QueueLease {
+    fn acquire(fw: Arc<Firmware>) -> Result<Self> {
+        fw.try_take_tier3_queue()?;
+        Ok(Self(fw))
+    }
+}
+
+impl Drop for Tier3QueueLease {
+    fn drop(&mut self) {
+        self.0.release_tier3_queue();
+    }
+}
+
 #[pin_data(PinnedDrop)]
 pub(crate) struct Queue {
     pub(crate) id: u32,
-    /// The compute QID this queue holds, [`NO_QID`] while it holds none: a G17P queue opened
-    /// when every QID was taken gets one at its first compute, and an idle queue's goes back
-    /// when another client needs one ([`park_idle_queue`]).
+    /// The compute QID this queue holds, [`NO_QID`] while it holds none: Tier 3 queues share
+    /// the firmware's fixed rings and never allocate a hardware QID; a G17P queue opened when
+    /// every QID was taken gets one at its first compute, and an idle queue's goes back when
+    /// another client needs one ([`park_idle_queue`]).
     qid: AtomicU32,
     event_id: u32,
     pub(crate) usc_exec_base: u64,
@@ -6609,6 +6720,7 @@ pub(crate) struct Queue {
     render_pairs: usize,
     compute_policy: Option<M5Policy>,
     fw: Arc<Firmware>,
+    _tier3_lease: Option<Tier3QueueLease>,
     dev: ARef<AuroraDrmDevice>,
     ring_bo: ARef<AuroraBo>,
     progress_bo: ARef<AuroraBo>,
@@ -7710,10 +7822,11 @@ impl Queue {
             }
             replay_members.reserve(fence::STAMP_RING_SIZE, GFP_KERNEL)?;
         }
-        let ring_bo = gem::create_internal_bo(ddev, total_ring_bo_size, false)?;
+        let ledger = ddev.registration_data_with(|reg| reg.ledger.clone());
+        let ring_bo = gem::create_internal_bo(ddev, total_ring_bo_size, false, &ledger, mem)?;
         let ring_mmap_offset = ring_bo.create_mmap_offset()?;
         let ring_vmap = ring_bo.owned_vmap::<0>()?;
-        let progress_bo = gem::create_internal_bo(ddev, PAGE_SIZE, true)?;
+        let progress_bo = gem::create_internal_bo(ddev, PAGE_SIZE, true, &ledger, mem)?;
         let progress_mmap_offset = progress_bo.create_mmap_offset()?;
         let progress_vmap = progress_bo.owned_vmap::<PAGE_SIZE>()?;
         let ring_ptr = ring_vmap.addr.cast::<u8>();
@@ -7741,12 +7854,21 @@ impl Queue {
         let comp_log = ComputeLog::new()?;
         /* A G17P queue opened while every compute QID is taken gets one at its first compute
          * (`Queue::compute_qid`), so the device takes more open queues than QIDs. */
+        let tier3_lease = if spec.is_tier3() {
+            Some(Tier3QueueLease::acquire(fw.clone())?)
+        } else {
+            None
+        };
         let parkable = fw.is_g17p();
         if parkable && fw.sksm_queue_count() >= crate::fw::SKSM_QUEUE_LIMIT { return Err(ENOSPC); }
-        let qid = match fw.alloc_qid() {
-            Ok(qid) => qid,
-            Err(e) if e == ENOSPC && parkable => NO_QID,
-            Err(e) => return Err(e),
+        let qid = if spec.is_tier3() {
+            NO_QID
+        } else {
+            match fw.alloc_qid() {
+                Ok(qid) => qid,
+                Err(e) if e == ENOSPC && parkable => NO_QID,
+                Err(e) => return Err(e),
+            }
         };
         let (event_id, mut classic_comp, user_stamp_cpu, stamp_base) = if spec.is_classic() {
             let pipe = match fw.checkout_classic_comp_pipe(qid) {
@@ -7816,6 +7938,7 @@ impl Queue {
                 num_cores: num_cores.max(1),
                 compute_policy: if spec.is_m5_family() { compute_policy } else { None },
                 fw,
+                _tier3_lease: tier3_lease,
                 dev: ARef::from(&**ddev),
                 ring_bo,
                 progress_bo,
@@ -7847,6 +7970,7 @@ impl Queue {
                     ring_computes: 0, computes_published: 0, comp_log, qid_claim: Some(qid_claim),
                     sksm_render_claim: None, last_use_ns: [0; 2], last_was_compute: true,
                     tier3_comp_fence: None, tier3_comp_qi: None, tier3_render_fence: None,
+                    tier3_comp_ts_fence: None, tier3_render_ts_fence: None,
                     last_comp_kick: [None; COMPUTE_CHANNELS_MAX],
                     last_fs_kick: [None; RENDER_PAIRS_MAX], render_live, render_live_seq: 0,
                     pending_render_ts: false, pending_comp_ts: false,
@@ -10348,28 +10472,15 @@ impl Queue {
             paired_hal200: bool, stamp_val: u64, producer: Option<Fence>,
             other_stamp: Option<u64>,
         ) {
-            if let Some(p) = producer.as_ref() {
-                q.stamp_slot.note_firmware_consumer(p);
-                rend_slot.set_producer(stamp_val, p);
-            }
-            let mut saved = [producer, None];
-            if paired_hal200 {
-                let other = if other_pair == 0 { Some(&*q.render_stamp_slot) } else {
+            let other = paired_hal200.then(|| {
+                if other_pair == 0 { Some(&*q.render_stamp_slot) } else {
                     g.render_sibling.as_ref().map(|s| &*s.slot)
-                };
-                if let (Some(slot), Some(stamp)) = (other, other_stamp) {
-                    if let Some(p) = slot.pending_fence(stamp) {
-                        slot.note_firmware_consumer(&p);
-                        rend_slot.set_producer(stamp_val, &p);
-                        saved[1] = Some(p);
-                    }
                 }
-                if let Some(p) = fw_waits.first_foreign_fence(None) {
-                    rend_slot.set_producer(stamp_val, &p);
-                    let index = usize::from(saved[0].is_some());
-                    saved[index] = Some(p);
-                }
-            }
+            }).flatten();
+            let saved = collect_non_m5_render_producers(
+                &q.stamp_slot, other, fw_waits, rend_slot, paired_hal200, stamp_val, producer,
+                other_stamp,
+            );
             g.retain(render_engine(rend_pair), stamp_val, cmd, saved);
         }
         if !is_m5 {
@@ -10739,7 +10850,21 @@ impl Queue {
             .iter()
             .position(|(end, _)| *end == cmd.end_cons)
             .map(|pos| ts_list.swap_remove(pos).1);
+        let had_ts = ts_node.is_some();
         let res = if is_compute {
+            if let Some(wf) = tier3_compute_ts_barrier(
+                cmd.compute.compute_flags,
+                cmd.compute.prior_render,
+                cmd.compute.prior_compute,
+                &mut g.tier3_render_ts_fence,
+                &mut g.tier3_comp_ts_fence,
+                &mut g.foreign_ts_writers,
+            ) {
+                if let Some(ts) = ts_node {
+                    let _ = ts_list.push((cmd.end_cons, ts), GFP_KERNEL);
+                }
+                return Ok(Tier3Submit::Wait(wf));
+            }
             let mut sticky_qi = g
                 .tier3_comp_fence
                 .as_ref()
@@ -10753,10 +10878,9 @@ impl Queue {
             } else {
                 crate::v27_2_rt::Tier3HwWaits::new(gen)
             };
-            let cmd_no_query = no_query_access
-                || (cmd.compute.compute_flags
-                    & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS)
-                    != 0;
+            let cmd_no_query = (cmd.compute.compute_flags
+                & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS)
+                != 0;
             if Self::tier3_compute_waits_prior_render(cmd) {
                 if let Some(f) = g
                     .tier3_render_fence
@@ -10872,8 +10996,14 @@ impl Queue {
         if let Ok(Tier3Submit::Submitted(ref f)) = res {
             if is_compute {
                 g.tier3_comp_fence = Some(f.clone());
+                if had_ts {
+                    g.tier3_comp_ts_fence = Some(f.clone());
+                }
             } else {
                 g.tier3_render_fence = Some(f.clone());
+                if had_ts {
+                    g.tier3_render_ts_fence = Some(f.clone());
+                }
             }
         }
         res
@@ -10927,8 +11057,10 @@ impl Queue {
             )
         }) {
             Some((hw, fences))
-                if hw.is_empty() || Self::tier3_has_gpu_cmd(&d.cmds[d.next..]) =>
+                if (hw.is_empty() || Self::tier3_has_gpu_cmd(&d.cmds[d.next..]))
+                    && g.foreign_ts_writers.can_record_fences(&fences) =>
             {
+                g.foreign_ts_writers.record_fences(&fences);
                 (hw, fences)
             }
             _ => {
@@ -11149,6 +11281,7 @@ impl Queue {
         let mut ext_fences: [Option<Fence>; crate::v27_2_rt::TIER3_MAX_EXT_BARRIERS] =
             [const { None }; crate::v27_2_rt::TIER3_MAX_EXT_BARRIERS];
         let mut ext_applied_mask = 0u8;
+        let k_no_query = deferred_no_query_access(kick_no_query_access, &cmds);
         let mut must_defer = !g.backlog[0].is_empty();
         if !must_defer && (!waits.is_empty() || !inputs.is_empty()) {
             match self.fw.tier3_source_gen().and_then(|gen| {
@@ -11157,11 +11290,15 @@ impl Queue {
                     &inputs,
                     self.vm.id,
                     gen,
-                    kick_no_query_access,
+                    k_no_query,
                     !Self::tier3_has_render_cmd(&cmds),
                 )
             }) {
-                Some((hw, fences)) if hw.is_empty() || Self::tier3_has_gpu_cmd(&cmds) => {
+                Some((hw, fences))
+                    if (hw.is_empty() || Self::tier3_has_gpu_cmd(&cmds))
+                        && g.foreign_ts_writers.can_record_fences(&fences) =>
+                {
+                    g.foreign_ts_writers.record_fences(&fences);
                     ext_waits = hw;
                     ext_fences = fences;
                 }
@@ -15222,6 +15359,8 @@ impl Queue {
         if self.spec.is_tier3() {
             let (cf, rf) = {
                 let mut g = self.inner.lock();
+                g.tier3_comp_ts_fence = None;
+                g.tier3_render_ts_fence = None;
                 (g.tier3_comp_fence.take(), g.tier3_render_fence.take())
             };
             let mut quarantined = false;
@@ -15645,6 +15784,101 @@ mod render_overlap_tests {
         assert!(should_defer_tvb(&Ok(()), 10, 20));
         assert!(should_defer_tvb(&Err(ENOMEM), 20, 20));
         assert!(should_defer_tvb(&Err(ENOSPC), 20, 20));
+    }
+    #[test]
+    fn test_non_m5_render_retains_foreign_fence() {
+        let mk_slot = |qid| {
+            Arc::pin_init(StampSlot::new(qid, core::ptr::null_mut()), GFP_KERNEL).unwrap()
+        };
+        let export = |f: &Fence, qid: u32, ts: u64, render: bool| {
+            fence::export_source(
+                f,
+                FwSource { qid, ts, render, vm: 7, gen: 1, has_host_ts: false },
+            );
+        };
+
+        /*
+         * Single-pair HAL200 (paired_hal200 == false, e.g. T6041 with one render pair):
+         * both a local compute producer and a foreign cross-queue FwWaits producer must be
+         * stored in Retained.producers and attached to rend_slot.set_producer().
+         */
+        let comp_slot = mk_slot(32);
+        let foreign_slot = mk_slot(33);
+        let rend_slot = mk_slot(1);
+        let (local_comp, s_comp) = comp_slot.push(true).unwrap();
+        let (foreign, _s_for) = foreign_slot.push(true).unwrap();
+        export(&foreign, 33, 5, false);
+        let mut fw_waits = FwWaits::new();
+        assert!(fw_waits.adopt(&foreign, 7, false));
+        assert!(g17p_fw_wait_representable(fw_waits.live_foreign_count(None), false));
+
+        let (rend_f, s_rend) = rend_slot.push(false).unwrap();
+        let saved = collect_non_m5_render_producers(
+            &comp_slot, None, &fw_waits, &rend_slot, false, s_rend,
+            Some(local_comp.clone()), None,
+        );
+        let retained = Retained { stamp: s_rend, cmd: DecodedCmd::zeroed(), producers: saved };
+        assert_eq!(retained.producers[0].as_ref().map(|f| f.raw()), Some(local_comp.raw()));
+        assert_eq!(retained.producers[1].as_ref().map(|f| f.raw()), Some(foreign.raw()));
+
+        /* Fault on the foreign producer must cancel the render even when local compute passes. */
+        assert_eq!(comp_slot.retire_hardirq(s_comp, 1), 1);
+        foreign_slot.abort_all(EIO);
+        assert_eq!(rend_slot.retire_hardirq(s_rend, 2), 1);
+        assert_eq!(shim::fence_error(rend_f.raw()), ECANCELED.to_errno());
+
+        /* Single-pair with no local compute producer stores the foreign fence in slot 0. */
+        let foreign_slot2 = mk_slot(34);
+        let (foreign2, _) = foreign_slot2.push(true).unwrap();
+        export(&foreign2, 34, 6, false);
+        let mut fw_waits2 = FwWaits::new();
+        assert!(fw_waits2.adopt(&foreign2, 7, false));
+        let (rend_f2, s_rend2) = rend_slot.push(false).unwrap();
+        let saved2 = collect_non_m5_render_producers(
+            &comp_slot, None, &fw_waits2, &rend_slot, false, s_rend2, None, None,
+        );
+        assert_eq!(saved2[0].as_ref().map(|f| f.raw()), Some(foreign2.raw()));
+        assert!(saved2[1].is_none());
+        foreign_slot2.abort_all(EIO);
+        assert_eq!(rend_slot.retire_hardirq(s_rend2, 3), 1);
+        assert_eq!(shim::fence_error(rend_f2.raw()), ECANCELED.to_errno());
+
+        /*
+         * Paired HAL200 (paired_hal200 == true) with sibling render producer in saved[1]
+         * and no local compute producer places the foreign fence in saved[0], and when both
+         * slots are already occupied it neither overflows nor clobbers saved[1].
+         */
+        let other_slot = mk_slot(3);
+        let foreign_slot3 = mk_slot(35);
+        let (other_f, s_other) = other_slot.push(false).unwrap();
+        let (foreign3, _) = foreign_slot3.push(true).unwrap();
+        export(&foreign3, 35, 7, false);
+        let mut fw_waits3 = FwWaits::new();
+        assert!(fw_waits3.adopt(&foreign3, 7, false));
+        let (rend_f3, s_rend3) = rend_slot.push(false).unwrap();
+        let saved3 = collect_non_m5_render_producers(
+            &comp_slot, Some(&other_slot), &fw_waits3, &rend_slot, true, s_rend3,
+            None, Some(s_other),
+        );
+        assert_eq!(saved3[0].as_ref().map(|f| f.raw()), Some(foreign3.raw()));
+        assert_eq!(saved3[1].as_ref().map(|f| f.raw()), Some(other_f.raw()));
+
+        let (local_comp2, _) = comp_slot.push(true).unwrap();
+        let (rend_f4, s_rend4) = rend_slot.push(false).unwrap();
+        let saved4 = collect_non_m5_render_producers(
+            &comp_slot, Some(&other_slot), &fw_waits3, &rend_slot, true, s_rend4,
+            Some(local_comp2.clone()), Some(s_other),
+        );
+        assert_eq!(saved4[0].as_ref().map(|f| f.raw()), Some(local_comp2.raw()));
+        assert_eq!(saved4[1].as_ref().map(|f| f.raw()), Some(other_f.raw()));
+
+        foreign_slot3.abort_all(EIO);
+        assert_eq!(rend_slot.retire_hardirq(s_rend3, 4), 1);
+        assert_eq!(shim::fence_error(rend_f3.raw()), ECANCELED.to_errno());
+        assert_eq!(rend_slot.retire_hardirq(s_rend4, 5), 1);
+        assert_eq!(shim::fence_error(rend_f4.raw()), 0);
+        other_slot.abort_all(ECANCELED);
+        comp_slot.abort_all(ECANCELED);
     }
 }
 

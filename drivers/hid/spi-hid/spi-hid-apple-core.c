@@ -16,7 +16,9 @@
 
 //#define DEBUG 2
 
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_SPI_HID_APPLE_KUNIT_TEST) && !defined(MODULE)
 #include <kunit/static_stub.h>
+#endif
 #include <linux/atomic.h>
 #include <linux/crc16.h>
 #include <linux/delay.h>
@@ -1051,6 +1053,7 @@ static void spihid_process_read(struct spihid_apple *spihid)
 		if (length < sizeof(struct spihid_msg_hdr) + sizeof(__le16)) {
 			if (length == sizeof(spi_hid_apple_booted) &&
 			    !memcmp(pkt->data, spi_hid_apple_booted, length)) {
+				spihid_reset_report(&spihid->report);
 				if (!spihid->status_booted) {
 					spihid->status_booted = true;
 					wake_up_interruptible(&spihid->wait);
@@ -1156,8 +1159,10 @@ static int spihid_register_hid_device(struct spihid_apple *spihid,
 	char *suffix;
 	struct hid_device *hid;
 
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_SPI_HID_APPLE_KUNIT_TEST) && !defined(MODULE)
 	KUNIT_STATIC_STUB_REDIRECT(spihid_register_hid_device, spihid, iface,
 				   device);
+#endif
 
 	iface->id = device;
 
@@ -1496,6 +1501,7 @@ static int spihid_apple_core_suspend_common(struct device *dev,
 		dev_warn(dev, "Failed to enable irq wake: %d\n", ret);
 	}
 
+	spihid_reset_report(&spihid->report);
 	spihid_set_power(spihid, SPIHID_PWR_OFF);
 	spihid->ops->power_off(spihid->ops);
 
@@ -1605,6 +1611,6 @@ MODULE_DESCRIPTION("Apple SPI HID transport driver");
 MODULE_AUTHOR("Janne Grunau <j@jannau.net>");
 MODULE_LICENSE("GPL");
 
-#if IS_ENABLED(CONFIG_SPI_HID_APPLE_KUNIT_TEST)
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_SPI_HID_APPLE_KUNIT_TEST) && !defined(MODULE)
 #include "spi-hid-apple-test.c"
 #endif

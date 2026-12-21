@@ -563,6 +563,18 @@ ASAHI_TESTS = {
                                    'allow-igpu-flr-policy', 'allow-vf-flr-policy',
                                    'drop-bios-flr-disable',
                                    'flr-registered-after-ggtt'), out()),
+    'xe-dgfx-deep-resume-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-state-saved-guard',
+                                   'drop-rpm-state-saved-guard',
+                                   'skip-log-memset',
+                                   'skip-log-stats-reset',
+                                   'drop-gt-resume-log-reset',
+                                   'swap-mcr-pat-order', 'mocs-after-guc-load',
+                                   'drop-pm-lmem-wait', 'drop-pm-ggtt-clear',
+                                   'drop-pm-pre-gt-inval', 'drop-pm-ggtt-inval',
+                                   'drop-rpm-lmem-wait', 'drop-rpm-ggtt-clear',
+                                   'drop-rpm-pre-gt-inval',
+                                   'drop-rpm-ggtt-inval'), out()),
     'j613-mtp-s2idle-tests.py': [([], PASS)],
     'legacy-progress-tests.py': [([], PASS)],
     'legacy-probe-compat-tests.py': [([], PASS)]
@@ -620,6 +632,10 @@ ASAHI_TESTS = {
                                    'guc-hwconfig-smem-instead-of-vram',
                                    'drop-vf-smem-guard-hwconfig',
                                    'drop-guc-upload-wmb'), out()),
+    'xe-ggtt-tlb-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-ggtt-engine-inval',
+                                   'engine-inval-guc-only',
+                                   'drop-submission-guard'), out()),
     'queue-priority-tests.py': [([], PASS)],
     # The old revision reports a DART fault that clears before the second latch read as success.
     'ane-tm-transient-fault-tests.py': [([], PASS),
@@ -650,6 +666,7 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-alpha-floor', 'drop-contrast-check', 'drop-size-floor',
                                    'drop-bounds-check', 'drop-sprite-ctm-check'), out()),
     'aop-bootargs-tests.py': [([], PASS)],
+    'aop-voicetrigger-tests.py': [([], PASS)],
     # 24dc422773c9 registers another child device for each repeated service announcement.
     'aop-service-tests.py': [([], PASS),
                              (['--old-ref', '24dc422773c9beb9e99ee9e1ab713e9d6abb1e7b'], PASS)]

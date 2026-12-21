@@ -672,8 +672,9 @@ static s32 brcmf_p2p_escan(struct brcmf_p2p_info *p2p, u32 num_chans,
 {
 	struct brcmf_pub *drvr = p2p->cfg->pub;
 	s32 ret = 0;
-	s32 memsize = offsetof(struct brcmf_p2p_scan_le,
-			       eparams.params_le.channel_list);
+	size_t hdr_size = offsetof(struct brcmf_p2p_scan_le,
+				   eparams.params_le.channel_list);
+	size_t memsize;
 	s32 nprobes;
 	s32 active;
 	u32 i;
@@ -682,7 +683,13 @@ static s32 brcmf_p2p_escan(struct brcmf_p2p_info *p2p, u32 num_chans,
 	struct brcmf_p2p_scan_le *p2p_params;
 	struct brcmf_scan_params_le *sparams;
 
-	memsize += num_chans * sizeof(__le16);
+	if (num_chans > BRCMF_SCAN_PARAMS_COUNT_MASK ||
+	    num_chans > (BRCMF_DCMD_MAXLEN - hdr_size) / sizeof(__le16))
+		return -EINVAL;
+	if (num_chans && !chanspecs)
+		return -EINVAL;
+
+	memsize = hdr_size + num_chans * sizeof(__le16);
 	memblk = kzalloc(memsize, GFP_KERNEL);
 	if (!memblk)
 		return -ENOMEM;
@@ -850,14 +857,19 @@ static s32 brcmf_p2p_run_escan(struct brcmf_cfg80211_info *cfg,
 					   IEEE80211_CHAN_NO_IR))
 				continue;
 
-			chanspecs[i] = channel_to_chanspec(&p2p->cfg->d11inf,
-							   chan);
+			chanspecs[num_nodfs] =
+				channel_to_chanspec(&p2p->cfg->d11inf, chan);
 			brcmf_dbg(INFO, "%d: chan=%d, channel spec=%x\n",
-				  num_nodfs, chan->hw_value, chanspecs[i]);
+				  num_nodfs, chan->hw_value,
+				  chanspecs[num_nodfs]);
 			num_nodfs++;
 		}
-		err = brcmf_p2p_escan(p2p, num_nodfs, chanspecs, search_state,
-				      P2PAPI_BSSCFG_DEVICE);
+		if (!num_nodfs)
+			err = -EINVAL;
+		else
+			err = brcmf_p2p_escan(p2p, num_nodfs, chanspecs,
+					      search_state,
+					      P2PAPI_BSSCFG_DEVICE);
 		kfree(chanspecs);
 	}
 exit:
@@ -878,7 +890,7 @@ exit:
  */
 static s32 brcmf_p2p_find_listen_channel(const u8 *ie, u32 ie_len)
 {
-	u8 channel_ie[5];
+	u8 channel_ie[5] = {};
 	s32 listen_channel;
 	s32 err;
 
@@ -887,6 +899,8 @@ static s32 brcmf_p2p_find_listen_channel(const u8 *ie, u32 ie_len)
 				    channel_ie, sizeof(channel_ie));
 	if (err < 0)
 		return err;
+	if (err < (s32)sizeof(channel_ie))
+		return -EINVAL;
 
 	/* listen channel subel length format:     */
 	/* 3(country) + 1(op. class) + 1(chan num) */
@@ -1251,6 +1265,7 @@ bool brcmf_p2p_scan_finding_common_channel(struct brcmf_cfg80211_info *cfg,
 	struct brcmf_p2p_info *p2p = &cfg->p2p;
 	struct afx_hdl *afx_hdl = &p2p->afx_hdl;
 	struct brcmu_chan ch;
+	u32 bi_len, ie_offset, ie_length;
 	u8 *ie;
 	s32 err;
 	u8 p2p_dev_addr[ETH_ALEN];
@@ -1265,17 +1280,26 @@ bool brcmf_p2p_scan_finding_common_channel(struct brcmf_cfg80211_info *cfg,
 		return true;
 	}
 
-	ie = ((u8 *)bi) + le16_to_cpu(bi->ie_offset);
+	bi_len = le32_to_cpu(bi->length);
+	ie_offset = le16_to_cpu(bi->ie_offset);
+	ie_length = le32_to_cpu(bi->ie_length);
+	if (bi_len < sizeof(*bi) || ie_offset < sizeof(*bi) ||
+	    ie_offset > bi_len || ie_length > bi_len - ie_offset)
+		return true;
+
+	ie = ((u8 *)bi) + ie_offset;
 	memset(p2p_dev_addr, 0, sizeof(p2p_dev_addr));
-	err = cfg80211_get_p2p_attr(ie, le32_to_cpu(bi->ie_length),
+	err = cfg80211_get_p2p_attr(ie, ie_length,
 				    IEEE80211_P2P_ATTR_DEVICE_INFO,
 				    p2p_dev_addr, sizeof(p2p_dev_addr));
-	if (err < 0)
-		err = cfg80211_get_p2p_attr(ie, le32_to_cpu(bi->ie_length),
+	if (err < ETH_ALEN) {
+		memset(p2p_dev_addr, 0, sizeof(p2p_dev_addr));
+		err = cfg80211_get_p2p_attr(ie, ie_length,
 					    IEEE80211_P2P_ATTR_DEVICE_ID,
 					    p2p_dev_addr, sizeof(p2p_dev_addr));
-	if ((err >= 0) &&
-	    (ether_addr_equal(p2p_dev_addr, afx_hdl->tx_dst_addr))) {
+	}
+	if (err >= ETH_ALEN &&
+	    ether_addr_equal(p2p_dev_addr, afx_hdl->tx_dst_addr)) {
 		if (!bi->ctl_ch) {
 			ch.chspec = le16_to_cpu(bi->chanspec);
 			cfg->d11inf.decchspec(&ch);
@@ -1756,6 +1780,10 @@ bool brcmf_p2p_send_action_frame(struct brcmf_if *ifp,
 	u32 requested_dwell = le32_to_cpu(af_params->dwell_time);
 	action_frame = &af_params->action_frame;
 	action_frame_len = le16_to_cpu(action_frame->len);
+
+	if (action_frame_len < DOT11_ACTION_HDR_LEN ||
+	    action_frame_len > sizeof(action_frame->data))
+		return false;
 
 	brcmf_p2p_print_actframe(true, action_frame->data, action_frame_len);
 
@@ -2565,4 +2593,307 @@ void brcmf_p2p_detach(struct brcmf_p2p_info *p2p)
 	/* just set it all to zero */
 	memset(p2p, 0, sizeof(*p2p));
 }
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && \
+	!defined(MODULE)
+#include <kunit/test.h>
+#include "bus.h"
+#include "proto.h"
+
+struct brcmf_p2p_kunit_ctx {
+	u32 p2p_scan_calls;
+	u32 last_channel_num;
+	u16 last_chanspecs[8];
+	u32 last_chanspec_cnt;
+};
+
+static struct brcmf_p2p_kunit_ctx brcmf_p2p_kunit_state;
+
+static int brcmf_p2p_kunit_set_dcmd(struct brcmf_pub *drvr, int ifidx,
+				    uint cmd, void *buf, uint len, int *fwerr)
+{
+	char *name = buf;
+	size_t namelen;
+	u8 *payload;
+	u32 payload_len;
+
+	if (fwerr)
+		*fwerr = 0;
+
+	if (cmd != BRCMF_C_SET_VAR || !len)
+		return 0;
+
+	namelen = strnlen(name, len);
+	if (namelen >= len)
+		return 0;
+
+	payload = (u8 *)buf + namelen + 1;
+	payload_len = len - namelen - 1;
+
+	if (!strcmp(name, "p2p_scan")) {
+		size_t hdr_len = offsetof(struct brcmf_p2p_scan_le,
+					  eparams.params_le.channel_list);
+
+		brcmf_p2p_kunit_state.p2p_scan_calls++;
+		if (payload_len >= hdr_len) {
+			struct brcmf_p2p_scan_le *scan =
+				(struct brcmf_p2p_scan_le *)payload;
+			u32 n = le32_to_cpu(scan->eparams.params_le.channel_num) &
+				BRCMF_SCAN_PARAMS_COUNT_MASK;
+			u32 avail = (payload_len - hdr_len) / sizeof(__le16);
+			u32 i;
+
+			brcmf_p2p_kunit_state.last_channel_num = n;
+			brcmf_p2p_kunit_state.last_chanspec_cnt =
+				min_t(u32, min(n, avail),
+				      ARRAY_SIZE(brcmf_p2p_kunit_state.last_chanspecs));
+			for (i = 0; i < brcmf_p2p_kunit_state.last_chanspec_cnt;
+			     i++)
+				brcmf_p2p_kunit_state.last_chanspecs[i] =
+					le16_to_cpu(scan->eparams.params_le.channel_list[i]);
+		}
+	}
+	return 0;
+}
+
+static void brcmf_p2p_kunit_init_env(struct kunit *test,
+				     struct brcmf_cfg80211_info **cfg_out,
+				     struct brcmf_if **ifp_out)
+{
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_pub *drvr;
+	struct wiphy *wiphy;
+	struct brcmf_bus *bus;
+	struct brcmf_proto *proto;
+	struct brcmf_cfg80211_vif *vif;
+	struct brcmf_if *ifp;
+
+	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy), GFP_KERNEL);
+	bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
+	proto = kunit_kzalloc(test, sizeof(*proto), GFP_KERNEL);
+	vif = kunit_kzalloc(test, sizeof(*vif), GFP_KERNEL);
+	ifp = kunit_kzalloc(test, sizeof(*ifp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	KUNIT_ASSERT_NOT_NULL(test, bus);
+	KUNIT_ASSERT_NOT_NULL(test, proto);
+	KUNIT_ASSERT_NOT_NULL(test, vif);
+	KUNIT_ASSERT_NOT_NULL(test, ifp);
+
+	mutex_init(&drvr->proto_block);
+	proto->set_dcmd = brcmf_p2p_kunit_set_dcmd;
+	drvr->proto = proto;
+	drvr->bus_if = bus;
+	drvr->config = cfg;
+	drvr->wiphy = wiphy;
+	bus->drvr = drvr;
+	bus->state = BRCMF_BUS_UP;
+
+	cfg->pub = drvr;
+	cfg->p2p.cfg = cfg;
+	cfg->d11inf.io_type = BRCMU_D11AC_IOTYPE;
+	brcmu_d11_attach(&cfg->d11inf);
+	INIT_LIST_HEAD(&cfg->vif_list);
+
+	vif->ifp = ifp;
+	ifp->drvr = drvr;
+	ifp->vif = vif;
+	cfg->p2p.bss_idx[P2PAPI_BSSCFG_DEVICE].vif = vif;
+	cfg->p2p.bss_idx[P2PAPI_BSSCFG_PRIMARY].vif = vif;
+
+	memset(&brcmf_p2p_kunit_state, 0, sizeof(brcmf_p2p_kunit_state));
+
+	*cfg_out = cfg;
+	*ifp_out = ifp;
+}
+
+static void brcmf_p2p_run_escan_packs_nodfs_test(struct kunit *test)
+{
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_if *ifp;
+	struct cfg80211_scan_request *req;
+	struct ieee80211_channel ch_dfs = {
+		.band = NL80211_BAND_5GHZ,
+		.center_freq = 5260,
+		.hw_value = 52,
+		.flags = IEEE80211_CHAN_RADAR,
+	};
+	struct ieee80211_channel ch_6 = {
+		.band = NL80211_BAND_2GHZ,
+		.center_freq = 2437,
+		.hw_value = 6,
+	};
+	struct ieee80211_channel ch_11 = {
+		.band = NL80211_BAND_2GHZ,
+		.center_freq = 2462,
+		.hw_value = 11,
+	};
+	u16 expected_ch6, expected_ch11;
+	s32 err;
+
+	brcmf_p2p_kunit_init_env(test, &cfg, &ifp);
+	req = kunit_kzalloc(test, struct_size(req, channels, 3), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, req);
+
+	req->n_channels = 3;
+	req->channels[0] = &ch_dfs;
+	req->channels[1] = &ch_6;
+	req->channels[2] = &ch_11;
+
+	expected_ch6 = channel_to_chanspec(&cfg->d11inf, &ch_6);
+	expected_ch11 = channel_to_chanspec(&cfg->d11inf, &ch_11);
+
+	err = brcmf_p2p_run_escan(cfg, ifp, req);
+	KUNIT_EXPECT_EQ(test, err, 0);
+	KUNIT_EXPECT_EQ(test, brcmf_p2p_kunit_state.p2p_scan_calls, 1U);
+	KUNIT_EXPECT_EQ(test, brcmf_p2p_kunit_state.last_channel_num, 2U);
+	KUNIT_EXPECT_EQ(test, brcmf_p2p_kunit_state.last_chanspec_cnt, 2U);
+	KUNIT_EXPECT_EQ(test, brcmf_p2p_kunit_state.last_chanspecs[0],
+			expected_ch6);
+	KUNIT_EXPECT_EQ(test, brcmf_p2p_kunit_state.last_chanspecs[1],
+			expected_ch11);
+
+	/* All-DFS/NO_IR scan must be rejected instead of scanning all channels. */
+	memset(&brcmf_p2p_kunit_state, 0, sizeof(brcmf_p2p_kunit_state));
+	req->n_channels = 1;
+	req->channels[0] = &ch_dfs;
+	err = brcmf_p2p_run_escan(cfg, ifp, req);
+	KUNIT_EXPECT_EQ(test, err, -EINVAL);
+	KUNIT_EXPECT_EQ(test, brcmf_p2p_kunit_state.p2p_scan_calls, 0U);
+}
+
+static void brcmf_p2p_find_listen_channel_short_attr_test(struct kunit *test)
+{
+	/* WFA P2P IE with truncated 4-byte Listen Channel attribute (needs 5). */
+	static const u8 short_ie[] = {
+		WLAN_EID_VENDOR_SPECIFIC, 11,
+		0x50, 0x6f, 0x9a, 0x09,
+		IEEE80211_P2P_ATTR_LISTEN_CHANNEL, 0x04, 0x00,
+		'U', 'S', 0x04, 0x51,
+	};
+	/* Valid 5-byte Listen Channel attribute for social channel 6. */
+	static const u8 valid_ie[] = {
+		WLAN_EID_VENDOR_SPECIFIC, 12,
+		0x50, 0x6f, 0x9a, 0x09,
+		IEEE80211_P2P_ATTR_LISTEN_CHANNEL, 0x05, 0x00,
+		'U', 'S', 0x04, 0x51, SOCIAL_CHAN_2,
+	};
+
+	KUNIT_EXPECT_EQ(test,
+			brcmf_p2p_find_listen_channel(short_ie,
+						      sizeof(short_ie)),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_p2p_find_listen_channel(valid_ie,
+						      sizeof(valid_ie)),
+			SOCIAL_CHAN_2);
+}
+
+static void brcmf_p2p_scan_common_channel_bounds_test(struct kunit *test)
+{
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_if *ifp;
+	struct brcmf_bss_info_le *bi;
+	/* Truncated 3-byte DEVICE_INFO attribute (must not match 6-byte MAC). */
+	static const u8 trunc_dev_info_ie[] = {
+		WLAN_EID_VENDOR_SPECIFIC, 10,
+		0x50, 0x6f, 0x9a, 0x09,
+		IEEE80211_P2P_ATTR_DEVICE_INFO, 0x03, 0x00,
+		0x02, 0x11, 0x22,
+	};
+	/* Valid 6-byte DEVICE_ID attribute matching {0x02,0x11,0x22,0,0,0}. */
+	static const u8 valid_dev_id_ie[] = {
+		WLAN_EID_VENDOR_SPECIFIC, 13,
+		0x50, 0x6f, 0x9a, 0x09,
+		IEEE80211_P2P_ATTR_DEVICE_ID, 0x06, 0x00,
+		0x02, 0x11, 0x22, 0x00, 0x00, 0x00,
+	};
+	u8 *buf;
+
+	brcmf_p2p_kunit_init_env(test, &cfg, &ifp);
+	init_completion(&cfg->p2p.afx_hdl.act_frm_scan);
+	set_bit(BRCMF_P2P_STATUS_FINDING_COMMON_CHANNEL, &cfg->p2p.status);
+	memcpy(cfg->p2p.afx_hdl.tx_dst_addr,
+	       (const u8[]){ 0x02, 0x11, 0x22, 0x00, 0x00, 0x00 }, ETH_ALEN);
+
+	buf = kunit_kzalloc(test, sizeof(*bi) + 64, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	bi = (struct brcmf_bss_info_le *)buf;
+
+	/* Truncated 3-byte DEVICE_INFO must not match zero-padded MAC. */
+	cfg->p2p.afx_hdl.peer_chan = P2P_INVALID_CHANNEL;
+	bi->length = cpu_to_le32(sizeof(*bi) + sizeof(trunc_dev_info_ie));
+	bi->ie_offset = cpu_to_le16(sizeof(*bi));
+	bi->ie_length = cpu_to_le32(sizeof(trunc_dev_info_ie));
+	bi->ctl_ch = 6;
+	memcpy(buf + sizeof(*bi), trunc_dev_info_ie, sizeof(trunc_dev_info_ie));
+	brcmf_p2p_scan_finding_common_channel(cfg, bi);
+	KUNIT_EXPECT_EQ(test, cfg->p2p.afx_hdl.peer_chan, P2P_INVALID_CHANNEL);
+
+	/* ie_offset/ie_length past bi->length must be rejected. */
+	cfg->p2p.afx_hdl.peer_chan = P2P_INVALID_CHANNEL;
+	bi->length = cpu_to_le32(sizeof(*bi) + 4);
+	bi->ie_offset = cpu_to_le16(sizeof(*bi) + 16);
+	bi->ie_length = cpu_to_le32(sizeof(valid_dev_id_ie));
+	bi->ctl_ch = 11;
+	memcpy(buf + sizeof(*bi) + 16, valid_dev_id_ie,
+	       sizeof(valid_dev_id_ie));
+	brcmf_p2p_scan_finding_common_channel(cfg, bi);
+	KUNIT_EXPECT_EQ(test, cfg->p2p.afx_hdl.peer_chan, P2P_INVALID_CHANNEL);
+
+	/* Valid in-bounds DEVICE_ID must still match peer channel. */
+	cfg->p2p.afx_hdl.peer_chan = P2P_INVALID_CHANNEL;
+	bi->length = cpu_to_le32(sizeof(*bi) + sizeof(valid_dev_id_ie));
+	bi->ie_offset = cpu_to_le16(sizeof(*bi));
+	bi->ie_length = cpu_to_le32(sizeof(valid_dev_id_ie));
+	bi->ctl_ch = 11;
+	memcpy(buf + sizeof(*bi), valid_dev_id_ie, sizeof(valid_dev_id_ie));
+	brcmf_p2p_scan_finding_common_channel(cfg, bi);
+	KUNIT_EXPECT_EQ(test, cfg->p2p.afx_hdl.peer_chan, 11);
+}
+
+static void brcmf_p2p_escan_and_af_len_bounds_test(struct kunit *test)
+{
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_if *ifp;
+	struct brcmf_fil_af_params_le *af_params;
+	u16 *chans;
+	u32 too_many = (BRCMF_DCMD_MAXLEN / sizeof(__le16)) + 1;
+	s32 err;
+
+	brcmf_p2p_kunit_init_env(test, &cfg, &ifp);
+	chans = kunit_kcalloc(test, too_many, sizeof(*chans), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, chans);
+
+	err = brcmf_p2p_escan(&cfg->p2p, too_many, chans,
+			      WL_P2P_DISC_ST_SCAN, P2PAPI_BSSCFG_DEVICE);
+	KUNIT_EXPECT_EQ(test, err, -EINVAL);
+	KUNIT_EXPECT_EQ(test, brcmf_p2p_kunit_state.p2p_scan_calls, 0U);
+
+	af_params = kunit_kzalloc(test, sizeof(*af_params), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, af_params);
+	af_params->dwell_time = cpu_to_le32(0x12345678);
+	af_params->action_frame.len = cpu_to_le16(1);
+	KUNIT_EXPECT_FALSE(test, brcmf_p2p_send_action_frame(ifp, af_params));
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(af_params->dwell_time), 0x12345678U);
+}
+
+static struct kunit_case brcmf_p2p_kunit_cases[] = {
+	KUNIT_CASE(brcmf_p2p_run_escan_packs_nodfs_test),
+	KUNIT_CASE(brcmf_p2p_find_listen_channel_short_attr_test),
+	KUNIT_CASE(brcmf_p2p_scan_common_channel_bounds_test),
+	KUNIT_CASE(brcmf_p2p_escan_and_af_len_bounds_test),
+	{}
+};
+
+static struct kunit_suite brcmf_p2p_kunit_suite = {
+	.name = "brcmfmac-p2p",
+	.test_cases = brcmf_p2p_kunit_cases,
+};
+
+kunit_test_suite(brcmf_p2p_kunit_suite);
+#endif
 

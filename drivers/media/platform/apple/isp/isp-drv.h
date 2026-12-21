@@ -306,8 +306,11 @@ struct apple_isp_hw {
 	 */
 	unsigned int fw_idle_ms;
 
-	/* Expose Desk View (1920x1440 NV12, config 6 + tile GDC) as a second video device. */
+	/* Expose Desk View (1920x1440 NV12, config 6) as a second video device. */
 	bool desk_view;
+
+	/* Firmware has BesProc tile GDC hardware for Desk View dewarping. */
+	bool tile_gdc;
 
 	/* Offer 1080p60 / 720p60 / 480p60 from IMX958 sensor config 7 when fps60=Y. */
 	bool fps60;

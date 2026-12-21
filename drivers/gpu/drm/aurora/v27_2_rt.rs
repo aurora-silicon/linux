@@ -178,10 +178,11 @@ const TIER3_EPILOGUE_WAIT_US: i64 = 2000;
 /// Short hardirq hrtimer delay (nanoseconds) while firmware finishes its post-processing
 /// epilogue (`positions[0x00]` advancing after `fw_stamp`).
 pub(crate) const TIER3_EPILOGUE_RECHECK_NS: u64 = 10_000;
-/// Maximum consecutive 10 us epilogue rechecks (~80 us total) before falling back to
-/// exponential backoff, preventing a stopped DM with its stamp ahead of its cursor from
-/// keeping the hardirq timer firing at ~100 kHz.
-pub(crate) const TIER3_EPILOGUE_MAX_TRIES: u8 = 8;
+/// Maximum consecutive 10 us epilogue rechecks (~240 us total) before falling back to
+/// exponential backoff. With several jobs queued the cursor can trail the stamp by more
+/// than 120 us, and the limit must cover that. It still prevents a stopped DM with its
+/// stamp ahead of its cursor from keeping the hardirq timer firing at ~100 kHz.
+pub(crate) const TIER3_EPILOGUE_MAX_TRIES: u8 = 24;
 /// Fallback hardirq hrtimer delay (nanoseconds) armed after every Tier 3 doorbell ring.
 /// On G13G 27.2 firmware at queue depth >= 2, firmware coalesces notifications and can
 /// stop emitting Notification IRQs on the active slot. If a concurrent IRQ or timer

@@ -1161,6 +1161,11 @@ static void macaudio_vlimit_update(struct macaudio_snd_data *ma)
 			 * for the next resume.
 			 */
 			macaudio_vlimit_unlock(ma, false);
+			if (ma->cfg->amp == AMP_MAX98360A) {
+				/* Samples converted during the partial ramp must not play */
+				atomic_inc(&ma->sw_gain_lock_epoch);
+				schedule_work(&ma->sw_gain_stop_work);
+			}
 			return;
 		}
 		if (!unlock && ma->cfg->amp == AMP_MAX98360A) {

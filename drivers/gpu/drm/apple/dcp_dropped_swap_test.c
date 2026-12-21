@@ -1489,6 +1489,82 @@ static void unplugged_combined_retire_guards_test(struct kunit *test)
 	unplug_test_expect_settled(test, t);
 }
 
+struct atomic_admit_fixture {
+	struct apple_atomic_state state;
+	struct __drm_crtcs_state crtcs;
+	struct drm_crtc_state crtc_state;
+};
+
+static atomic_t atomic_admit_vblanks;
+
+static void atomic_admit_vblank(struct work_struct *work)
+{
+	atomic_inc(&atomic_admit_vblanks);
+}
+
+static struct atomic_admit_fixture *
+atomic_admit_fixture_init(struct kunit *test, struct dropped_test *t)
+{
+	struct atomic_admit_fixture *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	atomic_set(&atomic_admit_vblanks, 0);
+	INIT_WORK(&t->dcp.vblank_wq, atomic_admit_vblank);
+	INIT_LIST_HEAD(&f->state.reservations);
+	kref_init(&f->state.base.ref);
+	f->state.base.dev = &t->drm;
+	f->state.base.crtcs = &f->crtcs;
+	f->crtcs.ptr = &t->crtc.base;
+	f->crtcs.new_state = &f->crtc_state;
+	f->crtc_state.crtc = &t->crtc.base;
+	f->crtc_state.enable = true;
+	f->crtc_state.active = true;
+	t->drm.mode_config.num_crtc = 1;
+	t->drm.mode_config.num_total_plane = 0;
+	t->crtc.base.index = 0;
+	return f;
+}
+
+static void atomic_sleep_v27_closed_race_no_crash_test(struct kunit *test)
+{
+	struct dropped_test *t = unplug_test_init(test);
+	struct apple_dcp *dcp = &t->dcp;
+	struct atomic_admit_fixture *f = atomic_admit_fixture_init(test, t);
+	struct iomfb_transaction pres = {
+		.presentation = true,
+	};
+	struct iomfb_transaction ctrl = {};
+
+	/*
+	 * Simulate a commit that passed the lockless presentation_paused check
+	 * just as v27 sleep or external idle closed TX.
+	 */
+	scoped_guard(mutex, &dcp->iomfb.lock)
+		WRITE_ONCE(dcp->sleep_v27_closed, DCP_V27_TX_REPLIES);
+
+	KUNIT_EXPECT_EQ(test, iomfb_queue(dcp, &pres), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, iomfb_queue(dcp, &ctrl), -EBUSY);
+
+	iomfb_queue_atomic(dcp, &t->crtc.base, &f->state.base, 0, false);
+	flush_work(&dcp->vblank_wq);
+
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_EQ(test, atomic_read(&atomic_admit_vblanks), 1);
+	KUNIT_EXPECT_EQ(test, kref_read(&f->state.base.ref), 1U);
+
+	/* Fatal -EIO (stopped queue) must still latch dcp->crashed. */
+	scoped_guard(mutex, &dcp->iomfb.lock) {
+		WRITE_ONCE(dcp->sleep_v27_closed, DCP_V27_TX_LIVE);
+		dcp->iomfb.stopped = true;
+	}
+	iomfb_queue_atomic(dcp, &t->crtc.base, &f->state.base, 0, false);
+	flush_work(&dcp->vblank_wq);
+
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_EQ(test, atomic_read(&atomic_admit_vblanks), 2);
+	KUNIT_EXPECT_EQ(test, kref_read(&f->state.base.ref), 1U);
+}
+
 static struct kunit_case dropped_swap_cases[] = {
 	KUNIT_CASE(desktop_present_completion_test),
 	KUNIT_CASE(takeover_adopt_watched_test),
@@ -1523,6 +1599,7 @@ static struct kunit_case dropped_swap_cases[] = {
 	KUNIT_CASE(stalled_present_retired_test),
 	KUNIT_CASE(stalled_present_full_late_completion_test),
 	KUNIT_CASE(unplugged_combined_retire_guards_test),
+	KUNIT_CASE(atomic_sleep_v27_closed_race_no_crash_test),
 	{}
 };
 

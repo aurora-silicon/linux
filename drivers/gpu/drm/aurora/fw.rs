@@ -393,6 +393,19 @@ pub(crate) const SKSM_RENDER_GRAPH_SLOTS: usize = SKSM_COMP_GRAPH_SLOTS;
 /// client needs one, so more clients than slots can stay open.
 pub(crate) const SKSM_QUEUE_LIMIT: usize = 3 * SKSM_COMP_GRAPH_SLOTS;
 
+pub(crate) fn tier3_queue_try_inc(count: &AtomicU32, limit: u32) -> Result {
+    let mut cur = count.load(Ordering::Acquire);
+    loop {
+        if cur >= limit {
+            return Err(ENOSPC);
+        }
+        match count.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Ok(()),
+            Err(next) => cur = next,
+        }
+    }
+}
+
 const SKSM_LOW_RENDER_PAIRS: u32 = SKSM_COMP_QID_BASE / 2;
 
 pub(crate) const fn sksm_render_pair_qids(pair: u32) -> (u32, u32) {
@@ -2309,9 +2322,31 @@ struct ClassicCooling {
     cooling: *mut shim::CoolingCtx,
     zone_backstop: power::ZoneBackstop,
     last_cooling_ns: Option<u64>,
+    last_cap_ns: Option<u64>,
     cached_cooling_level: u32,
     cached_cap_level: u32,
     cached_cap_max: u32,
+    force_sample: bool,
+    long_poll_queued: bool,
+}
+
+/// Classic TX doorbell ring order: FS (1) before TA (0) so FS barriers are armed before TA
+/// starts, then Compute (2).
+pub(crate) const CLASSIC_TX_RING_ORDER: [u32; 3] = [1, 0, 2];
+
+/// Mask of channels in `mask` at and after `failed_ch` in [`CLASSIC_TX_RING_ORDER`].
+pub(crate) fn classic_tx_remaining_mask(mask: u32, failed_ch: u32) -> u32 {
+    let mut rem = 0u32;
+    let mut keep = false;
+    for ch in CLASSIC_TX_RING_ORDER {
+        if ch == failed_ch {
+            keep = true;
+        }
+        if keep {
+            rem |= mask & (1u32 << ch);
+        }
+    }
+    rem
 }
 
 // SAFETY: `cooling` is only accessed under `Firmware::classic_cooling` and cleared before teardown.
@@ -2774,6 +2809,311 @@ impl kernel::debugfs::Writer for CachedPoolView {
         }
         Ok(())
     }
+}
+
+/// M5 status-config offsets `[enable, target_mw, reason]` for the fast host power target:
+/// single-cluster common26 builds (`is_j813_forms()`) use `[0x128, 0x12c, 0x144]`, while
+/// multi-cluster M5 Pro/Max/Ultra builds use `[0x150, 0x154, 0x16c]`.
+pub(crate) const fn m5_status_cfg_target_offsets(j813_forms: bool) -> [usize; 3] {
+    if j813_forms {
+        [0x128, 0x12c, 0x144]
+    } else {
+        [0x150, 0x154, 0x16c]
+    }
+}
+
+/// Length of the non-zero prefix of a firmware buffer (trailing zero bytes omitted).
+pub(crate) fn debugfs_used_len(bytes: &[u8]) -> usize {
+    bytes.iter().rposition(|b| *b != 0).map_or(0, |last| last + 1)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DebugfsBuffers {
+    pub(crate) online: bool,
+    log_ptr: *const u8,
+    log_len: usize,
+    log_cacheable: bool,
+    bundle_ptr: *const u8,
+    bundle_len: usize,
+    hw_data_len: usize,
+    policy_ptr: *const u8,
+    policy_len: usize,
+    policy_cacheable: bool,
+    status_cfg_ptr: *const u8,
+    status_cfg_len: usize,
+}
+
+// SAFETY: `DebugfsBuffers` pointers are owned by `Firmware::init_store` and cleared under
+// `DebugfsState::inner` in `Firmware::shutdown()` before `init_store` is dropped.
+unsafe impl Send for DebugfsBuffers {}
+
+impl DebugfsBuffers {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            online: false,
+            log_ptr: core::ptr::null(),
+            log_len: 0,
+            log_cacheable: false,
+            bundle_ptr: core::ptr::null(),
+            bundle_len: 0,
+            hw_data_len: 0,
+            policy_ptr: core::ptr::null(),
+            policy_len: 0,
+            policy_cacheable: false,
+            status_cfg_ptr: core::ptr::null(),
+            status_cfg_len: 0,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        *self = Self::empty();
+    }
+}
+
+#[pin_data]
+struct DebugfsState {
+    spec: &'static ChipSpec,
+    #[pin]
+    inner: Mutex<DebugfsBuffers>,
+    gating_held: AtomicBool,
+    thermal_active: AtomicBool,
+    thermal_fans_active: AtomicBool,
+    thermal_budget_mw: AtomicU32,
+    thermal_max_mw: AtomicU32,
+    clpc_cap_mw: AtomicU32,
+    clpc_profile: AtomicU32,
+}
+
+impl DebugfsState {
+    #[inline(never)]
+    fn new(spec: &'static ChipSpec) -> Result<Arc<Self>> {
+        Arc::pin_init(
+            pin_init!(Self {
+                spec,
+                inner <- new_mutex!(DebugfsBuffers::empty()),
+                gating_held: AtomicBool::new(false),
+                thermal_active: AtomicBool::new(false),
+                thermal_fans_active: AtomicBool::new(false),
+                thermal_budget_mw: AtomicU32::new(0),
+                thermal_max_mw: AtomicU32::new(0),
+                clpc_cap_mw: AtomicU32::new(0),
+                clpc_profile: AtomicU32::new(0),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attach(
+        &self,
+        log: initdata::FwBuf,
+        log_cacheable: bool,
+        bundle: initdata::FwBuf,
+        hw_data_len: usize,
+        policy: initdata::FwBuf,
+        policy_cacheable: bool,
+        status_cfg: (*const u8, usize),
+    ) {
+        let mut g = self.inner.lock();
+        g.online = true;
+        g.log_ptr = log.cpu.cast_const();
+        g.log_len = log.size;
+        g.log_cacheable = log_cacheable;
+        g.bundle_ptr = bundle.cpu.cast_const();
+        g.bundle_len = bundle.size;
+        g.hw_data_len = hw_data_len.min(bundle.size);
+        g.policy_ptr = policy.cpu.cast_const();
+        g.policy_len = policy.size;
+        g.policy_cacheable = policy_cacheable;
+        g.status_cfg_ptr = status_cfg.0;
+        g.status_cfg_len = status_cfg.1;
+    }
+
+    fn detach(&self) {
+        self.inner.lock().clear();
+    }
+
+    #[inline]
+    fn set_gating_held(&self, held: bool) {
+        self.gating_held.store(held, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn set_thermal(
+        &self, active: bool, budget_mw: u32, max_mw: u32, fans_active: bool,
+        cap_mw: u32, profile: u32,
+    ) {
+        self.thermal_active.store(active, Ordering::Relaxed);
+        self.thermal_budget_mw.store(budget_mw, Ordering::Relaxed);
+        self.thermal_max_mw.store(max_mw, Ordering::Relaxed);
+        self.thermal_fans_active.store(fans_active, Ordering::Relaxed);
+        self.clpc_cap_mw.store(cap_mw, Ordering::Relaxed);
+        self.clpc_profile.store(profile, Ordering::Relaxed);
+    }
+}
+
+struct PowerDebugView(Arc<DebugfsState>);
+
+impl kernel::debugfs::Writer for PowerDebugView {
+    fn write(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
+        let g = self.0.inner.lock();
+        if !g.online {
+            return writeln!(f, "online=0");
+        }
+        let spec = self.0.spec;
+        writeln!(
+            f,
+            "online=1 chip={:#x} m5_family={} j813_forms={} gating_held={}",
+            spec.chip_id,
+            u8::from(spec.is_m5_family()),
+            u8::from(spec.is_j813_forms()),
+            u8::from(self.0.gating_held.load(Ordering::Relaxed)),
+        )?;
+        if !spec.is_m5_family() {
+            return Ok(());
+        }
+        if !g.policy_ptr.is_null() && g.policy_len >= 0x94 {
+            // SAFETY: `g` holds `inner` preventing detach while `policy_ptr` covers `policy_len`.
+            let (budget_mw, effort) = unsafe {
+                if g.policy_cacheable {
+                    shim::flush_inval_range(g.policy_ptr.add(0x80), 64);
+                }
+                let budget_mw = u32::from_le(
+                    g.policy_ptr.add(M5_REGION_C_POWER_BUDGET).cast::<u32>().read_volatile(),
+                );
+                let effort = u32::from_le(g.policy_ptr.add(0x90).cast::<u32>().read_volatile());
+                (budget_mw, effort)
+            };
+            writeln!(f, "region_c_budget_mw={} region_c_effort={:#x}", budget_mw, effort)?;
+        }
+        let [en_off, tgt_off, rsn_off] = m5_status_cfg_target_offsets(spec.is_j813_forms());
+        if !g.status_cfg_ptr.is_null() && g.status_cfg_len >= rsn_off + 4 {
+            // SAFETY: `status_cfg_ptr` covers `status_cfg_len` bytes of WC `priv_cluster`.
+            let (en, tgt, rsn) = unsafe {
+                (
+                    u32::from_le(g.status_cfg_ptr.add(en_off).cast::<u32>().read_volatile()),
+                    u32::from_le(g.status_cfg_ptr.add(tgt_off).cast::<u32>().read_volatile()),
+                    u32::from_le(g.status_cfg_ptr.add(rsn_off).cast::<u32>().read_volatile()),
+                )
+            };
+            writeln!(
+                f,
+                "status_cfg_offsets={:#x},{:#x},{:#x} status_cfg_enable={} \
+status_cfg_target_mw={} status_cfg_reason={}",
+                en_off, tgt_off, rsn_off, en, tgt, rsn,
+            )?;
+        }
+        let policy_end = M5_BUNDLE_POLICY_OFF + M5_POLICY_GPU_POWER + 4;
+        if !g.bundle_ptr.is_null() && g.bundle_len >= policy_end {
+            // SAFETY: `bundle_ptr` covers `bundle_len` bytes of coherent WB bundle memory.
+            let (mask, limit, power_mw) = unsafe {
+                let base = g.bundle_ptr.add(M5_BUNDLE_POLICY_OFF);
+                let mask = u32::from_le(
+                    base.add(M5_POLICY_LIMITER_MASK).cast::<u32>().read_volatile(),
+                );
+                let limit = u32::from_le(
+                    base.add(M5_POLICY_LIMITER_LIMIT).cast::<u32>().read_volatile(),
+                );
+                let power_mw = if !spec.is_j813_forms() {
+                    u32::from_le(base.add(M5_POLICY_GPU_POWER).cast::<u32>().read_volatile())
+                } else {
+                    0
+                };
+                (mask, limit, power_mw)
+            };
+            writeln!(
+                f,
+                "policy_limiter_mask={:#x} policy_limiter_limit={} policy_gpu_power_mw={}",
+                mask, limit, power_mw,
+            )?;
+        }
+        writeln!(
+            f,
+            "thermal_active={} thermal_budget_mw={} thermal_max_mw={} \
+thermal_fans_active={} clpc_cap_mw={} clpc_profile={}",
+            u8::from(self.0.thermal_active.load(Ordering::Relaxed)),
+            self.0.thermal_budget_mw.load(Ordering::Relaxed),
+            self.0.thermal_max_mw.load(Ordering::Relaxed),
+            u8::from(self.0.thermal_fans_active.load(Ordering::Relaxed)),
+            self.0.clpc_cap_mw.load(Ordering::Relaxed),
+            self.0.clpc_profile.load(Ordering::Relaxed),
+        )
+    }
+}
+
+struct FirmwareLogView(Arc<DebugfsState>);
+
+impl kernel::debugfs::Writer for FirmwareLogView {
+    fn write(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
+        let g = self.0.inner.lock();
+        if !g.online || g.log_ptr.is_null() || g.log_len == 0 {
+            return writeln!(f, "online=0");
+        }
+        // SAFETY: `g` holds `inner` preventing detach while `log_ptr` covers `log_len` bytes.
+        let bytes = unsafe {
+            if g.log_cacheable {
+                shim::flush_inval_range(g.log_ptr, g.log_len);
+            }
+            core::slice::from_raw_parts(g.log_ptr, g.log_len)
+        };
+        let used = debugfs_used_len(bytes);
+        writeln!(f, "size={:#x} used={:#x}", bytes.len(), used)?;
+        for (index, line) in bytes[..used].chunks(32).enumerate() {
+            write!(f, "  {:#06x}:", index * 32)?;
+            for byte in line {
+                write!(f, " {:02x}", byte)?;
+            }
+            writeln!(f)?;
+        }
+        Ok(())
+    }
+}
+
+struct HardwareDataView(Arc<DebugfsState>);
+
+impl kernel::debugfs::Writer for HardwareDataView {
+    fn write(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
+        let g = self.0.inner.lock();
+        if !g.online || g.bundle_ptr.is_null() || g.hw_data_len == 0 {
+            return writeln!(f, "online=0");
+        }
+        // SAFETY: `g` holds `inner` preventing detach while `bundle_ptr` covers `hw_data_len`.
+        let bytes = unsafe { core::slice::from_raw_parts(g.bundle_ptr, g.hw_data_len) };
+        writeln!(f, "size={:#x}", bytes.len())?;
+        for (index, line) in bytes.chunks(32).enumerate() {
+            write!(f, "{:#06x}:", index * 32)?;
+            for byte in line {
+                write!(f, " {:02x}", byte)?;
+            }
+            writeln!(f)?;
+        }
+        Ok(())
+    }
+}
+
+#[pin_data]
+struct DebugfsFiles {
+    #[pin]
+    _power: kernel::debugfs::File<PowerDebugView>,
+    #[pin]
+    _firmware_log: kernel::debugfs::File<FirmwareLogView>,
+    #[pin]
+    _hardware_data: kernel::debugfs::File<HardwareDataView>,
+}
+
+#[inline(never)]
+fn create_debugfs_files(
+    dir: &kernel::debugfs::Dir,
+    state: &Arc<DebugfsState>,
+) -> Result<Pin<KBox<DebugfsFiles>>> {
+    KBox::pin_init(
+        pin_init!(DebugfsFiles {
+            _power <- dir.read_only_file(c"power", PowerDebugView(state.clone())),
+            _firmware_log <- dir.read_only_file(c"firmware_log", FirmwareLogView(state.clone())),
+            _hardware_data <- dir.read_only_file(c"hardware_data", HardwareDataView(state.clone())),
+        }),
+        GFP_KERNEL,
+    )
 }
 
 #[pin_data(PinnedDrop)]
@@ -3248,6 +3588,7 @@ fw_work_cb! {
     classic_reclaim_work_cb => |fw| {
         if !fw.is_classic_recovering() { fw.reclaim_quarantined_classic(); }
     };
+    classic_doorbell_work_cb => |fw| fw.run_classic_doorbell_retry();
     event_pass_work_cb => |fw| if fw.is_healthy() { fw.drain_events_hardirq(); };
     sksm_event_work_cb => |fw| {
         fw.post_channel_error_acks();
@@ -5028,6 +5369,8 @@ pub(crate) struct Firmware {
     ledger: Arc<crate::gem::Ledger>,
     #[pin]
     _cached_pool: kernel::debugfs::File<CachedPoolView>,
+    debugfs_state: Arc<DebugfsState>,
+    _debugfs_files: Pin<KBox<DebugfsFiles>>,
     pool: Arc<FwPool>,
     _sgx: IoRegion,
     _asc: IoRegion,
@@ -5132,9 +5475,15 @@ pub(crate) struct Firmware {
     tier3_event_work: AtomicU64,
     tier3_recheck_timer: AtomicU64,
     classic_coalesce_timer: AtomicU64,
+    classic_doorbell_work: AtomicU64,
+    classic_doorbell_retry_mask: AtomicU32,
+    classic_doorbell_retry_active: AtomicBool,
+    #[pin]
+    classic_doorbell_lock: Mutex<()>,
     classic_coalesce_err: AtomicI32,
     tier3_recheck_step: AtomicU8,
     tier3_epilogue_tries: AtomicU8,
+    tier3_open_queues: AtomicU32,
     progress_watchdog: AtomicU64,
     wedged_work: AtomicU64,
     kick_in_flight: AtomicU32,
@@ -5600,6 +5949,8 @@ impl Firmware {
         let pool = FwPool::new(raw_dev, spec, uat.clone())?;
         let directory = kernel::debugfs::Dir::new(c"drm-aurora");
         let view = CachedPoolView(pool.clone());
+        let debugfs_state = DebugfsState::new(spec)?;
+        let debugfs_files = create_debugfs_files(&directory, &debugfs_state)?;
         let progress = shim::Progress::new()?;
         let classic_engine_track_init = ClassicEngineTrack::new_boxed()?;
         let mbox_pri = if !spec.is_classic_or_tier3() {
@@ -5777,6 +6128,7 @@ impl Firmware {
             pin_init!(Self {
                 raw_dev, spec, profile, topo: topo_box, opp, uat, ledger,
                 _cached_pool <- directory.read_only_file(c"cached_pool", view),
+                debugfs_state, _debugfs_files: debugfs_files,
                 pool, _sgx: sgx, _asc: asc, sgx_phys, sgx_base, sgx_size, asc_base, asc_size,
                 mbox_pri, mbox_sec, rtk_pri: AtomicU64::new(0), rtk_sec: AtomicU64::new(0),
                 rtk_users: AtomicU32::new(0), cookie_pri: AtomicU64::new(0),
@@ -5835,9 +6187,12 @@ impl Firmware {
                     cooling: core::ptr::null_mut(),
                     zone_backstop: power::ZoneBackstop::new(),
                     last_cooling_ns: None,
+                    last_cap_ns: None,
                     cached_cooling_level: 0,
                     cached_cap_level: 0,
                     cached_cap_max: 0,
+                    force_sample: false,
+                    long_poll_queued: false,
                 }),
                 classic_power_work: AtomicU64::new(0), classic_scrub_work: AtomicU64::new(0),
                 classic_waiter_work: AtomicU64::new(0),
@@ -5846,9 +6201,14 @@ impl Firmware {
                 tier3 <- new_spinlock_irq!(None), tier3_event_work: AtomicU64::new(0),
                 tier3_recheck_timer: AtomicU64::new(0),
                 classic_coalesce_timer: AtomicU64::new(0),
+                classic_doorbell_work: AtomicU64::new(0),
+                classic_doorbell_retry_mask: AtomicU32::new(0),
+                classic_doorbell_retry_active: AtomicBool::new(false),
+                classic_doorbell_lock <- new_mutex!(()),
                 classic_coalesce_err: AtomicI32::new(0),
                 tier3_recheck_step: AtomicU8::new(0),
                 tier3_epilogue_tries: AtomicU8::new(0),
+                tier3_open_queues: AtomicU32::new(0),
                 kick_in_flight: AtomicU32::new(0), classic_last_fault_info: AtomicU64::new(0),
                 classic_last_fault_addr: AtomicU64::new(0),
                 classic_fault_read_deferred: AtomicBool::new(false),
@@ -5969,6 +6329,7 @@ impl Firmware {
             fw.boot_tier3(&fw.topo, &fw._asc, &fw._sgx)?;
         } else if spec.is_classic() {
             add_work(&fw.classic_reclaim_work, classic_reclaim_work_cb)?;
+            add_work(&fw.classic_doorbell_work, classic_doorbell_work_cb)?;
             add_dwork(&fw.classic_scrub_work, classic_scrub_work_cb)?;
             add_dwork(&fw.classic_waiter_work, classic_waiter_work_cb)?;
             put_ptr(
@@ -6404,6 +6765,19 @@ impl Firmware {
             );
             self.m5_hist_seq.store(0, Ordering::Release);
         }
+        let status_cfg = if is_m5 && !owned.data.priv_cluster.cpu.is_null()
+            && owned.data.priv_cluster.size >= 0x00ea80 + 0x790
+        {
+            // SAFETY: bounds checked above against `priv_cluster.size`.
+            (unsafe { owned.data.priv_cluster.cpu.add(0x00ea80).cast_const() }, 0x790usize)
+        } else {
+            (core::ptr::null(), 0)
+        };
+        let hw_data_len = if is_m5 { 0x2850usize } else { owned.data.bundle.size };
+        self.debugfs_state.attach(
+            owned.data.log_buf, true, owned.data.bundle, hw_data_len,
+            owned.data.policy, owned._v26.is_none(), status_cfg,
+        );
         {
             let mut tx = self.sksm_tx.lock();
             tx.work_states = owned.data.work_states;
@@ -6550,6 +6924,14 @@ impl Firmware {
         Ok(())
     }
 
+    pub(crate) fn try_take_tier3_queue(&self) -> Result {
+        tier3_queue_try_inc(&self.tier3_open_queues, crate::chip::TIER3_QUEUE_LIMIT)
+    }
+
+    pub(crate) fn release_tier3_queue(&self) {
+        self.tier3_open_queues.fetch_sub(1, Ordering::AcqRel);
+    }
+
     pub(crate) fn tier3_source_gen(&self) -> Option<u64> {
         self.tier3.lock().as_ref().map(|rt| rt.source_gen())
     }
@@ -6680,6 +7062,10 @@ impl Firmware {
         // SAFETY: `priv_cluster` is `CLASSIC_PRIV_CLUSTER_SIZE` (0x100000) B; stats state at +0xc0.
         store_ptr(&self.stats_state_ptr, unsafe { owned.data.priv_cluster.cpu.add(0x00c0) });
         self.reset_statistics();
+        self.debugfs_state.attach(
+            owned.data.log_buf, false, owned.data.bundle, owned.data.bundle.size,
+            owned.data.policy, false, (core::ptr::null(), 0),
+        );
         *self.init_store.lock() = Some(owned);
         self.uat.pre_run_ppl_bootstrap();
         /* Assert ASC_CPU_RUN AFTER apple_rtkit_init & PPL handoff publish */
@@ -6965,6 +7351,7 @@ impl Firmware {
             && self.sgx_size >= (regs::SGX_G17_GATING_CTRL + 4) as u64 {
             self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0x6, 0, true);
             self.m5_gating_held.store(false, Ordering::Release);
+            self.debugfs_state.set_gating_held(false);
         }
         shim::dsb_sy();
     }
@@ -7846,13 +8233,15 @@ impl Firmware {
                 self.observe_stats_power();
                 self.drain_stats_rings_now(now_ns);
                 let live = self.observe_stats_power();
-                if self.spec.is_classic() {
-                    let requested = {
+                let requested = self
+                    .spec
+                    .is_classic()
+                    .then(|| {
                         let power = self.classic_power.lock();
                         power.ready.then_some(power.effective)
-                    };
-                    return self.agx_stats.lock().classic_snapshot(now_ns, &mhz[..len], live, requested);
-                }
+                    })
+                    .flatten();
+                return self.agx_stats.lock().classic_snapshot(now_ns, &mhz[..len], live, requested);
             }
         }
         let pstate_view = self.pstate.view.load(Ordering::Acquire);
@@ -8283,6 +8672,7 @@ impl Firmware {
             self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0x4, 0, true);
             shim::dsb_sy();
         }
+        self.debugfs_state.set_gating_held(false);
     }
 
     #[inline]
@@ -8512,6 +8902,8 @@ impl Firmware {
             let mut c = self.classic_cooling.lock();
             c.cooling = cooling;
             c.last_cooling_ns = None;
+            c.force_sample = false;
+            c.long_poll_queued = false;
             if !cooling.is_null() {
                 c.zone_backstop = power::ZoneBackstop::new();
                 c.cached_cooling_level = power::COOLING_MAX;
@@ -8554,13 +8946,16 @@ impl Firmware {
             (p.ready, p.gov.is_busy())
         };
         if !ready { return; }
+        let force_sample = !publishing && core::mem::take(&mut c.force_sample);
         let cooling_now = crate::fence::now_ns();
         let (has_cooling, cooling_level, cooling_due_ns, idle_poll_ns) = if c.cooling.is_null() {
             (false, 0u32, None, None)
         } else {
             // Keep synchronous cooling_sample() off the hot submit path: rely on the periodic
             // delayed worker while preserving fail-closed cached_cooling_level clamping.
-            if !publishing && (power::read_due(c.last_cooling_ns, cooling_now) || !was_busy) {
+            if !publishing
+                && (force_sample || power::read_due(c.last_cooling_ns, cooling_now) || !was_busy)
+            {
                 let s = shim::cooling_sample(c.cooling, cooling_now, !was_busy);
                 let level = if shim::cooling_has_pmp(c.cooling) {
                     power::effective_pmp_cooling_level(s.governor, s.power, s.backstop)
@@ -8606,12 +9001,12 @@ impl Firmware {
             };
             c.cached_cap_level = caps.0;
             c.cached_cap_max = caps.1;
+            c.last_cap_ns = Some(cooling_now);
             caps
         };
-        let cooling_due_ns = cooling_due_ns.or_else(|| {
-            (self.clpc_raw.load(Ordering::Relaxed) != 0).then_some(power::SAMPLE_NS)
-        });
-        let (next, steady, clpc_action) = {
+        let has_clpc = self.clpc_raw.load(Ordering::Relaxed) != 0;
+        let cooling_due_ns = cooling_due_ns.or_else(|| has_clpc.then_some(power::SAMPLE_NS));
+        let (next, steady, clpc_action, was_busy_before) = {
             let mut p = self.classic_power.lock();
             if !p.ready { return; }
             let busy = p.gov.is_busy();
@@ -8659,15 +9054,34 @@ impl Firmware {
                         }
                     })
             };
-            (next, steady, clpc_action)
+            (next, steady, clpc_action, busy)
         };
         self.apply_classic_clpc_busy(clpc_action);
-        if let Some(ns) = next {
-            let delay_ms = ns.div_ceil(1_000_000).min(u64::from(u32::MAX)) as u32;
-            if has_cooling && !publishing {
-                shim::delayed_work_mod(self.classic_power_work(), delay_ms);
-            } else {
+        let sample_due = (has_cooling && power::read_due(c.last_cooling_ns, cooling_now))
+            || (has_clpc && power::read_due(c.last_cap_ns, cooling_now));
+        let (sched, set_force_sample) = power::classic_power_schedule(
+            publishing, was_busy_before, has_cooling, has_clpc, sample_due, c.long_poll_queued,
+            next,
+        );
+        if set_force_sample {
+            c.force_sample = true;
+        }
+        if !publishing {
+            c.long_poll_queued = false;
+        }
+        match sched {
+            power::ClassicPowerSchedule::None => {
+                c.long_poll_queued = false;
+            }
+            power::ClassicPowerSchedule::ArmMs(delay_ms) => {
+                if u64::from(delay_ms) * 1_000_000 > power::SAMPLE_NS {
+                    c.long_poll_queued = true;
+                }
                 shim::delayed_work_arm(self.classic_power_work(), delay_ms);
+            }
+            power::ClassicPowerSchedule::ModMs(delay_ms) => {
+                c.long_poll_queued = u64::from(delay_ms) * 1_000_000 > power::SAMPLE_NS;
+                shim::delayed_work_mod(self.classic_power_work(), delay_ms);
             }
         }
         self.classic_power_steady.store(steady, Ordering::Release);
@@ -8763,6 +9177,7 @@ impl Firmware {
             st.fans_active = false;
             st.fans_profile = None;
         }
+        self.debugfs_state.set_thermal(st.active, st.budget_mw, st.max_mw, st.fans_active, 0, 0);
         drop(st);
         let clpc = self.clpc_ctx.lock().clone();
         if let Some(clpc) = clpc { shim::clpc_set_power_mw(clpc.raw(), 0); }
@@ -8839,6 +9254,9 @@ impl Firmware {
             }
         }
         let rearm = !idle || st.fans_active || (st.max_mw != 0 && st.budget_mw != st.max_mw);
+        self.debugfs_state.set_thermal(
+            st.active, st.budget_mw, st.max_mw, st.fans_active, cap_mw, profile as u32,
+        );
         drop(st);
         if !self.is_healthy() {
             self.m5_thermal_armed.store(false, Ordering::Release);
@@ -9098,9 +9516,10 @@ impl Firmware {
         let mut tx = self.classic_tx.lock();
         let tx = &mut **tx;
         tx.coalesce.discard_unreserve(&mut tx.reserved);
+        self.classic_doorbell_retry_mask.store(0, Ordering::Release);
     }
 
-    fn ring_classic_tx_mask_atomic(&self, mask: u32, atomic_ctx: bool) -> Result {
+    fn ring_classic_tx_mask_sleeping(&self, mask: u32) -> Result {
         if mask == 0 {
             return Ok(());
         }
@@ -9108,15 +9527,93 @@ impl Firmware {
             return Err(ENODEV);
         };
         // Ring FS (1) before TA (0) so FS barriers are armed before TA starts, then Compute (2).
-        for ch in [1u32, 0u32, 2u32] {
+        for ch in CLASSIC_TX_RING_ORDER {
             if (mask & (1u32 << ch)) != 0 {
                 let db_msg = CLASSIC_DOORBELL_PREFIX | u64::from(ch);
-                if let Err(e) = self.send_traced_doorbell_atomic(rtk.ptr, db_msg, ch, 0) {
-                    if atomic_ctx {
+                self.send_traced_doorbell(rtk.ptr, db_msg, ch, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn run_classic_doorbell_retry(&self) {
+        self.classic_doorbell_retry_active.store(true, Ordering::Release);
+        loop {
+            if !self.is_healthy() {
+                self.classic_doorbell_retry_mask.store(0, Ordering::Release);
+                self.classic_doorbell_retry_active.store(false, Ordering::Release);
+                return;
+            }
+            let res = {
+                let _guard = self.classic_doorbell_lock.lock();
+                let mask = self.classic_doorbell_retry_mask.swap(0, Ordering::AcqRel);
+                if mask == 0 {
+                    self.classic_doorbell_retry_active.store(false, Ordering::Release);
+                    None
+                } else {
+                    Some(self.ring_classic_tx_mask_sleeping(mask))
+                }
+            };
+            match res {
+                None => {
+                    if self.classic_doorbell_retry_mask.load(Ordering::Acquire) != 0
+                        && self.is_healthy()
+                    {
+                        self.classic_doorbell_retry_active.store(true, Ordering::Release);
+                        continue;
+                    }
+                    return;
+                }
+                Some(Ok(())) => {}
+                Some(Err(e)) => {
+                    self.classic_doorbell_retry_active.store(false, Ordering::Release);
+                    if self.is_healthy() {
                         let _ = self.classic_coalesce_err.compare_exchange(
                             0, e.to_errno(), Ordering::AcqRel, Ordering::Acquire,
                         );
-                        queue_work(&self.wedged_work);
+                        self.fail_stop_with(e, "coalesced classic doorbell refused");
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn ring_classic_tx_mask(&self, mask: u32, atomic_ctx: bool) -> Result {
+        if !atomic_ctx {
+            if self.classic_doorbell_retry_mask.load(Ordering::Acquire) != 0
+                || self.classic_doorbell_retry_active.load(Ordering::Acquire)
+            {
+                let _guard = self.classic_doorbell_lock.lock();
+                let pending = self.classic_doorbell_retry_mask.swap(0, Ordering::AcqRel);
+                return self.ring_classic_tx_mask_sleeping(mask | pending);
+            }
+            return self.ring_classic_tx_mask_sleeping(mask);
+        }
+        if mask == 0 {
+            return Ok(());
+        }
+        if self.classic_doorbell_retry_mask.load(Ordering::Acquire) != 0
+            || self.classic_doorbell_retry_active.load(Ordering::Acquire)
+        {
+            if self.is_healthy() {
+                self.classic_doorbell_retry_mask.fetch_or(mask, Ordering::AcqRel);
+                queue_work(&self.classic_doorbell_work);
+            }
+            return Ok(());
+        }
+        let Some(rtk) = self.acquire_rtk_pri() else {
+            return Err(ENODEV);
+        };
+        // Ring FS (1) before TA (0) so FS barriers are armed before TA starts, then Compute (2).
+        for ch in CLASSIC_TX_RING_ORDER {
+            if (mask & (1u32 << ch)) != 0 {
+                let db_msg = CLASSIC_DOORBELL_PREFIX | u64::from(ch);
+                if let Err(e) = self.send_traced_doorbell_atomic(rtk.ptr, db_msg, ch, 0) {
+                    if self.is_healthy() {
+                        let rem = classic_tx_remaining_mask(mask, ch);
+                        self.classic_doorbell_retry_mask.fetch_or(rem, Ordering::AcqRel);
+                        queue_work(&self.classic_doorbell_work);
                     }
                     return Err(e);
                 }
@@ -9137,7 +9634,7 @@ impl Firmware {
             let mut tx = self.classic_tx.lock();
             self.flush_pending_tx_locked(&mut tx, priv_cpu, ring_hdr)
         };
-        let res = self.ring_classic_tx_mask_atomic(mask, atomic_ctx);
+        let res = self.ring_classic_tx_mask(mask, atomic_ctx);
         if !atomic_ctx && res.is_err() && self.is_healthy() {
             self.published_or_lost(res, "coalesced classic doorbell refused");
         }
@@ -9157,7 +9654,7 @@ impl Firmware {
             }
             self.flush_pending_tx_locked(&mut tx, priv_cpu, ring_hdr)
         };
-        let _ = self.ring_classic_tx_mask_atomic(mask, true);
+        let _ = self.ring_classic_tx_mask(mask, true);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9239,7 +9736,7 @@ impl Firmware {
                 ClassicTxCoalesceOutcome::Enqueued(ch) => 1u32 << ch,
                 _ => 0,
             };
-            self.ring_classic_tx_mask_atomic(flush_mask & !clear_bit, false)?;
+            self.ring_classic_tx_mask(flush_mask & !clear_bit, false)?;
         }
         if need_arm && !shim::hrtimer_arm(timer, CLASSIC_COALESCE_WINDOW_US * 1_000) {
             self.flush_classic_tx_coalesced();
@@ -9372,7 +9869,7 @@ impl Firmware {
                 ClassicTxCoalesceOutcome::EnqueuedPair(f, t) => (1u32 << f) | (1u32 << t),
                 _ => 0,
             };
-            self.ring_classic_tx_mask_atomic(flush_mask & !clear_mask, false)?;
+            self.ring_classic_tx_mask(flush_mask & !clear_mask, false)?;
         }
         if need_arm && !shim::hrtimer_arm(timer, CLASSIC_COALESCE_WINDOW_US * 1_000) {
             self.flush_classic_tx_coalesced();
@@ -9397,7 +9894,7 @@ impl Firmware {
             if let Some((pair_id, seq)) = render_order {
                 if !tx.render_tx.admit(ch, pair_id as usize, qinfo_va, seq, new_queue) {
                     drop(tx);
-                    self.ring_classic_tx_mask_atomic(flush_mask, false)?;
+                    self.ring_classic_tx_mask(flush_mask, false)?;
                     return Ok(ch as u32);
                 }
             }
@@ -9417,7 +9914,7 @@ impl Firmware {
             (ch as u32, flush_mask)
         };
         let extra = flush_mask & !(1u32 << ch);
-        self.ring_classic_tx_mask_atomic(extra, false)?;
+        self.ring_classic_tx_mask(extra, false)?;
         Ok(ch)
     }
 
@@ -9446,7 +9943,7 @@ impl Firmware {
             let ta_ok = tx.render_tx.admit(ta_ch, pair_id as usize, ta_qinfo_va, seq, new_queue);
             if !fs_ok && !ta_ok {
                 drop(tx);
-                self.ring_classic_tx_mask_atomic(flush_mask, false)?;
+                self.ring_classic_tx_mask(flush_mask, false)?;
                 return Ok((fs_ch as u32, ta_ch as u32));
             }
             let fs_prod = tx.prod[fs_ch] & 0xff;
@@ -9486,11 +9983,16 @@ impl Firmware {
             (fs_ch as u32, ta_ch as u32, flush_mask)
         };
         let extra = flush_mask & !((1u32 << fs_ch) | (1u32 << ta_ch));
-        self.ring_classic_tx_mask_atomic(extra, false)?;
+        self.ring_classic_tx_mask(extra, false)?;
         Ok((fs_ch, ta_ch))
     }
 
     pub(crate) fn ring_classic_doorbell(&self, ch: u32) -> Result {
+        if self.classic_doorbell_retry_mask.load(Ordering::Acquire) != 0
+            || self.classic_doorbell_retry_active.load(Ordering::Acquire)
+        {
+            return self.ring_classic_tx_mask(1u32 << ch, false);
+        }
         let Some(rtk) = self.acquire_rtk_pri() else { return Err(ENODEV); };
         let db_msg = CLASSIC_DOORBELL_PREFIX | u64::from(ch);
         self.send_traced_doorbell(rtk.ptr, db_msg, ch, 0)
@@ -9607,6 +10109,7 @@ impl Firmware {
             if persist {
                 self.m5_last_busy.store(shim::timer_counter(), Ordering::Relaxed);
                 self.m5_gating_held.store(true, Ordering::Release);
+                self.debugfs_state.set_gating_held(true);
             }
         }
         already
@@ -9654,6 +10157,7 @@ impl Firmware {
                     if !already_held {
                         self.m5_last_busy.store(shim::timer_counter(), Ordering::Relaxed);
                         self.m5_gating_held.store(true, Ordering::Release);
+                        self.debugfs_state.set_gating_held(true);
                     }
                 }
                 shim::dsb_sy();
@@ -11459,6 +11963,7 @@ impl Firmware {
                     if !is_classic && !is_m5 { self.log_g17p_recovery_table(priv_cpu, fw_gen); }
                     write_phase(0);
                     if is_classic {
+                        self.classic_doorbell_retry_mask.store(0, Ordering::Release);
                         self.classic_coalesce_err.store(0, Ordering::Release);
                     }
                     let r = self.reset_gen.fetch_add(1, Ordering::AcqRel) + 1;
@@ -13216,14 +13721,6 @@ impl Firmware {
     }
 
     fn report_wedged(&self) {
-        let coalesce_err = self.classic_coalesce_err.load(Ordering::Acquire);
-        if coalesce_err != 0 && self.is_healthy() {
-            self.fail_stop_with(
-                Error::from_errno(coalesce_err),
-                "coalesced classic doorbell refused",
-            );
-            return;
-        }
         let Some(ddev) = self.wedge_target.lock().clone() else { return };
         if let Err(e) = ddev.report_wedged() {
             if let Some(dev) = self.dev() {
@@ -13525,6 +14022,7 @@ impl Firmware {
             return;
         }
         if self.spec.is_classic() {
+            shim::work_enable(load_ptr(&self.classic_doorbell_work));
             shim::work_enable(load_ptr(&self.feed_work));
             self.classic_power_service(false);
             shim::delayed_work_arm(self.classic_scrub_work(), 1);
@@ -13641,6 +14139,7 @@ impl Firmware {
                 WakeStep::Pmp => shim::sleep_pmp_restore(self.raw_dev, has_bridge)?,
                 WakeStep::Gating => {
                     self.m5_gating_held.store(false, Ordering::Release);
+                    self.debugfs_state.set_gating_held(false);
                     self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0x6, 0, false);
                     shim::dsb_sy();
                 }
@@ -13715,6 +14214,8 @@ impl Firmware {
             } else {
                 self.discard_classic_tx_coalesced();
             }
+            shim::work_disable(load_ptr(&self.classic_doorbell_work));
+            self.classic_doorbell_retry_mask.store(0, Ordering::Release);
         }
         shim::delayed_work_cancel(self.classic_power_work());
         shim::delayed_work_cancel(self.classic_scrub_work());
@@ -14352,6 +14853,7 @@ impl Firmware {
                 }
             }
         }
+        self.classic_doorbell_retry_mask.store(0, Ordering::Release);
         self.classic_coalesce_err.store(0, Ordering::Release);
         self.reset_gen.fetch_add(1, Ordering::AcqRel);
         self.stage_a_resume_workers();
@@ -14384,6 +14886,8 @@ impl Firmware {
         shim::hrtimer_disable(load_ptr(&self.tier3_recheck_timer));
         shim::hrtimer_disable(load_ptr(&self.classic_coalesce_timer));
         self.discard_classic_tx_coalesced();
+        let classic_doorbell_work: *mut shim::WorkCtx = swap_ptr(&self.classic_doorbell_work);
+        shim::work_disable(classic_doorbell_work);
         for dw in [
             &self.sksm_shrink_work, &self.sksm_scrub_work,
             &self.channel_ack_work, &self.progress_watchdog,
@@ -14582,8 +15086,10 @@ impl Firmware {
         for w in works { shim::work_destroy(w); }
         shim::rt_worker_destroy(swap_ptr(&self.sksm_rt_worker));
         shim::work_destroy(feed_work);
+        shim::work_destroy(classic_doorbell_work);
         shim::work_destroy(tier3_work);
         shim::work_destroy(ww);
+        self.debugfs_state.detach();
         self.sksm_bundle_cpu.store(0, Ordering::Release);
     }
 }

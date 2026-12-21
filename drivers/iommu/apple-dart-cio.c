@@ -271,7 +271,7 @@ int apple_dart_cio_off(struct apple_dart_cio *s)
 {
 	struct apple_dart *dart;
 	unsigned int streams;
-	bool partitions;
+	bool partitions, gapf_raised = false;
 	u32 value;
 	int ret;
 
@@ -291,8 +291,11 @@ int apple_dart_cio_off(struct apple_dart_cio *s)
 	if (!ret)
 		s->gapf_saved = value;
 	/* A display DART's firmware may have left its clock protection off. */
-	if (!ret && !(value & APPLE_PS_PROT_SLICE_ON))
+	if (!ret && !(value & APPLE_PS_PROT_SLICE_ON)) {
 		ret = apple_dart_cio_gapf(s, true);
+		if (!ret)
+			gapf_raised = true;
+	}
 	/*
 	 * PCIe-C allocates from only 64 SIDs, but its register bank has 256.
 	 * Preserve the entire bank, including the reserved bypass SIDs.
@@ -300,13 +303,33 @@ int apple_dart_cio_off(struct apple_dart_cio *s)
 	if (!ret)
 		ret = dart_cio_capture(dart->regs, &s->saved, streams, partitions);
 	if (ret) {
+		bool dead = false;
+
 		dev_err(dart->dev, "CIO DART snapshot failed: %d, params=%08x/%08x/%08x/%08x, TLB %08x/%08x, queue %08x\n",
 			ret, s->saved.params[0], s->saved.params[1],
 			s->saved.params[2], s->saved.params[3], readl(dart->regs + 0x80),
 			readl(dart->regs + 0x604), readl(dart->regs + 0x230));
+		/*
+		 * Drop clock protection raised only for the failed snapshot
+		 * before reopening, so a later PMGR domain power-off does not
+		 * fault with a stuck guard bit.
+		 */
+		if (gapf_raised) {
+			int gapf_ret = apple_dart_cio_gapf(s, false);
+
+			if (gapf_ret) {
+				dev_err(dart->dev,
+					"CIO DART slice %u release failed after snapshot error: %d\n",
+					s->slice, gapf_ret);
+				dead = true;
+			}
+		}
 		/* Its registers were not changed: reopen it, flushing what changed meanwhile. */
-		if (apple_dart_cio_reopen(s)) {
-			s->dead = true;
+		if (!dead && apple_dart_cio_reopen(s))
+			dead = true;
+		if (dead) {
+			scoped_guard(spinlock_irqsave, &dart->managed_lock)
+				s->dead = true;
 			dev_err(dart->dev, "CIO DART not reopened: closed until reboot\n");
 		}
 		return ret;
