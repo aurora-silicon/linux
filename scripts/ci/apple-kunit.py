@@ -217,10 +217,10 @@ def mentioned_headers():
 
 
 def includers(header):
-    """Suites whose own sources #include this header."""
+    """Suites whose own sources #include this header. Not core: its files are generic and include almost anything."""
     name = header.split('/', 1)[1]
     name = name.split('/', 1)[1] if name.startswith('uapi/') else name
-    return [s for s, text in mentioned_headers().items() if name in text]
+    return [s for s, text in mentioned_headers().items() if name in text and s != 'core']
 
 
 def plan(files, full=False):
