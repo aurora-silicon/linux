@@ -348,11 +348,13 @@ static int brcmf_pno_clean(struct brcmf_if *ifp)
 	return ret;
 }
 
-/* Version 3 firmware may lack the channel buckets of pfn_gscan_cfg */
-static bool brcmf_pno_has_buckets(struct brcmf_if *ifp)
+/* Version 3 firmware may lack pfn_gscan_cfg, and BRCMF_FEAT_GSCAN can be set
+ * even then. A single request doesn't need the buckets.
+ */
+static bool brcmf_pno_use_buckets(struct brcmf_if *ifp)
 {
 	return ifp->drvr->pno_handler.version != BRCMF_PNO_VERSION_3 ||
-	       brcmf_feat_is_enabled(ifp, BRCMF_FEAT_GSCAN);
+	       ifp_to_pno(ifp)->n_reqs > 1;
 }
 
 static int brcmf_pno_get_bucket_channels(struct brcmf_if *ifp,
@@ -365,7 +367,7 @@ static int brcmf_pno_get_bucket_channels(struct brcmf_if *ifp,
 	int i, err;
 
 	/* Too many to list: an empty list makes the firmware scan them all */
-	if (r->n_channels > BRCMF_NUMCHANNELS && !brcmf_pno_has_buckets(ifp))
+	if (r->n_channels > BRCMF_NUMCHANNELS && !brcmf_pno_use_buckets(ifp))
 		return r->n_channels;
 
 	for (i = 0; i < r->n_channels; i++) {
@@ -549,7 +551,7 @@ static int brcmf_pno_config_sched_scans(struct brcmf_if *ifp)
 	if (err < 0)
 		goto clean;
 
-	if (brcmf_pno_has_buckets(ifp)) {
+	if (brcmf_pno_use_buckets(ifp)) {
 		err = brcmf_pno_gscan_config(ifp, buckets, n_buckets);
 		if (err < 0)
 			goto clean;
@@ -1208,6 +1210,7 @@ static struct brcmf_if *brcmf_pno_test_fw_init(struct kunit *test,
 	drvr->wiphy = wiphy;	/* bphy_err() uses it */
 	drvr->proto = proto;
 	drvr->config = cfg;
+	drvr->feat_flags = BIT(BRCMF_FEAT_GSCAN);
 	ifp->drvr = drvr;
 	KUNIT_ASSERT_EQ(test, brcmf_pno_setup_for_version(drvr, 2), 0);
 	return ifp;
@@ -1261,6 +1264,18 @@ static void brcmf_pno_test_v3_firmware(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fw.refused, 1U);
 	KUNIT_EXPECT_EQ(test, fw.enabled, 1U);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(fw.cfg.channel_num), 0U);
+
+	KUNIT_EXPECT_EQ(test, brcmf_pno_stop_sched_scan(ifp, 0), 0);
+
+	/* A second request needs buckets: refused, the first one goes on */
+	req = brcmf_pno_test_request(test, 2);
+	KUNIT_ASSERT_EQ(test, brcmf_pno_start_sched_scan(ifp, req), 0);
+	fw.enabled = 0;
+	req = brcmf_pno_test_request(test, 2);
+	req->reqid = 1;
+	KUNIT_EXPECT_EQ(test, brcmf_pno_start_sched_scan(ifp, req), -EBADE);
+	KUNIT_EXPECT_EQ(test, fw.gscan_calls, 1U);
+	KUNIT_EXPECT_EQ(test, fw.enabled, 1U);
 }
 
 static void brcmf_pno_test_v2_firmware(struct kunit *test)
