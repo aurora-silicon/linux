@@ -19654,13 +19654,15 @@ static bool dcp_t6041_ext_idle_supported(struct apple_dcp *dcp)
 	struct apple_dcp *host = READ_ONCE(dcp_t6041_host);
 	struct dcp_t6041_chain *chain;
 
-	if (!host || host->t6041_power.relink_ext || !dcp->hw.external_processor ||
-	    dcp->hw.no_ext_idle || !dcp_desktop_external(dcp) ||
-	    dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !dcp->v27_methods ||
-	    !dcp->v27_methods[dcpep_unnamed_500].tag[0])
+	if (!host || !dcp->hw.external_processor || dcp->hw.no_ext_idle ||
+	    !dcp_desktop_external(dcp) || dcp->fw_compat != DCP_FIRMWARE_V_27_0 ||
+	    !dcp->v27_methods || !dcp->v27_methods[dcpep_unnamed_500].tag[0])
 		return false;
 
-	/* Only an independent chain named by its DT phandle can idle alone. */
+	/*
+	 * Only an independent chain can idle alone: on T6041 the one named by its
+	 * DT phandle, on T6040 the one its endpoint maps to (dcp_ext_chain()).
+	 */
 	chain = dcp_ext_chain(host, dcp);
 	return chain && !chain->fabric;
 }

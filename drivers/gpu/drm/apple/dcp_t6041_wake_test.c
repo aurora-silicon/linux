@@ -655,6 +655,7 @@ static void dcp_t6041_v26_6_desktop_dpms(struct kunit *test)
  * Verify T604x host-stop external DCP relinking and pipe-off helpers:
  * - dcp_ext_relinks() follows relink_ext on T6040 and DT chain->dcp phandles on T6041.
  * - dcp_ext_chain() maps DT phandles on T6041 and peer_endpoint 1..4 on T6040.
+ * - dcp_t6041_ext_idle_supported() admits a T6040 external DCP on its own chain.
  * - dcp_external_pipe_off() applies to both desktop-26.6 and v27 desktop-external DCPs.
  */
 static void dcp_t6041_ext_relink_policy(struct kunit *test)
@@ -712,7 +713,7 @@ static void dcp_t6041_ext_relink_policy(struct kunit *test)
 	ext->peer_endpoint = 0;
 	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), NULL);
 	ext->peer_endpoint = 1;
-	KUNIT_EXPECT_FALSE(test, dcp_t6041_ext_idle_supported(ext));
+	KUNIT_EXPECT_TRUE(test, dcp_t6041_ext_idle_supported(ext));
 	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), &chains[3]);
 	ext->peer_endpoint = 2;
 	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), &chains[2]);
