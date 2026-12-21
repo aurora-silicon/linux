@@ -8027,6 +8027,7 @@ impl Queue {
             }
         }
     }
+    #[inline(never)]
     fn install_m5_compute(
         &self, sc: &mut SksmComputeGraph, slot: &StampSlot, rgen: u64, wait_ms: u32,
         from_kick: bool, db: &mut KickDoorbells<'_>,
@@ -8081,6 +8082,7 @@ impl Queue {
             sc.m5_install_end = Some((sc.item_prod, rgen, shim::timer_ns()));
         }
     }
+    #[inline(never)]
     fn install_m5_render(
         &self, sr: &mut SksmRenderGraph, slot: &StampSlot, rgen: u64, wait_ms: u32, from_kick: bool,
         db: &mut KickDoorbells<'_>,
@@ -10846,6 +10848,13 @@ impl Queue {
         Ok(Next::Done)
     }
     #[inline(never)]
+    fn check_classic_render_target(&self, render: &uapi::drm_aurora_pkt_render) -> Result {
+        let probe_geo = ClassicGeometry::new(render, 0, self.num_clusters, self.spec.gpu_gen);
+        check_classic_target(&probe_geo, |bytes| {
+            self.fw.warn_render_target(E2BIG, render, bytes);
+        })
+    }
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn kick_core(
         &self, plan: &mut KeepPlan, ring_prod: Option<u32>, pkt_buf: &mut [u8],
@@ -11088,12 +11097,7 @@ impl Queue {
                                 if have < scs.needed { return Err(E2BIG); }
                             } else if !self.vm.classic_compute_ready() { return Err(ENOMEM); }
                         } else {
-                            let probe_geo = ClassicGeometry::new(
-                                &cmd.render, 0, self.num_clusters, self.spec.gpu_gen,
-                            );
-                            check_classic_target(&probe_geo, |bytes| {
-                                self.fw.warn_render_target(E2BIG, &cmd.render, bytes);
-                            })?;
+                            self.check_classic_render_target(&cmd.render)?;
                             if render_scs.needed != 0 {
                                 let have = self.vm.classic_scs_render_seeds();
                                 if have == 0 { return Err(ENOMEM); }

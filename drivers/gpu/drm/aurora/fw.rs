@@ -10603,6 +10603,7 @@ impl Firmware {
         }
     }
 
+    #[inline(never)]
     pub(crate) fn admit_mesh(
         &self, vm_id: u32, exclusive: bool, ticket: &mut Option<Ticket>, wait_ms: u32,
         from_kick: bool,
@@ -10700,6 +10701,7 @@ impl Firmware {
         }
     }
 
+    #[inline(never)]
     pub(crate) fn classic_begin_compute(
         &self, vm_id: u32, pipe: u64, turn: ClassicTurn, rt: bool, ewma_us: u32,
     ) -> Result<ClassicClaim<'_>> {
@@ -10860,6 +10862,7 @@ impl Firmware {
         self.arm_classic_waiter_grace(grace_delay);
     }
 
+    #[inline(never)]
     pub(crate) fn classic_begin_render(
         &self, vm_id: u32, mesh: bool, initbm: bool, turn: ClassicTurn,
     ) -> Result<ClassicClaim<'_>> {
