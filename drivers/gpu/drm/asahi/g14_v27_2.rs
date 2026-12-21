@@ -674,7 +674,7 @@ pub(crate) fn start<'a>(
     let mut window = mmu::FirmwareWindow::reserve(dev, geometry)?;
     let sgx = pdev.resource_by_name(c"sgx").ok_or(EINVAL)?;
     let layout = family_layout(cfg)?;
-    if sgx.size() < layout.fender_state as u64 + 0x1000 { return Err(EINVAL); }
+    if sgx.size().into_raw() < layout.fender_state as u64 + 0x1000 { return Err(EINVAL); }
     let asc = AscControl::new(pdev.resource_by_name(c"asc").ok_or(EINVAL)?.start(),
                               sgx.start() + layout.fender_state as u64)?;
     let control = asc.read(ASC_CPU_CONTROL);
@@ -698,7 +698,7 @@ pub(crate) fn start<'a>(
     let copy_bytes: u32 = dev.fwnode().ok_or(ENODEV)?
         .property_read(c"apple,coredump-copy-buffer").required_by(dev)?;
     let board = gpu::BoardV27_2 {
-        sgx: sgx.start(), sgx_size: sgx.size(), copy_bytes, chip, layout,
+        sgx: sgx.start(), sgx_size: sgx.size().into_raw(), copy_bytes, chip, layout,
         id_unk18: resources.id_unk18(),
         id_clusters: resources.id_clusters(),
     };
@@ -2110,7 +2110,7 @@ impl Runtime {
                 if rounds > 0 { return Err(EPROTO); }
                 return Ok(false);
             }
-            let now = <Monotonic as kernel::time::ClockSource>::ktime_get() as u64;
+            let now = <Monotonic as kernel::time::ClockId>::ktime_get() as u64;
             if !recovery_logic::admit(now, &mut state.recovery_window, &mut state.recovery_count) {
                 dev_err!(self.dev, "GPU: {} recoveries in {} s; not answering more\n",
                          recovery_logic::WINDOW_LIMIT, recovery_logic::WINDOW_NS / 1_000_000_000);

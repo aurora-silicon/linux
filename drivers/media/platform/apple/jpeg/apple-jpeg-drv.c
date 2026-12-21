@@ -809,14 +809,25 @@ static int aj_subscribe_event(struct v4l2_fh *fh, const struct v4l2_event_subscr
 	return v4l2_ctrl_subscribe_event(fh, sub);
 }
 
+/*
+ * Let this context's running job end on its own interrupt, as suspend and
+ * unbind do and as the mem2mem core expects: resetting the engine under it
+ * abandons the DMA it has in flight, and the DART then times out
+ * invalidating the buffers vb2 unmaps next. Only a job that outlives its
+ * deadline is recovered here.
+ */
 VISIBLE_IF_KUNIT int aj_streamoff(struct file *file, void *priv, enum v4l2_buf_type type)
 {
 	struct apple_jpeg_ctx *ctx = aj_file_to_ctx(file);
 	struct apple_jpeg *jpeg = ctx->jpeg;
+	long left;
 	int ret;
 
-	scoped_guard(spinlock_irq, &jpeg->hw_lock)
+	scoped_guard(spinlock_irq, &jpeg->hw_lock) {
 		jpeg->cancelling = ctx;
+		left = (long)(jpeg->deadline - jiffies);
+	}
+	wait_event_timeout(jpeg->idle_wait, READ_ONCE(jpeg->active) != ctx, max(left, 0L));
 	ret = aj_recover(jpeg, ctx, false);
 	if (!ret)
 		ret = v4l2_m2m_ioctl_streamoff(file, priv, type);
@@ -1800,6 +1811,19 @@ struct apple_jpeg_ctx *aj_kunit_start_job(struct apple_jpeg *jpeg, struct file *
 	return ctx;
 }
 EXPORT_SYMBOL_IF_KUNIT(aj_kunit_start_job);
+
+void aj_kunit_set_variant(struct apple_jpeg *jpeg,
+			  const struct apple_jpeg_variant *variant)
+{
+	jpeg->variant = variant;
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_set_variant);
+
+irqreturn_t aj_kunit_irq(struct apple_jpeg *jpeg)
+{
+	return aj_irq(0, jpeg);
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_irq);
 
 void aj_kunit_free_dev(struct apple_jpeg *jpeg)
 {

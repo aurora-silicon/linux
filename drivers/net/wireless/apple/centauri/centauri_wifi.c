@@ -5718,9 +5718,9 @@ int centauri_wifi_register(struct centauri *c)
 			    &wifi->system_caps_blob);
 	debugfs_create_file("data_stats", 0400, wifi->wiphy->debugfsdir, wifi,
 			    &data_stats_fops);
-	rtnl_lock();
+	wiphy_lock(wifi->wiphy);
 	channels_apply(wifi);
-	rtnl_unlock();
+	wiphy_unlock(wifi->wiphy);
 	wifi_hint_country(wifi);
 	wifi->wdev.wiphy = wifi->wiphy;
 	wifi->wdev.iftype = NL80211_IFTYPE_STATION;

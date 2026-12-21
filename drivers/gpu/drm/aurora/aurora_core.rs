@@ -89,7 +89,7 @@ mod tests {
                 Some(v) => v,
                 None => {
                     let has_value = false;
-                    kernel::kunit_assert!("aurora_gpu", c"aurora_core.rs", 0, has_value);
+                    kernel::kunit_assert!("aurora_gpu", has_value);
                     return Default::default();
                 }
             }
@@ -99,21 +99,21 @@ mod tests {
     #[allow(unused)]
     macro_rules! check_words {
         ($rd:ident, $b:expr; $($o:expr => $v:expr),+ $(,)?) => {
-            $(kernel::kunit_assert_eq!("aurora_gpu", c"aurora_core.rs", 0, $rd($b, $o), $v);)+
+            $(kernel::kunit_assert_eq!("aurora_gpu", $rd($b, $o), $v);)+
         };
     }
 
     #[allow(unused)]
     macro_rules! eqs {
         ($($lhs:expr => $rhs:expr),+ $(,)?) => {
-            $(kernel::kunit_assert_eq!("aurora_gpu", c"aurora_core.rs", 0, ($lhs), ($rhs));)+
+            $(kernel::kunit_assert_eq!("aurora_gpu", ($lhs), ($rhs));)+
         };
     }
 
     #[allow(unused)]
     macro_rules! checks {
         ($($cond:expr),+ $(,)?) => {
-            $(kernel::kunit_assert!("aurora_gpu", c"aurora_core.rs", 0, $cond);)+
+            $(kernel::kunit_assert!("aurora_gpu", $cond);)+
         };
     }
 
@@ -529,7 +529,7 @@ mod tests {
         }
         for spec in chip::CHIPS.iter().filter(|s| s.m5.is_none()) {
             let cross = spec.has_flag(chip::CHIP_F_RENDER_CROSS_WAITS);
-            let comp = !spec.is_classic_or_tier3() || spec.is_classic_g16();
+            let comp = !spec.is_classic_or_tier3() || spec.is_classic();
             eqs!(compute(spec) => (1, comp, false, cross));
         }
         checks!([(0x0b06_1100, 0x0001_040a), (0x0b04_1100, 0x0002_040a), (0x0a04_1100, 0x0001_040a)]
@@ -5067,8 +5067,8 @@ mod tests {
         let dirty = |idle: Delta| Some((7u64, idle));
         eqs!(TRIM => ms(5000), step(&[], true) => Wait(None),
             step(&[None, None], true) => Wait(None),
-            step(&[clean(60_000)], true) => Wait(None),
-            step(&[None, clean(60_000)], true) => Wait(None),
+            step(&[clean(60_000)], true) => Trim(0),
+            step(&[None, clean(60_000)], true) => Trim(1),
             step(&[clean(0), clean(4000)], true) => Wait(Some(ms(1000))),
             step(&[clean(0), clean(5000)], true) => Trim(1),
             step(&[clean(9000), None, clean(6000), clean(7000)], true) => Trim(2),
@@ -5079,6 +5079,23 @@ mod tests {
             step(&[dirty(TRIM), clean(9000)], true) => Scrub(0),
             step(&[clean(0), clean(9000), dirty(REINIT)], true) => Scrub(2),
             step(&[dirty(REINIT - ms(1)), clean(0), clean(4999)], true) => Wait(Some(ms(1))));
+    }
+
+    #[test] fn test_classic_warm_pair_release() {
+        use fw::{cached_pair_step as step, CachedPairStep::*, PairLease};
+        use kernel::time::Delta;
+        let ms = Delta::from_millis;
+        let clean = |idle| Some((0u64, ms(idle)));
+        eqs!(fw::WARM_POOL_IDLE => ms(30_000),
+            step(&[clean(29_999), clean(200)], true) => Wait(Some(ms(1))),
+            fw::classic_pair_pick(&[PairLease::Taken, PairLease::Owned(0)], 42) => Some((1, false)),
+            step(&[None, None], true) => Wait(None),
+            step(&[None, Some((42, vm::CLASSIC_REINIT_IDLE))], true) => Scrub(1),
+            step(&[None, clean(50)], true) => Wait(Some(ms(29_950))),
+            step(&[None, clean(29_999)], true) => Wait(Some(ms(1))),
+            step(&[None, clean(30_000)], false) => Wait(Some(fw::CLASSIC_RENDER_TRIM_IDLE)),
+            step(&[None, clean(30_000)], true) => Trim(1),
+            step(&[None, None], true) => Wait(None));
     }
 
     #[test] fn test_classic_reclaim_shared_render_pair() {
@@ -5797,10 +5814,12 @@ mod tests {
                 let spec = chip::select_sksm_for_fw(base, ver);
                 let prof = abi::select_profile(spec, Some(ver));
                 let eligible = driver::should_bind_generation(spec.gpu_gen, true, -1, -1)
-                    && !abi::firmware_predates_profile(spec, prof, ver);
+                    && !abi::firmware_predates_profile(spec, prof, ver)
+                    && !(spec.chip_id == 0x8142 && crate::fw_compat::legacy_m5(false, Some(ver)));
                 let expected = match spec.gpu_gen {
                     13 | 14 => false,
                     15 | 16 => ver >= [27, 2, 0],
+                    _ if spec.chip_id == 0x8142 => ver >= [27, 0, 0],
                     _ => true,
                 };
                 eqs!(eligible => expected);
@@ -5811,6 +5830,24 @@ mod tests {
         let prof = abi::select_profile(dual, Some(old));
         checks!([prof.major, prof.minor, prof.patch] == old,
             !abi::firmware_predates_profile(dual, prof, old));
+    }
+
+    #[test]
+    fn test_classic_display_and_handoff() {
+        for (id, display) in [
+            (0x8132, Some(c"apple,t8132-display-subsystem")),
+            (0x8122, Some(c"apple,t8122-display-subsystem")),
+            (0x6030, Some(c"apple,t6030-display-subsystem")),
+            (0x6031, Some(c"apple,t6031-display-subsystem")),
+            (0x6034, Some(c"apple,t6031-display-subsystem")),
+            (0x6032, None),
+        ] {
+            let layout = ok!(chip::lookup_by_id(id)).classic_layout();
+            let h = ok!(layout.handoff.as_ref());
+            assert_eq!(layout.display_compatible, display);
+            assert_eq!(h.version, 2);
+            assert_eq!(h.compat.is_none(), id == 0x8132);
+        }
     }
 
     #[test]
@@ -6566,26 +6603,61 @@ mod tests {
             pool.shrink_step(t5, 0) => Shrunk(6), pool.shrink_step(t5, 0) => Wait(Some(ms(4000))),
             pool.warm() => (1 << 1) | (1 << 7), pool.occupied() => 0b1101_0110,
             pool.shrink_step(t0 + ms(9000), 0) => Shrunk(7),
-            pool.shrink_step(t0 + ms(600_000), 0) => Wait(None),
+            pool.shrink_step(t0 + ms(29_999), 0) => Wait(Some(ms(1))),
             pool.warm() => 1 << 1, pool.occupied() => 0b1101_0110,
             fw::render_checkout_slot(0, pool.warm() as u32, pool.occupied() as u32) => Some(1),
-            bulks.load(Relaxed) => 4, kept.load(Relaxed) => 0);
+            bulks.load(Relaxed) => 4, kept.load(Relaxed) => 0,
+            pool.shrink_step(t0 + ms(30_000), 0) => Shrunk(1),
+            pool.shrink_step(t0 + ms(30_000), 0) => Wait(None),
+            pool.warm() => 0, pool.occupied() => 0b1101_0110,
+            bulks.load(Relaxed) => 5, kept.load(Relaxed) => 0);
         let mut out = ok!(pool.take(6)); checks!(out.bulk.is_none());
         out.bulk = Some(TestBulk(&bulks)); pool.put(6, out, t0 + ms(600_000));
-        eqs!(pool.shrink_step(t0 + ms(600_001), 0) => Wait(Some(ms(4999))));
+        eqs!(pool.shrink_step(t0 + ms(600_001), 0) => Wait(Some(ms(29_999))));
         pool.clear(); eqs!(bulks.load(Relaxed) => 6, kept.load(Relaxed) => 5);
         let mut pool = fw::IdlePool::<TestGraph<'_>, 8>::new();
         for i in [0, 1, 2] { pool.put(i, ok!(g(true)), t0); }
         let (out, t10) = (pool.take(1), t0 + ms(10_000)); checks!(out.is_some());
-        eqs!(pool.shrink_step(t10, 1 << 0) => Wait(None), pool.warm() => (1 << 0) | (1 << 2),
-            pool.shrink_step(t10, 0) => Shrunk(2), pool.shrink_step(t10, 0) => Wait(None));
+        eqs!(pool.shrink_step(t10, 1 << 0) => Wait(Some(ms(20_000))),
+            pool.warm() => (1 << 0) | (1 << 2), pool.shrink_step(t10, 0) => Shrunk(2),
+            pool.shrink_step(t10, 0) => Wait(Some(ms(20_000))));
         if let Some(out) = out { pool.put(1, out, t10); }
         eqs!(pool.shrink_step(t0 + ms(12_000), 0) => Wait(Some(ms(3000))),
             pool.shrink_step(t0 + ms(15_000), 0) => Shrunk(1),
             pool.warm() => 1 << 0, pool.occupied() => 0b0111);
         pool.put(3, ok!(g(false)), t0);
-        eqs!(pool.shrink_step(t10, 0) => Wait(None), pool.warm() => (1 << 0) | (1 << 3));
+        eqs!(pool.shrink_step(t0 + ms(15_000), 0) => Wait(Some(ms(5000))),
+            pool.warm() => (1 << 0) | (1 << 3));
         pool.clear(); eqs!(bulks.load(Relaxed) => 10, kept.load(Relaxed) => 9);
+    }
+
+    #[test]
+    fn test_sksm_warm_graph_reuse() {
+        use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        use fw::ShrinkStep::{Shrunk, Wait};
+        use kernel::time::{Delta, Instant, Monotonic};
+        let (ms, start) = (Delta::from_millis, Instant::<Monotonic>::now());
+        let (kept, bulks) = (AtomicU32::new(0), AtomicU32::new(0));
+        let mut pool = fw::IdlePool::<TestGraph<'_>, 4>::new();
+        pool.put(2, ok!(TestGraph::new([0; 64], &kept, &bulks, true)), start);
+        for round in 0..3 {
+            let checkout = start + ms(round * 30_000 + 29_999);
+            eqs!(pool.shrink_step(checkout, 0) => Wait(Some(ms(1))));
+            let graph = ok!(pool.take(2));
+            checks!(graph.bulk.is_some());
+            eqs!(pool.shrink_step(checkout + ms(1), 0) => Wait(None), bulks.load(Relaxed) => 0);
+            pool.put(2, graph, checkout + ms(1));
+        }
+        let expiry = start + ms(120_000);
+        eqs!(pool.shrink_step(expiry - ms(1), 0) => Wait(Some(ms(1))),
+            pool.shrink_step(expiry, 1 << 2) => Wait(None), bulks.load(Relaxed) => 0,
+            pool.shrink_step(expiry, 0) => Shrunk(2), bulks.load(Relaxed) => 1,
+            pool.occupied() => 1 << 2, kept.load(Relaxed) => 0);
+        pool.put(1, ok!(TestGraph::new([0; 64], &kept, &bulks, false)), expiry);
+        let due = expiry + ms(30_000);
+        eqs!(pool.shrink_step(due, 0) => Wait(Some(fw::SKSM_GRAPH_IDLE_SHRINK)),
+            pool.shrink_step(due + ms(5000), 0) => Wait(Some(fw::SKSM_GRAPH_IDLE_SHRINK)),
+            pool.warm() => 1 << 1, bulks.load(Relaxed) => 1);
     }
 
     #[test]
@@ -6610,7 +6682,7 @@ mod tests {
         let pairs = [Some((0u64, ms(10))), Some((42u64, ms(100)))];
         eqs!(
             fw::cached_pair_step_ex(&pairs, true, true) => Scrub(1),
-            fw::cached_pair_step_ex(&[Some((0u64, ms(10)))], true, true) => Wait(None),
+            fw::cached_pair_step_ex(&[Some((0u64, ms(10)))], true, true) => Wait(Some(ms(29_990))),
             fw::cached_pair_step_ex(&[Some((0u64, ms(10)))], true, false) => Trim(0),
             fw::cached_pair_step_ex(&[Some((0u64, ms(10)))], false, false)
                 => Wait(Some(fw::CLASSIC_RENDER_TRIM_IDLE))
@@ -6679,7 +6751,7 @@ mod tests {
         }
         let (t5, t10) = (t0 + ms(5000), t0 + ms(10_000));
         eqs!(pool.shrink_step(t5, 0) => Shrunk(1), pool.shrink_step(t5, 0) => Shrunk(2),
-            pool.shrink_step(t5, 0) => Wait(None),
+            pool.shrink_step(t5, 0) => Wait(Some(ms(25_000))),
             bulks.load(Relaxed) => 2, kept.load(Relaxed) => 0);
         for (i, &addr) in addrs.iter().enumerate() {
             let mut g = ok!(pool.take(i));
@@ -11001,7 +11073,7 @@ mod tests {
         assert_eq!(abi::root_version_word(spec, prof), 0x0c8a_836f_0496_04b8);
         let h = ok!(spec.classic_layout().handoff.as_ref());
         assert_eq!(h.property, c"apple,g16-handoff-version");
-        assert_eq!(h.compat, [27, 2]);
+        assert_eq!(h.compat, Some([27, 2]));
 
         let mut opp = chip::OppTable::load(core::ptr::null_mut(), false, 720);
         opp.count = 9;
@@ -11766,7 +11838,7 @@ mod tests {
         let b2 = ok!(queue::QueueBudget::with_limit(1));
         let c2 = b2.charge(1);
         assert!(b2.full());
-        ok!(kernel::workqueue::system().try_spawn(GFP_KERNEL, move || {
+        ok!(kernel::workqueue::system_percpu().try_spawn(GFP_KERNEL, move || {
             kernel::time::delay::fsleep(kernel::time::Delta::from_millis(20));
             drop(c2);
         }));
@@ -11780,7 +11852,7 @@ mod tests {
         let _held = b3.charge(1);
         assert!(b3.full());
         let b3_wake = b3.clone();
-        ok!(kernel::workqueue::system().try_spawn(GFP_KERNEL, move || {
+        ok!(kernel::workqueue::system_percpu().try_spawn(GFP_KERNEL, move || {
             kernel::time::delay::fsleep(kernel::time::Delta::from_millis(20));
             b3_wake.close();
         }));
@@ -12792,13 +12864,53 @@ mod tests {
         );
         // Adaptive hrtimer backoff resets on progress, doubles on idle ticks, and stops when idle.
         eqs!(
+            v27_2_rt::TIER3_EPILOGUE_RECHECK_NS => 10_000,
             v27_2_rt::tier3_recheck_next(false, false, 4) => (None, 0),
             v27_2_rt::tier3_recheck_next(false, true, 4) => (None, 0),
-            v27_2_rt::tier3_recheck_next(true, true, 5) => (Some(150_000), 0),
-            v27_2_rt::tier3_recheck_next(true, false, 0) => (Some(300_000), 1),
-            v27_2_rt::tier3_recheck_next(true, false, 1) => (Some(600_000), 2),
-            v27_2_rt::tier3_recheck_next(true, false, 5) => (Some(10_000_000), 6),
-            v27_2_rt::tier3_recheck_next(true, false, 6) => (Some(10_000_000), 6)
+            v27_2_rt::tier3_recheck_next(true, true, 5) => (Some(20_000), 0),
+            v27_2_rt::tier3_recheck_next(true, false, 0) => (Some(40_000), 1),
+            v27_2_rt::tier3_recheck_next(true, false, 1) => (Some(80_000), 2),
+            v27_2_rt::tier3_recheck_next(true, false, 8) => (Some(10_000_000), 9),
+            v27_2_rt::tier3_recheck_next(true, false, 9) => (Some(10_000_000), 9)
+        );
+        // Epilogue fast polls are capped at TIER3_EPILOGUE_MAX_TRIES (~80 us), then transition
+        // to exponential backoff even if another engine reports progress.
+        let ep_max = v27_2_rt::TIER3_EPILOGUE_MAX_TRIES;
+        eqs!(
+            ep_max => 8,
+            v27_2_rt::tier3_recheck_next_epilogue(false, false, true, 3, 5) => (None, 0, 0),
+            v27_2_rt::tier3_recheck_next_epilogue(true, false, false, 0, 5) => (Some(40_000), 1, 0),
+            v27_2_rt::tier3_recheck_next_epilogue(true, true, false, 4, 5) => (Some(20_000), 0, 0),
+            v27_2_rt::tier3_recheck_next_epilogue(true, false, true, 2, 0) => (Some(10_000), 0, 1),
+            v27_2_rt::tier3_recheck_next_epilogue(true, false, true, 0, ep_max - 1) => (Some(10_000), 0, ep_max),
+            v27_2_rt::tier3_recheck_next_epilogue(true, false, true, 0, ep_max) => (Some(40_000), 1, ep_max),
+            v27_2_rt::tier3_recheck_next_epilogue(true, true, true, 1, ep_max) => (Some(80_000), 2, ep_max),
+            v27_2_rt::tier3_recheck_next_epilogue(true, true, true, 9, ep_max) => (Some(10_000_000), 9, ep_max)
+        );
+        // Verify full sequence from 0 consecutive epilogue polls through backoff.
+        let (mut step, mut ep_tries) = (0u8, 0u8);
+        for _ in 0..ep_max {
+            let (ns, ns_step, next_ep) =
+                v27_2_rt::tier3_recheck_next_epilogue(true, false, true, step, ep_tries);
+            eqs!(ns => Some(v27_2_rt::TIER3_EPILOGUE_RECHECK_NS), ns_step => 0);
+            step = ns_step;
+            ep_tries = next_ep;
+        }
+        let (after_ns, after_step, after_ep) =
+            v27_2_rt::tier3_recheck_next_epilogue(true, false, true, step, ep_tries);
+        eqs!(after_ns => Some(40_000), after_step => 1, after_ep => ep_max);
+        // Telemetry drain watermark triggers at threshold across wrap-around without overflowing.
+        let t = v27_2_rt::TIER3_TELEM_DRAIN_THRESHOLD;
+        checks!(
+            !v27_2_rt::telemetry_ring_needs_drain(0, 0, 256, t),
+            !v27_2_rt::telemetry_ring_needs_drain(t - 1, 0, 256, t),
+            v27_2_rt::telemetry_ring_needs_drain(t, 0, 256, t),
+            !v27_2_rt::telemetry_ring_needs_drain(9, 250, 256, t),
+            v27_2_rt::telemetry_ring_needs_drain(10, 250, 256, t),
+            v27_2_rt::telemetry_ring_needs_drain(10, 506, 512, t),
+            !v27_2_rt::telemetry_ring_needs_drain(256, 0, 256, t),
+            !v27_2_rt::telemetry_ring_needs_drain(0, 256, 256, t),
+            !v27_2_rt::telemetry_ring_needs_drain(0, 0, 0, t)
         );
     }
 
@@ -13842,11 +13954,117 @@ mod tests {
 
         // Recovery abort clears in-flight rings and preserves monotonic retired stamps.
         g.push_render(3, 4, 6);
-        g.reset_after_abort([1, 1, 0, 0], 4, 6, [3, 1, 0, 0], 3);
+        let mut raw_fs = [0u32; v27_2_rt::FS_QUEUES];
+        raw_fs[0] = 6;
+        g.reset_after_abort([1, 1, 0, 0], 4, raw_fs, [3, 1, 0, 0], 3);
         eqs!(g.completed_render(4, 6, 3) => (3, false));
         g.push_render(4, 5, 8);
         eqs!(g.completed_render(4, 6, 4) => (3, true));
         eqs!(g.completed_render(5, 8, 4) => (4, false));
+
+        // Multi-queue FS gating: each pass slot uses its own 3D DM queue at depth <= 1 and
+        // MUST NOT retire when fw_stamp + positions advance ahead of user_stamp.
+        let mut mg = ok!(v27_2_rt::Tier3CursorGate::new_boxed(1, 0));
+        mg.push_render_q(1, 0, 1, 1, 2);
+        mg.push_render_q(2, 1, 1, 2, 3);
+        let mut rfs = [0u32; v27_2_rt::FS_QUEUES];
+        let mut ffw = [0u64; v27_2_rt::FS_QUEUES];
+        let mut fusr = [0u64; v27_2_rt::FS_QUEUES];
+        rfs[0] = 2;
+        ffw[0] = 1;
+        // fw_stamp + positions ready on queue 0, but user_stamp still 0: wait with epilogue=true.
+        let mut retired_q = [(0usize, 0u64); 4];
+        let mut nret = 0usize;
+        eqs!(
+            mg.completed_render_q(
+                2,
+                |qi| (rfs[qi], ffw[qi], fusr[qi]),
+                |qi, qs| {
+                    retired_q[nret] = (qi, qs);
+                    nret += 1;
+                },
+            ) => (0, true)
+        );
+        eqs!(nret => 0);
+        // Queue 1 finishes before queue 0's user_stamp: in-order retirement holds flight 2.
+        rfs[1] = 3;
+        ffw[1] = 1;
+        fusr[1] = 1;
+        eqs!(
+            mg.completed_render_q(
+                2,
+                |qi| (rfs[qi], ffw[qi], fusr[qi]),
+                |qi, qs| {
+                    retired_q[nret] = (qi, qs);
+                    nret += 1;
+                },
+            ) => (0, true)
+        );
+        eqs!(nret => 0);
+        // Queue 0's user_stamp arrives: both flights retire in order and report per-queue q_stamps.
+        fusr[0] = 1;
+        eqs!(
+            mg.completed_render_q(
+                2,
+                |qi| (rfs[qi], ffw[qi], fusr[qi]),
+                |qi, qs| {
+                    retired_q[nret] = (qi, qs);
+                    nret += 1;
+                },
+            ) => (2, false)
+        );
+        eqs!(nret => 2, retired_q[0] => (0, 1), retired_q[1] => (1, 1));
+
+        // ChannelError on a 3D queue marks only the matching flight failed and allows retirement
+        // on cursor advance even when firmware does not advance user_stamp/fw_stamp.
+        mg.push_render_q(3, 2, 1, 3, 2);
+        mg.push_render_q(4, 3, 1, 4, 2);
+        eqs!(mg.mark_render_flight_failed(2, 99) => None);
+        eqs!(mg.mark_render_flight_failed(2, 1) => Some(3));
+        rfs[2] = 2;
+        rfs[3] = 2;
+        ffw[3] = 1;
+        fusr[3] = 1;
+        nret = 0;
+        eqs!(
+            mg.completed_render_q(
+                4,
+                |qi| (rfs[qi], ffw[qi], fusr[qi]),
+                |qi, qs| {
+                    retired_q[nret] = (qi, qs);
+                    nret += 1;
+                },
+            ) => (4, false)
+        );
+        eqs!(nret => 2, retired_q[0] => (2, 1), retired_q[1] => (3, 1));
+
+        // Uncovered prior-FS barrier planning: pure dependent chains add 0 extra barriers;
+        // mixed independent + dependent streams cover every other active 3D queue.
+        let mut ext = [v27_2_rt::Tier3HwWait { event_slot: 0, stamp: 0 }; v27_2_rt::TIER3_MAX_EXT_BARRIERS];
+        let mut n_ext = 0usize;
+        checks!(
+            v27_2_rt::tier3_collect_uncovered_fs_waits(1, true, &[(0, 5), (1, 6)], &mut ext, &mut n_ext).is_ok()
+        );
+        eqs!(n_ext => 0);
+        checks!(
+            v27_2_rt::tier3_collect_uncovered_fs_waits(1, false, &[(0, 5), (1, 6), (2, 3)], &mut ext, &mut n_ext).is_ok()
+        );
+        eqs!(
+            n_ext => 2,
+            ext[0] => v27_2_rt::Tier3HwWait { event_slot: v27_2_rt::FS_EVENT_SLOTS[0], stamp: 5 },
+            ext[1] => v27_2_rt::Tier3HwWait { event_slot: v27_2_rt::FS_EVENT_SLOTS[2], stamp: 3 }
+        );
+        // Overflow (> TIER3_MAX_EXT_BARRIERS) returns Err so submit_render waits on oldest_pending.
+        let mut n_full = v27_2_rt::TIER3_MAX_EXT_BARRIERS;
+        checks!(
+            v27_2_rt::tier3_collect_uncovered_fs_waits(1, false, &[(4, 9)], &mut ext, &mut n_full).is_err()
+        );
+        // Per-queue aborted stamp check: retired stamps and post-abort stamps are not aborted.
+        checks!(
+            !v27_2_rt::tier3_fs_q_stamp_aborted(4, 4, 5),
+            v27_2_rt::tier3_fs_q_stamp_aborted(5, 4, 5),
+            !v27_2_rt::tier3_fs_q_stamp_aborted(6, 4, 5)
+        );
     }
 
     #[test]
@@ -14001,7 +14219,27 @@ mod tests {
             v27_2_rt::RENDER_SCRATCH_MULTI_SLOT_BYTES % pg => 0
         );
         let mut ranges = [(0u64, 0u64); v27_2_rt::RENDER_PASS_SLOTS * 6];
-        let n_single = v27_2_rt::tier3_render_scratch_unmap_ranges(false, &mut ranges);
+        let base_slots = v27_2_rt::RENDER_PASS_SLOTS_BASE;
+        eqs!(base_slots => 4, v27_2_rt::RENDER_PASS_SLOTS => 8);
+
+        let n_single_base =
+            v27_2_rt::tier3_render_scratch_unmap_ranges(false, base_slots, &mut ranges);
+        eqs!(n_single_base => base_slots * 4);
+        let mut single_base_bytes = 0u64;
+        for &(va, sz) in &ranges[..n_single_base] {
+            assert!(va >= v27_2_rt::TIER3_RENDER_SCENE_SCRATCH_VA);
+            single_base_bytes += sz;
+        }
+        eqs!(
+            single_base_bytes =>
+                v27_2_rt::tier3_render_scratch_slots_bytes(false, base_slots) as u64
+        );
+
+        let n_single = v27_2_rt::tier3_render_scratch_unmap_ranges(
+            false,
+            v27_2_rt::RENDER_PASS_SLOTS,
+            &mut ranges,
+        );
         eqs!(n_single => v27_2_rt::RENDER_PASS_SLOTS * 4);
         let mut single_bytes = 0u64;
         for &(va, sz) in &ranges[..n_single] {
@@ -14009,7 +14247,25 @@ mod tests {
             single_bytes += sz;
         }
         eqs!(single_bytes => v27_2_rt::tier3_render_scratch_total_bytes(false) as u64);
-        let n_multi = v27_2_rt::tier3_render_scratch_unmap_ranges(true, &mut ranges);
+
+        let n_multi_base =
+            v27_2_rt::tier3_render_scratch_unmap_ranges(true, base_slots, &mut ranges);
+        eqs!(n_multi_base => base_slots * 6);
+        let mut multi_base_bytes = 0u64;
+        for &(va, sz) in &ranges[..n_multi_base] {
+            assert!(va >= v27_2_rt::TIER3_RENDER_SCENE_SCRATCH_VA);
+            multi_base_bytes += sz;
+        }
+        eqs!(
+            multi_base_bytes =>
+                v27_2_rt::tier3_render_scratch_slots_bytes(true, base_slots) as u64
+        );
+
+        let n_multi = v27_2_rt::tier3_render_scratch_unmap_ranges(
+            true,
+            v27_2_rt::RENDER_PASS_SLOTS,
+            &mut ranges,
+        );
         eqs!(n_multi => v27_2_rt::RENDER_PASS_SLOTS * 6);
         let mut multi_bytes = 0u64;
         for &(va, sz) in &ranges[..n_multi] {
@@ -14017,6 +14273,15 @@ mod tests {
             multi_bytes += sz;
         }
         eqs!(multi_bytes => v27_2_rt::tier3_render_scratch_total_bytes(true) as u64);
+
+        // Out-of-bounds mapped_slots clamps safely to RENDER_PASS_SLOTS.
+        eqs!(
+            v27_2_rt::tier3_render_scratch_unmap_ranges(
+                true,
+                v27_2_rt::RENDER_PASS_SLOTS + 3,
+                &mut ranges,
+            ) => v27_2_rt::RENDER_PASS_SLOTS * 6
+        );
     }
 
     #[test]
@@ -14037,6 +14302,252 @@ mod tests {
         eqs!((uat::PTE_GPU_FW_USER_RW >> 2) & 0x7 => 0);
         eqs!(uat::PTE_GPU_FW_USER_RW & uat::PTE_NG => uat::PTE_NG);
         eqs!(uat::PTE_GPU_FW_CACHED_RW & uat::PTE_NG => 0);
+    }
+
+    #[test]
+    fn test_tier3_hw_barriers_layout_and_waits() {
+        let base = v27_2_rt::TIER3_EXT_BARRIER_BASE;
+        let max_n = v27_2_rt::TIER3_MAX_EXT_BARRIERS;
+        let rec_sz = v27_2_render::OWN_BARRIER_SIZE;
+        eqs!(base => 0xd80, max_n => 5, rec_sz => 0x40);
+        checks!(
+            base >= v27_2_abi::COMPUTE_G14G.command_buffer_bytes(),
+            base >= v27_2_abi::COMPUTE_G14X.command_buffer_bytes(),
+            base >= v27_2_abi::RENDER_G14G.vertex.bytes,
+            base >= v27_2_abi::RENDER_G14G.fragment.bytes,
+            base >= v27_2_abi::RENDER_G14X.vertex.bytes,
+            base >= v27_2_abi::RENDER_G14X.fragment.bytes,
+            base + max_n * rec_sz <= v27_2_render::INITBUF_AT,
+            v27_2_render::INITBUF_AT + 0x40 <= v27_2_render::OWN_BARRIER_AT,
+            v27_2_render::OWN_BARRIER_AT + rec_sz <= v27_2_render::FS_BARRIER_AT,
+            v27_2_render::FS_BARRIER_AT + rec_sz <= v27_2_abi::COMMAND_STRIDE,
+            // Max FS queue push count: up to max_n external barriers + optional FS_BARRIER_AT
+            // + OWN_BARRIER_AT + fs_cmd_va.
+            (max_n + 3) as u32 <= v27_2_rt::QUEUE_CAPACITY
+        );
+
+        let mut short = [0u8; v27_2_render::OWN_BARRIER_SIZE - 1];
+        checks!(v27_2_render::encode_barrier(&mut short, 0x1000, 0x200, 3, 0x400).is_err());
+
+        let mut rec = [0u8; v27_2_render::OWN_BARRIER_SIZE];
+        let stamp_va = 0xffff_fc00_1234_5600u64;
+        checks!(v27_2_render::encode_barrier(&mut rec, stamp_va, 0x500, 4, 0x900).is_ok());
+        let rd32 = |off: usize| u32::from_le_bytes([rec[off], rec[off + 1], rec[off + 2], rec[off + 3]]);
+        let rd64 = |off: usize| {
+            u64::from_le_bytes([
+                rec[off], rec[off + 1], rec[off + 2], rec[off + 3],
+                rec[off + 4], rec[off + 5], rec[off + 6], rec[off + 7],
+            ])
+        };
+        eqs!(
+            rd32(0x00) => 4,
+            rd64(0x04) => stamp_va,
+            rd64(0x0c) => stamp_va,
+            rd32(0x14) => 0x500,
+            rd32(0x20) => 4,
+            rd32(0x24) => 0x900
+        );
+        checks!(rec[0x18..0x20].iter().all(|&b| b == 0));
+        checks!(rec[0x28..0x40].iter().all(|&b| b == 0));
+
+        let gen = v27_2_rt::TIER3_SOURCE_GEN_TAG | 7;
+        let mk = |qid: u32, ts: u64, render: bool, vm: u32, g: u64, has_host_ts: bool| {
+            fence::FwSource { qid, ts, render, vm, gen: g, has_host_ts }
+        };
+        let mut waits = v27_2_rt::Tier3HwWaits::new(gen);
+        checks!(waits.is_empty());
+        // Reject wrong vm, wrong gen, untagged gen, internal TA slot, render mismatch, ts == 0,
+        // and FS_EVENT_SLOT when allow_render_wait is false.
+        checks!(
+            !waits.merge_source(mk(0, 2, false, 99, gen, false), 42, false, true),
+            !waits.merge_source(mk(0, 2, false, 42, gen + 1, false), 42, false, true),
+            !waits.merge_source(mk(0, 2, false, 42, 7, false), 42, false, true),
+            !waits.merge_source(mk(v27_2_rt::TA_EVENT_SLOT, 2, false, 42, gen, false), 42, false, true),
+            !waits.merge_source(mk(v27_2_rt::FS_EVENT_SLOT, 2, false, 42, gen, false), 42, false, true),
+            !waits.merge_source(mk(v27_2_rt::FS_EVENT_SLOT, 2, true, 42, gen, false), 42, false, false),
+            !waits.merge_source(mk(0, 2, true, 42, gen, false), 42, false, true),
+            !waits.merge_source(mk(0, 0, false, 42, gen, false), 42, false, true),
+            !waits.merge_source(mk(0, 2, false, 42, gen, true), 42, false, true)
+        );
+        checks!(waits.is_empty());
+        // allow_render_wait = false still admits COMP_EVENT_SLOTS while rejecting FS_EVENT_SLOT.
+        let mut comp_only = v27_2_rt::Tier3HwWaits::new(gen);
+        checks!(
+            comp_only.merge_source(mk(v27_2_rt::COMP_EVENT_SLOTS[0], 2, false, 42, gen, false), 42, false, false),
+            comp_only.merge_source(mk(v27_2_rt::COMP_EVENT_SLOTS[1], 3, false, 42, gen, false), 42, false, false),
+            !comp_only.merge_source(mk(v27_2_rt::FS_EVENT_SLOT, 4, true, 42, gen, false), 42, false, false)
+        );
+        eqs!(comp_only.len() => 2);
+        // Allow host_ts producer when consumer declares no_query_access.
+        checks!(waits.merge_source(mk(0, 3, false, 42, gen, true), 42, true, true));
+        // Deduplicate same slot keeping max stamp.
+        checks!(
+            waits.merge_source(mk(0, 2, false, 42, gen, false), 42, false, false),
+            waits.merge_source(mk(0, 9, false, 42, gen, false), 42, false, false)
+        );
+        eqs!(waits.len() => 1, waits.as_slice()[0].stamp => 9);
+        // Fill the remaining 4 public Tier 3 slots (comp 1..3 + render FS) with allow_render_wait = true.
+        checks!(
+            waits.merge_source(mk(v27_2_rt::COMP_EVENT_SLOTS[1], 4, false, 42, gen, false), 42, false, true),
+            waits.merge_source(mk(v27_2_rt::COMP_EVENT_SLOTS[2], 5, false, 42, gen, false), 42, false, true),
+            waits.merge_source(mk(v27_2_rt::COMP_EVENT_SLOTS[3], 6, false, 42, gen, false), 42, false, true),
+            waits.merge_source(mk(v27_2_rt::FS_EVENT_SLOT, 7, true, 42, gen, false), 42, false, true)
+        );
+        eqs!(waits.len() => 5);
+        // Duplicate on full set still merges cleanly.
+        checks!(waits.merge_source(mk(v27_2_rt::FS_EVENT_SLOT, 11, true, 42, gen, false), 42, false, true));
+        eqs!(waits.as_slice()[4].stamp => 11);
+
+        // filter_tier3_hw_waits skips self slot and already-retired stamps.
+        let (kept, n_kept) = v27_2_rt::filter_tier3_hw_waits(
+            waits.as_slice(),
+            v27_2_rt::COMP_EVENT_SLOTS[0],
+            |ev, st| ev == v27_2_rt::COMP_EVENT_SLOTS[1] && st <= 4,
+        );
+        eqs!(n_kept => 3);
+        eqs!(
+            kept[0] => v27_2_rt::Tier3HwWait { event_slot: v27_2_rt::COMP_EVENT_SLOTS[2], stamp: 5 },
+            kept[1] => v27_2_rt::Tier3HwWait { event_slot: v27_2_rt::COMP_EVENT_SLOTS[3], stamp: 6 },
+            kept[2] => v27_2_rt::Tier3HwWait { event_slot: v27_2_rt::FS_EVENT_SLOT, stamp: 11 }
+        );
+
+        // push_commands ordinal tracking with multiple prepended barriers and ring wrap-around.
+        let cap = v27_2_rt::QUEUE_CAPACITY;
+        let (h1, ord1) = ok!(v27_2_rt::tier3_push_advance(cap, 10, 0, 100, 4));
+        eqs!(h1 => 14, ord1 => 104);
+        let (h2, ord2) = ok!(v27_2_rt::tier3_push_advance(cap, cap - 2, 10, 500, 5));
+        eqs!(h2 => 3, ord2 => 505);
+        eqs!(v27_2_rt::tier3_push_advance(cap, 5, 6, 505, 1) => Err(EBUSY));
+        eqs!(ok!(v27_2_rt::tier3_push_advance(cap, 5, 6, 505, 0)) => (5, 505));
+
+        // Aborted stamp detection (`retired < stamp <= settled_unfinished`) vs normal retirement.
+        use kernel::dma_fence::{Fence, RawDmaFence};
+        let slot_a = ok!(KBox::pin_init(
+            fence::StampSlot::new_with_base(v27_2_rt::COMP_EVENT_SLOTS[0], 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let slot_b = ok!(KBox::pin_init(
+            fence::StampSlot::new_with_base(v27_2_rt::COMP_EVENT_SLOTS[1], 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let (fa1, st_a1) = ok!(slot_a.push(true));
+        let (fa2, st_a2) = ok!(slot_a.push(true));
+        checks!(
+            !v27_2_rt::tier3_stamp_aborted(&slot_a, st_a1),
+            !v27_2_rt::tier3_stamp_aborted(&slot_a, st_a2)
+        );
+        // Retire st_a1 normally, then abort st_a2: only st_a2 is reported aborted.
+        slot_a.retire_hardirq(st_a1, 0);
+        slot_a.abort_all(EIO);
+        checks!(
+            !v27_2_rt::tier3_stamp_aborted(&slot_a, st_a1),
+            v27_2_rt::tier3_stamp_aborted(&slot_a, st_a2),
+            shim::fence_is_signaled(fa1.raw()),
+            shim::fence_is_signaled(fa2.raw()),
+            shim::fence_error(fa2.raw()) < 0
+        );
+        // A fresh post-abort stamp on slot_a is not treated as aborted.
+        let (fa3, st_a3) = ok!(slot_a.push(true));
+        fence::export_source(
+            &fa3,
+            fence::FwSource {
+                qid: v27_2_rt::COMP_EVENT_SLOTS[0],
+                ts: st_a3,
+                render: false,
+                vm: 42,
+                gen: gen + 1,
+                has_host_ts: false,
+            },
+        );
+        checks!(!v27_2_rt::tier3_stamp_aborted(&slot_a, st_a3));
+
+        // Cross-queue OutFence composition: consumer fence on slot_b must stay unsignaled
+        // until adopted external producer fence on slot_a finishes its cursor-gated retire,
+        // while same-slot waits deduplicate to a single fence.
+        let (fb1, st_b1) = ok!(slot_b.push(true));
+        fence::export_source(
+            &fb1,
+            fence::FwSource {
+                qid: v27_2_rt::COMP_EVENT_SLOTS[1],
+                ts: st_b1,
+                render: false,
+                vm: 42,
+                gen: gen + 1,
+                has_host_ts: false,
+            },
+        );
+        let mut adopted = v27_2_rt::Tier3HwWaits::new(gen + 1);
+        let mut ext_fences: [Option<Fence>; v27_2_rt::TIER3_MAX_EXT_BARRIERS] =
+            [const { None }; v27_2_rt::TIER3_MAX_EXT_BARRIERS];
+        checks!(adopted.adopt_fence_with_fences(&fa3, 42, false, true, Some(&mut ext_fences)));
+        eqs!(adopted.len() => 1);
+        checks!(ext_fences[0].is_some());
+
+        let (merged, n_merged) =
+            queue::Queue::tier3_merge_out_fences(&[&Some(fb1.clone())], &ext_fences, None);
+        eqs!(n_merged => 2);
+        checks!(merged[0].is_some(), merged[1].is_some());
+        if let (Some(m0), Some(m1)) = (&merged[0], &merged[1]) {
+            let out_b = ok!(shim::OutFence::new()).arm(&[m0.raw(), m1.raw()], None);
+            // Consumer finishes before producer: transitive OutFence must remain unsignaled.
+            slot_b.retire_hardirq(st_b1, 0);
+            checks!(
+                shim::fence_is_signaled(fb1.raw()),
+                !shim::fence_is_signaled(out_b.raw())
+            );
+            // Same-slot later stamp deduplicates away the earlier stamp even when
+            // dma_fence seqnos are inverted relative to stamp order (prepare before lock).
+            let mut prep_lo = ok!(slot_a.prepare_with_flags(true, GFP_KERNEL));
+            let mut prep_hi = ok!(slot_a.prepare_with_flags(true, GFP_KERNEL));
+            let (fa_early, st_early) =
+                ok!(slot_a.push_full(&mut prep_hi, None, fence::FwTimes::None));
+            fence::export_source(
+                &fa_early,
+                fence::FwSource {
+                    qid: v27_2_rt::COMP_EVENT_SLOTS[0],
+                    ts: st_early,
+                    render: false,
+                    vm: 42,
+                    gen: gen + 1,
+                    has_host_ts: false,
+                },
+            );
+            let (fa_late, st_late) =
+                ok!(slot_a.push_full(&mut prep_lo, None, fence::FwTimes::None));
+            fence::export_source(
+                &fa_late,
+                fence::FwSource {
+                    qid: v27_2_rt::COMP_EVENT_SLOTS[0],
+                    ts: st_late,
+                    render: false,
+                    vm: 42,
+                    gen: gen + 1,
+                    has_host_ts: false,
+                },
+            );
+            checks!(st_late > st_early);
+            let (same_merged, n_same) = queue::Queue::tier3_merge_out_fences(
+                &[&Some(fa_early.clone())],
+                &[Some(fa_late.clone())],
+                None,
+            );
+            eqs!(n_same => 1);
+            checks!(same_merged[0].is_some());
+            // Retiring only st_early must leave the merged fence (st_late) unsignaled.
+            slot_a.retire_hardirq(st_early, 0);
+            checks!(
+                shim::fence_is_signaled(fa_early.raw()),
+                shim::fence_is_signaled(fa3.raw()),
+                shim::fence_is_signaled(out_b.raw()),
+                !shim::fence_is_signaled(same_merged[0].as_ref().map_or(core::ptr::null_mut(), |f| f.raw()))
+            );
+            // Retiring st_late signals the merged fence cleanly.
+            slot_a.retire_hardirq(st_late, 0);
+            checks!(
+                shim::fence_is_signaled(fa_late.raw()),
+                shim::fence_is_signaled(same_merged[0].as_ref().map_or(core::ptr::null_mut(), |f| f.raw()))
+            );
+        }
     }
 
     #[test]
@@ -14677,12 +15188,14 @@ mod tests {
     fn test_classic_cross_queue_pin_and_adoption() {
         use kernel::dma_fence::RawDmaFence;
         use kernel::sync::Arc;
-        let g16g = ok!(chip::lookup_by_id(0x8132));
-        checks!(
-            g16g.firmware_cross_waits(),
-            !g16g.firmware_render_cross_waits(),
-            !g16g.compute_visible_completion(),
-        );
+        for chip_id in [0x8122u32, 0x6030, 0x6031, 0x8132] {
+            let spec = ok!(chip::lookup_by_id(chip_id));
+            checks!(
+                spec.firmware_cross_waits(),
+                !spec.firmware_render_cross_waits(),
+                !spec.compute_visible_completion(),
+            );
+        }
         let pin = ok!(fw::ClassicPipePin::new(0x21, 0x70_0001_0000));
         eqs!(pin.pin_count() => 0);
         pin.rgen.store(7, core::sync::atomic::Ordering::Relaxed);

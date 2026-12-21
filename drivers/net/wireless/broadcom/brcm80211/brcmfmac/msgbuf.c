@@ -383,34 +383,6 @@ struct brcmf_msgbuf_pktids {
 
 static void brcmf_msgbuf_rxbuf_ioctlresp_post(struct brcmf_msgbuf *msgbuf);
 
-
-/*
- * BCM4378, BCM4387 and BCM4388 firmware can read buffers posted for receive.
- * Since the packet-ID direction is now honored, DMA_FROM_DEVICE makes those
- * buffers write-only on permission-enforcing IOMMUs. Keep RX data, event and
- * ioctl-response buffers readable, with the same direction used for mapping
- * and unmapping.
- */
-static enum dma_data_direction
-brcmf_msgbuf_rx_dma_direction(struct device *dev)
-{
-	struct pci_dev *pdev;
-
-	if (!dev_is_pci(dev))
-		return DMA_FROM_DEVICE;
-
-	pdev = to_pci_dev(dev);
-	if (pdev->vendor == PCI_VENDOR_ID_BROADCOM &&
-	    (pdev->device == BRCM_PCIE_4378_DEVICE_ID ||
-	     pdev->device == BRCM_PCIE_4387_DEVICE_ID ||
-	     pdev->device == BRCM_PCIE_4388_DEVICE_ID)) {
-		dev_info(dev, "using bidirectional receive DMA\n");
-		return DMA_BIDIRECTIONAL;
-	}
-
-	return DMA_FROM_DEVICE;
-}
-
 static struct brcmf_msgbuf_pktids *
 brcmf_msgbuf_init_pktids(u32 nr_array_entries,
 			 enum dma_data_direction direction)
@@ -2317,8 +2289,14 @@ int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr)
 						     DMA_TO_DEVICE);
 	if (!msgbuf->tx_pktids)
 		goto fail;
+	/*
+	 * Firmware can read buffers posted for receive (BCM4364, and the Apple
+	 * BCM4378/4387/4388), so DMA_FROM_DEVICE would make them write-only on
+	 * permission-enforcing IOMMUs. RX data, event and ioctl-response pools
+	 * take this direction for both mapping and unmapping.
+	 */
 	msgbuf->rx_pktids = brcmf_msgbuf_init_pktids(NR_RX_PKTIDS,
-			brcmf_msgbuf_rx_dma_direction(drvr->bus_if->dev));
+						     DMA_BIDIRECTIONAL);
 	if (!msgbuf->rx_pktids)
 		goto fail;
 	/* Every packet id can hold a frame being sent, as before. */

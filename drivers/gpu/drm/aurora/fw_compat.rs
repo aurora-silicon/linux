@@ -74,3 +74,34 @@ pub(crate) fn read_os_fw_version(dev: &Device) -> Option<[u32; 3]> {
         asahi.as_ref().map(|prop| prop.value()),
     )
 }
+
+/// Older loaders publish only the per-family marker. A conflicting pair must
+/// never let a two-segment handoff through as a three-segment layout.
+fn resolve_handoff(generic: Option<u32>, family: Option<u32>) -> Option<u32> {
+    match (generic, family) {
+        (Some(a), Some(b)) if a != b => None,
+        _ => generic.or(family),
+    }
+}
+
+pub(crate) fn classic_handoff_version(dev: &Device, family: &core::ffi::CStr) -> Option<u32> {
+    let node = dev.of_node()?;
+    resolve_handoff(
+        node.get_opt_property(c"apple,gpu-handoff-version").ok()?,
+        node.get_opt_property(family).ok()?,
+    )
+}
+
+/// The M5 25G76 receipt identifies the loaded images even if /chosen
+/// reports a newer OS. Without a receipt the first G17 layout is 27.0.
+pub(crate) fn legacy_m5(has_profile: bool, version: Option<[u32; 3]>) -> bool {
+    has_profile || version.is_some_and(|v| v < [27, 0, 0])
+}
+
+pub(crate) fn needs_m5_backend(dev: &Device) -> bool {
+    let has_profile = of::chosen().is_some_and(|node| {
+        node.get_property::<of::Property<'_>>(c"aurora,m5-gpu-firmware-profile")
+            .is_ok()
+    });
+    legacy_m5(has_profile, read_os_fw_version(dev))
+}

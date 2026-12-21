@@ -314,6 +314,7 @@ struct apple_dcp {
  bool external_cable, typec_cable_connected, typec_crtc_off, pipe_enabled_h17p;
  int typec_iomfb_hpd_ready;
  bool external_physically_absent, external_prepared, placeholder_retried;
+ unsigned char missing_edid_retries;
  int typec_reconnect_tries;
  bool external_hotplug_pending, external_hotplug_connected, quiescing;
  u64 external_generation, external_rx_generation, external_crtc_generation;

@@ -127,6 +127,7 @@ def mutations(flag, names, base, expect=KILL):
 
 # test file -> [(arguments, expectation)]. '{out}' is a fresh directory.
 ASAHI_TESTS = {
+    'agx-coexistence-tests.py': [([], PASS)],
     'amdgpu-vcn-rlc-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-vcn-header-bounds', 'drop-rlc-csb-enomem'), out()),
     'nouveau-gp10x-counter-tests.py': [(out(), PASS)],
@@ -1717,6 +1718,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-dpin-controls', 'drop-dpin1', 'wrong-dpin-cell'),
                     out('--output') + ['--dtc', '{dtc}']),
     't6030-clock-tests.py': [(out(), PASS)],
+    't6030-dcpext-optional-s2r-tests.py': [([], PASS)]
+        + mutations('--mutation', ('drop-has-node', 'ignore-node-available',
+                                   'drop-eopnotsupp-fallback', 'swallow-defer'), []),
     't6030-display-admission-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     't6030-display-linkage-tests.py': [(out('--output') + ['--conf', '{conf}'], PASS)],
     't6030-pmp-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],

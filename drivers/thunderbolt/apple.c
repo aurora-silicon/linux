@@ -2937,16 +2937,6 @@ static bool apple_nhi_dp_tunnel_retire_waiting(struct tb_nhi *nhi,
 }
 
 /*
- * There are no firmware tables naming the tunneled ports: PCIe-C, when the
- * port has one, is linked to the NHI as it is populated (see
- * apple_cio_link_pcie_tunnel()). A port without PCIe-C tunnels no native port.
- */
-static bool apple_nhi_add_links(struct tb_nhi *nhi)
-{
-	return true;
-}
-
-/*
  * Called when the peer on a host router lane adapter went away, or when a
  * wake from the CIO sleep failed: only (re)arm the check.
  */
@@ -2961,7 +2951,6 @@ static void apple_nhi_link_lost(struct tb_nhi *nhi)
 }
 
 static const struct tb_nhi_ops apple_nhi_ops = {
-	.add_links = apple_nhi_add_links,
 	.link_lost = apple_nhi_link_lost,
 	.request_ring_irq = apple_nhi_request_irq,
 	.release_ring_irq = apple_nhi_release_irq,
