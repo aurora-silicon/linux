@@ -196,7 +196,7 @@ static u64 hibernate_boot_layout(void)
 		 * the platform's power-on), and the loader places the table
 		 * independently of its other allocations.
 		 */
-		if (lay.spin_table_moves) {
+		if (lay.spin_table_moves && rel) {
 			if (!first_rel)
 				first_rel = rel;
 			rel -= first_rel;
