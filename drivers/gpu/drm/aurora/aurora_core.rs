@@ -12809,11 +12809,11 @@ mod tests {
             v27_2_rt::tier3_recheck_next(true, false, 8) => (Some(10_000_000), 9),
             v27_2_rt::tier3_recheck_next(true, false, 9) => (Some(10_000_000), 9)
         );
-        // Epilogue fast polls are capped at TIER3_EPILOGUE_MAX_TRIES (~80 us), then transition
+        // Epilogue fast polls are capped at TIER3_EPILOGUE_MAX_TRIES (~240 us), then transition
         // to exponential backoff even if another engine reports progress.
         let ep_max = v27_2_rt::TIER3_EPILOGUE_MAX_TRIES;
         eqs!(
-            ep_max => 8,
+            ep_max => 24,
             v27_2_rt::tier3_recheck_next_epilogue(false, false, true, 3, 5) => (None, 0, 0),
             v27_2_rt::tier3_recheck_next_epilogue(true, false, false, 0, 5) => (Some(40_000), 1, 0),
             v27_2_rt::tier3_recheck_next_epilogue(true, true, false, 4, 5) => (Some(20_000), 0, 0),
