@@ -1116,14 +1116,12 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 	}
 	if (dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G) {
 		/* Only a displayed KMS swap that touched boot slot zero retires it. */
-		if (dcp->boot_surface_pending && shown && dcp->iomfb.next_scanout &&
+		if (READ_ONCE(dcp->boot_surface_pending) && shown &&
+		    dcp->iomfb.next_scanout &&
 		    !iomfb_present_brightness_only_h17p(dcp) &&
-		    (DCP_FW_SWAP(dcp).swap.swap_enabled & BIT(0))) {
-			WRITE_ONCE(dcp->boot_surface_pending, false);
+		    (DCP_FW_SWAP(dcp).swap.swap_enabled & BIT(0)) &&
+		    dcp_retire_boot_scanout(dcp))
 			dev_dbg(dcp->dev, "boot scanout retired by displayed swap %u\n", id);
-			if (dcp->boot_scanout_reserved)
-				apple_mcc_boot_scanout_retired(dcp->dev->of_node);
-		}
 		retire = iomfb_present_complete_h17p(dcp, id, shown);
 	}
 #endif
@@ -3928,6 +3926,7 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 	apple_connector_edid_set_live(connector, !!(*connected));
 	action = dcp_mode_hotplug(&dcp->mode_state, !!(*connected),
 				  connector ? &connector->connected : NULL);
+	dcp_boot_scanout_fw_hotplug(dcp, !!(*connected));
 	/*
 	 * A Type-C sink can assert HPD only after a modeset has already failed,
 	 * as a TV behind a DP-to-HDMI converter does when it wakes from standby.
@@ -6095,6 +6094,7 @@ static void res_is_main_display(struct apple_dcp *dcp, void *out, void *cookie)
 		WRITE_ONCE(dcp->pipe_off, true);
 		WRITE_ONCE(dcp->pipe_off_since_start, true);
 	}
+	dcp_boot_scanout_startup(dcp, result, dcp->nr_modes > 0);
 
 	dcp->active = true;
 	/*
