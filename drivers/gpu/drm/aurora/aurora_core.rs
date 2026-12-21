@@ -10064,16 +10064,23 @@ mod tests {
         initdata::populate_classic_bundle(spec, 0, None, &opp, 10, &mut data);
         let off = |va: u64| { assert!(va >= pva); (va - pva) as usize };
         let bo = |o: usize| off(rd64(&bundle, 0x3000 + o));
+        /* Classic ABI places KTRACE state/ring at +0x1e0/+0x1e8 and STATISTICS
+         * state/ring at +0x1f0/+0x1f8, matching fw.rs stats_state_ptr (+0x00c0)
+         * and CLASSIC_STATS_RING_FROM_STATE (0x0a000 - 0x000c0). */
+        eqs!(
+            bo(0x1e0) => 0x00100, bo(0x1e8) => 0xf4000,
+            bo(0x1f0) => 0x000c0, bo(0x1f8) => 0x0a000,
+        );
         let regions = [
             (bo(0x1a0), 0x30), (bo(0x1c0), 0x30),
             (off(rd64(&root, core::mem::offset_of!(abi::FwRoot, status_a_va))), 0x20),
             (bo(0x1e0), 0x30), (bo(0x1f0), 0x30), (off(rd64(&hwdata_b, 0x3b98)), 0x4),
             (bo(0x1d0), 0x1b0), (bo(0x20), 12 * 0x40), (bo(0x1b8), 0x4000), (bo(0x1c8), 0x4800),
-            (bo(0x1e8), 0x4800),
+            (bo(0x1e8), 0x9000),
             (off(rd64(&root, core::mem::offset_of!(abi::FwRoot, status_b_va))), 0xedd0),
             (bo(0x2c8), 0x4000), (bo(0x254), 0xc18), (bo(0x25c), 0x1248), (bo(0x264), 0xe10),
             (bo(0x26c), 0x60), (bo(0x38), 12 * 0x2000), (bo(0x1d8), 0x28800),
-            (bo(0x200), 0x79800), (bo(0x1f8), 0x9000),
+            (bo(0x200), 0x79800), (bo(0x1f8), 0x4800),
         ];
         for (i, &(sa, la)) in regions.iter().enumerate() {
             let ea = sa + la;
