@@ -975,6 +975,7 @@ static bool cancel_work_sync(struct work_struct *w) { assert(!w->scheduled); ret
 static void dcp_external_audio_start(struct apple_dcp *d) { assert(!d->external_native); }
 static void av_audio_sink_changed(struct apple_dcp *d) { (void)d; }
 /* The stubbed read always carries an EDID: nothing asks for a re-probe. */
+''' + block((base/'epic/dpavserv-edid.h').read_text(), 'static inline bool dpavserv_edid_retryable(') + r'''
 static bool dcpavserv_edid_retry(struct apple_dcp *d,u64 e) { (void)d;(void)e;assert(0);return false; }
 static void dcpavserv_edid_retry_reset(struct apple_dcp *d) { assert(d->dcpavserv.lock); }
 static void dpavservep_detach(struct apple_dcp *d);
