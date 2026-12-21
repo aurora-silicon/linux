@@ -12184,6 +12184,66 @@ mod tests {
         eqs!(slot.retire_hardirq(sn1, 1) => 1);
         ok!(shim::fence_wait(scope_n1.raw(), 1000));
         tl.detach();
+
+        // 5) Unwrapping exported inputs must never drop sibling fences when AURORA_OUT_CHILDREN
+        //    (8) would overflow: an 8-child exported fence plus a live sibling keeps the sibling
+        //    attached so the combined fence cannot signal before the sibling finishes.
+        let (f0, _s0) = ok!(slot.push(false));
+        let (f1, _s1) = ok!(slot.push(false));
+        let (f2, _s2) = ok!(slot.push(false));
+        let (f3, _s3) = ok!(slot.push(false));
+        let (f4, _s4) = ok!(slot.push(false));
+        let (f5, _s5) = ok!(slot.push(false));
+        let (f6, _s6) = ok!(slot.push(false));
+        let (f7, s7) = ok!(slot.push(false));
+        let (f_sib, s_sib) = ok!(slot.push(false));
+        let out_full = ok!(shim::OutFence::new()).arm_exported(
+            &[
+                f0.raw(), f1.raw(), f2.raw(), f3.raw(),
+                f4.raw(), f5.raw(), f6.raw(), f7.raw(),
+            ],
+            None,
+            false,
+        );
+        let out_with_sib = ok!(shim::OutFence::new()).arm_exported(
+            &[out_full.raw(), f_sib.raw()], None, false,
+        );
+        eqs!(slot.retire_hardirq(s7, 1) => 8);
+        ok!(shim::fence_wait(out_full.raw(), 1000));
+        // SAFETY: `out_with_sib` is a live `dma_fence` reference owned by this test.
+        assert!(!unsafe { kernel::bindings::dma_fence_is_signaled(out_with_sib.raw()) });
+        eqs!(slot.retire_hardirq(s_sib, 1) => 1);
+        ok!(shim::fence_wait(out_with_sib.raw(), 1000));
+
+        // 6) Repeated cumulative-only timeline submissions must garbage-collect signaled
+        //    inner_chain nodes instead of pinning every finished hardware fence until detach.
+        let mut page2 = uapi::drm_aurora_queue_progress {
+            ring_cons: 0, pad: 0, completed_timeline: 0,
+        };
+        let so2 = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+        // SAFETY: `page2` outlives `tl2` and `tl2.detach()` runs before `page2` drops.
+        let tl2 = ok!(unsafe { shim::ProgressTimeline::new(&raw mut page2.completed_timeline) });
+        let (f_first, s_first) = ok!(slot.push(false));
+        {
+            let a1 = ok!(shim::OutFence::new()).arm_exported(&[f_first.raw()], None, false);
+            so2.add_point(ok!(FenceChain::new()), &a1, 1);
+            tl2.arm_syncobj(ok!(shim::TimelineNode::new()), &so2, &a1, &f_first, 1);
+            eqs!(slot.retire_hardirq(s_first, 1) => 1);
+            ok!(shim::fence_wait(a1.raw(), 1000));
+        }
+        for pt in 2u64..=16 {
+            let (fk, sk) = ok!(slot.push(false));
+            let ak = ok!(shim::OutFence::new()).arm_exported(&[fk.raw()], None, false);
+            so2.add_point(ok!(FenceChain::new()), &ak, pt);
+            tl2.arm_syncobj(ok!(shim::TimelineNode::new()), &so2, &ak, &fk, pt);
+            eqs!(slot.retire_hardirq(sk, 1) => 1);
+            ok!(shim::fence_wait(ak.raw(), 1000));
+        }
+        // Only this test's local `f_first` handle should remain; inner_chain GC dropped the rest.
+        // SAFETY: `f_first` is a live `dma_fence` reference owned by this test.
+        let first_refs = unsafe { (*f_first.raw()).refcount.refcount.refs.counter };
+        assert_eq!(first_refs, 1);
+        tl2.detach();
     }
 
     #[test]

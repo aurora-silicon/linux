@@ -1751,6 +1751,11 @@ static bool aurora_out_enable_signaling(struct dma_fence *fence)
 			atomic_inc(&aurora_out_compute_waiters);
 			atomic64_inc(&aurora_out_compute_waits);
 		}
+		/*
+		 * Pair with aurora_shim_clpc_poke_effort(): order the waiter
+		 * counter increments before reading aurora_m5_below_full.
+		 */
+		smp_mb();
 		aurora_clpc_boost_for_waiter();
 	}
 	return true;
@@ -1917,10 +1922,17 @@ struct dma_fence *aurora_shim_out_published(struct dma_fence *fence, u32 vm)
 
 static void aurora_out_collect_nonexported(struct dma_fence *f,
 					   struct dma_fence **dst,
-					   unsigned int *n, int *err_out,
+					   unsigned int *n,
+					   unsigned int reserve,
+					   int *err_out,
 					   unsigned int depth)
 {
-	if (!f || *n >= AURORA_OUT_CHILDREN)
+	unsigned int limit;
+
+	if (!f || reserve >= AURORA_OUT_CHILDREN)
+		return;
+	limit = AURORA_OUT_CHILDREN - reserve;
+	if (*n >= limit)
 		return;
 	if (depth < 4 && rcu_access_pointer(f->ops) == &aurora_out_ops) {
 		struct aurora_out *sub = container_of(f, struct aurora_out, base);
@@ -1944,11 +1956,12 @@ static void aurora_out_collect_nonexported(struct dma_fence *f,
 		if (unwrap) {
 			if (sub_err < 0 && *err_out >= 0)
 				*err_out = sub_err;
-			if (*n + sub_n <= AURORA_OUT_CHILDREN) {
+			if (*n + sub_n <= limit) {
 				for (i = 0; i < sub_n; i++) {
-					aurora_out_collect_nonexported(sub_ch[i],
-								       dst, n,
-								       err_out,
+					unsigned int rem = reserve + (sub_n - 1 - i);
+
+					aurora_out_collect_nonexported(sub_ch[i], dst,
+								       n, rem, err_out,
 								       depth + 1);
 					dma_fence_put(sub_ch[i]);
 				}
@@ -1965,19 +1978,27 @@ void aurora_shim_out_resolve(struct dma_fence *fence,
 			     struct dma_fence *const *in, u32 count, int error)
 {
 	struct aurora_out *out = container_of(fence, struct aurora_out, base);
+	struct dma_fence *non_null[AURORA_OUT_CHILDREN];
 	struct dma_fence *resolved[AURORA_OUT_CHILDREN];
 	unsigned long flags;
-	unsigned int i, n = 0;
+	unsigned int i, valid = 0, n = 0;
 	int eff_err = error;
 	bool kept;
 
 	/*
 	 * Unwrap exported aurora_out inputs to their non-exported children
 	 * before locking out->lock, so internal scope chaining never sets
-	 * DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT on an exported fence.
+	 * DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT on an exported fence. Reserve one
+	 * slot per remaining sibling input so unwrapping can never drop a
+	 * sibling fence when AURORA_OUT_CHILDREN fills up.
 	 */
-	for (i = 0; i < count && n < AURORA_OUT_CHILDREN; i++)
-		aurora_out_collect_nonexported(in[i], resolved, &n, &eff_err, 0);
+	for (i = 0; i < count && valid < AURORA_OUT_CHILDREN; i++) {
+		if (in[i])
+			non_null[valid++] = in[i];
+	}
+	for (i = 0; i < valid; i++)
+		aurora_out_collect_nonexported(non_null[i], resolved, &n,
+					       valid - 1 - i, &eff_err, 0);
 
 	if (eff_err < 0)
 		cmpxchg(&out->base.error, AURORA_OUT_NO_ERROR, eff_err);
@@ -2278,6 +2299,14 @@ static void aurora_timeline_arm_inner(struct aurora_timeline *tl,
 	kref_get(&tl->ref);
 	list_add_tail(&node->link, &tl->pending);
 	spin_unlock_irqrestore(&tl->lock, flags);
+
+	if (old_inner) {
+		struct dma_fence *iter;
+
+		/* Walk the chain once to trigger garbage collection. */
+		dma_fence_chain_for_each(iter, old_inner)
+			continue;
+	}
 
 	dma_fence_put(old_chain);
 	dma_fence_put(old_inner);
@@ -4493,15 +4522,18 @@ void aurora_shim_clpc_poke_effort(struct aurora_clpc_ctx *ctx, u32 effort,
 		if (!atomic_read(&ctx->dying)) {
 			bool was_active = atomic_read(&ctx->active) != 0;
 
-			/*
-			 * Re-check waiter counters under state_lock so a waiter
-			 * that arrived after the caller sampled out_waiters()
-			 * cannot have its boost overwritten by effort 0.
-			 */
 			if (ctx->demand_effort && effort < 0x10000 &&
-			    (atomic_read(&aurora_out_waiters) > 0 ||
-			     (u64)atomic64_read(&aurora_out_waits) != seen_waits))
-				effort = 0x10000;
+			    ctx->effort_ptr) {
+				atomic_set(&aurora_m5_below_full, 1);
+				/*
+				 * Dekker pairing with aurora_out_enable_signaling():
+				 * order below_full=1 before reading waiter counters.
+				 */
+				smp_mb();
+				if (atomic_read(&aurora_out_waiters) > 0 ||
+				    (u64)atomic64_read(&aurora_out_waits) != seen_waits)
+					effort = 0x10000;
+			}
 			if (!was_active) {
 				atomic_set(&ctx->active, 1);
 				need_wake = true;
