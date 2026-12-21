@@ -617,6 +617,19 @@ const LIFT_WAIT_MS: u32 = ENROL_CAPTURE_TIMEOUT_MS;
 // lift; this bounds a missed edge (macOS arms within 2 ms of the lift).
 const LIFT_IRQ_WAIT_MS: u32 = 20;
 
+// How long after a wake a Touch ID keyboard that held a session before the
+// sleep is still taken to be on its way back: its Bluetooth link can return
+// after userspace thaws, and a lock screen that starts a verify in between
+// would otherwise be refused with ENODEV. A full session took 9.4 s on a
+// J700; the link's own return time was not measured, and this value equals
+// the longest single keyboard exchange the driver waits for (`MATERIAL_MS`).
+// Past it a missing keyboard is reported as before.
+const ACCESSORY_RETURN_MS: u32 = 15_000;
+
+// The longest one wait for that keyboard blocks before the capture's
+// cancellation is read again; the keyboard becoming ready wakes it at once.
+const ACCESSORY_RETURN_WAIT_MS: u32 = 100;
+
 const PATCH_POLL_MS: u32 = 20;
 const PATCH_POLL_ATTEMPTS: u32 = 250;
 
@@ -1012,6 +1025,16 @@ struct SepData {
     stac_present_uid: Mutex<Option<[u8; stac_ops::ACCESSORY_ID_LEN]>>,
     #[pin]
     stac_ready_uid: Mutex<Option<[u8; stac_ops::ACCESSORY_ID_LEN]>>,
+    // `stac_return_until_ns` (monotonic) is how long a keyboard that a sleep
+    // may have taken away is still expected back: `u64::MAX` from
+    // `sleep_prepare` until `sleep_finished` sets the deadline. It runs out
+    // on its own and is not cleared when a keyboard becomes ready, because
+    // the reused session is confirmed by the enclave alone: the detach of a
+    // link that died in the sleep can still follow. `stac_returned` is
+    // signalled, with `stac_ready_uid`, when a keyboard becomes ready.
+    stac_return_until_ns: Atomic<u64>,
+    #[pin]
+    stac_returned: CondVar,
     stac_named: Atomic<bool>,
     stac_layout: Atomic<u32>,
     stac_absent_logged: Atomic<bool>,
@@ -1565,6 +1588,8 @@ impl SepData {
                 stac_attach <- new_mutex!(None),
                 stac_present_uid <- new_mutex!(None),
                 stac_ready_uid <- new_mutex!(None),
+                stac_return_until_ns: Atomic::new(0),
+                stac_returned <- new_condvar!("SepData::stac_returned"),
                 stac_named: Atomic::new(false),
                 stac_layout: Atomic::new(0),
                 stac_absent_logged: Atomic::new(false),

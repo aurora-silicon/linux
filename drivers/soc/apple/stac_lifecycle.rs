@@ -191,6 +191,22 @@ impl Lifecycle {
         matches!(self.state, State::Up { authorized: true })
     }
 
+    /// Whether a sleep that starts now should expect a keyboard back that can
+    /// match: one authorized for Touch ID that has a session and is attached
+    /// or in its detach grace period, or that an earlier wake is still waiting
+    /// for (`awaited`), also while it runs a new session, but not once it is
+    /// attached and has failed. The session alone does not say so: it is kept
+    /// for a keyboard that left during a sleep until another one identifies,
+    /// however long ago that was. The one attached now has it only if its own
+    /// connection does.
+    pub(crate) fn expects_return(&self, awaited: bool) -> bool {
+        let there = self.session_nonce.is_some()
+            && ((self.attached && self.nonce == self.session_nonce)
+                || self.state == State::Grace);
+        let failed = self.attached && self.state == State::Idle;
+        self.id.is_some() && self.authorized && (there || (awaited && !failed))
+    }
+
     fn not_ready(&self, out: &mut Actions) {
         if let (true, Some(id)) = (self.ready(), self.id) {
             out.push(Action::BiometricReady(id, false));
@@ -262,6 +278,10 @@ impl Lifecycle {
                         out.push(Action::FinalizeDetach(old));
                     }
                     self.session_nonce = None;
+                }
+                if self.id != Some(id) {
+                    // The enclave has not said yet whether this one may match.
+                    self.authorized = false;
                 }
                 self.id = Some(id);
                 self.nonce = Some(nonce);
@@ -353,6 +373,7 @@ impl Lifecycle {
             }
             Event::Detached => {
                 self.attached = false;
+                self.nonce = None;
                 self.reusing = false;
                 self.not_ready(&mut out);
                 match (self.state, self.id()) {
@@ -367,13 +388,11 @@ impl Lifecycle {
                         // it keeps the session. Keep the record so that the
                         // same connection can take it up again after the
                         // wake; another keyboard finalises it then.
-                        self.nonce = None;
                         self.state = State::Offline;
                     }
                     _ => {
                         // Only a session in grace can carry over to another link.
                         self.id = None;
-                        self.nonce = None;
                         self.session_nonce = None;
                         self.state = if self.online { State::Idle } else { State::Offline };
                     }
@@ -386,7 +405,6 @@ impl Lifecycle {
                 if let Some(id) = self.id.take() {
                     out.push(Action::FinalizeDetach(id));
                 }
-                self.nonce = None;
                 self.session_nonce = None;
                 self.state = State::Idle;
             }
@@ -754,6 +772,111 @@ mod tests {
             &acts(&mut l, Event::PairingState { paired: true, authorized: true })[..],
             &[Action::BeginSession(OTHER)]
         );
+    }
+
+    #[test]
+    fn a_sleep_expects_back_only_a_keyboard_that_was_there() {
+        // Never had a session.
+        let mut l = Lifecycle::new();
+        assert!(!l.expects_return(false));
+        acts(&mut l, Event::ServiceOnline);
+        up(&mut l, N1);
+        acts(&mut l, Event::PairingState { paired: false, authorized: false });
+        assert!(!l.expects_return(false));
+        assert!(!l.expects_return(true));
+
+        // A ready keyboard, also while its link has just dropped.
+        let mut l = Lifecycle::new();
+        ready(&mut l, N1);
+        assert!(l.expects_return(false));
+        acts(&mut l, Event::Detached);
+        assert_eq!(l.state(), State::Grace);
+        assert!(l.expects_return(false));
+
+        // Once the grace period finalises the detach, nothing is expected.
+        acts(&mut l, Event::GraceExpired);
+        assert!(!l.expects_return(false));
+
+        // A failure clears the session as well.
+        let mut l = Lifecycle::new();
+        ready(&mut l, N1);
+        acts(&mut l, Event::Failed);
+        assert!(!l.expects_return(false));
+
+        // A paired keyboard that is not authorized has a session and can
+        // never match, so there is nothing to wait for.
+        let mut l = Lifecycle::new();
+        acts(&mut l, Event::ServiceOnline);
+        up(&mut l, N1);
+        acts(&mut l, Event::PairingState { paired: true, authorized: false });
+        acts(&mut l, Event::SessionReady);
+        acts(&mut l, Event::Connected);
+        assert_eq!(l.state(), State::Up { authorized: false });
+        assert!(!l.expects_return(false));
+
+        // The reused session failed after a wake and a new one still runs
+        // when the next sleep starts.
+        let mut l = Lifecycle::new();
+        ready(&mut l, N1);
+        acts(&mut l, Event::ServiceOffline);
+        acts(&mut l, Event::ServiceOnline);
+        acts(&mut l, Event::Identified(KB, N1));
+        acts(&mut l, Event::PairingState { paired: true, authorized: true });
+        acts(&mut l, Event::Failed);
+        assert_eq!(l.state(), State::Session);
+        assert!(l.expects_return(true));
+    }
+
+    #[test]
+    fn a_keyboard_left_behind_is_expected_after_one_sleep_only() {
+        // Its link drops during the sleep, or just before it.
+        for detach_first in [false, true] {
+            let mut l = Lifecycle::new();
+            ready(&mut l, N1);
+            if detach_first {
+                acts(&mut l, Event::Detached);
+            }
+            assert!(l.expects_return(false));
+            acts(&mut l, Event::ServiceOffline);
+            if !detach_first {
+                acts(&mut l, Event::Detached);
+            }
+            acts(&mut l, Event::ServiceOnline);
+            // A second sleep while the first wake still waits for it.
+            assert!(l.expects_return(true));
+            // A later one, after that wait ended without it.
+            assert!(!l.expects_return(false));
+            // Also when a keyboard that has not said yet which one it is
+            // is attached by then.
+            acts(&mut l, Event::Attached);
+            assert_eq!(l.state(), State::Identifying);
+            assert!(!l.expects_return(false));
+        }
+    }
+
+    #[test]
+    fn a_wake_does_not_wait_for_another_or_a_failed_keyboard() {
+        // Another keyboard identifies while the wake still waits for the
+        // authorized one. Nothing says yet that it may match.
+        for forget in [false, true] {
+            let mut l = Lifecycle::new();
+            ready(&mut l, N1);
+            acts(&mut l, Event::Detached);
+            if forget {
+                acts(&mut l, Event::GraceExpired);
+            }
+            acts(&mut l, Event::Attached);
+            acts(&mut l, Event::Identified(OTHER, N2));
+            assert_eq!(l.state(), State::Checking);
+            assert!(!l.expects_return(true));
+        }
+
+        // The keyboard came back and then failed for good.
+        let mut l = Lifecycle::new();
+        ready(&mut l, N1);
+        acts(&mut l, Event::Failed);
+        assert_eq!(l.state(), State::Idle);
+        assert!(!l.expects_return(true));
     }
 
     #[test]

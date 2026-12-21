@@ -142,6 +142,75 @@ fn wait_keyboard_lift(
     }
 }
 
+/// How a wait for a keyboard expected back after a sleep ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AccessoryReturn {
+    Ready,
+    Abandoned,
+    Absent,
+}
+
+/// When a wake that starts at `now` stops expecting its keyboard back.
+fn accessory_return_deadline(now: u64) -> u64 {
+    now.saturating_add(u64::from(ACCESSORY_RETURN_MS) * 1_000_000)
+}
+
+/// Value for `stac_return_until_ns` when preparing to sleep: open without a
+/// finite deadline yet (`u64::MAX`) only if the keyboard lifecycle expects a
+/// keyboard back, closed (`0`) otherwise.
+fn accessory_return_on_sleep(expected: bool) -> u64 {
+    if expected {
+        u64::MAX
+    } else {
+        0
+    }
+}
+
+/// Value for `stac_return_until_ns` on resume (or an aborted suspend): arm
+/// the bounded deadline only if `sleep_prepare()` opened the window, leaving
+/// a closed or already-bounded value alone.
+fn accessory_return_on_wake(current: u64, now: u64) -> u64 {
+    if current == u64::MAX {
+        accessory_return_deadline(now)
+    } else {
+        current
+    }
+}
+
+// Waits for the keyboard a wake expects back, no later than `until_ns()`.
+// Cancellation and the deadline are read on every iteration, so a prompt that
+// ended, a new sleep, or a window closed/bounded mid-wait never waits past it.
+// `wait` returns false when it can block no longer (a signal for the caller);
+// cancellation is rechecked before reporting the keyboard absent.
+fn wait_accessory_return(
+    wanted: impl Fn() -> bool,
+    ready: impl Fn() -> bool,
+    now: impl Fn() -> u64,
+    until_ns: impl Fn() -> u64,
+    mut wait: impl FnMut(u32) -> bool,
+) -> AccessoryReturn {
+    loop {
+        if !wanted() {
+            return AccessoryReturn::Abandoned;
+        }
+        if ready() {
+            return AccessoryReturn::Ready;
+        }
+        let left_ns = until_ns().saturating_sub(now());
+        if left_ns == 0 {
+            return AccessoryReturn::Absent;
+        }
+        let slice = u64::from(ACCESSORY_RETURN_WAIT_MS).min(left_ns.div_ceil(1_000_000));
+        if !wait(slice as u32) {
+            return if !wanted() {
+                AccessoryReturn::Abandoned
+            } else {
+                AccessoryReturn::Absent
+            };
+        }
+    }
+}
+
 /// Both the captured frame and the transport copy contain biometric data.
 struct WipeVec(KVec<u8>);
 
@@ -706,6 +775,155 @@ mod admission_tests {
     }
 
     #[test]
+    fn a_keyboard_expected_back_is_waited_for_inside_its_window() {
+        use core::cell::Cell;
+
+        let time = Cell::new(0u64);
+        let now = || time.get() * 1_000_000;
+        let waits = Cell::new(0u32);
+        let tick = |ms: u32| {
+            assert!(ms != 0 && ms <= ACCESSORY_RETURN_WAIT_MS);
+            waits.set(waits.get() + 1);
+            time.set(time.get() + u64::from(ms));
+            true
+        };
+        let until = accessory_return_deadline(now());
+        assert_eq!(until, u64::from(ACCESSORY_RETURN_MS) * 1_000_000);
+
+        // The keyboard is ready 9.4 s after the wake: the capture uses it.
+        assert_eq!(
+            wait_accessory_return(|| true, || time.get() >= 9_400, now, || until, tick),
+            AccessoryReturn::Ready
+        );
+        assert!(time.get() < 9_400 + u64::from(ACCESSORY_RETURN_WAIT_MS));
+
+        // It never returns: the wait ends with the window, not later.
+        time.set(0);
+        assert_eq!(
+            wait_accessory_return(|| true, || false, now, || until, tick),
+            AccessoryReturn::Absent
+        );
+        assert_eq!(time.get(), u64::from(ACCESSORY_RETURN_MS));
+
+        // A window that is over, or was never opened, costs no wait at all,
+        // and a keyboard that is ready then is still used.
+        waits.set(0);
+        assert_eq!(
+            wait_accessory_return(|| true, || false, now, || until, tick),
+            AccessoryReturn::Absent
+        );
+        assert_eq!(
+            wait_accessory_return(|| true, || false, now, || 0, tick),
+            AccessoryReturn::Absent
+        );
+        assert_eq!(
+            wait_accessory_return(|| true, || true, now, || 0, tick),
+            AccessoryReturn::Ready
+        );
+        assert_eq!(waits.get(), 0);
+
+        // A cancelled prompt or a new sleep ends it within one wait, and
+        // wins over a keyboard that became ready at the same moment.
+        time.set(0);
+        assert_eq!(
+            wait_accessory_return(|| time.get() < 250, || false, now, || until, tick),
+            AccessoryReturn::Abandoned
+        );
+        assert!(time.get() < 250 + u64::from(ACCESSORY_RETURN_WAIT_MS));
+        assert_eq!(
+            wait_accessory_return(|| false, || true, now, || until, tick),
+            AccessoryReturn::Abandoned
+        );
+
+        // A caller that can block no longer gets Absent while the capture is
+        // still wanted, or Abandoned if it ceased to be wanted during the wait.
+        time.set(0);
+        assert_eq!(
+            wait_accessory_return(|| true, || false, now, || until, |_| false),
+            AccessoryReturn::Absent
+        );
+        assert_eq!(time.get(), 0);
+        let live = Cell::new(true);
+        assert_eq!(
+            wait_accessory_return(
+                || live.get(),
+                || false,
+                now,
+                || until,
+                |_| {
+                    live.set(false);
+                    false
+                },
+            ),
+            AccessoryReturn::Abandoned
+        );
+
+        // The last wait is cut to what is left of the window.
+        time.set(u64::from(ACCESSORY_RETURN_MS) - 30);
+        waits.set(0);
+        assert_eq!(
+            wait_accessory_return(|| true, || false, now, || until, tick),
+            AccessoryReturn::Absent
+        );
+        assert_eq!(waits.get(), 1);
+        assert_eq!(time.get(), u64::from(ACCESSORY_RETURN_MS));
+
+        // Sleep/wake window transitions open only with a session, arm the
+        // deadline only if opened at prepare, and reread updates mid-wait.
+        assert_eq!(accessory_return_on_sleep(false), 0);
+        assert_eq!(accessory_return_on_sleep(true), u64::MAX);
+        assert_eq!(accessory_return_on_wake(0, 1_000_000), 0);
+        assert_eq!(accessory_return_on_wake(5_000_000, 1_000_000), 5_000_000);
+        assert_eq!(
+            accessory_return_on_wake(u64::MAX, 1_000_000),
+            accessory_return_deadline(1_000_000)
+        );
+
+        // Clearing the deadline to 0 mid-wait stops on the next iteration.
+        time.set(0);
+        let dyn_until = Cell::new(until);
+        assert_eq!(
+            wait_accessory_return(
+                || true,
+                || false,
+                now,
+                || dyn_until.get(),
+                |ms| {
+                    tick(ms);
+                    if time.get() >= 200 {
+                        dyn_until.set(0);
+                    }
+                    true
+                },
+            ),
+            AccessoryReturn::Absent
+        );
+        assert_eq!(time.get(), 200);
+
+        // Replacing u64::MAX with a finite deadline mid-wait ends at that
+        // deadline instead of waiting unboundedly.
+        time.set(0);
+        dyn_until.set(u64::MAX);
+        assert_eq!(
+            wait_accessory_return(
+                || true,
+                || false,
+                now,
+                || dyn_until.get(),
+                |ms| {
+                    tick(ms);
+                    if time.get() == 200 {
+                        dyn_until.set(350 * 1_000_000);
+                    }
+                    true
+                },
+            ),
+            AccessoryReturn::Absent
+        );
+        assert_eq!(time.get(), 350);
+    }
+
+    #[test]
     fn keyboard_lift_requires_release_and_honours_cancel() {
         use core::cell::Cell;
 
@@ -984,6 +1202,7 @@ impl SepData {
                 if *ready != Some(uid) {
                     *ready = Some(uid);
                     drop(ready);
+                    self.stac_returned.notify_all();
                     diag::accessory_ready(true);
                     dev_info_ratelimited!(
                         self.dev,
@@ -2933,8 +3152,34 @@ impl SepData {
         }
     }
 
+    /// Whether there is a sensor to capture on: the Mac's own, a keyboard
+    /// that is attached, or one that a sleep took away and that is still
+    /// expected back (`ACCESSORY_RETURN_MS`). A capture started in that
+    /// window waits for the keyboard (`await_accessory_return`).
     fn bio_sensor_present(&self) -> bool {
-        sensor::is_bound() || self.stac_present_uid.lock().is_some()
+        sensor::is_bound()
+            || self.stac_present_uid.lock().is_some()
+            || shim::monotonic_ns() < self.stac_return_until_ns.load(Relaxed)
+    }
+
+    /// Waits, inside the window a wake opened, for the keyboard to be ready
+    /// for biometrics again. `wanted` ends the wait early.
+    fn await_accessory_return(&self, wanted: impl Fn() -> bool) -> AccessoryReturn {
+        wait_accessory_return(
+            wanted,
+            || self.stac_ready_uid.lock().is_some(),
+            shim::monotonic_ns,
+            || self.stac_return_until_ns.load(Relaxed),
+            |ms| {
+                let mut ready = self.stac_ready_uid.lock();
+                ready.is_some()
+                    || !matches!(
+                        self.stac_returned
+                            .wait_interruptible_timeout(&mut ready, time::msecs_to_jiffies(ms)),
+                        CondVarTimeoutResult::Signal { .. }
+                    )
+            },
+        )
     }
 
     fn activate_touchid(&self) -> Result<()> {
@@ -3206,13 +3451,16 @@ impl SepData {
                 Some(CaptureMode::Onboard)
             }
             registration::Outcome::Abandoned(_) => None,
-            registration::Outcome::GaveUp(_) if self.stac_ready_uid.lock().is_some() => {
-                Some(CaptureMode::AccessoryOnly)
-            }
             registration::Outcome::GaveUp(_) => {
-                dev_err_ratelimited!(self.dev, "verify: the sensor did not come back online\n");
-                self.finish_verify(bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR), token_bytes);
-                None
+                match self.await_accessory_return(|| self.verify_wanted()) {
+                    AccessoryReturn::Ready => Some(CaptureMode::AccessoryOnly),
+                    AccessoryReturn::Abandoned => None,
+                    AccessoryReturn::Absent => {
+                        dev_err_ratelimited!(self.dev, "verify: the sensor did not come back online\n");
+                        self.finish_verify(bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR), token_bytes);
+                        None
+                    }
+                }
             }
         }
     }
@@ -4098,17 +4346,18 @@ impl SepData {
             self.release_capture_sensor();
         }
         self.enrol_frames_accepted.store(0, Relaxed);
-        match self.register_for_capture(c"enrol", Bringup::Enrol, wanted) {
+        match self.register_for_capture(c"enrol", Bringup::Enrol, &wanted) {
             registration::Outcome::Online(_) => Some(CaptureMode::Onboard),
             registration::Outcome::Abandoned(_) => None,
-            registration::Outcome::GaveUp(_) if self.stac_ready_uid.lock().is_some() => {
-                Some(CaptureMode::AccessoryOnly)
-            }
-            registration::Outcome::GaveUp(_) => {
-                dev_err_ratelimited!(self.dev, "enrol: the sensor did not come back online\n");
-                self.finish_enrolment(Err(ENROL_STATUS_SENSOR));
-                None
-            }
+            registration::Outcome::GaveUp(_) => match self.await_accessory_return(&wanted) {
+                AccessoryReturn::Ready => Some(CaptureMode::AccessoryOnly),
+                AccessoryReturn::Abandoned => None,
+                AccessoryReturn::Absent => {
+                    dev_err_ratelimited!(self.dev, "enrol: the sensor did not come back online\n");
+                    self.finish_enrolment(Err(ENROL_STATUS_SENSOR));
+                    None
+                }
+            },
         }
     }
 
@@ -6286,6 +6535,13 @@ impl SepData {
             self.suspending.store(true, Relaxed);
             bio::abort_capture(&mut session)
         };
+        // The sleep may take a keyboard's link away; open the window only for
+        // a keyboard that is there now or that the last wake still waits for.
+        // `stac_lc` is a leaf lock, taken outside `bio_session`.
+        let awaited = shim::monotonic_ns() < self.stac_return_until_ns.load(Relaxed);
+        let expected = self.stac_lc.lock().expects_return(awaited);
+        self.stac_return_until_ns
+            .store(accessory_return_on_sleep(expected), Relaxed);
         self.cancel_key(ENODEV);
         self.cancel_context_commands(ENODEV);
         self.revoke_contexts_for_sleep();
@@ -6325,6 +6581,11 @@ impl SepData {
     /// The system has resumed, or the suspend was aborted.
     pub(crate) fn sleep_finished(&self) {
         let _session = self.bio_session.lock();
+        let current = self.stac_return_until_ns.load(Relaxed);
+        let next = accessory_return_on_wake(current, shim::monotonic_ns());
+        if next != current {
+            self.stac_return_until_ns.store(next, Relaxed);
+        }
         self.suspending.store(false, Relaxed);
         self.sleep_over.notify_all();
     }

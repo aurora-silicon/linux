@@ -86,6 +86,11 @@ struct Mock {
     cancel_on_lift: bool,
     cancel_on_scope_close: bool,
     finished: usize,
+    cancel_at_ms: Option<u64>,
+    keyboard_back_at_ms: Option<u64>,
+    window_change: Option<(u64, u64)>,
+    interrupted: bool,
+    cancel_on_signal: bool,
 }
 thread_local! { static MOCK: RefCell<Mock> = RefCell::new(Mock::default()); }
 
@@ -93,6 +98,52 @@ mod shim {
     pub fn boottime_ns() -> u64 {
         // Zero is the driver's sentinel for a sensor that has never captured.
         super::MOCK.with(|m| (1 + m.borrow().clock_ms) * 1_000_000)
+    }
+    pub fn monotonic_ns() -> u64 {
+        super::MOCK.with(|m| m.borrow().clock_ms * 1_000_000)
+    }
+}
+const ACCESSORY_RETURN_MS: u32 = 15_000;
+const ACCESSORY_RETURN_WAIT_MS: u32 = 100;
+mod time {
+    pub fn msecs_to_jiffies(ms: u32) -> u64 { u64::from(ms) }
+}
+enum CondVarTimeoutResult { Woken { jiffies: u64 }, Timeout, Signal { jiffies: u64 } }
+// A wait passes its time; the keyboard's return wakes it early.
+struct Returned(std::rc::Rc<AtomicU64>);
+impl Returned {
+    fn wait_interruptible_timeout(
+        &self,
+        ready: &mut std::cell::RefMut<'_, Option<[u8; 16]>>,
+        jiffies: u64,
+    ) -> CondVarTimeoutResult {
+        MOCK.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.interrupted {
+                if m.cancel_on_signal {
+                    m.cancel_at_ms = Some(m.clock_ms);
+                }
+                return CondVarTimeoutResult::Signal { jiffies };
+            }
+            let end = m.clock_ms + jiffies;
+            if let Some((at, next_until)) = m.window_change {
+                if at <= end {
+                    self.0.store(next_until, Relaxed);
+                    m.window_change = None;
+                }
+            }
+            match m.keyboard_back_at_ms {
+                Some(at) if at <= end => {
+                    m.clock_ms = m.clock_ms.max(at);
+                    **ready = Some([1; 16]);
+                    CondVarTimeoutResult::Woken { jiffies: end - m.clock_ms }
+                }
+                _ => {
+                    m.clock_ms = end;
+                    CondVarTimeoutResult::Timeout
+                }
+            }
+        })
     }
 }
 mod kernel {
@@ -116,7 +167,11 @@ mod bio {
     pub fn enrol_is_live(_: &(), _: u64) -> bool { super::live() }
 }
 fn live() -> bool {
-    MOCK.with(|m| m.borrow().cancel_after.map_or(true, |n| m.borrow().attempts < n))
+    MOCK.with(|m| {
+        let m = m.borrow();
+        m.cancel_after.map_or(true, |n| m.attempts < n)
+            && m.cancel_at_ms.map_or(true, |at| m.clock_ms < at)
+    })
 }
 struct Lock<T>(RefCell<T>);
 impl<T> Lock<T> {
@@ -171,11 +226,14 @@ struct Driver {
     bio_waiting_for_accessory: AtomicBool,
     stac_present_uid: Lock<Option<[u8; 16]>>,
     stac_ready_uid: Lock<Option<[u8; 16]>>,
+    stac_return_until_ns: std::rc::Rc<AtomicU64>, stac_returned: Returned,
     match_context: Lock<Option<u8>>, bio_session: Lock<()>, capture_epoch: AtomicU64,
     enrol_frames_accepted: AtomicU32,
 }
 impl Driver {
     fn new(nonce: bool) -> Self {
+        let stac_return_until_ns = std::rc::Rc::new(AtomicU64::new(0));
+        let stac_returned = Returned(stac_return_until_ns.clone());
         Self { dev: (), profile: Profile { nonce_session: nonce, key_store: profile::KeyStore::Sepos13 {} },
             sensor_kept: false.into(), sensor_held: true.into(), templates_restored: false.into(),
             cold_restore_candidate: true.into(), device_view_synced: false.into(),
@@ -184,6 +242,7 @@ impl Driver {
             bio_waiting_for_accessory: false.into(),
             stac_present_uid: Lock(RefCell::new(None)),
             stac_ready_uid: Lock(RefCell::new(None)),
+            stac_return_until_ns, stac_returned,
             match_context: Lock(RefCell::new(None)), bio_session: Lock(RefCell::new(())),
             capture_epoch: 1.into(), enrol_frames_accepted: 0.into() }
     }
@@ -370,6 +429,98 @@ fn main() {
         MOCK.with(|m| assert_eq!((m.borrow().off, m.borrow().finished), (1, 0)));
         reset(&[], None);
         assert_eq!(start(&driver), Some(CaptureMode::Onboard));
+    }
+    // After a wake, a keyboard that was ready before the sleep is expected
+    // back for a bounded time. The Mac keeps its sensor meanwhile, and a
+    // capture waits for the keyboard instead of failing at once.
+    for verify in [true, false] {
+        let start = |d: &Driver| if verify {
+            d.prepare_verify_sensor([0; bio::TOKEN_LEN])
+        } else {
+            d.prepare_enrolment_sensor()
+        };
+        let woken = |back: Option<u64>, cancel: Option<u64>| {
+            reset(&[], None);
+            MOCK.with(|m| {
+                let mut m = m.borrow_mut();
+                m.desktop = true;
+                m.unbound = true;
+                m.clock_ms = 1_000;
+                m.keyboard_back_at_ms = back;
+                m.cancel_at_ms = cancel;
+            });
+            let d = Driver::new(false);
+            d.stac_return_until_ns
+                .store(accessory_return_deadline(shim::monotonic_ns()), Relaxed);
+            assert!(d.bio_sensor_present());
+            d
+        };
+        let window_end = 1_000 + u64::from(ACCESSORY_RETURN_MS);
+        // The keyboard is ready 9.4 s after the wake.
+        let d = woken(Some(10_400), None);
+        assert_eq!(start(&d), Some(CaptureMode::AccessoryOnly));
+        MOCK.with(|m| assert_eq!((m.borrow().clock_ms, m.borrow().finished), (10_400, 0)));
+        // It does not return: the capture fails when the window ends, and
+        // the Mac has no sensor again.
+        let d = woken(None, None);
+        assert_eq!(start(&d), None);
+        MOCK.with(|m| assert_eq!((m.borrow().clock_ms, m.borrow().finished), (window_end, 1)));
+        assert!(!d.bio_sensor_present());
+        // A later capture fails at once, as without a window.
+        assert_eq!(start(&d), None);
+        MOCK.with(|m| assert_eq!((m.borrow().clock_ms, m.borrow().finished), (window_end, 2)));
+        // A cancelled prompt stops waiting and reports nothing.
+        let d = woken(Some(10_400), Some(1_250));
+        assert_eq!(start(&d), None);
+        MOCK.with(|m| {
+            assert!(m.borrow().clock_ms < 1_250 + u64::from(ACCESSORY_RETURN_WAIT_MS));
+            assert_eq!(m.borrow().finished, 0);
+        });
+        // So does a new sleep.
+        let d = woken(Some(10_400), None);
+        d.suspending.store(true, Relaxed);
+        assert_eq!(start(&d), None);
+        MOCK.with(|m| assert_eq!((m.borrow().clock_ms, m.borrow().finished), (1_000, 0)));
+        // A caller that cannot wait gets Absent while still wanted, or
+        // Abandoned if the capture stopped being wanted as the signal hit.
+        let d = woken(Some(10_400), None);
+        MOCK.with(|m| m.borrow_mut().interrupted = true);
+        assert_eq!(start(&d), None);
+        MOCK.with(|m| assert_eq!((m.borrow().clock_ms, m.borrow().finished), (1_000, 1)));
+        let d = woken(Some(10_400), None);
+        MOCK.with(|m| {
+            let mut m = m.borrow_mut();
+            m.interrupted = true;
+            m.cancel_on_signal = true;
+        });
+        assert_eq!(start(&d), None);
+        MOCK.with(|m| assert_eq!((m.borrow().clock_ms, m.borrow().finished), (1_000, 0)));
+        // A Mac that never had a ready keyboard has no window to wait in.
+        reset(&[], None);
+        MOCK.with(|m| m.borrow_mut().unbound = true);
+        let d = Driver::new(false);
+        assert!(!d.bio_sensor_present());
+        assert_eq!(start(&d), None);
+        MOCK.with(|m| assert_eq!((m.borrow().clock_ms, m.borrow().finished), (0, 1)));
+        // Closing the window mid-wait ends the wait on the next check instead
+        // of waiting out the original deadline.
+        let d = woken(None, None);
+        MOCK.with(|m| m.borrow_mut().window_change = Some((1_200, 0)));
+        assert_eq!(start(&d), None);
+        MOCK.with(|m| {
+            assert!(m.borrow().clock_ms <= 1_200 + u64::from(ACCESSORY_RETURN_WAIT_MS));
+            assert_eq!(m.borrow().finished, 1);
+        });
+        // A wait starting while the sleep sentinel u64::MAX is set adopts
+        // the concrete deadline once wake sets it.
+        let d = woken(None, None);
+        d.stac_return_until_ns
+            .store(accessory_return_on_sleep(true), Relaxed);
+        MOCK.with(|m| m.borrow_mut().window_change = Some((1_200, 1_500 * 1_000_000)));
+        assert_eq!(start(&d), None);
+        MOCK.with(|m| assert_eq!((m.borrow().clock_ms, m.borrow().finished), (1_500, 1)));
+        // Without a session at sleep prepare, wake leaves the window closed.
+        assert_eq!(accessory_return_on_wake(accessory_return_on_sleep(false), 1_000), 0);
     }
     let kept = Driver::new(false);
     kept.sensor_kept.store(true, Relaxed);
@@ -558,7 +709,8 @@ fn main() {
         source = (APPLE / 'sbio.rs').read_text()
         methods = [method(source, name) for name in (
             'publish_bio_after_keybag', 'publish_deferred_bio', 'publish_bio_device',
-            'bio_sensor_present', 'prepare_verify_sensor', 'prepare_enrolment_sensor', 'register_for_capture',
+            'bio_sensor_present', 'await_accessory_return',
+            'prepare_verify_sensor', 'prepare_enrolment_sensor', 'register_for_capture',
             'release_capture_sensor', 'retry_restore_proof',
             'register_sensor', 'authenticate_sensor', 'send_sensor_serial', 'sensor_enclave_step', 'attach_bringup',
             'bring_sensor_online_retrying', 'attach_bring_sensor_online',
@@ -569,7 +721,12 @@ fn main() {
                     + '\n' + item(source, 'struct BringupAttempts<')
                     + '\n' + item(source, 'impl<W: Fn() -> bool> registration::Attempts')
                     + '\n' + item(source, 'struct SensorAuthentication<')
-                    + '\n' + item(source, 'impl registration::Authentication for SensorAuthentication'))
+                    + '\n' + item(source, 'impl registration::Authentication for SensorAuthentication')
+                    + '\n' + item(source, '#[derive(Clone, Copy, PartialEq, Eq, Debug)]\nenum AccessoryReturn {')
+                    + '\n' + item(source, 'fn accessory_return_deadline(')
+                    + '\n' + item(source, 'fn accessory_return_on_sleep(')
+                    + '\n' + item(source, 'fn accessory_return_on_wake(')
+                    + '\n' + item(source, 'fn wait_accessory_return('))
         program = (PRELUDE + '\n'.join(methods) + MAIN
                    + registration_module() + adapters)
         with tempfile.TemporaryDirectory() as directory:
