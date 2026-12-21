@@ -4351,6 +4351,7 @@ static int __init gate_t8132_prepare(struct of_changeset *cs, struct device_node
 	bool panel = legacy || (of_device_is_available(internal) &&
 				apple_t8132_dcp_v27_2(internal));
 	unsigned int n = 0, i;
+	bool retained_pipe = false;
 	int ret = 0;
 
 	if (!of_device_is_available(display))
@@ -4378,6 +4379,12 @@ static int __init gate_t8132_prepare(struct of_changeset *cs, struct device_node
 		}
 		if (ret)
 			goto out;
+		/* Retained scanout uses its own PIODMA mapping on 26.6.2. */
+		if (retained) {
+			retained_pipe = true;
+			of_node_put(dart);
+			continue;
+		}
 		if (n == ARRAY_SIZE(darts)) {
 			of_node_put(dart);
 			ret = -E2BIG;
@@ -4387,7 +4394,7 @@ static int __init gate_t8132_prepare(struct of_changeset *cs, struct device_node
 	}
 	if (n) {
 		ret = gate_t8132_v27_display_iommus(cs, display, darts, n, panel);
-	} else if (!panel) {
+	} else if (!panel && !retained_pipe) {
 		ret = of_changeset_update_prop_string(cs, display, "status", "disabled");
 		/* The parked internal processor can still own its PIODMA DART. */
 		for (i = 0; !ret && !of_device_is_available(internal) &&

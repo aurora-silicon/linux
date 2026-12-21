@@ -2219,7 +2219,7 @@ static void __init gt_t8132_retained_hybrid(struct kunit *test, bool ready)
 	KUNIT_EXPECT_EQ(test, gt_okay(test, M4_TEST "hybrid/typec-routes/route"), ready);
 	KUNIT_EXPECT_EQ(test, gt_okay(test, M4_TEST "fixed-phy"), ready);
 	KUNIT_EXPECT_EQ(test, of_count_phandle_with_args(display, "iommus", "#iommu-cells"),
-			ready ? 2 : 1);
+			1);
 	of_changeset_revert(&cs);
 	of_changeset_destroy(&cs);
 }
