@@ -144,7 +144,72 @@ static void ta_special_driver(struct kunit *test)
 	hid_destroy_device(hdev);
 }
 
+struct ta_rx_seen {
+	unsigned int reports;
+	size_t len;
+	ktime_t first;
+};
+
+static void ta_rx_report(void *ctx, struct apple_ta_device *ta, u8 id,
+			 const u8 *data, size_t len, ktime_t first)
+{
+	struct ta_rx_seen *seen = ctx;
+
+	seen->reports++;
+	seen->len = len;
+	seen->first = first;
+}
+
+/* A report in segments carries the arrival time of its first segment. */
+static void ta_report_keeps_first_segment_time(struct kunit *test)
+{
+	static const struct apple_ta_client_ops ops = { .report = ta_rx_report };
+	const struct apple_ta_client_ops *old_ops;
+	struct apple_ta_device ta = { .attached = true };
+	struct ta_rx_seen seen = { };
+	u8 body[4 + TAT_INT_CHUNK_SIZE] = { 0xb6, 0x07 };
+	unsigned long flags;
+	void *old_ctx;
+	ktime_t first;
+
+	ta.rx_buf = kunit_kzalloc(test, TAT_RX_BUF_MAX, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ta.rx_buf);
+	spin_lock_init(&ta.rx_lock);
+	spin_lock_irqsave(&apple_ta_client_lock, flags);
+	old_ops = apple_ta_ops;
+	old_ctx = apple_ta_ctx;
+	apple_ta_ops = &ops;
+	apple_ta_ctx = &seen;
+	spin_unlock_irqrestore(&apple_ta_client_lock, flags);
+
+	put_unaligned_le16(0, body + 2);
+	tat_process_record(&ta, sizeof(body) + 1, TAT_FRAG_REPORT, body);
+	KUNIT_EXPECT_EQ(test, seen.reports, 0);
+	KUNIT_EXPECT_TRUE(test, ta.rx_active);
+	KUNIT_EXPECT_GT(test, ktime_to_ns(ta.rx_first), 0LL);
+	/* Set it back, so that the next segment has another time on any clock. */
+	ta.rx_first = ktime_sub_us(ta.rx_first, 1000);
+	first = ta.rx_first;
+
+	put_unaligned_le16(0x4000 | 1, body + 2);
+	tat_process_record(&ta, 4 + 2 + 1, TAT_FRAG_REPORT, body);
+	KUNIT_EXPECT_EQ(test, seen.reports, 1);
+	KUNIT_EXPECT_EQ(test, seen.len, TAT_INT_CHUNK_SIZE + 2);
+	KUNIT_EXPECT_EQ(test, ktime_to_ns(seen.first), ktime_to_ns(first));
+
+	/* An unfragmented report is its own first frame. */
+	tat_process_record(&ta, 1 + 9, 0xb5, body);
+	KUNIT_EXPECT_EQ(test, seen.reports, 2);
+	KUNIT_EXPECT_GE(test, ktime_to_ns(seen.first), ktime_to_ns(first));
+
+	spin_lock_irqsave(&apple_ta_client_lock, flags);
+	apple_ta_ops = old_ops;
+	apple_ta_ctx = old_ctx;
+	spin_unlock_irqrestore(&apple_ta_client_lock, flags);
+}
+
 static struct kunit_case ta_cases[] = {
+	KUNIT_CASE(ta_report_keeps_first_segment_time),
 	KUNIT_CASE(ta_special_driver),
 	KUNIT_CASE(ta_usb),
 	KUNIT_CASE(ta_bluetooth),

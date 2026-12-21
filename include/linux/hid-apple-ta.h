@@ -11,6 +11,7 @@
 #ifndef _LINUX_HID_APPLE_TA_H
 #define _LINUX_HID_APPLE_TA_H
 
+#include <linux/ktime.h>
 #include <linux/types.h>
 
 struct hid_device;
@@ -45,10 +46,13 @@ struct apple_ta_client_ops {
 	/*
 	 * One logical input report: its report ID and the @len bytes after it
 	 * (already reassembled from TATransport 0x20/0x21/0x22 frames).
+	 * @first is the ktime_get() time at which the first frame that carried
+	 * any part of the report arrived, so a client can tell a report that
+	 * was already on its way from one that began after its own request.
 	 * Called in atomic context or workqueue: copy what is needed and return.
 	 */
 	void (*report)(void *ctx, struct apple_ta_device *ta, u8 id,
-		       const u8 *data, size_t len);
+		       const u8 *data, size_t len, ktime_t first);
 	/*
 	 * Per-device sysfs control operations (/sys/bus/hid/devices/.../touchid/).
 	 * Optional; may sleep; return 0 on success or negative errno.

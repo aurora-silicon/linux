@@ -9,6 +9,7 @@
 #include <linux/hid.h>
 #include <linux/hid-apple-ta.h>
 #include <linux/jiffies.h>
+#include <linux/ktime.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/printk.h>
@@ -113,7 +114,7 @@ static struct {
 };
 
 static void sep_ta_report(void *ctx, struct apple_ta_device *ta, u8 id,
-			  const u8 *data, size_t len)
+			  const u8 *data, size_t len, ktime_t first)
 {
 	unsigned long flags;
 

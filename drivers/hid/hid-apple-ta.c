@@ -96,6 +96,7 @@ struct tat_pull_req {
 	u8 id;
 	u16 len;
 	bool ack;
+	ktime_t first;
 };
 
 struct apple_ta_device {
@@ -128,6 +129,8 @@ struct apple_ta_device {
 	u8 rx_seq;
 	u16 rx_end_idx;
 	size_t rx_total;
+	/* When the first segment of the report in rx_buf arrived. */
+	ktime_t rx_first;
 
 	/* Deferred work for 0xfd ACKs and 0xfe/0xfd feature-pull notifications. */
 	struct work_struct rx_work;
@@ -234,13 +237,13 @@ static const struct attribute_group apple_ta_attr_group = {
 };
 
 static void apple_ta_deliver(struct apple_ta_device *ta, u8 id,
-			     const u8 *data, size_t len)
+			     const u8 *data, size_t len, ktime_t first)
 {
 	unsigned long flags;
 
 	spin_lock_irqsave(&apple_ta_client_lock, flags);
 	if (apple_ta_ops && ta->attached)
-		apple_ta_ops->report(apple_ta_ctx, ta, id, data, len);
+		apple_ta_ops->report(apple_ta_ctx, ta, id, data, len, first);
 	spin_unlock_irqrestore(&apple_ta_client_lock, flags);
 }
 
@@ -702,10 +705,12 @@ static void tat_rx_work_fn(struct work_struct *work)
 					if ((size_t)(ret - 1) == pull.len &&
 					    ret > 2 && buf[1] == pull.id)
 						apple_ta_deliver(ta, pull.id,
-								 buf + 2, ret - 2);
+								 buf + 2, ret - 2,
+								 pull.first);
 					else
 						apple_ta_deliver(ta, pull.id,
-								 buf + 1, ret - 1);
+								 buf + 1, ret - 1,
+								 pull.first);
 				}
 				memzero_explicit(buf, pull.len + 1);
 				kfree(buf);
@@ -737,7 +742,7 @@ static void tat_process_record(struct apple_ta_device *ta, u8 rec_len,
 
 	/* Direct logical input report. */
 	if (lid != TAT_FRAG_REPORT && lid != TAT_FRAG_ACK_REPORT) {
-		apple_ta_deliver(ta, lid, body, rec_len - 1);
+		apple_ta_deliver(ta, lid, body, rec_len - 1, ktime_get());
 		return;
 	}
 
@@ -754,6 +759,7 @@ static void tat_process_record(struct apple_ta_device *ta, u8 rec_len,
 			ta->pull_q[slot].id = body[0];
 			ta->pull_q[slot].len = get_unaligned_le16(body + 2);
 			ta->pull_q[slot].ack = (lid == TAT_FRAG_ACK_REPORT);
+			ta->pull_q[slot].first = ktime_get();
 			ta->pull_count++;
 			need_work = true;
 		}
@@ -799,6 +805,7 @@ static void tat_process_record(struct apple_ta_device *ta, u8 rec_len,
 			ta->rx_seq = seq;
 			ta->rx_end_idx = 0;
 			ta->rx_total = 0;
+			ta->rx_first = ktime_get();
 		}
 
 		/* Ignore duplicate segments or segments past a known end. */
@@ -834,10 +841,10 @@ static void tat_process_record(struct apple_ta_device *ta, u8 rec_len,
 			 */
 			if (done_len >= 1 && ta->rx_buf[0] == target_id)
 				apple_ta_deliver(ta, target_id, ta->rx_buf + 1,
-						 done_len - 1);
+						 done_len - 1, ta->rx_first);
 			else
 				apple_ta_deliver(ta, target_id, ta->rx_buf,
-						 done_len);
+						 done_len, ta->rx_first);
 
 			memzero_explicit(ta->rx_buf, done_len);
 			bitmap_zero(ta->rx_seen, TAT_RX_MAX_SEGS);
@@ -896,7 +903,7 @@ static void tat_handle_raw(struct apple_ta_device *ta, const u8 *raw, int size)
 
 	/* Direct undeclared logical report (0x40..0x4f / 0xb0..0xbf). */
 	if ((id & 0xf0) == 0x40 || (id & 0xf0) == 0xb0)
-		apple_ta_deliver(ta, id, raw + 1, size - 1);
+		apple_ta_deliver(ta, id, raw + 1, size - 1, ktime_get());
 }
 
 enum apple_ta_bus apple_ta_bus(const struct apple_ta_device *ta)
