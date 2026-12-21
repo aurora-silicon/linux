@@ -7,13 +7,32 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/soc/apple/aura-hibernate.h>
 #include <linux/sysfs.h>
 #include <linux/unaligned.h>
 
 #include "shim.h"
 
-static bool sep_reserved(u64 pa, size_t size, bool require_nomap)
+bool sep_was_restored_cold(void)
 {
+	return aura_hibernate_was_restored_cold();
+}
+
+int sep_boot_dt_handoff(int (*cb)(void *handle, void *ctx), void *ctx)
+{
+	return aura_hibernate_boot_chosen_subnode_visit("aurora,sep-handoff", cb, ctx);
+}
+
+const void *sep_boot_dt_prop(void *handle, const char *name, int *lenp)
+{
+	return aura_hibernate_boot_prop(handle, name, lenp);
+}
+
+static bool sep_reserved(u64 pa, size_t size, bool require_nomap, bool from_boot_dt)
+{
+	if (from_boot_dt)
+		return aura_hibernate_boot_reserved_mem_check(pa, size, require_nomap);
+
 	struct device_node *root __free(device_node) = of_find_node_by_path("/reserved-memory");
 
 	if (!root)
@@ -29,11 +48,11 @@ static bool sep_reserved(u64 pa, size_t size, bool require_nomap)
 	return false;
 }
 
-int sep_copy_mbl(u64 pa, u8 *out, size_t size)
+int sep_copy_mbl(u64 pa, u8 *out, size_t size, bool from_boot_dt)
 {
 	const void *src;
 
-	if (!sep_reserved(pa, size, false))
+	if (!sep_reserved(pa, size, false, from_boot_dt))
 		return -EINVAL;
 	src = memremap(pa, size, MEMREMAP_WB);
 	if (!src)
@@ -49,7 +68,7 @@ int sep_copy_mbl(u64 pa, u8 *out, size_t size)
  * installs the fixed translations and reserves the IOVAs before DMA alloc.
  * A matching leaf alone is insufficient: the allocator could reuse it.
  */
-int sep_check_dma(struct device *dev, u64 pa, u64 iova, size_t size)
+int sep_check_dma(struct device *dev, u64 pa, u64 iova, size_t size, bool from_boot_dt)
 {
 	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
 	struct iommu_resv_region *r;
@@ -58,7 +77,7 @@ int sep_check_dma(struct device *dev, u64 pa, u64 iova, size_t size)
 	size_t off;
 
 	if (!size || !domain || !iommu_is_dma_domain(domain) ||
-	    !domain->pgsize_bitmap || !sep_reserved(pa, size, false))
+	    !domain->pgsize_bitmap || !sep_reserved(pa, size, false, from_boot_dt))
 		return -EINVAL;
 
 	if (domain->geometry.force_aperture &&
@@ -96,14 +115,14 @@ int sep_check_dma(struct device *dev, u64 pa, u64 iova, size_t size)
 	return 0;
 }
 
-u8 *sep_map_ool(struct device *dev, u64 pa, size_t size)
+u8 *sep_map_ool(struct device *dev, u64 pa, size_t size, bool from_boot_dt)
 {
 	/* Match the normal coherent DMA allocation's CPU cacheability.
 	 * Non-coherent streams need no-map to exclude a cached linear alias.
 	 */
 	if (dev_is_dma_coherent(dev))
 		return memremap(pa, size, MEMREMAP_WB);
-	if (!sep_reserved(pa, size, true))
+	if (!sep_reserved(pa, size, true, from_boot_dt))
 		return NULL;
 	return memremap(pa, size, MEMREMAP_WC);
 }

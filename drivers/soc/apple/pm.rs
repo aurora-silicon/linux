@@ -28,22 +28,26 @@ use crate::SepData;
 /// pointer while registered; `null` otherwise.
 static SEP: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 
-// The restored device tree still describes the enclave from the saved
-// image. Invalidate it before rebind, including for deferred probe retries.
-// An aborted hibernation or an in-place test_resume keeps the same enclave.
-static HANDOFF_INVALIDATED_BY_HIBERNATION: Atomic<bool> = Atomic::new(false);
+// After a cold hibernation restore, /proc/device-tree still describes the
+// saved image's boot. Switch handoff parsing to aura's fixed boot-DT slot
+// before rebind, including for deferred probe retries and subsequent S4
+// cycles. An aborted hibernation or an in-place test_resume keeps the same
+// enclave.
+static HANDOFF_FROM_BOOT_DT: Atomic<bool> = Atomic::new(false);
 
-fn note_hibernation_phase(invalidated: &Atomic<bool>, phase: c_int) {
+fn note_hibernation_phase(from_boot_dt: &Atomic<bool>, phase: c_int) {
     if phase == 2 {
-        invalidated.store(true, Release);
+        from_boot_dt.store(true, Release);
     }
 }
 
-pub(crate) fn handoff_invalidated() -> bool {
-    HANDOFF_INVALIDATED_BY_HIBERNATION.load(Acquire)
+pub(crate) fn handoff_from_boot_dt() -> bool {
+    // SAFETY: reads a latch owned by aura-hibernate (false when disabled).
+    HANDOFF_FROM_BOOT_DT.load(Acquire) || unsafe { sep_was_restored_cold() }
 }
 
 extern "C" {
+    fn sep_was_restored_cold() -> bool;
     fn sep_pm_register(
         dev: *mut c_void,
         event: unsafe extern "C" fn(bool),
@@ -309,7 +313,7 @@ unsafe extern "C" fn pm_shutdown() {
 /// `phase`: 0 entering hibernation, 1 leaving it, 2 leaving it on a resume
 /// from a saved image (the enclave was re-booted by the boot loader).
 unsafe extern "C" fn pm_hibernation(phase: c_int) {
-    note_hibernation_phase(&HANDOFF_INVALIDATED_BY_HIBERNATION, phase);
+    note_hibernation_phase(&HANDOFF_FROM_BOOT_DT, phase);
     let ptr = SEP.load(Ordering::Acquire);
     if ptr.is_null() {
         return;
@@ -441,15 +445,15 @@ mod tests {
     }
 
     #[test]
-    fn only_cold_restore_invalidates_handoff_and_it_stays_invalid() {
-        let invalidated = Atomic::new(false);
+    fn only_cold_restore_switches_handoff_to_boot_dt_and_it_stays_set() {
+        let from_boot_dt = Atomic::new(false);
         for phase in [0, 1, 0] {
-            note_hibernation_phase(&invalidated, phase);
-            assert!(!invalidated.load(Acquire));
+            note_hibernation_phase(&from_boot_dt, phase);
+            assert!(!from_boot_dt.load(Acquire));
         }
         for phase in [2, 0, 1, 2] {
-            note_hibernation_phase(&invalidated, phase);
-            assert!(invalidated.load(Acquire));
+            note_hibernation_phase(&from_boot_dt, phase);
+            assert!(from_boot_dt.load(Acquire));
         }
     }
 
