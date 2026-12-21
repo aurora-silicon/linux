@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Included by apple.c: KUnit tests for requests whose NVMMU TCB the
- * hardware did not invalidate.
+ * Included by apple.c: KUnit tests for Apple NVMe request handling.
  */
 #include <linux/completion.h>
 #include <kunit/device.h>
@@ -1207,7 +1206,91 @@ static void apple_nvme_test_remove_dead_ctrl_work_order(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, kref_read(&dev->kobj.kref), refs_before);
 }
 
+static void apple_nvme_test_inline_crypto_key_size(struct kunit *test)
+{
+	static const unsigned int sizes[] = {
+		32, 63, 64, 65, BLK_CRYPTO_MAX_HW_WRAPPED_KEY_SIZE,
+	};
+	u8 opaque[BLK_CRYPTO_MAX_HW_WRAPPED_KEY_SIZE] = {};
+	struct blk_crypto_key key;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(sizes); i++) {
+		KUNIT_ASSERT_EQ(test, blk_crypto_init_key(&key, opaque, sizes[i],
+				BLK_CRYPTO_KEY_TYPE_HW_WRAPPED,
+				BLK_ENCRYPTION_MODE_AES_256_XTS, 8, 4096,
+				BLK_CRYPTO_CFG_ALLOW_HW), 0);
+		kunit_warning_suppress(test) {
+			KUNIT_EXPECT_EQ_MSG(test, apple_nvme_crypto_key_supported(&key),
+					    sizes[i] == 64, "size %u", sizes[i]);
+			KUNIT_EXPECT_SUPPRESSED_WARNING_COUNT(test, 0);
+		}
+	}
+}
+
+/* Synthetic bytes only. No controller, SEP or live request is involved. */
+static void apple_nvme_test_inline_crypto_tcb(struct kunit *test)
+{
+	struct apple_nvme *anv = apple_nvme_test_anv(test, &apple_nvme_t8103_hw);
+	struct apple_nvme_queue *q = &anv->ioq;
+	struct apple_nvmmu_tcb tcb = {};
+	struct nvme_command sqe = {};
+	struct blk_crypto_key key;
+	struct bio_crypt_ctx ctx = {
+		.bc_key = &key,
+		.bc_dun = { 0x0102030405060708ULL },
+	};
+	const u8 iv[] = { 8, 7, 6, 5, 4, 3, 2, 1 };
+	struct apple_nvme_iod *iod;
+	struct request *req;
+	u8 opaque[64], expected[64] = {};
+	int i;
+
+	for (i = 0; i < sizeof(opaque); i++)
+		opaque[i] = i + 1;
+	KUNIT_ASSERT_EQ(test, blk_crypto_init_key(&key, opaque, sizeof(opaque),
+			BLK_CRYPTO_KEY_TYPE_HW_WRAPPED,
+			BLK_ENCRYPTION_MODE_AES_256_XTS, 8, 4096,
+			BLK_CRYPTO_CFG_ALLOW_HW), 0);
+
+	req = kunit_kzalloc(test, sizeof(*req) + sizeof(*iod), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	iod = blk_mq_rq_to_pdu(req);
+	iod->q = q;
+	q->tcbs = &tcb;
+	q->sqes = &sqe;
+	req->crypt_ctx = &ctx;
+	iod->cmd.common.opcode = nvme_cmd_write;
+	iod->cmd.common.dptr.prp1 = cpu_to_le64(4096);
+	memset(tcb._aes_unk, 0xff, sizeof(tcb._aes_unk));
+	apple_nvme_fill_tcb(q, req);
+	KUNIT_EXPECT_TRUE(test, iod->tcb_aes);
+	KUNIT_EXPECT_EQ(test, tcb.dma_flags,
+			APPLE_ANS_TCB_AES | APPLE_ANS_TCB_DMA_TO_DEVICE);
+	KUNIT_EXPECT_MEMEQ(test, tcb.aes_iv, iv, sizeof(iv));
+	memcpy(expected, opaque, 4);
+	memcpy(expected + 16, opaque + 16, 48);
+	KUNIT_EXPECT_MEMEQ(test, tcb._aes_unk, expected, sizeof(expected));
+
+	apple_nvme_unmap_rq(req);
+	KUNIT_EXPECT_FALSE(test, iod->tcb_aes);
+	KUNIT_EXPECT_EQ(test, tcb.dma_flags, APPLE_ANS_TCB_DMA_TO_DEVICE);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(tcb.aes_iv, 0, sizeof(tcb.aes_iv)), NULL);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(tcb._aes_unk, 0, sizeof(tcb._aes_unk)), NULL);
+
+	/* Reuse the tag for a plain read. */
+	req->crypt_ctx = NULL;
+	iod->cmd.common.opcode = nvme_cmd_read;
+	apple_nvme_fill_tcb(q, req);
+	KUNIT_EXPECT_FALSE(test, iod->tcb_aes);
+	KUNIT_EXPECT_EQ(test, tcb.dma_flags, APPLE_ANS_TCB_DMA_FROM_DEVICE);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(tcb.aes_iv, 0, sizeof(tcb.aes_iv)), NULL);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(tcb._aes_unk, 0, sizeof(tcb._aes_unk)), NULL);
+}
+
 static struct kunit_case apple_nvme_test_cases[] = {
+	KUNIT_CASE(apple_nvme_test_inline_crypto_key_size),
+	KUNIT_CASE(apple_nvme_test_inline_crypto_tcb),
 	KUNIT_CASE(apple_nvme_test_inval_status),
 	KUNIT_CASE(apple_nvme_test_inval_fault_injection),
 	KUNIT_CASE(apple_nvme_test_stale_held_until_stop),

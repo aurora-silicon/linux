@@ -1025,14 +1025,12 @@ static void bcm4377_update_state(struct bcm4377_data *bcm4377,
 static int bcm4377_wait_for_state(struct bcm4377_data *bcm4377, bool rti,
 				  u32 state, unsigned long timeout)
 {
-	long ret;
+	unsigned long ret;
 	u32 observed;
 
-	ret = wait_event_interruptible_timeout(bcm4377->event,
-					       (rti ? READ_ONCE(bcm4377->rti_status) :
-						READ_ONCE(bcm4377->bootstage)) >= state, timeout);
-	if (ret < 0)
-		return ret;
+	ret = wait_event_timeout(bcm4377->event,
+				 (rti ? READ_ONCE(bcm4377->rti_status) :
+				  READ_ONCE(bcm4377->bootstage)) >= state, timeout);
 	if (!ret)
 		return -ETIMEDOUT;
 	observed = rti ? READ_ONCE(bcm4377->rti_status) : READ_ONCE(bcm4377->bootstage);
@@ -1187,12 +1185,8 @@ out:
 	spin_unlock_irqrestore(&ring->lock, flags);
 
 	if (ret == 0 && wait) {
-		ret = wait_for_completion_interruptible_timeout(
-			&event, BCM4377_TIMEOUT);
-		if (ret == 0)
+		if (!wait_for_completion_timeout(&event, BCM4377_TIMEOUT))
 			ret = -ETIMEDOUT;
-		else if (ret > 0)
-			ret = 0;
 
 		spin_lock_irqsave(&ring->lock, flags);
 		ring->events[msgid] = NULL;
@@ -2347,9 +2341,8 @@ static int bcm4377_alloc_transfer_ring(struct bcm4377_data *bcm4377,
 		return -ENOMEM;
 
 	if (ring->allow_wait) {
-		ring->events = devm_kcalloc(&bcm4377->pdev->dev,
-					    ring->n_entries,
-					    sizeof(*ring->events), GFP_KERNEL);
+		ring->events = devm_kzalloc_objs(&bcm4377->pdev->dev,
+						 *ring->events, ring->n_entries);
 		if (!ring->events)
 			return -ENOMEM;
 	}
@@ -2613,6 +2606,17 @@ static int bcm4377_prepare_rings(struct bcm4377_data *bcm4377)
 	return 0;
 }
 
+static void bcm4377_stop_boot_dma(struct bcm4377_data *bcm4377)
+{
+	/*
+	 * Firmware DMA may still be reading the coherent boot buffer when boot
+	 * fails or times out. Disable bus mastering on low-window controllers
+	 * before dma_free_coherent() unmaps the buffer from DART.
+	 */
+	if (!bcm4377->dma_window_base)
+		pci_clear_master(bcm4377->pdev);
+}
+
 static int bcm4377_boot(struct bcm4377_data *bcm4377)
 {
 	const struct firmware *fw;
@@ -2672,6 +2676,7 @@ static int bcm4377_boot(struct bcm4377_data *bcm4377)
 	ret = bcm4377_wait_for_state(bcm4377, false, 2, BCM4377_BOOT_TIMEOUT);
 	if (ret) {
 		bcm4377_report_state_failure(bcm4377, "firmware boot", 2, ret, irq_before);
+		bcm4377_stop_boot_dma(bcm4377);
 		goto out_dma_free;
 	}
 
@@ -3071,6 +3076,11 @@ static void bcm4377_pci_free_irq_vectors(void *data)
 	pci_free_irq_vectors(data);
 }
 
+static void bcm4377_pci_clear_master(void *data)
+{
+	pci_clear_master(data);
+}
+
 static void bcm4377_hci_free_dev(void *data)
 {
 	hci_free_dev(data);
@@ -3325,7 +3335,7 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (ret)
 		return ret;
 
-	bcm4377 = devm_kzalloc(&pdev->dev, sizeof(*bcm4377), GFP_KERNEL);
+	bcm4377 = devm_kzalloc_obj(&pdev->dev, *bcm4377);
 	if (!bcm4377)
 		return -ENOMEM;
 
@@ -3475,6 +3485,17 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	ret = devm_request_irq(&pdev->dev, irq, bcm4377_irq, 0, "bcm4377",
 			       bcm4377);
+	if (ret)
+		return ret;
+
+	/*
+	 * Disable PCI bus mastering in devres LIFO teardown before
+	 * devm_free_irq() writes a zero MSI address and before
+	 * bcm4377_pci_free_irq_vectors() clears MSI Enable, so a live
+	 * controller cannot DMA to address 0x0 on remove or probe rollback.
+	 */
+	ret = devm_add_action_or_reset(&pdev->dev, bcm4377_pci_clear_master,
+				       pdev);
 	if (ret)
 		return ret;
 

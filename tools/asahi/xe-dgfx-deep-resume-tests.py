@@ -49,7 +49,7 @@ def mutate(parts, name):
         assert old in parts["gt"]
         parts["gt"] = parts["gt"].replace(old, new, 1)
     elif name == "drop-pm-lmem-wait":
-        old = "\terr = xe_pm_wait_for_lmem_ready(xe);\n\tif (err)\n\t\tgoto err;\n"
+        old = "\terr = xe_device_wait_for_lmem_ready(xe);\n\tif (err)\n\t\tgoto err;\n"
         new = ""
         assert old in parts["pm_sys"]
         parts["pm_sys"] = parts["pm_sys"].replace(old, new, 1)
@@ -69,7 +69,7 @@ def mutate(parts, name):
         assert old in parts["pm_sys"]
         parts["pm_sys"] = parts["pm_sys"].replace(old, new, 1)
     elif name == "drop-rpm-lmem-wait":
-        old = "\t\terr = xe_pm_wait_for_lmem_ready(xe);\n\t\tif (err)\n\t\t\tgoto out;\n"
+        old = "\t\terr = xe_device_wait_for_lmem_ready(xe);\n\t\tif (err)\n\t\t\tgoto out;\n"
         new = ""
         assert old in parts["pm_rpm"]
         parts["pm_rpm"] = parts["pm_rpm"].replace(old, new, 1)

@@ -158,11 +158,6 @@ static struct xe_device *gt_to_xe(struct xe_gt *gt)
 	return gt->xe;
 }
 
-static struct xe_tile *gt_to_tile(struct xe_gt *gt)
-{
-	return gt->tile;
-}
-
 static struct xe_device *log_to_xe(struct xe_guc_log *log)
 {
 	(void)log;
@@ -184,12 +179,6 @@ static bool IS_VF_CCS_READY(struct xe_device *xe)
 {
 	(void)xe;
 	return false;
-}
-
-static bool xe_gt_is_main_type(struct xe_gt *gt)
-{
-	(void)gt;
-	return true;
 }
 
 static bool iosys_map_is_null(const struct iosys_map *map)
@@ -303,9 +292,9 @@ static int xe_uc_load_hw(struct xe_uc *uc)
 	return 0;
 }
 
-static void xe_lmtt_init_hw(int *pf)
+static void xe_lmtt_init_hw(struct xe_gt *gt)
 {
-	(void)pf;
+	(void)gt;
 }
 
 static void xe_gt_sriov_pf_init_hw(struct xe_gt *gt)
@@ -372,7 +361,7 @@ static void trace_xe_pm_runtime_resume(struct xe_device *xe, void *ip) { (void)x
 static void xe_gt_idle_disable_c6(struct xe_gt *gt) { (void)gt; }
 static void xe_wa_apply_tile_workarounds(struct xe_tile *tile) { (void)tile; }
 static int xe_pcode_ready(struct xe_device *xe, bool locked) { (void)xe; (void)locked; return 0; }
-static int xe_pm_wait_for_lmem_ready(struct xe_device *xe)
+static int xe_device_wait_for_lmem_ready(struct xe_device *xe)
 {
 	(void)xe;
 	record_event(EV_LMEM_READY);

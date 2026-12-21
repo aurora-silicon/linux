@@ -160,6 +160,7 @@ void dcp_swap_watchdog_complete(struct apple_dcp *dcp);
 bool dcp_swap_lost(struct apple_dcp *dcp, u32 swap_id);
 void dcp_retry_placeholder_edid(struct apple_dcp *dcp,
 				const struct drm_edid *drm_edid);
+void dcp_retry_missing_edid(struct apple_dcp *dcp);
 bool dcp_typec_relink(struct apple_dcp *dcp);
 bool dcp_typec_sink_relink(struct apple_dcp *dcp);
 void dcp_typec_fw_hotplug(struct apple_dcp *dcp, bool connected);
@@ -873,6 +874,24 @@ struct dcp_flip_clock {
 	ktime_t mono;
 	u64 ticks;
 	u32 id;
+	/* The latest uninterrupted pair, from either end of a swap. */
+	ktime_t last_mono;
+	u64 last_ticks;
+	/* The swap's flip_period_ns and flip_gen (dcp_flip_latch_v27()). */
+	s64 period_ns;
+	u32 gen;
+};
+
+/*
+ * What the swaps of a fixed-rate external firmware 27 display showed of the
+ * firmware's swap latch (dcp_flip_latch_v27()), at one frame time.
+ */
+struct dcp_flip_latch {
+	/* The frame time and flip_gen the lead was learned at. */
+	s64 period_ns;
+	u32 gen;
+	/* The longest lead before a vblank a swap missed that vblank with. */
+	s64 missed_ns;
 };
 
 struct apple_dcp {
@@ -1292,6 +1311,15 @@ struct apple_dcp {
 	ktime_t swap_start;
 	u64 swap_submit_timestamp;
 	struct dcp_flip_clock flip_clock;
+	struct dcp_flip_latch flip_latch;
+	/*
+	 * The physical frame time of the latest active commit (set by
+	 * iomfb_flush_input() for the swaps it sends), 0 after a power-off,
+	 * and a count of its changes and of the power-offs (_dcp_poweroff()).
+	 * Under iomfb.lock.
+	 */
+	s64 flip_period_ns;
+	u32 flip_gen;
 
 	/* Current display mode */
 	struct dcp_mode_state mode_state;
@@ -1301,6 +1329,8 @@ struct apple_dcp {
 	unsigned int tunnel_power_cycles;
 	/* One HPD pulse after a placeholder EDID, per Type-C connection. */
 	bool placeholder_retried;
+	/* Bounded HPD pulses after copy_edid exhausts -ENODATA retries, per physical connection. */
+	u8 missing_edid_retries;
 	u64 typec_generation;	/* hpd_mutex: identifies the current connection */
 	/* hpd_mutex: Type-C display sessions released; see dcp_poweroff() */
 	u64 typec_unplugs;
@@ -1350,7 +1380,11 @@ struct apple_dcp {
 		struct apple_epic_service *service;
 		u64 generation;
 		u8 sent[24];
+		u8 rejected[24];
 		bool sent_valid;
+		bool rejected_valid;
+		bool stop_rejected;
+		/* A previous set may still need a stop even if its bytes are unknown. */
 		bool infoframe;
 	} hdr;
 	/* The selected IOMFB backend programs catalogue colour IDs and PQ surfaces. */
@@ -2838,12 +2872,12 @@ static inline u32 dcp_scaling_mode_mask(int connector_type)
 
 /*
  * Template-driven IOMFB backends submit arbitrary hardware-scaled src/dst
- * rectangles on the swap path. Strict 1:1 backends (M4, ext26, v14_7, v26_6,
- * iBoot) stay unscaled.
+ * rectangles on the swap path. The H17P external method profile, M4, ext26,
+ * v14_7, v26_6 and iBoot require 1:1 scanout.
  */
 static inline bool dcp_scaling_supported(const struct apple_dcp *dcp)
 {
-	if (!dcp || dcp_is_ext26(dcp))
+	if (!dcp || dcp_is_ext26(dcp) || dcp_is_external_h17p(dcp))
 		return false;
 	switch (dcp->fw_compat) {
 	case DCP_FIRMWARE_V_12_3:

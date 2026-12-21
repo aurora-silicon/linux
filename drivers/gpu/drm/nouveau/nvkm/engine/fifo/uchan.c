@@ -52,11 +52,8 @@ nvkm_uchan_uevent(struct nvkm_object *object, void *argv, u32 argc, struct nvkm_
 
 	switch (args->v0.type) {
 	case NVIF_CHAN_EVENT_V0_NON_STALL_INTR:
-		/* Single-index FIFOs (pre-Ampere) report all non-stall
-		 * interrupts on index 0 rather than per runlist.
-		 */
 		return nvkm_uevent_add(uevent, &runl->fifo->nonstall.event,
-				       runl->fifo->nonstall.event.index_nr > 1 ? runl->id : 0,
+				       runl->fifo->func->nonstall_ctor ? runl->id : 0,
 				       NVKM_FIFO_NONSTALL_EVENT, NULL);
 	case NVIF_CHAN_EVENT_V0_KILLED:
 		return nvkm_uevent_add(uevent, &runl->chid->event, chan->id,

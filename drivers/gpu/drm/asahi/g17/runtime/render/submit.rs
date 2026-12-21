@@ -865,6 +865,164 @@ impl Backend {
         };
         Some(result)
     }
+
+    /// Attempts to publish `2..=MAX_LOAN_BATCH` consecutive ready queued render
+    /// packets admitted to the exact same render pair slot under a single
+    /// lend/return device-mutex pair. Returns `None` if fewer than 2 packets
+    /// qualify or packet 0 cannot publish directly, leaving all packets
+    /// untouched for `try_render_queued()`.
+    pub(in crate::g17) fn try_render_queued_batch(
+        &self,
+        packets: &[&Arc<Packet>],
+        doorbells: &mut super::super::InlineDoorbell,
+        drain_started: bool,
+        has_more_after_batch: bool,
+    ) -> Option<crate::g17::job::QueuedBatchOutcome> {
+        let cap = packets.len().min(crate::g17::job::MAX_LOAN_BATCH);
+        if cap < 2 {
+            return None;
+        }
+        let p0 = packets[0];
+        if !self.traversal_inline(p0)
+            || p0.has_failed_input()
+            || p0.completion.check_source_inputs().is_err()
+            || p0.check_firmware_producers().is_err()
+            || p0.completion.sources().is_some()
+            || p0.is_published()
+            || p0.cancel_requested()
+            || p0.completion.status().get() != 0
+            || self.admission_open().is_err()
+        {
+            return None;
+        }
+        let lease0 = self
+            .admission
+            .try_acquire_render(
+                self.owner,
+                self.render_pairs(p0).into(),
+                Request::of(p0),
+            )
+            .ok()
+            .flatten()?;
+        let slot = lease0.slot();
+        let priority0 = p0.context.policy().priority();
+
+        let mut leases: [Option<crate::g17::queue::admission::RenderLease>;
+            crate::g17::job::MAX_LOAN_BATCH] =
+            [const { None }; crate::g17::job::MAX_LOAN_BATCH];
+        leases[0] = Some(lease0);
+        let mut admitted = 1usize;
+
+        for &pkt in &packets[1..cap] {
+            if !self.traversal_inline(pkt)
+                || pkt.has_failed_input()
+                || pkt.completion.check_source_inputs().is_err()
+                || pkt.check_firmware_producers().is_err()
+                || pkt.completion.sources().is_some()
+                || pkt.is_published()
+                || pkt.cancel_requested()
+                || pkt.completion.status().get() != 0
+                || !Arc::ptr_eq(&pkt.context, &p0.context)
+                || pkt.context.policy().priority() != priority0
+            {
+                break;
+            }
+            let Some(lease_i) = self
+                .admission
+                .try_acquire_render(
+                    self.owner,
+                    self.render_pairs(pkt).into(),
+                    Request::of(pkt),
+                )
+                .ok()
+                .flatten()
+            else {
+                break;
+            };
+            // Stop extending immediately if admission routes this packet to a
+            // sibling slot (e.g. burst spreading) so it gets its own pair loan.
+            if lease_i.slot() != slot {
+                drop(lease_i);
+                break;
+            }
+            leases[admitted] = Some(lease_i);
+            admitted += 1;
+        }
+
+        if admitted < 2 {
+            drop(leases);
+            return None;
+        }
+
+        let mut claimed = 0usize;
+        for i in 0..admitted {
+            if !packets[i].begin_publication() {
+                break;
+            }
+            let Some(lease) = leases[i].take() else {
+                packets[i].abandon_publication();
+                break;
+            };
+            if packets[i].completion.attach_render_lease(lease).is_err() {
+                packets[i].abandon_publication();
+                break;
+            }
+            claimed += 1;
+        }
+        drop(leases);
+        if claimed < 2 {
+            for pkt in &packets[..claimed] {
+                let lease = pkt.completion.detach_render_lease();
+                drop(lease);
+                pkt.abandon_publication();
+            }
+            return None;
+        }
+
+        let mut deferred = self.publication_batch();
+        let more_after_claimed = has_more_after_batch || claimed < packets.len();
+        deferred.set_doorbell(doorbells, drain_started && more_after_claimed);
+        let outcome = self.render_direct_batch(
+            &packets[..claimed],
+            slot,
+            &mut deferred,
+            drain_started,
+            more_after_claimed,
+        );
+        let direct_handled = deferred.direct_handled();
+        let Some(mut outcome) = outcome else {
+            deferred.finish_batch();
+            drop(deferred);
+            self.flush_inline_doorbell_now(doorbells);
+            for pkt in &packets[..claimed] {
+                let lease = pkt.completion.detach_render_lease();
+                drop(lease);
+                pkt.abandon_publication();
+            }
+            return None;
+        };
+
+        for pkt in &packets[outcome.count..claimed] {
+            let lease = pkt.completion.detach_render_lease();
+            drop(lease);
+            pkt.abandon_publication();
+        }
+        self.release_outer(crate::g17::job::Engine::Render);
+        for i in 0..outcome.count {
+            self.release_backlog(packets[i]);
+            outcome.results[i] =
+                self.finish_publication_inline(packets[i], outcome.results[i], &mut deferred);
+        }
+        drop(deferred);
+        if !direct_handled {
+            if let Err(err) = self.flush_inline_doorbell_inner(doorbells) {
+                if outcome.count > 0 && outcome.results[outcome.count - 1].is_ok() {
+                    outcome.results[outcome.count - 1] = Err(err);
+                }
+            }
+        }
+        Some(outcome)
+    }
 }
 
 impl Registry {

@@ -58,14 +58,17 @@ pub trait ReportListener: Send + Sync {
 /// 0x2000000000000009), so the AOP core owns the allocation and hands the same ring to every
 /// probe of the audio driver.
 pub struct SourceRing {
-    buf: Coherent<[u8]>,
+    buf: Coherent<'static, [u8]>,
     /// The IOVA the firmware produces into.
     pub iova: u64,
 }
 
 impl SourceRing {
     /// Wraps a coherent allocation as the source ring.
-    pub fn new(buf: Coherent<[u8]>) -> Self {
+    ///
+    /// The creator of the `'static` allocation guarantees that every reference to the ring is
+    /// dropped before the device it was allocated for unbinds.
+    pub fn new(buf: Coherent<'static, [u8]>) -> Self {
         let iova = buf.dma_address();
         Self { buf, iova }
     }
@@ -259,8 +262,13 @@ pub trait AOP: Send + Sync {
     }
     /// A buffer holding `contents`, mapped through the AOP's own IOMMU stream so that the
     /// firmware can read it at its DMA address. The caller keeps it for as long as the firmware
-    /// may use it, and drops it before its own device unbinds.
-    fn shared_buffer(&self, _contents: &[u8]) -> Result<Coherent<[u8]>> {
+    /// may use it.
+    ///
+    /// # Safety
+    ///
+    /// The caller must drop the buffer before the AOP device unbinds; a child of the AOP does so
+    /// by dropping it before its own device unbinds.
+    unsafe fn shared_buffer(&self, _contents: &[u8]) -> Result<Coherent<'static, [u8]>> {
         Err(EOPNOTSUPP)
     }
     /// The service the firmware announced as `name`, when it has a device.

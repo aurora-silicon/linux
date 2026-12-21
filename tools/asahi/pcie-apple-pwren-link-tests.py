@@ -795,6 +795,14 @@ def apply_mutation(src: str, sleep_src: str, smc_src: str, mutation: str) -> tup
         old = '{ .compatible = "apple,t8112-pcie",\t.data = &t8103_s2r_hw },'
         assert old in src
         return src.replace(old, "", 1), sleep_src, smc_src
+    if mutation == "quiesce-intmskset-only":
+        old = "\t\twritel(~0U, q->port + APCIE_PORT_INTMSK);"
+        assert old in sleep_src
+        return src, sleep_src.replace(old, "\t\twritel(APCIE_PORT_INT_LINK, q->port + 0x108);", 1), smc_src
+    if mutation == "quiesce-mask-aer-only":
+        old = "\t\twritel(~0U, q->port + APCIE_PORT_INTMSK);"
+        assert old in sleep_src
+        return src, sleep_src.replace(old, "\t\twritel(APCIE_PORT_INT_LINK, q->port + APCIE_PORT_INTMSK);", 1), smc_src
     raise ValueError(f"unknown mutation {mutation}")
 
 
@@ -847,6 +855,7 @@ typedef uint32_t u32;
 #define FIELD_PREP(mask, val) (((u32)(val) << __builtin_ctz(mask)) & (mask))
 
 #define APCIE_PORT_INTSTAT		0x100
+#define APCIE_PORT_INTMSK		0x104
 #define APCIE_PORT_INT_LINK		GENMASK(7, 4)
 #define APCIE_PORT_L2_ENTER		0x11
 #define APCIE_PORT_L2_BUSY		BIT(0)
@@ -863,7 +872,6 @@ typedef uint32_t u32;
 #define SLEEP_PCIE_L2_SETTLE_US		1300
 #define SLEEP_PCIE_AXI2AF_CTRL		0x400
 #define SLEEP_PCIE_AXI2AF_GUARD		BIT(16)
-#define SLEEP_PCIE_PORT_INTMSKSET	0x108
 #define SLEEP_PCIE_PORT_LINKSTS_L2	BIT(6)
 #define SLEEP_PCIE_PORT_STATUS		0x804
 #define SLEEP_PCIE_PORT_STATUS_BUSY	BIT(1)
@@ -926,6 +934,7 @@ static u32 sim_pme_writes_8c;
 static int sim_pme_polls_left;
 static bool sim_l2_armed;
 static bool sim_axi_unmasked_at_perst;
+static bool sim_intmsk_masked_all_at_perst;
 static u32 sim_last_perst_written;
 
 static bool sleep_ps_on(struct apple_sleep *s, u32 offset)
@@ -1001,6 +1010,15 @@ static void sim_writel(u32 val, void *addr)
 				return;
 			}
 		}
+		if (off == APCIE_PORT_INTMSK) {
+			/* Low 4 INTx bits read back 0 on T8152 hardware */
+			sim_port_regs[off / 4] = val & ~0xfU;
+			return;
+		}
+		if (off == 0x108) {
+			/* PORT_INTMSKSET (+0x108) is ignored on T8152 */
+			return;
+		}
 		if (off == APCIE_PORT_INTSTAT) {
 			sim_port_regs[off / 4] &= ~val;
 			return;
@@ -1010,6 +1028,10 @@ static void sim_writel(u32 val, void *addr)
 			if (!(sim_axi_regs[SLEEP_PCIE_AXI2AF_CTRL / 4] &
 			      SLEEP_PCIE_AXI2AF_GUARD))
 				sim_axi_unmasked_at_perst = true;
+			if ((sim_port_regs[APCIE_PORT_INTMSK / 4] & ~0xfU) == ~0xfU)
+				sim_intmsk_masked_all_at_perst = true;
+			/* PERST#/PIPE_RST latches LINK_DOWN (bit 14) */
+			sim_port_regs[APCIE_PORT_INTSTAT / 4] |= BIT(14);
 		}
 		sim_port_regs[off / 4] = val;
 		if (off == APCIE_PORT_APPCLK && !(val & APCIE_PORT_APPCLK_EN))
@@ -1063,7 +1085,9 @@ static void sim_reset(u32 active_pme_off, u32 perst_off)
 	sim_pme_polls_left = 0;
 	sim_l2_armed = false;
 	sim_axi_unmasked_at_perst = false;
+	sim_intmsk_masked_all_at_perst = false;
 	sim_last_perst_written = 0xffffffffU;
+	sim_port_regs[APCIE_PORT_INTMSK / 4] = 0xffffaef0U;
 	sim_port_regs[APCIE_PORT_APPCLK / 4] = 0x100001U;
 	sim_port_regs[SLEEP_PCIE_PORT_STATUS / 4] = 0x3U;
 	sim_port_regs[0x810 / 4] = 0x1U;
@@ -1174,6 +1198,8 @@ int main(void)
 	assert(s.pcie_quiesce_l2_timeout == 0);
 	assert(sim_pme_writes_88 == 1 && sim_pme_writes_8c == 0);
 	assert(sim_last_perst_written == BIT(16));
+	assert(sim_intmsk_masked_all_at_perst);
+	assert((sim_port_regs[APCIE_PORT_INTSTAT / 4] & BIT(14)) == 0);
 
 	return 0;
 }
@@ -1201,6 +1227,8 @@ def main() -> int:
         "wrong-pme-turn-off-offset",
         "drop-t8103-s2r-noirq",
         "drop-t8112-s2r-noirq",
+        "quiesce-intmskset-only",
+        "quiesce-mask-aer-only",
     ])
     args = ap.parse_args()
 

@@ -159,13 +159,18 @@ static int apple_gpio_dt_node_to_map(struct pinctrl_dev *pctldev,
 		pin = APPLE_PIN(pinfunc);
 		func = APPLE_FUNC(pinfunc);
 
-		if (func >= pinmux_generic_get_function_count(pctldev)) {
+		if (pin >= pinctrl_generic_get_group_count(pctldev) ||
+		    func >= pinmux_generic_get_function_count(pctldev)) {
 			ret = -EINVAL;
 			goto free_map;
 		}
 
 		group_name = pinctrl_generic_get_group_name(pctldev, pin);
 		function_name = pinmux_generic_get_function_name(pctl->pctldev, func);
+		if (!group_name || !function_name) {
+			ret = -EINVAL;
+			goto free_map;
+		}
 		ret = pinctrl_utils_add_map_mux(pctl->pctldev, map,
 						&reserved_maps, num_maps,
 						group_name, function_name);
@@ -174,8 +179,11 @@ static int apple_gpio_dt_node_to_map(struct pinctrl_dev *pctldev,
 	}
 
 free_map:
-	if (ret < 0)
+	if (ret < 0) {
 		pinctrl_utils_free_map(pctldev, *map, *num_maps);
+		*map = NULL;
+		*num_maps = 0;
+	}
 
 	return ret;
 }
@@ -510,11 +518,9 @@ static int apple_gpio_register(struct apple_gpio_pinctrl *pctl)
 		gpio_irq_chip_set_chip(girq, &apple_gpio_irqchip);
 		girq->parent_handler = apple_gpio_irq_handler;
 
-		girq->parents = devm_kcalloc(pctl->dev, girq->num_parents,
-					     sizeof(*girq->parents),
-					     GFP_KERNEL);
-		irq_data = devm_kcalloc(pctl->dev, girq->num_parents,
-					sizeof(*irq_data), GFP_KERNEL);
+		girq->parents = devm_kzalloc_objs(pctl->dev, *girq->parents,
+						  girq->num_parents);
+		irq_data = devm_kzalloc_objs(pctl->dev, *irq_data, girq->num_parents);
 		if (!girq->parents || !irq_data)
 			return -ENOMEM;
 
@@ -569,8 +575,7 @@ static int apple_gpio_pinctrl_probe(struct platform_device *pdev)
 	if (irq_group_base > 6 || nirqs > 7 - irq_group_base)
 		return dev_err_probe(&pdev->dev, -EINVAL, "Invalid host IRQ groups\n");
 
-	pctl = devm_kzalloc(&pdev->dev, struct_size(pctl, irqgrps, nirqs),
-			    GFP_KERNEL);
+	pctl = devm_kzalloc_flex(&pdev->dev, *pctl, irqgrps, nirqs);
 	if (!pctl)
 		return -ENOMEM;
 	pctl->dev = &pdev->dev;
@@ -587,12 +592,9 @@ static int apple_gpio_pinctrl_probe(struct platform_device *pdev)
 					    resource_size(resource)))
 		return dev_err_probe(&pdev->dev, -EINVAL, "Invalid GPIO register aperture\n");
 
-	pins = devm_kmalloc_array(&pdev->dev, npins, sizeof(pins[0]),
-				  GFP_KERNEL);
-	pin_names = devm_kmalloc_array(&pdev->dev, npins, sizeof(pin_names[0]),
-				       GFP_KERNEL);
-	pin_nums = devm_kmalloc_array(&pdev->dev, npins, sizeof(pin_nums[0]),
-				      GFP_KERNEL);
+	pins = devm_kmalloc_objs(&pdev->dev, pins[0], npins);
+	pin_names = devm_kmalloc_objs(&pdev->dev, pin_names[0], npins);
+	pin_nums = devm_kmalloc_objs(&pdev->dev, pin_nums[0], npins);
 	if (!pins || !pin_names || !pin_nums)
 		return -ENOMEM;
 
@@ -804,7 +806,18 @@ static struct platform_driver apple_gpio_pinctrl_driver = {
 	},
 	.probe = apple_gpio_pinctrl_probe,
 };
-module_platform_driver(apple_gpio_pinctrl_driver);
+
+static int __init apple_gpio_pinctrl_driver_init(void)
+{
+	return platform_driver_register(&apple_gpio_pinctrl_driver);
+}
+fs_initcall(apple_gpio_pinctrl_driver_init);
+
+static void __exit apple_gpio_pinctrl_driver_exit(void)
+{
+	platform_driver_unregister(&apple_gpio_pinctrl_driver);
+}
+module_exit(apple_gpio_pinctrl_driver_exit);
 
 MODULE_DESCRIPTION("Apple pinctrl/GPIO driver");
 MODULE_AUTHOR("Stan Skowronek <stan@corellium.com>");

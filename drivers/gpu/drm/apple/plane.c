@@ -28,6 +28,7 @@
 #include <drm/drm_managed.h>
 #include <drm/drm_modeset_helper.h>
 #include <drm/drm_modeset_lock.h>
+#include <drm/drm_panic_helper.h>
 #include <drm/drm_plane.h>
 
 #include <kunit/visibility.h>
@@ -548,14 +549,21 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 	 * which is required for correct operation. Partially off-screen
 	 * surfaces may appear corrupted.
 	 *
-	 * DCP does not distinguish plane types in the hardware, so we set
-	 * can_position. If the primary plane does not fill the screen, the
-	 * hardware will fill in zeroes (black).
+	 * H17P's external pipe rejects scaling and requires the primary
+	 * to cover the frame. Check both here so a TEST_ONLY commit can
+	 * fall back to composition. A 1:1 crop covering the CRTC is fine.
 	 */
-	ret = drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
-						  scaled ? 1 : FRAC_16_16(1, 4),
-						  scaled ? INT_MAX : FRAC_16_16(2, 1),
-						  true, true);
+	if (target && dcp_is_external_h17p(target))
+		ret = drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
+							  DRM_PLANE_NO_SCALING,
+							  DRM_PLANE_NO_SCALING,
+							  plane->type != DRM_PLANE_TYPE_PRIMARY,
+							  true);
+	else
+		ret = drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
+							  scaled ? 1 : FRAC_16_16(1, 4),
+							  scaled ? INT_MAX : FRAC_16_16(2, 1),
+							  true, true);
 	if (ret < 0)
 		return ret;
 
@@ -1029,6 +1037,7 @@ static int apple_plane_prepare_fb(struct drm_plane *plane,
 				  struct drm_plane_state *state)
 {
 	struct drm_plane_state *old;
+	struct apple_dcp *dcp;
 	struct dcp_fb_reference *entry;
 	int ret;
 
@@ -1040,8 +1049,14 @@ static int apple_plane_prepare_fb(struct drm_plane *plane,
 	if (!old || !old->crtc || !old->fb || old->fb == state->fb)
 		return 0;
 
-	/* The M4 backend retains accepted and uncertain scanout itself. */
-	if (iomfb_is_m4(platform_get_drvdata(to_apple_crtc(old->crtc)->dcp)))
+	/*
+	 * M4 and the H17P external queue pin their own scanout. On H17P
+	 * the completed, pending and dropped snapshots cover every surface
+	 * firmware may still read. DRM's old state can instead be a rejected
+	 * present. Retaining each of those until a completion is unbounded.
+	 */
+	dcp = platform_get_drvdata(to_apple_crtc(old->crtc)->dcp);
+	if (iomfb_is_m4(dcp) || (dcp_hw_is_h17p_external(&dcp->hw) && iomfb_uses_queue(dcp)))
 		return 0;
 
 	entry = kzalloc_obj(*entry);
@@ -2267,7 +2282,7 @@ static const struct drm_plane_helper_funcs apple_cursor_plane_helper_funcs = {
 	.atomic_update	= apple_plane_atomic_update,
 };
 
-static const struct drm_plane_helper_funcs apple_primary_plane_helper_funcs = {
+VISIBLE_IF_KUNIT const struct drm_plane_helper_funcs apple_primary_plane_helper_funcs = {
 	.prepare_fb	= apple_plane_prepare_fb,
 	.cleanup_fb	= apple_plane_cleanup_fb,
 	.atomic_check	= apple_plane_atomic_check,
@@ -2282,23 +2297,17 @@ static const struct drm_plane_helper_funcs apple_plane_helper_funcs = {
 	.atomic_update	= apple_plane_atomic_update,
 };
 
-// Duplicate drm_atomic_helper_plane_reset but allocate struct apple_plane_state
-static void apple_plane_reset(struct drm_plane *plane)
+/* drm_atomic_helper_plane_create_state() for struct apple_plane_state */
+static struct drm_plane_state *apple_plane_create_state(struct drm_plane *plane)
 {
-	struct apple_plane_state *state = to_apple_plane_state(plane->state);
-	if (state) {
-		apple_plane_cleanup_fb(plane, &state->base);
-		apple_cursor_release_commit(state);
-		apple_plane_drop_shadow(state);
-		apple_cursor_set_producer(state, NULL, NULL);
-		__drm_atomic_helper_plane_destroy_state(&state->base);
-	}
+	struct apple_plane_state *state = kzalloc_obj(*state);
 
-	kfree(state);
-	plane->state = NULL;
-	state = kzalloc(sizeof(*state), GFP_KERNEL);
-	if (state)
-		__drm_atomic_helper_plane_reset(plane, &state->base);
+	if (!state)
+		return ERR_PTR(-ENOMEM);
+
+	__drm_atomic_helper_plane_state_init(&state->base, plane);
+
+	return &state->base;
 }
 
 static struct drm_plane_state *
@@ -2348,19 +2357,21 @@ static void apple_plane_destroy_state(struct drm_plane *plane,
 static const struct drm_plane_funcs apple_plane_funcs = {
 	.update_plane		= drm_atomic_helper_update_plane,
 	.disable_plane		= drm_atomic_helper_disable_plane,
-	.reset			= apple_plane_reset,
+	.atomic_create_state	= apple_plane_create_state,
 	.atomic_duplicate_state = apple_plane_duplicate_state,
 	.atomic_destroy_state	= apple_plane_destroy_state,
 	.format_mod_supported = apple_plane_format_mod_supported,
+	DRM_PANIC_PLANE_FUNCS,
 };
 
 static const struct drm_plane_funcs apple_plane_funcs_eg = {
 	.update_plane		= drm_atomic_helper_update_plane,
 	.disable_plane		= drm_atomic_helper_disable_plane,
-	.reset			= apple_plane_reset,
+	.atomic_create_state	= apple_plane_create_state,
 	.atomic_duplicate_state = apple_plane_duplicate_state,
 	.atomic_destroy_state	= apple_plane_destroy_state,
 	.format_mod_supported = apple_plane_format_mod_supported_eg,
+	DRM_PANIC_PLANE_FUNCS,
 };
 
 /*

@@ -5,6 +5,7 @@
 #include <linux/bitfield.h>
 #include <linux/completion.h>
 #include <linux/cpufreq.h>
+#include <linux/cpu.h>
 #include <linux/cpumask.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -24,6 +25,7 @@
 #include <linux/mfd/macsmc.h>
 #include <linux/mfd/syscon.h>
 #include <linux/mm.h>
+#include <linux/mm_subpage.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/of.h>
@@ -41,17 +43,21 @@
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/topology.h>
+#include <linux/shmem_fs.h>
+#include <linux/sizes.h>
 #include <uapi/linux/sched/types.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
 #include <linux/soc/apple/clpc.h>
+#include <linux/soc/apple/display.h>
 #include <linux/soc/apple/mailbox.h>
 #include <linux/soc/apple/pmgr-misc.h>
 #include <linux/soc/apple/pmgr-pwrstate.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/thermal.h>
+#include <linux/timekeeping.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 #include <drm/drm_gem.h>
@@ -60,6 +66,9 @@
 
 #ifdef CONFIG_ARM64
 #include <asm/arch_timer.h>
+#include <asm/cache.h>
+#include <asm/cpufeature.h>
+#include <asm/cputype.h>
 #endif
 
 #include <linux/soc/apple/pmp.h>
@@ -80,6 +89,7 @@ struct aurora_pm_ctx {
 	struct device *dev;
 	int count;
 	bool is_classic;
+	bool rpm_adopted;
 	bool rpm_enabled;
 	bool rpm_active;
 	struct device *pds[AURORA_MAX_PDS];
@@ -87,6 +97,36 @@ struct aurora_pm_ctx {
 	struct device_node *pmp_report_np;
 	bool pmp_report_active;
 };
+
+static int aurora_sleep_resolve_domains(struct device_node *gpu,
+					struct device_node **ps_out,
+					struct device_node **req_out);
+
+#define AURORA_PS_AUTO_ENABLE	BIT(28)
+#define AURORA_PS_AUTO		GENMASK(27, 24)
+#define AURORA_PS_MIN		GENMASK(19, 16)
+#define AURORA_PS_BUSY		BIT(11)
+#define AURORA_PS_FLAGS		GENMASK(9, 8)
+#define AURORA_PS_ACTUAL	GENMASK(7, 4)
+#define AURORA_PS_TARGET	GENMASK(3, 0)
+#define AURORA_PS_ACTIVE	0xf
+
+/* An auto-idled or active PMGR domain can answer SGX accesses without a forced raise. */
+static bool aurora_pm_ps_live(u32 word)
+{
+	return !(word & AURORA_PS_BUSY) &&
+	       FIELD_GET(AURORA_PS_TARGET, word) == AURORA_PS_ACTIVE &&
+	       (FIELD_GET(AURORA_PS_ACTUAL, word) == AURORA_PS_ACTIVE ||
+		(word & AURORA_PS_AUTO_ENABLE));
+}
+
+/* Only a deliberately lowered (zeroed) domain may be raised by probe. */
+static bool aurora_pm_ps_unexpected_off(u32 word)
+{
+	return !aurora_pm_ps_live(word) &&
+	       (word & (AURORA_PS_BUSY | AURORA_PS_TARGET |
+			AURORA_PS_ACTUAL | AURORA_PS_AUTO_ENABLE));
+}
 
 struct aurora_pm_ctx *aurora_shim_pm_attach(struct device *dev,
 					    bool is_classic, bool prepare_pmp);
@@ -172,6 +212,8 @@ void *aurora_shim_backlog_alloc_pooled(void *pool_ptr, void (*fn)(void *),
 void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx, u32 util_min);
 void aurora_shim_backlog_kick(void *backlog);
 int aurora_shim_backlog_selftest(int *cpus, int *policy, int *prio, int *online);
+bool aurora_shim_max_cap_selftest(const unsigned long *caps, unsigned int nr,
+				  u64 *mask_out);
 bool aurora_shim_backlog_arm(void *backlog, u32 slot, struct dma_fence *fence);
 void aurora_shim_backlog_stop(void *backlog);
 void aurora_shim_backlog_free(void *backlog);
@@ -200,17 +242,18 @@ int aurora_shim_psd_set(struct device *dev, const char *name, u32 target);
 int aurora_shim_rtkit_boot_with_log(struct apple_rtkit *rtk, u64 log_msg,
 				    const atomic_t *shmem_ready,
 				    const atomic_t *crashed);
+int aurora_shim_display_prepare(struct device *dev, const char *compat);
 u64 aurora_shim_sys_ram_bytes(void);
 u64 aurora_shim_available_bytes(void);
 u64 aurora_shim_timer_freq(void);
 u64 aurora_shim_timer_counter(void);
+u64 aurora_shim_coarse_now_ns(void);
 int aurora_shim_of_read_u32_array(struct device *dev, const char *prop,
 				  u32 *out, size_t count);
 int aurora_shim_of_read_u32_array_exact(struct device *dev, const char *prop,
 					u32 *out, size_t count);
 int aurora_shim_of_read_u64_array_exact(struct device *dev, const char *prop,
 					u64 *out, size_t count);
-bool aurora_shim_of_machine_is_compatible(const char *compat);
 int aurora_shim_of_read_chosen_string(const char *prop, char *out,
 				      size_t max_len);
 struct aurora_clpc_ctx;
@@ -241,6 +284,7 @@ void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr);
 void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx);
 void aurora_shim_clpc_set_power_mw(struct aurora_clpc_ctx *ctx, u32 power_mw);
 u32 aurora_shim_clpc_power_cap(struct aurora_clpc_ctx *ctx);
+u32 aurora_shim_clpc_profile(const struct aurora_clpc_ctx *ctx);
 int aurora_shim_zone_temp(const char *name, int *temp);
 int aurora_shim_zone_passive(const char *name, int *temp);
 int aurora_shim_fans_request(struct device *dev, unsigned int permille,
@@ -256,16 +300,28 @@ bool aurora_shim_module_try_get(void);
 int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 			    bool readonly, struct page ***pages_out,
 			    unsigned long *nr_pages_out,
+			    unsigned long *file_pages_out,
 			    struct sg_table **sgt_out,
-			    struct mm_struct **mm_out);
+			    struct mm_struct **mm_out,
+			    void **frags_out);
 void aurora_shim_userptr_unpin(struct device *dev, struct page **pages,
-			       unsigned long nr_pages, struct sg_table *sgt,
-			       bool readonly, struct mm_struct *mm);
+			       unsigned long nr_pages,
+			       unsigned long file_pages, struct sg_table *sgt,
+			       bool readonly, struct mm_struct *mm,
+			       void *frags);
+int aurora_shim_userptr_headroom_selftest(void);
 struct aurora_sg_cursor;
+struct aurora_sg_seek_cache;
 int aurora_shim_sg_cursor_init(struct aurora_sg_cursor *c, struct sg_table *sgt,
 			       size_t start, size_t count);
+int aurora_shim_sg_cursor_init_indexed(struct aurora_sg_cursor *c,
+				       struct aurora_sg_seek_cache *cache,
+				       struct sg_table *sgt, u64 backing_gen,
+				       size_t start, size_t count);
+void aurora_shim_sg_seek_cache_free(struct aurora_sg_seek_cache *cache);
 void aurora_shim_sg_cursor_fill(struct aurora_sg_cursor *c, u64 *out, size_t n);
 int aurora_shim_sg_cursor_selftest(void);
+int aurora_shim_sg_seek_index_selftest(void);
 void aurora_shim_gem_set_ro_mmap(struct drm_gem_object *obj);
 int aurora_shim_vma_allow(struct drm_gem_object *obj, struct drm_file *file);
 void aurora_shim_vma_revoke(struct drm_gem_object *obj, struct drm_file *file);
@@ -306,11 +362,30 @@ void aurora_shim_gem_set_ro_mmap(struct drm_gem_object *obj)
 }
 
 #ifdef CONFIG_ARM64
+static size_t aurora_dcache_stride_cached;
+
+static inline size_t aurora_dcache_line_size(void)
+{
+	size_t stride = READ_ONCE(aurora_dcache_stride_cached);
+
+	if (unlikely(!stride)) {
+		u64 ctr = read_sanitised_ftr_reg(SYS_CTR_EL0);
+
+		stride = 4UL << SYS_FIELD_GET(CTR_EL0, DminLine, ctr);
+		WRITE_ONCE(aurora_dcache_stride_cached, stride);
+	}
+	return stride;
+}
+
 static void aurora_shim_flush_inval_range_nodsb(const void *addr, size_t len)
 {
-	uintptr_t p = (uintptr_t)addr & ~63UL, end = (uintptr_t)addr + len;
+	size_t stride = aurora_dcache_line_size();
+	uintptr_t p = (uintptr_t)addr & ~(stride - 1);
+	uintptr_t end = (uintptr_t)addr + len;
 
-	for (; p < end; p += 64)
+	if (!len)
+		return;
+	for (; p < end; p += stride)
 		asm volatile("dc civac, %0" : : "r"(p) : "memory");
 }
 #else
@@ -356,10 +431,68 @@ void aurora_shim_vma_revoke(struct drm_gem_object *obj, struct drm_file *file)
 		drm_vma_node_revoke(&obj->vma_node, file);
 }
 
+/*
+ * Mirror drm/asahi's G17 probe power handoff (asahi_g17_power_for_probe):
+ * unwrap a single PMP report entry to its PMGR power-state node, inspect the
+ * live hardware word, record the bootloader handoff via apple_pmgr_ps_handoff(),
+ * and adopt an already-live domain without forcing pm_runtime_resume_and_get().
+ *
+ * Returns 1 to adopt live bootloader power state, 0 to fall through to runtime
+ * PM raise (cleanly lowered domain or non-PMGR power topology), or a negative
+ * errno (e.g. -EIO if a non-live domain carries unexpected bits).
+ */
+static int aurora_probe_adopt_live_power(struct device *dev)
+{
+	struct device_node *ps_np = NULL;
+	struct regmap *regmap;
+	u32 offset, word, saved;
+	bool live;
+	int ret;
+
+	if (!dev || !dev->of_node)
+		return 0;
+
+	ret = aurora_sleep_resolve_domains(dev->of_node, &ps_np, NULL);
+	if (ret)
+		return 0;
+
+	ret = of_property_read_u32(ps_np, "reg", &offset);
+	if (ret) {
+		of_node_put(ps_np);
+		return 0;
+	}
+	regmap = ps_np->parent ? syscon_node_to_regmap(ps_np->parent) : ERR_PTR(-EINVAL);
+	if (IS_ERR(regmap)) {
+		of_node_put(ps_np);
+		return 0;
+	}
+
+	ret = regmap_read(regmap, offset, &word);
+	if (ret) {
+		of_node_put(ps_np);
+		return ret;
+	}
+
+	dev_info(dev, "Aurora GPU domain at probe: %#x\n", word);
+	live = aurora_pm_ps_live(word);
+	if (aurora_pm_ps_unexpected_off(word)) {
+		of_node_put(ps_np);
+		return -EIO;
+	}
+
+	ret = apple_pmgr_ps_handoff(ps_np, live ? word : 0, &saved);
+	of_node_put(ps_np);
+	if (ret)
+		return dev_err_probe(dev, ret, "GPU power handoff unavailable\n");
+
+	return live ? 1 : 0;
+}
+
 struct aurora_pm_ctx *aurora_shim_pm_attach(struct device *dev,
 					    bool is_classic, bool prepare_pmp)
 {
 	struct aurora_pm_ctx *ctx;
+	bool adopt_live = is_classic;
 	int i, n, ret;
 
 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
@@ -393,12 +526,20 @@ struct aurora_pm_ctx *aurora_shim_pm_attach(struct device *dev,
 		}
 	}
 
+	if (dev && !is_classic && n == 1) {
+		ret = aurora_probe_adopt_live_power(dev);
+		if (ret < 0)
+			goto err;
+		adopt_live = ret > 0;
+	}
+
 	if (dev) {
-		if (is_classic) {
-			/* Match G15/G16 active-hold sequence on Classic 27.2 */
+		if (adopt_live) {
+			/* Adopt already-live bootloader power state without forcing a raise */
 			pm_runtime_get_noresume(dev);
 			pm_runtime_set_active(dev);
 			pm_runtime_enable(dev);
+			ctx->rpm_adopted = true;
 			ctx->rpm_enabled = true;
 			ctx->rpm_active = true;
 		} else {
@@ -477,7 +618,7 @@ void aurora_shim_pm_detach(struct aurora_pm_ctx *ctx)
 		ctx->rpm_enabled = false;
 		if (ctx->rpm_active) {
 			ctx->rpm_active = false;
-			if (ctx->is_classic)
+			if (ctx->rpm_adopted)
 				pm_runtime_put_noidle(ctx->dev);
 			else
 				pm_runtime_put_sync(ctx->dev);
@@ -1041,23 +1182,87 @@ void *aurora_shim_work_alloc_rt(void *rt_worker, void (*fn)(void *), void *ctx)
 	return rt_worker ? aurora_work_alloc_common(rt_worker, fn, ctx) : NULL;
 }
 
+/*
+ * Pure helper shared by the KUnit test: sets *@mask_out to the bitmask of indices
+ * holding the highest capacity in @caps[0..@nr) and returns true iff that is a
+ * strict, non-empty subset of all @nr CPUs.
+ */
+static bool aurora_select_max_cap_mask(const unsigned long *caps,
+				       unsigned int nr, u64 *mask_out)
+{
+	unsigned long max_cap = 0;
+	unsigned int i, count = 0;
+	u64 mask = 0;
+
+	if (!caps || !nr || nr > 64) {
+		if (mask_out)
+			*mask_out = 0;
+		return false;
+	}
+	for (i = 0; i < nr; i++)
+		max_cap = max(max_cap, caps[i]);
+	for (i = 0; i < nr; i++) {
+		if (caps[i] == max_cap) {
+			mask |= BIT_ULL(i);
+			count++;
+		}
+	}
+	if (mask_out)
+		*mask_out = mask;
+	return count > 0 && count < nr;
+}
+
+/*
+ * Pick an online CPU of the highest capacity for event/completion work so a
+ * submission or IRQ passing through an efficiency core does not pin work there.
+ * Returns @cur if it already has maximum capacity (fast path on P-cores and
+ * uniform topologies) or -1 if no max-capacity CPU is online.
+ */
+static int aurora_pick_max_cap_online_cpu(int cur)
+{
+	unsigned long max_cap = 0;
+	int cpu, best = -1;
+
+	for_each_possible_cpu(cpu)
+		max_cap = max(max_cap, arch_scale_cpu_capacity(cpu));
+	if (cur >= 0 && arch_scale_cpu_capacity(cur) == max_cap)
+		return cur;
+	for_each_online_cpu(cpu) {
+		if (arch_scale_cpu_capacity(cpu) == max_cap) {
+			best = cpu;
+			if (cpu >= cur)
+				break;
+		}
+	}
+	return best;
+}
+
 bool aurora_shim_work_queue(void *work_ctx)
 {
 	struct aurora_work_ctx *item = work_ctx;
+	int cur, target;
+	bool queued;
 
 	if (!item)
 		return false;
 	if (item->rt_worker) {
 		unsigned long flags;
-		bool queued = false;
+		bool rt_queued = false;
 
 		spin_lock_irqsave(&item->rt_lock, flags);
 		if (!item->rt_disabled)
-			queued = kthread_queue_work(item->rt_worker, &item->kwork);
+			rt_queued = kthread_queue_work(item->rt_worker, &item->kwork);
 		spin_unlock_irqrestore(&item->rt_lock, flags);
-		return queued;
+		return rt_queued;
 	}
-	return schedule_work(&item->work);
+	cur = get_cpu();
+	target = aurora_pick_max_cap_online_cpu(cur);
+	if (target >= 0 && target != cur)
+		queued = schedule_work_on(target, &item->work);
+	else
+		queued = schedule_work(&item->work);
+	put_cpu();
+	return queued;
 }
 
 void aurora_shim_work_disable(void *work_ctx)
@@ -1196,6 +1401,8 @@ struct aurora_hrtimer_ctx {
 	spinlock_t lock;
 	u64 (*fn)(void *);
 	void *ctx;
+	u64 rearm_ns;
+	bool in_cb;
 	bool disabled;
 };
 
@@ -1209,6 +1416,9 @@ static enum hrtimer_restart aurora_hrtimer_trampoline(struct hrtimer *t)
 
 	spin_lock_irqsave(&item->lock, flags);
 	disabled = item->disabled;
+	item->rearm_ns = 0;
+	if (!disabled)
+		item->in_cb = true;
 	spin_unlock_irqrestore(&item->lock, flags);
 	if (disabled)
 		return HRTIMER_NORESTART;
@@ -1216,11 +1426,34 @@ static enum hrtimer_restart aurora_hrtimer_trampoline(struct hrtimer *t)
 	next_ns = item->fn(item->ctx);
 
 	spin_lock_irqsave(&item->lock, flags);
-	if (!next_ns || item->disabled) {
+	item->in_cb = false;
+	if (item->disabled) {
+		item->rearm_ns = 0;
 		spin_unlock_irqrestore(&item->lock, flags);
 		return HRTIMER_NORESTART;
 	}
-	hrtimer_forward_now(t, ns_to_ktime(next_ns));
+	if (item->rearm_ns) {
+		next_ns = next_ns ? min(next_ns, item->rearm_ns) : item->rearm_ns;
+		item->rearm_ns = 0;
+	}
+	if (!next_ns) {
+		spin_unlock_irqrestore(&item->lock, flags);
+		return HRTIMER_NORESTART;
+	}
+	{
+		ktime_t rel = ns_to_ktime(next_ns);
+
+		/* A concurrent aurora_shim_hrtimer_arm() before trampoline entry
+		 * locked item->lock may have already queued this timer.
+		 */
+		if (hrtimer_is_queued(t)) {
+			if (ktime_compare(hrtimer_expires_remaining(t), rel) > 0)
+				hrtimer_start(t, rel, HRTIMER_MODE_REL_HARD);
+			spin_unlock_irqrestore(&item->lock, flags);
+			return HRTIMER_NORESTART;
+		}
+		hrtimer_forward_now(t, rel);
+	}
 	spin_unlock_irqrestore(&item->lock, flags);
 	return HRTIMER_RESTART;
 }
@@ -1251,9 +1484,48 @@ bool aurora_shim_hrtimer_arm(void *timer_ctx, u64 delay_ns)
 	if (!item || !delay_ns)
 		return false;
 	spin_lock_irqsave(&item->lock, flags);
-	if (!item->disabled && !hrtimer_active(&item->timer)) {
-		hrtimer_start(&item->timer, ns_to_ktime(delay_ns),
-			      HRTIMER_MODE_REL_HARD);
+	if (!item->disabled) {
+		ktime_t rel = ns_to_ktime(delay_ns);
+
+		if (!hrtimer_active(&item->timer)) {
+			item->rearm_ns = 0;
+			hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL_HARD);
+		} else if (hrtimer_is_queued(&item->timer)) {
+			if (ktime_compare(hrtimer_expires_remaining(&item->timer), rel) > 0) {
+				if (hrtimer_try_to_cancel(&item->timer) >= 0) {
+					item->rearm_ns = 0;
+					hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL_HARD);
+				} else if (item->in_cb) {
+					/* Callback started racing with cancel: latch rearm_ns. */
+					item->rearm_ns = item->rearm_ns ?
+						min(item->rearm_ns, delay_ns) : delay_ns;
+				} else {
+					/* Callback is entering or exiting outside item->lock:
+					 * start directly so a NORESTART return cannot drop us.
+					 */
+					item->rearm_ns = 0;
+					hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL_HARD);
+				}
+			}
+			/* Else: already queued to fire within <= rel, strictly after the
+			 * caller's state publication; leave it untouched without latching
+			 * an unnecessary extra rearm_ns.
+			 */
+		} else if (item->in_cb) {
+			/* Callback is currently running and may have already snapshotted
+			 * before the caller published new work: latch rearm_ns so returning
+			 * NORESTART re-arms instead of dropping the request.
+			 */
+			item->rearm_ns = item->rearm_ns ?
+				min(item->rearm_ns, delay_ns) : delay_ns;
+		} else {
+			/* Timer is active but outside item->in_cb (either entering before
+			 * locking or returning NORESTART/RESTART after unlocking):
+			 * rearm_ns may already have been consumed, so start directly.
+			 */
+			item->rearm_ns = 0;
+			hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL_HARD);
+		}
 		armed = true;
 	}
 	spin_unlock_irqrestore(&item->lock, flags);
@@ -1263,9 +1535,14 @@ bool aurora_shim_hrtimer_arm(void *timer_ctx, u64 delay_ns)
 void aurora_shim_hrtimer_cancel(void *timer_ctx)
 {
 	struct aurora_hrtimer_ctx *item = timer_ctx;
+	unsigned long flags;
 
-	if (item)
-		hrtimer_cancel(&item->timer);
+	if (!item)
+		return;
+	spin_lock_irqsave(&item->lock, flags);
+	item->rearm_ns = 0;
+	spin_unlock_irqrestore(&item->lock, flags);
+	hrtimer_cancel(&item->timer);
 }
 
 void aurora_shim_hrtimer_disable(void *timer_ctx)
@@ -1277,6 +1554,7 @@ void aurora_shim_hrtimer_disable(void *timer_ctx)
 		return;
 	spin_lock_irqsave(&item->lock, flags);
 	item->disabled = true;
+	item->rearm_ns = 0;
 	spin_unlock_irqrestore(&item->lock, flags);
 	hrtimer_cancel(&item->timer);
 }
@@ -1326,9 +1604,13 @@ void aurora_shim_gem_vunmap(struct drm_gem_object *obj, void *cookie)
 #ifdef CONFIG_ARM64
 void aurora_shim_clean_range_nodsb(const void *addr, size_t len)
 {
-	uintptr_t p = (uintptr_t)addr & ~63UL, end = (uintptr_t)addr + len;
+	size_t stride = aurora_dcache_line_size();
+	uintptr_t p = (uintptr_t)addr & ~(stride - 1);
+	uintptr_t end = (uintptr_t)addr + len;
 
-	for (; p < end; p += 64)
+	if (!len)
+		return;
+	for (; p < end; p += stride)
 		asm volatile("dc cvac, %0" : : "r"(p) : "memory");
 }
 
@@ -2004,6 +2286,16 @@ void *aurora_shim_backlog_alloc_pooled(void *pool_ptr, void (*fn)(void *),
 		return NULL;
 	}
 	sched_set_fifo_low(b->worker->task);
+	{
+		cpumask_var_t max_cpus;
+
+		if (zalloc_cpumask_var(&max_cpus, GFP_KERNEL)) {
+			if (aurora_max_capacity_cpus(max_cpus) &&
+			    cpumask_intersects(max_cpus, cpu_online_mask))
+				set_cpus_allowed_ptr(b->worker->task, max_cpus);
+			free_cpumask_var(max_cpus);
+		}
+	}
 	if (util_min > 0)
 		aurora_backlog_apply_uclamp(b->worker->task, util_min);
 	/*
@@ -2245,6 +2537,7 @@ void aurora_shim_progress_free(void *progress)
 struct aurora_backlog_probe {
 	struct completion done;
 	int cpus;
+	int online;
 	int policy;
 	int prio;
 };
@@ -2252,8 +2545,18 @@ struct aurora_backlog_probe {
 static void aurora_backlog_probe_fn(void *ctx)
 {
 	struct aurora_backlog_probe *p = ctx;
+	cpumask_var_t max_cpus;
 
-	p->cpus = current->nr_cpus_allowed;
+	cpus_read_lock();
+	p->cpus = cpumask_weight_and(current->cpus_ptr, cpu_online_mask);
+	p->online = num_online_cpus();
+	if (zalloc_cpumask_var(&max_cpus, GFP_KERNEL)) {
+		if (aurora_max_capacity_cpus(max_cpus) &&
+		    cpumask_intersects(max_cpus, cpu_online_mask))
+			p->online = cpumask_weight_and(max_cpus, cpu_online_mask);
+		free_cpumask_var(max_cpus);
+	}
+	cpus_read_unlock();
 	p->policy = current->policy;
 	p->prio = current->rt_priority;
 	complete(&p->done);
@@ -2261,12 +2564,16 @@ static void aurora_backlog_probe_fn(void *ctx)
 
 int aurora_shim_backlog_selftest(int *cpus, int *policy, int *prio, int *online)
 {
-	struct aurora_backlog_probe p = { .cpus = 0, .policy = -1, .prio = -1 };
+	struct aurora_backlog_probe p = {
+		.cpus = 0,
+		.online = 0,
+		.policy = -1,
+		.prio = -1,
+	};
 	void *b;
 	int ret = 0;
 
 	init_completion(&p.done);
-	*online = num_online_cpus();
 	b = aurora_shim_backlog_alloc(aurora_backlog_probe_fn, &p, 0);
 	if (!b)
 		return -ENOMEM;
@@ -2276,9 +2583,16 @@ int aurora_shim_backlog_selftest(int *cpus, int *policy, int *prio, int *online)
 	aurora_shim_backlog_stop(b);
 	aurora_shim_backlog_free(b);
 	*cpus = p.cpus;
+	*online = p.online;
 	*policy = p.policy;
 	*prio = p.prio;
 	return ret;
+}
+
+bool aurora_shim_max_cap_selftest(const unsigned long *caps, unsigned int nr,
+				  u64 *mask_out)
+{
+	return aurora_select_max_cap_mask(caps, nr, mask_out);
 }
 
 void aurora_shim_signal_draining(struct dma_fence **fences, unsigned int n)
@@ -2789,12 +3103,35 @@ u64 aurora_shim_timer_counter(void)
 #endif
 }
 
+u64 aurora_shim_coarse_now_ns(void)
+{
+	return ktime_get_coarse_ns();
+}
+
 int aurora_shim_of_read_u32_array(struct device *dev, const char *prop,
 				  u32 *out, size_t count)
 {
 	if (!dev || !dev->of_node)
 		return -ENODEV;
 	return of_property_read_u32_array(dev->of_node, prop, out, count);
+}
+
+/* As in the G16 backend, only a native display handed over this boot
+ * must be published before we power the GPU. Otherwise keep the boot fb.
+ */
+int aurora_shim_display_prepare(struct device *dev, const char *compat)
+{
+#if IS_ENABLED(CONFIG_DRM_APPLE)
+	struct device_node *np = of_find_compatible_node(NULL, NULL, compat);
+	int ret = 0;
+
+	if (np && of_device_is_available(np))
+		ret = apple_drm_link_device(dev, np);
+	of_node_put(np);
+	return ret;
+#else
+	return 0;
+#endif
 }
 
 int aurora_shim_of_read_u32_array_exact(struct device *dev, const char *prop,
@@ -2825,11 +3162,6 @@ int aurora_shim_of_read_u64_array_exact(struct device *dev, const char *prop,
 	if ((size_t)n != count)
 		return -EINVAL;
 	return of_property_read_u64_array(dev->of_node, prop, out, count);
-}
-
-bool aurora_shim_of_machine_is_compatible(const char *compat)
-{
-	return compat && of_machine_is_compatible(compat);
 }
 
 int aurora_shim_of_read_chosen_string(const char *prop, char *out,
@@ -3799,7 +4131,7 @@ int aurora_shim_clpc_get(struct device *dev, struct aurora_clpc_ctx **out)
 	INIT_DELAYED_WORK(&ctx->idle_work, aurora_clpc_idle_fn);
 	atomic_set(&ctx->active, 0);
 	/* Only track PMGR GPU busy directly on chips without a CLPC GPU input. */
-	if (!gpu && IS_ENABLED(CONFIG_APPLE_PMGR_MISC)) {
+	if (!apple_clpc_gpu_has_demand(gpu) && IS_ENABLED(CONFIG_APPLE_PMGR_MISC)) {
 		apple_pmgr_gpu_tracking_start();
 		ctx->pmgr_tracked = true;
 	}
@@ -3917,6 +4249,27 @@ u32 aurora_shim_clpc_power_cap(struct aurora_clpc_ctx *ctx)
 	if (!ctx || !ctx->gpu || atomic_read(&ctx->dying))
 		return 0;
 	return apple_clpc_gpu_power_cap(ctx->gpu);
+}
+
+#define AURORA_CLPC_PROFILE_BALANCED	0U
+#define AURORA_CLPC_PROFILE_LOW_POWER	1U
+#define AURORA_CLPC_PROFILE_PERFORMANCE	2U
+
+u32 aurora_shim_clpc_profile(const struct aurora_clpc_ctx *ctx)
+{
+	enum platform_profile_option prof;
+
+	if (!ctx || !ctx->gpu || atomic_read(&ctx->dying))
+		return AURORA_CLPC_PROFILE_BALANCED;
+	prof = apple_clpc_gpu_profile(ctx->gpu);
+	switch (prof) {
+	case PLATFORM_PROFILE_LOW_POWER:
+		return AURORA_CLPC_PROFILE_LOW_POWER;
+	case PLATFORM_PROFILE_PERFORMANCE:
+		return AURORA_CLPC_PROFILE_PERFORMANCE;
+	default:
+		return AURORA_CLPC_PROFILE_BALANCED;
+	}
 }
 
 static struct device *aurora_macsmc_hwmon_lock(void)
@@ -4280,18 +4633,307 @@ void aurora_shim_cpu_capacity_bounds(u32 *max_non_top_out, u32 *top_out)
 		*top_out = (u32)min_t(unsigned long, top, SCHED_CAPACITY_SCALE);
 }
 
+/*
+ * GEM_USERPTR headroom, as in drm/asahi: an import may not push available
+ * memory (MemAvailable) below 1/8 of RAM, capped at 2 GiB (about 1.9 GiB on a
+ * 16 GiB Mac). Pinned pages cannot be reclaimed, so an import past that point
+ * would drive reclaim into a livelock and the OOM killer onto whatever else
+ * runs, the compositor first; it fails with -ENOMEM instead.
+ */
+#define AURORA_USERPTR_RESERVE_MAX		SZ_2G
+/*
+ * Imports smaller than this skip the reserve, so small buffers keep working
+ * while MemAvailable is under it, which is normal with a browser or game open.
+ */
+#define AURORA_USERPTR_HEADROOM_MIN_BYTES	SZ_16M
+/* Pages pinned per pin_user_pages_fast() call: 64 MiB at 16 KiB pages. */
+#define AURORA_USERPTR_PIN_CHUNK		4096UL
+
+static u64 aurora_userptr_reserve_bytes(u64 total_ram)
+{
+	return min_t(u64, total_ram / 8, AURORA_USERPTR_RESERVE_MAX);
+}
+
+static bool aurora_userptr_headroom_enforced(u64 size)
+{
+	return size >= AURORA_USERPTR_HEADROOM_MIN_BYTES;
+}
+
+/*
+ * Whether an import of @size bytes, @file_bytes of them in file-backed
+ * mappings, is refused before pinning: pinning those can take all of them off
+ * MemAvailable, and @avail cannot spare that and keep @reserve.
+ */
+static bool aurora_userptr_precheck_refused(u64 size, u64 file_bytes,
+					    u64 avail, u64 reserve)
+{
+	if (!aurora_userptr_headroom_enforced(size) ||
+	    file_bytes < AURORA_USERPTR_HEADROOM_MIN_BYTES)
+		return false;
+	return avail < reserve || file_bytes > avail - reserve;
+}
+
+/*
+ * Whether pinning a chunk of @chunk_bytes left available memory below
+ * @reserve by using up memory: pinning evictable file-LRU pages
+ * (@file_pages), or faulting or swapping in at least half the chunk.
+ * Pinning anonymous memory that is already resident takes nothing off
+ * MemAvailable, so it is allowed below the reserve; comparing the drop with
+ * half the chunk keeps unrelated page faults elsewhere from refusing it.
+ */
+static bool aurora_userptr_chunk_exceeded_reserve(u64 avail_before,
+						  u64 avail_after,
+						  u64 chunk_bytes,
+						  unsigned long file_pages,
+						  u64 reserve)
+{
+	if (avail_after >= reserve)
+		return false;
+	if (file_pages)
+		return true;
+	return avail_before > avail_after &&
+	       avail_before - avail_after >= max_t(u64, chunk_bytes / 2, 1);
+}
+
+static u64 aurora_userptr_mem_available(void)
+{
+	/* Already excludes file pages counted as pinned below. */
+	return (u64)si_mem_available() << PAGE_SHIFT;
+}
+
+/*
+ * Bytes of [@addr, @addr + @size) in @mm mapped by regular file-backed VMAs
+ * that are not shmem and not mlocked. A long-term pin keeps their page cache
+ * from being evicted (MAP_SHARED) or copies it into new anonymous pages
+ * (MAP_PRIVATE), either way taking up to this much off MemAvailable.
+ */
+static int aurora_userptr_range_file_bytes(struct mm_struct *mm,
+					   unsigned long addr,
+					   unsigned long size, u64 *out)
+{
+	unsigned long end = addr + size;
+	unsigned long cur = addr;
+	u64 total = 0;
+
+	*out = 0;
+	if (!size || end < addr)
+		return 0;
+	if (mmap_read_lock_killable(mm))
+		return -EINTR;
+	while (cur < end) {
+		struct vm_area_struct *vma = find_vma(mm, cur);
+		unsigned long seg_start, seg_end;
+
+		if (!vma || vma->vm_start >= end)
+			break;
+		seg_start = max(cur, vma->vm_start);
+		seg_end = min(end, vma->vm_end);
+		if (vma->vm_file && !(vma->vm_flags & VM_LOCKED) &&
+		    !shmem_mapping(vma->vm_file->f_mapping))
+			total += seg_end - seg_start;
+		cur = seg_end;
+	}
+	mmap_read_unlock(mm);
+	*out = total;
+	return 0;
+}
+
+/*
+ * Pages of @pages[0..@count) on the evictable file LRU: not anonymous, not
+ * swap-backed (shmem), not unevictable or mlocked. si_mem_available() counts
+ * these as reclaimable until si_mem_account_pinned_file_pages() says they are
+ * pinned.
+ */
+static unsigned long aurora_userptr_count_file_lru(struct page **pages,
+						   unsigned long count)
+{
+	unsigned long i, file_pages = 0;
+
+	for (i = 0; i < count; i++) {
+		struct folio *folio = page_folio(pages[i]);
+
+		if (!folio_test_anon(folio) && !folio_test_swapbacked(folio) &&
+		    !folio_test_unevictable(folio) && !folio_test_mlocked(folio))
+			file_pages++;
+	}
+	return file_pages;
+}
+
+#ifdef CONFIG_MM_SUBPAGE
+struct aurora_user_fragments {
+	unsigned long count;
+	unsigned long max_records;
+	unsigned long granule;
+	unsigned long per_page;
+	struct user_page_fragment records[];
+};
+
+static struct page *aurora_whole_native_page(const struct user_page_fragment *rec,
+					     unsigned long n,
+					     unsigned long granule)
+{
+	unsigned long i;
+
+	if (!IS_ALIGNED(rec->offset, PAGE_SIZE))
+		return NULL;
+	for (i = 0; i < n; i++) {
+		if (rec[i].folio != rec->folio || rec[i].length != granule ||
+		    rec[i].offset != rec->offset + i * granule)
+			return NULL;
+	}
+	return folio_page(rec->folio, rec->offset >> PAGE_SHIFT);
+}
+
+static int aurora_userptr_alloc_fragments(struct mm_struct *mm,
+					  unsigned long nr_pages,
+					  void **frags_out)
+{
+	unsigned long granule = mm_page_size(mm);
+	unsigned long per_page;
+	struct aurora_user_fragments *frags;
+
+	*frags_out = NULL;
+	if (granule >= PAGE_SIZE)
+		return 0;
+
+	per_page = PAGE_SIZE / granule;
+	if (nr_pages > (ULONG_MAX >> PAGE_SHIFT) / per_page)
+		return -ENOMEM;
+
+	frags = kvzalloc(struct_size(frags, records, nr_pages * per_page),
+			 GFP_KERNEL_ACCOUNT);
+	if (!frags)
+		return -ENOMEM;
+
+	frags->max_records = nr_pages * per_page;
+	frags->granule = granule;
+	frags->per_page = per_page;
+	*frags_out = frags;
+	return 0;
+}
+
+static long aurora_pin_user_fragments_chunk(struct mm_struct *mm,
+					    unsigned long start,
+					    unsigned long chunk_pages,
+					    unsigned int gup_flags,
+					    struct page **pages,
+					    void *frags_opaque)
+{
+	struct aurora_user_fragments *frags = frags_opaque;
+	unsigned long start_rec = frags->count;
+	unsigned long length = chunk_pages << PAGE_SHIFT;
+	unsigned long done = 0;
+	unsigned long i;
+
+	while (done < length) {
+		long n;
+
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		if (frags->count >= frags->max_records)
+			return -EFAULT;
+
+		n = pin_user_fragments_remote(mm, start + done, length - done,
+					      gup_flags,
+					      frags->records + frags->count,
+					      frags->max_records - frags->count);
+		if (n <= 0)
+			return n ? n : -EFAULT;
+		for (i = frags->count; i < frags->count + n; i++)
+			done += frags->records[i].length;
+		frags->count += n;
+	}
+
+	if (frags->count - start_rec != chunk_pages * frags->per_page)
+		return -EFAULT;
+
+	for (i = 0; i < chunk_pages; i++) {
+		const struct user_page_fragment *rec =
+			&frags->records[start_rec + i * frags->per_page];
+
+		pages[i] = aurora_whole_native_page(rec, frags->per_page,
+						    frags->granule);
+		if (!pages[i])
+			return -EFAULT;
+	}
+	return (long)chunk_pages;
+}
+
+static void aurora_release_pinned_pages(struct page **pages,
+					unsigned long nr_pages, void *frags,
+					bool dirty, bool dirty_lock)
+{
+	if (frags) {
+		struct aurora_user_fragments *sub = frags;
+
+		if (sub->count)
+			release_user_fragments(sub->records, sub->count, dirty);
+		kvfree(sub);
+	} else if (nr_pages) {
+		if (dirty_lock)
+			unpin_user_pages_dirty_lock(pages, nr_pages, dirty);
+		else
+			unpin_user_pages(pages, nr_pages);
+	}
+}
+#else
+static int aurora_userptr_alloc_fragments(struct mm_struct *mm,
+					  unsigned long nr_pages,
+					  void **frags_out)
+{
+	*frags_out = NULL;
+	return 0;
+}
+
+static long aurora_pin_user_fragments_chunk(struct mm_struct *mm,
+					    unsigned long start,
+					    unsigned long chunk_pages,
+					    unsigned int gup_flags,
+					    struct page **pages,
+					    void *frags_opaque)
+{
+	return -EOPNOTSUPP;
+}
+
+static void aurora_release_pinned_pages(struct page **pages,
+					unsigned long nr_pages, void *frags,
+					bool dirty, bool dirty_lock)
+{
+	if (nr_pages) {
+		if (dirty_lock)
+			unpin_user_pages_dirty_lock(pages, nr_pages, dirty);
+		else
+			unpin_user_pages(pages, nr_pages);
+	}
+}
+#endif
+
+/*
+ * Pins @size bytes at @userptr in the current process, long-term, and maps
+ * them for @dev. All of the range is pinned or none of it. Fails with -ENOMEM
+ * where the import would push available memory below the reserve, -EINTR on a
+ * fatal signal, and -EFAULT where a page cannot be pinned. On success
+ * *@file_pages_out pages are accounted with si_mem_account_pinned_file_pages(),
+ * which aurora_shim_userptr_unpin() reverses.
+ */
 int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 			    bool readonly, struct page ***pages_out,
 			    unsigned long *nr_pages_out,
+			    unsigned long *file_pages_out,
 			    struct sg_table **sgt_out,
-			    struct mm_struct **mm_out)
+			    struct mm_struct **mm_out,
+			    void **frags_out)
 {
 	unsigned long nr_pages = size >> PAGE_SHIFT;
 	unsigned int gup_flags = FOLL_LONGTERM | (readonly ? 0 : FOLL_WRITE);
+	bool enforce = aurora_userptr_headroom_enforced(size);
 	struct mm_struct *mm = current->mm;
+	unsigned long file_pages = 0;
+	unsigned long done = 0;
 	struct page **pages;
 	struct sg_table *sgt;
-	long pinned;
+	void *frags = NULL;
+	u64 reserve = 0;
 	int ret;
 
 	if (!nr_pages || !dev || (size & ~PAGE_MASK) ||
@@ -4300,80 +4942,221 @@ int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 	if (!mm)
 		return -EFAULT;
 
+	if (enforce) {
+		u64 file_bytes;
+
+		reserve = aurora_userptr_reserve_bytes((u64)totalram_pages()
+						       << PAGE_SHIFT);
+		ret = aurora_userptr_range_file_bytes(mm, userptr, size,
+						      &file_bytes);
+		if (ret)
+			return ret;
+		if (aurora_userptr_precheck_refused(size, file_bytes,
+						    aurora_userptr_mem_available(),
+						    reserve))
+			return -ENOMEM;
+	}
+
 	pages = kvmalloc_array(nr_pages, sizeof(*pages), GFP_KERNEL);
 	if (!pages)
 		return -ENOMEM;
 
-	pinned = pin_user_pages_fast((unsigned long)userptr, nr_pages,
-				     gup_flags, pages);
-	if (pinned < 0) {
+	ret = aurora_userptr_alloc_fragments(mm, nr_pages, &frags);
+	if (ret) {
 		kvfree(pages);
-		return (int)pinned;
+		return ret;
 	}
-	if ((unsigned long)pinned != nr_pages) {
-		if (pinned > 0)
-			unpin_user_pages(pages, pinned);
-		kvfree(pages);
-		return -EFAULT;
+
+	while (done < nr_pages) {
+		unsigned long chunk = min(nr_pages - done,
+					  AURORA_USERPTR_PIN_CHUNK);
+		u64 avail_before = 0;
+		unsigned long file;
+		long pinned;
+
+		if (fatal_signal_pending(current)) {
+			ret = -EINTR;
+			goto unpin;
+		}
+		if (enforce)
+			avail_before = aurora_userptr_mem_available();
+		if (frags)
+			pinned = aurora_pin_user_fragments_chunk(mm,
+								 userptr + (done << PAGE_SHIFT),
+								 chunk,
+								 gup_flags,
+								 pages + done,
+								 frags);
+		else
+			pinned = pin_user_pages_fast(userptr + (done << PAGE_SHIFT),
+						     chunk, gup_flags,
+						     pages + done);
+		if (pinned <= 0) {
+			ret = pinned ? (int)pinned : -EFAULT;
+			goto unpin;
+		}
+		pinned = min_t(unsigned long, pinned, chunk);
+		file = aurora_userptr_count_file_lru(pages + done, pinned);
+		done += pinned;
+		if (file) {
+			si_mem_account_pinned_file_pages(file);
+			file_pages += file;
+		}
+		if (enforce &&
+		    aurora_userptr_chunk_exceeded_reserve(avail_before,
+							  aurora_userptr_mem_available(),
+							  (u64)pinned << PAGE_SHIFT,
+							  file, reserve)) {
+			ret = -ENOMEM;
+			goto unpin;
+		}
 	}
 
 	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
 	if (!sgt) {
-		unpin_user_pages(pages, nr_pages);
-		kvfree(pages);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto unpin;
 	}
 
 	ret = sg_alloc_table_from_pages(sgt, pages, nr_pages, 0, size,
 					GFP_KERNEL);
-	if (ret) {
-		kfree(sgt);
-		unpin_user_pages(pages, nr_pages);
-		kvfree(pages);
-		return ret;
-	}
+	if (ret)
+		goto free_sgt;
 
 	ret = dma_map_sgtable(dev, sgt,
-			      readonly ? DMA_TO_DEVICE : DMA_BIDIRECTIONAL, 0);
-	if (ret) {
-		sg_free_table(sgt);
-		kfree(sgt);
-		unpin_user_pages(pages, nr_pages);
-		kvfree(pages);
-		return ret;
-	}
+			      readonly ? DMA_TO_DEVICE : DMA_BIDIRECTIONAL,
+			      DMA_ATTR_SKIP_CPU_SYNC);
+	if (ret)
+		goto free_table;
 
 	mmgrab(mm);
 	atomic64_add(nr_pages, &mm->pinned_vm);
 
 	*pages_out = pages;
 	*nr_pages_out = nr_pages;
+	*file_pages_out = file_pages;
 	*sgt_out = sgt;
 	*mm_out = mm;
+	*frags_out = frags;
 	return 0;
+
+free_table:
+	sg_free_table(sgt);
+free_sgt:
+	kfree(sgt);
+unpin:
+	aurora_release_pinned_pages(pages, done, frags, false, false);
+	if (file_pages)
+		si_mem_account_pinned_file_pages(-(long)file_pages);
+	kvfree(pages);
+	return ret;
 }
 
 void aurora_shim_userptr_unpin(struct device *dev, struct page **pages,
-			       unsigned long nr_pages, struct sg_table *sgt,
-			       bool readonly, struct mm_struct *mm)
+			       unsigned long nr_pages,
+			       unsigned long file_pages, struct sg_table *sgt,
+			       bool readonly, struct mm_struct *mm,
+			       void *frags)
 {
 	if (sgt) {
 		if (dev)
 			dma_unmap_sgtable(dev, sgt,
 					  readonly ? DMA_TO_DEVICE
 						   : DMA_BIDIRECTIONAL,
-					  0);
+					  DMA_ATTR_SKIP_CPU_SYNC);
 		sg_free_table(sgt);
 		kfree(sgt);
 	}
 	if (pages) {
-		unpin_user_pages_dirty_lock(pages, nr_pages, !readonly);
+		aurora_release_pinned_pages(pages, nr_pages, frags, !readonly,
+					    true);
 		kvfree(pages);
 	}
+	if (file_pages)
+		si_mem_account_pinned_file_pages(-(long)file_pages);
 	if (mm) {
 		atomic64_sub(nr_pages, &mm->pinned_vm);
 		mmdrop(mm);
 	}
+}
+
+/* Returns 0, or the number of the first userptr headroom case that fails. */
+int aurora_shim_userptr_headroom_selftest(void)
+{
+	static const struct {
+		u64 before, after, chunk;
+		unsigned long file;
+		bool exceeded;
+	} chunks[] = {
+		/* Above the reserve: always allowed. */
+		{ 4ULL * SZ_1G, 3ULL * SZ_1G, SZ_64M, 1024, false },
+		{ 3ULL * SZ_1G, SZ_2G, SZ_64M, 1024, false },
+		/* Resident anonymous memory below it, small drops: allowed. */
+		{ SZ_1G, SZ_1G, SZ_64M, 0, false },
+		{ SZ_1G, 1100ULL * SZ_1M, SZ_64M, 0, false },
+		{ 1900ULL * SZ_1M, 1899ULL * SZ_1M, SZ_64M, 0, false },
+		{ 1900ULL * SZ_1M, 1900ULL * SZ_1M - SZ_32M + 1, SZ_64M, 0,
+		  false },
+		/* Faulting or swapping in half the chunk or more: refused. */
+		{ 1900ULL * SZ_1M, 1900ULL * SZ_1M - SZ_32M, SZ_64M, 0, true },
+		{ 2100ULL * SZ_1M, 2000ULL * SZ_1M, SZ_64M, 0, true },
+		{ SZ_1G, 960ULL * SZ_1M, SZ_64M, 0, true },
+		/* Pinning file-LRU pages below it: always refused. */
+		{ SZ_1G, SZ_1G, SZ_64M, 64, true },
+	};
+	static const struct {
+		u64 size, file, avail;
+		bool refused;
+	} prechecks[] = {
+		/* Under 16 MiB, or under 16 MiB of file pages: no check. */
+		{ SZ_16M - PAGE_SIZE, SZ_16M - PAGE_SIZE, 0, false },
+		{ SZ_1G, SZ_16M - PAGE_SIZE, 0, false },
+		{ SZ_1G, 0, SZ_1G, false },
+		/* File pages must fit above the reserve. */
+		{ SZ_16M, SZ_16M, SZ_2G + SZ_16M, false },
+		{ SZ_16M, SZ_16M, SZ_2G + SZ_16M - 1, true },
+		{ 10ULL * SZ_1G, 10ULL * SZ_1G, 12ULL * SZ_1G, false },
+		{ 10ULL * SZ_1G, 10ULL * SZ_1G, 11ULL * SZ_1G, true },
+		{ SZ_1G, SZ_16M, SZ_1G, true },
+	};
+	u64 reserve = aurora_userptr_reserve_bytes(16ULL * SZ_1G);
+	unsigned int i, n = 1;
+
+	if (aurora_userptr_reserve_bytes(SZ_512M) != SZ_64M)
+		return n;
+	n++;
+	if (aurora_userptr_reserve_bytes(SZ_1G) != SZ_128M)
+		return n;
+	n++;
+	if (reserve != SZ_2G)
+		return n;
+	n++;
+	if (aurora_userptr_reserve_bytes(128ULL * SZ_1G) != SZ_2G)
+		return n;
+	n++;
+	if (aurora_userptr_headroom_enforced(SZ_16M - 1) ||
+	    !aurora_userptr_headroom_enforced(SZ_16M))
+		return n;
+	for (i = 0; i < ARRAY_SIZE(chunks); i++) {
+		n++;
+		if (aurora_userptr_chunk_exceeded_reserve(chunks[i].before,
+							  chunks[i].after,
+							  chunks[i].chunk,
+							  chunks[i].file,
+							  reserve) !=
+		    chunks[i].exceeded)
+			return n;
+	}
+	for (i = 0; i < ARRAY_SIZE(prechecks); i++) {
+		n++;
+		if (aurora_userptr_precheck_refused(prechecks[i].size,
+						    prechecks[i].file,
+						    prechecks[i].avail,
+						    reserve) !=
+		    prechecks[i].refused)
+			return n;
+	}
+	return 0;
 }
 
 struct aurora_sg_cursor {
@@ -4462,6 +5245,250 @@ int aurora_shim_sg_cursor_selftest(void)
 	return ret;
 }
 
+/*
+ * Lazy O(log n) cumulative segment-end index for repeated nonzero seeks into a
+ * multi-segment sg_table (linux#5438). Mirrored by shim.rs SgSeekCache.
+ */
+struct aurora_sg_seek_cache {
+	struct sg_table *sgt;
+	struct scatterlist **sgs;
+	u64 *ends;
+	unsigned int nents;
+	unsigned int indexed;
+	u64 prefix_bytes;
+	u64 total_bytes;
+	u8 nonzero_seeks;
+	u64 backing_gen;
+};
+
+void aurora_shim_sg_seek_cache_free(struct aurora_sg_seek_cache *cache)
+{
+	if (!cache)
+		return;
+	kvfree(cache->sgs);
+	kvfree(cache->ends);
+	memset(cache, 0, sizeof(*cache));
+}
+
+static void aurora_sg_seek_build(struct aurora_sg_seek_cache *cache,
+				 struct sg_table *sgt)
+{
+	struct scatterlist **sgs;
+	u64 *ends;
+	struct scatterlist *sg;
+	unsigned int i, indexed = 0;
+	u64 seen = 0, prefix = 0;
+	bool valid_prefix = true;
+
+	if (!sgt || sgt->nents <= 1)
+		return;
+
+	sgs = kvcalloc(sgt->nents, sizeof(*sgs), GFP_KERNEL_ACCOUNT);
+	if (!sgs)
+		return;
+	ends = kvcalloc(sgt->nents, sizeof(*ends), GFP_KERNEL_ACCOUNT);
+	if (!ends) {
+		kvfree(sgs);
+		return;
+	}
+
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		u64 len = sg_dma_len(sg);
+
+		if (valid_prefix &&
+		    (len == 0 || !IS_ALIGNED(len, PAGE_SIZE) ||
+		     len > U64_MAX - seen)) {
+			valid_prefix = false;
+		}
+		if (len > U64_MAX - seen) {
+			seen = U64_MAX;
+		} else {
+			seen += len;
+		}
+		if (valid_prefix) {
+			sgs[indexed] = sg;
+			ends[indexed] = seen;
+			indexed++;
+			prefix = seen;
+		}
+	}
+
+	cache->sgt = sgt;
+	cache->sgs = sgs;
+	cache->ends = ends;
+	cache->nents = sgt->nents;
+	cache->indexed = indexed;
+	cache->prefix_bytes = prefix;
+	cache->total_bytes = seen;
+}
+
+int aurora_shim_sg_cursor_init_indexed(struct aurora_sg_cursor *c,
+				       struct aurora_sg_seek_cache *cache,
+				       struct sg_table *sgt, u64 backing_gen,
+				       size_t start, size_t count)
+{
+	u64 skip, need;
+	unsigned int lo, hi;
+
+	if (!sgt || !count)
+		return -EINVAL;
+
+	/* Fast paths: zero-offset, single-segment, or no cache stay allocation-free. */
+	if (!cache || start == 0 || sgt->nents <= 1)
+		return aurora_shim_sg_cursor_init(c, sgt, start, count);
+
+	/*
+	 * A released shmem table is kfree()d and a later rebuild may reuse its
+	 * address and entry count, so the table pointer alone cannot tell a
+	 * stale index apart: the owner bumps @backing_gen before each release.
+	 */
+	if (cache->sgt != sgt || cache->nents != sgt->nents ||
+	    cache->backing_gen != backing_gen) {
+		aurora_shim_sg_seek_cache_free(cache);
+		cache->sgt = sgt;
+		cache->nents = sgt->nents;
+		cache->backing_gen = backing_gen;
+	}
+
+	/* Keep the first nonzero seek linear without index allocation. */
+	if (!cache->ends) {
+		if (!cache->nonzero_seeks) {
+			cache->nonzero_seeks = 1;
+			return aurora_shim_sg_cursor_init(c, sgt, start, count);
+		}
+		aurora_sg_seek_build(cache, sgt);
+		if (!cache->ends)
+			return aurora_shim_sg_cursor_init(c, sgt, start, count);
+	}
+
+	if (start > (size_t)(U64_MAX >> PAGE_SHIFT) ||
+	    count > (size_t)(U64_MAX >> PAGE_SHIFT) - start)
+		return -EINVAL;
+	skip = (u64)start * PAGE_SIZE;
+	need = ((u64)start + count) * PAGE_SIZE;
+
+	if (need > cache->total_bytes)
+		return -EINVAL;
+
+	if (cache->indexed > 0 && skip < cache->prefix_bytes) {
+		lo = 0;
+		hi = cache->indexed;
+		while (lo < hi) {
+			unsigned int mid = lo + (hi - lo) / 2;
+
+			if (cache->ends[mid] <= skip)
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+		c->sg = cache->sgs[lo];
+		c->left = cache->nents - lo;
+		c->off = skip - (lo ? cache->ends[lo - 1] : 0);
+		return 0;
+	}
+
+	/* Past the valid prefix: fall back to linear scan for identical error semantics. */
+	return aurora_shim_sg_cursor_init(c, sgt, start, count);
+}
+
+int aurora_shim_sg_seek_index_selftest(void)
+{
+	struct sg_table sgt;
+	struct aurora_sg_seek_cache cache = {};
+	struct aurora_sg_cursor c_idx, c_lin;
+	struct scatterlist *sg;
+	const unsigned int segs = 32;
+	unsigned int i, total_pages = 0;
+	u64 addr_idx, addr_lin;
+	int ret = 0;
+
+	if (sg_alloc_table(&sgt, segs, GFP_KERNEL))
+		return -ENOMEM;
+
+	for_each_sg(sgt.sgl, sg, segs, i) {
+		unsigned int np = (i % 4) + 1;
+
+		sg_dma_address(sg) = (u64)(i + 1) * SZ_1G;
+		sg_dma_len(sg) = np * PAGE_SIZE;
+		total_pages += np;
+	}
+	sgt.nents = segs;
+
+	/* Zero-offset seek must NOT allocate index. */
+	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 0, 0, 1) || cache.ends) {
+		ret = 1;
+		goto out;
+	}
+	/* First nonzero seek must stay linear (no index yet). */
+	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 0, 1, 1) || cache.ends) {
+		ret = 2;
+		goto out;
+	}
+	/* Second nonzero seek lazily builds the index covering all 32 segments. */
+	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 0, 2, 1) ||
+	    !cache.ends || cache.indexed != segs) {
+		ret = 3;
+		goto out;
+	}
+	/* Verify exact equivalence with linear cursor across every single page offset. */
+	for (i = 0; i < total_pages; i++) {
+		if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 0, i, 1) ||
+		    aurora_shim_sg_cursor_init(&c_lin, &sgt, i, 1)) {
+			ret = 10 + (int)i;
+			goto out;
+		}
+		aurora_shim_sg_cursor_fill(&c_idx, &addr_idx, 1);
+		aurora_shim_sg_cursor_fill(&c_lin, &addr_lin, 1);
+		if (addr_idx != addr_lin) {
+			ret = 1000 + (int)i;
+			goto out;
+		}
+	}
+	/* Out-of-range request must return -EINVAL. */
+	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 0,
+					       total_pages, 1) != -EINVAL) {
+		ret = 4;
+		goto out;
+	}
+
+	/*
+	 * Release and rebuild the table at the same address with the same
+	 * number of entries but different segment lengths, as a shmem BO's
+	 * idle release and restore can. The index built over the old table
+	 * must not be used once the backing generation moves on.
+	 */
+	sg_free_table(&sgt);
+	if (sg_alloc_table(&sgt, segs, GFP_KERNEL)) {
+		aurora_shim_sg_seek_cache_free(&cache);
+		return -ENOMEM;
+	}
+	for_each_sg(sgt.sgl, sg, segs, i) {
+		unsigned int np = 4 - (i % 4);
+
+		sg_dma_address(sg) = (u64)(i + 101) * SZ_1G;
+		sg_dma_len(sg) = np * PAGE_SIZE;
+	}
+	sgt.nents = segs;
+	for (i = 1; i < total_pages; i++) {
+		if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 1, i, 1) ||
+		    aurora_shim_sg_cursor_init(&c_lin, &sgt, i, 1)) {
+			ret = 5000 + (int)i;
+			goto out;
+		}
+		aurora_shim_sg_cursor_fill(&c_idx, &addr_idx, 1);
+		aurora_shim_sg_cursor_fill(&c_lin, &addr_lin, 1);
+		if (addr_idx != addr_lin) {
+			ret = 6000 + (int)i;
+			goto out;
+		}
+	}
+
+out:
+	aurora_shim_sg_seek_cache_free(&cache);
+	sg_free_table(&sgt);
+	return ret;
+}
+
 void aurora_shim_warn_render_target(struct device *dev, int err, u32 width,
 				    u32 height, u32 layers, u32 samples,
 				    u32 utile_w, u32 utile_h, u64 tilemap,
@@ -4507,14 +5534,6 @@ void *aurora_shim_memcg_active(void)
 
 /* Stage A deep-sleep-assisted controlled warm restart (J773g and J700). */
 
-#define AURORA_PS_AUTO_ENABLE	BIT(28)
-#define AURORA_PS_AUTO		GENMASK(27, 24)
-#define AURORA_PS_MIN		GENMASK(19, 16)
-#define AURORA_PS_BUSY		BIT(11)
-#define AURORA_PS_FLAGS		GENMASK(9, 8)
-#define AURORA_PS_ACTUAL	GENMASK(7, 4)
-#define AURORA_PS_TARGET	GENMASK(3, 0)
-#define AURORA_PS_ACTIVE	0xf
 #define AURORA_PS_POLL_US	100
 #define AURORA_PS_BUSY_SETTLE_US 1000
 #define AURORA_PS_TIMEOUT_US	50000
@@ -4888,6 +5907,12 @@ void aurora_shim_writeq(u64 val, void __iomem *ptr)
 	writeq(val, ptr);
 }
 
+static bool aurora_sleep_is_pmgr_pwrstate(const struct device_node *np)
+{
+	return of_device_is_compatible(np, "apple,pmgr-pwrstate") ||
+	       of_device_is_compatible(np, "apple,t8103-pmgr-pwrstate");
+}
+
 static bool aurora_sleep_topology_supported(bool classic, bool dual, int domains, int mailboxes)
 {
 	if (classic && dual)
@@ -4912,7 +5937,7 @@ static bool aurora_sleep_g16_resources(struct device_node *gpu, struct device_no
 	 */
 	if (!tvm)
 		return !of_property_present(ps, "power-domains");
-	if (of_device_is_compatible(tvm, "apple,t8103-pmgr-pwrstate"))
+	if (aurora_sleep_is_pmgr_pwrstate(tvm))
 		return true;
 	return of_device_is_available(tvm) &&
 	       (of_device_is_compatible(tvm, "apple,t8132-gfx-tvm") ||
@@ -4971,7 +5996,7 @@ bool aurora_shim_stage_a_supported(struct device *dev, u32 flags,
 	if (aurora_sleep_resolve_domains(gpu, &ps, &req))
 		return false;
 	if (!ps || !of_device_is_available(ps) ||
-	    !of_device_is_compatible(ps, "apple,t8103-pmgr-pwrstate") ||
+	    !aurora_sleep_is_pmgr_pwrstate(ps) ||
 	    of_property_read_u32(ps, "reg", &offset) || !IS_ALIGNED(offset, sizeof(u32)) ||
 	    !ps->parent || of_address_to_resource(ps->parent, 0, &res) ||
 	    (u64)offset + sizeof(u32) > resource_size(&res) ||
@@ -5102,10 +6127,34 @@ static void aurora_sleep_readback_guard_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, aurora_sleep_ps_lowered(0x0f002100, false));
 }
 
+static void aurora_pm_probe_live_test(struct kunit *test)
+{
+	/* Active domain (target=0xf, actual=0xf) and auto-idled domain (target=0xf, auto=1). */
+	KUNIT_EXPECT_TRUE(test, aurora_pm_ps_live(0x000000ff));
+	KUNIT_EXPECT_FALSE(test, aurora_pm_ps_unexpected_off(0x000000ff));
+	KUNIT_EXPECT_TRUE(test, aurora_pm_ps_live(AURORA_PS_AUTO_ENABLE | 0x0004004f));
+	KUNIT_EXPECT_FALSE(test, aurora_pm_ps_unexpected_off(AURORA_PS_AUTO_ENABLE | 0x0004004f));
+
+	/* Cleanly lowered domain (all four state fields zero) may be raised by probe. */
+	KUNIT_EXPECT_FALSE(test, aurora_pm_ps_live(0));
+	KUNIT_EXPECT_FALSE(test, aurora_pm_ps_unexpected_off(0));
+	KUNIT_EXPECT_FALSE(test, aurora_pm_ps_live(0x00040000));
+	KUNIT_EXPECT_FALSE(test, aurora_pm_ps_unexpected_off(0x00040000));
+
+	/* Unexpected non-live states (busy, target!=0xf with auto, or actual!=0xf without auto). */
+	KUNIT_EXPECT_FALSE(test, aurora_pm_ps_live(AURORA_PS_BUSY | 0xff));
+	KUNIT_EXPECT_TRUE(test, aurora_pm_ps_unexpected_off(AURORA_PS_BUSY | 0xff));
+	KUNIT_EXPECT_FALSE(test, aurora_pm_ps_live(0x0000004f));
+	KUNIT_EXPECT_TRUE(test, aurora_pm_ps_unexpected_off(0x0000004f));
+	KUNIT_EXPECT_FALSE(test, aurora_pm_ps_live(AURORA_PS_AUTO_ENABLE | 0x44));
+	KUNIT_EXPECT_TRUE(test, aurora_pm_ps_unexpected_off(AURORA_PS_AUTO_ENABLE | 0x44));
+}
+
 static struct kunit_case aurora_sleep_cases[] = {
 	KUNIT_CASE(aurora_sleep_topology_test),
 	KUNIT_CASE(aurora_sleep_commit_error_test),
 	KUNIT_CASE(aurora_sleep_readback_guard_test),
+	KUNIT_CASE(aurora_pm_probe_live_test),
 	{}
 };
 
@@ -5158,6 +6207,14 @@ static int aurora_sleep_commit_stop(void *data)
 	unsigned int i;
 
 	c->ran = true;
+	/* The GPU is already idle-off. Leave the power domain to platform sleep. */
+	if (c->flags & AURORA_SLEEP_F_IDLE_OFF) {
+		c->idle_ret[0] = apple_rtkit_sleep_idle_polled(c->peer[0].rtk, c->cpu[0],
+							       &c->idle_us[0]);
+		if (!c->idle_ret[0])
+			aurora_sleep_stop_peer(c, 0);
+		return aurora_sleep_commit_error(c);
+	}
 	if (raise) {
 		val = readl(c->ps);
 		c->saved = val;
@@ -5425,6 +6482,8 @@ bool aurora_shim_sleep_commit_finish(void *ptr, u32 *saved, bool *ok_out)
 		return false;
 #if IS_REACHABLE(CONFIG_APPLE_SOC_SLEEP)
 	stopped = apple_sleep_coproc_stopped(c->dev) || c->ran;
+	if (c->ran && (c->flags & AURORA_SLEEP_F_IDLE_OFF))
+		c->lower_ret = apple_sleep_coproc_wake_error(c->dev);
 	apple_sleep_coproc_unregister(c->dev);
 	if (c->ran) {
 		*saved = c->saved;
@@ -5480,24 +6539,24 @@ static void aurora_stage_a_sysfs_remove(struct device *dev, void *data)
 
 void aurora_shim_stage_a_sysfs_unregister(struct device *dev)
 {
-	/* Both optional files borrow firmware-owned state. Drain readers before shutdown. */
+	/* Optional sysfs files borrow firmware-owned state. Drain readers before shutdown. */
 	while (!devres_release(dev, aurora_stage_a_sysfs_remove, NULL, NULL))
 		;
 }
 
-unsigned int aurora_shim_classic_vertex_clustering(void);
+int aurora_shim_classic_vertex_clustering(void);
 
-static unsigned int classic_vertex_clustering = 1;
+static int classic_vertex_clustering = -1;
 
 static int classic_vertex_clustering_set(const char *val,
 					 const struct kernel_param *kp)
 {
-	unsigned int v;
-	int ret = kstrtouint(val, 0, &v);
+	int v;
+	int ret = kstrtoint(val, 0, &v);
 
 	if (ret)
 		return ret;
-	if (v > 3)
+	if (v < -1 || v > 3)
 		return -EINVAL;
 	WRITE_ONCE(classic_vertex_clustering, v);
 	return 0;
@@ -5505,27 +6564,27 @@ static int classic_vertex_clustering_set(const char *val,
 
 static const struct kernel_param_ops classic_vertex_clustering_ops = {
 	.set = classic_vertex_clustering_set,
-	.get = param_get_uint,
+	.get = param_get_int,
 };
 
 module_param_cb(classic_vertex_clustering, &classic_vertex_clustering_ops,
 		&classic_vertex_clustering, 0644);
 MODULE_PARM_DESC(classic_vertex_clustering,
-		 "Classic G15S/G15C multi-cluster vertex tiling (0=off, 1=32x32 1x [default], 2=all 1x utiles [experimental], 3=all single-layer [experimental])");
+		 "Classic G15S/G15C multi-cluster vertex tiling (-1=per-GPU default, 0=off, 1=32x32 1x, 2=all 1x utiles [experimental], 3=all single-layer [experimental])");
 
-unsigned int aurora_shim_classic_vertex_clustering(void)
+int aurora_shim_classic_vertex_clustering(void)
 {
 	return READ_ONCE(classic_vertex_clustering);
 }
 
-static int aurora_sysfs_register(struct device *dev, void *ctx,
-				       aurora_stage_a_show_fn show,
-				       aurora_stage_a_store_fn store)
+static int aurora_sysfs_register(struct device *dev, const char *name,
+				 void *ctx, aurora_stage_a_show_fn show,
+				 aurora_stage_a_store_fn store)
 {
 	struct aurora_stage_a_sysfs *s;
 	int ret;
 
-	if (!dev || !ctx || !show)
+	if (!dev || !name || !ctx || !show)
 		return -EINVAL;
 	s = devres_alloc(aurora_stage_a_sysfs_remove, sizeof(*s), GFP_KERNEL);
 	if (!s)
@@ -5534,7 +6593,7 @@ static int aurora_sysfs_register(struct device *dev, void *ctx,
 	s->show = show;
 	s->store = store;
 	sysfs_attr_init(&s->attr.attr);
-	s->attr.attr.name = store ? "stage_a_restart" : "gpu_memory";
+	s->attr.attr.name = name;
 	s->attr.attr.mode = store ? 0600 : 0444;
 	s->attr.show = aurora_stage_a_attr_show;
 	s->attr.store = store ? aurora_stage_a_attr_store : NULL;
@@ -5551,13 +6610,20 @@ int aurora_shim_stage_a_sysfs_register(struct device *dev, void *ctx,
 				       aurora_stage_a_show_fn show,
 				       aurora_stage_a_store_fn store)
 {
-	return store ? aurora_sysfs_register(dev, ctx, show, store) : -EINVAL;
+	return store ? aurora_sysfs_register(dev, "stage_a_restart", ctx, show,
+					     store) : -EINVAL;
 }
 
 int aurora_shim_memory_sysfs_register(struct device *dev, void *ctx,
 				      aurora_stage_a_show_fn show)
 {
-	return aurora_sysfs_register(dev, ctx, show, NULL);
+	return aurora_sysfs_register(dev, "gpu_memory", ctx, show, NULL);
+}
+
+int aurora_shim_stats_sysfs_register(struct device *dev, void *ctx,
+				     aurora_stage_a_show_fn show)
+{
+	return aurora_sysfs_register(dev, "agx_stats", ctx, show, NULL);
 }
 
 bool aurora_shim_dma_resv_trylock(struct dma_resv *resv)
