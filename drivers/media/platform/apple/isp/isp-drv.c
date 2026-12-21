@@ -1794,12 +1794,13 @@ static const struct apple_isp_hw apple_isp_hw_t8142 = {
 	.capture_meta_size = ISP_CAPTURE_META_SIZE_T8140,
 	.resident_fw = true,
 	/*
-	 * As on T6040: the firmware starts at probe to detect the camera and
-	 * stops again, each stream starts it from its own memory, and it stays
-	 * up for 5 s after a stream. The coprocessor is quiesced before its
-	 * domains go off.
+	 * As on T8140: defer the first firmware boot until a client opens the
+	 * camera, restart each stream from its own memory, and keep it up for
+	 * 5 s after a stream. The coprocessor is quiesced before its domains
+	 * go off.
 	 */
 	.fw_restart = true,
+	.deferred_start = true,
 	.fw_idle_ms = 5000,
 	/* The J813 IMX958 runs the xx24 setfile 2224_01, as T6040 does. */
 	.setfile_stride_fixup = true,
