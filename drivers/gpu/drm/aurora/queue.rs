@@ -10915,11 +10915,12 @@ impl Queue {
             }
         }
 
-        g.ring_renders = renders;
-        g.ring_computes = computes;
-        g.advance_cons(tmp_cons);
-
         if let Err(e) = exec_res {
+            if any_submitted {
+                g.ring_renders = renders;
+                g.ring_computes = computes;
+                g.advance_cons(tmp_cons);
+            }
             g.cmds_scratch = cmds;
             g.cmd_scratch = Some(cmd_scratch);
             drop(g);
@@ -10938,11 +10939,20 @@ impl Queue {
                 kick_no_query_access,
                 out,
             );
+            if defer_res.is_ok() || any_submitted {
+                g.ring_renders = renders;
+                g.ring_computes = computes;
+                g.advance_cons(tmp_cons);
+            }
             g.cmds_scratch = cmds;
             g.cmd_scratch = Some(cmd_scratch);
             drop(g);
             return self.kept_outputs(defer_res, any_submitted, outputs, out);
         }
+
+        g.ring_renders = renders;
+        g.ring_computes = computes;
+        g.advance_cons(tmp_cons);
 
         let (mut active, n) = Self::tier3_collect_out_fences(&g, last_fence, &ext_fences);
         g.cmds_scratch = cmds;
