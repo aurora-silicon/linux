@@ -373,6 +373,8 @@ jobs:
         env:
           SMOKE_SHARDS: ${{ strategy.job-total }}
           SMOKE_SHARD_INDEX: ${{ matrix.shard }}
+          # tcrypt alone needs 250-300 seconds on the Namespace machines.
+          MOD_TIMEOUT: 600
           REVISION: ${{ needs.plan.outputs.sha }}
         run: |
           test "$(cat dist/source.commit)" = "$REVISION"
