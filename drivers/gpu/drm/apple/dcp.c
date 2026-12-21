@@ -4756,6 +4756,7 @@ static int dcp_external_disconnect(struct apple_dcp *dcp, bool physical)
 		scoped_guard(mutex, &dcp->hpd_mutex) {
 			WRITE_ONCE(dcp->typec_cable_connected, false);
 			dcp->typec_generation++;
+			dcp->missing_edid_retries = 0;
 			dcp_firmware_metadata_connection(dcp, dcp->typec_generation, false);
 			dcp_announce_end(&dcp->announce);
 		}
@@ -5139,7 +5140,6 @@ static void dcp_typec_attach_locked(struct apple_dcp *dcp)
 	dcp_firmware_metadata_connection(dcp, dcp->typec_generation, true);
 	dcp->typec_reconnect_recovery = false;
 	dcp->placeholder_retried = false;
-	dcp->missing_edid_retries = 0;
 	cancel_delayed_work(&dcp->typec_reconnect_wq);
 	/* A newly attached display gets its own retries. */
 	if (dcp->external_native) {
@@ -5673,11 +5673,11 @@ static int __dcp_dptx_connect_oob(struct apple_dcp *dcp, u32 port, const u64 *dr
 			WRITE_ONCE(dcp->typec_cable_connected, true);
 			if (new_cable) {
 				dcp->typec_generation++;
+				dcp->missing_edid_retries = 0;
 				dcp_firmware_metadata_connection(dcp, dcp->typec_generation, true);
 				dcp_announce_end(&dcp->announce);
 			}
 			dcp->placeholder_retried = false;
-			dcp->missing_edid_retries = 0;
 		}
 		return dcp_external_link_locked(dcp);
 	}
@@ -5820,6 +5820,8 @@ static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplug
 		scoped_guard(mutex, &dcp->hpd_mutex) {
 			WRITE_ONCE(dcp->typec_cable_connected, false);
 			dcp->typec_generation++;
+			if (unplugged)
+				dcp->missing_edid_retries = 0;
 			dcp_firmware_metadata_connection(dcp, dcp->typec_generation, false);
 			/* Presents begun before this are the going display's. */
 			WRITE_ONCE(dcp->typec_unplugs, dcp->typec_unplugs + 1);
@@ -9268,8 +9270,10 @@ VISIBLE_IF_KUNIT void dcp_disable_typec_work(struct apple_dcp *dcp, bool release
 {
 	scoped_guard(mutex, &dcp->hpd_mutex) {
 		dcp->typec_work_enabled = false;
-		if (release_cable)
+		if (release_cable) {
 			WRITE_ONCE(dcp->typec_cable_connected, false);
+			dcp->missing_edid_retries = 0;
+		}
 		dcp->typec_generation++;
 		/*
 		 * Sink-metadata processors (desktop 26.x / T6050 27.x) only

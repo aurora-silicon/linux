@@ -1329,7 +1329,7 @@ struct apple_dcp {
 	unsigned int tunnel_power_cycles;
 	/* One HPD pulse after a placeholder EDID, per Type-C connection. */
 	bool placeholder_retried;
-	/* Bounded HPD pulses after copy_edid exhausts -ENODATA retries. */
+	/* Bounded HPD pulses after copy_edid exhausts -ENODATA retries, per physical connection. */
 	u8 missing_edid_retries;
 	u64 typec_generation;	/* hpd_mutex: identifies the current connection */
 	/* hpd_mutex: Type-C display sessions released; see dcp_poweroff() */

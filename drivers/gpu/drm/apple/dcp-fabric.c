@@ -5389,7 +5389,6 @@ static int dcp_follow_attach(void *data, unsigned int index, bool restore)
 		dcp->typec_follow_start = true;
 		dcp->typec_follow_gen = dcp->typec_generation;
 		dcp->placeholder_retried = false;
-		dcp->missing_edid_retries = 0;
 		reinit_completion(&dcp->typec_iomfb_hpd_ready);
 		WRITE_ONCE(dcp->typec_crtc_off, true);
 	}
