@@ -2999,7 +2999,12 @@ brcmf_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
 		goto done;
 	}
 	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_FWSUP)) {
-		if (params->crypto.psk) {
+		u32 akm = params->crypto.n_akm_suites ?
+			  params->crypto.akm_suites[0] : 0;
+		bool is_sae_akm = akm == WLAN_AKM_SUITE_SAE ||
+				  akm == WLAN_AKM_SUITE_FT_OVER_SAE;
+
+		if (params->crypto.psk && !is_sae_akm) {
 			if ((profile->use_fwsup != BRCMF_PROFILE_FWSUP_SAE) &&
 			    (profile->use_fwsup != BRCMF_PROFILE_FWSUP_PSK)) {
 				if (WARN_ON(profile->use_fwsup !=
