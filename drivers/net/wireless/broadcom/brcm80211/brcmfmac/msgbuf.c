@@ -2509,6 +2509,11 @@ static void brcmf_msgbuf_detach_stops_queued_txflow_before_free_test(struct kuni
 						    msecs_to_jiffies(1000)),
 			0UL);
 
+	/*
+	 * There are no flowrings here, so neither worker may touch them if it
+	 * runs before brcmf_proto_msgbuf_detach() sets this itself.
+	 */
+	WRITE_ONCE(msgbuf->tx_suspended, true);
 	queue_work(msgbuf->txflow_wq, &msgbuf->txflow_work);
 	schedule_work(&msgbuf->flowring_work);
 
