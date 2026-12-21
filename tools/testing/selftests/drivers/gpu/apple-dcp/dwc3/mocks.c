@@ -262,6 +262,12 @@ static int atcphy_dp_aux_on_t8122(struct apple_atcphy *p)
 	return 0;
 }
 
+static int j700_aux_enable(struct apple_atcphy *p)
+{
+	(void)p;
+	return 0;
+}
+
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(p, v) ((p) = (v))
 static void _atcphy_dwc3_reset_assert(struct apple_atcphy *p);
