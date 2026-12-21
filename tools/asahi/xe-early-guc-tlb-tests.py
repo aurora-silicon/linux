@@ -142,7 +142,7 @@ def main():
         "uc_fw_copy": extract_func(xe / "xe_uc_fw.c", "static int uc_fw_copy("),
         "uc_fw_init": extract_func(xe / "xe_uc_fw.c", "int xe_uc_fw_init("),
         "bo_reinit": extract_func(xe / "xe_bo.c", "int xe_managed_bo_reinit_in_vram("),
-        "lmem_wait": extract_func(xe / "xe_device.c", "static int wait_for_lmem_ready("),
+        "lmem_wait": extract_func(xe / "xe_device.c", "int xe_device_wait_for_lmem_ready("),
         "gt_early": extract_func(xe / "xe_gt.c", "int xe_gt_init_early("),
         "tlb_inval": extract_func(xe / "xe_guc_tlb_inval.c", "static int send_tlb_inval_ggtt("),
         "uc_init": extract_func(xe / "xe_uc.c", "int xe_uc_init("),

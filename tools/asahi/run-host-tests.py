@@ -563,6 +563,18 @@ ASAHI_TESTS = {
                                    'allow-igpu-flr-policy', 'allow-vf-flr-policy',
                                    'drop-bios-flr-disable',
                                    'flr-registered-after-ggtt'), out()),
+    'xe-dgfx-deep-resume-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-state-saved-guard',
+                                   'drop-rpm-state-saved-guard',
+                                   'skip-log-memset',
+                                   'skip-log-stats-reset',
+                                   'drop-gt-resume-log-reset',
+                                   'swap-mcr-pat-order', 'mocs-after-guc-load',
+                                   'drop-pm-lmem-wait', 'drop-pm-ggtt-clear',
+                                   'drop-pm-pre-gt-inval', 'drop-pm-ggtt-inval',
+                                   'drop-rpm-lmem-wait', 'drop-rpm-ggtt-clear',
+                                   'drop-rpm-pre-gt-inval',
+                                   'drop-rpm-ggtt-inval'), out()),
     'j613-mtp-s2idle-tests.py': [([], PASS)],
     'legacy-progress-tests.py': [([], PASS)],
     'legacy-probe-compat-tests.py': [([], PASS)]
