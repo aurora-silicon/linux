@@ -8,11 +8,13 @@
 #   gh workflow run kernel-dist.yml -R aurora-silicon/linux -f commit=<sha on main>
 # and pin the URL and SHA-256 that the run's summary prints.
 #
-# A commit is published once, as the prerelease dist-<release>. Later runs for
-# the same commit stop at the plan job, because a second build has another
+# A commit is published once, as the prerelease dist-<release>. The release is
+# <version>-aurora<N>: N counts the published builds of that version. Later runs
+# for the same commit stop at the plan job, because a second build has another
 # signing key and would not match the pins. The build signs the modules with a
 # key it deletes, boots the kernel under QEMU, loads every module, and attests
-# the payload. Pull requests that touch this machinery build without publishing.
+# the payload. Pull requests that touch this machinery build <version>-aurora0
+# without publishing.
 
 name: kernel-dist
 
@@ -34,7 +36,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: kernel-dist-${{ github.event.pull_request.number || inputs.commit || github.sha }}
+  # One dispatch at a time, so that two commits never get the same number.
+  group: kernel-dist-${{ github.event.pull_request.number || 'publish' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Keep in step with kernel-release.yml; the build job fails when they differ.
@@ -56,6 +59,7 @@ jobs:
       sha: ${{ steps.plan.outputs.sha }}
       build: ${{ steps.plan.outputs.build }}
       publish: ${{ steps.plan.outputs.publish }}
+      revision: ${{ steps.plan.outputs.revision }}
     steps:
       - id: plan
         env:
@@ -67,19 +71,26 @@ jobs:
         run: |
           set -euo pipefail
           [[ $SHA =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit must be a full 40-character SHA"; exit 1; }
-          build=true publish=false
+          build=true publish=false revision=0
           if [[ $EVENT == workflow_dispatch && $REF == refs/heads/main ]]; then
             # GitHub also serves commits of forks under this repository's name.
             status=$(gh api "repos/$GH_REPO/compare/main...$SHA" -q .status)
             [[ $status == behind || $status == identical ]] || { echo "::error::$SHA is not on main ($status)"; exit 1; }
             publish=true
-            tags=$(gh api "repos/$GH_REPO/git/matching-refs/tags/dist-" --paginate -q '.[].ref')
-            if done=$(grep -- "-g${SHA:0:12}-aurora$" <<<"$tags"); then
-              echo "::notice::$SHA is already published: ${done#refs/tags/}"
+            # The release job creates the tag on the commit it built.
+            tags=$(gh api "repos/$GH_REPO/git/matching-refs/tags/dist-" --paginate -q '.[] | .object.sha + " " + .ref')
+            if done=$(grep "^$SHA " <<<"$tags"); then
+              echo "::notice::$SHA is already published: ${done#* refs/tags/}"
               build=false publish=false
             fi
+            version=$(gh api "repos/$GH_REPO/contents/Makefile?ref=$SHA" -H 'Accept: application/vnd.github.raw' |
+              awk -F' *= *' '/^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION) *=/ && !($1 in v) { v[$1] = $2 }
+                END { print v["VERSION"] "." v["PATCHLEVEL"] "." v["SUBLEVEL"] v["EXTRAVERSION"] }')
+            [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::unexpected version $version"; exit 1; }
+            last=$(sed -n "s|^.* refs/tags/dist-${version//./\\.}-aurora\([0-9]\{1,\}\)$|\1|p" <<<"$tags" | sort -n | tail -1)
+            revision=$(( ${last:-0} + 1 ))
           fi
-          printf 'sha=%s\nbuild=%s\npublish=%s\n' "$SHA" "$build" "$publish" | tee -a "$GITHUB_OUTPUT"
+          printf 'sha=%s\nbuild=%s\npublish=%s\nrevision=%s\n' "$SHA" "$build" "$publish" "$revision" | tee -a "$GITHUB_OUTPUT"
 
   build:
     needs: plan
@@ -183,6 +194,7 @@ jobs:
 
       - name: Build
         env:
+          AURORA_REVISION: ${{ needs.plan.outputs.revision }}
           CCACHE_DIR: ${{ runner.temp }}/kernel-ccache
           CCACHE_MAXSIZE: 3G
           CCACHE_COMPILERCHECK: content

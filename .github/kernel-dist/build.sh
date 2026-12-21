@@ -3,7 +3,10 @@
 #
 # Build the kernel that every Aurora distribution packages, once per commit.
 #
-# Usage: build.sh <objdir> <distdir> <apfs source directory>
+# Usage: AURORA_REVISION=<N> build.sh <objdir> <distdir> <apfs source directory>
+#
+# The kernel release is <version>-aurora<N>. kernel-dist.yml counts N; 0 marks a
+# build that is not published.
 #
 # Writes kernel-dist-<release>.tar.zst: the image, signed modules (apfs.ko
 # included), device trees, headers for external modules, vDSO debug files, config,
@@ -28,12 +31,9 @@ export KBUILD_BUILD_USER=aurora KBUILD_BUILD_HOST=aurora
 KBUILD_BUILD_TIMESTAMP=$(git -C "$S" log -1 --format=%cD HEAD)
 export KBUILD_BUILD_TIMESTAMP
 
-# Boot loaders and package managers order kernels by this string, and Fedora
-# keeps several installed, so it starts with the commit time and names the
-# commit. It contains no distribution's package revision.
 COMMIT=$(git -C "$S" rev-parse HEAD)
-STAMP=$(TZ=UTC git -C "$S" log -1 --date=format-local:%Y%m%d%H%M%S --format=%cd HEAD)
-LV=-$STAMP-g${COMMIT:0:12}-aurora
+[[ ${AURORA_REVISION:-} =~ ^(0|[1-9][0-9]*)$ ]] || { echo "::error::AURORA_REVISION must be a number"; exit 1; }
+LV=-aurora$AURORA_REVISION
 
 compiler=()
 if [[ -n ${KBUILD_CC:-} ]]; then compiler+=("CC=$KBUILD_CC"); fi
@@ -56,7 +56,7 @@ trap 'rm -f "$O/certs/signing_key.pem"' EXIT
 echo "::group::build"
 mk Image modules dtbs
 KREL=$(cat "$O/include/config/kernel.release")
-[[ $KREL == *"$LV" ]] || { echo "::error::unexpected kernel release $KREL"; exit 1; }
+[[ $KREL == "$(make -s -C "$S" kernelversion)$LV" ]] || { echo "::error::unexpected kernel release $KREL"; exit 1; }
 make -C "$APFS/kmod" LLVM=1 "${compiler[@]}" KDIR="$O" LOCALVERSION="$LV" -j"$JOBS" modules
 echo "::endgroup::"
 

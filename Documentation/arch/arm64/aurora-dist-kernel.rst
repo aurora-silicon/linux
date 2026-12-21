@@ -47,14 +47,15 @@ File locations             Packages copy the image, device trees and headers to
 Release name
 ============
 
-``uname -r`` is ``<version>-<commit time>-g<commit>-aurora``, for example
-``7.3.0-20261221084006-g14684aee7579-aurora``. The name is compiled into the
-image and into every module, so it cannot contain a distribution's package
-revision. The commit time comes first because boot loaders sort kernels by
-name.
+``uname -r`` is ``<version>-aurora<N>``, for example ``7.3.0-aurora1``. ``N``
+counts the published builds of that kernel version and starts at 1 again for the
+next version. The name is compiled into the image and into every module, so it
+is the same everywhere and cannot contain a distribution's package revision.
+``source.commit`` in the archive names the commit. ``N`` is 0 in pull request
+builds, which are not published.
 
 To withdraw a change, revert it on ``main`` and build that commit. Pinning an
-older commit instead gives a name that sorts below the kernel it replaces.
+older build instead gives a name that sorts below the kernel it replaces.
 
 Building and pinning
 ====================
