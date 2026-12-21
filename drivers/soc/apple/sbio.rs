@@ -7539,21 +7539,13 @@ impl SepData {
         let Some(user) = crate::sbio::UserId::new(SBIO_PROBE_USER_ID) else {
             return false;
         };
-        let op = crate::sbio::sbio_free_identity_count(user);
-        let Some(reply) = self.sbio_expect_ok(&op) else {
-            return false;
-        };
-        if reply.len() != crate::sbio::SBIO_FREE_COUNT_REPLY_LEN {
-            return false;
-        }
-        let count = u32::from_le_bytes([reply[0], reply[1], reply[2], reply[3]]);
-        if count > crate::sbio::SBIO_FREE_COUNT_MAX {
-            return false;
-        }
-        if count == crate::sbio::SBIO_FREE_COUNT_MAX {
-            return true;
-        }
-        true
+        let device =
+            crate::sbio::count_device(!dt::no_biometric_sensor(), *self.stac_present_uid.lock());
+        crate::sbio::count_with_fallback(device, |device| {
+            let reply = self.sbio_expect_ok(&crate::sbio::sbio_free_identity_count(user, device))?;
+            crate::sbio::free_count(&reply)
+        })
+        .is_some()
     }
 
     fn enclave_identity_count(&self) -> Option<usize> {
@@ -8814,6 +8806,67 @@ mod identity_scope_tests {
     }
 
     #[test]
+    fn the_free_slot_count_asks_about_the_sensor_that_is_there() {
+        let uid = [0x5au8; crate::stac_ops::ACCESSORY_ID_LEN];
+        // A Mac's own sensor wins, with or without a keyboard.
+        assert_eq!(count_device(true, None), CountDevice::BuiltIn);
+        assert_eq!(count_device(true, Some(uid)), CountDevice::BuiltIn);
+        // Without one, the keyboard that is present is the sensor.
+        assert_eq!(count_device(false, Some(uid)), CountDevice::Accessory(uid));
+        assert_eq!(count_device(false, None), CountDevice::BuiltIn);
+
+        let user = UserId::new(SBIO_PROBE_USER_ID).unwrap();
+        let op = sbio_free_identity_count(user, CountDevice::BuiltIn);
+        assert_eq!(op.payload_len, SBIO_FREE_COUNT_LEN);
+        assert!(op.payload[0..4] == SBIO_PROBE_USER_ID.to_le_bytes());
+        assert!(op.payload[4..8] == 1u32.to_le_bytes());
+        assert!(op.payload[8..SBIO_FREE_COUNT_LEN].iter().all(|b| *b == 0));
+
+        let op = sbio_free_identity_count(user, CountDevice::Accessory(uid));
+        assert_eq!(op.payload_len, SBIO_FREE_COUNT_LEN);
+        assert!(op.payload[0..4] == SBIO_PROBE_USER_ID.to_le_bytes());
+        assert!(op.payload[4..8] == 2u32.to_le_bytes());
+        assert!(op.payload[8..SBIO_FREE_COUNT_LEN] == uid);
+        assert!(op.payload[SBIO_FREE_COUNT_LEN..].iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn a_free_slot_count_must_be_one_word_in_range() {
+        for count in 0..=SBIO_FREE_COUNT_MAX {
+            assert_eq!(free_count(&count.to_le_bytes()), Some(count));
+        }
+        assert_eq!(free_count(&(SBIO_FREE_COUNT_MAX + 1).to_le_bytes()), None);
+        assert_eq!(free_count(&[]), None);
+        assert_eq!(free_count(&[0; 3]), None);
+        assert_eq!(free_count(&[0; 8]), None);
+    }
+
+    #[test]
+    fn a_refused_keyboard_count_falls_back_to_the_built_in_one() {
+        let uid = [0x5au8; crate::stac_ops::ACCESSORY_ID_LEN];
+        let keyboard = CountDevice::Accessory(uid);
+        // (what is answered, the result, how many requests went out)
+        for (device, answers, result, sent) in [
+            (keyboard, keyboard, Some(keyboard), 1),
+            (keyboard, CountDevice::BuiltIn, Some(CountDevice::BuiltIn), 2),
+            (CountDevice::BuiltIn, CountDevice::BuiltIn, Some(CountDevice::BuiltIn), 1),
+            (CountDevice::BuiltIn, keyboard, None, 1),
+        ] {
+            let mut asked = 0;
+            let got = count_with_fallback(device, |d| {
+                asked += 1;
+                (d == answers).then_some(d)
+            });
+            assert_eq!(got, result);
+            assert_eq!(asked, sent);
+        }
+        // Neither is answered: both were asked, once each.
+        let mut asked = 0;
+        assert!(count_with_fallback(keyboard, |_| { asked += 1; None::<()> }).is_none());
+        assert_eq!(asked, 2);
+    }
+
+    #[test]
     fn list_includes_identities_enrolled_on_a_keyboard() {
         // What an enrolment on a keyboard leaves: one identity under the
         // accessory selector, beside one from the built-in sensor.
@@ -9038,17 +9091,77 @@ mod verify_key_eval_tests {
     }
 }
 
+// The request names a sensor the way `IPI_DEVICE_KIND` and `IPI_DEVICE_UUID`
+// do: its kind, then an accessory's 16-byte identifier (zero for the Mac's
+// own sensor).
+const FIC_USER: usize = 0;
+const FIC_DEVICE_KIND: usize = 4;
+const FIC_DEVICE_UUID: usize = 8;
 const FIC_DEVICE_BUILTIN: u32 = 1;
+const FIC_DEVICE_ACCESSORY: u32 = 2;
+static_assert!(FIC_DEVICE_BUILTIN == IPI_DEVICE_BUILTIN);
+static_assert!(FIC_DEVICE_ACCESSORY == IPI_DEVICE_ACCESSORY);
+static_assert!(FIC_DEVICE_UUID + crate::stac_ops::ACCESSORY_ID_LEN == SBIO_FREE_COUNT_LEN);
+
+/// The sensor a `FREE_IDENTITY_COUNT` request asks about.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CountDevice {
+    BuiltIn,
+    Accessory([u8; crate::stac_ops::ACCESSORY_ID_LEN]),
+}
+
+/// Picks the sensor to count free identity slots on. A Mac with its own
+/// sensor asks about that one. A Mac without one asks about the keyboard
+/// that is present: on a J475d, switching the identity selector and this
+/// request together made the restored enrolment prove (the built-in request
+/// alone was not tested separately). With neither, the request stays the
+/// built-in one, which is also what [`count_with_fallback`] falls back to.
+pub(crate) fn count_device(
+    built_in: bool,
+    accessory: Option<[u8; crate::stac_ops::ACCESSORY_ID_LEN]>,
+) -> CountDevice {
+    match accessory {
+        Some(uid) if !built_in => CountDevice::Accessory(uid),
+        _ => CountDevice::BuiltIn,
+    }
+}
+
+/// The free slots a `FREE_IDENTITY_COUNT` reply names, if it is a valid one.
+pub(crate) fn free_count(reply: &[u8]) -> Option<u32> {
+    let count = u32::from_le_bytes(reply.try_into().ok()?);
+    (count <= SBIO_FREE_COUNT_MAX).then_some(count)
+}
+
+/// Asks for the free slots of `device`, and for the built-in sensor's when
+/// the request that names a keyboard gets no usable answer. A J700, which has
+/// no sensor of its own, was reported to prove its restored enrolment with
+/// the driver's built-in request, so that one stays available.
+pub(crate) fn count_with_fallback<T>(
+    device: CountDevice,
+    mut ask: impl FnMut(CountDevice) -> Option<T>,
+) -> Option<T> {
+    ask(device).or_else(|| match device {
+        CountDevice::Accessory(_) => ask(CountDevice::BuiltIn),
+        CountDevice::BuiltIn => None,
+    })
+}
+
 pub(crate) const SBIO_FREE_COUNT_LEN: usize = 4 + 20;
 static_assert!(SBIO_FREE_COUNT_LEN == SBIO_SAVE_SELECTOR_LEN);
-pub(crate) const SBIO_FREE_COUNT_REPLY_LEN: usize = 4;
 pub(crate) const SBIO_FREE_COUNT_MAX: u32 = 3;
 
 const OP_SBIO_FREE_IDENTITY_COUNT: u16 = 0x38;
-pub(crate) fn sbio_free_identity_count(user: UserId) -> SbioOp {
+pub(crate) fn sbio_free_identity_count(user: UserId, device: CountDevice) -> SbioOp {
     let mut body = [0u8; SBIO_FREE_COUNT_LEN];
-    body[0..4].copy_from_slice(&user.value().to_le_bytes());
-    body[4..8].copy_from_slice(&FIC_DEVICE_BUILTIN.to_le_bytes());
+    body[FIC_USER..FIC_USER + 4].copy_from_slice(&user.value().to_le_bytes());
+    let kind = match device {
+        CountDevice::BuiltIn => FIC_DEVICE_BUILTIN,
+        CountDevice::Accessory(uid) => {
+            body[FIC_DEVICE_UUID..].copy_from_slice(&uid);
+            FIC_DEVICE_ACCESSORY
+        }
+    };
+    body[FIC_DEVICE_KIND..FIC_DEVICE_KIND + 4].copy_from_slice(&kind.to_le_bytes());
     SbioOp {
         opcode: OP_SBIO_FREE_IDENTITY_COUNT,
         payload: pad_payload(&body),
