@@ -301,6 +301,7 @@ struct dockchannel_hid {
 	/* Cold-restore interface rebuilds queued and not yet finished. */
 	atomic_t rebuild_pending;
 	wait_queue_head_t rebuild_wait;
+	struct task_struct *rebuild_task;
 
 	/*
 	 * Serializes MTP commands across all interfaces and across multi-step
@@ -1340,12 +1341,16 @@ static int dchid_open(struct hid_device *hdev)
 		/*
 		 * After a cold hibernation restore, let all announced interfaces
 		 * finish replacing their stale HID devices and enabling on MTP
-		 * before uploading firmware and toggling AFE reset.
+		 * before uploading firmware and toggling AFE reset. Skip the wait
+		 * when called synchronously from the rebuild worker via
+		 * hid_add_device(), which lowers rebuild_pending only after it
+		 * returns.
 		 */
-		wait_event_timeout(dchid->rebuild_wait,
-				   !atomic_read(&dchid->rebuild_pending) ||
-				   READ_ONCE(dchid->stopping),
-				   msecs_to_jiffies(START_TIMEOUT_MS));
+		if (READ_ONCE(dchid->rebuild_task) != current)
+			wait_event_timeout(dchid->rebuild_wait,
+					   !atomic_read(&dchid->rebuild_pending) ||
+					   READ_ONCE(dchid->stopping),
+					   msecs_to_jiffies(START_TIMEOUT_MS));
 		if (READ_ONCE(dchid->stopping))
 			return -ESHUTDOWN;
 		if (READ_ONCE(iface->hid) != hdev || READ_ONCE(iface->rebuild))
@@ -1566,7 +1571,11 @@ static void dchid_create_interface_work(struct work_struct *ws)
 
 	WRITE_ONCE(iface->hid, hid);
 
+	if (rebuilt)
+		WRITE_ONCE(dchid->rebuild_task, current);
 	ret = hid_add_device(hid);
+	if (rebuilt)
+		WRITE_ONCE(dchid->rebuild_task, NULL);
 	if (ret < 0) {
 		iface->hid = NULL;
 		hid_destroy_device(hid);
