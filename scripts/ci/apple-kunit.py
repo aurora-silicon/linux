@@ -183,7 +183,8 @@ SUITES = [
      ['tools/testing/kunit/configs/apple_core.config', 'arch/arm64/kernel/cpuinfo*', 'arch/arm64/kernel/process.c',
       'arch/arm64/kernel/tpidrro*', 'kernel/power/', 'kernel/kexec*', 'drivers/bus/simple-pm-bus.c',
       'drivers/pci/pci-sysfs*', 'drivers/thermal/thermal_*', 'drivers/thermal/gov_power_allocator*', 'drivers/usb/core/',
-      'drivers/usb/host/xhci*', 'drivers/usb/typec/*mux*', 'drivers/md/dm-inlinecrypt*', 'drivers/mmc/host/sdhci-uhs2*'], []),
+      'drivers/usb/host/xhci*', 'drivers/usb/typec/mux.*', 'drivers/usb/typec/*mux-test*',
+      'drivers/md/dm-inlinecrypt*', 'drivers/mmc/host/sdhci-uhs2*'], []),
 ]
 SMOKE = ['dcp-topology', 'asahi']
 # Code every KUnit kernel builds: the smoke set covers it.
@@ -244,6 +245,20 @@ def plan(files, full=False):
     return [s[0] for s in SUITES if s[0] in picked], why
 
 
+def untriggered():
+    """Files and configs of a suite that the workflow's pull_request paths miss."""
+    with open(SELF[0]) as fh:
+        block = fh.read().split('  pull_request:', 1)[1].split('  push:', 1)[0]
+    globs = re.findall(r"^      - '([^']+)'$", block, re.M)
+    paths = re.compile('|'.join('.*'.join(re.escape(part).replace(r'\*', '[^/]*') for part in g.split('**'))
+                                for g in globs))
+    tree = subprocess.run(['git', 'ls-files'], check=True, capture_output=True, text=True).stdout.split('\n')
+    configs = {s[1] for s in SUITES}
+    pats = [p for s in SUITES for p in s[3]]
+    return [f for f in tree if f and not paths.fullmatch(f)
+            and (f in configs or match(f, pats) and not match(f, IGNORE))]
+
+
 def matrix(names, full):
     """--full: one job per suite. Otherwise up to four suites per job, run in order in one build dir."""
     groups = [[n] for n in names] if full else [names[i:i + 4] for i in range(0, len(names), 4)]
@@ -298,6 +313,10 @@ def main(argv):
     else:
         files = subprocess.run(['git', 'diff', '--name-only', '--no-renames', 'HEAD^1', 'HEAD'],
                                check=True, capture_output=True, text=True).stdout.split()
+    if any(match(f, SELF) for f in files):
+        missed = untriggered()
+        if missed:
+            sys.exit(f'{SELF[0]}: add these files to the pull_request paths:\n' + '\n'.join(missed))
     names, why = plan(files, full)
     for f, hit in why.items():
         print(f'{f}: {" ".join(hit) or "-"}', file=sys.stderr)
