@@ -203,7 +203,7 @@ impl platform::Driver for Driver<'_> {
         // after probe_g15 started firmware would return an unbound device.
         try_pin_init!(Driver {
             _driver: {
-                if !crate::driver::g15_g16_enabled(pdev.as_ref()) {
+                if !crate::driver::g15_g16_enabled(pdev.as_ref(), c"apple,g16-handoff-version") {
                     dev_dbg!(
                         pdev.as_ref(),
                         "G15: skipping probe by generation policy\n"
@@ -221,7 +221,7 @@ impl platform::Driver for Driver<'_> {
                 if pdev.as_ref().of_node().is_some_and(|node| {
                     !matches!(
                         node.get_opt_property::<u32>(c_str!("apple,g16-handoff-version")),
-                        Ok(None)
+                        Ok(None | Some(1))
                     )
                 }) {
                     return Err(ENODEV);
